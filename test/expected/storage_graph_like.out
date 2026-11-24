@@ -1,0 +1,83 @@
+Parsed test spec with 3 sessions
+
+starting permutation: l_begin l_derive d_begin d_drop l_commit d_commit check
+step l_begin: BEGIN;
+step l_derive: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE derived LIKE like_source'); END $$;
+step d_begin: BEGIN;
+step d_drop: DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH like_source'); END $$; <waiting ...>
+step l_commit: COMMIT;
+step d_drop: <... completed>
+step d_commit: COMMIT;
+step check: 
+  SELECT to_regnamespace('like_source') IS NOT NULL AS source_exists,
+         to_regtype('public.derived') IS NOT NULL AS type_exists;
+
+source_exists|type_exists
+-------------+-----------
+f            |t          
+(1 row)
+
+
+starting permutation: d_begin d_drop l_begin l_derive d_commit l_abort check
+step d_begin: BEGIN;
+step d_drop: DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH like_source'); END $$;
+step l_begin: BEGIN;
+step l_derive: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE derived LIKE like_source'); END $$; <waiting ...>
+step d_commit: COMMIT;
+step l_derive: <... completed>
+ERROR:  graph relation like_source._graph does not exist
+step l_abort: ROLLBACK;
+step check: 
+  SELECT to_regnamespace('like_source') IS NOT NULL AS source_exists,
+         to_regtype('public.derived') IS NOT NULL AS type_exists;
+
+source_exists|type_exists
+-------------+-----------
+f            |f          
+(1 row)
+
+
+starting permutation: l_repeat l_snapshot d_update l_infer l_commit check_inferred
+step l_repeat: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step l_snapshot: SELECT count(*) FROM open_like_source.nodes;
+count
+-----
+    2
+(1 row)
+
+step d_update: 
+  DO $$ BEGIN
+    UPDATE open_like_source.nodes SET labels = ARRAY['B'] WHERE labels = ARRAY['A'];
+    UPDATE open_like_source.edges SET label = 'NEW_LINK';
+  END $$;
+
+step l_infer: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH open_derived LIKE open_like_source'); END $$;
+step l_commit: COMMIT;
+step check_inferred: 
+  SELECT position(':A' IN _type_declaration) > 0 AS old_node,
+         position(':LINK' IN _type_declaration) > 0 AS old_edge
+    FROM open_derived._graph;
+
+old_node|old_edge
+--------+--------
+t       |t       
+(1 row)
+
+
+starting permutation: l_begin l_infer d_begin d_drop_open l_commit d_commit check_independent
+step l_begin: BEGIN;
+step l_infer: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH open_derived LIKE open_like_source'); END $$;
+step d_begin: BEGIN;
+step d_drop_open: DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH open_like_source'); END $$; <waiting ...>
+step l_commit: COMMIT;
+step d_drop_open: <... completed>
+step d_commit: COMMIT;
+step check_independent: 
+  SELECT to_regnamespace('open_like_source') IS NULL AS source_dropped,
+         to_regnamespace('open_derived') IS NOT NULL AS derived_exists;
+
+source_dropped|derived_exists
+--------------+--------------
+t             |t             
+(1 row)
+

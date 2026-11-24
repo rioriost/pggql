@@ -1,0 +1,237 @@
+-- SPDX-License-Identifier: MIT
+\pset format unaligned
+\pset tuples_only on
+\set VERBOSITY sqlstate
+CREATE EXTENSION pg_gql;
+\set ECHO none
+SET search_path = pg_catalog, gql;
+SET client_min_messages = warning;
+SELECT gql.create_graph('native');
+
+SELECT gql.create_node('native') FROM generate_series(1, 3);
+1
+2
+3
+SELECT setval('native.id_seq', 9);
+9
+SELECT gql.create_edge('native', '1', '2', 'LINK'),
+       gql.create_edge('native', '1', '2', 'LINK'),
+       gql.create_edge('native', '2', '3', 'LINK'),
+       gql.create_edge('native', '1', '1', 'LOOP'),
+       gql.create_edge('native', '3', '1', 'LINK');
+10|11|12|13|14
+INSERT INTO gql_reference.graphs VALUES (1, 'one');
+INSERT INTO gql_reference.nodes (graph_id, id) VALUES (1, '1'), (1, '2'), (1, '3');
+INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+VALUES (1, '10', '1', '2', 'LINK'), (1, '11', '1', '2', 'LINK'),
+       (1, '12', '2', '3', 'LINK'), (1, '13', '1', '1', 'LOOP'),
+       (1, '14', '3', '1', 'LINK');
+WITH cases AS (
+    SELECT s::bigint::gql.graphid AS start, h AS hops, d AS direction
+    FROM generate_series(1, 3) AS s CROSS JOIN generate_series(0, 3) AS h
+    CROSS JOIN (VALUES ('out'), ('in')) AS directions(d)
+), actual AS (
+    SELECT c.*, w.* FROM cases AS c
+    CROSS JOIN LATERAL gql.walk('native', c.start, c.hops, c.direction) AS w
+), expected AS (
+    SELECT c.*, w.* FROM cases AS c
+    CROSS JOIN LATERAL gql_reference.walk(1, c.start, c.hops, c.direction) AS w
+), differences AS (
+    (TABLE actual EXCEPT ALL TABLE expected)
+    UNION ALL
+    (TABLE expected EXCEPT ALL TABLE actual)
+)
+SELECT count(*) AS oracle_mismatches FROM differences;
+0
+DO $$ BEGIN ASSERT gql.compact('native') > 0; END $$;
+SELECT depth, node_id, edge_ids FROM gql.walk('native', '1', 3) ORDER BY depth, edge_ids;
+0|1|{}
+1|2|{10}
+1|2|{11}
+1|1|{13}
+2|3|{10,12}
+2|3|{11,12}
+2|2|{13,10}
+2|2|{13,11}
+2|1|{13,13}
+3|1|{10,12,14}
+3|1|{11,12,14}
+3|3|{13,10,12}
+3|3|{13,11,12}
+3|2|{13,13,10}
+3|2|{13,13,11}
+3|1|{13,13,13}
+SELECT count(*) FROM gql.walk('native', '10', 3);
+0
+SELECT count(*) FROM gql.walk('native', '99', 3);
+0
+SELECT * FROM gql.walk('native', '1', 3, 'out', 15);
+ERROR:  54000
+SELECT count(*) FROM gql.walk('native', '1', 3, 'out', 16);
+16
+SELECT * FROM gql.walk('native', '1', 4);
+ERROR:  22023
+SELECT * FROM gql.walk('native', '1', 1, 'both');
+ERROR:  22023
+SELECT * FROM gql.walk('native', '1', NULL);
+ERROR:  22004
+SELECT * FROM gql.walk('native', '1', 1, 'out', 0);
+ERROR:  22023
+SELECT gql.create_graph('second');
+
+SELECT gql.create_node('second') FROM generate_series(1, 4);
+1
+2
+3
+4
+SELECT gql.create_edge('native', '1', '4', 'CROSS_GRAPH');
+ERROR:  23503
+SELECT gql.create_edge('native', '10', '1', 'EDGE_ENDPOINT');
+ERROR:  23503
+INSERT INTO native.edges (id, source, target, label) VALUES ('1', '1', '2', 'COLLISION');
+ERROR:  23505
+UPDATE native.edges SET target = '3' WHERE id = '10';
+ERROR:  0A000
+UPDATE native.nodes SET id = '5' WHERE id = '3';
+ERROR:  0A000
+SELECT gql.delete_node('native', '2');
+ERROR:  23001
+DELETE FROM native._ids WHERE id = '1';
+ERROR:  0A000
+TRUNCATE native.nodes CASCADE;
+ERROR:  0A000
+SELECT gql.create_node('native', '[]');
+ERROR:  22023
+SELECT gql.create_node('native', NULL);
+ERROR:  22004
+SELECT gql.create_edge('native', '1', '2', '');
+ERROR:  22023
+SELECT gql.create_edge('native', NULL, '2', 'LINK');
+ERROR:  22004
+SELECT gql.nodes('missing_graph');
+ERROR:  3F000
+SELECT gql.create_graph(NULL);
+ERROR:  22004
+SELECT gql.create_graph(repeat('x', 64));
+ERROR:  22023
+SELECT gql.create_graph('native');
+ERROR:  42P06
+BEGIN;
+ALTER TABLE native.edges SET ACCESS METHOD heap;
+ERROR:  0A000
+ROLLBACK;
+BEGIN;
+DELETE FROM native._graph;
+SELECT * FROM gql.walk('native', '1', 1);
+ERROR:  55000
+ROLLBACK;
+BEGIN;
+SAVEPOINT before_delete;
+SELECT gql.delete_edge('native', '10');
+t
+SELECT count(*) FROM gql.walk('native', '1', 3);
+10
+INSERT INTO native.edges (id, source, target, label) VALUES ('10', '1', '2', 'REUSED');
+ERROR:  23505
+ROLLBACK TO before_delete;
+SELECT count(*) FROM gql.walk('native', '1', 3);
+16
+WITH inserted AS MATERIALIZED (
+    SELECT gql.create_edge('native', '1', '3', 'SAME_COMMAND') AS id
+)
+SELECT count(*) AS statement_snapshot
+FROM inserted CROSS JOIN LATERAL gql.walk(
+    'native', CASE WHEN inserted.id IS NOT NULL THEN '1'::gql.graphid END, 1
+) AS w WHERE depth = 1;
+3
+SELECT count(*) AS later_command FROM gql.walk('native', '1', 1) WHERE depth = 1;
+4
+ROLLBACK;
+SELECT count(*) FROM gql.walk('native', '1', 3);
+16
+BEGIN;
+SAVEPOINT reserve_in_child;
+INSERT INTO native._ids (kind) VALUES ('n') RETURNING id;
+16
+RELEASE SAVEPOINT reserve_in_child;
+INSERT INTO native.nodes (id) VALUES ('16');
+SELECT gql.delete_node('native', '16');
+t
+INSERT INTO native.nodes (id) VALUES ('16');
+SELECT id FROM gql.nodes('native') WHERE id = '16';
+16
+ROLLBACK;
+SELECT gql.set_properties('native', '1', jsonb_build_object(
+    'value', (SELECT string_agg(md5(i::text), '') FROM generate_series(1, 3000) AS i),
+    'nullable', NULL));
+t
+SELECT length(properties->>'value'), properties ? 'nullable', properties ? 'missing'
+FROM gql.nodes('native') WHERE id = '1';
+96000|t|f
+CREATE INDEX property_gin ON native.nodes USING gin (properties);
+VACUUM (FREEZE, ANALYZE) native.nodes;
+VACUUM (FREEZE, ANALYZE) native.edges;
+REINDEX TABLE native.nodes;
+REINDEX TABLE native.edges;
+CLUSTER native.edges USING outgoing;
+VACUUM (FREEZE, ANALYZE) native.edges;
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT id, target FROM native.edges WHERE source = '1' ORDER BY id;
+Index Only Scan using outgoing on edges
+  Index Cond: (source = '1'::graphid)
+SELECT count(*) FROM gql.walk('native', '1', 3);
+16
+RESET enable_seqscan;
+ALTER TABLE native.nodes ADD COLUMN maintenance_test integer DEFAULT 1;
+ERROR:  0A000
+ALTER TABLE native.nodes DROP COLUMN properties CASCADE;
+ERROR:  0A000
+SELECT gql.set_properties('native', '14', jsonb_build_object('weight', 5));
+t
+SELECT properties FROM gql.edges('native') WHERE id = '14';
+{"weight": 5}
+BEGIN;
+SELECT gql.create_graph('rolled_back');
+
+ROLLBACK;
+SELECT count(*) FROM gql.graphs WHERE graph_name = 'rolled_back';
+0
+ALTER SCHEMA second RENAME TO renamed;
+SELECT graph_name FROM gql.graphs ORDER BY graph_name;
+native
+renamed
+SELECT gql.create_node('renamed');
+5
+SELECT gql.delete_node('renamed', '5'), gql.delete_node('renamed', '99');
+t|f
+INSERT INTO renamed.nodes (id) VALUES ('5');
+ERROR:  23505
+SELECT gql.set_properties('renamed', '5', jsonb_build_object());
+f
+SELECT gql.create_node('renamed');
+6
+SELECT setval('renamed.id_seq', 9223372036854775806);
+9223372036854775806
+SELECT gql.create_node('renamed');
+9223372036854775807
+SELECT gql.create_node('renamed');
+ERROR:  2200H
+SELECT gql.create_graph('quoted"; --');
+
+SELECT gql.create_node('quoted"; --');
+1
+SELECT gql.create_edge('quoted"; --', '1', '1', $label$'; DROP SCHEMA native CASCADE; --$label$);
+2
+SELECT label FROM gql.edges('quoted"; --');
+'; DROP SCHEMA native CASCADE; --
+SELECT count(*) FROM gql.walk('native', '1', 3);
+16
+SELECT gql.drop_graph('quoted"; --');
+
+SELECT gql.drop_graph('renamed');
+
+SELECT gql.drop_graph('native');
+
+DROP SCHEMA gql_reference CASCADE;
+RESET search_path;
+DROP EXTENSION pg_gql;

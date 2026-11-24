@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: MIT
+
+teardown
+{
+  SET client_min_messages = warning;
+  DO $$ BEGIN PERFORM gql.drop_graph('gql_native'); END $$;
+}
+
+session "first"
+step "a_begin" { BEGIN; }
+step "a_reverse" { SELECT gql.create_edge('gql_native', '2', '1', 'REVERSE'); }
+step "a_loop" { SELECT gql.create_edge('gql_native', '1', '1', 'LOOP'); }
+step "a_commit" { COMMIT; }
+
+session "second"
+step "b_begin" { BEGIN; }
+step "b_forward" { SELECT gql.create_edge('gql_native', '1', '2', 'FORWARD'); }
+step "b_loop" { SELECT gql.create_edge('gql_native', '2', '2', 'LOOP'); }
+step "b_commit" { COMMIT; }
+
+session "verifier"
+step "check" { SELECT source, target, label FROM gql.edges('gql_native') ORDER BY label, source; }
+
+permutation "a_begin" "b_begin" "a_reverse" "b_forward" "a_loop" "b_loop" "a_commit" "b_commit" "check"
+permutation "a_begin" "b_begin" "b_forward" "a_reverse" "b_loop" "a_loop" "b_commit" "a_commit" "check"

@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: MIT
+
+setup
+{
+  DO $$ BEGIN
+    PERFORM gql.execute_ddl('CREATE GRAPH TYPE PersonGraph ' || chr(123) || ' (:Person) ' || chr(125));
+  END $$;
+}
+
+teardown
+{
+  DROP SCHEMA IF EXISTS typed_graph CASCADE;
+  DROP DOMAIN IF EXISTS public."PersonGraph";
+  DROP DOMAIN IF EXISTS public."PersonGraphCopy";
+}
+
+session "bind"
+step "b_begin" { BEGIN; }
+step "b_bind" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH typed_graph TYPED PersonGraph'); END $$; }
+step "b_copy" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE PersonGraphCopy AS COPY OF PersonGraph'); END $$; }
+step "b_commit" { COMMIT; }
+step "b_abort" { ROLLBACK; }
+
+session "drop"
+step "d_begin" { BEGIN; }
+step "d_drop" { DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH TYPE PersonGraph'); END $$; }
+step "d_commit" { COMMIT; }
+step "d_abort" { ROLLBACK; }
+
+session "observer"
+step "check" {
+  SELECT to_regtype('public."PersonGraph"') IS NOT NULL AS type_exists,
+         EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'typed_graph') AS graph_exists;
+}
+step "check_copy" {
+  SELECT to_regtype('public."PersonGraph"') IS NOT NULL AS source_exists,
+         to_regtype('public."PersonGraphCopy"') IS NOT NULL AS copy_exists;
+}
+
+permutation "b_begin" "b_bind" "d_begin" "d_drop" "b_commit" "d_abort" "check"
+permutation "d_begin" "d_drop" "b_begin" "b_bind" "d_commit" "b_abort" "check"
+permutation "d_begin" "d_drop" "b_begin" "b_bind" "d_abort" "b_commit" "check"
+permutation "b_begin" "b_copy" "d_begin" "d_drop" "b_commit" "d_commit" "check_copy"
+permutation "d_begin" "d_drop" "b_begin" "b_copy" "d_commit" "b_abort" "check_copy"

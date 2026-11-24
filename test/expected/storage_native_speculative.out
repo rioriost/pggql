@@ -1,0 +1,39 @@
+Parsed test spec with 3 sessions
+
+starting permutation: b_lock c_insert w_insert b_release c_verify b_verify
+step b_lock: BEGIN; SELECT pg_advisory_xact_lock(180007, 1);
+pg_advisory_xact_lock
+---------------------
+                     
+(1 row)
+
+step c_insert: 
+  INSERT INTO public.native_speculative (id, properties)
+  SELECT '1', jsonb_build_object('payload', string_agg(md5(i::text), ''))
+  FROM generate_series(1,3000) AS i
+  ON CONFLICT ((public.native_speculative_key(id))) DO NOTHING;
+ <waiting ...>
+step w_insert: 
+  INSERT INTO public.native_speculative (id, properties) VALUES ('1', jsonb_build_object('winner', true))
+  ON CONFLICT DO NOTHING;
+
+step b_release: COMMIT;
+step c_insert: <... completed>
+step c_verify: 
+  DO $$ BEGIN
+    ASSERT current_setting('pggql.native_index_calls')::int >= 3;
+  END $$;
+
+step b_verify: 
+  DO $$
+  DECLARE toast_rows bigint;
+  BEGIN
+    ASSERT (SELECT count(*) FROM public.native_speculative) = 1;
+    ASSERT (SELECT properties FROM public.native_speculative) = jsonb_build_object('winner', true);
+    EXECUTE format('SELECT count(*) FROM %s',
+      (SELECT reltoastrelid::regclass FROM pg_class WHERE oid = 'public.native_speculative'::regclass))
+      INTO toast_rows;
+    ASSERT toast_rows = 0;
+  END;
+  $$;
+

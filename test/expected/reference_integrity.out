@@ -1,0 +1,131 @@
+Parsed test spec with 3 sessions
+
+starting permutation: d_begin d_delete i_begin i_edge d_commit i_commit check
+step d_begin: BEGIN;
+step d_delete: DELETE FROM gql_reference.nodes WHERE graph_id = 1 AND id = '2';
+step i_begin: BEGIN;
+step i_edge: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '10', '1', '2', 'LINK');
+ <waiting ...>
+step d_commit: COMMIT;
+step i_edge: <... completed>
+ERROR:  insert or update on table "elements" violates foreign key constraint "edge_target"
+step i_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql_reference.nodes) AS nodes,
+         (SELECT count(*) FROM gql_reference.edges) AS edges;
+
+nodes|edges
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: i_begin i_edge d_begin d_delete i_commit d_commit check
+step i_begin: BEGIN;
+step i_edge: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '10', '1', '2', 'LINK');
+
+step d_begin: BEGIN;
+step d_delete: DELETE FROM gql_reference.nodes WHERE graph_id = 1 AND id = '2'; <waiting ...>
+step i_commit: COMMIT;
+step d_delete: <... completed>
+ERROR:  update or delete on table "elements" violates RESTRICT setting of foreign key constraint "edge_target" on table "elements"
+step d_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql_reference.nodes) AS nodes,
+         (SELECT count(*) FROM gql_reference.edges) AS edges;
+
+nodes|edges
+-----+-----
+    2|    1
+(1 row)
+
+
+starting permutation: d_begin d_delete i_begin i_edge d_abort i_commit check
+step d_begin: BEGIN;
+step d_delete: DELETE FROM gql_reference.nodes WHERE graph_id = 1 AND id = '2';
+step i_begin: BEGIN;
+step i_edge: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '10', '1', '2', 'LINK');
+ <waiting ...>
+step d_abort: ROLLBACK;
+step i_edge: <... completed>
+step i_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql_reference.nodes) AS nodes,
+         (SELECT count(*) FROM gql_reference.edges) AS edges;
+
+nodes|edges
+-----+-----
+    2|    1
+(1 row)
+
+
+starting permutation: i_begin i_edge d_begin d_delete i_abort d_commit check
+step i_begin: BEGIN;
+step i_edge: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '10', '1', '2', 'LINK');
+
+step d_begin: BEGIN;
+step d_delete: DELETE FROM gql_reference.nodes WHERE graph_id = 1 AND id = '2'; <waiting ...>
+step i_abort: ROLLBACK;
+step d_delete: <... completed>
+step d_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql_reference.nodes) AS nodes,
+         (SELECT count(*) FROM gql_reference.edges) AS edges;
+
+nodes|edges
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: d_begin_rr d_delete i_begin_rr i_edge d_commit i_commit check
+step d_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_delete: DELETE FROM gql_reference.nodes WHERE graph_id = 1 AND id = '2';
+step i_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step i_edge: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '10', '1', '2', 'LINK');
+ <waiting ...>
+step d_commit: COMMIT;
+step i_edge: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step i_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql_reference.nodes) AS nodes,
+         (SELECT count(*) FROM gql_reference.edges) AS edges;
+
+nodes|edges
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: i_begin_rr i_edge d_begin_rr d_delete i_commit d_commit check
+step i_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step i_edge: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '10', '1', '2', 'LINK');
+
+step d_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_delete: DELETE FROM gql_reference.nodes WHERE graph_id = 1 AND id = '2'; <waiting ...>
+step i_commit: COMMIT;
+step d_delete: <... completed>
+ERROR:  update or delete on table "elements" violates RESTRICT setting of foreign key constraint "edge_target" on table "elements"
+step d_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql_reference.nodes) AS nodes,
+         (SELECT count(*) FROM gql_reference.edges) AS edges;
+
+nodes|edges
+-----+-----
+    2|    1
+(1 row)
+

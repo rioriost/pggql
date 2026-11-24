@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: MIT
+
+teardown
+{
+  SET client_min_messages = warning;
+  DO $$ BEGIN PERFORM gql.drop_graph('gql_native'); END $$;
+}
+
+session "reader"
+setup
+{
+  DO $$ BEGIN
+    PERFORM gql.create_node('gql_native') FROM generate_series(1, 3);
+    PERFORM gql.create_edge('gql_native', '2', '1', 'LINK');
+    PERFORM gql.create_edge('gql_native', '1', '12', 'LINK');
+    PERFORM gql.create_edge('gql_native', '2', '11', 'LINK') FROM generate_series(1, 32);
+    PERFORM gql.create_edge('gql_native', '11', '11', 'NOISE') FROM generate_series(1, 4096);
+  END $$;
+  ANALYZE gql_native.edges;
+}
+step "r_rr" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
+step "r_path"
+{
+  SELECT nodes::bigint[] AS path FROM gql.query('gql_native',
+    'MATCH ALL SHORTEST TRAIL p = (a)-[:LINK]->' || chr(123) || '1,4' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 2 AND GRAPH_ID(b) = 12 RETURN NODE_IDS(p)',
+    jsonb_build_object(), 1, 5) AS q(nodes gql.graphid[]);
+  SELECT nodes::bigint[] AS undirected FROM gql.query('gql_native',
+    'MATCH ANY SHORTEST WALK p = (a)-[:LINK]-*(b)
+     WHERE GRAPH_ID(a) = 2 AND GRAPH_ID(b) = 12 RETURN NODE_IDS(p)',
+    jsonb_build_object(), 1, 6) AS q(nodes gql.graphid[]);
+}
+step "r_commit" { COMMIT; }
+
+session "writer"
+step "w_replace"
+{
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '14');
+    PERFORM gql.create_edge('gql_native', '2', '12', 'LINK');
+  END $$;
+}
+step "w_vacuum" { VACUUM (FREEZE, ANALYZE) gql_native.edges; }
+
+permutation "r_rr" "r_path" "w_replace" "w_vacuum" "r_path" "r_commit" "r_path"

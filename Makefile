@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: MIT
+
+CONTAINER ?= container
+IMAGE ?= pggql-dev:pg18
+PG_IMAGE ?= docker.io/library/postgres:18.7-bookworm
+AGE_IMAGE ?= pggql-age:pg18-age1.8.0
+NEO4J_IMAGE ?= docker.io/library/neo4j:5.26.33-community
+NEO4J_BENCH_IMAGE ?= pggql-neo4j-bench:5.26.33
+TX_PGGQL_IMAGE ?= pggql-transaction:pg18
+TX_AGE_IMAGE ?= pggql-transaction:pg18-age1.8.0
+CPUS ?= 2
+MEMORY ?= 2g
+BENCH_NODES ?= 8192
+BENCH_FANOUT ?= 4096
+BENCH_SAMPLES ?= 10
+SHORTEST_WIDTH ?= 16
+SHORTEST_WARMUP ?= 10
+SHORTEST_SAMPLES ?= 30
+SHORTEST_BFS ?= auto
+SHORTEST_LAYER_EXPAND ?= auto
+SHORTEST_DIRECTION ?= out
+SHORTEST_BACKGROUND ?= 0
+SHORTEST_REACHABLE ?= 0
+SHORTEST_AGE_CACHE_PROBE ?= off
+SNB_PARAMETERS ?= 8
+SNB_WARMUP ?= 2
+SNB_SAMPLES ?= 6
+SNB_SUITE ?= core
+SNB_SCALE ?= 0.1
+SNB_PGGQL_EDGE_INDEXES ?= off
+LSQB_WARMUP ?= 2
+LSQB_SAMPLES ?= 6
+LSQB_SCALE ?= 0.1
+LSQB_PGGQL_EDGE_INDEXES ?= off
+LSQB_PGGQL_PROFILE ?= off
+LSQB_PGGQL_JOIN_MODE ?= default
+LSQB_PGGQL_WORK_MEM_MB ?=
+LSQB_PGGQL_FIXED_LEAF_COUNT ?= auto
+PATTERN_WIDTH ?= 16
+PATTERN_WARMUP ?= 10
+PATTERN_SAMPLES ?= 30
+TX_WARMUP ?= 120
+TX_SAMPLES ?= 1200
+TX_PGGQL_EDGE_INDEXES ?= off
+
+.DEFAULT_GOAL := help
+.PHONY: help image test bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
+
+help:
+	@printf '%s\n' \
+		'make image  Build the PostgreSQL 18 development image with Apple Container' \
+		'make test   Build and run SQL, isolation, and recovery suites in a disposable container' \
+		'make bench-expand  Compare indexed and chunk expansion in a disposable container' \
+		'make bench-rls  Measure node and edge row security in a disposable container' \
+		'make compare-images  Prepare Linux ARM64 Neo4j and Apache AGE images' \
+		'make compare-smoke   Check equivalent shortest-path cases in Neo4j and Apache AGE' \
+		'make bench-shortest  Compare warm bounded shortest-path latency across all three engines' \
+		'make bench-shortest-rls  Measure node and edge RLS cost for fixed-endpoint BFS' \
+		'make bench-snb  Compare an LDBC SNB Interactive v1 read subset (SNB_SCALE=0.1, 0.3 or 1)' \
+		'make bench-lsqb  Compare an LSQB read subset (LSQB_SCALE=0.1 or example)' \
+		'make bench-analytics  Compare BI-style aggregations on the LSQB projection (LSQB_SCALE=0.1 or example)' \
+		'make bench-patterns  Compare synthetic read patterns across all three engines' \
+		'make bench-transactions  Compare committed graph transactions at 1, 4 and 8 connections' \
+		'make psql   Open psql against a disposable, socket-only database' \
+		'make shell  Open a shell in the development image (no database started)'
+
+image:
+	$(CONTAINER) build --file Containerfile --tag "$(IMAGE)" \
+		--build-arg "PG_IMAGE=$(PG_IMAGE)" --cpus "$(CPUS)" --memory "$(MEMORY)" .
+
+test: image
+	$(CONTAINER) run --rm --cpus "$(CPUS)" --memory "$(MEMORY)" "$(IMAGE)"
+
+bench-expand bench-rls: image
+	$(CONTAINER) run --rm --cpus "$(CPUS)" --memory "$(MEMORY)" "$(IMAGE)" \
+		sh tools/test-container.sh psql -X -q --csv -v ON_ERROR_STOP=1 \
+		-v nodes="$(BENCH_NODES)" -v fanout="$(BENCH_FANOUT)" -v samples="$(BENCH_SAMPLES)" \
+		-f tools/$@.sql
+
+compare-images:
+	$(CONTAINER) build --file tools/Containerfile.age --platform linux/arm64 --tag "$(AGE_IMAGE)" \
+		--build-arg "PG_IMAGE=$(PG_IMAGE)" --cpus "$(CPUS)" --memory "$(MEMORY)" .
+	$(CONTAINER) image pull --platform linux/arm64 "$(NEO4J_IMAGE)"
+
+compare-smoke: compare-images
+	$(CONTAINER) run --rm --network none --platform linux/arm64 --interactive --cpus "$(CPUS)" --memory "$(MEMORY)" \
+		"$(AGE_IMAGE)" sh tools/test-container.sh psql -X -qAt -v ON_ERROR_STOP=1 < tools/compare-age.sql
+	$(CONTAINER) run --rm --network none --platform linux/arm64 --interactive --cpus "$(CPUS)" --memory "$(MEMORY)" \
+		--user neo4j --entrypoint /bin/bash "$(NEO4J_IMAGE)" -s < tools/compare-neo4j.sh
+
+compare-bench-images: image compare-images
+	$(CONTAINER) build --file tools/Containerfile.neo4j-bench --platform linux/arm64 --tag "$(NEO4J_BENCH_IMAGE)" \
+		--build-arg "NEO4J_IMAGE=$(NEO4J_IMAGE)" --cpus "$(CPUS)" --memory "$(MEMORY)" .
+
+bench-shortest: compare-bench-images
+	CONTAINER="$(CONTAINER)" SHORTEST_BFS="$(SHORTEST_BFS)" SHORTEST_BACKGROUND="$(SHORTEST_BACKGROUND)" \
+		SHORTEST_REACHABLE="$(SHORTEST_REACHABLE)" \
+		SHORTEST_AGE_CACHE_PROBE="$(SHORTEST_AGE_CACHE_PROBE)" SHORTEST_LAYER_EXPAND="$(SHORTEST_LAYER_EXPAND)" \
+		sh tools/bench-shortest.sh compare "$(IMAGE)" "$(CPUS)" "$(MEMORY)" \
+		"$(SHORTEST_WIDTH)" "$(SHORTEST_WARMUP)" "$(SHORTEST_SAMPLES)" "$(AGE_IMAGE)" "$(NEO4J_BENCH_IMAGE)"
+
+bench-snb: compare-bench-images
+	CONTAINER="$(CONTAINER)" python3 tools/bench-snb.py "$(IMAGE)" "$(AGE_IMAGE)" "$(NEO4J_BENCH_IMAGE)" \
+		"$(CPUS)" "$(MEMORY)" --suite "$(SNB_SUITE)" --scale "$(SNB_SCALE)" \
+		--pggql-edge-indexes "$(SNB_PGGQL_EDGE_INDEXES)" \
+		--parameters "$(SNB_PARAMETERS)" --warmup "$(SNB_WARMUP)" --samples "$(SNB_SAMPLES)"
+
+bench-lsqb bench-analytics: compare-bench-images
+	CONTAINER="$(CONTAINER)" python3 tools/bench-lsqb.py "$(IMAGE)" "$(AGE_IMAGE)" "$(NEO4J_BENCH_IMAGE)" \
+		--suite "$(if $(filter bench-analytics,$@),analytics,lsqb)" \
+		"$(CPUS)" "$(MEMORY)" --scale "$(LSQB_SCALE)" --warmup "$(LSQB_WARMUP)" \
+		--pggql-edge-indexes "$(LSQB_PGGQL_EDGE_INDEXES)" \
+		--samples "$(LSQB_SAMPLES)" --pggql-profile "$(LSQB_PGGQL_PROFILE)" \
+		--pggql-fixed-leaf-count "$(LSQB_PGGQL_FIXED_LEAF_COUNT)" \
+		--pggql-join-mode "$(LSQB_PGGQL_JOIN_MODE)"$(if $(LSQB_PGGQL_WORK_MEM_MB), \
+		--pggql-work-mem-mb "$(LSQB_PGGQL_WORK_MEM_MB)")
+
+bench-patterns: compare-bench-images
+	CONTAINER="$(CONTAINER)" python3 tools/bench-patterns.py "$(IMAGE)" "$(AGE_IMAGE)" "$(NEO4J_BENCH_IMAGE)" \
+		"$(CPUS)" "$(MEMORY)" --width "$(PATTERN_WIDTH)" \
+		--warmup "$(PATTERN_WARMUP)" --samples "$(PATTERN_SAMPLES)"
+
+bench-transactions: image compare-images
+	$(CONTAINER) build --file tools/Containerfile.pg-bench --platform linux/arm64 --tag "$(TX_PGGQL_IMAGE)" \
+		--build-arg "ENGINE_IMAGE=$(IMAGE)" --cpus "$(CPUS)" --memory "$(MEMORY)" .
+	$(CONTAINER) build --file tools/Containerfile.pg-bench --platform linux/arm64 --tag "$(TX_AGE_IMAGE)" \
+		--build-arg "ENGINE_IMAGE=$(AGE_IMAGE)" --cpus "$(CPUS)" --memory "$(MEMORY)" .
+	CONTAINER="$(CONTAINER)" python3 tools/bench-transactions.py "$(TX_PGGQL_IMAGE)" "$(TX_AGE_IMAGE)" "$(NEO4J_IMAGE)" \
+		"$(CPUS)" "$(MEMORY)" --warmup "$(TX_WARMUP)" --samples "$(TX_SAMPLES)" \
+		--pggql-edge-indexes "$(TX_PGGQL_EDGE_INDEXES)"
+
+bench-shortest-rls: image
+	CONTAINER="$(CONTAINER)" SHORTEST_DIRECTION="$(SHORTEST_DIRECTION)" SHORTEST_BACKGROUND="$(SHORTEST_BACKGROUND)" \
+		SHORTEST_REACHABLE="$(SHORTEST_REACHABLE)" \
+		sh tools/bench-shortest.sh rls "$(IMAGE)" "$(CPUS)" "$(MEMORY)" \
+		"$(SHORTEST_WIDTH)" "$(SHORTEST_WARMUP)" "$(SHORTEST_SAMPLES)"
+
+psql: image
+	$(CONTAINER) run --rm --cpus "$(CPUS)" --memory "$(MEMORY)" \
+		--interactive --tty "$(IMAGE)" sh tools/test-container.sh psql -X
+
+shell: image
+	$(CONTAINER) run --rm --cpus "$(CPUS)" --memory "$(MEMORY)" \
+		--interactive --tty "$(IMAGE)" bash

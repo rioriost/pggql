@@ -1,0 +1,3 @@
+-- SPDX-License-Identifier: MIT
+\set ECHO none
+record codec checks passed

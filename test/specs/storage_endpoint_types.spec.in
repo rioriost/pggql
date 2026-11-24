@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: MIT
+
+setup
+{
+  DO $$ BEGIN
+    PERFORM gql.execute_ddl('CREATE GRAPH endpoints ' || chr(123) ||
+        '(:Person), (:Other), (:Person)-[:LINK]->(:Person), (:Other)-[:LINK]->(:Person)' || chr(125));
+    PERFORM * FROM gql.execute('endpoints', 'INSERT (a:Person), (:Person) RETURN GRAPH_ID(a)')
+        AS t(id gql.graphid);
+  END $$;
+}
+
+teardown
+{
+  SET client_min_messages = warning;
+  DO $$ BEGIN PERFORM gql.drop_graph('endpoints'); END $$;
+}
+
+session "relabeler"
+step "r_begin" { BEGIN; }
+step "r_update" { UPDATE endpoints.nodes SET labels = ARRAY['Other'] WHERE id OPERATOR(gql.=) '1'; }
+step "r_commit" { COMMIT; }
+step "r_abort" { ROLLBACK; }
+
+session "inserter"
+step "i_begin" { BEGIN; }
+step "i_add" { SELECT gql.create_edge('endpoints', '1', '2', 'LINK') AS id; }
+step "i_commit" { COMMIT; }
+step "i_abort" { ROLLBACK; }
+
+session "observer"
+step "check"
+{
+  SELECT (SELECT labels FROM endpoints.nodes WHERE id OPERATOR(gql.=) '1') AS source_labels,
+         (SELECT count(*) FROM endpoints.edges) AS edges,
+         (SELECT count(*) FROM endpoints._edge_type_keys) AS type_keys,
+         (SELECT count(*) FROM endpoints._ids) AS reservations;
+}
+
+permutation "r_begin" "r_update" "i_begin" "i_add" "r_commit" "i_abort" "check"
+permutation "i_begin" "i_add" "r_begin" "r_update" "i_commit" "r_abort" "check"
+permutation "r_begin" "r_update" "i_begin" "i_add" "r_abort" "i_commit" "check"

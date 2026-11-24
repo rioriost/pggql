@@ -1,0 +1,846 @@
+Parsed test spec with 2 sessions
+
+starting permutation: a_begin a_update b_begin b_update a_commit b_read b_commit
+step a_begin: BEGIN;
+step a_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND n.value = 0 SET n.value = 1 RETURN n.value')
+    AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND CAST(n.value AS INTEGER) = 0 SET n.value = 2 RETURN n.value')
+    AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_read: 
+  SELECT value FROM gql.query('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_update b_rr b_read b_update a_commit b_rollback b_read
+step a_begin: BEGIN;
+step a_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND n.value = 0 SET n.value = 1 RETURN n.value')
+    AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step b_read: 
+  SELECT value FROM gql.query('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.value') AS t(value jsonb);
+
+value
+-----
+    0
+(1 row)
+
+step b_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND CAST(n.value AS INTEGER) = 0 SET n.value = 2 RETURN n.value')
+    AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_update: <... completed>
+ERROR:  could not serialize access due to concurrent update
+step b_rollback: ROLLBACK;
+step b_read: 
+  SELECT value FROM gql.query('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+
+starting permutation: a_begin a_update b_begin b_path_update a_commit b_read b_commit
+step a_begin: BEGIN;
+step a_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND n.value = 0 SET n.value = 1 RETURN n.value')
+    AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_path_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n WHERE n.value = 0)-[:LINK]->() WHERE GRAPH_ID(n) = 1
+     SET n.value = 2 RETURN n.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_path_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_read: 
+  SELECT value FROM gql.query('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_edge_update b_begin b_edge_update a_commit b_commit
+step a_begin: BEGIN;
+step a_edge_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:LINK]->() SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_edge_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (a)-[e:LINK WHERE e.value = 0]-(b), (b)-[e]-(a)
+     WHERE GRAPH_ID(a) = 2 SET e.value = 2 RETURN e.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_edge_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_update a_edge_update b_begin b_copy a_commit b_commit
+step a_begin: BEGIN;
+step a_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND n.value = 0 SET n.value = 1 RETURN n.value')
+    AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step a_edge_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:LINK]->() SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_copy: 
+  SELECT source_value, edge_value, ((path).nodes[1]).properties->'value' AS matched_node,
+         ((path).edges[1]).properties->'value' AS prior_edge
+  FROM gql.execute('gql_native',
+    'MATCH p = (a)-[e:LINK]->() SET e.from_node = a.value, e.from_edge = CAST(e.value AS INTEGER)
+     RETURN e.from_node, e.from_edge, p') AS t(source_value jsonb, edge_value jsonb, path gql.path_value);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_copy: <... completed>
+source_value|edge_value|matched_node|prior_edge
+------------+----------+------------+----------
+           0|         1|           0|         1
+(1 row)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_update b_begin b_quantified_update a_commit b_read b_commit
+step a_begin: BEGIN;
+step a_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND n.value = 0 SET n.value = 1 RETURN n.value')
+    AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_quantified_update: 
+  SELECT value FROM gql.execute('gql_native',
+     'MATCH WALK (n WHERE n.value = 0)-[:LINK]->' || chr(123) || '1' || chr(125) || '()
+      WHERE GRAPH_ID(n) = 1 SET n.value = 2 RETURN n.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_quantified_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_read: 
+  SELECT value FROM gql.query('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_update b_begin b_quantified_correlated_update a_commit b_read b_commit
+step a_begin: BEGIN;
+step a_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND n.value = 0 SET n.value = 1 RETURN n.value')
+    AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_quantified_correlated_update: 
+  SELECT value FROM gql.execute('gql_native',
+     'MATCH p = (n)-[:LINK WHERE n.value = 0 AND PATH_LENGTH(p) = 1]->' ||
+      chr(123) || '1' || chr(125) || '()
+      WHERE GRAPH_ID(n) = 1 SET n.value = 2 RETURN n.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_quantified_correlated_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_read: 
+  SELECT value FROM gql.query('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_update b_begin b_deferred_hop_update a_commit b_read b_commit
+step a_begin: BEGIN;
+step a_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND n.value = 0 SET n.value = 1 RETURN n.value')
+    AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_deferred_hop_update: 
+  SELECT value FROM gql.execute('gql_native',
+     'MATCH WALK p = ()<-[:LINK WHERE n.value = 0 AND PATH_LENGTH(p) = 1]-' ||
+      chr(123) || '1' || chr(125) || '(n)
+      WHERE GRAPH_ID(n) = 1 SET n.value = 2 RETURN n.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_deferred_hop_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_read: 
+  SELECT value FROM gql.query('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_update b_begin b_deferred_repeat_update a_commit b_read b_commit
+step a_begin: BEGIN;
+step a_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND n.value = 0 SET n.value = 1 RETURN n.value')
+    AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_deferred_repeat_update: 
+  SELECT value FROM gql.execute('gql_native',
+     'MATCH WALK p = () ( ()<-[:LINK]-() WHERE n.value = 0 AND PATH_LENGTH(p) = 1)' ||
+      chr(123) || '1' || chr(125) || '(n)
+      WHERE GRAPH_ID(n) = 1 SET n.value = 2 RETURN n.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_deferred_repeat_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_read: 
+  SELECT value FROM gql.query('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_update a_edge_update b_begin b_quantified_copy a_commit b_commit
+step a_begin: BEGIN;
+step a_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND n.value = 0 SET n.value = 1 RETURN n.value')
+    AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step a_edge_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:LINK]->() SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_quantified_copy: 
+  SELECT old_edge, edge_value FROM gql.execute('gql_native',
+     'MATCH WALK (a)-[e:LINK]->(b)-[:LINK]->' || chr(123) || '0' || chr(125) || '(b)
+      WHERE a.value = 0 SET e.previous = e.value, e.value = 2
+      RETURN e.previous, e.value') AS t(old_edge jsonb, edge_value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_quantified_copy: <... completed>
+old_edge|edge_value
+--------+----------
+       1|         2
+(1 row)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_shortest_update b_begin b_shortest_update a_commit b_shortest_read b_commit
+step a_begin: BEGIN;
+step a_shortest_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:RACE]->(b) WHERE GRAPH_ID(b) = 2 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_shortest_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ANY SHORTEST WALK (a)-[e:RACE]->(WHERE e.value = 0)-[:TAIL]->' ||
+      chr(123) || '0,1' || chr(125) || '(z)
+     WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(z) = 2 SET e.value = 2 RETURN e.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_shortest_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_shortest_read: 
+  SELECT id, properties->'value' AS value FROM gql_native.edges WHERE label = 'RACE' ORDER BY id;
+
+id|value
+--+-----
+11|    1
+12|    0
+(2 rows)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_shortest_update b_begin b_any_update a_commit b_shortest_read b_commit
+step a_begin: BEGIN;
+step a_shortest_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:RACE]->(b) WHERE GRAPH_ID(b) = 2 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_any_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ANY 2 WALK (a)-[e:RACE]->(WHERE e.value = 0)-[:TAIL]->' ||
+      chr(123) || '0,1' || chr(125) || '(z)
+     WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(z) = 2 SET e.value = 2 RETURN e.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_any_update: <... completed>
+value
+-----
+    2
+(1 row)
+
+step b_shortest_read: 
+  SELECT id, properties->'value' AS value FROM gql_native.edges WHERE label = 'RACE' ORDER BY id;
+
+id|value
+--+-----
+11|    1
+12|    2
+(2 rows)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_fixed_update b_begin b_fixed_update a_commit b_fixed_read b_commit
+step a_begin: BEGIN;
+step a_fixed_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:FIXED_RACE]->() WHERE GRAPH_ID(e) = 14 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_fixed_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH SHORTEST 1 ()-[e:FIXED_RACE]->(WHERE e.value = 0) SET e.value = 2 RETURN e.value')
+    AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_fixed_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_fixed_read: 
+  SELECT id, properties->'value' AS value FROM gql_native.edges WHERE label = 'FIXED_RACE' ORDER BY id;
+
+id|value
+--+-----
+14|    1
+15|    0
+(2 rows)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_fixed_update b_begin b_fixed_join_update a_commit b_fixed_read b_commit
+step a_begin: BEGIN;
+step a_fixed_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:FIXED_RACE]->() WHERE GRAPH_ID(e) = 14 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_fixed_join_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH SHORTEST 1 (a)-[e:FIXED_RACE]->(b),
+           (a)-[e:FIXED_RACE WHERE e.value = 0]->(b)
+     SET e.value = 2 RETURN e.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_fixed_join_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_fixed_read: 
+  SELECT id, properties->'value' AS value FROM gql_native.edges WHERE label = 'FIXED_RACE' ORDER BY id;
+
+id|value
+--+-----
+14|    1
+15|    0
+(2 rows)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_fixed_update b_begin b_fixed_correlated_update a_commit b_fixed_read b_commit
+step a_begin: BEGIN;
+step a_fixed_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:FIXED_RACE]->() WHERE GRAPH_ID(e) = 14 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_fixed_correlated_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH seed = (ref:Source),
+           SHORTEST 1 ()-[e:FIXED_RACE WHERE ref.value = 0 AND NODE_IDS(seed) = $source AND e.value = 0]->()
+     SET e.value = 2 RETURN e.value', jsonb_build_object('source', ARRAY[1])) AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_fixed_correlated_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_fixed_read: 
+  SELECT id, properties->'value' AS value FROM gql_native.edges WHERE label = 'FIXED_RACE' ORDER BY id;
+
+id|value
+--+-----
+14|    1
+15|    0
+(2 rows)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_fixed_update b_begin b_fixed_forward_update a_commit b_fixed_read b_commit
+step a_begin: BEGIN;
+step a_fixed_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:FIXED_RACE]->() WHERE GRAPH_ID(e) = 14 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_fixed_forward_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH SHORTEST 1 ()-[e:FIXED_RACE WHERE ref.value = 0 AND NODE_IDS(seed) = $source AND e.value = 0]->(),
+           seed = (ref:Source)
+     SET e.value = 2 RETURN e.value', jsonb_build_object('source', ARRAY[1])) AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_fixed_forward_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_fixed_read: 
+  SELECT id, properties->'value' AS value FROM gql_native.edges WHERE label = 'FIXED_RACE' ORDER BY id;
+
+id|value
+--+-----
+14|    1
+15|    0
+(2 rows)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_fixed_update b_begin b_fixed_witness_update a_commit b_fixed_read b_commit
+step a_begin: BEGIN;
+step a_fixed_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:FIXED_RACE]->() WHERE GRAPH_ID(e) = 14 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_fixed_witness_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH SHORTEST 1 (ref:Source)-[e:FIXED_RACE WHERE e.value = ref.value]->()
+     SET e.value = 2 RETURN e.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_fixed_witness_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_fixed_read: 
+  SELECT id, properties->'value' AS value FROM gql_native.edges WHERE label = 'FIXED_RACE' ORDER BY id;
+
+id|value
+--+-----
+14|    1
+15|    0
+(2 rows)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_fixed_update b_begin b_delete_pair a_commit b_rollback b_fixed_read
+step a_begin: BEGIN;
+step a_fixed_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:FIXED_RACE]->() WHERE GRAPH_ID(e) = 14 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_delete_pair: 
+  SELECT n FROM gql.execute('gql_native',
+    'MATCH (ref:Source)-[e:FIXED_RACE]->(z), (ref)-[f:FIXED_RACE]->(z)
+     WHERE GRAPH_ID(e) = 14 AND GRAPH_ID(f) = 15 DELETE e, f RETURN COUNT(*)') AS t(n bigint);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_delete_pair: <... completed>
+ERROR:  GQL DELETE could not delete every selected target
+step b_rollback: ROLLBACK;
+step b_fixed_read: 
+  SELECT id, properties->'value' AS value FROM gql_native.edges WHERE label = 'FIXED_RACE' ORDER BY id;
+
+id|value
+--+-----
+14|    1
+15|    0
+(2 rows)
+
+
+starting permutation: a_begin a_fixed_update b_begin b_quantified_edit_pair a_commit b_rollback b_fixed_read
+step a_begin: BEGIN;
+step a_fixed_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:FIXED_RACE]->() WHERE GRAPH_ID(e) = 14 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_quantified_edit_pair: 
+  SELECT n FROM gql.execute('gql_native',
+    'MATCH ANY SHORTEST (ref:Source)-[e:FIXED_RACE WHERE e.value = ref.value]->()-[:TAIL]->' ||
+      chr(123) || '0' || chr(125) || '(z), (ref)-[f:FIXED_RACE]->(z)
+     WHERE GRAPH_ID(f) = 15 SET e.value = 2, f.value = 3 RETURN COUNT(*)') AS t(n bigint);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_quantified_edit_pair: <... completed>
+ERROR:  GQL update could not modify every selected target
+step b_rollback: ROLLBACK;
+step b_fixed_read: 
+  SELECT id, properties->'value' AS value FROM gql_native.edges WHERE label = 'FIXED_RACE' ORDER BY id;
+
+id|value
+--+-----
+14|    1
+15|    0
+(2 rows)
+
+
+starting permutation: a_begin a_fixed_update b_begin b_fixed_page_update a_commit b_fixed_read b_commit
+step a_begin: BEGIN;
+step a_fixed_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH ()-[e:FIXED_RACE]->() WHERE GRAPH_ID(e) = 14 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+
+value
+-----
+    1
+(1 row)
+
+step b_begin: BEGIN;
+step b_fixed_page_update: 
+  SELECT ((path).edges[1]).properties->'value' AS value FROM gql.execute('gql_native',
+    'MATCH p = ()-[e:FIXED_RACE WHERE e.value = 0]->() ORDER BY GRAPH_ID(e) LIMIT 1
+     SET e.value = 2 RETURN p') AS t(path gql.path_value);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_fixed_page_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_fixed_read: 
+  SELECT id, properties->'value' AS value FROM gql_native.edges WHERE label = 'FIXED_RACE' ORDER BY id;
+
+id|value
+--+-----
+14|    1
+15|    0
+(2 rows)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_relabel b_begin b_label_update a_commit b_read b_commit
+step a_begin: BEGIN;
+step a_relabel: 
+  UPDATE gql_native.nodes SET labels = ARRAY['Source','Blocked'] WHERE id::bigint = 1;
+
+step b_begin: BEGIN;
+step b_label_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH WALK (n:Source|Alt) ((alias:!Blocked))-[:LINK|OTHER]->' || chr(123) || '1' || chr(125) || '()
+     SET alias.value = 2 RETURN n.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_label_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_read: 
+  SELECT value FROM gql.query('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.value') AS t(value jsonb);
+
+value
+-----
+    0
+(1 row)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_relabel b_begin b_labeled_where_update a_commit b_read b_commit
+step a_begin: BEGIN;
+step a_relabel: 
+  UPDATE gql_native.nodes SET labels = ARRAY['Source','Blocked'] WHERE id::bigint = 1;
+
+step b_begin: BEGIN;
+step b_labeled_where_update: 
+  SELECT value FROM gql.execute('gql_native',
+    'MATCH WALK (n:Source|Alt)-[:LINK|OTHER]->' || chr(123) || '1' || chr(125) || '()
+     WHERE n IS NOT LABELED Blocked SET n.value = 2 RETURN n.value') AS t(value jsonb);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_labeled_where_update: <... completed>
+value
+-----
+(0 rows)
+
+step b_read: 
+  SELECT value FROM gql.query('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.value') AS t(value jsonb);
+
+value
+-----
+    0
+(1 row)
+
+step b_commit: COMMIT;
+
+starting permutation: a_begin a_incident_insert b_begin b_detach a_commit b_commit b_detach_state
+step a_begin: BEGIN;
+step a_incident_insert: 
+  SELECT gql.create_edge('gql_native', '1', '2', 'NEW') AS id;
+
+id
+--
+16
+(1 row)
+
+step b_begin: BEGIN;
+step b_detach: 
+  SELECT id FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 DETACH DELETE n RETURN GRAPH_ID(n)') AS t(id gql.graphid);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_detach: <... completed>
+id
+--
+ 1
+(1 row)
+
+step b_commit: COMMIT;
+step b_detach_state: 
+  SELECT EXISTS (SELECT FROM gql_native.nodes WHERE id::bigint = 1) AS node_present,
+         count(*) AS incident, count(*) FILTER (WHERE label = 'NEW') AS inserted
+  FROM gql_native.edges WHERE source::bigint = 1 OR target::bigint = 1;
+
+node_present|incident|inserted
+------------+--------+--------
+f           |       0|       0
+(1 row)
+
+
+starting permutation: a_begin a_incident_insert b_rr b_detach a_commit b_rollback b_detach_state
+step a_begin: BEGIN;
+step a_incident_insert: 
+  SELECT gql.create_edge('gql_native', '1', '2', 'NEW') AS id;
+
+id
+--
+16
+(1 row)
+
+step b_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step b_detach: 
+  SELECT id FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 DETACH DELETE n RETURN GRAPH_ID(n)') AS t(id gql.graphid);
+ <waiting ...>
+step a_commit: COMMIT;
+step b_detach: <... completed>
+ERROR:  update or delete on table "nodes" violates RESTRICT setting of foreign key constraint "edge_source" on table "edges"
+step b_rollback: ROLLBACK;
+step b_detach_state: 
+  SELECT EXISTS (SELECT FROM gql_native.nodes WHERE id::bigint = 1) AS node_present,
+         count(*) AS incident, count(*) FILTER (WHERE label = 'NEW') AS inserted
+  FROM gql_native.edges WHERE source::bigint = 1 OR target::bigint = 1;
+
+node_present|incident|inserted
+------------+--------+--------
+t           |       7|       1
+(1 row)
+
+
+starting permutation: b_begin b_detach a_begin a_incident_insert b_commit a_rollback b_detach_state
+step b_begin: BEGIN;
+step b_detach: 
+  SELECT id FROM gql.execute('gql_native',
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 DETACH DELETE n RETURN GRAPH_ID(n)') AS t(id gql.graphid);
+
+id
+--
+ 1
+(1 row)
+
+step a_begin: BEGIN;
+step a_incident_insert: 
+  SELECT gql.create_edge('gql_native', '1', '2', 'NEW') AS id;
+ <waiting ...>
+step b_commit: COMMIT;
+step a_incident_insert: <... completed>
+ERROR:  edge endpoints must be visible nodes in the selected graph
+step a_rollback: ROLLBACK;
+step b_detach_state: 
+  SELECT EXISTS (SELECT FROM gql_native.nodes WHERE id::bigint = 1) AS node_present,
+         count(*) AS incident, count(*) FILTER (WHERE label = 'NEW') AS inserted
+  FROM gql_native.edges WHERE source::bigint = 1 OR target::bigint = 1;
+
+node_present|incident|inserted
+------------+--------+--------
+f           |       0|       0
+(1 row)
+

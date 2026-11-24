@@ -1,0 +1,67 @@
+Parsed test spec with 2 sessions
+
+starting permutation: r_begin r_path w_replace r_path r_commit
+step r_begin: BEGIN;
+step r_path: 
+  SELECT edges::bigint[] FROM gql.query('gql_native',
+    'MATCH p = ()-[:FIRST]->()<-[e:LAST]-() RETURN EDGE_IDS(p)') AS t(edges gql.graphid[]);
+
+edges  
+-------
+{11,12}
+(1 row)
+
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '12');
+    PERFORM gql.create_edge('gql_native', '10', '2', 'LAST');
+  END $$;
+
+step r_path: 
+  SELECT edges::bigint[] FROM gql.query('gql_native',
+    'MATCH p = ()-[:FIRST]->()<-[e:LAST]-() RETURN EDGE_IDS(p)') AS t(edges gql.graphid[]);
+
+edges  
+-------
+{11,13}
+(1 row)
+
+step r_commit: COMMIT;
+
+starting permutation: r_rr r_path w_replace w_vacuum r_path r_commit r_path
+step r_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step r_path: 
+  SELECT edges::bigint[] FROM gql.query('gql_native',
+    'MATCH p = ()-[:FIRST]->()<-[e:LAST]-() RETURN EDGE_IDS(p)') AS t(edges gql.graphid[]);
+
+edges  
+-------
+{11,12}
+(1 row)
+
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '12');
+    PERFORM gql.create_edge('gql_native', '10', '2', 'LAST');
+  END $$;
+
+step w_vacuum: VACUUM FREEZE gql_native.edges;
+step r_path: 
+  SELECT edges::bigint[] FROM gql.query('gql_native',
+    'MATCH p = ()-[:FIRST]->()<-[e:LAST]-() RETURN EDGE_IDS(p)') AS t(edges gql.graphid[]);
+
+edges  
+-------
+{11,12}
+(1 row)
+
+step r_commit: COMMIT;
+step r_path: 
+  SELECT edges::bigint[] FROM gql.query('gql_native',
+    'MATCH p = ()-[:FIRST]->()<-[e:LAST]-() RETURN EDGE_IDS(p)') AS t(edges gql.graphid[]);
+
+edges  
+-------
+{11,13}
+(1 row)
+

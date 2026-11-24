@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: MIT
+
+setup
+{
+  DO $$ BEGIN
+    PERFORM gql.execute_ddl('CREATE GRAPH like_source ' || chr(123) || ' (:Person) ' || chr(125));
+    PERFORM gql.execute_ddl('CREATE GRAPH open_like_source ANY');
+    PERFORM * FROM gql.execute('open_like_source',
+      'INSERT (:A)-[e:LINK]->() RETURN GRAPH_ID(e)') AS t(id gql.graphid);
+  END $$;
+}
+
+teardown
+{
+  DROP SCHEMA IF EXISTS like_source CASCADE;
+  DROP DOMAIN IF EXISTS public.derived;
+  DROP SCHEMA IF EXISTS open_like_source CASCADE;
+  DROP SCHEMA IF EXISTS open_derived CASCADE;
+}
+
+session "derive"
+step "l_begin" { BEGIN; }
+step "l_derive" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE derived LIKE like_source'); END $$; }
+step "l_repeat" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
+step "l_snapshot" { SELECT count(*) FROM open_like_source.nodes; }
+step "l_infer" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH open_derived LIKE open_like_source'); END $$; }
+step "l_commit" { COMMIT; }
+step "l_abort" { ROLLBACK; }
+
+session "drop"
+setup { SET client_min_messages = warning; }
+step "d_begin" { BEGIN; }
+step "d_drop" { DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH like_source'); END $$; }
+step "d_drop_open" { DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH open_like_source'); END $$; }
+step "d_update" {
+  DO $$ BEGIN
+    UPDATE open_like_source.nodes SET labels = ARRAY['B'] WHERE labels = ARRAY['A'];
+    UPDATE open_like_source.edges SET label = 'NEW_LINK';
+  END $$;
+}
+step "d_commit" { COMMIT; }
+
+session "observer"
+step "check" {
+  SELECT to_regnamespace('like_source') IS NOT NULL AS source_exists,
+         to_regtype('public.derived') IS NOT NULL AS type_exists;
+}
+step "check_inferred" {
+  SELECT position(':A' IN _type_declaration) > 0 AS old_node,
+         position(':LINK' IN _type_declaration) > 0 AS old_edge
+    FROM open_derived._graph;
+}
+step "check_independent" {
+  SELECT to_regnamespace('open_like_source') IS NULL AS source_dropped,
+         to_regnamespace('open_derived') IS NOT NULL AS derived_exists;
+}
+
+permutation "l_begin" "l_derive" "d_begin" "d_drop" "l_commit" "d_commit" "check"
+permutation "d_begin" "d_drop" "l_begin" "l_derive" "d_commit" "l_abort" "check"
+permutation "l_repeat" "l_snapshot" "d_update" "l_infer" "l_commit" "check_inferred"
+permutation "l_begin" "l_infer" "d_begin" "d_drop_open" "l_commit" "d_commit" "check_independent"

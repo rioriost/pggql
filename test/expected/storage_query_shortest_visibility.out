@@ -1,0 +1,134 @@
+Parsed test spec with 2 sessions
+
+starting permutation: r_begin r_read r_bfs w_replace r_read r_bfs r_commit
+step r_begin: BEGIN;
+step r_read: 
+  EXECUTE shortest_cycle(5);
+  SET pg_gql.enable_shortest_bfs = off;
+  EXECUTE shortest_cycle(1000);
+  SET pg_gql.enable_shortest_bfs = on;
+
+id
+--
+ 2
+(1 row)
+
+id
+--
+ 2
+(1 row)
+
+step r_bfs: EXECUTE shortest_bfs;
+id
+--
+ 2
+(1 row)
+
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '11');
+    PERFORM gql.create_edge('gql_native', '1', '1', 'LINK');
+    PERFORM gql.create_edge('gql_native', '2', '12', 'LINK');
+  END $$;
+
+step r_read: 
+  EXECUTE shortest_cycle(5);
+  SET pg_gql.enable_shortest_bfs = off;
+  EXECUTE shortest_cycle(1000);
+  SET pg_gql.enable_shortest_bfs = on;
+
+id
+--
+ 1
+(1 row)
+
+id
+--
+ 1
+(1 row)
+
+step r_bfs: EXECUTE shortest_bfs;
+id
+--
+ 1
+(1 row)
+
+step r_commit: COMMIT;
+
+starting permutation: r_rr r_read r_bfs w_replace w_vacuum r_read r_bfs r_commit r_read r_bfs
+step r_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step r_read: 
+  EXECUTE shortest_cycle(5);
+  SET pg_gql.enable_shortest_bfs = off;
+  EXECUTE shortest_cycle(1000);
+  SET pg_gql.enable_shortest_bfs = on;
+
+id
+--
+ 2
+(1 row)
+
+id
+--
+ 2
+(1 row)
+
+step r_bfs: EXECUTE shortest_bfs;
+id
+--
+ 2
+(1 row)
+
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '11');
+    PERFORM gql.create_edge('gql_native', '1', '1', 'LINK');
+    PERFORM gql.create_edge('gql_native', '2', '12', 'LINK');
+  END $$;
+
+step w_vacuum: VACUUM FREEZE gql_native.edges;
+step r_read: 
+  EXECUTE shortest_cycle(5);
+  SET pg_gql.enable_shortest_bfs = off;
+  EXECUTE shortest_cycle(1000);
+  SET pg_gql.enable_shortest_bfs = on;
+
+id
+--
+ 2
+(1 row)
+
+id
+--
+ 2
+(1 row)
+
+step r_bfs: EXECUTE shortest_bfs;
+id
+--
+ 2
+(1 row)
+
+step r_commit: COMMIT;
+step r_read: 
+  EXECUTE shortest_cycle(5);
+  SET pg_gql.enable_shortest_bfs = off;
+  EXECUTE shortest_cycle(1000);
+  SET pg_gql.enable_shortest_bfs = on;
+
+id
+--
+ 1
+(1 row)
+
+id
+--
+ 1
+(1 row)
+
+step r_bfs: EXECUTE shortest_bfs;
+id
+--
+ 1
+(1 row)
+

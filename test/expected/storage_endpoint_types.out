@@ -1,0 +1,77 @@
+Parsed test spec with 3 sessions
+
+starting permutation: r_begin r_update i_begin i_add r_commit i_abort check
+step r_begin: BEGIN;
+step r_update: UPDATE endpoints.nodes SET labels = ARRAY['Other'] WHERE id OPERATOR(gql.=) '1';
+step i_begin: BEGIN;
+step i_add: SELECT gql.create_edge('endpoints', '1', '2', 'LINK') AS id; <waiting ...>
+step r_commit: COMMIT;
+step i_add: <... completed>
+id
+--
+ 3
+(1 row)
+
+step i_abort: ROLLBACK;
+step check: 
+  SELECT (SELECT labels FROM endpoints.nodes WHERE id OPERATOR(gql.=) '1') AS source_labels,
+         (SELECT count(*) FROM endpoints.edges) AS edges,
+         (SELECT count(*) FROM endpoints._edge_type_keys) AS type_keys,
+         (SELECT count(*) FROM endpoints._ids) AS reservations;
+
+source_labels|edges|type_keys|reservations
+-------------+-----+---------+------------
+{Other}      |    0|        0|           2
+(1 row)
+
+
+starting permutation: i_begin i_add r_begin r_update i_commit r_abort check
+step i_begin: BEGIN;
+step i_add: SELECT gql.create_edge('endpoints', '1', '2', 'LINK') AS id;
+id
+--
+ 3
+(1 row)
+
+step r_begin: BEGIN;
+step r_update: UPDATE endpoints.nodes SET labels = ARRAY['Other'] WHERE id OPERATOR(gql.=) '1'; <waiting ...>
+step i_commit: COMMIT;
+step r_update: <... completed>
+ERROR:  update or delete on table "nodes" violates RESTRICT setting of foreign key constraint "edge_source_type" on table "_edge_type_keys"
+step r_abort: ROLLBACK;
+step check: 
+  SELECT (SELECT labels FROM endpoints.nodes WHERE id OPERATOR(gql.=) '1') AS source_labels,
+         (SELECT count(*) FROM endpoints.edges) AS edges,
+         (SELECT count(*) FROM endpoints._edge_type_keys) AS type_keys,
+         (SELECT count(*) FROM endpoints._ids) AS reservations;
+
+source_labels|edges|type_keys|reservations
+-------------+-----+---------+------------
+{Person}     |    1|        1|           3
+(1 row)
+
+
+starting permutation: r_begin r_update i_begin i_add r_abort i_commit check
+step r_begin: BEGIN;
+step r_update: UPDATE endpoints.nodes SET labels = ARRAY['Other'] WHERE id OPERATOR(gql.=) '1';
+step i_begin: BEGIN;
+step i_add: SELECT gql.create_edge('endpoints', '1', '2', 'LINK') AS id; <waiting ...>
+step r_abort: ROLLBACK;
+step i_add: <... completed>
+id
+--
+ 3
+(1 row)
+
+step i_commit: COMMIT;
+step check: 
+  SELECT (SELECT labels FROM endpoints.nodes WHERE id OPERATOR(gql.=) '1') AS source_labels,
+         (SELECT count(*) FROM endpoints.edges) AS edges,
+         (SELECT count(*) FROM endpoints._edge_type_keys) AS type_keys,
+         (SELECT count(*) FROM endpoints._ids) AS reservations;
+
+source_labels|edges|type_keys|reservations
+-------------+-----+---------+------------
+{Person}     |    1|        1|           3
+(1 row)
+

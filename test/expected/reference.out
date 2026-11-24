@@ -1,0 +1,113 @@
+-- SPDX-License-Identifier: MIT
+\pset format unaligned
+\pset tuples_only on
+CREATE EXTENSION pg_gql;
+\set ECHO none
+SET search_path = pg_catalog, gql_reference, gql;
+INSERT INTO gql_reference.graphs VALUES (1, 'one'), (2, 'two');
+INSERT INTO gql_reference.nodes (graph_id, id)
+VALUES (1, '1'), (1, '2'), (1, '3'), (2, '1'), (2, '4');
+INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+VALUES (1, '10', '1', '2', 'LINK'),
+       (1, '11', '1', '2', 'LINK'),
+       (1, '12', '2', '3', 'LINK'),
+       (1, '13', '1', '1', 'LOOP'),
+       (1, '14', '3', '1', 'LINK');
+SELECT depth, node_id, edge_ids
+FROM gql_reference.walk(1, '1', 3) ORDER BY depth, edge_ids;
+0|1|{}
+1|2|{10}
+1|2|{11}
+1|1|{13}
+2|3|{10,12}
+2|3|{11,12}
+2|2|{13,10}
+2|2|{13,11}
+2|1|{13,13}
+3|1|{10,12,14}
+3|1|{11,12,14}
+3|3|{13,10,12}
+3|3|{13,11,12}
+3|2|{13,13,10}
+3|2|{13,13,11}
+3|1|{13,13,13}
+SELECT depth, node_id, edge_ids
+FROM gql_reference.walk(1, '1', 1, 'in') ORDER BY depth, edge_ids;
+0|1|{}
+1|1|{13}
+1|3|{14}
+SELECT depth, node_id, edge_ids FROM gql_reference.walk(2, '1', 3);
+0|1|{}
+SELECT count(*) AS missing_start FROM gql_reference.walk(1, '4', 3);
+0
+SELECT count(*) AS edge_is_not_a_node FROM gql_reference.walk(1, '10', 1);
+0
+SELECT * FROM gql_reference.walk(1, '1', 4);
+ERROR:  reference walk hop limit must be between 0 and 3
+CONTEXT:  PL/pgSQL function walk(bigint,graphid,integer,text) line 13 at RAISE
+SELECT * FROM gql_reference.walk(1, '1', 1, 'both');
+ERROR:  reference walk direction must be out or in
+CONTEXT:  PL/pgSQL function walk(bigint,graphid,integer,text) line 17 at RAISE
+SELECT * FROM gql_reference.walk(1, '1', NULL);
+ERROR:  reference walk arguments must not be null
+CONTEXT:  PL/pgSQL function walk(bigint,graphid,integer,text) line 5 at RAISE
+SELECT * FROM gql_reference.walk(0, '1', 1);
+ERROR:  reference graph ID must be positive
+CONTEXT:  PL/pgSQL function walk(bigint,graphid,integer,text) line 9 at RAISE
+INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+VALUES (1, '15', '1', '4', 'CROSS_GRAPH');
+ERROR:  insert or update on table "elements" violates foreign key constraint "edge_target"
+DETAIL:  Key (graph_id, target)=(1, 4) is not present in table "elements".
+INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+VALUES (1, '15', '10', '1', 'EDGE_ENDPOINT');
+ERROR:  insert or update on table "elements" violates foreign key constraint "edge_source"
+DETAIL:  Key (graph_id, source)=(1, 10) is not present in table "elements".
+INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+VALUES (1, '1', '1', '2', 'ID_COLLISION');
+ERROR:  duplicate key value violates unique constraint "elements_pkey"
+DETAIL:  Key (graph_id, id)=(1, 1) already exists.
+UPDATE gql_reference.edges SET target = '3' WHERE graph_id = 1 AND id = '10';
+ERROR:  reference identity and endpoints are immutable
+CONTEXT:  PL/pgSQL function gql_reference.prevent_relink() line 5 at RAISE
+UPDATE gql_reference.nodes SET id = '5' WHERE graph_id = 2 AND id = '4';
+ERROR:  reference identity and endpoints are immutable
+CONTEXT:  PL/pgSQL function gql_reference.prevent_relink() line 5 at RAISE
+DELETE FROM gql_reference.nodes WHERE graph_id = 1 AND id = '2';
+ERROR:  update or delete on table "elements" violates RESTRICT setting of foreign key constraint "edge_source" on table "elements"
+DETAIL:  Key (graph_id, node_id)=(1, 2) is referenced from table "elements".
+DELETE FROM gql_reference.graphs WHERE graph_id = 1;
+ERROR:  update or delete on table "graphs" violates RESTRICT setting of foreign key constraint "elements_graph_id_fkey" on table "elements"
+DETAIL:  Key (graph_id)=(1) is referenced from table "elements".
+BEGIN;
+SAVEPOINT before_delete;
+DELETE FROM gql_reference.edges WHERE graph_id = 1 AND id = '10';
+SELECT edge_ids FROM gql_reference.walk(1, '1', 1) ORDER BY edge_ids;
+{}
+{11}
+{13}
+ROLLBACK TO before_delete;
+SELECT edge_ids FROM gql_reference.walk(1, '1', 1) ORDER BY edge_ids;
+{}
+{10}
+{11}
+{13}
+UPDATE gql_reference.nodes SET properties = '{"city":"Tokyo","nullable":null}'
+WHERE graph_id = 1 AND id = '1';
+SELECT properties->>'city', properties ? 'nullable', properties ? 'missing'
+FROM gql_reference.nodes WHERE graph_id = 1 AND id = '1';
+Tokyo|t|f
+ROLLBACK;
+SELECT properties FROM gql_reference.nodes WHERE graph_id = 1 AND id = '1';
+{}
+BEGIN;
+DELETE FROM gql_reference.edges WHERE graph_id = 1 AND (source = '1' OR target = '1');
+DELETE FROM gql_reference.nodes WHERE graph_id = 1 AND id = '1';
+SELECT count(*) AS deleted_start FROM gql_reference.walk(1, '1', 3);
+0
+ROLLBACK;
+SELECT count(*) AS restored_walks FROM gql_reference.walk(1, '1', 3);
+16
+SET client_min_messages = warning;
+DROP SCHEMA gql_reference CASCADE;
+RESET search_path;
+DROP EXTENSION pg_gql;

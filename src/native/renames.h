@@ -1,0 +1,65 @@
+/* SPDX-License-Identifier: MIT */
+
+#ifndef PG_GQL_NATIVE_RENAMES_H
+#define PG_GQL_NATIVE_RENAMES_H
+
+#define heap_setscanlimits gql_heap_setscanlimits
+#define heap_prepare_pagescan gql_heap_prepare_pagescan
+#define heap_beginscan gql_heap_beginscan
+#define heap_rescan gql_heap_rescan
+#define heap_endscan gql_heap_endscan
+#define heap_getnext gql_heap_getnext
+#define heap_getnextslot gql_heap_getnextslot
+#define heap_set_tidrange gql_heap_set_tidrange
+#define heap_getnextslot_tidrange gql_heap_getnextslot_tidrange
+#define heap_fetch gql_heap_fetch
+#define heap_hot_search_buffer gql_heap_hot_search_buffer
+#define heap_get_latest_tid gql_heap_get_latest_tid
+#define UpdateXmaxHintBits gql_UpdateXmaxHintBits
+#define GetBulkInsertState gql_GetBulkInsertState
+#define FreeBulkInsertState gql_FreeBulkInsertState
+#define ReleaseBulkInsertStatePin gql_ReleaseBulkInsertStatePin
+#define heap_insert gql_heap_insert
+#define heap_multi_insert gql_heap_multi_insert
+#define simple_heap_insert gql_simple_heap_insert
+#define compute_infobits gql_compute_infobits
+#define heap_delete gql_heap_delete
+#define simple_heap_delete gql_simple_heap_delete
+#define heap_update gql_heap_update
+#define simple_heap_update gql_simple_heap_update
+#define heap_lock_tuple gql_heap_lock_tuple
+#define heap_finish_speculative gql_heap_finish_speculative
+#define heap_abort_speculative gql_heap_abort_speculative
+#define heap_inplace_lock gql_heap_inplace_lock
+#define heap_inplace_update_and_unlock gql_heap_inplace_update_and_unlock
+#define heap_inplace_unlock gql_heap_inplace_unlock
+#define heap_prepare_freeze_tuple gql_heap_prepare_freeze_tuple
+#define heap_pre_freeze_checks gql_heap_pre_freeze_checks
+#define heap_freeze_prepared_tuples gql_heap_freeze_prepared_tuples
+#define heap_freeze_tuple gql_heap_freeze_tuple
+#define MultiXactIdGetUpdateXid gql_MultiXactIdGetUpdateXid
+#define HeapTupleGetUpdateXid gql_HeapTupleGetUpdateXid
+#define heap_tuple_needs_eventual_freeze gql_heap_tuple_needs_eventual_freeze
+#define heap_tuple_should_freeze gql_heap_tuple_should_freeze
+#define HeapTupleHeaderAdvanceConflictHorizon gql_HeapTupleHeaderAdvanceConflictHorizon
+#define heap_index_delete_tuples gql_heap_index_delete_tuples
+#define log_heap_visible gql_log_heap_visible
+#define log_heap_new_cid gql_log_heap_new_cid
+#define HeapCheckForSerializableConflictOut gql_HeapCheckForSerializableConflictOut
+#define bitmapheap_stream_read_next gql_bitmapheap_stream_read_next
+
+#define begin_heap_rewrite gql_begin_heap_rewrite
+#define end_heap_rewrite gql_end_heap_rewrite
+#define rewrite_heap_tuple gql_rewrite_heap_tuple
+#define rewrite_heap_dead_tuple gql_rewrite_heap_dead_tuple
+#define heap_xlog_logical_rewrite gql_heap_xlog_logical_rewrite
+#define CheckPointLogicalRewriteHeap gql_CheckPointLogicalRewriteHeap
+
+#define GetHeapamTableAmRoutine gql_GetHeapamTableAmRoutine
+#define heap_tableam_handler gql_heap_tableam_handler
+#define TTSOpsBufferHeapTuple GqlTTSOps
+#define ExecStoreBufferHeapTuple gql_StoreBufferHeapTuple
+#define ExecStorePinnedBufferHeapTuple gql_StorePinnedBufferHeapTuple
+#define ExecStoreHeapTuple gql_StoreHeapTuple
+
+#endif

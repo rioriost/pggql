@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+comment = 'pggql transactional graph storage; no GQL execution yet'
+default_version = '0.1.0'
+module_pathname = '$libdir/pg_gql'
+relocatable = false
+schema = 'gql'
+superuser = true
+trusted = false

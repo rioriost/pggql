@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: MIT
+
+teardown
+{
+  SET client_min_messages = warning;
+  DROP SCHEMA gql_reference CASCADE;
+}
+
+session "reader"
+setup
+{
+  INSERT INTO gql_reference.graphs VALUES (1, 'one');
+  INSERT INTO gql_reference.nodes (graph_id, id) VALUES (1, '1'), (1, '2');
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '10', '1', '2', 'LINK');
+}
+step "r_begin" { BEGIN; }
+step "r_begin_rr" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
+step "r_before"
+{
+  SELECT depth, node_id, edge_ids FROM gql_reference.walk(1, '1', 1)
+  ORDER BY depth, edge_ids;
+}
+step "r_after"
+{
+  SELECT depth, node_id, edge_ids FROM gql_reference.walk(1, '1', 1)
+  ORDER BY depth, edge_ids;
+}
+step "r_commit" { COMMIT; }
+
+session "writer"
+setup { SET search_path = pg_catalog, gql_reference, gql; }
+step "w_begin" { BEGIN; }
+step "w_delete" { DELETE FROM gql_reference.edges WHERE graph_id = 1 AND id = '10'; }
+step "w_insert"
+{
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '11', '1', '2', 'LINK');
+}
+step "w_own"
+{
+  SELECT depth, node_id, edge_ids FROM gql_reference.walk(1, '1', 1)
+  ORDER BY depth, edge_ids;
+}
+step "w_commit" { COMMIT; }
+step "w_abort" { ROLLBACK; }
+step "w_vacuum" { VACUUM FREEZE gql_reference.elements; }
+
+permutation "r_begin" "w_begin" "w_delete" "w_insert" "r_before" "w_commit" "r_after" "r_commit"
+permutation "r_begin_rr" "r_before" "w_begin" "w_delete" "w_insert" "w_commit" "w_vacuum" "r_after" "r_commit"
+permutation "r_begin" "w_begin" "w_delete" "w_own" "r_before" "w_abort" "r_after" "r_commit"

@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: MIT
+# chr() avoids the isolation lexer's SQL block delimiters in the quantifier.
+
+teardown
+{
+  SET client_min_messages = warning;
+  DO $$ BEGIN PERFORM gql.drop_graph('gql_native'); END $$;
+}
+
+session "reader"
+setup
+{
+  SET pg_gql.enable_shortest_bfs = on;
+  SET pg_gql.enable_shortest_layer_expand = on;
+  DO $$ BEGIN
+    PERFORM gql.create_edge('gql_native', '1', '2', 'LINK');
+    PERFORM gql.create_edge('gql_native', '2', '1', 'LINK');
+    PERFORM gql.create_node('gql_native');
+    PERFORM gql.create_edge('gql_native', '1', '12', 'LINK');
+  END $$;
+  PREPARE shortest_bfs AS
+  SELECT CASE WHEN (hops = 2 AND nodes::bigint[] = ARRAY[2,1,12]::bigint[]
+    AND edges::bigint[] = ARRAY[11,13]::bigint[])
+    OR (hops = 1 AND nodes::bigint[] = ARRAY[2,12]::bigint[] AND edges::bigint[] = ARRAY[15]::bigint[])
+    THEN hops ELSE -1 END AS id FROM gql.query('gql_native',
+    'MATCH ALL SHORTEST WALK p = (a)-[:LINK]->' || chr(123) || '1,8' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 2 AND GRAPH_ID(b) = 12 RETURN PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p)',
+    jsonb_build_object(),1,5) AS t(hops integer,nodes gql.graphid[],edges gql.graphid[]);
+  PREPARE shortest_cycle(integer) AS
+  SELECT CASE WHEN (hops = 2 AND nodes::bigint[] = ARRAY[1,2,1]::bigint[]
+    AND edges::bigint[] = ARRAY[10,11]::bigint[])
+    OR (hops = 1 AND nodes::bigint[] = ARRAY[1,1]::bigint[] AND edges::bigint[] = ARRAY[14]::bigint[])
+    THEN hops ELSE -1 END AS id FROM gql.query('gql_native',
+    'MATCH ALL SHORTEST WALK p = (a)-[:LINK]->' || chr(123) || '1,8' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 1 RETURN PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p)',
+    jsonb_build_object(),1,$1) AS t(hops integer,nodes gql.graphid[],edges gql.graphid[]);
+}
+step "r_begin" { BEGIN; }
+step "r_rr" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
+step "r_read"
+{
+  EXECUTE shortest_cycle(5);
+  SET pg_gql.enable_shortest_bfs = off;
+  EXECUTE shortest_cycle(1000);
+  SET pg_gql.enable_shortest_bfs = on;
+}
+# Five states fit the BFS reads, but not enumeration.
+step "r_bfs" { EXECUTE shortest_bfs; }
+step "r_commit" { COMMIT; }
+teardown { DEALLOCATE shortest_bfs; DEALLOCATE shortest_cycle; }
+
+session "writer"
+step "w_replace"
+{
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '11');
+    PERFORM gql.create_edge('gql_native', '1', '1', 'LINK');
+    PERFORM gql.create_edge('gql_native', '2', '12', 'LINK');
+  END $$;
+}
+step "w_vacuum" { VACUUM FREEZE gql_native.edges; }
+
+permutation "r_begin" "r_read" "r_bfs" "w_replace" "r_read" "r_bfs" "r_commit"
+permutation "r_rr" "r_read" "r_bfs" "w_replace" "w_vacuum" "r_read" "r_bfs" "r_commit" "r_read" "r_bfs"

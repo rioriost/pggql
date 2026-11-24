@@ -1,0 +1,129 @@
+Parsed test spec with 3 sessions
+
+starting permutation: a_begin a_graph b_begin b_graph a_commit b_commit check
+step a_begin: BEGIN;
+step a_graph: DO $$ BEGIN PERFORM gql.create_graph('conditional_graph'); END $$;
+step b_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step b_graph: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH IF NOT EXISTS conditional_graph ' || chr(123) || ' (:B) ' || chr(125)); END $$; <waiting ...>
+step a_commit: COMMIT;
+step b_graph: <... completed>
+step b_commit: COMMIT;
+step check: TABLE conditional_state;
+type_label|graph_kind
+----------+----------
+-         |open      
+(1 row)
+
+
+starting permutation: a_begin a_graph b_begin b_graph a_abort b_commit check
+step a_begin: BEGIN;
+step a_graph: DO $$ BEGIN PERFORM gql.create_graph('conditional_graph'); END $$;
+step b_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step b_graph: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH IF NOT EXISTS conditional_graph ' || chr(123) || ' (:B) ' || chr(125)); END $$; <waiting ...>
+step a_abort: ROLLBACK;
+step b_graph: <... completed>
+step b_commit: COMMIT;
+step check: TABLE conditional_state;
+type_label|graph_kind
+----------+----------
+-         |closed    
+(1 row)
+
+
+starting permutation: a_begin a_type b_begin b_type a_commit b_commit check
+step a_begin: BEGIN;
+step a_type: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE conditional_type ' || chr(123) || ' (:A) ' || chr(125)); END $$;
+step b_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step b_type: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE IF NOT EXISTS public.conditional_type ' || chr(123) || ' (:B) ' || chr(125)); END $$; <waiting ...>
+step a_commit: COMMIT;
+step b_type: <... completed>
+step b_commit: COMMIT;
+step check: TABLE conditional_state;
+type_label|graph_kind
+----------+----------
+A         |-         
+(1 row)
+
+
+starting permutation: a_begin a_type b_begin b_type a_abort b_commit check
+step a_begin: BEGIN;
+step a_type: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE conditional_type ' || chr(123) || ' (:A) ' || chr(125)); END $$;
+step b_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step b_type: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE IF NOT EXISTS public.conditional_type ' || chr(123) || ' (:B) ' || chr(125)); END $$; <waiting ...>
+step a_abort: ROLLBACK;
+step b_type: <... completed>
+step b_commit: COMMIT;
+step check: TABLE conditional_state;
+type_label|graph_kind
+----------+----------
+B         |-         
+(1 row)
+
+
+starting permutation: a_graph a_begin a_drop_graph b_drop_graph a_commit check
+step a_graph: DO $$ BEGIN PERFORM gql.create_graph('conditional_graph'); END $$;
+step a_begin: BEGIN;
+step a_drop_graph: DO $$ BEGIN PERFORM gql.drop_graph('conditional_graph'); END $$;
+step b_drop_graph: DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH IF EXISTS conditional_graph'); END $$; <waiting ...>
+step a_commit: COMMIT;
+step b_drop_graph: <... completed>
+step check: TABLE conditional_state;
+type_label|graph_kind
+----------+----------
+-         |-         
+(1 row)
+
+
+starting permutation: a_type a_begin a_drop_type b_drop_type a_commit check
+step a_type: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE conditional_type ' || chr(123) || ' (:A) ' || chr(125)); END $$;
+step a_begin: BEGIN;
+step a_drop_type: DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH TYPE conditional_type'); END $$;
+step b_drop_type: DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH TYPE IF EXISTS public.conditional_type'); END $$; <waiting ...>
+step a_commit: COMMIT;
+step b_drop_type: <... completed>
+step check: TABLE conditional_state;
+type_label|graph_kind
+----------+----------
+-         |-         
+(1 row)
+
+
+starting permutation: a_begin a_graph b_replace_graph a_commit check
+step a_begin: BEGIN;
+step a_graph: DO $$ BEGIN PERFORM gql.create_graph('conditional_graph'); END $$;
+step b_replace_graph: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE OR REPLACE GRAPH conditional_graph ' || chr(123) || ' (:B) ' || chr(125)); END $$; <waiting ...>
+step a_commit: COMMIT;
+step b_replace_graph: <... completed>
+step check: TABLE conditional_state;
+type_label|graph_kind
+----------+----------
+-         |closed    
+(1 row)
+
+
+starting permutation: a_graph a_begin a_hold_graph b_replace_graph a_commit check
+step a_graph: DO $$ BEGIN PERFORM gql.create_graph('conditional_graph'); END $$;
+step a_begin: BEGIN;
+step a_hold_graph: DO $$ BEGIN PERFORM gql._lock_graph('conditional_graph'); END $$;
+step b_replace_graph: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE OR REPLACE GRAPH conditional_graph ' || chr(123) || ' (:B) ' || chr(125)); END $$; <waiting ...>
+step a_commit: COMMIT;
+step b_replace_graph: <... completed>
+step check: TABLE conditional_state;
+type_label|graph_kind
+----------+----------
+-         |closed    
+(1 row)
+
+
+starting permutation: a_begin a_type b_replace_type a_commit check
+step a_begin: BEGIN;
+step a_type: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE conditional_type ' || chr(123) || ' (:A) ' || chr(125)); END $$;
+step b_replace_type: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE OR REPLACE GRAPH TYPE public.conditional_type ' || chr(123) || ' (:B) ' || chr(125)); END $$; <waiting ...>
+step a_commit: COMMIT;
+step b_replace_type: <... completed>
+step check: TABLE conditional_state;
+type_label|graph_kind
+----------+----------
+B         |-         
+(1 row)
+

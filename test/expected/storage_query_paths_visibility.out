@@ -1,0 +1,150 @@
+Parsed test spec with 2 sessions
+
+starting permutation: r_begin r_read w_replace r_read r_commit
+step r_begin: BEGIN;
+step r_read: 
+  SELECT CASE WHEN hops = 2 AND nodes::bigint[] = ARRAY[1,2,id::bigint]
+    AND edges::bigint[] = ARRAY[10,CASE WHEN id::bigint = 1 THEN 11 ELSE 12 END]::bigint[]
+    AND nodes = ARRAY(SELECT n.id FROM unnest((p).nodes) WITH ORDINALITY AS n ORDER BY n.ordinality)
+    AND edges = ARRAY(SELECT e.id FROM unnest((p).edges) WITH ORDINALITY AS e ORDER BY e.ordinality)
+    AND edges = ARRAY(SELECT e.id FROM unnest(members) WITH ORDINALITY AS e ORDER BY e.ordinality)
+    THEN id::bigint ELSE -1 END AS id FROM gql.query('gql_native',
+    'MATCH TRAIL p = (a)-[g:LINK]->' || chr(123) || '2' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 1 RETURN GRAPH_ID(b), PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p), p, GROUP_ELEMENTS(g)')
+    AS t(id gql.graphid,hops integer,nodes gql.graphid[],edges gql.graphid[],p gql.path_value,members gql.edge_value[]);
+
+id
+--
+ 1
+(1 row)
+
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '11');
+    PERFORM gql.create_edge('gql_native', '2', '2', 'LINK');
+  END $$;
+
+step r_read: 
+  SELECT CASE WHEN hops = 2 AND nodes::bigint[] = ARRAY[1,2,id::bigint]
+    AND edges::bigint[] = ARRAY[10,CASE WHEN id::bigint = 1 THEN 11 ELSE 12 END]::bigint[]
+    AND nodes = ARRAY(SELECT n.id FROM unnest((p).nodes) WITH ORDINALITY AS n ORDER BY n.ordinality)
+    AND edges = ARRAY(SELECT e.id FROM unnest((p).edges) WITH ORDINALITY AS e ORDER BY e.ordinality)
+    AND edges = ARRAY(SELECT e.id FROM unnest(members) WITH ORDINALITY AS e ORDER BY e.ordinality)
+    THEN id::bigint ELSE -1 END AS id FROM gql.query('gql_native',
+    'MATCH TRAIL p = (a)-[g:LINK]->' || chr(123) || '2' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 1 RETURN GRAPH_ID(b), PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p), p, GROUP_ELEMENTS(g)')
+    AS t(id gql.graphid,hops integer,nodes gql.graphid[],edges gql.graphid[],p gql.path_value,members gql.edge_value[]);
+
+id
+--
+ 2
+(1 row)
+
+step r_commit: COMMIT;
+
+starting permutation: r_chunk r_rr r_read w_replace w_compact w_vacuum r_read r_commit r_read
+step r_chunk: SET pg_gql.enable_chunk_expand = on;
+step r_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step r_read: 
+  SELECT CASE WHEN hops = 2 AND nodes::bigint[] = ARRAY[1,2,id::bigint]
+    AND edges::bigint[] = ARRAY[10,CASE WHEN id::bigint = 1 THEN 11 ELSE 12 END]::bigint[]
+    AND nodes = ARRAY(SELECT n.id FROM unnest((p).nodes) WITH ORDINALITY AS n ORDER BY n.ordinality)
+    AND edges = ARRAY(SELECT e.id FROM unnest((p).edges) WITH ORDINALITY AS e ORDER BY e.ordinality)
+    AND edges = ARRAY(SELECT e.id FROM unnest(members) WITH ORDINALITY AS e ORDER BY e.ordinality)
+    THEN id::bigint ELSE -1 END AS id FROM gql.query('gql_native',
+    'MATCH TRAIL p = (a)-[g:LINK]->' || chr(123) || '2' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 1 RETURN GRAPH_ID(b), PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p), p, GROUP_ELEMENTS(g)')
+    AS t(id gql.graphid,hops integer,nodes gql.graphid[],edges gql.graphid[],p gql.path_value,members gql.edge_value[]);
+
+id
+--
+ 1
+(1 row)
+
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '11');
+    PERFORM gql.create_edge('gql_native', '2', '2', 'LINK');
+  END $$;
+
+step w_compact: DO $$ BEGIN PERFORM gql.compact('gql_native'); END $$;
+step w_vacuum: VACUUM FREEZE gql_native.edges;
+step r_read: 
+  SELECT CASE WHEN hops = 2 AND nodes::bigint[] = ARRAY[1,2,id::bigint]
+    AND edges::bigint[] = ARRAY[10,CASE WHEN id::bigint = 1 THEN 11 ELSE 12 END]::bigint[]
+    AND nodes = ARRAY(SELECT n.id FROM unnest((p).nodes) WITH ORDINALITY AS n ORDER BY n.ordinality)
+    AND edges = ARRAY(SELECT e.id FROM unnest((p).edges) WITH ORDINALITY AS e ORDER BY e.ordinality)
+    AND edges = ARRAY(SELECT e.id FROM unnest(members) WITH ORDINALITY AS e ORDER BY e.ordinality)
+    THEN id::bigint ELSE -1 END AS id FROM gql.query('gql_native',
+    'MATCH TRAIL p = (a)-[g:LINK]->' || chr(123) || '2' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 1 RETURN GRAPH_ID(b), PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p), p, GROUP_ELEMENTS(g)')
+    AS t(id gql.graphid,hops integer,nodes gql.graphid[],edges gql.graphid[],p gql.path_value,members gql.edge_value[]);
+
+id
+--
+ 1
+(1 row)
+
+step r_commit: COMMIT;
+step r_read: 
+  SELECT CASE WHEN hops = 2 AND nodes::bigint[] = ARRAY[1,2,id::bigint]
+    AND edges::bigint[] = ARRAY[10,CASE WHEN id::bigint = 1 THEN 11 ELSE 12 END]::bigint[]
+    AND nodes = ARRAY(SELECT n.id FROM unnest((p).nodes) WITH ORDINALITY AS n ORDER BY n.ordinality)
+    AND edges = ARRAY(SELECT e.id FROM unnest((p).edges) WITH ORDINALITY AS e ORDER BY e.ordinality)
+    AND edges = ARRAY(SELECT e.id FROM unnest(members) WITH ORDINALITY AS e ORDER BY e.ordinality)
+    THEN id::bigint ELSE -1 END AS id FROM gql.query('gql_native',
+    'MATCH TRAIL p = (a)-[g:LINK]->' || chr(123) || '2' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 1 RETURN GRAPH_ID(b), PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p), p, GROUP_ELEMENTS(g)')
+    AS t(id gql.graphid,hops integer,nodes gql.graphid[],edges gql.graphid[],p gql.path_value,members gql.edge_value[]);
+
+id
+--
+ 2
+(1 row)
+
+
+starting permutation: r_chunk r_rr r_read_either w_replace w_compact w_vacuum r_read_either r_commit r_read_either
+step r_chunk: SET pg_gql.enable_chunk_expand = on;
+step r_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step r_read_either: 
+  SELECT string_agg(edges::text, ',' ORDER BY edges) AS paths
+  FROM gql.query('gql_native',
+    'MATCH TRAIL p = (a)-[:LINK]-' || chr(123) || '2' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 1 RETURN EDGE_IDS(p)') AS t(edges gql.graphid[]);
+
+paths          
+---------------
+{10,11},{11,10}
+(1 row)
+
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '11');
+    PERFORM gql.create_edge('gql_native', '2', '2', 'LINK');
+  END $$;
+
+step w_compact: DO $$ BEGIN PERFORM gql.compact('gql_native'); END $$;
+step w_vacuum: VACUUM FREEZE gql_native.edges;
+step r_read_either: 
+  SELECT string_agg(edges::text, ',' ORDER BY edges) AS paths
+  FROM gql.query('gql_native',
+    'MATCH TRAIL p = (a)-[:LINK]-' || chr(123) || '2' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 1 RETURN EDGE_IDS(p)') AS t(edges gql.graphid[]);
+
+paths          
+---------------
+{10,11},{11,10}
+(1 row)
+
+step r_commit: COMMIT;
+step r_read_either: 
+  SELECT string_agg(edges::text, ',' ORDER BY edges) AS paths
+  FROM gql.query('gql_native',
+    'MATCH TRAIL p = (a)-[:LINK]-' || chr(123) || '2' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 1 RETURN EDGE_IDS(p)') AS t(edges gql.graphid[]);
+
+paths  
+-------
+{10,12}
+(1 row)
+

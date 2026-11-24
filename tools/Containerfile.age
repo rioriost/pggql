@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+
+ARG PG_IMAGE=docker.io/library/postgres:18.7-bookworm
+FROM ${PG_IMAGE} AS build
+
+RUN test "${PG_MAJOR}" = 18 \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bison build-essential ca-certificates curl flex "postgresql-server-dev-${PG_MAJOR}"
+
+WORKDIR /build
+RUN curl --fail --silent --show-error --location \
+        https://archive.apache.org/dist/age/PG18/1.8.0/apache-age-1.8.0-src.tar.gz \
+        -o age.tar.gz \
+    && echo '555736a31974255223778959ca8bcd9cb710b93a8fab1d846eaf3e84704b9417  age.tar.gz' | sha256sum -c - \
+    && tar -xzf age.tar.gz --strip-components=1 \
+    && make \
+    && make install DESTDIR=/install \
+    && install -Dm644 LICENSE /install/usr/local/share/doc/apache-age/LICENSE \
+    && install -Dm644 NOTICE /install/usr/local/share/doc/apache-age/NOTICE
+
+FROM ${PG_IMAGE}
+COPY --from=build /install/ /
+WORKDIR /workspace
+COPY tools/test-container.sh tools/test-container.sh
+USER postgres
+ENTRYPOINT []
+CMD ["sh", "tools/test-container.sh", "psql", "-X", "-v", "ON_ERROR_STOP=1"]

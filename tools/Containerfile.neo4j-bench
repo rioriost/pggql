@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: MIT
+
+ARG NEO4J_IMAGE=docker.io/library/neo4j:5.26.33-community
+FROM ${NEO4J_IMAGE}
+WORKDIR /workspace
+COPY tools/compare-neo4j.sh tools/BenchShortest.java tools/BenchSnb.java tools/BenchPatterns.java tools/BenchLsqb.java ./
+USER neo4j
+ENTRYPOINT ["/bin/bash", "compare-neo4j.sh", "java", "-cp", "/var/lib/neo4j/lib/*", "BenchShortest.java"]

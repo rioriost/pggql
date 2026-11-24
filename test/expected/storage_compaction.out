@@ -1,0 +1,372 @@
+Parsed test spec with 5 sessions
+
+starting permutation: r_begin r_read w_replace c_publish c_vacuum r_read r_in r_commit r_read
+step r_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step r_read: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '10');
+    PERFORM gql.create_edge('gql_native', '1', '2', 'REPLACEMENT');
+  END $$;
+
+step c_publish: SELECT gql.compact('gql_native');
+compact
+-------
+      2
+(1 row)
+
+step c_vacuum: 
+  VACUUM FREEZE gql_native._adj_base, gql_native._adj_delta, gql_native.edges;
+
+step r_read: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step r_in: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '2', 1, 'in')
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      2|{}      
+    1|      1|{10}    
+(2 rows)
+
+step r_commit: COMMIT;
+step r_read: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{11}    
+(2 rows)
+
+
+starting permutation: w_replace c_begin c_publish w_insert r_read c_commit r_read r_in
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '10');
+    PERFORM gql.create_edge('gql_native', '1', '2', 'REPLACEMENT');
+  END $$;
+
+step c_begin: BEGIN;
+step c_publish: SELECT gql.compact('gql_native');
+compact
+-------
+      2
+(1 row)
+
+step w_insert: SELECT gql.create_edge('gql_native', '1', '2', 'ARRIVAL');
+create_edge
+-----------
+         12
+(1 row)
+
+step r_read: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{11}    
+    1|      2|{12}    
+(3 rows)
+
+step c_commit: COMMIT;
+step r_read: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{11}    
+    1|      2|{12}    
+(3 rows)
+
+step r_in: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '2', 1, 'in')
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      2|{}      
+    1|      1|{11}    
+    1|      1|{12}    
+(3 rows)
+
+
+starting permutation: w_replace c_begin c_publish w_insert c_abort r_read r_in
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '10');
+    PERFORM gql.create_edge('gql_native', '1', '2', 'REPLACEMENT');
+  END $$;
+
+step c_begin: BEGIN;
+step c_publish: SELECT gql.compact('gql_native');
+compact
+-------
+      2
+(1 row)
+
+step w_insert: SELECT gql.create_edge('gql_native', '1', '2', 'ARRIVAL');
+create_edge
+-----------
+         12
+(1 row)
+
+step c_abort: ROLLBACK;
+step r_read: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{11}    
+    1|      2|{12}    
+(3 rows)
+
+step r_in: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '2', 1, 'in')
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      2|{}      
+    1|      1|{11}    
+    1|      1|{12}    
+(3 rows)
+
+
+starting permutation: w_replace c_begin c_publish w_delete c_commit r_read r_in
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '10');
+    PERFORM gql.create_edge('gql_native', '1', '2', 'REPLACEMENT');
+  END $$;
+
+step c_begin: BEGIN;
+step c_publish: SELECT gql.compact('gql_native');
+compact
+-------
+      2
+(1 row)
+
+step w_delete: SELECT gql.delete_edge('gql_native', '11'); <waiting ...>
+step c_commit: COMMIT;
+step w_delete: <... completed>
+delete_edge
+-----------
+t          
+(1 row)
+
+step r_read: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+(1 row)
+
+step r_in: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '2', 1, 'in')
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      2|{}      
+(1 row)
+
+
+starting permutation: w_replace c_begin c_publish d_publish c_commit r_read
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '10');
+    PERFORM gql.create_edge('gql_native', '1', '2', 'REPLACEMENT');
+  END $$;
+
+step c_begin: BEGIN;
+step c_publish: SELECT gql.compact('gql_native');
+compact
+-------
+      2
+(1 row)
+
+step d_publish: SELECT gql.compact('gql_native'); <waiting ...>
+step c_commit: COMMIT;
+step d_publish: <... completed>
+compact
+-------
+      0
+(1 row)
+
+step r_read: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{11}    
+(2 rows)
+
+
+starting permutation: w_replace b_lock c_publish w_insert b_release r_read r_in d_publish r_read
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '10');
+    PERFORM gql.create_edge('gql_native', '1', '2', 'REPLACEMENT');
+  END $$;
+
+step b_lock: 
+  BEGIN;
+  SELECT node_id, incoming FROM gql_native._adj_base ORDER BY node_id, incoming FOR UPDATE;
+
+node_id|incoming
+-------+--------
+      1|f       
+      2|t       
+(2 rows)
+
+step c_publish: SELECT gql.compact('gql_native'); <waiting ...>
+step w_insert: SELECT gql.create_edge('gql_native', '1', '2', 'ARRIVAL');
+create_edge
+-----------
+         12
+(1 row)
+
+step b_release: COMMIT;
+step c_publish: <... completed>
+compact
+-------
+      2
+(1 row)
+
+step r_read: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{11}    
+    1|      2|{12}    
+(3 rows)
+
+step r_in: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '2', 1, 'in')
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      2|{}      
+    1|      1|{11}    
+    1|      1|{12}    
+(3 rows)
+
+step d_publish: SELECT gql.compact('gql_native');
+compact
+-------
+      2
+(1 row)
+
+step r_read: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{11}    
+    1|      2|{12}    
+(3 rows)
+
+
+starting permutation: w_replace w_lock_delta c_publish w_delete w_commit r_delta r_read d_publish r_delta
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '10');
+    PERFORM gql.create_edge('gql_native', '1', '2', 'REPLACEMENT');
+  END $$;
+
+step w_lock_delta: 
+  BEGIN;
+  SELECT node_id, incoming, edge_id FROM gql_native._adj_delta
+  ORDER BY node_id, incoming, edge_id FOR UPDATE;
+
+node_id|incoming|edge_id
+-------+--------+-------
+      1|f       |     10
+      1|f       |     11
+      2|t       |     10
+      2|t       |     11
+(4 rows)
+
+step c_publish: SELECT gql.compact('gql_native'); <waiting ...>
+step w_delete: SELECT gql.delete_edge('gql_native', '11');
+delete_edge
+-----------
+t          
+(1 row)
+
+step w_commit: COMMIT;
+step c_publish: <... completed>
+compact
+-------
+      2
+(1 row)
+
+step r_delta: 
+  SELECT count(*) AS retained, count(*) FILTER (WHERE NOT present) AS tombstones
+  FROM gql_native._adj_delta;
+
+retained|tombstones
+--------+----------
+       2|         2
+(1 row)
+
+step r_read: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+(1 row)
+
+step d_publish: SELECT gql.compact('gql_native');
+compact
+-------
+      2
+(1 row)
+
+step r_delta: 
+  SELECT count(*) AS retained, count(*) FILTER (WHERE NOT present) AS tombstones
+  FROM gql_native._adj_delta;
+
+retained|tombstones
+--------+----------
+       0|         0
+(1 row)
+

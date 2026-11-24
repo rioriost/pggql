@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: MIT
+
+teardown
+{
+  SET client_min_messages = warning;
+  DO $$ BEGIN PERFORM gql.drop_graph('gql_native'); END $$;
+}
+
+session "deleter"
+step "d_begin" { BEGIN; }
+step "d_delete" { SELECT gql.delete_node('gql_native', '2'); }
+step "d_commit" { COMMIT; }
+step "d_abort" { ROLLBACK; }
+step "d_seed"
+{
+  DO $$ BEGIN PERFORM gql.create_edge('gql_native', '1', '2', 'WITNESS',
+    jsonb_build_object('valid', true)); END $$;
+}
+step "d_close_gate"
+{
+  BEGIN;
+  SELECT pg_advisory_xact_lock(180021, 1);
+  UPDATE gql_native.insert_gate SET open = false;
+  DO $$ BEGIN PERFORM gql.delete_edge('gql_native', '10'); END $$;
+}
+
+session "inserter"
+setup
+{
+  CREATE TABLE gql_native.insert_gate (open boolean NOT NULL);
+  INSERT INTO gql_native.insert_gate VALUES (true);
+  CREATE FUNCTION gql_native.insert_gate_open() RETURNS boolean LANGUAGE sql STABLE
+    AS 'SELECT open FROM gql_native.insert_gate';
+  ALTER TABLE gql_native.edges ADD CHECK (label <> 'GATED' OR gql_native.insert_gate_open());
+  CREATE FUNCTION gql_native.pause_pattern() RETURNS trigger LANGUAGE plpgsql AS $$
+  BEGIN
+    PERFORM pg_advisory_xact_lock(180021, 1);
+    RETURN NEW;
+  END;
+  $$;
+  CREATE TRIGGER pause_pattern BEFORE INSERT ON gql_native.nodes
+    FOR EACH ROW WHEN (NEW.labels = ARRAY['Pause']) EXECUTE FUNCTION gql_native.pause_pattern();
+}
+step "i_begin" { BEGIN; }
+step "i_rr" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
+step "i_edge"
+{
+  SELECT id FROM gql.execute('gql_native',
+    'MATCH (a),(b) WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 2
+     INSERT (a)-[e:LINK]->(b) RETURN GRAPH_ID(e)') AS t(id gql.graphid);
+}
+step "i_pattern"
+{
+  SELECT id FROM gql.execute('gql_native',
+    'MATCH (a),(b) WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) <> 1
+     INSERT (a)-[:LINK]->(n)-[e:LINK]->(b) RETURN GRAPH_ID(e)') AS t(id gql.graphid);
+}
+step "i_batch"
+{
+  SELECT id FROM gql.execute('gql_native',
+    'MATCH (a) INSERT (a)-[e:LINK]->(:Batch) RETURN GRAPH_ID(e)',
+    jsonb_build_object(), 2, 4, 2) AS t(id gql.graphid);
+}
+step "i_gated"
+{
+  SELECT (edge).id AS id, ARRAY[((matched).edges[1]).id] AS matched, (edge).properties->'evidence' AS evidence,
+         (witness).properties->'valid' AS valid, (witness).source AS source, (witness).target AS target
+  FROM gql.execute('gql_native',
+    'MATCH p = ()-[w:WITNESS]->(a)
+     INSERT (a)-[e:GATED ' || chr(123) || 'evidence: w.valid' || chr(125) || ']->(:Pause)
+     RETURN e, p, w')
+    AS t(edge gql.edge_value, matched gql.path_value, witness gql.edge_value);
+}
+step "i_shortest_gated"
+{
+  SELECT * FROM gql.execute('gql_native',
+    'MATCH ALL SHORTEST WALK p = ()-[:WITNESS]->' || chr(123) || '1,2' || chr(125) || '(a)
+     WHERE GRAPH_ID(a) = 2
+     INSERT (a)-[e:GATED]->(:Pause) RETURN GRAPH_ID(e), EDGE_IDS(p)')
+    AS t(id gql.graphid, matched gql.graphid[]);
+}
+step "i_commit" { COMMIT; }
+step "i_abort" { ROLLBACK; }
+
+session "verifier"
+step "check"
+{
+  SELECT (SELECT count(*) FROM gql.nodes('gql_native')) AS nodes,
+         (SELECT count(*) FROM gql.edges('gql_native')) AS edges,
+         (SELECT count(*) FROM gql_native._ids) AS reservations;
+}
+step "check_seq" { SELECT last_value FROM gql_native.id_seq; }
+
+permutation "d_begin" "d_delete" "i_begin" "i_edge" "d_commit" "i_abort" "check"
+permutation "d_begin" "d_delete" "i_rr" "i_edge" "d_commit" "i_abort" "check"
+permutation "d_begin" "d_delete" "i_begin" "i_edge" "d_abort" "i_commit" "check"
+permutation "i_begin" "i_edge" "d_begin" "d_delete" "i_commit" "d_abort" "check"
+permutation "d_begin" "d_delete" "i_begin" "i_pattern" "d_commit" "i_abort" "check"
+permutation "i_begin" "i_pattern" "d_begin" "d_delete" "i_commit" "d_abort" "check"
+permutation "d_seed" "d_close_gate" "i_gated" "d_commit" "check"
+permutation "d_begin" "d_delete" "i_begin" "i_batch" "d_commit" "i_abort" "check" "check_seq"
+permutation "d_seed" "d_close_gate" "i_shortest_gated" "d_commit" "check"

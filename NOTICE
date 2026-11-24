@@ -1,0 +1,22 @@
+pggql licensing
+
+Project-owned source, SQL, build scripts, tests, and documentation are
+licensed under the MIT License in LICENSE unless a file states otherwise.
+src/native/pg/heapam.c, heapam_handler.c and rewriteheap.c are adapted from
+PostgreSQL 18.7 and licensed under the PostgreSQL License, including pggql's
+changes to those files. Their original notices and src/native/pg/COPYRIGHT
+are retained. The integration and record/slot code outside that directory
+is independently written and MIT licensed.
+Upstream source location: src/backend/access/heap/ in PostgreSQL 18.7.
+
+PostgreSQL server binaries, headers, and tools used by the development image
+retain their upstream PostgreSQL License and copyright notices. A reference
+copy is provided in LICENSES/PostgreSQL.txt in the source tree and installed
+as PostgreSQL.txt with the extension documentation. Other image packages
+retain their respective licenses.
+
+When incorporating or adapting PostgreSQL implementation source, preserve
+its upstream copyright and license notices and mark the affected files or
+portions with SPDX-License-Identifier: PostgreSQL. Do not relabel such
+portions as MIT-only. Integration through PostgreSQL's extension interfaces
+does not by itself change the license of independently written project code.

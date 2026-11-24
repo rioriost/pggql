@@ -1,0 +1,119 @@
+Parsed test spec with 2 sessions
+
+starting permutation: r_begin w_begin w_delete w_insert r_before w_commit r_after r_commit
+step r_begin: BEGIN;
+step w_begin: BEGIN;
+step w_delete: SELECT gql.delete_edge('gql_native', '10');
+delete_edge
+-----------
+t          
+(1 row)
+
+step w_insert: SELECT gql.create_edge('gql_native', '1', '2', 'LINK');
+create_edge
+-----------
+         11
+(1 row)
+
+step r_before: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step w_commit: COMMIT;
+step r_after: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{11}    
+(2 rows)
+
+step r_commit: COMMIT;
+
+starting permutation: r_begin_rr r_before w_begin w_delete w_insert w_commit w_vacuum r_after r_commit
+step r_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step r_before: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step w_begin: BEGIN;
+step w_delete: SELECT gql.delete_edge('gql_native', '10');
+delete_edge
+-----------
+t          
+(1 row)
+
+step w_insert: SELECT gql.create_edge('gql_native', '1', '2', 'LINK');
+create_edge
+-----------
+         11
+(1 row)
+
+step w_commit: COMMIT;
+step w_vacuum: VACUUM FREEZE gql_native.edges;
+step r_after: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step r_commit: COMMIT;
+
+starting permutation: r_begin w_begin w_delete w_own r_before w_abort r_after r_commit
+step r_begin: BEGIN;
+step w_begin: BEGIN;
+step w_delete: SELECT gql.delete_edge('gql_native', '10');
+delete_edge
+-----------
+t          
+(1 row)
+
+step w_own: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+(1 row)
+
+step r_before: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step w_abort: ROLLBACK;
+step r_after: 
+  SELECT depth, node_id, edge_ids FROM gql.walk('gql_native', '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step r_commit: COMMIT;

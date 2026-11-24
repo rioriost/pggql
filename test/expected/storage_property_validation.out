@@ -1,0 +1,35 @@
+Parsed test spec with 2 sessions
+
+starting permutation: w_invalid w_begin w_repair v_validate v_pending w_commit v_begin v_validate w_write v_commit v_verify
+step w_invalid: 
+  UPDATE gql_native.nodes SET properties = jsonb_build_object('age', 'bad') WHERE id::bigint = 1;
+
+ERROR:  new row for relation "nodes" violates check constraint "typed_required"
+step w_begin: BEGIN;
+step w_repair: 
+  UPDATE gql_native.nodes SET properties = jsonb_build_object('age', 21) WHERE id::bigint = 1;
+
+step v_validate: ALTER TABLE gql_native.nodes VALIDATE CONSTRAINT typed_required;
+ERROR:  check constraint "typed_required" of relation "nodes" is violated by some row
+step v_pending: 
+  DO $$ BEGIN
+    ASSERT NOT (SELECT convalidated FROM pg_constraint
+                WHERE conrelid = 'gql_native.nodes'::regclass AND conname = 'typed_required');
+  END $$;
+
+step w_commit: COMMIT;
+step v_begin: BEGIN;
+step v_validate: ALTER TABLE gql_native.nodes VALIDATE CONSTRAINT typed_required;
+step w_write: 
+  UPDATE gql_native.nodes SET labels = ARRAY['Typed'], properties = jsonb_build_object('age', 22)
+  WHERE id::bigint = 2;
+
+step v_commit: COMMIT;
+step v_verify: 
+  DO $$ BEGIN
+    ASSERT (SELECT convalidated FROM pg_constraint
+            WHERE conrelid = 'gql_native.nodes'::regclass AND conname = 'typed_required');
+    ASSERT (SELECT count(*) FROM gql.query('gql_native',
+        'MATCH (n:Typed) RETURN CAST(n.age AS INTEGER)') AS t(age int) WHERE age IN (21, 22)) = 2;
+  END $$;
+

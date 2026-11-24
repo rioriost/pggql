@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: MIT
+
+teardown
+{
+  DROP TABLE public.native_speculative;
+  DROP FUNCTION public.native_speculative_key(gql.graphid);
+  SET client_min_messages = warning;
+  DO $$ BEGIN PERFORM gql.drop_graph('gql_native'); END $$;
+}
+
+session "blocker"
+setup
+{
+  CREATE TABLE public.native_speculative (
+    id gql.graphid NOT NULL,
+    properties jsonb NOT NULL,
+    labels text[] NOT NULL DEFAULT ARRAY[]::text[],
+    kind text GENERATED ALWAYS AS ('n'::text) STORED
+  ) USING graph_node_am;
+  -- Test-only immutable index expression with a controlled scheduling side effect.
+  CREATE FUNCTION public.native_speculative_key(id gql.graphid) RETURNS bigint
+  LANGUAGE plpgsql IMMUTABLE AS $$
+  DECLARE calls integer;
+  BEGIN
+    IF current_setting('pggql.pause_native_index', true) = 'on' THEN
+      calls := coalesce(nullif(current_setting('pggql.native_index_calls', true), ''), '0')::int + 1;
+      PERFORM set_config('pggql.native_index_calls', calls::text, false);
+      IF calls = 2 THEN
+        PERFORM pg_advisory_xact_lock(180007, 1);
+      END IF;
+    END IF;
+    RETURN id::bigint;
+  END;
+  $$;
+  CREATE UNIQUE INDEX native_speculative_key_idx
+    ON public.native_speculative (public.native_speculative_key(id));
+}
+step "b_lock" { BEGIN; SELECT pg_advisory_xact_lock(180007, 1); }
+step "b_release" { COMMIT; }
+step "b_verify"
+{
+  DO $$
+  DECLARE toast_rows bigint;
+  BEGIN
+    ASSERT (SELECT count(*) FROM public.native_speculative) = 1;
+    ASSERT (SELECT properties FROM public.native_speculative) = jsonb_build_object('winner', true);
+    EXECUTE format('SELECT count(*) FROM %s',
+      (SELECT reltoastrelid::regclass FROM pg_class WHERE oid = 'public.native_speculative'::regclass))
+      INTO toast_rows;
+    ASSERT toast_rows = 0;
+  END;
+  $$;
+}
+
+session "candidate"
+setup
+{
+  SET pggql.pause_native_index = 'on';
+  SET pggql.native_index_calls = '0';
+}
+step "c_insert"
+{
+  INSERT INTO public.native_speculative (id, properties)
+  SELECT '1', jsonb_build_object('payload', string_agg(md5(i::text), ''))
+  FROM generate_series(1,3000) AS i
+  ON CONFLICT ((public.native_speculative_key(id))) DO NOTHING;
+}
+step "c_verify"
+{
+  DO $$ BEGIN
+    ASSERT current_setting('pggql.native_index_calls')::int >= 3;
+  END $$;
+}
+
+session "winner"
+step "w_insert"
+{
+  INSERT INTO public.native_speculative (id, properties) VALUES ('1', jsonb_build_object('winner', true))
+  ON CONFLICT DO NOTHING;
+}
+
+permutation "b_lock" "c_insert" "w_insert" "b_release" "c_verify" "b_verify"

@@ -1,0 +1,100 @@
+Parsed test spec with 2 sessions
+
+starting permutation: r_begin w_begin w_delete w_insert r_before w_commit r_after r_commit
+step r_begin: BEGIN;
+step w_begin: BEGIN;
+step w_delete: DELETE FROM gql_reference.edges WHERE graph_id = 1 AND id = '10';
+step w_insert: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '11', '1', '2', 'LINK');
+
+step r_before: 
+  SELECT depth, node_id, edge_ids FROM gql_reference.walk(1, '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step w_commit: COMMIT;
+step r_after: 
+  SELECT depth, node_id, edge_ids FROM gql_reference.walk(1, '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{11}    
+(2 rows)
+
+step r_commit: COMMIT;
+
+starting permutation: r_begin_rr r_before w_begin w_delete w_insert w_commit w_vacuum r_after r_commit
+step r_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step r_before: 
+  SELECT depth, node_id, edge_ids FROM gql_reference.walk(1, '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step w_begin: BEGIN;
+step w_delete: DELETE FROM gql_reference.edges WHERE graph_id = 1 AND id = '10';
+step w_insert: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '11', '1', '2', 'LINK');
+
+step w_commit: COMMIT;
+step w_vacuum: VACUUM FREEZE gql_reference.elements;
+step r_after: 
+  SELECT depth, node_id, edge_ids FROM gql_reference.walk(1, '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step r_commit: COMMIT;
+
+starting permutation: r_begin w_begin w_delete w_own r_before w_abort r_after r_commit
+step r_begin: BEGIN;
+step w_begin: BEGIN;
+step w_delete: DELETE FROM gql_reference.edges WHERE graph_id = 1 AND id = '10';
+step w_own: 
+  SELECT depth, node_id, edge_ids FROM gql_reference.walk(1, '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+(1 row)
+
+step r_before: 
+  SELECT depth, node_id, edge_ids FROM gql_reference.walk(1, '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step w_abort: ROLLBACK;
+step r_after: 
+  SELECT depth, node_id, edge_ids FROM gql_reference.walk(1, '1', 1)
+  ORDER BY depth, edge_ids;
+
+depth|node_id|edge_ids
+-----+-------+--------
+    0|      1|{}      
+    1|      2|{10}    
+(2 rows)
+
+step r_commit: COMMIT;

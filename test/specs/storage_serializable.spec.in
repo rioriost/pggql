@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: MIT
+# chr() keeps the GQL quantifier from being parsed as an isolation block.
+
+teardown
+{
+  SET client_min_messages = warning;
+  DO $$ BEGIN PERFORM gql.drop_graph('gql_native'); END $$;
+}
+
+session "first"
+setup { SET enable_seqscan = off; SET pg_gql.enable_chunk_expand = on; }
+step "a_begin" { BEGIN ISOLATION LEVEL SERIALIZABLE; }
+step "a_empty"
+{
+  SELECT count(*) AS outgoing_edges FROM gql.walk('gql_native', '1', 1)
+  WHERE depth = 1;
+}
+step "a_expand"
+{
+  SELECT count(*) AS outgoing_edges FROM gql.query('gql_native',
+    'MATCH WALK (a)-[]->' || chr(123) || '1' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 1 RETURN GRAPH_ID(b)') AS t(id gql.graphid);
+}
+step "a_insert" { SELECT gql.create_edge('gql_native', '1', '2', 'LINK'); }
+step "a_commit" { COMMIT; }
+
+session "second"
+setup { SET enable_seqscan = off; SET pg_gql.enable_chunk_expand = on; }
+step "b_begin" { BEGIN ISOLATION LEVEL SERIALIZABLE; }
+step "b_empty"
+{
+  SELECT count(*) AS incoming_edges FROM gql.walk('gql_native', '2', 1, 'in')
+  WHERE depth = 1;
+}
+step "b_expand"
+{
+  SELECT count(*) AS incoming_edges FROM gql.query('gql_native',
+    'MATCH WALK (a)<-[]-' || chr(123) || '1' || chr(125) ||
+    '(b) WHERE GRAPH_ID(a) = 2 RETURN GRAPH_ID(b)') AS t(id gql.graphid);
+}
+step "b_insert" { SELECT gql.create_edge('gql_native', '1', '2', 'LINK'); }
+step "b_commit" { COMMIT; }
+
+session "verifier"
+step "check" { SELECT id, source, target FROM gql.edges('gql_native') ORDER BY id; }
+
+permutation "a_begin" "b_begin" "a_empty" "b_empty" "a_insert" "b_insert" "a_commit" "b_commit" "check"
+permutation "a_begin" "b_begin" "a_empty" "b_empty" "a_insert" "b_insert" "b_commit" "a_commit" "check"
+permutation "a_begin" "b_begin" "a_expand" "b_expand" "a_insert" "b_insert" "a_commit" "b_commit" "check"

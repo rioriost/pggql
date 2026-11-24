@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: MIT
+
+EXTENSION = pg_gql
+MODULE_big = pg_gql
+OBJS = src/pg_gql.o src/graphid.o src/storage.o src/adjacency.o src/record.o \
+	src/query/parse.o src/query/plan.o src/query/execute.o src/query/shortest.o src/query/property.o \
+	src/query/ddl.o \
+	src/native/tuple.o src/native/slot.o src/native/ddl.o src/native/pg/heapam.o \
+	src/native/pg/heapam_handler.o src/native/pg/rewriteheap.o \
+	test/record.o
+DATA = sql/pg_gql--0.1.0.sql
+DOCS = LICENSE NOTICE LICENSES/PostgreSQL.txt src/native/pg/COPYRIGHT
+
+REGRESS = bootstrap graphid reference storage storage_acl storage_rls storage_adjacency \
+	storage_record storage_native query query_paths query_path_metadata query_shortest \
+	query_mutations query_mutations_rls query_insert query_insert_rls query_property_types query_labels \
+	query_property_constraints query_fixed_paths query_autoplan query_segmented_paths query_graph_ddl \
+	query_graph_types query_graph_like query_pattern_insert query_fabric
+REGRESS_OPTS = --inputdir=test
+
+ISOLATION = reference_integrity reference_visibility reference_serializable \
+	storage_integrity storage_visibility storage_serializable storage_lock_order \
+	storage_compaction storage_chunk_directory storage_native_speculative storage_query_visibility \
+	storage_query_paths_visibility storage_query_shortest_visibility storage_query_mutations \
+	storage_query_insert storage_property_validation storage_query_fixed_paths_visibility \
+	storage_query_autoplan_visibility storage_endpoint_types storage_graph_types \
+	storage_conditional_ddl storage_graph_like
+ISOLATION_OPTS = --inputdir=test --load-extension=pg_gql
+REGRESS_PREP = $(addprefix test/specs/,$(addsuffix .spec,$(ISOLATION)))
+EXTRA_CLEAN = $(REGRESS_PREP) $(addsuffix .tmp,$(REGRESS_PREP))
+
+TAP_TESTS = 1
+PROVE_TESTS = test/t/*.pl
+
+PG_CONFIG ?= pg_config
+PGXS := $(shell $(PG_CONFIG) --pgxs)
+include $(PGXS)
+
+src/record.o src/record.bc test/record.o test/record.bc: src/record.h
+$(filter src/native/%.o,$(OBJS)) $(patsubst %.o,%.bc,$(filter src/native/%.o,$(OBJS))): src/native/native.h src/native/renames.h src/record.h
+src/storage.o src/storage.bc: src/native/native.h src/labels.h src/storage.h
+src/pg_gql.o src/pg_gql.bc: src/query/query.h src/labels.h
+src/query/execute.o src/query/execute.bc: src/storage.h
+src/query/ddl.o src/query/ddl.bc: src/storage.h
+test/record.o test/record.bc: src/native/native.h
+$(filter src/query/%.o,$(OBJS)) $(patsubst %.o,%.bc,$(filter src/query/%.o,$(OBJS))): src/query/query.h src/labels.h
+
+test/specs/reference_%.spec: test/specs/reference_%.spec.in test/reference/graph.sql
+	{ printf 'setup\n{\n' && cat test/reference/graph.sql \
+		&& printf '\n}\n' && cat "$<"; } > "$@.tmp" && mv "$@.tmp" "$@"
+
+test/specs/storage_%.spec: test/specs/storage_%.spec.in test/storage/graph.sql
+	{ printf 'setup\n{\n' && cat test/storage/graph.sql \
+		&& printf '\n}\n' && cat "$<"; } > "$@.tmp" && mv "$@.tmp" "$@"
+
+test/specs/storage_endpoint_types.spec: test/specs/storage_endpoint_types.spec.in
+	cp "$<" "$@"
+
+test/specs/storage_graph_types.spec: test/specs/storage_graph_types.spec.in
+	cp "$<" "$@"
+
+test/specs/storage_conditional_ddl.spec: test/specs/storage_conditional_ddl.spec.in
+	cp "$<" "$@"
+
+test/specs/storage_graph_like.spec: test/specs/storage_graph_like.spec.in
+	cp "$<" "$@"

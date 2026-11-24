@@ -1,0 +1,28 @@
+-- SPDX-License-Identifier: MIT
+\set ECHO none
+DEBUG:  GQL selected fixed-cycle aggregation
+DEBUG:  GQL selected fixed-cycle aggregation with shared leaves
+DEBUG:  GQL selected fixed-cycle aggregation
+DEBUG:  GQL selected fixed-leaf aggregation
+DEBUG:  GQL selected fixed-star aggregation
+DEBUG:  GQL selected fixed-star aggregation
+DEBUG:  GQL selected shared fixed-leaf scans
+DEBUG:  GQL selected shared fixed-leaf scans
+DEBUG:  GQL selected fixed-cycle aggregation
+DEBUG:  GQL selected fixed-cycle aggregation with shared leaves
+DEBUG:  GQL selected fixed-cycle aggregation
+DEBUG:  GQL selected fixed-leaf aggregation with endpoint pairs
+DEBUG:  GQL selected fixed-star aggregation
+DEBUG:  GQL selected fixed-star aggregation
+DEBUG:  GQL selected shared fixed-leaf scans
+DEBUG:  GQL selected shared fixed-leaf scans
+DEBUG:  GQL selected fixed-leaf aggregation with a selective tail
+DEBUG:  GQL selected fixed-leaf aggregation with a selective tail
+DEBUG:  GQL selected fixed-leaf aggregation
+DEBUG:  GQL selected fixed-leaf aggregation with batched endpoint probes
+DEBUG:  GQL selected fixed-leaf aggregation with batched endpoint probes
+DEBUG:  GQL selected fixed-chain prefix aggregation
+DEBUG:  GQL selected fixed-chain prefix aggregation
+DEBUG:  GQL selected fixed-chain prefix aggregation
+DEBUG:  GQL selected fixed-leaf aggregation
+GQL fixed path checks passed

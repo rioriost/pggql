@@ -1,0 +1,79 @@
+Parsed test spec with 3 sessions
+
+starting permutation: a_begin b_begin a_empty b_empty a_insert b_insert a_commit b_commit check
+step a_begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step b_begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_empty: 
+  SELECT count(*) AS outgoing_edges FROM gql_reference.walk(1, '1', 1)
+  WHERE depth = 1;
+
+outgoing_edges
+--------------
+             0
+(1 row)
+
+step b_empty: 
+  SELECT count(*) AS incoming_edges FROM gql_reference.walk(1, '2', 1, 'in')
+  WHERE depth = 1;
+
+incoming_edges
+--------------
+             0
+(1 row)
+
+step a_insert: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '10', '1', '2', 'LINK');
+
+step b_insert: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '11', '1', '2', 'LINK');
+
+step a_commit: COMMIT;
+step b_commit: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step check: SELECT id, source, target FROM gql_reference.edges ORDER BY id;
+id|source|target
+--+------+------
+10|     1|     2
+(1 row)
+
+
+starting permutation: a_begin b_begin a_empty b_empty a_insert b_insert b_commit a_commit check
+step a_begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step b_begin: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step a_empty: 
+  SELECT count(*) AS outgoing_edges FROM gql_reference.walk(1, '1', 1)
+  WHERE depth = 1;
+
+outgoing_edges
+--------------
+             0
+(1 row)
+
+step b_empty: 
+  SELECT count(*) AS incoming_edges FROM gql_reference.walk(1, '2', 1, 'in')
+  WHERE depth = 1;
+
+incoming_edges
+--------------
+             0
+(1 row)
+
+step a_insert: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '10', '1', '2', 'LINK');
+
+step b_insert: 
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '11', '1', '2', 'LINK');
+
+step b_commit: COMMIT;
+step a_commit: COMMIT;
+ERROR:  could not serialize access due to read/write dependencies among transactions
+step check: SELECT id, source, target FROM gql_reference.edges ORDER BY id;
+id|source|target
+--+------+------
+11|     1|     2
+(1 row)
+

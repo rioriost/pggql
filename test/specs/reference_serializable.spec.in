@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MIT
+
+teardown
+{
+  SET client_min_messages = warning;
+  DROP SCHEMA gql_reference CASCADE;
+}
+
+session "first"
+setup
+{
+  INSERT INTO gql_reference.graphs VALUES (1, 'one');
+  INSERT INTO gql_reference.nodes (graph_id, id) VALUES (1, '1'), (1, '2');
+}
+step "a_begin" { BEGIN ISOLATION LEVEL SERIALIZABLE; }
+step "a_empty"
+{
+  SELECT count(*) AS outgoing_edges FROM gql_reference.walk(1, '1', 1)
+  WHERE depth = 1;
+}
+step "a_insert"
+{
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '10', '1', '2', 'LINK');
+}
+step "a_commit" { COMMIT; }
+
+session "second"
+step "b_begin" { BEGIN ISOLATION LEVEL SERIALIZABLE; }
+step "b_empty"
+{
+  SELECT count(*) AS incoming_edges FROM gql_reference.walk(1, '2', 1, 'in')
+  WHERE depth = 1;
+}
+step "b_insert"
+{
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '11', '1', '2', 'LINK');
+}
+step "b_commit" { COMMIT; }
+
+session "verifier"
+step "check" { SELECT id, source, target FROM gql_reference.edges ORDER BY id; }
+
+permutation "a_begin" "b_begin" "a_empty" "b_empty" "a_insert" "b_insert" "a_commit" "b_commit" "check"
+permutation "a_begin" "b_begin" "a_empty" "b_empty" "a_insert" "b_insert" "b_commit" "a_commit" "check"

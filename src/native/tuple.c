@@ -1,0 +1,265 @@
+/* SPDX-License-Identifier: MIT */
+
+#include "postgres.h"
+
+#include "access/heaptoast.h"
+#include "access/valid.h"
+#include "access/xlog.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_type.h"
+#include "commands/defrem.h"
+#include "utils/builtins.h"
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
+#include "utils/syscache.h"
+
+#include "native.h"
+#include "../record.h"
+
+uint8
+gql_native_check_desc(TupleDesc desc)
+{
+	static const char *const node_names[] = {"id", "properties", "labels", "kind"};
+	static const char *const edge_names[] = {"id", "source", "target", "label", "properties", "kind"};
+	static const Oid node_types[] = {InvalidOid, JSONBOID, TEXTARRAYOID, TEXTOID};
+	static const Oid edge_types[] = {InvalidOid, InvalidOid, InvalidOid, TEXTOID, JSONBOID, TEXTOID};
+	bool		edge = desc->natts == 6;
+	const char *const *names = edge ? edge_names : node_names;
+	const Oid  *types = edge ? edge_types : node_types;
+	Oid			id_type;
+	int			i;
+
+	if (desc->natts != lengthof(node_names) && desc->natts != lengthof(edge_names))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("unsupported pggql native row layout")));
+	id_type = TupleDescAttr(desc, 0)->atttypid;
+	for (i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(desc, i);
+		Oid			type = OidIsValid(types[i]) ? types[i] : id_type;
+
+		if (attr->attisdropped || attr->atttypid != type ||
+			(type == id_type && (attr->attlen != sizeof(int64) || !attr->attbyval)) ||
+			strcmp(NameStr(attr->attname), names[i]) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("unsupported pggql native column \"%s\"", NameStr(attr->attname)),
+					 errdetail("Native graph access methods require the fixed node or edge row layout.")));
+	}
+	return edge ? GQL_EDGE_RECORD_V2 : GQL_NODE_RECORD_V3;
+}
+
+void
+gql_native_check_relation(Relation relation)
+{
+	uint8		kind = gql_native_check_desc(RelationGetDescr(relation));
+	char	   *am = get_am_name(relation->rd_rel->relam);
+	const char *expected = kind == GQL_NODE_RECORD_V3 ? "graph_node_am" : "graph_edge_am";
+	Oid			graphid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+										CStringGetDatum("graphid"),
+										ObjectIdGetDatum(get_namespace_oid("gql", false)));
+
+	if (am == NULL || strcmp(am, expected) != 0 ||
+		TupleDescAttr(RelationGetDescr(relation), 0)->atttypid != graphid)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pggql native row layout does not match its access method")));
+	pfree(am);
+}
+
+void
+gql_native_check_write(Relation relation)
+{
+	gql_native_check_relation(relation);
+	if (XLogLogicalInfoActive())
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pggql native writes do not support wal_level = logical"),
+				 errhint("Use wal_level = replica or minimal. Physical replication is supported.")));
+}
+
+HeapTuple
+gql_native_encode(HeapTuple tuple, TupleDesc desc)
+{
+	uint8		kind = gql_native_check_desc(desc);
+	bool		edge = kind == GQL_EDGE_RECORD_V2;
+	int			label_index = edge ? 3 : 2;
+	int			property_index = edge ? 4 : 1;
+	Datum		values[6];
+	bool		nulls[6];
+	text	   *kind_value;
+	bytea	   *body;
+	Size		body_size;
+	Size		header = MAXALIGN(SizeofHeapTupleHeader);
+	HeapTuple	result;
+	int			i;
+
+	if (tuple->t_data->t_infomask2 & GQL_NATIVE_TUPLE)
+		elog(ERROR, "cannot encode an already-native graph tuple");
+	heap_deform_tuple(tuple, desc, values, nulls);
+	for (i = 0; i < desc->natts; i++)
+		if (nulls[i])
+			ereport(ERROR,
+					(errcode(ERRCODE_NOT_NULL_VIOLATION),
+					 errmsg("native graph column \"%s\" must not be null",
+							NameStr(TupleDescAttr(desc, i)->attname))));
+	kind_value = (text *) DatumGetPointer(values[desc->natts - 1]);
+	if (VARATT_IS_EXTERNAL(kind_value) || VARATT_IS_COMPRESSED(kind_value) ||
+		VARSIZE_ANY_EXHDR(kind_value) != 1 ||
+		*VARDATA_ANY(kind_value) != (edge ? 'e' : 'n'))
+		ereport(ERROR,
+				(errcode(ERRCODE_CHECK_VIOLATION),
+				 errmsg("native graph entity kind does not match its access method")));
+	body = gql_pack_storage_record(kind, DatumGetInt64(values[0]),
+								   edge ? DatumGetInt64(values[1]) : 0,
+								   edge ? DatumGetInt64(values[2]) : 0,
+								   (struct varlena *) DatumGetPointer(values[label_index]),
+								   (Jsonb *) DatumGetPointer(values[property_index]));
+	body_size = VARSIZE(body) - VARHDRSZ;
+	result = palloc0(HEAPTUPLESIZE + header + body_size);
+	result->t_len = header + body_size;
+	result->t_self = tuple->t_self;
+	result->t_tableOid = tuple->t_tableOid;
+	result->t_data = (HeapTupleHeader) ((char *) result + HEAPTUPLESIZE);
+	memcpy(result->t_data, tuple->t_data, SizeofHeapTupleHeader);
+	result->t_data->t_hoff = header;
+	result->t_data->t_infomask &= ~(HEAP_HASNULL | HEAP_HASEXTERNAL);
+	result->t_data->t_infomask |= HEAP_HASVARWIDTH;
+	if (VARATT_IS_EXTERNAL(DatumGetPointer(values[property_index])) ||
+		VARATT_IS_EXTERNAL(DatumGetPointer(values[label_index])))
+		result->t_data->t_infomask |= HEAP_HASEXTERNAL;
+	result->t_data->t_infomask2 |= GQL_NATIVE_TUPLE;
+	HeapTupleHeaderSetNatts(result->t_data, desc->natts);
+	memcpy((char *) result->t_data + header, VARDATA(body), body_size);
+	pfree(body);
+	if (result->t_len > tuple->t_len)
+		elog(ERROR, "native graph tuple exceeds its logical representation");
+	return result;
+}
+
+static Datum
+deform_datum(const GqlRecordBytes *value, MemoryContext owner, int index, uint8 *allocated)
+{
+	void	   *copy;
+
+	/* Inline short varlenas can be used unaligned, as in a heap slot. */
+	if (VARATT_IS_SHORT(value->datum) && !VARATT_IS_EXTERNAL(value->datum))
+		return PointerGetDatum(value->datum);
+	copy = MemoryContextAlloc(owner, value->datum_size);
+	memcpy(copy, value->datum, value->datum_size);
+	*allocated |= 1U << index;
+	return PointerGetDatum(copy);
+}
+
+uint8
+gql_native_deform(HeapTuple tuple, TupleDesc desc, uint8 kind, Datum *values, bool *nulls,
+				  int first, int natts, MemoryContext owner)
+{
+	bool		edge = kind == GQL_EDGE_RECORD_V2;
+	int			kind_index = desc->natts - 1;
+	int			label_index = edge ? 3 : 2;
+	int			property_index = edge ? 4 : 1;
+	GqlRecordView view;
+	Size		header = tuple->t_data->t_hoff;
+	uint8		allocated = 0;
+
+	Assert(first >= 0 && first <= natts && natts <= desc->natts);
+	if (!(tuple->t_data->t_infomask2 & GQL_NATIVE_TUPLE) ||
+		header != MAXALIGN(SizeofHeapTupleHeader) || header > tuple->t_len ||
+		!gql_storage_record_view((char *) tuple->t_data + header,
+								 tuple->t_len - header, &view) || view.kind != kind)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid pggql native tuple"),
+				 errhint("Recreate any development database using an older storage format.")));
+	for (int i = first; i < natts; i++)
+	{
+		nulls[i] = false;
+		if (i == 0)
+			values[i] = Int64GetDatum(view.id);
+		else if (i == label_index)
+			values[i] = deform_datum(edge ? &view.label : &view.labels, owner, i, &allocated);
+		else if (i == property_index)
+			values[i] = deform_datum(&view.properties, owner, i, &allocated);
+		else if (i == kind_index)
+		{
+			MemoryContext old = MemoryContextSwitchTo(owner);
+
+			values[i] = PointerGetDatum(cstring_to_text(edge ? "e" : "n"));
+			MemoryContextSwitchTo(old);
+			allocated |= 1U << i;
+		}
+		else
+		{
+			Assert(edge && (i == 1 || i == 2));
+			values[i] = Int64GetDatum(i == 1 ? view.source : view.target);
+		}
+	}
+	return allocated;
+}
+
+HeapTuple
+gql_native_decode(HeapTuple tuple, TupleDesc desc)
+{
+	Datum		values[6];
+	bool		nulls[6];
+	HeapTuple	result;
+	uint16		data_flags;
+	Size		header;
+	uint8		allocated;
+
+	allocated = gql_native_deform(tuple, desc, gql_native_check_desc(desc),
+								  values, nulls, 0, desc->natts, CurrentMemoryContext);
+	result = heap_form_tuple(desc, values, nulls);
+	for (int i = 0; i < desc->natts; i++)
+		if (allocated & (1U << i))
+			pfree(DatumGetPointer(values[i]));
+
+	/* Preserve transaction/system attributes, but use the logical data layout. */
+	data_flags = result->t_data->t_infomask & (HEAP_HASNULL | HEAP_HASVARWIDTH | HEAP_HASEXTERNAL);
+	header = result->t_data->t_hoff;
+	memcpy(result->t_data, tuple->t_data, SizeofHeapTupleHeader);
+	result->t_data->t_hoff = header;
+	result->t_data->t_infomask &= ~(HEAP_HASNULL | HEAP_HASVARWIDTH | HEAP_HASEXTERNAL);
+	result->t_data->t_infomask |= data_flags;
+	result->t_data->t_infomask2 &= ~GQL_NATIVE_TUPLE;
+	result->t_self = tuple->t_self;
+	result->t_tableOid = tuple->t_tableOid;
+	return result;
+}
+
+HeapTuple
+gql_native_toast(Relation relation, HeapTuple tuple, HeapTuple oldtuple, int options)
+{
+	HeapTuple	oldplain = oldtuple == NULL ? NULL :
+		gql_native_decode(oldtuple, RelationGetDescr(relation));
+	HeapTuple	result = heap_toast_insert_or_update(relation, tuple, oldplain, options);
+
+	if (oldplain != NULL)
+		heap_freetuple(oldplain);
+	return result;
+}
+
+void
+gql_native_toast_delete(Relation relation, HeapTuple tuple, bool speculative)
+{
+	HeapTuple	plain = gql_native_decode(tuple, RelationGetDescr(relation));
+
+	heap_toast_delete(relation, plain, speculative);
+	heap_freetuple(plain);
+}
+
+bool
+gql_native_key_test(HeapTuple tuple, TupleDesc desc, int nkeys, ScanKey keys)
+{
+	HeapTuple	plain;
+	bool		matches;
+
+	if (nkeys == 0)
+		return true;
+	plain = gql_native_decode(tuple, desc);
+	matches = HeapKeyTest(plain, desc, nkeys, keys);
+	heap_freetuple(plain);
+	return matches;
+}

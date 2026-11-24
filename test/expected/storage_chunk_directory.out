@@ -1,0 +1,180 @@
+Parsed test spec with 4 sessions
+
+starting permutation: r_begin r_state w_backfill c_publish c_vacuum r_state r_commit r_state
+step r_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step r_state: 
+  SELECT
+    (SELECT count(*) FROM gql.walk('gql_native', '1', 1) WHERE depth = 1) AS outgoing,
+    (SELECT count(*) FROM gql.walk('gql_native', '2', 1, 'in') WHERE depth = 1) AS incoming,
+    (SELECT count(*) FROM gql_native._adj_base) AS chunks,
+    (SELECT count(*) FROM gql_native._adj_delta) AS delta;
+
+outgoing|incoming|chunks|delta
+--------+--------+------+-----
+     256|     256|     2|    0
+(1 row)
+
+step w_backfill: SELECT gql_native._directory_insert(11, 256);
+_directory_insert
+-----------------
+              256
+(1 row)
+
+step c_publish: SELECT gql.compact('gql_native');
+compact
+-------
+      2
+(1 row)
+
+step c_vacuum: 
+  VACUUM FREEZE gql_native._adj_base, gql_native._adj_delta, gql_native.edges;
+
+step r_state: 
+  SELECT
+    (SELECT count(*) FROM gql.walk('gql_native', '1', 1) WHERE depth = 1) AS outgoing,
+    (SELECT count(*) FROM gql.walk('gql_native', '2', 1, 'in') WHERE depth = 1) AS incoming,
+    (SELECT count(*) FROM gql_native._adj_base) AS chunks,
+    (SELECT count(*) FROM gql_native._adj_delta) AS delta;
+
+outgoing|incoming|chunks|delta
+--------+--------+------+-----
+     256|     256|     2|    0
+(1 row)
+
+step r_commit: COMMIT;
+step r_state: 
+  SELECT
+    (SELECT count(*) FROM gql.walk('gql_native', '1', 1) WHERE depth = 1) AS outgoing,
+    (SELECT count(*) FROM gql.walk('gql_native', '2', 1, 'in') WHERE depth = 1) AS incoming,
+    (SELECT count(*) FROM gql_native._adj_base) AS chunks,
+    (SELECT count(*) FROM gql_native._adj_delta) AS delta;
+
+outgoing|incoming|chunks|delta
+--------+--------+------+-----
+     512|     512|     4|    0
+(1 row)
+
+
+starting permutation: w_backfill c_publish r_begin r_state w_delete c_publish c_vacuum r_state r_commit r_state
+step w_backfill: SELECT gql_native._directory_insert(11, 256);
+_directory_insert
+-----------------
+              256
+(1 row)
+
+step c_publish: SELECT gql.compact('gql_native');
+compact
+-------
+      2
+(1 row)
+
+step r_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step r_state: 
+  SELECT
+    (SELECT count(*) FROM gql.walk('gql_native', '1', 1) WHERE depth = 1) AS outgoing,
+    (SELECT count(*) FROM gql.walk('gql_native', '2', 1, 'in') WHERE depth = 1) AS incoming,
+    (SELECT count(*) FROM gql_native._adj_base) AS chunks,
+    (SELECT count(*) FROM gql_native._adj_delta) AS delta;
+
+outgoing|incoming|chunks|delta
+--------+--------+------+-----
+     512|     512|     4|    0
+(1 row)
+
+step w_delete: DELETE FROM gql_native.edges WHERE id::bigint % 1000000000 = 10;
+step c_publish: SELECT gql.compact('gql_native');
+compact
+-------
+      2
+(1 row)
+
+step c_vacuum: 
+  VACUUM FREEZE gql_native._adj_base, gql_native._adj_delta, gql_native.edges;
+
+step r_state: 
+  SELECT
+    (SELECT count(*) FROM gql.walk('gql_native', '1', 1) WHERE depth = 1) AS outgoing,
+    (SELECT count(*) FROM gql.walk('gql_native', '2', 1, 'in') WHERE depth = 1) AS incoming,
+    (SELECT count(*) FROM gql_native._adj_base) AS chunks,
+    (SELECT count(*) FROM gql_native._adj_delta) AS delta;
+
+outgoing|incoming|chunks|delta
+--------+--------+------+-----
+     512|     512|     4|    0
+(1 row)
+
+step r_commit: COMMIT;
+step r_state: 
+  SELECT
+    (SELECT count(*) FROM gql.walk('gql_native', '1', 1) WHERE depth = 1) AS outgoing,
+    (SELECT count(*) FROM gql.walk('gql_native', '2', 1, 'in') WHERE depth = 1) AS incoming,
+    (SELECT count(*) FROM gql_native._adj_base) AS chunks,
+    (SELECT count(*) FROM gql_native._adj_delta) AS delta;
+
+outgoing|incoming|chunks|delta
+--------+--------+------+-----
+     256|     256|     2|    0
+(1 row)
+
+
+starting permutation: w_backfill b_lock c_publish w_late b_release r_state c_publish r_state
+step w_backfill: SELECT gql_native._directory_insert(11, 256);
+_directory_insert
+-----------------
+              256
+(1 row)
+
+step b_lock: 
+  BEGIN;
+  SELECT node_id, incoming FROM gql_native._adj_base ORDER BY node_id, incoming FOR UPDATE;
+
+node_id|incoming
+-------+--------
+      1|f       
+      2|t       
+(2 rows)
+
+step c_publish: SELECT gql.compact('gql_native'); <waiting ...>
+step w_late: SELECT gql_native._directory_insert(12, 2);
+_directory_insert
+-----------------
+                2
+(1 row)
+
+step b_release: COMMIT;
+step c_publish: <... completed>
+compact
+-------
+      2
+(1 row)
+
+step r_state: 
+  SELECT
+    (SELECT count(*) FROM gql.walk('gql_native', '1', 1) WHERE depth = 1) AS outgoing,
+    (SELECT count(*) FROM gql.walk('gql_native', '2', 1, 'in') WHERE depth = 1) AS incoming,
+    (SELECT count(*) FROM gql_native._adj_base) AS chunks,
+    (SELECT count(*) FROM gql_native._adj_delta) AS delta;
+
+outgoing|incoming|chunks|delta
+--------+--------+------+-----
+     514|     514|     4|    4
+(1 row)
+
+step c_publish: SELECT gql.compact('gql_native');
+compact
+-------
+      2
+(1 row)
+
+step r_state: 
+  SELECT
+    (SELECT count(*) FROM gql.walk('gql_native', '1', 1) WHERE depth = 1) AS outgoing,
+    (SELECT count(*) FROM gql.walk('gql_native', '2', 1, 'in') WHERE depth = 1) AS incoming,
+    (SELECT count(*) FROM gql_native._adj_base) AS chunks,
+    (SELECT count(*) FROM gql_native._adj_delta) AS delta;
+
+outgoing|incoming|chunks|delta
+--------+--------+------+-----
+     514|     514|     6|    0
+(1 row)
+

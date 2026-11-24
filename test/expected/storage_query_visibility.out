@@ -1,0 +1,72 @@
+Parsed test spec with 2 sessions
+
+starting permutation: r_begin r_read w_replace r_read r_commit
+step r_begin: BEGIN;
+step r_read: 
+  SELECT id::bigint FROM gql.query('gql_native',
+    'MATCH (a)-[e]->(b) WHERE GRAPH_ID(a) = $id RETURN GRAPH_ID(e)', jsonb_build_object('id',1))
+    AS t(id gql.graphid) ORDER BY id;
+
+id
+--
+10
+(1 row)
+
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '10');
+    PERFORM gql.create_edge('gql_native', '1', '2', 'NEW');
+  END $$;
+
+step r_read: 
+  SELECT id::bigint FROM gql.query('gql_native',
+    'MATCH (a)-[e]->(b) WHERE GRAPH_ID(a) = $id RETURN GRAPH_ID(e)', jsonb_build_object('id',1))
+    AS t(id gql.graphid) ORDER BY id;
+
+id
+--
+11
+(1 row)
+
+step r_commit: COMMIT;
+
+starting permutation: r_rr r_read w_replace w_vacuum r_read r_commit r_read
+step r_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step r_read: 
+  SELECT id::bigint FROM gql.query('gql_native',
+    'MATCH (a)-[e]->(b) WHERE GRAPH_ID(a) = $id RETURN GRAPH_ID(e)', jsonb_build_object('id',1))
+    AS t(id gql.graphid) ORDER BY id;
+
+id
+--
+10
+(1 row)
+
+step w_replace: 
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '10');
+    PERFORM gql.create_edge('gql_native', '1', '2', 'NEW');
+  END $$;
+
+step w_vacuum: VACUUM FREEZE gql_native.edges;
+step r_read: 
+  SELECT id::bigint FROM gql.query('gql_native',
+    'MATCH (a)-[e]->(b) WHERE GRAPH_ID(a) = $id RETURN GRAPH_ID(e)', jsonb_build_object('id',1))
+    AS t(id gql.graphid) ORDER BY id;
+
+id
+--
+10
+(1 row)
+
+step r_commit: COMMIT;
+step r_read: 
+  SELECT id::bigint FROM gql.query('gql_native',
+    'MATCH (a)-[e]->(b) WHERE GRAPH_ID(a) = $id RETURN GRAPH_ID(e)', jsonb_build_object('id',1))
+    AS t(id gql.graphid) ORDER BY id;
+
+id
+--
+11
+(1 row)
+

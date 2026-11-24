@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: MIT
+
+teardown
+{
+  SET client_min_messages = warning;
+  DROP SCHEMA gql_reference CASCADE;
+}
+
+session "deleter"
+setup { SET search_path = pg_catalog, gql_reference, gql; }
+step "d_begin" { BEGIN; }
+step "d_begin_rr" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
+step "d_delete" { DELETE FROM gql_reference.nodes WHERE graph_id = 1 AND id = '2'; }
+step "d_commit" { COMMIT; }
+step "d_abort" { ROLLBACK; }
+
+session "inserter"
+setup
+{
+  SET search_path = pg_catalog, gql_reference, gql;
+  INSERT INTO gql_reference.graphs VALUES (1, 'one');
+  INSERT INTO gql_reference.nodes (graph_id, id) VALUES (1, '1'), (1, '2');
+}
+step "i_begin" { BEGIN; }
+step "i_begin_rr" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
+step "i_edge"
+{
+  INSERT INTO gql_reference.edges (graph_id, id, source, target, label)
+  VALUES (1, '10', '1', '2', 'LINK');
+}
+step "i_commit" { COMMIT; }
+step "i_abort" { ROLLBACK; }
+
+session "verifier"
+step "check"
+{
+  SELECT (SELECT count(*) FROM gql_reference.nodes) AS nodes,
+         (SELECT count(*) FROM gql_reference.edges) AS edges;
+}
+
+permutation "d_begin" "d_delete" "i_begin" "i_edge" "d_commit" "i_commit" "check"
+permutation "i_begin" "i_edge" "d_begin" "d_delete" "i_commit" "d_commit" "check"
+permutation "d_begin" "d_delete" "i_begin" "i_edge" "d_abort" "i_commit" "check"
+permutation "i_begin" "i_edge" "d_begin" "d_delete" "i_abort" "d_commit" "check"
+permutation "d_begin_rr" "d_delete" "i_begin_rr" "i_edge" "d_commit" "i_commit" "check"
+permutation "i_begin_rr" "i_edge" "d_begin_rr" "d_delete" "i_commit" "d_commit" "check"

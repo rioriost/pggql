@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: MIT
+
+setup
+{
+  DO $$ BEGIN
+    PERFORM gql.create_node('gql_native');
+    PERFORM gql.create_edge('gql_native', '1', '2', 'FIRST');
+    PERFORM gql.create_edge('gql_native', '10', '2', 'LAST');
+  END $$;
+}
+
+teardown
+{
+  SET client_min_messages = warning;
+  DO $$ BEGIN PERFORM gql.drop_graph('gql_native'); END $$;
+}
+
+session "reader"
+step "r_begin" { BEGIN; }
+step "r_rr" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
+step "r_path"
+{
+  SELECT edges::bigint[] FROM gql.query('gql_native',
+    'MATCH p = ()-[:FIRST]->()<-[e:LAST]-() RETURN EDGE_IDS(p)') AS t(edges gql.graphid[]);
+}
+step "r_commit" { COMMIT; }
+
+session "writer"
+step "w_replace"
+{
+  DO $$ BEGIN
+    PERFORM gql.delete_edge('gql_native', '12');
+    PERFORM gql.create_edge('gql_native', '10', '2', 'LAST');
+  END $$;
+}
+step "w_vacuum" { VACUUM FREEZE gql_native.edges; }
+
+permutation "r_begin" "r_path" "w_replace" "r_path" "r_commit"
+permutation "r_rr" "r_path" "w_replace" "w_vacuum" "r_path" "r_commit" "r_path"

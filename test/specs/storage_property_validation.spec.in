@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: MIT
+
+setup
+{
+  UPDATE gql_native.nodes SET labels = ARRAY['Typed'] WHERE id::bigint = 1;
+  ALTER TABLE gql_native.nodes ADD CONSTRAINT typed_required
+    CHECK (CASE WHEN labels @> ARRAY['Typed']
+                THEN gql.property_satisfies(properties->'age', 'pg_catalog.int4', true)
+                ELSE true END) NOT VALID;
+}
+
+teardown
+{
+  SET client_min_messages = warning;
+  DO $$ BEGIN PERFORM gql.drop_graph('gql_native'); END $$;
+}
+
+session "validator"
+step "v_begin" { BEGIN; }
+step "v_validate" { ALTER TABLE gql_native.nodes VALIDATE CONSTRAINT typed_required; }
+step "v_commit" { COMMIT; }
+step "v_pending"
+{
+  DO $$ BEGIN
+    ASSERT NOT (SELECT convalidated FROM pg_constraint
+                WHERE conrelid = 'gql_native.nodes'::regclass AND conname = 'typed_required');
+  END $$;
+}
+step "v_verify"
+{
+  DO $$ BEGIN
+    ASSERT (SELECT convalidated FROM pg_constraint
+            WHERE conrelid = 'gql_native.nodes'::regclass AND conname = 'typed_required');
+    ASSERT (SELECT count(*) FROM gql.query('gql_native',
+        'MATCH (n:Typed) RETURN CAST(n.age AS INTEGER)') AS t(age int) WHERE age IN (21, 22)) = 2;
+  END $$;
+}
+
+session "writer"
+step "w_begin" { BEGIN; }
+step "w_invalid"
+{
+  UPDATE gql_native.nodes SET properties = jsonb_build_object('age', 'bad') WHERE id::bigint = 1;
+}
+step "w_repair"
+{
+  UPDATE gql_native.nodes SET properties = jsonb_build_object('age', 21) WHERE id::bigint = 1;
+}
+step "w_commit" { COMMIT; }
+step "w_write"
+{
+  UPDATE gql_native.nodes SET labels = ARRAY['Typed'], properties = jsonb_build_object('age', 22)
+  WHERE id::bigint = 2;
+}
+
+permutation "w_invalid" "w_begin" "w_repair" "v_validate" "v_pending" "w_commit" "v_begin" "v_validate" "w_write" "v_commit" "v_verify"

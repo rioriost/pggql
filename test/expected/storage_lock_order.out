@@ -1,0 +1,79 @@
+Parsed test spec with 3 sessions
+
+starting permutation: a_begin b_begin a_reverse b_forward a_loop b_loop a_commit b_commit check
+step a_begin: BEGIN;
+step b_begin: BEGIN;
+step a_reverse: SELECT gql.create_edge('gql_native', '2', '1', 'REVERSE');
+create_edge
+-----------
+         10
+(1 row)
+
+step b_forward: SELECT gql.create_edge('gql_native', '1', '2', 'FORWARD');
+create_edge
+-----------
+         11
+(1 row)
+
+step a_loop: SELECT gql.create_edge('gql_native', '1', '1', 'LOOP');
+create_edge
+-----------
+         12
+(1 row)
+
+step b_loop: SELECT gql.create_edge('gql_native', '2', '2', 'LOOP');
+create_edge
+-----------
+         13
+(1 row)
+
+step a_commit: COMMIT;
+step b_commit: COMMIT;
+step check: SELECT source, target, label FROM gql.edges('gql_native') ORDER BY label, source;
+source|target|label  
+------+------+-------
+     1|     2|FORWARD
+     1|     1|LOOP   
+     2|     2|LOOP   
+     2|     1|REVERSE
+(4 rows)
+
+
+starting permutation: a_begin b_begin b_forward a_reverse b_loop a_loop b_commit a_commit check
+step a_begin: BEGIN;
+step b_begin: BEGIN;
+step b_forward: SELECT gql.create_edge('gql_native', '1', '2', 'FORWARD');
+create_edge
+-----------
+         10
+(1 row)
+
+step a_reverse: SELECT gql.create_edge('gql_native', '2', '1', 'REVERSE');
+create_edge
+-----------
+         11
+(1 row)
+
+step b_loop: SELECT gql.create_edge('gql_native', '2', '2', 'LOOP');
+create_edge
+-----------
+         12
+(1 row)
+
+step a_loop: SELECT gql.create_edge('gql_native', '1', '1', 'LOOP');
+create_edge
+-----------
+         13
+(1 row)
+
+step b_commit: COMMIT;
+step a_commit: COMMIT;
+step check: SELECT source, target, label FROM gql.edges('gql_native') ORDER BY label, source;
+source|target|label  
+------+------+-------
+     1|     2|FORWARD
+     1|     1|LOOP   
+     2|     2|LOOP   
+     2|     1|REVERSE
+(4 rows)
+

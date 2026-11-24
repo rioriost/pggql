@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: MIT
+
+ARG ENGINE_IMAGE
+FROM ${ENGINE_IMAGE}
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openjdk-17-jdk-headless libpostgresql-jdbc-java \
+    && apt-get clean
+USER postgres

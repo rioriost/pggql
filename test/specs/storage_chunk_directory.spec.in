@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT
+
+teardown
+{
+  SET client_min_messages = warning;
+  DO $$ BEGIN PERFORM gql.drop_graph('gql_native'); END $$;
+}
+
+session "reader"
+setup
+{
+  CREATE FUNCTION gql_native._directory_insert(remainder integer, amount integer)
+  RETURNS bigint LANGUAGE sql VOLATILE AS $$
+    WITH reserved AS (
+      INSERT INTO gql_native._ids (id, kind)
+      SELECT (i::bigint * 1000000000 + remainder)::gql.graphid, 'e'
+      FROM generate_series(1, amount) AS i RETURNING id
+    ), inserted AS (
+      INSERT INTO gql_native.edges (id, source, target, label)
+      SELECT id, '1', '2', 'DIRECTORY' FROM reserved RETURNING id
+    )
+    SELECT count(*) FROM inserted;
+  $$;
+  DO $$ BEGIN
+    PERFORM gql_native._directory_insert(10, 256);
+    PERFORM gql.compact('gql_native');
+  END $$;
+}
+step "r_begin" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
+step "r_state"
+{
+  SELECT
+    (SELECT count(*) FROM gql.walk('gql_native', '1', 1) WHERE depth = 1) AS outgoing,
+    (SELECT count(*) FROM gql.walk('gql_native', '2', 1, 'in') WHERE depth = 1) AS incoming,
+    (SELECT count(*) FROM gql_native._adj_base) AS chunks,
+    (SELECT count(*) FROM gql_native._adj_delta) AS delta;
+}
+step "r_commit" { COMMIT; }
+
+session "writer"
+step "w_backfill" { SELECT gql_native._directory_insert(11, 256); }
+step "w_late" { SELECT gql_native._directory_insert(12, 2); }
+step "w_delete" { DELETE FROM gql_native.edges WHERE id::bigint % 1000000000 = 10; }
+
+session "compactor"
+step "c_publish" { SELECT gql.compact('gql_native'); }
+step "c_vacuum"
+{
+  VACUUM FREEZE gql_native._adj_base, gql_native._adj_delta, gql_native.edges;
+}
+
+session "blocker"
+step "b_lock"
+{
+  BEGIN;
+  SELECT node_id, incoming FROM gql_native._adj_base ORDER BY node_id, incoming FOR UPDATE;
+}
+step "b_release" { COMMIT; }
+
+permutation "r_begin" "r_state" "w_backfill" "c_publish" "c_vacuum" "r_state" "r_commit" "r_state"
+permutation "w_backfill" "c_publish" "r_begin" "r_state" "w_delete" "c_publish" "c_vacuum" "r_state" "r_commit" "r_state"
+permutation "w_backfill" "b_lock" "c_publish" "w_late" "b_release" "r_state" "c_publish" "r_state"
