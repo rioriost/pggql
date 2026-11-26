@@ -821,9 +821,9 @@ BEGIN
         'MATCH SHORTEST GROUP' || paths || ' SET m.written = TRUE RETURN GRAPH_ID(m)',
         '{}', 2, 2) AS t(id gql.graphid)), 'ranked ties must not multiply writes to the same target';
     ASSERT (SELECT count(*) = 1 AND bool_and(id = chosen_mid AND written IS NULL) FROM gql.execute(g,
-        'MATCH (m WHERE m.written = TRUE), SHORTEST 1' || paths || ' REMOVE m.written RETURN GRAPH_ID(m), m.written',
+        'MATCH SHORTEST 1' || paths || ' WHERE m.written = TRUE REMOVE m.written RETURN GRAPH_ID(m), m.written',
         '{}', 1, 1) AS t(id gql.graphid, written jsonb)),
-        'a later path selects the target before the first path joins it';
+        'removal consumes only a selected target satisfying the clause predicate';
     ASSERT (SELECT count(*) = 1 AND bool_and(id IN ('5','6') AND rank IN (1,2)) FROM gql.execute(g,
         'MATCH (:Origin)-[e:LINK]->(m), (m)-[:END]->(:End) KEEP ANY SHORTEST WHERE GRAPH_ID(m) = 2
          DELETE e RETURN GRAPH_ID(e), CAST(e.rank AS INTEGER)', '{}', 1, 1) AS t(id gql.graphid, rank integer)),
@@ -1248,5 +1248,35 @@ BEGIN
     PERFORM gql.drop_graph(g);
 END;
 $$;
+DO $$
+DECLARE
+    g constant text := 'mutation_finish';
+    suffix text;
+BEGIN
+    PERFORM gql.create_graph(g);
+    ASSERT (SELECT n = 1 FROM gql.execute(g, 'INSERT (:Finished), (:Finished) FINISH;',
+        '{}', 1, 2) AS t(n bigint)), 'FINISH preserves the staged INSERT count of bindings';
+    ASSERT (SELECT count(*) = 2 FROM gql.nodes(g));
+    ASSERT (SELECT n = 2 FROM gql.execute(g, 'MATCH (n:Finished) SET n.value = 7 finish',
+        '{}', 1, 2) AS t(n bigint));
+    ASSERT (SELECT count(*) = 2 FROM gql.nodes(g) WHERE properties->'value' = '7');
+
+    FOREACH suffix IN ARRAY ARRAY['RETURN n', 'LIMIT 1', 'REMOVE n.value'] LOOP
+        BEGIN
+            PERFORM FROM gql.execute(g, 'MATCH (n:Finished) SET n.value = 8 FINISH ' || suffix)
+                AS t(n bigint);
+            RAISE EXCEPTION 'a write accepted % after FINISH', suffix;
+        EXCEPTION WHEN syntax_error THEN NULL;
+        END;
+    END LOOP;
+
+    ASSERT (SELECT n = 2 FROM gql.execute(g,
+        'MATCH (n:Finished) WHERE n.value = 7 REMOVE n.value FINISH') AS t(n bigint));
+    ASSERT NOT EXISTS (SELECT FROM gql.nodes(g) WHERE properties ? 'value');
+    ASSERT (SELECT n = 2 FROM gql.execute(g, 'MATCH (n:Finished) DELETE n FINISH') AS t(n bigint));
+    ASSERT NOT EXISTS (SELECT FROM gql.nodes(g));
+    PERFORM gql.drop_graph(g);
+END;
+$$;
 DROP EXTENSION pg_gql;
-SELECT 'GQL mutation checks passed';
+SELECT 'GQL mutation checks passed (including FINISH)';

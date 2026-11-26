@@ -37,7 +37,6 @@ static bool enable_shortest_bfs;
 static bool enable_shortest_layer_expand;
 static bool enable_fixed_cycle_count;
 static bool enable_fixed_leaf_count;
-static bool fabric_compatibility;
 
 void
 gql_init_query(void)
@@ -61,10 +60,6 @@ gql_init_query(void)
 	DefineCustomBoolVariable("pg_gql.enable_fixed_leaf_count",
 							 "Allows automatic leaf optimizations for eligible fixed-pattern GQL counts.",
 							 NULL, &enable_fixed_leaf_count, true, PGC_USERSET, 0,
-							 NULL, NULL, NULL);
-	DefineCustomBoolVariable("pg_gql.fabric_compatibility",
-							 "Use the read-only Microsoft Fabric Graph compatibility profile for GQL.",
-							 NULL, &fabric_compatibility, false, PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 }
 
@@ -1399,7 +1394,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable)
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("GQL parameters must be a JSON object")));
 	graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
-	query = gql_parse_query(text_to_cstring(PG_GETARG_TEXT_PP(1)), fabric_compatibility);
+	query = gql_parse_query(text_to_cstring(PG_GETARG_TEXT_PP(1)));
 	if (writable && query->mutation == GQL_MUTATION_NONE)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -1549,7 +1544,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable)
 	if (plan->shortest != NULL)
 	{
 		/* The original IR caches argument indexes belonging to the BFS SQL. */
-		query = gql_parse_query(query->source, query->fabric_compatibility);
+		query = gql_parse_query(query->source);
 		plan = gql_plan_query(query, graph, parameters, chunk_expand, false,
 							  enable_shortest_layer_expand, enable_fixed_cycle_count, enable_fixed_leaf_count);
 	}

@@ -50,8 +50,8 @@ SET e.source_name = CAST(a.name AS STRING), e.previous_rank = e.rank RETURN GRAP
 エッジを対象にできる。有向・保存方向を問わないエッジ項のいずれも使え、
 ラベル条件と[インライン条件](phase_2m_boolean_where_ja.md)にも対応する。
 各要素の変更は最大1回。通常の単一対象の書込みでは、変更した要素ごとに結果の入力を1行生成する。
-一括書込みでは、選択された束縛ごとに1行生成する。`RETURN` 節を省略すると、
-`gql.execute` は `RETURN COUNT(*)` と同じ `bigint` の結果を1行返す。結果の入力が
+一括書込みでは、選択された束縛ごとに1行生成する。`FINISH` を明記するか結果句を省略すると、GQL の結果行は生成しない。
+SQL API の `gql.execute` は `RETURN COUNT(*)` と同じ `bigint` の結果を1行返す。結果の入力が
 なければ0を返す。SQL の結果型は `AS t(count bigint)` と宣言する。
 
 `SET n:Active&Reviewed` はノードに存在しないラベルを追加し、`REMOVE n IS Active` は存在する
@@ -116,9 +116,8 @@ FROM gql.execute(
 選択前、WHERE 節は選択後に適用し、WHERE で除かれた経路は代用しない。
 対象 ID は選択と条件判定の後に重複排除し、経路選択のグループ化には使わない。
 固定長の場合は更新文の SQL Snapshot で選択し、探索状態は消費しない。
-[複数の固定長パターンを含む入力](phase_2k_connected_patterns_ja.md)では、パターン同士の結合や
-`DIFFERENT EDGES` によるパス間のエッジ重複検査より前に選択する。順位付けを行うパスのインライン条件は、
-選択前に[別パスの単一要素の束縛や経路情報](phase_2m_boolean_where_ja.md#非局所インライン条件g041)を参照できる。
+[複数の固定長パターンを含む入力](phase_2k_connected_patterns_ja.md)では結合前に選択する。
+選択対象パスの変数には[読取りと同じ制約](phase_2m_boolean_where_ja.md#非局所インライン条件g041)を適用する。
 選択やページングを伴う固定長の単一対象書込みでは、ネイティブ DML が元の照合と
 ロック後の対象行で条件を再確認する。満たさなくても別の経路は選び直さない。
 
@@ -185,7 +184,7 @@ MATCH の単一グループや、同じ反復本体で1回につき1要素を束
 含む可変長の入れ子構造を保つ。`MATCH` の単一要素へのスカラー参照は、全メンバーで
 同じ更新前の値を使う。独立したグループ同士は対応付けない。パス全体やグラフ要素そのものは直接代入できない。
 `COUNT`、`SUM`、`AVG`、`MIN`、`MAX` は `RETURN` と同じ型・`DISTINCT`・最内リスト単位の
-規則で MATCH グループを集約する。例えば `SET a.total = SUM(e.weight * n.factor)` は、
+規則で MATCH グループを集約する。例えば `SET a.total = SUM(e.weight * a.factor)` は、
 平坦なグループなら合計1つを、可変長の入れ子なら最内リストごとの合計を保存する。
 集約結果を単一要素の値と組み合わせたり、`CASE` で使ったりできる。
 プロパティ式では縦方向の集約や集約の入れ子には対応しない。

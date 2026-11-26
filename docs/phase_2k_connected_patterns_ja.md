@@ -58,11 +58,10 @@ SELECT * FROM gql.query(
 `max_rows` は DISTINCT 後の返却行数を制限し、中間結合の作業量は制限しない。
 `max_states` は量化パスのみが対象。明示的な `ALL` は[検索接頭辞](phase_2d_shortest_ja.md)を
 省略する場合と同じ。書込み入力も含め、`ANY` と最短選択をパスごとに行う。
-結果を結合した後、`DIFFERENT EDGES` ではパス間のエッジ重複を除き、句全体の `WHERE` を
-適用する。パス内のエッジ重複は経路選択前に除く。パスごとの接頭辞に代えて
-[`KEEP`](phase_2d_shortest_ja.md#keep-g006-g007) で共通のモードや selector を指定できる。
-順位付けを行うパスは、インライン条件で
-[別パスの単一要素の束縛や経路情報](phase_2m_boolean_where_ja.md#非局所インライン条件g041)を参照する場合を除き、独立して選択する。
+結果は選択後に結合し、句全体の `WHERE` を適用する。`DIFFERENT EDGES` で選択対象パスがある場合は
+単一パスに限る。それ以外はパス間でもエッジ重複を検査する。
+パスごとの接頭辞の代わりに [`KEEP`](phase_2d_shortest_ja.md#keep-g006-g007) で共通のモードや
+セレクターを指定できる。選択対象パスは[独立して評価する](phase_2m_boolean_where_ja.md#非局所インライン条件g041)。
 量化を含む照合は[量化パスの組合せ](phase_2b_paths_ja.md#量化パスの組合せ)を参照。
 この返却行数の規則は読取りに限る。[SET／REMOVE／DELETE](phase_2e_mutations_ja.md) は
 対象要素を最大1回ずつ更新し、[INSERT の入力照合](phase_2f_insert_ja.md)には独自の束縛行数上限がある。

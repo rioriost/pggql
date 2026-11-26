@@ -62,13 +62,12 @@ remain restricted to a single node pattern.
 `max_rows` checks output after DISTINCT, not intermediate join work;
 `max_states` only applies to quantified traversal. Explicit `ALL` is equivalent
 to omitting the [search prefix](phase_2d_shortest_en.md).
-`ANY` and shortest selectors apply to each path before joining
-matches, checking cross-path edge uniqueness in `DIFFERENT EDGES`, and applying
-clause `WHERE`, including in write inputs. Within-path edge uniqueness is
-checked before selection. [`KEEP`](phase_2d_shortest_en.md#keep-g006-g007) can specify
-a shared mode or selector instead of per-path prefixes. Ranked paths are
-independent unless their inline predicates use
-[singleton bindings or path metadata from other paths](phase_2m_boolean_where_en.md#non-local-inline-predicates-g041).
+`ANY` and shortest selectors apply to each path before joining matches and
+applying clause `WHERE`, including in writes. With `DIFFERENT EDGES`, a
+selective path must be the only path in the match. Otherwise, edge uniqueness
+is checked across all paths. [`KEEP`](phase_2d_shortest_en.md#keep-g006-g007)
+can specify a shared mode or selector instead of per-path prefixes. Selective
+paths are [evaluated independently](phase_2m_boolean_where_en.md#non-local-inline-predicates-g041).
 See [composing quantified paths](phase_2b_paths_en.md#composing-quantified-paths)
 for matches containing a quantifier.
 The read cardinality rule does not apply to

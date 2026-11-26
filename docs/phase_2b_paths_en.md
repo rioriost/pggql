@@ -143,9 +143,9 @@ single-edge example and accounting below are unchanged.
 A read or staged write can mix fixed and quantified paths in one comma-separated `MATCH`
 (up to four paths and eight written edge terms in total). Each path qualifies,
 deduplicates and applies its selector independently. The selected paths join
-on shared singleton bindings. `DIFFERENT EDGES` also rejects any edge shared
-across the selected paths, and clause `WHERE` applies to the join. Neither
-operation refills a path's quota.
+on shared singleton bindings. `DIFFERENT EDGES` permits multiple paths only
+without a selective path, and rejects edge reuse across them. Clause `WHERE`
+applies to the join and never refills a selector quota.
 
 These matches enumerate prefixes under one statement-wide `max_states`,
 including prefixes from fixed components. For plain fixed-length read
@@ -155,10 +155,9 @@ without a selector: a fixed sequence of hops has no alternative split.
 It still joins the visible node row at each hop and charges the same states.
 An unrestricted unbounded `WALK` component needs a finite selector and local
 traversal conditions.
-An inline predicate on other components can reference another path's bindings.
-Paths used in selection must be evaluated first, and ranking dependencies
-cannot be circular. Paths independent of ranking can use mutual references
-to qualify the join before deduplication. The state budget counts prefixes,
+Non-selective components can refer to another path's bindings inline. Two
+non-selective paths can use mutual references to qualify the join before
+deduplication. The state budget counts prefixes,
 not joined combinations.
 
 ## Unquantified parenthesized paths
@@ -310,7 +309,8 @@ arithmetic, concatenation, comparisons, null tests, Boolean operators,
 searched `CASE`, or `CAST` to each member.
 A compound expression can reference the same group more than once. It can
 also combine groups that bind exactly one element in each invocation of the
-same repeated body, for example `SUM(e.weight * n.factor)` for `n` and `e`
+same repeated body outside a horizontal aggregate, for example
+`RETURN e.weight * n.factor` for `n` and `e`
 from `((n)-[e]->()){2,4}`. The pairing uses the iteration, not the lengths
 of the result arrays, and preserves any enclosing repetition levels. Groups
 from independent repetitions or separately quantified edge terms are not paired.
@@ -374,7 +374,8 @@ element identities or JSONB property values, respectively. Empty groups
 count as zero, and missing properties and JSON null do not count.
 `COUNT`, `SUM`, `AVG`, `MIN`, and `MAX` also accept supported scalar member
 expressions, for example `SUM(DISTINCT CAST(work.weight AS INTEGER))` or
-`SUM(work.price * work.units)`. The expression is evaluated before aggregate
+`SUM(work.price * work.units)`. Each aggregate can reference only one group.
+The expression is evaluated before aggregate
 `DISTINCT`. Input and result types
 follow the [scalar aggregate rules](phase_2a_query_en.md#grouping-and-aggregation).
 On an empty group or all-null inputs, `COUNT` returns zero and the other

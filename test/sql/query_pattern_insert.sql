@@ -796,19 +796,30 @@ BEGIN
          WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 2
          INSERT (a)-[:CONNECTED_SELECTED]->(b) RETURN GRAPH_ID(e)',
          '{}', 1, 1) AS t(id gql.graphid)), 'staged INSERT consumes the joined bindings selected by KEEP';
+    before_id := currval('shortest_insert.id_seq');
+    BEGIN
+        PERFORM FROM gql.execute(g,
+            'MATCH lead = (a)-[:STEP]->(b),
+                   p = ALL SHORTEST (a)-[:STEP WHERE EDGE_IDS(p) <> EDGE_IDS(lead)]->(b)' || write_edges)
+            AS t(es gql.graphid[]);
+        RAISE EXCEPTION 'a selective MATCH accepted an external reference before INSERT';
+    EXCEPTION WHEN undefined_column THEN
+        ASSERT strpos(SQLERRM, 'GQL selective path cannot reference variable "lead"') > 0;
+    END;
+    ASSERT currval('shortest_insert.id_seq') = before_id;
     ASSERT (SELECT count(*) = 1 AND bool_and(es[1] <> chosen AND es[1] IN ('5','6'))
              FROM gql.execute(g,
-         'MATCH DIFFERENT EDGES lead = ANY (a)-[e:STEP]->(b),
-                p = SHORTEST 1 (a)-[f:STEP WHERE EDGE_IDS(p) <> EDGE_IDS(lead) AND GRAPH_ID(e) = $chosen]->(b)
+         'MATCH lead = ANY (a)-[e:STEP]->(b),
+                p = (a)-[:STEP WHERE EDGE_IDS(p) <> EDGE_IDS(lead) AND GRAPH_ID(e) = $chosen]->(b)
           WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 2' || write_edges,
          jsonb_build_object('chosen', chosen::bigint), 1, 1) AS t(es gql.graphid[])),
-         'INSERT stages the later path chosen using preceding metadata, before checking edge reuse';
+         'INSERT stages the non-selective path qualified by preceding selected metadata';
     ASSERT (SELECT es::text = '{6}' FROM gql.execute(g,
-        'MATCH DIFFERENT EDGES p = SHORTEST 1 (a)-[:STEP WHERE EDGE_IDS(p) <> EDGE_IDS(lead)]->(b),
-                              lead = ANY (a)-[e:STEP WHERE GRAPH_ID(e) = 5]->(b)
+        'MATCH p = ALL (a)-[:STEP WHERE EDGE_IDS(p) <> EDGE_IDS(lead)]->(b),
+               lead = ANY (a)-[e:STEP WHERE GRAPH_ID(e) = 5]->(b)
          WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 2' || write_edges,
         '{}', 1, 1) AS t(es gql.graphid[])),
-        'INSERT stages a path qualified by a later selection before checking edge reuse';
+        'INSERT also stages a non-selective path qualified by a later selection';
     ASSERT (SELECT es::text = '{5}' FROM gql.execute(g,
         'MATCH (leg = (a)-[:STEP]->(b))
          WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 2

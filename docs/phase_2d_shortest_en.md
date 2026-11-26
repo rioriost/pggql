@@ -39,18 +39,16 @@ are supported, including [eligible unrestricted `WALK`](#unbounded-walk).
 select on the full path, not separately at each boundary.
 `INSERT`, `SET`, `REMOVE` and `DELETE` accept these selectors on fixed
 or supported quantified inputs, including composed matches.
-In pggql's comma-separated matches, each path selects before joining on
-shared bindings. A ranked path in a read or write input can filter using
-[singleton bindings or selected path metadata from another path](phase_2m_boolean_where_en.md#non-local-inline-predicates-g041).
-Referenced paths are evaluated first, regardless of textual order; the quota
-then applies separately for each such input. `DIFFERENT EDGES`
-excludes repeated edges within a path before ranking and filters conflicting
-combinations after the join.
-A conflict does not refill a path's quota. This composition rule describes
-pggql behavior, not an ISO conformance claim.
+In comma-separated matches, each selective path selects independently before
+joining on shared bindings. See the [variable scope rules](phase_2m_boolean_where_en.md#non-local-inline-predicates-g041).
+`DIFFERENT EDGES` with a selective path permits only one path (§16.4), and
+edge reuse within it is excluded before selection. Otherwise `DIFFERENT EDGES`
+also rules out reuse across paths. A join or clause `WHERE` does not refill a
+selector quota.
 The default path mode is `WALK`. Unbounded reads require a reuse restriction
 or an eligible [shortest `WALK`](#unbounded-walk).
-Malformed selector prefixes are syntax errors (`42601`).
+Malformed selector prefixes are syntax errors (`42601`). Literal zero selector
+counts are a pggql extension; ISO §16.6 requires positive literal counts.
 Naming a path remains optional, but is required for path metadata expressions.
 Omitting the selector preserves the existing all-admissible-path behavior.
 
@@ -370,15 +368,10 @@ iteration's singleton values, including tests that compare every edge of a
 quantified term to a singleton in its iteration. Named subpaths, both at the
 outer level and inside a repetition, can compare their length or their node
 or edge ID sequence to a constant or parameter. A length test may compare
-two paths or slices when at least one has a syntactic upper bound or is
-from an earlier dependency in the same `MATCH`. An earlier dependency may
-itself be unbounded: the maximum depth of its complete candidates supplies
-an upper bound for its witnesses. The actual matched length still qualifies
-the walk separately for each witness.
+two slices within the selective path when at least one has a syntactic upper bound.
 Two unbounded slices of the same candidate can also compare lengths if
 canceling their shared terms leaves a bounded remainder on at least one side.
 Two ID sequences can test equality or inequality under the same bound rules.
-This includes slices of the same candidate and of dependency witnesses.
 Two unbounded sequences of the same kind can also be compared when one span
 contains the other: the lists are equal exactly when the containing span adds
 no hops.
@@ -386,8 +379,8 @@ Named paths can also use equality or inequality under these restrictions:
 identity compares both actual ordered ID lists, so traversing the same edge
 in the opposite direction does not make the paths equal.
 Tests that depend on later bindings qualify each completed candidate before
-ranking. Circular ranking dependencies and comparisons between two disjoint,
-unbounded spans of the same candidate are unsupported.
+ranking. Comparisons between two disjoint, unbounded spans of the same
+candidate are unsupported.
 Local `TRAIL`, `SIMPLE` and `ACYCLIC` apply only within their ranges.
 General history-dependent inline predicates remain unsupported.
 The bound uses visible graph elements, the pattern's control states,
@@ -397,8 +390,7 @@ depth cutoff; subpath tests contribute saturated counters, including for
 unmatched terms of overlapping slices, matched prefixes of a constant or
 fixed witness sequence, or bounded ID histories for local comparisons.
 Iteration-local state resets per invocation.
-Components enumerate in dependency order when inline tests reference another
-path, then select before the composed join. All prefixes share `max_states`;
+Selective paths are evaluated independently. All prefixes share `max_states`;
 many competing prefixes can exhaust that budget before selection.
 
 A read with a single quantified edge term can omit the hop upper bound
@@ -474,8 +466,8 @@ WHERE GRAPH_ID(a) = $a` can start at the closing edge instead of the
 quantified term. Both terms must be anonymous, have different single edge
 labels, and point in the same direction. The anchor must be a non-null
 literal or parameter in the clause `WHERE`. Named paths, inline predicates,
-local modes, composed patterns, path selectors other than `ALL`, Fabric mode,
-and mutations retain the original traversal.
+local modes, composed patterns, path selectors other than `ALL`, and
+mutations retain the original traversal.
 
 Automatic reversal requires table-level `SELECT` on nodes and edges, no
 caller-active RLS, and statistics for an edge table estimated at 4,096 rows

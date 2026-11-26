@@ -52,8 +52,9 @@ with at most eight edge terms. Both directed and either-direction matches
 are supported, with labels and [inline predicates](phase_2m_boolean_where_en.md).
 An entity is affected at most once. A direct single-target write produces
 one result input per affected target; batched writes use the selected bindings
-as their result inputs. Without a `RETURN` clause, `gql.execute` exposes the
-same single `bigint` result as `RETURN COUNT(*)`, including zero for no result
+as their result inputs. With explicit `FINISH` or no result clause, the GQL
+write produces no result rows. The SQL API `gql.execute` exposes the same
+single `bigint` as `RETURN COUNT(*)`, including zero when there are no result
 inputs. Declare the SQL result with `AS t(count bigint)`.
 
 `SET n:Active&Reviewed` adds node labels that are not already present;
@@ -130,9 +131,8 @@ clause WHERE after it. A path rejected by WHERE is not replaced. Target IDs are
 deduplicated after selection and qualification, not used as the selection key.
 Fixed selection uses the mutation's SQL snapshot and does not charge traversal states.
 In [multi-pattern fixed inputs](phase_2k_connected_patterns_en.md), selection
-precedes the join and any cross-path edge uniqueness check. Inline predicates
-on ranked paths can use [singleton bindings or path metadata from other paths](phase_2m_boolean_where_en.md#non-local-inline-predicates-g041)
-before selection. For fixed single-target writes with selection or pagination,
+precedes the join. Selective paths follow the [read-side scope rules](phase_2m_boolean_where_en.md#non-local-inline-predicates-g041).
+For fixed single-target writes with selection or pagination,
 native DML rechecks the original qualified witness using the current target
 row, without choosing a replacement.
 
@@ -216,7 +216,7 @@ binding uses the same pre-write value for every member. Independent groups
 are not aligned. Complete path and graph element values cannot be assigned directly.
 `COUNT`, `SUM`, `AVG`, `MIN` and `MAX` reduce MATCH groups with the same
 typing, `DISTINCT` and leaf-wise rules as in `RETURN`. For example,
-`SET a.total = SUM(e.weight * n.factor)` stores a single total for a flat
+`SET a.total = SUM(e.weight * a.factor)` stores a single total for a flat
 group, or one total per innermost list for a ragged group. The result can
 be used with singleton values or in `CASE`. Vertical and nested aggregates
 are not supported in property expressions.

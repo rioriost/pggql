@@ -43,13 +43,18 @@ TX_WARMUP ?= 120
 TX_SAMPLES ?= 1200
 TX_PGGQL_EDGE_INDEXES ?= off
 
+FRAMA_C ?= frama-c
+FRAMA_C_MACHDEP ?= x86_64
+
 .DEFAULT_GOAL := help
-.PHONY: help image test bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
+.PHONY: help image test test-formal test-frama-c bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
 
 help:
 	@printf '%s\n' \
 		'make image  Build the PostgreSQL 18 development image with Apple Container' \
 		'make test   Build and run SQL, isolation, and recovery suites in a disposable container' \
+		'make test-formal  Build the Lean reference specification and examples' \
+		'make test-frama-c  Check the ACSL frame contract with Frama-C WP and Z3' \
 		'make bench-expand  Compare indexed and chunk expansion in a disposable container' \
 		'make bench-rls  Measure node and edge row security in a disposable container' \
 		'make compare-images  Prepare Linux ARM64 Neo4j and Apache AGE images' \
@@ -70,6 +75,15 @@ image:
 
 test: image
 	$(CONTAINER) run --rm --cpus "$(CPUS)" --memory "$(MEMORY)" "$(IMAGE)"
+
+test-formal:
+	cd formal && lake build --wfail
+
+test-frama-c:
+	"$(FRAMA_C)" -machdep "$(FRAMA_C_MACHDEP)" -wp -wp-fct put_varint -wp-rte \
+		-rte-no-pointer-call -wp-prover z3 -wp-timeout 10 -wp-par 2 -wp-cache none \
+		formal/frama-c/adjacency_varint_wp.c \
+		-then -report-classify -report-unclassified-unknown ERROR
 
 bench-expand bench-rls: image
 	$(CONTAINER) run --rm --cpus "$(CPUS)" --memory "$(MEMORY)" "$(IMAGE)" \

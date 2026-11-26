@@ -1,0 +1,8 @@
+name = "pggql-formal"
+defaultTargets = ["PggqlFormal", "PggqlFormalTests"]
+
+[[lean_lib]]
+name = "PggqlFormal"
+
+[[lean_lib]]
+name = "PggqlFormalTests"

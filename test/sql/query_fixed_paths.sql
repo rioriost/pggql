@@ -122,7 +122,7 @@ BEGIN
     ASSERT (SELECT ns::text = '{1,2,3}' AND es::text = '{8,9}'
                    AND a = s AND b = mid AND mid = joined AND c = tail
         FROM gql.query(g,
-            'MATCH p = ANY ACYCLIC (a:Start)
+            'MATCH p = ACYCLIC (a:Start)
                ((s:Start)-[e:STEP]->(b:Pivot) WHERE e.weight = 20)
                ((mid:Active&!Blocked WHERE mid.floor = 2)<-[:BACK]-(c:End&!Blocked))
                (tail:End), (joined)((mid))
@@ -256,23 +256,41 @@ BEGIN
         'a rejected joined result cannot promote an unselected path';
     ASSERT NOT EXISTS (SELECT FROM gql.query(g,
         'MATCH ANY (a:Start)-[e:STEP]->(b:Pivot),
-               (a)-[e:STEP WHERE GRAPH_ID(e) <> $chosen]->(b)
-         WHERE GRAPH_ID(b) = 2 RETURN GRAPH_ID(e)',
+               (a)-[f:STEP WHERE GRAPH_ID(f) <> $chosen]->(b)
+         WHERE GRAPH_ID(b) = 2 AND GRAPH_ID(e) = GRAPH_ID(f) RETURN GRAPH_ID(e)',
         jsonb_build_object('chosen', chosen::bigint)) AS t(id gql.graphid)),
-        'a shared edge must not constrain the other path before that path spends its quota';
+        'a clause-level edge equality must not refill the earlier path quota';
     ASSERT (SELECT array_agg(id::bigint) = ARRAY[8]::bigint[] FROM gql.query(g,
         'MATCH ALL SHORTEST (a:Start)-[e:STEP]->(b:Pivot WHERE b.floor = 2),
                ANY (a)-[f:STEP WHERE f.weight = 20]->(b)
          WHERE e.weight = f.weight RETURN GRAPH_ID(f)') AS t(id gql.graphid)),
         'an inline predicate qualifies candidates of a ranked path before its quota';
+    ASSERT (SELECT ns::text = '{1,2}' FROM gql.query(g,
+        'MATCH ANY (leg = (:Start)-[:STEP]->(b:Pivot))
+                   ((tip WHERE GRAPH_ID(b) = GRAPH_ID(tip) AND EDGE_IDS(leg) = $edges)),
+               (tip) RETURN NODE_IDS(leg)', '{"edges":[8]}') AS t(ns gql.graphid[])),
+        'a selective path can use its own subpath and locally declared boundary aliases';
+    ASSERT (SELECT n = 1 FROM gql.query(g,
+        'MATCH ANY (a:Start)-[:SELF]->(a)-[:STEP]->(b:Pivot), (a)
+         WHERE GRAPH_ID(b) = 2 RETURN COUNT(*)') AS t(n bigint)),
+        'a variable occurring at an endpoint and inside the same selected path can still join';
+    ASSERT (SELECT n = 1 FROM gql.query(g,
+        'MATCH (a:Start)-[e:STEP WHERE e.weight = 20]->(b:Pivot)<-[:BACK]-(c:End), ANY (b)
+         WHERE GRAPH_ID(b) = 2 AND GRAPH_ID(c) = 3 RETURN COUNT(*)') AS t(n bigint)),
+        'a boundary of the selective path can join an interior binding of a non-selective path';
     ASSERT (SELECT array_agg(back::text ORDER BY back) = ARRAY['{7}', '{8}']
                    AND bool_and(head = back AND nodes::text = '{2,1}')
             FROM gql.query(g,
-                'MATCH p = SHORTEST 2 (a:Start)-[e:STEP]-(b:Pivot),
-                       q = SHORTEST 2 (b)-[e:STEP]-(a)
+                'MATCH p = ALL (a:Start)-[e:STEP]-(b:Pivot),
+                       q = (b)-[e:STEP]-(a)
                  WHERE GRAPH_ID(b) = 2 RETURN EDGE_IDS(p), EDGE_IDS(q), NODE_IDS(q)')
             AS t(head gql.graphid[], back gql.graphid[], nodes gql.graphid[])),
         'shared edges constrain identity without duplicating independent traversal orientations';
+    ASSERT (SELECT id = '7' FROM gql.query(g,
+        'MATCH ALL SHORTEST (s:End WHERE GRAPH_ID(s) = 3),
+               (a:Start)-[e:STEP WHERE GRAPH_ID(e) = 7]->(b), (b)<-[e:STEP]-(a)
+         RETURN GRAPH_ID(e)') AS t(id gql.graphid)),
+        'an unrelated selector does not prohibit sharing between non-selective paths';
     ASSERT (SELECT array_agg(id::bigint) = ARRAY[8]::bigint[] FROM gql.query(g,
         'MATCH ANY (a:Start)-[e:STEP WHERE e.weight = 20]->(b),
                (b)<-[f:STEP WHERE e.weight = f.weight]-(a) RETURN GRAPH_ID(f)')
@@ -281,73 +299,64 @@ BEGIN
                    AND bool_and(head = next)
             FROM gql.query(g,
                 'MATCH (:Start)-[e:STEP]->(b:Pivot WHERE b.floor = 2), (c:End),
-                       ANY (a:Start WHERE GRAPH_ID(c) = 3)-[f:STEP WHERE f.weight = e.weight]->(b)
+                       ALL (a:Start WHERE GRAPH_ID(c) = 3)-[f:STEP WHERE f.weight = e.weight]->(b)
                  RETURN GRAPH_ID(e), GRAPH_ID(f)', '{}', 2)
             AS t(head gql.graphid, next gql.graphid)),
-        'conditions using two earlier paths qualify each correlated candidate before ranking';
+        'a non-selective path can reference two earlier paths';
     ASSERT (SELECT count(*) = 1 AND bool_and(head = chosen AND head <> next)
             FROM gql.query(g,
-                'MATCH DIFFERENT EDGES ANY (a:Start)-[e:STEP]->(b:Pivot),
-                       ANY SHORTEST (a)-[f:STEP WHERE f.weight <> e.weight]->(b)
+                'MATCH ANY (a:Start)-[e:STEP]->(b:Pivot),
+                       (a)-[f:STEP WHERE f.weight <> e.weight]->(b)
                  WHERE GRAPH_ID(b) = 2 RETURN GRAPH_ID(e), GRAPH_ID(f)')
             AS t(head gql.graphid, next gql.graphid)),
-        'a later path sees the preceding winner and gets its own quota';
+        'a later non-selective path can reference the preceding winner';
     ASSERT (SELECT es::text = '{8}' AND ns::text = '{1,2}' FROM gql.query(g,
         'MATCH seed = (x:End WHERE GRAPH_ID(x) = 3),
                p = ANY (b:Pivot)<-[e:STEP WHERE e.weight = 20]-(a:Start),
-               q = ANY (a WHERE PATH_LENGTH(seed) = 0 AND EDGE_IDS(seed) = $empty
+               q = (a WHERE PATH_LENGTH(seed) = 0 AND EDGE_IDS(seed) = $empty
                            AND NODE_IDS(seed) = $stop AND NODE_IDS(p) = $reverse)
-                       -[e:STEP WHERE EDGE_IDS(q) = EDGE_IDS(p)]->(b)
+                       -[:STEP WHERE EDGE_IDS(q) = EDGE_IDS(p)]->(b)
          RETURN EDGE_IDS(q), NODE_IDS(q)',
         '{"empty":[],"stop":[3],"reverse":[2,1]}', 1) AS t(es gql.graphid[], ns gql.graphid[])),
-        'earlier metadata must use selected paths, not shared bindings from the current candidate';
+        'non-selective inline predicates can use metadata from both earlier paths';
     ASSERT (SELECT chosen_ids::text = '{8}' AND leg_nodes::text = '{2,1}' FROM gql.query(g,
-        'MATCH ANY (leg = (b:Pivot)<-[e:STEP WHERE e.weight = 20]-(a:Start))-[:SELF]->(a),
-               q = ANY (a WHERE NODE_IDS(leg) = $reverse)
-                       -[e:STEP WHERE EDGE_IDS(q) = EDGE_IDS(leg)]->(b)
+        'MATCH ANY (leg = (b:Pivot)<-[e:STEP WHERE e.weight = 20]-(:Start))-[:SELF]->(:Start),
+               q = (:Start WHERE NODE_IDS(leg) = $reverse)
+                       -[:STEP WHERE EDGE_IDS(q) = EDGE_IDS(leg)]->(b)
          RETURN EDGE_IDS(q), NODE_IDS(leg)',
         '{"reverse":[2,1]}', 1) AS t(chosen_ids gql.graphid[], leg_nodes gql.graphid[])),
-        'a later ranked path can use a slice of a preceding selected path';
+        'a later non-selective path can use a slice of a preceding selected path';
     ASSERT NOT EXISTS (SELECT FROM gql.query(g,
         'MATCH ANY (a:Start)-[e:STEP]->(b:Pivot),
-               SHORTEST 1 (a)-[f:STEP WHERE f.weight = e.weight AND f.weight = $other]->(b)
+               (a)-[f:STEP WHERE f.weight = e.weight AND f.weight = $other]->(b)
          WHERE GRAPH_ID(b) = 2 RETURN GRAPH_ID(f)',
          jsonb_build_object('other', CASE WHEN chosen = '7' THEN 20 ELSE 10 END)) AS t(id gql.graphid)),
         'a later path with no qualifying candidate does not refill an earlier quota';
     ASSERT (SELECT array_agg(id::bigint ORDER BY id) = ARRAY[7,8]::bigint[] AND bool_and(id = witness)
             FROM gql.query(g,
-                'MATCH ANY (a:Start)-[e:STEP WHERE e.weight = f.weight]->(b:Pivot),
-                       (a)-[f:STEP]->(b)
+                'MATCH (a:Start)-[e:STEP WHERE e.weight = f.weight]->(b:Pivot),
+                       SHORTEST 2 (a)-[f:STEP]->(b)
                  WHERE GRAPH_ID(b) = 2 RETURN GRAPH_ID(e), GRAPH_ID(f)', '{}', 2)
             AS t(id gql.graphid, witness gql.graphid)),
-        'a ranked path spends a separate quota for each later witness';
+        'a non-selective path can reference a later selected witness';
     ASSERT (SELECT es::text = '{8}' AND ns::text = '{2,1}' FROM gql.query(g,
-        'MATCH goal = ANY (a:Start WHERE NODE_IDS(leg) = $reverse AND PATH_LENGTH(seed) = 0)
-                          -[e:STEP WHERE EDGE_IDS(goal) = EDGE_IDS(leg)]->(b:Pivot),
-               ANY (leg = (b:Pivot)<-[e:STEP WHERE e.weight = 20 AND z.floor = 2]-(a:Start))-[:SELF]->(a),
+        'MATCH goal = (a:Start WHERE NODE_IDS(leg) = $reverse AND PATH_LENGTH(seed) = 0)
+                      -[:STEP WHERE EDGE_IDS(goal) = EDGE_IDS(leg)]->(b:Pivot),
+               (leg = (b:Pivot)<-[e:STEP WHERE e.weight = 20 AND z.floor = 2]-(a:Start))-[:SELF]->(a),
                seed = (z:Pivot WHERE GRAPH_ID(z) = 2)
          RETURN EDGE_IDS(goal), NODE_IDS(leg)', '{"reverse":[2,1]}', 1)
         AS t(es gql.graphid[], ns gql.graphid[])),
-        'forward dependencies select the later subpath before testing its IDs against shared bindings';
-    BEGIN
-        PERFORM FROM gql.query(g,
-            'MATCH ANY (:Start)-[e:STEP WHERE e.weight = f.weight]->(:Pivot),
-                   ANY (:Start)-[f:STEP WHERE f.weight = e.weight]->(:Pivot)
-             RETURN GRAPH_ID(e)') AS t(id gql.graphid);
-        RAISE EXCEPTION 'a circular ranking dependency was accepted';
-    EXCEPTION WHEN feature_not_supported THEN
-        ASSERT strpos(SQLERRM, 'path predicates have a circular dependency') > 0, SQLERRM;
-    END;
+        'non-selective predicates may refer to later named paths and subpaths';
     ASSERT (SELECT id = '1' AND marked = 'true'::jsonb FROM gql.execute(g,
-        'MATCH DIFFERENT EDGES ANY (a:Start)-[e:STEP]->(b:Pivot),
-               ANY SHORTEST (a)-[f:STEP WHERE f.weight <> e.weight AND a.cross_ranked IS NULL]->(b)
+        'MATCH ANY (a:Start)-[e:STEP]->(b:Pivot),
+               (a)-[f:STEP WHERE f.weight <> e.weight AND a.cross_ranked IS NULL]->(b)
          WHERE GRAPH_ID(b) = 2 LIMIT 1
          SET a.cross_ranked = TRUE RETURN GRAPH_ID(a), a.cross_ranked',
         '{}', 1, 1) AS t(id gql.graphid, marked jsonb)),
-        'a witness can qualify paths before ranking while the target condition is recheckable';
+        'a non-selective path can qualify against a selected write witness';
     ASSERT ARRAY(SELECT id::bigint FROM gql.execute(g,
-        'MATCH ANY (a:Start)-[f:STEP WHERE f.weight = e.weight]->(b:Pivot),
-               (a)-[e:STEP]->(b)
+        'MATCH (a:Start)-[f:STEP WHERE f.weight = e.weight]->(b:Pivot),
+               SHORTEST 2 (a)-[e:STEP]->(b)
          WHERE GRAPH_ID(b) = 2 SET f.rechecked = TRUE RETURN GRAPH_ID(f)') AS t(id gql.graphid)
         ORDER BY id) = ARRAY[7,8]::bigint[],
         'ranked writes can recheck target conditions against each original witness';
@@ -396,6 +405,14 @@ BEGIN
         ('MATCH (p = (a)-[]->(b)){2} RETURN GRAPH_ID(a)', '42804'),
         ('MATCH (a), (b)-[a]->(b) RETURN GRAPH_ID(b)', '42712'),
         ('MATCH (a), p = (a) RETURN GRAPH_ID(p)', '42804'),
+        ('MATCH ALL SHORTEST (a WHERE GRAPH_ID(b) = 2)-[]->(z), (b) RETURN GRAPH_ID(a)', '42703'),
+        ('MATCH ANY (a WHERE GRAPH_ID(b) = 2), (a)((b)) RETURN GRAPH_ID(a)', '42703'),
+        ('MATCH ANY 0 (a WHERE PATH_LENGTH(q) = 0), q = (z) RETURN GRAPH_ID(a)', '42703'),
+        ('MATCH ANY (a)-[e WHERE EDGE_IDS(leg) = $ids]->(b), (leg = (b)) RETURN GRAPH_ID(a)', '42703'),
+        ('MATCH ANY (:Start)-[e:STEP]->(b), (b)<-[e:STEP]-(:Start) RETURN GRAPH_ID(e)', '42601'),
+        ('MATCH ALL SHORTEST (a)-[]->(m)-[]->(b), (m) RETURN GRAPH_ID(m)', '42601'),
+        ('MATCH (m), (a)-[]->(m)-[]->(b) KEEP ANY RETURN GRAPH_ID(m)', '42601'),
+        ('MATCH ALL SHORTEST (a)-[]->(n)((m))-[]->(b), (m) RETURN GRAPH_ID(m)', '42601'),
         ('MATCH (a), (a) WHERE CAST(a.floor AS INTEGER) = 2 RETURN GRAPH_ID(a)', '0A000'),
         ('MATCH (a)-[e]->(b) WHERE CAST(e.score AS INTEGER) IS NULL OR b.floor IS NULL RETURN GRAPH_ID(a)', '0A000')
     ) AS cases(statement, expected)
@@ -531,9 +548,7 @@ DECLARE
     disconnected text := ' (a:Start)-[e:STEP]->(b:Pivot), (c:Pivot)<-[f:STEP]-(d:Start)
                            WHERE GRAPH_ID(e) = 7 AND GRAPH_ID(c) = 2';
     shared text := ' (:Start)-[e:STEP]->(b), (b)-[e]-(a) WHERE GRAPH_ID(e) = 7';
-    selected text := ' ANY SHORTEST (a:Start)-[e:STEP]->(b:Pivot), ALL (b)-[f:STEP]-(a)
-                       WHERE GRAPH_ID(b) = 2';
-    chosen gql.graphid;
+    selected text := ' ANY SHORTEST (a:Start)-[e:STEP]->(b:Pivot) WHERE GRAPH_ID(b) = 2';
     prior_id bigint := currval('fixed_paths.id_seq');
     mode text;
 BEGIN
@@ -548,22 +563,21 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.query(g,
             'MATCH DIFFERENT EDGES' || shared || ' RETURN GRAPH_ID(e)') AS t(id gql.graphid)),
         'reusing a named edge occurrence is also forbidden';
-    SELECT id INTO STRICT chosen FROM gql.query(g,
-        'MATCH ANY SHORTEST (:Start)-[e:STEP]->(b:Pivot) WHERE GRAPH_ID(b) = 2 RETURN GRAPH_ID(e)')
-        AS t(id gql.graphid);
-    ASSERT (SELECT count(*) = 1 AND bool_and(head = chosen AND back <> chosen)
-        FROM gql.query(g, 'MATCH DIFFERENT EDGES' || selected || ' RETURN GRAPH_ID(e), GRAPH_ID(f)', '{}', 1)
-        AS t(head gql.graphid, back gql.graphid)),
-        'only pairs with different stored edges survive, regardless of traversal orientation';
-    ASSERT NOT EXISTS (SELECT FROM gql.query(g,
-        'MATCH DIFFERENT EDGES ANY SHORTEST (:Start)-[e:STEP]->(b:Pivot),
-            (c:Pivot)<-[f:STEP WHERE GRAPH_ID(f) = $chosen]-(d:Start)
-         WHERE GRAPH_ID(b) = 2 AND GRAPH_ID(c) = 2 RETURN GRAPH_ID(e)',
-         jsonb_build_object('chosen', chosen::bigint)) AS t(id gql.graphid)),
-        'a conflict with a disconnected path cannot refill the first path quota';
+    FOREACH mode IN ARRAY ARRAY[
+        'MATCH DIFFERENT EDGES ANY SHORTEST (:Start)-[:STEP]->(b), (b)',
+        'MATCH DIFFERENT EDGES (a), (b) KEEP ANY',
+        'MATCH DIFFERENT EDGES ANY WALK (:Start)-[:STEP]->+(b), (b)'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.query(g, mode || ' RETURN COUNT(*)') AS t(n bigint);
+            RAISE EXCEPTION 'a selective path was combined with another DIFFERENT EDGES path';
+        EXCEPTION WHEN syntax_error THEN
+            ASSERT strpos(SQLERRM, 'requires a single path pattern') > 0;
+        END;
+    END LOOP;
     ASSERT (SELECT cardinality(es) = 2 AND es[1] <> es[2] FROM gql.query(g,
-        'MATCH DIFFERENT EDGES p = ANY (:Start)-[:STEP]-(b:Pivot WHERE b.floor = 2)-[:STEP]-(:Start), (z:End)
-         WHERE GRAPH_ID(z) = 3 RETURN EDGE_IDS(p)', '{}', 1) AS t(es gql.graphid[])),
+        'MATCH DIFFERENT EDGES p = ANY (:Start)-[:STEP]-(b:Pivot WHERE b.floor = 2)-[:STEP]-(:Start)
+         RETURN EDGE_IDS(p)', '{}', 1) AS t(es gql.graphid[])),
         'edge reuse within a path is disallowed before it spends its quota';
     ASSERT (SELECT array_agg(hops) = ARRAY[0] FROM gql.query(g,
             'MATCH DIFFERENT = (a:Start) RETURN PATH_LENGTH(DIFFERENT)') AS t(hops int)),
@@ -574,9 +588,7 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.execute(g,
             'MATCH DIFFERENT EDGES' || shared || ' INSERT (a)-[:MODE_INSERT]->(b) RETURN GRAPH_ID(b)')
             AS t(id gql.graphid));
-    ASSERT NOT EXISTS (SELECT FROM gql.execute(g,
-        'MATCH DIFFERENT EDGES (a:Start)-[e:STEP]->(b:Pivot), (b)<-[e:STEP]-(a) KEEP ANY
-         INSERT (a)-[:MODE_INSERT]->(b) RETURN GRAPH_ID(b)') AS t(id gql.graphid));
+
     ASSERT currval('fixed_paths.id_seq') = prior_id;
     ASSERT ARRAY(SELECT id::bigint FROM gql.execute(g,
         'MATCH DIFFERENT EDGES' || selected || ' SET a.ranked_mode = true RETURN GRAPH_ID(a)',
@@ -866,22 +878,22 @@ BEGIN
 
     ASSERT (SELECT count(*) = 1 AND bool_and(weight IN (10,20) AND score = 40)
             FROM gql.query('fixed_paths',
-                'MATCH DIFFERENT EDGES ANY (:Start)-[e:STEP]->(b:Pivot), ANY (b)<-[f:BACK]-(:End)
+                'MATCH REPEATABLE ELEMENTS ANY (:Start)-[e:STEP]->(b:Pivot), ANY (b)<-[f:BACK]-(:End)
                  RETURN CAST(e.weight AS INTEGER), CAST(f.score AS INTEGER)', '{}', 1, 1)
             AS t(weight integer, score integer)),
         'only complete RLS-visible joined paths may reach strict casts';
     ASSERT (SELECT count(*) = 1 AND bool_and(prefix = '9' AND selected = '7')
             FROM gql.query('fixed_paths',
-                'MATCH (b:Pivot)<-[e:BACK]-(:End),
-                       ANY (:Start)-[f:STEP WHERE f.weight <> e.score]->(b)
-                 RETURN GRAPH_ID(e), GRAPH_ID(f)', '{}', 1)
+                'MATCH ANY (b:Pivot)<-[e:BACK]-(:End),
+                       (:Start)-[f:STEP WHERE f.weight = $weight AND f.weight <> e.score]->(b)
+                 RETURN GRAPH_ID(e), GRAPH_ID(f)', '{"weight":10}', 1)
             AS t(prefix gql.graphid, selected gql.graphid)),
         'only RLS-visible preceding bindings may qualify a later path';
     ASSERT (SELECT count(*) = 1 AND bool_and(witness = '9' AND selected = '7')
             FROM gql.query('fixed_paths',
-                'MATCH ANY (:Start)-[f:STEP WHERE f.weight <> e.score]->(b:Pivot),
-                       (b)<-[e:BACK]-(:End)
-                 RETURN GRAPH_ID(e), GRAPH_ID(f)', '{}', 1)
+                'MATCH (:Start)-[f:STEP WHERE f.weight = $weight AND f.weight <> e.score]->(b:Pivot),
+                       ANY (b)<-[e:BACK]-(:End)
+                 RETURN GRAPH_ID(e), GRAPH_ID(f)', '{"weight":10}', 1)
             AS t(witness gql.graphid, selected gql.graphid)),
         'only RLS-visible later bindings may qualify an earlier path';
 

@@ -23,8 +23,9 @@ Compaction の1作業単位は最大2つの既存 Chunk と256版の Delta を�
 パラメーター付き SQL と呼出し元の RLS／Snapshot で実行する。
 名前付きパラメーターと型付き SQL 射影を利用できる。読取りでは束縛したノード・エッジを
 [`gql.node_value`／`gql.edge_value`](docs/phase_2a_query_ja.md#単一のグラフ要素値)として返せる。
-オプトインの [Fabric 互換プロファイル](docs/phase_2_features_ja.md#fabric-互換プロファイル)では、
-一部の GQL 読取りを Fabric に揃え、GQL の更新を拒否する。既定の動作は変わらない。
+GQL フロントエンドは単一とする。[規格対応表と移行時の注意](docs/phase_2_features_ja.md)を参照。
+クエリー意味論の対応範囲には MGQL を採り入れた [Lean 参照仕様](formal/README.md)を使い、
+TLA+、CBMC、Frama-C で別の検証を補う。
 [固定長 MATCH](docs/phase_2j_fixed_paths_ja.md) では最大8個のエッジ項を連ね、
 各ホップのラベル・向きを指定し、途中の変数を参照できる。
 パスごとに `WALK`／`TRAIL`／`SIMPLE`／`ACYCLIC` も指定できる。

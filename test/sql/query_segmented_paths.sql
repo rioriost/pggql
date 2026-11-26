@@ -785,9 +785,9 @@ DECLARE
     qualified constant text := 'MATCH ALL SHORTEST WALK p = (:Start)
         (leg = (a) (hop = (x)-[e:STEP WHERE e.allowed = TRUE AND x.name = a.name]->(y)
             WHERE PATH_LENGTH(leg) = 1 AND GRAPH_ID(y) = GRAPH_ID(b) AND z.name = ''C''){1} (b)){2} (z:End)';
-    witness_cycle constant text := 'MATCH p = ANY SHORTEST WALK
-        (:Start)-[:LOOP WHERE PATH_LENGTH(p) = PATH_LENGTH(q)]->+(:Start),
-        q = ANY SHORTEST TRAIL (:Start)-[:LOOP]->+(:Start)';
+    witness_cycle constant text := 'MATCH p = ANY SHORTEST WALK (:Start)-[:LOOP]->+(:Start),
+        q = ANY SHORTEST TRAIL (:Start)-[:LOOP]->+(:Start)
+        WHERE PATH_LENGTH(p) = PATH_LENGTH(q)';
 BEGIN
     ASSERT (SELECT count(*) = 2
                    AND count(*) FILTER (WHERE ids = ARRAY['[]','["13"]']::jsonb[]) = 1
@@ -870,14 +870,14 @@ BEGIN
              ()-[:LOOP]->(:Start) RETURN PATH_LENGTH(p)', '{"missing":[99]}', 1, 2000) AS t(n int)),
         'an impossible top-level slice test terminates on a cycle';
     ASSERT ARRAY(SELECT format('%s:%s', p, q) FROM gql.query(small_graph,
-        'MATCH p = ALL SHORTEST WALK (:Start)-[:LOOP WHERE PATH_LENGTH(q) = PATH_LENGTH(p)]->+(:Start),
+        'MATCH p = ALL WALK (:Start)-[:LOOP WHERE PATH_LENGTH(q) = PATH_LENGTH(p)]->{1,3}(:Start),
                q = (:Start)-[:LOOP]->{2,3}(:Start)
          RETURN PATH_LENGTH(p), PATH_LENGTH(q)', '{}', 2, 2000) AS t(p int,q int) ORDER BY q)
         = ARRAY['2:2','3:3'],
-        'unbounded selection qualifies separately for each length of a bounded path dependency';
+        'each non-selective path can qualify against the length of another path';
     ASSERT (SELECT p = 4 AND q = 3 FROM gql.query(small_graph,
-        'MATCH p = ANY SHORTEST WALK (:Start)
-             (part = ()-[:LOOP]->+() WHERE PATH_LENGTH(part) >= PATH_LENGTH(q)){1}
+        'MATCH p = ALL WALK (:Start)
+             (part = ()-[:LOOP]->{1,3}() WHERE PATH_LENGTH(part) >= PATH_LENGTH(q)){1}
              ()-[:LOOP]->(:Start),
                q = (:Start)-[:LOOP]->{3}(:Start)
          RETURN PATH_LENGTH(p), PATH_LENGTH(q)', '{}', 1, 2000) AS t(p int,q int)),
@@ -936,32 +936,42 @@ BEGIN
     END;
     ASSERT (SELECT p = 1 AND q = 1 FROM gql.query(small_graph,
         witness_cycle || ' RETURN PATH_LENGTH(p), PATH_LENGTH(q)', '{}', 1, 100) AS t(p int, q int)),
-        'a later TRAIL selector supplies a finite witness even on a cyclic graph';
+        'clause WHERE can compare the selected WALK and TRAIL lengths';
     ASSERT ARRAY(SELECT format('%s:%s', p, q) FROM gql.query(small_graph,
-        'MATCH p = ANY SHORTEST WALK (:Start)-[:LOOP WHERE PATH_LENGTH(q) = PATH_LENGTH(p)]->+(:Start),
+        'MATCH p = SHORTEST 2 WALK GROUPS (:Start)-[:LOOP]->+(:Start WHERE PATH_LENGTH(p) >= 70),
                q = SHORTEST 2 WALK GROUPS (:Start)-[:LOOP]->+(:Start WHERE PATH_LENGTH(q) >= 70)
-         RETURN PATH_LENGTH(p), PATH_LENGTH(q)', '{}', 2, 1000) AS t(p int, q int) ORDER BY q)
-        = ARRAY['70:70','71:71'], 'regular predecessors qualify each witness beyond the syntactic hop limit';
+         WHERE PATH_LENGTH(p) = PATH_LENGTH(q) RETURN PATH_LENGTH(p), PATH_LENGTH(q)',
+         '{}', 2, 2000) AS t(p int, q int) ORDER BY q)
+        = ARRAY['70:70','71:71'], 'composed paths select independently beyond the syntactic hop limit';
     ASSERT NOT EXISTS (SELECT FROM gql.query(small_graph,
-        'MATCH p = ANY SHORTEST WALK (:Start)-[:LOOP WHERE PATH_LENGTH(p) <= PATH_LENGTH(q)]->{2,}(:Start),
+        'MATCH p = ANY SHORTEST WALK (:Start)-[:LOOP]->{2,}(:Start),
                q = ANY SHORTEST SIMPLE (:Start)-[:LOOP]->+(:Start)
-         RETURN PATH_LENGTH(p)', '{}', 1, 100) AS t(hops int)),
-        'a finite SIMPLE witness makes the cyclic length comparison impossible';
+         WHERE PATH_LENGTH(p) <= PATH_LENGTH(q) RETURN PATH_LENGTH(p)', '{}', 1, 100) AS t(hops int)),
+        'a clause-level comparison can reject the selected cyclic WALK';
     BEGIN
         PERFORM FROM gql.query(small_graph,
-            witness_cycle || ' RETURN PATH_LENGTH(p) LIMIT 0', '{}', 1, 12) AS t(hops int);
-        RAISE EXCEPTION 'the dependency and its consumer did not share the state budget';
-    EXCEPTION WHEN program_limit_exceeded THEN
-        ASSERT strpos(SQLERRM, 'max_states (12)') > 0;
+            'MATCH p = ALL SHORTEST WALK (:Start)-[:LOOP WHERE PATH_LENGTH(p) = PATH_LENGTH(q)]->+(:Start),
+                   q = (:Start)-[:LOOP]->{2,3}(:Start) RETURN PATH_LENGTH(p)') AS t(hops int);
+        RAISE EXCEPTION 'a selective hop accepted another path variable';
+    EXCEPTION WHEN undefined_column THEN
+        ASSERT strpos(SQLERRM, 'GQL selective path cannot reference variable "q"') > 0;
     END;
     BEGIN
         PERFORM FROM gql.query(small_graph,
-            'MATCH p = ANY SHORTEST WALK (:Start)-[:LOOP WHERE PATH_LENGTH(p) = PATH_LENGTH(q)]->+(:Start),
-                   q = ANY SHORTEST WALK (:Start)-[:LOOP WHERE PATH_LENGTH(q) = PATH_LENGTH(p)]->+(:Start)
-             RETURN PATH_LENGTH(p)') AS t(hops int);
-        RAISE EXCEPTION 'a circular ranking dependency was accepted';
-    EXCEPTION WHEN feature_not_supported THEN
-        ASSERT strpos(SQLERRM, 'circular dependency') > 0;
+            'MATCH p = ANY SHORTEST WALK (:Start)
+                (part = ()-[:LOOP]->+() WHERE PATH_LENGTH(part) >= PATH_LENGTH(q)){1} (:Start),
+                   q = (:Start)-[:LOOP]->{3}(:Start) RETURN PATH_LENGTH(p)') AS t(hops int);
+        RAISE EXCEPTION 'a repeated predicate of a selective path accepted an external reference';
+    EXCEPTION WHEN undefined_column THEN
+        ASSERT strpos(SQLERRM, 'GQL selective path cannot reference variable "q"') > 0;
+    END;
+    BEGIN
+        PERFORM FROM gql.query(small_graph,
+            'MATCH p = ALL SHORTEST (:Start WHERE PATH_LENGTH(leg) = 1),
+                   (:Start) (leg = ()-[:LOOP]->()){1} (:Start) RETURN PATH_LENGTH(p)') AS t(hops int);
+        RAISE EXCEPTION 'a selective path accepted a subpath declared only in another repetition';
+    EXCEPTION WHEN undefined_column THEN
+        ASSERT strpos(SQLERRM, 'GQL selective path cannot reference variable "leg"') > 0;
     END;
     ASSERT (SELECT hops = 4 AND cardinality(xs) = 4 FROM gql.query(small_graph,
         'MATCH ALL SHORTEST WALK p = (:Start) ((x)-[:LOOP]->(x))+
@@ -997,25 +1007,25 @@ BEGIN
         'deferred iteration predicates qualify against both the actual endpoint and completed path before ranking';
     PERFORM gql.create_edge(small_graph, '1', '1', 'OTHER');
     ASSERT ARRAY(SELECT format('%s:%s', es, qs) FROM gql.query(small_graph,
-        'MATCH p = ALL SHORTEST WALK (:Start)-[:LOOP WHERE EDGE_IDS(q) = EDGE_IDS(p)]->+(:Start),
+        'MATCH p = ALL WALK (:Start)-[:LOOP WHERE EDGE_IDS(q) = EDGE_IDS(p)]->{1,3}(:Start),
                q = (:Start)-[:LOOP]->{2,3}(:Start)
          RETURN EDGE_IDS(p), EDGE_IDS(q)', '{}', 2, 2000) AS t(es gql.graphid[], qs gql.graphid[])
          ORDER BY cardinality(qs)) = ARRAY['{2,2}:{2,2}','{2,2,2}:{2,2,2}'],
-        'rank each unbounded path against the actual ID list of each bounded witness';
+        'a non-selective path compares its actual ID list against each bounded witness';
     ASSERT (SELECT hops = 4 FROM gql.query(small_graph,
-        'MATCH p = ANY SHORTEST WALK (:Start)
-             (part = ()-[:LOOP]->+() WHERE NODE_IDS(part) = NODE_IDS(ref)){1}
+        'MATCH p = ALL WALK (:Start)
+             (part = ()-[:LOOP]->{1,3}() WHERE NODE_IDS(part) = NODE_IDS(ref)){1}
              ()-[:OTHER]->(:Start),
                q = (:Start)-[:OTHER]->() (ref = ()-[:LOOP]->{3}(:Start))
          RETURN PATH_LENGTH(p)', '{}', 1, 2000) AS t(hops int)),
         'an iteration-local node list compares to the bounded external slice, not its enclosing path';
     ASSERT NOT EXISTS (SELECT FROM gql.query(small_graph,
-        'MATCH p = ANY SHORTEST WALK (:Start)-[:LOOP WHERE EDGE_IDS(p) = EDGE_IDS(q)]->+(:Start),
+        'MATCH p = ALL WALK (:Start)-[:LOOP WHERE EDGE_IDS(p) = EDGE_IDS(q)]->{1,2}(:Start),
                q = (:Start)-[:OTHER]->{2}(:Start)
          RETURN PATH_LENGTH(p)', '{}', 1, 2000) AS t(hops int)),
-        'equal lengths with different edge identities do not qualify and the cyclic search terminates';
+        'equal lengths with different edge identities do not qualify an inline cross-path filter';
     ASSERT (SELECT trail = '[2,2]' FROM gql.execute(small_graph,
-        'MATCH p = ANY SHORTEST WALK (a:Start)-[h:LOOP WHERE EDGE_IDS(p) = EDGE_IDS(q)]->+(a),
+        'MATCH p = ALL WALK (a:Start)-[h:LOOP WHERE EDGE_IDS(p) = EDGE_IDS(q)]->{1,2}(a),
                q = (:Start)-[:LOOP]->{2}(:Start)
          SET a.trail = GRAPH_ID(h) RETURN a.trail', '{}', 1, 1, 1, 2000) AS t(trail jsonb)),
         'a staged write uses the group from the walk qualified by the external ID list';
@@ -1036,24 +1046,25 @@ BEGIN
          RETURN PATH_LENGTH(p)', '{}', 1, 2000) AS t(hops int)),
         'once the whole sequence outgrows the cap its identity test needs no slice history';
     ASSERT (SELECT p = 1 AND q = 2 FROM gql.query(small_graph,
-        'MATCH p = ANY SHORTEST WALK (:Start)-[:LOOP WHERE EDGE_IDS(q) = $ids AND PATH_LENGTH(q) = 2]->+(:Start),
+        'MATCH p = ANY SHORTEST WALK (:Start)-[:LOOP]->+(:Start),
                q = (:Start)-[:LOOP]->{1,2}(:Start)
-         RETURN PATH_LENGTH(p), PATH_LENGTH(q)', '{"ids":[2,2]}', 1, 2000) AS t(p int, q int)),
-        'external-only metadata tests qualify each fixed dependency without adding walk history';
+         WHERE EDGE_IDS(q) = $ids AND PATH_LENGTH(q) = 2 RETURN PATH_LENGTH(p), PATH_LENGTH(q)',
+         '{"ids":[2,2]}', 1, 2000) AS t(p int, q int)),
+        'a clause-level test on q does not change the selected length of p';
     ASSERT (SELECT hops = 3 FROM gql.query(small_graph,
-        'MATCH p = ANY SHORTEST WALK (:Start)
-             (part = ()-[:LOOP]->+() WHERE part = ref){1} ()-[:OTHER]->(:Start),
+        'MATCH p = ALL WALK (:Start)
+             (part = ()-[:LOOP]->{1,2}() WHERE part = ref){1} ()-[:OTHER]->(:Start),
                q = (:Start)-[:OTHER]->() (ref = ()-[:LOOP]->{2}(:Start))
          RETURN PATH_LENGTH(p)', '{}', 1, 2000) AS t(hops int)),
-        'a repeated unbounded slice compares complete identity with the actual bounded witness';
+        'a repeated slice compares complete identity with the actual witness';
     ASSERT NOT EXISTS (SELECT FROM gql.query(small_graph,
-        'MATCH p = ANY SHORTEST WALK (:Start)-[:LOOP WHERE EDGE_IDS(p) = EDGE_IDS(q)]->+(:Start),
+        'MATCH p = ANY SHORTEST WALK (:Start)-[:LOOP]->+(:Start),
                q = ANY SHORTEST TRAIL (:Start)-[:OTHER]->+(:Start)
-         RETURN PATH_LENGTH(p)', '{}', 1, 100) AS t(hops int)),
-        'a restricted witness of the right length but different ID cannot qualify a cyclic WALK';
+         WHERE EDGE_IDS(p) = EDGE_IDS(q) RETURN PATH_LENGTH(p)', '{}', 1, 100) AS t(hops int)),
+        'clause WHERE can reject identically sized selections with different edge IDs';
     ASSERT (SELECT p = 2 AND q = 2 AND ref = 1 FROM gql.query(small_graph,
-        'MATCH p = ANY SHORTEST WALK (:Start)
-             (part = ()-[:LOOP]->+() WHERE part = ref){1} ()-[:OTHER]->(:Start),
+        'MATCH p = ALL WALK (:Start)
+             (part = ()-[:LOOP]->{1,2}() WHERE part = ref){1} ()-[:OTHER]->(:Start),
                q = (:Start)-[:OTHER]->()
              (ref = TRAIL ()-[:LOOP]->+(:Start) WHERE PATH_LENGTH(ref) = PATH_LENGTH(r)),
                r = ANY SHORTEST SIMPLE (:Start)-[:LOOP]->+(:Start)
@@ -1062,12 +1073,12 @@ BEGIN
     PERFORM FROM gql.execute(small_graph,
         'MATCH (a:Start) INSERT (a)-[:FORWARD]->(:Target)', '{}', 1, 2) AS t(n bigint);
     ASSERT (SELECT hops = 1 FROM gql.query(small_graph,
-        'MATCH p = ANY SHORTEST WALK (:Start)-[:FORWARD WHERE p = q]->+(:Target),
+        'MATCH p = ALL WALK (:Start)-[:FORWARD WHERE p = q]->{1,2}(:Target),
                q = (:Start)-[:FORWARD]->(:Target)
          RETURN PATH_LENGTH(p)') AS t(hops int)),
-        'unbounded and bounded paths can qualify by complete identity before selection';
+        'an inline cross-path comparison tests complete identity';
     ASSERT NOT EXISTS (SELECT FROM gql.query(small_graph,
-        'MATCH p = ANY SHORTEST WALK (:Start)-[:FORWARD WHERE p = q]->+(:Target),
+        'MATCH p = ALL WALK (:Start)-[:FORWARD WHERE p = q]->{1,2}(:Target),
                q = (:Target)<-[:FORWARD]-(:Start)
          RETURN PATH_LENGTH(p)') AS t(hops int)),
         'the same edge traversed in opposite directions does not have the same path identity';
@@ -1469,16 +1480,17 @@ BEGIN
         'MATCH p = SHORTEST 2 GROUPS (:Start)-[:LOOP]->{0,1}()-[:LOOP]->{0,1}(:Start),
         (n:Start) RETURN PATH_LENGTH(p)') AS t(len int) ORDER BY len) = ARRAY[0,1],
         'distinct segmentations of the same path must not create more matches';
-    ASSERT NOT EXISTS (SELECT FROM gql.query('segmented',
-        'MATCH DIFFERENT EDGES ' || pair || ' RETURN EDGE_IDS(p)') AS t(ids gql.graphid[])),
-        'edge conflicts at the cross-path join cannot refill ANY';
+    ASSERT (SELECT ids::text = '{8}' FROM gql.query('segmented',
+        'MATCH DIFFERENT EDGES ' || replace(pair, 'ANY ', '') || ' RETURN EDGE_IDS(p)') AS t(ids gql.graphid[])),
+        'the cross-path join excludes the conflicting edge when neither path is selective';
     ASSERT (SELECT ids::text = '{7}' FROM gql.query('segmented',
         'MATCH REPEATABLE ELEMENTS ' || pair || ' RETURN EDGE_IDS(p)') AS t(ids gql.graphid[]));
     ASSERT (SELECT names = ARRAY['"A"'::jsonb,'"A"'::jsonb] AND ids::text = '{13,13}'
         FROM gql.query('segmented', 'MATCH (n:Start),
-            p = (n) ((part = (x:Start)-[e:LOOP]->(:Start))){2} (n)
+            p = ALL SHORTEST (n) ((part = (x:Start)-[e:LOOP]->(:Start))
+                WHERE PATH_LENGTH(part) = 1){2} (n)
             RETURN x.name, EDGE_IDS(p)') AS t(names jsonb[], ids gql.graphid[])),
-        'a parenthesized repetition can share an outer singleton with a separate path';
+        'a selective path with a local subpath filter can share an outer boundary node';
     ASSERT ARRAY(SELECT format('%s:%s', ids, flags) FROM gql.query('segmented',
         'MATCH (:Start)-[e:STEP]->{2}(:End) RETURN e, CAST(e.allowed AS BOOLEAN) AS flags ORDER BY flags')
         AS t(ids gql.graphid[], flags bool[])) = ARRAY['{8,9}:{f,t}','{7,9}:{t,t}'];
@@ -1513,9 +1525,9 @@ BEGIN
         ASSERT strpos(SQLERRM, 'max_states (3)') > 0;
     END;
     ASSERT (SELECT ids::text = '{8}' FROM gql.query('segmented',
-        'MATCH q = ANY (:Start)-[e:STEP WHERE e.allowed = f.allowed AND PATH_LENGTH(p) = 1]->{1}(:Gate),
-            p = (:Start)-[f:STEP WHERE GRAPH_ID(f) = 8]->(:Gate) RETURN e') AS t(ids gql.graphid[])),
-        'a quantified path must qualify the hop against the selected dependency before ANY';
+        'MATCH q = ALL (:Start)-[e:STEP WHERE e.allowed = f.allowed AND PATH_LENGTH(p) = 1]->{1}(:Gate),
+            p = ANY (:Start)-[f:STEP WHERE GRAPH_ID(f) = 8]->(:Gate) RETURN e') AS t(ids gql.graphid[])),
+        'a non-selective quantified hop can use another path''s selected witness';
     ASSERT ARRAY(SELECT format('%s:%s', es, fs) FROM gql.query('segmented',
         'MATCH p = (:Start)-[:STEP WHERE EDGE_IDS(q) = EDGE_IDS(p)]->{1}(:Gate),
                q = (:Start)-[:STEP WHERE EDGE_IDS(p) = EDGE_IDS(q)]->{1}(:Gate)
@@ -1537,12 +1549,11 @@ BEGIN
         'an equivalent split that passes a joined predicate still qualifies';
     BEGIN
         PERFORM FROM gql.query('segmented',
-            'MATCH p = ANY (:Start)-[:LOOP WHERE PATH_LENGTH(q) = 1]->{1}(:Start),
-                   q = (:Start)-[:LOOP WHERE PATH_LENGTH(p) = 1]->{1}(:Start) RETURN PATH_LENGTH(p)')
+            'MATCH p = ANY (:Start) ((x)-[:LOOP]->()){1} (:Start), (x) RETURN PATH_LENGTH(p)')
             AS t(len int);
-        RAISE EXCEPTION 'accepted a cyclic cross-path selection dependency';
-    EXCEPTION WHEN feature_not_supported THEN
-        ASSERT strpos(SQLERRM, 'circular dependency') > 0;
+        RAISE EXCEPTION 'accepted a repeated-body variable as a shared boundary';
+    EXCEPTION WHEN syntax_error THEN
+        ASSERT strpos(SQLERRM, 'cannot share interior element variable "x"') > 0;
     END;
     BEGIN
         PERFORM FROM gql.query('segmented', 'MATCH p = (()-[:LOOP]->()' ||
@@ -1873,45 +1884,57 @@ BEGIN
               RETURN e.x * a.factor, a.saved, a.total, a.factor')
         AS t(mapped numeric[], saved jsonb, total jsonb, current jsonb)),
         'batched SET reads the old singleton in both group results and property inputs';
-    ASSERT (SELECT mapped = ARRAY[21,32,43]::numeric[] AND reduced = 140
-        FROM gql.query(g, flat || ' RETURN e.x + n.x + z.x - n.x, SUM(e.x * n.x)')
+    BEGIN
+        PERFORM FROM gql.query(g, flat || ' RETURN SUM(e.x * n.x)') AS t(n numeric);
+        RAISE EXCEPTION 'a horizontal aggregate implicitly aligned two group variables';
+    EXCEPTION WHEN grouping_error THEN
+        ASSERT strpos(SQLERRM, 'exactly one group variable') > 0;
+    END;
+    BEGIN
+        PERFORM FROM gql.execute(g, flat || ' SET a.invalid = SUM(e.x * n.x) FINISH') AS t(n bigint);
+        RAISE EXCEPTION 'a write aggregate implicitly aligned two group variables';
+    EXCEPTION WHEN grouping_error THEN
+        ASSERT strpos(SQLERRM, 'exactly one group variable') > 0;
+    END;
+    ASSERT (SELECT mapped = ARRAY[21,32,43]::numeric[] AND reduced = 60
+        FROM gql.query(g, flat || ' RETURN e.x + n.x + z.x - n.x, SUM(e.x * a.x)')
         AS t(mapped numeric[], reduced numeric)),
         'different node and edge bindings are zipped by iteration, including repeated use of one member';
     ASSERT (SELECT mapped = ARRAY[]::numeric[] AND n = 0 FROM gql.query(g,
         'MATCH WALK p = (:Start) ((n)-[e:Step]->()){0,1} (:Start)
-         WHERE PATH_LENGTH(p) = 0 RETURN e.x + n.x, COUNT(e.x + n.x)')
+         WHERE PATH_LENGTH(p) = 0 RETURN e.x + n.x, COUNT(e.x + e.x)')
         AS t(mapped numeric[], n bigint)),
         'zero iterations yield no tuples, not a row with null member IDs';
-    ASSERT (SELECT mapped = ARRAY['[11]','[22,33]']::jsonb[] AND reduced = ARRAY[11,55]::numeric[]
-        FROM gql.query(g, nested || ' ORDER BY SUM(e.x + n.x) LIMIT 1 RETURN e.x + n.x, SUM(e.x + n.x)')
+    ASSERT (SELECT mapped = ARRAY['[11]','[22,33]']::jsonb[] AND reduced = ARRAY[2,10]::numeric[]
+        FROM gql.query(g, nested || ' ORDER BY SUM(e.x + e.x) LIMIT 1 RETURN e.x + n.x, SUM(e.x + e.x)')
         AS t(mapped jsonb[], reduced numeric[])),
         'nested tuples preserve their original frames and can sort by a leaf-wise reduction';
     ASSERT (SELECT mapped = ARRAY['[11]','[22,33]']::jsonb[]
         FROM gql.query(g, nested ||
-            ' WHERE SUM(e.x + n.x) = SUM(e.x * $scale + n.x)
-                AND SUM(e.x + n.x) <> SUM(e.x + n.x + $delta)
+            ' WHERE SUM(e.x + e.x) = SUM(e.x * $scale + e.x)
+                AND SUM(e.x + e.x) <> SUM(e.x + e.x + $delta)
               RETURN e.x + n.x ORDER BY e.x + n.x LIMIT 1',
             '{"scale":1,"delta":1}') AS t(mapped jsonb[])),
-        'group predicates can compare shape-preserving reductions of aligned member tuples';
+        'group predicates can compare shape-preserving reductions of one group';
     ASSERT (SELECT chosen = '[[11],[22,33]]' FROM gql.execute(g, nested ||
         ' WHERE e.x + n.x = e.x * $scale + n.x AND e.x + n.x <> $other
           INSERT (n2:Copy {chosen: e.x + n.x}) RETURN n2.chosen',
         '{"scale":1,"other":[[11,22],[33]]}') AS t(chosen jsonb)),
         'a mapped predicate filters aligned ragged INSERT bindings before enforcing the binding cap';
-    ASSERT (SELECT chosen = '[33,33]' FROM gql.execute(g, nested || ', (u:End)
-         ORDER BY SUM(e.x + n.x) DESC LIMIT 1 SET u.chosen = SUM(e.x + n.x) RETURN u.chosen')
+    ASSERT (SELECT chosen = '[6,6]' FROM gql.execute(g, nested || ', (u:End)
+         ORDER BY SUM(e.x + e.x) DESC LIMIT 1 SET u.chosen = SUM(e.x + e.x) RETURN u.chosen')
          AS t(chosen jsonb)),
          'a batched write picks one witness by ragged horizontal aggregate rather than rejecting conflicting edits';
-    ASSERT (SELECT chosen = '[11,55]' FROM gql.execute(g, nested ||
+    ASSERT (SELECT chosen = '[2,10]' FROM gql.execute(g, nested ||
         ' ORDER BY e.x + n.x ASC LIMIT 1
-         INSERT (n2:Copy {chosen: SUM(e.x + n.x)}) RETURN n2.chosen') AS t(chosen jsonb)),
+         INSERT (n2:Copy {chosen: SUM(e.x + e.x)}) RETURN n2.chosen') AS t(chosen jsonb)),
         'an INSERT can page by an unprojected group mapping before evaluating its RHS';
     ASSERT (SELECT mapped = ARRAY[11,22,33]::numeric[] AND endpoint = '4'
-            AND saved = '[11,22,33]' AND optional = '[1,null,3]' AND total = '180'
+            AND saved = '[11,22,33]' AND optional = '[1,null,3]' AND total = '100'
         FROM gql.execute(g, flat || ', (u:End) WHERE GRAPH_ID(u) = 4
             INSERT (a)-[copy:Copy {saved: e.x + n.x,
                 optional: CASE WHEN n.x = 20 THEN e.missing ELSE e.x END,
-                total: SUM(e.x * n.x) + u.x}]->(u)
+                total: SUM(e.x * a.x) + u.x}]->(u)
             RETURN e.x + n.x, GRAPH_ID(u), copy.saved, copy.optional, copy.total',
             '{}', 1, 1) AS t(mapped numeric[], endpoint gql.graphid, saved jsonb, optional jsonb, total jsonb)),
         'composed INSERT retains flat member tuples from the owning path';
@@ -1922,15 +1945,15 @@ BEGIN
             SET u.x = 200 RETURN e.x + n.x, u.x',
             '{"edges":[5,6,7]}', 2, 1) AS t(mapped jsonb[], current jsonb)),
         'batched SET reads original node and edge images for aligned group members';
-    ASSERT (SELECT saved = '[11,202,33]' AND current = '300' AND total = '500'
+    ASSERT (SELECT saved = '[11,202,33]' AND current = '300' AND total = '606'
         FROM gql.execute(g, flat || ', (u:Middle) WHERE GRAPH_ID(u) = 2
-            SET u.saved = e.x + n.x, u.total = SUM(e.x * n.x), u.x = 300 RETURN u.saved, u.x, u.total',
+            SET u.saved = e.x + n.x, u.total = SUM(e.x + u.x), u.x = 300 RETURN u.saved, u.x, u.total',
             '{}', 1, 1) AS t(saved jsonb, current jsonb, total jsonb)),
         'SET stores aligned group expressions and aggregates using the pre-update member value';
     ASSERT (SELECT members = '0' AND total IS NULL FROM gql.execute(g,
         'MATCH WALK p = (:Start) ((n)-[e:Step]->()){0,1} (:Start)
          WHERE PATH_LENGTH(p) = 0
-         INSERT (n2:Copy {members: COUNT(e), total: SUM(e.x * n.x)}) RETURN n2.members, n2.total')
+         INSERT (n2:Copy {members: COUNT(e), total: SUM(e.x * e.x)}) RETURN n2.members, n2.total')
         AS t(members jsonb, total jsonb)),
         'an empty group stores a zero count but omits a null sum';
     BEGIN

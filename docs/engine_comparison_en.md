@@ -477,7 +477,7 @@ scalar `COUNT(*)`:
   terminal nodes.
 
 Ordinary `ANALYZE` statistics enable these plans only for broad inputs. Small
-or unknown inputs, unsupported predicates, Fabric mode, restricted table
+or unknown inputs, unsupported predicates, restricted table
 access, and active row-level security (RLS) use the ordinary plan. The engine
 does not add indexes or change join settings. Use
 `pg_gql.enable_fixed_leaf_count = off` or `--pggql-fixed-leaf-count off` for
@@ -732,7 +732,7 @@ endpoint. The edge at that opposite endpoint must specify a single
 label, as must the other edge in a two-edge walk. The plan checks leaf
 labels before counting, sums those counts per group, and keeps the
 strict-cast barrier and final ordering and paging. Other query shapes,
-Fabric mode, active row-level security, and roles without table-level
+active row-level security, and roles without table-level
 read privileges use the ordinary plan.
 The engine chooses it by default when ordinary `ANALYZE` statistics for the
 edge labels and neighboring node suggest that preaggregation will serve a

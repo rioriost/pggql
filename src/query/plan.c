@@ -391,9 +391,89 @@ check_pattern_path_names(const GqlQuery *query, const GqlPattern *pattern)
 	}
 }
 
+static bool
+node_declares(const GqlNodePattern *node, const char *name)
+{
+	ListCell   *cell;
+
+	if (same_name(node->name, name))
+		return true;
+	foreach(cell, node->aliases)
+		if (same_name(lfirst(cell), name))
+			return true;
+	return false;
+}
+
+static bool
+pattern_declares_element(const GqlPattern *pattern, const char *name)
+{
+	for (int i = 0; i <= pattern->nedges; i++)
+	{
+		if (node_declares(&pattern->nodes[i], name))
+			return true;
+		if (i < pattern->nedges)
+		{
+			const GqlRepeatedPath *repeat = pattern->repeats[i];
+
+			if (repeat != NULL ? pattern_declares_element(&repeat->body, name) :
+				same_name(pattern->edges[i].name, name))
+				return true;
+		}
+	}
+	return false;
+}
+
+static void
+check_shared_interior_variable(const GqlQuery *query, int index, const char *name)
+{
+	const GqlPattern *root = &query->patterns[index];
+
+	/* An endpoint variable can also occur inside its own path. */
+	if (name == NULL || node_declares(&root->nodes[0], name) ||
+		node_declares(&root->nodes[root->nedges], name))
+		return;
+	for (int i = 0; i < query->npatterns; i++)
+		if (i != index && pattern_declares_element(&query->patterns[i], name))
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("GQL selective path cannot share interior element variable \"%s\" with another path", name),
+					 internalerrquery(query->source)));
+}
+
+static void
+check_path_interior_bindings(const GqlQuery *query, int index, const GqlPattern *pattern)
+{
+	for (int i = 0; i <= pattern->nedges; i++)
+	{
+		/* Only unconditionally bound nodes at the outer endpoints can be shared. */
+		if (pattern != &query->patterns[index] || (i > 0 && i < pattern->nedges))
+		{
+			const GqlNodePattern *node = &pattern->nodes[i];
+			ListCell   *cell;
+
+			check_shared_interior_variable(query, index, node->name);
+			foreach(cell, node->aliases)
+				check_shared_interior_variable(query, index, lfirst(cell));
+		}
+		if (i < pattern->nedges)
+		{
+			const GqlRepeatedPath *repeat = pattern->repeats[i];
+
+			if (repeat != NULL)
+				check_path_interior_bindings(query, index, &repeat->body);
+			else
+				check_shared_interior_variable(query, index, pattern->edges[i].name);
+		}
+	}
+}
+
 static void
 resolve_bindings(GqlQuery *query, GqlBindings *bindings)
 {
+	if (query->npatterns > 1)
+		for (int i = 0; i < query->npatterns; i++)
+			if (query->patterns[i].selector != GQL_SELECT_ALL_PATHS)
+				check_path_interior_bindings(query, i, &query->patterns[i]);
 	for (int i = 0; i < query->npatterns; i++)
 		number_repeat_scopes(&query->patterns[i], &query->patterns[i], 0);
 	for (int i = 0; i < query->npatterns; i++)
@@ -789,12 +869,6 @@ collect_compound_members(const GqlQuery *query, const GqlBindings *bindings, Gql
 					 internalerrposition(ref->position)));
 		ref->binding = index;
 		ref->group_broadcast = bindings->entities[index].scope == GQL_BIND_SINGLETON;
-		if (query->fabric_compatibility && !ref->for_member && !ref->group_broadcast)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("a GQL group variable is a list, not a scalar, in Fabric compatibility mode"),
-					 internalerrquery(query->source),
-					 internalerrposition(ref->position)));
 		refs = ref->group_broadcast ? &mapping->group_broadcasts : &mapping->group_members;
 		foreach(cell, *refs)
 		{
@@ -1002,7 +1076,15 @@ resolve_aggregate_scope(GqlQuery *query, const GqlBindings *bindings, GqlExpr *e
 		return;
 	}
 	if (operand->kind == GQL_EXPR_COMPOUND)
+	{
 		binding = require_compound_group(query, bindings, operand);
+		if (list_length(operand->group_members) != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_GROUPING_ERROR),
+					 errmsg("a GQL horizontal aggregate must reference exactly one group variable"),
+					 internalerrquery(query->source),
+					 internalerrposition(operand->position)));
+	}
 	else if (operand->kind == GQL_EXPR_VARIABLE || group_member_kind(operand->kind))
 		binding = find_entity(bindings, operand->variable);
 	else
@@ -1016,9 +1098,6 @@ resolve_aggregate_scope(GqlQuery *query, const GqlBindings *bindings, GqlExpr *e
 				 errmsg("GQL horizontal aggregates require a read or a batched mutation"),
 				 internalerrquery(query->source),
 				 internalerrposition(expr->position)));
-	if (query->fabric_compatibility && expr->aggregate != GQL_AGG_COUNT &&
-		operand->kind == GQL_EXPR_PROPERTY && !OidIsValid(operand->type))
-		operand->type = NUMERICOID;
 	if (expr->aggregate != GQL_AGG_COUNT && operand->kind != GQL_EXPR_COMPOUND &&
 		(operand->kind == GQL_EXPR_VARIABLE ||
 		 (operand->kind == GQL_EXPR_PROPERTY && !OidIsValid(operand->type))))
@@ -2017,6 +2096,38 @@ resolve_filter_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr,
 {
 	int			index = find_entity(bindings, expr->variable);
 
+	if (query->npatterns > 1 && query->active_pattern >= 0)
+	{
+		const GqlPattern *active = &query->patterns[query->active_pattern];
+		const GqlPattern *path = index >= 0 ? NULL :
+			find_pattern_path(query->patterns, query->npatterns, expr->variable, NULL);
+
+		if (active->selector != GQL_SELECT_ALL_PATHS)
+		{
+			const GqlRepeatedPath *owner;
+
+			if (index < 0 && path == NULL)
+				path = find_repeated_path(query, expr->variable, NULL, &owner);
+			/* Aliases merged into the same binding do not declare each other's names. */
+			if ((path != NULL && path != active) ||
+				(index >= 0 && !pattern_declares_element(active, expr->variable)))
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_COLUMN),
+						 errmsg("GQL selective path cannot reference variable \"%s\" declared only in another path",
+								expr->variable),
+						 errhint("Use the MATCH WHERE clause to test other paths after selection."),
+						 internalerrquery(query->source),
+						 internalerrposition(expr->position)));
+		}
+		else if (query->quantified)
+		{
+			unsigned int owners = index >= 0 ? bindings->entities[index].patterns :
+				(path == NULL ? 0 : 1U << (path - query->patterns));
+
+			if (owners != 0 && !(owners & (1U << query->active_pattern)))
+				query->path_dependencies[query->active_pattern] |= 1U << pg_rightmost_one_pos32(owners);
+		}
+	}
 	if (expr->kind == GQL_EXPR_VARIABLE && index >= 0 && local_binding != index &&
 		group_parent_levels(bindings->entities[index].owner) != 0 &&
 		!(term != NULL && (term_local_binding(bindings, index, term) ||
@@ -2029,15 +2140,7 @@ resolve_filter_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr,
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("a nested GQL edge group can be tested only in its own local hop predicate")));
-	if (query->quantified && query->npatterns > 1 && query->active_pattern >= 0)
-	{
-		const GqlPattern *path = find_path(query, expr->variable, NULL);
-		unsigned int owners = index >= 0 ? bindings->entities[index].patterns :
-			(path == NULL ? 0 : 1U << (path - query->patterns));
 
-		if (owners != 0 && !(owners & (1U << query->active_pattern)))
-			query->path_dependencies[query->active_pattern] |= 1U << pg_rightmost_one_pos32(owners);
-	}
 	if (term != NULL)
 	{
 		if (term_local_binding(bindings, index, term) || term_ancestor_binding(bindings, index, term))
@@ -2126,7 +2229,7 @@ predicate_uses_group_values(const GqlPredicate *predicate, const GqlBindings *bi
 static void
 plan_clause_where(GqlQuery *query, const GqlBindings *bindings)
 {
-	query->has_group_where = query->post_hop_filter != NULL || predicate_uses_group_values(query->where, bindings);
+	query->has_group_where = predicate_uses_group_values(query->where, bindings);
 	if (query->has_group_where && query->requires_shortest_bfs)
 	{
 		Assert(query->npatterns == 1);
@@ -2171,26 +2274,6 @@ resolve_predicate_operand(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *
 	query->has_hydrated_projection = hydrated_result;
 }
 
-static void
-resolve_inline_numeric_operand(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr, Jsonb *parameters)
-{
-	GqlInlineOffset *offset = expr->inline_offset;
-
-	if (!(expr->kind == GQL_EXPR_PROPERTY && expr->type == JSONBOID) &&
-		!supported_numeric_type(expr->type))
-		ereport(ERROR,
-				(errcode(ERRCODE_DATATYPE_MISMATCH),
-				 errmsg("a Fabric-compatible inline numeric comparison requires numeric operands"),
-				 internalerrquery(query->source),
-				 internalerrposition(expr->position)));
-	if (offset != NULL)
-	{
-		bool		isnull;
-		Datum		number = gql_cast_property(resolve_value(&offset->value, parameters), NUMERICOID, &isnull);
-
-		offset->argument = bind_value(plan, NUMERICOID, number, isnull);
-	}
-}
 
 static void
 resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
@@ -2213,23 +2296,7 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 		left->argument = bind_label_filter(plan, left->label_filter, left->label_node);
 		return;
 	}
-	if (test->inline_numeric)
-	{
-		resolve_inline_numeric_operand(query, plan, left, parameters);
-		if (right != NULL)
-		{
-			resolve_predicate_operand(query, bindings, plan, right, graphid, local_binding, term);
-			resolve_inline_numeric_operand(query, plan, right, parameters);
-		}
-		else if (test->comparison != GQL_COMPARE_IS_NULL && test->comparison != GQL_COMPARE_IS_NOT_NULL)
-		{
-			bool		isnull;
-			Datum		number = gql_cast_property(resolve_value(&test->right, parameters), NUMERICOID, &isnull);
 
-			test->argument = bind_value(plan, NUMERICOID, number, isnull);
-		}
-		return;
-	}
 	typed_property = left->kind == GQL_EXPR_PROPERTY && !left->elementwise && left->type != JSONBOID;
 	if (test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL)
 		return;
@@ -2348,41 +2415,6 @@ predicate_has_other_variable(const GqlPredicate *predicate, const GqlBindings *b
 		predicate_has_other_variable(predicate->data.operands.right, bindings, local);
 }
 
-static void
-check_fabric_term_scope(const GqlPredicate *predicate, const GqlQuery *query,
-						const GqlBindings *bindings, const GqlTermFilter *term)
-{
-	if (predicate->kind == GQL_PREDICATE_TEST)
-	{
-		const GqlTest *test = &predicate->data.test;
-		const GqlExpr *operands[] = {test->left, test->right_expr};
-
-		for (int i = 0; i < lengthof(operands) && operands[i] != NULL; i++)
-		{
-			const GqlExpr *expr = operands[i];
-			int			binding = find_entity(bindings, expr->variable);
-
-			if (term_local_binding(bindings, binding, term))
-				continue;
-			if (binding < 0 && find_declared_path(query, expr->variable, NULL) == NULL)
-				ereport(ERROR,
-						(errcode(ERRCODE_UNDEFINED_COLUMN),
-						 errmsg("undefined GQL variable \"%s\"", expr->variable),
-						 internalerrquery(query->source),
-						 internalerrposition(expr->position)));
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("GQL variable \"%s\" is outside the quantified predicate's Fabric-compatible scope",
-							expr->variable),
-					 internalerrquery(query->source),
-					 internalerrposition(expr->position)));
-		}
-		return;
-	}
-	check_fabric_term_scope(predicate->data.operands.left, query, bindings, term);
-	if (predicate->data.operands.right != NULL)
-		check_fabric_term_scope(predicate->data.operands.right, query, bindings, term);
-}
 
 static bool
 term_predicate_needs_candidate(const GqlPredicate *predicate, const GqlQuery *query,
@@ -2461,8 +2493,6 @@ resolve_inline_predicate(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 
 	if (*slot == NULL)
 		return;
-	if (query->fabric_compatibility && term != NULL && term->iteration == NULL && term->hop->quantified)
-		check_fabric_term_scope(*slot, query, bindings, term);
 	if (!query->quantified)
 	{
 		resolve_predicate(query, bindings, plan, *slot, graphid, parameters, -1, NULL);
@@ -2539,8 +2569,6 @@ resolve_repeat_predicates(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *
 		GqlPredicate *early;
 
 		term.hop = filter->edge_term >= 0 ? &body->edges[filter->edge_term] : NULL;
-		if (query->fabric_compatibility)
-			check_fabric_term_scope(filter->predicate, query, bindings, &term);
 		early = split_term_predicate(filter->predicate, query, bindings, &term, &deferred);
 
 		if (early != NULL)
@@ -2581,17 +2609,16 @@ fixed_has_path_ranking(const GqlQuery *query)
 	return false;
 }
 
-static unsigned int
-fixed_predicate_dependencies(const GqlPredicate *predicate, const GqlQuery *query,
-							 const GqlBindings *bindings, int index)
+static bool
+fixed_predicate_has_other_pattern(const GqlPredicate *predicate, const GqlQuery *query,
+								  const GqlBindings *bindings, int index)
 {
 	if (predicate == NULL)
-		return 0;
+		return false;
 	if (predicate->kind == GQL_PREDICATE_TEST)
 	{
 		const GqlTest *test = &predicate->data.test;
 		const GqlExpr *operands[] = {test->left, test->right_expr};
-		unsigned int dependencies = 0;
 
 		for (int i = 0; i < lengthof(operands) && operands[i] != NULL; i++)
 		{
@@ -2601,30 +2628,23 @@ fixed_predicate_dependencies(const GqlPredicate *predicate, const GqlQuery *quer
 
 			/* Local bindings shadow the shared alias from the first textual path. */
 			if (!(patterns & (1U << index)))
-				dependencies |= 1U << pg_rightmost_one_pos32(patterns);
+				return true;
 		}
-		return dependencies;
+		return false;
 	}
-	return fixed_predicate_dependencies(predicate->data.operands.left, query, bindings, index) |
-		fixed_predicate_dependencies(predicate->data.operands.right, query, bindings, index);
+	return fixed_predicate_has_other_pattern(predicate->data.operands.left, query, bindings, index) ||
+		fixed_predicate_has_other_pattern(predicate->data.operands.right, query, bindings, index);
 }
 
 static void
 separate_cross_pattern_filter(GqlQuery *query, const GqlBindings *bindings, int index,
 							  GqlPredicate **filter)
 {
-	const GqlPattern *pattern = &query->patterns[index];
-	unsigned int dependencies = fixed_predicate_dependencies(*filter, query, bindings, index);
-
-	if (dependencies == 0)
+	if (query->patterns[index].selector != GQL_SELECT_ALL_PATHS ||
+		!fixed_predicate_has_other_pattern(*filter, query, bindings, index))
 		return;
-	if (fixed_selector_limit(pattern) >= 0)
-		query->path_dependencies[index] |= dependencies;
-	else
-	{
-		query->deferred_pattern_filters = lappend(query->deferred_pattern_filters, *filter);
-		*filter = NULL;
-	}
+	query->deferred_pattern_filters = lappend(query->deferred_pattern_filters, *filter);
+	*filter = NULL;
 }
 
 static void
@@ -2772,25 +2792,6 @@ comparison_operator(GqlComparison op)
 	return operators[op];
 }
 
-static void
-emit_test_operand(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
-				  bool path, int row_binding, int fixed_candidate, const GqlIteration *iteration,
-				  bool numeric)
-{
-	bool		json_number = numeric && expr->type == JSONBOID;
-	const GqlInlineOffset *offset = expr->inline_offset;
-
-	if (offset != NULL)
-		appendStringInfoChar(sql, '(');
-	/* Ignore non-numeric candidate rows without attempting to cast them. */
-	if (json_number)
-		appendStringInfoString(sql, "(pg_catalog.jsonb_path_query_first(");
-	emit_predicate_operand(sql, query, plan, expr, path, row_binding, fixed_candidate, iteration);
-	if (json_number)
-		appendStringInfoString(sql, ", 'strict $ ? (@.type() == \"number\")'::pg_catalog.jsonpath)::pg_catalog.numeric)");
-	if (offset != NULL)
-		appendStringInfo(sql, " OPERATOR(pg_catalog.%c) $%d)", offset->subtract ? '-' : '+', offset->argument);
-}
 
 static void
 emit_test(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlTest *test, Oid graphid,
@@ -2800,8 +2801,8 @@ emit_test(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlTest *test, Oi
 
 	if (json_list)
 		appendStringInfoString(sql, "pg_catalog.to_jsonb(");
-	emit_test_operand(sql, query, plan, test->left, path || (term_scope && test->left->outer_binding),
-					  row_binding, fixed_candidate, iteration, test->inline_numeric);
+	emit_predicate_operand(sql, query, plan, test->left, path || (term_scope && test->left->outer_binding),
+						   row_binding, fixed_candidate, iteration);
 	if (json_list)
 		appendStringInfoChar(sql, ')');
 	if (test->comparison == GQL_COMPARE_BOOLEAN)
@@ -2816,9 +2817,9 @@ emit_test(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlTest *test, Oi
 						 test->left->type == graphid ? "gql" : "pg_catalog",
 						 comparison_operator(test->comparison));
 		if (test->right_expr != NULL)
-			emit_test_operand(sql, query, plan, test->right_expr,
-							  path || (term_scope && test->right_expr->outer_binding),
-							  row_binding, fixed_candidate, iteration, test->inline_numeric);
+			emit_predicate_operand(sql, query, plan, test->right_expr,
+								   path || (term_scope && test->right_expr->outer_binding),
+								   row_binding, fixed_candidate, iteration);
 		else
 			appendStringInfo(sql, "$%d", test->argument);
 	}
@@ -3192,7 +3193,7 @@ autoplan_reverse_cycle(const GqlQuery *query, const GqlQueryPlan *plan, const ch
 	double		reverse_peak;
 
 	/* Only two terms, with a unique split and no exposed ordered path history. */
-	if (query->mutation != GQL_MUTATION_NONE || query->fabric_compatibility ||
+	if (query->mutation != GQL_MUTATION_NONE ||
 		pattern->nedges != 2 || pattern->path_mode != GQL_PATH_TRAIL ||
 		pattern->selector != GQL_SELECT_ALL_PATHS || pattern->name != NULL ||
 		pattern->local_modes != NIL || pattern->subpaths != NIL || pattern->repeat_scopes != NIL ||
@@ -6677,15 +6678,7 @@ emit_composed_match(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const G
 		}
 		query->active_pattern = -1;
 	}
-	if (query->post_hop_filter != NULL)
-	{
-		Assert(query->has_group_where && query->where == NULL);
-		appendStringInfoString(sql, " THEN ");
-		emit_every_hop_predicate(sql, query, plan, query->post_hop_filter, graphid,
-								 query->patterns[0].edges[0].binding, NULL);
-		appendStringInfoString(sql, " ELSE false END");
-	}
-	else if (query->where != NULL)
+	if (query->where != NULL)
 	{
 		appendStringInfoString(sql, query->has_group_where ? " THEN (" : " AND ");
 		emit_predicate(sql, query, plan, query->where, graphid, true, -1);
@@ -8926,7 +8919,7 @@ fixed_scalar_count(const GqlQuery *query)
 	const GqlExpr *expr;
 
 	Assert(!query->quantified && query->mutation == GQL_MUTATION_NONE);
-	if (query->fabric_compatibility || query->distinct ||
+	if (query->distinct ||
 		query->match_mode == GQL_MATCH_DIFFERENT_EDGES ||
 		query->grouping != GQL_GROUP_IMPLICIT || list_length(query->projections) != 1 ||
 		gql_has_page(&query->input_page) || gql_has_page(&query->result_page))
@@ -9543,7 +9536,7 @@ fixed_count_leaf(const GqlQuery *query, const GqlQueryPlan *plan, const GqlBindi
 	int			index;
 
 	Assert(!query->quantified && query->mutation == GQL_MUTATION_NONE);
-	if (query->fabric_compatibility || query->npatterns != 1 || (last != 2 && last != 3) ||
+	if (query->npatterns != 1 || (last != 2 && last != 3) ||
 		bindings->count != 2 * last + 1 || query->distinct || query->where != NULL ||
 		query->match_mode == GQL_MATCH_DIFFERENT_EDGES ||
 		(pattern->path_mode != GQL_PATH_UNSPECIFIED && pattern->path_mode != GQL_PATH_WALK) ||
@@ -9790,26 +9783,6 @@ needs_quantified_write_batch(const GqlQuery *query, const GqlBindings *bindings)
 	return false;
 }
 
-static void
-check_for_call(const GqlQuery *query, const GqlBindings *bindings)
-{
-	int			group = find_entity(bindings, query->for_group);
-
-	if (group < 0 && find_declared_path(query, query->for_group, NULL) == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_UNDEFINED_COLUMN),
-				 errmsg("undefined GQL variable \"%s\"", query->for_group)));
-	if (group < 0 || bindings->entities[group].scope == GQL_BIND_SINGLETON ||
-		bindings->entities[group].scope == GQL_BIND_REPEATED_QUANTIFIED_EDGE ||
-		group_parent_levels(bindings->entities[group].owner) != 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATATYPE_MISMATCH),
-				 errmsg("Fabric-compatible FOR requires a flat GQL group binding")));
-	if (find_entity(bindings, query->for_alias) >= 0 || find_declared_path(query, query->for_alias, NULL) != NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_DUPLICATE_ALIAS),
-				 errmsg("GQL CALL output \"%s\" conflicts with a MATCH variable", query->for_alias)));
-}
 
 GqlQueryPlan *
 gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
@@ -9844,8 +9817,6 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 		return finish_write_plan(query, plan);
 	}
 	resolve_bindings(query, &bindings);
-	if (query->for_group != NULL)
-		check_for_call(query, &bindings);
 	plan_clause_where(query, &bindings);
 	query->batch_quantified_mutation = needs_quantified_write_batch(query, &bindings);
 	if (query->batch_quantified_mutation && query->requires_shortest_bfs)
@@ -9913,9 +9884,6 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 		resolve_result_expr(query, &bindings, lfirst(cell), graphid, true);
 	if (query->where != NULL)
 		resolve_predicate(query, &bindings, plan, query->where, graphid, parameters, -1, NULL);
-
-	if (query->post_hop_filter != NULL)
-		resolve_predicate(query, &bindings, plan, query->post_hop_filter, graphid, parameters, edge->binding, NULL);
 
 	if (bfs_candidate && (query->requires_shortest_bfs ||
 						  (query->deferred_pattern_filters == NIL && edge->deferred_predicate == NULL)))

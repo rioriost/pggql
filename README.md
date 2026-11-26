@@ -23,8 +23,9 @@ An independent parser, resolved IR and `gql.query(...)` now execute an
 parameterized SQL and the caller's RLS/snapshot, with named parameters and typed
 SQL projections. A read can return a bound node or edge as
 [`gql.node_value` or `gql.edge_value`](docs/phase_2a_query_en.md#singleton-element-values).
-The opt-in [Fabric compatibility profile](docs/phase_2_features_en.md#fabric-compatibility-profile)
-adapts selected GQL reads and rejects GQL mutations without changing native defaults.
+pggql uses one GQL frontend. See the [standards crosswalk and migration notes](docs/phase_2_features_en.md).
+The [Lean reference specification](formal/README.md) adapts MGQL for the
+modeled query semantics, alongside separate TLA+, CBMC, and Frama-C checks.
 [Fixed-length MATCH](docs/phase_2j_fixed_paths_en.md) supports
 up to eight edge terms with per-hop labels, mixed directions, intermediate
 bindings, and explicit `WALK`, `TRAIL`, `SIMPLE`, and `ACYCLIC` modes.

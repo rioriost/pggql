@@ -11,6 +11,12 @@ Read the [design review](docs/design_review_en.md) and
   implemented SQL behavior, isolation tests for concurrency changes, and
   PostgreSQL TAP tests for recovery/replication changes as those features
   are introduced.
+- For query semantics covered by the [Lean reference specification](formal/README.md),
+  update the model and its executable examples together with the SQL regressions.
+  Run `make test-formal`; it does not replace engine tests. For new ISO rules,
+  record the edition, clause, and supported subset in the feature matrix.
+- When changing the adjacency varint encoder, run the [CBMC harness](formal/cbmc/README.md)
+  for the byte format and `make test-frama-c` for the [ACSL contract](formal/frama-c/README.md).
 - Keep each English/Japanese documentation pair equivalent, including
   status, limitations, and acceptance criteria.
 - Do not describe an architectural target or an untested property as

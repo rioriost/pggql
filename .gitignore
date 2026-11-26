@@ -3,6 +3,7 @@
 .env.*
 /docs/ISO_IEC_39075_2024.pdf
 /docs/iso39075/
+/.local-work/
 *.o
 *.so
 *.dylib

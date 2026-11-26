@@ -9,24 +9,14 @@
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 
+#include "adjacency_varint.h"
+
 #define ADJ_CHUNK_ENTRIES 256
 #define ADJ_MAGIC "PGA1"
 #define ADJ_MAGIC_LEN 4
 
 PG_FUNCTION_INFO_V1(pg_gql_pack_adjacency);
 PG_FUNCTION_INFO_V1(pg_gql_unpack_adjacency);
-
-static unsigned char *
-put_varint(unsigned char *out, uint64 value)
-{
-	while (value >= 128)
-	{
-		*out++ = (value & 127) | 128;
-		value >>= 7;
-	}
-	*out++ = value;
-	return out;
-}
 
 static void
 invalid_chunk(void)

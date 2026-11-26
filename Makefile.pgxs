@@ -15,7 +15,7 @@ REGRESS = bootstrap graphid reference storage storage_acl storage_rls storage_ad
 	storage_record storage_native query query_paths query_path_metadata query_shortest \
 	query_mutations query_mutations_rls query_insert query_insert_rls query_property_types query_labels \
 	query_property_constraints query_fixed_paths query_autoplan query_segmented_paths query_graph_ddl \
-	query_graph_types query_graph_like query_pattern_insert query_fabric
+	query_graph_types query_graph_like query_pattern_insert
 REGRESS_OPTS = --inputdir=test
 
 ISOLATION = reference_integrity reference_visibility reference_serializable \
@@ -36,6 +36,7 @@ PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
 
+src/adjacency.o src/adjacency.bc: src/adjacency_varint.h
 src/record.o src/record.bc test/record.o test/record.bc: src/record.h
 $(filter src/native/%.o,$(OBJS)) $(patsubst %.o,%.bc,$(filter src/native/%.o,$(OBJS))): src/native/native.h src/native/renames.h src/record.h
 src/storage.o src/storage.bc: src/native/native.h src/labels.h src/storage.h

@@ -83,7 +83,7 @@ node may not declare labels or properties. Each edge creates a new entity and
 requires one label; a named edge must have a fresh variable. Use `:` or `IS`
 to introduce labels on new nodes or edges. At least one
 element must be created. `RETURN` and `RETURN DISTINCT` use the existing exact
-SQL result types. Without `RETURN`, `gql.execute` exposes the same single
+SQL result types. With explicit or implicit `FINISH`, `gql.execute` exposes the same single
 `bigint` result as `RETURN COUNT(*)`: it counts result bindings, not created
 elements. Declare the SQL result with `AS t(count bigint)`.
 Each optional path name exposes metadata in
@@ -222,10 +222,9 @@ bound individual scans, I/O, memory or time.
 
 `ANY [k]` and all [read-side shortest selectors](phase_2d_shortest_en.md)
 are available on fixed and supported quantified MATCH inputs.
-They select matches per ordered endpoint pair. Paths select before joining
-and checking cross-path edge uniqueness. Inline predicates on ranked paths may
-use [singleton bindings or path metadata from other paths](phase_2m_boolean_where_en.md#non-local-inline-predicates-g041)
-before selection. Pattern predicates and caller RLS apply before selection;
+They select matches independently per ordered endpoint pair before joining.
+The [scope rules for selective paths](phase_2m_boolean_where_en.md#non-local-inline-predicates-g041)
+apply to write inputs too. Pattern predicates and caller RLS apply before selection;
 clause `WHERE` applies after it. Rejected paths are not replaced. Only surviving
 selected bindings count toward `max_bindings`.
 

@@ -143,10 +143,10 @@ BEGIN
          WHERE p <> q RETURN COUNT(*)') AS t(matches bigint)),
         'an incoming traversal of the same edge with reversed nodes is different';
     ASSERT (SELECT id = '5' FROM gql.query(g,
-        'MATCH p = ANY (a)-[e:LINK]->(b WHERE p = q),
-               q = (a)-[f:LINK WHERE GRAPH_ID(f) = 5]->(b)
+        'MATCH p = (a)-[e:LINK]->(b WHERE p = q),
+               q = ANY (a)-[f:LINK WHERE GRAPH_ID(f) = 5]->(b)
          RETURN GRAPH_ID(e)') AS t(id gql.graphid)),
-        'a ranked path compares the other path candidate before sharing its bindings';
+        'an unranked path can compare the selected candidate of another path';
     ASSERT (SELECT hops = 2 FROM gql.query(g,
         'MATCH p = () (leg = ()-[:LOOP]->() (tip = ()) WHERE leg <> tip AND leg = leg){2} ()
          WHERE p = p RETURN PATH_LENGTH(p)') AS t(hops int)),

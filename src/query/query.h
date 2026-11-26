@@ -159,7 +159,6 @@ typedef struct GqlExpr
 	char	   *alias;
 	struct GqlExpr *operand;
 	struct GqlScalarExpr *compound;
-	struct GqlInlineOffset *inline_offset;
 	const struct GqlPattern *path;
 	const GqlSubpath *subpath;
 	const struct GqlRepeatedPath *repeat;
@@ -181,7 +180,6 @@ typedef struct GqlExpr
 	bool		elementwise;
 	bool		group_node;
 	bool		group_broadcast;	/* A scalar operand, not a member of the group. */
-	bool		for_member;		/* Explicitly unrolled by a Fabric-compatible CALL. */
 	bool		nested_edge_group;
 	bool		element_node;
 	bool		path_from_rows;
@@ -251,13 +249,6 @@ typedef struct GqlValue
 	char	   *parameter;
 	Jsonb	   *literal;
 } GqlValue;
-
-typedef struct GqlInlineOffset
-{
-	GqlValue	value;
-	int			argument;
-	bool		subtract;
-} GqlInlineOffset;
 
 typedef struct GqlOrderKey
 {
@@ -330,7 +321,6 @@ typedef struct GqlTest
 	GqlValue	right;
 	GqlComparison comparison;
 	int			argument;
-	bool		inline_numeric;
 } GqlTest;
 
 typedef enum GqlPredicateKind
@@ -544,7 +534,6 @@ typedef struct GqlQuery
 	const char *source;
 	GqlPattern	patterns[GQL_QUERY_MAX_PATTERNS];
 	int			npatterns;
-	bool		fabric_compatibility;
 	bool		distinct;
 	bool		quantified;
 	bool		repeated;
@@ -576,10 +565,7 @@ typedef struct GqlQuery
 	List	   *deferred_pattern_filters;
 	List	   *path_filters[GQL_QUERY_MAX_PATTERNS];
 	GqlPredicate *where;
-	GqlPredicate *post_hop_filter;
 	List	   *updates;
-	const char *for_group;
-	const char *for_alias;
 } GqlQuery;
 
 static inline bool
@@ -783,7 +769,7 @@ typedef struct GqlGraphDdl
 	List	   *edge_types;
 } GqlGraphDdl;
 
-extern GqlQuery *gql_parse_query(const char *source, bool fabric_compatibility);
+extern GqlQuery *gql_parse_query(const char *source);
 extern GqlGraphDdl *gql_parse_graph_ddl(const char *source);
 extern bool gql_is_bare_identifier(const char *name, int len);
 extern void gql_init_query(void);

@@ -36,8 +36,6 @@ typedef struct GqlParser
 	const char *source;
 	const char *cursor;
 	const char *start;
-	const char *for_member;
-	char	   *for_group;
 	int			token;
 	char	   *text;
 	int			nfilters;
@@ -45,8 +43,6 @@ typedef struct GqlParser
 	int			nshared_nodes;
 	int			nwrite_terms;
 	int			nresult_terms;
-	bool		fabric_compatibility;
-	bool		used_for_member;
 	bool		write_uses_match;
 } GqlParser;
 
@@ -680,12 +676,6 @@ expression(GqlParser *parser)
 		expr->kind = GQL_EXPR_VARIABLE;
 		expr->variable = name;
 	}
-	if (parser->for_member != NULL && strcmp(expr->variable, parser->for_member) == 0)
-	{
-		expr->variable = parser->for_group;
-		expr->for_member = true;
-		parser->used_for_member = true;
-	}
 	return expr;
 }
 
@@ -845,29 +835,6 @@ parenthesized_where_value(const GqlParser *parser)
 		next.token == '/' || next.token == TOKEN_CONCAT;
 }
 
-static GqlExpr *
-parse_inline_value(GqlParser *parser)
-{
-	GqlExpr    *expr = expression(parser);
-
-	if (parser->fabric_compatibility && expr->kind == GQL_EXPR_PROPERTY &&
-		!OidIsValid(expr->type) && (parser->token == '+' || parser->token == '-'))
-	{
-		GqlInlineOffset *offset = palloc0(sizeof(GqlInlineOffset));
-
-		if (++parser->nwrite_terms > GQL_QUERY_MAX_WRITE_TERMS)
-			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL scalar expression terms");
-		offset->subtract = parser->token == '-';
-		next_token(parser);
-		if (parser->token != TOKEN_NUMBER && parser->token != TOKEN_EXTENDED_INTEGER &&
-			parser->token != TOKEN_PARAMETER && parser->token != '-')
-			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-						"a Fabric-compatible inline property offset requires a number or parameter");
-		offset->value = value(parser);
-		expr->inline_offset = offset;
-	}
-	return expr;
-}
 
 static GqlPredicate *
 parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
@@ -904,7 +871,7 @@ parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
 	predicate = palloc0(sizeof(GqlPredicate));
 	predicate->kind = GQL_PREDICATE_TEST;
 	test = &predicate->data.test;
-	test->left = clause_where ? parse_where_value(parser, NULL) : parse_inline_value(parser);
+	test->left = clause_where ? parse_where_value(parser, NULL) : expression(parser);
 	if ((!clause_where && parse_labeled_suffix(parser, test->left)) ||
 		(test->left->kind == GQL_EXPR_LABELED && !comparison_token(parser->token) && !keyword(parser, "IS")))
 		test->comparison = GQL_COMPARE_BOOLEAN;
@@ -939,15 +906,10 @@ parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
 		else if (identifier_followed_by(parser, '.') || identifier_followed_by(parser, '(') ||
 			(parser->token == TOKEN_IDENTIFIER &&
 			 !keyword(parser, "TRUE") && !keyword(parser, "FALSE") && !keyword(parser, "NULL")))
-			test->right_expr = parse_inline_value(parser);
+			test->right_expr = expression(parser);
 		else
 			test->right = value(parser);
 	}
-	if (!clause_where && parser->fabric_compatibility)
-		test->inline_numeric = test->left->inline_offset != NULL ||
-			(test->right_expr != NULL && test->right_expr->inline_offset != NULL) ||
-			(test->comparison >= GQL_COMPARE_LT && test->comparison <= GQL_COMPARE_GE &&
-			 test->left->kind == GQL_EXPR_PROPERTY && !OidIsValid(test->left->type));
 	return predicate;
 }
 
@@ -1240,14 +1202,8 @@ static void
 append_repeated_path(GqlParser *parser, GqlPattern *pattern, const GqlPattern *body,
 					 GqlPredicate *filter)
 {
-	GqlRepeatedPath *repeat;
+	GqlRepeatedPath *repeat = palloc0(sizeof(GqlRepeatedPath));
 
-	if (parser->fabric_compatibility &&
-		(body->nedges != 1 || body->repeats[0] != NULL || body->edges[0].quantified))
-		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-					"Fabric-compatible parenthesized repetition requires exactly one unquantified edge");
-
-	repeat = palloc0(sizeof(GqlRepeatedPath));
 	for (int i = 0; i < body->nedges; i++)
 	{
 		const GqlEdgePattern *edge = &body->edges[i];
@@ -1601,53 +1557,6 @@ unbounded_terms_are_locally_restricted(const GqlPattern *pattern)
 	return true;
 }
 
-static bool
-predicate_uses_only_for_member(const GqlPredicate *predicate)
-{
-	if (predicate->kind == GQL_PREDICATE_TEST)
-	{
-		const GqlTest *test = &predicate->data.test;
-
-		return test->left->for_member && (test->right_expr == NULL || test->right_expr->for_member);
-	}
-	return predicate_uses_only_for_member(predicate->data.operands.left) &&
-		(predicate->data.operands.right == NULL || predicate_uses_only_for_member(predicate->data.operands.right));
-}
-
-static void
-parse_match_hop_filter(GqlParser *parser, GqlQuery *query, bool postfilter)
-{
-	GqlPattern *pattern = &query->patterns[0];
-	GqlEdgePattern *edge = &pattern->edges[0];
-	GqlPredicate *predicate;
-
-	if (query->npatterns != 1 || pattern->nedges != 1 || !edge->quantified || edge->name == NULL)
-		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-					"Fabric-compatible ALL requires a single directly quantified edge");
-	next_token(parser);
-	expect_token(parser, '(');
-	parser->for_member = identifier(parser);
-	expect_keyword(parser, "IN");
-	parser->for_group = identifier(parser);
-	if (strcmp(parser->for_group, edge->name) != 0)
-		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-					"Fabric-compatible ALL must iterate over the quantified edge binding");
-	expect_keyword(parser, "WHERE");
-	predicate = parse_predicate(parser, 0, false);
-	if (!predicate_uses_only_for_member(predicate))
-		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-					"a Fabric-compatible ALL predicate can reference only its iteration variable");
-	parser->for_member = parser->for_group = NULL;
-	parser->used_for_member = false;
-	expect_token(parser, ')');
-
-	/* Match the Fabric pushdown for this single-hop-selector shape only. */
-	if (!postfilter && pattern->selector == GQL_SELECT_ANY_SHORTEST)
-		edge->predicate = edge->predicate == NULL ? predicate :
-			gql_combine_predicates(GQL_PREDICATE_AND, edge->predicate, predicate);
-	else
-		query->post_hop_filter = predicate;
-}
 
 static void
 parse_match(GqlParser *parser, GqlQuery *query)
@@ -1687,19 +1596,19 @@ parse_match(GqlParser *parser, GqlQuery *query)
 			pattern->selector_count = first->selector_count;
 		}
 	}
+	/* Apply the graph-pattern restriction to explicit and KEEP-derived selectors. */
+	if (query->match_mode == GQL_MATCH_DIFFERENT_EDGES && query->npatterns > 1 &&
+		gql_has_path_selection(query))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR,
+					"GQL DIFFERENT EDGES with a selective path requires a single path pattern");
 	if (query->quantified || query->match_mode != GQL_MATCH_UNSPECIFIED)
 		for (int i = 0; i < query->npatterns; i++)
 			if (query->patterns[i].path_mode == GQL_PATH_UNSPECIFIED)
 				query->patterns[i].path_mode = GQL_PATH_WALK;
-	if (keyword(parser, "WHERE") || (query->fabric_compatibility && keyword(parser, "FILTER")))
+	if (keyword(parser, "WHERE"))
 	{
-		bool		postfilter = keyword(parser, "FILTER");
-
 		next_token(parser);
-		if (query->fabric_compatibility && keyword(parser, "ALL") && identifier_followed_by(parser, '('))
-			parse_match_hop_filter(parser, query, postfilter);
-		else
-			query->where = parse_predicate(parser, 0, true);
+		query->where = parse_predicate(parser, 0, true);
 	}
 	if (query->unbounded)
 	{
@@ -1711,9 +1620,6 @@ parse_match(GqlParser *parser, GqlQuery *query)
 				gql_path_requires_distinct_edges(query, pattern) ||
 				unbounded_terms_are_locally_restricted(pattern))
 				continue;
-			if (query->fabric_compatibility)
-				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-							"unbounded unrestricted WALK is disabled in Fabric compatibility mode");
 			if (pattern->selector == GQL_SELECT_ALL_PATHS)
 				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
 							"unbounded GQL terms require a surrounding TRAIL, SIMPLE, ACYCLIC or DIFFERENT EDGES, "
@@ -2384,41 +2290,10 @@ parse_insert(GqlParser *parser, GqlQuery *query)
 	query->insert = insert;
 }
 
-static GqlExpr *
-parse_for_call(GqlParser *parser, GqlQuery *query)
-{
-	GqlAggregate aggregate;
-	GqlExpr    *expr;
-
-	expect_keyword(parser, "CALL");
-	expect_token(parser, '{');
-	expect_keyword(parser, "FOR");
-	parser->for_member = identifier(parser);
-	expect_keyword(parser, "IN");
-	parser->for_group = identifier(parser);
-	query->for_group = parser->for_group;
-	expect_keyword(parser, "RETURN");
-	aggregate = aggregate_kind(parser);
-	if (aggregate > GQL_AGG_MAX || !identifier_followed_by(parser, '('))
-		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-					"Fabric-compatible CALL requires a single aggregate over the FOR member");
-	expr = aggregate_expression(parser, aggregate, false, false, 0);
-	if (!parser->used_for_member)
-		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-					"Fabric-compatible CALL requires an aggregate that references the FOR member");
-	parser->for_member = parser->for_group = NULL;
-	expect_keyword(parser, "AS");
-	expr->alias = identifier(parser);
-	query->for_alias = expr->alias;
-	expect_token(parser, '}');
-	return expr;
-}
 
 static void
-parse_return(GqlParser *parser, GqlQuery *query, GqlExpr *call)
+parse_return(GqlParser *parser, GqlQuery *query)
 {
-	bool		returned_call = false;
-
 	expect_keyword(parser, "RETURN");
 	if (keyword(parser, "DISTINCT"))
 	{
@@ -2432,14 +2307,6 @@ parse_return(GqlParser *parser, GqlQuery *query, GqlExpr *call)
 		if (list_length(query->projections) == GQL_QUERY_MAX_COLUMNS)
 			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL result columns");
 		expr = result_expression(parser, false);
-		if (call != NULL && expr->kind == GQL_EXPR_VARIABLE && strcmp(expr->variable, query->for_alias) == 0)
-		{
-			if (returned_call)
-				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-							"Fabric-compatible CALL output can be projected only once");
-			expr = call;
-			returned_call = true;
-		}
 		if (expr->kind == GQL_EXPR_AGGREGATE)
 			query->grouping = GQL_GROUP_IMPLICIT;
 		if (keyword(parser, "AS"))
@@ -2452,9 +2319,6 @@ parse_return(GqlParser *parser, GqlQuery *query, GqlExpr *call)
 			break;
 		next_token(parser);
 	}
-	if (call != NULL && !returned_call)
-		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-					"Fabric-compatible CALL output must be a direct RETURN projection");
 	parse_group_by(parser, query);
 	parse_page_clause(parser, &query->result_page);
 }
@@ -2478,25 +2342,19 @@ parse_set_replacement(GqlParser *parser, GqlUpdate *update, int *nitems)
 }
 
 GqlQuery *
-gql_parse_query(const char *source, bool fabric_compatibility)
+gql_parse_query(const char *source)
 {
 	GqlParser	parser = {0};
 	GqlQuery   *query = palloc0(sizeof(GqlQuery));
 
 	parser.source = parser.cursor = source;
 	query->source = source;
-	parser.fabric_compatibility = query->fabric_compatibility = fabric_compatibility;
 	next_token(&parser);
 	if (!keyword(&parser, "INSERT"))
 	{
 		parse_match(&parser, query);
 		parse_page_clause(&parser, &query->input_page);
 	}
-	if (fabric_compatibility &&
-		(keyword(&parser, "INSERT") || keyword(&parser, "SET") || keyword(&parser, "REMOVE") ||
-		 keyword(&parser, "DELETE") || keyword(&parser, "NODETACH") || keyword(&parser, "DETACH")))
-		parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-					"GQL mutations are disabled in Fabric compatibility mode");
 	if (keyword(&parser, "INSERT"))
 		parse_insert(&parser, query);
 	else if (keyword(&parser, "SET") || keyword(&parser, "REMOVE"))
@@ -2557,11 +2415,19 @@ gql_parse_query(const char *source, bool fabric_compatibility)
 			next_token(&parser);
 		}
 	}
-	if (query->mutation != GQL_MUTATION_NONE && (parser.token == TOKEN_END || parser.token == ';'))
+	if (query->mutation != GQL_MUTATION_NONE &&
+		(parser.token == TOKEN_END || parser.token == ';' || keyword(&parser, "FINISH")))
 	{
 		GqlExpr    *count = palloc0(sizeof(GqlExpr));
 
-		/* The SQL record API exposes a count even when the GQL write has no result clause. */
+		if (keyword(&parser, "FINISH"))
+		{
+			next_token(&parser);
+			if (parser.token != TOKEN_END && parser.token != ';')
+				parse_error(&parser, ERRCODE_SYNTAX_ERROR, "expected end of GQL statement after FINISH");
+		}
+
+		/* The SQL record API exposes a count even when the GQL write produces no result rows. */
 		count->kind = GQL_EXPR_AGGREGATE;
 		count->aggregate = GQL_AGG_COUNT;
 		count->position = expression_position(&parser);
@@ -2569,12 +2435,7 @@ gql_parse_query(const char *source, bool fabric_compatibility)
 		query->grouping = GQL_GROUP_IMPLICIT;
 	}
 	else
-	{
-		GqlExpr    *call = fabric_compatibility && keyword(&parser, "CALL") ?
-			parse_for_call(&parser, query) : NULL;
-
-		parse_return(&parser, query, call);
-	}
+		parse_return(&parser, query);
 	if (parser.token == ';')
 		next_token(&parser);
 	if (parser.token != TOKEN_END)

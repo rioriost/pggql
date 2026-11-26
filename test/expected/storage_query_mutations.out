@@ -474,8 +474,8 @@ step b_begin: BEGIN;
 step b_fixed_join_update: 
   SELECT value FROM gql.execute('gql_native',
     'MATCH SHORTEST 1 (a)-[e:FIXED_RACE]->(b),
-           (a)-[e:FIXED_RACE WHERE e.value = 0]->(b)
-     SET e.value = 2 RETURN e.value') AS t(value jsonb);
+           (a)-[f:FIXED_RACE]->(b)
+     WHERE GRAPH_ID(e) = GRAPH_ID(f) AND e.value = 0 SET e.value = 2 RETURN e.value') AS t(value jsonb);
  <waiting ...>
 step a_commit: COMMIT;
 step b_fixed_join_update: <... completed>
@@ -509,8 +509,8 @@ step b_begin: BEGIN;
 step b_fixed_correlated_update: 
   SELECT value FROM gql.execute('gql_native',
     'MATCH seed = (ref:Source),
-           SHORTEST 1 ()-[e:FIXED_RACE WHERE ref.value = 0 AND NODE_IDS(seed) = $source AND e.value = 0]->()
-     SET e.value = 2 RETURN e.value', jsonb_build_object('source', ARRAY[1])) AS t(value jsonb);
+           SHORTEST 1 ()-[e:FIXED_RACE WHERE e.value = 0]->()
+     WHERE ref.value = 0 AND NODE_IDS(seed) = $source SET e.value = 2 RETURN e.value', jsonb_build_object('source', ARRAY[1])) AS t(value jsonb);
  <waiting ...>
 step a_commit: COMMIT;
 step b_fixed_correlated_update: <... completed>
@@ -543,9 +543,9 @@ value
 step b_begin: BEGIN;
 step b_fixed_forward_update: 
   SELECT value FROM gql.execute('gql_native',
-    'MATCH SHORTEST 1 ()-[e:FIXED_RACE WHERE ref.value = 0 AND NODE_IDS(seed) = $source AND e.value = 0]->(),
+    'MATCH SHORTEST 1 ()-[e:FIXED_RACE WHERE e.value = 0]->(),
            seed = (ref:Source)
-     SET e.value = 2 RETURN e.value', jsonb_build_object('source', ARRAY[1])) AS t(value jsonb);
+     WHERE ref.value = 0 AND NODE_IDS(seed) = $source SET e.value = 2 RETURN e.value', jsonb_build_object('source', ARRAY[1])) AS t(value jsonb);
  <waiting ...>
 step a_commit: COMMIT;
 step b_fixed_forward_update: <... completed>

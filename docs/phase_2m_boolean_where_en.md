@@ -116,24 +116,22 @@ repeated bodies, an inline predicate may reference other bindings in the
 same match or supported named path metadata. The enclosing node or edge
 may be anonymous, as in `(a)-[:LINK WHERE a.region = b.region]->(b)`.
 
-In comma-separated fixed reads and write inputs, a ranked path's inline
-predicates may use singleton bindings and named path or subpath metadata
-(`PATH_LENGTH`, `NODE_IDS`, and `EDGE_IDS`) from paths written before or after it:
+Under ISO GQL §16.6, a selective path (`ANY` or a shortest selector,
+including via `KEEP`) cannot use a variable declared only in another path or
+share a strict interior variable. An outer boundary node can still join
+another path. Non-selective paths can reference other paths inline. To test
+bindings from two selected paths, use clause `WHERE` instead:
 
 ```gql
-MATCH q = ANY (a)-[f:LINK WHERE f.region = e.region AND EDGE_IDS(q) <> EDGE_IDS(p)]->(b),
+MATCH q = ANY (a)-[f:LINK]->(b),
       p = (a)-[e:LINK]->(b)
+WHERE f.region = e.region AND EDGE_IDS(q) <> EDGE_IDS(p)
 RETURN GRAPH_ID(e), GRAPH_ID(f)
 ```
 
-Referenced paths are evaluated first. The predicate filters `q` before it
-spends its quota for each input binding combination and ordered endpoint pair.
-A variable present in `q` refers to its current candidate; other singleton
-variables come from the first path in the query that binds them. A named path
-or subpath uses that path's own IDs, even when it shares variables with `q`.
-Circular ranking dependencies are rejected (`0A000`). Shared binding joins,
-cross-path edge uniqueness, cross-path predicates on unranked paths, and
-clause `WHERE` still follow selection and do not refill a quota.
+This condition filters the join of the selected matches. It does not refill
+`q`'s quota. A predicate that uses only variables declared in `q` can be
+placed inline there to restrict `q` before selection.
 
 In a quantified match, non-local tests on an outer singleton qualify complete
 candidates before shortest selection using exact enumeration, without pruning
@@ -149,10 +147,8 @@ before traversal. Inline tests of the final `PATH_LENGTH` qualify
 ID-list comparisons enumerate histories only at depths where a list can
 compare equal; the other depths use BFS.
 In [composed quantified matches](phase_2b_paths_en.md#composing-quantified-paths),
-a complete candidate can use bindings from other paths before its own
-selection, provided the ranking dependencies are acyclic. Paths that do not
-feed into ranking can use mutual references, evaluated on the join before
-deduplication.
+non-selective paths can also refer to the bindings of another path. Mutual
+references between non-selective paths can qualify the join before deduplication.
 In a [repeated body](phase_2b_paths_en.md#bounded-subpath-repetition), non-local
 inline predicates and the body `WHERE` may test bindings from the current
 iteration, including `PATH_LENGTH`, `NODE_IDS`, and `EDGE_IDS` on slices
