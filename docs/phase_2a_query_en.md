@@ -1800,6 +1800,11 @@ with `22G03` and its description, and did not evaluate a skipped operand.
 The `2201E` and `2201F` rules apply to logarithm and power (`GF03`).
 The `25G01` start-transaction check uses `GT01`; the `25G02` check requires
 data-modifying procedures (`GD01`) in addition to catalog procedures.
+Supported data-modifying statements (`INSERT`, `SET`, `REMOVE`, `DELETE`) on
+JSONB graphs also run through `gql.request`, reporting `Result: omitted`
+(`00001`) when ending in `FINISH` or without `RETURN`, `Result: binding table`
+(`00000`) or `Result: empty binding table` (`02000`) with `RETURN`, and `25G03`
+with its status description in a read-only SQL transaction.
 The `25G04` check concerns a change between explicit `USE` graphs (§9.2),
 not two ambient requests in a SQL transaction.
 

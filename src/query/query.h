@@ -861,6 +861,7 @@ typedef struct GqlQuery
 	int			procedure_bytes;
 	int			exists_bodies;	/* Includes this body and all nested EXISTS. */
 	bool		implicit_exists_result;
+	bool		omitted_result;
 	GqlSessionClose session_close;
 	GqlGraphRef working_graph;
 	struct GqlQuery *select_input;

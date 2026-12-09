@@ -266,6 +266,7 @@ static void bind_group_mapping(GqlQueryPlan *plan, GqlExpr *expr);
 static bool can_stage_fixed_predicates(const GqlQuery *query);
 static bool arithmetic_has_recursive_left(const GqlScalarExpr *expr);
 static bool matched_json_choice(const GqlScalarExpr *value);
+static bool json_scalar_choice(const GqlScalarExpr *value);
 static bool use_unit_return_aggregates(const GqlQuery *query);
 static bool fixed_scalar_order(const GqlQuery *query);
 static bool checked_scalar_order(const GqlExpr *expr, bool scalar_sort);
@@ -391,6 +392,8 @@ resolve_match_graphs(GqlQuery *query, const GqlBindings *ambient, const GqlGraph
 	bool		index_edge_labels = true;
 
 	query->working_graph = *working;
+	if (query->mutation != GQL_MUTATION_NONE && query->npatterns == 0)
+		require_working_graph(query, &query->working_graph, 1);
 	if (query->is_select)
 		query->active_pattern = -1;
 	for (int i = 0; i < query->npatterns; i++)
@@ -429,7 +432,8 @@ resolve_match_graphs(GqlQuery *query, const GqlBindings *ambient, const GqlGraph
 			last_edge_schema = pattern->graph->schema;
 			index_edge_labels = graph_has_exact_edge_label_equality(last_edge_schema);
 		}
-		if (pattern->graph->typed_properties && !can_stage_fixed_predicates(query))
+		if (pattern->graph->typed_properties && !can_stage_fixed_predicates(query) &&
+			(query->mutation == GQL_MUTATION_NONE || !OidIsValid(working->auth_role) || !XactReadOnly))
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("typed open graphs currently require fixed, non-selective GQL reads"),
@@ -2001,7 +2005,8 @@ scalar_builtin_family(const GqlScalarExpr *expr)
 			if (expr->reference->kind == GQL_EXPR_AGGREGATE &&
 				(expr->reference->aggregate == GQL_AGG_MIN ||
 				 expr->reference->aggregate == GQL_AGG_MAX) &&
-				(expr->reference->map_property || expr->reference->type == JSONBOID) &&
+				(!OidIsValid(expr->reference->type) ||
+				 expr->reference->map_property || expr->reference->type == JSONBOID) &&
 				expr->reference->operand != NULL &&
 				expr->reference->operand->kind == GQL_EXPR_COMPOUND)
 				return scalar_builtin_family(expr->reference->operand->compound);
@@ -2370,6 +2375,10 @@ collect_compound_members(const GqlQuery *query, const GqlBindings *bindings, Gql
 		collect_compound_members(query, bindings, scalar->otherwise, mapping);
 }
 
+static bool request_reference_diagnostics(const GqlQuery *query);
+static void check_fixed_scalar_operands(const GqlQuery *query, const GqlBindings *bindings,
+										const GqlScalarExpr *scalar, bool unit);
+
 static void
 resolve_compound_members(GqlQuery *query, GqlBindings *bindings, GqlScalarExpr *scalar,
 						 Oid graphid)
@@ -2402,6 +2411,8 @@ resolve_compound_members(GqlQuery *query, GqlBindings *bindings, GqlScalarExpr *
 		resolve_compound_members(query, bindings, scalar->right, graphid);
 	if (scalar->otherwise != NULL)
 		resolve_compound_members(query, bindings, scalar->otherwise, graphid);
+	if (request_reference_diagnostics(query))
+		check_fixed_scalar_operands(query, bindings, scalar, false);
 }
 
 static int
@@ -2526,8 +2537,7 @@ use_fixed_binding_presence(const GqlQuery *query, const GqlBindings *bindings, G
 	const GqlExpr *input;
 
 	if ((comparison != GQL_COMPARE_IS_NULL && comparison != GQL_COMPARE_IS_NOT_NULL) ||
-		expr->kind != GQL_EXPR_VARIABLE || query->mutation != GQL_MUTATION_NONE ||
-		query->quantified || gql_has_path_selection(query))
+		expr->kind != GQL_EXPR_VARIABLE)
 		return;
 
 	/* Presence is independent of property values; no element or path hydration is needed. */
@@ -2543,6 +2553,8 @@ use_fixed_binding_presence(const GqlQuery *query, const GqlBindings *bindings, G
 				expr->kind = GQL_EXPR_GRAPH_ID;
 			return;
 		}
+		if (query->mutation != GQL_MUTATION_NONE || query->quantified || gql_has_path_selection(query))
+			return;
 		if (find_path(query, expr->variable, NULL) != NULL ||
 			find_ambient_path(query, expr->variable, NULL, NULL) != NULL)
 		{
@@ -2673,7 +2685,7 @@ known_fixed_scalar_domain(const GqlQuery *query, const GqlBindings *bindings,
 		case GQL_SCALAR_REFERENCE:
 		{
 			GqlExpr    *ref = operand->reference;
-			const GqlExpr *input = unit_extremum_operand(ref, unit);
+			const GqlExpr *input = unit_extremum_operand(ref, true);
 
 			if (ref->kind == GQL_EXPR_COMPOUND)
 				return known_fixed_scalar_domain(query, bindings, ref->compound, false);
@@ -3529,6 +3541,13 @@ check_fixed_scalar_operands(const GqlQuery *query, const GqlBindings *bindings,
 		case GQL_SCALAR_LOWER:
 			left_type = TEXTOID;
 			break;
+		case GQL_SCALAR_CAST:
+		{
+			const GqlBinding *domain = NULL;
+
+			(void) collect_fixed_element_results(query, bindings, scalar->left, unit, &domain, NULL);
+			return;
+		}
 		default:
 			return;
 	}
@@ -3629,7 +3648,7 @@ scalar_choice_carriers(const GqlScalarExpr *expr)
 		return GQL_CHOICE_FRAMED_STRING;
 	if (scalar_natural_type(expr) == FLOAT8OID)
 		return GQL_CHOICE_FLOAT;
-	return matched_json_choice(expr) ? GQL_CHOICE_JSON : 0;
+	return json_scalar_choice(expr) ? GQL_CHOICE_JSON : 0;
 }
 
 static void
@@ -6350,6 +6369,13 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 			if (fixed_count &&
 				lower_fixed_conditional_element_ids(query, bindings, operand->compound, NULL, false))
 				operand->type = graphid;
+			else if (extremum && !query->is_select && can_stage_fixed_predicates(query) &&
+					 request_reference_diagnostics(query))
+			{
+				const GqlBinding *domain = NULL;
+
+				(void) collect_fixed_element_results(query, bindings, operand->compound, false, &domain, NULL);
+			}
 			if (expr->compiled_unit_set && operand->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
 				scalar_has_exists(operand->compound) && can_outline_exists(query, plan))
 				resolve_row_scalar_internal(query, bindings, operand, graphid, plan,
@@ -7743,7 +7769,19 @@ resolve_value(GqlValue *value, Jsonb *parameters)
 	if (value->bound_isnull)
 		return NULL;
 	if (value->string_scalar != NULL)
-		unsupported_embedded_zero();
+	{
+		GqlPropertyScalar decoded;
+		JsonbValue	scalar;
+
+		gql_decode_property_scalar(value->string_scalar, &decoded);
+		if (decoded.kind != GQL_PROPERTY_STRING ||
+			memchr(decoded.value.string.bytes, '\0', decoded.value.string.length) != NULL)
+			unsupported_embedded_zero();
+		scalar.type = jbvString;
+		scalar.val.string.val = (char *) decoded.value.string.bytes;
+		scalar.val.string.len = decoded.value.string.length;
+		return JsonbValueToJsonb(&scalar);
+	}
 	if (value->session_user)
 	{
 		char	   *name = GetUserNameFromId(GetSessionUserId(), false);
@@ -9223,6 +9261,13 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 				}
 			}
 		}
+		else if (!query->is_select && can_stage_fixed_predicates(query) &&
+				 request_reference_diagnostics(query) && target->kind == GQL_EXPR_COMPOUND)
+		{
+			const GqlBinding *domain = NULL;
+
+			(void) collect_fixed_element_results(query, bindings, value, unit, &domain, NULL);
+		}
 		if (staged_result_scalar(target))
 		{
 			List **inputs = fixed && plan->request_semantics ? &private_inputs : NULL;
@@ -10163,6 +10208,23 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 		test->left = left;
 		test->right_expr = right;
 	}
+	else if (!fixed_scalar && comparison && right != NULL &&
+			 left->kind == GQL_EXPR_COMPOUND && left->compound->kind == GQL_SCALAR_LITERAL &&
+			 right->kind != GQL_EXPR_COMPOUND)
+	{
+		static const GqlComparison inverse[] = {
+			[GQL_COMPARE_EQ] = GQL_COMPARE_EQ, [GQL_COMPARE_NE] = GQL_COMPARE_NE,
+			[GQL_COMPARE_LT] = GQL_COMPARE_GT, [GQL_COMPARE_LE] = GQL_COMPARE_GE,
+			[GQL_COMPARE_GT] = GQL_COMPARE_LT, [GQL_COMPARE_GE] = GQL_COMPARE_LE
+		};
+
+		test->comparison = inverse[test->comparison];
+		test->right = left->compound->value;
+		left = test->left = right;
+		right = test->right_expr = NULL;
+		literal = &test->right;
+		ordered = test->comparison >= GQL_COMPARE_LT && test->comparison <= GQL_COMPARE_GE;
+	}
 	check_ordinary_aggregates(query, bindings, left, test->inline_condition);
 	check_ordinary_aggregates(query, bindings, right, test->inline_condition);
 	if (test->inline_condition && !fixed_scalar && extended_predicate_test(test))
@@ -10194,8 +10256,7 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 				 errmsg("GQL Boolean value conditions require fixed, non-selective read MATCH"),
 				 internalerrquery(query->source),
 				 internalerrposition(left->position)));
-	element_comparison = fixed_scalar &&
-		lower_fixed_element_comparison(query, bindings, test);
+	element_comparison = lower_fixed_element_comparison(query, bindings, test);
 	use_fixed_binding_presence(query, bindings, left, test->comparison);
 	if (open_comparison)
 	{
@@ -10259,8 +10320,8 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("ordered GQL comparisons in this pattern require PATH_LENGTH or a numeric, text, or Boolean property cast or scalar aggregate")));
-	if (fixed_scalar && comparison && OidIsValid(query->working_graph.auth_role) &&
-		!horizontal && !left->elementwise && (right == NULL || !right->elementwise))
+	if (comparison && OidIsValid(query->working_graph.auth_role) &&
+		!left->elementwise && (right == NULL || !right->elementwise))
 	{
 		const GqlScalarExpr literal_operand = {.kind = GQL_SCALAR_LITERAL, .value = test->right};
 		Oid			right_family = right != NULL ? scalar_type_family(right->type) :
@@ -10273,7 +10334,10 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 	{
 		if ((left->kind == GQL_EXPR_PATH_IDENTITY) != (right->kind == GQL_EXPR_PATH_IDENTITY))
 			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					(annotation_errcode(query,
+										request_reference_diagnostics(query) ?
+										ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION :
+										ERRCODE_DATATYPE_MISMATCH),
 					 errmsg("GQL path comparisons require two path variables"),
 					 internalerrquery(query->source),
 					 internalerrposition(right->position)));
@@ -10283,7 +10347,10 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 					 errmsg("GQL mapped list comparisons require two mapped lists or a JSON array parameter")));
 		if (left->type != right->type)
 			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					(annotation_errcode(query,
+										request_reference_diagnostics(query) ?
+										ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION :
+										ERRCODE_DATATYPE_MISMATCH),
 					 errmsg("GQL comparison expressions must have the same type"),
 					 internalerrquery(query->source),
 					 internalerrposition(right->position)));
@@ -10291,7 +10358,10 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 	}
 	if (left->kind == GQL_EXPR_PATH_IDENTITY)
 		ereport(ERROR,
-				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				(annotation_errcode(query,
+									request_reference_diagnostics(query) ?
+									ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION :
+									ERRCODE_DATATYPE_MISMATCH),
 				 errmsg("GQL path comparisons require two path variables"),
 				 internalerrquery(query->source),
 				 internalerrposition(left->position)));
@@ -11017,8 +11087,10 @@ predicate_has_other_variable(const GqlPredicate *predicate, const GqlBindings *b
 	if (predicate->kind == GQL_PREDICATE_TEST)
 	{
 		const GqlTest *test = &predicate->data.test;
+		bool		left_literal = test->left->kind == GQL_EXPR_COMPOUND &&
+			test->left->compound->kind == GQL_SCALAR_LITERAL && test->right_expr != NULL;
 
-		return find_entity(bindings, test->left->variable) != local ||
+		return (!left_literal && find_entity(bindings, test->left->variable) != local) ||
 			(test->right_expr != NULL && find_entity(bindings, test->right_expr->variable) != local);
 	}
 	return predicate_has_other_variable(predicate->data.operands.left, bindings, local) ||
@@ -11218,8 +11290,11 @@ term_predicate_needs_candidate(const GqlPredicate *predicate, const GqlQuery *qu
 
 			if (expr != NULL)
 			{
-				int			binding = find_entity(bindings, expr->variable);
+				int			binding;
 
+				if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_LITERAL)
+					continue;
+				binding = find_entity(bindings, expr->variable);
 				if (!term_local_binding(bindings, binding, term) &&
 					(term->iteration == NULL ||
 					 term_iteration_path(term, expr->variable, NULL) != term->iteration) &&
@@ -14848,7 +14923,27 @@ resolve_write_expr(GqlScalarExpr *expr, GqlQuery *query, GqlBindings *bindings, 
 {
 	check_stack_depth();
 	if (expr->kind == GQL_SCALAR_LITERAL)
+	{
+		if (expr->value.string_scalar != NULL)
+		{
+			GqlPropertyScalar decoded;
+			JsonbValue	scalar;
+
+			gql_decode_property_scalar(expr->value.string_scalar, &decoded);
+			if (decoded.kind == GQL_PROPERTY_STRING &&
+				memchr(decoded.value.string.bytes, '\0', decoded.value.string.length) == NULL)
+			{
+				scalar.type = jbvString;
+				scalar.val.string.val = (char *) decoded.value.string.bytes;
+				scalar.val.string.len = decoded.value.string.length;
+				expr->value.literal = JsonbValueToJsonb(&scalar);
+				expr->value.string_scalar = NULL;
+			}
+		}
+		else if (expr->value.bound_isnull && expr->value.bound_type == gql_type_oid("property_scalar"))
+			expr->value.bound_type = JSONBOID;
 		expr->argument = bind_scalar_literal(plan, &expr->value, parameters);
+	}
 	else if (expr->kind == GQL_SCALAR_REFERENCE)
 	{
 		GqlExpr    *source = expr->reference;
@@ -14921,6 +15016,8 @@ resolve_write_expr(GqlScalarExpr *expr, GqlQuery *query, GqlBindings *bindings, 
 			group |= resolve_write_expr(expr->right, query, bindings, plan, parameters, graphid, nmatched);
 		if (expr->otherwise != NULL)
 			group |= resolve_write_expr(expr->otherwise, query, bindings, plan, parameters, graphid, nmatched);
+		if (request_reference_diagnostics(query))
+			check_fixed_scalar_operands(query, bindings, expr, false);
 		return group;
 	}
 	return false;
@@ -15052,12 +15149,12 @@ typedef struct GqlMutationEdit
 static int
 bind_replacement_parameter(GqlQueryPlan *plan, GqlValue *parameter, Jsonb *parameters)
 {
-	Jsonb	   *object = resolve_value(parameter, parameters);
+	Jsonb	   *object = parameter->bound_parameter ? NULL : resolve_value(parameter, parameters);
 	JsonbIterator *iter;
 	JsonbParseState *state = NULL;
 	JsonbValue	key;
 
-	if (!JB_ROOT_IS_OBJECT(object))
+	if (object == NULL || !JB_ROOT_IS_OBJECT(object))
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("GQL property replacement parameter \"%s\" must be a JSON object",
@@ -17550,6 +17647,10 @@ finish_write_plan(const GqlQuery *query, GqlQueryPlan *plan)
 {
 	StringInfoData sql;
 
+	if (query->working_graph.typed_properties && (!plan->request_semantics || !XactReadOnly))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("this operation requires JSONB graph properties")));
 	if (query->grouping == GQL_GROUP_NONE)
 		return plan;
 	plan->result_args = plan->nargs;
@@ -21082,10 +21183,10 @@ emit_scalar_comparison(StringInfo sql, const GqlScalarExpr *expr,
 	if (OidIsValid(ref_type))
 	{
 		check_open_reference_comparison(left_family,
-										left_open || matched_json_choice(left) ||
+										left_open || json_scalar_choice(left) ||
 										(left->kind == GQL_SCALAR_CASE_OPERAND && source != NULL &&
 										 !source->case_operand_untyped && !OidIsValid(source->case_operand_family)),
-										right_family, right_open || matched_json_choice(right),
+										right_family, right_open || json_scalar_choice(right),
 										scalar_type_sqlstate(expr));
 		appendStringInfoString(sql, "gql._compare_references(");
 		emit_scalar_cast(sql, left, source, conditional, ref_type);
@@ -21232,7 +21333,7 @@ emit_open_conditional_result(StringInfo sql, const GqlScalarExpr *expr,
 		emit_scalar_cast(sql, expr, source, conditional, type);
 	else if (!OidIsValid(natural) && expr->kind == GQL_SCALAR_LITERAL)
 		appendStringInfoString(sql, "NULL::gql.property_scalar");
-	else if (expr->request_semantics && natural == JSONBOID && matched_json_choice(expr))
+	else if (expr->request_semantics && natural == JSONBOID && json_scalar_choice(expr))
 	{
 		appendStringInfoString(sql, "gql._pack_json_scalar(");
 		emit_scalar_cast(sql, expr, source, conditional, JSONBOID);
@@ -21271,7 +21372,7 @@ check_conditional_result_types(const GqlScalarExpr *expr)
 		const GqlScalarExpr *arm = branch ? (searched ? expr->right : expr->left) : expr;
 		Oid			result = scalar_builtin_family(arm);
 
-		open |= scalar_is_open_value(arm) || matched_json_choice(arm);
+		open |= scalar_is_open_value(arm) || json_scalar_choice(arm);
 		if ((OidIsValid(result) && OidIsValid(family) && family != result) ||
 			(open && (OidIsValid(element_reference_type(family)) ||
 					  OidIsValid(element_reference_type(result)))))
@@ -22629,6 +22730,16 @@ matched_json_choice(const GqlScalarExpr *value)
 			value->kind == GQL_SCALAR_CASE || value->kind == GQL_SCALAR_SIMPLE_CASE ||
 			value->kind == GQL_SCALAR_NULLIF) &&
 		scalar_natural_type(value) == JSONBOID;
+}
+
+static bool
+json_scalar_choice(const GqlScalarExpr *value)
+{
+	return matched_json_choice(value) ||
+		(value != NULL && value->kind == GQL_SCALAR_REFERENCE &&
+		 gql_is_vertical_aggregate(value->reference) &&
+		 (value->reference->aggregate == GQL_AGG_MIN || value->reference->aggregate == GQL_AGG_MAX) &&
+		 scalar_natural_type(value) == JSONBOID);
 }
 
 static bool
@@ -24088,7 +24199,9 @@ emit_write_property_object(StringInfo sql, List *updates, const GqlQueryPlan *pl
 		{
 			const GqlUpdate *update = lfirst(cell);
 
-			if (update->value == NULL || update->value->kind != GQL_SCALAR_LITERAL)
+			if (update->value == NULL || update->value->kind != GQL_SCALAR_LITERAL ||
+				update->value->value.bound_reference ||
+				value_is_framed_string(&update->value->value))
 				break;
 		}
 		if (cell == NULL)
@@ -24263,7 +24376,7 @@ plan_pattern_insert(GqlQuery *query, GqlQueryPlan *plan, const char *graph, Oid 
 {
 	const GqlPattern *pattern = &query->patterns[0];
 	GqlBinding	entities[GQL_MAX_BINDINGS] = {0};
-	GqlBindings bindings = {.entities = entities, .capacity = lengthof(entities)};
+	GqlBindings bindings = {.entities = entities, .capacity = lengthof(entities), .query = query};
 	GqlInsertElement elements[GQL_MAX_BINDINGS] = {0};
 	GqlInsertPathImage paths[GQL_QUERY_MAX_PATTERNS] = {0};
 	GqlInsertPlan *insert = plan->insert = palloc0(sizeof(GqlInsertPlan));

@@ -4336,6 +4336,18 @@ BEGIN
         'MATCH (n:%1$s) ORDER BY AVG(1) < n RETURN TRUE AS hit',
         'MATCH (n:%1$s) RETURN CASE AVG(1) WHEN n THEN TRUE ELSE FALSE END AS hit',
         'MATCH (n:%1$s) RETURN ((MAX(COALESCE(n.metric, NULL))).other) IS NULL AS hit',
+        'MATCH (n:%1$s) RETURN (MIN(n.metric).other) IS NULL AS hit GROUP BY ()',
+        'MATCH (n:%1$s) RETURN MIN(n.metric) = n AS hit GROUP BY n',
+        'MATCH (n:%1$s) RETURN CASE MIN(n.metric) WHEN n THEN TRUE ELSE FALSE END AS hit GROUP BY n',
+        'MATCH (n:%1$s) RETURN NULLIF(MIN(n.metric), n) IS NULL AS hit GROUP BY n',
+        'MATCH (n:%1$s) RETURN COALESCE(MIN(n.metric), n) AS hit GROUP BY n',
+        'MATCH (n:%1$s) RETURN COALESCE(n.metric, n) AS hit GROUP BY n',
+        'MATCH (n:%1$s)-[e]->() RETURN CASE WHEN TRUE THEN n ELSE e END AS hit GROUP BY n, e',
+        'MATCH (n:%1$s) RETURN CASE 1 WHEN 1 THEN n ELSE n.metric END AS hit GROUP BY n',
+        'MATCH (n:%1$s) RETURN MIN(COALESCE(n.metric, n)) AS hit GROUP BY n',
+        'MATCH (n:%1$s) RETURN CAST(COALESCE(n.metric, n) AS INTEGER) = 0 AS hit',
+        'MATCH (n:%1$s) RETURN MIN(CASE WHEN TRUE THEN ''a'' ELSE ''b'' END) + 1 = 0 AS hit',
+        'MATCH (n:%1$s) RETURN MIN(CASE WHEN TRUE THEN ''a'' ELSE ''b'' END) + 1 = 0 AS hit GROUP BY ()',
         'MATCH (n:%1$s) RETURN CASE WHEN FALSE THEN EXISTS {
             RETURN n = n.metric AS bad
          } ELSE TRUE END AS hit'
@@ -4357,6 +4369,15 @@ BEGIN
                 COALESCE(n, NULL) = MIN(n) AS same_node')
         AS q(same_value boolean, missing_value boolean, same_node boolean)),
         'valid scalar comparands and contextually typed null references still work';
+    ASSERT (SELECT a.exact = 42 AND b.exact = 42 FROM gql.request(
+        $gql$MATCH (n:Reading)
+         RETURN COALESCE(MIN(n.metric), 'a\u0000b') AS a_val,
+                COALESCE(MIN(n.metric), 1.5E0) AS b_val
+         GROUP BY ()$gql$)
+        AS q(a_val gql.property_scalar, b_val gql.property_scalar),
+        LATERAL gql.unpack_numeric_scalar(a_val) a,
+        LATERAL gql.unpack_numeric_scalar(b_val) b),
+        'grouped JSONB and typed extrema frame mixed conditional results';
     ASSERT (SELECT hit FROM gql.request(
         'OPTIONAL MATCH (n:Missing) RETURN COALESCE(NULL, n).metric IS NULL AS hit')
         AS q(hit boolean)), 'a reference-typed NULL still has a valid property source type';
@@ -9157,6 +9178,163 @@ BEGIN
     END LOOP;
 END $$;
 ROLLBACK;
+
+BEGIN;
+DO $$
+DECLARE
+    detail text;
+BEGIN
+    PERFORM gql.create_graph('gd01_req_g');
+    ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'gd01_req_g';
+    PERFORM gql.request('SESSION CLOSE');
+
+    PERFORM gql.request(
+        'INSERT (:Person {name: $n1, score: $s1})-[:Knows {weight: $w1}]->(:Person {name: $n2, score: $s2})',
+        ARRAY[
+            ROW('n1', gql.pack_property_scalar(convert_to('alice', 'UTF8')))::gql.parameter,
+            ROW('s1', gql.pack_property_scalar(10))::gql.parameter,
+            ROW('w1', gql.pack_property_scalar(2))::gql.parameter,
+            ROW('n2', gql.pack_property_scalar(convert_to('bob', 'UTF8')))::gql.parameter,
+            ROW('s2', gql.pack_property_scalar(20))::gql.parameter
+        ]
+    );
+    PERFORM gql.request(
+        'MATCH (b:Person) WHERE ''bob'' = b.name ' ||
+        'INSERT (b)-[:Knows {weight: $w2}]->(:Person {name: $n3, score: $s3}) FINISH',
+        ARRAY[
+            ROW('w2', gql.pack_property_scalar(3))::gql.parameter,
+            ROW('n3', gql.pack_property_scalar(convert_to('carol', 'UTF8')))::gql.parameter,
+            ROW('s3', gql.pack_property_scalar(30))::gql.parameter
+        ]
+    );
+
+    BEGIN
+        PERFORM * FROM gql.request('INSERT (:Person {name: ''tmp''})') AS t(v integer);
+        RAISE EXCEPTION 'expected omitted-result column list rejection';
+    EXCEPTION
+        WHEN feature_not_supported THEN
+            ASSERT SQLERRM LIKE '%a GQL request without RETURN does not return columns%';
+    END;
+
+    ASSERT (SELECT name = '"dave"'::jsonb AND score = 40
+        FROM gql.request(
+            'INSERT (p:Person {name: $n, score: $s}) RETURN p.name AS name, CAST(p.score AS INTEGER) AS score',
+            ARRAY[
+                ROW('n', gql.pack_property_scalar(convert_to('dave', 'UTF8')))::gql.parameter,
+                ROW('s', gql.pack_property_scalar(40))::gql.parameter
+            ]
+        ) AS t(name jsonb, score integer));
+
+    ASSERT (SELECT score = 45 AND note IS NULL
+        FROM gql.request(
+            'MATCH (p:Person) WHERE p.name = $n ' ||
+            'SET p.score = p.score + 5, p.note = $note, p:Tagged ' ||
+            'RETURN CAST(p.score AS INTEGER) AS score, p.note AS note',
+            ARRAY[
+                ROW('n', gql.pack_property_scalar(convert_to('dave', 'UTF8')))::gql.parameter,
+                ROW('note', gql.pack_null_parameter('text'::regtype))::gql.parameter
+            ]
+        ) AS t(score integer, note jsonb));
+
+    ASSERT (SELECT score = 50 AND role = 'lead'
+        FROM gql.request(
+            'MATCH (p:Person&Tagged) WHERE ''dave'' = p.name ' ||
+            'SET p = {name: ''dave'', score: 50, role: ''lead''} ' ||
+            'RETURN CAST(p.score AS INTEGER) AS score, CAST(p.role AS STRING) AS role'
+        ) AS t(score integer, role text));
+
+    ASSERT (SELECT role IS NULL AND NOT has_tagged
+        FROM gql.request(
+            'MATCH (p:Person) WHERE p.name = ''dave'' ' ||
+            'REMOVE p.role, p:Tagged ' ||
+            'RETURN p.role AS role, p IS LABELED Tagged AS has_tagged'
+        ) AS t(role jsonb, has_tagged boolean));
+
+    PERFORM gql.request('MATCH (p:Person) WHERE p.name = ''dave'' DELETE p');
+    ASSERT (SELECT cnt = 3
+        FROM gql.request('MATCH (p:Person) RETURN COUNT(p) AS cnt GROUP BY ()') AS t(cnt bigint));
+
+    ASSERT (SELECT hop_cnt = 2 AND w_sum = 5 AND compound_sum = 7
+        FROM gql.request(
+            'MATCH p = (a:Person WHERE $start_name = a.name AND a IS NOT NULL)' ||
+            '-[e:Knows WHERE e.weight IS NOT NULL AND 99 <> e.weight]->{1,3}' ||
+            '(b:Person WHERE ''carol'' = b.name AND b IS NOT NULL AND a <> b) ' ||
+            'WHERE 2 <= PATH_LENGTH(p) AND $min_total <= SUM(e.weight + 1) ' ||
+            'RETURN COUNT(e) AS hop_cnt, SUM(CAST(e.weight AS DECIMAL)) AS w_sum, SUM(e.weight + 1) AS compound_sum',
+            ARRAY[
+                ROW('start_name', gql.pack_property_scalar(convert_to('alice', 'UTF8')))::gql.parameter,
+                ROW('min_total', gql.pack_property_scalar(7))::gql.parameter
+            ]
+        ) AS t(hop_cnt bigint, w_sum numeric, compound_sum numeric));
+
+    BEGIN
+        PERFORM * FROM gql.request(
+            'MATCH p = (a:Person)-[e:Knows]->{1,2}(b:Person) ' ||
+            'WHERE SUM(e.weight + ''bad'') > 0 RETURN COUNT(e) AS c'
+        ) AS t(c bigint);
+        RAISE EXCEPTION 'expected 42000 for compound horizontal aggregate operand type error';
+    EXCEPTION
+        WHEN SQLSTATE '42000' THEN NULL;
+    END;
+
+    BEGIN
+        PERFORM * FROM gql.request(
+            'MATCH p = (a:Person)-[e:Knows]->{1,2}(b:Person) ' ||
+            'WHERE a = 1 RETURN COUNT(e) AS c'
+        ) AS t(c bigint);
+        RAISE EXCEPTION 'expected 42000 for element-to-scalar comparison in quantified pattern';
+    EXCEPTION
+        WHEN SQLSTATE '42000' THEN NULL;
+    END;
+
+    BEGIN
+        PERFORM gql.request('MATCH (p:Person) SET p.score = ''bad'' + 1');
+        RAISE EXCEPTION 'expected 42000 for invalid write expression operand types';
+    EXCEPTION
+        WHEN SQLSTATE '42000' THEN NULL;
+    END;
+
+    BEGIN
+        PERFORM gql.request(
+            'MATCH (p:Person) WHERE p.name = ''alice'' SET p = $props',
+            ARRAY[ROW('props', gql.pack_property_scalar(convert_to('not_an_object', 'UTF8')))::gql.parameter]
+        );
+        RAISE EXCEPTION 'expected 22023 for non-object replacement parameter';
+    EXCEPTION
+        WHEN invalid_parameter_value THEN NULL;
+    END;
+
+    BEGIN
+        PERFORM gql.request('INSERT (:Person {name: ''eve''}) NEXT RETURN 1 AS v');
+        RAISE EXCEPTION 'expected 0A000 for trailing NEXT after mutation';
+    EXCEPTION
+        WHEN feature_not_supported THEN NULL;
+    END;
+
+    BEGIN
+        SET LOCAL transaction_read_only = on;
+        PERFORM gql.request('INSERT (:Person {name: ''ro''})');
+        RAISE EXCEPTION 'expected 25G03 for mutation in read-only SQL transaction';
+    EXCEPTION
+        WHEN SQLSTATE '25G03' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: invalid transaction state - read-only GQL-transaction';
+    END;
+
+    ALTER ROLE CURRENT_USER RESET pg_gql.home_graph;
+    PERFORM gql.request('SESSION CLOSE');
+    BEGIN
+        PERFORM gql.request('INSERT (:Person {name: ''no_graph''})');
+        RAISE EXCEPTION 'expected 42000 when no working graph is set for standalone INSERT';
+    EXCEPTION
+        WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM = 'this GQL expression requires a working graph';
+    END;
+
+    PERFORM gql.request('SESSION CLOSE');
+END $$;
+ROLLBACK;
+
 DROP ROLE gql_typed_reader;
 DROP EXTENSION pg_gql;
 \echo Packed scalar input width checks passed

@@ -2932,7 +2932,7 @@ read_bound_parameters(ArrayType *array, bool session_request)
 }
 
 static ReturnSetInfo *
-require_omitted_result(FunctionCallInfo fcinfo, bool catalog)
+require_omitted_result(FunctionCallInfo fcinfo, const char *what)
 {
 	ReturnSetInfo *result = (ReturnSetInfo *) fcinfo->resultinfo;
 
@@ -2940,8 +2940,7 @@ require_omitted_result(FunctionCallInfo fcinfo, bool catalog)
 		!(result->allowedModes & SFRM_ValuePerCall) || result->expectedDesc != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 catalog ? errmsg("a GQL catalog request does not return columns") :
-				 errmsg("a GQL request with SESSION CLOSE does not return columns"),
+				 errmsg("%s does not return columns", what),
 				 errhint("Use SELECT gql.request(...) without a SQL column definition list.")));
 	return result;
 }
@@ -2970,7 +2969,7 @@ execute_catalog_request(FunctionCallInfo fcinfo, const char *source, Datum sourc
 
 	/* Validate the program before requiring the SQL omitted-result shape. */
 	session_close = gql_check_catalog_request_syntax(source);
-	result = require_omitted_result(fcinfo, true);
+	result = require_omitted_result(fcinfo, "a GQL catalog request");
 	if (session_close != NULL)
 		source_arg = PointerGetDatum(cstring_to_text_with_len(source, session_close - source));
 	if (SPI_connect() != SPI_OK_CONNECT)
@@ -3105,6 +3104,12 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 			return execute_catalog_request(fcinfo, source, PG_GETARG_DATUM(query_arg));
 	}
 	query = gql_parse_query(source, parameters, bound_parameters, session_request);
+	if (session_request && query->mutation != GQL_MUTATION_NONE)
+	{
+		writable = true;
+		max_bindings = GQL_INSERT_MAX_BINDINGS;
+		write_max_states = max_work;
+	}
 	if (writable && query->mutation == GQL_MUTATION_NONE)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -3131,9 +3136,12 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("GQL mutations require gql.execute"),
 				 errhint("gql.query remains read-only.")));
-	if (query->session_close != GQL_SESSION_KEEP)
+	if (query->session_close != GQL_SESSION_KEEP || query->omitted_result)
 	{
-		omitted_result = require_omitted_result(fcinfo, false);
+		omitted_result = require_omitted_result(fcinfo,
+												query->session_close != GQL_SESSION_KEEP ?
+												"a GQL request with SESSION CLOSE" :
+												"a GQL request without RETURN");
 		if (query->session_close == GQL_SESSION_CLOSE_ONLY)
 		{
 			finish_omitted_request(omitted_result, true);
@@ -3202,7 +3210,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 
 		/* Keep the planner's carrier through DISTINCT, ordering, and paging. */
 		if (!attr->attisdropped && attr->atttypmod == -1 && attr->atttypid != type &&
-			session_request && !query->is_select &&
+			session_request && !writable && !query->is_select &&
 			!query->quantified && !gql_has_path_selection(query) && plan->result_sql == NULL &&
 			attr->atttypid == gql_compatible_request_projection_type(expr))
 		{
@@ -3228,6 +3236,11 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 	}
 	if (session_request)
 	{
+		if (writable && XactReadOnly)
+			ereport(ERROR,
+					(errcode(GQL_STATUS_READ_ONLY_TRANSACTION),
+					 errmsg("cannot execute a data-modifying GQL statement in a read-only transaction"),
+					 gql_status_detail(GQL_STATUS_READ_ONLY_TRANSACTION)));
 		/* Do not evaluate the initial page until the result descriptor is accepted. */
 		request_session.dispatch_user = GetUserId();
 		execute_initial_page(initial_page, true);
@@ -3309,7 +3322,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 			ExecDropSingleTupleTableSlot(sort_input);
 		if (sort != NULL)
 			finish_result_sort(sort, result_desc, query->distinct ? support : NULL, &output.page);
-		PG_RETURN_NULL();
+		goto finish_request;
 	}
 
 	if (!query->quantified)
@@ -3414,11 +3427,12 @@ finish_read:
 	}
 	if (output.cast_context != NULL)
 		MemoryContextDelete(output.cast_context);
+finish_request:
 	if (omitted_result != NULL)
 	{
 		tuplestore_end(output.page.store);
 		FreeTupleDesc(result_desc);
-		finish_omitted_request(omitted_result, true);
+		finish_omitted_request(omitted_result, query->session_close != GQL_SESSION_KEEP);
 	}
 	else if (session_request)
 	{

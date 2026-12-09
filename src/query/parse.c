@@ -7943,8 +7943,11 @@ parse_set_replacement(GqlParser *parser, GqlUpdate *update, int *nitems, const L
 	next_token(parser);
 	if (parser->token == TOKEN_PARAMETER)
 	{
+		char	   *name = parser->text;
+
 		flag_feature(parser, "PGGQL_SET_PROPERTY_MAP_PARAMETER", parser->start);
 		update->replacement_parameter = value(parser);
+		update->replacement_parameter.parameter = name;
 		return;
 	}
 	if (parser->token != '{')
@@ -8183,7 +8186,7 @@ parse_query(const char *source, List **flags, Jsonb *json_parameters, HTAB *boun
 					"GQL truth tests require fixed, non-selective read MATCH WHERE");
 	if (query->mutation != GQL_MUTATION_NONE &&
 		(parser.token == TOKEN_END || parser.token == ';' || keyword(&parser, "FINISH") ||
-		 starts_session_command(&parser)))
+		 starts_session_command(&parser) || starts_unsupported_program_suffix(&parser, false)))
 	{
 		GqlExpr    *count = palloc0(sizeof(GqlExpr));
 
@@ -8192,9 +8195,11 @@ parse_query(const char *source, List **flags, Jsonb *json_parameters, HTAB *boun
 			flag_feature(&parser, "GQ27", parser.start);
 			next_token(&parser);
 			if (parser.token != TOKEN_END && parser.token != ';' &&
-				!starts_session_command(&parser))
+				!starts_session_command(&parser) &&
+				!starts_unsupported_program_suffix(&parser, false))
 				parse_error(&parser, ERRCODE_SYNTAX_ERROR, "expected end of GQL statement after FINISH");
 		}
+		query->omitted_result = parser.request_syntax;
 
 		/* The SQL record API exposes a count even when the GQL write produces no result rows. */
 		count->kind = GQL_EXPR_AGGREGATE;
@@ -8222,9 +8227,10 @@ end_program:
 	{
 		bool		unsupported = parser.token == TOKEN_IDENTIFIER;
 
-		if (request_syntax && query->mutation == GQL_MUTATION_NONE &&
-			query->session_close == GQL_SESSION_KEEP)
-			unsupported = !terminated && starts_unsupported_read_suffix(&parser);
+		if (request_syntax && query->session_close == GQL_SESSION_KEEP)
+			unsupported = query->mutation == GQL_MUTATION_NONE ?
+				(!terminated && starts_unsupported_read_suffix(&parser)) :
+				starts_unsupported_program_suffix(&parser, false);
 		if (query->session_close != GQL_SESSION_KEEP || (request_syntax && !unsupported))
 			parse_error(&parser, ERRCODE_SYNTAX_ERROR, "unexpected token after GQL statement");
 		parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
