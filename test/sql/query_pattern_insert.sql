@@ -14,7 +14,7 @@ SELECT gql.execute_ddl('CREATE GRAPH patterns {
 DO $$
 DECLARE
     pattern constant text :=
-        'MATCH (a:Item), (b) WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = $right
+        'MATCH (a:Item), (b) WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = $`right`
          INSERT p = (a)-[x IS LINK {weight: 1}]->(n IS Item {name: $name})<-[y:LINK]-(b),
              q = (n)-[:LINK {weight: 3}]->(n), (m:Item {name: ''spare''})
          RETURN NODE_IDS(p), EDGE_IDS(p), EDGE_IDS(q), PATH_LENGTH(p), a.name, n.name,
@@ -156,8 +156,8 @@ DO $$
 DECLARE
     before_id bigint := currval('patterns.id_seq');
     statement constant text :=
-        'MATCH (a:Item WHERE a.name = $left), (b:Item)
-         WHERE b.name = $right OR b.name = $other
+        'MATCH (a:Item WHERE a.name = $`left`), (b:Item)
+         WHERE b.name = $`right` OR b.name = $other
          INSERT p = (a)-[:LINK]->(n:Item {name: ''filtered''})-[:LINK]->(b)
          RETURN DISTINCT PATH_LENGTH(p), a.name, b.name, n.name';
 BEGIN
@@ -226,6 +226,9 @@ BEGIN
           INSERT (a)-[:LINK]->(b)-[:LINK]->(c) RETURN GRAPH_ID(a)', '21000'),
         ('MATCH (a)-[]->(b) ORDER BY COUNT(*)
           INSERT (a)-[:LINK]->(b) RETURN GRAPH_ID(a)', '0A000'),
+        ('INSERT (a)- /* split */ [:LINK]->(b) RETURN GRAPH_ID(a)', '42601'),
+        ('INSERT (a)<-[:LINK] -(b) RETURN GRAPH_ID(a)', '42601'),
+        ('INSERT (a)<-[:LINK]->() RETURN GRAPH_ID(a)', '0A000'),
         ('MATCH p = (a)-[]->(b) INSERT p = (a)-[:LINK]->(b) RETURN GRAPH_ID(a)', '42712'),
         ('MATCH (a)-[e]->(b) INSERT (a)-[e:LINK]->(b) RETURN GRAPH_ID(a)', '42712'),
         ('MATCH (a)-[]->(b) WHERE PATH_LENGTH(p) = 1
@@ -378,9 +381,9 @@ DECLARE
     g constant text := 'property_copies';
     pattern constant text :=
         'MATCH (a)-[w:WITNESS]->(b)
-         INSERT (a)-[e:COPIED {rank: w.rank}]->(n:Copy {
+         INSERT (a)-[e:COPIED {rank: w.rank}]->(n:`Copy` {
              name: a.name, doc: a.doc, absent: a.missing, nulled: a.nil,
-             extra: $extra, omitted: $null, active: TRUE
+             extra: $extra, omitted: $`null`, active: TRUE
          }), (:Empty {omitted: w.missing})
          RETURN n.name, e.rank';
     params constant jsonb := '{"extra":[false,null],"null":null}';
@@ -398,9 +401,9 @@ BEGIN
     before_id := currval('property_copies.id_seq');
 
     FOREACH statement IN ARRAY ARRAY[
-        'INSERT (n {value: CAST(n.name AS STRING)}) RETURN GRAPH_ID(n)',
-        'MATCH (a) INSERT (a)-[:COPIED {value: n.name}]->(n) RETURN GRAPH_ID(n)',
-        'MATCH p = (a)-[]->(b) INSERT (n {value: p.name}) RETURN GRAPH_ID(n)'
+        'INSERT (n {`value`: CAST(n.name AS STRING)}) RETURN GRAPH_ID(n)',
+        'MATCH (a) INSERT (a)-[:COPIED {`value`: n.name}]->(n) RETURN GRAPH_ID(n)',
+        'MATCH p = (a)-[]->(b) INSERT (n {`value`: p.name}) RETURN GRAPH_ID(n)'
     ]
     LOOP
         BEGIN
@@ -459,9 +462,9 @@ DO $$
 DECLARE
     g constant text := 'quantified_insert';
     pattern constant text :=
-        'MATCH TRAIL p = (a:Start)-[h:STEP WHERE h.active = TRUE]->{2}(b:Finish)
+        'MATCH TRAIL p = (a:`Start`)-[h:STEP WHERE h.active = TRUE]->{2}(b:`Finish`)
          WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 3
-         INSERT q = (a)-[e:COPY {name: CAST(b.name AS STRING)}]->(b)';
+         INSERT q = (a)-[e:`COPY` {name: CAST(b.name AS STRING)}]->(b)';
     before_id bigint;
     budget int;
 BEGIN
@@ -492,8 +495,8 @@ BEGIN
     END;
     BEGIN
         PERFORM * FROM gql.execute(g,
-            'MATCH TRAIL p = (a:Start)-[h:STEP WHERE h.active = TRUE]->{1,2}(b) WHERE GRAPH_ID(a) = 1
-             INSERT (a)-[e:COPY]->(b) RETURN GRAPH_ID(e)', '{}', 2, 2, 2, 5)
+            'MATCH TRAIL p = (a:`Start`)-[h:STEP WHERE h.active = TRUE]->{1,2}(b) WHERE GRAPH_ID(a) = 1
+             INSERT (a)-[e:`COPY`]->(b) RETURN GRAPH_ID(e)', '{}', 2, 2, 2, 5)
         AS t(id gql.graphid);
         RAISE EXCEPTION 'accepted more than two bindings within the state budget';
     EXCEPTION WHEN program_limit_exceeded THEN
@@ -546,18 +549,18 @@ BEGIN
             jsonb_build_object('a', 1, 'prior', ARRAY[prior.id::bigint]), 1, 1, 1, 2)
         AS t(matched gql.graphid[])), 'MATCH must see earlier writes in a dependent SQL expression';
     ASSERT ARRAY(SELECT es::text FROM gql.execute(g,
-        'MATCH ALL SHORTEST TRAIL p = (a:Start)-[h:STEP WHERE h.active = a.active]->{1,2}(b:Finish)
+        'MATCH ALL SHORTEST TRAIL p = (a:`Start`)-[h:STEP WHERE h.active = a.active]->{1,2}(b:`Finish`)
          INSERT (a)-[:CORRELATED]->(b) RETURN EDGE_IDS(p)', '{}', 2, 2, 2, 5)
         AS t(es gql.graphid[]) ORDER BY es) = ARRAY['{4,6}', '{5,6}'],
         'staged INSERT must preserve the seed properties and filter hops before shortest selection';
     ASSERT ARRAY(SELECT es::text FROM gql.execute(g,
-        'MATCH ALL SHORTEST TRAIL p = (a:Start)-[h:STEP WHERE h.active = TRUE AND b.name = ''finish'']->{1,2}(b:Finish)
+        'MATCH ALL SHORTEST TRAIL p = (a:`Start`)-[h:STEP WHERE h.active = TRUE AND b.name = ''finish'']->{1,2}(b:`Finish`)
          INSERT (a)-[:DEFERRED]->(b) RETURN EDGE_IDS(p)', '{}', 2, 2, 2, 6)
         AS t(es gql.graphid[]) ORDER BY es) = ARRAY['{4,6}', '{5,6}'],
         'staged INSERT uses the endpoint properties to reject a shortcut before selection';
     ASSERT (SELECT value = '[false]' FROM gql.execute(g,
-        'MATCH WALK (a:Start)-[h:STEP]->{1}(:Finish)
-         INSERT (n {value: h.active = a.active}) RETURN n.value', '{}', 1, 1, 1, 4)
+        'MATCH WALK (a:`Start`)-[h:STEP]->{1}(:`Finish`)
+         INSERT (n {`value`: h.active = a.active}) RETURN n.`value`', '{}', 1, 1, 1, 4)
         AS t(value jsonb)), 'staged INSERT can broadcast a MATCH singleton into a group expression';
     PERFORM gql.drop_graph(g);
 END;
@@ -566,13 +569,13 @@ DO $$
 DECLARE
     g constant text := 'segmented_insert';
     splits constant text :=
-        'MATCH WALK p = (:Start)-[:STEP]->{0,1}()-[:STEP]->{0,1}(z) WHERE GRAPH_ID(z) = 2';
+        'MATCH WALK p = (:`Start`)-[:STEP]->{0,1}()-[:STEP]->{0,1}(z) WHERE GRAPH_ID(z) = 2';
     grouped constant text :=
-        'MATCH WALK p = (:Start)-[head:STEP]->{0,1}()-[tail:STEP]->{0,1}(z) WHERE GRAPH_ID(z) = 2';
+        'MATCH WALK p = (:`Start`)-[head:STEP]->{0,1}()-[tail:STEP]->{0,1}(z) WHERE GRAPH_ID(z) = 2';
     before_id bigint;
 BEGIN
     PERFORM gql.create_graph(g);
-    PERFORM * FROM gql.execute(g, 'INSERT (a:Start), (:Pivot {name: ''middle''}), (), ()
+    PERFORM * FROM gql.execute(g, 'INSERT (a:`Start`), (:Pivot {name: ''middle''}), (), ()
         RETURN GRAPH_ID(a)', '{}', 1, 4) AS t(id gql.graphid);
     PERFORM gql.create_edge(g, '1', '2', 'STEP', '{"rank":7}');
     PERFORM gql.create_edge(g, '2', '3', 'STEP');
@@ -594,7 +597,7 @@ BEGIN
     END;
     BEGIN
         PERFORM FROM gql.execute(g, grouped ||
-            ' INSERT (n {value: ELEMENT_ID(p)}) RETURN ELEMENT_ID(n)') AS t(id text);
+            ' INSERT (n {`value`: ELEMENT_ID(p)}) RETURN ELEMENT_ID(n)') AS t(id text);
         RAISE EXCEPTION 'accepted a path as an element';
     EXCEPTION WHEN datatype_mismatch THEN NULL;
     END;
@@ -624,7 +627,7 @@ BEGIN
         '{}', 1, 2, 2, 10) AS t(variants bigint)) = ARRAY[2]::bigint[]),
         'unprojected path keys and typed group counts use ordered IDs';
     ASSERT ARRAY(SELECT format('%s:%s:%s', hops, nodes, edges) FROM gql.execute(g,
-        'MATCH WALK (:Start)-[:STEP]->{0,1}() (tail = ()-[:STEP]->{0,1}(z))
+        'MATCH WALK (:`Start`)-[:STEP]->{0,1}() (tail = ()-[:STEP]->{0,1}(z))
          WHERE GRAPH_ID(z) = 2 ORDER BY PATH_LENGTH(tail) DESC
          INSERT (z)-[e:SLICED]->(z) RETURN PATH_LENGTH(tail), NODE_IDS(tail), EDGE_IDS(tail), GRAPH_ID(e)',
         '{}', 2, 2, 2, 10) AS t(hops int, nodes gql.graphid[], edges gql.graphid[], id gql.graphid) ORDER BY id)
@@ -646,7 +649,7 @@ BEGIN
             AND (created[1]).node = middle AND (created[2]).edge = new_edge
             AND (created[3]).node = (items[5]).node
         FROM gql.execute(g,
-            'MATCH TRAIL p = (a:Start)-[first:STEP]->(m) (tail = ((u)-[used:STEP]->(v)){2})(z)
+            'MATCH TRAIL p = (a:`Start`)-[first:STEP]->(m) (tail = ((u)-[used:STEP]->(v)){2})(z)
              WHERE used = $steps
              ORDER BY ELEMENT_ID(first) LIMIT 1
              INSERT fresh = (m)-[e:REACHED {from_node: m.name || '':'' || LABEL(first),
@@ -934,12 +937,12 @@ BEGIN
     ASSERT (SELECT nodes = '[2]' AND edges = '[]' AND hops = '0'
         FROM gql.execute(g,
             'MATCH saved = (a) WHERE GRAPH_ID(a) = 2
-             INSERT (n:Copy {nodes: NODE_IDS(saved), edges: EDGE_IDS(saved), hops: PATH_LENGTH(saved)})
+             INSERT (n:`Copy` {nodes: NODE_IDS(saved), edges: EDGE_IDS(saved), hops: PATH_LENGTH(saved)})
              RETURN n.nodes, n.edges, n.hops') AS t(nodes jsonb, edges jsonb, hops jsonb)),
         'fixed INSERT accepts a MATCH path witness as the only use of a matched node';
     BEGIN
         PERFORM FROM gql.execute(g,
-            'INSERT fresh = (n:Copy {invalid: PATH_LENGTH(fresh)}) RETURN COUNT(*)') AS t(n bigint);
+            'INSERT fresh = (n:`Copy` {invalid: PATH_LENGTH(fresh)}) RETURN COUNT(*)') AS t(n bigint);
         RAISE EXCEPTION 'an INSERT-created path was used in its own property expression';
     EXCEPTION WHEN undefined_column THEN NULL;
     END;
@@ -982,7 +985,7 @@ BEGIN
             AND ns = (path).nodes AND es = (path).edges AND evidence = ARRAY[true]
             AND present = 1 AND (created[1]).properties = '{"returning":true,"copy":[true]}')
         FROM gql.execute('insert_images',
-            'MATCH p = ()<-[old:OLD]-{1}() INSERT fresh = ({copy: old.evidence})
+            'MATCH p = ()<-[old:OLD]-{1}() INSERT fresh = ({`copy`: old.evidence})
              RETURN p, GROUP_ELEMENTS(old), NODES(fresh), NODES(p), EDGES(p),
                     CAST(old.evidence AS BOOLEAN), COUNT(CAST(old.evidence AS BOOLEAN))',
             '{}', 2, 2, 2) AS t(path gql.path_value, members gql.edge_value[], created gql.node_value[],
@@ -1009,12 +1012,12 @@ ROLLBACK;
 DO $$
 DECLARE
     g constant text := 'insert_standalone';
-    stmt constant text := 'MATCH (a:Left), (b:Middle), (c:Right), (:Gate)
+    stmt constant text := 'MATCH (a:`Left`), (b:Middle), (c:`Right`), (:Gate)
                            INSERT (a)-[:LINK]->(b)-[:LINK]->(c)
                            RETURN GRAPH_ID(a), GRAPH_ID(b), GRAPH_ID(c)';
 BEGIN
     PERFORM gql.create_graph(g);
-    PERFORM FROM gql.execute(g, 'INSERT (:Left), (:Middle), (:Right)', '{}', 1, 3) AS t(n bigint);
+    PERFORM FROM gql.execute(g, 'INSERT (:`Left`), (:Middle), (:`Right`)', '{}', 1, 3) AS t(n bigint);
     ASSERT NOT EXISTS (SELECT FROM gql.execute(g, stmt, '{}', 1, 2)
         AS t(a gql.graphid, b gql.graphid, c gql.graphid)), 'an anonymous MATCH can gate writes';
     PERFORM FROM gql.execute(g, 'INSERT (:Gate)') AS t(n bigint);

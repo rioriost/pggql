@@ -182,8 +182,9 @@ final class BenchTransactions {
 
     private void verify(Client c, Lane[] lanes, int count) throws Exception {
         c.begin(false);
-        expect(c.query(false, "MATCH (n) RETURN COUNT(*)", Map.of(), Col.COUNT), count * 3);
-        expect(c.query(false, "MATCH ()-[]->() RETURN COUNT(*)", Map.of(), Col.COUNT), count * 2);
+        String grouping = d == Dialect.GQL ? " GROUP BY ()" : "";
+        expect(c.query(false, "MATCH (n) RETURN COUNT(*) AS n" + grouping, Map.of(), Col.COUNT), count * 3);
+        expect(c.query(false, "MATCH ()-[]->() RETURN COUNT(*) AS n" + grouping, Map.of(), Col.COUNT), count * 2);
         for (int i = 0; i < count; i++) {
             expect(read(c, lanes[i]), i);
             checkState(c, lanes[i], i);

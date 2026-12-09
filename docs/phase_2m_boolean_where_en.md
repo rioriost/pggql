@@ -4,7 +4,8 @@
 [labeled predicates](phase_2h_node_labels_en.md) with `NOT`, `AND`, `OR`,
 and parentheses. The tests bind tighter than `NOT`, then `AND`, then `OR`.
 This applies to `gql.query` and the existing `MATCH` forms of `gql.execute`.
-It does not add Boolean expressions to `RETURN` or mutation values.
+See [scalar expressions](phase_2a_query_en.md#scalar-expressions-on-matched-rows)
+for the separate support in `RETURN` and mutation values.
 
 ```sql
 SELECT * FROM gql.query(
@@ -24,9 +25,11 @@ matches neither. Comparisons can use two supported expressions of the same
 SQL type, such as `a.region = b.region`, without implicit type conversion.
 `PATH_LENGTH` supports ordered integer comparisons as well as equality.
 Parameters from every branch are resolved before execution.
-Do not depend on SQL evaluation order or short-circuiting to guard a strict
-property cast; the existing cast restrictions outside group expressions
-still apply.
+In fixed, non-selective reads, both clause and inline predicates support
+[scalar conditions and casts](phase_2a_query_en.md#compound-comparisons-in-fixed-match-where)
+on nodes and edges. Staged inline conditions run on visible structural
+matches, before clause `WHERE` and optional fallback. Do not depend on SQL
+evaluation order within a Boolean condition to guard a strict property cast.
 
 Clause and inline predicates share a budget of 32 leaf tests per query. An
 entire labeled predicate counts as one test. Each predicate permits up to 32 nested `NOT`
@@ -70,7 +73,11 @@ bindings must stay within the default singleton or explicit batch bound.
 ## Phase 2u: Inline node predicates
 
 Read-only matches and fixed matches that drive writes accept
-`(n:Label WHERE n.property = $value)`.
+`(n:Label WHERE n.property = $"value")`. In fixed non-selective reads an
+anonymous element can also use a scalar condition directly, such as
+`(WHERE $enabled)` or `[WHERE -2 < +1]`. ISO GQL §16.7 requires a binding
+declaration for inline `WHERE`; the Flagger reports
+`PGGQL_ANONYMOUS_INLINE_WHERE` at an anonymous element's `WHERE`.
 Node labels and the inline condition must all match; if a node
 variable is reused in a fixed match, each occurrence's condition must match.
 The same null, comparison and cast rules apply (strict casts in predicates
@@ -85,7 +92,7 @@ shortest selection.
 ## Phase 2w: Inline edge predicates
 
 An edge in a read match or fixed match that drives a write accepts
-`[e:Label WHERE e.property = $value]`.
+`[e:Label WHERE e.property = $"value"]`.
 Both the label and predicate must match. If a fixed pattern reuses an edge,
 every occurrence's predicate applies, regardless of traversal direction.
 Strict casts in edge predicates are not supported.
@@ -95,7 +102,7 @@ SELECT * FROM gql.query(
     'people',
     'MATCH ALL SHORTEST TRAIL p =
      (a)-[e:KNOWS WHERE e.active = TRUE]->{1,4}(b)
-     WHERE GRAPH_ID(a) = $start AND GRAPH_ID(b) = $finish
+     WHERE GRAPH_ID(a) = $"start" AND GRAPH_ID(b) = $"finish"
      RETURN PATH_LENGTH(p), EDGE_IDS(p)',
     '{"start":1,"finish":9}'
 ) AS q(hops integer, edges gql.graphid[]);
@@ -115,6 +122,13 @@ In fixed patterns and on singleton elements outside quantified terms and
 repeated bodies, an inline predicate may reference other bindings in the
 same match or supported named path metadata. The enclosing node or edge
 may be anonymous, as in `(a)-[:LINK WHERE a.region = b.region]->(b)`.
+The Flagger reports `G041` once at the `WHERE` when that predicate uses
+another binding, directly or inside a fixed, non-selective ambient `EXISTS`.
+A reference resolved to a declaration inside `EXISTS` is local, even when
+that declaration joins to an outer binding of the same name. Inner result
+aliases used as sort keys are local too. A later inner `MATCH` does not hide
+an outer reference in an earlier sort key or predicate. Focused `SELECT`
+and quantified or selective nested patterns are not inspected for captures.
 
 Under ISO GQL §16.6, a selective path (`ANY` or a shortest selector,
 including via `KEEP`) cannot use a variable declared only in another path or

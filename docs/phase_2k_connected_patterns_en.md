@@ -1,12 +1,20 @@
 # Phase 2k: Combining Fixed MATCH Patterns
 
-`gql.query` accepts up to four comma-separated fixed patterns in one `MATCH`,
-with up to eight edge terms in total. Shared node or edge variables join
+Direct `gql.query` accepts up to 128 non-selective fixed patterns and 128
+written edge terms on the working graph, with 64 terms per path. The totals
+apply across a `MATCH`/`OPTIONAL MATCH` chain. `gql.request` can exceed both
+totals for comma-separated or consecutive fixed patterns.
+The [wide fixed-match planner](phase_2j_fixed_paths_en.md) accounts for both
+edge terms split across patterns and node-only patterns in request matches.
+In public requests, each scope packs its own bindings; inherited slots do not
+consume the local slots of an `EXISTS` query. Direct SQL retains the 552-slot
+total including inherited slots.
+Quantified or selective reads, `SELECT FROM` match sources, and writes
+retain the four-pattern and eight-edge-total limits. Shared node or edge variables join
 patterns by identity, regardless of textual order. Patterns without shared
 variables form a Cartesian product, which predicates can filter. A common
 label does not imply the same identity.
-[Phase 2l](phase_2l_either_direction_en.md) also supports either-direction
-terms within the same eight-edge total.
+[Phase 2l](phase_2l_either_direction_en.md) also supports either-direction edge terms.
 
 ```sql
 SELECT gql.create_graph('connected_example');
@@ -23,7 +31,7 @@ SELECT * FROM gql.query(
     'MATCH DIFFERENT EDGES membership = (person)-[:MEMBER]->(team),
            leadership = (manager)-[:LEADS]->(team),
            (team)-[:BASED_IN]->(office)
-     WHERE GRAPH_ID(person) = $start
+     WHERE GRAPH_ID(person) = $"start"
      RETURN NODE_IDS(membership), NODE_IDS(leadership), office.name',
     '{"start":1}'
 ) AS q(member_path gql.graphid[], lead_path gql.graphid[], office jsonb);
@@ -56,8 +64,8 @@ Every combination of matching bindings produces a row unless
 `RETURN DISTINCT` merges equal projections. The planner uses parameterized SQL
 joins on the authoritative tables, so every node and edge in the match,
 including anonymous ones, is subject to the caller's RLS and statement
-snapshot. Strict property casts are supported in `RETURN`; casts in `WHERE`
-remain restricted to a single node pattern.
+snapshot. Strict property casts are supported in `RETURN` and, for
+non-selective fixed reads, in [compound WHERE comparisons and null tests](phase_2a_query_en.md#compound-comparisons-in-fixed-match-where).
 
 `max_rows` checks output after DISTINCT, not intermediate join work;
 `max_states` only applies to quantified traversal. Explicit `ALL` is equivalent

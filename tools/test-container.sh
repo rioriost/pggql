@@ -3,6 +3,21 @@
 
 set -eu
 
+if [ "${1:-}" = --mounted-worktree ]; then
+    jobs=$2
+    shift 2
+    worktree=$(mktemp -d /tmp/pggql-worktree.XXXXXXXX)
+    cd "$worktree"
+    cp -R /pggql-input/src /pggql-input/sql /pggql-input/test /pggql-input/LICENSES .
+    cp /pggql-input/meta/Makefile.pgxs /pggql-input/meta/pg_gql.control \
+        /pggql-input/meta/LICENSE /pggql-input/meta/NOTICE .
+    make -s -f Makefile.pgxs clean
+    make -s -j "$jobs" -f Makefile.pgxs
+    make -s -f Makefile.pgxs install
+    chown -R postgres:postgres .
+    exec runuser -u postgres -- sh /pggql-input/meta/test-container.sh "$@"
+fi
+
 test_root=$(mktemp -d /tmp/pggql-test.XXXXXX)
 
 cleanup()

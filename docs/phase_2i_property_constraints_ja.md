@@ -27,10 +27,11 @@ SELECT * FROM gql.execute('rules',
 `CASE` で対象ラベルだけを検査し、他のラベルの行ではプロパティを取り出さない。
 複数のラベルを持つノードは、ラベル自体の更新時も含め、適用される制約すべてを満たす必要がある。
 
-対応する基本型は `boolean`、`integer`、`bigint`、`numeric`、`text`。
+対応する基本型は `boolean`、`integer`、`bigint`、`numeric`、`double precision`、`text`。
 キー欠落（`->` が返す SQL NULL）と JSON の `null` は、任意項目のみで許可する。
-JSON 文字列 `"null"` は文字列として扱う。型不一致、小数を含む整数、範囲外の整数に対し、
-述語は `false` を返す。CHECK 違反は `23514` で文全体を取り消す。
+JSON 文字列 `"null"` は文字列として扱う。型不一致、小数を含む整数、範囲外の数値に対し、
+述語は `false` を返す。`double precision` は [`FLOAT` の変換規則](phase_2g_property_types_ja.md#型と比較)に
+従い、ゼロへのアンダーフローも拒否する。CHECK 違反は `23514` で文全体を取り消す。
 型または必須フラグが NULL なら `22004`、未対応の型なら `0A000` とする。
 `regtype` は基本型の識別子であり、精度・桁数は指定できない。保存値を暗黙変換しない。
 

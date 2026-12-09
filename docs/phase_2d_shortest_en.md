@@ -59,7 +59,7 @@ SELECT *
 FROM gql.query(
     'query_example',
     'MATCH ALL SHORTEST TRAIL p = (a)-[:KNOWS]->{0,6}(b)
-     WHERE GRAPH_ID(a) = $start AND GRAPH_ID(b) = $end
+     WHERE GRAPH_ID(a) = $"start" AND GRAPH_ID(b) = $"end"
      RETURN PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p)',
     '{"start":1,"end":2}', 1000, 10000
 ) AS q(hops integer, node_ids gql.graphid[], edge_ids gql.graphid[]);
@@ -403,7 +403,7 @@ For example:
 
 ```gql
 MATCH SHORTEST 3 WALK p = (a:Person)-[:KNOWS]->{3,}(b:Person)
-WHERE GRAPH_ID(a) = $start
+WHERE GRAPH_ID(a) = $"start"
 RETURN EDGE_IDS(p)
 ```
 
@@ -461,7 +461,7 @@ the quota.
 
 ## Bounded cycle traversal order
 
-A read of the form `MATCH TRAIL (a)-[:LINK]->{1,2}(c)-[:CLOSE]->(a)
+A read of the form `MATCH TRAIL (a)-[:LINK]->{1,2}(c)-[:"CLOSE"]->(a)
 WHERE GRAPH_ID(a) = $a` can start at the closing edge instead of the
 quantified term. Both terms must be anonymous, have different single edge
 labels, and point in the same direction. The anchor must be a non-null

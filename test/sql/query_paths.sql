@@ -39,6 +39,22 @@ DECLARE
     g text := 'path "graph';
     mode text;
 BEGIN
+    ASSERT (SELECT count(*) = 1 AND count(path) = 0 AND count(nodes) = 0 AND count(members) = 0
+        FROM gql.query(g,
+            'OPTIONAL MATCH p = (a)-[es:Missing]->{1,2}(b) RETURN p, NODES(p), GROUP_ELEMENTS(es)')
+        AS t(path gql.path_value, nodes gql.node_value[], members gql.edge_value[])),
+        'unbound paths and groups are NULL, not empty arrays';
+    ASSERT (SELECT count(*) = 1 AND min(cardinality(members)) = 0
+        FROM gql.query(g,
+            'OPTIONAL MATCH (a)-[es:Missing]->{0}(b) WHERE GRAPH_ID(a) = 1 RETURN GROUP_ELEMENTS(es)')
+        AS t(members gql.edge_value[])),
+        'a matched zero-hop group is not an unbound optional result';
+    BEGIN
+        PERFORM FROM gql.query(g, 'OPTIONAL MATCH (a)-[]->{2}(b) RETURN GRAPH_ID(b)', '{}', 100, 1)
+            AS t(id gql.graphid);
+        RAISE EXCEPTION 'OPTIONAL MATCH converted state exhaustion to a missing match';
+    EXCEPTION WHEN program_limit_exceeded THEN NULL;
+    END;
     FOREACH mode IN ARRAY ARRAY['WALK','TRAIL','SIMPLE','ACYCLIC'] LOOP
         ASSERT (SELECT count(*) FROM gql.query(g,
             'MATCH ' || mode || ' (a)-[:MISSING]->{0}(b) RETURN GRAPH_ID(a), GRAPH_ID(b)')
@@ -217,7 +233,7 @@ BEGIN
             'MATCH SIMPLE p = (a)-[:LOOP]-{0,3}(b) WHERE GRAPH_ID(a) = 2 RETURN PATH_LENGTH(p)',
             '{}', 2, 2) AS t(hops int) ORDER BY hops) = ARRAY[0,1];
         ASSERT (SELECT count(*) = 2 AND bool_and(id = '2') FROM gql.query(g,
-            'MATCH WALK (a WHERE a.name = $start)-[:LINK]->{0,1}(b WHERE b.name = $finish)
+            'MATCH WALK (a WHERE a.name = $`start`)-[:LINK]->{0,1}(b WHERE b.name = $`finish`)
              RETURN GRAPH_ID(b)', '{"start":"A","finish":"B"}', 2, 3) AS t(id gql.graphid)),
             'the start predicate prunes seeds and the end predicate reads the current node';
         ASSERT (SELECT count(*) = 2 AND bool_and(id = '1') FROM gql.query(g,
@@ -318,7 +334,7 @@ BEGIN
     )
     SELECT count(*) INTO rows FROM made CROSS JOIN LATERAL
         gql.query('path "graph',
-            'MATCH WALK (a)-[:SNAP]->{1}(b) WHERE GRAPH_ID(a) = $start RETURN GRAPH_ID(b)',
+            'MATCH WALK (a)-[:SNAP]->{1}(b) WHERE GRAPH_ID(a) = $`start` RETURN GRAPH_ID(b)',
             jsonb_build_object('start',1,'dependency',made.id::bigint)) AS t(id gql.graphid);
     ASSERT rows = 0, 'quantified paths must retain the outer statement snapshot';
     ASSERT (SELECT id::bigint FROM gql.query('path "graph',
@@ -471,7 +487,7 @@ DO $$ BEGIN PERFORM gql.drop_graph('expand_selective'); END $$;
 DO $$
 DECLARE
     g constant text := 'unbounded_paths';
-    path constant text := ' (a)-[e:NEXT]->+(b) WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 67';
+    path constant text := ' (a)-[e:`NEXT`]->+(b) WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 67';
     ids gql.graphid[];
 BEGIN
     PERFORM gql.create_graph(g);
@@ -482,7 +498,7 @@ BEGIN
         PERFORM gql.create_edge(g, ids[i], ids[i+1], 'NEXT');
     END LOOP;
     ASSERT (SELECT len = 66 AND cardinality(edges) = 66 FROM gql.query(g,
-        'MATCH p = (a)-[e:NEXT]->+(b) KEEP ALL SHORTEST ACYCLIC
+        'MATCH p = (a)-[e:`NEXT`]->+(b) KEEP ALL SHORTEST ACYCLIC
          WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 67 RETURN PATH_LENGTH(p), e',
         '{}', 1, 68) AS t(len int, edges gql.graphid[])),
         'a terminating mode in KEEP permits an unbounded shortest read beyond the bounded traversal cap';
@@ -494,18 +510,18 @@ BEGIN
         ASSERT strpos(SQLERRM, 'max_states (66)') > 0;
     END;
     ASSERT (SELECT len = 66 AND cardinality(nodes) = 65 FROM gql.query(g,
-        'MATCH p = ACYCLIC (a)-[:NEXT]->() ((x)-[:NEXT]->()){1,}(b)
+        'MATCH p = ACYCLIC (a)-[:`NEXT`]->() ((x)-[:`NEXT`]->()){1,}(b)
          WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 67 RETURN PATH_LENGTH(p), x',
         '{}', 1, 512) AS t(len int, nodes gql.graphid[])),
         'unbounded iteration must retain groups across a fixed segment';
     ASSERT (SELECT len = 66 AND cardinality(nodes) = 65 FROM gql.query(g,
-        'MATCH WALK (leg = ACYCLIC (a)-[:NEXT]->() ((x)-[:NEXT]->()){1,}(b))
+        'MATCH WALK (leg = ACYCLIC (a)-[:`NEXT`]->() ((x)-[:`NEXT`]->()){1,}(b))
          WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 67 RETURN PATH_LENGTH(leg), x',
         '{}', 1, 512) AS t(len int, nodes gql.graphid[])),
         'a local range can terminate a repeated path without imposing a 64-hop cap';
     ASSERT (SELECT len = 66 AND cardinality(legs) = 1 AND cardinality((legs[1]).edges) = 66
                   AND ((legs[1]).nodes[67]).id = '67'
-        FROM gql.query(g, 'MATCH WALK p = (a) (leg = ACYCLIC ()-[:NEXT]->+()){1} (b)
+        FROM gql.query(g, 'MATCH WALK p = (a) (leg = ACYCLIC ()-[:`NEXT`]->+()){1} (b)
          WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 67 RETURN PATH_LENGTH(p), GROUP_PATHS(leg)',
          '{}', 1, 512) AS t(len int, legs gql.path_value[])),
         'a locally restricted unbounded term can consume more than 64 hops inside one iteration';

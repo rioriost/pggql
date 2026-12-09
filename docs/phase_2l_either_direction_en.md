@@ -1,9 +1,17 @@
 # Phase 2l: Either-Direction Fixed MATCH
 
-In a fixed read `MATCH`, `(a)-[e]-(b)` matches a stored directed edge in either
-orientation. It can be mixed with `-[e]->` and `<-[e]-`, and works in connected
-comma-separated patterns under the existing limits of four patterns and
-eight edge terms total. Edge names and labels remain optional.
+ISO/IEC 39075:2024 §16.7 and §22.3 distinguish `<-[e]->` (left or right
+directed) from `-[e]-` (any direction, including undirected). They match the
+same edges on directed-only graphs. In fixed non-selective reads of
+[typed open graphs](phase_2g_property_types_en.md#typed-open-graphs), the
+any-direction pattern also matches stored undirected edges; the other form
+does not. `MATCH`
+also accepts `-[e]->`, `<-[e]-` and the abbreviated `->`, `<-`, `<->` and `-`
+forms with no binding or label on the edge. Fixed and quantified patterns may
+mix these forms on legacy graphs. Tilde alternatives remain unsupported.
+The [Lean comparison](../formal/README.md) checks direction semantics against
+the model, and the [SQL regression](../test/sql/query_graph_ddl.sql) checks
+fixed reads of a mixed graph.
 
 ```sql
 SELECT gql.create_graph('either_example');
@@ -14,7 +22,7 @@ SELECT gql.create_edge('either_example', '1', '2', 'KNOWS');
 SELECT * FROM gql.query(
     'either_example',
     'MATCH p = (a)-[:KNOWS]-(b)
-     WHERE GRAPH_ID(a) = $start
+     WHERE GRAPH_ID(a) = $"start"
      RETURN b.name, NODE_IDS(p), EDGE_IDS(p)',
     '{"start":2}'
 ) AS q(neighbor jsonb, nodes gql.graphid[], edges gql.graphid[]);
@@ -33,7 +41,9 @@ PostgreSQL planner can consider the existing directional indexes. Both
 orientations use the caller's RLS and statement snapshot for the edge and its
 endpoints. `max_rows` limits output after DISTINCT, not join work.
 
-There is no undirected storage or change to the storage format. Phase 2s
-also adds either-direction terms to [bounded quantified paths](phase_2b_paths_en.md).
+The directed-only SQL `gql.walk` helper excludes undirected edges even when
+using compacted adjacency. Phase 2s also adds either-direction terms to
+[bounded quantified paths](phase_2b_paths_en.md) on legacy graphs.
 [SET/REMOVE/DELETE](phase_2e_mutations_en.md) also accept either-direction
-matches. New edges in INSERT still require a direction.
+matches on legacy graphs. Typed open graphs still require SQL loading and
+do not support GQL `INSERT` or quantified/selected path reads.

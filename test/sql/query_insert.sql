@@ -24,7 +24,7 @@ BEGIN
         AND document = '{"list":[1,null]}'::jsonb AND missing IS NULL
         AND hops = 0 AND nodes::bigint[] = ARRAY[1]::bigint[] AND edges = '{}'::gql.graphid[]
         FROM gql.execute(g,
-            'INSERT p = (a {name: $name, document: $doc, gone: NULL, gone_too: $nothing})
+            'INSERT p = (a {name: $name, document: $doc, gone: NULL, gone_too: $`nothing`})
              RETURN GRAPH_ID(a), a.name, a.document, a.gone, PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p)',
             jsonb_build_object('name',payload,'doc','{"list":[1,null]}'::jsonb,'nothing',NULL),1,1)
         AS t(id gql.graphid,name jsonb,document jsonb,missing jsonb,hops integer,
@@ -72,7 +72,7 @@ BEGIN
         ('INSERT (n), (m), (o), (p), (q) RETURN GRAPH_ID(n)','54000'),
         ('INSERT (n)-[e:LINK]-(m) RETURN GRAPH_ID(e)','0A000'),
         ('INSERT (n {x: 1, x: 2}) RETURN GRAPH_ID(n)','42701'),
-        ('INSERT (n {x: $missing}) RETURN GRAPH_ID(n)','22023'),
+        ('INSERT (n {x: $missing}) RETURN GRAPH_ID(n)','42000'),
         ('INSERT (n) RETURN GRAPH_ID(absent)','42703'),
         ('MATCH (a), (b) WHERE GRAPH_ID(a) = 1 INSERT (a)-[e:LINK]->(b) RETURN GRAPH_ID(e)','21000'),
         ('MATCH (a), (b) WHERE (GRAPH_ID(a) = 1 OR a.name IS NULL) AND GRAPH_ID(b) = 2
@@ -148,7 +148,7 @@ DO $$
 DECLARE g text := 'insert "graph';
 BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.execute(g,
-        'INSERT p = (n {skip: TRUE}) RETURN p','{}',1,1) AS t(path gql.path_value));
+        'INSERT p = (n {`skip`: TRUE}) RETURN p','{}',1,1) AS t(path gql.path_value));
     ASSERT (SELECT (node).graph = g AND (node).labels = ARRAY['Item']
         AND (node).properties = '{"rewritten":true}'
         AND cardinality((path).nodes) = 1 AND cardinality((path).edges) = 0
@@ -197,10 +197,10 @@ BEGIN
         'an empty result page still performs the single-row INSERT';
     ASSERT (SELECT inserted = 1 AND ((path).nodes[1]).properties = '{"rewritten":true}' FROM gql.execute(g,
         'INSERT p = (n {rewritten: FALSE})
-         RETURN p AS path, COUNT(DISTINCT ELEMENTS(p)) GROUP BY path',
+         RETURN p AS route, COUNT(DISTINCT ELEMENTS(p)) GROUP BY route',
         '{}',1,1) AS t(path gql.path_value,inserted bigint)), 'group the actual fast INSERT image';
     ASSERT (SELECT inserted = 0 FROM gql.execute(g,
-        'INSERT (n {skip: TRUE}) RETURN COUNT(*) GROUP BY ()', '{}',1,1) AS t(inserted bigint)),
+        'INSERT (n {`skip`: TRUE}) RETURN COUNT(*) GROUP BY ()', '{}',1,1) AS t(inserted bigint)),
         'a suppressed fast INSERT contributes no input row';
     ASSERT (SELECT inserted = 0 FROM gql.execute(g,
         'MATCH (a) WHERE GRAPH_ID(a) = 9999

@@ -143,7 +143,7 @@ SELECT seq, workload, expected_rows, expected_hops,
 \else
         format($q$SELECT hops FROM gql.query('shortest_bench', %L, %L, 3, 1000000) AS t(hops int)$q$,
                format('MATCH %s SHORTEST TRAIL p = (a)%s{%s,6}(b)
-                       WHERE GRAPH_ID(a) = $start AND GRAPH_ID(b) = $finish RETURN PATH_LENGTH(p)',
+                       WHERE GRAPH_ID(a) = $`start` AND GRAPH_ID(b) = $`finish` RETURN PATH_LENGTH(p)',
                       selector, :'edge_pattern', CASE WHEN workload = 'wide_miss' THEN :miss_min ELSE 1 END),
                jsonb_build_object('start', :logical_start, 'finish', :logical_finish))
 \endif

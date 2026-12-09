@@ -60,7 +60,7 @@ SELECT *
 FROM gql.query(
     'query_example',
     'MATCH TRAIL p = (a)-[:KNOWS]->{0,3}(b)
-     WHERE GRAPH_ID(a) = $start AND PATH_LENGTH(p) <> 0
+     WHERE GRAPH_ID(a) = $"start" AND PATH_LENGTH(p) <> 0
      RETURN PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p)',
     '{"start":1}'
 ) AS q(hops integer, node_ids gql.graphid[], edge_ids gql.graphid[]);
@@ -133,7 +133,7 @@ GQL の配列リテラル構文は追加しない。
 値全体の JSON null／NULL は SQL NULL とし、`=` も `<>` もその行を選択しない。
 スカラー／要素の型不一致は `42804`、小数／非正の ID は `22023`、
 整数桁あふれは `22003`、65要素超過は `54000` とする。
-参照したパラメーターの欠落は従来どおり `22023` とする。
+参照したパラメーターが欠落していれば、実行前に `42000` を返す。
 
 配列のスコープは引数のグラフであり、グラフのタグ、プロパティ、
 保存エッジの向き、生存中／永続的なパスハンドルは含まない。

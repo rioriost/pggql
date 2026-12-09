@@ -24,6 +24,7 @@
 
 #include "labels.h"
 #include "native/native.h"
+#include "query/query.h"
 #include "storage.h"
 
 #if PG_VERSION_NUM / 10000 != 18
@@ -37,15 +38,34 @@ PG_FUNCTION_INFO_V1(pg_gql_reservation_token);
 PG_FUNCTION_INFO_V1(pg_gql_is_current_reservation);
 PG_FUNCTION_INFO_V1(pg_gql_use_adjacency);
 PG_FUNCTION_INFO_V1(pg_gql_valid_node_labels);
+PG_FUNCTION_INFO_V1(pg_gql_valid_typed_label);
 
 static unsigned char reservation_token[16];
 static bool reservation_valid = false;
 static bool reservation_callback_registered = false;
 
+static bool
+valid_label_name(const char *name, Size size, bool strict_names)
+{
+	return size > 0 && !gql_identifier_too_long(name, size) &&
+		(!strict_names || !gql_identifier_has_forbidden_chars(name, size, GetDatabaseEncoding()));
+}
+
+Datum
+pg_gql_valid_typed_label(PG_FUNCTION_ARGS)
+{
+	text	   *label = PG_GETARG_TEXT_PP(0);
+	bool		valid = valid_label_name(VARDATA_ANY(label), VARSIZE_ANY_EXHDR(label), true);
+
+	PG_FREE_IF_COPY(label, 0);
+	PG_RETURN_BOOL(valid);
+}
+
 Datum
 pg_gql_valid_node_labels(PG_FUNCTION_ARGS)
 {
 	ArrayType  *labels = PG_GETARG_ARRAYTYPE_P(0);
+	bool		strict_names = PG_NARGS() > 1 && PG_GETARG_BOOL(1);
 	Datum	   *values;
 	bool		valid = true;
 	int			count;
@@ -70,7 +90,7 @@ pg_gql_valid_node_labels(PG_FUNCTION_ARGS)
 		Size		size = VARSIZE_ANY_EXHDR(value);
 		int			j;
 
-		if (size == 0 || size >= NAMEDATALEN)
+		if (!valid_label_name(VARDATA_ANY(value), size, strict_names))
 		{
 			valid = false;
 			break;
@@ -184,16 +204,81 @@ pg_gql_use_adjacency(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(gql_adjacency_allowed(text_to_cstring(PG_GETARG_TEXT_PP(0))));
 }
 
-Oid
-gql_lock_graph(const char *graph_name)
+static const char *const graph_storage_tables[] = {
+	"_graph", "_ids", "nodes", "edges", "_adj_base", "_adj_delta"
+};
+
+static bool
+graph_table_requires_select(int index)
 {
-	static const char *const names[] = {
-		"_graph", "_ids", "nodes", "edges", "_adj_base", "_adj_delta"
-	};
+	return index == 0 || index == 2 || index == 3;
+}
+
+static void
+check_graph_schema_usage(const char *graph_name, Oid namespace_oid, bool request)
+{
+	AclResult	aclresult = object_aclcheck(NamespaceRelationId, namespace_oid,
+											GetUserId(), ACL_USAGE);
+
+	if (aclresult != ACLCHECK_OK)
+	{
+		if (request)
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errmsg("permission denied to read a GQL graph"),
+					 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errhint("USAGE privilege is required on schema \"%s\".", graph_name)));
+		aclcheck_error(aclresult, OBJECT_SCHEMA, graph_name);
+	}
+}
+
+static void
+check_graph_table_select(const char *graph_name, const char *table_name, Oid relation_oid,
+						 bool request)
+{
+	AclResult	aclresult = object_aclcheck(RelationRelationId, relation_oid,
+											GetUserId(), ACL_SELECT);
+
+	if (aclresult != ACLCHECK_OK)
+	{
+		if (request)
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errmsg("permission denied to read a GQL graph"),
+					 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errhint("SELECT privilege is required on %s.",
+							 quote_qualified_identifier(graph_name, table_name))));
+		aclcheck_error(aclresult, OBJECT_TABLE, table_name);
+	}
+}
+
+void
+gql_check_graph_read_acl(const char *graph_name, Oid namespace_oid)
+{
+	check_graph_schema_usage(graph_name, namespace_oid, true);
+	for (int i = 0; i < lengthof(graph_storage_tables); i++)
+	{
+		const char *table_name = graph_storage_tables[i];
+		Oid			relation_oid;
+
+		if (!graph_table_requires_select(i))
+			continue;
+		relation_oid = get_relname_relid(table_name, namespace_oid);
+		if (OidIsValid(relation_oid))
+			check_graph_table_select(graph_name, table_name, relation_oid, true);
+	}
+}
+
+Oid
+gql_lock_graph(const char *graph_name, const char **version, bool request)
+{
 	Oid			namespace_oid;
+	Oid			gql_namespace;
 	Oid			format_type;
+	Oid			property_type = InvalidOid;
 	Oid			metadata_oid = InvalidOid;
-	AclResult	aclresult;
+	bool		has_edge_direction = false;
+	bool		has_incarnation = false;
 	int			i;
 
 	if (graph_name[0] == '\0' || strlen(graph_name) >= NAMEDATALEN)
@@ -202,19 +287,17 @@ gql_lock_graph(const char *graph_name)
 				 errmsg("graph name must contain 1 to %d bytes", NAMEDATALEN - 1)));
 
 	namespace_oid = get_namespace_oid(graph_name, false);
-	aclresult = object_aclcheck(NamespaceRelationId, namespace_oid,
-							   GetUserId(), ACL_USAGE);
-	if (aclresult != ACLCHECK_OK)
-		aclcheck_error(aclresult, OBJECT_SCHEMA, graph_name);
-
+	check_graph_schema_usage(graph_name, namespace_oid, request);
 	LockDatabaseObject(NamespaceRelationId, namespace_oid, 0, AccessShareLock);
+	gql_namespace = get_namespace_oid("gql", false);
 	format_type = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
 								 CStringGetDatum("storage_version"),
-								 ObjectIdGetDatum(get_namespace_oid("gql", false)));
+								 ObjectIdGetDatum(gql_namespace));
 
-	for (i = 0; i < lengthof(names); i++)
+	for (i = 0; i < lengthof(graph_storage_tables); i++)
 	{
-		Oid			relation_oid = get_relname_relid(names[i], namespace_oid);
+		const char *table_name = graph_storage_tables[i];
+		Oid			relation_oid = get_relname_relid(table_name, namespace_oid);
 		Oid			am_oid = HEAP_TABLE_AM_OID;
 		Relation	relation;
 
@@ -222,20 +305,15 @@ gql_lock_graph(const char *graph_name)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_TABLE),
 					 errmsg("graph relation %s does not exist",
-							quote_qualified_identifier(graph_name, names[i]))));
+							quote_qualified_identifier(graph_name, table_name))));
 		if (i == 2 || i == 3)
 			am_oid = get_table_am_oid(i == 2 ? "graph_node_am" : "graph_edge_am",
 									 false);
 		relation = table_open(relation_oid, AccessShareLock);
-		if (i == 0 || i == 2 || i == 3)
-		{
-			aclresult = object_aclcheck(RelationRelationId, relation_oid,
-									   GetUserId(), ACL_SELECT);
-			if (aclresult != ACLCHECK_OK)
-				aclcheck_error(aclresult, OBJECT_TABLE, names[i]);
-		}
+		if (graph_table_requires_select(i))
+			check_graph_table_select(graph_name, table_name, relation_oid, request);
 		if (RelationGetNamespace(relation) != namespace_oid ||
-			strcmp(RelationGetRelationName(relation), names[i]) != 0 ||
+			strcmp(RelationGetRelationName(relation), table_name) != 0 ||
 			relation->rd_rel->relkind != RELKIND_RELATION ||
 			relation->rd_rel->relpersistence != RELPERSISTENCE_PERMANENT ||
 			relation->rd_rel->relam != am_oid ||
@@ -244,7 +322,7 @@ gql_lock_graph(const char *graph_name)
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					 errmsg("graph relation %s has an unsupported storage layout",
-							quote_qualified_identifier(graph_name, names[i]))));
+							quote_qualified_identifier(graph_name, table_name))));
 		if (i == 0)
 		{
 			if (relation->rd_rel->relrowsecurity || relation->rd_rel->relforcerowsecurity)
@@ -253,21 +331,66 @@ gql_lock_graph(const char *graph_name)
 						 errmsg("row security on shared graph metadata is not supported")));
 			metadata_oid = relation_oid;
 		}
+		if (i == 2 || i == 3)
+		{
+			Oid			type = get_atttype(relation_oid, get_attnum(relation_oid, "properties"));
+			AttrNumber	incarnation = get_attnum(relation_oid, "_incarnation");
+			bool		present = AttributeNumberIsValid(incarnation);
+
+			if (!OidIsValid(type) ||
+				(i == 2 && type != JSONBOID &&
+				 type != GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+										CStringGetDatum("property_map"), ObjectIdGetDatum(gql_namespace))) ||
+				(i == 3 && type != property_type))
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("graph relation %s has an unsupported property column type",
+								quote_qualified_identifier(graph_name, table_name))));
+			property_type = type;
+			if ((i == 3 && has_incarnation != present) ||
+				(present && (property_type == JSONBOID ||
+							 get_atttype(relation_oid, incarnation) != UUIDOID ||
+							 !TupleDescAttr(RelationGetDescr(relation), incarnation - 1)->attnotnull)))
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("graph relation %s has an unsupported element incarnation column",
+								quote_qualified_identifier(graph_name, table_name))));
+			has_incarnation = present;
+		}
+		if (i == 3)
+		{
+			AttrNumber	directed = get_attnum(relation_oid, "directed");
+
+			has_edge_direction = AttributeNumberIsValid(directed);
+			if ((has_incarnation && !has_edge_direction) ||
+				(has_edge_direction &&
+				 (property_type == JSONBOID || get_atttype(relation_oid, directed) != BOOLOID)))
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("graph relation %s has an unsupported edge orientation column",
+								quote_qualified_identifier(graph_name, table_name))));
+		}
 
 		/* Keep the layout/policy stable until the transaction finishes. */
 		table_close(relation, NoLock);
 	}
 
+	*version = has_incarnation ? GQL_FORMAT_TYPED_INCARNATION :
+		has_edge_direction ? GQL_FORMAT_TYPED_DIRECTION :
+		property_type != JSONBOID ? GQL_FORMAT_TYPED : GQL_FORMAT_JSONB;
 	return metadata_oid;
 }
 
 Datum
 pg_gql_lock_graph(PG_FUNCTION_ARGS)
 {
+	const char *version;
+	bool		request = PG_NARGS() > 1 && !PG_ARGISNULL(1) && PG_GETARG_BOOL(1);
+
 	if (PG_ARGISNULL(0))
 		ereport(ERROR,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 				 errmsg("graph name must not be null")));
-	gql_lock_graph(text_to_cstring(PG_GETARG_TEXT_PP(0)));
-	PG_RETURN_VOID();
+	gql_lock_graph(text_to_cstring(PG_GETARG_TEXT_PP(0)), &version, request);
+	PG_RETURN_TEXT_P(cstring_to_text(version));
 }

@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: MIT
 
 ARG PG_IMAGE=docker.io/library/postgres:18.7-bookworm
-FROM ${PG_IMAGE}
+FROM ${PG_IMAGE} AS test-base
 
 RUN test "${PG_MAJOR}" = 18 \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
+        libicu-dev \
         libipc-run-perl \
         "postgresql-server-dev-${PG_MAJOR}" \
     && apt-get clean
+
+FROM test-base
 
 WORKDIR /workspace
 COPY Makefile.pgxs pg_gql.control LICENSE NOTICE ./

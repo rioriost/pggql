@@ -19,25 +19,34 @@
 uint8
 gql_native_check_desc(TupleDesc desc)
 {
-	static const char *const node_names[] = {"id", "properties", "labels", "kind"};
-	static const char *const edge_names[] = {"id", "source", "target", "label", "properties", "kind"};
-	static const Oid node_types[] = {InvalidOid, JSONBOID, TEXTARRAYOID, TEXTOID};
-	static const Oid edge_types[] = {InvalidOid, InvalidOid, InvalidOid, TEXTOID, JSONBOID, TEXTOID};
-	bool		edge = desc->natts == 6;
+	static const char *const node_names[] = {"id", "properties", "labels", "kind", "_incarnation"};
+	static const char *const edge_names[] = {"id", "source", "target", "label", "properties", "kind", "directed", "_incarnation"};
+	static const Oid node_types[] = {InvalidOid, JSONBOID, TEXTARRAYOID, TEXTOID, UUIDOID};
+	static const Oid edge_types[] = {InvalidOid, InvalidOid, InvalidOid, TEXTOID, JSONBOID, TEXTOID, BOOLOID, UUIDOID};
+	bool		has_incarnation = desc->natts == lengthof(node_names) ||
+		desc->natts == lengthof(edge_names);
+	bool		has_direction = desc->natts >= lengthof(edge_names) - 1;
+	bool		edge = desc->natts >= lengthof(edge_names) - 2;
 	const char *const *names = edge ? edge_names : node_names;
 	const Oid  *types = edge ? edge_types : node_types;
 	Oid			id_type;
+	Oid			property_type = JSONBOID;
 	int			i;
 
-	if (desc->natts != lengthof(node_names) && desc->natts != lengthof(edge_names))
+	if (desc->natts < lengthof(node_names) - 1 || desc->natts > lengthof(edge_names))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("unsupported pggql native row layout")));
 	id_type = TupleDescAttr(desc, 0)->atttypid;
+	if (TupleDescAttr(desc, edge ? 4 : 1)->atttypid != JSONBOID)
+		property_type = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+									   CStringGetDatum("property_map"),
+									   ObjectIdGetDatum(get_namespace_oid("gql", false)));
 	for (i = 0; i < desc->natts; i++)
 	{
 		Form_pg_attribute attr = TupleDescAttr(desc, i);
-		Oid			type = OidIsValid(types[i]) ? types[i] : id_type;
+		Oid			type = types[i] == JSONBOID ? property_type :
+			OidIsValid(types[i]) ? types[i] : id_type;
 
 		if (attr->attisdropped || attr->atttypid != type ||
 			(type == id_type && (attr->attlen != sizeof(int64) || !attr->attbyval)) ||
@@ -47,6 +56,18 @@ gql_native_check_desc(TupleDesc desc)
 					 errmsg("unsupported pggql native column \"%s\"", NameStr(attr->attname)),
 					 errdetail("Native graph access methods require the fixed node or edge row layout.")));
 	}
+	if (property_type != JSONBOID)
+	{
+		if (has_incarnation)
+			return edge ? GQL_EDGE_RECORD_V5 : GQL_NODE_RECORD_V5;
+		if (has_direction)
+			return GQL_EDGE_RECORD_V4;
+		return edge ? GQL_EDGE_RECORD_V3 : GQL_NODE_RECORD_V4;
+	}
+	if (has_direction || has_incarnation)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("edge orientation and element incarnation require native typed graph properties")));
 	return edge ? GQL_EDGE_RECORD_V2 : GQL_NODE_RECORD_V3;
 }
 
@@ -55,7 +76,7 @@ gql_native_check_relation(Relation relation)
 {
 	uint8		kind = gql_native_check_desc(RelationGetDescr(relation));
 	char	   *am = get_am_name(relation->rd_rel->relam);
-	const char *expected = kind == GQL_NODE_RECORD_V3 ? "graph_node_am" : "graph_edge_am";
+	const char *expected = gql_edge_record_kind(kind) ? "graph_edge_am" : "graph_node_am";
 	Oid			graphid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
 										CStringGetDatum("graphid"),
 										ObjectIdGetDatum(get_namespace_oid("gql", false)));
@@ -83,11 +104,11 @@ HeapTuple
 gql_native_encode(HeapTuple tuple, TupleDesc desc)
 {
 	uint8		kind = gql_native_check_desc(desc);
-	bool		edge = kind == GQL_EDGE_RECORD_V2;
+	bool		edge = gql_edge_record_kind(kind);
 	int			label_index = edge ? 3 : 2;
 	int			property_index = edge ? 4 : 1;
-	Datum		values[6];
-	bool		nulls[6];
+	Datum		values[8];
+	bool		nulls[lengthof(values)];
 	text	   *kind_value;
 	bytea	   *body;
 	Size		body_size;
@@ -104,7 +125,7 @@ gql_native_encode(HeapTuple tuple, TupleDesc desc)
 					(errcode(ERRCODE_NOT_NULL_VIOLATION),
 					 errmsg("native graph column \"%s\" must not be null",
 							NameStr(TupleDescAttr(desc, i)->attname))));
-	kind_value = (text *) DatumGetPointer(values[desc->natts - 1]);
+	kind_value = (text *) DatumGetPointer(values[edge ? 5 : 3]);
 	if (VARATT_IS_EXTERNAL(kind_value) || VARATT_IS_COMPRESSED(kind_value) ||
 		VARSIZE_ANY_EXHDR(kind_value) != 1 ||
 		*VARDATA_ANY(kind_value) != (edge ? 'e' : 'n'))
@@ -114,8 +135,11 @@ gql_native_encode(HeapTuple tuple, TupleDesc desc)
 	body = gql_pack_storage_record(kind, DatumGetInt64(values[0]),
 								   edge ? DatumGetInt64(values[1]) : 0,
 								   edge ? DatumGetInt64(values[2]) : 0,
+								   !gql_directed_record_layout(kind) || DatumGetBool(values[6]),
+								   gql_incarnation_record_layout(kind) ?
+								   DatumGetUUIDP(values[desc->natts - 1]) : NULL,
 								   (struct varlena *) DatumGetPointer(values[label_index]),
-								   (Jsonb *) DatumGetPointer(values[property_index]));
+								   (struct varlena *) DatumGetPointer(values[property_index]));
 	body_size = VARSIZE(body) - VARHDRSZ;
 	result = palloc0(HEAPTUPLESIZE + header + body_size);
 	result->t_len = header + body_size;
@@ -156,8 +180,8 @@ uint8
 gql_native_deform(HeapTuple tuple, TupleDesc desc, uint8 kind, Datum *values, bool *nulls,
 				  int first, int natts, MemoryContext owner)
 {
-	bool		edge = kind == GQL_EDGE_RECORD_V2;
-	int			kind_index = desc->natts - 1;
+	bool		edge = gql_edge_record_kind(kind);
+	int			kind_index = edge ? 5 : 3;
 	int			label_index = edge ? 3 : 2;
 	int			property_index = edge ? 4 : 1;
 	GqlRecordView view;
@@ -182,12 +206,22 @@ gql_native_deform(HeapTuple tuple, TupleDesc desc, uint8 kind, Datum *values, bo
 			values[i] = deform_datum(edge ? &view.label : &view.labels, owner, i, &allocated);
 		else if (i == property_index)
 			values[i] = deform_datum(&view.properties, owner, i, &allocated);
+		else if (gql_directed_record_layout(kind) && i == 6)
+			values[i] = BoolGetDatum(view.directed);
 		else if (i == kind_index)
 		{
 			MemoryContext old = MemoryContextSwitchTo(owner);
 
 			values[i] = PointerGetDatum(cstring_to_text(edge ? "e" : "n"));
 			MemoryContextSwitchTo(old);
+			allocated |= 1U << i;
+		}
+		else if (view.incarnation != NULL && i == desc->natts - 1)
+		{
+			pg_uuid_t  *incarnation = MemoryContextAlloc(owner, sizeof(*incarnation));
+
+			memcpy(incarnation->data, view.incarnation, UUID_LEN);
+			values[i] = UUIDPGetDatum(incarnation);
 			allocated |= 1U << i;
 		}
 		else
@@ -202,8 +236,8 @@ gql_native_deform(HeapTuple tuple, TupleDesc desc, uint8 kind, Datum *values, bo
 HeapTuple
 gql_native_decode(HeapTuple tuple, TupleDesc desc)
 {
-	Datum		values[6];
-	bool		nulls[6];
+	Datum		values[8];
+	bool		nulls[lengthof(values)];
 	HeapTuple	result;
 	uint16		data_flags;
 	Size		header;

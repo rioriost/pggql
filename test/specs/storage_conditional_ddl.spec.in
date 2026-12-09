@@ -4,6 +4,7 @@ teardown
 {
   DROP SCHEMA IF EXISTS conditional_graph CASCADE;
   DROP DOMAIN IF EXISTS public.conditional_type;
+  DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH IF EXISTS ' || repeat('mapped', 20)); END $$;
 }
 
 session "first"
@@ -14,6 +15,7 @@ step "a_type" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE condition
 step "a_drop_graph" { DO $$ BEGIN PERFORM gql.drop_graph('conditional_graph'); END $$; }
 step "a_drop_type" { DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH TYPE conditional_type'); END $$; }
 step "a_hold_graph" { DO $$ BEGIN PERFORM gql._lock_graph('conditional_graph'); END $$; }
+step "a_mapped" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH ' || repeat('mapped', 20) || ' ANY'); PERFORM FROM gql.execute(repeat('mapped', 20), 'INSERT (:Tag)') AS t(n bigint); END $$; }
 step "a_commit" { COMMIT; }
 step "a_abort" { ROLLBACK; }
 
@@ -25,7 +27,11 @@ step "b_type" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE IF NOT EX
 step "b_replace_graph" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE OR REPLACE GRAPH conditional_graph ' || chr(123) || ' (:B) ' || chr(125)); END $$; }
 step "b_replace_type" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE OR REPLACE GRAPH TYPE public.conditional_type ' || chr(123) || ' (:B) ' || chr(125)); END $$; }
 step "b_drop_graph" { DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH IF EXISTS conditional_graph'); END $$; }
+step "b_request" { DO $$ BEGIN PERFORM gql.request('DROP GRAPH conditional_graph CREATE GRAPH conditional_graph ANY DROP GRAPH conditional_graph'); END $$; }
 step "b_drop_type" { DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH TYPE IF EXISTS public.conditional_type'); END $$; }
+step "b_mapped" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH IF NOT EXISTS ' || repeat('mapped', 20) || ' ANY'); END $$; }
+step "b_type_conflict" { DO $$ BEGIN PERFORM gql.request('CREATE GRAPH TYPE conditional_graph ' || chr(123) || ' (:A) ' || chr(125)); RAISE EXCEPTION 'a pending graph did not exclude a type'; EXCEPTION WHEN SQLSTATE '42000' THEN NULL; END $$; }
+step "b_graph_conflict" { DO $$ BEGIN PERFORM gql.request('CREATE GRAPH conditional_type ANY'); RAISE EXCEPTION 'a pending type did not exclude a graph'; EXCEPTION WHEN SQLSTATE '42000' THEN NULL; END $$; }
 step "b_commit" { COMMIT; }
 
 session "observer"
@@ -42,6 +48,9 @@ setup {
       END AS graph_kind;
 }
 step "check" { TABLE conditional_state; }
+step "check_no_graph" { DO $$ BEGIN ASSERT to_regclass('conditional_graph.nodes') IS NULL; END $$; }
+step "check_mapped_open" { DO $$ BEGIN ASSERT (SELECT n = 1 FROM gql.query(repeat('mapped', 20), 'MATCH () RETURN COUNT(*)') AS t(n bigint)); END $$; }
+step "check_mapped_empty" { DO $$ BEGIN ASSERT (SELECT n = 0 FROM gql.query(repeat('mapped', 20), 'MATCH () RETURN COUNT(*) GROUP BY ()') AS t(n bigint)); END $$; }
 teardown { DROP VIEW conditional_state; }
 
 permutation "a_begin" "a_graph" "b_begin" "b_graph" "a_commit" "b_commit" "check"
@@ -53,3 +62,8 @@ permutation "a_type" "a_begin" "a_drop_type" "b_drop_type" "a_commit" "check"
 permutation "a_begin" "a_graph" "b_replace_graph" "a_commit" "check"
 permutation "a_graph" "a_begin" "a_hold_graph" "b_replace_graph" "a_commit" "check"
 permutation "a_begin" "a_type" "b_replace_type" "a_commit" "check"
+permutation "a_begin" "a_mapped" "b_begin" "b_mapped" "a_commit" "b_commit" "check_mapped_open"
+permutation "a_begin" "a_mapped" "b_begin" "b_mapped" "a_abort" "b_commit" "check_mapped_empty"
+permutation "a_begin" "a_graph" "b_request" "a_commit" "check_no_graph"
+permutation "a_begin" "a_graph" "b_begin" "b_type_conflict" "a_commit" "b_commit"
+permutation "a_begin" "a_type" "b_begin" "b_graph_conflict" "a_commit" "b_commit"

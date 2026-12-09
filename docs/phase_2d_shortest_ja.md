@@ -57,7 +57,7 @@ SELECT *
 FROM gql.query(
     'query_example',
     'MATCH ALL SHORTEST TRAIL p = (a)-[:KNOWS]->{0,6}(b)
-     WHERE GRAPH_ID(a) = $start AND GRAPH_ID(b) = $end
+     WHERE GRAPH_ID(a) = $"start" AND GRAPH_ID(b) = $"end"
      RETURN PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p)',
     '{"start":1,"end":2}', 1000, 10000
 ) AS q(hops integer, node_ids gql.graphid[], edge_ids gql.graphid[]);
@@ -339,7 +339,7 @@ ID 列の等値・不等値比較にも同じ上限の条件を適用する。
 
 ```gql
 MATCH SHORTEST 3 WALK p = (a:Person)-[:KNOWS]->{3,}(b:Person)
-WHERE GRAPH_ID(a) = $start
+WHERE GRAPH_ID(a) = $"start"
 RETURN EDGE_IDS(p)
 ```
 
@@ -379,7 +379,7 @@ RETURN EDGE_IDS(p)
 
 ## 有界循環の探索順
 
-`MATCH TRAIL (a)-[:LINK]->{1,2}(c)-[:CLOSE]->(a) WHERE GRAPH_ID(a) = $a` の形の
+`MATCH TRAIL (a)-[:LINK]->{1,2}(c)-[:"CLOSE"]->(a) WHERE GRAPH_ID(a) = $a` の形の
 読取りでは、可変長区間より先に、起点へ戻るエッジを逆向きにたどることがある。
 2項は匿名で、異なる単一のエッジラベルを持ち、同じ方向を向いている必要がある。
 起点は節の `WHERE` で非 NULL のリテラルかパラメーターに固定する。

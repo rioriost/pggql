@@ -29,10 +29,12 @@ check to the selected label and avoids extracting the value for other labels.
 A node with several labels must satisfy every applicable constraint, including
 when its labels change.
 
-The supported base types are `boolean`, `integer`, `bigint`, `numeric`, and
-`text`. Missing keys (SQL NULL from `->`) and JSON `null` satisfy an optional
+The supported base types are `boolean`, `integer`, `bigint`, `numeric`,
+`double precision`, and `text`. Missing keys (SQL NULL from `->`) and JSON `null` satisfy an optional
 rule only. The JSON string `"null"` is a string. The predicate returns `false`
-for a type mismatch, fractional integer, or integer overflow; a CHECK failure raises
+for a type mismatch, fractional integer, or numeric overflow. The
+[`FLOAT` conversion rules](phase_2g_property_types_en.md#types-and-comparisons)
+also reject underflow to zero for `double precision`. A CHECK failure raises
 `23514` and rolls back the statement. A null type or required flag raises
 `22004`, and an unsupported type raises `0A000`. `regtype` identifies a base
 type and cannot express precision or scale. Neither the predicate nor the CHECK

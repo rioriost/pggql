@@ -32,7 +32,7 @@ step "v_verify"
     ASSERT (SELECT convalidated FROM pg_constraint
             WHERE conrelid = 'gql_native.nodes'::regclass AND conname = 'typed_required');
     ASSERT (SELECT count(*) FROM gql.query('gql_native',
-        'MATCH (n:Typed) RETURN CAST(n.age AS INTEGER)') AS t(age int) WHERE age IN (21, 22)) = 2;
+        'MATCH (n:"Typed") RETURN CAST(n.age AS INTEGER)') AS t(age int) WHERE age IN (21, 22)) = 2;
   END $$;
 }
 

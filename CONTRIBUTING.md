@@ -11,10 +11,12 @@ Read the [design review](docs/design_review_en.md) and
   implemented SQL behavior, isolation tests for concurrency changes, and
   PostgreSQL TAP tests for recovery/replication changes as those features
   are introduced.
-- For query semantics covered by the [Lean reference specification](formal/README.md),
-  update the model and its executable examples together with the SQL regressions.
-  Run `make test-formal`; it does not replace engine tests. For new ISO rules,
-  record the edition, clause, and supported subset in the feature matrix.
+- For GQL semantics, derive the [Lean reference model](formal/README.md)
+  directly from ISO/IEC 39075:2024 and applicable corrigenda, not current
+  engine behavior or an external model. Prioritize §24.2 minimum conformance.
+  Keep model proofs, engine comparisons and SQL regressions aligned; run
+  `make test-formal-engine` for modeled cases. Record the clause, supported
+  subset, implementation-defined choices and extensions in the feature matrix.
 - When changing the adjacency varint encoder, run the [CBMC harness](formal/cbmc/README.md)
   for the byte format and `make test-frama-c` for the [ACSL contract](formal/frama-c/README.md).
 - Keep each English/Japanese documentation pair equivalent, including

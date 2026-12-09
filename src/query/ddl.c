@@ -3,36 +3,45 @@
 #include "postgres.h"
 
 #include "access/detoast.h"
+#include "access/genam.h"
 #include "access/htup_details.h"
+#include "access/stratnum.h"
 #include "access/table.h"
+#include "access/xact.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaddress.h"
 #include "catalog/pg_class_d.h"
+#include "catalog/pg_collation_d.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_database_d.h"
-#include "catalog/pg_namespace_d.h"
+#include "catalog/pg_namespace.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_type.h"
+#include "commands/comment.h"
 #include "commands/dbcommands.h"
+#include "common/cryptohash.h"
 #include "common/hashfn.h"
+#include "common/sha2.h"
 #include "executor/spi.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
-#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
-#include "parser/parse_type.h"
+#include "parser/parse_func.h"
 #include "storage/lmgr.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
 #include "../storage.h"
@@ -40,15 +49,29 @@
 
 PG_FUNCTION_INFO_V1(pg_gql_execute_ddl);
 PG_FUNCTION_INFO_V1(pg_gql_lock_graph_ddl);
+PG_FUNCTION_INFO_V1(pg_gql_prepare_graph_storage);
+PG_FUNCTION_INFO_V1(pg_gql_check_graph_catalog_name);
+PG_FUNCTION_INFO_V1(pg_gql_catalog_graph_name);
 
 #define GQL_GRAPH_TYPE_DOMAIN "_graph_type_definition"
 #define GQL_GRAPH_DECLARATION "_type_declaration"
 #define GQL_GRAPH_TYPE_CHECK "gql_graph_type"
+#define GQL_GRAPH_ALIAS_PREFIX "_pggql_"
+#define GQL_GRAPH_NAME_MARKER "pggql logical graph: "
+#define GQL_GRAPH_RETIRED_MARKER "pggql retired graph"
+#define GQL_GRAPH_ALIAS_RETRY_START (NAMEDATALEN - sizeof("_00000000"))
+
+StaticAssertDecl(NAMEDATALEN - sizeof(GQL_GRAPH_ALIAS_PREFIX) <= 2 * PG_SHA256_DIGEST_LENGTH,
+				 "GQL graph storage alias exceeds SHA-256 digest");
+StaticAssertDecl(GQL_GRAPH_ALIAS_RETRY_START > sizeof(GQL_GRAPH_ALIAS_PREFIX) - 1,
+				 "GQL graph retry alias has no hash prefix");
+
+static const char graph_alias_hex[] = "0123456789abcdef";
 
 typedef struct GqlInferredTypeKey
 {
 	char		kind;			/* ':' for nodes (first), '>' for edges. */
-	char		labels[GQL_MAX_NODE_LABELS][NAMEDATALEN];	/* Sorted, zero-padded decoded names. */
+	char		labels[GQL_MAX_NODE_LABELS][GQL_IDENTIFIER_BUFSIZE];	/* Sorted, zero-padded decoded names. */
 } GqlInferredTypeKey;
 
 typedef struct GqlInferredPair
@@ -68,7 +91,7 @@ typedef struct GqlInferredType
 
 typedef struct GqlInferredProperty
 {
-	char		name[NAMEDATALEN];
+	char		name[GQL_IDENTIFIER_BUFSIZE];
 	const char *type;
 } GqlInferredProperty;
 
@@ -83,11 +106,466 @@ lock_ddl_name(const char *name, bool graph_type)
 	AcceptInvalidationMessages();
 }
 
+static bool
+graph_alias_spelling(const char *name)
+{
+	const size_t prefix = strlen(GQL_GRAPH_ALIAS_PREFIX);
+	size_t		hex;
+
+	if (strlen(name) != NAMEDATALEN - 1 ||
+		strncmp(name, GQL_GRAPH_ALIAS_PREFIX, prefix) != 0)
+		return false;
+	hex = strspn(name + prefix, graph_alias_hex);
+	return hex == NAMEDATALEN - 1 - prefix ||
+		(prefix + hex == GQL_GRAPH_ALIAS_RETRY_START && name[GQL_GRAPH_ALIAS_RETRY_START] == '_' &&
+		 strspn(name + GQL_GRAPH_ALIAS_RETRY_START + 1, graph_alias_hex) == 8);
+}
+
+static char *
+graph_storage_alias(const char *name)
+{
+	const size_t prefix = strlen(GQL_GRAPH_ALIAS_PREFIX);
+	uint8		hash[PG_SHA256_DIGEST_LENGTH];
+	pg_cryptohash_ctx *ctx;
+	char	   *schema;
+
+	ctx = pg_cryptohash_create(PG_SHA256);
+	if (ctx == NULL)
+		elog(ERROR, "could not allocate GQL graph name hash context");
+	if (pg_cryptohash_init(ctx) < 0 ||
+		pg_cryptohash_update(ctx, (const uint8 *) name, strlen(name)) < 0 ||
+		pg_cryptohash_final(ctx, hash, sizeof(hash)) < 0)
+		elog(ERROR, "could not derive GQL graph storage alias: %s", pg_cryptohash_error(ctx));
+	pg_cryptohash_free(ctx);
+	schema = palloc(NAMEDATALEN);
+	memcpy(schema, GQL_GRAPH_ALIAS_PREFIX, prefix);
+	for (size_t i = 0; i < NAMEDATALEN - 1 - prefix; i++)
+		schema[prefix + i] = graph_alias_hex[(i & 1) ? hash[i / 2] & 15 : hash[i / 2] >> 4];
+	schema[NAMEDATALEN - 1] = '\0';
+	return schema;
+}
+
+static void
+set_graph_retry_alias(char *alias, uint32 ordinal)
+{
+	snprintf(alias + GQL_GRAPH_ALIAS_RETRY_START, NAMEDATALEN - GQL_GRAPH_ALIAS_RETRY_START,
+			 "_%08x", ordinal);
+}
+
+static bool
+graph_storage_alias_matches(const char *schema, const char *primary)
+{
+	return strcmp(schema, primary) == 0 ||
+		(graph_alias_spelling(schema) && schema[GQL_GRAPH_ALIAS_RETRY_START] == '_' &&
+		 strncmp(schema, primary, GQL_GRAPH_ALIAS_RETRY_START) == 0);
+}
+
+static bool
+graph_storage_retired(Oid metadata, AttrNumber format)
+{
+	char	   *comment = AttributeNumberIsValid(format) ?
+		GetComment(metadata, RelationRelationId, format) : NULL;
+	bool		retired = comment != NULL && strcmp(comment, GQL_GRAPH_RETIRED_MARKER) == 0;
+
+	if (comment != NULL)
+		pfree(comment);
+	return retired;
+}
+
+static bool
+has_graph_identity(Oid nsp)
+{
+	/* Match gql.graphs; graph access also validates the underlying storage. */
+	Oid			metadata = get_relname_relid("_graph", nsp);
+	Oid			version;
+	AttrNumber	format;
+
+	if (!OidIsValid(metadata) || get_rel_relkind(metadata) != RELKIND_RELATION)
+		return false;
+	version = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+							 CStringGetDatum("storage_version"),
+							 ObjectIdGetDatum(get_namespace_oid("gql", false)));
+	format = get_attnum(metadata, "format");
+	return OidIsValid(version) && get_atttype(metadata, format) == version &&
+		!graph_storage_retired(metadata, format);
+}
+
+static const char *
+stored_graph_name(const char *schema, Oid nsp)
+{
+	Oid			metadata;
+	AttrNumber	format;
+	const char *description;
+	const char *name;
+	const char *candidate;
+
+	if (!graph_alias_spelling(schema))
+		return NULL;
+	metadata = get_relname_relid("_graph", nsp);
+	if (!OidIsValid(metadata))
+		return NULL;
+	format = get_attnum(metadata, "format");
+	if (format == InvalidAttrNumber)
+		return NULL;
+	description = GetComment(metadata, RelationRelationId, format);
+	if (description == NULL ||
+		strncmp(description, GQL_GRAPH_NAME_MARKER, strlen(GQL_GRAPH_NAME_MARKER)) != 0)
+		return NULL;
+	name = description + strlen(GQL_GRAPH_NAME_MARKER);
+	candidate = graph_storage_alias(name);
+	if (!graph_storage_alias_matches(schema, candidate) ||
+		gql_identifier_too_long(name, strlen(name)))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("invalid GQL graph name metadata in schema \"%s\"", schema)));
+	return name;
+}
+
+static const char *
+find_mapped_graph_schema(const char *name, const char *primary)
+{
+	Oid			nsp = get_namespace_oid(primary, true);
+	const char *stored = OidIsValid(nsp) && has_graph_identity(nsp) ?
+		stored_graph_name(primary, nsp) : NULL;
+	Relation	catalog;
+	NameData	first;
+	NameData	last;
+	ScanKeyData keys[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	const char *schema = NULL;
+
+	if (stored != NULL && strcmp(stored, name) == 0)
+		return primary;
+
+	/* Search the hash prefix, not just consecutive slots: SQL schemas can disappear. */
+	namestrcpy(&first, primary);
+	namestrcpy(&last, primary);
+	set_graph_retry_alias(NameStr(first), 0);
+	set_graph_retry_alias(NameStr(last), PG_UINT32_MAX);
+	ScanKeyEntryInitialize(&keys[0], 0, Anum_pg_namespace_nspname, BTGreaterEqualStrategyNumber,
+						   InvalidOid, C_COLLATION_OID, F_NAMEGE, NameGetDatum(&first));
+	ScanKeyEntryInitialize(&keys[1], 0, Anum_pg_namespace_nspname, BTLessEqualStrategyNumber,
+						   InvalidOid, C_COLLATION_OID, F_NAMELE, NameGetDatum(&last));
+	catalog = table_open(NamespaceRelationId, AccessShareLock);
+	scan = systable_beginscan(catalog, NamespaceNameIndexId, true, NULL, lengthof(keys), keys);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Form_pg_namespace entry = (Form_pg_namespace) GETSTRUCT(tuple);
+		const char *candidate = NameStr(entry->nspname);
+
+		if (!graph_storage_alias_matches(candidate, primary) || !has_graph_identity(entry->oid))
+			continue;
+		stored = stored_graph_name(candidate, entry->oid);
+		if (stored != NULL && strcmp(stored, name) == 0)
+		{
+			schema = pstrdup(candidate);
+			break;
+		}
+	}
+	systable_endscan(scan);
+	table_close(catalog, AccessShareLock);
+	return schema;
+}
+
+static const char *
+allocate_graph_retry_alias(const char *name)
+{
+	char	   *schema = graph_storage_alias(name);
+
+	for (uint32 ordinal = 0;; ordinal++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		set_graph_retry_alias(schema, ordinal);
+		if (!OidIsValid(get_namespace_oid(schema, true)))
+		{
+			lock_ddl_name(schema, false);
+			if (!OidIsValid(get_namespace_oid(schema, true)))
+				return schema;
+		}
+		if (ordinal == PG_UINT32_MAX)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("no available storage schema for GQL graph \"%s\"", name)));
+	}
+}
+
 Datum
 pg_gql_lock_graph_ddl(PG_FUNCTION_ARGS)
 {
 	lock_ddl_name(text_to_cstring(PG_GETARG_TEXT_PP(0)), false);
 	PG_RETURN_VOID();
+}
+
+static void
+check_graph_creation_acl(bool request)
+{
+	AclResult	aclresult = object_aclcheck(DatabaseRelationId, MyDatabaseId,
+											GetUserId(), ACL_CREATE);
+
+	if (aclresult != ACLCHECK_OK)
+	{
+		if (request)
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errmsg("permission denied to create a GQL graph"),
+					 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errhint("CREATE privilege is required on database \"%s\".", get_database_name(MyDatabaseId))));
+		aclcheck_error(aclresult, OBJECT_DATABASE, get_database_name(MyDatabaseId));
+	}
+}
+
+static void
+check_graph_creation_helper_acl(void)
+{
+	Oid			argtype = TEXTOID;
+	Oid			function = LookupFuncName(list_make2(makeString("gql"), makeString("create_graph")),
+										  1, &argtype, false);
+	AclResult	aclresult = object_aclcheck(ProcedureRelationId, function, GetUserId(), ACL_EXECUTE);
+
+	if (aclresult != ACLCHECK_OK)
+		aclcheck_error(aclresult, OBJECT_FUNCTION, "create_graph");
+}
+
+static void
+report_existing_graph(const char *name, int sqlstate, bool request)
+{
+	ereport(ERROR,
+			(errcode(sqlstate),
+			 errmsg("GQL graph \"%s\" already exists", name),
+			 request ? gql_status_detail(sqlstate) : 0));
+}
+
+static bool
+is_graph_type(Form_pg_type type)
+{
+	Oid			marker_oid;
+
+	if (type->typtype != TYPTYPE_DOMAIN)
+		return false;
+	marker_oid = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+								 CStringGetDatum(GQL_GRAPH_TYPE_DOMAIN),
+								 ObjectIdGetDatum(get_namespace_oid("gql", false)));
+	return OidIsValid(marker_oid) && type->typbasetype == marker_oid;
+}
+
+static bool
+has_root_graph_type(const char *name)
+{
+	Oid			schema;
+	HeapTuple	tuple;
+	bool		result;
+
+	if (strlen(name) >= NAMEDATALEN)
+		return false;
+	schema = get_namespace_oid(GQL_ROOT_TYPE_SCHEMA, true);
+	if (!OidIsValid(schema))
+		return false;
+	tuple = SearchSysCache2(TYPENAMENSP, CStringGetDatum(name), ObjectIdGetDatum(schema));
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	result = is_graph_type((Form_pg_type) GETSTRUCT(tuple));
+	ReleaseSysCache(tuple);
+	return result;
+}
+
+static void
+report_catalog_name_conflict(const char *name, bool existing_type, bool request)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+			 existing_type ? errmsg("GQL catalog name \"%s\" already identifies a graph type", name) :
+			 errmsg("GQL catalog name \"%s\" already identifies a graph", name),
+			 request ? gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION) : 0));
+}
+
+static void
+check_graph_catalog_name(const char *name, bool request)
+{
+	if (has_root_graph_type(name))
+		report_catalog_name_conflict(name, true, request);
+}
+
+Datum
+pg_gql_check_graph_catalog_name(PG_FUNCTION_ARGS)
+{
+	check_graph_catalog_name(text_to_cstring(PG_GETARG_TEXT_PP(0)), PG_GETARG_BOOL(1));
+	PG_RETURN_VOID();
+}
+
+Datum
+pg_gql_prepare_graph_storage(PG_FUNCTION_ARGS)
+{
+	const char *schema = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *name = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		catalog_create = PG_GETARG_BOOL(2);
+	bool		request = PG_GETARG_BOOL(3);
+	bool		direct = strcmp(schema, name) == 0;
+	int			duplicate_code = catalog_create ?
+		ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION : ERRCODE_DUPLICATE_SCHEMA;
+	const char *alias;
+	const char *stored;
+	Oid			nsp;
+
+	if (name[0] == '\0' || gql_identifier_too_long(name, strlen(name)))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid GQL graph name length")));
+	lock_ddl_name(name, false);
+	alias = graph_storage_alias(name);
+	if (!direct)
+	{
+		if (!graph_storage_alias_matches(schema, alias))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("schema \"%s\" is not the storage alias for GQL graph \"%s\"", schema, name)));
+		lock_ddl_name(schema, false);
+	}
+
+	if (catalog_create)
+	{
+		check_graph_creation_acl(false);
+		nsp = get_namespace_oid(schema, true);
+		if (OidIsValid(nsp) && has_graph_identity(nsp))
+		{
+			stored = stored_graph_name(schema, nsp);
+			if (strcmp(name, stored != NULL ? stored : schema) == 0)
+				report_existing_graph(name, duplicate_code, request);
+		}
+	}
+	check_graph_catalog_name(name, request);
+	stored = find_mapped_graph_schema(name, alias);
+	if (stored != NULL && (direct || strcmp(stored, schema) != 0))
+	{
+		ereport(ERROR,
+				(errcode(duplicate_code),
+				 errmsg("GQL graph \"%s\" already exists in storage schema \"%s\"", name, stored),
+				 request ? gql_status_detail(duplicate_code) : 0));
+	}
+	if (direct)
+		PG_RETURN_NULL();
+
+	nsp = strlen(name) < NAMEDATALEN ? get_namespace_oid(name, true) : InvalidOid;
+	if (OidIsValid(nsp) && has_graph_identity(nsp) && stored_graph_name(name, nsp) == NULL)
+		report_existing_graph(name, duplicate_code, request);
+	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%s%s", GQL_GRAPH_NAME_MARKER, name)));
+}
+
+Datum
+pg_gql_catalog_graph_name(PG_FUNCTION_ARGS)
+{
+	const char *schema = NameStr(*PG_GETARG_NAME(0));
+	Oid			nsp = PG_GETARG_OID(1);
+	Oid			metadata = get_relname_relid("_graph", nsp);
+	const char *name;
+
+	if (OidIsValid(metadata) && graph_storage_retired(metadata, get_attnum(metadata, "format")))
+		PG_RETURN_NULL();
+	name = stored_graph_name(schema, nsp);
+
+	return CStringGetTextDatum(name != NULL ? name : schema);
+}
+
+static const char *
+graph_storage_candidate(const char *name)
+{
+	bool		short_name = strlen(name) < NAMEDATALEN;
+	bool		alias_spelling = short_name && graph_alias_spelling(name);
+	bool		ordinary = short_name && !alias_spelling && strncmp(name, "pg_", 3) != 0;
+	Oid			direct = ordinary || alias_spelling ? get_namespace_oid(name, true) : InvalidOid;
+	const char *alias;
+	const char *mapped;
+
+	if (ordinary && OidIsValid(direct) && has_graph_identity(direct))
+		return name;
+
+	alias = graph_storage_alias(name);
+	mapped = find_mapped_graph_schema(name, alias);
+	if (mapped != NULL)
+		return mapped;
+	if (ordinary && !OidIsValid(direct))
+		return name;
+	if (alias_spelling && OidIsValid(direct) &&
+		has_graph_identity(direct) && stored_graph_name(name, direct) == NULL)
+		return name;
+	return alias;
+}
+
+static bool
+storage_graph_name_matches(const char *name, const char *schema, Oid nsp)
+{
+	const char *stored = stored_graph_name(schema, nsp);
+
+	return strcmp(name, stored != NULL ? stored : schema) == 0;
+}
+
+static void
+check_storage_graph_name(const char *name, const char *schema, Oid nsp)
+{
+	Oid			metadata = get_relname_relid("_graph", nsp);
+
+	if (OidIsValid(metadata) && graph_storage_retired(metadata, get_attnum(metadata, "format")))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_SCHEMA),
+				 errmsg("GQL graph \"%s\" does not exist", name)));
+	if (!storage_graph_name_matches(name, schema, nsp))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("storage schema \"%s\" does not belong to GQL graph \"%s\"", schema, name)));
+}
+
+static bool
+is_catalog_graph(const char *name, const char *schema, Oid nsp)
+{
+	return OidIsValid(nsp) && has_graph_identity(nsp) &&
+		storage_graph_name_matches(name, schema, nsp);
+}
+
+Oid
+gql_graph_catalog_id(const char *name)
+{
+	const char *schema = graph_storage_candidate(name);
+	Oid			nsp = get_namespace_oid(schema, true);
+
+	return is_catalog_graph(name, schema, nsp) ?
+		get_relname_relid("_graph", nsp) : InvalidOid;
+}
+
+bool
+gql_resolve_graph_identity(Oid graph, GqlGraphRef *ref)
+{
+	Oid			nsp = get_rel_namespace(graph);
+	const char *schema;
+	const char *name;
+
+	if (!OidIsValid(nsp))
+		return false;
+	LockDatabaseObject(NamespaceRelationId, nsp, 0, AccessShareLock);
+	schema = get_namespace_name(nsp);
+	if (schema == NULL || get_relname_relid("_graph", nsp) != graph || !has_graph_identity(nsp))
+		return false;
+	name = stored_graph_name(schema, nsp);
+	ref->name = name != NULL ? name : schema;
+	ref->schema = schema;
+	return true;
+}
+
+const char *
+gql_resolve_graph_storage(const char *name)
+{
+	const char *schema = graph_storage_candidate(name);
+	ObjectAddress address;
+
+	if (schema == name)
+		return schema;
+	address = get_object_address(OBJECT_SCHEMA, (Node *) makeString(pstrdup(schema)),
+								 NULL, AccessShareLock, true);
+	if (!OidIsValid(address.objectId))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_SCHEMA),
+				 errmsg("GQL graph \"%s\" does not exist", name)));
+	check_storage_graph_name(name, schema, address.objectId);
+	return schema;
 }
 
 static void
@@ -395,17 +873,12 @@ add_endpoint_checks(const char *graph, List *types)
 static HeapTuple
 fetch_graph_type(Oid oid, const char *qualified)
 {
-	TypeName   *marker = makeTypeNameFromNameList(list_make2(makeString("gql"),
-														  makeString(GQL_GRAPH_TYPE_DOMAIN)));
-	Oid			marker_oid = typenameTypeId(NULL, marker);
 	HeapTuple	tuple;
-	Form_pg_type type;
 
 	tuple = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "cache lookup failed for graph type %u", oid);
-	type = (Form_pg_type) GETSTRUCT(tuple);
-	if (type->typtype != TYPTYPE_DOMAIN || type->typbasetype != marker_oid)
+	if (!is_graph_type((Form_pg_type) GETSTRUCT(tuple)))
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 				 errmsg("%s is not a GQL graph type", qualified)));
@@ -433,7 +906,7 @@ parse_stored_type(Node *expr, const char *object, const char **source_out)
 
 	/* Read only a literal, never run SQL supplied by a graph or type owner. */
 	if (literal == NULL || literal->consttype != TEXTOID || literal->constisnull ||
-		toast_raw_datum_size(literal->constvalue) - VARHDRSZ > GQL_QUERY_MAX_BYTES)
+		toast_raw_datum_size(literal->constvalue) - VARHDRSZ > GQL_DDL_MAX_BYTES)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 				 errmsg("invalid stored GQL type declaration for %s", object)));
@@ -481,14 +954,18 @@ make_inference_hash(const char *name, Size keysize, Size entrysize, int key_flag
 static void
 check_inferred_identifier(const char *name, int len)
 {
-	if (len >= NAMEDATALEN)
+	if (gql_identifier_too_long(name, len))
 		ereport(ERROR,
 				(errcode(ERRCODE_NAME_TOO_LONG),
-				 errmsg("observed GQL label or property name exceeds 63 bytes")));
+				 errmsg("observed GQL label or property name exceeds %d characters", GQL_MAX_IDENTIFIER_CHARS)));
 	if (len == 0 || memchr(name, '\0', len) != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("observed GQL label or property name must be nonempty and contain no null bytes")));
+	if (gql_identifier_has_forbidden_chars(name, len, GetDatabaseEncoding()))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("observed GQL label or property name contains a character not permitted in an identifier")));
 }
 
 static void
@@ -595,7 +1072,7 @@ infer_properties(GqlInferredType *type, HTAB *property_types, Datum raw, MemoryC
 	JsonbIteratorNext(&iter, &key, true);
 	while (JsonbIteratorNext(&iter, &key, true) == WJB_KEY)
 	{
-		char		name[NAMEDATALEN];
+		char		name[GQL_IDENTIFIER_BUFSIZE];
 		JsonbValue	value;
 		const char *observed = NULL;
 		GqlInferredProperty *property;
@@ -624,8 +1101,8 @@ infer_properties(GqlInferredType *type, HTAB *property_types, Datum raw, MemoryC
 						 errmsg("observed GQL property is not a supported JSON scalar")));
 		}
 		if (type->property_keys == NULL)
-			type->property_keys = make_inference_hash("GQL inferred property keys", NAMEDATALEN,
-													 NAMEDATALEN, HASH_STRINGS, context);
+			type->property_keys = make_inference_hash("GQL inferred property keys", GQL_IDENTIFIER_BUFSIZE,
+													 GQL_IDENTIFIER_BUFSIZE, HASH_STRINGS, context);
 		hash_search(type->property_keys, name, HASH_ENTER, &found);
 		if (!found && hash_get_num_entries(type->property_keys) > GQL_DDL_MAX_PROPERTIES)
 			ereport(ERROR,
@@ -698,42 +1175,6 @@ infer_row(HTAB *types, HTAB *property_types, HeapTuple tuple, TupleDesc desc, Me
 }
 
 static void
-emit_inferred_identifier(StringInfo declaration, const char *name)
-{
-	if (gql_is_bare_identifier(name, strlen(name)))
-	{
-		appendStringInfoString(declaration, name);
-		return;
-	}
-
-	appendStringInfoChar(declaration, '`');
-	while (*name != '\0')
-	{
-		int			width = pg_mblen(name);
-
-		switch (*name)
-		{
-			case '`':
-				appendStringInfoString(declaration, "``");
-				break;
-			case '\\':
-				appendStringInfoString(declaration, "\\\\");
-				break;
-			case '\r':
-				appendStringInfoString(declaration, "\\r");
-				break;
-			case '\n':
-				appendStringInfoString(declaration, "\\n");
-				break;
-			default:
-				appendBinaryStringInfo(declaration, name, width);
-		}
-		name += width;
-	}
-	appendStringInfoChar(declaration, '`');
-}
-
-static void
 emit_inferred_properties(StringInfo declaration, HTAB *property_keys, HTAB *property_types)
 {
 	HASH_SEQ_STATUS scan;
@@ -757,7 +1198,7 @@ emit_inferred_properties(StringInfo declaration, HTAB *property_keys, HTAB *prop
 					 errmsg("observed GQL property %s has only null values in the source graph",
 							quote_identifier(property->name))));
 		appendStringInfoString(declaration, i == 0 ? " {" : ", ");
-		emit_inferred_identifier(declaration, property->name);
+		gql_emit_identifier(declaration, property->name);
 		appendStringInfo(declaration, " %s", property->type);
 	}
 	appendStringInfoChar(declaration, '}');
@@ -792,7 +1233,7 @@ emit_inferred_declaration(HTAB *types, HTAB *property_types)
 			for (int j = 0; j < GQL_MAX_NODE_LABELS && type->key.labels[j][0] != '\0'; j++)
 			{
 				appendStringInfoString(&declaration, j == 0 ? " :" : "&");
-				emit_inferred_identifier(&declaration, type->key.labels[j]);
+				gql_emit_identifier(&declaration, type->key.labels[j]);
 			}
 			emit_inferred_properties(&declaration, type->property_keys, property_types);
 			appendStringInfoChar(&declaration, ')');
@@ -809,12 +1250,12 @@ emit_inferred_declaration(HTAB *types, HTAB *property_types)
 			{
 				appendStringInfo(&declaration, "%s(_node%d)-[:", j == 0 ? "" : ", ",
 								 pairs[j]->source->node_number);
-				emit_inferred_identifier(&declaration, type->key.labels[0]);
+				gql_emit_identifier(&declaration, type->key.labels[0]);
 				emit_inferred_properties(&declaration, type->property_keys, property_types);
 				appendStringInfo(&declaration, "]->(_node%d)", pairs[j]->target->node_number);
 			}
 		}
-		if (declaration.len >= GQL_QUERY_MAX_BYTES)
+		if (declaration.len >= GQL_DDL_MAX_BYTES)
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					 errmsg("inferred GQL type declaration exceeds 65536 bytes")));
@@ -869,7 +1310,7 @@ infer_graph_declaration(const char *graph, Oid nsp, int metadata_columns, const 
 		elog(ERROR, "could not scan the GQL inference source");
 	types = make_inference_hash("GQL inferred types", sizeof(GqlInferredTypeKey),
 								sizeof(GqlInferredType), HASH_BLOBS, context);
-	property_types = make_inference_hash("GQL inferred property types", NAMEDATALEN,
+	property_types = make_inference_hash("GQL inferred property types", GQL_IDENTIFIER_BUFSIZE,
 										 sizeof(GqlInferredProperty), HASH_STRINGS, context);
 	row = AllocSetContextCreate(context, "GQL inference row", ALLOCSET_DEFAULT_SIZES);
 	for (;;)
@@ -897,15 +1338,21 @@ infer_graph_declaration(const char *graph, Oid nsp, int metadata_columns, const 
 }
 
 static GqlGraphDdl *
-load_graph_declaration(const char *graph, const char **source_out)
+load_graph_declaration(const char *name, const char **source_out)
 {
-	Oid			relid = gql_lock_graph(graph);
+	const char *graph = gql_resolve_graph_storage(name);
+	const char *version;
+	Oid			relid = gql_lock_graph(graph, &version, false);
 	Relation	metadata = table_open(relid, NoLock);
 	TupleDesc	desc = RelationGetDescr(metadata);
 	AttrNumber	attnum = get_attnum(relid, GQL_GRAPH_DECLARATION);
 	Form_pg_attribute attr;
 	Node	   *expr;
 
+	if (strcmp(version, GQL_FORMAT_JSONB) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GQL LIKE does not support typed open graph properties yet")));
 	if (!AttributeNumberIsValid(attnum))
 	{
 		Oid			nsp = RelationGetNamespace(metadata);
@@ -948,15 +1395,21 @@ qualify_graph_type(const GqlGraphTypeName *type)
 }
 
 static void
-execute_graph_type_ddl(const GqlGraphDdl *ddl, const char *source, const char *qualified)
+execute_graph_type_ddl(const GqlGraphDdl *ddl, const char *source, const char *qualified,
+					   bool request)
 {
 	char	   *sql;
+	bool		root = strcmp(ddl->type.schema, GQL_ROOT_TYPE_SCHEMA) == 0;
 
+	if (root)
+		lock_ddl_name(ddl->type.name, false);
 	lock_ddl_name(psprintf("%s.%s", ddl->type.schema, ddl->type.name), true);
 	if (ddl->kind == GQL_CREATE_GRAPH_TYPE)
 	{
 		HeapTuple	replaced = NULL;
 
+		if (root && OidIsValid(gql_graph_catalog_id(ddl->type.name)))
+			report_catalog_name_conflict(ddl->type.name, false, request);
 		if (ddl->conditional)
 		{
 			Oid			nsp = LookupCreationNamespace(ddl->type.schema);
@@ -1018,74 +1471,186 @@ execute_graph_type_ddl(const GqlGraphDdl *ddl, const char *source, const char *q
 	}
 	if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
 		elog(ERROR, "could not execute named GQL graph type DDL");
-}
-
-static void
-check_graph_creation_acl(void)
-{
-	AclResult	aclresult = object_aclcheck(DatabaseRelationId, MyDatabaseId,
-											GetUserId(), ACL_CREATE);
-
-	if (aclresult != ACLCHECK_OK)
-		aclcheck_error(aclresult, OBJECT_DATABASE, get_database_name(MyDatabaseId));
+	/* A SQL event trigger can run managed graph DDL under the same name lock. */
+	if (root && ddl->kind == GQL_CREATE_GRAPH_TYPE &&
+		OidIsValid(gql_graph_catalog_id(ddl->type.name)))
+		report_catalog_name_conflict(ddl->type.name, false, request);
 }
 
 static void
 check_graph_identity(const char *graph, Oid nsp)
 {
-	/* Match gql.graphs; deletion also validates the underlying storage. */
-	Oid			metadata = get_relname_relid("_graph", nsp);
-	Oid			version = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
-							  CStringGetDatum("storage_version"),
-							  ObjectIdGetDatum(get_namespace_oid("gql", false)));
-
-	if (!OidIsValid(metadata) || get_rel_relkind(metadata) != RELKIND_RELATION ||
-		get_atttype(metadata, get_attnum(metadata, "format")) != version)
+	if (!has_graph_identity(nsp))
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 				 errmsg("schema \"%s\" is not a GQL graph", graph)));
 }
 
 static bool
-skip_conditional_graph_ddl(const GqlGraphDdl *ddl)
+skip_existing_graph_create(const char *name, const char *graph, bool request)
 {
-	bool		create = ddl->kind != GQL_DROP_GRAPH;
 	Oid			nsp;
 
-	if (create)
-		check_graph_creation_acl();
-	nsp = get_namespace_oid(ddl->name, true);
+	nsp = get_namespace_oid(graph, true);
+	if (!OidIsValid(nsp) || (request && !is_catalog_graph(name, graph, nsp)))
+		return false;
+	check_graph_identity(graph, nsp);
+	check_storage_graph_name(name, graph, nsp);
+	ereport(NOTICE,
+			(errcode(ERRCODE_DUPLICATE_SCHEMA),
+			 errmsg("GQL graph \"%s\" already exists, skipping", name)));
+	return true;
+}
+
+static void
+report_missing_graph(const char *name, bool request)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+			 errmsg("GQL graph \"%s\" does not exist", name),
+			 request ? gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION) : 0));
+}
+
+static void
+check_graph_drop_acl(const char *name, Oid nsp, bool request)
+{
 	if (!OidIsValid(nsp))
+		return;
+	if (!object_ownercheck(NamespaceRelationId, nsp, GetUserId()))
 	{
-		if (!create)
-			ereport(NOTICE,
-					(errcode(ERRCODE_UNDEFINED_SCHEMA),
-					 errmsg("GQL graph \"%s\" does not exist, skipping", ddl->name)));
-		return !create;
+		if (request)
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errmsg("must be owner of GQL graph \"%s\"", name),
+					 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION)));
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_SCHEMA, get_namespace_name(nsp));
 	}
-	check_graph_identity(ddl->name, nsp);
-	if (create)
-		ereport(NOTICE,
-				(errcode(ERRCODE_DUPLICATE_SCHEMA),
-				 errmsg("GQL graph \"%s\" already exists, skipping", ddl->name)));
-	return create;
+	if (request)
+	{
+		const char *schema = get_namespace_name(nsp);
+
+		if (schema == NULL)
+			report_missing_graph(name, true);
+		gql_check_graph_read_acl(schema, nsp);
+	}
 }
 
 static Oid
-lock_replaced_graph(const char *graph)
+lock_graph_for_drop(const char *name, const char *graph, bool missing_ok, bool request)
 {
 	ObjectAddress address;
 
-	check_graph_creation_acl();
 	address = get_object_address(OBJECT_SCHEMA, (Node *) makeString(pstrdup(graph)),
 								 NULL, AccessExclusiveLock, true);
+	if (request && OidIsValid(address.objectId) &&
+		!is_catalog_graph(name, graph, address.objectId))
+	{
+		UnlockDatabaseObject(NamespaceRelationId, address.objectId, 0, AccessExclusiveLock);
+		address.objectId = InvalidOid;
+	}
 	if (OidIsValid(address.objectId))
 	{
-		check_graph_identity(graph, address.objectId);
-		if (!object_ownercheck(NamespaceRelationId, address.objectId, GetUserId()))
-			aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_SCHEMA, graph);
+		if (!request)
+		{
+			check_graph_identity(graph, address.objectId);
+			check_storage_graph_name(name, graph, address.objectId);
+		}
+		check_graph_drop_acl(name, address.objectId, request);
 	}
+	else if (!missing_ok)
+		report_missing_graph(name, request);
 	return address.objectId;
+}
+
+typedef struct GqlCatalogNameState
+{
+	char		name[GQL_IDENTIFIER_BUFSIZE];
+	Oid			graph_schema;	/* InvalidOid for a graph created within the sequence. */
+	bool		graph_exists;
+	bool		type_exists;
+} GqlCatalogNameState;
+
+static void
+annotate_catalog_request_names(List *statements, bool check_graph_state)
+{
+	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE,
+		.entrysize = sizeof(GqlCatalogNameState), .hcxt = CurrentMemoryContext};
+	HTAB	   *names = hash_create("GQL request catalog names", list_length(statements),
+									 &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+	ListCell   *cell;
+	bool		creates_graph = false;
+
+	foreach(cell, statements)
+	{
+		const GqlGraphDdl *ddl = lfirst(cell);
+		const char *name = ddl->name;
+		bool		graph_type = name == NULL;
+		GqlCatalogNameState *state;
+		bool		found;
+
+		if (graph_type)
+		{
+			if (strcmp(ddl->type.schema, GQL_ROOT_TYPE_SCHEMA) != 0)
+				continue;
+			name = ddl->type.name;
+		}
+		state = hash_search(names, name, HASH_ENTER, &found);
+		if (!found)
+		{
+			Oid			graph;
+
+			/* Serialize writable requests with other DDL on the logical name. */
+			if (!XactReadOnly)
+				lock_ddl_name(name, false);
+			graph = gql_graph_catalog_id(name);
+			state->graph_schema = OidIsValid(graph) ? get_rel_namespace(graph) : InvalidOid;
+			state->graph_exists = OidIsValid(state->graph_schema);
+			state->type_exists = has_root_graph_type(name);
+		}
+		if (graph_type)
+		{
+			if (ddl->kind == GQL_CREATE_GRAPH_TYPE && state->graph_exists)
+				report_catalog_name_conflict(name, false, true);
+			state->type_exists = ddl->kind == GQL_CREATE_GRAPH_TYPE;
+			continue;
+		}
+		if (ddl->kind == GQL_DROP_GRAPH)
+		{
+			if (state->type_exists)
+				report_catalog_name_conflict(name, true, true);
+			if (check_graph_state)
+			{
+				if (!state->graph_exists && !ddl->conditional)
+					report_missing_graph(name, true);
+				check_graph_drop_acl(name, state->graph_schema, true);
+			}
+			state->graph_exists = false;
+		}
+		else
+		{
+			if (check_graph_state)
+				check_graph_creation_acl(true);
+			if (state->type_exists)
+				report_catalog_name_conflict(name, true, true);
+			if (state->graph_exists)
+			{
+				if (ddl->conditional)
+					continue;
+				if (check_graph_state)
+				{
+					if (!ddl->replace)
+						report_existing_graph(name, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION, true);
+					check_graph_drop_acl(name, state->graph_schema, true);
+				}
+			}
+			creates_graph = true;
+			state->graph_exists = true;
+		}
+		state->graph_schema = InvalidOid;
+	}
+	/* The storage helper otherwise checks this only when a create runs. */
+	if (creates_graph && check_graph_state && !XactReadOnly)
+		check_graph_creation_helper_acl();
 }
 
 static bool
@@ -1112,7 +1677,7 @@ lock_graph_endpoint_keys(Oid nsp)
 		if (get_relname_relid("_edge_type_keys", nsp) != keys)
 			ereport(ERROR,
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("GQL graph endpoint storage changed during replacement")));
+					 errmsg("GQL graph endpoint storage changed during removal")));
 	}
 	return typed;
 }
@@ -1144,18 +1709,44 @@ lock_graph_storage_function(Relation edges, Oid nsp, const char *trigger, const 
 }
 
 static void
-drop_replaced_graph(const char *graph, Oid nsp, Oid argtype, Datum name)
+execute_storage_drop(const char *sql)
+{
+	if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
+		elog(ERROR, "could not drop GQL graph storage");
+}
+
+typedef struct GqlStorageDropContext
+{
+	ErrorContextCallback callback;
+	volatile bool direct;
+} GqlStorageDropContext;
+
+static void
+check_storage_drop_context(void *arg)
+{
+	GqlStorageDropContext *drop = arg;
+
+	/* A direct dependency error has only the executing SPI frame above us. */
+	drop->direct = error_context_stack->previous == &drop->callback;
+}
+
+static bool
+drop_graph_storage(const char *graph, Oid nsp, Oid argtype, Datum name, bool request)
 {
 	static const char *const tables[] = {"_graph", "_ids", "nodes", "edges", "_adj_base", "_adj_delta"};
 	StringInfoData sql;
 	Relation	edges;
 	bool		typed;
+	bool		retain_dependencies;
+	volatile bool retained = false;
 
 	if (SPI_execute_with_args("SELECT gql._check_graph($1)", 1, &argtype, &name, NULL,
 							  false, 0) != SPI_OK_SELECT)
-		elog(ERROR, "could not validate the replaced GQL graph");
+		elog(ERROR, "could not validate GQL graph before removal");
 	typed = lock_graph_endpoint_keys(nsp);
 	edges = table_open(get_relname_relid("edges", nsp), NoLock);
+	retain_dependencies = request &&
+		AttributeNumberIsValid(get_attnum(RelationGetRelid(edges), "_incarnation"));
 	lock_graph_storage_function(edges, nsp, "edge_adjacency", "_record_adjacency");
 	if (typed)
 		lock_graph_storage_function(edges, nsp, "00_edge_type_key", "_sync_edge_type_key");
@@ -1174,49 +1765,114 @@ drop_replaced_graph(const char *graph, Oid nsp, Oid argtype, Datum name)
 	if (typed)
 		appendStringInfo(&sql, ", %s()", quote_qualified_identifier(graph, "_sync_edge_type_key"));
 	appendStringInfo(&sql, " RESTRICT; DROP SCHEMA %s RESTRICT", quote_identifier(graph));
-	if (SPI_execute(sql.data, false, 0) != SPI_OK_UTILITY)
-		elog(ERROR, "could not drop the replaced GQL graph");
+	if (!retain_dependencies)
+		execute_storage_drop(sql.data);
+	else
+	{
+		MemoryContext context = CurrentMemoryContext;
+		ResourceOwner owner = CurrentResourceOwner;
+		GqlStorageDropContext drop = {
+			.callback = {.callback = check_storage_drop_context, .previous = error_context_stack}
+		};
+
+		drop.callback.arg = &drop;
+		BeginInternalSubTransaction(NULL);
+		MemoryContextSwitchTo(context);
+		PG_TRY();
+		{
+			error_context_stack = &drop.callback;
+			execute_storage_drop(sql.data);
+			error_context_stack = drop.callback.previous;
+			ReleaseCurrentSubTransaction();
+			MemoryContextSwitchTo(context);
+			CurrentResourceOwner = owner;
+		}
+		PG_CATCH();
+		{
+			ErrorData  *error;
+
+			MemoryContextSwitchTo(context);
+			error = CopyErrorData();
+			FlushErrorState();
+			RollbackAndReleaseCurrentSubTransaction();
+			MemoryContextSwitchTo(context);
+			CurrentResourceOwner = owner;
+			/* Do not reinterpret a DDL event trigger's exception as a storage dependency. */
+			if (!drop.direct || error->sqlerrcode != ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST ||
+				error->funcname == NULL || strcmp(error->funcname, "reportDependentObjects") != 0)
+				ReThrowError(error);
+			FreeErrorData(error);
+			retained = true;
+		}
+		PG_END_TRY();
+	}
+	if (retained)
+	{
+		Oid			metadata = get_relname_relid("_graph", nsp);
+
+		/* Preserve the backing objects for SQL dependencies but invalidate GQL identity. */
+		CreateComments(metadata, RelationRelationId, get_attnum(metadata, "format"),
+					   GQL_GRAPH_RETIRED_MARKER);
+		CommandCounterIncrement();
+	}
+	pfree(sql.data);
+	return retained;
 }
 
-Datum
-pg_gql_execute_ddl(PG_FUNCTION_ARGS)
+static void
+execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 {
-	GqlGraphDdl *ddl;
-	GqlGraphDdl *definition = NULL;
-	const char *source;
+	const GqlGraphDdl *definition = NULL;
+	const char *source = ddl->source;
 	const char *qualified = NULL;
-	Oid			replaced_graph = InvalidOid;
+	const char *graph = NULL;
+	Oid			graph_to_drop = InvalidOid;
 
-	if (PG_ARGISNULL(0))
-		ereport(ERROR,
-				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-				 errmsg("GQL DDL statement must not be null")));
-	if (toast_raw_datum_size(PG_GETARG_DATUM(0)) - VARHDRSZ > GQL_QUERY_MAX_BYTES)
-		ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("GQL DDL statement exceeds 65536 bytes")));
-	source = text_to_cstring(PG_GETARG_TEXT_PP(0));
-	ddl = gql_parse_graph_ddl(source);
 	if (ddl->name != NULL)
 	{
 		lock_ddl_name(ddl->name, false);
-		if (ddl->conditional && skip_conditional_graph_ddl(ddl))
-			PG_RETURN_VOID();
-		if (ddl->replace)
-			replaced_graph = lock_replaced_graph(ddl->name);
+		graph = graph_storage_candidate(ddl->name);
+		if (graph != ddl->name)
+			lock_ddl_name(graph, false);
+		if (ddl->kind != GQL_DROP_GRAPH && (request || ddl->replace || ddl->conditional))
+			check_graph_creation_acl(request);
+		if (request || ddl->kind != GQL_DROP_GRAPH)
+			check_graph_catalog_name(ddl->name, request);
+		if (ddl->replace || ddl->kind == GQL_DROP_GRAPH)
+		{
+			graph_to_drop = lock_graph_for_drop(ddl->name, graph, ddl->replace || ddl->conditional, request);
+			if (ddl->kind == GQL_DROP_GRAPH && !OidIsValid(graph_to_drop))
+			{
+				if (request)
+					gql_record_request_warning(GQL_STATUS_MISSING_GRAPH);
+				ereport(WARNING,
+						(errcode(GQL_STATUS_MISSING_GRAPH),
+						 errmsg("GQL graph \"%s\" does not exist, skipping", ddl->name),
+						 request ? gql_status_detail(GQL_STATUS_MISSING_GRAPH) : 0));
+				return;
+			}
+		}
+		else if (ddl->conditional && skip_existing_graph_create(ddl->name, graph, request))
+			return;
+		if (request && ddl->kind == GQL_CREATE_OPEN_GRAPH && OidIsValid(graph_to_drop))
+			check_graph_creation_helper_acl();
+		if (request && ddl->kind != GQL_DROP_GRAPH && !OidIsValid(graph_to_drop))
+		{
+			Oid			nsp = get_namespace_oid(graph, true);
+
+			if (OidIsValid(nsp) && !is_catalog_graph(ddl->name, graph, nsp))
+				graph = allocate_graph_retry_alias(ddl->name);
+		}
 	}
 	if (ddl->type.name != NULL)
 		qualified = qualify_graph_type(&ddl->type);
 
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "could not connect to SPI for GQL DDL");
-
 	if (ddl->kind == GQL_CREATE_GRAPH_TYPE || ddl->kind == GQL_DROP_GRAPH_TYPE)
-		execute_graph_type_ddl(ddl, source, qualified);
+		execute_graph_type_ddl(ddl, source, qualified, request);
 	else
 	{
 		Oid			argtype = TEXTOID;
-		Datum		name = CStringGetTextDatum(ddl->name);
+		Datum		name = CStringGetTextDatum(graph);
 		Oid			array_oid = InvalidOid;
 
 		if (ddl->kind == GQL_CREATE_GRAPH_OF_TYPE)
@@ -1232,15 +1888,31 @@ pg_gql_execute_ddl(PG_FUNCTION_ARGS)
 		else if (ddl->kind == GQL_CREATE_GRAPH_LIKE)
 			definition = load_graph_declaration(ddl->like_graph, &source);
 
-		if (OidIsValid(replaced_graph))
-			drop_replaced_graph(ddl->name, replaced_graph, argtype, name);
-		if (SPI_execute_with_args(ddl->kind == GQL_DROP_GRAPH
-								  ? "SELECT gql.drop_graph($1)" : "SELECT gql.create_graph($1)",
-								  1, &argtype, &name, NULL, false, 0) != SPI_OK_SELECT)
-			elog(ERROR, "could not execute GQL graph DDL");
+		if (OidIsValid(graph_to_drop) &&
+			drop_graph_storage(graph, graph_to_drop, argtype, name, request) &&
+			ddl->kind != GQL_DROP_GRAPH)
+		{
+			graph = allocate_graph_retry_alias(ddl->name);
+			name = CStringGetTextDatum(graph);
+		}
+		if (ddl->kind != GQL_DROP_GRAPH)
+		{
+			Oid			types[] = {TEXTOID, TEXTOID, BOOLOID, BOOLOID};
+			Datum		args[] = {name, CStringGetTextDatum(ddl->name),
+				BoolGetDatum(!ddl->conditional && !ddl->replace), BoolGetDatum(request)};
+			bool		typed_open = ddl->kind == GQL_CREATE_OPEN_GRAPH && (request || gql_typed_open_graphs);
+			const char *sql = typed_open && request ?
+				"SELECT gql._create_graph_storage($1, $2, '" GQL_FORMAT_TYPED_INCARNATION "', $3, $4)" :
+				typed_open ?
+				"SELECT gql._create_graph_storage($1, $2, '" GQL_FORMAT_TYPED_DIRECTION "', $3, $4)" :
+				"SELECT gql._create_graph_storage($1, $2, '" GQL_FORMAT_JSONB "', $3, $4)";
+
+			if (SPI_execute_with_args(sql, lengthof(types), types, args, NULL, false, 0) != SPI_OK_SELECT)
+				elog(ERROR, "could not create GQL graph");
+		}
 		if (OidIsValid(array_oid))
 		{
-			const char *metadata = quote_qualified_identifier(ddl->name, "_graph");
+			const char *metadata = quote_qualified_identifier(graph, "_graph");
 			char	   *sql;
 			Oid			relid;
 
@@ -1248,7 +1920,7 @@ pg_gql_execute_ddl(PG_FUNCTION_ARGS)
 			sql = psprintf("ALTER TABLE %s ADD COLUMN graph_type %s[]", metadata, qualified);
 			if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
 				elog(ERROR, "could not bind GQL graph type");
-			relid = get_relname_relid("_graph", get_namespace_oid(ddl->name, false));
+			relid = get_relname_relid("_graph", get_namespace_oid(graph, false));
 			if (get_atttype(relid, get_attnum(relid, "graph_type")) != array_oid)
 				ereport(ERROR,
 						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -1256,12 +1928,56 @@ pg_gql_execute_ddl(PG_FUNCTION_ARGS)
 		}
 		if (definition != NULL)
 		{
-			add_type_check(ddl->name, definition->node_types, false);
-			add_type_check(ddl->name, definition->edge_types, true);
-			add_endpoint_checks(ddl->name, definition->edge_types);
-			store_graph_declaration(ddl->name, source);
+			add_type_check(graph, definition->node_types, false);
+			add_type_check(graph, definition->edge_types, true);
+			add_endpoint_checks(graph, definition->edge_types);
+			store_graph_declaration(graph, source);
 		}
 	}
+}
+
+Datum
+pg_gql_execute_ddl(PG_FUNCTION_ARGS)
+{
+	List	   *statements;
+	ListCell   *cell;
+	bool		sequence;
+	bool		request = gql_claim_catalog_request();
+	int			max_bytes = request ? GQL_QUERY_MAX_BYTES : GQL_DDL_MAX_BYTES;
+
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("GQL DDL statement must not be null")));
+	if (toast_raw_datum_size(PG_GETARG_DATUM(0)) - VARHDRSZ > max_bytes)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("GQL DDL statement exceeds %d bytes", max_bytes)));
+	statements = gql_parse_graph_ddl_sequence(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	sequence = list_length(statements) > 1;
+	if (request && (XactReadOnly || sequence))
+		annotate_catalog_request_names(statements, XactReadOnly || gql_is_open_graph_ddl_sequence(statements));
+	if (XactReadOnly)
+		ereport(ERROR,
+				(errcode(GQL_STATUS_READ_ONLY_TRANSACTION),
+				 errmsg("cannot modify the GQL catalog in a read-only transaction"),
+				 request ? gql_status_detail(GQL_STATUS_READ_ONLY_TRANSACTION) : 0));
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "could not connect to SPI for GQL DDL");
+	if (sequence)
+		PushCopiedSnapshot(GetActiveSnapshot());
+	foreach(cell, statements)
+	{
+		if (cell != list_head(statements))
+		{
+			/* Later clauses see this statement's earlier changes, also in read-only SPI calls. */
+			CommandCounterIncrement();
+			UpdateActiveSnapshotCommandId();
+		}
+		execute_graph_ddl(lfirst(cell), request);
+	}
+	if (sequence)
+		PopActiveSnapshot();
 	SPI_finish();
 	PG_RETURN_VOID();
 }

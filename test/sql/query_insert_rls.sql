@@ -183,7 +183,7 @@ DO $$
 DECLARE
     statement constant text :=
         'MATCH (a)-[e:WITNESS]->(b) WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 3
-         INSERT (a)-[:COPY {tenant: $tenant}]->(b) RETURN GRAPH_ID(e), e.evidence';
+         INSERT (a)-[:`COPY` {tenant: $tenant}]->(b) RETURN GRAPH_ID(e), e.evidence';
     params constant jsonb := '{"tenant":"gql_insert_tenant"}';
     before_id bigint := currval('insert_tenants.id_seq');
 BEGIN

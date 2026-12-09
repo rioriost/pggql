@@ -41,10 +41,12 @@ and graph type declarations remain design targets.
 [Phase 2i](phase_2i_property_constraints_en.md) adds label-scoped type and
 required-property rules through native PostgreSQL CHECKs. It does not add
 graph-schema DDL, a separate catalog, or a typed record layout.
-[Phase 2j](phase_2j_fixed_paths_en.md) adds up to eight fixed edge terms in
-read MATCH, with per-hop bindings, mixed directions and invoker SQL joins.
-[Phase 2k](phase_2k_connected_patterns_en.md) allows up to four connected fixed
-patterns in one read MATCH, with shared entity variables and per-path metadata.
+[Phase 2j](phase_2j_fixed_paths_en.md) adds fixed read paths with per-hop
+bindings, mixed directions and invoker SQL joins. Non-selective `gql.request`
+paths can exceed 128 written terms; direct SQL paths retain the 64-term limit.
+[Phase 2k](phase_2k_connected_patterns_en.md) combines fixed patterns with
+shared entity variables and per-path metadata. Non-selective public requests
+can exceed the direct SQL totals of 128 patterns and 128 written edge terms.
 [Phase 2l](phase_2l_either_direction_en.md) lets fixed read patterns match stored
 directed edges in either orientation, without changing storage.
 [Phase 2m](phase_2m_boolean_where_en.md) adds Boolean predicates with SQL
@@ -61,7 +63,7 @@ Full GQL, graph-specific CBO, Custom Scan and SQL/PGQ below remain targets.
 2. **Efficient multi-hop traversal:** Make adjacency enumeration a primitive, avoiding unnecessary chains of relational joins.
 3. **High-concurrency, high-frequency I/O:** Support concurrent traversal and edge inserts/deletes, including hot, high-degree vertices.
 4. **PostgreSQL transaction semantics:** Make SQL and GQL writes participate in the same transactions, snapshots, WAL, and recovery process.
-5. **Standards-oriented language integration:** Prioritize ISO GQL while sharing graph operations, statistics, and optimization with SQL/PGQ.
+5. **ISO GQL compatibility first:** Where language behavior conflicts, follow ISO/IEC 39075:2024 and applicable corrigenda before existing behavior or performance targets. Derive the [Lean reference model](../formal/README.md) directly from ISO to prove design properties and verify engine behavior. Prioritize §24.2 minimum conformance. Lean modeling and proofs are long-term work, not Phase 2 exit criteria. Document implementation-defined choices and extensions. Share graph operations, statistics, and optimization with SQL/PGQ where appropriate.
 6. **Operational compatibility:** Preserve PostgreSQL backup, PITR, replication, monitoring, and VACUUM expectations.
 7. **Incremental adoption:** Minimize PostgreSQL core changes and identify any upstream work explicitly.
 8. **Good performance by default:** Let the engine choose execution strategies based on query shape, statistics, and measurements, without requiring opt-in tuning. Keep the ordinary plan when the benefit is uncertain, and validate the write and storage costs before making workload-specific indexes a default.

@@ -25,18 +25,18 @@ step "a_begin" { BEGIN; }
 step "a_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND n.value = 0 SET n.value = 1 RETURN n.value')
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND n.`value` = 0 SET n.`value` = 1 RETURN n.`value`')
     AS t(value jsonb);
 }
 step "a_edge_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH ()-[e:LINK]->() SET e.value = 1 RETURN e.value') AS t(value jsonb);
+    'MATCH ()-[e:LINK]->() SET e.`value` = 1 RETURN e.`value`') AS t(value jsonb);
 }
 step "a_shortest_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH ()-[e:RACE]->(b) WHERE GRAPH_ID(b) = 2 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+    'MATCH ()-[e:RACE]->(b) WHERE GRAPH_ID(b) = 2 SET e.`value` = 1 RETURN e.`value`') AS t(value jsonb);
 }
 step "a_relabel"
 {
@@ -45,7 +45,7 @@ step "a_relabel"
 step "a_fixed_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH ()-[e:FIXED_RACE]->() WHERE GRAPH_ID(e) = 14 SET e.value = 1 RETURN e.value') AS t(value jsonb);
+    'MATCH ()-[e:FIXED_RACE]->() WHERE GRAPH_ID(e) = 14 SET e.`value` = 1 RETURN e.`value`') AS t(value jsonb);
 }
 step "a_incident_insert"
 {
@@ -60,81 +60,81 @@ step "b_rr" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
 step "b_read"
 {
   SELECT value FROM gql.query('gql_native',
-    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.value') AS t(value jsonb);
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN n.`value`') AS t(value jsonb);
 }
 step "b_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND CAST(n.value AS INTEGER) = 0 SET n.value = 2 RETURN n.value')
+    'MATCH (n) WHERE GRAPH_ID(n) = 1 AND CAST(n.`value` AS INTEGER) = 0 SET n.`value` = 2 RETURN n.`value`')
     AS t(value jsonb);
 }
 step "b_path_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH (n WHERE n.value = 0)-[:LINK]->() WHERE GRAPH_ID(n) = 1
-     SET n.value = 2 RETURN n.value') AS t(value jsonb);
+    'MATCH (n WHERE n.`value` = 0)-[:LINK]->() WHERE GRAPH_ID(n) = 1
+     SET n.`value` = 2 RETURN n.`value`') AS t(value jsonb);
 }
 step "b_edge_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH (a)-[e:LINK WHERE e.value = 0]-(b), (b)-[e]-(a)
-     WHERE GRAPH_ID(a) = 2 SET e.value = 2 RETURN e.value') AS t(value jsonb);
+    'MATCH (a)-[e:LINK WHERE e.`value` = 0]-(b), (b)-[e]-(a)
+     WHERE GRAPH_ID(a) = 2 SET e.`value` = 2 RETURN e.`value`') AS t(value jsonb);
 }
 step "b_copy"
 {
   SELECT source_value, edge_value, ((path).nodes[1]).properties->'value' AS matched_node,
          ((path).edges[1]).properties->'value' AS prior_edge
   FROM gql.execute('gql_native',
-    'MATCH p = (a)-[e:LINK]->() SET e.from_node = a.value, e.from_edge = CAST(e.value AS INTEGER)
+    'MATCH p = (a)-[e:LINK]->() SET e.from_node = a.`value`, e.from_edge = CAST(e.`value` AS INTEGER)
      RETURN e.from_node, e.from_edge, p') AS t(source_value jsonb, edge_value jsonb, path gql.path_value);
 }
 step "b_quantified_update"
 {
   SELECT value FROM gql.execute('gql_native',
-     'MATCH WALK (n WHERE n.value = 0)-[:LINK]->' || chr(123) || '1' || chr(125) || '()
-      WHERE GRAPH_ID(n) = 1 SET n.value = 2 RETURN n.value') AS t(value jsonb);
+     'MATCH WALK (n WHERE n.`value` = 0)-[:LINK]->' || chr(123) || '1' || chr(125) || '()
+      WHERE GRAPH_ID(n) = 1 SET n.`value` = 2 RETURN n.`value`') AS t(value jsonb);
 }
 step "b_quantified_correlated_update"
 {
   SELECT value FROM gql.execute('gql_native',
-     'MATCH p = (n)-[:LINK WHERE n.value = 0 AND PATH_LENGTH(p) = 1]->' ||
+     'MATCH p = (n)-[:LINK WHERE n.`value` = 0 AND PATH_LENGTH(p) = 1]->' ||
       chr(123) || '1' || chr(125) || '()
-      WHERE GRAPH_ID(n) = 1 SET n.value = 2 RETURN n.value') AS t(value jsonb);
+      WHERE GRAPH_ID(n) = 1 SET n.`value` = 2 RETURN n.`value`') AS t(value jsonb);
 }
 step "b_deferred_hop_update"
 {
   SELECT value FROM gql.execute('gql_native',
-     'MATCH WALK p = ()<-[:LINK WHERE n.value = 0 AND PATH_LENGTH(p) = 1]-' ||
+     'MATCH WALK p = ()<-[:LINK WHERE n.`value` = 0 AND PATH_LENGTH(p) = 1]-' ||
       chr(123) || '1' || chr(125) || '(n)
-      WHERE GRAPH_ID(n) = 1 SET n.value = 2 RETURN n.value') AS t(value jsonb);
+      WHERE GRAPH_ID(n) = 1 SET n.`value` = 2 RETURN n.`value`') AS t(value jsonb);
 }
 step "b_deferred_repeat_update"
 {
   SELECT value FROM gql.execute('gql_native',
-     'MATCH WALK p = () ( ()<-[:LINK]-() WHERE n.value = 0 AND PATH_LENGTH(p) = 1)' ||
+     'MATCH WALK p = () ( ()<-[:LINK]-() WHERE n.`value` = 0 AND PATH_LENGTH(p) = 1)' ||
       chr(123) || '1' || chr(125) || '(n)
-      WHERE GRAPH_ID(n) = 1 SET n.value = 2 RETURN n.value') AS t(value jsonb);
+      WHERE GRAPH_ID(n) = 1 SET n.`value` = 2 RETURN n.`value`') AS t(value jsonb);
 }
 step "b_quantified_copy"
 {
   SELECT old_edge, edge_value FROM gql.execute('gql_native',
      'MATCH WALK (a)-[e:LINK]->(b)-[:LINK]->' || chr(123) || '0' || chr(125) || '(b)
-      WHERE a.value = 0 SET e.previous = e.value, e.value = 2
-      RETURN e.previous, e.value') AS t(old_edge jsonb, edge_value jsonb);
+      WHERE a.`value` = 0 SET e.previous = e.`value`, e.`value` = 2
+      RETURN e.previous, e.`value`') AS t(old_edge jsonb, edge_value jsonb);
 }
 step "b_shortest_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH ANY SHORTEST WALK (a)-[e:RACE]->(WHERE e.value = 0)-[:TAIL]->' ||
+    'MATCH ANY SHORTEST WALK (a)-[e:RACE]->(WHERE e.`value` = 0)-[:TAIL]->' ||
       chr(123) || '0,1' || chr(125) || '(z)
-     WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(z) = 2 SET e.value = 2 RETURN e.value') AS t(value jsonb);
+     WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(z) = 2 SET e.`value` = 2 RETURN e.`value`') AS t(value jsonb);
 }
 step "b_any_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH ANY 2 WALK (a)-[e:RACE]->(WHERE e.value = 0)-[:TAIL]->' ||
+    'MATCH ANY 2 WALK (a)-[e:RACE]->(WHERE e.`value` = 0)-[:TAIL]->' ||
       chr(123) || '0,1' || chr(125) || '(z)
-     WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(z) = 2 SET e.value = 2 RETURN e.value') AS t(value jsonb);
+     WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(z) = 2 SET e.`value` = 2 RETURN e.`value`') AS t(value jsonb);
 }
 step "b_shortest_read"
 {
@@ -143,7 +143,7 @@ step "b_shortest_read"
 step "b_fixed_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH SHORTEST 1 ()-[e:FIXED_RACE]->(WHERE e.value = 0) SET e.value = 2 RETURN e.value')
+    'MATCH SHORTEST 1 ()-[e:FIXED_RACE]->(WHERE e.`value` = 0) SET e.`value` = 2 RETURN e.`value`')
     AS t(value jsonb);
 }
 step "b_fixed_join_update"
@@ -151,21 +151,21 @@ step "b_fixed_join_update"
   SELECT value FROM gql.execute('gql_native',
     'MATCH SHORTEST 1 (a)-[e:FIXED_RACE]->(b),
            (a)-[f:FIXED_RACE]->(b)
-     WHERE GRAPH_ID(e) = GRAPH_ID(f) AND e.value = 0 SET e.value = 2 RETURN e.value') AS t(value jsonb);
+     WHERE GRAPH_ID(e) = GRAPH_ID(f) AND e.`value` = 0 SET e.`value` = 2 RETURN e.`value`') AS t(value jsonb);
 }
 step "b_fixed_correlated_update"
 {
   SELECT value FROM gql.execute('gql_native',
     'MATCH seed = (ref:Source),
-           SHORTEST 1 ()-[e:FIXED_RACE WHERE e.value = 0]->()
-     WHERE ref.value = 0 AND NODE_IDS(seed) = $source SET e.value = 2 RETURN e.value', jsonb_build_object('source', ARRAY[1])) AS t(value jsonb);
+           SHORTEST 1 ()-[e:FIXED_RACE WHERE e.`value` = 0]->()
+     WHERE ref.`value` = 0 AND NODE_IDS(seed) = $source SET e.`value` = 2 RETURN e.`value`', jsonb_build_object('source', ARRAY[1])) AS t(value jsonb);
 }
 step "b_fixed_forward_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH SHORTEST 1 ()-[e:FIXED_RACE WHERE e.value = 0]->(),
+    'MATCH SHORTEST 1 ()-[e:FIXED_RACE WHERE e.`value` = 0]->(),
            seed = (ref:Source)
-     WHERE ref.value = 0 AND NODE_IDS(seed) = $source SET e.value = 2 RETURN e.value', jsonb_build_object('source', ARRAY[1])) AS t(value jsonb);
+     WHERE ref.`value` = 0 AND NODE_IDS(seed) = $source SET e.`value` = 2 RETURN e.`value`', jsonb_build_object('source', ARRAY[1])) AS t(value jsonb);
 }
 step "b_fixed_read"
 {
@@ -174,8 +174,8 @@ step "b_fixed_read"
 step "b_fixed_witness_update"
 {
   SELECT value FROM gql.execute('gql_native',
-    'MATCH SHORTEST 1 (ref:Source)-[e:FIXED_RACE WHERE e.value = ref.value]->()
-     SET e.value = 2 RETURN e.value') AS t(value jsonb);
+    'MATCH SHORTEST 1 (ref:Source)-[e:FIXED_RACE WHERE e.`value` = ref.`value`]->()
+     SET e.`value` = 2 RETURN e.`value`') AS t(value jsonb);
 }
 step "b_delete_pair"
 {
@@ -186,27 +186,27 @@ step "b_delete_pair"
 step "b_quantified_edit_pair"
 {
   SELECT n FROM gql.execute('gql_native',
-    'MATCH ANY SHORTEST (ref:Source)-[e:FIXED_RACE WHERE e.value = ref.value]->()-[:TAIL]->' ||
+    'MATCH ANY SHORTEST (ref:Source)-[e:FIXED_RACE WHERE e.`value` = ref.`value`]->()-[:TAIL]->' ||
       chr(123) || '0' || chr(125) || '(z), (ref)-[f:FIXED_RACE]->(z)
-     WHERE GRAPH_ID(f) = 15 SET e.value = 2, f.value = 3 RETURN COUNT(*)') AS t(n bigint);
+     WHERE GRAPH_ID(f) = 15 SET e.`value` = 2, f.`value` = 3 RETURN COUNT(*)') AS t(n bigint);
 }
 step "b_fixed_page_update"
 {
   SELECT ((path).edges[1]).properties->'value' AS value FROM gql.execute('gql_native',
-    'MATCH p = ()-[e:FIXED_RACE WHERE e.value = 0]->() ORDER BY GRAPH_ID(e) LIMIT 1
-     SET e.value = 2 RETURN p') AS t(path gql.path_value);
+    'MATCH p = ()-[e:FIXED_RACE WHERE e.`value` = 0]->() ORDER BY GRAPH_ID(e) LIMIT 1
+     SET e.`value` = 2 RETURN p') AS t(path gql.path_value);
 }
 step "b_label_update"
 {
   SELECT value FROM gql.execute('gql_native',
     'MATCH WALK (n:Source|Alt) ((alias:!Blocked))-[:LINK|OTHER]->' || chr(123) || '1' || chr(125) || '()
-     SET alias.value = 2 RETURN n.value') AS t(value jsonb);
+     SET alias.`value` = 2 RETURN n.`value`') AS t(value jsonb);
 }
 step "b_labeled_where_update"
 {
   SELECT value FROM gql.execute('gql_native',
     'MATCH WALK (n:Source|Alt)-[:LINK|OTHER]->' || chr(123) || '1' || chr(125) || '()
-     WHERE n IS NOT LABELED Blocked SET n.value = 2 RETURN n.value') AS t(value jsonb);
+     WHERE n IS NOT LABELED Blocked SET n.`value` = 2 RETURN n.`value`') AS t(value jsonb);
 }
 step "b_detach"
 {

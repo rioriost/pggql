@@ -67,7 +67,7 @@ SELECT *
 FROM gql.query(
     'query_example',
     'MATCH TRAIL p = (a)-[:KNOWS]->{0,3}(b)
-     WHERE GRAPH_ID(a) = $start AND PATH_LENGTH(p) <> 0
+     WHERE GRAPH_ID(a) = $"start" AND PATH_LENGTH(p) <> 0
      RETURN PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p)',
     '{"start":1}'
 ) AS q(hops integer, node_ids gql.graphid[], edge_ids gql.graphid[]);
@@ -146,7 +146,7 @@ read returns a longer path. The limit applies to parameters, not result arrays.
 Whole-value JSON null/NULL becomes SQL NULL, so `=` and `<>` do not select it.
 Wrong scalar/element types use `42804`, fractional/nonpositive IDs use `22023`,
 integer overflow uses `22003`, and arrays above 65 elements use `54000`.
-Missing referenced parameters retain `22023`.
+Missing referenced parameters report `42000` before execution.
 
 The arrays are scoped to the graph argument: they do not carry a graph tag,
 properties, stored edge orientations or a live/durable path handle.

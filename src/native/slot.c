@@ -14,7 +14,7 @@ typedef struct GqlTupleSlot
 	HeapTuple	logical;
 	int			ncopies;
 	uint8		kind;
-	void	   *copies[3];
+	void	   *copies[4];
 } GqlTupleSlot;
 
 static void

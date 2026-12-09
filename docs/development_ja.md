@@ -28,8 +28,12 @@ Apple 推奨 Linux カーネルをダウンロードする場合がある。
 | コマンド | 動作 |
 | --- | --- |
 | `make help` | ローカルコマンドを表示。実行基盤とホスト PostgreSQL は不要 |
-| `make image` | 開発イメージをビルドし、拡張をインストール |
-| `make test` | ビルドし、新規の非公開クラスタで PGXS `installcheck` を実行 |
+| `make image` | 拡張をインストールした開発イメージをビルドして保持 |
+| `make test-base-image TEST_BASE_IMAGE=...` | 反復テスト用にツールチェーンだけのイメージを作成して保持 |
+| `make test` | 新規の非公開クラスタで PGXS `installcheck` を実行。一時イメージは削除し、`TEST_BASE_IMAGE` を指定した場合は再利用 |
+| `make test-formal-engine` | [版を固定した Lean](../formal/README.md) を使い、新規の非公開クラスタで参照モデルと実装の結果を比較 |
+| `make test-unicode UNICODE_DATA_DIR=...` | Unicode 16.0 の正規化・完全な大小文字変換と `gql.request` の識別子境界・十進数字を検証 |
+| `make test-uca UNICODE_DATA_DIR=...` | Trixie を使い、`gql.uca_compare` で ICU の CLDR 46 ルート照合の順序と Unicode 16.0 の正準等価性を検証 |
 | `make bench-expand` | 作成した合成グラフで[2つの展開経路を比較測定](phase_2o_expand_benchmark_ja.md) |
 | `make bench-rls` | 作成した合成グラフで[ノード・エッジ RLS のコストを測定](phase_2r_rls_benchmark_ja.md) |
 | `make compare-images` / `make compare-smoke` | [Neo4j・Apache AGE の ARM64 環境](engine_comparison_ja.md)を準備し、同じ条件で最短経路を確認 |
@@ -42,12 +46,40 @@ Apple 推奨 Linux カーネルをダウンロードする場合がある。
 
 状態上限と旧設定からの移行は[最短経路の公開仕様](phase_2d_shortest_ja.md#実行方式と資源制限)を参照。
 
+`make test-unicode` では、公式の [Unicode 16.0.0 UCD](https://www.unicode.org/Public/16.0.0/ucd/) から
+`DerivedCoreProperties.txt`、`NormalizationTest.txt`、`SpecialCasing.txt`、`UnicodeData.txt` をローカルの同じ
+ディレクトリに置き、そのパスを `UNICODE_DATA_DIR` に指定する。Python 3.9 以降を使用し、
+入力ファイルを固定の SHA-256 ダイジェストで検査する。XID ヘッダーを変更せずに再生成結果と
+比較する。使い捨ての UTF-8 PostgreSQL クラスタで正規化と文脈によらない完全な大小文字変換を
+検査する（U+0000 を含む文字列でも検査する）。また、各 XID 範囲の両端とその直前・直後の
+文字を区切りなし別名の先頭・後続に置いた場合の受理・拒否を確認し、
+十進数字の値を `UnicodeData.txt` と照合する。
+UTS #10 の照合順序は対象外。
+
+`make test-uca` では、Unicode 16.0 の `NormalizationTest.txt` と同じディレクトリに CLDR 46 の
+[`CollationTest_CLDR_NON_IGNORABLE.txt`](https://raw.githubusercontent.com/unicode-org/cldr/release-46/common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)
+を置く。このターゲットでも入力ファイルの SHA-256 ダイジェストを検査する。
+UCA の3レベルの重みに加え、使い捨て DB の既定の ICU 照合順序が異なっていても、
+GQL がコードポイント順で比較することを確認する。
+同期する3つの Unicode 規格・附属書にわたる検証には、ICU 76.1 を備えた PostgreSQL 18.7 Trixie を
+基準とする。既定の Bookworm イメージは ICU データが古いため、この検証には使わない。
+
+```sh
+make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-trixie \
+  PG_IMAGE=docker.io/library/postgres:18.7-trixie
+make test test-unicode test-uca UNICODE_DATA_DIR=/path/to/data \
+  TEST_BASE_IMAGE=pggql-test-base:pg18-trixie
+```
+
+ICU 対応の PostgreSQL に対してネイティブビルドする場合は、対応する ICU の開発用ヘッダーと
+ライブラリ（Debian では `libicu-dev`）も必要。開発イメージでは自動で導入する。
+
 `make psql` では `CREATE EXTENSION pg_gql;` を実行してから `gql.version()` を呼ぶ。
 `\q` で終了すると、クラスタを停止してコンテナを削除する。
 今回の雛形には永続的な開発 DB を設けていない。
 
-イメージはソースのスナップショットを保持するため、編集後は再ビルドする。
-ソースディレクトリは bind mount せず、バイナリと回帰試験出力はコンテナ内に置く。
+`make shell` で使う開発イメージには、ビルド時点のソースが入る。
+バイナリと回帰試験出力はコンテナ内に置く。
 失敗時はサーバーログ、SQL／isolation の差分、TAP ログの末尾を表示し、非ゼロで終了する。
 対話的に調査するときは `make shell` の後に以下を実行する。
 
@@ -62,20 +94,41 @@ shell を終了するまでコンテナを保持する。回帰試験出力は
 
 ## 分離と資源
 
-ビルド・実行時の VM 資源は既定で 2 CPU、2 GiB。
+テストゲストの VM 資源は既定で 2 CPU、2 GiB。
 
 ```sh
 make test CPUS=4 MEMORY=4g
-make test IMAGE=pggql-dev:my-worktree
+make test TEST_BASE_IMAGE=pggql-test-base:pg18-bookworm
 ```
 
-既存コンテナを置き換えないよう、コンテナ ID は自動採番する。
-複数 worktree の同時作業では異なる `IMAGE` タグを使う。
-今回の雛形では同一タグを対象とした同時ビルドを直列化しない。
+テストイメージのビルドでは既存の BuildKit の CPU・メモリ割り当てを使う。
+ビルダーが存在しない場合は Apple Container の既定値を使う。
+
+### テストイメージの保持方針
+
+`make test`、`make test-formal-engine`、`make test-unicode`、`make test-uca` は、
+既定では実行ごとに固有の `pggql-test` タグでツールチェーンだけのイメージを作る。
+現行のソースとテスト入力を読取り専用でマウントし、使い捨てゲスト内にコピーして
+ビルド・インストールした後に `postgres` でテストする。テストの成否に関わらず、
+ゲスト削除後に一時タグだけを削除する。強制終了などで後片付けできなかった場合は、
+`container list -a` で該当ゲストがいないことを確認し、報告された一時タグを
+完全指定して `container image delete` する。共有資源の一括削除は行わない。
+
+反復検証では、PostgreSQL とディストリビューションの組み合わせごとに
+`make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-bookworm` などで
+キャッシュを1件用意し、同じタグをテストに渡す。既存の互換開発イメージも指定できる。
+この方式では指定したイメージが PostgreSQL と ICU のバージョンを決める。
+`PG_IMAGE` はイメージをビルドするときだけ有効。再利用時は BuildKit を呼び出さず、
+指定タグも削除しない。
+`make image`、対話調査、ベンチマーク用のイメージは従来どおり保持する。
+複数 worktree が保持用の開発イメージを作る場合は `IMAGE` タグを分ける。
+テストゲスト名と一時タグは実行ごとに異なる。`container system df` ではイメージと
+コンテナの使用量が別々に表示される。レイヤーは共有されたりビルダーキャッシュに残ったり
+するため、タグ削除で表示サイズ分の空き容量が戻るとは限らない。
 
 テストはイメージ内の `postgres` OS ユーザーで実行する。
 ローカルソケット認証の `trust` は**使い捨ての非公開テスト VM 内のみ**に限定し、
-TCP 待受けを無効化し、ポートとホストディレクトリを公開しない。
+TCP 待受けを無効化し、ポートや書込み可能なホストディレクトリを公開しない。
 SQL／isolation クラスタはホスト認証を拒否し、TAP のレプリケーションには非公開 Unix socket を使う。
 耐久性設定（`fsync`）は有効のままにする。
 永続 DB や本番サーバーにこの設定を流用しない。

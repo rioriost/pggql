@@ -1,9 +1,14 @@
 # Phase 2l: 保存方向を問わない固定長 MATCH
 
-固定長の読取り `MATCH` で `(a)-[e]-(b)` を指定すると、保存された有向エッジを
-どちら向きにも照合できる。`-[e]->` や `<-[e]-` と混在でき、カンマ区切りの
-連結パターンにも使える。上限は従来どおり最大4パターン、全体で8エッジ項。
-エッジの変数名とラベルは引き続き省略できる。
+ISO/IEC 39075:2024 §16.7・§22.3 は、`<-[e]->`（左右いずれかの有向）と
+`-[e]-`（無向を含む任意方向）を区別する。有向辺のみを格納するグラフでは同じ辺に照合する。
+[型付き開放グラフ](phase_2g_property_types_ja.md#型付き開放グラフ)の選別を伴わない固定長の
+読取りでは、任意方向の形式だけが格納済みの無向辺にも照合する。
+`MATCH` は `-[e]->`、`<-[e]-` のほか、変数束縛や
+ラベルを付けない `->`、`<-`、`<->`、`-` の短縮形も受け付ける。固定長と量化の
+どちらでも従来のグラフ上で混在できる。チルダを含む形式は未対応。
+[Lean との比較](../formal/README.md)で方向の意味論をモデルと比較し、
+[SQL 回帰試験](../test/sql/query_graph_ddl.sql)で無向辺を含む混在グラフの固定長読取りを確認する。
 
 ```sql
 SELECT gql.create_graph('either_example');
@@ -14,7 +19,7 @@ SELECT gql.create_edge('either_example', '1', '2', 'KNOWS');
 SELECT * FROM gql.query(
     'either_example',
     'MATCH p = (a)-[:KNOWS]-(b)
-     WHERE GRAPH_ID(a) = $start
+     WHERE GRAPH_ID(a) = $"start"
      RETURN b.name, NODE_IDS(p), EDGE_IDS(p)',
     '{"start":2}'
 ) AS q(neighbor jsonb, nodes gql.graphid[], edges gql.graphid[]);
@@ -31,7 +36,7 @@ SELECT * FROM gql.query(
 できる。どちらの向きでも、エッジと両端点には呼出し元の RLS と文 Snapshot が適用される。
 `max_rows` が制限するのは DISTINCT 後の返却行数であり、結合の作業量ではない。
 
-無向エッジを保存する機能は追加せず、保存形式も変更しない。
-Phase 2s では[有界の量化パス](phase_2b_paths_ja.md)にも保存方向を問わない形式を追加した。
-[SET／REMOVE／DELETE](phase_2e_mutations_ja.md) の照合にもこの形式を使える。
-INSERT で作成するエッジには引き続き向きの指定が必要。
+有向辺を対象とする SQL の `gql.walk` は、圧縮隣接リストを使う場合も無向辺を除外する。
+Phase 2s では従来のグラフ上で[有界の量化パス](phase_2b_paths_ja.md)にも保存方向を問わない
+形式を追加し、[SET／REMOVE／DELETE](phase_2e_mutations_ja.md) の照合にも使える。
+型付き開放グラフは引き続き SQL からロードし、GQL の `INSERT` や量化・選別を伴う照合は未対応。

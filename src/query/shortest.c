@@ -914,7 +914,7 @@ gql_execute_shortest(GqlQuery *query, GqlQueryPlan *plan, int max_states, int *s
 	GqlShortestPlan *shortest = plan->shortest;
 	GqlShortestBfsSelection selection = gql_shortest_bfs_selection(query, pattern);
 	int64		path_limit = gql_selector_path_limit(pattern->selector, pattern->selector_count);
-	bool		empty = path_limit == 0 ||
+	bool		empty = plan->empty_initial_input || path_limit == 0 ||
 		(pattern->selector == GQL_SELECT_COUNTED_GROUPS && pattern->selector_count == 0);
 	GqlBfsOutput output = GQL_BFS_WITNESSES;
 	MemoryContext context;
@@ -934,7 +934,8 @@ gql_execute_shortest(GqlQuery *query, GqlQueryPlan *plan, int max_states, int *s
 			query->grouping == GQL_GROUP_NONE && !gql_has_page(&query->input_page) ?
 			GQL_BFS_DISTINCT_SCALARS : GQL_BFS_SCALAR_ROWS;
 	*states = 0;
-	if (!query->requires_shortest_bfs && selection == GQL_BFS_COUNTED && path_limit >= max_states)
+	if (!plan->empty_initial_input && !query->requires_shortest_bfs &&
+		selection == GQL_BFS_COUNTED && path_limit >= max_states)
 		/* Even a seed and the quota could not fit; enumerate without a probe. */
 		return false;
 

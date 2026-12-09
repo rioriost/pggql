@@ -8,7 +8,7 @@ column definition. The DDL participates in the caller's transaction.
 
 ```sql
 SELECT gql.execute_ddl($gql$
-    CREATE GRAPH directory {
+    CREATE GRAPH "directory" {
         (:Person {name :: STRING NOT NULL, age :: INTEGER}),
         (:Team {name :: STRING}),
         (:Person)-[:MEMBER_OF {since :: BIGINT}]->(:Team)
@@ -20,21 +20,104 @@ SELECT * FROM gql.execute('directory',
     AS t(id gql.graphid);
 ```
 
-`CREATE GRAPH scratch ANY` creates an open graph (`GG01`), just as
-`gql.create_graph('scratch')` does. `ANY GRAPH` and `ANY PROPERTY GRAPH` are
+`CREATE GRAPH scratch ANY` creates an open graph (`GG01`).
+`gql.request` creates it with [lossless typed storage](phase_2g_property_types_en.md#typed-open-graphs).
+Direct `gql.execute_ddl` uses JSONB by default, like `gql.create_graph('scratch')`.
+`ANY GRAPH` and `ANY PROPERTY GRAPH` are
 equivalent to `ANY`. `CREATE GRAPH name { ... }` creates a closed graph with
 an inline type (`GG03`). The braces contain an optional, comma-separated list of
 element types. `CREATE GRAPH name {}` creates a closed graph that admits no
 nodes or edges; it is not equivalent to `ANY`. The inline braces may be
 introduced by `GRAPH` or `PROPERTY GRAPH`.
 `TYPED` or `::` may precede the open or inline type. Names are case-sensitive.
-Graph, schema, type and alias names remain bare. Node and edge labels and
-property keys can also be backtick-delimited, for example
-`` (:`Cost center` {`employee count` INTEGER}) ``. Double an embedded backtick;
-use `\\`, `\n` and `\r` for a backslash, newline and carriage return. A label
-or key must be nonempty and fit in 63 bytes after decoding. The statement
-may end with one semicolon. The limits are 65,536 bytes per statement,
-64 element types in total and 64 properties per type.
+Graph names, graph and element type names, PostgreSQL schema qualifiers, node and
+edge labels, and property keys can be bare or delimited with double quotes or
+backticks, for example `` (:`Cost center` {`employee count` INTEGER}) ``.
+They use the [same escapes as query literals](phase_2a_query_en.md#supported-feature-matrix).
+Names must be nonempty. Graph names, labels, property keys, element type names
+and local aliases allow up to 127 characters after decoding. ISO GQL requires
+bare local node type aliases and endpoint alias references. pggql also accepts
+delimited forms; `gql.flag` reports `PGGQL_DELIMITED_NODE_TYPE_ALIAS` at each
+opening delimiter. Named graph types and their PostgreSQL schema qualifiers
+still use PostgreSQL's identifier limit (63 bytes by default).
+Use delimiters for reserved words in names and labels, and rename local
+aliases that use reserved words for portable GQL. Saved declarations with
+bare reserved names must be redeclared before replay by `LIKE` or `COPY OF`.
+Open-graph `LIKE` inference adds the delimiters automatically.
+Declarations with characters now forbidden in decoded names also require
+renaming before replay. `LIKE` on an open graph rejects observed labels or
+keys containing these characters rather than generating an invalid declaration.
+`gql.execute_ddl` accepts consecutive `CREATE` and `DROP` clauses in a single
+catalog-modifying statement, with no semicolons between clauses. Clauses run
+in order and see prior clauses' changes. An error rolls back the whole
+statement. Read-only transactions reject it with `25G03`, even if a conditional
+clause would make no change. The statement may end with one semicolon. The limits
+are 65,536 bytes per statement, 64 element types per declaration and 64 properties per type.
+
+The [GQL request interface](phase_2a_query_en.md#request-sessions) also
+accepts these statements. Use `SELECT gql.request('CREATE GRAPH scratch ANY')`
+without a column definition list; it returns no result rows.
+Requests made up of open-graph creates (including replacement) and graph
+drops share the 2 MiB query text budget, as does `gql.flag` for these statements.
+Catalog sequences with other forms retain the 64 KiB budget.
+Requests check the syntax of the entire statement before running any clause
+or rejecting a SQL column definition list.
+Misplaced delimiters, stray tokens after a graph declaration or drop, and an
+incomplete `AS COPY OF` prefix report `42000` with its status description.
+The same applies to a graph name with an unresolved catalog parent, even for `DROP GRAPH IF EXISTS`
+(§12.4–§12.5, §17.1, §17.6). In a read-only transaction, `gql.request` checks
+graph existence and permissions before rejecting execution with `25G03`
+(§4.7.3, §12.1). An unconditional create of an existing graph or drop of a
+missing graph still reports `42000`, as does denied access. The check accounts
+for earlier clauses in the sequence without applying any catalog changes.
+In writable transactions, sequences of open-graph creates and graph drops also
+check existence and permissions before executing any clause. An invalid later
+clause therefore cannot cause an earlier clause to emit a warning or fire a SQL
+DDL event trigger. If a create would run but the role lacks `EXECUTE` on the
+storage helper `gql.create_graph(text)`, the request reports SQL `42501`
+before any drop in the sequence or replacement starts. The precheck takes
+the graph-name locks used by catalog DDL; execution still checks storage
+and privileges. Mixed graph and graph-type
+sequences also check for cross-kind root name conflicts before execution.
+For `gql.request`, `DROP GRAPH` on a name that identifies a graph type reports
+`42000` with its status description, even with `IF EXISTS` (§17.2).
+Only a genuinely absent graph name can produce the `01G03` warning.
+Graph data copying and optional catalog calls remain unsupported (`0A000`).
+Direct `gql.execute_ddl` does not attach GQL status descriptions.
+
+For this SQL entry point the GQL catalog presents a single root schema, also
+used as the home and current schema. `scratch`, `/scratch`, `./scratch`,
+`CURRENT_SCHEMA/scratch`, and `HOME_SCHEMA/scratch` address the same graph.
+These prefixes also work on names in `LIKE` and on graph type names, which
+map to `public` by default. Write `CREATE GRAPH /scratch TYPED /MyType` to
+distinguish the type from a longer catalog path. Without `TYPED`, an
+ambiguous `/MyType` or `./MyType` is unsupported (`0A000`), including before
+a terminal `SESSION CLOSE`. The existing PostgreSQL
+`schema.type` extension still addresses a type outside `public`. Graphs and
+root graph types share a name dictionary (§4.2.5.3). Creation fails with
+`42000` if a root object of the other kind owns the name, even with
+`IF NOT EXISTS` or `OR REPLACE`. Drop that object before reusing its name.
+An ordinary SQL type or a graph type outside `public` does not occupy a root
+graph name. Other catalog paths and GQL session schema changes are not
+supported. Pass the exact
+decoded graph name (without quotes or a path prefix) to `gql.query` and `gql.execute`.
+
+Short names normally use a PostgreSQL schema of the same name. GQL DDL uses a
+separate storage schema when the name belongs to an unrelated SQL schema,
+exceeds PostgreSQL's byte limit, starts with `pg_`, or has the generated alias
+spelling. A graph stays mapped if the unrelated schema is later renamed or
+removed. `gql.graphs` shows the logical `graph_name` and its `storage_schema`.
+Use `storage_schema` for SQL `GRANT`, RLS policies and lower-level storage
+functions such as `gql.nodes`. Do not rename a mapped storage schema or edit
+its managed `_graph.format` column comment: the comment stores the decoded
+name and is preserved by `pg_dump`/`pg_restore`. If an unrelated SQL schema
+occupies the generated alias, `gql.request` allocates another. It continues
+to resolve the graph by its logical name even after the earlier aliases are
+freed. Dropping a missing logical graph reports `42000`, or `01G03` with
+`IF EXISTS`, regardless of occupancy. Direct `gql.execute_ddl` still reports
+a physical collision when it would need to create storage at an occupied alias.
+Use GQL DDL to create or replace a mapped graph; the SQL `gql.create_graph` helper creates a physical
+schema and cannot create a second graph with the same logical name.
 
 - Under pggql's exact-label policy, a node must match exactly one declared
   label set, with no missing or extra labels. Omitting all labels from a node type
@@ -47,7 +130,8 @@ may end with one semicolon. The limits are 65,536 bytes per statement,
   `:`, `IS`, `LABEL`, or `LABELS`. If one kind has no declarations, its
   table accepts no rows.
 - Only declared property keys are allowed. The scalar types are `BOOLEAN`,
-  `INTEGER`, `BIGINT`, `DECIMAL`, and `STRING`, with the same
+  `INTEGER`, `BIGINT`, `DECIMAL`, `FLOAT`, and `STRING`. The aliases `BOOL`,
+  `INT`, `SIGNED INTEGER`, and `VARCHAR` are also accepted, with the same
   [strict JSONB rules](phase_2i_property_constraints_en.md) as explicit SQL
   constraints. The `::` or `TYPED` before a property type is optional. For an
   optional property, a missing key or JSON null is valid. `NOT NULL` rejects
@@ -55,7 +139,7 @@ may end with one semicolon. The limits are 65,536 bytes per statement,
   type, but need not agree on nullability. Stored values are not coerced.
 - A node declaration can have an explicit name: `NODE TYPE EmployeeType
   (:Person & Employee {name STRING NOT NULL})`. `TYPE` is optional and `VERTEX`
-  is a synonym for `NODE`. A name is a bare, case-sensitive identifier local
+  is a synonym for `NODE`. A name is a case-sensitive identifier local
   to the graph type. Names must be unique among its node types, independently
   of labels, graph names, or named graph types. Naming a node type does not
   add a label or allow two types to have the same label set.
@@ -71,8 +155,9 @@ may end with one semicolon. The limits are 65,536 bytes per statement,
   An anonymous phrase must specify a label set or a property declaration block. For example,
   `VERTEX {note STRING NOT NULL} AS local` declares an unlabeled node type
   with a required property, whereas `NODE TYPE Unlabeled` declares one with
-  no properties. In a phrase, the local alias follows `AS`. To use `TYPE`
-  itself as the name, write `NODE TYPE TYPE ...`.
+  no properties. In a phrase, the local alias follows `AS`. For a delimited
+  type name such as `NODE TYPE "Type"`, supply a regular local alias if an
+  endpoint needs to refer to it.
 - Both node declaration forms accept `[key label set phrase] IMPLIES
   [implied label set phrase]` (`=>` is a synonym). Each specified set has its
   own `:`, `IS`, `LABEL`, or `LABELS` introducer. The sets must be disjoint,
@@ -93,16 +178,12 @@ may end with one semicolon. The limits are 65,536 bytes per statement,
   endpoint reference would be ambiguous.
   Saved declarations retain the original spelling, including when replayed by
   `LIKE` or `COPY OF`.
-  In ambiguous declarations, existing uses of `IMPLIES` as a name, alias, or
-  label take precedence. `(IMPLIES :B)` has alias `IMPLIES`, and
-  `NODE IMPLIES :B` has type name `IMPLIES`. Use `(=> :B)` or `NODE => :B`
-  for an anonymous implication with no key. `NODE LABEL LABEL IMPLIES`
-  still names a type `LABEL` with label `IMPLIES`, and `NODE LABELS IS AS
-  IMPLIES` still declares label `IS` with alias `IMPLIES`. Use `=>` when
-  `IMPLIES` would otherwise be read as an identifier.
+  Use `(=> :B)` or `NODE => :B` for an anonymous implication with no key.
+  To use `IMPLIES` as a type name or label, write `NODE "IMPLIES" :B` or
+  `NODE LABEL LABEL "IMPLIES"`. Regular aliases cannot use reserved words.
 - A directed edge pattern may be prefixed with `[DIRECTED] EDGE [TYPE] name`
   or `[DIRECTED] RELATIONSHIP [TYPE] name`. Without the prefix the edge type
-  is anonymous. Edge type names are bare, case-sensitive identifiers and may
+  is anonymous. Edge type names are case-sensitive identifiers and may
   be reused only for alternatives of the same edge label. They may share a spelling
   with node type names, aliases, or labels. Naming an edge type does not add
   a label or create a reference usable in endpoints or queries; writes and
@@ -130,9 +211,9 @@ may end with one semicolon. The limits are 65,536 bytes per statement,
   `Employee`. `(=> :Person)` requires a keyless type with exactly `Person`,
   including a plain `(:Person)` declaration. `(=>)` requires a declared
   unlabeled type, whereas `()` is still unrestricted. An implication cannot
-  be combined with a type name or alias in the same endpoint. `IMPLIES`
-  remains an identifier at the start of an endpoint, so use `=>` there
-  to omit the key. `LIKE` and `COPY OF` preserve the saved spelling.
+  be combined with a type name or alias in the same endpoint. Use `=>`
+  at the beginning of an endpoint to omit the key. `LIKE` and `COPY OF`
+  preserve the saved spelling.
 - A directed edge can also be declared as a phrase (`GG02`):
   `DIRECTED {EDGE|RELATIONSHIP} [TYPE] [name] <label clause> [properties] CONNECTING (source TO destination)`.
   The label and property syntax is the same as inside the brackets of an edge
@@ -148,10 +229,9 @@ may end with one semicolon. The limits are 65,536 bytes per statement,
   label used for writes and queries; the declaration adds no labels or aliases.
   Properties and endpoints are enforced as for edges without an implication.
   Saved declarations retain their spelling when replayed by `LIKE` or `COPY OF`.
-  Existing meanings take precedence in ambiguous phrases:
-  `DIRECTED EDGE IMPLIES :E CONNECTING (...)` names the type `IMPLIES`.
+  `DIRECTED EDGE "IMPLIES" :E CONNECTING (...)` names the type `IMPLIES`.
   Use `DIRECTED EDGE => :E CONNECTING (...)` for an anonymous implied-only
-  declaration. `DIRECTED EDGE LABELS LABEL IMPLIES CONNECTING (...)` still
+  declaration. `DIRECTED EDGE LABELS LABEL "IMPLIES" CONNECTING (...)`
   names a type `LABELS` with label `IMPLIES`; use `DIRECTED EDGE LABELS LABEL =>
   CONNECTING (...)` for an anonymous key-only declaration with label `LABEL`.
 
@@ -198,20 +278,22 @@ table owner can change or remove them via SQL.
 CREATE SCHEMA graph_types;
 
 SELECT gql.execute_ddl($gql$
-    CREATE GRAPH TYPE graph_types.Directory AS {
+    CREATE GRAPH TYPE graph_types."Directory" AS {
         (:Person {name :: STRING NOT NULL}),
         (:Team {name :: STRING}),
         (:Person)-[:MEMBER_OF]->(:Team)
     }
 $gql$);
 
-SELECT gql.execute_ddl('CREATE GRAPH staff TYPED graph_types.Directory');
-SELECT gql.execute_ddl('CREATE GRAPH contractors TYPED graph_types.Directory');
+SELECT gql.execute_ddl('CREATE GRAPH staff TYPED graph_types."Directory"');
+SELECT gql.execute_ddl('CREATE GRAPH contractors TYPED graph_types."Directory"');
 ```
 
 `AS` is optional before the definition; `TYPED` or `::` before the reference
 is also optional. Use `CREATE GRAPH TYPE graph_types.Empty {}` to define a
-named type with no element types. A bare type name means `public.name`,
+named type with no element types. An empty `{}` in a named or inline graph
+type is a pggql extension; `gql.flag` reports `PGGQL_EMPTY_GRAPH_TYPE` at
+its opening brace. A bare type name means `public.name`,
 regardless of SQL `search_path`; `schema.name` selects a different persistent
 PostgreSQL schema. Both identifiers are case-sensitive. Creating a type requires
 `CREATE` on its schema. Binding it requires `USAGE` on the schema and type,
@@ -220,7 +302,7 @@ The type uses ordinary PostgreSQL domain privileges (normally `USAGE` is
 granted to `PUBLIC` by default; use `GRANT` or `REVOKE USAGE ON DOMAIN` to
 control it). Graph data, ownership and policies are not shared.
 
-`DROP GRAPH TYPE graph_types.Directory` uses PostgreSQL `DROP DOMAIN ...
+`DROP GRAPH TYPE graph_types."Directory"` uses PostgreSQL `DROP DOMAIN ...
 RESTRICT`. It requires the type owner, the owning role of its schema, or
 equivalent rights, and fails with `2BP01` while any graph depends on it.
 Dropping a graph removes its binding but not the type. The definition and
@@ -233,7 +315,7 @@ definition or cascade removal of a binding are outside the GQL API.
 
 ```sql
 SELECT gql.execute_ddl(
-    'CREATE GRAPH TYPE graph_types.Contractors AS COPY OF graph_types.Directory');
+    'CREATE GRAPH TYPE graph_types.Contractors AS COPY OF graph_types."Directory"');
 ```
 
 `AS` is optional. `COPY OF` copies the node, edge, property and endpoint
@@ -321,9 +403,25 @@ SELECT gql.execute_ddl('DROP GRAPH TYPE IF EXISTS graph_types.Small');
 requested kind already exists. The statement is still parsed, but a skipped
 create does not resolve a referenced type, compare definitions, or replace
 the existing object. Creation privileges are required even when it skips.
-`IF EXISTS` skips an absent target with a notice. Neither form ignores an
-unrelated SQL object with the same name, a permission failure, or a live
-dependency that prevents dropping a graph type.
+`DROP GRAPH IF EXISTS` skips an absent graph with warning `01G03`.
+`DROP GRAPH TYPE IF EXISTS` still uses a PostgreSQL notice. These clauses do
+not suppress graph type name collisions with SQL objects, permission failures,
+or dependencies that prevent a drop.
+
+For `gql.execute_ddl` and `gql.request`, an unconditional `CREATE GRAPH` of an existing
+logical graph and an unconditional `DROP GRAPH` of a missing graph report
+`42000` (§4.7.3, §12.4–§12.5). `gql.request` also attaches the status description
+to `DETAIL` (§4.9.2). Creation privileges are checked before reporting a
+duplicate. Direct SQL collision diagnostics are unchanged.
+
+For `gql.request`, denial of database `CREATE` for graph creation also
+reports `42000` (§4.2.4.2, §4.7.3), as does denial of graph schema
+ownership, schema `USAGE`, or table `SELECT` on `_graph`, `nodes`, or
+`edges` for drop or replacement. The status description is in `DETAIL`
+(§4.9.2); missing database or graph storage privileges are identified in
+`HINT`. The same checks in the direct SQL API report `42501`.
+Denial of `EXECUTE` on `gql.execute_ddl` is a PostgreSQL error (`42501`)
+even for a request. All checks still use the effective SQL role.
 
 ## Replacing graphs and types
 
@@ -339,24 +437,40 @@ the old object is dropped, so a graph can use `LIKE` with itself if its type
 can be derived, and a named type can use `COPY OF` with itself.
 
 Replacing a graph creates a **new empty graph**. Existing data, IDs, grants
-and policies do not carry over. Replacement uses PostgreSQL `RESTRICT`:
-unrelated objects in the graph schema and blocking dependencies (for example,
-an external view or a graph using the named type) cause an error rather than
-being dropped. Objects owned by the graph storage, such as its ID sequence,
-are dropped with it. An error or transaction rollback preserves the old object.
+and policies do not carry over. Direct `gql.execute_ddl` and legacy storage
+use PostgreSQL `RESTRICT`: blocking dependencies cause an error rather than
+being dropped. For `native-typed-v3` storage, `gql.request` can instead
+remove the old graph from the GQL catalog while retaining its SQL objects.
+An error or transaction rollback preserves the old graph. Named graph
+types still use PostgreSQL `RESTRICT`.
 
 GQL create, replace and drop operations for the same name wait for competing
 calls to finish their transactions before checking existence. Graph replacement
-also waits for transactions already holding a GQL access lock on the graph.
+and removal also wait for transactions already holding a GQL access lock on the graph.
 The same-name DDL lock covers `gql.create_graph` and `gql.drop_graph`, but not
 raw SQL DDL such as `CREATE SCHEMA` or `CREATE DOMAIN`.
 
 ## Dropping graphs and current limits
 
-`DROP GRAPH directory` delegates to `gql.drop_graph`: it requires graph
-ownership (or equivalent rights) and drops the PostgreSQL schema **with
-`CASCADE`**, including dependent objects outside the schema. Keep shared
-types in a separate schema so that dropping a graph cannot drop them.
+`DROP GRAPH "directory"` requires graph ownership (or equivalent rights),
+but not database `CREATE`. For `native-typed-v3` storage, if a SQL dependency
+or another object in the schema prevents physical removal with `RESTRICT`,
+`gql.request` retires the storage rather than failing the catalog operation.
+The old graph disappears from `gql.graphs`, its GQL references become invalid,
+and any replacement uses a different storage schema. The old SQL schema,
+tables, and dependent views remain usable under their existing SQL privileges.
+The same transaction also controls retirement: rolling it back restores the
+old GQL graph and its references. An unrelated error, including one raised by
+SQL event-trigger code, still aborts the request.
+
+Retired storage consumes disk space until a SQL administrator removes it.
+Record `gql.graphs.storage_schema` before removing a graph whose SQL objects
+must later be cleaned up. Check that the retained schema and its dependents
+are no longer needed before using `gql.drop_graph(storage_schema)`: that
+separate SQL helper still performs `DROP SCHEMA ... CASCADE`, including
+dependents outside the schema. Without a blocking dependency,
+both request and direct DDL remove the storage with `RESTRICT`.
+
 In-place type alteration, undirected edge types, edge types with
 zero or multiple labels, and copying data from an existing graph are not
 implemented. Multiple endpoint pairs for an edge label must be disjoint

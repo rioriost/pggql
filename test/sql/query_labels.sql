@@ -36,6 +36,13 @@ BEGIN
         'MATCH (n) WHERE GRAPH_ID(n) = 2 RETURN LABELS(n)') AS t(labels text[]));
     ASSERT (SELECT id = '1' FROM gql.query(g,
         'MATCH (n:Active&Source) RETURN GRAPH_ID(n)') AS t(id gql.graphid));
+    ASSERT (SELECT array_agg(id) = ARRAY['1'::gql.graphid] FROM gql.query(g,
+        'MATCH (n IS Active&(Source&Active)) RETURN GRAPH_ID(n)') AS t(id gql.graphid)),
+        'repeated positive labels in a conjunction are idempotent';
+    ASSERT (SELECT present AND NOT absent FROM gql.query(g,
+        'RETURN EXISTS { (IS Active&Active) } AS present, EXISTS { (IS Source&source&Source) } AS absent')
+        AS t(present boolean, absent boolean)),
+        'duplicate label terms do not mask a distinct case-sensitive requirement';
     ASSERT (SELECT id = '5' FROM gql.query(g,
         'MATCH (n:source) RETURN GRAPH_ID(n)') AS t(id gql.graphid));
     ASSERT (SELECT id = '9' FROM gql.query(g,
@@ -71,13 +78,41 @@ BEGIN
     ASSERT (SELECT array_agg(id::bigint) = ARRAY[7]::bigint[] FROM gql.query(g,
         'MATCH (IS % & Source)-[e IS (% & !Loop)]->(b IS !%) RETURN GRAPH_ID(e)')
         AS t(id gql.graphid)), 'IS introduces the same label expression on anonymous and named elements';
+    ASSERT (SELECT count(*) = 1 AND bool_and(has_source) FROM gql.query(g,
+        'MATCH (n:!(!Source))-[e IS !(!Link)]->(b IS !%)
+         RETURN n IS LABELED !(!Source) AS has_source') AS t(has_source boolean)),
+        'parentheses allow nested negation in node and edge patterns and labeled predicates';
+    FOREACH statement IN ARRAY ARRAY[
+        'MATCH (n:!!Source) RETURN GRAPH_ID(n)',
+        'MATCH ()-[e IS ! /* separator */ !Link]->() RETURN GRAPH_ID(e)',
+        'MATCH (n) WHERE n IS LABELED Source & !!Active RETURN GRAPH_ID(n)'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.query(g, statement) AS t(id gql.graphid);
+            RAISE EXCEPTION 'executed stacked label negation: %', statement;
+        EXCEPTION WHEN syntax_error THEN NULL;
+        END;
+        BEGIN
+            PERFORM FROM gql.flag(statement);
+            RAISE EXCEPTION 'Flagger accepted stacked label negation: %', statement;
+        EXCEPTION WHEN syntax_error THEN NULL;
+        END;
+    END LOOP;
     ASSERT (SELECT id = '1' FROM gql.query(g,
-        'MATCH (WHERE IS %)-[IS IS Loop]->(WHERE) RETURN GRAPH_ID(WHERE)')
-        AS t(id gql.graphid)), 'contextual keywords may still name element variables';
+        'MATCH (labels IS %)-[label IS Loop]->(labels) RETURN GRAPH_ID(labels)')
+        AS t(id gql.graphid)), 'non-reserved label keywords can name element variables';
     ASSERT (SELECT id = '7' FROM gql.query(g,
-        'MATCH (IS WHERE GRAPH_ID(IS) = 1)-[e IS Link]->(WHERE IS IS LABELED Source)
+        'MATCH (src WHERE GRAPH_ID(src) = 1)-[e IS Link]->(WHERE src IS LABELED Source)
          WHERE GRAPH_ID(e) = 7 RETURN GRAPH_ID(e)') AS t(id gql.graphid)),
-        'an anonymous inline WHERE may refer to a variable named IS';
+        'an anonymous inline WHERE can refer to an earlier element variable';
+    ASSERT (SELECT src = '1' AND dst = '4' FROM gql.query(g,
+        'MATCH (`WHERE`:Source)-[WHERE -2 < +1]->(n:Secret)
+         RETURN GRAPH_ID(`WHERE`) AS src, GRAPH_ID(n) AS dst') AS t(src gql.graphid, dst gql.graphid)),
+        'anonymous inline conditions accept numeric operands and keep delimited names distinct';
+    ASSERT (SELECT present AND NOT absent FROM gql.query(g,
+        'RETURN EXISTS { (WHERE $enabled) } AS present, EXISTS { (WHERE $disabled) } AS absent',
+        '{"enabled":true,"disabled":false}') AS t(present boolean, absent boolean)),
+        'anonymous nodes inside graph-pattern EXISTS accept direct Boolean parameters';
     ASSERT (SELECT is_source AND NOT has_label AND is_link AND NOT is_other FROM gql.query(g,
         'MATCH (a)-[e]->(b) WHERE GRAPH_ID(e) = 7
          RETURN a IS LABELED (Source|source)&Active, b:%, e IS NOT LABELED (Other|Loop), e:Other')
@@ -92,7 +127,7 @@ BEGIN
         'MATCH (n) RETURN n IS NOT LABELED Target|Source|source AS flag, COUNT(*) AS visits
          GROUP BY flag ORDER BY flag DESC') AS t(flag boolean, visits bigint));
     ASSERT (SELECT labels_found = 2 FROM gql.query(g,
-        'MATCH (n) RETURN COUNT(DISTINCT n IS LABELED %)') AS t(labels_found bigint));
+        'MATCH (n) RETURN COUNT(DISTINCT n IS LABELED %) GROUP BY ()') AS t(labels_found bigint));
     ASSERT (SELECT id = '3' FROM gql.query(g,
         'MATCH (n) WHERE GRAPH_ID(n) = 1 OR GRAPH_ID(n) = 3
          RETURN n:Source, GRAPH_ID(n) ORDER BY n IS LABELED Target DESC LIMIT 1')
@@ -169,7 +204,7 @@ BEGIN
 
     FOR invalid IN SELECT v FROM (VALUES
         (ARRAY['']), (ARRAY['Source','Source']), (ARRAY[NULL::text]),
-        (ARRAY[repeat('x',64)]), ('[2:2]={Source}'::text[]), (ARRAY[['Source']]),
+        (ARRAY[repeat(chr(67008), 128)]), ('[2:2]={Source}'::text[]), (ARRAY[['Source']]),
         (ARRAY(SELECT i::text FROM generate_series(1,17) AS s(i)))
     ) AS cases(v) LOOP
         BEGIN
@@ -211,7 +246,7 @@ BEGIN
     FOREACH statement IN ARRAY ARRAY[
         'MATCH (n:' || array_to_string(max_labels || ARRAY['overflow'], '|') || ') RETURN GRAPH_ID(n)',
         'MATCH (n) WHERE n IS LABELED ' || repeat('%|',16) || '% RETURN GRAPH_ID(n)',
-        'MATCH (n:' || repeat('!',33) || 'Source) RETURN GRAPH_ID(n)'
+        'MATCH (n:' || repeat('!(',16) || '!Source' || repeat(')',16) || ') RETURN GRAPH_ID(n)'
     ] LOOP
         BEGIN
             PERFORM * FROM gql.query(g, statement) AS t(id gql.graphid);
@@ -219,6 +254,9 @@ BEGIN
         EXCEPTION WHEN program_limit_exceeded THEN NULL;
         END;
     END LOOP;
+    ASSERT (SELECT id = '1' FROM gql.query(g,
+        'MATCH (n:' || repeat('!(',16) || 'Source' || repeat(')',16) || ') RETURN GRAPH_ID(n)')
+        AS t(id gql.graphid)), '32 levels of label parentheses and negation are accepted';
     FOREACH statement IN ARRAY ARRAY[
         'MATCH p = (n) WHERE p IS LABELED % RETURN n:%',
         'MATCH TRAIL ()-[e]->{1}(b) WHERE e:Link RETURN b:%',
@@ -309,6 +347,49 @@ BEGIN
 END;
 $$;
 RESET ROLE;
+BEGIN;
+DO $$
+DECLARE
+    g text;
+    sql_matches bigint;
+    source text;
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_collation WHERE collprovider = 'i') THEN
+        RETURN;
+    END IF;
+    CREATE COLLATION gql.label_casefold
+        (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+    PERFORM gql.request('CREATE GRAPH label_native ANY');
+    PERFORM gql.create_graph('label_jsonb');
+    FOREACH g IN ARRAY ARRAY['label_native', 'label_jsonb'] LOOP
+        EXECUTE format('ALTER TABLE %I.edges ALTER COLUMN label TYPE text COLLATE gql.label_casefold', g);
+        EXECUTE format('INSERT INTO %I._ids (id, kind) VALUES (''1'', ''n''), (''2'', ''e'')', g);
+        EXECUTE format('INSERT INTO %I.nodes (id) VALUES (''1'')', g);
+        EXECUTE format('INSERT INTO %I.edges (id, source, target, label) VALUES (''2'', ''1'', ''1'', ''EdgeMark'')', g);
+        EXECUTE format('SELECT count(*) FROM %I.edges WHERE label = ''edgemark''', g)
+            INTO sql_matches;
+        ASSERT sql_matches = 1, 'SQL equality follows the column collation';
+
+        EXECUTE format('ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO %L', g);
+        PERFORM gql.request('SESSION CLOSE');
+        ASSERT (SELECT hit FROM gql.request('MATCH ()-[IS EdgeMark&!edgemark]->() RETURN TRUE AS hit')
+            AS t(hit boolean)), 'edge label expressions distinguish canonical names';
+        source := 'MATCH ()-[IS ' || repeat('EdgeMark&', 20) || 'edgemark]->() RETURN TRUE AS hit';
+        ASSERT NOT EXISTS (SELECT FROM gql.request(source) AS t(hit boolean)),
+            'wide edge label conjunction does not equate distinct names';
+        ASSERT (SELECT hit FROM gql.request('MATCH (n) RETURN EXISTS { (n)-[:EdgeMark]->() }'
+            || ' AND NOT EXISTS { (n)-[:edgemark]->() } AS hit') AS t(hit boolean)),
+            'correlated EXISTS keeps canonical equality when the same pattern varies its label';
+        ASSERT (SELECT hit FROM gql.request('OPTIONAL MATCH ()-[e:edgemark]->() RETURN e IS NULL AS hit')
+            AS t(hit boolean)), 'the case variant cannot prevent optional null extension';
+        ASSERT NOT EXISTS (SELECT FROM gql.query(g,
+            'MATCH ()-[e]->() WHERE e IS LABELED edgemark RETURN GRAPH_ID(e)') AS t(id gql.graphid)),
+            'direct label predicates also use canonical equality';
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END;
+$$;
+ROLLBACK;
 SELECT gql.drop_graph('label_graph') \gset
 REVOKE USAGE ON SCHEMA gql FROM gql_label_reader;
 DROP ROLE gql_label_reader;

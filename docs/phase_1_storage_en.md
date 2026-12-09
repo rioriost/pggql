@@ -145,12 +145,21 @@ changes must reopen the [review](design_review_en.md) gates.
 
 ### Record-body codecs and supported boundary
 
-`src/record.c` supplies the stored version-2 bodies:
+`src/record.c` supplies these stored bodies:
 
 | Kind/version | Body |
 | --- | --- |
-| Node `0x21` | Tag, 8-byte ID, JSONB datum |
+| Node `0x31` | Tag, 8-byte ID, `text[]` labels datum, JSONB datum |
 | Edge `0x22` | Tag, 8-byte ID, 8-byte source, 8-byte target, text label datum, JSONB datum |
+| Node `0x41`, edge `0x32` | Same node and edge fields, with a `gql.property_map` datum instead of JSONB |
+| Edge `0x42` | Typed edge fields with a one-byte orientation flag after the endpoint IDs (`0` undirected, `1` directed) |
+| Node `0x51`, edge `0x52` | Typed fields plus a 16-byte incarnation UUID before the label datum; edges keep the orientation byte |
+
+JSONB remains the default for direct SQL creation APIs. The typed layouts
+are available for native tables declared in SQL and
+[typed open graphs](phase_2g_property_types_en.md#typed-open-graphs).
+The property column retains regular PostgreSQL MVCC, TOAST, and column
+permissions. No companion JSONB column or dual writes are needed.
 
 IDs are positive signed-64-bit values in big-endian order. Datums retain
 PostgreSQL varlena headers, shortened to one byte when possible; there is no
@@ -161,10 +170,19 @@ native decoder copies datums with four-byte or external headers before SQL acces
 
 The reader checks frame bounds, kind/version, ID ranges, datum headers and exact
 consumption. This is **not a full JSONB validator**: datums originate from
-PostgreSQL and its toaster, not arbitrary untrusted binary input. No
-arbitrary-bytea SQL decoder is installed. The original inline-only `0x11/0x12`
+PostgreSQL and its toaster, not arbitrary untrusted binary input. No SQL
+decoder for arbitrary native record bodies is installed. The original inline-only `0x11/0x12`
 codec remains a typed-input regression fixture; it rejects external/compressed
 datums and checks the top-level JSONB object header.
+
+The separate typed scalar codec preserves Boolean, signed 32-bit `INTEGER`,
+finite binary64 `FLOAT`, and length-delimited UTF-8 `STRING`. Its type tag
+distinguishes integer zero from `FLOAT` zero; the binary64 payload preserves
+the sign bit. The string payload can contain U+0000. The optional typed graph
+layout uses this codec in sorted property map frames; the default layout
+still uses JSONB. Map v1 requires a scalar payload in every entry. Map v2
+uses a one-byte marker for an explicit NULL and is emitted only when
+at least one such entry exists.
 
 Unlike the adjacency codec, varlena and JSONB internals are PostgreSQL-major-
 and architecture-dependent. This is not a portable interchange format. The
@@ -197,8 +215,10 @@ The schema contains `_graph` (one `gql.storage_version` row and generation),
 marked schemas from PostgreSQL catalogs; opening one checks its metadata version,
 expected relations, AMs, persistence and shared-metadata RLS flags under relation locks.
 There is no separately cached graph registry to become stale after schema DDL.
+For graphs created through [GQL DDL](phase_2_graph_ddl_en.md), `graph_name` is the
+decoded name and `storage_schema` is the name to pass to this storage API.
 
-Entity identity is **(graph, graphid)**. Equal numbers in different graphs are
+The SQL entity key is **(graph, graphid)**. Equal numbers in different graphs are
 different entities. All endpoint arguments resolve in the selected graph;
 the scalar ID does not carry the originating graph. There is no global graph UUID.
 Schema renaming changes the graph's SQL name, not its stored entity IDs.
@@ -210,6 +230,10 @@ An insert trigger also requires the reservation's 128-bit random token to match
 the current backend transaction (including its subtransactions), so permitted direct SQL cannot
 resurrect a deleted committed ID. Reserve and insert within one transaction;
 IDs not yet committed may be deleted/reinserted in that same transaction.
+In `native-typed-v3`, a fresh `_incarnation` UUID distinguishes each insertion,
+even when it reuses a reserved ID. SQL insertion ignores an explicit UUID;
+ordinary updates and native rewrites retain the stored UUID. The column is not
+part of the existing SQL element snapshots or a GQL reference by itself.
 Non-owner `_ids` SELECT policies expose only the current transaction's
 reservations, not committed entity/history IDs, even with broad table grants.
 The token is generated with PostgreSQL's strong random source, retained across

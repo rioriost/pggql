@@ -276,7 +276,8 @@ BEGIN
         ('{"p":["not saved"]}'::jsonb, '42804'),
         ('{"p":{"nested":42}}'::jsonb, '42804'),
         ('{"":1}'::jsonb, '0A000'),
-        (jsonb_build_object(repeat('k', 64), 1), '42622'),
+        (jsonb_build_object('a' || chr(9) || 'b', 1), '0A000'),
+        (jsonb_build_object(repeat('k', 128), 1), '42622'),
         ((SELECT jsonb_object_agg('p' || i, i) FROM generate_series(1, 65) AS i), '54000')
     ) AS cases(properties, code) LOOP
         UPDATE bad_source.nodes SET properties = spec.properties WHERE id = first_node;
@@ -318,7 +319,7 @@ BEGIN
     UPDATE bad_source.nodes SET properties = '{}';
     UPDATE bad_source.nodes SET labels = ARRAY['A'] WHERE id = second_node;
     BEGIN
-        PERFORM gql.create_edge('bad_source', first_node, second_node, repeat('x', 64));
+        PERFORM gql.create_edge('bad_source', first_node, second_node, repeat('x', 128));
         PERFORM gql.execute_ddl('CREATE GRAPH rejected LIKE bad_source');
         RAISE EXCEPTION 'LIKE accepted an oversized edge label';
     EXCEPTION WHEN name_too_long THEN NULL;
@@ -441,18 +442,18 @@ SELECT gql.execute_ddl('DROP GRAPH multi_copy') \gset
 SELECT gql.execute_ddl($gql$
     CREATE GRAPH TYPE ImplicationSource {
         DIRECTED EDGE Assignment IMPLIES LABEL ASSIGNED {edge_note STRING NOT NULL} CONNECTING (member TO TeamType),
-        (:Base & IMPLIES)-[:BY_KEY iMpLiEs]->(:Team & Group & Active),
-        (:IMPLIES & Active & Base)<-[:BACK_KEY]-(:Team),
-        NODE TYPE IMPLIES (member LABELS IMPLIES & Base iMpLiEs IS Active {note STRING NOT NULL}),
-        VERTEX TeamType LABEL Team => LABELS Active & Group,
+        (:Base & `IMPLIES`)-[:BY_KEY iMpLiEs]->(:Team & `Group` & Active),
+        (:`IMPLIES` & Active & Base)<-[:BACK_KEY]-(:Team),
+        NODE TYPE `IMPLIES` (member LABELS `IMPLIES` & Base iMpLiEs IS Active {note STRING NOT NULL}),
+        VERTEX TeamType LABEL Team => LABELS Active & `Group`,
         DIRECTED EDGE LABEL KEY_ONLY CONNECTING (short TO finished),
         NODE TYPE Short (short IS Replay & Key => {note STRING NOT NULL}),
         NODE LABEL KeyOnly iMpLiEs AS finished,
-        (IMPLIES)-[:IMPLIED_ONLY]->(keyless),
-        (IMPLIES :Context),
+        (context_kind)-[:IMPLIED_ONLY]->(keyless),
+        (context_kind :Context),
         NODE TYPE LABEL iMpLiEs LABELS Replayed & Extra {note STRING NOT NULL} AS keyless,
         (:Base & Active),
-        (:Team & Group)
+        (:Team & `Group`)
     }
 $gql$) \gset
 SELECT gql.execute_ddl('CREATE GRAPH implied_source TYPED ImplicationSource') \gset
@@ -493,22 +494,22 @@ BEGIN
             AS t(labels text[]) WHERE t.labels = ARRAY['Extra', 'Replayed']), graph;
     END LOOP;
     SELECT t.labels INTO STRICT labels FROM gql.execute('implied_like',
-        'INSERT (m:IMPLIES&Base&Active {note: ''Ana''})-[:BY_KEY]->(:Team&Group&Active) RETURN LABELS(m)')
+        'INSERT (m:`IMPLIES`&Base&Active {note: ''Ana''})-[:BY_KEY]->(:Team&`Group`&Active) RETURN LABELS(m)')
         AS t(labels text[]);
     ASSERT labels = ARRAY['Active', 'Base', 'IMPLIES'];
     ASSERT EXISTS (SELECT FROM gql.execute('implied_copy',
-        'INSERT (:Team&Active&Group)-[e:BACK_KEY]->(:Active&Base&IMPLIES {note: ''Ana''}) RETURN GRAPH_ID(e)')
+        'INSERT (:Team&Active&`Group`)-[e:BACK_KEY]->(:Active&Base&`IMPLIES` {note: ''Ana''}) RETURN GRAPH_ID(e)')
         AS t(id gql.graphid));
 
     FOR statement IN SELECT s FROM (VALUES
-        ('INSERT (n:Base&IMPLIES {note: ''Ana''}) RETURN GRAPH_ID(n)'),
-        ('INSERT (n:Base&IMPLIES&Active&Extra {note: ''Ana''}) RETURN GRAPH_ID(n)'),
-        ('INSERT (n:Base&IMPLIES&Active) RETURN GRAPH_ID(n)'),
+        ('INSERT (n:Base&`IMPLIES` {note: ''Ana''}) RETURN GRAPH_ID(n)'),
+        ('INSERT (n:Base&`IMPLIES`&Active&Extra {note: ''Ana''}) RETURN GRAPH_ID(n)'),
+        ('INSERT (n:Base&`IMPLIES`&Active) RETURN GRAPH_ID(n)'),
         ('INSERT (n:Replayed {note: ''Ana''}) RETURN GRAPH_ID(n)'),
         ('INSERT (n:Replayed&Extra&More {note: ''Ana''}) RETURN GRAPH_ID(n)'),
         ('INSERT (n:Replayed&Extra) RETURN GRAPH_ID(n)'),
         ('INSERT (n {note: ''Ana''}) RETURN GRAPH_ID(n)'),
-        ('INSERT (:Base&IMPLIES&Active {note: ''Ana''})-[e:ASSIGNED]->(:Active&Group&Team) RETURN GRAPH_ID(e)')
+        ('INSERT (:Base&`IMPLIES`&Active {note: ''Ana''})-[e:ASSIGNED]->(:Active&`Group`&Team) RETURN GRAPH_ID(e)')
     ) AS cases(s) LOOP
         BEGIN
             PERFORM * FROM gql.execute('implied_copy', statement) AS t(id gql.graphid);
@@ -550,7 +551,7 @@ BEGIN
     FOREACH edge_label IN ARRAY ARRAY['ASSIGNED', 'BY_KEY'] LOOP
         BEGIN
             PERFORM * FROM gql.execute('implied_copy',
-                format('INSERT (:Base&Active)-[e:%s%s]->(:Active&Group&Team) RETURN GRAPH_ID(e)',
+                format('INSERT (:Base&Active)-[e:%s%s]->(:Active&`Group`&Team) RETURN GRAPH_ID(e)',
                        edge_label, CASE WHEN edge_label = 'ASSIGNED' THEN ' {edge_note: ''Ana''}' ELSE '' END))
                 AS t(id gql.graphid);
             RAISE EXCEPTION 'the % source accepted a different declared label set', edge_label;
@@ -560,7 +561,7 @@ BEGIN
         END;
     END LOOP;
     SELECT id INTO STRICT subset_id FROM gql.execute('implied_copy',
-        'INSERT (n:Group&Team) RETURN GRAPH_ID(n)') AS t(id gql.graphid);
+        'INSERT (n:`Group`&Team) RETURN GRAPH_ID(n)') AS t(id gql.graphid);
     BEGIN
         INSERT INTO implied_copy._ids (kind) VALUES ('e') RETURNING id INTO edge_id;
         INSERT INTO implied_copy.edges (id, source, target, label, properties)
@@ -580,14 +581,15 @@ DO $$
 DECLARE
     punctuated gql.graphid;
     separate gql.graphid;
-    property_name text := $name$owner's "quoted" `\path$name$ || chr(10);
-    query_key text := $name$`owner's "quoted" ``\\path\n`$name$;
-    wide_name text := repeat('`', 63);
-    wide_key text := '`' || repeat('``', 63) || '`';
-    unicode_name text := repeat(chr(26085), 21);
+    property_name text := $name$owner's "quoted" `\path$name$ || chr(57344);
+    query_key text := $name$`owner's "quoted" ``\\path\uE000`$name$;
+    wide_name text := repeat('`', 127);
+    wide_key text := '`' || repeat('``', 127) || '`';
+    unicode_name text := repeat(chr(67008), 127);
 BEGIN
     punctuated := gql.create_node('quoted_source',
-        jsonb_build_object(property_name, 'native value', 'RETURN', 7, wide_name, true, unicode_name, 42));
+        jsonb_build_object(property_name, 'native value', 'RETURN', 7, 'TYPE', 9, wide_name, true,
+                           unicode_name, 42));
     separate := gql.create_node('quoted_source');
     UPDATE quoted_source.nodes SET labels = ARRAY['A&B'] WHERE id = punctuated;
     UPDATE quoted_source.nodes SET labels = ARRAY['B', 'A'] WHERE id = separate;
@@ -604,11 +606,13 @@ BEGIN
            (SELECT _type_declaration FROM quoted_replay._graph);
     ASSERT (SELECT position('(_node1 :A&B)' IN _type_declaration) > 0
                    AND position('(_node2 :`A&B`' IN _type_declaration) > 0
+                   AND position('`TYPE` DECIMAL' IN _type_declaration) > 0
+                   AND position('`RETURN` DECIMAL' IN _type_declaration) > 0
                    AND position('native value' IN _type_declaration) = 0
             FROM quoted_replay._graph);
 
     SELECT id INTO STRICT punctuated FROM gql.execute('quoted_replay',
-        format($gql$INSERT (n:`A&B` {%s: 'inserted', `RETURN`: 7, %s: true, `%s`: 42})
+        format($gql$INSERT (n:`A&B` {%s: 'inserted', `RETURN`: 7, "TYPE": 9, %s: true, %s: 42})
                     RETURN GRAPH_ID(n)$gql$, query_key, wide_key, unicode_name)) AS t(id gql.graphid);
     SELECT id INTO STRICT separate FROM gql.execute('quoted_replay',
         'INSERT (n:`B`&A) RETURN GRAPH_ID(n)') AS t(id gql.graphid);
@@ -625,7 +629,7 @@ BEGIN
         format($gql$MATCH (n:`A&B`) WHERE n.`RETURN` = 7
                    SET n.%1$s = 'changed' RETURN CAST(n.%1$s AS STRING)$gql$, query_key)) AS t(k text));
     ASSERT (SELECT k IS NULL FROM gql.execute('quoted_replay',
-        format('MATCH (n:`A&B`) WHERE n.RETURN = 7 REMOVE n.%1$s RETURN n.%1$s', query_key)) AS t(k jsonb));
+        format('MATCH (n:`A&B`) WHERE n.`RETURN` = 7 REMOVE n.%1$s RETURN n.%1$s', query_key)) AS t(k jsonb));
 
     UPDATE quoted_replay.nodes SET properties = jsonb_build_object(property_name, 'native')
      WHERE id = punctuated;
@@ -658,6 +662,28 @@ SELECT gql.execute_ddl('DROP GRAPH quoted_graph') \gset
 SELECT gql.execute_ddl('DROP GRAPH TYPE QuotedType') \gset
 SELECT gql.execute_ddl('DROP GRAPH quoted_source') \gset
 
+DO $$
+DECLARE
+    stem constant text := repeat(chr(67008), 126);
+    node_label constant text := stem || chr(67008);
+    edge_label constant text := stem || 'l';
+    insert_pattern constant text := format(
+        'INSERT (:%1$s {%3$s: 42, %4$s: ''ok''})-[e:%2$s]->(:%1$s) RETURN LABEL(e)',
+        node_label, edge_label, stem || 'a', stem || 'b');
+BEGIN
+    PERFORM gql.execute_ddl('CREATE GRAPH wide_source ANY');
+    ASSERT (SELECT label = edge_label FROM gql.execute('wide_source', insert_pattern) AS t(label text));
+    PERFORM gql.execute_ddl('CREATE GRAPH wide_copy LIKE wide_source');
+    ASSERT (SELECT label = edge_label FROM gql.execute('wide_copy', insert_pattern) AS t(label text));
+    PERFORM gql.compact('wide_copy');
+    ASSERT (SELECT n = 1 FROM gql.query('wide_copy',
+        format('MATCH (n:%1$s)-[:%2$s]->(:%1$s) WHERE n.%3$s = 42 AND n.%4$s = ''ok'' RETURN COUNT(*)',
+               node_label, edge_label, stem || 'a', stem || 'b')) AS t(n bigint)),
+        'wide labels and distinct property keys survive inferred declarations and native storage';
+    PERFORM gql.execute_ddl('DROP GRAPH wide_copy');
+    PERFORM gql.execute_ddl('DROP GRAPH wide_source');
+END;
+$$;
 SELECT gql.execute_ddl($gql$
     CREATE GRAPH quoted_explicit {
         NODE LABELS `A&B` => LABEL `implied label` AS compound,
@@ -675,11 +701,13 @@ BEGIN
     FOR spec IN SELECT * FROM (VALUES
         ('CREATE GRAPH rejected {(:``)}', '42601'),
         ('CREATE GRAPH rejected {(:`unterminated)}', '42601'),
-        ('CREATE GRAPH rejected {(:`' || repeat('``', 64) || '`)}', '42622'),
-        ('CREATE GRAPH rejected {(:`' || repeat(chr(26085), 21) || 'x`)}', '42622'),
+        ('CREATE GRAPH rejected {(:`' || repeat('``', 128) || '`)}', '42622'),
+        ('CREATE GRAPH rejected {(:`' || repeat(chr(67008), 127) || 'x`)}', '42622'),
         ('CREATE GRAPH rejected {(:A&`A`)}', '42710'),
         ('CREATE GRAPH rejected {(:A {key STRING, `key` STRING})}', '42710'),
-        ('CREATE GRAPH `rejected` ANY', '42601')
+        ('CREATE GRAPH "" ANY', '42601'),
+        ('CREATE GRAPH "' || repeat('x', 128) || '" ANY', '42622'),
+        ('CREATE GRAPH TYPE ' || repeat(chr(26085), 22) || ' {}', '42622')
     ) AS cases(statement, code) LOOP
         BEGIN
             PERFORM gql.execute_ddl(spec.statement);
@@ -694,12 +722,9 @@ BEGIN
         RAISE EXCEPTION 'INSERT did not detect a duplicate decoded label';
     EXCEPTION WHEN duplicate_object THEN NULL;
     END;
-    BEGIN
-        PERFORM * FROM gql.query('quoted_explicit',
-            'MATCH (`n`:A) RETURN GRAPH_ID(n)') AS t(id gql.graphid);
-        RAISE EXCEPTION 'MATCH accepted a delimited binding';
-    EXCEPTION WHEN syntax_error THEN NULL;
-    END;
+    ASSERT (SELECT id = '2' FROM gql.query('quoted_explicit',
+        'MATCH (`n`:A) RETURN GRAPH_ID(n)') AS t(id gql.graphid)),
+        'regular and delimited references to the same decoded binding are equivalent';
 END $$;
 SELECT gql.execute_ddl('DROP GRAPH quoted_explicit') \gset
 

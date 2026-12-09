@@ -11,7 +11,7 @@ SET LOCAL pg_gql.enable_chunk_expand = on;
 SELECT * FROM gql.query(
     'people',
     'MATCH TRAIL p = (a)-[:KNOWS]->{1,3}(b)
-     WHERE GRAPH_ID(a) = $start
+     WHERE GRAPH_ID(a) = $"start"
      RETURN GRAPH_ID(b), EDGE_IDS(p)',
     '{"start":1}'
 ) AS q(id gql.graphid, edges gql.graphid[]);

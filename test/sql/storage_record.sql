@@ -107,5 +107,122 @@ END;
 $$;
 DROP TABLE record_inputs;
 DROP FUNCTION pg_temp.record_roundtrip(boolean, bigint, bigint, bigint, text, jsonb);
+DO $$
+DECLARE
+    r record;
+    whole integer;
+    approximate float8;
+    bytes bytea;
+BEGIN
+    SELECT * INTO r FROM gql.unpack_property_scalar(gql.pack_property_scalar(false));
+    ASSERT r.truth IS FALSE AND num_nonnulls(r.whole, r.approximate, r.utf8) = 0;
+    SELECT * INTO r FROM gql.unpack_property_scalar(gql.pack_property_scalar(true));
+    ASSERT r.truth IS TRUE;
+    FOREACH whole IN ARRAY ARRAY['-2147483648'::integer, 0, 2147483647] LOOP
+        SELECT * INTO r FROM gql.unpack_property_scalar(gql.pack_property_scalar(whole));
+        ASSERT r.whole = whole AND num_nonnulls(r.truth, r.approximate, r.utf8) = 0;
+    END LOOP;
+    FOREACH approximate IN ARRAY ARRAY['-0'::float8, '5e-324'::float8, '1.7976931348623157e308'::float8] LOOP
+        SELECT * INTO r FROM gql.unpack_property_scalar(gql.pack_property_scalar(approximate));
+        ASSERT float8send(r.approximate) = float8send(approximate)
+            AND num_nonnulls(r.truth, r.whole, r.utf8) = 0;
+    END LOOP;
+    FOREACH bytes IN ARRAY ARRAY[
+        '\x'::bytea, '\x610062f09f988000'::bytea,
+        decode(repeat('00f09f9880', 65536), 'hex'), decode(repeat('f09f9880', 131072), 'hex')
+    ] LOOP
+        SELECT * INTO r FROM gql.unpack_property_scalar(gql.pack_property_scalar(bytes)::text::gql.property_scalar);
+        ASSERT r.utf8 = bytes AND num_nonnulls(r.truth, r.whole, r.approximate) = 0;
+    END LOOP;
+    FOREACH bytes IN ARRAY ARRAY['\xc080', '\xeda080', '\xf4908080', '\x61f09f98']::bytea[] LOOP
+        BEGIN
+            PERFORM gql.pack_property_scalar(bytes);
+            RAISE EXCEPTION 'accepted malformed UTF-8: %', bytes;
+        EXCEPTION WHEN character_not_in_repertoire THEN NULL;
+        END;
+    END LOOP;
+    BEGIN
+        PERFORM gql.pack_property_scalar('Infinity'::float8);
+        RAISE EXCEPTION 'accepted a nonfinite FLOAT';
+    EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
+    END;
+    BEGIN
+        PERFORM gql.pack_property_scalar(decode(repeat('00f09f9880', 65536) || '00', 'hex'));
+        RAISE EXCEPTION 'accepted a 131073-character string property';
+    EXCEPTION WHEN string_data_right_truncation THEN NULL;
+    END;
+    FOREACH bytes IN ARRAY ARRAY[
+        '\x', '\xff', '\x1102', '\x12000000', '\x120000000000',
+        '\x137ff0000000000000', '\x137ff8000000000000', '\x14eda080',
+        decode('14' || repeat('00', 131073), 'hex')
+    ]::bytea[] LOOP
+        BEGIN
+            PERFORM bytes::text::gql.property_scalar;
+            RAISE EXCEPTION 'accepted a malformed scalar frame: %', bytes;
+        EXCEPTION WHEN invalid_binary_representation THEN NULL;
+        END;
+    END LOOP;
+END;
+$$;
+DO $$
+DECLARE
+    names text[] := ARRAY['z', 'a', 'A', chr(233), 'e' || chr(769)];
+    atoms gql.property_scalar[] := ARRAY[
+        gql.pack_property_scalar(TRUE), gql.pack_property_scalar(2),
+        gql.pack_property_scalar(FALSE), gql.pack_property_scalar(decode('610062', 'hex')),
+        gql.pack_property_scalar('-0'::float8)
+    ];
+    packed gql.property_map := gql.pack_property_map(names, atoms);
+    raw bytea := gql.property_map_send(packed);
+    nullable gql.property_map := gql.pack_property_map(ARRAY['a', 'z'], ARRAY[NULL, atoms[1]]);
+    nullable_raw bytea := gql.property_map_send(nullable);
+    invalid bytea;
+BEGIN
+    ASSERT raw = gql.property_map_send(
+        gql.pack_property_map(ARRAY[names[5], names[4], names[3], names[2], names[1]],
+                              ARRAY[atoms[5], atoms[4], atoms[3], atoms[2], atoms[1]]));
+    ASSERT (SELECT whole = 2 FROM gql.unpack_property_scalar(gql.get_property_scalar(packed, 'a')));
+    ASSERT (SELECT truth IS FALSE FROM gql.unpack_property_scalar(gql.get_property_scalar(packed, 'A')));
+    ASSERT (SELECT utf8 = decode('610062', 'hex')
+            FROM gql.unpack_property_scalar(gql.get_property_scalar(packed::text::gql.property_map, chr(233))));
+    ASSERT (SELECT float8send(approximate) = decode('8000000000000000', 'hex')
+            FROM gql.unpack_property_scalar(gql.get_property_scalar(packed, 'e' || chr(769))));
+    ASSERT gql.get_property_scalar(packed, 'absent') IS NULL;
+    ASSERT gql.get_property_scalar(gql.pack_property_map('{}', '{}'), 'a') IS NULL;
+    ASSERT gql._property_map_cardinality(nullable::text::gql.property_map) = 2;
+    ASSERT gql.get_property_scalar(nullable, 'a') IS NULL;
+    ASSERT (SELECT truth FROM gql.unpack_property_scalar(gql.get_property_scalar(nullable, 'z')));
+    ASSERT nullable_raw = gql.property_map_send(
+        gql.pack_property_map(ARRAY['z', 'a'], ARRAY[atoms[1], NULL]));
+    BEGIN
+        PERFORM gql.pack_property_map(ARRAY['a', 'a'], ARRAY[atoms[1], atoms[2]]);
+        RAISE EXCEPTION 'a duplicate property name was accepted';
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+    BEGIN
+        PERFORM gql.pack_property_map(ARRAY[NULL]::text[], ARRAY[atoms[1]]);
+        RAISE EXCEPTION 'a null property name was accepted';
+    EXCEPTION WHEN null_value_not_allowed THEN NULL;
+    END;
+    BEGIN
+        PERFORM gql.pack_property_map(ARRAY['a' || chr(12288)], ARRAY[atoms[1]]);
+        RAISE EXCEPTION 'a forbidden identifier character was accepted in a property name';
+    EXCEPTION WHEN invalid_name THEN NULL;
+    END;
+    FOREACH invalid IN ARRAY ARRAY[
+        '\x01ffffffff'::bytea, '\x010000000001'::bytea,
+        set_byte(raw, 8, 0), substring(raw FROM 1 FOR 9), set_byte(raw, 29, ascii('z')),
+        set_byte(gql.property_map_send(gql.pack_property_map(ARRAY['a'], ARRAY[atoms[1]])), 15, 2),
+        set_byte(nullable_raw, 0, 1), set_byte(raw, 0, 2),
+        substring(nullable_raw FROM 1 FOR length(nullable_raw) - 2)
+    ] LOOP
+        BEGIN
+            PERFORM invalid::text::gql.property_map;
+            RAISE EXCEPTION 'a malformed property map was accepted';
+        EXCEPTION WHEN invalid_binary_representation THEN NULL;
+        END;
+    END LOOP;
+END;
+$$;
 DROP EXTENSION pg_gql;
 SELECT 'record codec checks passed';

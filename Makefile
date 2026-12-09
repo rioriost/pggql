@@ -3,6 +3,7 @@
 CONTAINER ?= container
 IMAGE ?= pggql-dev:pg18
 PG_IMAGE ?= docker.io/library/postgres:18.7-bookworm
+TEST_BASE_IMAGE ?=
 AGE_IMAGE ?= pggql-age:pg18-age1.8.0
 NEO4J_IMAGE ?= docker.io/library/neo4j:5.26.33-community
 NEO4J_BENCH_IMAGE ?= pggql-neo4j-bench:5.26.33
@@ -45,15 +46,24 @@ TX_PGGQL_EDGE_INDEXES ?= off
 
 FRAMA_C ?= frama-c
 FRAMA_C_MACHDEP ?= x86_64
+UNICODE_DATA_DIR ?=
+
+container_test = env CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG_IMAGE)" \
+	CPUS="$(CPUS)" MEMORY="$(MEMORY)" TEST_BASE_IMAGE="$(TEST_BASE_IMAGE)" \
+	sh tools/run-container-test.sh
 
 .DEFAULT_GOAL := help
-.PHONY: help image test test-formal test-frama-c bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
+.PHONY: help image test-base-image test test-formal test-formal-engine test-unicode test-uca test-frama-c bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
 
 help:
 	@printf '%s\n' \
 		'make image  Build the PostgreSQL 18 development image with Apple Container' \
-		'make test   Build and run SQL, isolation, and recovery suites in a disposable container' \
+		'make test-base-image TEST_BASE_IMAGE=...  Keep a PostgreSQL toolchain image for repeated tests' \
+		'make test   Run SQL, isolation, and recovery suites; remove the temporary image unless reusing TEST_BASE_IMAGE' \
 		'make test-formal  Build the Lean reference specification and examples' \
+		'make test-formal-engine  Compare Lean path witnesses with a disposable PostgreSQL engine' \
+		'make test-unicode UNICODE_DATA_DIR=...  Check Unicode 16.0 normalization, case mapping, XID, and digits' \
+		'make test-uca UNICODE_DATA_DIR=...  Check CLDR 46 root comparison with Unicode 16.0 ICU (use Trixie)' \
 		'make test-frama-c  Check the ACSL frame contract with Frama-C WP and Z3' \
 		'make bench-expand  Compare indexed and chunk expansion in a disposable container' \
 		'make bench-rls  Measure node and edge row security in a disposable container' \
@@ -73,11 +83,30 @@ image:
 	$(CONTAINER) build --file Containerfile --tag "$(IMAGE)" \
 		--build-arg "PG_IMAGE=$(PG_IMAGE)" --cpus "$(CPUS)" --memory "$(MEMORY)" .
 
-test: image
-	$(CONTAINER) run --rm --cpus "$(CPUS)" --memory "$(MEMORY)" "$(IMAGE)"
+test-base-image:
+	CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG_IMAGE)" \
+		sh tools/build-test-base-image.sh "$(TEST_BASE_IMAGE)"
+
+test:
+	$(container_test)
 
 test-formal:
 	cd formal && lake build --wfail
+
+test-formal-engine: test-formal
+	@set -eu; sql=$$(cd formal && lake env lean --run PggqlFormalTests.lean); \
+		printf '%s\n' "$$sql" | $(container_test) psql -X -q -v ON_ERROR_STOP=1
+
+test-unicode:
+	@test -n "$(UNICODE_DATA_DIR)" || { echo 'Set UNICODE_DATA_DIR to the Unicode 16.0 UCD directory.' >&2; exit 1; }
+	python3 tools/gen-unicode-xid.py < "$(UNICODE_DATA_DIR)/DerivedCoreProperties.txt" | cmp src/query/unicode_xid.h -
+	python3 test/unicode/normalization.py "$(UNICODE_DATA_DIR)" \
+		$(container_test) psql -X -qAt -v ON_ERROR_STOP=1
+
+test-uca:
+	@test -n "$(UNICODE_DATA_DIR)" || { echo 'Set UNICODE_DATA_DIR to the CLDR 46 and Unicode 16.0 corpus directory.' >&2; exit 1; }
+	PYTHONDONTWRITEBYTECODE=1 python3 test/unicode/collation.py "$(UNICODE_DATA_DIR)" \
+		$(container_test) psql -X -qAt -v ON_ERROR_STOP=1
 
 test-frama-c:
 	"$(FRAMA_C)" -machdep "$(FRAMA_C_MACHDEP)" -wp -wp-fct put_varint -wp-rte \

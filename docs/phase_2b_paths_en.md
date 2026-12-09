@@ -54,7 +54,7 @@ SELECT *
 FROM gql.query(
     'query_example',
     'MATCH TRAIL (a)-[:KNOWS]->{0,3}(b)
-     WHERE GRAPH_ID(a) = $start
+     WHERE GRAPH_ID(a) = $"start"
      RETURN GRAPH_ID(b), b.name',
     '{"start":1}', 1000, 10000
 ) AS q(node_id gql.graphid, name jsonb);
@@ -384,11 +384,13 @@ separately. One remaining level returns a typed SQL array; deeper results
 return `jsonb[]` with nested JSON arrays. An empty list contributes `0` or
 NULL at its original position, while no outer invocations yield an empty array.
 
-Horizontal aggregates do not imply `GROUP BY`. They can be used in `RETURN`,
+Horizontal aggregates do not imply `GROUP BY`. They can be used directly or
+inside compound scalar expressions in `RETURN`,
 as `GROUP BY` keys, in either `ORDER BY` phase of a read, or as input sort keys
 and property expressions in staged writes. In clause `WHERE`, they filter the
 selected matches before input paging. Their results can
 also feed [one vertical aggregate](phase_2a_query_en.md#grouping-and-aggregation)
+(including within a compound scalar operand of the vertical aggregate)
 that accepts the result type. A vertical numeric aggregate does not flatten
 array results.
 Typed group properties are read under the caller's

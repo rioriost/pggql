@@ -338,7 +338,7 @@ FROM generate_series(9, 520) AS i CROSS JOIN generate_series(1, 8) AS shift \gse
 CREATE FUNCTION pg_temp.segment_cycle(budget integer)
 RETURNS SETOF bigint LANGUAGE sql STABLE AS $$
     SELECT id::bigint FROM gql.query('cycleplan',
-        'MATCH TRAIL (a)-[:LINK]->{1,2}(c)-[:CLOSE]->(a)
+        'MATCH TRAIL (a)-[:LINK]->{1,2}(c)-[:`CLOSE`]->(a)
          WHERE GRAPH_ID(a) = $a RETURN GRAPH_ID(c)', '{"a":1}', 100, budget) AS q(id gql.graphid);
 $$;
 
@@ -382,7 +382,7 @@ DO $$ BEGIN
     END;
     BEGIN
         PERFORM id FROM gql.query('cycleplan',
-            'MATCH TRAIL (a WHERE GRAPH_ID(a) <> GRAPH_ID(c))-[:LINK]->{1,2}(c)-[:CLOSE]->(a)
+            'MATCH TRAIL (a WHERE GRAPH_ID(a) <> GRAPH_ID(c))-[:LINK]->{1,2}(c)-[:`CLOSE`]->(a)
              WHERE GRAPH_ID(a) = 1 RETURN GRAPH_ID(c)', '{}', 100, 26) AS q(id gql.graphid);
         RAISE EXCEPTION 'expected forward traversal with a deferred inline predicate';
     EXCEPTION WHEN program_limit_exceeded THEN

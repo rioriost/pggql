@@ -25,7 +25,7 @@ Create one directed edge between two existing nodes in the selected graph:
 SELECT *
 FROM gql.execute(
     'query_example',
-    'MATCH (a), (b) WHERE GRAPH_ID(a) = $from AND GRAPH_ID(b) = $to
+    'MATCH (a), (b) WHERE GRAPH_ID(a) = $"from" AND GRAPH_ID(b) = $to
      INSERT p = (a)-[e:KNOWS {rank: 1}]->(b)
      RETURN GRAPH_ID(e), LABEL(e), NODE_IDS(p), e.rank',
     '{"from":1,"to":2}', 1, 1
@@ -39,7 +39,7 @@ same INSERT:
 SELECT *
 FROM gql.execute(
     'query_example',
-    'MATCH (a WHERE a.name = $existing), (b) WHERE GRAPH_ID(b) = 2
+    'MATCH (a WHERE a.name = $"existing"), (b) WHERE GRAPH_ID(b) = 2
      INSERT p = (a)-[:KNOWS]->(n:Person {name: $name})<-[:KNOWS]-(b),
             (n)-[:KNOWS]->(n)
      RETURN NODE_IDS(p), EDGE_IDS(p), n.name',
@@ -54,7 +54,7 @@ SELECT *
 FROM gql.execute(
     'query_example',
     'MATCH old = (a)-[e:KNOWS WHERE e.rank IS NULL]->(b)
-     WHERE a.name = $from AND b.name = $to
+     WHERE a.name = $"from" AND b.name = $to
      INSERT fresh = (b)-[:INTRODUCED_BY]->(a)
      RETURN EDGE_IDS(old), EDGE_IDS(fresh)',
     '{"from":"Ada","to":"Grace"}', 1, 1
@@ -70,7 +70,7 @@ SELECT *
 FROM gql.execute(
     'query_example',
     'MATCH (a) WHERE GRAPH_ID(a) = 1
-     INSERT (n:Copy {name: a.name})
+     INSERT (n:"Copy" {name: a.name})
      RETURN n.name',
     '{}', 1, 1
 ) AS t(name jsonb);
@@ -196,7 +196,7 @@ SELECT *
 FROM gql.execute(
     'query_example',
     'MATCH ALL SHORTEST TRAIL p = (a)-[:KNOWS]->(m)-[more:KNOWS]->{0,2}(b)
-     WHERE GRAPH_ID(a) = $from
+     WHERE GRAPH_ID(a) = $"from"
      INSERT (a)-[e:REACHED {name: CAST(b.name AS STRING)}]->(b)
      RETURN GRAPH_ID(e), EDGE_IDS(p), more',
     '{"from":1}', 16, 16, 16, p_max_states => 1000

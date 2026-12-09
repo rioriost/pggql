@@ -18,6 +18,8 @@ AS t(id gql.graphid);
 
 - In `MATCH`, `:Label` and `IS Label` test membership. `!` (not) binds tighter than `&`
   (and), which binds tighter than `|` (or). Parentheses override precedence.
+  A negation takes a label name, wildcard, or parenthesized expression (§16.8):
+  use `!(!Label)`, not `!!Label`, for nested negation.
   An element matching multiple alternatives does not produce extra bindings.
   For example, `[e:KNOWS|FOLLOWS]` matches either stored edge label; an edge
   still stores exactly one label. An unlabeled node satisfies `:!Label`.
@@ -35,15 +37,22 @@ AS t(id gql.graphid);
   grouping keys, and `COUNT` arguments also accept labeled predicates.
   General Boolean result expressions and property assignment from a labeled
   predicate are not supported.
-- Each label expression accepts up to 16 name or wildcard occurrences and
-  32 levels of parentheses or negation. Names are case-sensitive ASCII
-  identifiers of at most 63 bytes. Simple node conjunctions such as `:Person&Member`
-  still require distinct names. Conditions work on anonymous elements too;
+- `gql.request` and `gql.flag` accept flat and nested label expressions under
+  the shared 2 MiB source budget, without a separate label nesting limit.
+  This budget is independent of the number of labels stored on an element.
+  Direct SQL query and write entry points retain the 16-term and 32-level
+  limits. Names are [GQL identifiers](phase_2a_query_en.md#supported-feature-matrix)
+  of at most 127 characters. Membership compares exact decoded names, without
+  case folding or Unicode normalization, even if an edge column's SQL
+  collation compares those spellings as equal. Where all matched edge columns
+  have deterministic collations, their existing label indexes remain eligible.
+  Repeating a name in a match conjunction, such as
+  `:Person&Person`, does not change which nodes match. Conditions work on anonymous elements too;
   when a variable is reused, all its label conditions must hold.
 - Label expressions work in fixed and bounded quantified reads and write
   input matches. Put conditions on existing endpoints in MATCH, not INSERT.
   The INSERT pattern still declares labels using `:Label&Other` on new
-  nodes or a single `:Label` on a new edge. A match with no binding does not
+  nodes (with distinct names) or a single `:Label` on a new edge. A match with no binding does not
   reserve IDs.
 - In quantified paths, the start label condition controls seed admission.
   The edge condition applies to every hop of its term.
@@ -71,7 +80,10 @@ duplicate, null, empty and oversized labels, more than 16 labels, and arrays
 with a shape other than empty or one-dimensional and 1-based.
 
 Node membership uses bytewise equality, with a single indexable `@>` test
-for a simple label or conjunction. No label index is created automatically.
+for a simple label or conjunction. Long uniform runs can use an array
+operator or an array slice. Large mixed expressions are evaluated from a
+single compiled argument, avoiding one PostgreSQL predicate per name.
+No label index is created automatically.
 For selective queries a graph owner can add
 `CREATE INDEX ON label_example.nodes USING gin (labels)`; the PostgreSQL
 planner chooses when to use it. Labels are stored as text, not compact catalog IDs.

@@ -2,15 +2,33 @@
 
 #include "postgres.h"
 
+#include <errno.h>
+#include <math.h>
+
+#include "access/detoast.h"
+#include "common/int.h"
+#include "common/unicode_case.h"
+#include "common/unicode_category.h"
+#include "funcapi.h"
 #include "lib/stringinfo.h"
+#include "libpq/pqformat.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
+#include "nodes/miscnodes.h"
 #include "utils/builtins.h"
+#include "utils/float.h"
 #include "utils/fmgrprotos.h"
 #include "utils/hsearch.h"
+#include "utils/memutils.h"
 #include "utils/numeric.h"
 
 #include "query.h"
+#include "unicode_xid.h"
+
+PG_FUNCTION_INFO_V1(pg_gql_flag);
+
+#define GQL_MAX_INTEGER_DIGITS 131072
+#define GQL_POSITION_BLOCK_BYTES 64
 
 enum
 {
@@ -18,11 +36,20 @@ enum
 	TOKEN_IDENTIFIER,
 	TOKEN_DELIMITED_IDENTIFIER,
 	TOKEN_STRING,
+	TOKEN_DOUBLE_QUOTED,
 	TOKEN_NUMBER,
 	TOKEN_EXTENDED_INTEGER,
+	TOKEN_APPROX_NUMBER,
 	TOKEN_PARAMETER,
 	TOKEN_RIGHT_ARROW,
 	TOKEN_LEFT_ARROW,
+	TOKEN_BOTH_ARROWS,
+	TOKEN_MINUS_BRACKET,
+	TOKEN_LEFT_ARROW_BRACKET,
+	TOKEN_BRACKET_MINUS,
+	TOKEN_BRACKET_RIGHT_ARROW,
+	TOKEN_TILDE_LEFT_BRACKET,
+	TOKEN_TILDE_MATCH_EDGE,
 	TOKEN_NOT_EQUAL,
 	TOKEN_LESS_EQUAL,
 	TOKEN_GREATER_EQUAL,
@@ -31,36 +58,309 @@ enum
 	TOKEN_CONCAT
 };
 
+typedef struct GqlFlagBindingScope
+{
+	const struct GqlFlagBindingScope *outer;
+	const GqlQuery *query;
+	int			first_path;		/* First whole-path declaration, plus one. */
+	int			working_end;
+	int			end;
+} GqlFlagBindingScope;
+
+typedef struct GqlFlagQueryScope
+{
+	const GqlQuery *query;
+	const GqlFlagBindingScope *outer;
+	GqlFlagBindingScope *clause;
+	int			first_path;
+	List	   *group_aggregates;
+	List	   *predicate_groups;
+} GqlFlagQueryScope;
+
+typedef struct GqlQuotedMatchScope
+{
+	const GqlQuery *query;
+	char	   *element_name;
+	const struct GqlQuotedMatchScope *outer;
+} GqlQuotedMatchScope;
+
 typedef struct GqlParser
 {
 	const char *source;
 	const char *cursor;
 	const char *start;
+	int		   *source_positions;
 	int			token;
 	char	   *text;
+	int			quoted_length;
 	int			nfilters;
 	int			nlabel_terms;
 	int			nshared_nodes;
 	int			nwrite_terms;
+	int			nscalar_terms;
 	int			nresult_terms;
+	int			nexists;
 	bool		write_uses_match;
+	bool		where_truth_test;
+	bool		match_property_map;
+	bool		inside_aggregate;
+	bool		folded_predicate_terms;
+	bool		request_syntax;
+	bool		wide_result_arms;
+	int			exists_depth;
+	MemoryContext numeric_scratch;
+	Jsonb	   *json_parameters;
+	HTAB	   *bound_parameters;
+	List	  **flags;
+	List	   *flag_path_conditions;
+	GqlFlagQueryScope flag_scope;
+	List	   *flag_path_comparisons;
+	List	   *flag_path_joins;
+	List	   *flag_inherited_star_sort_keys;
+	const GqlQuotedMatchScope *quoted_match_scope;
 } GqlParser;
+
+typedef struct GqlFeatureFlag
+{
+	const char *id;
+	int			position;
+} GqlFeatureFlag;
+
+typedef struct GqlPathConditionFlag
+{
+	const GqlFlagBindingScope *scope;
+	const char *start;
+	GqlPredicate *predicate;
+	List	   *local_elements;
+} GqlPathConditionFlag;
+
+typedef struct GqlPathComparisonFlag
+{
+	const GqlFlagBindingScope *scope;
+	const char *start;
+	const char *left;
+	const char *right;
+} GqlPathComparisonFlag;
+
+typedef struct GqlPathJoinFlag
+{
+	const GqlFlagBindingScope *outer;
+	const char *start;
+} GqlPathJoinFlag;
+
+typedef struct GqlInheritedStarSortFlag
+{
+	const GqlFlagBindingScope *outer;
+	const char *name;
+	int			position;
+	bool		quoted_key;
+	bool		pre_projection;
+} GqlInheritedStarSortFlag;
+
+typedef bool (*GqlBindingTest) (const char *name, const void *context);
+
+typedef struct GqlBindingSearch
+{
+	GqlBindingTest test;
+	const void *context;
+	const struct GqlBindingSearch *outer;
+	List	   *locals;
+	bool		descend;
+} GqlBindingSearch;
+
+static bool predicate_references_binding(const GqlPredicate *predicate,
+										 const GqlBindingSearch *search);
+
+static int
+utf8_position_advance(const char *text, Size length, int position)
+{
+	for (Size i = 0; i < length; i++)
+		position += ((unsigned char) text[i] & 0xc0) != 0x80;
+	return position;
+}
+
+static void
+set_parser_source(GqlParser *parser, const char *source)
+{
+	Size		blocks = strlen(source) / GQL_POSITION_BLOCK_BYTES;
+
+	parser->source = parser->cursor = source;
+	if (blocks < GQL_POSITION_BLOCK_BYTES || GetDatabaseEncoding() != PG_UTF8)
+		return;
+
+	/* Count UTF-8 lead bytes so checkpoints need not align with code points. */
+	parser->source_positions = palloc_array(int, blocks + 1);
+	parser->source_positions[0] = 1;
+	for (Size i = 0; i < blocks; i++)
+		parser->source_positions[i + 1] = utf8_position_advance(source + i * GQL_POSITION_BLOCK_BYTES,
+															  GQL_POSITION_BLOCK_BYTES,
+															  parser->source_positions[i]);
+}
+
+static int
+source_position(const GqlParser *parser, const char *start)
+{
+	Size		offset = start - parser->source;
+	Size		block = offset / GQL_POSITION_BLOCK_BYTES;
+
+	if (parser->source_positions == NULL)
+		return pg_mbstrlen_with_len(parser->source, offset) + 1;
+	return utf8_position_advance(parser->source + block * GQL_POSITION_BLOCK_BYTES,
+								 offset % GQL_POSITION_BLOCK_BYTES, parser->source_positions[block]);
+}
+
+static void
+flag_feature_at(GqlParser *parser, const char *id, int position)
+{
+	GqlFeatureFlag *flag = palloc(sizeof(GqlFeatureFlag));
+
+	Assert(parser->flags != NULL);
+	flag->id = id;
+	flag->position = position;
+	*parser->flags = lappend(*parser->flags, flag);
+}
+
+static void
+flag_feature(GqlParser *parser, const char *id, const char *start)
+{
+	if (parser->flags != NULL)
+		flag_feature_at(parser, id, source_position(parser, start));
+}
+
+/* Sorted for lookup. Includes pre-reserved words and the Cor. 1:2026 TYPE correction. */
+static const char *const reserved_words[] = {
+	"ABS", "ABSTRACT", "ACOS", "AGGREGATE", "AGGREGATES", "ALL",
+	"ALL_DIFFERENT", "ALTER", "AND", "ANY", "ARRAY", "AS", "ASC", "ASCENDING",
+	"ASIN", "AT", "ATAN", "AVG", "BIG", "BIGINT", "BINARY", "BOOL", "BOOLEAN",
+	"BOTH", "BTRIM", "BY", "BYTES", "BYTE_LENGTH", "CALL", "CARDINALITY",
+	"CASE", "CAST", "CATALOG", "CEIL", "CEILING", "CHAR", "CHARACTERISTICS",
+	"CHARACTER_LENGTH", "CHAR_LENGTH", "CLEAR", "CLONE", "CLOSE", "COALESCE",
+	"COLLECT_LIST", "COMMIT", "CONSTRAINT", "COPY", "COS", "COSH", "COT",
+	"COUNT", "CREATE", "CURRENT_DATE", "CURRENT_GRAPH",
+	"CURRENT_PROPERTY_GRAPH", "CURRENT_ROLE", "CURRENT_SCHEMA",
+	"CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "DATA", "DATE",
+	"DATETIME", "DAY", "DEC", "DECIMAL", "DEGREES", "DELETE", "DESC",
+	"DESCENDING", "DETACH", "DIRECTORY", "DISTINCT", "DOUBLE", "DROP",
+	"DRYRUN", "DURATION", "DURATION_BETWEEN", "ELEMENT_ID", "ELSE", "END",
+	"EXACT", "EXCEPT", "EXISTING", "EXISTS", "EXP", "FALSE", "FILTER",
+	"FINISH", "FLOAT", "FLOAT128", "FLOAT16", "FLOAT256", "FLOAT32",
+	"FLOAT64", "FLOOR", "FOR", "FROM", "FUNCTION", "GQLSTATUS", "GRANT",
+	"GROUP", "HAVING", "HOME_GRAPH", "HOME_PROPERTY_GRAPH", "HOME_SCHEMA",
+	"HOUR", "IF", "IMPLIES", "IN", "INFINITY", "INSERT", "INSTANT", "INT",
+	"INT128", "INT16", "INT256", "INT32", "INT64", "INT8", "INTEGER",
+	"INTEGER128", "INTEGER16", "INTEGER256", "INTEGER32", "INTEGER64",
+	"INTEGER8", "INTERSECT", "INTERVAL", "IS", "LEADING", "LEFT", "LET",
+	"LIKE", "LIMIT", "LIST", "LN", "LOCAL", "LOCAL_DATETIME", "LOCAL_TIME",
+	"LOCAL_TIMESTAMP", "LOG", "LOG10", "LOWER", "LTRIM", "MATCH", "MAX",
+	"MIN", "MINUTE", "MOD", "MONTH", "NEXT", "NODETACH", "NORMALIZE", "NOT",
+	"NOTHING", "NULL", "NULLIF", "NULLS", "NUMBER", "NUMERIC", "OCTET_LENGTH",
+	"OF", "OFFSET", "ON", "OPEN", "OPTIONAL", "OR", "ORDER", "OTHERWISE",
+	"PARAMETER", "PARAMETERS", "PARTITION", "PATH", "PATHS", "PATH_LENGTH",
+	"PERCENTILE_CONT", "PERCENTILE_DISC", "POWER", "PRECISION", "PROCEDURE",
+	"PRODUCT", "PROJECT", "PROPERTY_EXISTS", "QUERY", "RADIANS", "REAL",
+	"RECORD", "RECORDS", "REFERENCE", "REMOVE", "RENAME", "REPLACE", "RESET",
+	"RETURN", "REVOKE", "RIGHT", "ROLLBACK", "RTRIM", "SAME", "SCHEMA",
+	"SECOND", "SELECT", "SESSION", "SESSION_USER", "SET", "SIGNED", "SIN",
+	"SINH", "SIZE", "SKIP", "SMALL", "SMALLINT", "SQRT", "START",
+	"STDDEV_POP", "STDDEV_SAMP", "STRING", "SUBSTRING", "SUM", "SYSTEM_USER",
+	"TAN", "TANH", "TEMPORAL", "THEN", "TIME", "TIMESTAMP", "TRAILING",
+	"TRIM", "TRUE", "TYPE", "TYPED", "UBIGINT", "UINT", "UINT128", "UINT16",
+	"UINT256", "UINT32", "UINT64", "UINT8", "UNION", "UNIQUE", "UNIT",
+	"UNKNOWN", "UNSIGNED", "UPPER", "USE", "USMALLINT", "VALUE", "VALUES",
+	"VARBINARY", "VARCHAR", "VARIABLE", "WHEN", "WHERE", "WHITESPACE", "WITH",
+	"XOR", "YEAR", "YIELD", "ZONED", "ZONED_DATETIME", "ZONED_TIME",
+};
 
 static void
 parse_error(GqlParser *parser, int code, const char *message)
 {
+	if (parser->request_syntax && code == ERRCODE_SYNTAX_ERROR)
+		code = ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION;
 	ereport(ERROR,
 			(errcode(code),
 			 errmsg("%s", message),
+			 parser->request_syntax ? gql_status_detail(code) : 0,
 			 internalerrquery(parser->source),
-			 internalerrposition(pg_mbstrlen_with_len(parser->source,
-													 parser->start - parser->source) + 1)));
+			 internalerrposition(source_position(parser, parser->start))));
+}
+
+static int
+separator_space_width(const char *text, bool utf8)
+{
+	unsigned char first = (unsigned char) *text;
+
+	if (first == ' ' || (first >= '\t' && first <= '\r'))
+		return 1;
+	if (utf8 && first >= 0x80 && pg_u_prop_white_space(utf8_to_unicode((const unsigned char *) text)))
+		return pg_utf_mblen((const unsigned char *) text);
+	return 0;
 }
 
 static bool
-identifier_start(char c)
+bidi_control(pg_wchar cp)
 {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+	return (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
+}
+
+static pg_wchar
+quoted_character_escape(const char *text, bool utf8)
+{
+	unsigned char first = (unsigned char) *text;
+	pg_wchar	cp;
+	pg_unicode_category category;
+
+	if (!utf8 && first >= 0x80)
+		return 0;
+	cp = utf8 ? utf8_to_unicode((const unsigned char *) text) : first;
+	category = unicode_category(cp);
+	if (category == PG_U_UNASSIGNED || bidi_control(cp) ||
+		(category == PG_U_CONTROL && !pg_u_prop_white_space(cp)))
+		return cp;
+	return 0;
+}
+
+static const char *
+skip_separators(const GqlParser *parser)
+{
+	const char *cursor = parser->cursor;
+	bool		utf8 = GetDatabaseEncoding() == PG_UTF8;
+
+	for (;;)
+	{
+		int			space = separator_space_width(cursor, utf8);
+		const char *end;
+
+		if (space != 0)
+		{
+			cursor += space;
+			continue;
+		}
+		if (cursor[0] != '/' || cursor[1] != '*')
+			return cursor;
+		end = strstr(cursor + 2, "*/");
+		if (end == NULL)
+		{
+			GqlParser location = *parser;
+
+			location.start = cursor;
+			parse_error(&location, ERRCODE_SYNTAX_ERROR, "unterminated GQL bracketed comment");
+		}
+		if (utf8)
+			for (const char *p = cursor + 2; p < end; p += pg_utf_mblen((const unsigned char *) p))
+			{
+				pg_wchar	cp = utf8_to_unicode((const unsigned char *) p);
+
+				if (bidi_control(cp))
+				{
+					GqlParser location = *parser;
+
+					location.start = p;
+					parse_error(&location, ERRCODE_SYNTAX_ERROR,
+								"bidirectional control characters are not allowed in GQL comments");
+				}
+			}
+		cursor = end + 2;
+	}
 }
 
 static bool
@@ -69,15 +369,141 @@ digit(char c)
 	return c >= '0' && c <= '9';
 }
 
-bool
-gql_is_bare_identifier(const char *name, int len)
+static int
+identifier_width(const char *text, bool utf8, bool start)
 {
-	if (len < 1 || len >= NAMEDATALEN || !identifier_start(name[0]))
-		return false;
-	for (int i = 1; i < len; i++)
-		if (!identifier_start(name[i]) && !digit(name[i]))
+	unsigned char c = (unsigned char) *text;
+	pg_wchar	cp;
+	size_t		lo = 0;
+	size_t		hi = lengthof(gql_xid_ranges);
+
+	if (c < 0x80)
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			c == '_' || (!start && digit(c));
+	if (!utf8)
+		return 0;
+	cp = utf8_to_unicode((const unsigned char *) text);
+	while (lo < hi)
+	{
+		size_t		mid = lo + (hi - lo) / 2;
+
+		if (cp < gql_xid_ranges[mid].first)
+			hi = mid;
+		else if (cp > gql_xid_ranges[mid].last)
+			lo = mid + 1;
+		else
+		{
+			if (start && !gql_xid_ranges[mid].start)
+				return 0;
+			return pg_utf_mblen((const unsigned char *) text);
+		}
+	}
+	return 0;
+}
+
+static const char *
+identifier_end(const char *text, bool utf8, bool regular)
+{
+	int			width = identifier_width(text, utf8, regular);
+
+	while (width != 0)
+	{
+		text += width;
+		width = identifier_width(text, utf8, false);
+	}
+	return text;
+}
+
+static bool
+reserved_identifier(const char *name)
+{
+	char		upper[GQL_MAX_IDENTIFIER_CHARS + 1];
+	size_t		len = 0;
+	size_t		lo = 0;
+	size_t		hi = lengthof(reserved_words);
+
+	while (*name != '\0')
+	{
+		unsigned char c = (unsigned char) *name;
+
+		if (len == sizeof(upper) - 1)
 			return false;
-	return true;
+		if (c < 0x80)
+		{
+			upper[len++] = pg_ascii_toupper(c);
+			name++;
+		}
+		else
+		{
+			pg_wchar	cp;
+			int			width;
+			size_t		mapped;
+
+			if (GetDatabaseEncoding() != PG_UTF8)
+				return false;
+			cp = utf8_to_unicode((const unsigned char *) name);
+			if (!pg_u_prop_lowercase(cp) && unicode_category(cp) != PG_U_TITLECASE_LETTER)
+				return false;
+			width = pg_utf_mblen((const unsigned char *) name);
+			mapped = unicode_strupper(upper + len, sizeof(upper) - len, name, width, true);
+			if (mapped >= sizeof(upper) - len)
+				return false;
+			/* Only mappings composed entirely of ASCII can form keywords. */
+			for (size_t i = 0; i < mapped; i++)
+				if ((unsigned char) upper[len + i] >= 0x80)
+					return false;
+			len += mapped;
+			name += width;
+		}
+	}
+	upper[len] = '\0';
+
+	while (lo < hi)
+	{
+		size_t		mid = lo + (hi - lo) / 2;
+		int			cmp = strcmp(upper, reserved_words[mid]);
+
+		if (cmp == 0)
+			return true;
+		if (cmp < 0)
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	return false;
+}
+
+void
+gql_emit_identifier(StringInfo out, const char *name)
+{
+	bool		utf8 = GetDatabaseEncoding() == PG_UTF8;
+
+	if (*name != '\0' && !reserved_identifier(name) && *identifier_end(name, utf8, true) == '\0')
+	{
+		appendStringInfoString(out, name);
+		return;
+	}
+
+	appendStringInfoChar(out, '`');
+	while (*name != '\0')
+	{
+		int			width = pg_mblen(name);
+
+		switch (*name)
+		{
+			case '`':
+				appendStringInfoString(out, "``");
+				break;
+			case '\\':
+				appendStringInfoString(out, "\\\\");
+				break;
+			default:
+				appendBinaryStringInfo(out, name, width);
+				break;
+		}
+		name += width;
+	}
+	appendStringInfoChar(out, '`');
 }
 
 static int
@@ -110,124 +536,341 @@ integer_base(const char *text)
 	return 10;
 }
 
+static int
+number_digit_width(const char *text, int base, bool utf8)
+{
+	if (integer_digit(*text) < base)
+		return 1;
+	if (base == 10 && utf8 && (unsigned char) *text >= 0x80 &&
+		unicode_category(utf8_to_unicode((const unsigned char *) text)) == PG_U_DECIMAL_NUMBER)
+		return pg_utf_mblen((const unsigned char *) text);
+	return 0;
+}
+
+static int
+scan_digits(GqlParser *parser, int base, bool utf8, bool *multibyte)
+{
+	int			digits = 0;
+
+	for (;;)
+	{
+		int			width = number_digit_width(parser->cursor, base, utf8);
+
+		if (width == 0)
+		{
+			if (*parser->cursor != '_')
+				break;
+			parser->cursor++;
+			width = number_digit_width(parser->cursor, base, utf8);
+			if (width == 0)
+				parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a digit after GQL integer separator");
+		}
+		*multibyte |= width > 1;
+		parser->cursor += width;
+		digits++;
+	}
+	return digits;
+}
+
+static int
+normalize_decimal_digits(char *number)
+{
+	const unsigned char *p = (const unsigned char *) number;
+	char	   *out = number;
+	pg_wchar	zero = '0';
+
+	while (*p != '\0')
+	{
+		if (*p < 0x80)
+			*out++ = *p++;
+		else
+		{
+			pg_wchar	cp = utf8_to_unicode(p);
+			int			width = pg_utf_mblen(p);
+
+			if (cp < zero || cp > zero + 9)
+			{
+				pg_wchar	first = cp;
+
+				/* Unicode assigns Nd in contiguous blocks of ten, ordered 0 to 9. */
+				while (unicode_category(first - 1) == PG_U_DECIMAL_NUMBER)
+					first--;
+				zero = cp - (cp - first) % 10;
+			}
+			*out++ = '0' + (cp - zero);
+			p += width;
+		}
+	}
+	*out = '\0';
+	return out - number;
+}
+
 static void
 lex_number(GqlParser *parser, const char *start)
 {
 	int			base = integer_base(start);
-	bool		extended = base != 10 || (*start == '0' && digit(*parser->cursor));
+	int			digits;
+	int			bytes;
+	bool		utf8 = GetDatabaseEncoding() == PG_UTF8;
+	bool		multibyte = false;
+	bool		extended;
+	bool		decimal_point = false;
+	bool		approximate = false;
 
+	parser->cursor = start;
 	if (base != 10)
 	{
-		parser->cursor = start + 2;
+		parser->cursor += 2;
 		if (*parser->cursor == '_')
 			parser->cursor++;
 		if (integer_digit(*parser->cursor) >= base)
 			parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected digits after GQL integer base prefix");
-		parser->cursor++;
+		digits = scan_digits(parser, base, utf8, &multibyte);
+		if (identifier_width(parser->cursor, utf8, false) != 0)
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, "invalid digit or suffix in GQL integer literal");
 	}
-	while (integer_digit(*parser->cursor) < base || *parser->cursor == '_')
+	else
 	{
-		if (*parser->cursor == '_')
+		digits = scan_digits(parser, 10, utf8, &multibyte);
+		if (*parser->cursor == '.')
 		{
-			extended = true;
+			decimal_point = true;
 			parser->cursor++;
-			if (integer_digit(*parser->cursor) >= base)
-				parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a digit after GQL integer separator");
+			if (number_digit_width(parser->cursor, 10, utf8) > 0)
+				scan_digits(parser, 10, utf8, &multibyte);
 		}
-		parser->cursor++;
-	}
-	if (base != 10 && (digit(*parser->cursor) || identifier_start(*parser->cursor)))
-		parse_error(parser, ERRCODE_SYNTAX_ERROR, "invalid digit or suffix in GQL integer literal");
-	if (!extended && *parser->cursor == '.')
-	{
-		parser->cursor++;
-		if (!digit(*parser->cursor))
-			parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected digits after decimal point");
-		while (digit(*parser->cursor))
+		if (*parser->cursor == 'e' || *parser->cursor == 'E')
+		{
 			parser->cursor++;
+			if (*parser->cursor == '+' || *parser->cursor == '-')
+				parser->cursor++;
+			if (number_digit_width(parser->cursor, 10, utf8) == 0)
+				parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected digits in numeric exponent");
+			scan_digits(parser, 10, utf8, &multibyte);
+			if (identifier_width(parser->cursor, utf8, false) != 0)
+				parse_error(parser, ERRCODE_SYNTAX_ERROR, "invalid suffix in GQL approximate numeric literal");
+			approximate = true;
+		}
 	}
-	if (!extended && (*parser->cursor == 'e' || *parser->cursor == 'E'))
-	{
-		parser->cursor++;
-		if (*parser->cursor == '+' || *parser->cursor == '-')
-			parser->cursor++;
-		if (!digit(*parser->cursor))
-			parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected digits in numeric exponent");
-		while (digit(*parser->cursor))
-			parser->cursor++;
-	}
-	parser->text = pnstrdup(start, parser->cursor - start);
-	parser->token = extended ? TOKEN_EXTENDED_INTEGER : TOKEN_NUMBER;
+	if (!decimal_point && !approximate && digits > GQL_MAX_INTEGER_DIGITS)
+		parse_error(parser, parser->request_syntax ? ERRCODE_SYNTAX_ERROR :
+					ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+					psprintf("GQL unsigned integer literal exceeds %d digits", GQL_MAX_INTEGER_DIGITS));
+	bytes = parser->cursor - start;
+	parser->text = pnstrdup(start, bytes);
+	if (multibyte)
+		bytes = normalize_decimal_digits(parser->text);
+	extended = !decimal_point && (base != 10 || bytes != digits ||
+								  (parser->text[0] == '0' && digit(parser->text[1])));
+	parser->token = approximate ? TOKEN_APPROX_NUMBER :
+		extended ? TOKEN_EXTENDED_INTEGER : TOKEN_NUMBER;
+}
+
+static bool
+numeric_token(const GqlParser *parser)
+{
+	return parser->token == TOKEN_NUMBER || parser->token == TOKEN_EXTENDED_INTEGER ||
+		parser->token == TOKEN_APPROX_NUMBER;
+}
+
+static char *
+decimal_spelling(const char *text, bool negative)
+{
+	char	   *number = palloc(strlen(text) + 2);
+	char	   *out = number;
+
+	if (negative)
+		*out++ = '-';
+	for (; *text != '\0'; text++)
+		if (*text != '_')
+			*out++ = *text;
+	*out = '\0';
+	return number;
 }
 
 static void
-lex_delimited_identifier(GqlParser *parser)
+append_quoted_escape(GqlParser *parser, StringInfo value)
 {
-	char		name[NAMEDATALEN];
-	int			len = 0;
+	char		c = *parser->cursor++;
 
+	switch (c)
+	{
+		case '\\':
+		case '\'':
+		case '"':
+		case '`':
+			break;
+		case 't':
+			c = '\t';
+			break;
+		case 'b':
+			c = '\b';
+			break;
+		case 'n':
+			c = '\n';
+			break;
+		case 'r':
+			c = '\r';
+			break;
+		case 'f':
+			c = '\f';
+			break;
+		case 'u':
+		case 'U':
+			{
+				unsigned char encoded[MAX_UNICODE_EQUIVALENT_STRING];
+				pg_wchar	cp = 0;
+				int			n = c == 'u' ? 4 : 6;
+
+				for (int i = 0; i < n; i++)
+				{
+					int			hex = integer_digit(*parser->cursor);
+
+					if (hex >= 16)
+						parse_error(parser, ERRCODE_SYNTAX_ERROR, "invalid GQL Unicode escape");
+					cp = cp * 16 + hex;
+					parser->cursor++;
+				}
+				if (cp == 0)
+				{
+					appendStringInfoChar(value, '\0');
+					return;
+				}
+				if (!is_valid_unicode_codepoint(cp) || is_utf16_surrogate_first(cp) ||
+					is_utf16_surrogate_second(cp))
+					parse_error(parser, ERRCODE_SYNTAX_ERROR, "GQL Unicode escape does not identify a scalar value");
+				pg_unicode_to_server(cp, encoded);
+				appendStringInfoString(value, (const char *) encoded);
+				return;
+			}
+		default:
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, "unsupported escape in GQL quoted sequence");
+	}
+	appendStringInfoChar(value, c);
+}
+
+static void
+check_identifier_name(GqlParser *parser, const char *name, int len)
+{
+	if (gql_identifier_too_long(name, len))
+		parse_error(parser, parser->request_syntax ? ERRCODE_SYNTAX_ERROR : ERRCODE_NAME_TOO_LONG,
+					psprintf("GQL identifier exceeds %d characters", GQL_MAX_IDENTIFIER_CHARS));
+	if (gql_identifier_has_forbidden_chars(name, len, GetDatabaseEncoding()))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "character not permitted in a GQL identifier");
+}
+
+static void
+check_delimited_name(GqlParser *parser, const char *name, int len)
+{
+	if (len == 0)
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "empty GQL delimited identifier");
+	check_identifier_name(parser, name, len);
+}
+
+static void
+lex_quoted_sequence(GqlParser *parser, char quote)
+{
+	StringInfoData value;
+	bool		utf8 = GetDatabaseEncoding() == PG_UTF8;
+
+	initStringInfo(&value);
 	for (;;)
 	{
 		const char *start = parser->cursor;
 		char		c = *start;
-		int			width = 1;
 
-		if (c == '\0' || c == '\n' || c == '\r')
-			parse_error(parser, ERRCODE_SYNTAX_ERROR, "unterminated GQL delimited identifier");
-		parser->cursor++;
-		if (c == '`')
+		if (c == '\0')
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, "unterminated GQL quoted sequence");
+		if (c == quote)
 		{
-			if (*parser->cursor != '`')
+			parser->cursor++;
+			if (*parser->cursor != quote)
 				break;
 			parser->cursor++;
+			appendStringInfoChar(&value, c);
 		}
 		else if (c == '\\')
 		{
-			switch (*parser->cursor++)
-			{
-				case '\\':
-					break;
-				case 'n':
-					c = '\n';
-					break;
-				case 'r':
-					c = '\r';
-					break;
-				default:
-					parse_error(parser, ERRCODE_SYNTAX_ERROR,
-								"unsupported escape in GQL delimited identifier");
-			}
+			parser->cursor++;
+			append_quoted_escape(parser, &value);
 		}
 		else
 		{
-			width = pg_mblen(start);
-			parser->cursor = start + width;
+			int			width = pg_mblen(start);
+
+			if (quoted_character_escape(start, utf8) != 0)
+				parse_error(parser, ERRCODE_SYNTAX_ERROR,
+							"character in GQL quoted sequence must be escaped");
+			appendBinaryStringInfo(&value, start, width);
+			parser->cursor += width;
 		}
-		if (len + width >= NAMEDATALEN)
-			parse_error(parser, ERRCODE_NAME_TOO_LONG, "GQL identifier exceeds 63 bytes");
-		if (width == 1)
-			name[len] = c;
-		else
-			memcpy(name + len, start, width);
-		len += width;
 	}
-	if (len == 0)
-		parse_error(parser, ERRCODE_SYNTAX_ERROR, "empty GQL delimited identifier");
-	parser->text = pnstrdup(name, len);
-	parser->token = TOKEN_DELIMITED_IDENTIFIER;
+	parser->text = value.data;
+	parser->quoted_length = value.len;
+	if (quote == '`')
+	{
+		check_delimited_name(parser, value.data, value.len);
+		parser->token = TOKEN_DELIMITED_IDENTIFIER;
+	}
+	else
+		parser->token = quote == '"' ? TOKEN_DOUBLE_QUOTED : TOKEN_STRING;
+}
+
+static void
+lex_parameter(GqlParser *parser)
+{
+	const char *name = parser->cursor;
+	char		quote = *name;
+
+	if (quote == '`' || quote == '"')
+	{
+		parser->cursor++;
+		lex_quoted_sequence(parser, quote);
+		if (quote == '"')
+			check_delimited_name(parser, parser->text, parser->quoted_length);
+	}
+	else
+	{
+		const char *end = identifier_end(name, GetDatabaseEncoding() == PG_UTF8, false);
+
+		if (end == name)
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a named GQL parameter");
+		check_identifier_name(parser, name, end - name);
+		parser->text = pnstrdup(name, end - name);
+		if (reserved_identifier(parser->text))
+			parse_error(parser, ERRCODE_SYNTAX_ERROR,
+						psprintf("reserved word \"%s\" must be delimited in a GQL parameter name", parser->text));
+		parser->cursor = end;
+	}
+	parser->token = TOKEN_PARAMETER;
+}
+
+static bool
+non_delimiter_token(int token)
+{
+	return token == TOKEN_IDENTIFIER || token == TOKEN_PARAMETER ||
+		token == TOKEN_NUMBER || token == TOKEN_EXTENDED_INTEGER ||
+		token == TOKEN_APPROX_NUMBER;
+}
+
+static bool
+quoted_sequence_delimiter(char c)
+{
+	return c == '`' || c == '\'' || c == '"';
 }
 
 static void
 next_token(GqlParser *parser)
 {
 	const char *start;
+	const char *end;
+	const char *previous_end = parser->cursor;
+	int			previous_token = parser->token;
 	char		c;
+	bool		utf8 = GetDatabaseEncoding() == PG_UTF8;
 
 	CHECK_FOR_INTERRUPTS();
-	while (*parser->cursor == ' ' || *parser->cursor == '\t' ||
-		   *parser->cursor == '\n' || *parser->cursor == '\r' ||
-		   *parser->cursor == '\f')
-		parser->cursor++;
+	parser->cursor = skip_separators(parser);
 	parser->start = start = parser->cursor;
 	parser->text = NULL;
 	c = *parser->cursor;
@@ -237,45 +880,56 @@ next_token(GqlParser *parser)
 		return;
 	}
 	parser->cursor++;
-	if (identifier_start(c) || c == '$')
+	if (c == '$')
+		lex_parameter(parser);
+	else if ((end = identifier_end(start, utf8, true)) != start)
 	{
-		if (c == '$')
-		{
-			start++;
-			if (!identifier_start(*parser->cursor))
-				parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a named GQL parameter");
-		}
-		while (identifier_start(*parser->cursor) || digit(*parser->cursor))
-			parser->cursor++;
-		if (parser->cursor - start >= NAMEDATALEN)
-			parse_error(parser, ERRCODE_NAME_TOO_LONG, "GQL identifier exceeds 63 bytes");
-		parser->text = pnstrdup(start, parser->cursor - start);
-		parser->token = c == '$' ? TOKEN_PARAMETER : TOKEN_IDENTIFIER;
+		check_identifier_name(parser, start, end - start);
+		parser->cursor = end;
+		parser->text = pnstrdup(start, end - start);
+		parser->token = TOKEN_IDENTIFIER;
 	}
-	else if (c == '`')
-		lex_delimited_identifier(parser);
-	else if (digit(c))
+	else if (quoted_sequence_delimiter(c))
+		lex_quoted_sequence(parser, c);
+	else if (number_digit_width(c == '.' ? parser->cursor : start, 10, utf8) > 0)
 		lex_number(parser, start);
-	else if (c == '\'')
+	else if (parser->request_syntax && c == '<' && *parser->cursor == '~')
 	{
-		StringInfoData value;
-
-		initStringInfo(&value);
-		for (;;)
-		{
-			c = *parser->cursor++;
-			if (c == '\0')
-				parse_error(parser, ERRCODE_SYNTAX_ERROR, "unterminated GQL string literal");
-			if (c == '\'')
-			{
-				if (*parser->cursor != '\'')
-					break;
-				parser->cursor++;
-			}
-			appendStringInfoChar(&value, c);
-		}
-		parser->text = value.data;
-		parser->token = TOKEN_STRING;
+		parser->cursor++;
+		if (*parser->cursor == '[' || *parser->cursor == '/')
+			parser->cursor++;
+		parser->token = TOKEN_TILDE_MATCH_EDGE;
+	}
+	else if (parser->request_syntax && c == '~' &&
+			 (*parser->cursor == '[' || *parser->cursor == '>' || *parser->cursor == '/'))
+	{
+		parser->token = *parser->cursor == '[' ? TOKEN_TILDE_LEFT_BRACKET : TOKEN_TILDE_MATCH_EDGE;
+		parser->cursor++;
+	}
+	else if (c == '<' && parser->cursor[0] == '-' && parser->cursor[1] == '[')
+	{
+		parser->cursor += 2;
+		parser->token = TOKEN_LEFT_ARROW_BRACKET;
+	}
+	else if (c == ']' && parser->cursor[0] == '-' && parser->cursor[1] == '>')
+	{
+		parser->cursor += 2;
+		parser->token = TOKEN_BRACKET_RIGHT_ARROW;
+	}
+	else if (c == '-' && *parser->cursor == '[')
+	{
+		parser->cursor++;
+		parser->token = TOKEN_MINUS_BRACKET;
+	}
+	else if (c == ']' && *parser->cursor == '-')
+	{
+		parser->cursor++;
+		parser->token = TOKEN_BRACKET_MINUS;
+	}
+	else if (c == '<' && parser->cursor[0] == '-' && parser->cursor[1] == '>')
+	{
+		parser->cursor += 2;
+		parser->token = TOKEN_BOTH_ARROWS;
 	}
 	else if ((c == '-' && *parser->cursor == '>') ||
 			 (c == '<' && *parser->cursor == '-'))
@@ -308,11 +962,20 @@ next_token(GqlParser *parser)
 		parser->cursor++;
 		parser->token = TOKEN_CONCAT;
 	}
-	else if (strchr("()[]{}:.,=;-<>&|!%*+/", c) != NULL)
+	else if (strchr("()[]{}:.,=;-<>&|!%*+/", c) != NULL ||
+			 (parser->request_syntax && (c == '?' || c == '~')))
 		parser->token = c;
+	/* Keep recognized GQL punctuation for unimplemented constructs distinct. */
+	else if (parser->request_syntax &&
+			 !(c == '@' && quoted_sequence_delimiter(*parser->cursor)) &&
+			 ((unsigned char) c < 0x80 || utf8))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "invalid character in GQL source");
 	else
 		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
 					"unsupported character or construct in the experimental GQL subset");
+	if (start == previous_end && non_delimiter_token(previous_token) &&
+		non_delimiter_token(parser->token))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a separator between GQL tokens");
 }
 
 static bool
@@ -337,39 +1000,103 @@ expect_keyword(GqlParser *parser, const char *word)
 	next_token(parser);
 }
 
+static bool
+name_token(const GqlParser *parser)
+{
+	return parser->token == TOKEN_IDENTIFIER || parser->token == TOKEN_DELIMITED_IDENTIFIER ||
+		parser->token == TOKEN_DOUBLE_QUOTED;
+}
+
+static bool
+name_followed_by(const GqlParser *parser, char next)
+{
+	return name_token(parser) &&
+		*skip_separators(parser) == next;
+}
+
+static bool
+regular_function_token(const GqlParser *parser)
+{
+	return parser->token == TOKEN_IDENTIFIER && name_followed_by(parser, '(');
+}
+
 static char *
 identifier(GqlParser *parser)
 {
 	char	   *name = parser->text;
 
-	expect_token(parser, TOKEN_IDENTIFIER);
-	return name;
-}
-
-static bool
-label_or_property_token(const GqlParser *parser)
-{
-	return parser->token == TOKEN_IDENTIFIER || parser->token == TOKEN_DELIMITED_IDENTIFIER;
-}
-
-static char *
-label_or_property_name(GqlParser *parser)
-{
-	char	   *name = parser->text;
-
-	if (parser->token != TOKEN_DELIMITED_IDENTIFIER)
-		return identifier(parser);
+	if (!name_token(parser))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a GQL identifier");
+	if (parser->token == TOKEN_IDENTIFIER && reserved_identifier(name))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR,
+					psprintf("reserved word \"%s\" is not a GQL identifier", name));
+	if (parser->token == TOKEN_DOUBLE_QUOTED)
+		check_delimited_name(parser, name, parser->quoted_length);
 	next_token(parser);
 	return name;
 }
 
-static int
-parse_label_name(GqlParser *parser, List **names)
+static void
+record_name_span(const GqlParser *parser, GqlNameSpan *span)
+{
+	if (parser->exists_depth != 0)
+		*span = (GqlNameSpan) {parser->start, parser->cursor - parser->start};
+}
+
+static void
+flag_delimited_variable(GqlParser *parser)
+{
+	if (parser->token == TOKEN_DELIMITED_IDENTIFIER || parser->token == TOKEN_DOUBLE_QUOTED)
+		flag_feature(parser, "PGGQL_DELIMITED_VARIABLE", parser->start);
+}
+
+static char *
+variable_identifier(GqlParser *parser, GqlNameSpan *span)
+{
+	if (span != NULL)
+		record_name_span(parser, span);
+	flag_delimited_variable(parser);
+	return identifier(parser);
+}
+
+static Oid
+parse_property_type(GqlParser *parser, const char *unsupported)
+{
+	Oid			type;
+
+	if (keyword(parser, "SIGNED"))
+	{
+		next_token(parser);
+		if (!keyword(parser, "INTEGER"))
+			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, unsupported);
+	}
+	if (parser->token != TOKEN_IDENTIFIER)
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a GQL property type");
+	type = gql_property_type(parser->text);
+	if (!OidIsValid(type))
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, unsupported);
+	if (type == INT8OID)
+		flag_feature(parser, "GV19", parser->start);
+	else if (type == NUMERICOID)
+		flag_feature(parser, "GV17", parser->start);
+	next_token(parser);
+	return type;
+}
+
+#define GQL_CAST_TYPES "GQL property CAST supports BOOLEAN, INTEGER, BIGINT, DECIMAL, FLOAT and STRING types"
+
+static bool
+string_token(const GqlParser *parser)
+{
+	return parser->token == TOKEN_STRING || parser->token == TOKEN_DOUBLE_QUOTED;
+}
+
+static void
+parse_declared_label(GqlParser *parser, List **names)
 {
 	if (list_length(*names) == GQL_MAX_NODE_LABELS)
 		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL label terms");
-	*names = lappend(*names, label_or_property_name(parser));
-	return list_length(*names);
+	*names = lappend(*names, identifier(parser));
 }
 
 static GqlLabelExpr *
@@ -380,10 +1107,74 @@ make_label_expr(GqlLabelKind kind, GqlLabelExpr *left, GqlLabelExpr *right)
 	expr->kind = kind;
 	expr->left = left;
 	expr->right = right;
+	expr->height = 1 + Max(left ? left->height : 0, right ? right->height : 0);
 	return expr;
 }
 
-static GqlLabelExpr *parse_label_expr(GqlParser *parser, List **names, int depth);
+void
+gql_label_walk_begin(GqlLabelWalk *walk, GqlLabelExpr *expr)
+{
+	Assert(expr != NULL);
+	walk->depth = 1;
+	walk->frames = expr->height > lengthof(walk->local) ?
+		palloc_array(GqlLabelWalkFrame, expr->height) : walk->local;
+	walk->frames[0] = (GqlLabelWalkFrame) {.expr = expr};
+}
+
+/* Postorder keeps both the source order of label names and the evaluation order. */
+GqlLabelExpr *
+gql_label_walk_next(GqlLabelWalk *walk)
+{
+	CHECK_FOR_INTERRUPTS();
+	while (walk->depth > 0)
+	{
+		GqlLabelWalkFrame *frame = &walk->frames[walk->depth - 1];
+		GqlLabelExpr *expr = frame->expr;
+		GqlLabelExpr *child;
+
+		switch (frame->next_child++)
+		{
+			case 0:
+				child = expr->left;
+				break;
+			case 1:
+				child = expr->right;
+				break;
+			default:
+				walk->depth--;
+				return expr;
+		}
+		if (child != NULL)
+			walk->frames[walk->depth++] = (GqlLabelWalkFrame) {.expr = child};
+	}
+	return NULL;
+}
+
+void
+gql_label_walk_end(GqlLabelWalk *walk)
+{
+	if (walk->frames != walk->local)
+		pfree(walk->frames);
+}
+
+static GqlLabelExpr *
+parse_label_leaf(GqlParser *parser, List **names)
+{
+	GqlLabelExpr *expr;
+
+	if (parser->token == '%')
+	{
+		flag_feature(parser, "G074", parser->start);
+		next_token(parser);
+		return make_label_expr(GQL_LABEL_WILDCARD, NULL, NULL);
+	}
+	expr = make_label_expr(GQL_LABEL_NAME, NULL, NULL);
+	*names = lappend(*names, identifier(parser));
+	expr->index = list_length(*names);
+	return expr;
+}
+
+static GqlLabelExpr *parse_label_chain(GqlParser *parser, List **names, int depth, GqlLabelKind kind);
 
 static GqlLabelExpr *
 parse_label_atom(GqlParser *parser, List **names, int depth)
@@ -395,59 +1186,167 @@ parse_label_atom(GqlParser *parser, List **names, int depth)
 	if (parser->token == '!')
 	{
 		next_token(parser);
+		if (parser->token == '!')
+			parse_error(parser, ERRCODE_SYNTAX_ERROR,
+						"nested GQL label negation must be parenthesized");
 		return make_label_expr(GQL_LABEL_NOT, parse_label_atom(parser, names, depth + 1), NULL);
 	}
 	if (parser->token == '(')
 	{
 		next_token(parser);
-		expr = parse_label_expr(parser, names, depth + 1);
+		expr = parse_label_chain(parser, names, depth + 1, GQL_LABEL_OR);
 		expect_token(parser, ')');
 		return expr;
 	}
 	if (parser->nlabel_terms++ == GQL_MAX_NODE_LABELS)
 		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL label terms");
-	if (parser->token == '%')
+	return parse_label_leaf(parser, names);
+}
+
+static GqlLabelExpr *
+parse_label_chain(GqlParser *parser, List **names, int depth, GqlLabelKind kind)
+{
+	bool		and_chain = kind == GQL_LABEL_AND;
+	int			connective = and_chain ? '&' : '|';
+	GqlLabelExpr *expr = and_chain ? parse_label_atom(parser, names, depth) :
+		parse_label_chain(parser, names, depth, GQL_LABEL_AND);
+
+	while (parser->token == connective)
 	{
+		GqlLabelExpr *term;
+
 		next_token(parser);
-		return make_label_expr(GQL_LABEL_WILDCARD, NULL, NULL);
+		term = and_chain ? parse_label_atom(parser, names, depth) :
+			parse_label_chain(parser, names, depth, GQL_LABEL_AND);
+		expr = make_label_expr(kind, expr, term);
 	}
-	expr = make_label_expr(GQL_LABEL_NAME, NULL, NULL);
-	expr->index = parse_label_name(parser, names);
 	return expr;
 }
 
 static GqlLabelExpr *
-parse_label_and(GqlParser *parser, List **names, int depth)
+balance_labels(GqlLabelKind kind, GqlLabelExpr *const *terms, int first, int end)
 {
-	GqlLabelExpr *expr = parse_label_atom(parser, names, depth);
+	int			mid = first + (end - first) / 2;
 
-	while (parser->token == '&')
-	{
-		next_token(parser);
-		expr = make_label_expr(GQL_LABEL_AND, expr, parse_label_atom(parser, names, depth));
-	}
-	return expr;
+	Assert(first < end);
+	if (end - first == 1)
+		return terms[first];
+	return make_label_expr(kind, balance_labels(kind, terms, first, mid),
+						  balance_labels(kind, terms, mid, end));
 }
 
-static GqlLabelExpr *
-parse_label_expr(GqlParser *parser, List **names, int depth)
+typedef struct GqlLabelGroup
 {
-	GqlLabelExpr *expr = parse_label_and(parser, names, depth);
+	int			start;
+	int			and_start;
+	bool		negate;
+} GqlLabelGroup;
 
-	while (parser->token == '|')
+static GqlLabelExpr *
+parse_wide_label_expr(GqlParser *parser, List **names)
+{
+	GqlLabelGroup local_groups[16] = {{0}};
+	GqlLabelGroup *groups = local_groups;
+	GqlLabelExpr *local_terms[16];
+	GqlLabelExpr **terms = local_terms;
+	int			group_capacity = lengthof(local_groups);
+	int			term_capacity = lengthof(local_terms);
+	int			depth = 0;
+	int			count = 0;
+	GqlLabelExpr *atom;
+
+	for (;;)
 	{
+		bool		negate = parser->token == '!';
+
+		if (negate)
+		{
+			next_token(parser);
+			if (parser->token == '!')
+				parse_error(parser, ERRCODE_SYNTAX_ERROR,
+							"nested GQL label negation must be parenthesized");
+		}
+		if (parser->token == '(')
+		{
+			if (++depth == group_capacity)
+			{
+				group_capacity *= 2;
+				if (groups == local_groups)
+				{
+					groups = palloc_array(GqlLabelGroup, group_capacity);
+					memcpy(groups, local_groups, sizeof(local_groups));
+				}
+				else
+					groups = repalloc_array(groups, GqlLabelGroup, group_capacity);
+			}
+			groups[depth] = (GqlLabelGroup) {.start = count, .and_start = count, .negate = negate};
+			next_token(parser);
+			continue;
+		}
+		atom = parse_label_leaf(parser, names);
+		for (;;)
+		{
+			GqlLabelGroup *group = &groups[depth];
+			int			and_start = group->and_start;
+
+			if (negate)
+				atom = make_label_expr(GQL_LABEL_NOT, atom, NULL);
+			if (count == term_capacity)
+			{
+				term_capacity *= 2;
+				if (terms == local_terms)
+				{
+					terms = palloc_array(GqlLabelExpr *, term_capacity);
+					memcpy(terms, local_terms, sizeof(local_terms));
+				}
+				else
+					terms = repalloc_array(terms, GqlLabelExpr *, term_capacity);
+			}
+			terms[count++] = atom;
+			if (parser->token == '&')
+				break;
+
+			/* Reduce AND before OR. Each group's pending terms share one stack. */
+			terms[and_start] = balance_labels(GQL_LABEL_AND, terms, and_start, count);
+			count = and_start + 1;
+			if (parser->token == '|')
+			{
+				group->and_start = count;
+				break;
+			}
+			atom = balance_labels(GQL_LABEL_OR, terms, group->start, count);
+			if (depth == 0)
+			{
+				if (groups != local_groups)
+					pfree(groups);
+				if (terms != local_terms)
+					pfree(terms);
+				return atom;
+			}
+			expect_token(parser, ')');
+			negate = group->negate;
+			count = group->start;
+			depth--;
+		}
 		next_token(parser);
-		expr = make_label_expr(GQL_LABEL_OR, expr, parse_label_and(parser, names, depth));
 	}
-	return expr;
 }
 
 static bool
-only_label_conjunction(const GqlLabelExpr *expr, bool node)
+only_label_conjunction(GqlLabelExpr *expr, bool node)
 {
-	return expr->kind == GQL_LABEL_NAME ||
-		(node && expr->kind == GQL_LABEL_AND &&
-		 only_label_conjunction(expr->left, node) && only_label_conjunction(expr->right, node));
+	GqlLabelWalk walk;
+
+	if (expr->kind == GQL_LABEL_NAME)
+		return true;
+	if (!node || expr->kind != GQL_LABEL_AND)
+		return false;
+	gql_label_walk_begin(&walk, expr);
+	while ((expr = gql_label_walk_next(&walk)) != NULL)
+		if (expr->kind != GQL_LABEL_NAME && expr->kind != GQL_LABEL_AND)
+			break;
+	gql_label_walk_end(&walk);
+	return expr == NULL;
 }
 
 static GqlLabelFilter
@@ -456,7 +1355,9 @@ parse_label_filter(GqlParser *parser)
 	GqlLabelFilter labels = {0};
 
 	parser->nlabel_terms = 0;
-	labels.expr = parse_label_expr(parser, &labels.names, 0);
+	labels.expr = parser->request_syntax || parser->flags != NULL ?
+		parse_wide_label_expr(parser, &labels.names) :
+		parse_label_chain(parser, &labels.names, 0, GQL_LABEL_OR);
 	if (labels.expr->kind == GQL_LABEL_NAME)
 		labels.expr = NULL;
 	return labels;
@@ -472,20 +1373,24 @@ parse_labels(GqlParser *parser, bool node, bool match)
 	next_token(parser);
 	if (match)
 	{
+		const char *start = parser->start;
+
 		labels = parse_label_filter(parser);
-		if (labels.expr != NULL && !only_label_conjunction(labels.expr, node))
-			return labels;
 		/* Preserve the single indexable containment test for a node conjunction. */
-		labels.expr = NULL;
-	}
-	else
-	{
-		parse_label_name(parser, &labels.names);
-		while (node && parser->token == '&')
+		if (labels.expr != NULL && only_label_conjunction(labels.expr, node))
+			labels.expr = NULL;
+		if (parser->request_syntax)
 		{
-			next_token(parser);
-			parse_label_name(parser, &labels.names);
+			labels.source_start = start;
+			labels.source_bytes = parser->start - start;
 		}
+		return labels;
+	}
+	parse_declared_label(parser, &labels.names);
+	while (node && parser->token == '&')
+	{
+		next_token(parser);
+		parse_declared_label(parser, &labels.names);
 	}
 	for (int i = 1; i < list_length(labels.names); i++)
 		for (int j = 0; j < i; j++)
@@ -494,65 +1399,12 @@ parse_labels(GqlParser *parser, bool node, bool match)
 	return labels;
 }
 
-static bool
-starts_label_atom(const GqlParser *parser)
-{
-	return label_or_property_token(parser) || parser->token == '%' ||
-		parser->token == '!' || parser->token == '(';
-}
-
-static bool
-starts_element_where(GqlParser *parser)
-{
-	GqlParser	next = *parser;
-
-	if (!keyword(parser, "WHERE"))
-		return false;
-	/* Preserve WHERE as a variable name before a label, a closing token or WHERE. */
-	next_token(&next);
-	if (keyword(&next, "IS"))
-	{
-		next_token(&next);
-		if (!keyword(&next, "IS"))
-			return !starts_label_atom(&next);
-	}
-	else
-	{
-		if (!keyword(&next, "WHERE"))
-			return next.token == TOKEN_IDENTIFIER || next.token == '(';
-		next_token(&next);
-		if (next.token == '.' || next.token == ':')
-			return true;
-		if (!keyword(&next, "IS"))
-			return false;
-	}
-	next_token(&next);
-	return keyword(&next, "NOT") || keyword(&next, "NULL") || keyword(&next, "LABELED");
-}
-
 static char *
-parse_element_name(GqlParser *parser, bool match)
+parse_element_name(GqlParser *parser, bool match, GqlNameSpan *span)
 {
-	if (parser->token != TOKEN_IDENTIFIER || (match && starts_element_where(parser)))
+	if (!name_token(parser) || (match && (keyword(parser, "WHERE") || keyword(parser, "IS"))))
 		return NULL;
-	if (match && keyword(parser, "IS"))
-	{
-		GqlParser	next = *parser;
-
-		next_token(&next);
-		/* IS can still name an element, including in (IS IS %). */
-		if (keyword(&next, "IS"))
-		{
-			GqlParser	label = next;
-
-			next_token(&label);
-			if (starts_label_atom(&label) && !starts_element_where(&label))
-				return identifier(parser);
-		}
-		if (starts_label_atom(&next) && !starts_element_where(&next))
-			return NULL;
-	}
-	return identifier(parser);
+	return variable_identifier(parser, span);
 }
 
 static GqlNodePattern
@@ -561,78 +1413,138 @@ node_prefix(GqlParser *parser, bool match)
 	GqlNodePattern node = {0};
 
 	expect_token(parser, '(');
-	node.name = parse_element_name(parser, match);
+	node.name = parse_element_name(parser, match, &node.name_span);
 	node.labels = parse_labels(parser, true, match);
 	return node;
 }
 
 static GqlPredicate *parse_predicate(GqlParser *parser, int depth, bool clause_where);
+static GqlPredicate *parse_element_condition(GqlParser *parser, char *name);
+
+static bool
+starts_tilde_match_edge(const GqlParser *parser)
+{
+	return parser->token == '~' || parser->token == TOKEN_TILDE_LEFT_BRACKET ||
+		parser->token == TOKEN_TILDE_MATCH_EDGE;
+}
+
+static void
+reject_tilde_match_edge(GqlParser *parser)
+{
+	if (starts_tilde_match_edge(parser))
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "GQL tilde edge patterns are not supported");
+}
 
 static GqlNodePattern
 node_pattern(GqlParser *parser)
 {
-	GqlNodePattern node = node_prefix(parser, true);
+	GqlNodePattern node;
 
-	if (keyword(parser, "WHERE"))
-	{
-		next_token(parser);
-		node.predicate = parse_predicate(parser, 0, false);
-	}
+	reject_tilde_match_edge(parser);
+	node = node_prefix(parser, true);
+	node.predicate = parse_element_condition(parser, node.name);
 	expect_token(parser, ')');
 	return node;
 }
 
 static bool
-starts_edge(GqlParser *parser)
+starts_full_edge(GqlParser *parser)
 {
-	return parser->token == '-' || parser->token == TOKEN_LEFT_ARROW;
+	return parser->token == TOKEN_MINUS_BRACKET || parser->token == TOKEN_LEFT_ARROW_BRACKET;
 }
 
-static GqlEdgePattern
-edge_prefix(GqlParser *parser, bool match)
+static bool
+starts_edge(GqlParser *parser)
 {
-	GqlEdgePattern edge = {.direction = parser->token == TOKEN_LEFT_ARROW ?
-		GQL_EDGE_INCOMING : GQL_EDGE_OUTGOING};
+	return starts_full_edge(parser) || parser->token == '-' || parser->token == TOKEN_LEFT_ARROW;
+}
 
-	next_token(parser);
-	expect_token(parser, '[');
-	edge.name = parse_element_name(parser, match);
-	edge.labels = parse_labels(parser, false, match);
-	return edge;
+static bool
+starts_match_edge(GqlParser *parser)
+{
+	return starts_edge(parser) || parser->token == TOKEN_RIGHT_ARROW ||
+		parser->token == TOKEN_BOTH_ARROWS || starts_tilde_match_edge(parser);
+}
+
+static void
+edge_filler(GqlParser *parser, GqlEdgePattern *edge, bool match)
+{
+	edge->name = parse_element_name(parser, match, &edge->name_span);
+	edge->labels = parse_labels(parser, false, match);
 }
 
 static void
 edge_suffix(GqlParser *parser, GqlEdgePattern *edge)
 {
-	expect_token(parser, ']');
-	if (edge->direction == GQL_EDGE_OUTGOING && parser->token == '-')
+	bool		incoming = edge->direction == GQL_EDGE_INCOMING;
+	int			directed = incoming ? TOKEN_BRACKET_MINUS : TOKEN_BRACKET_RIGHT_ARROW;
+	int			either = incoming ? TOKEN_BRACKET_RIGHT_ARROW : TOKEN_BRACKET_MINUS;
+
+	if (parser->token == either)
 		edge->direction = GQL_EDGE_EITHER;
-	expect_token(parser, edge->direction == GQL_EDGE_OUTGOING ? TOKEN_RIGHT_ARROW : '-');
+	else if (parser->token != directed)
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a closing GQL edge delimiter");
+	next_token(parser);
+}
+
+static int expression_position(const GqlParser *parser);
+
+static bool
+known_scalar_call(const char *name)
+{
+	/* Standard call forms not dispatched directly by expression(). */
+	static const char *const calls[] = {
+		"ABS", "ACOS", "ALL_DIFFERENT", "ASIN", "ATAN", "BTRIM", "BYTE_LENGTH",
+		"CARDINALITY", "CEIL", "CEILING", "CHARACTER_LENGTH", "CHAR_LENGTH",
+		"COALESCE", "COLLECT_LIST", "COS", "COSH", "COT", "DATE", "DEGREES",
+		"DURATION", "DURATION_BETWEEN", "EXISTS", "EXP", "FLOOR", "LEFT", "LN",
+		"LOCAL_DATETIME", "LOCAL_TIME", "LOG", "LOG10", "LOWER", "LTRIM", "MOD",
+		"NORMALIZE", "NULLIF", "OCTET_LENGTH", "PERCENTILE_CONT", "PERCENTILE_DISC",
+		"POWER", "PROPERTY_EXISTS", "RADIANS", "RIGHT", "RTRIM", "SAME", "SIN",
+		"SINH", "SIZE", "SQRT", "STDDEV_POP", "STDDEV_SAMP", "TAN", "TANH",
+		"TRIM", "UPPER", "ZONED_DATETIME", "ZONED_TIME",
+	};
+
+	for (GqlAggregate aggregate = GQL_AGG_COUNT; aggregate <= GQL_AGG_MAX; aggregate++)
+		if (pg_strcasecmp(name, gql_aggregate_name(aggregate)) == 0)
+			return true;
+	for (int i = 0; i < lengthof(calls); i++)
+		if (pg_strcasecmp(name, calls[i]) == 0)
+			return true;
+	return false;
 }
 
 static GqlExpr *
 expression(GqlParser *parser)
 {
 	GqlExpr    *expr = palloc0(sizeof(GqlExpr));
+	bool		function = regular_function_token(parser);
+	const char *start = parser->start;
 	char	   *name;
 
-	expr->position = pg_mbstrlen_with_len(parser->source, parser->start - parser->source) + 1;
-	name = identifier(parser);
-	if (parser->token == '(' && pg_strcasecmp(name, "CAST") == 0)
+	expr->position = expression_position(parser);
+	if (function)
 	{
+		name = parser->text;
+		next_token(parser);
+	}
+	else
+		name = variable_identifier(parser, &expr->variable_span);
+	if (function && pg_strcasecmp(name, "CAST") == 0)
+	{
+		flag_feature(parser, "GA05", start);
 		next_token(parser);
 		expr->kind = GQL_EXPR_PROPERTY;
-		expr->variable = identifier(parser);
+		if (parser->flags != NULL)
+			expr->variable_position = expression_position(parser);
+		expr->variable = variable_identifier(parser, &expr->variable_span);
 		expect_token(parser, '.');
-		expr->property = label_or_property_name(parser);
+		expr->property = identifier(parser);
 		expect_keyword(parser, "AS");
-		expr->type = gql_property_type(identifier(parser));
-		if (!OidIsValid(expr->type))
-			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-						"GQL property CAST supports BOOLEAN, INTEGER, BIGINT, DECIMAL and STRING");
+		expr->type = parse_property_type(parser, GQL_CAST_TYPES);
 		expect_token(parser, ')');
 	}
-	else if (parser->token == '(')
+	else if (function)
 	{
 		if (pg_strcasecmp(name, "GRAPH_ID") == 0)
 			expr->kind = GQL_EXPR_GRAPH_ID;
@@ -658,10 +1570,50 @@ expression(GqlParser *parser)
 			expr->kind = GQL_EXPR_NODE_IDS;
 		else if (pg_strcasecmp(name, "EDGE_IDS") == 0)
 			expr->kind = GQL_EXPR_EDGE_IDS;
+		else if (parser->request_syntax && !known_scalar_call(name))
+		{
+			GqlParser location = *parser;
+
+			location.start = start;
+			parse_error(&location, ERRCODE_SYNTAX_ERROR, "unknown GQL scalar function");
+		}
 		else
 			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "unsupported GQL function");
+		switch (expr->kind)
+		{
+			case GQL_EXPR_GRAPH_ID:
+				flag_feature(parser, "PGGQL_GRAPH_ID", start);
+				break;
+			case GQL_EXPR_ELEMENT_ID:
+				flag_feature(parser, "G100", start);
+				break;
+			case GQL_EXPR_PATH_LENGTH:
+			case GQL_EXPR_PATH_ELEMENTS:
+				flag_feature(parser, "GF04", start);
+				if (expr->kind == GQL_EXPR_PATH_ELEMENTS)
+					flag_feature(parser, "GV50", start);
+				break;
+			case GQL_EXPR_LABEL:
+			case GQL_EXPR_LABELS:
+				flag_feature(parser, "PGGQL_ELEMENT_LABELS", start);
+				break;
+			case GQL_EXPR_PATH_NODES:
+			case GQL_EXPR_PATH_EDGES:
+			case GQL_EXPR_NODE_IDS:
+			case GQL_EXPR_EDGE_IDS:
+				flag_feature(parser, "PGGQL_PATH_ACCESSORS", start);
+				break;
+			case GQL_EXPR_GROUP_ELEMENTS:
+			case GQL_EXPR_GROUP_PATHS:
+				flag_feature(parser, "PGGQL_GROUP_ACCESSORS", start);
+				break;
+			default:
+				break;
+		}
 		next_token(parser);
-		expr->variable = identifier(parser);
+		if (parser->flags != NULL)
+			expr->variable_position = expression_position(parser);
+		expr->variable = variable_identifier(parser, &expr->variable_span);
 		expect_token(parser, ')');
 	}
 	else if (parser->token == '.')
@@ -669,7 +1621,8 @@ expression(GqlParser *parser)
 		next_token(parser);
 		expr->kind = GQL_EXPR_PROPERTY;
 		expr->variable = name;
-		expr->property = label_or_property_name(parser);
+		record_name_span(parser, &expr->property_span);
+		expr->property = identifier(parser);
 	}
 	else
 	{
@@ -692,6 +1645,10 @@ comparison(GqlParser *parser)
 		case TOKEN_NOT_EQUAL:
 			op = GQL_COMPARE_NE;
 			break;
+		case TOKEN_LEFT_ARROW:
+			/* In a comparison, leave the minus for the right operand. */
+			parser->cursor = parser->start + 1;
+			/* fall through */
 		case '<':
 			op = GQL_COMPARE_LT;
 			break;
@@ -722,24 +1679,138 @@ value(GqlParser *parser)
 
 	if (negative)
 		next_token(parser);
-	if (parser->token == TOKEN_NUMBER)
+	if (parser->token == TOKEN_APPROX_NUMBER)
 	{
-		char	   *number = negative ? psprintf("-%s", parser->text) : parser->text;
+		char	   *number = decimal_spelling(parser->text, negative);
 
-		result.literal = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(number)));
+		result.approximate = true;
+		if (parser->request_syntax || parser->flags != NULL)
+		{
+			char	   *end;
+
+			/* GQL literal rounding can yield signed zero, which float8 input rejects. */
+			errno = 0;
+			result.float_value = strtod(number, &end);
+			if (end == number || *end != '\0' || (errno != 0 && errno != ERANGE))
+				parse_error(parser, ERRCODE_SYNTAX_ERROR, "invalid GQL FLOAT literal");
+		}
+		else
+		{
+			ErrorSaveContext escontext = {.type = T_ErrorSaveContext};
+
+			result.float_value = float8in_internal(number, NULL, "double precision", number,
+												  (Node *) &escontext);
+			if (escontext.error_occurred)
+				parse_error(parser, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "GQL FLOAT literal is out of range");
+		}
+		if (!isfinite(result.float_value) ||
+			gql_float_literal_exceeds_max(number, result.float_value))
+			parse_error(parser, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "GQL FLOAT literal is out of range");
+		pfree(number);
+	}
+	else if (parser->token == TOKEN_NUMBER ||
+		(parser->token == TOKEN_EXTENDED_INTEGER && integer_base(parser->text) == 10))
+	{
+		ErrorSaveContext escontext = {.type = T_ErrorSaveContext, .details_wanted = true};
+		MemoryContext previous;
+		char	   *number;
+		Datum		parsed;
+		bool		ok;
+		Jsonb	   *literal;
+
+		result.decimal_integer_literal = strchr(parser->text, '.') == NULL;
+		if (parser->flags != NULL && !result.decimal_integer_literal)
+			flag_feature(parser, "GL04", parser->start);
+		if (parser->numeric_scratch == NULL)
+			parser->numeric_scratch = AllocSetContextCreate(CurrentMemoryContext, "GQL numeric literals",
+														  ALLOCSET_SMALL_SIZES);
+		previous = MemoryContextSwitchTo(parser->numeric_scratch);
+		number = decimal_spelling(parser->text, negative);
+		ok = DirectInputFunctionCallSafe(numeric_in, number, InvalidOid, -1,
+										parser->request_syntax ? (Node *) &escontext : NULL, &parsed);
+		if (!ok)
+		{
+			ErrorData  *error = escontext.error_data;
+
+			MemoryContextSwitchTo(previous);
+			if (error->sqlerrcode == ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
+				parse_error(parser, error->sqlerrcode, "GQL exact numeric literal is out of range");
+			ReThrowError(error);
+		}
+		scalar.type = jbvNumeric;
+		scalar.val.numeric = DatumGetNumeric(parsed);
+		literal = JsonbValueToJsonb(&scalar);
+		MemoryContextSwitchTo(previous);
+		/* Keep only the finished datum, not the numeric and JSONB construction buffers. */
+		result.literal = DatumGetJsonbPCopy(JsonbPGetDatum(literal));
+		MemoryContextReset(parser->numeric_scratch);
 	}
 	else if (parser->token == TOKEN_EXTENDED_INTEGER)
-		parse_error(parser, ERRCODE_SYNTAX_ERROR, "extended GQL integer literals are supported only in counts");
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "base-prefixed GQL integer literals are supported only in counts");
 	else if (negative)
 		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a numeric GQL literal after minus");
 	else if (parser->token == TOKEN_PARAMETER)
-		result.parameter = parser->text;
-	else if (parser->token == TOKEN_STRING)
 	{
-		scalar.type = jbvString;
-		scalar.val.string.val = parser->text;
-		scalar.val.string.len = strlen(parser->text);
-		result.literal = JsonbValueToJsonb(&scalar);
+		bool		missing;
+
+		if (parser->bound_parameters != NULL)
+		{
+			const GqlBoundParameter *entry = hash_search(parser->bound_parameters, parser->text,
+														 HASH_FIND, NULL);
+
+			missing = entry == NULL;
+			if (!missing)
+			{
+				result = entry->value;
+				result.bound_parameter = true;
+			}
+		}
+		else
+		{
+			JsonbValue	found;
+
+			missing = parser->json_parameters != NULL &&
+				getKeyJsonValueFromContainer(&parser->json_parameters->root, parser->text,
+											 strlen(parser->text), &found) == NULL;
+			result.parameter = parser->text;
+		}
+		if (missing)
+			parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
+						psprintf("missing GQL parameter \"%s\"", parser->text));
+	}
+	else if (keyword(parser, "SESSION_USER"))
+		result.session_user = true;
+	else if (string_token(parser))
+	{
+		int			length = parser->quoted_length;
+		bool		framed = memchr(parser->text, '\0', length) != NULL;
+
+		if (framed && GetDatabaseEncoding() != PG_UTF8)
+			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+						"GQL string literals containing U+0000 require a UTF-8 database");
+		if (length > GQL_MAX_STRING_CHARS && (!framed || parser->request_syntax))
+		{
+			int			chars = framed ? gql_property_string_length(parser->text, length) :
+				pg_mbstrlen_with_len(parser->text, length);
+
+			if (chars > GQL_MAX_STRING_CHARS)
+				parse_error(parser, ERRCODE_STRING_DATA_RIGHT_TRUNCATION,
+							psprintf("GQL string literal exceeds %d characters", GQL_MAX_STRING_CHARS));
+		}
+		if (framed)
+		{
+			GqlPropertyScalar string = {.kind = GQL_PROPERTY_STRING,
+				.value.string = {.bytes = parser->text, .length = length}};
+
+			result.string_scalar = gql_pack_property_scalar(&string);
+		}
+		else
+		{
+			scalar.type = jbvString;
+			scalar.val.string.val = parser->text;
+			scalar.val.string.len = length;
+			result.literal = JsonbValueToJsonb(&scalar);
+		}
 	}
 	else if (keyword(parser, "TRUE") || keyword(parser, "FALSE"))
 	{
@@ -755,15 +1826,9 @@ value(GqlParser *parser)
 }
 
 static bool
-identifier_followed_by(const GqlParser *parser, char next)
-{
-	return parser->token == TOKEN_IDENTIFIER &&
-		parser->cursor[strspn(parser->cursor, " \t\n\r\f")] == next;
-}
-
-static bool
 parse_labeled_suffix(GqlParser *parser, GqlExpr *expr)
 {
+	const char *start = parser->start;
 	bool		negated = false;
 
 	if (parser->token == ':')
@@ -785,6 +1850,7 @@ parse_labeled_suffix(GqlParser *parser, GqlExpr *expr)
 		return false;
 	if (expr->kind != GQL_EXPR_VARIABLE)
 		parse_error(parser, ERRCODE_SYNTAX_ERROR, "a GQL labeled predicate requires an element variable");
+	flag_feature(parser, "G111", start);
 	expr->kind = GQL_EXPR_LABELED;
 	expr->label_negated = negated;
 	expr->label_filter = palloc(sizeof(GqlLabelFilter));
@@ -801,114 +1867,351 @@ value_expression(GqlParser *parser)
 	return expr;
 }
 
-static GqlExpr *parse_where_value(GqlParser *parser, GqlValue *literal);
+static GqlExpr *parse_where_value(GqlParser *parser, GqlValue *literal, bool clause_where);
+static bool is_mapped_group_expression(GqlParser *parser, const GqlExpr *expr, const List *groups);
 
 static bool
 comparison_token(int token)
 {
-	return token == '=' || token == TOKEN_NOT_EQUAL || token == '<' ||
+	return token == '=' || token == TOKEN_NOT_EQUAL || token == '<' || token == TOKEN_LEFT_ARROW ||
 		token == TOKEN_LESS_EQUAL || token == '>' || token == TOKEN_GREATER_EQUAL;
 }
 
-static bool
-parenthesized_where_value(const GqlParser *parser)
+static void
+check_comparison_end(GqlParser *parser)
 {
-	GqlParser	next = *parser;
-	int			depth = 1;
-
-	/* A comparison outside the parentheses makes the contents a value operand. */
-	do
-	{
-		next_token(&next);
-		if (next.text != NULL)
-			pfree(next.text);
-		if (next.token == '(')
-			depth++;
-		else if (next.token == ')')
-			depth--;
-		if (next.token == TOKEN_END || depth > GQL_QUERY_MAX_SCALAR_NESTING)
-			return false;
-	} while (depth != 0);
-	next_token(&next);
-	return comparison_token(next.token) || keyword(&next, "IS") ||
-		next.token == '+' || next.token == '-' || next.token == '*' ||
-		next.token == '/' || next.token == TOKEN_CONCAT;
+	if (comparison_token(parser->token))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "parenthesize a GQL comparison before comparing its result");
 }
 
+static GqlComparison
+is_test_suffix(GqlParser *parser, bool allow_truth, bool consume)
+{
+	GqlParser	next = *parser;
+	GqlComparison test = GQL_COMPARE_BOOLEAN;
+	bool		negated;
+
+	if (!keyword(&next, "IS"))
+		return test;
+	next_token(&next);
+	negated = keyword(&next, "NOT");
+	if (negated)
+	{
+		pfree(next.text);
+		next_token(&next);
+	}
+	if (keyword(&next, "NULL"))
+		test = negated ? GQL_COMPARE_IS_NOT_NULL : GQL_COMPARE_IS_NULL;
+	else if (allow_truth && keyword(&next, "TRUE"))
+		test = negated ? GQL_COMPARE_IS_NOT_TRUE : GQL_COMPARE_IS_TRUE;
+	else if (allow_truth && keyword(&next, "FALSE"))
+		test = negated ? GQL_COMPARE_IS_NOT_FALSE : GQL_COMPARE_IS_FALSE;
+	else if (allow_truth && keyword(&next, "UNKNOWN"))
+		test = negated ? GQL_COMPARE_IS_NOT_UNKNOWN : GQL_COMPARE_IS_UNKNOWN;
+	if (consume && test != GQL_COMPARE_BOOLEAN)
+	{
+		*parser = next;
+		next_token(parser);
+	}
+	if (next.text != NULL)
+		pfree(next.text);
+	return test;
+}
+
+static bool
+is_value_expression_primary(const GqlScalarExpr *operand, int first_token)
+{
+	if (operand->nested_value_expression)
+		return true;
+
+	switch (operand->kind)
+	{
+		case GQL_SCALAR_LITERAL:
+			/* WHERE can fold a leading minus into the literal. */
+			return first_token != '-';
+		case GQL_SCALAR_REFERENCE:
+			return operand->reference->kind != GQL_EXPR_PATH_LENGTH &&
+				operand->reference->kind != GQL_EXPR_PATH_ELEMENTS &&
+				operand->reference->kind != GQL_EXPR_EXISTS &&
+				operand->reference->kind != GQL_EXPR_LABELED;
+		case GQL_SCALAR_PROPERTY:
+		case GQL_SCALAR_CAST:
+		case GQL_SCALAR_CASE:
+		case GQL_SCALAR_SIMPLE_CASE:
+		case GQL_SCALAR_COALESCE:
+		case GQL_SCALAR_NULLIF:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static void
+flag_null_test_operand(GqlParser *parser, const GqlScalarExpr *operand, int first_token)
+{
+	if (parser->flags != NULL && !is_value_expression_primary(operand, first_token) &&
+		is_test_suffix(parser, false, false) != GQL_COMPARE_BOOLEAN)
+		flag_feature(parser, "PGGQL_NULL_TEST_EXPRESSION", parser->start);
+}
+
+static void
+flag_comparison_operand(GqlParser *parser, const GqlScalarExpr *operand, const char *start)
+{
+	if (parser->flags == NULL || operand->nested_value_expression)
+		return;
+	if (operand->kind == GQL_SCALAR_COMPARE || operand->kind == GQL_SCALAR_IS_TEST ||
+		operand->kind == GQL_SCALAR_NORMALIZED || operand->kind == GQL_SCALAR_NOT ||
+		(operand->kind == GQL_SCALAR_REFERENCE &&
+		 (operand->reference->kind == GQL_EXPR_EXISTS || operand->reference->kind == GQL_EXPR_LABELED)))
+		flag_feature(parser, "PGGQL_COMPARISON_PREDICATE_OPERAND", start);
+}
+
+static int
+scan_group_wrappers(GqlParser *next, bool wide)
+{
+	int			pending = 1;
+	int			nested = 0;
+	int			closed = 0;
+	bool		opening = true;
+
+	Assert(next->token == '(');
+	for (;;)
+	{
+		next_token(next);
+		if (next->text != NULL)
+			pfree(next->text);
+		opening &= next->token == '(';
+		if (next->token != ')')
+			closed = 0;
+		if (next->token == '(')
+		{
+			if (opening)
+				pending++;
+			else
+				nested++;
+		}
+		else if (next->token == ')')
+		{
+			if (nested > 0)
+				nested--;
+			else
+			{
+				/* Count only the original openers whose closes share this run. */
+				closed++;
+				if (--pending == 0)
+					return closed;
+			}
+		}
+		else if (next->token == TOKEN_END)
+		{
+			if (wide)
+				parse_error(next, ERRCODE_SYNTAX_ERROR, "unterminated GQL parenthesized expression");
+			return 0;
+		}
+		if (!wide && pending + nested > GQL_QUERY_MAX_SCALAR_NESTING)
+			return 0;
+	}
+}
+
+static bool
+parenthesized_where_value(const GqlParser *parser, bool wide, int *wrappers)
+{
+	GqlParser	next = *parser;
+	int			closed = scan_group_wrappers(&next, wide);
+	bool		operand;
+
+	if (closed == 0)
+		return false;
+	if (wide)
+		*wrappers = closed;
+	/* A truth test, unlike a comparison or null test, can wrap a predicate. */
+	next_token(&next);
+	operand = next.token == '.' || comparison_token(next.token) ||
+		(keyword(&next, "IS") && !gql_is_truth_test(is_test_suffix(&next, true, false))) ||
+		next.token == '+' || next.token == '-' || next.token == '*' ||
+		next.token == '/' || next.token == TOKEN_CONCAT;
+	if (next.text != NULL)
+		pfree(next.text);
+	return operand;
+}
+
+static GqlPredicate *
+parse_truth_suffix(GqlParser *parser, GqlPredicate *primary)
+{
+	GqlComparison test = is_test_suffix(parser, true, false);
+
+	if (gql_is_truth_test(test))
+	{
+		GqlPredicate *predicate = gql_combine_predicates(GQL_PREDICATE_TRUTH_TEST, primary, NULL);
+
+		is_test_suffix(parser, true, true);
+		if (gql_is_truth_test(is_test_suffix(parser, true, false)))
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, "only one truth test is allowed per GQL Boolean factor");
+		predicate->data.operands.truth_test = test;
+		parser->where_truth_test = true;
+		return predicate;
+	}
+	return primary;
+}
+
+static void
+consume_logical_not(GqlParser *parser)
+{
+	next_token(parser);
+	if (keyword(parser, "NOT"))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "only one NOT is allowed per GQL Boolean factor");
+}
+
+static bool
+wide_filter_syntax(const GqlParser *parser)
+{
+	return parser->request_syntax || parser->flags != NULL;
+}
+
+static void
+count_filter(GqlParser *parser)
+{
+	if (++parser->nfilters > GQL_FIXED_READ_MAX_FILTERS && !wide_filter_syntax(parser))
+		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL filters");
+}
+
+static void
+check_legacy_filter_limit(GqlParser *parser, int first_filter)
+{
+	if (parser->nfilters - first_filter > GQL_QUERY_MAX_FILTERS)
+		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL filters");
+}
 
 static GqlPredicate *
 parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
 {
-	bool		property_access = identifier_followed_by(parser, '.');
+	bool		property_access;
+	bool		wide = wide_filter_syntax(parser);
+	bool		folded_terms = parser->folded_predicate_terms;
+	int			write_terms = parser->nwrite_terms;
+	int			scalar_terms = parser->nscalar_terms;
+	int			wrappers = 1;
 	GqlPredicate *predicate;
 	GqlTest    *test;
 
-	if (depth > GQL_QUERY_MAX_FILTER_NESTING)
+	if (!wide && depth > GQL_QUERY_MAX_FILTER_NESTING)
 		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL WHERE nesting exceeds 32 levels");
-	/* In a property expression, NOT can still be the variable name. */
+	check_stack_depth();
+	property_access = name_followed_by(parser, '.');
 	if (keyword(parser, "NOT") && !property_access)
 	{
-		next_token(parser);
+		consume_logical_not(parser);
 		return gql_combine_predicates(GQL_PREDICATE_NOT,
 									 parse_predicate_atom(parser, depth + 1, clause_where), NULL);
 	}
-	if (parser->token == '(' && !(clause_where && parenthesized_where_value(parser)))
+	if (parser->token == '(' && !parenthesized_where_value(parser, wide, &wrappers))
 	{
-		next_token(parser);
+		for (int i = 0; i < wrappers; i++)
+			next_token(parser);
 		predicate = parse_predicate(parser, depth + 1, clause_where);
-		expect_token(parser, ')');
-		return predicate;
+		for (int i = 0; i < wrappers; i++)
+			expect_token(parser, ')');
+		return parse_truth_suffix(parser, predicate);
 	}
-	if ((parser->token != TOKEN_IDENTIFIER &&
-		 !(clause_where && (parser->token == '(' || parser->token == '+' || parser->token == '-' ||
-							parser->token == TOKEN_NUMBER || parser->token == TOKEN_STRING ||
-							parser->token == TOKEN_PARAMETER))) ||
+	if ((!name_token(parser) &&
+		 parser->token != '(' && parser->token != '+' && parser->token != '-' &&
+		 !numeric_token(parser) && !string_token(parser) && parser->token != TOKEN_PARAMETER) ||
 		(keyword(parser, "RETURN") && !property_access))
 		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a GQL predicate");
-	if (parser->nfilters++ == GQL_QUERY_MAX_FILTERS)
-		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL filters");
+	count_filter(parser);
+	if (wide)
+	{
+		parser->nwrite_terms = 0;
+		parser->nscalar_terms = 0;
+		parser->folded_predicate_terms = false;
+	}
 
 	predicate = palloc0(sizeof(GqlPredicate));
 	predicate->kind = GQL_PREDICATE_TEST;
 	test = &predicate->data.test;
-	test->left = clause_where ? parse_where_value(parser, NULL) : expression(parser);
-	if ((!clause_where && parse_labeled_suffix(parser, test->left)) ||
-		(test->left->kind == GQL_EXPR_LABELED && !comparison_token(parser->token) && !keyword(parser, "IS")))
+	test->inline_condition = !clause_where;
+	test->left = parse_where_value(parser, NULL, clause_where);
+	if (!comparison_token(parser->token) &&
+		(!keyword(parser, "IS") || gql_is_truth_test(is_test_suffix(parser, true, false))))
 		test->comparison = GQL_COMPARE_BOOLEAN;
 	else if (keyword(parser, "IS"))
 	{
-		bool		negated;
-
-		next_token(parser);
-		negated = keyword(parser, "NOT");
-		if (negated)
-			next_token(parser);
-		test->comparison = negated ? GQL_COMPARE_IS_NOT_NULL : GQL_COMPARE_IS_NULL;
-		expect_keyword(parser, "NULL");
+		test->comparison = is_test_suffix(parser, false, true);
+		if (test->comparison == GQL_COMPARE_BOOLEAN)
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a supported GQL IS predicate");
 	}
 	else
 	{
+		const char *op = parser->start;
+		const char *right_start;
+
 		test->comparison = comparison(parser);
-		if (clause_where)
+		right_start = parser->start;
+		test->right_expr = parse_where_value(parser, &test->right, clause_where);
+		if (wide && test->right_expr == NULL &&
+			test->left->kind == GQL_EXPR_PROPERTY && !OidIsValid(test->left->type))
 		{
-			test->right_expr = parse_where_value(parser, &test->right);
-			/* Use the expression's resolved type to bind either side of equality. */
-			if ((test->comparison == GQL_COMPARE_EQ || test->comparison == GQL_COMPARE_NE) &&
-				test->right_expr != NULL && test->left->kind == GQL_EXPR_COMPOUND &&
-				test->left->compound->kind == GQL_SCALAR_LITERAL &&
-				test->left->compound->value.parameter != NULL)
-			{
-				test->right = test->left->compound->value;
-				test->left = test->right_expr;
-				test->right_expr = NULL;
-			}
+			test->right.literal_start = right_start;
+			test->right.literal_bytes = parser->start - right_start;
 		}
-		else if (identifier_followed_by(parser, '.') || identifier_followed_by(parser, '(') ||
-			(parser->token == TOKEN_IDENTIFIER &&
-			 !keyword(parser, "TRUE") && !keyword(parser, "FALSE") && !keyword(parser, "NULL")))
-			test->right_expr = expression(parser);
-		else
-			test->right = value(parser);
+		check_comparison_end(parser);
+		if (parser->flag_scope.clause != NULL &&
+			(test->comparison == GQL_COMPARE_EQ || test->comparison == GQL_COMPARE_NE) &&
+			test->left->kind == GQL_EXPR_VARIABLE &&
+			test->right_expr != NULL && test->right_expr->kind == GQL_EXPR_VARIABLE)
+		{
+			GqlPathComparisonFlag *flag = palloc(sizeof(GqlPathComparisonFlag));
+
+			*flag = (GqlPathComparisonFlag) {
+				parser->flag_scope.clause, op, test->left->variable, test->right_expr->variable
+			};
+			parser->flag_path_comparisons = lappend(parser->flag_path_comparisons, flag);
+		}
+		/* Use the expression's resolved type to bind either side of equality. */
+		if ((test->comparison == GQL_COMPARE_EQ || test->comparison == GQL_COMPARE_NE) &&
+			test->right_expr != NULL && test->left->kind == GQL_EXPR_COMPOUND &&
+			test->left->compound->kind == GQL_SCALAR_LITERAL &&
+			test->left->compound->value.parameter != NULL)
+		{
+			test->right = test->left->compound->value;
+			test->left = test->right_expr;
+			test->right_expr = NULL;
+		}
+	}
+	if (wide)
+	{
+		predicate->scalar_terms = parser->nscalar_terms;
+		predicate->folded_terms = parser->folded_predicate_terms;
+		parser->nwrite_terms = write_terms;
+		parser->nscalar_terms = scalar_terms;
+		parser->folded_predicate_terms = folded_terms;
+	}
+	return parse_truth_suffix(parser, predicate);
+}
+
+static GqlPredicate *
+balance_predicates(GqlPredicateKind kind, const List *terms, int first, int end)
+{
+	int			mid = first + (end - first) / 2;
+
+	Assert(first < end);
+	if (end - first == 1)
+		return list_nth(terms, first);
+	return gql_combine_predicates(kind,
+								  balance_predicates(kind, terms, first, mid),
+								  balance_predicates(kind, terms, mid, end));
+}
+
+static GqlPredicate *
+finish_predicate_chain(GqlPredicateKind kind, GqlPredicate *predicate, List *rest)
+{
+	if (rest != NIL)
+	{
+		/* Preserve source order without a linear-depth tree for a flat chain. */
+		List	   *terms = lcons(predicate, rest);
+
+		predicate = balance_predicates(kind, terms, 0, list_length(terms));
+		list_free(terms);
 	}
 	return predicate;
 }
@@ -917,34 +2220,40 @@ static GqlPredicate *
 parse_predicate_and(GqlParser *parser, int depth, bool clause_where)
 {
 	GqlPredicate *predicate = parse_predicate_atom(parser, depth, clause_where);
+	List	   *rest = NIL;
 
 	while (keyword(parser, "AND"))
 	{
+		GqlPredicate *term;
+
 		next_token(parser);
-		predicate = gql_combine_predicates(GQL_PREDICATE_AND, predicate,
-										 parse_predicate_atom(parser, depth, clause_where));
+		term = parse_predicate_atom(parser, depth, clause_where);
+		if (wide_filter_syntax(parser))
+			rest = lappend(rest, term);
+		else
+			predicate = gql_combine_predicates(GQL_PREDICATE_AND, predicate, term);
 	}
-	return predicate;
+	return finish_predicate_chain(GQL_PREDICATE_AND, predicate, rest);
 }
 
 static GqlPredicate *
 parse_predicate(GqlParser *parser, int depth, bool clause_where)
 {
 	GqlPredicate *predicate = parse_predicate_and(parser, depth, clause_where);
+	List	   *rest = NIL;
 
 	while (keyword(parser, "OR"))
 	{
-		next_token(parser);
-		predicate = gql_combine_predicates(GQL_PREDICATE_OR, predicate,
-										 parse_predicate_and(parser, depth, clause_where));
-	}
-	return predicate;
-}
+		GqlPredicate *term;
 
-static bool
-numeric_token(const GqlParser *parser)
-{
-	return parser->token == TOKEN_NUMBER || parser->token == TOKEN_EXTENDED_INTEGER;
+		next_token(parser);
+		term = parse_predicate_and(parser, depth, clause_where);
+		if (wide_filter_syntax(parser))
+			rest = lappend(rest, term);
+		else
+			predicate = gql_combine_predicates(GQL_PREDICATE_OR, predicate, term);
+	}
+	return finish_predicate_chain(GQL_PREDICATE_OR, predicate, rest);
 }
 
 static bool
@@ -973,8 +2282,25 @@ parse_unsigned_integer(GqlParser *parser, const char *expected, int64 maximum,
 			continue;
 		d = integer_digit(*p);
 		if (value > (maximum - d) / base)
-			parse_error(parser, overflow_code, overflow_message);
+		{
+			if (overflow_message != NULL)
+				parse_error(parser, overflow_code, overflow_message);
+			value = -1;
+			break;
+		}
 		value = value * base + d;
+	}
+	switch (base)
+	{
+		case 16:
+			flag_feature(parser, "GL01", parser->start);
+			break;
+		case 8:
+			flag_feature(parser, "GL02", parser->start);
+			break;
+		case 2:
+			flag_feature(parser, "GL03", parser->start);
+			break;
 	}
 	next_token(parser);
 	return value;
@@ -997,8 +2323,11 @@ starts_quantifier(const GqlParser *parser)
 static void
 parse_bounds(GqlParser *parser, int *min, int *max)
 {
+	const char *start = parser->start;
+
 	if (parser->token == '*' || parser->token == '+')
 	{
+		flag_feature(parser, "G061", start);
 		*min = parser->token == '+' ? 1 : 0;
 		*max = GQL_UNBOUNDED;
 		next_token(parser);
@@ -1012,6 +2341,7 @@ parse_bounds(GqlParser *parser, int *min, int *max)
 		*max = parser->token == '}' ? GQL_UNBOUNDED : path_bound(parser);
 	}
 	expect_token(parser, '}');
+	flag_feature(parser, *max == GQL_UNBOUNDED ? "G061" : "G060", start);
 	if (*max != GQL_UNBOUNDED && *min > *max)
 		parse_error(parser, ERRCODE_INVALID_PARAMETER_VALUE,
 					"GQL minimum path length exceeds the maximum");
@@ -1020,27 +2350,55 @@ parse_bounds(GqlParser *parser, int *min, int *max)
 static GqlEdgePattern
 match_edge(GqlParser *parser)
 {
-	GqlEdgePattern edge = edge_prefix(parser, true);
+	const char *start = parser->start;
+	int			prefix = parser->token;
+	bool		full = starts_full_edge(parser);
+	bool		incoming = prefix == TOKEN_LEFT_ARROW || prefix == TOKEN_LEFT_ARROW_BRACKET;
+	GqlEdgePattern edge = {.direction = incoming ?
+		GQL_EDGE_INCOMING : GQL_EDGE_OUTGOING, .min_hops = 1, .max_hops = 1};
 
-	edge.min_hops = edge.max_hops = 1;
-	if (keyword(parser, "WHERE"))
+	reject_tilde_match_edge(parser);
+	next_token(parser);
+	if (!full)
 	{
-		next_token(parser);
-		edge.predicate = parse_predicate(parser, 0, false);
+		if (parser->token == '[')
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a single opening GQL edge delimiter");
+		flag_feature(parser, prefix == TOKEN_BOTH_ARROWS ? "G045" : "G044", start);
+		if (prefix == '-' || prefix == TOKEN_BOTH_ARROWS)
+			edge.direction = GQL_EDGE_EITHER;
+		edge.directed_only = prefix == TOKEN_BOTH_ARROWS;
+		return edge;
 	}
+
+	edge_filler(parser, &edge, true);
+	edge.predicate = parse_element_condition(parser, edge.name);
 	edge_suffix(parser, &edge);
+	if (incoming && edge.direction == GQL_EDGE_EITHER)
+	{
+		edge.directed_only = true;
+		flag_feature(parser, "G043", start);
+	}
 	return edge;
 }
 
+static bool starts_subpath(GqlParser *parser);
+
 static void
-parse_edge_term(GqlParser *parser, GqlEdgePattern *edge)
+parse_edge_term(GqlParser *parser, GqlEdgePattern *edge, bool left_subpath)
 {
+	const char *start = parser->start;
+
 	*edge = match_edge(parser);
+	if (parser->token == '?')
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "GQL questioned paths are not supported");
 	if (starts_quantifier(parser))
 	{
+		flag_feature(parser, "G036", parser->start);
 		parse_bounds(parser, &edge->min_hops, &edge->max_hops);
 		edge->quantified = true;
 	}
+	if (parser->flags != NULL && (left_subpath || starts_subpath(parser)))
+		flag_feature(parser, "G047", start);
 }
 
 static GqlPathMode
@@ -1057,11 +2415,25 @@ path_mode_token(GqlParser *parser)
 	return GQL_PATH_UNSPECIFIED;
 }
 
+static void
+flag_path_mode(GqlParser *parser, GqlPathMode mode)
+{
+	static const char *const features[] = {
+		[GQL_PATH_WALK] = "G010",
+		[GQL_PATH_TRAIL] = "G011",
+		[GQL_PATH_SIMPLE] = "G012",
+		[GQL_PATH_ACYCLIC] = "G013"
+	};
+
+	Assert(mode != GQL_PATH_UNSPECIFIED);
+	flag_feature(parser, features[mode], parser->start);
+}
+
 static bool
 accept_path_prefix_noun(GqlParser *parser, const char *singular, const char *plural)
 {
 	if ((!keyword(parser, singular) && !keyword(parser, plural)) ||
-		identifier_followed_by(parser, '='))
+		name_followed_by(parser, '='))
 		return false;
 	next_token(parser);
 	return true;
@@ -1075,13 +2447,19 @@ starts_subpath(GqlParser *parser)
 
 	if (parser->token != '(')
 		return false;
-	after_open = parser->cursor + strspn(parser->cursor, " \t\n\r\f");
+	after_open = skip_separators(parser);
 	if (*after_open == '(')
 		return true;
-	if (!identifier_start(*after_open))
+	if (parser->request_syntax && (*after_open == '~' || *after_open == '<'))
+	{
+		next_token(&next);
+		return starts_tilde_match_edge(&next);
+	}
+	if (*after_open != '"' && *after_open != '`' &&
+		identifier_width(after_open, GetDatabaseEncoding() == PG_UTF8, true) == 0)
 		return false;
 	next_token(&next);
-	if (identifier_followed_by(&next, '='))
+	if (name_followed_by(&next, '='))
 		return true;
 	if (path_mode_token(&next) == GQL_PATH_UNSPECIFIED)
 		return false;
@@ -1104,40 +2482,55 @@ append_subpath_filter(GqlPattern *body, GqlPredicate *filter)
 static void
 offset_label_indices(GqlLabelExpr *expr, int offset)
 {
+	GqlLabelWalk walk;
+
 	if (expr == NULL)
 		return;
-	if (expr->kind == GQL_LABEL_NAME)
-		expr->index += offset;
-	offset_label_indices(expr->left, offset);
-	offset_label_indices(expr->right, offset);
+	gql_label_walk_begin(&walk, expr);
+	while ((expr = gql_label_walk_next(&walk)) != NULL)
+		if (expr->kind == GQL_LABEL_NAME)
+			expr->index += offset;
+	gql_label_walk_end(&walk);
+}
+
+static GqlLabelExpr *
+node_label_conjunction(int first, int end)
+{
+	int			mid = first + (end - first) / 2;
+	GqlLabelExpr *label;
+
+	if (first == end)
+		return NULL;
+	if (end - first == 1)
+	{
+		label = make_label_expr(GQL_LABEL_NAME, NULL, NULL);
+		label->index = first;
+		return label;
+	}
+	return make_label_expr(GQL_LABEL_AND, node_label_conjunction(first, mid),
+						  node_label_conjunction(mid, end));
 }
 
 static GqlLabelExpr *
 node_label_tree(const GqlLabelFilter *labels, int offset)
 {
-	GqlLabelExpr *tree = labels->expr;
-
-	if (tree != NULL)
+	if (labels->expr != NULL)
 	{
 		if (offset != 0)
-			offset_label_indices(tree, offset);
-		return tree;
+			offset_label_indices(labels->expr, offset);
+		return labels->expr;
 	}
-	for (int i = 1; i <= list_length(labels->names); i++)
-	{
-		GqlLabelExpr *label = make_label_expr(GQL_LABEL_NAME, NULL, NULL);
-
-		label->index = offset + i;
-		tree = tree == NULL ? label : make_label_expr(GQL_LABEL_AND, tree, label);
-	}
-	return tree;
+	return node_label_conjunction(offset + 1, offset + list_length(labels->names) + 1);
 }
 
 static void
 merge_path_node(GqlNodePattern *at, const GqlNodePattern *node)
 {
 	if (at->name == NULL)
+	{
 		at->name = node->name;
+		at->name_span = node->name_span;
+	}
 	else if (node->name != NULL && strcmp(at->name, node->name) != 0)
 		at->aliases = lappend(at->aliases, node->name);
 	at->aliases = list_concat(at->aliases, node->aliases);
@@ -1150,6 +2543,8 @@ merge_path_node(GqlNodePattern *at, const GqlNodePattern *node)
 			make_label_expr(GQL_LABEL_AND, left, right);
 	}
 	at->labels.names = list_concat(at->labels.names, node->labels.names);
+	/* Merged constraints no longer have a single source span. */
+	at->labels.source_bytes = 0;
 	if (node->predicate != NULL)
 		at->predicate = at->predicate == NULL ? node->predicate :
 			gql_combine_predicates(GQL_PREDICATE_AND, at->predicate, node->predicate);
@@ -1169,11 +2564,44 @@ append_path_node(GqlParser *parser, GqlNodePattern *at, const GqlNodePattern *no
 }
 
 static void
+reserve_path_terms(GqlPattern *pattern, int needed)
+{
+	int			old = pattern->term_capacity;
+	int			capacity;
+
+	if (needed <= old)
+		return;
+	capacity = Max(needed, 2 * old);
+	if (old == 0)
+	{
+		pattern->nodes = palloc0_array(GqlNodePattern, capacity + 1);
+		pattern->edges = palloc0_array(GqlEdgePattern, capacity);
+		pattern->repeats = palloc0_array(GqlRepeatedPath *, capacity);
+	}
+	else
+	{
+		pattern->nodes = repalloc0_array(pattern->nodes, GqlNodePattern, old + 1, capacity + 1);
+		pattern->edges = repalloc0_array(pattern->edges, GqlEdgePattern, old, capacity);
+		pattern->repeats = repalloc0_array(pattern->repeats, GqlRepeatedPath *, old, capacity);
+	}
+	pattern->term_capacity = capacity;
+}
+
+static void
+free_path_terms(GqlPattern *pattern)
+{
+	pfree(pattern->nodes);
+	pfree(pattern->edges);
+	pfree(pattern->repeats);
+}
+
+static void
 append_path_body(GqlParser *parser, GqlPattern *path, const GqlPattern *body, bool has_boundary)
 {
 	int			term = path->nedges;
 	ListCell   *cell;
 
+	reserve_path_terms(path, term + body->nedges);
 	append_path_node(parser, &path->nodes[term], &body->nodes[0], has_boundary);
 	memcpy(&path->nodes[term + 1], &body->nodes[1], body->nedges * sizeof(GqlNodePattern));
 	memcpy(&path->edges[term], body->edges, body->nedges * sizeof(GqlEdgePattern));
@@ -1235,23 +2663,139 @@ append_repeated_path(GqlParser *parser, GqlPattern *pattern, const GqlPattern *b
 	repeat->body = *body;
 	if (filter != NULL)
 		repeat->filters = list_make1(gql_iteration_filter(filter, -1));
+	flag_feature(parser, "G035", parser->start);
 	parse_bounds(parser, &repeat->min_repeats, &repeat->max_repeats);
 	if (repeat->max_repeats == 0)
 		parse_error(parser, ERRCODE_INVALID_PARAMETER_VALUE, "a repeated GQL subpath requires a positive upper bound");
+	reserve_path_terms(pattern, pattern->nedges + 1);
 	pattern->repeats[pattern->nedges++] = repeat;
 }
 
 static char *
-parse_path_name(GqlParser *parser)
+parse_path_name(GqlParser *parser, const char *feature)
 {
-	char	   *name = identifier(parser);
+	const char *start = parser->start;
+	char	   *name = variable_identifier(parser, NULL);
 
 	expect_token(parser, '=');
+	flag_feature(parser, feature, start);
 	return name;
 }
 
+static List *
+collect_pattern_elements(const GqlPattern *pattern, List *elements, int min_group_depth)
+{
+	check_stack_depth();
+	for (int i = 0; i <= pattern->nedges; i++)
+	{
+		const GqlNodePattern *node = &pattern->nodes[i];
+
+		if (min_group_depth == 0)
+		{
+			if (node->name != NULL)
+				elements = lappend(elements, node->name);
+			elements = list_concat(elements, node->aliases);
+		}
+		if (i < pattern->nedges)
+		{
+			const GqlRepeatedPath *repeat = pattern->repeats[i];
+
+			const GqlEdgePattern *edge = &pattern->edges[i];
+
+			/* Each enclosing repetition contributes one group level. */
+			if (repeat != NULL)
+				elements = collect_pattern_elements(&repeat->body, elements, Max(0, min_group_depth - 1));
+			else if (edge->name != NULL && min_group_depth <= (int) edge->quantified)
+				elements = lappend(elements, edge->name);
+		}
+	}
+	return elements;
+}
+
+static List *
+collect_query_groups_at_depth(const GqlQuery *query, int min_group_depth)
+{
+	List	   *groups = NIL;
+
+	if (query != NULL && query->quantified)
+		for (int i = 0; i < query->npatterns; i++)
+			groups = collect_pattern_elements(&query->patterns[i], groups, min_group_depth);
+	return groups;
+}
+
+static List *
+collect_query_groups(const GqlQuery *query)
+{
+	return collect_query_groups_at_depth(query, 1);
+}
+
+static bool
+binding_name_in_list(const char *name, const void *context)
+{
+	const List *names = context;
+	ListCell   *cell;
+
+	foreach(cell, names)
+		if (strcmp(name, lfirst(cell)) == 0)
+			return true;
+	return false;
+}
+
+static bool
+flag_scope_has_element(const GqlFlagBindingScope *scope, const char *name)
+{
+	for (int i = 0; i < scope->end; i++)
+	{
+		List	   *elements = collect_pattern_elements(&scope->query->patterns[i], NIL, 0);
+		bool		found = binding_name_in_list(name, elements);
+
+		list_free(elements);
+		if (found)
+			return true;
+	}
+	return false;
+}
+
+static bool
+nonlocal_path_element(const char *name, const void *context)
+{
+	const GqlPathConditionFlag *condition = context;
+	const GqlFlagBindingScope *scope;
+
+	if (binding_name_in_list(name, condition->local_elements))
+		return false;
+	for (scope = condition->scope; scope != NULL; scope = scope->outer)
+		if (flag_scope_has_element(scope, name))
+			return true;
+	return false;
+}
+
 static void
-parse_subpath(GqlParser *parser, GqlPattern *body, int *remaining, int depth,
+flag_path_conditions(GqlParser *parser)
+{
+	ListCell   *cell;
+
+	foreach(cell, parser->flag_path_conditions)
+	{
+		const GqlPathConditionFlag *condition = lfirst(cell);
+		GqlBindingSearch search = {.test = nonlocal_path_element, .context = condition, .descend = true};
+
+		if (predicate_references_binding(condition->predicate, &search))
+			flag_feature(parser, "G051", condition->start);
+	}
+}
+
+static void
+consume_path_edge(GqlParser *parser, int *remaining, int edge_limit)
+{
+	if (*remaining == 0)
+		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+					psprintf("GQL path exceeds %d written edge terms", edge_limit));
+	(*remaining)--;
+}
+
+static void
+parse_subpath(GqlParser *parser, GqlPattern *body, int *remaining, int edge_limit, int depth,
 			  GqlPredicate **filter)
 {
 	char	   *name = NULL;
@@ -1261,14 +2805,22 @@ parse_subpath(GqlParser *parser, GqlPattern *body, int *remaining, int depth,
 
 	if (depth > GQL_QUERY_MAX_PATH_NESTING)
 		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL parenthesized path nesting exceeds 32 levels");
+	reserve_path_terms(body, 1);
+	flag_feature(parser, "G038", parser->start);
 	expect_token(parser, '(');
-	if (identifier_followed_by(parser, '='))
-		name = parse_path_name(parser);
+	if (name_followed_by(parser, '='))
+		name = parse_path_name(parser, "G048");
 	mode = path_mode_token(parser);
 	if (mode != GQL_PATH_UNSPECIFIED)
 	{
+		const char *noun;
+
+		flag_feature(parser, "G049", parser->start);
+		flag_path_mode(parser, mode);
 		next_token(parser);
-		accept_path_prefix_noun(parser, "PATH", "PATHS");
+		noun = parser->start;
+		if (accept_path_prefix_noun(parser, "PATH", "PATHS"))
+			flag_feature(parser, "G014", noun);
 	}
 	for (;;)
 	{
@@ -1280,7 +2832,7 @@ parse_subpath(GqlParser *parser, GqlPattern *body, int *remaining, int depth,
 			GqlPattern *nested = palloc0(sizeof(GqlPattern));
 			GqlPredicate *inner = NULL;
 
-			parse_subpath(parser, nested, remaining, depth + 1, &inner);
+			parse_subpath(parser, nested, remaining, edge_limit, depth + 1, &inner);
 			repeated = starts_quantifier(parser);
 			if (repeated)
 				append_repeated_path(parser, body, nested, inner);
@@ -1288,6 +2840,7 @@ parse_subpath(GqlParser *parser, GqlPattern *body, int *remaining, int depth,
 			{
 				append_subpath_filter(nested, inner);
 				append_path_body(parser, body, nested, has_boundary);
+				free_path_terms(nested);
 			}
 			pfree(nested);
 		}
@@ -1301,7 +2854,7 @@ parse_subpath(GqlParser *parser, GqlPattern *body, int *remaining, int depth,
 			append_path_node(parser, &body->nodes[body->nedges], &node, has_boundary);
 			body->has_outer_node = true;
 		}
-		if (!starts_edge(parser))
+		if (!starts_match_edge(parser))
 		{
 			if (parser->token != '(')
 				break;
@@ -1309,19 +2862,42 @@ parse_subpath(GqlParser *parser, GqlPattern *body, int *remaining, int depth,
 			boundary_is_subpath = subpath;
 			continue;
 		}
-		if (*remaining == 0)
-			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL MATCH exceeds eight edge terms");
-		(*remaining)--;
-		parse_edge_term(parser, &body->edges[body->nedges]);
+		consume_path_edge(parser, remaining, edge_limit);
+		reserve_path_terms(body, body->nedges + 1);
+		parse_edge_term(parser, &body->edges[body->nedges], subpath);
 		body->nedges++;
 		has_boundary = false;
 	}
 	if (keyword(parser, "WHERE"))
 	{
+		const char *start = parser->start;
+
+		flag_feature(parser, "G050", start);
 		next_token(parser);
 		*filter = parse_predicate(parser, 0, false);
+		if (parser->flags != NULL)
+		{
+			GqlPathConditionFlag *condition = palloc(sizeof(GqlPathConditionFlag));
+
+			/* Capture declarations before flattening merges outer path endpoints. */
+			*condition = (GqlPathConditionFlag) {.scope = parser->flag_scope.clause,
+				.start = start, .predicate = *filter,
+				.local_elements = collect_pattern_elements(body, NIL, 0)};
+			parser->flag_path_conditions = lappend(parser->flag_path_conditions, condition);
+		}
 	}
 	expect_token(parser, ')');
+	if (parser->token == '?')
+	{
+		for (int i = 0; i < body->nedges; i++)
+		{
+			const GqlRepeatedPath *repeat = body->repeats[i];
+
+			if (repeat == NULL ? body->edges[i].min_hops > 0 : repeat->min_repeats > 0)
+				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "GQL questioned paths are not supported");
+		}
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "a questioned GQL path must have positive minimum length");
+	}
 	if (name != NULL)
 	{
 		GqlSubpath *subpath = palloc(sizeof(GqlSubpath));
@@ -1341,16 +2917,24 @@ parse_subpath(GqlParser *parser, GqlPattern *body, int *remaining, int depth,
 static int64
 parse_selector_count(GqlParser *parser)
 {
-	return parse_unsigned_integer(parser, "expected an unsigned integer GQL path count",
-								  PG_INT64_MAX, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
-								  "GQL path count exceeds the bigint range");
+	const char *start = parser->start;
+	int64		count = parse_unsigned_integer(parser, "expected an unsigned integer GQL path count",
+											   PG_INT64_MAX, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+											   "GQL path count exceeds the bigint range");
+
+	if (count == 0)
+		flag_feature(parser, "PGGQL_ZERO_PATH_COUNT", start);
+	return count;
 }
 
 static bool
-parse_path_prefix(GqlParser *parser, GqlPattern *pattern)
+parse_path_prefix(GqlParser *parser, GqlPattern *pattern, const char *keep)
 {
 	GqlPathSelector selector = GQL_SELECT_ALL_PATHS;
 	GqlPathMode mode;
+	const char *start = parser->start;
+	const char *early_suffix = NULL;
+	const char *feature = NULL;
 	int64		count = 0;
 	bool		has_prefix = false;
 	bool		suffix_seen = false;
@@ -1361,10 +2945,12 @@ parse_path_prefix(GqlParser *parser, GqlPattern *pattern)
 		bool		all = keyword(parser, "ALL");
 
 		has_prefix = true;
+		feature = all ? "G015" : "G016";
 		next_token(parser);
-		if (keyword(parser, "SHORTEST") && !identifier_followed_by(parser, '='))
+		if (keyword(parser, "SHORTEST") && !name_followed_by(parser, '='))
 		{
 			selector = all ? GQL_SELECT_ALL_SHORTEST : GQL_SELECT_ANY_SHORTEST;
+			feature = all ? "G017" : "G018";
 			next_token(parser);
 		}
 		else if (!all)
@@ -1382,63 +2968,95 @@ parse_path_prefix(GqlParser *parser, GqlPattern *pattern)
 		count = require_groups ? 1 : parse_selector_count(parser);
 		if (!require_groups)
 		{
+			const char *noun = parser->start;
+
 			/* Keep counted suffixes before the mode for existing queries. */
 			suffix_seen = accept_path_prefix_noun(parser, "PATH", "PATHS");
+			if (suffix_seen)
+			{
+				early_suffix = noun;
+				flag_feature(parser, "G014", noun);
+			}
+			noun = parser->start;
 			if (accept_path_prefix_noun(parser, "GROUP", "GROUPS"))
 			{
 				selector = GQL_SELECT_COUNTED_GROUPS;
 				suffix_seen = true;
+				if (early_suffix == NULL)
+					early_suffix = noun;
 			}
 		}
 	}
 	mode = path_mode_token(parser);
-	if (mode != GQL_PATH_UNSPECIFIED && !identifier_followed_by(parser, '='))
+	if (mode != GQL_PATH_UNSPECIFIED && !name_followed_by(parser, '='))
 	{
+		if (early_suffix != NULL)
+			flag_feature(parser, "PGGQL_PATH_SUFFIX_BEFORE_MODE", early_suffix);
+		flag_path_mode(parser, mode);
 		has_prefix = true;
 		pattern->path_mode = mode;
 		next_token(parser);
 	}
 	if (has_prefix && !suffix_seen)
 	{
-		accept_path_prefix_noun(parser, "PATH", "PATHS");
+		const char *noun = parser->start;
+
+		if (accept_path_prefix_noun(parser, "PATH", "PATHS"))
+			flag_feature(parser, "G014", noun);
 		if (selector == GQL_SELECT_COUNTED_SHORTEST &&
 			accept_path_prefix_noun(parser, "GROUP", "GROUPS"))
 			selector = GQL_SELECT_COUNTED_GROUPS;
 	}
 	if (require_groups && selector != GQL_SELECT_COUNTED_GROUPS)
 		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a GQL shortest path count or GROUP(S)");
+	if (selector == GQL_SELECT_COUNTED_SHORTEST || selector == GQL_SELECT_COUNTED_GROUPS)
+		feature = selector == GQL_SELECT_COUNTED_SHORTEST ? "G019" : "G020";
+	if (feature != NULL)
+	{
+		flag_feature(parser, feature, start);
+		flag_feature(parser, keep == NULL ? "G005" : "G007", keep == NULL ? start : keep);
+	}
+	else if (has_prefix && keep != NULL)
+		flag_feature(parser, "G006", keep);
 	pattern->selector = selector;
 	pattern->selector_count = count;
 	return has_prefix;
 }
 
 static bool
-parse_pattern(GqlParser *parser, GqlQuery *query, GqlPattern *pattern, int *remaining)
+parse_pattern(GqlParser *parser, GqlQuery *query, GqlPattern *pattern, int *remaining, int edge_limit)
 {
+	const char *start = parser->start;
 	int			max_hops = 0;
 	bool		has_prefix;
 	bool		has_boundary = false;
 	bool		boundary_is_subpath = false;
 
-	if (identifier_followed_by(parser, '='))
-		pattern->name = parse_path_name(parser);
-	has_prefix = parse_path_prefix(parser, pattern);
+	pattern->position = expression_position(parser);
+	if (name_followed_by(parser, '='))
+		pattern->name = parse_path_name(parser, "G004");
+	has_prefix = parse_path_prefix(parser, pattern, NULL);
+	query->has_path_selection |= pattern->selector != GQL_SELECT_ALL_PATHS;
 	/* Keep the original prefix-before-variable syntax. */
-	if (pattern->name == NULL && parser->token == TOKEN_IDENTIFIER)
-		pattern->name = parse_path_name(parser);
+	if (pattern->name == NULL && name_token(parser))
+	{
+		if (has_prefix)
+			flag_feature(parser, "PGGQL_PATH_PREFIX_BEFORE_VARIABLE", start);
+		pattern->name = parse_path_name(parser, "G004");
+	}
 	if (!starts_subpath(parser))
 	{
 		pattern->nodes[0] = node_pattern(parser);
 		has_boundary = pattern->has_outer_node = true;
 	}
-	while (starts_edge(parser) || parser->token == '(')
+	while (starts_match_edge(parser) || parser->token == '(')
 	{
 		if (starts_subpath(parser))
 		{
 			GqlPredicate *filter = NULL;
 			GqlPattern *body = palloc0(sizeof(GqlPattern));
 
-			parse_subpath(parser, body, remaining, 1, &filter);
+			parse_subpath(parser, body, remaining, edge_limit, 1, &filter);
 			if (starts_quantifier(parser))
 			{
 				append_repeated_path(parser, pattern, body, filter);
@@ -1449,9 +3067,10 @@ parse_pattern(GqlParser *parser, GqlQuery *query, GqlPattern *pattern, int *rema
 				/* Keep singleton bindings and apply the body WHERE before path selection. */
 				append_subpath_filter(body, filter);
 				append_path_body(parser, pattern, body, has_boundary);
+				free_path_terms(body);
 				has_boundary = true;
-				boundary_is_subpath = true;
 			}
+			boundary_is_subpath = true;
 			pfree(body);
 		}
 		else if (parser->token == '(')
@@ -1467,10 +3086,9 @@ parse_pattern(GqlParser *parser, GqlQuery *query, GqlPattern *pattern, int *rema
 		}
 		else
 		{
-			if (*remaining == 0)
-				parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL MATCH exceeds eight edge terms");
-			(*remaining)--;
-			parse_edge_term(parser, &pattern->edges[pattern->nedges++]);
+			consume_path_edge(parser, remaining, edge_limit);
+			reserve_path_terms(pattern, pattern->nedges + 1);
+			parse_edge_term(parser, &pattern->edges[pattern->nedges++], boundary_is_subpath);
 			has_boundary = false;
 			if (!starts_subpath(parser))
 			{
@@ -1493,7 +3111,8 @@ parse_pattern(GqlParser *parser, GqlQuery *query, GqlPattern *pattern, int *rema
 		if (upper != GQL_UNBOUNDED)
 			max_hops += repeat == NULL ? upper : upper * repeat->bounded_body_hops;
 	}
-	if (max_hops > GQL_QUERY_MAX_HOPS)
+	if (max_hops > GQL_QUERY_MAX_HOPS &&
+		(query->quantified || edge_limit == GQL_QUERY_MAX_HOPS))
 		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL path bound exceeds 64 hops");
 	return has_prefix;
 }
@@ -1505,8 +3124,9 @@ parse_match_mode(GqlParser *parser, GqlQuery *query)
 	bool		singular;
 
 	if ((!different && !keyword(parser, "REPEATABLE")) ||
-		identifier_followed_by(parser, '='))
+		name_followed_by(parser, '='))
 		return;
+	flag_feature(parser, different ? "G002" : "G003", parser->start);
 	next_token(parser);
 	singular = different ?
 		keyword(parser, "EDGE") || keyword(parser, "RELATIONSHIP") :
@@ -1558,36 +3178,272 @@ unbounded_terms_are_locally_restricted(const GqlPattern *pattern)
 }
 
 
-static void
-parse_match(GqlParser *parser, GqlQuery *query)
+static bool
+select_match_separator(GqlParser *parser)
 {
-	int			remaining = GQL_QUERY_MAX_EDGE_TERMS;
+	GqlParser	lookahead = *parser;
+
+	Assert(parser->token == ',');
+	next_token(&lookahead);
+	if (lookahead.token == '/' || lookahead.token == '.' ||
+		keyword(&lookahead, "CURRENT_GRAPH") || keyword(&lookahead, "CURRENT_PROPERTY_GRAPH") ||
+		keyword(&lookahead, "CURRENT_SCHEMA") || keyword(&lookahead, "HOME_SCHEMA"))
+		return true;
+	if (!name_token(&lookahead))
+		return false;
+	/* A named path starts with an identifier followed by '=', not MATCH. */
+	next_token(&lookahead);
+	return keyword(&lookahead, "MATCH") || keyword(&lookahead, "OPTIONAL");
+}
+
+static void
+enter_flag_query(GqlParser *parser, const GqlQuery *query)
+{
+	GqlFlagBindingScope *outer = parser->flag_scope.clause;
+
+	if (parser->flags == NULL)
+		return;
+	if (outer == NULL && parser->flag_scope.query != NULL)
+	{
+		const GqlQuery *parent = parser->flag_scope.query;
+
+		outer = palloc(sizeof(GqlFlagBindingScope));
+		*outer = (GqlFlagBindingScope) {
+			.outer = parser->flag_scope.outer,
+			.query = parent,
+			.first_path = parser->flag_scope.first_path,
+			.working_end = parent->npatterns,
+			.end = parent->npatterns
+		};
+	}
+	parser->flag_scope = (GqlFlagQueryScope) {.query = query, .outer = outer};
+}
+
+static bool
+flag_scope_has_subpath(const GqlFlagBindingScope *scope, const char *name)
+{
+	for (int i = 0; i < scope->end; i++)
+	{
+		ListCell   *cell;
+
+		foreach(cell, scope->query->patterns[i].subpaths)
+		{
+			const GqlSubpath *subpath = lfirst(cell);
+
+			if (strcmp(name, subpath->name) == 0)
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool
+flag_scope_has_whole_path(const GqlFlagBindingScope *scope, const char *name)
+{
+	for (int i = scope->first_path - 1; i >= 0 && i < scope->end; i++)
+	{
+		const char *path = scope->query->patterns[i].name;
+
+		if (path != NULL && strcmp(name, path) == 0)
+			return true;
+	}
+	return false;
+}
+
+static bool
+flag_scope_has_path(const GqlFlagBindingScope *scope, const char *name)
+{
+	if (flag_scope_has_subpath(scope, name))
+		return true;
+	for (; scope != NULL; scope = scope->outer)
+		if (flag_scope_has_whole_path(scope, name))
+			return true;
+	return false;
+}
+
+static void
+flag_path_comparisons(GqlParser *parser)
+{
+	ListCell   *cell;
+
+	foreach(cell, parser->flag_path_comparisons)
+	{
+		const GqlPathComparisonFlag *flag = lfirst(cell);
+
+		if (flag_scope_has_path(flag->scope, flag->left) &&
+			flag_scope_has_path(flag->scope, flag->right))
+			flag_feature(parser, "GA09", flag->start);
+	}
+}
+
+static bool
+flag_scope_has_working_path(const GqlFlagBindingScope *scope)
+{
+	List	   *shadowed = NIL;
+	bool		found = false;
+
+	for (; scope != NULL && !found; scope = scope->outer)
+	{
+		for (int i = scope->first_path - 1; i >= 0 && i < scope->end; i++)
+		{
+			const char *path = scope->query->patterns[i].name;
+
+			if (path == NULL)
+				continue;
+			if (i >= scope->working_end)
+				/* A local declaration is not yet a field of the working table. */
+				shadowed = lappend(shadowed, (void *) path);
+			else if (!binding_name_in_list(path, shadowed))
+			{
+				found = true;
+				break;
+			}
+		}
+	}
+	list_free(shadowed);
+	return found;
+}
+
+static void
+flag_inherited_path_joins(GqlParser *parser)
+{
+	ListCell   *cell;
+
+	foreach(cell, parser->flag_path_joins)
+	{
+		const GqlPathJoinFlag *flag = lfirst(cell);
+
+		if (flag_scope_has_working_path(flag->outer))
+			flag_feature(parser, "GA09", flag->start);
+	}
+}
+
+static void
+defer_inherited_star_sort_flag(GqlParser *parser, const char *name, int position,
+							   bool quoted_key, bool pre_projection)
+{
+	GqlInheritedStarSortFlag *flag;
+
+	if (parser->flag_scope.outer == NULL && !quoted_key)
+		return;
+	flag = palloc(sizeof(GqlInheritedStarSortFlag));
+	/* An enclosing inline predicate may see later declarations in its clause. */
+	*flag = (GqlInheritedStarSortFlag) {
+		.outer = parser->flag_scope.outer,
+		.name = name,
+		.position = position,
+		.quoted_key = quoted_key,
+		.pre_projection = pre_projection
+	};
+	parser->flag_inherited_star_sort_keys = lappend(parser->flag_inherited_star_sort_keys, flag);
+}
+
+static void
+flag_inherited_star_sort_keys(GqlParser *parser)
+{
+	ListCell   *cell;
+
+	foreach(cell, parser->flag_inherited_star_sort_keys)
+	{
+		const GqlInheritedStarSortFlag *flag = lfirst(cell);
+		bool		inherited = false;
+
+		for (const GqlFlagBindingScope *scope = flag->outer; scope != NULL; scope = scope->outer)
+			if (flag_scope_has_element(scope, flag->name) ||
+				flag_scope_has_whole_path(scope, flag->name) ||
+				flag_scope_has_subpath(scope, flag->name))
+			{
+				inherited = true;
+				break;
+			}
+		/* Inherited names are not columns of the nested RETURN *. */
+		if (flag->quoted_key)
+			flag_feature_at(parser, inherited ? "GQ14" : "PGGQL_DELIMITED_VARIABLE", flag->position);
+		else if (inherited)
+		{
+			if (flag->pre_projection)
+				flag_feature_at(parser, "GQ16", flag->position);
+			flag_feature_at(parser, "GA07", flag->position);
+		}
+	}
+}
+
+static GqlQuery *
+new_query(void)
+{
+	GqlQuery   *query = palloc0(sizeof(GqlQuery));
+
+	/* Some planning paths inspect the zeroed first slot for a unit query. */
+	query->patterns = palloc0(sizeof(GqlPattern));
+	reserve_path_terms(query->patterns, 1);
+	query->pattern_capacity = 1;
+	return query;
+}
+
+static void
+parse_graph_pattern(GqlParser *parser, GqlQuery *query, int *written_edges, const char *join_start)
+{
+	int			first_index = query->npatterns;
+	bool		static_read = parser->flags != NULL && !query->is_select;
+	bool		request_read = parser->request_syntax && !query->is_select;
+	int			limit = query->is_select ? GQL_QUERY_MAX_PATTERNS : GQL_FIXED_READ_MAX_PATTERNS;
+	bool		wide_syntax = static_read || request_read;
+	int			edge_limit = wide_syntax ? GQL_QUERY_MAX_BYTES : GQL_QUERY_MAX_HOPS;
 	bool		has_prefix = false;
 
-	expect_keyword(parser, "MATCH");
+	if (parser->flags != NULL)
+	{
+		Assert(parser->flag_scope.query == query && parser->flag_scope.clause == NULL);
+		parser->flag_scope.clause = palloc0(sizeof(GqlFlagBindingScope));
+		parser->flag_scope.clause->outer = parser->flag_scope.outer;
+		parser->flag_scope.clause->query = query;
+		parser->flag_scope.clause->working_end = first_index;
+	}
 	parse_match_mode(parser, query);
 	for (;;)
 	{
-		GqlPattern *pattern = &query->patterns[query->npatterns++];
+		GqlPattern *pattern;
+		int			remaining = edge_limit;
 
-		has_prefix |= parse_pattern(parser, query, pattern, &remaining);
-		if (parser->token != ',')
+		if (!wide_syntax && query->npatterns == limit)
+			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, query->is_select ?
+						"GQL MATCH exceeds four patterns" : "GQL fixed read exceeds 128 patterns");
+		if (query->npatterns == query->pattern_capacity)
+		{
+			query->pattern_capacity *= 2;
+			if (!wide_syntax)
+				query->pattern_capacity = Min(query->pattern_capacity, limit);
+			query->patterns = repalloc_array(query->patterns, GqlPattern, query->pattern_capacity);
+		}
+		pattern = &query->patterns[query->npatterns++];
+		if (query->npatterns > 1)
+		{
+			*pattern = (GqlPattern) {0};
+			reserve_path_terms(pattern, 1);
+		}
+		has_prefix |= parse_pattern(parser, query, pattern, &remaining, edge_limit);
+		if (pattern->name != NULL && parser->flag_scope.first_path == 0)
+			parser->flag_scope.first_path = query->npatterns;
+		*written_edges += edge_limit - remaining;
+		if (!wide_syntax && *written_edges > GQL_FIXED_READ_MAX_EDGE_TERMS)
+			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL fixed read exceeds 128 edge terms");
+		if (parser->token != ',' || (query->is_select && select_match_separator(parser)))
 			break;
-		if (query->npatterns == GQL_QUERY_MAX_PATTERNS)
-			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL MATCH exceeds four patterns");
 		next_token(parser);
 	}
 	if (keyword(parser, "KEEP"))
 	{
-		GqlPattern *first = &query->patterns[0];
+		GqlPattern *first = &query->patterns[first_index];
+		const char *keep = parser->start;
 
 		if (has_prefix)
 			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
 						"GQL KEEP cannot be combined with a path prefix");
 		next_token(parser);
-		if (!parse_path_prefix(parser, first))
+		if (!parse_path_prefix(parser, first, keep))
 			parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a GQL path prefix after KEEP");
-		for (int i = 1; i < query->npatterns; i++)
+		query->has_path_selection |= first->selector != GQL_SELECT_ALL_PATHS;
+		for (int i = first_index + 1; i < query->npatterns; i++)
 		{
 			GqlPattern *pattern = &query->patterns[i];
 
@@ -1596,23 +3452,63 @@ parse_match(GqlParser *parser, GqlQuery *query)
 			pattern->selector_count = first->selector_count;
 		}
 	}
+	if (query->is_select || query->quantified || gql_has_path_selection(query))
+	{
+		if (*written_edges > GQL_QUERY_MAX_EDGE_TERMS)
+			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL MATCH exceeds eight edge terms");
+		if (query->npatterns > GQL_QUERY_MAX_PATTERNS)
+			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+						"GQL quantified or selective MATCH exceeds four patterns");
+	}
+	query->written_edges = *written_edges;
+	/* Each fixed path adds a root and one edge and node per term. */
+	query->batched_fixed_match = request_read && !static_read &&
+		query->npatterns + 2 * *written_edges > GQL_FIXED_PACKED_WIDTH_THRESHOLD;
 	/* Apply the graph-pattern restriction to explicit and KEEP-derived selectors. */
-	if (query->match_mode == GQL_MATCH_DIFFERENT_EDGES && query->npatterns > 1 &&
-		gql_has_path_selection(query))
-		parse_error(parser, ERRCODE_SYNTAX_ERROR,
-					"GQL DIFFERENT EDGES with a selective path requires a single path pattern");
+	if (query->match_mode == GQL_MATCH_DIFFERENT_EDGES && query->npatterns - first_index > 1)
+		for (int i = first_index; i < query->npatterns; i++)
+			if (query->patterns[i].selector != GQL_SELECT_ALL_PATHS)
+				parse_error(parser, ERRCODE_SYNTAX_ERROR,
+							"GQL DIFFERENT EDGES with a selective path requires a single path pattern");
 	if (query->quantified || query->match_mode != GQL_MATCH_UNSPECIFIED)
-		for (int i = 0; i < query->npatterns; i++)
+		for (int i = first_index; i < query->npatterns; i++)
 			if (query->patterns[i].path_mode == GQL_PATH_UNSPECIFIED)
 				query->patterns[i].path_mode = GQL_PATH_WALK;
 	if (keyword(parser, "WHERE"))
 	{
+		GqlQuotedMatchScope scope = {.query = query, .outer = parser->quoted_match_scope};
+
 		next_token(parser);
+		parser->quoted_match_scope = &scope;
+		if (parser->flags != NULL)
+			parser->flag_scope.predicate_groups = collect_query_groups(query);
 		query->where = parse_predicate(parser, 0, true);
+		parser->quoted_match_scope = scope.outer;
+		list_free(parser->flag_scope.predicate_groups);
+		parser->flag_scope.predicate_groups = NIL;
+	}
+	if (parser->flag_scope.clause != NULL)
+	{
+		GqlFlagBindingScope *scope = parser->flag_scope.clause;
+
+		/* Snapshot the range only: a long chain must not copy every earlier binding. */
+		scope->end = query->npatterns;
+		scope->first_path = parser->flag_scope.first_path;
+		/* The equality operands are the whole records, not just shared keys. */
+		if (scope->first_path != 0)
+			flag_feature(parser, "GA09", join_start);
+		else if (scope->outer != NULL)
+		{
+			GqlPathJoinFlag *flag = palloc(sizeof(GqlPathJoinFlag));
+
+			*flag = (GqlPathJoinFlag) {scope->outer, join_start};
+			parser->flag_path_joins = lappend(parser->flag_path_joins, flag);
+		}
+		parser->flag_scope.clause = NULL;
 	}
 	if (query->unbounded)
 	{
-		for (int i = 0; i < query->npatterns; i++)
+		for (int i = first_index; i < query->npatterns; i++)
 		{
 			GqlPattern *pattern = &query->patterns[i];
 
@@ -1630,36 +3526,663 @@ parse_match(GqlParser *parser, GqlQuery *query)
 	}
 }
 
+static void
+parse_match(GqlParser *parser, GqlQuery *query, int *written_edges)
+{
+	const char *start = parser->start;
+
+	expect_keyword(parser, "MATCH");
+	parse_graph_pattern(parser, query, written_edges, start);
+}
+
+static void parse_page_clause(GqlParser *parser, GqlPageClause *page, bool input, const GqlQuery *query);
+static void parse_page_sequence(GqlParser *parser, GqlPageClause *page, const GqlQuery *query,
+								bool batch);
+static void inspect_input_aggregates(GqlParser *parser, const GqlPageClause *page, const GqlQuery *query);
+static int parse_match_sequence(GqlParser *parser, GqlQuery *query, bool pages, bool batch_result);
+static void parse_return(GqlParser *parser, GqlQuery *query);
+static void parse_ambient_query(GqlParser *parser, GqlQuery *query, bool exists);
+static void parse_select(GqlParser *parser, GqlQuery *query);
+static const char *parse_graph_name(GqlParser *parser, bool type_may_follow);
+static void flag_group_aggregates(GqlParser *parser);
+
+static bool
+wrappers_count_toward_nesting(const GqlParser *parser)
+{
+	/* Only the legacy SQL bridge charges iterative braces to the recursion limit. */
+	return !parser->request_syntax && parser->flags == NULL;
+}
+
+static int
+open_query_wrappers(GqlParser *parser)
+{
+	int			wrappers = 0;
+	bool		count_depth = wrappers_count_toward_nesting(parser);
+
+	while (parser->token == '{')
+	{
+		if (count_depth)
+		{
+			if (parser->exists_depth == GQL_QUERY_MAX_SCALAR_NESTING)
+				parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL subquery nesting exceeds 32 levels");
+			parser->exists_depth++;
+		}
+		wrappers++;
+		next_token(parser);
+	}
+	return wrappers;
+}
+
+static void
+close_query_wrappers(GqlParser *parser, int wrappers)
+{
+	for (int i = 0; i < wrappers; i++)
+		expect_token(parser, '}');
+	if (wrappers_count_toward_nesting(parser))
+		parser->exists_depth -= wrappers;
+}
+
+static bool
+exists_shorthand_needs_result(const GqlQuery *match)
+{
+	if (match->nmatch_clauses != 0 || match->optional_match || match->where != NULL)
+		return true;
+	for (int i = 0; i < match->npatterns; i++)
+	{
+		const GqlPattern *pattern = &match->patterns[i];
+
+		for (int j = 0; j <= pattern->nedges; j++)
+			if (pattern->nodes[j].predicate != NULL ||
+				(j < pattern->nedges && pattern->edges[j].predicate != NULL))
+				return true;
+	}
+	return false;
+}
+
+static void
+check_nested_query_context(GqlParser *parser, bool terminal_order)
+{
+	if (terminal_order)
+		parse_error(parser, ERRCODE_SYNTAX_ERROR,
+					"a GQL terminal sort key cannot contain a nested query");
+	if (parser->inside_aggregate)
+		parse_error(parser, ERRCODE_SYNTAX_ERROR,
+					"GQL aggregate operands cannot contain a procedure body");
+}
+
+static GqlExpr *
+parse_exists_match(GqlParser *parser, bool terminal_order)
+{
+	GqlParser	start = *parser;
+	GqlExpr    *expr = palloc0(sizeof(GqlExpr));
+	GqlQuery   *match = new_query();
+	int			written_edges = 0;
+	int			first_filter = parser->nfilters;
+	int			close;
+	bool		match_statement;
+	bool		outer_property_map = parser->match_property_map;
+	GqlFlagQueryScope outer_scope = parser->flag_scope;
+	const char *operand_start;
+
+	expr->kind = GQL_EXPR_EXISTS;
+	expr->position = expression_position(parser);
+	expr->exists_match = match;
+	match->source = parser->source;
+	if (!parser->request_syntax && parser->flags == NULL &&
+		parser->exists_depth == GQL_QUERY_MAX_SCALAR_NESTING)
+		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL EXISTS nesting exceeds 32 levels");
+	check_stack_depth();
+	match->exists_depth = ++parser->exists_depth;
+	enter_flag_query(parser, match);
+	expect_keyword(parser, "EXISTS");
+	if (parser->token != '(' && parser->token != '{')
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected '(' or '{' after GQL EXISTS");
+	close = parser->token == '(' ? ')' : '}';
+	next_token(parser);
+	operand_start = parser->start;
+	if (close == '}' && (parser->token == '{' || keyword(parser, "SELECT")))
+	{
+		check_nested_query_context(parser, terminal_order);
+		if (parser->token == '{')
+			parse_ambient_query(parser, match, true);
+		else
+			parse_select(parser, match);
+		goto done;
+	}
+	if (close == '}')
+		parse_page_sequence(parser, &match->initial_page, NULL, true);
+	if (gql_has_page(&match->initial_page) &&
+		!keyword(parser, "MATCH") && !keyword(parser, "OPTIONAL") && !keyword(parser, "RETURN"))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "GQL EXISTS with initial paging requires an explicit query");
+	match_statement = keyword(parser, "OPTIONAL") || keyword(parser, "MATCH");
+	if (match_statement)
+		parse_match_sequence(parser, match, close == '}', true);
+	else if (!keyword(parser, "RETURN"))
+	{
+		if (keyword(parser, "USE"))
+			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+						"GQL nested EXISTS queries do not support USE");
+		parse_graph_pattern(parser, match, &written_edges, operand_start);
+	}
+	if (keyword(parser, "RETURN"))
+	{
+		if (close != '}' || (!match_statement && match->npatterns != 0))
+			parse_error(parser, ERRCODE_SYNTAX_ERROR,
+						"GQL EXISTS with RETURN requires braces and an explicit MATCH, if any");
+		check_nested_query_context(parser, terminal_order);
+		parse_return(parser, match);
+	}
+	else if (gql_has_page(&match->initial_page) || match->has_match_pages ||
+			 gql_has_page(&match->input_page))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "GQL EXISTS with input paging requires RETURN");
+	if (match->projections == NIL && match->return_star_position == 0)
+	{
+		/* The shorthand rewrites to a nested query in GQL. */
+		if (terminal_order || parser->request_syntax)
+			check_nested_query_context(&start, terminal_order);
+		if (parser->inside_aggregate)
+			flag_feature(parser, "PGGQL_AGGREGATE_EXISTS_SHORTHAND", start.start);
+		if (match_statement)
+			flag_feature(parser, "GQ22", operand_start);
+		if (exists_shorthand_needs_result(match))
+		{
+			GqlExpr    *projection = palloc0(sizeof(GqlExpr));
+			GqlScalarExpr *scalar = palloc0(sizeof(GqlScalarExpr));
+			JsonbValue	truth = {.type = jbvBool, .val.boolean = true};
+
+			/* Run the block to completion, including qualification and optional fallback. */
+			scalar->kind = GQL_SCALAR_LITERAL;
+			scalar->value.literal = JsonbValueToJsonb(&truth);
+			projection->kind = GQL_EXPR_COMPOUND;
+			projection->position = expr->position;
+			projection->compound = scalar;
+			match->projections = list_make1(projection);
+			match->implicit_exists_result = true;
+		}
+	}
+done:
+	if (match->quantified || gql_has_path_selection(match))
+		check_legacy_filter_limit(parser, first_filter);
+	flag_group_aggregates(parser);
+	parser->exists_depth--;
+	parser->match_property_map = outer_property_map;
+	parser->flag_scope = outer_scope;
+	match->procedure_start = operand_start;
+	match->procedure_bytes = parser->start - operand_start;
+	parser->nexists += Max(1, match->npatterns + 2 * match->written_edges);
+	match->exists_bodies = parser->nexists - start.nexists;
+	expect_token(parser, close);
+	return expr;
+}
+
+static void
+save_chained_match(GqlParser *parser, GqlQuery *query, bool optional)
+{
+	int			first = query->nmatch_clauses == 0 ? 0 :
+		query->match_clauses[query->nmatch_clauses - 1].end;
+
+	if (query->quantified || gql_has_path_selection(query))
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL MATCH chains require fixed, non-selective patterns");
+	for (int i = first; i < query->npatterns; i++)
+		for (int j = 0; j <= query->patterns[i].nedges; j++)
+			if (query->patterns[i].nodes[j].aliases != NIL)
+				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+							"GQL MATCH chains do not support co-located node aliases");
+	Assert(first < query->npatterns && query->nmatch_clauses < query->npatterns);
+	if (query->nmatch_clauses == query->match_clause_capacity)
+	{
+		if (query->match_clauses == NULL)
+		{
+			query->match_clause_capacity = 1;
+			query->match_clauses = palloc(sizeof(GqlMatchClause));
+		}
+		else
+		{
+			query->match_clause_capacity *= 2;
+			query->match_clauses = repalloc_array(query->match_clauses, GqlMatchClause, query->match_clause_capacity);
+		}
+	}
+	query->match_clauses[query->nmatch_clauses++] = (GqlMatchClause) {
+		.end = query->npatterns,
+		.mode = query->match_mode,
+		.where = query->where,
+		.optional = optional
+	};
+	query->optional_chain |= optional;
+	query->match_mode = GQL_MATCH_UNSPECIFIED;
+	query->where = NULL;
+}
+
+static void
+parse_optional_match_prefix(GqlParser *parser)
+{
+	expect_keyword(parser, "OPTIONAL");
+	if (parser->token == '{' || parser->token == '(')
+	{
+		if (parser->request_syntax)
+		{
+			GqlParser	next = *parser;
+
+			next_token(&next);
+			if (!keyword(&next, "MATCH") && !keyword(&next, "OPTIONAL"))
+				parse_error(&next, ERRCODE_SYNTAX_ERROR, "expected a GQL match statement in OPTIONAL block");
+		}
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL OPTIONAL MATCH blocks are not supported");
+	}
+}
+
+static bool
+starts_page_clause(GqlParser *parser)
+{
+	return keyword(parser, "ORDER") || keyword(parser, "OFFSET") ||
+		keyword(parser, "SKIP") || keyword(parser, "LIMIT");
+}
+
+static bool
+starts_primitive_data_modifying_statement(GqlParser *parser)
+{
+	return keyword(parser, "INSERT") || keyword(parser, "SET") ||
+		keyword(parser, "REMOVE") || keyword(parser, "DELETE") ||
+		keyword(parser, "DETACH") || keyword(parser, "NODETACH");
+}
+
+static void
+check_request_input_page_continuation(GqlParser *parser)
+{
+	if (keyword(parser, "WHERE"))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "a GQL WHERE clause cannot follow input paging");
+
+	/* Continue this ambient statement; an EXISTS or SELECT subquery cannot become a write. */
+	if (keyword(parser, "OPTIONAL"))
+	{
+		GqlParser	next = *parser;
+
+		next_token(&next);
+		if (keyword(&next, "CALL"))
+			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "GQL OPTIONAL CALL is not supported");
+		if (keyword(&next, "MATCH") || next.token == '{' || next.token == '(')
+			return;
+	}
+	else if (keyword(parser, "RETURN") || keyword(parser, "MATCH") ||
+			 keyword(parser, "FINISH") || keyword(parser, "FILTER") ||
+			 keyword(parser, "LET") || keyword(parser, "FOR") || keyword(parser, "CALL") ||
+			 (parser->exists_depth == 0 && starts_primitive_data_modifying_statement(parser)))
+		return;
+
+	parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected GQL RETURN after input paging");
+}
+
+static bool
+literal_order_only(const GqlPageClause *page)
+{
+	ListCell   *cell;
+
+	if (page->offset != NULL || page->limit != NULL || page->order_by == NIL)
+		return false;
+	foreach(cell, page->order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+		const GqlScalarExpr *scalar = key->expr->compound;
+		const GqlValue *value;
+
+		if (key->expr->kind != GQL_EXPR_COMPOUND || scalar->kind != GQL_SCALAR_LITERAL)
+			return false;
+		value = &scalar->value;
+		if (value->parameter != NULL || value->bound_parameter || value->session_user ||
+			(value->literal == NULL && value->string_scalar == NULL &&
+			 !value->approximate && !value->boolean_null))
+			return false;
+	}
+	return true;
+}
+
+static const GqlOrderKey *
+plain_property_order(const GqlPageClause *page)
+{
+	const GqlOrderKey *key;
+
+	if (page->offset != NULL || page->limit != NULL || list_length(page->order_by) != 1)
+		return NULL;
+	key = linitial(page->order_by);
+	if (key->expr->kind != GQL_EXPR_PROPERTY || key->expr->nested_value_expression ||
+		OidIsValid(key->expr->type))
+		return NULL;
+	return key;
+}
+
+static bool
+same_property_order(const GqlOrderKey *left, const GqlOrderKey *right)
+{
+	return left != NULL && right != NULL &&
+		left->descending == right->descending && left->nulls_first == right->nulls_first &&
+		strcmp(left->expr->variable, right->expr->variable) == 0 &&
+		strcmp(left->expr->property, right->expr->property) == 0;
+}
+
+static void
+parse_page_sequence(GqlParser *parser, GqlPageClause *page, const GqlQuery *query, bool batch)
+{
+	GqlPageClause *first = page;
+	GqlQuotedMatchScope scope = {.query = query, .outer = parser->quoted_match_scope};
+	bool		request = parser->request_syntax || parser->flags != NULL;
+	bool		fixed_match = request && query != NULL && !query->is_select &&
+		!query->quantified && !gql_has_path_selection(query);
+	bool		previous_literal_order = false;
+	const GqlOrderKey *previous_property_order = NULL;
+	const char *overflow = NULL;
+	int			nstages = 1;
+
+	if (query != NULL && request)
+		parser->quoted_match_scope = &scope;
+	parse_page_clause(parser, page, true, query);
+	while (starts_page_clause(parser))
+	{
+		GqlPageClause next = {0};
+		const char *start = parser->start;
+		bool		literal_order;
+		const GqlOrderKey *property_order;
+
+		if (!request && nstages == GQL_QUERY_MAX_INPUT_STAGES)
+			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL input paging stages");
+		parse_page_clause(parser, &next, true, query);
+		literal_order = request && literal_order_only(&next);
+		property_order = fixed_match ? plain_property_order(&next) : NULL;
+		/* Keep the first two stages for checks that distinguish a sequence.
+		 * Literal keys leave all rows as peers. Identical direct property keys
+		 * read the same working-row fields, with no second dereference or scan. */
+		if ((literal_order && previous_literal_order) ||
+			same_property_order(previous_property_order, property_order))
+		{
+			list_free_deep(next.order_by);
+			continue;
+		}
+		if (nstages == GQL_QUERY_MAX_INPUT_STAGES)
+		{
+			if (!batch || (query != NULL && !fixed_match))
+			{
+				GqlParser location = *parser;
+
+				location.start = start;
+				parse_error(&location, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL input paging stages");
+			}
+			overflow = start;
+		}
+		nstages++;
+		page->next = palloc(sizeof(GqlPageClause));
+		page = page->next;
+		*page = next;
+		previous_literal_order = literal_order;
+		previous_property_order = property_order;
+	}
+	if (parser->request_syntax && fixed_match && first->next != NULL)
+		check_request_input_page_continuation(parser);
+	if (overflow != NULL && query != NULL &&
+		!keyword(parser, "RETURN") && !keyword(parser, "MATCH") && !keyword(parser, "OPTIONAL"))
+	{
+		GqlParser location = *parser;
+
+		location.start = overflow;
+		parse_error(&location, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL input paging stages");
+	}
+	parser->quoted_match_scope = scope.outer;
+	inspect_input_aggregates(parser, first, query);
+}
+
+static int
+parse_match_sequence(GqlParser *parser, GqlQuery *query, bool pages, bool batch_result)
+{
+	int			written_edges = 0;
+
+	for (;;)
+	{
+		bool		optional = keyword(parser, "OPTIONAL");
+		GqlMatchClause *clause;
+
+		if (optional)
+			parse_optional_match_prefix(parser);
+		parse_match(parser, query, &written_edges);
+		if (pages)
+		{
+			parse_page_sequence(parser, &query->input_page, query, batch_result);
+			if (query->input_page.next != NULL &&
+				((!keyword(parser, "RETURN") && !keyword(parser, "MATCH") && !keyword(parser, "OPTIONAL")) ||
+				 query->quantified || gql_has_path_selection(query)))
+				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+							"successive GQL paging stages after MATCH require fixed, non-selective reads");
+		}
+		if (!keyword(parser, "MATCH") && !keyword(parser, "OPTIONAL"))
+		{
+			if (query->nmatch_clauses != 0)
+				save_chained_match(parser, query, optional);
+			else
+				query->optional_match = optional;
+			return written_edges;
+		}
+		save_chained_match(parser, query, optional);
+		clause = &query->match_clauses[query->nmatch_clauses - 1];
+		clause->page_after = query->input_page;
+		query->has_match_pages |= gql_has_page(&clause->page_after);
+		query->input_page = (GqlPageClause) {0};
+	}
+}
+
 static int
 expression_position(const GqlParser *parser)
 {
-	return pg_mbstrlen_with_len(parser->source, parser->start - parser->source) + 1;
+	return source_position(parser, parser->start);
 }
 
 typedef enum GqlScalarContext
 {
 	GQL_SCALAR_RESULT,
+	GQL_SCALAR_RETURN_ORDER,
+	GQL_SCALAR_INPUT_ORDER,
+	GQL_SCALAR_PROJECTION,
+	GQL_SCALAR_RETURN,
+	GQL_SCALAR_HAVING,
 	GQL_SCALAR_WRITE,
 	GQL_SCALAR_GROUP_OPERAND,
-	GQL_SCALAR_WHERE_OPERAND
+	GQL_SCALAR_WHERE_OPERAND,
+	GQL_SCALAR_INLINE_OPERAND
 } GqlScalarContext;
+
+static bool
+scalar_predicate_context(GqlScalarContext context)
+{
+	return context == GQL_SCALAR_WHERE_OPERAND || context == GQL_SCALAR_INLINE_OPERAND;
+}
+
+static bool
+exists_scalar_arithmetic_source(const GqlParser *parser, GqlScalarContext context)
+{
+	return parser->request_syntax &&
+		(scalar_predicate_context(context) ||
+		 ((context == GQL_SCALAR_RETURN || context == GQL_SCALAR_RETURN_ORDER ||
+		   context == GQL_SCALAR_RESULT) &&
+		  parser->exists_depth > 0 && parser->wide_result_arms));
+}
+
+static void
+record_exists_scalar_literal(const GqlParser *parser, GqlScalarContext context,
+							 GqlValue *literal, const char *start, const char *end)
+{
+	if (parser->request_syntax && parser->exists_depth > 0 &&
+		(((context == GQL_SCALAR_RETURN || context == GQL_SCALAR_RETURN_ORDER ||
+		   context == GQL_SCALAR_RESULT) && parser->wide_result_arms) ||
+		 (scalar_predicate_context(context) && wide_filter_syntax(parser))))
+	{
+		literal->literal_start = start;
+		literal->literal_bytes = end - start;
+		literal->scalar_literal_slot = true;
+	}
+}
+
+static bool
+wide_scalar_arm_syntax(const GqlParser *parser, GqlScalarContext context)
+{
+	return scalar_predicate_context(context) ? wide_filter_syntax(parser) :
+		parser->wide_result_arms &&
+		(context == GQL_SCALAR_RETURN || context == GQL_SCALAR_INPUT_ORDER ||
+		 context == GQL_SCALAR_RETURN_ORDER || context == GQL_SCALAR_RESULT ||
+		 (context == GQL_SCALAR_PROJECTION && parser->inside_aggregate));
+}
+
+static bool
+scalar_projection_context(GqlScalarContext context)
+{
+	return context == GQL_SCALAR_PROJECTION || context == GQL_SCALAR_RETURN;
+}
+
+static bool
+scalar_result_context(GqlScalarContext context)
+{
+	return context == GQL_SCALAR_RESULT || context == GQL_SCALAR_RETURN_ORDER ||
+		context == GQL_SCALAR_INPUT_ORDER || scalar_projection_context(context);
+}
+
+static bool
+scalar_result_allows_exists(GqlScalarContext context)
+{
+	return context == GQL_SCALAR_INPUT_ORDER || scalar_projection_context(context);
+}
+
+static bool
+terminal_sort_aggregate_syntax(const GqlParser *parser, GqlScalarContext context)
+{
+	return context == GQL_SCALAR_RETURN_ORDER;
+}
+
+static bool
+input_sort_aggregate_syntax(const GqlParser *parser, GqlScalarContext context)
+{
+	return context == GQL_SCALAR_INPUT_ORDER;
+}
+
+static void
+ordinary_count_star_error(const GqlParser *parser, int position)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+			 errmsg("GQL COUNT(*) requires an aggregating value expression"),
+			 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+			 internalerrquery(parser->source),
+			 internalerrposition(position)));
+}
+
+static void
+check_ordinary_count_star(GqlParser *parser, GqlScalarContext context)
+{
+	GqlParser	next;
+
+	if (!parser->request_syntax ||
+		(context != GQL_SCALAR_WHERE_OPERAND && context != GQL_SCALAR_INLINE_OPERAND) ||
+		!keyword(parser, "COUNT"))
+		return;
+	next = *parser;
+	next_token(&next);
+	if (next.token != '(')
+		return;
+	next_token(&next);
+	if (next.token == '*')
+		ordinary_count_star_error(parser, expression_position(parser));
+}
+
+static void
+count_scalar_expr(GqlParser *parser, GqlScalarContext context)
+{
+	bool		result = scalar_result_context(context) || context == GQL_SCALAR_HAVING;
+
+	if ((result ? ++parser->nresult_terms : ++parser->nwrite_terms) >
+		(result ? GQL_QUERY_MAX_RESULT_TERMS : GQL_QUERY_MAX_WRITE_TERMS))
+		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL scalar expression terms");
+	if (scalar_predicate_context(context) || context == GQL_SCALAR_RETURN ||
+		wide_scalar_arm_syntax(parser, context))
+		parser->nscalar_terms++;
+}
 
 static GqlScalarExpr *
 make_scalar_expr(GqlParser *parser, GqlScalarKind kind, GqlScalarContext context)
 {
 	GqlScalarExpr *expr;
-	bool		result = context == GQL_SCALAR_RESULT;
 
-	if ((result ? ++parser->nresult_terms : ++parser->nwrite_terms) >
-		(result ? GQL_QUERY_MAX_RESULT_TERMS : GQL_QUERY_MAX_WRITE_TERMS))
-		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL scalar expression terms");
+	count_scalar_expr(parser, context);
 	expr = palloc0(sizeof(GqlScalarExpr));
 	expr->kind = kind;
+	expr->request_semantics = parser->request_syntax;
 	return expr;
 }
 
 static GqlScalarExpr *parse_scalar_expr(GqlParser *parser, int depth, int min_precedence, GqlScalarContext context);
-static GqlExpr *aggregate_expression(GqlParser *parser, GqlAggregate aggregate, bool result, bool nested, int depth);
+static GqlExpr *aggregate_expression(GqlParser *parser, GqlAggregate aggregate,
+									 GqlScalarContext context, bool nested, int depth);
+
+const char *
+gql_normal_form_name(GqlNormalForm form)
+{
+	static const char *const names[] = {
+		[GQL_NORMAL_NFC] = "NFC", [GQL_NORMAL_NFD] = "NFD",
+		[GQL_NORMAL_NFKC] = "NFKC", [GQL_NORMAL_NFKD] = "NFKD"
+	};
+
+	Assert(form >= GQL_NORMAL_NFC && form < GQL_NORMAL_UNSPECIFIED);
+	return names[form];
+}
+
+static GqlNormalForm
+normal_form(GqlParser *parser)
+{
+	GqlNormalForm form;
+
+	for (form = GQL_NORMAL_NFC; form < GQL_NORMAL_UNSPECIFIED; form++)
+		if (keyword(parser, gql_normal_form_name(form)))
+			break;
+	return form;
+}
+
+static GqlScalarExpr *
+parse_normalized_suffix(GqlParser *parser, GqlScalarExpr *input, GqlScalarContext context)
+{
+	GqlParser	next = *parser;
+	GqlNormalForm form;
+	GqlScalarExpr *expr = NULL;
+	bool		negated;
+
+	if (!keyword(&next, "IS"))
+		return NULL;
+	next_token(&next);
+	negated = keyword(&next, "NOT");
+	if (negated)
+	{
+		pfree(next.text);
+		next_token(&next);
+	}
+	form = normal_form(&next);
+	if (form != GQL_NORMAL_UNSPECIFIED)
+	{
+		pfree(next.text);
+		next_token(&next);
+	}
+	if (keyword(&next, "NORMALIZED"))
+	{
+		*parser = next;
+		next_token(parser);
+		expr = make_scalar_expr(parser, GQL_SCALAR_NORMALIZED, context);
+		expr->left = input;
+		expr->normal_form = form == GQL_NORMAL_UNSPECIFIED ? GQL_NORMAL_NFC : form;
+		if (negated)
+		{
+			GqlScalarExpr *not = make_scalar_expr(parser, GQL_SCALAR_NOT, context);
+
+			not->left = expr;
+			expr = not;
+		}
+	}
+	if (next.text != NULL)
+		pfree(next.text);
+	return expr;
+}
 
 static GqlAggregate
 aggregate_kind(GqlParser *parser)
@@ -1672,150 +4195,573 @@ aggregate_kind(GqlParser *parser)
 	return aggregate;
 }
 
-static bool
-starts_searched_case(GqlParser *parser)
-{
-	GqlParser	next = *parser;
-
-	if (!keyword(parser, "CASE"))
-		return false;
-	next_token(&next);
-	return keyword(&next, "WHEN");
-}
+static GqlScalarExpr *parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context,
+									  bool property_required);
 
 static GqlScalarExpr *
-parse_searched_case(GqlParser *parser, int depth, GqlScalarContext context)
+parse_case_primary(GqlParser *parser, int depth, GqlScalarContext context)
 {
-	GqlScalarExpr *first = NULL;
-	GqlScalarExpr **link = &first;
+	const char *start = parser->start;
+	int			first_token = parser->token;
+	GqlScalarExpr *operand;
 
-	next_token(parser);
-	do
-	{
-		GqlScalarExpr *branch = make_scalar_expr(parser, GQL_SCALAR_CASE, context);
-
-		next_token(parser);
-		branch->left = parse_scalar_expr(parser, depth + 1, 1, context);
-		expect_keyword(parser, "THEN");
-		branch->right = parse_scalar_expr(parser, depth + 1, 1, context);
-		*link = branch;
-		link = &branch->otherwise;
-	} while (keyword(parser, "WHEN"));
-	if (keyword(parser, "ELSE"))
-	{
-		next_token(parser);
-		*link = parse_scalar_expr(parser, depth + 1, 1, context);
-	}
-	expect_keyword(parser, "END");
-	return first;
+	if ((first_token == '(' && (context == GQL_SCALAR_WRITE ||
+								(!parser->request_syntax && parser->flags == NULL))) ||
+		first_token == '+' || first_token == '-' || keyword(parser, "NOT"))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a non-parenthesized GQL CASE operand");
+	/* A property reference is a primary even if its source is parenthesized. */
+	operand = parse_scalar_atom(parser, depth, context, first_token == '(');
+	if (parser->flags != NULL && !is_value_expression_primary(operand, first_token))
+		flag_feature(parser, "PGGQL_SIMPLE_CASE_EXPRESSION", start);
+	return operand;
 }
 
-static bool
-starts_scalar_not(GqlParser *parser, bool result)
+static void
+reject_simple_case_is_suffix(GqlParser *parser)
 {
-	GqlParser	next = *parser;
-
-	if (!keyword(parser, "NOT") || identifier_followed_by(parser, '.'))
-		return false;
-	if (!result)
-		return true;
-	next_token(&next);
-	/* In result expressions, NOT can also be the name of a binding or alias. */
-	if (next.token == TOKEN_IDENTIFIER)
-		return identifier_followed_by(&next, '.') ||
-			(!keyword(&next, "AS") && !keyword(&next, "GROUP") && !keyword(&next, "ORDER") &&
-			!keyword(&next, "LIMIT") && !keyword(&next, "OFFSET") && !keyword(&next, "SKIP") &&
-			!keyword(&next, "ASC") && !keyword(&next, "ASCENDING") &&
-			!keyword(&next, "DESC") && !keyword(&next, "DESCENDING") && !keyword(&next, "NULLS") &&
-			!keyword(&next, "IS") && !keyword(&next, "AND") && !keyword(&next, "OR") &&
-			!keyword(&next, "THEN") && !keyword(&next, "WHEN") &&
-			!keyword(&next, "ELSE") && !keyword(&next, "END") &&
-			!keyword(&next, "RETURN") && !keyword(&next, "INSERT") &&
-			!keyword(&next, "SET") && !keyword(&next, "REMOVE") &&
-			!keyword(&next, "DELETE") && !keyword(&next, "DETACH"));
-	return next.token == '(' || next.token == TOKEN_PARAMETER || next.token == TOKEN_STRING ||
-		next.token == TOKEN_NUMBER || next.token == '+' || next.token == '-';
-}
-
-static GqlScalarExpr *
-parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context)
-{
-	GqlScalarExpr *expr;
-	bool		group_syntax = context != GQL_SCALAR_WRITE;
-
-	if (depth > GQL_QUERY_MAX_SCALAR_NESTING)
-		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
-					"GQL scalar expression nesting exceeds 32 levels");
-	if (starts_searched_case(parser))
-		return parse_searched_case(parser, depth, context);
-	if (parser->token == '(')
-	{
-		next_token(parser);
-		expr = parse_scalar_expr(parser, depth + 1, 1, context);
-		expect_token(parser, ')');
-		return expr;
-	}
-	if (context == GQL_SCALAR_WHERE_OPERAND && parser->token == '-')
+	if (parser->request_syntax || parser->flags != NULL)
 	{
 		GqlParser	next = *parser;
 
 		next_token(&next);
-		if (next.token == TOKEN_NUMBER)
+		if (keyword(&next, "NOT"))
 		{
+			pfree(next.text);
+			next_token(&next);
+		}
+		if (next.token != TOKEN_TYPED && !keyword(&next, "TYPED") &&
+			!keyword(&next, "DIRECTED") && !keyword(&next, "LABELED") &&
+			!keyword(&next, "SOURCE") && !keyword(&next, "DESTINATION"))
+			parse_error(&next, ERRCODE_SYNTAX_ERROR, "invalid GQL simple CASE predicate after IS");
+		if (next.text != NULL)
+			pfree(next.text);
+	}
+	parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "unsupported GQL simple CASE predicate");
+}
+
+static GqlScalarExpr *
+balance_simple_when(GqlParser *parser, GqlScalarContext context, const List *tests,
+					int first, int end, int *budget, int terms)
+{
+	int			mid = first + (end - first) / 2;
+	GqlScalarExpr *either;
+
+	Assert(first < end);
+	if (end - first == 1)
+		return list_nth(tests, first);
+	*budget = terms;
+	either = make_scalar_expr(parser, GQL_SCALAR_OR, context);
+	either->left = balance_simple_when(parser, context, tests, first, mid, budget, terms);
+	either->right = balance_simple_when(parser, context, tests, mid, end, budget, terms);
+	return either;
+}
+
+static GqlScalarExpr *
+parse_simple_when(GqlParser *parser, int depth, GqlScalarContext context)
+{
+	GqlScalarExpr *condition = NULL;
+	GqlScalarExpr *operand = NULL;
+	List	   *tests = NIL;
+	bool		wide = wide_scalar_arm_syntax(parser, context);
+	int		   *budget = scalar_result_context(context) ? &parser->nresult_terms : &parser->nwrite_terms;
+	int			terms = *budget;
+	int			max_terms = terms;
+
+	for (;;)
+	{
+		GqlScalarExpr *test;
+
+		if (wide)
+			*budget = terms;
+		if (wide && operand != NULL)
+			count_scalar_expr(parser, context);
+		else
+			operand = make_scalar_expr(parser, GQL_SCALAR_CASE_OPERAND, context);
+		test = parse_normalized_suffix(parser, operand, context);
+
+		if (test == NULL && keyword(parser, "IS"))
+		{
+			test = make_scalar_expr(parser, GQL_SCALAR_IS_TEST, context);
+			test->left = operand;
+			test->comparison = is_test_suffix(parser, false, true);
+			if (test->comparison == GQL_COMPARE_BOOLEAN)
+				reject_simple_case_is_suffix(parser);
+		}
+		else if (test == NULL)
+		{
+			test = make_scalar_expr(parser, GQL_SCALAR_COMPARE, context);
+			test->left = operand;
+			if (comparison_token(parser->token))
+			{
+				const char *start;
+
+				test->comparison = comparison(parser);
+				start = parser->start;
+				test->right = parse_scalar_expr(parser, depth, 4, context);
+				flag_comparison_operand(parser, test->right, start);
+			}
+			else
+			{
+				test->comparison = GQL_COMPARE_EQ;
+				test->right = parse_case_primary(parser, depth, context);
+			}
+		}
+		if (wide)
+		{
+			max_terms = Max(max_terms, *budget);
+			if (parser->token != ',' && tests == NIL)
+				return test;
+			tests = lappend(tests, test);
+		}
+		else if (condition != NULL)
+		{
+			GqlScalarExpr *either = make_scalar_expr(parser, GQL_SCALAR_OR, context);
+
+			either->left = condition;
+			either->right = test;
+			condition = either;
+		}
+		else
+			condition = test;
+		if (parser->token != ',')
+			break;
+		next_token(parser);
+	}
+	if (wide)
+	{
+		/* Preserve short-circuit order without making width consume stack depth. */
+		condition = balance_simple_when(parser, context, tests, 0, list_length(tests), budget, max_terms);
+		list_free(tests);
+	}
+	return condition;
+}
+
+static GqlScalarExpr *
+parse_case_result(GqlParser *parser, int depth, GqlScalarContext context,
+				  bool *has_result_expression)
+{
+	bool		null_literal = keyword(parser, "NULL");
+	GqlScalarExpr *result = parse_scalar_expr(parser, depth, 1, context);
+
+	if (!null_literal || result->kind != GQL_SCALAR_LITERAL)
+		*has_result_expression = true;
+	return result;
+}
+
+static GqlScalarExpr *
+parse_case(GqlParser *parser, int depth, GqlScalarContext context)
+{
+	GqlScalarExpr *first = NULL;
+	GqlScalarExpr **link = &first;
+	GqlScalarExpr *previous = NULL;
+	bool		wide = wide_scalar_arm_syntax(parser, context);
+	int		   *budget = scalar_result_context(context) ? &parser->nresult_terms : &parser->nwrite_terms;
+	bool		simple;
+	bool		has_result_expression = false;
+	int			arm_terms;
+	int			max_terms;
+
+	next_token(parser);
+	simple = !keyword(parser, "WHEN");
+	if (simple)
+	{
+		first = make_scalar_expr(parser, GQL_SCALAR_SIMPLE_CASE, context);
+		first->left = parse_case_primary(parser, depth + 1, context);
+		link = &first->right;
+	}
+	max_terms = arm_terms = *budget;
+	do
+	{
+		GqlScalarExpr *branch;
+
+		/* Continuation nodes and completed arms do not consume the next arm's budget. */
+		if (wide)
+			*budget = arm_terms;
+		branch = make_scalar_expr(parser, GQL_SCALAR_CASE, context);
+		expect_keyword(parser, "WHEN");
+		branch->left = simple ? parse_simple_when(parser, depth + 1, context) :
+			parse_scalar_expr(parser, depth + 1, 1, context);
+		expect_keyword(parser, "THEN");
+		branch->right = parse_case_result(parser, depth + 1, context, &has_result_expression);
+		max_terms = Max(max_terms, *budget);
+		if (previous != NULL)
+			previous->continues_conditional = true;
+		*link = branch;
+		link = &branch->otherwise;
+		previous = branch;
+	} while (keyword(parser, "WHEN"));
+	if (keyword(parser, "ELSE"))
+	{
+		if (wide)
+			*budget = arm_terms + 1;
+		next_token(parser);
+		*link = parse_case_result(parser, depth + 1, context, &has_result_expression);
+		max_terms = Max(max_terms, *budget);
+	}
+	if (wide)
+		*budget = max_terms;
+	if (!has_result_expression)
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "GQL CASE requires a result expression other than a bare NULL");
+	expect_keyword(parser, "END");
+	return first;
+}
+
+static GqlScalarExpr *
+parse_case_abbreviation(GqlParser *parser, int depth, GqlScalarContext context)
+{
+	GqlScalarKind kind = keyword(parser, "COALESCE") ? GQL_SCALAR_COALESCE : GQL_SCALAR_NULLIF;
+	GqlScalarExpr *expr = make_scalar_expr(parser, kind, context);
+	GqlScalarExpr *tail = expr;
+	bool		wide = kind == GQL_SCALAR_COALESCE && wide_scalar_arm_syntax(parser, context);
+	int		   *budget = scalar_result_context(context) ? &parser->nresult_terms : &parser->nwrite_terms;
+	int			arm_terms = *budget;
+	int			max_terms;
+
+	next_token(parser);
+	expect_token(parser, '(');
+	tail->left = parse_scalar_expr(parser, depth + 1, 1, context);
+	max_terms = *budget;
+	expect_token(parser, ',');
+	for (;;)
+	{
+		GqlScalarExpr *arg;
+
+		if (wide)
+			*budget = arm_terms;
+		arg = parse_scalar_expr(parser, depth + 1, 1, context);
+		max_terms = Max(max_terms, *budget);
+		if (kind == GQL_SCALAR_NULLIF || parser->token != ',')
+		{
+			tail->right = arg;
+			break;
+		}
+		tail->continues_conditional = true;
+		if (wide)
+			*budget = arm_terms - 1;
+		tail->right = make_scalar_expr(parser, kind, context);
+		tail = tail->right;
+		tail->left = arg;
+		next_token(parser);
+	}
+	if (wide)
+		*budget = max_terms;
+	expect_token(parser, ')');
+	return expr;
+}
+
+static GqlScalarExpr *
+parse_character_function(GqlParser *parser, int depth, GqlScalarContext context)
+{
+	GqlScalarKind kind;
+	GqlScalarExpr *expr;
+
+	if (keyword(parser, "NORMALIZE"))
+		kind = GQL_SCALAR_NORMALIZE;
+	else if (keyword(parser, "CHAR_LENGTH") || keyword(parser, "CHARACTER_LENGTH"))
+		kind = GQL_SCALAR_CHAR_LENGTH;
+	else if (keyword(parser, "TRIM"))
+		kind = GQL_SCALAR_TRIM;
+	else if (keyword(parser, "UPPER"))
+		kind = GQL_SCALAR_UPPER;
+	else if (keyword(parser, "LOWER"))
+		kind = GQL_SCALAR_LOWER;
+	else if (keyword(parser, "LEFT"))
+		kind = GQL_SCALAR_LEFT;
+	else if (keyword(parser, "RIGHT"))
+		kind = GQL_SCALAR_RIGHT;
+	else
+		return NULL;
+	if (!regular_function_token(parser))
+		return NULL;
+
+	expr = make_scalar_expr(parser, kind, context);
+	next_token(parser);
+	expect_token(parser, '(');
+	expr->left = parse_scalar_expr(parser, depth + 1, 1, context);
+	if (kind == GQL_SCALAR_NORMALIZE && parser->token == ',')
+	{
+		next_token(parser);
+		expr->normal_form = normal_form(parser);
+		if (expr->normal_form == GQL_NORMAL_UNSPECIFIED)
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a GQL Unicode normal form");
+		next_token(parser);
+	}
+	else if (kind == GQL_SCALAR_LEFT || kind == GQL_SCALAR_RIGHT)
+	{
+		expect_token(parser, ',');
+		expr->right = parse_scalar_expr(parser, depth + 1, 1, context);
+	}
+	expect_token(parser, ')');
+	return expr;
+}
+
+static GqlScalarExpr *
+parse_scalar_property(GqlParser *parser, GqlScalarExpr *source, GqlScalarContext context)
+{
+	GqlScalarExpr *expr;
+
+	if (parser->token != '.')
+		return source;
+	if (context == GQL_SCALAR_WRITE)
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL property access on a value expression is not supported in writes");
+	if (source->kind == GQL_SCALAR_REFERENCE && source->reference->kind == GQL_EXPR_VARIABLE)
+	{
+		next_token(parser);
+		source->reference->kind = GQL_EXPR_PROPERTY;
+		record_name_span(parser, &source->reference->property_span);
+		source->reference->property = identifier(parser);
+		return source;
+	}
+	expr = make_scalar_expr(parser, GQL_SCALAR_PROPERTY, context);
+	expr->position = expression_position(parser);
+	expr->left = source;
+	next_token(parser);
+	expr->property_name = identifier(parser);
+	return expr;
+}
+
+static GqlScalarExpr *
+parse_parenthesized_quoted_property(GqlParser *parser, GqlScalarContext context)
+{
+	GqlParser	name = *parser;
+	GqlParser	tail;
+	int			wrappers = 1;
+	const char *suffix;
+	GqlScalarExpr *expr;
+
+	/* Only a bare quoted sequence surrounded by parentheses can be a name here. */
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+		name.cursor = skip_separators(&name);
+		if (*name.cursor != '(')
+			break;
+		name.cursor++;
+		wrappers++;
+	}
+	if (*name.cursor != '"')
+		return NULL;
+	next_token(&name);
+	tail = name;
+	for (int i = 0; i < wrappers; i++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		tail.cursor = skip_separators(&tail);
+		if (*tail.cursor != ')')
+			goto not_property;
+		tail.cursor++;
+	}
+	suffix = skip_separators(&tail);
+	if (*suffix != '.' || number_digit_width(suffix + 1, 10, GetDatabaseEncoding() == PG_UTF8) > 0)
+		goto not_property;
+
+	*parser = name;
+	expr = make_scalar_expr(parser, GQL_SCALAR_REFERENCE, context);
+	expr->reference = expression(parser);
+	for (int i = 0; i < wrappers; i++)
+		expect_token(parser, ')');
+	expr->nested_value_expression = true;
+	return parse_scalar_property(parser, expr, context);
+
+not_property:
+	pfree(name.text);
+	return NULL;
+}
+
+static bool
+unexpected_scalar_punctuation(int token)
+{
+	switch (token)
+	{
+		case '*':
+		case '/':
+		case '.':
+		case ':':
+		case '&':
+		case '|':
+		case '!':
+		case '%':
+		case '?':
+		case '~':
+		case TOKEN_TILDE_LEFT_BRACKET:
+		case TOKEN_TILDE_MATCH_EDGE:
+		case TOKEN_RIGHT_ARROW:
+		case TOKEN_BOTH_ARROWS:
+		case TOKEN_MINUS_BRACKET:
+		case TOKEN_LEFT_ARROW_BRACKET:
+		case TOKEN_BRACKET_MINUS:
+		case TOKEN_BRACKET_RIGHT_ARROW:
+		case TOKEN_IMPLIES:
+		case TOKEN_TYPED:
+		case TOKEN_CONCAT:
+			return true;
+		default:
+			return comparison_token(token);
+	}
+}
+
+static GqlScalarExpr *
+parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool property_required)
+{
+	GqlScalarExpr *expr;
+	bool		wide = wide_filter_syntax(parser);
+	bool		group_syntax = context != GQL_SCALAR_WRITE;
+	bool		unknown = group_syntax && keyword(parser, "UNKNOWN");
+
+	if (!wide && depth > GQL_QUERY_MAX_SCALAR_NESTING)
+		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+					"GQL scalar expression nesting exceeds 32 levels");
+	check_stack_depth();
+	if (parser->token == TOKEN_END || parser->token == ';' ||
+		parser->token == ',' || parser->token == ')' ||
+		parser->token == ']' || parser->token == '}' ||
+		(parser->request_syntax && unexpected_scalar_punctuation(parser->token)))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
+					"expected a GQL scalar expression");
+	if (keyword(parser, "EXISTS"))
+	{
+		bool		terminal_order = context == GQL_SCALAR_RETURN_ORDER &&
+			(parser->request_syntax || parser->flags != NULL);
+
+		if (context != GQL_SCALAR_WHERE_OPERAND && context != GQL_SCALAR_INLINE_OPERAND &&
+			!scalar_result_allows_exists(context) && !terminal_order)
+			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+						"GQL EXISTS is supported only in read predicates, projections and input sorts");
+		expr = make_scalar_expr(parser, GQL_SCALAR_REFERENCE, context);
+		expr->reference = parse_exists_match(parser, terminal_order);
+		return expr;
+	}
+	if (keyword(parser, "CASE"))
+		return parse_scalar_property(parser, parse_case(parser, depth, context), context);
+	if (keyword(parser, "COALESCE") || keyword(parser, "NULLIF"))
+		return parse_scalar_property(parser, parse_case_abbreviation(parser, depth, context), context);
+	if (parser->token == '(')
+	{
+		GqlParser	start = *parser;
+		int			wrappers = 1;
+		const char *end;
+
+		if (group_syntax && wide)
+		{
+			expr = parse_parenthesized_quoted_property(parser, context);
+			if (expr != NULL)
+				return expr;
+		}
+		if (wide && *skip_separators(parser) == '(')
+		{
+			GqlParser	next = *parser;
+
+			wrappers = scan_group_wrappers(&next, true);
+		}
+		for (int i = 0; i < wrappers; i++)
+			next_token(parser);
+		expr = parse_scalar_expr(parser, depth + 1, 1, context);
+		for (int i = 1; i < wrappers; i++)
+			expect_token(parser, ')');
+		end = parser->cursor;
+		expect_token(parser, ')');
+		if (property_required && parser->token != '.')
+			parse_error(&start, ERRCODE_SYNTAX_ERROR, "expected a non-parenthesized GQL CASE operand");
+		expr->nested_value_expression = true;
+		if (parser->token != '.' && exists_scalar_arithmetic_source(parser, context))
+			expr->arithmetic_group = (GqlNameSpan) {.start = start.start, .bytes = end - start.start};
+		return parse_scalar_property(parser, expr, context);
+	}
+	if ((context == GQL_SCALAR_WHERE_OPERAND || context == GQL_SCALAR_INLINE_OPERAND) &&
+		parser->token == '-')
+	{
+		GqlParser	next = *parser;
+
+		next_token(&next);
+		if (numeric_token(&next))
+		{
+			const char *start = parser->start;
+
 			expr = make_scalar_expr(parser, GQL_SCALAR_LITERAL, context);
 			expr->value = value(parser);
+			record_exists_scalar_literal(parser, context, &expr->value, start, next.cursor);
 			return expr;
 		}
 	}
-	if (parser->token == '+' || parser->token == '-' || starts_scalar_not(parser, group_syntax))
+	if (keyword(parser, "NOT"))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "GQL NOT used as an operand must be parenthesized");
+	if (parser->token == '+' || parser->token == '-')
 	{
 		expr = make_scalar_expr(parser, parser->token == '+' ? GQL_SCALAR_ADD :
-								parser->token == '-' ? GQL_SCALAR_SUBTRACT : GQL_SCALAR_NOT, context);
+								GQL_SCALAR_SUBTRACT, context);
+		if (exists_scalar_arithmetic_source(parser, context))
+			expr->arithmetic_start = parser->start;
 		next_token(parser);
-		expr->left = expr->kind == GQL_SCALAR_NOT ?
-			parse_scalar_expr(parser, depth + 1, 3, context) :
-			parse_scalar_atom(parser, depth + 1, context);
+		if (parser->token == '+' || parser->token == '-')
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, "only one unary sign is allowed per GQL numeric factor");
+		expr->left = parse_scalar_atom(parser, depth + 1, context, false);
 		return expr;
 	}
-	if (keyword(parser, "CAST") && identifier_followed_by(parser, '('))
+	if (keyword(parser, "CAST") && regular_function_token(parser))
 	{
+		flag_feature(parser, "GA05", parser->start);
 		expr = make_scalar_expr(parser, GQL_SCALAR_CAST, context);
 		next_token(parser);
 		expect_token(parser, '(');
 		expr->left = parse_scalar_expr(parser, depth + 1, 1, context);
 		expect_keyword(parser, "AS");
-		expr->type = gql_property_type(identifier(parser));
-		if (!OidIsValid(expr->type))
-			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-						"GQL property CAST supports BOOLEAN, INTEGER, BIGINT, DECIMAL and STRING");
+		expr->type = parse_property_type(parser, GQL_CAST_TYPES);
 		expect_token(parser, ')');
 		if (group_syntax && expr->left->kind == GQL_SCALAR_REFERENCE &&
 			expr->left->reference->kind == GQL_EXPR_PROPERTY && !OidIsValid(expr->left->reference->type))
 		{
 			expr->left->reference->type = expr->type;
+			if (parser->flags != NULL)
+				expr->left->reference->nested_value_expression = true;
 			return expr->left;
 		}
 		return expr;
 	}
-	if (context != GQL_SCALAR_RESULT && identifier_followed_by(parser, '('))
+	expr = parse_character_function(parser, depth, context);
+	if (expr != NULL)
+		return expr;
+	check_ordinary_count_star(parser, context);
+	if ((!scalar_result_context(context) || context == GQL_SCALAR_RETURN ||
+		 context == GQL_SCALAR_RESULT ||
+		 terminal_sort_aggregate_syntax(parser, context) ||
+		 input_sort_aggregate_syntax(parser, context)) &&
+		(context != GQL_SCALAR_INLINE_OPERAND || parser->request_syntax) &&
+		regular_function_token(parser))
 	{
 		GqlAggregate aggregate = aggregate_kind(parser);
 
 		if (aggregate <= GQL_AGG_MAX)
 		{
+			GqlScalarContext operand_context = GQL_SCALAR_GROUP_OPERAND;
+
 			if (context == GQL_SCALAR_GROUP_OPERAND)
-				parse_error(parser, ERRCODE_GROUPING_ERROR, "a GQL group aggregate operand cannot contain another aggregate");
+				parse_error(parser, parser->request_syntax ? ERRCODE_SYNTAX_ERROR : ERRCODE_GROUPING_ERROR,
+							"a GQL group aggregate operand cannot contain another aggregate");
+			if (context == GQL_SCALAR_WHERE_OPERAND || context == GQL_SCALAR_WRITE)
+				flag_feature(parser, "GE09", parser->start);
+			if (context == GQL_SCALAR_RETURN || context == GQL_SCALAR_RESULT)
+				operand_context = GQL_SCALAR_RETURN;
+			else if (context == GQL_SCALAR_RETURN_ORDER || context == GQL_SCALAR_INPUT_ORDER)
+				operand_context = context;
 			expr = make_scalar_expr(parser, GQL_SCALAR_REFERENCE, context);
-			expr->reference = aggregate_expression(parser, aggregate, false, false, depth + 1);
+			expr->reference = aggregate_expression(parser, aggregate, operand_context,
+												   (context == GQL_SCALAR_RETURN ||
+													context == GQL_SCALAR_RESULT ||
+													context == GQL_SCALAR_RETURN_ORDER) &&
+												   parser->inside_aggregate, depth + 1);
 			if (context == GQL_SCALAR_WRITE)
 				parser->write_uses_match = true;
-			return expr;
+			return parse_scalar_property(parser, expr, context);
 		}
 	}
-	if (identifier_followed_by(parser, '.') || identifier_followed_by(parser, '(') ||
-		(group_syntax && identifier_followed_by(parser, ':')) ||
+	/* In a scalar position a double-quoted token alone is a string. */
+	if (name_followed_by(parser, '.') || regular_function_token(parser) ||
+		(group_syntax && name_followed_by(parser, ':')) ||
+		parser->token == TOKEN_DELIMITED_IDENTIFIER ||
 		(parser->token == TOKEN_IDENTIFIER && !keyword(parser, "NULL") &&
-		 !keyword(parser, "TRUE") && !keyword(parser, "FALSE")))
+		 !keyword(parser, "TRUE") && !keyword(parser, "FALSE") &&
+		 !keyword(parser, "SESSION_USER") && !unknown))
 	{
 		expr = make_scalar_expr(parser, GQL_SCALAR_REFERENCE, context);
 		expr->reference = value_expression(parser);
@@ -1842,15 +4788,1427 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context)
 	else
 	{
 		expr = make_scalar_expr(parser, GQL_SCALAR_LITERAL, context);
-		expr->value = value(parser);
+		if (unknown)
+		{
+			expr->value.boolean_null = true;
+			next_token(parser);
+		}
+		else if ((parser->request_syntax || parser->flags != NULL) &&
+				 parser->token == TOKEN_PARAMETER)
+		{
+			expr->value = value(parser);
+			return parse_scalar_property(parser, expr, context);
+		}
+		else
+		{
+			const char *start = parser->start;
+			const char *end = parser->cursor;
+
+			expr->value = value(parser);
+			record_exists_scalar_literal(parser, context, &expr->value, start, end);
+		}
 	}
+	return expr;
+}
+
+static GqlScalarExpr *
+balance_scalar_logic(const List *terms, int first, int end)
+{
+	int			mid = first + (end - first) / 2;
+	GqlScalarExpr *link;
+
+	Assert(first < end);
+	if (end - first == 1)
+	{
+		GqlScalarExpr *item = list_nth(terms, first);
+
+		/* After the first operand, each list entry holds its preceding operator. */
+		return first == 0 ? item : item->right;
+	}
+	link = list_nth(terms, mid);
+	link->left = balance_scalar_logic(terms, first, mid);
+	link->right = balance_scalar_logic(terms, mid, end);
+	return link;
+}
+
+static int
+foldable_decimal_digits(int token, const char *text)
+{
+	int			digits = 0;
+
+	if (token != TOKEN_NUMBER)
+		return 0;
+	while (digits < 19 && digit(text[digits]))
+		digits++;
+	return text[digits] == '\0' ? digits : 0;
+}
+
+static bool
+foldable_decimal_start(const GqlParser *parser, const GqlScalarExpr *left,
+					   int first_token, const char *first_text, const char *first_end)
+{
+	if (left->kind == GQL_SCALAR_LITERAL)
+		return foldable_decimal_digits(first_token, first_text) != 0;
+	if ((first_token == '+' || first_token == '-') && left->left != NULL &&
+		left->left->kind == GQL_SCALAR_LITERAL && !left->left->nested_value_expression)
+	{
+		GqlParser	first = *parser;
+		bool		foldable;
+
+		first.cursor = first_end;
+		first.token = first_token;
+		next_token(&first);
+		foldable = foldable_decimal_digits(first.token, first.text) != 0;
+		if (first.text != NULL)
+			pfree(first.text);
+		return foldable;
+	}
+	return false;
+}
+
+static Numeric
+add_folded_term(Numeric wide_delta, int64 *delta, int64 term, Numeric right, bool negative)
+{
+	Numeric		left;
+	Numeric		sum;
+
+	/* Every prefix needs at most 26 integral digits and the quotient scale. */
+	StaticAssertDecl(GQL_QUERY_MAX_BYTES < 10000000, "exact fold assumes fewer than 10^7 terms");
+
+	if (right == NULL)
+	{
+		int64		next_delta;
+
+		if (wide_delta == NULL && !pg_add_s64_overflow(*delta, negative ? -term : term, &next_delta))
+		{
+			*delta = next_delta;
+			return NULL;
+		}
+		right = int64_to_numeric(term);
+	}
+	left = wide_delta == NULL ? int64_to_numeric(*delta) : wide_delta;
+	sum = negative ? numeric_sub_opt_error(left, right, NULL) : numeric_add_opt_error(left, right, NULL);
+	pfree(left);
+	pfree(right);
+	return sum;
+}
+
+static bool
+scan_small_integer_factor(GqlParser *parser, int64 *factor, bool *negative, int *terms)
+{
+	int			digits;
+
+	next_token(parser);
+	if (parser->token == '+' || parser->token == '-')
+	{
+		*negative ^= parser->token == '-';
+		(*terms)++;
+		next_token(parser);
+	}
+	digits = foldable_decimal_digits(parser->token, parser->text);
+	if (digits == 0 || digits > 9)
+	{
+		if (parser->text != NULL)
+			pfree(parser->text);
+		return false;
+	}
+	*factor = pg_strtoint32(parser->text);
+	pfree(parser->text);
+	*terms += 2;
+	return true;
+}
+
+static bool
+scan_foldable_integer_term(GqlParser *parser, int64 *magnitude, bool *negative,
+						   const char **end, int *terms, bool *quotient, Numeric *fraction)
+{
+	do
+	{
+		bool		divide = parser->token == '/';
+		bool		nonintegral = false;
+		int64		factor;
+
+		if (!scan_small_integer_factor(parser, &factor, negative, terms))
+			return false;
+		if (divide)
+		{
+			Assert(quotient != NULL);
+			if (factor == 0)
+				return false;
+			*quotient = true;
+			nonintegral = *magnitude % factor != 0;
+			if (!nonintegral)
+				*magnitude /= factor;
+			else if (fraction == NULL)
+				return false;
+		}
+		else if (pg_mul_s64_overflow(*magnitude, factor, magnitude))
+			return false;
+
+		*end = parser->cursor;
+		next_token(parser);
+		if (nonintegral)
+		{
+			Numeric		left;
+			Numeric		right;
+
+			if (parser->token == '*' || parser->token == '/' || parser->token == '.')
+				return false;
+			left = int64_to_numeric(*magnitude);
+			right = int64_to_numeric(factor);
+			/* The only rounded quotient is final and its magnitude is at least 1e-9. */
+			*fraction = gql_request_exact_quotient(left, right);
+			pfree(right);
+			pfree(left);
+			return true;
+		}
+	} while (parser->token == '*' || (quotient != NULL && parser->token == '/'));
+	return parser->token != '.';
+}
+
+static void
+scan_unit_factor_prefix(GqlParser *parser, bool *negative, const char **end, int *terms)
+{
+	int			operation = parser->token;
+
+	do
+	{
+		GqlParser	next = *parser;
+		int64		factor;
+		bool		sign = *negative;
+		int			steps = 0;
+		const char *factor_end;
+
+		if (!scan_small_integer_factor(&next, &factor, &sign, &steps) || factor != 1)
+			break;
+		factor_end = next.cursor;
+		next_token(&next);
+		if (next.token == '.')
+			break;
+		if (end != NULL)
+			*end = factor_end;
+		*terms += steps;
+		*negative = sign;
+		*parser = next;
+	} while (parser->token == operation);
+}
+
+static GqlScalarExpr *
+folded_exact_literal(GqlParser *parser, GqlScalarContext context, Numeric number)
+{
+	GqlScalarExpr *literal = make_scalar_expr(parser, GQL_SCALAR_LITERAL, context);
+	JsonbValue	value = {.type = jbvNumeric, .val.numeric = number};
+
+	literal->value.literal = JsonbValueToJsonb(&value);
+	pfree(number);
+	return literal;
+}
+
+static GqlScalarExpr *
+compact_leading_integer_term(GqlParser *parser, GqlScalarExpr *left, GqlScalarContext context,
+							 bool unit_only)
+{
+	GqlParser	end = *parser;
+	const char *start = parser->cursor;
+	const char *last = NULL;
+	int64		product = 1;
+	bool		negative = false;
+	bool		divide = parser->token == '/';
+	int			terms = 0;
+	int			remaining = scalar_result_context(context) ?
+		GQL_QUERY_MAX_RESULT_TERMS - parser->nresult_terms :
+		GQL_QUERY_MAX_WRITE_TERMS - parser->nwrite_terms;
+	GqlScalarExpr *expr;
+
+	if (divide || unit_only)
+		scan_unit_factor_prefix(&end, &negative, &last, &terms);
+	else
+	{
+		const GqlScalarExpr *literal = left->kind == GQL_SCALAR_LITERAL ? left : left->left;
+		JsonbValue	value;
+		bool		overflow;
+
+		/* Multiplication of an exact zero by these integer factors cannot overflow. */
+		if (JsonbExtractScalar(&literal->value.literal->root, &value) &&
+			value.type == jbvNumeric &&
+			numeric_int8_opt_error(value.val.numeric, &overflow) == 0 && !overflow)
+			product = 0;
+		if (!scan_foldable_integer_term(&end, &product, &negative, &last, &terms, NULL, NULL))
+			return left;
+	}
+	if (terms == 0 || terms + 2 <= remaining)
+	{
+		if (end.text != parser->text && end.text != NULL)
+			pfree(end.text);
+		return left;
+	}
+
+	*parser = end;
+	/* Keep one division for its scale and for the enclosing product's NULL guard. */
+	expr = make_scalar_expr(parser, divide ? GQL_SCALAR_DIVIDE : GQL_SCALAR_MULTIPLY, context);
+	expr->left = left;
+	expr->right = folded_exact_literal(parser, context, int64_to_numeric(negative ? -product : product));
+	if (scalar_predicate_context(context))
+		parser->folded_predicate_terms = true;
+	record_exists_scalar_literal(parser, context, &expr->right->value, start, last);
+	return expr;
+}
+
+static GqlScalarExpr *
+compact_literal_additions(GqlParser *parser, GqlScalarExpr *left, GqlScalarContext context,
+						  bool replay)
+{
+	GqlParser	end = *parser;
+	const char *start = parser->start;
+	const char *last = NULL;
+	int64		delta = 0;
+	Numeric		wide_delta = NULL;
+	int			terms = 0;
+	int			remaining = scalar_result_context(context) ?
+		GQL_QUERY_MAX_RESULT_TERMS - parser->nresult_terms :
+		GQL_QUERY_MAX_WRITE_TERMS - parser->nwrite_terms;
+	bool		has_quotient = false;
+	GqlScalarExpr *sum;
+	Numeric		total;
+	StringInfoData steps;
+
+	if (replay)
+		pq_begintypsend(&steps);
+
+	while (end.token == '+' || end.token == '-')
+	{
+		GqlParser	next = end;
+		const char *operand_end;
+		char	   *digits;
+		int			width;
+		int			term_count;
+		int64		term = 0;
+		Numeric		wide_term = NULL;
+		bool		subtract = end.token == '-';
+		bool		negative = false;
+		bool		has_sign;
+		bool		quotient = false;
+
+		next_token(&next);
+		has_sign = next.token == '+' || next.token == '-';
+		if (has_sign)
+		{
+			/* Let the ordinary parser enforce the separator rule. */
+			if (subtract && next.token == '-' && next.start == end.cursor)
+				break;
+			negative = next.token == '-';
+			next_token(&next);
+		}
+		width = foldable_decimal_digits(next.token, next.text);
+		if (width == 0 || (replay && width > 9))
+		{
+			if (next.text != NULL)
+				pfree(next.text);
+			break;
+		}
+		digits = next.text;
+		operand_end = next.cursor;
+		term_count = has_sign ? 3 : 2;
+		next_token(&next);
+		if ((next.token == '*' || next.token == '/') && width <= 9)
+		{
+			bool		folded;
+
+			term = pg_strtoint32(digits);
+			folded = scan_foldable_integer_term(&next, &term, &negative, &operand_end, &term_count,
+												&quotient, replay ? NULL : &wide_term);
+			if (!folded || (replay && term > PG_INT32_MAX))
+			{
+				if (folded && next.text != NULL)
+					pfree(next.text);
+				pfree(digits);
+				break;
+			}
+		}
+		else if (next.token == '*' || next.token == '/' || next.token == '.')
+		{
+			pfree(digits);
+			break;
+		}
+		else if (width <= 18)
+			term = pg_strtoint64(digits);
+		else
+			wide_term = DatumGetNumeric(DirectFunctionCall3(numeric_in, CStringGetDatum(digits),
+															ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1)));
+		if (replay)
+		{
+			int			op = subtract ? GQL_SCALAR_SUBTRACT : GQL_SCALAR_ADD;
+
+			pq_sendbyte(&steps, op | (quotient ? GQL_INTEGER_ADDITION_SCALED : 0));
+			pq_sendint32(&steps, negative ? -term : term);
+		}
+		else
+			wide_delta = add_folded_term(wide_delta, &delta, term, wide_term, subtract != negative);
+		pfree(digits);
+		has_quotient |= quotient;
+		terms += term_count;
+		end = next;
+		last = operand_end;
+	}
+	if (terms <= remaining)
+	{
+		if (end.text != parser->text && end.text != NULL)
+			pfree(end.text);
+		if (wide_delta != NULL)
+			pfree(wide_delta);
+		if (replay)
+			pfree(steps.data);
+		return left;
+	}
+
+	*parser = end;
+	/* Keep the exact binary arithmetic result type instead of returning a bare literal. */
+	sum = make_scalar_expr(parser, GQL_SCALAR_ADD, context);
+	sum->left = left;
+	total = wide_delta == NULL ? int64_to_numeric(delta) : wide_delta;
+	if (has_quotient)
+	{
+		/* Even a quotient without a fractional part contributes its declared scale. */
+		Numeric		scaled = DatumGetNumeric(DirectFunctionCall2(numeric_round, NumericGetDatum(total),
+															 Int32GetDatum(GQL_EXACT_QUOTIENT_SCALE)));
+
+		pfree(total);
+		total = scaled;
+	}
+	sum->right = folded_exact_literal(parser, context, total);
+	if (replay)
+	{
+		if (scalar_predicate_context(context))
+			parser->nscalar_terms += terms - 2;
+		sum->arithmetic_steps = pq_endtypsend(&steps);
+	}
+	else
+	{
+		if (scalar_predicate_context(context))
+			parser->folded_predicate_terms = true;
+		/* A shared EXISTS plan binds the folded suffix of each occurrence. */
+		record_exists_scalar_literal(parser, context, &sum->right->value, start, last);
+	}
+	return sum;
+}
+
+static bool
+repeated_additive_operand_start(const GqlParser *parser)
+{
+	const char *start = skip_separators(parser);
+	bool		utf8 = GetDatabaseEncoding() == PG_UTF8;
+
+	if (*start == '+' || *start == '-')
+	{
+		GqlParser sign = *parser;
+
+		sign.cursor = start + 1;
+		start = skip_separators(&sign);
+	}
+	return *start == '(' || *start == '$' || *start == '`' || *start == '"' ||
+		number_digit_width(start, 10, utf8) != 0 ||
+		identifier_width(start, utf8, true) != 0;
+}
+
+typedef struct GqlCapturedPrimaryKey
+{
+	GqlNameSpan name;
+	GqlNameSpan property;
+	int			operator;
+	int			sign;
+	int			grouped_sign;
+	int			extra_terms;
+	bool		grouped;
+	bool		requires_lazy;
+} GqlCapturedPrimaryKey;
+
+typedef struct GqlCapturedTerm
+{
+	GqlParser	first;
+	GqlCapturedPrimaryKey *primaries;
+	int			count;
+} GqlCapturedTerm;
+
+static void
+next_capture_token(GqlParser *parser)
+{
+	if (parser->text != NULL)
+		pfree(parser->text);
+	next_token(parser);
+}
+
+static bool
+scan_captured_property(GqlParser *parser)
+{
+	flag_delimited_variable(parser);
+	next_capture_token(parser);
+	if (parser->token != '.')
+		return false;
+	next_capture_token(parser);
+	return name_token(parser);
+}
+
+static void
+append_capture_flags(List **flags, List *captured)
+{
+	ListCell   *cell;
+
+	foreach(cell, captured)
+		*flags = lappend(*flags, lfirst(cell));
+	list_free(captured);
+}
+
+static bool
+scan_captured_leaf(GqlParser *parser, GqlCapturedPrimaryKey *key, bool *decimal)
+{
+	*decimal = foldable_decimal_digits(parser->token, parser->text) != 0;
+	if (!*decimal && (parser->token != TOKEN_APPROX_NUMBER ||
+					  memchr(parser->start, '.', parser->cursor - parser->start) != NULL) &&
+		parser->token != TOKEN_PARAMETER && !name_followed_by(parser, '.'))
+		return false;
+	key->name = (GqlNameSpan) {parser->start, parser->cursor - parser->start};
+	if (name_token(parser))
+	{
+		if (!scan_captured_property(parser))
+			return false;
+		key->property = (GqlNameSpan) {parser->start, parser->cursor - parser->start};
+	}
+	next_capture_token(parser);
+	return true;
+}
+
+static bool
+scan_captured_choice(GqlParser *parser, GqlCapturedPrimaryKey *key, int *terms)
+{
+	int			arguments = 0;
+	bool		nullif = keyword(parser, "NULLIF");
+
+	/* Only stable row inputs: a captured choice must not hide another evaluation. */
+	key->name.start = parser->start;
+	next_capture_token(parser);
+	if (parser->token != '(')
+		return false;
+	do
+	{
+		GqlCapturedPrimaryKey leaf = {0};
+		bool		decimal;
+
+		next_capture_token(parser);
+		if (nullif && keyword(parser, "NULL"))
+			next_capture_token(parser);
+		else if (!scan_captured_leaf(parser, &leaf, &decimal))
+			return false;
+		arguments++;
+	} while (parser->token == ',' && (!nullif || arguments < 2));
+	if (arguments < 2 || parser->token != ')')
+		return false;
+	key->name.bytes = parser->cursor - key->name.start;
+	key->extra_terms = 2 * (arguments - 1);
+	key->requires_lazy = true;
+	*terms += 2 * arguments - 1;
+	next_capture_token(parser);
+	return parser->token != '.';
+}
+
+static bool
+scan_captured_case_leaf(GqlParser *parser)
+{
+	GqlCapturedPrimaryKey leaf = {0};
+	bool		decimal;
+
+	if (parser->token == TOKEN_PARAMETER && parser->bound_parameters != NULL)
+	{
+		const GqlBoundParameter *entry = hash_search(parser->bound_parameters, parser->text,
+													  HASH_FIND, NULL);
+
+		if (entry != NULL && entry->value.bound_reference)
+			return false;
+	}
+	if (keyword(parser, "NULL") || keyword(parser, "TRUE") || keyword(parser, "FALSE") ||
+		keyword(parser, "UNKNOWN") || (string_token(parser) && !name_followed_by(parser, '.')))
+	{
+		next_capture_token(parser);
+		return true;
+	}
+	return scan_captured_leaf(parser, &leaf, &decimal);
+}
+
+static bool
+scan_captured_case_test(GqlParser *parser, bool simple, bool grouped, int *width)
+{
+	if (!grouped)
+	{
+		if (!simple && !scan_captured_case_leaf(parser))
+			return false;
+		(*width)++;
+	}
+	if (keyword(parser, "IS"))
+	{
+		next_capture_token(parser);
+		if (keyword(parser, "NOT"))
+			next_capture_token(parser);
+		if (keyword(parser, "NULL") ? grouped :
+			(simple || !(keyword(parser, "TRUE") || keyword(parser, "FALSE") || keyword(parser, "UNKNOWN"))))
+			return false;
+		next_capture_token(parser);
+		(*width)++;
+		return true;
+	}
+	if (grouped)
+		return true;
+	/* The ordinary parser interprets '<-' as a comparison and a unary minus. */
+	if (comparison_token(parser->token) && parser->token != TOKEN_LEFT_ARROW)
+		next_capture_token(parser);
+	else if (!simple)
+		return true;
+	*width += 2;
+	return scan_captured_case_leaf(parser);
+}
+
+static bool
+scan_captured_case_condition(GqlParser *parser, int *width)
+{
+	check_stack_depth();
+	for (;;)
+	{
+		bool		grouped;
+
+		if (keyword(parser, "NOT"))
+		{
+			(*width)++;
+			next_capture_token(parser);
+		}
+		grouped = parser->token == '(';
+		if (grouped)
+		{
+			/* Also bound grouping depth in the speculative scan. */
+			if (++*width > GQL_QUERY_MAX_RESULT_TERMS)
+				return false;
+			next_capture_token(parser);
+			if (!scan_captured_case_condition(parser, width) || parser->token != ')')
+				return false;
+			next_capture_token(parser);
+		}
+		if (!scan_captured_case_test(parser, false, grouped, width) ||
+			*width > GQL_QUERY_MAX_RESULT_TERMS)
+			return false;
+		if (!keyword(parser, "AND") && !keyword(parser, "OR"))
+			return true;
+		(*width)++;
+		next_capture_token(parser);
+	}
+}
+
+static bool
+scan_captured_case_when(GqlParser *parser, bool simple, int *width)
+{
+	if (!simple)
+		return scan_captured_case_condition(parser, width);
+	for (;;)
+	{
+		if (!scan_captured_case_test(parser, true, false, width) ||
+			*width > GQL_QUERY_MAX_RESULT_TERMS)
+			return false;
+		if (parser->token != ',')
+			return true;
+		(*width)++;
+		next_capture_token(parser);
+	}
+}
+
+static bool
+scan_captured_case(GqlParser *parser, GqlCapturedPrimaryKey *key, int *terms)
+{
+	bool		simple;
+	int			width = 0;
+
+	key->name.start = parser->start;
+	next_capture_token(parser);
+	simple = !keyword(parser, "WHEN");
+	if (simple)
+	{
+		if (!scan_captured_case_leaf(parser) || !keyword(parser, "WHEN"))
+			return false;
+		width = 2;
+	}
+	do
+	{
+		next_capture_token(parser);
+		if (!scan_captured_case_when(parser, simple, &width) || !keyword(parser, "THEN"))
+			return false;
+		next_capture_token(parser);
+		width += 2;
+		if (width > GQL_QUERY_MAX_RESULT_TERMS || !scan_captured_case_leaf(parser))
+			return false;
+	} while (keyword(parser, "WHEN"));
+	if (keyword(parser, "ELSE"))
+	{
+		next_capture_token(parser);
+		if (++width > GQL_QUERY_MAX_RESULT_TERMS || !scan_captured_case_leaf(parser))
+			return false;
+	}
+	if (!keyword(parser, "END"))
+		return false;
+	key->name.bytes = parser->cursor - key->name.start;
+	key->extra_terms = width - 1;
+	key->requires_lazy = true;
+	*terms += width;
+	next_capture_token(parser);
+	return parser->token != '.';
+}
+
+static bool
+scan_captured_primary(GqlParser *parser, GqlCapturedPrimaryKey *key,
+					  bool product, bool computed, int *terms)
+{
+	bool		decimal;
+	bool		quotient = false;
+
+	if (parser->token == '+' || parser->token == '-')
+	{
+		key->sign = parser->token;
+		(*terms)++;
+		next_capture_token(parser);
+	}
+	if (computed && (keyword(parser, "COALESCE") || keyword(parser, "NULLIF")))
+		return scan_captured_choice(parser, key, terms);
+	key->grouped = parser->token == '(';
+	if (key->grouped)
+	{
+		next_capture_token(parser);
+		if (parser->token == '+' || parser->token == '-')
+		{
+			key->grouped_sign = parser->token;
+			(*terms)++;
+			next_capture_token(parser);
+		}
+	}
+	if (computed && keyword(parser, "CASE"))
+	{
+		if (!scan_captured_case(parser, key, terms))
+			return false;
+		if (key->grouped)
+		{
+			if (parser->token != ')')
+				return false;
+			next_capture_token(parser);
+		}
+		return parser->token != '.';
+	}
+	if (computed && keyword(parser, "NULL"))
+	{
+		key->name = (GqlNameSpan) {parser->start, parser->cursor - parser->start};
+		key->requires_lazy = true;
+		decimal = false;
+		next_capture_token(parser);
+	}
+	else if (!scan_captured_leaf(parser, key, &decimal))
+		return false;
+	if (key->grouped)
+	{
+		/* Do not capture effects that would have to be repeated per occurrence. */
+		while ((computed || decimal) &&
+			   (parser->token == '+' || parser->token == '-' || parser->token == '*' ||
+				(product && decimal && parser->token == '/')))
+		{
+			GqlCapturedPrimaryKey leaf = {0};
+			GqlNameSpan last;
+			bool		literal;
+
+			quotient |= parser->token == '/';
+			next_capture_token(parser);
+			if (!scan_captured_leaf(parser, &leaf, &literal) ||
+				((!computed || quotient) && !literal))
+				return false;
+			decimal &= literal;
+			last = leaf.property.bytes != 0 ? leaf.property : leaf.name;
+			key->name.bytes = last.start + last.bytes - key->name.start;
+			key->extra_terms += 2;
+			*terms += 2;
+		}
+		if (parser->token != ')')
+			return false;
+		next_capture_token(parser);
+		key->requires_lazy |= key->extra_terms != 0 && !decimal;
+		/* Keep grouped literal division on its existing terminal-factor path. */
+		if (quotient && (parser->token == '*' || parser->token == '/'))
+			return false;
+	}
+	(*terms)++;
+	return parser->token != '.';
+}
+
+static bool
+same_capture_span(GqlNameSpan a, GqlNameSpan b)
+{
+	return a.bytes == b.bytes && (a.bytes == 0 || memcmp(a.start, b.start, a.bytes) == 0);
+}
+
+static bool
+same_captured_term(const GqlCapturedTerm *a, const GqlCapturedTerm *b)
+{
+	if (a->count != b->count)
+		return false;
+	for (int i = 0; i < a->count; i++)
+	{
+		const GqlCapturedPrimaryKey *x = &a->primaries[i];
+		const GqlCapturedPrimaryKey *y = &b->primaries[i];
+
+		if (x->operator != y->operator || x->sign != y->sign ||
+			x->grouped_sign != y->grouped_sign || x->grouped != y->grouped ||
+			!same_capture_span(x->name, y->name) || !same_capture_span(x->property, y->property))
+			return false;
+	}
+	return true;
+}
+
+static bool
+capturable_additive_leaf(const GqlScalarExpr *expr)
+{
+	return (expr->kind == GQL_SCALAR_LITERAL && !expr->value.session_user &&
+			!expr->value.bound_reference) ||
+		(expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_PROPERTY &&
+		 expr->reference->operand == NULL);
+}
+
+static bool
+capturable_additive_case_leaf(const GqlScalarExpr *expr)
+{
+	return capturable_additive_leaf(expr);
+}
+
+static bool
+capturable_additive_case_test(const GqlScalarExpr *test, int *remaining, bool simple)
+{
+	check_stack_depth();
+	if (test->arithmetic_steps != NULL || --*remaining < 0)
+		return false;
+	switch (test->kind)
+	{
+		case GQL_SCALAR_AND:
+			if (simple)
+				return false;
+			/* FALLTHROUGH */
+		case GQL_SCALAR_OR:
+			return capturable_additive_case_test(test->left, remaining, simple) &&
+				capturable_additive_case_test(test->right, remaining, simple);
+		case GQL_SCALAR_NOT:
+			return !simple && capturable_additive_case_test(test->left, remaining, false);
+		case GQL_SCALAR_COMPARE:
+			if (--*remaining < 0 || !capturable_additive_case_leaf(test->right))
+				return false;
+			break;
+		case GQL_SCALAR_IS_TEST:
+			if (gql_is_truth_test(test->comparison))
+				return !simple && capturable_additive_case_test(test->left, remaining, false);
+			if (test->comparison != GQL_COMPARE_IS_NULL && test->comparison != GQL_COMPARE_IS_NOT_NULL)
+				return false;
+			break;
+		default:
+			return !simple && capturable_additive_case_leaf(test);
+	}
+	return --*remaining >= 0 &&
+		(simple ? test->left->kind == GQL_SCALAR_CASE_OPERAND : capturable_additive_case_leaf(test->left));
+}
+
+static bool
+capturable_additive_case(const GqlScalarExpr *arm, int *remaining, bool simple)
+{
+	for (;;)
+	{
+		/* Count the branch and its result in addition to the predicate. */
+		*remaining -= 2;
+		if (*remaining < 0 ||
+			!capturable_additive_case_test(arm->left, remaining, simple) ||
+			!capturable_additive_case_leaf(arm->right))
+			return false;
+		if (!arm->continues_conditional)
+			return arm->otherwise == NULL ||
+				(--*remaining >= 0 && capturable_additive_case_leaf(arm->otherwise));
+		arm = arm->otherwise;
+	}
+}
+
+static bool
+capturable_additive_seed(const GqlScalarExpr *expr, int *remaining)
+{
+	check_stack_depth();
+	if ((expr->arithmetic_steps != NULL && expr->captured_rhs_count != 0) || *remaining <= 0)
+		return false;
+	if (expr->kind == GQL_SCALAR_CASE)
+		return capturable_additive_case(expr, remaining, false);
+	--*remaining;
+	switch (expr->kind)
+	{
+		case GQL_SCALAR_SIMPLE_CASE:
+			return --*remaining >= 0 && capturable_additive_case_leaf(expr->left) &&
+				capturable_additive_case(expr->right, remaining, true);
+		case GQL_SCALAR_COALESCE:
+			/* Flat COALESCE has a per-arm parse budget, not a bound on total inputs. */
+			while (expr->continues_conditional)
+			{
+				*remaining -= 2;
+				if (*remaining < 0 || !capturable_additive_leaf(expr->left))
+					return false;
+				expr = expr->right;
+				Assert(expr->kind == GQL_SCALAR_COALESCE);
+			}
+			/* FALLTHROUGH */
+		case GQL_SCALAR_NULLIF:
+			*remaining -= 2;
+			return *remaining >= 0 &&
+				capturable_additive_leaf(expr->left) && capturable_additive_leaf(expr->right);
+		case GQL_SCALAR_ADD:
+		case GQL_SCALAR_SUBTRACT:
+		case GQL_SCALAR_MULTIPLY:
+		case GQL_SCALAR_DIVIDE:
+			return capturable_additive_seed(expr->left, remaining) &&
+				(expr->right == NULL || capturable_additive_seed(expr->right, remaining));
+		default:
+			return capturable_additive_leaf(expr);
+	}
+}
+
+static GqlScalarExpr *
+compact_captured_arithmetic(GqlParser *parser, GqlScalarExpr *left, int depth,
+							GqlScalarContext context, bool product, const char **scanned)
+{
+	GqlParser	end = *parser;
+	int			capacity = 32;
+	GqlCapturedTerm *captured = palloc_array(GqlCapturedTerm, capacity);
+	StringInfoData steps;
+	GqlScalarExpr *expr;
+	GqlScalarExpr *roster = NULL;
+	List	   *repeated_flags = NIL;
+	int			count = 0;
+	int			terms = 0;
+	int			roster_terms = 0;
+	bool		predicate = scalar_predicate_context(context);
+	int			first_scalar_terms = parser->nscalar_terms;
+	int			remaining = predicate ? GQL_QUERY_MAX_WRITE_TERMS - parser->nwrite_terms :
+		GQL_QUERY_MAX_RESULT_TERMS - parser->nresult_terms;
+	bool		has_property = false;
+	int			seed_terms = GQL_QUERY_MAX_RESULT_TERMS;
+	bool		computed = product || capturable_additive_seed(left, &seed_terms);
+	bool		lazy_rhs = false;
+	bool		fits;
+
+	pq_begintypsend(&steps);
+	do
+	{
+		GqlParser	next = end;
+		GqlCapturedPrimaryKey primaries[GQL_MAX_CAPTURED_FACTORS];
+		GqlCapturedTerm key = {.primaries = primaries, .count = 1};
+		List	   *term_flags = NIL;
+		int			index = 0;
+		int			width = 1;
+		bool		negative_product = false;
+		bool		adjacent_minus;
+		bool		complete;
+
+		key.primaries[0] = (GqlCapturedPrimaryKey) {0};
+		if (parser->flags != NULL)
+			next.flags = &term_flags;
+		next_token(&next);
+		adjacent_minus = !product && end.token == '-' && next.token == '-' && next.start == end.cursor;
+		complete = scan_captured_primary(&next, &key.primaries[0], product, computed, &width);
+		if (complete && !product && !key.primaries[0].grouped &&
+			key.primaries[0].sign == 0 &&
+			*key.primaries[0].name.start == '$' && next.token == '*')
+		{
+			GqlParser	units = next;
+			int			unit_terms = 0;
+			bool		sign = false;
+
+			scan_unit_factor_prefix(&units, &sign, NULL, &unit_terms);
+			if (unit_terms != 0 && units.token != '*' && units.token != '/' && units.token != '.')
+			{
+				next = units;
+				width += unit_terms;
+				negative_product = sign;
+			}
+		}
+		while (complete && !product && (next.token == '*' || next.token == '/'))
+		{
+			if (key.count == GQL_MAX_CAPTURED_FACTORS)
+			{
+				complete = false;
+				break;
+			}
+			key.primaries[key.count] = (GqlCapturedPrimaryKey) {.operator = next.token};
+			width++;
+			next_capture_token(&next);
+			complete = scan_captured_primary(&next, &key.primaries[key.count++], false, computed, &width);
+		}
+		while (complete && index < count && !same_captured_term(&captured[index], &key))
+			index++;
+		if (!complete || (adjacent_minus && key.count == 1) || index == GQL_MAX_CAPTURED_TERMS)
+		{
+			list_free_deep(term_flags);
+			if (next.text != NULL)
+				pfree(next.text);
+			break;
+		}
+		if (index == count)
+		{
+			GqlCapturedTerm *entry;
+
+			/* The normal parse of the roster emits flags for the first occurrence. */
+			list_free_deep(term_flags);
+			if (count == capacity)
+			{
+				capacity = Min(2 * capacity, GQL_MAX_CAPTURED_TERMS);
+				captured = repalloc_array(captured, GqlCapturedTerm, capacity);
+			}
+			entry = &captured[count++];
+			entry->first = end;
+			entry->count = key.count;
+			entry->primaries = palloc_array(GqlCapturedPrimaryKey, key.count);
+			memcpy(entry->primaries, key.primaries, key.count * sizeof(key.primaries[0]));
+			roster_terms += 2 * key.count;
+			for (int i = 0; i < key.count; i++)
+			{
+				has_property |= key.primaries[i].property.bytes != 0;
+				lazy_rhs |= !product && key.primaries[i].requires_lazy;
+				roster_terms += (key.primaries[i].sign != 0) + (key.primaries[i].grouped_sign != 0) +
+					key.primaries[i].extra_terms;
+			}
+		}
+		else
+			append_capture_flags(&repeated_flags, term_flags);
+		/* Apply a negative unit product through the additive operator. */
+		pq_sendbyte(&steps, product ? (end.token == '*' ? GQL_SCALAR_MULTIPLY : GQL_SCALAR_DIVIDE) :
+					 ((end.token == '-') != negative_product ? GQL_SCALAR_SUBTRACT : GQL_SCALAR_ADD));
+		pq_sendbyte(&steps, index);
+		terms += width;
+		next.flags = parser->flags;
+		end = next;
+	} while (product ? end.token == '*' || end.token == '/' :
+			 ((end.token == '+' || end.token == '-') && repeated_additive_operand_start(&end)));
+
+	if (scanned != NULL)
+		*scanned = end.start;
+	fits = terms + (predicate ? 0 : 2) <= remaining;
+	/* Keep short predicates, nested sums and input keys on their existing paths. */
+	if (count == 0 || roster_terms > remaining ||
+		(product ? (end.token == '*' || end.token == '/' || fits) :
+		 ((lazy_rhs || !has_property || parser->exists_depth > 0 ||
+		   context == GQL_SCALAR_INPUT_ORDER || predicate) && fits)))
+	{
+		if (end.text != parser->text && end.text != NULL)
+			pfree(end.text);
+		pfree(steps.data);
+		list_free_deep(repeated_flags);
+		for (int i = 0; i < count; i++)
+			pfree(captured[i].primaries);
+		pfree(captured);
+		return left;
+	}
+
+	*parser = end;
+	expr = make_scalar_expr(parser, product ? GQL_SCALAR_MULTIPLY : GQL_SCALAR_ADD, context);
+	expr->left = left;
+	for (int i = 0; i < count; i++)
+	{
+		GqlCapturedTerm *entry = &captured[i];
+		GqlParser  *first = &entry->first;
+		GqlScalarExpr *operand;
+
+		first->nresult_terms = parser->nresult_terms;
+		first->nwrite_terms = parser->nwrite_terms;
+		first->nscalar_terms = parser->nscalar_terms;
+		first->numeric_scratch = parser->numeric_scratch;
+		next_token(first);
+		operand = parse_scalar_atom(first, depth, context, false);
+		for (int j = 1; j < entry->count; j++)
+		{
+			GqlScalarExpr *term = make_scalar_expr(first,
+												 entry->primaries[j].operator == '*' ? GQL_SCALAR_MULTIPLY : GQL_SCALAR_DIVIDE,
+												 context);
+
+			term->left = operand;
+			next_token(first);
+			term->right = parse_scalar_atom(first, depth, context, false);
+			operand = term;
+		}
+		pfree(entry->primaries);
+		parser->nresult_terms = first->nresult_terms;
+		parser->nwrite_terms = first->nwrite_terms;
+		parser->nscalar_terms = first->nscalar_terms;
+		parser->numeric_scratch = first->numeric_scratch;
+		if (first->text != NULL)
+			pfree(first->text);
+		if (roster == NULL)
+			roster = operand;
+		else
+		{
+			/* Keep ordinary name resolution and operand type inference. */
+			GqlScalarExpr *link = make_scalar_expr(parser, GQL_SCALAR_ADD, context);
+
+			link->left = roster;
+			link->right = operand;
+			roster = link;
+		}
+	}
+	pfree(captured);
+	append_capture_flags(parser->flags, repeated_flags);
+	/* The planner still needs the original width to restrict wide predicates. */
+	if (predicate)
+		parser->nscalar_terms = Max(parser->nscalar_terms, first_scalar_terms + terms);
+	expr->right = roster;
+	expr->arithmetic_steps = pq_endtypsend(&steps);
+	expr->captured_rhs_count = count;
+	expr->captured_lazy_rhs = lazy_rhs;
+	return expr;
+}
+
+static bool
+ascii_concat_literal(const GqlParser *parser, int available)
+{
+	if (!string_token(parser) || parser->quoted_length > available)
+		return false;
+	for (int i = 0; i < parser->quoted_length; i++)
+	{
+		unsigned char c = (unsigned char) parser->text[i];
+
+		if (c == 0 || c >= 0x80)
+			return false;
+	}
+	return true;
+}
+
+static GqlScalarExpr *
+compact_literal_concat(GqlParser *parser, GqlScalarExpr *left, GqlScalarContext context,
+					   const char **scanned)
+{
+	GqlParser	end = *parser;
+	const char *start = parser->cursor;
+	const char *last = NULL;
+	StringInfoData joined;
+	int			remaining = scalar_result_context(context) ?
+		GQL_QUERY_MAX_RESULT_TERMS - parser->nresult_terms :
+		GQL_QUERY_MAX_WRITE_TERMS - parser->nwrite_terms;
+	int			count = 0;
+	GqlScalarExpr *expr;
+	GqlScalarExpr *literal;
+	JsonbValue	value;
+
+	initStringInfo(&joined);
+	do
+	{
+		GqlParser	part = end;
+		GqlParser	after;
+
+		next_token(&part);
+		if (!ascii_concat_literal(&part, GQL_MAX_STRING_CHARS - joined.len))
+		{
+			if (part.text != NULL)
+				pfree(part.text);
+			break;
+		}
+		after = part;
+		next_token(&after);
+		if (after.token == '.' || after.token == '+' || after.token == '-' ||
+			after.token == '*' || after.token == '/')
+		{
+			if (after.text != NULL)
+				pfree(after.text);
+			pfree(part.text);
+			break;
+		}
+		appendBinaryStringInfo(&joined, part.text, part.quoted_length);
+		pfree(part.text);
+		last = part.cursor;
+		end = after;
+		count++;
+	} while (end.token == TOKEN_CONCAT);
+	*scanned = end.start;
+	if (count < 2 || count <= remaining / 2)
+	{
+		if (end.text != parser->text && end.text != NULL)
+			pfree(end.text);
+		pfree(joined.data);
+		return left;
+	}
+
+	/*
+	 * ASCII starts a new NFC segment. A single bounded suffix preserves
+	 * the left fold, including truncation of excess spaces.
+	 */
+	*parser = end;
+	expr = make_scalar_expr(parser, GQL_SCALAR_CONCAT, context);
+	literal = make_scalar_expr(parser, GQL_SCALAR_LITERAL, context);
+	value.type = jbvString;
+	value.val.string.val = joined.data;
+	value.val.string.len = joined.len;
+	literal->value.literal = JsonbValueToJsonb(&value);
+	pfree(joined.data);
+	record_exists_scalar_literal(parser, context, &literal->value, start, last);
+	expr->left = left;
+	expr->right = literal;
+	if (scalar_predicate_context(context))
+		parser->folded_predicate_terms = true;
+	return expr;
+}
+
+static bool scan_concat_primary(GqlParser *parser, int depth, int *terms);
+
+static bool
+scan_concat_argument(GqlParser *parser, int depth, int *terms)
+{
+	if (!scan_concat_primary(parser, depth, terms))
+		return false;
+	while (parser->token == TOKEN_CONCAT)
+	{
+		++*terms;
+		next_capture_token(parser);
+		if (!scan_concat_primary(parser, depth, terms))
+			return false;
+	}
+	return true;
+}
+
+static bool
+scan_concat_primary(GqlParser *parser, int depth, int *terms)
+{
+	bool		slice;
+	bool		normalize;
+	bool		choice;
+	bool		coalesce;
+	bool		grouped = parser->token == '(';
+
+	if (depth > GQL_QUERY_MAX_SCALAR_NESTING || ++*terms > GQL_QUERY_MAX_RESULT_TERMS)
+		return false;
+	if (name_followed_by(parser, '.'))
+	{
+		if (!scan_captured_property(parser))
+			return false;
+	}
+	else if (parser->token == '+' || parser->token == '-')
+	{
+		++*terms;
+		next_capture_token(parser);
+		if (foldable_decimal_digits(parser->token, parser->text) == 0)
+			return false;
+	}
+	else if (!string_token(parser) && parser->token != TOKEN_PARAMETER && !keyword(parser, "NULL") &&
+			 !keyword(parser, "TRUE") && !keyword(parser, "FALSE") &&
+			 foldable_decimal_digits(parser->token, parser->text) == 0)
+	{
+		slice = keyword(parser, "LEFT") || keyword(parser, "RIGHT");
+		normalize = keyword(parser, "NORMALIZE");
+		coalesce = keyword(parser, "COALESCE");
+		choice = coalesce || keyword(parser, "NULLIF");
+		/* These operations add no warnings or feature flags of their own. */
+		if (!grouped)
+		{
+			if (!(slice || normalize || choice || keyword(parser, "TRIM") ||
+				  keyword(parser, "UPPER") || keyword(parser, "LOWER")) ||
+				!regular_function_token(parser))
+				return false;
+			next_capture_token(parser);
+		}
+		next_capture_token(parser);
+		if (!scan_concat_argument(parser, depth + 1, terms))
+			return false;
+		if (slice || choice || (normalize && parser->token == ','))
+		{
+			if (parser->token != ',')
+				return false;
+			next_capture_token(parser);
+			if (normalize)
+			{
+				if (normal_form(parser) == GQL_NORMAL_UNSPECIFIED)
+					return false;
+				next_capture_token(parser);
+			}
+			else
+			{
+				for (;;)
+				{
+					if (!scan_concat_argument(parser, depth + 1, terms))
+						return false;
+					if (!coalesce || parser->token != ',')
+						break;
+					++*terms;
+					next_capture_token(parser);
+				}
+			}
+		}
+		if (parser->token != ')')
+			return false;
+	}
+	next_capture_token(parser);
+	return true;
+}
+
+static GqlScalarExpr *
+compact_captured_concat(GqlParser *parser, GqlScalarExpr *left, int depth,
+						GqlScalarContext context, const char **scanned)
+{
+	GqlParser	end = *parser;
+	GqlNameSpan	primaries[GQL_MAX_CAPTURED_PRIMARIES];
+	StringInfoData steps;
+	GqlScalarExpr *expr;
+	GqlScalarExpr *roster = NULL;
+	List	   *repeated_flags = NIL;
+	int			count = 0;
+	int			width = 0;
+	int			roster_width = 0;
+	int			first_scalar_terms = parser->nscalar_terms;
+	int			remaining = scalar_result_context(context) ?
+		GQL_QUERY_MAX_RESULT_TERMS - parser->nresult_terms :
+		GQL_QUERY_MAX_WRITE_TERMS - parser->nwrite_terms;
+
+	pq_begintypsend(&steps);
+	do
+	{
+		GqlParser	next = end;
+		GqlNameSpan span;
+		List	   *primary_flags = NIL;
+		int			terms = 1;
+		int			index = 0;
+
+		if (parser->flags != NULL)
+			next.flags = &primary_flags;
+		next_token(&next);
+		span.start = next.start;
+		if (!scan_concat_primary(&next, 0, &terms) ||
+			next.token == '.' || next.token == ':' || keyword(&next, "IS") ||
+			next.token == '+' || next.token == '-' || next.token == '*' || next.token == '/')
+		{
+			list_free_deep(primary_flags);
+			if (next.text != NULL)
+				pfree(next.text);
+			break;
+		}
+		span.bytes = next.start - span.start;
+		while (index < count &&
+			   (span.bytes != primaries[index].bytes ||
+				memcmp(span.start, primaries[index].start, span.bytes) != 0))
+			index++;
+		if (index == count)
+		{
+			list_free_deep(primary_flags);
+			if (count == lengthof(primaries) || roster_width + terms > remaining)
+			{
+				if (next.text != NULL)
+					pfree(next.text);
+				break;
+			}
+			primaries[count++] = span;
+			roster_width += terms;
+		}
+		else
+			append_capture_flags(&repeated_flags, primary_flags);
+		pq_sendbyte(&steps, index);
+		width += terms;
+		next.flags = parser->flags;
+		end = next;
+	} while (end.token == TOKEN_CONCAT);
+	*scanned = end.start;
+	if (width <= remaining || width == roster_width)
+	{
+		if (end.text != parser->text && end.text != NULL)
+			pfree(end.text);
+		pfree(steps.data);
+		list_free_deep(repeated_flags);
+		return left;
+	}
+
+	*parser = end;
+	expr = make_scalar_expr(parser, GQL_SCALAR_CONCAT, context);
+	for (int i = 0; i < count; i++)
+	{
+		GqlParser	first = *parser;
+		GqlScalarExpr *operand;
+
+		first.cursor = primaries[i].start;
+		first.token = TOKEN_CONCAT;
+		next_token(&first);
+		operand = parse_scalar_atom(&first, depth, context, false);
+		Assert(first.start == primaries[i].start + primaries[i].bytes);
+		parser->nresult_terms = first.nresult_terms;
+		parser->nwrite_terms = first.nwrite_terms;
+		parser->nscalar_terms = first.nscalar_terms;
+		parser->numeric_scratch = first.numeric_scratch;
+		if (first.text != NULL)
+			pfree(first.text);
+		if (roster == NULL)
+			roster = operand;
+		else
+		{
+			GqlScalarExpr *link = make_scalar_expr(parser, GQL_SCALAR_CONCAT, context);
+
+			link->left = roster;
+			link->right = operand;
+			roster = link;
+		}
+	}
+	append_capture_flags(parser->flags, repeated_flags);
+	if (scalar_predicate_context(context))
+		parser->nscalar_terms = Max(parser->nscalar_terms, first_scalar_terms + width);
+	expr->left = left;
+	expr->right = roster;
+	expr->concat_steps = pq_endtypsend(&steps);
+	expr->concat_rhs_count = count;
 	return expr;
 }
 
 static GqlScalarExpr *
 parse_scalar_expr(GqlParser *parser, int depth, int min_precedence, GqlScalarContext context)
 {
-	GqlScalarExpr *left = parse_scalar_atom(parser, depth, context);
+	GqlScalarExpr *left;
+	const char *start = parser->start;
+	const char *first_end = parser->cursor;
+	const char *first_text = parser->text;
+	int			first_token = parser->token;
+	int		   *budget = scalar_result_context(context) ? &parser->nresult_terms : &parser->nwrite_terms;
+	int			first_terms = *budget;
+	bool		predicate = scalar_predicate_context(context);
+	bool		capture_arithmetic = wide_scalar_arm_syntax(parser, context) &&
+		(scalar_result_context(context) || (predicate && !parser->inside_aggregate));
+	bool		factor_complete = false;
+	const char *addition_scan_end = start;
+	const char *concat_scan_end = start;
+	const char *capture_concat_end = start;
+
+	check_stack_depth();
+	if (min_precedence <= 3 && keyword(parser, "NOT"))
+	{
+		left = make_scalar_expr(parser, GQL_SCALAR_NOT, context);
+		consume_logical_not(parser);
+		left->left = parse_scalar_expr(parser, depth + 1, 3, context);
+		factor_complete = true;
+	}
+	else
+		left = parse_scalar_atom(parser, depth, context, false);
+	if (!factor_complete && min_precedence <= 6 && capture_arithmetic &&
+		(parser->token == '*' || parser->token == '/' || parser->token == '+' || parser->token == '-'))
+	{
+		bool		literal = foldable_decimal_start(parser, left, first_token, first_text, first_end);
+		bool		dynamic = (first_token == TOKEN_PARAMETER && left->kind == GQL_SCALAR_LITERAL) ||
+			(left->kind == GQL_SCALAR_REFERENCE && left->reference->kind == GQL_EXPR_PROPERTY &&
+			 left->reference->operand == NULL && !OidIsValid(left->reference->type));
+
+		if (parser->token == '*' || parser->token == '/')
+		{
+			GqlScalarExpr *prior = left;
+
+			if (literal || dynamic)
+				left = compact_leading_integer_term(parser, left, context, dynamic);
+			if (left == prior)
+				left = compact_captured_arithmetic(parser, left, depth, context, true, NULL);
+			dynamic = dynamic && left == prior;
+		}
+		if (min_precedence <= 5 && (parser->token == '+' || parser->token == '-'))
+		{
+			if (literal)
+				left = compact_literal_additions(parser, left, context, false);
+			else if (dynamic)
+				left = compact_literal_additions(parser, left, context, true);
+		}
+	}
 
 	for (;;)
 	{
@@ -1877,6 +6235,7 @@ parse_scalar_expr(GqlParser *parser, int depth, int min_precedence, GqlScalarCon
 			case '=':
 			case TOKEN_NOT_EQUAL:
 			case '<':
+			case TOKEN_LEFT_ARROW:
 			case TOKEN_LESS_EQUAL:
 			case '>':
 			case TOKEN_GREATER_EQUAL:
@@ -1886,7 +6245,7 @@ parse_scalar_expr(GqlParser *parser, int depth, int min_precedence, GqlScalarCon
 			default:
 				if (keyword(parser, "IS"))
 				{
-					kind = GQL_SCALAR_NULL_TEST;
+					kind = GQL_SCALAR_IS_TEST;
 					precedence = 3;
 				}
 				else if (keyword(parser, "AND"))
@@ -1905,36 +6264,124 @@ parse_scalar_expr(GqlParser *parser, int depth, int min_precedence, GqlScalarCon
 		}
 		if (precedence < min_precedence)
 			return left;
+		if ((kind == GQL_SCALAR_AND || kind == GQL_SCALAR_OR) &&
+			wide_scalar_arm_syntax(parser, context))
+		{
+			List	   *terms = list_make1(left);
+			const char *op = kind == GQL_SCALAR_AND ? "AND" : "OR";
+			int			max_terms = *budget;
+
+			/* Bound each operand, not the length of a flat Boolean run. */
+			do
+			{
+				*budget = first_terms;
+				expr = make_scalar_expr(parser, kind, context);
+				next_token(parser);
+				expr->right = parse_scalar_expr(parser, depth, precedence + 1, context);
+				terms = lappend(terms, expr);
+				max_terms = Max(max_terms, *budget);
+			} while (keyword(parser, op));
+			*budget = max_terms;
+			left = balance_scalar_logic(terms, 0, list_length(terms));
+			list_free(terms);
+			continue;
+		}
+		if (factor_complete && precedence >= 3)
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, "parenthesize the preceding GQL Boolean factor before this operator");
+		if (kind == GQL_SCALAR_CONCAT && wide_scalar_arm_syntax(parser, context) &&
+			GetDatabaseEncoding() == PG_UTF8)
+		{
+			GqlScalarExpr *compacted = left;
+
+			if (parser->start >= concat_scan_end)
+				compacted = compact_literal_concat(parser, left, context, &concat_scan_end);
+			if (compacted == left && parser->start >= capture_concat_end)
+				compacted = compact_captured_concat(parser, left, depth, context, &capture_concat_end);
+			if (compacted != left)
+			{
+				left = compacted;
+				continue;
+			}
+		}
+		if (precedence == 5 && capture_arithmetic &&
+			parser->start >= addition_scan_end && repeated_additive_operand_start(parser))
+		{
+			const char *op_start = parser->start;
+
+			left = compact_captured_arithmetic(parser, left, depth, context, false, &addition_scan_end);
+			if (parser->start != op_start)
+				continue;
+		}
+		if (kind == GQL_SCALAR_IS_TEST &&
+			(expr = parse_normalized_suffix(parser, left, context)) != NULL)
+		{
+			left = expr;
+			continue;
+		}
 		expr = make_scalar_expr(parser, kind, context);
 		expr->left = left;
-		if (kind == GQL_SCALAR_NULL_TEST)
+		if (parser->request_syntax &&
+			(kind == GQL_SCALAR_ADD || kind == GQL_SCALAR_SUBTRACT ||
+			 kind == GQL_SCALAR_MULTIPLY || kind == GQL_SCALAR_DIVIDE))
+			expr->arithmetic_start = parser->start;
+		if (kind == GQL_SCALAR_IS_TEST)
 		{
-			next_token(parser);
-			expr->comparison = keyword(parser, "NOT") ? GQL_COMPARE_IS_NOT_NULL : GQL_COMPARE_IS_NULL;
-			if (expr->comparison == GQL_COMPARE_IS_NOT_NULL)
-				next_token(parser);
-			expect_keyword(parser, "NULL");
+			flag_null_test_operand(parser, left, first_token);
+			expr->comparison = is_test_suffix(parser, context != GQL_SCALAR_WRITE, true);
+			if (expr->comparison == GQL_COMPARE_BOOLEAN)
+				parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a supported GQL IS predicate");
+			if (gql_is_truth_test(expr->comparison))
+			{
+				factor_complete = true;
+				if (context == GQL_SCALAR_WHERE_OPERAND || context == GQL_SCALAR_INLINE_OPERAND)
+					parser->where_truth_test = true;
+			}
 		}
 		else
 		{
+			const char *operand_start = parser->cursor;
+			const char *right_start;
+			bool		adjacent_minus;
+
 			if (kind == GQL_SCALAR_COMPARE)
 				expr->comparison = comparison(parser);
 			else
 				next_token(parser);
+			right_start = parser->start;
+			adjacent_minus = kind == GQL_SCALAR_SUBTRACT &&
+				parser->token == '-' && parser->start == operand_start;
 			expr->right = parse_scalar_expr(parser, depth, precedence + 1, context);
+			if (kind == GQL_SCALAR_COMPARE)
+			{
+				check_comparison_end(parser);
+				flag_comparison_operand(parser, left, start);
+				flag_comparison_operand(parser, expr->right, right_start);
+			}
+			/* A multiplicative term is not itself a factor. */
+			if (adjacent_minus && expr->right->kind != GQL_SCALAR_MULTIPLY &&
+				expr->right->kind != GQL_SCALAR_DIVIDE)
+			{
+				parser->start = operand_start;
+				parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a separator before unary minus after GQL subtraction");
+			}
 		}
 		left = expr;
 	}
 }
 
+static GqlScalarExpr *parse_write_value(GqlParser *parser, const List *groups);
+
 static List *
-parse_insert_properties(GqlParser *parser, int *nproperties)
+parse_write_properties(GqlParser *parser, int *nproperties, bool insert, const List *groups)
 {
+	const char *start = parser->start;
 	List	   *properties = NIL;
 
 	if (parser->token != '{')
 		return NIL;
 	next_token(parser);
+	if (insert && parser->token == '}')
+		flag_feature(parser, "PGGQL_EMPTY_INSERT_PROPERTIES", start);
 	if (parser->token != '}')
 	{
 		for (;;)
@@ -1945,9 +6392,9 @@ parse_insert_properties(GqlParser *parser, int *nproperties)
 				parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL insert properties");
 			update->target = palloc0(sizeof(GqlExpr));
 			update->target->kind = GQL_EXPR_PROPERTY;
-			update->target->property = label_or_property_name(parser);
+			update->target->property = identifier(parser);
 			expect_token(parser, ':');
-			update->value = parse_scalar_expr(parser, 0, 1, GQL_SCALAR_WRITE);
+			update->value = parse_write_value(parser, groups);
 			properties = lappend(properties, update);
 			if (parser->token != ',')
 				break;
@@ -1975,6 +6422,7 @@ has_insert_id_anchor(const GqlPredicate *predicate, const char *name)
 
 	if (predicate == NULL)
 		return false;
+	check_stack_depth();
 	if (predicate->kind == GQL_PREDICATE_AND)
 		return has_insert_id_anchor(predicate->data.operands.left, name) ||
 			has_insert_id_anchor(predicate->data.operands.right, name);
@@ -2000,23 +6448,18 @@ insert_match_is_id_anchored(const GqlQuery *query)
 	return true;
 }
 
-static GqlValue *
+static GqlPageCount *
 parse_page_count(GqlParser *parser, const char *message)
 {
-	GqlValue   *count = palloc0(sizeof(GqlValue));
+	GqlPageCount *count = palloc0(sizeof(GqlPageCount));
 
 	if (parser->token == TOKEN_PARAMETER)
-		*count = value(parser);
-	else
 	{
-		JsonbValue	scalar = {.type = jbvNumeric};
-		int64		number = parse_unsigned_integer(parser, message, PG_INT64_MAX,
-													ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
-													"GQL page count exceeds the bigint range");
-
-		scalar.val.numeric = int64_to_numeric(number);
-		count->literal = JsonbValueToJsonb(&scalar);
+		count->parameter = palloc(sizeof(GqlValue));
+		*count->parameter = value(parser);
 	}
+	else
+		count->literal = parse_unsigned_integer(parser, message, PG_INT64_MAX, 0, NULL);
 	return count;
 }
 
@@ -2032,41 +6475,79 @@ gql_aggregate_name(GqlAggregate aggregate)
 	return names[aggregate];
 }
 
+static bool
+scalar_contains_aggregate(const GqlScalarExpr *scalar)
+{
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+		if ((scalar->kind == GQL_SCALAR_REFERENCE && scalar->reference->kind == GQL_EXPR_AGGREGATE) ||
+			scalar_contains_aggregate(scalar->left) ||
+			(scalar->otherwise != NULL && scalar_contains_aggregate(scalar->right)))
+			return true;
+	return false;
+}
+
 static GqlExpr *
-wrap_scalar_value(GqlScalarExpr *scalar, const GqlParser *start)
+wrap_scalar_value(GqlScalarExpr *scalar, const GqlParser *start, GqlScalarContext context)
 {
 	GqlExpr    *expr;
 
-	if (scalar->kind == GQL_SCALAR_REFERENCE)
+	if (scalar->kind == GQL_SCALAR_REFERENCE &&
+		!(scalar_result_allows_exists(context) && scalar->reference->kind == GQL_EXPR_EXISTS))
+	{
+		scalar->reference->nested_value_expression |= scalar->nested_value_expression;
 		return scalar->reference;
+	}
 	expr = palloc0(sizeof(GqlExpr));
 	expr->kind = GQL_EXPR_COMPOUND;
 	expr->position = expression_position(start);
 	expr->compound = scalar;
+	expr->unit_scalar = (context == GQL_SCALAR_RETURN || context == GQL_SCALAR_RESULT) &&
+		!start->inside_aggregate &&
+		scalar_contains_aggregate(scalar);
 	return expr;
 }
 
 static GqlExpr *
-parse_where_value(GqlParser *parser, GqlValue *literal)
+parse_where_value(GqlParser *parser, GqlValue *literal, bool clause_where)
 {
 	GqlParser	start = *parser;
-	GqlScalarExpr *scalar = parse_scalar_expr(parser, 0, 4, GQL_SCALAR_WHERE_OPERAND);
+	GqlScalarContext context = clause_where ? GQL_SCALAR_WHERE_OPERAND : GQL_SCALAR_INLINE_OPERAND;
+	GqlScalarExpr *scalar = parse_scalar_expr(parser, 0, 4, context);
+	GqlExpr    *expr;
 
 	/* Simple predicate operands already count toward the filter limit. */
 	if (scalar->kind == GQL_SCALAR_LITERAL ||
-		(scalar->kind == GQL_SCALAR_REFERENCE && scalar->reference->kind != GQL_EXPR_AGGREGATE))
-		parser->nwrite_terms = start.nwrite_terms;
-	if (scalar->kind == GQL_SCALAR_LITERAL)
+		(scalar->kind == GQL_SCALAR_REFERENCE && scalar->reference->kind != GQL_EXPR_AGGREGATE &&
+		 scalar->reference->kind != GQL_EXPR_EXISTS))
 	{
-		if (literal != NULL)
-		{
-			*literal = scalar->value;
-			return NULL;
-		}
-		if (start.token == TOKEN_IDENTIFIER)
-			return expression(&start);
+		parser->nwrite_terms = start.nwrite_terms;
+		parser->nscalar_terms = start.nscalar_terms;
 	}
-	return wrap_scalar_value(scalar, &start);
+	if (literal == NULL)
+	{
+		GqlScalarExpr *test = parse_normalized_suffix(parser, scalar, context);
+
+		if (test != NULL)
+			scalar = test;
+		flag_null_test_operand(parser, scalar, start.token);
+	}
+	if (literal != NULL || comparison_token(parser->token))
+		flag_comparison_operand(parser, scalar, start.start);
+	if (scalar->kind == GQL_SCALAR_LITERAL && literal != NULL)
+	{
+		*literal = scalar->value;
+		/* The caller records simple comparison slots only for open properties. */
+		literal->literal_start = NULL;
+		literal->literal_bytes = 0;
+		literal->scalar_literal_slot = false;
+		return NULL;
+	}
+	expr = wrap_scalar_value(scalar, &start, context);
+	if (clause_where && parser->flag_scope.predicate_groups != NIL &&
+		is_mapped_group_expression(parser, expr, parser->flag_scope.predicate_groups))
+		flag_feature(parser, "PGGQL_GROUP_MEMBER_PREDICATE", start.start);
+	return expr;
 }
 
 static GqlExpr *
@@ -2075,29 +6556,279 @@ scalar_value_expression(GqlParser *parser, int depth, GqlScalarContext context)
 	GqlParser	start = *parser;
 	GqlScalarExpr *compound = parse_scalar_expr(parser, depth, 1, context);
 
-	if (compound->kind == GQL_SCALAR_LITERAL && start.token == TOKEN_IDENTIFIER)
-	{
-		/* Preserve unqualified bindings named TRUE, FALSE or NULL. */
-		if (context == GQL_SCALAR_RESULT)
-			start.nresult_terms = parser->nresult_terms;
-		else
-			start.nwrite_terms = parser->nwrite_terms;
-		*parser = start;
-		return value_expression(parser);
-	}
-	return wrap_scalar_value(compound, &start);
+	return wrap_scalar_value(compound, &start, context);
 }
 
-static GqlExpr *result_expression(GqlParser *parser, bool nested);
+static bool scalar_references_binding(const GqlScalarExpr *scalar,
+									  const GqlBindingSearch *search);
+static bool exists_references_binding(const GqlQuery *match, const GqlBindingSearch *outer);
+
+static bool
+binding_matches(const char *name, const GqlBindingSearch *search)
+{
+	if (name == NULL)
+		return false;
+	for (; search->outer != NULL; search = search->outer)
+		if (binding_name_in_list(name, search->locals))
+			return false;
+	return search->test(name, search->context);
+}
+
+static bool
+expr_references_binding(const GqlExpr *expr, const GqlBindingSearch *search)
+{
+	if (expr == NULL)
+		return false;
+	check_stack_depth();
+	if (expr->kind == GQL_EXPR_EXISTS)
+		return search->descend && exists_references_binding(expr->exists_match, search);
+	return binding_matches(expr->variable, search) ||
+		scalar_references_binding(expr->compound, search) ||
+		expr_references_binding(expr->operand, search);
+}
+
+static bool
+scalar_references_binding(const GqlScalarExpr *scalar, const GqlBindingSearch *search)
+{
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+		if (expr_references_binding(scalar->reference, search) ||
+			scalar_references_binding(scalar->left, search) ||
+			(scalar->otherwise != NULL && scalar_references_binding(scalar->right, search)))
+			return true;
+	return false;
+}
+
+static bool
+predicate_references_binding(const GqlPredicate *predicate, const GqlBindingSearch *search)
+{
+	if (predicate == NULL)
+		return false;
+	check_stack_depth();
+	if (predicate->kind == GQL_PREDICATE_TEST)
+		return expr_references_binding(predicate->data.test.left, search) ||
+			expr_references_binding(predicate->data.test.right_expr, search);
+	return predicate_references_binding(predicate->data.operands.left, search) ||
+		predicate_references_binding(predicate->data.operands.right, search);
+}
+
+static bool
+is_result_alias(const GqlExpr *expr, const List *projections)
+{
+	ListCell   *cell;
+
+	if (expr->kind == GQL_EXPR_VARIABLE)
+		foreach(cell, projections)
+		{
+			const GqlExpr *item = lfirst(cell);
+
+			if (item->alias != NULL && strcmp(expr->variable, item->alias) == 0)
+				return true;
+		}
+	return false;
+}
+
+static bool
+page_references_binding(const GqlPageClause *page, const List *projections,
+						const GqlBindingSearch *search)
+{
+	for (; page != NULL; page = page->next)
+	{
+		ListCell   *cell;
+
+		foreach(cell, page->order_by)
+		{
+			const GqlOrderKey *key = lfirst(cell);
+
+			if (!is_result_alias(key->expr, projections) &&
+				expr_references_binding(key->expr, search))
+				return true;
+		}
+	}
+	return false;
+}
+
+static bool
+exists_references_binding(const GqlQuery *match, const GqlBindingSearch *outer)
+{
+	GqlBindingSearch search = {.outer = outer, .descend = true};
+	ListCell   *cell;
+	int			first = 0;
+
+	if (match->is_select || match->quantified || gql_has_path_selection(match))
+		return false;
+	if (page_references_binding(&match->initial_page, NIL, &search))
+		return true;
+	for (int c = 0; c < Max(1, match->nmatch_clauses); c++)
+	{
+		const GqlMatchClause *clause = match->nmatch_clauses == 0 ? NULL : &match->match_clauses[c];
+		int			end = clause == NULL ? match->npatterns : clause->end;
+
+		/* A clause's own declarations are visible before its qualification. */
+		for (int i = first; i < end; i++)
+		{
+			const GqlPattern *pattern = &match->patterns[i];
+
+			search.locals = collect_pattern_elements(pattern, search.locals, 0);
+			if (pattern->name != NULL)
+				search.locals = lappend(search.locals, pattern->name);
+			foreach(cell, pattern->subpaths)
+			{
+				const GqlSubpath *part = lfirst(cell);
+
+				search.locals = lappend(search.locals, part->name);
+			}
+		}
+		for (int i = first; i < end; i++)
+		{
+			const GqlPattern *pattern = &match->patterns[i];
+
+			for (int j = 0; j <= pattern->nedges; j++)
+				if (predicate_references_binding(pattern->nodes[j].predicate, &search) ||
+					(j < pattern->nedges && predicate_references_binding(pattern->edges[j].predicate, &search)))
+					goto found;
+		}
+		if (predicate_references_binding(clause == NULL ? match->where : clause->where, &search) ||
+			(clause != NULL && page_references_binding(&clause->page_after, NIL, &search)))
+			goto found;
+		first = end;
+	}
+	if (page_references_binding(&match->input_page, NIL, &search) ||
+		page_references_binding(&match->result_page, match->projections, &search))
+		goto found;
+	foreach(cell, match->projections)
+		if (expr_references_binding(lfirst(cell), &search))
+			goto found;
+	foreach(cell, match->group_by)
+	{
+		const GqlExpr *key = lfirst(cell);
+
+		if (!is_result_alias(key, match->projections) && expr_references_binding(key, &search))
+			goto found;
+	}
+	list_free(search.locals);
+	return false;
+
+found:
+	list_free(search.locals);
+	return true;
+}
+
+static bool
+other_element_binding(const char *reference, const void *context)
+{
+	const char *local = context;
+
+	return local == NULL || strcmp(reference, local) != 0;
+}
+
+static GqlPredicate *
+parse_element_condition(GqlParser *parser, char *name)
+{
+	GqlPredicate *predicate = NULL;
+	GqlQuotedMatchScope scope = {.element_name = name, .outer = parser->quoted_match_scope};
+	bool		wide = wide_filter_syntax(parser);
+	List	   *rest = NIL;
+
+	if (keyword(parser, "WHERE"))
+	{
+		const char *start = parser->start;
+
+		if (name == NULL && parser->request_syntax)
+			parse_error(parser, ERRCODE_SYNTAX_ERROR,
+						"a GQL inline WHERE requires an element variable declaration");
+		next_token(parser);
+		parser->quoted_match_scope = &scope;
+		predicate = parse_predicate(parser, 0, false);
+		parser->quoted_match_scope = scope.outer;
+		if (parser->flags != NULL)
+		{
+			GqlBindingSearch search = {.test = other_element_binding, .context = name, .descend = true};
+
+			if (name == NULL)
+				flag_feature(parser, "PGGQL_ANONYMOUS_INLINE_WHERE", start);
+			if (predicate_references_binding(predicate, &search))
+				flag_feature(parser, "G041", start);
+		}
+		return predicate;
+	}
+	if (parser->token != '{')
+		return NULL;
+
+	parser->match_property_map = true;
+	next_token(parser);
+	parser->quoted_match_scope = &scope;
+	for (;;)
+	{
+		GqlExpr    *property = palloc0(sizeof(GqlExpr));
+		GqlPredicate *pair = palloc0(sizeof(GqlPredicate));
+		GqlTest    *test = &pair->data.test;
+		bool		folded_terms = parser->folded_predicate_terms;
+		int			write_terms = parser->nwrite_terms;
+		int			scalar_terms = parser->nscalar_terms;
+		const char *right_start;
+
+		count_filter(parser);
+		property->kind = GQL_EXPR_PROPERTY;
+		property->pattern_property = true;
+		property->position = expression_position(parser);
+		record_name_span(parser, &property->property_span);
+		property->property = identifier(parser);
+		expect_token(parser, ':');
+		pair->kind = GQL_PREDICATE_TEST;
+		test->left = property;
+		test->comparison = GQL_COMPARE_EQ;
+		test->inline_condition = true;
+		if (wide)
+		{
+			parser->nwrite_terms = 0;
+			parser->nscalar_terms = 0;
+			parser->folded_predicate_terms = false;
+		}
+		right_start = parser->start;
+		test->right_expr = scalar_value_expression(parser, 0, GQL_SCALAR_INLINE_OPERAND);
+		if (wide)
+		{
+			if (test->right_expr->kind == GQL_EXPR_COMPOUND &&
+				test->right_expr->compound->kind == GQL_SCALAR_LITERAL)
+			{
+				test->right_expr->compound->value.literal_start = right_start;
+				test->right_expr->compound->value.literal_bytes = parser->start - right_start;
+				test->right_expr->compound->value.scalar_literal_slot = false;
+			}
+			pair->scalar_terms = parser->nscalar_terms;
+			pair->folded_terms = parser->folded_predicate_terms;
+			parser->nwrite_terms = write_terms;
+			parser->nscalar_terms = scalar_terms;
+			parser->folded_predicate_terms = folded_terms;
+		}
+		if (predicate == NULL)
+			predicate = pair;
+		else if (wide)
+			rest = lappend(rest, pair);
+		else
+			predicate = gql_combine_predicates(GQL_PREDICATE_AND, predicate, pair);
+		if (parser->token != ',')
+			break;
+		next_token(parser);
+	}
+	parser->quoted_match_scope = scope.outer;
+	expect_token(parser, '}');
+	return finish_predicate_chain(GQL_PREDICATE_AND, predicate, rest);
+}
+
+static GqlExpr *result_expression(GqlParser *parser, GqlScalarContext context, bool nested);
 
 static GqlExpr *
-aggregate_expression(GqlParser *parser, GqlAggregate aggregate, bool result, bool nested, int depth)
+aggregate_expression(GqlParser *parser, GqlAggregate aggregate, GqlScalarContext context, bool nested, int depth)
 {
 	GqlExpr    *expr = palloc0(sizeof(GqlExpr));
 
 	expr->kind = GQL_EXPR_AGGREGATE;
 	expr->aggregate = aggregate;
 	expr->position = expression_position(parser);
+	if (nested)
+		flag_feature(parser, "GE09", parser->start);
 	next_token(parser);
 	expect_token(parser, '(');
 	if (parser->token == '*')
@@ -2108,37 +6839,59 @@ aggregate_expression(GqlParser *parser, GqlAggregate aggregate, bool result, boo
 	}
 	else
 	{
+		bool		inside_aggregate = parser->inside_aggregate;
+		int			terms = parser->nscalar_terms;
+
 		expr->distinct = keyword(parser, "DISTINCT");
 		if (expr->distinct || keyword(parser, "ALL"))
 			next_token(parser);
-		if (!result)
-			expr->operand = scalar_value_expression(parser, depth, GQL_SCALAR_GROUP_OPERAND);
+		parser->inside_aggregate = true;
+		if (context == GQL_SCALAR_RETURN || context == GQL_SCALAR_RESULT ||
+			context == GQL_SCALAR_GROUP_OPERAND ||
+			terminal_sort_aggregate_syntax(parser, context) ||
+			input_sort_aggregate_syntax(parser, context) || nested)
+			expr->operand = scalar_value_expression(parser, depth, context);
 		else
-			expr->operand = nested ? scalar_value_expression(parser, 0, GQL_SCALAR_RESULT) :
-				result_expression(parser, true);
+			expr->operand = result_expression(parser, context, true);
+		parser->inside_aggregate = inside_aggregate;
+		if (!inside_aggregate && parser->wide_result_arms &&
+			(scalar_projection_context(context) || context == GQL_SCALAR_INPUT_ORDER ||
+			 context == GQL_SCALAR_RETURN_ORDER))
+			expr->operand->scalar_terms = parser->nscalar_terms - terms;
 	}
 	expect_token(parser, ')');
+	if (parser->flags != NULL && expr->operand != NULL)
+		parser->flag_scope.group_aggregates = lappend(parser->flag_scope.group_aggregates, expr);
 	return expr;
 }
 
 static GqlExpr *
-result_expression(GqlParser *parser, bool nested)
+result_expression(GqlParser *parser, GqlScalarContext context, bool nested)
 {
-	if (identifier_followed_by(parser, '('))
+	if (context != GQL_SCALAR_RETURN && context != GQL_SCALAR_RESULT &&
+		!terminal_sort_aggregate_syntax(parser, context) &&
+		!input_sort_aggregate_syntax(parser, context) &&
+		regular_function_token(parser))
 	{
 		GqlAggregate aggregate = aggregate_kind(parser);
 
 		if (aggregate <= GQL_AGG_MAX)
-			return aggregate_expression(parser, aggregate, true, nested, 0);
+		{
+			check_ordinary_count_star(parser, context);
+			return aggregate_expression(parser, aggregate, context, nested, 0);
+		}
 	}
-	return scalar_value_expression(parser, 0, GQL_SCALAR_RESULT);
+	return scalar_value_expression(parser, 0, context);
 }
 
 static void
 parse_group_by(GqlParser *parser, GqlQuery *query)
 {
+	bool		wide_group;
+
 	if (!keyword(parser, "GROUP"))
 		return;
+	flag_feature(parser, "GQ15", parser->start);
 	next_token(parser);
 	expect_keyword(parser, "BY");
 	query->grouping = GQL_GROUP_EXPLICIT;
@@ -2154,31 +6907,233 @@ parse_group_by(GqlParser *parser, GqlQuery *query)
 			return;
 		}
 	}
+	wide_group = !query->is_select && query->mutation == GQL_MUTATION_NONE &&
+		!query->quantified && !gql_has_path_selection(query) &&
+		(parser->request_syntax || parser->flags != NULL);
 	for (;;)
 	{
+		GqlParser	key_start = *parser;
+		const char *start = parser->start;
+		GqlExpr    *key;
+
 		if (list_length(query->group_by) == GQL_QUERY_MAX_COLUMNS)
 			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL grouping keys");
-		query->group_by = lappend(query->group_by, result_expression(parser, false));
+		if (wide_group)
+		{
+			parser->wide_result_arms = true;
+			parser->nresult_terms = 0;
+			parser->nscalar_terms = 0;
+		}
+		key = result_expression(parser, GQL_SCALAR_RESULT, false);
+		if (wide_group)
+		{
+			if (key->kind != GQL_EXPR_AGGREGATE)
+			{
+				if (parser->nscalar_terms > GQL_QUERY_MAX_RESULT_TERMS &&
+					key->kind != GQL_EXPR_COMPOUND)
+					parse_error(&key_start, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL scalar expression terms");
+				key->scalar_terms = parser->nscalar_terms;
+			}
+			parser->wide_result_arms = key_start.wide_result_arms;
+			parser->nresult_terms = key_start.nresult_terms;
+			parser->nscalar_terms = key_start.nscalar_terms;
+		}
+		if (key->kind != GQL_EXPR_VARIABLE || *start == '(')
+			flag_feature(parser, "PGGQL_GROUP_BY_EXPRESSION", start);
+		query->group_by = lappend(query->group_by, key);
 		if (parser->token != ',')
 			return;
 		next_token(parser);
 	}
 }
 
-static void
-parse_page_clause(GqlParser *parser, GqlPageClause *page)
+static bool
+bare_quoted_literal(const GqlExpr *expr, const GqlParser *start)
 {
+	return start->token == TOKEN_DOUBLE_QUOTED && expr->kind == GQL_EXPR_COMPOUND &&
+		expr->compound->kind == GQL_SCALAR_LITERAL;
+}
+
+static bool
+quoted_name_matches(const GqlParser *start, const char *name)
+{
+	return name != NULL && strlen(name) == start->quoted_length &&
+		memcmp(name, start->text, start->quoted_length) == 0;
+}
+
+static void
+bind_quoted_name(GqlParser *parser, GqlExpr *expr, char *name, const GqlParser *token)
+{
+	flag_feature(parser, "PGGQL_DELIMITED_VARIABLE", token->start);
+	expr->kind = GQL_EXPR_VARIABLE;
+	expr->variable = name;
+	expr->compound = NULL;
+	record_name_span(token, &expr->variable_span);
+}
+
+static char *
+find_quoted_match_name(const GqlQuery *query, const GqlParser *start)
+{
+	if (query->is_select || query->quantified || gql_has_path_selection(query) ||
+		query->mutation != GQL_MUTATION_NONE)
+		return NULL;
+	for (int i = 0; i < query->npatterns; i++)
+	{
+		const GqlPattern *pattern = &query->patterns[i];
+		List	   *elements;
+		ListCell   *cell;
+		char	   *name = NULL;
+
+		if (quoted_name_matches(start, pattern->name))
+			return pattern->name;
+		elements = collect_pattern_elements(pattern, NIL, 0);
+		foreach(cell, elements)
+			if (quoted_name_matches(start, lfirst(cell)))
+			{
+				name = lfirst(cell);
+				break;
+			}
+		list_free(elements);
+		if (name != NULL)
+			return name;
+	}
+	return NULL;
+}
+
+static char *
+find_visible_quoted_match_name(const GqlQuotedMatchScope *scope, const GqlParser *start)
+{
+	for (; scope != NULL; scope = scope->outer)
+	{
+		char	   *name = scope->query == NULL ?
+			(quoted_name_matches(start, scope->element_name) ? scope->element_name : NULL) :
+			find_quoted_match_name(scope->query, start);
+
+		if (name != NULL)
+			return name;
+	}
+	return NULL;
+}
+
+static void
+parse_sort_key(GqlParser *parser, GqlOrderKey *order, bool input, const GqlQuery *return_query)
+{
+	GqlParser	start = *parser;
+	GqlScalarContext context = input ? GQL_SCALAR_INPUT_ORDER :
+		return_query != NULL && !return_query->is_select && return_query->mutation == GQL_MUTATION_NONE ?
+		GQL_SCALAR_RETURN_ORDER : GQL_SCALAR_RESULT;
+	GqlExpr    *expr = result_expression(parser, context, false);
+
+	order->expr = expr;
+	if (!bare_quoted_literal(expr, &start))
+		return;
+	if (input && (parser->request_syntax || parser->flags != NULL))
+	{
+		char	   *name = find_visible_quoted_match_name(parser->quoted_match_scope, &start);
+
+		if (name != NULL)
+			bind_quoted_name(parser, expr, name, &start);
+	}
+	else if (return_query != NULL)
+	{
+		if (return_query->return_star_position != 0)
+		{
+			char	   *name = find_quoted_match_name(return_query, &start);
+
+			/* Nested stars only expose names that survive expansion. */
+			if (return_query->exists_depth != 0)
+			{
+				order->quoted_name = name;
+				if (name != NULL)
+					record_name_span(&start, &expr->variable_span);
+			}
+			else if (name != NULL)
+				bind_quoted_name(parser, expr, name, &start);
+		}
+		else
+		{
+			ListCell   *cell;
+
+			foreach(cell, return_query->projections)
+			{
+				const GqlExpr *item = lfirst(cell);
+
+				if (quoted_name_matches(&start, item->alias))
+				{
+					bind_quoted_name(parser, expr, item->alias, &start);
+					break;
+				}
+			}
+		}
+	}
+}
+
+static bool has_outer_value_aggregate(GqlParser *parser, const GqlExpr *expr);
+
+static void
+parse_page_clause(GqlParser *parser, GqlPageClause *page, bool input, const GqlQuery *query)
+{
+	const GqlQuery *return_query = input ? NULL : query;
+	/* SELECT contains its paging clauses directly, not a page statement. */
+	bool		page_statement = input || return_query != NULL;
+	bool		request_page = page_statement && (parser->request_syntax || parser->flags != NULL);
+
 	if (keyword(parser, "ORDER"))
 	{
+		List	   *groups = parser->flags != NULL ? collect_query_groups(query) : NIL;
+		bool		wide_page = request_page &&
+			(query == NULL || (!query->quantified && !gql_has_path_selection(query) &&
+							   !query->is_select && query->mutation == GQL_MUTATION_NONE));
+
 		next_token(parser);
 		expect_keyword(parser, "BY");
 		for (;;)
 		{
 			GqlOrderKey *key = palloc0(sizeof(GqlOrderKey));
+			GqlParser	key_start = *parser;
+			const char *start = parser->start;
 
-			if (list_length(page->order_by) == GQL_QUERY_MAX_COLUMNS)
+			if (!request_page && list_length(page->order_by) == GQL_QUERY_MAX_COLUMNS)
 				parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL sort keys");
-			key->expr = result_expression(parser, false);
+			/* Bound each key expression, not their combined size with RETURN. */
+			if (request_page)
+				parser->nresult_terms = 0;
+			if (wide_page)
+			{
+				parser->wide_result_arms = true;
+				parser->nscalar_terms = 0;
+			}
+			parse_sort_key(parser, key, input, return_query);
+			key->contains_aggregate = key->expr->kind == GQL_EXPR_AGGREGATE ||
+				scalar_contains_aggregate(key->expr->compound);
+			if (wide_page)
+			{
+				if (key->expr->kind != GQL_EXPR_AGGREGATE)
+				{
+					if (parser->nscalar_terms > GQL_QUERY_MAX_RESULT_TERMS &&
+						key->expr->kind != GQL_EXPR_COMPOUND)
+						parse_error(&key_start, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL scalar expression terms");
+					key->expr->scalar_terms = parser->nscalar_terms;
+				}
+				parser->wide_result_arms = key_start.wide_result_arms;
+				parser->nscalar_terms = key_start.nscalar_terms;
+			}
+			if (request_page)
+				parser->nresult_terms = key_start.nresult_terms;
+			if (parser->flags != NULL && !input &&
+				(key->expr->kind != GQL_EXPR_VARIABLE || *start == '('))
+			{
+				if (key->quoted_name == NULL)
+					flag_feature(parser, "GQ14", start);
+				else
+					defer_inherited_star_sort_flag(parser, key->quoted_name, key->expr->position,
+												   true, false);
+			}
+			if (parser->flags != NULL && !input && return_query != NULL &&
+				key->contains_aggregate && has_outer_value_aggregate(parser, key->expr))
+				flag_feature(parser, "GF20", start);
+			if (groups != NIL && is_mapped_group_expression(parser, key->expr, groups))
+				flag_feature(parser, "PGGQL_GROUP_MEMBER_SORT_KEY", start);
 			if (keyword(parser, "DESC") || keyword(parser, "DESCENDING"))
 			{
 				key->descending = true;
@@ -2189,6 +7144,7 @@ parse_page_clause(GqlParser *parser, GqlPageClause *page)
 			key->nulls_first = key->descending;
 			if (keyword(parser, "NULLS"))
 			{
+				flag_feature(parser, "GA03", parser->start);
 				next_token(parser);
 				key->nulls_first = keyword(parser, "FIRST");
 				expect_keyword(parser, key->nulls_first ? "FIRST" : "LAST");
@@ -2198,14 +7154,19 @@ parse_page_clause(GqlParser *parser, GqlPageClause *page)
 				break;
 			next_token(parser);
 		}
+		list_free(groups);
 	}
 	if (keyword(parser, "OFFSET") || keyword(parser, "SKIP"))
 	{
+		if (page_statement)
+			flag_feature(parser, "GQ12", parser->start);
 		next_token(parser);
 		page->offset = parse_page_count(parser, "expected an unsigned integer or parameter for GQL OFFSET");
 	}
 	if (keyword(parser, "LIMIT"))
 	{
+		if (page_statement)
+			flag_feature(parser, "GQ13", parser->start);
 		next_token(parser);
 		page->limit = parse_page_count(parser, "expected an unsigned integer or parameter for GQL LIMIT");
 	}
@@ -2216,6 +7177,7 @@ parse_insert(GqlParser *parser, GqlQuery *query)
 {
 	GqlInsert  *insert = palloc0(sizeof(GqlInsert));
 	GqlPattern *first = &insert->patterns[0];
+	List	   *groups = parser->flags != NULL ? collect_query_groups(query) : NIL;
 	int			nedges = 0;
 	int			nproperties = 0;
 	const GqlNodePattern *left;
@@ -2227,25 +7189,34 @@ parse_insert(GqlParser *parser, GqlQuery *query)
 	{
 		GqlPattern *pattern = &insert->patterns[insert->npatterns++];
 
-		if (parser->token == TOKEN_IDENTIFIER)
-			pattern->name = parse_path_name(parser);
+		reserve_path_terms(pattern, 1);
+		if (name_token(parser))
+			pattern->name = parse_path_name(parser, "PGGQL_INSERT_PATH_NAME");
 		for (;;)
 		{
 			GqlNodePattern *node = &pattern->nodes[pattern->nedges];
 			GqlEdgePattern *edge;
 
 			*node = node_prefix(parser, false);
-			node->insert_properties = parse_insert_properties(parser, &nproperties);
+			node->insert_properties = parse_write_properties(parser, &nproperties, true, groups);
 			expect_token(parser, ')');
+			if (parser->token == TOKEN_TILDE_LEFT_BRACKET)
+				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+							"undirected GQL edge INSERT is not supported");
 			if (!starts_edge(parser))
 				break;
 			if (++nedges > GQL_QUERY_MAX_EDGE_TERMS)
 				parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL INSERT exceeds eight edge terms");
+			reserve_path_terms(pattern, pattern->nedges + 1);
 			edge = &pattern->edges[pattern->nedges++];
-			*edge = edge_prefix(parser, false);
+			edge->direction = parser->token == TOKEN_LEFT_ARROW_BRACKET ?
+				GQL_EDGE_INCOMING : GQL_EDGE_OUTGOING;
+			expect_token(parser, edge->direction == GQL_EDGE_INCOMING ?
+						 TOKEN_LEFT_ARROW_BRACKET : TOKEN_MINUS_BRACKET);
+			edge_filler(parser, edge, false);
 			if (edge->labels.names == NIL)
 				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "GQL edge INSERT requires a label");
-			edge->insert_properties = parse_insert_properties(parser, &nproperties);
+			edge->insert_properties = parse_write_properties(parser, &nproperties, true, groups);
 			edge_suffix(parser, edge);
 			if (edge->direction == GQL_EDGE_EITHER)
 				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "GQL edge INSERT requires a direction");
@@ -2257,9 +7228,11 @@ parse_insert(GqlParser *parser, GqlQuery *query)
 						"GQL INSERT exceeds four patterns");
 		next_token(parser);
 	}
+	list_free(groups);
 
-	if (parser->write_uses_match || query->quantified || parser->nshared_nodes > 0 || gql_has_path_selection(query) ||
-		gql_has_page(&query->input_page))
+	/* Static scope snapshots retain the original MATCH patterns. */
+	if (parser->flags != NULL || parser->write_uses_match || query->quantified ||
+		parser->nshared_nodes > 0 || gql_has_path_selection(query) || gql_has_page(&query->input_page))
 	{
 		query->insert = insert;
 		return;
@@ -2268,6 +7241,7 @@ parse_insert(GqlParser *parser, GqlQuery *query)
 	/* Keep the one-entity forms on their existing single DML statement path. */
 	if (insert->npatterns == 1 && first->nedges == 0 && query->npatterns == 0)
 	{
+		free_path_terms(&query->patterns[0]);
 		query->patterns[0] = *first;
 		query->updates = first->nodes[0].insert_properties;
 		query->npatterns = 1;
@@ -2282,6 +7256,8 @@ parse_insert(GqlParser *parser, GqlQuery *query)
 	{
 		first->nodes[0] = *left;
 		first->nodes[1] = *right;
+		for (int i = 0; i < query->npatterns; i++)
+			free_path_terms(&query->patterns[i]);
 		query->patterns[0] = *first;
 		query->updates = first->edges[0].insert_properties;
 		query->npatterns = 1;
@@ -2292,75 +7268,841 @@ parse_insert(GqlParser *parser, GqlQuery *query)
 
 
 static void
-parse_return(GqlParser *parser, GqlQuery *query)
+parse_result_items(GqlParser *parser, GqlQuery *query, bool select)
 {
-	expect_keyword(parser, "RETURN");
-	if (keyword(parser, "DISTINCT"))
-	{
-		query->distinct = true;
-		next_token(parser);
-	}
-	for (;;)
-	{
-		GqlExpr    *expr;
+	GqlScalarContext context = query->mutation != GQL_MUTATION_NONE ? GQL_SCALAR_RESULT :
+		select ? GQL_SCALAR_PROJECTION : GQL_SCALAR_RETURN;
+	bool		per_item_terms = context == GQL_SCALAR_RETURN && !query->quantified &&
+		!gql_has_path_selection(query) && (parser->request_syntax || parser->flags != NULL);
+	const char *clause = select ? "SELECT" : "RETURN";
+	const char *star_error = select ? "GQL SELECT * must be the entire select list" :
+		"GQL RETURN * must be the entire return list";
 
-		if (list_length(query->projections) == GQL_QUERY_MAX_COLUMNS)
-			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL result columns");
-		expr = result_expression(parser, false);
-		if (expr->kind == GQL_EXPR_AGGREGATE)
-			query->grouping = GQL_GROUP_IMPLICIT;
-		if (keyword(parser, "AS"))
-		{
-			next_token(parser);
-			expr->alias = identifier(parser);
-		}
-		query->projections = lappend(query->projections, expr);
-		if (parser->token != ',')
-			break;
+	expect_keyword(parser, clause);
+	query->distinct = keyword(parser, "DISTINCT");
+	if (query->distinct || keyword(parser, "ALL"))
 		next_token(parser);
+	if (parser->token == '*')
+	{
+		if (query->mutation != GQL_MUTATION_NONE)
+			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+						"GQL RETURN * is supported only in read-only queries");
+		query->return_star_position = expression_position(parser);
+		next_token(parser);
+		if (parser->token == ',' || keyword(parser, "AS"))
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, star_error);
 	}
-	parse_group_by(parser, query);
-	parse_page_clause(parser, &query->result_page);
+	else
+	{
+		List	   *groups = !select && parser->flags != NULL ? collect_query_groups(query) : NIL;
+
+		for (;;)
+		{
+			GqlParser	start = *parser;
+			GqlExpr    *expr;
+
+			if (list_length(query->projections) == GQL_QUERY_MAX_COLUMNS)
+				parse_error(parser, parser->request_syntax && !select ? ERRCODE_SYNTAX_ERROR :
+							ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL result columns");
+			parser->wide_result_arms = per_item_terms;
+			if (per_item_terms)
+			{
+				parser->nresult_terms = 0;
+				parser->nscalar_terms = 0;
+			}
+			expr = result_expression(parser, context, false);
+			if (per_item_terms)
+			{
+				GqlExpr    *input = expr->kind == GQL_EXPR_AGGREGATE ? expr->operand : expr;
+
+				if (input != NULL)
+					input->scalar_terms = parser->nscalar_terms;
+				parser->nresult_terms = start.nresult_terms;
+				parser->nscalar_terms = start.nscalar_terms;
+			}
+			parser->wide_result_arms = start.wide_result_arms;
+			if (!select && !keyword(parser, "AS") && bare_quoted_literal(expr, &start))
+			{
+				char	   *name = find_visible_quoted_match_name(parser->quoted_match_scope, &start);
+
+				if (name != NULL)
+					bind_quoted_name(parser, expr, name, &start);
+			}
+			if (groups != NIL && is_mapped_group_expression(parser, expr, groups))
+				flag_feature(parser, "PGGQL_GROUP_MEMBER_PROJECTION", start.start);
+			if (expr->kind == GQL_EXPR_AGGREGATE || expr->unit_scalar)
+				query->grouping = GQL_GROUP_IMPLICIT;
+			if (keyword(parser, "AS"))
+			{
+				next_token(parser);
+				record_name_span(parser, &expr->alias_span);
+				expr->alias = identifier(parser);
+			}
+			else if (expr->kind == GQL_EXPR_VARIABLE && start.token != '(')
+				expr->alias = expr->variable;
+			else if (select)
+				parse_error(parser, ERRCODE_SYNTAX_ERROR, "a GQL SELECT expression requires an AS alias");
+			else if (parser->request_syntax)
+				parse_error(&start, ERRCODE_SYNTAX_ERROR, "a GQL RETURN expression requires an AS alias");
+			else
+				flag_feature(parser, "PGGQL_UNNAMED_RETURN_ITEM", start.start);
+			if (expr->alias != NULL)
+			{
+				ListCell   *cell;
+
+				foreach(cell, query->projections)
+				{
+					const GqlExpr *previous = lfirst(cell);
+
+					if (previous->alias != NULL && strcmp(previous->alias, expr->alias) == 0)
+						parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
+									psprintf("duplicate GQL %s alias \"%s\"", clause, expr->alias));
+				}
+			}
+			query->projections = lappend(query->projections, expr);
+			if (parser->token != ',')
+				break;
+			next_token(parser);
+			if (parser->token == '*')
+				parse_error(parser, ERRCODE_SYNTAX_ERROR, star_error);
+		}
+		list_free(groups);
+	}
+}
+
+typedef enum GqlValueParens
+{
+	GQL_PARENS_EITHER,
+	GQL_PARENS_BOOLEAN,
+	GQL_PARENS_VALUE
+} GqlValueParens;
+
+typedef bool (*GqlValueReferenceVisitor)(GqlParser *parser, const GqlExpr *expr,
+									  bool nested, const void *context);
+
+static bool
+visit_scalar_value_references(GqlParser *parser, const GqlScalarExpr *scalar,
+							  bool nested, GqlValueParens parens,
+							  GqlValueReferenceVisitor visit, const void *context)
+{
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+	{
+		bool		logical = scalar->kind == GQL_SCALAR_AND || scalar->kind == GQL_SCALAR_OR ||
+			scalar->kind == GQL_SCALAR_NOT;
+		bool		boolean_syntax = logical || scalar->kind == GQL_SCALAR_COMPARE ||
+			scalar->kind == GQL_SCALAR_IS_TEST || scalar->kind == GQL_SCALAR_NORMALIZED;
+		bool		case_branch = scalar->kind == GQL_SCALAR_CASE;
+		bool		value_operands;
+		GqlValueParens left_parens = GQL_PARENS_VALUE;
+		GqlValueParens right_parens = GQL_PARENS_VALUE;
+
+		/* Boolean grouping is not a parenthesized <value expression>. */
+		nested |= scalar->nested_value_expression &&
+			(parens == GQL_PARENS_VALUE || (parens == GQL_PARENS_EITHER && !boolean_syntax));
+		if (scalar->kind == GQL_SCALAR_REFERENCE)
+			return visit(parser, scalar->reference, nested || scalar->reference->nested_value_expression, context);
+		value_operands = nested || scalar->kind == GQL_SCALAR_CAST ||
+			scalar->kind == GQL_SCALAR_COALESCE || scalar->kind == GQL_SCALAR_NULLIF;
+		if (scalar->kind == GQL_SCALAR_COMPARE)
+			left_parens = right_parens = GQL_PARENS_EITHER;
+		if (logical)
+			left_parens = right_parens = GQL_PARENS_BOOLEAN;
+		if (case_branch || (scalar->kind == GQL_SCALAR_IS_TEST && gql_is_truth_test(scalar->comparison)))
+			left_parens = GQL_PARENS_BOOLEAN;
+		if (visit_scalar_value_references(parser, scalar->left, value_operands, left_parens, visit, context))
+			return true;
+		if (scalar->otherwise != NULL)
+		{
+			if (visit_scalar_value_references(parser, scalar->right, value_operands || case_branch,
+											  right_parens, visit, context))
+				return true;
+			nested |= case_branch && !scalar->continues_conditional;
+			parens = GQL_PARENS_EITHER;
+		}
+		else
+		{
+			nested = value_operands || case_branch;
+			parens = right_parens;
+		}
+	}
+	return false;
+}
+
+static bool
+is_group_member_reference(GqlParser *parser, const GqlExpr *expr, bool nested, const void *context)
+{
+	return gql_is_group_member_kind(expr->kind) &&
+		expr->variable != NULL && binding_name_in_list(expr->variable, context);
+}
+
+static bool
+scalar_maps_group_members(GqlParser *parser, const GqlScalarExpr *scalar, const List *groups)
+{
+	return visit_scalar_value_references(parser, scalar, false, GQL_PARENS_EITHER,
+										 is_group_member_reference, groups);
+}
+
+static bool
+is_mapped_group_expression(GqlParser *parser, const GqlExpr *expr, const List *groups)
+{
+	if (expr->kind == GQL_EXPR_COMPOUND)
+		return scalar_maps_group_members(parser, expr->compound, groups);
+	return is_group_member_reference(parser, expr, false, groups);
+}
+
+static GqlScalarExpr *
+parse_write_value(GqlParser *parser, const List *groups)
+{
+	const char *start = parser->start;
+	GqlScalarExpr *value = parse_scalar_expr(parser, 0, 1, GQL_SCALAR_WRITE);
+
+	if (groups != NIL && scalar_maps_group_members(parser, value, groups))
+		flag_feature(parser, "PGGQL_GROUP_MEMBER_WRITE_VALUE", start);
+	return value;
+}
+
+static bool
+is_group_operand_reference(GqlParser *parser, const GqlExpr *expr, bool nested, const void *context)
+{
+	return (expr->kind == GQL_EXPR_VARIABLE || gql_is_group_member_kind(expr->kind)) &&
+		expr->variable != NULL && binding_name_in_list(expr->variable, context);
+}
+
+static bool
+aggregate_maps_group(GqlParser *parser, const GqlExpr *operand, const List *groups)
+{
+	if (groups == NIL)
+		return false;
+	/* An aggregate nested in the operand produces a value, not a group reference. */
+	if (operand->kind == GQL_EXPR_COMPOUND)
+		return visit_scalar_value_references(parser, operand->compound, false, GQL_PARENS_EITHER,
+											 is_group_operand_reference, groups);
+	return is_group_operand_reference(parser, operand, false, groups);
 }
 
 static void
-parse_set_replacement(GqlParser *parser, GqlUpdate *update, int *nitems)
+flag_group_aggregates(GqlParser *parser)
+{
+	List	   *groups;
+	List	   *nested_groups;
+	ListCell   *cell;
+
+	if (parser->flag_scope.group_aggregates == NIL)
+		return;
+	groups = collect_query_groups(parser->flag_scope.query);
+	if (groups == NIL)
+		return;
+	nested_groups = collect_query_groups_at_depth(parser->flag_scope.query, 2);
+	foreach(cell, parser->flag_scope.group_aggregates)
+	{
+		const GqlExpr *aggregate = lfirst(cell);
+		const GqlExpr *operand = aggregate->operand;
+		bool		per_leaf = aggregate_maps_group(parser, operand, nested_groups);
+
+		if (per_leaf)
+			flag_feature_at(parser, "PGGQL_GROUP_LEAF_AGGREGATE", aggregate->position);
+		if ((operand->kind != GQL_EXPR_VARIABLE || operand->nested_value_expression) &&
+			(per_leaf || aggregate_maps_group(parser, operand, groups)))
+			flag_feature_at(parser, "GQ17", aggregate->position);
+	}
+	list_free(nested_groups);
+	list_free(groups);
+}
+
+static bool
+is_outer_aggregate(GqlParser *parser, const GqlExpr *expr, bool nested, const void *context)
+{
+	return !nested && expr->kind == GQL_EXPR_AGGREGATE;
+}
+
+static bool
+has_outer_value_aggregate(GqlParser *parser, const GqlExpr *expr)
+{
+	if (expr->kind == GQL_EXPR_COMPOUND)
+		return visit_scalar_value_references(parser, expr->compound, false, GQL_PARENS_EITHER,
+											 is_outer_aggregate, NULL);
+	return is_outer_aggregate(parser, expr, expr->nested_value_expression, NULL);
+}
+
+static bool
+flag_discarded_binding(GqlParser *parser, const GqlExpr *expr, bool nested, const void *context)
+{
+	const GqlQuery *query = context;
+	ListCell   *item;
+
+	if (expr == NULL)
+		return false;
+	check_stack_depth();
+	if (expr->kind == GQL_EXPR_COMPOUND)
+		visit_scalar_value_references(parser, expr->compound, nested, GQL_PARENS_EITHER,
+									  flag_discarded_binding, query);
+	else if (expr->kind == GQL_EXPR_AGGREGATE)
+		flag_discarded_binding(parser, expr->operand, true, query);
+	else if (expr->variable != NULL)
+	{
+		int			position = expr->variable_position != 0 ? expr->variable_position : expr->position;
+		bool		pre_projection = !query->is_select && !nested && !expr->nested_value_expression;
+
+		if (query->return_star_position != 0)
+		{
+			defer_inherited_star_sort_flag(parser, expr->variable, position, false, pre_projection);
+			return false;
+		}
+		foreach(item, query->projections)
+		{
+			const GqlExpr *projection = lfirst(item);
+
+			if (projection->alias != NULL && strcmp(expr->variable, projection->alias) == 0)
+				return false;
+		}
+		if (pre_projection)
+			flag_feature_at(parser, "GQ16", position);
+		flag_feature_at(parser, "GA07", position);
+	}
+	return false;
+}
+
+static void
+flag_result_order_keys(GqlParser *parser, const GqlQuery *query)
+{
+	ListCell   *cell;
+
+	if (parser->flags == NULL ||
+		(query->return_star_position != 0 && (query->is_select || parser->flag_scope.outer == NULL)))
+		return;
+	foreach(cell, query->result_page.order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		flag_discarded_binding(parser, key->expr, false, query);
+	}
+}
+
+static bool
+known_vertical_return_aggregate(const GqlExpr *expr, const List *groups)
+{
+	const GqlExpr *operand = expr->operand;
+
+	if (expr->kind != GQL_EXPR_AGGREGATE)
+		return false;
+	if (groups == NIL || operand == NULL)
+		return true;
+	if (operand->kind == GQL_EXPR_COMPOUND)
+	{
+		GqlBindingSearch search = {.test = binding_name_in_list, .context = groups};
+
+		return !scalar_references_binding(operand->compound, &search);
+	}
+	if (operand->kind == GQL_EXPR_VARIABLE || gql_is_group_member_kind(operand->kind))
+		return operand->variable == NULL || !binding_name_in_list(operand->variable, groups);
+	/* A nested horizontal aggregate or an explicit group list is a single value. */
+	return true;
+}
+
+static bool
+inspect_return_aggregate(GqlParser *parser, const GqlExpr *expr, bool nested, const void *context)
+{
+	const List *groups = context;
+
+	if (expr->kind != GQL_EXPR_AGGREGATE || !nested)
+		return false;
+	if (parser->request_syntax && expr->aggregate == GQL_AGG_COUNT && expr->operand == NULL)
+		ordinary_count_star_error(parser, expr->position);
+	if (parser->flags != NULL)
+		flag_feature_at(parser, known_vertical_return_aggregate(expr, groups) ?
+						"PGGQL_VERTICAL_AGGREGATE_SUBEXPRESSION" : "GE09", expr->position);
+	return false;
+}
+
+static void
+inspect_aggregating_value(GqlParser *parser, const GqlExpr *expr, const List *groups)
+{
+	if (expr->kind == GQL_EXPR_COMPOUND)
+		visit_scalar_value_references(parser, expr->compound, false, GQL_PARENS_EITHER,
+									  inspect_return_aggregate, groups);
+	else
+		inspect_return_aggregate(parser, expr, expr->nested_value_expression, groups);
+}
+
+typedef struct GqlInputAggregateContext
+{
+	const List *groups;
+	bool		fixed;
+} GqlInputAggregateContext;
+
+static bool
+inspect_input_aggregate(GqlParser *parser, const GqlExpr *expr, bool nested, const void *context)
+{
+	const GqlInputAggregateContext *scope = context;
+	const GqlExpr *operand = expr->operand;
+
+	if (expr->kind != GQL_EXPR_AGGREGATE)
+		return false;
+	check_stack_depth();
+	if (nested)
+	{
+		if (parser->request_syntax && operand == NULL)
+			ordinary_count_star_error(parser, expr->position);
+		if (parser->request_syntax && scope->fixed)
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errmsg("a GQL aggregate in an ordinary value expression requires a group binding"),
+					 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 internalerrquery(parser->source),
+					 internalerrposition(expr->position)));
+		if (parser->flags != NULL && !known_vertical_return_aggregate(expr, scope->groups))
+			flag_feature_at(parser, "GE09", expr->position);
+	}
+	if (operand != NULL && operand->kind == GQL_EXPR_COMPOUND)
+		visit_scalar_value_references(parser, operand->compound, true, GQL_PARENS_EITHER,
+									  inspect_input_aggregate, context);
+	else if (operand != NULL)
+		inspect_input_aggregate(parser, operand, true, context);
+	return false;
+}
+
+static void
+inspect_input_aggregates(GqlParser *parser, const GqlPageClause *page, const GqlQuery *query)
+{
+	List	   *groups = NIL;
+	GqlInputAggregateContext scope = {.fixed = query == NULL || !query->quantified};
+
+	if (parser->flags == NULL && !parser->request_syntax)
+		return;
+	if (parser->flags != NULL)
+		groups = collect_query_groups(query);
+	scope.groups = groups;
+	for (; page != NULL; page = page->next)
+	{
+		ListCell   *cell;
+
+		foreach(cell, page->order_by)
+		{
+			GqlOrderKey *key = lfirst(cell);
+			GqlExpr    *expr = key->expr;
+
+			if (expr->kind == GQL_EXPR_COMPOUND && key->contains_aggregate)
+				visit_scalar_value_references(parser, expr->compound, false, GQL_PARENS_EITHER,
+											  inspect_input_aggregate, &scope);
+			else
+				inspect_input_aggregate(parser, expr, expr->nested_value_expression, &scope);
+		}
+	}
+	list_free(groups);
+}
+
+static bool
+uses_legacy_return_grouping(const GqlQuery *query, const List *groups)
+{
+	ListCell   *cell;
+
+	if (query->grouping == GQL_GROUP_EXPLICIT)
+		return false;
+	foreach(cell, query->projections)
+		if (known_vertical_return_aggregate(lfirst(cell), groups))
+			return true;
+
+	/* These result forms do not allow an unprojected aggregate to establish grouping. */
+	if (query->npatterns == 0 || query->return_star_position != 0 || query->distinct)
+		return false;
+	foreach(cell, query->result_page.order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		if (!key->expr->nested_value_expression && known_vertical_return_aggregate(key->expr, groups))
+			return true;
+	}
+	return false;
+}
+
+static void
+inspect_return_aggregates(GqlParser *parser, const GqlQuery *query, const char *start)
+{
+	List	   *groups = NIL;
+	ListCell   *cell;
+
+	if ((parser->flags == NULL && !parser->request_syntax) || query->mutation != GQL_MUTATION_NONE)
+		return;
+	if (parser->flags != NULL)
+		groups = collect_query_groups(query);
+	foreach(cell, query->projections)
+	{
+		const GqlExpr *expr = lfirst(cell);
+
+		if (expr->unit_scalar || expr->kind == GQL_EXPR_AGGREGATE)
+			inspect_aggregating_value(parser, expr, groups);
+	}
+	if (parser->request_syntax)
+		foreach(cell, query->result_page.order_by)
+		{
+			const GqlOrderKey *key = lfirst(cell);
+
+			/* The sort key with an aggregate becomes a synthesized RETURN item. */
+			if (key->contains_aggregate)
+				inspect_aggregating_value(parser, key->expr, groups);
+		}
+	if (parser->flags != NULL && gql_legacy_return_grouping && uses_legacy_return_grouping(query, groups))
+		flag_feature(parser, "PGGQL_LEGACY_RETURN_GROUPING", start);
+	list_free(groups);
+}
+
+static void
+parse_return(GqlParser *parser, GqlQuery *query)
+{
+	const char *start = parser->start;
+	GqlQuotedMatchScope scope = {.query = query, .outer = parser->quoted_match_scope};
+
+	parser->quoted_match_scope = &scope;
+	parse_result_items(parser, query, false);
+	parser->quoted_match_scope = scope.outer;
+	parse_group_by(parser, query);
+	if (query->return_star_position != 0 && query->grouping == GQL_GROUP_EXPLICIT)
+		parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
+					"GQL RETURN * cannot use GROUP BY");
+	parse_page_clause(parser, &query->result_page, false, query);
+	inspect_return_aggregates(parser, query, start);
+	flag_result_order_keys(parser, query);
+}
+
+static void
+parse_ambient_query(GqlParser *parser, GqlQuery *query, bool exists)
+{
+	int			wrappers = open_query_wrappers(parser);
+
+	if (wrappers != 0 && keyword(parser, "SELECT"))
+		parse_select(parser, query);
+	else
+	{
+		parse_page_sequence(parser, &query->initial_page, NULL, exists);
+		if (keyword(parser, "MATCH") || keyword(parser, "OPTIONAL"))
+			parse_match_sequence(parser, query, true, exists);
+		parse_return(parser, query);
+	}
+	close_query_wrappers(parser, wrappers);
+}
+
+static void
+parse_select_input(GqlParser *parser, GqlQuery *query, GqlGraphRef *graph, bool explicit_graph)
+{
+	GqlQuery   *input = new_query();
+	bool		outer_property_map = parser->match_property_map;
+	GqlFlagQueryScope outer_scope = parser->flag_scope;
+
+	check_stack_depth();
+	if (parser->exists_depth >= GQL_QUERY_MAX_SCALAR_NESTING)
+		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL subquery nesting exceeds 32 levels");
+	input->exists_depth = ++parser->exists_depth;
+	input->source = parser->source;
+	query->select_input = input;
+	query->select_input_graph = graph;
+	enter_flag_query(parser, input);
+	expect_token(parser, '{');
+	if (explicit_graph)
+		parse_ambient_query(parser, input, false);
+	else if (keyword(parser, "SELECT"))
+		parse_select(parser, input);
+	else
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL SELECT FROM without a graph name requires a nested SELECT");
+	if (input->quantified || gql_has_path_selection(input))
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL SELECT FROM subqueries require fixed, non-selective patterns");
+	expect_token(parser, '}');
+	parser->exists_depth--;
+	parser->match_property_map = outer_property_map;
+	parser->flag_scope = outer_scope;
+	if (keyword(parser, "WHERE"))
+	{
+		next_token(parser);
+		query->select_where = parse_predicate(parser, 0, true);
+	}
+}
+
+static void
+parse_select(GqlParser *parser, GqlQuery *query)
+{
+	const char *start = parser->start;
+	int			written_edges = 0;
+	int			first_filter = parser->nfilters;
+
+	flag_feature(parser, "GQ01", start);
+	query->is_select = true;
+	parse_result_items(parser, query, true);
+	if (!keyword(parser, "FROM"))
+	{
+		if (query->return_star_position != 0)
+			parse_error(parser, ERRCODE_SYNTAX_ERROR, "GQL SELECT * requires FROM");
+		check_legacy_filter_limit(parser, first_filter);
+		return;
+	}
+	next_token(parser);
+	for (;;)
+	{
+		GqlGraphRef *graph = NULL;
+		int			first = query->npatterns;
+		bool		explicit_graph = parser->token != '{';
+		bool		optional;
+
+		if (explicit_graph)
+		{
+			if (parser->token == TOKEN_PARAMETER || keyword(parser, "VARIABLE"))
+				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+							"GQL SELECT FROM does not support graph value expressions");
+			graph = palloc0(sizeof(GqlGraphRef));
+			if (keyword(parser, "CURRENT_GRAPH") || keyword(parser, "CURRENT_PROPERTY_GRAPH"))
+			{
+				graph->current_position = expression_position(parser);
+				next_token(parser);
+			}
+			else if (keyword(parser, "HOME_GRAPH") || keyword(parser, "HOME_PROPERTY_GRAPH"))
+				next_token(parser);
+			else
+			{
+				if (parser->token == TOKEN_IDENTIFIER &&
+					!keyword(parser, "CURRENT_SCHEMA") && !keyword(parser, "HOME_SCHEMA"))
+					graph->bare_position = expression_position(parser);
+				graph->name = parse_graph_name(parser, false);
+			}
+		}
+		if (parser->token == '{')
+		{
+			if (first != 0)
+				parse_error(parser, ERRCODE_SYNTAX_ERROR, "a GQL SELECT subquery cannot be combined with match sources");
+			parse_select_input(parser, query, graph, explicit_graph);
+			break;
+		}
+		optional = keyword(parser, "OPTIONAL");
+		if (optional)
+			parse_optional_match_prefix(parser);
+		parse_match(parser, query, &written_edges);
+		for (int i = first; i < query->npatterns; i++)
+			query->patterns[i].graph = graph;
+		if (query->quantified || gql_has_path_selection(query))
+			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+						"GQL SELECT FROM requires fixed, non-selective MATCH");
+		if (keyword(parser, "YIELD"))
+			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "GQL SELECT FROM does not support YIELD");
+		if (parser->token == ',')
+		{
+			save_chained_match(parser, query, optional);
+			next_token(parser);
+			continue;
+		}
+		if (keyword(parser, "WHERE"))
+		{
+			next_token(parser);
+			query->select_where = parse_predicate(parser, 0, true);
+		}
+		else
+		{
+			/* Without a separate WHERE or YIELD, the final WHERE belongs to SELECT. */
+			query->select_where = query->where;
+			query->where = NULL;
+		}
+		if (query->nmatch_clauses != 0 || query->select_where != NULL)
+			save_chained_match(parser, query, optional);
+		else
+			query->optional_match = optional;
+		break;
+	}
+	if (query->return_star_position == 0)
+		parse_group_by(parser, query);
+	else if (keyword(parser, "GROUP"))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "GQL SELECT * cannot use GROUP BY");
+	if (keyword(parser, "HAVING"))
+	{
+		GqlExpr    *having = palloc0(sizeof(GqlExpr));
+
+		next_token(parser);
+		having->kind = GQL_EXPR_COMPOUND;
+		having->position = expression_position(parser);
+		having->compound = parse_scalar_expr(parser, 0, 1, GQL_SCALAR_HAVING);
+		query->select_having = having;
+	}
+	parse_page_clause(parser, &query->result_page, false, NULL);
+	flag_result_order_keys(parser, query);
+	if (parser->flags != NULL && query->grouping == GQL_GROUP_IMPLICIT)
+	{
+		ListCell   *cell;
+
+		/* Nonaggregate result items introduce grouping keys. */
+		foreach(cell, query->projections)
+			if (!gql_is_vertical_aggregate(lfirst(cell)))
+				break;
+		if (cell == NULL)
+			flag_feature(parser, "PGGQL_SELECT_IMPLICIT_GROUPING", start);
+	}
+	check_legacy_filter_limit(parser, first_filter);
+}
+
+static void
+parse_set_replacement(GqlParser *parser, GqlUpdate *update, int *nitems, const List *groups)
 {
 	update->target->kind = GQL_EXPR_GRAPH_ID;
 	next_token(parser);
 	if (parser->token == TOKEN_PARAMETER)
 	{
+		flag_feature(parser, "PGGQL_SET_PROPERTY_MAP_PARAMETER", parser->start);
 		update->replacement_parameter = value(parser);
 		return;
 	}
 	if (parser->token != '{')
 		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a GQL property list or named parameter after '='");
 	--*nitems;
-	update->replacement = parse_insert_properties(parser, nitems);
+	update->replacement = parse_write_properties(parser, nitems, false, groups);
 	if (update->replacement == NIL)
 		++*nitems;
 }
 
-GqlQuery *
-gql_parse_query(const char *source)
+static bool
+starts_session_command(GqlParser *parser)
 {
-	GqlParser	parser = {0};
-	GqlQuery   *query = palloc0(sizeof(GqlQuery));
+	return (parser->request_syntax || parser->flags != NULL) && keyword(parser, "SESSION");
+}
 
-	parser.source = parser.cursor = source;
+static const char *
+parse_session_close(GqlParser *parser)
+{
+	const char *start = parser->start;
+
+	if (!starts_session_command(parser))
+		return NULL;
+	next_token(parser);
+	expect_keyword(parser, "CLOSE");
+	flag_feature(parser, "GS18", start);
+	return start;
+}
+
+static bool
+starts_linear_query(GqlParser *parser)
+{
+	return parser->token == '{' || starts_page_clause(parser) ||
+		keyword(parser, "RETURN") || keyword(parser, "FINISH") ||
+		keyword(parser, "MATCH") || keyword(parser, "OPTIONAL") ||
+		keyword(parser, "SELECT") || keyword(parser, "USE") ||
+		keyword(parser, "FILTER") || keyword(parser, "LET") ||
+		keyword(parser, "FOR") || keyword(parser, "CALL");
+}
+
+static bool
+starts_graph_ddl(GqlParser *parser)
+{
+	return keyword(parser, "CREATE") || keyword(parser, "DROP");
+}
+
+static bool
+starts_unsupported_program_suffix(GqlParser *parser, bool catalog)
+{
+	GqlParser	next = *parser;
+
+	/* Recognize the boundary, not the grammar of the unsupported next statement. */
+	if (keyword(parser, "NEXT"))
+	{
+		bool		catalog_next;
+		bool		statement;
+
+		next_token(&next);
+		if (keyword(&next, "YIELD"))
+		{
+			do
+			{
+				next_token(&next);
+				identifier(&next);
+				if (keyword(&next, "AS"))
+				{
+					next_token(&next);
+					identifier(&next);
+				}
+			} while (next.token == ',');
+		}
+		catalog_next = starts_graph_ddl(&next);
+		statement = catalog_next || starts_linear_query(&next) ||
+			starts_primitive_data_modifying_statement(&next);
+		if (statement && (catalog || catalog_next))
+			parse_error(parser, ERRCODE_SYNTAX_ERROR,
+						"a GQL catalog-modifying statement must be the only statement in its block");
+		return statement;
+	}
+	if (keyword(parser, "COMMIT") || keyword(parser, "ROLLBACK"))
+	{
+		next_token(&next);
+		parse_session_close(&next);
+		if (next.token == ';')
+			next_token(&next);
+		return next.token == TOKEN_END;
+	}
+	return false;
+}
+
+static bool
+starts_unsupported_read_suffix(GqlParser *parser)
+{
+	bool		set_operator = keyword(parser, "UNION") || keyword(parser, "EXCEPT") ||
+		keyword(parser, "INTERSECT");
+
+	if (set_operator || keyword(parser, "OTHERWISE"))
+	{
+		GqlParser	next = *parser;
+
+		next_token(&next);
+		if (set_operator && (keyword(&next, "ALL") || keyword(&next, "DISTINCT")))
+			next_token(&next);
+		return starts_linear_query(&next);
+	}
+	return starts_unsupported_program_suffix(parser, false);
+}
+
+static GqlQuery *
+parse_query(const char *source, List **flags, Jsonb *json_parameters, HTAB *bound_parameters,
+			bool request_syntax)
+{
+	GqlParser	parser = {.json_parameters = json_parameters, .bound_parameters = bound_parameters,
+		.flags = flags, .request_syntax = request_syntax};
+	GqlQuery   *query = new_query();
+	int			wrappers;
+	int			written_edges = 0;
+	bool		terminated;
+
+	set_parser_source(&parser, source);
+	enter_flag_query(&parser, query);
 	query->source = source;
 	next_token(&parser);
-	if (!keyword(&parser, "INSERT"))
+	if (parse_session_close(&parser) != NULL)
 	{
-		parse_match(&parser, query);
-		parse_page_clause(&parser, &query->input_page);
+		query->session_close = GQL_SESSION_CLOSE_ONLY;
+		goto end_program;
+	}
+	wrappers = open_query_wrappers(&parser);
+	if (keyword(&parser, "SELECT"))
+	{
+		parse_select(&parser, query);
+		goto done;
+	}
+	parse_page_sequence(&parser, &query->initial_page, NULL, true);
+	if (!keyword(&parser, "INSERT") && !keyword(&parser, "RETURN"))
+		written_edges = parse_match_sequence(&parser, query, true, true);
+	if (wrappers != 0 && !keyword(&parser, "RETURN"))
+		parse_error(&parser, ERRCODE_SYNTAX_ERROR, "expected GQL RETURN inside a nested query");
+	if (starts_primitive_data_modifying_statement(&parser))
+	{
+		if (written_edges > GQL_QUERY_MAX_EDGE_TERMS)
+			parse_error(&parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL write MATCH exceeds eight edge terms");
+		if (query->npatterns > GQL_QUERY_MAX_PATTERNS)
+			parse_error(&parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL write MATCH exceeds four patterns");
 	}
 	if (keyword(&parser, "INSERT"))
+	{
+		flag_feature(&parser, "GD01", parser.start);
 		parse_insert(&parser, query);
+	}
 	else if (keyword(&parser, "SET") || keyword(&parser, "REMOVE"))
 	{
+		List	   *groups = parser.flags != NULL && keyword(&parser, "SET") ?
+			collect_query_groups(query) : NIL;
 		int			nitems = 0;
 
+		flag_feature(&parser, "GD01", parser.start);
 		query->mutation = keyword(&parser, "SET") ? GQL_MUTATION_SET : GQL_MUTATION_REMOVE;
 		next_token(&parser);
 		for (;;)
@@ -2373,28 +8115,35 @@ gql_parse_query(const char *source)
 			if (update->target->kind == GQL_EXPR_VARIABLE &&
 				(parser.token == ':' || keyword(&parser, "IS")))
 			{
+				const char *start = parser.start;
+
+				flag_feature(&parser, "GD02", start);
 				update->target->kind = GQL_EXPR_GRAPH_ID;
 				update->labels = parse_labels(&parser, true, false).names;
+				if (list_length(update->labels) > 1)
+					flag_feature(&parser, "PGGQL_MULTI_LABEL_UPDATE", start);
 			}
 			else if (update->target->kind == GQL_EXPR_VARIABLE &&
 					 query->mutation == GQL_MUTATION_SET && parser.token == '=')
-				parse_set_replacement(&parser, update, &nitems);
+				parse_set_replacement(&parser, update, &nitems, groups);
 			else if (update->target->kind != GQL_EXPR_PROPERTY || OidIsValid(update->target->type))
 				parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
 							"GQL SET/REMOVE targets must be properties or element labels");
 			else if (query->mutation == GQL_MUTATION_SET)
 			{
 				expect_token(&parser, '=');
-				update->value = parse_scalar_expr(&parser, 0, 1, GQL_SCALAR_WRITE);
+				update->value = parse_write_value(&parser, groups);
 			}
 			query->updates = lappend(query->updates, update);
 			if (parser.token != ',')
 				break;
 			next_token(&parser);
 		}
+		list_free(groups);
 	}
 	else if (keyword(&parser, "DELETE") || keyword(&parser, "NODETACH") || keyword(&parser, "DETACH"))
 	{
+		flag_feature(&parser, "GD01", parser.start);
 		query->mutation = GQL_MUTATION_DELETE;
 		query->detach_delete = keyword(&parser, "DETACH");
 		if (query->detach_delete || keyword(&parser, "NODETACH"))
@@ -2407,23 +8156,43 @@ gql_parse_query(const char *source)
 			if (list_length(query->delete_targets) == GQL_QUERY_MAX_UPDATES)
 				parse_error(&parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL DELETE targets");
 			target->kind = GQL_EXPR_GRAPH_ID;
-			target->position = pg_mbstrlen_with_len(source, parser.start - source) + 1;
-			target->variable = identifier(&parser);
+			target->position = expression_position(&parser);
+			target->variable = variable_identifier(&parser, NULL);
 			query->delete_targets = lappend(query->delete_targets, target);
 			if (parser.token != ',')
 				break;
 			next_token(&parser);
 		}
 	}
+	if (gql_has_page(&query->initial_page) && query->mutation != GQL_MUTATION_NONE)
+		parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL paging before the first clause is supported only in read-only queries");
+	if (query->nmatch_clauses != 0 && query->mutation != GQL_MUTATION_NONE)
+		parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL MATCH chains are supported only in read-only queries");
+	if (query->optional_match && query->mutation != GQL_MUTATION_NONE)
+		parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL OPTIONAL MATCH is supported only in read-only queries");
+	if (parser.match_property_map &&
+		(query->mutation != GQL_MUTATION_NONE || query->quantified || gql_has_path_selection(query)))
+		parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL MATCH property maps require fixed, non-selective reads");
+	if (parser.where_truth_test &&
+		(query->mutation != GQL_MUTATION_NONE || query->quantified || gql_has_path_selection(query)))
+		parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL truth tests require fixed, non-selective read MATCH WHERE");
 	if (query->mutation != GQL_MUTATION_NONE &&
-		(parser.token == TOKEN_END || parser.token == ';' || keyword(&parser, "FINISH")))
+		(parser.token == TOKEN_END || parser.token == ';' || keyword(&parser, "FINISH") ||
+		 starts_session_command(&parser)))
 	{
 		GqlExpr    *count = palloc0(sizeof(GqlExpr));
 
 		if (keyword(&parser, "FINISH"))
 		{
+			flag_feature(&parser, "GQ27", parser.start);
 			next_token(&parser);
-			if (parser.token != TOKEN_END && parser.token != ';')
+			if (parser.token != TOKEN_END && parser.token != ';' &&
+				!starts_session_command(&parser))
 				parse_error(&parser, ERRCODE_SYNTAX_ERROR, "expected end of GQL statement after FINISH");
 		}
 
@@ -2436,17 +8205,51 @@ gql_parse_query(const char *source)
 	}
 	else
 		parse_return(&parser, query);
-	if (parser.token == ';')
+done:
+	if (query->mutation != GQL_MUTATION_NONE || query->quantified || gql_has_path_selection(query))
+		check_legacy_filter_limit(&parser, 0);
+	close_query_wrappers(&parser, wrappers);
+	if (parse_session_close(&parser) != NULL)
+		query->session_close = GQL_SESSION_CLOSE_AFTER_QUERY;
+end_program:
+	terminated = parser.token == ';';
+	if (terminated)
+	{
+		flag_feature(&parser, "PGGQL_TRAILING_SEMICOLON", parser.start);
 		next_token(&parser);
+	}
 	if (parser.token != TOKEN_END)
+	{
+		bool		unsupported = parser.token == TOKEN_IDENTIFIER;
+
+		if (request_syntax && query->mutation == GQL_MUTATION_NONE &&
+			query->session_close == GQL_SESSION_KEEP)
+			unsupported = !terminated && starts_unsupported_read_suffix(&parser);
+		if (query->session_close != GQL_SESSION_KEEP || (request_syntax && !unsupported))
+			parse_error(&parser, ERRCODE_SYNTAX_ERROR, "unexpected token after GQL statement");
 		parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
 					"trailing clauses or multiple GQL statements are not implemented");
+	}
+	flag_path_conditions(&parser);
+	flag_path_comparisons(&parser);
+	flag_inherited_path_joins(&parser);
+	flag_inherited_star_sort_keys(&parser);
+	flag_group_aggregates(&parser);
+	if (parser.source_positions != NULL)
+		pfree(parser.source_positions);
 	return query;
+}
+
+GqlQuery *
+gql_parse_query(const char *source, Jsonb *json_parameters, HTAB *bound_parameters,
+				bool request_syntax)
+{
+	return parse_query(source, NULL, json_parameters, bound_parameters, request_syntax);
 }
 
 typedef struct GqlPropertyDeclaration
 {
-	char		name[NAMEDATALEN];
+	char		name[GQL_IDENTIFIER_BUFSIZE];
 	Oid			type;
 	const GqlElementType *last_element;
 } GqlPropertyDeclaration;
@@ -2467,15 +8270,10 @@ parse_property_types(GqlParser *parser, GqlElementType *element, HTAB *declarati
 				parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
 							"too many properties in a GQL element type");
 			property = palloc0(sizeof(GqlPropertyType));
-			property->name = label_or_property_name(parser);
+			property->name = identifier(parser);
 			if (parser->token == TOKEN_TYPED || keyword(parser, "TYPED"))
 				next_token(parser);
-			if (parser->token != TOKEN_IDENTIFIER)
-				parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a GQL property type");
-			property->type = gql_property_type(parser->text);
-			if (!OidIsValid(property->type))
-				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-							"unsupported GQL property type in graph definition");
+			property->type = parse_property_type(parser, "unsupported GQL property type in graph definition");
 			entry = hash_search(declarations, property->name, HASH_ENTER, &found);
 			if (found && entry->last_element == element)
 				parse_error(parser, ERRCODE_DUPLICATE_OBJECT,
@@ -2485,9 +8283,9 @@ parse_property_types(GqlParser *parser, GqlElementType *element, HTAB *declarati
 							"a GQL property must have the same scalar type throughout the graph type");
 			entry->type = property->type;
 			entry->last_element = element;
-			next_token(parser);
 			if (keyword(parser, "NOT"))
 			{
+				flag_feature(parser, "GV90", parser->start);
 				next_token(parser);
 				expect_keyword(parser, "NULL");
 				property->required = true;
@@ -2548,7 +8346,7 @@ starts_type_key_labels(GqlParser *parser, bool pattern)
 	do
 	{
 		next_token(&lookahead);
-		if (!label_or_property_token(&lookahead))
+		if (!name_token(&lookahead))
 			return false;
 		next_token(&lookahead);
 	} while (!single && lookahead.token == '&');
@@ -2560,9 +8358,17 @@ starts_type_key_labels(GqlParser *parser, bool pattern)
 }
 
 static const char *
+node_type_alias(GqlParser *parser)
+{
+	if (parser->token == TOKEN_DELIMITED_IDENTIFIER || parser->token == TOKEN_DOUBLE_QUOTED)
+		flag_feature(parser, "PGGQL_DELIMITED_NODE_TYPE_ALIAS", parser->start);
+	return identifier(parser);
+}
+
+static const char *
 parse_optional_node_type_reference(GqlParser *parser, bool allow_declaration)
 {
-	if (parser->token != TOKEN_IDENTIFIER)
+	if (!name_token(parser))
 		return NULL;
 	if (type_label_keyword(parser))
 	{
@@ -2576,7 +8382,7 @@ parse_optional_node_type_reference(GqlParser *parser, bool allow_declaration)
 			  starts_type_key_labels(&lookahead, true)))
 			return NULL;
 	}
-	return identifier(parser);
+	return node_type_alias(parser);
 }
 
 static List *
@@ -2588,11 +8394,11 @@ parse_optional_type_labels(GqlParser *parser, bool node)
 	if (!starts_type_labels(parser))
 		return NIL;
 	next_token(parser);
-	parse_label_name(parser, &labels);
+	parse_declared_label(parser, &labels);
 	while (node && !single && parser->token == '&')
 	{
 		next_token(parser);
-		parse_label_name(parser, &labels);
+		parse_declared_label(parser, &labels);
 	}
 	list_sort(labels, compare_type_labels);
 	for (int i = 1; i < list_length(labels); i++)
@@ -2722,7 +8528,7 @@ starts_anonymous_node_phrase(GqlParser *parser)
 	next_token(&lookahead);
 	if (starts_type_implication_with_labels(&lookahead))
 		return false;
-	if (!label_or_property_token(&lookahead))
+	if (!name_token(&lookahead))
 		return false;
 	if (type_label_keyword(&lookahead))
 	{
@@ -2737,9 +8543,9 @@ starts_anonymous_node_phrase(GqlParser *parser)
 		/* Preserve a label named AS, including an explicit alias after it. */
 		next_token(&lookahead);
 		if (!keyword(&lookahead, "AS"))
-			return lookahead.token != TOKEN_IDENTIFIER || keyword(&lookahead, "IMPLIES");
+			return !name_token(&lookahead) || keyword(&lookahead, "IMPLIES");
 		next_token(&lookahead);
-		return lookahead.token == TOKEN_IDENTIFIER;
+		return name_token(&lookahead);
 	}
 	if (!type_label_keyword(&lookahead))
 		return true;
@@ -2747,10 +8553,10 @@ starts_anonymous_node_phrase(GqlParser *parser)
 	/* Two label keywords can be an introducer and label, or a name and introducer. */
 	next_token(&lookahead);
 	if (!keyword(&lookahead, "AS"))
-		return !label_or_property_token(&lookahead);
+		return !name_token(&lookahead);
 	/* AS can itself be the label unless it introduces a trailing alias. */
 	next_token(&lookahead);
-	if (lookahead.token != TOKEN_IDENTIFIER)
+	if (!name_token(&lookahead))
 		return false;
 	next_token(&lookahead);
 	return lookahead.token == ',' || lookahead.token == '}';
@@ -2796,7 +8602,7 @@ parse_node_type_phrase(GqlParser *parser, GqlElementType *element, HTAB *declara
 	if (keyword(parser, "AS"))
 	{
 		next_token(parser);
-		element->alias = identifier(parser);
+		element->alias = node_type_alias(parser);
 	}
 }
 
@@ -2810,7 +8616,7 @@ starts_anonymous_edge_phrase(GqlParser *parser)
 	next_token(&lookahead);
 	if (starts_type_implication_with_labels(&lookahead))
 		return false;
-	if (!label_or_property_token(&lookahead))
+	if (!name_token(&lookahead))
 		return false;
 	if (!type_label_keyword(&lookahead))
 		return true;
@@ -2818,7 +8624,7 @@ starts_anonymous_edge_phrase(GqlParser *parser)
 	/* With two label keywords, the first can be a name and the second an introducer. */
 	next_token(&lookahead);
 	if (!keyword(&lookahead, "CONNECTING"))
-		return !label_or_property_token(&lookahead);
+		return !name_token(&lookahead);
 	next_token(&lookahead);
 	return lookahead.token == '(';
 }
@@ -2855,13 +8661,13 @@ parse_edge_type_phrase(GqlParser *parser, GqlElementType *element, HTAB *declara
 	parse_edge_type_filler(parser, element, declarations);
 	expect_keyword(parser, "CONNECTING");
 	expect_token(parser, '(');
-	left = identifier(parser);
+	left = node_type_alias(parser);
 	incoming = parser->token == TOKEN_LEFT_ARROW;
 	if (incoming || parser->token == TOKEN_RIGHT_ARROW)
 		next_token(parser);
 	else
 		expect_keyword(parser, "TO");
-	right = identifier(parser);
+	right = node_type_alias(parser);
 	expect_token(parser, ')');
 	element->source.name = incoming ? right : left;
 	element->target.name = incoming ? left : right;
@@ -2884,10 +8690,12 @@ parse_element_type_pattern(GqlParser *parser, GqlElementType *element,
 	if (has_properties)
 		parse_property_types(parser, element, declarations);
 	expect_token(parser, ')');
+	if (parser->token == TOKEN_TILDE_LEFT_BRACKET)
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "undirected GQL edge types are not supported");
 	edge = edge_prefix || starts_edge(parser);
 	if (edge)
 	{
-		bool		incoming = parser->token == TOKEN_LEFT_ARROW;
+		bool		incoming = parser->token == TOKEN_LEFT_ARROW_BRACKET;
 		GqlEndpointType right = {0};
 
 		if ((!edge_prefix && element->name != NULL) ||
@@ -2897,11 +8705,9 @@ parse_element_type_pattern(GqlParser *parser, GqlElementType *element,
 		if (has_properties)
 			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
 						"a GQL edge endpoint cannot declare properties");
-		expect_token(parser, incoming ? TOKEN_LEFT_ARROW : '-');
-		expect_token(parser, '[');
+		expect_token(parser, incoming ? TOKEN_LEFT_ARROW_BRACKET : TOKEN_MINUS_BRACKET);
 		parse_edge_type_filler(parser, element, declarations);
-		expect_token(parser, ']');
-		expect_token(parser, incoming ? '-' : TOKEN_RIGHT_ARROW);
+		expect_token(parser, incoming ? TOKEN_BRACKET_MINUS : TOKEN_BRACKET_RIGHT_ARROW);
 		expect_token(parser, '(');
 		right.name = parse_optional_node_type_reference(parser, false);
 		if (right.name == NULL)
@@ -2935,15 +8741,17 @@ parse_inline_graph_type(GqlParser *parser, GqlGraphDdl *ddl)
 	HTAB	   *declarations;
 	int			ntypes = 0;
 	ListCell   *cell;
+	const char *start = parser->start;
 
 	expect_token(parser, '{');
 	if (parser->token == '}')
 	{
+		flag_feature(parser, "PGGQL_EMPTY_GRAPH_TYPE", start);
 		next_token(parser);
 		return;
 	}
 
-	ctl.keysize = NAMEDATALEN;
+	ctl.keysize = GQL_IDENTIFIER_BUFSIZE;
 	ctl.entrysize = sizeof(GqlPropertyDeclaration);
 	ctl.hcxt = CurrentMemoryContext;
 	declarations = hash_create("GQL property declarations", 32, &ctl,
@@ -2977,16 +8785,9 @@ parse_inline_graph_type(GqlParser *parser, GqlGraphDdl *ddl)
 			next_token(parser);
 			if (keyword(parser, "TYPE"))
 			{
-				GqlParser	lookahead = *parser;
-
-				/* TYPE is optional and can still be a pattern's name. */
-				next_token(&lookahead);
-				if (lookahead.token == TOKEN_IDENTIFIER ||
-					((node_prefix || directed) &&
-					 (lookahead.token == ':' || lookahead.token == TOKEN_IMPLIES)) ||
-					(node_prefix && (lookahead.token == '{' || lookahead.token == ',' ||
-									 lookahead.token == '}')))
-					*parser = lookahead;
+				next_token(parser);
+				if (parser->token == '(')
+					parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a GQL element type name after TYPE");
 			}
 			if (node_prefix && keyword(parser, "IMPLIES"))
 			{
@@ -3080,20 +8881,100 @@ parse_inline_graph_type(GqlParser *parser, GqlGraphDdl *ddl)
 	hash_destroy(declarations);
 }
 
+static bool
+starts_catalog_name(const GqlParser *parser)
+{
+	if (parser->token == '.')
+	{
+		GqlParser	lookahead = *parser;
+
+		next_token(&lookahead);
+		return lookahead.token == '/';
+	}
+	return name_token(parser) || parser->token == '/';
+}
+
+static bool
+parse_root_catalog_parent(GqlParser *parser)
+{
+	if (parser->token != '/')
+	{
+		GqlParser	lookahead = *parser;
+
+		if (parser->token != '.' && !keyword(parser, "CURRENT_SCHEMA") &&
+			!keyword(parser, "HOME_SCHEMA"))
+			return false;
+		next_token(&lookahead);
+		if (lookahead.token != '/')
+			return false;
+		*parser = lookahead;
+	}
+	next_token(parser);
+	return true;
+}
+
+static const char *
+parse_catalog_component(GqlParser *parser)
+{
+	if (name_token(parser) && strlen(parser->text) >= NAMEDATALEN)
+		parse_error(parser, ERRCODE_NAME_TOO_LONG,
+					psprintf("PostgreSQL-backed GQL catalog name exceeds %d bytes", NAMEDATALEN - 1));
+	return identifier(parser);
+}
+
+static const char *
+parse_graph_name(GqlParser *parser, bool type_may_follow)
+{
+	const char *name;
+
+	parse_root_catalog_parent(parser);
+	name = identifier(parser);
+	if (parser->token == '/' || parser->token == '.')
+	{
+		if (parser->request_syntax)
+		{
+			GqlParser	next = *parser;
+			bool		type_suffix = false;
+
+			/* A standalone /Type or ./Type may be an unmarked graph type. */
+			if (type_may_follow && parse_root_catalog_parent(&next) && name_token(&next) &&
+				(next.token != TOKEN_IDENTIFIER || !reserved_identifier(next.text)))
+			{
+				next_token(&next);
+				type_suffix = next.token == TOKEN_END || next.token == ';' ||
+					keyword(&next, "AS") || keyword(&next, "CREATE") || keyword(&next, "DROP");
+				if (!type_suffix && parse_session_close(&next) != NULL)
+				{
+					if (next.token == ';')
+						next_token(&next);
+					type_suffix = next.token == TOKEN_END;
+				}
+			}
+			if (!type_suffix)
+				parse_error(parser, ERRCODE_SYNTAX_ERROR, "GQL graph parent must identify the catalog root schema");
+		}
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL graph names support only the catalog root; use TYPED before a slash- or dot-prefixed type");
+	}
+	return name;
+}
+
 static void
 parse_graph_type_name(GqlParser *parser, GqlGraphTypeName *type)
 {
-	const char *name = identifier(parser);
+	bool		root = parse_root_catalog_parent(parser);
+	const char *name = parse_catalog_component(parser);
 
-	if (parser->token == '.')
+	if (!root && parser->token == '.')
 	{
+		flag_feature(parser, "PGGQL_SQL_TYPE_SCHEMA", parser->start);
 		next_token(parser);
 		type->schema = name;
-		type->name = identifier(parser);
+		type->name = parse_catalog_component(parser);
 	}
 	else
 	{
-		type->schema = "public";
+		type->schema = GQL_ROOT_TYPE_SCHEMA;
 		type->name = name;
 	}
 }
@@ -3127,10 +9008,10 @@ parse_like_graph(GqlParser *parser)
 	if (!keyword(&lookahead, "LIKE"))
 		return NULL;
 	next_token(&lookahead);
-	if (lookahead.token != TOKEN_IDENTIFIER)
+	if (!starts_catalog_name(&lookahead))
 		return NULL;
 	*parser = lookahead;
-	return identifier(parser);
+	return parse_graph_name(parser, false);
 }
 
 static void
@@ -3174,17 +9055,28 @@ starts_inline_graph_type(GqlParser *parser)
 static void
 parse_create_graph(GqlParser *parser, GqlGraphDdl *ddl)
 {
-	ddl->name = identifier(parser);
+	const char *type_start;
+
+	ddl->name = parse_graph_name(parser, true);
+	type_start = parser->start;
 	ddl->like_graph = parse_like_graph(parser);
 	if (ddl->like_graph != NULL)
 	{
+		flag_feature(parser, "GG04", type_start);
+		flag_feature(parser, "GG02", type_start);
 		ddl->kind = GQL_CREATE_GRAPH_LIKE;
 		return;
 	}
 	if (parser->token == TOKEN_TYPED || keyword(parser, "TYPED"))
 		next_token(parser);
+	type_start = parser->start;
+	if (parser->token == TOKEN_END || parser->token == ';' ||
+		keyword(parser, "CREATE") || keyword(parser, "DROP"))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
+					"CREATE GRAPH requires ANY or a GQL graph type");
 	if (keyword(parser, "ANY"))
 	{
+		flag_feature(parser, "GG01", type_start);
 		ddl->kind = GQL_CREATE_OPEN_GRAPH;
 		next_token(parser);
 		if (keyword(parser, "PROPERTY"))
@@ -3197,67 +9089,234 @@ parse_create_graph(GqlParser *parser, GqlGraphDdl *ddl)
 	}
 	else if (starts_inline_graph_type(parser))
 	{
+		flag_feature(parser, "GG02", type_start);
+		flag_feature(parser, "GG03", type_start);
 		ddl->kind = GQL_CREATE_CLOSED_GRAPH;
 		parse_inline_graph_type(parser, ddl);
 	}
-	else if (parser->token == TOKEN_IDENTIFIER)
+	else if (starts_catalog_name(parser))
 	{
+		flag_feature(parser, "GG02", type_start);
 		ddl->kind = GQL_CREATE_GRAPH_OF_TYPE;
 		parse_graph_type_name(parser, &ddl->type);
 	}
 	else
-		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+		parse_error(parser, parser->request_syntax && parser->token != TOKEN_IDENTIFIER ?
+					ERRCODE_SYNTAX_ERROR : ERRCODE_FEATURE_NOT_SUPPORTED,
 					"CREATE GRAPH requires ANY or a GQL graph type");
+}
+
+static GqlGraphDdl *
+parse_graph_ddl(GqlParser *parser)
+{
+	GqlGraphDdl *ddl = palloc0(sizeof(GqlGraphDdl));
+	bool		create;
+	bool		graph_type;
+	const char *start = parser->start;
+	const char *condition;
+
+	create = keyword(parser, "CREATE");
+	if (!create && !keyword(parser, "DROP"))
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"gql.execute_ddl supports creating and dropping graphs and graph types");
+	next_token(parser);
+	if (create && keyword(parser, "OR"))
+	{
+		next_token(parser);
+		expect_keyword(parser, "REPLACE");
+		ddl->replace = true;
+	}
+	if (keyword(parser, "PROPERTY"))
+		next_token(parser);
+	expect_keyword(parser, "GRAPH");
+	graph_type = keyword(parser, "TYPE");
+	if (graph_type)
+		next_token(parser);
+	flag_feature(parser, graph_type ? "GG02" : "GC04", start);
+	condition = parser->start;
+	ddl->conditional = parse_ddl_condition(parser, create);
+	if (ddl->conditional)
+		flag_feature(parser, graph_type ? "GC03" : "GC05", condition);
+	if (ddl->replace && ddl->conditional)
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "GQL OR REPLACE cannot be combined with IF NOT EXISTS");
+	if (graph_type)
+	{
+		parse_graph_type_name(parser, &ddl->type);
+		ddl->kind = create ? GQL_CREATE_GRAPH_TYPE : GQL_DROP_GRAPH_TYPE;
+		if (create)
+			parse_create_graph_type(parser, ddl);
+	}
+	else if (!create)
+	{
+		ddl->name = parse_graph_name(parser, false);
+		ddl->kind = GQL_DROP_GRAPH;
+	}
+	else
+		parse_create_graph(parser, ddl);
+	return ddl;
+}
+
+static bool
+starts_unsupported_catalog_suffix(GqlParser *parser, GqlGraphDdlKind kind)
+{
+	if (keyword(parser, "AS") &&
+		(kind == GQL_CREATE_OPEN_GRAPH || kind == GQL_CREATE_CLOSED_GRAPH ||
+		 kind == GQL_CREATE_GRAPH_OF_TYPE || kind == GQL_CREATE_GRAPH_LIKE))
+	{
+		GqlParser	source = *parser;
+
+		next_token(&source);
+		expect_keyword(&source, "COPY");
+		expect_keyword(&source, "OF");
+		if (source.token == TOKEN_END || source.token == ';' ||
+			source.token == ')' || source.token == ']' || source.token == '}' ||
+			keyword(&source, "CREATE") || keyword(&source, "DROP") ||
+			starts_session_command(&source))
+			parse_error(&source, ERRCODE_SYNTAX_ERROR, "expected a GQL graph expression after AS COPY OF");
+		return true;
+	}
+	if (keyword(parser, "OPTIONAL"))
+	{
+		GqlParser	call = *parser;
+
+		next_token(&call);
+		return keyword(&call, "CALL");
+	}
+	return keyword(parser, "CALL") || starts_unsupported_program_suffix(parser, true);
+}
+
+static List *
+parse_graph_ddls(const char *source, bool sequence, List **flags, bool request_syntax,
+				 const char **session_close)
+{
+	GqlParser	parser = {.flags = flags, .request_syntax = request_syntax};
+	List	   *statements = NIL;
+	const char *start = source;
+
+	set_parser_source(&parser, source);
+	next_token(&parser);
+	for (;;)
+	{
+		GqlGraphDdl *ddl = parse_graph_ddl(&parser);
+		const char *close;
+		bool		terminated;
+
+		statements = lappend(statements, ddl);
+		if (sequence && (keyword(&parser, "CREATE") || keyword(&parser, "DROP")))
+		{
+			ddl->source = pnstrdup(start, parser.start - start);
+			start = parser.start;
+			continue;
+		}
+		close = sequence ? parse_session_close(&parser) : NULL;
+		if (session_close != NULL)
+			*session_close = close;
+		terminated = close != NULL || parser.token == ';';
+		if (parser.token == ';')
+		{
+			flag_feature(&parser, "PGGQL_TRAILING_SEMICOLON", parser.start);
+			next_token(&parser);
+		}
+		if (parser.token != TOKEN_END)
+		{
+			if (close != NULL ||
+				(request_syntax && (terminated || !starts_unsupported_catalog_suffix(&parser, ddl->kind))))
+				parse_error(&parser, ERRCODE_SYNTAX_ERROR, "unexpected token after GQL catalog modification");
+			parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+						sequence ? "expected the end of GQL catalog modification or another CREATE or DROP" :
+						"expected a single stored GQL type declaration");
+		}
+		ddl->source = close != NULL ? pnstrdup(start, close - start) : start;
+		if (parser.source_positions != NULL)
+			pfree(parser.source_positions);
+		return statements;
+	}
 }
 
 GqlGraphDdl *
 gql_parse_graph_ddl(const char *source)
 {
-	GqlParser	parser = {0};
-	GqlGraphDdl *ddl = palloc0(sizeof(GqlGraphDdl));
-	bool		create;
-	bool		graph_type;
+	return linitial(parse_graph_ddls(source, false, NULL, false, NULL));
+}
 
-	parser.source = parser.cursor = source;
+List *
+gql_parse_graph_ddl_sequence(const char *source)
+{
+	return parse_graph_ddls(source, true, NULL, false, NULL);
+}
+
+bool
+gql_is_open_graph_ddl_sequence(const List *statements)
+{
+	ListCell   *cell;
+
+	foreach(cell, statements)
+	{
+		const GqlGraphDdl *ddl = lfirst(cell);
+
+		if (ddl->kind != GQL_CREATE_OPEN_GRAPH && ddl->kind != GQL_DROP_GRAPH)
+			return false;
+	}
+	return true;
+}
+
+static void
+check_optional_catalog_size(const List *statements, Size size)
+{
+	/* Keep the existing budget for definitions that may be persisted and replayed. */
+	if (size > GQL_DDL_MAX_BYTES && !gql_is_open_graph_ddl_sequence(statements))
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("GQL catalog modification exceeds %d bytes", GQL_DDL_MAX_BYTES)));
+}
+
+bool
+gql_request_starts_graph_ddl(const char *source)
+{
+	GqlParser	parser = {.source = source, .cursor = source, .request_syntax = true};
+
 	next_token(&parser);
-	create = keyword(&parser, "CREATE");
-	if (!create && !keyword(&parser, "DROP"))
-		parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-					"gql.execute_ddl supports creating and dropping graphs and graph types");
+	return starts_graph_ddl(&parser);
+}
+
+const char *
+gql_check_catalog_request_syntax(const char *source)
+{
+	const char *session_close;
+	List	   *statements = parse_graph_ddls(source, true, NULL, true, &session_close);
+
+	check_optional_catalog_size(statements, strlen(source));
+	return session_close;
+}
+
+Datum
+pg_gql_flag(PG_FUNCTION_ARGS)
+{
+	Size		size = toast_raw_datum_size(PG_GETARG_DATUM(0)) - VARHDRSZ;
+	GqlParser	parser = {0};
+	List	   *flags = NIL;
+	ListCell   *cell;
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+
+	if (size > GQL_QUERY_MAX_BYTES)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("GQL query exceeds %d bytes", GQL_QUERY_MAX_BYTES)));
+	parser.source = parser.cursor = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	next_token(&parser);
-	if (create && keyword(&parser, "OR"))
-	{
-		next_token(&parser);
-		expect_keyword(&parser, "REPLACE");
-		ddl->replace = true;
-	}
-	if (keyword(&parser, "PROPERTY"))
-		next_token(&parser);
-	expect_keyword(&parser, "GRAPH");
-	graph_type = keyword(&parser, "TYPE");
-	if (graph_type)
-		next_token(&parser);
-	ddl->conditional = parse_ddl_condition(&parser, create);
-	if (ddl->replace && ddl->conditional)
-		parse_error(&parser, ERRCODE_SYNTAX_ERROR, "GQL OR REPLACE cannot be combined with IF NOT EXISTS");
-	if (graph_type)
-	{
-		parse_graph_type_name(&parser, &ddl->type);
-		ddl->kind = create ? GQL_CREATE_GRAPH_TYPE : GQL_DROP_GRAPH_TYPE;
-		if (create)
-			parse_create_graph_type(&parser, ddl);
-	}
-	else if (!create)
-	{
-		ddl->name = identifier(&parser);
-		ddl->kind = GQL_DROP_GRAPH;
-	}
+	if (starts_graph_ddl(&parser))
+		check_optional_catalog_size(parse_graph_ddls(parser.source, true, &flags, false, NULL), size);
 	else
-		parse_create_graph(&parser, ddl);
-	if (parser.token == ';')
-		next_token(&parser);
-	if (parser.token != TOKEN_END)
-		parse_error(&parser, ERRCODE_FEATURE_NOT_SUPPORTED,
-					"trailing clauses or multiple GQL statements are not implemented");
-	return ddl;
+		parse_query(parser.source, &flags, NULL, NULL, false);
+
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+	foreach(cell, flags)
+	{
+		const GqlFeatureFlag *flag = lfirst(cell);
+		Datum		values[] = {CStringGetTextDatum(flag->id), Int32GetDatum(flag->position)};
+		bool		nulls[] = {false, false};
+
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
+	}
+	PG_RETURN_NULL();
 }

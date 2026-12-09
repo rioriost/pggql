@@ -20,7 +20,7 @@ gql.execute(
 SECURITY INVOKER、PARALLEL UNSAFE とし、固定 search_path は `gql.query` と同じとする。
 正確な SQL 結果列の定義を必須とする。
 両上限は1〜1000000、null 引数は `22004`、不正な上限は `22023` とする。
-グラフ名／クエリ／パラメーターの上限は63バイト／65536バイト／1 MiB、
+グラフ名／クエリ／パラメーターの上限は127文字／2 MiB／1 MiB、
 RETURN は64式、WHERE は32比較を維持する。
 既存の式、パラメーター、厳密な結果型の規則も適用する。
 
@@ -68,8 +68,8 @@ pggql のエッジに対する `SET e:REVIEWED` または `SET e IS REVIEWED` �
 例えば `p_parameters` に `'{"properties":{"name":"Ada","active":true}}'` を渡す。
 このオブジェクトは SET の1項目として数え、パラメーター全体のサイズ上限を適用する。
 直下の値が JSON null のキーは保存しないが、入れ子の JSON null は保持する。
-空オブジェクトは全プロパティを消去する。一致する行がなくても、参照するキーが欠落している、
-値が JSON null である、またはオブジェクト以外である場合は `22023` となる。
+空オブジェクトは全プロパティを消去する。一致する行がなくても、参照するキーが欠落していれば `42000`、
+値が JSON null またはオブジェクト以外なら `22023` となる。
 `p_parameters` 自体が SQL NULL の場合は `22004` となる。
 プロパティリストと同様に、固定・量化 MATCH で使え、書込み権限、RLS、グラフ型制約が適用される。
 `DELETE` と `NODETACH DELETE` は、接続エッジが残るノードの削除を拒否する。
@@ -136,7 +136,7 @@ SELECT *
 FROM gql.execute(
     'query_example',
     'MATCH ALL SHORTEST WALK (a)-[:KNOWS]->{1,2}(b)
-     WHERE GRAPH_ID(a) = $from AND (b.seen IS NULL OR b.seen = FALSE)
+     WHERE GRAPH_ID(a) = $"from" AND (b.seen IS NULL OR b.seen = FALSE)
      SET b.seen = TRUE RETURN GRAPH_ID(b), b.seen',
     '{"from":1}', 16, 16, p_max_bindings => 1, p_max_states => 1000
 ) AS t(node_id gql.graphid, seen jsonb);
@@ -164,11 +164,13 @@ SET の右辺にはスカラーリテラル、名前付き JSONB パラメータ
 （`PATH_LENGTH`、`NODE_IDS`、`EDGE_IDS`）を指定できる。括弧、単項 `+` と `-`、
 十進数の四則演算、文字列連結 `||`、等値・数値の大小比較、`IS [NOT] NULL`、
 論理演算 `NOT`／`AND`／`OR`、厳密な [`CAST(式 AS 型)`](phase_2g_property_types_ja.md)、
-条件付きの `CASE WHEN ... THEN ... [ELSE ...] END` で組み合わせられる。
+対応済みの[スカラー `CASE`](phase_2a_query_ja.md#照合行に対するスカラー式)、
+`COALESCE`、`NULLIF` で組み合わせられる。
 例: `SET e.total = (e.unit_price + $fee) * e.quantity`。
 等値は強制変換なしに JSONB 値を比較し、大小比較は文字列を数値へ暗黙変換しない。
 論理演算には三値論理を用いる。`CASE` は選ばれた結果だけを評価し、真となる条件がなく
-`ELSE` もなければ NULL を返す。プロパティ式は文全体で256項まで、
+`ELSE` もなければ NULL を返す。`COALESCE` は最初の非 NULL 値までを評価し、`NULLIF` は
+同じ等値比較を使う。NULL の結果は通常の NULL 代入として扱う。プロパティ式は文全体で256項まで、
 括弧・型変換・単項演算・集約呼出し・`CASE` の入れ子は32段まで。
 `ELEMENT_ID` は JSON 文字列、`GRAPH_ID` は JSON 数値として保存し、いずれも
 要素の同一性は変更しない。対応するすべてのパターンで、これらの参照から

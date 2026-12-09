@@ -25,22 +25,22 @@ DECLARE g text := 'mutation "graph';
 BEGIN
     ASSERT (SELECT id = '1' AND value = '7'::jsonb AND keep = 'true'::jsonb
         AND document = '{"x":null,"values":[1,2]}'::jsonb FROM gql.execute(g,
-            'MATCH (n) WHERE GRAPH_ID(n) = 1 SET n.value = 7, n.document = $doc
-             RETURN GRAPH_ID(n), n.value AS changed, n.keep, n.document',
+            'MATCH (n) WHERE GRAPH_ID(n) = 1 SET n.`value` = 7, n.document = $doc
+             RETURN GRAPH_ID(n), n.`value` AS changed, n.keep, n.document',
             '{"doc":{"x":null,"values":[1,2]}}',1,1)
         AS t(id gql.graphid,value jsonb,keep jsonb,document jsonb));
     ASSERT (SELECT value = '8'::jsonb FROM gql.execute(g,
-        'MATCH (n) WHERE n.value = 7 SET n.value = 8 RETURN n.value') AS t(value jsonb)),
+        'MATCH ("SET") WHERE `SET`.`value` = 7 SET "SET".`value` = 8 RETURN `SET`.`value`') AS t(value jsonb)),
         'WHERE uses old properties and RETURN uses the new image';
     ASSERT (SELECT value = to_jsonb('O''Brien; DROP SCHEMA gql CASCADE; --'::text)
         FROM gql.execute(g,
-            'MATCH (n) WHERE GRAPH_ID(n) = 1 SET n.caption = $caption, n.gone = $nothing RETURN n.caption',
+            'MATCH (n) WHERE GRAPH_ID(n) = 1 SET n.caption = $caption, n.gone = $`nothing` RETURN n.caption',
             jsonb_build_object('caption','O''Brien; DROP SCHEMA gql CASCADE; --','nothing',NULL))
         AS t(value jsonb));
     ASSERT (SELECT NOT properties ? 'gone' AND properties->'keep' = 'true'::jsonb
         FROM gql.nodes(g) WHERE id = '1');
     ASSERT (SELECT value IS NULL AND missing IS NULL FROM gql.execute(g,
-        'MATCH (n) WHERE GRAPH_ID(n) = 1 REMOVE n.value, n.missing RETURN n.value, n.missing')
+        'MATCH (n) WHERE GRAPH_ID(n) = 1 REMOVE n.`value`, n.missing RETURN n.`value`, n.missing')
         AS t(value jsonb,missing jsonb));
     ASSERT (SELECT labels = ARRAY['Seen','Needs Review'] AND value = 'true'
         FROM gql.execute(g, 'MATCH (n) WHERE GRAPH_ID(n) = 1
@@ -128,7 +128,7 @@ BEGIN
         ('MATCH (n) SET n.x = absent.x RETURN GRAPH_ID(n)','42703'),
         ('MATCH p = (n) SET n.x = p.x RETURN GRAPH_ID(n)','42703'),
         ('MATCH (n) DELETE absent RETURN GRAPH_ID(n)','42703'),
-        ('MATCH (n) SET n.x = $absent RETURN GRAPH_ID(n)','22023'),
+        ('MATCH (n) SET n.x = $absent RETURN GRAPH_ID(n)','42000'),
         ('MATCH (n) ORDER BY x LIMIT 1 SET n.x = 1 RETURN GRAPH_ID(n) AS x','42703'),
         ('MATCH WALK (n)-[e]->{1,2}() ORDER BY COUNT(*) SET n.x = 1 RETURN GRAPH_ID(n)','0A000'),
         ('MATCH (n) REMOVE n.x RETURN GRAPH_ID(n); MATCH (m) RETURN GRAPH_ID(m)','0A000')
@@ -211,12 +211,12 @@ BEGIN
     ASSERT (SELECT (n).properties = '{"left":2,"right":1,"extra":[null]}'
                     AND (n).labels = ARRAY['Updated']
         FROM gql.execute(g, 'MATCH (n) WHERE GRAPH_ID(n) = 1
-            SET n = {left:n.right, right:CAST(n.left + n.right - 2 AS INTEGER),
-                     missing:n.absent + 4, extra:$extra, skip:NULL},
+            SET n = {`left`:n.`right`, `right`:CAST(n.`left` + n.`right` - 2 AS INTEGER),
+                     missing:n.absent + 4, extra:$extra, `skip`:NULL},
                 n IS Updated RETURN n', '{"extra":[null]}') AS t(n gql.node_value)),
         'property replacement reads the old row and drops omitted and null keys';
     ASSERT (SELECT (e).properties = '{"from":2}'
-        FROM gql.execute(g, 'MATCH (n)-[e:E]->() SET e = {from:n.left} RETURN e') AS t(e gql.edge_value)),
+        FROM gql.execute(g, 'MATCH (n)-[e:E]->() SET e = {`from`:n.`left`} RETURN e') AS t(e gql.edge_value)),
         'edge property replacement can read an unambiguous endpoint';
     ASSERT (SELECT (n).properties = '{}' AND (n).labels = ARRAY['Updated']
         FROM gql.execute(g, 'MATCH (n:Updated) SET n = {} RETURN n') AS t(n gql.node_value)),
@@ -237,14 +237,14 @@ BEGIN
             '{"properties":{"keep":true}}', 1, 1) AS t(a gql.node_value)),
         'a parameter replaces a singleton property map after quantified MATCH';
     ASSERT (SELECT n = 1 FROM gql.execute(g,
-        'MATCH (a:Updated)-[:Changed]->{1}(b), (same:Updated)
-         SET a = {keep:TRUE}, same = $properties RETURN COUNT(*)',
+        'MATCH (a:Updated)-[:Changed]->{1}(b), (same_node:Updated)
+         SET a = {keep:TRUE}, same_node = $properties RETURN COUNT(*)',
         '{"properties":{"keep":true,"ignored":null}}', 1, 1) AS t(n bigint)),
         'parameter and literal replacements that normalize to the same map fit one mutation';
     BEGIN
         PERFORM FROM gql.execute(g,
-            'MATCH (a:Updated)-[:Changed]->{1}(b), (same:Updated)
-             SET a = $properties, same = {keep:TRUE}, b.touched = TRUE RETURN COUNT(*)',
+            'MATCH (a:Updated)-[:Changed]->{1}(b), (same_node:Updated)
+             SET a = $properties, same_node = {keep:TRUE}, b.touched = TRUE RETURN COUNT(*)',
             '{"properties":{}}') AS t(n bigint);
         RAISE EXCEPTION 'conflicting parameter and literal replacements succeeded';
     EXCEPTION WHEN cardinality_violation THEN NULL;
@@ -259,7 +259,8 @@ BEGIN
             PERFORM FROM gql.execute(g, 'MATCH (n:Absent) SET n = $properties RETURN n', invalid)
                 AS t(n gql.node_value);
             RAISE EXCEPTION 'accepted malformed or missing replacement parameter: %', invalid;
-        EXCEPTION WHEN invalid_parameter_value THEN
+        EXCEPTION WHEN invalid_parameter_value OR SQLSTATE '42000' THEN
+            ASSERT SQLSTATE = CASE WHEN invalid = '{}' THEN '42000' ELSE '22023' END, SQLERRM;
             ASSERT SQLERRM = CASE WHEN invalid = '{}' THEN 'missing GQL parameter "properties"'
                 ELSE 'GQL property replacement parameter "properties" must be a JSON object' END;
         END;
@@ -280,7 +281,7 @@ DO $$
 DECLARE
     g constant text := 'mutation_replace_typed';
     replacement constant text :=
-        'MATCH (a:Person)-[:LINK]->{1}(b:Person) SET a = $left, b = $right RETURN COUNT(*)';
+        'MATCH (a:Person)-[:LINK]->{1}(b:Person) SET a = $`left`, b = $`right` RETURN COUNT(*)';
     constraint_name text;
 BEGIN
     PERFORM gql.execute_ddl('CREATE GRAPH mutation_replace_typed {
@@ -328,7 +329,7 @@ DROP ROLE gql_replace_writer;
 DO $$
 DECLARE
     g constant text := 'mutation_paths';
-    remove_notes constant text := 'MATCH (:Start)-[:LINK]-(b) REMOVE b.note RETURN DISTINCT b.note';
+    remove_notes constant text := 'MATCH (:`Start`)-[:LINK]-(b) REMOVE b.note RETURN DISTINCT b.note';
 BEGIN
     PERFORM gql.create_graph(g);
     PERFORM gql.create_node(g, '{"active":true,"first":"L","second":"R","doc":{"nested":[null],"key":null},
@@ -345,9 +346,9 @@ BEGIN
 
     ASSERT (SELECT count(*) = 1 AND bool_and(first_value = '"R"' AND second_value = '"L"')
         FROM gql.execute(g, 'MATCH (n) WHERE GRAPH_ID(n) = 1
-            SET n.first = n.second, n.second = n.first, n.backup = n.doc, n.parameter = $extra,
+            SET n.first = n.`second`, n.`second` = n.first, n.backup = n.doc, n.`parameter` = $extra,
                 n.drop_missing = n.missing, n.drop_null = n.nil, n.drop_parameter = $nil
-            RETURN n.first, n.second', '{"extra":[false,null],"nil":null}', 1, 1)
+            RETURN n.first, n.`second`', '{"extra":[false,null],"nil":null}', 1, 1)
         AS t(first_value jsonb, second_value jsonb)), 'assignments must read the pre-update row';
     ASSERT (SELECT properties = '{"active":true,"first":"R","second":"L","nil":null,
         "doc":{"nested":[null],"key":null},"backup":{"nested":[null],"key":null},"parameter":[false,null]}'
@@ -370,7 +371,7 @@ BEGIN
 
     ASSERT (SELECT array_agg(id::bigint) = ARRAY[1]::bigint[] AND bool_and(changed = 'true')
         FROM gql.execute(g,
-            'MATCH (a:Start WHERE a.active = TRUE)-[w:LINK WHERE w.ready = TRUE]->(b),
+            'MATCH (a:`Start` WHERE a.active = TRUE)-[w:LINK WHERE w.ready = TRUE]->(b),
              (b)-[:EXIT]->(c) WHERE GRAPH_ID(c) = 4 SET a.changed = a.active RETURN GRAPH_ID(a), a.changed',
             '{}', 1, 1) AS t(id gql.graphid, changed jsonb)),
         'parallel qualifying matches must write and return the target once';
@@ -402,7 +403,7 @@ BEGIN
     ASSERT (SELECT (edge).id = '5' AND (edge).source = '1' AND (edge).target = '2'
             AND (edge).properties->'ready' = 'true'
         FROM gql.execute(g,
-            'MATCH (b)<-[e:LINK]-(:Start), (b)-[:EXIT]->()
+            'MATCH (b)<-[e:LINK]-(:`Start`), (b)-[:EXIT]->()
              WHERE GRAPH_ID(e) = 5 DELETE e RETURN e',
             '{}', 1, 1) AS t(edge gql.edge_value)), 'DELETE returns the old edge image';
     ASSERT (SELECT count(*) = 4 AND bool_and(id <> '5') FROM gql.edges(g));
@@ -424,7 +425,7 @@ DO $$
 DECLARE g text := 'mutation "graph';
 BEGIN
     ASSERT (SELECT count(*) FROM gql.execute(g,
-        'MATCH p = (n) SET n.skip = TRUE RETURN p','{}',1,1) AS t(path gql.path_value)) = 0,
+        'MATCH p = (n) SET n.`skip` = TRUE RETURN p','{}',1,1) AS t(path gql.path_value)) = 0,
         'trigger-suppressed rows are not affected entities';
     ASSERT (SELECT (node).properties->'rewritten' = 'true' AND es = '{}'::gql.edge_value[]
         AND (node).id = (ns[1]).id AND NOT (ns[1]).properties ? 'rewritten'
@@ -451,8 +452,8 @@ BEGIN
         FROM gql.execute(g,
             'MATCH ANY p = (a)-[e:LINK]->(b) (tip = (last)) ORDER BY GRAPH_ID(e) LIMIT 1
              SET e.paged = TRUE
-             RETURN p AS path, ELEMENTS(tip), COUNT(DISTINCT p)
-             GROUP BY path, ELEMENTS(tip)', '{}', 1, 1)
+             RETURN p AS route, ELEMENTS(tip), COUNT(DISTINCT p)
+             GROUP BY route, ELEMENTS(tip)', '{}', 1, 1)
         AS t(path gql.path_value,endpoint gql.path_element[],visits bigint)),
         'group the selected path and named zero-hop slice after mutation';
 END;
@@ -588,7 +589,7 @@ BEGIN
         FROM gql.nodes(g) WHERE properties ? 'input_page');
     ASSERT (SELECT id = '1' FROM gql.execute(g,
         'MATCH WALK p = (:Origin)-[:STEP]->{0,1}(b) ORDER BY PATH_LENGTH(p) DESC, EDGE_IDS(p)
-         SKIP $skip LIMIT $take SET b.input_page = TRUE RETURN GRAPH_ID(b)',
+         SKIP $`skip` LIMIT $take SET b.input_page = TRUE RETURN GRAPH_ID(b)',
         '{"skip":2,"take":1}', 1, 1, 1, 3) AS t(id gql.graphid)),
         'distinct parallel quantified paths must each count toward the input offset';
     BEGIN
@@ -684,10 +685,10 @@ $$;
 DO $$
 DECLARE
     g constant text := 'shortest_mutations';
-    middle_match constant text := ' WALK p = (:Origin)-[:FROM]->{1}(m)-[:TO]->{1,2}(:End)';
+    middle_match constant text := ' WALK p = (:Origin)-[:`FROM`]->{1}(m)-[:TO]->{1,2}(:`End`)';
 BEGIN
     PERFORM gql.create_graph(g);
-    PERFORM FROM gql.execute(g, 'INSERT (a:Origin), (), (), (:End) RETURN GRAPH_ID(a)',
+    PERFORM FROM gql.execute(g, 'INSERT (a:Origin), (), (), (:`End`) RETURN GRAPH_ID(a)',
         '{}', 1, 4) AS t(id gql.graphid);
     PERFORM gql.create_node(g, '{"long_only":true}');
     PERFORM gql.create_node(g);
@@ -724,34 +725,34 @@ BEGIN
     END;
     ASSERT (SELECT properties->'any_selected' = 'true' FROM gql.nodes(g) WHERE id = '5');
     ASSERT (SELECT id = '5' FROM gql.execute(g,
-        'MATCH ALL SHORTEST WALK p = (:Origin)-[:FROM]->{1}(m WHERE m.long_only = TRUE)-[:TO]->{1,2}(:End)
+        'MATCH ALL SHORTEST WALK p = (:Origin)-[:`FROM`]->{1}(m WHERE m.long_only = TRUE)-[:TO]->{1,2}(:`End`)
          WHERE PATH_LENGTH(p) = 3 SET m.admitted = TRUE RETURN GRAPH_ID(m)', '{}', 1, 1) AS t(id gql.graphid)),
         'inline predicates affect which paths compete for the minimum';
     ASSERT (SELECT id = '5' FROM gql.execute(g,
-        'MATCH ALL SHORTEST WALK p = (:Origin)-[:FROM]->{1}(m)-[:TO]->{1,2}(:End WHERE m.long_only = TRUE)
+        'MATCH ALL SHORTEST WALK p = (:Origin)-[:`FROM`]->{1}(m)-[:TO]->{1,2}(:`End` WHERE m.long_only = TRUE)
          WHERE PATH_LENGTH(p) = 3 SET m.nonlocal = TRUE RETURN GRAPH_ID(m)', '{}', 1, 1) AS t(id gql.graphid)),
         'the non-local filter on a complete segmented path applies before shortest selection';
     ASSERT (SELECT id = '4' FROM gql.execute(g,
-        'MATCH ALL SHORTEST WALK p = (head = (:Origin)-[:FROM]->{1}(m))
-         -[:TO WHERE m.long_only = TRUE AND EDGE_IDS(head) = $head]->{1,2}(z:End)
+        'MATCH ALL SHORTEST WALK p = (head = (:Origin)-[:`FROM`]->{1}(m))
+         -[:TO WHERE m.long_only = TRUE AND EDGE_IDS(head) = $head]->{1,2}(z:`End`)
          WHERE PATH_LENGTH(p) = 3 SET z.correlated = TRUE RETURN GRAPH_ID(z)',
         '{"head":[10]}', 1, 1) AS t(id gql.graphid)),
         'a completed subpath can supply a hop witness without being rechecked against the target';
     ASSERT (SELECT id = '4' AND marked = 'true' FROM gql.execute(g,
-        'MATCH ALL SHORTEST WALK p = (:Origin)-[:FROM WHERE z.endpoint = TRUE AND PATH_LENGTH(p) = 3]->{1}()
-         -[:TO]->{1,2}(z:End) SET z.marked = TRUE RETURN GRAPH_ID(z), z.marked',
+        'MATCH ALL SHORTEST WALK p = (:Origin)-[:`FROM` WHERE z.endpoint = TRUE AND PATH_LENGTH(p) = 3]->{1}()
+         -[:TO]->{1,2}(z:`End`) SET z.marked = TRUE RETURN GRAPH_ID(z), z.marked',
         '{}', 1, 1) AS t(id gql.graphid, marked jsonb)),
         'a deferred hop predicate can qualify a longer path and recheck its later target';
     ASSERT (SELECT id = '1' FROM gql.execute(g,
-        'MATCH WALK p = (a:Origin)-[:FROM WHERE a.long_only = TRUE AND PATH_LENGTH(p) = 1]->{0,1}()
+        'MATCH WALK p = (a:Origin)-[:`FROM` WHERE a.long_only = TRUE AND PATH_LENGTH(p) = 1]->{0,1}()
          REMOVE a.selected RETURN GRAPH_ID(a)', '{}', 1, 1) AS t(id gql.graphid)),
         'a selected zero-hop witness does not require a skipped mutable predicate';
     ASSERT (SELECT id = '1' FROM gql.execute(g,
-        'MATCH WALK p = (a:Origin) (()-[:FROM]->() WHERE a.long_only = TRUE AND PATH_LENGTH(p) = 1){0,1}
+        'MATCH WALK p = (a:Origin) (()-[:`FROM`]->() WHERE a.long_only = TRUE AND PATH_LENGTH(p) = 1){0,1}
          REMOVE a.selected RETURN GRAPH_ID(a)', '{}', 1, 1) AS t(id gql.graphid)),
         'a zero-iteration witness skips its mixed predicate';
     ASSERT (SELECT id = '4' AND length = 3 FROM gql.execute(g,
-        'MATCH ANY SHORTEST WALK p = (:Origin)-[:FROM]->{1}(m)-[:TO]->{1,2}(z:End WHERE m.long_only = z.endpoint)
+        'MATCH ANY SHORTEST WALK p = (:Origin)-[:`FROM`]->{1}(m)-[:TO]->{1,2}(z:`End` WHERE m.long_only = z.endpoint)
          SET z.correlated_update = TRUE RETURN GRAPH_ID(z), PATH_LENGTH(p)',
          '{}', 1, 1) AS t(id gql.graphid, length integer)),
         'a mixed predicate qualifies using the original target and witness before ranking';
@@ -760,16 +761,16 @@ BEGIN
         'MATCH ALL SHORTEST' || middle_match || ' SET m.selected = TRUE RETURN GRAPH_ID(m)',
         '{}', 2, 2) AS t(id gql.graphid)), 'parallel minimum ties can qualify the same target only once';
     ASSERT (SELECT count(*) = 1 AND bool_and((node).id IN ('2','3') AND NOT (node).properties ? 'selected')
-        FROM gql.execute(g, 'MATCH ANY SHORTEST WALK p = (:Origin)-[:FROM WHERE PATH_LENGTH(p) = 2]->{1}(m)
-             -[:TO]->{1,2}(:End) REMOVE m.selected RETURN m',
+        FROM gql.execute(g, 'MATCH ANY SHORTEST WALK p = (:Origin)-[:`FROM` WHERE PATH_LENGTH(p) = 2]->{1}(m)
+             -[:TO]->{1,2}(:`End`) REMOVE m.selected RETURN m',
             '{}', 1, 1) AS t(node gql.node_value)), 'ANY must write only one minimum tie for the pair';
     ASSERT (SELECT count(*) = 1 FROM gql.nodes(g) WHERE properties ? 'selected');
 
     ASSERT (SELECT array_agg((edge).id::bigint ORDER BY (edge).id) = ARRAY[7,8,9]::bigint[]
             AND bool_and((edge).source = '1' AND (edge).label = 'FROM')
         FROM gql.execute(g,
-            'MATCH ALL SHORTEST WALK p = (:Origin)-[e:FROM]->()
-             (()-[:TO]->() WHERE PATH_LENGTH(p) = 2 AND LABEL(e) = ''FROM''){1,2}(:End)
+            'MATCH ALL SHORTEST WALK p = (:Origin)-[e:`FROM`]->()
+             (()-[:TO]->() WHERE PATH_LENGTH(p) = 2 AND LABEL(e) = ''FROM''){1,2}(:`End`)
              DELETE e RETURN e',
             '{}', 3, 3) AS t(edge gql.edge_value));
     ASSERT (SELECT array_agg(id::bigint) = ARRAY[10]::bigint[] FROM gql.edges(g) WHERE label = 'FROM');
@@ -779,12 +780,12 @@ $$;
 DO $$
 DECLARE
     g constant text := 'fixed_selected_mutations';
-    paths constant text := ' (:Origin)-[:LINK]->(m)-[:END]->(:End)';
+    paths constant text := ' (:Origin)-[:LINK]->(m)-[:`END`]->(:`End`)';
     zero_match constant text := 'MATCH SHORTEST 0 GROUPS (n:Origin) DELETE n RETURN GRAPH_ID(n)';
     chosen_mid gql.graphid;
 BEGIN
     PERFORM gql.create_graph(g);
-    PERFORM FROM gql.execute(g, 'INSERT (a:Origin {name: ''origin''}), (), (), (:End) RETURN GRAPH_ID(a)',
+    PERFORM FROM gql.execute(g, 'INSERT (a:Origin {name: ''origin''}), (), (), (:`End`) RETURN GRAPH_ID(a)',
         '{}', 1, 4) AS t(id gql.graphid);
     PERFORM gql.create_edge(g, '1', '2', 'LINK', '{"rank":1}');
     PERFORM gql.create_edge(g, '1', '2', 'LINK', '{"rank":2}');
@@ -825,7 +826,7 @@ BEGIN
         '{}', 1, 1) AS t(id gql.graphid, written jsonb)),
         'removal consumes only a selected target satisfying the clause predicate';
     ASSERT (SELECT count(*) = 1 AND bool_and(id IN ('5','6') AND rank IN (1,2)) FROM gql.execute(g,
-        'MATCH (:Origin)-[e:LINK]->(m), (m)-[:END]->(:End) KEEP ANY SHORTEST WHERE GRAPH_ID(m) = 2
+        'MATCH (:Origin)-[e:LINK]->(m), (m)-[:`END`]->(:`End`) KEEP ANY SHORTEST WHERE GRAPH_ID(m) = 2
          DELETE e RETURN GRAPH_ID(e), CAST(e.rank AS INTEGER)', '{}', 1, 1) AS t(id gql.graphid, rank integer)),
         'delete only the selected edge and return its old image';
     ASSERT (SELECT count(*) = 1 FROM gql.edges(g) WHERE target = '2' AND label = 'LINK');
@@ -837,7 +838,7 @@ BEGIN
     ASSERT (SELECT count(*) = 3 FROM gql.nodes(g) WHERE properties ? 'paged');
     ASSERT (SELECT name = '"origin"'::jsonb FROM gql.execute(g,
         'MATCH (n) REMOVE n.paged RETURN DISTINCT n.name AS name
-         ORDER BY name NULLS FIRST SKIP $skip LIMIT 1', '{"skip":1}', 1, 4) AS t(name jsonb)),
+         ORDER BY name NULLS FIRST SKIP $`skip` LIMIT 1', '{"skip":1}', 1, 4) AS t(name jsonb)),
         'DISTINCT must remove duplicate nulls before counting the offset';
     ASSERT NOT EXISTS (SELECT FROM gql.nodes(g) WHERE properties ? 'paged');
     ASSERT (SELECT id IS NOT NULL FROM gql.execute(g,
@@ -924,7 +925,7 @@ $$;
 DO $$
 DECLARE
     g constant text := 'detach "graph';
-    deletion constant text := 'MATCH (n WHERE n.remove = TRUE) ORDER BY GRAPH_ID(n) LIMIT 2
+    deletion constant text := 'MATCH (n WHERE n.`remove` = TRUE) ORDER BY GRAPH_ID(n) LIMIT 2
                                DETACH DELETE n';
 BEGIN
     PERFORM gql.create_graph(g);
@@ -1225,6 +1226,12 @@ BEGIN
         'MATCH (a:Root)-[:STEP]->{1,2}(b) ORDER BY CAST(b.x AS INTEGER) DESC LIMIT 1
          SET a.x = a.x + b.x RETURN a.x', '{}', 1, 1, 1, 8) AS t(x jsonb)),
         'a quantified assignment uses the endpoint of the paged witness';
+    ASSERT (SELECT saved = '11'::jsonb AND cleared IS NULL FROM gql.execute(g,
+        'MATCH (a:Root)
+         SET a.spare = CASE a.x WHEN 11 THEN COALESCE(a.optional_age, a.x, 1 / 0) END,
+             a.x = NULLIF(a.x, 11)
+         RETURN a.spare, a.x') AS t(saved jsonb, cleared jsonb)),
+        'CASE forms evaluate against the old row and reuse ordinary NULL assignment';
     PERFORM gql.drop_graph(g);
 END;
 $$;
@@ -1233,11 +1240,11 @@ DECLARE g constant text := 'mutation_without_return';
 BEGIN
     PERFORM gql.create_graph(g);
     ASSERT (SELECT n = 1 FROM gql.execute(g, 'INSERT (:Direct);') AS t(n bigint));
-    ASSERT (SELECT n = 1 FROM gql.execute(g, 'INSERT (:Left)-[:LINK]->(:Origin)',
+    ASSERT (SELECT n = 1 FROM gql.execute(g, 'INSERT (:`Left`)-[:LINK]->(:Origin)',
         '{}', 1, 3) AS t(n bigint)), 'a staged insert counts bindings, not created elements';
-    ASSERT (SELECT n = 1 FROM gql.execute(g, 'MATCH (n:Origin) SET n.value = 7;') AS t(n bigint));
-    ASSERT (SELECT n = 1 FROM gql.execute(g, 'MATCH (n:Origin) WHERE n.value = 7 REMOVE n.value') AS t(n bigint));
-    ASSERT (SELECT n = 0 FROM gql.execute(g, 'MATCH (n:Origin) WHERE n.value = 7 DELETE n') AS t(n bigint));
+    ASSERT (SELECT n = 1 FROM gql.execute(g, 'MATCH (n:Origin) SET n.`value` = 7;') AS t(n bigint));
+    ASSERT (SELECT n = 1 FROM gql.execute(g, 'MATCH (n:Origin) WHERE n.`value` = 7 REMOVE n.`value`') AS t(n bigint));
+    ASSERT (SELECT n = 0 FROM gql.execute(g, 'MATCH (n:Origin) WHERE n.`value` = 7 DELETE n') AS t(n bigint));
     ASSERT (SELECT n = 1 FROM gql.execute(g, 'MATCH (n:Origin) DETACH DELETE n') AS t(n bigint));
     ASSERT NOT EXISTS (SELECT FROM gql.edges(g));
     BEGIN
@@ -1257,13 +1264,13 @@ BEGIN
     ASSERT (SELECT n = 1 FROM gql.execute(g, 'INSERT (:Finished), (:Finished) FINISH;',
         '{}', 1, 2) AS t(n bigint)), 'FINISH preserves the staged INSERT count of bindings';
     ASSERT (SELECT count(*) = 2 FROM gql.nodes(g));
-    ASSERT (SELECT n = 2 FROM gql.execute(g, 'MATCH (n:Finished) SET n.value = 7 finish',
+    ASSERT (SELECT n = 2 FROM gql.execute(g, 'MATCH (n:Finished) SET n.`value` = 7 finish',
         '{}', 1, 2) AS t(n bigint));
     ASSERT (SELECT count(*) = 2 FROM gql.nodes(g) WHERE properties->'value' = '7');
 
-    FOREACH suffix IN ARRAY ARRAY['RETURN n', 'LIMIT 1', 'REMOVE n.value'] LOOP
+    FOREACH suffix IN ARRAY ARRAY['RETURN n', 'LIMIT 1', 'REMOVE n.`value`'] LOOP
         BEGIN
-            PERFORM FROM gql.execute(g, 'MATCH (n:Finished) SET n.value = 8 FINISH ' || suffix)
+            PERFORM FROM gql.execute(g, 'MATCH (n:Finished) SET n.`value` = 8 FINISH ' || suffix)
                 AS t(n bigint);
             RAISE EXCEPTION 'a write accepted % after FINISH', suffix;
         EXCEPTION WHEN syntax_error THEN NULL;
@@ -1271,10 +1278,39 @@ BEGIN
     END LOOP;
 
     ASSERT (SELECT n = 2 FROM gql.execute(g,
-        'MATCH (n:Finished) WHERE n.value = 7 REMOVE n.value FINISH') AS t(n bigint));
+        'MATCH (n:Finished) WHERE n.`value` = 7 REMOVE n.`value` FINISH') AS t(n bigint));
     ASSERT NOT EXISTS (SELECT FROM gql.nodes(g) WHERE properties ? 'value');
     ASSERT (SELECT n = 2 FROM gql.execute(g, 'MATCH (n:Finished) DELETE n FINISH') AS t(n bigint));
     ASSERT NOT EXISTS (SELECT FROM gql.nodes(g));
+    PERFORM gql.drop_graph(g);
+END;
+$$;
+DO $$
+DECLARE
+    g constant text := 'string_assignment_bounds';
+    maximum constant text := repeat(chr(128578), 131072);
+    document jsonb := jsonb_build_object('items', jsonb_build_array(repeat('a', 131072) || ' '));
+    params jsonb := jsonb_build_object('doc', document, 'properties', jsonb_build_object('payload', document));
+    statement text;
+BEGIN
+    PERFORM gql.create_graph(g);
+    ASSERT (SELECT s = to_jsonb(maximum) FROM gql.execute(g,
+        'INSERT (n:Origin {payload: $input}) RETURN n.payload', jsonb_build_object('input', maximum))
+        AS t(s jsonb)), 'an INSERT can store a string at the exact character limit';
+
+    FOREACH statement IN ARRAY ARRAY[
+        'INSERT (:Other {payload: $doc})',
+        'MATCH (n:Origin) SET n.payload = CASE WHEN TRUE THEN $doc END',
+        'MATCH (n:Origin) SET n = $properties'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.execute(g, statement, params) AS t(n bigint);
+            RAISE EXCEPTION 'stored an oversized nested string: %', statement;
+        EXCEPTION WHEN string_data_right_truncation THEN NULL;
+        END;
+    END LOOP;
+    ASSERT (SELECT count(*) = 1 AND bool_and(properties->'payload' = to_jsonb(maximum))
+            FROM gql.nodes(g)), 'failed assignments preserve the prior graph';
     PERFORM gql.drop_graph(g);
 END;
 $$;

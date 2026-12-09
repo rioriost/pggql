@@ -5,21 +5,36 @@
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
+#include "access/transam.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_am_d.h"
+#include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_collation_d.h"
 #include "catalog/pg_statistic.h"
 #include "catalog/pg_type.h"
+#include "common/hashfn.h"
+#include "common/shortest_dec.h"
 #include "executor/spi.h"
+#include "fmgr.h"
 #include "lib/stringinfo.h"
+#include "libpq/pqformat.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
+#include "nodes/nodeFuncs.h"
+#include "parser/parser.h"
 #include "port/pg_bitutils.h"
+#include "port/pg_bswap.h"
+#include "rewrite/rowsecurity.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
+#include "utils/hsearch.h"
 #include "utils/lsyscache.h"
+#include "utils/memutils.h"
 #include "utils/numeric.h"
 #include "utils/rel.h"
 #include "utils/rls.h"
@@ -33,6 +48,18 @@
 #define GQL_FIXED_AGG_BATCH_SIZE 16384
 #define GQL_CYCLE_MIN_FORWARD_DEGREE 32
 #define GQL_CYCLE_MAX_REVERSE_DEGREE 32
+#define GQL_FIXED_SQL_WIDTH_THRESHOLD 64
+#define GQL_FIXED_MATCH_BATCH_SIZE 32
+#define GQL_FIXED_JOIN_GROUP_SIZE 4
+#define GQL_FIXED_CHAIN_BATCH_SIZE 16
+#define GQL_PACKED_CAPTURE_PREFIX "gql_capture_"
+#define GQL_PACKED_CAPTURE_ALIAS GQL_PACKED_CAPTURE_PREFIX "%d"
+#define GQL_FIXED_SORT_BATCH_THRESHOLD (MaxTupleAttributeNumber / 2)
+#define GQL_FIXED_SORT_BATCH_SIZE (GQL_FIXED_SORT_BATCH_THRESHOLD / 2)
+#define GQL_FIXED_PAGE_BATCH_SIZE 16
+#define GQL_INITIAL_PAGE_BATCH_SIZE 32
+#define GQL_BOOLEAN_SQL_MAX_TERMS 256
+#define GQL_LABEL_SQL_MAX_TERMS 256
 #define GQL_OLD_ELEMENT "old_element"
 
 typedef enum GqlBindingScope
@@ -46,31 +73,110 @@ typedef enum GqlBindingScope
 typedef struct GqlBinding
 {
 	const char *name;
+	const GqlGraphRef *graph;
 	const GqlRepeatedPath *owner;
+	const GqlExpr *ambient_column;
 	int			control_term;
 	int			body_term;
+	int			ambient_index;	/* One plus the enclosing slot, or zero. */
 	GqlBindingScope scope;
 	int			orientation_of;
 	bool		node;
 	bool		properties;
 	bool		labels;
 	bool		endpoints;
-	unsigned int patterns;
-	unsigned int oriented_patterns;
+	bool		incarnation;
+	int			first_pattern;
+	Bitmapset  *patterns;
+	int			oriented_pattern;	/* One plus the path index, or zero. */
 } GqlBinding;
 
 typedef struct GqlNodeAlias
 {
 	const char *name;
 	const char *canonical;
+	bool		inherited;
 } GqlNodeAlias;
+
+typedef struct GqlNestedNodeJoin
+{
+	int			local;
+	int			outer;
+	const GqlExpr *column;
+} GqlNestedNodeJoin;
 
 typedef struct GqlBindings
 {
-	GqlBinding	entities[GQL_MAX_BINDINGS];
+	GqlBinding *entities;
+	HTAB	   *names;
+	int			capacity;
 	int			count;
+	int			first_local;
 	List	   *node_aliases;
+	const GqlQuery *query;
+	const struct GqlBindings *ambient;
+	int			ambient_pattern_end;
+	int			witness_clause;	/* One plus the clause exposing shared match candidates. */
+	int			visible_pattern_end;	/* Zero if local visibility is unrestricted. */
+	bool		no_path_declarations;
+	bool		packed_ambient;	/* The immediate enclosing scope exposes packed SQL lanes. */
 } GqlBindings;
+
+typedef struct GqlPackedProgramSource
+{
+	const GqlBindings *scope;
+	const GqlBinding *bindings;
+	const char *row;
+	int			first;
+	int			end;
+} GqlPackedProgramSource;
+
+typedef struct GqlFixedCaptureScope
+{
+	int			first;
+	int			end;
+	int			offset;
+	int			width;
+	bool		packed;
+	bool		lanes[GQL_PACKED_EDGES + 1];
+} GqlFixedCaptureScope;
+
+typedef struct GqlFixedCapture
+{
+	const int  *outer_slots;
+	GqlFixedCaptureScope *scopes;
+	Bitmapset  *unpacked;
+	int			nscopes;
+	int			width;
+	bool		lanes[GQL_PACKED_EDGES + 1];
+} GqlFixedCapture;
+
+static const char *const packed_lanes[] = {"nodes", "edges", "incarnations", "left_ids", "right_ids"};
+
+typedef struct GqlBindingName
+{
+	const char *name;
+	int			clause;
+} GqlBindingName;
+
+typedef struct GqlBindingNameSlot
+{
+	GqlBindingName key;
+	int			binding;
+} GqlBindingNameSlot;
+
+typedef struct GqlEdgeOrientationKey
+{
+	const char *left;
+	const char *right;
+	int			binding;
+} GqlEdgeOrientationKey;
+
+typedef struct GqlEdgeOrientationSlot
+{
+	GqlEdgeOrientationKey key;
+	int			match_binding;
+} GqlEdgeOrientationSlot;
 
 typedef struct GqlTermFilter
 {
@@ -81,24 +187,286 @@ typedef struct GqlTermFilter
 	bool		deferred;
 } GqlTermFilter;
 
+typedef struct GqlScalarProgram
+{
+	List	   *bindings;		/* Binding indexes for maps; complemented indexes for identities. */
+	List	   *captures;		/* Detached EXISTS rows and matched reference inputs. */
+	const GqlExpr *fallback;
+	List	   *element_results;
+	GqlScalarExpr *element_else;
+	const char *element_selector_sql;
+	const char *packed_element_sql;
+	int			code;
+	int			constants[2];
+	bool		volatile_eval;
+	bool		packed_element_selector;
+} GqlScalarProgram;
+
+static int packed_ambient_origin(const GqlBindings *bindings, int binding);
+static bool can_pack_element_selector(const GqlQuery *query, const GqlBindings *bindings,
+									  const GqlQueryPlan *plan, const GqlScalarProgram *program);
+static void emit_compiled_scalar_value(StringInfo sql, const GqlScalarProgram *program,
+									   const char *input, const char *case_operand);
+
 static void emit_result_inputs(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 							   const char *insert_nodes, int returning_binding);
-static void emit_fixed_match(StringInfo sql, GqlQuery *query, const GqlBinding *bindings,
+static void emit_fixed_match(StringInfo sql, GqlQuery *query, const GqlBindings *scope,
 							 int nbindings, GqlQueryPlan *plan, const char *graph, Oid graphid,
 							 int target, int only_pattern, bool recheck_witness, int skip_edge);
-static void emit_fixed_selected_match(StringInfo sql, GqlQuery *query, const GqlBinding *bindings,
+static void emit_fixed_selected_match(StringInfo sql, GqlQuery *query, const GqlBindings *scope,
 									  int nbindings, GqlQueryPlan *plan, const char *graph, Oid graphid);
-static void emit_scalar_member(StringInfo sql, const GqlScalarExpr *expr, bool as_json);
-static void emit_member_reference(StringInfo sql, const GqlExpr *ref, Oid type);
-static void bind_compound_mapping(GqlQueryPlan *plan, GqlScalarExpr *expr);
+static void emit_fixed_page_aliases(StringInfo sql, const GqlQuery *query, const GqlBindings *bindings,
+									int nclauses, int nbindings, const char *row, bool join_scope);
+static void emit_packed_aliases(StringInfo sql, const GqlBinding *bindings, int first, int end,
+								const char *row, const char *before, const char *after);
+static void emit_packed_page_aliases(StringInfo sql, const GqlBindings *bindings, int clauses,
+									 int nbindings, const char *row, const char *before, const char *after);
+static void emit_fixed_result_fields(StringInfo sql, const GqlQuery *query,
+									 const GqlBindings *bindings, const char *row);
+static void emit_fixed_ranked_pages(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+								   GqlQueryPlan *plan, const GqlPageClause *first,
+								   const GqlPageClause *end, bool continued,
+								   const GqlResultWindow *first_window,
+								   int nclauses, int nbindings, int arg_offset, bool result);
+static const char *plan_select_input(GqlQuery *query, GqlBindings *ambient, GqlQueryPlan *plan,
+									 Oid graphid, bool packed_ambient);
+static void emit_select_input(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+							  const GqlBindings *bindings, const char *input, Oid graphid);
+static void emit_select_input_from(StringInfo sql, const GqlQuery *query);
+static const GqlExpr *select_input_column(const GqlQuery *query, const char *name, int *column);
+static const GqlExpr *resolve_ambient_pattern_column(const GqlQuery *query, const char *name,
+													const char *type_name);
+static void emit_fixed_match_chain(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+								  GqlQueryPlan *plan, Oid graphid,
+								  int first_clause, int end_clause, int select_start);
+static int emit_fixed_match_stages(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+								   GqlQueryPlan *plan, Oid graphid);
+static int match_clause_index(const GqlQuery *query, int pattern);
+static void emit_unit_scalar(StringInfo sql, GqlQueryPlan *plan, GqlExpr *expr, bool conditional);
+static void emit_select_input_scalar(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+									 GqlExpr *expr, const GqlPackedProgramSource *packed);
+static void emit_row_scalar(StringInfo sql, const GqlExpr *expr, const char *input);
+static void emit_bound_boolean_predicate(StringInfo sql, GqlQuery *query,
+										GqlQueryPlan *plan, const GqlScalarExpr *scalar,
+										const GqlPackedProgramSource *packed);
+static void emit_staged_result_scalar(StringInfo sql, const GqlQueryPlan *plan,
+									  const GqlExpr *expr, int column, bool raw);
+static void emit_deferred_sort_key(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+								  GqlExpr *expr, const char *row,
+								  const GqlPackedProgramSource *packed);
+static void emit_scalar_frame_result(StringInfo sql, const GqlExpr *expr, const char *value);
+static void emit_row_scalar_inputs(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+								  const GqlExpr *expr, bool path, const GqlPackedProgramSource *packed);
+static void emit_scalar_member(StringInfo sql, const GqlScalarExpr *expr, Oid type);
+static void emit_scalar_to_jsonb(StringInfo sql, Oid type);
+static void emit_member_reference(StringInfo sql, const GqlExpr *ref, Oid type, bool request);
+static void bind_compound_args(GqlQueryPlan *plan, GqlScalarExpr *expr, bool mapped);
+static void emit_select_having(StringInfo sql, const GqlScalarExpr *condition);
 static void bind_group_mapping(GqlQueryPlan *plan, GqlExpr *expr);
+static bool can_stage_fixed_predicates(const GqlQuery *query);
+static bool arithmetic_has_recursive_left(const GqlScalarExpr *expr);
+static bool matched_json_choice(const GqlScalarExpr *value);
+static bool use_unit_return_aggregates(const GqlQuery *query);
+static bool fixed_scalar_order(const GqlQuery *query);
+static bool checked_scalar_order(const GqlExpr *expr, bool scalar_sort);
+static bool checked_distinct_record(const GqlQuery *query);
+static bool check_order_domains(const GqlQuery *query, const List *keys, const GqlQueryPlan *plan);
+static void resolve_exists_match(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+								 GqlExpr *expr, Oid graphid);
+static void resolve_exists_match_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+										 GqlExpr *expr, Oid graphid, bool program_probe);
+static const char *plan_nested_initial_batches(const GqlQuery *query, GqlQuery *scope,
+											   GqlBindings *bindings, GqlQueryPlan *plan, Oid graphid);
 static void emit_hydrated_group(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr,
 								const char *group, int levels, bool as_json);
+
+static int
+binding_sqlstate(const GqlQuery *query, int legacy)
+{
+	return !query->is_select && can_stage_fixed_predicates(query) ?
+		ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION : legacy;
+}
+
+static int
+match_overlap_sqlstate(const GqlQuery *query, int legacy)
+{
+	return OidIsValid(query->working_graph.auth_role) ?
+		binding_sqlstate(query, legacy) : legacy;
+}
+
+static int
+annotation_errcode(const GqlQuery *query, int sqlstate)
+{
+	if (sqlstate == ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION &&
+		OidIsValid(query->working_graph.auth_role))
+		gql_status_detail(sqlstate);
+	return errcode(sqlstate);
+}
+
+static void
+report_undefined_variable(const GqlQuery *query, const GqlExpr *expr)
+{
+	ereport(ERROR,
+			(annotation_errcode(query, binding_sqlstate(query, ERRCODE_UNDEFINED_COLUMN)),
+			 errmsg("undefined GQL variable \"%s\"", expr->variable),
+			 internalerrquery(query->source),
+			 internalerrposition(expr->position)));
+}
 
 static bool
 same_name(const char *left, const char *right)
 {
 	return left != NULL && right != NULL && strcmp(left, right) == 0;
+}
+
+static bool
+same_graph(const GqlGraphRef *left, const GqlGraphRef *right)
+{
+	return left == right || (left != NULL && right != NULL && same_name(left->name, right->name));
+}
+
+static void check_select_graph_scope(const GqlQuery *query, const GqlBindings *ambient,
+									 const GqlGraphRef *ref, int first);
+
+static void
+require_working_graph(const GqlQuery *query, GqlGraphRef *working, int position)
+{
+	if (OidIsValid(working->session_graph))
+		gql_resolve_session_graph(working);
+	if (working->schema == NULL)
+		ereport(ERROR,
+				(annotation_errcode(query, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 errmsg("this GQL expression requires a working graph"),
+				 internalerrquery(query->source),
+				 internalerrposition(position)));
+}
+
+static void
+resolve_graph_ref(const GqlQuery *query, GqlGraphRef *ref, GqlGraphRef *working)
+{
+	ref->auth_role = working->auth_role;
+	if (ref->current_position != 0)
+	{
+		require_working_graph(query, working, ref->current_position);
+		ref->name = working->name;
+		ref->schema = working->schema;
+		ref->typed_properties = working->typed_properties;
+		ref->has_edge_direction = working->has_edge_direction;
+		ref->reference_graph = working->reference_graph;
+		return;
+	}
+	if (ref->name == NULL)
+		ref->name = gql_home_graph_name(ref->auth_role);
+	if (ref->schema == NULL)
+	{
+		GqlGraphRef graph = same_name(ref->name, working->name) ? *working :
+			gql_validate_query_graph(ref->name, false, ref->auth_role);
+
+		ref->schema = graph.schema;
+		ref->typed_properties = graph.typed_properties;
+		ref->has_edge_direction = graph.has_edge_direction;
+		ref->reference_graph = graph.reference_graph;
+	}
+}
+
+static bool
+graph_has_exact_edge_label_equality(const char *schema)
+{
+	Oid			edges = get_relname_relid("edges", get_namespace_oid(schema, false));
+	HeapTuple	tuple = SearchSysCacheAttName(edges, "label");
+	Oid			collation;
+
+	if (!HeapTupleIsValid(tuple))
+		return false;
+	collation = ((Form_pg_attribute) GETSTRUCT(tuple))->attcollation;
+	ReleaseSysCache(tuple);
+	return OidIsValid(collation) && get_collation_isdeterministic(collation);
+}
+
+static bool
+resolve_match_graphs(GqlQuery *query, const GqlBindings *ambient, const GqlGraphRef *working)
+{
+	const char *home = NULL;
+	const char *last_edge_schema = NULL;
+	bool		index_edge_labels = true;
+
+	query->working_graph = *working;
+	if (query->is_select)
+		query->active_pattern = -1;
+	for (int i = 0; i < query->npatterns; i++)
+	{
+		GqlPattern *pattern = &query->patterns[i];
+
+		if (pattern->graph == NULL)
+		{
+			require_working_graph(query, &query->working_graph, pattern->position);
+			pattern->graph = &query->working_graph;
+		}
+		else if (pattern->graph->schema == NULL)
+		{
+			GqlGraphRef *ref = pattern->graph;
+
+			check_select_graph_scope(query, ambient, ref, i);
+			if (ref->name == NULL && ref->current_position == 0)
+			{
+				if (home == NULL)
+					home = gql_home_graph_name(working->auth_role);
+				ref->name = home;
+			}
+			for (int j = 0; j < i && ref->schema == NULL; j++)
+				if (same_graph(ref, query->patterns[j].graph))
+				{
+					ref->schema = query->patterns[j].graph->schema;
+					ref->typed_properties = query->patterns[j].graph->typed_properties;
+					ref->has_edge_direction = query->patterns[j].graph->has_edge_direction;
+					ref->reference_graph = query->patterns[j].graph->reference_graph;
+				}
+			resolve_graph_ref(query, ref, &query->working_graph);
+		}
+		if (index_edge_labels && pattern->nedges != 0 &&
+			!same_name(pattern->graph->schema, last_edge_schema))
+		{
+			last_edge_schema = pattern->graph->schema;
+			index_edge_labels = graph_has_exact_edge_label_equality(last_edge_schema);
+		}
+		if (pattern->graph->typed_properties && !can_stage_fixed_predicates(query))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("typed open graphs currently require fixed, non-selective GQL reads"),
+					 internalerrquery(query->source),
+					 internalerrposition(pattern->position)));
+	}
+	return index_edge_labels && last_edge_schema != NULL;
+}
+
+static int
+next_binding_pattern(const GqlBinding *binding, int previous)
+{
+	int			pattern = bms_next_member(binding->patterns, Max(-1, previous - binding->first_pattern));
+
+	return pattern < 0 ? -1 : binding->first_pattern + pattern;
+}
+
+static bool
+binding_in_pattern_range(const GqlBinding *binding, int first, int end)
+{
+	int			pattern = next_binding_pattern(binding, first - 1);
+
+	return pattern >= 0 && pattern < end;
+}
+
+static bool
+binding_in_pattern(const GqlBinding *binding, int pattern)
+{
+	return pattern >= binding->first_pattern && bms_is_member(pattern - binding->first_pattern, binding->patterns);
+}
+
+static bool
+binding_in_clause(const GqlQuery *query, const GqlBinding *binding, int clause)
+{
+	int			first = clause == 0 ? 0 : query->match_clauses[clause - 1].end;
+
+	return binding_in_pattern_range(binding, first, query->match_clauses[clause].end);
 }
 
 static const char *
@@ -116,17 +484,88 @@ canonical_node_name(const GqlBindings *bindings, const char *name)
 	return name;
 }
 
-static int
-find_entity(const GqlBindings *bindings, const char *name)
+static uint32
+binding_name_hash(const void *ptr, Size size)
 {
+	const GqlBindingName *key = ptr;
+
+	return hash_combine(hash_bytes((const unsigned char *) key->name, strlen(key->name)), key->clause);
+}
+
+static int
+binding_name_match(const void *a, const void *b, Size size)
+{
+	const GqlBindingName *left = a;
+	const GqlBindingName *right = b;
+
+	return left->clause == right->clause ? strcmp(left->name, right->name) : 1;
+}
+
+static void
+record_binding_name(GqlBindings *bindings, int index, int clause)
+{
+	GqlBindingName key = {bindings->entities[index].name, clause};
+	GqlBindingNameSlot *slot = hash_search(bindings->names, &key, HASH_ENTER, NULL);
+
+	slot->binding = index;
+}
+
+static int
+find_local_entity(const GqlBindings *bindings, const char *name)
+{
+	int			primary = -1;
+
 	if (name != NULL)
 	{
 		name = canonical_node_name(bindings, name);
-		for (int i = 0; i < bindings->count; i++)
+		if (bindings->names != NULL)
+		{
+			GqlBindingName key = {name, bindings->witness_clause};
+			const GqlBindingNameSlot *slot = hash_search(bindings->names, &key, HASH_FIND, NULL);
+
+			if (slot == NULL && key.clause != 0)
+			{
+				key.clause = 0;
+				slot = hash_search(bindings->names, &key, HASH_FIND, NULL);
+			}
+			return slot != NULL ? slot->binding : -1;
+		}
+		for (int i = bindings->first_local; i < bindings->count; i++)
 			if (same_name(name, bindings->entities[i].name))
-				return i;
+			{
+				if (bindings->witness_clause != 0 &&
+					binding_in_clause(bindings->query, &bindings->entities[i], bindings->witness_clause - 1))
+					return i;
+				if (primary < 0 && bindings->entities[i].ambient_index == 0 &&
+					(bindings->entities[i].ambient_column == NULL || bindings->query->nmatch_clauses == 0))
+					primary = i;
+			}
+	}
+	return primary;
+}
+
+static int
+find_visible_entity(const GqlBindings *bindings, const char *name, int end)
+{
+	while (bindings != NULL)
+	{
+		int			index = find_local_entity(bindings, name);
+
+		if (index >= 0 && (end < 0 || binding_in_pattern_range(&bindings->entities[index], 0, end)))
+			return index;
+		if (bindings->query != NULL && select_input_column(bindings->query, name, NULL) != NULL)
+			return -1;
+		end = bindings->ambient_pattern_end;
+		bindings = bindings->ambient;
 	}
 	return -1;
+}
+
+static int
+find_entity(const GqlBindings *bindings, const char *name)
+{
+	return find_visible_entity(bindings, name,
+							   bindings->visible_pattern_end != 0 ? bindings->visible_pattern_end : -1);
 }
 
 static const GqlPattern *
@@ -159,13 +598,66 @@ find_pattern_path(const GqlPattern *patterns, int count, const char *name,
 }
 
 static const GqlPattern *
+find_match_path(const GqlQuery *query, int end, const char *name, const GqlSubpath **subpath)
+{
+	const GqlPattern *path;
+
+	if (query->nmatch_clauses != 0 && query->active_pattern >= 0 &&
+		(query->is_select || use_unit_return_aggregates(query)))
+	{
+		int			clause = match_clause_index(query, query->active_pattern);
+		int			first = clause == 0 ? 0 : query->match_clauses[clause - 1].end;
+
+		end = Min(end, query->match_clauses[clause].end);
+		if (first < end)
+		{
+			path = find_pattern_path(query->patterns + first, end - first, name, subpath);
+			if (path != NULL)
+				return path;
+		}
+	}
+	path = find_pattern_path(query->patterns, end, name, subpath);
+
+	if (path != NULL &&
+		(path->ambient_path != NULL || (path->ambient_column != NULL && query->nmatch_clauses != 0)) &&
+		(query->active_pattern < 0 ||
+		 match_clause_index(query, query->active_pattern) != match_clause_index(query, path - query->patterns)))
+		return NULL;
+	return path;
+}
+
+static const GqlPattern *
 find_path(const GqlQuery *query, const char *name, const GqlSubpath **subpath)
 {
-	const GqlPattern *path = find_pattern_path(query->patterns, query->npatterns, name, subpath);
+	const GqlPattern *path = find_match_path(query, query->npatterns, name, subpath);
 
 	if (path == NULL && query->insert != NULL)
 		path = find_pattern_path(query->insert->patterns, query->insert->npatterns, name, subpath);
 	return path;
+}
+
+static const GqlPattern *
+find_ambient_path(const GqlQuery *query, const char *name, const GqlSubpath **subpath,
+				  const GqlQuery **owner)
+{
+	if (owner != NULL)
+		*owner = NULL;
+	if (subpath != NULL)
+		*subpath = NULL;
+	for (; query->ambient_query != NULL; query = query->ambient_query)
+	{
+		const GqlPattern *path = find_match_path(query->ambient_query, query->ambient_pattern_end, name, subpath);
+
+		if (path != NULL)
+		{
+			if (owner != NULL)
+				*owner = query->ambient_query;
+			return path;
+		}
+		if (select_input_column(query->ambient_query, name, NULL) != NULL)
+			break;
+	}
+	return NULL;
 }
 
 static const GqlPattern *
@@ -194,9 +686,11 @@ find_repeated_path(const GqlQuery *query, const char *name, const GqlSubpath **s
 static const GqlPattern *
 find_declared_path(const GqlQuery *query, const char *name, const GqlSubpath **subpath)
 {
-	const GqlPattern *path = find_path(query, name, subpath);
+	const GqlPattern *path = find_pattern_path(query->patterns, query->npatterns, name, subpath);
 	const GqlRepeatedPath *owner;
 
+	if (path == NULL && query->insert != NULL)
+		path = find_pattern_path(query->insert->patterns, query->insert->npatterns, name, subpath);
 	/* Iteration-local names still share the query's declaration namespace. */
 	if (path == NULL && name != NULL)
 	{
@@ -251,7 +745,7 @@ collect_node_aliases(const GqlQuery *query, GqlBindings *bindings, const GqlPatt
 				if (same_name(alias->canonical, other))
 					alias->canonical = canonical;
 			}
-			alias = palloc(sizeof(GqlNodeAlias));
+			alias = palloc0(sizeof(GqlNodeAlias));
 			alias->name = other;
 			alias->canonical = canonical;
 			bindings->node_aliases = lappend(bindings->node_aliases, alias);
@@ -265,21 +759,59 @@ static int
 bind_entity(GqlQuery *query, GqlBindings *bindings, const char *name, bool node, int pattern,
 			GqlBindingScope scope, const GqlRepeatedPath *owner)
 {
-	int			binding = find_entity(bindings, name);
+	const GqlGraphRef *graph = pattern >= 0 && query->patterns[pattern].graph != NULL ?
+		query->patterns[pattern].graph : &query->working_graph;
+	int			binding = find_local_entity(bindings, name);
+	int			prior = -1;
 
-	if (find_declared_path(query, name, NULL) != NULL)
+	if (!bindings->no_path_declarations && find_declared_path(query, name, NULL) != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_DUPLICATE_ALIAS),
 				 errmsg("GQL path variable conflicts with a node or edge variable")));
+	if (binding >= 0 &&
+		((query->is_select && !same_graph(graph, bindings->entities[binding].graph)) ||
+		 (bindings->witness_clause != 0 &&
+		  !binding_in_clause(query, &bindings->entities[binding], bindings->witness_clause - 1) &&
+		  use_unit_return_aggregates(query))))
+	{
+		if (node != bindings->entities[binding].node)
+			ereport(ERROR,
+					(annotation_errcode(query, match_overlap_sqlstate(query, ERRCODE_DATATYPE_MISMATCH)),
+					 errmsg("GQL variable \"%s\" cannot refer to both a node and an edge", name),
+					 internalerrquery(query->source),
+					 internalerrposition(pattern >= 0 ? query->patterns[pattern].position : 0)));
+		/* Keep the local candidate distinct until the join with the incoming row. */
+		prior = binding;
+		binding = -1;
+	}
 	if (binding < 0)
 	{
-		if (bindings->count == GQL_MAX_BINDINGS)
-			elog(ERROR, "GQL plan exceeded its entity binding bound");
+		if (bindings->count == bindings->capacity)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("GQL plan exceeded its entity binding bound")));
 		binding = bindings->count++;
 		bindings->entities[binding].name = canonical_node_name(bindings, name);
+		bindings->entities[binding].graph = graph;
 		bindings->entities[binding].node = node;
 		bindings->entities[binding].scope = scope;
 		bindings->entities[binding].owner = owner;
+		if (prior < 0 && bindings->ambient != NULL)
+		{
+			prior = find_visible_entity(bindings->ambient, name, bindings->ambient_pattern_end);
+			if (prior < 0)
+				bindings->entities[binding].ambient_column =
+					resolve_ambient_pattern_column(query, name, node ? "node_value" : "edge_value");
+		}
+		bindings->entities[binding].ambient_index = prior + 1;
+		if (bindings->names != NULL && name != NULL)
+		{
+			if (bindings->witness_clause != 0)
+				record_binding_name(bindings, binding, bindings->witness_clause);
+			if (prior < 0 &&
+				(bindings->entities[binding].ambient_column == NULL || query->nmatch_clauses == 0))
+				record_binding_name(bindings, binding, 0);
+		}
 	}
 	else if (scope != bindings->entities[binding].scope ||
 			 owner != bindings->entities[binding].owner || scope == GQL_BIND_QUANTIFIED_EDGE ||
@@ -288,27 +820,89 @@ bind_entity(GqlQuery *query, GqlBindings *bindings, const char *name, bool node,
 				(errcode(ERRCODE_DUPLICATE_ALIAS),
 				 errmsg("GQL variable \"%s\" conflicts with a binding in another scope", name)));
 	else if (node != bindings->entities[binding].node)
+	{
+		int			sqlstate = ERRCODE_DUPLICATE_ALIAS;
+
+		if (query->nmatch_clauses == 0 ||
+			(pattern >= 0 && binding_in_clause(query, &bindings->entities[binding],
+											 match_clause_index(query, pattern))))
+			sqlstate = binding_sqlstate(query, sqlstate);
 		ereport(ERROR,
-				(errcode(ERRCODE_DUPLICATE_ALIAS),
+				(annotation_errcode(query, match_overlap_sqlstate(query, sqlstate)),
 				 errmsg("GQL variable cannot refer to both a node and an edge")));
+	}
 	if (pattern >= 0)
-		bindings->entities[binding].patterns |= 1U << pattern;
+	{
+		GqlBinding *entity = &bindings->entities[binding];
+
+		/* Do not allocate a bitmap-sized prefix for slots first bound in late patterns. */
+		if (entity->patterns == NULL)
+			entity->first_pattern = pattern;
+		entity->patterns = bms_add_member(entity->patterns, pattern - entity->first_pattern);
+	}
 	return binding;
 }
 
-static void
-bind_edge(GqlQuery *query, GqlBindings *bindings, GqlEdgePattern *edge, int pattern)
+static uint32
+edge_orientation_hash(const void *ptr, Size size)
 {
+	const GqlEdgeOrientationKey *key = ptr;
+	uint32		left = hash_bytes((const unsigned char *) key->left, strlen(key->left));
+	uint32		right = hash_bytes((const unsigned char *) key->right, strlen(key->right));
+
+	return hash_combine(hash_combine(left, right), key->binding);
+}
+
+static int
+edge_orientation_match(const void *a, const void *b, Size size)
+{
+	const GqlEdgeOrientationKey *left = a;
+	const GqlEdgeOrientationKey *right = b;
+
+	return left->binding != right->binding || strcmp(left->left, right->left) != 0 ||
+		strcmp(left->right, right->right) != 0;
+}
+
+static void
+bind_edge(GqlQuery *query, GqlBindings *bindings, int pattern, int term, HTAB **orientations)
+{
+	GqlPattern *path = &query->patterns[pattern];
+	GqlEdgePattern *edge = &path->edges[term];
 	int			prior_count = bindings->count;
 
 	edge->binding = bind_entity(query, bindings, edge->name, false, pattern, GQL_BIND_SINGLETON, NULL);
 	edge->match_binding = edge->binding;
 	if (edge->direction == GQL_EDGE_EITHER)
 	{
-		/* A repeated edge shares identity, but not its order in the path. */
+		GqlEdgeOrientationKey key = {path->nodes[term].name, path->nodes[term + 1].name, edge->binding};
+		GqlEdgeOrientationSlot *orientation = NULL;
+
+		/* Identical ordered endpoints in a long path can share the orientation. */
+		if (path->nedges > GQL_QUERY_MAX_HOPS && edge->name != NULL && key.left != NULL && key.right != NULL)
+		{
+			bool		found;
+
+			if (*orientations == NULL)
+			{
+				HASHCTL		ctl = {.keysize = sizeof(GqlEdgeOrientationKey), .entrysize = sizeof(GqlEdgeOrientationSlot),
+					.hash = edge_orientation_hash, .match = edge_orientation_match, .hcxt = CurrentMemoryContext};
+
+				*orientations = hash_create("GQL fixed edge orientations", 64, &ctl,
+											HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
+			}
+			orientation = hash_search(*orientations, &key, HASH_ENTER, &found);
+			if (found)
+			{
+				edge->match_binding = orientation->match_binding;
+				return;
+			}
+		}
+		/* A repeated edge shares identity, but not necessarily its order. */
 		if (edge->binding < prior_count)
 			edge->match_binding = bind_entity(query, bindings, NULL, false, pattern, GQL_BIND_SINGLETON, NULL);
-		bindings->entities[edge->match_binding].oriented_patterns = 1U << pattern;
+		if (orientation != NULL)
+			orientation->match_binding = edge->match_binding;
+		bindings->entities[edge->match_binding].oriented_pattern = pattern + 1;
 		bindings->entities[edge->match_binding].orientation_of = edge->binding;
 	}
 }
@@ -334,7 +928,7 @@ number_repeat_scopes(GqlPattern *root, GqlPattern *scope, int term)
 	return term;
 }
 
-static void check_pattern_path_names(const GqlQuery *query, const GqlPattern *pattern);
+static void check_pattern_path_names(const GqlQuery *query, GqlPattern *pattern);
 
 static void
 bind_repeated_body(GqlQuery *query, GqlBindings *bindings, GqlRepeatedPath *repeat, int pattern)
@@ -370,14 +964,35 @@ bind_repeated_body(GqlQuery *query, GqlBindings *bindings, GqlRepeatedPath *repe
 }
 
 static void
-check_pattern_path_names(const GqlQuery *query, const GqlPattern *pattern)
+check_pattern_path_names(const GqlQuery *query, GqlPattern *pattern)
 {
 	ListCell   *cell;
 
-	if (pattern->name != NULL && find_declared_path(query, pattern->name, NULL) != pattern)
-		ereport(ERROR,
-				(errcode(ERRCODE_DUPLICATE_ALIAS),
-				 errmsg("GQL path variable \"%s\" is declared more than once", pattern->name)));
+	if (pattern->name != NULL)
+	{
+		const GqlSubpath *subpath;
+		const GqlPattern *first = find_declared_path(query, pattern->name, &subpath);
+
+		if (first != pattern)
+		{
+			if (query->is_select && query->nmatch_clauses != 0 && subpath == NULL)
+			{
+				int			index = pattern - query->patterns;
+				int			clause = match_clause_index(query, index);
+				int			start = clause == 0 ? 0 : query->match_clauses[clause - 1].end;
+
+				if (find_pattern_path(query->patterns + start, index - start, pattern->name, NULL) == NULL)
+				{
+					pattern->ambient_path = first;
+					pattern->ambient_path_query = query;
+				}
+			}
+			if (pattern->ambient_path == NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_DUPLICATE_ALIAS),
+						 errmsg("GQL path variable \"%s\" is declared more than once", pattern->name)));
+		}
+	}
 	foreach(cell, pattern->subpaths)
 	{
 		const GqlSubpath *subpath = lfirst(cell);
@@ -470,6 +1085,22 @@ check_path_interior_bindings(const GqlQuery *query, int index, const GqlPattern 
 static void
 resolve_bindings(GqlQuery *query, GqlBindings *bindings)
 {
+	if (query->batched_fixed_match)
+	{
+		HASHCTL		ctl = {.keysize = sizeof(GqlBindingName), .entrysize = sizeof(GqlBindingNameSlot),
+			.hash = binding_name_hash, .match = binding_name_match, .hcxt = CurrentMemoryContext};
+
+		Assert(!query->quantified && query->insert == NULL);
+		bindings->names = hash_create("GQL fixed binding names", query->npatterns, &ctl,
+									 HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
+		bindings->no_path_declarations = true;
+		for (int i = 0; i < query->npatterns; i++)
+			if (query->patterns[i].name != NULL || query->patterns[i].subpaths != NIL)
+			{
+				bindings->no_path_declarations = false;
+				break;
+			}
+	}
 	if (query->npatterns > 1)
 		for (int i = 0; i < query->npatterns; i++)
 			if (query->patterns[i].selector != GQL_SELECT_ALL_PATHS)
@@ -481,7 +1112,11 @@ resolve_bindings(GqlQuery *query, GqlBindings *bindings)
 	for (int i = 0; i < query->npatterns; i++)
 	{
 		GqlPattern *pattern = &query->patterns[i];
+		HTAB	   *orientations = NULL;
 
+		if (query->nmatch_clauses != 0 &&
+			(bindings->ambient != NULL || query->is_select || use_unit_return_aggregates(query)))
+			bindings->witness_clause = match_clause_index(query, i) + 1;
 		check_pattern_path_names(query, pattern);
 		for (int j = 0; j <= pattern->nedges; j++)
 		{
@@ -500,22 +1135,13 @@ resolve_bindings(GqlQuery *query, GqlBindings *bindings)
 					edge->binding = bind_entity(query, bindings, edge->name, false, i,
 												edge->quantified ? GQL_BIND_QUANTIFIED_EDGE : GQL_BIND_SINGLETON, NULL);
 				else
-					bind_edge(query, bindings, edge, i);
+					bind_edge(query, bindings, i, j, &orientations);
 			}
 		}
+		if (orientations != NULL)
+			hash_destroy(orientations);
 	}
-}
-
-static Oid
-gql_type_oid(const char *name)
-{
-	Oid			type = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
-									   CStringGetDatum(name),
-									   ObjectIdGetDatum(get_namespace_oid("gql", false)));
-
-	if (!OidIsValid(type))
-		elog(ERROR, "gql.%s type is missing", name);
-	return type;
+	bindings->witness_clause = 0;
 }
 
 static int
@@ -528,10 +1154,269 @@ group_parent_levels(const GqlRepeatedPath *owner)
 	return levels;
 }
 
+static const GqlExpr *
+select_input_column(const GqlQuery *query, const char *name, int *column)
+{
+	ListCell   *cell;
+
+	if (query->select_input == NULL || name == NULL)
+		return NULL;
+	foreach(cell, query->select_input->projections)
+	{
+		const GqlExpr *input = lfirst(cell);
+
+		if (same_name(input->alias, name))
+		{
+			if (column != NULL)
+				*column = foreach_current_index(cell) + 1;
+			return input;
+		}
+	}
+	return NULL;
+}
+
+static const GqlQuery *
+find_ambient_select_input(const GqlQuery *query, const char *name)
+{
+	for (query = query->ambient_query; query != NULL; query = query->ambient_query)
+		if (select_input_column(query, name, NULL) != NULL)
+			return query;
+	return NULL;
+}
+
+static const GqlExpr *
+resolve_ambient_pattern_column(const GqlQuery *query, const char *name, const char *type_name)
+{
+	const GqlQuery *source = find_ambient_select_input(query, name);
+	const GqlExpr *input;
+	GqlExpr    *ref;
+	int			column;
+
+	if (source == NULL)
+		return NULL;
+	input = select_input_column(source, name, &column);
+	Assert(input != NULL);
+	if (input->type != gql_type_oid(type_name))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("GQL pattern variable \"%s\" cannot match a SELECT subquery column of type %s",
+						name, format_type_be(input->type)),
+				 internalerrquery(query->source)));
+	ref = palloc0(sizeof(GqlExpr));
+	ref->kind = GQL_EXPR_SOURCE_COLUMN;
+	ref->type = input->type;
+	ref->source_column = column;
+	ref->select_input_owner = source;
+	return ref;
+}
+
+static bool
+resolve_select_input_column(const GqlQuery *query, GqlExpr *expr, Oid graphid)
+{
+	const GqlExpr *input = select_input_column(query, expr->variable, &expr->source_column);
+	bool		node;
+	bool		edge;
+	bool		valid = false;
+
+	if (input == NULL)
+		return false;
+	expr->binding = -1;
+	expr->select_input_owner = query;
+	if (expr->kind == GQL_EXPR_VARIABLE || expr->kind == GQL_EXPR_SOURCE_COLUMN)
+	{
+		expr->kind = GQL_EXPR_SOURCE_COLUMN;
+		expr->type = input->type;
+		return true;
+	}
+	node = input->type == gql_type_oid("node_value");
+	edge = input->type == gql_type_oid("edge_value");
+	switch (expr->kind)
+	{
+		case GQL_EXPR_PROPERTY:
+			if (!OidIsValid(expr->type))
+				expr->type = JSONBOID;
+			valid = node || edge;
+			break;
+		case GQL_EXPR_GRAPH_ID:
+			expr->type = graphid;
+			valid = node || edge;
+			break;
+		case GQL_EXPR_ELEMENT_ID:
+			expr->type = TEXTOID;
+			valid = node || edge;
+			break;
+		case GQL_EXPR_LABELED:
+			expr->type = BOOLOID;
+			expr->label_node = node;
+			valid = node || edge;
+			break;
+		case GQL_EXPR_LABEL:
+			expr->type = TEXTOID;
+			valid = edge;
+			break;
+		case GQL_EXPR_LABELS:
+			expr->type = TEXTARRAYOID;
+			valid = node;
+			break;
+		case GQL_EXPR_PATH_LENGTH:
+			expr->type = INT4OID;
+			valid = input->type == gql_type_oid("path_value");
+			break;
+		case GQL_EXPR_NODE_IDS:
+		case GQL_EXPR_EDGE_IDS:
+			expr->type = get_array_type(graphid);
+			valid = input->type == gql_type_oid("path_value");
+			break;
+		case GQL_EXPR_PATH_NODES:
+		case GQL_EXPR_PATH_EDGES:
+			expr->type = get_array_type(gql_type_oid(expr->kind == GQL_EXPR_PATH_NODES ?
+													"node_value" : "edge_value"));
+			valid = input->type == gql_type_oid("path_value");
+			break;
+		default:
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("unsupported GQL expression over a SELECT subquery column"),
+					 internalerrquery(query->source),
+					 internalerrposition(expr->position)));
+		return true;
+	}
+	if (!valid)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("GQL expression is not valid for SELECT subquery column \"%s\" of type %s",
+						expr->variable, format_type_be(input->type)),
+				 internalerrquery(query->source),
+				 internalerrposition(expr->position)));
+	return true;
+}
+
+static bool
+ordered_result_item(const GqlQuery *query, const GqlExpr *expr)
+{
+	ListCell   *cell;
+
+	foreach(cell, query->result_page.order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		if (key->column > 0 && key->column <= list_length(query->projections) &&
+			list_nth(query->projections, key->column - 1) == expr)
+			return true;
+	}
+	return false;
+}
+
+typedef enum GqlExpressionUse
+{
+	GQL_USE_OPERAND,
+	GQL_USE_PROJECTION,
+	GQL_USE_OPEN_SCALAR			/* A consumer that handles dynamic scalar kinds. */
+} GqlExpressionUse;
+
+static bool
+binding_uses_property_map(const GqlBindings *bindings, int binding)
+{
+	return binding >= 0 && binding < bindings->count && bindings->entities[binding].graph != NULL &&
+		bindings->entities[binding].graph->typed_properties;
+}
+
+static const char *
+element_value_type(const GqlGraphRef *graph, bool node)
+{
+	if (graph != NULL && graph->typed_properties)
+		return node ? "typed_node_value" : "typed_edge_value";
+	return node ? "node_value" : "edge_value";
+}
+
+static const GqlGraphRef *
+image_graph(const GqlExpr *expr)
+{
+	if (expr != NULL && expr->element_graph != NULL && expr->kind != GQL_EXPR_ELEMENT_REFERENCE)
+		return expr->element_graph;
+	if (expr != NULL && gql_is_path_projection(expr) && expr->path != NULL)
+		return expr->path->graph;
+	return NULL;
+}
+
+static bool
+deferred_element_result(const GqlExpr *expr)
+{
+	return (expr->kind == GQL_EXPR_COMPOUND || expr->kind == GQL_EXPR_AGGREGATE) &&
+		expr->element_graph != NULL;
+}
+
+static bool
+staged_result_scalar(const GqlExpr *expr)
+{
+	return ((expr->unit_scalar || expr->has_horizontal_aggregate) &&
+			expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS) ||
+		(expr->kind == GQL_EXPR_COMPOUND &&
+		(expr->element_graph != NULL || (expr->scalar_program != NULL &&
+									   expr->scalar_program->element_results != NIL)));
+}
+
+static bool
+keyed_deferred_element_result(const GqlQuery *query, const GqlExpr *expr)
+{
+	return deferred_element_result(expr) && (query->distinct || ordered_result_item(query, expr));
+}
+
+static bool
+typed_image(const GqlExpr *expr)
+{
+	const GqlGraphRef *graph = image_graph(expr);
+
+	return graph != NULL && graph->typed_properties;
+}
+
+static bool
+typed_element_result(const GqlExpr *expr)
+{
+	const GqlExpr *input = gql_projection_input(expr);
+
+	return typed_image(input) && input->kind == GQL_EXPR_ELEMENT;
+}
+
+static bool
+distinct_image_key(const GqlExpr *expr)
+{
+	return deferred_element_result(expr) || typed_element_result(expr) || typed_image(expr);
+}
+
+static bool
+has_image_distinct(const GqlQuery *query)
+{
+	ListCell   *cell;
+
+	if (query->distinct)
+		foreach(cell, query->projections)
+			if (distinct_image_key(lfirst(cell)))
+				return true;
+	return false;
+}
+
+static bool
+has_typed_element_order(const GqlQuery *query)
+{
+	ListCell   *cell;
+
+	foreach(cell, query->result_page.order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		if (key->column > 0 && key->column <= list_length(query->projections) &&
+			typed_element_result(list_nth(query->projections, key->column - 1)))
+			return true;
+	}
+	return false;
+}
+
 static void
 resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid graphid,
-				   int local_binding, bool projection)
+				   int local_binding, GqlExpressionUse use)
 {
+	bool		projection = use == GQL_USE_PROJECTION;
 	bool		path_metadata = gql_is_path_metadata(expr);
 	bool		path_expression = path_metadata || expr->kind == GQL_EXPR_PATH_IDENTITY ||
 		gql_is_path_projection(expr);
@@ -541,6 +1426,7 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 	bool		group;
 	bool		properties;
 	bool		labels;
+	const GqlGraphRef *image;
 
 	if (expr->kind == GQL_EXPR_COMPOUND)
 		ereport(ERROR,
@@ -548,7 +1434,14 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 				 errmsg("compound GQL expressions here require a group result expression"),
 				 internalerrquery(query->source),
 				 internalerrposition(expr->position)));
-	expr->binding = local_binding >= 0 ? local_binding : find_entity(bindings, expr->variable);
+	if (resolve_select_input_column(query, expr, graphid))
+		return;
+	if (!expr->pattern_property)
+		expr->binding = local_binding >= 0 ? local_binding : find_entity(bindings, expr->variable);
+	else
+		Assert(expr->kind == GQL_EXPR_PROPERTY && expr->binding >= 0 && expr->binding < bindings->count);
+	expr->from_ambient = bindings->ambient != NULL &&
+		expr->binding >= 0 && expr->binding < bindings->ambient->count;
 	if (gql_is_path_group(expr))
 	{
 		if (!supports_typed_group_results(query) || (!projection && expr->kind == GQL_EXPR_GROUP_PATHS))
@@ -572,13 +1465,28 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 		return;
 	}
 	if (expr->binding < 0 && !expr->iteration_path)
+	{
 		expr->path = find_path(query, expr->variable, &expr->subpath);
+		if (expr->path == NULL)
+		{
+			expr->path = find_ambient_path(query, expr->variable, &expr->subpath, &expr->ambient_path_query);
+			if (expr->subpath != NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("GQL EXISTS cannot reference an inherited subpath variable"),
+						 internalerrquery(query->source),
+						 internalerrposition(expr->position)));
+			expr->from_ambient = expr->path != NULL;
+		}
+	}
 	if (expr->binding < 0 && expr->path == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_UNDEFINED_COLUMN),
-				 errmsg("undefined GQL variable \"%s\"", expr->variable),
-				 internalerrquery(query->source),
-				 internalerrposition(expr->position)));
+	{
+		const GqlQuery *source = find_ambient_select_input(query, expr->variable);
+
+		if (source != NULL && resolve_select_input_column(source, expr, graphid))
+			return;
+		report_undefined_variable(query, expr);
+	}
 	if (expr->iteration_path && !path_metadata && expr->kind != GQL_EXPR_PATH_IDENTITY)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -598,6 +1506,18 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 		expr->kind = expr->path != NULL ? GQL_EXPR_PATH_VALUE : GQL_EXPR_ELEMENT;
 		path_expression = expr->path != NULL;
 	}
+	if (expr->kind == GQL_EXPR_ELEMENT)
+		expr->element_graph = bindings->entities[expr->binding].graph;
+	image = image_graph(expr);
+	if (image != NULL && image->typed_properties &&
+		(!projection || query->is_select ||
+		 (expr->kind != GQL_EXPR_ELEMENT &&
+		  (query->grouping != GQL_GROUP_NONE || ordered_result_item(query, expr)))))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("typed GQL images require a direct ungrouped RETURN without path or path-member sort keys"),
+				 internalerrquery(query->source),
+				 internalerrposition(expr->position)));
 	if (!projection && (expr->kind == GQL_EXPR_ELEMENT || gql_is_path_projection(expr)))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -668,11 +1588,31 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 	{
 		case GQL_EXPR_ELEMENT:
 			expr->element_node = bindings->entities[expr->binding].node;
-			expr->type = gql_type_oid(expr->element_node ? "node_value" : "edge_value");
+			expr->type = gql_type_oid(element_value_type(image, expr->element_node));
 			bindings->entities[expr->binding].endpoints = !expr->element_node;
 			break;
 		case GQL_EXPR_PROPERTY:
-			if (!OidIsValid(expr->type))
+			if (binding_uses_property_map(bindings, expr->binding))
+			{
+				bool		direct_return = projection && list_member_ptr(query->projections, expr) &&
+					!query->is_select &&
+					(use_unit_return_aggregates(query) ||
+					 (query->grouping == GQL_GROUP_NONE &&
+					  !query->distinct && !ordered_result_item(query, expr)));
+				bool		direct_order = expr->order_key && use_unit_return_aggregates(query) &&
+					can_stage_fixed_predicates(query);
+
+				if ((OidIsValid(expr->type) && !expr->map_property) ||
+					(!direct_return && !direct_order && use != GQL_USE_OPEN_SCALAR))
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("typed open graph property is not supported in this expression"),
+							 internalerrquery(query->source),
+							 internalerrposition(expr->position)));
+				expr->map_property = true;
+				expr->type = gql_type_oid("property_scalar");
+			}
+			else if (!OidIsValid(expr->type))
 				expr->type = JSONBOID;
 			break;
 		case GQL_EXPR_LABEL:
@@ -694,6 +1634,9 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 		case GQL_EXPR_GRAPH_ID:
 			expr->type = graphid;
 			break;
+		case GQL_EXPR_ELEMENT_REFERENCE:
+			bindings->entities[expr->binding].incarnation = true;
+			break;
 		case GQL_EXPR_ELEMENT_ID:
 			expr->type = TEXTOID;
 			break;
@@ -707,6 +1650,7 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 		{
 			bool		nodes = expr->kind != GQL_EXPR_PATH_EDGES;
 			bool		edges = expr->kind != GQL_EXPR_PATH_NODES;
+			bool		typed = image != NULL && image->typed_properties;
 
 			query->has_hydrated_projection = true;
 			expr->path_from_rows = query->mutation != GQL_MUTATION_NONE &&
@@ -739,10 +1683,11 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 				}
 			}
 			if (gql_is_path_members(expr))
-				expr->type = get_array_type(gql_type_oid(nodes ? "node_value" : "edge_value"));
+				expr->type = get_array_type(gql_type_oid(element_value_type(image, nodes)));
 			else
 				expr->type = expr->kind == GQL_EXPR_PATH_ELEMENTS ?
-					get_array_type(gql_type_oid("path_element")) : gql_type_oid("path_value");
+					get_array_type(gql_type_oid(typed ? "typed_path_element" : "path_element")) :
+					gql_type_oid(typed ? "typed_path_value" : "path_value");
 			break;
 		}
 		case GQL_EXPR_PATH_IDENTITY:
@@ -771,6 +1716,8 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 			expr->type = get_array_type(graphid);
 			break;
 		case GQL_EXPR_AGGREGATE:
+		case GQL_EXPR_EXISTS:
+		case GQL_EXPR_SOURCE_COLUMN:
 		case GQL_EXPR_COMPOUND:
 		case GQL_EXPR_GROUP_PATHS:
 		case GQL_EXPR_PATH_GROUP_IDENTITY:
@@ -781,7 +1728,7 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 static bool
 supported_numeric_type(Oid type)
 {
-	return type == INT4OID || type == INT8OID || type == NUMERICOID;
+	return type == INT4OID || type == INT8OID || type == NUMERICOID || type == FLOAT8OID;
 }
 
 static void
@@ -806,34 +1753,530 @@ aggregate_result_type(const GqlExpr *expr, Oid type)
 	return levels == 0 ? type : get_array_type(levels == 1 ? type : JSONBOID);
 }
 
-static Oid
-scalar_operator_type(const GqlScalarExpr *expr)
+#define GQL_UNKNOWN_EXACT_SCALE (GQL_MAX_EXACT_SCALE + 1)
+
+typedef struct GqlExactScale
 {
+	int			value;
+	char	   *sql;		/* If set, a per-occurrence scale instead of value. */
+} GqlExactScale;
+
+static Oid scalar_operator_type(const GqlScalarExpr *expr);
+static int scalar_exact_scale(const GqlScalarExpr *expr);
+static GqlExactScale scalar_declared_scale(const GqlScalarExpr *expr);
+static GqlExactScale exact_avg_scale(const GqlExpr *operand);
+static Oid scalar_natural_type(const GqlScalarExpr *expr);
+static bool scalar_is_framed_string(const GqlScalarExpr *expr);
+static void check_conditional_result_types(const GqlScalarExpr *expr);
+static void check_arithmetic_operand(const GqlScalarExpr *operand);
+
+static bool
+value_is_framed_string(const GqlValue *value)
+{
+	return value->string_scalar != NULL ||
+		(value->bound_isnull && value->bound_type == gql_type_oid("property_scalar"));
+}
+
+static int
+static_exact_scale(GqlExactScale scale)
+{
+	if (scale.sql != NULL)
+		elog(ERROR, "GQL occurrence-dependent exact scale requires SQL evaluation");
+	return scale.value == GQL_UNKNOWN_EXACT_SCALE ? -1 : scale.value;
+}
+
+static void
+append_exact_scale_sql(StringInfo sql, GqlExactScale scale)
+{
+	if (scale.sql != NULL)
+	{
+		appendStringInfoString(sql, scale.sql);
+		pfree(scale.sql);
+	}
+	else
+		appendStringInfo(sql, "%d", scale.value);
+}
+
+static bool
+scalar_is_open_value(const GqlScalarExpr *expr)
+{
+	return expr != NULL && (expr->open_value ||
+		(expr->kind == GQL_SCALAR_REFERENCE && expr->reference->map_property));
+}
+
+static bool
+scalar_has_string_frame(const GqlScalarExpr *expr)
+{
+	return scalar_is_open_value(expr) || scalar_is_framed_string(expr);
+}
+
+static Oid
+combine_scalar_types(Oid left, Oid right)
+{
+	if (!OidIsValid(left))
+		return right;
+	if (!OidIsValid(right) || left == right)
+		return left;
+	if (supported_numeric_type(left) && supported_numeric_type(right))
+		return left == FLOAT8OID || right == FLOAT8OID ? FLOAT8OID : NUMERICOID;
+	return JSONBOID;
+}
+
+static Oid scalar_type_for_context(const GqlScalarExpr *expr, bool projection_carrier);
+
+static Oid
+conditional_natural_type(const GqlScalarExpr *expr, bool projection_carrier)
+{
+	GqlScalarKind kind = expr->kind;
+	Oid			type = InvalidOid;
+	bool		more;
+
+	do
+	{
+		const GqlScalarExpr *arm = kind == GQL_SCALAR_CASE ? expr->right : expr->left;
+
+		type = combine_scalar_types(type, scalar_type_for_context(arm, projection_carrier));
+		if (type == JSONBOID)
+			return type;
+		more = expr->continues_conditional;
+		expr = kind == GQL_SCALAR_CASE ? expr->otherwise : expr->right;
+	} while (more);
+	return combine_scalar_types(type, scalar_type_for_context(expr, projection_carrier));
+}
+
+static Oid
+scalar_type_for_context(const GqlScalarExpr *expr, bool projection_carrier)
+{
+	Oid			type;
+	Oid			fallback;
+
+	/* A literal NULL or missing ELSE does not determine the result type. */
+	if (expr == NULL)
+		return InvalidOid;
+	check_stack_depth();
+	if (expr->open_value)
+		return gql_type_oid("property_scalar");
+	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_COMPOUND)
+		return scalar_type_for_context(expr->reference->compound, projection_carrier);
+	fallback = expr->default_null_type ? BOOLOID : InvalidOid;
+	if (expr->kind == GQL_SCALAR_REFERENCE &&
+		gql_is_vertical_aggregate(expr->reference) &&
+		(expr->reference->aggregate == GQL_AGG_MIN || expr->reference->aggregate == GQL_AGG_MAX) &&
+		(!OidIsValid(expr->reference->type) || expr->reference->type == JSONBOID) &&
+		expr->reference->operand != NULL &&
+		expr->reference->operand->kind == GQL_EXPR_COMPOUND)
+	{
+		type = scalar_natural_type(expr->reference->operand->compound);
+		return OidIsValid(type) ? type : fallback;
+	}
+	if (expr->kind == GQL_SCALAR_LITERAL && !expr->value.approximate &&
+		!expr->value.session_user && expr->value.parameter == NULL)
+	{
+		JsonbValue	scalar;
+
+		if (OidIsValid(expr->value.bound_type))
+			return expr->value.bound_type;
+		if (expr->value.string_scalar != NULL)
+			return gql_type_oid("property_scalar");
+		/* UNKNOWN is already typed; a literal NULL may need a default. */
+		if (expr->value.literal == NULL)
+			return expr->value.boolean_null ? BOOLOID : fallback;
+		if (JsonbExtractScalar(&expr->value.literal->root, &scalar))
+		{
+			switch (scalar.type)
+			{
+				case jbvNumeric:
+					return NUMERICOID;
+				case jbvString:
+					return TEXTOID;
+				case jbvBool:
+					return BOOLOID;
+				case jbvNull:
+					return fallback;
+				default:
+					break;
+			}
+		}
+		return JSONBOID;
+	}
 	switch (expr->kind)
 	{
-		case GQL_SCALAR_CAST:
-			return expr->type;
-		case GQL_SCALAR_CONCAT:
-			return TEXTOID;
 		case GQL_SCALAR_CASE:
-			return JSONBOID;
-		case GQL_SCALAR_COMPARE:
-		case GQL_SCALAR_NULL_TEST:
-		case GQL_SCALAR_NOT:
-		case GQL_SCALAR_AND:
-		case GQL_SCALAR_OR:
-			return BOOLOID;
+		case GQL_SCALAR_COALESCE:
+			type = scalar_is_framed_string(expr) ? gql_type_oid("property_scalar") :
+				conditional_natural_type(expr, projection_carrier);
+			break;
+		case GQL_SCALAR_SIMPLE_CASE:
+			type = scalar_type_for_context(expr->right, projection_carrier);
+			break;
+		case GQL_SCALAR_NULLIF:
+			type = scalar_type_for_context(expr->left, projection_carrier);
+			break;
 		default:
+			type = scalar_operator_type(expr);
+			return OidIsValid(type) ? type : JSONBOID;
+	}
+	/* Static combination (§22.19) uses general exact precision, even for one integer type. */
+	if (expr->request_semantics && !projection_carrier && (type == INT4OID || type == INT8OID))
+		return NUMERICOID;
+	return OidIsValid(type) ? type : fallback;
+}
+
+static Oid
+scalar_natural_type(const GqlScalarExpr *expr)
+{
+	return scalar_type_for_context(expr, false);
+}
+
+enum
+{
+	GQL_CHOICE_JSON = 1,
+	GQL_CHOICE_FRAMED_STRING = 2,
+	GQL_CHOICE_FLOAT = 4
+};
+
+static bool
+scalar_json_float_choice(const GqlScalarExpr *expr)
+{
+	while (expr->kind == GQL_SCALAR_NULLIF)
+		expr = expr->left;
+	return expr->choice_carriers == (GQL_CHOICE_JSON | GQL_CHOICE_FLOAT);
+}
+
+Oid
+gql_compatible_request_projection_type(const GqlExpr *expr)
+{
+	Oid			type;
+
+	if (expr->kind == GQL_EXPR_COMPOUND && expr->type == gql_type_oid("property_scalar") &&
+		scalar_json_float_choice(expr->compound))
+		return JSONBOID;
+	if (expr->type != JSONBOID)
+		return InvalidOid;
+	if (gql_is_vertical_aggregate(expr) &&
+		(expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX))
+	{
+		const GqlExpr *operand = expr->operand;
+
+		return operand->kind == GQL_EXPR_COMPOUND && operand->compound->default_null_type ?
+			scalar_natural_type(operand->compound) : InvalidOid;
+	}
+	if (expr->kind != GQL_EXPR_COMPOUND)
+		return InvalidOid;
+	/* Preserve the SQL carrier for a projection of unchanged integer values. */
+	type = scalar_type_for_context(expr->compound, true);
+	return type == BOOLOID || type == TEXTOID || type == INT4OID || type == NUMERICOID ?
+		type : InvalidOid;
+}
+
+static Oid
+element_reference_type(Oid type)
+{
+	return type >= FirstNormalObjectId && get_typtype(type) == TYPTYPE_DOMAIN &&
+		(type == gql_type_oid("node_reference") || type == gql_type_oid("edge_reference")) ?
+		type : InvalidOid;
+}
+
+static Oid
+scalar_type_family(Oid type)
+{
+	if (supported_numeric_type(type))
+		return NUMERICOID;
+	return type == TEXTOID || type == BOOLOID ? type : element_reference_type(type);
+}
+
+static Oid
+scalar_builtin_family(const GqlScalarExpr *expr)
+{
+	if (expr == NULL)
+		return InvalidOid;
+	check_stack_depth();
+	if (scalar_is_framed_string(expr))
+		return TEXTOID;
+	switch (expr->kind)
+	{
+		case GQL_SCALAR_REFERENCE:
+			if (expr->reference->kind == GQL_EXPR_COMPOUND)
+				return scalar_builtin_family(expr->reference->compound);
+			if (expr->reference->kind == GQL_EXPR_AGGREGATE &&
+				(expr->reference->aggregate == GQL_AGG_MIN ||
+				 expr->reference->aggregate == GQL_AGG_MAX) &&
+				(expr->reference->map_property || expr->reference->type == JSONBOID) &&
+				expr->reference->operand != NULL &&
+				expr->reference->operand->kind == GQL_EXPR_COMPOUND)
+				return scalar_builtin_family(expr->reference->operand->compound);
+			break;
+		case GQL_SCALAR_ADD:
+		case GQL_SCALAR_SUBTRACT:
+		case GQL_SCALAR_MULTIPLY:
+		case GQL_SCALAR_DIVIDE:
 			return NUMERICOID;
+		case GQL_SCALAR_SIMPLE_CASE:
+			return scalar_builtin_family(expr->right);
+		case GQL_SCALAR_NULLIF:
+		{
+			Oid			family = scalar_builtin_family(expr->left);
+
+			return OidIsValid(family) ? family : (expr->default_null_type ? BOOLOID : InvalidOid);
+		}
+		case GQL_SCALAR_CASE:
+		case GQL_SCALAR_COALESCE:
+		{
+			bool		searched = expr->kind == GQL_SCALAR_CASE;
+			bool		default_null = expr->default_null_type;
+			Oid			family = InvalidOid;
+			bool		more;
+
+			do
+			{
+				const GqlScalarExpr *arm = searched ? expr->right : expr->left;
+
+				if (OidIsValid(scalar_natural_type(arm)))
+				{
+					Oid			arm_family = scalar_builtin_family(arm);
+
+					if (!OidIsValid(arm_family) || (OidIsValid(family) && family != arm_family))
+						return InvalidOid;
+					family = arm_family;
+				}
+				more = expr->continues_conditional;
+				expr = searched ? expr->otherwise : expr->right;
+			} while (more);
+			if (OidIsValid(scalar_natural_type(expr)))
+			{
+				Oid			arm_family = scalar_builtin_family(expr);
+
+				if (!OidIsValid(arm_family) || (OidIsValid(family) && family != arm_family))
+					return InvalidOid;
+				family = arm_family;
+			}
+			return OidIsValid(family) ? family : (default_null ? BOOLOID : InvalidOid);
+		}
+		default:
+			break;
+	}
+	return scalar_type_family(scalar_natural_type(expr));
+}
+
+static int
+scalar_type_sqlstate(const GqlScalarExpr *expr)
+{
+	return expr->request_semantics ? ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION :
+		ERRCODE_DATATYPE_MISMATCH;
+}
+
+static void
+check_scalar_comparison_types(Oid left_family, Oid right_family, int sqlstate)
+{
+	if (OidIsValid(left_family) && OidIsValid(right_family) && left_family != right_family)
+		ereport(ERROR,
+				(errcode(sqlstate),
+				 errmsg("GQL comparison operands have incompatible types"),
+				 sqlstate == ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION ? gql_status_detail(sqlstate) :
+				 errdetail("Cannot compare %s and %s.", format_type_be(left_family), format_type_be(right_family))));
+}
+
+static void
+check_open_reference_comparison(Oid left, bool left_open, Oid right, bool right_open, int sqlstate)
+{
+	if (left_open || right_open)
+	{
+		Oid			ref = element_reference_type(left);
+
+		if (!OidIsValid(ref))
+			ref = element_reference_type(right);
+		check_scalar_comparison_types(ref, gql_type_oid("property_scalar"), sqlstate);
+	}
+}
+
+static void
+check_boolean_operand(const GqlScalarExpr *operand)
+{
+	Oid			family = scalar_builtin_family(operand);
+
+	if (OidIsValid(family) && family != BOOLOID)
+		ereport(ERROR,
+				(errcode(scalar_type_sqlstate(operand)),
+				 errmsg("GQL Boolean expressions require Boolean operands"),
+				 gql_status_detail(scalar_type_sqlstate(operand))));
+}
+
+static void
+check_arithmetic_operand(const GqlScalarExpr *operand)
+{
+	Oid			family = scalar_builtin_family(operand);
+
+	if (OidIsValid(family) && family != NUMERICOID)
+		ereport(ERROR,
+				(errcode(scalar_type_sqlstate(operand)),
+				 errmsg("GQL arithmetic requires numeric operands"),
+				 gql_status_detail(scalar_type_sqlstate(operand))));
+}
+
+static void
+check_string_operand(const GqlScalarExpr *operand, Oid family)
+{
+	if (OidIsValid(family) && family != TEXTOID)
+		ereport(ERROR,
+				(errcode(scalar_type_sqlstate(operand)),
+				 errmsg("GQL string expressions require character string operands"),
+				 gql_status_detail(scalar_type_sqlstate(operand))));
+}
+
+static void
+check_string_slice_length(const GqlScalarExpr *operand)
+{
+	Oid			family = scalar_builtin_family(operand);
+
+	if (OidIsValid(family) && family != NUMERICOID)
+		ereport(ERROR,
+				(errcode(scalar_type_sqlstate(operand)),
+				 errmsg("GQL LEFT and RIGHT require a numeric length"),
+				 gql_status_detail(scalar_type_sqlstate(operand))));
+}
+
+static void
+type_aggregate_operand(GqlExpr *operand)
+{
+	/* Keep the SQL representation of ordinary literal and conditional projections. */
+	if (operand->type == JSONBOID && operand->kind == GQL_EXPR_COMPOUND)
+	{
+		Oid			type = scalar_natural_type(operand->compound);
+
+		if (supported_numeric_type(type) || type == TEXTOID || type == BOOLOID)
+			operand->type = type;
 	}
 }
 
 static bool
-group_member_kind(GqlExprKind kind)
+scalar_is_framed_string(const GqlScalarExpr *expr)
 {
-	return kind == GQL_EXPR_PROPERTY || kind == GQL_EXPR_GRAPH_ID ||
-		kind == GQL_EXPR_ELEMENT_ID || kind == GQL_EXPR_LABEL ||
-		kind == GQL_EXPR_LABELS || kind == GQL_EXPR_LABELED;
+	if (expr == NULL || expr->open_value)
+		return false;
+	check_stack_depth();
+	switch (expr->kind)
+	{
+		case GQL_SCALAR_LITERAL:
+			return value_is_framed_string(&expr->value);
+		case GQL_SCALAR_REFERENCE:
+			return (expr->reference->kind == GQL_EXPR_SOURCE_COLUMN ||
+					expr->reference->kind == GQL_EXPR_AGGREGATE ||
+					expr->reference->kind == GQL_EXPR_COMPOUND) &&
+				!expr->reference->map_property && expr->reference->type == gql_type_oid("property_scalar");
+		case GQL_SCALAR_CONCAT:
+			return scalar_has_string_frame(expr->left) || scalar_has_string_frame(expr->right);
+		case GQL_SCALAR_CASE:
+		case GQL_SCALAR_COALESCE:
+		{
+			bool		searched = expr->kind == GQL_SCALAR_CASE;
+
+			for (;;)
+			{
+				if (scalar_is_framed_string(searched ? expr->right : expr->left))
+					return true;
+				if (!expr->continues_conditional)
+					return scalar_is_framed_string(searched ? expr->otherwise : expr->right);
+				expr = searched ? expr->otherwise : expr->right;
+			}
+		}
+		case GQL_SCALAR_SIMPLE_CASE:
+			return scalar_is_framed_string(expr->right);
+		case GQL_SCALAR_CAST:
+			return expr->type == TEXTOID && scalar_is_framed_string(expr->left);
+		case GQL_SCALAR_NULLIF:
+			return scalar_is_framed_string(expr->left);
+		case GQL_SCALAR_NORMALIZE:
+		case GQL_SCALAR_TRIM:
+		case GQL_SCALAR_UPPER:
+		case GQL_SCALAR_LOWER:
+		case GQL_SCALAR_LEFT:
+		case GQL_SCALAR_RIGHT:
+			return scalar_has_string_frame(expr->left);
+		default:
+			return false;
+	}
+}
+
+static Oid
+scalar_operator_type(const GqlScalarExpr *expr)
+{
+	check_stack_depth();
+	switch (expr->kind)
+	{
+		case GQL_SCALAR_CAST:
+			return scalar_is_framed_string(expr) ? gql_type_oid("property_scalar") : expr->type;
+		case GQL_SCALAR_CONCAT:
+		case GQL_SCALAR_NORMALIZE:
+		case GQL_SCALAR_TRIM:
+		case GQL_SCALAR_UPPER:
+		case GQL_SCALAR_LOWER:
+		case GQL_SCALAR_LEFT:
+		case GQL_SCALAR_RIGHT:
+			return scalar_is_framed_string(expr) ? gql_type_oid("property_scalar") : TEXTOID;
+		case GQL_SCALAR_CHAR_LENGTH:
+			return INT4OID;
+		case GQL_SCALAR_LITERAL:
+			if (expr->value.session_user)
+				return TEXTOID;
+			if (OidIsValid(expr->value.bound_type))
+				return expr->value.bound_type;
+			if (expr->value.string_scalar != NULL)
+				return gql_type_oid("property_scalar");
+			return expr->value.approximate ? FLOAT8OID : JSONBOID;
+		case GQL_SCALAR_CASE:
+		case GQL_SCALAR_COALESCE:
+		{
+			Oid			type;
+
+			if (expr->open_value || scalar_is_framed_string(expr))
+				return gql_type_oid("property_scalar");
+			type = conditional_natural_type(expr, false);
+			return type == FLOAT8OID || OidIsValid(element_reference_type(type)) ? type : JSONBOID;
+		}
+		case GQL_SCALAR_SIMPLE_CASE:
+			return scalar_operator_type(expr->right);
+		case GQL_SCALAR_NULLIF:
+		{
+			Oid			type;
+
+			if (expr->open_value || scalar_is_framed_string(expr))
+				return gql_type_oid("property_scalar");
+			type = scalar_operator_type(expr->left);
+			return type == FLOAT8OID || OidIsValid(element_reference_type(type)) ? type : JSONBOID;
+		}
+		case GQL_SCALAR_CASE_OPERAND:
+			return JSONBOID;
+		case GQL_SCALAR_PROPERTY:
+			return expr->type;
+		case GQL_SCALAR_REFERENCE:
+			return expr->reference->type;
+		case GQL_SCALAR_COMPARE:
+		case GQL_SCALAR_IS_TEST:
+		case GQL_SCALAR_NORMALIZED:
+		case GQL_SCALAR_NOT:
+		case GQL_SCALAR_AND:
+		case GQL_SCALAR_OR:
+			return BOOLOID;
+		case GQL_SCALAR_ADD:
+		case GQL_SCALAR_SUBTRACT:
+		case GQL_SCALAR_MULTIPLY:
+		case GQL_SCALAR_DIVIDE:
+		{
+			Oid			left;
+
+			if (expr->open_value)
+				return gql_type_oid("property_scalar");
+			if (expr->right == NULL)
+			{
+				left = scalar_natural_type(expr->left);
+				return supported_numeric_type(left) ? left : NUMERICOID;
+			}
+			left = scalar_operator_type(expr->left);
+			return left == FLOAT8OID || scalar_operator_type(expr->right) == FLOAT8OID ?
+				FLOAT8OID : NUMERICOID;
+		}
+	}
+	pg_unreachable();
 }
 
 static void
@@ -849,10 +2292,30 @@ set_group_source(GqlExpr *expr, const GqlBindings *bindings, int binding)
 	expr->group_edge_term = expr->nested_edge_group ? source->body_term : -1;
 }
 
+static void check_fixed_property_source(const GqlQuery *query, const GqlBindings *bindings,
+										const GqlScalarExpr *scalar, bool unit);
+
 static void
 collect_compound_members(const GqlQuery *query, const GqlBindings *bindings, GqlScalarExpr *scalar,
 						 GqlExpr *mapping)
 {
+	check_stack_depth();
+	while (scalar->continues_conditional)
+	{
+		collect_compound_members(query, bindings, scalar->left, mapping);
+		if (scalar->kind == GQL_SCALAR_CASE)
+			collect_compound_members(query, bindings, scalar->right, mapping);
+		scalar = gql_scalar_tail(scalar);
+	}
+	if (scalar->kind == GQL_SCALAR_PROPERTY)
+	{
+		check_fixed_property_source(query, bindings, scalar, false);
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GQL property access on a value expression requires fixed singleton element bindings"),
+				 internalerrquery(query->source),
+				 internalerrposition(scalar->position)));
+	}
 	if (scalar->kind == GQL_SCALAR_REFERENCE)
 	{
 		GqlExpr    *ref = scalar->reference;
@@ -860,9 +2323,9 @@ collect_compound_members(const GqlQuery *query, const GqlBindings *bindings, Gql
 		List	  **refs;
 		ListCell   *cell;
 
-		if (index < 0 || bindings->entities[index].patterns == 0)
+		if (index < 0 || bindings->entities[index].patterns == NULL)
 			ereport(ERROR,
-					(errcode(ERRCODE_UNDEFINED_COLUMN),
+					(annotation_errcode(query, binding_sqlstate(query, ERRCODE_UNDEFINED_COLUMN)),
 					 errmsg("a compound GQL group expression can reference only MATCH variables: \"%s\"",
 							ref->variable),
 					 internalerrquery(query->source),
@@ -895,7 +2358,8 @@ collect_compound_members(const GqlQuery *query, const GqlBindings *bindings, Gql
 						 internalerrposition(ref->position)));
 		}
 		ref->group_column = list_length(*refs);
-		*refs = lappend(*refs, ref);
+		if (refs != NULL)
+			*refs = lappend(*refs, ref);
 		return;
 	}
 	if (scalar->left != NULL)
@@ -910,17 +2374,25 @@ static void
 resolve_compound_members(GqlQuery *query, GqlBindings *bindings, GqlScalarExpr *scalar,
 						 Oid graphid)
 {
+	check_stack_depth();
+	while (scalar->continues_conditional)
+	{
+		resolve_compound_members(query, bindings, scalar->left, graphid);
+		if (scalar->kind == GQL_SCALAR_CASE)
+			resolve_compound_members(query, bindings, scalar->right, graphid);
+		scalar = gql_scalar_tail(scalar);
+	}
 	if (scalar->kind == GQL_SCALAR_REFERENCE)
 	{
 		GqlExpr    *ref = scalar->reference;
 
-		if (!group_member_kind(ref->kind))
+		if (!gql_is_group_member_kind(ref->kind))
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("a compound GQL group expression requires scalar member references"),
 					 internalerrquery(query->source),
 					 internalerrposition(ref->position)));
-		resolve_expression(query, bindings, ref, graphid, ref->binding, false);
+		resolve_expression(query, bindings, ref, graphid, ref->binding, GQL_USE_OPERAND);
 		ref->group_node = bindings->entities[ref->binding].node;
 		return;
 	}
@@ -965,13 +2437,3771 @@ needs_dedicated_group_witness(const GqlExpr *expr)
 		(expr->repeat != NULL && expr->repeat->parent != NULL);
 }
 
+static bool
+is_standalone_return(const GqlQuery *query)
+{
+	return query->npatterns == 0 && query->select_input == NULL && query->mutation == GQL_MUTATION_NONE;
+}
+
+static bool
+scalar_has_bound_reference(const GqlScalarExpr *scalar)
+{
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+		if ((scalar->kind == GQL_SCALAR_LITERAL && scalar->value.bound_reference) ||
+			(scalar->kind == GQL_SCALAR_REFERENCE &&
+			 ((scalar->reference->kind == GQL_EXPR_COMPOUND &&
+			   scalar_has_bound_reference(scalar->reference->compound)) ||
+			  (scalar->reference->kind == GQL_EXPR_AGGREGATE &&
+			   scalar->reference->operand != NULL &&
+			   scalar->reference->operand->kind == GQL_EXPR_COMPOUND &&
+			   scalar_has_bound_reference(scalar->reference->operand->compound)))) ||
+			scalar_has_bound_reference(scalar->left) ||
+			(scalar->otherwise != NULL && scalar_has_bound_reference(scalar->right)))
+			return true;
+	return false;
+}
+
 static void
-resolve_result_expr(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid graphid,
-					bool projection)
+resolve_unit_scalar(const GqlQuery *query, const GqlBindings *bindings, GqlExpr *expr)
+{
+	/* The unit table provides no names, including inside scalar operands. */
+	Assert(bindings->count == 0);
+	collect_compound_members(query, bindings, expr->compound, expr);
+	expr->type = scalar_operator_type(expr->compound);
+}
+
+static bool
+compound_uses_group(const GqlBindings *bindings, const GqlScalarExpr *scalar)
+{
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+	{
+		if (scalar->kind == GQL_SCALAR_REFERENCE)
+		{
+			int			index = find_entity(bindings, scalar->reference->variable);
+
+			if (index >= 0 && bindings->entities[index].scope != GQL_BIND_SINGLETON)
+				return true;
+		}
+		if (compound_uses_group(bindings, scalar->left) ||
+			(scalar->otherwise != NULL && compound_uses_group(bindings, scalar->right)))
+			return true;
+	}
+	return false;
+}
+
+static int
+find_aggregate_group(const GqlBindings *bindings, const GqlExpr *operand)
+{
+	int			binding;
+
+	if (operand->kind != GQL_EXPR_VARIABLE && !gql_is_group_member_kind(operand->kind))
+		return -1;
+	binding = find_entity(bindings, operand->variable);
+	return binding >= 0 && bindings->entities[binding].scope != GQL_BIND_SINGLETON ? binding : -1;
+}
+
+static bool
+scalar_has_exists(const GqlScalarExpr *scalar)
+{
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+		if ((scalar->kind == GQL_SCALAR_REFERENCE &&
+			 (scalar->reference->kind == GQL_EXPR_EXISTS ||
+			  (scalar->reference->kind == GQL_EXPR_AGGREGATE &&
+			   scalar->reference->operand != NULL &&
+			   scalar->reference->operand->kind == GQL_EXPR_COMPOUND &&
+			   scalar_has_exists(scalar->reference->operand->compound)))) ||
+			scalar_has_exists(scalar->left) ||
+			(scalar->otherwise != NULL && scalar_has_exists(scalar->right)))
+			return true;
+	return false;
+}
+
+static void
+use_fixed_binding_presence(const GqlQuery *query, const GqlBindings *bindings, GqlExpr *expr,
+						   GqlComparison comparison)
+{
+	const GqlExpr *input;
+
+	if ((comparison != GQL_COMPARE_IS_NULL && comparison != GQL_COMPARE_IS_NOT_NULL) ||
+		expr->kind != GQL_EXPR_VARIABLE || query->mutation != GQL_MUTATION_NONE ||
+		query->quantified || gql_has_path_selection(query))
+		return;
+
+	/* Presence is independent of property values; no element or path hydration is needed. */
+	input = select_input_column(query, expr->variable, NULL);
+	if (input == NULL)
+	{
+		int			binding = find_entity(bindings, expr->variable);
+		const GqlQuery *owner;
+
+		if (binding >= 0)
+		{
+			if (bindings->entities[binding].scope == GQL_BIND_SINGLETON)
+				expr->kind = GQL_EXPR_GRAPH_ID;
+			return;
+		}
+		if (find_path(query, expr->variable, NULL) != NULL ||
+			find_ambient_path(query, expr->variable, NULL, NULL) != NULL)
+		{
+			expr->kind = GQL_EXPR_PATH_LENGTH;
+			return;
+		}
+		owner = find_ambient_select_input(query, expr->variable);
+		if (owner != NULL)
+			input = select_input_column(owner, expr->variable, NULL);
+	}
+	if (input == NULL)
+		return;
+	if (input->type == gql_type_oid("node_value") || input->type == gql_type_oid("edge_value"))
+		expr->kind = GQL_EXPR_GRAPH_ID;
+	else if (input->type == gql_type_oid("path_value"))
+		expr->kind = GQL_EXPR_PATH_LENGTH;
+}
+
+static bool
+row_scalar_reference(const GqlExpr *ref, Oid graphid)
+{
+	return gql_is_group_member_kind(ref->kind) || ref->kind == GQL_EXPR_PATH_LENGTH ||
+		ref->kind == GQL_EXPR_ELEMENT_REFERENCE ||
+		(ref->kind == GQL_EXPR_SOURCE_COLUMN &&
+		 (ref->type == JSONBOID || ref->type == graphid || gql_property_sql_type(ref->type) != NULL ||
+		  ref->type == gql_type_oid("property_scalar")));
+}
+
+static bool
+request_reference_diagnostics(const GqlQuery *query)
+{
+	return !query->is_select && OidIsValid(query->working_graph.auth_role);
+}
+
+static void check_ordinary_aggregates(const GqlQuery *query, const GqlBindings *bindings,
+									  const GqlExpr *expr, bool inline_condition);
+
+static void
+check_ordinary_scalar_aggregates(const GqlQuery *query, const GqlBindings *bindings,
+								 const GqlScalarExpr *scalar, bool inline_condition)
+{
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+	{
+		if (scalar->kind == GQL_SCALAR_REFERENCE)
+			check_ordinary_aggregates(query, bindings, scalar->reference, inline_condition);
+		else
+		{
+			check_ordinary_scalar_aggregates(query, bindings, scalar->left, inline_condition);
+			if (scalar->otherwise != NULL)
+				check_ordinary_scalar_aggregates(query, bindings, scalar->right, inline_condition);
+		}
+	}
+}
+
+static void
+check_ordinary_aggregates(const GqlQuery *query, const GqlBindings *bindings,
+						  const GqlExpr *expr, bool inline_condition)
+{
+	bool		check_group = request_reference_diagnostics(query) && can_stage_fixed_predicates(query);
+	const GqlExpr *operand;
+
+	if (expr == NULL ||
+		(!check_group && !(inline_condition && OidIsValid(query->working_graph.auth_role))))
+		return;
+	if (expr->kind == GQL_EXPR_COMPOUND)
+		check_ordinary_scalar_aggregates(query, bindings, expr->compound, inline_condition);
+	if (expr->kind != GQL_EXPR_AGGREGATE)
+		return;
+	operand = expr->operand;
+	if (check_group &&
+		(operand == NULL || !(operand->kind == GQL_EXPR_COMPOUND ?
+							  compound_uses_group(bindings, operand->compound) :
+							  find_aggregate_group(bindings, operand) >= 0)))
+		ereport(ERROR,
+				(annotation_errcode(query, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 errmsg("a GQL aggregate in an ordinary value expression requires a group binding"),
+				 internalerrquery(query->source),
+				 internalerrposition(expr->position)));
+	if (inline_condition)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GQL aggregates in inline element conditions are not supported"),
+				 internalerrquery(query->source),
+				 internalerrposition(expr->position)));
+}
+
+static bool collect_fixed_element_results(const GqlQuery *query, const GqlBindings *bindings,
+										  const GqlScalarExpr *scalar, bool unit,
+										  const GqlBinding **domain, List **refs);
+
+static GqlExpr *
+unit_extremum_operand(GqlExpr *expr, bool unit)
+{
+	return unit && gql_is_vertical_aggregate(expr) &&
+		(expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX) ? expr->operand : NULL;
+}
+
+static bool
+fixed_property_has_scalar_domain(const GqlBindings *bindings, const GqlExpr *expr)
+{
+	int			binding;
+
+	if (expr == NULL || expr->kind != GQL_EXPR_PROPERTY)
+		return false;
+	binding = expr->pattern_property ? expr->binding : find_entity(bindings, expr->variable);
+	return binding >= 0 && binding < bindings->count &&
+		bindings->entities[binding].scope == GQL_BIND_SINGLETON &&
+		bindings->entities[binding].graph != NULL;
+}
+
+static bool
+known_fixed_scalar_domain(const GqlQuery *query, const GqlBindings *bindings,
+						  const GqlScalarExpr *operand, bool unit)
+{
+	Oid			family;
+
+	if (operand == NULL)
+		return false;
+	check_stack_depth();
+	family = scalar_builtin_family(operand);
+	if (OidIsValid(family))
+		return !OidIsValid(element_reference_type(family));
+	if (scalar_is_open_value(operand))
+		return true;
+	switch (operand->kind)
+	{
+		case GQL_SCALAR_REFERENCE:
+		{
+			GqlExpr    *ref = operand->reference;
+			const GqlExpr *input = unit_extremum_operand(ref, unit);
+
+			if (ref->kind == GQL_EXPR_COMPOUND)
+				return known_fixed_scalar_domain(query, bindings, ref->compound, false);
+			if (input != NULL && input->kind == GQL_EXPR_COMPOUND)
+				return known_fixed_scalar_domain(query, bindings, input->compound, false);
+			/* Neither property storage layout admits element references. */
+			return fixed_property_has_scalar_domain(bindings, ref) ||
+				fixed_property_has_scalar_domain(bindings, input) ||
+				ref->kind == GQL_EXPR_EXISTS || ref->kind == GQL_EXPR_ELEMENT_ID ||
+				ref->kind == GQL_EXPR_LABEL || ref->kind == GQL_EXPR_LABELED ||
+				ref->kind == GQL_EXPR_PATH_LENGTH ||
+				(ref->kind == GQL_EXPR_AGGREGATE &&
+				 (ref->aggregate == GQL_AGG_COUNT || ref->aggregate == GQL_AGG_SUM ||
+				  ref->aggregate == GQL_AGG_AVG));
+		}
+		case GQL_SCALAR_PROPERTY:
+		{
+			const GqlBinding *source = NULL;
+
+			if (OidIsValid(element_reference_type(scalar_natural_type(operand->left))))
+				return true;
+			if (collect_fixed_element_results(query, bindings, operand->left, unit, &source, NULL) &&
+				source != NULL)
+				return source->graph != NULL;
+			check_fixed_property_source(query, bindings, operand, unit);
+			return false;
+		}
+		case GQL_SCALAR_NULLIF:
+			return known_fixed_scalar_domain(query, bindings, operand->left, unit);
+		case GQL_SCALAR_SIMPLE_CASE:
+			return known_fixed_scalar_domain(query, bindings, operand->right, unit);
+		case GQL_SCALAR_CASE:
+		case GQL_SCALAR_COALESCE:
+		{
+			bool		searched = operand->kind == GQL_SCALAR_CASE;
+			bool		more = true;
+			bool		has_scalar = false;
+
+			while (operand != NULL)
+			{
+				const GqlScalarExpr *arm = more ? (searched ? operand->right : operand->left) : operand;
+
+				if (known_fixed_scalar_domain(query, bindings, arm, unit))
+					has_scalar = true;
+				else if (OidIsValid(scalar_natural_type(arm)))
+					return false;
+				if (!more)
+					break;
+				more = operand->continues_conditional;
+				operand = searched ? operand->otherwise : operand->right;
+			}
+			return has_scalar;
+		}
+		default:
+			return false;
+	}
+}
+
+static void
+check_fixed_property_source(const GqlQuery *query, const GqlBindings *bindings,
+							const GqlScalarExpr *scalar, bool unit)
+{
+	const GqlScalarExpr *source = scalar->left;
+	bool		known_scalar;
+
+	if (!request_reference_diagnostics(query) || !can_stage_fixed_predicates(query))
+		return;
+	known_scalar = known_fixed_scalar_domain(query, bindings, source, unit);
+	/* A property name does not supply a reference type to an untyped NULL. */
+	if (known_scalar || !OidIsValid(scalar_natural_type(source)))
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 known_scalar ? errmsg("GQL property source cannot be a scalar value") :
+				 errmsg("GQL property source requires a declared reference type"),
+				 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 internalerrquery(query->source),
+				 internalerrposition(scalar->position)));
+}
+
+static void
+check_fixed_element_scalar_comparison(const GqlQuery *query, const GqlBindings *bindings,
+									  const GqlScalarExpr *operand, bool unit, int position)
+{
+	if (request_reference_diagnostics(query) && known_fixed_scalar_domain(query, bindings, operand, unit))
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 errmsg("GQL comparison cannot compare an element reference with a scalar value"),
+				 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 internalerrquery(query->source),
+				 internalerrposition(position)));
+}
+
+static const GqlBinding *
+fixed_element_binding(const GqlBindings *bindings, const GqlExpr *ref)
+{
+	int			index;
+
+	if (ref == NULL || ref->kind != GQL_EXPR_VARIABLE)
+		return NULL;
+	index = find_entity(bindings, ref->variable);
+	if (index < 0 || bindings->entities[index].scope != GQL_BIND_SINGLETON)
+		return NULL;
+	return &bindings->entities[index];
+}
+
+static bool
+scalar_returns_reference_carrier(const GqlScalarExpr *scalar)
+{
+	check_stack_depth();
+	for (; scalar != NULL;)
+	{
+		switch (scalar->kind)
+		{
+			case GQL_SCALAR_LITERAL:
+				return scalar->value.bound_reference;
+			case GQL_SCALAR_REFERENCE:
+				if (scalar->reference->kind == GQL_EXPR_COMPOUND)
+				{
+					scalar = scalar->reference->compound;
+					break;
+				}
+				return OidIsValid(element_reference_type(scalar->reference->type));
+			case GQL_SCALAR_CASE:
+				if (scalar_returns_reference_carrier(scalar->right))
+					return true;
+				scalar = scalar->otherwise;
+				break;
+			case GQL_SCALAR_COALESCE:
+				if (scalar_returns_reference_carrier(scalar->left))
+					return true;
+				scalar = scalar->right;
+				break;
+			case GQL_SCALAR_NULLIF:
+				scalar = scalar->left;
+				break;
+			case GQL_SCALAR_SIMPLE_CASE:
+				scalar = scalar->right;
+				break;
+			default:
+				return false;
+		}
+	}
+	return false;
+}
+
+static void
+set_matched_reference(GqlExpr *ref, const GqlBinding *binding, Oid type)
+{
+	ref->kind = GQL_EXPR_ELEMENT_REFERENCE;
+	ref->type = type;
+	ref->element_graph = binding->graph;
+	ref->element_node = binding->node;
+}
+
+static void
+promote_matched_reference(const GqlQuery *query, const GqlBindings *bindings,
+						  GqlScalarExpr *scalar, bool unit)
+{
+	if (scalar == NULL)
+		return;
+	check_stack_depth();
+	while (scalar->continues_conditional)
+	{
+		promote_matched_reference(query, bindings,
+								  scalar->kind == GQL_SCALAR_CASE ? scalar->right : scalar->left, unit);
+		scalar = gql_scalar_tail(scalar);
+	}
+	switch (scalar->kind)
+	{
+		case GQL_SCALAR_REFERENCE:
+		{
+			GqlExpr    *ref = scalar->reference;
+			GqlExpr    *input = unit_extremum_operand(ref, unit);
+			const GqlBinding *binding = fixed_element_binding(bindings, ref);
+
+			if (ref->kind == GQL_EXPR_COMPOUND)
+			{
+				promote_matched_reference(query, bindings, ref->compound, false);
+				return;
+			}
+			if (input != NULL)
+			{
+				GqlScalarExpr variable = {.kind = GQL_SCALAR_REFERENCE, .reference = input};
+				GqlScalarExpr *argument = input->kind == GQL_EXPR_COMPOUND ? input->compound : &variable;
+				Oid			type;
+
+				promote_matched_reference(query, bindings, argument, false);
+				type = element_reference_type(scalar_natural_type(argument));
+				if (OidIsValid(type))
+					ref->type = type;
+				return;
+			}
+			if (binding == NULL)
+				return;
+			if (!OidIsValid(binding->graph->reference_graph))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("comparing or combining a supplied reference with MATCH requires native-typed-v3 storage"),
+						 internalerrquery(query->source),
+						 internalerrposition(ref->position)));
+			set_matched_reference(ref, binding, gql_type_oid(binding->node ? "node_reference" : "edge_reference"));
+			break;
+		}
+		case GQL_SCALAR_CASE:
+			promote_matched_reference(query, bindings, scalar->right, unit);
+			promote_matched_reference(query, bindings, scalar->otherwise, unit);
+			break;
+		case GQL_SCALAR_COALESCE:
+		case GQL_SCALAR_NULLIF:
+			promote_matched_reference(query, bindings, scalar->left, unit);
+			/* The comparand of NULLIF must use the same representation. */
+			promote_matched_reference(query, bindings, scalar->right, unit);
+			break;
+		case GQL_SCALAR_SIMPLE_CASE:
+			promote_matched_reference(query, bindings, scalar->right, unit);
+			break;
+		default:
+			break;
+	}
+}
+
+static bool
+case_when_references(const GqlQuery *query, const GqlBindings *bindings,
+					 GqlScalarExpr *test, bool unit, bool promote)
+{
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+	{
+		bool	left = case_when_references(query, bindings, test->left, unit, promote);
+		bool	right = case_when_references(query, bindings, test->right, unit, promote);
+
+		return left || right;
+	}
+	if (test->kind != GQL_SCALAR_COMPARE)
+		return false;
+	if (promote)
+		promote_matched_reference(query, bindings, test->right, unit);
+	return scalar_returns_reference_carrier(test->right);
+}
+
+static void
+prepare_scalar_references(const GqlQuery *query, const GqlBindings *bindings,
+						  GqlScalarExpr *scalar, bool unit)
+{
+	GqlScalarExpr *branch;
+
+	if (scalar == NULL)
+		return;
+	check_stack_depth();
+	for (branch = scalar; branch->continues_conditional; branch = gql_scalar_tail(branch))
+	{
+		prepare_scalar_references(query, bindings, branch->left, unit);
+		if (branch->kind == GQL_SCALAR_CASE)
+			prepare_scalar_references(query, bindings, branch->right, unit);
+	}
+	prepare_scalar_references(query, bindings, branch->left, unit);
+	prepare_scalar_references(query, bindings, branch->right, unit);
+	prepare_scalar_references(query, bindings, branch->otherwise, unit);
+	switch (scalar->kind)
+	{
+		case GQL_SCALAR_REFERENCE:
+		{
+			GqlExpr    *ref = scalar->reference;
+			GqlExpr    *input = unit_extremum_operand(ref, unit);
+
+			if (ref->kind == GQL_EXPR_COMPOUND)
+				prepare_scalar_references(query, bindings, ref->compound, false);
+			else if (ref->kind == GQL_EXPR_AGGREGATE && ref->operand != NULL &&
+					 ref->operand->kind == GQL_EXPR_COMPOUND)
+			{
+				Oid			type;
+
+				prepare_scalar_references(query, bindings, ref->operand->compound, false);
+				if (input != NULL)
+				{
+					type = element_reference_type(scalar_natural_type(ref->operand->compound));
+					if (OidIsValid(type))
+						ref->type = type;
+				}
+			}
+			break;
+		}
+		case GQL_SCALAR_COMPARE:
+		case GQL_SCALAR_NULLIF:
+			if (scalar_returns_reference_carrier(scalar->left) ||
+				scalar_returns_reference_carrier(scalar->right))
+			{
+				promote_matched_reference(query, bindings, scalar->left, unit);
+				promote_matched_reference(query, bindings, scalar->right, unit);
+			}
+			break;
+		case GQL_SCALAR_CASE:
+		case GQL_SCALAR_COALESCE:
+			if (scalar_returns_reference_carrier(scalar))
+				promote_matched_reference(query, bindings, scalar, unit);
+			break;
+		case GQL_SCALAR_SIMPLE_CASE:
+		{
+			bool		promote = scalar_returns_reference_carrier(scalar->left);
+
+			for (GqlScalarExpr *arm = scalar->right; !promote; arm = arm->otherwise)
+			{
+				promote = case_when_references(query, bindings, arm->left, unit, false);
+				if (!arm->continues_conditional)
+					break;
+			}
+			if (promote)
+			{
+				promote_matched_reference(query, bindings, scalar->left, unit);
+				for (GqlScalarExpr *arm = scalar->right; ; arm = arm->otherwise)
+				{
+					case_when_references(query, bindings, arm->left, unit, true);
+					if (!arm->continues_conditional)
+						break;
+				}
+			}
+			break;
+		}
+		default:
+			break;
+	}
+}
+
+static void
+prepare_mixed_references(const GqlQuery *query, const GqlBindings *bindings,
+						 GqlScalarExpr *scalar, bool unit)
+{
+	if (request_reference_diagnostics(query) && can_stage_fixed_predicates(query) &&
+		(unit || scalar_has_bound_reference(scalar)))
+		prepare_scalar_references(query, bindings, scalar, unit);
+}
+
+static bool
+same_fixed_element_domain(const GqlQuery *query, const GqlBinding *left,
+						  const GqlBinding *right, int position)
+{
+	if (left->node != right->node)
+	{
+		if (request_reference_diagnostics(query))
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errmsg("GQL comparison cannot compare a node reference with an edge reference"),
+					 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 internalerrquery(query->source),
+					 internalerrposition(position)));
+		return false;
+	}
+	return same_graph(left->graph, right->graph);
+}
+
+static bool
+lower_fixed_element_comparison(const GqlQuery *query, const GqlBindings *bindings,
+							   const GqlTest *test)
+{
+	GqlExpr    *left = test->left;
+	GqlExpr    *right = test->right_expr;
+	const GqlBinding *a;
+	const GqlBinding *b;
+
+	if (test->comparison < GQL_COMPARE_EQ || test->comparison > GQL_COMPARE_GE)
+		return false;
+	a = fixed_element_binding(bindings, left);
+	b = fixed_element_binding(bindings, right);
+	if (a == NULL || b == NULL)
+	{
+		if (request_reference_diagnostics(query) && (a != NULL || b != NULL))
+		{
+			GqlExpr    *other = a != NULL ? right : left;
+			const GqlScalarExpr operand = {
+				.kind = other != NULL ? GQL_SCALAR_REFERENCE : GQL_SCALAR_LITERAL,
+				.reference = other, .value = test->right
+			};
+
+			check_fixed_element_scalar_comparison(query, bindings,
+				other != NULL && other->kind == GQL_EXPR_COMPOUND ? other->compound : &operand,
+				false, other != NULL ? other->position : left->position);
+		}
+		return false;
+	}
+	if (!same_fixed_element_domain(query, a, b, right->position))
+		return false;
+	/* Within one graph and element kind, IDs compare referents without hydrating them. */
+	left->kind = right->kind = GQL_EXPR_GRAPH_ID;
+	return true;
+}
+
+static GqlExpr *
+scalar_element_reference(const GqlBindings *bindings, const GqlScalarExpr *scalar, bool unit)
+{
+	GqlExpr    *ref;
+	GqlExpr    *operand;
+
+	if (scalar->kind != GQL_SCALAR_REFERENCE)
+		return NULL;
+	ref = scalar->reference;
+	operand = unit_extremum_operand(ref, unit);
+	if (operand != NULL && operand->kind == GQL_EXPR_COMPOUND)
+		return NULL;
+	if (operand != NULL && operand->kind == GQL_EXPR_VARIABLE)
+	{
+		int			index = find_entity(bindings, operand->variable);
+
+		if (index >= 0 && bindings->entities[index].scope == GQL_BIND_SINGLETON)
+			return operand;
+	}
+	return ref;
+}
+
+static bool
+scalar_nullif_is_null_typed(const GqlScalarExpr *expr)
+{
+	return expr->kind == GQL_SCALAR_NULLIF &&
+		!OidIsValid(scalar_natural_type(expr->left));
+}
+
+static bool
+collect_fixed_element_comparison(const GqlQuery *query, const GqlBindings *bindings,
+								 const GqlScalarExpr *left, const GqlScalarExpr *right, bool unit,
+								 const GqlBinding **left_domain, const GqlBinding **right_domain, List **refs)
+{
+	bool		left_ok = collect_fixed_element_results(query, bindings, left, unit, left_domain, refs);
+	bool		right_ok;
+
+	if (!left_ok && !request_reference_diagnostics(query))
+		return false;
+	right_ok = collect_fixed_element_results(query, bindings, right, unit, right_domain, refs);
+	if (left_ok && *left_domain != NULL && !right_ok)
+		check_fixed_element_scalar_comparison(query, bindings, right, unit, right->position);
+	if (right_ok && *right_domain != NULL && !left_ok)
+		check_fixed_element_scalar_comparison(query, bindings, left, unit, left->position);
+	return left_ok && right_ok &&
+		(*left_domain == NULL || *right_domain == NULL ||
+		 same_fixed_element_domain(query, *left_domain, *right_domain, right->position));
+}
+
+static bool
+collect_fixed_request_conditional(const GqlQuery *query, const GqlBindings *bindings,
+								  const GqlScalarExpr *scalar, bool unit,
+								  const GqlBinding **domain, List **refs)
+{
+	bool		searched = scalar->kind == GQL_SCALAR_CASE;
+	bool		branch = true;
+	bool		image_compatible = true;
+	bool		saw_scalar = false;
+	const GqlBinding *result = NULL;
+
+	while (scalar != NULL)
+	{
+		const GqlScalarExpr *arm = branch ? (searched ? scalar->right : scalar->left) : scalar;
+		const GqlBinding *arm_domain = NULL;
+
+		if (!collect_fixed_element_results(query, bindings, arm, unit, &arm_domain, refs))
+		{
+			arm_domain = NULL;
+			image_compatible = false;
+			saw_scalar |= known_fixed_scalar_domain(query, bindings, arm, unit);
+		}
+		else if (result != NULL && arm_domain != NULL && !same_graph(result->graph, arm_domain->graph))
+			image_compatible = false;
+		if ((saw_scalar && (result != NULL || arm_domain != NULL)) ||
+			(result != NULL && arm_domain != NULL && result->node != arm_domain->node))
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errmsg("GQL %s result expressions have incompatible element types",
+							searched ? "CASE" : "COALESCE"),
+					 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 internalerrquery(query->source),
+					 internalerrposition(arm->position)));
+		if (result == NULL)
+			result = arm_domain;
+		if (!branch)
+			break;
+		branch = scalar->continues_conditional;
+		scalar = searched ? scalar->otherwise : scalar->right;
+	}
+	if (!image_compatible)
+		return false;
+	if (result != NULL)
+	{
+		if (*domain != NULL &&
+			(result->node != (*domain)->node || !same_graph(result->graph, (*domain)->graph)))
+			return false;
+		*domain = result;
+	}
+	return true;
+}
+
+static bool
+collect_fixed_element_results(const GqlQuery *query, const GqlBindings *bindings,
+							  const GqlScalarExpr *scalar, bool unit,
+							  const GqlBinding **domain, List **refs)
+{
+	if (scalar == NULL)
+		return true;			/* Omitted CASE ELSE. */
+	check_stack_depth();
+	switch (scalar->kind)
+	{
+		case GQL_SCALAR_LITERAL:
+			return !OidIsValid(scalar_natural_type(scalar));
+		case GQL_SCALAR_SIMPLE_CASE:
+			return collect_fixed_element_results(query, bindings, scalar->right, unit, domain, refs);
+		case GQL_SCALAR_CASE:
+		case GQL_SCALAR_COALESCE:
+			if (request_reference_diagnostics(query))
+				return collect_fixed_request_conditional(query, bindings, scalar, unit, domain, refs);
+			if (scalar->kind == GQL_SCALAR_CASE)
+				return collect_fixed_element_results(query, bindings, scalar->right, unit, domain, refs) &&
+					collect_fixed_element_results(query, bindings, scalar->otherwise, unit, domain, refs);
+			return collect_fixed_element_results(query, bindings, scalar->left, unit, domain, refs) &&
+				collect_fixed_element_results(query, bindings, scalar->right, unit, domain, refs);
+		case GQL_SCALAR_NULLIF:
+		{
+			const GqlBinding *left = NULL;
+			const GqlBinding *right = NULL;
+			const GqlBinding *result;
+
+			if (scalar_nullif_is_null_typed(scalar))
+				return true;
+			if (!collect_fixed_element_comparison(query, bindings, scalar->left, scalar->right,
+												  unit, &left, &right, refs))
+			{
+				/* Supplied references may have no matched domain to compare. */
+				if (request_reference_diagnostics(query))
+				{
+					if (scalar_returns_reference_carrier(scalar->left))
+						check_fixed_element_scalar_comparison(query, bindings, scalar->right,
+															 unit, scalar->right->position);
+					if (scalar_returns_reference_carrier(scalar->right))
+						check_fixed_element_scalar_comparison(query, bindings, scalar->left,
+															 unit, scalar->left->position);
+				}
+				return false;
+			}
+			result = left != NULL ? left : right;
+			if (result != NULL)
+			{
+				if (*domain != NULL && (result->node != (*domain)->node ||
+										!same_graph(result->graph, (*domain)->graph)))
+					return false;
+				*domain = result;
+			}
+			return true;
+		}
+		case GQL_SCALAR_REFERENCE:
+		{
+			GqlExpr    *operand = unit_extremum_operand(scalar->reference, unit);
+			GqlExpr    *compound = scalar->reference->kind == GQL_EXPR_COMPOUND ?
+				scalar->reference :
+				(operand != NULL && operand->kind == GQL_EXPR_COMPOUND ? operand : NULL);
+			GqlExpr    *ref;
+			const GqlBinding *binding;
+
+			if (compound != NULL)
+			{
+				const GqlBinding *inner_domain = NULL;
+
+				if (!collect_fixed_element_results(query, bindings, compound->compound, false, &inner_domain,
+												   compound == scalar->reference ? refs : NULL))
+					return false;
+				if (inner_domain == NULL)
+					return !OidIsValid(scalar_natural_type(compound->compound));
+				if (*domain != NULL && ((*domain)->node != inner_domain->node ||
+										!same_graph((*domain)->graph, inner_domain->graph)))
+					return false;
+				*domain = inner_domain;
+				if (refs != NULL && compound != scalar->reference)
+					*refs = lappend(*refs, scalar->reference);
+				return true;
+			}
+			ref = scalar_element_reference(bindings, scalar, unit);
+			binding = fixed_element_binding(bindings, ref);
+			if (binding != NULL && (*domain == NULL || (binding->node == (*domain)->node &&
+														same_graph(binding->graph, (*domain)->graph))))
+			{
+				*domain = binding;
+				if (refs != NULL)
+					*refs = lappend(*refs, ref);
+				return true;
+			}
+			/* An unbound arm must not turn its bound siblings into unsupported images. */
+			if (binding == NULL && ref->kind == GQL_EXPR_VARIABLE &&
+				request_reference_diagnostics(query) &&
+				find_entity(bindings, ref->variable) < 0 &&
+				find_path(query, ref->variable, NULL) == NULL &&
+				find_ambient_path(query, ref->variable, NULL, NULL) == NULL &&
+				select_input_column(query, ref->variable, NULL) == NULL &&
+				find_ambient_select_input(query, ref->variable) == NULL)
+				report_undefined_variable(query, ref);
+			return false;
+		}
+		default:
+			return false;
+	}
+}
+
+static void
+report_fixed_element_scalar_operand(const GqlQuery *query, Oid type, int position)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+			 errmsg("GQL %s operand cannot be an element reference",
+					format_type_be(type)),
+			 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+			 internalerrquery(query->source),
+			 internalerrposition(position)));
+}
+
+static void
+check_fixed_element_scalar_operand(const GqlQuery *query, const GqlBindings *bindings,
+								   const GqlScalarExpr *operand, Oid type, bool unit)
+{
+	const GqlBinding *domain = NULL;
+
+	if (operand != NULL && OidIsValid(type) && request_reference_diagnostics(query) &&
+		collect_fixed_element_results(query, bindings, operand, unit, &domain, NULL) &&
+		domain != NULL)
+		report_fixed_element_scalar_operand(query, type, operand->position);
+}
+
+static void
+lower_fixed_reference_list(List *refs)
+{
+	ListCell   *cell;
+
+	foreach(cell, refs)
+	{
+		GqlExpr    *ref = lfirst(cell);
+
+		if (ref->kind == GQL_EXPR_AGGREGATE)
+			ref->element_id_result = true;
+		else
+			ref->kind = GQL_EXPR_GRAPH_ID;
+	}
+}
+
+static bool
+lower_fixed_conditional_element_ids(const GqlQuery *query, const GqlBindings *bindings,
+								   const GqlScalarExpr *left, const GqlScalarExpr *right, bool unit)
+{
+	const GqlBinding *left_domain = NULL;
+	const GqlBinding *right_domain = NULL;
+	List	   *refs = NIL;
+	bool		lowered;
+
+	/* Consumers that need only presence or identity can use one domain's IDs. */
+	lowered = collect_fixed_element_comparison(query, bindings, left, right, unit,
+											   &left_domain, &right_domain, &refs);
+	if (lowered)
+		lower_fixed_reference_list(refs);
+	list_free(refs);
+	return lowered && left_domain != NULL;
+}
+
+static bool
+resolve_scalar_property(const GqlQuery *query, const GqlBindings *bindings,
+						GqlScalarExpr *scalar, GqlExpressionUse use, bool unit)
+{
+	const GqlBinding *domain = NULL;
+	List	   *refs = NIL;
+
+	if (scalar->kind != GQL_SCALAR_PROPERTY)
+		return false;
+	/* Annotate supplied and promoted reference expressions after their operands. */
+	if (request_reference_diagnostics(query) && scalar_returns_reference_carrier(scalar->left))
+		return true;
+	if (OidIsValid(element_reference_type(scalar_natural_type(scalar->left))))
+	{
+		scalar->open_value = true;
+		scalar->type = gql_type_oid("property_scalar");
+		return false;
+	}
+	if (!can_stage_fixed_predicates(query) || query->is_select ||
+		!collect_fixed_element_results(query, bindings, scalar->left, unit, &domain, &refs) ||
+		domain == NULL)
+	{
+		check_fixed_property_source(query, bindings, scalar, unit);
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GQL property access on a value expression requires fixed singleton elements of one kind in the same graph"),
+				 internalerrquery(query->source),
+				 internalerrposition(scalar->position)));
+	}
+	Assert(domain->graph != NULL && domain->graph->schema != NULL);
+	scalar->property_graph = domain->graph;
+	scalar->property_node = domain->node;
+	scalar->open_value = domain->graph->typed_properties;
+	if (scalar->open_value && use != GQL_USE_OPEN_SCALAR)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a dynamically typed GQL property is not supported in this expression"),
+				 internalerrquery(query->source),
+				 internalerrposition(scalar->position)));
+	scalar->type = scalar->open_value ? gql_type_oid("property_scalar") : JSONBOID;
+	lower_fixed_reference_list(refs);
+	list_free(refs);
+	return false;
+}
+
+static void
+resolve_reference_property(const GqlQuery *query, GqlScalarExpr *scalar)
+{
+	if (!OidIsValid(element_reference_type(scalar_natural_type(scalar->left))))
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 errmsg("GQL property source requires a declared reference type"),
+				 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 internalerrquery(query->source),
+				 internalerrposition(scalar->position)));
+	scalar->open_value = true;
+	scalar->type = gql_type_oid("property_scalar");
+}
+
+static bool
+collect_fixed_element_case_test(const GqlQuery *query, const GqlBindings *bindings,
+								const GqlScalarExpr *selector, const GqlScalarExpr *test, bool unit,
+								const GqlBinding *domain, List **refs)
+{
+	const GqlBinding *comparand = NULL;
+	bool		comparable;
+
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+		return collect_fixed_element_case_test(query, bindings, selector, test->left, unit, domain, refs) &&
+			collect_fixed_element_case_test(query, bindings, selector, test->right, unit, domain, refs);
+	if (test->kind == GQL_SCALAR_IS_TEST &&
+		(test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL))
+		return true;
+	if (test->kind == GQL_SCALAR_IS_TEST && gql_is_truth_test(test->comparison) &&
+		domain != NULL && request_reference_diagnostics(query))
+		report_fixed_element_scalar_operand(query, BOOLOID, selector->position);
+	if (test->kind == GQL_SCALAR_NORMALIZED && domain != NULL && request_reference_diagnostics(query))
+		report_fixed_element_scalar_operand(query, TEXTOID, selector->position);
+	if (test->kind == GQL_SCALAR_NOT)
+		return collect_fixed_element_case_test(query, bindings, selector, test->left, unit, domain, refs);
+	if (test->kind != GQL_SCALAR_COMPARE ||
+		test->comparison < GQL_COMPARE_EQ || test->comparison > GQL_COMPARE_GE)
+		return domain == NULL;
+	comparable = collect_fixed_element_results(query, bindings, test->right, unit, &comparand, refs);
+	if (domain == NULL)
+	{
+		if (comparable && comparand != NULL)
+			check_fixed_element_scalar_comparison(query, bindings, selector, unit, test->right->position);
+		return true;
+	}
+	if (!comparable)
+	{
+		check_fixed_element_scalar_comparison(query, bindings, test->right, unit, test->right->position);
+		return false;
+	}
+	return comparand == NULL || same_fixed_element_domain(query, domain, comparand, test->right->position);
+}
+
+static void
+lower_fixed_null_case_test(const GqlQuery *query, const GqlBindings *bindings,
+						   const GqlScalarExpr *test, bool unit)
+{
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+	{
+		lower_fixed_null_case_test(query, bindings, test->left, unit);
+		lower_fixed_null_case_test(query, bindings, test->right, unit);
+	}
+	else if (test->kind == GQL_SCALAR_COMPARE)
+		lower_fixed_conditional_element_ids(query, bindings, test->right, NULL, unit);
+}
+
+static void
+lower_fixed_element_case(const GqlQuery *query, const GqlBindings *bindings,
+						 GqlScalarExpr *scalar, bool unit)
+{
+	const GqlBinding *domain = NULL;
+	List	   *refs = NIL;
+
+	if (!OidIsValid(scalar_natural_type(scalar->left)))
+	{
+		/* Each WHEN compares independently with the null-typed selector. */
+		for (GqlScalarExpr *branch = scalar->right; ; branch = branch->otherwise)
+		{
+			lower_fixed_null_case_test(query, bindings, branch->left, unit);
+			if (!branch->continues_conditional)
+				break;
+		}
+		return;
+	}
+	if (!collect_fixed_element_results(query, bindings, scalar->left, unit, &domain, &refs))
+		domain = NULL;
+	if (domain != NULL ||
+		(request_reference_diagnostics(query) && known_fixed_scalar_domain(query, bindings, scalar->left, unit)))
+	{
+		for (GqlScalarExpr *branch = scalar->right; ; branch = branch->otherwise)
+		{
+			if (!collect_fixed_element_case_test(query, bindings, scalar->left, branch->left, unit,
+												 domain, domain != NULL ? &refs : NULL))
+			{
+				const GqlExpr *operand = linitial(refs);
+
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("GQL simple CASE on an element requires comparable singleton bindings in the same graph or a null operand"),
+						 internalerrquery(query->source),
+						 internalerrposition(operand->position)));
+			}
+			if (!branch->continues_conditional)
+				break;
+		}
+		if (domain != NULL)
+			lower_fixed_reference_list(refs);
+	}
+	list_free(refs);
+}
+
+static void
+check_fixed_scalar_operands(const GqlQuery *query, const GqlBindings *bindings,
+							const GqlScalarExpr *scalar, bool unit)
+{
+	Oid			left_type;
+	Oid			right_type = InvalidOid;
+
+	switch (scalar->kind)
+	{
+		case GQL_SCALAR_AND:
+		case GQL_SCALAR_OR:
+			right_type = BOOLOID;
+			/* fall through */
+		case GQL_SCALAR_NOT:
+		case GQL_SCALAR_CASE:
+			left_type = BOOLOID;
+			break;
+		case GQL_SCALAR_IS_TEST:
+			if (!gql_is_truth_test(scalar->comparison))
+				return;
+			left_type = BOOLOID;
+			break;
+		case GQL_SCALAR_ADD:
+		case GQL_SCALAR_SUBTRACT:
+		case GQL_SCALAR_MULTIPLY:
+		case GQL_SCALAR_DIVIDE:
+			left_type = right_type = NUMERICOID;
+			break;
+		case GQL_SCALAR_LEFT:
+		case GQL_SCALAR_RIGHT:
+			left_type = TEXTOID;
+			right_type = NUMERICOID;
+			break;
+		case GQL_SCALAR_CONCAT:
+			right_type = TEXTOID;
+			/* fall through */
+		case GQL_SCALAR_NORMALIZE:
+		case GQL_SCALAR_NORMALIZED:
+		case GQL_SCALAR_CHAR_LENGTH:
+		case GQL_SCALAR_TRIM:
+		case GQL_SCALAR_UPPER:
+		case GQL_SCALAR_LOWER:
+			left_type = TEXTOID;
+			break;
+		default:
+			return;
+	}
+	check_fixed_element_scalar_operand(query, bindings, scalar->left, left_type, unit);
+	check_fixed_element_scalar_operand(query, bindings, scalar->right, right_type, unit);
+}
+
+static void
+lower_fixed_scalar_element_tests(const GqlQuery *query, const GqlBindings *bindings,
+								 GqlScalarExpr *scalar, bool unit)
+{
+	GqlExpr    *operand;
+
+	if (!can_stage_fixed_predicates(query))
+		return;
+	if (request_reference_diagnostics(query))
+		check_fixed_scalar_operands(query, bindings, scalar, unit);
+	if (scalar->kind == GQL_SCALAR_NULLIF)
+	{
+		if (scalar_nullif_is_null_typed(scalar))
+			/* The comparand can use an independent reference domain. */
+			lower_fixed_conditional_element_ids(query, bindings, scalar->right, NULL, unit);
+		else if (request_reference_diagnostics(query))
+		{
+			const GqlBinding *domain = NULL;
+
+			/* A projected NULLIF still needs the element images, not just IDs. */
+			(void) collect_fixed_element_results(query, bindings, scalar, unit, &domain, NULL);
+		}
+		return;
+	}
+	if (scalar->kind != GQL_SCALAR_COMPARE && scalar->kind != GQL_SCALAR_SIMPLE_CASE &&
+		scalar->kind != GQL_SCALAR_IS_TEST)
+		return;
+	if (scalar->kind == GQL_SCALAR_COMPARE)
+	{
+		lower_fixed_conditional_element_ids(query, bindings, scalar->left, scalar->right, unit);
+		return;
+	}
+	if (scalar->kind == GQL_SCALAR_IS_TEST)
+	{
+		operand = scalar_element_reference(bindings, scalar->left, unit);
+		if (operand != NULL)
+			use_fixed_binding_presence(query, bindings, operand, scalar->comparison);
+		else if (scalar->comparison == GQL_COMPARE_IS_NULL || scalar->comparison == GQL_COMPARE_IS_NOT_NULL)
+			lower_fixed_conditional_element_ids(query, bindings, scalar->left, NULL, unit);
+	}
+	else
+		lower_fixed_element_case(query, bindings, scalar, unit);
+}
+
+static GqlExpressionUse
+scalar_child_use(const GqlScalarExpr *parent, bool left)
+{
+	switch (parent->kind)
+	{
+		case GQL_SCALAR_ADD:
+		case GQL_SCALAR_SUBTRACT:
+		case GQL_SCALAR_MULTIPLY:
+		case GQL_SCALAR_DIVIDE:
+		case GQL_SCALAR_COMPARE:
+		case GQL_SCALAR_CONCAT:
+		case GQL_SCALAR_LEFT:
+		case GQL_SCALAR_RIGHT:
+		case GQL_SCALAR_AND:
+		case GQL_SCALAR_OR:
+		case GQL_SCALAR_CASE:
+		case GQL_SCALAR_SIMPLE_CASE:
+		case GQL_SCALAR_COALESCE:
+		case GQL_SCALAR_NULLIF:
+			return GQL_USE_OPEN_SCALAR;
+		case GQL_SCALAR_NORMALIZE:
+		case GQL_SCALAR_NORMALIZED:
+		case GQL_SCALAR_CHAR_LENGTH:
+		case GQL_SCALAR_TRIM:
+		case GQL_SCALAR_UPPER:
+		case GQL_SCALAR_LOWER:
+		case GQL_SCALAR_IS_TEST:
+		case GQL_SCALAR_NOT:
+			if (left)
+				return GQL_USE_OPEN_SCALAR;
+			break;
+		default:
+			break;
+	}
+	return GQL_USE_OPERAND;
+}
+
+static uint8
+scalar_choice_carriers(const GqlScalarExpr *expr)
+{
+	if (expr == NULL || scalar_is_open_value(expr))
+		return 0;
+	if (expr->kind == GQL_SCALAR_CASE || expr->kind == GQL_SCALAR_COALESCE ||
+		expr->kind == GQL_SCALAR_SIMPLE_CASE)
+		return expr->choice_carriers;
+	if (scalar_is_framed_string(expr))
+		return GQL_CHOICE_FRAMED_STRING;
+	if (scalar_natural_type(expr) == FLOAT8OID)
+		return GQL_CHOICE_FLOAT;
+	return matched_json_choice(expr) ? GQL_CHOICE_JSON : 0;
+}
+
+static void
+resolve_open_scalar_result(const GqlQuery *query, GqlScalarExpr *scalar,
+						   GqlExpressionUse use, int position)
+{
+	bool		open;
+
+	switch (scalar->kind)
+	{
+		case GQL_SCALAR_ADD:
+		case GQL_SCALAR_SUBTRACT:
+		case GQL_SCALAR_MULTIPLY:
+		case GQL_SCALAR_DIVIDE:
+			open = scalar_is_open_value(scalar->left) || scalar_is_open_value(scalar->right);
+			if (open && scalar->right != NULL && scalar_operator_type(scalar) == FLOAT8OID)
+				return;
+			break;
+		case GQL_SCALAR_CASE:
+			open = scalar_is_open_value(scalar->right) || scalar_is_open_value(scalar->otherwise);
+			if (!open && scalar->request_semantics)
+				scalar->choice_carriers = scalar_choice_carriers(scalar->right) |
+					scalar_choice_carriers(scalar->otherwise);
+			break;
+		case GQL_SCALAR_COALESCE:
+			open = scalar_is_open_value(scalar->left) || scalar_is_open_value(scalar->right);
+			if (!open && scalar->request_semantics)
+				scalar->choice_carriers = scalar_choice_carriers(scalar->left) |
+					scalar_choice_carriers(scalar->right);
+			break;
+		case GQL_SCALAR_SIMPLE_CASE:
+			open = scalar_is_open_value(scalar->right);
+			scalar->choice_carriers = scalar_choice_carriers(scalar->right);
+			break;
+		case GQL_SCALAR_NULLIF:
+			open = scalar_is_open_value(scalar->left);
+			break;
+		default:
+			return;
+	}
+	/* JSONB cannot preserve a framed string or distinguish FLOAT from exact numbers. */
+	if (!open)
+	{
+		if (!(scalar->choice_carriers & GQL_CHOICE_JSON) ||
+			!(scalar->choice_carriers & (GQL_CHOICE_FRAMED_STRING | GQL_CHOICE_FLOAT)))
+			return;
+		/* Keep the existing JSONB carrier for consumers such as explicit casts. */
+		if (use != GQL_USE_OPEN_SCALAR && scalar_json_float_choice(scalar))
+			return;
+	}
+	if (use != GQL_USE_OPEN_SCALAR)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a dynamically typed GQL result is not supported in this expression"),
+				 internalerrquery(query->source),
+				 internalerrposition(position)));
+	scalar->open_value = true;
+}
+
+static void resolve_result_expr(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+								GqlExpr *expr, Oid graphid, GqlExpressionUse use);
+static void resolve_aggregate_scope(GqlQuery *query, const GqlBindings *bindings, GqlExpr *expr);
+static void wide_result_error(const GqlQuery *query, const GqlExpr *expr);
+
+typedef struct GqlScalarProbe
+{
+	GqlNameSpan source;
+	const GqlExpr *ref;
+} GqlScalarProbe;
+
+static uint32
+probe_span_hash(const void *key, Size size)
+{
+	const GqlNameSpan *source = key;
+
+	return hash_bytes((const unsigned char *) source->start, source->bytes);
+}
+
+static int
+probe_span_compare(const void *a, const void *b, Size size)
+{
+	const GqlNameSpan *left = a;
+	const GqlNameSpan *right = b;
+
+	return left->bytes != right->bytes || memcmp(left->start, right->start, left->bytes) != 0;
+}
+
+static bool
+can_compile_scalar_probe(const GqlQuery *match)
+{
+	return !match->is_select && match->select_input == NULL &&
+		match->grouping != GQL_GROUP_EXPLICIT && can_stage_fixed_predicates(match);
+}
+
+static void
+resolve_scalar_probe(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+					 GqlExpr *ref, Oid graphid, HTAB **probes)
+{
+	const GqlQuery *match = ref->exists_match;
+	GqlNameSpan source = {match->procedure_start, match->procedure_bytes};
+	GqlScalarProbe *entry;
+	bool		found;
+
+	if (*probes == NULL)
+	{
+		HASHCTL		ctl = {.keysize = sizeof(GqlNameSpan), .entrysize = sizeof(GqlScalarProbe),
+			.hash = probe_span_hash, .match = probe_span_compare, .hcxt = CurrentMemoryContext};
+
+		*probes = hash_create("GQL scalar EXISTS plans", 16, &ctl,
+							  HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
+	}
+	/* All occurrences here have the same lexical scope and fixed binding row. */
+	entry = hash_search(*probes, &source, HASH_ENTER, &found);
+	if (!found)
+	{
+		resolve_exists_match_internal(query, bindings, plan, ref, graphid, true);
+		entry->ref = ref;
+	}
+	else
+	{
+		ref->type = BOOLOID;
+		ref->exists_sql = entry->ref->exists_sql;
+		ref->exists_program_batch = entry->ref->exists_program_batch;
+		ref->exists_program_columns = entry->ref->exists_program_columns;
+	}
+}
+
+static void
+resolve_row_scalar_inputs(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr,
+						  GqlScalarExpr *scalar, Oid graphid, GqlQueryPlan *predicate_plan,
+						  GqlExpressionUse use, HTAB **probes)
+{
+	bool		unit_set = expr->unit_scalar || expr->deferred_sort_key;
+	bool		unit = unit_set && request_reference_diagnostics(query);
+	bool		reference_property;
+
+	if (scalar == NULL)
+		return;
+	check_stack_depth();
+	if (scalar->continues_conditional)
+	{
+		List	   *arms = NIL;
+		GqlScalarExpr *arm;
+
+		/* Resolve flat arms in order, then propagate open typing back to the root. */
+		for (arm = scalar; arm->continues_conditional; arm = gql_scalar_tail(arm))
+		{
+			lower_fixed_scalar_element_tests(query, bindings, arm, unit);
+			resolve_row_scalar_inputs(query, bindings, expr, arm->left, graphid, predicate_plan,
+									  GQL_USE_OPEN_SCALAR, probes);
+			if (arm->kind == GQL_SCALAR_CASE)
+				resolve_row_scalar_inputs(query, bindings, expr, arm->right, graphid, predicate_plan,
+										  GQL_USE_OPEN_SCALAR, probes);
+			arms = lappend(arms, arm);
+		}
+		resolve_row_scalar_inputs(query, bindings, expr, arm, graphid, predicate_plan,
+								  GQL_USE_OPEN_SCALAR, probes);
+		for (int i = list_length(arms) - 1; i >= 0; i--)
+			resolve_open_scalar_result(query, list_nth(arms, i),
+									   i == 0 ? use : GQL_USE_OPEN_SCALAR, expr->position);
+		list_free(arms);
+		return;
+	}
+	if (scalar->kind == GQL_SCALAR_REFERENCE)
+	{
+		GqlExpr    *ref = scalar->reference;
+
+		if (ref->kind == GQL_EXPR_EXISTS)
+		{
+			Assert(predicate_plan != NULL);
+			/* Emit EXISTS at the point of use, not in the eager input array. */
+			if (ref->exists_run_member)
+				ref->type = BOOLOID;
+			else if (probes != NULL && ref->exists_run == NULL &&
+					 ref->exists_match->procedure_bytes > 0 && can_compile_scalar_probe(ref->exists_match))
+				resolve_scalar_probe(query, bindings, predicate_plan, ref, graphid, probes);
+			else
+				resolve_exists_match(query, bindings, predicate_plan, ref, graphid);
+			return;
+		}
+		if (ref->kind == GQL_EXPR_AGGREGATE)
+		{
+			if (unit_set)
+			{
+				Assert(predicate_plan != NULL &&
+					   (expr->deferred_sort_key || predicate_plan->unit_return_aggregates));
+				resolve_aggregate_scope(query, bindings, ref);
+				ref->compiled_unit_set = gql_is_vertical_aggregate(ref);
+				if (expr->deferred_sort_key)
+					ref->unit_sort_aggregate = ref->compiled_unit_set;
+				resolve_result_expr(query, bindings, predicate_plan, ref, graphid, use);
+				return;
+			}
+			ereport(ERROR,
+					(errcode(ERRCODE_GROUPING_ERROR),
+					 errmsg("a compound GQL row expression cannot contain an aggregate"),
+					 internalerrquery(query->source),
+					 internalerrposition(ref->position)));
+		}
+		if (expr->unit_scalar && ref->kind == GQL_EXPR_COMPOUND)
+			wide_result_error(query, expr);
+		resolve_expression(query, bindings, ref, graphid, -1, use);
+		if (!row_scalar_reference(ref, graphid))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("a compound GQL row expression requires scalar references"),
+					 internalerrquery(query->source),
+					 internalerrposition(ref->position)));
+		/* Wide projections read binding maps directly, not one input per reference. */
+		if (query->select_input == NULL && expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
+			!scalar_is_framed_string(scalar))
+		{
+			expr->scalar_inputs = lappend(expr->scalar_inputs, ref);
+			scalar->argument = list_length(expr->scalar_inputs);
+			expr->has_framed_inputs |= ref->map_property || ref->kind == GQL_EXPR_ELEMENT_REFERENCE;
+		}
+		return;
+	}
+	/* A wide unit program evaluates the original selector and arms together. */
+	if (unit_set && scalar->kind == GQL_SCALAR_SIMPLE_CASE)
+		scalar->reference = NULL;
+	reference_property = resolve_scalar_property(query, bindings, scalar, use, unit);
+	lower_fixed_scalar_element_tests(query, bindings, scalar, unit);
+	resolve_row_scalar_inputs(query, bindings, expr, scalar->left, graphid, predicate_plan,
+							  reference_property ? GQL_USE_OPEN_SCALAR : scalar_child_use(scalar, true), probes);
+	resolve_row_scalar_inputs(query, bindings, expr, scalar->right, graphid, predicate_plan,
+							  scalar_child_use(scalar, false), probes);
+	resolve_row_scalar_inputs(query, bindings, expr, scalar->otherwise, graphid, predicate_plan,
+							  scalar->kind == GQL_SCALAR_CASE ? GQL_USE_OPEN_SCALAR : GQL_USE_OPERAND,
+							  probes);
+	if (reference_property)
+		resolve_reference_property(query, scalar);
+	resolve_open_scalar_result(query, scalar, use, expr->position);
+}
+
+static void
+resolve_row_scalar_with_probes(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid graphid,
+							   GqlQueryPlan *predicate_plan, GqlExpressionUse use, HTAB **probes)
+{
+	if (!expr->row_scalar)
+	{
+		if (!expr->deferred_sort_key)
+			prepare_mixed_references(query, bindings, expr->compound, false);
+		resolve_row_scalar_inputs(query, bindings, expr, expr->compound, graphid, predicate_plan, use, probes);
+	}
+	expr->type = scalar_operator_type(expr->compound);
+	expr->map_property = scalar_is_open_value(expr->compound);
+	expr->row_scalar = query->select_input == NULL;
+}
+
+static void
+resolve_row_scalar_internal(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid graphid,
+							GqlQueryPlan *predicate_plan, GqlExpressionUse use, bool compile_probes)
+{
+	HTAB	   *probes = NULL;
+
+	resolve_row_scalar_with_probes(query, bindings, expr, graphid, predicate_plan, use,
+								   compile_probes ? &probes : NULL);
+	if (probes != NULL)
+		hash_destroy(probes);
+}
+
+static void
+resolve_row_scalar(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid graphid,
+				   GqlQueryPlan *predicate_plan, GqlExpressionUse use)
+{
+	resolve_row_scalar_internal(query, bindings, expr, graphid, predicate_plan, use, false);
+}
+
+static bool plan_scalar_program(GqlQueryPlan *plan, GqlExpr *expr, const GqlExpr *fallback);
+static bool plan_element_selector(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+								  GqlExpr *expr, Oid graphid);
+static bool same_stable_scalar(const GqlScalarExpr *left, const GqlScalarExpr *right);
+static bool untyped_null_literal(const GqlScalarExpr *expr);
+static bool equivalent_scalar_expr(const GqlScalarExpr *left, const GqlScalarExpr *right);
+static char *plan_matched_json_choice(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr, bool boolean,
+									  const char *unit_row_guard,
+									  const GqlPackedProgramSource *packed);
+static char *plan_hybrid_frame(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr, int budget,
+							  bool compile_predicate_probes, const char *unit_row_guard,
+							  const GqlPackedProgramSource *packed);
+static char *plan_compiled_matched_scalar(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
+										 bool identity_result, const char *unit_row_guard,
+										 const GqlPackedProgramSource *packed);
+static char *plan_compiled_predicate(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
+									int hybrid_budget, bool native,
+									const GqlPackedProgramSource *packed);
+static void plan_hybrid_scalar(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
+							   const char *unit_row_guard,
+							   const GqlPackedProgramSource *packed);
+static char *plan_native_predicate(GqlQuery *query, GqlQueryPlan *plan, const GqlScalarExpr *scalar,
+									bool compile_probes, const GqlPackedProgramSource *packed);
+
+static const GqlExpr *
+scalar_exists_fallback(const GqlScalarExpr *root)
+{
+	bool		searched;
+
+	if (root->kind == GQL_SCALAR_SIMPLE_CASE)
+		root = root->right;
+	searched = root->kind == GQL_SCALAR_CASE;
+	if (!searched && root->kind != GQL_SCALAR_COALESCE)
+		return NULL;
+	while (root->continues_conditional)
+		root = gql_scalar_tail(root);
+	root = searched ? root->otherwise : root->right;
+	return root != NULL && root->kind == GQL_SCALAR_REFERENCE &&
+		root->reference->kind == GQL_EXPR_EXISTS ? root->reference : NULL;
+}
+
+static void
+wide_result_error(const GqlQuery *query, const GqlExpr *expr)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			 errmsg("too many GQL scalar expression terms"),
+			 gql_status_detail(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			 internalerrquery(query->source),
+			 internalerrposition(expr->position)));
+}
+
+typedef struct GqlExistsProbe
+{
+	GqlExpr    *expr;
+	const GqlPattern *pattern;
+	const List *unit_projections;
+	List	   *source_slots;	/* Source order, or map keys in shorthand pattern order. */
+	int			first_literal;
+	int			nliterals;
+	bool		varying_source;
+	bool		uses_label_slots;
+	bool		uses_property_slots;
+	bool		uses_arithmetic_slots;
+	bool		uses_arithmetic_programs;
+} GqlExistsProbe;
+
+typedef enum GqlExistsSourceKind
+{
+	GQL_EXISTS_SOURCE_LITERAL,
+	GQL_EXISTS_SOURCE_NODE_LABEL,
+	GQL_EXISTS_SOURCE_EDGE_LABEL,
+	GQL_EXISTS_SOURCE_LOCAL_NAME,
+	GQL_EXISTS_SOURCE_RESULT_ALIAS,
+	GQL_EXISTS_SOURCE_PROPERTY_KEY,
+	GQL_EXISTS_SOURCE_ADDITIVE_OP,
+	GQL_EXISTS_SOURCE_MULTIPLICATIVE_OP,
+	GQL_EXISTS_SOURCE_ARITHMETIC_GAP,
+	GQL_EXISTS_SOURCE_ARITHMETIC_PROGRAM
+} GqlExistsSourceKind;
+
+typedef struct GqlExistsScope
+{
+	const GqlQuery *query;
+	const GqlBindings *bindings;
+	int			pattern_end;
+	bool		single_graph;
+} GqlExistsScope;
+
+typedef struct GqlExistsNames
+{
+	const GqlExistsScope *ambient;
+	const struct GqlExistsNames *outer;
+	List	   *locals;
+	int			depth;
+} GqlExistsNames;
+
+typedef struct GqlExistsNameKey
+{
+	int			depth;
+	int			ordinal;
+} GqlExistsNameKey;
+
+typedef struct GqlExistsSourceSlot
+{
+	const char *start;
+	int			bytes;
+	GqlExistsSourceKind kind;
+	union
+	{
+		GqlValue   *literal;
+		const GqlLabelFilter *labels;
+		GqlExistsNameKey local;
+		int			column;
+		GqlExpr    *property;
+		GqlScalarExpr *arithmetic;
+	} input;
+	int			exact_scale;
+	bool		unit_shape_only;
+	bool		varying;
+} GqlExistsSourceSlot;
+
+typedef struct GqlExistsLabelSlot
+{
+	const GqlLabelFilter *filter;
+	bool		program;
+} GqlExistsLabelSlot;
+
+typedef struct GqlExistsLabelInput
+{
+	const GqlLabelFilter *filter;
+	char	   *sql;
+	bool		program;
+} GqlExistsLabelInput;
+
+typedef struct GqlExistsSpanArgs
+{
+	int			first;
+	int			offsets;
+	int			bytes;
+} GqlExistsSpanArgs;
+
+typedef enum GqlExistsStep
+{
+	GQL_EXISTS_STEP_TEST,
+	GQL_EXISTS_STEP_SKIP_AND,
+	GQL_EXISTS_STEP_SKIP_OR,
+	GQL_EXISTS_STEP_AND,
+	GQL_EXISTS_STEP_OR,
+	GQL_EXISTS_STEP_NOT,
+	GQL_EXISTS_STEP_IS_TEST,
+	GQL_EXISTS_STEP_WHEN
+} GqlExistsStep;
+
+struct GqlExistsRun
+{
+	List	   *probes;
+	List	   *order;
+	List	   *label_first;
+	List	   *label_slots;
+	List	   *literal_first;
+	List	   *literal_slots;
+	List	   *property_first;
+	List	   *property_slots;
+	List	   *arithmetic_first;
+	List	   *arithmetic_slots;
+	List	   *arithmetic_program_first;
+	List	   *arithmetic_programs;
+	List	   *sql_results;
+	List	   *result_order;
+	List	   *steps;			/* Opcode/operand pairs, indexed by the recursive SQL. */
+	List	   *scalar_tests;
+	const char *probe_sql;
+	const char *row_guard;
+	const char *ordinal_sql;
+	int			count;
+	int			arm_count;
+	int			nlabel_values;
+	int			result_order_arg;
+	bool		selects_arm;
+};
+
+typedef enum GqlExistsDispatch
+{
+	GQL_EXISTS_STABLE_RESULT,
+	GQL_EXISTS_SCALAR_RESULTS,
+	GQL_EXISTS_GUARD_RESULTS,
+	GQL_EXISTS_SQL_RESULTS
+} GqlExistsDispatch;
+
+typedef enum GqlExistsRunFlags
+{
+	GQL_EXISTS_RUN_STABLE = 1 << 0,
+	GQL_EXISTS_RUN_INDEXED = 1 << 1
+} GqlExistsRunFlags;
+
+/* Bound the fan-out of each SQL dispatch rather than splitting the occurrence order. */
+#define GQL_EXISTS_DISPATCH_MAX_BRANCHES 16
+
+static bool
+scalar_procedures_fit(const GqlScalarExpr *expr, int *remaining)
+{
+	check_stack_depth();
+	for (; expr != NULL; expr = gql_scalar_tail(expr))
+	{
+		if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_EXISTS &&
+			!expr->reference->exists_run_member)
+		{
+			const GqlExistsRun *run = expr->reference->exists_run;
+
+			*remaining -= run != NULL ? list_length(run->probes) : 1;
+		}
+		else if (expr->kind == GQL_SCALAR_REFERENCE &&
+				 expr->reference->kind == GQL_EXPR_AGGREGATE &&
+				 expr->reference->operand != NULL &&
+				 expr->reference->operand->kind == GQL_EXPR_COMPOUND &&
+				 (expr->reference->operand->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS ||
+				  expr->reference->element_id_result) &&
+				 !scalar_procedures_fit(expr->reference->operand->compound, remaining))
+			return false;
+		if (*remaining < 0 || !scalar_procedures_fit(expr->left, remaining) ||
+			(expr->otherwise != NULL && !scalar_procedures_fit(expr->right, remaining)))
+			return false;
+	}
+	return true;
+}
+
+static void
+outline_scalar_procedures(GqlScalarExpr *expr)
+{
+	check_stack_depth();
+	for (; expr != NULL; expr = gql_scalar_tail(expr))
+	{
+		if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_EXISTS &&
+			!expr->reference->exists_run_member)
+			expr->reference->exists_outlined = true;
+		else if (expr->kind == GQL_SCALAR_REFERENCE &&
+				 expr->reference->kind == GQL_EXPR_AGGREGATE &&
+				 expr->reference->operand != NULL &&
+				 expr->reference->operand->kind == GQL_EXPR_COMPOUND &&
+				 (expr->reference->operand->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS ||
+				  expr->reference->element_id_result))
+			outline_scalar_procedures(expr->reference->operand->compound);
+		outline_scalar_procedures(expr->left);
+		if (expr->otherwise != NULL)
+			outline_scalar_procedures(expr->right);
+	}
+}
+
+static bool
+can_outline_exists(const GqlQuery *query, const GqlQueryPlan *plan)
+{
+	for (const GqlQuery *scope = query; scope != NULL; scope = scope->ambient_query)
+		if (scope->is_select)
+			return false;
+	return plan->request_semantics && can_stage_fixed_predicates(query);
+}
+
+static bool
+reserve_inline_exists(GqlQueryPlan *plan, const GqlExpr *expr, const GqlExistsRun *run)
+{
+	GqlQueryPlan *arguments = plan->argument_plan != NULL ? plan->argument_plan : plan;
+	int			remaining = GQL_QUERY_MAX_INLINE_EXISTS - arguments->inline_exists_bodies;
+	int			initial = remaining;
+	ListCell   *cell;
+
+	if (plan->exists_subtree_reserved)
+		return true;
+	if (run == NULL)
+		remaining -= expr->exists_match->exists_bodies;
+	else
+		foreach(cell, run->probes)
+		{
+			const GqlExistsProbe *probe = lfirst(cell);
+
+			remaining -= probe->expr->exists_match->exists_bodies;
+			if (remaining < 0)
+				return false;
+		}
+	if (remaining < 0)
+		return false;
+	arguments->inline_exists_bodies += initial - remaining;
+	return true;
+}
+
+static int
+exists_label_value_count(const GqlLabelFilter *labels)
+{
+	return labels->expr != NULL ? 1 : list_length(labels->names);
+}
+
+static bool
+label_probe_slot(const GqlLabelFilter *labels, const GqlLabelFilter *model)
+{
+	return model == NULL ||
+		((labels->expr == NULL) == (model->expr == NULL) &&
+		 exists_label_value_count(labels) == exists_label_value_count(model));
+}
+
+typedef enum GqlExistsLiteralKind
+{
+	GQL_EXISTS_LITERAL_UNSUPPORTED,
+	GQL_EXISTS_LITERAL_EXACT,
+	GQL_EXISTS_LITERAL_FLOAT,
+	GQL_EXISTS_LITERAL_STRING,
+	GQL_EXISTS_LITERAL_FRAMED_STRING,
+	GQL_EXISTS_LITERAL_BOOL
+} GqlExistsLiteralKind;
+
+static GqlExistsLiteralKind
+exists_literal_kind(const GqlValue *literal)
+{
+	JsonbValue	value;
+
+	if (OidIsValid(literal->bound_type) || literal->bound_parameter || literal->parameter != NULL)
+		return GQL_EXISTS_LITERAL_UNSUPPORTED;
+	if (literal->approximate)
+		return GQL_EXISTS_LITERAL_FLOAT;
+	if (literal->string_scalar != NULL)
+		return GQL_EXISTS_LITERAL_FRAMED_STRING;
+	if (literal->literal != NULL && JsonbExtractScalar(&literal->literal->root, &value))
+	{
+		switch (value.type)
+		{
+			case jbvNumeric:
+				return GQL_EXISTS_LITERAL_EXACT;
+			case jbvString:
+				return GQL_EXISTS_LITERAL_STRING;
+			case jbvBool:
+				return GQL_EXISTS_LITERAL_BOOL;
+			default:
+				break;
+		}
+	}
+	return GQL_EXISTS_LITERAL_UNSUPPORTED;
+}
+
+static bool
+exists_map_shape(const GqlPredicate *predicate, const GqlPredicate *model, bool compare)
+{
+	const GqlTest *test;
+	GqlExistsLiteralKind kind;
+
+	check_stack_depth();
+	if (predicate == NULL)
+		return !compare || model == NULL;
+	if (compare && (model == NULL || predicate->kind != model->kind))
+		return false;
+	if (predicate->kind == GQL_PREDICATE_AND)
+		return exists_map_shape(predicate->data.operands.left,
+								compare ? model->data.operands.left : NULL, compare) &&
+			exists_map_shape(predicate->data.operands.right,
+							 compare ? model->data.operands.right : NULL, compare);
+	if (predicate->kind != GQL_PREDICATE_TEST)
+		return false;
+	test = &predicate->data.test;
+	if (test->comparison != GQL_COMPARE_EQ || !test->left->pattern_property ||
+		test->right_expr == NULL || test->right_expr->kind != GQL_EXPR_COMPOUND ||
+		test->right_expr->compound->kind != GQL_SCALAR_LITERAL)
+		return false;
+	kind = exists_literal_kind(&test->right_expr->compound->value);
+	return kind != GQL_EXISTS_LITERAL_UNSUPPORTED &&
+		(!compare || kind == exists_literal_kind(&model->data.test.right_expr->compound->value));
+}
+
+static bool
+exists_name_is_visible(const GqlExistsScope *scope, const char *name)
+{
+	const GqlQuery *query = scope->query;
+
+	return find_visible_entity(scope->bindings, name, scope->pattern_end) >= 0 ||
+		find_match_path(query, scope->pattern_end, name, NULL) != NULL ||
+		find_ambient_path(query, name, NULL, NULL) != NULL ||
+		select_input_column(query, name, NULL) != NULL ||
+		find_ambient_select_input(query, name) != NULL;
+}
+
+static const char *
+exists_pattern_name(const GqlPattern *pattern, int term)
+{
+	return term % 2 == 0 ? pattern->nodes[term / 2].name : pattern->edges[term / 2].name;
+}
+
+static bool
+same_exists_pattern_names(const GqlPattern *pattern, const GqlPattern *model,
+						  const GqlExistsScope *ambient)
+{
+	int			last = 2 * pattern->nedges;
+
+	for (int i = 0; i <= last; i++)
+	{
+		const char *left = exists_pattern_name(pattern, i);
+		const char *right = exists_pattern_name(model, i);
+
+		if (left == right || same_name(left, right))
+			continue;
+		if (left == NULL || right == NULL ||
+			exists_name_is_visible(ambient, left) || exists_name_is_visible(ambient, right))
+			return false;
+		/* Even a name unchanged at another position can be captured by this rename. */
+		for (int j = 0; j <= last; j++)
+			if (same_name(left, exists_pattern_name(pattern, j)) !=
+				same_name(right, exists_pattern_name(model, j)))
+				return false;
+	}
+	return true;
+}
+
+static const GqlPattern *
+fixed_exists_pattern(const GqlQuery *match, const GqlPattern *model, const GqlExistsScope *ambient)
+{
+	const GqlPattern *pattern;
+
+	if (match->npatterns != 1 || match->nmatch_clauses != 0 || match->where != NULL ||
+		match->is_select || match->select_input != NULL || match->quantified ||
+		match->match_mode != GQL_MATCH_UNSPECIFIED || match->batched_fixed_match)
+		return NULL;
+	pattern = &match->patterns[0];
+	if (pattern->name != NULL || pattern->graph != NULL ||
+		pattern->selector != GQL_SELECT_ALL_PATHS || pattern->path_mode != GQL_PATH_UNSPECIFIED ||
+		pattern->subpaths != NIL || pattern->local_modes != NIL ||
+		(model != NULL &&
+		 (pattern->nedges != model->nedges || !same_exists_pattern_names(pattern, model, ambient))))
+		return NULL;
+	for (int i = 0; i <= pattern->nedges; i++)
+	{
+		const GqlNodePattern *node = &pattern->nodes[i];
+		const GqlNodePattern *other = model != NULL ? &model->nodes[i] : NULL;
+
+		if (node->aliases != NIL ||
+			!exists_map_shape(node->predicate, other != NULL ? other->predicate : NULL, other != NULL) ||
+			!label_probe_slot(&node->labels, other != NULL ? &other->labels : NULL))
+			return NULL;
+	}
+	for (int i = 0; i < pattern->nedges; i++)
+	{
+		const GqlEdgePattern *edge = &pattern->edges[i];
+		const GqlEdgePattern *other = model != NULL ? &model->edges[i] : NULL;
+
+		if (edge->quantified ||
+			!exists_map_shape(edge->predicate, other != NULL ? other->predicate : NULL, other != NULL) ||
+			(edge->labels.expr == NULL && list_length(edge->labels.names) > 1) ||
+			(other != NULL &&
+			 (edge->direction != other->direction || edge->directed_only != other->directed_only)) ||
+			!label_probe_slot(&edge->labels, other != NULL ? &other->labels : NULL))
+			return NULL;
+	}
+	return pattern;
+}
+
+static bool
+exact_exists_probe(const GqlQuery *match)
+{
+	ListCell   *cell;
+
+	/* Slot matching may share varying operands; it covers fewer inputs than exact text reuse. */
+	if (!can_compile_scalar_probe(match) || match->has_match_pages ||
+		gql_has_page(&match->initial_page) || gql_has_page(&match->input_page))
+		return false;
+	foreach(cell, match->projections)
+	{
+		const GqlExpr *result = gql_projection_input(lfirst(cell));
+
+		if (result != NULL && result->kind != GQL_EXPR_PROPERTY && result->kind != GQL_EXPR_VARIABLE &&
+			result->kind != GQL_EXPR_COMPOUND)
+			return false;
+	}
+	return true;
+}
+
+static bool
+same_exists_exact_scale(const GqlValue *left, const GqlValue *right)
+{
+	JsonbValue	value;
+	JsonbValue	other;
+
+	JsonbExtractScalar(&left->literal->root, &value);
+	JsonbExtractScalar(&right->literal->root, &other);
+	return DirectFunctionCall1(numeric_scale, NumericGetDatum(value.val.numeric)) ==
+		DirectFunctionCall1(numeric_scale, NumericGetDatum(other.val.numeric));
+}
+
+static bool
+shareable_exists_scalar_operator(GqlScalarKind kind)
+{
+	switch (kind)
+	{
+		case GQL_SCALAR_ADD:
+		case GQL_SCALAR_SUBTRACT:
+		case GQL_SCALAR_MULTIPLY:
+		case GQL_SCALAR_DIVIDE:
+		case GQL_SCALAR_CONCAT:
+		case GQL_SCALAR_CHAR_LENGTH:
+		case GQL_SCALAR_NORMALIZE:
+		case GQL_SCALAR_TRIM:
+		case GQL_SCALAR_UPPER:
+		case GQL_SCALAR_LOWER:
+		case GQL_SCALAR_LEFT:
+		case GQL_SCALAR_RIGHT:
+			return true;
+		default:
+			return false;
+	}
+}
+
+static bool
+unit_exists_scalar_shape(const GqlScalarExpr *expr, const GqlScalarExpr *model, bool compare)
+{
+	check_stack_depth();
+	if (expr == NULL)
+		return !compare || model == NULL;
+	if (expr->arithmetic_steps != NULL || expr->concat_steps != NULL ||
+		(compare && model != NULL && (model->arithmetic_steps != NULL || model->concat_steps != NULL)))
+		return false;
+	if (compare && (model == NULL || expr->kind != model->kind ||
+					expr->nested_value_expression != model->nested_value_expression))
+		return false;
+	if (expr->kind == GQL_SCALAR_LITERAL)
+	{
+		GqlExistsLiteralKind kind = exists_literal_kind(&expr->value);
+
+		if (kind == GQL_EXISTS_LITERAL_UNSUPPORTED)
+			return false;
+		if (!compare)
+			return true;
+		if (kind != exists_literal_kind(&model->value))
+			return false;
+		/* Preserve the static scale of each exact operand. */
+		return kind != GQL_EXISTS_LITERAL_EXACT || same_exists_exact_scale(&expr->value, &model->value);
+	}
+	if (!shareable_exists_scalar_operator(expr->kind) ||
+		(compare && expr->kind == GQL_SCALAR_NORMALIZE && expr->normal_form != model->normal_form))
+		return false;
+	return unit_exists_scalar_shape(expr->left, compare ? model->left : NULL, compare) &&
+		unit_exists_scalar_shape(expr->right, compare ? model->right : NULL, compare);
+}
+
+static bool
+same_exists_operand(const GqlQuery *left, const GqlQuery *right)
+{
+	return left->procedure_bytes > 0 && left->procedure_bytes == right->procedure_bytes &&
+		memcmp(left->procedure_start, right->procedure_start, left->procedure_bytes) == 0;
+}
+
+static int
+exists_ambient_pattern_end(const GqlQuery *query, const GqlBindings *bindings)
+{
+	if (bindings->visible_pattern_end != 0)
+		return bindings->visible_pattern_end;
+	return query->nmatch_clauses != 0 && query->active_pattern >= 0 ?
+		query->match_clauses[match_clause_index(query, query->active_pattern)].end : query->npatterns;
+}
+
+static GqlExistsNameKey
+exists_local_name(const GqlExistsNames *scope, const char *name)
+{
+	for (; scope != NULL && name != NULL; scope = scope->outer)
+	{
+		ListCell   *cell;
+
+		foreach(cell, scope->locals)
+			if (same_name(name, lfirst(cell)))
+				return (GqlExistsNameKey) {scope->depth, foreach_current_index(cell) + 1};
+	}
+	return (GqlExistsNameKey) {0};
+}
+
+static void
+append_exists_local_name(GqlExistsNames *scope, char *name)
+{
+	/* A same-name declaration in a nested body is tied to the inherited binding. */
+	if (name != NULL && exists_local_name(scope, name).ordinal == 0 &&
+		!exists_name_is_visible(scope->ambient, name))
+		scope->locals = lappend(scope->locals, name);
+}
+
+static bool
+collect_exists_local_names(const GqlQuery *match, GqlExistsNames *scope, int first, int end)
+{
+	for (int i = first; i < end; i++)
+	{
+		const GqlPattern *pattern = &match->patterns[i];
+
+		if (pattern->name != NULL || pattern->subpaths != NIL || pattern->graph != NULL)
+			return false;
+		for (int j = 0; j <= pattern->nedges; j++)
+		{
+			if (pattern->nodes[j].aliases != NIL)
+				return false;
+			append_exists_local_name(scope, pattern->nodes[j].name);
+			if (j < pattern->nedges)
+				append_exists_local_name(scope, pattern->edges[j].name);
+		}
+	}
+	return true;
+}
+
+static bool
+collect_exists_source_slot(GqlExistsSourceSlot slot, List **slots, const char **start, const char *end)
+{
+	GqlExistsSourceSlot *input;
+
+	/* Keep empty arithmetic boundaries so a property can move within a prefix. */
+	if (slot.bytes == 0 && slot.kind != GQL_EXISTS_SOURCE_ARITHMETIC_GAP &&
+		slot.kind != GQL_EXISTS_SOURCE_ARITHMETIC_PROGRAM)
+		return true;
+	/* Do not mask overlapping or reordered spans in normalized patterns. */
+	if (slot.bytes < 0 || slot.start < *start || slot.start + slot.bytes > end)
+		return false;
+	input = palloc_object(GqlExistsSourceSlot);
+	*input = slot;
+	*slots = lappend(*slots, input);
+	*start = slot.start + slot.bytes;
+	return true;
+}
+
+static bool
+collect_exists_name_slot(const GqlExistsNames *names, const char *name, GqlNameSpan span,
+						 List **slots, const char **start, const char *end)
+{
+	GqlExistsNameKey local = exists_local_name(names, name);
+
+	if (local.ordinal == 0)
+		return true;
+	return span.bytes > 0 && collect_exists_source_slot((GqlExistsSourceSlot) {
+		.start = span.start, .bytes = span.bytes,
+		.kind = GQL_EXISTS_SOURCE_LOCAL_NAME, .input.local = local
+	}, slots, start, end);
+}
+
+static bool
+collect_exists_result_alias(int column, GqlNameSpan span, List **slots,
+							const char **start, const char *end)
+{
+	return span.bytes > 0 && collect_exists_source_slot((GqlExistsSourceSlot) {
+		.start = span.start, .bytes = span.bytes,
+		.kind = GQL_EXISTS_SOURCE_RESULT_ALIAS, .input.column = column
+	}, slots, start, end);
+}
+
+static bool
+collect_exists_literal_slot(GqlValue *literal, List **slots, const char **start, const char *end)
+{
+	if (literal->literal_bytes == 0 || exists_literal_kind(literal) == GQL_EXISTS_LITERAL_UNSUPPORTED)
+		return true;
+	return collect_exists_source_slot((GqlExistsSourceSlot) {
+		.start = literal->literal_start, .bytes = literal->literal_bytes,
+		.kind = GQL_EXISTS_SOURCE_LITERAL, .input.literal = literal
+	}, slots, start, end);
+}
+
+static bool
+collect_exists_label_slot(const GqlLabelFilter *labels, bool node, List **slots,
+						  const char **start, const char *end)
+{
+	return collect_exists_source_slot((GqlExistsSourceSlot) {
+		.start = labels->source_start, .bytes = labels->source_bytes,
+		.kind = node ? GQL_EXISTS_SOURCE_NODE_LABEL : GQL_EXISTS_SOURCE_EDGE_LABEL,
+		.input.labels = labels
+	}, slots, start, end);
+}
+
+static List *
+truncate_exists_source_slots(List *slots, int length)
+{
+	for (int i = length; i < list_length(slots); i++)
+		pfree(list_nth(slots, i));
+	return list_truncate(slots, length);
+}
+
+static void collect_exists_query_slots(const GqlQuery *match, List **slots, const char **start,
+									   const char *end, const GqlExistsScope *ambient);
+static bool collect_renamed_exists_query_slots(const GqlQuery *match, List **slots, const char **start,
+											   const char *end, const GqlExistsScope *ambient,
+											   const GqlExistsNames *outer);
+static bool collect_exists_expr_slots(GqlExpr *expr, const GqlExistsNames *names,
+									  bool property_keys, bool arithmetic_result, List **slots,
+									  const char **start, const char *end);
+static bool collect_exists_property_slot(GqlExpr *expr, const GqlExistsNames *names,
+										 List **slots, const char **start, const char *end);
+
+static bool
+collect_nested_exists_slots(const GqlExpr *expr, const GqlExistsNames *names,
+							List **slots, const char **start, const char *end)
+{
+	const GqlQuery *match = expr->exists_match;
+
+	if (match->procedure_bytes <= 0 || match->procedure_start < *start ||
+		match->procedure_start + match->procedure_bytes > end || !exact_exists_probe(match))
+		return names == NULL;
+	end = match->procedure_start + match->procedure_bytes;
+	if (names != NULL)
+		return collect_renamed_exists_query_slots(match, slots, start, end, names->ambient, names);
+	collect_exists_query_slots(match, slots, start, end, NULL);
+	return true;
+}
+
+typedef struct GqlExistsArithmeticPrefix
+{
+	GqlScalarExpr *expr;
+	List	   *properties;
+	const char *start;
+	const char *end;
+	int			nproperties;
+	int			exact_scale;
+	bool		single_graph;
+	bool		unit_literals;
+	bool		nondecimal_literal;
+	bool		has_binary;
+} GqlExistsArithmeticPrefix;
+
+static bool collect_exists_scalar_operand(GqlScalarExpr *expr, const GqlExistsNames *names,
+										   bool property_keys, bool preserve_scale, bool unit_aggregates,
+										   List **slots,
+										   const char **start, const char *end);
+
+static bool
+collect_exists_arithmetic_prefix(const GqlExistsArithmeticPrefix *prefix, const GqlExistsNames *names,
+								 List **slots, const char **start, const char *end)
+{
+	const char *gap = prefix->start;
+	ListCell   *cell;
+
+	/* Keep each binding and property key visible to the ordinary slot matcher. */
+	foreach(cell, prefix->properties)
+	{
+		GqlExpr    *ref = lfirst(cell);
+
+		if (!collect_exists_source_slot((GqlExistsSourceSlot) {
+				.start = gap, .bytes = ref->variable_span.start - gap,
+				.kind = GQL_EXISTS_SOURCE_ARITHMETIC_GAP
+			}, slots, start, end))
+			return false;
+		if (!collect_exists_expr_slots(ref, names, true, false, slots, start, end))
+			return false;
+		gap = ref->property_span.start + ref->property_span.bytes;
+	}
+	/* The program marker is still needed when the final operand is a property. */
+	return collect_exists_source_slot((GqlExistsSourceSlot) {
+		.start = gap, .bytes = prefix->end - gap,
+		.kind = GQL_EXISTS_SOURCE_ARITHMETIC_PROGRAM, .input.arithmetic = prefix->expr,
+		.exact_scale = prefix->exact_scale, .unit_shape_only = prefix->nondecimal_literal
+	}, slots, start, end);
+}
+
+static bool
+collect_exists_scalar_slots(GqlScalarExpr *expr, const GqlExistsNames *names, bool property_keys,
+							bool unit_aggregates, const GqlExistsArithmeticPrefix *prefix, List **slots,
+							const char **start, const char *end)
+{
+	check_stack_depth();
+	for (; expr != NULL; expr = gql_scalar_tail(expr))
+	{
+		bool		product = expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE;
+
+		/* A captured roster is not a traversal of every source occurrence. */
+		if (expr->arithmetic_steps != NULL || expr->concat_steps != NULL)
+			return false;
+		if (prefix != NULL && expr == prefix->expr)
+			return collect_exists_arithmetic_prefix(prefix, names, slots, start, end);
+
+		switch (expr->kind)
+		{
+			case GQL_SCALAR_LITERAL:
+				return !expr->value.scalar_literal_slot ||
+					collect_exists_literal_slot(&expr->value, slots, start, end);
+			case GQL_SCALAR_REFERENCE:
+				return collect_exists_expr_slots(expr->reference, names, property_keys,
+												 unit_aggregates && gql_is_vertical_aggregate(expr->reference),
+												 slots, start, end);
+			case GQL_SCALAR_CASE_OPERAND:
+				/* The selector is collected once at the enclosing simple CASE. */
+				return true;
+			case GQL_SCALAR_COMPARE:
+				return collect_exists_scalar_operand(expr->left, names, property_keys, false, unit_aggregates,
+													  slots, start, end) &&
+					collect_exists_scalar_operand(expr->right, names, property_keys, false, unit_aggregates,
+												 slots, start, end);
+			case GQL_SCALAR_NULLIF:
+				return collect_exists_scalar_operand(expr->left, names, property_keys, true, unit_aggregates,
+													  slots, start, end) &&
+					collect_exists_scalar_operand(expr->right, names, property_keys, false, unit_aggregates,
+												 slots, start, end);
+			case GQL_SCALAR_CASE:
+				if (!collect_exists_scalar_slots(expr->left, names, property_keys, unit_aggregates, NULL,
+												  slots, start, end) ||
+					!collect_exists_scalar_operand(expr->right, names, property_keys, true, unit_aggregates,
+												   slots, start, end))
+					return false;
+				if (expr->continues_conditional)
+					continue;
+				return expr->otherwise == NULL ||
+					collect_exists_scalar_operand(expr->otherwise, names, property_keys, true, unit_aggregates,
+												 slots, start, end);
+			case GQL_SCALAR_COALESCE:
+				if (!collect_exists_scalar_operand(expr->left, names, property_keys, true, unit_aggregates,
+												   slots, start, end))
+					return false;
+				if (expr->continues_conditional)
+					continue;
+				return collect_exists_scalar_operand(expr->right, names, property_keys, true, unit_aggregates,
+													 slots, start, end);
+			case GQL_SCALAR_IS_TEST:
+				if (expr->comparison == GQL_COMPARE_IS_NULL || expr->comparison == GQL_COMPARE_IS_NOT_NULL)
+					return collect_exists_scalar_operand(expr->left, names, property_keys, false, unit_aggregates,
+														 slots, start, end);
+				break;
+			case GQL_SCALAR_PROPERTY:
+			case GQL_SCALAR_SIMPLE_CASE:
+			case GQL_SCALAR_AND:
+			case GQL_SCALAR_OR:
+			case GQL_SCALAR_NOT:
+				break;
+			default:
+				if (!shareable_exists_scalar_operator(expr->kind))
+					return names == NULL;
+				break;
+		}
+		if (!collect_exists_scalar_slots(expr->left, names, property_keys, unit_aggregates, prefix, slots, start, end))
+			return false;
+		if (expr->arithmetic_start != NULL && expr->right != NULL &&
+			!collect_exists_source_slot((GqlExistsSourceSlot) {
+				.start = expr->arithmetic_start, .bytes = 1,
+				.kind = product ? GQL_EXISTS_SOURCE_MULTIPLICATIVE_OP : GQL_EXISTS_SOURCE_ADDITIVE_OP,
+				.input.arithmetic = expr
+			}, slots, start, end))
+			return false;
+		if (expr->otherwise != NULL &&
+			!collect_exists_scalar_slots(expr->right, names, property_keys, unit_aggregates, prefix, slots, start, end))
+			return false;
+	}
+	return true;
+}
+
+static bool
+collect_exists_expr_slots(GqlExpr *expr, const GqlExistsNames *names, bool property_keys, bool arithmetic_result,
+						  List **slots, const char **start, const char *end)
+{
+	const GqlExpr *input = expr != NULL ? gql_projection_input(expr) : NULL;
+
+	if (input == NULL)
+		return true;
+	/* Wide projections may detach nested probes; keep their text out of occurrence slots. */
+	if (input->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+		return names == NULL;
+	if (input->kind == GQL_EXPR_COMPOUND)
+	{
+		if (arithmetic_result)
+			return collect_exists_scalar_operand(input->compound, names, property_keys, true, expr->unit_scalar,
+												 slots, start, end);
+		return collect_exists_scalar_slots(input->compound, names, property_keys, false, NULL, slots, start, end);
+	}
+	if (names != NULL && input->operand != NULL)
+		return false;
+	if (input->kind == GQL_EXPR_EXISTS)
+		return collect_nested_exists_slots(input, names, slots, start, end);
+	return collect_exists_name_slot(names, input->variable, input->variable_span, slots, start, end) &&
+		(!property_keys || collect_exists_property_slot(expr, names, slots, start, end));
+}
+
+static bool
+collect_exists_property_slot(GqlExpr *expr, const GqlExistsNames *names,
+							 List **slots, const char **start, const char *end)
+{
+	GqlNameSpan span = expr->property_span;
+
+	if (span.bytes == 0 || expr->kind != GQL_EXPR_PROPERTY || OidIsValid(expr->type))
+		return true;
+	if (!expr->pattern_property)
+	{
+		GqlExistsNameKey local = exists_local_name(names, expr->variable);
+
+		/* Keep the inherited name or scope slot fixed; only the property key varies. */
+		if (local.ordinal == 0 &&
+			(names == NULL ||
+			 find_visible_entity(names->ambient->bindings, expr->variable, names->ambient->pattern_end) < 0))
+			return true;
+	}
+	return collect_exists_source_slot((GqlExistsSourceSlot) {
+		.start = span.start, .bytes = span.bytes,
+		.kind = GQL_EXISTS_SOURCE_PROPERTY_KEY, .input.property = expr
+	}, slots, start, end);
+}
+
+static bool
+exists_simple_filter_key(const GqlTest *test)
+{
+	bool		comparison = test->comparison >= GQL_COMPARE_EQ && test->comparison <= GQL_COMPARE_GE;
+	bool		null_test = test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL;
+
+	return !test->inline_condition && test->left->kind == GQL_EXPR_PROPERTY &&
+		(comparison || null_test) &&
+		(test->right_expr == NULL ||
+		 (test->right_expr->kind == GQL_EXPR_COMPOUND &&
+		  test->right_expr->compound->kind == GQL_SCALAR_LITERAL));
+}
+
+static bool
+exists_computed_filter_operand(const GqlExpr *expr)
+{
+	return expr != NULL && expr->kind == GQL_EXPR_COMPOUND &&
+		expr->compound->kind != GQL_SCALAR_LITERAL;
+}
+
+static bool
+find_exists_arithmetic_prefix(GqlScalarExpr *expr, GqlExistsArithmeticPrefix *prefix,
+							  const char **last, bool independent)
+{
+	bool		grouped = expr->arithmetic_group.bytes != 0;
+
+	check_stack_depth();
+	if (expr->nested_value_expression && !grouped)
+		return false;
+	if (grouped && prefix->start == NULL)
+		prefix->start = expr->arithmetic_group.start;
+	if (expr->kind == GQL_SCALAR_LITERAL)
+	{
+		if (expr->value.literal_bytes == 0)
+			return false;
+		if (!expr->value.decimal_integer_literal)
+		{
+			/* Keep old unit shape matches with other spellings of scale-zero literals. */
+			if (!prefix->unit_literals || exists_literal_kind(&expr->value) != GQL_EXISTS_LITERAL_EXACT ||
+				scalar_exact_scale(expr) != 0)
+				return false;
+			prefix->nondecimal_literal = true;
+		}
+		if (prefix->start == NULL)
+			prefix->start = expr->value.literal_start;
+		*last = expr->value.literal_start + expr->value.literal_bytes;
+	}
+	else if (expr->kind == GQL_SCALAR_REFERENCE)
+	{
+		GqlExpr    *ref = expr->reference;
+
+		if (prefix->unit_literals || ref->kind != GQL_EXPR_PROPERTY || ref->operand != NULL ||
+			OidIsValid(ref->type) || ref->variable_span.bytes == 0 || ref->property_span.bytes == 0)
+			return false;
+		/* A single working graph guarantees the same storage coercion across bindings. */
+		if (!prefix->single_graph && prefix->properties != NIL &&
+			!same_name(ref->variable, ((GqlExpr *) linitial(prefix->properties))->variable))
+			return false;
+		if (prefix->start == NULL)
+			prefix->start = ref->variable_span.start;
+		prefix->properties = lappend(prefix->properties, ref);
+		*last = ref->property_span.start + ref->property_span.bytes;
+	}
+	else
+	{
+		/* A prefix may stop at the left of + or -, but not inside a group. */
+		bool		left_prefix = independent && !grouped && arithmetic_has_recursive_left(expr);
+
+		if (expr->arithmetic_start == NULL)
+			return false;
+		if (expr->right == NULL && prefix->start == NULL)
+			prefix->start = expr->arithmetic_start;
+		if (!find_exists_arithmetic_prefix(expr->left, prefix, last, left_prefix) ||
+			(expr->right != NULL && !find_exists_arithmetic_prefix(expr->right, prefix, last, false)))
+			return false;
+		prefix->has_binary |= expr->right != NULL;
+	}
+	if (grouped)
+		*last = expr->arithmetic_group.start + expr->arithmetic_group.bytes;
+	if (independent && expr->arithmetic_start != NULL && prefix->properties != NIL)
+	{
+		prefix->expr = expr;
+		prefix->end = *last;
+		prefix->nproperties = list_length(prefix->properties);
+	}
+	return true;
+}
+
+static const List *
+unit_exists_projections(const GqlQuery *match, List **programs)
+{
+	const char *start = match->procedure_start;
+	ListCell   *cell;
+
+	if (!is_standalone_return(match) || match->is_select || match->grouping != GQL_GROUP_NONE ||
+		match->return_star_position != 0 ||
+		gql_has_page(&match->initial_page) || gql_has_page(&match->input_page) ||
+		gql_has_page(&match->result_page))
+		return NIL;
+	foreach(cell, match->projections)
+	{
+		const GqlExpr *result = lfirst(cell);
+		GqlScalarExpr *scalar;
+		GqlExistsArithmeticPrefix prefix = {.unit_literals = true};
+
+		if (result->kind != GQL_EXPR_COMPOUND)
+			goto reject;
+		scalar = result->compound;
+		if (match->procedure_bytes > 0 && scalar->arithmetic_start != NULL &&
+			find_exists_arithmetic_prefix(scalar, &prefix, &prefix.end, false) && prefix.has_binary)
+		{
+			prefix.expr = scalar;
+			prefix.exact_scale = scalar_exact_scale(scalar);
+			if (collect_exists_arithmetic_prefix(&prefix, NULL, programs, &start,
+												 match->procedure_start + match->procedure_bytes))
+				continue;
+		}
+		if (scalar->kind == GQL_SCALAR_LITERAL ?
+			exists_literal_kind(&scalar->value) == GQL_EXISTS_LITERAL_UNSUPPORTED :
+			!unit_exists_scalar_shape(scalar, NULL, false))
+			goto reject;
+	}
+	return match->projections;
+
+reject:
+	list_free_deep(*programs);
+	*programs = NIL;
+	return NIL;
+}
+
+static const GqlExistsSourceSlot *
+next_unit_exists_program(const List *programs, ListCell **next, const GqlScalarExpr *expr)
+{
+	const GqlExistsSourceSlot *slot = *next != NULL ? lfirst(*next) : NULL;
+
+	if (slot == NULL || slot->input.arithmetic != expr)
+		return NULL;
+	*next = lnext(programs, *next);
+	return slot;
+}
+
+static bool
+same_unit_exists_projections(const GqlExistsProbe *probe, const List *right, const List *programs)
+{
+	const List *left = probe->unit_projections;
+	ListCell   *lprogram = list_head(probe->source_slots);
+	ListCell   *rprogram = list_head(programs);
+	ListCell   *lcell;
+	ListCell   *rcell;
+
+	if (list_length(left) != list_length(right))
+		return false;
+	forboth(lcell, left, rcell, right)
+	{
+		const GqlScalarExpr *lscalar = ((const GqlExpr *) lfirst(lcell))->compound;
+		const GqlScalarExpr *rscalar = ((const GqlExpr *) lfirst(rcell))->compound;
+		const GqlExistsSourceSlot *l = next_unit_exists_program(probe->source_slots, &lprogram, lscalar);
+		const GqlExistsSourceSlot *r = next_unit_exists_program(programs, &rprogram, rscalar);
+
+		if (l != NULL || r != NULL)
+		{
+			if (l == NULL || r == NULL || l->exact_scale != r->exact_scale)
+				return false;
+			if (!l->unit_shape_only && !r->unit_shape_only)
+				continue;
+		}
+		if (lscalar->kind == GQL_SCALAR_LITERAL ?
+			rscalar->kind != GQL_SCALAR_LITERAL ||
+			exists_literal_kind(&lscalar->value) != exists_literal_kind(&rscalar->value) :
+			!unit_exists_scalar_shape(lscalar, rscalar, true))
+			return false;
+	}
+	return true;
+}
+
+static bool
+collect_exists_scalar_operand(GqlScalarExpr *expr, const GqlExistsNames *names,
+							  bool property_keys, bool preserve_scale, bool unit_aggregates,
+							  List **slots, const char **start, const char *end)
+{
+	/* The scoped name matcher only admits implicit MATCH graph sources. */
+	GqlExistsArithmeticPrefix prefix = {.single_graph = names != NULL && names->ambient->single_graph};
+	const char *last = NULL;
+	bool		collected;
+
+	if (expr->arithmetic_start == NULL)
+		return collect_exists_scalar_slots(expr, names, property_keys, unit_aggregates, NULL, slots, start, end);
+	if (find_exists_arithmetic_prefix(expr, &prefix, &last, true) &&
+		prefix.properties == NIL && prefix.has_binary)
+	{
+		/* A whole exact integer expression can vary without any property slots. */
+		prefix.expr = expr;
+		prefix.end = last;
+	}
+	if (prefix.expr != NULL)
+	{
+		/* Discovery may have reached a property in a partially supported later term. */
+		prefix.properties = list_truncate(prefix.properties, prefix.nproperties);
+		/* Uncast properties resolve to either open scalars or JSONB with unknown scale. */
+		prefix.exact_scale = preserve_scale ? scalar_exact_scale(prefix.expr) : -1;
+	}
+	collected = collect_exists_scalar_slots(expr, names, property_keys, unit_aggregates, &prefix, slots, start, end);
+	list_free(prefix.properties);
+	return collected;
+}
+
+static bool
+collect_exists_filter_operand(GqlExpr *expr, const GqlExistsNames *names, bool property_keys,
+							  bool arithmetic, List **slots, const char **start, const char *end)
+{
+	if (arithmetic && exists_computed_filter_operand(expr))
+		return collect_exists_scalar_operand(expr->compound, names, property_keys, false, false, slots, start, end);
+	return collect_exists_expr_slots(expr, names, property_keys, false, slots, start, end);
+}
+
+static bool
+collect_exists_filter_slots(GqlPredicate *predicate, const GqlExistsNames *names, List **slots, int *remaining,
+							const char **start, const char *end)
+{
+	GqlTest    *test;
+	const char *saved_start;
+	bool		arithmetic;
+	bool		computed;
+	int			saved_slots;
+
+	if (predicate == NULL)
+		return true;
+	check_stack_depth();
+	if (predicate->kind != GQL_PREDICATE_TEST)
+		return collect_exists_filter_slots(predicate->data.operands.left, names, slots, remaining, start, end) &&
+			collect_exists_filter_slots(predicate->data.operands.right, names, slots, remaining, start, end);
+	if (--*remaining < 0 || predicate->scalar_terms > GQL_QUERY_MAX_WRITE_TERMS)
+		return false;
+	test = &predicate->data.test;
+	saved_start = *start;
+	saved_slots = list_length(*slots);
+	computed = !test->left->pattern_property &&
+		(exists_computed_filter_operand(test->left) || exists_computed_filter_operand(test->right_expr));
+	/* A map entry is also an equality test, with its computed value on the right. */
+	arithmetic = test->comparison <= GQL_COMPARE_IS_NOT_NULL;
+	if (!collect_exists_filter_operand(test->left, names,
+									   test->left->pattern_property || computed || exists_simple_filter_key(test),
+									   arithmetic, slots, start, end) ||
+		!collect_exists_filter_operand(test->right_expr, names, computed, arithmetic, slots, start, end))
+	{
+		if (names != NULL)
+			return false;
+		*slots = truncate_exists_source_slots(*slots, saved_slots);
+		*start = saved_start;
+	}
+	if (test->right_expr == NULL)
+		return collect_exists_literal_slot(&test->right, slots, start, end);
+	if (test->right_expr->kind == GQL_EXPR_COMPOUND)
+	{
+		GqlScalarExpr *right = test->right_expr->compound;
+
+		if (right->kind == GQL_SCALAR_LITERAL && !right->value.scalar_literal_slot)
+			return collect_exists_literal_slot(&right->value, slots, start, end);
+	}
+	return true;
+}
+
+static bool
+collect_exists_sort_slots(const GqlQuery *match, const GqlExistsNames *names, List **slots,
+						  const char **start, const char *end)
+{
+	ListCell   *cell;
+
+	foreach(cell, match->result_page.order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+		const char *name = key->quoted_name != NULL ? key->quoted_name : key->expr->variable;
+		ListCell   *column;
+
+		if (key->expr->kind != GQL_EXPR_VARIABLE &&
+			(match->return_star_position == 0 || key->quoted_name == NULL))
+			return false;
+		if (match->return_star_position != 0)
+		{
+			GqlExistsNameKey local = exists_local_name(names, name);
+
+			/* The sort key must survive star expansion, not bind to an inherited column. */
+			if (local.ordinal == 0 || local.depth != names->depth ||
+				!collect_exists_name_slot(names, name, key->expr->variable_span, slots, start, end))
+				return false;
+			continue;
+		}
+		foreach(column, match->projections)
+		{
+			const GqlExpr *result = lfirst(column);
+
+			if (same_name(name, result->alias))
+			{
+				/* A bare sort key addresses the result, even if it matches an input name. */
+				if (!collect_exists_result_alias(foreach_current_index(column) + 1,
+												 key->expr->variable_span, slots, start, end))
+					return false;
+				break;
+			}
+		}
+		if (column == NULL)
+			return false;
+	}
+	return true;
+}
+
+static bool
+collect_exists_projection_slots(const GqlQuery *match, const GqlExistsNames *names, List **slots,
+								const char **start, const char *end)
+{
+	ListCell   *cell;
+	bool		unit = use_unit_return_aggregates(match);
+
+	if (match->grouping == GQL_GROUP_EXPLICIT || match->result_page.offset != NULL || match->result_page.limit != NULL)
+		return names == NULL;
+	/* Do not affect expression-based matching of sort keys to RETURN items. */
+	if (names == NULL)
+		foreach(cell, match->result_page.order_by)
+		{
+			const GqlOrderKey *key = lfirst(cell);
+
+			if (key->expr->kind != GQL_EXPR_VARIABLE)
+				return true;
+		}
+	foreach(cell, match->projections)
+	{
+		GqlExpr    *result = lfirst(cell);
+		bool		arithmetic = unit || (!gql_is_vertical_aggregate(result) && !result->unit_scalar);
+
+		if ((names != NULL && !match->implicit_exists_result && result->alias == NULL) ||
+			!collect_exists_expr_slots(result, names, true, arithmetic, slots, start, end))
+			return false;
+		if (names != NULL && result->alias_span.bytes != 0 &&
+			!collect_exists_result_alias(foreach_current_index(cell) + 1,
+										 result->alias_span, slots, start, end))
+			return false;
+	}
+	return names == NULL || collect_exists_sort_slots(match, names, slots, start, end);
+}
+
+static bool
+collect_exists_query_filters(const GqlQuery *match, GqlExistsNames *names, bool include_patterns,
+							 List **slots, int *remaining, const char **start, const char *end)
+{
+	int			first = 0;
+
+	for (int c = 0; c <= match->nmatch_clauses; c++)
+	{
+		const GqlMatchClause *clause = c < match->nmatch_clauses ? &match->match_clauses[c] : NULL;
+		int			next = clause != NULL ? clause->end : match->npatterns;
+
+		/* Inner procedures see the current clause, but never a later MATCH. */
+		if (names != NULL && !collect_exists_local_names(match, names, first, next))
+			return false;
+		for (int i = first; include_patterns && i < next; i++)
+		{
+			const GqlPattern *pattern = &match->patterns[i];
+
+			for (int j = 0; j <= pattern->nedges; j++)
+			{
+				const GqlNodePattern *node = &pattern->nodes[j];
+				const GqlEdgePattern *edge = j < pattern->nedges ? &pattern->edges[j] : NULL;
+
+				if (!collect_exists_name_slot(names, node->name, node->name_span, slots, start, end) ||
+					!collect_exists_label_slot(&node->labels, true, slots, start, end) ||
+					!collect_exists_filter_slots(node->predicate, names, slots, remaining, start, end) ||
+					(edge != NULL &&
+					 (!collect_exists_name_slot(names, edge->name, edge->name_span, slots, start, end) ||
+					  !collect_exists_label_slot(&edge->labels, false, slots, start, end) ||
+					  !collect_exists_filter_slots(edge->predicate, names, slots, remaining, start, end))))
+					return false;
+			}
+		}
+		if (!collect_exists_filter_slots(clause != NULL ? clause->where : match->where,
+										names, slots, remaining, start, end))
+			return false;
+		first = next;
+	}
+	return true;
+}
+
+static bool
+collect_renamed_exists_query_slots(const GqlQuery *match, List **slots, const char **start,
+								   const char *end, const GqlExistsScope *ambient,
+								   const GqlExistsNames *outer)
+{
+	GqlExistsNames names = {.ambient = ambient, .outer = outer, .depth = outer != NULL ? outer->depth + 1 : 0};
+	int			remaining = GQL_FIXED_READ_MAX_FILTERS;
+	bool		fit;
+
+	check_stack_depth();
+	/* Implicit grouping in a unit RETURN is resolved as a per-row projection. */
+	if ((match->grouping != GQL_GROUP_NONE &&
+		 !(match->grouping == GQL_GROUP_IMPLICIT && use_unit_return_aggregates(match))) ||
+		match->result_page.offset != NULL || match->result_page.limit != NULL)
+		return false;
+	fit = collect_exists_query_filters(match, &names, true, slots, &remaining, start, end) &&
+		/* Star excludes inherited names and later candidates of an existing name. */
+		(match->return_star_position == 0 || names.locals != NIL) &&
+		collect_exists_projection_slots(match, &names, slots, start, end);
+	list_free(names.locals);
+	return fit;
+}
+
+static void
+collect_exists_query_slots(const GqlQuery *match, List **slots, const char **start,
+						   const char *end, const GqlExistsScope *ambient)
+{
+	int			remaining = GQL_FIXED_READ_MAX_FILTERS;
+	int			saved_slots = list_length(*slots);
+	const char *saved_start = *start;
+
+	if (ambient != NULL)
+	{
+		if (collect_renamed_exists_query_slots(match, slots, start, end, ambient, NULL))
+			return;
+		/* Do not leave a partial rename if any nested scope could not be checked. */
+		*slots = truncate_exists_source_slots(*slots, saved_slots);
+		*start = saved_start;
+	}
+	if (!collect_exists_query_filters(match, NULL, true, slots, &remaining, start, end))
+	{
+		/* Keep clause-WHERE sharing when pattern slot collection fails. */
+		*slots = truncate_exists_source_slots(*slots, saved_slots);
+		*start = saved_start;
+		remaining = GQL_FIXED_READ_MAX_FILTERS;
+		if (!collect_exists_query_filters(match, NULL, false, slots, &remaining, start, end))
+		{
+			*slots = truncate_exists_source_slots(*slots, saved_slots);
+			*start = saved_start;
+			return;
+		}
+	}
+	saved_slots = list_length(*slots);
+	saved_start = *start;
+	if (!collect_exists_projection_slots(match, NULL, slots, start, end))
+	{
+		*slots = truncate_exists_source_slots(*slots, saved_slots);
+		*start = saved_start;
+	}
+}
+
+static bool
+same_exists_source_span(const char *left, const char *left_end,
+						const char *right, const char *right_end)
+{
+	Assert(left <= left_end && right <= right_end);
+	return left_end - left == right_end - right &&
+		memcmp(left, right, left_end - left) == 0;
+}
+
+static bool
+same_exists_source_body(const GqlQuery *left, const List *left_slots,
+						const GqlQuery *right, const List *right_slots)
+{
+	const char *lstart = left->procedure_start;
+	const char *rstart = right->procedure_start;
+	ListCell   *lcell;
+	ListCell   *rcell;
+
+	if (list_length(left_slots) != list_length(right_slots))
+		return false;
+	/* All source outside compatible parsed inputs must still agree. */
+	forboth(lcell, left_slots, rcell, right_slots)
+	{
+		const GqlExistsSourceSlot *lslot = lfirst(lcell);
+		const GqlExistsSourceSlot *rslot = lfirst(rcell);
+
+		if (lslot->kind != rslot->kind ||
+			!same_exists_source_span(lstart, lslot->start, rstart, rslot->start))
+			return false;
+		if (lslot->kind == GQL_EXISTS_SOURCE_LOCAL_NAME &&
+			(lslot->input.local.depth != rslot->input.local.depth ||
+			 lslot->input.local.ordinal != rslot->input.local.ordinal))
+			return false;
+		if (lslot->kind == GQL_EXISTS_SOURCE_RESULT_ALIAS &&
+			lslot->input.column != rslot->input.column)
+			return false;
+		if (lslot->kind == GQL_EXISTS_SOURCE_ARITHMETIC_PROGRAM &&
+			lslot->exact_scale != rslot->exact_scale)
+			return false;
+		if (lslot->kind == GQL_EXISTS_SOURCE_LITERAL)
+		{
+			const GqlValue *lliteral = lslot->input.literal;
+			const GqlValue *rliteral = rslot->input.literal;
+			GqlExistsLiteralKind kind = exists_literal_kind(lliteral);
+
+			if (kind != exists_literal_kind(rliteral) ||
+				lliteral->scalar_literal_slot != rliteral->scalar_literal_slot ||
+				(lliteral->scalar_literal_slot && kind == GQL_EXISTS_LITERAL_EXACT &&
+				 !same_exists_exact_scale(lliteral, rliteral)))
+				return false;
+		}
+		lstart = lslot->start + lslot->bytes;
+		rstart = rslot->start + rslot->bytes;
+	}
+	return same_exists_source_span(lstart, left->procedure_start + left->procedure_bytes,
+								   rstart, right->procedure_start + right->procedure_bytes);
+}
+
+static void
+mark_exists_variation(bool *flag, List **changes)
+{
+	if (!*flag)
+	{
+		*flag = true;
+		if (changes != NULL)
+			*changes = lappend(*changes, flag);
+	}
+}
+
+static bool
+exists_source_label_slot(GqlExistsSourceKind kind)
+{
+	return kind == GQL_EXISTS_SOURCE_NODE_LABEL || kind == GQL_EXISTS_SOURCE_EDGE_LABEL;
+}
+
+static bool
+exists_source_arithmetic_slot(GqlExistsSourceKind kind)
+{
+	return kind == GQL_EXISTS_SOURCE_ADDITIVE_OP || kind == GQL_EXISTS_SOURCE_MULTIPLICATIVE_OP;
+}
+
+static void
+note_exists_source_variation(GqlExistsProbe *probe, const List *source_slots, List **changes)
+{
+	ListCell   *lcell;
+	ListCell   *rcell;
+	bool		gap_changed = false;
+
+	/* Keep identical label filters on their ordinary indexable planning path. */
+	forboth(lcell, probe->source_slots, rcell, source_slots)
+	{
+		GqlExistsSourceSlot *left = lfirst(lcell);
+		const GqlExistsSourceSlot *right = lfirst(rcell);
+
+		if ((left->kind == GQL_EXISTS_SOURCE_LITERAL || exists_source_label_slot(left->kind)) &&
+			!same_exists_source_span(left->start, left->start + left->bytes,
+									 right->start, right->start + right->bytes))
+		{
+			mark_exists_variation(&probe->varying_source, changes);
+			if (exists_source_label_slot(left->kind))
+			{
+				mark_exists_variation(&left->varying, changes);
+				mark_exists_variation(&probe->uses_label_slots, changes);
+			}
+		}
+		else if (left->kind == GQL_EXISTS_SOURCE_PROPERTY_KEY &&
+				 !same_name(left->input.property->property, right->input.property->property))
+		{
+			mark_exists_variation(&left->varying, changes);
+			mark_exists_variation(&probe->uses_property_slots, changes);
+		}
+		else if (exists_source_arithmetic_slot(left->kind) &&
+				 left->input.arithmetic->kind != right->input.arithmetic->kind)
+		{
+			mark_exists_variation(&left->varying, changes);
+			mark_exists_variation(&probe->uses_arithmetic_slots, changes);
+		}
+		else if (left->kind == GQL_EXISTS_SOURCE_ARITHMETIC_GAP ||
+				 left->kind == GQL_EXISTS_SOURCE_ARITHMETIC_PROGRAM)
+		{
+			gap_changed |= !same_exists_source_span(left->start, left->start + left->bytes,
+												   right->start, right->start + right->bytes);
+			if (left->kind == GQL_EXISTS_SOURCE_ARITHMETIC_PROGRAM)
+			{
+				if (gap_changed)
+				{
+					mark_exists_variation(&left->varying, changes);
+					mark_exists_variation(&probe->uses_arithmetic_programs, changes);
+				}
+				gap_changed = false;
+			}
+		}
+	}
+	Assert(!gap_changed);
+}
+
+static void
+append_exists_label_slot(GqlExistsRun *run, const GqlLabelFilter *labels, bool source_slot)
+{
+	int			count = exists_label_value_count(labels);
+	GqlExistsLabelSlot *slot;
+
+	if (count == 0)
+		return;
+	slot = palloc_object(GqlExistsLabelSlot);
+	*slot = (GqlExistsLabelSlot) {.filter = labels, .program = source_slot || labels->expr != NULL};
+	run->label_slots = lappend(run->label_slots, slot);
+	run->nlabel_values += slot->program ? 1 : count;
+}
+
+static void
+append_unit_exists_scalar_slots(GqlExistsRun *run, GqlScalarExpr *expr)
+{
+	if (expr == NULL)
+		return;
+	check_stack_depth();
+	if (expr->kind == GQL_SCALAR_LITERAL)
+		run->literal_slots = lappend(run->literal_slots, &expr->value);
+	else
+	{
+		append_unit_exists_scalar_slots(run, expr->left);
+		append_unit_exists_scalar_slots(run, expr->right);
+	}
+}
+
+static void
+append_exists_map_slots(GqlExistsRun *run, const GqlPredicate *predicate, List **keys)
+{
+	if (predicate == NULL)
+		return;
+	check_stack_depth();
+	if (predicate->kind == GQL_PREDICATE_TEST)
+	{
+		const GqlTest *pair = &predicate->data.test;
+		GqlExistsSourceSlot *key = palloc_object(GqlExistsSourceSlot);
+
+		*key = (GqlExistsSourceSlot) {.kind = GQL_EXISTS_SOURCE_PROPERTY_KEY, .input.property = pair->left};
+		*keys = lappend(*keys, key);
+		run->property_slots = lappend(run->property_slots, pair->left->property);
+		run->literal_slots = lappend(run->literal_slots, &pair->right_expr->compound->value);
+	}
+	else
+	{
+		append_exists_map_slots(run, predicate->data.operands.left, keys);
+		append_exists_map_slots(run, predicate->data.operands.right, keys);
+	}
+}
+
+static bool
+bare_exists_test(const GqlScalarExpr *test)
+{
+	return test->kind == GQL_SCALAR_REFERENCE && test->reference->kind == GQL_EXPR_EXISTS;
+}
+
+static bool
+unary_exists_guard(const GqlScalarExpr *test)
+{
+	return test->kind == GQL_SCALAR_NOT || test->kind == GQL_SCALAR_IS_TEST;
+}
+
+static GqlScalarExpr *
+first_case_probe(GqlScalarExpr *test, bool guards)
+{
+	if (bare_exists_test(test))
+		return test;
+	if (guards && (test->kind == GQL_SCALAR_AND || test->kind == GQL_SCALAR_OR))
+	{
+		GqlScalarExpr *left;
+
+		check_stack_depth();
+		left = first_case_probe(test->left, true);
+		return left != NULL ? left : first_case_probe(test->right, true);
+	}
+	if (guards && unary_exists_guard(test))
+	{
+		check_stack_depth();
+		return first_case_probe(test->left, true);
+	}
+	return NULL;
+}
+
+static bool
+append_exists_probe(GqlExistsRun *run, const GqlScalarExpr *test, List **changes,
+					const GqlExistsScope *ambient)
+{
+	const GqlPattern *pattern = NULL;
+	const GqlQuery *match;
+	const List *unit;
+	GqlExpr    *expr;
+	GqlExistsProbe *probe;
+	List	   *source_slots = NIL;
+	ListCell   *cell;
+	int			number;
+	int			first_label;
+	int			first_literal;
+	int			first_property;
+	bool		shorthand;
+
+	Assert(bare_exists_test(test));
+	expr = test->reference;
+	match = expr->exists_match;
+	shorthand = !match->optional_match && match->return_star_position == 0 &&
+		(match->projections == NIL || match->implicit_exists_result);
+	unit = unit_exists_projections(match, &source_slots);
+	/* Unit projections match structurally instead of masking the entire body. */
+	/* A detached descendant cannot reference a varying slot in an ancestor's SQL. */
+	if (unit == NIL && match->exists_bodies <= GQL_QUERY_MAX_INLINE_EXISTS &&
+		match->procedure_bytes > 0 && exact_exists_probe(match))
+	{
+		const char *start = match->procedure_start;
+
+		collect_exists_query_slots(match, &source_slots, &start, start + match->procedure_bytes, ambient);
+	}
+	foreach(cell, run->probes)
+	{
+		probe = lfirst(cell);
+		number = foreach_current_index(cell) + 1;
+		if (probe->pattern != NULL)
+		{
+			pattern = shorthand ? fixed_exists_pattern(match, probe->pattern, ambient) : NULL;
+			if (pattern != NULL)
+				goto add_occurrence;
+		}
+		else if (same_exists_operand(probe->expr->exists_match, match))
+			goto add_occurrence;
+		else if (probe->unit_projections != NIL || unit != NIL)
+		{
+			if (probe->unit_projections == NIL || unit == NIL ||
+				!same_unit_exists_projections(probe, unit, source_slots))
+				continue;
+			note_exists_source_variation(probe, source_slots, changes);
+			goto add_occurrence;
+		}
+		else if (probe->source_slots != NIL &&
+				 same_exists_source_body(probe->expr->exists_match, probe->source_slots, match, source_slots))
+		{
+			note_exists_source_variation(probe, source_slots, changes);
+			goto add_occurrence;
+		}
+	}
+	if (list_length(run->probes) == GQL_QUERY_MAX_RESULT_TERMS)
+		goto reject;
+	pattern = shorthand ? fixed_exists_pattern(match, NULL, ambient) : NULL;
+	if (pattern == NULL && !exact_exists_probe(match))
+		goto reject;
+	probe = palloc_object(GqlExistsProbe);
+	*probe = (GqlExistsProbe) {.expr = expr, .pattern = pattern, .unit_projections = unit,
+		.source_slots = pattern == NULL ? source_slots : NIL};
+	run->probes = lappend(run->probes, probe);
+	number = list_length(run->probes);
+
+add_occurrence:
+	first_label = run->nlabel_values;
+	first_literal = list_length(run->literal_slots);
+	first_property = list_length(run->property_slots);
+	run->order = lappend_int(run->order, number);
+	run->label_first = lappend_int(run->label_first, first_label + 1);
+	run->literal_first = lappend_int(run->literal_first, first_literal + 1);
+	run->property_first = lappend_int(run->property_first, first_property + 1);
+	run->arithmetic_first = lappend_int(run->arithmetic_first, list_length(run->arithmetic_slots) + 1);
+	run->arithmetic_program_first = lappend_int(run->arithmetic_program_first,
+											   list_length(run->arithmetic_programs) + 1);
+	if (pattern != NULL)
+	{
+		list_free_deep(source_slots);
+		source_slots = NIL;
+		for (int i = 0; i <= pattern->nedges; i++)
+		{
+			append_exists_label_slot(run, &pattern->nodes[i].labels, false);
+			append_exists_map_slots(run, pattern->nodes[i].predicate, &source_slots);
+		}
+		for (int i = 0; i < pattern->nedges; i++)
+		{
+			append_exists_label_slot(run, &pattern->edges[i].labels, false);
+			append_exists_map_slots(run, pattern->edges[i].predicate, &source_slots);
+		}
+		if (probe->expr == expr)
+			probe->source_slots = source_slots;
+		else
+			note_exists_source_variation(probe, source_slots, changes);
+	}
+	else if (probe->unit_projections != NIL)
+	{
+		ListCell   *program = list_head(source_slots);
+
+		/* Projected literals are total on the unit table; evaluate every computed item. */
+		foreach(cell, unit)
+		{
+			const GqlExpr *result = lfirst(cell);
+			const GqlExistsSourceSlot *slot = next_unit_exists_program(source_slots, &program, result->compound);
+
+			if (slot != NULL)
+				run->arithmetic_programs = lappend(run->arithmetic_programs, slot->input.arithmetic);
+			else if (result->compound->kind != GQL_SCALAR_LITERAL)
+				append_unit_exists_scalar_slots(run, result->compound);
+		}
+	}
+	else if (probe->source_slots != NIL)
+	{
+		Assert(list_length(probe->source_slots) == list_length(source_slots));
+		foreach(cell, source_slots)
+		{
+			const GqlExistsSourceSlot *slot = lfirst(cell);
+
+			if (slot->kind == GQL_EXISTS_SOURCE_LITERAL)
+				run->literal_slots = lappend(run->literal_slots, slot->input.literal);
+			else if (slot->kind == GQL_EXISTS_SOURCE_PROPERTY_KEY)
+				run->property_slots = lappend(run->property_slots, slot->input.property->property);
+			else if (exists_source_arithmetic_slot(slot->kind))
+				run->arithmetic_slots = lappend_int(run->arithmetic_slots, slot->input.arithmetic->kind);
+			else if (slot->kind == GQL_EXISTS_SOURCE_ARITHMETIC_PROGRAM)
+				run->arithmetic_programs = lappend(run->arithmetic_programs, slot->input.arithmetic);
+			else if (exists_source_label_slot(slot->kind))
+				append_exists_label_slot(run, slot->input.labels, true);
+		}
+	}
+	if (probe->expr == expr)
+	{
+		if (pattern != NULL)
+			probe->uses_label_slots = run->nlabel_values > first_label;
+		probe->first_literal = first_literal;
+		probe->nliterals = list_length(run->literal_slots) - first_literal;
+	}
+	else
+		list_free_deep(source_slots);
+	run->count++;
+	return true;
+
+reject:
+	list_free_deep(source_slots);
+	return false;
+}
+
+static void
+truncate_exists_run_list(List **list, int length)
+{
+	if (length == 0)
+		list_free(*list);
+	*list = length == 0 ? NIL : list_truncate(*list, length);
+}
+
+static void
+discard_exists_probes(GqlExistsRun *run, int probes, int occurrences, int labels, int values, int literals,
+					  int properties, int arithmetic, int programs)
+{
+	for (int i = probes; i < list_length(run->probes); i++)
+	{
+		GqlExistsProbe *probe = list_nth(run->probes, i);
+
+		list_free_deep(probe->source_slots);
+		pfree(probe);
+	}
+	for (int i = labels; i < list_length(run->label_slots); i++)
+		pfree(list_nth(run->label_slots, i));
+	truncate_exists_run_list(&run->probes, probes);
+	truncate_exists_run_list(&run->order, occurrences);
+	truncate_exists_run_list(&run->label_first, occurrences);
+	truncate_exists_run_list(&run->label_slots, labels);
+	truncate_exists_run_list(&run->literal_first, occurrences);
+	truncate_exists_run_list(&run->literal_slots, literals);
+	truncate_exists_run_list(&run->property_first, occurrences);
+	truncate_exists_run_list(&run->property_slots, properties);
+	truncate_exists_run_list(&run->arithmetic_first, occurrences);
+	truncate_exists_run_list(&run->arithmetic_slots, arithmetic);
+	truncate_exists_run_list(&run->arithmetic_program_first, occurrences);
+	truncate_exists_run_list(&run->arithmetic_programs, programs);
+	run->count = occurrences;
+	run->nlabel_values = values;
+}
+
+static bool
+append_exists_guard(GqlExistsRun *run, const GqlScalarExpr *test, List **changes,
+					const GqlExistsScope *ambient)
+{
+	check_stack_depth();
+	if (bare_exists_test(test))
+		return append_exists_probe(run, test, changes, ambient);
+	if (unary_exists_guard(test))
+		return append_exists_guard(run, test->left, changes, ambient);
+	if (test->kind == GQL_SCALAR_AND || test->kind == GQL_SCALAR_OR)
+		return append_exists_guard(run, test->left, changes, ambient) &&
+			append_exists_guard(run, test->right, changes, ambient);
+	return !scalar_has_exists(test);
+}
+
+static bool
+append_exists_arm(GqlExistsRun *run, const GqlScalarExpr *test, const GqlExistsScope *ambient)
+{
+	int			probes = list_length(run->probes);
+	int			occurrences = run->count;
+	int			labels = list_length(run->label_slots);
+	int			values = run->nlabel_values;
+	int			literals = list_length(run->literal_slots);
+	int			properties = list_length(run->property_slots);
+	int			arithmetic = list_length(run->arithmetic_slots);
+	int			programs = list_length(run->arithmetic_programs);
+	List	   *changes = NIL;
+	bool		fit;
+
+	if (bare_exists_test(test))
+		return append_exists_probe(run, test, NULL, ambient);
+	fit = append_exists_guard(run, test, &changes, ambient);
+	if (!fit)
+	{
+		ListCell   *cell;
+
+		/* Do not leave a partial arm in the run after exceeding its plan budget. */
+		foreach(cell, changes)
+			*(bool *) lfirst(cell) = false;
+		discard_exists_probes(run, probes, occurrences, labels, values, literals, properties, arithmetic, programs);
+	}
+	list_free(changes);
+	return fit;
+}
+
+static void
+append_exists_step(GqlExistsRun *run, GqlExistsStep kind, int operand)
+{
+	run->steps = lappend_int(run->steps, kind);
+	run->steps = lappend_int(run->steps, operand);
+}
+
+static void
+schedule_exists_guard(GqlExistsRun *run, GqlScalarExpr *test, int *occurrence)
+{
+	check_stack_depth();
+	if (bare_exists_test(test))
+	{
+		test->reference->exists_run_member = ++*occurrence > 1;
+		append_exists_step(run, GQL_EXISTS_STEP_TEST, -*occurrence);
+	}
+	else if (!scalar_has_exists(test))
+	{
+		run->scalar_tests = lappend(run->scalar_tests, test);
+		append_exists_step(run, GQL_EXISTS_STEP_TEST, list_length(run->scalar_tests));
+	}
+	else if (unary_exists_guard(test))
+	{
+		schedule_exists_guard(run, test->left, occurrence);
+		if (test->kind == GQL_SCALAR_NOT)
+			append_exists_step(run, GQL_EXISTS_STEP_NOT, 0);
+		else
+			append_exists_step(run, GQL_EXISTS_STEP_IS_TEST, test->comparison);
+	}
+	else
+	{
+		bool		and = test->kind == GQL_SCALAR_AND;
+		int			target;
+
+		Assert(and || test->kind == GQL_SCALAR_OR);
+		schedule_exists_guard(run, test->left, occurrence);
+		append_exists_step(run, and ? GQL_EXISTS_STEP_SKIP_AND : GQL_EXISTS_STEP_SKIP_OR, 0);
+		target = list_length(run->steps) - 1;
+		schedule_exists_guard(run, test->right, occurrence);
+		append_exists_step(run, and ? GQL_EXISTS_STEP_AND : GQL_EXISTS_STEP_OR, 0);
+		lfirst_int(list_nth_cell(run->steps, target)) = list_length(run->steps) + 1;
+	}
+}
+
+static bool
+shareable_sql_exists_result(const GqlScalarExpr *expr, int *remaining)
+{
+	check_stack_depth();
+	for (; expr != NULL; expr = gql_scalar_tail(expr))
+	{
+		if (--*remaining < 0)
+			return false;
+		switch (expr->kind)
+		{
+			case GQL_SCALAR_REFERENCE:
+				return expr->reference->kind == GQL_EXPR_VARIABLE;
+			case GQL_SCALAR_LITERAL:
+				return untyped_null_literal(expr) || expr->value.bound_reference ||
+					scalar_natural_type(expr) == BOOLOID;
+			case GQL_SCALAR_CASE_OPERAND:
+				return true;
+			case GQL_SCALAR_COMPARE:
+				if (expr->comparison != GQL_COMPARE_EQ && expr->comparison != GQL_COMPARE_NE)
+					return false;
+				break;
+			case GQL_SCALAR_IS_TEST:
+				if (expr->comparison != GQL_COMPARE_IS_NULL && expr->comparison != GQL_COMPARE_IS_NOT_NULL)
+					return false;
+				break;
+			case GQL_SCALAR_CASE:
+			case GQL_SCALAR_SIMPLE_CASE:
+			case GQL_SCALAR_COALESCE:
+			case GQL_SCALAR_NULLIF:
+			case GQL_SCALAR_AND:
+			case GQL_SCALAR_OR:
+			case GQL_SCALAR_NOT:
+				break;
+			default:
+				return false;
+		}
+		if (!shareable_sql_exists_result(expr->left, remaining) ||
+			(expr->otherwise != NULL && !shareable_sql_exists_result(expr->right, remaining)))
+			return false;
+	}
+	return true;
+}
+
+/* Preserve the native SQL carrier and reuse only identical result expressions. */
+static int
+exists_sql_result_slot(const List *results, GqlScalarExpr *expr)
+{
+	ListCell   *cell;
+	int			remaining = GQL_QUERY_MAX_WRITE_TERMS;
+
+	if (!shareable_sql_exists_result(expr, &remaining))
+		return 0;
+	foreach(cell, results)
+		if (equivalent_scalar_expr(lfirst(cell), expr))
+			return foreach_current_index(cell) + 1;
+	return list_length(results) < GQL_FIXED_READ_MAX_PATTERNS ? list_length(results) + 1 : 0;
+}
+
+static const GqlExistsRun *
+sql_case_run(const GqlScalarExpr *arm)
+{
+	const GqlExistsRun *run = arm->left->kind == GQL_SCALAR_REFERENCE ?
+		arm->left->reference->exists_run : NULL;
+
+	return run != NULL && run->sql_results != NIL ? run : NULL;
+}
+
+static int
+compact_exists_scalar_runs(GqlScalarExpr *expr, GqlExistsDispatch mode, const GqlExistsScope *ambient)
+{
+	int			runs = 0;
+
+	check_stack_depth();
+	for (; expr != NULL; expr = gql_scalar_tail(expr))
+	{
+		GqlScalarExpr *next_arm = expr;
+		GqlExistsDispatch child_mode = mode;
+		bool		guards = mode == GQL_EXISTS_GUARD_RESULTS;
+		GqlScalarExpr *first_probe = expr->kind == GQL_SCALAR_CASE && expr->continues_conditional ?
+			first_case_probe(expr->left, guards) : NULL;
+		GqlExistsRun probes = {0};
+
+		if (first_probe != NULL && append_exists_arm(&probes, expr->left, ambient))
+		{
+			GqlScalarExpr *last = expr;
+			bool		same_result = first_probe == expr->left;
+			bool		scheduled = !same_result;
+			bool		sql_results = mode == GQL_EXISTS_SQL_RESULTS &&
+				exists_sql_result_slot(NIL, expr->right) != 0;
+
+			if (sql_results)
+			{
+				probes.sql_results = list_make1(expr->right);
+				probes.result_order = list_make1_int(1);
+			}
+
+			/* Share the plan, not the truth value: try every reached arm in order. */
+			while (last->continues_conditional)
+			{
+				GqlScalarExpr *next = last->otherwise;
+				GqlScalarExpr *arm = next;
+				GqlScalarExpr *probe;
+				bool		stable;
+				int			slot;
+
+				if (guards)
+					while (arm->kind == GQL_SCALAR_CASE && arm->continues_conditional &&
+						   !scalar_has_exists(arm->left))
+						arm = arm->otherwise;
+				probe = arm->kind == GQL_SCALAR_CASE ? first_case_probe(arm->left, guards) : NULL;
+				if (probe == NULL)
+					break;
+				stable = same_result && next == arm && probe == arm->left && same_stable_scalar(expr->right, arm->right);
+				slot = sql_results ? exists_sql_result_slot(probes.sql_results, arm->right) : 0;
+				if ((!stable && mode != GQL_EXISTS_SCALAR_RESULTS && !guards && slot == 0) ||
+					!append_exists_arm(&probes, arm->left, ambient))
+					break;
+				if (sql_results)
+				{
+					Assert(slot > 0);
+					if (slot > list_length(probes.sql_results))
+						probes.sql_results = lappend(probes.sql_results, arm->right);
+					probes.result_order = lappend_int(probes.result_order, slot);
+				}
+				scheduled |= next != arm || probe != arm->left;
+				same_result = stable;
+				last = arm;
+			}
+			if (same_result)
+			{
+				list_free(probes.sql_results);
+				list_free(probes.result_order);
+				probes.sql_results = NIL;
+				probes.result_order = NIL;
+			}
+			if (last != expr)
+			{
+				GqlExistsRun *run = palloc_object(GqlExistsRun);
+
+				*run = probes;
+				run->selects_arm = !same_result;
+				first_probe->reference->exists_run = run;
+				runs |= same_result ? GQL_EXISTS_RUN_STABLE : GQL_EXISTS_RUN_INDEXED;
+				if (same_result)
+				{
+					expr->otherwise = last->otherwise;
+					expr->continues_conditional = last->continues_conditional;
+				}
+				else
+				{
+					int			occurrence = 0;
+
+					for (GqlScalarExpr *arm = expr;; arm = arm->otherwise)
+					{
+						run->arm_count++;
+						if (scheduled)
+						{
+							schedule_exists_guard(run, arm->left, &occurrence);
+							append_exists_step(run, GQL_EXISTS_STEP_WHEN, run->arm_count);
+						}
+						else if (arm != expr)
+							arm->left->reference->exists_run_member = true;
+						if (arm != expr && arm->otherwise != NULL)
+							runs |= compact_exists_scalar_runs(arm->right, mode, ambient);
+						if (arm == last)
+							break;
+					}
+					Assert(!scheduled || occurrence == run->count);
+					next_arm = last;
+				}
+			}
+			else
+				discard_exists_probes(&probes, 0, 0, 0, 0, 0, 0, 0, 0);
+		}
+		/* Do not introduce indexed evaluation into a wrapper that needs ordinary SQL. */
+		if ((child_mode == GQL_EXISTS_SCALAR_RESULTS || child_mode == GQL_EXISTS_GUARD_RESULTS) &&
+			expr->kind != GQL_SCALAR_CASE && expr->kind != GQL_SCALAR_SIMPLE_CASE &&
+			expr->kind != GQL_SCALAR_COALESCE && expr->kind != GQL_SCALAR_COMPARE &&
+			expr->kind != GQL_SCALAR_IS_TEST && expr->kind != GQL_SCALAR_NOT &&
+			expr->kind != GQL_SCALAR_AND && expr->kind != GQL_SCALAR_OR &&
+			!(expr->kind == GQL_SCALAR_PROPERTY &&
+			  !OidIsValid(element_reference_type(scalar_natural_type(expr->left))) &&
+			  !scalar_returns_reference_carrier(expr->left)) &&
+			!(expr->kind == GQL_SCALAR_NULLIF &&
+			  !OidIsValid(element_reference_type(scalar_natural_type(expr->left))) &&
+			  !scalar_returns_reference_carrier(expr->left) &&
+			  !OidIsValid(element_reference_type(scalar_natural_type(expr->right))) &&
+			  !scalar_returns_reference_carrier(expr->right)))
+			child_mode = GQL_EXISTS_STABLE_RESULT;
+		runs |= compact_exists_scalar_runs(expr->left, child_mode, ambient);
+		if (expr->otherwise != NULL)
+			runs |= compact_exists_scalar_runs(expr->right, child_mode, ambient);
+		expr = next_arm;
+	}
+	return runs;
+}
+
+static int
+compact_exists_runs(GqlScalarExpr *expr, GqlExistsDispatch mode,
+					const GqlQuery *query, const GqlBindings *bindings)
+{
+	GqlExistsScope ambient = {.query = query, .bindings = bindings,
+		.pattern_end = exists_ambient_pattern_end(query, bindings), .single_graph = true};
+
+	/* SELECT sources can introduce inherited bindings with different property storage. */
+	for (const GqlQuery *scope = query; scope != NULL; scope = scope->ambient_query)
+		if (scope->is_select)
+		{
+			ambient.single_graph = false;
+			break;
+		}
+	return compact_exists_scalar_runs(expr, mode, &ambient);
+}
+
+static void
+resolve_staged_scalar_inputs(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+							 GqlScalarExpr *scalar, Oid graphid, GqlExpressionUse use, int position,
+							 bool input_sort)
+{
+	GqlExpressionUse left;
+	GqlExpressionUse right;
+	GqlExpressionUse otherwise;
+	bool		reference_property;
+
+	if (scalar == NULL)
+		return;
+	check_stack_depth();
+	if (scalar->kind == GQL_SCALAR_REFERENCE)
+	{
+		GqlExpr    *ref = scalar->reference;
+
+		if (ref->kind == GQL_EXPR_EXISTS)
+		{
+			resolve_exists_match(query, bindings, plan, ref, graphid);
+			if (!input_sort)
+				query->has_result_exists = true;
+			return;
+		}
+		resolve_aggregate_scope(query, bindings, ref);
+		ref->order_key |= input_sort;
+		ref->unit_sort_aggregate = input_sort && gql_is_vertical_aggregate(ref);
+		resolve_result_expr(query, bindings, plan, ref, graphid,
+							ref->kind == GQL_EXPR_COMPOUND && use == GQL_USE_PROJECTION ?
+							GQL_USE_OPEN_SCALAR : use);
+		if (use != GQL_USE_PROJECTION &&
+			((ref->kind == GQL_EXPR_AGGREGATE && (ref->nested_edge_group || ref->group_levels != 0)) ||
+			 (ref->kind != GQL_EXPR_AGGREGATE &&
+			  ref->scalar_program == NULL && ref->wide_result_sql == NULL && !row_scalar_reference(ref, graphid))))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("a compound GQL row expression requires scalar references"),
+					 internalerrquery(query->source),
+					 internalerrposition(ref->position)));
+		return;
+	}
+	reference_property = resolve_scalar_property(query, bindings, scalar, use,
+												 input_sort || plan->unit_return_aggregates);
+	lower_fixed_scalar_element_tests(query, bindings, scalar, input_sort || plan->unit_return_aggregates);
+	left = reference_property ? GQL_USE_OPEN_SCALAR : scalar_child_use(scalar, true);
+	right = scalar_child_use(scalar, false);
+	otherwise = scalar->kind == GQL_SCALAR_CASE ? GQL_USE_OPEN_SCALAR : GQL_USE_OPERAND;
+	if (use == GQL_USE_PROJECTION)
+	{
+		/* Only reference-valued arms and comparands need images. */
+		if (!scalar_nullif_is_null_typed(scalar))
+			right = GQL_USE_PROJECTION;
+		if (scalar->kind == GQL_SCALAR_COALESCE || scalar->kind == GQL_SCALAR_NULLIF)
+			left = GQL_USE_PROJECTION;
+		if (scalar->kind == GQL_SCALAR_CASE)
+			otherwise = GQL_USE_PROJECTION;
+	}
+	resolve_staged_scalar_inputs(query, bindings, plan, scalar->left, graphid, left, position, input_sort);
+	if (scalar->kind == GQL_SCALAR_SIMPLE_CASE && scalar->reference != NULL)
+	{
+		scalar->reference->order_key |= input_sort;
+		resolve_result_expr(query, bindings, plan, scalar->reference, graphid,
+							right == GQL_USE_PROJECTION ? GQL_USE_OPEN_SCALAR : right);
+	}
+	else
+		resolve_staged_scalar_inputs(query, bindings, plan, scalar->right, graphid, right, position, input_sort);
+	resolve_staged_scalar_inputs(query, bindings, plan, scalar->otherwise, graphid, otherwise, position, input_sort);
+	if (reference_property)
+		resolve_reference_property(query, scalar);
+	resolve_open_scalar_result(query, scalar, use, position);
+}
+
+static void
+resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+							 GqlExpr *expr, Oid graphid, GqlExpressionUse use,
+							 bool typed_aggregate_operand)
 {
 	GqlExpr    *operand = expr->operand;
+	bool		projection = use == GQL_USE_PROJECTION;
 	bool		extremum;
+	bool		jsonb_extremum;
+	bool		request_numeric_input;
+	bool		open_operand;
+	bool		unit = expr->unit_sort_aggregate || (plan != NULL && plan->unit_return_aggregates);
+	bool		initial_sort = (expr->order_key || expr->unit_sort_aggregate) &&
+		bindings->count == bindings->first_local;
+	GqlExpressionUse scalar_use = use == GQL_USE_OPEN_SCALAR ? use : GQL_USE_OPERAND;
+	bool		result_stage;
 
+	check_stack_depth();
+	if (operand != NULL)
+	{
+		operand->order_key |= expr->order_key;
+		operand->unit_sort_aggregate |= expr->unit_sort_aggregate;
+	}
+	if (plan != NULL && gql_is_vertical_aggregate(expr) && operand != NULL)
+		plan->has_nullable_set_function = true;
+
+	/* Default only the result type, not its conditional arms or comparands (§21.2). */
+	if (projection && !query->is_select && expr->kind == GQL_EXPR_COMPOUND &&
+		expr->compound->request_semantics)
+		expr->compound->default_null_type = true;
+
+	if ((projection || expr->order_key || list_member_ptr(query->group_by, expr)) &&
+		!query->is_select && can_stage_fixed_predicates(query) &&
+		(use_unit_return_aggregates(query) ||
+		 (query->grouping == GQL_GROUP_NONE && projection &&
+		  !query->distinct && !ordered_result_item(query, expr))))
+		scalar_use = GQL_USE_OPEN_SCALAR;
+
+	result_stage = query->projections != NIL &&
+		!expr->deferred_sort_key && !expr->unit_sort_aggregate && !initial_sort &&
+		bindings->visible_pattern_end == 0 &&
+		!((expr->order_key || expr->unit_sort_aggregate) && query->batched_input_order);
+
+	if (expr->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS && expr->scalar_program == NULL &&
+		expr->wide_result_sql == NULL)
+	{
+		const GqlExpr *fallback;
+		const char *row = query->projections == NIL || initial_sort ? NULL :
+			bindings->visible_pattern_end != 0 ||
+			((expr->order_key || expr->unit_sort_aggregate) && query->batched_input_order) ? "w" : "i";
+		const char *unit_row_guard = initial_sort ? (plan != NULL ? plan->exists_row_guard : NULL) :
+			row == NULL ? NULL :
+			strcmp(row, "w") == 0 ?
+			"(w.* IS DISTINCT FROM NULL) IS NOT NULL" :
+			"(i.* IS DISTINCT FROM NULL) IS NOT NULL";
+		int			remaining = GQL_QUERY_MAX_RESULT_TERMS;
+		bool		procedures;
+		bool		hybrid_procedures;
+		bool		fixed_request = can_outline_exists(query, plan);
+		bool		identity_result = expr->type == graphid;
+
+		if (!projection && expr->order_key && !fixed_request)
+			wide_result_error(query, expr);
+		prepare_mixed_references(query, bindings, expr->compound, unit);
+		compact_exists_runs(expr->compound,
+							!expr->order_key || expr->deferred_sort_key || expr->unit_sort_aggregate ?
+							GQL_EXISTS_GUARD_RESULTS : GQL_EXISTS_SCALAR_RESULTS, query, bindings);
+		fallback = scalar_exists_fallback(expr->compound);
+		if (!scalar_procedures_fit(expr->compound, &remaining))
+		{
+			if (!fixed_request)
+				wide_result_error(query, expr);
+			outline_scalar_procedures(expr->compound);
+		}
+		procedures = remaining < GQL_QUERY_MAX_RESULT_TERMS;
+		hybrid_procedures = procedures && (fallback == NULL || remaining != GQL_QUERY_MAX_RESULT_TERMS - 1);
+		/* Source matching does not collect slots in wide projections or input sort keys. */
+		resolve_row_scalar_internal(query, bindings, expr, graphid,
+									procedures || expr->unit_scalar || expr->deferred_sort_key ? plan : NULL, scalar_use,
+									(identity_result || hybrid_procedures) && fixed_request);
+		/* Lower the aggregate operand before caching its SQL carrier. */
+		if (typed_aggregate_operand)
+			type_aggregate_operand(expr);
+		if (identity_result)
+		{
+			GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+				.row = !query->batched_fixed_match ? NULL : row,
+				.first = bindings->first_local, .end = bindings->count};
+
+			Assert(scalar_natural_type(expr->compound) == graphid);
+			expr->wide_result_sql = plan_compiled_matched_scalar(query, plan, expr, true, unit_row_guard,
+																 packed.row != NULL || bindings->packed_ambient ?
+																 &packed : NULL);
+			if (expr->wide_result_sql == NULL)
+				wide_result_error(query, expr);
+			if (result_stage)
+				query->has_hybrid_result = true;
+			expr->type = graphid;
+		}
+		else if (!expr->deferred_sort_key && (hybrid_procedures || !plan_scalar_program(plan, expr, fallback)))
+		{
+			GqlScalarKind kind = expr->compound->kind;
+			bool		references = !procedures && plan->request_semantics &&
+				scalar_has_bound_reference(expr->compound);
+			bool		matched_case = plan->request_semantics && kind == GQL_SCALAR_SIMPLE_CASE &&
+				matched_json_choice(expr->compound->left);
+			GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+				.row = !query->batched_fixed_match ? NULL : row,
+				.first = bindings->first_local, .end = bindings->count};
+
+			/* Captures and open values may need the hybrid path without EXISTS. */
+			if (!procedures && !fixed_request && !references && !matched_case &&
+				(!expr->map_property ||
+				 (kind != GQL_SCALAR_CASE && kind != GQL_SCALAR_SIMPLE_CASE &&
+				  kind != GQL_SCALAR_COALESCE)))
+				wide_result_error(query, expr);
+			/* The result stage carries the packed working fields on i; input sorts carry w. */
+			plan_hybrid_scalar(query, plan, expr, unit_row_guard,
+							   packed.row != NULL || bindings->packed_ambient ? &packed : NULL);
+			if (result_stage)
+				query->has_hybrid_result = true;
+		}
+		expr->row_scalar |= expr->scalar_program != NULL;
+		query->has_row_scalar |= expr->row_scalar;
+		if (result_stage)
+			query->has_result_exists |= procedures;
+		return;
+	}
+
+	if (staged_result_scalar(expr))
+	{
+		bool		image = expr->element_graph != NULL;
+
+		GqlExpressionUse result_use = image ? GQL_USE_PROJECTION : scalar_use;
+
+		Assert(image || expr->unit_scalar || plan->unit_return_aggregates ||
+			   expr->has_horizontal_aggregate || expr->scalar_program != NULL);
+		if (expr->scalar_program != NULL)
+		{
+			const GqlScalarProgram *program = expr->scalar_program;
+			ListCell   *cell;
+
+			foreach(cell, program->element_results)
+				resolve_staged_scalar_inputs(query, bindings, plan, lfirst(cell), graphid,
+											 result_use, expr->position, false);
+			resolve_staged_scalar_inputs(query, bindings, plan, program->element_else, graphid,
+										 result_use, expr->position, false);
+		}
+		else
+			resolve_staged_scalar_inputs(query, bindings, plan, expr->compound, graphid,
+										 result_use, expr->position, false);
+		if (!image)
+		{
+			expr->type = scalar_operator_type(expr->compound);
+			expr->map_property = scalar_is_open_value(expr->compound);
+		}
+		return;
+	}
+	if (expr->kind == GQL_EXPR_COMPOUND && scalar_has_exists(expr->compound))
+	{
+		Assert(plan != NULL);
+		if (!can_stage_fixed_predicates(query))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("GQL EXISTS in a result expression or input sort requires a fixed, non-selective read"),
+					 internalerrquery(query->source),
+					 internalerrposition(expr->position)));
+		resolve_row_scalar(query, bindings, expr, graphid, plan, scalar_use);
+		query->has_row_scalar |= expr->row_scalar;
+		if (result_stage)
+			query->has_result_exists |= expr->row_scalar;
+		return;
+	}
+	if (expr->kind == GQL_EXPR_COMPOUND && is_standalone_return(query) && query->ambient_query == NULL)
+	{
+		if (scalar_has_bound_reference(expr->compound))
+		{
+			resolve_row_scalar_inputs(query, bindings, expr, expr->compound, graphid, NULL, scalar_use, NULL);
+			expr->type = scalar_operator_type(expr->compound);
+			expr->map_property = scalar_is_open_value(expr->compound);
+		}
+		else
+			resolve_unit_scalar(query, bindings, expr);
+		return;
+	}
+	if (expr->kind == GQL_EXPR_COMPOUND && query->mutation == GQL_MUTATION_NONE &&
+		!compound_uses_group(bindings, expr->compound))
+	{
+		resolve_row_scalar(query, bindings, expr, graphid, NULL, scalar_use);
+		query->has_row_scalar |= expr->row_scalar;
+		return;
+	}
 	if (expr->kind == GQL_EXPR_COMPOUND && supports_typed_group_results(query))
 	{
 		int			binding = require_compound_group(query, bindings, expr);
@@ -990,13 +6220,14 @@ resolve_result_expr(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid g
 	}
 	if (expr->kind != GQL_EXPR_AGGREGATE)
 	{
-		if (supports_typed_group_results(query) && group_member_kind(expr->kind))
+		if (supports_typed_group_results(query) && gql_is_group_member_kind(expr->kind))
 		{
 			int			binding = find_entity(bindings, expr->variable);
 
 			if (binding >= 0 && bindings->entities[binding].scope != GQL_BIND_SINGLETON)
 			{
-				resolve_expression(query, bindings, expr, graphid, binding, projection);
+				resolve_expression(query, bindings, expr, graphid, binding,
+								   projection ? GQL_USE_PROJECTION : GQL_USE_OPERAND);
 				set_group_source(expr, bindings, binding);
 				expr->elementwise = true;
 				expr->member_type = expr->type;
@@ -1009,51 +6240,320 @@ resolve_result_expr(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid g
 		}
 		if (!projection && list_member_ptr(query->group_by, expr))
 			use_result_list_identity(query, expr);
-		resolve_expression(query, bindings, expr, graphid, -1, projection);
+		resolve_expression(query, bindings, expr, graphid, -1,
+						   projection ? GQL_USE_PROJECTION : scalar_use);
 		return;
 	}
+	extremum = expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX;
+	request_numeric_input = (expr->aggregate == GQL_AGG_SUM || expr->aggregate == GQL_AGG_AVG) &&
+		can_stage_fixed_predicates(query) && request_reference_diagnostics(query);
+	if (request_numeric_input && operand != NULL)
+	{
+		const GqlScalarExpr ref = {
+			.kind = GQL_SCALAR_REFERENCE, .reference = operand, .position = operand->position
+		};
+
+		check_fixed_element_scalar_operand(query, bindings,
+			operand->kind == GQL_EXPR_COMPOUND ? operand->compound : &ref, NUMERICOID, false);
+	}
+	/* Annotate open operands before checking the declared SUM/AVG input type. */
+	open_operand = request_numeric_input ||
+		(extremum && (projection || expr->order_key || use == GQL_USE_OPEN_SCALAR) &&
+		 !expr->horizontal && can_stage_fixed_predicates(query) &&
+		 (expr->unit_sort_aggregate || use_unit_return_aggregates(query)));
 	if (operand != NULL && operand->horizontal)
-		resolve_result_expr(query, bindings, operand, graphid, false);
+		resolve_result_expr(query, bindings, plan, operand, graphid, GQL_USE_OPERAND);
 	else if (operand != NULL && operand->kind == GQL_EXPR_COMPOUND)
 	{
-		Assert(expr->horizontal);
-		resolve_compound_members(query, bindings, operand->compound, graphid);
-		operand->type = scalar_operator_type(operand->compound);
+		if (expr->horizontal)
+		{
+			resolve_compound_members(query, bindings, operand->compound, graphid);
+			operand->type = scalar_operator_type(operand->compound);
+		}
+		else
+		{
+			bool		fixed_count = expr->aggregate == GQL_AGG_COUNT && !query->is_select &&
+				can_stage_fixed_predicates(query);
+
+			if (extremum && unit && !staged_result_scalar(operand) &&
+				!query->is_select && can_stage_fixed_predicates(query) &&
+				(projection || expr->element_id_result))
+			{
+				const GqlBinding *domain = NULL;
+				List	   *refs = NIL;
+
+				if (expr->element_id_result && operand->type == graphid)
+				{
+					if (operand->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+					{
+						int			remaining = GQL_QUERY_MAX_RESULT_TERMS;
+
+						compact_exists_runs(operand->compound,
+											!expr->order_key || expr->deferred_sort_key || expr->unit_sort_aggregate ?
+											GQL_EXISTS_GUARD_RESULTS : GQL_EXISTS_SCALAR_RESULTS, query, bindings);
+						if (!scalar_procedures_fit(operand->compound, &remaining))
+							outline_scalar_procedures(operand->compound);
+					}
+					resolve_row_scalar_internal(query, bindings, operand, graphid,
+												plan, GQL_USE_OPEN_SCALAR, true);
+					if (result_stage && scalar_has_exists(operand->compound))
+						query->has_result_exists = true;
+					operand->type = expr->compiled_unit_set &&
+						request_reference_diagnostics(query) ? graphid : INT8OID;
+					expr->type = operand->type;
+					return;
+				}
+				if (collect_fixed_element_results(query, bindings, operand->compound, false, &domain, &refs) &&
+					domain != NULL)
+				{
+					lower_fixed_reference_list(refs);
+					list_free(refs);
+					operand->type = graphid;
+					if (expr->compiled_unit_set && expr->element_id_result &&
+						request_reference_diagnostics(query))
+					{
+						/* Keep the identity type and raw AST for compiled consumers. */
+						if (operand->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+						{
+							int			remaining = GQL_QUERY_MAX_RESULT_TERMS;
+
+							compact_exists_runs(operand->compound,
+												!expr->order_key || expr->deferred_sort_key || expr->unit_sort_aggregate ?
+												GQL_EXISTS_GUARD_RESULTS : GQL_EXISTS_SCALAR_RESULTS, query, bindings);
+							if (!scalar_procedures_fit(operand->compound, &remaining))
+								outline_scalar_procedures(operand->compound);
+						}
+						resolve_row_scalar_internal(query, bindings, operand, graphid,
+													plan, GQL_USE_OPEN_SCALAR, true);
+						if (result_stage && scalar_has_exists(operand->compound))
+							query->has_result_exists = true;
+						operand->type = graphid;
+					}
+					else
+					{
+						resolve_result_expr(query, bindings, plan, operand, graphid, GQL_USE_OPEN_SCALAR);
+						operand->type = INT8OID;
+						if (operand->wide_result_sql != NULL)
+							operand->wide_result_sql = psprintf("%s::pg_catalog.int8", operand->wide_result_sql);
+					}
+					expr->type = operand->type;
+					if (projection && !expr->element_id_result)
+					{
+						expr->element_graph = domain->graph;
+						expr->element_node = domain->node;
+						expr->type = gql_type_oid(element_value_type(domain->graph, domain->node));
+					}
+					return;
+				}
+				list_free(refs);
+			}
+			if (fixed_count &&
+				lower_fixed_conditional_element_ids(query, bindings, operand->compound, NULL, false))
+				operand->type = graphid;
+			if (expr->compiled_unit_set && operand->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
+				scalar_has_exists(operand->compound) && can_outline_exists(query, plan))
+				resolve_row_scalar_internal(query, bindings, operand, graphid, plan,
+											(open_operand || fixed_count) ? GQL_USE_OPEN_SCALAR : GQL_USE_OPERAND,
+											true);
+			resolve_result_expr_internal(query, bindings, plan, operand, graphid,
+										 (open_operand || fixed_count) ? GQL_USE_OPEN_SCALAR : GQL_USE_OPERAND,
+										 expr->aggregate != GQL_AGG_COUNT);
+			/* Keep graph-free unit operands inside their enclosing scalar branch. */
+			if (plan != NULL && plan->request_semantics && unit &&
+				is_standalone_return(query) && query->ambient_query == NULL)
+			{
+				operand->row_scalar = true;
+				query->has_row_scalar = true;
+			}
+		}
 	}
 	else if (expr->horizontal && operand->kind != GQL_EXPR_VARIABLE && operand->kind != GQL_EXPR_PROPERTY)
-		resolve_expression(query, bindings, operand, graphid, expr->binding, false);
+		resolve_expression(query, bindings, operand, graphid, expr->binding, GQL_USE_OPERAND);
 	if (expr->aggregate == GQL_AGG_COUNT)
 	{
 		expr->type = aggregate_result_type(expr, INT8OID);
-		if (operand != NULL && !expr->horizontal && !operand->horizontal)
+		if (operand != NULL && !expr->horizontal && !operand->horizontal &&
+			operand->kind != GQL_EXPR_COMPOUND)
 		{
 			use_result_list_identity(query, operand);
 			/* A singleton element is counted by its identity. */
-			if (operand->kind == GQL_EXPR_VARIABLE)
-				operand->kind = GQL_EXPR_GRAPH_ID;
-			resolve_expression(query, bindings, operand, graphid, -1, false);
+			if (operand->kind == GQL_EXPR_VARIABLE && query->select_input == NULL)
+			{
+				const GqlQuery *owner = find_ambient_select_input(query, operand->variable);
+
+				if (owner == NULL || find_entity(bindings, operand->variable) >= 0)
+					operand->kind = GQL_EXPR_GRAPH_ID;
+			}
+			resolve_expression(query, bindings, operand, graphid, -1, GQL_USE_OPEN_SCALAR);
 		}
+		expr->checked_distinct = expr->distinct && !expr->horizontal && operand != NULL &&
+			checked_scalar_order(operand, fixed_scalar_order(query));
 		return;
 	}
 
 	Assert(operand != NULL);
-	if (!expr->horizontal && !operand->horizontal)
-		resolve_expression(query, bindings, operand, graphid, -1, false);
-	extremum = expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX;
-	if (!supported_numeric_type(operand->type) && !(extremum && operand->type == TEXTOID))
+	if (extremum && unit &&
+		!expr->horizontal && can_stage_fixed_predicates(query) &&
+		(operand->kind == GQL_EXPR_GRAPH_ID ||
+		 (projection && operand->kind == GQL_EXPR_VARIABLE && find_entity(bindings, operand->variable) >= 0)))
+	{
+		resolve_expression(query, bindings, operand, graphid, -1,
+						   projection ? GQL_USE_PROJECTION : GQL_USE_OPERAND);
+		Assert(operand->kind == GQL_EXPR_ELEMENT || operand->kind == GQL_EXPR_GRAPH_ID);
+		expr->type = operand->type;
+		return;
+	}
+	if (!expr->horizontal && !operand->horizontal && operand->kind != GQL_EXPR_COMPOUND)
+		resolve_expression(query, bindings, operand, graphid, -1,
+						   open_operand ? GQL_USE_OPEN_SCALAR : GQL_USE_OPERAND);
+	type_aggregate_operand(operand);
+	if (extremum && unit &&
+		(OidIsValid(element_reference_type(operand->type)) || deferred_element_result(expr)))
+	{
+		expr->type = operand->type;
+		return;
+	}
+	jsonb_extremum = extremum && !expr->horizontal && operand->type == JSONBOID &&
+		((fixed_scalar_order(query) &&
+		  (operand->kind == GQL_EXPR_COMPOUND || operand->kind == GQL_EXPR_PROPERTY)) ||
+		 (operand->kind == GQL_EXPR_COMPOUND && !OidIsValid(scalar_natural_type(operand->compound))));
+	if (!jsonb_extremum && !supported_numeric_type(operand->type) &&
+		!(extremum && (operand->type == TEXTOID || operand->type == BOOLOID ||
+					   (!expr->horizontal && operand->type == gql_type_oid("property_scalar")))))
+	{
+		int			sqlstate = !extremum && OidIsValid(query->working_graph.auth_role) ?
+			ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION : ERRCODE_DATATYPE_MISMATCH;
+
 		ereport(ERROR,
-				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				(errcode(sqlstate),
 				 errmsg("GQL %s requires %s input, not %s", gql_aggregate_name(expr->aggregate),
-						extremum ? "numeric or text" : "numeric", format_type_be(operand->type)),
+						extremum ? "numeric, text, or Boolean" : "numeric", format_type_be(operand->type)),
+				 gql_status_detail(sqlstate),
 				 operand->type == JSONBOID ? errhint("Cast the property to a supported scalar type.") : 0,
 				 internalerrquery(query->source),
 				 internalerrposition(operand->position)));
-	if (extremum)
+	}
+	if (extremum || operand->type == FLOAT8OID)
 		expr->type = aggregate_result_type(expr, operand->type);
 	else if (expr->aggregate == GQL_AGG_SUM && operand->type == INT4OID)
 		expr->type = aggregate_result_type(expr, INT8OID);
 	else
 		expr->type = aggregate_result_type(expr, NUMERICOID);
+	expr->map_property = operand->map_property;
+	/* A projected extremum inherits its operand's type, but keeps the JSONB transport. */
+	if (jsonb_extremum && projection && !query->is_select &&
+		list_member_ptr(query->projections, expr) &&
+		operand->kind == GQL_EXPR_COMPOUND && operand->compound->request_semantics &&
+		!OidIsValid(scalar_natural_type(operand->compound)))
+		operand->compound->default_null_type = true;
+}
+
+static void
+resolve_result_expr(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+					GqlExpr *expr, Oid graphid, GqlExpressionUse use)
+{
+	resolve_result_expr_internal(query, bindings, plan, expr, graphid, use, false);
+}
+
+static void
+resolve_nested_aggregate(GqlQuery *query, const GqlBindings *bindings, GqlExpr *nested,
+						 bool compound_operand)
+{
+	resolve_aggregate_scope(query, bindings, nested);
+	if (!nested->horizontal)
+	{
+		int			sqlstate = request_reference_diagnostics(query) ?
+			ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION :
+			compound_operand ? ERRCODE_FEATURE_NOT_SUPPORTED : ERRCODE_GROUPING_ERROR;
+
+		ereport(ERROR,
+				(annotation_errcode(query, sqlstate),
+				 errmsg("a nested GQL aggregate must be horizontal"),
+				 internalerrquery(query->source),
+				 internalerrposition(nested->position)));
+	}
+}
+
+static GqlExpr *
+resolve_nested_scalar_aggregates(GqlQuery *query, const GqlBindings *bindings,
+								 const GqlScalarExpr *scalar)
+{
+	GqlExpr    *first = NULL;
+
+	if (scalar == NULL)
+		return NULL;
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+	{
+		GqlExpr    *nested;
+
+		if (scalar->kind == GQL_SCALAR_REFERENCE && scalar->reference->kind == GQL_EXPR_AGGREGATE)
+		{
+			nested = scalar->reference;
+			resolve_nested_aggregate(query, bindings, nested, true);
+		}
+		else
+			nested = resolve_nested_scalar_aggregates(query, bindings, scalar->left);
+		if (first == NULL)
+			first = nested;
+		if (scalar->otherwise != NULL)
+		{
+			nested = resolve_nested_scalar_aggregates(query, bindings, scalar->right);
+			if (first == NULL)
+				first = nested;
+		}
+	}
+	return first;
+}
+
+static bool
+resolve_compound_horizontal_aggregates(GqlQuery *query, const GqlBindings *bindings,
+									   const GqlScalarExpr *scalar, bool *has_vertical)
+{
+	bool		has_horizontal = false;
+
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+	{
+		if (scalar->kind == GQL_SCALAR_REFERENCE)
+		{
+			GqlExpr    *ref = scalar->reference;
+
+			if (ref != NULL && ref->kind == GQL_EXPR_AGGREGATE)
+			{
+				resolve_aggregate_scope(query, bindings, ref);
+				if (ref->horizontal)
+					has_horizontal = true;
+				else
+					*has_vertical = true;
+			}
+		}
+		else
+		{
+			has_horizontal |= resolve_compound_horizontal_aggregates(query, bindings, scalar->left,
+																	 has_vertical);
+			if (scalar->otherwise != NULL)
+				has_horizontal |= resolve_compound_horizontal_aggregates(query, bindings, scalar->right,
+																		 has_vertical);
+		}
+	}
+	return has_horizontal;
+}
+
+static void
+resolve_compound_result_aggregates(GqlQuery *query, const GqlBindings *bindings, GqlExpr *expr)
+{
+	bool		has_vertical = false;
+
+	if (query->mutation != GQL_MUTATION_NONE || expr->kind != GQL_EXPR_COMPOUND)
+		return;
+	if (resolve_compound_horizontal_aggregates(query, bindings, expr->compound, &has_vertical) &&
+		!has_vertical)
+	{
+		expr->unit_scalar = false;
+		if (!compound_uses_group(bindings, expr->compound))
+			expr->has_horizontal_aggregate = true;
+	}
 }
 
 static void
@@ -1062,21 +6562,35 @@ resolve_aggregate_scope(GqlQuery *query, const GqlBindings *bindings, GqlExpr *e
 	GqlExpr    *operand = expr->operand;
 	int			binding;
 
-	if (expr->kind != GQL_EXPR_AGGREGATE || operand == NULL)
+	if (expr->kind != GQL_EXPR_AGGREGATE || operand == NULL || expr->horizontal)
 		return;
+	check_stack_depth();
 	if (operand->kind == GQL_EXPR_AGGREGATE)
 	{
-		resolve_aggregate_scope(query, bindings, operand);
-		if (!operand->horizontal)
-			ereport(ERROR,
-					(errcode(ERRCODE_GROUPING_ERROR),
-					 errmsg("a nested GQL aggregate must be horizontal"),
-					 internalerrquery(query->source),
-					 internalerrposition(operand->position)));
+		resolve_nested_aggregate(query, bindings, operand, false);
 		return;
 	}
 	if (operand->kind == GQL_EXPR_COMPOUND)
 	{
+		if (query->mutation == GQL_MUTATION_NONE)
+		{
+			GqlExpr    *nested = resolve_nested_scalar_aggregates(query, bindings, operand->compound);
+
+			if (nested != NULL && !compound_uses_group(bindings, operand->compound))
+			{
+				operand->unit_scalar = false;
+				operand->has_horizontal_aggregate = true;
+				return;
+			}
+			if (nested != NULL && request_reference_diagnostics(query))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("GQL aggregate operands containing compound horizontal aggregates are not supported"),
+						 internalerrquery(query->source),
+						 internalerrposition(nested->position)));
+		}
+		if (query->mutation == GQL_MUTATION_NONE && !compound_uses_group(bindings, operand->compound))
+			return;
 		binding = require_compound_group(query, bindings, operand);
 		if (list_length(operand->group_members) != 1)
 			ereport(ERROR,
@@ -1085,11 +6599,9 @@ resolve_aggregate_scope(GqlQuery *query, const GqlBindings *bindings, GqlExpr *e
 					 internalerrquery(query->source),
 					 internalerrposition(operand->position)));
 	}
-	else if (operand->kind == GQL_EXPR_VARIABLE || group_member_kind(operand->kind))
-		binding = find_entity(bindings, operand->variable);
 	else
-		return;
-	if (binding < 0 || bindings->entities[binding].scope == GQL_BIND_SINGLETON)
+		binding = find_aggregate_group(bindings, operand);
+	if (binding < 0)
 		return;
 	if (query->mutation != GQL_MUTATION_NONE && !query->batch_quantified_mutation &&
 		query->insert == NULL)
@@ -1126,7 +6638,8 @@ resolve_projection_aggregates(GqlQuery *query, const GqlBindings *bindings)
 		GqlExpr    *expr = lfirst(cell);
 
 		resolve_aggregate_scope(query, bindings, expr);
-		vertical |= gql_is_vertical_aggregate(expr);
+		resolve_compound_result_aggregates(query, bindings, expr);
+		vertical |= gql_is_vertical_aggregate(expr) || expr->unit_scalar;
 	}
 	if (query->grouping == GQL_GROUP_IMPLICIT && !vertical)
 		query->grouping = GQL_GROUP_NONE;
@@ -1135,10 +6648,34 @@ resolve_projection_aggregates(GqlQuery *query, const GqlBindings *bindings)
 static int
 bind_value(GqlQueryPlan *plan, Oid type, Datum datum, bool isnull)
 {
-	int			index = plan->nargs++;
+	int			index;
 
-	if (index >= GQL_QUERY_MAX_ARGS)
-		elog(ERROR, "GQL plan exceeded its parameter bound");
+	if (plan->argument_plan != NULL)
+		plan = plan->argument_plan;
+	if (!plan->grow_arguments && plan->nargs >= GQL_QUERY_MAX_ARGS)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("too many GQL plan parameters")));
+	if (plan->nargs == plan->arg_capacity)
+	{
+		if (plan->arg_capacity == 0)
+		{
+			MemoryContext context = GetMemoryChunkContext(plan);
+
+			plan->arg_capacity = 32;
+			plan->types = MemoryContextAlloc(context, plan->arg_capacity * sizeof(Oid));
+			plan->values = MemoryContextAlloc(context, plan->arg_capacity * sizeof(Datum));
+			plan->nulls = MemoryContextAlloc(context, plan->arg_capacity * sizeof(char));
+		}
+		else
+		{
+			plan->arg_capacity *= 2;
+			plan->types = repalloc_array(plan->types, Oid, plan->arg_capacity);
+			plan->values = repalloc_array(plan->values, Datum, plan->arg_capacity);
+			plan->nulls = repalloc_array(plan->nulls, char, plan->arg_capacity);
+		}
+	}
+	index = plan->nargs++;
 	plan->types[index] = type;
 	plan->values[index] = datum;
 	plan->nulls[index] = isnull ? 'n' : ' ';
@@ -1163,9 +6700,145 @@ bind_node_labels(GqlQueryPlan *plan, List *labels)
 	return bind_value(plan, TEXTARRAYOID, PointerGetDatum(array), false);
 }
 
+static bool
+has_label_filter(const GqlLabelFilter *labels)
+{
+	return labels->expr != NULL || labels->names != NIL;
+}
+
+static bool
+label_name_range(GqlLabelExpr *expr, GqlLabelKind kind, int *first, int *last)
+{
+	GqlLabelWalk walk;
+
+	*last = 0;
+	gql_label_walk_begin(&walk, expr);
+	while ((expr = gql_label_walk_next(&walk)) != NULL)
+	{
+		if (expr->kind == GQL_LABEL_NAME)
+		{
+			if (*last == 0)
+				*first = expr->index;
+			else if (expr->index != *last + 1)
+				break;
+			*last = expr->index;
+		}
+		else if (expr->kind != kind)
+			break;
+	}
+	gql_label_walk_end(&walk);
+	return expr == NULL && *last != 0;
+}
+
+static bool
+label_expr_fits_sql(const GqlLabelExpr *expr, int *remaining)
+{
+	return expr == NULL ||
+		(--*remaining >= 0 &&
+		 label_expr_fits_sql(expr->left, remaining) &&
+		 label_expr_fits_sql(expr->right, remaining));
+}
+
+static bool
+label_filter_uses_program(const GqlLabelFilter *labels)
+{
+	GqlLabelExpr *expr = labels->expr;
+	int			first;
+	int			last;
+	int			budget = GQL_LABEL_SQL_MAX_TERMS;
+
+	/* Keep uniform runs indexable. Mixed SQL tests can copy the full array at each use. */
+	return !label_expr_fits_sql(expr, &budget) &&
+		!((expr->kind == GQL_LABEL_AND || expr->kind == GQL_LABEL_OR) &&
+		  label_name_range(expr, expr->kind, &first, &last));
+}
+
+static void
+compile_label_name(StringInfo code, const char *name)
+{
+	int			length = strlen(name);
+
+	pq_sendbyte(code, GQL_LABEL_NAME);
+	pq_sendint32(code, length);
+	pq_sendbytes(code, name, length);
+}
+
+static void
+compile_label_program(StringInfo code, GqlLabelExpr *expr, const List *names)
+{
+	GqlLabelWalk walk;
+
+	if (expr == NULL)
+	{
+		ListCell   *cell;
+
+		/* Plain filters are single names or conjunctions of node labels. */
+		Assert(names != NIL);
+		foreach(cell, names)
+		{
+			compile_label_name(code, lfirst(cell));
+			if (foreach_current_index(cell) != 0)
+				pq_sendbyte(code, GQL_LABEL_AND);
+		}
+		return;
+	}
+	gql_label_walk_begin(&walk, expr);
+	while ((expr = gql_label_walk_next(&walk)) != NULL)
+	{
+		if (expr->kind == GQL_LABEL_NAME)
+			compile_label_name(code, list_nth(names, expr->index - 1));
+		else
+			pq_sendbyte(code, expr->kind);
+	}
+	gql_label_walk_end(&walk);
+}
+
+static int
+bind_exists_probe_indices(GqlQueryPlan *plan, const List *indices)
+{
+	int			count = list_length(indices);
+	Datum	   *values = palloc_array(Datum, count);
+	ArrayType  *array;
+	ListCell   *cell;
+
+	foreach(cell, indices)
+		values[foreach_current_index(cell)] = Int32GetDatum(lfirst_int(cell));
+	array = construct_array_builtin(values, count, INT4OID);
+	pfree(values);
+	return bind_value(plan, INT4ARRAYOID, PointerGetDatum(array), false);
+}
+
+static const GqlExistsLabelInput *
+exists_probe_label_input(const GqlQueryPlan *plan, const GqlLabelFilter *labels)
+{
+	for (; plan != NULL; plan = plan->exists_label_parent)
+	{
+		ListCell   *cell;
+
+		foreach(cell, plan->exists_label_inputs)
+		{
+			const GqlExistsLabelInput *input = lfirst(cell);
+
+			if (input->filter == labels)
+				return input;
+		}
+	}
+	return NULL;
+}
+
 static int
 bind_label_filter(GqlQueryPlan *plan, const GqlLabelFilter *labels, bool node)
 {
+	if (exists_probe_label_input(plan, labels) != NULL)
+		return 0;
+	if (label_filter_uses_program(labels))
+	{
+		StringInfoData code;
+
+		pq_begintypsend(&code);
+		compile_label_program(&code, labels->expr, labels->names);
+		return bind_value(plan, BYTEAOID, PointerGetDatum(pq_endtypsend(&code)), false);
+	}
 	if (labels->names == NIL)
 		return 0;
 	if (node || labels->expr != NULL)
@@ -1173,24 +6846,157 @@ bind_label_filter(GqlQueryPlan *plan, const GqlLabelFilter *labels, bool node)
 	return bind_value(plan, TEXTOID, CStringGetTextDatum(linitial(labels->names)), false);
 }
 
-static bool
-has_label_filter(const GqlLabelFilter *labels)
+typedef enum GqlLabelTruth
 {
-	return labels->expr != NULL || labels->names != NIL;
+	GQL_LABEL_FALSE,
+	GQL_LABEL_UNKNOWN,
+	GQL_LABEL_TRUE
+} GqlLabelTruth;
+
+static Datum
+evaluate_label_program(FunctionCallInfo fcinfo, bool node)
+{
+	bool		missing = PG_ARGISNULL(0);
+	Datum		edge;
+	Datum	   *labels = &edge;
+	bool	   *nulls = NULL;
+	int			count = 0;
+	bytea	   *bytes;
+	StringInfoData code;
+	uint8	   *stack;
+	int			top = 0;
+	uint8		result;
+
+	if (PG_ARGISNULL(1))
+		PG_RETURN_NULL();
+	if (!missing)
+	{
+		if (node)
+			deconstruct_array_builtin(PG_GETARG_ARRAYTYPE_P(0), TEXTOID,
+									  &labels, &nulls, &count);
+		else
+		{
+			edge = PG_GETARG_DATUM(0);
+			count = 1;
+		}
+	}
+	bytes = PG_GETARG_BYTEA_PP(1);
+	code = (StringInfoData) {.data = VARDATA_ANY(bytes), .len = VARSIZE_ANY_EXHDR(bytes)};
+	stack = palloc(Max(1, code.len));
+	for (int i = 0; i < count; i++)
+		if (nulls == NULL || !nulls[i])
+			labels[i] = PointerGetDatum(DatumGetTextPP(labels[i]));
+	while (code.cursor < code.len)
+	{
+		GqlLabelKind op = pq_getmsgbyte(&code);
+
+		CHECK_FOR_INTERRUPTS();
+		switch (op)
+		{
+			case GQL_LABEL_NAME:
+				{
+					const char *name;
+					uint32		length;
+					uint8		found = missing ? GQL_LABEL_UNKNOWN : GQL_LABEL_FALSE;
+
+					if (code.len - code.cursor < 4)
+						goto invalid;
+					length = pq_getmsgint(&code, 4);
+					if (length > (uint32) (code.len - code.cursor))
+						goto invalid;
+					name = pq_getmsgbytes(&code, length);
+					for (int i = 0; i < count; i++)
+					{
+						text	   *value;
+
+						if (nulls != NULL && nulls[i])
+							continue;
+						value = (text *) DatumGetPointer(labels[i]);
+						if (VARSIZE_ANY_EXHDR(value) == length &&
+							memcmp(VARDATA_ANY(value), name, length) == 0)
+						{
+							found = GQL_LABEL_TRUE;
+							break;
+						}
+					}
+					stack[top++] = found;
+					break;
+				}
+			case GQL_LABEL_WILDCARD:
+				stack[top++] = missing && node ? GQL_LABEL_UNKNOWN :
+					count > 0 ? GQL_LABEL_TRUE : GQL_LABEL_FALSE;
+				break;
+			case GQL_LABEL_NOT:
+				if (top < 1)
+					goto invalid;
+				stack[top - 1] = GQL_LABEL_TRUE - stack[top - 1];
+				break;
+			case GQL_LABEL_AND:
+			case GQL_LABEL_OR:
+				if (top < 2)
+					goto invalid;
+				top--;
+				/* False < unknown < true under three-valued AND and OR. */
+				stack[top - 1] = op == GQL_LABEL_AND ?
+					Min(stack[top - 1], stack[top]) : Max(stack[top - 1], stack[top]);
+				break;
+			default:
+				goto invalid;
+		}
+	}
+	if (top != 1)
+		goto invalid;
+	result = stack[0];
+	pfree(stack);
+	if (result == GQL_LABEL_UNKNOWN)
+		PG_RETURN_NULL();
+	PG_RETURN_BOOL(result == GQL_LABEL_TRUE);
+
+invalid:
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+			 errmsg("invalid compiled GQL label expression")));
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_match_node_labels);
+
+Datum
+pg_gql_match_node_labels(PG_FUNCTION_ARGS)
+{
+	return evaluate_label_program(fcinfo, true);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_match_edge_label);
+
+Datum
+pg_gql_match_edge_label(PG_FUNCTION_ARGS)
+{
+	return evaluate_label_program(fcinfo, false);
+}
+
+static const char *
+label_collation_sql(bool node, bool index_edge_labels)
+{
+	/* Deterministic text equality is already bytewise and can use the existing index collation. */
+	return node || !index_edge_labels ? " COLLATE pg_catalog.\"C\"" : "";
 }
 
 static void
-emit_label_expr(StringInfo sql, const GqlLabelExpr *expr, const char *column, int argument, bool node)
+emit_label_expr(StringInfo sql, GqlLabelExpr *expr, const char *column, int argument, bool node,
+				const char *collation)
 {
+	int			first;
+	int			last;
+
 	if (expr->kind == GQL_LABEL_NAME)
 	{
 		Assert(argument > 0);
 		if (node)
-			appendStringInfo(sql, "%s COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.@>) ARRAY[($%d)[%d]]",
-							 column, argument, expr->index);
+			appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.@>) ARRAY[($%d)[%d]]",
+							 column, collation, argument, expr->index);
 		else
-			appendStringInfo(sql, "%s OPERATOR(pg_catalog.=) ($%d)[%d]",
-							 column, argument, expr->index);
+			appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.=) ($%d)[%d]",
+							 column, collation, argument, expr->index);
 		return;
 	}
 	if (expr->kind == GQL_LABEL_WILDCARD)
@@ -1202,29 +7008,66 @@ emit_label_expr(StringInfo sql, const GqlLabelExpr *expr, const char *column, in
 		return;
 	}
 
+	/* A wide uniform chain can use its slice of the existing label parameter. */
+	if ((expr->kind == GQL_LABEL_AND || expr->kind == GQL_LABEL_OR) &&
+		label_name_range(expr, expr->kind, &first, &last) &&
+		last - first >= GQL_MAX_NODE_LABELS)
+	{
+		Assert(argument > 0);
+		if (node)
+			appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.%s) ($%d)[%d:%d]",
+							 column, collation, expr->kind == GQL_LABEL_AND ? "@>" : "&&",
+							 argument, first, last);
+		else
+			appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.=) %s (($%d)[%d:%d])",
+							 column, collation, expr->kind == GQL_LABEL_AND ? "ALL" : "ANY",
+							 argument, first, last);
+		return;
+	}
 	appendStringInfoChar(sql, '(');
 	if (expr->kind == GQL_LABEL_NOT)
 		appendStringInfoString(sql, "NOT ");
-	emit_label_expr(sql, expr->left, column, argument, node);
+	emit_label_expr(sql, expr->left, column, argument, node, collation);
 	if (expr->kind != GQL_LABEL_NOT)
 	{
 		appendStringInfoString(sql, expr->kind == GQL_LABEL_AND ? " AND " : " OR ");
-		emit_label_expr(sql, expr->right, column, argument, node);
+		emit_label_expr(sql, expr->right, column, argument, node, collation);
 	}
 	appendStringInfoChar(sql, ')');
 }
 
 static void
-emit_label_filter(StringInfo sql, const GqlLabelFilter *labels, const char *column, int argument, bool node)
+emit_label_filter(StringInfo sql, const GqlLabelFilter *labels, const char *column, int argument,
+				  bool node, bool index_edge_labels)
 {
+	const char *collation = label_collation_sql(node, index_edge_labels);
+
 	Assert(labels->expr != NULL || argument > 0);
-	if (labels->expr != NULL)
-		emit_label_expr(sql, labels->expr, column, argument, node);
-	else if (node)
-		appendStringInfo(sql, "%s COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.@>) $%d",
-						 column, argument);
+	if (label_filter_uses_program(labels))
+		appendStringInfo(sql, "gql.%s(%s, $%d)",
+						 node ? "_match_node_labels" : "_match_edge_label", column, argument);
+	else if (labels->expr != NULL)
+		emit_label_expr(sql, labels->expr, column, argument, node, collation);
 	else
-		appendStringInfo(sql, "%s OPERATOR(pg_catalog.=) $%d", column, argument);
+		appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.%s) $%d",
+						 column, collation, node ? "@>" : "=", argument);
+}
+
+static bool
+emit_exists_label_filter(StringInfo sql, const GqlQueryPlan *plan,
+						 const GqlLabelFilter *labels, const char *column, bool node)
+{
+	const GqlExistsLabelInput *input = exists_probe_label_input(plan, labels);
+
+	if (input == NULL)
+		return false;
+	if (input->program)
+		appendStringInfo(sql, "gql.%s(%s, %s)",
+						 node ? "_match_node_labels" : "_match_edge_label", column, input->sql);
+	else
+		appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.%s) %s", column,
+						 label_collation_sql(node, plan->index_edge_labels), node ? "@>" : "=", input->sql);
+	return true;
 }
 
 static const char *
@@ -1251,14 +7094,55 @@ insert_endpoint(const GqlPattern *pattern, int binding)
 }
 
 static void
-emit_property_expression(StringInfo sql, const char *column, int key_arg, Oid type)
+emit_text_collation(StringInfo sql, Oid type)
 {
-	if (type == JSONBOID)
-		appendStringInfo(sql, "NULLIF(%s OPERATOR(pg_catalog.->) $%d, 'null'::pg_catalog.jsonb)",
-						 column, key_arg);
+	if (type == TEXTOID)
+		appendStringInfoString(sql, " COLLATE pg_catalog.\"C\"");
+}
+
+static void
+emit_property_cast_suffix(StringInfo sql, Oid type, bool request)
+{
+	appendStringInfo(sql, ", NULL::pg_catalog.%s%s",
+					 type == JSONBOID ? "jsonb" : gql_property_sql_type(type),
+					 request ? ", true)" : ")");
+	emit_text_collation(sql, type);
+}
+
+static void
+emit_property_expression(StringInfo sql, const char *column, int key_arg, Oid type,
+						 bool raw, bool request, const char *occurrence_key)
+{
+	char		parameter[32];
+
+	if (occurrence_key == NULL)
+	{
+		snprintf(parameter, sizeof(parameter), "$%d", key_arg);
+		occurrence_key = parameter;
+	}
+	if (raw)
+		appendStringInfo(sql, "NULLIF(%s OPERATOR(pg_catalog.->) %s, 'null'::pg_catalog.jsonb)",
+						 column, occurrence_key);
 	else
-		appendStringInfo(sql, "gql._cast_property(%s OPERATOR(pg_catalog.->) $%d, NULL::pg_catalog.%s)",
-						 column, key_arg, gql_property_sql_type(type));
+	{
+		appendStringInfo(sql, "gql._cast_property(%s OPERATOR(pg_catalog.->) %s", column, occurrence_key);
+		emit_property_cast_suffix(sql, type, request);
+	}
+}
+
+static void
+emit_bound_property(StringInfo sql, GqlQueryPlan *plan, GqlExpr *expr, const char *column,
+					bool raw_property)
+{
+	if (expr->argument == 0 && expr->property_key_sql == NULL)
+		expr->argument = bind_value(plan, TEXTOID, CStringGetTextDatum(expr->property), false);
+	if (!expr->map_property)
+		emit_property_expression(sql, column, expr->argument, expr->type, raw_property,
+								 plan->request_semantics, expr->property_key_sql);
+	else if (expr->property_key_sql != NULL)
+		appendStringInfo(sql, "gql.get_property_scalar(%s, %s)", column, expr->property_key_sql);
+	else
+		appendStringInfo(sql, "gql.get_property_scalar(%s, $%d)", column, expr->argument);
 }
 
 static char *
@@ -1295,7 +7179,7 @@ emit_group_ids(StringInfo sql, const GqlQuery *query, int binding)
 
 static void
 emit_element_value(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan,
-				   int binding, bool node, bool path, bool old)
+				   const GqlGraphRef *source, int binding, bool node, bool path, bool old)
 {
 	static const char *const node_columns[] = {"labels", "properties"};
 	static const char *const edge_columns[] = {"source", "target", "label", "properties"};
@@ -1303,13 +7187,20 @@ emit_element_value(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *pl
 	int			ncolumns = node ? lengthof(node_columns) : lengthof(edge_columns);
 	char	   *row = old ? NULL : entity_column(query, binding, "", path, -1);
 	const char *prefix = old ? GQL_OLD_ELEMENT "." : row;
-	char	   *graph = quote_literal_cstr(plan->graph);
+	char	   *graph = quote_literal_cstr(source != NULL ? source->name : plan->graph_name);
 
 	appendStringInfo(sql, "ROW(%sid, %s::pg_catalog.text", prefix, graph);
 	pfree(graph);
 	for (int i = 0; i < ncolumns; i++)
 		appendStringInfo(sql, ", %s%s", prefix, columns[i]);
-	appendStringInfo(sql, ")::gql.%s", node ? "node_value" : "edge_value");
+	if (!node && source != NULL && source->typed_properties)
+	{
+		if (source->has_edge_direction)
+			appendStringInfo(sql, ", %sdirected", prefix);
+		else
+			appendStringInfoString(sql, ", true");
+	}
+	appendStringInfo(sql, ")::gql.%s", element_value_type(source, node));
 	if (row != NULL)
 		pfree(row);
 }
@@ -1536,20 +7427,167 @@ emit_path_identity(StringInfo sql, const GqlExpr *expr, const char *path_row, bo
 	appendStringInfoChar(sql, ')');
 }
 
+static int
+match_clause_index(const GqlQuery *query, int pattern)
+{
+	int			first = 0;
+	int			end = query->nmatch_clauses;
+
+	while (first < end)
+	{
+		int			mid = first + (end - first) / 2;
+
+		if (pattern < query->match_clauses[mid].end)
+			end = mid;
+		else
+			first = mid + 1;
+	}
+	Assert(first < query->nmatch_clauses);
+	return first;
+}
+
+static int
+match_clause_alias(const GqlQuery *query, int end)
+{
+	/* Peer subqueries have separate SQL scopes; only enclosing names must differ. */
+	for (query = query->ambient_query; query != NULL; query = query->ambient_query)
+		end += query->npatterns;
+	return end;
+}
+
+static void
+format_select_input_column(char *column, Size size, const GqlExpr *expr)
+{
+	Assert(expr->select_input_owner != NULL && expr->source_column > 0);
+	snprintf(column, size, "si%d.c%d", expr->select_input_owner->exists_depth, expr->source_column);
+}
+
+static void
+emit_select_input_path_ids(StringInfo sql, const char *column, bool nodes)
+{
+	appendStringInfo(sql, "ARRAY(SELECT u.id FROM pg_catalog.unnest((%s).%s)"
+					 " WITH ORDINALITY AS u ORDER BY u.ordinality)",
+					 column, nodes ? "nodes" : "edges");
+}
+
+static void
+emit_select_input_column(StringInfo sql, GqlQueryPlan *plan, GqlExpr *expr, bool raw_property)
+{
+	char		column[32];
+
+	format_select_input_column(column, sizeof(column), expr);
+
+	switch (expr->kind)
+	{
+		case GQL_EXPR_SOURCE_COLUMN:
+			appendStringInfoString(sql, column);
+			emit_text_collation(sql, expr->type);
+			break;
+		case GQL_EXPR_PROPERTY:
+		{
+			char	   *properties = psprintf("(%s).properties", column);
+
+			if (expr->argument == 0)
+				expr->argument = bind_value(plan, TEXTOID, CStringGetTextDatum(expr->property), false);
+			emit_property_expression(sql, properties, expr->argument, expr->type, raw_property,
+									 plan != NULL && plan->request_semantics, NULL);
+			pfree(properties);
+			break;
+		}
+		case GQL_EXPR_GRAPH_ID:
+			appendStringInfo(sql, "(%s).id", column);
+			break;
+		case GQL_EXPR_ELEMENT_ID:
+		{
+			char	   *id = psprintf("(%s).id", column);
+
+			emit_element_id(sql, id);
+			pfree(id);
+			break;
+		}
+		case GQL_EXPR_LABEL:
+			appendStringInfo(sql, "(%s).label", column);
+			break;
+		case GQL_EXPR_LABELS:
+			appendStringInfo(sql, "(%s).labels", column);
+			break;
+		case GQL_EXPR_LABELED:
+		{
+			char	   *labels = psprintf("(%s).%s", column, expr->label_node ? "labels" : "label");
+
+			if (expr->argument == 0)
+				expr->argument = bind_label_filter(plan, expr->label_filter, expr->label_node);
+			appendStringInfo(sql, "(CASE WHEN (%s).id IS NOT NULL THEN %s(", column,
+							 expr->label_negated ? "NOT " : "");
+			emit_label_filter(sql, expr->label_filter, labels, expr->argument, expr->label_node, false);
+			appendStringInfoString(sql, ") END)");
+			pfree(labels);
+			break;
+		}
+		case GQL_EXPR_PATH_LENGTH:
+			appendStringInfo(sql, "pg_catalog.cardinality((%s).edges)", column);
+			break;
+		case GQL_EXPR_PATH_NODES:
+		case GQL_EXPR_PATH_EDGES:
+			appendStringInfo(sql, "(%s).%s", column, expr->kind == GQL_EXPR_PATH_NODES ? "nodes" : "edges");
+			break;
+		case GQL_EXPR_NODE_IDS:
+		case GQL_EXPR_EDGE_IDS:
+			appendStringInfo(sql, "(CASE WHEN (%s).nodes IS NOT NULL THEN ", column);
+			emit_select_input_path_ids(sql, column, expr->kind == GQL_EXPR_NODE_IDS);
+			appendStringInfoString(sql, " END)");
+			break;
+		default:
+			elog(ERROR, "unexpected GQL SELECT subquery column expression");
+	}
+}
+
+static void
+emit_matched_reference(StringInfo sql, const GqlQuery *query, const GqlExpr *expr,
+					   bool path, int row_binding)
+{
+	char	   *id = entity_column(query, expr->binding, "id", path, row_binding);
+	char	   *incarnation = entity_column(query, expr->binding, "_incarnation", path, row_binding);
+
+	appendStringInfo(sql, "gql._matched_element_reference('%u'::pg_catalog.oid, %s, %s, %s)::gql.%s",
+					 expr->element_graph->reference_graph, id, incarnation,
+					 expr->element_node ? "true" : "false",
+					 expr->element_node ? "node_reference" : "edge_reference");
+	pfree(id);
+	pfree(incarnation);
+}
+
 static void
 emit_expression(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr, bool path,
-				const char *insert_nodes, int row_binding, bool defer_cast)
+				const char *insert_nodes, int row_binding, bool raw_property)
 {
 	char	   *column;
 	const char *name;
 	const char *path_row = path ? "p" : NULL;
 	char		alias[16];
+	bool		nullable_binding = query->optional_chain || expr->from_ambient ||
+		(query->optional_match && plan->nested_fixed);
 	const GqlPattern *owner = expr->repeat != NULL && !expr->iteration_path ?
 		expr->repeat->pattern : expr->path;
 
 	if (expr->witness_arg != 0)
 	{
 		appendStringInfo(sql, "$%d", expr->witness_arg);
+		return;
+	}
+	if (expr->source_column != 0)
+	{
+		emit_select_input_column(sql, plan, expr, raw_property);
+		return;
+	}
+	if (expr->kind == GQL_EXPR_COMPOUND && query->select_input != NULL)
+	{
+		emit_select_input_scalar(sql, query, plan, expr, NULL);
+		return;
+	}
+	if (expr->kind == GQL_EXPR_COMPOUND && is_standalone_return(query) && query->ambient_query == NULL)
+	{
+		emit_unit_scalar(sql, plan, expr, plan->empty_initial_input);
 		return;
 	}
 	if (path && query->joined_paths && owner != NULL &&
@@ -1562,10 +7600,20 @@ emit_expression(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlExpr *ex
 	if (expr->kind == GQL_EXPR_ELEMENT)
 	{
 		Assert(row_binding < 0);
+		if (nullable_binding)
+			appendStringInfo(sql, "CASE WHEN g%d.id IS NOT NULL THEN ", expr->binding);
 		if (insert_nodes != NULL && expr->binding != 1)
 			appendStringInfo(sql, "(SELECT node%d FROM matched)", expr->binding);
 		else
-			emit_element_value(sql, query, plan, expr->binding, expr->element_node, path, false);
+			emit_element_value(sql, query, plan, expr->element_graph, expr->binding, expr->element_node, path, false);
+		if (nullable_binding)
+			appendStringInfoString(sql, " END");
+		return;
+	}
+	if (expr->kind == GQL_EXPR_ELEMENT_REFERENCE)
+	{
+		Assert(!path && insert_nodes == NULL);
+		emit_matched_reference(sql, query, expr, path, row_binding);
 		return;
 	}
 	if (is_group_list(expr) || expr->horizontal)
@@ -1600,21 +7648,28 @@ emit_expression(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlExpr *ex
 		emit_nested_group_ids(sql, expr->repeat, expr->subpath, -1, -1, NIL, path_row);
 		return;
 	}
-	if (expr->kind == GQL_EXPR_PATH_LENGTH)
+	if (gql_is_path_metadata(expr) || gql_is_path_projection(expr) || expr->kind == GQL_EXPR_PATH_IDENTITY)
 	{
-		emit_path_length(sql, expr, path_row);
-		return;
-	}
-	if (expr->kind == GQL_EXPR_NODE_IDS || expr->kind == GQL_EXPR_EDGE_IDS || gql_is_path_members(expr))
-	{
-		emit_path_ids(sql, expr, path_row, expr->kind == GQL_EXPR_NODE_IDS ||
-					  expr->kind == GQL_EXPR_PATH_NODES, insert_nodes != NULL, -1);
-		return;
-	}
-	if (expr->kind == GQL_EXPR_PATH_IDENTITY || gql_is_path_projection(expr))
-	{
-		/* Compare or hydrate k+1 node IDs followed by k edge IDs. */
-		emit_path_identity(sql, expr, path_row, insert_nodes != NULL, -1);
+		const GqlQuery *owner_query = expr->ambient_path_query != NULL ? expr->ambient_path_query : query;
+		const GqlMatchClause *clause = owner_query->optional_chain ?
+			&owner_query->match_clauses[match_clause_index(owner_query, expr->path - owner_query->patterns)] : NULL;
+		bool		nullable = clause != NULL && clause->optional;
+		bool		optional_single = owner_query->optional_match && !owner_query->quantified;
+
+		if (nullable)
+			appendStringInfo(sql, "CASE WHEN m%d.matched THEN ", match_clause_alias(owner_query, clause->end));
+		else if (optional_single)
+			appendStringInfo(sql, "CASE WHEN g%d.id IS NOT NULL THEN ", expr->path->nodes[0].binding);
+		if (expr->kind == GQL_EXPR_PATH_LENGTH)
+			emit_path_length(sql, expr, path_row);
+		else if (expr->kind == GQL_EXPR_NODE_IDS || expr->kind == GQL_EXPR_EDGE_IDS || gql_is_path_members(expr))
+			emit_path_ids(sql, expr, path_row, expr->kind == GQL_EXPR_NODE_IDS ||
+						  expr->kind == GQL_EXPR_PATH_NODES, insert_nodes != NULL, -1);
+		else
+			/* Compare or hydrate k+1 node IDs followed by k edge IDs. */
+			emit_path_identity(sql, expr, path_row, insert_nodes != NULL, -1);
+		if (nullable || optional_single)
+			appendStringInfoString(sql, " END");
 		return;
 	}
 	if (expr->kind == GQL_EXPR_LABELED)
@@ -1635,70 +7690,258 @@ emit_expression(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlExpr *ex
 		column = entity_column(query, expr->binding, name, path, row_binding);
 
 	if (expr->kind == GQL_EXPR_PROPERTY)
-	{
-		if (expr->argument == 0)
-			expr->argument = bind_value(plan, TEXTOID, CStringGetTextDatum(expr->property), false);
-		emit_property_expression(sql, column, expr->argument, defer_cast ? JSONBOID : expr->type);
-	}
+		emit_bound_property(sql, plan, expr, column, raw_property);
 	else if (expr->kind == GQL_EXPR_ELEMENT_ID)
 		emit_element_id(sql, column);
 	else if (expr->kind == GQL_EXPR_LABELED)
 	{
 		if (expr->argument == 0)
 			expr->argument = bind_label_filter(plan, expr->label_filter, expr->label_node);
+		if (nullable_binding)
+			appendStringInfo(sql, "CASE WHEN g%d.id IS NOT NULL THEN ", expr->binding);
 		appendStringInfoString(sql, expr->label_negated ? "(NOT " : "(");
-		emit_label_filter(sql, expr->label_filter, column, expr->argument, expr->label_node);
+		emit_label_filter(sql, expr->label_filter, column, expr->argument, expr->label_node,
+						  plan->index_edge_labels && !expr->from_ambient);
 		appendStringInfoChar(sql, ')');
+		if (nullable_binding)
+			appendStringInfoString(sql, " END");
 	}
 	else
 		appendStringInfoString(sql, column);
 	pfree(column);
 }
 
-static Jsonb *
-resolve_value(GqlValue *value, Jsonb *parameters)
+static void
+unsupported_embedded_zero(void)
 {
-	JsonbValue *found;
-
-	if (value->parameter == NULL)
-		return value->literal;
-	found = getKeyJsonValueFromContainer(&parameters->root, value->parameter,
-										strlen(value->parameter), NULL);
-	if (found == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("missing GQL parameter \"%s\"", value->parameter)));
-	return JsonbValueToJsonb(found);
-}
-
-static int64
-resolve_page_count(GqlValue *value, Jsonb *parameters, const char *clause)
-{
-	bool		isnull;
-	int64		count = DatumGetInt64(gql_cast_property(resolve_value(value, parameters), INT8OID, &isnull));
-
-	if (isnull || count < 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("GQL %s must be a nonnegative integer", clause)));
-	return count;
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("GQL strings containing U+0000 are not supported in this expression"),
+			 errdetail("This expression requires a value representable as PostgreSQL text or JSONB.")));
 }
 
 static void
-resolve_window(const GqlPageClause *page, GqlResultWindow *window, Jsonb *parameters)
+lookup_json_parameter(Jsonb *parameters, const char *name, JsonbValue *found)
 {
-	window->offset = page->offset == NULL ? 0 : resolve_page_count(page->offset, parameters, "OFFSET");
-	window->limit = page->limit == NULL ? -1 : resolve_page_count(page->limit, parameters, "LIMIT");
+	Assert(parameters != NULL);
+	if (getKeyJsonValueFromContainer(&parameters->root, name, strlen(name), found) == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 errmsg("missing GQL parameter \"%s\"", name)));
+}
+
+static Jsonb *
+resolve_value(GqlValue *value, Jsonb *parameters)
+{
+	JsonbValue	found;
+
+	if (value->bound_reference)
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 errmsg("GQL cannot use an element reference as a scalar value"),
+				 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION)));
+	if (value->bound_isnull)
+		return NULL;
+	if (value->string_scalar != NULL)
+		unsupported_embedded_zero();
+	if (value->session_user)
+	{
+		char	   *name = GetUserNameFromId(GetSessionUserId(), false);
+		JsonbValue	scalar = {
+			.type = jbvString,
+			.val.string = {.val = name, .len = strlen(name)}
+		};
+		Jsonb	   *result = JsonbValueToJsonb(&scalar);
+
+		pfree(name);
+		return result;
+	}
+	if (value->approximate)
+		return gql_float_to_jsonb(value->float_value);
+	if (OidIsValid(value->bound_type))
+	{
+		JsonbValue	scalar;
+
+		if (value->bound_type == INT4OID)
+		{
+			scalar.type = jbvNumeric;
+			scalar.val.numeric = int64_to_numeric(DatumGetInt32(value->bound_value));
+		}
+		else
+		{
+			Assert(value->bound_type == BOOLOID);
+			scalar.type = jbvBool;
+			scalar.val.boolean = DatumGetBool(value->bound_value);
+		}
+		return JsonbValueToJsonb(&scalar);
+	}
+	if (value->parameter == NULL)
+		return value->literal;
+	lookup_json_parameter(parameters, value->parameter, &found);
+	if (found.type == jbvString &&
+		pg_mbstrlen_with_len(found.val.string.val, found.val.string.len) > GQL_MAX_STRING_CHARS)
+		ereport(ERROR,
+				(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
+				 errmsg("GQL string parameter \"%s\" exceeds %d characters",
+						value->parameter, GQL_MAX_STRING_CHARS)));
+	return JsonbValueToJsonb(&found);
+}
+
+static GqlPageCountError
+read_page_count(const GqlPageCount *page_count, Jsonb *parameters, int64 *result)
+{
+	GqlValue   *value = page_count->parameter;
+	JsonbValue	scalar;
+	Numeric		number;
+	bool		overflow = false;
+	int64		count;
+
+	if (value == NULL)
+	{
+		if (page_count->literal < 0)
+			return GQL_PAGE_COUNT_OVERFLOW;
+		*result = page_count->literal;
+		return GQL_PAGE_COUNT_OK;
+	}
+	if (value->parameter != NULL)
+		lookup_json_parameter(parameters, value->parameter, &scalar);
+	else
+	{
+		Jsonb	   *json;
+
+		/* Do not erase the type of a bound FLOAT or lossless string. */
+		if (value->approximate || value->string_scalar != NULL)
+			return GQL_PAGE_COUNT_TYPE;
+		if (value->bound_reference)
+			return value->bound_isnull ? GQL_PAGE_COUNT_NULL : GQL_PAGE_COUNT_TYPE;
+		json = resolve_value(value, parameters);
+		if (json == NULL)
+			return GQL_PAGE_COUNT_NULL;
+		if (!JsonbExtractScalar(&json->root, &scalar))
+			return GQL_PAGE_COUNT_TYPE;
+	}
+	if (scalar.type == jbvNull)
+		return GQL_PAGE_COUNT_NULL;
+	if (scalar.type != jbvNumeric)
+		return GQL_PAGE_COUNT_TYPE;
+	number = scalar.val.numeric;
+	if (DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(number))) != 0)
+		return GQL_PAGE_COUNT_TYPE;
+
+	count = numeric_int8_opt_error(number, &overflow);
+	if (overflow ? DatumGetBool(DirectFunctionCall2(numeric_lt, NumericGetDatum(number),
+													NumericGetDatum(int64_to_numeric(0)))) : count < 0)
+		return GQL_PAGE_COUNT_NEGATIVE;
+	if (overflow)
+		return GQL_PAGE_COUNT_OVERFLOW;
+	*result = count;
+	return GQL_PAGE_COUNT_OK;
+}
+
+static void
+report_page_count_error(GqlPageCountError error, const char *clause, bool request)
+{
+	switch (error)
+	{
+		case GQL_PAGE_COUNT_OK:
+			return;
+		case GQL_PAGE_COUNT_NULL:
+			ereport(ERROR,
+					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+					 errmsg("GQL %s count cannot be null", clause),
+					 request ? gql_status_detail(ERRCODE_NULL_VALUE_NOT_ALLOWED) : 0));
+			break;
+		case GQL_PAGE_COUNT_TYPE:
+			ereport(ERROR,
+					(errcode(GQL_STATUS_INVALID_VALUE_TYPE),
+					 errmsg("GQL %s count requires an exact number with scale zero", clause),
+					 request ? gql_status_detail(GQL_STATUS_INVALID_VALUE_TYPE) : 0));
+			break;
+		case GQL_PAGE_COUNT_NEGATIVE:
+			ereport(ERROR,
+					(errcode(GQL_STATUS_NEGATIVE_LIMIT),
+					 errmsg("GQL %s count cannot be negative", clause),
+					 request ? gql_status_detail(GQL_STATUS_NEGATIVE_LIMIT) : 0));
+			break;
+		case GQL_PAGE_COUNT_OVERFLOW:
+			ereport(ERROR,
+					(errcode(GQL_STATUS_INVALID_VALUE_TYPE),
+					 errmsg("GQL %s count exceeds the bigint range", clause),
+					 request ? gql_status_detail(GQL_STATUS_INVALID_VALUE_TYPE) : 0));
+			break;
+	}
+}
+
+void
+gql_check_page_counts(const GqlQueryPlan *plan)
+{
+	for (; plan != NULL; plan = plan->next_initial_page)
+		report_page_count_error(plan->page_count_error, plan->page_count_clause, plan->request_semantics);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_invalid_page_count);
+
+Datum
+pg_gql_invalid_page_count(PG_FUNCTION_ARGS)
+{
+	int32		error = PG_GETARG_INT32(0);
+
+	if (error > GQL_PAGE_COUNT_OK && error <= GQL_PAGE_COUNT_OVERFLOW)
+		report_page_count_error(error, PG_GETARG_BOOL(1) ? "OFFSET" : "LIMIT", true);
+	elog(ERROR, "invalid GQL page error code: %d", error);
+	pg_unreachable();
+}
+
+static GqlPageCountError
+resolve_page_count(GqlQueryPlan *plan, const GqlPageCount *value, const char *clause, int64 *result)
+{
+	GqlQueryPlan *root = plan->argument_plan != NULL ? plan->argument_plan : plan;
+	GqlPageCountError error = read_page_count(value, plan->parameters, result);
+
+	if (plan->runtime_page_errors || error == GQL_PAGE_COUNT_OK)
+		return error;
+	if (root->page_count_error == GQL_PAGE_COUNT_OK)
+	{
+		root->page_count_error = error;
+		root->page_count_clause = clause;
+	}
+	if (!root->defer_page_errors)
+		gql_check_page_counts(root);
+	return GQL_PAGE_COUNT_OK;
+}
+
+static void
+resolve_window(const GqlPageClause *page, GqlResultWindow *window, GqlQueryPlan *plan)
+{
+	/* Keep neutral planning values; a failed nested count is raised by its SQL stage. */
+	*window = (GqlResultWindow) {.limit = page->limit == NULL ? -1 : PG_INT64_MAX};
+	if (page->offset != NULL)
+		window->offset_error = resolve_page_count(plan, page->offset, "OFFSET", &window->offset);
+	if (page->limit != NULL)
+		window->limit_error = resolve_page_count(plan, page->limit, "LIMIT", &window->limit);
 }
 
 static bool
-equivalent_label_expr(const GqlLabelExpr *left, const GqlLabelExpr *right)
+equivalent_label_expr(GqlLabelExpr *left, GqlLabelExpr *right)
 {
+	GqlLabelWalk a;
+	GqlLabelWalk b;
+
+	if (left == right)
+		return true;
 	if (left == NULL || right == NULL)
-		return left == right;
-	return left->kind == right->kind && left->index == right->index &&
-		equivalent_label_expr(left->left, right->left) &&
-		equivalent_label_expr(left->right, right->right);
+		return false;
+	gql_label_walk_begin(&a, left);
+	gql_label_walk_begin(&b, right);
+	do
+	{
+		left = gql_label_walk_next(&a);
+		right = gql_label_walk_next(&b);
+	} while (left != NULL && right != NULL &&
+			 left->kind == right->kind && left->index == right->index);
+	gql_label_walk_end(&a);
+	gql_label_walk_end(&b);
+	return left == NULL && right == NULL;
 }
 
 static bool
@@ -1719,21 +7962,135 @@ static bool
 equivalent_result_expr(const GqlExpr *left, const GqlExpr *right);
 
 static bool
+scalar_is_arithmetic(const GqlScalarExpr *expr)
+{
+	return expr != NULL &&
+		(expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT ||
+		 expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE);
+}
+
+static bool
+unparenthesized_arithmetic(const GqlScalarExpr *expr)
+{
+	return scalar_is_arithmetic(expr) && !expr->nested_value_expression;
+}
+
+static bool
+arithmetic_has_recursive_left(const GqlScalarExpr *expr)
+{
+	return expr->right != NULL &&
+		(expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT);
+}
+
+static bool
+captured_product(const GqlScalarExpr *expr)
+{
+	return expr->arithmetic_steps != NULL && expr->kind == GQL_SCALAR_MULTIPLY;
+}
+
+static bool
+unparenthesized_concat(const GqlScalarExpr *expr)
+{
+	return expr->kind == GQL_SCALAR_CONCAT && !expr->nested_value_expression;
+}
+
+static bool
+concat_chain_captured(const GqlScalarExpr *expr)
+{
+	for (;; expr = expr->left)
+	{
+		if (expr->concat_steps != NULL)
+			return true;
+		if (!unparenthesized_concat(expr->left))
+			return false;
+	}
+}
+
+static void
+captured_concat_roster(const GqlScalarExpr *expr, const GqlScalarExpr **primaries)
+{
+	const GqlScalarExpr *roster = expr->right;
+
+	Assert(expr->concat_rhs_count > 0 && expr->concat_rhs_count <= GQL_MAX_CAPTURED_PRIMARIES);
+	for (int i = expr->concat_rhs_count - 1; i > 0; i--)
+	{
+		Assert(roster->kind == GQL_SCALAR_CONCAT && roster->concat_steps == NULL);
+		primaries[i] = roster->right;
+		roster = roster->left;
+	}
+	primaries[0] = roster;
+}
+
+static bool
+same_scalar_steps(const bytea *a, const bytea *b)
+{
+	return a == b || (a != NULL && b != NULL && VARSIZE(a) == VARSIZE(b) &&
+					  memcmp(VARDATA(a), VARDATA(b), VARSIZE(a) - VARHDRSZ) == 0);
+}
+
+static bool
 equivalent_scalar_expr(const GqlScalarExpr *left, const GqlScalarExpr *right)
 {
 	if (left == NULL || right == NULL)
 		return left == right;
-	if (left->kind != right->kind || left->type != right->type || left->comparison != right->comparison)
+	check_stack_depth();
+	if (left->kind != right->kind || left->type != right->type ||
+		left->comparison != right->comparison || left->normal_form != right->normal_form ||
+		left->arithmetic_op_sql != right->arithmetic_op_sql ||
+		left->arithmetic_program_sql != right->arithmetic_program_sql ||
+		left->captured_rhs_count != right->captured_rhs_count ||
+		left->concat_rhs_count != right->concat_rhs_count ||
+		left->captured_lazy_rhs != right->captured_lazy_rhs ||
+		left->continues_conditional != right->continues_conditional)
 		return false;
+	if (!same_scalar_steps(left->arithmetic_steps, right->arithmetic_steps) ||
+		!same_scalar_steps(left->concat_steps, right->concat_steps))
+		return false;
+	if (left->kind == GQL_SCALAR_PROPERTY && !same_name(left->property_name, right->property_name))
+		return false;
+	if (left->request_semantics)
+	{
+		/* Parentheses matter where they split the enclosing NULL guard. */
+		if (scalar_is_arithmetic(left) &&
+			((!arithmetic_has_recursive_left(left) &&
+			  unparenthesized_arithmetic(left->left) != unparenthesized_arithmetic(right->left)) ||
+			 unparenthesized_arithmetic(left->right) != unparenthesized_arithmetic(right->right)))
+			return false;
+		if (left->kind == GQL_SCALAR_CONCAT &&
+			unparenthesized_concat(left->left) != unparenthesized_concat(right->left))
+			return false;
+	}
 	if (left->kind == GQL_SCALAR_REFERENCE)
 		return equivalent_result_expr(left->reference, right->reference);
 	if (left->kind == GQL_SCALAR_LITERAL)
 	{
+		if (left->value.session_user || right->value.session_user)
+			return left->value.session_user && right->value.session_user;
+		if (left->value.approximate || right->value.approximate)
+			return left->value.approximate && right->value.approximate &&
+				memcmp(&left->value.float_value, &right->value.float_value, sizeof(float8)) == 0;
+		if (OidIsValid(left->value.bound_type) || OidIsValid(right->value.bound_type))
+			return left->value.bound_type == right->value.bound_type &&
+				left->value.bound_isnull == right->value.bound_isnull &&
+				left->value.bound_exact_scale == right->value.bound_exact_scale &&
+				left->value.bound_value == right->value.bound_value;
 		if (left->value.parameter != NULL || right->value.parameter != NULL)
 			return same_name(left->value.parameter, right->value.parameter);
+		if (left->value.boolean_null != right->value.boolean_null)
+			return false;
+		if (left->value.string_scalar != NULL || right->value.string_scalar != NULL)
+		{
+			const bytea *a = left->value.string_scalar;
+			const bytea *b = right->value.string_scalar;
+
+			return a != NULL && b != NULL && VARSIZE(a) == VARSIZE(b) &&
+				memcmp(VARDATA(a), VARDATA(b), VARSIZE(a) - VARHDRSZ) == 0;
+		}
 		if (left->value.literal == NULL || right->value.literal == NULL)
 			return left->value.literal == right->value.literal;
-		return compareJsonbContainers(&left->value.literal->root, &right->value.literal->root) == 0;
+		/* JSONB equality ignores an exact number's declared scale. */
+		return compareJsonbContainers(&left->value.literal->root, &right->value.literal->root) == 0 &&
+			(!left->request_semantics || scalar_exact_scale(left) == scalar_exact_scale(right));
 	}
 	return equivalent_scalar_expr(left->left, right->left) &&
 		equivalent_scalar_expr(left->right, right->right) &&
@@ -1743,6 +8100,7 @@ equivalent_scalar_expr(const GqlScalarExpr *left, const GqlScalarExpr *right)
 static bool
 equivalent_result_expr(const GqlExpr *left, const GqlExpr *right)
 {
+	check_stack_depth();
 	if (left->kind != right->kind || left->type != right->type)
 		return false;
 	if (left->kind == GQL_EXPR_AGGREGATE)
@@ -1751,12 +8109,16 @@ equivalent_result_expr(const GqlExpr *left, const GqlExpr *right)
 			 left->operand == right->operand : equivalent_result_expr(left->operand, right->operand));
 	if (left->kind == GQL_EXPR_COMPOUND)
 		return equivalent_scalar_expr(left->compound, right->compound);
+	if (left->kind == GQL_EXPR_EXISTS)
+		return left == right;
 	if (!same_name(left->variable, right->variable))
 		return false;
 	if (left->kind == GQL_EXPR_LABELED)
 		return left->label_negated == right->label_negated &&
 			equivalent_label_filter(left->label_filter, right->label_filter);
-	return left->kind != GQL_EXPR_PROPERTY || same_name(left->property, right->property);
+	/* Identical names in the representative can vary independently across occurrences. */
+	return left->kind != GQL_EXPR_PROPERTY ||
+		(left->property_key_sql == right->property_key_sql && same_name(left->property, right->property));
 }
 
 static int
@@ -1790,6 +8152,15 @@ find_result_column(const GqlQuery *query, const GqlExpr *expr, const char *claus
 static int
 append_result_input(const GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr)
 {
+	/* Fixed request sort keys and staged scalar inputs stay in SQL, not the executor's tuple buffers. */
+	if (list_length(plan->result_inputs) >= GQL_QUERY_MAX_INPUT_COLUMNS &&
+		!((expr->order_key || expr->staged_scalar_input) &&
+		  request_reference_diagnostics(query) && can_stage_fixed_predicates(query)))
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("too many GQL result inputs"),
+				 internalerrquery(query->source),
+				 internalerrposition(expr->position)));
 	if (plan->result_inputs == query->projections)
 		plan->result_inputs = list_copy(query->projections);
 	plan->result_inputs = lappend(plan->result_inputs, expr);
@@ -1797,12 +8168,112 @@ append_result_input(const GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr)
 }
 
 static void
-resolve_grouping(const GqlQuery *query, const GqlBindings *bindings, GqlQueryPlan *plan)
+add_staged_scalar_inputs(const GqlQuery *query, GqlQueryPlan *plan, GqlScalarExpr *scalar,
+						 List **private_inputs)
+{
+	GqlExpr    *ref;
+
+	if (scalar == NULL)
+		return;
+	check_stack_depth();
+	if (scalar->kind == GQL_SCALAR_SIMPLE_CASE && scalar->reference != NULL)
+		add_staged_scalar_inputs(query, plan, scalar->left, private_inputs);
+	else if (scalar->kind != GQL_SCALAR_REFERENCE)
+	{
+		add_staged_scalar_inputs(query, plan, scalar->left, private_inputs);
+		add_staged_scalar_inputs(query, plan, scalar->right, private_inputs);
+		add_staged_scalar_inputs(query, plan, scalar->otherwise, private_inputs);
+		return;
+	}
+
+	ref = scalar->reference;
+	/* Unit COUNT(*) needs the row, not a staged value. */
+	if (ref->kind == GQL_EXPR_EXISTS ||
+		(plan->request_semantics && plan->unit_return_aggregates &&
+		 gql_is_vertical_aggregate(ref) && ref->operand == NULL))
+		return;
+	ref->staged_scalar_input = true;
+	if (private_inputs != NULL)
+	{
+		*private_inputs = lappend(*private_inputs, ref);
+		scalar->argument = list_length(plan->result_inputs) + list_length(*private_inputs);
+	}
+	else
+		scalar->argument = append_result_input(query, plan, ref);
+}
+
+static void
+check_grouped_unit_scalar(const GqlQuery *query, const GqlBindings *bindings,
+						  const GqlScalarExpr *scalar, const List *keys,
+						  const Bitmapset *grouped_elements, int position,
+						  bool order_by)
+{
+	const GqlExpr *ref;
+	ListCell   *item;
+	int			binding;
+
+	if (scalar == NULL)
+		return;
+	check_stack_depth();
+	foreach(item, keys)
+	{
+		const GqlExpr *key = lfirst(item);
+
+		if (key->kind == GQL_EXPR_COMPOUND && equivalent_scalar_expr(scalar, key->compound))
+			return;
+	}
+	if (scalar->kind == GQL_SCALAR_SIMPLE_CASE && scalar->reference != NULL)
+	{
+		check_grouped_unit_scalar(query, bindings, scalar->left, keys, grouped_elements,
+								  position, order_by);
+		check_grouped_unit_scalar(query, bindings, scalar->reference->compound, keys,
+								  grouped_elements, scalar->reference->position, order_by);
+		return;
+	}
+	if (scalar->kind != GQL_SCALAR_REFERENCE)
+	{
+		check_grouped_unit_scalar(query, bindings, scalar->left, keys, grouped_elements,
+								  position, order_by);
+		check_grouped_unit_scalar(query, bindings, scalar->right, keys, grouped_elements,
+								  position, order_by);
+		check_grouped_unit_scalar(query, bindings, scalar->otherwise, keys, grouped_elements,
+								  position, order_by);
+		return;
+	}
+	ref = scalar->reference;
+	if (gql_is_vertical_aggregate(ref))
+		return;
+	binding = find_entity(bindings, ref->variable);
+	if (binding >= 0 && bms_is_member(binding, grouped_elements))
+		return;
+	foreach(item, keys)
+		if (equivalent_result_expr(ref, lfirst(item)))
+			return;
+	if (ref->kind == GQL_EXPR_COMPOUND)
+	{
+		check_grouped_unit_scalar(query, bindings, ref->compound, keys,
+								  grouped_elements, ref->position, order_by);
+		return;
+	}
+	ereport(ERROR,
+			(errcode(ERRCODE_GROUPING_ERROR),
+			 errmsg(order_by ?
+					"unprojected GQL ORDER BY expressions must be listed in GROUP BY" :
+					"nonaggregate GQL RETURN expressions must be listed in GROUP BY"),
+			 internalerrquery(query->source),
+			 internalerrposition(ref->position != 0 ? ref->position : position)));
+}
+
+static void
+resolve_grouping(const GqlQuery *query, const GqlBindings *bindings, GqlQueryPlan *plan,
+				 List **group_keys_out, Bitmapset **grouped_elements_out)
 {
 	ListCell   *cell;
 	List	   *keys = NIL;
-	bool		grouped_elements[GQL_MAX_BINDINGS] = {false};
+	Bitmapset  *grouped_elements = NULL;
 
+	*group_keys_out = NIL;
+	*grouped_elements_out = NULL;
 	if (query->grouping != GQL_GROUP_EXPLICIT)
 		return;
 	foreach(cell, query->group_by)
@@ -1817,7 +8288,7 @@ resolve_grouping(const GqlQuery *query, const GqlBindings *bindings, GqlQueryPla
 
 			if (binding >= 0 && bindings->entities[binding].scope == GQL_BIND_SINGLETON)
 			{
-				grouped_elements[binding] = true;
+				grouped_elements = bms_add_member(grouped_elements, binding);
 				key->kind = GQL_EXPR_GRAPH_ID;
 				key->variable = source->variable;
 				column = find_result_column(query, key, "GROUP BY");
@@ -1826,10 +8297,11 @@ resolve_grouping(const GqlQuery *query, const GqlBindings *bindings, GqlQueryPla
 		if (column == 0)
 		{
 			append_result_input(query, plan, key);
+			keys = lappend(keys, key);
 			continue;
 		}
 		source = list_nth(query->projections, column - 1);
-		if (gql_is_vertical_aggregate(source))
+		if (gql_is_vertical_aggregate(source) || source->unit_scalar)
 			ereport(ERROR,
 					(errcode(ERRCODE_GROUPING_ERROR),
 					 errmsg("GQL GROUP BY cannot use an aggregate result"),
@@ -1839,19 +8311,36 @@ resolve_grouping(const GqlQuery *query, const GqlBindings *bindings, GqlQueryPla
 	}
 	foreach(cell, query->projections)
 	{
-		const GqlExpr *projection = lfirst(cell);
+		GqlExpr    *projection = lfirst(cell);
 		ListCell   *item;
 		int			binding;
 
 		if (gql_is_vertical_aggregate(projection))
 			continue;
+		if (projection->unit_scalar)
+		{
+			check_grouped_unit_scalar(query, bindings, projection->compound,
+									  keys, grouped_elements, projection->position, false);
+			continue;
+		}
 		binding = find_entity(bindings, projection->variable);
 		/* Scalar values of the same element image do not split its identity group. */
-		if (binding >= 0 && grouped_elements[binding])
+		if (binding >= 0 && bms_is_member(binding, grouped_elements))
 			continue;
 		foreach(item, keys)
 			if (equivalent_result_expr(projection, lfirst(item)))
 				break;
+		if (item == NULL && projection->kind == GQL_EXPR_COMPOUND &&
+			use_unit_return_aggregates(query) && can_stage_fixed_predicates(query) &&
+			!compound_uses_group(bindings, projection->compound))
+		{
+			check_grouped_unit_scalar(query, bindings, projection->compound,
+									  keys, grouped_elements, projection->position, false);
+			if (projection->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
+				!scalar_has_exists(projection->compound))
+				projection->unit_scalar = true;
+			continue;
+		}
 		if (item == NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_GROUPING_ERROR),
@@ -1859,18 +8348,118 @@ resolve_grouping(const GqlQuery *query, const GqlBindings *bindings, GqlQueryPla
 					 internalerrquery(query->source),
 					 internalerrposition(projection->position)));
 	}
-	list_free(keys);
+	*group_keys_out = keys;
+	*grouped_elements_out = grouped_elements;
 }
 
-static void
-resolve_result_order_columns(const GqlQuery *query)
+static bool
+sort_reference_needs_projected_value(const GqlQuery *query, const GqlExpr *expr)
 {
 	ListCell   *cell;
+
+	/* References inside an aggregate operand use the aggregate's input scope. */
+	if (expr == NULL || expr->kind == GQL_EXPR_AGGREGATE || expr->variable == NULL)
+		return false;
+	foreach(cell, query->projections)
+	{
+		const GqlExpr *projection = lfirst(cell);
+
+		if (same_name(expr->variable, projection->alias))
+			return projection->kind != GQL_EXPR_VARIABLE ||
+				!same_name(expr->variable, projection->variable);
+	}
+	ereport(ERROR,
+			(annotation_errcode(query, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+			 errmsg("GQL ORDER BY variable \"%s\" is not a RETURN alias", expr->variable),
+			 internalerrquery(query->source),
+			 internalerrposition(expr->variable_position != 0 ? expr->variable_position : expr->position)));
+}
+
+static bool
+sort_scalar_needs_projected_value(const GqlQuery *query, const GqlScalarExpr *scalar)
+{
+	bool		needs_result;
+
+	if (scalar == NULL)
+		return false;
+	check_stack_depth();
+	if (scalar->kind == GQL_SCALAR_REFERENCE)
+		return sort_reference_needs_projected_value(query, scalar->reference);
+	needs_result = sort_scalar_needs_projected_value(query, scalar->left);
+	needs_result |= sort_scalar_needs_projected_value(query, scalar->right);
+	needs_result |= sort_scalar_needs_projected_value(query, scalar->otherwise);
+	return needs_result;
+}
+
+static int compact_return_conditionals(GqlScalarExpr *scalar);
+
+static void
+resolve_result_order_columns(GqlQuery *query, const GqlBindings *bindings, bool require_return_aggregate)
+{
+	ListCell   *cell;
+	bool		request = request_reference_diagnostics(query) &&
+		query->mutation == GQL_MUTATION_NONE;
+	bool		aliases_only = request && query->grouping != GQL_GROUP_EXPLICIT &&
+		(query->distinct || !require_return_aggregate);
 
 	foreach(cell, query->result_page.order_by)
 	{
 		GqlOrderKey *key = lfirst(cell);
 
+		if (key->quoted_name != NULL)
+		{
+			ListCell   *item;
+
+			foreach(item, query->projections)
+			{
+				const GqlExpr *projection = lfirst(item);
+
+				if (same_name(key->quoted_name, projection->alias))
+				{
+					key->expr->kind = GQL_EXPR_VARIABLE;
+					key->expr->variable = projection->alias;
+					key->expr->compound = NULL;
+					break;
+				}
+			}
+		}
+		if (key->contains_aggregate && key->expr->kind == GQL_EXPR_COMPOUND)
+			resolve_compound_result_aggregates(query, bindings, key->expr);
+		if (request && require_return_aggregate && key->contains_aggregate)
+			ereport(ERROR,
+					(annotation_errcode(query, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errmsg("GQL ORDER BY aggregates require aggregation or GROUP BY in RETURN"),
+					 internalerrquery(query->source),
+					 internalerrposition(key->expr->position)));
+		if (aliases_only)
+		{
+			bool		needs_result = sort_reference_needs_projected_value(query, key->expr);
+
+			needs_result |= sort_scalar_needs_projected_value(query, key->expr->compound);
+			/* A same-named input is not the value of a remapped result alias. */
+			if (needs_result && key->expr->kind != GQL_EXPR_VARIABLE)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("GQL ORDER BY expressions over renamed or computed RETURN aliases are not supported"),
+						 internalerrquery(query->source),
+						 internalerrposition(key->expr->position)));
+		}
+		if (request && key->contains_aggregate && !key->expr->has_horizontal_aggregate &&
+			(key->expr->kind != GQL_EXPR_AGGREGATE || key->expr->nested_value_expression))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("compound GQL terminal sort keys containing aggregates are not supported"),
+					 internalerrquery(query->source),
+					 internalerrposition(key->expr->position)));
+		if (request && can_stage_fixed_predicates(query) && !query->is_select)
+		{
+			GqlExpr    *target = key->expr->kind == GQL_EXPR_AGGREGATE && key->expr->operand != NULL ?
+				key->expr->operand : key->expr;
+
+			if (target->kind == GQL_EXPR_COMPOUND &&
+				target->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+				target->scalar_terms -= compact_return_conditionals(target->compound);
+		}
 		key->column = find_result_column(query, key->expr, "ORDER BY");
 		if (key->column != 0)
 			continue;
@@ -1889,22 +8478,92 @@ resolve_result_order_columns(const GqlQuery *query)
 	}
 }
 
-static void
-resolve_result_order(GqlQuery *query, const GqlBindings *bindings, GqlQueryPlan *plan)
+static bool
+use_unit_return_aggregates(const GqlQuery *query)
 {
+	return (OidIsValid(query->working_graph.auth_role) || !gql_legacy_return_grouping) &&
+		!query->is_select &&
+		query->mutation == GQL_MUTATION_NONE;
+}
+
+static List *
+compact_projected_sort_keys(List *keys)
+{
+	Bitmapset  *seen = NULL;
+	List	   *compact = NIL;
 	ListCell   *cell;
 
-	resolve_result_order_columns(query);
-	/* A vertical sort aggregate can establish implicit grouping for every sort key. */
+	/* Keep the first later occurrence of each column: it triggers a full
+	 * domain check even if the leading key is the same column. */
+	for_each_from(cell, keys, 1)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		if (key->expr->kind == GQL_EXPR_VARIABLE && key->column != 0)
+		{
+			if (bms_is_member(key->column, seen))
+			{
+				if (compact == NIL)
+					compact = list_copy_head(keys, foreach_current_index(cell));
+				continue;
+			}
+			seen = bms_add_member(seen, key->column);
+		}
+		if (compact != NIL)
+			compact = lappend(compact, lfirst(cell));
+	}
+	bms_free(seen);
+	return compact == NIL ? keys : compact;
+}
+
+static void
+resolve_result_order(GqlQuery *query, const GqlBindings *bindings, GqlQueryPlan *plan,
+					 const List *group_keys, const Bitmapset *grouped_elements)
+{
+	ListCell   *cell;
+	bool		require_return_aggregate = use_unit_return_aggregates(query) &&
+		query->grouping != GQL_GROUP_EXPLICIT;
+
+	if (require_return_aggregate)
+		foreach(cell, query->projections)
+		{
+			const GqlExpr *expr = lfirst(cell);
+
+			if (expr->kind == GQL_EXPR_AGGREGATE || expr->unit_scalar ||
+				expr->has_horizontal_aggregate)
+			{
+				require_return_aggregate = false;
+				break;
+			}
+		}
+
+	resolve_result_order_columns(query, bindings, require_return_aggregate);
+	if (request_reference_diagnostics(query) && query->mutation == GQL_MUTATION_NONE)
+		query->result_page.order_by = compact_projected_sort_keys(query->result_page.order_by);
 	foreach(cell, query->result_page.order_by)
 	{
 		GqlOrderKey *key = lfirst(cell);
 
 		if (key->column != 0)
 			continue;
+		if (require_return_aggregate &&
+			(key->expr->kind == GQL_EXPR_AGGREGATE || key->expr->has_horizontal_aggregate))
+			ereport(ERROR,
+					(errcode(ERRCODE_GROUPING_ERROR),
+					 errmsg("GQL ORDER BY aggregates require aggregation or GROUP BY in RETURN"),
+					 internalerrquery(query->source),
+					 internalerrposition(key->expr->position)));
 		resolve_aggregate_scope(query, bindings, key->expr);
 		if (gql_is_vertical_aggregate(key->expr) && query->grouping == GQL_GROUP_NONE)
+		{
+			if (is_standalone_return(query) || query->return_star_position != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_GROUPING_ERROR),
+						 errmsg("GQL ORDER BY aggregates require aggregation or GROUP BY in RETURN"),
+						 internalerrquery(query->source),
+						 internalerrposition(key->expr->position)));
 			query->grouping = GQL_GROUP_IMPLICIT;
+		}
 	}
 	foreach(cell, query->result_page.order_by)
 	{
@@ -1913,45 +8572,858 @@ resolve_result_order(GqlQuery *query, const GqlBindings *bindings, GqlQueryPlan 
 
 		if (key->column != 0)
 			continue;
+		if (key->expr->kind == GQL_EXPR_VARIABLE)
+		{
+			int			binding = find_entity(bindings, key->expr->variable);
+
+			if (binding >= 0 && bms_is_member(binding, grouped_elements))
+			{
+				key->expr->kind = GQL_EXPR_GRAPH_ID;
+				key->column = find_result_column(query, key->expr, "ORDER BY");
+				if (key->column != 0)
+					continue;
+			}
+		}
 		for_each_from(input, plan->result_inputs, list_length(query->projections))
 			if (equivalent_result_expr(key->expr, lfirst(input)))
 			{
+				((GqlExpr *) lfirst(input))->order_key = true;
 				key->column = foreach_current_index(input) + 1;
 				break;
 			}
 		if (key->column != 0)
 			continue;
 		if (query->grouping != GQL_GROUP_NONE && !gql_is_vertical_aggregate(key->expr))
-			ereport(ERROR,
-					(errcode(ERRCODE_GROUPING_ERROR),
-					 errmsg("unprojected GQL ORDER BY expressions must be listed in GROUP BY"),
-					 internalerrquery(query->source),
-					 internalerrposition(key->expr->position)));
+		{
+			int			binding = find_entity(bindings, key->expr->variable);
+
+			if (binding >= 0 && bms_is_member(binding, grouped_elements))
+			{
+				/* Scalar values of the same element image do not split its identity group. */
+			}
+			else if (key->expr->kind == GQL_EXPR_COMPOUND &&
+					 use_unit_return_aggregates(query) && can_stage_fixed_predicates(query) &&
+					 !compound_uses_group(bindings, key->expr->compound))
+			{
+				check_grouped_unit_scalar(query, bindings, key->expr->compound,
+										  group_keys, grouped_elements, key->expr->position, true);
+				if (key->expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
+					!scalar_has_exists(key->expr->compound))
+					key->expr->unit_scalar = true;
+			}
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_GROUPING_ERROR),
+						 errmsg("unprojected GQL ORDER BY expressions must be listed in GROUP BY"),
+						 internalerrquery(query->source),
+						 internalerrposition(key->expr->position)));
+		}
+		key->expr->order_key = true;
 		key->column = append_result_input(query, plan, key->expr);
 	}
 }
 
+static int
+compare_binding_names(const ListCell *left, const ListCell *right)
+{
+	return strcmp(lfirst(left), lfirst(right));
+}
+
 static void
-resolve_result_layout(GqlQuery *query, const GqlBindings *bindings, GqlQueryPlan *plan)
+expand_return_star(GqlQuery *query, const GqlBindings *bindings, const int *inherited,
+				   const GqlPattern *const *inherited_paths)
+{
+	List	   *names = NIL;
+	ListCell   *cell;
+	const char *previous = NULL;
+
+	for (int i = 0; i < bindings->count; i++)
+		if (bindings->entities[i].name != NULL &&
+			(!use_unit_return_aggregates(query) || query->nmatch_clauses == 0 ||
+			 bindings->entities[i].ambient_index == 0) &&
+			(inherited == NULL || (inherited[i] < 0 && bindings->entities[i].ambient_column == NULL)))
+			names = lappend(names, unconstify(char *, bindings->entities[i].name));
+	if (query->select_input != NULL)
+		foreach(cell, query->select_input->projections)
+			names = lappend(names, ((GqlExpr *) lfirst(cell))->alias);
+	foreach(cell, bindings->node_aliases)
+	{
+		const GqlNodeAlias *alias = lfirst(cell);
+
+		if (inherited == NULL || !alias->inherited)
+			names = lappend(names, unconstify(char *, alias->name));
+	}
+	/* Implicit YIELD exposes whole-path variables, not subpath variables (§16.3). */
+	for (int i = 0; i < query->npatterns; i++)
+		if (query->patterns[i].name != NULL &&
+			(inherited_paths == NULL || (inherited_paths[i] == NULL && query->patterns[i].ambient_column == NULL)))
+			names = lappend(names, query->patterns[i].name);
+	if (names == NIL && !query->is_select)
+		ereport(ERROR,
+				(annotation_errcode(query, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 errmsg("GQL RETURN * requires at least one named input column"),
+				 internalerrquery(query->source),
+				 internalerrposition(query->return_star_position)));
+	list_sort(names, compare_binding_names);
+	foreach(cell, names)
+	{
+		char	   *name = lfirst(cell);
+		GqlExpr    *expr;
+
+		if (query->is_select && same_name(previous, name))
+			continue;
+		previous = name;
+		if (list_length(query->projections) == GQL_QUERY_MAX_COLUMNS)
+		{
+			int			sqlstate = request_reference_diagnostics(query) ?
+				ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION : ERRCODE_PROGRAM_LIMIT_EXCEEDED;
+
+			ereport(ERROR,
+					(annotation_errcode(query, sqlstate),
+					 errmsg("too many GQL result columns"),
+					 internalerrquery(query->source),
+					 internalerrposition(query->return_star_position)));
+		}
+		expr = palloc0(sizeof(GqlExpr));
+		expr->kind = GQL_EXPR_VARIABLE;
+		expr->position = query->return_star_position;
+		expr->variable = name;
+		expr->alias = name;
+		query->projections = lappend(query->projections, expr);
+	}
+	list_free(names);
+}
+
+static void
+resolve_having_inputs(GqlQuery *query, const GqlBindings *bindings, GqlQueryPlan *plan,
+					  GqlScalarExpr *scalar)
+{
+	if (scalar == NULL)
+		return;
+	check_stack_depth();
+	if (scalar->kind == GQL_SCALAR_REFERENCE)
+	{
+		GqlExpr    *ref = scalar->reference;
+		ListCell   *cell;
+
+		resolve_aggregate_scope(query, bindings, ref);
+		foreach(cell, plan->result_inputs)
+		{
+			GqlExpr    *input = lfirst(cell);
+
+			if (equivalent_result_expr(ref, input))
+			{
+				scalar->reference = input;
+				scalar->argument = foreach_current_index(cell) + 1;
+				return;
+			}
+		}
+		if (!gql_is_vertical_aggregate(ref))
+			ereport(ERROR,
+					(errcode(ERRCODE_GROUPING_ERROR),
+					 errmsg("GQL HAVING can use aggregates and grouped expressions, not SELECT aliases"),
+					 internalerrquery(query->source),
+					 internalerrposition(ref->position)));
+		scalar->argument = append_result_input(query, plan, ref);
+		return;
+	}
+	resolve_having_inputs(query, bindings, plan, scalar->left);
+	resolve_having_inputs(query, bindings, plan, scalar->right);
+	resolve_having_inputs(query, bindings, plan, scalar->otherwise);
+}
+
+static bool
+untyped_null_literal(const GqlScalarExpr *expr)
+{
+	const GqlValue *value = &expr->value;
+
+	return expr->kind == GQL_SCALAR_LITERAL && !OidIsValid(value->bound_type) &&
+		!value->boolean_null && !value->approximate && !value->session_user &&
+		value->literal == NULL && value->string_scalar == NULL && value->parameter == NULL;
+}
+
+static bool
+same_stable_scalar(const GqlScalarExpr *left, const GqlScalarExpr *right)
+{
+	if (left == NULL || left->kind != right->kind)
+		return false;
+	if (left->kind == GQL_SCALAR_REFERENCE &&
+		(left->reference->kind != GQL_EXPR_PROPERTY && left->reference->kind != GQL_EXPR_VARIABLE))
+		return false;
+	return (left->kind == GQL_SCALAR_LITERAL || left->kind == GQL_SCALAR_REFERENCE) &&
+		equivalent_scalar_expr(left, right);
+}
+
+static int
+compact_coalesce_args(GqlScalarExpr *root)
+{
+	GqlScalarExpr *first = root->left;
+	GqlScalarExpr *last = NULL;
+	GqlScalarExpr *final;
+	int			removed = 0;
+	int			arg_terms = 0;
+
+	for (GqlScalarExpr *arm = root; ; arm = arm->right)
+	{
+		GqlScalarExpr *arg = arm->left;
+
+		arg_terms += compact_return_conditionals(arg);
+		if (untyped_null_literal(arg) || same_stable_scalar(last != NULL ? last->left : NULL, arg))
+			removed += 2;		/* An argument and its COALESCE link. */
+		else if (last == NULL)
+		{
+			root->left = arg;
+			last = root;
+		}
+		else
+		{
+			last->right = arm;
+			last->continues_conditional = true;
+			last = arm;
+		}
+		if (!arm->continues_conditional)
+		{
+			final = arm->right;
+			break;
+		}
+	}
+	/* Keep the conditional's type inference, even with just one useful argument. */
+	if (last == NULL)
+	{
+		last = root;
+		last->left = first;
+		removed -= 2;
+	}
+	last->right = final;
+	last->continues_conditional = false;
+	return removed + arg_terms + compact_return_conditionals(final);
+}
+
+static int
+same_simple_case_test(const GqlScalarExpr *previous, const GqlScalarExpr *test)
+{
+	if (previous == NULL || previous->kind != test->kind ||
+		previous->comparison != test->comparison)
+		return 0;
+	if (test->kind == GQL_SCALAR_COMPARE && same_stable_scalar(previous->right, test->right))
+		return 3;				/* Test, selector placeholder, comparand. */
+	if (test->kind == GQL_SCALAR_IS_TEST)
+		return 2;
+	return 0;
+}
+
+static GqlScalarExpr *
+compact_when_alternatives(GqlScalarExpr *test, const GqlScalarExpr **previous, int *removed)
+{
+	int			terms;
+
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+	{
+		test->left = compact_when_alternatives(test->left, previous, removed);
+		test->right = compact_when_alternatives(test->right, previous, removed);
+		if (test->left == NULL || test->right == NULL)
+		{
+			++*removed;			/* The discarded alternative no longer needs its OR. */
+			return test->left != NULL ? test->left : test->right;
+		}
+		return test;
+	}
+	terms = same_simple_case_test(*previous, test);
+	if (terms != 0)
+	{
+		*removed += terms;
+		return NULL;
+	}
+	*previous = test;
+	return test;
+}
+
+static int
+compact_case_arms(GqlScalarExpr *root, bool simple)
+{
+	GqlScalarExpr *last = root;
+	int			removed = 0;
+
+	for (GqlScalarExpr *arm = root; ; arm = arm->otherwise)
+	{
+		int			condition_terms;
+
+		if (simple)
+		{
+			const GqlScalarExpr *previous = NULL;
+
+			arm->left = compact_when_alternatives(arm->left, &previous, &removed);
+		}
+		removed += compact_return_conditionals(arm->left);
+		removed += compact_return_conditionals(arm->right);
+		condition_terms = arm == last ? 0 :
+			simple ? same_simple_case_test(last->left, arm->left) :
+			same_stable_scalar(last->left, arm->left) ? 1 : 0;
+		if (condition_terms != 0 && same_stable_scalar(last->right, arm->right))
+			removed += condition_terms + 2;	/* WHEN link and result. */
+		else if (arm != last)
+		{
+			last->otherwise = arm;
+			last->continues_conditional = true;
+			last = arm;
+		}
+		if (!arm->continues_conditional)
+		{
+			last->otherwise = arm->otherwise;
+			last->continues_conditional = false;
+			return removed + compact_return_conditionals(last->otherwise);
+		}
+	}
+}
+
+static int
+compact_return_conditionals(GqlScalarExpr *scalar)
+{
+	int			removed = 0;
+
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+	{
+		if (scalar->kind == GQL_SCALAR_COALESCE)
+			return removed + compact_coalesce_args(scalar);
+		if (scalar->kind == GQL_SCALAR_CASE)
+			return removed + compact_case_arms(scalar, false);
+		if (scalar->kind == GQL_SCALAR_SIMPLE_CASE)
+			return removed + compact_return_conditionals(scalar->left) +
+				compact_case_arms(scalar->right, true);
+		removed += compact_return_conditionals(scalar->left);
+		if (scalar->otherwise != NULL)
+			removed += compact_return_conditionals(scalar->right);
+	}
+	return removed;
+}
+
+static GqlExpr *
+new_unit_scalar_input(GqlScalarExpr *scalar, int terms, int position)
+{
+	GqlExpr    *input = palloc0(sizeof(GqlExpr));
+
+	input->kind = GQL_EXPR_COMPOUND;
+	input->compound = scalar;
+	input->position = scalar->position > 0 ? scalar->position : position;
+	input->scalar_terms = terms;
+	return input;
+}
+
+static int
+restore_unit_scalar_inputs(GqlScalarExpr **link)
+{
+	GqlScalarExpr *scalar = *link;
+	int			restored = 0;
+
+	if (scalar == NULL)
+		return 0;
+	check_stack_depth();
+	if (scalar->kind == GQL_SCALAR_REFERENCE)
+	{
+		if (scalar->reference->kind == GQL_EXPR_COMPOUND)
+		{
+			*link = scalar->reference->compound;
+			return scalar->reference->scalar_terms - 1 + restore_unit_scalar_inputs(link);
+		}
+		return 0;
+	}
+	if (scalar->kind == GQL_SCALAR_CASE || scalar->kind == GQL_SCALAR_COALESCE)
+	{
+		bool		searched = scalar->kind == GQL_SCALAR_CASE;
+		GqlScalarExpr *arm = scalar;
+
+		for (;;)
+		{
+			GqlScalarExpr **next = searched ? &arm->otherwise : &arm->right;
+
+			restored += restore_unit_scalar_inputs(&arm->left);
+			if (searched)
+				restored += restore_unit_scalar_inputs(&arm->right);
+			if (!arm->continues_conditional)
+			{
+				restored += restore_unit_scalar_inputs(next);
+				break;
+			}
+			arm = *next;
+		}
+		return restored;
+	}
+	if (scalar->kind == GQL_SCALAR_SIMPLE_CASE && scalar->reference != NULL)
+	{
+		restored += scalar->reference->scalar_terms - 1;
+		scalar->reference = NULL;
+	}
+	restored += restore_unit_scalar_inputs(&scalar->left);
+	restored += restore_unit_scalar_inputs(&scalar->right);
+	return restored;
+}
+
+static int
+split_unit_scalar_inputs(GqlScalarExpr **link, bool simple_arms, bool *has_sql, int position)
+{
+	GqlScalarExpr *scalar = *link;
+	bool		sql = false;
+	int			terms = 1;
+
+	if (scalar == NULL)
+		return 0;
+	check_stack_depth();
+	if (scalar->kind == GQL_SCALAR_REFERENCE)
+	{
+		GqlExpr    *ref = scalar->reference;
+		GqlExpr    *operand = ref->operand;
+
+		sql = ref->kind == GQL_EXPR_AGGREGATE || ref->kind == GQL_EXPR_EXISTS ||
+			ref->kind == GQL_EXPR_VARIABLE || ref->kind == GQL_EXPR_GRAPH_ID ||
+			ref->kind == GQL_EXPR_ELEMENT_REFERENCE;
+		if (ref->kind == GQL_EXPR_AGGREGATE && operand != NULL)
+		{
+			if (operand->kind == GQL_EXPR_COMPOUND &&
+				operand->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+				operand->scalar_terms -= compact_return_conditionals(operand->compound);
+			if (operand->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
+				terms += operand->scalar_terms;
+		}
+	}
+	else if (scalar->kind == GQL_SCALAR_CASE || scalar->kind == GQL_SCALAR_COALESCE)
+	{
+		bool		searched = scalar->kind == GQL_SCALAR_CASE;
+		GqlScalarExpr *arm = scalar;
+
+		/* Keep the continuation in its original CASE or COALESCE. */
+		for (;;)
+		{
+			GqlScalarExpr **next = searched ? &arm->otherwise : &arm->right;
+
+			terms += split_unit_scalar_inputs(&arm->left, false, &sql, position);
+			if (searched)
+				terms += split_unit_scalar_inputs(&arm->right, false, &sql, position);
+			if (!arm->continues_conditional)
+			{
+				terms += split_unit_scalar_inputs(next, false, &sql, position);
+				break;
+			}
+			++terms;
+			arm = *next;
+		}
+	}
+	else if (scalar->kind == GQL_SCALAR_SIMPLE_CASE)
+	{
+		bool		arms_sql = false;
+		int			arms;
+
+		terms += split_unit_scalar_inputs(&scalar->left, false, &sql, position);
+		arms = split_unit_scalar_inputs(&scalar->right, true, &arms_sql, position);
+		if (sql && !arms_sql && arms > GQL_QUERY_MAX_RESULT_TERMS)
+		{
+			/* The arms use a single framed selector supplied by the surrounding SQL. */
+			arms += restore_unit_scalar_inputs(&scalar->right);
+			scalar->reference = new_unit_scalar_input(scalar->right, arms, position);
+			scalar->reference->case_selector = scalar->left;
+			terms++;
+		}
+		else
+			terms += arms;
+		sql |= arms_sql;
+	}
+	else
+	{
+		terms += split_unit_scalar_inputs(&scalar->left, false, &sql, position);
+		terms += split_unit_scalar_inputs(&scalar->right, false, &sql, position);
+	}
+	if (!sql && !simple_arms && terms > GQL_QUERY_MAX_RESULT_TERMS &&
+		(scalar->kind == GQL_SCALAR_CASE || scalar->kind == GQL_SCALAR_SIMPLE_CASE ||
+		 scalar->kind == GQL_SCALAR_COALESCE))
+	{
+		GqlExpr    *input;
+		GqlScalarExpr *ref = palloc0(sizeof(GqlScalarExpr));
+
+		terms += restore_unit_scalar_inputs(&scalar);
+		input = new_unit_scalar_input(scalar, terms, position);
+		ref->kind = GQL_SCALAR_REFERENCE;
+		ref->reference = input;
+		ref->request_semantics = scalar->request_semantics;
+		ref->position = input->position;
+		*link = ref;
+		terms = 1;
+	}
+	*has_sql |= sql;
+	return terms;
+}
+
+static void
+try_split_unit_scalar_inputs(GqlExpr *expr)
+{
+	bool		has_sql = false;
+	int			terms = split_unit_scalar_inputs(&expr->compound, false, &has_sql, expr->position);
+
+	if (terms <= GQL_QUERY_MAX_RESULT_TERMS)
+		expr->scalar_terms = terms;
+	else
+		(void) restore_unit_scalar_inputs(&expr->compound);
+}
+
+static bool
+defer_input_aggregate(const GqlQuery *query, const GqlOrderKey *key)
+{
+	return key->contains_aggregate && request_reference_diagnostics(query) &&
+		can_stage_fixed_predicates(query);
+}
+
+static void
+resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+					  Oid graphid, TupleDesc request_result)
 {
 	ListCell   *cell;
+	List	   *private_inputs = NIL;
+	List	   *group_keys = NIL;
+	Bitmapset  *grouped_elements = NULL;
+	bool		fixed;
 
+	plan->result_inputs = query->projections;
 	resolve_projection_aggregates(query, bindings);
+	foreach(cell, query->projections)
+	{
+		GqlExpr    *expr = lfirst(cell);
+		bool		aggregate = expr->kind == GQL_EXPR_AGGREGATE;
+		GqlExpr    *input = aggregate ? expr->operand : expr;
+
+		if (expr->unit_scalar &&
+			(!use_unit_return_aggregates(query) ||
+			 query->quantified || gql_has_path_selection(query)))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 OidIsValid(query->working_graph.auth_role) ?
+					 errmsg("scalar expressions containing GQL set functions require fixed, ungrouped read RETURN") :
+					 errmsg("scalar expressions containing GQL set functions require fixed, ungrouped read RETURN with pg_gql.legacy_return_grouping off"),
+					 internalerrquery(query->source),
+					 internalerrposition(expr->position)));
+		if (input != NULL && input->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+		{
+			if (!plan->request_semantics || !can_stage_fixed_predicates(query) ||
+				query->is_select || input->kind != GQL_EXPR_COMPOUND ||
+				(aggregate && !use_unit_return_aggregates(query)))
+				wide_result_error(query, input);
+			/* Static validation still sees typed NULLs, distinct operands and every procedure. */
+			input->scalar_terms -= compact_return_conditionals(input->compound);
+			if (input->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS && expr->unit_scalar)
+			{
+				try_split_unit_scalar_inputs(input);
+				if (query->grouping == GQL_GROUP_EXPLICIT &&
+					input->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+					wide_result_error(query, input);
+			}
+		}
+	}
 	foreach(cell, query->group_by)
 	{
 		GqlExpr    *key = lfirst(cell);
 
 		resolve_aggregate_scope(query, bindings, key);
-		if (gql_is_vertical_aggregate(key))
+		resolve_compound_result_aggregates(query, bindings, key);
+		if (gql_is_vertical_aggregate(key) || key->unit_scalar)
 			ereport(ERROR,
 					(errcode(ERRCODE_GROUPING_ERROR),
 					 errmsg("GQL GROUP BY cannot use a vertical aggregate"),
 					 internalerrquery(query->source),
 					 internalerrposition(key->position)));
+		if (plan->request_semantics && can_stage_fixed_predicates(query) &&
+			!query->is_select && key->kind == GQL_EXPR_COMPOUND &&
+			key->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+			key->scalar_terms -= compact_return_conditionals(key->compound);
 	}
-	resolve_grouping(query, bindings, plan);
-	resolve_result_order(query, bindings, plan);
+	resolve_grouping(query, bindings, plan, &group_keys, &grouped_elements);
+	if (query->select_having != NULL)
+	{
+		foreach(cell, query->projections)
+		{
+			const GqlExpr *projection = lfirst(cell);
+
+			if (gql_is_vertical_aggregate(projection) || projection->unit_scalar)
+				break;
+		}
+		if (cell == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_GROUPING_ERROR),
+					 errmsg("GQL HAVING requires an aggregating SELECT item"),
+					 internalerrquery(query->source),
+					 internalerrposition(query->select_having->position)));
+		resolve_having_inputs(query, bindings, plan, query->select_having->compound);
+	}
+	resolve_result_order(query, bindings, plan, group_keys, grouped_elements);
+	list_free(group_keys);
+	bms_free(grouped_elements);
+	if (query->grouping == GQL_GROUP_IMPLICIT && use_unit_return_aggregates(query))
+	{
+		plan->unit_return_aggregates = true;
+		query->grouping = GQL_GROUP_NONE;
+	}
+	plan->grouped_result = query->grouping != GQL_GROUP_NONE;
+	fixed = query->grouping == GQL_GROUP_NONE && can_stage_fixed_predicates(query) &&
+		use_unit_return_aggregates(query);
+	if (!fixed || (request_result != NULL && request_result->natts != list_length(query->projections)))
+		request_result = NULL;
+	for (int idx = 0, ninputs = list_length(plan->result_inputs); idx < ninputs; idx++)
+	{
+		GqlExpr    *expr = list_nth(plan->result_inputs, idx);
+		bool		projected = idx < list_length(query->projections);
+		GqlScalarExpr ref = {.kind = GQL_SCALAR_REFERENCE, .reference = expr};
+		GqlScalarExpr *value = expr->kind == GQL_EXPR_COMPOUND ? expr->compound : &ref;
+		bool		unit = plan->unit_return_aggregates;
+		GqlExpr    *target = unit_extremum_operand(expr, unit);
+		Oid			reference_type = InvalidOid;
+
+		if (target == NULL && gql_is_vertical_aggregate(expr) &&
+			expr->operand != NULL && expr->operand->has_horizontal_aggregate)
+			target = expr->operand;
+		if (target == NULL || target->kind != GQL_EXPR_COMPOUND)
+			target = expr;
+		if (expr->kind == GQL_EXPR_COMPOUND ||
+			(expr->kind == GQL_EXPR_AGGREGATE && expr->operand != NULL &&
+			 expr->operand->kind == GQL_EXPR_COMPOUND))
+			prepare_mixed_references(query, bindings, value, unit);
+		if (projected && request_result != NULL)
+		{
+			Form_pg_attribute attr = TupleDescAttr(request_result, idx);
+
+			if (!attr->attisdropped && attr->atttypmod == -1)
+				reference_type = element_reference_type(attr->atttypid);
+		}
+		if (projected && fixed && (target->kind == GQL_EXPR_COMPOUND || OidIsValid(reference_type)))
+		{
+			const GqlBinding *domain = NULL;
+
+			if (collect_fixed_element_results(query, bindings, value, unit, &domain, NULL) && domain != NULL)
+			{
+				if (target->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS &&
+					!plan_element_selector(query, bindings, plan, target, graphid))
+					wide_result_error(query, target);
+				/* Choose the SQL carrier after binding RETURN and ORDER BY names, before staging inputs. */
+				if (OidIsValid(reference_type) && OidIsValid(domain->graph->reference_graph) &&
+					reference_type == gql_type_oid(domain->node ? "node_reference" : "edge_reference"))
+					promote_matched_reference(query, bindings, value, unit);
+				else if (expr->kind == GQL_EXPR_COMPOUND || target->scalar_program != NULL)
+				{
+					target->element_graph = domain->graph;
+					target->type = gql_type_oid(element_value_type(domain->graph, domain->node));
+					if (target != expr)
+					{
+						expr->element_graph = domain->graph;
+						expr->element_node = domain->node;
+						expr->type = target->type;
+					}
+				}
+				if (target->scalar_program != NULL &&
+					can_pack_element_selector(query, bindings, plan, target->scalar_program))
+				{
+					target->scalar_program->packed_element_selector = true;
+					query->has_hybrid_result = true;
+				}
+			}
+		}
+		if (staged_result_scalar(target))
+		{
+			List **inputs = fixed && plan->request_semantics ? &private_inputs : NULL;
+
+			plan->has_staged_scalar = true;
+			if (target->scalar_program != NULL)
+			{
+				const GqlScalarProgram *program = target->scalar_program;
+				ListCell   *result_cell;
+
+				if (!program->packed_element_selector)
+				{
+					foreach(result_cell, program->element_results)
+						add_staged_scalar_inputs(query, plan, lfirst(result_cell), inputs);
+					add_staged_scalar_inputs(query, plan, program->element_else, inputs);
+				}
+			}
+			else
+				add_staged_scalar_inputs(query, plan, target->compound, inputs);
+		}
+	}
+	if (query->mutation == GQL_MUTATION_NONE)
+	{
+		for (const GqlPageClause *page = &query->input_page; page != NULL; page = page->next)
+		{
+			foreach(cell, page->order_by)
+			{
+				GqlOrderKey *key = lfirst(cell);
+
+				if (!defer_input_aggregate(query, key) && key->contains_aggregate)
+				{
+					resolve_compound_result_aggregates(query, bindings, key->expr);
+					if (staged_result_scalar(key->expr))
+					{
+						plan->has_staged_scalar = true;
+						add_staged_scalar_inputs(query, plan, key->expr->compound, NULL);
+					}
+				}
+			}
+		}
+	}
+	if (query->batched_fixed_match || bindings->packed_ambient ||
+		list_length(plan->result_inputs) + list_length(private_inputs) > GQL_QUERY_MAX_INPUT_COLUMNS)
+		plan->deferred_result_inputs = private_inputs;
+	else if (private_inputs != NIL)
+	{
+		if (plan->result_inputs == query->projections)
+			plan->result_inputs = list_copy(query->projections);
+		plan->result_inputs = list_concat(plan->result_inputs, private_inputs);
+		list_free(private_inputs);
+	}
 	plan->nresult_inputs = list_length(plan->result_inputs);
+}
+
+static void
+lower_fixed_sort_key(const GqlQuery *query, const GqlBindings *bindings, GqlExpr *expr)
+{
+	int			binding;
+
+	expr->order_key = true;
+	if (!can_stage_fixed_predicates(query))
+		return;
+	if (expr->kind == GQL_EXPR_COMPOUND && request_reference_diagnostics(query))
+	{
+		if (expr->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+			expr->scalar_terms -= compact_return_conditionals(expr->compound);
+		prepare_mixed_references(query, bindings, expr->compound, false);
+		/* A conditional key over one element domain needs only the selected ID. */
+		if (lower_fixed_conditional_element_ids(query, bindings, expr->compound, NULL, false))
+			expr->type = gql_type_oid("graphid");
+		return;
+	}
+	if (expr->kind != GQL_EXPR_VARIABLE)
+		return;
+	binding = find_entity(bindings, expr->variable);
+	if (binding >= 0 && bindings->entities[binding].scope == GQL_BIND_SINGLETON)
+		/* The sort key has a fixed graph and kind; ordering needs only its identity. */
+		expr->kind = GQL_EXPR_GRAPH_ID;
+}
+
+static void
+resolve_deferred_sort_key(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+						  GqlExpr *expr, Oid graphid)
+{
+	GqlScalarExpr ref = {.kind = GQL_SCALAR_REFERENCE, .reference = expr, .position = expr->position};
+	GqlScalarExpr *scalar;
+
+	expr->order_key = expr->deferred_sort_key = true;
+	if (expr->kind == GQL_EXPR_AGGREGATE && expr->operand != NULL &&
+		expr->operand->kind == GQL_EXPR_COMPOUND &&
+		expr->operand->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+		expr->operand->scalar_terms -= compact_return_conditionals(expr->operand->compound);
+	else if (expr->kind == GQL_EXPR_COMPOUND &&
+			 expr->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+	{
+		expr->scalar_terms -= compact_return_conditionals(expr->compound);
+		if (expr->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+			try_split_unit_scalar_inputs(expr);
+	}
+	scalar = expr->kind == GQL_EXPR_COMPOUND ? expr->compound : &ref;
+	prepare_mixed_references(query, bindings, scalar, true);
+	if (lower_fixed_conditional_element_ids(query, bindings, scalar, NULL, true) &&
+		expr->kind == GQL_EXPR_COMPOUND)
+		expr->type = graphid;
+	if (expr->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+	{
+		resolve_result_expr(query, bindings, plan, expr, graphid, GQL_USE_OPEN_SCALAR);
+		return;
+	}
+	resolve_staged_scalar_inputs(query, bindings, plan, scalar, graphid, GQL_USE_OPEN_SCALAR,
+								 expr->position, true);
+	if (expr->kind == GQL_EXPR_COMPOUND)
+	{
+		expr->type = scalar_operator_type(scalar);
+		expr->map_property = scalar_is_open_value(scalar);
+	}
+}
+
+static bool
+wide_page_sequence(const GqlPageClause *page)
+{
+	for (int i = 0; i < GQL_QUERY_MAX_INPUT_STAGES && page != NULL; i++)
+		page = page->next;
+	return page != NULL;
+}
+
+static bool
+wide_fixed_query_pages(const GqlQuery *query)
+{
+	if (wide_page_sequence(&query->input_page))
+		return true;
+	for (int c = 0; c < query->nmatch_clauses; c++)
+		if (wide_page_sequence(&query->match_clauses[c].page_after))
+			return true;
+	return false;
+}
+
+static bool
+wide_fixed_chain(const GqlQuery *query)
+{
+	return query->batched_fixed_match && query->nmatch_clauses > GQL_FIXED_CHAIN_BATCH_SIZE;
+}
+
+static bool
+can_buffer_read_pages(const GqlQueryPlan *plan)
+{
+	return plan->request_semantics &&
+		(plan->argument_plan == NULL || (plan->nested_fixed && plan->buffer_exists_pages));
+}
+
+static void
+resolve_read_input_order(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan, Oid graphid)
+{
+	if (request_reference_diagnostics(query) && can_stage_fixed_predicates(query))
+	{
+		int			columns = plan->nresult_inputs;
+
+		for (const GqlPageClause *page = &query->input_page; page != NULL; page = page->next)
+			columns += list_length(page->order_by);
+		/* Successive sorts need only their own keys and the incoming working row. */
+		query->batched_input_order = query->input_page.next != NULL ||
+			columns > GQL_FIXED_SORT_BATCH_THRESHOLD ||
+			(query->grouping != GQL_GROUP_NONE && query->input_page.order_by != NIL);
+	}
+	for (const GqlPageClause *page = &query->input_page; page != NULL; page = page->next)
+	{
+		ListCell   *cell;
+
+		foreach(cell, page->order_by)
+		{
+			GqlOrderKey *key = lfirst(cell);
+
+			if (defer_input_aggregate(query, key))
+			{
+				resolve_deferred_sort_key(query, bindings, plan, key->expr, graphid);
+				query->has_deferred_sort_keys = true;
+				if (!query->batched_input_order)
+					key->column = append_result_input(query, plan, key->expr);
+				continue;
+			}
+			check_ordinary_aggregates(query, bindings, key->expr, false);
+			resolve_aggregate_scope(query, bindings, key->expr);
+			if (gql_is_vertical_aggregate(key->expr) || key->expr->unit_scalar ||
+				(key->contains_aggregate && !key->expr->horizontal &&
+				 !key->expr->has_horizontal_aggregate))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("GQL ORDER BY before RETURN does not support vertical aggregates"),
+						 internalerrquery(query->source),
+						 internalerrposition(key->expr->position)));
+			lower_fixed_sort_key(query, bindings, key->expr);
+			if (query->batched_input_order)
+				resolve_result_expr(query, bindings, plan, key->expr, graphid, GQL_USE_OPEN_SCALAR);
+			else
+			{
+				key->column = append_result_input(query, plan, key->expr);
+				if (!key->expr->staged_scalar_input)
+					resolve_result_expr(query, bindings, plan, key->expr, graphid, GQL_USE_OPERAND);
+			}
+		}
+	}
 }
 
 static Datum
@@ -2032,6 +9504,89 @@ bind_comparison_value(GqlQueryPlan *plan, Oid type, Oid graphid, Jsonb *value)
 	return bind_value(plan, type, datum, false);
 }
 
+static int
+bind_unshared_scalar_literal(GqlQueryPlan *plan, GqlValue *value, Jsonb *parameters)
+{
+	if (OidIsValid(value->bound_type))
+		return bind_value(plan, value->bound_type, value->bound_value, value->bound_isnull);
+	if (value->approximate)
+		return bind_value(plan, FLOAT8OID, Float8GetDatum(value->float_value), false);
+	if (value->string_scalar != NULL)
+		return bind_value(plan, gql_type_oid("property_scalar"), PointerGetDatum(value->string_scalar), false);
+	return bind_comparison_value(plan, JSONBOID, InvalidOid, resolve_value(value, parameters));
+}
+
+typedef struct GqlValueSlot
+{
+	Datum		value;
+	int			slot;
+} GqlValueSlot;
+
+static HTAB *
+make_value_slots(const char *name, MemoryContext context)
+{
+	HASHCTL		ctl = {.keysize = sizeof(Datum), .entrysize = sizeof(GqlValueSlot), .hcxt = context};
+
+	return hash_create(name, 16, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+}
+
+static int
+bind_scalar_literal(GqlQueryPlan *plan, GqlValue *value, Jsonb *parameters)
+{
+	GqlQueryPlan *arguments = plan->argument_plan != NULL ? plan->argument_plan : plan;
+
+	if (arguments->grow_arguments && arguments->result_args == 0 && plan->result_args == 0 &&
+		value->bound_parameter &&
+		(value->string_scalar != NULL || value->literal != NULL))
+	{
+		Datum		key = value->string_scalar != NULL ?
+			PointerGetDatum(value->string_scalar) : PointerGetDatum(value->literal);
+		GqlValueSlot *entry;
+		bool		found;
+
+		/* A cursor copies SPI arguments, including those replaced by a predicate program. */
+		if (arguments->bound_parameter_slots == NULL)
+			arguments->bound_parameter_slots = make_value_slots("GQL bound scalar parameters",
+															   GetMemoryChunkContext(arguments));
+		entry = hash_search(arguments->bound_parameter_slots, &key, HASH_ENTER, &found);
+		if (!found)
+			entry->slot = bind_unshared_scalar_literal(plan, value, parameters);
+		return entry->slot;
+	}
+	return bind_unshared_scalar_literal(plan, value, parameters);
+}
+
+static int
+bind_open_scalar_literal(GqlQueryPlan *plan, GqlValue *value, Jsonb *parameters)
+{
+	GqlPropertyScalar scalar;
+
+	if (value->bound_reference)
+		check_scalar_comparison_types(gql_type_oid("property_scalar"), value->bound_type,
+									  ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION);
+	if (value->bound_isnull)
+		return bind_value(plan, gql_type_oid("property_scalar"), (Datum) 0, true);
+	if (value->approximate)
+	{
+		scalar.kind = GQL_PROPERTY_FLOAT;
+		scalar.value.floating = value->float_value;
+	}
+	else if (value->bound_type == INT4OID)
+	{
+		scalar.kind = GQL_PROPERTY_INT;
+		scalar.value.integer = DatumGetInt32(value->bound_value);
+	}
+	else if (value->bound_type == BOOLOID)
+	{
+		scalar.kind = GQL_PROPERTY_BOOL;
+		scalar.value.boolean = DatumGetBool(value->bound_value);
+	}
+	else
+		return bind_scalar_literal(plan, value, parameters);
+	return bind_value(plan, gql_type_oid("property_scalar"),
+					  PointerGetDatum(gql_pack_property_scalar(&scalar)), false);
+}
+
 static bool
 term_local_binding(const GqlBindings *bindings, int binding, const GqlTermFilter *term)
 {
@@ -2091,17 +9646,50 @@ add_repeat_prefix(const GqlRepeatedPath *repeat, Bitmapset *prefix)
 }
 
 static void
+check_match_clause_scope(const GqlQuery *query, const GqlBindings *bindings, const GqlExpr *expr,
+						 int index, const GqlPattern *path, int end)
+{
+	if ((path != NULL && !expr->from_ambient && path - query->patterns >= end) ||
+		(index >= bindings->first_local && !binding_in_pattern_range(&bindings->entities[index], 0, end)))
+		ereport(ERROR,
+				(annotation_errcode(query, binding_sqlstate(query, ERRCODE_UNDEFINED_COLUMN)),
+				 errmsg("GQL variable \"%s\" is not in scope in this MATCH clause", expr->variable),
+				 internalerrquery(query->source),
+				 internalerrposition(expr->position)));
+}
+
+static bool
+can_stage_fixed_predicates(const GqlQuery *query)
+{
+	return query->mutation == GQL_MUTATION_NONE && !query->quantified && !gql_has_path_selection(query);
+}
+
+static bool
+needs_deferred_property_cast(const GqlQuery *query, const GqlExpr *expr)
+{
+	return expr != NULL && expr->kind == GQL_EXPR_PROPERTY &&
+		OidIsValid(expr->type) && expr->type != JSONBOID &&
+		(query->npatterns != 1 || query->patterns[0].nedges != 0);
+}
+
+static void
 resolve_filter_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr,
-						  Oid graphid, int local_binding, const GqlTermFilter *term)
+						  Oid graphid, int local_binding, const GqlTermFilter *term,
+						  GqlExpressionUse use)
 {
 	int			index = find_entity(bindings, expr->variable);
 
 	if (query->npatterns > 1 && query->active_pattern >= 0)
 	{
 		const GqlPattern *active = &query->patterns[query->active_pattern];
-		const GqlPattern *path = index >= 0 ? NULL :
-			find_pattern_path(query->patterns, query->npatterns, expr->variable, NULL);
+		const GqlPattern *path = index >= 0 ? NULL : find_match_path(query, query->npatterns, expr->variable, NULL);
 
+		if (query->nmatch_clauses != 0)
+		{
+			int			c = match_clause_index(query, query->active_pattern);
+
+			check_match_clause_scope(query, bindings, expr, index, path, query->match_clauses[c].end);
+		}
 		if (active->selector != GQL_SELECT_ALL_PATHS)
 		{
 			const GqlRepeatedPath *owner;
@@ -2121,11 +9709,13 @@ resolve_filter_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr,
 		}
 		else if (query->quantified)
 		{
-			unsigned int owners = index >= 0 ? bindings->entities[index].patterns :
-				(path == NULL ? 0 : 1U << (path - query->patterns));
+			const GqlBinding *binding = index >= 0 ? &bindings->entities[index] : NULL;
+			int			owner = binding != NULL ? next_binding_pattern(binding, -1) :
+				(path != NULL ? path - query->patterns : -1);
 
-			if (owners != 0 && !(owners & (1U << query->active_pattern)))
-				query->path_dependencies[query->active_pattern] |= 1U << pg_rightmost_one_pos32(owners);
+			if (owner >= 0 && owner != query->active_pattern &&
+				(binding == NULL || !binding_in_pattern(binding, query->active_pattern)))
+				query->path_dependencies[query->active_pattern] |= 1U << owner;
 		}
 	}
 	if (expr->kind == GQL_EXPR_VARIABLE && index >= 0 && local_binding != index &&
@@ -2173,9 +9763,11 @@ resolve_filter_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr,
 				(errcode(ERRCODE_UNDEFINED_COLUMN),
 				 errmsg("GQL INSERT path variables are not in scope in MATCH WHERE")));
 	if (expr->kind == GQL_EXPR_VARIABLE &&
-		(expr->iteration_path || find_path(query, expr->variable, NULL) != NULL))
+		(expr->iteration_path ||
+		 (index < 0 && (find_path(query, expr->variable, NULL) != NULL ||
+						find_ambient_path(query, expr->variable, NULL, NULL) != NULL))))
 		expr->kind = GQL_EXPR_PATH_IDENTITY;
-	resolve_expression(query, bindings, expr, graphid, local_binding, false);
+	resolve_expression(query, bindings, expr, graphid, local_binding, use);
 	if (query->mutation == GQL_MUTATION_INSERT && query->insert == NULL &&
 		query->patterns[0].nedges != 0 && (expr->binding != 0 && expr->binding != 2))
 		ereport(ERROR,
@@ -2187,8 +9779,7 @@ resolve_filter_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr,
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("LABELS is only supported in RETURN; match node labels in the pattern")));
-	if (expr->kind == GQL_EXPR_PROPERTY && expr->type != JSONBOID &&
-		(query->npatterns != 1 || query->patterns[0].nedges != 0))
+	if (needs_deferred_property_cast(query, expr) && !can_stage_fixed_predicates(query))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("GQL property CAST in WHERE currently requires a single node pattern"),
@@ -2196,40 +9787,136 @@ resolve_filter_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr,
 }
 
 static bool
-mapped_predicate_operand(const GqlBindings *bindings, const GqlExpr *expr)
+mapped_predicate_operand(const GqlBindings *bindings, const GqlExpr *expr, bool map_compound)
 {
 	int			binding;
 
 	if (expr->kind == GQL_EXPR_COMPOUND)
-		return true;
-	if (!group_member_kind(expr->kind))
+		return map_compound;
+	if (!gql_is_group_member_kind(expr->kind))
 		return false;
 	binding = find_entity(bindings, expr->variable);
 	return binding >= 0 && bindings->entities[binding].scope != GQL_BIND_SINGLETON;
 }
 
 static bool
-predicate_uses_group_values(const GqlPredicate *predicate, const GqlBindings *bindings)
+scalar_boolean_test(const GqlTest *test)
+{
+	return test->comparison == GQL_COMPARE_BOOLEAN && test->left->kind != GQL_EXPR_LABELED;
+}
+
+static bool
+extended_predicate_test(const GqlTest *test)
+{
+	return scalar_boolean_test(test) || test->left->kind == GQL_EXPR_COMPOUND ||
+		test->left->kind == GQL_EXPR_EXISTS ||
+		(test->right_expr != NULL &&
+		 (test->right_expr->kind == GQL_EXPR_COMPOUND || test->right_expr->kind == GQL_EXPR_EXISTS));
+}
+
+static bool
+untyped_property(const GqlExpr *expr)
+{
+	return expr != NULL && expr->kind == GQL_EXPR_PROPERTY && !OidIsValid(expr->type);
+}
+
+static bool
+open_property_operand(const GqlBindings *bindings, const GqlExpr *expr)
+{
+	return untyped_property(expr) && binding_uses_property_map(bindings,
+		expr->pattern_property ? expr->binding : find_entity(bindings, expr->variable));
+}
+
+static bool
+fixed_scalar_test(const GqlTest *test)
+{
+	const GqlExpr *left = test->left;
+	const GqlExpr *right = test->right_expr;
+
+	if (left->pattern_property || extended_predicate_test(test) || test->right.bound_reference)
+		return true;
+	if (test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL)
+		return untyped_property(left);
+	if (test->comparison < GQL_COMPARE_EQ || test->comparison > GQL_COMPARE_GE)
+		return false;
+	/* A bare literal or parameter must not be cast to the property's numeric type. */
+	if (right == NULL && left->kind == GQL_EXPR_PROPERTY && supported_numeric_type(left->type))
+		return true;
+	if (right != NULL && left->kind == GQL_EXPR_PROPERTY && right->kind == GQL_EXPR_PROPERTY &&
+		left->type != right->type &&
+		(untyped_property(left) || untyped_property(right) ||
+		 (supported_numeric_type(left->type) && supported_numeric_type(right->type))))
+		return true;
+	if (left->kind == GQL_EXPR_VARIABLE && right == NULL)
+	{
+		const GqlScalarExpr literal = {.kind = GQL_SCALAR_LITERAL, .value = test->right};
+
+		/* The parser stores a right-hand literal outside the scalar expression. */
+		if (!OidIsValid(scalar_natural_type(&literal)))
+			return true;
+	}
+	return (untyped_property(left) &&
+			(right == NULL || untyped_property(right) || test->comparison >= GQL_COMPARE_LT)) ||
+		(left->kind == GQL_EXPR_PROPERTY && (left->type == FLOAT8OID || test->right.approximate)) ||
+		value_is_framed_string(&test->right) ||
+		(right != NULL && right->type == FLOAT8OID);
+}
+
+static bool
+test_needs_deferred_cast(const GqlQuery *query, const GqlTest *test)
+{
+	return needs_deferred_property_cast(query, test->left) ||
+		needs_deferred_property_cast(query, test->right_expr);
+}
+
+static bool
+prepare_fixed_inline_predicate(const GqlQuery *query, GqlPredicate *predicate, int binding)
+{
+	bool		left;
+	bool		right;
+
+	if (predicate == NULL)
+		return false;
+	check_stack_depth();
+	if (predicate->kind == GQL_PREDICATE_TEST)
+	{
+		GqlTest    *test = &predicate->data.test;
+
+		if (test->left->pattern_property)
+			test->left->binding = binding;
+		return fixed_scalar_test(test) || test_needs_deferred_cast(query, test);
+	}
+	left = prepare_fixed_inline_predicate(query, predicate->data.operands.left, binding);
+	right = prepare_fixed_inline_predicate(query, predicate->data.operands.right, binding);
+	return left || right || predicate->kind == GQL_PREDICATE_TRUTH_TEST;
+}
+
+static bool
+predicate_uses_group_values(const GqlPredicate *predicate, const GqlBindings *bindings, bool map_compound)
 {
 	if (predicate == NULL)
 		return false;
+	check_stack_depth();
 	if (predicate->kind == GQL_PREDICATE_TEST)
 	{
 		const GqlTest *test = &predicate->data.test;
 		const GqlExpr *left = test->left;
 		const GqlExpr *right = test->right_expr;
 
-		return left->kind == GQL_EXPR_AGGREGATE || mapped_predicate_operand(bindings, left) ||
-			(right != NULL && (right->kind == GQL_EXPR_AGGREGATE || mapped_predicate_operand(bindings, right)));
+		if (scalar_boolean_test(test))
+			return false;
+		return left->kind == GQL_EXPR_AGGREGATE || mapped_predicate_operand(bindings, left, map_compound) ||
+			(right != NULL && (right->kind == GQL_EXPR_AGGREGATE ||
+							   mapped_predicate_operand(bindings, right, map_compound)));
 	}
-	return predicate_uses_group_values(predicate->data.operands.left, bindings) ||
-		predicate_uses_group_values(predicate->data.operands.right, bindings);
+	return predicate_uses_group_values(predicate->data.operands.left, bindings, map_compound) ||
+		predicate_uses_group_values(predicate->data.operands.right, bindings, map_compound);
 }
 
 static void
 plan_clause_where(GqlQuery *query, const GqlBindings *bindings)
 {
-	query->has_group_where = predicate_uses_group_values(query->where, bindings);
+	query->has_group_where = predicate_uses_group_values(query->where, bindings, true);
 	if (query->has_group_where && query->requires_shortest_bfs)
 	{
 		Assert(query->npatterns == 1);
@@ -2240,7 +9927,8 @@ plan_clause_where(GqlQuery *query, const GqlBindings *bindings)
 
 static void
 resolve_predicate_operand(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
-						  GqlExpr *expr, Oid graphid, int local_binding, const GqlTermFilter *term)
+						  GqlExpr *expr, Oid graphid, int local_binding, const GqlTermFilter *term,
+						  GqlExpressionUse use)
 {
 	bool		strict_result = query->has_strict_group_result;
 	bool		hydrated_result = query->has_hydrated_projection;
@@ -2255,19 +9943,21 @@ resolve_predicate_operand(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *
 					 errmsg("GQL MATCH WHERE aggregates require a group binding"),
 					 internalerrquery(query->source),
 					 internalerrposition(expr->position)));
-		resolve_result_expr(query, bindings, expr, graphid, false);
+		resolve_result_expr(query, bindings, plan, expr, graphid, GQL_USE_OPERAND);
 		bind_group_mapping(plan, expr->operand);
 	}
-	else if (local_binding < 0 && term == NULL && mapped_predicate_operand(bindings, expr))
+	else if (local_binding < 0 && term == NULL && mapped_predicate_operand(bindings, expr, true))
 	{
 		Assert(query->has_group_where);
-		resolve_result_expr(query, bindings, expr, graphid, false);
+		if (expr->kind == GQL_EXPR_COMPOUND && !compound_uses_group(bindings, expr->compound))
+			require_compound_group(query, bindings, expr);
+		resolve_result_expr(query, bindings, plan, expr, graphid, GQL_USE_OPERAND);
 		Assert(expr->elementwise);
 		bind_group_mapping(plan, expr);
 	}
 	else
 	{
-		resolve_filter_expression(query, bindings, expr, graphid, local_binding, term);
+		resolve_filter_expression(query, bindings, expr, graphid, local_binding, term, use);
 		return;
 	}
 	query->has_strict_group_result = strict_result;
@@ -2275,18 +9965,272 @@ resolve_predicate_operand(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *
 }
 
 
+static GqlScalarExpr *
+scalar_test_operand(GqlExpr *expr, const GqlValue *literal, bool request)
+{
+	GqlScalarExpr *operand;
+
+	if (expr != NULL && expr->kind == GQL_EXPR_COMPOUND)
+		return expr->compound;
+	operand = palloc0(sizeof(GqlScalarExpr));
+	operand->request_semantics = request;
+	if (expr != NULL)
+	{
+		operand->kind = GQL_SCALAR_REFERENCE;
+		operand->reference = expr;
+		operand->position = expr->position;
+	}
+	else
+	{
+		operand->kind = GQL_SCALAR_LITERAL;
+		operand->value = *literal;
+	}
+	return operand;
+}
+
+static GqlMatchClause *
+mark_fixed_scalar_where(GqlQuery *query)
+{
+	query->has_scalar_where = true;
+	if (query->nmatch_clauses != 0 && query->active_pattern >= 0)
+	{
+		GqlMatchClause *clause = &query->match_clauses[match_clause_index(query, query->active_pattern)];
+
+		clause->has_scalar_where = true;
+		return clause;
+	}
+	return NULL;
+}
+
+static bool
+predicate_uses_native_references(const GqlScalarExpr *scalar)
+{
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+	{
+		if (scalar->kind == GQL_SCALAR_LITERAL && scalar->value.bound_reference)
+			return true;
+		if (scalar->kind == GQL_SCALAR_REFERENCE)
+		{
+			const GqlExpr *ref = scalar->reference;
+
+			if (ref->kind == GQL_EXPR_VARIABLE || ref->kind == GQL_EXPR_GRAPH_ID ||
+				ref->kind == GQL_EXPR_ELEMENT_REFERENCE || OidIsValid(element_reference_type(ref->type)))
+				return true;
+		}
+		if (predicate_uses_native_references(scalar->left) ||
+			(scalar->otherwise != NULL && predicate_uses_native_references(scalar->right)))
+			return true;
+	}
+	return false;
+}
+
+static void
+resolve_fixed_scalar_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+						  GqlTest *test, Oid graphid, int scalar_terms, HTAB **predicate_probes)
+{
+	bool		request = plan->request_semantics;
+	bool		shared = false;
+	bool		native = false;
+	bool		compile_probes = false;
+	GqlExpr    *expr = palloc0(sizeof(GqlExpr));
+	GqlScalarExpr *scalar = scalar_test_operand(test->left, NULL, request);
+	GqlMatchClause *clause = query->select_input == NULL ? mark_fixed_scalar_where(query) : NULL;
+
+	if (test->comparison != GQL_COMPARE_BOOLEAN)
+	{
+		bool		null_test = test->comparison == GQL_COMPARE_IS_NULL ||
+			test->comparison == GQL_COMPARE_IS_NOT_NULL;
+		GqlScalarExpr *comparison = palloc0(sizeof(GqlScalarExpr));
+
+		comparison->kind = null_test ? GQL_SCALAR_IS_TEST : GQL_SCALAR_COMPARE;
+		comparison->request_semantics = request;
+		comparison->comparison = test->comparison;
+		comparison->left = scalar;
+		if (!null_test)
+			comparison->right = scalar_test_operand(test->right_expr, &test->right, request);
+		scalar = comparison;
+	}
+	expr->kind = GQL_EXPR_COMPOUND;
+	expr->position = test->left->position;
+	expr->compound = scalar;
+	if (request && scalar_terms > GQL_QUERY_MAX_WRITE_TERMS)
+	{
+		int			remaining = GQL_QUERY_MAX_RESULT_TERMS;
+		int			runs;
+
+		prepare_mixed_references(query, bindings, scalar, false);
+		native = predicate_uses_native_references(scalar);
+		runs = compact_exists_runs(scalar, native ? GQL_EXISTS_SQL_RESULTS : GQL_EXISTS_SCALAR_RESULTS,
+								   query, bindings);
+		/* Wide tests are excluded from the enclosing body's occurrence slots. */
+		compile_probes = can_outline_exists(query, plan) && scalar_has_exists(scalar);
+		shared = (runs & GQL_EXISTS_RUN_INDEXED) != 0 ||
+			(compile_probes && (runs & GQL_EXISTS_RUN_STABLE) != 0);
+		if (can_outline_exists(query, plan) && !scalar_procedures_fit(scalar, &remaining))
+			outline_scalar_procedures(scalar);
+	}
+	if (test->comparison == GQL_COMPARE_BOOLEAN)
+		check_fixed_element_scalar_operand(query, bindings, scalar, BOOLOID, false);
+	if (predicate_probes != NULL && !compile_probes)
+		resolve_row_scalar_with_probes(query, bindings, expr, graphid, plan,
+									   test->comparison == GQL_COMPARE_BOOLEAN ? GQL_USE_OPEN_SCALAR : GQL_USE_OPERAND,
+									   predicate_probes);
+	else
+		resolve_row_scalar_internal(query, bindings, expr, graphid, plan,
+									test->comparison == GQL_COMPARE_BOOLEAN ? GQL_USE_OPEN_SCALAR : GQL_USE_OPERAND,
+									compile_probes);
+	if (test->comparison == GQL_COMPARE_BOOLEAN)
+		check_boolean_operand(scalar);
+	expr->type = BOOLOID;
+	if (clause != NULL)
+	{
+		ListCell   *cell;
+
+		foreach(cell, expr->scalar_inputs)
+		{
+			const GqlExpr *ref = lfirst(cell);
+
+			check_match_clause_scope(query, bindings, ref, ref->binding, ref->path, clause->end);
+		}
+	}
+	{
+		GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+			.row = !query->batched_fixed_match ? NULL : bindings->witness_clause == 0 ? "w" : "packed",
+			.first = bindings->first_local, .end = bindings->count};
+		const GqlPackedProgramSource *packed_source =
+			packed.row != NULL || bindings->packed_ambient ? &packed : NULL;
+
+		if (compile_probes || (shared && !native) ||
+			(scalar_terms > GQL_QUERY_MAX_RESULT_TERMS && can_outline_exists(query, plan)))
+			expr->wide_result_sql = plan_compiled_predicate(query, plan, expr,
+															shared ? scalar_terms + GQL_QUERY_MAX_WRITE_TERMS : 0,
+															native, packed_source);
+		if (expr->wide_result_sql == NULL && query->select_input == NULL)
+		{
+			bind_compound_args(plan, scalar, false);
+			if (shared)
+				expr->wide_result_sql = plan_native_predicate(query, plan, scalar, compile_probes,
+															  packed_source);
+		}
+	}
+	if (expr->wide_result_sql != NULL)
+	{
+		list_free(expr->scalar_inputs);
+		expr->scalar_inputs = NIL;
+	}
+	*test = (GqlTest) {.left = expr, .comparison = GQL_COMPARE_BOOLEAN};
+}
+
 static void
 resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 			 GqlTest *test, Oid graphid, Jsonb *parameters, int local_binding,
-			 const GqlTermFilter *term)
+			 const GqlTermFilter *term, int scalar_terms, HTAB **predicate_probes)
 {
-	GqlExpr    *left = test->left;
-	GqlExpr    *right = test->right_expr;
+	bool		fixed_scalar = local_binding < 0 && term == NULL && can_stage_fixed_predicates(query);
+	bool		comparison = test->comparison >= GQL_COMPARE_EQ && test->comparison <= GQL_COMPARE_GE;
+	bool		reversed = fixed_scalar && comparison && plan->request_semantics && !query->is_select &&
+		test->left->kind == GQL_EXPR_COMPOUND && test->left->compound->kind == GQL_SCALAR_LITERAL &&
+		!test->left->compound->value.bound_reference && open_property_operand(bindings, test->right_expr);
+	GqlExpr    *left = reversed ? test->right_expr : test->left;
+	GqlExpr    *right = reversed ? test->left : test->right_expr;
+	GqlValue   *literal = right == NULL ? &test->right :
+		right->kind == GQL_EXPR_COMPOUND && right->compound->kind == GQL_SCALAR_LITERAL ?
+		&right->compound->value : NULL;
+	bool		ordered = test->comparison >= GQL_COMPARE_LT && test->comparison <= GQL_COMPARE_GE;
+	bool		null_test = test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL;
+	bool		direct_exists = left->kind == GQL_EXPR_EXISTS ||
+		(right != NULL && right->kind == GQL_EXPR_EXISTS);
+	bool		open_left = (null_test || comparison) && open_property_operand(bindings, left);
+	bool		open_comparison = fixed_scalar && comparison &&
+		((open_left && (literal != NULL || untyped_property(right))) ||
+		 (untyped_property(left) && open_property_operand(bindings, right)));
+	bool		map_null_test = null_test && open_left;
+	bool		element_comparison;
 	bool		typed_property;
 	bool		horizontal;
 	Jsonb	   *value;
 
-	resolve_predicate_operand(query, bindings, plan, left, graphid, local_binding, term);
+	if (reversed)
+	{
+		static const GqlComparison inverse[] = {
+			[GQL_COMPARE_EQ] = GQL_COMPARE_EQ, [GQL_COMPARE_NE] = GQL_COMPARE_NE,
+			[GQL_COMPARE_LT] = GQL_COMPARE_GT, [GQL_COMPARE_LE] = GQL_COMPARE_GE,
+			[GQL_COMPARE_GT] = GQL_COMPARE_LT, [GQL_COMPARE_GE] = GQL_COMPARE_LE
+		};
+
+		test->comparison = inverse[test->comparison];
+		test->left = left;
+		test->right_expr = right;
+	}
+	check_ordinary_aggregates(query, bindings, left, test->inline_condition);
+	check_ordinary_aggregates(query, bindings, right, test->inline_condition);
+	if (test->inline_condition && !fixed_scalar && extended_predicate_test(test))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GQL scalar inline conditions require fixed, non-selective read MATCH"),
+				 internalerrquery(query->source),
+				 internalerrposition(left->position)));
+	if (direct_exists && !fixed_scalar)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GQL EXISTS requires fixed, non-selective read MATCH"),
+				 internalerrquery(query->source),
+				 internalerrposition(left->position)));
+	if (left->kind == GQL_EXPR_EXISTS && test->comparison == GQL_COMPARE_BOOLEAN)
+	{
+		if (query->select_input == NULL)
+			mark_fixed_scalar_where(query);
+		if (predicate_probes != NULL && left->exists_run == NULL &&
+			left->exists_match->procedure_bytes > 0 && can_compile_scalar_probe(left->exists_match))
+			resolve_scalar_probe(query, bindings, plan, left, graphid, predicate_probes);
+		else
+			resolve_exists_match(query, bindings, plan, left, graphid);
+		return;
+	}
+	if (scalar_boolean_test(test) && !fixed_scalar)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GQL Boolean value conditions require fixed, non-selective read MATCH"),
+				 internalerrquery(query->source),
+				 internalerrposition(left->position)));
+	element_comparison = fixed_scalar &&
+		lower_fixed_element_comparison(query, bindings, test);
+	use_fixed_binding_presence(query, bindings, left, test->comparison);
+	if (open_comparison)
+	{
+		if (query->select_input == NULL)
+			mark_fixed_scalar_where(query);
+		resolve_predicate_operand(query, bindings, plan, left, graphid, local_binding, term,
+								  GQL_USE_OPEN_SCALAR);
+		if (literal == NULL)
+			resolve_predicate_operand(query, bindings, plan, right, graphid, local_binding, term,
+									  GQL_USE_OPEN_SCALAR);
+		else
+		{
+			if (literal->occurrence_sql != NULL)
+				test->right = *literal;
+			else
+				test->argument = bind_open_scalar_literal(plan, literal, parameters);
+			test->right_expr = NULL;
+		}
+		if (!left->map_property && (right == NULL || !right->map_property))
+			elog(ERROR, "GQL typed comparison lost its property map operand");
+		return;
+	}
+	if (fixed_scalar && !map_null_test && (fixed_scalar_test(test) ||
+						 (test->comparison != GQL_COMPARE_BOOLEAN &&
+						  (query->select_input != NULL ||
+						   find_ambient_select_input(query, left->variable) != NULL ||
+						   (right != NULL && find_ambient_select_input(query, right->variable) != NULL)))))
+	{
+		resolve_fixed_scalar_test(query, bindings, plan, test, graphid, scalar_terms, predicate_probes);
+		return;
+	}
+	if (fixed_scalar && test_needs_deferred_cast(query, test))
+		mark_fixed_scalar_where(query);
+	resolve_predicate_operand(query, bindings, plan, left, graphid, local_binding, term,
+							  map_null_test ? GQL_USE_OPEN_SCALAR : GQL_USE_OPERAND);
 	if (test->comparison == GQL_COMPARE_BOOLEAN)
 	{
 		if (left->elementwise)
@@ -2301,19 +10245,30 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 	if (test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL)
 		return;
 	if (right != NULL)
-		resolve_predicate_operand(query, bindings, plan, right, graphid, local_binding, term);
+		resolve_predicate_operand(query, bindings, plan, right, graphid, local_binding, term, GQL_USE_OPERAND);
 	if ((left->elementwise || (right != NULL && right->elementwise)) &&
 		test->comparison != GQL_COMPARE_EQ && test->comparison != GQL_COMPARE_NE)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("GQL mapped list comparisons support only equality and inequality")));
 	horizontal = left->horizontal || (right != NULL && right->horizontal);
-	if (test->comparison != GQL_COMPARE_EQ && test->comparison != GQL_COMPARE_NE &&
-		left->kind != GQL_EXPR_PATH_LENGTH && !((typed_property || horizontal) && supported_numeric_type(left->type)) &&
-		!(horizontal && left->type == TEXTOID))
+	if (ordered && !element_comparison &&
+		left->kind != GQL_EXPR_PATH_LENGTH &&
+		!((typed_property || horizontal) &&
+		  (supported_numeric_type(left->type) || left->type == TEXTOID || left->type == BOOLOID)))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("ordered GQL comparisons require PATH_LENGTH, a numeric property cast or a scalar numeric or text aggregate")));
+				 errmsg("ordered GQL comparisons in this pattern require PATH_LENGTH or a numeric, text, or Boolean property cast or scalar aggregate")));
+	if (fixed_scalar && comparison && OidIsValid(query->working_graph.auth_role) &&
+		!horizontal && !left->elementwise && (right == NULL || !right->elementwise))
+	{
+		const GqlScalarExpr literal_operand = {.kind = GQL_SCALAR_LITERAL, .value = test->right};
+		Oid			right_family = right != NULL ? scalar_type_family(right->type) :
+			scalar_builtin_family(&literal_operand);
+
+		check_scalar_comparison_types(scalar_type_family(left->type), right_family,
+									  ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION);
+	}
 	if (right != NULL)
 	{
 		if ((left->kind == GQL_EXPR_PATH_IDENTITY) != (right->kind == GQL_EXPR_PATH_IDENTITY))
@@ -2340,6 +10295,11 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 				 errmsg("GQL path comparisons require two path variables"),
 				 internalerrquery(query->source),
 				 internalerrposition(left->position)));
+	if (test->right.approximate && left->type == FLOAT8OID)
+	{
+		test->argument = bind_scalar_literal(plan, &test->right, parameters);
+		return;
+	}
 	value = resolve_value(&test->right, parameters);
 	if (left->elementwise)
 	{
@@ -2355,7 +10315,7 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 	else if (typed_property || (horizontal && gql_property_sql_type(left->type) != NULL))
 	{
 		bool		isnull;
-		Datum		datum = gql_cast_property(value, left->type, &isnull);
+		Datum		datum = gql_cast_property(value, left->type, &isnull, plan->request_semantics);
 
 		test->argument = bind_value(plan, left->type, datum, isnull);
 	}
@@ -2366,11 +10326,669 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 static GqlPredicateScope
 expression_scope(const GqlExpr *expr)
 {
-	if (expr->kind == GQL_EXPR_VARIABLE || expr->horizontal || expr->elementwise)
+	if (expr->kind == GQL_EXPR_VARIABLE || expr->kind == GQL_EXPR_EXISTS ||
+		expr->horizontal || expr->elementwise || expr->row_scalar)
 		return GQL_SCOPE_PATH;
 	if (expr->binding == 0)
 		return GQL_SCOPE_START;
 	return expr->binding == 2 ? GQL_SCOPE_ENDPOINTS : GQL_SCOPE_PATH;
+}
+
+static bool
+boolean_program_row_property(const GqlExpr *expr)
+{
+	return expr != NULL && expr->kind == GQL_EXPR_PROPERTY &&
+		expr->property_key_sql == NULL &&
+		expr->source_column == 0 && expr->witness_arg == 0 && expr->binding >= 0;
+}
+
+static bool
+boolean_program_property(const GqlExpr *expr)
+{
+	return boolean_program_row_property(expr) && expr->map_property;
+}
+
+static bool
+boolean_program_json_property_ref(const GqlExpr *ref)
+{
+	return boolean_program_row_property(ref) && !ref->map_property && ref->type == JSONBOID;
+}
+
+static bool
+boolean_program_json_property(const GqlScalarExpr *expr)
+{
+	return expr->kind == GQL_SCALAR_REFERENCE && boolean_program_json_property_ref(expr->reference);
+}
+
+static bool
+boolean_program_identity(const GqlExpr *input)
+{
+	return input->kind == GQL_EXPR_GRAPH_ID && input->source_column == 0 &&
+		input->witness_arg == 0 && input->binding >= 0;
+}
+
+static bool
+boolean_program_identity_test(const GqlTest *test)
+{
+	if (!boolean_program_identity(test->left))
+		return false;
+	if (test->right_expr == NULL)
+		return test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL;
+	return test->comparison >= GQL_COMPARE_EQ && test->comparison <= GQL_COMPARE_GE &&
+		boolean_program_identity(test->right_expr);
+}
+
+static bool
+boolean_program_reference_type(const GqlQueryPlan *plan, Oid type)
+{
+	return plan->compile_exists_probes && OidIsValid(element_reference_type(type));
+}
+
+static bool
+boolean_program_reference(const GqlExpr *ref, const GqlQueryPlan *plan)
+{
+	return ref->kind == GQL_EXPR_ELEMENT_REFERENCE && ref->source_column == 0 &&
+		ref->witness_arg == 0 && boolean_program_reference_type(plan, ref->type);
+}
+
+static bool
+boolean_program_constant(const GqlQueryPlan *plan, int argument)
+{
+	int			index = argument - 1;
+	Oid			type;
+
+	Assert(argument > 0 && argument <= plan->nargs);
+	type = plan->types[index];
+	return plan->nulls[index] == 'n' || type == JSONBOID || type == INT4OID ||
+		type == FLOAT8OID || type == BOOLOID || type == gql_type_oid("property_scalar") ||
+		boolean_program_reference_type(plan, type);
+}
+
+static bool
+boolean_product_link(const GqlScalarExpr *expr)
+{
+	return unparenthesized_arithmetic(expr) &&
+		(expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE);
+}
+
+static const GqlScalarExpr *
+boolean_program_normalized(const GqlScalarExpr *expr)
+{
+	if (expr->kind == GQL_SCALAR_NOT)
+		expr = expr->left;
+	return expr->kind == GQL_SCALAR_NORMALIZED ? expr : NULL;
+}
+
+static const GqlScalarExpr *
+boolean_program_string_unary(const GqlScalarExpr *expr)
+{
+	if (expr->kind == GQL_SCALAR_CHAR_LENGTH || expr->kind == GQL_SCALAR_NORMALIZE ||
+		expr->kind == GQL_SCALAR_TRIM || expr->kind == GQL_SCALAR_UPPER ||
+		expr->kind == GQL_SCALAR_LOWER)
+		return expr;
+	return boolean_program_normalized(expr);
+}
+
+static bool
+boolean_program_string_slice(const GqlScalarExpr *expr)
+{
+	return expr->kind == GQL_SCALAR_LEFT || expr->kind == GQL_SCALAR_RIGHT;
+}
+
+static bool boolean_program_value(const GqlScalarExpr *expr, const GqlQueryPlan *plan,
+								  int *last_binding, bool identities);
+
+static bool
+boolean_program_matched_property(const GqlScalarExpr *expr, const GqlQueryPlan *plan)
+{
+	return plan->compile_matched_values && expr->kind == GQL_SCALAR_PROPERTY &&
+		expr->property_graph != NULL &&
+		((expr->open_value && OidIsValid(expr->property_graph->reference_graph)) ||
+		 (plan->compile_matched_json && !expr->property_graph->typed_properties)) &&
+		scalar_natural_type(expr->left) == gql_type_oid("graphid");
+}
+
+static bool
+boolean_program_reference_property(const GqlScalarExpr *expr, const GqlQueryPlan *plan)
+{
+	return expr->kind == GQL_SCALAR_PROPERTY && expr->open_value &&
+		expr->property_graph == NULL &&
+		boolean_program_reference_type(plan, scalar_natural_type(expr->left));
+}
+
+static bool
+boolean_program_scalar(const GqlScalarExpr *expr, const GqlQueryPlan *plan, int *last_binding)
+{
+	/* A scalar frame can contain test results, but not the identities themselves. */
+	return boolean_program_value(expr, plan, last_binding, plan->compile_matched_values) &&
+		(!plan->compile_matched_values || scalar_natural_type(expr) != gql_type_oid("graphid"));
+}
+
+static bool
+program_conditional_result_type(Oid type)
+{
+	return !OidIsValid(type) || type == BOOLOID || type == TEXTOID || supported_numeric_type(type);
+}
+
+static Oid
+boolean_program_family(const GqlScalarExpr *expr, bool identities)
+{
+	return identities && expr != NULL && scalar_natural_type(expr) == gql_type_oid("graphid") ?
+		gql_type_oid("graphid") : scalar_builtin_family(expr);
+}
+
+static bool can_compile_raw_json(const GqlScalarExpr *value, const GqlQueryPlan *literals, int *last_binding);
+static int captured_arithmetic_primaries(const GqlScalarExpr *expr, const GqlScalarExpr **primaries,
+										StringInfo term_ops);
+
+static bool
+arithmetic_raw_json(const GqlScalarExpr *expr)
+{
+	return expr != NULL && expr->kind != GQL_SCALAR_LITERAL && scalar_natural_type(expr) == JSONBOID;
+}
+
+static bool
+captured_primary_has_sign(const GqlScalarExpr *expr)
+{
+	return unparenthesized_arithmetic(expr) && expr->right == NULL;
+}
+
+static const GqlScalarExpr *
+captured_primary_input(const GqlScalarExpr *expr)
+{
+	return captured_primary_has_sign(expr) ? expr->left : expr;
+}
+
+static bool
+boolean_program_operator_input(const GqlScalarExpr *expr, const GqlQueryPlan *plan,
+							   int *last_binding, Oid type)
+{
+	if (type == TEXTOID)
+		check_string_operand(expr, scalar_builtin_family(expr));
+	else
+		check_arithmetic_operand(expr);
+	if (plan->compile_matched_json && matched_json_choice(expr))
+		return (type == NUMERICOID || (type == TEXTOID && GetDatabaseEncoding() == PG_UTF8)) &&
+			can_compile_raw_json(expr, plan, last_binding);
+	return boolean_program_scalar(expr, plan, last_binding);
+}
+
+static bool
+boolean_program_numeric_term(const GqlScalarExpr *expr, const GqlQueryPlan *plan, int *last_binding)
+{
+	check_stack_depth();
+	check_arithmetic_operand(expr);
+	if (captured_product(expr))
+		return boolean_program_scalar(expr, plan, last_binding);
+	if (boolean_product_link(expr))
+		return boolean_program_numeric_term(expr->left, plan, last_binding) &&
+			boolean_program_numeric_term(expr->right, plan, last_binding);
+	if (unparenthesized_arithmetic(expr))
+	{
+		if (expr->right != NULL)
+			return false;
+		expr = expr->left;
+	}
+	return boolean_program_operator_input(expr, plan, last_binding, NUMERICOID);
+}
+
+static bool
+boolean_program_test_value(const GqlScalarExpr *expr, const GqlQueryPlan *plan,
+						   int *last_binding, bool identities)
+{
+	check_boolean_operand(expr);
+	if (identities && boolean_program_family(expr, true) == gql_type_oid("graphid"))
+		return false;
+	return boolean_program_value(expr, plan, last_binding, identities) ||
+		(plan->compile_matched_json && can_compile_raw_json(expr, plan, last_binding));
+}
+
+static bool
+boolean_program_condition(const GqlScalarExpr *expr, const GqlQueryPlan *plan, int *last_binding)
+{
+	return boolean_program_test_value(expr, plan, last_binding, plan->compile_matched_values);
+}
+
+static bool
+boolean_program_comparand(const GqlScalarExpr *expr, const GqlQueryPlan *plan,
+						  int *last_binding, bool identities)
+{
+	return boolean_program_value(expr, plan, last_binding, identities) ||
+		(plan->compile_matched_json && can_compile_raw_json(expr, plan, last_binding));
+}
+
+static bool
+boolean_program_predicate(const GqlScalarExpr *expr)
+{
+	return expr->kind == GQL_SCALAR_COMPARE || expr->kind == GQL_SCALAR_IS_TEST ||
+		expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR ||
+		(expr->kind == GQL_SCALAR_NOT && boolean_program_normalized(expr) == NULL);
+}
+
+static bool
+boolean_program_when_value(const GqlScalarExpr *expr, Oid family, const GqlQueryPlan *plan,
+						   int *last_binding, bool identities, bool untyped_selector, bool json_selector,
+						   bool open_selector)
+{
+	check_stack_depth();
+	if (expr->kind == GQL_SCALAR_OR)
+		return boolean_program_when_value(expr->left, family, plan, last_binding,
+										  identities, untyped_selector, json_selector, open_selector) &&
+			boolean_program_when_value(expr->right, family, plan, last_binding,
+									   identities, untyped_selector, json_selector, open_selector);
+	if (expr->kind == GQL_SCALAR_COMPARE)
+	{
+		Oid			right = boolean_program_family(expr->right, identities);
+
+		Assert(expr->left->kind == GQL_SCALAR_CASE_OPERAND);
+		check_scalar_comparison_types(family, right, scalar_type_sqlstate(expr));
+		check_open_reference_comparison(family, open_selector || json_selector, right,
+										scalar_is_open_value(expr->right) || matched_json_choice(expr->right),
+										scalar_type_sqlstate(expr));
+		if ((boolean_program_reference_type(plan, family) &&
+			 !OidIsValid(right) && OidIsValid(scalar_natural_type(expr->right))) ||
+			(boolean_program_reference_type(plan, right) && !OidIsValid(family) && !untyped_selector))
+			return false;
+		if (identities && ((family == gql_type_oid("graphid") &&
+							!OidIsValid(right) && OidIsValid(scalar_natural_type(expr->right))) ||
+						   (right == gql_type_oid("graphid") && !OidIsValid(family) && !untyped_selector)))
+			return false;
+		return boolean_program_comparand(expr->right, plan, last_binding, identities);
+	}
+	if (json_selector)
+		return (expr->kind == GQL_SCALAR_IS_TEST && !gql_is_truth_test(expr->comparison)) ||
+			(GetDatabaseEncoding() == PG_UTF8 && boolean_program_normalized(expr) != NULL);
+	if (expr->kind == GQL_SCALAR_IS_TEST)
+	{
+		if (gql_is_truth_test(expr->comparison))
+			check_scalar_comparison_types(family, BOOLOID, scalar_type_sqlstate(expr));
+	}
+	else
+	{
+		Assert(boolean_program_normalized(expr) != NULL);
+		check_scalar_comparison_types(family, TEXTOID, scalar_type_sqlstate(expr));
+	}
+	return true;
+}
+
+static bool
+boolean_program_simple_when(const GqlScalarExpr *expr, const GqlScalarExpr *selector,
+							const GqlQueryPlan *plan, int *last_binding)
+{
+	Oid			family = scalar_builtin_family(selector);
+	bool		identities = plan->compile_matched_values;
+
+	return boolean_program_when_value(expr, family, plan, last_binding, identities,
+									  identities && !OidIsValid(family) &&
+									  !OidIsValid(scalar_natural_type(selector)),
+									  false, scalar_is_open_value(selector) || matched_json_choice(selector));
+}
+
+static bool
+boolean_program_conditional(const GqlScalarExpr *expr, const GqlScalarExpr *case_operand,
+							const GqlQueryPlan *plan, int *last_binding, bool prefix, bool identities)
+{
+	bool		searched = expr->kind == GQL_SCALAR_CASE;
+	Oid			operand_family = boolean_program_family(case_operand, identities);
+	Oid			result_type = scalar_natural_type(expr);
+	bool		framed_string = scalar_is_framed_string(expr);
+	bool		open = scalar_is_open_value(expr);
+	bool		untyped_selector = identities && case_operand != NULL && !OidIsValid(operand_family) &&
+		!OidIsValid(scalar_natural_type(case_operand));
+	bool		json_selector = plan->compile_matched_json && case_operand != NULL &&
+		matched_json_choice(case_operand);
+	bool		more;
+
+	check_conditional_result_types(expr);
+	if (!open && !framed_string &&
+		!program_conditional_result_type(result_type) &&
+		!(identities && result_type == gql_type_oid("graphid")) &&
+		!boolean_program_reference_type(plan, result_type))
+		return false;
+	do
+	{
+		const GqlScalarExpr *result = searched ? expr->right : expr->left;
+
+		if (searched &&
+			!(case_operand != NULL ?
+			  boolean_program_when_value(expr->left, operand_family, plan, last_binding,
+										 identities, untyped_selector, json_selector,
+										 scalar_is_open_value(case_operand) || matched_json_choice(case_operand)) :
+			  boolean_program_test_value(expr->left, plan, last_binding, identities)))
+			return false;
+		if (!(open ? boolean_program_comparand(result, plan, last_binding, identities) :
+			  framed_string ? boolean_program_operator_input(result, plan, last_binding, TEXTOID) :
+			  boolean_program_value(result, plan, last_binding, identities)))
+			return false;
+		more = expr->continues_conditional;
+		expr = searched ? expr->otherwise : expr->right;
+	} while (more);
+	return prefix || expr == NULL ||
+		(open ? boolean_program_comparand(expr, plan, last_binding, identities) :
+		 framed_string ? boolean_program_operator_input(expr, plan, last_binding, TEXTOID) :
+		 boolean_program_value(expr, plan, last_binding, identities));
+}
+
+static bool
+boolean_program_value(const GqlScalarExpr *expr, const GqlQueryPlan *plan,
+					  int *last_binding, bool identities)
+{
+	const GqlScalarExpr *unary = boolean_program_string_unary(expr);
+
+	check_stack_depth();
+	if (expr->arithmetic_op_sql != NULL || expr->arithmetic_program_sql != NULL)
+		return false;
+	if (plan->compile_exists_probes && expr->kind == GQL_SCALAR_REFERENCE &&
+		expr->reference->exists_program_batch != 0)
+		return true;
+	if ((expr->open_value && boolean_program_matched_property(expr, plan)) ||
+		boolean_program_reference_property(expr, plan))
+		return boolean_program_value(expr->left, plan, last_binding, true);
+	if (expr->kind == GQL_SCALAR_REFERENCE &&
+		(boolean_program_property(expr->reference) ||
+		 (identities && boolean_program_identity(expr->reference)) ||
+		 boolean_program_reference(expr->reference, plan)))
+	{
+		*last_binding = Max(*last_binding, expr->reference->binding);
+		return true;
+	}
+	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->compiled_unit_set)
+	{
+		const GqlExpr *set = expr->reference;
+		const GqlExpr *input = set->operand;
+		bool		identity_extremum = identities && plan->compile_exists_probes &&
+			(set->aggregate == GQL_AGG_MIN || set->aggregate == GQL_AGG_MAX) &&
+			set->type == gql_type_oid("graphid");
+
+		if ((set->element_id_result && !identity_extremum) || set->element_graph != NULL ||
+			(input != NULL && (input->scalar_program != NULL || input->wide_result_sql != NULL)) ||
+			(OidIsValid(element_reference_type(set->type)) &&
+			 !boolean_program_reference_type(plan, set->type)))
+			return false;
+		if (input == NULL)
+			return true;
+		if (boolean_program_property(input) ||
+			(plan->compile_matched_json && boolean_program_json_property_ref(input)) ||
+			((set->aggregate == GQL_AGG_COUNT || identity_extremum) && boolean_program_identity(input)) ||
+			boolean_program_reference(input, plan))
+		{
+			*last_binding = Max(*last_binding, input->binding);
+			return true;
+		}
+		return input->kind == GQL_EXPR_COMPOUND &&
+			((plan->compile_matched_json && can_compile_raw_json(input->compound, plan, last_binding)) ||
+			 ((scalar_natural_type(input->compound) != gql_type_oid("graphid") ||
+			   set->aggregate == GQL_AGG_COUNT || identity_extremum) &&
+			  boolean_program_value(input->compound, plan, last_binding,
+									identities || set->aggregate == GQL_AGG_COUNT || identity_extremum)));
+	}
+	if (expr->kind == GQL_SCALAR_LITERAL)
+		return expr->argument > 0 && boolean_program_constant(plan, expr->argument);
+	if (expr->kind == GQL_SCALAR_CASE || expr->kind == GQL_SCALAR_COALESCE)
+		return boolean_program_conditional(expr, NULL, plan, last_binding, false, identities);
+	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
+		return boolean_program_comparand(expr->left, plan, last_binding, identities) &&
+			boolean_program_conditional(expr->right, expr->left, plan, last_binding, false, identities);
+	if (expr->kind == GQL_SCALAR_COMPARE || expr->kind == GQL_SCALAR_NULLIF)
+	{
+		Oid			left = boolean_program_family(expr->left, identities);
+		Oid			right = boolean_program_family(expr->right, identities);
+
+		check_scalar_comparison_types(left, right, scalar_type_sqlstate(expr));
+		check_open_reference_comparison(left, scalar_is_open_value(expr->left) || matched_json_choice(expr->left),
+										right, scalar_is_open_value(expr->right) || matched_json_choice(expr->right),
+										scalar_type_sqlstate(expr));
+		if ((boolean_program_reference_type(plan, left) &&
+			 !OidIsValid(right) && OidIsValid(scalar_natural_type(expr->right))) ||
+			(boolean_program_reference_type(plan, right) &&
+			 !OidIsValid(left) && OidIsValid(scalar_natural_type(expr->left))))
+			return false;
+		if (identities && ((left == gql_type_oid("graphid") &&
+							!OidIsValid(right) && OidIsValid(scalar_natural_type(expr->right))) ||
+						   (right == gql_type_oid("graphid") &&
+							!OidIsValid(left) && OidIsValid(scalar_natural_type(expr->left)))))
+			return false;
+		if (expr->kind == GQL_SCALAR_NULLIF && !scalar_is_open_value(expr) &&
+			!scalar_is_framed_string(expr) && !program_conditional_result_type(scalar_natural_type(expr)) &&
+			!(identities && scalar_natural_type(expr) == gql_type_oid("graphid")) &&
+			!boolean_program_reference_type(plan, scalar_natural_type(expr)))
+			return false;
+		return boolean_program_comparand(expr->left, plan, last_binding, identities) &&
+			boolean_program_comparand(expr->right, plan, last_binding, identities);
+	}
+	if (expr->kind == GQL_SCALAR_IS_TEST)
+		return gql_is_truth_test(expr->comparison) ?
+			boolean_program_test_value(expr->left, plan, last_binding, identities) :
+			boolean_program_comparand(expr->left, plan, last_binding, identities);
+	if (unary != NULL)
+	{
+		check_string_operand(unary->left, scalar_builtin_family(unary->left));
+		return boolean_program_operator_input(unary->left, plan, last_binding, TEXTOID);
+	}
+	if (expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR || expr->kind == GQL_SCALAR_NOT)
+		return boolean_program_test_value(expr->left, plan, last_binding, identities) &&
+			(expr->right == NULL || boolean_program_test_value(expr->right, plan, last_binding, identities));
+	if (boolean_program_string_slice(expr))
+	{
+		check_string_operand(expr->left, scalar_builtin_family(expr->left));
+		check_string_slice_length(expr->right);
+		return boolean_program_operator_input(expr->left, plan, last_binding, TEXTOID) &&
+			boolean_program_operator_input(expr->right, plan, last_binding, NUMERICOID);
+	}
+	if (expr->kind == GQL_SCALAR_CONCAT)
+	{
+		check_string_operand(expr->left, scalar_builtin_family(expr->left));
+		check_string_operand(expr->right, scalar_builtin_family(expr->right));
+		return boolean_program_operator_input(expr->left, plan, last_binding, TEXTOID) &&
+			boolean_program_operator_input(expr->right, plan, last_binding, TEXTOID);
+	}
+	if (expr->arithmetic_steps != NULL)
+	{
+		const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
+		int			count = expr->captured_rhs_count > 0 ?
+			captured_arithmetic_primaries(expr, primaries, NULL) : 0;
+
+		if (!captured_product(expr))
+			check_arithmetic_operand(expr->left);
+		for (int i = 0; i < count; i++)
+			check_arithmetic_operand(captured_primary_input(primaries[i]));
+		for (int i = 0; i < count; i++)
+		{
+			const GqlScalarExpr *operand = captured_primary_input(primaries[i]);
+
+			if (arithmetic_raw_json(operand) ?
+				!plan->compile_matched_json || !can_compile_raw_json(operand, plan, last_binding) :
+				!boolean_program_numeric_term(operand, plan, last_binding))
+				return false;
+		}
+		return captured_product(expr) ||
+			boolean_program_operator_input(expr->left, plan, last_binding, NUMERICOID);
+	}
+	if (scalar_is_arithmetic(expr))
+	{
+		bool		additive = arithmetic_has_recursive_left(expr);
+
+		check_arithmetic_operand(expr->left);
+		if (expr->right != NULL)
+			check_arithmetic_operand(expr->right);
+		if (expr->right != NULL && expr->request_semantics)
+			return (additive ? boolean_program_operator_input(expr->left, plan, last_binding, NUMERICOID) :
+					boolean_program_numeric_term(expr->left, plan, last_binding)) &&
+				boolean_program_numeric_term(expr->right, plan, last_binding);
+		return boolean_program_operator_input(expr->left, plan, last_binding, NUMERICOID) &&
+			(expr->right == NULL ||
+			 ((additive || !unparenthesized_arithmetic(expr->left) ||
+			   boolean_product_link(expr->left)) &&
+			  !unparenthesized_arithmetic(expr->right) &&
+			  boolean_program_operator_input(expr->right, plan, last_binding, NUMERICOID)));
+	}
+	return false;
+}
+
+static const GqlScalarExpr *
+boolean_program_scalar_test(const GqlTest *test)
+{
+	if (test->comparison == GQL_COMPARE_BOOLEAN && test->left->row_scalar)
+		return test->left->compound;
+	return NULL;
+}
+
+static void
+mark_boolean_program_test(GqlPredicate *predicate, const GqlQueryPlan *plan)
+{
+	const GqlTest *test = &predicate->data.test;
+	const GqlScalarExpr *scalar = boolean_program_scalar_test(test);
+	const GqlExpr *left = test->left;
+	const GqlExpr *right = test->right_expr;
+	int			last_binding = -1;
+	bool		wide = predicate->scalar_terms > GQL_QUERY_MAX_WRITE_TERMS;
+	bool		probe = plan->compile_exists_probes && test->comparison == GQL_COMPARE_BOOLEAN &&
+		left->kind == GQL_EXPR_EXISTS && left->exists_program_batch != 0;
+
+	if (scalar != NULL)
+	{
+		if (!(plan->compile_exists_probes ? boolean_program_condition(scalar, plan, &last_binding) :
+			  boolean_program_scalar(scalar, plan, &last_binding)))
+			return;
+	}
+	else if (plan->compile_exists_probes && boolean_program_identity_test(test))
+		last_binding = right == NULL ? left->binding : Max(left->binding, right->binding);
+	else if (!probe)
+	{
+		if (!boolean_program_property(left))
+			return;
+		last_binding = left->binding;
+		if (test->comparison >= GQL_COMPARE_EQ && test->comparison <= GQL_COMPARE_GE)
+		{
+			if (right != NULL)
+			{
+				if (!boolean_program_property(right))
+					return;
+				last_binding = Max(last_binding, right->binding);
+			}
+			else if (test->argument == 0 || !boolean_program_constant(plan, test->argument))
+				return;
+		}
+		else if (test->comparison != GQL_COMPARE_BOOLEAN &&
+				 test->comparison != GQL_COMPARE_IS_NULL && test->comparison != GQL_COMPARE_IS_NOT_NULL)
+			return;
+	}
+	if (last_binding < 0 && !wide && !plan->compile_exists_probes)
+		return;
+	predicate->boolean_properties = wide ? predicate->scalar_terms : 1;
+	predicate->last_boolean_binding = last_binding;
+	predicate->request_program = plan->compile_exists_probes;
+}
+
+static void
+resolve_predicate_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+						   GqlPredicate *predicate, Oid graphid, Jsonb *parameters, int local_binding,
+						   const GqlTermFilter *term, HTAB **predicate_probes)
+{
+	const GqlQueryPlan *arguments = plan->argument_plan != NULL ? plan->argument_plan : plan;
+
+	check_stack_depth();
+	if (predicate->kind == GQL_PREDICATE_TEST)
+	{
+		GqlTest    *test = &predicate->data.test;
+		bool		program = arguments->grow_arguments && !query->is_select &&
+			can_stage_fixed_predicates(query) && local_binding < 0 && term == NULL;
+		bool		wide = predicate->scalar_terms > GQL_QUERY_MAX_WRITE_TERMS;
+
+		if ((wide || predicate->folded_terms) && !program)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("too many GQL scalar expression terms"),
+					 gql_status_detail(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 internalerrquery(query->source),
+					 internalerrposition(test->left->position)));
+		resolve_test(query, bindings, plan, test, graphid, parameters, local_binding, term,
+					 predicate->scalar_terms, predicate_probes);
+		predicate->scope = expression_scope(test->left);
+		if (test->right_expr != NULL)
+			predicate->scope = Max(predicate->scope, expression_scope(test->right_expr));
+		if (program && test->left->wide_result_sql == NULL)
+		{
+			const GqlScalarExpr *scalar = boolean_program_scalar_test(test);
+			/* Avoid expanding wide packed JSONB predicates into individual SQL tests. */
+			bool		packed_json = (query->batched_fixed_match || bindings->packed_ambient) &&
+				scalar != NULL &&
+				(scalar->kind == GQL_SCALAR_COMPARE || scalar->kind == GQL_SCALAR_IS_TEST) &&
+				(boolean_program_json_property(scalar->left) ||
+				 (scalar->right != NULL && boolean_program_json_property(scalar->right)));
+
+			if (!packed_json && predicate_probes == NULL)
+				mark_boolean_program_test(predicate, arguments);
+			if (predicate->boolean_properties == 0 &&
+				(predicate_probes != NULL || packed_json ||
+				 (scalar != NULL && can_outline_exists(query, plan))))
+			{
+				GqlQueryPlan literals = *arguments;
+
+				literals.compile_exists_probes = true;
+				literals.compile_matched_values = true;
+				literals.compile_matched_json = true;
+				mark_boolean_program_test(predicate, &literals);
+			}
+		}
+	}
+	else
+	{
+		GqlPredicate *left = predicate->data.operands.left;
+		GqlPredicate *right = predicate->data.operands.right;
+
+		if (predicate->kind == GQL_PREDICATE_TRUTH_TEST && !can_stage_fixed_predicates(query))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("GQL truth tests require fixed, non-selective read MATCH WHERE"),
+					 internalerrquery(query->source)));
+		resolve_predicate_internal(query, bindings, plan, left, graphid, parameters, local_binding, term,
+								   predicate_probes);
+		if (right != NULL)
+			resolve_predicate_internal(query, bindings, plan, right, graphid, parameters, local_binding, term,
+									   predicate_probes);
+		predicate->scope = right == NULL ? left->scope : Max(left->scope, right->scope);
+		if (left->boolean_properties != 0 && (right == NULL || right->boolean_properties != 0))
+		{
+			predicate->boolean_properties = left->boolean_properties;
+			predicate->last_boolean_binding = left->last_boolean_binding;
+			predicate->request_program = left->request_program;
+			if (right != NULL)
+			{
+				predicate->boolean_properties += right->boolean_properties;
+				predicate->last_boolean_binding =
+					Max(predicate->last_boolean_binding, right->last_boolean_binding);
+				predicate->request_program |= right->request_program;
+			}
+		}
+		if (predicate->kind == GQL_PREDICATE_TRUTH_TEST)
+			mark_fixed_scalar_where(query);
+	}
+}
+
+static bool
+predicate_probes_fit(const GqlPredicate *predicate, int *remaining)
+{
+	check_stack_depth();
+	if (predicate->kind == GQL_PREDICATE_TEST)
+	{
+		const GqlTest *test = &predicate->data.test;
+		const GqlExpr *operands[] = {test->left, test->right_expr};
+
+		for (int i = 0; i < lengthof(operands); i++)
+		{
+			const GqlExpr *expr = operands[i];
+
+			if (expr != NULL &&
+				((expr->kind == GQL_EXPR_EXISTS && --*remaining < 0) ||
+				 (expr->kind == GQL_EXPR_COMPOUND && !scalar_procedures_fit(expr->compound, remaining))))
+				return false;
+		}
+		return true;
+	}
+	return predicate_probes_fit(predicate->data.operands.left, remaining) &&
+		(predicate->data.operands.right == NULL ||
+		 predicate_probes_fit(predicate->data.operands.right, remaining));
 }
 
 static void
@@ -2378,25 +10996,16 @@ resolve_predicate(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 				  GqlPredicate *predicate, Oid graphid, Jsonb *parameters, int local_binding,
 				  const GqlTermFilter *term)
 {
-	if (predicate->kind == GQL_PREDICATE_TEST)
-	{
-		GqlTest    *test = &predicate->data.test;
+	HTAB	   *probes = NULL;
+	int			remaining = GQL_BOOLEAN_SQL_MAX_TERMS;
+	bool		group = predicate->kind != GQL_PREDICATE_TEST && term == NULL && local_binding < 0 &&
+		query->select_input == NULL && can_outline_exists(query, plan) &&
+		!predicate_probes_fit(predicate, &remaining);
 
-		resolve_test(query, bindings, plan, test, graphid, parameters, local_binding, term);
-		predicate->scope = expression_scope(test->left);
-		if (test->right_expr != NULL)
-			predicate->scope = Max(predicate->scope, expression_scope(test->right_expr));
-	}
-	else
-	{
-		GqlPredicate *left = predicate->data.operands.left;
-		GqlPredicate *right = predicate->data.operands.right;
-
-		resolve_predicate(query, bindings, plan, left, graphid, parameters, local_binding, term);
-		if (right != NULL)
-			resolve_predicate(query, bindings, plan, right, graphid, parameters, local_binding, term);
-		predicate->scope = right == NULL ? left->scope : Max(left->scope, right->scope);
-	}
+	resolve_predicate_internal(query, bindings, plan, predicate, graphid, parameters, local_binding,
+							   term, group ? &probes : NULL);
+	if (probes != NULL)
+		hash_destroy(probes);
 }
 
 static bool
@@ -2404,6 +11013,7 @@ predicate_has_other_variable(const GqlPredicate *predicate, const GqlBindings *b
 {
 	if (predicate == NULL)
 		return false;
+	check_stack_depth();
 	if (predicate->kind == GQL_PREDICATE_TEST)
 	{
 		const GqlTest *test = &predicate->data.test;
@@ -2415,6 +11025,180 @@ predicate_has_other_variable(const GqlPredicate *predicate, const GqlBindings *b
 		predicate_has_other_variable(predicate->data.operands.right, bindings, local);
 }
 
+static void
+check_chained_where_aggregates(const GqlQuery *query, const GqlBindings *bindings,
+							   const GqlPredicate *predicate)
+{
+	if (predicate == NULL)
+		return;
+	check_stack_depth();
+	if (predicate->kind == GQL_PREDICATE_TEST)
+	{
+		check_ordinary_aggregates(query, bindings, predicate->data.test.left, false);
+		check_ordinary_aggregates(query, bindings, predicate->data.test.right_expr, false);
+	}
+	else
+	{
+		check_chained_where_aggregates(query, bindings, predicate->data.operands.left);
+		check_chained_where_aggregates(query, bindings, predicate->data.operands.right);
+	}
+}
+
+static void
+resolve_chained_match_where(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+							Oid graphid, Jsonb *parameters)
+{
+	for (int i = 0; i < query->nmatch_clauses; i++)
+	{
+		const GqlMatchClause *clause = &query->match_clauses[i];
+
+		if (clause->where == NULL)
+			continue;
+		query->active_pattern = clause->end - 1;
+		bindings->witness_clause = i + 1;
+		if (query->is_select || use_unit_return_aggregates(query))
+			bindings->visible_pattern_end = clause->end;
+		if (predicate_uses_group_values(clause->where, bindings, false))
+		{
+			if (request_reference_diagnostics(query))
+				check_chained_where_aggregates(query, bindings, clause->where);
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("GQL chained MATCH WHERE supports only singleton predicates")));
+		}
+		resolve_predicate(query, bindings, plan, clause->where, graphid, parameters, -1, NULL);
+	}
+	query->active_pattern = -1;
+	bindings->witness_clause = 0;
+	bindings->visible_pattern_end = 0;
+}
+
+static void check_chained_order_scope(const GqlQuery *query, const GqlBindings *bindings,
+									  const GqlMatchClause *clause, const GqlExpr *expr);
+
+static void
+check_chained_scalar_order_scope(const GqlQuery *query, const GqlBindings *bindings,
+								 const GqlMatchClause *clause, const GqlScalarExpr *scalar)
+{
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+	{
+		if (scalar->kind == GQL_SCALAR_REFERENCE)
+			check_chained_order_scope(query, bindings, clause, scalar->reference);
+		else
+		{
+			check_chained_scalar_order_scope(query, bindings, clause, scalar->left);
+			if (scalar->otherwise != NULL)
+				check_chained_scalar_order_scope(query, bindings, clause, scalar->right);
+		}
+	}
+}
+
+static void
+check_chained_order_scope(const GqlQuery *query, const GqlBindings *bindings,
+						  const GqlMatchClause *clause, const GqlExpr *expr)
+{
+	if (expr == NULL || expr->kind == GQL_EXPR_EXISTS)
+		return;
+	check_stack_depth();
+	if (expr->kind == GQL_EXPR_AGGREGATE)
+	{
+		check_chained_order_scope(query, bindings, clause, expr->operand);
+		return;
+	}
+	if (expr->kind == GQL_EXPR_COMPOUND)
+	{
+		check_chained_scalar_order_scope(query, bindings, clause, expr->compound);
+		return;
+	}
+	if ((expr->binding >= bindings->first_local &&
+		 !binding_in_pattern_range(&bindings->entities[expr->binding], 0, clause->end)) ||
+		(expr->path != NULL && !expr->from_ambient &&
+		 (expr->path - query->patterns >= clause->end || expr->subpath != NULL)))
+		ereport(ERROR,
+				(annotation_errcode(query, binding_sqlstate(query, ERRCODE_UNDEFINED_COLUMN)),
+				 errmsg("GQL variable \"%s\" is not in scope in this ORDER BY", expr->variable),
+				 internalerrquery(query->source),
+				 internalerrposition(expr->position)));
+}
+
+static void
+mark_fixed_stage_labels(const GqlQuery *query, GqlBindings *bindings)
+{
+	for (int i = 0; i < query->npatterns; i++)
+	{
+		const GqlPattern *pattern = &query->patterns[i];
+
+		/* Pattern label tests, unlike expressions, don't mark binding columns. */
+		for (int j = 0; j <= pattern->nedges; j++)
+		{
+			const GqlNodePattern *node = &pattern->nodes[j];
+
+			bindings->entities[node->binding].labels |= has_label_filter(&node->labels);
+			if (j < pattern->nedges)
+			{
+				const GqlEdgePattern *edge = &pattern->edges[j];
+
+				bindings->entities[edge->binding].labels |= has_label_filter(&edge->labels);
+			}
+		}
+	}
+}
+
+static void
+resolve_chained_match_pages(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan, Oid graphid)
+{
+	GqlExpressionUse use = request_reference_diagnostics(query) ?
+		GQL_USE_OPEN_SCALAR : GQL_USE_OPERAND;
+
+	query->active_pattern = -1;
+	for (int c = 0; c < query->nmatch_clauses; c++)
+	{
+		const GqlMatchClause *clause = &query->match_clauses[c];
+
+		bindings->visible_pattern_end = clause->end;
+		for (const GqlPageClause *page = &clause->page_after; page != NULL; page = page->next)
+		{
+			ListCell   *cell;
+
+			foreach(cell, page->order_by)
+			{
+				GqlOrderKey *key = lfirst(cell);
+				GqlExpr    *expr = key->expr;
+
+				if (defer_input_aggregate(query, key))
+				{
+					resolve_deferred_sort_key(query, bindings, plan, expr, graphid);
+					check_chained_order_scope(query, bindings, clause, expr);
+					continue;
+				}
+				check_ordinary_aggregates(query, bindings, expr, false);
+				if (expr->kind == GQL_EXPR_AGGREGATE)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("GQL ORDER BY between MATCH clauses does not support aggregates"),
+							 internalerrquery(query->source),
+							 internalerrposition(expr->position)));
+				lower_fixed_sort_key(query, bindings, expr);
+				if (expr->kind == GQL_EXPR_COMPOUND && expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
+				{
+					ListCell   *input;
+
+					resolve_row_scalar(query, bindings, expr, graphid, plan, use);
+					foreach(input, expr->scalar_inputs)
+						check_chained_order_scope(query, bindings, clause, lfirst(input));
+				}
+				else
+				{
+					resolve_result_expr(query, bindings, plan, expr, graphid, use);
+					check_chained_order_scope(query, bindings, clause, expr);
+				}
+			}
+		}
+	}
+	bindings->visible_pattern_end = 0;
+}
+
 
 static bool
 term_predicate_needs_candidate(const GqlPredicate *predicate, const GqlQuery *query,
@@ -2422,6 +11206,7 @@ term_predicate_needs_candidate(const GqlPredicate *predicate, const GqlQuery *qu
 {
 	if (predicate == NULL)
 		return false;
+	check_stack_depth();
 	if (predicate->kind == GQL_PREDICATE_TEST)
 	{
 		const GqlTest *test = &predicate->data.test;
@@ -2462,6 +11247,7 @@ static GqlPredicate *
 split_term_predicate(GqlPredicate *predicate, const GqlQuery *query, const GqlBindings *bindings,
 					 const GqlTermFilter *term, GqlPredicate **deferred)
 {
+	check_stack_depth();
 	/* Only AND lets a false or unknown conjunct discard the prefix on its own. */
 	if (predicate->kind == GQL_PREDICATE_AND)
 	{
@@ -2493,6 +11279,19 @@ resolve_inline_predicate(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 
 	if (*slot == NULL)
 		return;
+	if (can_stage_fixed_predicates(query) && prepare_fixed_inline_predicate(query, *slot, binding))
+	{
+		GqlPattern *pattern;
+
+		Assert(query->active_pattern >= 0);
+		pattern = &query->patterns[query->active_pattern];
+		/* Even a direct typed property NULL test needs this stage once moved. */
+		mark_fixed_scalar_where(query);
+		resolve_predicate(query, bindings, plan, *slot, graphid, parameters, -1, NULL);
+		pattern->scalar_filters = lappend(pattern->scalar_filters, *slot);
+		*slot = NULL;
+		return;
+	}
 	if (!query->quantified)
 	{
 		resolve_predicate(query, bindings, plan, *slot, graphid, parameters, -1, NULL);
@@ -2615,6 +11414,7 @@ fixed_predicate_has_other_pattern(const GqlPredicate *predicate, const GqlQuery 
 {
 	if (predicate == NULL)
 		return false;
+	check_stack_depth();
 	if (predicate->kind == GQL_PREDICATE_TEST)
 	{
 		const GqlTest *test = &predicate->data.test;
@@ -2623,11 +11423,11 @@ fixed_predicate_has_other_pattern(const GqlPredicate *predicate, const GqlQuery 
 		for (int i = 0; i < lengthof(operands) && operands[i] != NULL; i++)
 		{
 			const GqlExpr *expr = operands[i];
-			unsigned int patterns = expr->path != NULL ? 1U << (expr->path - query->patterns) :
-				bindings->entities[expr->binding].patterns;
+			bool		local = expr->path != NULL ? expr->path == &query->patterns[index] :
+				binding_in_pattern(&bindings->entities[expr->binding], index);
 
 			/* Local bindings shadow the shared alias from the first textual path. */
-			if (!(patterns & (1U << index)))
+			if (!local)
 				return true;
 		}
 		return false;
@@ -2659,6 +11459,15 @@ resolve_match_predicates(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 		Bitmapset  *prefix = NULL;
 
 		query->active_pattern = i;
+		if (query->nmatch_clauses != 0 &&
+			(bindings->ambient != NULL || query->is_select || use_unit_return_aggregates(query)))
+		{
+			int			clause = match_clause_index(query, i);
+
+			bindings->witness_clause = clause + 1;
+			if (query->is_select || use_unit_return_aggregates(query))
+				bindings->visible_pattern_end = query->match_clauses[clause].end;
+		}
 		for (int j = 0; j <= pattern->nedges; j++)
 		{
 			/* The left boundary is bound before the next hop or iteration starts. */
@@ -2698,13 +11507,54 @@ resolve_match_predicates(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 			query->deferred_pattern_filters = NIL;
 		}
 	}
-	query->active_pattern = query->npatterns == 1 ? 0 : -1;
+	query->active_pattern = query->npatterns == 1 && !query->is_select ? 0 : -1;
+	bindings->witness_clause = 0;
+	bindings->visible_pattern_end = 0;
+}
+
+static bool
+row_scalar_has_inputs(const GqlExpr *expr)
+{
+	return expr->wide_result_sql == NULL &&
+		(expr->scalar_program != NULL || expr->scalar_inputs != NIL);
 }
 
 static void
-emit_predicate_operand(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
-					   bool path, int row_binding, int fixed_candidate, const GqlIteration *iteration)
+emit_scalar_with_inputs(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
+						const GqlPackedProgramSource *packed)
 {
+	if (!row_scalar_has_inputs(expr))
+		emit_row_scalar(sql, expr, "scalar_input.operands");
+	else
+	{
+		appendStringInfoString(sql, "(SELECT ");
+		emit_row_scalar(sql, expr, "scalar_input.operands");
+		appendStringInfoString(sql, " FROM (SELECT ");
+		emit_row_scalar_inputs(sql, query, plan, expr, false, packed);
+		appendStringInfoString(sql, " AS operands) AS scalar_input)");
+	}
+}
+
+static bool emit_packed_property(StringInfo sql, GqlQueryPlan *plan, GqlExpr *expr,
+								 const GqlPackedProgramSource *packed, bool raw_property);
+
+static void
+emit_predicate_operand(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
+					   bool path, int row_binding, int fixed_candidate, const GqlIteration *iteration,
+					   const GqlPackedProgramSource *packed)
+{
+	if (expr->row_scalar)
+	{
+		const GqlQueryPlan *arguments = plan->argument_plan != NULL ? plan->argument_plan : plan;
+
+		Assert(query->has_scalar_where && !path && row_binding < 0);
+		if (arguments->grow_arguments && !query->is_select && expr->compound->kind == GQL_SCALAR_REFERENCE &&
+			expr->compound->reference->kind == GQL_EXPR_PROPERTY)
+			emit_bound_boolean_predicate(sql, query, plan, expr->compound, packed);
+		else
+			emit_scalar_with_inputs(sql, query, plan, expr, packed);
+		return;
+	}
 	if (expr->horizontal || expr->elementwise)
 	{
 		Assert(path && query->joined_paths);
@@ -2754,7 +11604,7 @@ emit_predicate_operand(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlE
 			pfree(ancestor);
 		return;
 	}
-	if (fixed_candidate >= 0 &&
+	if (fixed_candidate >= 0 && !expr->from_ambient &&
 		(expr->kind == GQL_EXPR_NODE_IDS || expr->kind == GQL_EXPR_EDGE_IDS ||
 		 expr->kind == GQL_EXPR_PATH_IDENTITY))
 	{
@@ -2771,9 +11621,12 @@ emit_predicate_operand(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlE
 			return;
 		}
 	}
+	if (!path && row_binding < 0 &&
+		emit_packed_property(sql, plan, expr, packed, expr->kind == GQL_EXPR_PROPERTY && expr->type == JSONBOID))
+		return;
 	emit_expression(sql, query, plan, expr,
 					path && (row_binding < 0 || expr->binding != row_binding),
-					NULL, row_binding, false);
+					NULL, row_binding, expr->kind == GQL_EXPR_PROPERTY && expr->type == JSONBOID);
 }
 
 static const char *
@@ -2792,25 +11645,100 @@ comparison_operator(GqlComparison op)
 	return operators[op];
 }
 
+static const char *
+is_test_sql(GqlComparison op)
+{
+	static const char *const tests[] = {
+		[GQL_COMPARE_IS_NULL] = " IS NULL",
+		[GQL_COMPARE_IS_NOT_NULL] = " IS NOT NULL",
+		[GQL_COMPARE_IS_TRUE] = " IS TRUE",
+		[GQL_COMPARE_IS_NOT_TRUE] = " IS NOT TRUE",
+		[GQL_COMPARE_IS_FALSE] = " IS FALSE",
+		[GQL_COMPARE_IS_NOT_FALSE] = " IS NOT FALSE",
+		[GQL_COMPARE_IS_UNKNOWN] = " IS UNKNOWN",
+		[GQL_COMPARE_IS_NOT_UNKNOWN] = " IS NOT UNKNOWN"
+	};
+
+	Assert(op >= GQL_COMPARE_IS_NULL && op <= GQL_COMPARE_IS_NOT_UNKNOWN);
+	return tests[op];
+}
+
+static void
+emit_request_diagnostics_end(StringInfo sql, bool request)
+{
+	appendStringInfoString(sql, request ? ", true)" : ")");
+}
 
 static void
 emit_test(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlTest *test, Oid graphid,
-		  bool path, int row_binding, bool term_scope, int fixed_candidate, const GqlIteration *iteration)
+		  bool path, int row_binding, bool term_scope, int fixed_candidate, const GqlIteration *iteration,
+		  const GqlPackedProgramSource *packed)
 {
 	bool		json_list = test->left->elementwise && test->right_expr == NULL && test->argument != 0;
+	const GqlExpr *left = test->left;
+	const GqlExpr *right = test->right_expr;
 
+	if (test->left->kind == GQL_EXPR_EXISTS)
+	{
+		Assert(!path && row_binding < 0 && test->left->exists_sql != NULL);
+		appendStringInfoString(sql, test->left->exists_sql);
+		return;
+	}
+	if (left->kind == GQL_EXPR_PATH_IDENTITY && right != NULL &&
+		left->path->graph != NULL && right->path->graph != NULL &&
+		!same_graph(left->path->graph, right->path->graph))
+	{
+		Assert(test->comparison == GQL_COMPARE_EQ || test->comparison == GQL_COMPARE_NE);
+		appendStringInfoString(sql, "CASE WHEN ");
+		emit_predicate_operand(sql, query, plan, test->left, path || (term_scope && left->outer_binding),
+							   row_binding, fixed_candidate, iteration, packed);
+		appendStringInfoString(sql, " IS NOT NULL AND ");
+		emit_predicate_operand(sql, query, plan, test->right_expr, path || (term_scope && right->outer_binding),
+							   row_binding, fixed_candidate, iteration, packed);
+		appendStringInfoString(sql, test->comparison == GQL_COMPARE_EQ ?
+							   " IS NOT NULL THEN false END" : " IS NOT NULL THEN true END");
+		return;
+	}
+	if (test->comparison >= GQL_COMPARE_EQ && test->comparison <= GQL_COMPARE_GE &&
+		(left->map_property || (right != NULL && right->map_property)))
+	{
+		const char *op = comparison_operator(test->comparison);
+		GqlExpr    *first = left->map_property ? test->left : test->right_expr;
+		GqlExpr    *second = left->map_property ? test->right_expr : test->left;
+
+		if (!left->map_property)
+			appendStringInfo(sql, "0 OPERATOR(pg_catalog.%s) ", op);
+		appendStringInfoString(sql, "gql._compare_open_property(");
+		emit_predicate_operand(sql, query, plan, first, path || (term_scope && first->outer_binding),
+							   row_binding, fixed_candidate, iteration, packed);
+		appendStringInfoString(sql, ", ");
+		if (second == NULL && test->right.occurrence_sql != NULL)
+		{
+			if (test->right.approximate)
+				appendStringInfo(sql, "gql.pack_property_scalar(%s)", test->right.occurrence_sql);
+			else
+				appendStringInfoString(sql, test->right.occurrence_sql);
+		}
+		else if (second == NULL)
+			appendStringInfo(sql, "$%d", test->argument);
+		else
+			emit_predicate_operand(sql, query, plan, second, path || (term_scope && second->outer_binding),
+								   row_binding, fixed_candidate, iteration, packed);
+		emit_request_diagnostics_end(sql, plan->request_semantics);
+		if (left->map_property)
+			appendStringInfo(sql, " OPERATOR(pg_catalog.%s) 0", op);
+		return;
+	}
 	if (json_list)
 		appendStringInfoString(sql, "pg_catalog.to_jsonb(");
 	emit_predicate_operand(sql, query, plan, test->left, path || (term_scope && test->left->outer_binding),
-						   row_binding, fixed_candidate, iteration);
+						   row_binding, fixed_candidate, iteration, packed);
 	if (json_list)
 		appendStringInfoChar(sql, ')');
 	if (test->comparison == GQL_COMPARE_BOOLEAN)
 		return;
-	if (test->comparison == GQL_COMPARE_IS_NULL)
-		appendStringInfoString(sql, " IS NULL");
-	else if (test->comparison == GQL_COMPARE_IS_NOT_NULL)
-		appendStringInfoString(sql, " IS NOT NULL");
+	if (test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL)
+		appendStringInfoString(sql, is_test_sql(test->comparison));
 	else
 	{
 		appendStringInfo(sql, " OPERATOR(%s.%s) ",
@@ -2819,33 +11747,2015 @@ emit_test(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlTest *test, Oi
 		if (test->right_expr != NULL)
 			emit_predicate_operand(sql, query, plan, test->right_expr,
 								   path || (term_scope && test->right_expr->outer_binding),
-								   row_binding, fixed_candidate, iteration);
+								   row_binding, fixed_candidate, iteration, packed);
 		else
 			appendStringInfo(sql, "$%d", test->argument);
 	}
 }
 
+typedef struct GqlBooleanBindingSlots
+{
+	int			map;
+	int			identity;
+	int			reference;
+} GqlBooleanBindingSlots;
+
+typedef struct GqlProgramCapture
+{
+	const char *sql;
+	const GqlExpr *reference;
+} GqlProgramCapture;
+
+typedef struct GqlProbeCaptureSlot
+{
+	GqlNameSpan sql;
+	int			slot;
+} GqlProbeCaptureSlot;
+
+typedef struct GqlArithmeticProgramInputs
+{
+	List	   *raw_json;
+	List	   *frames;
+} GqlArithmeticProgramInputs;
+
+typedef struct GqlBooleanProgram
+{
+	StringInfoData code;
+	const GqlQueryPlan *arguments;
+	GqlBooleanBindingSlots *slots;
+	List	   *bindings;
+	List	   *captures;
+	HTAB	   *capture_slots;
+	HTAB	   *constant_slots[2];
+	List	   *constants[2];
+	GqlQueryPlan *dispatch_owner;
+	GqlArithmeticProgramInputs *arithmetic_inputs;
+	bool		defer_arithmetic_cure;
+	bool		request_dispatch;
+	bool		volatile_eval;
+} GqlBooleanProgram;
+
+static GqlQueryPlan *
+request_dispatch_owner(GqlQueryPlan *plan)
+{
+	GqlQueryPlan *arguments = plan->argument_plan != NULL ? plan->argument_plan : plan;
+
+	return arguments->dispatch_owner != NULL ? arguments->dispatch_owner : arguments;
+}
+
+static bytea *
+request_dispatch_token(GqlQueryPlan *owner)
+{
+	if (owner->dispatch_token == NULL)
+	{
+		bytea	   *token = palloc(VARHDRSZ + GQL_DISPATCH_TOKEN_SIZE);
+
+		SET_VARSIZE(token, VARHDRSZ + GQL_DISPATCH_TOKEN_SIZE);
+		if (!pg_strong_random(VARDATA(token), GQL_DISPATCH_TOKEN_SIZE))
+			elog(ERROR, "could not generate GQL dispatch token");
+		owner->dispatch_token = token;
+	}
+	return owner->dispatch_token;
+}
+
+static int
+bind_request_dispatch_token(GqlQueryPlan *arguments, GqlQueryPlan *owner)
+{
+	if (arguments->dispatch_token_arg == 0)
+		arguments->dispatch_token_arg = bind_value(arguments, BYTEAOID,
+												   PointerGetDatum(request_dispatch_token(owner)), false);
+	return arguments->dispatch_token_arg;
+}
+
+static void
+compile_boolean_constant(GqlBooleanProgram *program, int argument)
+{
+	const GqlQueryPlan *plan = program->arguments;
+	int			index = argument - 1;
+	Datum		value = plan->values[index];
+	Oid			type = plan->types[index];
+	bool		json = type == JSONBOID;
+	bool		reference = boolean_program_reference_type(plan, type);
+	int			column = json ? 0 : 1;
+	GqlValueSlot *entry;
+	bool		found;
+
+	if (plan->nulls[index] == 'n')
+	{
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_NULL);
+		return;
+	}
+	if (type == INT4OID || type == FLOAT8OID || type == BOOLOID)
+	{
+		GqlPropertyScalar scalar;
+
+		if (type == INT4OID)
+			scalar = (GqlPropertyScalar) {.kind = GQL_PROPERTY_INT, .value.integer = DatumGetInt32(value)};
+		else if (type == FLOAT8OID)
+			scalar = (GqlPropertyScalar) {.kind = GQL_PROPERTY_FLOAT, .value.floating = DatumGetFloat8(value)};
+		else
+			scalar = (GqlPropertyScalar) {.kind = GQL_PROPERTY_BOOL, .value.boolean = DatumGetBool(value)};
+		value = PointerGetDatum(gql_pack_property_scalar(&scalar));
+	}
+	if (program->constant_slots[column] == NULL)
+		program->constant_slots[column] = make_value_slots("GQL Boolean constants", CurrentMemoryContext);
+	/* In particular, repeated references to a large bound string share one datum. */
+	entry = hash_search(program->constant_slots[column], &value, HASH_ENTER, &found);
+	if (!found)
+	{
+		program->constants[column] = lappend(program->constants[column], DatumGetPointer(value));
+		entry->slot = list_length(program->constants[column]);
+	}
+	if (reference)
+	{
+		program->request_dispatch = true;
+		program->volatile_eval = true;
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_REFERENCE_CONSTANT);
+	}
+	else
+		pq_sendbyte(&program->code, json ? GQL_BOOL_INPUT_JSON : GQL_BOOL_INPUT_FRAME);
+	pq_sendint32(&program->code, entry->slot);
+}
+
+static int
+boolean_binding_slot(GqlBooleanProgram *program, int binding, bool identity)
+{
+	GqlBooleanBindingSlots *slots = &program->slots[binding];
+	int		   *slot = identity ? &slots->identity : &slots->map;
+
+	if (*slot == 0)
+	{
+		program->bindings = lappend_int(program->bindings, identity ? ~binding : binding);
+		*slot = list_length(program->bindings);
+	}
+	return *slot;
+}
+
+static void
+compile_boolean_property(GqlBooleanProgram *program, const GqlExpr *ref)
+{
+	int			length = strlen(ref->property);
+
+	if (!ref->map_property)
+	{
+		program->request_dispatch = true;
+		program->volatile_eval = true;
+	}
+	pq_sendbyte(&program->code, ref->map_property ? GQL_BOOL_INPUT_PROPERTY : GQL_BOOL_INPUT_JSON_PROPERTY);
+	pq_sendint32(&program->code, boolean_binding_slot(program, ref->binding, false));
+	pq_sendint32(&program->code, length);
+	pq_sendbytes(&program->code, ref->property, length);
+}
+
+static void
+finish_boolean_span(StringInfo code, int start)
+{
+	uint32		span = pg_hton32(code->len - start - sizeof(span));
+
+	memcpy(code->data + start, &span, sizeof(span));
+}
+
+static void compile_boolean_scalar(GqlBooleanProgram *program, const GqlScalarExpr *expr);
+static void compile_arithmetic_leaf(GqlBooleanProgram *program, const GqlScalarExpr *expr);
+static void compile_boolean_operator_input(GqlBooleanProgram *program, const GqlScalarExpr *expr, Oid type);
+
+static void
+compile_reference_property(GqlBooleanProgram *program, const GqlScalarExpr *expr)
+{
+	int			length = strlen(expr->property_name);
+
+	program->request_dispatch = true;
+	program->volatile_eval = true;
+	pq_sendbyte(&program->code, GQL_BOOL_INPUT_REFERENCE_PROPERTY);
+	pq_sendint32(&program->code, length);
+	pq_sendbytes(&program->code, expr->property_name, length);
+	compile_boolean_scalar(program, expr->left);
+}
+
+static void
+compile_matched_property(GqlBooleanProgram *program, const GqlScalarExpr *expr)
+{
+	GqlQueryPlan *owner = program->dispatch_owner;
+	StringInfo	code = &program->code;
+	int			length = strlen(expr->property_name);
+	const GqlGraphRef *graph = expr->property_graph;
+	ListCell   *cell;
+	int			index = 0;
+
+	Assert(owner != NULL);
+	foreach(cell, owner->matched_property_graphs)
+	{
+		const GqlGraphRef *entry = lfirst(cell);
+
+		if (strcmp(entry->schema, graph->schema) == 0)
+			break;
+		index++;
+	}
+	if (cell == NULL)
+	{
+		GqlGraphRef *entry = palloc_object(GqlGraphRef);
+
+		*entry = (GqlGraphRef) {.reference_graph = graph->reference_graph, .schema = pstrdup(graph->schema),
+			.typed_properties = graph->typed_properties};
+		owner->matched_property_graphs = lappend(owner->matched_property_graphs, entry);
+	}
+
+	program->request_dispatch = true;
+	program->volatile_eval = true;
+	pq_sendbyte(code, GQL_BOOL_INPUT_MATCHED_PROPERTY);
+	pq_sendint32(code, index);
+	pq_sendbyte(code, expr->property_node);
+	pq_sendint32(code, length);
+	pq_sendbytes(code, expr->property_name, length);
+	compile_boolean_scalar(program, expr->left);
+}
+
+static void
+compile_boolean_exists(GqlBooleanProgram *program, const GqlExpr *ref)
+{
+	ListCell   *cell;
+
+	Assert(program->dispatch_owner != NULL);
+	program->request_dispatch = true;
+	program->volatile_eval = true;
+	pq_sendbyte(&program->code, GQL_BOOL_INPUT_EXISTS);
+	pq_sendint32(&program->code, ref->exists_program_batch);
+	if (ref->exists_program_columns != NIL && program->capture_slots == NULL)
+	{
+		HASHCTL		ctl = {.keysize = sizeof(GqlNameSpan), .entrysize = sizeof(GqlProbeCaptureSlot),
+			.hash = probe_span_hash, .match = probe_span_compare, .hcxt = CurrentMemoryContext};
+
+		program->capture_slots = hash_create("GQL scalar probe captures", 8, &ctl,
+											 HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
+	}
+	/* Share input columns, not whole capture rows: probes can use different subsets. */
+	foreach(cell, ref->exists_program_columns)
+	{
+		const char *column = lfirst(cell);
+		GqlNameSpan sql = {column, strlen(column)};
+		GqlProbeCaptureSlot *entry;
+		bool		found;
+
+		entry = hash_search(program->capture_slots, &sql, HASH_ENTER, &found);
+		if (!found)
+		{
+			GqlProgramCapture *input = palloc_object(GqlProgramCapture);
+
+			*input = (GqlProgramCapture) {.sql = column};
+			entry->slot = list_length(program->captures);
+			program->captures = lappend(program->captures, input);
+		}
+		pq_sendint32(&program->code, entry->slot);
+	}
+}
+
+static void
+compile_element_reference(GqlBooleanProgram *program, const GqlExpr *ref)
+{
+	int		   *slot = &program->slots[ref->binding].reference;
+
+	if (*slot == 0)
+	{
+		GqlProgramCapture *input = palloc_object(GqlProgramCapture);
+
+		*input = (GqlProgramCapture) {.reference = ref};
+		program->captures = lappend(program->captures, input);
+		*slot = list_length(program->captures);
+	}
+	program->request_dispatch = true;
+	program->volatile_eval = true;
+	pq_sendbyte(&program->code, GQL_BOOL_INPUT_ELEMENT_REFERENCE);
+	pq_sendint32(&program->code, *slot - 1);
+}
+
+static void
+compile_boolean_identity(GqlBooleanProgram *program, const GqlExpr *ref)
+{
+	program->volatile_eval = true;
+	pq_sendbyte(&program->code, GQL_BOOL_INPUT_IDENTITY);
+	pq_sendint32(&program->code, boolean_binding_slot(program, ref->binding, true));
+}
+
+static void
+compile_boolean_unit_set(GqlBooleanProgram *program, const GqlExpr *set)
+{
+	const GqlExpr *input = set->operand;
+	GqlUnitSetKind kind;
+
+	program->volatile_eval = true;
+	if (input == NULL)
+		kind = GQL_UNIT_SET_COUNT_ALL;
+	else if (set->aggregate == GQL_AGG_COUNT)
+		kind = GQL_UNIT_SET_COUNT;
+	else if (input->type == FLOAT8OID &&
+			 (set->aggregate == GQL_AGG_SUM || set->aggregate == GQL_AGG_AVG))
+		kind = GQL_UNIT_SET_FLOAT_SUM_AVG;
+	else if (set->aggregate == GQL_AGG_AVG)
+		kind = GQL_UNIT_SET_AVG_EXACT;
+	else
+		kind = GQL_UNIT_SET_VALUE;
+	if (set->aggregate == GQL_AGG_SUM && input->type == INT4OID)
+	{
+		/* SUM widens INTEGER to BIGINT, which uses an exact frame. */
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_EXACT_RESULT);
+		pq_sendint32(&program->code, 0);
+	}
+	pq_sendbyte(&program->code, GQL_BOOL_INPUT_UNIT_SET);
+	pq_sendbyte(&program->code, kind);
+	if (kind == GQL_UNIT_SET_AVG_EXACT)
+		pq_sendint32(&program->code, static_exact_scale(exact_avg_scale(input)));
+	if (input != NULL)
+	{
+		if (input->kind == GQL_EXPR_COMPOUND)
+			compile_boolean_scalar(program, input->compound);
+		else if (boolean_program_identity(input))
+			compile_boolean_identity(program, input);
+		else if (boolean_program_reference(input, program->arguments))
+			compile_element_reference(program, input);
+		else
+			compile_boolean_property(program, input);
+	}
+}
+
+static void
+compile_boolean_choice_input(GqlBooleanProgram *program, const GqlScalarExpr *expr)
+{
+	/* Choice inputs need not be numeric even when arithmetic consumes the result. */
+	if (program->arithmetic_inputs != NULL && expr->kind != GQL_SCALAR_CASE_OPERAND)
+		compile_arithmetic_leaf(program, expr);
+	else
+		compile_boolean_scalar(program, expr);
+}
+
+static void
+compile_boolean_scalar_predicate(GqlBooleanProgram *program, const GqlScalarExpr *expr,
+								 const GqlScalarExpr *selector)
+{
+	StringInfo	code = &program->code;
+
+	check_stack_depth();
+	if (expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR)
+	{
+		int			span;
+
+		pq_sendbyte(code, expr->kind == GQL_SCALAR_AND ? GQL_PREDICATE_AND : GQL_PREDICATE_OR);
+		span = code->len;
+		pq_sendint32(code, 0);
+		compile_boolean_scalar_predicate(program, expr->left, selector);
+		compile_boolean_scalar_predicate(program, expr->right, selector);
+		finish_boolean_span(code, span);
+	}
+	else if (expr->kind == GQL_SCALAR_NOT && boolean_program_normalized(expr) == NULL)
+	{
+		pq_sendbyte(code, GQL_PREDICATE_NOT);
+		compile_boolean_scalar_predicate(program, expr->left, selector);
+	}
+	else if (expr->kind == GQL_SCALAR_IS_TEST && gql_is_truth_test(expr->comparison))
+	{
+		pq_sendbyte(code, GQL_PREDICATE_TRUTH_TEST);
+		pq_sendbyte(code, expr->comparison);
+		compile_boolean_scalar_predicate(program, expr->left, selector);
+	}
+	else
+	{
+		pq_sendbyte(code, GQL_PREDICATE_TEST);
+		if (expr->kind == GQL_SCALAR_COMPARE || expr->kind == GQL_SCALAR_IS_TEST)
+		{
+			if (program->arithmetic_inputs != NULL && expr->kind == GQL_SCALAR_COMPARE)
+			{
+				const GqlScalarExpr *left = selector != NULL ? selector : expr->left;
+				Oid			left_family = scalar_builtin_family(left);
+				Oid			right_family = scalar_builtin_family(expr->right);
+
+				check_scalar_comparison_types(left_family, right_family, scalar_type_sqlstate(expr));
+				check_open_reference_comparison(left_family, scalar_is_open_value(left) || matched_json_choice(left),
+												right_family, scalar_is_open_value(expr->right) || matched_json_choice(expr->right),
+												scalar_type_sqlstate(expr));
+			}
+			pq_sendbyte(code, expr->comparison);
+			compile_boolean_choice_input(program, expr->left);
+			if (expr->kind == GQL_SCALAR_COMPARE)
+				compile_boolean_choice_input(program, expr->right);
+		}
+		else
+		{
+			if (program->arithmetic_inputs != NULL)
+				check_boolean_operand(expr);
+			pq_sendbyte(code, GQL_COMPARE_BOOLEAN);
+			compile_boolean_choice_input(program, expr);
+		}
+	}
+}
+
+static void
+compile_boolean_conditional_arm(GqlBooleanProgram *program, const GqlScalarExpr *expr,
+								bool framed_string, bool open)
+{
+	if (program->arithmetic_inputs != NULL)
+		compile_boolean_choice_input(program, expr);
+	else if (framed_string)
+		compile_boolean_operator_input(program, expr, TEXTOID);
+	else
+	{
+		if (open && program->arguments->compile_matched_json && matched_json_choice(expr))
+			pq_sendbyte(&program->code, GQL_BOOL_INPUT_JSON_SCALAR);
+		compile_boolean_scalar(program, expr);
+	}
+}
+
+static void
+compile_boolean_conditional(GqlBooleanProgram *program, const GqlScalarExpr *expr,
+							const GqlScalarExpr *selector, bool prefix, const GqlScalarExpr *last)
+{
+	StringInfo	code = &program->code;
+	bool		searched = expr->kind == GQL_SCALAR_CASE;
+	bool		framed_string = scalar_is_framed_string(expr);
+	bool		open = scalar_is_open_value(expr);
+	int			span;
+	bool		more;
+
+	if (program->arithmetic_inputs != NULL)
+		check_conditional_result_types(expr);
+	pq_sendbyte(code, searched ? GQL_BOOL_INPUT_CASE : GQL_BOOL_INPUT_COALESCE);
+	span = code->len;
+	pq_sendint32(code, 0);
+	do
+	{
+		if (searched)
+		{
+			int			arm = code->len;
+
+			pq_sendint32(code, 0);
+			compile_boolean_scalar_predicate(program, expr->left, selector);
+			compile_boolean_conditional_arm(program, expr->right, framed_string, open);
+			finish_boolean_span(code, arm);
+		}
+		else
+			compile_boolean_conditional_arm(program, expr->left, framed_string, open);
+		more = expr != last && expr->continues_conditional;
+		expr = searched ? expr->otherwise : expr->right;
+	} while (more);
+	if (!prefix)
+	{
+		if (searched)
+			pq_sendint32(code, 0);	/* The final arm is unconditional. */
+		if (expr != NULL)
+			compile_boolean_conditional_arm(program, expr, framed_string, open);
+		else
+			pq_sendbyte(code, GQL_BOOL_INPUT_NULL);
+	}
+	finish_boolean_span(code, span);
+}
+
+static void
+compile_boolean_simple_case(GqlBooleanProgram *program, const GqlScalarExpr *expr, bool prefix)
+{
+	pq_sendbyte(&program->code, GQL_BOOL_INPUT_SIMPLE_CASE);
+	compile_boolean_choice_input(program, expr->left);
+	compile_boolean_conditional(program, expr->right, expr->left, prefix, NULL);
+}
+
+static void
+compile_indexed_case(GqlBooleanProgram *program, const List *values)
+{
+	StringInfo	code = &program->code;
+	int			count = list_length(values);
+	int			table;
+	int			base;
+	ListCell   *cell;
+	uint32		end;
+
+	pq_sendbyte(code, GQL_BOOL_INPUT_INDEXED_CASE);
+	pq_sendint32(code, count);
+	table = code->len;
+	for (int i = 0; i <= count; i++)
+		pq_sendint32(code, 0);
+	base = code->len;
+	foreach(cell, values)
+	{
+		uint32		offset = pg_hton32(code->len - base);
+
+		memcpy(code->data + table + foreach_current_index(cell) * sizeof(offset), &offset, sizeof(offset));
+		if (lfirst(cell) == NULL)
+			pq_sendbyte(code, GQL_BOOL_INPUT_NULL);
+		else
+			compile_boolean_scalar(program, lfirst(cell));
+	}
+	end = pg_hton32(code->len - base);
+	memcpy(code->data + table + count * sizeof(end), &end, sizeof(end));
+}
+
+static void
+compile_boolean_operator_input(GqlBooleanProgram *program, const GqlScalarExpr *expr, Oid type)
+{
+	if (type == TEXTOID)
+		check_string_operand(expr, scalar_builtin_family(expr));
+	else
+		check_arithmetic_operand(expr);
+	if (!program->defer_arithmetic_cure && program->arguments->compile_matched_json && matched_json_choice(expr))
+	{
+		Assert(type == NUMERICOID || type == TEXTOID);
+		pq_sendbyte(&program->code, type == TEXTOID ? GQL_BOOL_INPUT_JSON_STRING : GQL_BOOL_INPUT_JSON_NUMERIC);
+	}
+	compile_boolean_scalar(program, expr);
+}
+
+static void
+compile_boolean_arithmetic_input(GqlBooleanProgram *program, const GqlScalarExpr *expr)
+{
+	if (expr->request_semantics && scalar_is_open_value(expr))
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_OPEN_NUMERIC);
+	compile_boolean_operator_input(program, expr, NUMERICOID);
+}
+
+static void
+compile_boolean_string_primary(GqlBooleanProgram *program, const GqlScalarExpr *expr)
+{
+	if (expr->request_semantics && scalar_is_open_value(expr))
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_OPEN_STRING);
+	compile_boolean_operator_input(program, expr, TEXTOID);
+}
+
+static int
+captured_arithmetic_primaries(const GqlScalarExpr *expr, const GqlScalarExpr **primaries, StringInfo term_ops)
+{
+	const GqlScalarExpr *roster = expr->right;
+	const GqlScalarExpr *terms[GQL_MAX_CAPTURED_TERMS];
+	bool		product = captured_product(expr);
+	int			count = 0;
+
+	Assert(expr->captured_rhs_count > 0);
+	for (int i = expr->captured_rhs_count - 1; i > 0; i--)
+	{
+		Assert(roster->kind == GQL_SCALAR_ADD);
+		terms[i] = roster->right;
+		roster = roster->left;
+	}
+	terms[0] = roster;
+	if (product)
+		primaries[count++] = expr->left;
+	for (int i = 0; i < expr->captured_rhs_count; i++)
+	{
+		const GqlScalarExpr *term = terms[i];
+		const GqlScalarExpr *factors[GQL_MAX_CAPTURED_FACTORS - 1];
+		GqlScalarKind operators[GQL_MAX_CAPTURED_FACTORS - 1];
+		int			links = 0;
+
+		while (!product && boolean_product_link(term))
+		{
+			Assert(links < lengthof(factors));
+			factors[links] = term->right;
+			operators[links++] = term->kind;
+			term = term->left;
+		}
+		if (!product && term_ops != NULL)
+			pq_sendbyte(term_ops, links + 1);
+		primaries[count++] = term;
+		while (links > 0)
+		{
+			links--;
+			if (term_ops != NULL)
+				pq_sendbyte(term_ops, operators[links]);
+			primaries[count++] = factors[links];
+		}
+	}
+	return count;
+}
+
+static void
+append_arithmetic_steps(StringInfo code, const GqlScalarExpr *expr)
+{
+	const bytea *steps = expr->arithmetic_steps;
+	int			size = VARSIZE(steps) - VARHDRSZ;
+
+	if (captured_product(expr))
+		pq_sendint32(code, GQL_BOOL_TERM_CAPTURED);
+	else if (expr->captured_lazy_rhs)
+		pq_sendbyte(code, GQL_BOOL_INPUT_LAZY_ADDITIONS);
+	else
+		pq_sendbyte(code, expr->captured_rhs_count > 0 ?
+					 GQL_BOOL_INPUT_CAPTURED_ADDITIONS : GQL_BOOL_INPUT_INTEGER_ADDITIONS);
+	if (expr->captured_rhs_count > 0)
+		pq_sendbyte(code, expr->captured_rhs_count);
+	pq_sendint32(code, size);
+	pq_sendbytes(code, VARDATA(steps), size);
+}
+
+static int
+begin_arithmetic_span(StringInfo code)
+{
+	int			span = code->len;
+
+	pq_sendint32(code, 0);
+	return span;
+}
+
+static void
+compile_boolean_sign(StringInfo code, const GqlScalarExpr *expr, GqlBooleanOperand kind)
+{
+	int			sign = expr->kind == GQL_SCALAR_SUBTRACT ? GQL_BOOL_SIGN_NEGATE : 0;
+
+	if (expr->request_semantics && scalar_is_open_value(expr->left))
+		sign |= GQL_BOOL_SIGN_CURE;
+	pq_sendbyte(code, kind);
+	pq_sendbyte(code, sign);
+}
+
+static void
+compile_boolean_chain_primary(GqlBooleanProgram *program, const GqlScalarExpr *expr,
+							  bool concat, bool signs)
+{
+	if (signs && unparenthesized_arithmetic(expr) && expr->right == NULL)
+	{
+		compile_boolean_sign(&program->code, expr, GQL_BOOL_INPUT_TERM_SIGN);
+		expr = expr->left;
+	}
+	if (concat)
+		compile_boolean_string_primary(program, expr);
+	else if (signs && program->arguments->compile_matched_json && matched_json_choice(expr))
+	{
+		check_arithmetic_operand(expr);
+		compile_boolean_scalar(program, expr);
+	}
+	else
+		compile_boolean_arithmetic_input(program, expr);
+}
+
+static void
+compile_captured_arithmetic(GqlBooleanProgram *program, const GqlScalarExpr *expr)
+{
+	StringInfo	code = &program->code;
+	bool		product = captured_product(expr);
+	bool		prior_cure = program->defer_arithmetic_cure;
+	int			span = -1;
+
+	program->defer_arithmetic_cure |= expr->captured_lazy_rhs;
+	append_arithmetic_steps(code, expr);
+	if (expr->captured_rhs_count > 0)
+	{
+		const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
+		int			count = captured_arithmetic_primaries(expr, primaries, code);
+
+		for (int i = 0; i < count; i++)
+		{
+			const GqlScalarExpr *operand = captured_primary_input(primaries[i]);
+			int			primary = expr->captured_lazy_rhs ? begin_arithmetic_span(code) : -1;
+
+			check_arithmetic_operand(operand);
+			if (captured_primary_has_sign(primaries[i]))
+				compile_boolean_sign(code, primaries[i], GQL_BOOL_INPUT_TERM_SIGN);
+			if (arithmetic_raw_json(operand))
+				compile_boolean_scalar(program, operand);
+			else
+				compile_boolean_arithmetic_input(program, operand);
+			if (primary >= 0)
+				finish_boolean_span(code, primary);
+		}
+		if (!product)
+			span = begin_arithmetic_span(code);
+	}
+	if (!product)
+	{
+		check_arithmetic_operand(expr->left);
+		compile_boolean_arithmetic_input(program, expr->left);
+	}
+	if (span >= 0)
+		finish_boolean_span(code, span);
+	program->defer_arithmetic_cure = prior_cure;
+}
+
+static int
+compile_boolean_chain(GqlBooleanProgram *program, const GqlScalarExpr *expr, bool concat, bool signs)
+{
+	int			count = 1;
+
+	check_stack_depth();
+	if (concat ? unparenthesized_concat(expr->left) : boolean_product_link(expr->left))
+		count = compile_boolean_chain(program, expr->left, concat, signs);
+	else
+		compile_boolean_chain_primary(program, expr->left, concat, signs);
+	if (!concat)
+		pq_sendbyte(&program->code, expr->kind);
+	compile_boolean_chain_primary(program, expr->right, concat, signs);
+	return count + 1;
+}
+
+static void
+append_concat_indices(StringInfo indices, const bytea *steps, int offset)
+{
+	const unsigned char *data = (const unsigned char *) VARDATA(steps);
+	int			count = VARSIZE(steps) - VARHDRSZ;
+
+	for (int i = 0; i < count; i++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		pq_sendint16(indices, offset + data[i]);
+	}
+}
+
+static void
+compile_captured_concat_inputs(GqlBooleanProgram *program, const GqlScalarExpr *expr,
+							   StringInfo indices, int *count)
+{
+	check_stack_depth();
+	if (unparenthesized_concat(expr->left))
+		compile_captured_concat_inputs(program, expr->left, indices, count);
+	else
+	{
+		compile_boolean_string_primary(program, expr->left);
+		pq_sendint16(indices, (*count)++);
+	}
+	if (expr->concat_steps != NULL)
+	{
+		const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
+
+		captured_concat_roster(expr, primaries);
+		for (int i = 0; i < expr->concat_rhs_count; i++)
+			compile_boolean_string_primary(program, primaries[i]);
+		append_concat_indices(indices, expr->concat_steps, *count);
+		*count += expr->concat_rhs_count;
+	}
+	else
+	{
+		compile_boolean_string_primary(program, expr->right);
+		pq_sendint16(indices, (*count)++);
+	}
+}
+
+static void
+compile_captured_concat(GqlBooleanProgram *program, const GqlScalarExpr *expr)
+{
+	StringInfo code = &program->code;
+	StringInfoData indices;
+	int			count = 0;
+	uint32		header[2];
+	int			start;
+
+	pq_sendbyte(code, GQL_BOOL_INPUT_CAPTURED_CONCAT);
+	start = code->len;
+	pq_sendint32(code, 0);
+	pq_sendint32(code, 0);
+	initStringInfo(&indices);
+	compile_captured_concat_inputs(program, expr, &indices, &count);
+	header[0] = pg_hton32(count);
+	header[1] = pg_hton32(indices.len / sizeof(uint16));
+	memcpy(code->data + start, header, sizeof(header));
+	pq_sendbytes(code, indices.data, indices.len);
+	pfree(indices.data);
+}
+
+static bool
+product_right_primary_first(const GqlScalarExpr *expr)
+{
+	/* Match the argument order of the SQL mixed FLOAT/exact operator. */
+	return scalar_operator_type(expr->right) == FLOAT8OID &&
+		scalar_operator_type(expr->left) != FLOAT8OID &&
+		!scalar_is_open_value(expr->left) && !scalar_is_open_value(expr->right);
+}
+
+static void
+compile_ordered_boolean_product(GqlBooleanProgram *program, const GqlScalarExpr *expr, uint32 pos)
+{
+	StringInfo	code = &program->code;
+	bool		right_first = product_right_primary_first(expr);
+
+	check_stack_depth();
+	if (right_first)
+	{
+		pq_sendint32(code, pos);
+		pq_sendbyte(code, expr->kind);
+		compile_boolean_chain_primary(program, expr->right, false, true);
+	}
+	if (pos > 1)
+		compile_ordered_boolean_product(program, expr->left, pos - 1);
+	else
+	{
+		pq_sendint32(code, 0);
+		compile_boolean_chain_primary(program, expr->left, false, true);
+	}
+	if (!right_first)
+	{
+		pq_sendint32(code, pos);
+		pq_sendbyte(code, expr->kind);
+		compile_boolean_chain_primary(program, expr->right, false, true);
+	}
+}
+
+static void
+compile_boolean_term(GqlBooleanProgram *program, const GqlScalarExpr *expr, bool product)
+{
+	StringInfo	code = &program->code;
+	int			at = code->len;
+	uint32		count = 1;
+	bool		ordered = false;
+
+	if (product && captured_product(expr))
+	{
+		compile_captured_arithmetic(program, expr);
+		return;
+	}
+	pq_sendint32(code, 0);
+	if (product)
+	{
+		const GqlScalarExpr *link = expr;
+
+		do
+		{
+			ordered |= product_right_primary_first(link);
+			count++;
+			link = link->left;
+		} while (boolean_product_link(link));
+		if (ordered)
+			compile_ordered_boolean_product(program, expr, count - 1);
+		else
+			count = compile_boolean_chain(program, expr, false, true);
+	}
+	else
+		compile_boolean_chain_primary(program, expr, false, true);
+	count = pg_hton32(ordered ? count | GQL_BOOL_TERM_ORDERED : count);
+	memcpy(code->data + at, &count, sizeof(count));
+}
+
+static void
+compile_conditional_result_type(GqlBooleanProgram *program, const GqlScalarExpr *expr)
+{
+	Oid			type = scalar_natural_type(expr);
+
+	if (type == JSONBOID && program->arguments->compile_matched_json)
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_JSON_RESULT);
+	else if (type == FLOAT8OID)
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_FLOAT_RESULT);
+	else if (type == NUMERICOID)
+	{
+		int			scale = scalar_exact_scale(expr);
+
+		/* Preserve the declared common scale, even when only an early arm runs. */
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_EXACT_RESULT);
+		pq_sendint32(&program->code, Max(0, scale));
+	}
+}
+
+static void
+compile_arithmetic_leaf(GqlBooleanProgram *program, const GqlScalarExpr *expr)
+{
+	bool		raw = arithmetic_raw_json(expr);
+	List	  **inputs = raw ? &program->arithmetic_inputs->raw_json : &program->arithmetic_inputs->frames;
+
+	Assert(expr->kind == GQL_SCALAR_LITERAL || expr->kind == GQL_SCALAR_REFERENCE);
+	*inputs = lappend(*inputs, (void *) expr);
+	/* Validate a reached property without curing it for an arithmetic operator. */
+	pq_sendbyte(&program->code, raw ? GQL_BOOL_INPUT_NUMERIC_PROPERTY : GQL_BOOL_INPUT_FRAME);
+	pq_sendint32(&program->code, list_length(*inputs));
+}
+
+static void
+compile_boolean_scalar(GqlBooleanProgram *program, const GqlScalarExpr *expr)
+{
+	const GqlScalarExpr *unary = boolean_program_string_unary(expr);
+
+	check_stack_depth();
+	if (program->arithmetic_inputs != NULL &&
+		(expr->kind == GQL_SCALAR_LITERAL || expr->kind == GQL_SCALAR_REFERENCE))
+	{
+		check_arithmetic_operand(expr);
+		compile_arithmetic_leaf(program, expr);
+	}
+	else if (boolean_program_matched_property(expr, program->arguments))
+		compile_matched_property(program, expr);
+	else if (boolean_program_reference_property(expr, program->arguments))
+		compile_reference_property(program, expr);
+	else if (program->arguments->compile_exists_probes && expr->kind == GQL_SCALAR_REFERENCE &&
+			 expr->reference->exists_program_batch != 0)
+		compile_boolean_exists(program, expr->reference);
+	else if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->compiled_unit_set)
+		compile_boolean_unit_set(program, expr->reference);
+	else if (expr->kind == GQL_SCALAR_REFERENCE && boolean_program_identity(expr->reference))
+		compile_boolean_identity(program, expr->reference);
+	else if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_ELEMENT_REFERENCE)
+		compile_element_reference(program, expr->reference);
+	else if (expr->kind == GQL_SCALAR_REFERENCE)
+		compile_boolean_property(program, expr->reference);
+	else if (expr->kind == GQL_SCALAR_LITERAL)
+		compile_boolean_constant(program, expr->argument);
+	else if (expr->kind == GQL_SCALAR_CASE_OPERAND)
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_CASE_OPERAND);
+	else if (expr->kind == GQL_SCALAR_COALESCE || expr->kind == GQL_SCALAR_CASE)
+	{
+		compile_conditional_result_type(program, expr);
+		compile_boolean_conditional(program, expr, NULL, false, NULL);
+	}
+	else if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
+	{
+		compile_conditional_result_type(program, expr);
+		compile_boolean_simple_case(program, expr, false);
+	}
+	else if (expr->kind == GQL_SCALAR_NULLIF)
+	{
+		Oid			type = scalar_natural_type(expr->left);
+
+		if (program->arithmetic_inputs != NULL)
+		{
+			Oid			left_family = scalar_builtin_family(expr->left);
+			Oid			right_family = scalar_builtin_family(expr->right);
+
+			check_scalar_comparison_types(left_family, right_family, scalar_type_sqlstate(expr));
+			check_open_reference_comparison(left_family, scalar_is_open_value(expr->left) || matched_json_choice(expr->left),
+											right_family, scalar_is_open_value(expr->right) || matched_json_choice(expr->right),
+											scalar_type_sqlstate(expr));
+		}
+		if (expr->request_semantics && (type == INT4OID || type == INT8OID))
+			compile_conditional_result_type(program, expr);
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_NULLIF);
+		compile_boolean_choice_input(program, expr->left);
+		compile_boolean_choice_input(program, expr->right);
+	}
+	else if (boolean_program_predicate(expr))
+	{
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_PREDICATE);
+		compile_boolean_scalar_predicate(program, expr, NULL);
+	}
+	else if (unary != NULL)
+	{
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_STRING_UNARY);
+		pq_sendbyte(&program->code, expr->kind);
+		if (expr->kind == GQL_SCALAR_NORMALIZE || unary->kind == GQL_SCALAR_NORMALIZED)
+			pq_sendbyte(&program->code, unary->normal_form);
+		compile_boolean_operator_input(program, unary->left, TEXTOID);
+	}
+	else if (boolean_program_string_slice(expr))
+	{
+		pq_sendbyte(&program->code, GQL_BOOL_INPUT_STRING_SLICE);
+		pq_sendbyte(&program->code, expr->kind);
+		compile_boolean_string_primary(program, expr->left);
+		compile_boolean_operator_input(program, expr->right, NUMERICOID);
+	}
+	else if (expr->arithmetic_steps != NULL)
+	{
+		if (captured_product(expr))
+			pq_sendbyte(&program->code, GQL_BOOL_INPUT_PRODUCT);
+		compile_captured_arithmetic(program, expr);
+	}
+	else if (scalar_is_arithmetic(expr) && expr->right == NULL)
+	{
+		compile_boolean_sign(&program->code, expr, GQL_BOOL_INPUT_SIGN);
+		compile_boolean_operator_input(program, expr->left, NUMERICOID);
+	}
+	else if (scalar_is_arithmetic(expr) && expr->request_semantics)
+	{
+		StringInfo	code = &program->code;
+
+		if (arithmetic_has_recursive_left(expr))
+		{
+			int			span;
+
+			pq_sendbyte(code, GQL_BOOL_INPUT_ADDITIVE_TERM);
+			pq_sendbyte(code, expr->kind);
+			span = code->len;
+			pq_sendint32(code, 0);
+			compile_boolean_arithmetic_input(program, expr->left);
+			finish_boolean_span(code, span);
+			compile_boolean_term(program, expr->right, boolean_product_link(expr->right));
+		}
+		else
+		{
+			pq_sendbyte(code, GQL_BOOL_INPUT_PRODUCT);
+			compile_boolean_term(program, expr, true);
+		}
+	}
+	else if (expr->kind == GQL_SCALAR_CONCAT && concat_chain_captured(expr))
+		compile_captured_concat(program, expr);
+	else if (expr->kind == GQL_SCALAR_CONCAT ||
+			 (!arithmetic_has_recursive_left(expr) && boolean_product_link(expr->left)))
+	{
+		bool		concat = expr->kind == GQL_SCALAR_CONCAT;
+		StringInfo	code = &program->code;
+		int			at;
+		uint32		count;
+
+		pq_sendbyte(code, concat ? GQL_BOOL_INPUT_CONCAT : GQL_BOOL_INPUT_PRODUCT);
+		at = code->len;
+		pq_sendint32(code, 0);
+		count = pg_hton32(compile_boolean_chain(program, expr, concat, false));
+		memcpy(code->data + at, &count, sizeof(count));
+	}
+	else
+	{
+		StringInfo	code = &program->code;
+
+		Assert(scalar_is_arithmetic(expr));
+		pq_sendbyte(code, GQL_BOOL_INPUT_ARITHMETIC);
+		pq_sendbyte(code, expr->kind);
+		if (arithmetic_has_recursive_left(expr))
+		{
+			int			start = code->len;
+
+			/* The right primary can suppress the independent left expression. */
+			pq_sendint32(code, 0);
+			compile_boolean_operator_input(program, expr->right, NUMERICOID);
+			compile_boolean_operator_input(program, expr->left, NUMERICOID);
+			finish_boolean_span(code, start);
+		}
+		else
+		{
+			compile_boolean_operator_input(program, expr->left, NUMERICOID);
+			compile_boolean_operator_input(program, expr->right, NUMERICOID);
+		}
+	}
+}
+
+static void
+compile_boolean_program(GqlBooleanProgram *program, const GqlPredicate *predicate)
+{
+	StringInfo	code = &program->code;
+
+	check_stack_depth();
+	CHECK_FOR_INTERRUPTS();
+	if (predicate->kind == GQL_PREDICATE_TEST)
+	{
+		const GqlScalarExpr *scalar = boolean_program_scalar_test(&predicate->data.test);
+
+		if (scalar != NULL)
+		{
+			compile_boolean_scalar_predicate(program, scalar, NULL);
+			return;
+		}
+		if (program->arguments->compile_exists_probes &&
+			predicate->data.test.left->kind == GQL_EXPR_EXISTS)
+		{
+			pq_sendbyte(code, GQL_PREDICATE_TEST);
+			pq_sendbyte(code, GQL_COMPARE_BOOLEAN);
+			compile_boolean_exists(program, predicate->data.test.left);
+			return;
+		}
+	}
+	pq_sendbyte(code, predicate->kind);
+	if (predicate->kind == GQL_PREDICATE_TEST)
+	{
+		const GqlTest *test = &predicate->data.test;
+
+		pq_sendbyte(code, test->comparison);
+		if (program->arguments->compile_exists_probes && boolean_program_identity_test(test))
+		{
+			compile_boolean_identity(program, test->left);
+			if (test->right_expr != NULL)
+				compile_boolean_identity(program, test->right_expr);
+			return;
+		}
+		compile_boolean_property(program, test->left);
+		if (test->comparison >= GQL_COMPARE_EQ && test->comparison <= GQL_COMPARE_GE)
+		{
+			if (test->right_expr != NULL)
+				compile_boolean_property(program, test->right_expr);
+			else
+				compile_boolean_constant(program, test->argument);
+		}
+	}
+	else if (predicate->kind == GQL_PREDICATE_AND || predicate->kind == GQL_PREDICATE_OR)
+	{
+		int			start = code->len;
+
+		/* A decisive left operand skips the rest of this encoded subtree. */
+		pq_sendint32(code, 0);
+		compile_boolean_program(program, predicate->data.operands.left);
+		compile_boolean_program(program, predicate->data.operands.right);
+		finish_boolean_span(code, start);
+	}
+	else
+	{
+		if (predicate->kind == GQL_PREDICATE_TRUTH_TEST)
+			pq_sendbyte(code, predicate->data.operands.truth_test);
+		else
+			Assert(predicate->kind == GQL_PREDICATE_NOT);
+		compile_boolean_program(program, predicate->data.operands.left);
+	}
+}
+
+static int
+bind_boolean_constants(GqlQueryPlan *plan, const List *constants, bool json)
+{
+	ArrayType  *array;
+
+	if (constants == NIL)
+		array = construct_empty_array(json ? JSONBOID : BYTEAOID);
+	else
+	{
+		int			count = list_length(constants);
+		Datum	   *values = palloc_array(Datum, count);
+		ListCell   *cell;
+		int			i = 0;
+
+		foreach(cell, constants)
+			values[i++] = PointerGetDatum(lfirst(cell));
+		array = construct_array(values, count, json ? JSONBOID : BYTEAOID,
+								-1, false, TYPALIGN_INT);
+		pfree(values);
+	}
+	return bind_value(plan, json ? JSONBARRAYOID : BYTEAARRAYOID, PointerGetDatum(array), false);
+}
+
+static void
+emit_program_input_separator(StringInfo sql, int slot, bool chunked)
+{
+	if (chunked && slot % MaxTupleAttributeNumber == 0)
+		appendStringInfoString(sql, slot == 0 ? "ROW(" : "), ROW(");
+	else if (slot != 0)
+		appendStringInfoString(sql, ", ");
+}
+
+typedef enum GqlFixedField
+{
+	GQL_FIXED_ID,
+	GQL_FIXED_LABEL,
+	GQL_FIXED_PROPERTIES,
+	GQL_FIXED_INCARNATION,
+	GQL_FIXED_SOURCE,
+	GQL_FIXED_TARGET,
+	GQL_FIXED_DIRECTED,
+	GQL_FIXED_LEFT,
+	GQL_FIXED_RIGHT,
+	GQL_FIXED_FIELD_COUNT
+} GqlFixedField;
+
+static void emit_packed_program_column(StringInfo sql, const GqlPackedProgramSource *source,
+									   int binding, GqlFixedField field, const char *column);
+static void emit_packed_program_input(StringInfo sql, const GqlPackedProgramSource *source,
+									  int binding, bool identity);
+static void emit_packed_element(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr,
+								const GqlPackedProgramSource *source);
+
+static int
+packed_ambient_origin(const GqlBindings *bindings, int binding)
+{
+	if (bindings == NULL || binding < 0 || binding >= bindings->first_local)
+		return -1;
+	for (const GqlBindings *child = bindings; child->packed_ambient; child = child->ambient)
+	{
+		const GqlBindings *scope = child->ambient;
+
+		if (binding < scope->first_local)
+			continue;
+		if (binding >= child->first_local)
+			return -1;
+		return scope->query->batched_fixed_match ? scope->first_local : -1;
+	}
+	return -1;
+}
+
+static bool
+packed_program_binding(const GqlPackedProgramSource *packed, int binding)
+{
+	if (packed == NULL)
+		return false;
+	if (packed->row != NULL && binding >= packed->first && binding < packed->end)
+		return true;
+	return packed_ambient_origin(packed->scope, binding) >= 0;
+}
+
+static void
+emit_packed_matched_reference(StringInfo sql, const GqlExpr *expr, const GqlPackedProgramSource *packed)
+{
+	Assert(packed->bindings[expr->binding].incarnation);
+	appendStringInfo(sql, "gql._matched_element_reference('%u'::pg_catalog.oid, ",
+					 expr->element_graph->reference_graph);
+	emit_packed_program_column(sql, packed, expr->binding, GQL_FIXED_ID, "id");
+	appendStringInfoString(sql, ", ");
+	emit_packed_program_column(sql, packed, expr->binding, GQL_FIXED_INCARNATION, "_incarnation");
+	appendStringInfo(sql, ", %s)::gql.%s",
+					 expr->element_node ? "true" : "false",
+					 expr->element_node ? "node_reference" : "edge_reference");
+}
+
+static void
+emit_packed_path_ids(StringInfo sql, GqlQueryPlan *plan, const GqlExpr *expr,
+					 const GqlPackedProgramSource *packed, bool nodes)
+{
+	const GqlPattern *pattern = expr->path;
+	int			start = expr->subpath != NULL ? expr->subpath->first_node : 0;
+	int			count = path_terms(expr) + (nodes ? 1 : 0);
+
+	if (count == 0)
+	{
+		appendStringInfoString(sql, "ARRAY[]::gql.graphid[]");
+		return;
+	}
+	if (count > 8 && plan != NULL)
+	{
+		int			first_binding = nodes ? pattern->nodes[start].binding : pattern->edges[start].binding;
+		int			origin = packed_ambient_origin(packed->scope, first_binding);
+		int			base = origin >= 0 ? origin : packed->first;
+		bool		same_row = origin >= 0 || packed->row != NULL;
+
+		for (int i = start; same_row && i < start + count; i++)
+		{
+			int			binding = nodes ? pattern->nodes[i].binding : pattern->edges[i].binding;
+
+			if (packed_ambient_origin(packed->scope, binding) != origin ||
+				(origin < 0 && (binding < packed->first || binding >= packed->end)))
+				same_row = false;
+		}
+		if (same_row)
+		{
+			Datum	   *slots = palloc_array(Datum, count);
+			ArrayType  *array;
+			int			arg;
+
+			for (int i = 0; i < count; i++)
+			{
+				int			binding = nodes ? pattern->nodes[start + i].binding : pattern->edges[start + i].binding;
+
+				slots[i] = Int32GetDatum(binding - base);
+			}
+			array = construct_array(slots, count, INT4OID, sizeof(int32), true, TYPALIGN_INT);
+			pfree(slots);
+			(plan->argument_plan != NULL ? plan->argument_plan : plan)->grow_arguments = true;
+			arg = bind_value(plan, INT4ARRAYOID, PointerGetDatum(array), false);
+			if (origin >= 0)
+				appendStringInfo(sql, "gql._packed_path_ids(" GQL_PACKED_CAPTURE_ALIAS ".%s, $%d)",
+								 origin, nodes ? "nodes" : "edges", arg);
+			else
+				appendStringInfo(sql, "gql._packed_path_ids(%s.%s, $%d)",
+								 packed->row, nodes ? "nodes" : "edges", arg);
+			return;
+		}
+	}
+	appendStringInfoString(sql, "ARRAY[");
+	for (int i = start; i < start + count; i++)
+	{
+		int			binding = nodes ? pattern->nodes[i].binding : pattern->edges[i].binding;
+
+		if (i != start)
+			appendStringInfoString(sql, ", ");
+		emit_packed_program_column(sql, packed, binding, GQL_FIXED_ID, "id");
+	}
+	appendStringInfoChar(sql, ']');
+}
+
+static void
+emit_packed_path_identity(StringInfo sql, GqlQueryPlan *plan, const GqlExpr *expr,
+						  const GqlPackedProgramSource *packed)
+{
+	appendStringInfoChar(sql, '(');
+	emit_packed_path_ids(sql, plan, expr, packed, true);
+	appendStringInfoString(sql, " OPERATOR(pg_catalog.||) ");
+	emit_packed_path_ids(sql, plan, expr, packed, false);
+	appendStringInfoChar(sql, ')');
+}
+
+static bool
+emit_packed_path(StringInfo sql, GqlQueryPlan *plan, const GqlExpr *expr,
+				 const GqlPackedProgramSource *packed)
+{
+	const GqlQuery *owner_query;
+	const GqlMatchClause *clause;
+	bool		nullable;
+	bool		optional_single;
+
+	if (packed == NULL || expr->path == NULL ||
+		!packed_program_binding(packed, expr->path->nodes[0].binding))
+		return false;
+	owner_query = expr->ambient_path_query != NULL ? expr->ambient_path_query :
+		packed->scope != NULL ? packed->scope->query : NULL;
+	clause = owner_query != NULL && owner_query->optional_chain ?
+		&owner_query->match_clauses[match_clause_index(owner_query, expr->path - owner_query->patterns)] : NULL;
+	nullable = clause != NULL && clause->optional;
+	optional_single = owner_query != NULL && owner_query->optional_match && !owner_query->quantified;
+
+	if (nullable && !owner_query->batched_fixed_match)
+		appendStringInfo(sql, "CASE WHEN m%d.matched THEN ", match_clause_alias(owner_query, clause->end));
+	else if (nullable || optional_single)
+	{
+		appendStringInfoString(sql, "CASE WHEN ");
+		emit_packed_program_column(sql, packed, expr->path->nodes[0].binding, GQL_FIXED_ID, "id");
+		appendStringInfoString(sql, " IS NOT NULL THEN ");
+	}
+	if (expr->kind == GQL_EXPR_PATH_LENGTH)
+		emit_path_length(sql, expr, NULL);
+	else if (expr->kind == GQL_EXPR_NODE_IDS || expr->kind == GQL_EXPR_EDGE_IDS || gql_is_path_members(expr))
+		emit_packed_path_ids(sql, plan, expr, packed, expr->kind == GQL_EXPR_NODE_IDS ||
+							 expr->kind == GQL_EXPR_PATH_NODES);
+	else
+		emit_packed_path_identity(sql, plan, expr, packed);
+	if (nullable || optional_single)
+		appendStringInfoString(sql, " END");
+	return true;
+}
+
+static bool
+emit_packed_property(StringInfo sql, GqlQueryPlan *plan, GqlExpr *expr,
+					 const GqlPackedProgramSource *packed, bool raw_property)
+{
+	StringInfoData column;
+
+	if (is_group_list(expr) || expr->horizontal ||
+		expr->witness_arg != 0 || expr->source_column != 0)
+		return false;
+	if (packed != NULL && packed->scope != NULL &&
+		packed->scope->query->select_input != NULL &&
+		expr->kind == GQL_EXPR_COMPOUND)
+	{
+		emit_select_input_scalar(sql, (GqlQuery *) packed->scope->query, plan, expr, packed);
+		return true;
+	}
+	if (gql_is_path_metadata(expr) || gql_is_path_projection(expr) || expr->kind == GQL_EXPR_PATH_IDENTITY)
+		return emit_packed_path(sql, plan, expr, packed);
+	if ((!gql_is_group_member_kind(expr->kind) && expr->kind != GQL_EXPR_ELEMENT &&
+		 expr->kind != GQL_EXPR_ELEMENT_REFERENCE) ||
+		!packed_program_binding(packed, expr->binding))
+		return false;
+	if (expr->kind == GQL_EXPR_ELEMENT)
+	{
+		emit_packed_element(sql, plan, expr, packed);
+		return true;
+	}
+	if (expr->kind == GQL_EXPR_ELEMENT_REFERENCE)
+	{
+		emit_packed_matched_reference(sql, expr, packed);
+		return true;
+	}
+	if (expr->kind == GQL_EXPR_PROPERTY)
+	{
+		/* A wide input sort must not add one PostgreSQL join item per property binding. */
+		initStringInfo(&column);
+		emit_packed_program_input(&column, packed, expr->binding, false);
+		emit_bound_property(sql, plan, expr, column.data, raw_property);
+		pfree(column.data);
+		return true;
+	}
+	if (expr->kind == GQL_EXPR_GRAPH_ID)
+	{
+		emit_packed_program_column(sql, packed, expr->binding, GQL_FIXED_ID, "id");
+		return true;
+	}
+	if (expr->kind == GQL_EXPR_ELEMENT_ID)
+	{
+		initStringInfo(&column);
+		emit_packed_program_column(&column, packed, expr->binding, GQL_FIXED_ID, "id");
+		emit_element_id(sql, column.data);
+		pfree(column.data);
+		return true;
+	}
+	if (expr->kind == GQL_EXPR_LABEL || expr->kind == GQL_EXPR_LABELS)
+	{
+		Assert(packed->bindings[expr->binding].labels);
+		emit_packed_program_column(sql, packed, expr->binding, GQL_FIXED_LABEL,
+								   expr->kind == GQL_EXPR_LABELS ? "labels" : "label");
+		return true;
+	}
+	Assert(expr->kind == GQL_EXPR_LABELED && packed->bindings[expr->binding].labels);
+	{
+		bool		nullable = packed->scope != NULL &&
+			(packed->scope->query->optional_chain || expr->from_ambient ||
+			 (packed->scope->query->optional_match && plan->nested_fixed));
+
+		if (expr->argument == 0)
+			expr->argument = bind_label_filter(plan, expr->label_filter, expr->label_node);
+		initStringInfo(&column);
+		emit_packed_program_column(&column, packed, expr->binding, GQL_FIXED_LABEL,
+								   expr->label_node ? "labels" : "label");
+		if (nullable)
+		{
+			appendStringInfoString(sql, "CASE WHEN ");
+			emit_packed_program_column(sql, packed, expr->binding, GQL_FIXED_ID, "id");
+			appendStringInfoString(sql, " IS NOT NULL THEN ");
+		}
+		appendStringInfoString(sql, expr->label_negated ? "(NOT " : "(");
+		emit_label_filter(sql, expr->label_filter, column.data, expr->argument, expr->label_node,
+						  plan->index_edge_labels && !expr->from_ambient);
+		appendStringInfoChar(sql, ')');
+		if (nullable)
+			appendStringInfoString(sql, " END");
+		pfree(column.data);
+		return true;
+	}
+}
+
+static void
+emit_program_inputs(StringInfo sql, const GqlQuery *query, const List *bindings, const List *captures,
+					const GqlPackedProgramSource *packed)
+{
+	bool		chunked = list_length(bindings) + list_length(captures) > MaxTupleAttributeNumber;
+	ListCell   *cell;
+	int			slot = 0;
+
+	appendStringInfoString(sql, "ROW(");
+	foreach(cell, bindings)
+	{
+		int			input = lfirst_int(cell);
+		bool		identity = input < 0;
+		int			binding = identity ? ~input : input;
+
+		emit_program_input_separator(sql, slot++, chunked);
+		if (query == NULL)
+			appendStringInfoString(sql, identity ? "NULL::gql.graphid" : "NULL::gql.property_map");
+		else if (packed_program_binding(packed, binding))
+			emit_packed_program_input(sql, packed, binding, identity);
+		else
+		{
+			char	   *column = entity_column(query, binding,
+											  identity ? "id" : "properties", false, -1);
+
+			appendStringInfoString(sql, column);
+			pfree(column);
+		}
+	}
+	Assert(query != NULL || captures == NIL);
+	foreach(cell, captures)
+	{
+		const GqlProgramCapture *capture = lfirst(cell);
+
+		emit_program_input_separator(sql, slot++, chunked);
+		if (capture->reference != NULL)
+		{
+			if (packed_program_binding(packed, capture->reference->binding))
+				emit_packed_matched_reference(sql, capture->reference, packed);
+			else
+				emit_matched_reference(sql, query, capture->reference, false, -1);
+		}
+		else
+			appendStringInfo(sql, "ROW(%s)", capture->sql);
+	}
+	appendStringInfoString(sql, chunked ? "))" : ")");
+}
+
+static bool
+program_inputs_fit(int count)
+{
+	return count <= MaxTupleAttributeNumber * MaxTupleAttributeNumber;
+}
+
+static bytea *
+finish_program_code(GqlBooleanProgram *program)
+{
+	StringInfo	code = &program->code;
+	int			count = list_length(program->bindings) + list_length(program->captures);
+	bool		chunked = count > MaxTupleAttributeNumber;
+	int			header = (chunked ? 1 + sizeof(uint32) : 0) +
+		(program->request_dispatch ? 1 + GQL_DISPATCH_TOKEN_SIZE : 0);
+
+	if (header != 0)
+	{
+		char	   *start;
+
+		enlargeStringInfo(code, header);
+		start = code->data + VARHDRSZ;
+		memmove(start + header, start, code->len - VARHDRSZ);
+		if (chunked)
+		{
+			uint32		slots = pg_hton32(count);
+
+			*start++ = GQL_BOOL_PROGRAM_CHUNKS;
+			memcpy(start, &slots, sizeof(slots));
+			start += sizeof(slots);
+		}
+		if (program->request_dispatch)
+		{
+			bytea	   *token = request_dispatch_token(program->dispatch_owner);
+
+			*start++ = GQL_BOOL_PROGRAM_DISPATCH;
+			memcpy(start, VARDATA(token), GQL_DISPATCH_TOKEN_SIZE);
+		}
+		code->len += header;
+		code->data[code->len] = '\0';
+	}
+	return pq_endtypsend(code);
+}
+
+static void
+release_program_constants(GqlBooleanProgram *program)
+{
+	for (int i = 0; i < lengthof(program->constants); i++)
+	{
+		if (program->constant_slots[i] != NULL)
+			hash_destroy(program->constant_slots[i]);
+		list_free(program->constants[i]);
+	}
+}
+
+static GqlScalarProgram *bind_result_program(GqlQueryPlan *plan, GqlBooleanProgram *program);
+static void emit_predicate_program_result(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+										 GqlScalarProgram *program, const GqlPackedProgramSource *packed);
+
+static bool
+emit_boolean_program(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+					 const GqlPredicate *predicate, const GqlPackedProgramSource *packed)
+{
+	const GqlQueryPlan *arguments = plan->argument_plan != NULL ? plan->argument_plan : plan;
+	GqlBooleanProgram program = {.arguments = arguments};
+	GqlQueryPlan literals;
+	bool		fits;
+
+	program.slots = palloc0_array(GqlBooleanBindingSlots, Max(1, predicate->last_boolean_binding + 1));
+	pq_begintypsend(&program.code);
+	if (predicate->request_program)
+	{
+		literals = *arguments;
+		literals.compile_exists_probes = true;
+		literals.compile_matched_values = true;
+		literals.compile_matched_json = true;
+		program.arguments = &literals;
+		program.dispatch_owner = request_dispatch_owner(plan);
+		pq_sendbyte(&program.code, GQL_BOOL_INPUT_PREDICATE);
+	}
+	compile_boolean_program(&program, predicate);
+	if (predicate->request_program)
+	{
+		GqlScalarProgram *compiled = bind_result_program(plan, &program);
+
+		if (compiled == NULL)
+			return false;
+		emit_predicate_program_result(sql, query, plan, compiled, packed);
+		return true;
+	}
+	pfree(program.slots);
+	fits = program_inputs_fit(list_length(program.bindings));
+	if (fits)
+	{
+		int			json;
+		int			framed;
+
+		appendStringInfo(sql, "gql._eval_boolean_properties($%d, ",
+						 bind_value(plan, BYTEAOID, PointerGetDatum(finish_program_code(&program)), false));
+		emit_program_inputs(sql, query, program.bindings, NIL, packed);
+		json = bind_boolean_constants(plan, program.constants[0], true);
+		framed = bind_boolean_constants(plan, program.constants[1], false);
+		appendStringInfo(sql, ", $%d, $%d)", json, framed);
+	}
+	else
+		pfree(program.code.data);
+	list_free(program.bindings);
+	release_program_constants(&program);
+	return fits;
+}
+
+static GqlQueryPlan *
+prepare_program_literals(const GqlQueryPlan *plan, GqlScalarExpr *value)
+{
+	GqlQueryPlan *literals = palloc0(sizeof(GqlQueryPlan));
+
+	Assert(plan->result_args == 0);
+	/* Only the compiled program and its compact constant pools become SPI arguments. */
+	literals->grow_arguments = true;
+	literals->program_literals = true;
+	literals->parameters = plan->parameters;
+	literals->compile_matched_values = plan->request_semantics;
+	bind_compound_args(literals, value, false);
+	return literals;
+}
+
+static void
+release_program_literals(GqlQueryPlan *literals)
+{
+	if (literals->bound_parameter_slots != NULL)
+		hash_destroy(literals->bound_parameter_slots);
+	if (literals->nargs != 0)
+	{
+		pfree(literals->types);
+		pfree(literals->values);
+		pfree(literals->nulls);
+	}
+	pfree(literals);
+}
+
+static GqlScalarProgram *
+bind_result_program(GqlQueryPlan *plan, GqlBooleanProgram *program)
+{
+	GqlScalarProgram *scalar = NULL;
+
+	if (program_inputs_fit(list_length(program->bindings) + list_length(program->captures)))
+	{
+		scalar = palloc0(sizeof(GqlScalarProgram));
+		scalar->bindings = program->bindings;
+		scalar->captures = program->captures;
+		scalar->volatile_eval = program->volatile_eval;
+		scalar->code = bind_value(plan, BYTEAOID, PointerGetDatum(finish_program_code(program)), false);
+		for (int i = 0; i < lengthof(scalar->constants); i++)
+			scalar->constants[i] = bind_boolean_constants(plan, program->constants[i], i == 0);
+	}
+	else
+	{
+		list_free(program->bindings);
+		list_free_deep(program->captures);
+		pfree(program->code.data);
+	}
+	pfree(program->slots);
+	if (program->capture_slots != NULL)
+		hash_destroy(program->capture_slots);
+	release_program_constants(program);
+	return scalar;
+}
+
+static GqlScalarProgram *
+compile_result_program(GqlQueryPlan *plan, const GqlQueryPlan *literals,
+					   const GqlScalarExpr *value, int last_binding, bool prefix,
+					   const GqlScalarExpr *last, const List *indexed)
+{
+	GqlBooleanProgram program = {.arguments = literals,
+		.dispatch_owner = literals->compile_matched_values ? request_dispatch_owner(plan) : NULL};
+
+	program.slots = palloc0_array(GqlBooleanBindingSlots, Max(1, last_binding + 1));
+	pq_begintypsend(&program.code);
+	if (indexed != NIL)
+		compile_indexed_case(&program, indexed);
+	else if (prefix && value->kind == GQL_SCALAR_SIMPLE_CASE)
+		compile_boolean_simple_case(&program, value, true);
+	else if (prefix)
+		compile_boolean_conditional(&program, value, NULL, true, last);
+	else
+		compile_boolean_scalar(&program, value);
+	return bind_result_program(plan, &program);
+}
+
+static bool
+plan_scalar_program(GqlQueryPlan *plan, GqlExpr *expr, const GqlExpr *fallback)
+{
+	GqlScalarExpr *value = expr->compound;
+	GqlQueryPlan *literals = prepare_program_literals(plan, value);
+	int			last_binding = -1;
+	bool		identities = literals->compile_matched_values;
+	bool		eligible;
+
+	if (expr->case_selector != NULL)
+	{
+		const GqlScalarExpr *selector = expr->case_selector;
+		Oid			selector_type = scalar_natural_type(selector);
+
+		eligible = boolean_program_conditional(value, selector, literals, &last_binding, false, identities) &&
+			(scalar_has_string_frame(selector) ||
+			 program_conditional_result_type(selector_type) ||
+			 boolean_program_reference_type(literals, selector_type) ||
+			 selector_type == gql_type_oid("graphid"));
+	}
+	else if (fallback == NULL)
+		eligible = boolean_program_scalar(value, literals, &last_binding);
+	else if (value->kind == GQL_SCALAR_SIMPLE_CASE)
+		eligible = boolean_program_value(value->left, literals, &last_binding, identities) &&
+			boolean_program_conditional(value->right, value->left, literals, &last_binding, true, identities);
+	else
+		eligible = boolean_program_conditional(value, NULL, literals, &last_binding, true, identities);
+	if (eligible && (expr->type == gql_type_oid("property_scalar") ||
+					 program_conditional_result_type(scalar_natural_type(value)) ||
+					 boolean_program_reference_type(literals, expr->type)))
+		expr->scalar_program = compile_result_program(plan, literals, value, last_binding,
+													  fallback != NULL, NULL, NIL);
+	release_program_literals(literals);
+	if (expr->scalar_program == NULL)
+		return false;
+	expr->scalar_program->fallback = fallback;
+	list_free(expr->scalar_inputs);
+	expr->scalar_inputs = NIL;
+	expr->has_framed_inputs = false;
+	return true;
+}
+
+static bool
+scalar_fits_terms(const GqlScalarExpr *expr, int *remaining, bool allow_sets)
+{
+	check_stack_depth();
+	for (; expr != NULL; expr = gql_scalar_tail(expr))
+		if (--*remaining < 0 ||
+			(expr->kind == GQL_SCALAR_REFERENCE &&
+			 ((!allow_sets && expr->reference->kind == GQL_EXPR_AGGREGATE) ||
+			  (allow_sets && expr->reference->kind == GQL_EXPR_AGGREGATE &&
+			   expr->reference->operand != NULL &&
+			   expr->reference->operand->kind == GQL_EXPR_COMPOUND &&
+			   expr->reference->operand->scalar_program == NULL &&
+			   expr->reference->operand->wide_result_sql == NULL &&
+			   !scalar_fits_terms(expr->reference->operand->compound, remaining, false)) ||
+			  (expr->reference->exists_run != NULL && expr->reference->exists_run->selects_arm))) ||
+			!scalar_fits_terms(expr->left, remaining, allow_sets) ||
+			(expr->otherwise != NULL && !scalar_fits_terms(expr->right, remaining, allow_sets)))
+			return false;
+	return true;
+}
+
+static GqlScalarExpr *
+element_arm_number(int ordinal)
+{
+	GqlScalarExpr *number = palloc0(sizeof(GqlScalarExpr));
+
+	number->kind = GQL_SCALAR_LITERAL;
+	number->value.bound_type = INT4OID;
+	number->value.bound_value = Int32GetDatum(ordinal);
+	return number;
+}
+
+static bool
+copy_element_choice_ids(const GqlBindings *bindings, GqlScalarExpr *value, bool unit,
+						GqlScalarExpr **output, GqlScalarExpr **images, GqlScalarExpr **ids)
+{
+	check_stack_depth();
+	for (; value != NULL;)
+	{
+		GqlScalarExpr *copy = palloc_object(GqlScalarExpr);
+		GqlScalarExpr **tail;
+
+		*copy = *value;
+		*output = copy;
+		switch (value->kind)
+		{
+			case GQL_SCALAR_REFERENCE:
+			{
+				GqlExpr    *operand = unit_extremum_operand(value->reference, unit);
+				GqlExpr    *ref = scalar_element_reference(bindings, value, unit);
+				const GqlBinding *binding = fixed_element_binding(bindings, ref);
+				int			slot;
+
+				if (value->reference->kind == GQL_EXPR_COMPOUND)
+					return copy_element_choice_ids(bindings, value->reference->compound, unit,
+												   output, images, ids);
+				if (operand != NULL && operand->kind == GQL_EXPR_COMPOUND)
+				{
+					copy->reference = palloc_object(GqlExpr);
+					*copy->reference = *value->reference;
+					copy->reference->element_id_result = true;
+					copy->reference->operand = palloc_object(GqlExpr);
+					*copy->reference->operand = *operand;
+					copy->reference->operand->type = gql_type_oid("graphid");
+					return copy_element_choice_ids(bindings, operand->compound, false,
+												   &copy->reference->operand->compound, images, ids);
+				}
+				if (binding == NULL)
+					return !OidIsValid(scalar_natural_type(value));
+				slot = binding - bindings->entities;
+				if (ids[slot] == NULL)
+				{
+					GqlScalarExpr *id = copy;
+
+					if (value->reference != ref)
+					{
+						id = palloc_object(GqlScalarExpr);
+						*id = *value;
+					}
+					id->reference = palloc_object(GqlExpr);
+					*id->reference = *ref;
+					id->reference->kind = GQL_EXPR_GRAPH_ID;
+					ids[slot] = id;
+				}
+				if (value->reference != ref)
+				{
+					copy->reference = palloc_object(GqlExpr);
+					*copy->reference = *value->reference;
+					copy->reference->element_id_result = true;
+					copy->reference->operand = ids[slot]->reference;
+				}
+				else
+					copy->reference = ids[slot]->reference;
+				if (images != NULL && images[slot] == NULL)
+				{
+					if (value->reference != ref)
+					{
+						GqlScalarExpr *image = palloc_object(GqlScalarExpr);
+
+						*image = *value;
+						image->reference = ref;
+						images[slot] = image;
+					}
+					else
+						images[slot] = value;
+				}
+				return true;
+			}
+			case GQL_SCALAR_LITERAL:
+				return untyped_null_literal(value);
+			case GQL_SCALAR_SIMPLE_CASE:
+				tail = &copy->right;
+				break;
+			case GQL_SCALAR_CASE:
+				if (!copy_element_choice_ids(bindings, value->right, unit, &copy->right, images, ids))
+					return false;
+				tail = &copy->otherwise;
+				break;
+			case GQL_SCALAR_COALESCE:
+				if (!copy_element_choice_ids(bindings, value->left, unit, &copy->left, images, ids))
+					return false;
+				tail = &copy->right;
+				break;
+			case GQL_SCALAR_NULLIF:
+				return copy_element_choice_ids(bindings, value->left, unit, &copy->left, images, ids) &&
+					(scalar_nullif_is_null_typed(value) ||
+					 copy_element_choice_ids(bindings, value->right, unit, &copy->right, NULL, ids));
+			default:
+				return false;
+		}
+		value = *tail;
+		output = tail;
+	}
+	*output = NULL;
+	return true;
+}
+
+static bool
+plan_element_identity_selector(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+							   GqlExpr *expr, Oid graphid)
+{
+	GqlScalarExpr selector = {.kind = GQL_SCALAR_SIMPLE_CASE, .request_semantics = true};
+	GqlScalarExpr *operand;
+	GqlScalarExpr **tail = &selector.right;
+	GqlScalarExpr *last = NULL;
+	GqlScalarExpr **images;
+	GqlScalarExpr **ids;
+	GqlExpr		index = {.kind = GQL_EXPR_COMPOUND, .compound = &selector, .position = expr->position,
+		.scalar_terms = expr->scalar_terms, .unit_scalar = expr->unit_scalar,
+		.deferred_sort_key = expr->deferred_sort_key};
+	List	   *results = NIL;
+	char	   *frame;
+
+	if (!can_outline_exists(query, plan))
+		return false;
+	images = palloc0_array(GqlScalarExpr *, bindings->count);
+	ids = palloc0_array(GqlScalarExpr *, bindings->count);
+	if (!copy_element_choice_ids(bindings, expr->compound,
+								 plan->unit_return_aggregates || expr->deferred_sort_key,
+								 &selector.left, images, ids))
+		return false;
+	operand = palloc0(sizeof(GqlScalarExpr));
+	operand->kind = GQL_SCALAR_CASE_OPERAND;
+	/* Evaluate the choice on identities once; materialize only the selected binding. */
+	for (int i = 0; i < bindings->count; i++)
+	{
+		GqlScalarExpr *test;
+		GqlScalarExpr *arm;
+
+		if (images[i] == NULL)
+			continue;
+		results = lappend(results, images[i]);
+		test = palloc0(sizeof(GqlScalarExpr));
+		test->kind = GQL_SCALAR_COMPARE;
+		test->comparison = GQL_COMPARE_EQ;
+		test->left = operand;
+		test->right = ids[i];
+		test->request_semantics = true;
+		arm = palloc0(sizeof(GqlScalarExpr));
+		arm->kind = GQL_SCALAR_CASE;
+		arm->left = test;
+		arm->right = element_arm_number(list_length(results));
+		arm->request_semantics = true;
+		if (last != NULL)
+			last->continues_conditional = true;
+		*tail = last = arm;
+		tail = &arm->otherwise;
+	}
+	pfree(ids);
+	pfree(images);
+	if (results == NIL)
+		return false;
+	{
+		GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+			.row = query->batched_fixed_match ? "i" : NULL,
+			.first = bindings->first_local, .end = bindings->count};
+		const GqlPackedProgramSource *packed_source =
+			packed.row != NULL || bindings->packed_ambient ? &packed : NULL;
+		int			remaining = GQL_QUERY_MAX_RESULT_TERMS;
+
+		compact_exists_runs(index.compound, GQL_EXISTS_GUARD_RESULTS, query, bindings);
+		if (!scalar_procedures_fit(index.compound, &remaining))
+			outline_scalar_procedures(index.compound);
+		resolve_row_scalar_internal(query, bindings, &index, graphid, plan, GQL_USE_OPEN_SCALAR, true);
+		frame = plan_compiled_matched_scalar(query, plan, &index, false,
+											 "(i.* IS DISTINCT FROM NULL) IS NOT NULL",
+											 packed_source);
+	}
+	if (frame == NULL)
+		return false;
+	expr->scalar_program = palloc0(sizeof(GqlScalarProgram));
+	expr->scalar_program->element_selector_sql = frame;
+	expr->scalar_program->element_results = results;
+	query->has_result_exists = true;
+	return true;
+}
+
+static bool
+direct_element_selector_arm(const GqlBindings *bindings, const GqlScalarExpr *arm)
+{
+	if (arm == NULL)
+		return true;
+	if (arm->kind == GQL_SCALAR_LITERAL)
+		return untyped_null_literal(arm);
+	return arm->kind == GQL_SCALAR_REFERENCE &&
+		fixed_element_binding(bindings, arm->reference) != NULL;
+}
+
+static bool
+plan_element_selector(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+					  GqlExpr *expr, Oid graphid)
+{
+	GqlScalarExpr simple = *expr->compound;
+	GqlScalarExpr *tests = NULL;
+	GqlScalarExpr **tail = &tests;
+	const GqlScalarExpr *arm = expr->compound;
+	int			remaining = GQL_QUERY_MAX_RESULT_TERMS;
+	List	   *results = NIL;
+	GqlExpr		index = {.kind = GQL_EXPR_COMPOUND, .position = expr->position,
+		.scalar_terms = expr->scalar_terms, .unit_scalar = expr->unit_scalar,
+		.deferred_sort_key = expr->deferred_sort_key};
+	bool		procedures;
+
+	if (simple.kind == GQL_SCALAR_SIMPLE_CASE)
+		arm = simple.right;
+	else if (simple.kind != GQL_SCALAR_CASE)
+		return plan_element_identity_selector(query, bindings, plan, expr, graphid);
+	/* Compile the selector and tests to an arm number. Only result arms go to SQL. */
+	for (;; arm = arm->otherwise)
+	{
+		GqlScalarExpr *when;
+		ListCell   *cell;
+		int			ordinal = 0;
+
+		foreach(cell, results)
+			if (same_stable_scalar(lfirst(cell), arm->right))
+			{
+				ordinal = foreach_current_index(cell) + 1;
+				break;
+			}
+		if (ordinal == 0)
+		{
+			if (--remaining < 0 || !direct_element_selector_arm(bindings, arm->right))
+				return plan_element_identity_selector(query, bindings, plan, expr, graphid);
+			results = lappend(results, arm->right);
+			ordinal = list_length(results);
+		}
+		when = palloc(sizeof(GqlScalarExpr));
+		*when = *arm;
+		when->right = element_arm_number(ordinal);
+		when->otherwise = NULL;
+		*tail = when;
+		tail = &when->otherwise;
+		if (!arm->continues_conditional)
+			break;
+	}
+	if (--remaining < 0 || !direct_element_selector_arm(bindings, arm->otherwise))
+		return plan_element_identity_selector(query, bindings, plan, expr, graphid);
+	simple.right = tests;
+	index.compound = simple.kind == GQL_SCALAR_SIMPLE_CASE ? &simple : tests;
+	compact_exists_runs(index.compound,
+						can_outline_exists(query, plan) ? GQL_EXISTS_GUARD_RESULTS : GQL_EXISTS_SCALAR_RESULTS,
+						query, bindings);
+	remaining = GQL_QUERY_MAX_RESULT_TERMS;
+	if (!scalar_procedures_fit(index.compound, &remaining))
+	{
+		if (!can_outline_exists(query, plan))
+			return false;
+		outline_scalar_procedures(index.compound);
+	}
+	procedures = remaining < GQL_QUERY_MAX_RESULT_TERMS;
+	resolve_row_scalar_internal(query, bindings, &index, graphid,
+								procedures || index.unit_scalar || index.deferred_sort_key ? plan : NULL,
+								GQL_USE_OPEN_SCALAR,
+								(procedures || index.unit_scalar || index.deferred_sort_key) &&
+								can_outline_exists(query, plan));
+	if (procedures || !plan_scalar_program(plan, &index, NULL))
+	{
+		GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+			.row = query->batched_fixed_match ? "i" : NULL,
+			.first = bindings->first_local, .end = bindings->count};
+
+		if (!can_outline_exists(query, plan))
+			return false;
+		index.scalar_program = palloc0(sizeof(GqlScalarProgram));
+		index.scalar_program->element_selector_sql =
+			plan_hybrid_frame(query, plan, &index, GQL_QUERY_MAX_RESULT_TERMS, false,
+							  "(i.* IS DISTINCT FROM NULL) IS NOT NULL",
+							  packed.row != NULL || bindings->packed_ambient ? &packed : NULL);
+		query->has_result_exists = true;
+	}
+	index.scalar_program->element_results = results;
+	index.scalar_program->element_else = arm->otherwise;
+	expr->scalar_program = index.scalar_program;
+	return true;
+}
+
 static void
 emit_predicate_rows(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 					GqlPredicate *predicate, Oid graphid, bool path, int row_binding, bool term_scope,
-					int fixed_candidate, const GqlIteration *iteration)
+					int fixed_candidate, const GqlIteration *iteration, const GqlPackedProgramSource *packed)
 {
+	check_stack_depth();
+	if (predicate->boolean_properties > GQL_BOOLEAN_SQL_MAX_TERMS)
+	{
+		Assert(!path && row_binding < 0 && !term_scope);
+		if (emit_boolean_program(sql, query, plan, predicate, packed))
+			return;
+	}
 	if (predicate->kind == GQL_PREDICATE_TEST)
 	{
 		emit_test(sql, query, plan, &predicate->data.test, graphid, path, row_binding, term_scope,
-				  fixed_candidate, iteration);
+				  fixed_candidate, iteration, packed);
 		return;
 	}
 	appendStringInfoChar(sql, '(');
 	if (predicate->kind == GQL_PREDICATE_NOT)
 		appendStringInfoString(sql, "NOT ");
+	else if (predicate->kind == GQL_PREDICATE_TRUTH_TEST)
+		appendStringInfoChar(sql, '(');
 	emit_predicate_rows(sql, query, plan, predicate->data.operands.left, graphid, path, row_binding, term_scope,
-						fixed_candidate, iteration);
-	if (predicate->kind != GQL_PREDICATE_NOT)
+						fixed_candidate, iteration, packed);
+	if (predicate->kind == GQL_PREDICATE_TRUTH_TEST)
+		appendStringInfo(sql, ")%s", is_test_sql(predicate->data.operands.truth_test));
+	else if (predicate->kind != GQL_PREDICATE_NOT)
 	{
 		appendStringInfoString(sql, predicate->kind == GQL_PREDICATE_AND ? " AND " : " OR ");
 		emit_predicate_rows(sql, query, plan, predicate->data.operands.right, graphid, path, row_binding, term_scope,
-							fixed_candidate, iteration);
+							fixed_candidate, iteration, packed);
 	}
 	appendStringInfoChar(sql, ')');
 }
@@ -2854,7 +13764,7 @@ static void
 emit_predicate(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 			   GqlPredicate *predicate, Oid graphid, bool path, int row_binding)
 {
-	emit_predicate_rows(sql, query, plan, predicate, graphid, path, row_binding, false, -1, NULL);
+	emit_predicate_rows(sql, query, plan, predicate, graphid, path, row_binding, false, -1, NULL, NULL);
 }
 
 static void
@@ -2904,6 +13814,7 @@ static void
 emit_predicate_conjuncts(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 						GqlPredicate *predicate, Oid graphid, GqlPredicateScope scope, bool path)
 {
+	check_stack_depth();
 	if (predicate->kind == GQL_PREDICATE_AND)
 	{
 		emit_predicate_conjuncts(sql, query, plan, predicate->data.operands.left, graphid, scope, path);
@@ -2929,8 +13840,9 @@ has_edge_filter(const GqlEdgePattern *edge)
 }
 
 static void
-emit_node_filter(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphid,
-				 const GqlNodePattern *node, int row_binding, int labels, int fixed_candidate)
+emit_node_filter_rows(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphid,
+					  const GqlNodePattern *node, int row_binding, int labels, int fixed_candidate,
+					  const GqlPackedProgramSource *packed)
 {
 	bool		has_labels = has_label_filter(&node->labels);
 
@@ -2940,7 +13852,8 @@ emit_node_filter(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphi
 	{
 		char	   *column = psprintf("g%d.labels", row_binding);
 
-		emit_label_filter(sql, &node->labels, column, labels, true);
+		if (!emit_exists_label_filter(sql, plan, &node->labels, column, true))
+			emit_label_filter(sql, &node->labels, column, labels, true, false);
 		pfree(column);
 	}
 	if (node->predicate != NULL)
@@ -2949,22 +13862,31 @@ emit_node_filter(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphi
 			appendStringInfoString(sql, " AND ");
 		emit_predicate_rows(sql, query, plan, node->predicate, graphid, false,
 							query->quantified && !query->requires_shortest_bfs ? row_binding : -1,
-							false, fixed_candidate, NULL);
+							false, fixed_candidate, NULL, packed);
 	}
 	appendStringInfoChar(sql, ')');
 }
 
 static void
-emit_edge_filter(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphid,
-				 const GqlEdgePattern *edge, const char *conjunction, int fixed_candidate)
+emit_node_filter(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphid,
+				 const GqlNodePattern *node, int row_binding, int labels, int fixed_candidate)
+{
+	emit_node_filter_rows(sql, query, plan, graphid, node, row_binding, labels, fixed_candidate, NULL);
+}
+
+static void
+emit_edge_filter_rows(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphid,
+					  const GqlEdgePattern *edge, const char *conjunction, int fixed_candidate,
+					  const GqlPackedProgramSource *packed)
 {
 	if (has_label_filter(&edge->labels))
 	{
 		char	   *column = psprintf("g%d.label", edge->binding);
 
 		appendStringInfoString(sql, conjunction);
-		emit_label_filter(sql, &edge->labels, column,
-						  bind_label_filter(plan, &edge->labels, false), false);
+		if (!emit_exists_label_filter(sql, plan, &edge->labels, column, false))
+			emit_label_filter(sql, &edge->labels, column,
+							  bind_label_filter(plan, &edge->labels, false), false, plan->index_edge_labels);
 		pfree(column);
 		conjunction = " AND ";
 	}
@@ -2972,8 +13894,15 @@ emit_edge_filter(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphi
 	{
 		appendStringInfoString(sql, conjunction);
 		emit_predicate_rows(sql, query, plan, edge->predicate, graphid, false, -1, edge->quantified,
-							fixed_candidate, NULL);
+							fixed_candidate, NULL, packed);
 	}
+}
+
+static void
+emit_edge_filter(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphid,
+				 const GqlEdgePattern *edge, const char *conjunction, int fixed_candidate)
+{
+	emit_edge_filter_rows(sql, query, plan, graphid, edge, conjunction, fixed_candidate, NULL);
 }
 
 static void
@@ -3052,6 +13981,7 @@ find_shortest_endpoints(const GqlPredicate *predicate, int *start, int *end)
 {
 	if (predicate == NULL)
 		return;
+	check_stack_depth();
 	if (predicate->kind == GQL_PREDICATE_AND)
 	{
 		find_shortest_endpoints(predicate->data.operands.left, start, end);
@@ -3104,6 +14034,43 @@ graph_has_active_rls(const char *graph)
 
 	return check_enable_rls(get_relname_relid("nodes", namespace_oid), InvalidOid, true) == RLS_ENABLED ||
 		check_enable_rls(get_relname_relid("edges", namespace_oid), InvalidOid, true) == RLS_ENABLED;
+}
+
+static void
+compact_redundant_node_matches(GqlQuery *query)
+{
+	const GqlPattern *previous = NULL;
+	int			first = 0;
+	int			patterns = 0;
+	int			clauses = 0;
+
+	if (!wide_fixed_chain(query) || graph_has_active_rls(query->working_graph.schema))
+		return;
+	for (int c = 0; c < query->nmatch_clauses; c++)
+	{
+		GqlMatchClause clause = query->match_clauses[c];
+		GqlPattern *pattern = &query->patterns[first];
+		int			width = clause.end - first;
+		bool		single_node = width == 1 && !clause.optional && pattern->nedges == 0 &&
+			pattern->name == NULL && pattern->subpaths == NIL && pattern->nodes[0].name != NULL;
+
+		first = clause.end;
+		/* Keep the terminal MATCH: only preceding clauses run their page_after. */
+		if (c + 1 < query->nmatch_clauses &&
+			single_node && previous != NULL && same_graph(previous->graph, pattern->graph) &&
+			same_name(previous->nodes[0].name, pattern->nodes[0].name) &&
+			clause.where == NULL && !gql_has_page(&clause.page_after) &&
+			!has_label_filter(&pattern->nodes[0].labels) && pattern->nodes[0].predicate == NULL)
+			continue;
+		if (pattern != &query->patterns[patterns])
+			memmove(&query->patterns[patterns], pattern, width * sizeof(GqlPattern));
+		previous = single_node ? &query->patterns[patterns] : NULL;
+		patterns += width;
+		clause.end = patterns;
+		query->match_clauses[clauses++] = clause;
+	}
+	query->npatterns = patterns;
+	query->nmatch_clauses = clauses;
 }
 
 static Oid
@@ -3263,8 +14230,9 @@ autoplan_share_layer(const GqlQuery *query, const GqlQueryPlan *plan, const char
 				   " WHERE e.%s OPERATOR(gql.=) $1 LIMIT 8) AS f"
 				   " CROSS JOIN LATERAL (SELECT e.%s AS next_id, e.label FROM %s AS e"
 				   " WHERE e.%s OPERATOR(gql.=) f.next_id LIMIT 8) AS h"
-				   " WHERE $2 IS NULL OR (f.label OPERATOR(pg_catalog.=) $2"
-				   " AND h.label OPERATOR(pg_catalog.=) $2)", to, relation, from, to, relation, from);
+				   " WHERE $2 IS NULL OR (f.label COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $2"
+				   " AND h.label COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) $2)",
+				   to, relation, from, to, relation, from);
 	if (edge->labels.names != NIL)
 	{
 		values[1] = CStringGetTextDatum(linitial(edge->labels.names));
@@ -3358,6 +14326,7 @@ collect_bfs_length_cuts(const GqlPredicate *predicate, const GqlQueryPlan *plan,
 
 	if (predicate == NULL)
 		return true;
+	check_stack_depth();
 	if (predicate->kind != GQL_PREDICATE_TEST)
 		return collect_bfs_length_cuts(predicate->data.operands.left, plan, cuts, history_depths, history_columns) &&
 			collect_bfs_length_cuts(predicate->data.operands.right, plan, cuts, history_depths, history_columns);
@@ -3877,8 +14846,9 @@ static bool
 resolve_write_expr(GqlScalarExpr *expr, GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 				   Jsonb *parameters, Oid graphid, int nmatched)
 {
+	check_stack_depth();
 	if (expr->kind == GQL_SCALAR_LITERAL)
-		expr->argument = bind_comparison_value(plan, JSONBOID, graphid, resolve_value(&expr->value, parameters));
+		expr->argument = bind_scalar_literal(plan, &expr->value, parameters);
 	else if (expr->kind == GQL_SCALAR_REFERENCE)
 	{
 		GqlExpr    *source = expr->reference;
@@ -3897,7 +14867,7 @@ resolve_write_expr(GqlScalarExpr *expr, GqlQuery *query, GqlBindings *bindings, 
 						 errmsg("GQL write aggregates require a MATCH group variable"),
 						 internalerrquery(query->source),
 						 internalerrposition(source->position)));
-			resolve_result_expr(query, bindings, source, graphid, false);
+			resolve_result_expr(query, bindings, plan, source, graphid, GQL_USE_OPERAND);
 			bind_group_mapping(plan, source->operand);
 			query->need_edge_ids |= !gql_segmented_path(query);
 			record_write_witness(query, plan, source);
@@ -3914,7 +14884,7 @@ resolve_write_expr(GqlScalarExpr *expr, GqlQuery *query, GqlBindings *bindings, 
 						 errmsg("GQL write path metadata requires a named MATCH path: \"%s\"", source->variable),
 						 internalerrquery(query->source),
 						 internalerrposition(source->position)));
-			resolve_expression(query, bindings, source, graphid, -1, false);
+			resolve_expression(query, bindings, source, graphid, -1, GQL_USE_OPERAND);
 			if (query->insert != NULL || query->quantified)
 				record_write_witness(query, plan, source);
 			return false;
@@ -3931,7 +14901,7 @@ resolve_write_expr(GqlScalarExpr *expr, GqlQuery *query, GqlBindings *bindings, 
 					 internalerrposition(source->position)));
 		resolve_expression(query, bindings, source, graphid,
 						   match >= 0 && bindings->entities[match].scope == GQL_BIND_SINGLETON ? match : -1,
-						   false);
+						   GQL_USE_OPERAND);
 		Assert(match >= 0 && match < nmatched);
 		if (property)
 			source->argument = bind_value(plan, TEXTOID, CStringGetTextDatum(source->property), false);
@@ -3943,7 +14913,7 @@ resolve_write_expr(GqlScalarExpr *expr, GqlQuery *query, GqlBindings *bindings, 
 			bindings->entities[match].labels |= labels;
 		}
 	}
-	else
+	else if (expr->kind != GQL_SCALAR_CASE_OPERAND)
 	{
 		bool		group = resolve_write_expr(expr->left, query, bindings, plan, parameters, graphid, nmatched);
 
@@ -3961,12 +14931,13 @@ write_group_position(const GqlScalarExpr *expr, const GqlBindings *bindings, int
 {
 	int			position;
 
+	check_stack_depth();
 	if (expr->kind == GQL_SCALAR_REFERENCE)
 	{
 		const GqlExpr *ref = expr->reference;
 		int			index = find_entity(bindings, ref->variable);
 
-		return group_member_kind(ref->kind) && index >= 0 && index < nmatched &&
+		return gql_is_group_member_kind(ref->kind) && index >= 0 && index < nmatched &&
 			bindings->entities[index].scope != GQL_BIND_SINGLETON ? ref->position : 0;
 	}
 	if (expr->left != NULL && (position = write_group_position(expr->left, bindings, nmatched)) != 0)
@@ -4018,7 +14989,7 @@ resolve_properties(List *updates, GqlQuery *query, GqlBindings *bindings, GqlQue
 			mapping->position = position;
 			binding = require_compound_group(query, bindings, mapping);
 			resolve_compound_members(query, bindings, mapping->compound, graphid);
-			bind_compound_mapping(plan, mapping->compound);
+			bind_group_mapping(plan, mapping);
 			set_group_source(mapping, bindings, binding);
 			mapping->elementwise = true;
 			query->need_edge_ids |= !gql_segmented_path(query);
@@ -4034,6 +15005,7 @@ write_expr_has_other_binding(const GqlScalarExpr *expr, const GqlBindings *bindi
 {
 	if (expr == NULL)
 		return false;
+	check_stack_depth();
 	if (expr->kind == GQL_SCALAR_REFERENCE)
 		return find_entity(bindings, expr->reference->variable) != target;
 	return write_expr_has_other_binding(expr->left, bindings, target) ||
@@ -4125,7 +15097,7 @@ resolve_mutation(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 		{
 			GqlExpr    *expr = lfirst(cell);
 
-			resolve_expression(query, bindings, expr, graphid, -1, false);
+			resolve_expression(query, bindings, expr, graphid, -1, GQL_USE_OPERAND);
 			multiple |= target >= 0 && target != expr->binding;
 			target = expr->binding;
 		}
@@ -4141,7 +15113,7 @@ resolve_mutation(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 		GqlUpdate  *update = lfirst(cell);
 		GqlMutationEdit *edit;
 
-		resolve_expression(query, bindings, update->target, graphid, -1, false);
+		resolve_expression(query, bindings, update->target, graphid, -1, GQL_USE_OPERAND);
 		multiple |= target >= 0 && update->target->binding != target;
 		target = update->target->binding;
 		rhs_witness |= update_needs_rhs_witness(update, bindings, target);
@@ -4223,6 +15195,105 @@ emit_group_member_rows(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *
 	}
 }
 
+static bool
+request_exact_avg(const GqlExpr *expr, bool request)
+{
+	return request && expr->aggregate == GQL_AGG_AVG && expr->operand->type != FLOAT8OID;
+}
+
+static GqlExactScale
+exact_avg_scale(const GqlExpr *operand)
+{
+	GqlExactScale scale = {.value = GQL_UNKNOWN_EXACT_SCALE};
+
+	check_stack_depth();
+	if (operand->type == INT4OID || operand->type == INT8OID)
+		scale.value = 0;
+	else if (operand->kind == GQL_EXPR_COMPOUND)
+		scale = scalar_declared_scale(operand->compound);
+	else if (operand->kind == GQL_EXPR_AGGREGATE && operand->aggregate == GQL_AGG_AVG)
+		scale = exact_avg_scale(operand->operand);
+
+	/* Allow up to 19 extra places for division by a positive int64 count. */
+	if (scale.sql != NULL)
+	{
+		char	   *sql = psprintf("LEAST(%d, %s + 19)", GQL_MAX_EXACT_SCALE, scale.sql);
+
+		pfree(scale.sql);
+		scale.sql = sql;
+	}
+	else
+		scale.value = Min(scale.value + 19, GQL_MAX_EXACT_SCALE);
+	return scale;
+}
+
+static void
+emit_aggregate_open(StringInfo sql, const GqlExpr *expr, bool request)
+{
+	const char *name = gql_aggregate_name(expr->aggregate);
+
+	if (expr->aggregate == GQL_AGG_SUM && expr->operand->type == FLOAT8OID)
+	{
+		appendStringInfo(sql, "gql._float_sum_result(pg_catalog.sum(%sgql._float_to_exact_numeric(",
+						 expr->distinct ? "DISTINCT " : "");
+		return;
+	}
+	if (expr->aggregate == GQL_AGG_SUM && request)
+	{
+		appendStringInfo(sql, "gql._request_sum_%s(%s",
+						 expr->operand->type == INT4OID ? "int4" : "numeric",
+						 expr->distinct ? "DISTINCT " : "");
+		return;
+	}
+	if (expr->aggregate == GQL_AGG_AVG && expr->operand->type == FLOAT8OID)
+	{
+		appendStringInfo(sql, "gql._%sfloat_avg(%s",
+						 request ? "request_" : "", expr->distinct ? "DISTINCT " : "");
+		return;
+	}
+	if (expr->aggregate == GQL_AGG_AVG &&
+		(expr->operand->type == NUMERICOID || request_exact_avg(expr, request)))
+	{
+		appendStringInfo(sql, "gql._avg_exact(%s", expr->distinct ? "DISTINCT " : "");
+		return;
+	}
+	if ((expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX) &&
+		(expr->operand->type == JSONBOID || expr->operand->type == gql_type_oid("property_scalar")))
+	{
+		/* Removing equal operands cannot change the extremum. Do not use the
+		 * carrier's SQL ordering, which separates the two numeric kinds. */
+		appendStringInfo(sql, "gql._%s%s_scalar(%s", request ? "request_" : "", name,
+						 expr->distinct && !expr->operand->map_property ? "DISTINCT " : "");
+		return;
+	}
+	if (expr->operand->type == BOOLOID)
+	{
+		if (expr->aggregate == GQL_AGG_MIN)
+			name = "bool_and";
+		else if (expr->aggregate == GQL_AGG_MAX)
+			name = "bool_or";
+	}
+	appendStringInfo(sql, "pg_catalog.%s(%s", name, expr->distinct ? "DISTINCT " : "");
+}
+
+static void
+emit_aggregate_close(StringInfo sql, const GqlExpr *expr, bool request)
+{
+	emit_text_collation(sql, expr->operand->type);
+	if (request_exact_avg(expr, request))
+	{
+		appendStringInfoString(sql, ", ");
+		append_exact_scale_sql(sql, exact_avg_scale(expr->operand));
+	}
+	if (expr->aggregate == GQL_AGG_SUM && expr->operand->type == FLOAT8OID)
+	{
+		appendStringInfoString(sql, "))");
+		emit_request_diagnostics_end(sql, request);
+	}
+	else
+		appendStringInfoChar(sql, ')');
+}
+
 static void
 emit_group_aggregate(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr, const char *ids)
 {
@@ -4234,15 +15305,16 @@ emit_group_aggregate(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *ex
 		appendStringInfo(sql, "pg_catalog.cardinality(%s)::pg_catalog.int8", ids);
 		return;
 	}
-	appendStringInfo(sql, "(SELECT pg_catalog.%s(%s", gql_aggregate_name(expr->aggregate),
-					 expr->distinct ? "DISTINCT " : "");
+	appendStringInfoString(sql, "(SELECT ");
+	emit_aggregate_open(sql, expr, plan->request_semantics);
 	if (operand->kind == GQL_EXPR_COMPOUND)
-		emit_scalar_member(sql, operand->compound, false);
+		emit_scalar_member(sql, operand->compound, operand->type);
 	else if (identity)
 		appendStringInfoString(sql, "u.id");
 	else
-		emit_member_reference(sql, operand, OidIsValid(operand->type) ? operand->type : JSONBOID);
-	appendStringInfoChar(sql, ')');
+		emit_member_reference(sql, operand, OidIsValid(operand->type) ? operand->type : JSONBOID,
+							  plan->request_semantics);
+	emit_aggregate_close(sql, expr, plan->request_semantics);
 	emit_group_member_rows(sql, plan, expr, ids, identity);
 	appendStringInfoChar(sql, ')');
 }
@@ -4273,12 +15345,30 @@ emit_horizontal_input(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlEx
 }
 
 static bool
+complete_fixed_match_stages(const GqlQuery *query)
+{
+	return query->nmatch_clauses > 1 && (query->has_match_pages || query->has_scalar_where) &&
+		use_unit_return_aggregates(query);
+}
+
+static bool
 read_has_result_stage(const GqlQuery *query, const GqlQueryPlan *plan)
 {
-	return gql_has_page(&query->input_page) || query->grouping != GQL_GROUP_NONE ||
-		query->has_strict_group_result || query->has_hydrated_projection ||
+	return plan->nullable_match || gql_has_page(&query->input_page) ||
+		complete_fixed_match_stages(query) ||
+		query->grouping != GQL_GROUP_NONE || plan->unit_return_aggregates || plan->has_staged_scalar ||
+		query->has_strict_group_result ||
+		query->has_hydrated_projection || query->has_row_scalar ||
+		has_image_distinct(query) || checked_distinct_record(query) || has_typed_element_order(query) ||
+		(!query->distinct && check_order_domains(query, query->result_page.order_by, plan)) ||
 		fixed_has_path_ranking(query) ||
 		list_length(plan->result_inputs) > list_length(query->projections);
+}
+
+static bool
+empty_distinct_select(const GqlQuery *query)
+{
+	return query->is_select && query->distinct && query->projections == NIL;
 }
 
 static void emit_hydrated_value(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr,
@@ -4287,23 +15377,130 @@ static void emit_bound_path_value(StringInfo sql, const GqlQuery *query, const G
 								  const GqlExpr *expr, bool fast_edge, int old_binding);
 
 static void
-bind_compound_mapping(GqlQueryPlan *plan, GqlScalarExpr *expr)
+bind_compound_args(GqlQueryPlan *plan, GqlScalarExpr *expr, bool mapped)
 {
-	if (expr->kind == GQL_SCALAR_LITERAL)
+	check_stack_depth();
+	for (; expr != NULL; expr = gql_scalar_tail(expr))
 	{
-		Jsonb	   *value = resolve_value(&expr->value, plan->parameters);
+		const GqlExistsRun *run = !plan->grow_arguments && expr->kind == GQL_SCALAR_CASE ?
+			sql_case_run(expr) : NULL;
 
-		expr->argument = bind_comparison_value(plan, JSONBOID, InvalidOid, value) - plan->result_args;
-	}
-	else if (expr->kind == GQL_SCALAR_REFERENCE)
-		bind_group_mapping(plan, expr->reference);
-	else
-	{
-		bind_compound_mapping(plan, expr->left);
-		if (expr->right != NULL)
-			bind_compound_mapping(plan, expr->right);
-		if (expr->otherwise != NULL)
-			bind_compound_mapping(plan, expr->otherwise);
+		if (run != NULL)
+		{
+			ListCell   *cell;
+
+			/* Only the result representatives are emitted into SQL. */
+			foreach(cell, run->sql_results)
+				bind_compound_args(plan, lfirst(cell), mapped);
+			for (int i = 1; i < run->count; i++)
+				expr = expr->otherwise;
+		}
+		else if (expr->kind == GQL_SCALAR_LITERAL)
+			expr->argument = expr->value.occurrence_sql == NULL ?
+				bind_scalar_literal(plan, &expr->value, plan->parameters) - plan->result_args : 0;
+		else if (expr->kind == GQL_SCALAR_REFERENCE)
+		{
+			GqlExpr    *ref = expr->reference;
+
+			if (mapped)
+				bind_group_mapping(plan, ref);
+			else if (plan->grow_arguments && ref->compiled_unit_set &&
+					 ref->operand != NULL && ref->operand->kind == GQL_EXPR_COMPOUND &&
+					 ref->operand->scalar_program == NULL && ref->operand->wide_result_sql == NULL)
+				bind_compound_args(plan, ref->operand->compound, false);
+		}
+		else if (expr->kind == GQL_SCALAR_SIMPLE_CASE && expr->reference != NULL)
+		{
+			bind_compound_args(plan, expr->left, mapped);
+			return;
+		}
+		else if (expr->kind != GQL_SCALAR_CASE_OPERAND)
+		{
+			if (!plan->program_literals && expr->argument == 0 && expr->concat_steps != NULL)
+			{
+				StringInfoData code;
+				int			count = expr->concat_rhs_count + 1;
+
+				pq_begintypsend(&code);
+				pq_sendbyte(&code, GQL_BOOL_INPUT_CAPTURED_CONCAT);
+				pq_sendint32(&code, count);
+				pq_sendint32(&code, VARSIZE(expr->concat_steps) - VARHDRSZ + 1);
+				for (int i = 1; i <= count; i++)
+				{
+					pq_sendbyte(&code, GQL_BOOL_INPUT_FRAME);
+					pq_sendint32(&code, i);
+				}
+				pq_sendint16(&code, 0);
+				append_concat_indices(&code, expr->concat_steps, 1);
+				expr->argument = bind_value(plan, BYTEAOID, PointerGetDatum(pq_endtypsend(&code)), false) -
+					plan->result_args;
+			}
+			else if (!plan->program_literals && expr->argument == 0 && expr->captured_lazy_rhs)
+			{
+				GqlBooleanProgram program = {.arguments = plan};
+
+				expr->arithmetic_leaf_inputs = palloc0(sizeof(GqlArithmeticProgramInputs));
+				program.arithmetic_inputs = expr->arithmetic_leaf_inputs;
+				pq_begintypsend(&program.code);
+				compile_captured_arithmetic(&program, expr);
+				expr->argument = bind_value(plan, BYTEAOID, PointerGetDatum(pq_endtypsend(&program.code)), false) -
+					plan->result_args;
+			}
+			else if (!plan->program_literals && expr->argument == 0 && expr->arithmetic_steps != NULL)
+			{
+				StringInfoData code;
+				bool		product = captured_product(expr);
+				int			span = -1;
+
+				pq_begintypsend(&code);
+				if (product)
+					pq_sendbyte(&code, GQL_BOOL_INPUT_PRODUCT);
+				append_arithmetic_steps(&code, expr);
+				if (expr->captured_rhs_count > 0)
+				{
+					const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
+					int			count = captured_arithmetic_primaries(expr, primaries, &code);
+					int			raw = 0;
+					int			framed = product ? 0 : 1;
+
+					for (int i = 0; i < count; i++)
+					{
+						const GqlScalarExpr *operand = captured_primary_input(primaries[i]);
+
+						if (captured_primary_has_sign(primaries[i]))
+							compile_boolean_sign(&code, primaries[i], GQL_BOOL_INPUT_TERM_SIGN);
+						if (arithmetic_raw_json(operand))
+						{
+							pq_sendbyte(&code, GQL_BOOL_INPUT_RAW_JSON);
+							pq_sendint32(&code, ++raw);
+						}
+						else
+						{
+							if (scalar_is_open_value(operand))
+								pq_sendbyte(&code, GQL_BOOL_INPUT_OPEN_NUMERIC);
+							pq_sendbyte(&code, GQL_BOOL_INPUT_FRAME);
+							pq_sendint32(&code, ++framed);
+						}
+					}
+					if (!product)
+						span = begin_arithmetic_span(&code);
+				}
+				if (!product)
+				{
+					if (scalar_is_open_value(expr->left))
+						pq_sendbyte(&code, GQL_BOOL_INPUT_OPEN_NUMERIC);
+					pq_sendbyte(&code, GQL_BOOL_INPUT_FRAME);
+					pq_sendint32(&code, 1);
+				}
+				if (span >= 0)
+					finish_boolean_span(&code, span);
+				expr->argument = bind_value(plan, BYTEAOID, PointerGetDatum(pq_endtypsend(&code)), false) -
+					plan->result_args;
+			}
+			bind_compound_args(plan, expr->left, mapped);
+			if (expr->otherwise != NULL)
+				bind_compound_args(plan, expr->right, mapped);
+		}
 	}
 }
 
@@ -4313,7 +15510,7 @@ bind_group_mapping(GqlQueryPlan *plan, GqlExpr *expr)
 	int			arg = 0;
 
 	if (expr->kind == GQL_EXPR_COMPOUND)
-		bind_compound_mapping(plan, expr->compound);
+		bind_compound_args(plan, expr->compound, true);
 	else if (expr->kind == GQL_EXPR_PROPERTY)
 		arg = bind_value(plan, TEXTOID, CStringGetTextDatum(expr->property), false);
 	else if (expr->kind == GQL_EXPR_LABELED)
@@ -4328,8 +15525,72 @@ mutation_witness_projection(const GqlExpr *expr)
 }
 
 static void
-emit_result_inputs(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
-				   const char *insert_nodes, int returning_binding)
+emit_row_scalar_input_array(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+							const GqlExpr *expr, bool path, bool framed,
+							const GqlPackedProgramSource *packed)
+{
+	ListCell   *cell;
+
+	/* Leave property validation and casts to the deferred scalar evaluator. */
+	appendStringInfoString(sql, "ARRAY[");
+	foreach(cell, expr->scalar_inputs)
+	{
+		GqlExpr    *ref = lfirst(cell);
+		bool		reference = ref->kind == GQL_EXPR_ELEMENT_REFERENCE;
+		bool		wrap = ref->kind != GQL_EXPR_PROPERTY && !reference;
+
+		if (cell != list_head(expr->scalar_inputs))
+			appendStringInfoString(sql, ", ");
+		if (framed != (ref->map_property || reference))
+		{
+			appendStringInfoString(sql, "NULL");
+			continue;
+		}
+		if (wrap)
+			appendStringInfoString(sql, "pg_catalog.to_jsonb(");
+		if (!emit_packed_property(sql, plan, ref, packed, true))
+			emit_expression(sql, query, plan, ref, path, NULL, -1, true);
+		if (ref->kind == GQL_EXPR_GRAPH_ID ||
+			(ref->kind == GQL_EXPR_SOURCE_COLUMN && ref->type == gql_type_oid("graphid")))
+			appendStringInfoString(sql, "::pg_catalog.int8");
+		if (wrap)
+			appendStringInfoChar(sql, ')');
+	}
+	appendStringInfoString(sql, framed ? "]::gql.property_scalar[]" : "]::pg_catalog.jsonb[]");
+}
+
+static void
+emit_row_scalar_inputs(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const GqlExpr *expr, bool path,
+					   const GqlPackedProgramSource *packed)
+{
+	if (expr->wide_result_sql != NULL ||
+		(expr->scalar_program != NULL && expr->scalar_program->element_selector_sql != NULL))
+	{
+		Assert(!path);
+		appendStringInfoString(sql, "NULL::pg_catalog.jsonb[]");
+		return;
+	}
+	if (expr->scalar_program != NULL)
+	{
+		Assert(!path);
+		emit_program_inputs(sql, query, expr->scalar_program->bindings,
+							expr->scalar_program->captures, packed);
+		return;
+	}
+	if (expr->has_framed_inputs)
+		appendStringInfoString(sql, "ROW(");
+	emit_row_scalar_input_array(sql, query, plan, expr, path, false, packed);
+	if (expr->has_framed_inputs)
+	{
+		appendStringInfoString(sql, ", ");
+		emit_row_scalar_input_array(sql, query, plan, expr, path, true, packed);
+		appendStringInfoString(sql, ")::gql._scalar_inputs");
+	}
+}
+
+static void
+emit_result_inputs_from(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+						const char *insert_nodes, int returning_binding, const GqlPackedProgramSource *packed)
 {
 	ListCell   *cell;
 	int			column = 0;
@@ -4337,9 +15598,11 @@ emit_result_inputs(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 		returning_binding : -1;
 	bool		read_path = query->quantified && query->mutation == GQL_MUTATION_NONE;
 	bool		guard_match = read_path && gql_segmented_path(query);
-	bool		defer_cast = read_path || (query->mutation == GQL_MUTATION_NONE &&
-										   read_has_result_stage(query, plan));
+	bool		raw_property = read_path || (query->mutation == GQL_MUTATION_NONE &&
+											  read_has_result_stage(query, plan));
 
+	if (empty_distinct_select(query) && !read_has_result_stage(query, plan))
+		appendStringInfoString(sql, "true");
 	foreach(cell, plan->result_inputs)
 	{
 		GqlExpr    *expr = lfirst(cell);
@@ -4394,10 +15657,19 @@ emit_result_inputs(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 			emit_expression(sql, query, plan, input, path, NULL, -1, false);
 			appendStringInfoString(sql, " AS c1) AS i)");
 		}
+		else if (expr->deferred_sort_key)
+			appendStringInfoString(sql, "true");
 		else if (input != NULL && input->horizontal)
 			emit_horizontal_input(sql, query, plan, input);
+		else if (input != NULL && (input->row_scalar || input->scalar_program != NULL))
+			emit_row_scalar_inputs(sql, query, plan, input, path, packed);
+		else if (staged_result_scalar(expr) || (input != NULL && staged_result_scalar(input)))
+			appendStringInfoString(sql, "true");
 		else if (input != NULL)
-			emit_expression(sql, query, plan, input, path, insert_nodes, -1, defer_cast);
+		{
+			if (!emit_packed_property(sql, plan, input, packed, raw_property))
+				emit_expression(sql, query, plan, input, path, insert_nodes, -1, raw_property);
+		}
 		else if (plan->counted_leaf != 0)
 			appendStringInfo(sql, "g%d.multiplicity",
 							 query->patterns[0].edges[plan->counted_leaf - 1].binding);
@@ -4405,21 +15677,32 @@ emit_result_inputs(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 			appendStringInfoChar(sql, '1');
 		if (check_visibility || guard_match)
 			appendStringInfoString(sql, " END");
-		if (expr->alias != NULL)
+		/* GQL resolves aliases before SQL generation; record columns are positional. */
+		if (expr->alias != NULL && strlen(expr->alias) < NAMEDATALEN)
 			appendStringInfo(sql, " AS %s", quote_identifier(expr->alias));
 	}
 }
 
+static void
+emit_result_inputs(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+				   const char *insert_nodes, int returning_binding)
+{
+	emit_result_inputs_from(sql, query, plan, insert_nodes, returning_binding, NULL);
+}
+
 static bool
-result_inputs_require_casts(const List *inputs)
+result_inputs_require_property_checks(const List *inputs)
 {
 	ListCell   *cell;
 
 	foreach(cell, inputs)
 	{
-		const GqlExpr *input = gql_projection_input(lfirst(cell));
+		const GqlExpr *expr = lfirst(cell);
+		const GqlExpr *input = gql_projection_input(expr);
 
-		if (input != NULL && input->kind == GQL_EXPR_PROPERTY && !input->elementwise && input->type != JSONBOID)
+		if (!expr->deferred_sort_key && input != NULL &&
+			input->kind == GQL_EXPR_PROPERTY && !input->elementwise &&
+			!input->map_property)
 			return true;
 	}
 	return false;
@@ -4428,6 +15711,8 @@ result_inputs_require_casts(const List *inputs)
 static void
 emit_result_columns(StringInfo sql, int columns)
 {
+	if (columns == 0)
+		return;
 	appendStringInfoChar(sql, '(');
 	for (int i = 1; i <= columns; i++)
 		appendStringInfo(sql, "%sc%d", i == 1 ? "" : ", ", i);
@@ -4435,26 +15720,41 @@ emit_result_columns(StringInfo sql, int columns)
 }
 
 static void
-emit_result_input_ref(StringInfo sql, int column, const GqlExpr *source, bool raw)
+emit_result_input_ref(StringInfo sql, const GqlQueryPlan *plan, int column, const GqlExpr *source, bool raw)
 {
-	if (raw && source->kind == GQL_EXPR_PROPERTY && source->type != JSONBOID)
-		appendStringInfo(sql, "gql._cast_property(i.c%d, NULL::pg_catalog.%s)",
-						 column, gql_property_sql_type(source->type));
+	if (raw && source->kind == GQL_EXPR_PROPERTY && !source->elementwise && !source->map_property)
+	{
+		appendStringInfo(sql, "gql._cast_property(i.c%d", column);
+		emit_property_cast_suffix(sql, source->type, plan->request_semantics);
+	}
 	else
 		appendStringInfo(sql, "i.c%d", column);
 }
 
-static void
-emit_element_members(StringInfo sql, const GqlQueryPlan *plan, const char *ids, bool nodes)
+static const char *
+member_image_fields(const GqlGraphRef *graph, bool node)
 {
-	char	   *graph = quote_literal_cstr(plan->graph);
-	const char *relation = quote_qualified_identifier(plan->graph, nodes ? "nodes" : "edges");
+	if (node)
+		return "m.labels, m.properties";
+	if (graph == NULL || !graph->typed_properties)
+		return "m.source, m.target, m.label, m.properties";
+	return graph->has_edge_direction ? "m.source, m.target, m.label, m.properties, m.directed" :
+		"m.source, m.target, m.label, m.properties, true";
+}
+
+static void
+emit_element_members(StringInfo sql, const GqlQueryPlan *plan, const GqlGraphRef *source,
+					 const char *ids, bool nodes)
+{
+	char	   *graph = quote_literal_cstr(source != NULL ? source->name : plan->graph_name);
+	const char *relation = quote_qualified_identifier(source != NULL ? source->schema : plan->graph,
+													  nodes ? "nodes" : "edges");
 
 	appendStringInfo(sql, "ARRAY(SELECT ROW(m.id, %s::pg_catalog.text, %s)::gql.%s"
 					 " FROM pg_catalog.unnest(%s) WITH ORDINALITY AS u(id,pos)"
 					 " JOIN %s AS m ON m.id OPERATOR(gql.=) u.id ORDER BY u.pos)", graph,
-					 nodes ? "m.labels, m.properties" : "m.source, m.target, m.label, m.properties",
-					 nodes ? "node_value" : "edge_value", ids, relation);
+					 member_image_fields(source, nodes),
+					 element_value_type(source, nodes), ids, relation);
 	pfree(graph);
 }
 
@@ -4473,7 +15773,7 @@ emit_bound_path_members(StringInfo sql, const GqlQuery *query, const GqlQueryPla
 
 		if (i != 0)
 			appendStringInfoString(sql, ", ");
-		emit_element_value(sql, query, plan, binding, nodes, false, binding == old_binding);
+		emit_element_value(sql, query, plan, NULL, binding, nodes, false, binding == old_binding);
 	}
 	appendStringInfo(sql, "]::gql.%s[]", nodes ? "node_value" : "edge_value");
 }
@@ -4489,7 +15789,7 @@ emit_bound_path_nodes(StringInfo sql, const GqlQuery *query, const GqlQueryPlan 
 		/* A BEFORE trigger may redirect the edge; follow the actual RETURNING endpoints. */
 		initStringInfo(&ids);
 		emit_path_ids(&ids, expr, NULL, true, true, -1);
-		emit_element_members(sql, plan, ids.data, true);
+		emit_element_members(sql, plan, NULL, ids.data, true);
 		pfree(ids.data);
 	}
 	else
@@ -4531,12 +15831,14 @@ emit_path_value(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr, i
 	if (expr->kind == GQL_EXPR_PATH_ELEMENTS)
 		appendStringInfoString(sql, "gql._path_elements(");
 	appendStringInfoString(sql, "gql._assemble_path(");
-	emit_element_members(sql, plan, psprintf("i.c%d[1:pg_catalog.cardinality(i.c%d) / 2 + 1]", column, column), true);
+	emit_element_members(sql, plan, expr->path->graph,
+						 psprintf("i.c%d[1:pg_catalog.cardinality(i.c%d) / 2 + 1]", column, column), true);
 	appendStringInfoString(sql, ", ");
 	if (path_terms(expr) == 0)
-		appendStringInfoString(sql, "ARRAY[]::gql.edge_value[]");
+		appendStringInfo(sql, "ARRAY[]::gql.%s[]", element_value_type(expr->path->graph, false));
 	else
-		emit_element_members(sql, plan, psprintf("i.c%d[pg_catalog.cardinality(i.c%d) / 2 + 2:]", column, column), false);
+		emit_element_members(sql, plan, expr->path->graph,
+							 psprintf("i.c%d[pg_catalog.cardinality(i.c%d) / 2 + 2:]", column, column), false);
 	appendStringInfo(sql, ", pg_catalog.cardinality(i.c%d) / 2)", column);
 	if (expr->kind == GQL_EXPR_PATH_ELEMENTS)
 		appendStringInfoChar(sql, ')');
@@ -4556,11 +15858,11 @@ emit_path_group_value(StringInfo sql, const GqlQueryPlan *plan, const char *grou
 	char	   *ids = psprintf("%s[member.prev + 1:member.prev + 1 + size.hops]", group);
 
 	appendStringInfoString(sql, "ARRAY(SELECT gql._assemble_path(");
-	emit_element_members(sql, plan, ids, true);
+	emit_element_members(sql, plan, NULL, ids, true);
 	pfree(ids);
 	appendStringInfoString(sql, ", ");
 	ids = psprintf("%s[member.prev + 2 + size.hops:member.stop - 1]", group);
-	emit_element_members(sql, plan, ids, false);
+	emit_element_members(sql, plan, NULL, ids, false);
 	pfree(ids);
 	appendStringInfoString(sql, ", size.hops)");
 	emit_group_delimiters(sql, group);
@@ -4576,14 +15878,14 @@ emit_mapped_group(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr,
 
 	appendStringInfoString(sql, "gql._check_visible_elements(ARRAY(SELECT ");
 	if (expr->kind == GQL_EXPR_COMPOUND)
-		emit_scalar_member(sql, expr->compound, as_json);
+		emit_scalar_member(sql, expr->compound, as_json ? JSONBOID : expr->member_type);
 	else if (expr->kind == GQL_EXPR_LABELS)
 	{
 		/* SQL multidimensional arrays cannot represent lists of unequal lengths. */
 		appendStringInfoString(sql, "pg_catalog.to_jsonb(m0.labels)");
 	}
 	else
-		emit_member_reference(sql, expr, expr->member_type);
+		emit_member_reference(sql, expr, expr->member_type, plan->request_semantics);
 	emit_group_member_rows(sql, plan, expr, ids, false);
 	appendStringInfo(sql, " ORDER BY u.pos), pg_catalog.cardinality(%s)", ids);
 	if (width > 1)
@@ -4630,7 +15932,7 @@ emit_hydrated_group_frames(StringInfo sql, const GqlQueryPlan *plan, const GqlEx
 			else if (expr->kind == GQL_EXPR_GROUP_ELEMENTS)
 			{
 				appendStringInfoString(sql, "gql._check_visible_elements(");
-				emit_element_members(sql, plan, ids, false);
+				emit_element_members(sql, plan, NULL, ids, false);
 				appendStringInfoString(sql, ", member.stop - member.prev - 1)");
 			}
 			else
@@ -4650,7 +15952,8 @@ emit_hydrated_group_frames(StringInfo sql, const GqlQueryPlan *plan, const GqlEx
 	else if (expr->kind == GQL_EXPR_GROUP_ELEMENTS || gql_is_path_members(expr))
 	{
 		appendStringInfoString(sql, "gql._check_visible_elements(");
-		emit_element_members(sql, plan, group, expr->kind == GQL_EXPR_PATH_NODES || expr->group_node);
+		emit_element_members(sql, plan, expr->path != NULL ? expr->path->graph : NULL,
+							 group, expr->kind == GQL_EXPR_PATH_NODES || expr->group_node);
 		appendStringInfo(sql, ", pg_catalog.cardinality(%s))", group);
 	}
 	else
@@ -4690,13 +15993,19 @@ emit_hydrated_group(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *exp
 }
 
 static void
+emit_scalar_to_jsonb(StringInfo sql, Oid type)
+{
+	appendStringInfoString(sql, type == FLOAT8OID ? "gql._float_to_jsonb(" : "pg_catalog.to_jsonb(");
+}
+
+static void
 emit_write_group_value(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *group, bool insert)
 {
 	char	   *ids = insert ? psprintf("($%d)", group->witness_arg) :
 		psprintf("chosen.rhs%d", group->argument);
 
 	Assert(insert ? group->witness_arg > 0 : group->argument > 0);
-	appendStringInfoString(sql, "pg_catalog.to_jsonb(");
+	emit_scalar_to_jsonb(sql, group->type);
 	emit_hydrated_group(sql, plan, group, ids, group->group_levels, true);
 	appendStringInfoChar(sql, ')');
 	pfree(ids);
@@ -4705,6 +16014,11 @@ emit_write_group_value(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *
 static void
 emit_hydrated_value(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr, int column)
 {
+	bool		nullable = plan->nullable_match || (expr->from_ambient && gql_is_path_projection(expr));
+
+	/* A missing optional binding is not an empty matched group or path. */
+	if (nullable)
+		appendStringInfo(sql, "CASE WHEN i.c%d IS NOT NULL THEN ", column);
 	if (gql_is_path_projection(expr) && !gql_is_path_members(expr))
 		emit_path_value(sql, plan, expr, column);
 	else
@@ -4714,6 +16028,107 @@ emit_hydrated_value(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *exp
 		emit_hydrated_group(sql, plan, expr, ids, expr->group_levels, false);
 		pfree(ids);
 	}
+	if (nullable)
+		appendStringInfoString(sql, " END");
+}
+
+static bool
+set_function_can_eliminate_null(const GqlQueryPlan *plan, const GqlExpr *expr)
+{
+	const GqlExpr *input = expr->operand;
+
+	if (!gql_is_vertical_aggregate(expr) || input == NULL)
+		return false;
+	/* A local GRAPH_ID from a required match cannot be null. */
+	return input->kind != GQL_EXPR_GRAPH_ID || input->source_column != 0 ||
+		input->from_ambient || plan->nullable_match;
+}
+
+static bool
+result_source_has_sublink(const GqlQueryPlan *plan, const GqlExpr *source)
+{
+	if (source == NULL)
+		return false;
+	if ((source->wide_result_sql != NULL && strcmp(source->wide_result_sql, "i.c1") != 0) ||
+		(source->scalar_program != NULL &&
+		 (source->scalar_program->element_selector_sql != NULL ||
+		  source->scalar_program->packed_element_sql != NULL)))
+		return true;
+	if (source->kind == GQL_EXPR_EXISTS && source->exists_outlined)
+		return true;
+	if (source->kind == GQL_EXPR_COMPOUND && scalar_has_exists(source->compound))
+		return true;
+	return plan->insert == NULL && plan->mutation_limit_arg == 0 &&
+		source->source_column == 0 && !source->path_from_rows &&
+		(gql_is_hydrated_projection(source) || gql_is_deferred_horizontal(source) ||
+		 source->has_horizontal_aggregate);
+}
+
+static bool
+keyed_result_input(const GqlQueryPlan *plan, const GqlExpr *expr, int column, int projected)
+{
+	if (column < 1 || column > plan->nresult_inputs ||
+		list_nth(plan->result_inputs, column - 1) != expr)
+		return false;
+	if (expr->checked_distinct && !expr->unit_sort_aggregate && !plan->unit_return_aggregates)
+		return result_source_has_sublink(plan, gql_projection_input(expr));
+	return column > projected &&
+		!gql_is_vertical_aggregate(expr) && !expr->unit_scalar &&
+		(!expr->order_key || plan->grouped_result) && !expr->staged_scalar_input &&
+		result_source_has_sublink(plan, expr);
+}
+
+static void
+emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
+					const GqlExpr *source, bool raw, bool unit, bool warn_null)
+{
+	/* A local reference keeps the aggregate in the unit-table subquery. */
+	if (unit)
+		appendStringInfoString(sql, "(CASE WHEN set_unit.marker IS NOT NULL THEN ");
+	if (warn_null)
+		appendStringInfoString(sql, "gql._set_function_operand(");
+	if (plan->insert == NULL && plan->mutation_limit_arg == 0 && gql_is_deferred_horizontal(source))
+		emit_hydrated_value(sql, plan, source, column);
+	else if (source->row_scalar)
+	{
+		char		input[32];
+
+		snprintf(input, sizeof(input), "i.c%d", column);
+		emit_row_scalar(sql, source, input);
+	}
+	else if (staged_result_scalar(source))
+		emit_staged_result_scalar(sql, plan, source, column, raw);
+	else
+		emit_result_input_ref(sql, plan, column, source, raw);
+	if (warn_null)
+		appendStringInfoString(sql, plan->request_semantics ? ", true)" : ")");
+	if (unit)
+		appendStringInfoString(sql, " END)");
+}
+
+static void
+emit_unit_extremum_image(StringInfo sql, const GqlQueryPlan *plan, int column,
+						 const GqlExpr *expr, bool raw, bool warn_null)
+{
+	const GqlGraphRef *graph = expr->element_graph;
+	bool		node = expr->element_node;
+	char	   *name = quote_literal_cstr(graph->name);
+	const char *table = quote_qualified_identifier(graph->schema, node ? "nodes" : "edges");
+
+	appendStringInfo(sql, "(SELECT (SELECT ROW(m.id, %s::pg_catalog.text, %s)::gql.%s"
+					 " FROM %s AS m WHERE m.id OPERATOR(gql.=) extremum.id::gql.graphid)"
+					 " FROM (SELECT ", name, member_image_fields(graph, node),
+					 element_value_type(graph, node), table);
+	pfree(name);
+	emit_result_operand(sql, plan, column, expr->operand, raw, false, warn_null);
+	appendStringInfoString(sql, " AS id OFFSET 0) AS extremum)");
+}
+
+static void
+emit_scalar_sort_operator(StringInfo sql, bool descending, bool request)
+{
+	appendStringInfo(sql, " USING OPERATOR(gql.%s^%s)", descending ? ">" : "<",
+					 request ? "!" : "");
 }
 
 static void
@@ -4721,31 +16136,117 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 {
 	const GqlExpr *source = gql_projection_input(expr);
 	bool		aggregate = gql_is_vertical_aggregate(expr);
+	bool		unit = aggregate && (expr->unit_sort_aggregate || plan->unit_return_aggregates);
+	bool		warn_null = set_function_can_eliminate_null(plan, expr);
 
+	if (staged_result_scalar(expr))
+	{
+		emit_staged_result_scalar(sql, plan, expr, column, raw);
+		return;
+	}
 	if (source == NULL)
 	{
-		if (plan->counted_leaf != 0)
+		if (unit)
+			appendStringInfoString(sql, "1::pg_catalog.int8");
+		else if (plan->counted_leaf != 0)
 			appendStringInfo(sql, "pg_catalog.sum(i.c%d)::pg_catalog.int8", column);
 		else
 			appendStringInfoString(sql, "pg_catalog.count(*)");
 		return;
 	}
-	if (plan->insert == NULL && plan->mutation_limit_arg == 0 &&
+	if (plan->insert == NULL && plan->mutation_limit_arg == 0 && source->source_column == 0 &&
 		!source->path_from_rows && gql_is_hydrated_projection(source))
 	{
 		Assert(!aggregate);
 		emit_hydrated_value(sql, plan, source, column);
 		return;
 	}
-	if (aggregate)
-		appendStringInfo(sql, "pg_catalog.%s(%s", gql_aggregate_name(expr->aggregate),
-						 expr->distinct ? "DISTINCT " : "");
-	if (plan->insert == NULL && plan->mutation_limit_arg == 0 && gql_is_deferred_horizontal(source))
-		emit_hydrated_value(sql, plan, source, column);
-	else
-		emit_result_input_ref(sql, column, source, raw);
-	if (aggregate)
+	if (unit && expr->aggregate == GQL_AGG_AVG &&
+		(source->type == NUMERICOID || request_exact_avg(expr, plan->request_semantics)))
+	{
+		appendStringInfoString(sql, "gql._unit_avg_exact(");
+		emit_result_operand(sql, plan, column, source, raw, false, warn_null);
+		if (plan->request_semantics)
+		{
+			appendStringInfoString(sql, ", ");
+			append_exact_scale_sql(sql, exact_avg_scale(source));
+		}
 		appendStringInfoChar(sql, ')');
+		return;
+	}
+	/* A unit-table reference extremum is its only value, after NULL elimination. */
+	if (unit && (expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX) &&
+		(source->kind == GQL_EXPR_ELEMENT || source->kind == GQL_EXPR_GRAPH_ID ||
+		 OidIsValid(element_reference_type(source->type)) ||
+		 expr->element_id_result || deferred_element_result(expr)))
+	{
+		if (deferred_element_result(expr) && !staged_result_scalar(source))
+		{
+			emit_unit_extremum_image(sql, plan, column, expr, raw, warn_null);
+			return;
+		}
+		aggregate = unit = false;
+	}
+	if (aggregate)
+	{
+		bool		keyed_distinct = expr->checked_distinct &&
+			keyed_result_input(plan, expr, column, 0);
+		bool		unit_distinct_sublink = unit && expr->checked_distinct &&
+			result_source_has_sublink(plan, source);
+
+		if (unit)
+			appendStringInfoString(sql, "(SELECT ");
+		emit_aggregate_open(sql, expr, plan->request_semantics);
+		if (unit_distinct_sublink)
+			appendStringInfoString(sql, "(CASE WHEN set_unit.marker IS NOT NULL THEN set_unit.val END)");
+		else if (keyed_distinct)
+		{
+			if (warn_null)
+				appendStringInfoString(sql, "gql._set_function_operand(");
+			appendStringInfo(sql, "result_key%d.key", column);
+			if (warn_null)
+				appendStringInfoString(sql, plan->request_semantics ? ", true)" : ")");
+		}
+		else
+			emit_result_operand(sql, plan, column, source, raw, unit, warn_null);
+		if (expr->checked_distinct)
+		{
+			/* PostgreSQL uses this ordering and its equality for DISTINCT,
+			 * reusing the operand rather than evaluating it a second time. */
+			appendStringInfoString(sql, " ORDER BY ");
+			if (unit_distinct_sublink)
+				appendStringInfoString(sql, "(CASE WHEN set_unit.marker IS NOT NULL THEN set_unit.val END)");
+			else if (keyed_distinct)
+			{
+				if (warn_null)
+					appendStringInfoString(sql, "gql._set_function_operand(");
+				appendStringInfo(sql, "result_key%d.key", column);
+				if (warn_null)
+					appendStringInfoString(sql, plan->request_semantics ? ", true)" : ")");
+			}
+			else
+				emit_result_operand(sql, plan, column, source, raw, unit, warn_null);
+			emit_scalar_sort_operator(sql, false, plan->request_semantics);
+		}
+		emit_aggregate_close(sql, expr, plan->request_semantics);
+		if (unit_distinct_sublink)
+		{
+			appendStringInfoString(sql, " FROM (SELECT ");
+			emit_result_operand(sql, plan, column, source, raw, false, warn_null);
+			if (source->row_scalar)
+				appendStringInfo(sql, " AS val, i.c%d IS NULL AS marker OFFSET 0) AS set_unit(val, marker))",
+								 column);
+			else
+				appendStringInfoString(sql, " AS val, true AS marker OFFSET 0) AS set_unit(val, marker))");
+		}
+		else if (unit && source->row_scalar)
+			/* Correlate constants too, with a nonnull marker even on optional misses. */
+			appendStringInfo(sql, " FROM (VALUES (i.c%d IS NULL)) AS set_unit(marker))", column);
+		else if (unit)
+			appendStringInfoString(sql, " FROM (VALUES (true)) AS set_unit(marker))");
+	}
+	else
+		emit_result_operand(sql, plan, column, source, raw, unit, warn_null);
 }
 
 static void
@@ -4755,8 +16256,47 @@ emit_order_direction(StringInfo sql, const GqlOrderKey *key)
 					 key->nulls_first ? "FIRST" : "LAST");
 }
 
+static bool
+fixed_scalar_order(const GqlQuery *query)
+{
+	return use_unit_return_aggregates(query) && !query->quantified &&
+		!gql_has_path_selection(query);
+}
+
 static void
-emit_order_by(StringInfo sql, const List *keys, const GqlQueryPlan *plan, int positions, bool raw)
+emit_typed_order_direction(StringInfo sql, const GqlOrderKey *key, bool checked_scalar,
+						   bool request)
+{
+	if (checked_scalar)
+	{
+		emit_scalar_sort_operator(sql, key->descending, request);
+		appendStringInfo(sql, " NULLS %s", key->nulls_first ? "FIRST" : "LAST");
+	}
+	else
+		emit_order_direction(sql, key);
+}
+
+static bool
+checked_scalar_order(const GqlExpr *expr, bool scalar_sort)
+{
+	return expr->map_property || (scalar_sort && expr->type == JSONBOID);
+}
+
+static bool
+checked_distinct_record(const GqlQuery *query)
+{
+	ListCell   *cell;
+
+	if (!query->distinct || list_length(query->projections) <= 1 || !fixed_scalar_order(query))
+		return false;
+	foreach(cell, query->projections)
+		if (checked_scalar_order(lfirst(cell), true))
+			return true;
+	return false;
+}
+
+static bool
+has_checked_order_key(const List *keys, bool scalar_sort)
 {
 	ListCell   *cell;
 
@@ -4764,25 +16304,396 @@ emit_order_by(StringInfo sql, const List *keys, const GqlQueryPlan *plan, int po
 	{
 		const GqlOrderKey *key = lfirst(cell);
 
-		appendStringInfoString(sql, cell == list_head(keys) ? " ORDER BY " : ", ");
-		if (key->column <= positions)
-			appendStringInfo(sql, "%d", key->column);
-		else if (key->column > plan->nresult_inputs)
-			appendStringInfo(sql, "i.c%d", key->column);
-		else
-			emit_result_expr(sql, plan, key->column, list_nth(plan->result_inputs, key->column - 1), raw);
-		emit_order_direction(sql, key);
+		if (checked_scalar_order(key->expr, scalar_sort))
+			return true;
 	}
+	return false;
+}
+
+static const GqlExpr *
+resolved_order_key(const GqlOrderKey *key, const GqlQueryPlan *plan)
+{
+	return plan == NULL ? key->expr : list_nth(plan->result_inputs, key->column - 1);
+}
+
+static bool
+check_order_domains(const GqlQuery *query, const List *keys, const GqlQueryPlan *plan)
+{
+	ListCell   *cell;
+
+	if (!request_reference_diagnostics(query) || !fixed_scalar_order(query))
+		return false;
+	for_each_from(cell, keys, 1)
+		if (checked_scalar_order(resolved_order_key(lfirst(cell), plan), true))
+			return true;
+	return false;
+}
+
+static void
+emit_order_domain_check_from(StringInfo sql, const List *keys, const GqlQueryPlan *plan,
+							 const char *input, int first_key)
+{
+	bool		first = true;
+	ListCell   *cell;
+
+	/* A lexicographic sort may never compare later keys. Check their domains
+	 * on the complete stage without evaluating the keys again. */
+	appendStringInfoString(sql, " WHERE (SELECT ");
+	for_each_from(cell, keys, first_key)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		if (!checked_scalar_order(resolved_order_key(key, plan), true))
+			continue;
+		appendStringInfo(sql, "%sgql._distinct_scalar_domain(%s%d, true) IS NOT NULL",
+						 first ? "" : " AND ", plan == NULL ? "sort" : "c",
+						 plan == NULL ? foreach_current_index(cell) : key->column);
+		first = false;
+	}
+	Assert(!first);
+	appendStringInfo(sql, " FROM %s)", input);
+}
+
+static void
+emit_order_domain_check(StringInfo sql, const List *keys, const GqlQueryPlan *plan, const char *input)
+{
+	emit_order_domain_check_from(sql, keys, plan, input, 1);
+}
+
+static void
+emit_typed_element_key(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr,
+					   int column, bool distinct)
+{
+	bool		warn_null = distinct && set_function_can_eliminate_null(plan, expr);
+
+	/* DISTINCT must check the operand before dropping any rows. */
+	if (warn_null)
+		appendStringInfoString(sql, "gql._set_function_operand(");
+	if (plan != NULL && plan->grouped_result)
+		appendStringInfo(sql, "(pg_catalog.any_value(i.c%d)).id", column);
+	else
+		appendStringInfo(sql, "(i.c%d).id", column);
+	if (warn_null)
+		appendStringInfoString(sql, plan->request_semantics ? ", true)" : ")");
+}
+
+static void
+emit_distinct_key(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr, int column,
+				  bool projected)
+{
+	/* A projected reference has one graph and kind; a path input is its ID sequence. */
+	if (projected && distinct_image_key(expr))
+		appendStringInfo(sql, "d.k%d", column);
+	else if (deferred_element_result(expr))
+		appendStringInfo(sql, "(result_image%d.image).id", column);
+	else if (typed_element_result(expr))
+		emit_typed_element_key(sql, plan, expr, column, true);
+	else if (typed_image(expr))
+		appendStringInfo(sql, "i.c%d", column);
+	else
+		appendStringInfo(sql, "%d", column);
+}
+
+static void
+emit_order_value(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr, int column,
+				 int positions, bool raw, bool distinct, bool projected)
+{
+	if (projected)
+		emit_distinct_key(sql, plan, expr, column, true);
+	else if (deferred_element_result(expr))
+		appendStringInfo(sql, "(result_image%d.image).id", column);
+	else if (typed_element_result(expr))
+		emit_typed_element_key(sql, plan, expr, column, distinct);
+	else if (column <= positions)
+		appendStringInfo(sql, "%d", column);
+	else if (column > plan->nresult_inputs)
+		appendStringInfo(sql, "i.c%d", column);
+	else if (!gql_is_vertical_aggregate(expr) && keyed_result_input(plan, expr, column, positions))
+		appendStringInfo(sql, "result_key%d.key", column);
+	else
+		emit_result_expr(sql, plan, column, expr, raw);
+}
+
+static void
+emit_order_by(StringInfo sql, const List *keys, const GqlQueryPlan *plan, int positions,
+			  bool raw, bool scalar_sort, bool distinct, bool projected)
+{
+	ListCell   *cell;
+
+	foreach(cell, keys)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+		const GqlExpr *expr = resolved_order_key(key, plan);
+
+		appendStringInfoString(sql, cell == list_head(keys) ? " ORDER BY " : ", ");
+		emit_order_value(sql, plan, expr, key->column, positions, raw, distinct, projected);
+		emit_typed_order_direction(sql, key, checked_scalar_order(expr, scalar_sort),
+								   plan->request_semantics);
+	}
+}
+
+static void
+emit_terminal_order(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan, bool raw,
+					bool projected)
+{
+	bool		ordered = query->result_page.order_by != NIL;
+	bool		image_keys = has_image_distinct(query);
+	bool		scalar_sort = fixed_scalar_order(query);
+	bool		single_column = list_length(query->projections) == 1;
+	ListCell   *cell;
+
+	emit_order_by(sql, query->result_page.order_by, plan, list_length(query->projections),
+				  raw, scalar_sort, query->distinct, projected);
+	if (!query->distinct)
+		return;
+	/* Keep the caller's order as a prefix and supply DISTINCT ON's remaining keys. */
+	foreach(cell, query->projections)
+	{
+		const GqlExpr *expr = lfirst(cell);
+		bool		checked = checked_scalar_order(expr, scalar_sort && single_column);
+
+		if ((!image_keys && !checked) || ordered_result_item(query, expr))
+			continue;
+		appendStringInfoString(sql, ordered ? ", " : " ORDER BY ");
+		emit_distinct_key(sql, plan, expr, foreach_current_index(cell) + 1, projected);
+		if (checked)
+			emit_scalar_sort_operator(sql, false, plan->request_semantics);
+		ordered = true;
+	}
+}
+
+static bool
+window_has_page_error(const GqlResultWindow *window)
+{
+	return window->offset_error != GQL_PAGE_COUNT_OK || window->limit_error != GQL_PAGE_COUNT_OK;
+}
+
+static void
+emit_page_error_after(StringInfo sql, const GqlResultWindow *window, const char *input)
+{
+	bool		offset = window->offset_error != GQL_PAGE_COUNT_OK;
+
+	Assert(window_has_page_error(window));
+	/* Consume the preceding table even if it is empty; check OFFSET before LIMIT. */
+	appendStringInfo(sql, "(SELECT CASE WHEN pg_catalog.count(*) OPERATOR(pg_catalog.>=) 0"
+					 " THEN gql._invalid_page_count(%d, %s) END FROM %s)",
+					 offset ? window->offset_error : window->limit_error,
+					 offset ? "true" : "false", input);
 }
 
 static void
 emit_window(StringInfo sql, const GqlPageClause *page, const GqlResultWindow *window,
 			GqlQueryPlan *plan, int first)
 {
+	Assert(!window_has_page_error(window) || (page->offset == NULL && page->limit == NULL));
 	if (page->offset != NULL)
 		appendStringInfo(sql, " OFFSET $%d", bind_value(plan, INT8OID, Int64GetDatum(window->offset), false) - first);
 	if (page->limit != NULL)
 		appendStringInfo(sql, " LIMIT $%d", bind_value(plan, INT8OID, Int64GetDatum(window->limit), false) - first);
+}
+
+static void
+emit_completed_window(StringInfo sql, const GqlPageClause *page, const GqlResultWindow *window,
+					  GqlQueryPlan *plan, int first, const char *input)
+{
+	GqlPageClause offset = *page;
+	int			limit;
+
+	if (window_has_page_error(window))
+	{
+		appendStringInfoString(sql, " LIMIT ");
+		emit_page_error_after(sql, window, input);
+		return;
+	}
+	/* Clamp the limit from the complete working table, even when it is zero. */
+	Assert(page->limit != NULL);
+	offset.limit = NULL;
+	emit_window(sql, &offset, window, plan, first);
+	limit = bind_value(plan, INT8OID, Int64GetDatum(window->limit), false);
+	appendStringInfo(sql, " LIMIT (SELECT LEAST($%d, pg_catalog.count(*)) FROM %s)",
+					 limit - first, input);
+}
+
+static const char *
+exists_row_guard(const GqlQueryPlan *plan)
+{
+	return plan->has_nullable_set_function ? plan->exists_row_guard : NULL;
+}
+
+static int
+emit_initial_page_sequence(StringInfo sql, const GqlQuery *query, GqlQuery *scope,
+						   GqlBindings *bindings, GqlQueryPlan *plan, Oid graphid,
+						   const GqlPageClause *first, const GqlPageClause *end,
+						   bool continued, bool nested, const char *seed_guard)
+{
+	GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+		.first = bindings->first_local, .end = bindings->count};
+	const GqlPackedProgramSource *packed_source = bindings->packed_ambient ? &packed : NULL;
+	bool		staged = first->next != end || nested;
+	bool		empty_seed = !nested && plan->empty_initial_input;
+	int			stage = 0;
+
+	for (const GqlPageClause *page = first; page != end; page = page->next, stage++)
+	{
+		GqlResultWindow window;
+		bool		unit_sort = plan->request_semantics && !query->is_select && page->order_by != NIL;
+		bool		drain_sort;
+		const char *row_guard;
+		ListCell   *cell;
+		char		input[32];
+
+		resolve_window(page, &window, plan);
+		drain_sort = unit_sort || window_has_page_error(&window);
+		if (!drain_sort && window.limit == 0)
+			foreach(cell, page->order_by)
+				if (defer_input_aggregate(scope, lfirst(cell)))
+				{
+					drain_sort = true;
+					break;
+				}
+		/* The unit input can lose its only row but cannot regain it. */
+		if (!nested && (window.offset > 0 || window.limit == 0))
+			plan->empty_initial_input = true;
+		if (staged)
+			appendStringInfo(sql, "%s initial_seed%d AS MATERIALIZED (",
+							 stage == 0 ? "WITH" : ",", stage);
+		if (drain_sort)
+			appendStringInfoString(sql, "WITH ordered_seed AS MATERIALIZED (");
+		appendStringInfoString(sql, "SELECT 1");
+		/* The unit table never needs a comparison, but each key must be evaluated. */
+		if (unit_sort)
+			appendStringInfoString(sql, ", ARRAY[");
+		foreach(cell, page->order_by)
+		{
+			GqlOrderKey *key = lfirst(cell);
+			GqlExpr    *expr = key->expr;
+
+			if (unit_sort)
+				appendStringInfoString(sql, cell == list_head(page->order_by) ? "(" : ", (");
+			else
+				appendStringInfoString(sql, ", ");
+			if (defer_input_aggregate(scope, key))
+			{
+				resolve_deferred_sort_key(scope, bindings, plan, expr, graphid);
+				emit_deferred_sort_key(sql, scope, plan, expr, NULL, packed_source);
+			}
+			else
+			{
+				check_ordinary_aggregates(scope, bindings, expr, false);
+				if (expr->kind == GQL_EXPR_AGGREGATE || key->contains_aggregate)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("GQL ORDER BY before RETURN does not support vertical aggregates"),
+							 internalerrquery(query->source),
+							 internalerrposition(expr->position)));
+				lower_fixed_sort_key(scope, bindings, expr);
+				resolve_result_expr(scope, bindings, plan, expr, graphid, GQL_USE_OPERAND);
+				if (expr->row_scalar)
+				{
+					if (expr->scalar_program == NULL && expr->wide_result_sql == NULL)
+						bind_compound_args(plan, expr->compound, false);
+					emit_scalar_with_inputs(sql, scope, plan, expr, packed_source);
+				}
+				else if (expr->kind == GQL_EXPR_COMPOUND && scope->ambient_query == NULL)
+					emit_unit_scalar(sql, plan, expr, continued || stage > 0 || window.limit == 0);
+				else if (!emit_packed_property(sql, plan, expr, packed_source, false))
+					emit_expression(sql, scope, plan, expr, false, NULL, -1, false);
+			}
+			if (unit_sort)
+				appendStringInfoString(sql, ") IS DISTINCT FROM NULL");
+		}
+		if (unit_sort)
+			appendStringInfoChar(sql, ']');
+		if (stage > 0)
+		{
+			snprintf(input, sizeof(input), "initial_seed%d", stage - 1);
+			appendStringInfo(sql, " FROM %s", input);
+		}
+		row_guard = exists_row_guard(plan);
+		if (stage == 0 && empty_seed)
+			appendStringInfoString(sql, " WHERE false");
+		else if (stage == 0 && seed_guard != NULL)
+			appendStringInfo(sql, " WHERE %s", seed_guard);
+		else if (row_guard != NULL)
+			appendStringInfo(sql, " WHERE %s", row_guard);
+		if (!unit_sort)
+			foreach(cell, page->order_by)
+			{
+				const GqlOrderKey *key = lfirst(cell);
+
+				appendStringInfo(sql, "%s%d", cell == list_head(page->order_by) ? " ORDER BY " : ", ",
+								 foreach_current_index(cell) + 2);
+				emit_typed_order_direction(sql, key, key->expr->map_property, plan->request_semantics);
+			}
+		if (drain_sort)
+		{
+			/* Evaluate the sort on the surviving seed before discarding it. */
+			appendStringInfoString(sql, ") SELECT 1 FROM ordered_seed");
+			if (page->limit != NULL || window_has_page_error(&window))
+				emit_completed_window(sql, page, &window, plan, 0, "ordered_seed");
+			else
+				emit_window(sql, page, &window, plan, 0);
+		}
+		else if (stage > 0 && page->limit != NULL)
+			/* A later LIMIT 0 must not prevent the preceding stage from running. */
+			emit_completed_window(sql, page, &window, plan, 0, input);
+		else
+			emit_window(sql, page, &window, plan, 0);
+		if (staged)
+			appendStringInfoChar(sql, ')');
+	}
+	return stage - 1;
+}
+
+GqlQueryPlan *
+gql_plan_initial_page(const GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
+					  bool *empty)
+{
+	GqlQueryPlan *head = NULL;
+	GqlQueryPlan **tail = &head;
+	const GqlPageClause *first = &query->initial_page;
+	bool		request = OidIsValid(working->auth_role);
+	bool		fixed = !query->is_select && can_stage_fixed_predicates(query);
+	Oid			graphid = gql_type_oid("graphid");
+
+	/* Annotate every batch before executing any of them. Only the unit row's
+	 * survival carries across the boundary, not a growing SQL plan. */
+	*empty = false;
+	while (first != NULL)
+	{
+		const GqlPageClause *end = NULL;
+		GqlQueryPlan *plan = palloc0(sizeof(GqlQueryPlan));
+		GqlQuery   *scope = palloc0(sizeof(GqlQuery));
+		GqlBindings bindings = {.query = scope};
+		StringInfoData sql;
+		int			last;
+
+		if (request)
+		{
+			end = first;
+			for (int i = 0; i < GQL_INITIAL_PAGE_BATCH_SIZE && end != NULL; i++)
+				end = end->next;
+		}
+		plan->empty_initial_input = *empty;
+		plan->parameters = parameters;
+		plan->defer_page_errors = fixed;
+		plan->request_semantics = request;
+		plan->grow_arguments = request && fixed;
+		scope->source = query->source;
+		scope->active_pattern = -1;
+		scope->working_graph = *working;
+		initStringInfo(&sql);
+		last = emit_initial_page_sequence(&sql, query, scope, &bindings, plan, graphid, first, end,
+										  head != NULL, false, NULL);
+		if (last > 0)
+			appendStringInfo(&sql, " SELECT 1 FROM initial_seed%d", last);
+		plan->sql = sql.data;
+		*empty = plan->empty_initial_input;
+		*tail = plan;
+		tail = &plan->next_initial_page;
+		first = end;
+	}
+	return head;
 }
 
 static void
@@ -4796,13 +16707,13 @@ resolve_write_order(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan, 
 		GqlExpr    *expr = key->expr;
 
 		resolve_aggregate_scope(query, bindings, expr);
-		if (gql_is_vertical_aggregate(expr))
+		if (gql_is_vertical_aggregate(expr) || expr->unit_scalar)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("GQL ORDER BY before a write does not support vertical aggregates"),
 					 internalerrquery(query->source),
 					 internalerrposition(expr->position)));
-		resolve_result_expr(query, bindings, expr, graphid, false);
+		resolve_result_expr(query, bindings, plan, expr, graphid, GQL_USE_OPERAND);
 		if (expr->path != NULL && find_pattern_path(query->patterns, query->npatterns, expr->variable, NULL) == NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_COLUMN),
@@ -4846,7 +16757,7 @@ emit_write_order_key(StringInfo sql, const GqlQueryPlan *plan, const GqlOrderKey
 	if (gql_is_deferred_horizontal(key->expr) || gql_is_hydrated_projection(key->expr))
 		emit_hydrated_value(sql, plan, key->expr, column);
 	else
-		emit_result_input_ref(sql, column, key->expr, true);
+		emit_result_input_ref(sql, plan, column, key->expr, true);
 	emit_order_direction(sql, key);
 }
 
@@ -4860,7 +16771,7 @@ emit_qualified_write_cte(StringInfo sql, const GqlQuery *query, int columns, con
 	{
 		const GqlOrderKey *key = lfirst(cell);
 
-		materialize |= key->expr->kind == GQL_EXPR_PROPERTY && key->expr->type != JSONBOID;
+		materialize |= key->expr->kind == GQL_EXPR_PROPERTY;
 	}
 	appendStringInfoString(sql, "WITH qualified");
 	emit_result_columns(sql, columns + list_length(query->input_page.order_by));
@@ -4907,9 +16818,229 @@ plan_quantified_write_page(const GqlQuery *query, GqlQueryPlan *plan, int column
 	plan->write_page_sql = sql.data;
 }
 
-static void
-bind_result_expression_args(GqlQueryPlan *plan)
+static bool
+packed_element_selector_arm(const GqlQuery *query, const GqlBindings *bindings,
+							const GqlScalarExpr *arm)
 {
+	const GqlExpr *ref;
+	int			index;
+
+	if (arm == NULL || (arm->kind == GQL_SCALAR_LITERAL && untyped_null_literal(arm)))
+		return true;
+	if (arm->kind != GQL_SCALAR_REFERENCE || arm->reference == NULL)
+		return false;
+	ref = arm->reference;
+	if (ref->kind != GQL_EXPR_VARIABLE && ref->kind != GQL_EXPR_ELEMENT_REFERENCE)
+		return false;
+	index = find_entity(bindings, ref->variable);
+	if (index < 0 || bindings->entities[index].scope != GQL_BIND_SINGLETON ||
+		bindings->entities[index].ambient_column != NULL)
+		return false;
+	return index >= bindings->first_local ? query->batched_fixed_match :
+		packed_ambient_origin(bindings, index) >= 0;
+}
+
+static bool
+can_pack_element_selector(const GqlQuery *query, const GqlBindings *bindings,
+						  const GqlQueryPlan *plan, const GqlScalarProgram *program)
+{
+	ListCell   *cell;
+
+	if (program == NULL || program->element_results == NIL || !plan->request_semantics)
+		return false;
+	foreach(cell, program->element_results)
+	{
+		if (!packed_element_selector_arm(query, bindings, lfirst(cell)))
+			return false;
+	}
+	return packed_element_selector_arm(query, bindings, program->element_else);
+}
+
+static void
+emit_packed_slot_lookup(StringInfo sql, const GqlPackedProgramSource *source,
+						const int *slots, int nslots, GqlPackedLane lane, const char *field)
+{
+	const GqlBindings *bindings = source != NULL ? source->scope : NULL;
+
+	appendStringInfoString(sql, "CASE");
+	for (const GqlBindings *child = bindings; child != NULL && child->packed_ambient; child = child->ambient)
+	{
+		const GqlBindings *scope = child->ambient;
+		int			first = scope->first_local;
+		int			end = child->first_local;
+		bool		used = false;
+
+		if (!scope->query->batched_fixed_match)
+			continue;
+		for (int i = 0; i < nslots; i++)
+			if (slots[i] >= first && slots[i] < end)
+			{
+				used = true;
+				break;
+			}
+		if (!used)
+			continue;
+		appendStringInfo(sql, " WHEN s.slot >= %d AND s.slot < %d THEN ", first, end);
+		if (field != NULL)
+			appendStringInfoChar(sql, '(');
+		if (first == 0)
+			appendStringInfo(sql, GQL_PACKED_CAPTURE_ALIAS ".%s[s.slot + 1]", first, packed_lanes[lane]);
+		else if (first == 1)
+			appendStringInfo(sql, GQL_PACKED_CAPTURE_ALIAS ".%s[s.slot]", first, packed_lanes[lane]);
+		else
+			appendStringInfo(sql, GQL_PACKED_CAPTURE_ALIAS ".%s[s.slot - %d]", first, packed_lanes[lane], first - 1);
+		if (field != NULL)
+			appendStringInfo(sql, ").%s", field);
+	}
+	if (source != NULL && source->row != NULL)
+	{
+		int			first = source->first;
+		int			end = source->end;
+		bool		used = false;
+
+		for (int i = 0; i < nslots; i++)
+			if (slots[i] >= first && slots[i] < end)
+			{
+				used = true;
+				break;
+			}
+		if (used)
+		{
+			appendStringInfo(sql, " WHEN s.slot >= %d AND s.slot < %d THEN ", first, end);
+			if (field != NULL)
+				appendStringInfoChar(sql, '(');
+			if (first == 0)
+				appendStringInfo(sql, "%s.%s[s.slot + 1]", source->row, packed_lanes[lane]);
+			else if (first == 1)
+				appendStringInfo(sql, "%s.%s[s.slot]", source->row, packed_lanes[lane]);
+			else
+				appendStringInfo(sql, "%s.%s[s.slot - %d]", source->row, packed_lanes[lane], first - 1);
+			if (field != NULL)
+				appendStringInfo(sql, ").%s", field);
+		}
+	}
+	appendStringInfoString(sql, " END");
+}
+
+static void
+plan_packed_element_selector(const GqlBindings *bindings, GqlQueryPlan *plan,
+							 const GqlExpr *expr, int column,
+							 const GqlPackedProgramSource *packed)
+{
+	GqlScalarProgram *program = expr->scalar_program;
+	GqlQueryPlan *arg_plan = plan->argument_plan != NULL ? plan->argument_plan : plan;
+	int			nresults = list_length(program->element_results);
+	bool		has_else = program->element_else != NULL &&
+		program->element_else->kind == GQL_SCALAR_REFERENCE;
+	int			nslots = nresults + (has_else ? 1 : 0);
+	Datum	   *slot_datums = palloc_array(Datum, nslots);
+	int		   *slots = palloc_array(int, nslots);
+	const GqlBinding *domain = NULL;
+	bool		reference = false;
+	int			slots_arg;
+	int			idx = 0;
+	ListCell   *cell;
+	StringInfoData selector;
+	StringInfoData sql;
+	char		input[32];
+
+	foreach(cell, program->element_results)
+	{
+		const GqlScalarExpr *arm = lfirst(cell);
+
+		if (arm != NULL && arm->kind == GQL_SCALAR_REFERENCE)
+		{
+			const GqlExpr *ref = arm->reference;
+
+			slots[idx] = ref->binding;
+			domain = &bindings->entities[ref->binding];
+			reference = ref->kind == GQL_EXPR_ELEMENT_REFERENCE;
+		}
+		else
+			slots[idx] = -1;
+		slot_datums[idx] = Int32GetDatum(slots[idx]);
+		idx++;
+	}
+	if (has_else)
+	{
+		const GqlExpr *ref = program->element_else->reference;
+
+		slots[idx] = ref->binding;
+		domain = &bindings->entities[ref->binding];
+		reference = ref->kind == GQL_EXPR_ELEMENT_REFERENCE;
+		slot_datums[idx] = Int32GetDatum(slots[idx]);
+		idx++;
+	}
+	Assert(domain != NULL);
+	arg_plan->grow_arguments = true;
+	slots_arg = bind_value(plan, INT4ARRAYOID,
+						   PointerGetDatum(construct_array_builtin(slot_datums, nslots, INT4OID)), false);
+	pfree(slot_datums);
+
+	snprintf(input, sizeof(input), "i.c%d", column);
+	initStringInfo(&selector);
+	if (has_else)
+		appendStringInfoString(&selector, "COALESCE(");
+	appendStringInfoString(&selector, "gql._property_scalar_numeric(");
+	if (program->element_selector_sql != NULL)
+		appendStringInfoString(&selector, program->element_selector_sql);
+	else
+		emit_compiled_scalar_value(&selector, program, input, NULL);
+	appendStringInfoString(&selector, ", true)::pg_catalog.int4");
+	if (has_else)
+		appendStringInfo(&selector, ", %d)", nresults + 1);
+
+	initStringInfo(&sql);
+	if (reference)
+	{
+		GqlPackedLane lane = domain->node ? GQL_PACKED_NODES : GQL_PACKED_EDGES;
+
+		appendStringInfo(&sql, "(SELECT gql._matched_element_reference('%u'::pg_catalog.oid, ",
+						 domain->graph->reference_graph);
+		emit_packed_slot_lookup(&sql, packed, slots, nslots, lane, "id");
+		appendStringInfoString(&sql, ", ");
+		emit_packed_slot_lookup(&sql, packed, slots, nslots, GQL_PACKED_INCARNATIONS, NULL);
+		appendStringInfo(&sql, ", %s)::%s FROM (SELECT ($%d)[%s] AS slot) AS s)",
+						 domain->node ? "true" : "false",
+						 format_type_be_qualified(expr->type),
+						 slots_arg, selector.data);
+	}
+	else
+	{
+		const GqlGraphRef *graph_ref = domain->graph;
+		char	   *graph = quote_literal_cstr(graph_ref != NULL ? graph_ref->name : plan->graph_name);
+		GqlPackedLane lane = domain->node ? GQL_PACKED_NODES : GQL_PACKED_EDGES;
+
+		appendStringInfo(&sql, "(SELECT CASE WHEN (p.e).id IS NOT NULL THEN ROW((p.e).id, %s::pg_catalog.text, ",
+						 graph);
+		pfree(graph);
+		if (domain->node)
+			appendStringInfoString(&sql, "(p.e).labels, (p.e).properties");
+		else
+		{
+			appendStringInfoString(&sql, "(p.e).source, (p.e).target, (p.e).label, (p.e).properties");
+			if (graph_ref != NULL && graph_ref->typed_properties)
+				appendStringInfoString(&sql, graph_ref->has_edge_direction ? ", (p.e).directed" : ", true");
+		}
+		appendStringInfo(&sql, ")::%s END FROM (SELECT ",
+						 format_type_be_qualified(expr->type));
+		emit_packed_slot_lookup(&sql, packed, slots, nslots, lane, NULL);
+		appendStringInfo(&sql, " AS e FROM (SELECT ($%d)[%s] AS slot) AS s) AS p)",
+						 slots_arg, selector.data);
+	}
+	pfree(selector.data);
+	pfree(slots);
+	program->packed_element_sql = sql.data;
+}
+
+static void
+bind_result_expression_args(GqlQuery *query, const GqlBindings *bindings, GqlQueryPlan *plan)
+{
+	GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+		.row = query->batched_fixed_match ? "i" : NULL,
+		.first = bindings->first_local, .end = bindings->count};
+	const GqlPackedProgramSource *packed_source =
+		packed.row != NULL || bindings->packed_ambient ? &packed : NULL;
 	ListCell   *cell;
 
 	foreach(cell, plan->result_inputs)
@@ -4917,10 +17048,53 @@ bind_result_expression_args(GqlQueryPlan *plan)
 		GqlExpr    *expr = lfirst(cell);
 		const GqlExpr *input = gql_projection_input(expr);
 
-		if (input != NULL && gql_is_deferred_horizontal(input))
+		if (expr->deferred_sort_key || (input != NULL && input->wide_result_sql != NULL))
+			continue;
+		if (input != NULL && input->scalar_program != NULL)
+		{
+			if (staged_result_scalar(input))
+			{
+				const GqlScalarProgram *program = input->scalar_program;
+				ListCell   *result_cell;
+
+				if (program->packed_element_selector)
+					plan_packed_element_selector(bindings, plan, input,
+												 foreach_current_index(cell) + 1, packed_source);
+				else
+				{
+					foreach(result_cell, program->element_results)
+						bind_compound_args(plan, lfirst(result_cell), false);
+					bind_compound_args(plan, program->element_else, false);
+				}
+			}
+		}
+		else if (input != NULL &&
+				 (staged_result_scalar(input) || (input->row_scalar && input->wide_result_sql == NULL)))
+			bind_compound_args(plan, input->compound, false);
+		else if (input != NULL && gql_is_deferred_horizontal(input))
 			bind_group_mapping(plan, input->operand);
 		if (expr->elementwise)
 			bind_group_mapping(plan, expr);
+	}
+	foreach(cell, plan->deferred_result_inputs)
+	{
+		GqlExpr    *expr = lfirst(cell);
+		GqlExpr    *input = gql_is_vertical_aggregate(expr) ? expr->operand : expr;
+		StringInfoData operand;
+
+		Assert(input != NULL && !input->horizontal && !input->elementwise && !input->path_from_rows);
+		initStringInfo(&operand);
+		if (input->wide_result_sql != NULL)
+			appendStringInfoString(&operand, input->wide_result_sql);
+		else if (input->row_scalar)
+		{
+			if (input->scalar_program == NULL)
+				bind_compound_args(plan, input->compound, false);
+			emit_row_scalar_inputs(&operand, query, plan, input, false, packed_source);
+		}
+		else if (!emit_packed_property(&operand, plan, input, packed_source, true))
+			emit_expression(&operand, query, plan, input, false, NULL, -1, true);
+		expr->staged_input_sql = operand.data;
 	}
 }
 
@@ -4938,7 +17112,7 @@ emit_result_grouping(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *
 
 		if (column > plan->nresult_inputs)
 			break;
-		if (gql_is_vertical_aggregate(expr))
+		if (gql_is_vertical_aggregate(expr) || expr->unit_scalar || expr->staged_scalar_input)
 			continue;
 		/* Explicit element keys already have a GRAPH_ID input. */
 		if (expr->kind == GQL_EXPR_ELEMENT && query->grouping == GQL_GROUP_EXPLICIT)
@@ -4948,12 +17122,14 @@ emit_result_grouping(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *
 		if (expr->kind == GQL_EXPR_ELEMENT)
 			appendStringInfo(sql, "(i.c%d).id", column);
 		else if (column <= list_length(query->projections) &&
-				 (!gql_is_hydrated_projection(expr) || expr->elementwise))
+				 (!gql_is_hydrated_projection(expr) || expr->elementwise || expr->source_column != 0))
 			appendStringInfo(sql, "%d", column);
-		else if (expr->horizontal || expr->elementwise)
+		else if (keyed_result_input(plan, expr, column, list_length(query->projections)))
+			appendStringInfo(sql, "result_key%d.key", column);
+		else if (expr->horizontal || expr->elementwise || expr->row_scalar || staged_result_scalar(expr))
 			emit_result_expr(sql, plan, column, expr, raw);
 		else
-			emit_result_input_ref(sql, column, expr, raw);
+			emit_result_input_ref(sql, plan, column, expr, raw);
 		have_key = true;
 	}
 	if (!have_key)
@@ -4964,63 +17140,352 @@ static void
 emit_result_source(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan,
 				   const char *input, bool materialized)
 {
+	/* A nested optional match has already extended the working row, not the result inputs. */
+	bool		null_extend = query->optional_match && !plan->nested_fixed;
+
+	if (null_extend)
+		appendStringInfoString(sql, plan->empty_initial_input ?
+							   " FROM (SELECT 1 WHERE false) AS seed(unit) LEFT JOIN " :
+							   " FROM (VALUES (1)) AS seed(unit) LEFT JOIN ");
+	else
+		appendStringInfoString(sql, " FROM ");
 	if (query->quantified)
-		appendStringInfoString(sql, " FROM " GQL_RESULT_INPUT " AS i");
+		appendStringInfoString(sql, GQL_RESULT_INPUT " AS i");
 	else if (materialized)
-		appendStringInfoString(sql, " FROM qualified AS i");
+		appendStringInfoString(sql, "qualified AS i");
 	else
 	{
-		appendStringInfo(sql, " FROM (%s) AS i", input);
+		appendStringInfo(sql, "(%s) AS i", input);
 		emit_result_columns(sql, list_length(plan->result_inputs));
+	}
+	if (null_extend)
+		appendStringInfoString(sql, " ON true");
+}
+
+static bool
+result_uses_binding_aliases(const GqlQuery *query, const GqlQueryPlan *plan)
+{
+	return query->has_result_exists || query->has_hybrid_result ||
+		plan->deferred_result_inputs != NIL;
+}
+
+static bool
+needs_fixed_result_fields(const GqlQuery *query, const GqlQueryPlan *plan)
+{
+	return result_uses_binding_aliases(query, plan) ||
+		query->has_deferred_sort_keys || query->batched_input_order;
+}
+
+static void
+emit_batched_read_pages(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+						const GqlBindings *bindings, const char *input, bool materialized)
+{
+	appendStringInfoString(sql, " FROM (WITH working_seed AS MATERIALIZED (SELECT i AS working");
+	emit_result_source(sql, query, plan, input, materialized);
+	appendStringInfoChar(sql, ')');
+	emit_fixed_ranked_pages(sql, query, bindings, plan, &query->input_page, NULL, false, &plan->input_window,
+							query->nmatch_clauses, bindings->count, plan->result_args, true);
+	appendStringInfoString(sql, ") AS i");
+}
+
+static void
+plan_read_page_batches(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const GqlBindings *bindings,
+					   const GqlPageClause *pages, const GqlResultWindow *first_window,
+					   int nclauses, int nbindings, const char *fields)
+{
+	for (const GqlPageClause *first = pages; first != NULL;)
+	{
+		const GqlPageClause *end = first;
+		bool		continued = first != pages;
+
+		CHECK_FOR_INTERRUPTS();
+		for (int i = 0; i < GQL_FIXED_PAGE_BATCH_SIZE && end != NULL; i++)
+			end = end->next;
+		if (continued)
+			appendStringInfo(sql, "WITH working_seed AS MATERIALIZED ("
+							 "SELECT w AS working, p.page_ordinal AS ordinal FROM " GQL_READ_INPUT
+							 " AS p CROSS JOIN LATERAL (SELECT %s) AS w)", fields);
+		emit_fixed_ranked_pages(sql, query, bindings, plan, first, end, continued,
+								continued ? NULL : first_window, nclauses, nbindings, 0, true);
+		plan->read_batches = lappend(plan->read_batches, sql->data);
+		initStringInfo(sql);
+		first = end;
 	}
 }
 
 static void
-emit_input_page(StringInfo sql, const GqlQuery *query, GqlQueryPlan *plan,
-				const char *input, bool materialized, bool raw)
+emit_input_page_stage(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+					  const GqlBindings *bindings, const char *input, bool materialized, bool raw,
+					  const GqlPageClause *page, int first_key, int stage)
 {
+	GqlResultWindow window = plan->input_window;
+	bool		drain;
+	bool		scalar_sort = fixed_scalar_order(query);
+	bool		drain_sort;
+	bool		check_domains = check_order_domains(query, page->order_by, plan);
+	bool		keep_order = stage > 0 && page->order_by == NIL;
+	bool		key_needs_bindings = false;
+	int			positions = list_length(plan->result_inputs);
+	int			end_key = first_key + list_length(page->order_by);
+	int			select_start = sql->len;
+	char	   *packed_keys = NULL;
 	ListCell   *cell;
 
-	appendStringInfoString(sql, " FROM (SELECT ");
+	if (stage > 0)
+		resolve_window(page, &window, plan);
+	drain = (!query->quantified && use_unit_return_aggregates(query) && page->limit != NULL) ||
+		window_has_page_error(&window);
+	drain_sort = drain && has_checked_order_key(page->order_by, scalar_sort);
+	appendStringInfoString(sql, drain || check_domains ?
+						   "WITH page_input AS MATERIALIZED (SELECT " : "SELECT ");
 	foreach(cell, plan->result_inputs)
 	{
 		int			column = foreach_current_index(cell) + 1;
 
 		if (column != 1)
 			appendStringInfoString(sql, ", ");
-		/* Only input sort keys are cast before paging; RETURN sees the selected raw rows. */
-		if (column > plan->nresult_inputs)
+		/* Evaluate this stage's keys only on the rows retained by the previous stage. */
+		if (column >= first_key && column < end_key)
 		{
-			emit_result_expr(sql, plan, column, lfirst(cell), raw);
+			GqlExpr    *key = lfirst(cell);
+
+			if (key->deferred_sort_key)
+			{
+				GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+					.row = query->batched_fixed_match ? "i" : NULL,
+					.first = bindings->first_local, .end = bindings->count};
+
+				emit_deferred_sort_key(sql, query, plan, key, "i",
+									   packed.row != NULL || bindings->packed_ambient ? &packed : NULL);
+			}
+			else
+				emit_result_expr(sql, plan, column, key, raw);
 			appendStringInfo(sql, " AS c%d", column);
+			key_needs_bindings |= key->deferred_sort_key ||
+				key->wide_result_sql != NULL ||
+				(query->has_result_exists && scalar_has_exists(key->compound));
 		}
 		else
-			emit_result_input_ref(sql, column, lfirst(cell), false);
+			emit_result_input_ref(sql, plan, column, lfirst(cell), false);
 	}
-	emit_result_source(sql, query, plan, input, materialized);
-	emit_order_by(sql, query->input_page.order_by, plan, list_length(plan->result_inputs), false);
-	emit_window(sql, &query->input_page, &plan->input_window, plan, plan->result_args);
+	if (needs_fixed_result_fields(query, plan))
+		emit_fixed_result_fields(sql, query, bindings, "i");
+	if (keep_order)
+		appendStringInfoString(sql, ", i.page_ordinal AS previous_ordinal");
+	if (key_needs_bindings && query->batched_fixed_match)
+		packed_keys = pstrdup(sql->data + select_start);
+	if (stage > 0)
+		appendStringInfo(sql, " FROM working_page%d AS i", stage - 1);
+	else
+		emit_result_source(sql, query, plan, input, materialized);
+	if (packed_keys != NULL)
+	{
+		emit_packed_page_aliases(sql, bindings, query->nmatch_clauses, bindings->count, "i", packed_keys, NULL);
+		pfree(packed_keys);
+	}
+	else if (key_needs_bindings)
+		emit_fixed_page_aliases(sql, query, bindings, query->nmatch_clauses, bindings->count, "i", false);
+	if (drain_sort)
+	{
+		/* Count the completed sort, not just its input, even for LIMIT 0. */
+		appendStringInfoString(sql, "), ordered_input AS MATERIALIZED (SELECT * FROM page_input");
+		if (check_domains)
+			emit_order_domain_check(sql, page->order_by, plan, "page_input");
+		emit_order_by(sql, page->order_by, plan, positions, false, scalar_sort, false, false);
+		appendStringInfoString(sql, ") SELECT * FROM ordered_input");
+	}
+	else if (drain || check_domains)
+	{
+		appendStringInfoString(sql, ") SELECT * FROM page_input");
+		if (check_domains)
+			emit_order_domain_check(sql, page->order_by, plan, "page_input");
+	}
+	if (keep_order)
+		appendStringInfoString(sql, " ORDER BY previous_ordinal");
+	else
+		emit_order_by(sql, page->order_by, plan, positions, false, scalar_sort, false, false);
+	if (drain)
+		emit_completed_window(sql, page, &window, plan, plan->result_args,
+							  drain_sort ? "ordered_input" : "page_input");
+	else
+		emit_window(sql, page, &window, plan, plan->result_args);
+}
+
+static void
+emit_input_page(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+				const GqlBindings *bindings, const char *input, bool materialized, bool raw)
+{
+	const GqlPageClause *first = &query->input_page;
+	int			first_key = plan->nresult_inputs + 1;
+	int			stage = 0;
+
+	if (query->batched_input_order)
+	{
+		emit_batched_read_pages(sql, query, plan, bindings, input, materialized);
+		return;
+	}
+	appendStringInfoString(sql, " FROM (");
+	for (const GqlPageClause *page = first; page != NULL; page = page->next, stage++)
+	{
+		if (first->next != NULL)
+			/* Capture the chosen order even among peers for a subsequent OFFSET or LIMIT. */
+			appendStringInfo(sql, "%s working_page%d AS MATERIALIZED ("
+							 "SELECT s.*, pg_catalog.row_number() OVER () AS page_ordinal FROM (",
+							 stage == 0 ? "WITH" : ",", stage);
+		emit_input_page_stage(sql, query, plan, bindings, input, materialized, raw, page, first_key, stage);
+		first_key += list_length(page->order_by);
+		if (first->next != NULL)
+			appendStringInfoString(sql, ") AS s)");
+	}
+	if (first->next != NULL)
+		appendStringInfo(sql, " SELECT * FROM working_page%d", stage - 1);
 	appendStringInfoString(sql, ") AS i");
 }
 
 static void
-emit_result_select(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan, bool raw)
+emit_result_select_prefix(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan,
+						  bool distinct, bool projected)
+{
+	if (distinct && has_image_distinct(query))
+	{
+		ListCell   *cell;
+
+		appendStringInfoString(sql, "SELECT DISTINCT ON (");
+		foreach(cell, query->projections)
+		{
+			if (cell != list_head(query->projections))
+				appendStringInfoString(sql, ", ");
+			emit_distinct_key(sql, plan, lfirst(cell), foreach_current_index(cell) + 1, projected);
+		}
+		appendStringInfoString(sql, ") ");
+	}
+	else
+		appendStringInfoString(sql, distinct ? "SELECT DISTINCT " : "SELECT ");
+}
+
+static void
+emit_result_select(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan, bool raw,
+				   bool having, bool distinct_input)
 {
 	ListCell   *cell;
 
-	appendStringInfoString(sql, query->distinct ? "SELECT DISTINCT " : "SELECT ");
+	Assert(!having || !has_image_distinct(query));
+	emit_result_select_prefix(sql, query, plan, query->distinct && !having && !distinct_input, false);
+	if (empty_distinct_select(query))
+		appendStringInfoString(sql, "true");
+	foreach(cell, having ? plan->result_inputs : query->projections)
+	{
+		const GqlExpr *expr = lfirst(cell);
+		int			column = foreach_current_index(cell) + 1;
+
+		if (having && column > plan->nresult_inputs)
+			break;
+		if (column != 1)
+			appendStringInfoString(sql, ", ");
+		if (keyed_deferred_element_result(query, expr))
+			appendStringInfo(sql, "result_image%d.image", column);
+		else if (query->distinct && typed_element_result(expr) && gql_is_vertical_aggregate(expr))
+		{
+			/* The unit extremum is its input; the DISTINCT key emits the warning. */
+			Assert(plan->unit_return_aggregates);
+			appendStringInfo(sql, "i.c%d", column);
+		}
+		else if (expr->kind == GQL_EXPR_ELEMENT && query->grouping != GQL_GROUP_NONE)
+			/* Every match of a grouped identity sees the same element image. */
+			appendStringInfo(sql, "pg_catalog.any_value(i.c%d)", column);
+		else if (having && expr->staged_scalar_input && !gql_is_vertical_aggregate(expr))
+			appendStringInfoString(sql, "true");
+		else
+			emit_result_expr(sql, plan, column, expr, raw);
+	}
+	if (having)
+		appendStringInfoString(sql, ", true");
+	if (distinct_input)
+		foreach(cell, query->projections)
+		{
+			const GqlExpr *expr = lfirst(cell);
+
+			if (distinct_image_key(expr))
+			{
+				appendStringInfoString(sql, ", ");
+				emit_distinct_key(sql, plan, expr, foreach_current_index(cell) + 1, false);
+			}
+		}
+}
+
+static void
+emit_distinct_record_input(StringInfo sql, const GqlQuery *query, bool prior_cte)
+{
+	ListCell   *cell;
+	int			columns = list_length(query->projections);
+
+	appendStringInfo(sql, "%s distinct_input(", prior_cte ? "," : "WITH");
+	for (int c = 1; c <= columns; c++)
+		appendStringInfo(sql, "%sc%d", c == 1 ? "" : ", ", c);
+	foreach(cell, query->projections)
+		if (distinct_image_key(lfirst(cell)))
+			appendStringInfo(sql, ", k%d", foreach_current_index(cell) + 1);
+	appendStringInfoString(sql, ") AS MATERIALIZED (");
+}
+
+static void
+emit_distinct_record_result(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan, bool raw)
+{
+	ListCell   *cell;
+	bool		first = true;
+
+	if (query->grouping != GQL_GROUP_NONE)
+		emit_result_grouping(sql, query, plan, raw);
+	appendStringInfoString(sql, ") ");
+	emit_result_select_prefix(sql, query, plan, true, true);
+	for (int c = 1; c <= list_length(query->projections); c++)
+		appendStringInfo(sql, "%sd.c%d", c == 1 ? "" : ", ", c);
+	/* A lexicographic sort may never compare later fields. Check them all first. */
+	appendStringInfoString(sql, " FROM distinct_input AS d WHERE (SELECT ");
+	foreach(cell, query->projections)
+		if (checked_scalar_order(lfirst(cell), true))
+		{
+			appendStringInfo(sql, "%sgql._distinct_scalar_domain(c%d%s) IS NOT NULL",
+							 first ? "" : " AND ", foreach_current_index(cell) + 1,
+							 plan->request_semantics ? ", true" : "");
+			first = false;
+		}
+	appendStringInfoString(sql, " FROM distinct_input)");
+	emit_terminal_order(sql, query, plan, false, true);
+}
+
+static void
+emit_keyed_deferred_images(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan,
+						   bool raw)
+{
+	int			projected = list_length(query->projections);
+	ListCell   *cell;
+
 	foreach(cell, query->projections)
 	{
 		const GqlExpr *expr = lfirst(cell);
 		int			column = foreach_current_index(cell) + 1;
 
-		if (column != 1)
-			appendStringInfoString(sql, ", ");
-		/* Every match of a grouped identity sees the same element image. */
-		if (expr->kind == GQL_EXPR_ELEMENT && query->grouping != GQL_GROUP_NONE)
-			appendStringInfo(sql, "pg_catalog.any_value(i.c%d)", column);
+		if (!keyed_deferred_element_result(query, expr))
+			continue;
+		/* Fence each image so the result and its identity key share one evaluation. */
+		appendStringInfoString(sql, " CROSS JOIN LATERAL (SELECT ");
+		emit_result_expr(sql, plan, column, expr, raw);
+		appendStringInfo(sql, " AS image OFFSET 0) AS result_image%d", column);
+	}
+	foreach(cell, plan->result_inputs)
+	{
+		const GqlExpr *expr = lfirst(cell);
+		int			column = foreach_current_index(cell) + 1;
+
+		if (!keyed_result_input(plan, expr, column, projected))
+			continue;
+		appendStringInfoString(sql, " CROSS JOIN LATERAL (SELECT ");
+		if (gql_is_vertical_aggregate(expr))
+			emit_result_operand(sql, plan, column, gql_projection_input(expr), raw, false, false);
 		else
 			emit_result_expr(sql, plan, column, expr, raw);
+		appendStringInfo(sql, " AS key OFFSET 0) AS result_key%d", column);
 	}
 }
 
@@ -5029,8 +17494,55 @@ emit_result_clauses(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *p
 {
 	if (query->grouping != GQL_GROUP_NONE)
 		emit_result_grouping(sql, query, plan, raw);
-	if (query->result_page.order_by != NIL)
-		emit_order_by(sql, query->result_page.order_by, plan, list_length(query->projections), raw);
+	emit_terminal_order(sql, query, plan, raw, false);
+}
+
+static void
+emit_terminal_sort_inputs(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan, bool raw)
+{
+	int			columns = list_length(query->projections);
+	Bitmapset  *hidden = NULL;
+	ListCell   *cell;
+
+	foreach(cell, query->result_page.order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		if (key->column <= columns || bms_is_member(key->column, hidden))
+			continue;
+		hidden = bms_add_member(hidden, key->column);
+		appendStringInfoString(sql, ", ");
+		emit_order_value(sql, plan, resolved_order_key(key, plan), key->column, columns, raw, false, false);
+		appendStringInfo(sql, " AS c%d", key->column);
+	}
+	bms_free(hidden);
+}
+
+static void
+emit_checked_terminal_sort(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan, bool raw)
+{
+	int			columns = list_length(query->projections);
+	ListCell   *cell;
+
+	if (query->grouping != GQL_GROUP_NONE)
+		emit_result_grouping(sql, query, plan, raw);
+	appendStringInfoString(sql, ") SELECT ");
+	for (int c = 1; c <= columns; c++)
+		appendStringInfo(sql, "%sd.c%d", c == 1 ? "" : ", ", c);
+	appendStringInfoString(sql, " FROM sort_input AS d");
+	emit_order_domain_check(sql, query->result_page.order_by, plan, "sort_input");
+	foreach(cell, query->result_page.order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+		const GqlExpr *expr = resolved_order_key(key, plan);
+
+		appendStringInfoString(sql, cell == list_head(query->result_page.order_by) ? " ORDER BY " : ", ");
+		if (key->column <= columns && (typed_element_result(expr) || deferred_element_result(expr)))
+			appendStringInfo(sql, "(d.c%d).id", key->column);
+		else
+			appendStringInfo(sql, "d.c%d", key->column);
+		emit_typed_order_direction(sql, key, checked_scalar_order(expr, true), true);
+	}
 }
 
 static GqlQueryPlan *
@@ -5042,21 +17554,41 @@ finish_write_plan(const GqlQuery *query, GqlQueryPlan *plan)
 		return plan;
 	plan->result_args = plan->nargs;
 	initStringInfo(&sql);
-	emit_result_select(&sql, query, plan, false);
+	emit_result_select(&sql, query, plan, false, false, false);
 	appendStringInfoString(&sql, " FROM " GQL_RESULT_INPUT " AS i");
 	emit_result_clauses(&sql, query, plan, false);
 	plan->result_sql = sql.data;
 	return plan;
 }
 
+static bool
+drain_fixed_return_page(const GqlQuery *query, const GqlQueryPlan *plan)
+{
+	return plan->argument_plan == NULL && !query->quantified &&
+		use_unit_return_aggregates(query) && (plan->window.offset > 0 || plan->window.limit >= 0);
+}
+
 static GqlQueryPlan *
-finish_read_plan(const GqlQuery *query, GqlQueryPlan *plan, char *input)
+finish_read_plan(GqlQuery *query, GqlQueryPlan *plan, const GqlBindings *bindings, char *input)
 {
 	StringInfoData sql;
+	StringInfoData packed_tail;
+	StringInfo	tail = &sql;
+	char	   *packed_projection = NULL;
 	bool		input_page = gql_has_page(&query->input_page);
+	bool		buffer_pages = can_buffer_read_pages(plan) &&
+		query->batched_input_order && wide_page_sequence(&query->input_page);
+	bool		having = query->select_having != NULL;
+	bool		distinct_record = checked_distinct_record(query);
+	/* DISTINCT already checks the projected keys, even when ORDER BY repeats one. */
+	bool		check_domains = !query->distinct && check_order_domains(query, query->result_page.order_by, plan);
 	bool		raw;
 	bool		materialize;
+	int			select_start;
 
+	/* Gate fixed candidates before result processing, not the grouped result. */
+	if (plan->empty_initial_input && !query->quantified)
+		input = psprintf("SELECT * FROM (%s) AS candidates LIMIT 0", input);
 	plan->sql = input;
 	if (!read_has_result_stage(query, plan))
 		return plan;
@@ -5064,38 +17596,158 @@ finish_read_plan(const GqlQuery *query, GqlQueryPlan *plan, char *input)
 	{
 		/* The result cursor must not read transient BFS projection parameters. */
 		plan->result_args = plan->nargs;
-		bind_result_expression_args(plan);
 	}
+	bind_result_expression_args(query, bindings, plan);
 
-	raw = (!query->quantified || input_page) && result_inputs_require_casts(plan->result_inputs);
-	materialize = !query->quantified && raw;
+	raw = (!query->quantified || input_page) && result_inputs_require_property_checks(plan->result_inputs);
+	materialize = !query->quantified && (raw || query->has_row_scalar || plan->has_staged_scalar);
 	initStringInfo(&sql);
 	if (materialize)
 	{
-		/* Keep strict casts above all match joins and filters. */
+		/* Keep strict expressions above all match joins and filters. */
 		appendStringInfoString(&sql, "WITH qualified");
 		emit_result_columns(&sql, list_length(plan->result_inputs));
 		appendStringInfo(&sql, " AS MATERIALIZED (%s) ", input);
 	}
-	emit_result_select(&sql, query, plan, raw);
-	if (input_page)
-		emit_input_page(&sql, query, plan, input, materialize, raw);
+	if (buffer_pages)
+	{
+		StringInfoData fields;
+
+		initStringInfo(&fields);
+		for (int c = 1; c <= list_length(plan->result_inputs); c++)
+			appendStringInfo(&fields, "%sp.c%d", c == 1 ? "" : ", ", c);
+		emit_fixed_result_fields(&fields, query, bindings, "p");
+		appendStringInfoString(&sql, materialize ? ", " : "WITH ");
+		appendStringInfoString(&sql, "working_seed AS MATERIALIZED (SELECT i AS working");
+		emit_result_source(&sql, query, plan, input, materialize);
+		appendStringInfoChar(&sql, ')');
+		plan_read_page_batches(&sql, query, plan, bindings, &query->input_page, &plan->input_window,
+							   query->nmatch_clauses, bindings->count, fields.data);
+		pfree(fields.data);
+		materialize = false;
+	}
+	if (having)
+	{
+		Assert(!query->quantified && !input_page);
+		appendStringInfoString(&sql, materialize ? ", select_groups(" : "WITH select_groups(");
+		for (int c = 1; c <= plan->nresult_inputs; c++)
+			appendStringInfo(&sql, "%sc%d", c == 1 ? "" : ", ", c);
+		appendStringInfoString(&sql, ", present) AS MATERIALIZED (");
+		bind_compound_args(plan, query->select_having->compound, false);
+	}
+	if (distinct_record)
+		emit_distinct_record_input(&sql, query, materialize);
+	else if (check_domains)
+	{
+		Assert(!having);
+		appendStringInfoString(&sql, materialize ? ", sort_input" : "WITH sort_input");
+		emit_result_columns(&sql, list_length(query->projections));
+		appendStringInfoString(&sql, " AS MATERIALIZED (");
+	}
+	select_start = sql.len;
+	emit_result_select(&sql, query, plan, raw, having, distinct_record);
+	if (check_domains)
+		emit_terminal_sort_inputs(&sql, query, plan, raw);
+	if (query->batched_fixed_match && result_uses_binding_aliases(query, plan))
+		packed_projection = pstrdup(sql.data + select_start);
+	if (buffer_pages)
+		appendStringInfoString(&sql, " FROM " GQL_READ_INPUT " AS i");
+	else if (input_page)
+		emit_input_page(&sql, query, plan, bindings, input, materialize, raw);
 	else
 		emit_result_source(&sql, query, plan, input, materialize);
-	emit_result_clauses(&sql, query, plan, raw);
-	if (query->result_page.order_by == NIL && !query->distinct && query->grouping == GQL_GROUP_NONE)
-		emit_order_by(&sql, query->input_page.order_by, plan, 0, false);
-	if (query->quantified)
+	if (packed_projection != NULL)
 	{
-		if (!input_page && !query->has_strict_group_result)
-			emit_window(&sql, &query->result_page, &plan->window, plan, plan->result_args);
-		plan->result_sql = sql.data;
+		initStringInfo(&packed_tail);
+		tail = &packed_tail;
 	}
+	else if (result_uses_binding_aliases(query, plan))
+		emit_fixed_page_aliases(&sql, query, bindings, query->nmatch_clauses, bindings->count, "i", false);
+	emit_keyed_deferred_images(tail, query, plan, raw);
+	if (having)
+	{
+		ListCell   *cell;
+
+		/* Evaluate aggregating items before HAVING, even when it rejects the group. */
+		emit_result_grouping(tail, query, plan, raw);
+		appendStringInfoString(tail, query->distinct ? ") SELECT DISTINCT " : ") SELECT ");
+		for (int c = 1; c <= list_length(query->projections); c++)
+			appendStringInfo(tail, "%sh.c%d", c == 1 ? "" : ", ", c);
+		appendStringInfoString(tail, " FROM select_groups AS h WHERE CASE WHEN h.present THEN ");
+		emit_select_having(tail, query->select_having->compound);
+		appendStringInfoString(tail, " END");
+		foreach(cell, query->result_page.order_by)
+		{
+			const GqlOrderKey *key = lfirst(cell);
+
+			appendStringInfo(tail, "%s h.c%d",
+							 cell == list_head(query->result_page.order_by) ? " ORDER BY" : ",",
+							 key->column);
+			emit_order_direction(tail, key);
+		}
+	}
+	else if (distinct_record)
+		emit_distinct_record_result(tail, query, plan, raw);
+	else if (check_domains)
+		emit_checked_terminal_sort(tail, query, plan, raw);
 	else
+		emit_result_clauses(tail, query, plan, raw);
+	if (query->result_page.order_by == NIL && !query->distinct && query->grouping == GQL_GROUP_NONE)
 	{
-		emit_window(&sql, &query->result_page, &plan->window, plan, 0);
-		plan->sql = sql.data;
+		if (query->input_page.next != NULL || query->batched_input_order)
+			appendStringInfoString(tail, " ORDER BY i.page_ordinal");
+		else
+			emit_order_by(tail, query->input_page.order_by, plan, 0, false, fixed_scalar_order(query),
+						  false, false);
 	}
+	if (packed_projection != NULL)
+	{
+		emit_packed_page_aliases(&sql, bindings, query->nmatch_clauses, bindings->count, "i",
+								 packed_projection, packed_tail.data);
+		appendStringInfoString(&sql, packed_tail.data);
+		pfree(packed_tail.data);
+		pfree(packed_projection);
+	}
+	plan->apply_result_window = drain_fixed_return_page(query, plan) ||
+		(query->quantified && (input_page || query->has_strict_group_result));
+	if (!plan->apply_result_window && plan->argument_plan == NULL &&
+		(plan->window.offset > 0 || plan->window.limit >= 0))
+	{
+		ListCell   *cell;
+
+		/* Preserve set-function warnings even outside fixed unit-table RETURN. */
+		foreach(cell, plan->result_inputs)
+			if (set_function_can_eliminate_null(plan, lfirst(cell)))
+			{
+				plan->apply_result_window = true;
+				break;
+			}
+	}
+	if (!plan->apply_result_window)
+		emit_window(&sql, &query->result_page, &plan->window, plan, plan->result_args);
+	if (query->quantified)
+		plan->result_sql = sql.data;
+	else
+		plan->sql = sql.data;
+	return plan;
+}
+
+static GqlQueryPlan *
+finish_fixed_read_plan(GqlQuery *query, GqlQueryPlan *plan, const GqlBindings *bindings,
+					   StringInfo sql)
+{
+	if (!read_has_result_stage(query, plan))
+	{
+		emit_terminal_order(sql, query, plan, false, false);
+		/* A terminal page must not skip MATCH or RETURN evaluation. */
+		plan->apply_result_window = drain_fixed_return_page(query, plan);
+		if (!plan->apply_result_window)
+			emit_window(sql, &query->result_page, &plan->window, plan, 0);
+	}
+	finish_read_plan(query, plan, bindings, sql->data);
+	/* SQL DISTINCT needs a target column; the GQL result does not have one. */
+	if (empty_distinct_select(query))
+		plan->sql = psprintf("SELECT FROM (%s) AS distinct_result", plan->sql);
 	return plan;
 }
 
@@ -5104,6 +17756,7 @@ predicate_reads(const GqlPredicate *predicate, GqlExprKind kind)
 {
 	if (predicate == NULL)
 		return false;
+	check_stack_depth();
 	if (predicate->kind == GQL_PREDICATE_TEST)
 	{
 		const GqlTest *test = &predicate->data.test;
@@ -5131,13 +17784,13 @@ emit_segment_binding(StringInfo sql, int binding, const char *column, const char
 
 static void
 emit_segment_bindings(StringInfo sql, const GqlBindings *bindings, int nmatched, bool seed,
-					  int start, unsigned int mask)
+					  int start, int pattern)
 {
 	for (int i = 0; i < nmatched; i++)
 	{
 		const GqlBinding *binding = &bindings->entities[i];
 
-		if (binding->name == NULL || !(binding->patterns & mask))
+		if (binding->name == NULL || !binding_in_pattern(binding, pattern))
 			continue;
 		if (binding->scope != GQL_BIND_SINGLETON)
 		{
@@ -5354,7 +18007,7 @@ emit_iteration_predicate(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oi
 		emit_iteration_depth(sql, iteration, edge + 1);
 		appendStringInfo(sql, "]) AS hop(id) LEFT JOIN %s AS g%d ON g%d.id OPERATOR(gql.=) hop.id"
 						 " WHERE g%d.id IS NULL OR (", edges, binding, binding, binding);
-		emit_predicate_rows(sql, query, plan, filter->predicate, graphid, false, -1, true, -1, iteration);
+		emit_predicate_rows(sql, query, plan, filter->predicate, graphid, false, -1, true, -1, iteration, NULL);
 		appendStringInfoString(sql, ") IS NOT TRUE)");
 		return;
 	}
@@ -5366,7 +18019,7 @@ emit_iteration_predicate(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oi
 		emit_iteration_depth(sql, iteration, edge + 1);
 		appendStringInfoString(sql, " THEN true ELSE ");
 	}
-	emit_predicate_rows(sql, query, plan, filter->predicate, graphid, false, -1, true, -1, iteration);
+	emit_predicate_rows(sql, query, plan, filter->predicate, graphid, false, -1, true, -1, iteration, NULL);
 	if (optional)
 		appendStringInfoString(sql, " END");
 }
@@ -5707,6 +18360,7 @@ regular_walk_qualifier(const GqlPredicate *predicate, const GqlPattern *pattern,
 
 	if (predicate == NULL)
 		return true;
+	check_stack_depth();
 	if (predicate->kind != GQL_PREDICATE_TEST)
 		return regular_walk_qualifier(predicate->data.operands.left, pattern, bindings, plan, hop,
 									  history) &&
@@ -5759,6 +18413,7 @@ regular_iteration_qualifier(const GqlPredicate *predicate, const GqlBindings *bi
 
 	if (predicate == NULL)
 		return true;
+	check_stack_depth();
 	if (predicate->kind != GQL_PREDICATE_TEST)
 		return regular_iteration_qualifier(predicate->data.operands.left, bindings, repeat, plan,
 										   hop, history) &&
@@ -6171,7 +18826,6 @@ emit_segmented_states(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const
 {
 	const GqlPattern *pattern = &query->patterns[query->active_pattern];
 	const GqlNodePattern *start = &pattern->nodes[0];
-	unsigned int mask = 1U << query->active_pattern;
 	const char *nodes = quote_qualified_identifier(graph, "nodes");
 	const char *edges = quote_qualified_identifier(graph, "edges");
 	GqlSegmentContext ctx = {query, plan, bindings, graph, nodes, edges, graphid, false, false,
@@ -6220,7 +18874,7 @@ emit_segmented_states(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const
 		if (repeat->parent != NULL)
 			appendStringInfo(sql, ", ARRAY[]::pg_catalog.int4[] AS r%d_ends", repeat->slot);
 	}
-	emit_segment_bindings(sql, bindings, nmatched, true, start->binding, mask);
+	emit_segment_bindings(sql, bindings, nmatched, true, start->binding, query->active_pattern);
 	appendStringInfo(sql, " FROM %s AS g0 WHERE %s", nodes, empty ? "false" : "true");
 	if (has_node_filter(start))
 	{
@@ -6269,7 +18923,7 @@ emit_segmented_states(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const
 							 " THEN pg_catalog.array_append(p.r%d_ends, p.iterations[%d]) ELSE p.r%d_ends END",
 							 slot, slot, slot, slot);
 	}
-	emit_segment_bindings(sql, bindings, nmatched, false, start->binding, mask);
+	emit_segment_bindings(sql, bindings, nmatched, false, start->binding, query->active_pattern);
 	appendStringInfoString(sql, " FROM paths AS p CROSS JOIN LATERAL (");
 	term = emit_segment_transitions(sql, &ctx, pattern, NULL, NULL, 0);
 	appendStringInfoString(sql, ") AS t(next_id, node_properties, node_labels, edge_id,"
@@ -6344,7 +18998,7 @@ emit_framed_group_key(StringInfo sql, const GqlRepeatedPath *repeat, const GqlSu
 
 static void
 emit_segmented_match_key(StringInfo sql, const GqlPattern *pattern, const GqlBindings *bindings,
-						 int nmatched, bool include_pair, unsigned int mask, bool reverse_cycle)
+						 int nmatched, bool include_pair, int index, bool reverse_cycle)
 {
 	bool		have_key_binding = false;
 	ListCell   *cell;
@@ -6357,7 +19011,7 @@ emit_segmented_match_key(StringInfo sql, const GqlPattern *pattern, const GqlBin
 	for (int i = 0; i < nmatched; i++)
 	{
 		if (bindings->entities[i].name == NULL || bindings->entities[i].scope != GQL_BIND_SINGLETON ||
-			!(bindings->entities[i].patterns & mask))
+			!binding_in_pattern(&bindings->entities[i], index))
 			continue;
 		appendStringInfo(sql, "%sp.g%d_id", have_key_binding ? ", " : " OPERATOR(pg_catalog.||) ARRAY[", i);
 		have_key_binding = true;
@@ -6369,7 +19023,7 @@ emit_segmented_match_key(StringInfo sql, const GqlPattern *pattern, const GqlBin
 	{
 		const GqlBinding *binding = &bindings->entities[i];
 
-		if (binding->name != NULL && binding->scope != GQL_BIND_SINGLETON && (binding->patterns & mask))
+		if (binding->name != NULL && binding->scope != GQL_BIND_SINGLETON && binding_in_pattern(binding, index))
 		{
 			if (binding->owner != NULL && binding->owner->parent != NULL)
 			{
@@ -6413,21 +19067,22 @@ emit_path_match_order(StringInfo sql, GqlQuery *query, const GqlQueryPlan *plan,
 	if (gql_segmented_path(query))
 	{
 		appendStringInfoString(sql, ", CASE WHEN p.matched THEN ");
-		emit_segmented_match_key(sql, &query->patterns[0], bindings, nmatched, false, 1U, plan->reverse_cycle);
+		emit_segmented_match_key(sql, &query->patterns[0], bindings, nmatched, false, 0, plan->reverse_cycle);
 		appendStringInfoString(sql, " END");
 	}
 }
 
 static void
 emit_composed_bindings(StringInfo sql, const GqlBindings *bindings, unsigned int selected,
-					  unsigned int local)
+					  int local)
 {
 	for (int i = 0; i < bindings->count; i++)
 	{
 		const GqlBinding *binding = &bindings->entities[i];
-		int			owner = pg_rightmost_one_pos32(binding->patterns);
+		int			owner = next_binding_pattern(binding, -1);
 
-		if (binding->name == NULL || (binding->patterns & local) || !(selected & (1U << owner)))
+		if (binding->name == NULL || owner < 0 || !(selected & (1U << owner)) ||
+			(local >= 0 && binding_in_pattern(binding, local)))
 			continue;
 		if (binding->scope != GQL_BIND_SINGLETON)
 			appendStringInfo(sql, ", s%d.g%d_ids", owner, i);
@@ -6540,12 +19195,12 @@ emit_composed_compatibility(StringInfo sql, const GqlQuery *query, const GqlBind
 	appendStringInfo(sql, "total.used OPERATOR(pg_catalog.<) $%d", budget);
 	for (int i = 0; i < bindings->count; i++)
 	{
-		unsigned int mask = bindings->entities[i].patterns;
-		int			owner = pg_rightmost_one_pos32(mask);
+		const GqlBinding *binding = &bindings->entities[i];
+		int			owner = next_binding_pattern(binding, -1);
+		int			j = owner;
 
-		for (int j = owner + 1; j < query->npatterns; j++)
-			if (mask & (1U << j))
-				appendStringInfo(sql, " AND s%d.g%d_id OPERATOR(gql.=) s%d.g%d_id", owner, i, j, i);
+		while (j >= 0 && (j = next_binding_pattern(binding, j)) >= 0)
+			appendStringInfo(sql, " AND s%d.g%d_id OPERATOR(gql.=) s%d.g%d_id", owner, i, j, i);
 	}
 	if (query->match_mode == GQL_MATCH_DIFFERENT_EDGES)
 		for (int i = 1; i < query->npatterns; i++)
@@ -6627,7 +19282,7 @@ emit_composed_match(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const G
 		if (!fixed)
 		{
 			appendStringInfoString(sql, ", ");
-			emit_segmented_match_key(sql, pattern, bindings, bindings->count, true, 1U << i, false);
+			emit_segmented_match_key(sql, pattern, bindings, bindings->count, true, i, false);
 			appendStringInfoString(sql, " AS path_key");
 		}
 		if (dependencies == 0 || late)
@@ -6635,7 +19290,7 @@ emit_composed_match(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const G
 		else
 		{
 			appendStringInfo(sql, " FROM states%d AS own CROSS JOIN LATERAL (SELECT own.*", i);
-			emit_composed_bindings(sql, bindings, dependencies, 1U << i);
+			emit_composed_bindings(sql, bindings, dependencies, i);
 			appendStringInfoString(sql, ") AS p");
 		}
 		appendStringInfoString(sql, " WHERE ");
@@ -6652,7 +19307,7 @@ emit_composed_match(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const G
 	}
 	query->active_pattern = -1;
 	appendStringInfoString(sql, " CROSS JOIN LATERAL (SELECT true AS matched");
-	emit_composed_bindings(sql, bindings, available, 0);
+	emit_composed_bindings(sql, bindings, available, -1);
 	appendStringInfoString(sql, ") AS p WHERE ");
 	emit_composed_compatibility(sql, query, bindings, budget);
 	if (query->has_group_where)
@@ -6671,7 +19326,7 @@ emit_composed_match(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const G
 				continue;
 			query->active_pattern = i;
 			appendStringInfo(sql, " AND EXISTS (SELECT FROM (SELECT s%d.*", i);
-			emit_composed_bindings(sql, bindings, dependencies, 1U << i);
+			emit_composed_bindings(sql, bindings, dependencies, i);
 			appendStringInfoString(sql, ") AS p WHERE ");
 			emit_segmented_match_test(sql, query, plan, bindings, graph, graphid, terms[i]);
 			appendStringInfoChar(sql, ')');
@@ -6698,14 +19353,59 @@ emit_different_ids(StringInfo sql, int first, int second, bool *has_where)
 }
 
 static void
+emit_packed_identity(StringInfo sql, bool node, int binding, int origin, const char *row)
+{
+	appendStringInfo(sql, "(%s.%s[%d]).id", row, node ? "nodes" : "edges", binding - origin + 1);
+}
+
+static void
+begin_packed_distinct(StringInfo sql, bool *has_where)
+{
+	appendStringInfo(sql, "%s (SELECT pg_catalog.count(DISTINCT id) FROM pg_catalog.unnest(ARRAY[",
+					 *has_where ? " AND" : " WHERE");
+	*has_where = true;
+}
+
+static void
+end_packed_distinct(StringInfo sql)
+{
+	appendStringInfoString(sql, "]::gql.graphid[]) AS distinct_ids(id)) OPERATOR(pg_catalog.=) ");
+}
+
+static void
 emit_fixed_path_mode(StringInfo sql, const GqlPattern *pattern, GqlPathMode mode,
-					 int first_node, int last_node, bool distinct_edges, bool *has_where)
+					 int first_node, int last_node, bool distinct_edges, int packed_origin, bool *has_where)
 {
 	bool		trail = mode == GQL_PATH_TRAIL && !distinct_edges;
 	int			end = last_node + (trail ? 0 : 1);
 
 	if (!trail && mode != GQL_PATH_SIMPLE && mode != GQL_PATH_ACYCLIC)
 		return;
+	if (packed_origin >= 0)
+	{
+		if (end - first_node < 2)
+			return;
+		begin_packed_distinct(sql, has_where);
+		for (int i = first_node; i < end; i++)
+		{
+			if (i != first_node)
+				appendStringInfoString(sql, ", ");
+			emit_packed_identity(sql, !trail, trail ? pattern->edges[i].binding : pattern->nodes[i].binding,
+								 packed_origin, "packed");
+		}
+		end_packed_distinct(sql);
+		if (mode == GQL_PATH_SIMPLE)
+		{
+			appendStringInfoString(sql, "(CASE WHEN ");
+			emit_packed_identity(sql, true, pattern->nodes[first_node].binding, packed_origin, "packed");
+			appendStringInfoString(sql, " OPERATOR(gql.=) ");
+			emit_packed_identity(sql, true, pattern->nodes[last_node].binding, packed_origin, "packed");
+			appendStringInfo(sql, " THEN %d ELSE %d END)", end - first_node - 1, end - first_node);
+		}
+		else
+			appendStringInfo(sql, "%d", end - first_node);
+		return;
+	}
 	for (int j = first_node + 1; j < end; j++)
 		for (int i = first_node; i < j; i++)
 		{
@@ -6718,53 +19418,104 @@ emit_fixed_path_mode(StringInfo sql, const GqlPattern *pattern, GqlPathMode mode
 }
 
 static void
-emit_fixed_where(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphid, bool has_where)
+emit_fixed_where(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlPredicate *predicate,
+				 Oid graphid, bool *has_where, const GqlPackedProgramSource *packed)
 {
-	if (query->where == NULL)
+	if (predicate == NULL)
 		return;
-	appendStringInfoString(sql, has_where ? " AND " : " WHERE ");
-	emit_predicate(sql, query, plan, query->where, graphid, false, -1);
+	appendStringInfoString(sql, *has_where ? " AND " : " WHERE ");
+	emit_predicate_rows(sql, query, plan, predicate, graphid, false, -1, false, -1, NULL, packed);
+	*has_where = true;
 }
 
 static void
-emit_fixed_filters(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphid,
-				   bool has_where, int only_pattern, int skip_edge, int skip_node)
+emit_fixed_scalar_gate(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+					   int clause, Oid graphid, const char *present, const GqlPackedProgramSource *packed)
+{
+	GqlPredicate *where = clause < 0 ? query->where : query->match_clauses[clause].where;
+	int			first = clause <= 0 ? 0 : query->match_clauses[clause - 1].end;
+	int			end = clause < 0 ? query->npatterns : query->match_clauses[clause].end;
+	bool		inline_filters = false;
+
+	/* Guard even row-independent conditions on empty or null-extended inputs. */
+	appendStringInfo(sql, " WHERE CASE WHEN %s THEN (", present);
+	for (int i = first; i < end; i++)
+	{
+		ListCell   *cell;
+
+		foreach(cell, query->patterns[i].scalar_filters)
+		{
+			if (inline_filters)
+				appendStringInfoString(sql, " AND ");
+			else if (where != NULL)
+				appendStringInfoString(sql, "CASE WHEN (");
+			emit_predicate_rows(sql, query, plan, lfirst(cell), graphid, false, -1, false, -1, NULL, packed);
+			inline_filters = true;
+		}
+	}
+	if (where != NULL)
+	{
+		if (inline_filters)
+			appendStringInfoString(sql, ") THEN (");
+		emit_predicate_rows(sql, query, plan, where, graphid, false, -1, false, -1, NULL, packed);
+		if (inline_filters)
+			appendStringInfoString(sql, ") END");
+	}
+	appendStringInfoString(sql, ") END");
+}
+
+static void
+emit_fixed_pattern_filters(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphid,
+						   bool *has_where, int first, int end, bool distinct_edges,
+						   int only_pattern, int skip_edge, int skip_node,
+						   const GqlPackedProgramSource *packed)
 {
 	/* The single-statement INSERT fast path has only matched nodes. */
 	bool		match_edges = query->mutation != GQL_MUTATION_INSERT || query->insert != NULL;
-	bool		distinct_edges = query->match_mode == GQL_MATCH_DIFFERENT_EDGES;
-	int			previous_edges[GQL_QUERY_MAX_EDGE_TERMS];
+	int		   *previous_edges = NULL;
 	int			nprevious = 0;
+	int			packed_origin = query->batched_fixed_match ? query->patterns[0].nodes[0].binding : -1;
 
-	for (int i = 0; i < query->npatterns; i++)
+	if (distinct_edges && match_edges)
+	{
+		int			terms = 0;
+
+		for (int i = first; i < end; i++)
+			terms += query->patterns[i].nedges;
+		previous_edges = palloc_array(int, terms);
+	}
+	for (int i = first; i < end; i++)
 	{
 		const GqlPattern *pattern = &query->patterns[i];
 		ListCell   *cell;
 
-		if (only_pattern >= 0 && i != only_pattern)
-			continue;
 		if (match_edges)
 		{
 			emit_fixed_path_mode(sql, pattern, pattern->path_mode, 0, pattern->nedges,
-								 distinct_edges, &has_where);
+								 distinct_edges, packed_origin, has_where);
 			foreach(cell, pattern->local_modes)
 			{
 				const GqlPathModeRange *range = lfirst(cell);
 
 				emit_fixed_path_mode(sql, pattern, range->mode, range->first_node, range->last_node,
-									 distinct_edges || pattern->path_mode == GQL_PATH_TRAIL, &has_where);
+									 distinct_edges || pattern->path_mode == GQL_PATH_TRAIL, packed_origin, has_where);
 			}
 		}
 		for (int j = 0; j <= pattern->nedges; j++)
 		{
 			const GqlNodePattern *node = &pattern->nodes[j];
 
+			if (query->batched_fixed_match)
+			{
+				emit_fixed_where(sql, query, plan, node->predicate, graphid, has_where, packed);
+				continue;
+			}
 			if (node->binding == skip_node || !has_node_filter(node))
 				continue;
-			appendStringInfoString(sql, has_where ? " AND " : " WHERE ");
-			emit_node_filter(sql, query, plan, graphid, node, node->binding,
-							 bind_label_filter(plan, &node->labels, true), only_pattern);
-			has_where = true;
+			appendStringInfoString(sql, *has_where ? " AND " : " WHERE ");
+			emit_node_filter_rows(sql, query, plan, graphid, node, node->binding,
+								  bind_label_filter(plan, &node->labels, true), only_pattern, packed);
+			*has_where = true;
 		}
 		for (int j = 0; match_edges && j < pattern->nedges; j++)
 		{
@@ -6774,18 +19525,76 @@ emit_fixed_filters(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid grap
 				continue;
 			if (distinct_edges)
 			{
-				for (int k = 0; k < nprevious; k++)
-					emit_different_ids(sql, previous_edges[k], edge->binding, &has_where);
+				if (packed_origin < 0)
+					for (int k = 0; k < nprevious; k++)
+						emit_different_ids(sql, previous_edges[k], edge->binding, has_where);
 				previous_edges[nprevious++] = edge->binding;
+			}
+			if (query->batched_fixed_match)
+			{
+				emit_fixed_where(sql, query, plan, edge->predicate, graphid, has_where, packed);
+				continue;
 			}
 			if (!has_edge_filter(edge))
 				continue;
-			emit_edge_filter(sql, query, plan, graphid, edge, has_where ? " AND " : " WHERE ", only_pattern);
-			has_where = true;
+			emit_edge_filter_rows(sql, query, plan, graphid, edge, *has_where ? " AND " : " WHERE ",
+								  only_pattern, packed);
+			*has_where = true;
 		}
 	}
-	if (only_pattern < 0)
-		emit_fixed_where(sql, query, plan, graphid, has_where);
+	if (packed_origin >= 0 && nprevious > 1)
+	{
+		begin_packed_distinct(sql, has_where);
+		for (int i = 0; i < nprevious; i++)
+		{
+			if (i != 0)
+				appendStringInfoString(sql, ", ");
+			emit_packed_identity(sql, false, previous_edges[i], packed_origin, "packed");
+		}
+		end_packed_distinct(sql);
+		appendStringInfo(sql, "%d", nprevious);
+	}
+	if (previous_edges != NULL)
+		pfree(previous_edges);
+}
+
+static void
+emit_fixed_clause_filters(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphid,
+						  bool *has_where, int first_clause, int end_clause,
+						  const GqlPackedProgramSource *packed)
+{
+	int			first = first_clause == 0 ? 0 : query->match_clauses[first_clause - 1].end;
+
+	for (int i = first_clause; i < end_clause; i++)
+	{
+		const GqlMatchClause *clause = &query->match_clauses[i];
+
+		emit_fixed_pattern_filters(sql, query, plan, graphid, has_where, first, clause->end,
+								   clause->mode == GQL_MATCH_DIFFERENT_EDGES, -1, -1, -1, packed);
+		if (!clause->has_scalar_where)
+			emit_fixed_where(sql, query, plan, clause->where, graphid, has_where, packed);
+		first = clause->end;
+	}
+}
+
+static void
+emit_fixed_filters(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oid graphid,
+				   bool has_where, int only_pattern, int skip_edge, int skip_node,
+				   const GqlPackedProgramSource *packed)
+{
+	if (query->nmatch_clauses != 0)
+	{
+		Assert(!query->optional_chain && only_pattern < 0 && skip_edge < 0 && skip_node < 0);
+		/* Mandatory fixed clauses compose as filtered bag joins. */
+		emit_fixed_clause_filters(sql, query, plan, graphid, &has_where, 0, query->nmatch_clauses, packed);
+		return;
+	}
+	emit_fixed_pattern_filters(sql, query, plan, graphid, &has_where, Max(0, only_pattern),
+							   only_pattern < 0 ? query->npatterns : only_pattern + 1,
+							   query->match_mode == GQL_MATCH_DIFFERENT_EDGES,
+							   only_pattern, skip_edge, skip_node, packed);
+	if (only_pattern < 0 && !query->has_scalar_where)
+		emit_fixed_where(sql, query, plan, query->where, graphid, &has_where, packed);
 }
 
 static void
@@ -6806,7 +19615,11 @@ emit_literal_property_object(StringInfo sql, List *updates, const GqlQueryPlan *
 			appendStringInfoString(sql, ", ");
 		else
 			appendStringInfoString(sql, "pg_catalog.jsonb_build_object(");
-		appendStringInfo(sql, "$%d, $%d", update->target->argument, update->value->argument);
+		appendStringInfo(sql, "$%d, ", update->target->argument);
+		if (update->value->value.approximate)
+			appendStringInfo(sql, "gql._float_to_jsonb($%d)", update->value->argument);
+		else
+			appendStringInfo(sql, "$%d", update->value->argument);
 		patch = true;
 	}
 	if (patch)
@@ -6846,14 +19659,14 @@ emit_insert(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const char *gra
 			if (expr->kind != GQL_EXPR_ELEMENT || !expr->element_node || captured[expr->binding])
 				continue;
 			appendStringInfoString(sql, ", ");
-			emit_element_value(sql, query, plan, expr->binding, true, false, false);
+			emit_element_value(sql, query, plan, expr->element_graph, expr->binding, true, false, false);
 			appendStringInfo(sql, " AS node%d", expr->binding);
 			captured[expr->binding] = true;
 		}
 		appendStringInfo(sql, " FROM %s AS g0", nodes);
 		if (!same_node)
 			appendStringInfo(sql, " CROSS JOIN %s AS g2", nodes);
-		emit_fixed_filters(sql, query, plan, graphid, false, -1, -1, -1);
+		emit_fixed_filters(sql, query, plan, graphid, false, -1, -1, -1, NULL);
 		label = bind_label_filter(plan, &edge->labels, false);
 		appendStringInfo(sql,
 						 "), reserved AS (INSERT INTO %s (kind) SELECT 'e' FROM matched RETURNING id)"
@@ -6894,11 +19707,42 @@ typedef struct GqlInsertElement
 	int			group_properties_arg;
 } GqlInsertElement;
 
-typedef struct GqlScalarWriteSource
+typedef struct GqlScalarPrimaries
+{
+	StringInfoData sql;
+	int			count;
+} GqlScalarPrimaries;
+
+typedef struct GqlHybridInput
+{
+	GqlScalarExpr *value;
+	char	   *frame;
+	bool		jsonb;
+} GqlHybridInput;
+
+typedef struct GqlScalarSource
 {
 	const GqlQueryPlan *plan;
+	GqlQuery   *binding_query;
+	GqlQueryPlan *binding_plan;
+	const char *unit_row_guard;
+	const GqlPackedProgramSource *packed;
 	const GqlInsertElement *elements;
-} GqlScalarWriteSource;
+	const char *row_inputs;
+	const char *result_row;
+	const GqlQueryPlan *staged_result_plan;
+	GqlScalarPrimaries *arithmetic_inputs;
+	const List *hybrid_inputs;
+	bool		result_raw;
+	bool		grouped_unit_scalar;
+	bool		has_framed_inputs;
+	bool		compile_predicate_probes;
+	bool		case_operand_open;
+	bool		case_operand_untyped;
+	Oid			case_operand_type;
+	Oid			case_operand_family;
+	Oid			element_result_type;
+} GqlScalarSource;
 
 typedef struct GqlInsertPathImage
 {
@@ -6915,7 +19759,7 @@ insert_element_properties(const GqlInsertElement *element)
 }
 
 static void
-emit_write_match_value(StringInfo sql, const GqlExpr *source, const GqlScalarWriteSource *write)
+emit_write_match_value(StringInfo sql, const GqlExpr *source, const GqlScalarSource *write)
 {
 	const GqlInsertElement *insert_elements = write->elements;
 	const GqlInsertElement *element;
@@ -6958,7 +19802,7 @@ emit_write_match_value(StringInfo sql, const GqlExpr *source, const GqlScalarWri
 	column = element == NULL ? psprintf("g%d.%s", source->binding, field) : psprintf("$%d", arg);
 	Assert(element == NULL || arg > 0);
 	if (source->type != JSONBOID)
-		appendStringInfoString(sql, "pg_catalog.to_jsonb(");
+		emit_scalar_to_jsonb(sql, source->type);
 	if (source->kind == GQL_EXPR_ELEMENT_ID)
 		emit_element_id(sql, column);
 	else if (source->kind == GQL_EXPR_GRAPH_ID)
@@ -6967,10 +19811,10 @@ emit_write_match_value(StringInfo sql, const GqlExpr *source, const GqlScalarWri
 	{
 		if (source->label_negated)
 			appendStringInfoString(sql, "NOT ");
-		emit_label_filter(sql, source->label_filter, column, source->argument, source->label_node);
+		emit_label_filter(sql, source->label_filter, column, source->argument, source->label_node, false);
 	}
 	else if (property)
-		emit_property_expression(sql, column, source->argument, source->type);
+		emit_property_expression(sql, column, source->argument, source->type, false, false, NULL);
 	else
 		appendStringInfoString(sql, column);
 	if (source->type != JSONBOID)
@@ -6979,7 +19823,7 @@ emit_write_match_value(StringInfo sql, const GqlExpr *source, const GqlScalarWri
 }
 
 static void
-emit_member_reference(StringInfo sql, const GqlExpr *ref, Oid type)
+emit_member_reference(StringInfo sql, const GqlExpr *ref, Oid type, bool request)
 {
 	int			index = ref->group_column;
 	char		alias[16];
@@ -6990,7 +19834,7 @@ emit_member_reference(StringInfo sql, const GqlExpr *ref, Oid type)
 	{
 		case GQL_EXPR_PROPERTY:
 			column = psprintf("%s.properties", alias);
-			emit_property_expression(sql, column, ref->argument, type);
+			emit_property_expression(sql, column, ref->argument, type, false, request, NULL);
 			pfree(column);
 			break;
 		case GQL_EXPR_ELEMENT_ID:
@@ -7010,7 +19854,7 @@ emit_member_reference(StringInfo sql, const GqlExpr *ref, Oid type)
 		case GQL_EXPR_LABELED:
 			column = psprintf("%s.%s", alias, ref->label_node ? "labels" : "label");
 			appendStringInfoString(sql, ref->label_negated ? "(NOT " : "(");
-			emit_label_filter(sql, ref->label_filter, column, ref->argument, ref->label_node);
+			emit_label_filter(sql, ref->label_filter, column, ref->argument, ref->label_node, false);
 			appendStringInfoChar(sql, ')');
 			pfree(column);
 			break;
@@ -7020,45 +19864,1976 @@ emit_member_reference(StringInfo sql, const GqlExpr *ref, Oid type)
 }
 
 static void emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
-							  const GqlScalarWriteSource *write, bool conditional);
+							  const GqlScalarSource *source, bool conditional);
+static void emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
+							 const GqlScalarSource *source, bool conditional, Oid type);
+static void emit_scalar_conditional(StringInfo sql, const GqlScalarExpr *expr,
+									const GqlScalarSource *source, bool conditional, Oid type);
+static bool scalar_is_float(const GqlScalarExpr *expr, const GqlScalarSource *source);
+static bool scalar_operand_is_open(const GqlScalarExpr *expr, const GqlScalarSource *source);
+static bool emit_native_predicate_program(StringInfo sql, const GqlScalarExpr *expr,
+										  const GqlScalarSource *source);
+
+static bool
+emit_hybrid_input(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source, Oid type)
+{
+	ListCell   *cell;
+
+	if (source == NULL)
+		return false;
+	foreach(cell, source->hybrid_inputs)
+	{
+		const GqlHybridInput *input = lfirst(cell);
+		bool		jsonb = type == JSONBOID;
+
+		if (input->value != expr)
+			continue;
+		if (scalar_natural_type(expr) == gql_type_oid("graphid"))
+		{
+			if (jsonb)
+				appendStringInfo(sql, "pg_catalog.to_jsonb((%s)::pg_catalog.int8)", input->frame);
+			else if (type == INT8OID)
+				appendStringInfo(sql, "(%s)::pg_catalog.int8", input->frame);
+			else if (type == gql_type_oid("graphid"))
+				appendStringInfo(sql, "(%s)::gql.graphid", input->frame);
+			else
+				return false;
+			return true;
+		}
+		if (input->jsonb)
+		{
+			if (!jsonb)
+				return false;
+			appendStringInfoString(sql, input->frame);
+			return true;
+		}
+		if (jsonb)
+		{
+			type = scalar_natural_type(expr);
+			if (!OidIsValid(type))
+				type = BOOLOID;
+			if (OidIsValid(element_reference_type(type)))
+			{
+				appendStringInfo(sql, "pg_catalog.to_jsonb((%s)::%s)",
+								 input->frame, format_type_be_qualified(type));
+				return true;
+			}
+			emit_scalar_to_jsonb(sql, type);
+		}
+		if (type == gql_type_oid("property_scalar"))
+			appendStringInfoString(sql, input->frame);
+		else if (OidIsValid(element_reference_type(type)))
+			appendStringInfo(sql, "(%s)::%s", input->frame, format_type_be_qualified(type));
+		else if (type == BOOLOID)
+			appendStringInfo(sql, "gql._property_scalar_boolean(%s, true)", input->frame);
+		else if (type == FLOAT8OID)
+			appendStringInfo(sql, "gql._property_scalar_float(%s, true)", input->frame);
+		else if (type == TEXTOID)
+			appendStringInfo(sql, "pg_catalog.convert_from((gql.unpack_property_scalar(%s)).utf8, 'UTF8')"
+							 " COLLATE pg_catalog.\"C\"", input->frame);
+		else if (supported_numeric_type(type))
+		{
+			appendStringInfo(sql, "gql._property_scalar_numeric(%s, true)", input->frame);
+			if (type != NUMERICOID)
+				appendStringInfo(sql, "::%s", format_type_be_qualified(type));
+		}
+		else
+			elog(ERROR, "unsupported GQL hybrid input type %u", type);
+		if (jsonb)
+			appendStringInfoChar(sql, ')');
+		return true;
+	}
+	return false;
+}
+
+static void
+emit_plain_scalar_input(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	appendStringInfo(sql, source->has_framed_inputs ? "(%s).plain_values[%d]" : "%s[%d]",
+					 source->row_inputs, expr->argument);
+}
+
+static void
+emit_required_scalar(StringInfo sql, const GqlScalarExpr *expr,
+					 const GqlScalarSource *source, bool conditional, Oid type)
+{
+	if (expr->request_semantics && scalar_natural_type(expr) == JSONBOID &&
+		!scalar_operand_is_open(expr, source))
+	{
+		appendStringInfoString(sql, "gql._cure_property(");
+		emit_scalar_value(sql, expr, source, conditional);
+		emit_property_cast_suffix(sql, type, false);
+	}
+	else
+		emit_scalar_cast(sql, expr, source, conditional, type);
+}
+
+static void
+emit_scalar_parameter(StringInfo sql, const GqlScalarExpr *expr, bool conditional)
+{
+	if (expr->value.occurrence_sql != NULL)
+	{
+		appendStringInfoString(sql, expr->value.occurrence_sql);
+		return;
+	}
+	/* An initplan parameter prevents eager folding of a skipped CASE arm. */
+	appendStringInfo(sql, conditional ? "(SELECT $%d)" : "$%d", expr->argument);
+}
+
+static void
+emit_scalar_boolean(StringInfo sql, const GqlScalarExpr *expr,
+					const GqlScalarSource *source, bool conditional)
+{
+	check_boolean_operand(expr);
+	emit_required_scalar(sql, expr, source, conditional, BOOLOID);
+}
+
+static void
+emit_numeric_frame_operand(StringInfo sql, const GqlScalarExpr *expr,
+						   const GqlScalarSource *source, bool conditional)
+{
+	Oid			natural = scalar_natural_type(expr);
+	Oid			type = scalar_operator_type(expr);
+
+	if (scalar_operand_is_open(expr, source))
+	{
+		emit_scalar_cast(sql, expr, source, conditional, gql_type_oid("property_scalar"));
+		return;
+	}
+	if (scalar_is_float(expr, source) || type == INT4OID)
+	{
+		appendStringInfoString(sql, "gql.pack_property_scalar(");
+		emit_scalar_cast(sql, expr, source, conditional,
+						 scalar_is_float(expr, source) ? FLOAT8OID : INT4OID);
+	}
+	else
+	{
+		Oid			target = supported_numeric_type(natural) ? NUMERICOID : JSONBOID;
+
+		appendStringInfoString(sql, "gql._pack_exact_scalar(");
+		emit_scalar_cast(sql, expr, source, conditional, target);
+		if (target == JSONBOID)
+		{
+			emit_request_diagnostics_end(sql, expr->request_semantics);
+			return;
+		}
+	}
+	appendStringInfoChar(sql, ')');
+}
+
+typedef enum GqlArithmeticOperand
+{
+	GQL_ARITHMETIC_REQUIRED,
+	GQL_ARITHMETIC_CAST,
+	GQL_ARITHMETIC_FRAME
+} GqlArithmeticOperand;
+
+static void
+emit_numeric_operand(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source,
+					 bool conditional, Oid type, GqlArithmeticOperand operand)
+{
+	if (operand == GQL_ARITHMETIC_REQUIRED)
+		emit_required_scalar(sql, expr, source, conditional, type);
+	else if (operand == GQL_ARITHMETIC_FRAME)
+		emit_numeric_frame_operand(sql, expr, source, conditional);
+	else
+		emit_scalar_cast(sql, expr, source, conditional, type);
+}
+
+static void
+emit_arithmetic_raw_json(StringInfo sql, const GqlScalarExpr *expr,
+						 const GqlScalarSource *source, bool conditional)
+{
+	appendStringInfoString(sql, "NULLIF(");
+	emit_scalar_value(sql, expr, source, conditional);
+	appendStringInfoString(sql, ", 'null'::pg_catalog.jsonb)");
+}
+
+static void
+emit_arithmetic_operand(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source,
+						bool conditional, Oid type, GqlArithmeticOperand operand, bool recursive_expression)
+{
+	GqlScalarPrimaries *inputs = source != NULL ? source->arithmetic_inputs : NULL;
+
+	if (inputs == NULL || (!recursive_expression && unparenthesized_arithmetic(expr)))
+		emit_numeric_operand(sql, expr, source, conditional, type, operand);
+	else
+	{
+		GqlScalarSource independent = *source;
+		bool		raw;
+
+		independent.arithmetic_inputs = NULL;
+		if (recursive_expression)
+		{
+			/* The left numeric value expression of + or - is a separate scope. */
+			emit_numeric_operand(sql, expr, &independent, conditional, type, operand);
+			return;
+		}
+		raw = expr->request_semantics && operand != GQL_ARITHMETIC_CAST &&
+			scalar_natural_type(expr) == JSONBOID && !scalar_operand_is_open(expr, source);
+		if (inputs->count++ != 0)
+			appendStringInfoString(&inputs->sql, ", ");
+		if (raw)
+			emit_arithmetic_raw_json(&inputs->sql, expr, &independent, conditional);
+		else
+			emit_numeric_operand(&inputs->sql, expr, &independent, conditional, type, operand);
+		appendStringInfo(&inputs->sql, " AS p%d", inputs->count);
+		/* Coerce the raw primary only once the guarded operator is reached. */
+		if (raw)
+			appendStringInfoString(sql, operand == GQL_ARITHMETIC_FRAME ?
+								   "gql._pack_exact_scalar(" : "gql._cure_property(");
+		appendStringInfo(sql, "numeric_primaries.p%d", inputs->count);
+		if (raw)
+		{
+			if (operand == GQL_ARITHMETIC_FRAME)
+				emit_request_diagnostics_end(sql, true);
+			else
+				emit_property_cast_suffix(sql, type, false);
+		}
+	}
+}
+
+static void
+emit_arithmetic_operator(StringInfo sql, const GqlScalarExpr *expr)
+{
+	if (expr->arithmetic_op_sql != NULL)
+		appendStringInfo(sql, ", %s", expr->arithmetic_op_sql);
+	else
+		appendStringInfo(sql, ", %d", expr->kind);
+}
+
+static void
+emit_scalar_arithmetic_body(StringInfo sql, const GqlScalarExpr *expr,
+							const GqlScalarSource *source, bool conditional, Oid type)
+{
+	const char *op = expr->kind == GQL_SCALAR_ADD ? "+" :
+		expr->kind == GQL_SCALAR_SUBTRACT ? "-" :
+		expr->kind == GQL_SCALAR_MULTIPLY ? "*" : "/";
+	bool		recursive_left = arithmetic_has_recursive_left(expr);
+	bool		left_open = scalar_operand_is_open(expr->left, source);
+	bool		right_open = expr->right != NULL && scalar_operand_is_open(expr->right, source);
+	bool		legacy_exact = expr->request_semantics && type == NUMERICOID;
+	bool		left_cure = left_open || (legacy_exact && arithmetic_raw_json(expr->left));
+	bool		right_cure = right_open || (legacy_exact && arithmetic_raw_json(expr->right));
+	bool		left_first = expr->request_semantics && recursive_left && type == FLOAT8OID &&
+		!scalar_is_float(expr->left, source) && scalar_is_float(expr->right, source);
+
+	Assert(expr->arithmetic_op_sql == NULL || (expr->request_semantics && expr->right != NULL));
+	check_arithmetic_operand(expr->left);
+	check_arithmetic_operand(expr->right);
+	if (expr->right == NULL && (expr->open_value || left_cure))
+	{
+		Assert(type == NUMERICOID || type == gql_type_oid("property_scalar"));
+		if (legacy_exact)
+			appendStringInfoString(sql, "gql._property_scalar_numeric(");
+		appendStringInfoString(sql, "gql._property_scalar_sign(");
+		emit_arithmetic_operand(sql, expr->left, source, conditional, InvalidOid, GQL_ARITHMETIC_FRAME, false);
+		appendStringInfo(sql, ", %s", expr->kind == GQL_SCALAR_SUBTRACT ? "true" : "false");
+		emit_request_diagnostics_end(sql, expr->request_semantics);
+		if (legacy_exact)
+			emit_request_diagnostics_end(sql, true);
+		return;
+	}
+	if (expr->request_semantics && expr->right == NULL &&
+		expr->kind == GQL_SCALAR_SUBTRACT && (type == INT4OID || type == INT8OID))
+	{
+		appendStringInfoString(sql, "gql._request_integer_negate(");
+		emit_arithmetic_operand(sql, expr->left, source, conditional, type, GQL_ARITHMETIC_REQUIRED, false);
+		appendStringInfoChar(sql, ')');
+		return;
+	}
+	/* A right FLOAT term must not run ahead of the independent additive left side. */
+	if (expr->right != NULL && (left_cure || right_cure || left_first))
+	{
+		Assert(type == NUMERICOID || type == FLOAT8OID || type == gql_type_oid("property_scalar"));
+		if (type == FLOAT8OID)
+			appendStringInfoString(sql, "gql._property_scalar_float(");
+		else if (legacy_exact)
+			appendStringInfoString(sql, "gql._property_scalar_numeric(");
+		appendStringInfoString(sql, "gql._property_scalar_arithmetic(");
+		emit_arithmetic_operand(sql, expr->left, source, conditional, InvalidOid,
+								GQL_ARITHMETIC_FRAME, recursive_left);
+		appendStringInfoString(sql, ", ");
+		emit_arithmetic_operand(sql, expr->right, source, conditional, InvalidOid, GQL_ARITHMETIC_FRAME, false);
+		emit_arithmetic_operator(sql, expr);
+		if (expr->request_semantics)
+			appendStringInfo(sql, ", true, %s, %s", left_cure ? "true" : "false", right_cure ? "true" : "false");
+		appendStringInfoChar(sql, ')');
+		if (type == FLOAT8OID || legacy_exact)
+			emit_request_diagnostics_end(sql, expr->request_semantics);
+		return;
+	}
+	if (type == FLOAT8OID && expr->right != NULL)
+	{
+		bool		left_float = scalar_is_float(expr->left, source);
+		bool		right_float = scalar_is_float(expr->right, source);
+
+		if (left_float != right_float)
+		{
+			/* Don't round the exact operand before the operation. */
+			appendStringInfoString(sql, "gql._float_exact_arithmetic(");
+			emit_arithmetic_operand(sql, left_float ? expr->left : expr->right,
+									source, conditional, FLOAT8OID, GQL_ARITHMETIC_CAST,
+									recursive_left && left_float);
+			appendStringInfoString(sql, ", ");
+			emit_arithmetic_operand(sql, left_float ? expr->right : expr->left,
+									source, conditional, NUMERICOID, GQL_ARITHMETIC_REQUIRED,
+									recursive_left && !left_float);
+			emit_arithmetic_operator(sql, expr);
+			appendStringInfo(sql, ", %s", left_float ? "true" : "false");
+			emit_request_diagnostics_end(sql, expr->request_semantics);
+			return;
+		}
+		if (expr->request_semantics)
+		{
+			appendStringInfoString(sql, "gql._request_float_arithmetic(");
+			emit_arithmetic_operand(sql, expr->left, source, conditional, type, GQL_ARITHMETIC_REQUIRED, recursive_left);
+			appendStringInfoString(sql, ", ");
+			emit_arithmetic_operand(sql, expr->right, source, conditional, type, GQL_ARITHMETIC_REQUIRED, false);
+			emit_arithmetic_operator(sql, expr);
+			appendStringInfoChar(sql, ')');
+			return;
+		}
+	}
+	if (type == NUMERICOID && expr->right != NULL &&
+		(expr->request_semantics || expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE))
+	{
+		appendStringInfoString(sql, expr->request_semantics ? "gql._request_exact_arithmetic(" :
+							   expr->kind == GQL_SCALAR_MULTIPLY ?
+							   "gql._multiply_exact(" : "gql._divide_exact(");
+		emit_arithmetic_operand(sql, expr->left, source, conditional, type, GQL_ARITHMETIC_REQUIRED, recursive_left);
+		appendStringInfoString(sql, ", ");
+		emit_arithmetic_operand(sql, expr->right, source, conditional, type, GQL_ARITHMETIC_REQUIRED, false);
+		if (expr->request_semantics)
+			emit_arithmetic_operator(sql, expr);
+		appendStringInfoChar(sql, ')');
+		return;
+	}
+	Assert(expr->arithmetic_op_sql == NULL);
+	appendStringInfoChar(sql, '(');
+	if (expr->right == NULL && expr->kind == GQL_SCALAR_SUBTRACT)
+		appendStringInfoString(sql, "OPERATOR(pg_catalog.-) ");
+	emit_arithmetic_operand(sql, expr->left, source, conditional, type, GQL_ARITHMETIC_REQUIRED, recursive_left);
+	if (expr->right != NULL)
+	{
+		appendStringInfo(sql, " OPERATOR(pg_catalog.%s) ", op);
+		emit_arithmetic_operand(sql, expr->right, source, conditional, type, GQL_ARITHMETIC_REQUIRED, false);
+	}
+	appendStringInfoChar(sql, ')');
+}
+
+static bool
+exact_numeric_literal(const GqlScalarExpr *expr)
+{
+	return expr->kind == GQL_SCALAR_LITERAL && expr->value.parameter == NULL &&
+		scalar_natural_type(expr) == NUMERICOID;
+}
+
+static bool
+exact_literal_additive_chain(const GqlScalarExpr *expr)
+{
+	while (arithmetic_has_recursive_left(expr))
+	{
+		/* A bound exact NULL still guards the preceding value expression. */
+		if (!exact_numeric_literal(expr->right) || expr->right->value.bound_isnull)
+			return false;
+		expr = expr->left;
+	}
+	return exact_numeric_literal(expr);
+}
+
+static void
+emit_exists_arithmetic_inputs(StringInfo sql, const GqlScalarExpr *expr,
+							  const GqlScalarSource *source, bool conditional, bool exact, bool *first)
+{
+	check_stack_depth();
+	if (expr->kind == GQL_SCALAR_REFERENCE)
+	{
+		if (!*first)
+			appendStringInfoString(sql, ", ");
+		*first = false;
+		if (exact)
+		{
+			/* Conversion of raw JSONB must wait until the term that contains it is reached. */
+			Assert(expr->reference->type == JSONBOID);
+			if (source != NULL && source->binding_query != NULL)
+			{
+				if (!emit_packed_property(sql, source->binding_plan, expr->reference, source->packed, true))
+					emit_expression(sql, source->binding_query, source->binding_plan, expr->reference,
+									false, NULL, -1, true);
+			}
+			else if (source != NULL && source->row_inputs != NULL)
+				emit_plain_scalar_input(sql, expr, source);
+			else
+				elog(ERROR, "GQL arithmetic property has no matched input");
+		}
+		else
+		{
+			appendStringInfoString(sql, "gql.property_scalar_send(");
+			emit_numeric_frame_operand(sql, expr, source, conditional);
+			appendStringInfoChar(sql, ')');
+		}
+	}
+	else if (expr->kind != GQL_SCALAR_LITERAL)
+	{
+		emit_exists_arithmetic_inputs(sql, expr->left, source, conditional, exact, first);
+		if (expr->right != NULL)
+			emit_exists_arithmetic_inputs(sql, expr->right, source, conditional, exact, first);
+	}
+}
+
+static void
+emit_arithmetic_guard_end(StringInfo sql, const GqlScalarPrimaries *inputs, bool guard_result)
+{
+	Assert(inputs->count > 0);
+	appendStringInfo(sql, "%s FROM (SELECT %s OFFSET 0) AS numeric_primaries"
+					 " CROSS JOIN LATERAL (SELECT ", guard_result ? " END" : "", inputs->sql.data);
+	for (int i = 1; i <= inputs->count; i++)
+		appendStringInfo(sql, "%snumeric_primaries.p%d IS NOT NULL", i == 1 ? "" : " AND ", i);
+	appendStringInfoString(sql, " AS ready) AS numeric_guard)");
+}
+
+static void emit_open_conditional_result(StringInfo sql, const GqlScalarExpr *expr,
+										 const GqlScalarSource *source, bool conditional, Oid type);
+
+static void
+emit_lazy_arithmetic_json_leaf(StringInfo sql, const GqlScalarExpr *expr,
+							   const GqlScalarSource *source)
+{
+	GqlExpr    *ref = expr->reference;
+
+	Assert(expr->kind == GQL_SCALAR_REFERENCE && ref->kind == GQL_EXPR_PROPERTY);
+	if (source->binding_query != NULL)
+	{
+		if (!emit_packed_property(sql, source->binding_plan, ref, source->packed, true))
+			emit_expression(sql, source->binding_query, source->binding_plan, ref, false, NULL, -1, true);
+	}
+	else if (source->staged_result_plan != NULL)
+	{
+		if (ref->staged_input_sql != NULL)
+			appendStringInfo(sql, "(%s)", ref->staged_input_sql);
+		else if (source->grouped_unit_scalar)
+			appendStringInfo(sql, "pg_catalog.any_value(i.c%d)", expr->argument);
+		else
+			appendStringInfo(sql, "i.c%d", expr->argument);
+	}
+	else if (source->row_inputs != NULL)
+		emit_plain_scalar_input(sql, expr, source);
+	else if (source->result_row != NULL)
+		appendStringInfo(sql, "%s.c%d", source->result_row, expr->argument);
+	else
+		elog(ERROR, "GQL arithmetic property has no matched input");
+}
+
+static void
+emit_lazy_additive_replay(StringInfo sql, const GqlScalarExpr *expr,
+						  const GqlScalarSource *source, Oid type)
+{
+	const GqlArithmeticProgramInputs *inputs = expr->arithmetic_leaf_inputs;
+	GqlScalarSource independent = source != NULL ? *source : (GqlScalarSource) {0};
+	Oid			frame_type = gql_type_oid("property_scalar");
+	bool		open = type == frame_type;
+	ListCell   *cell;
+
+	independent.arithmetic_inputs = NULL;
+	if (!open)
+		appendStringInfoString(sql, type == FLOAT8OID ?
+							   "gql._property_scalar_float(" : "gql._property_scalar_numeric(");
+	/* Only leaf values travel through SQL; choice and arithmetic evaluation are deferred. */
+	appendStringInfo(sql, "gql._eval_scalar_properties($%d, ROW(), ARRAY[", expr->argument);
+	foreach(cell, inputs->raw_json)
+	{
+		if (foreach_current_index(cell) != 0)
+			appendStringInfoString(sql, ", ");
+		emit_lazy_arithmetic_json_leaf(sql, lfirst(cell), &independent);
+	}
+	appendStringInfoString(sql, "]::pg_catalog.jsonb[], ARRAY[");
+	foreach(cell, inputs->frames)
+	{
+		if (foreach_current_index(cell) != 0)
+			appendStringInfoString(sql, ", ");
+		appendStringInfoString(sql, "gql.property_scalar_send(");
+		emit_open_conditional_result(sql, lfirst(cell), &independent, true, frame_type);
+		appendStringInfoChar(sql, ')');
+	}
+	appendStringInfoString(sql, "]::pg_catalog.bytea[])");
+	if (!open)
+		emit_request_diagnostics_end(sql, true);
+}
+
+static void
+emit_arithmetic_replay(StringInfo sql, const GqlScalarExpr *expr,
+					   const GqlScalarSource *source, bool conditional, Oid type)
+{
+	bool		product = captured_product(expr);
+	bool		open = type == gql_type_oid("property_scalar");
+	const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
+	bool		raw[GQL_MAX_CAPTURED_PRIMARIES];
+	int			first_index = 0;
+	int			count = 0;
+	GqlScalarPrimaries local = {0};
+	GqlScalarPrimaries *guard = product && source != NULL ? source->arithmetic_inputs : NULL;
+	GqlScalarSource independent = source != NULL ? *source : (GqlScalarSource) {0};
+	bool		first = true;
+	bool		guard_seed_only = false;
+
+	Assert(open || type == NUMERICOID || type == FLOAT8OID);
+	if (expr->captured_lazy_rhs)
+	{
+		emit_lazy_additive_replay(sql, expr, source, type);
+		return;
+	}
+	independent.arithmetic_inputs = NULL;
+	if (expr->captured_rhs_count > 0)
+	{
+		count = captured_arithmetic_primaries(expr, primaries, NULL);
+		if (!product)
+		{
+			guard_seed_only = count > expr->captured_rhs_count;
+			for (int i = 0; i < count && !guard_seed_only; i++)
+				guard_seed_only = captured_primary_has_sign(primaries[i]);
+		}
+		if (guard == NULL)
+		{
+			guard = &local;
+			initStringInfo(&local.sql);
+			appendStringInfoString(sql, guard_seed_only ? "(SELECT " :
+								   "(SELECT CASE WHEN numeric_guard.ready THEN ");
+		}
+		first_index = guard->count + 1;
+		for (int i = 0; i < count; i++)
+		{
+			const GqlScalarExpr *operand = captured_primary_input(primaries[i]);
+
+			check_arithmetic_operand(operand);
+			raw[i] = arithmetic_raw_json(operand);
+			if (guard->count++ != 0)
+				appendStringInfoString(&guard->sql, ", ");
+			if (raw[i])
+				emit_arithmetic_raw_json(&guard->sql, operand, &independent, conditional);
+			else
+			{
+				appendStringInfoString(&guard->sql, "gql.property_scalar_send(");
+				emit_numeric_frame_operand(&guard->sql, operand, &independent, conditional);
+				appendStringInfoChar(&guard->sql, ')');
+			}
+			appendStringInfo(&guard->sql, " AS p%d", guard->count);
+		}
+	}
+	if (!open)
+		appendStringInfoString(sql, type == FLOAT8OID ?
+							   "gql._property_scalar_float(" : "gql._property_scalar_numeric(");
+	appendStringInfo(sql, "gql._eval_scalar_properties($%d, ROW(), ARRAY[", expr->argument);
+	for (int i = 0; i < count; i++)
+		if (raw[i])
+		{
+			appendStringInfo(sql, "%snumeric_primaries.p%d", first ? "" : ", ", first_index + i);
+			first = false;
+		}
+	appendStringInfoString(sql, "]::pg_catalog.jsonb[], ARRAY[");
+	first = product;
+	if (!product)
+	{
+		check_arithmetic_operand(expr->left);
+		if (guard_seed_only)
+			appendStringInfoString(sql, "CASE WHEN numeric_guard.ready THEN ");
+		appendStringInfoString(sql, "gql.property_scalar_send(");
+		emit_numeric_frame_operand(sql, expr->left, &independent, count > 0 || conditional);
+		appendStringInfoChar(sql, ')');
+		if (guard_seed_only)
+			appendStringInfoString(sql, " END");
+	}
+	for (int i = 0; i < count; i++)
+		if (!raw[i])
+		{
+			appendStringInfo(sql, "%snumeric_primaries.p%d", first ? "" : ", ", first_index + i);
+			first = false;
+		}
+	appendStringInfoString(sql, "]::pg_catalog.bytea[])");
+	if (!open)
+		emit_request_diagnostics_end(sql, true);
+	if (guard == &local)
+	{
+		emit_arithmetic_guard_end(sql, &local, !guard_seed_only);
+		pfree(local.sql.data);
+	}
+}
+
+static void
+emit_scalar_arithmetic(StringInfo sql, const GqlScalarExpr *expr,
+					   const GqlScalarSource *source, bool conditional, Oid type)
+{
+	if (expr->arithmetic_steps != NULL)
+	{
+		emit_arithmetic_replay(sql, expr, source, conditional, type);
+		return;
+	}
+	if (expr->arithmetic_program_sql != NULL)
+	{
+		bool		exact = type == NUMERICOID;
+		bool		first = true;
+
+		Assert(exact || type == gql_type_oid("property_scalar"));
+		if (exact)
+			appendStringInfoString(sql, "gql._property_scalar_numeric(");
+		appendStringInfo(sql, "gql._eval_scalar_properties(%s, ROW(), %s", expr->arithmetic_program_sql,
+						 exact ? "ARRAY[" : "ARRAY[]::pg_catalog.jsonb[], ARRAY[");
+		emit_exists_arithmetic_inputs(sql, expr, source, conditional, exact, &first);
+		Assert(!first || exact);
+		appendStringInfoString(sql, exact ? "]::pg_catalog.jsonb[], ARRAY[]::pg_catalog.bytea[])" :
+							   "]::pg_catalog.bytea[])");
+		if (exact)
+			emit_request_diagnostics_end(sql, expr->request_semantics);
+		return;
+	}
+	if (!expr->request_semantics || (source != NULL && source->arithmetic_inputs != NULL) ||
+		expr->right == NULL ||
+		((expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE) &&
+		 expr->left->kind == GQL_SCALAR_LITERAL && expr->right->kind == GQL_SCALAR_LITERAL))
+	{
+		emit_scalar_arithmetic_body(sql, expr, source, conditional, type);
+		return;
+	}
+	else if (type == NUMERICOID && arithmetic_has_recursive_left(expr) &&
+			 exact_literal_additive_chain(expr))
+	{
+		/* A literal-only sum does not need a nested query per material primary. */
+		emit_scalar_arithmetic_body(sql, expr, source, true, type);
+	}
+	else
+	{
+		GqlScalarSource scoped = source != NULL ? *source : (GqlScalarSource) {0};
+		GqlScalarPrimaries inputs = {0};
+
+		/* Evaluate the simply contained primaries once before their operators (§20.21). */
+		initStringInfo(&inputs.sql);
+		scoped.arithmetic_inputs = &inputs;
+		appendStringInfoString(sql, "(SELECT CASE WHEN numeric_guard.ready THEN ");
+		emit_scalar_arithmetic_body(sql, expr, &scoped, true, type);
+		emit_arithmetic_guard_end(sql, &inputs, true);
+		pfree(inputs.sql.data);
+	}
+}
+
+static bool
+scalar_is_float(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	if (expr->kind == GQL_SCALAR_CASE_OPERAND)
+		return source != NULL && source->case_operand_type == FLOAT8OID;
+	return scalar_operator_type(expr) == FLOAT8OID;
+}
+
+static bool
+scalar_operand_is_open(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	return scalar_is_open_value(expr) ||
+		(expr->kind == GQL_SCALAR_CASE_OPERAND && source != NULL && source->case_operand_open);
+}
+
+static bool
+scalar_operand_is_framed_string(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	if (expr->kind == GQL_SCALAR_CASE_OPERAND)
+		return source != NULL && !source->case_operand_open &&
+			source->case_operand_type == gql_type_oid("property_scalar");
+	return scalar_is_framed_string(expr);
+}
+
+static Oid
+scalar_operand_family(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	if (expr->kind == GQL_SCALAR_CASE_OPERAND && source != NULL)
+		return source->case_operand_family;
+	return scalar_builtin_family(expr);
+}
+
+static void
+emit_framed_string_operand(StringInfo sql, const GqlScalarExpr *expr,
+						   const GqlScalarSource *source, bool conditional, Oid type)
+{
+	bool		frame = scalar_operand_is_open(expr, source) || scalar_operand_is_framed_string(expr, source);
+
+	if (frame)
+	{
+		emit_scalar_cast(sql, expr, source, conditional, type);
+		return;
+	}
+	appendStringInfoString(sql, "gql.pack_property_scalar(pg_catalog.convert_to(");
+	emit_required_scalar(sql, expr, source, conditional, TEXTOID);
+	appendStringInfoString(sql, ", 'UTF8'))");
+}
+
+static void
+emit_scalar_string_operand(StringInfo sql, const GqlScalarExpr *expr,
+						   const GqlScalarSource *source, bool conditional, Oid type)
+{
+	check_string_operand(expr, scalar_operand_family(expr, source));
+	if (type == TEXTOID)
+		emit_required_scalar(sql, expr, source, conditional, type);
+	else
+		emit_framed_string_operand(sql, expr, source, conditional, type);
+}
+
+static void
+emit_scalar_string_primary(StringInfo sql, const GqlScalarExpr *expr,
+						   const GqlScalarSource *source, bool conditional, Oid type)
+{
+	bool		check = expr->request_semantics && type != TEXTOID && scalar_operand_is_open(expr, source);
+
+	if (check)
+		appendStringInfoString(sql, "gql._require_property_string(");
+	emit_scalar_string_operand(sql, expr, source, conditional, type);
+	if (check)
+		appendStringInfoChar(sql, ')');
+}
+
+static void
+emit_concat_operand(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source,
+					bool conditional, Oid type, GqlScalarPrimaries *inputs)
+{
+	if (inputs == NULL)
+		emit_scalar_string_operand(sql, expr, source, conditional, type);
+	else
+	{
+		if (inputs->count++ != 0)
+			appendStringInfoString(&inputs->sql, ", ");
+		emit_scalar_string_primary(&inputs->sql, expr, source, conditional, type);
+		appendStringInfo(&inputs->sql, " AS p%d", inputs->count);
+		appendStringInfo(sql, "string_primaries.p%d", inputs->count);
+	}
+}
+
+static void
+emit_concat_body(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source,
+				 bool conditional, Oid type, GqlScalarPrimaries *inputs)
+{
+	check_stack_depth();
+	if (expr->concat_steps != NULL)
+	{
+		Assert(inputs != NULL && type == gql_type_oid("property_scalar"));
+		appendStringInfo(sql, "gql._eval_scalar_properties($%d, ROW(), ARRAY[]::pg_catalog.jsonb[],"
+						 " ARRAY[gql.property_scalar_send(", expr->argument);
+	}
+	else
+		appendStringInfoString(sql, type == TEXTOID ? "gql._string_concat(" : "gql._property_string_concat(");
+	if (inputs != NULL && unparenthesized_concat(expr->left))
+		emit_concat_body(sql, expr->left, source, conditional, type, inputs);
+	else
+		emit_concat_operand(sql, expr->left, source, conditional, type, inputs);
+	if (expr->concat_steps != NULL)
+	{
+		const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
+
+		captured_concat_roster(expr, primaries);
+		for (int i = 0; i < expr->concat_rhs_count; i++)
+		{
+			appendStringInfoString(sql, "), gql.property_scalar_send(");
+			emit_concat_operand(sql, primaries[i], source, conditional, type, inputs);
+		}
+		appendStringInfoString(sql, ")]::pg_catalog.bytea[])");
+	}
+	else
+	{
+		appendStringInfoString(sql, ", ");
+		emit_concat_operand(sql, expr->right, source, conditional, type, inputs);
+		emit_request_diagnostics_end(sql, expr->request_semantics);
+	}
+}
+
+static void
+emit_scalar_concat(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source,
+				   bool conditional, Oid type)
+{
+	if (!expr->request_semantics)
+		emit_concat_body(sql, expr, source, conditional, type, NULL);
+	else
+	{
+		GqlScalarPrimaries inputs = {0};
+		bool		unpack = type == TEXTOID && concat_chain_captured(expr);
+
+		/* Separate the flat chain's primaries from its operators (§20.23). */
+		initStringInfo(&inputs.sql);
+		if (unpack)
+		{
+			appendStringInfoString(sql, "pg_catalog.convert_from((gql.unpack_property_scalar(");
+			type = gql_type_oid("property_scalar");
+		}
+		appendStringInfoString(sql, "(SELECT CASE WHEN string_guard.ready THEN ");
+		emit_concat_body(sql, expr, source, conditional, type, &inputs);
+		appendStringInfo(sql, " END FROM (SELECT %s OFFSET 0) AS string_primaries"
+						 " CROSS JOIN LATERAL (SELECT ", inputs.sql.data);
+		for (int i = 1; i <= inputs.count; i++)
+			appendStringInfo(sql, "%sstring_primaries.p%d IS NOT NULL", i == 1 ? "" : " AND ", i);
+		appendStringInfoString(sql, " AS ready) AS string_guard)");
+		if (unpack)
+			appendStringInfoString(sql, ")).utf8, 'UTF8')");
+		pfree(inputs.sql.data);
+	}
+}
+
+static void
+emit_string_slice_length(StringInfo sql, const GqlScalarExpr *expr,
+						 const GqlScalarSource *source, bool conditional)
+{
+	check_string_slice_length(expr);
+	emit_required_scalar(sql, expr, source, conditional, NUMERICOID);
+}
+
+static void
+emit_binding_scalar_reference(StringInfo sql, GqlExpr *ref, const GqlScalarSource *source)
+{
+	GqlQuery   *query = source->binding_query;
+	GqlQueryPlan *plan = source->binding_plan;
+	bool		group_invariant = source->grouped_unit_scalar && !gql_is_vertical_aggregate(ref);
+
+	if (group_invariant)
+		appendStringInfoString(sql, "pg_catalog.any_value(");
+	if (!ref->unit_sort_aggregate && !ref->compiled_unit_set && !ref->row_scalar)
+	{
+		if (!emit_packed_property(sql, plan, ref, source->packed, false))
+			emit_expression(sql, query, plan, ref, false, NULL, -1, false);
+	}
+	else if (!ref->row_scalar && ref->operand == NULL)
+		emit_result_expr(sql, plan, 1, ref, false);
+	else
+	{
+		GqlExpr    *operand = ref->row_scalar ? ref : ref->operand;
+		const char *wide = operand->wide_result_sql;
+
+		if (operand->row_scalar && operand->scalar_program == NULL && wide == NULL)
+			bind_compound_args(plan, operand->compound, false);
+		/* Keep the unit operand local to this aggregate, including in lazy keys. */
+		appendStringInfoString(sql, "(SELECT ");
+		if (wide != NULL)
+			operand->wide_result_sql = "i.c1";
+		emit_result_expr(sql, plan, 1, ref, ref->row_scalar);
+		operand->wide_result_sql = wide;
+		appendStringInfoString(sql, " FROM (SELECT ");
+		if (wide != NULL)
+			appendStringInfoString(sql, wide);
+		else if (operand->row_scalar)
+			emit_row_scalar_inputs(sql, query, plan, operand, false, source->packed);
+		else if (!emit_packed_property(sql, plan, operand, source->packed, false))
+			emit_expression(sql, query, plan, operand, false, NULL, -1, false);
+		appendStringInfoString(sql, " AS c1");
+		/* Keep the unit correlated even when the operand needs no input column. */
+		if (source->unit_row_guard != NULL)
+			appendStringInfo(sql, " WHERE %s", source->unit_row_guard);
+		appendStringInfoString(sql, " OFFSET 0) AS i)");
+	}
+	if (group_invariant)
+		appendStringInfoChar(sql, ')');
+}
+
+static void
+emit_staged_scalar_reference(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	const GqlExpr *ref = expr->reference;
+	const GqlQueryPlan *plan = source->staged_result_plan;
+
+	if (ref->staged_input_sql == NULL)
+	{
+		bool		group_invariant = source->grouped_unit_scalar && !gql_is_vertical_aggregate(ref);
+
+		if (group_invariant && ref->row_scalar && ref->wide_result_sql == NULL)
+		{
+			char		input[32];
+
+			snprintf(input, sizeof(input), "pg_catalog.any_value(i.c%d)", expr->argument);
+			emit_row_scalar(sql, ref, input);
+			return;
+		}
+		if (group_invariant && ref->case_selector == NULL)
+			appendStringInfoString(sql, "pg_catalog.any_value(");
+		emit_result_expr(sql, plan, expr->argument, ref, source->result_raw);
+		if (group_invariant && ref->case_selector == NULL)
+			appendStringInfoChar(sql, ')');
+	}
+	else if (ref->kind == GQL_EXPR_ELEMENT || ref->kind == GQL_EXPR_ELEMENT_REFERENCE ||
+			 ref->kind == GQL_EXPR_GRAPH_ID)
+		appendStringInfoString(sql, ref->staged_input_sql);
+	else
+	{
+		GqlExpr    *input = gql_is_vertical_aggregate(ref) ? ref->operand : expr->reference;
+		const char *wide = input != NULL ? input->wide_result_sql : NULL;
+
+		/* Fence the raw operand inside its consuming branch and correlate even constants. */
+		appendStringInfoString(sql, "(SELECT ");
+		if (wide != NULL)
+			input->wide_result_sql = "i.c1";
+		emit_result_expr(sql, plan, 1, ref, true);
+		if (wide != NULL)
+			input->wide_result_sql = wide;
+		appendStringInfo(sql, " FROM (SELECT %s AS c1 WHERE (i.* IS DISTINCT FROM NULL)"
+						 " IS NOT NULL OFFSET 0) AS i)", ref->staged_input_sql);
+	}
+}
+
+static void
+emit_open_scalar_reference(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	if (expr->kind == GQL_SCALAR_CASE_OPERAND)
+		appendStringInfoString(sql, "simple_case.operand");
+	else if (source != NULL && source->staged_result_plan != NULL)
+		emit_staged_scalar_reference(sql, expr, source);
+	else if (source != NULL && source->binding_query != NULL)
+		emit_binding_scalar_reference(sql, expr->reference, source);
+	else if (source != NULL && source->has_framed_inputs)
+		appendStringInfo(sql, "(%s).framed_values[%d]", source->row_inputs, expr->argument);
+	else
+		elog(ERROR, "dynamic GQL property reference has no framed input");
+}
+
+static void
+emit_scalar_property(StringInfo sql, const GqlScalarExpr *expr,
+					 const GqlScalarSource *source, bool conditional, const char *identity_sql)
+{
+	char	   *key = quote_literal_cstr(expr->property_name);
+	const char *table;
+
+	if (expr->property_graph == NULL)
+	{
+		appendStringInfoString(sql, "gql._reference_property(");
+		emit_scalar_cast(sql, expr->left, source, conditional, scalar_natural_type(expr->left));
+		appendStringInfo(sql, ", %s)", key);
+		pfree(key);
+		return;
+	}
+	table = quote_qualified_identifier(expr->property_graph->schema,
+									  expr->property_node ? "nodes" : "edges");
+
+	appendStringInfoString(sql, "(SELECT (SELECT ");
+	if (expr->open_value)
+		appendStringInfo(sql, "gql.get_property_scalar(property_row.properties, %s)", key);
+	else
+	{
+		appendStringInfo(sql, "gql._cast_property(property_row.properties OPERATOR(pg_catalog.->) %s", key);
+		emit_property_cast_suffix(sql, JSONBOID, expr->request_semantics);
+	}
+	pfree(key);
+	appendStringInfo(sql, " FROM %s AS property_row WHERE"
+					 " property_row.id OPERATOR(gql.=) property_source.id::gql.graphid)"
+					 " FROM (SELECT ", table);
+	/* Evaluate the source once even if the selected reference is null. */
+	if (identity_sql != NULL)
+		appendStringInfoString(sql, identity_sql);
+	else
+		emit_scalar_cast(sql, expr->left, source, conditional, INT8OID);
+	appendStringInfoString(sql, " AS id OFFSET 0) AS property_source)");
+}
 
 static void
 emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
-				 const GqlScalarWriteSource *write, bool conditional, Oid type)
+				 const GqlScalarSource *source, bool conditional, Oid type)
 {
-	if (type == JSONBOID)
+	check_stack_depth();
+	if (emit_hybrid_input(sql, expr, source, type))
+		return;
+	if (source != NULL && OidIsValid(source->element_result_type) && type == source->element_result_type)
 	{
-		emit_scalar_value(sql, expr, write, conditional);
+		switch (expr->kind)
+		{
+			case GQL_SCALAR_LITERAL:
+				appendStringInfo(sql, "NULL::%s", format_type_be_qualified(type));
+				break;
+			case GQL_SCALAR_REFERENCE:
+				if (!OidIsValid(scalar_natural_type(expr)))
+				{
+					appendStringInfoString(sql, "(CASE WHEN ");
+					emit_staged_scalar_reference(sql, expr, source);
+					appendStringInfo(sql, " IS NULL THEN NULL END)::%s",
+									 format_type_be_qualified(type));
+				}
+				else
+					emit_staged_scalar_reference(sql, expr, source);
+				break;
+			case GQL_SCALAR_CASE:
+			case GQL_SCALAR_SIMPLE_CASE:
+			case GQL_SCALAR_COALESCE:
+			case GQL_SCALAR_NULLIF:
+				emit_scalar_conditional(sql, expr, source, conditional, type);
+				break;
+			default:
+				elog(ERROR, "unexpected GQL element result expression");
+		}
 		return;
 	}
+	if (expr->kind == GQL_SCALAR_LITERAL && OidIsValid(expr->value.bound_type) &&
+		expr->value.bound_type == type)
+	{
+		emit_scalar_parameter(sql, expr, conditional);
+		return;
+	}
+	if (OidIsValid(element_reference_type(type)))
+	{
+		Oid			natural = scalar_natural_type(expr);
+
+		if (expr->kind == GQL_SCALAR_CASE_OPERAND && source != NULL &&
+			source->case_operand_type == type)
+			appendStringInfoString(sql, "simple_case.operand");
+		else if (expr->kind == GQL_SCALAR_CASE_OPERAND && source != NULL &&
+				 source->case_operand_untyped)
+			appendStringInfo(sql, "(CASE WHEN simple_case.operand IS NULL THEN NULL END)::%s",
+							 format_type_be_qualified(type));
+		else if (expr->kind == GQL_SCALAR_REFERENCE && natural == type)
+		{
+			if (source != NULL && source->staged_result_plan != NULL)
+				emit_staged_scalar_reference(sql, expr, source);
+			else if (source != NULL && source->binding_query != NULL)
+				emit_binding_scalar_reference(sql, expr->reference, source);
+			else if (source != NULL && source->has_framed_inputs)
+				appendStringInfo(sql, "(%s).framed_values[%d]::%s",
+								 source->row_inputs, expr->argument, format_type_be_qualified(type));
+			else
+				elog(ERROR, "GQL element reference has no matched input");
+		}
+		else if ((!OidIsValid(natural) || natural == type) &&
+				 (expr->kind == GQL_SCALAR_CASE || expr->kind == GQL_SCALAR_SIMPLE_CASE ||
+				  expr->kind == GQL_SCALAR_COALESCE || expr->kind == GQL_SCALAR_NULLIF))
+			emit_scalar_conditional(sql, expr, source, conditional, type);
+		else if (!OidIsValid(natural) && expr->kind == GQL_SCALAR_LITERAL)
+			appendStringInfo(sql, "NULL::%s", format_type_be_qualified(type));
+		else if (!OidIsValid(natural) && expr->kind == GQL_SCALAR_REFERENCE)
+		{
+			appendStringInfoString(sql, "(CASE WHEN ");
+			emit_scalar_value(sql, expr, source, conditional);
+			appendStringInfo(sql, " IS NULL THEN NULL END)::%s",
+							 format_type_be_qualified(type));
+		}
+		else
+			ereport(ERROR,
+					(errcode(scalar_type_sqlstate(expr)),
+					 errmsg("GQL expression does not have the required element reference type"),
+					 gql_status_detail(scalar_type_sqlstate(expr))));
+		return;
+	}
+	if (scalar_operand_is_open(expr, source))
+	{
+		if (type == BOOLOID)
+			appendStringInfoString(sql, "gql._property_scalar_boolean(");
+		else if (type == NUMERICOID)
+			appendStringInfoString(sql, "gql._property_scalar_numeric(");
+		else if (type == FLOAT8OID)
+			appendStringInfoString(sql, "gql._property_scalar_float(");
+		else if (type != gql_type_oid("property_scalar"))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("GQL expression does not support a dynamically typed property operand")));
+		if (expr->kind == GQL_SCALAR_PROPERTY)
+			emit_scalar_property(sql, expr, source, conditional, NULL);
+		else if (expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT ||
+				 expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE)
+			emit_scalar_arithmetic(sql, expr, source, conditional, gql_type_oid("property_scalar"));
+		else if (expr->open_value)
+			emit_scalar_conditional(sql, expr, source, conditional, gql_type_oid("property_scalar"));
+		else
+			emit_open_scalar_reference(sql, expr, source);
+		if (type == BOOLOID || type == NUMERICOID || type == FLOAT8OID)
+			emit_request_diagnostics_end(sql, expr->request_semantics);
+		return;
+	}
+	if (scalar_operand_is_framed_string(expr, source))
+	{
+		if (type != gql_type_oid("property_scalar"))
+			unsupported_embedded_zero();
+		switch (expr->kind)
+		{
+			case GQL_SCALAR_CASE_OPERAND:
+				appendStringInfoString(sql, "simple_case.operand");
+				return;
+			case GQL_SCALAR_LITERAL:
+				emit_scalar_parameter(sql, expr, conditional);
+				return;
+			case GQL_SCALAR_REFERENCE:
+				if (source != NULL && source->staged_result_plan != NULL)
+					emit_staged_scalar_reference(sql, expr, source);
+				else if (source != NULL && source->binding_query != NULL)
+					emit_binding_scalar_reference(sql, expr->reference, source);
+				else if (source != NULL && source->result_row != NULL)
+					appendStringInfo(sql, "%s.c%d", source->result_row, expr->argument);
+				else if (expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
+					emit_select_input_column(sql, NULL, expr->reference, false);
+				else
+					unsupported_embedded_zero();
+				return;
+			case GQL_SCALAR_CAST:
+				emit_scalar_cast(sql, expr->left, source, conditional, type);
+				return;
+			case GQL_SCALAR_CASE:
+			case GQL_SCALAR_SIMPLE_CASE:
+			case GQL_SCALAR_COALESCE:
+			case GQL_SCALAR_NULLIF:
+				emit_scalar_conditional(sql, expr, source, conditional, type);
+				return;
+			case GQL_SCALAR_CONCAT:
+				emit_scalar_concat(sql, expr, source, conditional, type);
+				return;
+			case GQL_SCALAR_NORMALIZE:
+				appendStringInfoString(sql, "gql._property_string_normalize(");
+				emit_scalar_string_operand(sql, expr->left, source, conditional, type);
+				appendStringInfo(sql, ", '%s'", gql_normal_form_name(expr->normal_form));
+				emit_request_diagnostics_end(sql, expr->request_semantics);
+				return;
+			case GQL_SCALAR_TRIM:
+				appendStringInfoString(sql, "gql._property_string_trim(");
+				emit_scalar_string_operand(sql, expr->left, source, conditional, type);
+				emit_request_diagnostics_end(sql, expr->request_semantics);
+				return;
+			case GQL_SCALAR_UPPER:
+			case GQL_SCALAR_LOWER:
+				appendStringInfoString(sql, "gql._property_string_case(");
+				emit_scalar_string_operand(sql, expr->left, source, conditional, type);
+				appendStringInfo(sql, ", %s", expr->kind == GQL_SCALAR_UPPER ? "true" : "false");
+				emit_request_diagnostics_end(sql, expr->request_semantics);
+				return;
+			case GQL_SCALAR_LEFT:
+			case GQL_SCALAR_RIGHT:
+				appendStringInfoString(sql, "gql._property_string_slice(");
+				emit_scalar_string_primary(sql, expr->left, source, conditional, type);
+				appendStringInfoString(sql, ", ");
+				emit_string_slice_length(sql, expr->right, source, conditional);
+				appendStringInfo(sql, ", %s", expr->kind == GQL_SCALAR_RIGHT ? "true" : "false");
+				emit_request_diagnostics_end(sql, expr->request_semantics);
+				return;
+			default:
+				pg_unreachable();
+		}
+	}
+	while (type == FLOAT8OID && expr->kind == GQL_SCALAR_CAST && expr->type == type)
+		expr = expr->left;
+	if (type == JSONBOID)
+	{
+		emit_scalar_value(sql, expr, source, conditional);
+		return;
+	}
+	if (type == FLOAT8OID && scalar_is_float(expr, source))
+	{
+		switch (expr->kind)
+		{
+			case GQL_SCALAR_CASE_OPERAND:
+				appendStringInfoString(sql, "simple_case.operand");
+				return;
+			case GQL_SCALAR_LITERAL:
+				emit_scalar_parameter(sql, expr, conditional);
+				return;
+			case GQL_SCALAR_REFERENCE:
+				if (source != NULL && source->staged_result_plan != NULL)
+				{
+					emit_staged_scalar_reference(sql, expr, source);
+					return;
+				}
+				if (source != NULL && source->result_row != NULL)
+				{
+					appendStringInfo(sql, "%s.c%d", source->result_row, expr->argument);
+					return;
+				}
+				if (source != NULL && source->binding_query != NULL)
+				{
+					emit_binding_scalar_reference(sql, expr->reference, source);
+					return;
+				}
+				if (expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
+				{
+					emit_select_input_column(sql, NULL, expr->reference, false);
+					return;
+				}
+				break;
+			case GQL_SCALAR_ADD:
+			case GQL_SCALAR_SUBTRACT:
+			case GQL_SCALAR_MULTIPLY:
+			case GQL_SCALAR_DIVIDE:
+				emit_scalar_arithmetic(sql, expr, source, conditional, type);
+				return;
+			case GQL_SCALAR_CASE:
+			case GQL_SCALAR_SIMPLE_CASE:
+			case GQL_SCALAR_COALESCE:
+			case GQL_SCALAR_NULLIF:
+				emit_scalar_conditional(sql, expr, source, conditional, type);
+				return;
+			default:
+				break;
+		}
+	}
 	appendStringInfoString(sql, "gql._cast_property(");
-	emit_scalar_value(sql, expr, write, conditional);
-	appendStringInfo(sql, ", NULL::pg_catalog.%s)", gql_property_sql_type(type));
+	emit_scalar_value(sql, expr, source, conditional);
+	emit_property_cast_suffix(sql, type, expr->request_semantics);
+}
+
+static void
+emit_scalar_comparison(StringInfo sql, const GqlScalarExpr *expr,
+					   const GqlScalarSource *source, bool conditional)
+{
+	const GqlScalarExpr *left = expr->left;
+	const GqlScalarExpr *right = expr->right;
+	const char *op = comparison_operator(expr->comparison);
+	bool		left_open = scalar_operand_is_open(left, source);
+	bool		right_open = scalar_operand_is_open(right, source);
+	bool		left_string = scalar_operand_is_framed_string(left, source);
+	bool		right_string = scalar_operand_is_framed_string(right, source);
+	bool		left_float = scalar_is_float(left, source);
+	bool		right_float = scalar_is_float(right, source);
+	Oid			left_family = scalar_operand_family(left, source);
+	Oid			right_family = scalar_operand_family(right, source);
+	Oid			ref_type = element_reference_type(left_family);
+
+	check_scalar_comparison_types(left_family, right_family, scalar_type_sqlstate(expr));
+	if (!OidIsValid(ref_type))
+		ref_type = element_reference_type(right_family);
+	if (OidIsValid(ref_type))
+	{
+		check_open_reference_comparison(left_family,
+										left_open || matched_json_choice(left) ||
+										(left->kind == GQL_SCALAR_CASE_OPERAND && source != NULL &&
+										 !source->case_operand_untyped && !OidIsValid(source->case_operand_family)),
+										right_family, right_open || matched_json_choice(right),
+										scalar_type_sqlstate(expr));
+		appendStringInfoString(sql, "gql._compare_references(");
+		emit_scalar_cast(sql, left, source, conditional, ref_type);
+		appendStringInfoString(sql, ", ");
+		emit_scalar_cast(sql, right, source, conditional, ref_type);
+		appendStringInfo(sql, ") OPERATOR(pg_catalog.%s) 0", op);
+	}
+	else if (left_open || right_open)
+	{
+		const GqlScalarExpr *other = left_open ? right : left;
+		Oid			type = gql_type_oid("property_scalar");
+
+		if (!left_open)
+			appendStringInfo(sql, "0 OPERATOR(pg_catalog.%s) ", op);
+		appendStringInfoString(sql, "gql._compare_open_property(");
+		emit_scalar_cast(sql, left_open ? left : right, source, conditional, type);
+		appendStringInfoString(sql, ", ");
+		if ((left_open && right_open) || (left_open ? right_string : left_string))
+			emit_scalar_cast(sql, other, source, conditional, type);
+		else if (left_open ? right_float : left_float)
+		{
+			appendStringInfoString(sql, "gql.pack_property_scalar(");
+			emit_scalar_cast(sql, other, source, conditional, FLOAT8OID);
+			appendStringInfoChar(sql, ')');
+		}
+		else
+			emit_scalar_value(sql, other, source, conditional);
+		emit_request_diagnostics_end(sql, expr->request_semantics);
+		if (left_open)
+			appendStringInfo(sql, " OPERATOR(pg_catalog.%s) 0", op);
+	}
+	else if (left_string || right_string)
+	{
+		Oid			type = gql_type_oid("property_scalar");
+
+		if (!left_string)
+			appendStringInfo(sql, "0 OPERATOR(pg_catalog.%s) ", op);
+		appendStringInfoString(sql, "gql._compare_property_string(");
+		emit_scalar_cast(sql, left_string ? left : right, source, conditional, type);
+		appendStringInfoString(sql, ", ");
+		if (left_string && right_string)
+			emit_scalar_cast(sql, right, source, conditional, type);
+		else
+			emit_scalar_value(sql, left_string ? right : left, source, conditional);
+		emit_request_diagnostics_end(sql, expr->request_semantics);
+		if (left_string)
+			appendStringInfo(sql, " OPERATOR(pg_catalog.%s) 0", op);
+	}
+	else if (left_float && right_float)
+	{
+		if (expr->request_semantics)
+		{
+			/* A strict SQL operator can erase the other predicand on NULL. */
+			appendStringInfoString(sql, "gql._compare_float_scalar(");
+			emit_scalar_cast(sql, left, source, conditional, FLOAT8OID);
+			appendStringInfoString(sql, ", ");
+			emit_scalar_cast(sql, right, source, conditional, FLOAT8OID);
+			appendStringInfo(sql, ", true) OPERATOR(pg_catalog.%s) 0", op);
+		}
+		else
+		{
+			emit_scalar_cast(sql, left, source, conditional, FLOAT8OID);
+			appendStringInfo(sql, " OPERATOR(pg_catalog.%s) ", op);
+			emit_scalar_cast(sql, right, source, conditional, FLOAT8OID);
+		}
+	}
+	else if (left_float || right_float)
+	{
+		if (right_float)
+			appendStringInfo(sql, "0 OPERATOR(pg_catalog.%s) ", op);
+		appendStringInfoString(sql, "gql._compare_float_scalar(");
+		emit_scalar_cast(sql, left_float ? left : right, source, conditional, FLOAT8OID);
+		appendStringInfoString(sql, ", ");
+		emit_scalar_value(sql, left_float ? right : left, source, conditional);
+		emit_request_diagnostics_end(sql, expr->request_semantics);
+		if (left_float)
+			appendStringInfo(sql, " OPERATOR(pg_catalog.%s) 0", op);
+	}
+	else if (expr->comparison == GQL_COMPARE_EQ || expr->comparison == GQL_COMPARE_NE)
+	{
+		if (expr->comparison == GQL_COMPARE_NE)
+			appendStringInfoString(sql, "NOT ");
+		appendStringInfoString(sql, "gql._equal_scalars(");
+		emit_scalar_value(sql, left, source, conditional);
+		appendStringInfoString(sql, ", ");
+		emit_scalar_value(sql, right, source, conditional);
+		emit_request_diagnostics_end(sql, expr->request_semantics);
+	}
+	else
+	{
+		appendStringInfoString(sql, "gql._compare_ordered_scalars(");
+		emit_scalar_value(sql, left, source, conditional);
+		appendStringInfoString(sql, ", ");
+		emit_scalar_value(sql, right, source, conditional);
+		emit_request_diagnostics_end(sql, expr->request_semantics);
+		appendStringInfo(sql, " OPERATOR(pg_catalog.%s) 0", op);
+	}
+}
+
+static void
+emit_case_operand_binding(StringInfo sql, const GqlScalarExpr *operand,
+						  const GqlScalarSource *source, bool conditional, Oid type)
+{
+	appendStringInfoString(sql, " FROM (SELECT ");
+	emit_scalar_cast(sql, operand, source, conditional, type);
+	appendStringInfoString(sql, " AS operand OFFSET 0) AS simple_case)");
+}
+
+static Oid
+case_operand_type(const GqlScalarExpr *operand, const GqlScalarSource *source)
+{
+	Oid			type = element_reference_type(scalar_operand_family(operand, source));
+
+	if (OidIsValid(type))
+		return type;
+	if (scalar_operand_is_open(operand, source) || scalar_operand_is_framed_string(operand, source))
+		return gql_type_oid("property_scalar");
+	return scalar_is_float(operand, source) ? FLOAT8OID : JSONBOID;
+}
+
+static void
+emit_framed_conditional_result(StringInfo sql, const GqlScalarExpr *expr,
+							   const GqlScalarSource *source, bool conditional, Oid type)
+{
+	Oid			natural = scalar_natural_type(expr);
+	int			sqlstate = scalar_type_sqlstate(expr);
+
+	if (OidIsValid(natural) && natural != type && natural != TEXTOID && natural != JSONBOID)
+		ereport(ERROR,
+				(errcode(sqlstate),
+				 errmsg("GQL conditional result is not compatible with STRING"),
+				 sqlstate == ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION ? gql_status_detail(sqlstate) :
+				 errdetail("A string result cannot be combined with %s.", format_type_be(natural))));
+	emit_framed_string_operand(sql, expr, source, conditional, type);
+}
+
+static void
+emit_open_conditional_result(StringInfo sql, const GqlScalarExpr *expr,
+							 const GqlScalarSource *source, bool conditional, Oid type)
+{
+	Oid			natural = scalar_natural_type(expr);
+
+	if (natural == type)
+		emit_scalar_cast(sql, expr, source, conditional, type);
+	else if (!OidIsValid(natural) && expr->kind == GQL_SCALAR_LITERAL)
+		appendStringInfoString(sql, "NULL::gql.property_scalar");
+	else if (expr->request_semantics && natural == JSONBOID && matched_json_choice(expr))
+	{
+		appendStringInfoString(sql, "gql._pack_json_scalar(");
+		emit_scalar_cast(sql, expr, source, conditional, JSONBOID);
+		appendStringInfoChar(sql, ')');
+	}
+	else if (!OidIsValid(natural) || natural == TEXTOID)
+		/* A computed null still has to evaluate its operands. */
+		emit_framed_string_operand(sql, expr, source, conditional, type);
+	else if (supported_numeric_type(natural) && natural != INT4OID && natural != FLOAT8OID)
+		emit_numeric_frame_operand(sql, expr, source, conditional);
+	else if (natural == BOOLOID || natural == INT4OID || natural == FLOAT8OID)
+	{
+		appendStringInfoString(sql, "gql.pack_property_scalar(");
+		emit_scalar_cast(sql, expr, source, conditional, natural);
+		appendStringInfoChar(sql, ')');
+	}
+	else
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("a dynamically typed GQL conditional cannot carry a %s result", format_type_be(natural))));
+}
+
+static void
+check_conditional_result_types(const GqlScalarExpr *expr)
+{
+	bool		searched = expr->kind == GQL_SCALAR_CASE;
+	bool		branch = true;
+	bool		open = false;
+	Oid			family = InvalidOid;
+	int			sqlstate = scalar_type_sqlstate(expr);
+
+	if (expr->open_value && !expr->request_semantics)
+		return;
+	while (expr != NULL)
+	{
+		const GqlScalarExpr *arm = branch ? (searched ? expr->right : expr->left) : expr;
+		Oid			result = scalar_builtin_family(arm);
+
+		open |= scalar_is_open_value(arm) || matched_json_choice(arm);
+		if ((OidIsValid(result) && OidIsValid(family) && family != result) ||
+			(open && (OidIsValid(element_reference_type(family)) ||
+					  OidIsValid(element_reference_type(result)))))
+			ereport(ERROR,
+					(errcode(sqlstate),
+					 errmsg("GQL %s result expressions have incompatible types",
+							searched ? "CASE" : "COALESCE"),
+					 gql_status_detail(sqlstate)));
+		if (OidIsValid(result))
+			family = result;
+		if (!branch)
+			break;
+		branch = expr->continues_conditional;
+		expr = searched ? expr->otherwise : expr->right;
+	}
+}
+
+static GqlExactScale
+captured_product_scale(const GqlScalarExpr *expr)
+{
+	const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
+	const unsigned char *steps = (const unsigned char *) VARDATA(expr->arithmetic_steps);
+	int			size = VARSIZE(expr->arithmetic_steps) - VARHDRSZ;
+	int			scales[GQL_MAX_CAPTURED_PRIMARIES];
+	int			count;
+	int			scale = 0;
+
+	if (scalar_operator_type(expr) != NUMERICOID)
+		return (GqlExactScale) {.value = GQL_UNKNOWN_EXACT_SCALE};
+	count = captured_arithmetic_primaries(expr, primaries, NULL);
+	for (int i = 0; i < count; i++)
+		scales[i] = static_exact_scale(scalar_declared_scale(primaries[i]));
+	for (int i = size - GQL_CAPTURED_ARITHMETIC_BYTES; i >= 0; i -= GQL_CAPTURED_ARITHMETIC_BYTES)
+	{
+		int			right = scales[steps[i + 1] + 1];
+
+		if (steps[i] == GQL_SCALAR_DIVIDE)
+			return (GqlExactScale) {.value = Min(scale + GQL_EXACT_QUOTIENT_SCALE, GQL_UNKNOWN_EXACT_SCALE)};
+		if (right < 0 || (scale += right) >= GQL_UNKNOWN_EXACT_SCALE)
+			return (GqlExactScale) {.value = GQL_UNKNOWN_EXACT_SCALE};
+	}
+	return (GqlExactScale) {.value = scales[0] < 0 ? GQL_UNKNOWN_EXACT_SCALE :
+		Min(scale + scales[0], GQL_UNKNOWN_EXACT_SCALE)};
+}
+
+static GqlExactScale
+arithmetic_declared_scale(const GqlScalarExpr *expr)
+{
+	bool		divide = expr->kind == GQL_SCALAR_DIVIDE;
+	bool		product = divide || expr->kind == GQL_SCALAR_MULTIPLY;
+	const char *op = product ? expr->arithmetic_op_sql : NULL;
+	GqlExactScale quotient = {
+		.value = (divide || op != NULL) && scalar_operator_type(expr) == NUMERICOID ?
+			GQL_EXACT_QUOTIENT_SCALE : GQL_UNKNOWN_EXACT_SCALE
+	};
+	GqlExactScale left;
+	GqlExactScale right;
+	GqlExactScale result;
+
+	if (captured_product(expr))
+		return captured_product_scale(expr);
+	if (divide && op == NULL)
+		return quotient;
+	left = scalar_declared_scale(expr->left);
+	right = scalar_declared_scale(expr->right);
+	if (left.sql == NULL && right.sql == NULL)
+		result = (GqlExactScale) {.value = product ?
+			Min(left.value + right.value, GQL_UNKNOWN_EXACT_SCALE) : Max(left.value, right.value)};
+	else if ((left.sql == NULL && left.value == GQL_UNKNOWN_EXACT_SCALE) ||
+			 (right.sql == NULL && right.value == GQL_UNKNOWN_EXACT_SCALE))
+	{
+		if (left.sql != NULL)
+			pfree(left.sql);
+		if (right.sql != NULL)
+			pfree(right.sql);
+		result = (GqlExactScale) {.value = GQL_UNKNOWN_EXACT_SCALE};
+	}
+	else
+	{
+		StringInfoData sql;
+
+		/* Treat unknown as one past the maximum so both sum and max propagate it. */
+		initStringInfo(&sql);
+		if (product)
+			appendStringInfo(&sql, "LEAST(%d, ", GQL_UNKNOWN_EXACT_SCALE);
+		else
+			appendStringInfoString(&sql, "GREATEST(");
+		append_exact_scale_sql(&sql, left);
+		appendStringInfoString(&sql, product ? " + " : ", ");
+		append_exact_scale_sql(&sql, right);
+		appendStringInfoChar(&sql, ')');
+		result = (GqlExactScale) {.sql = sql.data};
+	}
+	if (op != NULL && (result.sql != NULL || result.value != quotient.value))
+	{
+		StringInfoData sql;
+
+		initStringInfo(&sql);
+		appendStringInfo(&sql, "(CASE WHEN %s = %d THEN %d ELSE ", op, GQL_SCALAR_DIVIDE, quotient.value);
+		append_exact_scale_sql(&sql, result);
+		appendStringInfoString(&sql, " END)");
+		result = (GqlExactScale) {.sql = sql.data};
+	}
+	return result;
+}
+
+static GqlExactScale
+conditional_declared_scale(const GqlScalarExpr *expr)
+{
+	bool		searched = expr->kind == GQL_SCALAR_CASE;
+	bool		arm = true;
+	int			maximum = 0;
+	StringInfoData sql = {0};
+
+	for (;;)
+	{
+		GqlExactScale scale = scalar_declared_scale(arm ? (searched ? expr->right : expr->left) : expr);
+
+		if (scale.sql != NULL)
+		{
+			if (sql.data == NULL)
+			{
+				initStringInfo(&sql);
+				appendStringInfoString(&sql, "GREATEST(");
+			}
+			append_exact_scale_sql(&sql, scale);
+			appendStringInfoString(&sql, ", ");
+		}
+		else if (scale.value == GQL_UNKNOWN_EXACT_SCALE)
+		{
+			if (sql.data != NULL)
+				pfree(sql.data);
+			return scale;
+		}
+		else
+			maximum = Max(maximum, scale.value);
+		if (!arm)
+			break;
+		arm = expr->continues_conditional;
+		expr = searched ? expr->otherwise : expr->right;
+	}
+	if (sql.data != NULL)
+		appendStringInfo(&sql, "%d)", maximum);
+	return (GqlExactScale) {.value = maximum, .sql = sql.data};
+}
+
+static GqlExactScale
+scalar_declared_scale(const GqlScalarExpr *expr)
+{
+	int			scale;
+
+	if (expr == NULL)
+		return (GqlExactScale) {0};	/* An omitted ELSE contributes no digits. */
+	if (expr->open_value)
+		return (GqlExactScale) {.value = GQL_UNKNOWN_EXACT_SCALE};
+	check_stack_depth();
+	switch (expr->kind)
+	{
+		case GQL_SCALAR_LITERAL:
+		{
+			Oid			type = scalar_natural_type(expr);
+			JsonbValue	value;
+
+			if (!OidIsValid(type) || type == INT4OID || type == INT8OID)
+				return (GqlExactScale) {0};
+			if (type == NUMERICOID && expr->value.bound_isnull)
+			{
+				scale = expr->value.bound_exact_scale;
+				return (GqlExactScale) {.value = scale < 0 ? GQL_UNKNOWN_EXACT_SCALE : scale};
+			}
+			if (type == NUMERICOID && expr->value.literal != NULL &&
+				JsonbExtractScalar(&expr->value.literal->root, &value) && value.type == jbvNumeric)
+			{
+				scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(value.val.numeric)));
+				return (GqlExactScale) {.value = scale};
+			}
+			break;
+		}
+		case GQL_SCALAR_CHAR_LENGTH:
+			return (GqlExactScale) {0};
+		case GQL_SCALAR_CAST:
+			if (expr->type == INT4OID || expr->type == INT8OID)
+				return (GqlExactScale) {0};
+			break;
+		case GQL_SCALAR_REFERENCE:
+		{
+			const GqlExpr *ref = expr->reference;
+
+			if (ref->element_id_result)
+				break;
+			if (ref->type == INT4OID || ref->type == INT8OID)
+				return (GqlExactScale) {0};
+			if (ref->kind == GQL_EXPR_COMPOUND)
+				return scalar_declared_scale(ref->compound);
+			if (ref->type == NUMERICOID && ref->kind == GQL_EXPR_AGGREGATE && ref->aggregate == GQL_AGG_AVG)
+				return exact_avg_scale(ref->operand);
+			if (ref->type == NUMERICOID && ref->kind == GQL_EXPR_AGGREGATE && ref->operand != NULL &&
+				(ref->aggregate == GQL_AGG_SUM || ref->aggregate == GQL_AGG_MIN ||
+				 ref->aggregate == GQL_AGG_MAX))
+			{
+				const GqlExpr *operand = ref->operand;
+
+				if (operand->kind == GQL_EXPR_COMPOUND)
+					return scalar_declared_scale(operand->compound);
+				if (operand->type == INT4OID || operand->type == INT8OID)
+					return (GqlExactScale) {0};
+			}
+			break;
+		}
+		case GQL_SCALAR_SIMPLE_CASE:
+			return scalar_declared_scale(expr->right);
+		case GQL_SCALAR_NULLIF:
+			return scalar_declared_scale(expr->left);
+		case GQL_SCALAR_DIVIDE:
+		case GQL_SCALAR_ADD:
+		case GQL_SCALAR_SUBTRACT:
+		case GQL_SCALAR_MULTIPLY:
+			return arithmetic_declared_scale(expr);
+		case GQL_SCALAR_CASE:
+		case GQL_SCALAR_COALESCE:
+			return conditional_declared_scale(expr);
+		default:
+			break;
+	}
+	return (GqlExactScale) {.value = GQL_UNKNOWN_EXACT_SCALE};
+}
+
+static int
+scalar_exact_scale(const GqlScalarExpr *expr)
+{
+	return static_exact_scale(scalar_declared_scale(expr));
+}
+
+static void
+emit_occurrence_scaled_result_open(StringInfo sql, Oid type)
+{
+	/* Derive the scale from operator codes, not values of unselected arms. */
+	appendStringInfo(sql, "(SELECT CASE WHEN exact_result.s BETWEEN 1 AND %d THEN ", GQL_MAX_EXACT_SCALE);
+	if (type == JSONBOID)
+		appendStringInfoString(sql, "pg_catalog.to_jsonb(");
+	else if (type != NUMERICOID)
+		appendStringInfoString(sql, "gql._pack_exact_scalar(");
+	appendStringInfoString(sql, "pg_catalog.round(");
+	if (type == JSONBOID)
+	{
+		appendStringInfoString(sql, "gql._cast_property(exact_result.v");
+		emit_property_cast_suffix(sql, NUMERICOID, true);
+	}
+	else if (type != NUMERICOID)
+		appendStringInfoString(sql, "gql._property_scalar_numeric(exact_result.v, true)");
+	else
+		appendStringInfoString(sql, "exact_result.v");
+	appendStringInfo(sql, ", exact_result.s)%s ELSE exact_result.v END FROM (SELECT ",
+					 type == NUMERICOID ? "" : ")");
+}
+
+static void
+emit_occurrence_scaled_result_close(StringInfo sql, GqlExactScale scale)
+{
+	appendStringInfoString(sql, " AS v, ");
+	append_exact_scale_sql(sql, scale);
+	appendStringInfoString(sql, " AS s OFFSET 0) AS exact_result)");
+}
+
+static bool
+emit_native_indexed_case(StringInfo sql, const GqlScalarExpr *arm, const GqlScalarSource *source,
+						 Oid type, void (*emit_result)(StringInfo, const GqlScalarExpr *,
+													  const GqlScalarSource *, bool, Oid))
+{
+	const GqlScalarExpr *first = arm;
+	bool		span = false;
+	bool		more;
+
+	for (;; arm = arm->otherwise)
+	{
+		if (sql_case_run(arm) != NULL)
+			break;
+		if (!arm->continues_conditional)
+			return false;
+	}
+
+	/* A miss is NULL; ARRAY[NULL] is a selected NULL and stops dispatch. */
+	appendStringInfoString(sql, "(COALESCE(");
+	for (arm = first;; arm = arm->otherwise)
+	{
+		const GqlExistsRun *run = sql_case_run(arm);
+
+		if (run != NULL)
+		{
+			ListCell   *cell;
+
+			if (span)
+				appendStringInfoString(sql, " END, ");
+			span = false;
+			appendStringInfo(sql, "CASE ($%d)[%s]", run->result_order_arg, run->ordinal_sql);
+			foreach(cell, run->sql_results)
+			{
+				appendStringInfo(sql, " WHEN %d THEN ARRAY[", foreach_current_index(cell) + 1);
+				emit_result(sql, lfirst(cell), source, true, type);
+				appendStringInfoChar(sql, ']');
+			}
+			appendStringInfoString(sql, " END, ");
+			for (int i = 1; i < run->count; i++)
+				arm = arm->otherwise;
+		}
+		else
+		{
+			if (!span)
+				appendStringInfoString(sql, "CASE");
+			span = true;
+			appendStringInfoString(sql, " WHEN ");
+			emit_scalar_boolean(sql, arm->left, source, true);
+			appendStringInfoString(sql, " THEN ARRAY[");
+			emit_result(sql, arm->right, source, true, type);
+			appendStringInfoChar(sql, ']');
+		}
+		more = arm->continues_conditional;
+		if (!more)
+			break;
+	}
+	if (span)
+		appendStringInfoString(sql, " END, ");
+	appendStringInfoString(sql, "ARRAY[");
+	if (arm->otherwise != NULL)
+		emit_result(sql, arm->otherwise, source, true, type);
+	else
+		appendStringInfo(sql, "NULL::%s", format_type_be_qualified(type));
+	appendStringInfoString(sql, "]))[1]");
+	return true;
+}
+
+static void
+emit_scalar_conditional(StringInfo sql, const GqlScalarExpr *expr,
+						const GqlScalarSource *source, bool conditional, Oid type)
+{
+	bool		more;
+	bool		jsonb = type == JSONBOID;
+	GqlExactScale scale = {0};
+	bool		pad;
+	void		(*emit_result)(StringInfo, const GqlScalarExpr *, const GqlScalarSource *, bool, Oid) =
+		expr->open_value ? emit_open_conditional_result :
+		scalar_is_framed_string(expr) ? emit_framed_conditional_result : emit_scalar_cast;
+
+	if (expr->request_semantics && (jsonb || type == NUMERICOID) &&
+		(expr->kind == GQL_SCALAR_CASE || expr->kind == GQL_SCALAR_COALESCE))
+		scale = scalar_declared_scale(expr);
+	pad = scale.value > 0 && scale.value < GQL_UNKNOWN_EXACT_SCALE;
+	if (scale.sql != NULL)
+		emit_occurrence_scaled_result_open(sql, type);
+	else if (pad)
+	{
+		/* The maximum declared scale only pads the selected exact value. */
+		appendStringInfoString(sql, jsonb ? "pg_catalog.to_jsonb(pg_catalog.round(" : "pg_catalog.round(");
+		type = NUMERICOID;
+	}
+	switch (expr->kind)
+	{
+		case GQL_SCALAR_CASE:
+			check_conditional_result_types(expr);
+			if (source != NULL && source->binding_plan != NULL &&
+				emit_native_indexed_case(sql, expr, source, type, emit_result))
+				break;
+			appendStringInfoString(sql, "(CASE");
+			do
+			{
+				appendStringInfoString(sql, " WHEN ");
+				emit_scalar_boolean(sql, expr->left, source, true);
+				appendStringInfoString(sql, " THEN ");
+				emit_result(sql, expr->right, source, true, type);
+				more = expr->continues_conditional;
+				expr = expr->otherwise;
+			} while (more);
+			if (expr != NULL)
+			{
+				appendStringInfoString(sql, " ELSE ");
+				emit_result(sql, expr, source, true, type);
+			}
+			else if (OidIsValid(element_reference_type(type)))
+				appendStringInfo(sql, " ELSE NULL::%s", format_type_be_qualified(type));
+			appendStringInfoString(sql, " END)");
+			break;
+		case GQL_SCALAR_SIMPLE_CASE:
+		{
+			GqlScalarSource selected = source != NULL ? *source : (GqlScalarSource) {0};
+
+			if (expr->reference != NULL)
+			{
+				GqlScalarExpr arms = {.kind = GQL_SCALAR_REFERENCE, .reference = expr->reference,
+					.argument = expr->argument, .request_semantics = expr->request_semantics};
+				Oid			selector_type = scalar_natural_type(expr->left);
+				Oid			selector_ref = element_reference_type(selector_type);
+
+				appendStringInfoString(sql, "(SELECT ");
+				emit_scalar_cast(sql, &arms, source, conditional, type);
+				appendStringInfoString(sql, " FROM (SELECT ");
+				if (OidIsValid(selector_ref))
+				{
+					appendStringInfoChar(sql, '(');
+					emit_scalar_cast(sql, expr->left, source, conditional, selector_ref);
+					appendStringInfoString(sql, ")::gql.property_scalar");
+				}
+				else if (selector_type == gql_type_oid("graphid"))
+				{
+					appendStringInfoString(sql, "(SELECT gql.pack_property_scalar(true) WHERE (");
+					emit_scalar_value(sql, expr->left, source, conditional);
+					appendStringInfoString(sql, ") IS NOT NULL)");
+				}
+				else
+					emit_open_conditional_result(sql, expr->left, source, conditional, gql_type_oid("property_scalar"));
+				appendStringInfoString(sql, " AS operand OFFSET 0) AS simple_case)");
+				return;
+			}
+			selected.case_operand_open = scalar_operand_is_open(expr->left, source);
+			selected.case_operand_untyped = !OidIsValid(scalar_natural_type(expr->left));
+			selected.case_operand_type = case_operand_type(expr->left, source);
+			selected.case_operand_family = scalar_operand_family(expr->left, source);
+			appendStringInfoString(sql, "(SELECT ");
+			emit_scalar_cast(sql, expr->right, &selected, conditional, type);
+			emit_case_operand_binding(sql, expr->left, source, conditional, selected.case_operand_type);
+			return;
+		}
+		case GQL_SCALAR_COALESCE:
+			check_conditional_result_types(expr);
+			appendStringInfoString(sql, "COALESCE(");
+			do
+			{
+				emit_result(sql, expr->left, source, true, type);
+				appendStringInfoString(sql, ", ");
+				more = expr->continues_conditional;
+				expr = expr->right;
+			} while (more);
+			emit_result(sql, expr, source, true, type);
+			appendStringInfoChar(sql, ')');
+			break;
+		case GQL_SCALAR_NULLIF:
+		{
+			GqlScalarSource selected = source != NULL ? *source : (GqlScalarSource) {0};
+			GqlScalarExpr operand = {.kind = GQL_SCALAR_CASE_OPERAND};
+			GqlScalarExpr equality = {.left = &operand, .right = expr->right, .comparison = GQL_COMPARE_EQ,
+				.request_semantics = expr->request_semantics};
+			bool		element_result = source != NULL && type == source->element_result_type;
+
+			if (element_result && !scalar_nullif_is_null_typed(expr))
+			{
+				appendStringInfoString(sql, "(SELECT CASE WHEN (simple_case.operand).id OPERATOR(gql.=) (");
+				emit_scalar_cast(sql, expr->right, source, conditional, type);
+				appendStringInfoString(sql, ").id THEN NULL ELSE simple_case.operand END");
+				emit_case_operand_binding(sql, expr->left, source, conditional, type);
+				return;
+			}
+			selected.case_operand_open = scalar_operand_is_open(expr->left, source);
+			selected.case_operand_untyped = !OidIsValid(scalar_natural_type(expr->left));
+			selected.case_operand_type = case_operand_type(expr->left, source);
+			selected.case_operand_family = scalar_operand_family(expr->left, source);
+			appendStringInfoString(sql, "(SELECT CASE WHEN ");
+			emit_scalar_comparison(sql, &equality, &selected, conditional);
+			if (element_result)
+				/* The null-typed first operand supplies no image on either branch. */
+				appendStringInfo(sql, " THEN NULL::%s", format_type_be_qualified(type));
+			else
+			{
+				if (OidIsValid(element_reference_type(type)))
+					appendStringInfo(sql, " THEN NULL::%s ELSE ", format_type_be_qualified(type));
+				else
+					appendStringInfoString(sql, " THEN NULL ELSE ");
+				emit_scalar_cast(sql, &operand, &selected, conditional, type);
+			}
+			appendStringInfoString(sql, " END");
+			emit_case_operand_binding(sql, expr->left, source, conditional, selected.case_operand_type);
+			return;
+		}
+		default:
+			pg_unreachable();
+	}
+	if (scale.sql != NULL)
+		emit_occurrence_scaled_result_close(sql, scale);
+	else if (pad)
+		appendStringInfo(sql, ", %d)%s", scale.value, jsonb ? ")" : "");
 }
 
 static void
 emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
-				  const GqlScalarWriteSource *write, bool conditional)
+				  const GqlScalarSource *source, bool conditional)
 {
-	const char *op;
-	Oid			type;
-
+	check_stack_depth();
+	if ((expr->kind == GQL_SCALAR_LITERAL && expr->value.bound_reference) ||
+		(expr->kind == GQL_SCALAR_REFERENCE &&
+		 OidIsValid(element_reference_type(expr->reference->type))) ||
+		(expr->kind == GQL_SCALAR_CASE_OPERAND && source != NULL &&
+		 OidIsValid(element_reference_type(source->case_operand_type))))
+		ereport(ERROR,
+				(errcode(scalar_type_sqlstate(expr)),
+				 errmsg("GQL cannot use an element reference as a scalar value"),
+				 gql_status_detail(scalar_type_sqlstate(expr))));
+	if (scalar_operand_is_framed_string(expr, source))
+		unsupported_embedded_zero();
+	if (scalar_operand_is_open(expr, source))
+		elog(ERROR, "dynamic GQL property reference cannot be emitted as JSONB");
+	if (emit_hybrid_input(sql, expr, source, JSONBOID))
+		return;
+	if (source != NULL && source->compile_predicate_probes &&
+		emit_native_predicate_program(sql, expr, source))
+		return;
 	switch (expr->kind)
 	{
 		case GQL_SCALAR_LITERAL:
-			/* An initplan parameter prevents eager folding of a skipped CASE arm. */
-			appendStringInfo(sql, conditional ? "(SELECT $%d)" : "$%d", expr->argument);
+		{
+			Oid			type = expr->value.approximate ? FLOAT8OID : expr->value.bound_type;
+
+			if (OidIsValid(type))
+				emit_scalar_to_jsonb(sql, type);
+			emit_scalar_parameter(sql, expr, conditional);
+			if (OidIsValid(type))
+				appendStringInfoChar(sql, ')');
 			return;
+		}
 		case GQL_SCALAR_REFERENCE:
-			if (write == NULL)
+			if (expr->reference->kind == GQL_EXPR_EXISTS)
+				appendStringInfo(sql, "pg_catalog.to_jsonb(%s)", expr->reference->exists_sql);
+			else if (source != NULL && source->staged_result_plan != NULL)
+			{
+				const GqlExpr *ref = expr->reference;
+
+				if (ref->type != JSONBOID)
+					emit_scalar_to_jsonb(sql, ref->type);
+				emit_staged_scalar_reference(sql, expr, source);
+				if (ref->type == gql_type_oid("graphid"))
+					appendStringInfoString(sql, "::pg_catalog.int8");
+				if (ref->type != JSONBOID)
+					appendStringInfoChar(sql, ')');
+			}
+			else if (source != NULL && source->binding_query != NULL)
+			{
+				GqlExpr    *ref = expr->reference;
+
+				if (ref->type != JSONBOID)
+					emit_scalar_to_jsonb(sql, ref->type);
+				emit_binding_scalar_reference(sql, ref, source);
+				if (ref->type == gql_type_oid("graphid"))
+					appendStringInfoString(sql, "::pg_catalog.int8");
+				if (ref->type != JSONBOID)
+					appendStringInfoChar(sql, ')');
+			}
+			else if (source != NULL && source->result_row != NULL)
+			{
+				Oid			type = expr->reference->type;
+
+				if (type != JSONBOID)
+					emit_scalar_to_jsonb(sql, type);
+				appendStringInfo(sql, "%s.c%d", source->result_row, expr->argument);
+				if (type != JSONBOID)
+					appendStringInfoChar(sql, ')');
+			}
+			else if (source == NULL || (source->plan == NULL && source->row_inputs == NULL))
 			{
 				const GqlExpr *ref = expr->reference;
 
 				if (ref->group_broadcast)
 					appendStringInfo(sql, "(CASE WHEN b%d.id IS NOT NULL THEN ", ref->group_column);
 				if (ref->type != JSONBOID)
-					appendStringInfoString(sql, "pg_catalog.to_jsonb(");
-				emit_member_reference(sql, ref, ref->type);
+					emit_scalar_to_jsonb(sql, ref->type);
+				emit_member_reference(sql, ref, ref->type, expr->request_semantics);
 				if (ref->kind == GQL_EXPR_GRAPH_ID)
 					appendStringInfoString(sql, "::pg_catalog.int8");
 				if (ref->type != JSONBOID)
@@ -7068,86 +21843,2230 @@ emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 					appendStringInfo(sql, " ELSE (gql._check_visible_elements(ARRAY[]::pg_catalog.jsonb[],"
 									 " (b%d.id IS NULL)::pg_catalog.int4))[1] END)", ref->group_column);
 			}
+			else if (source->row_inputs != NULL)
+			{
+				const GqlExpr *ref = expr->reference;
+				bool		property = ref->kind == GQL_EXPR_PROPERTY;
+				bool		cast = property && ref->type != JSONBOID;
+
+				if (cast)
+					emit_scalar_to_jsonb(sql, ref->type);
+				if (property)
+					appendStringInfoString(sql, "gql._cast_property(");
+				emit_plain_scalar_input(sql, expr, source);
+				if (property)
+					emit_property_cast_suffix(sql, ref->type, expr->request_semantics);
+				if (cast)
+					appendStringInfoChar(sql, ')');
+			}
 			else
-				emit_write_match_value(sql, expr->reference, write);
+				emit_write_match_value(sql, expr->reference, source);
+			return;
+		case GQL_SCALAR_PROPERTY:
+			emit_scalar_property(sql, expr, source, conditional, NULL);
 			return;
 		case GQL_SCALAR_CAST:
-			appendStringInfoString(sql, "pg_catalog.to_jsonb(");
-			emit_scalar_cast(sql, expr->left, write, conditional, expr->type);
+			emit_scalar_to_jsonb(sql, expr->type);
+			emit_scalar_cast(sql, expr->left, source, conditional, expr->type);
 			appendStringInfoChar(sql, ')');
 			return;
 		case GQL_SCALAR_CASE:
-			appendStringInfoString(sql, "(CASE");
-			do
-			{
-				appendStringInfoString(sql, " WHEN ");
-				emit_scalar_cast(sql, expr->left, write, true, BOOLOID);
-				appendStringInfoString(sql, " THEN ");
-				emit_scalar_value(sql, expr->right, write, true);
-				expr = expr->otherwise;
-			} while (expr != NULL && expr->kind == GQL_SCALAR_CASE);
-			if (expr != NULL)
-			{
-				appendStringInfoString(sql, " ELSE ");
-				emit_scalar_value(sql, expr, write, true);
-			}
-			appendStringInfoString(sql, " END)");
+		case GQL_SCALAR_SIMPLE_CASE:
+		case GQL_SCALAR_COALESCE:
+		case GQL_SCALAR_NULLIF:
+		{
+			Oid			type = scalar_operator_type(expr);
+
+			if (OidIsValid(element_reference_type(type)))
+				ereport(ERROR,
+						(errcode(scalar_type_sqlstate(expr)),
+						 errmsg("GQL cannot use an element reference as a scalar value"),
+						 gql_status_detail(scalar_type_sqlstate(expr))));
+			if (type == FLOAT8OID)
+				emit_scalar_to_jsonb(sql, type);
+			emit_scalar_conditional(sql, expr, source, conditional, type);
+			if (type == FLOAT8OID)
+				appendStringInfoChar(sql, ')');
+			return;
+		}
+		case GQL_SCALAR_CASE_OPERAND:
+			appendStringInfoString(sql, scalar_is_float(expr, source) ?
+								   "gql._float_to_jsonb(simple_case.operand)" : "simple_case.operand");
 			return;
 		case GQL_SCALAR_COMPARE:
-			type = expr->comparison == GQL_COMPARE_EQ || expr->comparison == GQL_COMPARE_NE ?
-				JSONBOID : NUMERICOID;
 			appendStringInfoString(sql, "pg_catalog.to_jsonb((");
-			emit_scalar_cast(sql, expr->left, write, conditional, type);
-			appendStringInfo(sql, " OPERATOR(pg_catalog.%s) ", comparison_operator(expr->comparison));
-			emit_scalar_cast(sql, expr->right, write, conditional, type);
+			emit_scalar_comparison(sql, expr, source, conditional);
 			appendStringInfoString(sql, "))");
 			return;
-		case GQL_SCALAR_NULL_TEST:
+		case GQL_SCALAR_IS_TEST:
 			appendStringInfoString(sql, "pg_catalog.to_jsonb((");
-			emit_scalar_value(sql, expr->left, write, conditional);
-			appendStringInfoString(sql, expr->comparison == GQL_COMPARE_IS_NULL ?
-								   " IS NULL))" : " IS NOT NULL))");
+			if (gql_is_truth_test(expr->comparison))
+				emit_scalar_boolean(sql, expr->left, source, conditional);
+			else
+			{
+				Oid			type = scalar_operand_family(expr->left, source);
+
+				if (!OidIsValid(element_reference_type(type)))
+					type = scalar_operand_is_open(expr->left, source) ||
+						scalar_operand_is_framed_string(expr->left, source) ?
+						gql_type_oid("property_scalar") : JSONBOID;
+				emit_scalar_cast(sql, expr->left, source, conditional, type);
+			}
+			appendStringInfo(sql, "%s))", is_test_sql(expr->comparison));
+			return;
+		case GQL_SCALAR_NORMALIZE:
+		case GQL_SCALAR_NORMALIZED:
+			if (expr->kind == GQL_SCALAR_NORMALIZED &&
+				(scalar_operand_is_open(expr->left, source) || scalar_operand_is_framed_string(expr->left, source)))
+			{
+				appendStringInfoString(sql, "pg_catalog.to_jsonb(gql._property_string_normalized(");
+				emit_scalar_string_operand(sql, expr->left, source, conditional, gql_type_oid("property_scalar"));
+				appendStringInfo(sql, ", '%s'", gql_normal_form_name(expr->normal_form));
+				emit_request_diagnostics_end(sql, expr->request_semantics);
+				appendStringInfoChar(sql, ')');
+				return;
+			}
+			appendStringInfo(sql, "pg_catalog.to_jsonb(%s(",
+							 expr->kind == GQL_SCALAR_NORMALIZE ? "gql._string_normalize" : "pg_catalog.is_normalized");
+			emit_scalar_string_operand(sql, expr->left, source, conditional, TEXTOID);
+			appendStringInfo(sql, ", '%s'", gql_normal_form_name(expr->normal_form));
+			emit_request_diagnostics_end(sql, expr->kind == GQL_SCALAR_NORMALIZE && expr->request_semantics);
+			appendStringInfoChar(sql, ')');
+			return;
+		case GQL_SCALAR_CHAR_LENGTH:
+			if (scalar_operand_is_open(expr->left, source) || scalar_operand_is_framed_string(expr->left, source))
+			{
+				appendStringInfoString(sql, "pg_catalog.to_jsonb(gql._property_scalar_char_length(");
+				emit_scalar_string_operand(sql, expr->left, source, conditional, gql_type_oid("property_scalar"));
+				emit_request_diagnostics_end(sql, expr->request_semantics);
+				appendStringInfoChar(sql, ')');
+				return;
+			}
+			/* fall through */
+		case GQL_SCALAR_TRIM:
+			appendStringInfo(sql, "pg_catalog.to_jsonb(pg_catalog.%s(",
+							 expr->kind == GQL_SCALAR_CHAR_LENGTH ? "char_length" : "btrim");
+			emit_scalar_string_operand(sql, expr->left, source, conditional, TEXTOID);
+			appendStringInfoString(sql, "))");
+			return;
+		case GQL_SCALAR_UPPER:
+		case GQL_SCALAR_LOWER:
+			appendStringInfoString(sql, "pg_catalog.to_jsonb(gql._string_case(");
+			emit_scalar_string_operand(sql, expr->left, source, conditional, TEXTOID);
+			appendStringInfo(sql, ", %s", expr->kind == GQL_SCALAR_UPPER ? "true" : "false");
+			emit_request_diagnostics_end(sql, expr->request_semantics);
+			appendStringInfoChar(sql, ')');
+			return;
+		case GQL_SCALAR_LEFT:
+		case GQL_SCALAR_RIGHT:
+			appendStringInfoString(sql, "pg_catalog.to_jsonb(gql._string_slice(");
+			emit_scalar_string_operand(sql, expr->left, source, conditional, TEXTOID);
+			appendStringInfoString(sql, ", ");
+			emit_string_slice_length(sql, expr->right, source, conditional);
+			appendStringInfo(sql, ", %s", expr->kind == GQL_SCALAR_RIGHT ? "true" : "false");
+			emit_request_diagnostics_end(sql, expr->request_semantics);
+			appendStringInfoChar(sql, ')');
+			return;
+		case GQL_SCALAR_CONCAT:
+			appendStringInfoString(sql, "pg_catalog.to_jsonb(");
+			emit_scalar_concat(sql, expr, source, conditional, TEXTOID);
+			appendStringInfoChar(sql, ')');
 			return;
 		case GQL_SCALAR_ADD:
-			op = "OPERATOR(pg_catalog.+)";
-			break;
 		case GQL_SCALAR_SUBTRACT:
-			op = "OPERATOR(pg_catalog.-)";
-			break;
 		case GQL_SCALAR_MULTIPLY:
-			op = "OPERATOR(pg_catalog.*)";
-			break;
 		case GQL_SCALAR_DIVIDE:
-			op = "OPERATOR(pg_catalog./)";
-			break;
-		case GQL_SCALAR_CONCAT:
-			op = "OPERATOR(pg_catalog.||)";
-			break;
+		{
+			Oid			type = scalar_operator_type(expr);
+
+			emit_scalar_to_jsonb(sql, type);
+			emit_scalar_arithmetic(sql, expr, source, conditional, type);
+			appendStringInfoChar(sql, ')');
+			return;
+		}
 		case GQL_SCALAR_NOT:
 		case GQL_SCALAR_AND:
 		case GQL_SCALAR_OR:
-			op = expr->kind == GQL_SCALAR_NOT ? "NOT" : expr->kind == GQL_SCALAR_AND ? "AND" : "OR";
-			break;
+			appendStringInfoString(sql, "pg_catalog.to_jsonb((");
+			if (expr->kind == GQL_SCALAR_NOT)
+				appendStringInfoString(sql, "NOT ");
+			emit_scalar_boolean(sql, expr->left, source, conditional);
+			if (expr->right != NULL)
+			{
+				appendStringInfoString(sql, expr->kind == GQL_SCALAR_AND ? " AND " : " OR ");
+				emit_scalar_boolean(sql, expr->right, source, conditional);
+			}
+			appendStringInfoString(sql, "))");
+			return;
 		default:
 			pg_unreachable();
 	}
-	type = scalar_operator_type(expr);
-	appendStringInfoString(sql, "pg_catalog.to_jsonb((");
-	if (expr->right == NULL && expr->kind != GQL_SCALAR_ADD)
-		appendStringInfo(sql, "%s ", op);
-	emit_scalar_cast(sql, expr->left, write, conditional, type);
-	if (expr->right != NULL)
-	{
-		appendStringInfo(sql, " %s ", op);
-		emit_scalar_cast(sql, expr->right, write, conditional, type);
-	}
-	appendStringInfoString(sql, "))");
 }
 
 static void
-emit_scalar_member(StringInfo sql, const GqlScalarExpr *expr, bool as_json)
+emit_unit_scalar(StringInfo sql, GqlQueryPlan *plan, GqlExpr *expr, bool conditional)
 {
-	emit_scalar_cast(sql, expr, NULL, false, as_json ? JSONBOID : scalar_operator_type(expr));
+	bind_compound_args(plan, expr->compound, false);
+	emit_scalar_cast(sql, expr->compound, NULL, conditional, expr->type);
+}
+
+static void
+emit_select_having(StringInfo sql, const GqlScalarExpr *condition)
+{
+	GqlScalarSource source = {.result_row = "h"};
+
+	emit_scalar_boolean(sql, condition, &source, true);
+}
+
+static void
+emit_select_input_scalar(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+						 GqlExpr *expr, const GqlPackedProgramSource *packed)
+{
+	GqlScalarSource source = {.binding_query = query, .binding_plan = plan,
+		.unit_row_guard = plan->exists_row_guard, .packed = packed};
+
+	bind_compound_args(plan, expr->compound, false);
+	emit_scalar_cast(sql, expr->compound, &source, false, expr->type);
+}
+
+static void
+emit_deferred_sort_key(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+					   GqlExpr *expr, const char *row, const GqlPackedProgramSource *packed)
+{
+	char	   *guard = row != NULL ?
+		psprintf("(%s.* IS DISTINCT FROM NULL) IS NOT NULL", row) : NULL;
+	GqlScalarSource source = {.binding_query = query, .binding_plan = plan,
+		.unit_row_guard = guard != NULL ? guard : plan->exists_row_guard, .packed = packed};
+
+	if (expr->wide_result_sql != NULL)
+		appendStringInfoString(sql, expr->wide_result_sql);
+	else if (expr->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
+	{
+		char	   *choice = expr->case_selector == NULL && expr->type == JSONBOID &&
+			matched_json_choice(expr->compound) ?
+			plan_matched_json_choice(query, plan, expr, false, source.unit_row_guard, packed) : NULL;
+
+		if (choice != NULL)
+		{
+			appendStringInfoString(sql, choice);
+			pfree(choice);
+		}
+		else
+		{
+			/* SQL fallback operands must stay correlated to the current working row. */
+			char	   *frame = plan_hybrid_frame(query, plan, expr, GQL_QUERY_MAX_RESULT_TERMS,
+												  false, source.unit_row_guard, packed);
+
+			emit_scalar_frame_result(sql, expr, frame);
+			pfree(frame);
+		}
+	}
+	else if (expr->kind == GQL_EXPR_COMPOUND)
+	{
+		bind_compound_args(plan, expr->compound, false);
+		emit_scalar_cast(sql, expr->compound, &source, true, expr->type);
+	}
+	else
+		emit_binding_scalar_reference(sql, expr, &source);
+	if (guard != NULL)
+		pfree(guard);
+}
+
+static const char *
+scalar_program_evaluator(const GqlScalarProgram *program, bool prefix)
+{
+	if (program->volatile_eval)
+		return prefix ? "gql._eval_unit_scalar_prefix" : "gql._eval_unit_scalar_properties";
+	return prefix ? "gql._eval_scalar_prefix" : "gql._eval_scalar_properties";
+}
+
+static void
+emit_compiled_scalar_value(StringInfo sql, const GqlScalarProgram *program, const char *input,
+						   const char *case_operand)
+{
+	if (program->fallback != NULL)
+		appendStringInfoString(sql, "(COALESCE(");
+	appendStringInfo(sql, "%s($%d, COALESCE(%s, ",
+					 scalar_program_evaluator(program, program->fallback != NULL), program->code, input);
+	/* OPTIONAL MATCH contributes an all-null binding, not a null scalar expression. */
+	emit_program_inputs(sql, NULL, program->bindings, NIL, NULL);
+	appendStringInfo(sql, "), $%d, $%d", program->constants[0], program->constants[1]);
+	if (case_operand != NULL)
+		appendStringInfo(sql, ", %s", case_operand);
+	appendStringInfoChar(sql, ')');
+	if (program->fallback != NULL)
+		appendStringInfo(sql, ", ARRAY[gql.pack_property_scalar(%s)]))[1]", program->fallback->exists_sql);
+}
+
+static void
+emit_scalar_frame_result(StringInfo sql, const GqlExpr *expr, const char *value)
+{
+	Oid			natural = scalar_natural_type(expr->compound);
+	bool		framed = expr->type == gql_type_oid("property_scalar");
+	bool		boolean = !framed && (!OidIsValid(natural) || natural == BOOLOID);
+	bool		text = !framed && natural == TEXTOID;
+	bool		exact = !framed && !boolean && supported_numeric_type(natural) && natural != FLOAT8OID;
+	bool		floating = !framed && natural == FLOAT8OID;
+
+	if (expr->type == JSONBOID)
+		appendStringInfoString(sql, "pg_catalog.to_jsonb(");
+	if (boolean)
+		appendStringInfoString(sql, "gql._property_scalar_boolean(");
+	else if (text)
+		appendStringInfoString(sql, "pg_catalog.convert_from((gql.unpack_property_scalar(");
+	else if (exact)
+		appendStringInfoString(sql, "gql._property_scalar_numeric(");
+	else if (floating)
+		appendStringInfoString(sql, "gql._property_scalar_float(");
+	appendStringInfoString(sql, value);
+	if (boolean || exact || floating)
+		appendStringInfoString(sql, ", true)");
+	else if (text)
+		appendStringInfoString(sql, ")).utf8, 'UTF8') COLLATE pg_catalog.\"C\"");
+	if (expr->type == JSONBOID)
+		appendStringInfoChar(sql, ')');
+	else if (expr->type == INT4OID)
+		appendStringInfoString(sql, "::pg_catalog.int4");
+	else if (OidIsValid(element_reference_type(expr->type)))
+		appendStringInfo(sql, "::%s", format_type_be_qualified(expr->type));
+}
+
+typedef struct GqlHybridResult
+{
+	GqlScalarSource source;
+	const GqlExpr *projection;
+	const GqlQueryPlan *literals;
+	const GqlPackedProgramSource *packed;
+	Oid			frame;
+	int			remaining;
+	bool		identity_result;
+	bool		jsonb_result;
+} GqlHybridResult;
+
+static void emit_hybrid_frame(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value);
+static bool emit_hybrid_identity(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value);
+static bool emit_matched_json_choice(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value);
+static bool emit_hybrid_json_boolean(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value, bool frame);
+
+static void
+emit_hybrid_boolean(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
+{
+	check_boolean_operand(value);
+	if (matched_json_choice(value) && emit_hybrid_json_boolean(sql, hybrid, value, false))
+		return;
+	appendStringInfoString(sql, "gql._property_scalar_boolean(");
+	emit_hybrid_frame(sql, hybrid, value);
+	appendStringInfoString(sql, ", true)");
+}
+
+static void
+emit_hybrid_evaluator(StringInfo sql, GqlHybridResult *hybrid, GqlScalarProgram *program,
+					  bool prefix, const char *operand)
+{
+	bool		any_input = hybrid->source.grouped_unit_scalar &&
+		(program->bindings != NIL || program->captures != NIL);
+
+	if (--hybrid->remaining < 0 || program == NULL)
+		wide_result_error(hybrid->source.binding_query, hybrid->projection);
+	Assert(!(hybrid->identity_result || hybrid->jsonb_result) || !prefix);
+	/* A subplan prevents constant programs from being folded in skipped branches. */
+	appendStringInfo(sql, "%s($%d, (SELECT %s", hybrid->identity_result ? "gql._eval_unit_identity" :
+					 hybrid->jsonb_result ? "gql._eval_unit_jsonb" : scalar_program_evaluator(program, prefix),
+					 program->code, any_input ? "pg_catalog.any_value(" : "");
+	emit_program_inputs(sql, hybrid->source.binding_query, program->bindings, program->captures, hybrid->packed);
+	appendStringInfo(sql, "%s), $%d, $%d", any_input ? ")" : "", program->constants[0], program->constants[1]);
+	if (operand != NULL)
+		appendStringInfo(sql, ", %s", operand);
+	appendStringInfoChar(sql, ')');
+	list_free(program->bindings);
+	list_free_deep(program->captures);
+	pfree(program);
+}
+
+static void
+emit_predicate_program_result(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+							  GqlScalarProgram *program, const GqlPackedProgramSource *packed)
+{
+	GqlHybridResult hybrid = {.source = {.binding_query = query, .binding_plan = plan, .packed = packed},
+		.packed = packed, .remaining = 1};
+
+	appendStringInfoString(sql, "gql._property_scalar_boolean(");
+	emit_hybrid_evaluator(sql, &hybrid, program, false, NULL);
+	appendStringInfoString(sql, ", true)");
+}
+
+static bool
+emit_native_predicate_program(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	GqlQueryPlan *plan = source->binding_plan;
+	int			last_binding = -1;
+	GqlQueryPlan literals;
+	GqlScalarProgram *program;
+	GqlHybridResult hybrid = {.source = *source, .packed = source->packed, .remaining = 1};
+
+	if (expr->kind == GQL_SCALAR_LITERAL || expr->kind == GQL_SCALAR_REFERENCE ||
+		scalar_natural_type(expr) != BOOLOID || !scalar_has_exists(expr))
+		return false;
+
+	/* Read the SQL literal slots before compile_result_program appends its own arguments. */
+	literals = *(plan->argument_plan != NULL ? plan->argument_plan : plan);
+	Assert(literals.result_args == 0);
+	literals.compile_matched_values = true;
+	literals.compile_exists_probes = true;
+	if (!boolean_program_scalar(expr, &literals, &last_binding))
+		return false;
+	program = compile_result_program(plan, &literals, expr, last_binding, false, NULL, NIL);
+	if (program == NULL)
+		return false;
+	appendStringInfoString(sql, "pg_catalog.to_jsonb(gql._property_scalar_boolean(");
+	emit_hybrid_evaluator(sql, &hybrid, program, false, NULL);
+	appendStringInfoString(sql, ", true))");
+	return true;
+}
+
+static void
+emit_hybrid_program(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value,
+					int last_binding, bool prefix, const GqlScalarExpr *last,
+					const GqlScalarExpr *selector)
+{
+	GqlScalarProgram *program = compile_result_program(hybrid->source.binding_plan, hybrid->literals,
+													  value, last_binding, prefix, last, NIL);
+	const char *operand = selector == NULL ? NULL :
+		selector == hybrid->projection->case_selector ? "simple_case.operand" : "hybrid_case.operand";
+
+	emit_hybrid_evaluator(sql, hybrid, program, prefix, operand);
+}
+
+static void
+emit_hybrid_index_span(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *first,
+					   int count, int last_binding, int offset)
+{
+	List	   *values = NIL;
+	GqlScalarProgram *program;
+	char	   *operand = psprintf("gql.pack_property_scalar(label_case.i - %d)", offset);
+
+	for (int i = 0; i < count; i++, first = first->otherwise)
+		values = lappend(values, first->right);
+	program = compile_result_program(hybrid->source.binding_plan, hybrid->literals,
+									 NULL, last_binding, true, NULL, values);
+	list_free(values);
+	emit_hybrid_evaluator(sql, hybrid, program, true, operand);
+	pfree(operand);
+	appendStringInfoString(sql, ", ");
+}
+
+static void
+emit_scheduled_exists_ordinal(StringInfo sql, GqlHybridResult *hybrid,
+							  const GqlExistsRun *run, int position)
+{
+	GqlQueryPlan *plan = hybrid->source.binding_plan;
+	int			program_arg = bind_exists_probe_indices(plan, run->steps);
+	int			last_binding = -1;
+	List	   *values = NIL;
+	ListCell   *cell;
+	bool		sql_tests = false;
+	bool		program_tests = false;
+	char		name[32];
+	char		step[40];
+
+	snprintf(name, sizeof(name), "exists_probe_%d", position);
+	snprintf(step, sizeof(step), "%s_step", name);
+	appendStringInfo(sql, "(WITH RECURSIVE %s(pc, v, stk, hit) AS ("
+					 " SELECT 1, NULL::pg_catalog.bool, ARRAY[]::pg_catalog.bool[], 0 WHERE %s",
+					 name, run->row_guard != NULL ? run->row_guard : "true");
+	appendStringInfo(sql, " UNION ALL SELECT CASE WHEN jump.take THEN %s.arg ELSE %s.pc + 2 END,"
+					 " tested.v, CASE WHEN %s.kind IN (%d, %d) AND NOT jump.take"
+					 " THEN ARRAY[%s.v] OPERATOR(pg_catalog.||) %s.stk"
+					 " WHEN %s.kind IN (%d, %d) THEN %s.stk[2:] ELSE %s.stk END,"
+					 " CASE WHEN %s.kind = %d AND %s.v IS TRUE THEN %s.arg ELSE 0 END",
+					 step, name, step, GQL_EXISTS_STEP_SKIP_AND, GQL_EXISTS_STEP_SKIP_OR, name, name,
+					 step, GQL_EXISTS_STEP_AND, GQL_EXISTS_STEP_OR, name, name,
+					 step, GQL_EXISTS_STEP_WHEN, name, step);
+	appendStringInfo(sql, " FROM %s CROSS JOIN LATERAL (SELECT ($%d)[%s.pc] AS kind, ($%d)[%s.pc + 1] AS arg"
+					 " WHERE %s.hit = 0 AND %s.pc < %d OFFSET 0) AS %s",
+					 name, program_arg, name, program_arg, name, name, name, list_length(run->steps), step);
+	appendStringInfo(sql, " CROSS JOIN LATERAL (SELECT (%s.kind = %d AND %s.v IS FALSE) OR"
+					 " (%s.kind = %d AND %s.v IS TRUE) AS take) AS jump",
+					 step, GQL_EXISTS_STEP_SKIP_AND, name, step, GQL_EXISTS_STEP_SKIP_OR, name);
+	/* Only TEST executes an operand. Each probe carries its own occurrence index. */
+	appendStringInfo(sql, " CROSS JOIN LATERAL (SELECT CASE %s.kind"
+					 " WHEN %d THEN %s.stk[1] AND %s.v WHEN %d THEN %s.stk[1] OR %s.v"
+					 " WHEN %d THEN NOT %s.v WHEN %d THEN CASE %s.arg",
+					 step, GQL_EXISTS_STEP_AND, name, name, GQL_EXISTS_STEP_OR, name, name,
+					 GQL_EXISTS_STEP_NOT, name, GQL_EXISTS_STEP_IS_TEST, step);
+	for (GqlComparison comparison = GQL_COMPARE_IS_NULL; comparison <= GQL_COMPARE_IS_NOT_UNKNOWN; comparison++)
+		appendStringInfo(sql, " WHEN %d THEN %s.v%s", comparison, name, is_test_sql(comparison));
+	appendStringInfo(sql, " END WHEN %d THEN CASE WHEN %s.arg < 0 THEN (%s) ELSE ",
+					 GQL_EXISTS_STEP_TEST, step, run->probe_sql);
+	foreach(cell, run->scalar_tests)
+	{
+		GqlScalarExpr *test = lfirst(cell);
+		int			binding = last_binding;
+
+		if (boolean_program_condition(test, hybrid->literals, &binding))
+		{
+			last_binding = binding;
+			program_tests = true;
+			values = lappend(values, test);
+		}
+		else
+		{
+			if (!sql_tests)
+				appendStringInfo(sql, "CASE %s.arg", step);
+			sql_tests = true;
+			appendStringInfo(sql, " WHEN %d THEN ", foreach_current_index(cell) + 1);
+			emit_hybrid_boolean(sql, hybrid, test);
+			values = lappend(values, NULL);
+		}
+	}
+	if (sql_tests)
+		appendStringInfoString(sql, " ELSE ");
+	if (program_tests)
+	{
+		GqlScalarProgram *program = compile_result_program(plan, hybrid->literals, NULL,
+														  last_binding, true, NULL, values);
+		char	   *operand = psprintf("gql.pack_property_scalar(%s.arg)", step);
+
+		appendStringInfoString(sql, "gql._property_scalar_boolean((");
+		emit_hybrid_evaluator(sql, hybrid, program, true, operand);
+		appendStringInfoString(sql, ")[1], true)");
+		pfree(operand);
+	}
+	else
+		appendStringInfoString(sql, "false");
+	list_free(values);
+	if (sql_tests)
+		appendStringInfoString(sql, " END");
+	appendStringInfo(sql, " END ELSE %s.v END AS v OFFSET 0) AS tested)"
+					 " SELECT hit FROM %s WHERE hit <> 0)", name, name);
+}
+
+static GqlScalarExpr *
+emit_hybrid_exists_dispatch(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *arm,
+							const GqlExistsRun *run, int position)
+{
+	GqlScalarExpr *first = NULL;
+	int			first_index = 0;
+	int			last_binding = -1;
+	int			count = run->arm_count;
+
+	if (run->sql_results != NIL)
+	{
+		ListCell   *cell;
+
+		/* Use the native run's deduplicated THEN expressions and original order. */
+		appendStringInfo(sql, "CASE ($%d)[%s]", run->result_order_arg, run->ordinal_sql);
+		foreach(cell, run->sql_results)
+		{
+			appendStringInfo(sql, " WHEN %d THEN ARRAY[", foreach_current_index(cell) + 1);
+			emit_hybrid_frame(sql, hybrid, lfirst(cell));
+			appendStringInfoChar(sql, ']');
+		}
+		appendStringInfoString(sql, " END, ");
+		for (int i = 1; i < count; i++)
+			arm = arm->otherwise;
+		return arm;
+	}
+
+	appendStringInfoString(sql, "(SELECT COALESCE(");
+	for (int i = 0; i < count; i++)
+	{
+		int			arm_binding = last_binding;
+
+		if (boolean_program_scalar(arm->right, hybrid->literals, &arm_binding))
+		{
+			if (first == NULL)
+			{
+				first = arm;
+				first_index = i;
+			}
+			last_binding = arm_binding;
+		}
+		else
+		{
+			if (first != NULL)
+				emit_hybrid_index_span(sql, hybrid, first, i - first_index, last_binding, first_index);
+			first = NULL;
+			last_binding = -1;
+			if (--hybrid->remaining < 0)
+				wide_result_error(hybrid->source.binding_query, hybrid->projection);
+			appendStringInfo(sql, "(CASE label_case.i WHEN %d THEN ARRAY[", i + 1);
+			emit_hybrid_frame(sql, hybrid, arm->right);
+			appendStringInfoString(sql, "] END), ");
+		}
+		if (i + 1 < count)
+			arm = arm->otherwise;
+	}
+	if (first != NULL)
+		emit_hybrid_index_span(sql, hybrid, first, count - first_index, last_binding, first_index);
+	appendStringInfoString(sql, "NULL::gql.property_scalar[]) FROM (SELECT ");
+	if (run->steps != NIL)
+		emit_scheduled_exists_ordinal(sql, hybrid, run, position);
+	else
+		appendStringInfoString(sql, run->ordinal_sql);
+	appendStringInfoString(sql, " AS i OFFSET 0) AS label_case), ");
+	return arm;
+}
+
+static void
+emit_hybrid_span(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *first,
+				 const GqlScalarExpr *last, int last_binding, const GqlScalarExpr *selector)
+{
+	bool		coalesce = first->kind == GQL_SCALAR_COALESCE;
+
+	if (coalesce)
+		appendStringInfoChar(sql, '(');
+	emit_hybrid_program(sql, hybrid, first, last_binding, true, last, selector);
+	appendStringInfoString(sql, coalesce ? ")[1], " : ", ");
+}
+
+static void
+emit_hybrid_comparison(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *test,
+					   const GqlScalarExpr *selector)
+{
+	const GqlScalarExpr *left = selector != NULL ? selector : test->left;
+	Oid			graphid = gql_type_oid("graphid");
+	Oid			left_family = boolean_program_family(left, true);
+	Oid			right_family = boolean_program_family(test->right, true);
+	bool		reference = OidIsValid(element_reference_type(left_family)) ||
+		OidIsValid(element_reference_type(right_family));
+
+	check_scalar_comparison_types(left_family, right_family, scalar_type_sqlstate(test));
+	if (right_family == graphid)
+	{
+		StringInfoData identity;
+
+		Assert(!OidIsValid(left_family));
+		initStringInfo(&identity);
+		if (!emit_hybrid_identity(&identity, hybrid, test->right))
+			wide_result_error(hybrid->source.binding_query, hybrid->projection);
+		appendStringInfo(sql, "(NULL::gql.graphid OPERATOR(pg_catalog.%s) (%s))",
+						 comparison_operator(test->comparison), identity.data);
+		pfree(identity.data);
+		return;
+	}
+	if (reference)
+		check_open_reference_comparison(left_family, scalar_is_open_value(left) || matched_json_choice(left),
+										right_family, scalar_is_open_value(test->right) || matched_json_choice(test->right),
+										scalar_type_sqlstate(test));
+	appendStringInfoString(sql, reference ? "(gql._compare_references(" : "(gql._compare_open_property(");
+	if (selector != NULL)
+		appendStringInfoString(sql, selector == hybrid->projection->case_selector ?
+							   "simple_case.operand" : "hybrid_case.operand");
+	else
+		emit_hybrid_frame(sql, hybrid, test->left);
+	appendStringInfoString(sql, ", ");
+	emit_hybrid_frame(sql, hybrid, test->right);
+	appendStringInfo(sql, "%s) OPERATOR(pg_catalog.%s) 0)", reference ? "" : ", true",
+					 comparison_operator(test->comparison));
+}
+
+static void
+emit_hybrid_simple_when(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *test,
+						const GqlScalarExpr *selector)
+{
+	int			last_binding = -1;
+
+	check_stack_depth();
+	if (boolean_program_simple_when(test, selector, hybrid->literals, &last_binding))
+	{
+		appendStringInfoString(sql, "gql._property_scalar_boolean(");
+		emit_hybrid_program(sql, hybrid, test, last_binding, false, NULL, selector);
+		appendStringInfoString(sql, ", true)");
+		return;
+	}
+	if (--hybrid->remaining < 0)
+		wide_result_error(hybrid->source.binding_query, hybrid->projection);
+	if (test->kind == GQL_SCALAR_OR)
+	{
+		/* WHEN only distinguishes TRUE from FALSE and UNKNOWN. */
+		appendStringInfoString(sql, "(CASE WHEN ");
+		emit_hybrid_simple_when(sql, hybrid, test->left, selector);
+		appendStringInfoString(sql, " THEN TRUE ELSE ");
+		emit_hybrid_simple_when(sql, hybrid, test->right, selector);
+		appendStringInfoString(sql, " END)");
+	}
+	else if (test->kind == GQL_SCALAR_COMPARE)
+		emit_hybrid_comparison(sql, hybrid, test, selector);
+	else
+	{
+		check_scalar_comparison_types(scalar_builtin_family(selector),
+									  boolean_program_normalized(test) != NULL ? TEXTOID : BOOLOID,
+									  scalar_type_sqlstate(test));
+		wide_result_error(hybrid->source.binding_query, hybrid->projection);
+	}
+}
+
+static void
+emit_hybrid_conditional(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value,
+						GqlScalarExpr *selector)
+{
+	bool		searched = value->kind == GQL_SCALAR_CASE;
+	bool		simple = selector != NULL;
+	bool		framed_selector = simple && selector == hybrid->projection->case_selector;
+	Oid			family = scalar_builtin_family(selector);
+	Oid			natural = scalar_natural_type(value);
+	GqlExactScale scale = natural == NUMERICOID ? scalar_declared_scale(value) : (GqlExactScale) {0};
+	bool		pad = scale.value > 0 && scale.value < GQL_UNKNOWN_EXACT_SCALE;
+	GqlScalarExpr *first = NULL;
+	const GqlScalarExpr *last = NULL;
+	int			last_binding = -1;
+	bool		more;
+
+	check_conditional_result_types(value);
+	if (simple)
+	{
+		if ((!framed_selector && family == gql_type_oid("graphid")) ||
+			matched_json_choice(selector))
+			wide_result_error(hybrid->source.binding_query, hybrid->projection);
+		if (!framed_selector)
+			appendStringInfoString(sql, "(SELECT ");
+	}
+	if (natural == FLOAT8OID)
+		appendStringInfoString(sql, "gql.pack_property_scalar(gql._property_scalar_float(");
+	else if (scale.sql != NULL)
+		emit_occurrence_scaled_result_open(sql, gql_type_oid("property_scalar"));
+	else if (pad)
+		appendStringInfoString(sql, "gql._pack_exact_scalar(pg_catalog.round(gql._property_scalar_numeric(");
+
+	/* CASE prefixes return NULL on a miss and ARRAY[NULL] for a selected NULL. */
+	appendStringInfoString(sql, searched ? "(COALESCE(" : "COALESCE(");
+	do
+	{
+		GqlScalarExpr *result = searched ? value->right : value->left;
+		GqlScalarExpr *probe = searched && !simple ? first_case_probe(value->left, true) : NULL;
+		const GqlExistsRun *run = probe != NULL ? probe->reference->exists_run : NULL;
+		int			arm_binding = last_binding;
+
+		if (run != NULL && run->selects_arm)
+		{
+			if (first != NULL)
+				emit_hybrid_span(sql, hybrid, first, last, last_binding, NULL);
+			first = NULL;
+			last_binding = -1;
+			value = emit_hybrid_exists_dispatch(sql, hybrid, value, run, probe->reference->position);
+		}
+		else if ((!searched || (simple ?
+						   boolean_program_simple_when(value->left, selector, hybrid->literals, &arm_binding) :
+						   boolean_program_condition(value->left, hybrid->literals, &arm_binding))) &&
+			boolean_program_scalar(result, hybrid->literals, &arm_binding))
+		{
+			if (first == NULL)
+				first = value;
+			last = value;
+			last_binding = arm_binding;
+		}
+		else
+		{
+			if (first != NULL)
+				emit_hybrid_span(sql, hybrid, first, last, last_binding, selector);
+			first = NULL;
+			last_binding = -1;
+			if (--hybrid->remaining < 0)
+				wide_result_error(hybrid->source.binding_query, hybrid->projection);
+			if (searched)
+			{
+				appendStringInfoString(sql, "(CASE WHEN ");
+				if (simple)
+					emit_hybrid_simple_when(sql, hybrid, value->left, selector);
+				else
+					emit_hybrid_boolean(sql, hybrid, value->left);
+				appendStringInfoString(sql, " THEN ARRAY[");
+			}
+			emit_hybrid_frame(sql, hybrid, result);
+			appendStringInfoString(sql, searched ? "] END), " : ", ");
+		}
+		more = value->continues_conditional;
+		value = searched ? value->otherwise : value->right;
+	} while (more);
+	if (first != NULL)
+		emit_hybrid_span(sql, hybrid, first, last, last_binding, selector);
+	if (searched)
+		appendStringInfoString(sql, "ARRAY[");
+	emit_hybrid_frame(sql, hybrid, value);
+	appendStringInfoString(sql, searched ? "]))[1]" : ")");
+
+	/* Apply the common type of the original conditional, not that of each span. */
+	if (natural == FLOAT8OID)
+		appendStringInfoString(sql, ", true))");
+	else if (scale.sql != NULL)
+		emit_occurrence_scaled_result_close(sql, scale);
+	else if (pad)
+		appendStringInfo(sql, ", true), %d))", scale.value);
+	if (simple && !framed_selector)
+	{
+		appendStringInfoString(sql, " FROM (SELECT ");
+		emit_hybrid_frame(sql, hybrid, selector);
+		appendStringInfoString(sql, " AS operand OFFSET 0) AS hybrid_case)");
+	}
+}
+
+static void
+emit_hybrid_logic(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
+{
+	const char *stop = value->kind == GQL_SCALAR_AND ? "FALSE" : "TRUE";
+
+	/* Evaluate the RHS once, and only if the LHS cannot settle the result. */
+	appendStringInfo(sql, "gql.pack_property_scalar((SELECT CASE WHEN hybrid_lhs.v IS %s THEN %s"
+					 " ELSE (SELECT CASE WHEN hybrid_lhs.v IS NULL AND hybrid_rhs.v IS NOT %s"
+					 " THEN NULL ELSE hybrid_rhs.v END FROM (SELECT ", stop, stop, stop);
+	emit_hybrid_boolean(sql, hybrid, value->right);
+	appendStringInfoString(sql, " AS v OFFSET 0) AS hybrid_rhs) END FROM (SELECT ");
+	emit_hybrid_boolean(sql, hybrid, value->left);
+	appendStringInfoString(sql, " AS v OFFSET 0) AS hybrid_lhs))");
+}
+
+static bool
+matched_json_choice(const GqlScalarExpr *value)
+{
+	if (value == NULL)
+		return false;
+	if (boolean_program_json_property(value))
+		return true;
+	if (value->kind == GQL_SCALAR_REFERENCE && value->reference->compiled_unit_set)
+		return scalar_natural_type(value) == JSONBOID;
+	return (value->kind == GQL_SCALAR_PROPERTY || value->kind == GQL_SCALAR_COALESCE ||
+			value->kind == GQL_SCALAR_CASE || value->kind == GQL_SCALAR_SIMPLE_CASE ||
+			value->kind == GQL_SCALAR_NULLIF) &&
+		scalar_natural_type(value) == JSONBOID;
+}
+
+static bool
+collect_hybrid_inputs(GqlScalarExpr *value, int *remaining, List **inputs, bool jsonb)
+{
+	check_stack_depth();
+	for (; value != NULL; value = gql_scalar_tail(value))
+	{
+		const GqlExistsRun *run;
+		bool		raw_choice;
+
+		if (value->kind == GQL_SCALAR_CAST)
+			return scalar_fits_terms(value, remaining, false);
+		if (--*remaining < 0)
+			return false;
+		if (value->kind == GQL_SCALAR_CASE && (run = sql_case_run(value)) != NULL)
+		{
+			ListCell   *cell;
+
+			foreach(cell, run->sql_results)
+				if (!collect_hybrid_inputs(lfirst(cell), remaining, inputs, jsonb))
+					return false;
+			for (int i = 1; i < run->count; i++)
+				value = value->otherwise;
+			continue;
+		}
+		raw_choice = jsonb && matched_json_choice(value) &&
+			(scalar_has_exists(value) || !scalar_fits_terms(value, &(int) {*remaining}, false));
+		if (raw_choice ||
+			(value->kind == GQL_SCALAR_REFERENCE && value->reference->compiled_unit_set) ||
+			((value->kind == GQL_SCALAR_CASE || value->kind == GQL_SCALAR_SIMPLE_CASE ||
+			  value->kind == GQL_SCALAR_COALESCE || value->kind == GQL_SCALAR_NULLIF) &&
+			 ((jsonb && scalar_natural_type(value) == gql_type_oid("graphid") &&
+			   !scalar_fits_terms(value, &(int) {*remaining}, false)) ||
+			  ((scalar_has_exists(value) ||
+				!scalar_fits_terms(value, &(int) {*remaining}, false)) &&
+			   (scalar_is_open_value(value) || scalar_is_framed_string(value) ||
+				program_conditional_result_type(scalar_natural_type(value)) ||
+				OidIsValid(element_reference_type(scalar_natural_type(value))))))))
+		{
+			GqlHybridInput *input = palloc0_object(GqlHybridInput);
+
+			input->value = value;
+			input->jsonb = raw_choice;
+			*inputs = lappend(*inputs, input);
+			return true;
+		}
+		if ((value->kind == GQL_SCALAR_REFERENCE &&
+			 (value->reference->kind == GQL_EXPR_AGGREGATE ||
+			  (value->reference->exists_run != NULL && value->reference->exists_run->selects_arm))) ||
+			!collect_hybrid_inputs(value->left, remaining, inputs, jsonb) ||
+			(value->otherwise != NULL && !collect_hybrid_inputs(value->right, remaining, inputs, jsonb)))
+			return false;
+	}
+	return true;
+}
+
+static void
+emit_hybrid_operator(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
+{
+	GqlScalarSource source = hybrid->source;
+	List	   *inputs = NIL;
+	ListCell   *cell;
+
+	/* Keep native operator typing and primary evaluation around the compiled operands. */
+	if (!collect_hybrid_inputs(value, &hybrid->remaining, &inputs, true) || inputs == NIL)
+		wide_result_error(source.binding_query, hybrid->projection);
+	foreach(cell, inputs)
+	{
+		GqlHybridInput *input = lfirst(cell);
+		StringInfoData frame;
+
+		initStringInfo(&frame);
+		if (scalar_natural_type(input->value) == gql_type_oid("graphid"))
+		{
+			if (!emit_hybrid_identity(&frame, hybrid, input->value))
+				wide_result_error(source.binding_query, hybrid->projection);
+		}
+		else if (!input->jsonb)
+			emit_hybrid_frame(&frame, hybrid, input->value);
+		else if (!emit_matched_json_choice(&frame, hybrid, input->value))
+			wide_result_error(source.binding_query, hybrid->projection);
+		input->frame = frame.data;
+	}
+	bind_compound_args(source.binding_plan, value, false);
+	source.hybrid_inputs = inputs;
+	emit_open_conditional_result(sql, value, &source, true, hybrid->frame);
+	foreach(cell, inputs)
+	{
+		GqlHybridInput *input = lfirst(cell);
+
+		pfree(input->frame);
+	}
+	list_free_deep(inputs);
+}
+
+static bool
+hybrid_identity_test(const GqlScalarExpr *value)
+{
+	if (value->kind == GQL_SCALAR_COMPARE)
+	{
+		Oid			graphid = gql_type_oid("graphid");
+
+		return scalar_natural_type(value->left) == graphid ||
+			scalar_natural_type(value->right) == graphid;
+	}
+	return value->kind == GQL_SCALAR_IS_TEST && !gql_is_truth_test(value->comparison) &&
+		scalar_natural_type(value->left) == gql_type_oid("graphid");
+}
+
+typedef enum GqlJsonCaseResult
+{
+	GQL_JSON_CASE_SCALAR,
+	GQL_JSON_CASE_VALUE,
+	GQL_JSON_CASE_IDENTITY
+} GqlJsonCaseResult;
+
+static bool can_compile_json_simple_case(const GqlScalarExpr *value, const GqlQueryPlan *literals,
+										 const GqlQueryPlan *json_literals, int *last_binding,
+										 GqlJsonCaseResult result);
+static bool emit_hybrid_json_simple_case(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value, bool raw);
+static bool emit_hybrid_json_binary(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value, bool raw);
+static bool emit_hybrid_identity(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value);
+
+static bool can_compile_matched_json(const GqlScalarExpr *value, const GqlQueryPlan *literals,
+									 const GqlQueryPlan *json_literals, int *last_binding);
+
+static bool
+can_compile_json_result(const GqlScalarExpr *value, const GqlQueryPlan *literals,
+						const GqlQueryPlan *json_literals, int *last_binding)
+{
+	Oid			type;
+
+	if (value == NULL)
+		return true;
+	if (matched_json_choice(value))
+		return can_compile_matched_json(value, literals, json_literals, last_binding);
+	type = scalar_natural_type(value);
+	return (program_conditional_result_type(type) || boolean_program_reference_type(literals, type)) &&
+		(type != TEXTOID || GetDatabaseEncoding() == PG_UTF8) &&
+		boolean_program_scalar(value, json_literals, last_binding);
+}
+
+static bool
+can_compile_json_identity(const GqlScalarExpr *value, const GqlQueryPlan *literals,
+						  const GqlQueryPlan *json_literals, int *last_binding)
+{
+	Oid			graphid = gql_type_oid("graphid");
+
+	check_stack_depth();
+	while (value != NULL)
+	{
+		Oid			type = scalar_natural_type(value);
+
+		if (OidIsValid(type) && type != graphid)
+			return false;
+		if (value->kind == GQL_SCALAR_CASE || value->kind == GQL_SCALAR_COALESCE)
+		{
+			bool		searched = value->kind == GQL_SCALAR_CASE;
+			bool		more;
+
+			check_conditional_result_types(value);
+			do
+			{
+				if ((searched && !boolean_program_condition(value->left, json_literals, last_binding)) ||
+					!can_compile_json_identity(searched ? value->right : value->left,
+											   literals, json_literals, last_binding))
+					return false;
+				more = value->continues_conditional;
+				value = gql_scalar_tail(value);
+			} while (more);
+			continue;
+		}
+		if (value->kind == GQL_SCALAR_NULLIF)
+			return can_compile_json_identity(value->left, literals, json_literals, last_binding) &&
+				can_compile_json_identity(value->right, literals, json_literals, last_binding);
+		return boolean_program_value(value, literals, last_binding, true) ||
+			(value->kind == GQL_SCALAR_SIMPLE_CASE &&
+			 can_compile_json_simple_case(value, literals, json_literals, last_binding, GQL_JSON_CASE_IDENTITY));
+	}
+	return true;
+}
+
+static bool
+can_compile_matched_json(const GqlScalarExpr *value, const GqlQueryPlan *literals,
+						 const GqlQueryPlan *json_literals, int *last_binding)
+{
+	check_stack_depth();
+	if (value != NULL && (value->kind == GQL_SCALAR_CASE || value->kind == GQL_SCALAR_COALESCE))
+		check_conditional_result_types(value);
+	for (; value != NULL; value = gql_scalar_tail(value))
+	{
+		switch (value->kind)
+		{
+			case GQL_SCALAR_COALESCE:
+				if (!can_compile_json_result(value->left, literals, json_literals, last_binding))
+					return false;
+				if (!value->continues_conditional)
+					return can_compile_json_result(value->right, literals, json_literals, last_binding);
+				break;
+			case GQL_SCALAR_CASE:
+				if (!boolean_program_condition(value->left, json_literals, last_binding) ||
+					!can_compile_json_result(value->right, literals, json_literals, last_binding))
+					return false;
+				if (!value->continues_conditional)
+					return can_compile_json_result(value->otherwise, literals, json_literals, last_binding);
+				break;
+			case GQL_SCALAR_SIMPLE_CASE:
+				return can_compile_json_simple_case(value, literals, json_literals, last_binding, GQL_JSON_CASE_VALUE);
+			case GQL_SCALAR_NULLIF:
+				check_scalar_comparison_types(scalar_builtin_family(value->left),
+											  scalar_builtin_family(value->right), scalar_type_sqlstate(value));
+				check_open_reference_comparison(scalar_builtin_family(value->left),
+												scalar_is_open_value(value->left) || matched_json_choice(value->left),
+												scalar_builtin_family(value->right),
+												scalar_is_open_value(value->right) || matched_json_choice(value->right),
+												scalar_type_sqlstate(value));
+				return can_compile_matched_json(value->left, literals, json_literals, last_binding) &&
+					boolean_program_comparand(value->right, json_literals, last_binding, false);
+			case GQL_SCALAR_LITERAL:
+				return untyped_null_literal(value) && boolean_program_scalar(value, literals, last_binding);
+			case GQL_SCALAR_REFERENCE:
+				if (value->reference->compiled_unit_set && value->reference->type == JSONBOID)
+					return boolean_program_value(value, json_literals, last_binding, false);
+				if (!boolean_program_json_property(value))
+					return false;
+				*last_binding = Max(*last_binding, value->reference->binding);
+				return true;
+			case GQL_SCALAR_PROPERTY:
+				return !value->open_value && boolean_program_matched_property(value, json_literals) &&
+					can_compile_json_identity(value->left, literals, json_literals, last_binding);
+			default:
+				return false;
+		}
+	}
+	return true;
+}
+
+static bool
+can_compile_raw_json(const GqlScalarExpr *value, const GqlQueryPlan *literals, int *last_binding)
+{
+	return matched_json_choice(value) && can_compile_matched_json(value, literals, literals, last_binding);
+}
+
+static GqlScalarProgram *
+compile_json_scalar_program(GqlQueryPlan *plan, const GqlQueryPlan *literals, GqlScalarExpr *value)
+{
+	Oid			type;
+	GqlQueryPlan json_literals;
+	int			last_binding = -1;
+
+	if (!literals->compile_matched_values)
+		return NULL;
+	type = scalar_natural_type(value);
+	if (!(program_conditional_result_type(type) || scalar_is_open_value(value) ||
+		  scalar_is_framed_string(value) || boolean_program_reference_type(literals, type)) ||
+		matched_json_choice(value))
+		return NULL;
+	json_literals = *literals;
+	json_literals.compile_matched_json = true;
+	if (!boolean_program_scalar(value, &json_literals, &last_binding))
+		return NULL;
+	return compile_result_program(plan, &json_literals, value, last_binding, false, NULL, NIL);
+}
+
+static bool
+emit_hybrid_plain_choice(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value, bool identity)
+{
+	bool		searched = value->kind == GQL_SCALAR_CASE;
+	bool		(*emit_choice)(StringInfo, GqlHybridResult *, GqlScalarExpr *) =
+		identity ? emit_hybrid_identity : emit_matched_json_choice;
+	GqlScalarExpr *first = value;
+	StringInfoData selected;
+	int			budget = hybrid->remaining;
+
+	check_stack_depth();
+	if (!searched && value->kind != GQL_SCALAR_COALESCE)
+		return false;
+	check_conditional_result_types(value);
+	initStringInfo(&selected);
+	appendStringInfoString(&selected, searched ? "(CASE" : "COALESCE(");
+	for (;;)
+	{
+		bool		more = value->continues_conditional;
+
+		if (value != first)
+		{
+			GqlQueryPlan json_literals = *hybrid->literals;
+			int			last_binding = -1;
+
+			json_literals.compile_matched_json = true;
+			if (identity ? can_compile_json_identity(value, hybrid->literals, &json_literals, &last_binding) :
+				can_compile_matched_json(value, hybrid->literals, &json_literals, &last_binding))
+				break;
+		}
+		if (--hybrid->remaining < 0)
+			goto failed;
+		if (searched)
+		{
+			GqlScalarExpr *probe = first_case_probe(value->left, true);
+			int			remaining = hybrid->remaining;
+
+			if (probe != NULL && probe->reference->exists_run != NULL)
+			{
+				/* Finish the plain prefix; the shared run owns the remaining arms. */
+				if (value == first)
+					goto failed;
+				break;
+			}
+			appendStringInfoString(&selected, " WHEN ");
+			if (scalar_fits_terms(value->left, &remaining, false))
+			{
+				hybrid->remaining = remaining;
+				bind_compound_args(hybrid->source.binding_plan, value->left, false);
+				emit_scalar_boolean(&selected, value->left, &hybrid->source, true);
+			}
+			else if (matched_json_choice(value->left))
+			{
+				if (!emit_hybrid_json_boolean(&selected, hybrid, value->left, false))
+					goto failed;
+			}
+			else
+				emit_hybrid_boolean(&selected, hybrid, value->left);
+			appendStringInfoString(&selected, " THEN ");
+		}
+		if (!emit_choice(&selected, hybrid, searched ? value->right : value->left))
+			goto failed;
+		if (!searched)
+			appendStringInfoString(&selected, ", ");
+		value = gql_scalar_tail(value);
+		if (!more)
+			break;
+	}
+	if (searched)
+		appendStringInfoString(&selected, " ELSE ");
+	if (value != NULL)
+	{
+		if (!emit_choice(&selected, hybrid, value))
+			goto failed;
+	}
+	else
+		appendStringInfoString(&selected, identity ? "NULL::gql.graphid" : "NULL::pg_catalog.jsonb");
+	appendStringInfoString(&selected, searched ? " END)" : ")");
+	appendBinaryStringInfo(sql, selected.data, selected.len);
+	pfree(selected.data);
+	return true;
+
+failed:
+	hybrid->remaining = budget;
+	pfree(selected.data);
+	return false;
+}
+
+static bool emit_hybrid_json_simple_case(StringInfo sql, GqlHybridResult *hybrid,
+										 GqlScalarExpr *value, bool raw);
+
+static bool
+emit_hybrid_run_choice(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *arm, bool identity)
+{
+	const GqlScalarExpr *probe = arm->kind == GQL_SCALAR_CASE ? first_case_probe(arm->left, true) : NULL;
+	const GqlExistsRun *run = probe != NULL ? probe->reference->exists_run : NULL;
+	bool		(*emit_choice)(StringInfo, GqlHybridResult *, GqlScalarExpr *) =
+		identity ? emit_hybrid_identity : emit_matched_json_choice;
+	StringInfoData selected;
+	int			budget = hybrid->remaining;
+
+	check_stack_depth();
+	if (run == NULL || (run->selects_arm ? budget < 2 : budget <= 0))
+		return false;
+	initStringInfo(&selected);
+	hybrid->remaining--;
+	if (run->selects_arm)
+	{
+		GqlQueryPlan literals = *hybrid->literals;
+		GqlScalarExpr *first_arm = arm;
+		GqlScalarProgram *program;
+		List	   *values = NIL;
+		int			last_binding = -1;
+		bool		program_arms = true;
+
+		literals.compile_matched_json = true;
+		for (int i = 0; i < run->arm_count; i++)
+		{
+			if (program_arms &&
+				(identity ?
+				 can_compile_json_identity(arm->right, hybrid->literals, &literals, &last_binding) :
+				 can_compile_json_result(arm->right, hybrid->literals, &literals, &last_binding)))
+				values = lappend(values, arm->right);
+			else
+			{
+				list_free(values);
+				values = NIL;
+				program_arms = false;
+			}
+			if (i + 1 < run->arm_count)
+				arm = arm->otherwise;
+		}
+		if (program_arms)
+		{
+			program = compile_result_program(hybrid->source.binding_plan, &literals, NULL,
+											 last_binding, false, NULL, values);
+			list_free(values);
+			if (program == NULL)
+				goto failed;
+			appendStringInfoString(&selected, "(SELECT CASE WHEN label_case.i IS NOT NULL THEN ");
+			if (identity)
+				hybrid->identity_result = true;
+			else
+				hybrid->jsonb_result = true;
+			emit_hybrid_evaluator(&selected, hybrid, program, false, "gql.pack_property_scalar(label_case.i)");
+			hybrid->identity_result = false;
+			hybrid->jsonb_result = false;
+		}
+		else
+		{
+			GqlScalarExpr *choice = first_arm;
+
+			appendStringInfoString(&selected, "(SELECT CASE label_case.i");
+			for (int i = 0; i < run->arm_count; i++)
+			{
+				appendStringInfo(&selected, " WHEN %d THEN ", i + 1);
+				if (!emit_choice(&selected, hybrid, choice->right))
+					goto failed;
+				if (i + 1 < run->arm_count)
+					choice = choice->otherwise;
+			}
+		}
+	}
+	else
+	{
+		appendStringInfoString(&selected, "(CASE WHEN ");
+		emit_scalar_boolean(&selected, arm->left, &hybrid->source, true);
+		appendStringInfoString(&selected, " THEN ");
+		if (!emit_choice(&selected, hybrid, arm->right))
+			goto failed;
+	}
+	/* A hit that selects NULL must not evaluate the ELSE branch. */
+	appendStringInfoString(&selected, " ELSE ");
+	if (arm->otherwise != NULL)
+	{
+		if (!emit_choice(&selected, hybrid, arm->otherwise))
+			goto failed;
+	}
+	else
+		appendStringInfoString(&selected, identity ? "NULL::gql.graphid" : "NULL::pg_catalog.jsonb");
+	appendStringInfoString(&selected, " END");
+	if (run->selects_arm)
+	{
+		appendStringInfoString(&selected, " FROM (SELECT ");
+		if (run->steps != NIL)
+			emit_scheduled_exists_ordinal(&selected, hybrid, run, probe->reference->position);
+		else
+			appendStringInfoString(&selected, run->ordinal_sql);
+		appendStringInfoString(&selected, " AS i OFFSET 0) AS label_case");
+	}
+	appendStringInfoChar(&selected, ')');
+	appendBinaryStringInfo(sql, selected.data, selected.len);
+	pfree(selected.data);
+	return true;
+
+failed:
+	hybrid->remaining = budget;
+	pfree(selected.data);
+	return false;
+}
+
+static bool
+emit_hybrid_identity(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
+{
+	GqlQueryPlan literals = *hybrid->literals;
+	GqlScalarProgram *program;
+	int			last_binding = -1;
+
+	literals.compile_matched_json = true;
+	if (!can_compile_json_identity(value, hybrid->literals, &literals, &last_binding))
+	{
+		if (value->kind == GQL_SCALAR_REFERENCE && value->reference->compiled_unit_set &&
+			value->reference->type == gql_type_oid("graphid"))
+		{
+			GqlExpr    *operand = value->reference->operand;
+
+			if (operand != NULL && operand->kind == GQL_EXPR_COMPOUND &&
+				operand->wide_result_sql == NULL)
+			{
+				StringInfoData operand_sql;
+
+				initStringInfo(&operand_sql);
+				if (!emit_hybrid_identity(&operand_sql, hybrid, operand->compound))
+				{
+					pfree(operand_sql.data);
+					return false;
+				}
+				operand->wide_result_sql = operand_sql.data;
+			}
+			if (hybrid->remaining <= 0)
+				return false;
+			hybrid->remaining--;
+			emit_binding_scalar_reference(sql, value->reference, &hybrid->source);
+			return true;
+		}
+		if (value->kind == GQL_SCALAR_SIMPLE_CASE)
+			return emit_hybrid_json_simple_case(sql, hybrid, value, false);
+		if (value->kind == GQL_SCALAR_NULLIF)
+		{
+			StringInfoData left_sql;
+			StringInfoData right_sql;
+			int			budget = hybrid->remaining;
+
+			if (hybrid->remaining <= 0)
+				return false;
+			hybrid->remaining--;
+			initStringInfo(&left_sql);
+			if (!emit_hybrid_identity(&left_sql, hybrid, value->left))
+			{
+				hybrid->remaining = budget;
+				pfree(left_sql.data);
+				return false;
+			}
+			if (!OidIsValid(scalar_natural_type(value->right)))
+			{
+				appendBinaryStringInfo(sql, left_sql.data, left_sql.len);
+				pfree(left_sql.data);
+				return true;
+			}
+			initStringInfo(&right_sql);
+			if (!emit_hybrid_identity(&right_sql, hybrid, value->right))
+			{
+				hybrid->remaining = budget;
+				pfree(left_sql.data);
+				pfree(right_sql.data);
+				return false;
+			}
+			appendStringInfo(sql,
+							 "(SELECT CASE WHEN hybrid_case.operand OPERATOR(gql.=) %s "
+							 "THEN NULL::gql.graphid ELSE hybrid_case.operand END "
+							 "FROM (SELECT %s AS operand OFFSET 0) AS hybrid_case)",
+							 right_sql.data, left_sql.data);
+			pfree(left_sql.data);
+			pfree(right_sql.data);
+			return true;
+		}
+		return emit_hybrid_run_choice(sql, hybrid, value, true) ||
+			emit_hybrid_plain_choice(sql, hybrid, value, true);
+	}
+	if (hybrid->remaining <= 0)
+		return false;
+	program = compile_result_program(hybrid->source.binding_plan, &literals, value,
+									 last_binding, false, NULL, NIL);
+	if (program == NULL)
+		return false;
+	hybrid->identity_result = true;
+	emit_hybrid_evaluator(sql, hybrid, program, false, NULL);
+	hybrid->identity_result = false;
+	return true;
+}
+
+static bool
+emit_hybrid_property(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
+{
+	StringInfoData identity;
+	bool		compiled;
+
+	if (value->kind != GQL_SCALAR_PROPERTY || value->property_graph == NULL ||
+		scalar_natural_type(value->left) != gql_type_oid("graphid"))
+		return false;
+	initStringInfo(&identity);
+	compiled = emit_hybrid_identity(&identity, hybrid, value->left);
+	if (compiled)
+		emit_scalar_property(sql, value, &hybrid->source, true, identity.data);
+	pfree(identity.data);
+	return compiled;
+}
+
+static bool
+emit_matched_json_choice(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
+{
+	GqlQueryPlan literals = *hybrid->literals;
+	GqlScalarProgram *program;
+	int			last_binding = -1;
+	int			budget = Min(hybrid->remaining, GQL_QUERY_MAX_RESULT_TERMS);
+	int			remaining = budget;
+
+	if (untyped_null_literal(value))
+	{
+		appendStringInfoString(sql, "NULL::pg_catalog.jsonb");
+		return true;
+	}
+	literals.compile_matched_json = true;
+	if (!matched_json_choice(value))
+	{
+		if (!can_compile_json_result(value, hybrid->literals, &literals, &last_binding))
+			return false;
+	}
+	else if (scalar_fits_terms(value, &remaining, false))
+	{
+		hybrid->remaining -= budget - remaining;
+		bind_compound_args(hybrid->source.binding_plan, value, false);
+		emit_scalar_value(sql, value, &hybrid->source, true);
+		return true;
+	}
+	else if (value->kind == GQL_SCALAR_SIMPLE_CASE)
+		return emit_hybrid_json_simple_case(sql, hybrid, value, true);
+	else if (value->kind == GQL_SCALAR_NULLIF)
+		return emit_hybrid_json_binary(sql, hybrid, value, true);
+	else if (!can_compile_matched_json(value, hybrid->literals, &literals, &last_binding))
+	{
+		if (value->kind == GQL_SCALAR_REFERENCE && value->reference->compiled_unit_set &&
+			value->reference->type == JSONBOID &&
+			scalar_fits_terms(value, &remaining, true))
+		{
+			hybrid->remaining -= budget - remaining;
+			bind_compound_args(hybrid->source.binding_plan, value, false);
+			emit_scalar_value(sql, value, &hybrid->source, true);
+			return true;
+		}
+		return emit_hybrid_property(sql, hybrid, value) ||
+			emit_hybrid_run_choice(sql, hybrid, value, false) ||
+			emit_hybrid_plain_choice(sql, hybrid, value, false);
+	}
+	program = compile_result_program(hybrid->source.binding_plan, &literals, value,
+									 last_binding, false, NULL, NIL);
+	if (program == NULL)
+		return false;
+	hybrid->jsonb_result = true;
+	emit_hybrid_evaluator(sql, hybrid, program, false, NULL);
+	hybrid->jsonb_result = false;
+	return true;
+}
+
+static bool
+collect_hybrid_simple_case_inputs(GqlScalarExpr *value, int *remaining, List **inputs)
+{
+	GqlScalarExpr *arm = value->right;
+
+	if (!collect_hybrid_inputs(value->left, remaining, inputs, true))
+		return false;
+	for (;;)
+	{
+		if (--*remaining < 0 ||
+			!collect_hybrid_inputs(arm->left, remaining, inputs, true) ||
+			!collect_hybrid_inputs(arm->right, remaining, inputs, true))
+			return false;
+		if (!arm->continues_conditional)
+			return collect_hybrid_inputs(arm->otherwise, remaining, inputs, true);
+		arm = arm->otherwise;
+	}
+}
+
+static bool
+can_compile_json_case_value(const GqlScalarExpr *value, const GqlQueryPlan *literals,
+							const GqlQueryPlan *json_literals, int *last_binding, bool *has_json)
+{
+	if (value == NULL)
+		return true;
+	if (scalar_natural_type(value) == gql_type_oid("graphid"))
+	{
+		*has_json = true;
+		return can_compile_json_identity(value, literals, json_literals, last_binding);
+	}
+	if (matched_json_choice(value))
+	{
+		*has_json = true;
+		return can_compile_matched_json(value, literals, json_literals, last_binding);
+	}
+	return boolean_program_scalar(value, json_literals, last_binding);
+}
+
+static bool
+can_compile_json_case_when(const GqlScalarExpr *test, const GqlQueryPlan *literals,
+						   const GqlQueryPlan *json_literals, int *last_binding, Oid family,
+						   bool json_selector, bool open_selector, bool untyped_selector, bool *has_json)
+{
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+		return can_compile_json_case_when(test->left, literals, json_literals, last_binding,
+										  family, json_selector, open_selector, untyped_selector, has_json) &&
+			can_compile_json_case_when(test->right, literals, json_literals, last_binding,
+									   family, json_selector, open_selector, untyped_selector, has_json);
+	if (test->kind == GQL_SCALAR_COMPARE)
+	{
+		Oid			right = boolean_program_family(test->right, json_literals->compile_matched_values);
+
+		check_scalar_comparison_types(family, right, scalar_type_sqlstate(test));
+		check_open_reference_comparison(family, open_selector || json_selector, right,
+										scalar_is_open_value(test->right) || matched_json_choice(test->right),
+										scalar_type_sqlstate(test));
+		if ((family == gql_type_oid("graphid") &&
+			 !OidIsValid(right) && OidIsValid(scalar_natural_type(test->right))) ||
+			(right == gql_type_oid("graphid") && !OidIsValid(family) && !untyped_selector))
+			return false;
+		if (json_selector || matched_json_choice(test->right) || right == gql_type_oid("graphid"))
+			return can_compile_json_case_value(test->right, literals, json_literals, last_binding, has_json);
+	}
+	return boolean_program_when_value(test, family, json_literals, last_binding,
+									  json_literals->compile_matched_values, untyped_selector, json_selector,
+									  open_selector);
+}
+
+static bool
+can_compile_json_case_result(const GqlScalarExpr *value, const GqlQueryPlan *literals,
+							 const GqlQueryPlan *json_literals, int *last_binding, GqlJsonCaseResult result)
+{
+	if (value == NULL)
+		return true;
+	switch (result)
+	{
+		case GQL_JSON_CASE_SCALAR:
+			return boolean_program_scalar(value, json_literals, last_binding);
+		case GQL_JSON_CASE_VALUE:
+			return can_compile_json_result(value, literals, json_literals, last_binding);
+		case GQL_JSON_CASE_IDENTITY:
+			return can_compile_json_identity(value, literals, json_literals, last_binding);
+	}
+	pg_unreachable();
+}
+
+static bool
+can_compile_json_simple_case(const GqlScalarExpr *value, const GqlQueryPlan *literals,
+							 const GqlQueryPlan *json_literals, int *last_binding, GqlJsonCaseResult result)
+{
+	const GqlScalarExpr *arm = value->right;
+	Oid			family = boolean_program_family(value->left, json_literals->compile_matched_values);
+	bool		json_selector = matched_json_choice(value->left);
+	bool		open_selector = scalar_is_open_value(value->left);
+	bool		untyped_selector = !OidIsValid(scalar_natural_type(value->left)) && !json_selector;
+	bool		has_json = result != GQL_JSON_CASE_SCALAR;
+
+	check_stack_depth();
+	check_conditional_result_types(arm);
+	if (!can_compile_json_case_value(value->left, literals, json_literals, last_binding, &has_json))
+		return false;
+	for (;;)
+	{
+		if (!can_compile_json_case_when(arm->left, literals, json_literals,
+										last_binding, family, json_selector, open_selector, untyped_selector,
+										&has_json) ||
+			!can_compile_json_case_result(arm->right, literals, json_literals, last_binding, result))
+			return false;
+		if (!arm->continues_conditional)
+			break;
+		arm = arm->otherwise;
+	}
+	return has_json && can_compile_json_case_result(arm->otherwise, literals, json_literals, last_binding, result);
+}
+
+static bool
+emit_json_simple_case_program(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value, bool raw)
+{
+	GqlQueryPlan json_literals = *hybrid->literals;
+	GqlScalarProgram *program;
+	int			last_binding = -1;
+
+	json_literals.compile_matched_json = true;
+	if (!can_compile_json_simple_case(value, hybrid->literals, &json_literals, &last_binding,
+									  raw ? GQL_JSON_CASE_VALUE : GQL_JSON_CASE_SCALAR))
+		return false;
+	program = compile_result_program(hybrid->source.binding_plan, &json_literals, value,
+									 last_binding, false, NULL, NIL);
+	if (program == NULL)
+		return false;
+	hybrid->jsonb_result = raw;
+	emit_hybrid_evaluator(sql, hybrid, program, false, NULL);
+	hybrid->jsonb_result = false;
+	return true;
+}
+
+static bool
+emit_hybrid_json_simple_case(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value, bool raw)
+{
+	GqlScalarSource source = hybrid->source;
+	List	   *inputs = NIL;
+	ListCell   *cell;
+	Oid			graphid = gql_type_oid("graphid");
+	bool		identity = scalar_natural_type(value) == graphid;
+	int			budget = hybrid->remaining;
+	int			remaining = Min(budget, GQL_QUERY_MAX_RESULT_TERMS);
+	int			limit = remaining;
+	bool		has_json = identity;
+	bool		compiled = false;
+
+	if (!collect_hybrid_simple_case_inputs(value, &remaining, &inputs))
+		goto done;
+	foreach(cell, inputs)
+	{
+		const GqlHybridInput *input = lfirst(cell);
+
+		has_json |= input->jsonb || scalar_natural_type(input->value) == graphid;
+	}
+	if (!has_json)
+		goto done;
+
+	hybrid->remaining -= limit - remaining;
+	foreach(cell, inputs)
+	{
+		GqlHybridInput *input = lfirst(cell);
+		StringInfoData operand;
+
+		initStringInfo(&operand);
+		if (scalar_natural_type(input->value) == graphid)
+		{
+			if (!emit_hybrid_identity(&operand, hybrid, input->value))
+			{
+				pfree(operand.data);
+				goto done;
+			}
+		}
+		else if (input->jsonb)
+		{
+			if (!emit_matched_json_choice(&operand, hybrid, input->value))
+			{
+				pfree(operand.data);
+				goto done;
+			}
+		}
+		else
+			emit_hybrid_frame(&operand, hybrid, input->value);
+		input->frame = operand.data;
+	}
+	/* Bind the selector once and keep the ordinary typed WHEN comparisons. */
+	bind_compound_args(source.binding_plan, value, false);
+	source.hybrid_inputs = inputs;
+	if (identity)
+	{
+		appendStringInfoChar(sql, '(');
+		emit_scalar_cast(sql, value, &source, true, INT8OID);
+		appendStringInfoString(sql, ")::gql.graphid");
+	}
+	else if (raw)
+		emit_scalar_value(sql, value, &source, true);
+	else
+		emit_open_conditional_result(sql, value, &source, true, hybrid->frame);
+	compiled = true;
+
+done:
+	foreach(cell, inputs)
+	{
+		const GqlHybridInput *input = lfirst(cell);
+
+		if (input->frame != NULL)
+			pfree(input->frame);
+	}
+	list_free_deep(inputs);
+	if (!compiled)
+	{
+		hybrid->remaining = budget;
+		return !identity && emit_json_simple_case_program(sql, hybrid, value, raw);
+	}
+	return true;
+}
+
+static bool
+hybrid_json_operand(const GqlScalarExpr *value)
+{
+	return matched_json_choice(value) ||
+		(value->kind == GQL_SCALAR_SIMPLE_CASE && scalar_natural_type(value) == BOOLOID);
+}
+
+static bool
+emit_hybrid_json_operand(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
+{
+	if (matched_json_choice(value))
+		return emit_matched_json_choice(sql, hybrid, value);
+	return emit_hybrid_json_simple_case(sql, hybrid, value, false);
+}
+
+static bool
+hybrid_json_binary(const GqlScalarExpr *value)
+{
+	return (value->kind == GQL_SCALAR_COMPARE || value->kind == GQL_SCALAR_NULLIF) &&
+		(hybrid_json_operand(value->left) || hybrid_json_operand(value->right)) &&
+		!scalar_has_string_frame(value->left) && !scalar_has_string_frame(value->right);
+}
+
+static bool
+emit_hybrid_json_binary(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value, bool raw)
+{
+	GqlScalarSource source = hybrid->source;
+	GqlScalarExpr *operands[] = {value->left, value->right};
+	GqlHybridInput choices[2] = {0};
+	List	   *inputs = NIL;
+	int			budget = hybrid->remaining;
+	bool		compiled = false;
+
+	if (!hybrid_json_binary(value))
+		return false;
+	for (int i = 0; i < lengthof(operands); i++)
+	{
+		GqlScalarExpr *operand = operands[i];
+		int			remaining;
+		int			limit;
+
+		if (hybrid_json_operand(operand))
+		{
+			StringInfoData choice;
+
+			initStringInfo(&choice);
+			if (emit_hybrid_json_operand(&choice, hybrid, operand))
+			{
+				choices[i] = (GqlHybridInput) {.value = operand, .frame = choice.data,
+					.jsonb = matched_json_choice(operand)};
+				inputs = lappend(inputs, &choices[i]);
+				continue;
+			}
+			pfree(choice.data);
+		}
+		remaining = Min(hybrid->remaining, GQL_QUERY_MAX_RESULT_TERMS);
+		limit = remaining;
+		if (!scalar_fits_terms(operand, &remaining, false))
+			goto done;
+		hybrid->remaining -= limit - remaining;
+		bind_compound_args(source.binding_plan, operand, false);
+	}
+	if (inputs == NIL)
+		goto done;
+	/* Keep the ordinary comparison and NULLIF evaluation over the original SQL types. */
+	source.hybrid_inputs = inputs;
+	if (raw)
+		emit_scalar_value(sql, value, &source, true);
+	else
+		emit_open_conditional_result(sql, value, &source, true, hybrid->frame);
+	compiled = true;
+
+done:
+	for (int i = 0; i < lengthof(choices); i++)
+		if (choices[i].frame != NULL)
+			pfree(choices[i].frame);
+	list_free(inputs);
+	if (!compiled)
+		hybrid->remaining = budget;
+	return compiled;
+}
+
+static bool
+emit_hybrid_json_boolean(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value, bool frame)
+{
+	GqlScalarExpr *choice = value->kind == GQL_SCALAR_IS_TEST ? value->left : value;
+	StringInfoData operand;
+	GqlScalarSource source = hybrid->source;
+	GqlHybridInput input = {.value = choice, .jsonb = matched_json_choice(choice)};
+	bool		compiled;
+
+	if (value->kind == GQL_SCALAR_COMPARE)
+		return emit_hybrid_json_binary(sql, hybrid, value, false);
+	if (!hybrid_json_operand(choice))
+		return false;
+	initStringInfo(&operand);
+	compiled = emit_hybrid_json_operand(&operand, hybrid, choice);
+	if (compiled)
+	{
+		List	   *inputs = list_make1(&input);
+
+		input.frame = operand.data;
+		source.hybrid_inputs = inputs;
+		if (choice == value)
+		{
+			if (frame)
+				appendStringInfoString(sql, "gql.pack_property_scalar(");
+			emit_scalar_boolean(sql, value, &source, true);
+			if (frame)
+				appendStringInfoChar(sql, ')');
+		}
+		else
+			emit_open_conditional_result(sql, value, &source, true, hybrid->frame);
+		list_free(inputs);
+	}
+	pfree(operand.data);
+	return compiled;
+}
+
+static char *
+plan_matched_json_choice(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr, bool boolean,
+						 const char *unit_row_guard, const GqlPackedProgramSource *packed)
+{
+	GqlQueryPlan *literals = prepare_program_literals(plan, expr->compound);
+	GqlHybridResult hybrid = {.source = {.binding_query = query, .binding_plan = plan,
+		.unit_row_guard = unit_row_guard != NULL ? unit_row_guard : plan->exists_row_guard,
+		.packed = packed},
+		.projection = expr, .literals = literals, .packed = packed, .frame = gql_type_oid("property_scalar"),
+		.remaining = GQL_QUERY_MAX_RESULT_TERMS};
+	StringInfoData sql;
+	bool		compiled;
+
+	literals->compile_exists_probes = plan->request_semantics;
+	initStringInfo(&sql);
+	if (boolean && expr->compound->kind == GQL_SCALAR_SIMPLE_CASE)
+		compiled = emit_hybrid_json_simple_case(&sql, &hybrid, expr->compound, false);
+	else if (boolean)
+		compiled = emit_hybrid_json_boolean(&sql, &hybrid, expr->compound, true);
+	else
+		compiled = emit_matched_json_choice(&sql, &hybrid, expr->compound);
+	release_program_literals(literals);
+	if (compiled)
+		return sql.data;
+	pfree(sql.data);
+	return NULL;
+}
+
+static void
+emit_hybrid_frame(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
+{
+	GqlScalarProgram *program;
+	int			last_binding = -1;
+	int			remaining = hybrid->remaining;
+	int			sql_budget;
+	bool		unit_set;
+
+	if (value == NULL)
+	{
+		appendStringInfoString(sql, "NULL::gql.property_scalar");
+		return;
+	}
+	check_stack_depth();
+	unit_set = value->kind == GQL_SCALAR_REFERENCE && value->reference->compiled_unit_set;
+	if (value->kind != GQL_SCALAR_LITERAL &&
+		(value->kind != GQL_SCALAR_REFERENCE || unit_set) &&
+		boolean_program_scalar(value, hybrid->literals, &last_binding))
+	{
+		emit_hybrid_program(sql, hybrid, value, last_binding, false, NULL, false);
+		return;
+	}
+	if (value->kind != GQL_SCALAR_LITERAL && value->kind != GQL_SCALAR_REFERENCE &&
+		(program = compile_json_scalar_program(hybrid->source.binding_plan, hybrid->literals, value)) != NULL)
+	{
+		emit_hybrid_evaluator(sql, hybrid, program, false, NULL);
+		return;
+	}
+	if (value->kind == GQL_SCALAR_COALESCE || value->kind == GQL_SCALAR_CASE)
+	{
+		emit_hybrid_conditional(sql, hybrid, value, NULL);
+		return;
+	}
+	/* A wide predicate's allowance for SQL-only arms must not inline all its probes. */
+	if (remaining > GQL_QUERY_MAX_RESULT_TERMS && scalar_has_exists(value))
+		remaining = GQL_QUERY_MAX_RESULT_TERMS;
+	sql_budget = remaining;
+	if (value->kind != GQL_SCALAR_AND && value->kind != GQL_SCALAR_OR &&
+		value->kind != GQL_SCALAR_NOT && scalar_fits_terms(value, &remaining, unit_set))
+	{
+		Oid			type = element_reference_type(scalar_natural_type(value));
+
+		hybrid->remaining -= sql_budget - remaining;
+		bind_compound_args(hybrid->source.binding_plan, value, false);
+		if (OidIsValid(type))
+		{
+			appendStringInfoChar(sql, '(');
+			emit_scalar_cast(sql, value, &hybrid->source, true, type);
+			appendStringInfoString(sql, ")::gql.property_scalar");
+		}
+		else
+			emit_open_conditional_result(sql, value, &hybrid->source, true, hybrid->frame);
+		return;
+	}
+	if (--hybrid->remaining < 0)
+		wide_result_error(hybrid->source.binding_query, hybrid->projection);
+	if (value->kind == GQL_SCALAR_PROPERTY)
+	{
+		StringInfoData prop;
+
+		initStringInfo(&prop);
+		if (emit_hybrid_property(&prop, hybrid, value))
+		{
+			if (value->open_value)
+				appendBinaryStringInfo(sql, prop.data, prop.len);
+			else
+				appendStringInfo(sql, "gql.pack_property_scalar(%s)", prop.data);
+			pfree(prop.data);
+			return;
+		}
+		pfree(prop.data);
+	}
+	if (value->kind == GQL_SCALAR_SIMPLE_CASE)
+	{
+		if (!emit_hybrid_json_simple_case(sql, hybrid, value, false))
+			emit_hybrid_conditional(sql, hybrid, value->right, value->left);
+	}
+	else if (value->kind == GQL_SCALAR_NULLIF)
+	{
+		GqlScalarExpr equality = {.left = value->left, .right = value->right, .comparison = GQL_COMPARE_EQ,
+			.request_semantics = value->request_semantics};
+
+		if (scalar_natural_type(value) != JSONBOID && emit_hybrid_json_binary(sql, hybrid, value, false))
+			return;
+		/* Keep the first operand's frame and evaluate it only once. */
+		appendStringInfoString(sql, "(SELECT CASE WHEN ");
+		emit_hybrid_comparison(sql, hybrid, &equality, value->left);
+		appendStringInfoString(sql, " THEN NULL::gql.property_scalar ELSE hybrid_case.operand END FROM (SELECT ");
+		emit_hybrid_frame(sql, hybrid, value->left);
+		appendStringInfoString(sql, " AS operand OFFSET 0) AS hybrid_case)");
+	}
+	else if (hybrid_identity_test(value))
+		emit_hybrid_operator(sql, hybrid, value);
+	else if (value->kind == GQL_SCALAR_COMPARE)
+	{
+		if (emit_hybrid_json_binary(sql, hybrid, value, false))
+			return;
+		appendStringInfoString(sql, "gql.pack_property_scalar(");
+		emit_hybrid_comparison(sql, hybrid, value, NULL);
+		appendStringInfoChar(sql, ')');
+	}
+	else if (value->kind == GQL_SCALAR_NOT)
+	{
+		appendStringInfoString(sql, "gql.pack_property_scalar(NOT ");
+		emit_hybrid_boolean(sql, hybrid, value->left);
+		appendStringInfoChar(sql, ')');
+	}
+	else if (value->kind == GQL_SCALAR_IS_TEST)
+	{
+		if (emit_hybrid_json_boolean(sql, hybrid, value, true))
+			return;
+		appendStringInfoString(sql, "gql.pack_property_scalar((");
+		if (gql_is_truth_test(value->comparison))
+			emit_hybrid_boolean(sql, hybrid, value->left);
+		else
+			emit_hybrid_frame(sql, hybrid, value->left);
+		appendStringInfo(sql, "%s))", is_test_sql(value->comparison));
+	}
+	else if (value->kind == GQL_SCALAR_AND || value->kind == GQL_SCALAR_OR)
+		emit_hybrid_logic(sql, hybrid, value);
+	else if (scalar_is_arithmetic(value) || value->kind == GQL_SCALAR_CONCAT ||
+			 boolean_program_string_unary(value) != NULL || boolean_program_string_slice(value))
+		emit_hybrid_operator(sql, hybrid, value);
+	else
+		wide_result_error(hybrid->source.binding_query, hybrid->projection);
+}
+
+static char *
+plan_hybrid_frame(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr, int budget,
+				  bool compile_predicate_probes, const char *unit_row_guard,
+				  const GqlPackedProgramSource *packed)
+{
+	GqlQueryPlan *literals = prepare_program_literals(plan, expr->compound);
+	GqlHybridResult hybrid = {
+		.source = {.binding_query = query, .binding_plan = plan,
+			.compile_predicate_probes = compile_predicate_probes,
+			.grouped_unit_scalar = plan->grouped_result && expr->case_selector != NULL,
+			.unit_row_guard = unit_row_guard != NULL ? unit_row_guard : plan->exists_row_guard,
+			.packed = packed},
+		.projection = expr,
+		.literals = literals,
+		.packed = packed,
+		.frame = gql_type_oid("property_scalar"),
+		.remaining = budget
+	};
+	StringInfoData frame;
+
+	literals->compile_exists_probes = plan->request_semantics;
+	literals->compile_matched_json = literals->compile_matched_values;
+	initStringInfo(&frame);
+	if (expr->case_selector != NULL)
+		emit_hybrid_conditional(&frame, &hybrid, expr->compound,
+								(GqlScalarExpr *) expr->case_selector);
+	else
+		emit_hybrid_frame(&frame, &hybrid, expr->compound);
+	release_program_literals(literals);
+	return frame.data;
+}
+
+static char *
+plan_compiled_matched_scalar(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
+							 bool identity_result, const char *unit_row_guard,
+							 const GqlPackedProgramSource *packed)
+{
+	GqlQueryPlan *literals = prepare_program_literals(plan, expr->compound);
+	GqlHybridResult hybrid = {
+		.source = {.binding_query = query, .binding_plan = plan,
+			.unit_row_guard = unit_row_guard != NULL ? unit_row_guard : plan->exists_row_guard,
+			.packed = packed},
+		.projection = expr,
+		.literals = literals,
+		.packed = packed,
+		.frame = gql_type_oid("property_scalar"),
+		.remaining = GQL_QUERY_MAX_RESULT_TERMS
+	};
+	GqlScalarProgram *program = NULL;
+	int			last_binding = -1;
+	StringInfoData frame = {0};
+
+	literals->compile_exists_probes = true;
+	if (identity_result ? boolean_program_value(expr->compound, literals, &last_binding, true) :
+		boolean_program_scalar(expr->compound, literals, &last_binding))
+		program = compile_result_program(plan, literals, expr->compound, last_binding, false, NULL, NIL);
+	else if (identity_result)
+	{
+		GqlQueryPlan json_literals = *literals;
+
+		json_literals.compile_matched_json = true;
+		last_binding = -1;
+		if (can_compile_json_identity(expr->compound, literals, &json_literals, &last_binding))
+			program = compile_result_program(plan, &json_literals, expr->compound, last_binding, false, NULL, NIL);
+	}
+	else
+		program = compile_json_scalar_program(plan, literals, expr->compound);
+	if (program != NULL)
+	{
+		initStringInfo(&frame);
+		hybrid.identity_result = identity_result;
+		emit_hybrid_evaluator(&frame, &hybrid, program, false, NULL);
+		hybrid.identity_result = false;
+	}
+	else if (identity_result)
+	{
+		initStringInfo(&frame);
+		if (!emit_hybrid_identity(&frame, &hybrid, expr->compound))
+		{
+			pfree(frame.data);
+			frame.data = NULL;
+		}
+	}
+	else if (expr->compound->kind == GQL_SCALAR_SIMPLE_CASE &&
+			 scalar_type_for_context(expr->compound, true) == INT4OID &&
+			 scalar_natural_type(expr->compound->left) == gql_type_oid("graphid"))
+	{
+		StringInfoData choice_sql;
+
+		initStringInfo(&choice_sql);
+		if (emit_hybrid_identity(&choice_sql, &hybrid, expr->compound->left))
+		{
+			int			arm_index = 1;
+
+			initStringInfo(&frame);
+			appendStringInfoString(&frame, "gql.pack_property_scalar((SELECT CASE");
+			for (const GqlScalarExpr *arm = expr->compound->right; arm != NULL;
+				 arm = arm->continues_conditional ? arm->otherwise : NULL, arm_index++)
+			{
+				appendStringInfoString(&frame, " WHEN hybrid_case.operand OPERATOR(gql.=) ");
+				emit_binding_scalar_reference(&frame, arm->left->right->reference, &hybrid.source);
+				appendStringInfo(&frame, " THEN %d", arm_index);
+			}
+			appendStringInfo(&frame,
+							 " END FROM (SELECT %s AS operand OFFSET 0) AS hybrid_case))",
+							 choice_sql.data);
+		}
+		pfree(choice_sql.data);
+	}
+	release_program_literals(literals);
+	return frame.data;
+}
+
+static bool
+has_wide_json_input(GqlScalarExpr *value)
+{
+	int			remaining = GQL_QUERY_MAX_RESULT_TERMS;
+	List	   *inputs = NIL;
+	ListCell   *cell;
+	bool		wide = false;
+
+	if (collect_hybrid_inputs(value, &remaining, &inputs, true))
+		foreach(cell, inputs)
+		{
+			const GqlHybridInput *input = lfirst(cell);
+			int			terms = GQL_QUERY_MAX_RESULT_TERMS;
+
+			if (input->jsonb && !scalar_fits_terms(input->value, &terms, false))
+			{
+				wide = true;
+				break;
+			}
+		}
+	list_free_deep(inputs);
+	return wide;
+}
+
+static char *
+plan_compiled_predicate(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
+						int hybrid_budget, bool native, const GqlPackedProgramSource *packed)
+{
+	GqlScalarExpr *test = expr->compound;
+	bool		jsonb_map = test->kind == GQL_SCALAR_COMPARE && test->comparison == GQL_COMPARE_EQ &&
+		test->left->kind == GQL_SCALAR_REFERENCE && test->left->reference->pattern_property &&
+		test->left->reference->type == JSONBOID && scalar_natural_type(test->right) == BOOLOID &&
+		!scalar_is_open_value(test->right);
+	GqlExpr		value = {.compound = jsonb_map ? test->right : test, .position = expr->position};
+	char	   *frame = NULL;
+	char	   *sql;
+
+	if (hybrid_json_operand(value.compound) ||
+		(value.compound->kind == GQL_SCALAR_COMPARE && hybrid_json_binary(value.compound)) ||
+		(value.compound->kind == GQL_SCALAR_IS_TEST && hybrid_json_operand(value.compound->left)))
+		frame = plan_matched_json_choice(query, plan, &value, true, NULL, packed);
+	if (frame == NULL && hybrid_budget != 0)
+	{
+		if (native && (value.compound->kind != GQL_SCALAR_CASE ||
+					   scalar_natural_type(value.compound) != BOOLOID))
+		{
+			int			remaining = hybrid_budget - 1;
+			List	   *inputs = NIL;
+			bool		split = hybrid_identity_test(value.compound) &&
+				collect_hybrid_inputs(value.compound, &remaining, &inputs, false) && inputs != NIL;
+
+			/* Keep native dispatch when there is no scalar operand to split. */
+			list_free_deep(inputs);
+			if (!split)
+				return NULL;
+		}
+		/* Keep the existing allowance for SQL-only arms in wide predicates. */
+		frame = plan_hybrid_frame(query, plan, &value, hybrid_budget, true, NULL, packed);
+	}
+	else if (frame == NULL)
+	{
+		frame = plan_compiled_matched_scalar(query, plan, &value, false, NULL, packed);
+		/* Even without a shared guard, a wide JSONB operand must not become inline SQL. */
+		if (frame == NULL && has_wide_json_input(value.compound))
+			frame = plan_hybrid_frame(query, plan, &value, GQL_QUERY_MAX_RESULT_TERMS, true, NULL, packed);
+	}
+	if (frame == NULL)
+		return NULL;
+	if (jsonb_map)
+	{
+		GqlScalarSource source = {.binding_query = query, .binding_plan = plan, .packed = packed};
+		StringInfoData comparison;
+
+		/* Keep map equality and its diagnostics, compiling only the Boolean value. */
+		initStringInfo(&comparison);
+		appendStringInfoString(&comparison, "gql._equal_scalars(");
+		emit_scalar_value(&comparison, test->left, &source, true);
+		appendStringInfo(&comparison, ", pg_catalog.to_jsonb(gql._property_scalar_boolean(%s, true)), true)", frame);
+		sql = comparison.data;
+	}
+	else
+		sql = psprintf("gql._property_scalar_boolean(%s, true)", frame);
+	pfree(frame);
+	return sql;
+}
+
+static void
+plan_hybrid_scalar(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
+				   const char *unit_row_guard, const GqlPackedProgramSource *packed)
+{
+	if (expr->case_selector == NULL && expr->type == JSONBOID && matched_json_choice(expr->compound))
+		expr->wide_result_sql = plan_matched_json_choice(query, plan, expr, false, unit_row_guard, packed);
+	if (expr->wide_result_sql == NULL)
+	{
+		char	   *frame = plan_hybrid_frame(query, plan, expr, GQL_QUERY_MAX_RESULT_TERMS, false,
+											  unit_row_guard, packed);
+		StringInfoData sql;
+
+		initStringInfo(&sql);
+		emit_scalar_frame_result(&sql, expr, frame);
+		pfree(frame);
+		expr->wide_result_sql = sql.data;
+	}
+}
+
+static void
+emit_row_scalar(StringInfo sql, const GqlExpr *expr, const char *input)
+{
+	GqlScalarSource source = {.row_inputs = input, .has_framed_inputs = expr->has_framed_inputs};
+
+	if (expr->wide_result_sql != NULL)
+		appendStringInfoString(sql, expr->wide_result_sql);
+	else if (expr->scalar_program != NULL)
+	{
+		StringInfoData value;
+
+		initStringInfo(&value);
+		emit_compiled_scalar_value(&value, expr->scalar_program, input,
+								   expr->case_selector != NULL ? "simple_case.operand" : NULL);
+		emit_scalar_frame_result(sql, expr, value.data);
+		pfree(value.data);
+	}
+	else if (expr->type == BOOLOID)
+		emit_required_scalar(sql, expr->compound, &source, true, BOOLOID);
+	else
+		emit_scalar_cast(sql, expr->compound, &source, true, expr->type);
+}
+
+static void
+emit_bound_boolean_predicate(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+							 const GqlScalarExpr *scalar, const GqlPackedProgramSource *packed)
+{
+	GqlScalarSource source = {.binding_query = query, .binding_plan = plan, .packed = packed};
+
+	/* A single property needs neither an input array nor a correlated subplan. */
+	emit_required_scalar(sql, scalar, &source, true, BOOLOID);
+}
+
+static char *
+plan_native_predicate(GqlQuery *query, GqlQueryPlan *plan, const GqlScalarExpr *scalar,
+					  bool compile_probes, const GqlPackedProgramSource *packed)
+{
+	GqlScalarSource source = {.binding_query = query, .binding_plan = plan,
+		.compile_predicate_probes = compile_probes, .packed = packed};
+	StringInfoData sql;
+
+	initStringInfo(&sql);
+	emit_required_scalar(&sql, scalar, &source, true, BOOLOID);
+	return sql.data;
+}
+
+static void
+emit_staged_result_scalar(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr, int column, bool raw)
+{
+	GqlScalarSource source = {.staged_result_plan = plan, .result_raw = raw,
+		.grouped_unit_scalar = expr->unit_scalar && plan->grouped_result,
+		.element_result_type = expr->element_graph != NULL ? expr->type : InvalidOid};
+
+	if (expr->scalar_program != NULL)
+	{
+		const GqlScalarProgram *program = expr->scalar_program;
+		ListCell   *cell;
+		char		input[32];
+
+		check_conditional_result_types(expr->compound->kind == GQL_SCALAR_SIMPLE_CASE ?
+									   expr->compound->right : expr->compound);
+		if (program->packed_element_sql != NULL)
+		{
+			appendStringInfoString(sql, program->packed_element_sql);
+			return;
+		}
+		snprintf(input, sizeof(input), "i.c%d", column);
+		appendStringInfoString(sql, "(CASE gql._property_scalar_numeric(");
+		if (program->element_selector_sql != NULL)
+			appendStringInfoString(sql, program->element_selector_sql);
+		else
+			emit_compiled_scalar_value(sql, program, input, NULL);
+		appendStringInfoString(sql, ", true)");
+		foreach(cell, program->element_results)
+		{
+			appendStringInfo(sql, " WHEN %d THEN ", foreach_current_index(cell) + 1);
+			emit_scalar_cast(sql, lfirst(cell), &source, true, expr->type);
+		}
+		if (program->element_else != NULL)
+		{
+			appendStringInfoString(sql, " ELSE ");
+			emit_scalar_cast(sql, program->element_else, &source, true, expr->type);
+		}
+		else if (OidIsValid(element_reference_type(expr->type)))
+			appendStringInfo(sql, " ELSE NULL::%s", format_type_be_qualified(expr->type));
+		appendStringInfoString(sql, " END)");
+		return;
+	}
+	emit_scalar_cast(sql, expr->compound, &source, true, expr->type);
+}
+
+static void
+emit_scalar_member(StringInfo sql, const GqlScalarExpr *expr, Oid type)
+{
+	emit_scalar_cast(sql, expr, NULL, false, type);
 }
 
 static void
@@ -7155,13 +24074,14 @@ emit_write_property_object(StringInfo sql, List *updates, const GqlQueryPlan *pl
 						   const GqlInsertElement *insert_elements, bool keep_nulls)
 {
 	ListCell   *cell;
-	GqlScalarWriteSource write = {plan, insert_elements};
+	GqlScalarSource write = {.plan = plan, .elements = insert_elements};
 
 	if (updates == NIL)
 	{
 		appendStringInfoString(sql, "'{}'::pg_catalog.jsonb");
 		return;
 	}
+	appendStringInfoString(sql, "gql._cast_property(");
 	if (!keep_nulls)
 	{
 		foreach(cell, updates)
@@ -7174,6 +24094,7 @@ emit_write_property_object(StringInfo sql, List *updates, const GqlQueryPlan *pl
 		if (cell == NULL)
 		{
 			emit_literal_property_object(sql, updates, plan);
+			emit_property_cast_suffix(sql, JSONBOID, false);
 			return;
 		}
 	}
@@ -7194,6 +24115,7 @@ emit_write_property_object(StringInfo sql, List *updates, const GqlQueryPlan *pl
 		appendStringInfoChar(sql, ')');
 	}
 	appendStringInfo(sql, ") AS entry(k, v)%s)", keep_nulls ? "" : " WHERE entry.v IS NOT NULL");
+	emit_property_cast_suffix(sql, JSONBOID, false);
 }
 
 static void
@@ -7340,7 +24262,8 @@ static void
 plan_pattern_insert(GqlQuery *query, GqlQueryPlan *plan, const char *graph, Oid graphid, Jsonb *parameters)
 {
 	const GqlPattern *pattern = &query->patterns[0];
-	GqlBindings bindings = {0};
+	GqlBinding	entities[GQL_MAX_BINDINGS] = {0};
+	GqlBindings bindings = {.entities = entities, .capacity = lengthof(entities)};
 	GqlInsertElement elements[GQL_MAX_BINDINGS] = {0};
 	GqlInsertPathImage paths[GQL_QUERY_MAX_PATTERNS] = {0};
 	GqlInsertPlan *insert = plan->insert = palloc0(sizeof(GqlInsertPlan));
@@ -7375,7 +24298,7 @@ plan_pattern_insert(GqlQuery *query, GqlQueryPlan *plan, const char *graph, Oid 
 	resolve_write_order(query, &bindings, plan, graphid);
 	resolve_insert_patterns(query, &bindings, elements);
 	Assert(bindings.count - nmatched <= GQL_FIXED_MAX_ENTITIES);
-	resolve_result_layout(query, &bindings, plan);
+	resolve_result_layout(query, &bindings, plan, graphid, NULL);
 	if (query->quantified)
 		for (int i = 0; i < query->npatterns; i++)
 			if (query->patterns[i].subpaths != NIL)
@@ -7385,8 +24308,9 @@ plan_pattern_insert(GqlQuery *query, GqlQueryPlan *plan, const char *graph, Oid 
 		GqlExpr    *expr = lfirst(cell);
 		const GqlExpr *input;
 
-		resolve_result_expr(query, &bindings, expr, graphid,
-							foreach_current_index(cell) < list_length(query->projections));
+		resolve_result_expr(query, &bindings, plan, expr, graphid,
+							foreach_current_index(cell) < list_length(query->projections) ?
+							GQL_USE_PROJECTION : GQL_USE_OPERAND);
 		input = gql_projection_input(expr);
 		if (segmented && input != NULL && (is_group_list(input) || input->horizontal) &&
 			!needs_dedicated_group_witness(input))
@@ -7543,7 +24467,7 @@ plan_pattern_insert(GqlQuery *query, GqlQueryPlan *plan, const char *graph, Oid 
 					if (!rank_matches)
 					{
 						appendStringInfoString(&sql, ", CASE WHEN p.matched THEN ");
-						emit_segmented_match_key(&sql, pattern, &bindings, nmatched, true, 1U, false);
+						emit_segmented_match_key(&sql, pattern, &bindings, nmatched, true, 0, false);
 						appendStringInfoString(&sql, " END");
 					}
 					insert->match.match_key = true;
@@ -7564,7 +24488,7 @@ plan_pattern_insert(GqlQuery *query, GqlQueryPlan *plan, const char *graph, Oid 
 			StringInfoData paged;
 
 			emit_write_order_inputs(&sql, query, plan);
-			emit_fixed_selected_match(&sql, query, bindings.entities, nmatched, plan, graph, graphid);
+			emit_fixed_selected_match(&sql, query, &bindings, nmatched, plan, graph, graphid);
 			initStringInfo(&paged);
 			emit_qualified_write_cte(&paged, query, insert->match.ncolumns, sql.data);
 			emit_write_input_page(&paged, query, plan, insert->match.ncolumns);
@@ -7573,7 +24497,7 @@ plan_pattern_insert(GqlQuery *query, GqlQueryPlan *plan, const char *graph, Oid 
 		}
 		else
 		{
-			emit_fixed_selected_match(&sql, query, bindings.entities, nmatched, plan, graph, graphid);
+			emit_fixed_selected_match(&sql, query, &bindings, nmatched, plan, graph, graphid);
 			insert->match_limit_arg = bind_value(plan, INT4OID, (Datum) 0, false);
 			appendStringInfo(&sql, " LIMIT $%d", insert->match_limit_arg);
 		}
@@ -7682,6 +24606,9 @@ emit_edge_connections(StringInfo sql, const GqlPattern *pattern, int index, int 
 		return;
 	}
 	emit_endpoints_join(sql, edge->match_binding, edge->direction, left, right);
+	if ((edge->direction != GQL_EDGE_EITHER || edge->directed_only) &&
+		pattern->graph != NULL && pattern->graph->has_edge_direction)
+		appendStringInfo(sql, " AND g%d.directed", edge->match_binding);
 	if (edge->match_binding != edge->binding)
 		appendStringInfo(sql, " AND g%d.id OPERATOR(gql.=) g%d.id",
 						 edge->match_binding, edge->binding);
@@ -7691,6 +24618,7 @@ static void
 mutation_predicate_refs(const GqlPredicate *predicate, const GqlBindings *unresolved,
 						int target, bool *target_value, bool *witness)
 {
+	check_stack_depth();
 	if (predicate->kind == GQL_PREDICATE_TEST)
 	{
 		const GqlTest *test = &predicate->data.test;
@@ -7720,6 +24648,7 @@ mutation_needs_witness(const GqlPredicate *predicate, const GqlBindings *binding
 
 	if (predicate == NULL)
 		return false;
+	check_stack_depth();
 	if (predicate->kind == GQL_PREDICATE_AND)
 		return mutation_needs_witness(predicate->data.operands.left, bindings, target, required) ||
 			mutation_needs_witness(predicate->data.operands.right, bindings, target, required);
@@ -7768,6 +24697,7 @@ emit_mutation_recheck(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 	bool		target_value = false;
 	bool		witness = false;
 
+	check_stack_depth();
 	if (predicate->kind == GQL_PREDICATE_AND)
 	{
 		emit_mutation_recheck(sql, query, plan, predicate->data.operands.left, graphid, target, required);
@@ -7801,7 +24731,7 @@ emit_mutation_label_recheck(StringInfo sql, GqlQueryPlan *plan, const GqlLabelFi
 		return;
 	column = psprintf("g%d.%s", target, node ? "labels" : "label");
 	appendStringInfoString(sql, " AND ");
-	emit_label_filter(sql, labels, column, bind_label_filter(plan, labels, node), node);
+	emit_label_filter(sql, labels, column, bind_label_filter(plan, labels, node), node, plan->index_edge_labels);
 	pfree(column);
 }
 
@@ -7880,7 +24810,7 @@ emit_fixed_mutation_targets(StringInfo sql, GqlQuery *query, const GqlBindings *
 		appendStringInfo(&input, "%sg%d.id", i == 0 ? "" : ", ", i);
 	if (input_page)
 		emit_write_order_inputs(&input, query, plan);
-	emit_fixed_selected_match(&input, query, bindings->entities, bindings->count, plan, graph, graphid);
+	emit_fixed_selected_match(&input, query, bindings, bindings->count, plan, graph, graphid);
 	if (input_page)
 	{
 		emit_qualified_write_cte(sql, query, bindings->count, input.data);
@@ -7954,7 +24884,10 @@ static void
 emit_mutation_property_object(StringInfo sql, const GqlMutationEdit *edit, const GqlQueryPlan *plan)
 {
 	if (edit->replacement_arg > 0)
-		appendStringInfo(sql, "$%d", edit->replacement_arg);
+	{
+		appendStringInfo(sql, "gql._cast_property($%d", edit->replacement_arg);
+		emit_property_cast_suffix(sql, JSONBOID, false);
+	}
 	else
 		emit_write_property_object(sql, edit->properties, plan, NULL, false);
 }
@@ -8327,17 +25260,17 @@ emit_mutation(StringInfo sql, GqlQuery *query, const GqlBindings *bindings, GqlQ
 			appendStringInfo(sql, "%s EXISTS (SELECT 1 FROM mutation_targets AS chosen"
 							 " WHERE g%d.id OPERATOR(gql.=) chosen.c%d AND EXISTS (SELECT 1",
 							 join_endpoints ? " AND" : " WHERE", target, target + 1);
-			emit_fixed_match(sql, query, bindings->entities, bindings->count, plan,
+			emit_fixed_match(sql, query, bindings, bindings->count, plan,
 							 graph, graphid, target, -1, true, -1);
 			appendStringInfoString(sql, "))");
 		}
 		else
-			emit_fixed_filters(sql, query, plan, graphid, join_endpoints, -1, -1, -1);
+			emit_fixed_filters(sql, query, plan, graphid, join_endpoints, -1, -1, -1, NULL);
 	}
 	else
 	{
 		appendStringInfoString(sql, " WHERE EXISTS (SELECT 1");
-		emit_fixed_match(sql, query, bindings->entities, bindings->count, plan,
+		emit_fixed_match(sql, query, bindings, bindings->count, plan,
 						 graph, graphid, target, -1, false, -1);
 		appendStringInfoChar(sql, ')');
 	}
@@ -8358,7 +25291,7 @@ emit_fixed_witness_ids(StringInfo sql, const GqlBinding *bindings, int nbindings
 	for (int i = 0; i < nbindings; i++)
 	{
 		const GqlBinding *binding = &bindings[i];
-		int			row = binding->oriented_patterns != 0 && binding->orientation_of == target ?
+		int			row = binding->oriented_pattern != 0 && binding->orientation_of == target ?
 			target : i;
 
 		appendStringInfo(sql, "%sg%d.id OPERATOR(gql.=) chosen.c%d",
@@ -8566,13 +25499,1246 @@ emit_counted_tail(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const cha
 }
 
 static void
-emit_fixed_match(StringInfo sql, GqlQuery *query, const GqlBinding *bindings,
+emit_fixed_binding_source(StringInfo sql, const GqlBinding *binding, int index,
+						   bool oriented, const char *nodes, const char *edges)
+{
+	if (oriented)
+	{
+		const char *direction = binding->graph != NULL && binding->graph->has_edge_direction ? ", directed" : "";
+		const char *incarnation = binding->incarnation ? ", _incarnation" : "";
+
+		/* Keep indexable endpoint equalities and emit only one orientation for loops. */
+		appendStringInfo(sql,
+						 "(SELECT id, label, properties, source, target%s%s, source AS left_id, target AS right_id FROM %s"
+						 " UNION ALL SELECT id, label, properties, source, target%s%s, target, source FROM %s"
+						 " WHERE source OPERATOR(gql.<>) target)",
+						 direction, incarnation, edges, direction, incarnation, edges);
+	}
+	else
+		appendStringInfoString(sql, binding->node ? nodes : edges);
+	appendStringInfo(sql, " AS g%d", index);
+}
+
+static bool
+has_wide_fixed_match(const GqlQuery *query, int first, int end)
+{
+	int			width = 0;
+
+	if (!request_reference_diagnostics(query) || query->quantified)
+		return false;
+	for (int p = first; p < end; p++)
+	{
+		/* Even a path without edges can add a scan and a restored binding. */
+		width += 1 + query->patterns[p].nedges;
+		if (width > GQL_FIXED_SQL_WIDTH_THRESHOLD)
+			return true;
+	}
+	return false;
+}
+
+static void
+emit_wide_fixed_binding_source(StringInfo sql, const GqlQuery *query, const GqlBinding *binding,
+							   int index, int first_binding, int first, int end,
+							   bool oriented, const char *nodes, const char *edges)
+{
+	/*
+	 * Anchor each new source to an already bound endpoint when possible.
+	 * The fence avoids a single PostgreSQL join search over hundreds of scans.
+	 * The outer match still checks all its connections and filters.
+	 */
+	for (int p = first; p < end; p++)
+	{
+		const GqlPattern *path = &query->patterns[p];
+
+		for (int j = 0; j < path->nedges; j++)
+		{
+			const GqlEdgePattern *edge = &path->edges[j];
+			const int endpoints[] = {path->nodes[j].binding, path->nodes[j + 1].binding};
+
+			for (int e = 0; e < lengthof(endpoints); e++)
+			{
+				bool		node = index == endpoints[e];
+				int			prior = node ? edge->match_binding : endpoints[e];
+				const char *endpoint;
+
+				if ((!node && index != edge->match_binding) ||
+					prior < first_binding || prior >= index)
+					continue;
+				endpoint = edge_endpoint(edge->direction, e == 0);
+				appendStringInfo(sql, "LATERAL (SELECT g%d.* FROM ", index);
+				emit_fixed_binding_source(sql, binding, index, oriented, nodes, edges);
+				appendStringInfo(sql, " WHERE g%d.%s OPERATOR(gql.=) g%d.%s OFFSET 0) AS g%d",
+								 index, node ? "id" : endpoint, prior, node ? endpoint : "id", index);
+				return;
+			}
+		}
+	}
+	emit_fixed_binding_source(sql, binding, index, oriented, nodes, edges);
+}
+
+static void
+emit_fixed_match_source(StringInfo sql, const GqlQuery *query, const GqlBinding *binding,
+						int index, int first_binding, int first, int end, bool wide,
+						bool oriented, const char *nodes, const char *edges, const char *scan_guard)
+{
+	/* An independent scan must not retain visible rows between probe occurrences. */
+	if (scan_guard != NULL)
+		appendStringInfo(sql, "LATERAL (SELECT g%d.* FROM ", index);
+	if (wide)
+		emit_wide_fixed_binding_source(sql, query, binding, index, first_binding, first, end,
+									  oriented, nodes, edges);
+	else
+		emit_fixed_binding_source(sql, binding, index, oriented, nodes, edges);
+	if (scan_guard != NULL)
+		appendStringInfo(sql, " WHERE %s OFFSET 0) AS g%d", scan_guard, index);
+}
+
+static void
+emit_fixed_connections(StringInfo sql, const GqlQuery *query, int first, int end,
+					   int target, int skip_edge, const GqlEdgePattern *leaf_edge,
+					   bool leaf_left, bool *has_where)
+{
+	for (int i = first; i < end; i++)
+	{
+		const GqlPattern *pattern = &query->patterns[i];
+
+		for (int j = 0; j < pattern->nedges; j++)
+		{
+			if (pattern->edges[j].binding == skip_edge)
+				continue;
+			appendStringInfoString(sql, *has_where ? " AND " : " WHERE ");
+			if (leaf_edge == &pattern->edges[j])
+				appendStringInfo(sql, "g%d.%s OPERATOR(gql.=) g%d.id",
+								 leaf_edge->binding, edge_endpoint(leaf_edge->direction, !leaf_left),
+								 pattern->nodes[leaf_left ? j + 1 : j].binding);
+			else
+				emit_edge_connections(sql, pattern, j, target);
+			*has_where = true;
+		}
+	}
+}
+
+typedef struct GqlFixedEquality
+{
+	int			binding;
+	int			prior;
+	GqlFixedField field;
+	GqlFixedField prior_field;
+} GqlFixedEquality;
+
+static void
+add_fixed_equality(HTAB *seen, List **joins, int origin, int a, GqlFixedField af, int b, GqlFixedField bf)
+{
+	GqlFixedEquality key = a > b ? (GqlFixedEquality) {a, b, af, bf} :
+		(GqlFixedEquality) {b, a, bf, af};
+	GqlFixedEquality *entry;
+	bool		found;
+
+	entry = hash_search(seen, &key, HASH_ENTER, &found);
+	if (!found)
+		joins[key.binding - origin] = lappend(joins[key.binding - origin], entry);
+}
+
+static void
+fixed_batch_connections(const GqlQuery *query, int first, int end, int origin,
+						List **joins, HTAB *seen, bool *directed)
+{
+	for (int p = first; p < end; p++)
+	{
+		const GqlPattern *pattern = &query->patterns[p];
+
+		for (int j = 0; j < pattern->nedges; j++)
+		{
+			const GqlEdgePattern *edge = &pattern->edges[j];
+			GqlFixedField left = GQL_FIXED_LEFT;
+			GqlFixedField right = GQL_FIXED_RIGHT;
+			int			b = edge->match_binding;
+
+			if (edge->direction != GQL_EDGE_EITHER)
+			{
+				bool		out = edge->direction == GQL_EDGE_OUTGOING;
+
+				left = out ? GQL_FIXED_SOURCE : GQL_FIXED_TARGET;
+				right = out ? GQL_FIXED_TARGET : GQL_FIXED_SOURCE;
+			}
+			add_fixed_equality(seen, joins, origin, b, left, pattern->nodes[j].binding, GQL_FIXED_ID);
+			add_fixed_equality(seen, joins, origin, b, right, pattern->nodes[j + 1].binding, GQL_FIXED_ID);
+			if (b != edge->binding)
+				add_fixed_equality(seen, joins, origin, b, GQL_FIXED_ID, edge->binding, GQL_FIXED_ID);
+			directed[b - origin] |= pattern->graph->has_edge_direction &&
+				(edge->direction != GQL_EDGE_EITHER || edge->directed_only);
+		}
+	}
+}
+
+static void fixed_working_fields(const GqlBinding *binding, const char *fields[GQL_FIXED_FIELD_COUNT]);
+static bool fixed_seek_relation(Oid oid);
+
+static void
+emit_packed_field(StringInfo sql, const GqlBinding *binding, GqlFixedField field, const char *column,
+				  int index, int origin, const char *row)
+{
+	int			slot = index - origin + 1;
+	GqlPackedLane lane = binding->node ? GQL_PACKED_NODES : GQL_PACKED_EDGES;
+
+	if (row == NULL)
+		appendStringInfo(sql, "g%d.%s", index, column);
+	else if (field == GQL_FIXED_INCARNATION || field == GQL_FIXED_LEFT || field == GQL_FIXED_RIGHT)
+	{
+		lane = field == GQL_FIXED_INCARNATION ? GQL_PACKED_INCARNATIONS :
+			field == GQL_FIXED_LEFT ? GQL_PACKED_LEFT : GQL_PACKED_RIGHT;
+		appendStringInfo(sql, "%s.%s[%d]", row, packed_lanes[lane], slot);
+	}
+	else
+		appendStringInfo(sql, "(%s.%s[%d]).%s", row, packed_lanes[lane], slot, column);
+}
+
+static void
+emit_packed_program_column(StringInfo sql, const GqlPackedProgramSource *source, int binding,
+						   GqlFixedField field, const char *column)
+{
+	const GqlBinding *entity = &source->bindings[binding];
+	int			origin = packed_ambient_origin(source->scope, binding);
+
+	if (origin >= 0)
+	{
+		char		row[64];
+
+		snprintf(row, sizeof(row), GQL_PACKED_CAPTURE_ALIAS, origin);
+		emit_packed_field(sql, entity, field, column, binding, origin, row);
+		return;
+	}
+	emit_packed_field(sql, entity, field, column, binding, source->first, source->row);
+}
+
+static void
+emit_packed_program_input(StringInfo sql, const GqlPackedProgramSource *source, int binding, bool identity)
+{
+	Assert(identity || source->bindings[binding].properties);
+	emit_packed_program_column(sql, source, binding,
+							   identity ? GQL_FIXED_ID : GQL_FIXED_PROPERTIES,
+							   identity ? "id" : "properties");
+}
+
+static void
+emit_packed_element(StringInfo sql, const GqlQueryPlan *plan, const GqlExpr *expr,
+					const GqlPackedProgramSource *source)
+{
+	static const GqlFixedField node_fields[] = {GQL_FIXED_LABEL, GQL_FIXED_PROPERTIES};
+	static const char *const node_columns[] = {"labels", "properties"};
+	static const GqlFixedField edge_fields[] = {
+		GQL_FIXED_SOURCE, GQL_FIXED_TARGET, GQL_FIXED_LABEL, GQL_FIXED_PROPERTIES
+	};
+	static const char *const edge_columns[] = {"source", "target", "label", "properties"};
+	const GqlGraphRef *graph_ref = expr->element_graph;
+	bool		node = expr->element_node;
+	const GqlFixedField *fields = node ? node_fields : edge_fields;
+	const char *const *columns = node ? node_columns : edge_columns;
+	int			ncolumns = node ? lengthof(node_columns) : lengthof(edge_columns);
+	bool		nullable = source->scope != NULL &&
+		(source->scope->query->optional_chain || expr->from_ambient ||
+		 (source->scope->query->optional_match && plan->nested_fixed));
+	char	   *graph = quote_literal_cstr(graph_ref != NULL ? graph_ref->name : plan->graph_name);
+
+	if (nullable)
+	{
+		appendStringInfoString(sql, "CASE WHEN ");
+		emit_packed_program_column(sql, source, expr->binding, GQL_FIXED_ID, "id");
+		appendStringInfoString(sql, " IS NOT NULL THEN ");
+	}
+	appendStringInfoString(sql, "ROW(");
+	emit_packed_program_column(sql, source, expr->binding, GQL_FIXED_ID, "id");
+	appendStringInfo(sql, ", %s::pg_catalog.text", graph);
+	pfree(graph);
+	for (int i = 0; i < ncolumns; i++)
+	{
+		appendStringInfoString(sql, ", ");
+		emit_packed_program_column(sql, source, expr->binding, fields[i], columns[i]);
+	}
+	if (!node && graph_ref != NULL && graph_ref->typed_properties)
+	{
+		if (graph_ref->has_edge_direction)
+		{
+			appendStringInfoString(sql, ", ");
+			emit_packed_program_column(sql, source, expr->binding, GQL_FIXED_DIRECTED, "directed");
+		}
+		else
+			appendStringInfoString(sql, ", true");
+	}
+	appendStringInfo(sql, ")::gql.%s", element_value_type(graph_ref, node));
+	if (nullable)
+		appendStringInfoString(sql, " END");
+}
+
+static void
+emit_packed_edge_key(StringInfo sql, const GqlBinding *bindings, GqlFixedField field,
+					 int index, int origin, int batch, int group)
+{
+	const char *column;
+
+	switch (field)
+	{
+		case GQL_FIXED_SOURCE:
+			column = "source";
+			break;
+		case GQL_FIXED_TARGET:
+			column = "target";
+			break;
+		case GQL_FIXED_LEFT:
+			column = "left_id";
+			break;
+		case GQL_FIXED_RIGHT:
+			column = "right_id";
+			break;
+		default:
+			Assert(field == GQL_FIXED_ID);
+			column = "id";
+			break;
+	}
+	if (index >= batch && index < group)
+	{
+		int			previous = index - (index - batch) % GQL_FIXED_JOIN_GROUP_SIZE;
+		char		row[32];
+
+		snprintf(row, sizeof(row), "s%d", previous);
+		emit_packed_field(sql, &bindings[index], field, column, index, previous, row);
+	}
+	else
+		emit_packed_field(sql, &bindings[index], field, column, index, origin, index < batch ? "p" : NULL);
+}
+
+static void
+emit_fixed_batch_row(StringInfo sql, const GqlBinding *bindings, const char *const types[GQL_PACKED_LANES],
+					 int first, int end, const char *prefix, bool grouped)
+{
+	bool		emitted = false;
+
+	for (int lane = 0; lane < GQL_PACKED_LANES; lane++)
+	{
+		if (types[lane] == NULL)
+			continue;
+		if (emitted)
+			appendStringInfoString(sql, ", ");
+		emitted = true;
+		if (prefix != NULL)
+			appendStringInfo(sql, "%s.%s OPERATOR(pg_catalog.||) ", prefix, packed_lanes[lane]);
+		if (grouped)
+		{
+			/* Append to the accumulated prefix just once, after joining the small arrays. */
+			appendStringInfoChar(sql, '(');
+			for (int b = first; b < end; b += GQL_FIXED_JOIN_GROUP_SIZE)
+				appendStringInfo(sql, "%ss%d.%s", b == first ? "" : " OPERATOR(pg_catalog.||) ",
+								 b, packed_lanes[lane]);
+			appendStringInfo(sql, ") AS %s", packed_lanes[lane]);
+			continue;
+		}
+		appendStringInfoString(sql, "ARRAY[");
+		for (int b = first; b < end; b++)
+		{
+			const GqlBinding *binding = &bindings[b];
+
+			if (b != first)
+				appendStringInfoString(sql, ", ");
+			if (lane <= GQL_PACKED_EDGES && binding->node == (lane == GQL_PACKED_NODES))
+			{
+				const char *fields[GQL_FIXED_FIELD_COUNT];
+
+				fixed_working_fields(binding, fields);
+				appendStringInfo(sql, "ROW(g%d.id, NULL", b);
+				if (!binding->node)
+					appendStringInfo(sql, ", g%d.source, g%d.target", b, b);
+				for (int f = GQL_FIXED_LABEL; f <= GQL_FIXED_PROPERTIES; f++)
+					if (fields[f] == NULL)
+						appendStringInfoString(sql, ", NULL");
+					else
+						appendStringInfo(sql, ", g%d.%s", b, fields[f]);
+				if (!binding->node && binding->graph->typed_properties)
+				{
+					if (fields[GQL_FIXED_DIRECTED] != NULL)
+						appendStringInfo(sql, ", g%d.directed", b);
+					else
+						appendStringInfoString(sql, ", NULL");
+				}
+				appendStringInfo(sql, ")::%s", types[lane]);
+			}
+			else if (lane == GQL_PACKED_INCARNATIONS && binding->incarnation)
+				appendStringInfo(sql, "g%d._incarnation", b);
+			else if (lane >= GQL_PACKED_LEFT && binding->oriented_pattern != 0)
+				appendStringInfo(sql, "g%d.%s", b, lane == GQL_PACKED_LEFT ? "left_id" : "right_id");
+			else
+				appendStringInfoString(sql, "NULL");
+		}
+		appendStringInfo(sql, "]::%s[] AS %s", types[lane], packed_lanes[lane]);
+	}
+}
+
+static void
+fixed_batch_types(const GqlBinding *bindings, int first, int end, const char *types[GQL_PACKED_LANES])
+{
+	for (int b = first; b < end; b++)
+	{
+		const GqlBinding *binding = &bindings[b];
+
+		if (binding->node)
+			types[GQL_PACKED_NODES] = binding->graph->typed_properties ? "gql.typed_node_value" : "gql.node_value";
+		else
+			types[GQL_PACKED_EDGES] = binding->graph->typed_properties ? "gql.typed_edge_value" : "gql.edge_value";
+		if (binding->incarnation)
+			types[GQL_PACKED_INCARNATIONS] = "pg_catalog.uuid";
+		if (binding->oriented_pattern != 0)
+			types[GQL_PACKED_LEFT] = types[GQL_PACKED_RIGHT] = "gql.graphid";
+	}
+}
+
+static void
+note_packed_aliases(const char *sql, char prefix, Bitmapset **used, int first, int end)
+{
+	/* Only generated g<number>.<field> references require an unpacked alias.
+	 * Incidental matches in literals can retain a harmless extra alias.
+	 */
+	for (const char *g = sql; (g = strchr(g, prefix)) != NULL; g++)
+		if (g[1] >= '0' && g[1] <= '9')
+		{
+			char	   *next;
+			long		index = strtol(g + 1, &next, 10);
+
+			if (*next == '.' && index >= first && index < end)
+				*used = bms_add_member(*used, index - first);
+		}
+}
+
+static void
+emit_packed_aliases(StringInfo sql, const GqlBinding *bindings, int first, int end, const char *row,
+					const char *before, const char *after)
+{
+	Bitmapset  *used = NULL;
+	int			slot = -1;
+	bool		captured[GQL_PACKED_INCARNATIONS + 1];
+	bool		emit_capture = false;
+
+	if (before != NULL)
+		note_packed_aliases(before, 'g', &used, first, end);
+	if (after != NULL)
+		note_packed_aliases(after, 'g', &used, first, end);
+	for (int lane = GQL_PACKED_NODES; lane <= GQL_PACKED_INCARNATIONS; lane++)
+	{
+		char		ref[64];
+
+		snprintf(ref, sizeof(ref), GQL_PACKED_CAPTURE_ALIAS ".%s", first, packed_lanes[lane]);
+		captured[lane] = (before != NULL && strstr(before, ref) != NULL) ||
+			(after != NULL && strstr(after, ref) != NULL);
+	}
+	while ((slot = bms_next_member(used, slot)) >= 0)
+	{
+		int			b = first + slot;
+		const char *columns[GQL_FIXED_FIELD_COUNT];
+
+		fixed_working_fields(&bindings[b], columns);
+		appendStringInfoString(sql, ", LATERAL (SELECT ");
+		for (int f = 0; f < GQL_FIXED_FIELD_COUNT; f++)
+		{
+			if (columns[f] == NULL)
+				continue;
+			if (f != GQL_FIXED_ID)
+				appendStringInfoString(sql, ", ");
+			emit_packed_field(sql, &bindings[b], f, columns[f], b, first, row);
+			appendStringInfo(sql, " AS %s", columns[f]);
+		}
+		appendStringInfo(sql, ") AS g%d", b);
+	}
+	bms_free(used);
+
+	/* A scope-specific alias lets an inner MATCH refer to its enclosing lanes. */
+	for (int lane = GQL_PACKED_NODES; lane <= GQL_PACKED_INCARNATIONS; lane++)
+	{
+		const char *name = packed_lanes[lane];
+
+		if (!captured[lane])
+			continue;
+		appendStringInfo(sql, "%s%s.%s", emit_capture ? ", " : ", LATERAL (SELECT ", row, name);
+		emit_capture = true;
+	}
+	if (emit_capture)
+		appendStringInfo(sql, ") AS " GQL_PACKED_CAPTURE_ALIAS, first);
+}
+
+static void
+emit_packed_match_aliases(StringInfo sql, const GqlQuery *query, int clauses,
+						  const char *row, const char *before, const char *after)
+{
+	int			offset;
+	int			width;
+	Bitmapset  *used = NULL;
+	int			end = -1;
+
+	if (!query->optional_chain || clauses == 0 ||
+		((before == NULL || strstr(before, ".matched") == NULL) &&
+		 (after == NULL || strstr(after, ".matched") == NULL)))
+		return;
+	offset = match_clause_alias(query, 0);
+	width = query->match_clauses[clauses - 1].end + 1;
+	if (before != NULL)
+		note_packed_aliases(before, 'm', &used, offset, offset + width);
+	if (after != NULL)
+		note_packed_aliases(after, 'm', &used, offset, offset + width);
+	while ((end = bms_next_member(used, end)) >= 0)
+	{
+		int			c;
+		const GqlMatchClause *clause;
+
+		if (end == 0)
+			continue;
+		c = match_clause_index(query, end - 1);
+		clause = &query->match_clauses[c];
+
+		if (clause->optional && clause->end == end)
+			appendStringInfo(sql, ", LATERAL (SELECT %s.matches[%d] AS matched) AS m%d",
+							 row, c + 1, offset + end);
+	}
+	bms_free(used);
+}
+
+static void
+emit_packed_page_aliases(StringInfo sql, const GqlBindings *bindings, int clauses,
+						 int nbindings, const char *row, const char *before, const char *after)
+{
+	StringInfoData aliases;
+
+	if (clauses != 0 && bindings->query->optional_chain)
+	{
+		initStringInfo(&aliases);
+		emit_packed_aliases(&aliases, bindings->entities, bindings->first_local, nbindings, row, before, after);
+		emit_packed_match_aliases(&aliases, bindings->query, clauses, row, before, after);
+		appendStringInfoString(sql, aliases.data);
+		pfree(aliases.data);
+		return;
+	}
+	emit_packed_aliases(sql, bindings->entities, bindings->first_local, nbindings, row, before, after);
+}
+
+static unsigned
+fixed_node_product_fields(const GqlBinding *binding)
+{
+	return (binding->labels ? 1U << GQL_FIXED_LABEL : 0) |
+		(binding->properties ? 1U << GQL_FIXED_PROPERTIES : 0);
+}
+
+static void
+emit_fixed_node_product_row(StringInfo sql, const char *type, unsigned any, unsigned all,
+							const char *mask, const char *slot)
+{
+	appendStringInfoString(sql, "ROW(n.id, NULL");
+	for (int field = GQL_FIXED_LABEL; field <= GQL_FIXED_PROPERTIES; field++)
+	{
+		unsigned	bit = 1U << field;
+		const char *column = field == GQL_FIXED_LABEL ? "labels" : "properties";
+
+		if ((any & bit) == 0)
+			appendStringInfoString(sql, ", NULL");
+		else if ((all & bit) != 0)
+			appendStringInfo(sql, ", n.%s", column);
+		else
+			appendStringInfo(sql, ", CASE WHEN (pg_catalog.get_byte(%s, %s OPERATOR(pg_catalog.-) 1)"
+							 " OPERATOR(pg_catalog.&) %u) OPERATOR(pg_catalog.<>) 0 THEN n.%s END",
+							 mask, slot, bit, column);
+	}
+	appendStringInfo(sql, ")::%s", type);
+}
+
+static bool
+emit_fixed_node_product(StringInfo sql, const GqlQuery *query, const GqlBinding *bindings,
+						int first_binding, int width, int first, int end, const char *nodes,
+						const char *const types[GQL_PACKED_LANES], const char *prefix,
+						const char *guard)
+{
+	const GqlGraphRef *graph = query->patterns[first].graph;
+	unsigned	any = 0;
+	unsigned	all = (1U << GQL_FIXED_LABEL) | (1U << GQL_FIXED_PROPERTIES);
+	const char *labels;
+	const char *properties;
+	bool		mixed;
+	Oid			relation;
+
+	if (width <= GQL_FIXED_JOIN_GROUP_SIZE || width != end - first)
+		return false;
+	for (int i = 0; i < width; i++)
+	{
+		const GqlPattern *pattern = &query->patterns[first + i];
+		const GqlBinding *binding = &bindings[first_binding + i];
+		unsigned	fields = fixed_node_product_fields(binding);
+
+		if (pattern->nedges != 0 || pattern->name != NULL || pattern->subpaths != NIL ||
+			pattern->nodes[0].binding != first_binding + i || has_label_filter(&pattern->nodes[0].labels) ||
+			!binding->node || !same_graph(graph, binding->graph) ||
+			binding->ambient_index != 0 || binding->ambient_column != NULL || binding->incarnation)
+			return false;
+		any |= fields;
+		all &= fields;
+	}
+	relation = get_relname_relid("nodes", get_namespace_oid(graph->schema, false));
+	if (!fixed_seek_relation(relation))
+		return false;
+
+	mixed = any != all;
+	labels = (any & (1U << GQL_FIXED_LABEL)) ? ", labels" : "";
+	properties = (any & (1U << GQL_FIXED_PROPERTIES)) ? ", properties" : "";
+	/* Seed only the first combination. The stack holds slots that can still advance. */
+	appendStringInfoString(sql, "p0 AS (WITH RECURSIVE node_seed AS MATERIALIZED (SELECT ");
+	if (mixed)
+		appendStringInfoString(sql, "ARRAY(SELECT ");
+	else
+		appendStringInfoString(sql, "pg_catalog.array_fill(");
+	emit_fixed_node_product_row(sql, types[GQL_PACKED_NODES], any, all, "shape.fields", "i.slot");
+	if (mixed)
+		appendStringInfo(sql, " FROM (SELECT pg_catalog.generate_series(1, %d) AS slot ORDER BY slot) AS i)", width);
+	else
+		appendStringInfo(sql, ", ARRAY[%d])", width);
+	appendStringInfo(sql, " AS nodes, h.id AS last_id,"
+					 " CASE WHEN n.id OPERATOR(gql.=) h.id THEN ARRAY[]::pg_catalog.int4[]"
+					 " ELSE ARRAY(SELECT pg_catalog.generate_series(1, %d)) END AS slots%s"
+					 " FROM (SELECT id%s%s FROM %s",
+					 width, mixed ? ", shape.fields" : "", labels, properties, nodes);
+	if (guard != NULL)
+		appendStringInfo(sql, " WHERE %s", guard);
+	appendStringInfo(sql, " ORDER BY id LIMIT 1) AS n"
+					 " CROSS JOIN (SELECT id FROM %s ORDER BY id DESC LIMIT 1) AS h",
+					 nodes);
+	if (mixed)
+	{
+		appendStringInfoString(sql, " CROSS JOIN (SELECT pg_catalog.decode('");
+		for (int i = 0; i < width; i++)
+			appendStringInfo(sql, "%02x", fixed_node_product_fields(&bindings[first_binding + i]));
+		appendStringInfoString(sql, "', 'hex') AS fields) AS shape");
+	}
+	/* Increment the rightmost movable slot, then reset its suffix to the seed. */
+	appendStringInfoString(sql, "), node_product(nodes, movable) AS ("
+						   "SELECT nodes, slots FROM node_seed UNION ALL SELECT"
+						   " p.nodes[1:k.slot OPERATOR(pg_catalog.-) 1] OPERATOR(pg_catalog.||) ARRAY[");
+	emit_fixed_node_product_row(sql, types[GQL_PACKED_NODES], any, all, "s.fields", "k.slot");
+	appendStringInfo(sql, "] OPERATOR(pg_catalog.||) s.nodes[k.slot OPERATOR(pg_catalog.+) 1:%d],"
+					 " p.movable[1:d.depth OPERATOR(pg_catalog.-)"
+					 " CASE WHEN n.id OPERATOR(gql.=) s.last_id THEN 1 ELSE 0 END]"
+					 " OPERATOR(pg_catalog.||) s.slots[k.slot OPERATOR(pg_catalog.+) 1:%d]"
+					 " FROM node_product AS p CROSS JOIN node_seed AS s"
+					 " CROSS JOIN LATERAL (SELECT pg_catalog.cardinality(p.movable) AS depth) AS d"
+					 " CROSS JOIN LATERAL (SELECT p.movable[d.depth] AS slot) AS k"
+					 " CROSS JOIN LATERAL (SELECT id%s%s FROM %s"
+					 " WHERE id OPERATOR(gql.>) (p.nodes[k.slot]).id ORDER BY id LIMIT 1) AS n"
+					 " WHERE d.depth OPERATOR(pg_catalog.>) 0) SELECT ",
+					 width, width, labels, properties, nodes);
+	for (int lane = 0; lane < GQL_PACKED_LANES; lane++)
+	{
+		const char *name = packed_lanes[lane];
+
+		if (types[lane] == NULL)
+			continue;
+		if (lane != GQL_PACKED_NODES)
+			appendStringInfoString(sql, ", ");
+		if (prefix != NULL)
+			appendStringInfo(sql, "%s.%s OPERATOR(pg_catalog.||) ", prefix, name);
+		if (lane == GQL_PACKED_NODES)
+			appendStringInfoString(sql, "p.nodes AS nodes");
+		else
+			appendStringInfo(sql, "pg_catalog.array_fill(NULL::%s, ARRAY[%d]) AS %s", types[lane], width, name);
+	}
+	appendStringInfoString(sql, " FROM node_product AS p)");
+	return true;
+}
+
+static bytea *
+fixed_product_filter(const GqlLabelFilter *filter)
+{
+	StringInfoData code;
+
+	if (!has_label_filter(filter))
+		return NULL;
+	pq_begintypsend(&code);
+	compile_label_program(&code, filter->expr, filter->names);
+	return pq_endtypsend(&code);
+}
+
+static void
+emit_fixed_capture_lanes(StringInfo sql, const GqlBinding *bindings,
+						 const GqlFixedCapture *capture, GqlPackedLane lane, const char *type)
+{
+	if (!capture->lanes[lane])
+	{
+		appendStringInfo(sql, "pg_catalog.array_fill(NULL::%s, ARRAY[%d])", type, capture->width);
+		return;
+	}
+	for (int s = 0; s < capture->nscopes; s++)
+	{
+		const GqlFixedCaptureScope *scope = &capture->scopes[s];
+
+		if (s != 0)
+			appendStringInfoString(sql, " OPERATOR(pg_catalog.||) ");
+		if (!scope->lanes[lane])
+		{
+			appendStringInfo(sql, "pg_catalog.array_fill(NULL::%s, ARRAY[%d])", type, scope->width);
+			continue;
+		}
+		if (scope->packed)
+		{
+			appendStringInfo(sql, "COALESCE(" GQL_PACKED_CAPTURE_ALIAS ".%s[1:%d], "
+							 "pg_catalog.array_fill(NULL::%s, ARRAY[%d]))",
+							 scope->first, packed_lanes[lane], scope->width, type, scope->width);
+		}
+		else
+		{
+			const char *sep = "";
+
+			appendStringInfoString(sql, "ARRAY[");
+			for (int b = scope->first; b < scope->end; b++)
+			{
+				const GqlBinding *binding = &bindings[b];
+
+				if (!bms_is_member(b, capture->unpacked))
+					continue;
+				appendStringInfoString(sql, sep);
+				sep = ", ";
+				if (binding->node != (lane == GQL_PACKED_NODES))
+					appendStringInfoString(sql, "NULL");
+				else
+					appendStringInfo(sql, "CASE WHEN g%d.id IS NOT NULL THEN ROW(g%d.id, NULL, NULL, NULL%s)::%s END",
+									 b, b, binding->node ? "" :
+									 binding->graph->typed_properties ? ", NULL, NULL, NULL" : ", NULL, NULL", type);
+			}
+			appendStringInfo(sql, "]::%s[]", type);
+		}
+	}
+}
+
+static void
+emit_fixed_product_input(StringInfo sql, const GqlBindings *scope, GqlPackedLane lane,
+						 const char *type, const char *prefix, bool needed,
+						 const GqlFixedCapture *capture, const int *capture_slots, int origin)
+{
+	const GqlBinding *bindings = scope->entities;
+	const char *sep = "";
+
+	if (!needed)
+	{
+		appendStringInfo(sql, "NULL::%s[]", type);
+		return;
+	}
+	if (prefix != NULL)
+	{
+		appendStringInfo(sql, "%s.%s", prefix, packed_lanes[lane]);
+		if (capture == NULL && capture_slots == NULL)
+			return;
+		appendStringInfoString(sql, " OPERATOR(pg_catalog.||) ");
+	}
+	if (capture != NULL)
+	{
+		emit_fixed_capture_lanes(sql, bindings, capture, lane, type);
+		return;
+	}
+	Assert(capture_slots != NULL);
+	/* Captures carry only IDs after the existing packed predecessor slots. */
+	appendStringInfoString(sql, "ARRAY[");
+	for (int b = 0; b < origin; b++)
+	{
+		const GqlBinding *binding = &bindings[b];
+		int			ambient_origin;
+
+		if (capture_slots[b] == 0)
+			continue;
+		appendStringInfoString(sql, sep);
+		sep = ", ";
+		if (binding->node != (lane == GQL_PACKED_NODES))
+			appendStringInfoString(sql, "NULL");
+		else if ((ambient_origin = packed_ambient_origin(scope, b)) >= 0)
+			appendStringInfo(sql, GQL_PACKED_CAPTURE_ALIAS ".%s[%d]",
+							 ambient_origin, packed_lanes[lane], b - ambient_origin + 1);
+		else
+			appendStringInfo(sql, "CASE WHEN g%d.id IS NOT NULL THEN ROW(g%d.id, NULL, NULL, NULL%s)::%s END",
+							 b, b, binding->node ? "" :
+							 binding->graph->typed_properties ? ", NULL, NULL, NULL" : ", NULL, NULL", type);
+	}
+	appendStringInfo(sql, "]::%s[]", type);
+}
+
+static int
+fixed_outer_binding(const GqlBinding *bindings, int index, const int *outer_slots)
+{
+	return outer_slots != NULL ? outer_slots[index] : bindings[index].ambient_index - 1;
+}
+
+static int
+fixed_capture_slot(const GqlFixedCapture *capture, int outer)
+{
+	for (int s = 0; s < capture->nscopes; s++)
+	{
+		const GqlFixedCaptureScope *scope = &capture->scopes[s];
+
+		if (outer >= scope->first && outer < scope->end)
+		{
+			if (scope->packed)
+				return scope->offset + outer - scope->first + 1;
+			for (int b = scope->first, slot = scope->offset; b < scope->end; b++)
+				if (bms_is_member(b, capture->unpacked) && ++slot && b == outer)
+					return slot;
+			break;
+		}
+	}
+	elog(ERROR, "missing GQL packed capture scope for binding %d", outer);
+}
+
+static int
+fixed_product_input_slot(int outer, int origin, int predecessor_width,
+						 const GqlFixedCapture *capture, const int *capture_slots)
+{
+	if (outer >= origin)
+		return outer - origin + 1;
+	if (capture != NULL)
+		return predecessor_width + fixed_capture_slot(capture, outer);
+	return capture_slots[outer];
+}
+
+static bool
+emit_fixed_path_product(StringInfo sql, const GqlQuery *query, GqlQueryPlan *plan,
+						const GqlBindings *scope, int origin, int first_binding, int width, int first, int end,
+						const char *const types[GQL_PACKED_LANES], const char *prefix, bool join_inherited,
+						const GqlFixedCapture *capture)
+{
+	const GqlBinding *bindings = scope->entities;
+	const GqlGraphRef *graph = query->patterns[first].graph;
+	GqlQueryPlan *arguments = plan->argument_plan != NULL ? plan->argument_plan : plan;
+	const int  *outer_slots = capture != NULL ? capture->outer_slots : NULL;
+	GqlQueryPlan *owner;
+	GqlFixedProduct *product;
+	Oid			schema;
+	int			slot = first_binding;
+	int			predecessor_width = first_binding - origin;
+	int			nsteps = 0;
+	int		   *binding_steps = NULL;
+	int		   *capture_slots = NULL;
+	int			index;
+	int			arg;
+	bool		has_captures = false;
+	bool		has_edges;
+	bool		reuses_nodes = false;
+	bool		reuses_edges = false;
+	bool		emitted = false;
+
+	if (width <= GQL_FIXED_SQL_WIDTH_THRESHOLD || !plan->request_semantics)
+		return false;
+	for (int b = first_binding; b < first_binding + width; b++)
+	{
+		const GqlBinding *binding = &bindings[b];
+		int			outer = fixed_outer_binding(bindings, b, outer_slots);
+
+		if (!same_graph(graph, binding->graph) || binding->ambient_column != NULL)
+			return false;
+		if (outer < 0)
+			continue;
+		if (join_inherited && (outer >= first_binding || (outer >= origin && prefix == NULL) ||
+							   bindings[outer].node != binding->node ||
+							   !same_graph(graph, bindings[outer].graph)))
+			return false;
+		has_captures |= join_inherited && outer < origin;
+	}
+	for (int p = first; p < end; p++)
+	{
+		const GqlPattern *pattern = &query->patterns[p];
+
+		if (!same_graph(graph, pattern->graph) || pattern->ambient_column != NULL ||
+			pattern->ambient_path != NULL)
+			return false;
+		for (int j = 0; j <= pattern->nedges; j++)
+		{
+			int			node = pattern->nodes[j].binding;
+
+			if (node < first_binding || node > slot ||
+				exists_probe_label_input(plan, &pattern->nodes[j].labels) != NULL)
+				return false;
+			if (node == slot)
+				slot++;
+			else
+				reuses_nodes = true;
+			if (j < pattern->nedges)
+			{
+				const GqlEdgePattern *edge = &pattern->edges[j];
+
+				if (edge->binding < first_binding || edge->binding > slot ||
+					edge->match_binding < edge->binding || edge->match_binding > slot ||
+					exists_probe_label_input(plan, &edge->labels) != NULL)
+					return false;
+				reuses_edges |= edge->binding < slot;
+				if (edge->match_binding == slot)
+					slot++;
+			}
+		}
+		nsteps += pattern->nedges + 1;
+	}
+	has_edges = nsteps != end - first;
+	if (slot - first_binding != width)
+		return false;
+	schema = get_namespace_oid(graph->schema, false);
+	/* A lazy product may end without opening both relations. */
+	for (int i = 0; i < (has_edges ? 2 : 1); i++)
+	{
+		Oid			relation = get_relname_relid(i == 0 ? "nodes" : "edges", schema);
+
+		if (object_aclcheck(RelationRelationId, relation, GetUserId(), ACL_SELECT) != ACLCHECK_OK ||
+			!fixed_seek_relation(relation))
+			return false;
+	}
+	product = palloc0_object(GqlFixedProduct);
+	product->graph = graph;
+	product->width = width;
+	product->input_width = predecessor_width;
+	product->reuses_nodes = reuses_nodes;
+	product->steps = palloc0_array(GqlFixedProductStep, nsteps);
+	if (!has_captures)
+		capture = NULL;
+	else if (capture != NULL)
+		product->input_width += capture->width;
+	else
+	{
+		capture_slots = palloc0_array(int, origin);
+		for (int b = first_binding; b < first_binding + width; b++)
+		{
+			int			outer = fixed_outer_binding(bindings, b, outer_slots);
+
+			if (outer >= 0 && outer < origin)
+				capture_slots[outer] = 1;
+		}
+		for (int b = 0; b < origin; b++)
+			if (capture_slots[b] != 0)
+				capture_slots[b] = ++product->input_width;
+	}
+	if (reuses_nodes || reuses_edges)
+		binding_steps = palloc0_array(int, width);
+	for (int p = first; p < end; p++)
+	{
+		const GqlPattern *pattern = &query->patterns[p];
+		int			root = product->nsteps;
+
+		for (int j = 0; j <= pattern->nedges; j++)
+		{
+			const GqlNodePattern *node = &pattern->nodes[j];
+			const GqlBinding *binding = &bindings[node->binding];
+			GqlFixedProductStep *step = &product->steps[product->nsteps++];
+			int			outer = fixed_outer_binding(bindings, node->binding, outer_slots);
+
+			CHECK_FOR_INTERRUPTS();
+			step->root = j == 0;
+			step->node_slot = node->binding - first_binding;
+			step->prior_node = binding_steps == NULL ? -1 : binding_steps[step->node_slot] - 1;
+			step->prior_edge = -1;
+			step->prior_match = -1;
+			if (step->prior_node >= 0 && step->prior_node < root)
+				product->steps[root].dependent = true;
+			if (step->prior_node < 0)
+			{
+				if (binding_steps != NULL)
+					binding_steps[step->node_slot] = product->nsteps;
+				if (join_inherited && outer >= 0)
+				{
+					step->input_node = fixed_product_input_slot(outer, origin, predecessor_width,
+															   capture, capture_slots);
+					product->input_nodes = bms_add_member(product->input_nodes, step->input_node - 1);
+				}
+				step->node_labels = binding->labels;
+				step->node_properties = binding->properties;
+				step->node_incarnation = binding->incarnation;
+			}
+			step->node_filter = fixed_product_filter(&node->labels);
+			if (j != 0)
+			{
+				const GqlEdgePattern *edge = &pattern->edges[j - 1];
+				const GqlBinding *entity = &bindings[edge->match_binding];
+				int			outer_edge = fixed_outer_binding(bindings, edge->binding, outer_slots);
+
+				step->edge_slot = edge->match_binding - first_binding;
+				if (binding_steps != NULL)
+				{
+					step->prior_edge = binding_steps[edge->binding - first_binding] - 1;
+					step->prior_match = binding_steps[step->edge_slot] - 1;
+					if (step->prior_match < 0)
+						binding_steps[step->edge_slot] = product->nsteps;
+				}
+				if (step->prior_edge >= 0 && step->prior_edge < root)
+					product->steps[root].dependent = true;
+				if (step->prior_edge < 0 && join_inherited && outer_edge >= 0)
+				{
+					step->input_edge = fixed_product_input_slot(outer_edge, origin, predecessor_width,
+															   capture, capture_slots);
+					product->input_edges = bms_add_member(product->input_edges, step->input_edge - 1);
+				}
+				if (step->prior_match < 0)
+				{
+					step->edge_label = entity->labels;
+					step->edge_properties = entity->properties;
+					step->edge_incarnation = entity->incarnation;
+				}
+				step->direction = edge->direction;
+				step->directed_only = graph->has_edge_direction &&
+					(edge->direction != GQL_EDGE_EITHER || edge->directed_only);
+				step->edge_filter = fixed_product_filter(&edge->labels);
+				product->oriented |= edge->direction == GQL_EDGE_EITHER;
+			}
+			product->incarnations |= step->node_incarnation || step->edge_incarnation;
+		}
+	}
+	if (binding_steps != NULL)
+		pfree(binding_steps);
+	Assert(!product->incarnations || OidIsValid(graph->reference_graph));
+	owner = request_dispatch_owner(arguments);
+	index = list_length(owner->fixed_products);
+	owner->fixed_products = lappend(owner->fixed_products, product);
+	arg = bind_request_dispatch_token(arguments, owner);
+	appendStringInfoString(sql, "p0 AS (SELECT ");
+	for (int lane = 0; lane < GQL_PACKED_LANES; lane++)
+	{
+		const char *name = packed_lanes[lane];
+
+		if (types[lane] == NULL)
+			continue;
+		if (emitted)
+			appendStringInfoString(sql, ", ");
+		emitted = true;
+		if (prefix != NULL)
+			appendStringInfo(sql, "%s.%s OPERATOR(pg_catalog.||) ", prefix, name);
+		if ((lane == GQL_PACKED_INCARNATIONS && !product->incarnations) ||
+			(lane >= GQL_PACKED_LEFT && !product->oriented))
+			appendStringInfo(sql, "pg_catalog.array_fill(NULL::%s, ARRAY[%d])", types[lane], width);
+		else
+			appendStringInfo(sql, "(m.candidate).%s", name);
+		appendStringInfo(sql, " AS %s", name);
+	}
+	/* A target-list SRF can stop at the first witness; a FROM function materializes. */
+	appendStringInfo(sql, " FROM (SELECT gql._fixed_product($%d, %d, ", arg, index);
+	emit_fixed_product_input(sql, scope, GQL_PACKED_NODES, types[GQL_PACKED_NODES], prefix,
+							 product->input_nodes != NULL, capture, capture_slots, origin);
+	appendStringInfoString(sql, ", ");
+	emit_fixed_product_input(sql, scope, GQL_PACKED_EDGES,
+							 graph->typed_properties ? "gql.typed_edge_value" : "gql.edge_value", prefix,
+							 product->input_edges != NULL, capture, capture_slots, origin);
+	if (plan->exists_scan_guard != NULL)
+		appendStringInfo(sql, ") AS candidate WHERE %s OFFSET 0) AS m)", plan->exists_scan_guard);
+	else
+		appendStringInfoString(sql, ") AS candidate OFFSET 0) AS m)");
+	if (capture_slots != NULL)
+		pfree(capture_slots);
+	return true;
+}
+
+static int
+emit_fixed_batches(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+				   const GqlBindings *scope, int origin, int first_binding, int nbindings,
+				   int first, int end, const char *nodes, const char *edges,
+				   const char *const types[GQL_PACKED_LANES], const char *prefix, bool join_inherited,
+				   const GqlFixedCapture *capture, bool *identities_checked)
+{
+	const GqlBinding *bindings = scope->entities;
+	HASHCTL		ctl = {.keysize = sizeof(GqlFixedEquality), .entrysize = sizeof(GqlFixedEquality),
+		.hcxt = CurrentMemoryContext};
+	int			width = nbindings - first_binding;
+	List	  **joins;
+	List	  **labels;
+	bool	   *directed;
+	const char *guard = plan->exists_scan_guard;
+	HTAB	   *seen;
+	int			stage = 0;
+
+	Assert(width > 0);
+	if (emit_fixed_node_product(sql, query, bindings, first_binding, width,
+								first, end, nodes, types, prefix, guard))
+		return 0;
+	if (emit_fixed_path_product(sql, query, plan, scope, origin, first_binding, width,
+								first, end, types, prefix, join_inherited, capture))
+	{
+		if (identities_checked != NULL)
+			*identities_checked = join_inherited;
+		return 0;
+	}
+	joins = palloc0_array(List *, width);
+	labels = palloc0_array(List *, width);
+	directed = palloc0_array(bool, width);
+	seen = hash_create("GQL fixed batch connections", width, &ctl,
+					   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	/* Label tests restrict scans; strict expression predicates see complete candidates. */
+	for (int p = first; p < end; p++)
+	{
+		const GqlPattern *pattern = &query->patterns[p];
+
+		for (int j = 0; j <= pattern->nedges; j++)
+		{
+			const GqlNodePattern *node = &pattern->nodes[j];
+			int			slot = node->binding - first_binding;
+
+			if (has_label_filter(&node->labels))
+				labels[slot] = lappend(labels[slot], (void *) &node->labels);
+			if (j < pattern->nedges)
+			{
+				const GqlEdgePattern *edge = &pattern->edges[j];
+
+				slot = edge->binding - first_binding;
+				if (has_label_filter(&edge->labels))
+					labels[slot] = lappend(labels[slot], (void *) &edge->labels);
+			}
+		}
+	}
+	fixed_batch_connections(query, first, end, first_binding, joins, seen, directed);
+	/* Fence small scan groups so wider joins carry only packed lanes, not all scan columns. */
+	for (int start = first_binding; start < nbindings; start += GQL_FIXED_MATCH_BATCH_SIZE)
+	{
+		int			stop = Min(nbindings, start + GQL_FIXED_MATCH_BATCH_SIZE);
+		bool		grouped = stop - start > GQL_FIXED_JOIN_GROUP_SIZE;
+
+		CHECK_FOR_INTERRUPTS();
+		appendStringInfo(sql, "%sp%d AS MATERIALIZED (SELECT ", stage == 0 ? "" : ", ", stage);
+		emit_fixed_batch_row(sql, bindings, types, start, stop, stage == 0 ? prefix : "p", grouped);
+		if (stage != 0)
+			appendStringInfo(sql, " FROM p%d AS p", stage - 1);
+		for (int group = start; group < stop; group += GQL_FIXED_JOIN_GROUP_SIZE)
+		{
+			int			group_end = Min(stop, group + GQL_FIXED_JOIN_GROUP_SIZE);
+
+			if (grouped)
+			{
+				appendStringInfoString(sql, group == first_binding ?
+									   " FROM LATERAL (SELECT " : " CROSS JOIN LATERAL (SELECT ");
+				emit_fixed_batch_row(sql, bindings, types, group, group_end, NULL, false);
+			}
+			for (int b = group; b < group_end; b++)
+			{
+				const GqlBinding *binding = &bindings[b];
+				int			slot = b - first_binding;
+				int			inherited = join_inherited ? binding->ambient_index - 1 : -1;
+				bool		fence;
+				const char *sep = " WHERE ";
+				ListCell   *cell;
+
+				if (capture != NULL && inherited < origin)
+					inherited = -1;
+				fence = joins[slot] != NIL || labels[slot] != NIL || directed[slot] ||
+					inherited >= 0 || guard != NULL;
+
+				appendStringInfoString(sql, b == (grouped ? group : first_binding) ? " FROM " : " CROSS JOIN ");
+				if (fence)
+					appendStringInfo(sql, "LATERAL (SELECT g%d.* FROM ", b);
+				emit_fixed_binding_source(sql, binding, b, binding->oriented_pattern != 0, nodes, edges);
+				if (!fence)
+					continue;
+				if (guard != NULL)
+				{
+					appendStringInfo(sql, "%s%s", sep, guard);
+					sep = " AND ";
+				}
+				if (directed[slot])
+				{
+					appendStringInfo(sql, "%sg%d.directed", sep, b);
+					sep = " AND ";
+				}
+				if (inherited >= 0)
+				{
+					appendStringInfoString(sql, sep);
+					sep = " AND ";
+					if (same_graph(binding->graph, bindings[inherited].graph))
+					{
+						GqlPackedProgramSource source = {.scope = scope, .bindings = bindings,
+							.row = inherited < origin ? NULL : prefix,
+							.first = origin, .end = first_binding};
+
+						appendStringInfo(sql, "g%d.id OPERATOR(gql.=) ", b);
+						emit_packed_program_column(sql, &source, inherited, GQL_FIXED_ID, "id");
+					}
+					else
+						appendStringInfoString(sql, "false");
+				}
+				foreach(cell, joins[slot])
+				{
+					const GqlFixedEquality *eq = lfirst(cell);
+
+					appendStringInfoString(sql, sep);
+					sep = " AND ";
+					emit_packed_edge_key(sql, bindings, eq->field, eq->binding, origin, start, group);
+					appendStringInfoString(sql, " OPERATOR(gql.=) ");
+					emit_packed_edge_key(sql, bindings, eq->prior_field, eq->prior, origin, start, group);
+				}
+				foreach(cell, labels[slot])
+				{
+					const GqlLabelFilter *filter = lfirst(cell);
+					char		column[32];
+
+					snprintf(column, sizeof(column), "g%d.%s", b, binding->node ? "labels" : "label");
+					appendStringInfoString(sql, sep);
+					sep = " AND ";
+					if (!emit_exists_label_filter(sql, plan, filter, column, binding->node))
+						emit_label_filter(sql, filter, column, bind_label_filter(plan, filter, binding->node),
+										  binding->node, !binding->node && plan->index_edge_labels);
+				}
+				appendStringInfo(sql, " OFFSET 0) AS g%d", b);
+			}
+			if (grouped)
+				appendStringInfo(sql, " OFFSET 0) AS s%d", group);
+		}
+		appendStringInfoChar(sql, ')');
+		stage++;
+	}
+	for (int b = 0; b < width; b++)
+	{
+		list_free(joins[b]);
+		list_free(labels[b]);
+	}
+	hash_destroy(seen);
+	pfree(directed);
+	pfree(labels);
+	pfree(joins);
+	return stage - 1;
+}
+
+static bool
+emit_packed_fixed_sources(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+						  const GqlBindings *scope, int nbindings, const char *graph, Oid graphid,
+						  const GqlFixedCapture *capture)
+{
+	const GqlBinding *bindings = scope->entities;
+	const char *types[GQL_PACKED_LANES] = {0};
+	const char *nodes = quote_qualified_identifier(graph, "nodes");
+	const char *edges = quote_qualified_identifier(graph, "edges");
+	StringInfoData from;
+	StringInfoData filters;
+	int			origin = query->patterns[0].nodes[0].binding;
+	GqlPackedProgramSource packed = {.scope = scope, .bindings = bindings,
+		.row = "packed", .first = origin, .end = nbindings};
+	bool		keyed;
+	int			last;
+
+	Assert(origin < nbindings && query->nmatch_clauses == 0);
+	fixed_batch_types(bindings, origin, nbindings, types);
+	initStringInfo(&from);
+	initStringInfo(&filters);
+	emit_fixed_filters(&filters, query, plan, graphid, false, -1, -1, -1, &packed);
+	appendStringInfoString(&from, " FROM (WITH ");
+	keyed = capture != NULL &&
+		emit_fixed_path_product(&from, query, plan, scope, origin, origin, nbindings - origin,
+								0, query->npatterns, types, NULL, true, capture);
+	if (keyed)
+		last = 0;
+	else
+		last = emit_fixed_batches(&from, query, plan, scope, origin, origin, nbindings,
+								  0, query->npatterns, nodes, edges, types, NULL, false, NULL, NULL);
+	appendStringInfo(&from, " SELECT * FROM p%d) AS packed", last);
+	emit_packed_aliases(&from, bindings, origin, nbindings, "packed", sql->data, filters.data);
+	appendStringInfoString(sql, from.data);
+	appendStringInfoString(sql, filters.data);
+	pfree(from.data);
+	pfree(filters.data);
+	return keyed;
+}
+
+static void
+emit_fixed_match(StringInfo sql, GqlQuery *query, const GqlBindings *scope,
 				 int nbindings, GqlQueryPlan *plan, const char *graph, Oid graphid,
 				 int target, int only_pattern, bool recheck_witness, int skip_edge)
 {
-	const char *nodes = quote_qualified_identifier(graph, "nodes");
-	const char *edges = quote_qualified_identifier(graph, "edges");
-	unsigned int mask = only_pattern < 0 ? ~0U : 1U << only_pattern;
+	const GqlBinding *bindings = scope->entities;
+	const char *nodes;
+	const char *edges;
 	const GqlPattern *first = &query->patterns[0];
 	int			leaf_index = plan->counted_leaf - 1;
 	bool		leaf_left = leaf_index == 0;
@@ -8582,32 +26748,41 @@ emit_fixed_match(StringInfo sql, GqlQuery *query, const GqlBinding *bindings,
 	int			skip_node = leaf != NULL ? leaf->binding : -1;
 	bool		has_from = false;
 	bool		has_where = false;
+	bool		wide = target < 0 && skip_edge < 0 && only_pattern < 0 &&
+		leaf == NULL && has_wide_fixed_match(query, 0, query->npatterns);
+	GqlPackedProgramSource packed = {.scope = scope, .bindings = bindings,
+		.first = scope->first_local, .end = nbindings};
 
+	if (query->batched_fixed_match)
+	{
+		Assert(wide && !recheck_witness && query->nmatch_clauses == 0);
+		emit_packed_fixed_sources(sql, query, plan, scope, nbindings, graph, graphid, NULL);
+		return;
+	}
+	nodes = quote_qualified_identifier(graph, "nodes");
+	edges = quote_qualified_identifier(graph, "edges");
 	Assert(leaf == NULL || (skip_edge < 0 && target < 0 && only_pattern < 0 && !recheck_witness));
 	for (int i = 0; i < nbindings; i++)
 	{
 		const GqlBinding *binding = &bindings[i];
-		bool		oriented = (binding->oriented_patterns & mask) != 0;
+		bool		oriented = binding->oriented_pattern != 0 &&
+			(only_pattern < 0 || binding->oriented_pattern == only_pattern + 1);
 
-		if (!(binding->patterns & mask))
+		if (binding->patterns == NULL || (only_pattern >= 0 && !binding_in_pattern(binding, only_pattern)))
 			continue;
 		if (i == skip_edge || i == skip_node || i == target || (oriented && binding->orientation_of == target))
 			continue;
 		appendStringInfoString(sql, has_from ? ", " : " FROM ");
 		has_from = true;
 		if (leaf_edge != NULL && i == leaf_edge->binding)
-			emit_counted_leaf(sql, query, plan, graphid, leaf, leaf_edge, leaf_left, nodes, edges, false);
-		else if (oriented)
 		{
-			/* Keep indexable endpoint equalities and emit only one orientation for loops. */
-			appendStringInfo(sql,
-							 "(SELECT id, label, properties, source, target, source AS left_id, target AS right_id FROM %s"
-							 " UNION ALL SELECT id, label, properties, source, target, target, source FROM %s"
-							 " WHERE source OPERATOR(gql.<>) target)", edges, edges);
+			emit_counted_leaf(sql, query, plan, graphid, leaf, leaf_edge, leaf_left, nodes, edges, false);
+			appendStringInfo(sql, " AS g%d", i);
 		}
 		else
-			appendStringInfoString(sql, binding->node ? nodes : edges);
-		appendStringInfo(sql, " AS g%d", i);
+			emit_fixed_match_source(sql, query, binding, i, 0, 0, query->npatterns,
+									wide, oriented, nodes, edges,
+									query->npatterns > 1 ? plan->exists_scan_guard : NULL);
 	}
 	if (recheck_witness)
 	{
@@ -8620,28 +26795,18 @@ emit_fixed_match(StringInfo sql, GqlQuery *query, const GqlBinding *bindings,
 		appendStringInfoString(sql, " THEN (true");
 		has_where = true;
 	}
-	for (int i = 0; i < query->npatterns; i++)
+	if (plan->exists_scan_guard != NULL)
 	{
-		const GqlPattern *pattern = &query->patterns[i];
-
-		if (only_pattern >= 0 && i != only_pattern)
-			continue;
-		for (int j = 0; j < pattern->nedges; j++)
-		{
-			if (pattern->edges[j].binding == skip_edge)
-				continue;
-			appendStringInfoString(sql, has_where ? " AND " : " WHERE ");
-			if (leaf_edge == &pattern->edges[j])
-				appendStringInfo(sql, "g%d.%s OPERATOR(gql.=) g%d.id",
-								 leaf_edge->binding, edge_endpoint(leaf_edge->direction, !leaf_left),
-								 pattern->nodes[leaf_left ? j + 1 : j].binding);
-			else
-				emit_edge_connections(sql, pattern, j, target);
-			has_where = true;
-		}
+		Assert(!has_where);
+		appendStringInfo(sql, " WHERE %s", plan->exists_scan_guard);
+		has_where = true;
 	}
+	emit_fixed_connections(sql, query, Max(0, only_pattern),
+						   only_pattern < 0 ? query->npatterns : only_pattern + 1,
+						   target, skip_edge, leaf_edge, leaf_left, &has_where);
 	emit_fixed_filters(sql, query, plan, graphid, has_where, only_pattern,
-					   leaf_edge != NULL ? leaf_edge->binding : skip_edge, skip_node);
+					   leaf_edge != NULL ? leaf_edge->binding : skip_edge, skip_node,
+					   scope->packed_ambient ? &packed : NULL);
 	if (recheck_witness)
 	{
 		ListCell   *cell;
@@ -8653,6 +26818,3306 @@ emit_fixed_match(StringInfo sql, GqlQuery *query, const GqlBinding *bindings,
 		}
 		appendStringInfoString(sql, ") ELSE false END");
 	}
+}
+
+static int
+fixed_prefix_bindings(const GqlBindings *bindings, int pattern_end)
+{
+	int			count = bindings->first_local;
+
+	if (bindings->names != NULL)
+	{
+		int			end = bindings->count;
+
+		while (count < end)
+		{
+			int			mid = count + (end - count) / 2;
+
+			if (bindings->entities[mid].first_pattern < pattern_end)
+				count = mid + 1;
+			else
+				end = mid;
+		}
+		return count;
+	}
+	while (count < bindings->count && binding_in_pattern_range(&bindings->entities[count], 0, pattern_end))
+		count++;
+	return count;
+}
+
+static void
+fixed_working_fields(const GqlBinding *binding, const char *fields[GQL_FIXED_FIELD_COUNT])
+{
+	fields[GQL_FIXED_ID] = "id";
+	fields[GQL_FIXED_LABEL] = binding->labels ? (binding->node ? "labels" : "label") : NULL;
+	fields[GQL_FIXED_PROPERTIES] = binding->properties ? "properties" : NULL;
+	fields[GQL_FIXED_INCARNATION] = binding->incarnation ? "_incarnation" : NULL;
+	fields[GQL_FIXED_SOURCE] = binding->node ? NULL : "source";
+	fields[GQL_FIXED_TARGET] = binding->node ? NULL : "target";
+	fields[GQL_FIXED_DIRECTED] = !binding->node && binding->graph != NULL &&
+		binding->graph->has_edge_direction ? "directed" : NULL;
+	fields[GQL_FIXED_LEFT] = binding->oriented_pattern != 0 ? "left_id" : NULL;
+	fields[GQL_FIXED_RIGHT] = binding->oriented_pattern != 0 ? "right_id" : NULL;
+}
+
+static void
+emit_fixed_working_fields(StringInfo sql, const GqlBinding *binding, int index,
+						  const char *row, bool unpack)
+{
+	const char *fields[GQL_FIXED_FIELD_COUNT];
+
+	fixed_working_fields(binding, fields);
+	for (int i = 0; i < lengthof(fields); i++)
+	{
+		const char *field = fields[i];
+
+		if (field == NULL)
+			continue;
+		if (unpack)
+			appendStringInfo(sql, "%s%s.g%d_%s AS %s", i == 0 ? "" : ", ", row, index, field, field);
+		else if (row != NULL)
+			appendStringInfo(sql, "%s%s.g%d_%s", i == 0 ? "" : ", ", row, index, field);
+		else
+			appendStringInfo(sql, "%sg%d.%s AS g%d_%s", i == 0 ? "" : ", ", index, field, index, field);
+	}
+}
+
+static void
+emit_fixed_binding_aliases(StringInfo sql, const GqlBindings *bindings,
+						   int first, int end, const char *row, bool join_scope)
+{
+	bool		fence = end - first > GQL_FIXED_SQL_WIDTH_THRESHOLD &&
+		has_wide_fixed_match(bindings->query, 0, bindings->query->npatterns);
+	const char *join = fence && !join_scope ? ", " : " CROSS JOIN ";
+
+	/* Keep wide working rows from expanding into one join search. */
+	Assert(!bindings->query->batched_fixed_match);
+	for (int b = first; b < end; b++)
+	{
+		appendStringInfo(sql, "%sLATERAL (SELECT ", join);
+		emit_fixed_working_fields(sql, &bindings->entities[b], b, row, true);
+		appendStringInfo(sql, fence ? " OFFSET 0) AS g%d" : ") AS g%d", b);
+	}
+}
+
+static void
+emit_fixed_page_aliases(StringInfo sql, const GqlQuery *query, const GqlBindings *bindings,
+						int nclauses, int nbindings, const char *row, bool join_scope)
+{
+	emit_fixed_binding_aliases(sql, bindings, bindings->first_local, nbindings, row, join_scope);
+	for (int c = 0; c < nclauses; c++)
+		if (query->match_clauses[c].optional)
+		{
+			int			end = match_clause_alias(query, query->match_clauses[c].end);
+
+			appendStringInfo(sql, " CROSS JOIN LATERAL (SELECT %s.m%d_matched AS matched) AS m%d", row, end, end);
+		}
+}
+
+static void
+emit_fixed_fields(StringInfo sql, const GqlQuery *query, const GqlBindings *bindings,
+				  int nclauses, int nbindings, const char *row, bool leading_comma)
+{
+	if (query->batched_fixed_match)
+	{
+		const char *types[GQL_PACKED_LANES] = {0};
+		const char *separator = leading_comma ? ", " : "";
+
+		Assert(row != NULL);
+		if (nclauses == 0)
+			fixed_batch_types(bindings->entities, bindings->first_local, nbindings, types);
+		for (int lane = 0; lane < GQL_PACKED_LANES; lane++)
+			if (nclauses != 0 || types[lane] != NULL)
+			{
+				appendStringInfo(sql, "%s%s.%s", separator, row, packed_lanes[lane]);
+				separator = ", ";
+			}
+		if (nclauses != 0 && query->optional_chain)
+			appendStringInfo(sql, ", %s.matches", row);
+		return;
+	}
+	for (int b = bindings->first_local; b < nbindings; b++)
+	{
+		if (leading_comma || b != bindings->first_local)
+			appendStringInfoString(sql, ", ");
+		emit_fixed_working_fields(sql, &bindings->entities[b], b, row, false);
+	}
+	for (int c = 0; c < nclauses; c++)
+		if (query->match_clauses[c].optional)
+		{
+			int			end = match_clause_alias(query, query->match_clauses[c].end);
+
+			if (row == NULL)
+				appendStringInfo(sql, ", m%d.matched AS m%d_matched", end, end);
+			else
+				appendStringInfo(sql, ", %s.m%d_matched", row, end);
+		}
+}
+
+static const char *
+packed_fixed_result_row(const GqlQuery *query)
+{
+	return (query->nmatch_clauses == 0 && query->has_scalar_where) ||
+		query->select_where != NULL ? "w" : "packed";
+}
+
+static void
+emit_fixed_result_inputs(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+						 const GqlBindings *bindings, const char *row)
+{
+	GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+		.row = !query->batched_fixed_match ? NULL : row != NULL ? row : packed_fixed_result_row(query),
+		.first = bindings->first_local, .end = bindings->count};
+
+	emit_result_inputs_from(sql, query, plan, NULL, -1,
+							packed.row != NULL || bindings->packed_ambient ? &packed : NULL);
+}
+
+static void
+emit_fixed_result_fields(StringInfo sql, const GqlQuery *query, const GqlBindings *bindings,
+						 const char *row)
+{
+	if (row == NULL && query->batched_fixed_match)
+		row = packed_fixed_result_row(query);
+	emit_fixed_fields(sql, query, bindings, query->nmatch_clauses, bindings->count, row, true);
+}
+
+static void
+emit_fixed_scalar_candidates(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+							 GqlQueryPlan *plan, const char *graph, Oid graphid)
+{
+	/* Keep strict predicates above the structural, RLS-visible pattern match. */
+	appendStringInfoString(sql, "WITH fixed_candidates AS MATERIALIZED (SELECT ");
+	emit_fixed_fields(sql, query, bindings, 0, bindings->count, query->batched_fixed_match ? "packed" : NULL, false);
+	emit_fixed_match(sql, query, bindings, bindings->count, plan, graph, graphid,
+					 -1, -1, false, -1);
+	appendStringInfoString(sql, ") ");
+}
+
+static void
+emit_fixed_candidate_gate(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+						  GqlQueryPlan *plan, Oid graphid, int select_start)
+{
+	int			first = bindings->first_local;
+	GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+		.row = query->batched_fixed_match ? "w" : NULL,
+		.first = first, .end = bindings->count};
+	char		present[40];
+
+	snprintf(present, sizeof(present), "g%d.id IS NOT NULL", first);
+	appendStringInfoString(sql, " FROM fixed_candidates AS w");
+	if (query->batched_fixed_match)
+	{
+		StringInfoData gate;
+
+		initStringInfo(&gate);
+		emit_fixed_scalar_gate(&gate, query, plan, -1, graphid, "w.nodes IS NOT NULL", &packed);
+		emit_packed_aliases(sql, bindings->entities, first, bindings->count, "w",
+							sql->data + select_start, gate.data);
+		appendStringInfoString(sql, gate.data);
+		pfree(gate.data);
+	}
+	else
+	{
+		emit_fixed_binding_aliases(sql, bindings, first, bindings->count, "w", false);
+		emit_fixed_scalar_gate(sql, query, plan, -1, graphid, present,
+							   bindings->packed_ambient ? &packed : NULL);
+	}
+}
+
+static const char *
+plan_nested_initial_limit(const GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan, Oid graphid)
+{
+	GqlQuery   *scope = palloc0(sizeof(GqlQuery));
+	const GqlPageClause *first = &query->initial_page;
+	StringInfoData sql;
+	int			last;
+
+	scope->source = query->source;
+	scope->ambient_query = query->ambient_query;
+	scope->ambient_pattern_end = query->ambient_pattern_end;
+	scope->active_pattern = -1;
+	scope->exists_depth = query->exists_depth;
+	scope->working_graph = query->working_graph;
+	if (wide_page_sequence(first))
+	{
+		if (!plan->runtime_page_errors || !can_outline_exists(scope, plan))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("too many GQL input paging stages"),
+					 internalerrquery(query->source)));
+		return plan_nested_initial_batches(query, scope, bindings, plan, graphid);
+	}
+	initStringInfo(&sql);
+	last = emit_initial_page_sequence(&sql, query, scope, bindings, plan, graphid,
+									  first, NULL, false, true, NULL);
+	appendStringInfo(&sql, " SELECT CASE WHEN pg_catalog.count(*) OPERATOR(pg_catalog.=) 0"
+					 " THEN 0 END FROM initial_seed%d", last);
+	return sql.data;
+}
+
+static const char *
+finish_nested_fixed_result(GqlQuery *query, GqlQueryPlan *plan, const GqlBindings *bindings,
+						   StringInfo sql, const char *initial_limit, bool exists, bool each_probe)
+{
+	GqlPageClause terminal = query->result_page;
+	StringInfoData input;
+	const char *row_guard = each_probe ? plan->exists_row_guard : exists_row_guard(plan);
+	int			threshold = 0;
+
+	if (initial_limit != NULL || row_guard != NULL)
+	{
+		initStringInfo(&input);
+		appendStringInfo(&input, "SELECT * FROM (SELECT * FROM (%s) AS candidates", sql->data);
+		/* Do not share warning-producing sort and RETURN stages across invocations. */
+		if (row_guard != NULL)
+			appendStringInfo(&input, " WHERE %s", row_guard);
+		/* LIMIT 0 skips the candidate scan; LIMIT NULL leaves all candidates. */
+		if (initial_limit != NULL)
+			appendStringInfo(&input, " LIMIT (%s)", initial_limit);
+		else
+			appendStringInfoString(&input, " OFFSET 0");
+		appendStringInfoString(&input, ") AS initial_input");
+		sql = &input;
+	}
+	if (!exists)
+		return finish_fixed_read_plan(query, plan, bindings, sql)->sql;
+	/* Evaluate the whole RETURN table before applying the terminal page to its cardinality. */
+	if (!window_has_page_error(&plan->window))
+		threshold = bind_value(plan, INT8OID,
+							   Int64GetDatum(plan->window.limit == 0 ? PG_INT64_MAX : plan->window.offset), false);
+	query->result_page.offset = query->result_page.limit = NULL;
+	finish_fixed_read_plan(query, plan, bindings, sql);
+	query->result_page = terminal;
+	if (window_has_page_error(&plan->window))
+	{
+		StringInfoData failed_page;
+
+		initStringInfo(&failed_page);
+		appendStringInfo(&failed_page, "(WITH nested_result AS MATERIALIZED (%s) SELECT ", plan->sql);
+		emit_page_error_after(&failed_page, &plan->window, "nested_result");
+		appendStringInfoString(&failed_page, " OPERATOR(pg_catalog.>) 0)");
+		return failed_page.data;
+	}
+	return psprintf("((WITH nested_result AS MATERIALIZED (%s)"
+					" SELECT pg_catalog.count(*) FROM nested_result) OPERATOR(pg_catalog.>) $%d)",
+					plan->sql, threshold);
+}
+
+static void
+emit_select_rows(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+				 GqlBindings *bindings, Oid graphid)
+{
+	int			first = 0;
+	int			select_start;
+
+	mark_fixed_stage_labels(query, bindings);
+	if (query->batched_fixed_match || query->has_match_pages || query->has_scalar_where)
+		first = emit_fixed_match_stages(sql, query, bindings, plan, graphid);
+	appendStringInfo(sql, "%s select_rows AS MATERIALIZED (", first == 0 ? "WITH" : ",");
+	select_start = sql->len;
+	appendStringInfoString(sql, "SELECT true AS present");
+	emit_fixed_result_fields(sql, query, bindings, query->batched_fixed_match ? "packed" : NULL);
+	emit_fixed_match_chain(sql, query, bindings, plan, graphid, first, query->nmatch_clauses, select_start);
+	appendStringInfoString(sql, ") ");
+}
+
+static void
+emit_select_where(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+				  const GqlBindings *bindings, Oid graphid, int select_start)
+{
+	const GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+		.row = query->batched_fixed_match ? "w" : NULL,
+		.first = bindings->first_local, .end = bindings->count};
+
+	appendStringInfoString(sql, " FROM select_rows AS w");
+	if (query->batched_fixed_match)
+	{
+		StringInfoData gate;
+
+		initStringInfo(&gate);
+		appendStringInfoString(&gate, " WHERE CASE WHEN w.present THEN (");
+		emit_predicate_rows(&gate, query, plan, query->select_where, graphid, false, -1, false, -1,
+							NULL, &packed);
+		appendStringInfoString(&gate, ") END");
+		emit_packed_page_aliases(sql, bindings, query->nmatch_clauses, bindings->count, "w",
+								 sql->data + select_start, gate.data);
+		appendStringInfoString(sql, gate.data);
+		pfree(gate.data);
+	}
+	else
+	{
+		emit_fixed_page_aliases(sql, query, bindings, query->nmatch_clauses, bindings->count, "w", false);
+		appendStringInfoString(sql, " WHERE CASE WHEN w.present THEN (");
+		emit_predicate_rows(sql, query, plan, query->select_where, graphid, false, -1, false, -1,
+							NULL, bindings->packed_ambient ? &packed : NULL);
+		appendStringInfoString(sql, ") END");
+	}
+}
+
+static void
+emit_nested_witness_id(StringInfo sql, const GqlBinding *binding, int index, int packed_origin)
+{
+	if (packed_origin < 0)
+		appendStringInfo(sql, "witnesses.g%d_id", index);
+	else
+		emit_packed_identity(sql, binding->node, index, packed_origin, "witnesses");
+}
+
+static void
+emit_source_element_match(StringInfo sql, const GqlBinding *binding, const GqlExpr *source,
+						  int index, bool witnesses, int packed_origin,
+						  const GqlPackedProgramSource *packed)
+{
+	char		column[32];
+
+	format_select_input_column(column, sizeof(column), source);
+	appendStringInfo(sql, "(%s).graph OPERATOR(pg_catalog.=) %s AND ",
+					 column, quote_literal_cstr(binding->graph->name));
+	if (witnesses)
+		emit_nested_witness_id(sql, binding, index, packed_origin);
+	else if (packed_program_binding(packed, index))
+		emit_packed_program_column(sql, packed, index, GQL_FIXED_ID, "id");
+	else
+		appendStringInfo(sql, "g%d.id", index);
+	appendStringInfo(sql, " OPERATOR(gql.=) (%s).id", column);
+}
+
+static void
+emit_source_path_match(StringInfo sql, GqlQueryPlan *plan, const GqlPattern *pattern,
+					   int index, bool witnesses, const GqlPackedProgramSource *packed)
+{
+	char		column[32];
+	GqlExpr		path = {.path = pattern};
+
+	format_select_input_column(column, sizeof(column), pattern->ambient_column);
+	appendStringInfo(sql, "(((%s).nodes)[1]).graph OPERATOR(pg_catalog.=) %s AND ",
+					 column, quote_literal_cstr(pattern->graph->name));
+	if (witnesses)
+		appendStringInfo(sql, "witnesses.p%d", index);
+	else if (packed != NULL && packed_program_binding(packed, pattern->nodes[0].binding))
+		emit_packed_path_identity(sql, plan, &path, packed);
+	else
+		emit_path_identity(sql, &path, NULL, false, -1);
+	appendStringInfoString(sql, " OPERATOR(pg_catalog.=) (");
+	emit_select_input_path_ids(sql, column, true);
+	appendStringInfoString(sql, " OPERATOR(pg_catalog.||) ");
+	emit_select_input_path_ids(sql, column, false);
+	appendStringInfoChar(sql, ')');
+}
+
+static bool
+nested_name_is_inherited(const GqlQuery *query, const GqlBindings *ambient, int visible_end,
+						 const char *name)
+{
+	return find_visible_entity(ambient, name, visible_end) >= 0 ||
+		find_ambient_path(query, name, NULL, NULL) != NULL ||
+		find_ambient_select_input(query, name) != NULL;
+}
+
+static List *
+resolve_nested_node_joins(const GqlQuery *query, GqlBindings *inner,
+						  const GqlBindings *ambient, int visible_end, int position)
+{
+	List	   *joins = NIL;
+	ListCell   *cell;
+
+	foreach(cell, inner->node_aliases)
+	{
+		GqlNodeAlias *alias = lfirst(cell);
+		int			outer = find_visible_entity(ambient, alias->name, visible_end);
+		const GqlExpr *column = NULL;
+		GqlNestedNodeJoin *join;
+
+		if ((outer >= 0 && !ambient->entities[outer].node) ||
+			(outer < 0 && find_ambient_path(query, alias->name, NULL, NULL) != NULL))
+			ereport(ERROR,
+					(annotation_errcode(query, match_overlap_sqlstate(query, ERRCODE_DATATYPE_MISMATCH)),
+					 errmsg("GQL nested node alias \"%s\" conflicts with an outer edge or path", alias->name),
+					 internalerrquery(query->source),
+					 internalerrposition(position)));
+		if (outer < 0)
+			column = resolve_ambient_pattern_column(query, alias->name, "node_value");
+		if (outer < 0 && column == NULL)
+			continue;
+		alias->inherited = true;
+		join = palloc(sizeof(GqlNestedNodeJoin));
+		join->local = find_local_entity(inner, alias->name);
+		Assert(join->local >= inner->first_local);
+		join->outer = outer;
+		join->column = column;
+		joins = lappend(joins, join);
+	}
+	return joins;
+}
+
+static void
+emit_nested_element_join(StringInfo sql, const GqlBindings *inner, const GqlBindings *ambient,
+						 int local, int outer, const GqlExpr *column, bool *has_condition)
+{
+	const GqlBinding *binding = &inner->entities[local];
+	int			origin = inner->query->batched_fixed_match ? inner->first_local : -1;
+
+	appendStringInfoString(sql, *has_condition ? " AND " : " WHERE ");
+	if (column != NULL)
+		emit_source_element_match(sql, binding, column, local, true, origin, NULL);
+	else if (same_graph(binding->graph, ambient->entities[outer].graph))
+	{
+		GqlPackedProgramSource packed = {.scope = inner, .bindings = inner->entities};
+
+		emit_nested_witness_id(sql, binding, local, origin);
+		appendStringInfoString(sql, " OPERATOR(gql.=) ");
+		if (packed_ambient_origin(inner, outer) >= 0)
+			emit_packed_program_column(sql, &packed, outer, GQL_FIXED_ID, "id");
+		else
+			appendStringInfo(sql, "g%d.id", outer);
+	}
+	else
+		appendStringInfoString(sql, "false");
+	*has_condition = true;
+}
+
+static void
+expose_optional_local_aliases(GqlBindings *bindings, GqlBinding *binding)
+{
+	const char *shared = binding->name;
+	ListCell   *cell;
+
+	/* Only the inherited name falls back to the outer slot after an optional miss. */
+	binding->name = NULL;
+	foreach(cell, bindings->node_aliases)
+	{
+		GqlNodeAlias *alias = lfirst(cell);
+
+		if (!same_name(alias->canonical, shared))
+			continue;
+		if (binding->name == NULL)
+			binding->name = alias->name;
+		alias->canonical = binding->name;
+	}
+}
+
+static void
+check_select_graph_scope(const GqlQuery *query, const GqlBindings *ambient,
+						 const GqlGraphRef *ref, int first)
+{
+	const GqlSubpath *subpath;
+	bool		bound;
+
+	if (ref->bare_position == 0)
+		return;
+	bound = find_visible_entity(ambient, ref->name, query->ambient_pattern_end) >= 0 ||
+		(find_ambient_path(query, ref->name, &subpath, NULL) != NULL && subpath == NULL) ||
+		find_ambient_select_input(query, ref->name) != NULL;
+	/* Only previous sources have yielded bindings when this graph expression runs. */
+	for (int i = 0; i < first && !bound; i++)
+	{
+		const GqlPattern *pattern = &query->patterns[i];
+
+		bound = same_name(pattern->name, ref->name);
+		for (int j = 0; j <= pattern->nedges && !bound; j++)
+			bound = same_name(pattern->nodes[j].name, ref->name) ||
+				(j < pattern->nedges && same_name(pattern->edges[j].name, ref->name));
+	}
+	if (bound)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GQL SELECT graph variable \"%s\" is not supported", ref->name),
+				 errhint("Use a catalog-qualified or delimited name to reference the graph."),
+				 internalerrquery(query->source),
+				 internalerrposition(ref->bare_position)));
+}
+
+static char *
+exists_input_span(const GqlExistsSpanArgs *args, const char *index)
+{
+	return psprintf("pg_catalog.substr($%d, ($%d)[%s], ($%d)[%s + 1] - ($%d)[%s])",
+					args->bytes, args->offsets, index, args->offsets, index, args->offsets, index);
+}
+
+static void
+plan_exists_label_input(GqlQueryPlan *plan, const GqlLabelFilter *filter,
+						const GqlExistsSpanArgs *args, const char *occurrence,
+						int *offset, bool node, bool source_slot)
+{
+	bool		program = source_slot || filter->expr != NULL;
+	int			count = program ? 1 : exists_label_value_count(filter);
+	GqlExistsLabelInput *input;
+	char	   *index;
+	char	   *value;
+
+	if (count == 0)
+		return;
+	Assert(args->bytes > 0 && (node || count == 1));
+	input = palloc_object(GqlExistsLabelInput);
+	input->filter = filter;
+	input->program = program;
+	index = count == 1 ? psprintf("($%d)[%s + 1] + %d", args->first, occurrence, *offset) :
+		psprintf("($%d)[%s + 1] + probe_label.i", args->first, occurrence);
+	value = exists_input_span(args, index);
+	pfree(index);
+	if (program)
+		input->sql = value;
+	else
+	{
+		char	   *name = psprintf("pg_catalog.convert_from(%s, '%s')", value, GetDatabaseEncodingName());
+
+		pfree(value);
+		if (!node)
+			input->sql = name;
+		else
+		{
+			input->sql = count == 1 ? psprintf("ARRAY[%s]", name) :
+				psprintf("ARRAY(SELECT %s FROM pg_catalog.generate_series(%d, %d) AS probe_label(i))",
+						 name, *offset, *offset + count - 1);
+			pfree(name);
+		}
+	}
+	*offset += count;
+	plan->exists_label_inputs = lappend(plan->exists_label_inputs, input);
+}
+
+static const char *
+combine_exists_guards(const char *left, const char *right)
+{
+	if (left == NULL)
+		return right;
+	if (right == NULL || left == right)
+		return left;
+	return psprintf("(%s AND %s)", left, right);
+}
+
+static bool fixed_ambient_capture(const GqlBindings *bindings, const int *outer_slots,
+								  int first_binding, int end_binding, GqlFixedCapture *capture);
+static bool emit_packed_ambient_identities(StringInfo sql, const GqlBindings *bindings, GqlQueryPlan *plan,
+										   int first_pattern, int end_pattern,
+										   int first_binding, int end_binding, const char *row,
+										   const GqlFixedCapture *capture);
+
+static bool
+can_seek_nested_fixed(const GqlQuery *query)
+{
+	/* Inherited identities must not suppress a reached qualification. */
+	if (query->where != NULL || query->select_where != NULL ||
+		query->deferred_pattern_filters != NIL || query->match_mode != GQL_MATCH_UNSPECIFIED)
+		return false;
+	for (int i = 0; i < query->npatterns; i++)
+	{
+		const GqlPattern *pattern = &query->patterns[i];
+
+		if (pattern->ambient_path_query != NULL || pattern->scalar_filters != NIL)
+			return false;
+		for (int j = 0; j <= pattern->nedges; j++)
+			if (pattern->nodes[j].predicate != NULL ||
+				(j < pattern->nedges && pattern->edges[j].predicate != NULL))
+				return false;
+	}
+	return true;
+}
+
+static const char *
+plan_nested_fixed(GqlQuery *match, GqlBindings *bindings, GqlQueryPlan *parent,
+				  const GqlGraphRef *working, Oid graphid, int position, bool exists,
+				  const char *row_guard, bool *has_nullable_set_function,
+				  const GqlExistsProbe *probe, const GqlExistsSpanArgs *label_args,
+				  const char *occurrence, bool packed_ambient)
+{
+	GqlQueryPlan *plan = palloc0(sizeof(GqlQueryPlan));
+	bool		explicit_result = match->projections != NIL || match->return_star_position != 0;
+	bool		chained = match->nmatch_clauses != 0;
+	int			first_local = bindings == NULL ? 0 : bindings->count;
+	GqlBindings *inner = palloc0(sizeof(GqlBindings));
+	int		   *outer;
+	const GqlPattern **outer_paths = palloc0_array(const GqlPattern *, match->npatterns);
+	int			visible_end = match->ambient_pattern_end;
+	List	   *node_joins;
+	ListCell   *join_cell;
+	StringInfoData sql;
+	bool		correlated = false;
+	bool		witnesses;
+	bool		identities_checked = false;
+	GqlFixedCapture range = {0};
+	const GqlFixedCapture *capture = NULL;
+	const char *fixed_graph;
+	const char *select_input = NULL;
+	const char *result;
+	const char *packed_row = NULL;
+	int			select_start;
+
+	check_stack_depth();
+	Assert((bindings == NULL) == (match->ambient_query == NULL));
+	plan->parameters = parent->parameters;
+	plan->argument_plan = parent->argument_plan != NULL ? parent->argument_plan : parent;
+	plan->request_semantics = parent->request_semantics;
+	plan->runtime_page_errors = exists && plan->request_semantics &&
+		plan->argument_plan->defer_page_errors && !match->is_select && !match->ambient_query->is_select;
+	plan->nullable_match = match->optional_match || match->optional_chain;
+	plan->nested_fixed = true;
+	plan->buffer_exists_pages = exists && parent->buffer_exists_pages &&
+		plan->runtime_page_errors && (wide_fixed_query_pages(match) || wide_fixed_chain(match));
+	if (exists && wide_fixed_query_pages(match) && !plan->buffer_exists_pages)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("too many GQL input paging stages"),
+				 internalerrquery(match->source),
+				 internalerrposition(position)));
+	/* Inlined bodies reserve their whole subtree; a small fragment has its own budget. */
+	plan->exists_subtree_reserved = parent->exists_subtree_reserved ||
+		(exists && match->exists_bodies <= GQL_QUERY_MAX_INLINE_EXISTS);
+	plan->exists_label_parent = parent->exists_label_inputs != NIL ? parent : parent->exists_label_parent;
+	/* A nested invocation needs its ancestors' occurrence keys even if it is uncorrelated in GQL. */
+	plan->exists_occurrence_guard = combine_exists_guards(parent->exists_occurrence_guard,
+														 occurrence != NULL ? psprintf("%s >= 0", occurrence) : NULL);
+	plan->exists_row_guard = combine_exists_guards(plan->exists_occurrence_guard,
+												 probe == NULL ? row_guard : NULL);
+	if (match->npatterns != 0 && plan->exists_occurrence_guard != NULL)
+		plan->exists_scan_guard = plan->exists_row_guard;
+	if (probe != NULL && probe->pattern != NULL)
+	{
+		const GqlPattern *pattern = probe->pattern;
+		int			offset = 0;
+
+		for (int i = 0; i <= pattern->nedges; i++)
+			plan_exists_label_input(plan, &pattern->nodes[i].labels, label_args, occurrence, &offset, true, false);
+		for (int i = 0; i < pattern->nedges; i++)
+			plan_exists_label_input(plan, &pattern->edges[i].labels, label_args, occurrence, &offset, false, false);
+		if (offset != 0 && probe->nliterals == 0 && parent->exists_occurrence_guard == NULL)
+			plan->exists_scan_guard = NULL;
+	}
+	else if (probe != NULL && probe->uses_label_slots)
+	{
+		int			offset = 0;
+		ListCell   *cell;
+
+		foreach(cell, probe->source_slots)
+		{
+			const GqlExistsSourceSlot *slot = lfirst(cell);
+
+			if (!exists_source_label_slot(slot->kind))
+				continue;
+			if (slot->varying)
+				plan_exists_label_input(plan, slot->input.labels, label_args, occurrence, &offset,
+										slot->kind == GQL_EXISTS_SOURCE_NODE_LABEL, true);
+			else
+				offset++;
+		}
+	}
+	if (!explicit_result)
+		plan->exists_row_guard = NULL;
+	plan->graphid_array = get_array_type(graphid);
+	plan->index_edge_labels = resolve_match_graphs(match, bindings, working);
+	if (probe == NULL)
+		compact_redundant_node_matches(match);
+	plan->graph = match->working_graph.schema;
+	plan->graph_name = match->working_graph.name;
+	fixed_graph = match->npatterns != 0 ? match->patterns[0].graph->schema : plan->graph;
+	if (match->quantified || gql_has_path_selection(match))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GQL nested queries support only fixed, non-selective inner patterns"),
+				 internalerrquery(match->source),
+				 internalerrposition(position)));
+	plan->argument_plan->wide_fixed_match |= has_wide_fixed_match(match, 0, match->npatterns);
+	if (match->select_input != NULL)
+		select_input = plan_select_input(match, bindings, plan, graphid, packed_ambient);
+	inner->query = match;
+	/* Inherited SQL alias numbers don't consume the fixed request's local slots. */
+	inner->capacity = (request_reference_diagnostics(match) || packed_ambient) ?
+		first_local + GQL_MAX_BINDINGS : Max(first_local, GQL_MAX_BINDINGS);
+	if (match->batched_fixed_match)
+		inner->capacity = first_local + match->npatterns + 2 * match->written_edges;
+	inner->entities = palloc0_array(GqlBinding, inner->capacity);
+	inner->count = inner->first_local = first_local;
+	inner->ambient_pattern_end = visible_end;
+	inner->packed_ambient = packed_ambient;
+	for (int i = 0; i < first_local; i++)
+	{
+		inner->entities[i].node = bindings->entities[i].node;
+		inner->entities[i].graph = bindings->entities[i].graph;
+	}
+	if (gql_has_page(&match->initial_page))
+	{
+		inner->ambient = bindings;
+		plan->initial_match_limit = plan_nested_initial_limit(match, inner, plan, graphid);
+	}
+	/* Shared declarations in a chain get an independent candidate slot per clause. */
+	inner->ambient = chained ? bindings : NULL;
+	resolve_bindings(match, inner);
+	outer = palloc0_array(int, inner->count);
+	Assert(!chained || inner->node_aliases == NIL);
+	node_joins = resolve_nested_node_joins(match, inner, bindings, visible_end, position);
+	correlated = node_joins != NIL;
+	for (int i = 0; i < match->npatterns; i++)
+	{
+		GqlPattern *pattern = &match->patterns[i];
+		int			index = find_visible_entity(bindings, pattern->name, visible_end);
+		const GqlQuery *owner;
+		const GqlSubpath *subpath;
+		ListCell   *cell;
+
+		foreach(cell, pattern->subpaths)
+		{
+			const GqlSubpath *part = lfirst(cell);
+
+			if (nested_name_is_inherited(match, bindings, visible_end, part->name))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("GQL nested query cannot correlate subpath variable \"%s\"", part->name),
+						 internalerrquery(match->source),
+						 internalerrposition(position)));
+		}
+		if (index >= 0)
+			ereport(ERROR,
+					(annotation_errcode(match, match_overlap_sqlstate(match, ERRCODE_DATATYPE_MISMATCH)),
+					 errmsg("GQL nested path variable \"%s\" conflicts with an outer element", pattern->name),
+					 internalerrquery(match->source),
+					 internalerrposition(position)));
+		outer_paths[i] = find_ambient_path(match, pattern->name, &subpath, &owner);
+		if (subpath != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("GQL nested queries cannot correlate with outer subpath variable \"%s\"", pattern->name),
+					 internalerrquery(match->source),
+					 internalerrposition(position)));
+		if (outer_paths[i] != NULL)
+		{
+			pattern->ambient_path_query = owner;
+			if (chained)
+				pattern->ambient_path = outer_paths[i];
+		}
+		else
+			pattern->ambient_column = resolve_ambient_pattern_column(match, pattern->name, "path_value");
+		correlated |= outer_paths[i] != NULL || pattern->ambient_column != NULL;
+	}
+	for (int i = first_local; i < inner->count; i++)
+	{
+		const char *name = inner->entities[i].name;
+		int			index = find_visible_entity(bindings, name, visible_end);
+
+		if (index < 0 && find_ambient_path(match, name, NULL, NULL) != NULL)
+			ereport(ERROR,
+					(annotation_errcode(match, match_overlap_sqlstate(match, ERRCODE_DATATYPE_MISMATCH)),
+					 errmsg("GQL nested element variable \"%s\" conflicts with an outer path", name),
+					 internalerrquery(match->source),
+					 internalerrposition(position)));
+		outer[i] = -1;
+		if (index < 0)
+		{
+			GqlBinding *binding = &inner->entities[i];
+
+			if (!chained)
+				binding->ambient_column = resolve_ambient_pattern_column(match, name,
+																		binding->node ? "node_value" : "edge_value");
+			correlated |= binding->ambient_column != NULL;
+			continue;
+		}
+		if (bindings->entities[index].node != inner->entities[i].node)
+			ereport(ERROR,
+					(annotation_errcode(match, match_overlap_sqlstate(match, ERRCODE_DATATYPE_MISMATCH)),
+					 errmsg("GQL nested variable \"%s\" cannot match both a node and an edge", name),
+					 internalerrquery(match->source),
+					 internalerrposition(position)));
+		outer[i] = index;
+		correlated = true;
+	}
+	/* Inherited names not declared by the current clause remain in scope. */
+	inner->ambient = bindings;
+	witnesses = explicit_result && (correlated || match->optional_match);
+	if (explicit_result)
+	{
+		resolve_window(&match->input_page, &plan->input_window, plan);
+		resolve_window(&match->result_page, &plan->window, plan);
+	}
+	plan_clause_where(match, inner);
+	resolve_match_predicates(match, inner, plan, graphid, plan->parameters, false);
+	if (chained)
+	{
+		resolve_chained_match_where(match, inner, plan, graphid, plan->parameters);
+		resolve_chained_match_pages(match, inner, plan, graphid);
+	}
+	else if (match->where != NULL)
+		resolve_predicate(match, inner, plan, match->where, graphid, plan->parameters, -1, NULL);
+	if (match->select_where != NULL)
+		resolve_predicate(match, inner, plan, match->select_where, graphid, plan->parameters, -1, NULL);
+	if (explicit_result)
+	{
+		ListCell   *cell;
+
+		if (match->return_star_position != 0 && match->is_select)
+			expand_return_star(match, inner, NULL, NULL);
+		if (match->optional_match)
+		{
+			/* Shared declarations qualified the match; only new names are yielded. */
+			foreach(cell, inner->node_aliases)
+			{
+				const GqlNodeAlias *alias = lfirst(cell);
+
+				if (alias->inherited)
+					inner->node_aliases = foreach_delete_current(inner->node_aliases, cell);
+			}
+			for (int i = first_local; i < inner->count; i++)
+				if (outer[i] >= 0 || inner->entities[i].ambient_column != NULL)
+					expose_optional_local_aliases(inner, &inner->entities[i]);
+			for (int i = 0; i < match->npatterns; i++)
+				if (outer_paths[i] != NULL || match->patterns[i].ambient_column != NULL)
+					match->patterns[i].name = NULL;
+		}
+		if (match->return_star_position != 0 && !match->is_select)
+			expand_return_star(match, inner, outer, outer_paths);
+		resolve_result_layout(match, inner, plan, graphid, NULL);
+		foreach(cell, plan->result_inputs)
+		{
+			GqlExpr	   *expr = lfirst(cell);
+
+			if (!expr->staged_scalar_input && !expr->deferred_sort_key)
+				resolve_result_expr(match, inner, plan, expr, graphid,
+									foreach_current_index(cell) < list_length(match->projections) ?
+									GQL_USE_PROJECTION : GQL_USE_OPERAND);
+		}
+		resolve_read_input_order(match, inner, plan, graphid);
+	}
+	for (int i = 0; i < first_local; i++)
+	{
+		bindings->entities[i].properties |= inner->entities[i].properties;
+		bindings->entities[i].labels |= inner->entities[i].labels;
+		bindings->entities[i].endpoints |= inner->entities[i].endpoints;
+		bindings->entities[i].incarnation |= inner->entities[i].incarnation;
+	}
+
+	initStringInfo(&sql);
+	if (select_input != NULL)
+	{
+		emit_select_input(&sql, match, plan, inner, select_input, graphid);
+		appendStringInfoString(&sql, match->distinct && !read_has_result_stage(match, plan) ?
+							   "SELECT DISTINCT " : "SELECT ");
+		emit_fixed_result_inputs(&sql, match, plan, inner, NULL);
+		emit_select_input_from(&sql, match);
+		goto finish_result;
+	}
+	if (chained)
+	{
+		int			first = 0;
+
+		Assert(explicit_result);
+		if (match->select_where != NULL)
+			emit_select_rows(&sql, match, plan, inner, graphid);
+		else if (match->batched_fixed_match || match->has_match_pages || match->has_scalar_where)
+		{
+			mark_fixed_stage_labels(match, inner);
+			first = emit_fixed_match_stages(&sql, match, inner, plan, graphid);
+		}
+		select_start = sql.len;
+		appendStringInfoString(&sql, match->distinct && !read_has_result_stage(match, plan) ?
+							   "SELECT DISTINCT " : "SELECT ");
+		emit_fixed_result_inputs(&sql, match, plan, inner, NULL);
+		if (needs_fixed_result_fields(match, plan))
+			emit_fixed_result_fields(&sql, match, inner, NULL);
+		if (match->select_where != NULL)
+			emit_select_where(&sql, match, plan, inner, graphid, select_start);
+		else
+			emit_fixed_match_chain(&sql, match, inner, plan, graphid, first, match->nmatch_clauses, select_start);
+		goto finish_result;
+	}
+	if (!explicit_result)
+		appendStringInfoString(&sql, correlated ? "EXISTS (SELECT 1 FROM (" : "EXISTS (");
+	else if (witnesses)
+		appendStringInfoString(&sql, "WITH witnesses AS MATERIALIZED (");
+	if (match->has_scalar_where)
+		emit_fixed_scalar_candidates(&sql, match, inner, plan, fixed_graph, graphid);
+	if (match->batched_fixed_match)
+	{
+		packed_row = packed_fixed_result_row(match);
+		if (fixed_ambient_capture(inner, outer, first_local, inner->count, &range))
+			capture = &range;
+	}
+	select_start = sql.len;
+	appendStringInfoString(&sql, explicit_result && match->distinct && !witnesses &&
+						   !read_has_result_stage(match, plan) ? "SELECT DISTINCT " : "SELECT ");
+	if (!explicit_result)
+	{
+		appendStringInfoChar(&sql, '1');
+		if (correlated && match->batched_fixed_match)
+			emit_fixed_fields(&sql, match, inner, 0, inner->count, packed_row, true);
+		else if (correlated)
+			for (int i = first_local; i < inner->count; i++)
+				appendStringInfo(&sql, ", g%d.id AS g%d_id", i, i);
+	}
+	else if (witnesses)
+		emit_fixed_fields(&sql, match, inner, 0, inner->count, packed_row, false);
+	else
+	{
+		emit_fixed_result_inputs(&sql, match, plan, inner, packed_row);
+		if (needs_fixed_result_fields(match, plan))
+			emit_fixed_result_fields(&sql, match, inner, NULL);
+	}
+	for (int i = 0; i < match->npatterns; i++)
+		if (outer_paths[i] != NULL || match->patterns[i].ambient_column != NULL)
+		{
+			GqlExpr		path = {.path = &match->patterns[i]};
+			GqlPackedProgramSource packed = {.scope = inner, .bindings = inner->entities,
+				.row = packed_row, .first = first_local, .end = inner->count};
+
+			appendStringInfoString(&sql, ", ");
+			if (match->batched_fixed_match)
+				emit_packed_path_identity(&sql, plan, &path, &packed);
+			else
+				emit_path_identity(&sql, &path, NULL, false, -1);
+			appendStringInfo(&sql, " AS p%d", i);
+		}
+	if (match->has_scalar_where)
+			emit_fixed_candidate_gate(&sql, match, inner, plan, graphid, select_start);
+	else if (match->batched_fixed_match)
+		identities_checked = emit_packed_fixed_sources(&sql, match, plan, inner, inner->count,
+													  fixed_graph, graphid,
+													  capture != NULL && node_joins == NIL &&
+													  can_seek_nested_fixed(match) ? capture : NULL);
+	else if (match->npatterns != 0)
+		emit_fixed_match(&sql, match, inner, inner->count, plan, fixed_graph, graphid,
+						 -1, -1, false, -1);
+	if (correlated || witnesses)
+	{
+		bool		has_condition = match->optional_match;
+
+		if (!explicit_result)
+			appendStringInfoString(&sql, ") AS witnesses");
+		else
+		{
+			select_start = sql.len + 2;
+			appendStringInfoString(&sql, match->distinct && !read_has_result_stage(match, plan) ?
+								   ") SELECT DISTINCT " : ") SELECT ");
+			emit_fixed_result_inputs(&sql, match, plan, inner, "witnesses");
+			if (needs_fixed_result_fields(match, plan))
+				emit_fixed_result_fields(&sql, match, inner, packed_row != NULL ? "witnesses" : NULL);
+			if (match->optional_match)
+				appendStringInfoString(&sql, " FROM (VALUES (1)) AS seed(unit) LEFT JOIN witnesses ON true");
+			else
+			{
+				appendStringInfoString(&sql, " FROM witnesses");
+				if (match->batched_fixed_match)
+					emit_packed_aliases(&sql, inner->entities, first_local, inner->count, "witnesses",
+										sql.data + select_start, NULL);
+				else
+					emit_fixed_binding_aliases(&sql, inner, first_local, inner->count, "witnesses", false);
+			}
+		}
+		if (!identities_checked && capture != NULL)
+		{
+			if (!has_condition)
+				appendStringInfoString(&sql, " WHERE true");
+			has_condition = true;
+			identities_checked = emit_packed_ambient_identities(&sql, inner, plan, 0, match->npatterns,
+															   first_local, inner->count, "witnesses", capture);
+		}
+		if (!identities_checked)
+			for (int i = first_local; i < inner->count; i++)
+				if (outer[i] >= 0 || inner->entities[i].ambient_column != NULL)
+					emit_nested_element_join(&sql, inner, bindings, i, outer[i],
+											 inner->entities[i].ambient_column, &has_condition);
+		foreach(join_cell, node_joins)
+		{
+			const GqlNestedNodeJoin *join = lfirst(join_cell);
+
+			emit_nested_element_join(&sql, inner, bindings, join->local, join->outer,
+									 join->column, &has_condition);
+		}
+		for (int i = 0; i < match->npatterns; i++)
+			if (outer_paths[i] != NULL || match->patterns[i].ambient_column != NULL)
+			{
+				GqlExpr		path = {.kind = GQL_EXPR_PATH_IDENTITY, .path = outer_paths[i],
+					.ambient_path_query = match->patterns[i].ambient_path_query};
+				GqlPackedProgramSource packed = {.scope = inner, .bindings = inner->entities,
+					.first = first_local, .end = inner->count};
+
+				appendStringInfoString(&sql, has_condition ? " AND " : " WHERE ");
+				if (match->patterns[i].ambient_column != NULL)
+					emit_source_path_match(&sql, plan, &match->patterns[i], i, true, NULL);
+				else if (same_graph(match->patterns[i].graph, outer_paths[i]->graph))
+				{
+					appendStringInfo(&sql, "witnesses.p%d OPERATOR(pg_catalog.=) ", i);
+					if (!emit_packed_property(&sql, plan, &path,
+											  inner->packed_ambient ? &packed : NULL, false))
+						emit_expression(&sql, match, plan, &path, false, NULL, -1, false);
+				}
+				else
+					appendStringInfoString(&sql, "false");
+				has_condition = true;
+			}
+		if (match->optional_match)
+		{
+			if (match->batched_fixed_match)
+				emit_packed_aliases(&sql, inner->entities, first_local, inner->count, "witnesses",
+									sql.data + select_start, NULL);
+			else
+				emit_fixed_binding_aliases(&sql, inner, first_local, inner->count, "witnesses", false);
+		}
+	}
+finish_result:
+	if (explicit_result)
+		result = finish_nested_fixed_result(match, plan, inner, &sql, plan->initial_match_limit, exists,
+											plan->exists_occurrence_guard != NULL);
+	else
+	{
+		Assert(exists);
+		/* Do not hash the visible rows once for all probes (RLS may be volatile). */
+		if (plan->exists_occurrence_guard != NULL)
+			appendStringInfoString(&sql, " OFFSET 0");
+		appendStringInfoChar(&sql, ')');
+		result = sql.data;
+	}
+	parent->has_nullable_set_function |= plan->has_nullable_set_function;
+	if (plan->read_batches != NIL)
+	{
+		Assert(parent->buffer_exists_pages && parent->read_batches == NIL);
+		parent->read_batches = plan->read_batches;
+	}
+	if (has_nullable_set_function != NULL)
+		*has_nullable_set_function = plan->has_nullable_set_function;
+	foreach(join_cell, plan->exists_label_inputs)
+		pfree(((GqlExistsLabelInput *) lfirst(join_cell))->sql);
+	list_free_deep(plan->exists_label_inputs);
+	pfree(outer);
+	pfree(outer_paths);
+	pfree(plan);
+	pfree(inner->entities);
+	pfree(inner);
+	return result;
+}
+
+static GqlExistsSpanArgs
+bind_exists_spans(GqlQueryPlan *plan, const List *first, Datum *offsets, int count,
+				  StringInfo bytes)
+{
+	GqlExistsSpanArgs args;
+
+	args.bytes = bind_value(plan, BYTEAOID, PointerGetDatum(pq_endtypsend(bytes)), false);
+	args.offsets = bind_value(plan, INT4ARRAYOID,
+							 PointerGetDatum(construct_array_builtin(offsets, count + 1, INT4OID)), false);
+	pfree(offsets);
+	args.first = bind_exists_probe_indices(plan, first);
+	return args;
+}
+
+static GqlExistsSpanArgs
+bind_exists_label_run(GqlQueryPlan *plan, const GqlExistsRun *run)
+{
+	int			count = run->nlabel_values;
+	Datum	   *offsets;
+	StringInfoData bytes;
+	int			first_byte;
+	int			i = 0;
+	ListCell   *cell;
+	bool		active = false;
+
+	if (count == 0)
+		return (GqlExistsSpanArgs) {0};
+	foreach(cell, run->probes)
+	{
+		const GqlExistsProbe *probe = lfirst(cell);
+
+		if (probe->uses_label_slots)
+		{
+			active = true;
+			break;
+		}
+	}
+	if (!active)
+		return (GqlExistsSpanArgs) {0};
+	offsets = palloc_array(Datum, count + 1);
+	/* Exact-source label filters each occupy one span, regardless of shape. */
+	pq_begintypsend(&bytes);
+	first_byte = bytes.len;
+	foreach(cell, run->label_slots)
+	{
+		const GqlExistsLabelSlot *slot = lfirst(cell);
+		const GqlLabelFilter *labels = slot->filter;
+
+		if (slot->program)
+		{
+			offsets[i++] = Int32GetDatum(bytes.len - first_byte + 1);
+			compile_label_program(&bytes, labels->expr, labels->names);
+		}
+		else
+		{
+			ListCell   *name;
+
+			foreach(name, labels->names)
+			{
+				const char *label = lfirst(name);
+
+				offsets[i++] = Int32GetDatum(bytes.len - first_byte + 1);
+				pq_sendbytes(&bytes, label, strlen(label));
+			}
+		}
+	}
+	Assert(i == count);
+	offsets[count] = Int32GetDatum(bytes.len - first_byte + 1);
+	return bind_exists_spans(plan, run->label_first, offsets, count, &bytes);
+}
+
+static bool
+exists_probe_uses_literal_slots(const GqlExistsProbe *probe)
+{
+	return probe->nliterals != 0 && (probe->pattern != NULL || probe->unit_projections != NIL ||
+		probe->source_slots == NIL || probe->varying_source);
+}
+
+static GqlExistsSpanArgs
+bind_exists_literal_run(GqlQueryPlan *plan, const GqlExistsRun *run)
+{
+	int			count = list_length(run->literal_slots);
+	Datum	   *offsets;
+	StringInfoData bytes;
+	int			first_byte;
+	ListCell   *cell;
+	bool		active = false;
+
+	foreach(cell, run->probes)
+		if (exists_probe_uses_literal_slots(lfirst(cell)))
+		{
+			active = true;
+			break;
+		}
+	if (!active)
+		return (GqlExistsSpanArgs) {0};
+	offsets = palloc_array(Datum, count + 1);
+	pq_begintypsend(&bytes);
+	first_byte = bytes.len;
+	foreach(cell, run->literal_slots)
+	{
+		const GqlValue *literal = lfirst(cell);
+
+		offsets[foreach_current_index(cell)] = Int32GetDatum(bytes.len - first_byte + 1);
+		if (literal->approximate)
+		{
+			char		digits[DOUBLE_SHORTEST_DECIMAL_LEN];
+			int			length = double_to_shortest_decimal_bufn(literal->float_value, digits);
+
+			/* Do not use float8out, whose precision depends on extra_float_digits. */
+			pq_sendbytes(&bytes, digits, length);
+		}
+		else if (literal->string_scalar != NULL)
+		{
+			GqlPropertyScalar scalar;
+
+			gql_decode_property_scalar(literal->string_scalar, &scalar);
+			Assert(scalar.kind == GQL_PROPERTY_STRING);
+			pq_sendbytes(&bytes, scalar.value.string.bytes, scalar.value.string.length);
+		}
+		else
+		{
+			Assert(literal->literal != NULL);
+			(void) JsonbToCString(&bytes, &literal->literal->root, 0);
+		}
+	}
+	offsets[count] = Int32GetDatum(bytes.len - first_byte + 1);
+	return bind_exists_spans(plan, run->literal_first, offsets, count, &bytes);
+}
+
+static void
+plan_exists_literal_inputs(const GqlExistsRun *run, const GqlExistsProbe *probe,
+						   const GqlExistsSpanArgs *args, const char *occurrence)
+{
+	if (!exists_probe_uses_literal_slots(probe))
+		return;
+	for (int i = 0; i < probe->nliterals; i++)
+	{
+		GqlValue   *literal = list_nth(run->literal_slots, probe->first_literal + i);
+		char	   *index = psprintf("($%d)[%s + 1] + %d", args->first, occurrence, i);
+		char	   *span = exists_input_span(args, index);
+		if (literal->string_scalar != NULL)
+			literal->occurrence_sql = psprintf("gql.pack_property_scalar(%s)", span);
+		else
+			literal->occurrence_sql = psprintf("(pg_catalog.convert_from(%s, '%s')::pg_catalog.%s)",
+											   span, GetDatabaseEncodingName(),
+											   literal->approximate ? "float8" : "jsonb");
+		pfree(index);
+		pfree(span);
+	}
+}
+
+static GqlExistsSpanArgs
+bind_exists_property_run(GqlQueryPlan *plan, const GqlExistsRun *run)
+{
+	int			count = list_length(run->property_slots);
+	Datum	   *offsets;
+	StringInfoData bytes;
+	int			first_byte;
+	ListCell   *cell;
+
+	foreach(cell, run->probes)
+		if (((GqlExistsProbe *) lfirst(cell))->uses_property_slots)
+			break;
+	if (cell == NULL)
+		return (GqlExistsSpanArgs) {0};
+	offsets = palloc_array(Datum, count + 1);
+	pq_begintypsend(&bytes);
+	first_byte = bytes.len;
+	foreach(cell, run->property_slots)
+	{
+		const char *key = lfirst(cell);
+
+		offsets[foreach_current_index(cell)] = Int32GetDatum(bytes.len - first_byte + 1);
+		pq_sendbytes(&bytes, key, strlen(key));
+	}
+	offsets[count] = Int32GetDatum(bytes.len - first_byte + 1);
+	return bind_exists_spans(plan, run->property_first, offsets, count, &bytes);
+}
+
+static void
+plan_exists_property_inputs(const GqlExistsProbe *probe, const GqlExistsSpanArgs *args,
+							const char *occurrence)
+{
+	ListCell   *cell;
+	int			offset = 0;
+
+	if (!probe->uses_property_slots)
+		return;
+	foreach(cell, probe->source_slots)
+	{
+		const GqlExistsSourceSlot *slot = lfirst(cell);
+
+		if (slot->kind != GQL_EXISTS_SOURCE_PROPERTY_KEY)
+			continue;
+		if (slot->varying)
+		{
+			char	   *index = psprintf("($%d)[%s + 1] + %d", args->first, occurrence, offset);
+			char	   *span = exists_input_span(args, index);
+
+			slot->input.property->property_key_sql =
+				psprintf("pg_catalog.convert_from(%s, '%s')", span, GetDatabaseEncodingName());
+			pfree(index);
+			pfree(span);
+		}
+		offset++;
+	}
+}
+
+static int
+bind_exists_arithmetic_run(GqlQueryPlan *plan, const GqlExistsRun *run)
+{
+	ListCell   *cell;
+
+	foreach(cell, run->probes)
+		if (((GqlExistsProbe *) lfirst(cell))->uses_arithmetic_slots)
+		{
+			/* The occurrence offsets precede the packed operator codes. */
+			List	   *input = list_concat_copy(run->arithmetic_first, run->arithmetic_slots);
+			int			arg = bind_exists_probe_indices(plan, input);
+
+			list_free(input);
+			return arg;
+		}
+	return 0;
+}
+
+static void
+plan_exists_arithmetic_inputs(const GqlExistsRun *run, const GqlExistsProbe *probe,
+							  int arg, const char *occurrence)
+{
+	int			offset = run->count;
+	ListCell   *cell;
+
+	if (!probe->uses_arithmetic_slots)
+		return;
+	Assert(arg > 0);
+	foreach(cell, probe->source_slots)
+	{
+		const GqlExistsSourceSlot *slot = lfirst(cell);
+
+		if (!exists_source_arithmetic_slot(slot->kind))
+			continue;
+		if (slot->varying)
+			slot->input.arithmetic->arithmetic_op_sql =
+				psprintf("($%d)[($%d)[%s + 1] + %d]", arg, arg, occurrence, offset);
+		offset++;
+	}
+}
+
+static void compile_exists_arithmetic(StringInfo code, const GqlScalarExpr *expr, int *input);
+
+static void
+compile_exists_integer(StringInfo code, const GqlValue *literal)
+{
+	JsonbValue	scalar;
+	int32		number;
+	bool		overflow;
+
+	if (literal->literal == NULL ||
+		!JsonbExtractScalar(&literal->literal->root, &scalar) || scalar.type != jbvNumeric)
+		elog(ERROR, "expected a parsed GQL exact integer literal");
+	Assert(DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(scalar.val.numeric))) == 0);
+	number = numeric_int4_opt_error(scalar.val.numeric, &overflow);
+	if (!overflow)
+	{
+		pq_sendbyte(code, GQL_BOOL_INPUT_EXACT_INTEGER);
+		pq_sendint32(code, number);
+	}
+	else
+	{
+		bytea	   *frame = gql_pack_exact_scalar(scalar.val.numeric);
+
+		pq_sendbyte(code, GQL_BOOL_INPUT_EXACT_LITERAL);
+		pq_sendint32(code, VARSIZE_ANY_EXHDR(frame));
+		pq_sendbytes(code, VARDATA_ANY(frame), VARSIZE_ANY_EXHDR(frame));
+		pfree(frame);
+	}
+}
+
+static void
+compile_exists_term_primary(StringInfo code, const GqlScalarExpr *expr, int *input)
+{
+	if (unparenthesized_arithmetic(expr) && expr->right == NULL)
+	{
+		pq_sendbyte(code, GQL_BOOL_INPUT_TERM_SIGN);
+		pq_sendbyte(code, expr->kind == GQL_SCALAR_SUBTRACT);
+		expr = expr->left;
+	}
+	compile_exists_arithmetic(code, expr, input);
+}
+
+static int
+compile_exists_product(StringInfo code, const GqlScalarExpr *expr, int *input)
+{
+	int			count = 1;
+
+	check_stack_depth();
+	if (boolean_product_link(expr->left))
+		count = compile_exists_product(code, expr->left, input);
+	else
+		compile_exists_term_primary(code, expr->left, input);
+	pq_sendbyte(code, expr->kind);
+	compile_exists_term_primary(code, expr->right, input);
+	return count + 1;
+}
+
+static void
+compile_exists_term(StringInfo code, const GqlScalarExpr *expr, int *input, bool product)
+{
+	int			at = code->len;
+	uint32		count = 1;
+
+	pq_sendint32(code, 0);
+	if (product)
+		count = compile_exists_product(code, expr, input);
+	else
+		compile_exists_term_primary(code, expr, input);
+	count = pg_hton32(count);
+	memcpy(code->data + at, &count, sizeof(count));
+}
+
+static void
+compile_exists_arithmetic(StringInfo code, const GqlScalarExpr *expr, int *input)
+{
+	check_stack_depth();
+	if (expr->kind == GQL_SCALAR_REFERENCE)
+	{
+		pq_sendbyte(code, GQL_BOOL_INPUT_NUMERIC_PROPERTY);
+		pq_sendint32(code, ++*input);
+	}
+	else if (expr->kind == GQL_SCALAR_LITERAL)
+		compile_exists_integer(code, &expr->value);
+	else if (expr->right == NULL)
+	{
+		Assert(expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT);
+		pq_sendbyte(code, GQL_BOOL_INPUT_SIGN);
+		pq_sendbyte(code, expr->kind == GQL_SCALAR_SUBTRACT);
+		compile_exists_arithmetic(code, expr->left, input);
+	}
+	else if (arithmetic_has_recursive_left(expr))
+	{
+		int			span;
+
+		pq_sendbyte(code, GQL_BOOL_INPUT_ADDITIVE_TERM);
+		pq_sendbyte(code, expr->kind);
+		span = code->len;
+		pq_sendint32(code, 0);
+		compile_exists_arithmetic(code, expr->left, input);
+		finish_boolean_span(code, span);
+		compile_exists_term(code, expr->right, input, boolean_product_link(expr->right));
+	}
+	else
+	{
+		Assert(expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE);
+		pq_sendbyte(code, GQL_BOOL_INPUT_PRODUCT);
+		compile_exists_term(code, expr, input, true);
+	}
+}
+
+static GqlExistsSpanArgs
+bind_exists_arithmetic_programs(GqlQueryPlan *plan, const GqlExistsRun *run)
+{
+	int			count = list_length(run->arithmetic_programs);
+	Datum	   *offsets;
+	StringInfoData bytes;
+	int			first_byte;
+	ListCell   *cell;
+
+	foreach(cell, run->probes)
+		if (((GqlExistsProbe *) lfirst(cell))->uses_arithmetic_programs)
+			break;
+	if (cell == NULL)
+		return (GqlExistsSpanArgs) {0};
+	offsets = palloc_array(Datum, count + 1);
+	pq_begintypsend(&bytes);
+	first_byte = bytes.len;
+	foreach(cell, run->arithmetic_programs)
+	{
+		int			input = 0;
+
+		offsets[foreach_current_index(cell)] = Int32GetDatum(bytes.len - first_byte + 1);
+		compile_exists_arithmetic(&bytes, lfirst(cell), &input);
+	}
+	offsets[count] = Int32GetDatum(bytes.len - first_byte + 1);
+	return bind_exists_spans(plan, run->arithmetic_program_first, offsets, count, &bytes);
+}
+
+static void
+plan_exists_arithmetic_programs(const GqlExistsProbe *probe, const GqlExistsSpanArgs *args,
+								const char *occurrence)
+{
+	ListCell   *cell;
+	int			offset = 0;
+
+	if (!probe->uses_arithmetic_programs)
+		return;
+	foreach(cell, probe->source_slots)
+	{
+		const GqlExistsSourceSlot *slot = lfirst(cell);
+
+		if (slot->kind != GQL_EXISTS_SOURCE_ARITHMETIC_PROGRAM)
+			continue;
+		if (slot->varying)
+		{
+			char	   *index = psprintf("($%d)[%s + 1] + %d", args->first, occurrence, offset);
+
+			slot->input.arithmetic->arithmetic_program_sql = exists_input_span(args, index);
+			pfree(index);
+		}
+		offset++;
+	}
+}
+
+static const char *
+resolve_exists_probe(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+					 GqlExpr *expr, Oid graphid, const char *row_guard,
+					 const GqlExistsProbe *probe, const GqlExistsSpanArgs *label_args,
+					 const char *occurrence, bool allow_packed_ambient)
+{
+	GqlQuery   *match = expr->exists_match;
+	const GqlGraphRef *working = query->active_pattern >= 0 ?
+		query->patterns[query->active_pattern].graph : NULL;
+	const char *sql;
+	bool		can_warn;
+	bool		packed_ambient = allow_packed_ambient &&
+		(bindings->packed_ambient ||
+		 (!query->is_select && can_stage_fixed_predicates(query) && bindings->query == query));
+
+	match->ambient_query = query;
+	match->ambient_pattern_end = exists_ambient_pattern_end(query, bindings);
+	sql = plan_nested_fixed(match, bindings, plan,
+							working != NULL ? working : &query->working_graph,
+							graphid, expr->position, true, row_guard, &can_warn, probe, label_args, occurrence,
+							packed_ambient);
+	if (can_warn && row_guard != NULL && bindings->witness_clause > 1)
+		query->match_clauses[bindings->witness_clause - 1].observe_candidate_warnings = true;
+	return sql;
+}
+
+typedef struct GqlExistsInputs
+{
+	GqlExistsSpanArgs labels;
+	GqlExistsSpanArgs literals;
+	GqlExistsSpanArgs properties;
+	GqlExistsSpanArgs programs;
+	int			arithmetic;
+} GqlExistsInputs;
+
+static GqlExistsInputs
+bind_exists_inputs(GqlQueryPlan *plan, const GqlExistsRun *run)
+{
+	GqlExistsInputs inputs;
+
+	inputs.labels = bind_exists_label_run(plan, run);
+	inputs.literals = bind_exists_literal_run(plan, run);
+	inputs.properties = bind_exists_property_run(plan, run);
+	inputs.programs = bind_exists_arithmetic_programs(plan, run);
+	inputs.arithmetic = bind_exists_arithmetic_run(plan, run);
+	return inputs;
+}
+
+static const char *
+resolve_exists_representative(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+							  Oid graphid, const GqlExistsRun *run, const GqlExistsProbe *probe,
+							  const GqlExistsInputs *inputs, const char *row_guard, const char *occurrence)
+{
+	plan_exists_literal_inputs(run, probe, &inputs->literals, occurrence);
+	plan_exists_property_inputs(probe, &inputs->properties, occurrence);
+	plan_exists_arithmetic_inputs(run, probe, inputs->arithmetic, occurrence);
+	plan_exists_arithmetic_programs(probe, &inputs->programs, occurrence);
+	return resolve_exists_probe(query, bindings, plan, probe->expr, graphid, row_guard,
+								probe, &inputs->labels, occurrence, true);
+}
+
+static Oid
+exists_fixed_field_type(const GqlBinding *binding, GqlFixedField field, Oid graphid)
+{
+	switch (field)
+	{
+		case GQL_FIXED_LABEL:
+			return binding->node ? TEXTARRAYOID : TEXTOID;
+		case GQL_FIXED_PROPERTIES:
+			return binding->graph->typed_properties ? gql_type_oid("property_map") : JSONBOID;
+		case GQL_FIXED_INCARNATION:
+			return UUIDOID;
+		case GQL_FIXED_DIRECTED:
+			return BOOLOID;
+		default:
+			return graphid;
+	}
+}
+
+typedef struct GqlExistsCapture
+{
+	Bitmapset  *bindings;
+	Bitmapset  *matches;
+	Bitmapset  *packed[GQL_PACKED_INCARNATIONS + 1];
+} GqlExistsCapture;
+
+static void
+free_exists_capture(GqlExistsCapture *capture)
+{
+	bms_free(capture->bindings);
+	bms_free(capture->matches);
+	for (int lane = GQL_PACKED_NODES; lane <= GQL_PACKED_INCARNATIONS; lane++)
+		bms_free(capture->packed[lane]);
+}
+
+static bool
+collect_exists_capture(Node *node, void *context)
+{
+	GqlExistsCapture *capture = context;
+
+	if (node == NULL)
+		return false;
+	if (IsA(node, ColumnRef))
+	{
+		const ColumnRef *ref = (ColumnRef *) node;
+		const Node *first = linitial(ref->fields);
+
+		if (IsA(first, String) && list_length(ref->fields) <= 2)
+		{
+			const char *alias = strVal(first);
+			const char *number = NULL;
+			Bitmapset **used = NULL;
+
+			if (alias[0] == 'g' || alias[0] == 'm')
+			{
+				number = alias + 1;
+				used = alias[0] == 'g' ? &capture->bindings : &capture->matches;
+			}
+			if (strncmp(alias, GQL_PACKED_CAPTURE_PREFIX, sizeof(GQL_PACKED_CAPTURE_PREFIX) - 1) == 0 &&
+				list_length(ref->fields) == 2 && IsA(lsecond(ref->fields), String))
+			{
+				const char *field = strVal(lsecond(ref->fields));
+
+				for (int lane = GQL_PACKED_NODES; lane <= GQL_PACKED_INCARNATIONS; lane++)
+					if (strcmp(field, packed_lanes[lane]) == 0)
+					{
+						used = &capture->packed[lane];
+						number = alias + sizeof(GQL_PACKED_CAPTURE_PREFIX) - 1;
+						break;
+					}
+			}
+			if (number != NULL && *number >= '0' && *number <= '9')
+			{
+				char	   *end;
+				long		index = strtol(number, &end, 10);
+
+				if (*end == '\0' && index <= PG_INT32_MAX)
+					*used = bms_add_member(*used, (int) index);
+			}
+		}
+		return false;
+	}
+	return raw_expression_tree_walker(node, collect_exists_capture, context);
+}
+
+static GqlExistsCapture
+find_exists_capture(const List *bodies, const GqlBindings *bindings)
+{
+	GqlExistsCapture capture = {0};
+	MemoryContext caller = CurrentMemoryContext;
+	MemoryContext parse;
+	ListCell   *cell;
+
+	if (bindings->count == 0)
+		return capture;
+	parse = AllocSetContextCreate(caller, "GQL EXISTS capture analysis", ALLOCSET_DEFAULT_SIZES);
+	foreach(cell, bodies)
+	{
+		const GqlQueryPlan *body = lfirst(cell);
+		List	   *trees;
+		ListCell   *tree;
+		ListCell   *batch;
+
+		/* Read the generated references, including the capture rows of outlined children. */
+		MemoryContextSwitchTo(parse);
+		trees = raw_parser(psprintf("SELECT %s", body->sql), RAW_PARSE_DEFAULT);
+		MemoryContextSwitchTo(caller);
+		foreach(tree, trees)
+			collect_exists_capture(lfirst_node(RawStmt, tree)->stmt, &capture);
+		MemoryContextReset(parse);
+		foreach(batch, body->read_batches)
+		{
+			MemoryContextSwitchTo(parse);
+			trees = raw_parser(lfirst(batch), RAW_PARSE_DEFAULT);
+			MemoryContextSwitchTo(caller);
+			foreach(tree, trees)
+				collect_exists_capture(lfirst_node(RawStmt, tree)->stmt, &capture);
+			MemoryContextReset(parse);
+		}
+	}
+	MemoryContextDelete(parse);
+	return capture;
+}
+
+static void
+emit_exists_capture_column(StringInfo sql, List **program_columns,
+						   char alias, int index, const char *field)
+{
+	appendStringInfo(sql, ", %c%d.%s", alias, index, field);
+	if (program_columns != NULL)
+		*program_columns = lappend(*program_columns, psprintf("%c%d.%s", alias, index, field));
+}
+
+static Oid
+exists_packed_capture_type(const GqlBindings *scope, int count, GqlPackedLane lane)
+{
+	if (lane == GQL_PACKED_INCARNATIONS)
+		return UUIDARRAYOID;
+	for (int i = count - 1; i >= scope->first_local; i--)
+	{
+		const GqlBinding *binding = &scope->entities[i];
+
+		if (binding->node == (lane == GQL_PACKED_NODES))
+			return get_array_type(gql_type_oid(binding->node ?
+											  (binding->graph->typed_properties ? "typed_node_value" : "node_value") :
+											  (binding->graph->typed_properties ? "typed_edge_value" : "edge_value")));
+	}
+	elog(ERROR, "missing GQL EXISTS packed capture lane");
+}
+
+static bool
+emit_exists_packed_capture(StringInfo sql, const GqlBindings *scope, int count,
+						   const GqlExistsCapture *capture, GqlQueryPlan *fragment,
+						   List **program_columns, const char *join)
+{
+	int			first = scope->first_local;
+	bool		emitted = false;
+
+	if (first == count)
+		return false;
+	for (int lane = GQL_PACKED_NODES; lane <= GQL_PACKED_INCARNATIONS; lane++)
+	{
+		const char *name = packed_lanes[lane];
+
+		if (!bms_is_member(first, capture->packed[lane]))
+			continue;
+		if (fragment == NULL)
+		{
+			char	   *column = psprintf(GQL_PACKED_CAPTURE_ALIAS ".%s[1:%d]", first, name, count - first);
+
+			appendStringInfo(sql, ", %s", column);
+			if (program_columns != NULL)
+				*program_columns = lappend(*program_columns, column);
+			else
+				pfree(column);
+		}
+		else
+		{
+			int			arg = bind_value(fragment, exists_packed_capture_type(scope, count, lane), 0, true);
+
+			appendStringInfo(sql, "%s%s$%d AS %s", emitted ? "" : join,
+							 emitted ? ", " : "(SELECT ", arg, name);
+		}
+		emitted = true;
+	}
+	if (fragment != NULL && emitted)
+		appendStringInfo(sql, ") AS " GQL_PACKED_CAPTURE_ALIAS, first);
+	return emitted;
+}
+
+static void
+emit_exists_capture(StringInfo sql, const GqlQuery *query, const GqlBindings *bindings,
+					const GqlExistsCapture *capture, GqlQueryPlan *fragment,
+					List **program_columns, Oid graphid)
+{
+	int			visible = exists_ambient_pattern_end(query, bindings);
+	const char *join = " FROM ";
+
+	for (const GqlBindings *scope = bindings; scope != NULL; scope = scope->ambient)
+	{
+		int			count = fixed_prefix_bindings(scope, visible);
+		const GqlQuery *owner = scope == bindings ? query : scope->query;
+
+		if (emit_exists_packed_capture(sql, scope, count, capture, fragment, program_columns, join))
+			join = " CROSS JOIN ";
+		for (int i = scope->first_local; i < count; i++)
+		{
+			GqlBinding	binding = scope->entities[i];
+			const char *fields[GQL_FIXED_FIELD_COUNT];
+
+			if (!bms_is_member(i, capture->bindings))
+				continue;
+			/* Inherited field use propagates to the owner after planning each child. */
+			for (const GqlBindings *child = bindings; child != scope; child = child->ambient)
+			{
+				binding.properties |= child->entities[i].properties;
+				binding.labels |= child->entities[i].labels;
+				binding.incarnation |= child->entities[i].incarnation;
+			}
+
+			fixed_working_fields(&binding, fields);
+			if (fragment != NULL)
+				appendStringInfo(sql, "%s(SELECT ", join);
+			for (int f = 0; f < lengthof(fields); f++)
+				if (fields[f] != NULL)
+				{
+					if (fragment == NULL)
+						emit_exists_capture_column(sql, program_columns, 'g', i, fields[f]);
+					else
+					{
+						int			arg = bind_value(fragment, exists_fixed_field_type(&binding, f, graphid), 0, true);
+
+						appendStringInfo(sql, "%s$%d%s AS %s", f == GQL_FIXED_ID ? "" : ", ", arg,
+										 f == GQL_FIXED_LABEL ? " COLLATE pg_catalog.\"C\"" : "", fields[f]);
+					}
+				}
+			if (fragment != NULL)
+				appendStringInfo(sql, ") AS g%d", i);
+			join = " CROSS JOIN ";
+		}
+		for (int i = 0; i < owner->nmatch_clauses; i++)
+		{
+			const GqlMatchClause *clause = &owner->match_clauses[i];
+			int			alias;
+
+			if (clause->end > visible || scope->witness_clause == i + 1)
+				break;
+			alias = match_clause_alias(owner, clause->end);
+			if (!clause->optional || !bms_is_member(alias, capture->matches))
+				continue;
+			if (fragment == NULL)
+				emit_exists_capture_column(sql, program_columns, 'm', alias, "matched");
+			else
+				appendStringInfo(sql, "%s(SELECT $%d AS matched) AS m%d", join,
+								 bind_value(fragment, BOOLOID, 0, true), alias);
+			join = " CROSS JOIN ";
+		}
+		visible = scope->ambient_pattern_end;
+	}
+}
+
+static const char *
+plan_nested_initial_batches(const GqlQuery *query, GqlQuery *scope, GqlBindings *bindings,
+							GqlQueryPlan *plan, Oid graphid)
+{
+	GqlQueryPlan *arguments = plan->argument_plan;
+	GqlQueryPlan *owner = request_dispatch_owner(arguments);
+	List	   *pending = NIL;
+	List	   *fragments = NIL;
+	ListCell   *cell;
+	GqlExistsCapture capture;
+	StringInfoData limit;
+
+	for (const GqlPageClause *first = &query->initial_page; first != NULL;)
+	{
+		const GqlPageClause *end = first;
+		GqlQueryPlan *batch = palloc0(sizeof(GqlQueryPlan));
+		StringInfoData sql;
+		int			seed;
+		int			last;
+
+		CHECK_FOR_INTERRUPTS();
+		for (int i = 0; i < GQL_INITIAL_PAGE_BATCH_SIZE && end != NULL; i++)
+			end = end->next;
+		batch->parameters = plan->parameters;
+		batch->graph = plan->graph;
+		batch->graph_name = plan->graph_name;
+		batch->graphid_array = plan->graphid_array;
+		batch->request_semantics = true;
+		batch->runtime_page_errors = true;
+		batch->defer_page_errors = true;
+		batch->grow_arguments = true;
+		batch->nested_fixed = true;
+		batch->nullable_match = plan->nullable_match;
+		batch->dispatch_owner = owner;
+		seed = bind_value(batch, INT4OID, 0, true);
+		batch->exists_row_guard = psprintf("$%d OPERATOR(pg_catalog.>) 0", seed);
+		initStringInfo(&sql);
+		appendStringInfoChar(&sql, '(');
+		last = emit_initial_page_sequence(&sql, query, scope, bindings, batch, graphid,
+										  first, end, pending != NIL, true, batch->exists_row_guard);
+		appendStringInfo(&sql, " SELECT pg_catalog.count(*) OPERATOR(pg_catalog.>) 0"
+						 " FROM initial_seed%d)", last);
+		batch->sql = sql.data;
+		pending = lappend(pending, batch);
+		plan->has_nullable_set_function |= batch->has_nullable_set_function;
+		first = end;
+	}
+
+	capture = find_exists_capture(pending, bindings);
+	foreach(cell, pending)
+	{
+		GqlQueryPlan *batch = lfirst(cell);
+		GqlExistsFragment *fragment = palloc_object(GqlExistsFragment);
+		StringInfoData sql;
+		int			first_capture = batch->nargs + 1;
+
+		initStringInfo(&sql);
+		appendStringInfo(&sql, "SELECT %s", batch->sql);
+		emit_exists_capture(&sql, scope, bindings, &capture, batch, NULL, graphid);
+		*fragment = (GqlExistsFragment) {.sql = sql.data, .types = batch->types,
+			.values = batch->values, .nulls = batch->nulls, .nargs = batch->nargs,
+			.occurrence_arg = 1, .first_capture = first_capture,
+			.wide_fixed_match = batch->wide_fixed_match};
+		fragments = lappend(fragments, fragment);
+		pfree(batch->sql);
+		pfree(batch);
+	}
+	list_free(pending);
+	owner->initial_page_batches = lappend(owner->initial_page_batches, fragments);
+	initStringInfo(&limit);
+	appendStringInfo(&limit, "SELECT CASE WHEN NOT gql._run_initial_page_batches($%d, %d, ROW(",
+					 bind_request_dispatch_token(arguments, owner), list_length(owner->initial_page_batches));
+	if (plan->exists_row_guard != NULL)
+		appendStringInfo(&limit, "CASE WHEN %s THEN 1 ELSE 0 END", plan->exists_row_guard);
+	else
+		appendStringInfoChar(&limit, '1');
+	emit_exists_capture(&limit, scope, bindings, &capture, NULL, NULL, graphid);
+	appendStringInfoString(&limit, ")) THEN 0 END");
+	free_exists_capture(&capture);
+	return limit.data;
+}
+
+static void
+emit_outlined_exists(StringInfo sql, GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+					 GqlExpr *expr, Oid graphid, const char *row_guard,
+					 const char *occurrence, const char *selector, bool program_probe)
+{
+	const GqlExistsRun *run = expr->exists_run;
+	GqlQueryPlan *arguments = plan->argument_plan != NULL ? plan->argument_plan : plan;
+	GqlQueryPlan *owner = request_dispatch_owner(arguments);
+	GqlQueryPlan *shared = palloc0(sizeof(GqlQueryPlan));
+	GqlExistsInputs inputs = {0};
+	GqlExistsCapture capture;
+	List	   *pending = NIL;
+	List	   *fragments = NIL;
+	ListCell   *cell;
+	int			count = run != NULL ? list_length(run->probes) : 1;
+
+	shared->grow_arguments = true;
+	if (run != NULL)
+		inputs = bind_exists_inputs(shared, run);
+
+	for (int i = 0; i < count; i++)
+	{
+		GqlQueryPlan *body = palloc0(sizeof(GqlQueryPlan));
+		int			first;
+		char	   *input;
+		const char *test;
+
+		CHECK_FOR_INTERRUPTS();
+		body->parameters = plan->parameters;
+		body->request_semantics = true;
+		body->grow_arguments = true;
+		body->buffer_exists_pages = true;
+		body->defer_page_errors = owner->defer_page_errors;
+		body->dispatch_owner = owner;
+		for (int j = 0; j < shared->nargs; j++)
+			bind_value(body, shared->types[j], shared->values[j], shared->nulls[j] == 'n');
+		first = bind_value(body, INT4OID, 0, true);
+		input = psprintf("($%d)", first);
+		test = run == NULL ?
+			resolve_exists_probe(query, bindings, body, expr, graphid, row_guard != NULL ? "true" : NULL,
+								 NULL, NULL, NULL, true) :
+			resolve_exists_representative(query, bindings, body, graphid, run, list_nth(run->probes, i),
+										  &inputs, row_guard != NULL ? "true" : NULL, input);
+		body->sql = unconstify(char *, test);
+		pending = lappend(pending, body);
+		plan->has_nullable_set_function |= body->has_nullable_set_function;
+	}
+
+	/* All representatives in a batch use the same capture row. */
+	capture = find_exists_capture(pending, bindings);
+	foreach(cell, pending)
+	{
+		GqlQueryPlan *body = lfirst(cell);
+		GqlExistsFragment *fragment = palloc_object(GqlExistsFragment);
+		StringInfoData statement;
+		StringInfoData from;
+		ListCell   *batch;
+		int			first_capture = body->nargs + 1;
+
+		initStringInfo(&from);
+		emit_exists_capture(&from, query, bindings, &capture, body, NULL, graphid);
+		initStringInfo(&statement);
+		appendStringInfo(&statement, "SELECT %s%s", body->sql, from.data);
+		if (from.len != 0)
+			foreach(batch, body->read_batches)
+			{
+				char	   *sql = lfirst(batch);
+
+				lfirst(batch) = psprintf("SELECT s.*%s CROSS JOIN LATERAL (%s) AS s", from.data, sql);
+				pfree(sql);
+			}
+		*fragment = (GqlExistsFragment) {.sql = statement.data, .read_batches = body->read_batches,
+			.types = body->types,
+			.values = body->values, .nulls = body->nulls, .nargs = body->nargs,
+			.occurrence_arg = shared->nargs + 1, .first_capture = first_capture,
+			.wide_fixed_match = body->wide_fixed_match};
+		fragments = lappend(fragments, fragment);
+		pfree(from.data);
+		pfree(body->sql);
+		pfree(body);
+	}
+	list_free(pending);
+	if (shared->arg_capacity != 0)
+	{
+		pfree(shared->types);
+		pfree(shared->values);
+		pfree(shared->nulls);
+	}
+	pfree(shared);
+	owner->exists_batches = lappend(owner->exists_batches, fragments);
+	appendStringInfo(sql, "gql._run_exists_probe($%d, %d, %s, ",
+					 bind_request_dispatch_token(arguments, owner), list_length(owner->exists_batches),
+					 selector != NULL ? selector : "1");
+	if (program_probe)
+	{
+		Assert(run == NULL && occurrence == NULL && selector == NULL);
+		expr->exists_program_batch = list_length(owner->exists_batches);
+		Assert(expr->exists_program_columns == NIL);
+	}
+	appendStringInfo(sql, "ROW(%s", occurrence != NULL ? occurrence : "0");
+	emit_exists_capture(sql, query, bindings, &capture, NULL,
+						program_probe ? &expr->exists_program_columns : NULL, graphid);
+	appendStringInfoString(sql, "))");
+	free_exists_capture(&capture);
+}
+
+static void
+emit_exists_probe_dispatch(StringInfo sql, GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+						   Oid graphid, const GqlExistsRun *run, const char *row_guard,
+						   const GqlExistsInputs *inputs,
+						   const char *occurrence, const char *selector, int first, int end)
+{
+	bool		dispatch = end - first > 1;
+
+	if (end - first > GQL_EXISTS_DISPATCH_MAX_BRANCHES)
+	{
+		int			split = first + (end - first) / 2;
+
+		/* Keep each dispatcher small without resolving a representative in several runs. */
+		appendStringInfo(sql, "CASE WHEN %s <= %d THEN ", selector, split);
+		emit_exists_probe_dispatch(sql, query, bindings, plan, graphid, run, row_guard,
+								   inputs, occurrence, selector, first, split);
+		appendStringInfoString(sql, " ELSE ");
+		emit_exists_probe_dispatch(sql, query, bindings, plan, graphid, run, row_guard,
+								   inputs, occurrence, selector, split, end);
+		appendStringInfoString(sql, " END");
+		return;
+	}
+	if (dispatch)
+		appendStringInfo(sql, "CASE %s", selector);
+	/* Resolve representatives in first-occurrence order; dispatch lazily on each row. */
+	for (int i = first; i < end; i++)
+	{
+		const GqlExistsProbe *probe = list_nth(run->probes, i);
+		const char *test = resolve_exists_representative(query, bindings, plan, graphid, run,
+														probe, inputs, row_guard, occurrence);
+		if (dispatch)
+			appendStringInfo(sql, " WHEN %d THEN ", i + 1);
+		appendStringInfoString(sql, test);
+		pfree((void *) test);
+	}
+	if (dispatch)
+		appendStringInfoString(sql, " END");
+}
+
+static void
+resolve_exists_match_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+							  GqlExpr *expr, Oid graphid, bool program_probe)
+{
+	GqlExistsRun *run = expr->exists_run;
+	const char *row_guard = NULL;
+	bool		buffer_read = wide_fixed_query_pages(expr->exists_match) || wide_fixed_chain(expr->exists_match);
+	bool		outlined;
+	ListCell   *cell;
+
+	if (run != NULL && !buffer_read)
+		foreach(cell, run->probes)
+		{
+			const GqlExistsProbe *probe = lfirst(cell);
+
+			if (wide_fixed_query_pages(probe->expr->exists_match) || wide_fixed_chain(probe->expr->exists_match))
+			{
+				buffer_read = true;
+				break;
+			}
+		}
+	outlined = program_probe || expr->exists_outlined ||
+		(can_outline_exists(query, plan) && (buffer_read || !reserve_inline_exists(plan, expr, run)));
+
+	if (plan->request_semantics && !query->is_select && !expr->exists_match->is_select)
+	{
+		int			row_binding = bindings->first_local;
+
+		if (bindings->witness_clause > 1)
+		{
+			int			clause = bindings->witness_clause - 1;
+			int			first = fixed_prefix_bindings(bindings, query->match_clauses[clause - 1].end);
+
+			/* Qualify each new candidate, not just each incoming row of this MATCH. */
+			if (first < fixed_prefix_bindings(bindings, query->match_clauses[clause].end))
+				row_binding = first;
+		}
+		/* The guard is true even when OPTIONAL MATCH null-extends this identity. */
+		if (row_binding < bindings->count)
+		{
+			if (query->batched_fixed_match && can_stage_fixed_predicates(query) &&
+				bindings->query == query)
+				row_guard = psprintf("((" GQL_PACKED_CAPTURE_ALIAS ".%s[%d]).id IS NULL) IS NOT NULL",
+									 bindings->first_local,
+									 bindings->entities[row_binding].node ? "nodes" : "edges",
+									 row_binding - bindings->first_local + 1);
+			else
+				row_guard = psprintf("(g%d.id IS NULL) IS NOT NULL", row_binding);
+		}
+		else
+			row_guard = plan->exists_row_guard;
+	}
+	if (run == NULL)
+	{
+		if (outlined)
+		{
+			StringInfoData sql;
+
+			initStringInfo(&sql);
+			emit_outlined_exists(&sql, query, bindings, plan, expr, graphid, row_guard, NULL, NULL, program_probe);
+			expr->exists_sql = sql.data;
+		}
+		else
+			expr->exists_sql = resolve_exists_probe(query, bindings, plan, expr, graphid, row_guard,
+												   NULL, NULL, NULL, true);
+	}
+	else
+	{
+		StringInfoData sql;
+		int			probes = list_length(run->probes);
+		bool		scheduled = run->steps != NIL;
+		GqlExistsInputs inputs = outlined ? (GqlExistsInputs) {0} : bind_exists_inputs(plan, run);
+		char	   *selector = NULL;
+		char		name[32];
+		char		occurrence[64];
+
+		if (run->sql_results != NIL)
+		{
+			run->result_order_arg = bind_exists_probe_indices(plan, run->result_order);
+			list_free(run->result_order);
+			run->result_order = NIL;
+		}
+		snprintf(name, sizeof(name), "exists_probe_%d", expr->position);
+		if (scheduled)
+			snprintf(occurrence, sizeof(occurrence), "(-%s_step.arg - 1)", name);
+		else
+			snprintf(occurrence, sizeof(occurrence), "%s.i", name);
+		initStringInfo(&sql);
+		if (!scheduled)
+			appendStringInfo(&sql, "%s(WITH RECURSIVE %s(i, hit) AS ("
+							 " SELECT 0, false WHERE %s UNION ALL SELECT %s + 1, ",
+							 run->selects_arm ? "" : "EXISTS ", name, row_guard != NULL ? row_guard : "true", occurrence);
+		if (probes > 1)
+			selector = psprintf("($%d)[%s + 1]", bind_exists_probe_indices(plan, run->order), occurrence);
+		if (outlined)
+			emit_outlined_exists(&sql, query, bindings, plan, expr, graphid, row_guard, occurrence, selector, false);
+		else
+			emit_exists_probe_dispatch(&sql, query, bindings, plan, graphid, run, row_guard,
+									   &inputs, occurrence, selector, 0, probes);
+		if (selector != NULL)
+			pfree(selector);
+		if (run->selects_arm)
+			expr->exists_sql = NULL;
+		if (scheduled)
+		{
+			Assert(run->selects_arm);
+			/* The scalar predicates are compiled after all outer arms have been resolved. */
+			run->probe_sql = sql.data;
+			run->row_guard = row_guard;
+		}
+		else
+		{
+			appendStringInfo(&sql, " FROM %s WHERE NOT %s.hit AND %s < %d)"
+							 " SELECT %s FROM %s WHERE %s.hit)",
+							 name, name, occurrence, run->count,
+							 run->selects_arm ? occurrence : "", name, name);
+			if (run->selects_arm)
+				run->ordinal_sql = sql.data;
+			else
+				expr->exists_sql = sql.data;
+		}
+	}
+	expr->type = BOOLOID;
+}
+
+static void
+resolve_exists_match(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
+					 GqlExpr *expr, Oid graphid)
+{
+	resolve_exists_match_internal(query, bindings, plan, expr, graphid, false);
+}
+
+static void
+emit_chain_ambient_join(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+						GqlQueryPlan *plan, int first_pattern, int end_pattern, int first_binding, int end_binding)
+{
+	GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+		.row = query->batched_fixed_match ? "packed" : NULL,
+		.first = bindings->first_local, .end = end_binding};
+	const GqlPackedProgramSource *packed_source =
+		packed.row != NULL || bindings->packed_ambient ? &packed : NULL;
+
+	for (int b = first_binding; b < end_binding; b++)
+		if (bindings->entities[b].ambient_column != NULL)
+		{
+			appendStringInfoString(sql, " AND ");
+			emit_source_element_match(sql, &bindings->entities[b], bindings->entities[b].ambient_column,
+									  b, false, -1, packed_source);
+		}
+		else if (bindings->entities[b].ambient_index != 0)
+		{
+			int			outer = bindings->entities[b].ambient_index - 1;
+
+			if (same_graph(bindings->entities[b].graph, bindings->entities[outer].graph))
+			{
+				appendStringInfoString(sql, " AND ");
+				if (packed_program_binding(&packed, b))
+					emit_packed_program_column(sql, &packed, b, GQL_FIXED_ID, "id");
+				else
+					appendStringInfo(sql, "g%d.id", b);
+				appendStringInfoString(sql, " OPERATOR(gql.=) ");
+				if (packed_program_binding(&packed, outer))
+					emit_packed_program_column(sql, &packed, outer, GQL_FIXED_ID, "id");
+				else
+					appendStringInfo(sql, "g%d.id", outer);
+			}
+			else
+				appendStringInfoString(sql, " AND false");
+		}
+	for (int i = first_pattern; i < end_pattern; i++)
+	{
+		const GqlPattern *pattern = &query->patterns[i];
+
+		if (pattern->ambient_column != NULL)
+		{
+			appendStringInfoString(sql, " AND ");
+			emit_source_path_match(sql, plan, pattern, i, false, packed_source);
+		}
+		else if (pattern->ambient_path != NULL)
+		{
+			GqlExpr		local_path = {.kind = GQL_EXPR_PATH_IDENTITY, .path = pattern};
+			GqlExpr		path = {.kind = GQL_EXPR_PATH_IDENTITY, .path = pattern->ambient_path,
+				.ambient_path_query = pattern->ambient_path_query};
+
+			if (same_graph(pattern->graph, pattern->ambient_path->graph))
+			{
+				appendStringInfoString(sql, " AND ");
+				if (packed_source != NULL &&
+					packed_program_binding(packed_source, pattern->nodes[0].binding))
+					emit_packed_path_identity(sql, plan, &local_path, packed_source);
+				else
+					emit_path_identity(sql, &local_path, NULL, false, -1);
+				appendStringInfoString(sql, " OPERATOR(pg_catalog.=) ");
+				if (!emit_packed_property(sql, plan, &path, packed_source, false))
+					emit_expression(sql, query, plan, &path, false, NULL, -1, false);
+			}
+			else
+				appendStringInfoString(sql, " AND false");
+		}
+	}
+}
+
+static bool
+fixed_ambient_capture(const GqlBindings *bindings, const int *outer_slots,
+					  int first_binding, int end_binding, GqlFixedCapture *capture)
+{
+	int			origin = bindings->first_local;
+	int			count = 0;
+	bool		has_packed = false;
+
+	if (!bindings->packed_ambient)
+		return false;
+	capture->outer_slots = outer_slots;
+	for (int b = first_binding; b < end_binding; b++)
+	{
+		const GqlBinding *binding = &bindings->entities[b];
+		int			outer = fixed_outer_binding(bindings->entities, b, outer_slots);
+		GqlPackedLane lane = binding->node ? GQL_PACKED_NODES : GQL_PACKED_EDGES;
+		GqlFixedCaptureScope *target = NULL;
+
+		if (outer < 0 || outer >= origin)
+			continue;
+		for (int s = 0; s < capture->nscopes; s++)
+			if (outer >= capture->scopes[s].first && outer < capture->scopes[s].end)
+			{
+				target = &capture->scopes[s];
+				break;
+			}
+		if (target == NULL)
+		{
+			if (capture->scopes == NULL)
+			{
+				int			max_scopes = 0;
+
+				for (const GqlBindings *child = bindings; child->packed_ambient; child = child->ambient)
+					max_scopes++;
+				capture->scopes = palloc0_array(GqlFixedCaptureScope, max_scopes);
+			}
+			for (const GqlBindings *child = bindings; child->packed_ambient; child = child->ambient)
+			{
+				const GqlBindings *scope = child->ambient;
+
+				if (outer < scope->first_local)
+					continue;
+				if (outer >= child->first_local)
+					return false;
+				target = &capture->scopes[capture->nscopes++];
+				target->first = scope->first_local;
+				target->end = child->first_local;
+				target->packed = scope->query->batched_fixed_match;
+				break;
+			}
+			if (target == NULL)
+				return false;
+		}
+		if (target->packed)
+		{
+			target->width = Max(target->width, outer - target->first + 1);
+			has_packed = true;
+		}
+		else if (!bms_is_member(outer, capture->unpacked))
+		{
+			capture->unpacked = bms_add_member(capture->unpacked, outer);
+			target->width++;
+		}
+		target->lanes[lane] = true;
+		capture->lanes[lane] = true;
+		count++;
+	}
+	if (!has_packed || count <= GQL_FIXED_SQL_WIDTH_THRESHOLD)
+		return false;
+	for (int s = 0; s < capture->nscopes; s++)
+	{
+		capture->scopes[s].offset = capture->width;
+		capture->width += capture->scopes[s].width;
+	}
+	return true;
+}
+
+static bool
+emit_packed_ambient_identities(StringInfo sql, const GqlBindings *bindings, GqlQueryPlan *plan,
+							   int first_pattern, int end_pattern,
+							   int first_binding, int end_binding, const char *row, const GqlFixedCapture *capture)
+{
+	const int  *outer_slots = capture != NULL ? capture->outer_slots : NULL;
+	int			origin = bindings->first_local;
+	int			width = end_binding - first_binding;
+	int			identities = 0;
+	bool		needed[GQL_PACKED_EDGES + 1] = {false};
+	const char *types[GQL_PACKED_LANES] = {0};
+
+	if (width <= GQL_FIXED_SQL_WIDTH_THRESHOLD)
+		return false;
+	for (int i = first_pattern; i < end_pattern; i++)
+	{
+		const GqlPattern *pattern = &bindings->query->patterns[i];
+
+		if (pattern->ambient_column != NULL || pattern->ambient_path != NULL)
+			return false;
+	}
+	for (int b = first_binding; b < end_binding; b++)
+	{
+		const GqlBinding *binding = &bindings->entities[b];
+		int			outer = fixed_outer_binding(bindings->entities, b, outer_slots);
+
+		if (binding->ambient_column != NULL)
+			return false;
+		if (outer < 0)
+			continue;
+		if ((outer < origin && capture == NULL) || outer >= first_binding ||
+			binding->node != bindings->entities[outer].node ||
+			!same_graph(binding->graph, bindings->entities[outer].graph))
+			return false;
+		identities++;
+		needed[binding->node ? GQL_PACKED_NODES : GQL_PACKED_EDGES] = true;
+	}
+	if (identities <= GQL_FIXED_SQL_WIDTH_THRESHOLD)
+		return false;
+	if (capture != NULL)
+		fixed_batch_types(bindings->entities, origin, end_binding, types);
+	for (int lane = GQL_PACKED_NODES; lane <= GQL_PACKED_EDGES; lane++)
+	{
+		Datum	   *slots;
+		int			arg;
+
+		if (!needed[lane])
+			continue;
+		slots = palloc0_array(Datum, width);
+		for (int b = first_binding; b < end_binding; b++)
+		{
+			const GqlBinding *binding = &bindings->entities[b];
+			int			outer = fixed_outer_binding(bindings->entities, b, outer_slots);
+
+			if (outer >= 0 && binding->node == (lane == GQL_PACKED_NODES))
+			{
+				int			slot = outer - origin + 1;
+
+				if (slot <= 0)
+				{
+					Assert(capture != NULL);
+					slot = end_binding - origin + fixed_capture_slot(capture, outer);
+				}
+				slots[b - first_binding] = Int32GetDatum(slot);
+			}
+		}
+		arg = bind_value(plan, INT4ARRAYOID, PointerGetDatum(construct_array_builtin(slots, width, INT4OID)), false);
+		pfree(slots);
+		/* Non-null fixed-width ID arrays allow direct slot access; zero is not an ID. */
+		appendStringInfo(sql, " AND NOT EXISTS (SELECT FROM"
+						 " (SELECT ARRAY(SELECT COALESCE((r.element).id::pg_catalog.int8, 0::pg_catalog.int8)"
+						 " FROM (SELECT pg_catalog.unnest(%s.%s", row, packed_lanes[lane]);
+		if (capture != NULL && capture->lanes[lane])
+		{
+			appendStringInfoString(sql, " OPERATOR(pg_catalog.||) ");
+			emit_fixed_capture_lanes(sql, bindings->entities, capture, lane, types[lane]);
+		}
+		appendStringInfo(sql, ") AS element OFFSET 0) AS r) AS ids OFFSET 0) AS p"
+						 " CROSS JOIN pg_catalog.unnest($%d) WITH ORDINALITY AS j(input_slot, local_slot)"
+						 " WHERE j.input_slot OPERATOR(pg_catalog.<>) 0"
+						 " AND (p.ids[j.input_slot] OPERATOR(pg_catalog.<>) 0::pg_catalog.int8"
+						 " AND p.ids[j.local_slot OPERATOR(pg_catalog.+) %d] OPERATOR(pg_catalog.=)"
+						 " p.ids[j.input_slot]) IS NOT TRUE)",
+						 arg, first_binding - origin);
+	}
+	return true;
+}
+
+static void
+emit_packed_chain_filter(StringInfo sql, const GqlBindings *bindings, int c, int end,
+						 const char *filter)
+{
+	const GqlQuery *query = bindings->query;
+	const GqlMatchClause *clause = &query->match_clauses[c];
+
+	emit_packed_aliases(sql, bindings->entities, bindings->first_local, end, "packed", filter, NULL);
+	emit_packed_match_aliases(sql, query, c, "w", filter, NULL);
+	if (clause->optional && strstr(filter, ".matched") != NULL)
+		appendStringInfo(sql, ", LATERAL (SELECT true AS matched) AS m%d",
+						 match_clause_alias(query, clause->end));
+	appendStringInfoString(sql, filter);
+}
+
+static void
+emit_packed_match_clause(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+						  GqlQueryPlan *plan, Oid graphid, int c, int select_start)
+{
+	const GqlMatchClause *clause = &query->match_clauses[c];
+	int			first = c == 0 ? 0 : query->match_clauses[c - 1].end;
+	int			origin = bindings->first_local;
+	int			first_binding = query->patterns[first].nodes[0].binding;
+	int			end_binding = clause->end == query->npatterns ? bindings->count :
+		query->patterns[clause->end].nodes[0].binding;
+	const GqlGraphRef *graph = query->patterns[first].graph;
+	const char *nodes = quote_qualified_identifier(graph->schema, "nodes");
+	const char *edges = quote_qualified_identifier(graph->schema, "edges");
+	const char *row_guard = plan->exists_scan_guard != NULL ? plan->exists_scan_guard : exists_row_guard(plan);
+	GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities, .row = "packed",
+		.first = origin, .end = end_binding};
+	GqlFixedCapture range = {0};
+	const GqlFixedCapture *capture = fixed_ambient_capture(bindings, NULL, first_binding, end_binding, &range) ?
+		&range : NULL;
+	const char *types[GQL_PACKED_LANES] = {
+		graph->typed_properties ? "gql.typed_node_value" : "gql.node_value",
+		graph->typed_properties ? "gql.typed_edge_value" : "gql.edge_value",
+		"pg_catalog.uuid", "gql.graphid", "gql.graphid"
+	};
+	StringInfoData from;
+	StringInfoData filters;
+	StringInfoData ambient;
+	bool		has_where = true;
+	bool		identities_checked = false;
+	int			last;
+
+	Assert(select_start >= 0 && use_unit_return_aggregates(query));
+	Assert(first_binding < end_binding);
+	initStringInfo(&from);
+	initStringInfo(&filters);
+	initStringInfo(&ambient);
+	if (c != 0)
+		appendStringInfo(&from, " FROM fixed_page%d AS w", c);
+	else if (row_guard != NULL)
+		appendStringInfo(&from, " FROM (SELECT 1 WHERE %s OFFSET 0) AS seed(unit)", row_guard);
+	else
+		appendStringInfoString(&from, " FROM (VALUES (1)) AS seed(unit)");
+	appendStringInfo(&from, " %sJOIN LATERAL (WITH ", clause->optional ? "LEFT " : "");
+	last = emit_fixed_batches(&from, query, plan, bindings, origin, first_binding, end_binding,
+							  first, clause->end, nodes, edges, types, c == 0 ? NULL : "w",
+							  !clause->has_scalar_where, capture, &identities_checked);
+	if (!identities_checked &&
+		((!clause->has_scalar_where && capture == NULL) ||
+		 !emit_packed_ambient_identities(&ambient, bindings, plan, first, clause->end,
+										 first_binding, end_binding, "packed", capture)))
+		emit_chain_ambient_join(&ambient, query, bindings, plan, first, clause->end, first_binding, end_binding);
+	if (clause->has_scalar_where)
+		appendStringInfoString(&from, ", candidates AS MATERIALIZED (");
+	appendStringInfo(&from, " SELECT packed.* FROM p%d AS packed", last);
+	if (row_guard != NULL)
+		appendStringInfo(&filters, " WHERE %s", row_guard);
+	else
+		appendStringInfoString(&filters, " WHERE true");
+	if (clause->has_scalar_where && c != 0)
+		appendStringInfoString(&filters, clause->observe_candidate_warnings ?
+							   " AND w.qualify_ordinal OPERATOR(pg_catalog.>) 0" : " AND w.present");
+	emit_fixed_clause_filters(&filters, query, plan, graphid, &has_where, c, c + 1, &packed);
+	if (!clause->has_scalar_where)
+		appendStringInfoString(&filters, ambient.data);
+	emit_packed_chain_filter(&from, bindings, c, end_binding, filters.data);
+	if (clause->has_scalar_where)
+	{
+		/* Do not let an inherited identity or an optional miss suppress local qualification. */
+		appendStringInfoString(&from, ambient.len == 0 ? ")" : "), qualified AS MATERIALIZED (");
+		appendStringInfoString(&from, " SELECT packed.* FROM candidates AS packed");
+		resetStringInfo(&filters);
+		emit_fixed_scalar_gate(&filters, query, plan, c, graphid, "packed.nodes IS NOT NULL", &packed);
+		emit_packed_chain_filter(&from, bindings, c, end_binding, filters.data);
+		if (ambient.len != 0)
+		{
+			appendStringInfoString(&from, ") SELECT packed.* FROM qualified AS packed");
+			resetStringInfo(&filters);
+			appendStringInfo(&filters, " WHERE true%s", ambient.data);
+			emit_packed_chain_filter(&from, bindings, c, end_binding, filters.data);
+			appendStringInfoString(&from, " OFFSET (SELECT pg_catalog.count(*) OPERATOR(pg_catalog.*) 0"
+								   " FROM qualified)");
+		}
+	}
+	appendStringInfoString(&from, ") AS candidate ON true CROSS JOIN LATERAL (SELECT ");
+	for (int lane = 0; lane < GQL_PACKED_LANES; lane++)
+	{
+		const char *name = packed_lanes[lane];
+
+		appendStringInfo(&from, "%s%scandidate.%s", lane == 0 ? "" : ", ",
+						 clause->optional ? "COALESCE(" : "", name);
+		if (clause->optional)
+		{
+			appendStringInfoString(&from, ", ");
+			if (c != 0)
+				appendStringInfo(&from, "w.%s OPERATOR(pg_catalog.||) ", name);
+			appendStringInfo(&from, "pg_catalog.array_fill(NULL::%s, ARRAY[%d]))",
+							 types[lane], end_binding - first_binding);
+		}
+		appendStringInfo(&from, " AS %s", name);
+	}
+	if (query->optional_chain)
+	{
+		appendStringInfoString(&from, ", ");
+		if (c != 0)
+			appendStringInfoString(&from, "w.matches OPERATOR(pg_catalog.||) ");
+		appendStringInfoString(&from, "ARRAY[candidate.nodes IS NOT NULL] AS matches");
+	}
+	appendStringInfoString(&from, ") AS packed");
+	emit_packed_page_aliases(&from, bindings, c + 1, end_binding, "packed", sql->data + select_start, NULL);
+	if (c != 0 && complete_fixed_match_stages(query))
+		appendStringInfo(&from, " OFFSET (SELECT pg_catalog.count(*) OPERATOR(pg_catalog.*) 0"
+						 " FROM fixed_page%d)", c);
+	appendStringInfoString(sql, from.data);
+	pfree(ambient.data);
+	pfree(filters.data);
+	pfree(from.data);
+}
+
+static void
+emit_fixed_match_chain(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+					   GqlQueryPlan *plan, Oid graphid,
+					   int first_clause, int end_clause, int select_start)
+{
+	int			first = first_clause == 0 ? 0 : query->match_clauses[first_clause - 1].end;
+	const char *row_guard = plan->exists_scan_guard != NULL ? plan->exists_scan_guard : exists_row_guard(plan);
+	int			next_binding;
+
+	Assert(query->nmatch_clauses > 0 && !query->quantified);
+	if (query->batched_fixed_match)
+	{
+		Assert(first_clause + 1 == end_clause);
+		emit_packed_match_clause(sql, query, bindings, plan, graphid, first_clause, select_start);
+		return;
+	}
+	next_binding = fixed_prefix_bindings(bindings, first);
+	if (first_clause == 0)
+	{
+		if (row_guard != NULL)
+			appendStringInfo(sql, " FROM (SELECT 1 WHERE %s OFFSET 0) AS seed(unit)", row_guard);
+		else
+			appendStringInfoString(sql, " FROM (VALUES (1)) AS seed(unit)");
+	}
+	else
+	{
+		appendStringInfo(sql, " FROM fixed_page%d AS w", first_clause);
+		/* Later JOIN conditions can refer to every restored binding. */
+		emit_fixed_page_aliases(sql, query, bindings, first_clause, next_binding, "w", true);
+	}
+	for (int c = first_clause; c < end_clause; c++)
+	{
+		const GqlMatchClause *clause = &query->match_clauses[c];
+		const char *schema = query->patterns[first].graph->schema;
+		const char *nodes = quote_qualified_identifier(schema, "nodes");
+		const char *edges = quote_qualified_identifier(schema, "edges");
+		int			first_binding = next_binding;
+		int			match_alias = match_clause_alias(query, clause->end);
+		bool		wide = has_wide_fixed_match(query, first, clause->end);
+		bool		has_where = true;
+		bool		correlated = false;
+
+		while (next_binding < bindings->count &&
+			   binding_in_pattern_range(&bindings->entities[next_binding], first, clause->end))
+		{
+			correlated |= bindings->entities[next_binding].ambient_index != 0 ||
+				bindings->entities[next_binding].ambient_column != NULL;
+			next_binding++;
+		}
+		for (int i = first; i < clause->end; i++)
+			correlated |= query->patterns[i].ambient_path != NULL ||
+				query->patterns[i].ambient_column != NULL;
+		if (clause->has_scalar_where)
+		{
+			Assert(c == first_clause);
+			/* Qualify structural matches before evaluating WHERE and before NULL extension. */
+			appendStringInfo(sql, " %sJOIN LATERAL (WITH candidates AS MATERIALIZED (SELECT true AS matched",
+							 clause->optional ? "LEFT " : "");
+			for (int b = first_binding; b < next_binding; b++)
+			{
+				appendStringInfoString(sql, ", ");
+				emit_fixed_working_fields(sql, &bindings->entities[b], b, NULL, false);
+			}
+			appendStringInfoString(sql, " FROM (VALUES (1)) AS unit(n)");
+		}
+		else
+		{
+			/* Even a clause with no new elements can introduce a nullable path. */
+			appendStringInfo(sql, " %sJOIN %s(VALUES (true)) AS m%d(matched)",
+							 clause->optional ? "LEFT " : "", first_binding < next_binding ? "(" : "", match_alias);
+		}
+		for (int b = first_binding; b < next_binding; b++)
+		{
+			const GqlBinding *binding = &bindings->entities[b];
+
+			Assert(!binding_in_pattern_range(binding, 0, first));
+			appendStringInfoString(sql, wide && clause->has_scalar_where ? ", " : " CROSS JOIN ");
+			emit_fixed_match_source(sql, query, binding, b, first_binding, first, clause->end,
+									wide, binding->oriented_pattern != 0, nodes, edges,
+									plan->exists_scan_guard);
+		}
+		if (clause->has_scalar_where)
+		{
+			/* Correlate even a predicate that does not read any incoming variables. */
+			if (c == 0)
+				appendStringInfo(sql, " WHERE %s", row_guard != NULL ? row_guard : "true");
+			else if (clause->observe_candidate_warnings)
+			{
+				appendStringInfoString(sql, " WHERE w.qualify_ordinal OPERATOR(pg_catalog.>) 0");
+				if (row_guard != NULL)
+					appendStringInfo(sql, " AND %s", row_guard);
+			}
+			else
+				appendStringInfoString(sql, " WHERE w.present");
+		}
+		else
+		{
+			if (first_binding < next_binding)
+				appendStringInfoChar(sql, ')');
+			appendStringInfoString(sql, " ON true");
+		}
+		/* A redeclared variable must equal a material candidate, not rebind a NULL. */
+		for (int b = bindings->first_local; b < first_binding; b++)
+		{
+			const GqlBinding *binding = &bindings->entities[b];
+
+			if (binding_in_pattern_range(binding, first, clause->end) &&
+				query->match_clauses[match_clause_index(query, next_binding_pattern(binding, -1))].optional)
+				appendStringInfo(sql, " AND g%d.id IS NOT NULL", b);
+		}
+		emit_fixed_connections(sql, query, first, clause->end, -1, -1, NULL, false, &has_where);
+		{
+			GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+				.first = bindings->first_local, .end = next_binding};
+			const GqlPackedProgramSource *packed_source =
+				bindings->packed_ambient ? &packed : NULL;
+
+			emit_fixed_clause_filters(sql, query, plan, graphid, &has_where, c, c + 1, packed_source);
+			if (clause->has_scalar_where)
+			{
+				char		row[16];
+
+				snprintf(row, sizeof(row), "m%d", match_alias);
+				appendStringInfoString(sql, correlated ? "), qualified AS MATERIALIZED (" : ") ");
+				appendStringInfoString(sql, "SELECT q.* FROM candidates AS q");
+				emit_fixed_binding_aliases(sql, bindings, first_binding, next_binding, "q", false);
+				if (clause->optional)
+					appendStringInfo(sql, "%sLATERAL (SELECT q.matched) AS %s",
+									 wide ? ", " : " CROSS JOIN ", row);
+				emit_fixed_scalar_gate(sql, query, plan, c, graphid, "q.matched", packed_source);
+				if (correlated)
+				{
+					/* Join inherited identities after local WHERE and before optional fallback. */
+					appendStringInfoString(sql, ") SELECT q.* FROM qualified AS q");
+					emit_fixed_binding_aliases(sql, bindings, first_binding, next_binding, "q", false);
+					appendStringInfoString(sql, " WHERE true");
+					emit_chain_ambient_join(sql, query, bindings, plan, first, clause->end, first_binding, next_binding);
+					/* A NULL or mismatched inherited identity cannot bypass qualification. */
+					if (use_unit_return_aggregates(query))
+						appendStringInfoString(sql, " OFFSET (SELECT pg_catalog.count(*) OPERATOR(pg_catalog.*) 0"
+											 " FROM qualified)");
+				}
+				appendStringInfo(sql, ") AS %s ON true", row);
+				emit_fixed_binding_aliases(sql, bindings, first_binding, next_binding, row, c + 1 < end_clause);
+			}
+			else if (correlated)
+				emit_chain_ambient_join(sql, query, bindings, plan, first, clause->end, first_binding, next_binding);
+		}
+		first = clause->end;
+	}
+	Assert(next_binding == fixed_prefix_bindings(bindings, first));
+	if (first_clause != 0 && complete_fixed_match_stages(query))
+		/* Even a later empty join must consume the preceding working table. */
+		appendStringInfo(sql, " OFFSET (SELECT pg_catalog.count(*) OPERATOR(pg_catalog.*) 0"
+						 " FROM fixed_page%d)", first_clause);
+}
+
+static void
+emit_fixed_page_order(StringInfo sql, const List *keys, bool scalar_sort, bool request)
+{
+	ListCell   *cell;
+
+	foreach(cell, keys)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		appendStringInfo(sql, "%s sort%d", cell == list_head(keys) ? " ORDER BY" : ",",
+						 foreach_current_index(cell));
+		emit_typed_order_direction(sql, key, checked_scalar_order(key->expr, scalar_sort), request);
+	}
+}
+
+static void
+emit_fixed_page_key_inputs(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+						   GqlQueryPlan *plan, const List *keys, int nclauses, int nbindings, int keys_start)
+{
+	StringInfoData packed_inputs;
+	StringInfo	inputs = sql;
+	GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+		.row = query->batched_fixed_match ? "w" : NULL,
+		.first = bindings->first_local, .end = nbindings};
+	const GqlPackedProgramSource *packed_source =
+		packed.row != NULL || bindings->packed_ambient ? &packed : NULL;
+	ListCell   *cell;
+
+	if (keys == NIL)
+		return;
+	if (query->batched_fixed_match)
+	{
+		initStringInfo(&packed_inputs);
+		inputs = &packed_inputs;
+	}
+	else
+		emit_fixed_page_aliases(sql, query, bindings, nclauses, nbindings, "w", false);
+	foreach(cell, keys)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		if (key->expr->deferred_sort_key || !key->expr->row_scalar || !row_scalar_has_inputs(key->expr))
+			continue;
+		appendStringInfoString(inputs, " CROSS JOIN LATERAL (SELECT ");
+		emit_row_scalar_inputs(inputs, query, plan, key->expr, false, packed_source);
+		appendStringInfo(inputs, ") AS k%d(operands)", foreach_current_index(cell));
+	}
+	if (query->batched_fixed_match)
+	{
+		emit_packed_page_aliases(sql, bindings, nclauses, nbindings, "w",
+								 sql->data + keys_start, packed_inputs.data);
+		appendStringInfoString(sql, packed_inputs.data);
+		pfree(packed_inputs.data);
+	}
+}
+
+static void
+emit_fixed_page_key(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr, int index,
+					const GqlPackedProgramSource *packed)
+{
+	if (expr->deferred_sort_key)
+		emit_deferred_sort_key(sql, query, plan, expr, "w", packed);
+	else if (expr->row_scalar)
+	{
+		char		input[32];
+
+		snprintf(input, sizeof(input), "k%d.operands", index);
+		if (expr->scalar_program == NULL && expr->wide_result_sql == NULL)
+			bind_compound_args(plan, expr->compound, false);
+		emit_row_scalar(sql, expr, input);
+	}
+	else if (!emit_packed_property(sql, plan, expr, packed, false))
+		emit_expression(sql, query, plan, expr, false, NULL, -1, false);
+}
+
+static bool
+emit_packed_property_sort(StringInfo sql, const GqlBindings *bindings, GqlQueryPlan *plan,
+						  const List *keys, const char *input, const char *output,
+						  int nbindings, int stage)
+{
+	typedef struct GqlPackedSortScope
+	{
+		int			origin;
+		int			width;
+		int			offset;
+		bool		local;
+		bool		lanes[GQL_PACKED_EDGES + 1];
+	} GqlPackedSortScope;
+
+	bool		map_property = ((const GqlOrderKey *) linitial(keys))->expr->map_property;
+	bool		lanes[GQL_PACKED_EDGES + 1] = {false};
+	GqlPackedSortScope *scopes = NULL;
+	int			nscopes = 0;
+	int			total_width = 0;
+	int			count = list_length(keys);
+	int			slot_arg;
+	int			name_arg;
+	int			direction_arg;
+	int			nulls_arg;
+	Datum	   *slots;
+	Datum	   *names;
+	Datum	   *directions;
+	Datum	   *nulls;
+	ListCell   *cell;
+
+	foreach(cell, keys)
+	{
+		const GqlExpr *expr = ((const GqlOrderKey *) lfirst(cell))->expr;
+		bool		local = bindings->query->batched_fixed_match &&
+			expr->binding >= bindings->first_local && expr->binding < nbindings;
+		int			origin = local ? bindings->first_local :
+			expr->binding < bindings->first_local ? packed_ambient_origin(bindings, expr->binding) : -1;
+		GqlPackedLane lane;
+		GqlPackedSortScope *scope = NULL;
+
+		if (expr->kind != GQL_EXPR_PROPERTY || expr->row_scalar || expr->deferred_sort_key ||
+			expr->witness_arg != 0 || expr->source_column != 0 || expr->property_key_sql != NULL ||
+			expr->argument != 0 || origin < 0 ||
+			expr->map_property != map_property || (!map_property && expr->type != JSONBOID))
+		{
+			if (scopes != NULL)
+				pfree(scopes);
+			return false;
+		}
+		if (scopes == NULL)
+		{
+			int			max_scopes = 1;
+
+			for (const GqlBindings *child = bindings; child->packed_ambient; child = child->ambient)
+				max_scopes++;
+			scopes = palloc0_array(GqlPackedSortScope, max_scopes);
+		}
+		for (int s = 0; s < nscopes; s++)
+			if (scopes[s].origin == origin)
+			{
+				scope = &scopes[s];
+				break;
+			}
+		if (scope == NULL)
+		{
+			scope = &scopes[nscopes++];
+			scope->origin = origin;
+			scope->local = local;
+		}
+		lane = bindings->entities[expr->binding].node ? GQL_PACKED_NODES : GQL_PACKED_EDGES;
+		scope->width = Max(scope->width, expr->binding - origin + 1);
+		scope->lanes[lane] = true;
+		lanes[lane] = true;
+	}
+	for (int s = 0; s < nscopes; s++)
+	{
+		scopes[s].offset = total_width;
+		total_width += scopes[s].width;
+	}
+	slots = palloc_array(Datum, count);
+	names = palloc_array(Datum, count);
+	directions = palloc_array(Datum, count);
+	nulls = palloc_array(Datum, count);
+	foreach(cell, keys)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+		int			index = foreach_current_index(cell);
+		int			b = key->expr->binding;
+		int			origin = b >= bindings->first_local ? bindings->first_local :
+			packed_ambient_origin(bindings, b);
+		int			slot = 0;
+		bool		node = bindings->entities[b].node;
+
+		for (int s = 0; s < nscopes; s++)
+			if (scopes[s].origin == origin)
+			{
+				slot = scopes[s].offset + (b - origin) + 1;
+				break;
+			}
+		slots[index] = Int32GetDatum(node ? slot : -slot);
+		names[index] = CStringGetTextDatum(key->expr->property);
+		directions[index] = BoolGetDatum(key->descending);
+		nulls[index] = BoolGetDatum(key->nulls_first);
+	}
+	slot_arg = bind_value(plan, INT4ARRAYOID, PointerGetDatum(construct_array_builtin(slots, count, INT4OID)), false);
+	name_arg = bind_value(plan, TEXTARRAYOID, PointerGetDatum(construct_array_builtin(names, count, TEXTOID)), false);
+	direction_arg = bind_value(plan, BOOLARRAYOID,
+							   PointerGetDatum(construct_array(directions, count, BOOLOID, 1, true, TYPALIGN_CHAR)), false);
+	nulls_arg = bind_value(plan, BOOLARRAYOID,
+						   PointerGetDatum(construct_array(nulls, count, BOOLOID, 1, true, TYPALIGN_CHAR)), false);
+	for (int i = 0; i < count; i++)
+		pfree(DatumGetPointer(names[i]));
+	pfree(slots);
+	pfree(names);
+	pfree(directions);
+	pfree(nulls);
+
+	/* Rank each key's values, then sort by the vector of ranks in source order. */
+	appendStringInfo(sql, ", sort_rows%d AS MATERIALIZED (SELECT working, pg_catalog.row_number() OVER () AS row_id FROM %s)"
+					 ", sort_spec%d AS MATERIALIZED (SELECT * FROM ROWS FROM (pg_catalog.unnest($%d),"
+					 " pg_catalog.unnest($%d), pg_catalog.unnest($%d), pg_catalog.unnest($%d))"
+					 " WITH ORDINALITY AS s(slot, name, descending, nulls_first, priority))"
+					 ", sort_values%d AS MATERIALIZED (SELECT p.row_id, k.* FROM sort_rows%d AS p CROSS JOIN LATERAL (",
+					 stage, input, stage, slot_arg, name_arg, direction_arg, nulls_arg, stage, stage);
+	for (int lane = GQL_PACKED_NODES; lane <= GQL_PACKED_EDGES; lane++)
+	{
+		bool		node = lane == GQL_PACKED_NODES;
+		const char *type = node ?
+			(map_property ? "gql.typed_node_value" : "gql.node_value") :
+			(map_property ? "gql.typed_edge_value" : "gql.edge_value");
+
+		if (!lanes[lane])
+			continue;
+		if (!node && lanes[GQL_PACKED_NODES])
+			appendStringInfoString(sql, " UNION ALL ");
+		appendStringInfoString(sql, "SELECT s.priority, s.descending, s.nulls_first, ");
+		if (map_property)
+			appendStringInfoString(sql, "gql.get_property_scalar(g.properties, s.name)");
+		else
+			emit_property_expression(sql, "g.properties", 0, JSONBOID, false, true, "s.name");
+		/* Even a NULL-extended lane supplies a value for every key. */
+		appendStringInfo(sql, " AS value FROM sort_spec%d AS s LEFT JOIN pg_catalog.unnest(", stage);
+		if (nscopes == 1 && scopes[0].local)
+			appendStringInfo(sql, "(p.working).%s", packed_lanes[lane]);
+		else
+		{
+			for (int s = 0; s < nscopes; s++)
+			{
+				const GqlPackedSortScope *scope = &scopes[s];
+
+				if (s != 0)
+					appendStringInfoString(sql, " OPERATOR(pg_catalog.||) ");
+				if (!scope->lanes[lane])
+					appendStringInfo(sql, "pg_catalog.array_fill(NULL::%s, ARRAY[%d])", type, scope->width);
+				else if (scope->local)
+					appendStringInfo(sql, "COALESCE((p.working).%s[1:%d], "
+									 "pg_catalog.array_fill(NULL::%s, ARRAY[%d]))",
+									 packed_lanes[lane], scope->width, type, scope->width);
+				else
+					appendStringInfo(sql, "COALESCE(" GQL_PACKED_CAPTURE_ALIAS ".%s[1:%d], "
+									 "pg_catalog.array_fill(NULL::%s, ARRAY[%d]))",
+									 scope->origin, packed_lanes[lane], scope->width, type, scope->width);
+			}
+		}
+		appendStringInfo(sql, ") WITH ORDINALITY AS g"
+						 " ON s.slot OPERATOR(pg_catalog.=) %sg.ordinality"
+						 " WHERE s.slot OPERATOR(pg_catalog.%c) 0",
+						 node ? "" : "OPERATOR(pg_catalog.-) ", node ? '>' : '<');
+	}
+	pfree(scopes);
+	appendStringInfo(sql, ") AS k), sort_vectors%d AS (SELECT row_id, pg_catalog.array_agg(key_rank ORDER BY priority) AS ranks"
+					 " FROM (SELECT row_id, priority, CASE WHEN value IS NULL THEN"
+					 " CASE WHEN nulls_first THEN '-9223372036854775808'::pg_catalog.int8"
+					 " ELSE '9223372036854775807'::pg_catalog.int8 END ELSE"
+					 " (CASE WHEN descending THEN -1 ELSE 1 END) OPERATOR(pg_catalog.*)"
+					 " pg_catalog.dense_rank() OVER key_order END AS key_rank,"
+					 " gql._distinct_scalar_domain(value, true) OVER (PARTITION BY priority) AS domain"
+					 " FROM sort_values%d WINDOW key_order AS (PARTITION BY priority ORDER BY value",
+					 stage, stage);
+	emit_scalar_sort_operator(sql, false, true);
+	appendStringInfo(sql, ")) AS k WHERE k.domain IS NOT NULL GROUP BY row_id)"
+					 ", %s AS MATERIALIZED (SELECT p.working, pg_catalog.row_number() OVER (ORDER BY r.ranks) AS ordinal"
+					 " FROM sort_rows%d AS p JOIN sort_vectors%d AS r ON p.row_id OPERATOR(pg_catalog.=) r.row_id)",
+					 output, stage, stage);
+	return true;
+}
+
+static void
+emit_fixed_sort_batches(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+						GqlQueryPlan *plan, const List *keys, const char *input, const char *output,
+						int nclauses, int nbindings, int stage)
+{
+	bool		scalar_sort = fixed_scalar_order(query);
+	GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+		.row = query->batched_fixed_match ? "w" : NULL,
+		.first = bindings->first_local, .end = nbindings};
+	const GqlPackedProgramSource *source =
+		packed.row != NULL || bindings->packed_ambient ? &packed : NULL;
+	int			end = list_length(keys);
+	bool		has_ordinal = false;
+	char		prior[48];
+
+	/* Rank the least significant batch first and use its order to break ties. */
+	strlcpy(prior, input, sizeof(prior));
+	while (end > 0)
+	{
+		int			first = Max(0, end - GQL_FIXED_SORT_BATCH_SIZE);
+		List	   *batch = NIL;
+		ListCell   *cell;
+		char		keyed[48];
+		char		rank[48];
+		int			keys_start;
+
+		for_each_from(cell, keys, first)
+		{
+			if (foreach_current_index(cell) == end)
+				break;
+			batch = lappend(batch, lfirst(cell));
+		}
+		snprintf(keyed, sizeof(keyed), "sort_keys%d_%d", stage, first);
+		if (first == 0)
+			strlcpy(rank, output, sizeof(rank));
+		else
+			snprintf(rank, sizeof(rank), "sort_rank%d_%d", stage, first);
+		appendStringInfo(sql, ", %s AS MATERIALIZED (SELECT p.working%s", keyed,
+						 has_ordinal ? ", p.ordinal" : "");
+		keys_start = sql->len;
+		foreach(cell, batch)
+		{
+			const GqlOrderKey *key = lfirst(cell);
+			int			index = foreach_current_index(cell);
+
+			appendStringInfoString(sql, ", ");
+			emit_fixed_page_key(sql, query, plan, key->expr, index, source);
+			appendStringInfo(sql, " AS sort%d", index);
+		}
+		appendStringInfo(sql, " FROM %s AS p CROSS JOIN LATERAL (SELECT (p.working).*) AS w", prior);
+		emit_fixed_page_key_inputs(sql, query, bindings, plan, batch, nclauses, nbindings, keys_start);
+		appendStringInfo(sql, "), %s AS MATERIALIZED (SELECT working, pg_catalog.row_number() OVER (", rank);
+		emit_fixed_page_order(sql, batch, scalar_sort, plan->request_semantics);
+		if (has_ordinal)
+			appendStringInfoString(sql, ", ordinal");
+		appendStringInfo(sql, ") AS ordinal FROM %s", keyed);
+		if (scalar_sort && has_checked_order_key(batch, true))
+			emit_order_domain_check_from(sql, batch, NULL, keyed, 0);
+		appendStringInfoChar(sql, ')');
+		strlcpy(prior, rank, sizeof(prior));
+		list_free(batch);
+		has_ordinal = true;
+		end = first;
+	}
+}
+
+static void
+emit_fixed_ranked_page(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+					   GqlQueryPlan *plan, const List *keys, const char *input, const char *output,
+					   int nclauses, int nbindings, int stage)
+{
+	bool		scalar_sort = fixed_scalar_order(query);
+	bool		check_domains = check_order_domains(query, keys, NULL);
+	GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+		.row = query->batched_fixed_match ? "w" : NULL,
+		.first = bindings->first_local, .end = nbindings};
+	const GqlPackedProgramSource *source =
+		packed.row != NULL || bindings->packed_ambient ? &packed : NULL;
+	int			keys_start;
+	ListCell   *cell;
+	char		keyed[32];
+
+	if (request_reference_diagnostics(query) && list_length(keys) > GQL_FIXED_SORT_BATCH_THRESHOLD)
+	{
+		if ((!query->batched_fixed_match && !bindings->packed_ambient) || !scalar_sort ||
+			!emit_packed_property_sort(sql, bindings, plan, keys, input, output, nbindings, stage))
+			emit_fixed_sort_batches(sql, query, bindings, plan, keys, input, output,
+									nclauses, nbindings, stage);
+		return;
+	}
+	if (check_domains)
+	{
+		snprintf(keyed, sizeof(keyed), "keyed%d", stage);
+		appendStringInfo(sql, ", %s AS MATERIALIZED (SELECT p.working", keyed);
+		keys_start = sql->len;
+		foreach(cell, keys)
+		{
+			const GqlOrderKey *key = lfirst(cell);
+			int			index = foreach_current_index(cell);
+
+			appendStringInfoString(sql, ", ");
+			emit_fixed_page_key(sql, query, plan, key->expr, index, source);
+			appendStringInfo(sql, " AS sort%d", index);
+		}
+		appendStringInfo(sql, " FROM %s AS p CROSS JOIN LATERAL (SELECT (p.working).*) AS w", input);
+		emit_fixed_page_key_inputs(sql, query, bindings, plan, keys, nclauses, nbindings, keys_start);
+		appendStringInfoChar(sql, ')');
+	}
+	appendStringInfo(sql, ", %s AS MATERIALIZED (SELECT p.working, pg_catalog.row_number() OVER (", output);
+	keys_start = sql->len;
+	if (check_domains)
+		emit_fixed_page_order(sql, keys, scalar_sort, plan->request_semantics);
+	else
+		foreach(cell, keys)
+		{
+			const GqlOrderKey *key = lfirst(cell);
+
+			appendStringInfoString(sql, cell == list_head(keys) ? "ORDER BY " : ", ");
+			emit_fixed_page_key(sql, query, plan, key->expr, foreach_current_index(cell), source);
+			emit_typed_order_direction(sql, key, checked_scalar_order(key->expr, scalar_sort),
+									   plan->request_semantics);
+		}
+	appendStringInfo(sql, ") AS ordinal FROM %s AS p", check_domains ? keyed : input);
+	if (check_domains)
+		emit_order_domain_check(sql, keys, NULL, keyed);
+	else if (keys != NIL)
+	{
+		appendStringInfoString(sql, " CROSS JOIN LATERAL (SELECT (p.working).*) AS w");
+		emit_fixed_page_key_inputs(sql, query, bindings, plan, keys, nclauses, nbindings, keys_start);
+	}
+	appendStringInfoChar(sql, ')');
+}
+
+static void
+emit_fixed_ranked_pages(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+						GqlQueryPlan *plan, const GqlPageClause *first, const GqlPageClause *end,
+						bool continued, const GqlResultWindow *first_window,
+						int nclauses, int nbindings, int arg_offset, bool result)
+{
+	int			stage = 0;
+	char		input[32] = "working_seed";
+
+	for (const GqlPageClause *page = first; page != end; page = page->next, stage++)
+	{
+		GqlResultWindow window;
+		char		ranked[32];
+
+		if (stage == 0 && first_window != NULL)
+			window = *first_window;
+		else
+			resolve_window(page, &window, plan);
+		if (page->order_by == NIL && (continued || stage > 0))
+			strlcpy(ranked, input, sizeof(ranked));
+		else
+		{
+			snprintf(ranked, sizeof(ranked), "ranked%d", stage);
+			emit_fixed_ranked_page(sql, query, bindings, plan, page->order_by, input, ranked,
+								   nclauses, nbindings, stage);
+		}
+		if (page->offset == NULL && page->limit == NULL)
+		{
+			strlcpy(input, ranked, sizeof(input));
+			continue;
+		}
+		snprintf(input, sizeof(input), "paged%d", stage);
+		appendStringInfo(sql, ", %s AS MATERIALIZED (SELECT working, ordinal FROM %s ORDER BY ordinal",
+						 input, ranked);
+		/* Even a zero limit must consume the sort on the current working table. */
+		if (page->limit != NULL || window_has_page_error(&window))
+			emit_completed_window(sql, page, &window, plan, arg_offset, ranked);
+		else
+			emit_window(sql, page, &window, plan, arg_offset);
+		appendStringInfoChar(sql, ')');
+	}
+	if (result)
+		appendStringInfo(sql, " SELECT (working).*, ordinal AS page_ordinal FROM %s", input);
+	else
+		appendStringInfo(sql, " SELECT (working).* FROM %s ORDER BY ordinal", input);
+}
+
+static void
+emit_fixed_page_sequence(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+						 GqlQueryPlan *plan, const GqlPageClause *first, int nclauses, int nbindings)
+{
+	appendStringInfo(sql, "), fixed_page%d AS MATERIALIZED (WITH working_seed AS ("
+					 "SELECT w AS working FROM fixed_qualified%d AS w)", nclauses, nclauses);
+	emit_fixed_ranked_pages(sql, query, bindings, plan, first, NULL, false, NULL,
+							nclauses, nbindings, 0, false);
+}
+
+static int
+emit_fixed_match_stages(StringInfo sql, GqlQuery *query, const GqlBindings *bindings,
+						GqlQueryPlan *plan, Oid graphid)
+{
+	int			first = 0;
+	bool		complete = complete_fixed_match_stages(query);
+	bool		scalar_sort = fixed_scalar_order(query);
+	bool		buffer_chain = wide_fixed_chain(query) && can_buffer_read_pages(plan);
+
+	for (int c = 0; c < query->nmatch_clauses - 1; c++)
+	{
+		const GqlMatchClause *clause = &query->match_clauses[c];
+		const GqlPageClause *page = &clause->page_after;
+		bool		rank_page = page->next != NULL || check_order_domains(query, page->order_by, NULL) ||
+			(query->batched_fixed_match && page->order_by != NIL) ||
+			(request_reference_diagnostics(query) && list_length(page->order_by) > GQL_FIXED_SORT_BATCH_THRESHOLD);
+		bool		next_scalar = query->match_clauses[c + 1].has_scalar_where;
+		bool		drain;
+		bool		store_keys;
+		bool		drain_sort;
+		GqlResultWindow window;
+		StringInfoData keyed_from;
+		ListCell   *cell;
+		bool		strict;
+		int			nbindings;
+		int			select_start;
+
+		if (!query->batched_fixed_match && !gql_has_page(page) && !clause->has_scalar_where && !next_scalar)
+			continue;
+		resolve_window(page, &window, plan);
+		drain = (page->limit != NULL && complete) || window_has_page_error(&window);
+		store_keys = drain && page->order_by != NIL;
+		drain_sort = store_keys && has_checked_order_key(page->order_by, scalar_sort);
+		strict = rank_page || drain || (complete && first != 0 && gql_has_page(page));
+		nbindings = query->batched_fixed_match ? query->patterns[clause->end].nodes[0].binding :
+			fixed_prefix_bindings(bindings, clause->end);
+		foreach(cell, page->order_by)
+		{
+			const GqlOrderKey *key = lfirst(cell);
+
+			strict |= key->expr->row_scalar || key->expr->deferred_sort_key || key->expr->kind == GQL_EXPR_PROPERTY;
+		}
+		select_start = sql->len;
+		appendStringInfo(sql, "%s fixed_%s%d AS MATERIALIZED (SELECT ",
+						 first == 0 ? "WITH" : ",", strict ? "qualified" : "page", c + 1);
+		emit_fixed_fields(sql, query, bindings, c + 1, nbindings,
+						  query->batched_fixed_match ? "packed" : NULL, false);
+		if (next_scalar)
+		{
+			/* Memoize must not share a warning-producing MATCH across incoming rows. */
+			if (query->match_clauses[c + 1].observe_candidate_warnings)
+				appendStringInfoString(sql, ", pg_catalog.row_number() OVER () AS qualify_ordinal");
+			else
+				appendStringInfoString(sql, ", true AS present");
+		}
+		emit_fixed_match_chain(sql, query, bindings, plan, graphid, first, c + 1, select_start);
+		if (can_buffer_read_pages(plan) && wide_page_sequence(page))
+		{
+			StringInfoData fields;
+			const char *nested_limit = plan->initial_match_limit;
+
+			initStringInfo(&fields);
+			emit_fixed_fields(&fields, query, bindings, c + 1, nbindings, "p", false);
+			if (next_scalar)
+				appendStringInfoString(&fields, query->match_clauses[c + 1].observe_candidate_warnings ?
+									   ", p.qualify_ordinal" : ", p.present");
+			if (plan->empty_initial_input)
+				appendStringInfoString(sql, " LIMIT 0");
+			appendStringInfo(sql, "), working_seed AS MATERIALIZED (SELECT w AS working"
+							 " FROM fixed_qualified%d AS w", c + 1);
+			if (nested_limit != NULL)
+			{
+				appendStringInfo(sql, " LIMIT (%s)", nested_limit);
+				plan->initial_match_limit = NULL;
+			}
+			appendStringInfoChar(sql, ')');
+			plan_read_page_batches(sql, query, plan, bindings, page, &window, c + 1, nbindings, fields.data);
+			pfree(fields.data);
+			appendStringInfo(sql, "WITH fixed_page%d AS MATERIALIZED (SELECT * FROM " GQL_READ_INPUT
+							 " ORDER BY page_ordinal) ", c + 1);
+			first = c + 1;
+			continue;
+		}
+		if (rank_page)
+		{
+			emit_fixed_page_sequence(sql, query, bindings, plan, page, c + 1, nbindings);
+			appendStringInfoChar(sql, ')');
+			goto finish_stage;
+		}
+		if (strict)
+		{
+			StringInfo	from = sql;
+
+			/* Keep the page above qualification and any prior-stage dependency. */
+			appendStringInfo(sql, "), fixed_%s%d AS MATERIALIZED (SELECT w.*",
+							 store_keys ? "keyed" : "page", c + 1);
+			if (store_keys)
+			{
+				initStringInfo(&keyed_from);
+				from = &keyed_from;
+			}
+			appendStringInfo(from, " FROM fixed_qualified%d AS w", c + 1);
+			emit_fixed_page_key_inputs(from, query, bindings, plan, page->order_by, c + 1, nbindings, 0);
+		}
+		foreach(cell, page->order_by)
+		{
+			const GqlOrderKey *key = lfirst(cell);
+			GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+				.first = bindings->first_local, .end = nbindings};
+
+			appendStringInfoString(sql, store_keys || cell != list_head(page->order_by) ? ", " : " ORDER BY ");
+			emit_fixed_page_key(sql, query, plan, key->expr, foreach_current_index(cell),
+								bindings->packed_ambient ? &packed : NULL);
+			if (store_keys)
+				appendStringInfo(sql, " AS sort%d", foreach_current_index(cell));
+			else
+				emit_typed_order_direction(sql, key, checked_scalar_order(key->expr, scalar_sort),
+										   plan->request_semantics);
+		}
+		if (drain)
+		{
+			char		input[24];
+
+			snprintf(input, sizeof(input), "fixed_%s%d", store_keys ? "keyed" : "qualified", c + 1);
+			if (store_keys)
+			{
+				appendStringInfoString(sql, keyed_from.data);
+				pfree(keyed_from.data);
+				if (drain_sort)
+				{
+					appendStringInfo(sql, "), fixed_ordered%d AS MATERIALIZED (SELECT * FROM %s", c + 1, input);
+					emit_fixed_page_order(sql, page->order_by, scalar_sort, plan->request_semantics);
+					snprintf(input, sizeof(input), "fixed_ordered%d", c + 1);
+				}
+				appendStringInfo(sql, "), fixed_page%d AS MATERIALIZED (SELECT * FROM %s", c + 1, input);
+				emit_fixed_page_order(sql, page->order_by, scalar_sort, plan->request_semantics);
+			}
+			emit_completed_window(sql, page, &window, plan, 0, input);
+		}
+		else
+			emit_window(sql, page, &window, plan, 0);
+		appendStringInfoChar(sql, ')');
+
+finish_stage:
+		first = c + 1;
+		if (buffer_chain && first % GQL_FIXED_CHAIN_BATCH_SIZE == 0)
+		{
+			/* Keep the SQL planner's CTE work bounded independently of the chain length. */
+			appendStringInfo(sql, " SELECT * FROM fixed_page%d", first);
+			if (plan->empty_initial_input)
+				appendStringInfoString(sql, " LIMIT 0");
+			else if (plan->initial_match_limit != NULL)
+			{
+				appendStringInfo(sql, " LIMIT (%s)", plan->initial_match_limit);
+				plan->initial_match_limit = NULL;
+			}
+			plan->read_batches = lappend(plan->read_batches, sql->data);
+			initStringInfo(sql);
+			appendStringInfo(sql, "WITH fixed_page%d AS MATERIALIZED (SELECT * FROM " GQL_READ_INPUT ") ", first);
+		}
+	}
+	if (first != 0)
+		appendStringInfoChar(sql, ' ');
+	return first;
 }
 
 typedef struct GqlFixedClosure
@@ -8687,7 +30152,7 @@ estimated_label_rows(const GqlLabelFilter *label, double rows, const AttStatsSlo
 		return 0;
 	name = CStringGetTextDatum(linitial(label->names));
 	for (int i = 0; i < Min(slot->nvalues, slot->nnumbers); i++)
-		if (DatumGetBool(DirectFunctionCall2Coll(texteq, slot->stacoll, name, slot->values[i])))
+		if (DatumGetBool(DirectFunctionCall2Coll(texteq, C_COLLATION_OID, name, slot->values[i])))
 		{
 			estimate = rows * slot->numbers[i];
 			break;
@@ -8840,13 +30305,15 @@ typedef struct GqlFixedAggregateIndexes
 } GqlFixedAggregateIndexes;
 
 static GqlFixedAggregateIndexes
-fixed_aggregate_indexes(Oid edges, const char *endpoint)
+fixed_aggregate_indexes(Oid edges, const char *endpoint, bool index_edge_labels)
 {
 	Relation	relation = table_open(edges, AccessShareLock);
 	AttrNumber	label = get_attnum(edges, "label");
 	AttrNumber	source = get_attnum(edges, "source");
 	AttrNumber	target = get_attnum(edges, "target");
 	AttrNumber	probe = endpoint == NULL ? InvalidAttrNumber : get_attnum(edges, endpoint);
+	Oid			label_collation = index_edge_labels && AttributeNumberIsValid(label) ?
+		TupleDescAttr(RelationGetDescr(relation), label - 1)->attcollation : C_COLLATION_OID;
 	List	   *indexes = RelationGetIndexList(relation);
 	ListCell   *cell;
 	GqlFixedAggregateIndexes found = {0};
@@ -8864,7 +30331,7 @@ fixed_aggregate_indexes(Oid edges, const char *endpoint)
 
 			if (probe != InvalidAttrNumber && first == probe)
 				found.endpoint = true;
-			if (first == label)
+			if (AttributeNumberIsValid(label) && first == label && index->rd_indcollation[0] == label_collation)
 			{
 				bool		has_source = false;
 				bool		has_target = false;
@@ -8887,29 +30354,126 @@ fixed_aggregate_indexes(Oid edges, const char *endpoint)
 }
 
 static bool
-fixed_aggregate_simple_nodes(Oid edges)
+fixed_primary_id(Relation relation, bool only_primary)
 {
-	Oid			nodes = get_relname_relid("nodes", get_rel_namespace(edges));
-	Relation	relation = table_open(nodes, AccessShareLock);
-	List	   *indexes = RelationGetIndexList(relation);
+	List	   *indexes = only_primary ? RelationGetIndexList(relation) : NIL;
 	bool		simple = false;
 
 	/* Keep array containment available to application-defined indexes. */
-	if (list_length(indexes) == 1 && !relation->rd_rel->relhassubclass)
+	if (!relation->rd_rel->relhassubclass && (!only_primary || list_length(indexes) == 1))
 	{
-		Relation	pkey = try_index_open(linitial_oid(indexes), AccessShareLock);
+		Oid			primary = RelationGetPrimaryKeyIndex(relation, false);
+		Relation	pkey = OidIsValid(primary) ? try_index_open(primary, AccessShareLock) : NULL;
 
 		if (pkey != NULL)
 		{
 			simple = pkey->rd_index->indisprimary && pkey->rd_index->indisvalid &&
 				!pkey->rd_index->indcheckxmin && pkey->rd_index->indimmediate &&
 				pkey->rd_index->indnkeyatts == 1 &&
-				pkey->rd_index->indkey.values[0] == get_attnum(nodes, "id");
+				pkey->rd_index->indkey.values[0] == get_attnum(RelationGetRelid(relation), "id");
 			index_close(pkey, AccessShareLock);
 		}
 	}
 	list_free(indexes);
-	table_close(relation, AccessShareLock);
+	return simple;
+}
+
+static bool
+unsafe_fixed_policy(Node *node, void *context)
+{
+	if (node == NULL || IsA(node, Const))
+		return false;
+	if (IsA(node, Var))
+	{
+		const Var  *var = castNode(Var, node);
+		TupleDesc	desc = context;
+
+		return var->varno != 1 || var->varlevelsup != 0 ||
+			var->varattno <= 0 || var->varattno > desc->natts ||
+			TupleDescAttr(desc, var->varattno - 1)->attgenerated == ATTRIBUTE_GENERATED_VIRTUAL;
+	}
+	if (IsA(node, ArrayExpr))
+	{
+		const ArrayExpr *array = castNode(ArrayExpr, node);
+
+		if (array->array_typeid != TEXTARRAYOID || array->multidims)
+			return true;
+	}
+	else if (IsA(node, OpExpr))
+	{
+		const OpExpr *op = castNode(OpExpr, node);
+		Oid			function = get_opcode(op->opno);
+
+		switch (function)
+		{
+			case F_BOOLEQ:
+			case F_BOOLNE:
+				break;
+			case F_ARRAYCONTAINS:
+			case F_ARRAY_EQ:
+				if (list_length(op->args) != 2 || exprType(linitial(op->args)) != TEXTARRAYOID ||
+					exprType(lsecond(op->args)) != TEXTARRAYOID)
+					return true;
+				/* fall through */
+			case F_TEXTEQ:
+			case F_TEXTNE:
+				if (!OidIsValid(op->inputcollid) || !get_collation_isdeterministic(op->inputcollid))
+					return true;
+				break;
+			default:
+				return true;
+		}
+	}
+	else if (!IsA(node, BoolExpr) && !IsA(node, NullTest) && !IsA(node, BooleanTest) &&
+			 !IsA(node, CollateExpr) && !IsA(node, RelabelType) && !IsA(node, List))
+		return true;
+	return expression_tree_walker(node, unsafe_fixed_policy, context);
+}
+
+static bool
+fixed_seek_policies(Relation relation)
+{
+	if (check_enable_rls(RelationGetRelid(relation), InvalidOid, true) != RLS_ENABLED)
+		return true;
+	if (!row_security || row_security_policy_hook_permissive != NULL ||
+		row_security_policy_hook_restrictive != NULL)
+		return false;
+	if (relation->rd_rsdesc != NULL)
+	{
+		ListCell   *cell;
+
+		foreach(cell, relation->rd_rsdesc->policies)
+		{
+			const RowSecurityPolicy *policy = lfirst(cell);
+
+			/* The seeks still apply RLS; only total, row-local filters permit reuse. */
+			if ((policy->polcmd == ACL_SELECT_CHR || policy->polcmd == '*') &&
+				unsafe_fixed_policy((Node *) policy->qual, RelationGetDescr(relation)))
+				return false;
+		}
+	}
+	return true;
+}
+
+static bool
+fixed_seek_relation(Oid oid)
+{
+	Relation	relation = table_open(oid, AccessShareLock);
+	bool		eligible = get_atttype(oid, get_attnum(oid, "id")) == gql_type_oid("graphid") &&
+		fixed_primary_id(relation, false) && fixed_seek_policies(relation);
+
+	/* Pin the table definition and its policies through execution. */
+	table_close(relation, eligible ? NoLock : AccessShareLock);
+	return eligible;
+}
+
+static bool
+fixed_aggregate_simple_nodes(Oid edges)
+{
+	Relation	nodes = table_open(get_relname_relid("nodes", get_rel_namespace(edges)), AccessShareLock);
+	bool		simple = fixed_primary_id(nodes, true);
+
+	table_close(nodes, AccessShareLock);
 	return simple;
 }
 
@@ -9145,7 +30709,7 @@ emit_fixed_cycle_count(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 	{
 		appendStringInfo(sql, "SELECT LEAST(g%d.id, g%d.id), GREATEST(g%d.id, g%d.id), true",
 						 closure.left, closure.right, closure.left, closure.right);
-		emit_fixed_match(sql, query, bindings->entities, bindings->count, plan,
+		emit_fixed_match(sql, query, bindings, bindings->count, plan,
 						 graph, graphid, -1, -1, false, edge);
 	}
 	appendStringInfo(sql, " UNION ALL SELECT LEAST(g%d.source, g%d.target),"
@@ -9194,7 +30758,8 @@ fixed_count_star(const GqlQuery *query, const GqlBindings *bindings, GqlFixedSpo
 			int			a = pattern->nodes[j].binding;
 			int			b = pattern->nodes[j + 1].binding;
 
-			if (a == b || edge->direction == GQL_EDGE_EITHER || edge->predicate != NULL ||
+			if (count == GQL_QUERY_MAX_EDGE_TERMS ||
+				a == b || edge->direction == GQL_EDGE_EITHER || edge->predicate != NULL ||
 				used[edge->binding])
 				return 0;
 			used[edge->binding] = true;
@@ -9299,10 +30864,11 @@ emit_fixed_star_count(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 						 label, incoming ? "true" : "false", leaf_labels, i);
 	}
 	appendStringInfo(sql, ") AS arm(label, incoming, labels, branch)"
-					 " ON e.label OPERATOR(pg_catalog.=) arm.label"
+					 " ON e.label%s OPERATOR(pg_catalog.=) arm.label"
 					 " JOIN %s AS v ON v.id OPERATOR(gql.=) (CASE WHEN arm.incoming THEN e.source ELSE e.target END)"
 					 " WHERE v.labels COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.@>) arm.labels"
-					 " GROUP BY 1) AS w JOIN %s AS h ON h.id OPERATOR(gql.=) w.hub", node_table, node_table);
+					 " GROUP BY 1) AS w JOIN %s AS h ON h.id OPERATOR(gql.=) w.hub",
+					 label_collation_sql(false, plan->index_edge_labels), node_table, node_table);
 	for (int i = 0; i < count; i++)
 		appendStringInfo(sql, "%s w.n%d OPERATOR(pg_catalog.>) 0", i == 0 ? " WHERE" : " AND", i);
 	return true;
@@ -9422,7 +30988,8 @@ fixed_chain_count_direction(const GqlQuery *query, const GqlBindings *bindings, 
 	double		backward = 0;
 	bool		broad = true;
 
-	if (last < 4 || query->npatterns != 1 || bindings->count != 2 * last + 1 ||
+	if (last < 4 || last > GQL_QUERY_MAX_EDGE_TERMS ||
+		query->npatterns != 1 || bindings->count != 2 * last + 1 ||
 		!fixed_scalar_count(query) || query->where != NULL ||
 		(pattern->path_mode != GQL_PATH_UNSPECIFIED && pattern->path_mode != GQL_PATH_WALK) ||
 		pattern->selector != GQL_SELECT_ALL_PATHS || pattern->local_modes != NIL)
@@ -9587,12 +31154,12 @@ fixed_count_leaf(const GqlQuery *query, const GqlQueryPlan *plan, const GqlBindi
 }
 
 static void
-emit_fixed_path_candidates(StringInfo sql, GqlQuery *query, const GqlBinding *bindings,
+emit_fixed_path_candidates(StringInfo sql, GqlQuery *query, const GqlBindings *scope,
 						   int nbindings, GqlQueryPlan *plan, const char *graph, Oid graphid,
 						   int index, bool first_path)
 {
+	const GqlBinding *bindings = scope->entities;
 	const GqlPattern *pattern = &query->patterns[index];
-	unsigned int mask = 1U << index;
 	int64		limit = fixed_selector_limit(pattern);
 	bool		first = true;
 
@@ -9604,7 +31171,7 @@ emit_fixed_path_candidates(StringInfo sql, GqlQuery *query, const GqlBinding *bi
 	{
 		const GqlBinding *binding = &bindings[i];
 
-		if (!(binding->patterns & mask))
+		if (!binding_in_pattern(binding, index))
 			continue;
 		appendStringInfo(sql, "%sg%d.id AS id%d", first ? "" : ", ", i, i);
 		first = false;
@@ -9623,7 +31190,7 @@ emit_fixed_path_candidates(StringInfo sql, GqlQuery *query, const GqlBinding *bi
 			appendStringInfo(sql, "%sg%d.id", i == 0 ? "" : ", ", pattern->edges[i].binding);
 		appendStringInfoString(sql, ") AS path_rank");
 	}
-	emit_fixed_match(sql, query, bindings, nbindings, plan, graph, graphid, -1, index, false, -1);
+	emit_fixed_match(sql, query, scope, nbindings, plan, graph, graphid, -1, index, false, -1);
 	if (limit == 0)
 		appendStringInfoString(sql, " LIMIT 0");
 	else if (limit > 0)
@@ -9651,9 +31218,12 @@ emit_cross_path_edge_distinctness(StringInfo sql, const GqlQuery *query, bool *h
 }
 
 static void
-emit_fixed_selected_match(StringInfo sql, GqlQuery *query, const GqlBinding *bindings,
+emit_fixed_selected_match(StringInfo sql, GqlQuery *query, const GqlBindings *scope,
 						  int nbindings, GqlQueryPlan *plan, const char *graph, Oid graphid)
 {
+	const GqlBinding *bindings = scope->entities;
+	GqlPackedProgramSource packed = {.scope = scope, .bindings = bindings,
+		.first = scope->first_local, .end = nbindings};
 	unsigned int selected = 0;
 	bool		has_where = false;
 	ListCell   *cell;
@@ -9663,21 +31233,21 @@ emit_fixed_selected_match(StringInfo sql, GqlQuery *query, const GqlBinding *bin
 		if (plan->counted_pair)
 			emit_counted_pair(sql, query, plan, graph, graphid);
 		else
-			emit_fixed_match(sql, query, bindings, nbindings, plan, graph, graphid, -1, -1, false, -1);
+			emit_fixed_match(sql, query, scope, nbindings, plan, graph, graphid, -1, -1, false, -1);
 		return;
 	}
 	for (int n = 0; n < query->npatterns; n++)
 	{
 		int			p = next_path_in_dependency_order(query, selected, 0);
 
-		emit_fixed_path_candidates(sql, query, bindings, nbindings, plan, graph, graphid, p, n == 0);
+		emit_fixed_path_candidates(sql, query, scope, nbindings, plan, graph, graphid, p, n == 0);
 		selected |= 1U << p;
 		/* Keep the same owner of each shared binding regardless of selection order. */
 		for (int i = 0; i < nbindings; i++)
 		{
 			const GqlBinding *binding = &bindings[i];
 
-			if (pg_rightmost_one_pos32(binding->patterns) != p)
+			if (next_binding_pattern(binding, -1) != p)
 				continue;
 			appendStringInfo(sql, " CROSS JOIN LATERAL (SELECT s%d.id%d AS id", p, i);
 			if (binding->properties)
@@ -9691,15 +31261,16 @@ emit_fixed_selected_match(StringInfo sql, GqlQuery *query, const GqlBinding *bin
 	}
 	for (int i = 0; i < nbindings; i++)
 	{
-		int			owner = pg_rightmost_one_pos32(bindings[i].patterns);
+		const GqlBinding *binding = &bindings[i];
+		int			owner = next_binding_pattern(binding, -1);
+		int			p = owner;
 
-		for (int p = owner + 1; p < query->npatterns; p++)
-			if (bindings[i].patterns & (1U << p))
-			{
-				appendStringInfo(sql, "%s s%d.id%d OPERATOR(gql.=) g%d.id",
-								 has_where ? " AND" : " WHERE", p, i, i);
-				has_where = true;
-			}
+		while (p >= 0 && (p = next_binding_pattern(binding, p)) >= 0)
+		{
+			appendStringInfo(sql, "%s s%d.id%d OPERATOR(gql.=) g%d.id",
+							 has_where ? " AND" : " WHERE", p, i, i);
+			has_where = true;
+		}
 	}
 	/* Within-path uniqueness was checked in each candidate subquery. */
 	if (query->match_mode == GQL_MATCH_DIFFERENT_EDGES)
@@ -9710,7 +31281,8 @@ emit_fixed_selected_match(StringInfo sql, GqlQuery *query, const GqlBinding *bin
 		emit_predicate(sql, query, plan, lfirst(cell), graphid, false, -1);
 		has_where = true;
 	}
-	emit_fixed_where(sql, query, plan, graphid, has_where);
+	emit_fixed_where(sql, query, plan, query->where, graphid, &has_where,
+					 scope->packed_ambient ? &packed : NULL);
 }
 
 static bool
@@ -9774,7 +31346,7 @@ needs_quantified_write_batch(const GqlQuery *query, const GqlBindings *bindings)
 		if (expr->kind == GQL_EXPR_COMPOUND)
 			return true;
 		if (expr->variable == NULL ||
-			(aggregate && expr->kind != GQL_EXPR_VARIABLE && !group_member_kind(expr->kind)))
+			(aggregate && expr->kind != GQL_EXPR_VARIABLE && !gql_is_group_member_kind(expr->kind)))
 			continue;
 		binding = find_entity(bindings, expr->variable);
 		if (binding >= 0 && bindings->entities[binding].scope != GQL_BIND_SINGLETON)
@@ -9784,18 +31356,136 @@ needs_quantified_write_batch(const GqlQuery *query, const GqlBindings *bindings)
 }
 
 
-GqlQueryPlan *
-gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
-			   bool chunk_expand, bool shortest_bfs, bool layer_expand,
-			   bool fixed_cycle_count, bool fixed_leaf_count)
+static GqlQueryPlan *plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
+								bool empty_initial_input, bool chunk_expand, bool shortest_bfs, bool layer_expand,
+								bool fixed_cycle_count, bool fixed_leaf_count, GqlQueryPlan *argument_plan,
+								TupleDesc request_result);
+
+static const char *
+plan_select_input(GqlQuery *query, GqlBindings *ambient, GqlQueryPlan *plan,
+				  Oid graphid, bool packed_ambient)
+{
+	GqlQuery   *input = query->select_input;
+	GqlGraphRef *working = &query->working_graph;
+	ListCell   *cell;
+	const char *sql;
+
+	check_stack_depth();
+	if (query->select_input_graph != NULL)
+	{
+		check_select_graph_scope(query, ambient, query->select_input_graph, 0);
+		resolve_graph_ref(query, query->select_input_graph, working);
+		working = query->select_input_graph;
+	}
+	foreach(cell, input->projections)
+	{
+		GqlExpr    *expr = lfirst(cell);
+
+		if (expr->alias == NULL && expr->kind == GQL_EXPR_VARIABLE)
+			expr->alias = expr->variable;
+	}
+	if (ambient != NULL || gql_has_page(&input->initial_page))
+	{
+		/* Import the enclosing names, not the pending output of this source. */
+		input->ambient_query = query->ambient_query;
+		input->ambient_pattern_end = query->ambient_pattern_end;
+		sql = plan_nested_fixed(input, ambient, plan, working, graphid, 0, false, NULL, NULL, NULL, NULL, NULL,
+								packed_ambient);
+	}
+	else
+	{
+		GqlQueryPlan *nested = plan_query(input, working, plan->parameters,
+										 false, false, false, false, false, false,
+										 plan->argument_plan != NULL ? plan->argument_plan : plan, NULL);
+
+		sql = nested->sql;
+		pfree(nested);
+	}
+	foreach(cell, input->projections)
+	{
+		const GqlExpr *expr = lfirst(cell);
+		ListCell   *prior;
+
+		if (typed_image(expr) || typed_image(gql_projection_input(expr)))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("typed GQL element and path images are not supported as SELECT source columns"),
+					 internalerrquery(query->source),
+					 internalerrposition(expr->position)));
+		if (expr->map_property)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("typed open graph properties are not supported as SELECT source columns"),
+					 internalerrquery(query->source),
+					 internalerrposition(expr->position)));
+		if (expr->alias == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("a GQL SELECT subquery expression requires an AS alias"),
+					 internalerrquery(query->source),
+					 internalerrposition(expr->position)));
+		foreach(prior, input->projections)
+		{
+			const GqlExpr *earlier = lfirst(prior);
+
+			if (prior == cell)
+				break;
+			if (same_name(expr->alias, earlier->alias))
+				ereport(ERROR,
+						(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+						 errmsg("duplicate GQL SELECT subquery column \"%s\"", expr->alias),
+						 internalerrquery(query->source),
+						 internalerrposition(expr->position)));
+		}
+	}
+	return sql;
+}
+
+static void
+emit_select_input(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
+				  const GqlBindings *bindings, const char *input, Oid graphid)
+{
+	appendStringInfoString(sql, "WITH select_input");
+	emit_result_columns(sql, list_length(query->select_input->projections));
+	appendStringInfo(sql, " AS MATERIALIZED (%s) ", input);
+	if (query->select_where != NULL)
+	{
+		const GqlPackedProgramSource packed = {.scope = bindings, .bindings = bindings->entities,
+			.first = bindings->first_local, .end = bindings->count};
+
+		/* Keep strict outer projections above the source filter. */
+		appendStringInfo(sql, ", select_filtered AS MATERIALIZED (SELECT si%d.* FROM select_input AS si%d WHERE ",
+						 query->exists_depth, query->exists_depth);
+		emit_predicate_rows(sql, query, plan, query->select_where, graphid, false, -1, false, -1,
+							NULL, bindings->packed_ambient ? &packed : NULL);
+		appendStringInfoString(sql, ") ");
+	}
+}
+
+static void
+emit_select_input_from(StringInfo sql, const GqlQuery *query)
+{
+	appendStringInfo(sql, " FROM %s AS si%d",
+					 query->select_where == NULL ? "select_input" : "select_filtered",
+					 query->exists_depth);
+}
+
+static GqlQueryPlan *
+plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
+		   bool empty_initial_input, bool chunk_expand, bool shortest_bfs, bool layer_expand,
+		   bool fixed_cycle_count, bool fixed_leaf_count, GqlQueryPlan *argument_plan,
+		   TupleDesc request_result)
 {
 	GqlPattern *pattern = &query->patterns[0];
 	GqlEdgePattern *edge = &pattern->edges[0];
-	GqlBindings bindings = {0};
+	const char *graph;
+	GqlBinding	entities[GQL_MAX_BINDINGS] = {0};
+	GqlBindings bindings = {.entities = entities, .capacity = lengthof(entities), .query = query};
 	GqlQueryPlan *plan = palloc0(sizeof(GqlQueryPlan));
 	StringInfoData sql;
 	ListCell   *cell;
 	const char *edge_filter = NULL;
+	const char *select_input = NULL;
 	int			expand_nargs = 0;
 	int			target = -1;
 	GqlMutationEdit edits[GQL_QUERY_MAX_ENTITIES] = {0};
@@ -9803,20 +31493,51 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 	bool		select_paths = pattern->selector != GQL_SELECT_ALL_PATHS;
 	GqlShortestBfsSelection bfs_selection = GQL_BFS_NONE;
 	bool		bfs_candidate = false;
+	bool		has_edge_direction = false;
 	Oid			graphid = gql_type_oid("graphid");
+	int			match_page = 0;
+	int			select_start;
 
-	plan->graph = graph;
 	plan->parameters = parameters;
+	plan->argument_plan = argument_plan;
+	plan->defer_page_errors = !query->is_select && can_stage_fixed_predicates(query);
+	plan->request_semantics = OidIsValid(working->auth_role);
+	plan->grow_arguments = plan->request_semantics && !query->is_select && can_stage_fixed_predicates(query);
+	plan->nullable_match = query->optional_match || query->optional_chain;
+	plan->empty_initial_input = empty_initial_input;
 	plan->graphid_array = get_array_type(graphid);
-	plan->result_inputs = query->projections;
-	resolve_window(&query->input_page, &plan->input_window, parameters);
-	resolve_window(&query->result_page, &plan->window, parameters);
+	plan->index_edge_labels = resolve_match_graphs(query, NULL, working);
+	compact_redundant_node_matches(query);
+	/* Early result planning sees the whole input, not just the first MATCH. */
+	if (query->npatterns > 1)
+		query->active_pattern = -1;
+	if (has_wide_fixed_match(query, 0, query->npatterns))
+		(argument_plan != NULL ? argument_plan : plan)->wide_fixed_match = true;
+	graph = plan->graph = query->working_graph.schema;
+	plan->graph_name = query->working_graph.name;
+	for (int i = 0; i < query->npatterns; i++)
+		has_edge_direction |= query->patterns[i].graph->has_edge_direction;
+	if (query->is_select && query->npatterns != 0 && query->nmatch_clauses == 0)
+		graph = query->patterns[0].graph->schema;
+	resolve_window(&query->input_page, &plan->input_window, plan);
+	resolve_window(&query->result_page, &plan->window, plan);
 	if (query->insert != NULL)
 	{
 		plan_pattern_insert(query, plan, graph, graphid, parameters);
 		return finish_write_plan(query, plan);
 	}
+	if (query->select_input != NULL)
+		select_input = plan_select_input(query, NULL, plan, graphid, false);
+	if (query->batched_fixed_match)
+	{
+		bindings.capacity = query->npatterns + 2 * query->written_edges;
+		bindings.entities = palloc0_array(GqlBinding, bindings.capacity);
+	}
 	resolve_bindings(query, &bindings);
+	if (query->return_star_position != 0)
+		expand_return_star(query, &bindings, NULL, NULL);
+	if (query->has_match_pages)
+		resolve_chained_match_pages(query, &bindings, plan, graphid);
 	plan_clause_where(query, &bindings);
 	query->batch_quantified_mutation = needs_quantified_write_batch(query, &bindings);
 	if (query->batch_quantified_mutation && query->requires_shortest_bfs)
@@ -9825,25 +31546,18 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 		query->requires_shortest_bfs = false;
 	}
 	single_quantified = query->quantified && !gql_segmented_path(query);
-	resolve_result_layout(query, &bindings, plan);
+	resolve_result_layout(query, &bindings, plan, graphid, request_result);
 	if (query->mutation != GQL_MUTATION_NONE)
 		resolve_write_order(query, &bindings, plan, graphid);
-	else
-		foreach(cell, query->input_page.order_by)
-		{
-			GqlOrderKey *key = lfirst(cell);
-
-			resolve_aggregate_scope(query, &bindings, key->expr);
-			if (gql_is_vertical_aggregate(key->expr))
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("GQL ORDER BY before RETURN does not support vertical aggregates"),
-						 internalerrquery(query->source),
-						 internalerrposition(key->expr->position)));
-			key->column = append_result_input(query, plan, key->expr);
-		}
 	for_each_from(cell, plan->result_inputs, list_length(query->projections))
-		resolve_result_expr(query, &bindings, lfirst(cell), graphid, false);
+	{
+		GqlExpr	   *expr = lfirst(cell);
+
+		if (!expr->staged_scalar_input && !expr->deferred_sort_key)
+			resolve_result_expr(query, &bindings, plan, expr, graphid, GQL_USE_OPERAND);
+	}
+	if (query->mutation == GQL_MUTATION_NONE)
+		resolve_read_input_order(query, &bindings, plan, graphid);
 	if (single_quantified)
 	{
 		Bitmapset  *prefix = bms_make_singleton(pattern->nodes[0].binding);
@@ -9881,9 +31595,13 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 	if (query->mutation != GQL_MUTATION_NONE)
 		target = resolve_mutation(query, &bindings, plan, parameters, graphid, edits);
 	foreach(cell, query->projections)
-		resolve_result_expr(query, &bindings, lfirst(cell), graphid, true);
-	if (query->where != NULL)
+		resolve_result_expr(query, &bindings, plan, lfirst(cell), graphid, GQL_USE_PROJECTION);
+	if (query->nmatch_clauses != 0)
+		resolve_chained_match_where(query, &bindings, plan, graphid, parameters);
+	else if (query->where != NULL)
 		resolve_predicate(query, &bindings, plan, query->where, graphid, parameters, -1, NULL);
+	if (query->select_where != NULL)
+		resolve_predicate(query, &bindings, plan, query->select_where, graphid, parameters, -1, NULL);
 
 	if (bfs_candidate && (query->requires_shortest_bfs ||
 						  (query->deferred_pattern_filters == NIL && edge->deferred_predicate == NULL)))
@@ -9891,7 +31609,7 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 		bool		uses_endpoints = predicate_has_other_variable(edge->predicate, &bindings, edge->binding);
 
 		if (plan_shortest_bfs(query, plan, graph, graphid, edge_filter, uses_endpoints, expand_nargs, bfs_selection))
-			return finish_read_plan(query, plan, plan->sql);
+			return finish_read_plan(query, plan, &bindings, plan->sql);
 	}
 	if (query->requires_shortest_bfs)
 		ereport(ERROR,
@@ -9910,7 +31628,7 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 	if (query->quantified && (query->npatterns > 1 || query->has_group_where))
 	{
 		emit_composed_match(&sql, query, plan, &bindings, graph, graphid, NULL);
-		return finish_read_plan(query, plan, sql.data);
+		return finish_read_plan(query, plan, &bindings, sql.data);
 	}
 	if (query->quantified && target >= 0)
 	{
@@ -9958,7 +31676,7 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 		emit_segmented_qualification(&sql, query, plan, graphid, true);
 		emit_path_match_order(&sql, query, plan, &bindings, bindings.count);
 		appendStringInfoString(&sql, " FROM candidates AS p");
-		return finish_read_plan(query, plan, sql.data);
+		return finish_read_plan(query, plan, &bindings, sql.data);
 	}
 	if (query->mutation != GQL_MUTATION_NONE)
 	{
@@ -9971,13 +31689,19 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 		plan->sql = sql.data;
 		return finish_write_plan(query, plan);
 	}
-	if (!query->quantified && fixed_cycle_count &&
+	if (!query->batched_fixed_match && !has_edge_direction &&
+		!empty_initial_input && !query->has_scalar_where && query->select_having == NULL &&
+		query->npatterns > 0 && query->nmatch_clauses == 0 &&
+		!query->optional_match && !query->quantified && fixed_cycle_count &&
 		emit_fixed_cycle_count(&sql, query, plan, &bindings, graph, graphid))
 	{
 		plan->sql = sql.data;
 		return plan;
 	}
-	if (!query->quantified && fixed_leaf_count)
+	if (!query->batched_fixed_match && !has_edge_direction &&
+		!empty_initial_input && !query->has_scalar_where && query->select_having == NULL &&
+		query->npatterns > 0 && query->nmatch_clauses == 0 &&
+		!query->optional_match && !query->quantified && fixed_leaf_count)
 	{
 		int			leaf;
 		Oid			aggregate_edges;
@@ -10000,7 +31724,7 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 			GqlFixedAggregateIndexes indexes = {0};
 
 			if (pattern->nedges == 2 || stage_side)
-				indexes = fixed_aggregate_indexes(aggregate_edges, endpoint);
+				indexes = fixed_aggregate_indexes(aggregate_edges, endpoint, plan->index_edge_labels);
 			plan->counted_leaf = leaf;
 			plan->counted_pair = pattern->nedges == 2 && indexes.label_covering;
 			if (stage_side && !indexes.label_covering && (indexes.endpoint || pattern->nedges == 3))
@@ -10016,7 +31740,7 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 					elog(DEBUG1, "GQL selected fixed-leaf aggregation with a selective tail");
 					emit_counted_tail(&sql, query, plan, graph, graphid);
 				}
-				return finish_read_plan(query, plan, sql.data);
+				return finish_read_plan(query, plan, &bindings, sql.data);
 			}
 			elog(DEBUG1, "GQL selected fixed-leaf aggregation%s",
 				 plan->counted_pair ? " with endpoint pairs" : "");
@@ -10034,9 +31758,24 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 		reuse_layer = reuse_layer && autoplan_share_layer(query, plan, graph, start_arg);
 		emit_paths(&sql, query, plan, graph, graphid, chunk_expand, edge_filter, reuse_layer);
 	}
+	if (select_input != NULL)
+		emit_select_input(&sql, query, plan, &bindings, select_input, graphid);
+	else if (query->select_where != NULL)
+		emit_select_rows(&sql, query, plan, &bindings, graphid);
+	else if (query->has_match_pages ||
+			 ((query->batched_fixed_match || query->has_scalar_where) && query->nmatch_clauses != 0))
+	{
+		mark_fixed_stage_labels(query, &bindings);
+		match_page = emit_fixed_match_stages(&sql, query, &bindings, plan, graphid);
+	}
+	else if (query->has_scalar_where)
+		emit_fixed_scalar_candidates(&sql, query, &bindings, plan, graph, graphid);
+	select_start = sql.len;
 	appendStringInfoString(&sql, query->distinct && !query->quantified &&
 						   !read_has_result_stage(query, plan) ? "SELECT DISTINCT " : "SELECT ");
-	emit_result_inputs(&sql, query, plan, NULL, -1);
+	emit_fixed_result_inputs(&sql, query, plan, &bindings, NULL);
+	if (needs_fixed_result_fields(query, plan))
+		emit_fixed_result_fields(&sql, query, &bindings, NULL);
 	if (query->quantified)
 	{
 		/* Keep every prefix visible to the executor's independent state budget. */
@@ -10045,13 +31784,28 @@ gql_plan_query(GqlQuery *query, const char *graph, Jsonb *parameters,
 		if (select_paths)
 			emit_path_match_order(&sql, query, plan, &bindings, bindings.count);
 		appendStringInfoString(&sql, " FROM paths AS p");
-		return finish_read_plan(query, plan, sql.data);
+		return finish_read_plan(query, plan, &bindings, sql.data);
 	}
-	emit_fixed_selected_match(&sql, query, bindings.entities, bindings.count, plan, graph, graphid);
-	if (!read_has_result_stage(query, plan))
-	{
-		emit_order_by(&sql, query->result_page.order_by, plan, list_length(query->projections), false);
-		emit_window(&sql, &query->result_page, &plan->window, plan, 0);
-	}
-	return finish_read_plan(query, plan, sql.data);
+	if (select_input != NULL)
+		emit_select_input_from(&sql, query);
+	else if (query->select_where != NULL)
+		emit_select_where(&sql, query, plan, &bindings, graphid, select_start);
+	else if (query->optional_chain || match_page != 0 ||
+			 (query->nmatch_clauses != 0 && (query->is_select || use_unit_return_aggregates(query))))
+		emit_fixed_match_chain(&sql, query, &bindings, plan, graphid, match_page, query->nmatch_clauses, select_start);
+	else if (query->has_scalar_where)
+		emit_fixed_candidate_gate(&sql, query, &bindings, plan, graphid, select_start);
+	else if (query->npatterns > 0)
+		emit_fixed_selected_match(&sql, query, &bindings, bindings.count, plan, graph, graphid);
+	/* Without MATCH, SELECT without FROM evaluates over the unit binding table. */
+	return finish_fixed_read_plan(query, plan, &bindings, &sql);
+}
+
+GqlQueryPlan *
+gql_plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
+			   bool empty_initial_input, bool chunk_expand, bool shortest_bfs, bool layer_expand,
+			   bool fixed_cycle_count, bool fixed_leaf_count, TupleDesc request_result)
+{
+	return plan_query(query, working, parameters, empty_initial_input, chunk_expand,
+					  shortest_bfs, layer_expand, fixed_cycle_count, fixed_leaf_count, NULL, request_result);
 }

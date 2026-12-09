@@ -1,11 +1,18 @@
 # Phase 2k: 固定長 MATCH パターンの組合せ
 
-`gql.query` は1つの `MATCH` にカンマ区切りで最大4個の固定長パターンを指定でき、
-エッジ項は全体で最大8個。記述順にかかわらず、共有するノード・エッジ変数は同じ要素に
+直接 `gql.query` の作業グラフの非選択読取りでは、固定長パターン・記述上のエッジ項ともに
+`MATCH`／`OPTIONAL MATCH` の全句で最大128個、1パスにつき64エッジ項まで。
+`gql.request` はカンマ区切り・連続する句のどちらでもこの合計を超えられる。
+[幅広い固定長照合の計画](phase_2j_fixed_paths_ja.md) では、要求の照合で複数パターンに
+分かれたエッジ項も、ノードだけのパターンも計画幅に含める。
+公開要求ではスコープごとに束縛を配列に保持し、`EXISTS` が外側から継承したスロットは
+内部のスロットを消費しない。直接 SQL は従来どおり継承分も含めて最大552スロット。
+量化・経路選択を含む照合、`SELECT FROM` の照合ソース、書込みは従来どおり最大4パターン、
+全体で8エッジ項まで。
+記述順にかかわらず、共有するノード・エッジ変数は同じ要素に
 束縛する。共有変数で結び付かないパターン同士は直積を取り、条件で絞り込める。
 ラベルが同じだけでは同じ要素を指すとは限らない。
-[Phase 2l](phase_2l_either_direction_ja.md) では、保存方向を問わないエッジ項も
-同じ合計8エッジの範囲内で利用できる。
+[Phase 2l](phase_2l_either_direction_ja.md) では、保存方向を問わないエッジ項も利用できる。
 
 ```sql
 SELECT gql.create_graph('connected_example');
@@ -22,7 +29,7 @@ SELECT * FROM gql.query(
     'MATCH DIFFERENT EDGES membership = (person)-[:MEMBER]->(team),
            leadership = (manager)-[:LEADS]->(team),
            (team)-[:BASED_IN]->(office)
-     WHERE GRAPH_ID(person) = $start
+     WHERE GRAPH_ID(person) = $"start"
      RETURN NODE_IDS(membership), NODE_IDS(leadership), office.name',
     '{"start":1}'
 ) AS q(member_path gql.graphid[], lead_path gql.graphid[], office jsonb);
@@ -52,8 +59,8 @@ SELECT * FROM gql.query(
 条件を満たす束縛の組み合わせごとに1行を返し、`RETURN DISTINCT` を指定した場合は
 同じ射影結果をまとめる。正本テーブルへのパラメーター付き SQL 結合を使うため、匿名の
 要素も含め、すべてのノード・エッジに呼出し元の RLS と文 Snapshot が適用される。
-厳密なプロパティ変換は `RETURN` で使えるが、`WHERE` では引き続き単一ノード
-パターンに限る。
+厳密なプロパティ変換は `RETURN` のほか、候補を選別しない固定長の読取り句の
+[WHERE の複合比較・NULL 判定](phase_2a_query_ja.md#固定長-match-の-where-での複合比較)にも使える。
 
 `max_rows` は DISTINCT 後の返却行数を制限し、中間結合の作業量は制限しない。
 `max_states` は量化パスのみが対象。明示的な `ALL` は[検索接頭辞](phase_2d_shortest_ja.md)を

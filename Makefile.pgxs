@@ -9,7 +9,7 @@ OBJS = src/pg_gql.o src/graphid.o src/storage.o src/adjacency.o src/record.o \
 	src/native/pg/heapam_handler.o src/native/pg/rewriteheap.o \
 	test/record.o
 DATA = sql/pg_gql--0.1.0.sql
-DOCS = LICENSE NOTICE LICENSES/PostgreSQL.txt src/native/pg/COPYRIGHT
+DOCS = LICENSE NOTICE LICENSES/PostgreSQL.txt LICENSES/Unicode.txt src/native/pg/COPYRIGHT
 
 REGRESS = bootstrap graphid reference storage storage_acl storage_rls storage_adjacency \
 	storage_record storage_native query query_paths query_path_metadata query_shortest \
@@ -34,6 +34,7 @@ PROVE_TESTS = test/t/*.pl
 
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
+SHLIB_LINK += $(ICU_LIBS)
 include $(PGXS)
 
 src/adjacency.o src/adjacency.bc: src/adjacency_varint.h
@@ -41,10 +42,11 @@ src/record.o src/record.bc test/record.o test/record.bc: src/record.h
 $(filter src/native/%.o,$(OBJS)) $(patsubst %.o,%.bc,$(filter src/native/%.o,$(OBJS))): src/native/native.h src/native/renames.h src/record.h
 src/storage.o src/storage.bc: src/native/native.h src/labels.h src/storage.h
 src/pg_gql.o src/pg_gql.bc: src/query/query.h src/labels.h
+src/query/parse.o src/query/parse.bc: src/query/unicode_xid.h
 src/query/execute.o src/query/execute.bc: src/storage.h
 src/query/ddl.o src/query/ddl.bc: src/storage.h
 test/record.o test/record.bc: src/native/native.h
-$(filter src/query/%.o,$(OBJS)) $(patsubst %.o,%.bc,$(filter src/query/%.o,$(OBJS))): src/query/query.h src/labels.h
+$(filter src/query/%.o,$(OBJS)) $(patsubst %.o,%.bc,$(filter src/query/%.o,$(OBJS))): src/query/query.h src/labels.h src/record.h
 
 test/specs/reference_%.spec: test/specs/reference_%.spec.in test/reference/graph.sql
 	{ printf 'setup\n{\n' && cat test/reference/graph.sql \

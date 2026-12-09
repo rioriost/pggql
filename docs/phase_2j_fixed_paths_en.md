@@ -1,9 +1,25 @@
 # Phase 2j: Fixed Multi-Hop MATCH
 
-`gql.query` matches a single fixed chain of up to eight directed edge terms.
+On the working graph, non-selective fixed `gql.request` paths can exceed
+128 written edge terms. Direct `gql.query` paths retain the 64-term limit.
+Selective, quantified, and write paths retain their original limits.
 Each term has its own direction and optional edge label. Label tests, named or
 anonymous nodes and edges, and intermediate bindings work anywhere in the
 chain. This extends the read frontend without changing the storage format.
+For fixed request matches, the SQL planner counts each path's starting node
+and each written edge term toward its width threshold of 64. This also covers
+multiple node-only patterns. Above the threshold, the plan anchors each new
+scan to an earlier endpoint when available. Within a path over 64 edge terms,
+repeated uses of the same edge with the same ordered
+named endpoints share one orientation lookup; they still count as separate
+path occurrences. Beyond the earlier 128-term or 128-pattern boundary,
+bounded scans carry typed arrays between candidate stages and across clauses.
+Only the bindings needed by the next SQL expression are restored as aliases.
+Local scalar qualification still precedes inherited identity joins and
+optional fallback. The [conformance audit](phase_2_features_en.md#minimum-conformance-audit-242)
+distinguishes checked high-density requests from general distinct-binding width.
+The internal cursors for these wide matches run without JIT; the caller's
+PostgreSQL setting is unchanged.
 [Phase 2k](phase_2k_connected_patterns_en.md) extends fixed reads to multiple
 patterns in the same `MATCH`.
 [Phase 2l](phase_2l_either_direction_en.md) adds either-direction edge terms.
@@ -19,7 +35,7 @@ SELECT gql.create_edge('fixed_example', '3', '2', 'LEADS');
 SELECT * FROM gql.query(
     'fixed_example',
     'MATCH p = ACYCLIC (person)-[:MEMBER]->(team)<-[lead:LEADS]-(manager)
-     WHERE GRAPH_ID(person) = $start
+     WHERE GRAPH_ID(person) = $"start"
      RETURN team.name, manager.name, LABEL(lead), NODE_IDS(p), EDGE_IDS(p)',
     '{"start":1}'
 ) AS q(team jsonb, manager jsonb, role_label text, nodes gql.graphid[], edges gql.graphid[]);
@@ -52,7 +68,8 @@ The planner lowers the chain to parameterized inner joins on the authoritative
 node and edge tables. Every participating entity, including intermediate and
 anonymous ones, must be visible under the caller's RLS and statement snapshot.
 Existing `WHERE` comparisons can reference any bound variable. Strict property
-casts work in `RETURN`, not in `WHERE` on a pattern containing edges.
+casts work in `RETURN` and, for non-selective fixed reads, in
+[compound WHERE comparisons and null tests](phase_2a_query_en.md#compound-comparisons-in-fixed-match-where).
 
 On fixed paths, `max_rows` limits final returned rows, but does not
 bound intermediate join work. `max_states` applies only to quantified

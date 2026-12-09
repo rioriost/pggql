@@ -373,7 +373,8 @@ identities), preserving endpoint types, directions and row multiplicity.
 Q4 and Q5 omit the abstract
 `Message` label: the projected `REPLY_OF` files already restrict its target
 to a `Post` or `Comment`. The same graph patterns run in pggql GQL and in
-AGE and Neo4j Cypher.
+AGE and Neo4j Cypher. The LSQB runner opts into legacy `RETURN` grouping
+on pggql to keep the implicit-group count plans comparable with earlier runs.
 
 The example runs all four cases. In SF0.1 diagnostics before automatic
 aggregation, pggql Q1/Q2 hit the 30-second per-query timeout. SF0.1 still

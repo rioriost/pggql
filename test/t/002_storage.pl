@@ -155,7 +155,7 @@ $primary->safe_psql('postgres', q(
         }');
     SELECT gql.execute_ddl('CREATE GRAPH TYPE people AS COPY OF people_source');
     SELECT gql.execute_ddl('DROP GRAPH TYPE people_source');
-    SELECT gql.execute_ddl('CREATE GRAPH typed TYPED people');
+    SELECT gql.execute_ddl('CREATE GRAPH "typed" TYPED people');
     SELECT * FROM gql.execute('typed',
         'INSERT (n:Person&Active {name: ''Ada''}) RETURN GRAPH_ID(n)') AS t(id gql.graphid);
     SELECT gql.create_edge('typed', '1', '1', 'KNOWS', '{"since":2024}');
@@ -167,6 +167,9 @@ $primary->safe_psql('postgres', q(
     SELECT gql.execute_ddl('CREATE GRAPH TYPE inferred_type LIKE inference_source');
     SELECT gql.execute_ddl('CREATE GRAPH inferred_graph LIKE inference_source');
     SELECT gql.execute_ddl('DROP GRAPH inference_source');
+    SELECT gql.execute_ddl('CREATE GRAPH ' || repeat('longname', 15) || '1234567 ANY');
+    SELECT value FROM gql.execute(repeat('longname', 15) || '1234567',
+        'INSERT (n:Tag {payload: ''restored''}) RETURN CAST(n.payload AS STRING)') AS t(value text);
 ));
 my $property_hash = q(
     SELECT md5(properties->>'payload') FROM gql.nodes('durable')
@@ -180,6 +183,125 @@ my $native_toast = q(
 );
 is($primary->safe_psql('postgres', $native_toast), 'true',
     'native node body references its own PostgreSQL TOAST relation');
+
+my $scalar_payload = q(decode(repeat('00f09f9880', 32768), 'hex'));
+my $scalar_file = $primary->basedir . '/property_scalar.copy';
+my $invalid_scalar_file = $primary->basedir . '/invalid_property_scalar.copy';
+$primary->safe_psql('postgres', qq(
+    CREATE TABLE durable.scalar_transport (id integer PRIMARY KEY, value gql.property_scalar);
+    ALTER TABLE durable.scalar_transport ALTER COLUMN value SET STORAGE EXTERNAL;
+    INSERT INTO durable.scalar_transport VALUES
+        (1, gql.pack_property_scalar(false)),
+        (2, gql.pack_property_scalar(0)),
+        (3, gql.pack_property_scalar('-0'::float8)),
+        (4, gql.pack_property_scalar($scalar_payload));
+    COPY durable.scalar_transport TO '$scalar_file' (FORMAT binary);
+    TRUNCATE durable.scalar_transport;
+    COPY durable.scalar_transport FROM '$scalar_file' (FORMAT binary);
+    COPY (SELECT 5, decode('137ff8000000000000', 'hex'))
+        TO '$invalid_scalar_file' (FORMAT binary);
+    DO \$\$ BEGIN
+        COPY durable.scalar_transport FROM '$invalid_scalar_file' (FORMAT binary);
+        RAISE EXCEPTION 'binary COPY accepted a NaN property scalar';
+    EXCEPTION WHEN invalid_binary_representation THEN NULL;
+    END \$\$;
+));
+my $scalar_check = qq(
+    SELECT count(*) = 4 AND bool_and(CASE id
+        WHEN 1 THEN truth IS FALSE AND num_nonnulls(whole, approximate, utf8) = 0
+        WHEN 2 THEN whole = 0 AND num_nonnulls(truth, approximate, utf8) = 0
+        WHEN 3 THEN float8send(approximate) = decode('8000000000000000', 'hex')
+            AND num_nonnulls(truth, whole, utf8) = 0
+        WHEN 4 THEN utf8 = $scalar_payload AND num_nonnulls(truth, whole, approximate) = 0
+        ELSE false
+    END IS TRUE)
+    FROM durable.scalar_transport CROSS JOIN LATERAL gql.unpack_property_scalar(value)
+);
+is($primary->safe_psql('postgres', $scalar_check), 't',
+    'binary COPY preserves typed scalar values and rejects malformed frames');
+
+my $map_file = $primary->basedir . '/property_map.copy';
+my $bad_map_file = $primary->basedir . '/invalid_property_map.copy';
+$primary->safe_psql('postgres', qq(
+    CREATE TABLE durable.map_transport (
+        id gql.graphid PRIMARY KEY,
+        properties gql.property_map NOT NULL,
+        labels text[] NOT NULL DEFAULT '{}',
+        kind text GENERATED ALWAYS AS ('n'::text) STORED
+    ) USING graph_node_am;
+    ALTER TABLE durable.map_transport ALTER COLUMN properties SET STORAGE EXTERNAL;
+    INSERT INTO durable.map_transport (id, properties)
+    VALUES ('1', gql.pack_property_map(ARRAY['payload', 'number', 'explicit_null'],
+                ARRAY[gql.pack_property_scalar($scalar_payload),
+                      gql.pack_property_scalar('-0'::float8), NULL]));
+    COPY durable.map_transport (id, properties, labels) TO '$map_file' (FORMAT binary);
+    TRUNCATE durable.map_transport;
+    COPY durable.map_transport (id, properties, labels) FROM '$map_file' (FORMAT binary);
+    COPY (SELECT '2'::gql.graphid, decode('01ffffffff', 'hex'), ARRAY[]::text[])
+        TO '$bad_map_file' (FORMAT binary);
+    DO \$\$ BEGIN
+        COPY durable.map_transport (id, properties, labels) FROM '$bad_map_file' (FORMAT binary);
+        RAISE EXCEPTION 'binary COPY accepted a malformed property map';
+    EXCEPTION WHEN invalid_binary_representation THEN NULL;
+    END \$\$;
+));
+my $map_check = qq(
+    SELECT count(*) = 1 AND bool_and(
+        u.utf8 = $scalar_payload AND float8send(f.approximate) = decode('8000000000000000', 'hex')
+        AND gql._property_map_cardinality(properties) = 3
+        AND gql.get_property_scalar(properties, 'explicit_null') IS NULL
+        AND (public.native_info('durable.map_transport', ctid) @> '{"tag":65,"external":true}') IS TRUE
+    )
+    FROM durable.map_transport,
+        LATERAL gql.unpack_property_scalar(gql.get_property_scalar(properties, 'payload')) AS u,
+        LATERAL gql.unpack_property_scalar(gql.get_property_scalar(properties, 'number')) AS f
+);
+is($primary->safe_psql('postgres', $map_check), 't',
+    'binary COPY preserves a NULL property member in a native typed map and rejects invalid indexes');
+
+$primary->safe_psql('postgres', q(
+    DO $$
+    DECLARE
+        node_id gql.graphid;
+        edge_id gql.graphid;
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH typed_durable ANY');
+        INSERT INTO typed_durable._ids (kind) VALUES ('n') RETURNING id INTO node_id;
+        INSERT INTO typed_durable.nodes (id, properties)
+            SELECT node_id, properties FROM durable.map_transport;
+        INSERT INTO typed_durable._ids (kind) VALUES ('e') RETURNING id INTO edge_id;
+        INSERT INTO typed_durable.edges (id, source, target, label, properties, directed)
+            SELECT edge_id, node_id, node_id, 'Undirected', properties, false FROM durable.map_transport;
+    END;
+    $$;
+));
+my $managed_map_check = qq(
+    SELECT count(*) = 1 AND bool_and(
+        u.utf8 = $scalar_payload AND float8send(f.approximate) = decode('8000000000000000', 'hex')
+    )
+    FROM gql.query('typed_durable', 'MATCH (n) RETURN n.payload, n."number"')
+        AS q(payload gql.property_scalar, value_col gql.property_scalar),
+        LATERAL gql.unpack_property_scalar(q.payload) AS u,
+        LATERAL gql.unpack_property_scalar(q.value_col) AS f
+);
+is($primary->safe_psql('postgres', $managed_map_check), 't',
+    'GQL projects typed graph data in a new session without enabling typed creation');
+my $orientation_check = qq(
+    SELECT count(*) = 1 AND bool_and(NOT (q.e).directed AND u.utf8 = $scalar_payload)
+    FROM gql.query('typed_durable', 'MATCH ()-[e]-() RETURN e') AS q(e gql.typed_edge_value),
+        LATERAL gql.unpack_property_scalar(gql.get_property_scalar((q.e).properties, 'payload')) AS u
+);
+my $incarnations = q(
+    SELECT n._incarnation, e._incarnation
+    FROM typed_durable.nodes n CROSS JOIN typed_durable.edges e
+);
+my $before_incarnations = $primary->safe_psql('postgres', $incarnations);
+$primary->safe_psql('postgres', 'VACUUM FULL typed_durable.nodes');
+$primary->safe_psql('postgres', 'VACUUM FULL typed_durable.edges');
+is($primary->safe_psql('postgres', $orientation_check), 't',
+    'native tuple rewrite preserves edge orientation and toasted properties');
+is($primary->safe_psql('postgres', $incarnations), $before_incarnations,
+    'native tuple rewrite preserves node and edge incarnations');
 
 my $dump = $primary->basedir . '/storage.dump';
 $primary->command_ok(
@@ -197,12 +319,28 @@ is($primary->safe_psql('restored_storage', $property_hash), $before_hash,
     'logical restore preserves toasted properties');
 is($primary->safe_psql('restored_storage', $native_toast), 'true',
     'COPY restore reconstructs native TOAST references');
+is($primary->safe_psql('restored_storage', $scalar_check), 't',
+    'logical restore preserves scalar types, negative zero and toasted UTF-8 with U+0000');
+is($primary->safe_psql('restored_storage', $map_check), 't',
+    'logical restore reconstructs native typed property maps and TOAST references');
+is($primary->safe_psql('restored_storage', $managed_map_check), 't',
+    'logical restore preserves the typed graph catalog and GQL properties');
+is($primary->safe_psql('restored_storage', $orientation_check), 't',
+    'logical restore preserves typed undirected edges and lossless properties');
+is($primary->safe_psql('restored_storage', $incarnations), $before_incarnations,
+    'logical restore preserves stored node and edge incarnations');
 my $label_query = q(
     SELECT labels FROM gql.query('durable',
         'MATCH (n:Durable) RETURN LABELS(n)') AS t(labels text[])
 );
 is($primary->safe_psql('restored_storage', $label_query), '{Durable,Source}',
     'logical restore preserves native node labels and matching');
+is($primary->safe_psql('restored_storage', q(
+        SELECT v.value
+        FROM gql.graphs AS g CROSS JOIN LATERAL gql.query(g.graph_name,
+            'MATCH (n:Tag) RETURN CAST(n.payload AS STRING)') AS v(value text)
+        WHERE g.graph_name = repeat('longname', 15) || '1234567'
+    )), 'restored', 'logical restore preserves mapped graph names and their data');
 is($primary->safe_psql('restored_storage', q(
         SELECT name, since, labels FROM gql.query('typed',
             'MATCH (n:Person)-[e:KNOWS]->(n)
@@ -224,7 +362,7 @@ is($primary->safe_psql('restored_storage', q(
     )), '1', 'logical restore preserves a copied graph type and its graph bindings');
 is($primary->safe_psql('restored_storage', q(
         DO $$ BEGIN
-            PERFORM gql.execute_ddl('CREATE GRAPH typed_like LIKE typed');
+            PERFORM gql.execute_ddl('CREATE GRAPH typed_like LIKE "typed"');
         END $$;
         SELECT hops FROM gql.execute('typed_like',
             'INSERT p = (a:Person&Active {name: ''Restored''})-[:KNOWS]->(a) RETURN PATH_LENGTH(p)')
@@ -342,6 +480,8 @@ is($copy->safe_psql('postgres', $property_hash), $before_hash,
     'physical backup preserves toasted node properties');
 is($copy->safe_psql('postgres', $native_toast), 'true',
     'physical backup preserves native record frames and TOAST ownership');
+is($copy->safe_psql('postgres', $incarnations), $before_incarnations,
+    'physical backup preserves node and edge incarnations');
 $copy->stop;
 
 my $standby = PostgreSQL::Test::Cluster->new('storage_standby');

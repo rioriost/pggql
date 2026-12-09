@@ -4,9 +4,11 @@
 \set ON_ERROR_STOP 1
 \pset format unaligned
 \pset tuples_only on
-SET client_min_messages = warning;
+SET client_min_messages = error;
 CREATE EXTENSION pg_gql;
 SET search_path = public, gql;
+-- Keep the implicit aggregates over the selected paths in this fixture.
+SET pg_gql.legacy_return_grouping = on;
 DO $$
 DECLARE g text := 'shortest "graph';
 BEGIN
@@ -38,9 +40,9 @@ DECLARE
                          AND NOT (e.preferred = TRUE AND e.preferred IS NOT NULL)]->{1,2}(b)
         WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 4 RETURN EDGE_IDS(p)';
     seeded constant text := 'MATCH ALL SHORTEST WALK p =
-        (a WHERE GRAPH_ID(a) = $start)
-        -[e:LINK WHERE e.allowed = a.visible AND a:!Blocked AND GRAPH_ID(a) = $start]-{1,4}
-        (b WHERE GRAPH_ID(b) = $finish) RETURN EDGE_IDS(p)';
+        (a WHERE GRAPH_ID(a) = $`start`)
+        -[e:LINK WHERE e.allowed = a.visible AND a:!Blocked AND GRAPH_ID(a) = $`start`]-{1,4}
+        (b WHERE GRAPH_ID(b) = $`finish`) RETURN EDGE_IDS(p)';
     cycle constant text := 'MATCH ALL SHORTEST TRAIL p =
         (a)-[e:LINK WHERE a.visible = e.allowed]-{1,4}(a)
         WHERE GRAPH_ID(a) = 1 RETURN EDGE_IDS(p)';
@@ -355,10 +357,26 @@ DECLARE
 BEGIN
     FOREACH bfs IN ARRAY ARRAY['on','off'] LOOP
         PERFORM set_config('pg_gql.enable_shortest_bfs',bfs,true);
+        ASSERT (SELECT paths = 0 FROM gql.query(g,
+            'LIMIT 0 ' || q || ' RETURN COUNT(*)', '{}',1,1) AS t(paths bigint)),
+            'an empty initial page must not charge expansion states';
+        ASSERT (SELECT paths = 0 FROM gql.query(g,
+            'OFFSET 1 OPTIONAL ' || q || ' RETURN COUNT(*)', '{}',1,1) AS t(paths bigint)),
+            'nullable path matching cannot seed an empty initial page';
+        ASSERT (SELECT paths = 3 FROM gql.query(g,
+            'LIMIT 1 ' || q || ' RETURN COUNT(*)') AS t(paths bigint)),
+            'a retained initial row must preserve all shortest ties';
+        ASSERT (SELECT paths = 3 AND hops = 3 FROM gql.query(g,
+            q || ' RETURN COUNT(1) AS path_count, PATH_LENGTH(p) + $step AS hops', '{"step":1}')
+            AS t(paths bigint, hops numeric)),
+            'singleton scalar projections are independent of the shortest strategy';
+        ASSERT NOT EXISTS (SELECT FROM gql.query(g,
+            q || ' AND PATH_LENGTH(p) = 3 RETURN 1 / 0 AS answer') AS t(value numeric)),
+            'no scalar evaluation for shortest candidates rejected by clause WHERE';
         ASSERT (SELECT paths = 3 AND hops = 2 AND names = 1 AND total_hops = 6 FROM gql.query(g,
-            q || ' RETURN DISTINCT COUNT(*) AS paths, PATH_LENGTH(p) AS hops,
+            q || ' RETURN DISTINCT COUNT(*) AS path_count, PATH_LENGTH(p) AS hops,
                    COUNT(DISTINCT CAST(b.name AS STRING)), SUM(PATH_LENGTH(p))
-                   GROUP BY hops ORDER BY paths LIMIT $take', '{"take":1}',1)
+                   GROUP BY hops ORDER BY path_count LIMIT $take', '{"take":1}',1)
             AS t(paths bigint,hops int,names bigint,total_hops bigint)),
             'final DISTINCT must not collapse shortest ties before aggregation';
         ASSERT (SELECT count(*) = 3 AND bool_and(paths = 1) FROM gql.query(g,
@@ -426,7 +444,7 @@ BEGIN
     ASSERT counts = ARRAY[1,2]::bigint[], 'the 64th hidden key must group a 64-column RETURN';
     EXECUTE format('SELECT c64 FROM gql.query(%L,%L,%L,1) AS t(%s)',g,
         'MATCH WALK (a)-[:LINK]->{1}(b) WHERE GRAPH_ID(a) = 1 ORDER BY '
-        || group_keys || ' DESC LIMIT $size RETURN ' || projections
+        || group_keys || ' DESC LIMIT $`size` RETURN ' || projections
         || ' GROUP BY ' || group_keys || ' ORDER BY ' || aggregate_keys || ' LIMIT 1',
         '{"size":3}',columns) INTO wide_count;
     ASSERT wide_count = 2,
@@ -443,7 +461,7 @@ BEGIN
     ASSERT (SELECT name IS NULL AND visits = 1 AND named = 0 FROM gql.query(g,
         'MATCH WALK (a)-[:LINK]->{1}(b) WHERE GRAPH_ID(a) = 1
          RETURN COUNT(*) AS visits, CAST(b.nickname AS STRING) AS name, COUNT(CAST(b.nickname AS STRING))
-         GROUP BY name ORDER BY COUNT(*) DESC OFFSET $skip LIMIT 1',
+         GROUP BY name ORDER BY COUNT(*) DESC OFFSET $`skip` LIMIT 1',
         '{"skip":1}',1) AS t(visits bigint,name text,named bigint)),
         'pagination follows grouping, and COUNT(expression) excludes nulls';
     ASSERT (SELECT visits = 1 FROM gql.query(g,
@@ -560,10 +578,10 @@ BEGIN
         'MATCH p = ALL WALK PATHS' || quantified_pair || ' RETURN PATH_LENGTH(p)')
         AS t(hops int)), 'explicit ALL does not discard paths of other lengths';
     ASSERT (SELECT count(*) = 2 AND bool_and(hops_a = 1 AND hops_b = 1) FROM gql.query(g,
-        'MATCH ALL paths = (a)-[:LINK]->(m), q = ALL PATH (m)-[:LINK]->(b)
+        'MATCH ALL route = (a)-[:LINK]->(m), q = ALL PATH (m)-[:LINK]->(b)
          WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(m) = 2 AND GRAPH_ID(b) = 4
-         RETURN PATH_LENGTH(paths), PATH_LENGTH(q)') AS t(hops_a int,hops_b int)),
-        'explicit ALL supports connected patterns and does not reserve paths as a variable name';
+         RETURN PATH_LENGTH(route), PATH_LENGTH(q)') AS t(hops_a int,hops_b int)),
+        'explicit ALL supports connected patterns and named paths';
     SELECT id INTO STRICT chosen FROM gql.query(g, 'MATCH ANY PATH' || fixed_pair || ' RETURN GRAPH_ID(e)')
         AS t(id gql.graphid);
     ASSERT chosen IN ('7', '8');
@@ -633,7 +651,7 @@ DO $$
 DECLARE
     g text := 'shortest "graph';
     one_path text := 'MATCH p = ANY SHORTEST TRAIL (a:!Blocked)-[:LINK|MISSING]->{1,2}(b:!Blocked)
-                      WHERE GRAPH_ID(a) = $start AND GRAPH_ID(b) = $finish AND a:!% AND b:!%
+                      WHERE GRAPH_ID(a) = $`start` AND GRAPH_ID(b) = $`finish` AND a:!% AND b:!%
                       RETURN PATH_LENGTH(p), CAST(b.name AS STRING), ELEMENT_ID(b)';
     layered_walk text := 'MATCH ALL SHORTEST WALK p = (a)-[]->{3,6}(b)
                           WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 4';
@@ -684,12 +702,12 @@ BEGIN
         ASSERT strpos(SQLERRM, 'max_states (9)') > 0;
     END;
     ASSERT (SELECT hops FROM gql.query(g,
-        'MATCH ANY SHORTEST TRAIL p = (a WHERE GRAPH_ID(a) = $start)
-         -[:LINK]->{1,2}(b WHERE GRAPH_ID(b) = $finish) RETURN PATH_LENGTH(p)',
+        'MATCH ANY SHORTEST TRAIL p = (a WHERE GRAPH_ID(a) = $`start`)
+         -[:LINK]->{1,2}(b WHERE GRAPH_ID(b) = $`finish`) RETURN PATH_LENGTH(p)',
          ids,1,9) AS t(hops int)) = 2, 'inline ID constraints must also select BFS';
     ASSERT (SELECT hops FROM gql.query(g,
-        'MATCH ANY SHORTEST TRAIL p = (a WHERE GRAPH_ID(a) = $start AND a.name = ''1'')-[:LINK]->{1,2}(b)
-         WHERE GRAPH_ID(b) = $finish AND PATH_LENGTH(p) = 2 RETURN PATH_LENGTH(p)',
+        'MATCH ANY SHORTEST TRAIL p = (a WHERE GRAPH_ID(a) = $`start` AND a.name = ''1'')-[:LINK]->{1,2}(b)
+         WHERE GRAPH_ID(b) = $`finish` AND PATH_LENGTH(p) = 2 RETURN PATH_LENGTH(p)',
          ids,1,9) AS t(hops int)) = 2, 'BFS can combine inline and clause constraints';
     ASSERT (SELECT count(*) FILTER (WHERE start_id = '1') = 3
                    AND count(*) FILTER (WHERE start_id = '3') = 1
@@ -698,8 +716,8 @@ BEGIN
                  -[:LINK]->{1,2}(b WHERE GRAPH_ID(b) = 4) RETURN GRAPH_ID(a)')
             AS t(start_id gql.graphid)), 'a disjunction must not pin the BFS start to one ID';
     ASSERT NOT EXISTS (SELECT FROM gql.query(g,
-        'MATCH ANY SHORTEST TRAIL (a WHERE GRAPH_ID(a) = $start)-[:LINK]->{1,2}(b WHERE GRAPH_ID(b) = 2)
-         WHERE GRAPH_ID(b) = $finish RETURN GRAPH_ID(b)', ids) AS t(id gql.graphid)),
+        'MATCH ANY SHORTEST TRAIL (a WHERE GRAPH_ID(a) = $`start`)-[:LINK]->{1,2}(b WHERE GRAPH_ID(b) = 2)
+         WHERE GRAPH_ID(b) = $`finish` RETURN GRAPH_ID(b)', ids) AS t(id gql.graphid)),
         'an inline endpoint cannot replace a conflicting clause predicate';
     SELECT array_agg(edges::text ORDER BY edges) INTO paths FROM gql.query(g,
         'MATCH ALL SHORTEST SIMPLE p = (a WHERE a.name = ''4'')<-[:LINK]-{0,3}(b)
@@ -841,7 +859,7 @@ BEGIN
     SELECT t.hops, made.id INTO hops, shortcut FROM made CROSS JOIN LATERAL
         gql.query('shortest "graph',
             'MATCH ALL SHORTEST WALK p = (a)-[:SNAP]->{1,2}(b)
-             WHERE GRAPH_ID(a) = $start AND GRAPH_ID(b) = 4 RETURN PATH_LENGTH(p)',
+             WHERE GRAPH_ID(a) = $`start` AND GRAPH_ID(b) = 4 RETURN PATH_LENGTH(p)',
             jsonb_build_object('start',1,'dependency',made.id::bigint)) AS t(hops integer);
     ASSERT hops = 2, 'shortest selection must use the caller statement snapshot';
     ASSERT (SELECT value FROM gql.query('shortest "graph',
@@ -1038,7 +1056,7 @@ DECLARE
     cycle constant text := 'MATCH SHORTEST WALK GROUPS p = (n)-[e:CYCLE WHERE e.allowed = TRUE]-+(n)
         WHERE GRAPH_ID(n) = 1';
     miss constant text := 'MATCH ANY SHORTEST WALK (a)-[:CYCLE]->+(b)
-        WHERE GRAPH_ID(a) = $start AND GRAPH_ID(b) = $finish RETURN GRAPH_ID(b)';
+        WHERE GRAPH_ID(a) = $`start` AND GRAPH_ID(b) = $`finish` RETURN GRAPH_ID(b)';
     path_nodes gql.graphid[] := '{}';
     path_prefix gql.graphid[] := '{}';
     final_edges gql.graphid[] := '{}';
@@ -1088,6 +1106,12 @@ BEGIN
     PERFORM gql.create_edge(g, '2', '1', 'CYCLE');
     ASSERT NOT EXISTS (SELECT FROM gql.query(g, miss, '{"start":1,"finish":4}', 1, 3) AS t(id gql.graphid)),
         'an unreachable destination must exhaust the frontier even when the start can cycle';
+    ASSERT (SELECT count(*) = 1 AND count(id) = 0
+        FROM gql.query(g, 'OPTIONAL ' || miss, '{"start":1,"finish":4}', 1, 3) AS t(id gql.graphid)),
+        'exhausting the unbounded search produces one unbound optional row';
+    ASSERT (SELECT count(*) = 1 AND min(id::bigint) = 2
+        FROM gql.query(g, 'OPTIONAL ' || miss, '{"start":1,"finish":2}', 1, 3) AS t(id gql.graphid)),
+        'a successful unbounded optional search retains its destination';
     BEGIN
         PERFORM FROM gql.query(g, miss, '{"start":1,"finish":4}', 1, 2) AS t(id gql.graphid);
         RAISE EXCEPTION 'a cycle transition escaped state accounting';
@@ -1139,7 +1163,7 @@ DECLARE
     pattern constant text := ' WALK p = (a:Origin)-[:STEP]->+(b:Goal)';
     fixed constant text := ' WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 3';
     projection constant text := ' RETURN GRAPH_ID(a), GRAPH_ID(b), EDGE_IDS(p)';
-    length_pattern constant text := ' WALK p = (a:Origin WHERE PATH_LENGTH(p) <= $upper AND a.name <> b.name)
+    length_pattern constant text := ' WALK p = (a:Origin WHERE PATH_LENGTH(p) <= $`upper` AND a.name <> b.name)
         -[e:STEP WHERE (PATH_LENGTH(p) = 2 AND e.ok = b.ok)
                      OR (PATH_LENGTH(p) >= 4 AND e.ok = a.ok)]->+(b:Goal)';
     length_params constant jsonb := '{"upper":4}';
@@ -1253,8 +1277,8 @@ BEGIN
     UPDATE unbounded_pairs.edges SET properties = '{"ok":true}' WHERE label = 'STEP';
     ASSERT (SELECT array_agg(target::bigint ORDER BY target) = ARRAY[3,3,3,3]::bigint[]
             FROM gql.query(g, 'MATCH SHORTEST 2 WALK GROUPS p =
-                 (a:Origin WHERE a.name <> b.name)-[e:STEP WHERE e.ok = b.ok AND GRAPH_ID(b) <> GRAPH_ID(a)]
-                 -{2,}(b:Goal WHERE b.name IS NOT NULL)
+                 (a:Origin WHERE a.name <> b.name)-[e:STEP WHERE e.ok = b.ok AND GRAPH_ID(b) <> GRAPH_ID(a)
+                 ]-{2,}(b:Goal WHERE b.name IS NOT NULL)
                  WHERE GRAPH_ID(a) = 1 RETURN GRAPH_ID(b)') AS q(target gql.graphid)),
         'both frontier directions must qualify every hop using the selected pair, not the frontier vertex';
     UPDATE unbounded_pairs.nodes SET properties = properties || '{"ok":true}' WHERE id = '1';
@@ -1262,8 +1286,8 @@ BEGIN
         ' RETURN PATH_LENGTH(p)', length_params) AS q(hops int) ORDER BY hops) = ARRAY[2,2,4,4],
         'an underfilled quota must skip disallowed lengths and stop even with a viable cycle';
     ASSERT (SELECT cardinality(es) = 4 FROM gql.query(g,
-        'MATCH ANY SHORTEST' || replace(length_pattern, 'PATH_LENGTH(p) <= $upper',
-            'NOT (PATH_LENGTH(p) < $upper)') || fixed || ' RETURN EDGE_IDS(p)', length_params, 1)
+        'MATCH ANY SHORTEST' || replace(length_pattern, 'PATH_LENGTH(p) <= $`upper`',
+            'NOT (PATH_LENGTH(p) < $`upper`)') || fixed || ' RETURN EDGE_IDS(p)', length_params, 1)
         AS q(es gql.graphid[])), 'an inline length predicate can exclude the ordinary minimum';
     ASSERT NOT EXISTS (SELECT FROM gql.query(g, 'MATCH SHORTEST 2' || length_pattern || fixed ||
         ' AND PATH_LENGTH(p) = 4 RETURN EDGE_IDS(p)', length_params) AS q(es gql.graphid[])),
@@ -1623,7 +1647,19 @@ RESET ROLE;
 REVOKE SELECT ON "shortest ""graph".edges FROM gql_shortest_reader;
 SET ROLE gql_shortest_reader;
 DO $$
+DECLARE bfs text;
 BEGIN
+    FOREACH bfs IN ARRAY ARRAY['on','off'] LOOP
+        PERFORM set_config('pg_gql.enable_shortest_bfs',bfs,true);
+        BEGIN
+            PERFORM FROM gql.query('shortest "graph',
+                'LIMIT 0 MATCH ANY SHORTEST WALK (a)-[]->{1,3}(b)
+                 WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 3 RETURN GRAPH_ID(b)') AS t(id gql.graphid);
+            RAISE EXCEPTION 'an empty initial page bypassed the edge ACL';
+        EXCEPTION WHEN insufficient_privilege THEN NULL;
+        END;
+    END LOOP;
+    PERFORM set_config('pg_gql.enable_shortest_bfs','on',true);
     BEGIN
         PERFORM * FROM gql.query('shortest "graph',
             'MATCH ANY SHORTEST WALK (a)-[]->{1,3}(b)

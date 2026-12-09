@@ -20,9 +20,9 @@ PATTERNS = {
     "selective": FIXED,
     "wide": FIXED,
     "fork": FIXED + ", (b)-[:LINK]->(d)",
-    "cycle": FIXED + "-[:CLOSE]->(a)",
+    "cycle": FIXED + "-[:`CLOSE`]->(a)",
     "bounded": "(a:Vertex)-[:LINK]->{1,2}(c:Vertex)",
-    "segmented": "(a:Vertex)-[:LINK]->{1,2}(c:Vertex)-[:CLOSE]->(a)",
+    "segmented": "(a:Vertex)-[:LINK]->{1,2}(c:Vertex)-[:`CLOSE`]->(a)",
     "distinct": FIXED,
     "topn": FIXED,
 }

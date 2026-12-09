@@ -268,7 +268,52 @@ BEGIN
     ASSERT (SELECT properties FROM native_bulk WHERE id = '1') = '{"v":1}'::jsonb;
 END;
 $$;
-DROP TABLE native_parallel, native_bulk, native_edge, native_heap, native_copy;
+CREATE TABLE native_map_node (
+    id gql.graphid PRIMARY KEY,
+    properties gql.property_map NOT NULL,
+    labels text[] NOT NULL DEFAULT '{}',
+    kind text GENERATED ALWAYS AS ('n'::text) STORED
+) USING graph_node_am;
+CREATE TABLE native_map_edge (
+    id gql.graphid PRIMARY KEY,
+    source gql.graphid NOT NULL,
+    target gql.graphid NOT NULL,
+    label text NOT NULL,
+    properties gql.property_map NOT NULL,
+    kind text GENERATED ALWAYS AS ('e'::text) STORED
+) USING graph_edge_am;
+ALTER TABLE native_map_node ALTER COLUMN properties SET STORAGE EXTERNAL;
+INSERT INTO native_map_node (id, properties, labels)
+VALUES ('1', gql.pack_property_map(ARRAY['payload', 'number'],
+        ARRAY[gql.pack_property_scalar(decode(repeat('00f09f9880', 32768), 'hex')),
+              gql.pack_property_scalar('-0'::float8)]), ARRAY['Typed']);
+INSERT INTO native_map_edge (id, source, target, label, properties)
+VALUES ('2', '1', '1', 'LINK',
+        gql.pack_property_map(ARRAY['weight'], ARRAY[gql.pack_property_scalar(42)]));
+UPDATE native_map_edge SET properties =
+    gql.pack_property_map(ARRAY['weight'], ARRAY[gql.pack_property_scalar(43)]);
+VACUUM FULL native_map_node;
+CLUSTER native_map_edge USING native_map_edge_pkey;
+DO $$
+BEGIN
+    ASSERT (SELECT pg_temp.native_info('native_map_node', ctid) @> '{"tag":65,"external":true}'
+            FROM native_map_node);
+    ASSERT (SELECT pg_temp.native_info('native_map_edge', ctid) @> '{"tag":50}'
+            FROM native_map_edge);
+    ASSERT (SELECT kind = 'n' AND labels = ARRAY['Typed']
+                AND s.utf8 = decode(repeat('00f09f9880', 32768), 'hex')
+                AND float8send(f.approximate) = decode('8000000000000000', 'hex')
+            FROM native_map_node,
+                LATERAL gql.unpack_property_scalar(gql.get_property_scalar(properties, 'payload')) AS s,
+                LATERAL gql.unpack_property_scalar(gql.get_property_scalar(properties, 'number')) AS f);
+    ASSERT (SELECT source = '1' AND target = '1' AND label = 'LINK'
+                AND kind = 'e' AND s.whole = 43
+            FROM native_map_edge,
+                LATERAL gql.unpack_property_scalar(gql.get_property_scalar(properties, 'weight')) AS s);
+END;
+$$;
+DROP TABLE native_parallel, native_bulk, native_edge, native_heap, native_copy,
+           native_map_node, native_map_edge;
 DROP FUNCTION pg_temp.native_info(regclass,tid);
 DROP EXTENSION pg_gql;
 SELECT 'native storage checks passed';

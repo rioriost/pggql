@@ -24,13 +24,15 @@ Compaction の1作業単位は最大2つの既存 Chunk と256版の Delta を�
 名前付きパラメーターと型付き SQL 射影を利用できる。読取りでは束縛したノード・エッジを
 [`gql.node_value`／`gql.edge_value`](docs/phase_2a_query_ja.md#単一のグラフ要素値)として返せる。
 GQL フロントエンドは単一とする。[規格対応表と移行時の注意](docs/phase_2_features_ja.md)を参照。
-クエリー意味論の対応範囲には MGQL を採り入れた [Lean 参照仕様](formal/README.md)を使い、
+クエリー意味論は ISO GQL を直接の根拠とする [Lean 参照仕様](formal/README.md)でモデル化し、
 TLA+、CBMC、Frama-C で別の検証を補う。
-[固定長 MATCH](docs/phase_2j_fixed_paths_ja.md) では最大8個のエッジ項を連ね、
+[固定長 MATCH](docs/phase_2j_fixed_paths_ja.md) の非選択読取りでは `gql.request` の1パスに128個を
+超えるエッジ項を連ねられる（直接 SQL では1パス64個まで）。
 各ホップのラベル・向きを指定し、途中の変数を参照できる。
 パスごとに `WALK`／`TRAIL`／`SIMPLE`／`ACYCLIC` も指定できる。
-[複数パターンの MATCH](docs/phase_2k_connected_patterns_ja.md) では全体で8個のエッジ項の範囲内で、
-共有変数の有無にかかわらず最大4個の固定長パターンを組み合わせられる。
+[複数パターンの MATCH](docs/phase_2k_connected_patterns_ja.md) では共有変数の有無にかかわらず、
+作業グラフ上で非選択の固定長パターンを組み合わせられる。公開要求は直接 SQL の
+パターン合計128個・記述上のエッジ項合計128個を超えて記述できる。
 [保存方向を問わないエッジ項](docs/phase_2l_either_direction_ja.md)により、固定長の
 読取りでは保存された有向エッジをどちら向きにも照合できる。
 [WHERE の論理条件](docs/phase_2m_boolean_where_ja.md)により、読取り・書込みの
@@ -122,11 +124,11 @@ container system start --enable-kernel-install
 make test
 ```
 
-`make test` は Linux/arm64 の開発イメージをビルドし、PGXS で C 拡張を
-コンパイル・インストールし、非 root ユーザーで SQL 回帰試験、
-isolation test、PostgreSQL TAP test を実行する。
-すべての DB は使い捨てとし、ポートやホストディレクトリは公開せず、
-終了時にテスト用コンテナを削除する。
+`make test` は PGXS で C 拡張をコンパイル・インストールし、非 root ユーザーで
+SQL 回帰試験、isolation test、PostgreSQL TAP test を実行する。
+使い捨てゲスト内で現行ソースをビルドし、終了時にゲストと一時イメージを削除する。
+反復検証では[ツールチェーンイメージ](docs/development_ja.md#テストイメージの保持方針)を
+再利用し、毎回のイメージ作成を省ける。
 
 `make bench-snb` は [LDBC SNB Interactive v1 の読み取りサブセット](docs/engine_comparison_ja.md#ldbc-snb-interactive-v1-読み取りサブセット)
 を pggql、Apache AGE、Neo4j で比較する。`SNB_SUITE=extended` で固定長の返信照合と

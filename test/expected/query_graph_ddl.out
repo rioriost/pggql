@@ -1,3 +1,141 @@
 -- SPDX-License-Identifier: MIT
 \set ECHO none
+NOTICE:  00000
+t
+NOTICE:  00000
+NOTICE:  02000
+WARNING:  01G11
+NOTICE:  01G11
+WARNING:  01G11
+NOTICE:  02000
+WARNING:  01G11
+NOTICE:  01G11
+NOTICE:  00001
+WARNING:  01G03
+NOTICE:  01G03
+NOTICE:  00000
+WARNING:  01G11
+NOTICE:  00001
+NOTICE:  00001
+WARNING:  01G11
+NOTICE:  01G11
+WARNING:  01G03
+NOTICE:  00001
+WARNING:  01G11
+WARNING:  01G11
+NOTICE:  01G11
+t
+WARNING:  01G11
+WARNING:  01G11
+NOTICE:  02000
+NOTICE:  GQL request completion
+DETAIL:  Result: binding table
+Status: note: successful completion
+t
+NOTICE:  GQL request completion
+DETAIL:  Result: empty binding table
+Status: note: no data
+WARNING:  null value eliminated in GQL set function
+DETAIL:  Status: warn: null value eliminated in set function
+NOTICE:  GQL request completion
+DETAIL:  Result: binding table
+Status: warn: null value eliminated in set function
+0
+WARNING:  null value eliminated in GQL set function
+DETAIL:  Status: warn: null value eliminated in set function
+NOTICE:  GQL request completion
+DETAIL:  Result: binding table
+Status: warn: null value eliminated in set function
+t
+NOTICE:  GQL request completion
+DETAIL:  Result: omitted
+Status: note: successful completion - omitted result
+WARNING:  GQL graph "gql_completion_missing" does not exist, skipping
+DETAIL:  Status: warn: graph does not exist
+NOTICE:  GQL request completion
+DETAIL:  Result: omitted
+Status: warn: graph does not exist
+WARNING:  null value eliminated in GQL set function
+WARNING:  GQL graph "gql_completion_missing" does not exist, skipping
+WARNING:  01G03
+WARNING:  01G03
+WARNING:  01G03
+WARNING:  01G03
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+Packed scalar input width checks passed
 GQL graph DDL checks passed

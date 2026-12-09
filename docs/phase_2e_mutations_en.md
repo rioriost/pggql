@@ -20,7 +20,7 @@ gql.execute(
 The function is SECURITY INVOKER and PARALLEL UNSAFE, with the same fixed
 search path as `gql.query`. Exact SQL result-column definitions are mandatory.
 Both bounds accept 1..1000000; null arguments use `22004`, invalid bounds `22023`.
-Graph-name/query/parameter limits remain 63 bytes/65536 bytes/1 MiB, with
+Graph-name/query/parameter limits are 127 characters/2 MiB/1 MiB, with
 64 RETURN expressions and 32 WHERE comparisons. The existing expression,
 parameter and exact result-type rules apply.
 
@@ -75,9 +75,10 @@ entire map. Pass a named JSON object, for example
 `'{"properties":{"name":"Ada","active":true}}'` as `p_parameters`.
 The object counts as one SET item and is subject to the parameter payload
 limit. Top-level null values are omitted; nested JSON nulls are retained.
-An empty object clears the map. A missing key, JSON null or any non-object
-value raises `22023`, even when no rows match; an SQL NULL parameter map
-raises `22004`. This form supports the same fixed and quantified matches,
+An empty object clears the map. A missing parameter key raises `42000`.
+JSON null and other non-object values raise `22023`, even when no rows
+match; an SQL NULL parameter map raises `22004`. This form supports the
+same fixed and quantified matches,
 write privileges, RLS, and graph type checks as a property list.
 `DELETE` and `NODETACH DELETE` reject a node deletion that would leave an
 incident edge. `DETACH DELETE n` deletes the selected nodes and their
@@ -155,7 +156,7 @@ SELECT *
 FROM gql.execute(
     'query_example',
     'MATCH ALL SHORTEST WALK (a)-[:KNOWS]->{1,2}(b)
-     WHERE GRAPH_ID(a) = $from AND (b.seen IS NULL OR b.seen = FALSE)
+     WHERE GRAPH_ID(a) = $"from" AND (b.seen IS NULL OR b.seen = FALSE)
      SET b.seen = TRUE RETURN GRAPH_ID(b), b.seen',
     '{"from":1}', 16, 16, p_max_bindings => 1, p_max_states => 1000
 ) AS t(node_id gql.graphid, seen jsonb);
@@ -190,12 +191,15 @@ path metadata (`PATH_LENGTH`, `NODE_IDS`, `EDGE_IDS`). These can
 be combined with parentheses, unary `+` and `-`, decimal arithmetic
 (`+`, `-`, `*`, `/`), string concatenation (`||`), equality, numeric ordering,
 `IS [NOT] NULL`, Boolean `NOT`/`AND`/`OR`, strict
-[`CAST(expression AS type)`](phase_2g_property_types_en.md), and searched
-`CASE WHEN ... THEN ... [ELSE ...] END`.
+[`CAST(expression AS type)`](phase_2g_property_types_en.md), supported
+[scalar `CASE` forms](phase_2a_query_en.md#scalar-expressions-on-matched-rows),
+`COALESCE`, and `NULLIF`.
 For example, `SET e.total = (e.unit_price + $fee) * e.quantity`.
 Equality compares JSONB values without coercion. Numeric ordering does not
 coerce strings to numbers. Boolean operators use three-valued logic. `CASE`
 evaluates only the chosen result; an omitted `ELSE` yields null if no test is true.
+`COALESCE` evaluates only up to the first non-null value. `NULLIF` uses the
+same equality and can produce an ordinary null assignment.
 Property expressions are limited to 256 terms per statement and 32 levels
 of parentheses, casts, unary operators, aggregate calls or nested `CASE`.
 `ELEMENT_ID` stores a JSON string and `GRAPH_ID` a JSON number; neither

@@ -7,6 +7,8 @@
 SET client_min_messages = warning;
 CREATE EXTENSION pg_gql;
 SET search_path = public, gql;
+-- Include identity aggregates over the legacy implicit group.
+SET pg_gql.legacy_return_grouping = on;
 DO $$
 DECLARE g text := 'metadata "graph';
 BEGIN
@@ -318,7 +320,7 @@ BEGIN
         ('MATCH p = (n) RETURN COUNT(ELEMENTS(n))', '42804'),
         ('MATCH p = (n) RETURN COUNT(p)', '42804'),
         ('MATCH p = (n) RETURN ELEMENTS(p)', '42804'),
-        ('MATCH p = (n) RETURN PATH_LENGTH(q)', '42703'),
+        ('MATCH p = (n) RETURN PATH_LENGTH(q)', '42000'),
         ('MATCH p = (n) RETURN p', '42804'),
         ('MATCH p = (n) WHERE PATH_LENGTH(p) = 1.5 RETURN PATH_LENGTH(p)', '22023'),
         ('MATCH p = (n) WHERE PATH_LENGTH(p) = 2147483648 RETURN PATH_LENGTH(p)', '22003'),

@@ -49,7 +49,7 @@ SELECT *
 FROM gql.query(
     'query_example',
     'MATCH TRAIL (a)-[:KNOWS]->{0,3}(b)
-     WHERE GRAPH_ID(a) = $start
+     WHERE GRAPH_ID(a) = $"start"
      RETURN GRAPH_ID(b), b.name',
     '{"start":1}', 1000, 10000
 ) AS q(node_id gql.graphid, name jsonb);
@@ -317,11 +317,11 @@ pggql は入れ子グループの最内リストを個別に集約する。外�
 より深ければ入れ子の JSON 配列を含む `jsonb[]` を返す。空のリストは元の位置に0または NULL を
 残し、外側の反復がなければ空配列となる。
 
-横方向の集約は `GROUP BY` を暗黙に行わず、`RETURN`、`GROUP BY` のキー、
-読取りの `RETURN` 前後の `ORDER BY`、段階的な書込みの入力並べ替えキーや
+横方向の集約は `GROUP BY` を暗黙に行わず、直接または複合スカラー式のオペランドとして
+`RETURN`、`GROUP BY` のキー、読取りの `RETURN` 前後の `ORDER BY`、段階的な書込みの入力並べ替えキーや
 プロパティ式に使える。WHERE 節では経路選択後・入力ページング前に照合を絞り込む。
 結果型に対応する
-[1段の縦方向の集約](phase_2a_query_ja.md#グループ化と集約)にも渡せる。
+[1段の縦方向の集約](phase_2a_query_ja.md#グループ化と集約)（縦方向集約の複合スカラー式オペランドを含む）にも渡せる。
 縦方向の数値集約で配列を平坦化することはない。
 型指定付きのグループのプロパティは、呼出し元の権限・ポリシーと文の Snapshot の下で読み取り、
 経路選択と WHERE 節の後に型変換する。入力の並べ替えキーは入力ページングの前、

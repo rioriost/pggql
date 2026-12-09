@@ -27,8 +27,12 @@ never stops the global services or prunes unrelated containers/images.
 | Command | Behavior |
 | --- | --- |
 | `make help` | Show local commands; no runtime or host PostgreSQL needed |
-| `make image` | Build and install the extension into the development image |
-| `make test` | Build, start a fresh private cluster, and run PGXS `installcheck` |
+| `make image` | Build and retain a development image with the extension installed |
+| `make test-base-image TEST_BASE_IMAGE=...` | Build and retain a toolchain-only image for repeated tests |
+| `make test` | Build, start a fresh private cluster, and run PGXS `installcheck`; remove the temporary image or reuse `TEST_BASE_IMAGE` |
+| `make test-formal-engine` | With the [pinned Lean toolchain](../formal/README.md), compare model results to the engine in a fresh private cluster |
+| `make test-unicode UNICODE_DATA_DIR=...` | Verify Unicode 16.0 normalization, full case mappings, identifier boundaries, and decimal digits in `gql.request` |
+| `make test-uca UNICODE_DATA_DIR=...` | Verify ICU's CLDR 46 root ordering and Unicode 16.0 canonical equivalence through `gql.uca_compare`; use Trixie |
 | `make bench-expand` | [Compare the two expansion strategies](phase_2o_expand_benchmark_en.md) on a fresh synthetic graph |
 | `make bench-rls` | [Measure node and edge RLS cost](phase_2r_rls_benchmark_en.md) on a fresh synthetic graph |
 | `make compare-images` / `make compare-smoke` | Prepare [Neo4j and Apache AGE on ARM64](engine_comparison_en.md) and check matched shortest-path cases |
@@ -42,14 +46,45 @@ never stops the global services or prunes unrelated containers/images.
 For the state budget and the migration from legacy traversal settings, see the
 [shortest-path execution contract](phase_2d_shortest_en.md#execution-and-resource-contract).
 
+For `make test-unicode`, put `DerivedCoreProperties.txt`, `NormalizationTest.txt`,
+`SpecialCasing.txt`, and `UnicodeData.txt` from the official [Unicode 16.0.0 UCD](https://www.unicode.org/Public/16.0.0/ucd/)
+in a local directory and pass its path as `UNICODE_DATA_DIR`. The target uses
+Python 3.9 or later and checks the published files against pinned SHA-256 digests.
+It regenerates the XID header without changing it. In a disposable UTF-8
+PostgreSQL cluster it checks normalization and full, context-independent
+upper/lower mapping, including strings with U+0000. It submits bare aliases
+with code points at and around each XID range boundary in both leading and
+continuation positions, and checks decimal digit values against `UnicodeData.txt`.
+It does not test UTS #10 collation.
+
+For `make test-uca`, add CLDR 46's
+[`CollationTest_CLDR_NON_IGNORABLE.txt`](https://raw.githubusercontent.com/unicode-org/cldr/release-46/common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)
+to the directory containing Unicode 16.0 `NormalizationTest.txt`. This target
+also checks the input files' SHA-256 digests. It verifies all three UCA weight
+levels and tests that GQL uses code-point comparisons even when the disposable
+database defaults to a conflicting ICU order. Use PostgreSQL 18.7 Trixie
+with ICU 76.1 as the reference for tests covering all three synchronized
+Unicode annexes and standards. The default Bookworm image has older ICU data.
+
+```sh
+make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-trixie \
+  PG_IMAGE=docker.io/library/postgres:18.7-trixie
+make test test-unicode test-uca UNICODE_DATA_DIR=/path/to/data \
+  TEST_BASE_IMAGE=pggql-test-base:pg18-trixie
+```
+
+Native builds against PostgreSQL built with ICU also need the matching ICU
+development headers and libraries (`libicu-dev` on Debian). The development
+image installs them automatically.
+
 `make psql` requires `CREATE EXTENSION pg_gql;` before calling `gql.version()`.
 Exit psql with `\q`; the cluster is shut down and the container is removed.
 There is no persistent development database in this bootstrap.
 
-The image contains a source snapshot. Rebuild after edits; source directories
-are not bind-mounted. Binaries and regression outputs stay inside the container.
-Failed runs print server logs, SQL/isolation differences, and TAP log tails
-before returning a nonzero exit status. To inspect interactively, use `make shell`, then run:
+The development image used by `make shell` contains a source snapshot.
+Binaries and regression outputs stay inside the container. Failed runs print
+server logs, SQL/isolation differences, and TAP log tails before returning a
+nonzero exit status. To inspect interactively, use `make shell`, then run:
 
 ```sh
 sh tools/test-container.sh
@@ -62,21 +97,46 @@ runner and TAP harness stop their databases even on test failure.
 
 ## Isolation and resources
 
-Builds and runs default to 2 CPUs and 2 GiB of VM memory:
+Test guests default to 2 CPUs and 2 GiB of VM memory:
 
 ```sh
 make test CPUS=4 MEMORY=4g
-make test IMAGE=pggql-dev:my-worktree
+make test TEST_BASE_IMAGE=pggql-test-base:pg18-bookworm
 ```
 
-Container IDs are automatically generated to avoid replacing an existing
-container. Use a distinct `IMAGE` tag for concurrent worktrees; this bootstrap
-does not serialize simultaneous builds targeting the same tag.
+Test image builds reuse the existing BuildKit CPU and memory allocation,
+or use the Apple Container defaults if there is no builder.
+
+### Test image retention
+
+`make test`, `make test-formal-engine`, `make test-unicode`, and `make test-uca`
+build a toolchain-only image with a unique `pggql-test` tag by default.
+They mount the current source and test inputs read-only, copy them into the
+disposable guest, then build and install there before running tests as `postgres`.
+The runner deletes only the temporary tag after the guest is removed, whether
+the test succeeds or fails. If cleanup is interrupted or cannot verify that
+the guest is gone, check `container list -a` before running
+`container image delete` with the exact temporary tag reported by the runner.
+Do not prune shared resources.
+
+For repeated runs, build one cache per PostgreSQL/distribution configuration
+with `make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-bookworm`,
+then pass that same tag to the tests. An existing compatible development image
+can also serve as `TEST_BASE_IMAGE`. In this mode the selected image determines
+the PostgreSQL and ICU versions; `PG_IMAGE` only applies to image builds.
+The runner does not invoke BuildKit or delete the supplied tag.
+`make image`, interactive commands, and benchmarks retain their images.
+Use distinct `IMAGE` tags when building retained development images for
+concurrent worktrees; test guests and temporary tags already have unique names.
+`container system df` shows image and container storage separately. Deleting
+a tag does not guarantee recovery of its displayed size: layers may be shared
+or retained in the builder cache, which is not pruned.
 
 Tests run as the image's `postgres` OS user. Local socket authentication is
 `trust` **only inside the disposable, private test VM**, TCP listening is
-disabled, and no ports or host directories are published. The SQL/isolation
-cluster rejects host authentication; TAP replication uses private Unix sockets.
+disabled, and no ports or writable host directories are published. The
+SQL/isolation cluster rejects host authentication; TAP replication uses private
+Unix sockets.
 Durability (`fsync`) remains enabled. Do not repurpose this
 configuration for a persistent or production server.
 

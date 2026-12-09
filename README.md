@@ -24,13 +24,16 @@ parameterized SQL and the caller's RLS/snapshot, with named parameters and typed
 SQL projections. A read can return a bound node or edge as
 [`gql.node_value` or `gql.edge_value`](docs/phase_2a_query_en.md#singleton-element-values).
 pggql uses one GQL frontend. See the [standards crosswalk and migration notes](docs/phase_2_features_en.md).
-The [Lean reference specification](formal/README.md) adapts MGQL for the
-modeled query semantics, alongside separate TLA+, CBMC, and Frama-C checks.
-[Fixed-length MATCH](docs/phase_2j_fixed_paths_en.md) supports
-up to eight edge terms with per-hop labels, mixed directions, intermediate
-bindings, and explicit `WALK`, `TRAIL`, `SIMPLE`, and `ACYCLIC` modes.
-[Multi-pattern MATCH](docs/phase_2k_connected_patterns_en.md) combines up to
-four fixed patterns, with or without shared variables, within the same eight-edge total.
+The [Lean reference specification](formal/README.md) models query semantics
+directly from ISO GQL, alongside separate TLA+, CBMC, and Frama-C checks.
+[Fixed-length MATCH](docs/phase_2j_fixed_paths_en.md) supports non-selective
+paths beyond 128 written edge terms in `gql.request` (64 per path in direct SQL),
+with per-hop labels, mixed directions, intermediate bindings, and explicit `WALK`,
+`TRAIL`, `SIMPLE`, and `ACYCLIC` modes.
+[Multi-pattern MATCH](docs/phase_2k_connected_patterns_en.md) combines
+non-selective fixed patterns on the working graph, with or without shared
+variables. Public requests can exceed the direct SQL totals of 128 patterns
+and 128 written edge terms.
 [Either-direction terms](docs/phase_2l_either_direction_en.md) let fixed reads
 match a stored directed edge in either orientation.
 [Boolean WHERE](docs/phase_2m_boolean_where_en.md) adds `NOT`, `OR`,
@@ -134,10 +137,12 @@ container system start --enable-kernel-install
 make test
 ```
 
-`make test` builds a Linux/arm64 development image, compiles and installs the
-C extension with PGXS, and runs SQL regressions, isolation tests, and PostgreSQL
-TAP tests as a non-root user. All databases are disposable, no ports or host
-directories are published, and the test container is deleted on exit.
+`make test` compiles and installs the C extension with PGXS and runs SQL
+regressions, isolation tests, and PostgreSQL TAP tests as a non-root user.
+It builds the current sources inside a disposable guest and removes the guest
+and its temporary image on exit. For repeated runs, reuse a
+[toolchain image](docs/development_en.md#test-image-retention) without building
+a new image each time.
 
 `make bench-snb` runs the [LDBC SNB Interactive v1 read subset](docs/engine_comparison_en.md#ldbc-snb-interactive-v1-read-subset)
 against pggql, Apache AGE, and Neo4j. Add `SNB_SUITE=extended` to include

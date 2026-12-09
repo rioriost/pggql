@@ -31,7 +31,7 @@ FROM (
 
 CREATE TEMP TABLE expand_workloads AS
 SELECT workload, rows,
-       format('MATCH WALK p = (a)-[:STEP]->{%s}(b) WHERE GRAPH_ID(a) = $start RETURN GRAPH_ID(b), EDGE_IDS(p)',
+       format('MATCH WALK p = (a)-[:STEP]->{%s}(b) WHERE GRAPH_ID(a) = $`start` RETURN GRAPH_ID(b), EDGE_IDS(p)',
               hops) AS statement,
        jsonb_build_object('start', start_id) AS parameters,
        1 + rows * hops AS max_states

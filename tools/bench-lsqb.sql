@@ -87,6 +87,11 @@ SELECT workload, seq, format('SELECT * FROM gql.query(''lsqb'', %L) AS r(%s)', g
     CASE WHEN :'analytics'::boolean THEN 'bucket bigint, path_count bigint, entity_count bigint'
          ELSE 'hits bigint' END) AS stmt
 FROM input;
+SELECT NOT :'analytics'::boolean AS legacy_lsqb_counts \gset
+\if :legacy_lsqb_counts
+-- The LSQB counts measure the legacy implicit-group count plans.
+SET pg_gql.legacy_return_grouping = on;
+\endif
 \if :{?pggql_fixed_cycle_count}
 SELECT current_setting('pg_gql.enable_fixed_cycle_count') AS fixed_cycle_count_setting \gset
 SET pg_gql.enable_fixed_cycle_count = :'pggql_fixed_cycle_count';
