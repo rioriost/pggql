@@ -1199,7 +1199,6 @@ BEGIN
         'FOR item IN [TRUE] RETURN item AS hit',
         'CALL { RETURN TRUE AS item } RETURN item AS hit',
         'OPTIONAL CALL probe() RETURN TRUE AS hit',
-        'OPTIONAL { MATCH () } RETURN TRUE AS hit',
         'INSERT (:Probe)',
         'RETURN TRUE AS hit NEXT RETURN TRUE AS hit'
     ] LOOP
@@ -2087,7 +2086,7 @@ BEGIN
         ('CREATE GRAPH rejected { (:A {p :: STRING, p :: STRING}) }', '42710'),
         ('CREATE GRAPH rejected { (:A), ()-[:E IMPLIES {p STRING, p STRING}]->() }', '42710'),
         ('CREATE GRAPH rejected { NODE A (:A {p :: STRING}), DIRECTED EDGE `IMPLIES` => :E {p :: INTEGER} CONNECTING (A TO A) }', '42804'),
-        ('CREATE GRAPH rejected { (:A {p :: DATE}) }', '0A000'),
+        ('CREATE GRAPH rejected { (:A {p :: UUID}) }', '0A000'),
         ('CREATE GRAPH rejected { (:A), (:`Unknown`)-[:LINK]->() }', '42704'),
         ('CREATE GRAPH rejected { (:A), ()-[:LINK]->(:a) }', '42704'),
         ('CREATE GRAPH rejected { (:A {p :: STRING})-[:LINK]->() }', '0A000'),
@@ -9739,6 +9738,160 @@ RETURN @'a\nb''c' AS s1, // inline comment
                 YIELD a
                 RETURN *
             $gql$) AS t(a gql.node_value));
+
+    -- Wave 2 Batch D: G037, GF10, GF11
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'MATCH (a)-[e]->? (b) ' ||
+                'RETURN PERCENTILE_CONT(a.age, 0.5) AS pc, ' ||
+                'PERCENTILE_DISC(a.age, 0.5) AS pd, ' ||
+                'COLLECT_LIST(a.name) AS cl'
+            )) = ARRAY['G037', 'GF10', 'GF11', 'GL04', 'GV50'];
+    PERFORM * FROM gql.execute(
+        'annex_d_bc',
+        $gql$INSERT (c:Person {name: 'Carol', age: 40}), (d:Person {name: 'Dave', age: 20}) RETURN GRAPH_ID(c)$gql$
+    ) AS t(id gql.graphid);
+    ASSERT (SELECT cnt = 5
+            FROM gql.query('annex_d_bc', 'MATCH (a:Person)-[e]->? (b:Person) RETURN COUNT(*) AS cnt GROUP BY ()') AS t(cnt int8));
+    ASSERT (SELECT pc = 30.0 AND pd = 30.0
+               AND jsonb_typeof(cl) = 'array' AND jsonb_array_length(cl) = 3
+            FROM gql.query('annex_d_bc', $gql$
+                MATCH (n:Person)
+                WHERE n.age IS NOT NULL
+                RETURN PERCENTILE_CONT(CAST(n.age AS FLOAT), 0.5) AS pc,
+                       PERCENTILE_DISC(CAST(n.age AS FLOAT), 0.5) AS pd,
+                       COLLECT_LIST(n.name) AS cl
+                GROUP BY ()
+            $gql$) AS t(pc float8, pd float8, cl jsonb));
+
+    -- Wave 2 Batch E: GV01..GV41, GV61..GV72, GF07
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'RETURN CAST(1 AS INT8) AS v01, CAST(1 AS INT32) AS v02, CAST(1 AS INT64) AS v03, ' ||
+                'CAST(1 AS INT128) AS v04, CAST(1 AS INT256) AS v05, CAST(1 AS SMALL INTEGER) AS v06, ' ||
+                'CAST(1 AS BIG INTEGER) AS v07, CAST(1 AS UINT) AS v08, CAST(1 AS UINT8) AS v09, ' ||
+                'CAST(1 AS UINT16) AS v10, CAST(1 AS UINT32) AS v11, CAST(1 AS UINT64) AS v12, ' ||
+                'CAST(1 AS UINT128) AS v13, CAST(1 AS UINT256) AS v14, CAST(1 AS USMALLINT) AS v15, ' ||
+                'CAST(1 AS UBIGINT) AS v16, CAST(1.0 AS FLOAT16) AS v17, CAST(1.0 AS FLOAT32) AS v18, ' ||
+                'CAST(1.0 AS FLOAT64) AS v19, CAST(1.0 AS FLOAT128) AS v20, CAST(1.0 AS FLOAT256) AS v21, ' ||
+                'CAST(1.0 AS REAL) AS v22, CAST(1.0 AS DOUBLE) AS v23, ' ||
+                'X''4142'' AS v24, CAST(X''41'' AS BYTES(4)) AS v25, CAST(X''41'' AS BYTES(1, 4)) AS v26, ' ||
+                'CAST(X''41'' AS VARBINARY) AS v27, CAST(X''41'' AS BINARY(2)) AS v28, ' ||
+                'BTRIM(X''004100'', X''00'') AS v29, BYTE_LENGTH(X''4142'') AS v30, ' ||
+                'DATE ''2026-04-12'' AS v31, TIME ''10:20:30+09:00'' AS v32, ' ||
+                'TIMESTAMP ''2026-04-12T10:20:30+09:00'' AS v33, TIME ''10:20:30'' AS v34, ' ||
+                'TIMESTAMP ''2026-04-12T10:20:30'' AS v35, DURATION ''P1Y2M'' AS v36, ' ||
+                'CAST(DURATION ''P1D'' AS DURATION(DAY TO SECOND)) AS v37, ' ||
+                'BTRIM(''  hi  '') AS v38, LTRIM(''  hi'') AS v39, RTRIM(''hi  '') AS v40, ' ||
+                '1 IS TYPED TABLE AS v41, 1 IS TYPED ANY<INT | STRING> AS v42, ' ||
+                '1 IS TYPED PROPERTY VALUE AS v43, 1 IS TYPED ANY AS v44, ' ||
+                '1 IS TYPED NULL AS v45, 1 IS TYPED NOTHING AS v46'
+            )) = ARRAY['GA05', 'GA06', 'GF05', 'GF07', 'GL04',
+                       'GV01', 'GV02', 'GV03', 'GV05', 'GV06', 'GV07', 'GV08',
+                       'GV10', 'GV11', 'GV12', 'GV13', 'GV14', 'GV15', 'GV16', 'GV18', 'GV19', 'GV20',
+                       'GV21', 'GV23', 'GV24', 'GV25', 'GV26',
+                       'GV35', 'GV36', 'GV37', 'GV38',
+                       'GV39', 'GV40', 'GV41',
+                       'GV61', 'GV66', 'GV67', 'GV68', 'GV71', 'GV72'];
+    ASSERT (SELECT b = '\x414243'::bytea
+               AND bl = 3 AND ol = 3
+               AND bt = '\x4142'::bytea AND lt = '\x414200'::bytea AND rt = '\x004142'::bytea
+               AND bcat = '\x4142'::bytea
+               AND sbt = 'hi' AND slt = 'hi  ' AND srt = '  hi' AND sbtx = 'hi'
+               AND dt = DATE '2026-04-12'
+               AND tm = TIME '10:20:30'
+               AND ts = TIMESTAMP '2026-04-12 10:20:30'
+               AND dur = INTERVAL '1 year 2 months 3 days 4 hours 5 minutes 6 seconds'
+            FROM gql.request($gql$
+                RETURN X'414243' AS b,
+                       BYTE_LENGTH(X'414243') AS bl,
+                       OCTET_LENGTH(X'414243') AS ol,
+                       BTRIM(X'00414200', X'00') AS bt,
+                       LTRIM(X'00414200', X'00') AS lt,
+                       RTRIM(X'00414200', X'00') AS rt,
+                       X'41' || X'42' AS bcat,
+                       BTRIM('  hi  ') AS sbt,
+                       LTRIM('  hi  ') AS slt,
+                       RTRIM('  hi  ') AS srt,
+                       BTRIM('xxhixx', 'x') AS sbtx,
+                       DATE '2026-04-12' AS dt,
+                       TIME '10:20:30' AS tm,
+                       TIMESTAMP '2026-04-12T10:20:30' AS ts,
+                       DURATION 'P1Y2M3DT4H5M6S' AS dur
+            $gql$) AS t(
+                b bytea, bl int4, ol int4,
+                bt bytea, lt bytea, rt bytea, bcat bytea,
+                sbt text, slt text, srt text, sbtx text,
+                dt date, tm time, ts timestamp, dur interval
+            ));
+
+    -- Wave 2 Batch F: GA06, GV45, GV46, GV47, GV48, GV55, GV60, GQ21
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'OPTIONAL { MATCH (n) } ' ||
+                'RETURN 1 IS TYPED INT AS t1, ''a'' IS NOT :: STRING NOT NULL AS t2, ' ||
+                '1 IS TYPED RECORD {a :: RECORD {b :: INT}} AS t3, ' ||
+                '1 IS TYPED ANY RECORD AS t4, 1 IS TYPED PATH AS t5, 1 IS TYPED GRAPH AS t6, ' ||
+                'RECORD {a: 1, b: ''x''} AS r, RECORD {a: 1}.a AS ra'
+            )) = ARRAY['GA06', 'GQ21', 'GV45', 'GV46', 'GV47', 'GV48', 'GV55', 'GV60', 'GV90'];
+    ASSERT (SELECT t_int AND t_not_str AND t_str_nn AND NOT t_null_nn AND t_null_int
+               AND rec = '{"a": 10, "b": "hello"}'::jsonb
+               AND rec_a = '10'::jsonb
+            FROM gql.request($gql$
+                RETURN 1 IS TYPED INTEGER AS t_int,
+                       1 IS NOT TYPED STRING AS t_not_str,
+                       'hi' IS :: STRING NOT NULL AS t_str_nn,
+                       NULL IS TYPED INT NOT NULL AS t_null_nn,
+                       NULL IS TYPED INT AS t_null_int,
+                       RECORD {a: 10, b: 'hello'} AS rec,
+                       RECORD {a: 10, b: 'hello'}.a AS rec_a
+            $gql$) AS t(
+                t_int bool, t_not_str bool, t_str_nn bool, t_null_nn bool, t_null_int bool,
+                rec jsonb, rec_a jsonb
+            ));
+
+    -- Wave 2 Batch G: GQ09, GQ10, GQ11, GQ24
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'LET x = 1, y = x + 2 ' ||
+                'FOR z IN [10, 20] WITH ORDINALITY ord ' ||
+                'RETURN y + z + ord AS v ' ||
+                'UNION ALL ' ||
+                'FOR item IN [''a'', ''b''] WITH OFFSET off ' ||
+                'RETURN off AS v'
+            )) = ARRAY['GQ04', 'GQ09', 'GQ10', 'GQ11', 'GQ24', 'GV50'];
+    ASSERT (SELECT array_agg(v ORDER BY v) = ARRAY[14::numeric, 25::numeric]
+            FROM gql.request($gql$
+                LET x = 1, y = x + 2
+                FOR z IN [10, 20] WITH ORDINALITY ord
+                RETURN y + z + ord AS v
+            $gql$) AS t(v numeric));
+    ASSERT (SELECT array_agg(off ORDER BY off) = ARRAY[0::int8, 1::int8, 2::int8]
+            FROM gql.request($gql$
+                FOR item IN ['a', 'b', 'c'] WITH OFFSET off
+                RETURN off
+            $gql$) AS t(off int8));
+
+    -- Wave 2 Batch H: GQ02, GQ03, GQ04, GQ05, GQ06, GQ07
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'RETURN 1 AS x UNION RETURN 2 AS x UNION ALL RETURN 3 AS x ' ||
+                'UNION MAX RETURN 4 AS x EXCEPT RETURN 5 AS x EXCEPT ALL RETURN 6 AS x ' ||
+                'INTERSECT RETURN 7 AS x INTERSECT ALL RETURN 8 AS x OTHERWISE RETURN 9 AS x'
+            )) = ARRAY['GQ02', 'GQ03', 'GQ04', 'GQ05', 'GQ06', 'GQ07'];
+    ASSERT (SELECT array_agg(x ORDER BY x) = ARRAY[1::numeric, 2::numeric]
+            FROM gql.request('RETURN 1 AS x UNION RETURN 2 AS x UNION RETURN 1 AS x') AS t(x numeric));
+    ASSERT (SELECT array_agg(x ORDER BY x) = ARRAY[1::numeric, 1::numeric, 2::numeric]
+            FROM gql.request('RETURN 1 AS x UNION ALL RETURN 2 AS x UNION ALL RETURN 1 AS x') AS t(x numeric));
+    ASSERT (SELECT array_agg(x ORDER BY x) = ARRAY['42'::jsonb]
+            FROM gql.query('annex_d_bc', 'MATCH (n:Missing) RETURN 1 AS x OTHERWISE RETURN 42 AS x') AS t(x jsonb));
+    ASSERT (SELECT array_agg(x ORDER BY x) = ARRAY['10'::jsonb]
+            FROM gql.query('annex_d_bc', 'RETURN 10 AS x OTHERWISE RETURN 42 AS x') AS t(x jsonb));
+    ASSERT (SELECT array_agg(x ORDER BY x) = ARRAY[2::numeric]
+            FROM gql.request('RETURN 1 AS x UNION ALL RETURN 2 AS x INTERSECT RETURN 2 AS x') AS t(x numeric));
+    ASSERT (SELECT array_agg(x ORDER BY x) = ARRAY[1::numeric, 2::numeric]
+            FROM gql.request('RETURN 1 AS x UNION ALL RETURN 1 AS x UNION ALL RETURN 2 AS x EXCEPT ALL RETURN 1 AS x') AS t(x numeric));
+
     PERFORM gql.drop_graph('annex_d_bc');
 END $$;
 ROLLBACK;

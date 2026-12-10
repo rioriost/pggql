@@ -171,7 +171,12 @@ typedef enum GqlAggregate
 	GQL_AGG_SUM,
 	GQL_AGG_AVG,
 	GQL_AGG_MIN,
-	GQL_AGG_MAX
+	GQL_AGG_MAX,
+	GQL_AGG_COLLECT_LIST,
+	GQL_AGG_STDDEV_SAMP,
+	GQL_AGG_STDDEV_POP,
+	GQL_AGG_PERCENTILE_CONT,
+	GQL_AGG_PERCENTILE_DISC
 } GqlAggregate;
 
 struct GqlPattern;
@@ -218,6 +223,7 @@ typedef struct GqlExpr
 	char	   *alias;
 	GqlNameSpan alias_span;
 	struct GqlExpr *operand;
+	struct GqlScalarExpr *percentile;
 	struct GqlScalarExpr *compound;
 	const struct GqlScalarExpr *case_selector;	/* Selector supplied to compiled simple CASE arms. */
 	struct GqlScalarProgram *scalar_program;
@@ -286,6 +292,29 @@ typedef struct GqlExpr
 	bool		has_edge_direction;
 } GqlExpr;
 
+#define GQL_TYPED_BOOL			(1u << 0)
+#define GQL_TYPED_INT			(1u << 1)
+#define GQL_TYPED_DEC			(1u << 2)
+#define GQL_TYPED_FLOAT			(1u << 3)
+#define GQL_TYPED_STRING		(1u << 4)
+#define GQL_TYPED_BYTES			(1u << 5)
+#define GQL_TYPED_TEMPORAL		(1u << 6)
+#define GQL_TYPED_RECORD		(1u << 7)
+#define GQL_TYPED_LIST			(1u << 8)
+#define GQL_TYPED_PATH			(1u << 9)
+#define GQL_TYPED_NODE			(1u << 10)
+#define GQL_TYPED_EDGE			(1u << 11)
+#define GQL_TYPED_GRAPH			(1u << 12)
+#define GQL_TYPED_TABLE			(1u << 13)
+#define GQL_TYPED_NULL			(1u << 14)
+#define GQL_TYPED_PROPERTY_MASK	(GQL_TYPED_BOOL | GQL_TYPED_INT | GQL_TYPED_DEC | \
+								 GQL_TYPED_FLOAT | GQL_TYPED_STRING | GQL_TYPED_BYTES | \
+								 GQL_TYPED_TEMPORAL)
+#define GQL_TYPED_ALL_NONNULL	(GQL_TYPED_PROPERTY_MASK | GQL_TYPED_RECORD | \
+								 GQL_TYPED_LIST | GQL_TYPED_PATH | GQL_TYPED_NODE | \
+								 GQL_TYPED_EDGE | GQL_TYPED_GRAPH | GQL_TYPED_TABLE)
+#define GQL_TYPED_ANY			(GQL_TYPED_ALL_NONNULL | GQL_TYPED_NULL)
+
 static inline bool
 gql_is_path_metadata(const GqlExpr *expr)
 {
@@ -346,6 +375,7 @@ typedef struct GqlValue
 	char	   *parameter;
 	Jsonb	   *literal;
 	bytea	   *string_scalar;	/* A lossless UTF-8 literal or bound parameter. */
+	bytea	   *byte_string;	/* Raw byte string literal for X'...'. */
 	const char *occurrence_sql;	/* Literal supplied by a shared EXISTS run. */
 	const char *literal_start;	/* Source span eligible for EXISTS plan sharing. */
 	int			literal_bytes;
@@ -665,7 +695,9 @@ typedef enum GqlScalarKind
 	GQL_SCALAR_AND,
 	GQL_SCALAR_OR,
 	GQL_SCALAR_XOR,
-	GQL_SCALAR_NUMERIC_FUNC
+	GQL_SCALAR_NUMERIC_FUNC,
+	GQL_SCALAR_BYTE_LENGTH,
+	GQL_SCALAR_TYPED_TEST
 } GqlScalarKind;
 
 typedef enum GqlNumericFunc
@@ -735,6 +767,9 @@ typedef struct GqlScalarExpr
 	GqlTrimMode trim_mode;
 	GqlNumericFunc numeric_func;
 	bool		single_char_trim;
+	bool		byte_string_trim;
+	uint32		typed_mask;
+	bool		typed_not_null;
 	int			captured_rhs_count;	/* Nonzero when right is a roster of captured operands. */
 	uint16		concat_rhs_count;
 	bool		nested_value_expression;	/* Parentheses. */
@@ -898,9 +933,45 @@ typedef enum GqlSessionClose
 	GQL_SESSION_CLOSE_ONLY
 } GqlSessionClose;
 
+typedef enum GqlCompositeOp
+{
+	GQL_COMPOSITE_NONE = 0,
+	GQL_COMPOSITE_UNION_DISTINCT,
+	GQL_COMPOSITE_UNION_ALL,
+	GQL_COMPOSITE_UNION_MAX,
+	GQL_COMPOSITE_EXCEPT_DISTINCT,
+	GQL_COMPOSITE_EXCEPT_ALL,
+	GQL_COMPOSITE_INTERSECT_DISTINCT,
+	GQL_COMPOSITE_INTERSECT_ALL,
+	GQL_COMPOSITE_OTHERWISE
+} GqlCompositeOp;
+
+typedef struct GqlCompositeStep
+{
+	GqlCompositeOp op;
+	struct GqlQuery *right;
+} GqlCompositeStep;
+
+typedef struct GqlForItem
+{
+	char	   *variable;
+	GqlNameSpan variable_span;
+	GqlScalarExpr *element;
+} GqlForItem;
+
+typedef struct GqlForOrdinality
+{
+	char	   *variable;
+	GqlNameSpan variable_span;
+	bool		is_offset;
+	int64		ordinal;
+} GqlForOrdinality;
+
 typedef struct GqlQuery
 {
 	const char *source;
+	List	   *composite_steps;
+	List	   *for_ordinalities;
 	const char *procedure_start;	/* Source span of an EXISTS operand. */
 	int			procedure_bytes;
 	int			exists_bodies;	/* Includes this body and all nested EXISTS. */

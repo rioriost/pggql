@@ -1571,11 +1571,12 @@ pggql 拡張は、その項目の先頭を `PGGQL_GROUP_MEMBER_PROJECTION` と�
 アンビエント `EXISTS` を介した相関参照を含む。局所宣言、経路変数、
 副クエリの結果別名は経路外の要素への参照とは見なさない。
 ほかに、
-任意の辺パターン（`G043`～`G045`、必須の完全形3種を除く）、
+疑問符付き経路（`G037`）、任意の辺パターン（`G043`～`G045`、必須の完全形3種を除く）、
 直接のノードパターンの代わりに括弧付き経路と隣接する辺（`G047`）、
 ラベルのワイルドカード（`G074`）、有向述語（`G110`）、ラベル述語（`G111`）、始点／終点述語（`G112`）、`ALL_DIFFERENT`（`G113`）、`SAME`（`G114`）、`PROPERTY_EXISTS`（`G115`）、
-`ELEMENT_ID`（`G100`）、論理 `XOR`（`GE07`）、拡張数値・三角・対数関数（`GF01`～`GF03`）、`PATH_LENGTH`（`GF04`）、`ELEMENTS`（`GF04` と `GV50`）、`BTRIM`／`LTRIM`／`RTRIM`（`GF05`）、明示形 `TRIM`（`GF06`）、`CARDINALITY`（`GF12`）、`SIZE`（`GF13`）、`FILTER` 文（`GQ08`）、`MATCH ... YIELD`（`GQ19`）、型変換（`GA05`）、
-`INT16`／`SMALLINT`／`INT32`／`INT(p)`／`INT64`／`BIGINT`（`GV04`、`GV07`、`GV09`、`GV12`、`GV18`、`GV19`）、`DECIMAL[(p[,s])]`／`DEC[(p[,s])]`（`GV17`）、`FLOAT32`／`FLOAT(p[,s])`／`REAL`／`DOUBLE [PRECISION]`／`FLOAT64`（`GV21`～`GV24`）、明示長 `STRING`／`VARCHAR`／`CHAR`（`GV30`～`GV32`）、明示的な `NOT NULL`（`GV90`）、
+`ELEMENT_ID`（`G100`）、論理 `XOR`（`GE07`）、拡張数値・三角・対数関数（`GF01`～`GF03`）、`PATH_LENGTH`（`GF04`）、`ELEMENTS`（`GF04` と `GV50`）、`BTRIM`／`LTRIM`／`RTRIM`（`GF05`）、明示形 `TRIM`（`GF06`）、バイト列のトリム・長関数（`GF07`）、`COLLECT_LIST`（`GF10`）、`PERCENTILE_CONT`／`PERCENTILE_DISC`（`GF11`）、`CARDINALITY`（`GF12`）、`SIZE`（`GF13`）、
+複合クエリ演算子（`GQ02`～`GQ07`）、`FILTER` 文（`GQ08`）、`LET` 文（`GQ09`）、`ORDINALITY`／`OFFSET` 付き `FOR` 文（`GQ10`、`GQ11`、`GQ24`）、`MATCH ... YIELD`（`GQ19`）、中括弧／丸括弧付き `OPTIONAL`（`GQ21`）、型変換（`GA05`）、型述語 `IS [NOT] TYPED`（`GA06`）、
+符号付き・符号なし整数型（`GV01`～`GV16`、`GV18`、`GV19`）、`DECIMAL[(p[,s])]`／`DEC[(p[,s])]`（`GV17`）、近似数値型（`GV20`～`GV26`）、明示長 `STRING`／`VARCHAR`／`CHAR`（`GV30`～`GV32`）、バイト列型・リテラル（`GV35`～`GV38`）、日付・時刻・日時・期間型およびリテラル（`GV39`～`GV41`）、レコード型・コンストラクター（`GV45`～`GV48`）、経路・グラフ・結合表・動的共用体・null・nothing 値型（`GV55`、`GV60`、`GV61`、`GV66`～`GV68`、`GV71`、`GV72`）、明示的な `NOT NULL`（`GV90`）、
 `//` 行コメント（`GB03`）、基数接頭辞付きの整数リテラル（`GL01`～`GL03`）、小数点付きの正確数リテラル（`GL04`）、接尾辞付きの正確数・近似数リテラル（`GL05`～`GL10`）、エスケープなしの `@` リテラル・識別子（`GL11`）、
 書込みの明示的な `FINISH`、書込みとラベル変更、条件付きの
 グラフ・グラフ型 DDL、グラフ管理（`GC04`）、オープングラフ型（`GG01`）、
@@ -1624,12 +1625,17 @@ PostgreSQL 19 に一度入ったこの実装は[取り消されている](https:
 **一部**は制約付きで実装済み、**現行範囲で完了**は前節の定義、**未評価**は適合範囲を未精査。
 追跡対象35件は、**現行範囲で完了35件、一部実装0件、未実装0件。規格への完全適合を確認した ID は0件**。
 この集計外では、グラフパターンの [`KEEP`（`G006`、`G007`）](phase_2d_shortest_ja.md#keep-g006-g007)、
+疑問符付き経路（`G037`）、
 `//` 行コメント（`GB03`）、基数接頭辞付き整数リテラル（`GL01`～`GL03`、件数と一般のスカラー式）、接尾辞付き正確数・近似数リテラル（`GL05`～`GL10`）、エスケープなしの `@` 文字列・区切り識別子（`GL11`）、
-拡張数値・文字列プロパティ型構文（`GV04`、`GV07`、`GV09`、`GV12`、`GV17`～`GV19`、`GV21`～`GV24`、`GV30`～`GV32`）、
+型述語 `IS [NOT] TYPED`（`GA06`）、
+符号付き・符号なし整数、十進数、浮動小数点数、文字列、バイト列、日付・時刻・日時、期間、レコード、経路、グラフ、結合表、動的共用体、null、nothing 型およびリテラル（`GV01`～`GV26`、`GV30`～`GV32`、`GV35`～`GV41`、`GV45`～`GV48`、`GV55`、`GV60`、`GV61`、`GV66`～`GV68`、`GV71`、`GV72`、`GV90`）、
 要素述語（`G110`：`IS [NOT] DIRECTED`、`G112`：`IS [NOT] SOURCE|DESTINATION OF`、`G113`：`ALL_DIFFERENT`、`G114`：`SAME`、`G115`：`PROPERTY_EXISTS`）、
 論理 `XOR`（`GE07`、述語とスカラー式）、
 拡張数値関数（`GF01`：`ABS`、`MOD`、`FLOOR`、`CEIL`／`CEILING`、`SQRT`）、三角関数（`GF02`：`SIN`、`COS`、`TAN`、`COT`、`SINH`、`COSH`、`TANH`、`ASIN`、`ACOS`、`ATAN`、`DEGREES`、`RADIANS`）、対数・指数・べき乗関数（`GF03`：`LN`、`LOG`、`LOG10`、`EXP`、`POWER`）、複数文字トリム関数
-`BTRIM`／`LTRIM`／`RTRIM`（`GF05`）および明示形 `TRIM([LEADING|TRAILING|BOTH] [trim_char] FROM source)`（`GF06`、いずれも U+0000 を含むフレーム文字列と `22027` 検査を含む）、ならびに `CARDINALITY`（`GF12`）・`SIZE`（`GF13`）、`FILTER [WHERE]` 文（`GQ08`）、および `MATCH ... YIELD`（`GQ19`）にも対応する。
+`BTRIM`／`LTRIM`／`RTRIM`（`GF05`）、明示形 `TRIM([LEADING|TRAILING|BOTH] [trim_char] FROM source)`（`GF06`、いずれも U+0000 を含むフレーム文字列と `22027` 検査を含む）、バイト列のトリム・長関数（`GF07`：`BTRIM`／`LTRIM`／`RTRIM`／`TRIM`／`BYTE_LENGTH`／`OCTET_LENGTH`）、
+`COLLECT_LIST`（`GF10`）、`PERCENTILE_CONT`／`PERCENTILE_DISC`（`GF11`）、`CARDINALITY`（`GF12`）・`SIZE`（`GF13`）、
+複合クエリ演算子（`GQ02`：`OTHERWISE`、`GQ03`：`UNION MAX`、`GQ04`：`UNION [DISTINCT|ALL]`、`GQ05`：`EXCEPT DISTINCT`、`GQ06`：`EXCEPT ALL`、`GQ07`：`INTERSECT [DISTINCT|ALL]`）、
+`FILTER [WHERE]` 文（`GQ08`）、`LET` 文（`GQ09`）、`ORDINALITY`／`OFFSET` 付き `FOR` 文（`GQ10`、`GQ11`、`GQ24`）、`MATCH ... YIELD`（`GQ19`）、および中括弧／丸括弧付き `OPTIONAL`（`GQ21`）にも対応する。
 `KEEP` は個別の接頭辞がないパスに共通のモードや selector を指定でき、
 読取り・書込みにはパスごとの接頭辞と同じ制限が適用される。
 SQL/PGQ 欄は標準間の対応関係であり、**pggql では全行未実装**。直接対応がない場合は

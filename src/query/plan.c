@@ -1241,7 +1241,7 @@ resolve_select_input_column(const GqlQuery *query, GqlExpr *expr, Oid graphid)
 		case GQL_EXPR_PROPERTY:
 			if (!OidIsValid(expr->type))
 				expr->type = JSONBOID;
-			valid = node || edge;
+			valid = node || edge || input->type == JSONBOID;
 			break;
 		case GQL_EXPR_GRAPH_ID:
 			expr->type = graphid;
@@ -1902,6 +1902,8 @@ scalar_type_for_context(const GqlScalarExpr *expr, bool projection_carrier)
 	{
 		JsonbValue	scalar;
 
+		if (expr->value.byte_string != NULL)
+			return BYTEAOID;
 		if (OidIsValid(expr->value.bound_type))
 			return expr->value.bound_type;
 		if (expr->value.string_scalar != NULL)
@@ -1993,7 +1995,9 @@ gql_compatible_request_projection_type(const GqlExpr *expr)
 		return InvalidOid;
 	/* Preserve the SQL carrier for a projection of unchanged integer values. */
 	type = scalar_type_for_context(expr->compound, true);
-	return type == BOOLOID || type == TEXTOID || type == INT4OID || type == NUMERICOID ?
+	return type == BOOLOID || type == TEXTOID || type == INT4OID || type == NUMERICOID ||
+		type == BYTEAOID || type == DATEOID || type == TIMEOID || type == TIMETZOID ||
+		type == TIMESTAMPOID || type == TIMESTAMPTZOID || type == INTERVALOID ?
 		type : InvalidOid;
 }
 
@@ -2010,7 +2014,10 @@ scalar_type_family(Oid type)
 {
 	if (supported_numeric_type(type))
 		return NUMERICOID;
-	return type == TEXTOID || type == BOOLOID ? type : element_reference_type(type);
+	return type == TEXTOID || type == BOOLOID || type == BYTEAOID || type == DATEOID ||
+		type == TIMEOID || type == TIMETZOID || type == TIMESTAMPOID ||
+		type == TIMESTAMPTZOID || type == INTERVALOID ?
+		type : element_reference_type(type);
 }
 
 static Oid
@@ -2146,7 +2153,7 @@ check_arithmetic_operand(const GqlScalarExpr *operand)
 static void
 check_string_operand(const GqlScalarExpr *operand, Oid family)
 {
-	if (OidIsValid(family) && family != TEXTOID)
+	if (OidIsValid(family) && family != TEXTOID && family != BYTEAOID)
 		ereport(ERROR,
 				(errcode(scalar_type_sqlstate(operand)),
 				 errmsg("GQL string expressions require character string operands"),
@@ -2238,14 +2245,21 @@ scalar_operator_type(const GqlScalarExpr *expr)
 		case GQL_SCALAR_CAST:
 			return scalar_is_framed_string(expr) ? gql_type_oid("property_scalar") : expr->type;
 		case GQL_SCALAR_CONCAT:
+			if (expr->byte_string_trim)
+				return BYTEAOID;
+			return scalar_is_framed_string(expr) ? gql_type_oid("property_scalar") : TEXTOID;
 		case GQL_SCALAR_NORMALIZE:
-		case GQL_SCALAR_TRIM:
 		case GQL_SCALAR_UPPER:
 		case GQL_SCALAR_LOWER:
 		case GQL_SCALAR_LEFT:
 		case GQL_SCALAR_RIGHT:
 			return scalar_is_framed_string(expr) ? gql_type_oid("property_scalar") : TEXTOID;
+		case GQL_SCALAR_TRIM:
+			if (expr->byte_string_trim)
+				return BYTEAOID;
+			return scalar_is_framed_string(expr) ? gql_type_oid("property_scalar") : TEXTOID;
 		case GQL_SCALAR_CHAR_LENGTH:
+		case GQL_SCALAR_BYTE_LENGTH:
 			return INT4OID;
 		case GQL_SCALAR_LITERAL:
 			if (expr->value.session_user)
@@ -2284,6 +2298,7 @@ scalar_operator_type(const GqlScalarExpr *expr)
 			return expr->reference->type;
 		case GQL_SCALAR_COMPARE:
 		case GQL_SCALAR_IS_TEST:
+		case GQL_SCALAR_TYPED_TEST:
 		case GQL_SCALAR_NORMALIZED:
 		case GQL_SCALAR_NOT:
 		case GQL_SCALAR_AND:
@@ -3577,9 +3592,16 @@ check_fixed_scalar_operands(const GqlQuery *query, const GqlBindings *bindings,
 			right_type = NUMERICOID;
 			break;
 		case GQL_SCALAR_CONCAT:
-		case GQL_SCALAR_TRIM:
 			right_type = TEXTOID;
-			/* fall through */
+			left_type = TEXTOID;
+			break;
+		case GQL_SCALAR_TRIM:
+			right_type = scalar->byte_string_trim ? BYTEAOID : TEXTOID;
+			left_type = scalar->byte_string_trim ? BYTEAOID : TEXTOID;
+			break;
+		case GQL_SCALAR_BYTE_LENGTH:
+			left_type = BYTEAOID;
+			break;
 		case GQL_SCALAR_NORMALIZE:
 		case GQL_SCALAR_NORMALIZED:
 		case GQL_SCALAR_CHAR_LENGTH:
@@ -3607,6 +3629,38 @@ lower_fixed_scalar_element_tests(const GqlQuery *query, const GqlBindings *bindi
 {
 	GqlExpr    *operand;
 
+	if (scalar->kind == GQL_SCALAR_TYPED_TEST)
+	{
+		operand = scalar_element_reference(bindings, scalar->left, unit);
+		if (operand != NULL && operand->kind == GQL_EXPR_VARIABLE)
+		{
+			int			binding = find_entity(bindings, operand->variable);
+			const GqlExpr *input = select_input_column(query, operand->variable, NULL);
+			const GqlQuery *owner;
+			uint32		elem_mask = 0;
+
+			if (input == NULL && binding < 0 &&
+				(owner = find_ambient_select_input(query, operand->variable)) != NULL)
+				input = select_input_column(owner, operand->variable, NULL);
+			if (binding >= 0)
+				elem_mask = bindings->entities[binding].node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+			else if (input != NULL && input->type == gql_type_oid("node_value"))
+				elem_mask = GQL_TYPED_NODE;
+			else if (input != NULL && input->type == gql_type_oid("edge_value"))
+				elem_mask = GQL_TYPED_EDGE;
+			else if ((input != NULL && input->type == gql_type_oid("path_value")) ||
+					 find_path(query, operand->variable, NULL) != NULL ||
+					 find_ambient_path(query, operand->variable, NULL, NULL) != NULL)
+				elem_mask = GQL_TYPED_PATH;
+			if (elem_mask != 0)
+			{
+				use_fixed_binding_presence(query, bindings, operand, GQL_COMPARE_IS_NOT_NULL);
+				scalar->byte_string_trim = true;
+				scalar->typed_mask = (scalar->typed_mask & elem_mask) ? GQL_TYPED_ANY : 0;
+			}
+		}
+		return;
+	}
 	if (!can_stage_fixed_predicates(query))
 		return;
 	if (request_reference_diagnostics(query))
@@ -3671,9 +3725,11 @@ scalar_child_use(const GqlScalarExpr *parent, bool left)
 		case GQL_SCALAR_NORMALIZE:
 		case GQL_SCALAR_NORMALIZED:
 		case GQL_SCALAR_CHAR_LENGTH:
+		case GQL_SCALAR_BYTE_LENGTH:
 		case GQL_SCALAR_UPPER:
 		case GQL_SCALAR_LOWER:
 		case GQL_SCALAR_IS_TEST:
+		case GQL_SCALAR_TYPED_TEST:
 		case GQL_SCALAR_NOT:
 			if (left)
 				return GQL_USE_OPEN_SCALAR;
@@ -4466,6 +4522,7 @@ shareable_exists_scalar_operator(GqlScalarKind kind)
 		case GQL_SCALAR_NUMERIC_FUNC:
 		case GQL_SCALAR_CONCAT:
 		case GQL_SCALAR_CHAR_LENGTH:
+		case GQL_SCALAR_BYTE_LENGTH:
 		case GQL_SCALAR_NORMALIZE:
 		case GQL_SCALAR_TRIM:
 		case GQL_SCALAR_UPPER:
@@ -4506,7 +4563,9 @@ unit_exists_scalar_shape(const GqlScalarExpr *expr, const GqlScalarExpr *model, 
 	if (!shareable_exists_scalar_operator(expr->kind) ||
 		(compare && expr->kind == GQL_SCALAR_NUMERIC_FUNC && expr->numeric_func != model->numeric_func) ||
 		(compare && expr->kind == GQL_SCALAR_TRIM &&
-		 (expr->trim_mode != model->trim_mode || expr->single_char_trim != model->single_char_trim)) ||
+		 (expr->trim_mode != model->trim_mode ||
+		  expr->single_char_trim != model->single_char_trim ||
+		  expr->byte_string_trim != model->byte_string_trim)) ||
 		(compare && expr->kind == GQL_SCALAR_NORMALIZE && expr->normal_form != model->normal_form))
 		return false;
 	return unit_exists_scalar_shape(expr->left, compare ? model->left : NULL, compare) &&
@@ -6332,7 +6391,9 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 		return;
 	}
 	extremum = expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX;
-	request_numeric_input = (expr->aggregate == GQL_AGG_SUM || expr->aggregate == GQL_AGG_AVG) &&
+	request_numeric_input = (expr->aggregate == GQL_AGG_SUM || expr->aggregate == GQL_AGG_AVG ||
+							 expr->aggregate == GQL_AGG_PERCENTILE_CONT ||
+							 expr->aggregate == GQL_AGG_PERCENTILE_DISC) &&
 		can_stage_fixed_predicates(query) && request_reference_diagnostics(query);
 	if (request_numeric_input && operand != NULL)
 	{
@@ -6500,6 +6561,11 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 	if (!expr->horizontal && !operand->horizontal && operand->kind != GQL_EXPR_COMPOUND)
 		resolve_expression(query, bindings, operand, graphid, -1,
 						   open_operand ? GQL_USE_OPEN_SCALAR : GQL_USE_OPERAND);
+	if (expr->aggregate == GQL_AGG_COLLECT_LIST)
+	{
+		expr->type = aggregate_result_type(expr, JSONBOID);
+		return;
+	}
 	type_aggregate_operand(operand);
 	if (extremum && unit &&
 		(OidIsValid(element_reference_type(operand->type)) || deferred_element_result(expr)))
@@ -6527,7 +6593,10 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 				 internalerrquery(query->source),
 				 internalerrposition(operand->position)));
 	}
-	if (extremum || operand->type == FLOAT8OID)
+	if (expr->aggregate == GQL_AGG_STDDEV_SAMP || expr->aggregate == GQL_AGG_STDDEV_POP ||
+		expr->aggregate == GQL_AGG_PERCENTILE_CONT || expr->aggregate == GQL_AGG_PERCENTILE_DISC)
+		expr->type = aggregate_result_type(expr, FLOAT8OID);
+	else if (extremum || operand->type == FLOAT8OID)
 		expr->type = aggregate_result_type(expr, operand->type);
 	else if (expr->aggregate == GQL_AGG_SUM && operand->type == INT4OID)
 		expr->type = aggregate_result_type(expr, INT8OID);
@@ -7586,7 +7655,9 @@ emit_select_input_column(StringInfo sql, GqlQueryPlan *plan, GqlExpr *expr, bool
 			break;
 		case GQL_EXPR_PROPERTY:
 		{
-			char	   *properties = psprintf("(%s).properties", column);
+			const GqlExpr *input_col = select_input_column(expr->select_input_owner, expr->variable, NULL);
+			bool		jsonb_map = input_col != NULL && input_col->type == JSONBOID;
+			char	   *properties = jsonb_map ? pstrdup(column) : psprintf("(%s).properties", column);
 
 			if (expr->argument == 0)
 				expr->argument = bind_value(plan, TEXTOID, CStringGetTextDatum(expr->property), false);
@@ -7895,12 +7966,16 @@ resolve_value(GqlValue *value, Jsonb *parameters)
 			scalar.type = jbvNumeric;
 			scalar.val.numeric = int64_to_numeric(DatumGetInt32(value->bound_value));
 		}
-		else
+		else if (value->bound_type == BOOLOID)
 		{
-			Assert(value->bound_type == BOOLOID);
 			scalar.type = jbvBool;
 			scalar.val.boolean = DatumGetBool(value->bound_value);
 		}
+		else if (value->literal != NULL)
+			return value->literal;
+		else
+			return DatumGetJsonbP(DirectFunctionCall1(to_jsonb, value->bound_value));
+
 		return JsonbValueToJsonb(&scalar);
 	}
 	if (value->parameter == NULL)
@@ -10873,7 +10948,8 @@ boolean_program_value(const GqlScalarExpr *expr, const GqlQueryPlan *plan,
 			(set->aggregate == GQL_AGG_MIN || set->aggregate == GQL_AGG_MAX) &&
 			set->type == gql_type_oid("graphid");
 
-		if ((set->element_id_result && !identity_extremum) || set->element_graph != NULL ||
+		if (set->aggregate > GQL_AGG_MAX ||
+			(set->element_id_result && !identity_extremum) || set->element_graph != NULL ||
 			(input != NULL && (input->scalar_program != NULL || input->wide_result_sql != NULL)) ||
 			(OidIsValid(element_reference_type(set->type)) &&
 			 !boolean_program_reference_type(plan, set->type)))
@@ -15458,6 +15534,28 @@ emit_aggregate_open(StringInfo sql, const GqlExpr *expr, bool request)
 {
 	const char *name = gql_aggregate_name(expr->aggregate);
 
+	if (expr->aggregate == GQL_AGG_COLLECT_LIST)
+	{
+		appendStringInfo(sql,
+						 "COALESCE(pg_catalog.to_jsonb(pg_catalog.array_remove("
+						 "pg_catalog.array_agg(%spg_catalog.to_jsonb(",
+						 expr->distinct ? "DISTINCT " : "");
+		return;
+	}
+	if (expr->aggregate == GQL_AGG_STDDEV_SAMP || expr->aggregate == GQL_AGG_STDDEV_POP)
+	{
+		appendStringInfo(sql, "pg_catalog.%s(%s(",
+						 expr->aggregate == GQL_AGG_STDDEV_SAMP ? "stddev_samp" : "stddev_pop",
+						 expr->distinct ? "DISTINCT " : "");
+		return;
+	}
+	if (expr->aggregate == GQL_AGG_PERCENTILE_CONT ||
+		expr->aggregate == GQL_AGG_PERCENTILE_DISC)
+	{
+		appendStringInfo(sql, "gql._percentile(pg_catalog.array_agg(%s(",
+						 expr->distinct ? "DISTINCT " : "");
+		return;
+	}
 	if (expr->aggregate == GQL_AGG_SUM && expr->operand->type == FLOAT8OID)
 	{
 		appendStringInfo(sql, "gql._float_sum_result(pg_catalog.sum(%sgql._float_to_exact_numeric(",
@@ -15505,6 +15603,25 @@ emit_aggregate_open(StringInfo sql, const GqlExpr *expr, bool request)
 static void
 emit_aggregate_close(StringInfo sql, const GqlExpr *expr, bool request)
 {
+	if (expr->aggregate == GQL_AGG_COLLECT_LIST)
+	{
+		appendStringInfoString(sql, ")), NULL::pg_catalog.jsonb)), '[]'::pg_catalog.jsonb)");
+		return;
+	}
+	if (expr->aggregate == GQL_AGG_STDDEV_SAMP || expr->aggregate == GQL_AGG_STDDEV_POP)
+	{
+		appendStringInfoString(sql, ")::pg_catalog.float8)");
+		return;
+	}
+	if (expr->aggregate == GQL_AGG_PERCENTILE_CONT ||
+		expr->aggregate == GQL_AGG_PERCENTILE_DISC)
+	{
+		appendStringInfoString(sql, ")::pg_catalog.float8), ");
+		emit_scalar_member(sql, expr->percentile, FLOAT8OID);
+		appendStringInfo(sql, ", %s)",
+						 expr->aggregate == GQL_AGG_PERCENTILE_DISC ? "true" : "false");
+		return;
+	}
 	emit_text_collation(sql, expr->operand->type);
 	if (request_exact_avg(expr, request))
 	{
@@ -15628,6 +15745,8 @@ bind_compound_args(GqlQueryPlan *plan, GqlScalarExpr *expr, bool mapped)
 		{
 			GqlExpr    *ref = expr->reference;
 
+			if (ref != NULL && ref->percentile != NULL)
+				bind_compound_args(plan, ref->percentile, mapped);
 			if (mapped)
 				bind_group_mapping(plan, ref);
 			else if (plan->grow_arguments && ref->compiled_unit_set &&
@@ -15735,6 +15854,8 @@ bind_group_mapping(GqlQueryPlan *plan, GqlExpr *expr)
 {
 	int			arg = 0;
 
+	if (expr->percentile != NULL)
+		bind_compound_args(plan, expr->percentile, true);
 	if (expr->kind == GQL_EXPR_COMPOUND)
 		bind_compound_args(plan, expr->compound, true);
 	else if (expr->kind == GQL_EXPR_PROPERTY)
@@ -17299,6 +17420,8 @@ bind_result_expression_args(GqlQuery *query, const GqlBindings *bindings, GqlQue
 			bind_compound_args(plan, input->compound, false);
 		else if (input != NULL && gql_is_deferred_horizontal(input))
 			bind_group_mapping(plan, input->operand);
+		if (expr->percentile != NULL)
+			bind_compound_args(plan, expr->percentile, false);
 		if (expr->elementwise)
 			bind_group_mapping(plan, expr);
 	}
@@ -17795,6 +17918,7 @@ static bool
 drain_fixed_return_page(const GqlQuery *query, const GqlQueryPlan *plan)
 {
 	return plan->argument_plan == NULL && !query->quantified &&
+		query->composite_steps == NIL &&
 		use_unit_return_aggregates(query) && (plan->window.offset > 0 || plan->window.limit >= 0);
 }
 
@@ -17962,6 +18086,11 @@ finish_read_plan(GqlQuery *query, GqlQueryPlan *plan, const GqlBindings *binding
 	return plan;
 }
 
+static GqlQueryPlan *plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
+								bool empty_initial_input, bool chunk_expand, bool shortest_bfs, bool layer_expand,
+								bool fixed_cycle_count, bool fixed_leaf_count, GqlQueryPlan *argument_plan,
+								TupleDesc request_result);
+
 static GqlQueryPlan *
 finish_fixed_read_plan(GqlQuery *query, GqlQueryPlan *plan, const GqlBindings *bindings,
 					   StringInfo sql)
@@ -17978,6 +18107,72 @@ finish_fixed_read_plan(GqlQuery *query, GqlQueryPlan *plan, const GqlBindings *b
 	/* SQL DISTINCT needs a target column; the GQL result does not have one. */
 	if (empty_distinct_select(query))
 		plan->sql = psprintf("SELECT FROM (%s) AS distinct_result", plan->sql);
+	if (query->composite_steps != NIL)
+	{
+		StringInfoData combined;
+		ListCell   *cell;
+
+		initStringInfo(&combined);
+		appendStringInfo(&combined, "(%s)", plan->sql);
+		foreach(cell, query->composite_steps)
+		{
+			GqlCompositeStep *step = lfirst(cell);
+			GqlQueryPlan *step_plan;
+			const char *op = "UNION";
+
+			step_plan = plan_query(step->right, &query->working_graph, plan->parameters,
+								   false, false, false, false, false, false,
+								   plan->argument_plan != NULL ? plan->argument_plan : plan, NULL);
+			switch (step->op)
+			{
+				case GQL_COMPOSITE_NONE:
+				case GQL_COMPOSITE_UNION_DISTINCT:
+				case GQL_COMPOSITE_UNION_MAX:
+					op = "UNION";
+					break;
+				case GQL_COMPOSITE_UNION_ALL:
+					op = "UNION ALL";
+					break;
+				case GQL_COMPOSITE_OTHERWISE:
+					op = "OTHERWISE";
+					break;
+				case GQL_COMPOSITE_EXCEPT_DISTINCT:
+					op = "EXCEPT";
+					break;
+				case GQL_COMPOSITE_EXCEPT_ALL:
+					op = "EXCEPT ALL";
+					break;
+				case GQL_COMPOSITE_INTERSECT_DISTINCT:
+					op = "INTERSECT";
+					break;
+				case GQL_COMPOSITE_INTERSECT_ALL:
+					op = "INTERSECT ALL";
+					break;
+			}
+			if (step->op == GQL_COMPOSITE_OTHERWISE)
+			{
+				char	   *lhs = pstrdup(combined.data);
+
+				resetStringInfo(&combined);
+				appendStringInfo(&combined,
+								 "SELECT * FROM (WITH _gql_otherwise_lhs AS (%s) "
+								 "SELECT * FROM _gql_otherwise_lhs UNION ALL "
+								 "SELECT * FROM (%s) AS _gql_otherwise_rhs "
+								 "WHERE NOT EXISTS (SELECT 1 FROM _gql_otherwise_lhs)) AS _gql_otherwise",
+								 lhs, step_plan->sql);
+			}
+			else
+			{
+				char	   *lhs = pstrdup(combined.data);
+
+				resetStringInfo(&combined);
+				appendStringInfo(&combined, "(%s) %s (%s)", lhs, op, step_plan->sql);
+				pfree(lhs);
+			}
+			pfree(step_plan);
+		}
+		plan->sql = combined.data;
+	}
 	return plan;
 }
 
@@ -21367,7 +21562,10 @@ emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
 				pg_unreachable();
 		}
 	}
-	while (type == FLOAT8OID && expr->kind == GQL_SCALAR_CAST && expr->type == type)
+	while ((type == FLOAT8OID || type == BYTEAOID || type == DATEOID ||
+			type == TIMEOID || type == TIMETZOID || type == TIMESTAMPOID ||
+			type == TIMESTAMPTZOID || type == INTERVALOID) &&
+		   expr->kind == GQL_SCALAR_CAST && expr->type == type)
 		expr = expr->left;
 	if (type == JSONBOID)
 	{
@@ -21822,6 +22020,7 @@ scalar_declared_scale(const GqlScalarExpr *expr)
 			break;
 		}
 		case GQL_SCALAR_CHAR_LENGTH:
+		case GQL_SCALAR_BYTE_LENGTH:
 			return (GqlExactScale) {0};
 		case GQL_SCALAR_CAST:
 			if (expr->type == INT4OID || expr->type == INT8OID)
@@ -22293,6 +22492,58 @@ emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 			}
 			appendStringInfo(sql, "%s))", is_test_sql(expr->comparison));
 			return;
+		case GQL_SCALAR_TYPED_TEST:
+		{
+			const char *null_sql = (!expr->typed_not_null && expr->typed_mask != 0) ? "true" : "false";
+			Oid			op_type;
+
+			if (expr->byte_string_trim)
+			{
+				appendStringInfo(sql, "pg_catalog.to_jsonb(%s)",
+								 expr->typed_mask != 0 ? "true" : "false");
+				return;
+			}
+			if (untyped_null_literal(expr->left))
+			{
+				appendStringInfo(sql, "pg_catalog.to_jsonb(%s)", null_sql);
+				return;
+			}
+			op_type = scalar_operator_type(expr->left);
+			if (op_type == BYTEAOID || op_type == DATEOID || op_type == TIMEOID ||
+				op_type == TIMETZOID || op_type == TIMESTAMPOID ||
+				op_type == TIMESTAMPTZOID || op_type == INTERVALOID)
+			{
+				uint32		bit = op_type == BYTEAOID ? GQL_TYPED_BYTES : GQL_TYPED_TEMPORAL;
+
+				appendStringInfo(sql, "pg_catalog.to_jsonb((SELECT CASE WHEN typed_test.v IS NULL THEN %s ELSE %s END FROM (SELECT ",
+								 null_sql, (expr->typed_mask & bit) != 0 ? "true" : "false");
+				emit_scalar_value(sql, expr->left, source, conditional);
+				appendStringInfoString(sql, " AS v OFFSET 0) AS typed_test))");
+				return;
+			}
+			appendStringInfo(sql,
+							 "pg_catalog.to_jsonb((SELECT CASE WHEN typed_test.v IS NULL OR pg_catalog.jsonb_typeof(typed_test.v) = 'null' THEN %s "
+							 "ELSE ((CASE pg_catalog.jsonb_typeof(typed_test.v) "
+							 "WHEN 'boolean' THEN %u "
+							 "WHEN 'number' THEN CASE WHEN %s THEN %u WHEN pg_catalog.scale((typed_test.v)::pg_catalog.numeric) = 0 THEN %u ELSE %u END "
+							 "WHEN 'string' THEN %u "
+							 "WHEN 'array' THEN %u "
+							 "WHEN 'object' THEN %u "
+							 "ELSE 0 END) & %u) <> 0 END FROM (SELECT ",
+							 null_sql,
+							 (unsigned) GQL_TYPED_BOOL,
+							 scalar_is_float(expr->left, source) ? "true" : "false",
+							 (unsigned) GQL_TYPED_FLOAT,
+							 (unsigned) (GQL_TYPED_INT | GQL_TYPED_DEC),
+							 (unsigned) GQL_TYPED_DEC,
+							 (unsigned) GQL_TYPED_STRING,
+							 (unsigned) GQL_TYPED_LIST,
+							 (unsigned) GQL_TYPED_RECORD,
+							 (unsigned) expr->typed_mask);
+			emit_scalar_value(sql, expr->left, source, conditional);
+			appendStringInfoString(sql, " AS v OFFSET 0) AS typed_test))");
+			return;
+		}
 		case GQL_SCALAR_NORMALIZE:
 		case GQL_SCALAR_NORMALIZED:
 			if (expr->kind == GQL_SCALAR_NORMALIZED &&
@@ -22325,18 +22576,35 @@ emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 			emit_scalar_string_operand(sql, expr->left, source, conditional, TEXTOID);
 			appendStringInfoString(sql, "))");
 			return;
+		case GQL_SCALAR_BYTE_LENGTH:
+			appendStringInfoString(sql, "pg_catalog.to_jsonb(pg_catalog.octet_length(");
+			emit_scalar_string_operand(sql, expr->left, source, conditional, TEXTOID);
+			if (expr->byte_string_trim)
+				appendStringInfoString(sql, ") / 2)");
+			else
+				appendStringInfoString(sql, "))");
+			return;
 		case GQL_SCALAR_TRIM:
 		{
 			const char *fn = expr->trim_mode == GQL_TRIM_LEADING ? "ltrim" :
 				expr->trim_mode == GQL_TRIM_TRAILING ? "rtrim" : "btrim";
 
-			if (expr->single_char_trim)
+			if (expr->single_char_trim || expr->byte_string_trim)
 			{
+				int			mode = (int) expr->trim_mode |
+					(expr->single_char_trim ? 4 : 0) |
+					(expr->byte_string_trim ? 8 : 0);
+
 				appendStringInfoString(sql, "pg_catalog.to_jsonb(gql._string_trim(");
 				emit_scalar_string_operand(sql, expr->left, source, conditional, TEXTOID);
 				appendStringInfoString(sql, ", ");
-				emit_scalar_string_operand(sql, expr->right, source, conditional, TEXTOID);
-				appendStringInfo(sql, ", %d", (int) expr->trim_mode | 4);
+				if (expr->right != NULL)
+					emit_scalar_string_operand(sql, expr->right, source, conditional, TEXTOID);
+				else if (expr->byte_string_trim)
+					appendStringInfoString(sql, "'00'");
+				else
+					appendStringInfoString(sql, "' '");
+				appendStringInfo(sql, ", %d", mode);
 				emit_request_diagnostics_end(sql, expr->request_semantics);
 				appendStringInfoChar(sql, ')');
 				return;
@@ -31828,7 +32096,7 @@ plan_select_input(GqlQuery *query, GqlBindings *ambient, GqlQueryPlan *plan,
 		if (expr->alias == NULL && expr->kind == GQL_EXPR_VARIABLE)
 			expr->alias = expr->variable;
 	}
-	if (ambient != NULL || gql_has_page(&input->initial_page))
+	if ((ambient != NULL && input->composite_steps == NIL) || gql_has_page(&input->initial_page))
 	{
 		/* Import the enclosing names, not the pending output of this source. */
 		input->ambient_query = query->ambient_query;

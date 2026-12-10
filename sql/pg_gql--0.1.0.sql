@@ -953,6 +953,11 @@ RETURNS pg_catalog.numeric
 AS 'MODULE_PATHNAME', 'pg_gql_unit_avg_exact'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
+CREATE FUNCTION gql._bytea_trim(pg_catalog.bytea, pg_catalog.bytea, pg_catalog.int4)
+RETURNS pg_catalog.bytea
+AS 'MODULE_PATHNAME', 'pg_gql_bytea_trim'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
 CREATE FUNCTION gql._avg_exact_step(pg_catalog.internal, pg_catalog.numeric)
 RETURNS pg_catalog.internal
 AS 'MODULE_PATHNAME', 'pg_gql_avg_exact_step'
@@ -1383,6 +1388,11 @@ LANGUAGE C IMMUTABLE PARALLEL SAFE;
 CREATE FUNCTION gql._compare_float_scalar(pg_catalog.float8, pg_catalog.float8, pg_catalog.bool)
 RETURNS pg_catalog.int4
 AS 'MODULE_PATHNAME', 'pg_gql_compare_float_scalar'
+LANGUAGE C IMMUTABLE PARALLEL SAFE;
+
+CREATE FUNCTION gql._percentile(pg_catalog.float8[], pg_catalog.float8, pg_catalog.bool)
+RETURNS pg_catalog.float8
+AS 'MODULE_PATHNAME', 'pg_gql_percentile'
 LANGUAGE C IMMUTABLE PARALLEL SAFE;
 
 CREATE FUNCTION gql.property_satisfies(

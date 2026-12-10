@@ -2165,11 +2165,12 @@ bindings inherited by `EXISTS`, and captures through fixed, non-selective
 ambient `EXISTS` in the path predicate. Local declarations, path variables,
 and nested result aliases do not count as non-local element references.
 Other tracked features include
-optional edge forms (`G043`–`G045`, not the three core full forms),
+questioned paths (`G037`), optional edge forms (`G043`–`G045`, not the three core full forms),
 edges adjacent to parenthesized paths instead of direct node patterns (`G047`),
 label wildcards (`G074`), directed predicates (`G110`), labeled predicates (`G111`), source/destination predicates (`G112`), `ALL_DIFFERENT` (`G113`), `SAME` (`G114`), `PROPERTY_EXISTS` (`G115`),
-`ELEMENT_ID` (`G100`), Boolean `XOR` (`GE07`), advanced numeric, trigonometric, and logarithmic functions (`GF01`–`GF03`), `PATH_LENGTH` (`GF04`), `ELEMENTS` (`GF04` and `GV50`), `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM` (`GF06`), `CARDINALITY` (`GF12`), `SIZE` (`GF13`), `FILTER` statements (`GQ08`), `MATCH ... YIELD` (`GQ19`), casts
-(`GA05`), `INT16`/`SMALLINT`/`INT32`/`INT(p)`/`INT64`/`BIGINT` (`GV04`, `GV07`, `GV09`, `GV12`, `GV18`, `GV19`), `DECIMAL[(p[,s])]`/`DEC[(p[,s])]` (`GV17`), `FLOAT32`/`FLOAT(p[,s])`/`REAL`/`DOUBLE [PRECISION]`/`FLOAT64` (`GV21`–`GV24`), explicit-length `STRING`/`VARCHAR`/`CHAR` (`GV30`–`GV32`), explicit `NOT NULL` (`GV90`),
+`ELEMENT_ID` (`G100`), Boolean `XOR` (`GE07`), advanced numeric, trigonometric, and logarithmic functions (`GF01`–`GF03`), `PATH_LENGTH` (`GF04`), `ELEMENTS` (`GF04` and `GV50`), `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM` (`GF06`), byte-string trim and length functions (`GF07`), `COLLECT_LIST` (`GF10`), `PERCENTILE_CONT`/`PERCENTILE_DISC` (`GF11`), `CARDINALITY` (`GF12`), `SIZE` (`GF13`),
+composite query operators (`GQ02`–`GQ07`), `FILTER` statements (`GQ08`), `LET` statements (`GQ09`), `FOR` statements with `ORDINALITY`/`OFFSET` (`GQ10`, `GQ11`, `GQ24`), `MATCH ... YIELD` (`GQ19`), braced/parenthesized `OPTIONAL` (`GQ21`), casts (`GA05`), value type predicates `IS [NOT] TYPED` (`GA06`),
+signed and unsigned integer types (`GV01`–`GV16`, `GV18`, `GV19`), `DECIMAL[(p[,s])]`/`DEC[(p[,s])]` (`GV17`), approximate numeric types (`GV20`–`GV26`), explicit-length `STRING`/`VARCHAR`/`CHAR` (`GV30`–`GV32`), byte string types and literals (`GV35`–`GV38`), date, time, datetime, and duration types and literals (`GV39`–`GV41`), record types and constructors (`GV45`–`GV48`), path/graph/binding-table/dynamic-union/null/nothing value types (`GV55`, `GV60`, `GV61`, `GV66`–`GV68`, `GV71`, `GV72`), explicit `NOT NULL` (`GV90`),
 `//` line comments (`GB03`), base-prefixed integer literals (`GL01`–`GL03`), exact literals with a decimal point (`GL04`), suffixed exact and approximate numeric literals (`GL05`–`GL10`), no-escape `@` literals and identifiers (`GL11`),
 explicit write `FINISH`, writes and label changes, conditional graph and
 graph-type DDL, graph management (`GC04`), open graph types (`GG01`),
@@ -2226,15 +2227,20 @@ above, and **Unassessed** means the conformance scope has not been checked.
 Of the 35 tracked ISO GQL feature IDs, **all 35 are scoped complete, 0 remain
 partial, and none are unimplemented. None are verified fully conformant**.
 Outside that baseline, graph-pattern [`KEEP` (`G006`, `G007`)](phase_2d_shortest_en.md#keep-g006-g007),
+questioned paths (`G037`),
 `//` line comments (`GB03`), base-prefixed integer literals (`GL01`–`GL03`, in counts and general scalar expressions), suffixed exact and approximate numeric literals (`GL05`–`GL10`), no-escape `@` string literals and delimited identifiers (`GL11`),
-extended numeric and string property type syntax (`GV04`, `GV07`, `GV09`, `GV12`, `GV17`–`GV19`, `GV21`–`GV24`, `GV30`–`GV32`),
+value type predicates `IS [NOT] TYPED` (`GA06`),
+signed and unsigned integer, decimal, floating-point, string, byte-string, temporal, duration, record, path, graph, binding-table, dynamic-union, null, and nothing types and literals (`GV01`–`GV26`, `GV30`–`GV32`, `GV35`–`GV41`, `GV45`–`GV48`, `GV55`, `GV60`, `GV61`, `GV66`–`GV68`, `GV71`, `GV72`, `GV90`),
 element predicates (`G110`: `IS [NOT] DIRECTED`, `G112`: `IS [NOT] SOURCE|DESTINATION OF`, `G113`: `ALL_DIFFERENT`, `G114`: `SAME`, `G115`: `PROPERTY_EXISTS`),
 Boolean `XOR` (`GE07`, in predicates and scalar value expressions),
 advanced numeric functions (`GF01`: `ABS`, `MOD`, `FLOOR`, `CEIL`/`CEILING`, `SQRT`),
 trigonometric functions (`GF02`: `SIN`, `COS`, `TAN`, `COT`, `SINH`, `COSH`, `TANH`, `ASIN`, `ACOS`, `ATAN`, `DEGREES`, `RADIANS`),
 logarithmic, exponential, and power functions (`GF03`: `LN`, `LOG`, `LOG10`, `EXP`, `POWER`),
-the multi-character trim functions `BTRIM`/`LTRIM`/`RTRIM` (`GF05`) and explicit `TRIM([LEADING|TRAILING|BOTH] [trim_char] FROM source)` (`GF06`, including
-on framed UTF-8 strings containing U+0000 and `22027` trim-character validation), and `CARDINALITY` (`GF12`), `SIZE` (`GF13`), `FILTER [WHERE]` statements (`GQ08`), and `MATCH ... YIELD` (`GQ19`) are also supported. `KEEP` supplies
+the multi-character trim functions `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM([LEADING|TRAILING|BOTH] [trim_char] FROM source)` (`GF06`, including
+on framed UTF-8 strings containing U+0000 and `22027` trim-character validation), byte-string trim and length functions (`GF07`: `BTRIM`/`LTRIM`/`RTRIM`/`TRIM`/`BYTE_LENGTH`/`OCTET_LENGTH`),
+`COLLECT_LIST` (`GF10`), `PERCENTILE_CONT`/`PERCENTILE_DISC` (`GF11`), `CARDINALITY` (`GF12`), `SIZE` (`GF13`),
+composite query operators (`GQ02`: `OTHERWISE`, `GQ03`: `UNION MAX`, `GQ04`: `UNION [DISTINCT|ALL]`, `GQ05`: `EXCEPT DISTINCT`, `GQ06`: `EXCEPT ALL`, `GQ07`: `INTERSECT [DISTINCT|ALL]`),
+`FILTER [WHERE]` statements (`GQ08`), `LET` statements (`GQ09`), `FOR` statements with `ORDINALITY`/`OFFSET` (`GQ10`, `GQ11`, `GQ24`), `MATCH ... YIELD` (`GQ19`), and braced/parenthesized `OPTIONAL` (`GQ21`) are also supported. `KEEP` supplies
 a common mode or selector for paths without their own
 prefixes, subject to the same read and write limits as per-path prefixes.
 The SQL/PGQ column maps the standards: **pggql implements none of these

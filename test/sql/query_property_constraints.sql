@@ -82,9 +82,10 @@ BEGIN
             AND NOT gql.property_satisfies('null', 'pg_catalog.text', true)
             AND NOT gql.property_satisfies(NULL, 'pg_catalog.text', true)
             AND gql.property_satisfies('"null"', 'pg_catalog.text', true)
+            AND gql.property_satisfies('"2026-01-01"', 'pg_catalog.date', true)
             AND NOT gql.property_satisfies('[]', 'pg_catalog.numeric'));
     BEGIN
-        PERFORM gql.property_satisfies(NULL, 'pg_catalog.date');
+        PERFORM gql.property_satisfies(NULL, 'pg_catalog.uuid');
         RAISE EXCEPTION 'accepted an unsupported constraint type';
     EXCEPTION WHEN feature_not_supported THEN NULL;
     END;

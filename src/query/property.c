@@ -32,6 +32,7 @@
 #include "utils/float.h"
 #include "utils/fmgrprotos.h"
 #include "utils/hsearch.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
 #include "utils/typcache.h"
@@ -106,6 +107,8 @@ PG_FUNCTION_INFO_V1(pg_gql_max_scalar_trans);
 PG_FUNCTION_INFO_V1(pg_gql_request_min_scalar_trans);
 PG_FUNCTION_INFO_V1(pg_gql_request_max_scalar_trans);
 PG_FUNCTION_INFO_V1(pg_gql_set_function_operand);
+PG_FUNCTION_INFO_V1(pg_gql_percentile);
+PG_FUNCTION_INFO_V1(pg_gql_bytea_trim);
 
 typedef enum GqlPropertyStatus
 {
@@ -143,7 +146,15 @@ static const struct
 	{INT4OID, "INTEGER16", "int4"},
 	{INT4OID, "SMALLINT", "int4"},
 	{FLOAT8OID, "FLOAT32", "float8"},
-	{TEXTOID, "CHAR", "text"}
+	{TEXTOID, "CHAR", "text"},
+	{BYTEAOID, "BYTES", "bytea"},
+	{BYTEAOID, "BYTEA", "bytea"},
+	{DATEOID, "DATE", "date"},
+	{TIMEOID, "TIME", "time"},
+	{TIMETZOID, "TIMETZ", "timetz"},
+	{TIMESTAMPOID, "TIMESTAMP", "timestamp"},
+	{TIMESTAMPTZOID, "TIMESTAMPTZ", "timestamptz"},
+	{INTERVALOID, "DURATION", "interval"}
 };
 
 Oid
@@ -185,6 +196,48 @@ convert_property(Jsonb *value, Oid type, Datum *result)
 	{
 		if (result != NULL)
 			*result = PointerGetDatum(cstring_to_text_with_len(scalar.val.string.val, scalar.val.string.len));
+		return GQL_PROPERTY_OK;
+	}
+	if (scalar.type == jbvString &&
+		(type == BYTEAOID || type == DATEOID || type == TIMEOID || type == TIMETZOID ||
+		 type == TIMESTAMPOID || type == TIMESTAMPTZOID || type == INTERVALOID))
+	{
+		char	   *str = pnstrdup(scalar.val.string.val, scalar.val.string.len);
+		Oid			typinput;
+		Oid			typioparam;
+		FmgrInfo	flinfo;
+		ErrorSaveContext escontext = {.type = T_ErrorSaveContext};
+		Datum		converted = (Datum) 0;
+		bool		ok;
+
+		if (type == BYTEAOID && !(str[0] == '\\' && str[1] == 'x'))
+		{
+			size_t		slen = strlen(str);
+
+			if ((slen % 2) == 0)
+			{
+				size_t		nbytes = slen / 2;
+				bytea	   *bytes = (bytea *) palloc(VARHDRSZ + nbytes);
+
+				SET_VARSIZE(bytes, VARHDRSZ + nbytes);
+				if (nbytes > 0)
+					(void) hex_decode(str, slen, VARDATA(bytes));
+				pfree(str);
+				if (result != NULL)
+					*result = PointerGetDatum(bytes);
+				return GQL_PROPERTY_OK;
+			}
+		}
+
+		getTypeInputInfo(type, &typinput, &typioparam);
+		fmgr_info(typinput, &flinfo);
+		ok = InputFunctionCallSafe(&flinfo,
+								   str, typioparam, -1, (Node *) &escontext, &converted);
+		pfree(str);
+		if (!ok || escontext.error_occurred)
+			return GQL_PROPERTY_TYPE_MISMATCH;
+		if (result != NULL)
+			*result = converted;
 		return GQL_PROPERTY_OK;
 	}
 	if (scalar.type == jbvNumeric)
@@ -6059,8 +6112,81 @@ pg_gql_string_trim(PG_FUNCTION_ARGS)
 	int32		trim_mode = PG_GETARG_INT32(2);
 	bool		request = request_diagnostics(fcinfo, 3);
 	bool		single_char = (trim_mode & 4) != 0;
+	bool		byte_trim = (trim_mode & 8) != 0;
 	PGFunction	fn;
 
+	if (byte_trim)
+	{
+		char	   *in_str = text_to_cstring(input);
+		char	   *ch_str = text_to_cstring(chars);
+		size_t		in_hex_len = strlen(in_str);
+		size_t		ch_hex_len = strlen(ch_str);
+		size_t		in_len = in_hex_len / 2;
+		size_t		ch_len = ch_hex_len / 2;
+		uint8	   *in_bytes = in_len > 0 ? palloc(in_len) : NULL;
+		uint8	   *ch_bytes = ch_len > 0 ? palloc(ch_len) : NULL;
+		size_t		start = 0;
+		size_t		end = in_len;
+		int			mode = trim_mode & 3;
+		char	   *out_hex;
+
+		if (single_char && ch_len != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_TRIM_ERROR),
+					 errmsg("GQL TRIM byte string must have length 1"),
+					 request ? gql_status_detail(ERRCODE_TRIM_ERROR) : 0));
+		if (in_len > 0)
+			(void) hex_decode(in_str, in_hex_len, (char *) in_bytes);
+		if (ch_len > 0)
+			(void) hex_decode(ch_str, ch_hex_len, (char *) ch_bytes);
+		if (mode == 0 || mode == 1)
+		{
+			while (start < end)
+			{
+				bool		match = false;
+				size_t		i;
+
+				for (i = 0; i < ch_len; i++)
+				{
+					if (in_bytes[start] == ch_bytes[i])
+					{
+						match = true;
+						break;
+					}
+				}
+				if (!match)
+					break;
+				start++;
+			}
+		}
+		if (mode == 0 || mode == 2)
+		{
+			while (end > start)
+			{
+				bool		match = false;
+				size_t		i;
+
+				for (i = 0; i < ch_len; i++)
+				{
+					if (in_bytes[end - 1] == ch_bytes[i])
+					{
+						match = true;
+						break;
+					}
+				}
+				if (!match)
+					break;
+				end--;
+			}
+		}
+		out_hex = palloc((end - start) * 2 + 1);
+		if (end > start)
+			(void) hex_encode((const char *) (in_bytes + start), end - start, out_hex);
+		out_hex[(end - start) * 2] = '\0';
+		PG_FREE_IF_COPY(input, 0);
+		PG_FREE_IF_COPY(chars, 1);
+		PG_RETURN_TEXT_P(cstring_to_text(out_hex));
+	}
 	trim_mode &= 3;
 	if (single_char &&
 		pg_mbstrlen_with_len(VARDATA_ANY(chars), VARSIZE_ANY_EXHDR(chars)) != 1)
@@ -6222,3 +6348,145 @@ pg_gql_property_satisfies(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(status == GQL_PROPERTY_OK ||
 				   (status == GQL_PROPERTY_NULL && !PG_GETARG_BOOL(2)));
 }
+
+static int
+compare_float8_asc(const void *a, const void *b)
+{
+	float8		x = *(const float8 *) a;
+	float8		y = *(const float8 *) b;
+
+	return (x > y) - (x < y);
+}
+
+Datum
+pg_gql_percentile(PG_FUNCTION_ARGS)
+{
+	ArrayType  *arr;
+	float8		p;
+	bool		discrete;
+	Datum	   *elems;
+	bool	   *nulls;
+	int			nelems;
+	float8	   *vals;
+	int			n = 0;
+	float8		result;
+
+	if (PG_ARGISNULL(1) || PG_ARGISNULL(2))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("percentile argument must be between 0 and 1")));
+	p = PG_GETARG_FLOAT8(1);
+	discrete = PG_GETARG_BOOL(2);
+	if (isnan(p) || p < 0.0 || p > 1.0)
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("percentile argument must be between 0 and 1")));
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+
+	arr = PG_GETARG_ARRAYTYPE_P(0);
+	deconstruct_array(arr, FLOAT8OID, sizeof(float8), FLOAT8PASSBYVAL, TYPALIGN_DOUBLE,
+					  &elems, &nulls, &nelems);
+	if (nelems <= 0)
+	{
+		PG_FREE_IF_COPY(arr, 0);
+		PG_RETURN_NULL();
+	}
+	vals = palloc(sizeof(float8) * nelems);
+	for (int i = 0; i < nelems; i++)
+	{
+		if (!nulls[i])
+			vals[n++] = DatumGetFloat8(elems[i]);
+	}
+	pfree(elems);
+	pfree(nulls);
+	PG_FREE_IF_COPY(arr, 0);
+	if (n == 0)
+	{
+		pfree(vals);
+		PG_RETURN_NULL();
+	}
+	qsort(vals, n, sizeof(float8), compare_float8_asc);
+	if (discrete)
+	{
+		int			idx = p <= 0.0 ? 0 : (int) ceil(p * (double) n) - 1;
+
+		if (idx < 0)
+			idx = 0;
+		if (idx >= n)
+			idx = n - 1;
+		result = vals[idx];
+	}
+	else
+	{
+		double		pos = p * (double) (n - 1);
+		int			lo = (int) floor(pos);
+		int			hi = (int) ceil(pos);
+		double		frac = pos - (double) lo;
+
+		result = vals[lo] + (float8) (frac * (vals[hi] - vals[lo]));
+	}
+	pfree(vals);
+	PG_RETURN_FLOAT8(result);
+}
+
+Datum
+pg_gql_bytea_trim(PG_FUNCTION_ARGS)
+{
+	bytea	   *src = PG_GETARG_BYTEA_PP(0);
+	bytea	   *trim_bytes = PG_GETARG_BYTEA_PP(1);
+	int32		mode = PG_GETARG_INT32(2);
+	const uint8 *s = (const uint8 *) VARDATA_ANY(src);
+	int			slen = VARSIZE_ANY_EXHDR(src);
+	const uint8 *t = (const uint8 *) VARDATA_ANY(trim_bytes);
+	int			tlen = VARSIZE_ANY_EXHDR(trim_bytes);
+	int			lo = 0;
+	int			hi = slen;
+	bytea	   *out;
+
+	if (mode == 0 || mode == 1)
+	{
+		while (lo < hi)
+		{
+			bool		found = false;
+
+			for (int i = 0; i < tlen; i++)
+			{
+				if (s[lo] == t[i])
+				{
+					found = true;
+					break;
+				}
+			}
+			if (!found)
+				break;
+			lo++;
+		}
+	}
+	if (mode == 0 || mode == 2)
+	{
+		while (hi > lo)
+		{
+			bool		found = false;
+
+			for (int i = 0; i < tlen; i++)
+			{
+				if (s[hi - 1] == t[i])
+				{
+					found = true;
+					break;
+				}
+			}
+			if (!found)
+				break;
+			hi--;
+		}
+	}
+	out = (bytea *) palloc(VARHDRSZ + (hi - lo));
+	SET_VARSIZE(out, VARHDRSZ + (hi - lo));
+	if (hi > lo)
+		memcpy(VARDATA(out), s + lo, hi - lo);
+	PG_RETURN_BYTEA_P(out);
+}
+
+

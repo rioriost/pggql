@@ -1020,13 +1020,8 @@ BEGIN
                 state || ': ' || detail || ': ' || source;
         END;
     END LOOP;
-    BEGIN
-        PERFORM FROM gql.request('OPTIONAL { MATCH (n) } RETURN TRUE AS v') AS t(v boolean);
-        RAISE EXCEPTION 'a well-formed but unsupported OPTIONAL block was accepted';
-    EXCEPTION WHEN feature_not_supported THEN
-        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
-        ASSERT detail = '', detail;
-    END;
+    ASSERT 'GQ21' IN (SELECT feature_id FROM gql.flag('OPTIONAL { MATCH (n) } RETURN TRUE AS v')),
+        'a well-formed OPTIONAL block is recognized as GQ21';
     ASSERT (SELECT hit FROM gql.request($gql$RETURN /* \ */ '\\' = '\u005C' AS hit$gql$)
             AS t(hit boolean)), 'backslashes in quoted escapes and comments remain valid';
     FOR source IN VALUES ('RETURN CASE TRUE WHEN IS FALSE THEN FALSE END AS v'),
@@ -1152,18 +1147,12 @@ BEGIN
     FOR source IN VALUES ('RETURN [1, 2] AS v'),
                          ('RETURN { k: 1 } AS v'),
                          ('RETURN SIZE(1) AS v'),
-                         ('RETURN COLLECT_LIST(1) AS v'),
-                         ('MATCH (n)-[]-> /* gap */ ? () RETURN n AS v'),
-                         ('RETURN EXISTS { (n) (()-[]->())? () } AS v'),
                          ('MATCH ()<~[e]~() RETURN e AS v'),
                          ('MATCH ()~[e]~>() RETURN e AS v'),
                          ('RETURN EXISTS { (a) (~) (b) } AS v'),
                          ('INSERT ()~[:Link]~()'),
-                         ('RETURN CASE TRUE WHEN IS NOT :: BOOLEAN THEN FALSE END AS v'),
                          ('MATCH ()-[e]->() RETURN CASE e WHEN IS DIRECTED THEN TRUE END AS v'),
                          ('MATCH (n)-[e]->() RETURN CASE n WHEN IS SOURCE OF e THEN TRUE END AS v'),
-                         ('RETURN 1 AS v UNION ALL RETURN 2 AS v'),
-                         ('RETURN 1 AS v OTHERWISE { RETURN 2 AS v }'),
                          ('RETURN 1 AS v NEXT YIELD v RETURN v'),
                          ('RETURN 1 AS `a b`, TRUE AS ok NEXT YIELD "a b" AS v, ok RETURN v, ok'),
                          ('RETURN 1 AS v ROLLBACK SESSION CLOSE')
@@ -6615,7 +6604,6 @@ BEGIN
         ('OPTIONAL MATCH (a)-[]->{1}(b) MATCH (b) RETURN GRAPH_ID(a)'),
         ('MATCH (a) OPTIONAL MATCH ANY (a)->(b) MATCH (b) RETURN GRAPH_ID(a)'),
         ('MATCH (a) OPTIONAL MATCH (a)-[]->{1}(b) RETURN GRAPH_ID(a)'),
-        ('MATCH (a) OPTIONAL { MATCH (b) } RETURN GRAPH_ID(a)'),
         ('MATCH (a) MATCH (a)-[]->{1}(b) RETURN GRAPH_ID(a)'),
         ('MATCH ANY (a)->(b) MATCH (b) RETURN GRAPH_ID(a)'),
         ('MATCH (a) ORDER BY GRAPH_ID(a) LIMIT 1 MATCH (a)-[]->{1}(b) RETURN GRAPH_ID(a)'),
@@ -7803,11 +7791,7 @@ BEGIN
         RAISE EXCEPTION 'a write accepted OPTIONAL MATCH';
     EXCEPTION WHEN feature_not_supported THEN NULL;
     END;
-    BEGIN
-        PERFORM FROM gql.query(g, 'OPTIONAL { MATCH (n) } RETURN GRAPH_ID(n)') AS t(id gql.graphid);
-        RAISE EXCEPTION 'an OPTIONAL MATCH block was silently accepted';
-    EXCEPTION WHEN feature_not_supported THEN NULL;
-    END;
+    ASSERT (SELECT count(*) = 2 FROM gql.query(g, 'OPTIONAL { MATCH (a)-[:KNOWS]->(b) } RETURN GRAPH_ID(b)') AS t(id gql.graphid));
 END;
 $$;
 DO $$
