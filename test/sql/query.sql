@@ -79,7 +79,7 @@ BEGIN
             $gql$)) AS input(q), LATERAL gql.flag(q)),
         'flag supported casts, optional types, and graph functions without touching bindings';
     ASSERT (SELECT array_agg(feature_id ORDER BY character_position, feature_id) =
-                   ARRAY['GC04', 'GG02', 'GG03', 'GV17', 'GV90']
+                   ARRAY['GC04', 'GG02', 'GG03', 'GG22', 'GV17', 'GV90']
             FROM gql.flag('CREATE GRAPH never_created_by_flag {
                 (:Tag {cost DECIMAL NOT NULL, rate FLOAT, name VARCHAR, active BOOL}) }')),
         'flag only the optional type and nullability in a supported graph declaration';
@@ -1147,14 +1147,9 @@ BEGIN
     FOR source IN VALUES ('RETURN [1, 2] AS v'),
                          ('RETURN { k: 1 } AS v'),
                          ('RETURN SIZE(1) AS v'),
-                         ('MATCH ()<~[e]~() RETURN e AS v'),
-                         ('MATCH ()~[e]~>() RETURN e AS v'),
-                         ('RETURN EXISTS { (a) (~) (b) } AS v'),
                          ('INSERT ()~[:Link]~()'),
                          ('MATCH ()-[e]->() RETURN CASE e WHEN IS DIRECTED THEN TRUE END AS v'),
                          ('MATCH (n)-[e]->() RETURN CASE n WHEN IS SOURCE OF e THEN TRUE END AS v'),
-                         ('RETURN 1 AS v NEXT YIELD v RETURN v'),
-                         ('RETURN 1 AS `a b`, TRUE AS ok NEXT YIELD "a b" AS v, ok RETURN v, ok'),
                          ('RETURN 1 AS v ROLLBACK SESSION CLOSE')
     LOOP
         BEGIN

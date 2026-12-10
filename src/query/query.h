@@ -780,6 +780,8 @@ typedef struct GqlScalarExpr
 	uint8		choice_carriers;	/* JSONB and result arms requiring a scalar frame. */
 	bool		captured_lazy_rhs;
 	bool		continues_conditional;	/* Next WHEN or COALESCE argument in this expression. */
+	bool		constructed_collection;
+	bool		value_subquery;
 } GqlScalarExpr;
 
 /* Last child in source order, including a flat conditional's continuation. */
@@ -977,6 +979,11 @@ typedef struct GqlQuery
 	int			exists_bodies;	/* Includes this body and all nested EXISTS. */
 	bool		implicit_exists_result;
 	bool		omitted_result;
+	bool		session_command_only;
+	bool		session_reset_graph;
+	bool		has_for_statement;
+	char	   *session_set_tz;
+	char	   *session_set_graph;
 	GqlSessionClose session_close;
 	GqlGraphRef working_graph;
 	struct GqlQuery *select_input;
@@ -1320,7 +1327,9 @@ typedef enum GqlGraphDdlKind
 	GQL_CREATE_GRAPH_LIKE,
 	GQL_DROP_GRAPH,
 	GQL_CREATE_GRAPH_TYPE,
-	GQL_DROP_GRAPH_TYPE
+	GQL_DROP_GRAPH_TYPE,
+	GQL_CREATE_SCHEMA,
+	GQL_DROP_SCHEMA
 } GqlGraphDdlKind;
 
 typedef struct GqlGraphTypeName
@@ -1339,6 +1348,7 @@ typedef struct GqlGraphDdl
 	GqlGraphTypeName type;
 	GqlGraphTypeName copy_from;
 	const char *like_graph;
+	const char *copy_of_graph;
 	List	   *node_types;
 	List	   *edge_types;
 } GqlGraphDdl;
@@ -1369,6 +1379,8 @@ extern const char *gql_home_graph_name(Oid role);
 extern void gql_emit_identifier(StringInfo out, const char *name);
 extern bool gql_legacy_return_grouping;
 extern bool gql_typed_open_graphs;
+extern bool gql_allow_long_identifiers;
+extern bool gql_allow_double_minus_comments;
 extern void gql_init_query(void);
 extern GqlQueryPlan *gql_plan_initial_page(const GqlQuery *query, const GqlGraphRef *working,
 										  Jsonb *parameters, bool *empty);

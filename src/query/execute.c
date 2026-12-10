@@ -65,6 +65,8 @@ static bool enable_fixed_leaf_count;
 static char *home_graph_setting;
 bool		gql_legacy_return_grouping;
 bool		gql_typed_open_graphs;
+bool		gql_allow_long_identifiers;
+bool		gql_allow_double_minus_comments;
 
 static bool run_batched_exists(const GqlExistsFragment *fragment, Datum *values, char *nulls);
 
@@ -205,6 +207,14 @@ gql_init_query(void)
 	DefineCustomBoolVariable("pg_gql.typed_open_graphs",
 							 "Makes direct gql.execute_ddl calls create lossless typed open graphs.",
 							 NULL, &gql_typed_open_graphs, false, PGC_USERSET, 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_gql.allow_long_identifiers",
+							 "Allows GQL identifiers longer than 127 characters up to 16383 characters (G111).",
+							 NULL, &gql_allow_long_identifiers, false, PGC_USERSET, 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_gql.allow_double_minus_comments",
+							 "Allows SQL-style -- line comments in GQL source text (G112).",
+							 NULL, &gql_allow_double_minus_comments, false, PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 	DefineCustomStringVariable(GQL_HOME_GRAPH_SETTING,
 							   "Sets the role's GQL home graph when saved by ALTER ROLE.",
@@ -3110,6 +3120,34 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 			return execute_catalog_request(fcinfo, source, PG_GETARG_DATUM(query_arg));
 	}
 	query = gql_parse_query(source, parameters, bound_parameters, session_request);
+	if (session_request)
+	{
+		if (query->session_set_tz != NULL)
+			request_session.time_zone_displacement =
+				MemoryContextStrdup(TopMemoryContext, query->session_set_tz);
+		if (query->session_reset_graph)
+		{
+			const char *home = configured_home_graph(working.auth_role);
+
+			request_session.graph = home == NULL ? InvalidOid : gql_graph_catalog_id(home);
+			working.session_graph = request_session.graph;
+		}
+		if (query->session_set_graph != NULL)
+		{
+			Oid			cat_id = gql_graph_catalog_id(query->session_set_graph);
+
+			if (!OidIsValid(cat_id))
+				(void) gql_validate_query_graph(query->session_set_graph, false, working.auth_role);
+			request_session.graph = cat_id;
+			working.session_graph = cat_id;
+		}
+		if (query->session_command_only)
+		{
+			omitted_result = require_omitted_result(fcinfo, "a GQL session or transaction command");
+			finish_omitted_request(omitted_result, query->session_close != GQL_SESSION_KEEP);
+			PG_RETURN_NULL();
+		}
+	}
 	if (session_request && query->mutation != GQL_MUTATION_NONE)
 	{
 		writable = true;

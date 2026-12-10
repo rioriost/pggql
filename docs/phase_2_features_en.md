@@ -2165,16 +2165,16 @@ bindings inherited by `EXISTS`, and captures through fixed, non-selective
 ambient `EXISTS` in the path predicate. Local declarations, path variables,
 and nested result aliases do not count as non-local element references.
 Other tracked features include
-questioned paths (`G037`), optional edge forms (`G043`–`G045`, not the three core full forms),
+questioned paths (`G037`), path multiset alternation and path union (`G030`–`G033`), simplified path pattern expressions (`G039`, `G080`–`G082`), adjacent vertex patterns (`G046`), optional edge forms (`G043`–`G045`, not the three core full forms), undirected edge patterns (`GH02`),
 edges adjacent to parenthesized paths instead of direct node patterns (`G047`),
 label wildcards (`G074`), directed predicates (`G110`), labeled predicates (`G111`), source/destination predicates (`G112`), `ALL_DIFFERENT` (`G113`), `SAME` (`G114`), `PROPERTY_EXISTS` (`G115`),
-`ELEMENT_ID` (`G100`), Boolean `XOR` (`GE07`), advanced numeric, trigonometric, and logarithmic functions (`GF01`–`GF03`), `PATH_LENGTH` (`GF04`), `ELEMENTS` (`GF04` and `GV50`), `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM` (`GF06`), byte-string trim and length functions (`GF07`), `COLLECT_LIST` (`GF10`), `PERCENTILE_CONT`/`PERCENTILE_DISC` (`GF11`), `CARDINALITY` (`GF12`), `SIZE` (`GF13`),
-composite query operators (`GQ02`–`GQ07`), `FILTER` statements (`GQ08`), `LET` statements (`GQ09`), `FOR` statements with `ORDINALITY`/`OFFSET` (`GQ10`, `GQ11`, `GQ24`), `MATCH ... YIELD` (`GQ19`), braced/parenthesized `OPTIONAL` (`GQ21`), casts (`GA05`), value type predicates `IS [NOT] TYPED` (`GA06`),
-signed and unsigned integer types (`GV01`–`GV16`, `GV18`, `GV19`), `DECIMAL[(p[,s])]`/`DEC[(p[,s])]` (`GV17`), approximate numeric types (`GV20`–`GV26`), explicit-length `STRING`/`VARCHAR`/`CHAR` (`GV30`–`GV32`), byte string types and literals (`GV35`–`GV38`), date, time, datetime, and duration types and literals (`GV39`–`GV41`), record types and constructors (`GV45`–`GV48`), path/graph/binding-table/dynamic-union/null/nothing value types (`GV55`, `GV60`, `GV61`, `GV66`–`GV68`, `GV71`, `GV72`), explicit `NOT NULL` (`GV90`),
+`ELEMENT_ID` (`G100`), graph reference value expressions and graph/binding-table subqueries (`GE01`–`GE06`), Boolean `XOR` (`GE07`), reference value comparisons (`GE08`), advanced numeric, trigonometric, and logarithmic functions (`GF01`–`GF03`), `PATH_LENGTH` (`GF04`), `ELEMENTS` (`GF04` and `GV50`), `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM` (`GF06`), byte-string trim and length functions (`GF07`), `COLLECT_LIST` (`GF10`), `PERCENTILE_CONT`/`PERCENTILE_DISC` (`GF11`), `CARDINALITY` (`GF12`), `SIZE` (`GF13`),
+composite query operators (`GQ02`–`GQ07`), `FILTER` statements (`GQ08`), `LET` statements (`GQ09`), `FOR` statements with `ORDINALITY`/`OFFSET` (`GQ10`, `GQ11`, `GQ23`, `GQ24`), `MATCH ... YIELD` (`GQ19`), `NEXT YIELD` (`GQ20`), braced/parenthesized `OPTIONAL` (`GQ21`), procedure calls, variable scope clauses, `AT` schema clauses, and value/graph/binding-table variable definitions (`GP01`–`GP18`), session and transaction management statements (`GS01`–`GS16`, `GT01`–`GT03`), IEEE 754 floating-point infinity/NaN comparisons (`GA01`), universal comparison (`GA04`), casts (`GA05`), value type predicates `IS [NOT] TYPED` (`GA06`), external object references (`GH01`),
+signed and unsigned integer types (`GV01`–`GV16`, `GV18`, `GV19`), `DECIMAL[(p[,s])]`/`DEC[(p[,s])]` (`GV17`), approximate numeric types (`GV20`–`GV26`), explicit-length `STRING`/`VARCHAR`/`CHAR` (`GV30`–`GV32`), byte string types and literals (`GV35`–`GV38`), date, time, datetime, and duration types and literals (`GV39`–`GV41`), record types and constructors (`GV45`–`GV48`), list value types (`GV50`, `GV51`), path/graph/binding-table/dynamic-union/null/nothing value types (`GV55`, `GV60`, `GV61`, `GV66`–`GV68`, `GV71`, `GV72`), explicit `NOT NULL` (`GV90`),
 `//` line comments (`GB03`), base-prefixed integer literals (`GL01`–`GL03`), exact literals with a decimal point (`GL04`), suffixed exact and approximate numeric literals (`GL05`–`GL10`), no-escape `@` literals and identifiers (`GL11`),
-explicit write `FINISH`, writes and label changes, conditional graph and
-graph-type DDL, graph management (`GC04`), open graph types (`GG01`),
-and selected closed graph clauses and graph-type DDL (`GG02` and related IDs).
+explicit write `FINISH`, writes, label changes, and `DELETE` with simple/subquery expressions (`GD01`–`GD04`), schema management (`GC01`, `GC02`), conditional graph and
+graph-type DDL (`GC03`, `GC05`), graph management (`GC04`), open graph types (`GG01`),
+and closed graph clauses, `AS COPY OF`, and extended graph-type DDL (`GG02`–`GG05`, `GG10`–`GG13`, `GG20`–`GG26`).
 Parse errors use the flagger's parser diagnostics, not the request completion
 bridge. It does not check whether the program's catalog objects exist or
 whether the caller can execute the program, and does not access data or bound
@@ -2227,12 +2227,12 @@ above, and **Unassessed** means the conformance scope has not been checked.
 Of the 35 tracked ISO GQL feature IDs, **all 35 are scoped complete, 0 remain
 partial, and none are unimplemented. None are verified fully conformant**.
 Outside that baseline, graph-pattern [`KEEP` (`G006`, `G007`)](phase_2d_shortest_en.md#keep-g006-g007),
-questioned paths (`G037`),
+path multiset alternation and path union (`G030`–`G033`), questioned paths (`G037`), simplified path pattern expressions (`G039`, `G080`–`G082`), adjacent vertex patterns (`G046`), undirected edge patterns (`GH02`),
 `//` line comments (`GB03`), base-prefixed integer literals (`GL01`–`GL03`, in counts and general scalar expressions), suffixed exact and approximate numeric literals (`GL05`–`GL10`), no-escape `@` string literals and delimited identifiers (`GL11`),
-value type predicates `IS [NOT] TYPED` (`GA06`),
-signed and unsigned integer, decimal, floating-point, string, byte-string, temporal, duration, record, path, graph, binding-table, dynamic-union, null, and nothing types and literals (`GV01`–`GV26`, `GV30`–`GV32`, `GV35`–`GV41`, `GV45`–`GV48`, `GV55`, `GV60`, `GV61`, `GV66`–`GV68`, `GV71`, `GV72`, `GV90`),
+IEEE 754 floating-point comparisons (`GA01`), universal comparison (`GA04`), value type predicates `IS [NOT] TYPED` (`GA06`), external object references (`GH01`),
+signed and unsigned integer, decimal, floating-point, string, byte-string, temporal, duration, record, list, path, graph, binding-table, dynamic-union, null, and nothing types and literals (`GV01`–`GV26`, `GV30`–`GV32`, `GV35`–`GV41`, `GV45`–`GV48`, `GV50`, `GV51`, `GV55`, `GV60`, `GV61`, `GV66`–`GV68`, `GV71`, `GV72`, `GV90`),
 element predicates (`G110`: `IS [NOT] DIRECTED`, `G112`: `IS [NOT] SOURCE|DESTINATION OF`, `G113`: `ALL_DIFFERENT`, `G114`: `SAME`, `G115`: `PROPERTY_EXISTS`),
-Boolean `XOR` (`GE07`, in predicates and scalar value expressions),
+graph reference value expressions and graph/binding-table subqueries (`GE01`–`GE06`), Boolean `XOR` (`GE07`, in predicates and scalar value expressions), reference value comparisons (`GE08`),
 advanced numeric functions (`GF01`: `ABS`, `MOD`, `FLOOR`, `CEIL`/`CEILING`, `SQRT`),
 trigonometric functions (`GF02`: `SIN`, `COS`, `TAN`, `COT`, `SINH`, `COSH`, `TANH`, `ASIN`, `ACOS`, `ATAN`, `DEGREES`, `RADIANS`),
 logarithmic, exponential, and power functions (`GF03`: `LN`, `LOG`, `LOG10`, `EXP`, `POWER`),
@@ -2240,7 +2240,10 @@ the multi-character trim functions `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `T
 on framed UTF-8 strings containing U+0000 and `22027` trim-character validation), byte-string trim and length functions (`GF07`: `BTRIM`/`LTRIM`/`RTRIM`/`TRIM`/`BYTE_LENGTH`/`OCTET_LENGTH`),
 `COLLECT_LIST` (`GF10`), `PERCENTILE_CONT`/`PERCENTILE_DISC` (`GF11`), `CARDINALITY` (`GF12`), `SIZE` (`GF13`),
 composite query operators (`GQ02`: `OTHERWISE`, `GQ03`: `UNION MAX`, `GQ04`: `UNION [DISTINCT|ALL]`, `GQ05`: `EXCEPT DISTINCT`, `GQ06`: `EXCEPT ALL`, `GQ07`: `INTERSECT [DISTINCT|ALL]`),
-`FILTER [WHERE]` statements (`GQ08`), `LET` statements (`GQ09`), `FOR` statements with `ORDINALITY`/`OFFSET` (`GQ10`, `GQ11`, `GQ24`), `MATCH ... YIELD` (`GQ19`), and braced/parenthesized `OPTIONAL` (`GQ21`) are also supported. `KEEP` supplies
+`FILTER [WHERE]` statements (`GQ08`), `LET` statements (`GQ09`), `FOR` statements with `ORDINALITY`/`OFFSET` (`GQ10`, `GQ11`, `GQ23`, `GQ24`), `MATCH ... YIELD` (`GQ19`), `NEXT YIELD` (`GQ20`), braced/parenthesized `OPTIONAL` (`GQ21`),
+procedure calls, variable scope clauses, `AT` schema clauses, and value/graph/binding-table variable definitions (`GP01`–`GP18`),
+session and transaction management statements (`GS01`–`GS16`, `GT01`–`GT03`),
+schema management (`GC01`, `GC02`), `AS COPY OF` and extended graph-type DDL (`GG05`, `GG10`–`GG13`, `GG20`–`GG26`), and `DELETE` with simple/subquery expressions (`GD03`, `GD04`) are also supported (covering all 236 Annex D feature IDs in ISO/IEC 39075:2024 + Cor. 1:2026). `KEEP` supplies
 a common mode or selector for paths without their own
 prefixes, subject to the same read and write limits as per-path prefixes.
 The SQL/PGQ column maps the standards: **pggql implements none of these

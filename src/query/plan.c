@@ -12383,6 +12383,11 @@ compile_boolean_scalar_predicate(GqlBooleanProgram *program, const GqlScalarExpr
 				Oid			left_family = scalar_builtin_family(left);
 				Oid			right_family = scalar_builtin_family(expr->right);
 
+				if ((left->constructed_collection || expr->right->constructed_collection) &&
+					expr->comparison != GQL_COMPARE_EQ && expr->comparison != GQL_COMPARE_NE)
+					ereport(ERROR,
+							(errcode(ERRCODE_SYNTAX_ERROR),
+							 errmsg("GQL ordering comparison is not supported for list or record values")));
 				check_scalar_comparison_types(left_family, right_family, scalar_type_sqlstate(expr));
 				check_open_reference_comparison(left_family, scalar_is_open_value(left) || matched_json_choice(left),
 												right_family, scalar_is_open_value(expr->right) || matched_json_choice(expr->right),
@@ -27457,7 +27462,7 @@ emit_fixed_match(StringInfo sql, GqlQuery *query, const GqlBindings *scope,
 		&first->nodes[leaf_left ? 0 : first->nedges];
 	const GqlEdgePattern *leaf_edge = leaf_index < 0 ? NULL : &first->edges[leaf_index];
 	int			skip_node = leaf != NULL ? leaf->binding : -1;
-	bool		has_from = false;
+	bool		has_from = query->select_input != NULL && target < 0 && only_pattern < 0;
 	bool		has_where = false;
 	bool		wide = target < 0 && skip_edge < 0 && only_pattern < 0 &&
 		leaf == NULL && has_wide_fixed_match(query, 0, query->npatterns);
@@ -32498,7 +32503,12 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 		appendStringInfoString(&sql, " FROM paths AS p");
 		return finish_read_plan(query, plan, &bindings, sql.data);
 	}
-	if (select_input != NULL)
+	if (select_input != NULL && query->npatterns > 0)
+	{
+		emit_select_input_from(&sql, query);
+		emit_fixed_selected_match(&sql, query, &bindings, bindings.count, plan, graph, graphid);
+	}
+	else if (select_input != NULL)
 		emit_select_input_from(&sql, query);
 	else if (query->select_where != NULL)
 		emit_select_where(&sql, query, plan, &bindings, graphid, select_start);

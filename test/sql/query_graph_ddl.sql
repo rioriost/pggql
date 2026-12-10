@@ -71,7 +71,7 @@ BEGIN
     PERFORM gql.request(nonempty_graph);
     ASSERT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_flagger_core');
     ASSERT (SELECT array_agg(feature_id ORDER BY character_position, feature_id)
-                = ARRAY['GC04', 'GG02', 'GG03'] FROM gql.flag(nonempty_graph)),
+                = ARRAY['GC04', 'GG02', 'GG03', 'GG22'] FROM gql.flag(nonempty_graph)),
         'a standard inline graph type reports only its ISO features';
 
     PERFORM gql.request(empty_type);
@@ -95,7 +95,7 @@ BEGIN
         'edge type phrases flag delimited alias references, not bare declarations';
     ASSERT ARRAY(SELECT feature_id FROM gql.flag($gql$CREATE GRAPH "型" GRAPH {
         NODE TYPE "Supplier" :`A` {"key" STRING} AS src, (dst:B), (src)-[:`E`]->(dst)
-    }$gql$) ORDER BY character_position, feature_id) = ARRAY['GC04', 'GG02', 'GG03'],
+    }$gql$) ORDER BY character_position, feature_id) = ARRAY['GC04', 'GG02', 'GG03', 'GG20', 'GG22', 'GG22', 'GG22'],
         'bare aliases and delimited names still report only the applicable ISO features';
 END $$;
 ROLLBACK;
@@ -9792,7 +9792,7 @@ RETURN @'a\nb''c' AS s1, // inline comment
                        'GV21', 'GV23', 'GV24', 'GV25', 'GV26',
                        'GV35', 'GV36', 'GV37', 'GV38',
                        'GV39', 'GV40', 'GV41',
-                       'GV61', 'GV66', 'GV67', 'GV68', 'GV71', 'GV72'];
+                       'GV61', 'GV65', 'GV66', 'GV67', 'GV68', 'GV70', 'GV71', 'GV72'];
     ASSERT (SELECT b = '\x414243'::bytea
                AND bl = 3 AND ol = 3
                AND bt = '\x4142'::bytea AND lt = '\x414200'::bytea AND rt = '\x004142'::bytea
@@ -9891,6 +9891,280 @@ RETURN @'a\nb''c' AS s1, // inline comment
             FROM gql.request('RETURN 1 AS x UNION ALL RETURN 2 AS x INTERSECT RETURN 2 AS x') AS t(x numeric));
     ASSERT (SELECT array_agg(x ORDER BY x) = ARRAY[1::numeric, 2::numeric]
             FROM gql.request('RETURN 1 AS x UNION ALL RETURN 1 AS x UNION ALL RETURN 2 AS x EXCEPT ALL RETURN 1 AS x') AS t(x numeric));
+
+    -- Wave 3 Batch I: GB01, GB02, GV65, GV70, GA01, GA04, GA08, GE01-GE06, GE08, GQ18, GL12, GD03, GD04, GC01, GC02, GG05, GH01, GG20-GG26
+    PERFORM set_config('pg_gql.allow_double_minus_comments', 'on', true);
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(E'RETURN 1 -- double minus comment\nAS x'))
+           = ARRAY['GB02'];
+    ASSERT (SELECT x = 1 FROM gql.request(E'RETURN 1 -- comment\nAS x') AS t(x numeric));
+    PERFORM set_config('pg_gql.allow_double_minus_comments', 'off', true);
+
+    PERFORM set_config('pg_gql.allow_long_identifiers', 'on', true);
+    ASSERT 'GB01' IN (SELECT feature_id FROM gql.flag('RETURN 1 AS ' || repeat('a', 128)));
+    PERFORM set_config('pg_gql.allow_long_identifiers', 'off', true);
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'RETURN 1 IS TYPED ANY VALUE AS a, ' ||
+                '1 IS TYPED INT64 | STRING AS b, ' ||
+                '1 IS TYPED PROPERTY VALUE AS c, ' ||
+                'NULL IS TYPED NULL AS d, ' ||
+                '1 IS TYPED NOTHING AS e'
+            )) = ARRAY['GA06', 'GV12', 'GV65', 'GV66', 'GV67', 'GV68', 'GV70', 'GV71', 'GV72'];
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('RETURN INFINITY AS inf, -INFINITY AS ninf, NAN AS nan_val, CAST(''Infinity'' AS FLOAT64) AS cinf'))
+           = ARRAY['GA01', 'GA05', 'GV24'];
+    ASSERT (SELECT inf = 'Infinity'::float8 AND ninf = '-Infinity'::float8 AND nan_val = 'NaN'::float8
+            FROM gql.request('RETURN INFINITY AS inf, -INFINITY AS ninf, NAN AS nan_val')
+            AS t(inf float8, ninf float8, nan_val float8));
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('RETURN [1, 2] = [1, 2] AS eq, [1, 2] <> [1, 3] AS ne, RECORD {a: 1} = RECORD {a: 1} AS req'))
+           = ARRAY['GA04', 'GV45', 'GV50'];
+    ASSERT (SELECT eq AND ne AND req
+            FROM gql.request('RETURN LIST [1, 2] = ARRAY [1, 2] AS eq, LIST [1, 2] <> LIST [1, 3] AS ne, RECORD {a: 1} = RECORD {a: 1} AS req')
+            AS t(eq bool, ne bool, req bool));
+    ASSERT (SELECT eq AND ne AND req
+            FROM gql.query('annex_d_bc', 'RETURN [1, 2] = [1, 2] AS eq, [1, 2] <> [1, 3] AS ne, {a: 1} = RECORD {a: 1} AS req')
+            AS t(eq bool, ne bool, req bool));
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('RETURN GQLSTATUS AS status'))
+           = ARRAY['GA08'];
+    ASSERT (SELECT code = '"00000"'::jsonb AND msg = '"successful completion"'::jsonb
+            FROM gql.request('RETURN GQLSTATUS.GQLSTATUS AS code, GQLSTATUS.MESSAGE_TEXT AS msg')
+            AS t(code jsonb, msg jsonb));
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('RETURN LET a = 2, b = 3 IN a * b + 1 END AS x'))
+           = ARRAY['GE03'];
+    ASSERT (SELECT x = 7 FROM gql.request('RETURN LET a = 2, b = 3 IN a * b + 1 END AS x') AS t(x numeric));
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('RETURN PATH [1, 2, 3] AS p'))
+           = ARRAY['GE06'];
+    ASSERT (SELECT p = '[1, 2, 3]'::jsonb FROM gql.request('RETURN PATH [1, 2, 3] AS p') AS t(p jsonb));
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('RETURN VALUE { RETURN 42 AS v } AS ans'))
+           = ARRAY['GQ18'];
+    ASSERT (SELECT ans = 42 FROM gql.request('RETURN VALUE { RETURN 42 AS v } AS ans') AS t(ans numeric));
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('RETURN TIMESTAMP ''2026-04-12 10:20:30+00:00'' AS ts, INTERVAL ''2'' DAY AS dur'))
+           = ARRAY['GL12', 'GV40', 'GV41'];
+    ASSERT (SELECT dur = INTERVAL '2 days'
+            FROM gql.request('RETURN INTERVAL ''2'' DAY AS dur') AS t(dur interval));
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('USE GRAPH $g RETURN 1 AS x'))
+           = ARRAY['GE01', 'GE04'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('USE $' || '$g RETURN 1 AS x'))
+           = ARRAY['GE01', 'GE04', 'GE08'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('FOR x IN TABLE $t RETURN x AS x'))
+           = ARRAY['GE02', 'GE05', 'GQ10', 'GQ23'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('FOR x IN $' || '$t RETURN x AS x'))
+           = ARRAY['GE02', 'GE05', 'GE08', 'GQ10', 'GQ23'];
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('MATCH (n:Person) DELETE (n)'))
+           = ARRAY['GD01', 'GD04'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('MATCH (n:Person) DELETE VALUE { RETURN n }'))
+           = ARRAY['GD01', 'GD03', 'GQ18'];
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('CREATE SCHEMA IF NOT EXISTS /my_gql_schema DROP SCHEMA IF EXISTS /my_gql_schema'))
+           = ARRAY['GC01', 'GC02'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('CREATE GRAPH g_copy ANY AS COPY OF g_src CREATE GRAPH g_ext ANY AS COPY OF EXTERNAL ''/ext/g'''))
+           = ARRAY['GC04', 'GG01', 'GG05', 'GH01'];
+    PERFORM gql.execute_ddl('CREATE SCHEMA IF NOT EXISTS /annex_d_schema');
+    PERFORM gql.execute_ddl('DROP SCHEMA IF EXISTS /annex_d_schema');
+    PERFORM gql.execute_ddl('CREATE GRAPH annex_d_copy ANY AS COPY OF annex_d_bc');
+    ASSERT (SELECT count(*) = 4 FROM gql.nodes('annex_d_copy'));
+    PERFORM gql.drop_graph('annex_d_copy');
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'CREATE GRAPH TYPE gt_full AS { ' ||
+                'NODE TYPE Person (:Person => :Human { id :: INT64, name :: STRING }), ' ||
+                'NODE TYPE Company (:Company { id :: INT64 }), ' ||
+                'NODE TYPE Tag (=> :Tagged), ' ||
+                '(:Person)-[:REL]->(:Company), ' ||
+                '(:Company)-[:REL]->(:Person) ' ||
+                '}'
+            )) = ARRAY['GG02', 'GG20', 'GG21', 'GG22', 'GG23', 'GG24', 'GG25', 'GG26', 'GV12'];
+
+    -- Wave 3 Batch J: GS01-GS08, GS10-GS16, GT01-GT03, GQ20, GQ23, GP01-GP18
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'SESSION SET GRAPH $g = CURRENT_GRAPH ' ||
+                'SESSION SET PROPERTY GRAPH IF NOT EXISTS $g2 = GRAPH { RETURN 1 AS v } ' ||
+                'SESSION SET BINDING TABLE $t = TABLE { RETURN 1 AS a } ' ||
+                'SESSION SET TABLE $t2 = $other_t ' ||
+                'SESSION SET VALUE $v = VALUE { RETURN 1 AS x } ' ||
+                'SESSION SET VALUE IF NOT EXISTS $v2 = 42 ' ||
+                'SESSION SET TIME ZONE ''+09:00'' ' ||
+                'SESSION RESET ALL CHARACTERISTICS ' ||
+                'SESSION RESET SCHEMA ' ||
+                'SESSION RESET PROPERTY GRAPH ' ||
+                'SESSION RESET TIME ZONE ' ||
+                'SESSION RESET ALL PARAMETERS ' ||
+                'SESSION RESET PARAMETER $v'
+            )) = ARRAY['GQ18', 'GS01', 'GS02', 'GS03', 'GS04', 'GS05', 'GS06', 'GS07', 'GS08',
+                       'GS10', 'GS11', 'GS12', 'GS13', 'GS14', 'GS15', 'GS16'];
+    PERFORM gql.request('SESSION SET TIME ZONE ''+09:00''');
+    ASSERT gql.session_time_zone_displacement() = '+09:00';
+    PERFORM gql.request('SESSION RESET TIME ZONE');
+    ASSERT gql.session_time_zone_displacement() = '+00:00';
+    PERFORM gql.request('SESSION RESET ALL CHARACTERISTICS');
+    PERFORM gql.request('SESSION RESET SCHEMA');
+    PERFORM gql.request('SESSION RESET ALL PARAMETERS');
+    PERFORM gql.request('SESSION RESET PARAMETER $v');
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('START TRANSACTION READ ONLY, READ WRITE'))
+           = ARRAY['GT01', 'GT02'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('COMMIT'))
+           = ARRAY['GT01'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('ROLLBACK'))
+           = ARRAY['GT01'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('USE g1 MATCH (n) RETURN n AS n NEXT USE g2 MATCH (m) RETURN m AS m'))
+           = ARRAY['GQ20', 'GT03'];
+    PERFORM gql.request('START TRANSACTION READ ONLY');
+    PERFORM gql.request('COMMIT');
+    PERFORM gql.request('ROLLBACK');
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('RETURN 1 AS v NEXT YIELD v RETURN v AS v'))
+           = ARRAY['GQ20'];
+    ASSERT (SELECT v = '1'::jsonb FROM gql.request('RETURN 1 AS v NEXT YIELD v RETURN v') AS t(v jsonb));
+    ASSERT (SELECT v = '1'::jsonb AND ok = 'true'::jsonb
+            FROM gql.request('RETURN 1 AS `a b`, TRUE AS ok NEXT YIELD "a b" AS v, ok RETURN v, ok')
+            AS t(v jsonb, ok jsonb));
+    ASSERT (SELECT sum_val = 30
+            FROM gql.query('annex_d_bc', 'RETURN 10 AS a, 20 AS b NEXT YIELD a AS x, b RETURN x + b AS sum_val')
+            AS t(sum_val numeric));
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('FOR r IN TABLE { RETURN 10 AS a, 20 AS b } WITH ORDINALITY ord RETURN r.a AS a, r.b AS b, ord AS ord'))
+           = ARRAY['GQ11', 'GQ23'];
+    ASSERT (SELECT a = '10'::jsonb AND b = '20'::jsonb AND ord = 1
+            FROM gql.query('annex_d_bc', 'FOR r IN TABLE { RETURN 10 AS a, 20 AS b } WITH ORDINALITY ord RETURN r.a AS a, r.b AS b, ord')
+            AS t(a jsonb, b jsonb, ord int8));
+
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'CALL { RETURN 1 AS x } RETURN x AS x ' ||
+                'UNION ALL ' ||
+                'CALL (a) { RETURN 1 AS x } YIELD x AS y RETURN y AS y ' ||
+                'UNION ALL ' ||
+                'CALL my_proc(TABLE { RETURN 1 AS a }, GRAPH CURRENT_GRAPH) YIELD out_col RETURN 1 AS v ' ||
+                'UNION ALL ' ||
+                '{ AT HOME_SCHEMA VALUE x = 10 VALUE y = VALUE { RETURN 20 AS v } ' ||
+                'TABLE t = TABLE { RETURN 1 AS c } TABLE t2 = t ' ||
+                'GRAPH g = CURRENT_GRAPH GRAPH g2 = GRAPH { RETURN 1 AS d } RETURN x AS x } ' ||
+                'UNION ALL ' ||
+                '{ CREATE GRAPH g_tmp ANY NEXT RETURN 1 AS v }'
+            )) = ARRAY['GC04', 'GG01', 'GP01', 'GP02', 'GP03', 'GP04', 'GP05', 'GP06', 'GP07',
+                       'GP08', 'GP09', 'GP10', 'GP11', 'GP12', 'GP13', 'GP14', 'GP15', 'GP16',
+                       'GP17', 'GP18', 'GQ04', 'GQ18', 'GQ20'];
+    ASSERT (SELECT x = '7'::jsonb FROM gql.query('annex_d_bc', 'CALL { RETURN 7 AS x } RETURN x') AS t(x jsonb));
+    ASSERT (SELECT total = 7 FROM gql.query('annex_d_bc', 'CALL () { RETURN 3 AS a, 4 AS b } YIELD a AS x, b RETURN x + b AS total') AS t(total numeric));
+    ASSERT (SELECT total = 42 FROM gql.query('annex_d_bc', '{ AT HOME_SCHEMA VALUE x = 15 VALUE y = 27 RETURN x + y AS total }') AS t(total numeric));
+    ASSERT (SELECT sum_val = 11 FROM gql.query('annex_d_bc', '{ TABLE t = TABLE { RETURN 5 AS a, 6 AS b } FOR r IN t RETURN r.a + r.b AS sum_val }') AS t(sum_val numeric));
+
+    -- Wave 3 Batch K: G030, G031, G032, G033, G039, G046, G080, G081, G082, GH02
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('MATCH (a:Person)(b:Person) RETURN a AS a, b AS b'))
+           = ARRAY['G046'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'MATCH (a)~[e1]~(b)<~[e2]~(c)~[e3]~>(d), ' ||
+                '(a)~(b)<~(c)~>(d) RETURN a AS a'
+            )) = ARRAY['G044', 'GH02'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('MATCH (a)-[:KNOWS]->(b) |+| (a)-[:LIKES]->(b) RETURN a AS a, b AS b'))
+           = ARRAY['G030'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('MATCH (a)-[:KNOWS]->(c)-[:KNOWS]->(b) |+| (a)-[:LIKES]->(b) RETURN a AS a, b AS b'))
+           = ARRAY['G030', 'G031'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('MATCH (a)-[:KNOWS]->(b) | (a)-[:LIKES]->(b) RETURN a AS a, b AS b'))
+           = ARRAY['G032'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('MATCH (a)-[:KNOWS]->(c)-[:KNOWS]->(b) | (a)-[:LIKES]->(b) RETURN a AS a, b AS b'))
+           = ARRAY['G032', 'G033'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('MATCH (a)-/KNOWS/->(b) RETURN a AS a, b AS b'))
+           = ARRAY['G080'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('MATCH (a)-/<KNOWS/-(b) RETURN a AS a, b AS b'))
+           = ARRAY['G039', 'G080', 'G081'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('MATCH (a)-/-KNOWS/->(b) RETURN a AS a, b AS b'))
+           = ARRAY['G039', 'G080', 'G081', 'G082'];
+
+    -- G046 execution: adjacent vertex patterns bind the same graph vertex
+    ASSERT (SELECT a_name = '"Alice"'::jsonb AND b_name = '"Alice"'::jsonb AND same_id
+            FROM gql.query('annex_d_bc',
+                'MATCH (a:Person)(b:Person WHERE b.name = ''Alice'') ' ||
+                'RETURN a.name AS a_name, b.name AS b_name, GRAPH_ID(a) = GRAPH_ID(b) AS same_id'
+            ) AS t(a_name jsonb, b_name jsonb, same_id bool));
+
+    -- GH02 execution: undirected / left-or-undirected / undirected-or-right edges
+    ASSERT (SELECT out_ok AND in_ok AND NOT undir_ok
+               AND abb_out AND abb_in AND NOT abb_undir
+            FROM gql.query('annex_d_bc', $gql$
+                RETURN
+                    EXISTS { MATCH (a:Person {name: 'Alice'})~[e:KNOWS]~>(b:Person {name: 'Bob'}) RETURN e } AS out_ok,
+                    EXISTS { MATCH (b:Person {name: 'Bob'})<~[e:KNOWS]~(a:Person {name: 'Alice'}) RETURN e } AS in_ok,
+                    EXISTS { MATCH (a:Person)~[e:KNOWS]~(b:Person) RETURN e } AS undir_ok,
+                    EXISTS { MATCH (a:Person {name: 'Alice'})~>(b:Person {name: 'Bob'}) RETURN a } AS abb_out,
+                    EXISTS { MATCH (b:Person {name: 'Bob'})<~(a:Person {name: 'Alice'}) RETURN a } AS abb_in,
+                    EXISTS { MATCH (a:Person)~(b:Person) RETURN a } AS abb_undir
+            $gql$) AS t(out_ok bool, in_ok bool, undir_ok bool,
+                        abb_out bool, abb_in bool, abb_undir bool));
+
+    -- G030, G031, G032, G033 execution: path multiset alternation and path union
+    ASSERT (SELECT u1 AND m1 AND p1
+            FROM gql.query('annex_d_bc', $gql$
+                RETURN
+                    EXISTS { MATCH (a:Person {name: 'Alice'})-[:KNOWS]->(b:Person) | (a)-[:LIKES]->(b) RETURN a } AS u1,
+                    EXISTS { MATCH (a:Person {name: 'Alice'})-[:KNOWS]->(b:Person) |+| (a)-[:LIKES]->(b) RETURN a } AS m1,
+                    EXISTS { MATCH (a:Person {name: 'Alice'})((-[:KNOWS]->)|(-[:LIKES]->))(b:Person {name: 'Bob'}) RETURN a } AS p1
+            $gql$) AS t(u1 bool, m1 bool, p1 bool));
+    ASSERT (SELECT count(*) >= 1
+            FROM gql.query('annex_d_bc', $gql$
+                MATCH (a:Person)-[:KNOWS]->{1,2}(b:Person) |+| (a)-[:LIKES]->(b)
+                WHERE a.name = 'Alice' AND b.name = 'Bob'
+                RETURN b.name AS b_name
+            $gql$) AS t(b_name jsonb));
+
+    -- G039, G080, G081, G082 execution: simplified path pattern expressions
+    ASSERT (SELECT s_basic AND s_union AND s_left AND s_any
+            FROM gql.query('annex_d_bc', $gql$
+                RETURN
+                    EXISTS { MATCH (a:Person {name: 'Alice'})-/KNOWS/->(b:Person {name: 'Bob'}) RETURN a } AS s_basic,
+                    EXISTS { MATCH (a:Person {name: 'Alice'})-/KNOWS|LIKES/->(b:Person {name: 'Bob'}) RETURN a } AS s_union,
+                    EXISTS { MATCH (b:Person {name: 'Bob'})-/<KNOWS/-(a:Person {name: 'Alice'}) RETURN a } AS s_left,
+                    EXISTS { MATCH (b:Person {name: 'Bob'})-/-KNOWS/->(a:Person {name: 'Alice'}) RETURN a } AS s_any
+            $gql$) AS t(s_basic bool, s_union bool, s_left bool, s_any bool));
+    ASSERT (SELECT count(*) >= 1
+            FROM gql.query('annex_d_bc', $gql$
+                MATCH (a:Person)-/KNOWS{1,2}/->(b:Person)
+                WHERE a.name = 'Alice' AND b.name = 'Bob'
+                RETURN b.name AS b_name
+            $gql$) AS t(b_name jsonb));
 
     PERFORM gql.drop_graph('annex_d_bc');
 END $$;

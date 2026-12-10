@@ -1588,6 +1588,8 @@ annotate_catalog_request_names(List *statements, bool check_graph_state)
 		GqlCatalogNameState *state;
 		bool		found;
 
+		if (ddl->kind == GQL_CREATE_SCHEMA || ddl->kind == GQL_DROP_SCHEMA)
+			continue;
 		if (graph_type)
 		{
 			if (strcmp(ddl->type.schema, GQL_ROOT_TYPE_SCHEMA) != 0)
@@ -1828,6 +1830,23 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 	const char *graph = NULL;
 	Oid			graph_to_drop = InvalidOid;
 
+	if (ddl->kind == GQL_CREATE_SCHEMA || ddl->kind == GQL_DROP_SCHEMA)
+	{
+		char	   *sql;
+
+		if (ddl->kind == GQL_CREATE_SCHEMA)
+			sql = psprintf("CREATE SCHEMA %s%s",
+						   ddl->conditional ? "IF NOT EXISTS " : "",
+						   quote_identifier(ddl->name));
+		else
+			sql = psprintf("DROP SCHEMA %s%s RESTRICT",
+						   ddl->conditional ? "IF EXISTS " : "",
+						   quote_identifier(ddl->name));
+		if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
+			elog(ERROR, "could not execute GQL schema DDL");
+		return;
+	}
+
 	if (ddl->name != NULL)
 	{
 		lock_ddl_name(ddl->name, false);
@@ -1900,7 +1919,8 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 			Oid			types[] = {TEXTOID, TEXTOID, BOOLOID, BOOLOID};
 			Datum		args[] = {name, CStringGetTextDatum(ddl->name),
 				BoolGetDatum(!ddl->conditional && !ddl->replace), BoolGetDatum(request)};
-			bool		typed_open = ddl->kind == GQL_CREATE_OPEN_GRAPH && (request || gql_typed_open_graphs);
+			bool		typed_open = ddl->kind == GQL_CREATE_OPEN_GRAPH &&
+				ddl->copy_of_graph == NULL && (request || gql_typed_open_graphs);
 			const char *sql = typed_open && request ?
 				"SELECT gql._create_graph_storage($1, $2, '" GQL_FORMAT_TYPED_INCARNATION "', $3, $4)" :
 				typed_open ?
@@ -1932,6 +1952,36 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 			add_type_check(graph, definition->edge_types, true);
 			add_endpoint_checks(graph, definition->edge_types);
 			store_graph_declaration(graph, source);
+		}
+		if (ddl->copy_of_graph != NULL)
+		{
+			const char *src_graph = gql_resolve_graph_storage(ddl->copy_of_graph);
+			const char *src_version;
+			char	   *copy_sql;
+
+			(void) gql_lock_graph(src_graph, &src_version, false);
+			copy_sql = psprintf(
+				"INSERT INTO %s (id, kind) "
+				"SELECT id, 'n' FROM ONLY %s UNION ALL SELECT id, 'e' FROM ONLY %s; "
+				"INSERT INTO %s (id, properties, labels) "
+				"SELECT id, properties, labels FROM ONLY %s; "
+				"INSERT INTO %s (id, source, target, label, properties) "
+				"SELECT id, source, target, label, properties FROM ONLY %s; "
+				"SELECT pg_catalog.setval(%s, "
+				"COALESCE((SELECT pg_catalog.max(id::pg_catalog.int8) FROM ONLY %s), 1), "
+				"EXISTS (SELECT 1 FROM ONLY %s));",
+				quote_qualified_identifier(graph, "_ids"),
+				quote_qualified_identifier(src_graph, "nodes"),
+				quote_qualified_identifier(src_graph, "edges"),
+				quote_qualified_identifier(graph, "nodes"),
+				quote_qualified_identifier(src_graph, "nodes"),
+				quote_qualified_identifier(graph, "edges"),
+				quote_qualified_identifier(src_graph, "edges"),
+				quote_literal_cstr(quote_qualified_identifier(graph, "id_seq")),
+				quote_qualified_identifier(graph, "_ids"),
+				quote_qualified_identifier(graph, "_ids"));
+			if (SPI_execute(copy_sql, false, 0) != SPI_OK_SELECT)
+				elog(ERROR, "could not copy GQL graph elements");
 		}
 	}
 }

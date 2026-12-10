@@ -176,7 +176,6 @@ BEGIN
         ('MATCH p = (' || long_body || '-[e:SELF]->(a))-[e:SELF]->(a) RETURN PATH_LENGTH(p)', '54000'),
         ('MATCH ' || repeat('(', 33) || '(n)' || repeat(')', 33) || ' RETURN GRAPH_ID(n)', '54000'),
         ('MATCH (a)' || repeat('(())', 33) || ' RETURN GRAPH_ID(a)', '54000'),
-        ('MATCH (a)(b) RETURN GRAPH_ID(a)', '42601'),
         ('MATCH p = (n)((p)) RETURN GRAPH_ID(n)', '42712'),
         ('MATCH (a)((e))-[e]->(b) RETURN GRAPH_ID(a)', '42000'),
         ('MATCH (a)-[]->(b)-[a]->(c) RETURN GRAPH_ID(c)', '42000'),
