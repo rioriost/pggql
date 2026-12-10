@@ -424,6 +424,17 @@ RETURNS gql.property_scalar
 AS 'MODULE_PATHNAME', 'pg_gql_property_string_trim'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
+CREATE FUNCTION gql._property_string_trim(gql.property_scalar, pg_catalog.int4, pg_catalog.bool DEFAULT false)
+RETURNS gql.property_scalar
+AS 'MODULE_PATHNAME', 'pg_gql_property_string_trim'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._property_string_trim(gql.property_scalar, gql.property_scalar, pg_catalog.int4,
+    pg_catalog.bool DEFAULT false)
+RETURNS gql.property_scalar
+AS 'MODULE_PATHNAME', 'pg_gql_property_string_trim'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
 CREATE FUNCTION gql._property_string_slice(gql.property_scalar, pg_catalog.numeric, pg_catalog.bool)
 RETURNS gql.property_scalar
 AS 'MODULE_PATHNAME', 'pg_gql_property_string_slice'

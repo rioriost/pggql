@@ -669,6 +669,13 @@ typedef enum GqlNormalForm
 	GQL_NORMAL_UNSPECIFIED
 } GqlNormalForm;
 
+typedef enum GqlTrimMode
+{
+	GQL_TRIM_BOTH = 0,
+	GQL_TRIM_LEADING,
+	GQL_TRIM_TRAILING
+} GqlTrimMode;
+
 typedef struct GqlScalarExpr
 {
 	GqlScalarKind kind;
@@ -691,6 +698,7 @@ typedef struct GqlScalarExpr
 	int			argument;
 	GqlComparison comparison;
 	GqlNormalForm normal_form;
+	GqlTrimMode trim_mode;
 	int			captured_rhs_count;	/* Nonzero when right is a roster of captured operands. */
 	uint16		concat_rhs_count;
 	bool		nested_value_expression;	/* Parentheses. */

@@ -1841,7 +1841,8 @@ static bytea *property_string_concat(const GqlPropertyScalar *left, const GqlPro
 static bytea *property_string_normalize(const GqlPropertyScalar *value, Datum form, bool request);
 static bool property_string_normalized(const GqlPropertyScalar *value, Datum form, bool request);
 static bytea *property_string_case(const GqlPropertyScalar *value, bool upper, bool request);
-static bytea *property_string_trim(const GqlPropertyScalar *value, bool request);
+static bytea *property_string_trim(const GqlPropertyScalar *value, const GqlPropertyScalar *chars,
+								   int32 trim_mode, bool request);
 static int string_slice_count(Numeric length, int chars, bool request);
 static bytea *property_string_slice(const GqlPropertyScalar *value, int count, bool right, bool request);
 static void check_property_string(const GqlPropertyScalar *value, bool request);
@@ -2457,7 +2458,7 @@ build_boolean_string(GqlBooleanInputs *inputs, GqlScalarKind op, GqlNormalForm f
 	if (op == GQL_SCALAR_CONCAT)
 		result = property_string_concat(a, b, true);
 	else if (op == GQL_SCALAR_TRIM)
-		result = property_string_trim(a, true);
+		result = property_string_trim(a, NULL, 0, true);
 	else if (op == GQL_SCALAR_UPPER || op == GQL_SCALAR_LOWER)
 	{
 		require_utf8_string_operation();
@@ -5605,19 +5606,68 @@ pg_gql_property_string_case(PG_FUNCTION_ARGS)
 	PG_RETURN_BYTEA_P(result);
 }
 
+static bool
+utf8_char_in_trim_set(const char *ch, int ch_len, const char *trim_chars, int trim_len)
+{
+	if (trim_chars == NULL)
+		return ch_len == 1 && ch[0] == ' ';
+	for (int off = 0; off < trim_len;)
+	{
+		int			w = pg_utf_mblen((const unsigned char *) trim_chars + off);
+
+		if (w <= 0 || off + w > trim_len)
+			w = 1;
+		if (w == ch_len && memcmp(trim_chars + off, ch, ch_len) == 0)
+			return true;
+		off += w;
+	}
+	return false;
+}
+
 static bytea *
-property_string_trim(const GqlPropertyScalar *value, bool request)
+property_string_trim(const GqlPropertyScalar *value, const GqlPropertyScalar *chars,
+					 int32 trim_mode, bool request)
 {
 	const char *begin;
 	const char *end;
+	const char *trim_chars = NULL;
+	int			trim_len = 0;
 
 	check_property_string(value, request);
+	if (chars != NULL)
+	{
+		check_property_string(chars, request);
+		trim_chars = chars->value.string.bytes;
+		trim_len = chars->value.string.length;
+	}
 	begin = value->value.string.bytes;
 	end = begin + value->value.string.length;
-	while (begin < end && *begin == ' ')
-		begin++;
-	while (end > begin && end[-1] == ' ')
-		end--;
+	if (trim_mode == 0 || trim_mode == 1)
+	{
+		while (begin < end)
+		{
+			int			w = pg_utf_mblen((const unsigned char *) begin);
+
+			if (w <= 0 || begin + w > end)
+				w = 1;
+			if (!utf8_char_in_trim_set(begin, w, trim_chars, trim_len))
+				break;
+			begin += w;
+		}
+	}
+	if (trim_mode == 0 || trim_mode == 2)
+	{
+		while (end > begin)
+		{
+			const char *prev = end - 1;
+
+			while (prev > begin && (((unsigned char) *prev) & 0xC0) == 0x80)
+				prev--;
+			if (!utf8_char_in_trim_set(prev, (int) (end - prev), trim_chars, trim_len))
+				break;
+			end = prev;
+		}
+	}
 	return pack_string_result(begin, end - begin, false, request);
 }
 
@@ -5625,13 +5675,33 @@ Datum
 pg_gql_property_string_trim(PG_FUNCTION_ARGS)
 {
 	bytea	   *input = PG_GETARG_BYTEA_PP(0);
-	bool		request = request_diagnostics(fcinfo, 1);
+	bytea	   *chars_input = NULL;
+	int32		trim_mode = 0;
+	bool		request;
 	GqlPropertyScalar value;
+	GqlPropertyScalar chars;
 	bytea	   *result;
 
 	gql_decode_property_scalar(input, &value);
-	result = property_string_trim(&value, request);
+	if (PG_NARGS() <= 2)
+		request = request_diagnostics(fcinfo, 1);
+	else if (PG_NARGS() == 3)
+	{
+		trim_mode = PG_GETARG_INT32(1);
+		request = request_diagnostics(fcinfo, 2);
+	}
+	else
+	{
+		chars_input = PG_GETARG_BYTEA_PP(1);
+		gql_decode_property_scalar(chars_input, &chars);
+		trim_mode = PG_GETARG_INT32(2);
+		request = request_diagnostics(fcinfo, 3);
+	}
+	result = property_string_trim(&value, chars_input != NULL ? &chars : NULL,
+								  trim_mode, request);
 	PG_FREE_IF_COPY(input, 0);
+	if (chars_input != NULL)
+		PG_FREE_IF_COPY(chars_input, 1);
 	PG_RETURN_BYTEA_P(result);
 }
 

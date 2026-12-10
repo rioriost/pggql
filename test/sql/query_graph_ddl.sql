@@ -9331,6 +9331,48 @@ BEGIN
             ASSERT SQLERRM = 'this GQL expression requires a working graph';
     END;
 
+    -- GL01, GL02, GL03: hex/octal/binary integer literals in general scalar expressions
+    ASSERT (SELECT array_agg(feature_id ORDER BY feature_id)
+            FROM (SELECT DISTINCT feature_id FROM gql.flag('RETURN 0x10 AS h, 0o10 AS o, 0b10 AS b')) AS f)
+           = ARRAY['GL01', 'GL02', 'GL03'];
+    ASSERT (SELECT h = 65280 AND nh = -26 AND o = 63 AND no = -8 AND b = 165 AND nb = -3 AND sum_v = 26
+            FROM gql.request(
+                'RETURN 0xFF_00 AS h, -0x1A AS nh, 0o7_7 AS o, -0o10 AS no, ' ||
+                '0b1010_0101 AS b, -0b11 AS nb, 0x10 + 0o10 + 0b10 AS sum_v'
+            ) AS t(h numeric, nh numeric, o numeric, no numeric, b numeric, nb numeric, sum_v numeric));
+
+    -- GF05: BTRIM, LTRIM, RTRIM multi-character trim functions
+    ASSERT (SELECT array_agg( DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('RETURN BTRIM('' x '') AS a, LTRIM(''x'', ''x'') AS b, RTRIM(''x'') AS c'))
+           = ARRAY['GF05'];
+    ASSERT (SELECT b1 = 'hi' AND l1 = 'hi  ' AND r1 = '  hi'
+               AND b2 = 'hello' AND l2 = 'helloxy' AND r2 = 'xyxhello'
+               AND u1 = 'え' AND n1 IS NULL AND n2 IS NULL
+            FROM gql.request(
+                'RETURN BTRIM(''  hi  '') AS b1, LTRIM(''  hi  '') AS l1, RTRIM(''  hi  '') AS r1, ' ||
+                'BTRIM(''xyxhelloxy'', ''xy'') AS b2, LTRIM(''xyxhelloxy'', ''xy'') AS l2, ' ||
+                'RTRIM(''xyxhelloxy'', ''xy'') AS r2, BTRIM(''あいうえあ'', ''あいう'') AS u1, ' ||
+                'BTRIM(CAST(NULL AS STRING), ''x'') AS n1, LTRIM(''x'', CAST(NULL AS STRING)) AS n2'
+            ) AS t(b1 text, l1 text, r1 text, b2 text, l2 text, r2 text, u1 text, n1 text, n2 text));
+    ASSERT (SELECT bl = 3 AND ll = 2 AND rl = 2
+            FROM gql.request($gql$
+                RETURN CHAR_LENGTH(BTRIM('\u0000a\u0000b\u0000', '\u0000')) AS bl,
+                       CHAR_LENGTH(LTRIM('\u0000a\u0000', '\u0000')) AS ll,
+                       CHAR_LENGTH(RTRIM('\u0000a\u0000', '\u0000')) AS rl
+            $gql$) AS t(bl int, ll int, rl int));
+    BEGIN
+        PERFORM * FROM gql.request('RETURN BTRIM(1, ''a'') AS v') AS t(v text);
+        RAISE EXCEPTION 'expected 42000 for non-string BTRIM source';
+    EXCEPTION
+        WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    BEGIN
+        PERFORM * FROM gql.request('RETURN LTRIM(''a'', 1) AS v') AS t(v text);
+        RAISE EXCEPTION 'expected 42000 for non-string LTRIM trim characters';
+    EXCEPTION
+        WHEN SQLSTATE '42000' THEN NULL;
+    END;
+
     PERFORM gql.request('SESSION CLOSE');
 END $$;
 ROLLBACK;

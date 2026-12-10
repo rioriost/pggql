@@ -1708,9 +1708,9 @@ value(GqlParser *parser)
 			parse_error(parser, ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, "GQL FLOAT literal is out of range");
 		pfree(number);
 	}
-	else if (parser->token == TOKEN_NUMBER ||
-		(parser->token == TOKEN_EXTENDED_INTEGER && integer_base(parser->text) == 10))
+	else if (parser->token == TOKEN_NUMBER || parser->token == TOKEN_EXTENDED_INTEGER)
 	{
+		int			base = integer_base(parser->text);
 		ErrorSaveContext escontext = {.type = T_ErrorSaveContext, .details_wanted = true};
 		MemoryContext previous;
 		char	   *number;
@@ -1718,9 +1718,26 @@ value(GqlParser *parser)
 		bool		ok;
 		Jsonb	   *literal;
 
-		result.decimal_integer_literal = strchr(parser->text, '.') == NULL;
-		if (parser->flags != NULL && !result.decimal_integer_literal)
-			flag_feature(parser, "GL04", parser->start);
+		result.decimal_integer_literal = base == 10 && strchr(parser->text, '.') == NULL;
+		if (parser->flags != NULL)
+		{
+			switch (base)
+			{
+				case 16:
+					flag_feature(parser, "GL01", parser->start);
+					break;
+				case 8:
+					flag_feature(parser, "GL02", parser->start);
+					break;
+				case 2:
+					flag_feature(parser, "GL03", parser->start);
+					break;
+				default:
+					if (!result.decimal_integer_literal)
+						flag_feature(parser, "GL04", parser->start);
+					break;
+			}
+		}
 		if (parser->numeric_scratch == NULL)
 			parser->numeric_scratch = AllocSetContextCreate(CurrentMemoryContext, "GQL numeric literals",
 														  ALLOCSET_SMALL_SIZES);
@@ -1745,8 +1762,6 @@ value(GqlParser *parser)
 		result.literal = DatumGetJsonbPCopy(JsonbPGetDatum(literal));
 		MemoryContextReset(parser->numeric_scratch);
 	}
-	else if (parser->token == TOKEN_EXTENDED_INTEGER)
-		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, "base-prefixed GQL integer literals are supported only in counts");
 	else if (negative)
 		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a numeric GQL literal after minus");
 	else if (parser->token == TOKEN_PARAMETER)
@@ -4453,6 +4468,8 @@ static GqlScalarExpr *
 parse_character_function(GqlParser *parser, int depth, GqlScalarContext context)
 {
 	GqlScalarKind kind;
+	GqlTrimMode trim_mode = GQL_TRIM_BOTH;
+	bool		multi_trim = false;
 	GqlScalarExpr *expr;
 
 	if (keyword(parser, "NORMALIZE"))
@@ -4461,6 +4478,24 @@ parse_character_function(GqlParser *parser, int depth, GqlScalarContext context)
 		kind = GQL_SCALAR_CHAR_LENGTH;
 	else if (keyword(parser, "TRIM"))
 		kind = GQL_SCALAR_TRIM;
+	else if (keyword(parser, "BTRIM"))
+	{
+		kind = GQL_SCALAR_TRIM;
+		trim_mode = GQL_TRIM_BOTH;
+		multi_trim = true;
+	}
+	else if (keyword(parser, "LTRIM"))
+	{
+		kind = GQL_SCALAR_TRIM;
+		trim_mode = GQL_TRIM_LEADING;
+		multi_trim = true;
+	}
+	else if (keyword(parser, "RTRIM"))
+	{
+		kind = GQL_SCALAR_TRIM;
+		trim_mode = GQL_TRIM_TRAILING;
+		multi_trim = true;
+	}
 	else if (keyword(parser, "UPPER"))
 		kind = GQL_SCALAR_UPPER;
 	else if (keyword(parser, "LOWER"))
@@ -4474,11 +4509,19 @@ parse_character_function(GqlParser *parser, int depth, GqlScalarContext context)
 	if (!regular_function_token(parser))
 		return NULL;
 
+	if (parser->flags != NULL && multi_trim)
+		flag_feature(parser, "GF05", parser->start);
 	expr = make_scalar_expr(parser, kind, context);
+	expr->trim_mode = trim_mode;
 	next_token(parser);
 	expect_token(parser, '(');
 	expr->left = parse_scalar_expr(parser, depth + 1, 1, context);
-	if (kind == GQL_SCALAR_NORMALIZE && parser->token == ',')
+	if (multi_trim && parser->token == ',')
+	{
+		next_token(parser);
+		expr->right = parse_scalar_expr(parser, depth + 1, 1, context);
+	}
+	else if (kind == GQL_SCALAR_NORMALIZE && parser->token == ',')
 	{
 		next_token(parser);
 		expr->normal_form = normal_form(parser);

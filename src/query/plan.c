@@ -2190,8 +2190,10 @@ scalar_is_framed_string(const GqlScalarExpr *expr)
 			return expr->type == TEXTOID && scalar_is_framed_string(expr->left);
 		case GQL_SCALAR_NULLIF:
 			return scalar_is_framed_string(expr->left);
-		case GQL_SCALAR_NORMALIZE:
 		case GQL_SCALAR_TRIM:
+			return scalar_has_string_frame(expr->left) ||
+				(expr->right != NULL && scalar_has_string_frame(expr->right));
+		case GQL_SCALAR_NORMALIZE:
 		case GQL_SCALAR_UPPER:
 		case GQL_SCALAR_LOWER:
 		case GQL_SCALAR_LEFT:
@@ -3531,12 +3533,12 @@ check_fixed_scalar_operands(const GqlQuery *query, const GqlBindings *bindings,
 			right_type = NUMERICOID;
 			break;
 		case GQL_SCALAR_CONCAT:
+		case GQL_SCALAR_TRIM:
 			right_type = TEXTOID;
 			/* fall through */
 		case GQL_SCALAR_NORMALIZE:
 		case GQL_SCALAR_NORMALIZED:
 		case GQL_SCALAR_CHAR_LENGTH:
-		case GQL_SCALAR_TRIM:
 		case GQL_SCALAR_UPPER:
 		case GQL_SCALAR_LOWER:
 			left_type = TEXTOID;
@@ -3610,6 +3612,7 @@ scalar_child_use(const GqlScalarExpr *parent, bool left)
 		case GQL_SCALAR_DIVIDE:
 		case GQL_SCALAR_COMPARE:
 		case GQL_SCALAR_CONCAT:
+		case GQL_SCALAR_TRIM:
 		case GQL_SCALAR_LEFT:
 		case GQL_SCALAR_RIGHT:
 		case GQL_SCALAR_AND:
@@ -3622,7 +3625,6 @@ scalar_child_use(const GqlScalarExpr *parent, bool left)
 		case GQL_SCALAR_NORMALIZE:
 		case GQL_SCALAR_NORMALIZED:
 		case GQL_SCALAR_CHAR_LENGTH:
-		case GQL_SCALAR_TRIM:
 		case GQL_SCALAR_UPPER:
 		case GQL_SCALAR_LOWER:
 		case GQL_SCALAR_IS_TEST:
@@ -4449,6 +4451,7 @@ unit_exists_scalar_shape(const GqlScalarExpr *expr, const GqlScalarExpr *model, 
 		return kind != GQL_EXISTS_LITERAL_EXACT || same_exists_exact_scale(&expr->value, &model->value);
 	}
 	if (!shareable_exists_scalar_operator(expr->kind) ||
+		(compare && expr->kind == GQL_SCALAR_TRIM && expr->trim_mode != model->trim_mode) ||
 		(compare && expr->kind == GQL_SCALAR_NORMALIZE && expr->normal_form != model->normal_form))
 		return false;
 	return unit_exists_scalar_shape(expr->left, compare ? model->left : NULL, compare) &&
@@ -10493,7 +10496,8 @@ static const GqlScalarExpr *
 boolean_program_string_unary(const GqlScalarExpr *expr)
 {
 	if (expr->kind == GQL_SCALAR_CHAR_LENGTH || expr->kind == GQL_SCALAR_NORMALIZE ||
-		expr->kind == GQL_SCALAR_TRIM || expr->kind == GQL_SCALAR_UPPER ||
+		(expr->kind == GQL_SCALAR_TRIM && expr->trim_mode == GQL_TRIM_BOTH && expr->right == NULL) ||
+		expr->kind == GQL_SCALAR_UPPER ||
 		expr->kind == GQL_SCALAR_LOWER)
 		return expr;
 	return boolean_program_normalized(expr);
@@ -21077,7 +21081,19 @@ emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
 				return;
 			case GQL_SCALAR_TRIM:
 				appendStringInfoString(sql, "gql._property_string_trim(");
-				emit_scalar_string_operand(sql, expr->left, source, conditional, type);
+				if (expr->right == NULL)
+				{
+					emit_scalar_string_operand(sql, expr->left, source, conditional, type);
+					if (expr->trim_mode != GQL_TRIM_BOTH)
+						appendStringInfo(sql, ", %d", (int) expr->trim_mode);
+				}
+				else
+				{
+					emit_scalar_string_primary(sql, expr->left, source, conditional, type);
+					appendStringInfoString(sql, ", ");
+					emit_scalar_string_primary(sql, expr->right, source, conditional, type);
+					appendStringInfo(sql, ", %d", (int) expr->trim_mode);
+				}
 				emit_request_diagnostics_end(sql, expr->request_semantics);
 				return;
 			case GQL_SCALAR_UPPER:
@@ -22043,13 +22059,25 @@ emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 				appendStringInfoChar(sql, ')');
 				return;
 			}
-			/* fall through */
-		case GQL_SCALAR_TRIM:
-			appendStringInfo(sql, "pg_catalog.to_jsonb(pg_catalog.%s(",
-							 expr->kind == GQL_SCALAR_CHAR_LENGTH ? "char_length" : "btrim");
+			appendStringInfoString(sql, "pg_catalog.to_jsonb(pg_catalog.char_length(");
 			emit_scalar_string_operand(sql, expr->left, source, conditional, TEXTOID);
 			appendStringInfoString(sql, "))");
 			return;
+		case GQL_SCALAR_TRIM:
+		{
+			const char *fn = expr->trim_mode == GQL_TRIM_LEADING ? "ltrim" :
+				expr->trim_mode == GQL_TRIM_TRAILING ? "rtrim" : "btrim";
+
+			appendStringInfo(sql, "pg_catalog.to_jsonb(pg_catalog.%s(", fn);
+			emit_scalar_string_operand(sql, expr->left, source, conditional, TEXTOID);
+			if (expr->right != NULL)
+			{
+				appendStringInfoString(sql, ", ");
+				emit_scalar_string_operand(sql, expr->right, source, conditional, TEXTOID);
+			}
+			appendStringInfoString(sql, "))");
+			return;
+		}
 		case GQL_SCALAR_UPPER:
 		case GQL_SCALAR_LOWER:
 			appendStringInfoString(sql, "pg_catalog.to_jsonb(gql._string_case(");
