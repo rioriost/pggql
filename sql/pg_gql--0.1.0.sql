@@ -903,14 +903,44 @@ RETURNS pg_catalog.numeric
 AS 'MODULE_PATHNAME', 'pg_gql_request_exact_arithmetic'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
-CREATE FUNCTION gql._request_integer_negate(pg_catalog.int4)
+CREATE FUNCTION gql._request_integer_negate(pg_catalog.int4, pg_catalog.bool DEFAULT false)
 RETURNS pg_catalog.int4
 AS 'MODULE_PATHNAME', 'pg_gql_request_int4_negate'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
-CREATE FUNCTION gql._request_integer_negate(pg_catalog.int8)
+CREATE FUNCTION gql._request_integer_negate(pg_catalog.int8, pg_catalog.bool DEFAULT false)
 RETURNS pg_catalog.int8
 AS 'MODULE_PATHNAME', 'pg_gql_request_int8_negate'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._float_unary_fn(pg_catalog.float8, pg_catalog.int4,
+    pg_catalog.bool DEFAULT false)
+RETURNS pg_catalog.float8
+AS 'MODULE_PATHNAME', 'pg_gql_float_unary_fn'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._float_binary_fn(pg_catalog.float8, pg_catalog.float8, pg_catalog.int4,
+    pg_catalog.bool DEFAULT false)
+RETURNS pg_catalog.float8
+AS 'MODULE_PATHNAME', 'pg_gql_float_binary_fn'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._numeric_mod(pg_catalog.numeric, pg_catalog.numeric,
+    pg_catalog.bool DEFAULT false)
+RETURNS pg_catalog.numeric
+AS 'MODULE_PATHNAME', 'pg_gql_numeric_mod'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._property_scalar_exact_int(gql.property_scalar,
+    pg_catalog.bool DEFAULT false)
+RETURNS pg_catalog.numeric
+AS 'MODULE_PATHNAME', 'pg_gql_property_scalar_exact_int'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._property_scalar_numeric_fn(gql.property_scalar, pg_catalog.int4,
+    pg_catalog.bool DEFAULT false)
+RETURNS gql.property_scalar
+AS 'MODULE_PATHNAME', 'pg_gql_property_scalar_numeric_fn'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
 CREATE FUNCTION gql._unit_avg_exact(pg_catalog.numeric)
@@ -1057,6 +1087,12 @@ LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 CREATE FUNCTION gql._string_case(pg_catalog.text, pg_catalog.bool, pg_catalog.bool DEFAULT false)
 RETURNS pg_catalog.text
 AS 'MODULE_PATHNAME', 'pg_gql_string_case'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._string_trim(pg_catalog.text, pg_catalog.text, pg_catalog.int4,
+    pg_catalog.bool DEFAULT false)
+RETURNS pg_catalog.text
+AS 'MODULE_PATHNAME', 'pg_gql_string_trim'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
 CREATE FUNCTION gql._string_slice(pg_catalog.text, pg_catalog.numeric, pg_catalog.bool)

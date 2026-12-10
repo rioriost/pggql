@@ -2015,6 +2015,7 @@ scalar_builtin_family(const GqlScalarExpr *expr)
 		case GQL_SCALAR_SUBTRACT:
 		case GQL_SCALAR_MULTIPLY:
 		case GQL_SCALAR_DIVIDE:
+		case GQL_SCALAR_NUMERIC_FUNC:
 			return NUMERICOID;
 		case GQL_SCALAR_SIMPLE_CASE:
 			return scalar_builtin_family(expr->right);
@@ -2263,6 +2264,7 @@ scalar_operator_type(const GqlScalarExpr *expr)
 		case GQL_SCALAR_NOT:
 		case GQL_SCALAR_AND:
 		case GQL_SCALAR_OR:
+		case GQL_SCALAR_XOR:
 			return BOOLOID;
 		case GQL_SCALAR_ADD:
 		case GQL_SCALAR_SUBTRACT:
@@ -2282,6 +2284,22 @@ scalar_operator_type(const GqlScalarExpr *expr)
 			return left == FLOAT8OID || scalar_operator_type(expr->right) == FLOAT8OID ?
 				FLOAT8OID : NUMERICOID;
 		}
+		case GQL_SCALAR_NUMERIC_FUNC:
+			if (expr->open_value)
+				return gql_type_oid("property_scalar");
+			if (expr->numeric_func >= GQL_NUM_FUNC_SQRT)
+				return FLOAT8OID;
+			if (expr->numeric_func == GQL_NUM_FUNC_MOD)
+				return NUMERICOID;
+			if (scalar_operator_type(expr->left) == FLOAT8OID)
+				return FLOAT8OID;
+			if (expr->numeric_func == GQL_NUM_FUNC_ABS)
+			{
+				Oid			left = scalar_natural_type(expr->left);
+
+				return supported_numeric_type(left) ? left : NUMERICOID;
+			}
+			return NUMERICOID;
 	}
 	pg_unreachable();
 }
@@ -3510,6 +3528,7 @@ check_fixed_scalar_operands(const GqlQuery *query, const GqlBindings *bindings,
 	{
 		case GQL_SCALAR_AND:
 		case GQL_SCALAR_OR:
+		case GQL_SCALAR_XOR:
 			right_type = BOOLOID;
 			/* fall through */
 		case GQL_SCALAR_NOT:
@@ -3525,6 +3544,7 @@ check_fixed_scalar_operands(const GqlQuery *query, const GqlBindings *bindings,
 		case GQL_SCALAR_SUBTRACT:
 		case GQL_SCALAR_MULTIPLY:
 		case GQL_SCALAR_DIVIDE:
+		case GQL_SCALAR_NUMERIC_FUNC:
 			left_type = right_type = NUMERICOID;
 			break;
 		case GQL_SCALAR_LEFT:
@@ -3610,6 +3630,7 @@ scalar_child_use(const GqlScalarExpr *parent, bool left)
 		case GQL_SCALAR_SUBTRACT:
 		case GQL_SCALAR_MULTIPLY:
 		case GQL_SCALAR_DIVIDE:
+		case GQL_SCALAR_NUMERIC_FUNC:
 		case GQL_SCALAR_COMPARE:
 		case GQL_SCALAR_CONCAT:
 		case GQL_SCALAR_TRIM:
@@ -3617,6 +3638,7 @@ scalar_child_use(const GqlScalarExpr *parent, bool left)
 		case GQL_SCALAR_RIGHT:
 		case GQL_SCALAR_AND:
 		case GQL_SCALAR_OR:
+		case GQL_SCALAR_XOR:
 		case GQL_SCALAR_CASE:
 		case GQL_SCALAR_SIMPLE_CASE:
 		case GQL_SCALAR_COALESCE:
@@ -3668,6 +3690,12 @@ resolve_open_scalar_result(const GqlQuery *query, GqlScalarExpr *scalar,
 			open = scalar_is_open_value(scalar->left) || scalar_is_open_value(scalar->right);
 			if (open && scalar->right != NULL && scalar_operator_type(scalar) == FLOAT8OID)
 				return;
+			break;
+		case GQL_SCALAR_NUMERIC_FUNC:
+			if (scalar->numeric_func == GQL_NUM_FUNC_MOD ||
+				scalar->numeric_func >= GQL_NUM_FUNC_SQRT)
+				return;
+			open = scalar_is_open_value(scalar->left);
 			break;
 		case GQL_SCALAR_CASE:
 			open = scalar_is_open_value(scalar->right) || scalar_is_open_value(scalar->otherwise);
@@ -4411,6 +4439,7 @@ shareable_exists_scalar_operator(GqlScalarKind kind)
 		case GQL_SCALAR_SUBTRACT:
 		case GQL_SCALAR_MULTIPLY:
 		case GQL_SCALAR_DIVIDE:
+		case GQL_SCALAR_NUMERIC_FUNC:
 		case GQL_SCALAR_CONCAT:
 		case GQL_SCALAR_CHAR_LENGTH:
 		case GQL_SCALAR_NORMALIZE:
@@ -4451,7 +4480,9 @@ unit_exists_scalar_shape(const GqlScalarExpr *expr, const GqlScalarExpr *model, 
 		return kind != GQL_EXISTS_LITERAL_EXACT || same_exists_exact_scale(&expr->value, &model->value);
 	}
 	if (!shareable_exists_scalar_operator(expr->kind) ||
-		(compare && expr->kind == GQL_SCALAR_TRIM && expr->trim_mode != model->trim_mode) ||
+		(compare && expr->kind == GQL_SCALAR_NUMERIC_FUNC && expr->numeric_func != model->numeric_func) ||
+		(compare && expr->kind == GQL_SCALAR_TRIM &&
+		 (expr->trim_mode != model->trim_mode || expr->single_char_trim != model->single_char_trim)) ||
 		(compare && expr->kind == GQL_SCALAR_NORMALIZE && expr->normal_form != model->normal_form))
 		return false;
 	return unit_exists_scalar_shape(expr->left, compare ? model->left : NULL, compare) &&
@@ -4732,7 +4763,15 @@ collect_exists_scalar_slots(GqlScalarExpr *expr, const GqlExistsNames *names, bo
 			case GQL_SCALAR_SIMPLE_CASE:
 			case GQL_SCALAR_AND:
 			case GQL_SCALAR_OR:
+			case GQL_SCALAR_XOR:
 			case GQL_SCALAR_NOT:
+				break;
+			case GQL_SCALAR_TRIM:
+				if (expr->single_char_trim && expr->right != NULL)
+					return collect_exists_scalar_slots(expr->right, names, property_keys, unit_aggregates, prefix,
+													   slots, start, end) &&
+						collect_exists_scalar_slots(expr->left, names, property_keys, unit_aggregates, prefix,
+													slots, start, end);
 				break;
 			default:
 				if (!shareable_exists_scalar_operator(expr->kind))
@@ -5777,6 +5816,7 @@ shareable_sql_exists_result(const GqlScalarExpr *expr, int *remaining)
 			case GQL_SCALAR_NULLIF:
 			case GQL_SCALAR_AND:
 			case GQL_SCALAR_OR:
+			case GQL_SCALAR_XOR:
 			case GQL_SCALAR_NOT:
 				break;
 			default:
@@ -5926,6 +5966,7 @@ compact_exists_scalar_runs(GqlScalarExpr *expr, GqlExistsDispatch mode, const Gq
 			expr->kind != GQL_SCALAR_COALESCE && expr->kind != GQL_SCALAR_COMPARE &&
 			expr->kind != GQL_SCALAR_IS_TEST && expr->kind != GQL_SCALAR_NOT &&
 			expr->kind != GQL_SCALAR_AND && expr->kind != GQL_SCALAR_OR &&
+			expr->kind != GQL_SCALAR_XOR &&
 			!(expr->kind == GQL_SCALAR_PROPERTY &&
 			  !OidIsValid(element_reference_type(scalar_natural_type(expr->left))) &&
 			  !scalar_returns_reference_carrier(expr->left)) &&
@@ -10636,6 +10677,7 @@ boolean_program_predicate(const GqlScalarExpr *expr)
 {
 	return expr->kind == GQL_SCALAR_COMPARE || expr->kind == GQL_SCALAR_IS_TEST ||
 		expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR ||
+		expr->kind == GQL_SCALAR_XOR ||
 		(expr->kind == GQL_SCALAR_NOT && boolean_program_normalized(expr) == NULL);
 }
 
@@ -10839,7 +10881,8 @@ boolean_program_value(const GqlScalarExpr *expr, const GqlQueryPlan *plan,
 		check_string_operand(unary->left, scalar_builtin_family(unary->left));
 		return boolean_program_operator_input(unary->left, plan, last_binding, TEXTOID);
 	}
-	if (expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR || expr->kind == GQL_SCALAR_NOT)
+	if (expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR ||
+		expr->kind == GQL_SCALAR_XOR || expr->kind == GQL_SCALAR_NOT)
 		return boolean_program_test_value(expr->left, plan, last_binding, identities) &&
 			(expr->right == NULL || boolean_program_test_value(expr->right, plan, last_binding, identities));
 	if (boolean_program_string_slice(expr))
@@ -12173,11 +12216,12 @@ compile_boolean_scalar_predicate(GqlBooleanProgram *program, const GqlScalarExpr
 	StringInfo	code = &program->code;
 
 	check_stack_depth();
-	if (expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR)
+	if (expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR || expr->kind == GQL_SCALAR_XOR)
 	{
 		int			span;
 
-		pq_sendbyte(code, expr->kind == GQL_SCALAR_AND ? GQL_PREDICATE_AND : GQL_PREDICATE_OR);
+		pq_sendbyte(code, expr->kind == GQL_SCALAR_AND ? GQL_PREDICATE_AND :
+					expr->kind == GQL_SCALAR_OR ? GQL_PREDICATE_OR : GQL_PREDICATE_XOR);
 		span = code->len;
 		pq_sendint32(code, 0);
 		compile_boolean_scalar_predicate(program, expr->left, selector);
@@ -12889,7 +12933,8 @@ compile_boolean_program(GqlBooleanProgram *program, const GqlPredicate *predicat
 				compile_boolean_constant(program, test->argument);
 		}
 	}
-	else if (predicate->kind == GQL_PREDICATE_AND || predicate->kind == GQL_PREDICATE_OR)
+	else if (predicate->kind == GQL_PREDICATE_AND || predicate->kind == GQL_PREDICATE_OR ||
+			 predicate->kind == GQL_PREDICATE_XOR)
 	{
 		int			start = code->len;
 
@@ -13824,12 +13869,19 @@ emit_predicate_rows(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 	appendStringInfoChar(sql, '(');
 	if (predicate->kind == GQL_PREDICATE_NOT)
 		appendStringInfoString(sql, "NOT ");
-	else if (predicate->kind == GQL_PREDICATE_TRUTH_TEST)
+	else if (predicate->kind == GQL_PREDICATE_TRUTH_TEST || predicate->kind == GQL_PREDICATE_XOR)
 		appendStringInfoChar(sql, '(');
 	emit_predicate_rows(sql, query, plan, predicate->data.operands.left, graphid, path, row_binding, term_scope,
 						fixed_candidate, iteration, packed);
 	if (predicate->kind == GQL_PREDICATE_TRUTH_TEST)
 		appendStringInfo(sql, ")%s", is_test_sql(predicate->data.operands.truth_test));
+	else if (predicate->kind == GQL_PREDICATE_XOR)
+	{
+		appendStringInfoString(sql, ") <> (");
+		emit_predicate_rows(sql, query, plan, predicate->data.operands.right, graphid, path, row_binding, term_scope,
+							fixed_candidate, iteration, packed);
+		appendStringInfoChar(sql, ')');
+	}
 	else if (predicate->kind != GQL_PREDICATE_NOT)
 	{
 		appendStringInfoString(sql, predicate->kind == GQL_PREDICATE_AND ? " AND " : " OR ");
@@ -20620,6 +20672,121 @@ emit_scalar_arithmetic(StringInfo sql, const GqlScalarExpr *expr,
 	}
 }
 
+static void
+check_mod_operand(const GqlScalarExpr *expr)
+{
+	GqlExactScale scale;
+	bool		bad;
+
+	check_arithmetic_operand(expr);
+	scale = scalar_declared_scale(expr);
+	bad = scalar_is_float(expr, NULL) ||
+		(scale.sql == NULL && scale.value > 0 && scale.value != GQL_UNKNOWN_EXACT_SCALE);
+	if (scale.sql != NULL)
+		pfree(scale.sql);
+	if (bad)
+		ereport(ERROR,
+				(errcode(scalar_type_sqlstate(expr)),
+				 errmsg("GQL MOD function requires exact numeric operands with scale 0"),
+				 gql_status_detail(scalar_type_sqlstate(expr))));
+}
+
+static void
+emit_mod_operand(StringInfo sql, const GqlScalarExpr *expr,
+				 const GqlScalarSource *source, bool conditional)
+{
+	check_mod_operand(expr);
+	if (scalar_operand_is_open(expr, source))
+	{
+		appendStringInfoString(sql, "gql._property_scalar_exact_int(");
+		emit_scalar_cast(sql, expr, source, conditional, gql_type_oid("property_scalar"));
+		emit_request_diagnostics_end(sql, expr->request_semantics);
+	}
+	else
+		emit_required_scalar(sql, expr, source, conditional, NUMERICOID);
+}
+
+static void
+emit_scalar_numeric_func(StringInfo sql, const GqlScalarExpr *expr,
+						 const GqlScalarSource *source, bool conditional, Oid type)
+{
+	bool		left_open;
+	bool		legacy_exact;
+	bool		left_cure;
+
+	check_arithmetic_operand(expr->left);
+	check_arithmetic_operand(expr->right);
+	if (expr->numeric_func == GQL_NUM_FUNC_MOD)
+	{
+		Assert(type == NUMERICOID);
+		appendStringInfoString(sql, "gql._numeric_mod(");
+		emit_mod_operand(sql, expr->left, source, conditional);
+		appendStringInfoString(sql, ", ");
+		emit_mod_operand(sql, expr->right, source, conditional);
+		emit_request_diagnostics_end(sql, expr->request_semantics);
+		return;
+	}
+	left_open = scalar_operand_is_open(expr->left, source);
+	legacy_exact = expr->request_semantics && type == NUMERICOID;
+	left_cure = left_open || (legacy_exact && arithmetic_raw_json(expr->left));
+	if (expr->numeric_func < GQL_NUM_FUNC_SQRT && (expr->open_value || left_cure))
+	{
+		bool		unwrap = type != gql_type_oid("property_scalar");
+
+		Assert(type == NUMERICOID || type == FLOAT8OID || type == gql_type_oid("property_scalar"));
+		if (unwrap)
+			appendStringInfoString(sql, type == FLOAT8OID ?
+								   "gql._property_scalar_float(" : "gql._property_scalar_numeric(");
+		appendStringInfoString(sql, "gql._property_scalar_numeric_fn(");
+		emit_numeric_frame_operand(sql, expr->left, source, conditional);
+		appendStringInfo(sql, ", %d", (int) expr->numeric_func);
+		emit_request_diagnostics_end(sql, expr->request_semantics);
+		if (unwrap)
+			emit_request_diagnostics_end(sql, expr->request_semantics);
+		return;
+	}
+	if (expr->numeric_func >= GQL_NUM_FUNC_SQRT || type == FLOAT8OID)
+	{
+		Assert(type == FLOAT8OID);
+		appendStringInfo(sql, "gql._float_%s_fn(",
+						 expr->right != NULL ? "binary" : "unary");
+		emit_required_scalar(sql, expr->left, source, conditional, FLOAT8OID);
+		if (expr->right != NULL)
+		{
+			appendStringInfoString(sql, ", ");
+			emit_required_scalar(sql, expr->right, source, conditional, FLOAT8OID);
+		}
+		appendStringInfo(sql, ", %d", (int) expr->numeric_func);
+		emit_request_diagnostics_end(sql, expr->request_semantics);
+		return;
+	}
+	if (expr->numeric_func == GQL_NUM_FUNC_ABS)
+	{
+		if (expr->request_semantics && (type == INT4OID || type == INT8OID))
+		{
+			appendStringInfoString(sql, "gql._request_integer_negate(");
+			emit_required_scalar(sql, expr->left, source, conditional, type);
+			appendStringInfoString(sql, ", true)");
+		}
+		else
+		{
+			appendStringInfoString(sql, "pg_catalog.abs(");
+			emit_required_scalar(sql, expr->left, source, conditional, type);
+			appendStringInfoChar(sql, ')');
+		}
+		return;
+	}
+	if (type == INT4OID || type == INT8OID)
+	{
+		emit_required_scalar(sql, expr->left, source, conditional, type);
+		return;
+	}
+	appendStringInfo(sql, "pg_catalog.trunc(pg_catalog.%s(",
+					 expr->numeric_func == GQL_NUM_FUNC_FLOOR ? "floor" : "ceil");
+	emit_required_scalar(sql, expr->left, source, conditional, type);
+	appendStringInfoString(sql, "), 0)");
+}
+
 static bool
 scalar_is_float(const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
@@ -21029,6 +21196,8 @@ emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
 		else if (expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT ||
 				 expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE)
 			emit_scalar_arithmetic(sql, expr, source, conditional, gql_type_oid("property_scalar"));
+		else if (expr->kind == GQL_SCALAR_NUMERIC_FUNC)
+			emit_scalar_numeric_func(sql, expr, source, conditional, gql_type_oid("property_scalar"));
 		else if (expr->open_value)
 			emit_scalar_conditional(sql, expr, source, conditional, gql_type_oid("property_scalar"));
 		else
@@ -21092,7 +21261,8 @@ emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
 					emit_scalar_string_primary(sql, expr->left, source, conditional, type);
 					appendStringInfoString(sql, ", ");
 					emit_scalar_string_primary(sql, expr->right, source, conditional, type);
-					appendStringInfo(sql, ", %d", (int) expr->trim_mode);
+					appendStringInfo(sql, ", %d",
+									 (int) expr->trim_mode | (expr->single_char_trim ? 4 : 0));
 				}
 				emit_request_diagnostics_end(sql, expr->request_semantics);
 				return;
@@ -21160,6 +21330,9 @@ emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
 			case GQL_SCALAR_MULTIPLY:
 			case GQL_SCALAR_DIVIDE:
 				emit_scalar_arithmetic(sql, expr, source, conditional, type);
+				return;
+			case GQL_SCALAR_NUMERIC_FUNC:
+				emit_scalar_numeric_func(sql, expr, source, conditional, type);
 				return;
 			case GQL_SCALAR_CASE:
 			case GQL_SCALAR_SIMPLE_CASE:
@@ -21607,6 +21780,14 @@ scalar_declared_scale(const GqlScalarExpr *expr)
 		case GQL_SCALAR_SUBTRACT:
 		case GQL_SCALAR_MULTIPLY:
 			return arithmetic_declared_scale(expr);
+		case GQL_SCALAR_NUMERIC_FUNC:
+			if (expr->numeric_func == GQL_NUM_FUNC_MOD ||
+				expr->numeric_func == GQL_NUM_FUNC_FLOOR ||
+				expr->numeric_func == GQL_NUM_FUNC_CEIL)
+				return (GqlExactScale) {0};
+			if (expr->numeric_func == GQL_NUM_FUNC_ABS)
+				return scalar_declared_scale(expr->left);
+			break;
 		case GQL_SCALAR_CASE:
 		case GQL_SCALAR_COALESCE:
 			return conditional_declared_scale(expr);
@@ -22068,6 +22249,17 @@ emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 			const char *fn = expr->trim_mode == GQL_TRIM_LEADING ? "ltrim" :
 				expr->trim_mode == GQL_TRIM_TRAILING ? "rtrim" : "btrim";
 
+			if (expr->single_char_trim)
+			{
+				appendStringInfoString(sql, "pg_catalog.to_jsonb(gql._string_trim(");
+				emit_scalar_string_operand(sql, expr->left, source, conditional, TEXTOID);
+				appendStringInfoString(sql, ", ");
+				emit_scalar_string_operand(sql, expr->right, source, conditional, TEXTOID);
+				appendStringInfo(sql, ", %d", (int) expr->trim_mode | 4);
+				emit_request_diagnostics_end(sql, expr->request_semantics);
+				appendStringInfoChar(sql, ')');
+				return;
+			}
 			appendStringInfo(sql, "pg_catalog.to_jsonb(pg_catalog.%s(", fn);
 			emit_scalar_string_operand(sql, expr->left, source, conditional, TEXTOID);
 			if (expr->right != NULL)
@@ -22113,14 +22305,32 @@ emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 			appendStringInfoChar(sql, ')');
 			return;
 		}
+		case GQL_SCALAR_NUMERIC_FUNC:
+		{
+			Oid			type = scalar_operator_type(expr);
+
+			emit_scalar_to_jsonb(sql, type);
+			emit_scalar_numeric_func(sql, expr, source, conditional, type);
+			appendStringInfoChar(sql, ')');
+			return;
+		}
 		case GQL_SCALAR_NOT:
 		case GQL_SCALAR_AND:
 		case GQL_SCALAR_OR:
+		case GQL_SCALAR_XOR:
 			appendStringInfoString(sql, "pg_catalog.to_jsonb((");
 			if (expr->kind == GQL_SCALAR_NOT)
 				appendStringInfoString(sql, "NOT ");
+			else if (expr->kind == GQL_SCALAR_XOR)
+				appendStringInfoChar(sql, '(');
 			emit_scalar_boolean(sql, expr->left, source, conditional);
-			if (expr->right != NULL)
+			if (expr->kind == GQL_SCALAR_XOR)
+			{
+				appendStringInfoString(sql, ") <> (");
+				emit_scalar_boolean(sql, expr->right, source, conditional);
+				appendStringInfoChar(sql, ')');
+			}
+			else if (expr->right != NULL)
 			{
 				appendStringInfoString(sql, expr->kind == GQL_SCALAR_AND ? " AND " : " OR ");
 				emit_scalar_boolean(sql, expr->right, source, conditional);
@@ -22735,6 +22945,15 @@ emit_hybrid_logic(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
 {
 	const char *stop = value->kind == GQL_SCALAR_AND ? "FALSE" : "TRUE";
 
+	if (value->kind == GQL_SCALAR_XOR)
+	{
+		appendStringInfoString(sql, "gql.pack_property_scalar(((");
+		emit_hybrid_boolean(sql, hybrid, value->left);
+		appendStringInfoString(sql, ") <> (");
+		emit_hybrid_boolean(sql, hybrid, value->right);
+		appendStringInfoString(sql, ")))");
+		return;
+	}
 	/* Evaluate the RHS once, and only if the LHS cannot settle the result. */
 	appendStringInfo(sql, "gql.pack_property_scalar((SELECT CASE WHEN hybrid_lhs.v IS %s THEN %s"
 					 " ELSE (SELECT CASE WHEN hybrid_lhs.v IS NULL AND hybrid_rhs.v IS NOT %s"
@@ -23804,6 +24023,7 @@ emit_hybrid_frame(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
 		remaining = GQL_QUERY_MAX_RESULT_TERMS;
 	sql_budget = remaining;
 	if (value->kind != GQL_SCALAR_AND && value->kind != GQL_SCALAR_OR &&
+		value->kind != GQL_SCALAR_XOR &&
 		value->kind != GQL_SCALAR_NOT && scalar_fits_terms(value, &remaining, unit_set))
 	{
 		Oid			type = element_reference_type(scalar_natural_type(value));
@@ -23884,7 +24104,8 @@ emit_hybrid_frame(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *value)
 			emit_hybrid_frame(sql, hybrid, value->left);
 		appendStringInfo(sql, "%s))", is_test_sql(value->comparison));
 	}
-	else if (value->kind == GQL_SCALAR_AND || value->kind == GQL_SCALAR_OR)
+	else if (value->kind == GQL_SCALAR_AND || value->kind == GQL_SCALAR_OR ||
+			 value->kind == GQL_SCALAR_XOR)
 		emit_hybrid_logic(sql, hybrid, value);
 	else if (scalar_is_arithmetic(value) || value->kind == GQL_SCALAR_CONCAT ||
 			 boolean_program_string_unary(value) != NULL || boolean_program_string_slice(value))

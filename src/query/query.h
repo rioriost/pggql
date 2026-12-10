@@ -496,6 +496,7 @@ typedef enum GqlPredicateKind
 	GQL_PREDICATE_NOT,
 	GQL_PREDICATE_AND,
 	GQL_PREDICATE_OR,
+	GQL_PREDICATE_XOR,
 	GQL_PREDICATE_TRUTH_TEST
 } GqlPredicateKind;
 
@@ -657,8 +658,36 @@ typedef enum GqlScalarKind
 	GQL_SCALAR_NULLIF,
 	GQL_SCALAR_NOT,
 	GQL_SCALAR_AND,
-	GQL_SCALAR_OR
+	GQL_SCALAR_OR,
+	GQL_SCALAR_XOR,
+	GQL_SCALAR_NUMERIC_FUNC
 } GqlScalarKind;
+
+typedef enum GqlNumericFunc
+{
+	GQL_NUM_FUNC_ABS = 0,
+	GQL_NUM_FUNC_MOD,
+	GQL_NUM_FUNC_FLOOR,
+	GQL_NUM_FUNC_CEIL,
+	GQL_NUM_FUNC_SQRT,
+	GQL_NUM_FUNC_SIN,
+	GQL_NUM_FUNC_COS,
+	GQL_NUM_FUNC_TAN,
+	GQL_NUM_FUNC_COT,
+	GQL_NUM_FUNC_SINH,
+	GQL_NUM_FUNC_COSH,
+	GQL_NUM_FUNC_TANH,
+	GQL_NUM_FUNC_ASIN,
+	GQL_NUM_FUNC_ACOS,
+	GQL_NUM_FUNC_ATAN,
+	GQL_NUM_FUNC_DEGREES,
+	GQL_NUM_FUNC_RADIANS,
+	GQL_NUM_FUNC_LN,
+	GQL_NUM_FUNC_LOG,
+	GQL_NUM_FUNC_LOG10,
+	GQL_NUM_FUNC_EXP,
+	GQL_NUM_FUNC_POWER
+} GqlNumericFunc;
 
 typedef enum GqlNormalForm
 {
@@ -699,6 +728,8 @@ typedef struct GqlScalarExpr
 	GqlComparison comparison;
 	GqlNormalForm normal_form;
 	GqlTrimMode trim_mode;
+	GqlNumericFunc numeric_func;
+	bool		single_char_trim;
 	int			captured_rhs_count;	/* Nonzero when right is a roster of captured operands. */
 	uint16		concat_rhs_count;
 	bool		nested_value_expression;	/* Parentheses. */

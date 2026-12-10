@@ -1154,7 +1154,7 @@ BEGIN
                          ($gql$RETURN TRUE AS @`raw\name`$gql$),
                          ('RETURN [1, 2] AS v'),
                          ('RETURN { k: 1 } AS v'),
-                         ('RETURN ABS(1) AS v'),
+                         ('RETURN SIZE(1) AS v'),
                          ('RETURN COLLECT_LIST(1) AS v'),
                          ('MATCH (n)-[]-> /* gap */ ? () RETURN n AS v'),
                          ('RETURN EXISTS { (n) (()-[]->())? () } AS v'),

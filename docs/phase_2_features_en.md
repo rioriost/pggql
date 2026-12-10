@@ -2168,7 +2168,7 @@ Other tracked features include
 optional edge forms (`G043`–`G045`, not the three core full forms),
 edges adjacent to parenthesized paths instead of direct node patterns (`G047`),
 label wildcards (`G074`), labeled predicates (`G111`),
-`ELEMENT_ID` (`G100`), `PATH_LENGTH` (`GF04`), `ELEMENTS` (`GF04` and `GV50`), `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), casts
+`ELEMENT_ID` (`G100`), Boolean `XOR` (`GE07`), advanced numeric, trigonometric, and logarithmic functions (`GF01`–`GF03`), `PATH_LENGTH` (`GF04`), `ELEMENTS` (`GF04` and `GV50`), `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM` (`GF06`), casts
 (`GA05`), `DECIMAL` (`GV17`), `BIGINT` (`GV19`), explicit `NOT NULL` (`GV90`),
 base-prefixed integer literals (`GL01`–`GL03`), exact literals with a decimal point (`GL04`),
 explicit write `FINISH`, writes and label changes, conditional graph and
@@ -2227,8 +2227,12 @@ Of the 35 tracked ISO GQL feature IDs, **all 35 are scoped complete, 0 remain
 partial, and none are unimplemented. None are verified fully conformant**.
 Outside that baseline, graph-pattern [`KEEP` (`G006`, `G007`)](phase_2d_shortest_en.md#keep-g006-g007),
 base-prefixed integer literals (`GL01`–`GL03`, in counts and general scalar expressions),
-and the multi-character trim functions `BTRIM`/`LTRIM`/`RTRIM` (`GF05`, including
-on framed UTF-8 strings containing U+0000) are also supported. `KEEP` supplies
+Boolean `XOR` (`GE07`, in predicates and scalar value expressions),
+advanced numeric functions (`GF01`: `ABS`, `MOD`, `FLOOR`, `CEIL`/`CEILING`, `SQRT`),
+trigonometric functions (`GF02`: `SIN`, `COS`, `TAN`, `COT`, `SINH`, `COSH`, `TANH`, `ASIN`, `ACOS`, `ATAN`, `DEGREES`, `RADIANS`),
+logarithmic, exponential, and power functions (`GF03`: `LN`, `LOG`, `LOG10`, `EXP`, `POWER`),
+and the multi-character trim functions `BTRIM`/`LTRIM`/`RTRIM` (`GF05`) and explicit `TRIM([LEADING|TRAILING|BOTH] [trim_char] FROM source)` (`GF06`, including
+on framed UTF-8 strings containing U+0000 and `22027` trim-character validation) are also supported. `KEEP` supplies
 a common mode or selector for paths without their own
 prefixes, subject to the same read and write limits as per-path prefixes.
 The SQL/PGQ column maps the standards: **pggql implements none of these

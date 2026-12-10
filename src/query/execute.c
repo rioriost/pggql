@@ -124,8 +124,14 @@ gql_status_description(int status)
 			return "error: data exception - numeric value out of range";
 		case ERRCODE_DIVISION_BY_ZERO:
 			return "error: data exception - division by zero";
+		case ERRCODE_INVALID_ARGUMENT_FOR_LOG:
+			return "error: data exception - invalid argument for natural logarithm";
+		case ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION:
+			return "error: data exception - invalid argument for power function";
 		case ERRCODE_STRING_DATA_RIGHT_TRUNCATION:
 			return "error: data exception - string data, right truncation";
+		case ERRCODE_TRIM_ERROR:
+			return "error: data exception - trim error";
 		case ERRCODE_SUBSTRING_ERROR:
 			return "error: data exception - substring error";
 		case ERRCODE_NULL_VALUE_NOT_ALLOWED:

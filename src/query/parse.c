@@ -2257,13 +2257,22 @@ parse_predicate(GqlParser *parser, int depth, bool clause_where)
 	GqlPredicate *predicate = parse_predicate_and(parser, depth, clause_where);
 	List	   *rest = NIL;
 
-	while (keyword(parser, "OR"))
+	while (keyword(parser, "OR") || keyword(parser, "XOR"))
 	{
+		bool		is_xor = keyword(parser, "XOR");
 		GqlPredicate *term;
 
+		if (is_xor && parser->flags != NULL)
+			flag_feature(parser, "GE07", parser->start);
 		next_token(parser);
 		term = parse_predicate_and(parser, depth, clause_where);
-		if (wide_filter_syntax(parser))
+		if (is_xor)
+		{
+			predicate = finish_predicate_chain(GQL_PREDICATE_OR, predicate, rest);
+			rest = NIL;
+			predicate = gql_combine_predicates(GQL_PREDICATE_XOR, predicate, term);
+		}
+		else if (wide_filter_syntax(parser))
 			rest = lappend(rest, term);
 		else
 			predicate = gql_combine_predicates(GQL_PREDICATE_OR, predicate, term);
@@ -4515,6 +4524,52 @@ parse_character_function(GqlParser *parser, int depth, GqlScalarContext context)
 	expr->trim_mode = trim_mode;
 	next_token(parser);
 	expect_token(parser, '(');
+	if (kind == GQL_SCALAR_TRIM && !multi_trim)
+	{
+		const char *spec_start = parser->start;
+		bool		has_spec = false;
+
+		if (keyword(parser, "LEADING") || keyword(parser, "TRAILING") || keyword(parser, "BOTH"))
+		{
+			has_spec = true;
+			if (keyword(parser, "LEADING"))
+				expr->trim_mode = GQL_TRIM_LEADING;
+			else if (keyword(parser, "TRAILING"))
+				expr->trim_mode = GQL_TRIM_TRAILING;
+			else
+				expr->trim_mode = GQL_TRIM_BOTH;
+			if (parser->flags != NULL)
+				flag_feature(parser, "GF06", spec_start);
+			next_token(parser);
+		}
+		if (keyword(parser, "FROM"))
+		{
+			if (!has_spec && parser->flags != NULL)
+				flag_feature(parser, "GF06", parser->start);
+			next_token(parser);
+			expr->left = parse_scalar_expr(parser, depth + 1, 1, context);
+		}
+		else
+		{
+			GqlScalarExpr *first = parse_scalar_expr(parser, depth + 1, 1, context);
+
+			if (has_spec || keyword(parser, "FROM"))
+			{
+				if (!keyword(parser, "FROM"))
+					parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected FROM in GQL TRIM function");
+				if (!has_spec && parser->flags != NULL)
+					flag_feature(parser, "GF06", parser->start);
+				next_token(parser);
+				expr->left = parse_scalar_expr(parser, depth + 1, 1, context);
+				expr->right = first;
+				expr->single_char_trim = true;
+			}
+			else
+				expr->left = first;
+		}
+		expect_token(parser, ')');
+		return expr;
+	}
 	expr->left = parse_scalar_expr(parser, depth + 1, 1, context);
 	if (multi_trim && parser->token == ',')
 	{
@@ -4530,6 +4585,73 @@ parse_character_function(GqlParser *parser, int depth, GqlScalarContext context)
 		next_token(parser);
 	}
 	else if (kind == GQL_SCALAR_LEFT || kind == GQL_SCALAR_RIGHT)
+	{
+		expect_token(parser, ',');
+		expr->right = parse_scalar_expr(parser, depth + 1, 1, context);
+	}
+	expect_token(parser, ')');
+	return expr;
+}
+
+static GqlScalarExpr *
+parse_numeric_function(GqlParser *parser, int depth, GqlScalarContext context)
+{
+	static const struct
+	{
+		const char *name;
+		GqlNumericFunc fn;
+		const char *feature;
+		bool		binary;
+	}			functions[] = {
+		{"ABS", GQL_NUM_FUNC_ABS, "GF01", false},
+		{"MOD", GQL_NUM_FUNC_MOD, "GF01", true},
+		{"FLOOR", GQL_NUM_FUNC_FLOOR, "GF01", false},
+		{"CEIL", GQL_NUM_FUNC_CEIL, "GF01", false},
+		{"CEILING", GQL_NUM_FUNC_CEIL, "GF01", false},
+		{"SQRT", GQL_NUM_FUNC_SQRT, "GF01", false},
+		{"SIN", GQL_NUM_FUNC_SIN, "GF02", false},
+		{"COS", GQL_NUM_FUNC_COS, "GF02", false},
+		{"TAN", GQL_NUM_FUNC_TAN, "GF02", false},
+		{"COT", GQL_NUM_FUNC_COT, "GF02", false},
+		{"SINH", GQL_NUM_FUNC_SINH, "GF02", false},
+		{"COSH", GQL_NUM_FUNC_COSH, "GF02", false},
+		{"TANH", GQL_NUM_FUNC_TANH, "GF02", false},
+		{"ASIN", GQL_NUM_FUNC_ASIN, "GF02", false},
+		{"ACOS", GQL_NUM_FUNC_ACOS, "GF02", false},
+		{"ATAN", GQL_NUM_FUNC_ATAN, "GF02", false},
+		{"DEGREES", GQL_NUM_FUNC_DEGREES, "GF02", false},
+		{"RADIANS", GQL_NUM_FUNC_RADIANS, "GF02", false},
+		{"LN", GQL_NUM_FUNC_LN, "GF03", false},
+		{"LOG", GQL_NUM_FUNC_LOG, "GF03", true},
+		{"LOG10", GQL_NUM_FUNC_LOG10, "GF03", false},
+		{"EXP", GQL_NUM_FUNC_EXP, "GF03", false},
+		{"POWER", GQL_NUM_FUNC_POWER, "GF03", true}
+	};
+	int			fn_index = -1;
+	int			position = expression_position(parser);
+	const char *start = parser->start;
+	GqlScalarExpr *expr;
+
+	if (!regular_function_token(parser))
+		return NULL;
+	for (int i = 0; i < (int) lengthof(functions); i++)
+	{
+		if (keyword(parser, functions[i].name))
+		{
+			fn_index = i;
+			break;
+		}
+	}
+	if (fn_index < 0)
+		return NULL;
+	flag_feature(parser, functions[fn_index].feature, start);
+	expr = make_scalar_expr(parser, GQL_SCALAR_NUMERIC_FUNC, context);
+	expr->numeric_func = functions[fn_index].fn;
+	expr->position = position;
+	next_token(parser);
+	expect_token(parser, '(');
+	expr->left = parse_scalar_expr(parser, depth + 1, 1, context);
+	if (functions[fn_index].binary)
 	{
 		expect_token(parser, ',');
 		expr->right = parse_scalar_expr(parser, depth + 1, 1, context);
@@ -4762,6 +4884,9 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool p
 		return expr;
 	}
 	expr = parse_character_function(parser, depth, context);
+	if (expr != NULL)
+		return expr;
+	expr = parse_numeric_function(parser, depth, context);
 	if (expr != NULL)
 		return expr;
 	check_ordinary_count_star(parser, context);
@@ -5435,7 +5560,7 @@ scan_captured_case_condition(GqlParser *parser, int *width)
 		if (!scan_captured_case_test(parser, false, grouped, width) ||
 			*width > GQL_QUERY_MAX_RESULT_TERMS)
 			return false;
-		if (!keyword(parser, "AND") && !keyword(parser, "OR"))
+		if (!keyword(parser, "AND") && !keyword(parser, "OR") && !keyword(parser, "XOR"))
 			return true;
 		(*width)++;
 		next_capture_token(parser);
@@ -5629,6 +5754,7 @@ capturable_additive_case_test(const GqlScalarExpr *test, int *remaining, bool si
 	switch (test->kind)
 	{
 		case GQL_SCALAR_AND:
+		case GQL_SCALAR_XOR:
 			if (simple)
 				return false;
 			/* FALLTHROUGH */
@@ -6301,12 +6427,19 @@ parse_scalar_expr(GqlParser *parser, int depth, int min_precedence, GqlScalarCon
 					kind = GQL_SCALAR_OR;
 					precedence = 1;
 				}
+				else if (keyword(parser, "XOR"))
+				{
+					kind = GQL_SCALAR_XOR;
+					precedence = 1;
+				}
 				else
 					return left;
 				break;
 		}
 		if (precedence < min_precedence)
 			return left;
+		if (kind == GQL_SCALAR_XOR && parser->flags != NULL)
+			flag_feature(parser, "GE07", parser->start);
 		if ((kind == GQL_SCALAR_AND || kind == GQL_SCALAR_OR) &&
 			wide_scalar_arm_syntax(parser, context))
 		{
@@ -7432,7 +7565,7 @@ visit_scalar_value_references(GqlParser *parser, const GqlScalarExpr *scalar,
 	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
 	{
 		bool		logical = scalar->kind == GQL_SCALAR_AND || scalar->kind == GQL_SCALAR_OR ||
-			scalar->kind == GQL_SCALAR_NOT;
+			scalar->kind == GQL_SCALAR_XOR || scalar->kind == GQL_SCALAR_NOT;
 		bool		boolean_syntax = logical || scalar->kind == GQL_SCALAR_COMPARE ||
 			scalar->kind == GQL_SCALAR_IS_TEST || scalar->kind == GQL_SCALAR_NORMALIZED;
 		bool		case_branch = scalar->kind == GQL_SCALAR_CASE;

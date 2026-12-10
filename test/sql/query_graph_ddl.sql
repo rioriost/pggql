@@ -9373,6 +9373,225 @@ BEGIN
         WHEN SQLSTATE '42000' THEN NULL;
     END;
 
+    -- GF06: Explicit TRIM([LEADING|TRAILING|BOTH] [trim_char] FROM source)
+    ASSERT NOT EXISTS (SELECT FROM gql.flag('RETURN TRIM('' x '') AS a'));
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'RETURN TRIM(LEADING FROM '' x '') AS a, TRIM(TRAILING FROM '' x '') AS b, ' ||
+                'TRIM(BOTH FROM '' x '') AS c, TRIM(''x'' FROM ''xox'') AS d, ' ||
+                'TRIM(LEADING ''x'' FROM ''xox'') AS e, TRIM(TRAILING ''x'' FROM ''xox'') AS f, ' ||
+                'TRIM(BOTH ''x'' FROM ''xox'') AS g'
+            )) = ARRAY['GF06'];
+    ASSERT (SELECT t_lead = 'hi  ' AND t_trail = '  hi' AND t_both = 'hi'
+               AND c_def = 'hi' AND c_lead = 'hixx' AND c_trail = 'xxhi' AND c_both = 'hi'
+               AND c_uni = 'え' AND c_nul = 3 AND n1 IS NULL AND n2 IS NULL AND ex_ok
+            FROM gql.request($gql$
+                RETURN TRIM(LEADING FROM '  hi  ') AS t_lead,
+                       TRIM(TRAILING FROM '  hi  ') AS t_trail,
+                       TRIM(BOTH FROM '  hi  ') AS t_both,
+                       TRIM('x' FROM 'xxhixx') AS c_def,
+                       TRIM(LEADING 'x' FROM 'xxhixx') AS c_lead,
+                       TRIM(TRAILING 'x' FROM 'xxhixx') AS c_trail,
+                       TRIM(BOTH 'x' FROM 'xxhixx') AS c_both,
+                       TRIM(BOTH 'あ' FROM 'ああえあ') AS c_uni,
+                       CHAR_LENGTH(TRIM(BOTH '\u0000' FROM '\u0000a\u0000b\u0000')) AS c_nul,
+                       TRIM(BOTH CAST(NULL AS STRING) FROM 'a') AS n1,
+                       TRIM(BOTH 'a' FROM CAST(NULL AS STRING)) AS n2,
+                       CASE WHEN EXISTS { RETURN TRIM(BOTH 'x' FROM 'xxhixx') AS v }
+                             AND EXISTS { RETURN TRIM(BOTH 'y' FROM 'yyhiyy') AS v }
+                            THEN TRUE ELSE FALSE END AS ex_ok
+            $gql$) AS t(t_lead text, t_trail text, t_both text, c_def text, c_lead text,
+                        c_trail text, c_both text, c_uni text, c_nul int,
+                        n1 text, n2 text, ex_ok boolean));
+    BEGIN
+        PERFORM * FROM gql.request('RETURN TRIM(BOTH ''ab'' FROM ''abba'') AS v') AS t(v text);
+        RAISE EXCEPTION 'expected 22027 for multi-character explicit TRIM character';
+    EXCEPTION
+        WHEN SQLSTATE '22027' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - trim error', detail;
+    END;
+    BEGIN
+        PERFORM * FROM gql.request('RETURN TRIM(BOTH '''' FROM ''abba'') AS v') AS t(v text);
+        RAISE EXCEPTION 'expected 22027 for empty explicit TRIM character';
+    EXCEPTION
+        WHEN SQLSTATE '22027' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - trim error', detail;
+    END;
+
+    -- GE07: Boolean XOR in predicate and scalar value expressions
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('RETURN TRUE XOR FALSE AS a, CASE WHEN TRUE XOR TRUE THEN 1 ELSE 0 END AS b'))
+           = ARRAY['GE07'];
+    ASSERT (SELECT NOT tt AND tf AND ft AND NOT ff
+               AND tu IS NULL AND fu IS NULL AND ut IS NULL AND uf IS NULL AND uu IS NULL
+               AND NOT prec_or AND prec_and AND w_tf AND NOT w_tt AND NOT w_tu
+            FROM gql.request(
+                'RETURN TRUE XOR TRUE AS tt, TRUE XOR FALSE AS tf, ' ||
+                'FALSE XOR TRUE AS ft, FALSE XOR FALSE AS ff, ' ||
+                'TRUE XOR UNKNOWN AS tu, FALSE XOR UNKNOWN AS fu, ' ||
+                'UNKNOWN XOR TRUE AS ut, UNKNOWN XOR FALSE AS uf, ' ||
+                'UNKNOWN XOR UNKNOWN AS uu, ' ||
+                '(TRUE OR TRUE XOR TRUE) AS prec_or, ' ||
+                '(TRUE XOR FALSE AND FALSE) AS prec_and, ' ||
+                'CASE WHEN TRUE XOR FALSE THEN TRUE ELSE FALSE END AS w_tf, ' ||
+                'CASE WHEN TRUE XOR TRUE THEN TRUE ELSE FALSE END AS w_tt, ' ||
+                'CASE WHEN TRUE XOR UNKNOWN THEN TRUE ELSE FALSE END AS w_tu'
+            ) AS t(tt boolean, tf boolean, ft boolean, ff boolean,
+                   tu boolean, fu boolean, ut boolean, uf boolean, uu boolean,
+                   prec_or boolean, prec_and boolean, w_tf boolean, w_tt boolean, w_tu boolean));
+
+    -- GF01, GF02, GF03: Advanced numeric, trigonometric, and logarithmic functions
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'RETURN ABS(-1) AS a, MOD(5, 2) AS b, FLOOR(1) AS c, CEIL(1) AS d, ' ||
+                'CEILING(1) AS e, SQRT(4) AS f'
+            )) = ARRAY['GF01'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag(
+                'RETURN SIN(0) AS a, COS(0) AS b, TAN(0) AS c, COT(1) AS d, ' ||
+                'SINH(0) AS e, COSH(0) AS f, TANH(0) AS g, ASIN(0) AS h, ' ||
+                'ACOS(1) AS i, ATAN(0) AS j, DEGREES(0) AS k, RADIANS(0) AS l'
+            )) = ARRAY['GF02'];
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+            FROM gql.flag('RETURN LN(1) AS a, LOG(2, 8) AS b, LOG10(100) AS c, EXP(0) AS d, POWER(2, 3) AS e'))
+           = ARRAY['GF03'];
+    ASSERT (SELECT abs_i = 42 AND abs_d = 3.5 AND abs_f = 2.5
+               AND mod_pp = 2 AND mod_np = -2 AND mod_pn = 2 AND mod_nn = -2 AND mod_z = 0
+               AND fl_p = 2 AND fl_n = -3 AND fl_f = -3
+               AND cl_p = 3 AND cl_n = -2 AND cl_f = 3
+               AND sq = 3 AND pw1 = 1024 AND pw2 = -8 AND pw3 = -0.125 AND pw0 = 1 AND ex0 = 1
+               AND tr_ok AND lg_ok AND nul_ok
+            FROM gql.request(
+                'RETURN ABS(-42) AS abs_i, ABS(-3.5) AS abs_d, ABS(-2.5E0) AS abs_f, ' ||
+                'MOD(17, 5) AS mod_pp, MOD(-17, 5) AS mod_np, MOD(17, -5) AS mod_pn, ' ||
+                'MOD(-17, -5) AS mod_nn, MOD(0, 5) AS mod_z, ' ||
+                'FLOOR(2.7) AS fl_p, FLOOR(-2.7) AS fl_n, FLOOR(-2.7E0) AS fl_f, ' ||
+                'CEIL(2.3) AS cl_p, CEILING(-2.3) AS cl_n, CEIL(2.3E0) AS cl_f, ' ||
+                'SQRT(9) AS sq, POWER(2, 10) AS pw1, POWER(-2, 3) AS pw2, ' ||
+                'POWER(-2, -3) AS pw3, POWER(0, 0) AS pw0, EXP(0) AS ex0, ' ||
+                '(SIN(0) = 0 AND COS(0) = 1 AND TAN(0) = 0 AND SINH(0) = 0 AND COSH(0) = 1 AND ' ||
+                ' TANH(0) = 0 AND ASIN(0) = 0 AND ACOS(1) = 0 AND ATAN(0) = 0 AND ' ||
+                ' ABS(COT(1) - COS(1) / SIN(1)) < 1e-12 AND ' ||
+                ' ABS(DEGREES(RADIANS(180)) - 180) < 1e-12) AS tr_ok, ' ||
+                '(LN(1) = 0 AND ABS(LOG10(1000) - 3) < 1e-12 AND ABS(LOG(2, 8) - 3) < 1e-12) AS lg_ok, ' ||
+                '(ABS(CAST(NULL AS INTEGER)) IS NULL AND MOD(CAST(NULL AS INTEGER), 5) IS NULL AND ' ||
+                ' LOG(2, CAST(NULL AS FLOAT)) IS NULL) AS nul_ok'
+            ) AS t(abs_i numeric, abs_d numeric, abs_f float8,
+                   mod_pp numeric, mod_np numeric, mod_pn numeric, mod_nn numeric, mod_z numeric,
+                   fl_p numeric, fl_n numeric, fl_f float8,
+                   cl_p numeric, cl_n numeric, cl_f float8,
+                   sq float8, pw1 float8, pw2 float8, pw3 float8, pw0 float8, ex0 float8,
+                   tr_ok boolean, lg_ok boolean, nul_ok boolean));
+    BEGIN
+        PERFORM * FROM gql.request('RETURN MOD(5, 0) AS v') AS t(v numeric);
+        RAISE EXCEPTION 'expected 22012 for MOD by zero';
+    EXCEPTION
+        WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - division by zero', detail;
+    END;
+    BEGIN
+        PERFORM * FROM gql.request('RETURN MOD(1.5, 1) AS v') AS t(v numeric);
+        RAISE EXCEPTION 'expected 42000 for non-integer MOD operand';
+    EXCEPTION
+        WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    BEGIN
+        PERFORM * FROM gql.request('RETURN SQRT(-1) AS v') AS t(v float8);
+        RAISE EXCEPTION 'expected 2201F for negative SQRT';
+    EXCEPTION
+        WHEN SQLSTATE '2201F' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - invalid argument for power function', detail;
+    END;
+    BEGIN
+        PERFORM * FROM gql.request('RETURN POWER(0, -1) AS v') AS t(v float8);
+        RAISE EXCEPTION 'expected 2201F for POWER(0, -1)';
+    EXCEPTION
+        WHEN SQLSTATE '2201F' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - invalid argument for power function', detail;
+    END;
+    BEGIN
+        PERFORM * FROM gql.request('RETURN POWER(-2, 0.5) AS v') AS t(v float8);
+        RAISE EXCEPTION 'expected 2201F for negative base with non-integer exponent';
+    EXCEPTION
+        WHEN SQLSTATE '2201F' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - invalid argument for power function', detail;
+    END;
+    BEGIN
+        PERFORM * FROM gql.request('RETURN LN(0) AS v') AS t(v float8);
+        RAISE EXCEPTION 'expected 2201E for LN(0)';
+    EXCEPTION
+        WHEN SQLSTATE '2201E' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - invalid argument for natural logarithm', detail;
+    END;
+    BEGIN
+        PERFORM * FROM gql.request('RETURN LOG(1, 8) AS v') AS t(v float8);
+        RAISE EXCEPTION 'expected 2201E for LOG with base 1';
+    EXCEPTION
+        WHEN SQLSTATE '2201E' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - invalid argument for natural logarithm', detail;
+    END;
+    BEGIN
+        PERFORM * FROM gql.request('RETURN COT(0) AS v') AS t(v float8);
+        RAISE EXCEPTION 'expected 22012 for COT(0)';
+    EXCEPTION
+        WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - division by zero', detail;
+    END;
+    BEGIN
+        PERFORM * FROM gql.request('RETURN ASIN(2) AS v') AS t(v float8);
+        RAISE EXCEPTION 'expected 22003 for ASIN(2)';
+    EXCEPTION
+        WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
+    END;
+
+    -- Verify open-property evaluation of GF01-GF03, GF05-GF06, GE07 over both typed-open and JSONB graphs
+    PERFORM gql.request('CREATE GRAPH gf_typed_g ANY');
+    INSERT INTO gf_typed_g._ids (id, kind) VALUES ('1', 'n');
+    INSERT INTO gf_typed_g.nodes (id, labels, properties)
+    VALUES ('1', ARRAY['Item'],
+            gql.pack_property_map(
+                ARRAY['b', 'd', 'f', 'i', 'p', 's', 't', 'u'],
+                ARRAY[
+                    gql.pack_property_scalar(2),
+                    gql.pack_property_scalar(5),
+                    gql.pack_property_scalar((-2.7)::float8),
+                    gql.pack_property_scalar(-17),
+                    gql.pack_property_scalar(8),
+                    gql.pack_property_scalar(convert_to('xxhixx', 'UTF8')),
+                    gql.pack_property_scalar(TRUE),
+                    gql.pack_property_scalar(FALSE)
+                ]
+            ));
+    ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'gf_typed_g';
+    PERFORM gql.request('SESSION CLOSE');
+    ASSERT (SELECT ok FROM gql.request(
+        'MATCH (n:Item) WHERE (n.t XOR n.u) AND NOT (n.t XOR n.t) ' ||
+        'RETURN (ABS(n.i) = 17 AND MOD(n.i, n.d) = -2 AND FLOOR(n.f) = -3 AND ' ||
+        '        CEIL(n.f) = -2 AND SQRT(n.p + 1) = 3 AND POWER(n.b, 3) = 8 AND ' ||
+        '        ABS(LOG(n.b, n.p) - 3) < 1e-12 AND BTRIM(n.s, ''x'') = ''hi'' AND ' ||
+        '        TRIM(BOTH ''x'' FROM n.s) = ''hi'' AND (n.t XOR n.u) = TRUE) AS ok'
+    ) AS t(ok boolean));
+    ASSERT (SELECT ok FROM gql.query(
+        'gd01_req_g',
+        'MATCH (p:Person) WHERE p.name = ''alice'' AND (TRUE XOR FALSE) ' ||
+        'RETURN (ABS(-p.score) = 10 AND MOD(p.score + 7, 5) = 2 AND ' ||
+        '        FLOOR(p.score + 0.7) = 10 AND CEIL(p.score + 0.3) = 11 AND ' ||
+        '        SQRT(p.score - 1) = 3 AND POWER(2, 3) = 8 AND LN(1) = 0 AND ' ||
+        '        BTRIM(p.name, ''ae'') = ''lic'' AND TRIM(BOTH ''a'' FROM p.name) = ''lice'') AS ok'
+    ) AS t(ok boolean));
+
+    ALTER ROLE CURRENT_USER RESET pg_gql.home_graph;
     PERFORM gql.request('SESSION CLOSE');
 END $$;
 ROLLBACK;

@@ -48,6 +48,11 @@ PG_FUNCTION_INFO_V1(pg_gql_request_exact_arithmetic);
 PG_FUNCTION_INFO_V1(pg_gql_request_float_arithmetic);
 PG_FUNCTION_INFO_V1(pg_gql_request_int4_negate);
 PG_FUNCTION_INFO_V1(pg_gql_request_int8_negate);
+PG_FUNCTION_INFO_V1(pg_gql_float_unary_fn);
+PG_FUNCTION_INFO_V1(pg_gql_float_binary_fn);
+PG_FUNCTION_INFO_V1(pg_gql_numeric_mod);
+PG_FUNCTION_INFO_V1(pg_gql_property_scalar_exact_int);
+PG_FUNCTION_INFO_V1(pg_gql_property_scalar_numeric_fn);
 PG_FUNCTION_INFO_V1(pg_gql_request_sum_final);
 PG_FUNCTION_INFO_V1(pg_gql_unit_avg_exact);
 PG_FUNCTION_INFO_V1(pg_gql_avg_exact_step);
@@ -63,6 +68,7 @@ PG_FUNCTION_INFO_V1(pg_gql_compare_float_scalar);
 PG_FUNCTION_INFO_V1(pg_gql_string_concat);
 PG_FUNCTION_INFO_V1(pg_gql_string_normalize);
 PG_FUNCTION_INFO_V1(pg_gql_string_case);
+PG_FUNCTION_INFO_V1(pg_gql_string_trim);
 PG_FUNCTION_INFO_V1(pg_gql_string_slice);
 PG_FUNCTION_INFO_V1(pg_gql_equal_scalars);
 PG_FUNCTION_INFO_V1(pg_gql_compare_property_string);
@@ -393,7 +399,11 @@ negate_integer(int32 value, bool request)
 Datum
 pg_gql_request_int4_negate(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_INT32(negate_integer(PG_GETARG_INT32(0), true));
+	int32		value = PG_GETARG_INT32(0);
+
+	if (PG_NARGS() > 1 && PG_GETARG_BOOL(1) && value >= 0)
+		PG_RETURN_INT32(value);
+	PG_RETURN_INT32(negate_integer(value, true));
 }
 
 Datum
@@ -401,6 +411,8 @@ pg_gql_request_int8_negate(PG_FUNCTION_ARGS)
 {
 	int64		value = PG_GETARG_INT64(0);
 
+	if (PG_NARGS() > 1 && PG_GETARG_BOOL(1) && value >= 0)
+		PG_RETURN_INT64(value);
 	if (value == PG_INT64_MIN)
 		report_request_negation_overflow(INT8OID);
 	PG_RETURN_DATUM(DirectFunctionCall1(int8um, Int64GetDatum(value)));
@@ -3891,6 +3903,22 @@ eval_boolean_program(StringInfo code, GqlBooleanInputs *inputs)
 					goto invalid;
 				return is_and ? Min(left, right) : Max(left, right);
 			}
+		case GQL_PREDICATE_XOR:
+			{
+				int			end = read_boolean_end(code);
+				GqlBooleanTruth left;
+				GqlBooleanTruth right;
+
+				left = eval_boolean_program(code, inputs);
+				if (code->cursor >= end)
+					goto invalid;
+				right = eval_boolean_program(code, inputs);
+				if (code->cursor != end)
+					goto invalid;
+				if (left == GQL_BOOL_UNKNOWN || right == GQL_BOOL_UNKNOWN)
+					return GQL_BOOL_UNKNOWN;
+				return left != right ? GQL_BOOL_TRUE : GQL_BOOL_FALSE;
+			}
 		case GQL_PREDICATE_NOT:
 			return GQL_BOOL_TRUE - eval_boolean_program(code, inputs);
 		case GQL_PREDICATE_TRUTH_TEST:
@@ -4419,6 +4447,304 @@ pg_gql_property_scalar_sign(PG_FUNCTION_ARGS)
 	result = apply_property_sign(scalar, PG_GETARG_BOOL(1), request, request);
 	if (result == NULL)
 		PG_RETURN_BYTEA_P(frame);
+	PG_FREE_IF_COPY(frame, 0);
+	PG_RETURN_BYTEA_P(result);
+}
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+static void
+report_math_domain_error(int sqlstate, const char *msg, bool request)
+{
+	ereport(ERROR,
+			(errcode(sqlstate),
+			 errmsg_internal("%s", msg),
+			 request ? gql_status_detail(sqlstate) : 0));
+}
+
+Datum
+pg_gql_float_unary_fn(PG_FUNCTION_ARGS)
+{
+	float8		x = PG_GETARG_FLOAT8(0);
+	int32		fn = PG_GETARG_INT32(1);
+	bool		request = request_diagnostics(fcinfo, 2);
+	float8		result = 0.0;
+
+	if (!isfinite(x))
+		report_math_domain_error(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+								 "GQL numeric function requires a finite operand", request);
+	switch ((GqlNumericFunc) fn)
+	{
+		case GQL_NUM_FUNC_ABS:
+			result = fabs(x);
+			break;
+		case GQL_NUM_FUNC_FLOOR:
+			result = floor(x);
+			break;
+		case GQL_NUM_FUNC_CEIL:
+			result = ceil(x);
+			break;
+		case GQL_NUM_FUNC_SQRT:
+			if (x < 0.0)
+				report_math_domain_error(ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION,
+										 "cannot take square root of a negative number", request);
+			result = sqrt(x);
+			break;
+		case GQL_NUM_FUNC_SIN:
+			result = sin(x);
+			break;
+		case GQL_NUM_FUNC_COS:
+			result = cos(x);
+			break;
+		case GQL_NUM_FUNC_TAN:
+			result = tan(x);
+			break;
+		case GQL_NUM_FUNC_COT:
+		{
+			float8		s = sin(x);
+
+			if (s == 0.0)
+				report_math_domain_error(ERRCODE_DIVISION_BY_ZERO,
+										 "division by zero", request);
+			result = cos(x) / s;
+			break;
+		}
+		case GQL_NUM_FUNC_SINH:
+			result = sinh(x);
+			break;
+		case GQL_NUM_FUNC_COSH:
+			result = cosh(x);
+			break;
+		case GQL_NUM_FUNC_TANH:
+			result = tanh(x);
+			break;
+		case GQL_NUM_FUNC_ASIN:
+			if (x < -1.0 || x > 1.0)
+				report_math_domain_error(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+										 "input is out of range", request);
+			result = asin(x);
+			break;
+		case GQL_NUM_FUNC_ACOS:
+			if (x < -1.0 || x > 1.0)
+				report_math_domain_error(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+										 "input is out of range", request);
+			result = acos(x);
+			break;
+		case GQL_NUM_FUNC_ATAN:
+			result = atan(x);
+			break;
+		case GQL_NUM_FUNC_DEGREES:
+			result = x * (180.0 / M_PI);
+			break;
+		case GQL_NUM_FUNC_RADIANS:
+			result = x * (M_PI / 180.0);
+			break;
+		case GQL_NUM_FUNC_LN:
+			if (x <= 0.0)
+				report_math_domain_error(ERRCODE_INVALID_ARGUMENT_FOR_LOG,
+										 "cannot take logarithm of zero or a negative number", request);
+			result = log(x);
+			break;
+		case GQL_NUM_FUNC_LOG10:
+			if (x <= 0.0)
+				report_math_domain_error(ERRCODE_INVALID_ARGUMENT_FOR_LOG,
+										 "cannot take logarithm of zero or a negative number", request);
+			result = log10(x);
+			break;
+		case GQL_NUM_FUNC_EXP:
+			result = exp(x);
+			if (result == 0.0 && x < 0.0)
+				report_float_range_error(false, request);
+			break;
+		default:
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("invalid GQL unary numeric function")));
+	}
+	if (!isfinite(result))
+		report_float_range_error(true, request);
+	if (result == 0.0)
+		result = 0.0;
+	PG_RETURN_FLOAT8(result);
+}
+
+Datum
+pg_gql_float_binary_fn(PG_FUNCTION_ARGS)
+{
+	float8		x = PG_GETARG_FLOAT8(0);
+	float8		y = PG_GETARG_FLOAT8(1);
+	int32		fn = PG_GETARG_INT32(2);
+	bool		request = request_diagnostics(fcinfo, 3);
+	float8		result = 0.0;
+
+	if (!isfinite(x) || !isfinite(y))
+		report_math_domain_error(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
+								 "GQL numeric function requires finite operands", request);
+	switch ((GqlNumericFunc) fn)
+	{
+		case GQL_NUM_FUNC_LOG:
+			if (x <= 0.0 || x == 1.0 || y <= 0.0)
+				report_math_domain_error(ERRCODE_INVALID_ARGUMENT_FOR_LOG,
+										 "invalid argument for logarithm", request);
+			result = log(y) / log(x);
+			break;
+		case GQL_NUM_FUNC_POWER:
+			if (x == 0.0 && y == 0.0)
+				result = 1.0;
+			else if (x == 0.0 && y < 0.0)
+				report_math_domain_error(ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION,
+										 "zero raised to a negative power is undefined", request);
+			else if (x < 0.0 && floor(y) != y)
+				report_math_domain_error(ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION,
+										 "a negative number raised to a non-integer power yields a complex result",
+										 request);
+			else
+			{
+				result = pow(x, y);
+				if (result == 0.0 && x != 0.0)
+					report_float_range_error(false, request);
+			}
+			break;
+		default:
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("invalid GQL binary numeric function")));
+	}
+	if (!isfinite(result))
+		report_float_range_error(true, request);
+	if (result == 0.0)
+		result = 0.0;
+	PG_RETURN_FLOAT8(result);
+}
+
+static void
+report_mod_scale_error(bool request)
+{
+	int			sqlstate = request ? ERRCODE_SYNTAX_ERROR : ERRCODE_INVALID_PARAMETER_VALUE;
+
+	ereport(ERROR,
+			(errcode(sqlstate),
+			 errmsg("GQL MOD function requires exact numeric operands with scale 0"),
+			 request ? gql_status_detail(sqlstate) : 0));
+}
+
+Datum
+pg_gql_property_scalar_exact_int(PG_FUNCTION_ARGS)
+{
+	bytea	   *frame = PG_GETARG_BYTEA_PP(0);
+	bool		request = request_diagnostics(fcinfo, 1);
+	GqlPropertyScalar scalar;
+	Numeric		result;
+
+	gql_decode_property_scalar(frame, &scalar);
+	require_numeric_operand(property_is_numeric(&scalar), request);
+	if (scalar.kind == GQL_PROPERTY_FLOAT)
+		report_mod_scale_error(request);
+	if (scalar.kind == GQL_PROPERTY_INT)
+	{
+		result = int64_to_numeric(scalar.value.integer);
+		PG_FREE_IF_COPY(frame, 0);
+		PG_RETURN_NUMERIC(result);
+	}
+	result = gql_exact_scalar_numeric(&scalar);
+	PG_FREE_IF_COPY(frame, 0);
+	if (DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(result))) != 0)
+		report_mod_scale_error(request);
+	PG_RETURN_NUMERIC(result);
+}
+
+Datum
+pg_gql_numeric_mod(PG_FUNCTION_ARGS)
+{
+	Numeric		left = PG_GETARG_NUMERIC(0);
+	Numeric		right = PG_GETARG_NUMERIC(1);
+	bool		request = request_diagnostics(fcinfo, 2);
+	Numeric		zero;
+	Datum		rem;
+	Datum		result;
+
+	require_finite_exact_operands(left, right, request);
+	if (DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(left))) != 0 ||
+		DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(right))) != 0)
+		report_mod_scale_error(request);
+	zero = int64_to_numeric(0);
+	if (DatumGetBool(DirectFunctionCall2(numeric_eq, NumericGetDatum(right), NumericGetDatum(zero))))
+	{
+		if (request)
+			report_request_division_by_zero();
+		ereport(ERROR,
+				(errcode(ERRCODE_DIVISION_BY_ZERO),
+				 errmsg("division by zero")));
+	}
+	pfree(zero);
+	rem = DirectFunctionCall2(numeric_mod, NumericGetDatum(left), NumericGetDatum(right));
+	result = DirectFunctionCall2(numeric_trunc, rem, Int32GetDatum(0));
+	PG_FREE_IF_COPY(left, 0);
+	PG_FREE_IF_COPY(right, 1);
+	PG_RETURN_DATUM(result);
+}
+
+Datum
+pg_gql_property_scalar_numeric_fn(PG_FUNCTION_ARGS)
+{
+	bytea	   *frame = PG_GETARG_BYTEA_PP(0);
+	int32		fn = PG_GETARG_INT32(1);
+	bool		request = request_diagnostics(fcinfo, 2);
+	GqlPropertyScalar scalar;
+	bytea	   *result = NULL;
+
+	gql_decode_property_scalar(frame, &scalar);
+	require_numeric_operand(property_is_numeric(&scalar), request);
+	if (fn == GQL_NUM_FUNC_ABS)
+	{
+		bool		negative = false;
+
+		if (scalar.kind == GQL_PROPERTY_INT)
+			negative = scalar.value.integer < 0;
+		else if (scalar.kind == GQL_PROPERTY_FLOAT)
+			negative = scalar.value.floating < 0.0 || signbit(scalar.value.floating);
+		else
+		{
+			Numeric		number = gql_exact_scalar_numeric(&scalar);
+			Datum		zero = NumericGetDatum(int64_to_numeric(0));
+
+			negative = DatumGetInt32(DirectFunctionCall2(numeric_cmp,
+														 NumericGetDatum(number), zero)) < 0;
+			pfree(DatumGetPointer(zero));
+			pfree(number);
+		}
+		result = apply_property_sign(scalar, negative, request, request);
+		if (result == NULL)
+			PG_RETURN_BYTEA_P(frame);
+		PG_FREE_IF_COPY(frame, 0);
+		PG_RETURN_BYTEA_P(result);
+	}
+	if (scalar.kind == GQL_PROPERTY_INT)
+		PG_RETURN_BYTEA_P(frame);
+	if (scalar.kind == GQL_PROPERTY_FLOAT)
+	{
+		scalar.value.floating = fn == GQL_NUM_FUNC_FLOOR ?
+			floor(scalar.value.floating) : ceil(scalar.value.floating);
+		if (scalar.value.floating == 0.0)
+			scalar.value.floating = 0.0;
+		result = gql_pack_property_scalar(&scalar);
+	}
+	else
+	{
+		Numeric		number = gql_exact_scalar_numeric(&scalar);
+		Datum		rounded = DirectFunctionCall1(fn == GQL_NUM_FUNC_FLOOR ? numeric_floor : numeric_ceil,
+												  NumericGetDatum(number));
+		Datum		truncated = DirectFunctionCall2(numeric_trunc, rounded, Int32GetDatum(0));
+
+		result = gql_pack_exact_scalar(DatumGetNumeric(truncated));
+		if (DatumGetPointer(truncated) != DatumGetPointer(rounded))
+			pfree(DatumGetPointer(truncated));
+		if (DatumGetPointer(rounded) != (Pointer) number)
+			pfree(DatumGetPointer(rounded));
+		pfree(number);
+	}
 	PG_FREE_IF_COPY(frame, 0);
 	PG_RETURN_BYTEA_P(result);
 }
@@ -5632,11 +5958,18 @@ property_string_trim(const GqlPropertyScalar *value, const GqlPropertyScalar *ch
 	const char *end;
 	const char *trim_chars = NULL;
 	int			trim_len = 0;
+	bool		single_char = (trim_mode & 4) != 0;
 
+	trim_mode &= 3;
 	check_property_string(value, request);
 	if (chars != NULL)
 	{
 		check_property_string(chars, request);
+		if (single_char && chars->value.string.characters != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_TRIM_ERROR),
+					 errmsg("GQL TRIM character string must have length 1"),
+					 request ? gql_status_detail(ERRCODE_TRIM_ERROR) : 0));
 		trim_chars = chars->value.string.bytes;
 		trim_len = chars->value.string.length;
 	}
@@ -5703,6 +6036,27 @@ pg_gql_property_string_trim(PG_FUNCTION_ARGS)
 	if (chars_input != NULL)
 		PG_FREE_IF_COPY(chars_input, 1);
 	PG_RETURN_BYTEA_P(result);
+}
+
+Datum
+pg_gql_string_trim(PG_FUNCTION_ARGS)
+{
+	text	   *input = PG_GETARG_TEXT_PP(0);
+	text	   *chars = PG_GETARG_TEXT_PP(1);
+	int32		trim_mode = PG_GETARG_INT32(2);
+	bool		request = request_diagnostics(fcinfo, 3);
+	bool		single_char = (trim_mode & 4) != 0;
+	PGFunction	fn;
+
+	trim_mode &= 3;
+	if (single_char &&
+		pg_mbstrlen_with_len(VARDATA_ANY(chars), VARSIZE_ANY_EXHDR(chars)) != 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_TRIM_ERROR),
+				 errmsg("GQL TRIM character string must have length 1"),
+				 request ? gql_status_detail(ERRCODE_TRIM_ERROR) : 0));
+	fn = trim_mode == 1 ? ltrim : trim_mode == 2 ? rtrim : btrim;
+	return DirectFunctionCall2(fn, PointerGetDatum(input), PointerGetDatum(chars));
 }
 
 static int

@@ -1574,7 +1574,7 @@ pggql 拡張は、その項目の先頭を `PGGQL_GROUP_MEMBER_PROJECTION` と�
 任意の辺パターン（`G043`～`G045`、必須の完全形3種を除く）、
 直接のノードパターンの代わりに括弧付き経路と隣接する辺（`G047`）、
 ラベルのワイルドカード（`G074`）、ラベル述語（`G111`）、
-`ELEMENT_ID`（`G100`）、`PATH_LENGTH`（`GF04`）、`ELEMENTS`（`GF04` と `GV50`）、`BTRIM`／`LTRIM`／`RTRIM`（`GF05`）、型変換（`GA05`）、
+`ELEMENT_ID`（`G100`）、論理 `XOR`（`GE07`）、拡張数値・三角・対数関数（`GF01`～`GF03`）、`PATH_LENGTH`（`GF04`）、`ELEMENTS`（`GF04` と `GV50`）、`BTRIM`／`LTRIM`／`RTRIM`（`GF05`）、明示形 `TRIM`（`GF06`）、型変換（`GA05`）、
 `DECIMAL`（`GV17`）、`BIGINT`（`GV19`）、明示的な `NOT NULL`（`GV90`）、
 基数接頭辞付きの整数リテラル（`GL01`～`GL03`）、小数点付きの正確数リテラル（`GL04`）、
 書込みの明示的な `FINISH`、書込みとラベル変更、条件付きの
@@ -1624,8 +1624,9 @@ PostgreSQL 19 に一度入ったこの実装は[取り消されている](https:
 **一部**は制約付きで実装済み、**現行範囲で完了**は前節の定義、**未評価**は適合範囲を未精査。
 追跡対象35件は、**現行範囲で完了35件、一部実装0件、未実装0件。規格への完全適合を確認した ID は0件**。
 この集計外では、グラフパターンの [`KEEP`（`G006`、`G007`）](phase_2d_shortest_ja.md#keep-g006-g007)、
-基数接頭辞付き整数リテラル（`GL01`～`GL03`、件数と一般のスカラー式）、および複数文字トリム関数
-`BTRIM`／`LTRIM`／`RTRIM`（`GF05`、U+0000 を含むフレーム文字列を含む）にも対応する。
+基数接頭辞付き整数リテラル（`GL01`～`GL03`、件数と一般のスカラー式）、論理 `XOR`（`GE07`、述語とスカラー式）、
+拡張数値関数（`GF01`：`ABS`、`MOD`、`FLOOR`、`CEIL`／`CEILING`、`SQRT`）、三角関数（`GF02`：`SIN`、`COS`、`TAN`、`COT`、`SINH`、`COSH`、`TANH`、`ASIN`、`ACOS`、`ATAN`、`DEGREES`、`RADIANS`）、対数・指数・べき乗関数（`GF03`：`LN`、`LOG`、`LOG10`、`EXP`、`POWER`）、ならびに複数文字トリム関数
+`BTRIM`／`LTRIM`／`RTRIM`（`GF05`）および明示形 `TRIM([LEADING|TRAILING|BOTH] [trim_char] FROM source)`（`GF06`、いずれも U+0000 を含むフレーム文字列と `22027` 検査を含む）にも対応する。
 `KEEP` は個別の接頭辞がないパスに共通のモードや selector を指定でき、
 読取り・書込みにはパスごとの接頭辞と同じ制限が適用される。
 SQL/PGQ 欄は標準間の対応関係であり、**pggql では全行未実装**。直接対応がない場合は
