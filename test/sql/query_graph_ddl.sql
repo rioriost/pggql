@@ -9593,6 +9593,153 @@ BEGIN
 
     ALTER ROLE CURRENT_USER RESET pg_gql.home_graph;
     PERFORM gql.request('SESSION CLOSE');
+
+    -- GB03, GL05-GL11, GV07, GV12, GV17, GV19, GV23, GV24: Lexical & type Annex D features
+    ASSERT (SELECT array_agg(feature_id ORDER BY character_position, feature_id)
+            FROM gql.flag($gql$// line comment
+RETURN @'a\nb''c' AS s1, @"x\ty""z" AS s2, TRUE AS @`col\name`$gql$))
+           = ARRAY['GB03', 'GL11', 'GL11', 'GL11'];
+    ASSERT (SELECT s1 = 'a\nb''c' AND s2 = 'x\ty"z' AND cn
+            FROM gql.request($gql$// first comment
+RETURN @'a\nb''c' AS s1, // inline comment
+       @"x\ty""z" AS s2,
+       TRUE AS @`col\name` // trailing comment$gql$) AS t(s1 text, s2 text, cn boolean));
+    ASSERT (SELECT array_agg(feature_id ORDER BY character_position, feature_id)
+            FROM gql.flag('RETURN 123m AS a, 1.25M AS b, 1.5e2m AS c, 2E-1M AS d'))
+           = ARRAY['GL05', 'GL05', 'GL06', 'GL06'];
+    ASSERT (SELECT array_agg(feature_id ORDER BY character_position, feature_id)
+            FROM gql.flag('RETURN 1.5f AS a, 2D AS b, 1.5e2F AS c, 2E-1d AS d'))
+           = ARRAY['GL07', 'GL09', 'GL07', 'GL10', 'GL08', 'GL09', 'GL08', 'GL10'];
+    ASSERT (SELECT a = 123 AND b = 1.25 AND c = 150 AND d = 0.2
+               AND f1 = 1.5 AND d1 = 2 AND f2 = 150 AND d2 = 0.2
+            FROM gql.request(
+                'RETURN 123m AS a, -1.25M * -1 AS b, 1.5e2m AS c, 2E-1M AS d, ' ||
+                '1.5f AS f1, 2D AS d1, 1.5e2F AS f2, 2E-1d AS d2'
+            ) AS t(a numeric, b numeric, c numeric, d numeric,
+                   f1 float8, d1 float8, f2 float8, d2 float8));
+    ASSERT (SELECT array_agg(feature_id ORDER BY character_position, feature_id)
+            FROM gql.flag(
+                'RETURN CAST(1 AS INT32) AS a, CAST(2 AS SIGNED INTEGER32) AS b, ' ||
+                'CAST(3 AS INT64) AS c, CAST(4 AS SIGNED INTEGER64) AS d, ' ||
+                'CAST(5 AS BIG INTEGER) AS e, CAST(6 AS SIGNED BIG INTEGER) AS f, ' ||
+                'CAST(7 AS DEC) AS g, CAST(8 AS REAL) AS h, ' ||
+                'CAST(9 AS DOUBLE) AS i, CAST(10 AS DOUBLE PRECISION) AS j, ' ||
+                'CAST(11 AS FLOAT64) AS k'
+            )) = ARRAY['GA05', 'GV07', 'GA05', 'GV07', 'GA05', 'GV12', 'GA05', 'GV12',
+                       'GA05', 'GV19', 'GA05', 'GV19', 'GA05', 'GV17', 'GA05', 'GV23',
+                       'GA05', 'GV23', 'GA05', 'GV23', 'GA05', 'GV24'];
+    ASSERT (SELECT a = 1 AND b = 2 AND c = 3 AND d = 4 AND e = 5 AND f = 6
+               AND g = 7 AND h = 8 AND i = 9 AND j = 10 AND k = 11
+            FROM gql.request(
+                'RETURN CAST(1 AS INT32) AS a, CAST(2 AS SIGNED INTEGER32) AS b, ' ||
+                'CAST(3 AS INT64) AS c, CAST(4 AS SIGNED INTEGER64) AS d, ' ||
+                'CAST(5 AS BIG INTEGER) AS e, CAST(6 AS SIGNED BIG INTEGER) AS f, ' ||
+                'CAST(7 AS DEC) AS g, CAST(8 AS REAL) AS h, ' ||
+                'CAST(9 AS DOUBLE) AS i, CAST(10 AS DOUBLE PRECISION) AS j, ' ||
+                'CAST(11 AS FLOAT64) AS k'
+            ) AS t(a int4, b int4, c int8, d int8, e int8, f int8,
+                   g numeric, h float8, i float8, j float8, k float8));
+
+    -- Batch D1: GV04, GV09, GV18, GV21, GV22, GV30, GV31, GV32
+    ASSERT (SELECT array_agg(feature_id ORDER BY character_position, feature_id)
+            FROM gql.flag(
+                'RETURN CAST(1 AS INT16) AS a, CAST(2 AS INTEGER16) AS b, CAST(3 AS SIGNED INTEGER16) AS c, ' ||
+                'CAST(4 AS SMALLINT) AS d, CAST(5 AS SMALL INTEGER) AS e, CAST(6 AS SIGNED SMALL INTEGER) AS f, ' ||
+                'CAST(7 AS INT(4)) AS g, CAST(8 AS INTEGER(4)) AS h, CAST(9 AS SIGNED INTEGER(4)) AS i, ' ||
+                'CAST(10 AS DECIMAL(8, 2)) AS j, CAST(11 AS DEC(5)) AS k, ' ||
+                'CAST(12 AS FLOAT32) AS l, CAST(13 AS FLOAT(10)) AS m, CAST(14 AS FLOAT(10, 2)) AS n, ' ||
+                'CAST(''a'' AS CHAR) AS o, CAST(''abc'' AS CHAR(3)) AS p, ' ||
+                'CAST(''abc'' AS VARCHAR(10)) AS q, CAST(''abc'' AS STRING(10)) AS r, CAST(''abc'' AS STRING(1, 10)) AS s'
+            )) = ARRAY['GA05', 'GV04', 'GA05', 'GV04', 'GA05', 'GV04',
+                       'GA05', 'GV18', 'GA05', 'GV18', 'GA05', 'GV18',
+                       'GA05', 'GV09', 'GA05', 'GV09', 'GA05', 'GV09',
+                       'GA05', 'GV17', 'GA05', 'GV17',
+                       'GA05', 'GV21', 'GA05', 'GV22', 'GA05', 'GV22',
+                       'GA05', 'GV32', 'GA05', 'GV32',
+                       'GA05', 'GV31', 'GA05', 'GV31', 'GA05', 'GV30', 'GV31'];
+    ASSERT (SELECT a = 1 AND b = 2 AND c = 3 AND d = 4 AND e = 5 AND f = 6
+               AND g = 7 AND h = 8 AND i = 9 AND j = 10.5 AND k = 11
+               AND l = 1.5 AND m = 2.5 AND n = 3.5
+               AND o = 'a' AND p = 'abc' AND q = 'abc' AND r = 'abc' AND s = 'abc'
+            FROM gql.request(
+                'RETURN CAST(1 AS INT16) AS a, CAST(2 AS INTEGER16) AS b, CAST(3 AS SIGNED INTEGER16) AS c, ' ||
+                'CAST(4 AS SMALLINT) AS d, CAST(5 AS SMALL INTEGER) AS e, CAST(6 AS SIGNED SMALL INTEGER) AS f, ' ||
+                'CAST(7 AS INT(4)) AS g, CAST(8 AS INTEGER(4)) AS h, CAST(9 AS SIGNED INTEGER(4)) AS i, ' ||
+                'CAST(10.5 AS DECIMAL(8, 2)) AS j, CAST(11 AS DEC(5)) AS k, ' ||
+                'CAST(1.5 AS FLOAT32) AS l, CAST(2.5 AS FLOAT(10)) AS m, CAST(3.5 AS FLOAT(10, 2)) AS n, ' ||
+                'CAST(''a'' AS CHAR) AS o, CAST(''abc'' AS CHAR(3)) AS p, ' ||
+                'CAST(''abc'' AS VARCHAR(10)) AS q, CAST(''abc'' AS STRING(10)) AS r, CAST(''abc'' AS STRING(1, 10)) AS s'
+            ) AS t(a int4, b int4, c int4, d int4, e int4, f int4,
+                   g int4, h int4, i int4, j numeric, k numeric,
+                   l float8, m float8, n float8,
+                   o text, p text, q text, r text, s text));
+
+    -- Batch B (G110, G112, G113, G114, G115) & Batch C (GF12, GF13, GQ08, GQ19)
+    ASSERT (SELECT array_agg(feature_id ORDER BY feature_id, character_position)
+            FROM gql.flag(
+                'MATCH p = (a)-[e]->(b) YIELD a, e, b, p ' ||
+                'FILTER WHERE e IS DIRECTED AND a IS SOURCE OF e AND b IS DESTINATION OF e ' ||
+                'AND ALL_DIFFERENT(a, b) AND SAME(a, a) AND PROPERTY_EXISTS(a, id) ' ||
+                'RETURN CARDINALITY(p) AS c1, CARDINALITY(ELEMENTS(p)) AS c2, SIZE(NODES(p)) AS s1, ' ||
+                'SIZE(EDGES(p)) AS s2, CARDINALITY([1, 2, 3]) AS c3, SIZE(LIST[1, 2]) AS s3'
+            )) = ARRAY['G004', 'G110', 'G112', 'G112', 'G113', 'G114', 'G115',
+                       'GA09', 'GF04', 'GF12', 'GF12', 'GF12', 'GF13', 'GF13', 'GF13',
+                       'GQ08', 'GQ19', 'GV50', 'GV50', 'GV50',
+                       'PGGQL_PATH_ACCESSORS', 'PGGQL_PATH_ACCESSORS'];
+    PERFORM gql.create_graph('annex_d_bc');
+    PERFORM * FROM gql.execute(
+        'annex_d_bc',
+        $gql$INSERT (a:Person {name: 'Alice', age: 30})-[e:KNOWS {since: 2020}]->(b:Person {name: 'Bob'}) RETURN GRAPH_ID(e)$gql$
+    ) AS t(id gql.graphid);
+    ASSERT (SELECT dir AND NOT not_dir AND a_src AND NOT a_not_src AND b_dst AND NOT b_not_dst
+               AND NOT b_src AND NOT a_dst
+               AND diff_ab AND NOT diff_aa AND same_aa AND NOT same_ab
+               AND has_name AND NOT b_has_age
+               AND card_p = 3 AND card_elems = 3 AND size_nodes = 2 AND size_edges = 1
+               AND card_list = 3 AND size_list = 2 AND empty_card = 0
+            FROM gql.query('annex_d_bc', $gql$
+                MATCH p = (a:Person {name: 'Alice'})-[e]->(b:Person {name: 'Bob'})
+                YIELD a, e, b, p
+                FILTER WHERE e.since = 2020
+                FILTER a.age >= 30
+                RETURN
+                    e IS DIRECTED AS dir,
+                    e IS NOT DIRECTED AS not_dir,
+                    a IS SOURCE OF e AS a_src,
+                    a IS NOT SOURCE OF e AS a_not_src,
+                    b IS DESTINATION OF e AS b_dst,
+                    b IS NOT DESTINATION OF e AS b_not_dst,
+                    b IS SOURCE OF e AS b_src,
+                    a IS DESTINATION OF e AS a_dst,
+                    ALL_DIFFERENT(a, b) AS diff_ab,
+                    ALL_DIFFERENT(a, a) AS diff_aa,
+                    SAME(a, a) AS same_aa,
+                    SAME(a, b) AS same_ab,
+                    PROPERTY_EXISTS(a, name) AS has_name,
+                    PROPERTY_EXISTS(b, age) AS b_has_age,
+                    CARDINALITY(p) AS card_p,
+                    CARDINALITY(ELEMENTS(p)) AS card_elems,
+                    SIZE(NODES(p)) AS size_nodes,
+                    SIZE(EDGES(p)) AS size_edges,
+                    CARDINALITY([10, 20, 30]) AS card_list,
+                    SIZE([10, 20]) AS size_list,
+                    CARDINALITY(LIST[]) AS empty_card
+            $gql$) AS t(
+                dir bool, not_dir bool, a_src bool, a_not_src bool, b_dst bool, b_not_dst bool,
+                b_src bool, a_dst bool,
+                diff_ab bool, diff_aa bool, same_aa bool, same_ab bool,
+                has_name bool, b_has_age bool,
+                card_p int4, card_elems int4, size_nodes int4, size_edges int4,
+                card_list int4, size_list int4, empty_card int4
+            ));
+    -- Verify YIELD restricts RETURN * columns to only yielded variables
+    ASSERT (SELECT (a).id = '1'::gql.graphid
+            FROM gql.query('annex_d_bc', $gql$
+                MATCH (a:Person {name: 'Alice'})-[e]->(b:Person {name: 'Bob'})
+                YIELD a
+                RETURN *
+            $gql$) AS t(a gql.node_value));
+    PERFORM gql.drop_graph('annex_d_bc');
 END $$;
 ROLLBACK;
 

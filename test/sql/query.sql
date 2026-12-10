@@ -1149,10 +1149,7 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = '', detail;
     END;
-    FOR source IN VALUES ($gql$RETURN @'raw\text' AS v$gql$),
-                         ($gql$RETURN @"raw\text" AS v$gql$),
-                         ($gql$RETURN TRUE AS @`raw\name`$gql$),
-                         ('RETURN [1, 2] AS v'),
+    FOR source IN VALUES ('RETURN [1, 2] AS v'),
                          ('RETURN { k: 1 } AS v'),
                          ('RETURN SIZE(1) AS v'),
                          ('RETURN COLLECT_LIST(1) AS v'),
@@ -1162,7 +1159,6 @@ BEGIN
                          ('MATCH ()~[e]~>() RETURN e AS v'),
                          ('RETURN EXISTS { (a) (~) (b) } AS v'),
                          ('INSERT ()~[:Link]~()'),
-                         ('MATCH (n) RETURN PROPERTY_EXISTS(n, p) AS v'),
                          ('RETURN CASE TRUE WHEN IS NOT :: BOOLEAN THEN FALSE END AS v'),
                          ('MATCH ()-[e]->() RETURN CASE e WHEN IS DIRECTED THEN TRUE END AS v'),
                          ('MATCH (n)-[e]->() RETURN CASE n WHEN IS SOURCE OF e THEN TRUE END AS v'),

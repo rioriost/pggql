@@ -1214,6 +1214,8 @@ resolve_ambient_pattern_column(const GqlQuery *query, const char *name, const ch
 	return ref;
 }
 
+static const GqlGraphRef *image_graph(const GqlExpr *expr);
+
 static bool
 resolve_select_input_column(const GqlQuery *query, GqlExpr *expr, Oid graphid)
 {
@@ -1243,7 +1245,10 @@ resolve_select_input_column(const GqlQuery *query, GqlExpr *expr, Oid graphid)
 			break;
 		case GQL_EXPR_GRAPH_ID:
 			expr->type = graphid;
-			valid = node || edge;
+			expr->has_edge_direction = image_graph(input) != NULL &&
+				image_graph(input)->typed_properties;
+			valid = expr->require_node ? node :
+				(expr->require_edge || expr->edge_endpoint != 0) ? edge : (node || edge);
 			break;
 		case GQL_EXPR_ELEMENT_ID:
 			expr->type = TEXTOID;
@@ -1570,6 +1575,21 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 		ereport(ERROR,
 				(errcode(ERRCODE_DATATYPE_MISMATCH),
 				 errmsg("LABELS requires a node variable")));
+	if (expr->kind == GQL_EXPR_GRAPH_ID &&
+		(expr->require_edge || expr->edge_endpoint != 0) &&
+		bindings->entities[expr->binding].node)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("GQL edge predicate requires an edge variable"),
+				 internalerrquery(query->source),
+				 internalerrposition(expr->position)));
+	if (expr->kind == GQL_EXPR_GRAPH_ID && expr->require_node &&
+		!bindings->entities[expr->binding].node)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("GQL node predicate requires a node variable"),
+				 internalerrquery(query->source),
+				 internalerrposition(expr->position)));
 	properties = expr->kind == GQL_EXPR_ELEMENT || expr->kind == GQL_EXPR_PROPERTY;
 	labels = expr->kind == GQL_EXPR_ELEMENT || expr->kind == GQL_EXPR_LABEL ||
 		expr->kind == GQL_EXPR_LABELS || expr->kind == GQL_EXPR_LABELED;
@@ -1637,6 +1657,10 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 			break;
 		case GQL_EXPR_GRAPH_ID:
 			expr->type = graphid;
+			expr->has_edge_direction = bindings->entities[expr->binding].graph != NULL &&
+				bindings->entities[expr->binding].graph->has_edge_direction;
+			if (expr->edge_endpoint != 0 && binding_columns)
+				bindings->entities[expr->binding].endpoints = true;
 			break;
 		case GQL_EXPR_ELEMENT_REFERENCE:
 			bindings->entities[expr->binding].incarnation = true;
@@ -7231,6 +7255,13 @@ expr_is_element_identity(const GqlExpr *expr)
 	return expr->kind == GQL_EXPR_GRAPH_ID || expr->kind == GQL_EXPR_ELEMENT_ID;
 }
 
+static const char *
+graph_id_field(const GqlExpr *expr)
+{
+	return expr->edge_endpoint == 1 ? "source" :
+		expr->edge_endpoint == 2 ? "target" : "id";
+}
+
 static void
 emit_element_id(StringInfo sql, const char *column)
 {
@@ -7565,7 +7596,12 @@ emit_select_input_column(StringInfo sql, GqlQueryPlan *plan, GqlExpr *expr, bool
 			break;
 		}
 		case GQL_EXPR_GRAPH_ID:
-			appendStringInfo(sql, "(%s).id", column);
+			if (expr->edge_endpoint != 0 && expr->has_edge_direction)
+				appendStringInfo(sql,
+								 "(CASE WHEN (%s).directed THEN (%s).%s WHEN (%s).directed IS NOT NULL THEN 0::gql.graphid END)",
+								 column, column, graph_id_field(expr), column);
+			else
+				appendStringInfo(sql, "(%s).%s", column, graph_id_field(expr));
 			break;
 		case GQL_EXPR_ELEMENT_ID:
 		{
@@ -7747,7 +7783,7 @@ emit_expression(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlExpr *ex
 	else
 		name = expr->kind == GQL_EXPR_PROPERTY ? "properties" :
 			expr->kind == GQL_EXPR_LABELS ? "labels" :
-			expr->kind == GQL_EXPR_LABEL ? "label" : "id";
+			expr->kind == GQL_EXPR_LABEL ? "label" : graph_id_field(expr);
 	if (insert_nodes != NULL && expr->binding != 1)
 	{
 		const char *endpoint = insert_endpoint(&query->patterns[0], expr->binding);
@@ -7775,6 +7811,16 @@ emit_expression(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, GqlExpr *ex
 		appendStringInfoChar(sql, ')');
 		if (nullable_binding)
 			appendStringInfoString(sql, " END");
+	}
+	else if (expr->kind == GQL_EXPR_GRAPH_ID && expr->edge_endpoint != 0 &&
+			 expr->has_edge_direction && !path)
+	{
+		char	   *directed = entity_column(query, expr->binding, "directed", path, row_binding);
+
+		appendStringInfo(sql,
+						 "(CASE WHEN %s THEN %s WHEN %s IS NOT NULL THEN 0::gql.graphid END)",
+						 directed, column, directed);
+		pfree(directed);
 	}
 	else
 		appendStringInfoString(sql, column);
@@ -8194,6 +8240,8 @@ equivalent_result_expr(const GqlExpr *left, const GqlExpr *right)
 	if (left->kind == GQL_EXPR_EXISTS)
 		return left == right;
 	if (!same_name(left->variable, right->variable))
+		return false;
+	if (left->kind == GQL_EXPR_GRAPH_ID && left->edge_endpoint != right->edge_endpoint)
 		return false;
 	if (left->kind == GQL_EXPR_LABELED)
 		return left->label_negated == right->label_negated &&
@@ -8720,7 +8768,7 @@ expand_return_star(GqlQuery *query, const GqlBindings *bindings, const int *inhe
 	const char *previous = NULL;
 
 	for (int i = 0; i < bindings->count; i++)
-		if (bindings->entities[i].name != NULL &&
+		if (bindings->entities[i].name != NULL && bindings->entities[i].name[0] != '\x01' &&
 			(!use_unit_return_aggregates(query) || query->nmatch_clauses == 0 ||
 			 bindings->entities[i].ambient_index == 0) &&
 			(inherited == NULL || (inherited[i] < 0 && bindings->entities[i].ambient_column == NULL)))
@@ -8732,14 +8780,23 @@ expand_return_star(GqlQuery *query, const GqlBindings *bindings, const int *inhe
 	{
 		const GqlNodeAlias *alias = lfirst(cell);
 
-		if (inherited == NULL || !alias->inherited)
+		if (alias->name[0] != '\x01' && (inherited == NULL || !alias->inherited))
 			names = lappend(names, unconstify(char *, alias->name));
 	}
 	/* Implicit YIELD exposes whole-path variables, not subpath variables (§16.3). */
 	for (int i = 0; i < query->npatterns; i++)
-		if (query->patterns[i].name != NULL &&
+	{
+		if (query->patterns[i].name != NULL && query->patterns[i].name[0] != '\x01' &&
 			(inherited_paths == NULL || (inherited_paths[i] == NULL && query->patterns[i].ambient_column == NULL)))
 			names = lappend(names, query->patterns[i].name);
+		foreach(cell, query->patterns[i].subpaths)
+		{
+			const GqlSubpath *subpath = lfirst(cell);
+
+			if (subpath->yielded && subpath->name != NULL && subpath->name[0] != '\x01')
+				names = lappend(names, subpath->name);
+		}
+	}
 	if (names == NIL && !query->is_select)
 		ereport(ERROR,
 				(annotation_errcode(query, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
@@ -8752,7 +8809,7 @@ expand_return_star(GqlQuery *query, const GqlBindings *bindings, const int *inhe
 		char	   *name = lfirst(cell);
 		GqlExpr    *expr;
 
-		if (query->is_select && same_name(previous, name))
+		if (same_name(previous, name))
 			continue;
 		previous = name;
 		if (list_length(query->projections) == GQL_QUERY_MAX_COLUMNS)
@@ -10477,8 +10534,8 @@ boolean_program_json_property(const GqlScalarExpr *expr)
 static bool
 boolean_program_identity(const GqlExpr *input)
 {
-	return input->kind == GQL_EXPR_GRAPH_ID && input->source_column == 0 &&
-		input->witness_arg == 0 && input->binding >= 0;
+	return input->kind == GQL_EXPR_GRAPH_ID && input->edge_endpoint == 0 &&
+		input->source_column == 0 && input->witness_arg == 0 && input->binding >= 0;
 }
 
 static bool
@@ -13207,7 +13264,21 @@ emit_packed_property(StringInfo sql, GqlQueryPlan *plan, GqlExpr *expr,
 	}
 	if (expr->kind == GQL_EXPR_GRAPH_ID)
 	{
-		emit_packed_program_column(sql, packed, expr->binding, GQL_FIXED_ID, "id");
+		GqlFixedField field = expr->edge_endpoint == 1 ? GQL_FIXED_SOURCE :
+			expr->edge_endpoint == 2 ? GQL_FIXED_TARGET : GQL_FIXED_ID;
+
+		if (expr->edge_endpoint != 0 && expr->has_edge_direction)
+		{
+			appendStringInfoString(sql, "(CASE WHEN ");
+			emit_packed_program_column(sql, packed, expr->binding, GQL_FIXED_DIRECTED, "directed");
+			appendStringInfoString(sql, " THEN ");
+			emit_packed_program_column(sql, packed, expr->binding, field, graph_id_field(expr));
+			appendStringInfoString(sql, " WHEN ");
+			emit_packed_program_column(sql, packed, expr->binding, GQL_FIXED_DIRECTED, "directed");
+			appendStringInfoString(sql, " IS NOT NULL THEN 0::gql.graphid END)");
+		}
+		else
+			emit_packed_program_column(sql, packed, expr->binding, field, graph_id_field(expr));
 		return true;
 	}
 	if (expr->kind == GQL_EXPR_ELEMENT_ID)
@@ -14104,7 +14175,8 @@ static int
 graph_id_equality_arg(const GqlTest *test)
 {
 	return test->right_expr == NULL && test->comparison == GQL_COMPARE_EQ &&
-		test->left->kind == GQL_EXPR_GRAPH_ID ? test->argument : 0;
+		test->left->kind == GQL_EXPR_GRAPH_ID && test->left->edge_endpoint == 0 ?
+		test->argument : 0;
 }
 
 static void
@@ -15062,6 +15134,7 @@ resolve_write_expr(GqlScalarExpr *expr, GqlQuery *query, GqlBindings *bindings, 
 		{
 			bindings->entities[match].properties |= property;
 			bindings->entities[match].labels |= labels;
+			bindings->entities[match].endpoints |= source->edge_endpoint != 0;
 		}
 	}
 	else if (expr->kind != GQL_SCALAR_CASE_OPERAND)
@@ -16193,8 +16266,8 @@ set_function_can_eliminate_null(const GqlQueryPlan *plan, const GqlExpr *expr)
 	if (!gql_is_vertical_aggregate(expr) || input == NULL)
 		return false;
 	/* A local GRAPH_ID from a required match cannot be null. */
-	return input->kind != GQL_EXPR_GRAPH_ID || input->source_column != 0 ||
-		input->from_ambient || plan->nullable_match;
+	return input->kind != GQL_EXPR_GRAPH_ID || input->edge_endpoint != 0 ||
+		input->source_column != 0 || input->from_ambient || plan->nullable_match;
 }
 
 static bool
@@ -19924,7 +19997,7 @@ emit_write_match_value(StringInfo sql, const GqlExpr *source, const GqlScalarSou
 	bool		property = source->kind == GQL_EXPR_PROPERTY;
 	bool		node_labels = source->kind == GQL_EXPR_LABELS ||
 		(source->kind == GQL_EXPR_LABELED && source->label_node);
-	const char *field = identity ? "id" : property ? "properties" : node_labels ? "labels" : "label";
+	const char *field = identity ? graph_id_field(source) : property ? "properties" : node_labels ? "labels" : "label";
 	int			arg;
 	char	   *column;
 
@@ -19955,7 +20028,10 @@ emit_write_match_value(StringInfo sql, const GqlExpr *source, const GqlScalarSou
 
 	element = insert_elements == NULL ? NULL : &insert_elements[source->binding];
 	arg = element == NULL ? 0 :
-		identity ? element->id_arg : property ? element->properties_arg : element->label_arg;
+		identity ? (source->edge_endpoint == 1 ? (element->source_arg != 0 ? element->source_arg : insert_elements[element->source].id_arg) :
+					source->edge_endpoint == 2 ? (element->target_arg != 0 ? element->target_arg : insert_elements[element->target].id_arg) :
+					element->id_arg) :
+		property ? element->properties_arg : element->label_arg;
 	column = element == NULL ? psprintf("g%d.%s", source->binding, field) : psprintf("$%d", arg);
 	Assert(element == NULL || arg > 0);
 	if (source->type != JSONBOID)
@@ -20000,7 +20076,12 @@ emit_member_reference(StringInfo sql, const GqlExpr *ref, Oid type, bool request
 			pfree(column);
 			break;
 		case GQL_EXPR_GRAPH_ID:
-			appendStringInfo(sql, "%s.id", alias);
+			if (ref->edge_endpoint != 0 && ref->has_edge_direction)
+				appendStringInfo(sql,
+								 "(CASE WHEN %s.directed THEN %s.%s WHEN %s.directed IS NOT NULL THEN 0::gql.graphid END)",
+								 alias, alias, graph_id_field(ref), alias);
+			else
+				appendStringInfo(sql, "%s.%s", alias, graph_id_field(ref));
 			break;
 		case GQL_EXPR_LABEL:
 			appendStringInfo(sql, "%s.label", alias);
@@ -31263,8 +31344,9 @@ fixed_count_shared_leaf(const GqlQuery *query, const GqlBindings *bindings)
 		int			right = pattern->nodes[3].binding;
 
 		if (query->where->kind != GQL_PREDICATE_TEST || test->comparison != GQL_COMPARE_NE ||
-			test->left->kind != GQL_EXPR_GRAPH_ID || test->right_expr == NULL ||
-			test->right_expr->kind != GQL_EXPR_GRAPH_ID)
+			test->left->kind != GQL_EXPR_GRAPH_ID || test->left->edge_endpoint != 0 ||
+			test->right_expr == NULL ||
+			test->right_expr->kind != GQL_EXPR_GRAPH_ID || test->right_expr->edge_endpoint != 0)
 			return false;
 		return (test->left->binding == left && test->right_expr->binding == right) ||
 			(test->left->binding == right && test->right_expr->binding == left);

@@ -602,7 +602,7 @@ Punctuation that cannot start an operand and a `CREATE GRAPH` clause that
 ends without a graph type are also syntax errors.
 A bare `@` or one separated from the opening quote by whitespace or a
 comment is a syntax error. An immediately adjacent `@` and opening quote
-are recognized as the unsupported `GL11` prefix (§21.2).
+introduce a no-escape string literal or delimited identifier (`GL11`, §21.2).
 A `\` outside a quoted sequence or comment is also a syntax error in a
 request; quoted escapes and the direct SQL and Flagger diagnostics are unchanged.
 In supported request syntax, `?` is a syntax error where no questioned path is permitted,
@@ -1556,7 +1556,7 @@ supported contexts described above, not to the full language.
 | `IA012` | [`gql.flag`](#static-flagger) reports selected pggql extensions and the direct SQL legacy grouping alternative with `PGGQL_` IDs, alongside recognized ISO feature use. These are parser checks, not a complete list of extensions or processing alternatives. |
 
 `IA023` defines the line terminator for simple comments, which are optional
-(`GB02`, `GB03`) and not supported. The root catalog route does not require
+(`GB02`, `GB03`); `--` (`GB02`) and `//` (`GB03`) terminated by LF or CRLF are supported. The root catalog route does not require
 constraining graph types, so this audit does not establish their normal
 forms (`IV003`) or preferred names for their descriptors. `gql.request`
 does not execute data modifications (`GD01`). Loading typed properties
@@ -2167,10 +2167,10 @@ and nested result aliases do not count as non-local element references.
 Other tracked features include
 optional edge forms (`G043`–`G045`, not the three core full forms),
 edges adjacent to parenthesized paths instead of direct node patterns (`G047`),
-label wildcards (`G074`), labeled predicates (`G111`),
-`ELEMENT_ID` (`G100`), Boolean `XOR` (`GE07`), advanced numeric, trigonometric, and logarithmic functions (`GF01`–`GF03`), `PATH_LENGTH` (`GF04`), `ELEMENTS` (`GF04` and `GV50`), `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM` (`GF06`), casts
-(`GA05`), `DECIMAL` (`GV17`), `BIGINT` (`GV19`), explicit `NOT NULL` (`GV90`),
-base-prefixed integer literals (`GL01`–`GL03`), exact literals with a decimal point (`GL04`),
+label wildcards (`G074`), directed predicates (`G110`), labeled predicates (`G111`), source/destination predicates (`G112`), `ALL_DIFFERENT` (`G113`), `SAME` (`G114`), `PROPERTY_EXISTS` (`G115`),
+`ELEMENT_ID` (`G100`), Boolean `XOR` (`GE07`), advanced numeric, trigonometric, and logarithmic functions (`GF01`–`GF03`), `PATH_LENGTH` (`GF04`), `ELEMENTS` (`GF04` and `GV50`), `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM` (`GF06`), `CARDINALITY` (`GF12`), `SIZE` (`GF13`), `FILTER` statements (`GQ08`), `MATCH ... YIELD` (`GQ19`), casts
+(`GA05`), `INT16`/`SMALLINT`/`INT32`/`INT(p)`/`INT64`/`BIGINT` (`GV04`, `GV07`, `GV09`, `GV12`, `GV18`, `GV19`), `DECIMAL[(p[,s])]`/`DEC[(p[,s])]` (`GV17`), `FLOAT32`/`FLOAT(p[,s])`/`REAL`/`DOUBLE [PRECISION]`/`FLOAT64` (`GV21`–`GV24`), explicit-length `STRING`/`VARCHAR`/`CHAR` (`GV30`–`GV32`), explicit `NOT NULL` (`GV90`),
+`//` line comments (`GB03`), base-prefixed integer literals (`GL01`–`GL03`), exact literals with a decimal point (`GL04`), suffixed exact and approximate numeric literals (`GL05`–`GL10`), no-escape `@` literals and identifiers (`GL11`),
 explicit write `FINISH`, writes and label changes, conditional graph and
 graph-type DDL, graph management (`GC04`), open graph types (`GG01`),
 and selected closed graph clauses and graph-type DDL (`GG02` and related IDs).
@@ -2226,13 +2226,15 @@ above, and **Unassessed** means the conformance scope has not been checked.
 Of the 35 tracked ISO GQL feature IDs, **all 35 are scoped complete, 0 remain
 partial, and none are unimplemented. None are verified fully conformant**.
 Outside that baseline, graph-pattern [`KEEP` (`G006`, `G007`)](phase_2d_shortest_en.md#keep-g006-g007),
-base-prefixed integer literals (`GL01`–`GL03`, in counts and general scalar expressions),
+`//` line comments (`GB03`), base-prefixed integer literals (`GL01`–`GL03`, in counts and general scalar expressions), suffixed exact and approximate numeric literals (`GL05`–`GL10`), no-escape `@` string literals and delimited identifiers (`GL11`),
+extended numeric and string property type syntax (`GV04`, `GV07`, `GV09`, `GV12`, `GV17`–`GV19`, `GV21`–`GV24`, `GV30`–`GV32`),
+element predicates (`G110`: `IS [NOT] DIRECTED`, `G112`: `IS [NOT] SOURCE|DESTINATION OF`, `G113`: `ALL_DIFFERENT`, `G114`: `SAME`, `G115`: `PROPERTY_EXISTS`),
 Boolean `XOR` (`GE07`, in predicates and scalar value expressions),
 advanced numeric functions (`GF01`: `ABS`, `MOD`, `FLOOR`, `CEIL`/`CEILING`, `SQRT`),
 trigonometric functions (`GF02`: `SIN`, `COS`, `TAN`, `COT`, `SINH`, `COSH`, `TANH`, `ASIN`, `ACOS`, `ATAN`, `DEGREES`, `RADIANS`),
 logarithmic, exponential, and power functions (`GF03`: `LN`, `LOG`, `LOG10`, `EXP`, `POWER`),
-and the multi-character trim functions `BTRIM`/`LTRIM`/`RTRIM` (`GF05`) and explicit `TRIM([LEADING|TRAILING|BOTH] [trim_char] FROM source)` (`GF06`, including
-on framed UTF-8 strings containing U+0000 and `22027` trim-character validation) are also supported. `KEEP` supplies
+the multi-character trim functions `BTRIM`/`LTRIM`/`RTRIM` (`GF05`) and explicit `TRIM([LEADING|TRAILING|BOTH] [trim_char] FROM source)` (`GF06`, including
+on framed UTF-8 strings containing U+0000 and `22027` trim-character validation), and `CARDINALITY` (`GF12`), `SIZE` (`GF13`), `FILTER [WHERE]` statements (`GQ08`), and `MATCH ... YIELD` (`GQ19`) are also supported. `KEEP` supplies
 a common mode or selector for paths without their own
 prefixes, subject to the same read and write limits as per-path prefixes.
 The SQL/PGQ column maps the standards: **pggql implements none of these

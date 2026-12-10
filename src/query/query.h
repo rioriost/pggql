@@ -185,6 +185,7 @@ typedef struct GqlSubpath
 	char	   *name;
 	int			first_node;
 	int			last_node;
+	bool		yielded;
 } GqlSubpath;
 
 typedef struct GqlGraphRef
@@ -279,6 +280,10 @@ typedef struct GqlExpr
 	bool		from_ambient;	/* Read an inherited EXISTS binding, which may be NULL. */
 	bool		exists_run_member;	/* This test uses the preceding run's plan. */
 	bool		exists_outlined;	/* Resolve now, plan the probe SQL at the point of use. */
+	uint8		edge_endpoint;	/* 0 = id, 1 = source, 2 = target, 3 = directed-id for GQL_EXPR_GRAPH_ID. */
+	bool		require_node;
+	bool		require_edge;
+	bool		has_edge_direction;
 } GqlExpr;
 
 static inline bool

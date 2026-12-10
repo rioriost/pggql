@@ -130,7 +130,20 @@ static const struct
 	{TEXTOID, "STRING", "text"},
 	{BOOLOID, "BOOL", "bool"},
 	{INT4OID, "INT", "int4"},
-	{TEXTOID, "VARCHAR", "text"}
+	{INT4OID, "INT32", "int4"},
+	{INT4OID, "INTEGER32", "int4"},
+	{INT8OID, "INT64", "int8"},
+	{INT8OID, "INTEGER64", "int8"},
+	{NUMERICOID, "DEC", "numeric"},
+	{FLOAT8OID, "REAL", "float8"},
+	{FLOAT8OID, "DOUBLE", "float8"},
+	{FLOAT8OID, "FLOAT64", "float8"},
+	{TEXTOID, "VARCHAR", "text"},
+	{INT4OID, "INT16", "int4"},
+	{INT4OID, "INTEGER16", "int4"},
+	{INT4OID, "SMALLINT", "int4"},
+	{FLOAT8OID, "FLOAT32", "float8"},
+	{TEXTOID, "CHAR", "text"}
 };
 
 Oid

@@ -225,7 +225,7 @@ BEGIN
             '{}','integer','42804'),
         ('MATCH WALK (a)-[]->{1}(b) WHERE CAST(b.rank AS INTEGER) = 1 RETURN GRAPH_ID(b)','{}','gql.graphid','0A000'),
         ('MATCH (n) RETURN CAST(n.rank AS DATE)','{}','integer','0A000'),
-        ('MATCH (n) RETURN CAST(n.rank AS DECIMAL(8,2))','{}','numeric','42601'),
+        ('MATCH (n) RETURN CAST(n.rank AS DECIMAL())','{}','numeric','42601'),
         ('MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN CAST(n.rank AS INTEGER)','{}','bigint','42804'),
         ('MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN CAST(n.amount AS DECIMAL)','{}','numeric(8,2)','42804'),
         ('MATCH (n) WHERE GRAPH_ID(n) = 1 RETURN SUM(n.rank)','{}','numeric','42804'),
@@ -762,7 +762,7 @@ BEGIN
         EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
         END;
     END LOOP;
-    FOR payload IN VALUES ('RETURN 1.2_E0'), ('RETURN 1E+_2'), ('RETURN 1E2D'),
+    FOR payload IN VALUES ('RETURN 1.2_E0'), ('RETURN 1E+_2'), ('RETURN 1E2X'),
                           ('RETURN 1 LIMIT 1E0') LOOP
         BEGIN
             PERFORM FROM gql.query(g, payload) AS q(x jsonb);
