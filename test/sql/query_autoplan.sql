@@ -418,6 +418,41 @@ DO $$ BEGIN
 EXCEPTION WHEN program_limit_exceeded THEN
     IF SQLERRM NOT LIKE '%max_states%' THEN RAISE; END IF;
 END $$;
+DO $$
+DECLARE
+    plan_json json;
+BEGIN
+    ASSERT (SELECT bool_and(proparallel = 's')
+            FROM pg_proc
+            WHERE pronamespace = 'gql'::regnamespace
+              AND proname IN ('query', '_graph_storage_version')),
+        'gql.query and storage version check must be parallel safe';
+    ASSERT (SELECT bool_and(p.proparallel = 's')
+            FROM pg_aggregate AS a
+            JOIN pg_proc AS p ON p.oid = a.aggfnoid
+            WHERE p.pronamespace = 'gql'::regnamespace),
+        'all gql vertical aggregates must be parallel safe';
+    ASSERT (SELECT bool_and(a.aggcombinefn <> 0)
+            FROM pg_aggregate AS a
+            JOIN pg_proc AS p ON p.oid = a.aggfnoid
+            WHERE p.pronamespace = 'gql'::regnamespace
+              AND p.proname IN ('_request_sum_numeric', '_request_sum_int4',
+                                '_min_scalar', '_max_scalar',
+                                '_request_min_scalar', '_request_max_scalar')),
+        'gql sum/min/max vertical aggregates must define a parallel combine function';
+
+    EXECUTE 'EXPLAIN (FORMAT JSON) SELECT * FROM gql.query(''cycleplan'', '
+            '''MATCH (n) RETURN GRAPH_ID(n)'', ''{}'', 12) AS q(id gql.graphid)'
+        INTO plan_json;
+    ASSERT (plan_json->0->'Plan'->>'Plan Rows')::integer = 12,
+        'outer SQL support function must estimate max_rows for read-only GQL queries';
+
+    EXECUTE 'EXPLAIN (FORMAT JSON) SELECT * FROM gql.query(''cycleplan'', '
+            '''MATCH (n) RETURN GRAPH_ID(n) LIMIT 5'', ''{}'', 100) AS q(id gql.graphid)'
+        INTO plan_json;
+    ASSERT (plan_json->0->'Plan'->>'Plan Rows')::integer = 5,
+        'outer SQL support function must tighten row estimate using top-level LIMIT';
+END $$;
 SELECT gql.drop_graph('cycleplan') AS dropped \gset
 
 DROP OWNED BY autoplan_reader;

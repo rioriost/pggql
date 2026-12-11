@@ -809,37 +809,17 @@ GRANT SELECT ON gql.graphs TO PUBLIC;
 CREATE FUNCTION gql._lock_graph(pg_catalog.text, pg_catalog.bool DEFAULT false)
 RETURNS pg_catalog.text
 AS 'MODULE_PATHNAME', 'pg_gql_lock_graph'
-LANGUAGE C STABLE PARALLEL RESTRICTED;
+LANGUAGE C STABLE PARALLEL SAFE;
 
 CREATE FUNCTION gql._graph_storage_version(p_graph pg_catalog.text,
     p_require_jsonb pg_catalog.bool DEFAULT false, p_request pg_catalog.bool DEFAULT false)
 RETURNS pg_catalog.text
-LANGUAGE plpgsql STABLE
-SET search_path = pg_catalog, gql, pg_temp
-AS $$
-DECLARE
-    expected_version text;
-    version_count bigint;
-    version_name text;
-BEGIN
-    expected_version := gql._lock_graph(p_graph, p_request);
-    EXECUTE format('SELECT count(*), min(format::text) FROM %I._graph', p_graph)
-        INTO version_count, version_name;
-    IF version_count <> 1 OR version_name IS DISTINCT FROM expected_version THEN
-        RAISE EXCEPTION 'unsupported or missing graph storage version'
-            USING ERRCODE = '55000';
-    END IF;
-    IF p_require_jsonb AND version_name <> 'native-v2' THEN
-        RAISE EXCEPTION 'this operation requires JSONB graph properties'
-            USING ERRCODE = '0A000';
-    END IF;
-    RETURN version_name;
-END;
-$$;
+AS 'MODULE_PATHNAME', 'pg_gql_graph_storage_version'
+LANGUAGE C STABLE PARALLEL SAFE;
 
 CREATE FUNCTION gql._check_graph(p_graph pg_catalog.text, p_require_jsonb pg_catalog.bool DEFAULT false)
 RETURNS pg_catalog.bool
-LANGUAGE sql STABLE
+LANGUAGE sql STABLE PARALLEL SAFE
 SET search_path = pg_catalog, pg_temp
 RETURN gql._graph_storage_version(p_graph, p_require_jsonb) <> 'native-v2';
 
@@ -868,7 +848,12 @@ RETURNS pg_catalog.anyelement
 AS 'MODULE_PATHNAME', 'pg_gql_cure_property'
 LANGUAGE C IMMUTABLE PARALLEL SAFE;
 
-CREATE FUNCTION gql._set_function_operand(pg_catalog.anyelement, pg_catalog.bool DEFAULT false)
+CREATE FUNCTION gql._set_function_operand(pg_catalog.anyelement)
+RETURNS pg_catalog.anyelement
+AS 'MODULE_PATHNAME', 'pg_gql_set_function_operand'
+LANGUAGE C VOLATILE PARALLEL SAFE;
+
+CREATE FUNCTION gql._set_function_operand(pg_catalog.anyelement, pg_catalog.bool)
 RETURNS pg_catalog.anyelement
 AS 'MODULE_PATHNAME', 'pg_gql_set_function_operand'
 LANGUAGE C VOLATILE PARALLEL RESTRICTED;
@@ -876,7 +861,7 @@ LANGUAGE C VOLATILE PARALLEL RESTRICTED;
 CREATE FUNCTION gql._invalid_page_count(pg_catalog.int4, pg_catalog.bool)
 RETURNS pg_catalog.int8
 AS 'MODULE_PATHNAME', 'pg_gql_invalid_page_count'
-LANGUAGE C VOLATILE STRICT PARALLEL RESTRICTED;
+LANGUAGE C VOLATILE STRICT PARALLEL SAFE;
 
 CREATE FUNCTION gql._match_node_labels(pg_catalog.text[], pg_catalog.bytea)
 RETURNS pg_catalog.bool
@@ -1304,12 +1289,14 @@ LANGUAGE C IMMUTABLE PARALLEL SAFE;
 CREATE AGGREGATE gql._min_scalar(pg_catalog.jsonb) (
     SFUNC = gql._min_scalar_trans,
     STYPE = pg_catalog.jsonb,
+    COMBINEFUNC = gql._min_scalar_trans,
     PARALLEL = SAFE
 );
 
 CREATE AGGREGATE gql._max_scalar(pg_catalog.jsonb) (
     SFUNC = gql._max_scalar_trans,
     STYPE = pg_catalog.jsonb,
+    COMBINEFUNC = gql._max_scalar_trans,
     PARALLEL = SAFE
 );
 
@@ -1324,12 +1311,14 @@ RETURN CASE WHEN gql._compare_open_property($1, $2) OPERATOR(pg_catalog.>=) 0 TH
 CREATE AGGREGATE gql._min_scalar(gql.property_scalar) (
     SFUNC = gql._min_scalar_trans,
     STYPE = gql.property_scalar,
+    COMBINEFUNC = gql._min_scalar_trans,
     PARALLEL = SAFE
 );
 
 CREATE AGGREGATE gql._max_scalar(gql.property_scalar) (
     SFUNC = gql._max_scalar_trans,
     STYPE = gql.property_scalar,
+    COMBINEFUNC = gql._max_scalar_trans,
     PARALLEL = SAFE
 );
 
@@ -1346,12 +1335,14 @@ LANGUAGE C IMMUTABLE PARALLEL SAFE;
 CREATE AGGREGATE gql._request_min_scalar(pg_catalog.jsonb) (
     SFUNC = gql._request_min_scalar_trans,
     STYPE = pg_catalog.jsonb,
+    COMBINEFUNC = gql._request_min_scalar_trans,
     PARALLEL = SAFE
 );
 
 CREATE AGGREGATE gql._request_max_scalar(pg_catalog.jsonb) (
     SFUNC = gql._request_max_scalar_trans,
     STYPE = pg_catalog.jsonb,
+    COMBINEFUNC = gql._request_max_scalar_trans,
     PARALLEL = SAFE
 );
 
@@ -1366,12 +1357,14 @@ RETURN CASE WHEN gql._request_sort_scalars($1, $2) OPERATOR(pg_catalog.>=) 0 THE
 CREATE AGGREGATE gql._request_min_scalar(gql.property_scalar) (
     SFUNC = gql._request_min_scalar_trans,
     STYPE = gql.property_scalar,
+    COMBINEFUNC = gql._request_min_scalar_trans,
     PARALLEL = SAFE
 );
 
 CREATE AGGREGATE gql._request_max_scalar(gql.property_scalar) (
     SFUNC = gql._request_max_scalar_trans,
     STYPE = gql.property_scalar,
+    COMBINEFUNC = gql._request_max_scalar_trans,
     PARALLEL = SAFE
 );
 
@@ -1434,6 +1427,11 @@ BEGIN
 END;
 $$;
 
+CREATE FUNCTION gql._query_support(pg_catalog.internal)
+RETURNS pg_catalog.internal
+AS 'MODULE_PATHNAME', 'pg_gql_query_support'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
 CREATE FUNCTION gql.query(
     p_graph pg_catalog.text,
     p_query pg_catalog.text,
@@ -1442,7 +1440,8 @@ CREATE FUNCTION gql.query(
     p_max_states pg_catalog.int4 DEFAULT 100000)
 RETURNS SETOF pg_catalog.record
 AS 'MODULE_PATHNAME', 'pg_gql_query'
-LANGUAGE C STABLE PARALLEL UNSAFE
+LANGUAGE C STABLE PARALLEL SAFE
+SUPPORT gql._query_support
 SET search_path = pg_catalog, gql, pg_temp;
 
 COMMENT ON FUNCTION gql.query(pg_catalog.text, pg_catalog.text, pg_catalog.jsonb, pg_catalog.int4, pg_catalog.int4) IS
@@ -1461,7 +1460,8 @@ CREATE FUNCTION gql.query_typed(
     p_max_states pg_catalog.int4 DEFAULT 100000)
 RETURNS SETOF pg_catalog.record
 AS 'MODULE_PATHNAME', 'pg_gql_query_typed'
-LANGUAGE C STABLE PARALLEL UNSAFE
+LANGUAGE C STABLE PARALLEL SAFE
+SUPPORT gql._query_support
 SET search_path = pg_catalog, gql, pg_temp;
 
 COMMENT ON FUNCTION gql.query_typed(pg_catalog.text, pg_catalog.text, gql.parameter[], pg_catalog.int4, pg_catalog.int4) IS
@@ -1633,7 +1633,7 @@ $$;
 CREATE FUNCTION gql._use_adjacency(pg_catalog.text)
 RETURNS pg_catalog.bool
 AS 'MODULE_PATHNAME', 'pg_gql_use_adjacency'
-LANGUAGE C STABLE STRICT PARALLEL RESTRICTED;
+LANGUAGE C STABLE STRICT PARALLEL SAFE;
 
 CREATE FUNCTION gql._pack_adjacency(gql.graphid[], gql.graphid[])
 RETURNS pg_catalog.bytea
@@ -2040,7 +2040,7 @@ $$;
 
 CREATE FUNCTION gql.nodes(p_graph pg_catalog.text)
 RETURNS TABLE (id gql.graphid, properties pg_catalog.jsonb)
-LANGUAGE plpgsql STABLE
+LANGUAGE plpgsql STABLE PARALLEL SAFE
 SET search_path = pg_catalog, gql, pg_temp
 AS $$
 BEGIN
@@ -2054,7 +2054,7 @@ RETURNS TABLE (
     id gql.graphid, source gql.graphid, target gql.graphid,
     label pg_catalog.text, properties pg_catalog.jsonb
 )
-LANGUAGE plpgsql STABLE
+LANGUAGE plpgsql STABLE PARALLEL SAFE
 SET search_path = pg_catalog, gql, pg_temp
 AS $$
 BEGIN

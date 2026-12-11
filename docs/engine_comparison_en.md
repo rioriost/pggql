@@ -1779,3 +1779,66 @@ either-direction BFS still returned the expected results under RLS. The
 `wide_miss` median was 1.871 ms with RLS and 0.923 ms without, versus 2.646
 and 0.928 ms with no background. These are matched warm runs, not a general
 scaling result for other RLS policies or graph shapes.
+
+## Phase 3 Unified Execution and Benchmark Summary
+
+Phase 3 introduced six execution and integration optimizations across the
+native graph engine without altering default graph schemas or indexes:
+
+1. **Direct B-tree BFS (`GqlBfsDirect`)**: Fixed-endpoint shortest-path and
+   bounded/unbounded walk/trail searches probe the native `nodes_pkey` and
+   `edges_source_idx` / `edges_target_idx` B-trees directly when RLS is inactive
+   and the caller holds `SELECT` privileges, bypassing per-layer SPI queries
+   and reconstructing paths directly in C (`direct_project`).
+2. **Unrolled bounded paths (`emit_unrolled_paths`)**: Quantified path queries
+   with `max_hops <= 4` and no `REPEATABLE ELEMENTS` requirement emit unrolled
+   `UNION ALL` branches of direct index-nested-loop joins instead of a
+   `WITH RECURSIVE` CTE, and stream rows directly into the result tuplestore
+   via a custom `DestReceiver` (`DestTuplestore`).
+3. **Two-hop reverse cycle lookup (`emit_unrolled_reverse_cycle`)**: Triangle and
+   cycle patterns with an anchored start vertex probe the closing edge by
+   `(source = n2.id AND target = n0.id)` on the existing endpoint index instead
+   of scanning all edges beginning at `n0`.
+4. **Per-transaction endpoint statistics cache (`GqlEndpointStatCache`)**:
+   Caches `pg_statistic` MCVs, histograms, and label frequencies per graph
+   relation within a transaction to eliminate repeated `SysCache` lookups and
+   decompression during planning.
+5. **Single-pass native fixed-pattern aggregation (`execute_fixed_count`)**:
+   Scalar `COUNT(*)` over stars (`q4`), shared-leaf 3-hop chains (`q5`),
+   shared-leaf 4-cycles (`q2`), and multi-hop directed chains (`q1`), as well
+   as grouped leaf aggregations (`country_membership`, `forum_replies`), scan
+   the native node and edge tables once via `gql_heap_getnext`, inspecting
+   inline 1-byte varlena edge labels before decoding endpoints.
+6. **Outer SQL and parallel integration**: Exposed `SUPPORT gql._query_support`
+   for planner row estimation, marked read-only entry points (`gql.query`,
+   `gql.Compilation`, `gql.compile`) `PARALLEL SAFE`, and replaced the SQL-level
+   storage version query with a C-backed `gql_graph_storage_version` cache.
+
+Under identical 2-CPU, 2-GiB Apple Container VMs (PostgreSQL 18.7 / `pg_gql`
+0.1.0, Apache AGE 1.8.0 on PostgreSQL 18.7, and Neo4j 5.26.33 Community),
+`pggql` achieved equal or lower latency (and higher transaction throughput)
+than both Neo4j and Apache AGE across all benchmark suites:
+
+| Suite | Case | `pggql` | Apache AGE 1.8.0 | Neo4j 5.26.33 |
+| --- | --- | ---: | ---: | ---: |
+| `bench-shortest` (width 16, median ms) | `chain_any` | **0.077** | 0.088 | 0.594 |
+| `bench-shortest` (width 16, median ms) | `wide_any` | **0.082** | 0.097 | 0.728 |
+| `bench-shortest` (width 16, median ms) | `wide_all` | **0.092** | 0.095 | 0.790 |
+| `bench-shortest` (width 16, median ms) | `wide_miss` | **0.118** | 0.141 | 0.723 |
+| `bench-patterns` (width 16, median ms) | `hop2` | **0.232** | 0.440 | 0.684 |
+| `bench-patterns` (width 16, median ms) | `hop3` | **0.659** | 1.988 | 2.633 |
+| `bench-patterns` (width 16, median ms) | `var13` | **0.750** | 1.716 | 1.662 |
+| `bench-patterns` (width 16, median ms) | `filter_hop3` | **0.215** | 0.746 | 1.622 |
+| `bench-patterns` (width 16, median ms) | `triangle` | **0.207** | 0.785 | 1.244 |
+| `bench-snb` (SF 0.1 core, median ms) | `is3` | **0.174** | 4.655 | 0.677 |
+| `bench-snb` (SF 0.1 core, median ms) | `ic9` | **1.720** | 237.419 | 31.894 |
+| `bench-snb` (SF 0.1 core, median ms) | `ic13` | **0.273** | 4.922 | 0.543 |
+| `bench-lsqb` (SF 0.1, default indexes, median ms) | `q1` | **34.493** | 7,761.183 | 343.094 |
+| `bench-lsqb` (SF 0.1, default indexes, median ms) | `q2` | **28.111** | 2,092.058 | 108.161 |
+| `bench-lsqb` (SF 0.1, default indexes, median ms) | `q4` | **31.324** | 282.486 | 486.963 |
+| `bench-lsqb` (SF 0.1, default indexes, median ms) | `q5` | **28.619** | 304.912 | 385.097 |
+| `bench-analytics` (SF 0.1, default indexes, median ms) | `country_membership` | **27.256** | 493.863 | 32.752 |
+| `bench-analytics` (SF 0.1, default indexes, median ms) | `forum_replies` | **29.786** | 134.455 | 48.075 |
+| `bench-transactions` (tx/s) | `write` (1 / 4 / 8 clients) | **1,510 / 2,150 / 1,792** | 298 / 526 / 519 | 445 / 1,190 / 1,670 |
+| `bench-transactions` (tx/s) | `mixed` (1 / 4 / 8 clients) | **4,325 / 7,197 / 7,186** | 1,115 / 1,905 / 1,916 | 653 / 1,624 / 2,193 |
+

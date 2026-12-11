@@ -8,6 +8,8 @@
 #include "executor/tuptable.h"
 #include "utils/relcache.h"
 
+#include "../record.h"
+
 #if PG_VERSION_NUM != 180007
 #error "pggql native storage requires the audited PostgreSQL 18.7 implementation"
 #endif
@@ -19,6 +21,7 @@ StaticAssertDecl((GQL_NATIVE_TUPLE & (HEAP_NATTS_MASK | HEAP2_XACT_MASK)) == 0,
 
 extern const TupleTableSlotOps GqlTTSOps;
 extern const TableAmRoutine *gql_GetHeapamTableAmRoutine(void);
+extern HeapTuple gql_heap_getnext(TableScanDesc sscan, ScanDirection direction);
 extern uint8 gql_native_check_desc(TupleDesc desc);
 extern void gql_native_check_relation(Relation relation);
 extern void gql_native_check_write(Relation relation);
@@ -41,5 +44,6 @@ extern TupleTableSlot *gql_StorePinnedBufferHeapTuple(HeapTuple tuple,
 													TupleTableSlot *slot, Buffer buffer);
 extern TupleTableSlot *gql_StoreHeapTuple(HeapTuple tuple, TupleTableSlot *slot,
 										bool should_free);
+extern bool gql_native_slot_record_view(TupleTableSlot *slot, GqlRecordView *view);
 
 #endif

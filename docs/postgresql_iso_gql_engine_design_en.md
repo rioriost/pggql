@@ -320,8 +320,9 @@ Relevant research includes Chimera (unified traversal-join planning), LiveGraph,
 | --- | --- | --- |
 | **0. Development Foundation** | PostgreSQL 18 baseline, PGXS packaging, Apple Container build/test environment | Extension installation and C library loading pass regression tests; not evidence of graph correctness |
 | **1. Transactional Storage** | Graph IDs, dedicated node/edge Table AM formats, versioned chunks/delta and compaction, WAL, basic SQL APIs and node/edge RLS | One-to-three-hop traversal, concurrent INSERT/DELETE, RLS, compaction and recovery pass acceptance tests; native-v1 supplies the scoped physical AM baseline |
-| **2. GQL Engine** | Parser, analyzer, IR, graph operators, foundational cost-based optimizer | Fixed/variable-length paths, typed properties, core mutations, and feature-level GQL conformance tests |
-| **3. Advanced Integration** | SQL/PGQ, integrated SQL–graph optimization, parallel traversal, operations support | Mixed queries, replication/PITR, and defined performance targets validated |
+| **2. GQL Engine** | Parser, analyzer, IR, graph operators, foundational cost-based optimizer | Fixed/variable-length paths, typed properties, core mutations, and feature-level GQL conformance tests (§24.2 minimum conformance and all Annex D optional features) |
+| **3. Advanced Integration** | Outer SQL–GQL integration optimization, parallel traversal, large-scale operations, performance verification | Mixed SQL–graph query optimization, parallel traversal, replication/PITR, and verified traversal performance equal to or better than Neo4j and Apache AGE on equivalent graph data |
+| **4. SQL/PGQ Integration** | SQL/PGQ (ISO/IEC 9075-16) syntax/semantics and shared execution with the GQL engine | Unified verification of `GRAPH_TABLE` and SQL/PGQ queries on the shared GQL engine |
 
 Phase 2 includes mixed fixed and quantified segments, multiple quantifiers,
 GQL graph-type DDL and general pattern writes. See the

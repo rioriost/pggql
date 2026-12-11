@@ -21,8 +21,12 @@
 #include "nodes/bitmapset.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
+#include "nodes/supportnodes.h"
+#include "optimizer/cost.h"
+#include "optimizer/optimizer.h"
 #include "parser/parse_oper.h"
 #include "parser/parser.h"
+#include "port/pg_bswap.h"
 #include "tcop/dest.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -32,6 +36,7 @@
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/numeric.h"
 #include "utils/queryenvironment.h"
 #include "utils/rel.h"
 #include "utils/rls.h"
@@ -40,11 +45,13 @@
 #include "utils/tuplesort.h"
 #include "utils/typcache.h"
 
+#include "../native/native.h"
 #include "../storage.h"
 #include "query.h"
 
 PG_FUNCTION_INFO_V1(pg_gql_query);
 PG_FUNCTION_INFO_V1(pg_gql_query_typed);
+PG_FUNCTION_INFO_V1(pg_gql_query_support);
 PG_FUNCTION_INFO_V1(pg_gql_request);
 PG_FUNCTION_INFO_V1(pg_gql_run_exists_probe);
 PG_FUNCTION_INFO_V1(pg_gql_run_initial_page_batches);
@@ -582,10 +589,99 @@ finish_result_sort(Tuplesortstate *sort, TupleDesc desc, SortSupportData *suppor
 	tuplesort_end(sort);
 }
 
+#define GQL_SPI_PLAN_CACHE_SIZE 32
+
+typedef struct GqlCachedSpiPlan
+{
+	char	   *sql;
+	int			nargs;
+	Oid		   *types;
+	uint32		planner_flags;
+	SPIPlanPtr	plan;
+	uint64		last_used;
+} GqlCachedSpiPlan;
+
+static GqlCachedSpiPlan spi_plan_cache[GQL_SPI_PLAN_CACHE_SIZE];
+static uint64 spi_plan_clock = 0;
+
+static SPIPlanPtr
+get_cached_spi_plan(const GqlQueryPlan *plan, const char *sql, int first, int count)
+{
+	int			target = -1;
+	uint64		oldest = PG_UINT64_MAX;
+	uint32		planner_flags = (enable_seqscan ? 1U : 0U) |
+		(enable_indexscan ? 2U : 0U) |
+		(enable_indexonlyscan ? 4U : 0U) |
+		(enable_bitmapscan ? 8U : 0U);
+	SPIPlanPtr	prepared;
+	MemoryContext old_context;
+
+	if (first != 0 || (sql != plan->sql && sql != plan->unrolled_sql) ||
+		plan->dispatch_token != NULL || plan->program_literals ||
+		plan->read_batches != NIL || plan->exists_batches != NIL ||
+		plan->wide_fixed_match || strlen(sql) > 16384 ||
+		strstr(sql, GQL_READ_INPUT) != NULL)
+		return NULL;
+	for (int i = 0; i < GQL_SPI_PLAN_CACHE_SIZE; i++)
+	{
+		GqlCachedSpiPlan *entry = &spi_plan_cache[i];
+
+		if (entry->plan != NULL && entry->nargs == count &&
+			entry->planner_flags == planner_flags &&
+			(count == 0 || memcmp(entry->types, plan->types, count * sizeof(Oid)) == 0) &&
+			strcmp(entry->sql, sql) == 0)
+		{
+			entry->last_used = ++spi_plan_clock;
+			return entry->plan;
+		}
+		if (entry->plan == NULL && target < 0)
+			target = i;
+	}
+	if (target < 0)
+	{
+		for (int i = 0; i < GQL_SPI_PLAN_CACHE_SIZE; i++)
+		{
+			if (spi_plan_cache[i].last_used < oldest)
+			{
+				oldest = spi_plan_cache[i].last_used;
+				target = i;
+			}
+		}
+	}
+	prepared = SPI_prepare_cursor(sql, count, count == 0 ? NULL : plan->types, CURSOR_OPT_PARALLEL_OK);
+	if (prepared == NULL)
+		elog(ERROR, "could not prepare GQL read query");
+	if (SPI_keepplan(prepared) != 0)
+		elog(ERROR, "could not keep GQL read query plan");
+	if (spi_plan_cache[target].plan != NULL)
+	{
+		SPI_freeplan(spi_plan_cache[target].plan);
+		pfree(spi_plan_cache[target].sql);
+		if (spi_plan_cache[target].types != NULL)
+			pfree(spi_plan_cache[target].types);
+	}
+	old_context = MemoryContextSwitchTo(TopMemoryContext);
+	spi_plan_cache[target].sql = pstrdup(sql);
+	spi_plan_cache[target].nargs = count;
+	spi_plan_cache[target].planner_flags = planner_flags;
+	if (count > 0)
+	{
+		spi_plan_cache[target].types = palloc_array(Oid, count);
+		memcpy(spi_plan_cache[target].types, plan->types, count * sizeof(Oid));
+	}
+	else
+		spi_plan_cache[target].types = NULL;
+	MemoryContextSwitchTo(old_context);
+	spi_plan_cache[target].plan = prepared;
+	spi_plan_cache[target].last_used = ++spi_plan_clock;
+	return prepared;
+}
+
 static Portal
 open_query_cursor(GqlQueryPlan *plan, const char *sql, int first, int count)
 {
 	Portal		portal;
+	SPIPlanPtr	cached = get_cached_spi_plan(plan, sql, first, count);
 	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
 
 	PG_TRY();
@@ -594,10 +690,16 @@ open_query_cursor(GqlQueryPlan *plan, const char *sql, int first, int count)
 		if (guc_level != 0)
 			set_config_option("jit", "off", PGC_USERSET, PGC_S_SESSION,
 							  GUC_ACTION_SAVE, true, ERROR, false);
-		portal = SPI_cursor_open_with_args(NULL, sql, count,
-										   count == 0 ? NULL : plan->types + first,
-										   count == 0 ? NULL : plan->values + first,
-										   count == 0 ? NULL : plan->nulls + first, true, 0);
+		if (cached != NULL)
+			portal = SPI_cursor_open(NULL, cached,
+									 count == 0 ? NULL : plan->values + first,
+									 count == 0 ? NULL : plan->nulls + first, true);
+		else
+			portal = SPI_cursor_open_with_args(NULL, sql, count,
+											   count == 0 ? NULL : plan->types + first,
+											   count == 0 ? NULL : plan->values + first,
+											   count == 0 ? NULL : plan->nulls + first, true,
+											   CURSOR_OPT_PARALLEL_OK);
 	}
 	PG_FINALLY();
 	{
@@ -1375,26 +1477,2393 @@ execute_initial_page(GqlQueryPlan *page, bool session_request)
 }
 
 static void
+check_projected_desc(TupleDesc desc, const GqlQueryOutput *projection)
+{
+	if (projection == NULL)
+		return;
+	if (desc->natts != projection->desc->natts || desc->natts > GQL_QUERY_MAX_COLUMNS)
+		elog(ERROR, "unexpected GQL result projection width");
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Oid			type = TupleDescAttr(projection->desc, i)->atttypid;
+
+		if (OidIsValid(projection->casts[i]))
+			type = bms_is_member(i, projection->frame_casts) ? gql_type_oid("property_scalar") : JSONBOID;
+		if (TupleDescAttr(desc, i)->atttypid != type)
+			elog(ERROR, "unexpected SQL carrier for GQL result column %d", i + 1);
+	}
+}
+
+typedef struct GqlResultReceiver
+{
+	DestReceiver pub;
+	GqlResultPage *page;
+	bool		apply_window;
+	GqlQueryOutput *projection;
+	int			rows;
+	bool		checked_desc;
+} GqlResultReceiver;
+
+static void
+result_receiver_startup(DestReceiver *self, int operation, TupleDesc typeinfo)
+{
+	GqlResultReceiver *receiver = (GqlResultReceiver *) self;
+
+	check_projected_desc(typeinfo, receiver->projection);
+	receiver->checked_desc = true;
+}
+
+static bool
+result_receiver_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	GqlResultReceiver *receiver = (GqlResultReceiver *) self;
+
+	if (!receiver->checked_desc)
+	{
+		check_projected_desc(slot->tts_tupleDescriptor, receiver->projection);
+		receiver->checked_desc = true;
+	}
+	if (!receiver->apply_window)
+	{
+		receiver->rows++;
+		check_row_bound(receiver->rows, receiver->page->max_rows);
+	}
+	if (!receiver->apply_window || accept_result_row(receiver->page))
+	{
+		if (receiver->projection != NULL)
+		{
+			Datum		values[GQL_QUERY_MAX_COLUMNS];
+			bool		nulls[GQL_QUERY_MAX_COLUMNS];
+			HeapTuple	tuple;
+
+			slot_getallattrs(slot);
+			memcpy(values, slot->tts_values, slot->tts_tupleDescriptor->natts * sizeof(Datum));
+			memcpy(nulls, slot->tts_isnull, slot->tts_tupleDescriptor->natts * sizeof(bool));
+			tuple = form_projected_tuple(receiver->projection, values, nulls);
+			tuplestore_puttuple(receiver->page->store, tuple);
+			heap_freetuple(tuple);
+		}
+		else
+			tuplestore_puttupleslot(receiver->page->store, slot);
+	}
+	return true;
+}
+
+static void
+result_receiver_noop(DestReceiver *self)
+{
+}
+
+static ParamListInfo
+make_spi_params(const GqlQueryPlan *plan, int first, int count)
+{
+	ParamListInfo parameters;
+
+	if (count <= 0)
+		return NULL;
+	parameters = makeParamList(count);
+	for (int i = 0; i < count; i++)
+	{
+		parameters->params[i].value = plan->values[first + i];
+		parameters->params[i].isnull = plan->nulls[first + i] == 'n';
+		parameters->params[i].pflags = PARAM_FLAG_CONST;
+		parameters->params[i].ptype = plan->types[first + i];
+	}
+	return parameters;
+}
+
+static void
+stream_result_rows(GqlQueryPlan *plan, const char *sql, int first, int count,
+				   GqlResultPage *page, bool apply_window, GqlQueryOutput *projection)
+{
+	GqlResultReceiver receiver = {
+		.pub = {
+			.receiveSlot = result_receiver_receive,
+			.rStartup = result_receiver_startup,
+			.rShutdown = result_receiver_noop,
+			.rDestroy = result_receiver_noop,
+			.mydest = DestTuplestore
+		},
+		.page = page,
+		.apply_window = apply_window,
+		.projection = projection
+	};
+	SPIExecuteOptions options = {
+		.params = make_spi_params(plan, first, count),
+		.read_only = true,
+		.allow_nonatomic = false,
+		.must_return_tuples = true,
+		.tcount = 0,
+		.dest = &receiver.pub,
+		.owner = CurrentResourceOwner
+	};
+	SPIPlanPtr	cached = get_cached_spi_plan(plan, sql, first, count);
+	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
+	int			rc;
+
+	PG_TRY();
+	{
+		if (guc_level != 0)
+			set_config_option("jit", "off", PGC_USERSET, PGC_S_SESSION,
+							  GUC_ACTION_SAVE, true, ERROR, false);
+		if (cached != NULL)
+			rc = SPI_execute_plan_extended(cached, &options);
+		else
+			rc = SPI_execute_extended(sql, &options);
+	}
+	PG_FINALLY();
+	{
+		if (guc_level != 0)
+			AtEOXact_GUC(true, guc_level);
+	}
+	PG_END_TRY();
+	if (rc != SPI_OK_SELECT)
+		elog(ERROR, "could not execute GQL read query");
+}
+
+#define GQL_DIRECT_COUNT_MAX_ID (16 * 1024 * 1024)
+
+static uint16
+register_fixed_count_label(const char *label, const char **req_labels,
+						   Size *req_lens, int *nreq)
+{
+	if (label == NULL)
+		return 0x01;
+	for (int i = 0; i < *nreq; i++)
+		if (strcmp(req_labels[i], label) == 0)
+			return (uint16) (1u << (i + 1));
+	req_labels[*nreq] = label;
+	req_lens[*nreq] = strlen(label);
+	(*nreq)++;
+	return (uint16) (1u << *nreq);
+}
+
+static uint16
+match_fixed_count_labels(Datum labels_datum, const char *const *req_labels,
+						 const Size *req_lens, int nreq)
+{
+	struct varlena *raw = (struct varlena *) DatumGetPointer(labels_datum);
+	ArrayType  *array = VARATT_IS_EXTENDED(raw) ? DatumGetArrayTypeP(labels_datum) : (ArrayType *) raw;
+	int			ndim = ARR_NDIM(array);
+	uint16		mask = 0;
+
+	if (ndim > 0)
+	{
+		int			nelems = ArrayGetNItems(ndim, ARR_DIMS(array));
+		bool		use_fallback = ARR_HASNULL(array);
+
+		if (!use_fallback)
+		{
+			const char *ptr = ARR_DATA_PTR(array);
+
+			for (int i = 0; i < nelems; i++)
+			{
+				const struct varlena *el = (const struct varlena *) ptr;
+				Size		el_len;
+				const char *el_data;
+
+				if (VARATT_IS_COMPRESSED(el))
+				{
+					use_fallback = true;
+					break;
+				}
+				el_len = VARSIZE_ANY_EXHDR(el);
+				el_data = VARDATA_ANY(el);
+				for (int k = 0; k < nreq; k++)
+					if (el_len == req_lens[k] &&
+						(el_len == 0 || memcmp(el_data, req_labels[k], el_len) == 0))
+						mask |= (uint16) (1u << (k + 1));
+				ptr = att_addlength_pointer(ptr, -1, ptr);
+				ptr = (const char *) att_align_nominal(ptr, TYPALIGN_INT);
+			}
+		}
+		if (use_fallback)
+		{
+			Datum	   *elems;
+			bool	   *nulls;
+
+			mask = 0;
+			deconstruct_array_builtin(array, TEXTOID, &elems, &nulls, &nelems);
+			for (int i = 0; i < nelems; i++)
+			{
+				const text *item;
+				Size		el_len;
+				const char *el_data;
+
+				if (nulls[i])
+					continue;
+				item = DatumGetTextPP(elems[i]);
+				el_len = VARSIZE_ANY_EXHDR(item);
+				el_data = VARDATA_ANY(item);
+				for (int k = 0; k < nreq; k++)
+					if (el_len == req_lens[k] &&
+						(el_len == 0 || memcmp(el_data, req_labels[k], el_len) == 0))
+						mask |= (uint16) (1u << (k + 1));
+			}
+			pfree(elems);
+			pfree(nulls);
+		}
+	}
+	if ((Pointer) array != (Pointer) raw)
+		pfree(array);
+	return mask;
+}
+
+static bool
+match_record_labels_bytes(const GqlRecordBytes *labels, const char *const *req_labels,
+						  const Size *req_lens, int nreq, uint16 *mask_out)
+{
+	int32		ndim;
+	int32		dataoffset;
+	int32		nelems;
+	Size		off = 20;
+	uint16		mask = 0;
+
+	if (VARATT_IS_EXTERNAL(labels->datum) || VARATT_IS_COMPRESSED(labels->datum) ||
+		labels->size < 12)
+		return false;
+	memcpy(&ndim, labels->data, sizeof(int32));
+	memcpy(&dataoffset, labels->data + 4, sizeof(int32));
+	if (ndim == 0)
+	{
+		*mask_out = 0;
+		return true;
+	}
+	if (ndim != 1 || dataoffset != 0 || labels->size < 20)
+		return false;
+	memcpy(&nelems, labels->data + 12, sizeof(int32));
+	if (nelems <= 0)
+	{
+		*mask_out = 0;
+		return true;
+	}
+	for (int32 i = 0; i < nelems; i++)
+	{
+		const char *elem;
+		const char *el_data;
+		Size		el_len;
+		Size		el_total;
+
+		if (off >= labels->size)
+			return false;
+		elem = labels->data + off;
+		if (VARATT_IS_1B_E(elem))
+			return false;
+		if (VARATT_IS_1B(elem))
+		{
+			el_total = VARSIZE_1B(elem);
+			if (el_total < VARHDRSZ_SHORT || off + el_total > labels->size)
+				return false;
+			el_data = elem + VARHDRSZ_SHORT;
+			el_len = el_total - VARHDRSZ_SHORT;
+		}
+		else
+		{
+			varattrib_4b word;
+
+			if (labels->size - off < VARHDRSZ)
+				return false;
+			memcpy(&word, elem, VARHDRSZ);
+			if (!VARATT_IS_4B_U(&word))
+				return false;
+			el_total = VARSIZE_4B(&word);
+			if (el_total < VARHDRSZ || off + el_total > labels->size)
+				return false;
+			el_data = elem + VARHDRSZ;
+			el_len = el_total - VARHDRSZ;
+		}
+		for (int k = 0; k < nreq; k++)
+			if (el_len == req_lens[k] &&
+				(el_len == 0 || memcmp(el_data, req_labels[k], el_len) == 0))
+			{
+				mask |= (uint16) (1u << (k + 1));
+				break;
+			}
+		off = TYPEALIGN(sizeof(int32), off + el_total);
+	}
+	*mask_out = mask;
+	return true;
+}
+
+static inline bool
+fast_native_node_header(HeapTuple tuple, int64 *id_out, GqlRecordBytes *labels_out)
+{
+	Size		header = tuple->t_data->t_hoff;
+	const char *data;
+	Size		size;
+	uint8		kind;
+	Size		labels_off;
+	uint64		id_bits;
+	const char *lcursor;
+	Size		lsize;
+
+	if (unlikely(!(tuple->t_data->t_infomask2 & GQL_NATIVE_TUPLE) ||
+				 header != MAXALIGN(SizeofHeapTupleHeader) ||
+				 header >= tuple->t_len))
+		return false;
+	data = (const char *) tuple->t_data + header;
+	size = tuple->t_len - header;
+	kind = (uint8) data[0];
+	labels_off = kind == GQL_NODE_RECORD_V5 ? 25 : 9;
+	if (unlikely(size <= labels_off || !VARATT_IS_1B(data + labels_off) ||
+				 VARATT_IS_1B_E(data + labels_off)))
+		return false;
+	lcursor = data + labels_off;
+	lsize = VARSIZE_1B(lcursor);
+	if (unlikely(lsize <= VARHDRSZ_SHORT || labels_off + lsize >= size))
+		return false;
+	memcpy(&id_bits, data + 1, sizeof(uint64));
+	id_bits = pg_ntoh64(id_bits);
+	if (unlikely(id_bits == 0 || id_bits > PG_INT64_MAX))
+		return false;
+	*id_out = (int64) id_bits;
+	labels_out->datum = lcursor;
+	labels_out->datum_size = lsize;
+	labels_out->data = lcursor + VARHDRSZ_SHORT;
+	labels_out->size = lsize - VARHDRSZ_SHORT;
+	return true;
+}
+
+static inline bool
+fast_native_edge_label(HeapTuple tuple, const char **data_out,
+					   const char **label_ptr_out, Size *label_len_out)
+{
+	Size		header = tuple->t_data->t_hoff;
+	const char *data;
+	Size		size;
+	uint8		kind;
+	Size		label_off;
+	const char *lcursor;
+	Size		lsize;
+
+	if (unlikely(!(tuple->t_data->t_infomask2 & GQL_NATIVE_TUPLE) ||
+				 header != MAXALIGN(SizeofHeapTupleHeader) ||
+				 header >= tuple->t_len))
+		return false;
+	data = (const char *) tuple->t_data + header;
+	size = tuple->t_len - header;
+	kind = (uint8) data[0];
+	label_off = kind == GQL_EDGE_RECORD_V5 ? 42 :
+		(kind == GQL_EDGE_RECORD_V4 ? 26 : 25);
+	if (unlikely(size <= label_off || !VARATT_IS_1B(data + label_off) ||
+				 VARATT_IS_1B_E(data + label_off)))
+		return false;
+	lcursor = data + label_off;
+	lsize = VARSIZE_1B(lcursor);
+	if (unlikely(lsize <= VARHDRSZ_SHORT || label_off + lsize >= size))
+		return false;
+	*data_out = data;
+	*label_ptr_out = lcursor + VARHDRSZ_SHORT;
+	*label_len_out = lsize - VARHDRSZ_SHORT;
+	return true;
+}
+
+static inline void
+fast_native_edge_endpoints(const char *data, int64 *source_out, int64 *target_out)
+{
+	uint64		sbits;
+	uint64		tbits;
+
+	memcpy(&sbits, data + 9, sizeof(uint64));
+	memcpy(&tbits, data + 17, sizeof(uint64));
+	*source_out = (int64) pg_ntoh64(sbits);
+	*target_out = (int64) pg_ntoh64(tbits);
+}
+
+static inline bool
+read_edge_scan_label(TupleTableSlot *slot, GqlRecordView *view, bool *has_view,
+					 const char **label_ptr, Size *label_len,
+					 struct varlena **raw_out, struct varlena **detoasted_out)
+{
+	Datum		label_datum;
+	bool		isnull = false;
+	struct varlena *raw_label;
+	struct varlena *detoasted;
+
+	if (gql_native_slot_record_view(slot, view) &&
+		!VARATT_IS_EXTERNAL(view->label.datum) &&
+		!VARATT_IS_COMPRESSED(view->label.datum))
+	{
+		*has_view = true;
+		*label_ptr = view->label.data;
+		*label_len = view->label.size;
+		*raw_out = NULL;
+		*detoasted_out = NULL;
+		return true;
+	}
+	*has_view = false;
+	label_datum = slot_getattr(slot, 4, &isnull);
+	if (isnull)
+		return false;
+	raw_label = (struct varlena *) DatumGetPointer(label_datum);
+	detoasted = VARATT_IS_EXTENDED(raw_label) ? pg_detoast_datum_packed(raw_label) : raw_label;
+	*label_ptr = VARDATA_ANY(detoasted);
+	*label_len = VARSIZE_ANY_EXHDR(detoasted);
+	*raw_out = raw_label;
+	*detoasted_out = detoasted;
+	return true;
+}
+
+typedef struct GqlLeafAnchorItem
+{
+	int64		bucket;
+	uint32		mult;
+	int32		anchor_id;
+	bool		bucket_isnull;
+} GqlLeafAnchorItem;
+
+typedef struct GqlLeafGroupResult
+{
+	int64		cols[3];
+	bool		isnull[3];
+} GqlLeafGroupResult;
+
+static int
+compare_leaf_anchor_items(const void *lhs, const void *rhs)
+{
+	const GqlLeafAnchorItem *a = (const GqlLeafAnchorItem *) lhs;
+	const GqlLeafAnchorItem *b = (const GqlLeafAnchorItem *) rhs;
+
+	if (a->bucket_isnull != b->bucket_isnull)
+		return a->bucket_isnull ? 1 : -1;
+	if (!a->bucket_isnull && a->bucket != b->bucket)
+		return a->bucket < b->bucket ? -1 : 1;
+	if (a->anchor_id != b->anchor_id)
+		return a->anchor_id < b->anchor_id ? -1 : 1;
+	return 0;
+}
+
+static int
+compare_leaf_group_results(const void *lhs, const void *rhs, void *arg)
+{
+	const GqlLeafGroupResult *a = (const GqlLeafGroupResult *) lhs;
+	const GqlLeafGroupResult *b = (const GqlLeafGroupResult *) rhs;
+	const GqlFixedCountPlan *fc = (const GqlFixedCountPlan *) arg;
+
+	for (int i = 0; i < fc->norder_keys; i++)
+	{
+		int			col = fc->order_col[i];
+		bool		a_null = a->isnull[col];
+		bool		b_null = b->isnull[col];
+
+		if (a_null != b_null)
+			return a_null ? (fc->order_nulls_first[i] ? -1 : 1) :
+				(fc->order_nulls_first[i] ? 1 : -1);
+		if (!a_null && a->cols[col] != b->cols[col])
+		{
+			int			cmp = a->cols[col] < b->cols[col] ? -1 : 1;
+
+			return fc->order_desc[i] ? -cmp : cmp;
+		}
+	}
+	return 0;
+}
+
+typedef struct GqlClosePairBucket
+{
+	uint64		key;
+	uint32		count;
+} GqlClosePairBucket;
+
+static inline void
+add_close_pair_bucket(GqlClosePairBucket **buckets_ptr, uint32 *cap_ptr, uint32 *nkeys_ptr,
+					  uint32 lo, uint32 hi)
+{
+	uint64		key = ((uint64) lo << 32) | (uint64) hi;
+	uint32		cap = *cap_ptr;
+	uint32		mask;
+	GqlClosePairBucket *buckets = *buckets_ptr;
+	uint64		h;
+	uint32		idx;
+
+	if ((*nkeys_ptr + 1) * 2 >= cap)
+	{
+		uint32		new_cap = cap * 2;
+		uint32		new_mask = new_cap - 1;
+		GqlClosePairBucket *new_buckets = palloc0_array(GqlClosePairBucket, new_cap);
+
+		for (uint32 i = 0; i < cap; i++)
+		{
+			if (buckets[i].key != 0)
+			{
+				uint64		nh = buckets[i].key * UINT64CONST(0x9e3779b97f4a7c15);
+				uint32		nidx = (uint32) ((nh ^ (nh >> 32)) & new_mask);
+
+				while (new_buckets[nidx].key != 0)
+					nidx = (nidx + 1) & new_mask;
+				new_buckets[nidx] = buckets[i];
+			}
+		}
+		pfree(buckets);
+		buckets = new_buckets;
+		cap = new_cap;
+		*buckets_ptr = buckets;
+		*cap_ptr = cap;
+	}
+	mask = cap - 1;
+	h = key * UINT64CONST(0x9e3779b97f4a7c15);
+	idx = (uint32) ((h ^ (h >> 32)) & mask);
+	while (buckets[idx].key != 0 && buckets[idx].key != key)
+		idx = (idx + 1) & mask;
+	if (buckets[idx].key == 0)
+	{
+		buckets[idx].key = key;
+		buckets[idx].count = 1;
+		(*nkeys_ptr)++;
+	}
+	else
+		buckets[idx].count++;
+}
+
+static inline uint32
+lookup_close_pair_bucket(const GqlClosePairBucket *buckets, uint32 mask, uint32 lo, uint32 hi)
+{
+	uint64		key = ((uint64) lo << 32) | (uint64) hi;
+	uint64		h = key * UINT64CONST(0x9e3779b97f4a7c15);
+	uint32		idx = (uint32) ((h ^ (h >> 32)) & mask);
+
+	while (buckets[idx].key != 0)
+	{
+		if (buckets[idx].key == key)
+			return buckets[idx].count;
+		idx = (idx + 1) & mask;
+	}
+	return 0;
+}
+
+static bool
+execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
+{
+	const GqlFixedCountPlan *fc = plan->fixed_count;
+	Snapshot	snapshot;
+	MemoryContext caller_context;
+	MemoryContext count_context;
+	Relation	nodes_rel;
+	Relation	edges_rel;
+	TableScanDesc scan;
+	TupleTableSlot *slot;
+	const char *req_labels[GQL_QUERY_MAX_EDGE_TERMS + 1];
+	Size		req_lens[GQL_QUERY_MAX_EDGE_TERMS + 1];
+	int			nreq_labels = 0;
+	uint16		spoke_leaf_bit[GQL_QUERY_MAX_EDGE_TERMS] = {0};
+	Size		spoke_edge_len[GQL_QUERY_MAX_EDGE_TERMS] = {0};
+	uint16		chain_node_bit[GQL_QUERY_MAX_EDGE_TERMS + 1] = {0};
+	Size		chain_edge_len[GQL_QUERY_MAX_EDGE_TERMS] = {0};
+	uint16		leaf_bit = 0;
+	uint16		left_inner_bit = 0;
+	uint16		right_inner_bit = 0;
+	uint16		anchor_bit = 0;
+	uint16		joint_bit = 0;
+	uint16		key_bit = 0;
+	Size		key_prop_len = 0;
+	uint16	   *node_mask;
+	uint32	   *key_slot = NULL;
+	int64	   *key_values = NULL;
+	uint32		nkey_vals = 0;
+	uint32		key_val_cap = 1024;
+	int64		mask_cap;
+	int64		max_node_id = 0;
+	bool		overflow_id = false;
+	int128		sum = 0;
+	int64		total;
+	Datum		value;
+	bool		isnull = false;
+	HeapTuple	tuple;
+
+	if (fc == NULL || output->cast_context != NULL ||
+		(plan->apply_result_window && fc->kind != GQL_FIXED_COUNT_LEAF) ||
+		plan->window.offset_error != GQL_PAGE_COUNT_OK ||
+		plan->window.limit_error != GQL_PAGE_COUNT_OK)
+		return false;
+	if (fc->kind == GQL_FIXED_COUNT_LEAF)
+	{
+		if (output->desc->natts != 3 ||
+			TupleDescAttr(output->desc, 0)->atttypid != INT8OID ||
+			TupleDescAttr(output->desc, 1)->atttypid != INT8OID ||
+			TupleDescAttr(output->desc, 2)->atttypid != INT8OID)
+			return false;
+	}
+	else if (output->desc->natts != 1 ||
+			 TupleDescAttr(output->desc, 0)->atttypid != INT8OID)
+		return false;
+
+	if (fc->kind == GQL_FIXED_COUNT_STAR)
+	{
+		for (int i = 0; i < fc->nspokes; i++)
+		{
+			spoke_edge_len[i] = strlen(fc->spokes[i].edge_label);
+			spoke_leaf_bit[i] = register_fixed_count_label(fc->spokes[i].leaf_label,
+														   req_labels, req_lens, &nreq_labels);
+		}
+	}
+	else if (fc->kind == GQL_FIXED_COUNT_CHAIN)
+	{
+		for (int i = 0; i <= fc->chain_nedges; i++)
+			chain_node_bit[i] = register_fixed_count_label(fc->chain_node_labels[i],
+														   req_labels, req_lens, &nreq_labels);
+		for (int i = 0; i < fc->chain_nedges; i++)
+			chain_edge_len[i] = strlen(fc->chain_edge_labels[i]);
+	}
+	else if (fc->kind == GQL_FIXED_COUNT_LEAF)
+	{
+		leaf_bit = register_fixed_count_label(fc->leaf_node_label,
+											  req_labels, req_lens, &nreq_labels);
+		anchor_bit = register_fixed_count_label(fc->anchor_node_label,
+												req_labels, req_lens, &nreq_labels);
+		if (fc->leaf_nedges == 3)
+			joint_bit = register_fixed_count_label(fc->joint_node_label,
+												   req_labels, req_lens, &nreq_labels);
+		key_bit = register_fixed_count_label(fc->key_node_label,
+											 req_labels, req_lens, &nreq_labels);
+		key_prop_len = strlen(fc->key_property);
+	}
+	else
+	{
+		leaf_bit = register_fixed_count_label(fc->leaf_node_label,
+											  req_labels, req_lens, &nreq_labels);
+		left_inner_bit = register_fixed_count_label(fc->left_inner_label,
+													req_labels, req_lens, &nreq_labels);
+		right_inner_bit = register_fixed_count_label(fc->right_inner_label,
+													 req_labels, req_lens, &nreq_labels);
+	}
+
+	snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
+	nodes_rel = table_open(fc->nodes_oid, AccessShareLock);
+	edges_rel = table_open(fc->edges_oid, AccessShareLock);
+	if (RelationGetNumberOfAttributes(nodes_rel) < 3 ||
+		RelationGetNumberOfAttributes(edges_rel) < 4)
+	{
+		table_close(edges_rel, AccessShareLock);
+		table_close(nodes_rel, AccessShareLock);
+		return false;
+	}
+
+	caller_context = CurrentMemoryContext;
+	count_context = AllocSetContextCreate(caller_context, "GQL fixed count",
+										  ALLOCSET_DEFAULT_SIZES);
+	MemoryContextSwitchTo(count_context);
+
+	mask_cap = Max((int64) nodes_rel->rd_rel->reltuples + 1024, (int64) 65536);
+	if (mask_cap > GQL_DIRECT_COUNT_MAX_ID + 1)
+		mask_cap = GQL_DIRECT_COUNT_MAX_ID + 1;
+	node_mask = palloc0_array(uint16, mask_cap);
+	if (fc->kind == GQL_FIXED_COUNT_LEAF)
+	{
+		key_slot = palloc0_array(uint32, mask_cap);
+		key_values = palloc_array(int64, key_val_cap);
+	}
+
+	slot = table_slot_create(nodes_rel, NULL);
+	scan = table_beginscan(nodes_rel, snapshot, 0, NULL);
+	if (nodes_rel->rd_tableam == gql_GetHeapamTableAmRoutine())
+	{
+		HeapTuple	ntup;
+		uint32		ntick = 0;
+
+		while ((ntup = gql_heap_getnext(scan, ForwardScanDirection)) != NULL)
+		{
+			GqlRecordBytes lbytes;
+			bool		fast_hdr;
+			int64		id;
+			uint16		mask = 0x01;
+
+			if ((++ntick & 4095) == 0)
+				CHECK_FOR_INTERRUPTS();
+			fast_hdr = fast_native_node_header(ntup, &id, &lbytes);
+			if (!fast_hdr)
+			{
+				gql_StoreHeapTuple(ntup, slot, false);
+				id = DatumGetInt64(slot_getattr(slot, 1, &isnull));
+				if (isnull)
+					continue;
+			}
+			if (id <= 0 || id > GQL_DIRECT_COUNT_MAX_ID)
+			{
+				overflow_id = true;
+				break;
+			}
+			if (id >= mask_cap)
+			{
+				int64		new_cap = Min(Max(id + 1, mask_cap * 2), (int64) GQL_DIRECT_COUNT_MAX_ID + 1);
+
+				node_mask = repalloc0_array(node_mask, uint16, mask_cap, new_cap);
+				if (key_slot != NULL)
+					key_slot = repalloc0_array(key_slot, uint32, mask_cap, new_cap);
+				mask_cap = new_cap;
+			}
+			if (nreq_labels > 0)
+			{
+				uint16		label_mask = 0;
+
+				if (fast_hdr &&
+					match_record_labels_bytes(&lbytes, req_labels, req_lens,
+											  nreq_labels, &label_mask))
+					mask |= label_mask;
+				else
+				{
+					Datum		labels_datum;
+
+					if (fast_hdr)
+						gql_StoreHeapTuple(ntup, slot, false);
+					labels_datum = slot_getattr(slot, 3, &isnull);
+					if (!isnull)
+						mask |= match_fixed_count_labels(labels_datum, req_labels, req_lens, nreq_labels);
+				}
+			}
+			if (key_slot != NULL && (mask & key_bit) != 0)
+			{
+				Datum		prop_datum;
+
+				gql_StoreHeapTuple(ntup, slot, false);
+				prop_datum = slot_getattr(slot, 2, &isnull);
+				if (!isnull)
+				{
+					if (TupleDescAttr(RelationGetDescr(nodes_rel), 1)->atttypid != JSONBOID)
+					{
+						bytea	   *prop_map = DatumGetByteaPP(prop_datum);
+						Size		val_size = 0;
+						const char *val_bytes;
+
+						if (VARSIZE_ANY_EXHDR(prop_map) > GQL_MAX_STRING_CHARS)
+						{
+							if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+								pfree(prop_map);
+							overflow_id = true;
+							break;
+						}
+						val_bytes = gql_property_scalar_by_name_view(prop_map, fc->key_property,
+																	 key_prop_len, &val_size);
+						if (val_bytes != NULL)
+						{
+							GqlPropertyScalar scalar;
+							int64		val = 0;
+
+							if (!gql_property_scalar_view(val_bytes, val_size, &scalar))
+							{
+								if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+									pfree(prop_map);
+								overflow_id = true;
+								break;
+							}
+							if (scalar.kind == GQL_PROPERTY_INT)
+								val = scalar.value.integer;
+							else if (scalar.kind == GQL_PROPERTY_EXACT)
+							{
+								Numeric		num = gql_exact_scalar_numeric(&scalar);
+								bool		num_overflow = false;
+
+								if (numeric_is_nan(num) || numeric_is_inf(num) ||
+									DatumGetInt32(DirectFunctionCall1(numeric_min_scale,
+																	  NumericGetDatum(num))) != 0)
+								{
+									pfree(num);
+									if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+										pfree(prop_map);
+									overflow_id = true;
+									break;
+								}
+								val = numeric_int8_opt_error(num, &num_overflow);
+								pfree(num);
+								if (num_overflow)
+								{
+									if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+										pfree(prop_map);
+									overflow_id = true;
+									break;
+								}
+							}
+							else
+							{
+								if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+									pfree(prop_map);
+								overflow_id = true;
+								break;
+							}
+							if (nkey_vals == key_val_cap)
+							{
+								key_val_cap *= 2;
+								key_values = (int64 *) repalloc_huge(key_values,
+																	 (Size) key_val_cap * sizeof(int64));
+							}
+							key_values[nkey_vals++] = val;
+							key_slot[id] = nkey_vals;
+						}
+						if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+							pfree(prop_map);
+					}
+					else
+					{
+						Jsonb	   *jb = DatumGetJsonbP(prop_datum);
+						JsonbValue	jbv;
+
+						if (VARSIZE_ANY_EXHDR(jb) > GQL_MAX_STRING_CHARS)
+						{
+							if ((Pointer) jb != DatumGetPointer(prop_datum))
+								pfree(jb);
+							overflow_id = true;
+							break;
+						}
+						if (getKeyJsonValueFromContainer(&jb->root, fc->key_property,
+														 (int) key_prop_len, &jbv))
+						{
+							if (jbv.type == jbvNumeric)
+							{
+								Numeric		num = jbv.val.numeric;
+								bool		num_overflow = false;
+								int64		val;
+
+								if (numeric_is_nan(num) || numeric_is_inf(num) ||
+									DatumGetInt32(DirectFunctionCall1(numeric_min_scale,
+																	  NumericGetDatum(num))) != 0)
+								{
+									if ((Pointer) jb != DatumGetPointer(prop_datum))
+										pfree(jb);
+									overflow_id = true;
+									break;
+								}
+								val = numeric_int8_opt_error(num, &num_overflow);
+								if (num_overflow)
+								{
+									if ((Pointer) jb != DatumGetPointer(prop_datum))
+										pfree(jb);
+									overflow_id = true;
+									break;
+								}
+								if (nkey_vals == key_val_cap)
+								{
+									key_val_cap *= 2;
+									key_values = (int64 *) repalloc_huge(key_values,
+																		 (Size) key_val_cap * sizeof(int64));
+								}
+								key_values[nkey_vals++] = val;
+								key_slot[id] = nkey_vals;
+							}
+							else if (jbv.type != jbvNull)
+							{
+								if ((Pointer) jb != DatumGetPointer(prop_datum))
+									pfree(jb);
+								overflow_id = true;
+								break;
+							}
+						}
+						if ((Pointer) jb != DatumGetPointer(prop_datum))
+							pfree(jb);
+					}
+				}
+			}
+			node_mask[id] = mask;
+			if (id > max_node_id)
+				max_node_id = id;
+		}
+	}
+	else while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		GqlRecordView view;
+		bool		has_view;
+		int64		id;
+		uint16		mask = 0x01;
+
+		CHECK_FOR_INTERRUPTS();
+		has_view = gql_native_slot_record_view(slot, &view);
+		if (has_view)
+			id = view.id;
+		else
+		{
+			id = DatumGetInt64(slot_getattr(slot, 1, &isnull));
+			if (isnull)
+				continue;
+		}
+		if (id <= 0 || id > GQL_DIRECT_COUNT_MAX_ID)
+		{
+			overflow_id = true;
+			break;
+		}
+		if (id >= mask_cap)
+		{
+			int64		new_cap = Min(Max(id + 1, mask_cap * 2), (int64) GQL_DIRECT_COUNT_MAX_ID + 1);
+
+			node_mask = repalloc0_array(node_mask, uint16, mask_cap, new_cap);
+			if (key_slot != NULL)
+				key_slot = repalloc0_array(key_slot, uint32, mask_cap, new_cap);
+			mask_cap = new_cap;
+		}
+		if (nreq_labels > 0)
+		{
+			uint16		label_mask = 0;
+
+			if (has_view &&
+				match_record_labels_bytes(&view.labels, req_labels, req_lens,
+										  nreq_labels, &label_mask))
+				mask |= label_mask;
+			else
+			{
+				Datum		labels_datum = slot_getattr(slot, 3, &isnull);
+
+				if (!isnull)
+					mask |= match_fixed_count_labels(labels_datum, req_labels, req_lens, nreq_labels);
+			}
+		}
+		if (key_slot != NULL && (mask & key_bit) != 0)
+		{
+			Datum		prop_datum = slot_getattr(slot, 2, &isnull);
+
+			if (!isnull)
+			{
+				if (TupleDescAttr(RelationGetDescr(nodes_rel), 1)->atttypid != JSONBOID)
+				{
+					bytea	   *prop_map = DatumGetByteaPP(prop_datum);
+					Size		val_size = 0;
+					const char *val_bytes;
+
+					if (VARSIZE_ANY_EXHDR(prop_map) > GQL_MAX_STRING_CHARS)
+					{
+						if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+							pfree(prop_map);
+						overflow_id = true;
+						break;
+					}
+					val_bytes = gql_property_scalar_by_name_view(prop_map, fc->key_property,
+																 key_prop_len, &val_size);
+					if (val_bytes != NULL)
+					{
+						GqlPropertyScalar scalar;
+						int64		val = 0;
+
+						if (!gql_property_scalar_view(val_bytes, val_size, &scalar))
+						{
+							if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+								pfree(prop_map);
+							overflow_id = true;
+							break;
+						}
+						if (scalar.kind == GQL_PROPERTY_INT)
+							val = scalar.value.integer;
+						else if (scalar.kind == GQL_PROPERTY_EXACT)
+						{
+							Numeric		num = gql_exact_scalar_numeric(&scalar);
+							bool		num_overflow = false;
+
+							if (numeric_is_nan(num) || numeric_is_inf(num) ||
+								DatumGetInt32(DirectFunctionCall1(numeric_min_scale,
+																  NumericGetDatum(num))) != 0)
+							{
+								pfree(num);
+								if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+									pfree(prop_map);
+								overflow_id = true;
+								break;
+							}
+							val = numeric_int8_opt_error(num, &num_overflow);
+							pfree(num);
+							if (num_overflow)
+							{
+								if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+									pfree(prop_map);
+								overflow_id = true;
+								break;
+							}
+						}
+						else
+						{
+							if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+								pfree(prop_map);
+							overflow_id = true;
+							break;
+						}
+						if (nkey_vals == key_val_cap)
+						{
+							key_val_cap *= 2;
+							key_values = (int64 *) repalloc_huge(key_values,
+																 (Size) key_val_cap * sizeof(int64));
+						}
+						key_values[nkey_vals++] = val;
+						key_slot[id] = nkey_vals;
+					}
+					if ((Pointer) prop_map != DatumGetPointer(prop_datum))
+						pfree(prop_map);
+				}
+				else
+				{
+					Jsonb	   *jb = DatumGetJsonbP(prop_datum);
+					JsonbValue	jbv;
+
+					if (VARSIZE_ANY_EXHDR(jb) > GQL_MAX_STRING_CHARS)
+					{
+						if ((Pointer) jb != DatumGetPointer(prop_datum))
+							pfree(jb);
+						overflow_id = true;
+						break;
+					}
+					if (getKeyJsonValueFromContainer(&jb->root, fc->key_property,
+													 (int) key_prop_len, &jbv))
+					{
+						if (jbv.type == jbvNumeric)
+						{
+							Numeric		num = jbv.val.numeric;
+							bool		num_overflow = false;
+							int64		val;
+
+							if (numeric_is_nan(num) || numeric_is_inf(num) ||
+								DatumGetInt32(DirectFunctionCall1(numeric_min_scale,
+																  NumericGetDatum(num))) != 0)
+							{
+								if ((Pointer) jb != DatumGetPointer(prop_datum))
+									pfree(jb);
+								overflow_id = true;
+								break;
+							}
+							val = numeric_int8_opt_error(num, &num_overflow);
+							if (num_overflow)
+							{
+								if ((Pointer) jb != DatumGetPointer(prop_datum))
+									pfree(jb);
+								overflow_id = true;
+								break;
+							}
+							if (nkey_vals == key_val_cap)
+							{
+								key_val_cap *= 2;
+								key_values = (int64 *) repalloc_huge(key_values,
+																	 (Size) key_val_cap * sizeof(int64));
+							}
+							key_values[nkey_vals++] = val;
+							key_slot[id] = nkey_vals;
+						}
+						else if (jbv.type != jbvNull)
+						{
+							if ((Pointer) jb != DatumGetPointer(prop_datum))
+								pfree(jb);
+							overflow_id = true;
+							break;
+						}
+					}
+					if ((Pointer) jb != DatumGetPointer(prop_datum))
+						pfree(jb);
+				}
+			}
+		}
+		node_mask[id] = mask;
+		if (id > max_node_id)
+			max_node_id = id;
+	}
+	table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+
+	if (overflow_id)
+	{
+		table_close(edges_rel, AccessShareLock);
+		table_close(nodes_rel, AccessShareLock);
+		MemoryContextSwitchTo(caller_context);
+		MemoryContextDelete(count_context);
+		return false;
+	}
+
+	if (fc->kind == GQL_FIXED_COUNT_LEAF)
+	{
+		GqlLeafGroupResult *groups = NULL;
+		uint32		ngroups = 0;
+
+		if (max_node_id > 0)
+		{
+			Size		leaf_edge_len = strlen(fc->leaf_edge_label);
+			Size		mid_edge_len = fc->leaf_nedges == 3 ? strlen(fc->middle_edge_label) : 0;
+			Size		key_edge_len = strlen(fc->key_edge_label);
+			uint32	   *leaf_deg = palloc0_array(uint32, max_node_id + 1);
+			uint32		pair_cap = 4096;
+			uint32		npairs = 0;
+			int32	   *pair_anchor = palloc_array(int32, pair_cap);
+			int32	   *pair_other = palloc_array(int32, pair_cap);
+			uint32		key_edge_cap = fc->leaf_nedges == 3 ? 4096 : 0;
+			uint32		nkey_edges = 0;
+			int32	   *key_edge_joint = fc->leaf_nedges == 3 ? palloc_array(int32, key_edge_cap) : NULL;
+			int32	   *key_edge_node = fc->leaf_nedges == 3 ? palloc_array(int32, key_edge_cap) : NULL;
+			uint32		item_cap = 4096;
+			uint32		nitems = 0;
+			GqlLeafAnchorItem *items;
+
+			slot = table_slot_create(edges_rel, NULL);
+			scan = table_beginscan(edges_rel, snapshot, 0, NULL);
+			if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine())
+			{
+				HeapTuple	etup;
+				uint32		etick = 0;
+
+				while ((etup = gql_heap_getnext(scan, ForwardScanDirection)) != NULL)
+				{
+					const char *edata = NULL;
+					GqlRecordView view;
+					bool		has_view = false;
+					bool		fast_lbl;
+					struct varlena *raw_label = NULL;
+					struct varlena *detoasted = NULL;
+					Size		label_len;
+					const char *label_ptr;
+					bool		match_leaf;
+					bool		match_mid;
+					bool		match_key;
+					int64		source;
+					int64		target;
+
+					if ((++etick & 4095) == 0)
+						CHECK_FOR_INTERRUPTS();
+					fast_lbl = fast_native_edge_label(etup, &edata, &label_ptr, &label_len);
+					if (!fast_lbl)
+					{
+						gql_StoreHeapTuple(etup, slot, false);
+						if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
+												  &raw_label, &detoasted))
+							continue;
+					}
+
+					match_leaf = label_len == leaf_edge_len &&
+						(label_len == 0 || memcmp(label_ptr, fc->leaf_edge_label, label_len) == 0);
+					match_mid = fc->leaf_nedges == 3 && label_len == mid_edge_len &&
+						(label_len == 0 || memcmp(label_ptr, fc->middle_edge_label, label_len) == 0);
+					match_key = label_len == key_edge_len &&
+						(label_len == 0 || memcmp(label_ptr, fc->key_edge_label, label_len) == 0);
+					if (detoasted != raw_label)
+						pfree(detoasted);
+					if (!match_leaf && !match_mid && !match_key)
+						continue;
+
+					if (fast_lbl)
+						fast_native_edge_endpoints(edata, &source, &target);
+					else if (has_view)
+					{
+						source = view.source;
+						target = view.target;
+					}
+					else
+					{
+						source = DatumGetInt64(slot_getattr(slot, 2, &isnull));
+						target = DatumGetInt64(slot_getattr(slot, 3, &isnull));
+					}
+					if (source <= 0 || source > max_node_id ||
+						target <= 0 || target > max_node_id)
+						continue;
+
+					if (match_leaf)
+					{
+						int64		leaf_node = fc->leaf_to_anchor ? source : target;
+						int64		anchor_node = fc->leaf_to_anchor ? target : source;
+
+						if ((node_mask[leaf_node] & leaf_bit) != 0 &&
+							(node_mask[anchor_node] & anchor_bit) != 0)
+							leaf_deg[anchor_node]++;
+					}
+					if (fc->leaf_nedges == 2 && match_key)
+					{
+						int64		anchor_node = fc->to_key ? source : target;
+						int64		key_node = fc->to_key ? target : source;
+
+						if ((node_mask[anchor_node] & anchor_bit) != 0 &&
+							(node_mask[key_node] & key_bit) != 0)
+						{
+							if (npairs == pair_cap)
+							{
+								pair_cap *= 2;
+								pair_anchor = (int32 *) repalloc_huge(pair_anchor, (Size) pair_cap * sizeof(int32));
+								pair_other = (int32 *) repalloc_huge(pair_other, (Size) pair_cap * sizeof(int32));
+							}
+							pair_anchor[npairs] = (int32) anchor_node;
+							pair_other[npairs] = (int32) key_node;
+							npairs++;
+						}
+					}
+					else if (fc->leaf_nedges == 3)
+					{
+						if (match_mid)
+						{
+							int64		anchor_node = fc->anchor_to_joint ? source : target;
+							int64		joint_node = fc->anchor_to_joint ? target : source;
+
+							if ((node_mask[anchor_node] & anchor_bit) != 0 &&
+								(node_mask[joint_node] & joint_bit) != 0)
+							{
+								if (npairs == pair_cap)
+								{
+									pair_cap *= 2;
+									pair_anchor = (int32 *) repalloc_huge(pair_anchor, (Size) pair_cap * sizeof(int32));
+									pair_other = (int32 *) repalloc_huge(pair_other, (Size) pair_cap * sizeof(int32));
+								}
+								pair_anchor[npairs] = (int32) anchor_node;
+								pair_other[npairs] = (int32) joint_node;
+								npairs++;
+							}
+						}
+						if (match_key)
+						{
+							int64		joint_node = fc->to_key ? source : target;
+							int64		key_node = fc->to_key ? target : source;
+
+							if ((node_mask[joint_node] & joint_bit) != 0 &&
+								(node_mask[key_node] & key_bit) != 0)
+							{
+								if (nkey_edges == key_edge_cap)
+								{
+									key_edge_cap *= 2;
+									key_edge_joint = (int32 *) repalloc_huge(key_edge_joint,
+																			 (Size) key_edge_cap * sizeof(int32));
+									key_edge_node = (int32 *) repalloc_huge(key_edge_node,
+																			(Size) key_edge_cap * sizeof(int32));
+								}
+								key_edge_joint[nkey_edges] = (int32) joint_node;
+								key_edge_node[nkey_edges] = (int32) key_node;
+								nkey_edges++;
+							}
+						}
+					}
+				}
+			}
+			else while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+			{
+				GqlRecordView view;
+				bool		has_view;
+				struct varlena *raw_label;
+				struct varlena *detoasted;
+				Size		label_len;
+				const char *label_ptr;
+				bool		match_leaf;
+				bool		match_mid;
+				bool		match_key;
+				int64		source;
+				int64		target;
+
+				CHECK_FOR_INTERRUPTS();
+				if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
+										  &raw_label, &detoasted))
+					continue;
+
+				match_leaf = label_len == leaf_edge_len &&
+					(label_len == 0 || memcmp(label_ptr, fc->leaf_edge_label, label_len) == 0);
+				match_mid = fc->leaf_nedges == 3 && label_len == mid_edge_len &&
+					(label_len == 0 || memcmp(label_ptr, fc->middle_edge_label, label_len) == 0);
+				match_key = label_len == key_edge_len &&
+					(label_len == 0 || memcmp(label_ptr, fc->key_edge_label, label_len) == 0);
+				if (detoasted != raw_label)
+					pfree(detoasted);
+				if (!match_leaf && !match_mid && !match_key)
+					continue;
+
+				if (has_view)
+				{
+					source = view.source;
+					target = view.target;
+				}
+				else
+				{
+					source = DatumGetInt64(slot_getattr(slot, 2, &isnull));
+					target = DatumGetInt64(slot_getattr(slot, 3, &isnull));
+				}
+				if (source <= 0 || source > max_node_id ||
+					target <= 0 || target > max_node_id)
+					continue;
+
+				if (match_leaf)
+				{
+					int64		leaf_node = fc->leaf_to_anchor ? source : target;
+					int64		anchor_node = fc->leaf_to_anchor ? target : source;
+
+					if ((node_mask[leaf_node] & leaf_bit) != 0 &&
+						(node_mask[anchor_node] & anchor_bit) != 0)
+						leaf_deg[anchor_node]++;
+				}
+				if (fc->leaf_nedges == 2 && match_key)
+				{
+					int64		anchor_node = fc->to_key ? source : target;
+					int64		key_node = fc->to_key ? target : source;
+
+					if ((node_mask[anchor_node] & anchor_bit) != 0 &&
+						(node_mask[key_node] & key_bit) != 0)
+					{
+						if (npairs == pair_cap)
+						{
+							pair_cap *= 2;
+							pair_anchor = (int32 *) repalloc_huge(pair_anchor, (Size) pair_cap * sizeof(int32));
+							pair_other = (int32 *) repalloc_huge(pair_other, (Size) pair_cap * sizeof(int32));
+						}
+						pair_anchor[npairs] = (int32) anchor_node;
+						pair_other[npairs] = (int32) key_node;
+						npairs++;
+					}
+				}
+				else if (fc->leaf_nedges == 3)
+				{
+					if (match_mid)
+					{
+						int64		anchor_node = fc->anchor_to_joint ? source : target;
+						int64		joint_node = fc->anchor_to_joint ? target : source;
+
+						if ((node_mask[anchor_node] & anchor_bit) != 0 &&
+							(node_mask[joint_node] & joint_bit) != 0)
+						{
+							if (npairs == pair_cap)
+							{
+								pair_cap *= 2;
+								pair_anchor = (int32 *) repalloc_huge(pair_anchor, (Size) pair_cap * sizeof(int32));
+								pair_other = (int32 *) repalloc_huge(pair_other, (Size) pair_cap * sizeof(int32));
+							}
+							pair_anchor[npairs] = (int32) anchor_node;
+							pair_other[npairs] = (int32) joint_node;
+							npairs++;
+						}
+					}
+					if (match_key)
+					{
+						int64		joint_node = fc->to_key ? source : target;
+						int64		key_node = fc->to_key ? target : source;
+
+						if ((node_mask[joint_node] & joint_bit) != 0 &&
+							(node_mask[key_node] & key_bit) != 0)
+						{
+							if (nkey_edges == key_edge_cap)
+							{
+								key_edge_cap *= 2;
+								key_edge_joint = (int32 *) repalloc_huge(key_edge_joint,
+																		 (Size) key_edge_cap * sizeof(int32));
+								key_edge_node = (int32 *) repalloc_huge(key_edge_node,
+																		(Size) key_edge_cap * sizeof(int32));
+							}
+							key_edge_joint[nkey_edges] = (int32) joint_node;
+							key_edge_node[nkey_edges] = (int32) key_node;
+							nkey_edges++;
+						}
+					}
+				}
+			}
+			table_endscan(scan);
+			ExecDropSingleTupleTableSlot(slot);
+
+			items = palloc_array(GqlLeafAnchorItem, item_cap);
+			if (fc->leaf_nedges == 2)
+			{
+				for (uint32 i = 0; i < npairs; i++)
+				{
+					int32		anchor_id = pair_anchor[i];
+					uint32		deg = leaf_deg[anchor_id];
+					int32		key_id;
+					uint32		kslot;
+
+					if (deg == 0)
+						continue;
+					key_id = pair_other[i];
+					kslot = key_slot[key_id];
+					if (nitems == item_cap)
+					{
+						item_cap *= 2;
+						items = (GqlLeafAnchorItem *) repalloc_huge(items,
+																	(Size) item_cap * sizeof(GqlLeafAnchorItem));
+					}
+					items[nitems].bucket = kslot > 0 ? key_values[kslot - 1] : 0;
+					items[nitems].mult = deg;
+					items[nitems].anchor_id = anchor_id;
+					items[nitems].bucket_isnull = (kslot == 0);
+					nitems++;
+				}
+			}
+			else if (nkey_edges > 0 && npairs > 0)
+			{
+				int32	   *joint_head = palloc_array(int32, max_node_id + 1);
+				int32	   *key_next = palloc_array(int32, nkey_edges);
+
+				memset(joint_head, -1, (Size) (max_node_id + 1) * sizeof(int32));
+				for (uint32 e = 0; e < nkey_edges; e++)
+				{
+					int32		j = key_edge_joint[e];
+
+					key_next[e] = joint_head[j];
+					joint_head[j] = (int32) e;
+				}
+				for (uint32 i = 0; i < npairs; i++)
+				{
+					int32		anchor_id = pair_anchor[i];
+					uint32		deg = leaf_deg[anchor_id];
+					int32		joint_id;
+
+					if (deg == 0)
+						continue;
+					joint_id = pair_other[i];
+					for (int32 e = joint_head[joint_id]; e >= 0; e = key_next[e])
+					{
+						int32		key_id = key_edge_node[e];
+						uint32		kslot = key_slot[key_id];
+
+						if (nitems == item_cap)
+						{
+							item_cap *= 2;
+							items = (GqlLeafAnchorItem *) repalloc_huge(items,
+																		(Size) item_cap * sizeof(GqlLeafAnchorItem));
+						}
+						items[nitems].bucket = kslot > 0 ? key_values[kslot - 1] : 0;
+						items[nitems].mult = deg;
+						items[nitems].anchor_id = anchor_id;
+						items[nitems].bucket_isnull = (kslot == 0);
+						nitems++;
+					}
+				}
+			}
+
+			if (nitems > 0)
+			{
+				uint32		group_cap = 256;
+				uint32		idx = 0;
+
+				qsort(items, nitems, sizeof(GqlLeafAnchorItem), compare_leaf_anchor_items);
+				groups = palloc_array(GqlLeafGroupResult, group_cap);
+				while (idx < nitems)
+				{
+					bool		b_isnull = items[idx].bucket_isnull;
+					int64		b_val = items[idx].bucket;
+					int128		path_sum = 0;
+					int64		entity_count = 0;
+					int32		prev_anchor = -1;
+
+					while (idx < nitems &&
+						   items[idx].bucket_isnull == b_isnull &&
+						   (b_isnull || items[idx].bucket == b_val))
+					{
+						path_sum += items[idx].mult;
+						if (path_sum > PG_INT64_MAX)
+							ereport(ERROR,
+									(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+									 errmsg("bigint out of range")));
+						if (items[idx].anchor_id != prev_anchor)
+						{
+							entity_count++;
+							prev_anchor = items[idx].anchor_id;
+						}
+						idx++;
+					}
+					if (ngroups == group_cap)
+					{
+						group_cap *= 2;
+						groups = (GqlLeafGroupResult *) repalloc_huge(groups,
+																	  (Size) group_cap * sizeof(GqlLeafGroupResult));
+					}
+					groups[ngroups].cols[fc->key_col] = b_val;
+					groups[ngroups].isnull[fc->key_col] = b_isnull;
+					groups[ngroups].cols[fc->count_col] = (int64) path_sum;
+					groups[ngroups].isnull[fc->count_col] = false;
+					groups[ngroups].cols[fc->entity_col] = entity_count;
+					groups[ngroups].isnull[fc->entity_col] = false;
+					ngroups++;
+				}
+				if (fc->norder_keys > 0 && ngroups > 1)
+					qsort_arg(groups, ngroups, sizeof(GqlLeafGroupResult),
+							  compare_leaf_group_results, (void *) fc);
+			}
+		}
+
+		table_close(edges_rel, AccessShareLock);
+		table_close(nodes_rel, AccessShareLock);
+		MemoryContextSwitchTo(caller_context);
+		if (ngroups > 0)
+		{
+			int64		start_idx = plan->window.offset > 0 ? plan->window.offset : 0;
+			int64		remaining = plan->window.limit;
+			int64		emitted = 0;
+
+			for (int64 g = start_idx; g < (int64) ngroups; g++)
+			{
+				Datum		values[3];
+
+				if (remaining == 0)
+					break;
+				if (remaining > 0)
+					remaining--;
+				emitted++;
+				check_row_bound(emitted, output->page.max_rows);
+				values[0] = Int64GetDatum(groups[g].cols[0]);
+				values[1] = Int64GetDatum(groups[g].cols[1]);
+				values[2] = Int64GetDatum(groups[g].cols[2]);
+				tuple = heap_form_tuple(output->desc, values, groups[g].isnull);
+				tuplestore_puttuple(output->page.store, tuple);
+				heap_freetuple(tuple);
+			}
+		}
+		MemoryContextDelete(count_context);
+		return true;
+	}
+
+	if (max_node_id > 0 && fc->kind == GQL_FIXED_COUNT_STAR)
+	{
+		int			nspokes = fc->nspokes;
+		uint32	   *hub_slot = palloc0_array(uint32, max_node_id + 1);
+		uint32		hub_cap = 4096;
+		uint32		nhubs = 0;
+		uint32	   *hub_counts = palloc_array(uint32, (Size) hub_cap * nspokes);
+
+		slot = table_slot_create(edges_rel, NULL);
+		scan = table_beginscan(edges_rel, snapshot, 0, NULL);
+		if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine())
+		{
+			HeapTuple	etup;
+			uint32		etick = 0;
+
+			while ((etup = gql_heap_getnext(scan, ForwardScanDirection)) != NULL)
+			{
+				const char *edata = NULL;
+				GqlRecordView view;
+				bool		has_view = false;
+				bool		fast_lbl;
+				struct varlena *raw_label = NULL;
+				struct varlena *detoasted = NULL;
+				Size		label_len;
+				const char *label_ptr;
+				int64		source = 0;
+				int64		target = 0;
+				bool		endpoints_loaded = false;
+
+				if ((++etick & 4095) == 0)
+					CHECK_FOR_INTERRUPTS();
+				fast_lbl = fast_native_edge_label(etup, &edata, &label_ptr, &label_len);
+				if (!fast_lbl)
+				{
+					gql_StoreHeapTuple(etup, slot, false);
+					if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
+											  &raw_label, &detoasted))
+						continue;
+					if (has_view)
+					{
+						source = view.source;
+						target = view.target;
+						endpoints_loaded = true;
+					}
+				}
+				for (int i = 0; i < nspokes; i++)
+				{
+					int64		hub_id;
+					int64		leaf_id;
+					uint32		h;
+
+					if (label_len != spoke_edge_len[i] ||
+						(label_len > 0 && memcmp(label_ptr, fc->spokes[i].edge_label, label_len) != 0))
+						continue;
+					if (!endpoints_loaded)
+					{
+						if (fast_lbl)
+							fast_native_edge_endpoints(edata, &source, &target);
+						else
+						{
+							source = DatumGetInt64(slot_getattr(slot, 2, &isnull));
+							target = DatumGetInt64(slot_getattr(slot, 3, &isnull));
+						}
+						endpoints_loaded = true;
+					}
+					hub_id = fc->spokes[i].incoming ? target : source;
+					leaf_id = fc->spokes[i].incoming ? source : target;
+					if (hub_id <= 0 || hub_id > max_node_id ||
+						leaf_id <= 0 || leaf_id > max_node_id)
+						continue;
+					if ((node_mask[leaf_id] & spoke_leaf_bit[i]) == 0 ||
+						(node_mask[hub_id] & 0x01) == 0)
+						continue;
+					h = hub_slot[hub_id];
+					if (h == 0)
+					{
+						if (nhubs == hub_cap)
+						{
+							hub_cap *= 2;
+							hub_counts = (uint32 *) repalloc_huge(hub_counts,
+																  (Size) hub_cap * nspokes * sizeof(uint32));
+						}
+						h = ++nhubs;
+						hub_slot[hub_id] = h;
+						memset(&hub_counts[(Size) (h - 1) * nspokes], 0, nspokes * sizeof(uint32));
+					}
+					hub_counts[(Size) (h - 1) * nspokes + i]++;
+				}
+				if (detoasted != raw_label)
+					pfree(detoasted);
+			}
+		}
+		else while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+		{
+			GqlRecordView view;
+			bool		has_view;
+			struct varlena *raw_label;
+			struct varlena *detoasted;
+			Size		label_len;
+			const char *label_ptr;
+			int64		source = 0;
+			int64		target = 0;
+			bool		endpoints_loaded = false;
+
+			CHECK_FOR_INTERRUPTS();
+			if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
+									  &raw_label, &detoasted))
+				continue;
+			if (has_view)
+			{
+				source = view.source;
+				target = view.target;
+				endpoints_loaded = true;
+			}
+
+			for (int i = 0; i < nspokes; i++)
+			{
+				int64		hub_id;
+				int64		leaf_id;
+				uint32		h;
+
+				if (label_len != spoke_edge_len[i] ||
+					(label_len > 0 && memcmp(label_ptr, fc->spokes[i].edge_label, label_len) != 0))
+					continue;
+				if (!endpoints_loaded)
+				{
+					source = DatumGetInt64(slot_getattr(slot, 2, &isnull));
+					target = DatumGetInt64(slot_getattr(slot, 3, &isnull));
+					endpoints_loaded = true;
+				}
+				hub_id = fc->spokes[i].incoming ? target : source;
+				leaf_id = fc->spokes[i].incoming ? source : target;
+				if (hub_id <= 0 || hub_id > max_node_id ||
+					leaf_id <= 0 || leaf_id > max_node_id)
+					continue;
+				if ((node_mask[leaf_id] & spoke_leaf_bit[i]) == 0 ||
+					(node_mask[hub_id] & 0x01) == 0)
+					continue;
+				h = hub_slot[hub_id];
+				if (h == 0)
+				{
+					if (nhubs == hub_cap)
+					{
+						hub_cap *= 2;
+						hub_counts = (uint32 *) repalloc_huge(hub_counts,
+															  (Size) hub_cap * nspokes * sizeof(uint32));
+					}
+					h = ++nhubs;
+					hub_slot[hub_id] = h;
+					memset(&hub_counts[(Size) (h - 1) * nspokes], 0, nspokes * sizeof(uint32));
+				}
+				hub_counts[(Size) (h - 1) * nspokes + i]++;
+			}
+			if (detoasted != raw_label)
+				pfree(detoasted);
+		}
+		table_endscan(scan);
+		ExecDropSingleTupleTableSlot(slot);
+
+		for (uint32 h = 0; h < nhubs; h++)
+		{
+			const uint32 *c = &hub_counts[(Size) h * nspokes];
+			int128		prod = c[0];
+
+			if (prod == 0)
+				continue;
+			for (int i = 1; i < nspokes; i++)
+			{
+				if (c[i] == 0)
+				{
+					prod = 0;
+					break;
+				}
+				prod *= c[i];
+			}
+			sum += prod;
+			if (sum > PG_INT64_MAX)
+				ereport(ERROR,
+						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						 errmsg("bigint out of range")));
+		}
+	}
+	else if (max_node_id > 0 && fc->kind == GQL_FIXED_COUNT_CHAIN)
+	{
+		int			nsteps = fc->chain_nedges;
+		int64	   *cur_w = palloc0_array(int64, max_node_id + 1);
+		int64	   *next_w;
+		uint32	   *last_deg = palloc0_array(uint32, max_node_id + 1);
+		uint32		step_cap[GQL_QUERY_MAX_EDGE_TERMS] = {0};
+		uint32		step_len[GQL_QUERY_MAX_EDGE_TERMS] = {0};
+		int32	   *step_u[GQL_QUERY_MAX_EDGE_TERMS] = {0};
+		int32	   *step_v[GQL_QUERY_MAX_EDGE_TERMS] = {0};
+
+		for (int s = 1; s < nsteps - 1; s++)
+		{
+			step_cap[s] = 4096;
+			step_u[s] = palloc_array(int32, step_cap[s]);
+			step_v[s] = palloc_array(int32, step_cap[s]);
+		}
+
+		slot = table_slot_create(edges_rel, NULL);
+		scan = table_beginscan(edges_rel, snapshot, 0, NULL);
+		if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine())
+		{
+			HeapTuple	etup;
+			uint32		etick = 0;
+
+			while ((etup = gql_heap_getnext(scan, ForwardScanDirection)) != NULL)
+			{
+				const char *edata = NULL;
+				GqlRecordView view;
+				bool		has_view = false;
+				bool		fast_lbl;
+				struct varlena *raw_label = NULL;
+				struct varlena *detoasted = NULL;
+				Size		label_len;
+				const char *label_ptr;
+				int64		source = 0;
+				int64		target = 0;
+				bool		endpoints_loaded = false;
+
+				if ((++etick & 4095) == 0)
+					CHECK_FOR_INTERRUPTS();
+				fast_lbl = fast_native_edge_label(etup, &edata, &label_ptr, &label_len);
+				if (!fast_lbl)
+				{
+					gql_StoreHeapTuple(etup, slot, false);
+					if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
+											  &raw_label, &detoasted))
+						continue;
+					if (has_view)
+					{
+						source = view.source;
+						target = view.target;
+						endpoints_loaded = true;
+					}
+				}
+				for (int s = 0; s < nsteps; s++)
+				{
+					int64		u;
+					int64		v;
+
+					if (label_len != chain_edge_len[s] ||
+						(label_len > 0 && memcmp(label_ptr, fc->chain_edge_labels[s], label_len) != 0))
+						continue;
+					if (!endpoints_loaded)
+					{
+						if (fast_lbl)
+							fast_native_edge_endpoints(edata, &source, &target);
+						else
+						{
+							source = DatumGetInt64(slot_getattr(slot, 2, &isnull));
+							target = DatumGetInt64(slot_getattr(slot, 3, &isnull));
+						}
+						endpoints_loaded = true;
+					}
+					u = fc->chain_outgoing[s] ? source : target;
+					v = fc->chain_outgoing[s] ? target : source;
+					if (u <= 0 || u > max_node_id || v <= 0 || v > max_node_id)
+						continue;
+					if ((node_mask[u] & chain_node_bit[s]) == 0 ||
+						(node_mask[v] & chain_node_bit[s + 1]) == 0)
+						continue;
+					if (s == 0)
+						cur_w[v]++;
+					else if (s == nsteps - 1)
+						last_deg[u]++;
+					else
+					{
+						if (step_len[s] == step_cap[s])
+						{
+							step_cap[s] *= 2;
+							step_u[s] = (int32 *) repalloc_huge(step_u[s],
+																(Size) step_cap[s] * sizeof(int32));
+							step_v[s] = (int32 *) repalloc_huge(step_v[s],
+																(Size) step_cap[s] * sizeof(int32));
+						}
+						step_u[s][step_len[s]] = (int32) u;
+						step_v[s][step_len[s]] = (int32) v;
+						step_len[s]++;
+					}
+				}
+				if (detoasted != raw_label)
+					pfree(detoasted);
+			}
+		}
+		else while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+		{
+			GqlRecordView view;
+			bool		has_view;
+			struct varlena *raw_label;
+			struct varlena *detoasted;
+			Size		label_len;
+			const char *label_ptr;
+			int64		source = 0;
+			int64		target = 0;
+			bool		endpoints_loaded = false;
+
+			CHECK_FOR_INTERRUPTS();
+			if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
+									  &raw_label, &detoasted))
+				continue;
+			if (has_view)
+			{
+				source = view.source;
+				target = view.target;
+				endpoints_loaded = true;
+			}
+			for (int s = 0; s < nsteps; s++)
+			{
+				int64		u;
+				int64		v;
+
+				if (label_len != chain_edge_len[s] ||
+					(label_len > 0 && memcmp(label_ptr, fc->chain_edge_labels[s], label_len) != 0))
+					continue;
+				if (!endpoints_loaded)
+				{
+					source = DatumGetInt64(slot_getattr(slot, 2, &isnull));
+					target = DatumGetInt64(slot_getattr(slot, 3, &isnull));
+					endpoints_loaded = true;
+				}
+				u = fc->chain_outgoing[s] ? source : target;
+				v = fc->chain_outgoing[s] ? target : source;
+				if (u <= 0 || u > max_node_id || v <= 0 || v > max_node_id)
+					continue;
+				if ((node_mask[u] & chain_node_bit[s]) == 0 ||
+					(node_mask[v] & chain_node_bit[s + 1]) == 0)
+					continue;
+				if (s == 0)
+					cur_w[v]++;
+				else if (s == nsteps - 1)
+					last_deg[u]++;
+				else
+				{
+					if (step_len[s] == step_cap[s])
+					{
+						step_cap[s] *= 2;
+						step_u[s] = (int32 *) repalloc_huge(step_u[s],
+															(Size) step_cap[s] * sizeof(int32));
+						step_v[s] = (int32 *) repalloc_huge(step_v[s],
+															(Size) step_cap[s] * sizeof(int32));
+					}
+					step_u[s][step_len[s]] = (int32) u;
+					step_v[s][step_len[s]] = (int32) v;
+					step_len[s]++;
+				}
+			}
+			if (detoasted != raw_label)
+				pfree(detoasted);
+		}
+		table_endscan(scan);
+		ExecDropSingleTupleTableSlot(slot);
+
+		next_w = palloc_array(int64, max_node_id + 1);
+		for (int s = 1; s < nsteps - 1; s++)
+		{
+			uint32		len = step_len[s];
+			const int32 *su = step_u[s];
+			const int32 *sv = step_v[s];
+			int64	   *tmp;
+
+			memset(next_w, 0, (Size) (max_node_id + 1) * sizeof(int64));
+			for (uint32 k = 0; k < len; k++)
+			{
+				int64		w = cur_w[su[k]];
+
+				if (w > 0)
+				{
+					int128		nw = (int128) next_w[sv[k]] + (int128) w;
+
+					if (nw > PG_INT64_MAX)
+						ereport(ERROR,
+								(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+								 errmsg("bigint out of range")));
+					next_w[sv[k]] = (int64) nw;
+				}
+			}
+			tmp = cur_w;
+			cur_w = next_w;
+			next_w = tmp;
+		}
+		for (int64 id = 1; id <= max_node_id; id++)
+		{
+			if (cur_w[id] > 0 && last_deg[id] > 0)
+			{
+				sum += (int128) cur_w[id] * (int128) last_deg[id];
+				if (sum > PG_INT64_MAX)
+					ereport(ERROR,
+							(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+							 errmsg("bigint out of range")));
+			}
+		}
+	}
+	else if (max_node_id > 0)
+	{
+		bool		has_close = fc->closing_edge_label != NULL;
+		bool		need_leaf_adj = fc->exclude_equal_leaves || has_close;
+		Size		leaf_edge_len = strlen(fc->leaf_edge_label);
+		Size		middle_edge_len = strlen(fc->middle_edge_label);
+		Size		closing_edge_len = has_close ? strlen(fc->closing_edge_label) : 0;
+		uint16		inner_any_bit = left_inner_bit | right_inner_bit;
+		uint32	   *leaf_deg = palloc0_array(uint32, max_node_id + 1);
+		int32	   *leaf_head = NULL;
+		uint32		leaf_cap = 4096;
+		uint32		nleaf_edges = 0;
+		int32	   *leaf_target = NULL;
+		int32	   *leaf_next = NULL;
+		uint32		mid_cap = 4096;
+		uint32		nmid = 0;
+		int32	   *mid_u = palloc_array(int32, mid_cap);
+		int32	   *mid_v = palloc_array(int32, mid_cap);
+		uint32	   *seen_count = NULL;
+		bool	   *has_close_node = has_close ? palloc0_array(bool, max_node_id + 1) : NULL;
+		uint32		close_cap = has_close ? 8192 : 0;
+		uint32		nclose_keys = 0;
+		GqlClosePairBucket *close_buckets = has_close ?
+			palloc0_array(GqlClosePairBucket, close_cap) : NULL;
+
+		if (need_leaf_adj)
+		{
+			leaf_head = palloc_array(int32, max_node_id + 1);
+			memset(leaf_head, -1, (Size) (max_node_id + 1) * sizeof(int32));
+			leaf_target = palloc_array(int32, leaf_cap);
+			leaf_next = palloc_array(int32, leaf_cap);
+		}
+
+		slot = table_slot_create(edges_rel, NULL);
+		scan = table_beginscan(edges_rel, snapshot, 0, NULL);
+		if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine())
+		{
+			HeapTuple	etup;
+			uint32		etick = 0;
+
+			while ((etup = gql_heap_getnext(scan, ForwardScanDirection)) != NULL)
+			{
+				const char *edata = NULL;
+				GqlRecordView view;
+				bool		has_view = false;
+				bool		fast_lbl;
+				struct varlena *raw_label = NULL;
+				struct varlena *detoasted = NULL;
+				Size		label_len;
+				const char *label_ptr;
+				bool		match_leaf;
+				bool		match_mid;
+				bool		match_close;
+				int64		source;
+				int64		target;
+
+				if ((++etick & 4095) == 0)
+					CHECK_FOR_INTERRUPTS();
+				fast_lbl = fast_native_edge_label(etup, &edata, &label_ptr, &label_len);
+				if (!fast_lbl)
+				{
+					gql_StoreHeapTuple(etup, slot, false);
+					if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
+											  &raw_label, &detoasted))
+						continue;
+				}
+
+				match_leaf = label_len == leaf_edge_len &&
+					(label_len == 0 || memcmp(label_ptr, fc->leaf_edge_label, label_len) == 0);
+				match_mid = label_len == middle_edge_len &&
+					(label_len == 0 || memcmp(label_ptr, fc->middle_edge_label, label_len) == 0);
+				match_close = has_close && label_len == closing_edge_len &&
+					(label_len == 0 || memcmp(label_ptr, fc->closing_edge_label, label_len) == 0);
+				if (detoasted != raw_label)
+					pfree(detoasted);
+				if (!match_leaf && !match_mid && !match_close)
+					continue;
+
+				if (fast_lbl)
+					fast_native_edge_endpoints(edata, &source, &target);
+				else if (has_view)
+				{
+					source = view.source;
+					target = view.target;
+				}
+				else
+				{
+					source = DatumGetInt64(slot_getattr(slot, 2, &isnull));
+					target = DatumGetInt64(slot_getattr(slot, 3, &isnull));
+				}
+				if (source <= 0 || source > max_node_id ||
+					target <= 0 || target > max_node_id)
+					continue;
+
+				if (match_leaf)
+				{
+					int64		leaf_node = fc->leaf_is_source ? source : target;
+					int64		anchor_node = fc->leaf_is_source ? target : source;
+
+					if ((node_mask[leaf_node] & leaf_bit) != 0 &&
+						(node_mask[anchor_node] & inner_any_bit) != 0)
+					{
+						leaf_deg[anchor_node]++;
+						if (need_leaf_adj)
+						{
+							if (nleaf_edges == leaf_cap)
+							{
+								leaf_cap *= 2;
+								leaf_target = (int32 *) repalloc_huge(leaf_target,
+																	  (Size) leaf_cap * sizeof(int32));
+								leaf_next = (int32 *) repalloc_huge(leaf_next,
+																	(Size) leaf_cap * sizeof(int32));
+							}
+							leaf_target[nleaf_edges] = (int32) leaf_node;
+							leaf_next[nleaf_edges] = leaf_head[anchor_node];
+							leaf_head[anchor_node] = (int32) nleaf_edges++;
+						}
+					}
+				}
+				if (match_mid)
+				{
+					int64		u = fc->middle_outgoing ? source : target;
+					int64		v = fc->middle_outgoing ? target : source;
+
+					if ((node_mask[u] & left_inner_bit) != 0 &&
+						(node_mask[v] & right_inner_bit) != 0)
+					{
+						if (nmid == mid_cap)
+						{
+							mid_cap *= 2;
+							mid_u = (int32 *) repalloc_huge(mid_u, (Size) mid_cap * sizeof(int32));
+							mid_v = (int32 *) repalloc_huge(mid_v, (Size) mid_cap * sizeof(int32));
+						}
+						mid_u[nmid] = (int32) u;
+						mid_v[nmid] = (int32) v;
+						nmid++;
+					}
+				}
+				if (match_close &&
+					(node_mask[source] & leaf_bit) != 0 &&
+					(node_mask[target] & leaf_bit) != 0)
+				{
+					uint32		lo = source < target ? (uint32) source : (uint32) target;
+					uint32		hi = source < target ? (uint32) target : (uint32) source;
+
+					has_close_node[source] = true;
+					has_close_node[target] = true;
+					add_close_pair_bucket(&close_buckets, &close_cap, &nclose_keys, lo, hi);
+				}
+			}
+		}
+		else while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+		{
+			GqlRecordView view;
+			bool		has_view;
+			struct varlena *raw_label;
+			struct varlena *detoasted;
+			Size		label_len;
+			const char *label_ptr;
+			bool		match_leaf;
+			bool		match_mid;
+			bool		match_close;
+			int64		source;
+			int64		target;
+
+			CHECK_FOR_INTERRUPTS();
+			if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
+									  &raw_label, &detoasted))
+				continue;
+
+			match_leaf = label_len == leaf_edge_len &&
+				(label_len == 0 || memcmp(label_ptr, fc->leaf_edge_label, label_len) == 0);
+			match_mid = label_len == middle_edge_len &&
+				(label_len == 0 || memcmp(label_ptr, fc->middle_edge_label, label_len) == 0);
+			match_close = has_close && label_len == closing_edge_len &&
+				(label_len == 0 || memcmp(label_ptr, fc->closing_edge_label, label_len) == 0);
+			if (detoasted != raw_label)
+				pfree(detoasted);
+			if (!match_leaf && !match_mid && !match_close)
+				continue;
+
+			if (has_view)
+			{
+				source = view.source;
+				target = view.target;
+			}
+			else
+			{
+				source = DatumGetInt64(slot_getattr(slot, 2, &isnull));
+				target = DatumGetInt64(slot_getattr(slot, 3, &isnull));
+			}
+			if (source <= 0 || source > max_node_id ||
+				target <= 0 || target > max_node_id)
+				continue;
+
+			if (match_leaf)
+			{
+				int64		leaf_node = fc->leaf_is_source ? source : target;
+				int64		inner_node = fc->leaf_is_source ? target : source;
+
+				if ((node_mask[leaf_node] & leaf_bit) != 0 &&
+					(node_mask[inner_node] & inner_any_bit) != 0)
+				{
+					leaf_deg[inner_node]++;
+					if (need_leaf_adj)
+					{
+						if (nleaf_edges == leaf_cap)
+						{
+							leaf_cap *= 2;
+							leaf_target = (int32 *) repalloc_huge(leaf_target,
+																  (Size) leaf_cap * sizeof(int32));
+							leaf_next = (int32 *) repalloc_huge(leaf_next,
+																(Size) leaf_cap * sizeof(int32));
+						}
+						leaf_target[nleaf_edges] = (int32) leaf_node;
+						leaf_next[nleaf_edges] = leaf_head[inner_node];
+						leaf_head[inner_node] = (int32) nleaf_edges++;
+					}
+				}
+			}
+			if (match_mid)
+			{
+				int64		u = fc->middle_outgoing ? source : target;
+				int64		v = fc->middle_outgoing ? target : source;
+
+				if ((node_mask[u] & left_inner_bit) != 0 &&
+					(node_mask[v] & right_inner_bit) != 0)
+				{
+					if (nmid == mid_cap)
+					{
+						mid_cap *= 2;
+						mid_u = (int32 *) repalloc_huge(mid_u, (Size) mid_cap * sizeof(int32));
+						mid_v = (int32 *) repalloc_huge(mid_v, (Size) mid_cap * sizeof(int32));
+					}
+					mid_u[nmid] = (int32) u;
+					mid_v[nmid] = (int32) v;
+					nmid++;
+				}
+			}
+			if (match_close &&
+				(node_mask[source] & leaf_bit) != 0 &&
+				(node_mask[target] & leaf_bit) != 0)
+			{
+				uint32		lo = source < target ? (uint32) source : (uint32) target;
+				uint32		hi = source < target ? (uint32) target : (uint32) source;
+
+				has_close_node[source] = true;
+				has_close_node[target] = true;
+				add_close_pair_bucket(&close_buckets, &close_cap, &nclose_keys, lo, hi);
+			}
+		}
+		table_endscan(scan);
+		ExecDropSingleTupleTableSlot(slot);
+
+		if (has_close)
+		{
+			if (nclose_keys > 0)
+			{
+				uint32		close_mask = close_cap - 1;
+
+				for (uint32 i = 0; i < nmid; i++)
+				{
+					int32		u = mid_u[i];
+					int32		v = mid_v[i];
+
+					if (leaf_deg[u] == 0 || leaf_deg[v] == 0)
+						continue;
+					for (int32 ex = leaf_head[u]; ex >= 0; ex = leaf_next[ex])
+					{
+						int32		tx = leaf_target[ex];
+
+						if (!has_close_node[tx])
+							continue;
+						for (int32 ey = leaf_head[v]; ey >= 0; ey = leaf_next[ey])
+						{
+							int32		ty = leaf_target[ey];
+							uint32		lo;
+							uint32		hi;
+							uint32		c;
+
+							if (!has_close_node[ty])
+								continue;
+							lo = tx < ty ? (uint32) tx : (uint32) ty;
+							hi = tx < ty ? (uint32) ty : (uint32) tx;
+							c = lookup_close_pair_bucket(close_buckets, close_mask, lo, hi);
+							if (c > 0)
+							{
+								sum += c;
+								if (sum > PG_INT64_MAX)
+									ereport(ERROR,
+											(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+											 errmsg("bigint out of range")));
+							}
+						}
+					}
+				}
+			}
+		}
+		else for (uint32 i = 0; i < nmid; i++)
+		{
+			int32		u = mid_u[i];
+			int32		v = mid_v[i];
+			uint32		du = leaf_deg[u];
+			uint32		dv = leaf_deg[v];
+			int128		pairs;
+
+			if (du == 0 || dv == 0)
+				continue;
+			pairs = (int128) du * (int128) dv;
+			if (fc->exclude_equal_leaves)
+			{
+				int128		equal_pairs = 0;
+
+				if ((uint64) du * (uint64) dv <= 256)
+				{
+					for (int32 ex = leaf_head[u]; ex >= 0; ex = leaf_next[ex])
+					{
+						int32		tx = leaf_target[ex];
+
+						for (int32 ey = leaf_head[v]; ey >= 0; ey = leaf_next[ey])
+							if (tx == leaf_target[ey])
+								equal_pairs++;
+					}
+				}
+				else
+				{
+					CHECK_FOR_INTERRUPTS();
+					if (seen_count == NULL)
+						seen_count = palloc0_array(uint32, max_node_id + 1);
+					for (int32 ex = leaf_head[u]; ex >= 0; ex = leaf_next[ex])
+						seen_count[leaf_target[ex]]++;
+					for (int32 ey = leaf_head[v]; ey >= 0; ey = leaf_next[ey])
+						equal_pairs += seen_count[leaf_target[ey]];
+					for (int32 ex = leaf_head[u]; ex >= 0; ex = leaf_next[ex])
+						seen_count[leaf_target[ex]] = 0;
+				}
+				pairs -= equal_pairs;
+			}
+			sum += pairs;
+			if (sum > PG_INT64_MAX)
+				ereport(ERROR,
+						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						 errmsg("bigint out of range")));
+		}
+	}
+
+	table_close(edges_rel, AccessShareLock);
+	table_close(nodes_rel, AccessShareLock);
+	MemoryContextSwitchTo(caller_context);
+	MemoryContextDelete(count_context);
+
+	total = (int64) sum;
+	check_row_bound(1, output->page.max_rows);
+	value = Int64GetDatum(total);
+	tuple = heap_form_tuple(output->desc, &value, &isnull);
+	tuplestore_puttuple(output->page.store, tuple);
+	heap_freetuple(tuple);
+	return true;
+}
+
+typedef struct GqlPathReceiver
+{
+	DestReceiver pub;
+	GqlQueryPlan *plan;
+	GqlQueryOutput *output;
+	MemoryContext query_context;
+	int			input_columns;
+	int			max_work;
+	int		   *states;
+	bool		segmented;
+	bool		rank_matches;
+	SortSupport match_support;
+	TupleDesc  *match_desc;
+	Tuplesortstate **matches;
+} GqlPathReceiver;
+
+static void
+path_receiver_startup(DestReceiver *self, int operation, TupleDesc typeinfo)
+{
+	GqlPathReceiver *receiver = (GqlPathReceiver *) self;
+
+	if (receiver->rank_matches && *receiver->matches == NULL)
+	{
+		MemoryContext old_context = MemoryContextSwitchTo(receiver->query_context);
+
+		*receiver->match_desc = CreateTupleDescCopy(typeinfo);
+		*receiver->matches = begin_path_match_sort(*receiver->match_desc, receiver->input_columns,
+												   receiver->segmented ? receiver->match_support : NULL);
+		MemoryContextSwitchTo(old_context);
+	}
+}
+
+static bool
+path_receiver_receive(TupleTableSlot *slot, DestReceiver *self)
+{
+	GqlPathReceiver *receiver = (GqlPathReceiver *) self;
+	bool		isnull;
+	Datum		emit;
+
+	if (receiver->plan->path_budget_arg != 0)
+	{
+		Datum		exhausted = slot_getattr(slot, receiver->input_columns + 2, &isnull);
+
+		Assert(!isnull);
+		if (DatumGetBool(exhausted))
+			path_state_limit_exceeded(receiver->max_work);
+	}
+	else
+		check_path_state_bound(receiver->states, receiver->max_work);
+	emit = slot_getattr(slot, receiver->input_columns + 1, &isnull);
+	if (isnull || !DatumGetBool(emit))
+		return true;
+	if (*receiver->matches != NULL)
+		tuplesort_puttupleslot(*receiver->matches, slot);
+	else
+		emit_path_match(slot, receiver->output);
+	return true;
+}
+
+static void
+stream_path_rows(GqlQueryPlan *plan, int count, GqlQueryOutput *output, MemoryContext query_context,
+				 int input_columns, int max_work, int *states, bool segmented, bool rank_matches,
+				 SortSupport match_support, TupleDesc *match_desc, Tuplesortstate **matches)
+{
+	GqlPathReceiver receiver = {
+		.pub = {
+			.receiveSlot = path_receiver_receive,
+			.rStartup = path_receiver_startup,
+			.rShutdown = result_receiver_noop,
+			.rDestroy = result_receiver_noop,
+			.mydest = DestTuplestore
+		},
+		.plan = plan,
+		.output = output,
+		.query_context = query_context,
+		.input_columns = input_columns,
+		.max_work = max_work,
+		.states = states,
+		.segmented = segmented,
+		.rank_matches = rank_matches,
+		.match_support = match_support,
+		.match_desc = match_desc,
+		.matches = matches
+	};
+	SPIExecuteOptions options = {
+		.params = make_spi_params(plan, 0, count),
+		.read_only = true,
+		.allow_nonatomic = false,
+		.must_return_tuples = true,
+		.tcount = 0,
+		.dest = &receiver.pub,
+		.owner = CurrentResourceOwner
+	};
+	const char *sql = (plan->unrolled_sql != NULL && max_work >= GQL_QUERY_MAX_WORK) ?
+		plan->unrolled_sql : plan->sql;
+	SPIPlanPtr	cached = get_cached_spi_plan(plan, sql, 0, count);
+	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
+	int			rc;
+
+	PG_TRY();
+	{
+		if (guc_level != 0)
+			set_config_option("jit", "off", PGC_USERSET, PGC_S_SESSION,
+							  GUC_ACTION_SAVE, true, ERROR, false);
+		if (cached != NULL)
+			rc = SPI_execute_plan_extended(cached, &options);
+		else
+			rc = SPI_execute_extended(sql, &options);
+	}
+	PG_FINALLY();
+	{
+		if (guc_level != 0)
+			AtEOXact_GUC(true, guc_level);
+	}
+	PG_END_TRY();
+	if (rc != SPI_OK_SELECT)
+		elog(ERROR, "could not execute GQL path query");
+}
+
+static void
 fetch_result_rows(Portal portal, GqlResultPage *page, bool apply_window, GqlQueryOutput *projection)
 {
 	int			rows = 0;
 
-	if (projection != NULL)
-	{
-		TupleDesc	desc = portal->tupDesc;
-
-		if (desc->natts != projection->desc->natts || desc->natts > GQL_QUERY_MAX_COLUMNS)
-			elog(ERROR, "unexpected GQL result projection width");
-		for (int i = 0; i < desc->natts; i++)
-		{
-			Oid			type = TupleDescAttr(projection->desc, i)->atttypid;
-
-			if (OidIsValid(projection->casts[i]))
-				type = bms_is_member(i, projection->frame_casts) ? gql_type_oid("property_scalar") : JSONBOID;
-			if (TupleDescAttr(desc, i)->atttypid != type)
-				elog(ERROR, "unexpected SQL carrier for GQL result column %d", i + 1);
-		}
-	}
+	check_projected_desc(portal->tupDesc, projection);
 	for (;;)
 	{
 		uint64		fetched;
@@ -1610,14 +4079,10 @@ execute_buffered_results(GqlQueryPlan *plan, GqlQueryOutput *output, bool apply_
 		},
 		.reldata = output->result_input
 	};
-	Portal		portal;
-
 	if (SPI_register_relation(&input) != SPI_OK_REL_REGISTER)
 		elog(ERROR, "could not register GQL result input");
-	portal = open_query_cursor(plan, plan->result_sql, plan->result_args,
-							   plan->nargs - plan->result_args);
-	/* An executor-side page drains the cursor even after the page is full. */
-	fetch_result_rows(portal, &output->page, apply_window, NULL);
+	stream_result_rows(plan, plan->result_sql, plan->result_args,
+					   plan->nargs - plan->result_args, &output->page, apply_window, NULL);
 	if (SPI_unregister_relation(GQL_RESULT_INPUT) != SPI_OK_REL_UNREGISTER)
 		elog(ERROR, "could not unregister GQL result input");
 	tuplestore_end(output->result_input);
@@ -2540,27 +5005,14 @@ gql_home_graph_name(Oid role)
 static void
 validate_query_graph_storage(GqlGraphRef *graph, bool writable)
 {
-	Oid			types[] = {TEXTOID, BOOLOID, BOOLOID};
-	Datum		values[] = {CStringGetTextDatum(graph->schema), BoolGetDatum(writable),
-		BoolGetDatum(OidIsValid(graph->auth_role))};
-	Datum		format;
-	bool		isnull;
-	char	   *version;
+	const char *version = gql_graph_storage_version(graph->schema, writable,
+													OidIsValid(graph->auth_role));
 
-	if (SPI_execute_with_args("SELECT gql._graph_storage_version($1, $2, $3)", lengthof(types), types,
-							  values, NULL, !writable, 1) != SPI_OK_SELECT || SPI_processed != 1)
-		elog(ERROR, "could not validate the GQL graph");
-	format = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
-	if (isnull)
-		elog(ERROR, "GQL graph storage validation returned NULL");
-	version = TextDatumGetCString(format);
 	graph->typed_properties = strcmp(version, GQL_FORMAT_JSONB) != 0;
 	graph->has_edge_direction = strcmp(version, GQL_FORMAT_TYPED_DIRECTION) == 0 ||
 		strcmp(version, GQL_FORMAT_TYPED_INCARNATION) == 0;
 	if (strcmp(version, GQL_FORMAT_TYPED_INCARNATION) == 0)
 		graph->reference_graph = get_relname_relid("_graph", get_namespace_oid(graph->schema, false));
-	pfree(version);
-	SPI_freetuptable(SPI_tuptable);
 }
 
 GqlGraphRef
@@ -3034,7 +5486,6 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 	Tuplesortstate *sort = NULL;
 	TupleTableSlot *sort_input = NULL;
 	Tuplesortstate *matches = NULL;
-	TupleTableSlot *match_input = NULL;
 	TupleDesc	match_desc = NULL;
 	GqlQueryOutput output = {.request_semantics = session_request};
 	MemoryContext query_context = CurrentMemoryContext;
@@ -3373,9 +5824,9 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 	{
 		if (plan->read_batches != NIL)
 			execute_read_batches(plan, &output);
-		else
-			fetch_result_rows(open_query_cursor(plan, plan->sql, 0, plan->nargs), &output.page,
-							  plan->apply_result_window, output.cast_context != NULL ? &output : NULL);
+		else if (plan->fixed_count == NULL || !execute_fixed_count(plan, &output))
+			stream_result_rows(plan, plan->sql, 0, plan->nargs, &output.page,
+							   plan->apply_result_window, output.cast_context != NULL ? &output : NULL);
 		goto finish_read;
 	}
 	if (plan->shortest != NULL &&
@@ -3395,66 +5846,24 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 	}
 	if (plan->path_budget_arg != 0)
 		plan->values[plan->path_budget_arg - 1] = Int64GetDatum((int64) max_work + 1);
-	portal = open_query_cursor(plan, plan->sql, 0,
-							   plan->result_sql != NULL ? plan->result_args : plan->nargs);
 	if (empty_initial_input)
 	{
+		portal = open_query_cursor(plan, plan->sql, 0,
+								   plan->result_sql != NULL ? plan->result_args : plan->nargs);
 		/* Opening checks permissions; fetching would start path expansion. */
 		SPI_cursor_close(portal);
 		goto finish_read;
 	}
-	if (plan->path_budget_arg == 0 && (segmented || query->patterns[0].selector != GQL_SELECT_ALL_PATHS))
-	{
-		MemoryContext old_context = MemoryContextSwitchTo(query_context);
-
-		match_desc = CreateTupleDescCopy(portal->tupDesc);
-		matches = begin_path_match_sort(match_desc, input_columns, segmented ? match_support : NULL);
-		match_input = MakeSingleTupleTableSlot(match_desc, &TTSOpsHeapTuple);
-		MemoryContextSwitchTo(old_context);
-	}
-	for (;;)
-	{
-		uint64		i;
-		uint64		fetched;
-
-		CHECK_FOR_INTERRUPTS();
-		SPI_cursor_fetch(portal, true,
-						 plan->path_budget_arg != 0 ? 128 : Min(128, max_work - states + 1));
-		fetched = SPI_processed;
-		for (i = 0; i < fetched; i++)
-		{
-			HeapTuple	tuple = SPI_tuptable->vals[i];
-			bool		isnull;
-			Datum		emit;
-
-			if (plan->path_budget_arg != 0)
-			{
-				Datum		exhausted = SPI_getbinval(tuple, SPI_tuptable->tupdesc, input_columns + 2, &isnull);
-
-				Assert(!isnull);
-				if (DatumGetBool(exhausted))
-					path_state_limit_exceeded(max_work);
-			}
-			else
-				check_path_state_bound(&states, max_work);
-			emit = SPI_getbinval(tuple, SPI_tuptable->tupdesc, input_columns + 1, &isnull);
-			if (isnull || !DatumGetBool(emit))
-				continue;
-			if (matches != NULL)
-				put_sort_tuple(matches, match_input, tuple);
-			else
-				emit_path_tuple(tuple, SPI_tuptable->tupdesc, &output);
-		}
-		SPI_freetuptable(SPI_tuptable);
-		if (fetched == 0)
-			break;
-	}
-	SPI_cursor_close(portal);
+	stream_path_rows(plan, plan->result_sql != NULL ? plan->result_args : plan->nargs,
+					 &output, query_context, input_columns, max_work, &states, segmented,
+					 !(plan->unrolled_sql != NULL && max_work >= GQL_QUERY_MAX_WORK) &&
+					 plan->path_budget_arg == 0 &&
+					 (segmented || query->patterns[0].selector != GQL_SELECT_ALL_PATHS),
+					 match_support, &match_desc, &matches);
 
 finish_read:
 	if (matches != NULL)
 	{
-		ExecDropSingleTupleTableSlot(match_input);
 		finish_path_matches(matches, match_desc, input_columns,
 							query->patterns[0].selector, query->patterns[0].selector_count,
 							segmented ? &match_support[3] : NULL, emit_path_match, &output);
@@ -3539,4 +5948,236 @@ Datum
 pg_gql_execute(PG_FUNCTION_ARGS)
 {
 	return execute_query(fcinfo, true, false, false);
+}
+
+static bool
+support_is_ident_char(unsigned char c)
+{
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+		(c >= '0' && c <= '9') || c == '_';
+}
+
+static bool
+support_match_keyword(const char *s, size_t len, size_t pos, const char *kw)
+{
+	size_t		kwlen = strlen(kw);
+
+	if (pos + kwlen > len)
+		return false;
+	if (pos > 0 && support_is_ident_char((unsigned char) s[pos - 1]))
+		return false;
+	if (pos + kwlen < len && support_is_ident_char((unsigned char) s[pos + kwlen]))
+		return false;
+	return pg_strncasecmp(s + pos, kw, kwlen) == 0;
+}
+
+static double
+estimate_constant_query_rows(const char *query, double fallback)
+{
+	size_t		len = strlen(query);
+	int			depth = 0;
+	ssize_t		last_limit = -1;
+	ssize_t		last_return = -1;
+	bool		has_next_or_composite = false;
+
+	for (size_t i = 0; i < len; i++)
+	{
+		char		c = query[i];
+
+		if (c == '\'' || c == '"')
+		{
+			char		quote = c;
+
+			i++;
+			while (i < len)
+			{
+				if (query[i] == '\\' && i + 1 < len)
+				{
+					i += 2;
+					continue;
+				}
+				if (query[i] == quote)
+				{
+					if (i + 1 < len && query[i + 1] == quote)
+					{
+						i += 2;
+						continue;
+					}
+					break;
+				}
+				i++;
+			}
+			continue;
+		}
+		if (c == '-' && i + 1 < len && query[i + 1] == '-')
+		{
+			i += 2;
+			while (i < len && query[i] != '\n' && query[i] != '\r')
+				i++;
+			continue;
+		}
+		if (c == '/' && i + 1 < len && query[i + 1] == '/')
+		{
+			i += 2;
+			while (i < len && query[i] != '\n' && query[i] != '\r')
+				i++;
+			continue;
+		}
+		if (c == '/' && i + 1 < len && query[i + 1] == '*')
+		{
+			i += 2;
+			while (i + 1 < len && !(query[i] == '*' && query[i + 1] == '/'))
+				i++;
+			if (i + 1 < len)
+				i++;
+			continue;
+		}
+		if (c == '(' || c == '[' || c == '{')
+		{
+			depth++;
+			continue;
+		}
+		if (c == ')' || c == ']' || c == '}')
+		{
+			if (depth > 0)
+				depth--;
+			continue;
+		}
+		if (depth == 0)
+		{
+			if (support_match_keyword(query, len, i, "LIMIT"))
+				last_limit = (ssize_t) (i + 5);
+			else if (support_match_keyword(query, len, i, "RETURN"))
+				last_return = (ssize_t) (i + 6);
+			else if (support_match_keyword(query, len, i, "NEXT") ||
+					 support_match_keyword(query, len, i, "UNION") ||
+					 support_match_keyword(query, len, i, "EXCEPT") ||
+					 support_match_keyword(query, len, i, "INTERSECT") ||
+					 support_match_keyword(query, len, i, "OTHERWISE"))
+				has_next_or_composite = true;
+		}
+	}
+
+	if (last_limit >= 0)
+	{
+		size_t		p = (size_t) last_limit;
+
+		while (p < len && (query[p] == ' ' || query[p] == '\t' || query[p] == '\n' || query[p] == '\r'))
+			p++;
+		if (p < len && query[p] >= '0' && query[p] <= '9')
+		{
+			char	   *endptr = NULL;
+			unsigned long long val = strtoull(query + p, &endptr, 10);
+
+			if (endptr != query + p)
+				return clamp_row_est((double) Max(val, 1ULL));
+		}
+	}
+
+	if (!has_next_or_composite && last_return >= 0)
+	{
+		size_t		p = (size_t) last_return;
+		bool		has_agg = false;
+		bool		has_group_by = false;
+		bool		has_comma_at_top = false;
+		int			rdepth = 0;
+
+		for (size_t i = p; i < len; i++)
+		{
+			char		c = query[i];
+
+			if (c == '\'' || c == '"')
+			{
+				char		quote = c;
+
+				i++;
+				while (i < len && query[i] != quote)
+				{
+					if (query[i] == '\\' && i + 1 < len)
+						i++;
+					i++;
+				}
+				continue;
+			}
+			if (c == '(' || c == '[' || c == '{')
+			{
+				rdepth++;
+				continue;
+			}
+			if (c == ')' || c == ']' || c == '}')
+			{
+				if (rdepth > 0)
+					rdepth--;
+				continue;
+			}
+			if (rdepth == 0)
+			{
+				if (c == ',')
+					has_comma_at_top = true;
+				else if (support_match_keyword(query, len, i, "GROUP"))
+					has_group_by = true;
+				else if (support_match_keyword(query, len, i, "COUNT") ||
+						 support_match_keyword(query, len, i, "SUM") ||
+						 support_match_keyword(query, len, i, "AVG") ||
+						 support_match_keyword(query, len, i, "MIN") ||
+						 support_match_keyword(query, len, i, "MAX") ||
+						 support_match_keyword(query, len, i, "COLLECT_LIST") ||
+						 support_match_keyword(query, len, i, "STDDEV_SAMP") ||
+						 support_match_keyword(query, len, i, "STDDEV_POP") ||
+						 support_match_keyword(query, len, i, "PERCENTILE_CONT") ||
+						 support_match_keyword(query, len, i, "PERCENTILE_DISC"))
+					has_agg = true;
+			}
+		}
+		if (has_agg && !has_group_by && !has_comma_at_top)
+			return 1.0;
+	}
+	return fallback;
+}
+
+Datum
+pg_gql_query_support(PG_FUNCTION_ARGS)
+{
+	Node	   *rawreq = (Node *) PG_GETARG_POINTER(0);
+
+	if (IsA(rawreq, SupportRequestRows))
+	{
+		SupportRequestRows *req = (SupportRequestRows *) rawreq;
+		List	   *args = NIL;
+		double		rows = 1000.0;
+
+		if (req->node != NULL && IsA(req->node, FuncExpr))
+			args = ((FuncExpr *) req->node)->args;
+		if (list_length(args) >= 4)
+		{
+			Node	   *max_rows_arg = list_nth(args, 3);
+
+			if (IsA(max_rows_arg, Const) && !((Const *) max_rows_arg)->constisnull &&
+				((Const *) max_rows_arg)->consttype == INT4OID)
+			{
+				int32		max_rows = DatumGetInt32(((Const *) max_rows_arg)->constvalue);
+
+				if (max_rows > 0 && max_rows < 1000)
+					rows = (double) max_rows;
+			}
+		}
+		if (list_length(args) >= 2)
+		{
+			Node	   *query_arg = list_nth(args, 1);
+
+			if (IsA(query_arg, Const) && !((Const *) query_arg)->constisnull &&
+				((Const *) query_arg)->consttype == TEXTOID)
+			{
+				char	   *query_str = TextDatumGetCString(((Const *) query_arg)->constvalue);
+				double		est = estimate_constant_query_rows(query_str, rows);
+
+				if (est < rows)
+					rows = est;
+				pfree(query_str);
+			}
+		}
+		req->rows = clamp_row_est(rows);
+		PG_RETURN_POINTER(req);
+	}
+	PG_RETURN_POINTER(NULL);
 }

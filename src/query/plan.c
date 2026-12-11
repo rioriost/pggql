@@ -46,7 +46,7 @@
 #define GQL_FIXED_AGG_MIN_INPUT_ROWS 512
 #define GQL_FIXED_AGG_MIN_LABEL_NODES 16
 #define GQL_FIXED_AGG_BATCH_SIZE 16384
-#define GQL_CYCLE_MIN_FORWARD_DEGREE 32
+#define GQL_CYCLE_MIN_FORWARD_DEGREE 16
 #define GQL_CYCLE_MAX_REVERSE_DEGREE 32
 #define GQL_FIXED_SQL_WIDTH_THRESHOLD 64
 #define GQL_FIXED_MATCH_BATCH_SIZE 32
@@ -7145,21 +7145,23 @@ label_collation_sql(bool node, bool index_edge_labels)
 }
 
 static void
-emit_label_expr(StringInfo sql, GqlLabelExpr *expr, const char *column, int argument, bool node,
-				const char *collation)
+emit_label_expr(StringInfo sql, const GqlLabelFilter *labels, GqlLabelExpr *expr,
+				const char *column, int argument, bool node, const char *collation)
 {
 	int			first;
 	int			last;
 
 	if (expr->kind == GQL_LABEL_NAME)
 	{
-		Assert(argument > 0);
+		char	   *quoted = quote_literal_cstr(list_nth(labels->names, expr->index - 1));
+
 		if (node)
-			appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.@>) ARRAY[($%d)[%d]]",
-							 column, collation, argument, expr->index);
+			appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.@>) ARRAY[%s::pg_catalog.text]",
+							 column, collation, quoted);
 		else
-			appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.=) ($%d)[%d]",
-							 column, collation, argument, expr->index);
+			appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.=) %s::pg_catalog.text",
+							 column, collation, quoted);
+		pfree(quoted);
 		return;
 	}
 	if (expr->kind == GQL_LABEL_WILDCARD)
@@ -7190,11 +7192,11 @@ emit_label_expr(StringInfo sql, GqlLabelExpr *expr, const char *column, int argu
 	appendStringInfoChar(sql, '(');
 	if (expr->kind == GQL_LABEL_NOT)
 		appendStringInfoString(sql, "NOT ");
-	emit_label_expr(sql, expr->left, column, argument, node, collation);
+	emit_label_expr(sql, labels, expr->left, column, argument, node, collation);
 	if (expr->kind != GQL_LABEL_NOT)
 	{
 		appendStringInfoString(sql, expr->kind == GQL_LABEL_AND ? " AND " : " OR ");
-		emit_label_expr(sql, expr->right, column, argument, node, collation);
+		emit_label_expr(sql, labels, expr->right, column, argument, node, collation);
 	}
 	appendStringInfoChar(sql, ')');
 }
@@ -7210,7 +7212,34 @@ emit_label_filter(StringInfo sql, const GqlLabelFilter *labels, const char *colu
 		appendStringInfo(sql, "gql.%s(%s, $%d)",
 						 node ? "_match_node_labels" : "_match_edge_label", column, argument);
 	else if (labels->expr != NULL)
-		emit_label_expr(sql, labels->expr, column, argument, node, collation);
+		emit_label_expr(sql, labels, labels->expr, column, argument, node, collation);
+	else if (labels->names != NIL && list_length(labels->names) <= GQL_MAX_NODE_LABELS)
+	{
+		if (node)
+		{
+			ListCell   *cell;
+
+			appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.@>) ARRAY[", column, collation);
+			foreach(cell, labels->names)
+			{
+				char	   *quoted = quote_literal_cstr(lfirst(cell));
+
+				if (cell != list_head(labels->names))
+					appendStringInfoString(sql, ", ");
+				appendStringInfo(sql, "%s::pg_catalog.text", quoted);
+				pfree(quoted);
+			}
+			appendStringInfoChar(sql, ']');
+		}
+		else
+		{
+			char	   *quoted = quote_literal_cstr(linitial(labels->names));
+
+			appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.=) %s::pg_catalog.text",
+							 column, collation, quoted);
+			pfree(quoted);
+		}
+	}
 	else
 		appendStringInfo(sql, "%s%s OPERATOR(pg_catalog.%s) $%d",
 						 column, collation, node ? "@>" : "=", argument);
@@ -7297,15 +7326,27 @@ static void
 emit_bound_property(StringInfo sql, GqlQueryPlan *plan, GqlExpr *expr, const char *column,
 					bool raw_property)
 {
+	char	   *literal_key = NULL;
+	const char *key_sql = expr->property_key_sql;
+
 	if (expr->argument == 0 && expr->property_key_sql == NULL)
 		expr->argument = bind_value(plan, TEXTOID, CStringGetTextDatum(expr->property), false);
+	if (key_sql == NULL && expr->property != NULL)
+	{
+		char	   *quoted = quote_literal_cstr(expr->property);
+
+		key_sql = literal_key = psprintf("%s::pg_catalog.text", quoted);
+		pfree(quoted);
+	}
 	if (!expr->map_property)
 		emit_property_expression(sql, column, expr->argument, expr->type, raw_property,
-								 plan->request_semantics, expr->property_key_sql);
-	else if (expr->property_key_sql != NULL)
-		appendStringInfo(sql, "gql.get_property_scalar(%s, %s)", column, expr->property_key_sql);
+								 plan->request_semantics, key_sql);
+	else if (key_sql != NULL)
+		appendStringInfo(sql, "gql.get_property_scalar(%s, %s)", column, key_sql);
 	else
 		appendStringInfo(sql, "gql.get_property_scalar(%s, $%d)", column, expr->argument);
+	if (literal_key != NULL)
+		pfree(literal_key);
 }
 
 static char *
@@ -14222,13 +14263,13 @@ emit_expand_branch(StringInfo sql, const char *graph, const char *edges,
 
 static void
 emit_expand(StringInfo sql, const char *graph, const GqlEdgePattern *edge, bool chunk_expand,
-			const char *frontier, bool properties)
+			const char *frontier, bool properties, bool join_end_node)
 {
 	const char *edges = quote_qualified_identifier(graph, "edges");
 	const char *to = "next_id";
 	GqlEdgeDirection direction = edge->direction;
 
-	appendStringInfoString(sql, " FROM paths AS p");
+	appendStringInfo(sql, " FROM %s AS p", join_end_node ? "paths" : "raw_paths");
 	if (direction == GQL_EDGE_EITHER || chunk_expand)
 	{
 		appendStringInfoString(sql, " JOIN LATERAL (");
@@ -14248,8 +14289,9 @@ emit_expand(StringInfo sql, const char *graph, const GqlEdgePattern *edge, bool 
 						 edges, edge_endpoint(direction, true), frontier);
 		to = edge_endpoint(direction, false);
 	}
-	appendStringInfo(sql, " JOIN %s AS g2 ON g2.id OPERATOR(gql.=) g1.%s",
-					 quote_qualified_identifier(graph, "nodes"), to);
+	if (join_end_node)
+		appendStringInfo(sql, " JOIN %s AS g2 ON g2.id OPERATOR(gql.=) g1.%s",
+						 quote_qualified_identifier(graph, "nodes"), to);
 }
 
 static int
@@ -14383,11 +14425,33 @@ autoplan_relation_rows(Oid relation)
 	return rows;
 }
 
+#define GQL_STAT_CACHE_SLOTS 4
+#define GQL_STAT_CACHE_MAX_MCV 128
+
+typedef struct GqlEndpointStatCache
+{
+	Oid			relid;
+	AttrNumber	attnum;
+	ItemPointerData tid;
+	TransactionId xmin;
+	bool		has_mcv;
+	int			nvalues;
+	double		max_freq;
+	int64		values[GQL_STAT_CACHE_MAX_MCV];
+	float4		numbers[GQL_STAT_CACHE_MAX_MCV];
+} GqlEndpointStatCache;
+
+static GqlEndpointStatCache endpoint_stat_cache[GQL_STAT_CACHE_SLOTS];
+
 static double
 estimate_root_work(Oid edges, const char *endpoint, int64 id, double rows, double *peak)
 {
+	int			slot_idx = ((edges & 1) << 1) | (endpoint[0] == 't' ? 1 : 0);
+	GqlEndpointStatCache *cache = &endpoint_stat_cache[slot_idx];
+	AttrNumber	attnum = (cache->relid == edges && cache->attnum > 0) ?
+		cache->attnum : get_attnum(edges, endpoint);
 	HeapTuple	tuple = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(edges),
-										Int16GetDatum(get_attnum(edges, endpoint)), BoolGetDatum(false));
+										Int16GetDatum(attnum), BoolGetDatum(false));
 	double		estimate = 1;
 
 	if (peak != NULL)
@@ -14397,28 +14461,81 @@ estimate_root_work(Oid edges, const char *endpoint, int64 id, double rows, doubl
 		Form_pg_statistic stats = (Form_pg_statistic) GETSTRUCT(tuple);
 		double		distinct = stats->stadistinct < 0 ? -stats->stadistinct * rows : stats->stadistinct;
 		double		residual = 1 - stats->stanullfrac;
-		AttStatsSlot slot;
+		TransactionId xmin = HeapTupleHeaderGetRawXmin(tuple->t_data);
 		bool		matched = false;
 
-		if (get_attstatsslot(&slot, tuple, STATISTIC_KIND_MCV, InvalidOid,
-							ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+		if (cache->relid == edges && cache->attnum == attnum &&
+			ItemPointerEquals(&cache->tid, &tuple->t_self) && cache->xmin == xmin)
 		{
-			Assert(slot.nvalues == slot.nnumbers);
-			if (peak != NULL)
-				for (int i = 0; i < slot.nnumbers; i++)
-					*peak = Max(*peak, rows * slot.numbers[i]);
-			for (int i = 0; i < slot.nvalues; i++)
+			if (cache->has_mcv)
 			{
-				if (DatumGetInt64(slot.values[i]) == id)
+				if (peak != NULL)
+					*peak = rows * cache->max_freq;
+				for (int i = 0; i < cache->nvalues; i++)
 				{
-					estimate = rows * slot.numbers[i];
-					matched = true;
-					break;
+					if (cache->values[i] == id)
+					{
+						estimate = rows * cache->numbers[i];
+						matched = true;
+						break;
+					}
+					residual -= cache->numbers[i];
 				}
-				residual -= slot.numbers[i];
+				distinct -= cache->nvalues;
 			}
-			distinct -= slot.nvalues;
-			free_attstatsslot(&slot);
+		}
+		else
+		{
+			AttStatsSlot slot;
+
+			if (get_attstatsslot(&slot, tuple, STATISTIC_KIND_MCV, InvalidOid,
+								ATTSTATSSLOT_VALUES | ATTSTATSSLOT_NUMBERS))
+			{
+				double		max_freq = 0;
+
+				Assert(slot.nvalues == slot.nnumbers);
+				for (int i = 0; i < slot.nnumbers; i++)
+					max_freq = Max(max_freq, slot.numbers[i]);
+				if (peak != NULL)
+					*peak = rows * max_freq;
+				if (slot.nvalues <= GQL_STAT_CACHE_MAX_MCV)
+				{
+					cache->relid = edges;
+					cache->attnum = attnum;
+					cache->tid = tuple->t_self;
+					cache->xmin = xmin;
+					cache->has_mcv = true;
+					cache->nvalues = slot.nvalues;
+					cache->max_freq = max_freq;
+					for (int i = 0; i < slot.nvalues; i++)
+					{
+						cache->values[i] = DatumGetInt64(slot.values[i]);
+						cache->numbers[i] = slot.numbers[i];
+					}
+				}
+				for (int i = 0; i < slot.nvalues; i++)
+				{
+					if (DatumGetInt64(slot.values[i]) == id)
+					{
+						estimate = rows * slot.numbers[i];
+						matched = true;
+						break;
+					}
+					residual -= slot.numbers[i];
+				}
+				distinct -= slot.nvalues;
+				free_attstatsslot(&slot);
+			}
+			else
+			{
+				cache->relid = edges;
+				cache->attnum = attnum;
+				cache->tid = tuple->t_self;
+				cache->xmin = xmin;
+				cache->has_mcv = false;
+				cache->nvalues = 0;
+				cache->max_freq = 0;
+			}
 		}
 		if (!matched && distinct > 0)
 			estimate = rows * residual / distinct;
@@ -14578,7 +14695,7 @@ emit_bfs_expand(StringInfo sql, const char *graph, const GqlEdgePattern *edge,
 								   " AS f(frontier_id, first_edge)");
 		appendStringInfo(sql, ") SELECT p.frontier_id, g2.id, %s%s", id,
 						 branch_by_edge ? ", p.first_edge" : "");
-		emit_expand(sql, graph, edge, false, "frontier_id", properties);
+		emit_expand(sql, graph, edge, false, "frontier_id", properties, true);
 	}
 	else
 	{
@@ -14672,7 +14789,7 @@ emit_bfs_history(GqlQuery *query, GqlQueryPlan *plan, const char *graph, Oid gra
 					 " UNION ALL SELECT p.depth + 1, g2.id, pg_catalog.array_append(p.node_ids, g2.id),"
 					 " pg_catalog.array_append(p.edge_ids, g1.id), %s",
 					 start_id, start_id, endpoint_columns, endpoint_columns);
-	emit_expand(&sql, graph, edge, false, "frontier_id", edge->predicate != NULL);
+	emit_expand(&sql, graph, edge, false, "frontier_id", edge->predicate != NULL, true);
 	appendStringInfo(&sql, " WHERE p.depth < $%d", length_arg);
 	if (edge_filter != NULL)
 		appendStringInfoString(&sql, edge_filter);
@@ -14682,6 +14799,182 @@ emit_bfs_history(GqlQuery *query, GqlQueryPlan *plan, const char *graph, Oid gra
 	emit_deferred_pattern_filters(&sql, query, plan, graphid);
 	appendStringInfoString(&sql, ") ELSE false END FROM paths AS p");
 	return sql.data;
+}
+
+static bool
+only_endpoint_id_equality(const GqlPredicate *predicate, int start_arg, int end_arg,
+						  bool allow_final)
+{
+	if (predicate == NULL)
+		return true;
+	check_stack_depth();
+	if (predicate->kind == GQL_PREDICATE_AND)
+		return only_endpoint_id_equality(predicate->data.operands.left, start_arg, end_arg, allow_final) &&
+			only_endpoint_id_equality(predicate->data.operands.right, start_arg, end_arg, allow_final);
+	if (allow_final && predicate->scope == GQL_SCOPE_PATH)
+		return true;
+	if (predicate->kind == GQL_PREDICATE_TEST)
+	{
+		const GqlTest *test = &predicate->data.test;
+		int			arg = graph_id_equality_arg(test);
+
+		return arg != 0 &&
+			((test->left->binding == 0 && arg == start_arg) ||
+			 (test->left->binding == 2 && arg == end_arg));
+	}
+	return false;
+}
+
+static bool
+valid_direct_edge_index(Relation index, AttrNumber key_attnum)
+{
+	return index != NULL &&
+		index->rd_rel->relam == BTREE_AM_OID &&
+		index->rd_index->indisvalid &&
+		!index->rd_index->indcheckxmin &&
+		RelationGetIndexPredicate(index) == NIL &&
+		index->rd_index->indnkeyatts >= 1 &&
+		index->rd_index->indkey.values[0] == key_attnum;
+}
+
+static void
+plan_direct_shortest_scan(GqlQuery *query, GqlQueryPlan *plan, const char *graph,
+						  Oid graphid, bool fixed, bool uses_endpoints,
+						  int start_arg, int end_arg)
+{
+	const GqlPattern *pattern = &query->patterns[0];
+	const GqlNodePattern *start = &pattern->nodes[0];
+	const GqlNodePattern *end = &pattern->nodes[1];
+	const GqlEdgePattern *edge = &pattern->edges[0];
+	GqlShortestPlan *shortest = plan->shortest;
+	Oid			namespace_oid;
+	Oid			nodes_oid;
+	Oid			edges_oid;
+	Oid			nodes_pkey;
+	Oid			outgoing_oid;
+	Oid			incoming_oid;
+	Relation	nodes_rel;
+	Relation	edges_rel;
+	Relation	pkey_rel;
+	Relation	outgoing_rel;
+	Relation	incoming_rel;
+	TupleDesc	nodes_desc;
+	TupleDesc	edges_desc;
+	bool		ok = false;
+
+	if (!fixed || uses_endpoints || shortest->length_starts != NIL ||
+		shortest->branch_by_edge || OidIsValid(query->working_graph.auth_role) ||
+		pattern->graph->has_edge_direction || graph_has_active_rls(graph) ||
+		query->need_start_properties || query->need_end_properties ||
+		query->need_start_labels || query->need_end_labels ||
+		!only_endpoint_id_equality(query->where, start_arg, end_arg, true) ||
+		!only_endpoint_id_equality(start->predicate, start_arg, end_arg, false) ||
+		!only_endpoint_id_equality(end->predicate, start_arg, end_arg, false) ||
+		start->labels.expr != NULL || list_length(start->labels.names) > 1 ||
+		end->labels.expr != NULL || list_length(end->labels.names) > 1 ||
+		edge->predicate != NULL || edge->deferred_predicate != NULL ||
+		edge->labels.expr != NULL || list_length(edge->labels.names) > 1)
+		return;
+
+	namespace_oid = get_namespace_oid(graph, true);
+	if (!OidIsValid(namespace_oid))
+		return;
+	nodes_oid = get_relname_relid("nodes", namespace_oid);
+	edges_oid = get_relname_relid("edges", namespace_oid);
+	outgoing_oid = get_relname_relid("outgoing", namespace_oid);
+	incoming_oid = get_relname_relid("incoming", namespace_oid);
+	if (!OidIsValid(nodes_oid) || !OidIsValid(edges_oid) ||
+		!OidIsValid(outgoing_oid) || !OidIsValid(incoming_oid) ||
+		object_aclcheck(RelationRelationId, nodes_oid, GetUserId(), ACL_SELECT) != ACLCHECK_OK ||
+		object_aclcheck(RelationRelationId, edges_oid, GetUserId(), ACL_SELECT) != ACLCHECK_OK)
+		return;
+
+	nodes_rel = table_open(nodes_oid, AccessShareLock);
+	edges_rel = table_open(edges_oid, AccessShareLock);
+	nodes_pkey = RelationGetPrimaryKeyIndex(nodes_rel, false);
+	pkey_rel = OidIsValid(nodes_pkey) ? try_index_open(nodes_pkey, AccessShareLock) : NULL;
+	outgoing_rel = try_index_open(outgoing_oid, AccessShareLock);
+	incoming_rel = try_index_open(incoming_oid, AccessShareLock);
+	nodes_desc = RelationGetDescr(nodes_rel);
+	edges_desc = RelationGetDescr(edges_rel);
+
+	if (!nodes_rel->rd_rel->relhassubclass && !edges_rel->rd_rel->relhassubclass &&
+		nodes_desc->natts >= 3 &&
+		TupleDescAttr(nodes_desc, 0)->atttypid == graphid &&
+		TupleDescAttr(nodes_desc, 2)->atttypid == TEXTARRAYOID &&
+		edges_desc->natts >= 4 &&
+		TupleDescAttr(edges_desc, 0)->atttypid == graphid &&
+		TupleDescAttr(edges_desc, 1)->atttypid == graphid &&
+		TupleDescAttr(edges_desc, 2)->atttypid == graphid &&
+		TupleDescAttr(edges_desc, 3)->atttypid == TEXTOID &&
+		valid_direct_edge_index(pkey_rel, 1) &&
+		valid_direct_edge_index(outgoing_rel, 2) &&
+		valid_direct_edge_index(incoming_rel, 3))
+		ok = true;
+
+	if (incoming_rel != NULL)
+		index_close(incoming_rel, AccessShareLock);
+	if (outgoing_rel != NULL)
+		index_close(outgoing_rel, AccessShareLock);
+	if (pkey_rel != NULL)
+		index_close(pkey_rel, AccessShareLock);
+	table_close(edges_rel, AccessShareLock);
+	table_close(nodes_rel, AccessShareLock);
+	if (!ok)
+		return;
+
+	shortest->nodes_oid = nodes_oid;
+	shortest->nodes_index_oid = nodes_pkey;
+	shortest->edges_oid = edges_oid;
+	shortest->outgoing_index_oid = outgoing_oid;
+	shortest->incoming_index_oid = incoming_oid;
+	shortest->direction = edge->direction;
+	shortest->start_label = start->labels.names != NIL ? linitial(start->labels.names) : NULL;
+	shortest->end_label = end->labels.names != NIL ? linitial(end->labels.names) : NULL;
+	shortest->edge_label = edge->labels.names != NIL ? linitial(edge->labels.names) : NULL;
+	shortest->start_arg = start_arg;
+	shortest->end_arg = end_arg;
+	shortest->direct_scan = true;
+}
+
+static bool
+can_direct_project_shortest(const GqlQuery *query, const GqlQueryPlan *plan,
+							bool fixed, int start_arg, int end_arg)
+{
+	ListCell   *cell;
+
+	if (!fixed || plan->result_sql != NULL || query->optional_match || query->optional_chain ||
+		!only_endpoint_id_equality(query->where, start_arg, end_arg, false))
+		return false;
+	foreach(cell, plan->result_inputs)
+	{
+		const GqlExpr *expr = lfirst(cell);
+		const GqlExpr *input = gql_projection_input(expr);
+
+		if (expr->deferred_sort_key || expr->has_horizontal_aggregate || staged_result_scalar(expr))
+			return false;
+		if (input == NULL)
+			return false;
+		if (input->has_horizontal_aggregate || input->horizontal || input->row_scalar ||
+			input->scalar_program != NULL || staged_result_scalar(input) ||
+			gql_is_hydrated_projection(input) || gql_is_deferred_horizontal(input) ||
+			input->path_from_rows)
+			return false;
+		switch (input->kind)
+		{
+			case GQL_EXPR_PATH_LENGTH:
+			case GQL_EXPR_NODE_IDS:
+			case GQL_EXPR_EDGE_IDS:
+				break;
+			case GQL_EXPR_GRAPH_ID:
+				if (input->edge_endpoint != 0 || (input->binding != 0 && input->binding != 2))
+					return false;
+				break;
+			default:
+				return false;
+		}
+	}
+	return true;
 }
 
 static bool
@@ -14897,7 +15190,9 @@ plan_shortest_bfs(GqlQuery *query, GqlQueryPlan *plan, const char *graph, Oid gr
 		emit_bfs_expand(&sql, graph, &reverse, edge_filter, endpoint_columns, false, false);
 		shortest->reach_sql = sql.data;
 	}
-	if (rows >= GQL_AUTOPLAN_MIN_EDGES)
+	plan_direct_shortest_scan(query, plan, graph, graphid, fixed, uses_endpoints, start_arg, end_arg);
+	shortest->direct_project = can_direct_project_shortest(query, plan, fixed, start_arg, end_arg);
+	if (rows >= (shortest->direct_scan ? 64 : GQL_AUTOPLAN_MIN_EDGES))
 	{
 		int64		start_key = DatumGetInt64(plan->values[start_arg - 1]);
 		int64		end_key = DatumGetInt64(plan->values[end_arg - 1]);
@@ -14995,6 +15290,99 @@ emit_layer_hops(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const char 
 }
 
 static void
+emit_unrolled_paths(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const char *graph,
+					Oid graphid, const char *edge_filter, int end_labels, int end_arg)
+{
+	const GqlPattern *pattern = &query->patterns[0];
+	const GqlEdgePattern *edge = &pattern->edges[0];
+	const GqlNodePattern *start = &pattern->nodes[0];
+	const GqlNodePattern *end = &pattern->nodes[1];
+	bool		distinct_edges = gql_path_requires_distinct_edges(query, pattern);
+	bool		end_filter = has_node_filter(end);
+	bool		join_end = query->need_end_properties || query->need_end_labels || end_filter;
+	int			start_labels = has_node_filter(start) ? bind_label_filter(plan, &start->labels, true) : 0;
+	const char *edges_rel = quote_qualified_identifier(graph, "edges");
+	const char *from_col = edge_endpoint(edge->direction, true);
+	const char *to_col = edge_endpoint(edge->direction, false);
+
+	appendStringInfo(sql,
+					 "WITH paths (start_id, end_id, depth, start_properties, end_properties%s%s%s) AS ("
+					 "SELECT g0.id, p.end_id, p.depth, %s, %s",
+					 end_filter ? ", end_matches" : "",
+					 query->need_start_labels ? ", start_labels" : "",
+					 query->need_end_labels ? ", end_labels" : "",
+					 query->need_start_properties ? "g0.properties" : "NULL::pg_catalog.jsonb",
+					 query->need_end_properties ? "g2.properties" : "NULL::pg_catalog.jsonb");
+	if (end_filter)
+	{
+		appendStringInfoString(sql, ", CASE WHEN g2.id IS NOT NULL THEN ");
+		emit_node_filter(sql, query, plan, graphid, end, 2, end_labels, -1);
+		appendStringInfoString(sql, " ELSE false END");
+	}
+	appendStringInfo(sql,
+					 "%s%s"
+					 " FROM %s AS g0"
+					 " CROSS JOIN LATERAL ("
+					 "SELECT g0.id AS end_id",
+					 query->need_start_labels ? ", g0.labels" : "",
+					 query->need_end_labels ? ", g2.labels" : "",
+					 quote_qualified_identifier(graph, "nodes"));
+	if (join_end)
+	{
+		if (edge->min_hops > 0)
+			appendStringInfoString(sql, ", NULL::gql.graphid AS end_node_id");
+		else if (end_arg != 0)
+			appendStringInfo(sql, ", CASE WHEN g0.id OPERATOR(gql.=) $%d THEN g0.id END AS end_node_id", end_arg);
+		else
+			appendStringInfoString(sql, ", g0.id AS end_node_id");
+	}
+	appendStringInfoString(sql, ", 0 AS depth UNION ALL SELECT h.end_id");
+	if (join_end)
+	{
+		if (edge->min_hops <= 1 && end->binding != 0 && end_arg == 0)
+			appendStringInfoString(sql, ", h.end_id AS end_node_id");
+		else
+		{
+			appendStringInfo(sql, ", CASE WHEN h.depth >= %d", edge->min_hops);
+			if (end->binding == 0)
+				appendStringInfoString(sql, " AND h.end_id OPERATOR(gql.=) g0.id");
+			if (end_arg != 0)
+				appendStringInfo(sql, " AND h.end_id OPERATOR(gql.=) $%d", end_arg);
+			appendStringInfoString(sql, " THEN h.end_id END AS end_node_id");
+		}
+	}
+	appendStringInfo(sql,
+					 ", h.depth FROM (SELECT g1.id AS e1_id, g1.%s AS end_id"
+					 " FROM %s AS g1 WHERE g1.%s OPERATOR(gql.=) g0.id%s) AS e1"
+					 " CROSS JOIN LATERAL (SELECT e1.end_id, 1 AS depth",
+					 to_col, edges_rel, from_col,
+					 edge_filter != NULL ? edge_filter : "");
+	if (edge->max_hops >= 2)
+	{
+		appendStringInfo(sql,
+						 " UNION ALL SELECT g1.%s AS end_id, 2 AS depth"
+						 " FROM %s AS g1 WHERE g1.%s OPERATOR(gql.=) e1.end_id%s",
+						 to_col, edges_rel, from_col,
+						 edge_filter != NULL ? edge_filter : "");
+		if (distinct_edges)
+			appendStringInfoString(sql, " AND g1.id OPERATOR(gql.<>) e1.e1_id");
+	}
+	appendStringInfoString(sql, ") AS h) AS p");
+	if (join_end)
+		appendStringInfo(sql, " LEFT JOIN %s AS g2 ON g2.id OPERATOR(gql.=) p.end_node_id",
+						 quote_qualified_identifier(graph, "nodes"));
+	appendStringInfoString(sql, " WHERE true");
+	if (has_node_filter(start))
+	{
+		appendStringInfoString(sql, " AND ");
+		emit_node_filter(sql, query, plan, graphid, start, 0, start_labels, -1);
+	}
+	if (query->where != NULL)
+		emit_predicate_conjuncts(sql, query, plan, query->where, graphid, GQL_SCOPE_START, false);
+	appendStringInfoString(sql, ") ");
+}
+
+static void
 emit_paths(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const char *graph,
 		   Oid graphid, bool chunk_expand, const char *edge_filter, bool layer_expand)
 {
@@ -15007,32 +15395,56 @@ emit_paths(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const char *grap
 	bool		distinct_edges = gql_path_requires_distinct_edges(query, pattern);
 	bool		edge_ids = query->need_edge_ids || distinct_edges;
 	bool		end_filter = has_node_filter(end);
+	bool		defer_end_node = !layer_expand && !graph_has_active_rls(graph);
 	int			end_labels = bind_label_filter(plan, &end->labels, true);
-	const char *next_id = layer_expand ? "h.next_id" : "g2.id";
+	int			start_arg = 0;
+	int			end_arg = 0;
+	const char *next_id = layer_expand ? "h.next_id" :
+		!defer_end_node ? "g2.id" :
+		(edge->direction == GQL_EDGE_EITHER || chunk_expand) ? "g1.next_id" :
+		psprintf("g1.%s", edge_endpoint(edge->direction, false));
 	const char *edge_id = layer_expand ? "h.edge_id" : "g1.id";
 
+	if (defer_end_node)
+		shortest_endpoints(query, &start_arg, &end_arg);
+	if (defer_end_node && !chunk_expand && start_arg != 0 &&
+		(edge->direction == GQL_EDGE_OUTGOING || edge->direction == GQL_EDGE_INCOMING) &&
+		edge->max_hops >= 1 && edge->max_hops <= 2 &&
+		!node_ids && !query->need_edge_ids)
+	{
+		emit_unrolled_paths(sql, query, plan, graph, graphid, edge_filter, end_labels, end_arg);
+		return;
+	}
+
 	appendStringInfo(sql,
-					 "WITH RECURSIVE paths (start_id, end_id, depth, start_properties, end_properties%s%s%s%s%s) AS ("
-					 "SELECT g0.id, g0.id, 0, %s, %s",
+					 "WITH RECURSIVE %s (start_id, end_id, depth, start_properties%s%s%s%s%s%s) AS ("
+					 "SELECT g0.id, g0.id, 0, %s%s",
+					 defer_end_node ? "raw_paths" : "paths",
+					 defer_end_node ? "" : ", end_properties",
 					 node_ids ? ", node_ids" : "", edge_ids ? ", edge_ids" : "",
-					 end_filter ? ", end_matches" : "",
+					 (!defer_end_node && end_filter) ? ", end_matches" : "",
 					 query->need_start_labels ? ", start_labels" : "",
-					 query->need_end_labels ? ", end_labels" : "",
+					 (!defer_end_node && query->need_end_labels) ? ", end_labels" : "",
 					 query->need_start_properties ? "g0.properties" : "NULL::pg_catalog.jsonb",
-					 query->need_end_properties ? "g0.properties" : "NULL::pg_catalog.jsonb");
+					 defer_end_node ? "" :
+					 (query->need_end_properties && edge->min_hops == 0) ? ", g0.properties" : ", NULL::pg_catalog.jsonb");
 	if (node_ids)
 		appendStringInfoString(sql, ", ARRAY[g0.id]");
 	if (edge_ids)
 		appendStringInfoString(sql, ", ARRAY[]::gql.graphid[]");
-	if (end_filter)
+	if (!defer_end_node && end_filter)
 	{
 		appendStringInfoString(sql, ", ");
-		emit_node_filter(sql, query, plan, graphid, end, 0, end_labels, -1);
+		if (edge->min_hops == 0)
+			emit_node_filter(sql, query, plan, graphid, end, 0, end_labels, -1);
+		else
+			appendStringInfoString(sql, "false");
 	}
 	if (query->need_start_labels)
 		appendStringInfoString(sql, ", g0.labels");
-	if (query->need_end_labels)
-		appendStringInfoString(sql, ", g0.labels");
+	if (!defer_end_node && query->need_end_labels)
+		appendStringInfoString(sql, edge->min_hops == 0 ? ", g0.labels" :
+							   ", NULL::pg_catalog.text[] COLLATE pg_catalog.\"C\"");
 	appendStringInfo(sql, " FROM %s AS g0 WHERE true", quote_qualified_identifier(graph, "nodes"));
 	if (has_node_filter(start))
 	{
@@ -15046,14 +15458,16 @@ emit_paths(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const char *grap
 	if (layer_expand)
 		emit_layer_hops(sql, query, plan, graph, graphid, edge_filter, end_labels);
 	appendStringInfo(sql,
-					 "SELECT p.start_id, %s, p.depth + 1, p.start_properties, %s",
-					 next_id, !query->need_end_properties ? "NULL::pg_catalog.jsonb" :
-					 layer_expand ? "h.properties" : "g2.properties");
+					 "SELECT p.start_id, %s, p.depth + 1, p.start_properties%s",
+					 next_id,
+					 defer_end_node ? "" :
+					 !query->need_end_properties ? ", NULL::pg_catalog.jsonb" :
+					 layer_expand ? ", h.properties" : ", g2.properties");
 	if (node_ids)
 		appendStringInfo(sql, ", pg_catalog.array_append(p.node_ids, %s)", next_id);
 	if (edge_ids)
 		appendStringInfo(sql, ", pg_catalog.array_append(p.edge_ids, %s)", edge_id);
-	if (end_filter)
+	if (!defer_end_node && end_filter)
 	{
 		appendStringInfoString(sql, ", ");
 		if (layer_expand)
@@ -15063,13 +15477,13 @@ emit_paths(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const char *grap
 	}
 	if (query->need_start_labels)
 		appendStringInfoString(sql, ", p.start_labels");
-	if (query->need_end_labels)
+	if (!defer_end_node && query->need_end_labels)
 		appendStringInfoString(sql, layer_expand ? ", h.labels" : ", g2.labels");
 	if (layer_expand)
 		appendStringInfoString(sql, " FROM layer AS p JOIN hops AS h ON h.from_id OPERATOR(gql.=) p.end_id WHERE true");
 	else
 	{
-		emit_expand(sql, graph, edge, chunk_expand, "end_id", edge->predicate != NULL);
+		emit_expand(sql, graph, edge, chunk_expand, "end_id", edge->predicate != NULL, !defer_end_node);
 		appendStringInfoString(sql, " WHERE true");
 		if (edge->max_hops != GQL_UNBOUNDED)
 			appendStringInfo(sql, " AND p.depth < %d", edge->max_hops);
@@ -15087,7 +15501,48 @@ emit_paths(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const char *grap
 		appendStringInfo(sql, " AND (%s OPERATOR(gql.=) p.start_id"
 						 " OR NOT (%s OPERATOR(gql.=) ANY(p.node_ids)))", next_id, next_id);
 	}
-	appendStringInfoString(sql, layer_expand ? ")) " : ") ");
+	if (defer_end_node)
+	{
+		bool		join_end = query->need_end_properties || query->need_end_labels || end_filter;
+
+		appendStringInfo(sql,
+						 "), paths (start_id, end_id, depth, start_properties, end_properties%s%s%s%s%s) AS ("
+						 "SELECT p.start_id, p.end_id, p.depth, p.start_properties, %s%s%s%s%s%s"
+						 " FROM raw_paths AS p",
+						 node_ids ? ", node_ids" : "", edge_ids ? ", edge_ids" : "",
+						 end_filter ? ", end_matches" : "",
+						 query->need_start_labels ? ", start_labels" : "",
+						 query->need_end_labels ? ", end_labels" : "",
+						 query->need_end_properties ? "g2.properties" : "NULL::pg_catalog.jsonb",
+						 node_ids ? ", p.node_ids" : "", edge_ids ? ", p.edge_ids" : "",
+						 end_filter ? ", COALESCE(g2.end_matches, false)" : "",
+						 query->need_start_labels ? ", p.start_labels" : "",
+						 query->need_end_labels ? ", g2.labels" : "");
+		if (join_end)
+		{
+			appendStringInfoString(sql, " LEFT JOIN LATERAL (SELECT true AS matched");
+			if (query->need_end_properties)
+				appendStringInfoString(sql, ", g2.properties");
+			if (query->need_end_labels)
+				appendStringInfoString(sql, ", g2.labels");
+			if (end_filter)
+			{
+				appendStringInfoString(sql, ", ");
+				emit_node_filter(sql, query, plan, graphid, end, 2, end_labels, -1);
+				appendStringInfoString(sql, " AS end_matches");
+			}
+			appendStringInfo(sql, " FROM %s AS g2 WHERE p.depth >= %d",
+							 quote_qualified_identifier(graph, "nodes"), edge->min_hops);
+			if (end->binding == 0)
+				appendStringInfoString(sql, " AND p.end_id OPERATOR(gql.=) p.start_id");
+			if (end_arg != 0)
+				appendStringInfo(sql, " AND p.end_id OPERATOR(gql.=) $%d", end_arg);
+			appendStringInfoString(sql, " AND g2.id OPERATOR(gql.=) p.end_id OFFSET 0) AS g2 ON true");
+		}
+		appendStringInfoString(sql, ") ");
+	}
+	else
+		appendStringInfoString(sql, layer_expand ? ")) " : ") ");
 }
 
 static void
@@ -16839,9 +17294,15 @@ emit_window(StringInfo sql, const GqlPageClause *page, const GqlResultWindow *wi
 {
 	Assert(!window_has_page_error(window) || (page->offset == NULL && page->limit == NULL));
 	if (page->offset != NULL)
-		appendStringInfo(sql, " OFFSET $%d", bind_value(plan, INT8OID, Int64GetDatum(window->offset), false) - first);
+	{
+		(void) bind_value(plan, INT8OID, Int64GetDatum(window->offset), false);
+		appendStringInfo(sql, " OFFSET " INT64_FORMAT, window->offset);
+	}
 	if (page->limit != NULL)
-		appendStringInfo(sql, " LIMIT $%d", bind_value(plan, INT8OID, Int64GetDatum(window->limit), false) - first);
+	{
+		(void) bind_value(plan, INT8OID, Int64GetDatum(window->limit), false);
+		appendStringInfo(sql, " LIMIT " INT64_FORMAT, window->limit);
+	}
 }
 
 static void
@@ -18277,18 +18738,34 @@ emit_reused_binding_test(StringInfo sql, const GqlBinding *binding, int index, i
 static void
 emit_segment_hop(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const GqlEdgePattern *edge,
 				 const GqlBinding *binding, const char *graph, const char *nodes, const char *edges,
-				 Oid graphid, int position, bool node_properties, bool node_labels)
+				 Oid graphid, int position, bool node_properties, bool node_labels,
+				 const char **next_node_id)
 {
-	const char *to = edge_endpoint(edge->direction, false);
+	const char *to = edge->direction == GQL_EDGE_EITHER ? "next_id" : edge_endpoint(edge->direction, false);
 	int			e = edge->binding;
 	bool		named = binding->name != NULL;
 	bool		edge_properties = named && binding->properties;
 	const GqlPattern *pattern = &query->patterns[query->active_pattern];
 	GqlPathMode mode = pattern->path_mode;
+	bool		active_rls = graph_has_active_rls(graph);
+	bool		join_node = node_properties || node_labels || active_rls;
+	const char *next_id = active_rls ? "g0.id" : psprintf("g%d.%s", e, to);
 
-	appendStringInfo(sql, "SELECT g0.id, %s, %s, g%d.id, ",
-					 node_properties ? "g0.properties" : "NULL::pg_catalog.jsonb",
-					 node_labels ? "g0.labels" : "NULL::pg_catalog.text[] COLLATE pg_catalog.\"C\"", e);
+	*next_node_id = next_id;
+	appendStringInfo(sql, "SELECT %s, ", next_id);
+	if (!node_properties)
+		appendStringInfoString(sql, "NULL::pg_catalog.jsonb, ");
+	else if (edge->min_hops > 1)
+		appendStringInfo(sql, "CASE WHEN p.hops + 1 >= %d THEN g0.properties END, ", edge->min_hops);
+	else
+		appendStringInfoString(sql, "g0.properties, ");
+	if (!node_labels)
+		appendStringInfoString(sql, "NULL::pg_catalog.text[] COLLATE pg_catalog.\"C\", ");
+	else if (edge->min_hops > 1)
+		appendStringInfo(sql, "CASE WHEN p.hops + 1 >= %d THEN g0.labels END, ", edge->min_hops);
+	else
+		appendStringInfoString(sql, "g0.labels, ");
+	appendStringInfo(sql, "g%d.id, ", e);
 	if (edge_properties)
 		appendStringInfo(sql, "g%d.properties, ", e);
 	else
@@ -18311,12 +18788,19 @@ emit_segment_hop(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const GqlE
 		appendStringInfoString(sql, " UNION ALL ");
 		emit_expand_branch(sql, graph, edges, GQL_EDGE_INCOMING, false, true, properties, binding->endpoints, "end_id");
 		appendStringInfo(sql, ") AS g%d", e);
-		to = "next_id";
 	}
 	else
 		appendStringInfo(sql, "%s AS g%d", edges, e);
-	appendStringInfo(sql, " JOIN %s AS g0 ON g0.id OPERATOR(gql.=) g%d.%s"
-					 " WHERE p.term = %d", nodes, e, to, position);
+	if (join_node)
+	{
+		if (edge->min_hops > 1 && !active_rls)
+			appendStringInfo(sql, " LEFT JOIN %s AS g0 ON p.hops + 1 >= %d AND g0.id OPERATOR(gql.=) g%d.%s",
+							 nodes, edge->min_hops, e, to);
+		else
+			appendStringInfo(sql, " JOIN %s AS g0 ON g0.id OPERATOR(gql.=) g%d.%s",
+							 nodes, e, to);
+	}
+	appendStringInfo(sql, " WHERE p.term = %d", position);
 	if (pattern->regular_unbounded_walk)
 		appendStringInfoString(sql, " AND p.depth < (SELECT hops FROM walk_limit)");
 	if (edge->max_hops != GQL_UNBOUNDED)
@@ -18329,15 +18813,16 @@ emit_segment_hop(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const GqlE
 	if (gql_path_requires_distinct_edges(query, pattern))
 		appendStringInfo(sql, " AND NOT (g%d.id OPERATOR(gql.=) ANY(p.edge_ids))", e);
 	if (mode == GQL_PATH_ACYCLIC)
-		appendStringInfoString(sql, " AND NOT (g0.id OPERATOR(gql.=) ANY(p.node_ids))");
+		appendStringInfo(sql, " AND NOT (%s OPERATOR(gql.=) ANY(p.node_ids))", next_id);
 	if (mode == GQL_PATH_SIMPLE)
-		appendStringInfoString(sql, " AND (p.depth = 0 OR p.end_id OPERATOR(gql.<>) p.start_id)"
-							   " AND (g0.id OPERATOR(gql.=) p.start_id OR NOT (g0.id OPERATOR(gql.=) ANY(p.node_ids)))");
+		appendStringInfo(sql, " AND (p.depth = 0 OR p.end_id OPERATOR(gql.<>) p.start_id)"
+						 " AND (%s OPERATOR(gql.=) p.start_id OR NOT (%s OPERATOR(gql.=) ANY(p.node_ids)))",
+						 next_id, next_id);
 }
 
 static void
 emit_segment_local_modes(StringInfo sql, const GqlQuery *query, const GqlPattern *scope,
-						 int index, int edge_binding, const GqlIteration *iteration)
+						 int index, int edge_binding, const char *next_id, const GqlIteration *iteration)
 {
 	const GqlPattern *outer = &query->patterns[query->active_pattern];
 	ListCell   *cell;
@@ -18365,15 +18850,15 @@ emit_segment_local_modes(StringInfo sql, const GqlQuery *query, const GqlPattern
 			appendStringInfo(sql, " AND NOT (g%d.id OPERATOR(gql.=) ANY(p.edge_ids[(%s) + 1:]))",
 							 edge_binding, start);
 		else if (range->mode == GQL_PATH_ACYCLIC)
-			appendStringInfo(sql, " AND NOT (g0.id OPERATOR(gql.=) ANY(p.node_ids[(%s) + 1:]))", start);
+			appendStringInfo(sql, " AND NOT (%s OPERATOR(gql.=) ANY(p.node_ids[(%s) + 1:]))", next_id, start);
 		else
 		{
 			Assert(range->mode == GQL_PATH_SIMPLE);
 			/* A return to the start may end the range but cannot precede another hop. */
 			appendStringInfo(sql, " AND (p.depth = (%s) OR p.end_id OPERATOR(gql.<>) p.node_ids[(%s) + 1])"
-							 " AND (g0.id OPERATOR(gql.=) p.node_ids[(%s) + 1]"
-							 " OR NOT (g0.id OPERATOR(gql.=) ANY(p.node_ids[(%s) + 1:])))",
-							 start, start, start, start);
+							 " AND (%s OPERATOR(gql.=) p.node_ids[(%s) + 1]"
+							 " OR NOT (%s OPERATOR(gql.=) ANY(p.node_ids[(%s) + 1:])))",
+							 start, start, next_id, start, next_id, start);
 		}
 		pfree(start);
 	}
@@ -19128,17 +19613,23 @@ typedef struct GqlSegmentContext
 } GqlSegmentContext;
 
 static bool
-plain_fixed_component(const GqlQuery *query, const GqlPattern *pattern)
+unique_split_component(const GqlQuery *query, const GqlPattern *pattern)
 {
+	int			variable = 0;
+
 	if (query->npatterns < 2 || query->mutation != GQL_MUTATION_NONE ||
 		query->deferred_pattern_filters != NIL || pattern->nedges == 0 ||
 		pattern->repeat_scopes != NIL || pattern->subpaths != NIL ||
 		pattern->local_modes != NIL || pattern->selector != GQL_SELECT_ALL_PATHS)
 		return false;
 	for (int i = 0; i < pattern->nedges; i++)
-		if (pattern->edges[i].quantified || pattern->edges[i].deferred_predicate != NULL)
+	{
+		if (pattern->edges[i].deferred_predicate != NULL)
 			return false;
-	return true;
+		if (pattern->edges[i].min_hops != pattern->edges[i].max_hops)
+			variable++;
+	}
+	return variable <= 1;
 }
 
 static void
@@ -19150,6 +19641,21 @@ segment_boundary_columns(const GqlBindings *bindings, const GqlNodePattern *node
 	*properties |= binding->properties || predicate_reads(node->predicate, GQL_EXPR_PROPERTY);
 	*labels |= binding->labels || has_label_filter(&node->labels) ||
 		predicate_reads(node->predicate, GQL_EXPR_LABELED);
+}
+
+static void
+segment_reachable_columns(const GqlBindings *bindings, const GqlPattern *scope,
+						  int first_node, bool *properties, bool *labels)
+{
+	*properties = false;
+	*labels = false;
+	for (int j = first_node; j <= scope->nedges; j++)
+	{
+		if (j > 0)
+			segment_boundary_columns(bindings, &scope->nodes[j], properties, labels);
+		if (j == scope->nedges || scope->edges[j].min_hops > 0)
+			break;
+	}
 }
 
 typedef struct GqlSegmentPosition
@@ -19186,13 +19692,10 @@ emit_segment_transitions(StringInfo sql, const GqlSegmentContext *ctx, const Gql
 			GqlEdgePattern reversed;
 			bool		properties = ctx->node_properties;
 			bool		labels = ctx->node_labels;
+			const char *next_id;
 
 			if (ctx->fixed_columns)
-			{
-				/* A fixed hop replaces the boundary before the next advance. */
-				properties = labels = false;
-				segment_boundary_columns(ctx->bindings, end, &properties, &labels);
-			}
+				segment_reachable_columns(ctx->bindings, scope, i + 1, &properties, &labels);
 			if (ctx->plan->reverse_cycle)
 			{
 				Assert(owner == NULL && scope->nedges == 2);
@@ -19203,9 +19706,9 @@ emit_segment_transitions(StringInfo sql, const GqlSegmentContext *ctx, const Gql
 			}
 			emit_segment_hop(sql, ctx->query, ctx->plan, edge, &bindings[edge->binding],
 							 ctx->graph, ctx->nodes, ctx->edges, ctx->graphid, term,
-							 properties, labels);
+							 properties, labels, &next_id);
 			for (const GqlSegmentPosition *at = &position; at != NULL; at = at->parent)
-				emit_segment_local_modes(sql, ctx->query, at->scope, at->index, edge->binding, at->iteration);
+				emit_segment_local_modes(sql, ctx->query, at->scope, at->index, edge->binding, next_id, at->iteration);
 			appendStringInfoString(sql, " UNION ALL ");
 			emit_segment_advance(sql, ctx->query, ctx->plan, ctx->graphid, end, &bindings[end->binding],
 								 term, to, edge->min_hops, slot, last ? slot : 0, 0);
@@ -19259,7 +19762,7 @@ emit_segmented_states(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const
 	const char *nodes = quote_qualified_identifier(graph, "nodes");
 	const char *edges = quote_qualified_identifier(graph, "edges");
 	GqlSegmentContext ctx = {query, plan, bindings, graph, nodes, edges, graphid, false, false,
-		plain_fixed_component(query, pattern)};
+		pattern->repeat_scopes == NIL};
 	bool		track_outer_depths = pattern->local_modes != NIL || pattern->subpaths != NIL;
 	bool		node_ids = query->need_node_ids || pattern->subpaths != NIL ||
 		pattern->path_mode == GQL_PATH_SIMPLE || pattern->path_mode == GQL_PATH_ACYCLIC ||
@@ -19272,7 +19775,7 @@ emit_segmented_states(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const
 	for (int i = 0; i < pattern->nedges; i++)
 		track_outer_depths |= pattern->edges[i].deferred_predicate != NULL;
 	if (ctx.fixed_columns)
-		segment_boundary_columns(bindings, start, &ctx.node_properties, &ctx.node_labels);
+		segment_reachable_columns(bindings, pattern, 0, &ctx.node_properties, &ctx.node_labels);
 	else
 		segment_node_columns(&ctx, pattern);
 	foreach(cell, pattern->repeat_scopes)
@@ -19367,15 +19870,46 @@ emit_segmented_path_complete(StringInfo sql, const GqlPattern *pattern, int term
 	appendStringInfo(sql, "p.term = %d%s", term, pattern->has_outer_node ? "" : " AND p.depth > 0");
 }
 
+static bool
+has_segmented_deferred_filters(const GqlQuery *query, const GqlPattern *pattern)
+{
+	List	   *filters = query->npatterns > 1 ? query->path_filters[query->active_pattern] :
+		query->deferred_pattern_filters;
+	ListCell   *cell;
+
+	if (filters != NIL)
+		return true;
+	for (int i = 0; i < pattern->nedges; i++)
+		if (pattern->edges[i].deferred_predicate != NULL)
+			return true;
+	foreach(cell, pattern->repeat_scopes)
+	{
+		const GqlRepeatedPath *repeat = lfirst(cell);
+
+		if (repeat->deferred_filters != NIL)
+			return true;
+	}
+	return false;
+}
+
 static void
 emit_segmented_match_test(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const GqlBindings *bindings,
 						  const char *graph, Oid graphid, int term)
 {
 	const GqlPattern *pattern = &query->patterns[query->active_pattern];
-	const char *nodes = quote_qualified_identifier(graph, "nodes");
-	const char *edges = quote_qualified_identifier(graph, "edges");
+	const char *nodes;
+	const char *edges;
 	ListCell   *cell;
 
+	if (!has_segmented_deferred_filters(query, pattern))
+	{
+		appendStringInfoChar(sql, '(');
+		emit_segmented_path_complete(sql, pattern, term);
+		appendStringInfoChar(sql, ')');
+		return;
+	}
+	nodes = quote_qualified_identifier(graph, "nodes");
+	edges = quote_qualified_identifier(graph, "edges");
 	appendStringInfoString(sql, "CASE WHEN ");
 	emit_segmented_path_complete(sql, pattern, term);
 	appendStringInfoString(sql, " THEN (true");
@@ -19390,6 +19924,92 @@ emit_segmented_match_test(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, c
 	appendStringInfoString(sql, ") ELSE false END");
 }
 
+static char *
+emit_unrolled_reverse_cycle(GqlQuery *query, GqlQueryPlan *plan, const GqlBindings *bindings,
+							const char *graph, Oid graphid, const char *select_clause, int select_len)
+{
+	const GqlPattern *pattern = &query->patterns[0];
+	const GqlNodePattern *start = &pattern->nodes[0];
+	const GqlNodePattern *mid = &pattern->nodes[1];
+	const GqlEdgePattern *first = &pattern->edges[0];
+	const GqlEdgePattern *last = &pattern->edges[1];
+	const GqlBinding *start_b = &bindings->entities[0];
+	const GqlBinding *mid_b = &bindings->entities[2];
+	const char *nodes_rel = quote_qualified_identifier(graph, "nodes");
+	const char *edges_rel = quote_qualified_identifier(graph, "edges");
+	const char *from_col = edge_endpoint(first->direction, true);
+	const char *to_col = edge_endpoint(first->direction, false);
+	bool		mid_filter = has_node_filter(mid);
+	bool		join_mid = (mid_b->name != NULL && (mid_b->properties || mid_b->labels)) || mid_filter;
+	StringInfoData sql;
+
+	initStringInfo(&sql);
+	appendStringInfoString(&sql,
+						   "WITH candidates AS (SELECT g0.id AS start_id, g0.id AS end_id, h.depth AS depth, true AS matched");
+	if (start_b->name != NULL)
+	{
+		appendStringInfoString(&sql, ", g0.id AS g0_id");
+		if (start_b->properties)
+			appendStringInfoString(&sql, ", g0.properties AS g0_properties");
+		if (start_b->labels)
+			appendStringInfoString(&sql, ", g0.labels AS g0_labels");
+	}
+	if (mid_b->name != NULL)
+	{
+		appendStringInfoString(&sql, ", c.g2_id AS g2_id");
+		if (mid_b->properties)
+			appendStringInfoString(&sql, ", c.g2_properties AS g2_properties");
+		if (mid_b->labels)
+			appendStringInfoString(&sql, ", c.g2_labels AS g2_labels");
+	}
+	appendStringInfo(&sql,
+					 " FROM %s AS g0"
+					 " CROSS JOIN LATERAL (SELECT %s AS g2_id%s%s, e_last.id AS e_last_id, e_last.%s AS mid_id"
+					 " FROM %s AS g3",
+					 nodes_rel,
+					 join_mid ? "g2.id" : psprintf("g3.%s", from_col),
+					 (mid_b->name != NULL && mid_b->properties) ? ", g2.properties AS g2_properties" : "",
+					 (mid_b->name != NULL && mid_b->labels) ? ", g2.labels AS g2_labels" : "",
+					 from_col,
+					 edges_rel);
+	if (join_mid)
+		appendStringInfo(&sql, " JOIN %s AS g2 ON g2.id OPERATOR(gql.=) g3.%s", nodes_rel, from_col);
+	appendStringInfo(&sql,
+					 " JOIN %s AS e_last ON e_last.%s OPERATOR(gql.=) %s AND ",
+					 edges_rel, to_col, join_mid ? "g2.id" : psprintf("g3.%s", from_col));
+	emit_label_filter(&sql, &first->labels, "e_last.label", 1, false, plan->index_edge_labels);
+	appendStringInfo(&sql, " WHERE g3.%s OPERATOR(gql.=) g0.id AND ", to_col);
+	emit_label_filter(&sql, &last->labels, "g3.label", 1, false, plan->index_edge_labels);
+	if (mid_filter)
+	{
+		appendStringInfoString(&sql, " AND ");
+		emit_label_filter(&sql, &mid->labels, "g2.labels", 1, true, false);
+	}
+	appendStringInfo(&sql,
+					 " OFFSET 0) AS c"
+					 " LEFT JOIN %s AS e_first ON e_first.%s OPERATOR(gql.=) g0.id"
+					 " AND e_first.%s OPERATOR(gql.=) c.mid_id AND ",
+					 edges_rel, from_col, to_col);
+	emit_label_filter(&sql, &first->labels, "e_first.label", 1, false, plan->index_edge_labels);
+	appendStringInfo(&sql,
+					 " AND e_first.id OPERATOR(gql.<>) c.e_last_id"
+					 " CROSS JOIN LATERAL ("
+					 "SELECT 2 AS depth WHERE c.mid_id OPERATOR(gql.=) g0.id AND e_first.id IS NULL"
+					 " UNION ALL SELECT 3 AS depth WHERE e_first.id IS NOT NULL"
+					 " UNION ALL SELECT 2 AS depth WHERE c.mid_id OPERATOR(gql.=) g0.id AND e_first.id IS NOT NULL"
+					 ") AS h WHERE true");
+	if (has_node_filter(start))
+	{
+		appendStringInfoString(&sql, " AND ");
+		emit_label_filter(&sql, &start->labels, "g0.labels", 1, true, false);
+	}
+	emit_predicate_conjuncts(&sql, query, plan, query->where, graphid, GQL_SCOPE_START, false);
+	appendStringInfoString(&sql, ") ");
+	appendBinaryStringInfo(&sql, select_clause, select_len);
+	appendStringInfoString(&sql, " FROM candidates AS p");
+	return sql.data;
+}
+
 static void
 emit_segmented_paths(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const GqlBindings *bindings,
 					 const char *graph, Oid graphid, int nmatched)
@@ -19397,7 +20017,16 @@ emit_segmented_paths(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const 
 	int			term = emit_segmented_states(sql, query, plan, bindings, graph, graphid, nmatched, 0);
 
 	appendStringInfoString(sql, ", candidates AS (SELECT p.*, ");
-	emit_segmented_match_test(sql, query, plan, bindings, graph, graphid, term);
+	if (query->patterns[0].selector == GQL_SELECT_ALL_PATHS && query->where != NULL)
+	{
+		appendStringInfoString(sql, "CASE WHEN ");
+		emit_segmented_match_test(sql, query, plan, bindings, graph, graphid, term);
+		appendStringInfoString(sql, " THEN COALESCE((");
+		emit_predicate(sql, query, plan, query->where, graphid, true, -1);
+		appendStringInfoString(sql, "), false) ELSE false END");
+	}
+	else
+		emit_segmented_match_test(sql, query, plan, bindings, graph, graphid, term);
 	appendStringInfoString(sql, " AS matched FROM paths AS p) ");
 }
 
@@ -19406,7 +20035,7 @@ emit_segmented_qualification(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan
 							 Oid graphid, bool separate_where)
 {
 	appendStringInfoString(sql, separate_where ? "p.matched, " : "p.matched AND ");
-	if (query->where != NULL)
+	if (query->where != NULL && query->patterns[0].selector != GQL_SELECT_ALL_PATHS)
 	{
 		appendStringInfoString(sql, "CASE WHEN p.matched THEN ");
 		emit_predicate(sql, query, plan, query->where, graphid, true, -1);
@@ -19647,6 +20276,10 @@ emit_composed_match(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const G
 	int			budget = plan->path_budget_arg = bind_value(plan, INT8OID, Int64GetDatum(0), false);
 	unsigned int available = 0;
 	unsigned int deferred = deferred_path_checks(query);
+	bool		has_regular_walk = false;
+
+	for (int i = 0; i < query->npatterns; i++)
+		has_regular_walk |= query->patterns[i].regular_unbounded_walk;
 
 	/* Dependency order exposes finite witness bounds without exploring any stream twice. */
 	appendStringInfoString(sql, "WITH w0 AS (SELECT 0::pg_catalog.int8 AS used)");
@@ -19666,8 +20299,9 @@ emit_composed_match(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const G
 		 * complete candidates. If any stream is truncated, total reports
 		 * budget exhaustion instead of using a partial match.
 		 */
-		appendStringInfo(sql, ", witness_bound%d AS MATERIALIZED (SELECT COALESCE(pg_catalog.max(depth), 0)"
-						 "::pg_catalog.numeric AS hops FROM states%d WHERE term = %d)", i, i, terms[i]);
+		if (has_regular_walk)
+			appendStringInfo(sql, ", witness_bound%d AS MATERIALIZED (SELECT COALESCE(pg_catalog.max(depth), 0)"
+							 "::pg_catalog.numeric AS hops FROM states%d WHERE term = %d)", i, i, terms[i]);
 		available |= 1U << i;
 	}
 	appendStringInfo(sql, " SELECT projected.*, total.used OPERATOR(pg_catalog.>=) $%d AS exhausted"
@@ -19695,7 +20329,7 @@ emit_composed_match(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const G
 		const GqlPattern *pattern = &query->patterns[i];
 		unsigned int dependencies = query->path_dependencies[i];
 		bool		late = (deferred & (1U << i)) != 0;
-		bool		fixed = deferred == 0 && dependencies == 0 && plain_fixed_component(query, pattern);
+		bool		fixed = deferred == 0 && dependencies == 0 && unique_split_component(query, pattern);
 		bool		groups = pattern->selector == GQL_SELECT_ALL_SHORTEST ||
 			pattern->selector == GQL_SELECT_COUNTED_GROUPS;
 		int64		count = groups ? (pattern->selector == GQL_SELECT_ALL_SHORTEST ? 1 : pattern->selector_count) :
@@ -19707,9 +20341,9 @@ emit_composed_match(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, const G
 			appendStringInfo(sql, "SELECT * FROM (SELECT unique_paths.*, pg_catalog.%s() OVER"
 							 " (PARTITION BY start_id, end_id ORDER BY depth%s) AS path_rank FROM (",
 							 groups ? "dense_rank" : "row_number", groups ? "" : ", path_key");
-		/* A fixed sequence of hops has no alternative split of the same witness. */
+		/* A component with at most one variable-length step has no alternative split of the same witness. */
 		appendStringInfoString(sql, fixed || late ? "SELECT p.*" : "SELECT DISTINCT ON (path_key) p.*");
-		if (!fixed)
+		if (!fixed || (count > 0 && !groups))
 		{
 			appendStringInfoString(sql, ", ");
 			emit_segmented_match_key(sql, pattern, bindings, bindings->count, true, i, false);
@@ -31382,6 +32016,31 @@ emit_cycle_shared_leaves(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan, Oi
 	emit_edge_connections(sql, middle, term, -1);
 	emit_edge_filter(sql, query, plan, graphid, middle_edge, " AND ", -1);
 	appendStringInfoString(sql, " OFFSET 0) ");
+	if (plan->argument_plan == NULL && query->select_input == NULL &&
+		query->select_where == NULL && query->composite_steps == NIL &&
+		!gql_has_page(&query->initial_page) && !query->has_for_statement &&
+		middle_edge->labels.expr == NULL && list_length(middle_edge->labels.names) == 1 &&
+		closure->edge->labels.expr == NULL && list_length(closure->edge->labels.names) == 1 &&
+		labels[middle->nodes[term].binding]->labels.expr == NULL &&
+		list_length(labels[middle->nodes[term].binding]->labels.names) == 1 &&
+		labels[middle->nodes[term + 1].binding]->labels.expr == NULL &&
+		list_length(labels[middle->nodes[term + 1].binding]->labels.names) == 1)
+	{
+		GqlFixedCountPlan *fc = palloc0(sizeof(GqlFixedCountPlan));
+
+		fc->kind = GQL_FIXED_COUNT_SHARED_LEAF;
+		fc->nodes_oid = get_relname_relid("nodes", get_rel_namespace(edges));
+		fc->edges_oid = edges;
+		fc->leaf_edge_label = linitial(leaves[0]->labels.names);
+		fc->middle_edge_label = linitial(middle_edge->labels.names);
+		fc->closing_edge_label = linitial(closure->edge->labels.names);
+		fc->leaf_node_label = linitial(labels[closure->left]->labels.names);
+		fc->left_inner_label = linitial(labels[middle->nodes[term].binding]->labels.names);
+		fc->right_inner_label = linitial(labels[middle->nodes[term + 1].binding]->labels.names);
+		fc->leaf_is_source = *leaf_source;
+		fc->middle_outgoing = middle_edge->direction == GQL_EDGE_OUTGOING;
+		plan->fixed_count = fc;
+	}
 	return true;
 }
 
@@ -31587,6 +32246,27 @@ emit_fixed_star_count(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 					 label_collation_sql(false, plan->index_edge_labels), node_table, node_table);
 	for (int i = 0; i < count; i++)
 		appendStringInfo(sql, "%s w.n%d OPERATOR(pg_catalog.>) 0", i == 0 ? " WHERE" : " AND", i);
+	if (plan->argument_plan == NULL && query->select_input == NULL &&
+		query->select_where == NULL && query->composite_steps == NIL &&
+		!gql_has_page(&query->initial_page) && !query->has_for_statement)
+	{
+		GqlFixedCountPlan *fc = palloc0(sizeof(GqlFixedCountPlan));
+
+		fc->kind = GQL_FIXED_COUNT_STAR;
+		fc->nodes_oid = nodes;
+		fc->edges_oid = edges;
+		fc->nspokes = count;
+		for (int i = 0; i < count; i++)
+		{
+			const GqlFixedSpoke *spoke = &spokes[i];
+
+			fc->spokes[i].edge_label = linitial(spoke->edge->labels.names);
+			fc->spokes[i].leaf_label = spoke->leaf->labels.names != NIL ?
+				linitial(spoke->leaf->labels.names) : NULL;
+			fc->spokes[i].incoming = spoke->leaf_left == (spoke->edge->direction == GQL_EDGE_OUTGOING);
+		}
+		plan->fixed_count = fc;
+	}
 	return true;
 }
 
@@ -31688,11 +32368,36 @@ emit_fixed_shared_leaf_count(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan
 					 inner_id, edge_endpoint(middle->direction, false));
 	if (query->where != NULL)
 		appendStringInfo(sql, " AND x.%s OPERATOR(gql.<>) y.%s", leaf_id, leaf_id);
+	if (plan->argument_plan == NULL && query->select_input == NULL &&
+		query->select_where == NULL && query->composite_steps == NIL &&
+		!gql_has_page(&query->initial_page) && !query->has_for_statement &&
+		middle->labels.expr == NULL && list_length(middle->labels.names) == 1 &&
+		pattern->nodes[1].labels.expr == NULL && list_length(pattern->nodes[1].labels.names) <= 1 &&
+		pattern->nodes[2].labels.expr == NULL && list_length(pattern->nodes[2].labels.names) <= 1)
+	{
+		GqlFixedCountPlan *fc = palloc0(sizeof(GqlFixedCountPlan));
+
+		fc->kind = GQL_FIXED_COUNT_SHARED_LEAF;
+		fc->nodes_oid = get_relname_relid("nodes", get_rel_namespace(edges));
+		fc->edges_oid = edges;
+		fc->leaf_edge_label = linitial(leaf->labels.names);
+		fc->middle_edge_label = linitial(middle->labels.names);
+		fc->leaf_node_label = linitial(pattern->nodes[0].labels.names);
+		fc->left_inner_label = pattern->nodes[1].labels.names != NIL ?
+			linitial(pattern->nodes[1].labels.names) : NULL;
+		fc->right_inner_label = pattern->nodes[2].labels.names != NIL ?
+			linitial(pattern->nodes[2].labels.names) : NULL;
+		fc->leaf_is_source = leaf->direction == GQL_EDGE_OUTGOING;
+		fc->middle_outgoing = middle->direction == GQL_EDGE_OUTGOING;
+		fc->exclude_equal_leaves = query->where != NULL;
+		plan->fixed_count = fc;
+	}
 	return true;
 }
 
 static int
-fixed_chain_count_direction(const GqlQuery *query, const GqlBindings *bindings, const char *graph)
+fixed_chain_count_direction(const GqlQuery *query, const GqlBindings *bindings, const char *graph,
+							Oid *edges_out)
 {
 	const GqlPattern *pattern = &query->patterns[0];
 	int			last = pattern->nedges;
@@ -31720,6 +32425,8 @@ fixed_chain_count_direction(const GqlQuery *query, const GqlBindings *bindings, 
 	edges = fixed_aggregate_edge_stats(graph, &rows, &labels);
 	if (!OidIsValid(edges))
 		return 0;
+	if (edges_out != NULL)
+		*edges_out = edges;
 	for (int i = 0; i < last; i++)
 	{
 		edge_rows[i] = estimated_label_rows(&pattern->edges[i].labels, rows, &labels);
@@ -31753,7 +32460,8 @@ emit_fixed_chain_count(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 					   const GqlBindings *bindings, const char *graph, Oid graphid)
 {
 	const GqlPattern *pattern = &query->patterns[0];
-	int			direction = fixed_chain_count_direction(query, bindings, graph);
+	Oid			edges_oid = InvalidOid;
+	int			direction = fixed_chain_count_direction(query, bindings, graph, &edges_oid);
 	int			last = pattern->nedges;
 	const char *nodes;
 	const char *edges;
@@ -31803,6 +32511,42 @@ emit_fixed_chain_count(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 		appendStringInfoString(sql, " AND ");
 		emit_node_filter(sql, query, plan, graphid, end, end->binding,
 						 bind_label_filter(plan, &end->labels, true), -1);
+	}
+	if (plan->argument_plan == NULL && query->select_input == NULL &&
+		query->select_where == NULL && query->composite_steps == NIL &&
+		!gql_has_page(&query->initial_page) && !query->has_for_statement)
+	{
+		bool		simple_labels = true;
+
+		for (int i = 0; i <= last; i++)
+		{
+			if (pattern->nodes[i].labels.expr != NULL ||
+				list_length(pattern->nodes[i].labels.names) > 1 ||
+				(i < last && (pattern->edges[i].labels.expr != NULL ||
+							  list_length(pattern->edges[i].labels.names) != 1)))
+			{
+				simple_labels = false;
+				break;
+			}
+		}
+		if (simple_labels)
+		{
+			GqlFixedCountPlan *fc = palloc0(sizeof(GqlFixedCountPlan));
+
+			fc->kind = GQL_FIXED_COUNT_CHAIN;
+			fc->nodes_oid = get_relname_relid("nodes", get_rel_namespace(edges_oid));
+			fc->edges_oid = edges_oid;
+			fc->chain_nedges = last;
+			for (int i = 0; i <= last; i++)
+				fc->chain_node_labels[i] = pattern->nodes[i].labels.names != NIL ?
+					linitial(pattern->nodes[i].labels.names) : NULL;
+			for (int i = 0; i < last; i++)
+			{
+				fc->chain_edge_labels[i] = linitial(pattern->edges[i].labels.names);
+				fc->chain_outgoing[i] = pattern->edges[i].direction == GQL_EDGE_OUTGOING;
+			}
+			plan->fixed_count = fc;
+		}
 	}
 	return true;
 }
@@ -31868,6 +32612,116 @@ fixed_count_leaf(const GqlQuery *query, const GqlQueryPlan *plan, const GqlBindi
 			(pattern->edges[i].labels.expr != NULL || list_length(pattern->edges[i].labels.names) != 1))
 			return 0;
 	return index + 1;
+}
+
+static void
+populate_fixed_leaf_count_plan(const GqlQuery *query, GqlQueryPlan *plan,
+							   Oid edges, int leaf)
+{
+	const GqlPattern *pattern = &query->patterns[0];
+	int			last = pattern->nedges;
+	bool		leaf_left = leaf == 1;
+	GqlEdgeDirection forward_dir = leaf_left ? GQL_EDGE_OUTGOING : GQL_EDGE_INCOMING;
+	const GqlNodePattern *n_leaf = &pattern->nodes[leaf_left ? 0 : last];
+	const GqlNodePattern *n_anchor = &pattern->nodes[leaf_left ? 1 : last - 1];
+	const GqlNodePattern *n_joint = last == 3 ? &pattern->nodes[leaf_left ? 2 : 1] : NULL;
+	const GqlNodePattern *n_key = &pattern->nodes[leaf_left ? last : 0];
+	const GqlEdgePattern *e_leaf = &pattern->edges[leaf_left ? 0 : last - 1];
+	const GqlEdgePattern *e_mid = last == 3 ? &pattern->edges[1] : NULL;
+	const GqlEdgePattern *e_key = &pattern->edges[leaf_left ? last - 1 : 0];
+	const GqlExpr *key_expr = NULL;
+	int			key_col = -1;
+	int			count_col = -1;
+	int			entity_col = -1;
+	Oid			nodes_oid;
+	ListCell   *cell;
+	GqlFixedCountPlan *fc;
+
+	if (plan->empty_initial_input || plan->argument_plan != NULL ||
+		query->select_input != NULL || query->select_where != NULL ||
+		query->composite_steps != NIL || gql_has_page(&query->initial_page) ||
+		query->has_for_statement || query->result_page.next != NULL ||
+		list_length(query->result_page.order_by) > 3)
+		return;
+
+	for (int i = 0; i <= last; i++)
+	{
+		if (pattern->nodes[i].labels.expr != NULL ||
+			list_length(pattern->nodes[i].labels.names) > 1)
+			return;
+		if (i < last &&
+			(pattern->edges[i].labels.expr != NULL ||
+			 list_length(pattern->edges[i].labels.names) != 1))
+			return;
+	}
+
+	foreach(cell, query->projections)
+	{
+		const GqlExpr *expr = lfirst(cell);
+		int			col = foreach_current_index(cell);
+
+		if (expr->kind == GQL_EXPR_PROPERTY && expr->type == INT8OID &&
+			!expr->map_property && expr->property != NULL &&
+			expr->property_key_sql == NULL && key_col < 0)
+		{
+			key_expr = expr;
+			key_col = col;
+		}
+		else if (gql_is_vertical_aggregate(expr) && expr->aggregate == GQL_AGG_COUNT &&
+				 !expr->distinct && expr->operand == NULL && count_col < 0)
+			count_col = col;
+		else if (gql_is_vertical_aggregate(expr) && expr->aggregate == GQL_AGG_COUNT &&
+				 expr->distinct && expr->operand != NULL &&
+				 expr->operand->kind == GQL_EXPR_GRAPH_ID && entity_col < 0)
+			entity_col = col;
+		else
+			return;
+	}
+	if (key_col < 0 || count_col < 0 || entity_col < 0)
+		return;
+
+	foreach(cell, query->result_page.order_by)
+	{
+		const GqlOrderKey *okey = lfirst(cell);
+
+		if (okey->column < 1 || okey->column > 3)
+			return;
+	}
+
+	nodes_oid = get_relname_relid("nodes", get_rel_namespace(edges));
+	if (!OidIsValid(nodes_oid))
+		return;
+
+	fc = palloc0(sizeof(GqlFixedCountPlan));
+	fc->kind = GQL_FIXED_COUNT_LEAF;
+	fc->nodes_oid = nodes_oid;
+	fc->edges_oid = edges;
+	fc->leaf_nedges = last;
+	fc->leaf_node_label = n_leaf->labels.names != NIL ? linitial(n_leaf->labels.names) : NULL;
+	fc->anchor_node_label = n_anchor->labels.names != NIL ? linitial(n_anchor->labels.names) : NULL;
+	fc->joint_node_label = (n_joint != NULL && n_joint->labels.names != NIL) ?
+		linitial(n_joint->labels.names) : NULL;
+	fc->key_node_label = n_key->labels.names != NIL ? linitial(n_key->labels.names) : NULL;
+	fc->leaf_edge_label = linitial(e_leaf->labels.names);
+	fc->middle_edge_label = e_mid != NULL ? linitial(e_mid->labels.names) : NULL;
+	fc->key_edge_label = linitial(e_key->labels.names);
+	fc->key_property = key_expr->property;
+	fc->leaf_to_anchor = e_leaf->direction == forward_dir;
+	fc->anchor_to_joint = e_mid != NULL && e_mid->direction == forward_dir;
+	fc->to_key = e_key->direction == forward_dir;
+	fc->key_col = key_col;
+	fc->count_col = count_col;
+	fc->entity_col = entity_col;
+	foreach(cell, query->result_page.order_by)
+	{
+		const GqlOrderKey *okey = lfirst(cell);
+
+		fc->order_col[fc->norder_keys] = okey->column - 1;
+		fc->order_desc[fc->norder_keys] = okey->descending;
+		fc->order_nulls_first[fc->norder_keys] = okey->nulls_first;
+		fc->norder_keys++;
+	}
+	plan->fixed_count = fc;
 }
 
 static void
@@ -32385,14 +33239,30 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 	}
 	if (gql_segmented_path(query))
 	{
+		int			tail_start;
+		int			order_start;
+
 		plan->reverse_cycle = autoplan_reverse_cycle(query, plan, graph);
 		emit_segmented_paths(&sql, query, plan, &bindings, graph, graphid, bindings.count);
+		tail_start = sql.len;
 		appendStringInfoString(&sql, "SELECT ");
 		emit_result_inputs(&sql, query, plan, NULL, -1);
 		appendStringInfoString(&sql, ", ");
 		emit_segmented_qualification(&sql, query, plan, graphid, true);
+		order_start = sql.len;
 		emit_path_match_order(&sql, query, plan, &bindings, bindings.count);
 		appendStringInfoString(&sql, " FROM candidates AS p");
+		if (plan->reverse_cycle &&
+			!has_node_filter(&pattern->nodes[2]) &&
+			pattern->nodes[1].binding == 2 &&
+			pattern->nodes[0].labels.expr == NULL &&
+			list_length(pattern->nodes[0].labels.names) <= GQL_MAX_NODE_LABELS &&
+			pattern->nodes[1].labels.expr == NULL &&
+			list_length(pattern->nodes[1].labels.names) <= GQL_MAX_NODE_LABELS &&
+			!query->need_node_ids && !query->need_edge_ids)
+			plan->unrolled_sql = emit_unrolled_reverse_cycle(query, plan, &bindings, graph, graphid,
+															 sql.data + tail_start,
+															 order_start - tail_start);
 		return finish_read_plan(query, plan, &bindings, sql.data);
 	}
 	if (query->mutation != GQL_MUTATION_NONE)
@@ -32444,6 +33314,7 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 				indexes = fixed_aggregate_indexes(aggregate_edges, endpoint, plan->index_edge_labels);
 			plan->counted_leaf = leaf;
 			plan->counted_pair = pattern->nedges == 2 && indexes.label_covering;
+			populate_fixed_leaf_count_plan(query, plan, aggregate_edges, leaf);
 			if (stage_side && !indexes.label_covering && (indexes.endpoint || pattern->nedges == 3))
 			{
 				if (pattern->nedges == 2)

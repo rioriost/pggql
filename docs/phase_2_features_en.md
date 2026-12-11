@@ -42,9 +42,10 @@ isolation tests and TAP suites in Apple Container.
   [ISO-based Lean modeling and proofs](../formal/README.md) are long-term
   work, not Phase 2 exit criteria.
   **Keep all three deprecated settings through Phase 2.** Track SQL/PGQ here,
-  but leave implementation, integration with outer SQL optimization,
-  parallel traversal and operational integration to Phase 3. Capacity
-  validation at hundreds of millions of nodes is not a Phase 2 goal.
+  advance outer SQL integration optimization, parallel traversal, large-scale
+  operations, and performance verification (requiring traversal performance
+  equal to or better than Neo4j and Apache AGE on equivalent graph data) in
+  Phase 3, and defer SQL/PGQ implementation to Phase 4 so ISO GQL remains prioritized.
 
 ## Minimum conformance audit (§24.2)
 

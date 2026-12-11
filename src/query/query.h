@@ -1110,10 +1110,21 @@ typedef struct GqlShortestPlan
 	List	   *length_starts;
 	List	   *history_depths;
 	char	   *history_sql;
+	const char *start_label;
+	const char *end_label;
+	const char *edge_label;
 	double		start_work;
 	double		end_work;
 	Oid			graphid;
 	Oid			array_type;
+	Oid			nodes_oid;
+	Oid			nodes_index_oid;
+	Oid			edges_oid;
+	Oid			outgoing_index_oid;
+	Oid			incoming_index_oid;
+	GqlEdgeDirection direction;
+	int			start_arg;
+	int			end_arg;
 	int			endpoint_nargs;
 	int			expand_nargs;
 	int			result_base;
@@ -1121,7 +1132,62 @@ typedef struct GqlShortestPlan
 	int			history_nargs;
 	bool		branch_by_edge;
 	bool		layered_walk;
+	bool		direct_scan;
+	bool		direct_project;
 } GqlShortestPlan;
+
+typedef enum GqlFixedCountKind
+{
+	GQL_FIXED_COUNT_STAR,
+	GQL_FIXED_COUNT_SHARED_LEAF,
+	GQL_FIXED_COUNT_LEAF,
+	GQL_FIXED_COUNT_CHAIN
+} GqlFixedCountKind;
+
+typedef struct GqlFixedCountSpoke
+{
+	const char *edge_label;
+	const char *leaf_label;
+	bool		incoming;
+} GqlFixedCountSpoke;
+
+typedef struct GqlFixedCountPlan
+{
+	GqlFixedCountKind kind;
+	Oid			nodes_oid;
+	Oid			edges_oid;
+	int			nspokes;
+	GqlFixedCountSpoke spokes[GQL_QUERY_MAX_EDGE_TERMS];
+	const char *leaf_edge_label;
+	const char *middle_edge_label;
+	const char *closing_edge_label;
+	const char *leaf_node_label;
+	const char *left_inner_label;
+	const char *right_inner_label;
+	bool		leaf_is_source;
+	bool		middle_outgoing;
+	bool		exclude_equal_leaves;
+	int			chain_nedges;
+	const char *chain_node_labels[GQL_QUERY_MAX_EDGE_TERMS + 1];
+	const char *chain_edge_labels[GQL_QUERY_MAX_EDGE_TERMS];
+	bool		chain_outgoing[GQL_QUERY_MAX_EDGE_TERMS];
+	int			leaf_nedges;
+	const char *anchor_node_label;
+	const char *joint_node_label;
+	const char *key_node_label;
+	const char *key_edge_label;
+	const char *key_property;
+	bool		leaf_to_anchor;
+	bool		anchor_to_joint;
+	bool		to_key;
+	int			key_col;
+	int			count_col;
+	int			entity_col;
+	int			norder_keys;
+	int			order_col[3];
+	bool		order_desc[3];
+	bool		order_nulls_first[3];
+} GqlFixedCountPlan;
 
 typedef struct GqlInsertStage
 {
@@ -1262,6 +1328,7 @@ typedef struct GqlQueryPlan
 	bool		wide_fixed_match;	/* Internal SQL includes a fixed request over 64 edge terms. */
 	bool		apply_result_window;	/* Drain the cursor and page in the executor. */
 	bool		reverse_cycle;
+	char	   *unrolled_sql;
 	bool		defer_page_errors;
 	bool		runtime_page_errors;	/* Evaluate counts only when the nested read runs. */
 	bool		request_semantics;
@@ -1272,6 +1339,7 @@ typedef struct GqlQueryPlan
 	GqlPageCountError page_count_error;
 	const char *page_count_clause;
 	GqlShortestPlan *shortest;
+	GqlFixedCountPlan *fixed_count;
 	GqlInsertPlan *insert;
 	GqlResultWindow input_window;
 	GqlResultWindow window;

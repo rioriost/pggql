@@ -321,8 +321,9 @@ Chimera（Traversal-Join の統合）、LiveGraph と GTX（高頻度更新向�
 | --- | --- | --- |
 | **0. Development Foundation** | PostgreSQL 18 基準、PGXS パッケージ、Apple Container のビルド／テスト環境 | 拡張インストールと C ライブラリ読込みの回帰試験通過。グラフの正しさの証明ではない |
 | **1. Transactional Storage** | Graph ID／独自 node・edge Table AM 形式／Versioned Chunk・Delta と Compaction／WAL／基本 SQL API／ノード・エッジ RLS | 1〜3 ホップ探索、並行 INSERT／DELETE、RLS、Compaction、復旧の受け入れ試験を通過。native-v1 が限定範囲の物理 AM 基盤を提供 |
-| **2. GQL Engine** | パーサー、Analyzer、IR、グラフ演算子、基本 CBO | 固定長・可変長パス、型付き属性、主要更新操作、GQL 機能単位の適合テスト |
-| **3. Advanced Integration** | SQL/PGQ、SQL–GQL 統合最適化、並列探索、運用機能 | SQL とグラフの混合クエリ／レプリケーション／PITR／性能目標を検証 |
+| **2. GQL Engine** | パーサー、Analyzer、IR、グラフ演算子、基本 CBO | 固定長・可変長パス、型付き属性、主要更新操作、GQL 機能単位の適合テスト（最低適合 §24.2 および Annex D 全任意機能） |
+| **3. Advanced Integration** | 外側 SQL–GQL 統合最適化、並列探索、大規模運用機能、性能検証 | SQL とグラフの混合クエリ最適化／並列探索／レプリケーション・PITR／同等グラフデータにおける Neo4j・Apache AGE 同等以上の探索性能を検証 |
+| **4. SQL/PGQ Integration** | SQL/PGQ（ISO/IEC 9075-16）構文・意味論、GQL との共通実行基盤統合 | `GRAPH_TABLE` 等の SQL/PGQ クエリと GQL エンジンの統合検証 |
 
 Phase 2 には、固定長と量化の混在、複数量化、GQL グラフ型 DDL、
 一般化したパターン書込みを含める。詳細は[完了範囲と標準対応表](phase_2_features_ja.md#phase-2-の完了範囲)、

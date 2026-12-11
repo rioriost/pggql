@@ -266,12 +266,10 @@ convert_property(Jsonb *value, Oid type, Datum *result)
 		}
 		if (type == INT4OID || type == INT8OID)
 		{
-			Datum		integral = DirectFunctionCall2(numeric_trunc, NumericGetDatum(number), Int32GetDatum(0));
-			bool		exact = DatumGetBool(DirectFunctionCall2(numeric_eq, NumericGetDatum(number), integral));
 			bool		overflow = false;
 
-			pfree(DatumGetPointer(integral));
-			if (!exact)
+			if (numeric_is_nan(number) || numeric_is_inf(number) ||
+				DatumGetInt32(DirectFunctionCall1(numeric_min_scale, NumericGetDatum(number))) != 0)
 				return GQL_PROPERTY_FRACTIONAL;
 			if (type == INT4OID)
 			{
@@ -377,14 +375,27 @@ request_diagnostics(FunctionCallInfo fcinfo, int argument)
 static Datum
 call_property_cast(FunctionCallInfo fcinfo, int type_sqlstate, bool request)
 {
-	Oid			type = get_fn_expr_rettype(fcinfo->flinfo);
+	Oid		   *cached_type = (Oid *) fcinfo->flinfo->fn_extra;
+	Oid			type;
 	bool		isnull;
 	Datum		result;
 
-	if (type != JSONBOID && gql_property_sql_type(type) == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("unsupported GQL property cast type")));
+	if (cached_type != NULL)
+		type = *cached_type;
+	else
+	{
+		type = get_fn_expr_rettype(fcinfo->flinfo);
+		if (type != JSONBOID && gql_property_sql_type(type) == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("unsupported GQL property cast type")));
+		if (OidIsValid(type))
+		{
+			cached_type = MemoryContextAlloc(fcinfo->flinfo->fn_mcxt, sizeof(Oid));
+			*cached_type = type;
+			fcinfo->flinfo->fn_extra = cached_type;
+		}
+	}
 	result = cast_property(PG_ARGISNULL(0) ? NULL : PG_GETARG_JSONB_P(0), type, &isnull,
 						   type_sqlstate, request);
 	if (isnull)

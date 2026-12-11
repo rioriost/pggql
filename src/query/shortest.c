@@ -2,13 +2,24 @@
 
 #include "postgres.h"
 
+#include "access/genam.h"
+#include "access/htup_details.h"
+#include "access/skey.h"
+#include "access/table.h"
+#include "access/tableam.h"
 #include "catalog/pg_type_d.h"
 #include "executor/spi.h"
+#include "executor/tuptable.h"
+#include "funcapi.h"
 #include "miscadmin.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
+#include "utils/rel.h"
+#include "utils/snapmgr.h"
+#include "varatt.h"
 
 #include "query.h"
 
@@ -53,10 +64,29 @@ typedef enum GqlBfsOutput
 	GQL_BFS_DISTINCT_SCALARS
 } GqlBfsOutput;
 
+typedef struct GqlBfsDirect
+{
+	GqlShortestPlan *shortest;
+	Snapshot	snapshot;
+	Relation	edges_rel;
+	Relation	outgoing_rel;
+	Relation	incoming_rel;
+	IndexScanDesc outgoing_scan;
+	IndexScanDesc incoming_scan;
+	TupleTableSlot *slot;
+	const char *edge_label;
+	Size		edge_label_len;
+} GqlBfsDirect;
+
 typedef struct GqlBfs
 {
+	GqlQuery *query;
 	GqlQueryPlan *plan;
+	GqlBfsDirect *direct;
 	SPIPlanPtr	project;
+	TupleDesc	project_desc;
+	Datum	   *project_values;
+	bool	   *project_nulls;
 	GqlBfsOutput output;
 	Datum	   *nodes;
 	Datum	   *edges;
@@ -81,14 +111,54 @@ typedef struct GqlBfs
 } GqlBfs;
 
 static void
+close_direct_scan(GqlBfsDirect *direct)
+{
+	if (direct == NULL)
+		return;
+	if (direct->outgoing_scan != NULL)
+	{
+		index_endscan(direct->outgoing_scan);
+		direct->outgoing_scan = NULL;
+	}
+	if (direct->incoming_scan != NULL)
+	{
+		index_endscan(direct->incoming_scan);
+		direct->incoming_scan = NULL;
+	}
+	if (direct->slot != NULL)
+	{
+		ExecDropSingleTupleTableSlot(direct->slot);
+		direct->slot = NULL;
+	}
+	if (direct->incoming_rel != NULL)
+	{
+		index_close(direct->incoming_rel, AccessShareLock);
+		direct->incoming_rel = NULL;
+	}
+	if (direct->outgoing_rel != NULL)
+	{
+		index_close(direct->outgoing_rel, AccessShareLock);
+		direct->outgoing_rel = NULL;
+	}
+	if (direct->edges_rel != NULL)
+	{
+		table_close(direct->edges_rel, AccessShareLock);
+		direct->edges_rel = NULL;
+	}
+}
+
+static void
 charge_states(GqlBfs *search, int count)
 {
 	CHECK_FOR_INTERRUPTS();
 	if (count > search->max_states - search->states)
+	{
+		close_direct_scan(search->direct);
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("GQL shortest search exceeded max_states (%d)", search->max_states),
 				 errhint("Use a smaller hop bound or a larger state bound.")));
+	}
 	search->states += count;
 }
 
@@ -206,6 +276,311 @@ start_side(GqlBfs *search, GqlBfsSide *side, int64 start)
 	side->depth = 0;
 }
 
+static void
+record_bfs_edge(GqlQuery *query, GqlBfs *search, GqlBfsSide *side,
+				GqlBfsVertex **target_out, GqlBfsVertex *previous,
+				int64 from_id, int64 from_partition, int64 next_id, int64 edge_id,
+				int64 start, int64 end, int depth, int depth_key_limit,
+				bool branch_by_edge, bool by_depth, bool witnesses,
+				bool need_counts, bool all, bool reach_only)
+{
+	bool		seen;
+	GqlBfsKey	next = {.id = next_id};
+	GqlBfsKey	from = {.id = from_id};
+	GqlBfsVertex *vertex;
+	GqlBfsParent *parent;
+
+	charge_states(search, 1);
+	if (search->viable != NULL && hash_search(search->viable, &next, HASH_FIND, NULL) == NULL)
+		return;
+	if (branch_by_edge)
+	{
+		from.partition = from_partition;
+		next.partition = depth == 1 ? edge_id : from.partition;
+	}
+	else if (by_depth)
+	{
+		from.partition = Min(depth - 1, depth_key_limit);
+		next.partition = Min(depth, depth_key_limit);
+	}
+	if (!reach_only && !by_depth && start == end && next.id == start)
+	{
+		/* A vertex-simple branch can only reuse its first edge on return. */
+		if (branch_by_edge && edge_id == from.partition)
+			return;
+		/* A return to the seed is terminal, not a second frontier entry. */
+		if (*target_out != NULL && !all)
+			return;
+		if (*target_out == NULL)
+		{
+			*target_out = palloc0(sizeof(GqlBfsVertex));
+			(*target_out)->key.id = next.id;
+			(*target_out)->depth = depth;
+		}
+		vertex = *target_out;
+	}
+	else
+	{
+		vertex = hash_search(side->visited, &next, HASH_ENTER, &seen);
+		if (seen && (!all || vertex->depth != depth))
+			return;
+		if (!seen)
+		{
+			vertex->depth = depth;
+			vertex->path_count = 0;
+			vertex->parents = NULL;
+			vertex->next = side->frontier;
+			side->frontier = vertex;
+			side->count++;
+			if (next.id == end && (!by_depth || depth >= search->min_hops))
+				*target_out = vertex;
+		}
+	}
+	if (reach_only || (!witnesses && !need_counts))
+		return;
+	if (previous == NULL)
+		previous = hash_search(side->visited, &from, HASH_FIND, NULL);
+	Assert(previous != NULL && previous->depth == depth - 1);
+	if (need_counts)
+		/* Saturate above any count that can be charged after seeding. */
+		vertex->path_count = Min(vertex->path_count + previous->path_count,
+								 search->max_states);
+	if (!witnesses)
+		return;
+	parent = palloc(sizeof(GqlBfsParent));
+	parent->vertex = previous;
+	parent->edge_id = edge_id;
+	parent->next = vertex->parents;
+	vertex->parents = parent;
+}
+
+static bool
+slot_text_matches(Datum value, const char *expected, Size expected_len)
+{
+	struct varlena *v = (struct varlena *) DatumGetPointer(value);
+	struct varlena *detoasted = pg_detoast_datum_packed(v);
+	bool		match = VARSIZE_ANY_EXHDR(detoasted) == expected_len &&
+		memcmp(VARDATA_ANY(detoasted), expected, expected_len) == 0;
+
+	if (detoasted != v)
+		pfree(detoasted);
+	return match;
+}
+
+static bool
+node_has_label(Datum labels_datum, const char *expected)
+{
+	ArrayType  *array = DatumGetArrayTypeP(labels_datum);
+	Datum	   *elems;
+	bool	   *nulls;
+	int			nelems;
+	Size		expected_len = strlen(expected);
+	bool		found = false;
+
+	deconstruct_array(array, TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, &nelems);
+	for (int i = 0; i < nelems; i++)
+	{
+		if (!nulls[i] && slot_text_matches(elems[i], expected, expected_len))
+		{
+			found = true;
+			break;
+		}
+	}
+	pfree(elems);
+	pfree(nulls);
+	if ((Pointer) array != DatumGetPointer(labels_datum))
+		pfree(array);
+	return found;
+}
+
+static bool
+lookup_direct_endpoint(IndexScanDesc scan, TupleTableSlot *slot,
+					   int64 node_id, const char *required_label)
+{
+	ScanKeyData skey;
+
+	ScanKeyInit(&skey, 1, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(node_id));
+	index_rescan(scan, &skey, 1, NULL, 0);
+	if (!index_getnext_slot(scan, ForwardScanDirection, slot))
+		return false;
+	if (required_label == NULL)
+		return true;
+	{
+		bool		isnull = false;
+		Datum		labels = slot_getattr(slot, 3, &isnull);
+
+		return !isnull && node_has_label(labels, required_label);
+	}
+}
+
+static bool
+open_direct_endpoints_and_scan(GqlQueryPlan *plan, GqlBfsDirect *direct,
+							   int64 *start_out, int64 *end_out)
+{
+	GqlShortestPlan *shortest = plan->shortest;
+	int			start_idx = shortest->start_arg - 1;
+	int			end_idx = shortest->end_arg - 1;
+	Snapshot	snapshot;
+	Relation	nodes_rel;
+	Relation	pkey_rel;
+	TupleTableSlot *node_slot;
+	IndexScanDesc node_scan;
+	int64		start_id;
+	int64		end_id;
+	bool		matched;
+
+	if (plan->nulls[start_idx] == 'n' || plan->nulls[end_idx] == 'n')
+		return false;
+	start_id = DatumGetInt64(plan->values[start_idx]);
+	end_id = DatumGetInt64(plan->values[end_idx]);
+	snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
+
+	nodes_rel = table_open(shortest->nodes_oid, AccessShareLock);
+	pkey_rel = index_open(shortest->nodes_index_oid, AccessShareLock);
+	node_slot = table_slot_create(nodes_rel, NULL);
+	node_scan = index_beginscan(nodes_rel, pkey_rel, snapshot, NULL, 1, 0);
+	matched = lookup_direct_endpoint(node_scan, node_slot, start_id, shortest->start_label) &&
+		(start_id == end_id && shortest->end_label == NULL ? true :
+		 lookup_direct_endpoint(node_scan, node_slot, end_id, shortest->end_label));
+	index_endscan(node_scan);
+	ExecDropSingleTupleTableSlot(node_slot);
+	index_close(pkey_rel, AccessShareLock);
+	table_close(nodes_rel, AccessShareLock);
+	if (!matched)
+		return false;
+
+	plan->values[shortest->result_base + GQL_SHORTEST_START_ID] = Int64GetDatum(start_id);
+	plan->nulls[shortest->result_base + GQL_SHORTEST_START_ID] = ' ';
+	plan->values[shortest->result_base + GQL_SHORTEST_END_ID] = Int64GetDatum(end_id);
+	plan->nulls[shortest->result_base + GQL_SHORTEST_END_ID] = ' ';
+	*start_out = start_id;
+	*end_out = end_id;
+
+	direct->shortest = shortest;
+	direct->snapshot = snapshot;
+	direct->edges_rel = table_open(shortest->edges_oid, AccessShareLock);
+	direct->slot = table_slot_create(direct->edges_rel, NULL);
+	direct->edge_label = shortest->edge_label;
+	direct->edge_label_len = shortest->edge_label != NULL ? strlen(shortest->edge_label) : 0;
+	return true;
+}
+
+static IndexScanDesc
+get_direct_edge_scan(GqlBfsDirect *direct, bool outgoing)
+{
+	if (outgoing)
+	{
+		if (direct->outgoing_scan == NULL)
+		{
+			direct->outgoing_rel = index_open(direct->shortest->outgoing_index_oid, AccessShareLock);
+			direct->outgoing_scan = index_beginscan(direct->edges_rel, direct->outgoing_rel,
+													direct->snapshot, NULL, 1, 0);
+		}
+		return direct->outgoing_scan;
+	}
+	if (direct->incoming_scan == NULL)
+	{
+		direct->incoming_rel = index_open(direct->shortest->incoming_index_oid, AccessShareLock);
+		direct->incoming_scan = index_beginscan(direct->edges_rel, direct->incoming_rel,
+												direct->snapshot, NULL, 1, 0);
+	}
+	return direct->incoming_scan;
+}
+
+static void
+scan_direct_branch(GqlQuery *query, GqlBfs *search, GqlBfsSide *side,
+				   GqlBfsVertex **target_out, GqlBfsVertex *previous,
+				   IndexScanDesc scan, int next_attnum, bool exclude_loops,
+				   int64 start, int64 end, int depth, int depth_key_limit,
+				   bool by_depth, bool witnesses, bool need_counts,
+				   bool all, bool reach_only)
+{
+	GqlBfsDirect *direct = search->direct;
+	TupleTableSlot *slot = direct->slot;
+	int64		from_id = previous->key.id;
+	bool		need_edge_id = witnesses && query->need_edge_ids;
+	ScanKeyData skey;
+
+	ScanKeyInit(&skey, 1, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(from_id));
+	index_rescan(scan, &skey, 1, NULL, 0);
+	while (index_getnext_slot(scan, ForwardScanDirection, slot))
+	{
+		bool		isnull = false;
+		int64		next_id;
+		int64		edge_id = 0;
+
+		if (direct->edge_label != NULL)
+		{
+			Datum		label = slot_getattr(slot, 4, &isnull);
+
+			if (isnull || !slot_text_matches(label, direct->edge_label, direct->edge_label_len))
+				continue;
+		}
+		next_id = DatumGetInt64(slot_getattr(slot, next_attnum, &isnull));
+		if (exclude_loops && next_id == from_id)
+			continue;
+		if (need_edge_id)
+			edge_id = DatumGetInt64(slot_getattr(slot, 1, &isnull));
+		record_bfs_edge(query, search, side, target_out, previous,
+						from_id, 0, next_id, edge_id,
+						start, end, depth, depth_key_limit,
+						false, by_depth, witnesses, need_counts, all, reach_only);
+	}
+}
+
+static GqlBfsVertex *
+expand_layer_direct(GqlQuery *query, GqlBfs *search, GqlBfsSide *side,
+					bool reverse, int64 start, int64 end, bool all, bool reach_only)
+{
+	GqlShortestPlan *shortest = search->plan->shortest;
+	GqlBfsDirect *direct = search->direct;
+	int			depth_key_limit = search->depth_key_limit;
+	bool		by_depth = depth_key_limit > 0;
+	bool		witnesses = search->output == GQL_BFS_WITNESSES;
+	bool		need_counts = (all && !witnesses) || search->path_limit > 1;
+	int			depth = ++side->depth;
+	GqlBfsVertex *target = NULL;
+	GqlBfsVertex *frontier = side->frontier;
+	int			frontier_count = side->count;
+	GqlBfsVertex **ordered = palloc_array(GqlBfsVertex *, frontier_count);
+	int			index = frontier_count;
+
+	for (GqlBfsVertex *vertex = frontier; vertex != NULL; vertex = vertex->next)
+		ordered[--index] = vertex;
+	side->frontier = NULL;
+	side->count = 0;
+
+	for (int i = 0; i < frontier_count; i++)
+	{
+		GqlBfsVertex *previous = ordered[i];
+
+		if (shortest->direction == GQL_EDGE_EITHER)
+		{
+			scan_direct_branch(query, search, side, &target, previous,
+							   get_direct_edge_scan(direct, true), 3, false,
+							   start, end, depth, depth_key_limit,
+							   by_depth, witnesses, need_counts, all, reach_only);
+			scan_direct_branch(query, search, side, &target, previous,
+							   get_direct_edge_scan(direct, false), 2, true,
+							   start, end, depth, depth_key_limit,
+							   by_depth, witnesses, need_counts, all, reach_only);
+		}
+		else
+		{
+			bool		use_outgoing = (shortest->direction == GQL_EDGE_OUTGOING) != reverse;
+			IndexScanDesc scan = get_direct_edge_scan(direct, use_outgoing);
+			int			next_attnum = use_outgoing ? 3 : 2;
+
+			scan_direct_branch(query, search, side, &target, previous,
+							   scan, next_attnum, false,
+							   start, end, depth, depth_key_limit,
+							   by_depth, witnesses, need_counts, all, reach_only);
+		}
+	}
+	pfree(ordered);
+	return target;
+}
+
 static GqlBfsVertex *
 expand_layer(GqlQuery *query, GqlBfs *search, GqlBfsSide *side, SPIPlanPtr expand,
 			 int64 start, int64 end, bool all, bool reach_only)
@@ -216,14 +591,21 @@ expand_layer(GqlQuery *query, GqlBfs *search, GqlBfsSide *side, SPIPlanPtr expan
 	bool		by_depth = depth_key_limit > 0;
 	bool		witnesses = search->output == GQL_BFS_WITNESSES;
 	bool		need_counts = (all && !witnesses) || search->path_limit > 1;
-	int			depth = ++side->depth;
+	int			depth;
 	GqlBfsVertex *target = NULL;
-	Datum	   *ids = palloc_array(Datum, side->count);
-	Datum	   *first_edges = branch_by_edge ? palloc_array(Datum, side->count) : NULL;
+	Datum	   *ids;
+	Datum	   *first_edges;
 	ArrayType  *array;
 	ArrayType  *edge_array = NULL;
 	Portal		portal;
 	int			index = 0;
+
+	if (search->direct != NULL && search->direct->edges_rel != NULL && !branch_by_edge)
+		return expand_layer_direct(query, search, side, expand != NULL, start, end, all, reach_only);
+
+	depth = ++side->depth;
+	ids = palloc_array(Datum, side->count);
+	first_edges = branch_by_edge ? palloc_array(Datum, side->count) : NULL;
 
 	for (GqlBfsVertex *vertex = side->frontier; vertex != NULL; vertex = vertex->next)
 	{
@@ -254,80 +636,22 @@ expand_layer(GqlQuery *query, GqlBfs *search, GqlBfsSide *side, SPIPlanPtr expan
 			HeapTuple	tuple = SPI_tuptable->vals[i];
 			TupleDesc	desc = SPI_tuptable->tupdesc;
 			bool		isnull;
-			bool		seen;
-			GqlBfsKey	next = {0};
-			GqlBfsKey	from = {0};
+			int64		from_id = DatumGetInt64(SPI_getbinval(tuple, desc, 1, &isnull));
+			int64		next_id = DatumGetInt64(SPI_getbinval(tuple, desc, 2, &isnull));
 			int64		edge_id = 0;
-			GqlBfsVertex *vertex;
-			GqlBfsVertex *previous;
-			GqlBfsParent *parent;
+			int64		from_partition = 0;
 
-			charge_states(search, 1);
-			next.id = DatumGetInt64(SPI_getbinval(tuple, desc, 2, &isnull));
-			if (search->viable != NULL && hash_search(search->viable, &next, HASH_FIND, NULL) == NULL)
-				continue;
 			if (branch_by_edge)
 			{
-				from.partition = DatumGetInt64(SPI_getbinval(tuple, desc, 4, &isnull));
+				from_partition = DatumGetInt64(SPI_getbinval(tuple, desc, 4, &isnull));
 				edge_id = DatumGetInt64(SPI_getbinval(tuple, desc, 3, &isnull));
-				next.partition = depth == 1 ? edge_id : from.partition;
 			}
-			else if (by_depth)
-			{
-				from.partition = Min(depth - 1, depth_key_limit);
-				next.partition = Min(depth, depth_key_limit);
-			}
-			if (!reach_only && !by_depth && start == end && next.id == start)
-			{
-				/* A vertex-simple branch can only reuse its first edge on return. */
-				if (branch_by_edge && edge_id == from.partition)
-					continue;
-				/* A return to the seed is terminal, not a second frontier entry. */
-				if (target != NULL && !all)
-					continue;
-				if (target == NULL)
-				{
-					target = palloc0(sizeof(GqlBfsVertex));
-					target->key.id = next.id;
-					target->depth = depth;
-				}
-				vertex = target;
-			}
-			else
-			{
-				vertex = hash_search(side->visited, &next, HASH_ENTER, &seen);
-				if (seen && (!all || vertex->depth != depth))
-					continue;
-				if (!seen)
-				{
-					vertex->depth = depth;
-					vertex->path_count = 0;
-					vertex->parents = NULL;
-					vertex->next = side->frontier;
-					side->frontier = vertex;
-					side->count++;
-					if (next.id == end && (!by_depth || depth >= search->min_hops))
-						target = vertex;
-				}
-			}
-			if (reach_only || (!witnesses && !need_counts))
-				continue;
-			from.id = DatumGetInt64(SPI_getbinval(tuple, desc, 1, &isnull));
-			previous = hash_search(side->visited, &from, HASH_FIND, NULL);
-			Assert(previous != NULL && previous->depth == depth - 1);
-			if (need_counts)
-				/* Saturate above any count that can be charged after seeding. */
-				vertex->path_count = Min(vertex->path_count + previous->path_count,
-										 search->max_states);
-			if (!witnesses)
-				continue;
-			parent = palloc(sizeof(GqlBfsParent));
-			parent->vertex = previous;
-			if (!branch_by_edge && query->need_edge_ids)
+			else if (witnesses && query->need_edge_ids)
 				edge_id = DatumGetInt64(SPI_getbinval(tuple, desc, 3, &isnull));
-			parent->edge_id = edge_id;
-			parent->next = vertex->parents;
-			vertex->parents = parent;
+			record_bfs_edge(query, search, side, &target, NULL,
+							from_id, from_partition, next_id, edge_id,
+							start, end, depth, depth_key_limit,
+							branch_by_edge, by_depth, witnesses, need_counts, all, reach_only);
 		}
 		SPI_freetuptable(SPI_tuptable);
 		if (fetched == 0)
@@ -359,6 +683,117 @@ search_layers(GqlQuery *query, GqlBfs *search, SPIPlanPtr expand, int64 start, i
 }
 
 static void
+emit_batch_direct(GqlBfs *search)
+{
+	GqlQueryPlan *plan = search->plan;
+	GqlShortestPlan *shortest = plan->shortest;
+	Oid			graphid = shortest->graphid;
+	int			ncols = list_length(plan->result_inputs);
+	int			npaths = search->output == GQL_BFS_WITNESSES ? search->rows : 1;
+	int			repeats = search->output == GQL_BFS_SCALAR_ROWS ? search->rows : 1;
+	Datum		start_id = plan->values[shortest->result_base + GQL_SHORTEST_START_ID];
+	Datum		end_id = plan->values[shortest->result_base + GQL_SHORTEST_END_ID];
+
+	if (search->project_desc == NULL)
+	{
+		TupleDesc	desc = CreateTemplateTupleDesc(ncols);
+		int			attno = 1;
+		ListCell   *cell;
+
+		foreach(cell, plan->result_inputs)
+		{
+			const GqlExpr *expr = lfirst(cell);
+			const GqlExpr *input = gql_projection_input(expr);
+			Oid			typid = INT4OID;
+
+			Assert(input != NULL);
+			switch (input->kind)
+			{
+				case GQL_EXPR_PATH_LENGTH:
+					typid = INT4OID;
+					break;
+				case GQL_EXPR_NODE_IDS:
+				case GQL_EXPR_EDGE_IDS:
+					typid = shortest->array_type;
+					break;
+				case GQL_EXPR_GRAPH_ID:
+					typid = graphid;
+					break;
+				default:
+					elog(ERROR, "unsupported direct GQL shortest projection");
+			}
+			TupleDescInitEntry(desc, attno, expr->alias != NULL ? expr->alias : "column",
+							   typid, -1, 0);
+			attno++;
+		}
+		search->project_desc = desc;
+		search->project_values = palloc0_array(Datum, Max(ncols, 1));
+		search->project_nulls = palloc0_array(bool, Max(ncols, 1));
+	}
+
+	for (int row = 0; row < npaths; row++)
+	{
+		ArrayType  *node_arr = NULL;
+		ArrayType  *edge_arr = NULL;
+		HeapTuple	tuple;
+		int			col = 0;
+		ListCell   *cell;
+
+		foreach(cell, plan->result_inputs)
+		{
+			const GqlExpr *expr = lfirst(cell);
+			const GqlExpr *input = gql_projection_input(expr);
+
+			search->project_nulls[col] = false;
+			if (input == NULL)
+			{
+				search->project_nulls[col] = true;
+				search->project_values[col] = (Datum) 0;
+			}
+			else
+			{
+				switch (input->kind)
+				{
+					case GQL_EXPR_PATH_LENGTH:
+						search->project_values[col] = Int32GetDatum(search->depth);
+						break;
+					case GQL_EXPR_NODE_IDS:
+						if (node_arr == NULL)
+							node_arr = id_array(search->nodes + row * (search->depth + 1),
+												search->depth + 1, graphid);
+						search->project_values[col] = PointerGetDatum(node_arr);
+						break;
+					case GQL_EXPR_EDGE_IDS:
+						if (edge_arr == NULL)
+							edge_arr = search->edges != NULL && search->depth != 0 ?
+								id_array(search->edges + row * search->depth,
+										 search->depth, graphid) :
+								construct_empty_array(graphid);
+						search->project_values[col] = PointerGetDatum(edge_arr);
+						break;
+					case GQL_EXPR_GRAPH_ID:
+						search->project_values[col] = input->binding == 0 ? start_id : end_id;
+						break;
+					default:
+						elog(ERROR, "unsupported direct GQL shortest projection");
+				}
+			}
+			col++;
+		}
+
+		tuple = heap_form_tuple(search->project_desc, search->project_values, search->project_nulls);
+		for (int j = 0; j < repeats; j++)
+			search->emit(tuple, search->project_desc, search->emit_data);
+		heap_freetuple(tuple);
+		if (node_arr != NULL)
+			pfree(node_arr);
+		if (edge_arr != NULL)
+			pfree(edge_arr);
+	}
+	search->rows = 0;
+}
+
+static void
 emit_batch(GqlBfs *search)
 {
 	GqlQueryPlan *plan = search->plan;
@@ -366,6 +801,12 @@ emit_batch(GqlBfs *search)
 	int			repeats = search->output == GQL_BFS_SCALAR_ROWS ? search->rows : 1;
 	ArrayType  *nodes = NULL;
 	ArrayType  *edges = NULL;
+
+	if (plan->shortest->direct_project)
+	{
+		emit_batch_direct(search);
+		return;
+	}
 
 	set_result_arg(plan, GQL_SHORTEST_COUNT, Int32GetDatum(repeats > 1 ? 1 : search->rows));
 	if (search->nodes != NULL)
@@ -470,7 +911,7 @@ begin_paths(GqlQuery *query, GqlBfs *search, int depth, int buffer_depth)
 
 	search->depth = depth;
 	set_result_arg(plan, GQL_SHORTEST_DEPTH, Int32GetDatum(depth));
-	if (search->project == NULL)
+	if (!plan->shortest->direct_project && search->project == NULL)
 	{
 		search->project = SPI_prepare(plan->sql, plan->result_sql != NULL ? plan->result_args : plan->nargs,
 									  plan->types);
@@ -566,6 +1007,7 @@ search_walk_layers(GqlQuery *query, GqlBfs *search, SPIPlanPtr expand, SPIPlanPt
 				   int64 start, int64 end)
 {
 	const GqlPattern *pattern = &query->patterns[0];
+	GqlShortestPlan *shortest = search->plan->shortest;
 	int			max_hops = search->max_hops;
 	bool		by_group = pattern->selector == GQL_SELECT_COUNTED_GROUPS;
 	int64		remaining = by_group ? search->groups_left : search->path_limit - search->selected;
@@ -574,7 +1016,7 @@ search_walk_layers(GqlQuery *query, GqlBfs *search, SPIPlanPtr expand, SPIPlanPt
 	GqlBfsVertex *target = NULL;
 	GqlBfsSide	side;
 
-	if (reach != NULL)
+	if (reach != NULL || (search->direct != NULL && shortest->reach_sql != NULL))
 	{
 		GqlBfsSide	reverse;
 		GqlBfsKey	key = {.id = start};
@@ -582,7 +1024,9 @@ search_walk_layers(GqlQuery *query, GqlBfs *search, SPIPlanPtr expand, SPIPlanPt
 		/* Cycles that cannot reach the destination must not sustain a forward layer. */
 		start_side(search, &reverse, end);
 		while (reverse.count != 0)
-			expand_layer(query, search, &reverse, reach, end, end, false, true);
+			expand_layer(query, search, &reverse,
+						 search->direct != NULL ? (SPIPlanPtr) (uintptr_t) 1 : reach,
+						 end, end, false, true);
 		search->viable = reverse.visited;
 		if (hash_search(search->viable, &key, HASH_FIND, NULL) == NULL)
 			return;
@@ -605,7 +1049,8 @@ search_walk_layers(GqlQuery *query, GqlBfs *search, SPIPlanPtr expand, SPIPlanPt
 	foreach(cell, layers)
 	{
 		target = lfirst(cell);
-		project_layer(query, search, target, reach == NULL ? max_hops : target->depth);
+		project_layer(query, search, target,
+					  (reach == NULL && shortest->reach_sql == NULL) ? max_hops : target->depth);
 	}
 	if (by_group)
 		search->groups_left = remaining;
@@ -644,13 +1089,15 @@ search_bidirectional(GqlQuery *query, GqlBfs *search, SPIPlanPtr expand,
 		int			before = search->states;
 		bool		meets = false;
 
-		if (plans[dir] == NULL)
+		if (search->direct == NULL && plans[dir] == NULL)
 		{
 			plans[dir] = SPI_prepare(shortest->reverse_sql, shortest->expand_nargs, plan->types);
 			if (plans[dir] == NULL)
 				elog(ERROR, "could not plan GQL reverse shortest search frontier");
 		}
-		expand_layer(query, search, side, plans[dir], roots[dir], roots[1 - dir], all, false);
+		expand_layer(query, search, side,
+					 search->direct != NULL ? (SPIPlanPtr) (uintptr_t) dir : plans[dir],
+					 roots[dir], roots[1 - dir], all, false);
 		work_per_vertex[dir] = Max(1, (double) (search->states - before) / expanded);
 
 		/* The first intersecting depths form a single cut of every shortest path. */
@@ -739,7 +1186,8 @@ search_pair(GqlQuery *query, GqlBfs *search, SPIPlanPtr expand, SPIPlanPtr reach
 	else
 	{
 		/* Executor startup still checks edge privileges when skipping expansion. */
-		check_frontier_acl(expand, plan);
+		if (search->direct == NULL)
+			check_frontier_acl(expand, plan);
 		charge_states(search, 1);
 		if (search->min_hops == 0)
 			target = &seed;
@@ -939,6 +1387,42 @@ gql_execute_shortest(GqlQuery *query, GqlQueryPlan *plan, int max_states, int *s
 		/* Even a seed and the quota could not fit; enumerate without a probe. */
 		return false;
 
+	if (shortest->direct_scan)
+	{
+		GqlBfsDirect direct = {0};
+		int64		start;
+		int64		end;
+
+		if (empty || !open_direct_endpoints_and_scan(plan, &direct, &start, &end))
+			return true;
+		context = AllocSetContextCreate(CurrentMemoryContext, "GQL shortest search pair", ALLOCSET_DEFAULT_SIZES);
+		previous = MemoryContextSwitchTo(context);
+		{
+			GqlBfs		search = {
+				.query = query,
+				.plan = plan,
+				.direct = &direct,
+				.project = project,
+				.output = output,
+				.max_states = max_states,
+				.states = *states,
+				.min_hops = pattern->edges[0].min_hops,
+				.max_hops = pattern->edges[0].max_hops,
+				.path_limit = path_limit,
+				.groups_left = pattern->selector_count,
+				.emit = emit,
+				.emit_data = emit_data
+			};
+
+			complete = search_pair(query, &search, NULL, NULL, selection, start, end);
+			*states = search.states;
+		}
+		MemoryContextSwitchTo(previous);
+		close_direct_scan(&direct);
+		MemoryContextDelete(context);
+		return complete;
+	}
+
 	expand = SPI_prepare(shortest->expand_sql, shortest->expand_nargs, plan->types);
 	if (expand == NULL)
 		elog(ERROR, "could not plan GQL shortest search frontier");
@@ -978,9 +1462,10 @@ gql_execute_shortest(GqlQuery *query, GqlQueryPlan *plan, int max_states, int *s
 		count = SPI_processed;
 		for (uint64 i = 0; i < count && complete; i++)
 		{
-			GqlBfs		search = {.plan = plan, .project = project, .output = output, .max_states = max_states,
-				.states = *states, .min_hops = pattern->edges[0].min_hops, .max_hops = pattern->edges[0].max_hops,
-				.path_limit = path_limit, .groups_left = pattern->selector_count, .emit = emit, .emit_data = emit_data};
+			GqlBfs		search = {.query = query, .plan = plan, .project = project, .output = output,
+				.max_states = max_states, .states = *states, .min_hops = pattern->edges[0].min_hops,
+				.max_hops = pattern->edges[0].max_hops, .path_limit = path_limit,
+				.groups_left = pattern->selector_count, .emit = emit, .emit_data = emit_data};
 			int64		start;
 			int64		end;
 

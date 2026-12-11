@@ -245,19 +245,55 @@ store_tuple(HeapTuple tuple, TupleTableSlot *slot, Buffer buffer, bool transfer)
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("graph access method encountered a non-native tuple")));
 	/* Input may be the slot's own workspace, which clearing must not destroy. */
-	slot_clear(slot);
+	if (gslot->logical != NULL)
+	{
+		heap_freetuple(gslot->logical);
+		gslot->logical = NULL;
+	}
+	if (TTS_SHOULDFREE(slot))
+	{
+		heap_freetuple(gslot->base.base.tuple);
+		slot->tts_flags &= ~TTS_FLAG_SHOULDFREE;
+	}
+	slot_reset_attrs(slot);
+	if (gslot->base.buffer != buffer)
+	{
+		if (BufferIsValid(gslot->base.buffer))
+			ReleaseBuffer(gslot->base.buffer);
+		gslot->base.buffer = buffer;
+		if (BufferIsValid(buffer) && !transfer)
+			IncrBufferRefCount(buffer);
+	}
+	else if (transfer && BufferIsValid(buffer))
+		ReleaseBuffer(buffer);
 	gslot->base.base.tupdata = saved;
 	gslot->base.base.tuple = &gslot->base.base.tupdata;
-	if (BufferIsValid(buffer))
-	{
-		if (!transfer)
-			IncrBufferRefCount(buffer);
-		gslot->base.buffer = buffer;
-	}
+	gslot->base.base.off = 0;
 	slot->tts_flags &= ~TTS_FLAG_EMPTY;
 	slot->tts_tid = saved.t_self;
 	slot->tts_tableOid = saved.t_tableOid;
 	return slot;
+}
+
+bool
+gql_native_slot_record_view(TupleTableSlot *slot, GqlRecordView *view)
+{
+	GqlTupleSlot *gslot;
+	HeapTuple	tuple;
+	Size		header;
+
+	if (slot->tts_ops != &GqlTTSOps)
+		return false;
+	gslot = (GqlTupleSlot *) slot;
+	tuple = gslot->base.base.tuple;
+	if (gslot->logical != NULL || tuple == NULL ||
+		!(tuple->t_data->t_infomask2 & GQL_NATIVE_TUPLE))
+		return false;
+	header = tuple->t_data->t_hoff;
+	if (header != MAXALIGN(SizeofHeapTupleHeader) || header > tuple->t_len)
+		return false;
+	return gql_storage_record_view((char *) tuple->t_data + header,
+								   tuple->t_len - header, view);
 }
 
 TupleTableSlot *

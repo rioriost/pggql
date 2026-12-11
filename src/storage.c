@@ -20,6 +20,7 @@
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/rls.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 
 #include "labels.h"
@@ -34,6 +35,7 @@
 PG_FUNCTION_INFO_V1(pg_gql_node_am_handler);
 PG_FUNCTION_INFO_V1(pg_gql_edge_am_handler);
 PG_FUNCTION_INFO_V1(pg_gql_lock_graph);
+PG_FUNCTION_INFO_V1(pg_gql_graph_storage_version);
 PG_FUNCTION_INFO_V1(pg_gql_reservation_token);
 PG_FUNCTION_INFO_V1(pg_gql_is_current_reservation);
 PG_FUNCTION_INFO_V1(pg_gql_use_adjacency);
@@ -393,4 +395,75 @@ pg_gql_lock_graph(PG_FUNCTION_ARGS)
 				 errmsg("graph name must not be null")));
 	gql_lock_graph(text_to_cstring(PG_GETARG_TEXT_PP(0)), &version, request);
 	PG_RETURN_TEXT_P(cstring_to_text(version));
+}
+
+const char *
+gql_graph_storage_version(const char *graph_name, bool require_jsonb, bool request)
+{
+	const char *expected;
+	Oid			metadata_oid;
+	Relation	metadata;
+	AttrNumber	format_attnum;
+	TupleTableSlot *slot;
+	TableScanDesc scan;
+	int64		rows = 0;
+	char	   *format = NULL;
+
+	if (graph_name == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("graph name must not be null")));
+	metadata_oid = gql_lock_graph(graph_name, &expected, request);
+	metadata = table_open(metadata_oid, AccessShareLock);
+	format_attnum = get_attnum(metadata_oid, "format");
+	if (format_attnum == InvalidAttrNumber)
+	{
+		table_close(metadata, AccessShareLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_COLUMN),
+				 errmsg("column \"format\" of relation \"%s\" does not exist",
+						RelationGetRelationName(metadata))));
+	}
+
+	slot = table_slot_create(metadata, NULL);
+	scan = table_beginscan(metadata, GetActiveSnapshot(), 0, NULL);
+	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
+	{
+		bool		isnull;
+		Datum		datum = slot_getattr(slot, format_attnum, &isnull);
+
+		rows++;
+		if (!isnull && format == NULL)
+		{
+			Oid			typoutput;
+			bool		typIsVarlena;
+
+			getTypeOutputInfo(TupleDescAttr(slot->tts_tupleDescriptor, format_attnum - 1)->atttypid,
+							  &typoutput, &typIsVarlena);
+			format = OidOutputFunctionCall(typoutput, datum);
+		}
+	}
+	table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	table_close(metadata, AccessShareLock);
+
+	if (rows != 1 || format == NULL || strcmp(format, expected) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("unsupported or missing graph storage version")));
+	if (require_jsonb && strcmp(format, GQL_FORMAT_JSONB) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("this operation requires JSONB graph properties")));
+	return expected;
+}
+
+Datum
+pg_gql_graph_storage_version(PG_FUNCTION_ARGS)
+{
+	const char *graph_name = PG_ARGISNULL(0) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		require_jsonb = PG_NARGS() > 1 && !PG_ARGISNULL(1) && PG_GETARG_BOOL(1);
+	bool		request = PG_NARGS() > 2 && !PG_ARGISNULL(2) && PG_GETARG_BOOL(2);
+
+	PG_RETURN_TEXT_P(cstring_to_text(gql_graph_storage_version(graph_name, require_jsonb, request)));
 }
