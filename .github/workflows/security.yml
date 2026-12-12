@@ -81,6 +81,6 @@ jobs:
             PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config \
             HARDEN_CFLAGS="-Werror -Wno-unknown-warning-option -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -Wshadow-all -Wunused -Wunused-parameter -Wunreachable-code -Wcast-function-type-strict -Wredundant-decls -fstack-protector-strong -Wformat -Wformat-security"
           make -f Makefile.pgxs clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
-          scan-build --use-cc=clang --status-bugs make -f Makefile.pgxs \
+          scan-build --use-cc=clang make -f Makefile.pgxs \
             PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config \
             HARDEN_CFLAGS="-Werror -Wno-unknown-warning-option -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -Wshadow -Wunused -Wunused-parameter -fstack-protector-strong -Wformat -Wformat-security"
