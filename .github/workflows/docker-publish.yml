@@ -60,6 +60,8 @@ jobs:
         id: meta
         env:
           DOCKERHUB_REPO: "${{ vars.DOCKERHUB_USERNAME || 'rioriost' }}/pggql"
+          DOCKERHUB_USER: "${{ vars.DOCKERHUB_USERNAME || 'rioriost' }}"
+          DOCKERHUB_TOKEN: "${{ secrets.DOCKERHUB_TOKEN }}"
           EVENT_NAME: "${{ github.event_name }}"
           FORCE_INPUT: "${{ inputs.force_publish }}"
           PG18_OVERRIDE: "${{ inputs.pg18_tag }}"
@@ -165,6 +167,25 @@ jobs:
           cache-from: type=gha,scope=runtime-pg${{ matrix.pg_major }}
           cache-to: type=gha,mode=max,scope=runtime-pg${{ matrix.pg_major }}
 
+      - name: Verify Published Multi-Arch Manifests on Docker Hub
+        if: matrix.needs_publish == true && env.HAS_DOCKERHUB_TOKEN == 'true'
+        run: |
+          {
+            echo "### Published Docker Hub Images (PostgreSQL ${{ matrix.pg_version }})"
+            echo ""
+            echo "| Tag | Digest | Platforms |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for tag in $(echo "${{ matrix.docker_tags }}" | tr ',' ' '); do
+            echo "=== Inspecting $tag ==="
+            info=$(docker buildx imagetools inspect "$tag")
+            echo "$info"
+            echo "$info" | grep -q "linux/amd64"
+            echo "$info" | grep -q "linux/arm64"
+            digest=$(echo "$info" | awk '/^Digest:/ {print $2; exit}')
+            echo "| \`$tag\` | \`$digest\` | \`linux/amd64\`, \`linux/arm64\` |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
       - name: Verify Multi-Arch Build Config (Dry Run when DOCKERHUB_TOKEN is not set)
         if: matrix.needs_publish == true && env.HAS_DOCKERHUB_TOKEN != 'true'
         run: |
@@ -192,7 +213,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Update Docker Hub Repository Description
+        id: readme_sync
         if: env.HAS_DOCKERHUB_TOKEN == 'true'
+        continue-on-error: true
         uses: peter-evans/dockerhub-description@v4
         with:
           username: ${{ env.DOCKERHUB_USER }}
@@ -200,6 +223,15 @@ jobs:
           repository: ${{ env.DOCKERHUB_USER }}/pggql
           short-description: "Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 & 19"
           readme-filepath: ./README.md
+          truncate-description: true
+
+      - name: Note on Docker Hub Description Sync
+        if: env.HAS_DOCKERHUB_TOKEN == 'true' && steps.readme_sync.outcome != 'success'
+        run: |
+          {
+            echo "### Docker Hub Description Sync Skipped"
+            echo "Image tags were published, but Docker Hub's repository metadata API returned \`403 Forbidden\` (expected when \`DOCKERHUB_TOKEN\` is a Registry-scoped Personal Access Token)."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   sync-upstream-pg-pins:
     name: Auto-Update Default PostgreSQL Version Pins

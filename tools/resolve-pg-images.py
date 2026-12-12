@@ -28,11 +28,15 @@ MIN_PG_MINOR: dict[int, int] = {
 }
 
 
-def fetch_json(url: str, timeout: float = 15.0) -> dict[str, object] | None:
-    req = urllib.request.Request(
-        url,
-        headers={"Accept": "application/json", "User-Agent": "pggql-ci/1.0"},
-    )
+def fetch_json(
+    url: str,
+    timeout: float = 15.0,
+    bearer_token: str = "",
+) -> dict[str, object] | None:
+    headers = {"Accept": "application/json", "User-Agent": "pggql-ci/1.0"}
+    if bearer_token:
+        headers["Authorization"] = f"Bearer {bearer_token}"
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -41,6 +45,34 @@ def fetch_json(url: str, timeout: float = 15.0) -> dict[str, object] | None:
     except (urllib.error.URLError, TimeoutError, ValueError, OSError):
         return None
     return None
+
+
+def get_dockerhub_jwt() -> str:
+    username = os.environ.get("DOCKERHUB_USER", "").strip()
+    secret = os.environ.get("DOCKERHUB_TOKEN", "").strip()
+    if not username or not secret:
+        return ""
+    body = json.dumps({"identifier": username, "secret": secret}).encode("utf-8")
+    req = urllib.request.Request(
+        "https://hub.docker.com/v2/auth/token",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "pggql-ci/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15.0) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict):
+                token = data.get("access_token") or data.get("token")
+                if isinstance(token, str):
+                    return token
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return ""
+    return ""
 
 
 def resolve_latest_pg_tag(
@@ -176,12 +208,13 @@ def check_needs_publish(
     target_tag: str,
     upstream_last_updated: str,
     force: bool,
+    bearer_token: str = "",
 ) -> bool:
     if force or not dockerhub_repo:
         return True
     encoded_tag = urllib.parse.quote(target_tag, safe="")
     url = f"https://hub.docker.com/v2/repositories/{dockerhub_repo}/tags/{encoded_tag}"
-    existing = fetch_json(url)
+    existing = fetch_json(url, bearer_token=bearer_token)
     if existing is None:
         return True
     existing_updated = parse_iso_timestamp(str(existing.get("last_updated") or ""))
@@ -251,6 +284,7 @@ def main() -> int:
     pggql_version = detect_pggql_version(args.pggql_version)
     pg18 = resolve_latest_pg_tag(18, override_tag=args.pg18_tag)
     pg19 = resolve_latest_pg_tag(19, override_tag=args.pg19_tag)
+    bearer_token = get_dockerhub_jwt() if not args.force else ""
 
     matrix_items: list[dict[str, object]] = []
     any_publish = False
@@ -264,6 +298,7 @@ def main() -> int:
             primary_tag,
             entry["last_updated"],
             args.force,
+            bearer_token=bearer_token,
         )
         if needs_publish:
             any_publish = True
