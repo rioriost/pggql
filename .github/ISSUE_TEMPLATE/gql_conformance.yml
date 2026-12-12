@@ -1,0 +1,30 @@
+name: ISO/IEC 39075:2024 (GQL) Conformance Report
+description: Report a discrepancy against ISO/IEC 39075:2024 + Cor. 1:2026 semantics, type rules, or SQLSTATE codes
+title: "[GQL Conformance]: "
+labels: ["conformance"]
+body:
+  - type: input
+    id: feature_id
+    attributes:
+      label: ISO GQL Feature ID or Section (if known)
+      placeholder: "e.g., G041, GV45, Section 16.4, or Minimum Conformance"
+  - type: textarea
+    id: query
+    attributes:
+      label: GQL Query / DDL Statement
+      render: sql
+    validations:
+      required: true
+  - type: textarea
+    id: spec_behavior
+    attributes:
+      label: Expected Behavior per ISO/IEC 39075:2024
+      description: Describe the expected result or error condition according to the specification (please do not paste copyrighted verbatim specification text).
+    validations:
+      required: true
+  - type: textarea
+    id: actual_behavior
+    attributes:
+      label: Observed Behavior in pggql
+    validations:
+      required: true

@@ -74,14 +74,23 @@ jobs:
             -t pggql-release:pg19 .
           docker run --rm pggql-release:pg19
 
-      - name: Package Release Source Tarball and Checksums
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Build PGXN Archive and Debian (.deb) Packages (PG18 & PG19)
         run: |
           VERSION="${GITHUB_REF_NAME#pggql-}"
           VERSION="${VERSION#v}"
+          case "$VERSION" in
+            [0-9]*) ;;
+            *) VERSION="1.0.0" ;;
+          esac
           ARCHIVE="pggql-${VERSION}.tar.gz"
           git archive --format=tar.gz --prefix="pggql-${VERSION}/" -o "${ARCHIVE}" HEAD
-          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          sh tools/build-pgxn-archive.sh "${VERSION}" .
+          CONTAINER=docker sh tools/build-deb-package.sh 18 "${VERSION}" .
+          CONTAINER=docker sh tools/build-deb-package.sh 19 "${VERSION}" .
+          for f in pggql-*.tar.gz pggql-*.zip postgresql-*-pggql_*.deb; do
+            sha256sum "$f" > "${f}.sha256"
+          done
+          ls -lh pggql-*.tar.gz pggql-*.zip postgresql-*-pggql_*.deb
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -92,3 +101,7 @@ jobs:
           files: |
             pggql-*.tar.gz
             pggql-*.tar.gz.sha256
+            pggql-*.zip
+            pggql-*.zip.sha256
+            postgresql-*-pggql_*.deb
+            postgresql-*-pggql_*.deb.sha256

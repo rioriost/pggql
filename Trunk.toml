@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MIT
+# Trunk (pgt.dev) PostgreSQL Extension Registry Manifest
+
+[extension]
+name = "pg_gql"
+version = "1.0.0"
+repository = "https://github.com/rioriost/pggql"
+license = "MIT"
+description = "Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 & 19"
+homepage = "https://github.com/rioriost/pggql"
+documentation = "https://github.com/rioriost/pggql#readme"
+categories = ["data_transformations", "index_table_optimizations", "search"]
+
+[dependencies]
+apt = ["libicu-dev", "libicu72"]
+
+[build]
+postgres_version = "18"
+platform = "linux/amd64"
+dockerfile = "Dockerfile"
+install_command = "make -f Makefile.pgxs && make -f Makefile.pgxs install"

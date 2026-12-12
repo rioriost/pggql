@@ -20,7 +20,7 @@ pggql/
 │   ├── adjacency.c / _varint # Versioned chunk-v2 adjacency & varint codec
 │   ├── native/               # Dedicated Node/Edge Table Access Methods & MVCC
 │   └── query/                # ISO GQL parser, analyzer, CBO planner, CustomScan, BFS
-├── sql/pg_gql--0.1.0.sql     # SQL API definitions, operators, catalog tables
+├── sql/pg_gql--1.0.0.sql     # SQL API definitions, operators, catalog tables
 ├── formal/
 │   ├── PggqlSpec/            # Lean 4 formal semantics & equivalence proofs
 │   ├── frama-c/              # Frama-C WP + Z3 ACSL memory-safety proofs

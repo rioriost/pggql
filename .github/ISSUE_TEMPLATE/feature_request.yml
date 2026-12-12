@@ -1,0 +1,19 @@
+name: Feature Request / Performance Enhancement
+description: Suggest an enhancement, planner optimization, or operational feature for pggql
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use Case / Motivation
+      description: Describe the workload, graph scale, or operational need.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision the feature or optimization working.
+    validations:
+      required: true

@@ -1,0 +1,62 @@
+{
+  "name": "pggql",
+  "abstract": "Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 and 19",
+  "description": "pggql (pg_gql) is a PostgreSQL-native property graph database extension implementing ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) minimum conformance and all 236 Annex D optional features, backed by dedicated Node/Edge Table Access Methods, compressed chunk-v2 adjacency storage, bidirectional B-Tree BFS, parallel CustomScan, Row-Level Security, and Lean 4 formal verification.",
+  "version": "1.0.0",
+  "maintainer": [
+    "rioriost <https://github.com/rioriost>"
+  ],
+  "license": [
+    "mit",
+    "postgresql"
+  ],
+  "release_status": "stable",
+  "prereqs": {
+    "build": {
+      "requires": {
+        "PostgreSQL": "18.0.0"
+      }
+    },
+    "runtime": {
+      "requires": {
+        "PostgreSQL": "18.0.0"
+      }
+    }
+  },
+  "provides": {
+    "pg_gql": {
+      "abstract": "Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL",
+      "file": "sql/pg_gql--1.0.0.sql",
+      "docfile": "README.md",
+      "version": "1.0.0"
+    }
+  },
+  "resources": {
+    "homepage": "https://github.com/rioriost/pggql",
+    "bugtracker": {
+      "web": "https://github.com/rioriost/pggql/issues"
+    },
+    "repository": {
+      "url": "https://github.com/rioriost/pggql.git",
+      "web": "https://github.com/rioriost/pggql",
+      "type": "git"
+    }
+  },
+  "generated_by": "pggql release pipeline",
+  "meta-spec": {
+    "version": "1.0.0",
+    "url": "https://pgxn.org/meta/spec.txt"
+  },
+  "tags": [
+    "graph",
+    "gql",
+    "iso-gql",
+    "property-graph",
+    "graph-database",
+    "shortest-path",
+    "bfs",
+    "rls",
+    "table-am",
+    "customscan"
+  ]
+}

@@ -190,7 +190,7 @@ def detect_pggql_version(explicit_version: str = "") -> str:
     except OSError:
         pass
 
-    return "0.1.0"
+    return "1.0.0"
 
 
 def parse_iso_timestamp(value: str) -> datetime | None:

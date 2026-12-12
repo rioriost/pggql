@@ -139,39 +139,59 @@ docker run -d --name pggql-pg19 \
 | `rioriost/pggql:<ver>-pg18.<minor>` | `postgres:18.<minor>-bookworm` | Pinned `pggql` and PostgreSQL 18 minor version |
 | `rioriost/pggql:<ver>-pg19.<minor>` | `postgres:19.<minor>-bookworm` | Pinned `pggql` and PostgreSQL 19 minor version |
 
-### 2. Build and Install from Source
+### 2. Install via Package Managers (Debian `.deb` / PGXN / Homebrew)
 
-Install PostgreSQL (18 or 19) including server development headers (`pg_config`), a C11 compiler (`gcc` or `clang`), and `make`:
+- **Debian / Ubuntu (`.deb` Binary Package from GitHub Releases)**
+  ```bash
+  # PostgreSQL 18 (replace 18 with 19 for PostgreSQL 19)
+  curl -LO https://github.com/rioriost/pggql/releases/latest/download/postgresql-18-pggql_1.0.0-1_amd64.deb
+  sudo apt-get install -y ./postgresql-18-pggql_1.0.0-1_amd64.deb
+  ```
+- **PGXN (`pgxnclient`)**
+  ```bash
+  pgxn install pggql
+  ```
+- **macOS (Homebrew Formula)**
+  ```bash
+  git clone https://github.com/rioriost/pggql.git
+  brew install --build-from-source ./pggql/packaging/homebrew/pggql.rb
+  ```
+
+### 3. Build and Install from Source (PGXS)
+
+Install PostgreSQL (18 or 19) including server development headers (`pg_config`), a C11 compiler (`gcc` or `clang`), ICU headers (`libicu-dev`), and `make`:
 
 - **Ubuntu / Debian**
   ```bash
   sudo apt-get update
-  sudo apt-get install -y build-essential postgresql-18 postgresql-server-dev-18
+  sudo apt-get install -y build-essential libicu-dev postgresql-18 postgresql-server-dev-18
   ```
 - **Fedora / RHEL / Rocky Linux**
   ```bash
-  sudo dnf install -y gcc make postgresql18-server postgresql18-devel
+  sudo dnf install -y gcc make libicu-devel postgresql18-server postgresql18-devel
   ```
 - **macOS (Homebrew)**
   ```bash
-  brew install postgresql@18
+  brew install icu4c postgresql@18
   ```
 
-Clone the repository and install the extension using `pg_config`:
+Clone the repository and install the extension using `Makefile.pgxs`:
 
 ```bash
 git clone https://github.com/rioriost/pggql.git
 cd pggql
-make install
+make -f Makefile.pgxs
+sudo make -f Makefile.pgxs install
 ```
 
 If `pg_config` is not in your default `PATH`, pass `PG_CONFIG` explicitly:
 
 ```bash
-make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install
+make -f Makefile.pgxs PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+sudo make -f Makefile.pgxs PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install
 ```
 
-### 3. Build Runtime or Development Containers Locally
+### 4. Build Runtime or Development Containers Locally
 
 On Apple Silicon macOS with [Apple Container](https://github.com/apple/container):
 

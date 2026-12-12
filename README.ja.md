@@ -139,39 +139,59 @@ docker run -d --name pggql-pg19 \
 | `rioriost/pggql:<ver>-pg18.<minor>` | `postgres:18.<minor>-bookworm` | `pggql` バージョンおよび PG 18 マイナーバージョン固定 |
 | `rioriost/pggql:<ver>-pg19.<minor>` | `postgres:19.<minor>-bookworm` | `pggql` バージョンおよび PG 19 マイナーバージョン固定 |
 
-### 2. ソースコードからのビルド・インストール
+### 2. パッケージマネージャーによるインストール（Debian `.deb` / PGXN / Homebrew）
 
-PostgreSQL（18 または 19）のサーバーおよび開発ヘッダー（`pg_config`）、C11 コンパイラ（`gcc` または `clang`）、`make` をインストールします。
+- **Debian / Ubuntu（GitHub Releases の `.deb` バイナリパッケージ）**
+  ```bash
+  # PostgreSQL 18 用（PostgreSQL 19 の場合は 18 を 19 に読み替えてください）
+  curl -LO https://github.com/rioriost/pggql/releases/latest/download/postgresql-18-pggql_1.0.0-1_amd64.deb
+  sudo apt-get install -y ./postgresql-18-pggql_1.0.0-1_amd64.deb
+  ```
+- **PGXN (`pgxnclient`)**
+  ```bash
+  pgxn install pggql
+  ```
+- **macOS（Homebrew Formula）**
+  ```bash
+  git clone https://github.com/rioriost/pggql.git
+  brew install --build-from-source ./pggql/packaging/homebrew/pggql.rb
+  ```
+
+### 3. ソースコードからのビルド・インストール（PGXS）
+
+PostgreSQL（18 または 19）のサーバーおよび開発ヘッダー（`pg_config`）、C11 コンパイラ（`gcc` または `clang`）、ICU 開発ヘッダー（`libicu-dev`）、`make` をインストールします。
 
 - **Ubuntu / Debian**
   ```bash
   sudo apt-get update
-  sudo apt-get install -y build-essential postgresql-18 postgresql-server-dev-18
+  sudo apt-get install -y build-essential libicu-dev postgresql-18 postgresql-server-dev-18
   ```
 - **Fedora / RHEL / Rocky Linux**
   ```bash
-  sudo dnf install -y gcc make postgresql18-server postgresql18-devel
+  sudo dnf install -y gcc make libicu-devel postgresql18-server postgresql18-devel
   ```
 - **macOS (Homebrew)**
   ```bash
-  brew install postgresql@18
+  brew install icu4c postgresql@18
   ```
 
-リポジトリをクローンし、`pg_config` を用いて拡張をビルド・インストールします。
+リポジトリをクローンし、`Makefile.pgxs` を用いて拡張をビルド・インストールします。
 
 ```bash
 git clone https://github.com/rioriost/pggql.git
 cd pggql
-make install
+make -f Makefile.pgxs
+sudo make -f Makefile.pgxs install
 ```
 
 `pg_config` が `PATH` に含まれていない場合は、`PG_CONFIG` を明示的に指定してください。
 
 ```bash
-make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install
+make -f Makefile.pgxs PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+sudo make -f Makefile.pgxs PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install
 ```
 
-### 3. ローカルでのコンテナビルド・実行
+### 4. ローカルでのコンテナビルド・実行
 
 Apple Silicon 搭載の macOS 環境では、[Apple Container](https://github.com/apple/container) を使って即座に対話環境を起動できます。
 

@@ -264,11 +264,10 @@ Snapshot を跨ぐ Compaction を確認する。
 [Phase 2w のエッジのインライン条件](phase_2m_boolean_where_ja.md#phase-2w-エッジのインライン条件)は、
 エッジ変数の再利用、両方の展開経路でのホップごとの受理、RLS と正確な状態数上限のもとでの
 最短経路の選択を確認する。
-[機能・試験対応表](phase_2_features_ja.md)から、対応するサブセット・制限と受け入れ試験を参照できる。
-完全な GQL 適合性やグラフ固有最適化器の実証ではない。
+[機能・試験対応表](phase_2_features_ja.md)から、対応する ISO/IEC 39075:2024 機能・制限と受け入れ試験を参照できる。
 
-`0.1.0` は未リリースであり、SQL インストールスクリプトを同じ版のまま更新する。
-更新後は使い捨て DB を再作成し、現時点でアップグレード経路は提供しない。
+既定の拡張バージョンは `1.0.0`（`sql/pg_gql--1.0.0.sql`）であり、`0.1.0` からの
+アップグレードスクリプト（`sql/pg_gql--0.1.0--1.0.0.sql`）を備える。
 
 SQL ケースは `test/sql/`、期待結果は `test/expected/` に追加し、
 `Makefile.pgxs` に登録する。
@@ -279,8 +278,8 @@ TAP は `test/t/` に置き、期待出力の空白はそのまま保存する�
 今後の並行処理・ストレージ・復旧実装ごとに[設計レビュー](design_review_ja.md)の
 検証を拡張し、heap 参照モデルの試験だけで検証済みとみなさない。
 
-自動 CI workflow はまだ設定していない。
-Apple Container には Apple Silicon と仮想化対応が必要であり、
-標準のホステッド macOS runner で動くと仮定しない。
-適切な専用 macOS runner と信頼境界を整備してから自動化する。
-信頼できない pull request のコードを共有の self-hosted マシンで実行しない。
+GitHub Actions による自動 CI/CD ワークフロー（`.github/workflows/`）は
+`ubuntu-24.04` 上の Docker で実行され、PostgreSQL 18・19 の全回帰試験（`ci.yml`）、
+静的解析・ASan/UBSan・CodeQL・Gitleaks（`security.yml`）、リリースゲートおよび
+`.deb` / PGXN パッケージ生成（`release.yml`）、Docker Hub へのマルチアーキテクチャ
+（`linux/amd64` / `linux/arm64`）自動公開（`docker-publish.yml`）を担う。

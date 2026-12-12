@@ -223,7 +223,6 @@ jobs:
           repository: ${{ env.DOCKERHUB_USER }}/pggql
           short-description: "Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 & 19"
           readme-filepath: ./README.md
-          truncate-description: true
 
       - name: Note on Docker Hub Description Sync
         if: env.HAS_DOCKERHUB_TOKEN == 'true' && steps.readme_sync.outcome != 'success'

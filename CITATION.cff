@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+title: "pggql: Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL"
+message: "If you use pggql in academic research, benchmarks, or industrial systems, please cite it using the metadata below."
+type: software
+authors:
+  - alias: "rioriost"
+    website: "https://github.com/rioriost"
+repository-code: "https://github.com/rioriost/pggql"
+url: "https://hub.docker.com/r/rioriost/pggql"
+abstract: >-
+  pggql (pg_gql) is a PostgreSQL-native property graph database engine implementing
+  ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) minimum conformance and all 236 Annex D
+  optional features, with dedicated Node/Edge Table Access Methods, compressed
+  chunk-v2 adjacency storage, bidirectional B-Tree BFS, Row-Level Security, and
+  machine-checked Lean 4 formal verification.
+keywords:
+  - postgresql
+  - graph-database
+  - gql
+  - iso-39075
+  - property-graph
+  - formal-verification
+  - lean4
+license: MIT
+version: "1.0.0-rc1"
+date-released: "2026-04-16"

@@ -1,7 +1,7 @@
 # TLA+: adjacency compaction and snapshots
 
 [`AdjCompaction.tla`](AdjCompaction.tla) abstracts `gql.compact` and the
-accelerated neighbor lookup in [`gql.walk`](../../sql/pg_gql--0.1.0.sql).
+accelerated neighbor lookup in [`gql.walk`](../../sql/pg_gql--1.0.0.sql).
 It complements the Lean query semantics; it does not specify GQL paths.
 
 One directional neighborhood starts with one edge in the base. Edge commits

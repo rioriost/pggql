@@ -279,11 +279,10 @@ shared fixed nodes, quantified seeds and endpoints, shortest order and RLS.
 exercise repeated edge bindings, per-hop admission on both expansion routes,
 and shortest selection with RLS and exact state budgets.
 The [feature and test matrix](phase_2_features_en.md) links the supported
-subsets and their limits to the corresponding acceptance cases.
-These cases do not establish full GQL conformance or a graph-specific optimizer.
+ISO/IEC 39075:2024 features and their limits to the corresponding acceptance cases.
 
-Version `0.1.0` is unreleased and its SQL installation script changes in place.
-Recreate disposable databases after updating it; there is no upgrade path yet.
+The default extension version is `1.0.0` (`sql/pg_gql--1.0.0.sql`), with an
+upgrade script from `0.1.0` (`sql/pg_gql--0.1.0--1.0.0.sql`).
 
 Add SQL cases under `test/sql/` and expected results under `test/expected/`.
 Register them in `Makefile.pgxs`. Isolation templates are in `test/specs/`;
@@ -294,8 +293,8 @@ Extend the [design review](design_review_en.md) coverage with each native
 concurrent/storage/recovery implementation rather than assuming the heap
 reference tests validate it.
 
-No automatic CI workflow is configured yet. Apple Container needs Apple Silicon
-and virtualization support; do not assume standard hosted macOS runners can
-run it. Configure a suitable dedicated macOS runner and its trust boundary
-before enabling automation. Do not run untrusted pull-request code on a shared
-self-hosted machine.
+Automated GitHub Actions workflows under `.github/workflows/` run on Docker on
+`ubuntu-24.04` and cover PostgreSQL 18 & 19 builds and test suites (`ci.yml`),
+static analysis, ASan/UBSan, CodeQL, and Gitleaks (`security.yml`), release
+gating and `.deb` / PGXN packaging (`release.yml`), and multi-architecture
+(`linux/amd64`, `linux/arm64`) Docker Hub publishing (`docker-publish.yml`).

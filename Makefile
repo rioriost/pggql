@@ -57,7 +57,7 @@ container_test = env CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG_IMAGE)" \
 	sh tools/run-container-test.sh
 
 .DEFAULT_GOAL := help
-.PHONY: help image image-pg19 runtime-image runtime-image-pg19 test-runtime-image test-base-image test test-pg19 test-formal test-formal-engine test-unicode test-uca test-frama-c bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
+.PHONY: help image image-pg19 runtime-image runtime-image-pg19 test-runtime-image test-base-image dist-pgxn dist-deb test test-pg19 test-formal test-formal-engine test-unicode test-uca test-frama-c bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
 
 help:
 	@printf '%s\n' \
@@ -66,6 +66,8 @@ help:
 		'make runtime-image  Build the production Docker Hub runtime image for PostgreSQL 18' \
 		'make runtime-image-pg19  Build the production Docker Hub runtime image for PostgreSQL 19' \
 		'make test-runtime-image  Build and smoke-test both PG18 and PG19 production runtime images' \
+		'make dist-pgxn  Build a PGXN-compliant distribution zip archive (pggql-<version>.zip)' \
+		'make dist-deb  Build Debian binary packages (.deb) for PostgreSQL 18 and 19' \
 		'make test-base-image TEST_BASE_IMAGE=...  Keep a PostgreSQL toolchain image for repeated tests' \
 		'make test   Run SQL, isolation, and recovery suites; remove the temporary image unless reusing TEST_BASE_IMAGE' \
 		'make test-pg19  Run SQL, isolation, and recovery suites against PostgreSQL 19' \
@@ -113,6 +115,13 @@ test-runtime-image: runtime-image runtime-image-pg19
 test-base-image:
 	CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG_IMAGE)" \
 		sh tools/build-test-base-image.sh "$(TEST_BASE_IMAGE)"
+
+dist-pgxn:
+	sh tools/build-pgxn-archive.sh
+
+dist-deb:
+	CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG_IMAGE)" sh tools/build-deb-package.sh 18
+	CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG19_IMAGE)" sh tools/build-deb-package.sh 19
 
 test:
 	$(container_test)

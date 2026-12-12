@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a bug, crash, or unexpected behavior in pggql
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in **pggql**! Please provide a minimal reproducible SQL/GQL script so we can investigate quickly.
+  - type: dropdown
+    id: pg_version
+    attributes:
+      label: PostgreSQL Version
+      options:
+        - PostgreSQL 18 (18.x)
+        - PostgreSQL 19 (19.x)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: pggql_version
+    attributes:
+      label: pggql Version / Docker Tag / Commit SHA
+      placeholder: "e.g., 1.0.0-rc1, rioriost/pggql:pg18, or git commit SHA"
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal Reproducible SQL / GQL Script
+      description: Paste the `gql.execute_ddl`, `gql.execute`, or `gql.query` statements that trigger the issue.
+      render: sql
+    validations:
+      required: true
+  - type: textarea
+    id: actual_behavior
+    attributes:
+      label: Actual Behavior / Error Message / SQLSTATE
+      description: What happened instead? Include any PostgreSQL error output or `SQLSTATE`.
+    validations:
+      required: true
+  - type: textarea
+    id: expected_behavior
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen?
+    validations:
+      required: true

@@ -8,7 +8,7 @@ OBJS = src/pg_gql.o src/graphid.o src/storage.o src/adjacency.o src/record.o \
 	src/native/tuple.o src/native/slot.o src/native/ddl.o src/native/pg/heapam.o \
 	src/native/pg/heapam_handler.o src/native/pg/rewriteheap.o \
 	test/record.o
-DATA = sql/pg_gql--0.1.0.sql
+DATA = sql/pg_gql--1.0.0.sql sql/pg_gql--0.1.0--1.0.0.sql
 DOCS = LICENSE NOTICE LICENSES/PostgreSQL.txt LICENSES/Unicode.txt src/native/pg/COPYRIGHT
 
 REGRESS = bootstrap graphid reference storage storage_acl storage_rls storage_adjacency \
