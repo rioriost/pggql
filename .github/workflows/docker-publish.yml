@@ -153,7 +153,7 @@ jobs:
 
       - name: Build and Push Multi-Arch Runtime Image (linux/amd64, linux/arm64)
         if: matrix.needs_publish == true && env.HAS_DOCKERHUB_TOKEN == 'true'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
