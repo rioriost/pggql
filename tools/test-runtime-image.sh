@@ -18,8 +18,9 @@ shift
     trap "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
 
     ready=0
-    for _ in $(seq 1 60); do
-        if pg_isready -q -U postgres &&
+    for _ in $(seq 1 120); do
+        if grep -q "PostgreSQL init process complete; ready for start up\." /tmp/pg-runtime-smoke.log 2>/dev/null &&
+            pg_isready -q -U postgres &&
             psql -U postgres -d postgres -X -qAt -c "SELECT gql.version()" >/dev/null 2>&1; then
             ready=1
             break

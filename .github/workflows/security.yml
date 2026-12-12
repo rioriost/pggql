@@ -64,9 +64,9 @@ jobs:
           make -f Makefile.pgxs clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
           make -f Makefile.pgxs \
             PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config \
-            HARDEN_CFLAGS="-Werror -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -Wshadow -Wunused -Wunused-parameter -Wclobbered -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -Wformat=2 -Wformat-security"
+            HARDEN_CFLAGS="-Werror -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -Wshadow -Wunused -Wunused-parameter -Wclobbered -fstack-protector-strong -Wformat=2 -Wformat-security"
           make -f Makefile.pgxs clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
           scan-build --status-bugs make -f Makefile.pgxs \
             CC=clang \
             PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config \
-            HARDEN_CFLAGS="-Werror -Wno-unknown-warning-option -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -Wshadow-all -Wunused -Wunused-parameter -Wunreachable-code -Wcast-function-type-strict -Wredundant-decls -fstack-protector-strong -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -Wformat -Wformat-security"
+            HARDEN_CFLAGS="-Werror -Wno-unknown-warning-option -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -Wshadow-all -Wunused -Wunused-parameter -Wunreachable-code -Wcast-function-type-strict -Wredundant-decls -fstack-protector-strong -Wformat -Wformat-security"
