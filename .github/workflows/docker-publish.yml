@@ -3,24 +3,13 @@ name: Docker Hub Publish (PG18 & PG19)
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*.*.*"
       - "pggql-*"
-    branches:
-      - main
-    paths:
-      - "Dockerfile"
-      - "Containerfile"
-      - "Makefile"
-      - "Makefile.pgxs"
-      - "pg_gql.control"
-      - "src/**"
-      - "sql/**"
-      - "test/record.c"
-      - "tools/docker-entrypoint-initdb.sh"
-      - "tools/resolve-pg-images.py"
-      - "tools/test-runtime-image.sh"
-      - ".github/workflows/docker-publish.yml"
+  release:
+    types: [published]
   schedule:
     # Check daily at 04:00 UTC for new upstream PostgreSQL 18.x / 19.x releases or base image rebuilds
     - cron: "0 4 * * *"
@@ -132,7 +121,7 @@ jobs:
   publish-dockerhub:
     name: Publish to Docker Hub (PG ${{ matrix.pg_version }})
     needs: [resolve, build-and-test]
-    if: needs.resolve.outputs.any_publish == 'true' && matrix.needs_publish == true
+    if: needs.resolve.outputs.any_publish == 'true'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -142,23 +131,26 @@ jobs:
       DOCKERHUB_USER: ${{ vars.DOCKERHUB_USERNAME || 'rioriost' }}
     steps:
       - name: Checkout repository
+        if: matrix.needs_publish == true
         uses: actions/checkout@v4
 
       - name: Set up QEMU for Multi-Arch Builds
+        if: matrix.needs_publish == true
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
+        if: matrix.needs_publish == true
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to Docker Hub
-        if: env.HAS_DOCKERHUB_TOKEN == 'true'
+        if: matrix.needs_publish == true && env.HAS_DOCKERHUB_TOKEN == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ env.DOCKERHUB_USER }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and Push Multi-Arch Runtime Image (linux/amd64, linux/arm64)
-        if: env.HAS_DOCKERHUB_TOKEN == 'true'
+        if: matrix.needs_publish == true && env.HAS_DOCKERHUB_TOKEN == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -174,7 +166,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=runtime-pg${{ matrix.pg_major }}
 
       - name: Verify Multi-Arch Build Config (Dry Run when DOCKERHUB_TOKEN is not set)
-        if: env.HAS_DOCKERHUB_TOKEN != 'true'
+        if: matrix.needs_publish == true && env.HAS_DOCKERHUB_TOKEN != 'true'
         run: |
           {
             echo "### Docker Hub Publish Skipped (No \`DOCKERHUB_TOKEN\` secret configured)"
