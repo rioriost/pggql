@@ -23,6 +23,7 @@
   <a href="#-performance--benchmarks">Benchmarks</a> •
   <a href="#-user-guide">User Guide</a> •
   <a href="#-quick-start">Quick Start</a> •
+  <a href="#-indexing--performance-tuning-for-operators">Tuning Guide</a> •
   <a href="#-developer-guide">Developer Guide</a> •
   <a href="#-documentation">Documentation</a>
 </p>
@@ -440,6 +441,18 @@ try (Connection conn = DriverManager.getConnection("jdbc:postgresql://localhost:
 
 ---
 
+## 📈 Indexing & Performance Tuning (For Operators)
+
+**pggql** achieves traversal and transactional performance matching or exceeding Neo4j and Apache AGE **using PostgreSQL's native indexing (`nbtree` and `gin`) paired with dedicated Table Access Methods (`graph_node_am` and `graph_edge_am`)—without requiring a custom Index Access Method (Index AM)**:
+
+- **Direct C-Level B-Tree Traversal (`GqlBfsDirect`)**: Fixed 64-bit `gql.graphid` keys use native `btint8cmp` / `btint8sortsupport`, and `GqlBfsDirect` traverses `nodes_pkey`, `outgoing`, and `incoming` B-Tree indexes directly from C without per-hop SQL/SPI overhead (`0.077–0.186 ms` shortest-path latency).
+- **Zero-Heap-Fetch Multi-Hop Expansion**: Default `outgoing (source, id) INCLUDE (target)` and `incoming (target, id) INCLUDE (source)` covering B-Tree indexes satisfy multi-hop neighbor lookups via PostgreSQL **Index-Only Scans** without touching the `edges` table.
+- **Partial Tuple Decoding & Low Write Amplification**: `graph_node_am` / `graph_edge_am` skip unused `jsonb` properties during scans and avoid custom secondary-index write amplification, sustaining **1,290–2,065 write-only TPS** (up to **5,800+ TPS** on 4–8 CPUs) and **5,777 mixed TPS**.
+
+👉 **For workload-specific index recipes (covering label indexes, partial indexes, expression/GIN property indexes), post-bulk-load `VACUUM (ANALYZE)`, online `gql.compact()` maintenance, and `pg_gql.*` / `postgresql.conf` tuning, see the [Performance & Indexing Tuning Guide](docs/tuning_guide_en.md).**
+
+---
+
 # 🛠️ Developer Guide
 
 ## 🏗️ System Architecture
@@ -568,6 +581,7 @@ make bench-transactions
 | **ISO GQL Language** | Fixed, Quantified & Segmented Paths | [Path Patterns](docs/phase_2b_paths_en.md) | [量化・複合パス](docs/phase_2b_paths_ja.md) |
 | **ISO GQL Language** | Shortest Paths & Search Selectors | [Shortest Paths](docs/phase_2d_shortest_en.md) | [最短経路探索](docs/phase_2d_shortest_ja.md) |
 | **ISO GQL Language** | Transactional Mutations (`INSERT`/`SET`/`DELETE`) | [Mutations](docs/phase_2e_mutations_en.md) / [INSERT](docs/phase_2f_insert_en.md) | [更新操作](docs/phase_2e_mutations_ja.md) / [INSERT](docs/phase_2f_insert_ja.md) |
+| **Optimization & Benchmarks** | Performance & Indexing Tuning Guide (For Operators) | [Tuning Guide](docs/tuning_guide_en.md) | [チューニングガイド](docs/tuning_guide_ja.md) |
 | **Optimization & Benchmarks** | Cost-Based Optimizer & Automatic Planning | [CBO](docs/phase_2_cbo_en.md) / [Autoplan](docs/phase_2ab_automatic_planning_en.md) | [コストベース最適化](docs/phase_2_cbo_ja.md) / [自動計画](docs/phase_2ab_automatic_planning_ja.md) |
 | **Optimization & Benchmarks** | Neo4j & Apache AGE Benchmarks | [Benchmarks](docs/engine_comparison_en.md) | [ベンチマーク比較](docs/engine_comparison_ja.md) |
 | **Development & Formal** | Development, Testing & Formal Proofs | [Development](docs/development_en.md) / [Formal](formal/README.md) | [開発・テスト](docs/development_ja.md) / [形式検証](formal/README.md) |

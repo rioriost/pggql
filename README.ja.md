@@ -23,6 +23,7 @@
   <a href="#-パフォーマンスとベンチマーク">ベンチマーク</a> •
   <a href="#-ユーザーガイド">ユーザーガイド</a> •
   <a href="#-クイックスタート">クイックスタート</a> •
+  <a href="#-インデクシングとパフォーマンスチューニング運用者向け">チューニングガイド</a> •
   <a href="#-開発者ガイド">開発者ガイド</a> •
   <a href="#-ドキュメント一覧">ドキュメント</a>
 </p>
@@ -439,6 +440,18 @@ try (Connection conn = DriverManager.getConnection("jdbc:postgresql://localhost:
 
 ---
 
+## 📈 インデクシングとパフォーマンスチューニング（運用者向け）
+
+**pggql** は、独自のカスタム Index Access Method（Index AM）を実装せず、**PostgreSQL ネイティブのインデックス（`nbtree`・`gin`）と専用の Table Access Method（`graph_node_am`・`graph_edge_am`）の組み合わせだけで、Neo4j や Apache AGE と同等以上の探索・更新性能を発揮する**設計となっています。
+
+- **64-bit `gql.graphid` と C レベル直接 B-Tree 走査 (`GqlBfsDirect`)**: `btint8cmp` / `btint8sortsupport` によるレジスタ比較に加え、固定端点の最短経路探索では SQL/SPI を介さず `nodes_pkey`・`outgoing`・`incoming` B-Tree を C から直接双方向走査します（`0.077〜0.186 ms`）。
+- **カバリングインデックスによるヒープ参照ゼロの多段展開**: グラフ作成時に自動生成される `outgoing (source, id) INCLUDE (target)` および `incoming (target, id) INCLUDE (source)` により、PostgreSQL ネイティブの **Index-Only Scan** でエッジテーブル本体に触れずに高速展開します。
+- **部分タプルデコードと低い書き込み増幅**: `graph_node_am` / `graph_edge_am` が不要な `jsonb` プロパティ展開をスキップしつつ、二次インデックス肥大化による書き込み増幅を抑えることで、**1,290〜2,065 書き込み TPS（4〜8 CPU 環境で最大 5,800+ TPS）・混合 5,777 TPS** を実現します。
+
+👉 **多様なエッジラベルを持つ大規模グラフ向けのカバリングインデックス／部分インデックス設計、プロパティ検索用の式・GIN インデックス、バルクロード後の `VACUUM (ANALYZE)`、`gql.compact()` の運用手順、`pg_gql.*` GUC および `postgresql.conf` の推奨設定については、[パフォーマンス＆インデックスチューニングガイド](docs/tuning_guide_ja.md) を参照してください。**
+
+---
+
 # 🛠️ 開発者ガイド
 
 ## 🏗️ システムアーキテクチャ
@@ -567,6 +580,7 @@ make bench-transactions
 | **ISO GQL 言語仕様** | 固定長・量化・複合セグメントパス | [Path Patterns](docs/phase_2b_paths_en.md) | [量化・複合パス](docs/phase_2b_paths_ja.md) |
 | **ISO GQL 言語仕様** | 最短経路探索・セレクタ | [Shortest Paths](docs/phase_2d_shortest_en.md) | [最短経路探索](docs/phase_2d_shortest_ja.md) |
 | **ISO GQL 言語仕様** | トランザクショナル更新 (`INSERT`/`SET`/`DELETE`) | [Mutations](docs/phase_2e_mutations_en.md) / [INSERT](docs/phase_2f_insert_en.md) | [更新操作](docs/phase_2e_mutations_ja.md) / [INSERT](docs/phase_2f_insert_ja.md) |
+| **最適化・性能検証** | パフォーマンス＆インデックスチューニングガイド（運用者向け） | [Tuning Guide](docs/tuning_guide_en.md) | [チューニングガイド](docs/tuning_guide_ja.md) |
 | **最適化・性能検証** | コストベース最適化器・自動実行計画 | [CBO](docs/phase_2_cbo_en.md) / [Autoplan](docs/phase_2ab_automatic_planning_en.md) | [コストベース最適化](docs/phase_2_cbo_ja.md) / [自動計画](docs/phase_2ab_automatic_planning_ja.md) |
 | **最適化・性能検証** | Neo4j / Apache AGE 性能比較ベンチマーク | [Benchmarks](docs/engine_comparison_en.md) | [ベンチマーク比較](docs/engine_comparison_ja.md) |
 | **開発・形式検証** | 開発手順・テスト・Lean 4 / Frama-C 形式検証 | [Development](docs/development_en.md) / [Formal](formal/README.md) | [開発・テスト](docs/development_ja.md) / [形式検証](formal/README.md) |
