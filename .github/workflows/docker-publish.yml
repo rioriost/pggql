@@ -1,0 +1,268 @@
+# SPDX-License-Identifier: MIT
+name: Docker Hub Publish (PG18 & PG19)
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+      - "pggql-*"
+    branches:
+      - main
+    paths:
+      - "Dockerfile"
+      - "Containerfile"
+      - "Makefile"
+      - "Makefile.pgxs"
+      - "pg_gql.control"
+      - "src/**"
+      - "sql/**"
+      - "test/record.c"
+      - "tools/docker-entrypoint-initdb.sh"
+      - "tools/resolve-pg-images.py"
+      - "tools/test-runtime-image.sh"
+      - ".github/workflows/docker-publish.yml"
+  schedule:
+    # Check daily at 04:00 UTC for new upstream PostgreSQL 18.x / 19.x releases or base image rebuilds
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force_publish:
+        description: "Force rebuild and push even if tags are already up to date on Docker Hub"
+        required: false
+        default: true
+        type: boolean
+      pg18_tag:
+        description: "Optional override for PostgreSQL 18 tag (default: latest 18.x-bookworm)"
+        required: false
+        default: ""
+        type: string
+      pg19_tag:
+        description: "Optional override for PostgreSQL 19 tag (default: latest 19.x-bookworm)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve pggql & PostgreSQL 18/19 Versions
+    runs-on: ubuntu-24.04
+    outputs:
+      pggql_version: ${{ steps.meta.outputs.pggql_version }}
+      any_publish: ${{ steps.meta.outputs.any_publish }}
+      pg18_image: ${{ steps.meta.outputs.pg18_image }}
+      pg19_image: ${{ steps.meta.outputs.pg19_image }}
+      pg18_version: ${{ steps.meta.outputs.pg18_version }}
+      pg19_version: ${{ steps.meta.outputs.pg19_version }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve latest PostgreSQL 18/19 tags and Docker Hub status
+        id: meta
+        env:
+          DOCKERHUB_REPO: "${{ vars.DOCKERHUB_USERNAME || 'rioriost' }}/pggql"
+          EVENT_NAME: "${{ github.event_name }}"
+          FORCE_INPUT: "${{ inputs.force_publish }}"
+          PG18_OVERRIDE: "${{ inputs.pg18_tag }}"
+          PG19_OVERRIDE: "${{ inputs.pg19_tag }}"
+        run: |
+          force_flag=""
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$FORCE_INPUT" = "true" ]; then
+              force_flag="--force"
+            fi
+          fi
+          python3 tools/resolve-pg-images.py \
+            --dockerhub-repo "$DOCKERHUB_REPO" \
+            --pg18-tag "$PG18_OVERRIDE" \
+            --pg19-tag "$PG19_OVERRIDE" \
+            $force_flag \
+            --github-output "$GITHUB_OUTPUT"
+
+  build-and-test:
+    name: Build & Verify PG ${{ matrix.pg_version }} (pggql ${{ matrix.pggql_version }})
+    needs: resolve
+    if: needs.resolve.outputs.any_publish == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify no restricted ISO documents or secrets are tracked
+        run: |
+          if git ls-files | grep -E '(^docs/iso39075/|^docs/ISO_IEC_39075_2024\.pdf$|\.pdf$|\.pem$|\.key$|^id_rsa)'; then
+            echo "Error: restricted document or key file is tracked in git" >&2
+            exit 1
+          fi
+
+      - name: Run Full Regression, Isolation, and TAP Recovery Suites (PG ${{ matrix.pg_version }})
+        run: |
+          docker build \
+            --build-arg PG_IMAGE="${{ matrix.pg_image }}" \
+            -f Containerfile \
+            -t "pggql-test:pg${{ matrix.pg_major }}" .
+          docker run --rm "pggql-test:pg${{ matrix.pg_major }}"
+
+      - name: Build Production Runtime Image (PG ${{ matrix.pg_version }})
+        run: |
+          docker build \
+            --build-arg PG_IMAGE="${{ matrix.pg_image }}" \
+            --build-arg PGGQL_VERSION="${{ matrix.pggql_version }}" \
+            --build-arg VCS_REF="${{ github.sha }}" \
+            -f Dockerfile \
+            -t "pggql-runtime:pg${{ matrix.pg_major }}" .
+
+      - name: Smoke Test Production Runtime Image (PG ${{ matrix.pg_version }})
+        run: |
+          CONTAINER=docker sh tools/test-runtime-image.sh "pggql-runtime:pg${{ matrix.pg_major }}"
+
+  publish-dockerhub:
+    name: Publish to Docker Hub (PG ${{ matrix.pg_version }})
+    needs: [resolve, build-and-test]
+    if: needs.resolve.outputs.any_publish == 'true' && matrix.needs_publish == true
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.resolve.outputs.matrix) }}
+    env:
+      HAS_DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+      DOCKERHUB_USER: ${{ vars.DOCKERHUB_USERNAME || 'rioriost' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU for Multi-Arch Builds
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: env.HAS_DOCKERHUB_TOKEN == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and Push Multi-Arch Runtime Image (linux/amd64, linux/arm64)
+        if: env.HAS_DOCKERHUB_TOKEN == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ matrix.docker_tags }}
+          build-args: |
+            PG_IMAGE=${{ matrix.pg_image }}
+            PGGQL_VERSION=${{ matrix.pggql_version }}
+            VCS_REF=${{ github.sha }}
+          cache-from: type=gha,scope=runtime-pg${{ matrix.pg_major }}
+          cache-to: type=gha,mode=max,scope=runtime-pg${{ matrix.pg_major }}
+
+      - name: Verify Multi-Arch Build Config (Dry Run when DOCKERHUB_TOKEN is not set)
+        if: env.HAS_DOCKERHUB_TOKEN != 'true'
+        run: |
+          {
+            echo "### Docker Hub Publish Skipped (No \`DOCKERHUB_TOKEN\` secret configured)"
+            echo ""
+            echo "Verified image build and tests for **PostgreSQL ${{ matrix.pg_version }}** (\`${{ matrix.pg_image }}\`)."
+            echo "Configure \`DOCKERHUB_TOKEN\` (and optional \`DOCKERHUB_USERNAME\` variable, default \`rioriost\`) in GitHub Repository Secrets to enable automatic multi-arch pushes for:"
+            echo ""
+            for t in $(echo "${{ matrix.docker_tags }}" | tr ',' ' '); do
+              echo "- \`$t\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  sync-dockerhub-readme:
+    name: Sync README to Docker Hub
+    needs: [resolve, publish-dockerhub]
+    if: needs.resolve.outputs.any_publish == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      HAS_DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+      DOCKERHUB_USER: ${{ vars.DOCKERHUB_USERNAME || 'rioriost' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Update Docker Hub Repository Description
+        if: env.HAS_DOCKERHUB_TOKEN == 'true'
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ env.DOCKERHUB_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ env.DOCKERHUB_USER }}/pggql
+          short-description: "Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 & 19"
+          readme-filepath: ./README.md
+
+  sync-upstream-pg-pins:
+    name: Auto-Update Default PostgreSQL Version Pins
+    needs: [resolve, build-and-test]
+    if: github.event_name == 'schedule' && success()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Update pinned PG_IMAGE defaults if upstream PostgreSQL 18/19 upgraded
+        env:
+          PG18_IMAGE: ${{ needs.resolve.outputs.pg18_image }}
+          PG19_IMAGE: ${{ needs.resolve.outputs.pg19_image }}
+          PG18_VERSION: ${{ needs.resolve.outputs.pg18_version }}
+          PG19_VERSION: ${{ needs.resolve.outputs.pg19_version }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          pg18_img = os.environ["PG18_IMAGE"]
+          pg19_img = os.environ["PG19_IMAGE"]
+
+          targets = [
+              "Makefile",
+              "Dockerfile",
+              "Containerfile",
+              "tools/build-test-base-image.sh",
+              ".github/workflows/ci.yml",
+              ".github/workflows/release.yml",
+          ]
+          for rel in targets:
+              p = pathlib.Path(rel)
+              if not p.exists():
+                  continue
+              text = p.read_text(encoding="utf-8")
+              updated = re.sub(
+                  r"docker\.io/library/postgres:18\.\d+-bookworm",
+                  pg18_img,
+                  text,
+              )
+              updated = re.sub(
+                  r"docker\.io/library/postgres:19\.\d+-bookworm",
+                  pg19_img,
+                  updated,
+              )
+              if updated != text:
+                  p.write_text(updated, encoding="utf-8")
+          PY
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Makefile Dockerfile Containerfile tools/build-test-base-image.sh .github/workflows/ci.yml .github/workflows/release.yml
+            git commit -m "Bump default PostgreSQL images to ${PG18_VERSION} and ${PG19_VERSION}"
+            git push origin main
+          fi

@@ -8,6 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20%2F%20PostgreSQL-blue.svg" alt="License: MIT / PostgreSQL"></a>
   <a href="https://www.iso.org/standard/76120.html"><img src="https://img.shields.io/badge/ISO%2FIEC%2039075%3A2024-GQL%20(236%2F236%20Annex%20D)-007ec6.svg" alt="ISO GQL"></a>
   <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/PostgreSQL-18%20%7C%2019-336791.svg" alt="PostgreSQL 18 | 19"></a>
+  <a href="https://hub.docker.com/r/rioriost/pggql"><img src="https://img.shields.io/badge/Docker%20Hub-rioriost%2Fpggql-2496ED?logo=docker&logoColor=white" alt="Docker Hub: rioriost/pggql"></a>
   <a href="formal/README.md"><img src="https://img.shields.io/badge/Verified-Lean%204%20%7C%20Frama--C%20%7C%20CBMC%20%7C%20TLA%2B-2ea44f.svg" alt="Formal Verification"></a>
 </p>
 
@@ -107,7 +108,38 @@ Durable (`fsync=on`, `synchronous_commit=on`) multi-statement graph transactions
 
 **pggql** supports **PostgreSQL 18** and **PostgreSQL 19** on Linux and macOS.
 
-### 1. Prerequisites
+### 1. Official Docker Hub Image (Recommended — PostgreSQL 18 & 19 Pre-installed)
+
+Official multi-architecture (`linux/amd64`, `linux/arm64`) images are published on Docker Hub at [`rioriost/pggql`](https://hub.docker.com/r/rioriost/pggql) with `pg_gql` pre-compiled and automatically enabled on database initialization (`CREATE EXTENSION IF NOT EXISTS pg_gql;`):
+
+```bash
+# Run PostgreSQL 18 with pggql pre-installed
+docker run -d --name pggql-db \
+  -e POSTGRES_PASSWORD=postgres \
+  -p 5432:5432 \
+  rioriost/pggql:pg18
+
+# Connect with psql
+docker exec -it pggql-db psql -U postgres
+```
+
+To run on **PostgreSQL 19**, use `rioriost/pggql:pg19`:
+
+```bash
+docker run -d --name pggql-pg19 \
+  -e POSTGRES_PASSWORD=postgres \
+  -p 5432:5432 \
+  rioriost/pggql:pg19
+```
+
+| Docker Hub Tag | PostgreSQL Base Image | Description |
+| :--- | :--- | :--- |
+| `rioriost/pggql:latest`, `rioriost/pggql:pg18` | `postgres:18.x-bookworm` | Latest `pggql` on latest PostgreSQL 18 |
+| `rioriost/pggql:pg19` | `postgres:19.x-bookworm` | Latest `pggql` on latest PostgreSQL 19 |
+| `rioriost/pggql:<ver>-pg18.<minor>` | `postgres:18.<minor>-bookworm` | Pinned `pggql` and PostgreSQL 18 minor version |
+| `rioriost/pggql:<ver>-pg19.<minor>` | `postgres:19.<minor>-bookworm` | Pinned `pggql` and PostgreSQL 19 minor version |
+
+### 2. Build and Install from Source
 
 Install PostgreSQL (18 or 19) including server development headers (`pg_config`), a C11 compiler (`gcc` or `clang`), and `make`:
 
@@ -125,8 +157,6 @@ Install PostgreSQL (18 or 19) including server development headers (`pg_config`)
   brew install postgresql@18
   ```
 
-### 2. Build and Install from Source
-
 Clone the repository and install the extension using `pg_config`:
 
 ```bash
@@ -141,7 +171,7 @@ If `pg_config` is not in your default `PATH`, pass `PG_CONFIG` explicitly:
 make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install
 ```
 
-### 3. Run Instantly in a Container (No Host PostgreSQL Required)
+### 3. Build Runtime or Development Containers Locally
 
 On Apple Silicon macOS with [Apple Container](https://github.com/apple/container):
 
@@ -150,11 +180,11 @@ container system start --enable-kernel-install
 make psql
 ```
 
-Or build the container image directly from the included `Containerfile`:
+Or build the clean production runtime image (`Dockerfile`) for PostgreSQL 18 and 19 locally:
 
 ```bash
-docker build -f Containerfile -t pggql:pg18 .
-docker run --rm -it pggql:pg18 sh tools/test-container.sh psql -X
+make runtime-image runtime-image-pg19
+make test-runtime-image
 ```
 
 ---
@@ -468,6 +498,16 @@ make test-frama-c
 make test-unicode UNICODE_DATA_DIR=/path/to/ucd
 make test-uca UNICODE_DATA_DIR=/path/to/ucd
 ```
+
+### Automated CI/CD & Docker Hub Image Pipeline
+
+The GitHub Actions workflow [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml) automatically builds, tests, and publishes official multi-architecture (`linux/amd64`, `linux/arm64`) images to Docker Hub (`rioriost/pggql`):
+
+1. **Triggers**:
+   - **New `pggql` version tags / releases** (`pggql-*`, `v*.*.*`) and changes on `main`.
+   - **Upstream PostgreSQL 18 / 19 updates**: A daily scheduled check (`tools/resolve-pg-images.py`) queries Docker Hub's official `library/postgres` repository for new `18.x-bookworm` and `19.x-bookworm` releases or security rebuilds.
+2. **Verification Gate**: Before any image is pushed, CI runs the full **27 SQL regression**, **22 isolation**, and **90 TAP recovery/replication tests** plus an end-to-end production container smoke test (`tools/test-runtime-image.sh`) on both PostgreSQL 18 and PostgreSQL 19.
+3. **Repository Secrets Configuration**: Configure `DOCKERHUB_TOKEN` (Docker Hub Personal Access Token) and optional `DOCKERHUB_USERNAME` (defaults to `rioriost`) in GitHub Repository Secrets/Variables to enable live multi-arch pushing and README synchronization.
 
 ### Reproducing the Benchmarks (`pggql` vs. Apache AGE vs. Neo4j)
 

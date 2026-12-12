@@ -5,6 +5,8 @@ IMAGE ?= pggql-dev:pg18
 PG_IMAGE ?= docker.io/library/postgres:18.7-bookworm
 IMAGE_PG19 ?= pggql-dev:pg19
 PG19_IMAGE ?= docker.io/library/postgres:19.0-bookworm
+RUNTIME_IMAGE ?= rioriost/pggql:pg18
+RUNTIME_IMAGE_PG19 ?= rioriost/pggql:pg19
 TEST_BASE_IMAGE ?=
 AGE_IMAGE ?= pggql-age:pg18-age1.8.0
 NEO4J_IMAGE ?= docker.io/library/neo4j:5.26.33-community
@@ -55,12 +57,15 @@ container_test = env CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG_IMAGE)" \
 	sh tools/run-container-test.sh
 
 .DEFAULT_GOAL := help
-.PHONY: help image image-pg19 test-base-image test test-pg19 test-formal test-formal-engine test-unicode test-uca test-frama-c bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
+.PHONY: help image image-pg19 runtime-image runtime-image-pg19 test-runtime-image test-base-image test test-pg19 test-formal test-formal-engine test-unicode test-uca test-frama-c bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
 
 help:
 	@printf '%s\n' \
 		'make image  Build the PostgreSQL 18 development image with Apple Container' \
 		'make image-pg19  Build the PostgreSQL 19 development image with Apple Container' \
+		'make runtime-image  Build the production Docker Hub runtime image for PostgreSQL 18' \
+		'make runtime-image-pg19  Build the production Docker Hub runtime image for PostgreSQL 19' \
+		'make test-runtime-image  Build and smoke-test both PG18 and PG19 production runtime images' \
 		'make test-base-image TEST_BASE_IMAGE=...  Keep a PostgreSQL toolchain image for repeated tests' \
 		'make test   Run SQL, isolation, and recovery suites; remove the temporary image unless reusing TEST_BASE_IMAGE' \
 		'make test-pg19  Run SQL, isolation, and recovery suites against PostgreSQL 19' \
@@ -90,6 +95,20 @@ image:
 image-pg19:
 	$(CONTAINER) build --file Containerfile --tag "$(IMAGE_PG19)" \
 		--build-arg "PG_IMAGE=$(PG19_IMAGE)" --cpus "$(CPUS)" --memory "$(MEMORY)" .
+
+runtime-image:
+	$(CONTAINER) build --file Dockerfile --tag "$(RUNTIME_IMAGE)" \
+		--build-arg "PG_IMAGE=$(PG_IMAGE)" --cpus "$(CPUS)" --memory "$(MEMORY)" .
+
+runtime-image-pg19:
+	$(CONTAINER) build --file Dockerfile --tag "$(RUNTIME_IMAGE_PG19)" \
+		--build-arg "PG_IMAGE=$(PG19_IMAGE)" --cpus "$(CPUS)" --memory "$(MEMORY)" .
+
+test-runtime-image: runtime-image runtime-image-pg19
+	CONTAINER="$(CONTAINER)" CPUS="$(CPUS)" MEMORY="$(MEMORY)" \
+		sh tools/test-runtime-image.sh "$(RUNTIME_IMAGE)"
+	CONTAINER="$(CONTAINER)" CPUS="$(CPUS)" MEMORY="$(MEMORY)" \
+		sh tools/test-runtime-image.sh "$(RUNTIME_IMAGE_PG19)"
 
 test-base-image:
 	CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG_IMAGE)" \

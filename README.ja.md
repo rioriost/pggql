@@ -8,6 +8,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20%2F%20PostgreSQL-blue.svg" alt="License: MIT / PostgreSQL"></a>
   <a href="https://www.iso.org/standard/76120.html"><img src="https://img.shields.io/badge/ISO%2FIEC%2039075%3A2024-GQL%20(236%2F236%20Annex%20D)-007ec6.svg" alt="ISO GQL"></a>
   <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/PostgreSQL-18%20%7C%2019-336791.svg" alt="PostgreSQL 18 | 19"></a>
+  <a href="https://hub.docker.com/r/rioriost/pggql"><img src="https://img.shields.io/badge/Docker%20Hub-rioriost%2Fpggql-2496ED?logo=docker&logoColor=white" alt="Docker Hub: rioriost/pggql"></a>
   <a href="formal/README.md"><img src="https://img.shields.io/badge/Verified-Lean%204%20%7C%20Frama--C%20%7C%20CBMC%20%7C%20TLA%2B-2ea44f.svg" alt="Formal Verification"></a>
 </p>
 
@@ -107,7 +108,38 @@
 
 **pggql** は Linux および macOS 上の **PostgreSQL 18** と **PostgreSQL 19** をサポートしています。
 
-### 1. 事前準備（必須パッケージ）
+### 1. Docker Hub 公式イメージの利用（推奨 — PostgreSQL 18 / 19 組込み済み）
+
+Docker Hub の [`rioriost/pggql`](https://hub.docker.com/r/rioriost/pggql) にて、`pg_gql` をプリインストールし初回起動時に自動で `CREATE EXTENSION IF NOT EXISTS pg_gql;` を有効化するマルチアーキテクチャ（`linux/amd64`, `linux/arm64`）公式イメージを公開しています。
+
+```bash
+# PostgreSQL 18 + pggql 組込み済みイメージの起動
+docker run -d --name pggql-db \
+  -e POSTGRES_PASSWORD=postgres \
+  -p 5432:5432 \
+  rioriost/pggql:pg18
+
+# psql で接続
+docker exec -it pggql-db psql -U postgres
+```
+
+**PostgreSQL 19** を使用する場合は `rioriost/pggql:pg19` を指定します。
+
+```bash
+docker run -d --name pggql-pg19 \
+  -e POSTGRES_PASSWORD=postgres \
+  -p 5432:5432 \
+  rioriost/pggql:pg19
+```
+
+| Docker Hub タグ | ベース PostgreSQL イメージ | 内容 |
+| :--- | :--- | :--- |
+| `rioriost/pggql:latest`, `rioriost/pggql:pg18` | `postgres:18.x-bookworm` | 最新版 `pggql` + 最新 PostgreSQL 18 |
+| `rioriost/pggql:pg19` | `postgres:19.x-bookworm` | 最新版 `pggql` + 最新 PostgreSQL 19 |
+| `rioriost/pggql:<ver>-pg18.<minor>` | `postgres:18.<minor>-bookworm` | `pggql` バージョンおよび PG 18 マイナーバージョン固定 |
+| `rioriost/pggql:<ver>-pg19.<minor>` | `postgres:19.<minor>-bookworm` | `pggql` バージョンおよび PG 19 マイナーバージョン固定 |
+
+### 2. ソースコードからのビルド・インストール
 
 PostgreSQL（18 または 19）のサーバーおよび開発ヘッダー（`pg_config`）、C11 コンパイラ（`gcc` または `clang`）、`make` をインストールします。
 
@@ -125,8 +157,6 @@ PostgreSQL（18 または 19）のサーバーおよび開発ヘッダー（`pg_
   brew install postgresql@18
   ```
 
-### 2. ソースコードからのビルド・インストール
-
 リポジトリをクローンし、`pg_config` を用いて拡張をビルド・インストールします。
 
 ```bash
@@ -141,7 +171,7 @@ make install
 make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install
 ```
 
-### 3. コンテナ環境での即時実行（ホストへの PostgreSQL インストール不要）
+### 3. ローカルでのコンテナビルド・実行
 
 Apple Silicon 搭載の macOS 環境では、[Apple Container](https://github.com/apple/container) を使って即座に対話環境を起動できます。
 
@@ -150,11 +180,11 @@ container system start --enable-kernel-install
 make psql
 ```
 
-Docker を利用する場合も、同梱の `Containerfile` から直接ビルド・起動できます。
+本番用の軽量ランタイムイメージ（`Dockerfile`）をローカルでビルド・検証する場合は以下を実行します。
 
 ```bash
-docker build -f Containerfile -t pggql:pg18 .
-docker run --rm -it pggql:pg18 sh tools/test-container.sh psql -X
+make runtime-image runtime-image-pg19
+make test-runtime-image
 ```
 
 ---
@@ -467,6 +497,16 @@ make test-frama-c
 make test-unicode UNICODE_DATA_DIR=/path/to/ucd
 make test-uca UNICODE_DATA_DIR=/path/to/ucd
 ```
+
+### Docker Hub 自動ビルド・テスト・プッシュ CI/CD パイプライン
+
+GitHub Actions ワークフロー [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml) により、PostgreSQL 18 / 19 組込み済み公式イメージ（`rioriost/pggql`）のビルド・テスト・Docker Hub プッシュが自動化されています。
+
+1. **自動起動トリガー**:
+   - **`pggql` のバージョンアップ**: 新しいリリースタグ（`pggql-*`, `v*.*.*`）または `main` ブランチへの変更プッシュ時。
+   - **PostgreSQL 18 / 19 のバージョンアップ**: 日次スケジュール実行される `tools/resolve-pg-images.py` が Docker Hub 公式 `library/postgres` の最新 `18.x-bookworm` / `19.x-bookworm` タグおよびイメージ更新日時を監視し、新バージョンまたはセキュリティ再ビルドを自動検知。
+2. **品質ゲート**: プッシュ前に必ず解決された PostgreSQL 18 / 19 の各バージョン上で **SQL 回帰テスト 27 本・分離レベルテスト 22 本・リカバリ/レプリケーション TAP テスト 90 本**、および本番ランタイムイメージの起動・GQL 実行スモークテスト（`tools/test-runtime-image.sh`）を完走させます。
+3. **シークレット設定**: GitHub リポジトリの Actions Secrets に `DOCKERHUB_TOKEN`（Docker Hub アクセストークン）を設定することで、`linux/amd64` / `linux/arm64` マルチアーキテクチャイメージのプッシュと Docker Hub 概要ページの自動同期が有効になります（ユーザー名は既定で `rioriost`、Variables の `DOCKERHUB_USERNAME` で変更可能）。
 
 ### ベンチマークスイートの再現手順（`pggql` vs. Apache AGE vs. Neo4j）
 

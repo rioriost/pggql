@@ -10,8 +10,8 @@
 
 #include "../record.h"
 
-#if PG_VERSION_NUM != 180007 && PG_VERSION_NUM != 190000
-#error "pggql native storage requires the audited PostgreSQL 18.7 or 19.0 implementation"
+#if (PG_VERSION_NUM < 180007 || PG_VERSION_NUM >= 200000)
+#error "pggql native storage requires PostgreSQL 18 (18.7+) or 19"
 #endif
 
 #define GQL_NATIVE_TUPLE 0x0800
