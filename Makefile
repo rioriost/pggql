@@ -3,6 +3,8 @@
 CONTAINER ?= container
 IMAGE ?= pggql-dev:pg18
 PG_IMAGE ?= docker.io/library/postgres:18.7-bookworm
+IMAGE_PG19 ?= pggql-dev:pg19
+PG19_IMAGE ?= docker.io/library/postgres:19.0-bookworm
 TEST_BASE_IMAGE ?=
 AGE_IMAGE ?= pggql-age:pg18-age1.8.0
 NEO4J_IMAGE ?= docker.io/library/neo4j:5.26.33-community
@@ -53,13 +55,15 @@ container_test = env CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG_IMAGE)" \
 	sh tools/run-container-test.sh
 
 .DEFAULT_GOAL := help
-.PHONY: help image test-base-image test test-formal test-formal-engine test-unicode test-uca test-frama-c bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
+.PHONY: help image image-pg19 test-base-image test test-pg19 test-formal test-formal-engine test-unicode test-uca test-frama-c bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
 
 help:
 	@printf '%s\n' \
 		'make image  Build the PostgreSQL 18 development image with Apple Container' \
+		'make image-pg19  Build the PostgreSQL 19 development image with Apple Container' \
 		'make test-base-image TEST_BASE_IMAGE=...  Keep a PostgreSQL toolchain image for repeated tests' \
 		'make test   Run SQL, isolation, and recovery suites; remove the temporary image unless reusing TEST_BASE_IMAGE' \
+		'make test-pg19  Run SQL, isolation, and recovery suites against PostgreSQL 19' \
 		'make test-formal  Build the Lean reference specification and examples' \
 		'make test-formal-engine  Compare Lean path witnesses with a disposable PostgreSQL engine' \
 		'make test-unicode UNICODE_DATA_DIR=...  Check Unicode 16.0 normalization, case mapping, XID, and digits' \
@@ -83,12 +87,21 @@ image:
 	$(CONTAINER) build --file Containerfile --tag "$(IMAGE)" \
 		--build-arg "PG_IMAGE=$(PG_IMAGE)" --cpus "$(CPUS)" --memory "$(MEMORY)" .
 
+image-pg19:
+	$(CONTAINER) build --file Containerfile --tag "$(IMAGE_PG19)" \
+		--build-arg "PG_IMAGE=$(PG19_IMAGE)" --cpus "$(CPUS)" --memory "$(MEMORY)" .
+
 test-base-image:
 	CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG_IMAGE)" \
 		sh tools/build-test-base-image.sh "$(TEST_BASE_IMAGE)"
 
 test:
 	$(container_test)
+
+test-pg19:
+	env CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG19_IMAGE)" \
+		CPUS="$(CPUS)" MEMORY="$(MEMORY)" TEST_BASE_IMAGE="$(TEST_BASE_IMAGE)" \
+		sh tools/run-container-test.sh
 
 test-formal:
 	cd formal && lake build --wfail

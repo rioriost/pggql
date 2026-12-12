@@ -8,7 +8,7 @@
 
 PostgreSQL に、ISO GQL（ISO/IEC 39075:2024）対応のグラフ処理を第一級の機能として追加する。ノード・エッジ専用の Table Access Method（Table AM）、更新可能な隣接関係インデックス、GQL パーサー・意味解析器、グラフ専用のコストベース最適化器、グラフ探索実行オペレータを構築する。
 
-**中核方針:** PostgreSQL の MVCC、WAL、ロック、バックアップ／PITR など既存のトランザクション基盤と統合し、読み取り主体の静的 CSR に依存せず、高頻度更新とマルチホップ探索を両立させる。ISO GQL と SQL/PGQ は共通の Graph Relational IR と実行エンジンに接続する。
+**中核方針:** PostgreSQL の MVCC、WAL、ロック、バックアップ／PITR など既存のトランザクション基盤と統合し、読み取り主体の静的 CSR に依存せず、高頻度更新とマルチホップ探索を両立させる。ISO GQL と外側の PostgreSQL SQL は共通の Graph Relational IR と実行エンジンに接続する。
 
 本書は**目標アーキテクチャの設計仕様**であり、記載の SQL 構文、型、アクセスメソッド、オペレータが既存の PostgreSQL ですでに利用できることを示すものではない。
 
@@ -55,7 +55,7 @@ SQL JOIN を使う固定長の読取り照合を追加する。作業グラフ�
 MVCC 隣接データと正本の再検査を使うオプトインの Expand 経路を追加した。
 [Phase 2s](phase_2b_paths_ja.md) では有界の量化パスの各ホップで、
 保存済みのエッジをどちら向きにもたどれる。
-以下の完全な GQL、グラフ固有の CBO、Custom Scan、SQL/PGQ は引き続き目標とする。
+以下の完全な GQL、グラフ固有の CBO、Custom Scan は引き続き目標とする。
 
 ## 2. 目標と設計原則
 
@@ -63,7 +63,7 @@ MVCC 隣接データと正本の再検査を使うオプトインの Expand 経�
 2. **高性能なマルチホップ:** 隣接関係の直接列挙をプリミティブとし、不要な多段 JOIN を回避する。
 3. **高並行・高頻度の読み書き:** エッジ追加／削除と探索を同時に実行し、高次数ノードへの集中更新にも対応する。
 4. **PostgreSQL と同じ整合性:** SQL と GQL の書き込みを同じトランザクション、Snapshot、WAL、リカバリーの管理下に置く。
-5. **ISO GQL 互換性を最優先:** 言語動作が食い違う場合は、既存動作や性能目標より ISO/IEC 39075:2024 と適用される訂正票を優先する。規格を直接の根拠とする [Lean 参照モデル](../formal/README.md)を使い、設計の性質を証明して実装の動作を照合する。§24.2 の最低適合範囲を優先する。Lean によるモデル化と証明は長期作業とし、Phase 2 の完了条件にはしない。実装定義の選択と独自拡張を明記し、適切な範囲で SQL/PGQ と探索演算・統計・最適化器を共有する。
+5. **ISO GQL 互換性を最優先:** 言語動作が食い違う場合は、既存動作や性能目標より ISO/IEC 39075:2024 と適用される訂正票を優先する。規格を直接の根拠とする [Lean 参照モデル](../formal/README.md)を使い、設計の性質を証明して実装の動作を照合する。§24.2 の最低適合範囲を優先する。Lean によるモデル化と証明は長期作業とし、Phase 2 の完了条件にはしない。実装定義の選択と独自拡張を明記し、適切な範囲で外側の PostgreSQL SQL と探索演算・統計・最適化器を共有する。
 6. **既存 PostgreSQL の運用性:** バックアップ、PITR、レプリケーション、監視、VACUUM と整合する。
 7. **拡張性:** PostgreSQL 本体への変更を最小化し、必要な箇所は明示した upstream 連携課題とする。
 8. **既定で良好な性能:** クエリの形、統計、実測に基づき、エンジンが適切な実行方式を選ぶ。性能のためのオプトインは原則として不要にする。利点が不明な場合は従来の計画を使い、書き込み・容量に実質的なコストを課す索引は対象の負荷で検証してから既定化を判断する。
@@ -80,7 +80,7 @@ MVCC 隣接データと正本の再検査を使うオプトインの Expand 経�
 ```mermaid
 flowchart TD
     GQL[ISO GQL API / parser] --> IR[Graph Relational IR]
-    SQL[SQL / SQL-PGQ integration] --> IR
+    SQL[Outer SQL integration] --> IR
     IR --> OPT[Graph-aware cost-based optimizer]
     OPT --> EXE[PostgreSQL executor + graph operators]
     EXE --> NODE[Node Table AM]
@@ -97,7 +97,7 @@ flowchart TD
 
 | 層 | 機能 |
 | --- | --- |
-| 言語 | ISO GQL パーサー、意味解析、型検査。SQL/PGQ は将来の統合入口 |
+| 言語 | ISO GQL パーサー、意味解析、型検査 |
 | 共通 IR | ノード・エッジパターン、可変長パス、フィルタ、集約、更新などを表現 |
 | 最適化 | 探索方向、開始点、JOIN 順序、Expand、コスト／カーディナリティ推定 |
 | 実行 | NodeScan、EdgeScan、Expand、ExpandInto、VariableExpand、PathSearch、GraphJoin、GraphToRelation、GraphUpdate |
@@ -244,11 +244,11 @@ RLS はポリシー／端点検査を増やし、最適化を制限し得るた�
 
 **重要:** Generic WAL、Custom WAL、Table AM は万能な自動統合機構ではない。実際のチェックポイント、バッファキャッシュ、VACUUM／リカバリー要件を満たすことが採用条件となる。
 
-## 8. ISO GQL と SQL/PGQ の言語レイヤー
+## 8. ISO GQL 言語レイヤーと SQL 統合
 
 ### 8.1 共通 IR
 
-ISO GQL パーサーと SQL/PGQ フロントエンドは、同じ Graph Relational IR を生成する。主なノードは次のとおり。
+ISO GQL パーサーは Graph Relational IR を生成する。主なノードは次のとおり。
 
 ```text
 GraphMatch
@@ -265,7 +265,7 @@ GraphMatch
 
 - **初期版:** 独立 GQL パーサーを実装し、SQL 関数／拡張 API（例: `gql.query(...)`）から実行する。
 - **中期:** Custom Scan と PostgreSQL プランナーの Hook を用いて、可能な範囲で SQL とグラフ処理を結合する。
-- **長期:** SQL/PGQ のネイティブ構文と、必要であれば PostgreSQL 本体のパーサー／プランナー変更を upstream で検討する。
+- **長期:** 並列 Custom Scan、RLS 対応ネイティブ演算子、外側の SQL プランナーとの統合最適化を複数の PostgreSQL メジャーバージョンにわたって拡張する。
 
 初期の関数境界は、明示的に制限した [Phase 2a サブセット](phase_2a_query_ja.md)で実装した。
 invoker RLS、名前付き JSONB パラメーター、型付き SQL 結果列、
@@ -323,7 +323,7 @@ Chimera（Traversal-Join の統合）、LiveGraph と GTX（高頻度更新向�
 | **1. Transactional Storage** | Graph ID／独自 node・edge Table AM 形式／Versioned Chunk・Delta と Compaction／WAL／基本 SQL API／ノード・エッジ RLS | 1〜3 ホップ探索、並行 INSERT／DELETE、RLS、Compaction、復旧の受け入れ試験を通過。native-v1 が限定範囲の物理 AM 基盤を提供 |
 | **2. GQL Engine** | パーサー、Analyzer、IR、グラフ演算子、基本 CBO | 固定長・可変長パス、型付き属性、主要更新操作、GQL 機能単位の適合テスト（最低適合 §24.2 および Annex D 全任意機能） |
 | **3. Advanced Integration** | 外側 SQL–GQL 統合最適化、並列探索、大規模運用機能、性能検証 | SQL とグラフの混合クエリ最適化／並列探索／レプリケーション・PITR／同等グラフデータにおける Neo4j・Apache AGE 同等以上の探索性能を検証 |
-| **4. SQL/PGQ Integration** | SQL/PGQ（ISO/IEC 9075-16）構文・意味論、GQL との共通実行基盤統合 | `GRAPH_TABLE` 等の SQL/PGQ クエリと GQL エンジンの統合検証 |
+| **4. Formal Verification, Hardening & Multi-Version Release** | Lean 4 による等価性証明の拡充（パターン照合・パスモード・型規則・最適化変換）、RLS 下でのネイティブ演算子・並列 CustomScan の拡張、PostgreSQL 19 対応、CI/CD・セキュリティ・リリースフローの確立、および公式ドキュメント体系の整備 | `sorry` ゼロの Lean 4 証明とエンジン等価性照合、RLS 対応ネイティブ BFS・並列 CustomScan の検証、PostgreSQL 18・19 での全回帰・分離・TAP 試験通過、および自動化された CI・セキュリティ・リリースゲーティング |
 
 Phase 2 には、固定長と量化の混在、複数量化、GQL グラフ型 DDL、
 一般化したパターン書込みを含める。詳細は[完了範囲と標準対応表](phase_2_features_ja.md#phase-2-の完了範囲)、
@@ -359,8 +359,8 @@ Phase 3 に運用統合があることを理由に先送りしない。
 
 ### 11.1 正しさ
 
-- ISO GQL の対応範囲を機能単位で公開する。[Phase 2 の標準対応表](phase_2_features_ja.md#iso-gqlsqlpgq-対応表)で、
-  条項・ID、SQL/PGQ の対応機能、現時点の実装範囲と試験を管理する。ISO 適合性は表明しない。
+- ISO GQL の対応範囲を機能単位で公開する。[Phase 2 の機能対応表](phase_2_features_ja.md#iso-gql-機能対応表)で、
+  条項・ID、現時点の実装範囲と試験を管理する。ISO 適合性は表明しない。
 - 固定／可変長パス、エッジ方向、パスモード、自己ループ、多重エッジ、NULL／属性欠落をテストする。
 - 並行更新・読み取り、SAVEPOINT／ROLLBACK、長時間 Snapshot、SERIALIZABLE、DDL 競合をテストする。
 - 異常終了と WAL リプレイ、PITR、バックアップ復元、物理レプリカ整合性を検証する。
@@ -400,7 +400,7 @@ RLS 有効／無効は別々に報告する。小規模な開発試験は容量�
 | 項目 | 提案方針 |
 | --- | --- |
 | 製品形態 | PostgreSQL 内で動くグラフネイティブ拡張 |
-| 主クエリ言語 | ISO GQL（将来的に SQL/PGQ と共通実行エンジン） |
+| 主クエリ言語 | ISO GQL（ISO/IEC 39075:2024 + Cor. 1:2026） |
 | ノード／エッジ格納 | 専用 Table AM |
 | ID | 物理 TID と独立した Graph ID |
 | 隣接関係 | Versioned CSR／Sorted Chunks + Mutable Delta |
@@ -415,12 +415,11 @@ RLS 有効／無効は別々に報告する。小規模な開発試験は容量�
 ## 14. 参考資料
 
 - ISO/IEC 39075:2024, *Information technology — Database languages — GQL*.
-- ISO/IEC 9075-16:2023, *SQL/PGQ (Property Graph Queries)*.
 - PostgreSQL Documentation, *Table Access Method Interface* and *Index Access Method Interface*.
 - PostgreSQL Documentation, *Custom Scan Providers* and *Generic WAL Records*.
 - LiveGraph, *A Transactional Graph Storage System with Purely Sequential Adjacency List Scans*.
 - GTX, transactional graph storage research (2024).
-- Chimera, *A System Design of Dual Storage and Traversal-Join Unified Query Processing for SQL/PGQ* (PVLDB 2024).
+- Chimera, *A System Design of Dual Storage and Traversal-Join Unified Query Processing* (PVLDB 2024).
 
 ## 15. 設計レビューによる実装前ゲート
 

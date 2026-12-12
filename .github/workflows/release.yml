@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: MIT
+name: Release Gate
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+      - "pggql-*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-gate:
+    name: Full Release Gate (PG18 + PG19 + Lean4 + CBMC + SPDX)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify no restricted ISO documents or secrets are tracked
+        run: |
+          if git ls-files | grep -E '(^docs/iso39075/|^docs/ISO_IEC_39075_2024\.pdf$|\.pdf$|\.pem$|\.key$|^id_rsa)'; then
+            echo "Release blocked: restricted document or key file is tracked in git" >&2
+            exit 1
+          fi
+
+      - name: Verify SPDX License Headers on Source Files
+        run: |
+          missing=0
+          for f in $(find src sql test/t tools -type f \( -name '*.c' -o -name '*.h' -o -name '*.sql' -o -name '*.pl' -o -name '*.sh' \)); do
+            if ! head -n 5 "$f" | grep -q "SPDX-License-Identifier:"; then
+              echo "Missing SPDX-License-Identifier in $f" >&2
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Verify Lean 4 Formal Proofs (Zero sorry)
+        working-directory: formal
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          export PATH="$HOME/.elan/bin:$PATH"
+          if grep -rnw 'sorry' PggqlFormal.lean PggqlFormalTests.lean; then
+            echo "Release blocked: 'sorry' found in Lean 4 formal proofs" >&2
+            exit 1
+          fi
+          lake build --wfail
+          lake env lean --run PggqlFormalTests.lean
+
+      - name: Verify CBMC Varint Memory Safety
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cbmc
+          cbmc formal/cbmc/adjacency_varint_harness.c \
+            --bounds-check --pointer-check --signed-overflow-check \
+            --unsigned-overflow-check --undefined-shift-check \
+            --unwind 10 --unwinding-assertions
+
+      - name: Verify PostgreSQL 18 Full Test Suite
+        run: |
+          docker build \
+            --build-arg PG_IMAGE="docker.io/library/postgres:18.7-bookworm" \
+            -f Containerfile \
+            -t pggql-release:pg18 .
+          docker run --rm pggql-release:pg18
+
+      - name: Verify PostgreSQL 19 Full Test Suite
+        run: |
+          docker build \
+            --build-arg PG_IMAGE="docker.io/library/postgres:19.0-bookworm" \
+            -f Containerfile \
+            -t pggql-release:pg19 .
+          docker run --rm pggql-release:pg19
+
+      - name: Package Release Source Tarball and Checksums
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          VERSION="${GITHUB_REF_NAME#pggql-}"
+          VERSION="${VERSION#v}"
+          ARCHIVE="pggql-${VERSION}.tar.gz"
+          git archive --format=tar.gz --prefix="pggql-${VERSION}/" -o "${ARCHIVE}" HEAD
+          sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-beta') }}
+          files: |
+            pggql-*.tar.gz
+            pggql-*.tar.gz.sha256

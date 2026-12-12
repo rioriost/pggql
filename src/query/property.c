@@ -715,15 +715,18 @@ pg_gql_request_sum_final(PG_FUNCTION_ARGS)
 	PG_CATCH();
 	{
 		ErrorData  *error;
+		char	   *message;
 
 		MemoryContextSwitchTo(caller);
 		error = CopyErrorData();
 		FlushErrorState();
 		if (error->sqlerrcode != ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
 			ReThrowError(error);
+		message = pstrdup(error->message);
+		FreeErrorData(error);
 		ereport(ERROR,
 				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg_internal("%s", error->message),
+				 errmsg_internal("%s", message),
 				 gql_status_detail(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)));
 	}
 	PG_END_TRY();
@@ -1979,7 +1982,7 @@ read_boolean_property_key(StringInfo code, GqlBooleanInputs *inputs, bool json)
 }
 
 static uint32
-boolean_property_hash(const void *key, Size keysize)
+boolean_property_hash(const void *key, Size keysize pg_attribute_unused())
 {
 	const GqlBooleanProperty *property = key;
 
@@ -1987,7 +1990,7 @@ boolean_property_hash(const void *key, Size keysize)
 }
 
 static int
-boolean_property_compare(const void *a, const void *b, Size keysize)
+boolean_property_compare(const void *a, const void *b, Size keysize pg_attribute_unused())
 {
 	const GqlBooleanProperty *left = a;
 	const GqlBooleanProperty *right = b;
@@ -3822,29 +3825,29 @@ eval_boolean_comparison(GqlBooleanInputs *inputs, GqlComparison op,
 		return GQL_BOOL_UNKNOWN;
 	if (left.kind == GQL_BOOL_INPUT_ELEMENT_REFERENCE || right.kind == GQL_BOOL_INPUT_ELEMENT_REFERENCE)
 	{
-		bytea	   *a;
-		bytea	   *b;
+		bytea	   *left_ref;
+		bytea	   *right_ref;
 
 		if (left.kind != right.kind)
 			invalid_boolean_program();
-		a = DatumGetByteaPP(left.value);
-		b = DatumGetByteaPP(right.value);
-		order = gql_compare_element_references(a, b);
-		if ((Pointer) a != DatumGetPointer(left.value))
-			pfree(a);
-		if ((Pointer) b != DatumGetPointer(right.value))
-			pfree(b);
+		left_ref = DatumGetByteaPP(left.value);
+		right_ref = DatumGetByteaPP(right.value);
+		order = gql_compare_element_references(left_ref, right_ref);
+		if ((Pointer) left_ref != DatumGetPointer(left.value))
+			pfree(left_ref);
+		if ((Pointer) right_ref != DatumGetPointer(right.value))
+			pfree(right_ref);
 	}
 	else if (left.kind == GQL_BOOL_INPUT_IDENTITY || right.kind == GQL_BOOL_INPUT_IDENTITY)
 	{
-		int64		a;
-		int64		b;
+		int64		left_id;
+		int64		right_id;
 
 		if (left.kind != right.kind)
 			invalid_boolean_program();
-		a = DatumGetInt64(left.value);
-		b = DatumGetInt64(right.value);
-		order = (a > b) - (a < b);
+		left_id = DatumGetInt64(left.value);
+		right_id = DatumGetInt64(right.value);
+		order = (left_id > right_id) - (left_id < right_id);
 	}
 	else if (left.kind == GQL_BOOL_INPUT_RAW_JSON || right.kind == GQL_BOOL_INPUT_RAW_JSON ||
 			 ((left.kind == GQL_BOOL_INPUT_JSON) != (right.kind == GQL_BOOL_INPUT_JSON)))
@@ -5923,8 +5926,13 @@ pg_gql_property_string_normalize(PG_FUNCTION_ARGS)
 static void
 map_utf8_case(StringInfo mapped, const char *cursor, int bytes, bool upper)
 {
+#if PG_VERSION_NUM >= 190000
+	size_t		(*convert)(char *, size_t, const char *, size_t, bool) =
+		upper ? unicode_strupper : unicode_strlower;
+#else
 	size_t		(*convert)(char *, size_t, const char *, ssize_t, bool) =
 		upper ? unicode_strupper : unicode_strlower;
+#endif
 	const char *end = cursor + bytes;
 
 	while (cursor < end)

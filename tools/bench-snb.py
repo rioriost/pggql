@@ -10,7 +10,7 @@ import sys
 import tempfile
 from collections import Counter, defaultdict, deque
 
-from bench_read import compare, write_table
+from bench_read import compare, extract_tar_safely, safe_child_path, write_table
 
 
 HERE = Path(__file__).resolve().parent
@@ -41,7 +41,7 @@ def extract_archives(work, archive_dir, scale):
         ("snb-interactive-v1-parameters", parameters, parameter_hash),
     ):
         filename = f"{name}.tar.zst"
-        archive = (archive_dir or work) / filename
+        archive = safe_child_path(archive_dir or work, filename)
         if archive_dir is None:
             subprocess.run(
                 ["curl", "-fsSL", "--retry", "2", "-o", str(archive), SNB_URL + collection + "/" + filename],
@@ -53,9 +53,9 @@ def extract_archives(work, archive_dir, scale):
                 fingerprint.update(block)
         if fingerprint.hexdigest() != digest:
             raise ValueError(f"SHA-256 mismatch: {archive}")
-        subprocess.run(["tar", "-xf", str(archive), "-C", str(work)], check=True)
+        extract_tar_safely(archive, work)
         print(f"# archive={filename} sha256={digest}", flush=True)
-    return work / graph, work / parameters
+    return safe_child_path(work, graph), safe_child_path(work, parameters)
 
 
 def table_rows(directory, name):
@@ -70,7 +70,7 @@ def table_rows(directory, name):
 
 
 def read_parameters(directory, query, count):
-    with (directory / f"interactive_{query}_param.txt").open(encoding="utf-8", newline="") as stream:
+    with safe_child_path(directory, f"interactive_{query}_param.txt").open(encoding="utf-8", newline="") as stream:
         reader = csv.reader(stream, delimiter="|")
         next(reader)
         params = list(dict.fromkeys(map(tuple, reader)))[:count]
@@ -275,5 +275,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"SNB benchmark: {error}")

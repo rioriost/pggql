@@ -440,7 +440,7 @@ READ COMMITTED／REPEATABLE READ に対し、異なる固定端点間の経路�
 `storage_query_autoplan_visibility` は同時置換・VACUUM を跨ぐ両側 BFS を検査する。
 
 より一般的な無界 `WALK`、重み付き探索、他の最短経路 selector、グラフ値、一般のパス式、
-グラフ固有の CBO／Custom Scan、SQL/PGQ は未実装。
+グラフ固有の CBO／Custom Scan は未実装。
 これらは機能別の正しさの受け入れであり、標準への適合認証や数億ノードの容量測定ではない。
 [パターン INSERT](phase_2f_insert_ja.md#insert-入力の経路選択) と
 [SET／REMOVE／DELETE](phase_2e_mutations_ja.md#更新入力の経路選択) は同じ選択規則を使う。

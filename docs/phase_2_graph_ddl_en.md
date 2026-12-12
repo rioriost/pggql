@@ -475,7 +475,7 @@ In-place type alteration, undirected edge types, edge types with
 zero or multiple labels, and copying data from an existing graph are not
 implemented. Multiple endpoint pairs for an edge label must be disjoint
 and share one property declaration.
-See the [feature matrix](phase_2_features_en.md#iso-gql-and-sqlpgq-crosswalk) for partial ISO
+See the [feature matrix](phase_2_features_en.md#iso-gql-feature-matrix) for partial ISO
 coverage. The supported syntax was cross-checked against the published
 [OpenGQL grammar](https://github.com/opengql/grammar/blob/main/GQL.g4);
 this is not a conformance claim.

@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: MIT
+\pset format unaligned
+\pset tuples_only on
+CREATE EXTENSION pg_gql;
+SET search_path = gql, public;
+SELECT input::gql.graphid AS id, input::gql.graphid::bigint AS bigint_value
+FROM unnest(ARRAY['1', '  +42  ', '1_000', '0x10', '9223372036854775807']) AS input;
+1|1
+42|42
+1000|1000
+16|16
+9223372036854775807|9223372036854775807
+SELECT input, pg_input_is_valid(input, 'gql.graphid') AS valid
+FROM unnest(ARRAY['1', '9223372036854775807', '0', '-1',
+                  '9223372036854775808', '', '1.5', '12x']) AS input;
+1|t
+9223372036854775807|t
+0|f
+-1|f
+9223372036854775808|f
+|f
+1.5|f
+12x|f
+SELECT input, (pg_input_error_info(input, 'gql.graphid')).sql_error_code
+FROM unnest(ARRAY['0', '-1', '9223372036854775808', 'invalid']) AS input;
+0|22003
+-1|22003
+9223372036854775808|22003
+invalid|22P02
+SELECT '0'::gql.graphid;
+ERROR:  graphid value must be between 1 and 9223372036854775807
+LINE 1: SELECT '0'::gql.graphid;
+               ^
+SELECT (-1::bigint)::gql.graphid;
+ERROR:  graphid value must be between 1 and 9223372036854775807
+SELECT '9223372036854775807'::bigint::gql.graphid;
+9223372036854775807
+SELECT '1'::gql.graphid = 1::bigint;
+ERROR:  operator does not exist: graphid = bigint
+LINE 1: SELECT '1'::gql.graphid = 1::bigint;
+                                ^
+DETAIL:  No operator of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
+CREATE TEMP TABLE graph_ids (id gql.graphid PRIMARY KEY);
+INSERT INTO graph_ids VALUES ('10'), ('2'), ('1'), ('4294967297'),
+                             ('9223372036854775807');
+INSERT INTO graph_ids VALUES ('0001');
+ERROR:  duplicate key value violates unique constraint "graph_ids_pkey"
+DETAIL:  Key (id)=(1) already exists.
+SELECT id FROM graph_ids ORDER BY id;
+1
+2
+10
+4294967297
+9223372036854775807
+SELECT id FROM graph_ids WHERE id <> '2' AND id <= '10' ORDER BY id;
+1
+10
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+SET enable_indexonlyscan = off;
+EXPLAIN (COSTS OFF)
+SELECT id FROM graph_ids
+WHERE id > '1' AND id >= '2' AND id < '9223372036854775807'
+ORDER BY id;
+Index Scan using graph_ids_pkey on graph_ids
+  Index Cond: ((id > '1'::graphid) AND (id >= '2'::graphid) AND (id < '9223372036854775807'::graphid))
+SELECT id FROM graph_ids
+WHERE id > '1' AND id >= '2' AND id < '9223372036854775807'
+ORDER BY id;
+2
+10
+4294967297
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+RESET enable_indexonlyscan;
+CREATE TEMP TABLE graph_hash_ids (id gql.graphid);
+INSERT INTO graph_hash_ids SELECT id FROM graph_ids;
+CREATE INDEX graph_hash_ids_idx ON graph_hash_ids USING hash (id);
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF)
+SELECT id FROM graph_hash_ids WHERE id = '4294967297';
+Index Scan using graph_hash_ids_idx on graph_hash_ids
+  Index Cond: (id = '4294967297'::graphid)
+SELECT id FROM graph_hash_ids WHERE id = '4294967297';
+4294967297
+RESET enable_seqscan;
+CREATE TEMP TABLE graph_partitioned_ids (id gql.graphid) PARTITION BY HASH (id);
+CREATE TEMP TABLE graph_partition_0 PARTITION OF graph_partitioned_ids
+FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TEMP TABLE graph_partition_1 PARTITION OF graph_partitioned_ids
+FOR VALUES WITH (MODULUS 2, REMAINDER 1);
+INSERT INTO graph_partitioned_ids SELECT id FROM graph_ids;
+SELECT id FROM graph_partitioned_ids ORDER BY id;
+1
+2
+10
+4294967297
+9223372036854775807
+\copy (SELECT id FROM graph_ids ORDER BY id) TO 'results/graphid.bin' (FORMAT binary)
+CREATE TEMP TABLE graph_binary_ids (id gql.graphid);
+\copy graph_binary_ids FROM 'results/graphid.bin' (FORMAT binary)
+SELECT id FROM graph_binary_ids ORDER BY id;
+1
+2
+10
+4294967297
+9223372036854775807
+\copy (SELECT 0::bigint) TO 'results/graphid-invalid.bin' (FORMAT binary)
+\copy graph_binary_ids FROM 'results/graphid-invalid.bin' (FORMAT binary)
+ERROR:  graphid value must be between 1 and 9223372036854775807
+CONTEXT:  COPY graph_binary_ids, line 1, column id
+\copy (SELECT (-1)::bigint) TO 'results/graphid-invalid.bin' (FORMAT binary)
+\copy graph_binary_ids FROM 'results/graphid-invalid.bin' (FORMAT binary)
+ERROR:  graphid value must be between 1 and 9223372036854775807
+CONTEXT:  COPY graph_binary_ids, line 1, column id
+\copy (SELECT 1::integer) TO 'results/graphid-invalid.bin' (FORMAT binary)
+\copy graph_binary_ids FROM 'results/graphid-invalid.bin' (FORMAT binary)
+ERROR:  insufficient data left in message
+CONTEXT:  COPY graph_binary_ids, line 1, column id
+SELECT count(*) AS rows_after_rejected_input FROM graph_binary_ids;
+5
+CREATE ROLE pggql_graphid_reader;
+GRANT USAGE ON SCHEMA gql TO pggql_graphid_reader;
+SET ROLE pggql_graphid_reader;
+SELECT '2'::gql.graphid > '1'::gql.graphid AS usable_without_superuser;
+t
+CREATE TABLE gql.not_allowed (id gql.graphid);
+ERROR:  permission denied for schema gql
+LINE 1: CREATE TABLE gql.not_allowed (id gql.graphid);
+                     ^
+RESET ROLE;
+REVOKE USAGE ON SCHEMA gql FROM pggql_graphid_reader;
+DROP ROLE pggql_graphid_reader;
+DROP TABLE graph_ids, graph_hash_ids, graph_binary_ids, graph_partitioned_ids;
+RESET search_path;
+DROP EXTENSION pg_gql;

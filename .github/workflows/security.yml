@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: MIT
+name: Security Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  codeql:
+    name: CodeQL C/C++ Analysis
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install PostgreSQL Server Dev Dependencies
+        run: |
+          sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/postgresql.gpg
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-server-dev-18 libicu-dev
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: c-cpp
+          queries: security-extended,security-and-quality
+
+      - name: Build pggql with PGXS
+        run: |
+          make -f Makefile.pgxs PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+
+  static-hardening-audit:
+    name: Compiler Hardening & Static Analysis
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang Static Analyzer & PostgreSQL 18 Dev
+        run: |
+          sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+          curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor -o /etc/apt/trusted.gpg.d/postgresql.gpg
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang clang-tools postgresql-server-dev-18 libicu-dev
+
+      - name: Run GCC & Clang strict warning gates and scan-build
+        run: |
+          make -f Makefile.pgxs clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+          make -f Makefile.pgxs \
+            PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config \
+            HARDEN_CFLAGS="-Werror -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -Wshadow -Wunused -Wunused-parameter -Wclobbered -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wformat=2 -Wformat-security"
+          make -f Makefile.pgxs clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
+          scan-build --status-bugs make -f Makefile.pgxs \
+            CC=clang \
+            PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config \
+            HARDEN_CFLAGS="-Werror -Wno-unknown-warning-option -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -Wshadow-all -Wunused -Wunused-parameter -Wunreachable-code -Wcast-function-type-strict -Wredundant-decls -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wformat -Wformat-security"

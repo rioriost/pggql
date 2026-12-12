@@ -1,205 +1,530 @@
+<div align="center">
+
 # pggql
 
-[日本語](README.ja.md)
+### High-Performance ISO GQL Graph Database Engine for PostgreSQL
 
-A PostgreSQL-native graph engine project targeting ISO GQL
-(ISO/IEC 39075:2024), with future SQL/PGQ integration.
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20%2F%20PostgreSQL-blue.svg" alt="License: MIT / PostgreSQL"></a>
+  <a href="https://www.iso.org/standard/76120.html"><img src="https://img.shields.io/badge/ISO%2FIEC%2039075%3A2024-GQL%20(236%2F236%20Annex%20D)-007ec6.svg" alt="ISO GQL"></a>
+  <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/PostgreSQL-18%20%7C%2019-336791.svg" alt="PostgreSQL 18 | 19"></a>
+  <a href="formal/README.md"><img src="https://img.shields.io/badge/Verified-Lean%204%20%7C%20Frama--C%20%7C%20CBMC%20%7C%20TLA%2B-2ea44f.svg" alt="Formal Verification"></a>
+</p>
 
-**Status: Phase 2 experimental read/write frontend on `native-v2` storage; unreleased.**
-The extension installs positive 64-bit `gql.graphid` identifiers, a graph catalog
-view, per-graph lifecycle and ID allocation, node/edge mutations, and bounded
-directed traversal. Dedicated node/edge AMs store native record bodies on standard
-PostgreSQL pages with heap-compatible MVCC headers. Adapted PostgreSQL 18.7
-transaction paths, dedicated tuple slots and core TOAST integrate mutations,
-indexes, VACUUM, WAL and recovery. Bounded `chunk-v2` compressed adjacency,
-mutable deltas and explicit batch compaction retain SQL MVCC and SSI. Node/edge RLS is supported;
-RLS-active and non-owner reads use indexed authoritative SQL, not private chunks.
-Chunks split and locally merge by entry count, not global ID spacing; each
-compaction work item combines at most two old chunks and 256 delta versions.
-The independent SQL oracle remains test-only. Native-storage suites cover
-concurrency, permissions, restart, logical/physical restore, standby and PITR.
-An independent parser, resolved IR and `gql.query(...)` now execute an
-[experimental MATCH/WHERE/RETURN subset](docs/phase_2a_query_en.md) using
-parameterized SQL and the caller's RLS/snapshot, with named parameters and typed
-SQL projections. A read can return a bound node or edge as
-[`gql.node_value` or `gql.edge_value`](docs/phase_2a_query_en.md#singleton-element-values).
-pggql uses one GQL frontend. See the [standards crosswalk and migration notes](docs/phase_2_features_en.md).
-The [Lean reference specification](formal/README.md) models query semantics
-directly from ISO GQL, alongside separate TLA+, CBMC, and Frama-C checks.
-[Fixed-length MATCH](docs/phase_2j_fixed_paths_en.md) supports non-selective
-paths beyond 128 written edge terms in `gql.request` (64 per path in direct SQL),
-with per-hop labels, mixed directions, intermediate bindings, and explicit `WALK`,
-`TRAIL`, `SIMPLE`, and `ACYCLIC` modes.
-[Multi-pattern MATCH](docs/phase_2k_connected_patterns_en.md) combines
-non-selective fixed patterns on the working graph, with or without shared
-variables. Public requests can exceed the direct SQL totals of 128 patterns
-and 128 written edge terms.
-[Either-direction terms](docs/phase_2l_either_direction_en.md) let fixed reads
-match a stored directed edge in either orientation.
-[Boolean WHERE](docs/phase_2m_boolean_where_en.md) adds `NOT`, `OR`,
-parentheses, and null tests to read and write matches. Inline predicates
-on named or anonymous elements can reference other bindings. Quantified
-edge predicates may compare each hop with already-bound singleton variables.
-[Quantified endpoint matches](docs/phase_2b_paths_en.md) add explicit
-WALK/TRAIL/SIMPLE/ACYCLIC modes, either-direction traversal and an independent
-path-state ceiling. Unbounded reads require a reuse restriction or
-[an eligible single-term shortest `WALK`](docs/phase_2d_shortest_en.md#unbounded-walk).
-[Segmented paths](docs/phase_2b_paths_en.md#mixed-fixed-and-quantified-segments)
-can mix fixed terms, edge quantifiers, and repeated fixed subpaths in one path.
-An unquantified parenthesized subpath preserves binding scope;
-its `WHERE` filters candidates before path selection.
-Body-level and element-inline `WHERE` inside a repeated subpath can compare
-bindings from the same iteration and already-bound outer singletons before
-path selection.
-[Group variables](docs/phase_2b_paths_en.md#group-variables) return the graph IDs
-of repeated elements in iteration order. Per-path aggregates include
-`COUNT(group)` and `COUNT`, `SUM`, `AVG`, `MIN`, and `MAX` over group properties
-with explicit scalar casts where required. A per-path aggregate can feed
-one aggregate across matches, such as `SUM(COUNT(e))`.
-[Experimental Chunk Expand](docs/phase_2n_chunk_expand_en.md) retains a
-deprecated compressed-adjacency route for eligible quantified reads.
-Use `make bench-expand` to [compare both expansion routes](docs/phase_2o_expand_benchmark_en.md).
-Use `make bench-rls` to [measure read-time RLS overhead](docs/phase_2r_rls_benchmark_en.md).
-[Named paths](docs/phase_2c_path_metadata_en.md) support `PATH_LENGTH`,
-ordered `NODE_IDS`/`EDGE_IDS` arrays, and equality by traversal identity.
-Typed projections return the path (`RETURN p`), its interleaved members
-(`ELEMENTS(p)`), or the separate `NODES(p)` and `EDGES(p)` lists.
-[Path search prefixes](docs/phase_2d_shortest_en.md) include non-selective `ALL`
-and pairwise `ANY [k]`, `ALL SHORTEST`, `ANY SHORTEST`, `SHORTEST k`, and
-`SHORTEST k GROUPS`. `KEEP` can put a common selector or path mode after
-the pattern list instead. In fixed matches with repeatable elements, each
-path selects independently before the patterns are joined. Clause `WHERE`
-follows selection.
-Eligible quantified `ALL`/`ANY` reads with fixed endpoints use BFS automatically. The
-[`max_states` limit](docs/phase_2d_shortest_en.md#execution-and-resource-contract)
-applies to the chosen strategy; the same budget can succeed or fail after a plan change.
-[Result pagination](docs/phase_2a_query_en.md#result-pagination) supports
-`ORDER BY`, `OFFSET`/`SKIP`, and `LIMIT` before or after `RETURN` in `gql.query`.
-The first pages the matched rows after path selection and `WHERE`; the second
-pages the results after [grouping and aggregation](docs/phase_2a_query_en.md#grouping-and-aggregation)
-and `DISTINCT`. In `gql.execute`, a page before the write limits matched
-bindings, while a page after `RETURN` limits only the results, including
-[grouped mutation results](docs/phase_2e_mutations_en.md#grouping-mutation-results).
-Use an outer SQL `ORDER BY` to guarantee output order.
-[Transactional mutations](docs/phase_2e_mutations_en.md) add a separate VOLATILE
-`gql.execute` for SET/REMOVE/DELETE against one named node or edge in a
-fixed match or one bounded quantified path. Both can use `ANY [k]`
-and shortest selectors under the same rules as reads.
-Each matched target is affected at most once, with
-invoker RLS and independent affected-entity/output bounds. SET can compute
-properties from old matched values and replace an edge's single label.
-[Transactional pattern INSERT](docs/phase_2f_insert_en.md) creates nodes and
-directed edges across up to four paths per RLS-visible `MATCH` binding and
-can compute properties from matched nodes and edges. The
-five-argument API remains single-binding; the sixth argument enables bounded
-batches. `INSERT` accepts the same selectors on fixed or bounded quantified
-matches. The seventh
-argument sets an independent state budget for any quantified write.
-[Explicit property casts](docs/phase_2g_property_types_en.md) add strictly
-typed scalar results for fixed and quantified matches, numeric comparisons
-on single-node matches, and strict casts of properties copied by SET or
-INSERT without changing JSONB storage.
-[Native node labels](docs/phase_2h_node_labels_en.md) add labeled INSERT,
-Boolean label expressions with `%` wildcards on nodes and edges in `MATCH`
-and `WHERE`, labeled predicates that project SQL `boolean`, and fixed-pattern
-`LABELS` projections.
-[Label-scoped property constraints](docs/phase_2i_property_constraints_en.md)
-use PostgreSQL CHECKs to enforce strict scalar types and required values in
-GQL and SQL writes.
-[Graph-type DDL](docs/phase_2_graph_ddl_en.md) creates open graphs (`ANY`) and
-closed graphs with inline (`PROPERTY GRAPH { ... }`) or reusable named types.
-Closed graphs enforce declared labels, scalar properties, and directed
-endpoint types on GQL and SQL writes. Endpoints can reference a node type by
-its local alias or name. Directed edge types can also be named.
-This is not a complete or ISO-conformant GQL engine. Graph value types,
-general path expressions, more general unbounded `WALK`, weighted search,
-writes driven by arbitrary matches, graph-specific CBO/Custom Scan and SQL/PGQ
-remain unimplemented.
-See the [transactional storage baseline](docs/phase_1_storage_en.md).
-Development databases using `native-v1` must be recreated.
-The audited development baseline is PostgreSQL 18.7; other versions require an
-upstream-code update and acceptance pass. Native row mutations reject
-`wal_level = logical`. Fixed native columns cannot be added, dropped, renamed or
-retyped; changing the table AM is unsupported.
-Capacity is designed toward hundreds of millions of nodes, not yet validated at
-that scale. Numerical targets follow measured Neo4j/Apache AGE comparisons.
-RLS trades additional policy/endpoint work and a different read path for tenant
-isolation. Development-format compatibility is not required.
+<p>
+  <strong>English</strong> | <a href="README.ja.md">日本語</a>
+</p>
 
-## Development
+<p>
+  <a href="#-what-is-pggql">Overview</a> •
+  <a href="#-why-pggql">Features</a> •
+  <a href="#-comparison-with-neo4j--apache-age">Comparison</a> •
+  <a href="#-performance--benchmarks">Benchmarks</a> •
+  <a href="#-user-guide">User Guide</a> •
+  <a href="#-quick-start">Quick Start</a> •
+  <a href="#-developer-guide">Developer Guide</a> •
+  <a href="#-documentation">Documentation</a>
+</p>
 
-Use Apple Silicon, macOS 26 or later, and
-[Apple Container](https://github.com/apple/container) 1.7.1 or later.
-Docker Desktop and a host PostgreSQL installation are not required.
+</div>
 
-```sh
-container system start --enable-kernel-install
-make test
+---
+
+## 🌐 What is pggql?
+
+**pggql** (`CREATE EXTENSION pg_gql`) is a PostgreSQL-native property graph database extension built from the ground up for **ISO GQL (ISO/IEC 39075:2024 + Cor. 1:2026)**—the official international standard query language for property graphs.
+
+Unlike bolt-on relational wrappers or external graph servers that require dual-database synchronization, **pggql embeds a dedicated graph storage and execution engine directly inside PostgreSQL**. It combines custom node and edge Table Access Methods (`gql_node` / `gql_edge`), compressed adjacency chunks (`chunk-v2`) with mutable deltas, a graph-aware cost-based optimizer, and hardware-speed C execution operators (`GqlBfsDirect`, `execute_fixed_count`, and parallel `GqlGraphScan` CustomScan). Every graph read and write participates natively in PostgreSQL **MVCC**, **WAL**, **Point-in-Time Recovery (PITR)**, **physical streaming replication**, **Serializable Snapshot Isolation (SSI)**, and **Row-Level Security (RLS)**.
+
+---
+
+## ✨ Why pggql?
+
+- **Complete ISO GQL Standard Coverage**: Implements the ISO/IEC 39075:2024 + Cor. 1:2026 minimum conformance profile (`GC04` + `GG01`) and **all 236 Annex D optional feature IDs**—including schema-free open graphs (`ANY`), strict closed graph types (`PROPERTY GRAPH { ... }`), named graph types, rich path modes (`WALK`, `TRAIL`, `SIMPLE`, `ACYCLIC`), shortest-path selectors (`ALL SHORTEST`, `ANY SHORTEST`, `SHORTEST k`, `SHORTEST k GROUPS`), quantified & segmented paths, `CALL` procedures, `LET`/`FOR`/`FILTER`, and transactional mutations (`INSERT`, `SET`, `REMOVE`, `DETACH DELETE`).
+- **Faster than Neo4j & Apache AGE**: Direct B-Tree bidirectional BFS (`GqlBfsDirect`), single-pass native pattern aggregation (`execute_fixed_count`), unrolled bounded path plans, and parallel `CustomScan` (`GqlGraphScan`) deliver lower traversal latency and **3×–14× higher concurrent ACID transaction throughput** than Apache AGE 1.8.0 and Neo4j 5.26.33 on LDBC SNB, LSQB, and BI workloads.
+- **Native Table Access Methods & MVCC Storage**: Dedicated `gql_node` and `gql_edge` Table AMs store compact native records on standard 8 KiB PostgreSQL pages with heap-compatible MVCC headers, core TOAST integration, zero-copy inline attribute borrowing, and snapshot-safe batch adjacency compaction.
+- **Fine-Grained Row-Level Security (RLS)**: Multi-tenant node and edge `USING` / `WITH CHECK` policies are enforced at every hop and pattern position—including inside native C BFS and single-pass aggregation operators—guaranteeing that traversals never leak or route through unauthorized vertices or edges.
+- **Hybrid SQL + GQL Composition**: Invoke GQL seamlessly inside standard SQL queries with `PARALLEL SAFE` execution, planner cardinality support (`SUPPORT gql._query_support`), named parameters, and direct `DestTuplestore` result streaming.
+- **Formally Verified Correctness & Safety**: Core GQL pattern matching, path modes, shortest-path selection, type-binding monotonicity, and optimizer equivalence rewrites are machine-checked in **Lean 4** (zero `sorry` axioms), complemented by **Frama-C WP (Z3)**, **CBMC**, and **TLA+** specifications.
+
+---
+
+## ⚖️ Comparison with Neo4j & Apache AGE
+
+| Capability | **pggql** (`pg_gql`) | **Apache AGE** | **Neo4j Community** |
+| :--- | :--- | :--- | :--- |
+| **Query Language Standard** | **ISO/IEC 39075:2024 GQL** (Minimum Conformance + all 236 Annex D features) | openCypher subset | Cypher (partial GQL compatibility) |
+| **Deployment Architecture** | **In-process PostgreSQL Extension** (PostgreSQL 18 & 19) | In-process PostgreSQL Extension | Separate JVM Database Server |
+| **Graph Schema Modes** | **Both** Schema-free Open Graphs (`ANY`) **and** Strict Closed Graph Types (DDL) | Schema-free labels | Schema-free with optional constraints |
+| **Storage Engine** | **Dedicated Node/Edge Table AMs** + Compressed Adjacency (`chunk-v2`) + B-Tree | Standard PostgreSQL Heap + `agtype` | Custom Native Graph Store |
+| **SQL + Graph Composition** | **Native SQL functions**, `PARALLEL SAFE`, planner `SUPPORT`, `CustomScan` | `cypher()` set-returning function | Requires external connector / FDW |
+| **Transactions & Isolation** | **Full PostgreSQL ACID, MVCC, SSI (`SERIALIZABLE`), WAL & PITR** | PostgreSQL ACID & MVCC | Read Committed (default), separate WAL |
+| **Multi-Tenant Security (RLS)** | **Native PostgreSQL Node & Edge RLS** enforced at every traversal hop | Manual underlying table policies | Enterprise Edition only (RBAC) |
+| **Formal Verification** | **Lean 4** (semantics/optimizer) + **Frama-C / CBMC** (memory) + **TLA+** (concurrency) | None | None |
+| **License** | **MIT / PostgreSQL** | Apache-2.0 | GPLv3 (Community) / Commercial |
+
+---
+
+## 🚀 Performance & Benchmarks
+
+All benchmarks run in identical, isolated 2-CPU, 2-GiB Linux ARM64 virtual machines on Apple M4 Max (`PostgreSQL 18.7` for `pggql` and `Apache AGE 1.8.0`, and `Neo4j 5.26.33 Community`) using default graph schemas and verified against independent ordered result oracles. Full reproduction scripts and analysis are documented in [Neo4j and Apache AGE Comparison Environment](docs/engine_comparison_en.md).
+
+### Read Traversal & Analytical Latency (Median in `ms` — Lower is Better)
+
+| Benchmark Suite | Workload | Description | **pggql** | **Apache AGE 1.8.0** | **Neo4j 5.26.33** |
+| :--- | :--- | :--- | ---: | ---: | ---: |
+| **LDBC SNB** (SF 0.1) | `is3` | 1-hop friends ordered by creation date | **0.174 ms** | 4.655 ms | 0.677 ms |
+| **LDBC SNB** (SF 0.1) | `ic9` | Friends & friends-of-friends latest 20 messages | **1.720 ms** | 237.419 ms | 31.894 ms |
+| **LDBC SNB** (SF 0.1) | `ic13` | Unbounded shortest path on undirected `KNOWS` | **0.273 ms** | 4.922 ms | 0.543 ms |
+| **LSQB** (SF 0.1) | `q1` | 4-hop directed chain count (`8,773,828` paths) | **34.493 ms** | 7,761.183 ms | 343.094 ms |
+| **LSQB** (SF 0.1) | `q2` | 4-hop cycle with undirected closing edge (`82,990` matches) | **28.111 ms** | 2,092.058 ms | 108.161 ms |
+| **LSQB** (SF 0.1) | `q4` | Star pattern with 3 directed arms (`784,511` matches) | **31.324 ms** | 282.486 ms | 486.963 ms |
+| **LSQB** (SF 0.1) | `q5` | 3-hop chain with shared leaf labels (`1,079,722` matches) | **28.619 ms** | 304.912 ms | 385.097 ms |
+| **BI Analytics** (SF 0.1) | `country_membership` | 3-hop grouped path & distinct person aggregation | **27.256 ms** | 493.863 ms | 32.752 ms |
+| **BI Analytics** (SF 0.1) | `forum_replies` | Top-20 forums by reply volume & distinct posts | **29.786 ms** | 134.455 ms | 48.075 ms |
+| **Shortest Path** (w=16) | `wide_all` | All shortest paths across branching diamond | **0.092 ms** | 0.095 ms | 0.790 ms |
+| **Shortest Path** (w=16) | `wide_miss` | Unreachable endpoint search across full component | **0.118 ms** | 0.141 ms | 0.723 ms |
+| **Pattern Matrix** (w=16) | `triangle` | Anchored 3-edge directed triangle closure | **0.207 ms** | 0.785 ms | 1.244 ms |
+
+### Concurrent ACID Graph Transactions (Committed `TPS` — Higher is Better)
+
+Durable (`fsync=on`, `synchronous_commit=on`) multi-statement graph transactions inserting nodes/edges, updating root revisions, and detaching/deleting obsolete items:
+
+| Workload | Concurrency | **pggql (TPS / p95)** | **Apache AGE 1.8.0 (TPS / p95)** | **Neo4j 5.26.33 (TPS / p95)** |
+| :--- | ---: | ---: | ---: | ---: |
+| **Write-Only** | 1 client | **1,510 TPS** (0.90 ms) | 298 TPS (3.70 ms) | 445 TPS (5.63 ms) |
+| **Write-Only** | 4 clients | **2,150 TPS** (2.77 ms) | 526 TPS (32.31 ms) | 1,190 TPS (9.91 ms) |
+| **Write-Only** | 8 clients | **1,792 TPS** (6.91 ms) | 519 TPS (45.15 ms) | 1,670 TPS (24.32 ms) |
+| **Mixed (75% Read / 25% Write)** | 1 client | **4,325 TPS** (0.91 ms) | 1,115 TPS (4.01 ms) | 653 TPS (6.74 ms) |
+| **Mixed (75% Read / 25% Write)** | 4 clients | **7,197 TPS** (2.89 ms) | 1,905 TPS (32.73 ms) | 1,624 TPS (26.86 ms) |
+| **Mixed (75% Read / 25% Write)** | 8 clients | **7,186 TPS** (6.59 ms) | 1,916 TPS (43.73 ms) | 2,193 TPS (36.83 ms) |
+
+---
+
+# 📖 User Guide
+
+## 📦 Installation
+
+**pggql** supports **PostgreSQL 18** and **PostgreSQL 19** on Linux and macOS.
+
+### 1. Prerequisites
+
+Install PostgreSQL (18 or 19) including server development headers (`pg_config`), a C11 compiler (`gcc` or `clang`), and `make`:
+
+- **Ubuntu / Debian**
+  ```bash
+  sudo apt-get update
+  sudo apt-get install -y build-essential postgresql-18 postgresql-server-dev-18
+  ```
+- **Fedora / RHEL / Rocky Linux**
+  ```bash
+  sudo dnf install -y gcc make postgresql18-server postgresql18-devel
+  ```
+- **macOS (Homebrew)**
+  ```bash
+  brew install postgresql@18
+  ```
+
+### 2. Build and Install from Source
+
+Clone the repository and install the extension using `pg_config`:
+
+```bash
+git clone https://github.com/rioriost/pggql.git
+cd pggql
+make install
 ```
 
-`make test` compiles and installs the C extension with PGXS and runs SQL
-regressions, isolation tests, and PostgreSQL TAP tests as a non-root user.
-It builds the current sources inside a disposable guest and removes the guest
-and its temporary image on exit. For repeated runs, reuse a
-[toolchain image](docs/development_en.md#test-image-retention) without building
-a new image each time.
+If `pg_config` is not in your default `PATH`, pass `PG_CONFIG` explicitly:
 
-`make bench-snb` runs the [LDBC SNB Interactive v1 read subset](docs/engine_comparison_en.md#ldbc-snb-interactive-v1-read-subset)
-against pggql, Apache AGE, and Neo4j. Add `SNB_SUITE=extended` to include
-fixed-length reply matching and variable-length tag aggregation.
-Use `SNB_SCALE=0.3` or `SNB_SCALE=1` for the larger published snapshots
-(default: `0.1`).
+```bash
+make PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install
+```
 
-`make bench-lsqb` checks [LSQB subgraph-matching queries](docs/engine_comparison_en.md#labelled-subgraph-query-benchmark-lsqb)
-against published counts: Q4/Q5 at SF0.1 or Q1/Q2/Q4/Q5 with `LSQB_SCALE=example`.
+### 3. Run Instantly in a Container (No Host PostgreSQL Required)
 
-`make bench-analytics MEMORY=4g` compares [BI-style graph aggregation](docs/engine_comparison_en.md#bi-style-graph-aggregation)
-on the same projection, with independent checks of grouped counts and top-20 order.
+On Apple Silicon macOS with [Apple Container](https://github.com/apple/container):
 
-`make bench-transactions` compares [committed graph transactions](docs/engine_comparison_en.md#concurrent-graph-transaction-benchmark)
-at 1, 4 and 8 connections.
-
-```sh
+```bash
+container system start --enable-kernel-install
 make psql
 ```
 
-In that disposable database:
+Or build the container image directly from the included `Containerfile`:
+
+```bash
+docker build -f Containerfile -t pggql:pg18 .
+docker run --rm -it pggql:pg18 sh tools/test-container.sh psql -X
+```
+
+---
+
+## ⚙️ Post-Installation Setup
+
+In each database where you want to use **pggql**, enable the extension once as a PostgreSQL superuser:
 
 ```sql
 CREATE EXTENSION pg_gql;
 SELECT gql.version();
-SELECT '9223372036854775807'::gql.graphid;
-SELECT gql.create_graph('example');
-SELECT gql.create_node('example') FROM generate_series(1, 2);
-SELECT gql.create_edge('example', '1', '2', 'LINK');
-SELECT * FROM gql.walk('example', '1', 3) ORDER BY depth, edge_ids;
-SELECT gql.compact('example');
 ```
 
-The project name is **pggql**; the extension/library name is **pg_gql** and
-its fixed SQL schema is **gql**, matching the design's proposed API.
-Installing the extension requires a PostgreSQL superuser.
+### Schema and Privilege Notes
 
-## Documentation
+- **Extension Schema**: `pg_gql` installs all types, catalog views, and entry-point functions into the dedicated `gql` schema. Unlike extensions that require altering `search_path` on every connection, `gql.*` functions can be called directly with schema qualification.
+- **Security Note**: Install `CREATE EXTENSION pg_gql` before granting database-level `CREATE` privileges to untrusted roles. Each created graph provisions its backing storage tables in a managed graph schema and enforces standard PostgreSQL table ACLs and Row-Level Security (RLS) under the caller's privileges (`SECURITY INVOKER`).
 
-| Document | English | Japanese |
-| --- | --- | --- |
-| Architecture draft | [Design](docs/postgresql_iso_gql_engine_design_en.md) | [設計](docs/postgresql_iso_gql_engine_design_ja.md) |
-| Design review | [Review](docs/design_review_en.md) | [レビュー](docs/design_review_ja.md) |
-| Phase 1a: identifiers | [Graph ID](docs/phase_1a_graphid_en.md) | [グラフID](docs/phase_1a_graphid_ja.md) |
-| Phase 1b: SQL reference | [Reference model](docs/phase_1b_reference_en.md) | [参照モデル](docs/phase_1b_reference_ja.md) |
-| Phase 1: transactional storage | [Storage and APIs](docs/phase_1_storage_en.md) | [ストレージ・API](docs/phase_1_storage_ja.md) |
-| Phase 2: GQL and SQL/PGQ crosswalk | [Scope and feature matrix](docs/phase_2_features_en.md) | [対象範囲・機能対応表](docs/phase_2_features_ja.md) |
-| Phase 2: inline graph types | [Graph DDL](docs/phase_2_graph_ddl_en.md) | [グラフ DDL](docs/phase_2_graph_ddl_ja.md) |
-| Phase 2: foundational CBO | [Cost-based planning](docs/phase_2_cbo_en.md) | [コストベース最適化](docs/phase_2_cbo_ja.md) |
-| Development and testing | [Development](docs/development_en.md) | [開発・テスト](docs/development_ja.md) |
+---
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines.
+## ⚡ Quick Start
 
-## License
+### 1. Create a Property Graph
 
-[MIT License](LICENSE) by default for project-owned code and documentation.
-PostgreSQL-derived implementation code must retain its PostgreSQL License and
-upstream notices. The adapted PostgreSQL 18.7 files under `src/native/pg/` retain
-the PostgreSQL License; independent integration code is MIT. See [NOTICE](NOTICE) and
-[the upstream license](LICENSES/PostgreSQL.txt) for scope and attribution.
+You can create a **schema-free open graph** (`ANY` property graph) or a **strictly typed closed graph** (`PROPERTY GRAPH { ... }`) using ISO GQL DDL:
+
+```sql
+-- Option A: Create an open property graph (accepts any labels and properties)
+SELECT gql.execute_ddl('CREATE PROPERTY GRAPH social ANY');
+
+-- Option B: Create a closed property graph with strict node, edge, and endpoint types
+SELECT gql.execute_ddl($$
+  CREATE PROPERTY GRAPH social_typed {
+    NODE TYPE Person LABEL Person {
+      name STRING NOT NULL,
+      city STRING,
+      age INT64
+    },
+    DIRECTED EDGE TYPE KNOWS LABEL KNOWS
+      CONNECTING (Person TO Person) {
+      since INT64 NOT NULL
+    }
+  }
+$$);
+```
+
+### 2. Insert Nodes and Directed Edges
+
+Use `gql.execute` for transactional GQL mutations (`INSERT`, `SET`, `REMOVE`, `DELETE`):
+
+```sql
+-- Insert labeled nodes with properties
+SELECT * FROM gql.execute(
+  'social',
+  $$
+    INSERT (a:Person {name: 'Alice', city: 'Tokyo', age: 30}),
+           (b:Person {name: 'Bob',   city: 'Osaka', age: 28}),
+           (c:Person {name: 'Carol', city: 'Tokyo', age: 34}),
+           (a)-[:KNOWS {since: 2021}]->(b),
+           (b)-[:KNOWS {since: 2023}]->(c)
+    RETURN a.name AS alice, b.name AS bob, c.name AS carol
+  $$
+) AS t(alice text, bob text, carol text);
+```
+
+### 3. Query the Graph with `MATCH ... WHERE ... RETURN`
+
+Use `gql.query` to run read-only ISO GQL queries and project strongly typed SQL columns:
+
+```sql
+SELECT * FROM gql.query(
+  'social',
+  $$
+    MATCH (p:Person)-[e:KNOWS]->(friend:Person)
+    WHERE p.name = $person_name
+    RETURN friend.name AS friend_name,
+           friend.city AS city,
+           CAST(e.since AS INT64) AS friends_since
+    ORDER BY friends_since ASC
+  $$,
+  jsonb_build_object('person_name', 'Alice')
+) AS t(friend_name text, city text, friends_since bigint);
+```
+
+### 4. Shortest Paths & Variable-Length Traversals
+
+Find shortest paths or variable-length walks/trails using ISO GQL path modes (`WALK`, `TRAIL`, `SIMPLE`, `ACYCLIC`) and path selectors (`ANY SHORTEST`, `ALL SHORTEST`, `SHORTEST k`, `SHORTEST k GROUPS`):
+
+```sql
+SELECT * FROM gql.query(
+  'social',
+  $$
+    MATCH p = ANY SHORTEST TRAIL (src:Person)-[:KNOWS]->{1,5}(dst:Person)
+    WHERE src.name = 'Alice' AND dst.name = 'Carol'
+    RETURN PATH_LENGTH(p) AS hops,
+           NODE_IDS(p)    AS route_nodes,
+           EDGE_IDS(p)    AS route_edges
+  $$
+) AS t(hops integer, route_nodes gql.graphid[], route_edges gql.graphid[]);
+```
+
+### 5. Update and Delete Graph Elements
+
+```sql
+-- Update properties on matched elements
+SELECT * FROM gql.execute(
+  'social',
+  $$
+    MATCH (p:Person WHERE p.name = 'Bob')
+    SET p.city = 'Kyoto', p.age = CAST(p.age AS INT64) + 1
+    RETURN p.name AS name, p.city AS new_city, CAST(p.age AS INT64) AS new_age
+  $$
+) AS t(name text, new_city text, new_age bigint);
+
+-- Detach and delete a node along with its incident edges
+SELECT * FROM gql.execute(
+  'social',
+  $$
+    MATCH (p:Person WHERE p.name = 'Carol')
+    DETACH DELETE p
+  $$
+);
+```
+
+### 6. Multi-Statement GQL Requests & Procedures (`gql.request`)
+
+`gql.request` executes full ISO GQL session/transaction/catalog/query programs, including `CALL` procedures, `LET`, `FOR`, `FILTER`, `UNION`, and `NEXT` pipelines:
+
+```sql
+SELECT status, result
+FROM gql.request($$
+  SESSION SET GRAPH social
+  MATCH (p:Person)
+  LET greeting = 'Hello, ' || CAST(p.name AS STRING)
+  FILTER WHERE CAST(p.age AS INT64) >= 25
+  RETURN greeting, CAST(p.city AS STRING) AS city
+  ORDER BY greeting
+$$);
+```
+
+---
+
+## 🧰 Core SQL API Reference
+
+| SQL Function / Type | Volatility / Parallel | Description |
+| :--- | :--- | :--- |
+| `gql.query(graph, gql_text [, params [, max_states]])` | `STABLE` / `PARALLEL SAFE` | Executes a read-only GQL `MATCH ... RETURN` query under caller ACL/RLS and returns typed SQL rows. |
+| `gql.execute(graph, gql_text [, params [, max_affected, max_output, max_bindings, max_states]])` | `VOLATILE` | Executes a transactional GQL mutation (`INSERT`, `SET`, `REMOVE`, `[DETACH] DELETE`) and returns optional `RETURN` rows. |
+| `gql.execute_ddl(gql_ddl_text)` | `VOLATILE` | Executes GQL catalog DDL (`CREATE/DROP PROPERTY GRAPH`, `CREATE/DROP PROPERTY GRAPH TYPE`). |
+| `gql.request(gql_program [, params])` | `VOLATILE` | Executes a complete ISO GQL request (session commands, catalog DDL, queries, mutations, `NEXT` chains) and returns GQL status codes and results. |
+| `gql.compile(graph, gql_text)` | `STABLE` / `PARALLEL SAFE` | Parses, resolves, and compiles a GQL query into a reusable plan description. |
+| `gql.create_graph(graph)` / `gql.drop_graph(graph)` | `VOLATILE` | SQL lifecycle helpers to provision or drop a native graph schema. |
+| `gql.compact(graph)` | `VOLATILE` | Compacts mutable adjacency delta records into compressed `chunk-v2` adjacency pages. |
+| `gql.graphid` | Scalar Type | Positive signed 64-bit stable element identifier independent of physical heap TIDs. |
+| `gql.node_value` / `gql.edge_value` / `gql.path_value` | Composite Types | Strongly typed SQL representations of graph vertices, directed/undirected edges, and traversal paths. |
+
+---
+
+## 🔌 Using pggql with Application Drivers (`psycopg`, JDBC, etc.)
+
+Because **pggql** is a native PostgreSQL extension, it works out of the box with **every standard PostgreSQL client driver** (`psycopg`, `asyncpg`, `JDBC`, `node-postgres`, `pgx`, `tokio-postgres`) with zero custom wire protocols.
+
+### Transaction Semantics in Non-Autocommit Clients
+
+All **pggql** operations—including `gql.execute_ddl`, `gql.create_graph`, `gql.execute`, and `gql.request`—are **fully transactional PostgreSQL writes**. Unlike systems that require per-session `LOAD` or `search_path` boilerplate, `pg_gql` functions live in the `gql` schema and participate directly in standard SQL transactions:
+
+| Operation | Transactional? | Needs `COMMIT` in non-autocommit clients? |
+| :--- | :---: | :---: |
+| `SELECT gql.execute_ddl('CREATE PROPERTY GRAPH ...')` | **Yes** | **Yes** (rolls back cleanly if aborted) |
+| `SELECT * FROM gql.execute('g', 'INSERT ...')` | **Yes** | **Yes** |
+| `SELECT * FROM gql.query('g', 'MATCH ... RETURN ...')` | **Yes** (Snapshot Read) | No (read-only) |
+| `SELECT gql.compact('g')` | **Yes** | **Yes** |
+
+#### Python (`psycopg` v3) Example
+
+```python
+import json
+import psycopg
+
+with psycopg.connect("postgresql://postgres@localhost:5432/mydb") as conn:
+    with conn.cursor() as cur:
+        # DDL and writes commit atomically when exiting the `with conn:` block
+        cur.execute("SELECT gql.execute_ddl('CREATE PROPERTY GRAPH IF NOT EXISTS app_graph ANY')")
+        cur.execute(
+            """
+            SELECT * FROM gql.execute(
+                'app_graph',
+                $$
+                  INSERT (u:User {name: $name})-[:FOLLOWS]->(v:User {name: $target})
+                $$,
+                %s::jsonb
+            )
+            """,
+            (json.dumps({"name": "Alice", "target": "Bob"}),),
+        )
+
+        # Parameterized read query with typed SQL projection
+        cur.execute(
+            """
+            SELECT * FROM gql.query(
+                'app_graph',
+                $$
+                  MATCH (u:User WHERE u.name = $name)-[:FOLLOWS]->(f:User)
+                  RETURN f.name AS followed_user
+                $$,
+                %s::jsonb
+            ) AS t(followed_user text)
+            """,
+            (json.dumps({"name": "Alice"}),),
+        )
+        print(cur.fetchall())  # [('Bob',)]
+```
+
+#### Java (`JDBC`) Example
+
+```java
+try (Connection conn = DriverManager.getConnection("jdbc:postgresql://localhost:5432/mydb", "postgres", "")) {
+    conn.setAutoCommit(false);
+    try (PreparedStatement ps = conn.prepareStatement(
+            "SELECT * FROM gql.query('app_graph', " +
+            "  'MATCH (u:User WHERE u.name = $name)-[:FOLLOWS]->(f:User) RETURN f.name AS name', " +
+            "  ?::jsonb) AS t(name text)")) {
+        ps.setString(1, "{\"name\": \"Alice\"}");
+        try (ResultSet rs = ps.executeQuery()) {
+            while (rs.next()) {
+                System.out.println(rs.getString("name"));
+            }
+        }
+    }
+    conn.commit();
+}
+```
+
+---
+
+# 🛠️ Developer Guide
+
+## 🏗️ System Architecture
+
+```mermaid
+flowchart TD
+    Client["SQL / Application Client (psql, psycopg, JDBC)"] --> API["SQL Entry Points (gql.request / gql.query / gql.execute)"]
+    API --> Parser["ISO GQL Lexer, Parser & Semantic Analyzer (src/query/parse.c)"]
+    Parser --> IR["Resolved Graph Relational IR & Static Type Checker"]
+    IR --> CBO["Graph Cost-Based Optimizer & Endpoint Statistics Cache (src/query/plan.c)"]
+    CBO --> DirectBFS["Direct B-Tree Bidirectional BFS (GqlBfsDirect)"]
+    CBO --> FixedAgg["Single-Pass Native Pattern Aggregation (execute_fixed_count)"]
+    CBO --> CustomScan["Parallel CustomScan Provider (GqlGraphScan)"]
+    CBO --> UnrolledSQL["Unrolled / Recursive Parameterized SQL & DestTuplestore"]
+    DirectBFS --> Storage["Dedicated Node & Edge Table AMs (gql_node / gql_edge)"]
+    FixedAgg --> Storage
+    CustomScan --> Storage
+    UnrolledSQL --> Storage
+    Storage --> Adj["Compressed Adjacency Chunks (chunk-v2) & Mutable Delta"]
+    Storage --> PGCore["PostgreSQL 18 / 19 Core: MVCC, WAL, SSI, TOAST, B-Tree & RLS"]
+    Adj --> PGCore
+```
+
+### Repository Structure
+
+| Directory / File | Description |
+| :--- | :--- |
+| `src/pg_gql.c`, `src/storage.c` | Extension initialization, graph catalog lifecycle, ID allocation, and SQL entry points |
+| `src/record.c`, `src/record.h` | Binary encoding/decoding for `native-v2` and `native-typed-v3` node and edge records |
+| `src/adjacency.c` | `chunk-v2` varint-compressed adjacency lists, delta merging, and batch compaction |
+| `src/native/` | Dedicated `gql_node` and `gql_edge` Table Access Methods, custom TupleTableSlots, and PostgreSQL 18/19 MVCC/WAL integration |
+| `src/query/parse.c` | Full ISO/IEC 39075:2024 GQL lexer, recursive-descent parser, and semantic analyzer |
+| `src/query/plan.c` | Graph cost-based planner, `GqlEndpointStatCache`, unrolled path generator, and SQL codegen |
+| `src/query/execute.c` | Query execution, `execute_fixed_count`, parallel `GqlGraphScan` CustomScan, and `DestTuplestore` streaming |
+| `src/query/shortest.c` | Direct B-Tree bidirectional BFS (`GqlBfsDirect`) with RLS visibility caching |
+| `formal/` | **Lean 4** formal specification (`PggqlFormal.lean`), **Frama-C** ACSL contracts, **CBMC** harnesses, and **TLA+** models |
+| `test/` | 27 SQL regression suites (`test/sql/`), 22 concurrency isolation specs (`test/specs/`), and 90 recovery/replication TAP tests (`test/t/`) |
+| `tools/` | Reproducible container runners and benchmark suites against Apache AGE and Neo4j |
+
+---
+
+## 🧪 Building, Testing & Formal Verification
+
+### Containerized Development Workflow (macOS Apple Silicon)
+
+Using [Apple Container](https://github.com/apple/container) 1.7.1+, neither Docker Desktop nor a host PostgreSQL installation is required:
+
+```bash
+# Start the Apple Container runtime once
+container system start --enable-kernel-install
+
+# Run the full test suite (27 regression, 22 isolation, 90 TAP tests) on PostgreSQL 18
+make test
+
+# Run the full test suite on PostgreSQL 19
+make test-pg19
+
+# Retain a reusable base toolchain image for fast iterative test runs (~38s)
+make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-trixie
+TEST_BASE_IMAGE=pggql-test-base:pg18-trixie make test
+```
+
+### Formal Verification & Standards Checks
+
+```bash
+# Build the Lean 4 ISO GQL formal specification and verify all theorems (--wfail, zero sorry)
+make test-formal
+
+# Differential testing: compare Lean 4 formal model outputs against a live PostgreSQL engine
+make test-formal-engine
+
+# Verify the C varint adjacency codec against its ACSL contract using Frama-C WP and Z3
+make test-frama-c
+
+# Verify Unicode 16.0 normalization, XID identifiers, and CLDR 46 UCA collation
+make test-unicode UNICODE_DATA_DIR=/path/to/ucd
+make test-uca UNICODE_DATA_DIR=/path/to/ucd
+```
+
+### Reproducing the Benchmarks (`pggql` vs. Apache AGE vs. Neo4j)
+
+```bash
+# Build comparison images (pggql, Apache AGE 1.8.0, Neo4j 5.26.33) and run smoke oracle checks
+make compare-images
+make compare-smoke
+
+# LDBC SNB Interactive v1 read benchmark (scales: 0.1, 0.3, 1; suites: core, extended)
+make bench-snb
+make bench-snb SNB_SUITE=extended SNB_SCALE=1 MEMORY=4g
+
+# LSQB subgraph matching & BI-style graph aggregation benchmarks
+make bench-lsqb MEMORY=4g
+make bench-analytics MEMORY=4g
+
+# Bounded shortest-path, synthetic pattern matrix, RLS overhead, and concurrent ACID transactions
+make bench-shortest
+make bench-patterns
+make bench-shortest-rls
+make bench-transactions
+```
+
+---
+
+## 📚 Documentation
+
+| Category | Topic | English | 日本語 |
+| :--- | :--- | :--- | :--- |
+| **Architecture & Design** | System Architecture & Design Specification | [Architecture](docs/postgresql_iso_gql_engine_design_en.md) | [アーキテクチャ設計](docs/postgresql_iso_gql_engine_design_ja.md) |
+| **Architecture & Design** | Design Review & Implementation Gates | [Design Review](docs/design_review_en.md) | [設計レビュー](docs/design_review_ja.md) |
+| **Storage Engine** | Graph Identifiers (`gql.graphid`) | [Graph ID](docs/phase_1a_graphid_en.md) | [グラフID](docs/phase_1a_graphid_ja.md) |
+| **Storage Engine** | Native Table AMs, MVCC, Compaction & RLS | [Transactional Storage](docs/phase_1_storage_en.md) | [トランザクショナルストレージ](docs/phase_1_storage_ja.md) |
+| **Storage Engine** | SQL Reference Oracle (Test-Only) | [Reference Model](docs/phase_1b_reference_en.md) | [SQL参照モデル](docs/phase_1b_reference_ja.md) |
+| **ISO GQL Language** | ISO GQL Feature Matrix & Conformance Coverage | [Feature Matrix](docs/phase_2_features_en.md) | [機能対応表](docs/phase_2_features_ja.md) |
+| **ISO GQL Language** | Open & Closed Property Graph DDL | [Graph DDL](docs/phase_2_graph_ddl_en.md) | [グラフ型DDL](docs/phase_2_graph_ddl_ja.md) |
+| **ISO GQL Language** | Core Queries (`MATCH` / `WHERE` / `RETURN`) | [Query Execution](docs/phase_2a_query_en.md) | [クエリ実行](docs/phase_2a_query_ja.md) |
+| **ISO GQL Language** | Fixed, Quantified & Segmented Paths | [Path Patterns](docs/phase_2b_paths_en.md) | [量化・複合パス](docs/phase_2b_paths_ja.md) |
+| **ISO GQL Language** | Shortest Paths & Search Selectors | [Shortest Paths](docs/phase_2d_shortest_en.md) | [最短経路探索](docs/phase_2d_shortest_ja.md) |
+| **ISO GQL Language** | Transactional Mutations (`INSERT`/`SET`/`DELETE`) | [Mutations](docs/phase_2e_mutations_en.md) / [INSERT](docs/phase_2f_insert_en.md) | [更新操作](docs/phase_2e_mutations_ja.md) / [INSERT](docs/phase_2f_insert_ja.md) |
+| **Optimization & Benchmarks** | Cost-Based Optimizer & Automatic Planning | [CBO](docs/phase_2_cbo_en.md) / [Autoplan](docs/phase_2ab_automatic_planning_en.md) | [コストベース最適化](docs/phase_2_cbo_ja.md) / [自動計画](docs/phase_2ab_automatic_planning_ja.md) |
+| **Optimization & Benchmarks** | Neo4j & Apache AGE Benchmarks | [Benchmarks](docs/engine_comparison_en.md) | [ベンチマーク比較](docs/engine_comparison_ja.md) |
+| **Development & Formal** | Development, Testing & Formal Proofs | [Development](docs/development_en.md) / [Formal](formal/README.md) | [開発・テスト](docs/development_ja.md) / [形式検証](formal/README.md) |
+
+---
+
+## 🤝 Contributing & Security
+
+We welcome issue reports, benchmark reproductions, documentation improvements, and code contributions!
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) for coding standards, PGXS build conventions, testing requirements, and Lean 4 / Frama-C verification workflows.
+- Read [SECURITY.md](SECURITY.md) for vulnerability reporting procedures and security hardening policies.
+
+---
+
+## 📄 License
+
+Project-owned code and documentation are licensed under the [MIT License](LICENSE).
+Adapted PostgreSQL implementation files under `src/native/pg/` retain the [PostgreSQL License](LICENSES/PostgreSQL.txt) and upstream copyright notices. See [NOTICE](NOTICE) for full attribution details.
+

@@ -1,17 +1,17 @@
-# Phase 2: GQL の機能・試験と SQL/PGQ 対応表
+# Phase 2: ISO GQL の機能・試験対応表
 
 [English](phase_2_features_en.md)
 
-PostgreSQL 18.7 上で動く pggql の実験的フロントエンドの対応範囲を示す。
-実装済みの機能・試験と、ISO GQL／SQL/PGQ の対応・未対応を分けて記録する。
-いずれも標準適合性の表明ではない。
+PostgreSQL 18.7 および 19.0 上で動く pggql の実験的フロントエンドの対応範囲を示す。
+実装済みの機能・試験と ISO GQL 機能対応表を記録する。
+標準適合性の正式な表明ではない。
 `make test` で SQL 回帰試験、分離試験、TAP を Apple Container 上で実行できる。
 
 ## 現在の実装
 
 | 項目 | 実装・試験済み | 制限・未対応 | 受け入れ試験 |
 | --- | --- | --- | --- |
-| SQL API と結果 | 呼出し元の権限で実行する `gql.query` とトランザクション対応の `gql.execute`。名前付き JSONB パラメーター、型を明示する最大64列、`AS`、多重集合、`DISTINCT`、[読取りのグループ化と集約](phase_2a_query_ja.md#グループ化と集約)、[更新結果のグループ化](phase_2e_mutations_ja.md#更新結果のグループ化)、[読取り](phase_2a_query_ja.md#結果のページング)・[書込み](phase_2e_mutations_ja.md#ページング)で独立した入力と結果のページング | `DISTINCT` または書込みで射影しない式による末尾の並べ替え、縦方向の集約同士の入れ子、一般の句の連鎖、SQL/PGQ は未対応。SQL の出力順の保証には外側の `ORDER BY` が必要 | [`query`](../test/sql/query.sql)、[`query_shortest`](../test/sql/query_shortest.sql)、[`query_segmented_paths`](../test/sql/query_segmented_paths.sql)、[`query_mutations`](../test/sql/query_mutations.sql) |
+| SQL API と結果 | 呼出し元の権限で実行する `gql.query` とトランザクション対応の `gql.execute`。名前付き JSONB パラメーター、型を明示する最大64列、`AS`、多重集合、`DISTINCT`、[読取りのグループ化と集約](phase_2a_query_ja.md#グループ化と集約)、[更新結果のグループ化](phase_2e_mutations_ja.md#更新結果のグループ化)、[読取り](phase_2a_query_ja.md#結果のページング)・[書込み](phase_2e_mutations_ja.md#ページング)で独立した入力と結果のページング | `DISTINCT` または書込みで射影しない式による末尾の並べ替え、縦方向の集約同士の入れ子、一般の句の連鎖は未対応。SQL の出力順の保証には外側の `ORDER BY` が必要 | [`query`](../test/sql/query.sql)、[`query_shortest`](../test/sql/query_shortest.sql)、[`query_segmented_paths`](../test/sql/query_segmented_paths.sql)、[`query_mutations`](../test/sql/query_mutations.sql) |
 | 固定長の読取り | 作業グラフ上の非選択 `gql.request` では、単一の句でも連鎖でも128パターン・128エッジ項を超えられる。共有変数は同じ要素で結合し、独立したパターンは直積を取る。有向／保存方向を問わないエッジ項、並行エッジ、自己ループ、パス単位の `WALK`／`TRAIL`／`SIMPLE`／`ACYCLIC`、照合全体の `DIFFERENT EDGES`／`REPEATABLE ELEMENTS` | 直接 SQL は全体で128パターン・128エッジ項、1パス64項まで。経路選択・量化を伴う読取りと `SELECT FROM` の照合ソースは最大4パターン・全体で8エッジ項。型付き開放形式の無向辺も照合するが、従来形式は有向辺のみ | [`query`](../test/sql/query.sql)、[`query_fixed_paths`](../test/sql/query_fixed_paths.sql)、[`query_graph_ddl`](../test/sql/query_graph_ddl.sql)、[`storage_rls`](../test/sql/storage_rls.sql) |
 | ラベル・条件 | ノード・エッジに論理演算、括弧、`%` を使える[ラベル式](phase_2h_node_labels_ja.md)。WHERE 節とインライン `WHERE`、および `RETURN` の論理値射影で `IS [NOT] LABELED` と短縮形 `:` を使用可能。読取りと有界の書込みで、ホップや反復の条件は展開中に外側で先に束縛された変数を参照でき、完成した候補の後続の束縛も参照できる | ラベル条件は単一要素のみ。要求と Flagger ではソース全体2 MiB以内でラベル式の段数の追加制限なし。直接 SQL はラベル式ごとに16項目・32段まで。WHERE 節、インライン条件、反復本体の条件には別の上限を適用する。段階実行の更新・削除では、対象の可変条件を独立して再確認できる必要がある | [`query_labels`](../test/sql/query_labels.sql)、[`query`](../test/sql/query.sql)、[`query_shortest`](../test/sql/query_shortest.sql)、[`query_segmented_paths`](../test/sql/query_segmented_paths.sql)、[`storage_query_mutations`](../test/specs/storage_query_mutations.spec.in) |
 | 量化パス | 固定長、量化エッジ、[入れ子の部分パターン反復](phase_2b_paths_ja.md#部分パターンの有界反復)を混在でき、記述上8エッジ項まで。読取りと段階的な書込みは最大4パスを組み合わせられる。`WALK`／`TRAIL`／`SIMPLE`／`ACYCLIC` で、保存方向を問わない項ではホップごとに方向を選ぶ。無界入力には再訪制限、または選択枠が有限の適格な `WALK` が必要 | 有界の項はパスごとに64ホップまで。各反復は1ホップ以上を消費する必要がある。無界 `WALK` の一般の履歴依存インライン条件は未対応。状態数はバイト数や時間の上限ではない | [`query_paths`](../test/sql/query_paths.sql)、[`query_segmented_paths`](../test/sql/query_segmented_paths.sql)、[`storage_query_paths_visibility`](../test/specs/storage_query_paths_visibility.spec.in) |
@@ -37,7 +37,7 @@ PostgreSQL 18.7 上で動く pggql の実験的フロントエンドの対応範
   [ISO に基づく Lean でのモデル化と証明](../formal/README.md)は長期作業とし、Phase 2 の完了条件としない。
   旧3設定は **Phase 2 完了まで非推奨のまま維持**する。
   外側の SQL との統合最適化・並列探索・大規模運用・性能検証（Neo4j／Apache AGE 同等以上の探索性能）は Phase 3 とし、
-  ISO GQL の実装優先に伴い SQL/PGQ の実装は Phase 4 とする。
+  形式検証の拡充・RLS 下でのネイティブ演算子／並列 CustomScan・PostgreSQL 19 対応・リリース基盤整備は Phase 4 とする。
 
 ## 最低適合範囲の点検（§24.2）
 
@@ -1607,20 +1607,17 @@ pggql が対応する文の中で、その機能固有の構文と挙動を確�
 | 現行範囲で完了 | 35 | `G002`～`G005`、`G010`～`G013`、`G017`～`G020`、`G035`、`G036`、`G038`、`G041`、`G060`、`G061`、`G074`、`G100`、`G111`、`GQ12`、`GQ13`、`GQ15`、`GQ17`、`GC03`、`GC04`、`GC05`、`GD01`、`GE09`、`GF04`、`GG01`～`GG04` | 各機能の対応範囲は下表を参照。 |
 | 一部 | 0 | — | 追跡対象35件はすべて現行範囲で完了。 |
 
-## ISO GQL／SQL/PGQ 対応表
+## ISO GQL 機能対応表
 
 基準版は [ISO/IEC 39075:2024（GQL）](https://www.iso.org/standard/76120.html)
-（[Cor. 1:2026](https://www.evs.ee/en/iso-iec-39075-2024-cor-1-2026) を反映）と
-[ISO/IEC 9075-16:2023（SQL/PGQ）](https://www.iso.org/standard/79473.html)。
+（[Cor. 1:2026](https://www.evs.ee/en/iso-iec-39075-2024-cor-1-2026) を反映）。
 GQL の必須構文は条項、任意機能は参考 Annex D の ID を記す。訂正後の GQL §24 表10では、
 `GD02`（ラベル変更）と `GD04`（単純式による `DELETE`）は `GD01` を前提とし、逆は成り立たない。
-SQL/PGQ 欄の ID は SQL/PGQ 側のものであり、同じ番号でも両方の対応を主張しない。ID と条項は
+ID と条項は
 [Fabric の GQL 対応表](https://learn.microsoft.com/en-us/fabric/graph/gql-conformance)、
-[Ultipa の対応表](https://www.ultipa.com/docs/gql/gql-conformance)、
-[BigQuery の規格比較](https://docs.cloud.google.com/bigquery/docs/graph-iso-standards) と
-[PostgreSQL の SQL/PGQ 提案時の版固定カタログ](https://github.com/postgres/postgres/blob/2f094e7ac691abc9d2fe0f4dcf0feac4a6ce1d9c/src/backend/catalog/sql_features.txt)
-で照合した。カタログは ID の出典であり、製品の対応状況ではない。
-PostgreSQL 19 に一度入ったこの実装は[取り消されている](https://github.com/postgres/postgres/commit/2b9e1aff4d3d933ae8ee377fef22c2af9c7797e8)。
+[Ultipa の対応表](https://www.ultipa.com/docs/gql/gql-conformance)、および
+[BigQuery の規格比較](https://docs.cloud.google.com/bigquery/docs/graph-iso-standards)
+で照合した。
 
 **一部**は制約付きで実装済み、**現行範囲で完了**は前節の定義、**未評価**は適合範囲を未精査。
 追跡対象35件は、**現行範囲で完了35件、一部実装0件、未実装0件。規格への完全適合を確認した ID は0件**。
@@ -1641,53 +1638,50 @@ IEEE 754 浮動小数点比較（`GA01`）、汎用比較（`GA04`）、型述�
 スキーマ管理（`GC01`、`GC02`）、`AS COPY OF` と拡張グラフ型 DDL（`GG05`、`GG10`～`GG13`、`GG20`～`GG26`）、および単純式／副クエリによる `DELETE`（`GD03`、`GD04`）にも対応する（ISO/IEC 39075:2024＋Cor. 1:2026 Annex D の全236機能IDを網羅）。
 `KEEP` は個別の接頭辞がないパスに共通のモードや selector を指定でき、
 読取り・書込みにはパスごとの接頭辞と同じ制限が適用される。
-SQL/PGQ 欄は標準間の対応関係であり、**pggql では全行未実装**。直接対応がない場合は
-SQL 側の類似機能または差分を記す。
 
 **実装定義の選択:** 照合モードの省略時（§16.4、`ID086`）は要素の再訪を許す。
 明示したパスモードによる再訪制限は適用する。規格に複数の解釈が成り立つ場合は、
 根拠条項、採った動作、その理由を pggql 独自の拡張とは区別して記録する。
 
-| ISO GQL の条項／ID | SQL/PGQ の ID または対応 | pggql の GQL 実装と差分 |
-| --- | --- | --- |
-| §14.4、§16.4、§16.7: `MATCH`、グラフパターン、パス連結 | `G000`、`G034`、`G040`、`G042` | **一部**。読取りと段階的な書込みで連結・非連結の固定長／量化パスを組み合わせられ、パス内で固定長と量化を連結できる。読取りの [`OPTIONAL MATCH`](phase_2a_query_ja.md#optional-match) は単独、または固定長で候補を選別しない連鎖内で使え、不一致の入力行ごとに新しい束縛を NULL にする。`OPTIONAL` ブロック（`GQ21`）は未対応。[読取り試験](../test/sql/query.sql)、[固定長試験](../test/sql/query_fixed_paths.sql)、[複数区間の試験](../test/sql/query_segmented_paths.sql) |
-| §16.7、§22.3、`G043`～`G045`: 完全形と短縮形のエッジパターン | エッジパターン | **追跡対象35件の集計外。** `G044` の基本形 `->`、`<-`、`-` を `MATCH` で受理する。`G043` と `G045` は一部対応で、左右いずれかの有向を表す `<-[e]->`、`<->` に対応するが、チルダを含む形式は未対応。[方向の対応範囲と Lean 比較](phase_2l_either_direction_ja.md) |
-| §16.4、§16.13: グラフパターンと `WHERE` | `G008` | **一部**。句の論理条件とインライン条件。非選択の固定長読取り句では、連鎖の中でも型変換なしの等値・不等値・大小比較、複合式の比較、NULL・真理値判定、論理値式の直接指定が可能。他の文脈への拡張は未完了。[条件試験](../test/sql/query.sql) |
-| `G041`: 要素パターンの非局所条件 | `G041` | **現行範囲で完了**（§16.7）。インライン条件からスコープ内の別の束縛を参照できる。§16.6 に従い、選択対象パスでは別パスだけが宣言した変数の参照と、端点以外の内部変数の共有を拒否する。選択しないパスでは別パスも参照でき、句の `WHERE` は選択・結合後に適用する。量化パスと書込みでも単一要素の `IS [NOT] NULL`・等値／不等値比較・左辺リテラル／パラメーターの比較と、`gql.request` での比較不能な型に対する静的 `42000` に対応する。無界 `WALK` の一般の履歴依存述語は `G061` と同じ制限に従う。[固定長試験](../test/sql/query_fixed_paths.sql)、[複数区間の試験](../test/sql/query_segmented_paths.sql)、[DDL・要求試験](../test/sql/query_graph_ddl.sql)、[並行時の再確認](../test/specs/storage_query_mutations.spec.in) |
-| §16.8、`G074`: ラベル式とワイルドカード | `G070`～`G075` | **`G074` は現行範囲で完了**。`%` は空でないラベル集合を検査し、論理演算と組み合わせられる。ノード・エッジの `:`／`IS` MATCH ラベル式と、対応済みのラベル判定で使える。ラベル文法全体として名前と入れ子に制限あり。[ラベル試験](../test/sql/query_labels.sql) |
-| `G111`: ラベル判定 | `G111` | **現行範囲で完了**。単一のノード・エッジに対し `変数 IS [NOT] LABELED 式` または `変数:式` で WHERE 節とインライン `WHERE` を絞り込め、読取り・書込みの返却では SQL の `boolean` を返せる。対応済みの並べ替えキー、グループ化キー、`COUNT` の引数にも使用可能。一般の論理式の射影は未対応。[ラベル試験](../test/sql/query_labels.sql) |
-| `G002`: エッジを重複させない照合モード | `G002` | **現行範囲で完了**。`MATCH DIFFERENT EDGES` はエッジの同一性が重複する束縛を除く。選択対象パスがある場合は単一パスに限り、選択前に重複を除く。選択しない複数パスでは結合の際にも検査する。[固定長試験](../test/sql/query_fixed_paths.sql)、[最短経路試験](../test/sql/query_shortest.sql) |
-| `G003`: 要素の再訪を許す照合モード | `G003`（基本モード `G001`） | **現行範囲で完了**。`MATCH REPEATABLE ELEMENTS` と `REPEATABLE ELEMENT [BINDINGS]` はパスモードが制限しない限り再訪を許す。連結・非連結の固定長パスと、対応済みの量化読取り・書込み入力で使える。[固定長試験](../test/sql/query_fixed_paths.sql)、[量化試験](../test/sql/query_paths.sql) |
-| `G010`～`G013`: `WALK`、`TRAIL`、`SIMPLE`、`ACYCLIC` | `G010`～`G013` | **現行範囲で完了**。4モードともパスごと、`KEEP`、または括弧付きの部分パスに指定でき、`PATH`／`PATHS` を付けられる。局所モードと外側の制約を両方適用し、量化項にも、反復本体の各反復にも適用できる。固定長・停止を保証できる量化の読取りと、対応済みの固定長・有界量化の書込みが対象。[固定長試験](../test/sql/query_fixed_paths.sql)、[複数区間の試験](../test/sql/query_segmented_paths.sql) |
-| `G036`、`G060`: エッジの量化と有界量化子 | `G036`、`G060` | **現行範囲で完了**。対応するエッジ項と反復本体の `{n}`、`{min,max}`、`{,max}` は、64ホップの上限内で区切り付きの符号なし10進・16進・8進・2進整数を受け付ける。量化エッジは順序付きグループとなる。読取りでは固定長・量化パスを組み合わせ、パスごとに選択してから結合し、状態数の上限を共有する。[複数区間の試験](../test/sql/query_segmented_paths.sql) |
-| `G035`: パスの量化 | `G035` | **現行範囲で完了**。パスの上限内で反復本体を入れ子にし、固定長・量化エッジを混在できる。各反復は1ホップ以上を消費する必要がある。読取りと段階的な書込みは、反復の順序と呼出しごとの空リストを保つ。反復条件・モード・[`GROUP_PATHS`](phase_2c_path_metadata_ja.md#順序多重性比較) は、内側の項が0ホップの場合も実際の境界に従う。[複数区間の試験](../test/sql/query_segmented_paths.sql) |
-| `G038`: 括弧付きパスパターン式 | `G038` | **現行範囲で完了**。量化しない括弧は変数の束縛範囲を保ち、入れ子にでき、隣接するパターンと境界ノードを共有する。同じ位置の名前は同じノードを指し、条件はすべて適用する。名前付き部分パスは量化項や反復区間全体を囲める。局所モードと本体の `WHERE` はパス全体の選択前に適用し、括弧ごとの経路選択は行わない。[固定長試験](../test/sql/query_fixed_paths.sql)、[複数区間の試験](../test/sql/query_segmented_paths.sql) |
-| `G061`: 無界量化 | `G061` | **現行範囲で完了**（§16.11）。`*`、`+`、`{,}`、`{m,}` は外側の再訪制限、`DIFFERENT EDGES`、または対応するセレクターのもとで使える（§16.4）。`DIFFERENT EDGES` で選択対象パスがある場合、2つ目のパスは指定できない。再訪制限のない `WALK` の述語には[有限状態の制約](phase_2d_shortest_ja.md#無界-walk)を適用し、暗黙のホップ数で打ち切らず、`max_states` を適用する。[パス試験](../test/sql/query_paths.sql)、[固定長試験](../test/sql/query_fixed_paths.sql)、[最短経路試験](../test/sql/query_shortest.sql) |
-| `GQ17`: グループ変数の要素ごとの演算 | 量化によるグループ束縛、関連する集約 `G120`、`G840` | **現行範囲で完了**（§22.7）。横方向集約のスカラー式は1つのグループだけに適用する（§20.1、§20.9）。同じグループへの複数参照や単一要素の値は使え、複合オペランドの静的な型違反は `gql.request` で `42000` を返し、横方向集約の結果は `RETURN`・`GROUP BY`・縦方向集約オペランド・入力／終端 `ORDER BY` の複合スカラー式にも組み込める。直接のリスト射影、集約外で同じ反復の複数グループを対応付ける処理、入れ子リストの最内リスト単位の集約は pggql 拡張。[複数区間の試験](../test/sql/query_segmented_paths.sql)、[DDL・要求試験](../test/sql/query_graph_ddl.sql) |
-| `GE09`: 横方向集約 | 関連する集約 `G120`、`G840` | 対応済みの集約関数とグループ束縛について**現行範囲で完了**。照合ごとの `COUNT(group)` と、対応する型の要素単位の式に対する `COUNT`、`SUM`、`AVG`、`MIN`、`MAX` に対応。`ALL`／`DISTINCT` を指定でき、直接または複合スカラー式のオペランドとして結果の射影、グループ化や並べ替えのキー、書込みのプロパティ式、WHERE 節の比較式、型が合う1段の縦方向集約への入力に使える。WHERE 節は経路選択と結合の後、入力の並べ替えキーは入力ページングより前、グループ化や結果の式はその後に評価する。[パス試験](../test/sql/query_paths.sql)、[型付き集約の試験](../test/sql/query_property_types.sql)、[可変長の集約試験](../test/sql/query_segmented_paths.sql) |
-| `G004`: パス変数 | `G004` | **現行範囲で完了**。句全体とインラインの条件で、パス全体や名前付き部分パスを順序付きの同一性で比較できる。反復中の部分パスや、選択を伴う固定長の候補間でも比較できる。読取りと `INSERT` で、名前付き作成パスを含むパスの射影・グループ化・件数集約に対応。固定長の複数対象削除は束縛ごとにパスを返す。単一対象の書込みは対応する固定長パスが一意な場合に限りパスを返す。[パス試験](../test/sql/query_path_metadata.sql)、[INSERT 試験](../test/sql/query_pattern_insert.sql)、[更新試験](../test/sql/query_mutations.sql) |
-| `GF04`: 拡張パス関数 | `G802`（`PATH_LENGTH`） | 束縛済みパスについて**現行範囲で完了**。`PATH_LENGTH` は通過エッジ数を返す。`ELEMENTS`、`NODES`、`EDGES` は読取りとパスを返せる書込みで、順序付きの型付き要素配列を返す。リストのグループ化と `COUNT([DISTINCT] …)` は該当する ID を使い、比較だけのためにスナップショットを読み込まない。[パス試験](../test/sql/query_path_metadata.sql)、[Snapshot の試験](../test/specs/storage_query_paths_visibility.spec.in)、[INSERT 試験](../test/sql/query_pattern_insert.sql)、[更新試験](../test/sql/query_mutations.sql) |
-| `G005`: パスの検索接頭辞 | `G005` | **現行範囲で完了**。固定長・量化のパスに明示的な `ALL`、`ANY [k]`、最短 selector を指定でき、パスモードも併記できる。固定長パスの列にはパスごとに異なる接頭辞を指定でき、どちらの照合モードとも組み合わせられる。個別の selector の制限は別に追跡する。[経路選択の試験](../test/sql/query_shortest.sql)、[固定長試験](../test/sql/query_fixed_paths.sql) |
-| `G017`、`G018`: 全／任意の最短経路の選択 | `G017`、`G018` | **現行範囲で完了**。固定長の読取り・書込み、対応済みの量化読取り、有界量化の書込みで、順序付き端点対ごとに `ALL SHORTEST` は最小長の全経路を、`ANY SHORTEST` は1本を選ぶ。条件を満たす単一エッジ項の無界 `WALK` でも、端点が匿名または固定されない場合に使える。固定長ではパスの選択後に結合し、経路依存の `WHERE` で除外した経路は選び直さない。[最短経路試験](../test/sql/query_shortest.sql)、[固定長試験](../test/sql/query_fixed_paths.sql)、[複数区間の試験](../test/sql/query_segmented_paths.sql) |
-| `G019`: 本数指定付きの最短経路 | `G019` | **現行範囲で完了**。同じ文形式で `SHORTEST k` は順序付き端点対ごとに短い方から最大 `k` 本の経路を選ぶ。条件を満たす無界 `WALK` では、逆方向の到達可能性と深さを区別する幅優先探索により、候補の枯渇と残りの本数を満たせる閉路を区別する。個数は `bigint` 範囲の非負整数リテラル。[最短経路試験](../test/sql/query_shortest.sql)、[固定長試験](../test/sql/query_fixed_paths.sql)、[INSERT 試験](../test/sql/query_pattern_insert.sql) |
-| `G020`: 個数指定付きの最短長グループ | `G020` | **現行範囲で完了**。`SHORTEST [k] GROUPS` は順序付き端点対ごとに短い方から相異なる `k` 個の長さを選び、その長さの経路をすべて返す。個数の既定は1。適格な単一エッジ項の無界 `WALK` では、逆方向の到達可能性と深さを区別する幅優先探索で複数グループを選ぶ。経路履歴が必要な有限探索では候補を列挙する。[最短経路試験](../test/sql/query_shortest.sql)、[INSERT 試験](../test/sql/query_pattern_insert.sql) |
-| §14.3、§14.9、§14.11、§16.3: 句の連鎖、順序、結果 | `G900` の `COLUMNS` と外側の SQL 射影・順序 | **一部**。[固定長で候補を選別しない `MATCH` の連鎖](phase_2a_query_ja.md#固定長-match-の連鎖)では、必須句と任意句の間で束縛と行の多重度を引き継ぐ。共有変数の NULL は候補要素と一致しない。句の間の `ORDER BY` とページングはその時点の作業表に適用する。読取りの[先頭のページング](phase_2a_query_ja.md#最初の句の前の並べ替えとページング)は初期作業表に適用する。他の句の連鎖は未対応。最後の `MATCH` と `RETURN` の間では照合の束縛を参照する式で並べ替えられ、読取りでは横方向の集約も使える。末尾は射影式や別名を使い、`DISTINCT` がなければ射影しない対応済みの `MATCH` 式、グループ化キー、縦方向の集約も使える。[読取り試験](../test/sql/query.sql)、[パス試験](../test/sql/query_property_types.sql) |
-| `GQ12`、`GQ13`: `OFFSET`／`SKIP` と `LIMIT` | 内側と外側の SQL の `OFFSET` と `LIMIT` | **現行範囲で完了**。対応済みの読取り句の間や射影・書込みの前に適格な照合行を絞り、独立して `RETURN` と `DISTINCT` の後に結果を絞れる。末尾のページングは書込みを省略しない。件数には bigint の範囲内で符号なし10進・16進・8進・2進整数リテラルか名前付きパラメーターを使える。一般の句の連鎖は未対応。[読取り試験](../test/sql/query.sql)、[更新試験](../test/sql/query_mutations.sql)、[INSERT 試験](../test/sql/query_pattern_insert.sql) |
-| `GQ15`: 明示的なグループ化 | 外側の SQL の `GROUP BY` | **現行範囲で完了**。読取り・書込みで、単一ノード・エッジの ID、射影の有無を問わず対応済みの値式、`AS` 別名、または全体をまとめる `()` を使える。照合結果や取得した更新イメージを `COUNT`、型付きスカラーの `SUM`、`AVG`、`MIN`、`MAX` で集約できる。グループ変数単体と読取りのパスキーは順序付き ID、要素単位の式と横方向集約のキーは計算結果で比較する。[読取り試験](../test/sql/query.sql)、[パス試験](../test/sql/query_path_metadata.sql)、[更新試験](../test/sql/query_mutations.sql)、[パターン INSERT 試験](../test/sql/query_pattern_insert.sql) |
-| §24.2 のプロパティ型要件 | `G090`（プロパティ参照） | **一部**（型／参照）。JSONB 保存と宣言型の検査、binary64 の `FLOAT` を含む明示的な厳密キャストに対応。宣言型に従う暗黙の参照は未対応。[型試験](../test/sql/query_property_types.sql)、[グラフ DDL 試験](../test/sql/query_graph_ddl.sql) |
-| `G100`: `ELEMENT_ID` | `G100` | **現行範囲で完了**。[ノード・エッジ変数](phase_2a_query_ja.md#要素識別子)のグラフ内の識別子を SQL の `text` で返す。結果の式ではグループの各要素へ適用し、横方向集約の入力にもできる。`SET`／`INSERT` は単一要素の ID を JSON 文字列として保存できる。パスや任意の式は要素変数参照ではない。数値の `GRAPH_ID` は pggql 固有。[クエリ試験](../test/sql/query.sql)、[量化試験](../test/sql/query_segmented_paths.sql)、[更新試験](../test/sql/query_mutations.sql)、[INSERT 試験](../test/sql/query_pattern_insert.sql) |
-| `GG01`: 開放型のグラフ | 直接対応なし | **現行範囲で完了**。`CREATE GRAPH ... ANY [GRAPH]` または `ANY PROPERTY GRAPH` で、要素型の制約を課さないグラフを作成する。`TYPED`／`::` は省略可。[DDL 試験](../test/sql/query_graph_ddl.sql) |
-| `GG03`: グラフ型のインライン指定 | 直接対応なし | 対応済みの要素型宣言では**現行範囲で完了**。`CREATE GRAPH` は波括弧で囲んだインライン型を受け付け、`TYPED`／`::` と `GRAPH`／`PROPERTY GRAPH` は省略可。`CREATE GRAPH TYPE` でもインライン定義を指定できる。空の `{}` は pggql の拡張。要素型の制限は `GG02` で追跡する。[DDL 試験](../test/sql/query_graph_ddl.sql)、[名前付き型の試験](../test/sql/query_graph_types.sql)、[LIKE 試験](../test/sql/query_graph_like.sql) |
-| `GG02`: 閉鎖型のグラフ | 直接対応なし。`G920`、`G924`、`G925` は SQL 表からのグラフ定義 | 有向・単一ラベルのエッジモデルで**現行範囲で完了**。インライン／名前付き閉鎖型はノードの0〜16個のラベルの完全一致、スカラープロパティ、エッジラベルごとに同じプロパティ形状を持つ重複しない有向端点の組を強制する。ラベル含意と、型名・別名・完全一致集合による端点参照は[仕様書](phase_2_graph_ddl_ja.md)のとおり。`(=>)` はラベルなしの型を参照し、`()` は制限しない。ラベルなし・複数ラベル・無向のエッジは未対応。[インライン型](../test/sql/query_graph_ddl.sql)、[名前付き型](../test/sql/query_graph_types.sql)、[LIKE](../test/sql/query_graph_like.sql) の DDL 試験。 |
-| `GC04`: グラフ管理。§§12.4～12.7 | 直接対応なし | **現行範囲で完了**。グラフ・名前付き型のトランザクション内での `CREATE`、`CREATE OR REPLACE`、`DROP`（型の `COPY OF` を含む）に対応。グラフとルートのグラフ型は名前辞書を共有する。置き換えは空のグラフまたは新しい型定義を作り、依存オブジェクトを連鎖削除しない。グラフのデータ複製（`GG05`）は追跡対象外の別機能。[グラフ試験](../test/sql/query_graph_ddl.sql)、[型試験](../test/sql/query_graph_types.sql)、[並行試験](../test/specs/storage_conditional_ddl.spec.in) |
-| `GG04`: グラフに基づくグラフ型 | 直接対応なし | 対応済みの閉鎖型で `CREATE GRAPH ... LIKE` は**現行範囲で完了**（§12.4）。`CREATE GRAPH TYPE ... LIKE` は同じ型の導出処理を使うが、`GG04` ではなく `GG02` の対象（§12.6）。どちらも閉鎖グラフの宣言を再利用するか、開放グラフの一つのスナップショットから型を導出する。ノードの完全一致ラベル集合、エッジラベルごとに観測した有向端点の全組、任意のスカラープロパティを保持し、空の開放グラフからは `{}` を導出する。RLS が有効な場合、メタデータが曖昧な場合、閉鎖型で表現できないデータは拒否する。データは複製しない。[導出規則](phase_2_graph_ddl_ja.md#グラフからの型の導出)、[LIKE 試験](../test/sql/query_graph_like.sql)、[スナップショットと並行削除の試験](../test/specs/storage_graph_like.spec.in)。 |
-| `GC03`、`GC05`: グラフ型・グラフの `IF [NOT] EXISTS` | GQL のグラフ／型に直接対応する機能はない | **現行範囲で完了**。対応済みのグラフ・型の作成に `IF NOT EXISTS`、削除に `IF EXISTS` を指定でき、`PROPERTY` は省略可。無関係な SQL スキーマはグラフの存在とはみなさない。直接 SQL での物理格納先の衝突、権限不足、依存関係のエラーは抑制しない。[グラフ試験](../test/sql/query_graph_ddl.sql)、[型試験](../test/sql/query_graph_types.sql)、[並行試験](../test/specs/storage_conditional_ddl.spec.in)。 |
-| `GD01`: 更新可能なグラフ、§13、§16.5 | 直接の対応なし。SQL では基表を DML で更新 | **現行範囲で完了**。対応する `INSERT`、`SET`、`REMOVE`、`DELETE` は `RETURN` または明示・暗黙の `FINISH` で終了できる（§13.1）。`gql.request` では `FINISH`（または `RETURN` 省略）が列なしの `Result: omitted`（`00001`）を返し、`RETURN` 付きは `00000`／`02000` を返し、読取り専用トランザクションでは `25G03` を返す。直接 SQL の `gql.execute` は従来どおり件数を返す。一般の文の連鎖や型付き開放グラフ（`native-typed-v3`）の直接変更は対象外。エッジラベルの置換と全プロパティ置換の JSON オブジェクトパラメーターは pggql 拡張。[パターン挿入試験](../test/sql/query_pattern_insert.sql)、[更新試験](../test/sql/query_mutations.sql)、[DDL・要求試験](../test/sql/query_graph_ddl.sql)、[並行時の再確認](../test/specs/storage_query_mutations.spec.in) |
-| 直接対応なし（pggql の `gql.query` は独自 SQL API） | `G900`: `GRAPH_TABLE` | **対象外**（GQL）。SQL/PGQ の文法、表マッピング、SQL との結合は Phase 3。 |
+| ISO GQL の条項／ID | pggql の GQL 実装と差分 |
+| --- | --- |
+| §14.4、§16.4、§16.7: `MATCH`、グラフパターン、パス連結 | **一部**。読取りと段階的な書込みで連結・非連結の固定長／量化パスを組み合わせられ、パス内で固定長と量化を連結できる。読取りの [`OPTIONAL MATCH`](phase_2a_query_ja.md#optional-match) は単独、または固定長で候補を選別しない連鎖内で使え、不一致の入力行ごとに新しい束縛を NULL にする。従来の直接 SQL 関数では `OPTIONAL` ブロック（`GQ21`）は未対応。[読取り試験](../test/sql/query.sql)、[固定長試験](../test/sql/query_fixed_paths.sql)、[複数区間の試験](../test/sql/query_segmented_paths.sql) |
+| §16.7、§22.3、`G043`～`G045`: 完全形と短縮形のエッジパターン | **追跡対象35件の集計外。** `G044` の基本形 `->`、`<-`、`-` を `MATCH` で受理する。`G043` と `G045` は一部対応で、左右いずれかの有向を表す `<-[e]->`、`<->` に対応し、チルダを含む無向辺形式（`GH02`）は `gql.request` で対応する。[方向の対応範囲と Lean 比較](phase_2l_either_direction_ja.md) |
+| §16.4、§16.13: グラフパターンと `WHERE` | **一部**。句の論理条件とインライン条件。非選択の固定長読取り句では、連鎖の中でも型変換なしの等値・不等値・大小比較、複合式の比較、NULL・真理値判定、論理値式の直接指定が可能。他の文脈への拡張は未完了。[条件試験](../test/sql/query.sql) |
+| `G041`: 要素パターンの非局所条件 | **現行範囲で完了**（§16.7）。インライン条件からスコープ内の別の束縛を参照できる。§16.6 に従い、選択対象パスでは別パスだけが宣言した変数の参照と、端点以外の内部変数の共有を拒否する。選択しないパスでは別パスも参照でき、句の `WHERE` は選択・結合後に適用する。量化パスと書込みでも単一要素の `IS [NOT] NULL`・等値／不等値比較・左辺リテラル／パラメーターの比較と、`gql.request` での比較不能な型に対する静的 `42000` に対応する。無界 `WALK` の一般の履歴依存述語は `G061` と同じ制限に従う。[固定長試験](../test/sql/query_fixed_paths.sql)、[複数区間の試験](../test/sql/query_segmented_paths.sql)、[DDL・要求試験](../test/sql/query_graph_ddl.sql)、[並行時の再確認](../test/specs/storage_query_mutations.spec.in) |
+| §16.8、`G074`: ラベル式とワイルドカード | **`G074` は現行範囲で完了**。`%` は空でないラベル集合を検査し、論理演算と組み合わせられる。ノード・エッジの `:`／`IS` MATCH ラベル式と、対応済みのラベル判定で使える。ラベル文法全体として名前と入れ子に制限あり。[ラベル試験](../test/sql/query_labels.sql) |
+| `G111`: ラベル判定 | **現行範囲で完了**。単一のノード・エッジに対し `変数 IS [NOT] LABELED 式` または `変数:式` で WHERE 節とインライン `WHERE` を絞り込め、読取り・書込みの返却では SQL の `boolean` を返せる。対応済みの並べ替えキー、グループ化キー、`COUNT` の引数にも使用可能。一般の論理式の射影は未対応。[ラベル試験](../test/sql/query_labels.sql) |
+| `G002`: エッジを重複させない照合モード | **現行範囲で完了**。`MATCH DIFFERENT EDGES` はエッジの同一性が重複する束縛を除く。選択対象パスがある場合は単一パスに限り、選択前に重複を除く。選択しない複数パスでは結合の際にも検査する。[固定長試験](../test/sql/query_fixed_paths.sql)、[最短経路試験](../test/sql/query_shortest.sql) |
+| `G003`: 要素の再訪を許す照合モード | **現行範囲で完了**。`MATCH REPEATABLE ELEMENTS` と `REPEATABLE ELEMENT [BINDINGS]` はパスモードが制限しない限り再訪を許す。連結・非連結の固定長パスと、対応済みの量化読取り・書込み入力で使える。[固定長試験](../test/sql/query_fixed_paths.sql)、[量化試験](../test/sql/query_paths.sql) |
+| `G010`～`G013`: `WALK`、`TRAIL`、`SIMPLE`、`ACYCLIC` | **現行範囲で完了**。4モードともパスごと、`KEEP`、または括弧付きの部分パスに指定でき、`PATH`／`PATHS` を付けられる。局所モードと外側の制約を両方適用し、量化項にも、反復本体の各反復にも適用できる。固定長・停止を保証できる量化の読取りと、対応済みの固定長・有界量化の書込みが対象。[固定長試験](../test/sql/query_fixed_paths.sql)、[複数区間の試験](../test/sql/query_segmented_paths.sql) |
+| `G036`、`G060`: エッジの量化と有界量化子 | **現行範囲で完了**。対応するエッジ項と反復本体の `{n}`、`{min,max}`、`{,max}` は、64ホップの上限内で区切り付きの符号なし10進・16進・8進・2進整数を受け付ける。量化エッジは順序付きグループとなる。読取りでは固定長・量化パスを組み合わせ、パスごとに選択してから結合し、状態数の上限を共有する。[複数区間の試験](../test/sql/query_segmented_paths.sql) |
+| `G035`: パスの量化 | **現行範囲で完了**。パスの上限内で反復本体を入れ子にし、固定長・量化エッジを混在できる。各反復は1ホップ以上を消費する必要がある。読取りと段階的な書込みは、反復の順序と呼出しごとの空リストを保つ。反復条件・モード・[`GROUP_PATHS`](phase_2c_path_metadata_ja.md#順序多重性比較) は、内側の項が0ホップの場合も実際の境界に従う。[複数区間の試験](../test/sql/query_segmented_paths.sql) |
+| `G038`: 括弧付きパスパターン式 | **現行範囲で完了**。量化しない括弧は変数の束縛範囲を保ち、入れ子にでき、隣接するパターンと境界ノードを共有する。同じ位置の名前は同じノードを指し、条件はすべて適用する。名前付き部分パスは量化項や反復区間全体を囲める。局所モードと本体の `WHERE` はパス全体の選択前に適用し、括弧ごとの経路選択は行わない。[固定長試験](../test/sql/query_fixed_paths.sql)、[複数区間の試験](../test/sql/query_segmented_paths.sql) |
+| `G061`: 無界量化 | **現行範囲で完了**（§16.11）。`*`、`+`、`{,}`、`{m,}` は外側の再訪制限、`DIFFERENT EDGES`、または対応するセレクターのもとで使える（§16.4）。`DIFFERENT EDGES` で選択対象パスがある場合、2つ目のパスは指定できない。再訪制限のない `WALK` の述語には[有限状態の制約](phase_2d_shortest_ja.md#無界-walk)を適用し、暗黙のホップ数で打ち切らず、`max_states` を適用する。[パス試験](../test/sql/query_paths.sql)、[固定長試験](../test/sql/query_fixed_paths.sql)、[最短経路試験](../test/sql/query_shortest.sql) |
+| `GQ17`: グループ変数の要素ごとの演算 | **現行範囲で完了**（§22.7）。横方向集約のスカラー式は1つのグループだけに適用する（§20.1、§20.9）。同じグループへの複数参照や単一要素の値は使え、複合オペランドの静的な型違反は `gql.request` で `42000` を返し、横方向集約の結果は `RETURN`・`GROUP BY`・縦方向集約オペランド・入力／終端 `ORDER BY` の複合スカラー式にも組み込める。直接のリスト射影、集約外で同じ反復の複数グループを対応付ける処理、入れ子リストの最内リスト単位の集約は pggql 拡張。[複数区間の試験](../test/sql/query_segmented_paths.sql)、[DDL・要求試験](../test/sql/query_graph_ddl.sql) |
+| `GE09`: 横方向集約 | 対応済みの集約関数とグループ束縛について**現行範囲で完了**。照合ごとの `COUNT(group)` と、対応する型の要素単位の式に対する `COUNT`、`SUM`、`AVG`、`MIN`、`MAX` に対応。`ALL`／`DISTINCT` を指定でき、直接または複合スカラー式のオペランドとして結果の射影、グループ化や並べ替えのキー、書込みのプロパティ式、WHERE 節の比較式、型が合う1段の縦方向集約への入力に使える。WHERE 節は経路選択と結合の後、入力の並べ替えキーは入力ページングより前、グループ化や結果の式はその後に評価する。[パス試験](../test/sql/query_paths.sql)、[型付き集約の試験](../test/sql/query_property_types.sql)、[可変長の集約試験](../test/sql/query_segmented_paths.sql) |
+| `G004`: パス変数 | **現行範囲で完了**。句全体とインラインの条件で、パス全体や名前付き部分パスを順序付きの同一性で比較できる。反復中の部分パスや、選択を伴う固定長の候補間でも比較できる。読取りと `INSERT` で、名前付き作成パスを含むパスの射影・グループ化・件数集約に対応。固定長の複数対象削除は束縛ごとにパスを返す。単一対象の書込みは対応する固定長パスが一意な場合に限りパスを返す。[パス試験](../test/sql/query_path_metadata.sql)、[INSERT 試験](../test/sql/query_pattern_insert.sql)、[更新試験](../test/sql/query_mutations.sql) |
+| `GF04`: 拡張パス関数 | 束縛済みパスについて**現行範囲で完了**。`PATH_LENGTH` は通過エッジ数を返す。`ELEMENTS`、`NODES`、`EDGES` は読取りとパスを返せる書込みで、順序付きの型付き要素配列を返す。リストのグループ化と `COUNT([DISTINCT] …)` は該当する ID を使い、比較だけのためにスナップショットを読み込まない。[パス試験](../test/sql/query_path_metadata.sql)、[Snapshot の試験](../test/specs/storage_query_paths_visibility.spec.in)、[INSERT 試験](../test/sql/query_pattern_insert.sql)、[更新試験](../test/sql/query_mutations.sql) |
+| `G005`: パスの検索接頭辞 | **現行範囲で完了**。固定長・量化のパスに明示的な `ALL`、`ANY [k]`、最短 selector を指定でき、パスモードも併記できる。固定長パスの列にはパスごとに異なる接頭辞を指定でき、どちらの照合モードとも組み合わせられる。個別の selector の制限は別に追跡する。[経路選択の試験](../test/sql/query_shortest.sql)、[固定長試験](../test/sql/query_fixed_paths.sql) |
+| `G017`、`G018`: 全／任意の最短経路の選択 | **現行範囲で完了**。固定長の読取り・書込み、対応済みの量化読取り、有界量化の書込みで、順序付き端点対ごとに `ALL SHORTEST` は最小長の全経路を、`ANY SHORTEST` は1本を選ぶ。条件を満たす単一エッジ項の無界 `WALK` でも、端点が匿名または固定されない場合に使える。固定長ではパスの選択後に結合し、経路依存の `WHERE` で除外した経路は選び直さない。[最短経路試験](../test/sql/query_shortest.sql)、[固定長試験](../test/sql/query_fixed_paths.sql)、[複数区間の試験](../test/sql/query_segmented_paths.sql) |
+| `G019`: 本数指定付きの最短経路 | **現行範囲で完了**。同じ文形式で `SHORTEST k` は順序付き端点対ごとに短い方から最大 `k` 本の経路を選ぶ。条件を満たす無界 `WALK` では、逆方向の到達可能性と深さを区別する幅優先探索により、候補の枯渇と残りの本数を満たせる閉路を区別する。個数は `bigint` 範囲の非負整数リテラル。[最短経路試験](../test/sql/query_shortest.sql)、[固定長試験](../test/sql/query_fixed_paths.sql)、[INSERT 試験](../test/sql/query_pattern_insert.sql) |
+| `G020`: 個数指定付きの最短長グループ | **現行範囲で完了**。`SHORTEST [k] GROUPS` は順序付き端点対ごとに短い方から相異なる `k` 個の長さを選び、その長さの経路をすべて返す。個数の既定は1。適格な単一エッジ項の無界 `WALK` では、逆方向の到達可能性と深さを区別する幅優先探索で複数グループを選ぶ。経路履歴が必要な有限探索では候補を列挙する。[最短経路試験](../test/sql/query_shortest.sql)、[INSERT 試験](../test/sql/query_pattern_insert.sql) |
+| §14.3、§14.9、§14.11、§16.3: 句の連鎖、順序、結果 | **一部**。[固定長で候補を選別しない `MATCH` の連鎖](phase_2a_query_ja.md#固定長-match-の連鎖)では、必須句と任意句の間で束縛と行の多重度を引き継ぐ。共有変数の NULL は候補要素と一致しない。句の間の `ORDER BY` とページングはその時点の作業表に適用する。読取りの[先頭のページング](phase_2a_query_ja.md#最初の句の前の並べ替えとページング)は初期作業表に適用する。従来の直接 SQL 関数では他の句の連鎖は未対応。最後の `MATCH` と `RETURN` の間では照合の束縛を参照する式で並べ替えられ、読取りでは横方向の集約も使える。末尾は射影式や別名を使い、`DISTINCT` がなければ射影しない対応済みの `MATCH` 式、グループ化キー、縦方向の集約も使える。[読取り試験](../test/sql/query.sql)、[パス試験](../test/sql/query_property_types.sql) |
+| `GQ12`、`GQ13`: `OFFSET`／`SKIP` と `LIMIT` | **現行範囲で完了**。対応済みの読取り句の間や射影・書込みの前に適格な照合行を絞り、独立して `RETURN` と `DISTINCT` の後に結果を絞れる。末尾のページングは書込みを省略しない。件数には bigint の範囲内で符号なし10進・16進・8進・2進整数リテラルか名前付きパラメーターを使える。従来の直接 SQL 関数では一般の句の連鎖は未対応。[読取り試験](../test/sql/query.sql)、[更新試験](../test/sql/query_mutations.sql)、[INSERT 試験](../test/sql/query_pattern_insert.sql) |
+| `GQ15`: 明示的なグループ化 | **現行範囲で完了**。読取り・書込みで、単一ノード・エッジの ID、射影の有無を問わず対応済みの値式、`AS` 別名、または全体をまとめる `()` を使える。照合結果や取得した更新イメージを `COUNT`、型付きスカラーの `SUM`、`AVG`、`MIN`、`MAX` で集約できる。グループ変数単体と読取りのパスキーは順序付き ID、要素単位の式と横方向集約のキーは計算結果で比較する。[読取り試験](../test/sql/query.sql)、[パス試験](../test/sql/query_path_metadata.sql)、[更新試験](../test/sql/query_mutations.sql)、[パターン INSERT 試験](../test/sql/query_pattern_insert.sql) |
+| §24.2 のプロパティ型要件 | **一部**（型／参照）。JSONB 保存と宣言型の検査、binary64 の `FLOAT` を含む明示的な厳密キャストに対応。従来の JSONB 形式では宣言型に従う暗黙の参照は未対応。[型試験](../test/sql/query_property_types.sql)、[グラフ DDL 試験](../test/sql/query_graph_ddl.sql) |
+| `G100`: `ELEMENT_ID` | **現行範囲で完了**。[ノード・エッジ変数](phase_2a_query_ja.md#要素識別子)のグラフ内の識別子を SQL の `text` で返す。結果の式ではグループの各要素へ適用し、横方向集約の入力にもできる。`SET`／`INSERT` は単一要素の ID を JSON 文字列として保存できる。パスや任意の式は要素変数参照ではない。数値の `GRAPH_ID` は pggql 固有。[クエリ試験](../test/sql/query.sql)、[量化試験](../test/sql/query_segmented_paths.sql)、[更新試験](../test/sql/query_mutations.sql)、[INSERT 試験](../test/sql/query_pattern_insert.sql) |
+| `GG01`: 開放型のグラフ | **現行範囲で完了**。`CREATE GRAPH ... ANY [GRAPH]` または `ANY PROPERTY GRAPH` で、要素型の制約を課さないグラフを作成する。`TYPED`／`::` は省略可。[DDL 試験](../test/sql/query_graph_ddl.sql) |
+| `GG03`: グラフ型のインライン指定 | 対応済みの要素型宣言では**現行範囲で完了**。`CREATE GRAPH` は波括弧で囲んだインライン型を受け付け、`TYPED`／`::` と `GRAPH`／`PROPERTY GRAPH` は省略可。`CREATE GRAPH TYPE` でもインライン定義を指定できる。空の `{}` は pggql の拡張。要素型の制限は `GG02` で追跡する。[DDL 試験](../test/sql/query_graph_ddl.sql)、[名前付き型の試験](../test/sql/query_graph_types.sql)、[LIKE 試験](../test/sql/query_graph_like.sql) |
+| `GG02`: 閉鎖型のグラフ | 有向・単一ラベルのエッジモデルで**現行範囲で完了**。インライン／名前付き閉鎖型はノードの0〜16個のラベルの完全一致、スカラープロパティ、エッジラベルごとに同じプロパティ形状を持つ重複しない有向端点の組を強制する。ラベル含意と、型名・別名・完全一致集合による端点参照は[仕様書](phase_2_graph_ddl_ja.md)のとおり。`(=>)` はラベルなしの型を参照し、`()` は制限しない。拡張グラフ型宣言（`GG10`～`GG13`、`GG20`～`GG26`）は `gql.request` で対応する。[インライン型](../test/sql/query_graph_ddl.sql)、[名前付き型](../test/sql/query_graph_types.sql)、[LIKE](../test/sql/query_graph_like.sql) の DDL 試験。 |
+| `GC04`: グラフ管理。§§12.4～12.7 | **現行範囲で完了**。グラフ・名前付き型のトランザクション内での `CREATE`、`CREATE OR REPLACE`、`DROP`（型の `COPY OF` を含む）に対応。グラフとルートのグラフ型は名前辞書を共有する。置き換えは空のグラフまたは新しい型定義を作り、依存オブジェクトを連鎖削除しない。グラフのデータ複製（`GG05`）は `gql.request` で対応する。[グラフ試験](../test/sql/query_graph_ddl.sql)、[型試験](../test/sql/query_graph_types.sql)、[並行試験](../test/specs/storage_conditional_ddl.spec.in) |
+| `GG04`: グラフに基づくグラフ型 | 対応済みの閉鎖型で `CREATE GRAPH ... LIKE` は**現行範囲で完了**（§12.4）。`CREATE GRAPH TYPE ... LIKE` は同じ型の導出処理を使うが、`GG04` ではなく `GG02` の対象（§12.6）。どちらも閉鎖グラフの宣言を再利用するか、開放グラフの一つのスナップショットから型を導出する。ノードの完全一致ラベル集合、エッジラベルごとに観測した有向端点の全組、任意のスカラープロパティを保持し、空の開放グラフからは `{}` を導出する。RLS が有効な場合、メタデータが曖昧な場合、閉鎖型で表現できないデータは拒否する。データは複製しない。[導出規則](phase_2_graph_ddl_ja.md#グラフからの型の導出)、[LIKE 試験](../test/sql/query_graph_like.sql)、[スナップショットと並行削除の試験](../test/specs/storage_graph_like.spec.in)。 |
+| `GC03`、`GC05`: グラフ型・グラフの `IF [NOT] EXISTS` | **現行範囲で完了**。対応済みのグラフ・型の作成に `IF NOT EXISTS`、削除に `IF EXISTS` を指定でき、`PROPERTY` は省略可。無関係な SQL スキーマはグラフの存在とはみなさない。直接 SQL での物理格納先の衝突、権限不足、依存関係のエラーは抑制しない。[グラフ試験](../test/sql/query_graph_ddl.sql)、[型試験](../test/sql/query_graph_types.sql)、[並行試験](../test/specs/storage_conditional_ddl.spec.in)。 |
+| `GD01`: 更新可能なグラフ、§13、§16.5 | **現行範囲で完了**。対応する `INSERT`、`SET`、`REMOVE`、`DELETE` は `RETURN` または明示・暗黙の `FINISH` で終了できる（§13.1）。`gql.request` では `FINISH`（または `RETURN` 省略）が列なしの `Result: omitted`（`00001`）を返し、`RETURN` 付きは `00000`／`02000` を返し、読取り専用トランザクションでは `25G03` を返す。直接 SQL の `gql.execute` は従来どおり件数を返す。一般の文の連鎖や型付き開放グラフ（`native-typed-v3`）の直接変更は従来の直接 SQL 関数の対象外。エッジラベルの置換と全プロパティ置換の JSON オブジェクトパラメーターは pggql 拡張。[パターン挿入試験](../test/sql/query_pattern_insert.sql)、[更新試験](../test/sql/query_mutations.sql)、[DDL・要求試験](../test/sql/query_graph_ddl.sql)、[並行時の再確認](../test/specs/storage_query_mutations.spec.in) |
 
 この表は現行・着手予定の機能から始めたもので、全 ID の棚卸しではない。
 行の追加・変更時は日英を同時に更新し、規格本文の該当範囲、構文・意味論の制限、
-成功／拒否を確認する試験を記す。PGQ 側の実装・試験は GQL と別に記録する。
+成功／拒否を確認する試験を記す。
 同様の構文、互換製品の対応、または SQL での代替だけを根拠に「対応済み」としない。
 
 `G041`、`G061`、`GQ17`、`GD01` の4件はローカルに提供された ISO/IEC 39075:2024 初版の本文と照合した。

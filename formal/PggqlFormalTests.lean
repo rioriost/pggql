@@ -166,6 +166,28 @@ example : mapGroup 3 (fun bonus (amount : Nat) => amount + bonus) [9, 4, 9] = [1
   by decide
 example : mapGroup 3 (fun bonus (amount : Nat) => amount + bonus) [] = [] := by decide
 
+-- Label expression algebra, scalar type lattice (IW019/IW021), and star-count factorization.
+example :
+    let lbls := ["Start", "Core"]
+    let expr := LabelExpr.conj (.label "Start") (.neg (.label "Missing"))
+    expr.matches lbls = true ∧
+    (LabelExpr.neg expr).matches lbls = false ∧
+    LabelExpr.wildcard.matches lbls = true ∧
+    LabelExpr.wildcard.matches [] = false := by decide
+
+example :
+    ScalarType.commonType .int32Type .decimalType = .decimalType ∧
+    ScalarType.commonType .int64Type .float64Type = .float64Type ∧
+    ScalarType.commonType .nullType .dateType = .dateType ∧
+    ScalarType.commonType .stringType .int64Type = .dynamicAnyType ∧
+    resolveCandidateType [.nullType, .nullType, .int64Type, .float64Type] = .int64Type := by
+  decide
+
+example :
+    let branches := [[10, 11, 14], [12, 13], [15, 16]]
+    factorizedStarCount branches = 12 ∧
+    starMatchCount branches = 12 := by decide
+
 private def engineGraph : Graph := {
   nodes := [⟨1, []⟩, ⟨2, []⟩, ⟨3, []⟩]
   edges := [⟨4, 1, 2, "L", true⟩, ⟨5, 1, 2, "L", true⟩, ⟨6, 3, 2, "L", true⟩,
@@ -662,3 +684,17 @@ VALUES ('{edge.id}','{edge.src}','{edge.dst}',{sqlText edge.label},{edge.directe
     "pn gql.graphid[], pe gql.graphid[], rn gql.graphid[], re gql.graphid[]"
     "pn::text || ':' || pe::text || '/' || coalesce(rn::text, 'NULL') || ':' ||
      coalesce(re::text, 'NULL')" witnesses
+  let starOutL := engineGraph.edges.filter (fun e => e.src == 1 && e.label == "L")
+  let starInBack := engineGraph.edges.filter (fun e => e.dst == 3 && e.label == "Back")
+  let expectedStar1 := toString (factorizedStarCount [starOutL, starOutL])
+  let expectedStar2 := toString (factorizedStarCount [starInBack])
+  emitBagComparison
+    "MATCH (a)-[e1:L]->(b), (a)-[e2:L]->(c) WHERE GRAPH_ID(a) = 1 RETURN COUNT(*) GROUP BY ()"
+    "c bigint" "c::text" [expectedStar1]
+  emitBagComparison
+    "MATCH (a)<-[e:Back]-(b) WHERE GRAPH_ID(a) = 3 RETURN COUNT(*) GROUP BY ()"
+    "c bigint" "c::text" [expectedStar2]
+  emitBagComparison
+    "RETURN CAST(CASE WHEN FALSE THEN 1 ELSE 2.5 END AS DECIMAL), CAST(COALESCE(NULL, 7, 9.5) AS DECIMAL)"
+    "v1 numeric, v2 numeric" "v1::text || ':' || v2::text" ["2.5:7"]
+

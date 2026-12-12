@@ -534,7 +534,7 @@ and `storage_query_autoplan_visibility` covers bidirectional BFS across
 concurrent edge replacement and vacuum.
 
 More general unbounded `WALK`, weighted search, other shortest selectors, graph
-values, general path expressions, graph-specific CBO/Custom Scan and SQL/PGQ
+values, general path expressions, and graph-specific CBO/Custom Scan
 remain unimplemented. These cases are feature-specific correctness acceptance,
 not standards certification or hundred-million-node capacity measurements.
 [Pattern INSERT](phase_2f_insert_en.md#path-selection-for-insert) and

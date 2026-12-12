@@ -13,6 +13,131 @@
 #include "../labels.h"
 #include "../record.h"
 
+#if PG_VERSION_NUM >= 190000
+#include "nodes/miscnodes.h"
+#include "utils/numeric.h"
+
+typedef JsonbInState GqlJsonbState;
+#define gql_finish_jsonb(state_ptr, end_tok) \
+	(pushJsonbValue((state_ptr), (end_tok), NULL), JsonbValueToJsonb((state_ptr)->result))
+
+#define gql_table_beginscan(rel, snapshot, nkeys, key) \
+	table_beginscan((rel), (snapshot), (nkeys), (key), SO_NONE)
+#define gql_table_beginscan_parallel(rel, pscan) \
+	table_beginscan_parallel((rel), (pscan), SO_NONE)
+#define gql_index_beginscan(heap_rel, index_rel, snapshot, nkeys, norderbys) \
+	index_beginscan((heap_rel), (index_rel), (snapshot), NULL, (nkeys), (norderbys), 0)
+
+static inline int32
+numeric_int4_opt_error(Numeric num, bool *have_error)
+{
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	int32		res = numeric_int4_safe(num, have_error != NULL ? (Node *) &escontext : NULL);
+
+	if (have_error != NULL)
+		*have_error = escontext.error_occurred;
+	return res;
+}
+
+static inline int64
+numeric_int8_opt_error(Numeric num, bool *have_error)
+{
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	int64		res = numeric_int8_safe(num, have_error != NULL ? (Node *) &escontext : NULL);
+
+	if (have_error != NULL)
+		*have_error = escontext.error_occurred;
+	return res;
+}
+
+static inline Numeric
+numeric_add_opt_error(Numeric num1, Numeric num2, bool *have_error)
+{
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	Numeric		res = numeric_add_safe(num1, num2, have_error != NULL ? (Node *) &escontext : NULL);
+
+	if (have_error != NULL)
+		*have_error = escontext.error_occurred;
+	return res;
+}
+
+static inline Numeric
+numeric_sub_opt_error(Numeric num1, Numeric num2, bool *have_error)
+{
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	Numeric		res = numeric_sub_safe(num1, num2, have_error != NULL ? (Node *) &escontext : NULL);
+
+	if (have_error != NULL)
+		*have_error = escontext.error_occurred;
+	return res;
+}
+
+static inline Numeric
+numeric_mul_opt_error(Numeric num1, Numeric num2, bool *have_error)
+{
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	Numeric		res = numeric_mul_safe(num1, num2, have_error != NULL ? (Node *) &escontext : NULL);
+
+	if (have_error != NULL)
+		*have_error = escontext.error_occurred;
+	return res;
+}
+
+static inline Numeric
+numeric_div_opt_error(Numeric num1, Numeric num2, bool *have_error)
+{
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	Numeric		res = numeric_div_safe(num1, num2, have_error != NULL ? (Node *) &escontext : NULL);
+
+	if (have_error != NULL)
+		*have_error = escontext.error_occurred;
+	return res;
+}
+
+static inline Numeric
+numeric_mod_opt_error(Numeric num1, Numeric num2, bool *have_error)
+{
+	ErrorSaveContext escontext = {T_ErrorSaveContext};
+	Numeric		res = numeric_mod_safe(num1, num2, have_error != NULL ? (Node *) &escontext : NULL);
+
+	if (have_error != NULL)
+		*have_error = escontext.error_occurred;
+	return res;
+}
+#else
+typedef JsonbParseState *GqlJsonbState;
+#define gql_finish_jsonb(state_ptr, end_tok) \
+	JsonbValueToJsonb(pushJsonbValue((state_ptr), (end_tok), NULL))
+
+#define gql_table_beginscan(rel, snapshot, nkeys, key) \
+	table_beginscan((rel), (snapshot), (nkeys), (key))
+#define gql_table_beginscan_parallel(rel, pscan) \
+	table_beginscan_parallel((rel), (pscan))
+#define gql_index_beginscan(heap_rel, index_rel, snapshot, nkeys, norderbys) \
+	index_beginscan((heap_rel), (index_rel), (snapshot), NULL, (nkeys), (norderbys))
+#endif
+
+struct EState;
+struct ExprContext;
+struct ExprState;
+struct RelationData;
+struct TupleTableSlot;
+
+typedef struct GqlRlsFilter
+{
+	bool		active;
+	bool		deny_all;
+	struct EState *estate;
+	struct ExprContext *econtext;
+	struct ExprState *qual;
+} GqlRlsFilter;
+
+extern bool gql_relation_rls_native_supported(Oid relid);
+extern bool gql_graph_rls_native_supported(const char *graph);
+extern void gql_open_rls_filter(struct RelationData *rel, GqlRlsFilter *filter);
+extern bool gql_eval_rls_slot(GqlRlsFilter *filter, struct TupleTableSlot *slot);
+extern void gql_close_rls_filter(GqlRlsFilter *filter);
+
 #define GQL_QUERY_MAX_BYTES (2 * 1024 * 1024)
 #define GQL_DDL_MAX_BYTES 65536
 #define GQL_DDL_MAX_TYPES 64

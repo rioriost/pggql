@@ -33,6 +33,9 @@ TAP_TESTS = 1
 PROVE_TESTS = test/t/*.pl
 
 PG_CONFIG ?= pg_config
+HARDEN_CFLAGS ?= -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wformat -Wformat-security -Wshadow -Wunused -Wunused-parameter
+PG_CPPFLAGS += -isystem $(shell $(PG_CONFIG) --includedir-server)
+PG_CFLAGS += $(HARDEN_CFLAGS)
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 SHLIB_LINK += $(ICU_LIBS)
 include $(PGXS)

@@ -1,37 +1,110 @@
-# Contributing
+# Contributing to `pggql`
 
-Read the [design review](docs/design_review_en.md) and
-[development guide](docs/development_en.md) before changing storage or APIs.
-[日本語の設計レビュー](docs/design_review_ja.md)と
-[開発ガイド](docs/development_ja.md)も参照できる。
+Thank you for your interest in contributing to **`pggql`**, the PostgreSQL-native ISO GQL (ISO/IEC 39075:2024 + Cor. 1:2026) graph engine.
 
-- Use C and PostgreSQL's coding conventions for backend code; use PGXS
-  rather than introducing another build system without a demonstrated need.
-- Run `make test` using Apple Container. Add focused regression cases for
-  implemented SQL behavior, isolation tests for concurrency changes, and
-  PostgreSQL TAP tests for recovery/replication changes as those features
-  are introduced.
-- For GQL semantics, derive the [Lean reference model](formal/README.md)
-  directly from ISO/IEC 39075:2024 and applicable corrigenda, not current
-  engine behavior or an external model. Prioritize §24.2 minimum conformance.
-  Keep model proofs, engine comparisons and SQL regressions aligned; run
-  `make test-formal-engine` for modeled cases. Record the clause, supported
-  subset, implementation-defined choices and extensions in the feature matrix.
-- When changing the adjacency varint encoder, run the [CBMC harness](formal/cbmc/README.md)
-  for the byte format and `make test-frama-c` for the [ACSL contract](formal/frama-c/README.md).
-- Keep each English/Japanese documentation pair equivalent, including
-  status, limitations, and acceptance criteria.
-- Do not describe an architectural target or an untested property as
-  implemented. Resolve the relevant design gates before implementing a
-  custom storage format.
-- Do not commit credentials, database directories, generated binaries, or
-  benchmark datasets. Preserve upstream notices when incorporating code;
-  verify dependency license compatibility.
+Before changing storage formats, query operators, or SQL APIs, please review:
+- **English:** [Architecture & Design](docs/postgresql_iso_gql_engine_design_en.md) · [Design Review](docs/design_review_en.md) · [Development Guide](docs/development_en.md) · [ISO GQL Feature Matrix](docs/phase_2_features_en.md)
+- **日本語:** [アーキテクチャ設計書](docs/postgresql_iso_gql_engine_design_ja.md) · [設計レビュー](docs/design_review_ja.md) · [開発ガイド](docs/development_ja.md) · [ISO GQL 機能対応表](docs/phase_2_features_ja.md)
 
-Project-owned contributions are made under the [MIT License](LICENSE).
-Preserve PostgreSQL's copyright and license notices when copying or adapting
-its implementation source, and mark those files or portions as
-`SPDX-License-Identifier: PostgreSQL`. Independently written backend code
-does not require that exception merely because it uses PostgreSQL APIs.
-See [NOTICE](NOTICE) for scope and [LICENSES/PostgreSQL.txt](LICENSES/PostgreSQL.txt)
-for the upstream license.
+---
+
+## 1. Architecture & Component Overview
+
+```
+pggql/
+├── src/
+│   ├── pg_gql.c              # Extension entry points, GUCs, SQL C functions
+│   ├── graphid.c             # gql.graphid 64-bit logical identifier type
+│   ├── storage.c / .h        # Graph catalog, schema DDL, endpoint statistics
+│   ├── record.c / .h         # Native record binary codec & typed property frames
+│   ├── adjacency.c / _varint # Versioned chunk-v2 adjacency & varint codec
+│   ├── native/               # Dedicated Node/Edge Table Access Methods & MVCC
+│   └── query/                # ISO GQL parser, analyzer, CBO planner, CustomScan, BFS
+├── sql/pg_gql--0.1.0.sql     # SQL API definitions, operators, catalog tables
+├── formal/
+│   ├── PggqlSpec/            # Lean 4 formal semantics & equivalence proofs
+│   ├── frama-c/              # Frama-C WP + Z3 ACSL memory-safety proofs
+│   └── cbmc/                 # CBMC bounded model checking harnesses
+├── test/                     # SQL regression (27), isolation (22), TAP recovery (90)
+└── tools/                    # Container test runners & 3-engine benchmark suites
+```
+
+---
+
+## 2. Development Workflow & Prerequisites
+
+### Prerequisites
+- **Container Runtime:** [Apple Container](https://github.com/apple/container) (`container`) or Docker (`CONTAINER=docker`)
+- **Formal Verification (Optional for local dev, required in CI):**
+  - [Lean 4](https://lean-lang.org/) (`elan` / `lake`) for ISO GQL semantic proofs
+  - [Frama-C](https://frama-c.com/) + `z3` for ACSL memory safety verification
+  - [CBMC](https://www.cprover.org/cbmc/) for varint codec bounded model checking
+
+### Building and Running Tests
+
+All builds and test suites run inside disposable containers with zero host PostgreSQL dependencies:
+
+```sh
+# Run the full test suite on PostgreSQL 18 (27 SQL regression + 22 isolation + 90 TAP tests)
+make test
+
+# Run the full test suite on PostgreSQL 19
+make test-pg19
+
+# Reuse a pre-built base toolchain image for fast iterative testing
+make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-trixie
+TEST_BASE_IMAGE=pggql-test-base:pg18-trixie make test
+```
+
+---
+
+## 3. Coding Standards & Engineering Rules
+
+1. **PostgreSQL C Conventions:**
+   - Write standard C compatible with PostgreSQL 18 and 19 (`PGXS` build via `Makefile.pgxs`).
+   - Do not introduce external build systems or third-party C libraries without a demonstrated architectural need.
+   - Use PostgreSQL memory contexts (`palloc`, `pfree`, `MemoryContextSwitchTo`), error reporting (`ereport`, `errcode`), and `CHECK_FOR_INTERRUPTS()` inside long-running loops.
+   - Maintain zero compiler warnings under `-Wall -Wmissing-prototypes -Wpointer-arith -Wendif-labels -Wmissing-format-attribute -Wimplicit-fallthrough=5` and hardening flags (`-fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wformat-security`).
+
+2. **ISO GQL Semantics & Formal Verification:**
+   - Derive language behavior directly from **ISO/IEC 39075:2024** and **Cor. 1:2026**, not ad-hoc heuristics.
+   - When modifying path modes, pattern matching, type rules, or query rewrites, update the [Lean 4 specification](formal/README.md) (`formal/PggqlSpec/`) with zero `sorry` axioms and run:
+     ```sh
+     make test-formal
+     make test-formal-engine
+     ```
+   - Record supported clauses, implementation-defined choices, and extensions in both [`docs/phase_2_features_en.md`](docs/phase_2_features_en.md) and [`docs/phase_2_features_ja.md`](docs/phase_2_features_ja.md).
+
+3. **Storage, MVCC, and Memory Safety:**
+   - When modifying the adjacency varint codec (`src/adjacency_varint.h`) or native record framing (`src/record.c`), verify both the [CBMC harness](formal/cbmc/README.md) and the [Frama-C WP contract](formal/frama-c/README.md):
+     ```sh
+     make test-frama-c
+     ```
+   - Any change to storage visibility, locking, or WAL must include corresponding `pg_isolation_regress` specs (`test/specs/*.spec.in`) and TAP crash/standby recovery checks (`test/t/*.pl`).
+
+4. **Row-Level Security (RLS) & Privileges:**
+   - Every query operator (including direct B-tree BFS, `CustomScan`, and parallel workers) must respect caller ACLs and active PostgreSQL RLS policies (`PERMISSIVE` and `RESTRICTIVE`). Never leak hidden vertices or edges as intermediate traversal shortcuts.
+
+5. **Bilingual Documentation Parity:**
+   - Keep English (`*_en.md`, `README.md`) and Japanese (`*_ja.md`, `README.ja.md`) documentation in strict parity, including architecture status, limitations, and benchmark numbers.
+
+---
+
+## 4. Submitting Pull Requests
+
+1. **Focused Changes:** Keep pull requests scoped to a single feature, bug fix, or optimization slice.
+2. **Verification Checklist:**
+   - [ ] `make test` passes (PostgreSQL 18: 27 regression, 22 isolation, 90 TAP tests)
+   - [ ] `make test-pg19` passes (PostgreSQL 19: 27 regression, 22 isolation, 90 TAP tests)
+   - [ ] `make test-formal` and `make test-formal-engine` pass without warnings or `sorry`
+   - [ ] `make test-frama-c` passes if storage/codec files were touched
+   - [ ] Bilingual documentation (`docs/*_en.md` and `docs/*_ja.md`) updated
+3. **Clean Workspace:** Never commit credentials, temporary database directories, core dumps, or benchmark datasets.
+
+---
+
+## 5. License
+
+Project-owned contributions are licensed under the [MIT License](LICENSE).
+When copying or adapting PostgreSQL core source files (such as `src/native/pg/*`), preserve upstream copyright notices and mark those files with `SPDX-License-Identifier: PostgreSQL`. See [NOTICE](NOTICE) and [LICENSES/PostgreSQL.txt](LICENSES/PostgreSQL.txt) for details.
+

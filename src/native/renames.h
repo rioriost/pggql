@@ -57,6 +57,10 @@
 
 #define GetHeapamTableAmRoutine gql_GetHeapamTableAmRoutine
 #define heap_tableam_handler gql_heap_tableam_handler
+#define heapam_index_fetch_begin gql_heapam_index_fetch_begin
+#define heapam_index_fetch_reset gql_heapam_index_fetch_reset
+#define heapam_index_fetch_end gql_heapam_index_fetch_end
+#define heapam_index_fetch_tuple gql_heapam_index_fetch_tuple
 #define TTSOpsBufferHeapTuple GqlTTSOps
 #define ExecStoreBufferHeapTuple gql_StoreBufferHeapTuple
 #define ExecStorePinnedBufferHeapTuple gql_StorePinnedBufferHeapTuple

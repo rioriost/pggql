@@ -452,7 +452,93 @@ BEGIN
         INTO plan_json;
     ASSERT (plan_json->0->'Plan'->>'Plan Rows')::integer = 5,
         'outer SQL support function must tighten row estimate using top-level LIMIT';
+
+    EXECUTE 'EXPLAIN (FORMAT JSON, COSTS OFF) SELECT count(properties) FROM cycleplan.edges'
+        INTO plan_json;
+    ASSERT plan_json::text LIKE '%"Custom Plan Provider": "GqlGraphScan"%',
+        format('native graph table scan must use GqlGraphScan CustomScan when enabled, got: %s', plan_json::text);
+
+    SET LOCAL min_parallel_table_scan_size = 0;
+    SET LOCAL parallel_setup_cost = 0;
+    SET LOCAL parallel_tuple_cost = 0;
+    SET LOCAL max_parallel_workers_per_gather = 2;
+    EXECUTE 'EXPLAIN (FORMAT JSON, COSTS OFF) SELECT count(properties) FROM cycleplan.edges'
+        INTO plan_json;
+    ASSERT plan_json::text LIKE '%"Node Type": "Gather"%'
+       AND plan_json::text LIKE '%"Custom Plan Provider": "GqlGraphScan"%'
+       AND plan_json::text LIKE '%"Parallel Aware": true%',
+        format('parallel native graph table scan must use Parallel Aware GqlGraphScan under Gather, got: %s', plan_json::text);
+    ASSERT (SELECT count(properties) = 4182 FROM cycleplan.edges),
+        'parallel GqlGraphScan must return exact edge count for owner';
 END $$;
+
+SET ROLE autoplan_reader;
+DO $$
+DECLARE
+    n_chain_native bigint;
+    n_chain_sql bigint;
+    n_star_native bigint;
+    n_star_sql bigint;
+    n_shared_native bigint;
+    n_shared_sql bigint;
+BEGIN
+    SET LOCAL pg_gql.enable_fixed_leaf_count = on;
+    SELECT cnt INTO n_chain_native
+    FROM gql.query('cycleplan',
+        'MATCH REPEATABLE ELEMENTS ()-[:LINK]->()-[:`CLOSE`]->()-[:LINK]->()-[:`CLOSE`]->() RETURN COUNT(*) AS cnt GROUP BY ()')
+        AS q(cnt bigint);
+    SELECT cnt INTO n_star_native
+    FROM gql.query('cycleplan',
+        'MATCH REPEATABLE ELEMENTS (c)-[:LINK]->(), (c)-[:LINK]->(), (c)<-[:`CLOSE`]-() RETURN COUNT(*) AS cnt GROUP BY ()')
+        AS q(cnt bigint);
+    SELECT cnt INTO n_shared_native
+    FROM gql.query('cycleplan',
+        'MATCH REPEATABLE ELEMENTS (a)-[:LINK]->(m)-[:`CLOSE`]->(c), (a)-[:LINK]->(l), (c)-[:LINK]->(l) RETURN COUNT(*) AS cnt GROUP BY ()')
+        AS q(cnt bigint);
+
+    SET LOCAL pg_gql.enable_fixed_leaf_count = off;
+    SELECT cnt INTO n_chain_sql
+    FROM gql.query('cycleplan',
+        'MATCH REPEATABLE ELEMENTS ()-[:LINK]->()-[:`CLOSE`]->()-[:LINK]->()-[:`CLOSE`]->() RETURN COUNT(*) AS cnt GROUP BY ()')
+        AS q(cnt bigint);
+    SELECT cnt INTO n_star_sql
+    FROM gql.query('cycleplan',
+        'MATCH REPEATABLE ELEMENTS (c)-[:LINK]->(), (c)-[:LINK]->(), (c)<-[:`CLOSE`]-() RETURN COUNT(*) AS cnt GROUP BY ()')
+        AS q(cnt bigint);
+    SELECT cnt INTO n_shared_sql
+    FROM gql.query('cycleplan',
+        'MATCH REPEATABLE ELEMENTS (a)-[:LINK]->(m)-[:`CLOSE`]->(c), (a)-[:LINK]->(l), (c)-[:LINK]->(l) RETURN COUNT(*) AS cnt GROUP BY ()')
+        AS q(cnt bigint);
+    RESET pg_gql.enable_fixed_leaf_count;
+
+    ASSERT n_chain_native = 6 AND n_chain_native = n_chain_sql,
+        format('RLS native chain count expected 6 (sql %s), got %s', n_chain_sql, n_chain_native);
+    ASSERT n_star_native > 0 AND n_star_native = n_star_sql,
+        format('RLS native star count mismatch: native %s vs sql %s', n_star_native, n_star_sql);
+    ASSERT n_shared_native > 0 AND n_shared_native = n_shared_sql,
+        format('RLS native shared-leaf count mismatch: native %s vs sql %s', n_shared_native, n_shared_sql);
+
+    ASSERT (SELECT count(*) = 0 FROM gql.query('cycleplan',
+        'MATCH ANY SHORTEST TRAIL p = (a)-[:LINK]->{1,2}(b)
+         WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 4 RETURN NODE_IDS(p)') AS q(nodes gql.graphid[])),
+        'RLS native shortest path must hide paths ending at RLS-filtered node 4';
+
+    SET LOCAL min_parallel_table_scan_size = 0;
+    SET LOCAL parallel_setup_cost = 0;
+    SET LOCAL parallel_tuple_cost = 0;
+    SET LOCAL max_parallel_workers_per_gather = 2;
+    ASSERT (SELECT count(properties) = 4181 FROM cycleplan.edges),
+        'parallel GqlGraphScan under RLS must filter hidden edges across workers';
+END $$;
+SET row_security = off;
+DO $$ BEGIN
+    PERFORM * FROM gql.query('cycleplan', 'MATCH (n) RETURN COUNT(*) AS cnt') AS q(cnt bigint);
+    RAISE EXCEPTION 'expected row_security=off failure for RLS native fixed count';
+EXCEPTION WHEN insufficient_privilege THEN
+    IF SQLERRM NOT LIKE '%row-level security%' THEN RAISE; END IF;
+END $$;
+RESET row_security;
+RESET ROLE;
 SELECT gql.drop_graph('cycleplan') AS dropped \gset
 
 DROP OWNED BY autoplan_reader;

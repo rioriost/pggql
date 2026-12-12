@@ -1,0 +1,201 @@
+Parsed test spec with 3 sessions
+
+starting permutation: d_begin d_delete i_begin i_edge d_commit i_commit check
+step d_begin: BEGIN;
+step d_delete: SELECT gql.delete_node('gql_native', '2');
+delete_node
+-----------
+t          
+(1 row)
+
+step i_begin: BEGIN;
+step i_edge: SELECT gql.create_edge('gql_native', '1', '2', 'LINK'); <waiting ...>
+step d_commit: COMMIT;
+step i_edge: <... completed>
+ERROR:  edge endpoints must be visible nodes in the selected graph
+step i_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql.nodes('gql_native')) AS nodes,
+         (SELECT count(*) FROM gql.edges('gql_native')) AS edges;
+
+nodes|edges
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: i_begin i_edge d_begin d_delete i_commit d_commit check
+step i_begin: BEGIN;
+step i_edge: SELECT gql.create_edge('gql_native', '1', '2', 'LINK');
+create_edge
+-----------
+         10
+(1 row)
+
+step d_begin: BEGIN;
+step d_delete: SELECT gql.delete_node('gql_native', '2'); <waiting ...>
+step i_commit: COMMIT;
+step d_delete: <... completed>
+ERROR:  update or delete on table "nodes" violates RESTRICT setting of foreign key constraint "edge_target" on table "edges"
+step d_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql.nodes('gql_native')) AS nodes,
+         (SELECT count(*) FROM gql.edges('gql_native')) AS edges;
+
+nodes|edges
+-----+-----
+    2|    1
+(1 row)
+
+
+starting permutation: d_begin d_delete i_begin i_edge d_abort i_commit check
+step d_begin: BEGIN;
+step d_delete: SELECT gql.delete_node('gql_native', '2');
+delete_node
+-----------
+t          
+(1 row)
+
+step i_begin: BEGIN;
+step i_edge: SELECT gql.create_edge('gql_native', '1', '2', 'LINK'); <waiting ...>
+step d_abort: ROLLBACK;
+step i_edge: <... completed>
+create_edge
+-----------
+         10
+(1 row)
+
+step i_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql.nodes('gql_native')) AS nodes,
+         (SELECT count(*) FROM gql.edges('gql_native')) AS edges;
+
+nodes|edges
+-----+-----
+    2|    1
+(1 row)
+
+
+starting permutation: i_begin i_edge d_begin d_delete i_abort d_commit check
+step i_begin: BEGIN;
+step i_edge: SELECT gql.create_edge('gql_native', '1', '2', 'LINK');
+create_edge
+-----------
+         10
+(1 row)
+
+step d_begin: BEGIN;
+step d_delete: SELECT gql.delete_node('gql_native', '2'); <waiting ...>
+step i_abort: ROLLBACK;
+step d_delete: <... completed>
+delete_node
+-----------
+t          
+(1 row)
+
+step d_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql.nodes('gql_native')) AS nodes,
+         (SELECT count(*) FROM gql.edges('gql_native')) AS edges;
+
+nodes|edges
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: d_begin_rr d_delete i_begin_rr i_edge d_commit i_commit check
+step d_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_delete: SELECT gql.delete_node('gql_native', '2');
+delete_node
+-----------
+t          
+(1 row)
+
+step i_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step i_edge: SELECT gql.create_edge('gql_native', '1', '2', 'LINK'); <waiting ...>
+step d_commit: COMMIT;
+step i_edge: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step i_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql.nodes('gql_native')) AS nodes,
+         (SELECT count(*) FROM gql.edges('gql_native')) AS edges;
+
+nodes|edges
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: i_begin_rr i_edge d_begin_rr d_delete i_commit d_commit check
+step i_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step i_edge: SELECT gql.create_edge('gql_native', '1', '2', 'LINK');
+create_edge
+-----------
+         10
+(1 row)
+
+step d_begin_rr: BEGIN ISOLATION LEVEL REPEATABLE READ;
+step d_delete: SELECT gql.delete_node('gql_native', '2'); <waiting ...>
+step i_commit: COMMIT;
+step d_delete: <... completed>
+ERROR:  update or delete on table "nodes" violates RESTRICT setting of foreign key constraint "edge_target" on table "edges"
+step d_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql.nodes('gql_native')) AS nodes,
+         (SELECT count(*) FROM gql.edges('gql_native')) AS edges;
+
+nodes|edges
+-----+-----
+    2|    1
+(1 row)
+
+
+starting permutation: d_begin_ssi d_delete i_begin_ssi i_edge d_commit i_commit check
+step d_begin_ssi: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step d_delete: SELECT gql.delete_node('gql_native', '2');
+delete_node
+-----------
+t          
+(1 row)
+
+step i_begin_ssi: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step i_edge: SELECT gql.create_edge('gql_native', '1', '2', 'LINK'); <waiting ...>
+step d_commit: COMMIT;
+step i_edge: <... completed>
+ERROR:  could not serialize access due to concurrent delete
+step i_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql.nodes('gql_native')) AS nodes,
+         (SELECT count(*) FROM gql.edges('gql_native')) AS edges;
+
+nodes|edges
+-----+-----
+    1|    0
+(1 row)
+
+
+starting permutation: i_begin_ssi i_edge d_begin_ssi d_delete i_commit d_commit check
+step i_begin_ssi: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step i_edge: SELECT gql.create_edge('gql_native', '1', '2', 'LINK');
+create_edge
+-----------
+         10
+(1 row)
+
+step d_begin_ssi: BEGIN ISOLATION LEVEL SERIALIZABLE;
+step d_delete: SELECT gql.delete_node('gql_native', '2'); <waiting ...>
+step i_commit: COMMIT;
+step d_delete: <... completed>
+ERROR:  update or delete on table "nodes" violates RESTRICT setting of foreign key constraint "edge_target" on table "edges"
+step d_commit: COMMIT;
+step check: 
+  SELECT (SELECT count(*) FROM gql.nodes('gql_native')) AS nodes,
+         (SELECT count(*) FROM gql.edges('gql_native')) AS edges;
+
+nodes|edges
+-----+-----
+    2|    1
+(1 row)
+

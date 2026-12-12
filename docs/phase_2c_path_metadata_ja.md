@@ -139,7 +139,7 @@ GQL の配列リテラル構文は追加しない。
 保存エッジの向き、生存中／永続的なパスハンドルは含まない。
 呼出しを跨いで ID を保持・比較する場合はグラフの同一性も保持する。
 グラフ値、スキーマで型付けしたプロパティ、重み付き探索、
-グラフ固有の CBO／Custom Scan、SQL/PGQ はこの実装単位の対象外とする。
+グラフ固有の CBO／Custom Scan はこの実装単位の対象外とする。
 [Phase 2d](phase_2d_shortest_ja.md) では ALL／ANY SHORTEST selector を追加し、
 最小長／同長経路の選択を、パス情報フィルターも含む WHERE 節より前に適用する。
 [Phase 2e](phase_2e_mutations_ja.md) は別の書込み API で固定パターンの

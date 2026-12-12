@@ -53,6 +53,18 @@ false when either operand is false, even if the other is null.
 the original condition was false, not rows where it was unknown.
 `selectWhere_isNotTrue` proves that the original condition and its `IS NOT TRUE`
 test retain a combined bag cardinality equal to the input, including unknowns.
+It also proves the path mode hierarchy (`Mode.walk_admits`, `Mode.acyclic_implies_simple`,
+`Mode.simple_open_iff_acyclic`), label expression Boolean/De Morgan laws
+(`LabelExpr.conj_comm`, `LabelExpr.disj_comm`, `LabelExpr.conj_assoc`,
+`LabelExpr.disj_assoc`, `LabelExpr.neg_neg`, `LabelExpr.deMorgan_conj`,
+`LabelExpr.deMorgan_disj`), edge direction reversal symmetry
+(`Direction.flip_flip`, `Direction.connects_flip`, `EdgeAtom.matches_flip`),
+the `IW019`/`IW021` scalar type lattice (`ScalarType.commonType_idem`,
+`ScalarType.commonType_comm`, `ScalarType.commonType_assoc`,
+`ScalarType.commonType_numeric_closed`, `resolveCandidateType_append_nonnull`),
+and optimization equivalence laws (`repeatHops_add` for bounded hop splitting
+and `factorizedStarCount_eq_starMatchCount` for star-pattern degree-product
+counting).
 `PggqlFormalTests.lean` checks
 concrete expected results with `by decide` (no native evaluation needed).
 

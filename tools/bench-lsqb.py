@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from bench_read import compare, write_table
+from bench_read import compare, extract_tar_safely, safe_child_path, write_table
 
 
 HERE = Path(__file__).resolve().parent
@@ -81,17 +81,17 @@ def extract(work, archive, scale):
         url = "https://datasets.ldbcouncil.org/lsqb/" + name
         members = []
     if archive is None:
-        archive = work / name
+        archive = safe_child_path(work, name)
         subprocess.run(["curl", "-fsSL", "--retry", "2", "-o", str(archive), url], check=True)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != ARCHIVE_HASHES[scale]:
         raise ValueError(f"SHA-256 mismatch: {archive}")
-    subprocess.run(["tar", "-xf", str(archive), "-C", str(work), *members], check=True)
+    extract_tar_safely(archive, work, members)
     print(f"# archive={name} sha256={ARCHIVE_HASHES[scale]}")
-    return work / dataset
+    return safe_child_path(work, dataset)
 
 
 def id_rows(source, table, columns):
-    with (source / f"{table}.csv").open(encoding="utf-8", newline="") as stream:
+    with safe_child_path(source, f"{table}.csv").open(encoding="utf-8", newline="") as stream:
         reader = csv.reader(stream, delimiter="|")
         if next(reader, [])[:len(columns)] != list(columns):
             raise ValueError(f"unexpected column header for {table}")
@@ -248,5 +248,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"LSQB benchmark: {error}")

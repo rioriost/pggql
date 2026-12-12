@@ -127,6 +127,7 @@
 #include "storage/procarray.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/wait_event.h"
 
 /*
  * State associated with a rewrite operation. This is opaque to the user
@@ -696,8 +697,13 @@ raw_heap_insert(RewriteState state, HeapTuple tup)
 	}
 
 	/* And now we can insert the tuple into the page */
+#if PG_VERSION_NUM >= 190000
+	newoff = PageAddItem(page, heaptup->t_data, heaptup->t_len,
+						 InvalidOffsetNumber, false, true);
+#else
 	newoff = PageAddItem(page, (Item) heaptup->t_data, heaptup->t_len,
 						 InvalidOffsetNumber, false, true);
+#endif
 	if (newoff == InvalidOffsetNumber)
 		elog(ERROR, "failed to add tuple");
 

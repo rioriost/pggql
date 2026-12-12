@@ -151,8 +151,8 @@ Missing referenced parameters report `42000` before execution.
 The arrays are scoped to the graph argument: they do not carry a graph tag,
 properties, stored edge orientations or a live/durable path handle.
 Keep the graph identity when retaining or comparing these IDs across calls.
-Graph values, schema-typed properties, weighted search, graph-specific
-CBO/Custom Scan and SQL/PGQ remain outside this slice.
+Graph values, schema-typed properties, weighted search, and graph-specific
+CBO/Custom Scan remain outside this slice.
 [Phase 2d](phase_2d_shortest_en.md) adds ALL/ANY SHORTEST selectors;
 their minimum/tie selection precedes clause WHERE, including metadata filters.
 [Phase 2e](phase_2e_mutations_en.md) exposes fixed-pattern SET/REMOVE/DELETE

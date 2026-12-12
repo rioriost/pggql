@@ -10,7 +10,7 @@ distinguish target syntax from implemented features, avoid assuming that Table
 AMs automatically supply MVCC, and recognize the SQL parser integration boundary.
 The installed `native-v1` now provides dedicated physical record bodies, and
 Phase 2a provides a first experimental pattern/filter/projection IR. The full
-GQL/SQL-PGQ shared IR remains a target. These are not validated performance or
+GQL shared IR remains a target. These are not validated performance or
 standards-conformance claims. The scoped resolutions appear below.
 
 The original "approved baseline" wording contradicted the draft's actual

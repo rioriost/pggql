@@ -14,20 +14,32 @@
 #include "catalog/pg_db_role_setting.h"
 #include "catalog/pg_type_d.h"
 #include "executor/executor.h"
+#include "executor/nodeCustom.h"
 #include "executor/spi.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
+#include "nodes/extensible.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "nodes/params.h"
+#include "nodes/pathnodes.h"
+#include "nodes/plannodes.h"
 #include "nodes/supportnodes.h"
+#include "optimizer/clauses.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/pathnode.h"
+#include "optimizer/paths.h"
+#include "optimizer/restrictinfo.h"
 #include "parser/parse_oper.h"
 #include "parser/parser.h"
+#include "parser/parsetree.h"
 #include "port/pg_bswap.h"
+#include "rewrite/rowsecurity.h"
 #include "tcop/dest.h"
+#include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/datum.h"
@@ -43,6 +55,7 @@
 #include "utils/snapmgr.h"
 #include "utils/sortsupport.h"
 #include "utils/tuplesort.h"
+#include "utils/tuplestore.h"
 #include "utils/typcache.h"
 
 #include "../native/native.h"
@@ -69,6 +82,8 @@ static bool enable_shortest_bfs;
 static bool enable_shortest_layer_expand;
 static bool enable_fixed_cycle_count;
 static bool enable_fixed_leaf_count;
+static bool enable_custom_scan;
+static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
 static char *home_graph_setting;
 bool		gql_legacy_return_grouping;
 bool		gql_typed_open_graphs;
@@ -183,6 +198,479 @@ report_request_completion(int completion, const char *result_kind)
 			 errdetail_internal("Result: %s\nStatus: %s", result_kind, description)));
 }
 
+static bool
+rls_policy_applies_to_role(const RowSecurityPolicy *policy, Oid roleid)
+{
+	Datum	   *roles = (Datum *) ARR_DATA_PTR(policy->roles);
+	int			nroles = ARR_DIMS(policy->roles)[0];
+
+	for (int i = 0; i < nroles; i++)
+	{
+		Oid			polrole = DatumGetObjectId(roles[i]);
+
+		if (polrole == ACL_ID_PUBLIC || has_privs_of_role(roleid, polrole))
+			return true;
+	}
+	return false;
+}
+
+static bool
+rls_build_select_quals(Relation rel, Oid roleid, List **quals_out, bool *deny_all_out)
+{
+	List	   *permissive_quals = NIL;
+	List	   *restrictive_quals = NIL;
+	ListCell   *lc;
+
+	*quals_out = NIL;
+	*deny_all_out = false;
+	if (rel->rd_rsdesc == NULL)
+	{
+		*deny_all_out = true;
+		return true;
+	}
+
+	foreach(lc, rel->rd_rsdesc->policies)
+	{
+		RowSecurityPolicy *policy = (RowSecurityPolicy *) lfirst(lc);
+
+		if (policy->polcmd != '*' && policy->polcmd != ACL_SELECT_CHR)
+			continue;
+		if (!rls_policy_applies_to_role(policy, roleid))
+			continue;
+		if (policy->hassublinks)
+			return false;
+		if (policy->qual == NULL)
+			continue;
+		if (contain_subplans((Node *) policy->qual))
+			return false;
+		if (policy->permissive)
+			permissive_quals = lappend(permissive_quals, copyObject(policy->qual));
+		else
+			restrictive_quals = lappend(restrictive_quals, copyObject(policy->qual));
+	}
+
+	if (permissive_quals == NIL)
+	{
+		*deny_all_out = true;
+		return true;
+	}
+
+	if (list_length(permissive_quals) == 1)
+		*quals_out = lappend(restrictive_quals, linitial(permissive_quals));
+	else
+		*quals_out = lappend(restrictive_quals, make_orclause(permissive_quals));
+	return true;
+}
+
+bool
+gql_relation_rls_native_supported(Oid relid)
+{
+	int			rls_status;
+	Relation	rel;
+	List	   *quals = NIL;
+	bool		deny_all = false;
+	bool		supported;
+
+	if (!OidIsValid(relid))
+		return false;
+	rls_status = check_enable_rls(relid, InvalidOid, true);
+	if (rls_status == RLS_NONE)
+		return true;
+	if (rls_status == RLS_NONE_ENV)
+		return false;
+
+	rel = table_open(relid, AccessShareLock);
+	supported = rls_build_select_quals(rel, GetUserId(), &quals, &deny_all);
+	table_close(rel, AccessShareLock);
+	return supported;
+}
+
+bool
+gql_graph_rls_native_supported(const char *graph)
+{
+	Oid			nspid;
+	Oid			nodes_oid;
+	Oid			edges_oid;
+
+	if (graph == NULL)
+		return false;
+	nspid = get_namespace_oid(graph, true);
+	if (!OidIsValid(nspid))
+		return false;
+	nodes_oid = get_relname_relid("nodes", nspid);
+	edges_oid = get_relname_relid("edges", nspid);
+	if (!OidIsValid(nodes_oid) || !OidIsValid(edges_oid))
+		return false;
+	return gql_relation_rls_native_supported(nodes_oid) &&
+		gql_relation_rls_native_supported(edges_oid);
+}
+
+void
+gql_open_rls_filter(Relation rel, GqlRlsFilter *filter)
+{
+	int			rls_status;
+	List	   *quals = NIL;
+	bool		deny_all = false;
+
+	memset(filter, 0, sizeof(*filter));
+	if (rel == NULL)
+		return;
+	rls_status = check_enable_rls(RelationGetRelid(rel), InvalidOid, false);
+	if (rls_status != RLS_ENABLED)
+		return;
+
+	filter->active = true;
+	if (!rls_build_select_quals(rel, GetUserId(), &quals, &deny_all))
+		elog(ERROR, "unsupported sublink in native GQL RLS policy");
+	if (deny_all)
+	{
+		filter->deny_all = true;
+		return;
+	}
+
+	quals = (List *) expression_planner((Expr *) quals);
+	filter->estate = CreateExecutorState();
+	filter->econtext = GetPerTupleExprContext(filter->estate);
+	filter->qual = ExecPrepareQual(quals, filter->estate);
+}
+
+bool
+gql_eval_rls_slot(GqlRlsFilter *filter, TupleTableSlot *slot)
+{
+	bool		visible;
+
+	if (filter == NULL || !filter->active)
+		return true;
+	if (filter->deny_all)
+		return false;
+	if (filter->qual == NULL)
+		return true;
+
+	ResetExprContext(filter->econtext);
+	filter->econtext->ecxt_scantuple = slot;
+	visible = ExecQual(filter->qual, filter->econtext);
+	return visible;
+}
+
+void
+gql_close_rls_filter(GqlRlsFilter *filter)
+{
+	if (filter == NULL)
+		return;
+	if (filter->estate != NULL)
+	{
+		FreeExecutorState(filter->estate);
+		filter->estate = NULL;
+	}
+	memset(filter, 0, sizeof(*filter));
+}
+
+typedef struct GqlGraphScanState
+{
+	CustomScanState css;
+	TableScanDesc scan;
+} GqlGraphScanState;
+
+static Plan *gql_PlanCustomPath(PlannerInfo *root, RelOptInfo *rel,
+								CustomPath *best_path, List *tlist,
+								List *clauses, List *custom_plans);
+static Node *gql_CreateCustomScanState(CustomScan *cscan);
+static void gql_BeginCustomScan(CustomScanState *node, EState *estate, int eflags);
+static TupleTableSlot *gql_ExecCustomScan(CustomScanState *node);
+static void gql_EndCustomScan(CustomScanState *node);
+static void gql_ReScanCustomScan(CustomScanState *node);
+static Size gql_EstimateDSMCustomScan(CustomScanState *node, ParallelContext *pcxt);
+static void gql_InitializeDSMCustomScan(CustomScanState *node, ParallelContext *pcxt,
+										void *coordinate);
+static void gql_ReInitializeDSMCustomScan(CustomScanState *node, ParallelContext *pcxt,
+										  void *coordinate);
+static void gql_InitializeWorkerCustomScan(CustomScanState *node, shm_toc *toc,
+										   void *coordinate);
+static void gql_ExplainCustomScan(CustomScanState *node, List *ancestors,
+								  ExplainState *es);
+
+static const CustomPathMethods gql_graph_path_methods = {
+	.CustomName = "GqlGraphScan",
+	.PlanCustomPath = gql_PlanCustomPath,
+};
+
+static const CustomScanMethods gql_graph_scan_methods = {
+	.CustomName = "GqlGraphScan",
+	.CreateCustomScanState = gql_CreateCustomScanState,
+};
+
+static const CustomExecMethods gql_graph_exec_methods = {
+	.CustomName = "GqlGraphScan",
+	.BeginCustomScan = gql_BeginCustomScan,
+	.ExecCustomScan = gql_ExecCustomScan,
+	.EndCustomScan = gql_EndCustomScan,
+	.ReScanCustomScan = gql_ReScanCustomScan,
+	.EstimateDSMCustomScan = gql_EstimateDSMCustomScan,
+	.InitializeDSMCustomScan = gql_InitializeDSMCustomScan,
+	.ReInitializeDSMCustomScan = gql_ReInitializeDSMCustomScan,
+	.InitializeWorkerCustomScan = gql_InitializeWorkerCustomScan,
+	.ExplainCustomScan = gql_ExplainCustomScan,
+};
+
+static Plan *
+gql_PlanCustomPath(PlannerInfo *root pg_attribute_unused(), RelOptInfo *rel,
+				   CustomPath *best_path, List *tlist,
+				   List *clauses, List *custom_plans)
+{
+	CustomScan *cscan = makeNode(CustomScan);
+
+	cscan->scan.scanrelid = rel->relid;
+	cscan->scan.plan.targetlist = tlist;
+	cscan->scan.plan.qual = extract_actual_clauses(clauses, false);
+	cscan->flags = best_path->flags;
+	cscan->custom_plans = custom_plans;
+	cscan->custom_exprs = NIL;
+	cscan->custom_private = best_path->custom_private;
+	cscan->custom_scan_tlist = NIL;
+	cscan->custom_relids = rel->relids;
+	cscan->methods = &gql_graph_scan_methods;
+	return &cscan->scan.plan;
+}
+
+static Node *
+gql_CreateCustomScanState(CustomScan *cscan pg_attribute_unused())
+{
+	GqlGraphScanState *state = (GqlGraphScanState *) newNode(sizeof(GqlGraphScanState),
+															 T_CustomScanState);
+
+	state->css.methods = &gql_graph_exec_methods;
+	state->css.slotOps = &GqlTTSOps;
+	state->scan = NULL;
+	return (Node *) state;
+}
+
+static void
+gql_BeginCustomScan(CustomScanState *node, EState *estate pg_attribute_unused(),
+					int eflags pg_attribute_unused())
+{
+	GqlGraphScanState *state = (GqlGraphScanState *) node;
+
+	state->scan = NULL;
+}
+
+static TupleTableSlot *
+gql_GraphScanNext(ScanState *node)
+{
+	GqlGraphScanState *state = (GqlGraphScanState *) node;
+	TableScanDesc scan = state->scan;
+	EState	   *estate = node->ps.state;
+	TupleTableSlot *slot = node->ss_ScanTupleSlot;
+
+	if (scan == NULL)
+	{
+		scan = gql_table_beginscan(node->ss_currentRelation,
+								   estate->es_snapshot, 0, NULL);
+		state->scan = scan;
+	}
+	if (table_scan_getnextslot(scan, estate->es_direction, slot))
+		return slot;
+	return ExecClearTuple(slot);
+}
+
+static bool
+gql_GraphScanRecheck(ScanState *node pg_attribute_unused(),
+					 TupleTableSlot *slot pg_attribute_unused())
+{
+	return true;
+}
+
+static TupleTableSlot *
+gql_ExecCustomScan(CustomScanState *node)
+{
+	return ExecScan(&node->ss,
+					gql_GraphScanNext,
+					gql_GraphScanRecheck);
+}
+
+static void
+gql_EndCustomScan(CustomScanState *node)
+{
+	GqlGraphScanState *state = (GqlGraphScanState *) node;
+
+	if (state->scan != NULL)
+	{
+		table_endscan(state->scan);
+		state->scan = NULL;
+	}
+}
+
+static void
+gql_ReScanCustomScan(CustomScanState *node)
+{
+	GqlGraphScanState *state = (GqlGraphScanState *) node;
+	EState	   *estate = node->ss.ps.state;
+
+	if (state->scan != NULL)
+	{
+		if (!node->ss.ps.plan->parallel_aware)
+			table_rescan(state->scan, NULL);
+	}
+	else if (!node->ss.ps.plan->parallel_aware)
+	{
+		state->scan = gql_table_beginscan(node->ss.ss_currentRelation,
+										  estate->es_snapshot, 0, NULL);
+	}
+	ExecScanReScan(&node->ss);
+}
+
+static Size
+gql_EstimateDSMCustomScan(CustomScanState *node, ParallelContext *pcxt pg_attribute_unused())
+{
+	EState	   *estate = node->ss.ps.state;
+
+	return table_parallelscan_estimate(node->ss.ss_currentRelation,
+									   estate->es_snapshot);
+}
+
+static void
+gql_InitializeDSMCustomScan(CustomScanState *node, ParallelContext *pcxt pg_attribute_unused(),
+							void *coordinate)
+{
+	GqlGraphScanState *state = (GqlGraphScanState *) node;
+	EState	   *estate = node->ss.ps.state;
+	ParallelTableScanDesc pscan = (ParallelTableScanDesc) coordinate;
+
+	table_parallelscan_initialize(node->ss.ss_currentRelation,
+								  pscan, estate->es_snapshot);
+	state->scan = gql_table_beginscan_parallel(node->ss.ss_currentRelation, pscan);
+}
+
+static void
+gql_ReInitializeDSMCustomScan(CustomScanState *node, ParallelContext *pcxt pg_attribute_unused(),
+							  void *coordinate)
+{
+	ParallelTableScanDesc pscan = (ParallelTableScanDesc) coordinate;
+
+	table_parallelscan_reinitialize(node->ss.ss_currentRelation, pscan);
+}
+
+static void
+gql_InitializeWorkerCustomScan(CustomScanState *node, shm_toc *toc pg_attribute_unused(),
+							   void *coordinate)
+{
+	GqlGraphScanState *state = (GqlGraphScanState *) node;
+	ParallelTableScanDesc pscan = (ParallelTableScanDesc) coordinate;
+
+	state->scan = gql_table_beginscan_parallel(node->ss.ss_currentRelation, pscan);
+}
+
+static void
+gql_ExplainCustomScan(CustomScanState *node pg_attribute_unused(),
+					  List *ancestors pg_attribute_unused(),
+					  ExplainState *es pg_attribute_unused())
+{
+}
+
+static void
+gql_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
+					 Index rti, RangeTblEntry *rte)
+{
+	Path	   *seq_path = NULL;
+	Path	   *partial_seq_path = NULL;
+	Oid			relnamespace;
+	ListCell   *lc;
+
+	if (prev_set_rel_pathlist_hook != NULL)
+		prev_set_rel_pathlist_hook(root, rel, rti, rte);
+
+	if (!enable_custom_scan || !enable_seqscan)
+		return;
+	if (root->parse == NULL || root->parse->commandType != CMD_SELECT ||
+		root->rowMarks != NIL)
+		return;
+	if (rel->reloptkind != RELOPT_BASEREL || rte->rtekind != RTE_RELATION ||
+		rte->relkind != RELKIND_RELATION || rte->rellockmode != AccessShareLock ||
+		rte->inh || rte->tablesample != NULL)
+		return;
+	{
+		Relation	table_rel = table_open(rte->relid, NoLock);
+		bool		is_native_am = (table_rel->rd_tableam == gql_GetHeapamTableAmRoutine());
+
+		table_close(table_rel, NoLock);
+		if (!is_native_am)
+			return;
+	}
+	relnamespace = get_rel_namespace(rte->relid);
+	if (!OidIsValid(relnamespace) ||
+		!OidIsValid(get_relname_relid("_graph", relnamespace)))
+		return;
+
+	foreach(lc, rel->pathlist)
+	{
+		Path	   *subpath = (Path *) lfirst(lc);
+
+		if (subpath->pathtype == T_SeqScan && subpath->param_info == NULL)
+		{
+			seq_path = subpath;
+			break;
+		}
+	}
+	if (seq_path != NULL)
+	{
+		CustomPath *cpath = makeNode(CustomPath);
+
+		cpath->path.pathtype = T_CustomScan;
+		cpath->path.parent = rel;
+		cpath->path.pathtarget = rel->reltarget;
+		cpath->path.param_info = NULL;
+		cpath->path.parallel_aware = false;
+		cpath->path.parallel_safe = rel->consider_parallel;
+		cpath->path.parallel_workers = 0;
+		cpath->path.rows = seq_path->rows;
+		cpath->path.startup_cost = seq_path->startup_cost;
+		cpath->path.total_cost = seq_path->total_cost * 0.98;
+		cpath->path.pathkeys = NIL;
+		cpath->flags = CUSTOMPATH_SUPPORT_PROJECTION;
+		cpath->custom_paths = NIL;
+		cpath->custom_restrictinfo = NIL;
+		cpath->custom_private = NIL;
+		cpath->methods = &gql_graph_path_methods;
+		add_path(rel, (Path *) cpath);
+	}
+
+	if (rel->consider_parallel && rel->lateral_relids == NULL)
+	{
+		foreach(lc, rel->partial_pathlist)
+		{
+			Path	   *psub = (Path *) lfirst(lc);
+
+			if (psub->pathtype == T_SeqScan && psub->param_info == NULL &&
+				psub->parallel_aware)
+			{
+				partial_seq_path = psub;
+				break;
+			}
+		}
+		if (partial_seq_path != NULL)
+		{
+			CustomPath *pcpath = makeNode(CustomPath);
+
+			pcpath->path.pathtype = T_CustomScan;
+			pcpath->path.parent = rel;
+			pcpath->path.pathtarget = rel->reltarget;
+			pcpath->path.param_info = NULL;
+			pcpath->path.parallel_aware = true;
+			pcpath->path.parallel_safe = rel->consider_parallel;
+			pcpath->path.parallel_workers = partial_seq_path->parallel_workers;
+			pcpath->path.rows = partial_seq_path->rows;
+			pcpath->path.startup_cost = partial_seq_path->startup_cost;
+			pcpath->path.total_cost = partial_seq_path->total_cost * 0.98;
+			pcpath->path.pathkeys = NIL;
+			pcpath->flags = CUSTOMPATH_SUPPORT_PROJECTION;
+			pcpath->custom_paths = NIL;
+			pcpath->custom_restrictinfo = NIL;
+			pcpath->custom_private = NIL;
+			pcpath->methods = &gql_graph_path_methods;
+			add_partial_path(rel, (Path *) pcpath);
+		}
+	}
+}
+
 void
 gql_init_query(void)
 {
@@ -206,6 +694,13 @@ gql_init_query(void)
 							 "Allows automatic leaf optimizations for eligible fixed-pattern GQL counts.",
 							 NULL, &enable_fixed_leaf_count, true, PGC_USERSET, 0,
 							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_gql.enable_custom_scan",
+							 "Enables GqlGraphScan custom scan paths (including parallel custom scans) on native graph tables.",
+							 NULL, &enable_custom_scan, true, PGC_USERSET, 0,
+							 NULL, NULL, NULL);
+	RegisterCustomScanMethods(&gql_graph_scan_methods);
+	prev_set_rel_pathlist_hook = set_rel_pathlist_hook;
+	set_rel_pathlist_hook = gql_set_rel_pathlist;
 	DefineCustomBoolVariable("pg_gql.legacy_return_grouping",
 							 "Implicitly groups read RETURN items containing vertical aggregates in direct SQL GQL queries.",
 							 "This setting does not affect gql.request.",
@@ -680,7 +1175,7 @@ get_cached_spi_plan(const GqlQueryPlan *plan, const char *sql, int first, int co
 static Portal
 open_query_cursor(GqlQueryPlan *plan, const char *sql, int first, int count)
 {
-	Portal		portal;
+	Portal volatile portal = NULL;
 	SPIPlanPtr	cached = get_cached_spi_plan(plan, sql, first, count);
 	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
 
@@ -1277,7 +1772,7 @@ gql_run_exists_values(const GqlExistsFragment *fragment, const Datum *fields,
 	Datum	   *values;
 	char	   *nulls;
 	bool		isnull;
-	bool		hit;
+	volatile bool hit = false;
 	int			guc_level;
 
 	if (fragment->occurrence_arg < 1 || fragment->occurrence_arg >= fragment->first_capture ||
@@ -1505,7 +2000,7 @@ typedef struct GqlResultReceiver
 } GqlResultReceiver;
 
 static void
-result_receiver_startup(DestReceiver *self, int operation, TupleDesc typeinfo)
+result_receiver_startup(DestReceiver *self, int operation pg_attribute_unused(), TupleDesc typeinfo)
 {
 	GqlResultReceiver *receiver = (GqlResultReceiver *) self;
 
@@ -1550,7 +2045,7 @@ result_receiver_receive(TupleTableSlot *slot, DestReceiver *self)
 }
 
 static void
-result_receiver_noop(DestReceiver *self)
+result_receiver_noop(DestReceiver *self pg_attribute_unused())
 {
 }
 
@@ -1599,7 +2094,7 @@ stream_result_rows(GqlQueryPlan *plan, const char *sql, int first, int count,
 	};
 	SPIPlanPtr	cached = get_cached_spi_plan(plan, sql, first, count);
 	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
-	int			rc;
+	volatile int rc = 0;
 
 	PG_TRY();
 	{
@@ -2142,6 +2637,14 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 	count_context = AllocSetContextCreate(caller_context, "GQL fixed count",
 										  ALLOCSET_DEFAULT_SIZES);
 	MemoryContextSwitchTo(count_context);
+	{
+		GqlRlsFilter nodes_rls = {0};
+		GqlRlsFilter edges_rls = {0};
+
+		gql_open_rls_filter(nodes_rel, &nodes_rls);
+		gql_open_rls_filter(edges_rel, &edges_rls);
+		if (nodes_rls.active || edges_rls.active)
+			elog(DEBUG2, "GQL executed native RLS fixed count");
 
 	mask_cap = Max((int64) nodes_rel->rd_rel->reltuples + 1024, (int64) 65536);
 	if (mask_cap > GQL_DIRECT_COUNT_MAX_ID + 1)
@@ -2154,8 +2657,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 	}
 
 	slot = table_slot_create(nodes_rel, NULL);
-	scan = table_beginscan(nodes_rel, snapshot, 0, NULL);
-	if (nodes_rel->rd_tableam == gql_GetHeapamTableAmRoutine())
+	scan = gql_table_beginscan(nodes_rel, snapshot, 0, NULL);
+	if (nodes_rel->rd_tableam == gql_GetHeapamTableAmRoutine() && !nodes_rls.active)
 	{
 		HeapTuple	ntup;
 		uint32		ntick = 0;
@@ -2364,6 +2867,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 		uint16		mask = 0x01;
 
 		CHECK_FOR_INTERRUPTS();
+		if (nodes_rls.active && !gql_eval_rls_slot(&nodes_rls, slot))
+			continue;
 		has_view = gql_native_slot_record_view(slot, &view);
 		if (has_view)
 			id = view.id;
@@ -2551,6 +3056,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 
 	if (overflow_id)
 	{
+		gql_close_rls_filter(&edges_rls);
+		gql_close_rls_filter(&nodes_rls);
 		table_close(edges_rel, AccessShareLock);
 		table_close(nodes_rel, AccessShareLock);
 		MemoryContextSwitchTo(caller_context);
@@ -2582,8 +3089,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 			GqlLeafAnchorItem *items;
 
 			slot = table_slot_create(edges_rel, NULL);
-			scan = table_beginscan(edges_rel, snapshot, 0, NULL);
-			if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine())
+			scan = gql_table_beginscan(edges_rel, snapshot, 0, NULL);
+			if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine() && !edges_rls.active)
 			{
 				HeapTuple	etup;
 				uint32		etick = 0;
@@ -2730,6 +3237,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 				int64		target;
 
 				CHECK_FOR_INTERRUPTS();
+				if (edges_rls.active && !gql_eval_rls_slot(&edges_rls, slot))
+					continue;
 				if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
 										  &raw_label, &detoasted))
 					continue;
@@ -2954,6 +3463,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 			}
 		}
 
+		gql_close_rls_filter(&edges_rls);
+		gql_close_rls_filter(&nodes_rls);
 		table_close(edges_rel, AccessShareLock);
 		table_close(nodes_rel, AccessShareLock);
 		MemoryContextSwitchTo(caller_context);
@@ -2994,8 +3505,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 		uint32	   *hub_counts = palloc_array(uint32, (Size) hub_cap * nspokes);
 
 		slot = table_slot_create(edges_rel, NULL);
-		scan = table_beginscan(edges_rel, snapshot, 0, NULL);
-		if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine())
+		scan = gql_table_beginscan(edges_rel, snapshot, 0, NULL);
+		if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine() && !edges_rls.active)
 		{
 			HeapTuple	etup;
 			uint32		etick = 0;
@@ -3090,6 +3601,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 			bool		endpoints_loaded = false;
 
 			CHECK_FOR_INTERRUPTS();
+			if (edges_rls.active && !gql_eval_rls_slot(&edges_rls, slot))
+				continue;
 			if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
 									  &raw_label, &detoasted))
 				continue;
@@ -3186,8 +3699,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 		}
 
 		slot = table_slot_create(edges_rel, NULL);
-		scan = table_beginscan(edges_rel, snapshot, 0, NULL);
-		if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine())
+		scan = gql_table_beginscan(edges_rel, snapshot, 0, NULL);
+		if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine() && !edges_rls.active)
 		{
 			HeapTuple	etup;
 			uint32		etick = 0;
@@ -3284,6 +3797,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 			bool		endpoints_loaded = false;
 
 			CHECK_FOR_INTERRUPTS();
+			if (edges_rls.active && !gql_eval_rls_slot(&edges_rls, slot))
+				continue;
 			if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
 									  &raw_label, &detoasted))
 				continue;
@@ -3413,8 +3928,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 		}
 
 		slot = table_slot_create(edges_rel, NULL);
-		scan = table_beginscan(edges_rel, snapshot, 0, NULL);
-		if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine())
+		scan = gql_table_beginscan(edges_rel, snapshot, 0, NULL);
+		if (edges_rel->rd_tableam == gql_GetHeapamTableAmRoutine() && !edges_rls.active)
 		{
 			HeapTuple	etup;
 			uint32		etick = 0;
@@ -3545,6 +4060,8 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 			int64		target;
 
 			CHECK_FOR_INTERRUPTS();
+			if (edges_rls.active && !gql_eval_rls_slot(&edges_rls, slot))
+				continue;
 			if (!read_edge_scan_label(slot, &view, &has_view, &label_ptr, &label_len,
 									  &raw_label, &detoasted))
 				continue;
@@ -3725,10 +4242,13 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 		}
 	}
 
+	gql_close_rls_filter(&edges_rls);
+	gql_close_rls_filter(&nodes_rls);
 	table_close(edges_rel, AccessShareLock);
 	table_close(nodes_rel, AccessShareLock);
 	MemoryContextSwitchTo(caller_context);
 	MemoryContextDelete(count_context);
+	}
 
 	total = (int64) sum;
 	check_row_bound(1, output->page.max_rows);
@@ -3756,7 +4276,7 @@ typedef struct GqlPathReceiver
 } GqlPathReceiver;
 
 static void
-path_receiver_startup(DestReceiver *self, int operation, TupleDesc typeinfo)
+path_receiver_startup(DestReceiver *self, int operation pg_attribute_unused(), TupleDesc typeinfo)
 {
 	GqlPathReceiver *receiver = (GqlPathReceiver *) self;
 
@@ -3836,7 +4356,7 @@ stream_path_rows(GqlQueryPlan *plan, int count, GqlQueryOutput *output, MemoryCo
 		plan->unrolled_sql : plan->sql;
 	SPIPlanPtr	cached = get_cached_spi_plan(plan, sql, 0, count);
 	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
-	int			rc;
+	volatile int rc = 0;
 
 	PG_TRY();
 	{
@@ -4301,7 +4821,7 @@ stop_mutations(DestReceiver *self)
 }
 
 static void
-destroy_mutations(DestReceiver *self)
+destroy_mutations(DestReceiver *self pg_attribute_unused())
 {
 }
 
@@ -5681,6 +6201,9 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 			TupleDescInitEntry(result_desc, column, NULL, expr->type, -1, 0);
 			TupleDescInitEntryCollation(result_desc, column, projection_collation(expr));
 		}
+#if PG_VERSION_NUM >= 190000
+		TupleDescFinalize(result_desc);
+#endif
 		output.page.store = tuplestore_begin_heap(false, false, work_mem);
 		MemoryContextSwitchTo(old_context);
 	}
@@ -5788,6 +6311,10 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 															  ALLOCSET_SMALL_SIZES);
 			}
 		}
+#if PG_VERSION_NUM >= 190000
+	if (plan->result_sql != NULL)
+		TupleDescFinalize(output.desc);
+#endif
 
 	output.page.window = plan->window;
 	output.page.max_rows = max_rows;

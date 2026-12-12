@@ -3,14 +3,46 @@
 import csv
 import json
 import os
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
 from collections import Counter
 
 
+def safe_child_path(directory, filename):
+    base = Path(directory).resolve()
+    if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+        raise ValueError(f"unsafe relative file name: {filename}")
+    target = (base / filename).resolve()
+    if not target.is_relative_to(base):
+        raise ValueError(f"path escapes base directory: {filename}")
+    return target
+
+
+def extract_tar_safely(archive, destination, extra_args=()):
+    base = Path(destination).resolve()
+    listing = subprocess.run(
+        ["tar", "-tf", str(archive)],
+        check=True,
+        text=True,
+        encoding="utf-8",
+        stdout=subprocess.PIPE,
+    )
+    for raw_member in listing.stdout.splitlines():
+        member = PurePosixPath(raw_member)
+        if member.is_absolute() or ".." in member.parts:
+            raise ValueError(f"unsafe archive member path in {archive}: {raw_member}")
+        if not (base / member).resolve().is_relative_to(base):
+            raise ValueError(f"archive member escapes destination in {archive}: {raw_member}")
+    subprocess.run(
+        ["tar", "--no-same-owner", "--no-same-permissions", "-xf", str(archive), "-C", str(base), *extra_args],
+        check=True,
+    )
+
+
 def write_table(directory, name, columns, rows):
-    with (directory / f"{name}.csv").open("w", encoding="utf-8", newline="") as stream:
+    with safe_child_path(directory, f"{name}.csv").open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(columns)
         writer.writerows(rows)

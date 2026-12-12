@@ -52,16 +52,25 @@
 #include "catalog/pg_database.h"
 #include "catalog/pg_database_d.h"
 #include "commands/vacuum.h"
+#if PG_VERSION_NUM >= 190000
+#include "executor/instrument_node.h"
+#endif
 #include "pgstat.h"
 #include "port/pg_bitutils.h"
 #include "storage/lmgr.h"
+#include "storage/lock.h"
 #include "storage/predicate.h"
+#include "storage/proc.h"
 #include "storage/procarray.h"
 #include "utils/datum.h"
 #include "utils/injection_point.h"
 #include "utils/inval.h"
 #include "utils/spccache.h"
 #include "utils/syscache.h"
+
+#if PG_VERSION_NUM >= 190000
+#define visibilitymap_clear_locked visibilitymap_clear
+#endif
 
 
 static HeapTuple heap_prepare_insert(Relation relation, HeapTuple tup,
@@ -230,7 +239,7 @@ static const int MultiXactStatusLock[MaxMultiXactStatus + 1] =
  * Check that we have a valid snapshot if we might need TOAST access.
  */
 static inline void
-AssertHasSnapshotForToast(Relation rel)
+AssertHasSnapshotForToast(Relation rel pg_attribute_unused())
 {
 #ifdef USE_ASSERT_CHECKING
 
@@ -257,9 +266,9 @@ AssertHasSnapshotForToast(Relation rel)
  * block the caller wants from the read stream or InvalidBlockNumber when done.
  */
 static BlockNumber
-heap_scan_stream_read_next_parallel(ReadStream *stream,
+heap_scan_stream_read_next_parallel(ReadStream *stream pg_attribute_unused(),
 									void *callback_private_data,
-									void *per_buffer_data)
+									void *per_buffer_data pg_attribute_unused())
 {
 	HeapScanDesc scan = (HeapScanDesc) callback_private_data;
 
@@ -269,9 +278,17 @@ heap_scan_stream_read_next_parallel(ReadStream *stream,
 	if (unlikely(!scan->rs_inited))
 	{
 		/* parallel scan */
+#if PG_VERSION_NUM >= 190000
+		table_block_parallelscan_startblock_init(scan->rs_base.rs_rd,
+												 scan->rs_parallelworkerdata,
+												 (ParallelBlockTableScanDesc) scan->rs_base.rs_parallel,
+												 scan->rs_startblock,
+												 scan->rs_numblocks);
+#else
 		table_block_parallelscan_startblock_init(scan->rs_base.rs_rd,
 												 scan->rs_parallelworkerdata,
 												 (ParallelBlockTableScanDesc) scan->rs_base.rs_parallel);
+#endif
 
 		/* may return InvalidBlockNumber if there are no more blocks */
 		scan->rs_prefetch_block = table_block_parallelscan_nextpage(scan->rs_base.rs_rd,
@@ -295,9 +312,9 @@ heap_scan_stream_read_next_parallel(ReadStream *stream,
  * InvalidBlockNumber when done.
  */
 static BlockNumber
-heap_scan_stream_read_next_serial(ReadStream *stream,
+heap_scan_stream_read_next_serial(ReadStream *stream pg_attribute_unused(),
 								  void *callback_private_data,
-								  void *per_buffer_data)
+								  void *per_buffer_data pg_attribute_unused())
 {
 	HeapScanDesc scan = (HeapScanDesc) callback_private_data;
 
@@ -320,7 +337,7 @@ heap_scan_stream_read_next_serial(ReadStream *stream,
  * InvalidBlockNumber when done.
  */
 static BlockNumber
-bitmapheap_stream_read_next(ReadStream *pgsr, void *private_data,
+bitmapheap_stream_read_next(ReadStream *pgsr pg_attribute_unused(), void *private_data,
 							void *per_buffer_data)
 {
 	TBMIterateResult *tbmres = per_buffer_data;
@@ -582,7 +599,12 @@ heap_prepare_pagescan(TableScanDesc sscan)
 	/*
 	 * Prune and repair fragmentation for the whole page, if possible.
 	 */
+#if PG_VERSION_NUM >= 190000
+	heap_page_prune_opt(scan->rs_base.rs_rd, buffer, &scan->rs_vmbuffer,
+						(scan->rs_base.rs_flags & SO_HINT_REL_READ_ONLY) != 0);
+#else
 	heap_page_prune_opt(scan->rs_base.rs_rd, buffer);
+#endif
 
 	/*
 	 * We must hold share lock on the buffer content while examining tuple
@@ -1151,6 +1173,9 @@ heap_beginscan(Relation relation, Snapshot snapshot,
 	scan->rs_base.rs_parallel = parallel_scan;
 	scan->rs_strategy = NULL;	/* set in initscan */
 	scan->rs_cbuf = InvalidBuffer;
+#if PG_VERSION_NUM >= 190000
+	scan->rs_vmbuffer = InvalidBuffer;
+#endif
 
 	/*
 	 * Disable page-at-a-time mode if it's not a MVCC-safe snapshot.
@@ -1319,6 +1344,10 @@ heap_endscan(TableScanDesc sscan)
 	 */
 	if (BufferIsValid(scan->rs_cbuf))
 		ReleaseBuffer(scan->rs_cbuf);
+#if PG_VERSION_NUM >= 190000
+	if (BufferIsValid(scan->rs_vmbuffer))
+		ReleaseBuffer(scan->rs_vmbuffer);
+#endif
 
 	/*
 	 * Must free the read stream before freeing the BufferAccessStrategy.
@@ -2088,9 +2117,15 @@ ReleaseBulkInsertStatePin(BulkInsertState bistate)
  * stored.  But note that any toasting of fields within the tuple data is NOT
  * reflected into *tup.
  */
+#if PG_VERSION_NUM >= 190000
+void
+heap_insert(Relation relation, HeapTuple tup, CommandId cid,
+			uint32 options, BulkInsertState bistate)
+#else
 void
 heap_insert(Relation relation, HeapTuple tup, CommandId cid,
 			int options, BulkInsertState bistate)
+#endif
 {
 	TransactionId xid = GetCurrentTransactionId();
 	HeapTuple	heaptup;
@@ -2393,9 +2428,15 @@ heap_multi_insert_pages(HeapTuple *heaptuples, int done, int ntuples, Size saveF
  * Note: this leaks memory into the current memory context. You can create a
  * temporary context before calling this, if that's a problem.
  */
+#if PG_VERSION_NUM >= 190000
+void
+heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
+				  CommandId cid, uint32 options, BulkInsertState bistate)
+#else
 void
 heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 				  CommandId cid, int options, BulkInsertState bistate)
+#endif
 {
 	TransactionId xid = GetCurrentTransactionId();
 	HeapTuple  *heaptuples;
@@ -2517,6 +2558,10 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 			LockBuffer(vmbuffer, BUFFER_LOCK_EXCLUSIVE);
 			clear_all_visible = true;
 		}
+#if PG_VERSION_NUM >= 190000
+		else if (all_frozen_set)
+			LockBuffer(vmbuffer, BUFFER_LOCK_EXCLUSIVE);
+#endif
 
 		/* NO EREPORT(ERROR) from here till changes are logged */
 		START_CRIT_SECTION();
@@ -2570,7 +2615,16 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 			PageClearAllVisible(page);
 		}
 		else if (all_frozen_set)
+		{
 			PageSetAllVisible(page);
+#if PG_VERSION_NUM >= 190000
+			PageClearPrunable(page);
+			visibilitymap_set(BufferGetBlockNumber(buffer), vmbuffer,
+							  VISIBILITYMAP_ALL_VISIBLE | VISIBILITYMAP_ALL_FROZEN,
+							  relation->rd_locator);
+			vmbuffer_modified = true;
+#endif
+		}
 
 		/*
 		 * XXX Should we set PageSetPrunable on this page ? See heap_insert()
@@ -2700,6 +2754,10 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 
 		END_CRIT_SECTION();
 
+#if PG_VERSION_NUM >= 190000
+		if (clear_all_visible || all_frozen_set)
+			LockBuffer(vmbuffer, BUFFER_LOCK_UNLOCK);
+#else
 		/*
 		 * We locked vmbuffer if clear_all_visible was true regardless of
 		 * whether or not we ended up modifying the vmbuffer.
@@ -2726,6 +2784,7 @@ heap_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
 							  InvalidTransactionId,
 							  VISIBILITYMAP_ALL_VISIBLE | VISIBILITYMAP_ALL_FROZEN);
 		}
+#endif
 
 		UnlockReleaseBuffer(buffer);
 		ndone += nthispage;
@@ -2846,11 +2905,22 @@ xmax_infomask_changed(uint16 new_infomask, uint16 old_infomask)
  * only for TM_SelfModified, since we cannot obtain cmax from a combo CID
  * generated by another transaction).
  */
+#if PG_VERSION_NUM >= 190000
+TM_Result
+heap_delete(Relation relation, const ItemPointerData *tid_in,
+			CommandId cid, uint32 options, Snapshot crosscheck, bool wait,
+			TM_FailureData *tmfd)
+{
+	ItemPointerData tid_data = *tid_in;
+	ItemPointer tid = &tid_data;
+	bool		changingPart = (options & TABLE_DELETE_CHANGING_PARTITION) != 0;
+#else
 TM_Result
 heap_delete(Relation relation, ItemPointer tid,
 			CommandId cid, Snapshot crosscheck, bool wait,
 			TM_FailureData *tmfd, bool changingPart)
 {
+#endif
 	TM_Result	result;
 	TransactionId xid = GetCurrentTransactionId();
 	ItemId		lp;
@@ -3293,6 +3363,18 @@ l1:
  * on the relation associated with the tuple).  Any failure is reported
  * via ereport().
  */
+#if PG_VERSION_NUM >= 190000
+void
+simple_heap_delete(Relation relation, const ItemPointerData *tid)
+{
+	TM_Result	result;
+	TM_FailureData tmfd;
+
+	result = heap_delete(relation, tid,
+						 GetCurrentCommandId(true), 0, InvalidSnapshot,
+						 true /* wait for commit */ ,
+						 &tmfd);
+#else
 void
 simple_heap_delete(Relation relation, ItemPointer tid)
 {
@@ -3303,6 +3385,7 @@ simple_heap_delete(Relation relation, ItemPointer tid)
 						 GetCurrentCommandId(true), InvalidSnapshot,
 						 true /* wait for commit */ ,
 						 &tmfd, false /* changingPart */ );
+#endif
 	switch (result)
 	{
 		case TM_SelfModified:
@@ -3339,12 +3422,24 @@ simple_heap_delete(Relation relation, ItemPointer tid)
  * only for TM_SelfModified, since we cannot obtain cmax from a combo CID
  * generated by another transaction).
  */
+#if PG_VERSION_NUM >= 190000
+TM_Result
+heap_update(Relation relation, const ItemPointerData *otid_in, HeapTuple newtup,
+			CommandId cid, uint32 options pg_attribute_unused(),
+			Snapshot crosscheck, bool wait,
+			TM_FailureData *tmfd, LockTupleMode *lockmode,
+			TU_UpdateIndexes *update_indexes)
+{
+	ItemPointerData otid_data = *otid_in;
+	ItemPointer otid = &otid_data;
+#else
 TM_Result
 heap_update(Relation relation, ItemPointer otid, HeapTuple newtup,
 			CommandId cid, Snapshot crosscheck, bool wait,
 			TM_FailureData *tmfd, LockTupleMode *lockmode,
 			TU_UpdateIndexes *update_indexes)
 {
+#endif
 	TM_Result	result;
 	TransactionId xid = GetCurrentTransactionId();
 	Bitmapset  *hot_attrs;
@@ -4730,6 +4825,20 @@ HeapDetermineColumnsInfo(Relation relation,
  * on the relation associated with the tuple).  Any failure is reported
  * via ereport().
  */
+#if PG_VERSION_NUM >= 190000
+void
+simple_heap_update(Relation relation, const ItemPointerData *otid, HeapTuple tup,
+				   TU_UpdateIndexes *update_indexes)
+{
+	TM_Result	result;
+	TM_FailureData tmfd;
+	LockTupleMode lockmode;
+
+	result = heap_update(relation, otid, tup,
+						 GetCurrentCommandId(true), 0, InvalidSnapshot,
+						 true /* wait for commit */ ,
+						 &tmfd, &lockmode, update_indexes);
+#else
 void
 simple_heap_update(Relation relation, ItemPointer otid, HeapTuple tup,
 				   TU_UpdateIndexes *update_indexes)
@@ -4742,6 +4851,7 @@ simple_heap_update(Relation relation, ItemPointer otid, HeapTuple tup,
 						 GetCurrentCommandId(true), InvalidSnapshot,
 						 true /* wait for commit */ ,
 						 &tmfd, &lockmode, update_indexes);
+#endif
 	switch (result)
 	{
 		case TM_SelfModified:
@@ -6303,8 +6413,6 @@ next:
 		UnlockReleaseBuffer(buf);
 	}
 
-	result = TM_Ok;
-
 out_locked:
 	UnlockReleaseBuffer(buf);
 
@@ -6394,9 +6502,17 @@ heap_lock_updated_tuple(Relation rel,
  * but clearing the token at completion isn't very expensive either.
  * An explicit confirmation WAL record also makes logical decoding simpler.
  */
+#if PG_VERSION_NUM >= 190000
+void
+heap_finish_speculative(Relation relation, const ItemPointerData *tid_in)
+{
+	ItemPointerData tid_data = *tid_in;
+	ItemPointer tid = &tid_data;
+#else
 void
 heap_finish_speculative(Relation relation, ItemPointer tid)
 {
+#endif
 	Buffer		buffer;
 	Page		page;
 	OffsetNumber offnum;
@@ -6481,9 +6597,17 @@ heap_finish_speculative(Relation relation, ItemPointer tid)
  * This routine does not affect logical decoding as it only looks at
  * confirmation records.
  */
+#if PG_VERSION_NUM >= 190000
+void
+heap_abort_speculative(Relation relation, const ItemPointerData *tid_in)
+{
+	ItemPointerData tid_data = *tid_in;
+	ItemPointer tid = &tid_data;
+#else
 void
 heap_abort_speculative(Relation relation, ItemPointer tid)
 {
+#endif
 	TransactionId xid = GetCurrentTransactionId();
 	ItemId		lp;
 	HeapTupleData tp;
@@ -7832,7 +7956,7 @@ GetMultiXactIdHintBits(MultiXactId multi, uint16 *new_infomask,
  * necessary.
  */
 static TransactionId
-MultiXactIdGetUpdateXid(TransactionId xmax, uint16 t_infomask)
+MultiXactIdGetUpdateXid(TransactionId xmax, uint16 t_infomask pg_attribute_unused())
 {
 	TransactionId update_xact = InvalidTransactionId;
 	MultiXactMember *members;
@@ -9109,6 +9233,7 @@ bottomup_sort_and_shrink(TM_IndexDeleteOp *delstate)
  * REGBUF_NO_IMAGE for the heap buffer), in which case the caller should *not*
  * update the heap page's LSN.
  */
+#if PG_VERSION_NUM < 190000
 XLogRecPtr
 log_heap_visible(Relation rel, Buffer heap_buffer, Buffer vm_buffer,
 				 TransactionId snapshotConflictHorizon, uint8 vmflags)
@@ -9138,6 +9263,7 @@ log_heap_visible(Relation rel, Buffer heap_buffer, Buffer vm_buffer,
 
 	return recptr;
 }
+#endif
 
 /*
  * Perform XLogInsert for a heap-update operation.  Caller must already

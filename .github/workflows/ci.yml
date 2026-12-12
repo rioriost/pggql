@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: MIT
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pg-test-matrix:
+    name: PostgreSQL ${{ matrix.pg_major }} (Regress + Isolation + TAP)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pg_major: "18"
+            pg_image: "docker.io/library/postgres:18.7-bookworm"
+          - pg_major: "19"
+            pg_image: "docker.io/library/postgres:19.0-bookworm"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify no restricted ISO documents or secrets are tracked
+        run: |
+          if git ls-files | grep -E '(^docs/iso39075/|^docs/ISO_IEC_39075_2024\.pdf$|\.pdf$|\.pem$|\.key$|^id_rsa)'; then
+            echo "Error: restricted document or key file is tracked in git" >&2
+            exit 1
+          fi
+
+      - name: Build and run regression, isolation, and TAP suites
+        run: |
+          docker build \
+            --build-arg PG_IMAGE="${{ matrix.pg_image }}" \
+            -f Containerfile \
+            -t "pggql-ci:pg${{ matrix.pg_major }}" .
+          docker run --rm "pggql-ci:pg${{ matrix.pg_major }}"
+
+  lean4-formal:
+    name: Lean 4 Formal Verification & Engine Equivalence
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Elan and Lean 4 toolchain
+        run: |
+          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Build Lean 4 specification and proofs (zero sorry check)
+        working-directory: formal
+        run: |
+          if grep -rnw 'sorry' PggqlFormal.lean PggqlFormalTests.lean; then
+            echo "Error: 'sorry' axiom found in Lean 4 formal proofs" >&2
+            exit 1
+          fi
+          lake build --wfail
+          lake env lean --run PggqlFormalTests.lean
+
+  memory-safety-verification:
+    name: CBMC & Frama-C WP Memory Safety
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install CBMC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cbmc
+
+      - name: Run CBMC varint bounded model checks
+        run: |
+          cbmc formal/cbmc/adjacency_varint_harness.c \
+            --bounds-check --pointer-check --signed-overflow-check \
+            --unsigned-overflow-check --undefined-shift-check \
+            --unwind 10 --unwinding-assertions

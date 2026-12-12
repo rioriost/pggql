@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -9,6 +10,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -239,13 +242,23 @@ final class BenchTransactionsPg implements BenchTransactions.Store {
         throw new IllegalArgumentException("Invalid fixture parameter: " + value);
     }
 
-    private static long lockWaits() throws Exception {
-        try (var lines = Files.lines(Path.of(System.getenv("PG_TEST_SERVER_LOG")))) {
+    private static long lockWaits() throws IOException {
+        String raw = System.getenv("PG_TEST_SERVER_LOG");
+        if (raw == null || raw.isBlank())
+            throw new IllegalStateException("PG_TEST_SERVER_LOG is not set");
+        Path path = Path.of(raw).normalize();
+        for (Path part : path) {
+            if ("..".equals(part.toString()))
+                throw new IllegalArgumentException("Unsafe server log path: " + raw);
+        }
+        if (!Files.isRegularFile(path))
+            throw new IllegalArgumentException("Server log is not a regular file: " + path);
+        try (var lines = Files.lines(path)) {
             return lines.filter(line -> line.contains("still waiting for")).count();
         }
     }
 
-    @Override public void beforeMeasurement() throws Exception {
+    @Override public void beforeMeasurement() throws SQLException, IOException {
         if (!age) {
             try (var c = connect()) {
                 if (analyzeIds) {
@@ -280,7 +293,8 @@ final class BenchTransactionsPg implements BenchTransactions.Store {
         }
     }
 
-    @Override public void afterMeasurement() throws Exception {
+    @Override public void afterMeasurement()
+            throws SQLException, IOException, InterruptedException, ExecutionException, TimeoutException {
         if (!age) {
             try (var c = connect()) {
                 if (profile != null)
@@ -302,7 +316,7 @@ final class BenchTransactionsPg implements BenchTransactions.Store {
         }
     }
 
-    @Override public void close() throws Exception {
+    @Override public void close() throws SQLException {
         if (profile != null)
             profile.close();
     }

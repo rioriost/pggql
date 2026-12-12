@@ -28,8 +28,8 @@
 #include "query/query.h"
 #include "storage.h"
 
-#if PG_VERSION_NUM / 10000 != 18
-#error "pg_gql storage currently requires PostgreSQL 18"
+#if PG_VERSION_NUM / 10000 != 18 && PG_VERSION_NUM / 10000 != 19
+#error "pg_gql storage currently requires PostgreSQL 18 or 19"
 #endif
 
 PG_FUNCTION_INFO_V1(pg_gql_node_am_handler);
@@ -117,7 +117,7 @@ pg_gql_valid_node_labels(PG_FUNCTION_ARGS)
 }
 
 static void
-reservation_xact_end(XactEvent event, void *arg)
+reservation_xact_end(XactEvent event, void *arg pg_attribute_unused())
 {
 	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
 		event == XACT_EVENT_PREPARE)
@@ -125,7 +125,7 @@ reservation_xact_end(XactEvent event, void *arg)
 }
 
 Datum
-pg_gql_reservation_token(PG_FUNCTION_ARGS)
+pg_gql_reservation_token(PG_FUNCTION_ARGS pg_attribute_unused())
 {
 	bytea	   *result;
 
@@ -163,13 +163,13 @@ pg_gql_is_current_reservation(PG_FUNCTION_ARGS)
 }
 
 Datum
-pg_gql_node_am_handler(PG_FUNCTION_ARGS)
+pg_gql_node_am_handler(PG_FUNCTION_ARGS pg_attribute_unused())
 {
 	PG_RETURN_POINTER(gql_GetHeapamTableAmRoutine());
 }
 
 Datum
-pg_gql_edge_am_handler(PG_FUNCTION_ARGS)
+pg_gql_edge_am_handler(PG_FUNCTION_ARGS pg_attribute_unused())
 {
 	PG_RETURN_POINTER(gql_GetHeapamTableAmRoutine());
 }
@@ -426,7 +426,11 @@ gql_graph_storage_version(const char *graph_name, bool require_jsonb, bool reque
 	}
 
 	slot = table_slot_create(metadata, NULL);
+#if PG_VERSION_NUM >= 190000
+	scan = table_beginscan(metadata, GetActiveSnapshot(), 0, NULL, SO_NONE);
+#else
 	scan = table_beginscan(metadata, GetActiveSnapshot(), 0, NULL);
+#endif
 	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
 	{
 		bool		isnull;

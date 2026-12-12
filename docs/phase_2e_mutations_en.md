@@ -370,6 +370,6 @@ copies, no shortest reselection after a failed target recheck, and old-snapshot
 serialization errors.
 
 Multiple targets in `SET`/`REMOVE` or quantified deletes, schema-typed property
-storage, graph values, graph-specific CBO/Custom Scan and SQL/PGQ remain deferred.
+storage, graph values, and graph-specific CBO/Custom Scan remain deferred.
 This is feature-specific correctness acceptance, not full GQL conformance or
 hundred-million-node performance validation.

@@ -689,4 +689,329 @@ theorem mem_allShortest_iff {m : Match} {candidates : List Match} :
         m.path.length ≤ candidate.path.length := by
   simp [allShortest, shorterForPair, Nat.not_lt]
 
+/-!
+## Path Mode Inclusion Hierarchy (§16.2, §22.3)
+
+Proves the mode inclusion laws for `Mode.admits`:
+- Every path is admitted by `Mode.walk` (`Mode.walk_admits`).
+- Every `Mode.acyclic` path is admitted by `Mode.simple` (`Mode.acyclic_implies_simple`).
+- An open `Mode.simple` path (`p.finish ≠ p.start`) is `Mode.acyclic` (`Mode.simple_open_iff_acyclic`).
+-/
+
+theorem Mode.walk_admits (p : Path) : Mode.walk.admits p = true := rfl
+
+theorem mem_of_mem_dropLast {α : Type} :
+    ∀ {x : α} {xs : List α}, x ∈ xs.dropLast → x ∈ xs
+  | _, [], h => False.elim (List.not_mem_nil h)
+  | _, [_], h => False.elim (List.not_mem_nil h)
+  | _, a :: b :: rest, h => by
+    simp only [List.dropLast, List.mem_cons] at h
+    rcases h with rfl | htail
+    · exact List.mem_cons_self ..
+    · exact List.mem_cons_of_mem a (@mem_of_mem_dropLast α _ (b :: rest) htail)
+
+theorem nodup_dropLast_of_nodup {α : Type} :
+    ∀ {xs : List α}, xs.Nodup → xs.dropLast.Nodup
+  | [], _ => List.Pairwise.nil
+  | [_], _ => List.Pairwise.nil
+  | _ :: _ :: _, List.Pairwise.cons hhead htail =>
+    List.Pairwise.cons
+      (fun y hy => hhead y (mem_of_mem_dropLast hy))
+      (nodup_dropLast_of_nodup htail)
+
+theorem Mode.acyclic_implies_simple {p : Path}
+    (h : Mode.acyclic.admits p = true) :
+    Mode.simple.admits p = true := by
+  simp only [Mode.admits, decide_eq_true_eq] at h
+  simp only [Mode.admits, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+  exact ⟨nodup_dropLast_of_nodup h, Or.inr h⟩
+
+theorem Mode.simple_open_iff_acyclic {p : Path} (hopen : p.finish ≠ p.start) :
+    Mode.simple.admits p = true ↔ Mode.acyclic.admits p = true := by
+  constructor
+  · intro h
+    have hfalse : (p.finish == p.start) = false := beq_false_of_ne hopen
+    simp only [Mode.admits, hfalse, Bool.false_or, Bool.and_eq_true] at h
+    simpa [Mode.admits] using h.2
+  · exact Mode.acyclic_implies_simple
+
+/-!
+## Pattern Matching: Label Expression Algebra & Edge Direction Reversal (§16.7, §19.2)
+
+Formalizes ISO GQL label expressions (`:`, `&`, `|`, `!`, `%`) evaluated against
+element label lists, proving commutativity, associativity, double negation, and
+De Morgan laws, plus `Direction.flip` endpoint reversal symmetry used by
+reverse-scan planner rewrites.
+-/
+
+inductive LabelExpr where
+  | wildcard
+  | label (name : String)
+  | conj (left right : LabelExpr)
+  | disj (left right : LabelExpr)
+  | neg (inner : LabelExpr)
+  deriving Repr, DecidableEq
+
+def LabelExpr.matches (expr : LabelExpr) (labels : List String) : Bool :=
+  match expr with
+  | .wildcard => !labels.isEmpty
+  | .label name => labels.contains name
+  | .conj a b => a.matches labels && b.matches labels
+  | .disj a b => a.matches labels || b.matches labels
+  | .neg a => !(a.matches labels)
+
+theorem LabelExpr.conj_comm (a b : LabelExpr) (labels : List String) :
+    (LabelExpr.conj a b).matches labels = (LabelExpr.conj b a).matches labels := by
+  simp [LabelExpr.matches, Bool.and_comm]
+
+theorem LabelExpr.disj_comm (a b : LabelExpr) (labels : List String) :
+    (LabelExpr.disj a b).matches labels = (LabelExpr.disj b a).matches labels := by
+  simp [LabelExpr.matches, Bool.or_comm]
+
+theorem LabelExpr.conj_assoc (a b c : LabelExpr) (labels : List String) :
+    (LabelExpr.conj (LabelExpr.conj a b) c).matches labels =
+      (LabelExpr.conj a (LabelExpr.conj b c)).matches labels := by
+  simp [LabelExpr.matches, Bool.and_assoc]
+
+theorem LabelExpr.disj_assoc (a b c : LabelExpr) (labels : List String) :
+    (LabelExpr.disj (LabelExpr.disj a b) c).matches labels =
+      (LabelExpr.disj a (LabelExpr.disj b c)).matches labels := by
+  simp [LabelExpr.matches, Bool.or_assoc]
+
+theorem LabelExpr.neg_neg (a : LabelExpr) (labels : List String) :
+    (LabelExpr.neg (LabelExpr.neg a)).matches labels = a.matches labels := by
+  simp [LabelExpr.matches]
+
+theorem LabelExpr.deMorgan_conj (a b : LabelExpr) (labels : List String) :
+    (LabelExpr.neg (LabelExpr.conj a b)).matches labels =
+      (LabelExpr.disj (LabelExpr.neg a) (LabelExpr.neg b)).matches labels := by
+  simp [LabelExpr.matches, Bool.not_and]
+
+theorem LabelExpr.deMorgan_disj (a b : LabelExpr) (labels : List String) :
+    (LabelExpr.neg (LabelExpr.disj a b)).matches labels =
+      (LabelExpr.conj (LabelExpr.neg a) (LabelExpr.neg b)).matches labels := by
+  simp [LabelExpr.matches, Bool.not_or]
+
+def Direction.flip : Direction → Direction
+  | .outgoing => .incoming
+  | .incoming => .outgoing
+  | .anyDirected => .anyDirected
+  | .anyDirection => .anyDirection
+  | .undirected => .undirected
+  | .outgoingOrUndirected => .incomingOrUndirected
+  | .incomingOrUndirected => .outgoingOrUndirected
+
+theorem Direction.flip_flip (d : Direction) : d.flip.flip = d := by
+  cases d <;> rfl
+
+theorem EdgePlacement.holds_unoriented_swap (e : Edge) (u v : Id) :
+    decide (EdgePlacement.holds e v u .unoriented) =
+      decide (EdgePlacement.holds e u v .unoriented) := by
+  apply decide_eq_decide.mpr
+  simp [EdgePlacement.holds, Prod.ext_iff, and_comm, or_comm]
+
+theorem Direction.connects_flip (dir : Direction) (e : Edge) (u v : Id) :
+    dir.flip.connects e v u = dir.connects e u v := by
+  have hun : decide (EdgePlacement.holds e v u .unoriented) =
+      decide (EdgePlacement.holds e u v .unoriented) :=
+    EdgePlacement.holds_unoriented_swap e u v
+  have hfr : decide (EdgePlacement.holds e v u .reverse) =
+      decide (EdgePlacement.holds e u v .forward) := by
+    apply decide_eq_decide.mpr
+    simp [EdgePlacement.holds, Prod.ext_iff, and_comm]
+  have hrf : decide (EdgePlacement.holds e v u .forward) =
+      decide (EdgePlacement.holds e u v .reverse) := by
+    apply decide_eq_decide.mpr
+    simp [EdgePlacement.holds, Prod.ext_iff, and_comm]
+  cases dir <;>
+    simp only [Direction.flip, Direction.connects, Direction.placements, List.any_cons,
+      List.any_nil, Bool.or_false, hun, hfr, hrf]
+  · cases decide (EdgePlacement.holds e u v .forward) <;>
+      cases decide (EdgePlacement.holds e u v .reverse) <;> rfl
+  · cases decide (EdgePlacement.holds e u v .forward) <;>
+      cases decide (EdgePlacement.holds e u v .reverse) <;>
+      cases decide (EdgePlacement.holds e u v .unoriented) <;> rfl
+
+theorem EdgeAtom.matches_flip (atom : EdgeAtom) (e : Edge) (u v : Id) :
+    ({ atom with direction := atom.direction.flip } : EdgeAtom).matches e v u =
+      atom.matches e u v := by
+  simp [EdgeAtom.matches, Direction.connects_flip]
+
+/-!
+## Scalar Type Rules (`IW019` Common Supertype Lattice & `IW021` Candidate Precedence)
+
+Formalizes the scalar type lattice used by `CASE`, `COALESCE`, `NULLIF`, list
+constructors, and `VALUE_TYPE` / `TYPED` predicates in `src/query/plan.c` and
+`src/query/property.c`.
+-/
+
+inductive ScalarType where
+  | nullType
+  | boolType
+  | int32Type
+  | int64Type
+  | decimalType
+  | float64Type
+  | stringType
+  | bytesType
+  | dateType
+  | timeType
+  | timetzType
+  | datetimeType
+  | datetimetzType
+  | durationType
+  | listType
+  | recordType
+  | nodeRefType
+  | edgeRefType
+  | pathType
+  | dynamicAnyType
+  deriving Repr, DecidableEq
+
+def ScalarType.isNumeric : ScalarType → Bool
+  | .int32Type | .int64Type | .decimalType | .float64Type => true
+  | _ => false
+
+def ScalarType.numericRank : ScalarType → Nat
+  | .int32Type => 1
+  | .int64Type => 2
+  | .decimalType => 3
+  | .float64Type => 4
+  | _ => 0
+
+def ScalarType.fromNumericRank : Nat → ScalarType
+  | 1 => .int32Type
+  | 2 => .int64Type
+  | 3 => .decimalType
+  | 4 => .float64Type
+  | _ => .dynamicAnyType
+
+def ScalarType.commonType (a b : ScalarType) : ScalarType :=
+  match a, b with
+  | .nullType, t => t
+  | t, .nullType => t
+  | _, _ =>
+    if a = b then
+      a
+    else if a.isNumeric && b.isNumeric then
+      ScalarType.fromNumericRank (Nat.max a.numericRank b.numericRank)
+    else
+      .dynamicAnyType
+
+theorem ScalarType.commonType_idem (t : ScalarType) :
+    ScalarType.commonType t t = t := by
+  cases t <;> rfl
+
+theorem ScalarType.commonType_null_left (t : ScalarType) :
+    ScalarType.commonType .nullType t = t := by
+  cases t <;> rfl
+
+theorem ScalarType.commonType_null_right (t : ScalarType) :
+    ScalarType.commonType t .nullType = t := by
+  cases t <;> rfl
+
+theorem ScalarType.commonType_comm (a b : ScalarType) :
+    ScalarType.commonType a b = ScalarType.commonType b a := by
+  cases a <;> cases b <;> rfl
+
+theorem ScalarType.commonType_assoc (a b c : ScalarType) :
+    ScalarType.commonType (ScalarType.commonType a b) c =
+      ScalarType.commonType a (ScalarType.commonType b c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+theorem ScalarType.commonType_numeric_closed (a b : ScalarType)
+    (ha : a.isNumeric = true) (hb : b.isNumeric = true) :
+    (ScalarType.commonType a b).isNumeric = true := by
+  cases a <;> cases b <;> first | contradiction | rfl
+
+def resolveCandidateType : List ScalarType → ScalarType
+  | [] => .nullType
+  | .nullType :: rest => resolveCandidateType rest
+  | t :: _ => t
+
+theorem resolveCandidateType_append_nonnull (xs ys : List ScalarType)
+    (h : resolveCandidateType xs ≠ .nullType) :
+    resolveCandidateType (xs ++ ys) = resolveCandidateType xs := by
+  induction xs with
+  | nil => contradiction
+  | cons x rest ih =>
+    cases x <;> first
+      | exact ih h
+      | rfl
+
+/-!
+## Optimization Equivalence Proofs
+
+1. **Bounded path hop decomposition (`repeatHops_add`)**: splitting an
+   `(m + n)`-hop expansion into an `m`-hop prefix followed by an `n`-hop suffix
+   produces the exact same path list as a single `(m + n)`-hop unrolling.
+2. **Star-pattern degree-product factorization (`factorizedStarCount_eq_starMatchCount`)**:
+   counting star matches around a center node by multiplying per-arm incident
+   edge degrees equals the cardinality of the full Cartesian arm expansion,
+   justifying `execute_fixed_count` in `src/query/execute.c`.
+-/
+
+theorem flatMap_comp {α β γ : Type} (xs : List α) (f : α → List β) (g : β → List γ) :
+    (xs.flatMap f).flatMap g = xs.flatMap (fun x => (f x).flatMap g) := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+    simp [List.flatMap_cons, List.flatMap_append, ih]
+
+theorem flatMap_ext {α β : Type} (xs : List α) (f g : α → List β)
+    (h : ∀ x, f x = g x) :
+    xs.flatMap f = xs.flatMap g := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+    simp [List.flatMap_cons, h x, ih]
+
+theorem repeatHops_add (g : Graph) (atom : EdgeAtom) (m n : Nat) (p : Path) :
+    repeatHops g atom (m + n) p =
+      (repeatHops g atom m p).flatMap (repeatHops g atom n) := by
+  induction m generalizing p with
+  | zero =>
+    simp [repeatHops]
+  | succ k ih =>
+    simp only [Nat.succ_add, repeatHops, flatMap_comp]
+    exact flatMap_ext (oneHop g atom p) _ _ ih
+
+def starMatches {α : Type} : List (List α) → List (List α)
+  | [] => [[]]
+  | branch :: rest =>
+    let tailMatches := starMatches rest
+    branch.flatMap (fun e => tailMatches.map (fun m => e :: m))
+
+def starMatchCount {α : Type} (branches : List (List α)) : Nat :=
+  (starMatches branches).length
+
+def factorizedStarCount {α : Type} : List (List α) → Nat
+  | [] => 1
+  | branch :: rest => branch.length * factorizedStarCount rest
+
+theorem length_flatMap_const {α β : Type} (xs : List α) (f : α → List β) (k : Nat)
+    (hk : ∀ x ∈ xs, (f x).length = k) :
+    (xs.flatMap f).length = xs.length * k := by
+  induction xs with
+  | nil => simp
+  | cons x rest ih =>
+    have hx : (f x).length = k := hk x (List.mem_cons_self ..)
+    have hrest : ∀ y ∈ rest, (f y).length = k := by
+      intro y hy
+      exact hk y (List.mem_cons_of_mem x hy)
+    simp [List.flatMap_cons, List.length_append, hx, ih hrest, Nat.succ_mul, Nat.add_comm]
+
+theorem factorizedStarCount_eq_starMatchCount {α : Type} (branches : List (List α)) :
+    factorizedStarCount branches = starMatchCount branches := by
+  induction branches with
+  | nil => rfl
+  | cons branch rest ih =>
+    unfold factorizedStarCount starMatchCount starMatches
+    rw [ih]
+    unfold starMatchCount
+    symm
+    apply length_flatMap_const
+    intro e _
+    exact List.length_map _
+
 end PggqlFormal

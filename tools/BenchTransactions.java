@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: MIT
 
+import java.io.IOException;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 final class BenchTransactions {
@@ -40,21 +45,24 @@ final class BenchTransactions {
     enum Op { READ, INSERT, UPDATE, DELETE, COMMIT, READ_TX, WRITE_TX }
 
     interface Client extends AutoCloseable {
-        void begin(boolean snapshot) throws Exception;
-        void commit() throws Exception;
+        void begin(boolean snapshot) throws SQLException;
+        void commit() throws SQLException;
         List<List<String>> query(boolean write, String query, Map<String, Object> parameters, Col... columns)
-                throws Exception;
-        default void flushStats() throws Exception {}
+                throws SQLException;
+        default void flushStats() throws SQLException {}
+        @Override void close() throws SQLException;
     }
 
     interface Store extends AutoCloseable {
         Dialect dialect();
-        Client open(boolean actor) throws Exception;
-        void setup() throws Exception;
-        void prepare(boolean rls) throws Exception;
-        default void beforeMeasurement() throws Exception {}
+        Client open(boolean actor) throws SQLException;
+        void setup() throws SQLException;
+        void prepare(boolean rls) throws SQLException;
+        default void beforeMeasurement() throws SQLException, IOException {}
         default void endMeasurement() {}
-        default void afterMeasurement() throws Exception {}
+        default void afterMeasurement()
+                throws SQLException, IOException, InterruptedException, ExecutionException, TimeoutException {}
+        @Override void close() throws SQLException;
     }
 
     private record Lane(String root, String item, int revision) {}
@@ -232,7 +240,7 @@ final class BenchTransactions {
         var start = new CyclicBarrier(clients, () -> {
             try {
                 store.beforeMeasurement();
-            } catch (Exception e) {
+            } catch (SQLException | IOException e) {
                 throw new IllegalStateException("Cannot capture pre-measurement diagnostics", e);
             }
             started[0] = System.nanoTime();
@@ -258,7 +266,11 @@ final class BenchTransactions {
                         stop.await(120, TimeUnit.SECONDS);
                         c.flushStats();
                         return new Worker(current[lane], finished, timings);
-                    } catch (Exception e) {
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException("Lane " + lane + ": interrupted; "
+                                + timings.size() + " measured commits before failure; no retries", e);
+                    } catch (SQLException | BrokenBarrierException | TimeoutException e) {
                         throw new IllegalStateException("Lane " + lane + ": failed or unconfirmed transaction/run; "
                                 + timings.size() + " measured commits before failure; no retries", e);
                     }

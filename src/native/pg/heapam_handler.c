@@ -46,11 +46,26 @@
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
 #include "storage/lmgr.h"
+#include "storage/lock.h"
 #include "storage/predicate.h"
 #include "storage/procarray.h"
 #include "storage/smgr.h"
 #include "utils/builtins.h"
 #include "utils/rel.h"
+#include "utils/tuplesort.h"
+
+#if PG_VERSION_NUM >= 190000
+#define PROGRESS_CLUSTER_PHASE						PROGRESS_REPACK_PHASE
+#define PROGRESS_CLUSTER_INDEX_RELID				PROGRESS_REPACK_INDEX_RELID
+#define PROGRESS_CLUSTER_HEAP_TUPLES_SCANNED		PROGRESS_REPACK_HEAP_TUPLES_SCANNED
+#define PROGRESS_CLUSTER_HEAP_TUPLES_WRITTEN		PROGRESS_REPACK_HEAP_TUPLES_INSERTED
+#define PROGRESS_CLUSTER_TOTAL_HEAP_BLKS			PROGRESS_REPACK_TOTAL_HEAP_BLKS
+#define PROGRESS_CLUSTER_HEAP_BLKS_SCANNED			PROGRESS_REPACK_HEAP_BLKS_SCANNED
+#define PROGRESS_CLUSTER_PHASE_INDEX_SCAN_HEAP		PROGRESS_REPACK_PHASE_INDEX_SCAN_HEAP
+#define PROGRESS_CLUSTER_PHASE_SEQ_SCAN_HEAP		PROGRESS_REPACK_PHASE_SEQ_SCAN_HEAP
+#define PROGRESS_CLUSTER_PHASE_SORT_TUPLES			PROGRESS_REPACK_PHASE_SORT_TUPLES
+#define PROGRESS_CLUSTER_PHASE_WRITE_NEW_HEAP		PROGRESS_REPACK_PHASE_WRITE_NEW_HEAP
+#endif
 
 static void reform_and_rewrite_tuple(HeapTuple tuple,
 									 Relation OldHeap, Relation NewHeap,
@@ -85,6 +100,21 @@ heapam_slot_callbacks(Relation relation)
  * ------------------------------------------------------------------------
  */
 
+#if PG_VERSION_NUM >= 190000
+IndexFetchTableData *
+heapam_index_fetch_begin(Relation rel, uint32 flags)
+{
+	IndexFetchHeapData *hscan = palloc0(sizeof(IndexFetchHeapData));
+
+	hscan->xs_base.rel = rel;
+	hscan->xs_base.flags = flags;
+	hscan->xs_cbuf = InvalidBuffer;
+	hscan->xs_blk = InvalidBlockNumber;
+	hscan->xs_vmbuffer = InvalidBuffer;
+
+	return &hscan->xs_base;
+}
+#else
 static IndexFetchTableData *
 heapam_index_fetch_begin(Relation rel)
 {
@@ -95,8 +125,12 @@ heapam_index_fetch_begin(Relation rel)
 
 	return &hscan->xs_base;
 }
+#endif
 
-static void
+#if PG_VERSION_NUM < 190000
+static
+#endif
+void
 heapam_index_fetch_reset(IndexFetchTableData *scan)
 {
 	IndexFetchHeapData *hscan = (IndexFetchHeapData *) scan;
@@ -106,9 +140,20 @@ heapam_index_fetch_reset(IndexFetchTableData *scan)
 		ReleaseBuffer(hscan->xs_cbuf);
 		hscan->xs_cbuf = InvalidBuffer;
 	}
+#if PG_VERSION_NUM >= 190000
+	hscan->xs_blk = InvalidBlockNumber;
+	if (BufferIsValid(hscan->xs_vmbuffer))
+	{
+		ReleaseBuffer(hscan->xs_vmbuffer);
+		hscan->xs_vmbuffer = InvalidBuffer;
+	}
+#endif
 }
 
-static void
+#if PG_VERSION_NUM < 190000
+static
+#endif
+void
 heapam_index_fetch_end(IndexFetchTableData *scan)
 {
 	IndexFetchHeapData *hscan = (IndexFetchHeapData *) scan;
@@ -118,7 +163,10 @@ heapam_index_fetch_end(IndexFetchTableData *scan)
 	pfree(hscan);
 }
 
-static bool
+#if PG_VERSION_NUM < 190000
+static
+#endif
+bool
 heapam_index_fetch_tuple(struct IndexFetchTableData *scan,
 						 ItemPointer tid,
 						 Snapshot snapshot,
@@ -145,7 +193,13 @@ heapam_index_fetch_tuple(struct IndexFetchTableData *scan,
 		 * Prune page, but only if we weren't already on this page
 		 */
 		if (prev_buf != hscan->xs_cbuf)
+#if PG_VERSION_NUM >= 190000
+			heap_page_prune_opt(hscan->xs_base.rel, hscan->xs_cbuf,
+								&hscan->xs_vmbuffer,
+								(hscan->xs_base.flags & SO_HINT_REL_READ_ONLY) != 0);
+#else
 			heap_page_prune_opt(hscan->xs_base.rel, hscan->xs_cbuf);
+#endif
 	}
 
 	/* Obtain share-lock on the buffer so we can examine visibility */
@@ -220,7 +274,7 @@ heapam_tuple_tid_valid(TableScanDesc scan, ItemPointer tid)
 }
 
 static bool
-heapam_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
+heapam_tuple_satisfies_snapshot(Relation rel pg_attribute_unused(), TupleTableSlot *slot,
 								Snapshot snapshot)
 {
 	BufferHeapTupleTableSlot *bslot = (BufferHeapTupleTableSlot *) slot;
@@ -247,9 +301,15 @@ heapam_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
  * ----------------------------------------------------------------------------
  */
 
+#if PG_VERSION_NUM >= 190000
+static void
+heapam_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
+					uint32 options, BulkInsertState bistate)
+#else
 static void
 heapam_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
 					int options, BulkInsertState bistate)
+#endif
 {
 	bool		shouldFree = true;
 	HeapTuple	tuple = ExecFetchSlotHeapTuple(slot, true, &shouldFree);
@@ -267,10 +327,17 @@ heapam_tuple_insert(Relation relation, TupleTableSlot *slot, CommandId cid,
 		pfree(tuple);
 }
 
+#if PG_VERSION_NUM >= 190000
+static void
+heapam_tuple_insert_speculative(Relation relation, TupleTableSlot *slot,
+								CommandId cid, uint32 options,
+								BulkInsertState bistate, uint32 specToken)
+#else
 static void
 heapam_tuple_insert_speculative(Relation relation, TupleTableSlot *slot,
 								CommandId cid, int options,
 								BulkInsertState bistate, uint32 specToken)
+#endif
 {
 	bool		shouldFree = true;
 	HeapTuple	tuple = ExecFetchSlotHeapTuple(slot, true, &shouldFree);
@@ -293,7 +360,7 @@ heapam_tuple_insert_speculative(Relation relation, TupleTableSlot *slot,
 
 static void
 heapam_tuple_complete_speculative(Relation relation, TupleTableSlot *slot,
-								  uint32 specToken, bool succeeded)
+								  uint32 specToken pg_attribute_unused(), bool succeeded)
 {
 	bool		shouldFree = true;
 	HeapTuple	tuple = ExecFetchSlotHeapTuple(slot, true, &shouldFree);
@@ -308,9 +375,19 @@ heapam_tuple_complete_speculative(Relation relation, TupleTableSlot *slot,
 		pfree(tuple);
 }
 
+#if PG_VERSION_NUM >= 190000
 static TM_Result
 heapam_tuple_delete(Relation relation, ItemPointer tid, CommandId cid,
-					Snapshot snapshot, Snapshot crosscheck, bool wait,
+					uint32 options, Snapshot snapshot pg_attribute_unused(), Snapshot crosscheck,
+					bool wait, TM_FailureData *tmfd)
+{
+	gql_native_check_write(relation);
+	return heap_delete(relation, tid, cid, options, crosscheck, wait, tmfd);
+}
+#else
+static TM_Result
+heapam_tuple_delete(Relation relation, ItemPointer tid, CommandId cid,
+					Snapshot snapshot pg_attribute_unused(), Snapshot crosscheck, bool wait,
 					TM_FailureData *tmfd, bool changingPart)
 {
 	gql_native_check_write(relation);
@@ -321,13 +398,22 @@ heapam_tuple_delete(Relation relation, ItemPointer tid, CommandId cid,
 	 */
 	return heap_delete(relation, tid, cid, crosscheck, wait, tmfd, changingPart);
 }
+#endif
 
 
+#if PG_VERSION_NUM >= 190000
 static TM_Result
 heapam_tuple_update(Relation relation, ItemPointer otid, TupleTableSlot *slot,
-					CommandId cid, Snapshot snapshot, Snapshot crosscheck,
+					CommandId cid, uint32 options, Snapshot snapshot pg_attribute_unused(),
+					Snapshot crosscheck, bool wait, TM_FailureData *tmfd,
+					LockTupleMode *lockmode, TU_UpdateIndexes *update_indexes)
+#else
+static TM_Result
+heapam_tuple_update(Relation relation, ItemPointer otid, TupleTableSlot *slot,
+					CommandId cid, Snapshot snapshot pg_attribute_unused(), Snapshot crosscheck,
 					bool wait, TM_FailureData *tmfd,
 					LockTupleMode *lockmode, TU_UpdateIndexes *update_indexes)
+#endif
 {
 	bool		shouldFree = true;
 	HeapTuple	tuple = ExecFetchSlotHeapTuple(slot, true, &shouldFree);
@@ -338,8 +424,13 @@ heapam_tuple_update(Relation relation, ItemPointer otid, TupleTableSlot *slot,
 	slot->tts_tableOid = RelationGetRelid(relation);
 	tuple->t_tableOid = slot->tts_tableOid;
 
+#if PG_VERSION_NUM >= 190000
+	result = heap_update(relation, otid, tuple, cid, options, crosscheck, wait,
+						 tmfd, lockmode, update_indexes);
+#else
 	result = heap_update(relation, otid, tuple, cid, crosscheck, wait,
 						 tmfd, lockmode, update_indexes);
+#endif
 	ItemPointerCopy(&tuple->t_self, &slot->tts_tid);
 	if (result == TM_Ok)
 		gql_native_slot_written(slot, tuple);
@@ -372,7 +463,7 @@ heapam_tuple_update(Relation relation, ItemPointer otid, TupleTableSlot *slot,
 }
 
 static TM_Result
-heapam_tuple_lock(Relation relation, ItemPointer tid, Snapshot snapshot,
+heapam_tuple_lock(Relation relation, ItemPointer tid, Snapshot snapshot pg_attribute_unused(),
 				  TupleTableSlot *slot, CommandId cid, LockTupleMode mode,
 				  LockWaitPolicy wait_policy, uint8 flags,
 				  TM_FailureData *tmfd)
@@ -695,6 +786,18 @@ heapam_relation_copy_data(Relation rel, const RelFileLocator *newrlocator)
 	smgrclose(dstrel);
 }
 
+#if PG_VERSION_NUM >= 190000
+static void
+heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
+								 Relation OldIndex, bool use_sort,
+								 TransactionId OldestXmin,
+								 Snapshot snapshot,
+								 TransactionId *xid_cutoff,
+								 MultiXactId *multi_cutoff,
+								 double *num_tuples,
+								 double *tups_vacuumed,
+								 double *tups_recently_dead)
+#else
 static void
 heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 								 Relation OldIndex, bool use_sort,
@@ -704,6 +807,7 @@ heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 								 double *num_tuples,
 								 double *tups_vacuumed,
 								 double *tups_recently_dead)
+#endif
 {
 	RewriteState rwstate;
 	IndexScanDesc indexScan;
@@ -719,6 +823,10 @@ heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 	bool	   *isnull;
 	BufferHeapTupleTableSlot *hslot;
 	BlockNumber prev_cblock = InvalidBlockNumber;
+
+#if PG_VERSION_NUM >= 190000
+	(void) snapshot;
+#endif
 
 	/* Remember if it's a system catalog */
 	is_system_catalog = IsSystemRelation(OldHeap);
@@ -767,7 +875,11 @@ heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 
 		tableScan = NULL;
 		heapScan = NULL;
+#if PG_VERSION_NUM >= 190000
+		indexScan = index_beginscan(OldHeap, OldIndex, SnapshotAny, NULL, 0, 0, SO_NONE);
+#else
 		indexScan = index_beginscan(OldHeap, OldIndex, SnapshotAny, NULL, 0, 0);
+#endif
 		index_rescan(indexScan, NULL, 0, NULL, 0);
 	}
 	else
@@ -776,7 +888,11 @@ heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 		pgstat_progress_update_param(PROGRESS_CLUSTER_PHASE,
 									 PROGRESS_CLUSTER_PHASE_SEQ_SCAN_HEAP);
 
+#if PG_VERSION_NUM >= 190000
+		tableScan = table_beginscan(OldHeap, SnapshotAny, 0, (ScanKey) NULL, SO_NONE);
+#else
 		tableScan = table_beginscan(OldHeap, SnapshotAny, 0, (ScanKey) NULL);
+#endif
 		heapScan = (HeapScanDesc) tableScan;
 		indexScan = NULL;
 
@@ -861,7 +977,7 @@ heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 				break;
 			case HEAPTUPLE_RECENTLY_DEAD:
 				*tups_recently_dead += 1;
-				/* fall through */
+				pg_fallthrough;
 			case HEAPTUPLE_LIVE:
 				/* Live or recently dead, must copy it */
 				isdead = false;
@@ -1039,10 +1155,17 @@ heapam_scan_analyze_next_block(TableScanDesc scan, ReadStream *stream)
 	return true;
 }
 
+#if PG_VERSION_NUM >= 190000
+static bool
+heapam_scan_analyze_next_tuple(TableScanDesc scan,
+							   double *liverows, double *deadrows,
+							   TupleTableSlot *slot)
+#else
 static bool
 heapam_scan_analyze_next_tuple(TableScanDesc scan, TransactionId OldestXmin,
 							   double *liverows, double *deadrows,
 							   TupleTableSlot *slot)
+#endif
 {
 	HeapScanDesc hscan = (HeapScanDesc) scan;
 	Page		targpage;
@@ -1061,6 +1184,9 @@ heapam_scan_analyze_next_tuple(TableScanDesc scan, TransactionId OldestXmin,
 		ItemId		itemid;
 		HeapTuple	targtuple = &hslot->base.tupdata;
 		bool		sample_it = false;
+#if PG_VERSION_NUM >= 190000
+		TransactionId dead_after = InvalidTransactionId;
+#endif
 
 		itemid = PageGetItemId(targpage, hscan->rs_cindex);
 
@@ -1083,8 +1209,13 @@ heapam_scan_analyze_next_tuple(TableScanDesc scan, TransactionId OldestXmin,
 		targtuple->t_data = (HeapTupleHeader) PageGetItem(targpage, itemid);
 		targtuple->t_len = ItemIdGetLength(itemid);
 
+#if PG_VERSION_NUM >= 190000
+		switch (HeapTupleSatisfiesVacuumHorizon(targtuple, hscan->rs_cbuf,
+												&dead_after))
+#else
 		switch (HeapTupleSatisfiesVacuum(targtuple, OldestXmin,
 										 hscan->rs_cbuf))
+#endif
 		{
 			case HEAPTUPLE_LIVE:
 				sample_it = true;
@@ -2055,7 +2186,7 @@ heapam_relation_needs_toast_table(Relation rel)
 	int32		data_length = 0;
 	bool		maxlength_unknown = false;
 	bool		has_toastable_attrs = false;
-	TupleDesc	tupdesc = rel->rd_att;
+	TupleDesc	tupdesc = RelationGetDescr(rel);
 	int32		tuple_length;
 	int			i;
 
@@ -2100,7 +2231,7 @@ heapam_relation_needs_toast_table(Relation rel)
  * TOAST tables for heap relations are just heap relations.
  */
 static Oid
-heapam_relation_toast_am(Relation rel)
+heapam_relation_toast_am(Relation rel pg_attribute_unused())
 {
 	return HEAP_TABLE_AM_OID;
 }
@@ -2536,7 +2667,12 @@ BitmapHeapScanNextBlock(TableScanDesc scan,
 	/*
 	 * Prune and repair fragmentation for the whole page, if possible.
 	 */
+#if PG_VERSION_NUM >= 190000
+	heap_page_prune_opt(scan->rs_rd, buffer, &hscan->rs_vmbuffer,
+						(scan->rs_flags & SO_HINT_REL_READ_ONLY) != 0);
+#else
 	heap_page_prune_opt(scan->rs_rd, buffer);
+#endif
 
 	/*
 	 * We must hold share lock on the buffer content while examining tuple
@@ -2698,7 +2834,7 @@ GetHeapamTableAmRoutine(void)
 }
 
 Datum
-heap_tableam_handler(PG_FUNCTION_ARGS)
+heap_tableam_handler(PG_FUNCTION_ARGS pg_attribute_unused())
 {
 	PG_RETURN_POINTER(&heapam_methods);
 }

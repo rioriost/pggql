@@ -8,7 +8,7 @@
 
 This design adds first-class graph processing with ISO GQL (ISO/IEC 39075:2024) support to PostgreSQL. The proposed system comprises dedicated node and edge Table Access Methods (Table AMs), a mutable adjacency index, a GQL parser and semantic analyzer, a graph-aware cost-based optimizer, and graph execution operators.
 
-**Core principle:** Integrate with PostgreSQL's existing MVCC, WAL, locking, backup, and point-in-time recovery (PITR) infrastructure. Rather than relying on a read-optimized, static CSR alone, combine mutable adjacency storage with efficient multi-hop traversal. ISO GQL and SQL/PGQ should share a Graph Relational intermediate representation (IR) and execution engine.
+**Core principle:** Integrate with PostgreSQL's existing MVCC, WAL, locking, backup, and point-in-time recovery (PITR) infrastructure. Rather than relying on a read-optimized, static CSR alone, combine mutable adjacency storage with efficient multi-hop traversal. ISO GQL and outer PostgreSQL SQL share a Graph Relational intermediate representation (IR) and execution engine.
 
 This is a **target architecture specification**. SQL syntax, data types, access methods, and operators shown here are proposals, not functionality currently available in standard PostgreSQL.
 
@@ -55,7 +55,7 @@ null semantics while preserving shortest selection and edge INSERT anchors.
 eligible quantified reads using the existing MVCC adjacency store with
 authoritative row rechecks. [Phase 2s](phase_2b_paths_en.md) lets bounded
 quantified paths traverse stored edges in either orientation at each hop.
-Full GQL, graph-specific CBO, Custom Scan and SQL/PGQ below remain targets.
+Full GQL, graph-specific CBO, and Custom Scan below remain targets.
 
 ## 2. Goals and Design Principles
 
@@ -63,7 +63,7 @@ Full GQL, graph-specific CBO, Custom Scan and SQL/PGQ below remain targets.
 2. **Efficient multi-hop traversal:** Make adjacency enumeration a primitive, avoiding unnecessary chains of relational joins.
 3. **High-concurrency, high-frequency I/O:** Support concurrent traversal and edge inserts/deletes, including hot, high-degree vertices.
 4. **PostgreSQL transaction semantics:** Make SQL and GQL writes participate in the same transactions, snapshots, WAL, and recovery process.
-5. **ISO GQL compatibility first:** Where language behavior conflicts, follow ISO/IEC 39075:2024 and applicable corrigenda before existing behavior or performance targets. Derive the [Lean reference model](../formal/README.md) directly from ISO to prove design properties and verify engine behavior. Prioritize §24.2 minimum conformance. Lean modeling and proofs are long-term work, not Phase 2 exit criteria. Document implementation-defined choices and extensions. Share graph operations, statistics, and optimization with SQL/PGQ where appropriate.
+5. **ISO GQL compatibility first:** Where language behavior conflicts, follow ISO/IEC 39075:2024 and applicable corrigenda before existing behavior or performance targets. Derive the [Lean reference model](../formal/README.md) directly from ISO to prove design properties and verify engine behavior. Prioritize §24.2 minimum conformance. Lean modeling and proofs are long-term work, not Phase 2 exit criteria. Document implementation-defined choices and extensions. Share graph operations, statistics, and optimization with outer PostgreSQL SQL where appropriate.
 6. **Operational compatibility:** Preserve PostgreSQL backup, PITR, replication, monitoring, and VACUUM expectations.
 7. **Incremental adoption:** Minimize PostgreSQL core changes and identify any upstream work explicitly.
 8. **Good performance by default:** Let the engine choose execution strategies based on query shape, statistics, and measurements, without requiring opt-in tuning. Keep the ordinary plan when the benefit is uncertain, and validate the write and storage costs before making workload-specific indexes a default.
@@ -80,7 +80,7 @@ Full GQL, graph-specific CBO, Custom Scan and SQL/PGQ below remain targets.
 ```mermaid
 flowchart TD
     GQL[ISO GQL API / parser] --> IR[Graph Relational IR]
-    SQL[SQL / SQL-PGQ integration] --> IR
+    SQL[Outer SQL integration] --> IR
     IR --> OPT[Graph-aware cost-based optimizer]
     OPT --> EXE[PostgreSQL executor + graph operators]
     EXE --> NODE[Node Table AM]
@@ -97,7 +97,7 @@ flowchart TD
 
 | Layer | Responsibility |
 | --- | --- |
-| Language | ISO GQL parsing, semantic analysis, and type checking; later SQL/PGQ entry points |
+| Language | ISO GQL parsing, semantic analysis, and type checking |
 | Shared IR | Represent node/edge patterns, variable-length paths, filters, aggregates, and updates |
 | Optimization | Choose anchors, traversal direction, join order, expand operators, and cardinality/cost estimates |
 | Execution | NodeScan, EdgeScan, Expand, ExpandInto, VariableExpand, PathSearch, GraphJoin, GraphToRelation, GraphUpdate |
@@ -243,11 +243,11 @@ enforcement before replacing this path.
 
 **Caveat:** Generic WAL, Custom WAL, and Table AM APIs are integration building blocks, not automatic correctness guarantees. Checkpoint behavior, buffer management, VACUUM, and recovery semantics remain acceptance requirements.
 
-## 8. ISO GQL and SQL/PGQ Frontends
+## 8. ISO GQL Frontend and SQL Integration
 
 ### 8.1 Shared IR
 
-Both the ISO GQL frontend and eventual SQL/PGQ frontend compile into a common Graph Relational IR. For example:
+The ISO GQL frontend compiles into a Graph Relational IR. For example:
 
 ```text
 GraphMatch
@@ -264,7 +264,7 @@ The IR must preserve language-specific meaning for path modes, quantifiers, NULL
 
 - **Initial:** Implement a standalone GQL parser and expose query execution through a SQL function/extension API such as `gql.query(...)`.
 - **Intermediate:** Use Custom Scan and PostgreSQL planner hooks to integrate graph work with SQL where feasible.
-- **Long term:** Add native SQL/PGQ support and, if necessary, propose small PostgreSQL core parser/planner changes upstream.
+- **Long term:** Expand parallel Custom Scan execution, RLS-aware native operators, and outer SQL planner integration across PostgreSQL major versions.
 
 The initial function boundary is now implemented for the explicitly bounded
 [Phase 2a subset](phase_2a_query_en.md), with invoker RLS, named JSONB parameters,
@@ -322,7 +322,7 @@ Relevant research includes Chimera (unified traversal-join planning), LiveGraph,
 | **1. Transactional Storage** | Graph IDs, dedicated node/edge Table AM formats, versioned chunks/delta and compaction, WAL, basic SQL APIs and node/edge RLS | One-to-three-hop traversal, concurrent INSERT/DELETE, RLS, compaction and recovery pass acceptance tests; native-v1 supplies the scoped physical AM baseline |
 | **2. GQL Engine** | Parser, analyzer, IR, graph operators, foundational cost-based optimizer | Fixed/variable-length paths, typed properties, core mutations, and feature-level GQL conformance tests (§24.2 minimum conformance and all Annex D optional features) |
 | **3. Advanced Integration** | Outer SQL–GQL integration optimization, parallel traversal, large-scale operations, performance verification | Mixed SQL–graph query optimization, parallel traversal, replication/PITR, and verified traversal performance equal to or better than Neo4j and Apache AGE on equivalent graph data |
-| **4. SQL/PGQ Integration** | SQL/PGQ (ISO/IEC 9075-16) syntax/semantics and shared execution with the GQL engine | Unified verification of `GRAPH_TABLE` and SQL/PGQ queries on the shared GQL engine |
+| **4. Formal Verification, Hardening & Multi-Version Release** | Lean 4 equivalence proofs (pattern matching, path modes, type rules, optimizer rewrites), RLS-aware native operators and parallel CustomScan, PostgreSQL 19 compatibility, CI/CD & security/release workflows, and official release documentation | Zero-`sorry` Lean 4 proofs and engine equivalence checks, native RLS BFS and parallel CustomScan verification, PostgreSQL 18 & 19 full regression/isolation/TAP pass, and automated CI/security/release gating |
 
 Phase 2 includes mixed fixed and quantified segments, multiple quantifiers,
 GQL graph-type DDL and general pattern writes. See the
@@ -359,8 +359,8 @@ being claimed, not deferred merely because phase 3 adds operational integration.
 ### 11.1 Correctness
 
 - Publish ISO GQL coverage at feature level. The
-  [Phase 2 crosswalk](phase_2_features_en.md#iso-gql-and-sqlpgq-crosswalk) tracks
-  clauses and IDs, SQL/PGQ equivalents, implementation limits and test
+  [Phase 2 feature matrix](phase_2_features_en.md#iso-gql-feature-matrix) tracks
+  clauses and IDs, implementation limits and test
   evidence; it does not assert ISO conformance.
 - Test fixed/variable-length paths, directionality, path modes, self-loops, parallel edges, NULL, and missing properties.
 - Test concurrent reads/writes, SAVEPOINT/ROLLBACK, long-lived snapshots, SERIALIZABLE, and DDL conflicts.
@@ -402,7 +402,7 @@ results separately. Small development tests are not capacity evidence.
 | Decision area | Proposed direction |
 | --- | --- |
 | Packaging | PostgreSQL-internal native graph extension |
-| Primary language | ISO GQL; shared engine with future SQL/PGQ |
+| Primary language | ISO GQL (ISO/IEC 39075:2024 + Cor. 1:2026) |
 | Node and edge storage | Dedicated Table AMs |
 | Identifiers | Stable Graph IDs independent of physical TIDs |
 | Adjacency | Versioned CSR/sorted chunks plus mutable delta |
@@ -417,12 +417,11 @@ results separately. Small development tests are not capacity evidence.
 ## 14. References
 
 - ISO/IEC 39075:2024, *Information technology — Database languages — GQL*.
-- ISO/IEC 9075-16:2023, *SQL/PGQ (Property Graph Queries)*.
 - PostgreSQL Documentation, *Table Access Method Interface* and *Index Access Method Interface*.
 - PostgreSQL Documentation, *Custom Scan Providers* and *Generic WAL Records*.
 - LiveGraph, *A Transactional Graph Storage System with Purely Sequential Adjacency List Scans*.
 - GTX, research on transactional graph storage (2024).
-- Chimera, *A System Design of Dual Storage and Traversal-Join Unified Query Processing for SQL/PGQ* (PVLDB 2024).
+- Chimera, *A System Design of Dual Storage and Traversal-Join Unified Query Processing* (PVLDB 2024).
 
 ## 15. Implementation Gates from Design Review
 

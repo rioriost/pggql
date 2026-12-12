@@ -10,8 +10,8 @@
 
 #include "../record.h"
 
-#if PG_VERSION_NUM != 180007
-#error "pggql native storage requires the audited PostgreSQL 18.7 implementation"
+#if PG_VERSION_NUM != 180007 && PG_VERSION_NUM != 190000
+#error "pggql native storage requires the audited PostgreSQL 18.7 or 19.0 implementation"
 #endif
 
 #define GQL_NATIVE_TUPLE 0x0800
@@ -19,9 +19,17 @@
 StaticAssertDecl((GQL_NATIVE_TUPLE & (HEAP_NATTS_MASK | HEAP2_XACT_MASK)) == 0,
 				 "native flag must not overlap PostgreSQL 18 tuple flags");
 
+#ifndef PG_GQL_NATIVE_RENAMES_H
 extern const TupleTableSlotOps GqlTTSOps;
 extern const TableAmRoutine *gql_GetHeapamTableAmRoutine(void);
 extern HeapTuple gql_heap_getnext(TableScanDesc sscan, ScanDirection direction);
+extern TupleTableSlot *gql_StoreBufferHeapTuple(HeapTuple tuple,
+												TupleTableSlot *slot, Buffer buffer);
+extern TupleTableSlot *gql_StorePinnedBufferHeapTuple(HeapTuple tuple,
+													  TupleTableSlot *slot, Buffer buffer);
+extern TupleTableSlot *gql_StoreHeapTuple(HeapTuple tuple, TupleTableSlot *slot,
+										  bool should_free);
+#endif
 extern uint8 gql_native_check_desc(TupleDesc desc);
 extern void gql_native_check_relation(Relation relation);
 extern void gql_native_check_write(Relation relation);
@@ -38,12 +46,6 @@ extern void gql_native_toast_delete(Relation relation, HeapTuple tuple,
 extern void gql_native_slot_written(TupleTableSlot *slot, HeapTuple tuple);
 extern bool gql_native_key_test(HeapTuple tuple, TupleDesc desc, int nkeys,
 								ScanKey keys);
-extern TupleTableSlot *gql_StoreBufferHeapTuple(HeapTuple tuple,
-											  TupleTableSlot *slot, Buffer buffer);
-extern TupleTableSlot *gql_StorePinnedBufferHeapTuple(HeapTuple tuple,
-													TupleTableSlot *slot, Buffer buffer);
-extern TupleTableSlot *gql_StoreHeapTuple(HeapTuple tuple, TupleTableSlot *slot,
-										bool should_free);
 extern bool gql_native_slot_record_view(TupleTableSlot *slot, GqlRecordView *view);
 
 #endif

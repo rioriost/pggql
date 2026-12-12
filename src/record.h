@@ -6,6 +6,14 @@
 #include "utils/jsonb.h"
 #include "utils/uuid.h"
 
+#ifndef pg_fallthrough
+#if !defined(__FRAMAC__) && (defined(__GNUC__) || defined(__clang__))
+#define pg_fallthrough __attribute__((fallthrough))
+#else
+#define pg_fallthrough ((void) 0)
+#endif
+#endif
+
 #define GQL_MAX_STRING_CHARS 131072
 
 #define GQL_NODE_RECORD_V1 0x11

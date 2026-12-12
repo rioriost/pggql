@@ -11,10 +11,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 final class BenchTransactionsProfile implements AutoCloseable {
     private static final Path CGROUP = Path.of("/sys/fs/cgroup");
@@ -30,6 +32,13 @@ final class BenchTransactionsProfile implements AutoCloseable {
     private LinuxCounters end;
     private double[] walStart;
 
+    private static Path cgroupFile(String file) {
+        Path resolved = CGROUP.resolve(file).normalize();
+        if (!resolved.startsWith(CGROUP) || !CGROUP.equals(resolved.getParent()))
+            throw new IllegalArgumentException("Unsafe cgroup file name: " + file);
+        return resolved;
+    }
+
     private record LinuxCounters(Map<String, Long> cpu, Map<String, Long> mem, List<Long> ticks) {
         static LinuxCounters read() throws IOException {
             try (var lines = Files.lines(Path.of("/proc/stat"))) {
@@ -43,7 +52,7 @@ final class BenchTransactionsProfile implements AutoCloseable {
 
         private static Map<String, Long> counters(String file) throws IOException {
             var totals = new TreeMap<String, Long>();
-            for (String line : Files.readAllLines(CGROUP.resolve(file))) {
+            for (String line : Files.readAllLines(cgroupFile(file))) {
                 String[] pair = line.trim().split("\\s+");
                 totals.put(pair[0], Long.parseLong(pair[1]));
             }
@@ -64,7 +73,7 @@ final class BenchTransactionsProfile implements AutoCloseable {
         this.monitor = monitor;
     }
 
-    void start() throws Exception {
+    void start() throws SQLException, IOException {
         try (var stmt = monitor.createStatement()) {
             stmt.execute("SET pg_stat_statements.track = none; SET statement_timeout = '5s'");
             stmt.execute("SELECT pg_stat_statements_reset()");
@@ -72,7 +81,7 @@ final class BenchTransactionsProfile implements AutoCloseable {
         walStart = walCounters();
         System.out.printf("# Linux %s (%s); cgroup cpu.max=%s memory.max=%s; JVM CPUs=%d%n",
                 System.getProperty("os.version"), System.getProperty("os.arch"),
-                Files.readString(CGROUP.resolve("cpu.max")).trim(), Files.readString(CGROUP.resolve("memory.max")).trim(),
+                Files.readString(cgroupFile("cpu.max")).trim(), Files.readString(cgroupFile("memory.max")).trim(),
                 Runtime.getRuntime().availableProcessors());
         start = LinuxCounters.read();
         sampling = true;
@@ -117,7 +126,7 @@ final class BenchTransactionsProfile implements AutoCloseable {
         }
     }
 
-    void report() throws Exception {
+    void report() throws SQLException, InterruptedException, ExecutionException, TimeoutException {
         int samples = polls.get(10, TimeUnit.SECONDS);
         end.reportSince(start);
         System.out.printf("profile_wait_polls,%d%n", samples);
@@ -144,11 +153,17 @@ final class BenchTransactionsProfile implements AutoCloseable {
         }
     }
 
-    @Override public void close() throws Exception {
+    @Override public void close() throws SQLException {
         sampling = false;
         executor.shutdownNow();
         try (monitor) {
-            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
+            boolean terminated = false;
+            try {
+                terminated = executor.awaitTermination(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (!terminated) {
                 monitor.abort(Runnable::run);
                 throw new IllegalStateException("Profile sampler did not stop");
             }

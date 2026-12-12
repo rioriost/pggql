@@ -208,6 +208,7 @@ RESET min_parallel_table_scan_size;
 RESET parallel_setup_cost;
 RESET parallel_tuple_cost;
 RESET max_parallel_workers_per_gather;
+SET jit = on;
 SET jit_above_cost = 0;
 SET jit_inline_above_cost = 0;
 SET jit_optimize_above_cost = 0;
@@ -221,6 +222,7 @@ BEGIN
     ASSERT (SELECT sum((properties->>'v')::int) FROM native_parallel) = 200010000;
 END;
 $$;
+RESET jit;
 RESET jit_above_cost;
 RESET jit_inline_above_cost;
 RESET jit_optimize_above_cost;

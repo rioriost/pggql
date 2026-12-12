@@ -537,8 +537,8 @@ SQL DDL began.
 Outside this baseline: quantified paths (Phase 2b), named path metadata (Phase 2c),
 node labels (Phase 2h), fixed multi-hop paths (Phase 2j), multiple fixed patterns
 (Phase 2k), either-direction fixed terms (Phase 2l), and Boolean WHERE (Phase 2m).
-Unsupported: undirected-only pattern syntax and abbreviated paths,
-schema-typed GQL properties, and SQL/PGQ.
+Unsupported: undirected-only pattern syntax, abbreviated paths,
+and schema-typed GQL properties.
 Unsupported/malformed input raises an error;
 unparsed text is never passed through as SQL.
 

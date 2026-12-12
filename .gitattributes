@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+/docs/ISO_IEC_39075_2024.pdf export-ignore
+/docs/iso39075/ export-ignore
+/docs/iso39075/** export-ignore

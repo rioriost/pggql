@@ -6,6 +6,7 @@
 #include <math.h>
 
 #include "access/detoast.h"
+#include "catalog/pg_type_d.h"
 #include "common/int.h"
 #include "common/unicode_case.h"
 #include "common/unicode_category.h"
@@ -21,6 +22,7 @@
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
+#include "utils/tuplestore.h"
 
 #include "query.h"
 #include "unicode_xid.h"
@@ -203,10 +205,10 @@ static bool predicate_references_binding(const GqlPredicate *predicate,
 										 const GqlBindingSearch *search);
 
 static int
-utf8_position_advance(const char *text, Size length, int position)
+utf8_position_advance(const char *str, Size length, int position)
 {
 	for (Size i = 0; i < length; i++)
-		position += ((unsigned char) text[i] & 0xc0) != 0x80;
+		position += ((unsigned char) str[i] & 0xc0) != 0x80;
 	return position;
 }
 
@@ -335,14 +337,14 @@ parse_error(GqlParser *parser, int code, const char *message)
 }
 
 static int
-separator_space_width(const char *text, bool utf8)
+separator_space_width(const char *str, bool utf8)
 {
-	unsigned char first = (unsigned char) *text;
+	unsigned char first = (unsigned char) *str;
 
 	if (first == ' ' || (first >= '\t' && first <= '\r'))
 		return 1;
-	if (utf8 && first >= 0x80 && pg_u_prop_white_space(utf8_to_unicode((const unsigned char *) text)))
-		return pg_utf_mblen((const unsigned char *) text);
+	if (utf8 && first >= 0x80 && pg_u_prop_white_space(utf8_to_unicode((const unsigned char *) str)))
+		return pg_utf_mblen((const unsigned char *) str);
 	return 0;
 }
 
@@ -353,15 +355,15 @@ bidi_control(pg_wchar cp)
 }
 
 static pg_wchar
-quoted_character_escape(const char *text, bool utf8)
+quoted_character_escape(const char *str, bool utf8)
 {
-	unsigned char first = (unsigned char) *text;
+	unsigned char first = (unsigned char) *str;
 	pg_wchar	cp;
 	pg_unicode_category category;
 
 	if (!utf8 && first >= 0x80)
 		return 0;
-	cp = utf8 ? utf8_to_unicode((const unsigned char *) text) : first;
+	cp = utf8 ? utf8_to_unicode((const unsigned char *) str) : first;
 	category = unicode_category(cp);
 	if (category == PG_U_UNASSIGNED || bidi_control(cp) ||
 		(category == PG_U_CONTROL && !pg_u_prop_white_space(cp)))
@@ -444,9 +446,9 @@ digit(char c)
 }
 
 static int
-identifier_width(const char *text, bool utf8, bool start)
+identifier_width(const char *str, bool utf8, bool start)
 {
-	unsigned char c = (unsigned char) *text;
+	unsigned char c = (unsigned char) *str;
 	pg_wchar	cp;
 	size_t		lo = 0;
 	size_t		hi = lengthof(gql_xid_ranges);
@@ -456,7 +458,7 @@ identifier_width(const char *text, bool utf8, bool start)
 			c == '_' || (!start && digit(c));
 	if (!utf8)
 		return 0;
-	cp = utf8_to_unicode((const unsigned char *) text);
+	cp = utf8_to_unicode((const unsigned char *) str);
 	while (lo < hi)
 	{
 		size_t		mid = lo + (hi - lo) / 2;
@@ -469,23 +471,23 @@ identifier_width(const char *text, bool utf8, bool start)
 		{
 			if (start && !gql_xid_ranges[mid].start)
 				return 0;
-			return pg_utf_mblen((const unsigned char *) text);
+			return pg_utf_mblen((const unsigned char *) str);
 		}
 	}
 	return 0;
 }
 
 static const char *
-identifier_end(const char *text, bool utf8, bool regular)
+identifier_end(const char *str, bool utf8, bool regular)
 {
-	int			width = identifier_width(text, utf8, regular);
+	int			width = identifier_width(str, utf8, regular);
 
 	while (width != 0)
 	{
-		text += width;
-		width = identifier_width(text, utf8, false);
+		str += width;
+		width = identifier_width(str, utf8, false);
 	}
-	return text;
+	return str;
 }
 
 static bool
@@ -593,11 +595,11 @@ integer_digit(char c)
 }
 
 static int
-integer_base(const char *text)
+integer_base(const char *str)
 {
-	if (text[0] == '0')
+	if (str[0] == '0')
 	{
-		switch (text[1])
+		switch (str[1])
 		{
 			case 'x':
 				return 16;
@@ -611,13 +613,13 @@ integer_base(const char *text)
 }
 
 static int
-number_digit_width(const char *text, int base, bool utf8)
+number_digit_width(const char *str, int base, bool utf8)
 {
-	if (integer_digit(*text) < base)
+	if (integer_digit(*str) < base)
 		return 1;
-	if (base == 10 && utf8 && (unsigned char) *text >= 0x80 &&
-		unicode_category(utf8_to_unicode((const unsigned char *) text)) == PG_U_DECIMAL_NUMBER)
-		return pg_utf_mblen((const unsigned char *) text);
+	if (base == 10 && utf8 && (unsigned char) *str >= 0x80 &&
+		unicode_category(utf8_to_unicode((const unsigned char *) str)) == PG_U_DECIMAL_NUMBER)
+		return pg_utf_mblen((const unsigned char *) str);
 	return 0;
 }
 
@@ -762,22 +764,22 @@ numeric_token(const GqlParser *parser)
 }
 
 static char *
-decimal_spelling(const char *text, bool negative)
+decimal_spelling(const char *str, bool negative)
 {
-	int			base = integer_base(text);
-	char	   *number = palloc(strlen(text) + 2);
+	int			base = integer_base(str);
+	char	   *number = palloc(strlen(str) + 2);
 	char	   *out = number;
 
 	if (negative)
 		*out++ = '-';
-	for (; *text != '\0'; text++)
+	for (; *str != '\0'; str++)
 	{
-		if (base == 10 && text[1] == '\0' &&
-			(*text == 'm' || *text == 'M' || *text == 'f' || *text == 'F' ||
-			 *text == 'd' || *text == 'D'))
+		if (base == 10 && str[1] == '\0' &&
+			(*str == 'm' || *str == 'M' || *str == 'f' || *str == 'F' ||
+			 *str == 'd' || *str == 'D'))
 			continue;
-		if (*text != '_')
-			*out++ = *text;
+		if (*str != '_')
+			*out++ = *str;
 	}
 	*out = '\0';
 	return number;
@@ -2805,7 +2807,7 @@ comparison(GqlParser *parser)
 		case TOKEN_LEFT_ARROW:
 			/* In a comparison, leave the minus for the right operand. */
 			parser->cursor = parser->start + 1;
-			/* fall through */
+			pg_fallthrough;
 		case '<':
 			op = GQL_COMPARE_LT;
 			break;
@@ -3072,7 +3074,7 @@ value_expression(GqlParser *parser)
 }
 
 static GqlExpr *parse_where_value(GqlParser *parser, GqlValue *literal, bool clause_where);
-static bool is_mapped_group_expression(GqlParser *parser, const GqlExpr *expr, const List *groups);
+static bool is_mapped_group_expression(const GqlExpr *expr, const List *groups);
 
 static bool
 comparison_token(int token)
@@ -5775,7 +5777,6 @@ static void parse_return(GqlParser *parser, GqlQuery *query);
 static void parse_ambient_query(GqlParser *parser, GqlQuery *query, bool exists);
 static void parse_select(GqlParser *parser, GqlQuery *query);
 static void parse_procedure_preamble(GqlParser *parser);
-static const char *parse_graph_name(GqlParser *parser, bool type_may_follow);
 static void flag_group_aggregates(GqlParser *parser);
 
 static bool
@@ -6562,8 +6563,8 @@ starts_call_statement(GqlParser *parser)
 static void
 parse_call_statement(GqlParser *parser, GqlQuery *query)
 {
-	const char *call_start;
 	bool		optional = false;
+	const char *call_start;
 
 	if (keyword(parser, "OPTIONAL"))
 	{
@@ -6607,7 +6608,6 @@ parse_call_statement(GqlParser *parser, GqlQuery *query)
 			}
 			query->select_input = sub;
 		}
-		(void) optional;
 		return;
 	}
 
@@ -6860,13 +6860,13 @@ scalar_result_allows_exists(GqlScalarContext context)
 }
 
 static bool
-terminal_sort_aggregate_syntax(const GqlParser *parser, GqlScalarContext context)
+terminal_sort_aggregate_syntax(GqlScalarContext context)
 {
 	return context == GQL_SCALAR_RETURN_ORDER;
 }
 
 static bool
-input_sort_aggregate_syntax(const GqlParser *parser, GqlScalarContext context)
+input_sort_aggregate_syntax(GqlScalarContext context)
 {
 	return context == GQL_SCALAR_INPUT_ORDER;
 }
@@ -6925,7 +6925,6 @@ make_scalar_expr(GqlParser *parser, GqlScalarKind kind, GqlScalarContext context
 	return expr;
 }
 
-static GqlScalarExpr *parse_scalar_expr(GqlParser *parser, int depth, int min_precedence, GqlScalarContext context);
 static GqlExpr *aggregate_expression(GqlParser *parser, GqlAggregate aggregate,
 									 GqlScalarContext context, bool nested, int depth);
 
@@ -7858,7 +7857,7 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool p
 	{
 		const char *rec_start = parser->start;
 		bool		has_kw = keyword(parser, "RECORD");
-		JsonbParseState *state = NULL;
+		GqlJsonbState state = {0};
 
 		flag_feature(parser, "GV45", rec_start);
 		expr = make_scalar_expr(parser, GQL_SCALAR_LITERAL, context);
@@ -7897,7 +7896,7 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool p
 			}
 		}
 		expect_token(parser, '}');
-		expr->value.literal = JsonbValueToJsonb(pushJsonbValue(&state, WJB_END_OBJECT, NULL));
+		expr->value.literal = gql_finish_jsonb(&state, WJB_END_OBJECT);
 		return parse_scalar_property(parser, expr, context);
 	}
 	if (((keyword(parser, "LIST") || keyword(parser, "ARRAY") || keyword(parser, "PATH")) &&
@@ -7907,7 +7906,7 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool p
 		const char *list_start = parser->start;
 		bool		is_path = keyword(parser, "PATH");
 		bool		has_kw = is_path || keyword(parser, "LIST") || keyword(parser, "ARRAY");
-		JsonbParseState *state = NULL;
+		GqlJsonbState state = {0};
 
 		flag_feature(parser, is_path ? "GE06" : "GV50", list_start);
 		expr = make_scalar_expr(parser, GQL_SCALAR_LITERAL, context);
@@ -7938,7 +7937,7 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool p
 			}
 		}
 		expect_token(parser, ']');
-		expr->value.literal = JsonbValueToJsonb(pushJsonbValue(&state, WJB_END_ARRAY, NULL));
+		expr->value.literal = gql_finish_jsonb(&state, WJB_END_ARRAY);
 		return parse_scalar_property(parser, expr, context);
 	}
 	if (keyword(parser, "INTERVAL"))
@@ -8460,8 +8459,8 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool p
 	check_ordinary_count_star(parser, context);
 	if ((!scalar_result_context(context) || context == GQL_SCALAR_RETURN ||
 		 context == GQL_SCALAR_RESULT ||
-		 terminal_sort_aggregate_syntax(parser, context) ||
-		 input_sort_aggregate_syntax(parser, context)) &&
+		 terminal_sort_aggregate_syntax(context) ||
+		 input_sort_aggregate_syntax(context)) &&
 		(context != GQL_SCALAR_INLINE_OPERAND || parser->request_syntax) &&
 		regular_function_token(parser))
 	{
@@ -8563,7 +8562,7 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool p
 	if (keyword(parser, "GQLSTATUS") && !regular_function_token(parser))
 	{
 		const char *status_start = parser->start;
-		JsonbParseState *state = NULL;
+		GqlJsonbState state = {0};
 		JsonbValue	jbk;
 		JsonbValue	jbv;
 
@@ -8587,7 +8586,7 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool p
 		jbv.val.string.val = "successful completion";
 		jbv.val.string.len = strlen("successful completion");
 		pushJsonbValue(&state, WJB_VALUE, &jbv);
-		expr->value.literal = JsonbValueToJsonb(pushJsonbValue(&state, WJB_END_OBJECT, NULL));
+		expr->value.literal = gql_finish_jsonb(&state, WJB_END_OBJECT);
 		return parse_scalar_property(parser, expr, context);
 	}
 	if ((keyword(parser, "CURRENT_GRAPH") || keyword(parser, "CURRENT_PROPERTY_GRAPH") ||
@@ -8828,15 +8827,15 @@ balance_scalar_logic(const List *terms, int first, int end)
 }
 
 static int
-foldable_decimal_digits(int token, const char *text)
+foldable_decimal_digits(int token, const char *str)
 {
 	int			digits = 0;
 
 	if (token != TOKEN_NUMBER)
 		return 0;
-	while (digits < 19 && digit(text[digits]))
+	while (digits < 19 && digit(str[digits]))
 		digits++;
-	return text[digits] == '\0' ? digits : 0;
+	return str[digits] == '\0' ? digits : 0;
 }
 
 static bool
@@ -9588,7 +9587,7 @@ capturable_additive_case_test(const GqlScalarExpr *test, int *remaining, bool si
 		case GQL_SCALAR_XOR:
 			if (simple)
 				return false;
-			/* FALLTHROUGH */
+			pg_fallthrough;
 		case GQL_SCALAR_OR:
 			return capturable_additive_case_test(test->left, remaining, simple) &&
 				capturable_additive_case_test(test->right, remaining, simple);
@@ -9653,7 +9652,7 @@ capturable_additive_seed(const GqlScalarExpr *expr, int *remaining)
 				expr = expr->right;
 				Assert(expr->kind == GQL_SCALAR_COALESCE);
 			}
-			/* FALLTHROUGH */
+			pg_fallthrough;
 		case GQL_SCALAR_NULLIF:
 			*remaining -= 2;
 			return *remaining >= 0 &&
@@ -10560,7 +10559,7 @@ parse_where_value(GqlParser *parser, GqlValue *literal, bool clause_where)
 	}
 	expr = wrap_scalar_value(scalar, &start, context);
 	if (clause_where && parser->flag_scope.predicate_groups != NIL &&
-		is_mapped_group_expression(parser, expr, parser->flag_scope.predicate_groups))
+		is_mapped_group_expression(expr, parser->flag_scope.predicate_groups))
 		flag_feature(parser, "PGGQL_GROUP_MEMBER_PREDICATE", start.start);
 	return expr;
 }
@@ -10870,8 +10869,8 @@ aggregate_expression(GqlParser *parser, GqlAggregate aggregate, GqlScalarContext
 		parser->inside_aggregate = true;
 		if (context == GQL_SCALAR_RETURN || context == GQL_SCALAR_RESULT ||
 			context == GQL_SCALAR_GROUP_OPERAND ||
-			terminal_sort_aggregate_syntax(parser, context) ||
-			input_sort_aggregate_syntax(parser, context) || nested)
+			terminal_sort_aggregate_syntax(context) ||
+			input_sort_aggregate_syntax(context) || nested)
 			expr->operand = scalar_value_expression(parser, depth, context);
 		else
 			expr->operand = result_expression(parser, context, true);
@@ -10899,8 +10898,8 @@ static GqlExpr *
 result_expression(GqlParser *parser, GqlScalarContext context, bool nested)
 {
 	if (context != GQL_SCALAR_RETURN && context != GQL_SCALAR_RESULT &&
-		!terminal_sort_aggregate_syntax(parser, context) &&
-		!input_sort_aggregate_syntax(parser, context) &&
+		!terminal_sort_aggregate_syntax(context) &&
+		!input_sort_aggregate_syntax(context) &&
 		regular_function_token(parser))
 	{
 		GqlAggregate aggregate = aggregate_kind(parser);
@@ -11111,7 +11110,7 @@ parse_sort_key(GqlParser *parser, GqlOrderKey *order, bool input, const GqlQuery
 	}
 }
 
-static bool has_outer_value_aggregate(GqlParser *parser, const GqlExpr *expr);
+static bool has_outer_value_aggregate(const GqlExpr *expr);
 
 static void
 parse_page_clause(GqlParser *parser, GqlPageClause *page, bool input, const GqlQuery *query)
@@ -11173,9 +11172,9 @@ parse_page_clause(GqlParser *parser, GqlPageClause *page, bool input, const GqlQ
 												   true, false);
 			}
 			if (parser->flags != NULL && !input && return_query != NULL &&
-				key->contains_aggregate && has_outer_value_aggregate(parser, key->expr))
+				key->contains_aggregate && has_outer_value_aggregate(key->expr))
 				flag_feature(parser, "GF20", start);
-			if (groups != NIL && is_mapped_group_expression(parser, key->expr, groups))
+			if (groups != NIL && is_mapped_group_expression(key->expr, groups))
 				flag_feature(parser, "PGGQL_GROUP_MEMBER_SORT_KEY", start);
 			if (keyword(parser, "DESC") || keyword(parser, "DESCENDING"))
 			{
@@ -11395,7 +11394,7 @@ parse_result_items(GqlParser *parser, GqlQuery *query, bool select)
 				if (name != NULL)
 					bind_quoted_name(parser, expr, name, &start);
 			}
-			if (groups != NIL && is_mapped_group_expression(parser, expr, groups))
+			if (groups != NIL && is_mapped_group_expression(expr, groups))
 				flag_feature(parser, "PGGQL_GROUP_MEMBER_PROJECTION", start.start);
 			if (expr->kind == GQL_EXPR_AGGREGATE || expr->unit_scalar)
 				query->grouping = GQL_GROUP_IMPLICIT;
@@ -11510,25 +11509,26 @@ visit_scalar_value_references(GqlParser *parser, const GqlScalarExpr *scalar,
 }
 
 static bool
-is_group_member_reference(GqlParser *parser, const GqlExpr *expr, bool nested, const void *context)
+is_group_member_reference(GqlParser *parser pg_attribute_unused(), const GqlExpr *expr,
+						  bool nested pg_attribute_unused(), const void *context)
 {
 	return gql_is_group_member_kind(expr->kind) &&
 		expr->variable != NULL && binding_name_in_list(expr->variable, context);
 }
 
 static bool
-scalar_maps_group_members(GqlParser *parser, const GqlScalarExpr *scalar, const List *groups)
+scalar_maps_group_members(const GqlScalarExpr *scalar, const List *groups)
 {
-	return visit_scalar_value_references(parser, scalar, false, GQL_PARENS_EITHER,
+	return visit_scalar_value_references(NULL, scalar, false, GQL_PARENS_EITHER,
 										 is_group_member_reference, groups);
 }
 
 static bool
-is_mapped_group_expression(GqlParser *parser, const GqlExpr *expr, const List *groups)
+is_mapped_group_expression(const GqlExpr *expr, const List *groups)
 {
 	if (expr->kind == GQL_EXPR_COMPOUND)
-		return scalar_maps_group_members(parser, expr->compound, groups);
-	return is_group_member_reference(parser, expr, false, groups);
+		return scalar_maps_group_members(expr->compound, groups);
+	return is_group_member_reference(NULL, expr, false, groups);
 }
 
 static GqlScalarExpr *
@@ -11537,28 +11537,29 @@ parse_write_value(GqlParser *parser, const List *groups)
 	const char *start = parser->start;
 	GqlScalarExpr *value = parse_scalar_expr(parser, 0, 1, GQL_SCALAR_WRITE);
 
-	if (groups != NIL && scalar_maps_group_members(parser, value, groups))
+	if (groups != NIL && scalar_maps_group_members(value, groups))
 		flag_feature(parser, "PGGQL_GROUP_MEMBER_WRITE_VALUE", start);
 	return value;
 }
 
 static bool
-is_group_operand_reference(GqlParser *parser, const GqlExpr *expr, bool nested, const void *context)
+is_group_operand_reference(GqlParser *parser pg_attribute_unused(), const GqlExpr *expr,
+						   bool nested pg_attribute_unused(), const void *context)
 {
 	return (expr->kind == GQL_EXPR_VARIABLE || gql_is_group_member_kind(expr->kind)) &&
 		expr->variable != NULL && binding_name_in_list(expr->variable, context);
 }
 
 static bool
-aggregate_maps_group(GqlParser *parser, const GqlExpr *operand, const List *groups)
+aggregate_maps_group(const GqlExpr *operand, const List *groups)
 {
 	if (groups == NIL)
 		return false;
 	/* An aggregate nested in the operand produces a value, not a group reference. */
 	if (operand->kind == GQL_EXPR_COMPOUND)
-		return visit_scalar_value_references(parser, operand->compound, false, GQL_PARENS_EITHER,
+		return visit_scalar_value_references(NULL, operand->compound, false, GQL_PARENS_EITHER,
 											 is_group_operand_reference, groups);
-	return is_group_operand_reference(parser, operand, false, groups);
+	return is_group_operand_reference(NULL, operand, false, groups);
 }
 
 static void
@@ -11578,12 +11579,12 @@ flag_group_aggregates(GqlParser *parser)
 	{
 		const GqlExpr *aggregate = lfirst(cell);
 		const GqlExpr *operand = aggregate->operand;
-		bool		per_leaf = aggregate_maps_group(parser, operand, nested_groups);
+		bool		per_leaf = aggregate_maps_group(operand, nested_groups);
 
 		if (per_leaf)
 			flag_feature_at(parser, "PGGQL_GROUP_LEAF_AGGREGATE", aggregate->position);
 		if ((operand->kind != GQL_EXPR_VARIABLE || operand->nested_value_expression) &&
-			(per_leaf || aggregate_maps_group(parser, operand, groups)))
+			(per_leaf || aggregate_maps_group(operand, groups)))
 			flag_feature_at(parser, "GQ17", aggregate->position);
 	}
 	list_free(nested_groups);
@@ -11591,18 +11592,19 @@ flag_group_aggregates(GqlParser *parser)
 }
 
 static bool
-is_outer_aggregate(GqlParser *parser, const GqlExpr *expr, bool nested, const void *context)
+is_outer_aggregate(GqlParser *parser pg_attribute_unused(), const GqlExpr *expr,
+				   bool nested, const void *context pg_attribute_unused())
 {
 	return !nested && expr->kind == GQL_EXPR_AGGREGATE;
 }
 
 static bool
-has_outer_value_aggregate(GqlParser *parser, const GqlExpr *expr)
+has_outer_value_aggregate(const GqlExpr *expr)
 {
 	if (expr->kind == GQL_EXPR_COMPOUND)
-		return visit_scalar_value_references(parser, expr->compound, false, GQL_PARENS_EITHER,
+		return visit_scalar_value_references(NULL, expr->compound, false, GQL_PARENS_EITHER,
 											 is_outer_aggregate, NULL);
-	return is_outer_aggregate(parser, expr, expr->nested_value_expression, NULL);
+	return is_outer_aggregate(NULL, expr, expr->nested_value_expression, NULL);
 }
 
 static bool

@@ -68,12 +68,18 @@ typedef struct GqlBfsDirect
 {
 	GqlShortestPlan *shortest;
 	Snapshot	snapshot;
+	Relation	nodes_rel;
+	Relation	pkey_rel;
+	IndexScanDesc node_scan;
+	TupleTableSlot *node_slot;
+	GqlRlsFilter nodes_rls;
 	Relation	edges_rel;
 	Relation	outgoing_rel;
 	Relation	incoming_rel;
 	IndexScanDesc outgoing_scan;
 	IndexScanDesc incoming_scan;
 	TupleTableSlot *slot;
+	GqlRlsFilter edges_rls;
 	const char *edge_label;
 	Size		edge_label_len;
 } GqlBfsDirect;
@@ -115,6 +121,8 @@ close_direct_scan(GqlBfsDirect *direct)
 {
 	if (direct == NULL)
 		return;
+	gql_close_rls_filter(&direct->edges_rls);
+	gql_close_rls_filter(&direct->nodes_rls);
 	if (direct->outgoing_scan != NULL)
 	{
 		index_endscan(direct->outgoing_scan);
@@ -144,6 +152,26 @@ close_direct_scan(GqlBfsDirect *direct)
 	{
 		table_close(direct->edges_rel, AccessShareLock);
 		direct->edges_rel = NULL;
+	}
+	if (direct->node_scan != NULL)
+	{
+		index_endscan(direct->node_scan);
+		direct->node_scan = NULL;
+	}
+	if (direct->node_slot != NULL)
+	{
+		ExecDropSingleTupleTableSlot(direct->node_slot);
+		direct->node_slot = NULL;
+	}
+	if (direct->pkey_rel != NULL)
+	{
+		index_close(direct->pkey_rel, AccessShareLock);
+		direct->pkey_rel = NULL;
+	}
+	if (direct->nodes_rel != NULL)
+	{
+		table_close(direct->nodes_rel, AccessShareLock);
+		direct->nodes_rel = NULL;
 	}
 }
 
@@ -277,7 +305,7 @@ start_side(GqlBfs *search, GqlBfsSide *side, int64 start)
 }
 
 static void
-record_bfs_edge(GqlQuery *query, GqlBfs *search, GqlBfsSide *side,
+record_bfs_edge(GqlBfs *search, GqlBfsSide *side,
 				GqlBfsVertex **target_out, GqlBfsVertex *previous,
 				int64 from_id, int64 from_partition, int64 next_id, int64 edge_id,
 				int64 start, int64 end, int depth, int depth_key_limit,
@@ -395,13 +423,16 @@ node_has_label(Datum labels_datum, const char *expected)
 
 static bool
 lookup_direct_endpoint(IndexScanDesc scan, TupleTableSlot *slot,
-					   int64 node_id, const char *required_label)
+					   GqlRlsFilter *nodes_rls, int64 node_id,
+					   const char *required_label)
 {
 	ScanKeyData skey;
 
 	ScanKeyInit(&skey, 1, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(node_id));
 	index_rescan(scan, &skey, 1, NULL, 0);
 	if (!index_getnext_slot(scan, ForwardScanDirection, slot))
+		return false;
+	if (nodes_rls != NULL && nodes_rls->active && !gql_eval_rls_slot(nodes_rls, slot))
 		return false;
 	if (required_label == NULL)
 		return true;
@@ -438,16 +469,36 @@ open_direct_endpoints_and_scan(GqlQueryPlan *plan, GqlBfsDirect *direct,
 	nodes_rel = table_open(shortest->nodes_oid, AccessShareLock);
 	pkey_rel = index_open(shortest->nodes_index_oid, AccessShareLock);
 	node_slot = table_slot_create(nodes_rel, NULL);
-	node_scan = index_beginscan(nodes_rel, pkey_rel, snapshot, NULL, 1, 0);
-	matched = lookup_direct_endpoint(node_scan, node_slot, start_id, shortest->start_label) &&
+	node_scan = gql_index_beginscan(nodes_rel, pkey_rel, snapshot, 1, 0);
+	gql_open_rls_filter(nodes_rel, &direct->nodes_rls);
+	matched = lookup_direct_endpoint(node_scan, node_slot, &direct->nodes_rls,
+									 start_id, shortest->start_label) &&
 		(start_id == end_id && shortest->end_label == NULL ? true :
-		 lookup_direct_endpoint(node_scan, node_slot, end_id, shortest->end_label));
-	index_endscan(node_scan);
-	ExecDropSingleTupleTableSlot(node_slot);
-	index_close(pkey_rel, AccessShareLock);
-	table_close(nodes_rel, AccessShareLock);
+		 lookup_direct_endpoint(node_scan, node_slot, &direct->nodes_rls,
+								end_id, shortest->end_label));
 	if (!matched)
+	{
+		gql_close_rls_filter(&direct->nodes_rls);
+		index_endscan(node_scan);
+		ExecDropSingleTupleTableSlot(node_slot);
+		index_close(pkey_rel, AccessShareLock);
+		table_close(nodes_rel, AccessShareLock);
 		return false;
+	}
+	if (direct->nodes_rls.active)
+	{
+		direct->nodes_rel = nodes_rel;
+		direct->pkey_rel = pkey_rel;
+		direct->node_slot = node_slot;
+		direct->node_scan = node_scan;
+	}
+	else
+	{
+		index_endscan(node_scan);
+		ExecDropSingleTupleTableSlot(node_slot);
+		index_close(pkey_rel, AccessShareLock);
+		table_close(nodes_rel, AccessShareLock);
+	}
 
 	plan->values[shortest->result_base + GQL_SHORTEST_START_ID] = Int64GetDatum(start_id);
 	plan->nulls[shortest->result_base + GQL_SHORTEST_START_ID] = ' ';
@@ -460,8 +511,11 @@ open_direct_endpoints_and_scan(GqlQueryPlan *plan, GqlBfsDirect *direct,
 	direct->snapshot = snapshot;
 	direct->edges_rel = table_open(shortest->edges_oid, AccessShareLock);
 	direct->slot = table_slot_create(direct->edges_rel, NULL);
+	gql_open_rls_filter(direct->edges_rel, &direct->edges_rls);
 	direct->edge_label = shortest->edge_label;
 	direct->edge_label_len = shortest->edge_label != NULL ? strlen(shortest->edge_label) : 0;
+	if (direct->nodes_rls.active || direct->edges_rls.active)
+		elog(DEBUG2, "GQL executed native RLS direct BFS");
 	return true;
 }
 
@@ -473,16 +527,16 @@ get_direct_edge_scan(GqlBfsDirect *direct, bool outgoing)
 		if (direct->outgoing_scan == NULL)
 		{
 			direct->outgoing_rel = index_open(direct->shortest->outgoing_index_oid, AccessShareLock);
-			direct->outgoing_scan = index_beginscan(direct->edges_rel, direct->outgoing_rel,
-													direct->snapshot, NULL, 1, 0);
+			direct->outgoing_scan = gql_index_beginscan(direct->edges_rel, direct->outgoing_rel,
+														direct->snapshot, 1, 0);
 		}
 		return direct->outgoing_scan;
 	}
 	if (direct->incoming_scan == NULL)
 	{
 		direct->incoming_rel = index_open(direct->shortest->incoming_index_oid, AccessShareLock);
-		direct->incoming_scan = index_beginscan(direct->edges_rel, direct->incoming_rel,
-												direct->snapshot, NULL, 1, 0);
+		direct->incoming_scan = gql_index_beginscan(direct->edges_rel, direct->incoming_rel,
+													direct->snapshot, 1, 0);
 	}
 	return direct->incoming_scan;
 }
@@ -509,6 +563,8 @@ scan_direct_branch(GqlQuery *query, GqlBfs *search, GqlBfsSide *side,
 		int64		next_id;
 		int64		edge_id = 0;
 
+		if (direct->edges_rls.active && !gql_eval_rls_slot(&direct->edges_rls, slot))
+			continue;
 		if (direct->edge_label != NULL)
 		{
 			Datum		label = slot_getattr(slot, 4, &isnull);
@@ -519,9 +575,13 @@ scan_direct_branch(GqlQuery *query, GqlBfs *search, GqlBfsSide *side,
 		next_id = DatumGetInt64(slot_getattr(slot, next_attnum, &isnull));
 		if (exclude_loops && next_id == from_id)
 			continue;
+		if (direct->nodes_rls.active &&
+			!lookup_direct_endpoint(direct->node_scan, direct->node_slot,
+									&direct->nodes_rls, next_id, NULL))
+			continue;
 		if (need_edge_id)
 			edge_id = DatumGetInt64(slot_getattr(slot, 1, &isnull));
-		record_bfs_edge(query, search, side, target_out, previous,
+		record_bfs_edge(search, side, target_out, previous,
 						from_id, 0, next_id, edge_id,
 						start, end, depth, depth_key_limit,
 						false, by_depth, witnesses, need_counts, all, reach_only);
@@ -648,7 +708,7 @@ expand_layer(GqlQuery *query, GqlBfs *search, GqlBfsSide *side, SPIPlanPtr expan
 			}
 			else if (witnesses && query->need_edge_ids)
 				edge_id = DatumGetInt64(SPI_getbinval(tuple, desc, 3, &isnull));
-			record_bfs_edge(query, search, side, &target, NULL,
+			record_bfs_edge(search, side, &target, NULL,
 							from_id, from_partition, next_id, edge_id,
 							start, end, depth, depth_key_limit,
 							branch_by_edge, by_depth, witnesses, need_counts, all, reach_only);
@@ -726,6 +786,9 @@ emit_batch_direct(GqlBfs *search)
 							   typid, -1, 0);
 			attno++;
 		}
+#if PG_VERSION_NUM >= 190000
+		TupleDescFinalize(desc);
+#endif
 		search->project_desc = desc;
 		search->project_values = palloc0_array(Datum, Max(ncols, 1));
 		search->project_nulls = palloc0_array(bool, Max(ncols, 1));

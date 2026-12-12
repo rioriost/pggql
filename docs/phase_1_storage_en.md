@@ -458,4 +458,4 @@ suites through `make test` in Apple Container.
 Version `0.1.0` is unreleased: recreate development databases after installation
 script changes. No extension upgrade script, `pg_upgrade` path, cross-major ABI,
 custom-format compatibility, performance target, typed GQL properties, graph
-value types, parser, Custom Scan, or SQL/PGQ support is promised by this milestone.
+value types, parser, or Custom Scan support is promised by this milestone.
