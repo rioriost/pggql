@@ -34,7 +34,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends postgresql-server-dev-18 libicu-dev
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@v4
         with:
           languages: c-cpp
           queries: security-extended,security-and-quality
@@ -44,13 +44,13 @@ jobs:
           make -f Makefile.pgxs PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
 
       - name: Perform CodeQL Analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@v4
         with:
           upload: false
           output: sarif-results
 
       - name: Upload SARIF if Code Scanning is enabled
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         continue-on-error: true
         with:
           sarif_file: sarif-results
