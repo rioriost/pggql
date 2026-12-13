@@ -1599,8 +1599,7 @@ heapam_index_build_range_scan(Relation heapRelation,
 						if (checking_uniqueness || HeapTupleIsHotUpdated(heapTuple))
 						{
 							LockBuffer(hscan->rs_cbuf, BUFFER_LOCK_UNLOCK);
-							XactLockTableWait(xwait, heapRelation, &heapTuple->t_self,
-											  XLTW_InsertIndexUnique);
+							XactLockTableWait(xwait, heapRelation, &heapTuple->t_self, XLTW_InsertIndexUnique);
 							CHECK_FOR_INTERRUPTS();
 							goto recheck;
 						}
@@ -1608,10 +1607,7 @@ heapam_index_build_range_scan(Relation heapRelation,
 						reltuples += 1;
 					}
 					else if (HeapTupleIsHotUpdated(heapTuple))
-					{
-						indexIt = false;
-						indexInfo->ii_BrokenHotChain = true;
-					}
+						indexIt = !(indexInfo->ii_BrokenHotChain = true);
 					else
 						indexIt = true;
 					break;

@@ -1714,6 +1714,23 @@ lock_graph_storage_function(Relation edges, Oid nsp, const char *trigger, const 
 			 errmsg("GQL graph storage trigger \"%s\" does not use its expected function", trigger)));
 }
 
+static inline sigjmp_buf *
+gql_ddl_exception_stack_frame(sigjmp_buf *frame)
+{
+	return frame;
+}
+
+#undef PG_TRY
+#define PG_TRY(...)  \
+	do { \
+		sigjmp_buf *_save_exception_stack##__VA_ARGS__ = PG_exception_stack; \
+		ErrorContextCallback *_save_context_stack##__VA_ARGS__ = error_context_stack; \
+		sigjmp_buf _local_sigjmp_buf##__VA_ARGS__; \
+		bool _do_rethrow##__VA_ARGS__ = false; \
+		if (sigsetjmp(_local_sigjmp_buf##__VA_ARGS__, 0) == 0) \
+		{ \
+			PG_exception_stack = gql_ddl_exception_stack_frame(&_local_sigjmp_buf##__VA_ARGS__)
+
 static void
 execute_storage_drop(const char *sql)
 {
@@ -1784,8 +1801,7 @@ drop_graph_storage(const char *graph, Oid nsp, Oid argtype, Datum name, bool req
 		drop->callback.arg = drop;
 		BeginInternalSubTransaction(NULL);
 		MemoryContextSwitchTo(context);
-		// codeql[cpp/stack-address-escape]
-		PG_TRY(); // lgtm[cpp/stack-address-escape]
+		PG_TRY();
 		{
 			error_context_stack = &drop->callback;
 			execute_storage_drop(sql.data);

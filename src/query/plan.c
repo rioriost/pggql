@@ -2043,6 +2043,22 @@ scalar_type_family(Oid type)
 		type : element_reference_type(type);
 }
 
+static Oid scalar_builtin_family(const GqlScalarExpr *expr);
+
+static bool
+merge_scalar_builtin_family(const GqlScalarExpr *arm, Oid *family)
+{
+	Oid			arm_family;
+
+	if (!OidIsValid(scalar_natural_type(arm)))
+		return true;
+	arm_family = scalar_builtin_family(arm);
+	if (!OidIsValid(arm_family) || (OidIsValid(*family) && *family != arm_family))
+		return false;
+	*family = arm_family;
+	return true;
+}
+
 static Oid
 scalar_builtin_family(const GqlScalarExpr *expr)
 {
@@ -2085,26 +2101,17 @@ scalar_builtin_family(const GqlScalarExpr *expr)
 			bool		searched = expr->kind == GQL_SCALAR_CASE;
 			bool		default_null = expr->default_null_type;
 			Oid			family = InvalidOid;
-			bool		more = true;
+			bool		more;
 
-			for (; expr != NULL && more;)
+			do
 			{
-				const GqlScalarExpr *arm = !expr->continues_conditional && expr->otherwise == NULL &&
-					(!searched || expr->right == NULL) ? expr : (searched ? expr->right : expr->left);
-
-				if (OidIsValid(scalar_natural_type(arm)))
-				{
-					Oid			arm_family = scalar_builtin_family(arm);
-
-					if (!OidIsValid(arm_family) || (OidIsValid(family) && family != arm_family))
-						return InvalidOid;
-					family = arm_family;
-				}
-				more = expr->continues_conditional || (searched ? expr->right != NULL : expr->left != NULL);
-				expr = expr->continues_conditional ? (searched ? expr->otherwise : expr->right) :
-					((searched && expr->right != NULL) ? expr->otherwise :
-					 ((!searched && expr->left != NULL) ? expr->right : NULL));
-			}
+				if (!merge_scalar_builtin_family(searched ? expr->right : expr->left, &family))
+					return InvalidOid;
+				more = expr->continues_conditional;
+				expr = searched ? expr->otherwise : expr->right;
+			} while (more);
+			if (!merge_scalar_builtin_family(expr, &family))
+				return InvalidOid;
 			return OidIsValid(family) ? family : (default_null ? BOOLOID : InvalidOid);
 		}
 		default:

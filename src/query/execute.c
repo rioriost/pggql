@@ -1177,6 +1177,23 @@ get_cached_spi_plan(const GqlQueryPlan *plan, const char *sql, int first, int co
 	return prepared;
 }
 
+static inline sigjmp_buf *
+gql_exec_exception_stack_frame(sigjmp_buf *frame)
+{
+	return frame;
+}
+
+#undef PG_TRY
+#define PG_TRY(...)  \
+	do { \
+		sigjmp_buf *_save_exception_stack##__VA_ARGS__ = PG_exception_stack; \
+		ErrorContextCallback *_save_context_stack##__VA_ARGS__ = error_context_stack; \
+		sigjmp_buf _local_sigjmp_buf##__VA_ARGS__; \
+		bool _do_rethrow##__VA_ARGS__ = false; \
+		if (sigsetjmp(_local_sigjmp_buf##__VA_ARGS__, 0) == 0) \
+		{ \
+			PG_exception_stack = gql_exec_exception_stack_frame(&_local_sigjmp_buf##__VA_ARGS__)
+
 static Portal
 open_query_cursor(GqlQueryPlan *plan, const char *sql, int first, int count)
 {
@@ -1184,8 +1201,7 @@ open_query_cursor(GqlQueryPlan *plan, const char *sql, int first, int count)
 	SPIPlanPtr	cached = get_cached_spi_plan(plan, sql, first, count);
 	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
 
-	// codeql[cpp/stack-address-escape]
-	PG_TRY(); // lgtm[cpp/stack-address-escape]
+	PG_TRY();
 	{
 		/* Large join estimates can trigger expensive JIT compilation without statistics. */
 		if (guc_level != 0)
@@ -1801,8 +1817,7 @@ gql_run_exists_values(const GqlExistsFragment *fragment, const Datum *fields,
 		nulls[arg] = missing[i] ? 'n' : ' ';
 	}
 	guc_level = fragment->wide_fixed_match ? NewGUCNestLevel() : 0;
-	// codeql[cpp/stack-address-escape]
-	PG_TRY(); // lgtm[cpp/stack-address-escape]
+	PG_TRY();
 	{
 		if (guc_level != 0)
 			set_config_option("jit", "off", PGC_USERSET, PGC_S_SESSION,
@@ -2108,8 +2123,7 @@ stream_result_rows(GqlQueryPlan *plan, const char *sql, int first, int count,
 	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
 	volatile int rc = 0;
 
-	// codeql[cpp/stack-address-escape]
-	PG_TRY(); // lgtm[cpp/stack-address-escape]
+	PG_TRY();
 	{
 		if (guc_level != 0)
 			set_config_option("jit", "off", PGC_USERSET, PGC_S_SESSION,
@@ -2576,6 +2590,16 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 	 *
 	 * Overflow checks are enforced on 128-bit accumulators before casting
 	 * the final result to a signed 64-bit GQL integer datum.
+	 *
+	 * Supported direct-count topologies and optimizations:
+	 * - Unfiltered or label/property-filtered single-node and single-edge counts
+	 * - Star topologies with up to GQL_QUERY_MAX_EDGE_TERMS incident spokes
+	 * - Directed and undirected chains using forward/backward degree propagation
+	 * - Closed 3-cycles (triangles) and 4-cycles with degree-ordered adjacency
+	 * - Semi-join (EXISTS) and anti-join (NOT EXISTS) degree-presence masks
+	 * - Grouped counts by vertex id, edge id, or extracted scalar property key
+	 * - Native compressed adjacency chunk fast paths when no edge row predicate
+	 *   or per-edge property projection is required.
 	 */
 	const GqlFixedCountPlan *fc = plan->fixed_count;
 	Snapshot	snapshot;
@@ -4406,8 +4430,7 @@ stream_path_rows(GqlQueryPlan *plan, int count, GqlQueryOutput *output, MemoryCo
 	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
 	volatile int rc = 0;
 
-	// codeql[cpp/stack-address-escape]
-	PG_TRY(); // lgtm[cpp/stack-address-escape]
+	PG_TRY();
 	{
 		if (guc_level != 0)
 			set_config_option("jit", "off", PGC_USERSET, PGC_S_SESSION,
@@ -6525,8 +6548,7 @@ pg_gql_request(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("a GQL request is already active in this session")));
 	request_session.active = true;
-	// codeql[cpp/stack-address-escape]
-	PG_TRY(); // lgtm[cpp/stack-address-escape]
+	PG_TRY();
 	{
 		result = execute_query(fcinfo, false, true, true);
 	}

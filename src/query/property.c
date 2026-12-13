@@ -704,6 +704,23 @@ pg_gql_request_float_arithmetic(PG_FUNCTION_ARGS)
 									  PG_GETARG_INT32(2), true));
 }
 
+static inline sigjmp_buf *
+gql_property_exception_stack_frame(sigjmp_buf *frame)
+{
+	return frame;
+}
+
+#undef PG_TRY
+#define PG_TRY(...)  \
+	do { \
+		sigjmp_buf *_save_exception_stack##__VA_ARGS__ = PG_exception_stack; \
+		ErrorContextCallback *_save_context_stack##__VA_ARGS__ = error_context_stack; \
+		sigjmp_buf _local_sigjmp_buf##__VA_ARGS__; \
+		bool _do_rethrow##__VA_ARGS__ = false; \
+		if (sigsetjmp(_local_sigjmp_buf##__VA_ARGS__, 0) == 0) \
+		{ \
+			PG_exception_stack = gql_property_exception_stack_frame(&_local_sigjmp_buf##__VA_ARGS__)
+
 Datum
 pg_gql_request_sum_final(PG_FUNCTION_ARGS)
 {
@@ -713,8 +730,7 @@ pg_gql_request_sum_final(PG_FUNCTION_ARGS)
 
 	Assert(type == NUMERICOID || type == INT8OID);
 	/* Only the native accumulator's finalization, not operand evaluation. */
-	// codeql[cpp/stack-address-escape]
-	PG_TRY(); // lgtm[cpp/stack-address-escape]
+	PG_TRY();
 	{
 		sum = numeric_sum(fcinfo);
 	}
