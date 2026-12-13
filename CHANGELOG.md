@@ -5,6 +5,29 @@ All notable changes to **`pggql`** (`pg_gql`) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0-rc2] - 2026-04-16
+
+### Added
+- **Official Multi-Architecture Docker Hub Images (`rioriost/pggql`)**:
+  - Added production `Dockerfile`, `tools/docker-entrypoint-initdb.sh`, `tools/resolve-pg-images.py`, `tools/test-runtime-image.sh`, and automated `.github/workflows/docker-publish.yml` CI/CD pipeline for PostgreSQL 18 (`pg18`, `1.0.0-rc2-pg18`, `latest`) and PostgreSQL 19 (`pg19`, `1.0.0-rc2-pg19`) across `linux/amd64` and `linux/arm64`.
+- **PostgreSQL Extension Ecosystem Packaging & Governance**:
+  - Added PGXN distribution manifest (`META.json`, `tools/build-pgxn-archive.sh`), Trunk manifest (`Trunk.toml`), Debian `.deb` binary package builder (`tools/build-deb-package.sh`), and Homebrew formula (`packaging/homebrew/pggql.rb`).
+  - Added SQL extension version `1.0.0` (`sql/pg_gql--1.0.0.sql`) and seamless upgrade script from `0.1.0` (`sql/pg_gql--0.1.0--1.0.0.sql`).
+  - Added `CODE_OF_CONDUCT.md`, `CITATION.cff`, GitHub Issue/PR templates, and ecosystem outreach guides (`docs/outreach_and_publishing_en.md`, `docs/outreach_and_publishing_ja.md`).
+- **Operator Performance & Indexing Tuning Guide**:
+  - Added comprehensive English and Japanese operator tuning guides (`docs/tuning_guide_en.md`, `docs/tuning_guide_ja.md`) covering internal `chunk-v2` adjacency storage, bidirectional B-Tree BFS, label/property indexing strategies (B-Tree, composite B-Tree, GIN, partial indexes), PostgreSQL GUC parameters, and `VACUUM`/`ANALYZE` maintenance, linked directly from `README.md` and `README.ja.md`.
+
+### Changed
+- **CI/CD Dependencies**:
+  - Upgraded GitHub Actions workflows to Node 24 runtimes (`actions/checkout@v7`, `github/codeql-action@v4`, `docker/setup-qemu-action@v4`, `docker/setup-buildx-action@v4`, `docker/login-action@v4`, `docker/build-push-action@v7`, `softprops/action-gh-release@v3`, `peter-evans/dockerhub-description@v5`).
+
+### Fixed
+- **CodeQL Security & Quality Hardening (Zero Open Alerts)**:
+  - Resolved all 234+ GitHub Code Scanning (`security-extended` and `security-and-quality`) alerts across `src/adjacency_varint.h`, `src/storage.c`, `src/record.c`, `src/native/pg/heapam.c`, `src/native/pg/heapam_handler.c`, `src/query/{ddl,shortest,parse,execute,property,plan}.c`, and `test/record.c`.
+  - Fixed `ptrdiff_t` pointer-offset scaling in `src/adjacency_varint.h` (`gql_adj_varint_put_u64` / `gql_adj_varint_get_u64`) by using `size_t` byte cursor indices.
+  - Fixed `scalar_builtin_family` conditional arm resolution in `src/query/plan.c` to prevent self-recursion on `COALESCE` expressions.
+  - Hardened `.github/workflows/security.yml` compiler flags (`-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2`) and Clang `scan-build` invocation.
+
 ## [1.0.0-rc1] - 2026-04-16
 
 ### Added
