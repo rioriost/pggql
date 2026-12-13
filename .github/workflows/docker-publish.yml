@@ -20,6 +20,11 @@ on:
         required: false
         default: true
         type: boolean
+      overview_only:
+        description: "Only synchronize docs/dockerhub_overview.md to the Docker Hub Overview tab"
+        required: false
+        default: false
+        type: boolean
       pg18_tag:
         description: "Optional override for PostgreSQL 18 tag (default: latest 18.x-bookworm)"
         required: false
@@ -63,13 +68,28 @@ jobs:
           DOCKERHUB_USER: "${{ vars.DOCKERHUB_USERNAME || 'rioriost' }}"
           DOCKERHUB_TOKEN: "${{ secrets.DOCKERHUB_TOKEN }}"
           EVENT_NAME: "${{ github.event_name }}"
+          GITHUB_REF_NAME_VAL: "${{ github.ref }}"
           FORCE_INPUT: "${{ inputs.force_publish }}"
+          OVERVIEW_ONLY: "${{ inputs.overview_only }}"
           PG18_OVERRIDE: "${{ inputs.pg18_tag }}"
           PG19_OVERRIDE: "${{ inputs.pg19_tag }}"
         run: |
+          if [ "$OVERVIEW_ONLY" = "true" ]; then
+            echo "any_publish=false" >> "$GITHUB_OUTPUT"
+            echo "matrix={\"include\":[]}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           force_flag=""
-          if [ "$EVENT_NAME" != "schedule" ]; then
-            if [ "$EVENT_NAME" != "workflow_dispatch" ] || [ "$FORCE_INPUT" = "true" ]; then
+          if [ "$EVENT_NAME" = "release" ] || echo "$GITHUB_REF_NAME_VAL" | grep -q '^refs/tags/'; then
+            force_flag="--force"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE_INPUT" = "true" ]; then
+            force_flag="--force"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              if git diff --name-only HEAD~1 HEAD | grep -qvE '^(\.github/workflows/docker-publish\.yml|docs/.*|tools/sync-dockerhub-overview\.py|.*\.md)$'; then
+                force_flag="--force"
+              fi
+            else
               force_flag="--force"
             fi
           fi
@@ -201,9 +221,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   sync-dockerhub-readme:
-    name: Sync README to Docker Hub
-    needs: [resolve, publish-dockerhub]
-    if: needs.resolve.outputs.any_publish == 'true'
+    name: Sync Overview to Docker Hub
     runs-on: ubuntu-24.04
     env:
       HAS_DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
@@ -212,9 +230,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Update Docker Hub Repository Description
-        id: readme_sync
+      - name: Validate and Sync docs/dockerhub_overview.md via Docker Hub API
+        id: api_sync
         if: env.HAS_DOCKERHUB_TOKEN == 'true'
+        continue-on-error: true
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          python3 tools/sync-dockerhub-overview.py \
+            --repo "${DOCKERHUB_USER}/pggql" \
+            --readme docs/dockerhub_overview.md \
+            --strict
+
+      - name: Fallback Update via dockerhub-description Action
+        id: readme_sync
+        if: env.HAS_DOCKERHUB_TOKEN == 'true' && steps.api_sync.outcome != 'success'
         continue-on-error: true
         uses: peter-evans/dockerhub-description@v5
         with:
@@ -222,14 +252,31 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
           repository: ${{ env.DOCKERHUB_USER }}/pggql
           short-description: "Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 & 19"
-          readme-filepath: ./README.md
+          readme-filepath: ./docs/dockerhub_overview.md
+
+      - name: Verify Docker Hub Overview Content
+        if: env.HAS_DOCKERHUB_TOKEN == 'true'
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          url = "https://hub.docker.com/v2/repositories/rioriost/pggql/"
+          with urllib.request.urlopen(url, timeout=15) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+          desc = data.get("description") or ""
+          full = data.get("full_description") or ""
+          print(f"Docker Hub description ({len(desc)} chars): {desc!r}")
+          print(f"Docker Hub full_description length: {len(full)} chars")
+          PY
 
       - name: Note on Docker Hub Description Sync
-        if: env.HAS_DOCKERHUB_TOKEN == 'true' && steps.readme_sync.outcome != 'success'
+        if: env.HAS_DOCKERHUB_TOKEN == 'true' && steps.api_sync.outcome != 'success' && steps.readme_sync.outcome != 'success'
         run: |
           {
-            echo "### Docker Hub Description Sync Skipped"
-            echo "Image tags were published, but Docker Hub's repository metadata API returned \`403 Forbidden\` (expected when \`DOCKERHUB_TOKEN\` is a Registry-scoped Personal Access Token)."
+            echo "### Docker Hub Overview Sync Requires \`Read, Write, Delete\` PAT Scope"
+            echo "Docker Hub returned \`403 Forbidden\` on \`PATCH /v2/repositories/${DOCKERHUB_USER}/pggql/\`."
+            echo "To allow GitHub Actions to update the Overview tab automatically, update the Personal Access Token (\`DOCKERHUB_TOKEN\`) permission from **Read & Write** to **Read, Write, Delete** at <https://app.docker.com/settings/personal-access-tokens>."
           } >> "$GITHUB_STEP_SUMMARY"
 
   sync-upstream-pg-pins:
