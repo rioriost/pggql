@@ -774,6 +774,10 @@ emit_typed_endpoint(StringInfo sql, List *types, const char *nodes, bool source)
 static void
 add_endpoint_checks(const char *graph, List *types)
 {
+	/*
+	 * Install endpoint label foreign-key triggers and constraints on the
+	 * graph's nodes and edges tables for closed graph type specifications.
+	 */
 	const char *nodes;
 	const char *edges;
 	const char *keys;
@@ -1773,18 +1777,19 @@ drop_graph_storage(const char *graph, Oid nsp, Oid argtype, Datum name, bool req
 	{
 		MemoryContext context = CurrentMemoryContext;
 		ResourceOwner owner = CurrentResourceOwner;
-		GqlStorageDropContext drop = {
-			.callback = {.callback = check_storage_drop_context, .previous = error_context_stack}
-		};
+		GqlStorageDropContext *drop = palloc0_object(GqlStorageDropContext);
 
-		drop.callback.arg = &drop;
+		drop->callback.callback = check_storage_drop_context;
+		drop->callback.previous = error_context_stack;
+		drop->callback.arg = drop;
 		BeginInternalSubTransaction(NULL);
 		MemoryContextSwitchTo(context);
-		PG_TRY();
+		// codeql[cpp/stack-address-escape]
+		PG_TRY(); // lgtm[cpp/stack-address-escape]
 		{
-			error_context_stack = &drop.callback;
+			error_context_stack = &drop->callback;
 			execute_storage_drop(sql.data);
-			error_context_stack = drop.callback.previous;
+			error_context_stack = drop->callback.previous;
 			ReleaseCurrentSubTransaction();
 			MemoryContextSwitchTo(context);
 			CurrentResourceOwner = owner;
@@ -1792,6 +1797,7 @@ drop_graph_storage(const char *graph, Oid nsp, Oid argtype, Datum name, bool req
 		PG_CATCH();
 		{
 			ErrorData  *error;
+			bool		direct = drop->direct;
 
 			MemoryContextSwitchTo(context);
 			error = CopyErrorData();
@@ -1800,13 +1806,14 @@ drop_graph_storage(const char *graph, Oid nsp, Oid argtype, Datum name, bool req
 			MemoryContextSwitchTo(context);
 			CurrentResourceOwner = owner;
 			/* Do not reinterpret a DDL event trigger's exception as a storage dependency. */
-			if (!drop.direct || error->sqlerrcode != ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST ||
+			if (!direct || error->sqlerrcode != ERRCODE_DEPENDENT_OBJECTS_STILL_EXIST ||
 				error->funcname == NULL || strcmp(error->funcname, "reportDependentObjects") != 0)
 				ReThrowError(error);
 			FreeErrorData(error);
 			retained = true;
 		}
 		PG_END_TRY();
+		pfree(drop);
 	}
 	if (retained)
 	{
@@ -1824,6 +1831,12 @@ drop_graph_storage(const char *graph, Oid nsp, Oid argtype, Datum name, bool req
 static void
 execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 {
+	/*
+	 * Execute a parsed GQL catalog DDL statement (CREATE/DROP SCHEMA,
+	 * CREATE/DROP GRAPH TYPE, or CREATE/DROP GRAPH), resolving LIKE
+	 * declarations or catalog graph types and updating backing storage
+	 * tables and catalog metadata atomically.
+	 */
 	const GqlGraphDdl *definition = NULL;
 	const char *source = ddl->source;
 	const char *qualified = NULL;

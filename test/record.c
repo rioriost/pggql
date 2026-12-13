@@ -86,6 +86,11 @@ pg_gql_test_native_info(PG_FUNCTION_ARGS)
 Datum
 pg_gql_test_record_roundtrip(PG_FUNCTION_ARGS)
 {
+	/*
+	 * Pack and unpack a node or edge storage frame across aligned, unaligned,
+	 * and truncated buffer layouts to verify codec roundtrip invariants and
+	 * return the decoded fields as a composite tuple.
+	 */
 	bool		edge;
 	bytea	   *packed;
 	char	   *body;

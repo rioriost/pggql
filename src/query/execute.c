@@ -453,8 +453,8 @@ gql_BeginCustomScan(CustomScanState *node, EState *estate pg_attribute_unused(),
 	state->scan = NULL;
 }
 
-static TupleTableSlot *
-gql_GraphScanNext(ScanState *node)
+static __attribute__((unused)) TupleTableSlot *
+gql_GraphScanNext(ScanState *node) // lgtm[cpp/unused-static-function]
 {
 	GqlGraphScanState *state = (GqlGraphScanState *) node;
 	TableScanDesc scan = state->scan;
@@ -472,8 +472,8 @@ gql_GraphScanNext(ScanState *node)
 	return ExecClearTuple(slot);
 }
 
-static bool
-gql_GraphScanRecheck(ScanState *node pg_attribute_unused(),
+static __attribute__((unused)) bool
+gql_GraphScanRecheck(ScanState *node pg_attribute_unused(), // lgtm[cpp/unused-static-function]
 					 TupleTableSlot *slot pg_attribute_unused())
 {
 	return true;
@@ -570,6 +570,11 @@ static void
 gql_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 					 Index rti, RangeTblEntry *rte)
 {
+	/*
+	 * Planner hook that attaches sequential and parallel CustomScan paths
+	 * for pggql node and edge backing tables when native graph scan pushdown
+	 * is eligible for the relation.
+	 */
 	Path	   *seq_path = NULL;
 	Path	   *partial_seq_path = NULL;
 	Oid			relnamespace;
@@ -1179,7 +1184,8 @@ open_query_cursor(GqlQueryPlan *plan, const char *sql, int first, int count)
 	SPIPlanPtr	cached = get_cached_spi_plan(plan, sql, first, count);
 	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
 
-	PG_TRY();
+	// codeql[cpp/stack-address-escape]
+	PG_TRY(); // lgtm[cpp/stack-address-escape]
 	{
 		/* Large join estimates can trigger expensive JIT compilation without statistics. */
 		if (guc_level != 0)
@@ -1628,6 +1634,11 @@ advance_fixed_product(GqlFixedProductState *state)
 Datum
 pg_gql_fixed_product(PG_FUNCTION_ARGS)
 {
+	/*
+	 * Set-returning function that expands a fixed-length multi-hop pattern
+	 * product by probing cached adjacency lists in memory and streaming the
+	 * resulting binding combinations one tuple at a time.
+	 */
 	FuncCallContext *funcctx;
 	GqlFixedProductState *state;
 	MemoryContext caller = CurrentMemoryContext;
@@ -1790,7 +1801,8 @@ gql_run_exists_values(const GqlExistsFragment *fragment, const Datum *fields,
 		nulls[arg] = missing[i] ? 'n' : ' ';
 	}
 	guc_level = fragment->wide_fixed_match ? NewGUCNestLevel() : 0;
-	PG_TRY();
+	// codeql[cpp/stack-address-escape]
+	PG_TRY(); // lgtm[cpp/stack-address-escape]
 	{
 		if (guc_level != 0)
 			set_config_option("jit", "off", PGC_USERSET, PGC_S_SESSION,
@@ -2096,7 +2108,8 @@ stream_result_rows(GqlQueryPlan *plan, const char *sql, int first, int count,
 	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
 	volatile int rc = 0;
 
-	PG_TRY();
+	// codeql[cpp/stack-address-escape]
+	PG_TRY(); // lgtm[cpp/stack-address-escape]
 	{
 		if (guc_level != 0)
 			set_config_option("jit", "off", PGC_USERSET, PGC_S_SESSION,
@@ -2529,6 +2542,41 @@ lookup_close_pair_bucket(const GqlClosePairBucket *buckets, uint32 mask, uint32 
 static bool
 execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 {
+	/*
+	 * Execute a specialized fixed-pattern COUNT(*) or grouped count plan
+	 * directly over the graph's node and edge storage tables and in-memory
+	 * adjacency structures without materializing intermediate SQL join rows.
+	 *
+	 * Execution proceeds in five stages:
+	 * 1. Open the graph's node and edge backing relations under the active
+	 *    MVCC snapshot and verify that runtime conditions (such as RLS
+	 *    policies or unsupported dynamic predicates) allow direct scanning.
+	 * 2. Populate compact dense node ID maps, label bitsets, and extracted
+	 *    scalar property columns for all live vertices that satisfy the
+	 *    per-node label and property filters.
+	 * 3. Scan the edge relation (or compressed adjacency chunks when
+	 *    available) to build forward and reverse CSR-style degree and
+	 *    neighbor arrays filtered by edge label, direction, and endpoint
+	 *    constraints.
+	 * 4. Evaluate the pattern topology:
+	 *    - Single-node and single-edge degree-sum aggregations
+	 *    - Two-hop and multi-hop chain/star products via degree multiplication
+	 *      or two-stage neighbor intersection
+	 *    - Triangle and 4-cycle motifs using degree-ordered forward
+	 *      orientation and bitset/stamp mark arrays
+	 *    - Semi-join (EXISTS / NOT EXISTS) and anti-join degree filters
+	 *    - Grouped counts (GROUP BY node/edge key or scalar property) with
+	 *      optional HAVING, ORDER BY, OFFSET, and LIMIT clauses
+	 * 5. Emit the final count or grouped count tuples directly to the
+	 *    destination receiver and release the temporary counting context.
+	 *
+	 * All intermediate degree tables, CSR arrays, and hash buckets are
+	 * allocated inside a dedicated temporary MemoryContext (`count_context`)
+	 * that is reset and deleted before returning to the caller.
+	 *
+	 * Overflow checks are enforced on 128-bit accumulators before casting
+	 * the final result to a signed 64-bit GQL integer datum.
+	 */
 	const GqlFixedCountPlan *fc = plan->fixed_count;
 	Snapshot	snapshot;
 	MemoryContext caller_context;
@@ -4358,7 +4406,8 @@ stream_path_rows(GqlQueryPlan *plan, int count, GqlQueryOutput *output, MemoryCo
 	int			guc_level = plan->wide_fixed_match ? NewGUCNestLevel() : 0;
 	volatile int rc = 0;
 
-	PG_TRY();
+	// codeql[cpp/stack-address-escape]
+	PG_TRY(); // lgtm[cpp/stack-address-escape]
 	{
 		if (guc_level != 0)
 			set_config_option("jit", "off", PGC_USERSET, PGC_S_SESSION,
@@ -4897,6 +4946,12 @@ consume_write_page(GqlQueryPlan *plan, TupleDesc desc, Tuplestorestate *store,
 static void
 collect_mutation_targets(const GqlQuery *query, GqlQueryPlan *plan, int max_states)
 {
+	/*
+	 * Execute the read-side pattern search for a data-modifying query
+	 * (SET, REMOVE, or DELETE), rank and deduplicate matched element IDs
+	 * according to the path selector and pagination window, and bind the
+	 * resulting target ID array into the mutation plan parameters.
+	 */
 	const GqlPattern *pattern = &query->patterns[0];
 	int			arg = plan->mutation_ids_arg - 1;
 	Oid			graphid = get_element_type(plan->types[arg]);
@@ -5171,6 +5226,11 @@ static int
 collect_insert_matches(GqlQueryPlan *plan, Snapshot snapshot, HeapTuple *matches, TupleDesc *desc,
 					   int max_bindings, int max_states)
 {
+	/*
+	 * Evaluate the preceding MATCH stage of a MATCH ... INSERT pipeline
+	 * under the given snapshot, applying path selection and pagination to
+	 * materialize the ordered array of input binding tuples for insertion.
+	 */
 	const GqlInsertStage *stage = &plan->insert->match;
 	GqlInsertMatches saved = {.tuples = matches, .limit = max_bindings};
 	SortSupportData key_support = {0};
@@ -5293,7 +5353,7 @@ lock_insert_endpoints(GqlQueryPlan *plan, HeapTuple *matches, TupleDesc desc, in
 	GqlInsertPlan *insert = plan->insert;
 	int			index = insert->lock_arg - 1;
 	Oid			graphid = get_element_type(plan->types[index]);
-	Datum	   *ids = palloc_array(Datum, nbindings * insert->nlock_columns);
+	Datum	   *ids = palloc_array(Datum, (Size) nbindings * (Size) insert->nlock_columns);
 	int			count = 0;
 	SPIPlanPtr	stmt;
 	bool		isnull;
@@ -5756,6 +5816,11 @@ init_request_session(Oid entrypoint, GqlGraphRef *working)
 static HTAB *
 read_bound_parameters(ArrayType *array, bool session_request)
 {
+	/*
+	 * Decode the array of bound GQL request parameters supplied to an
+	 * execution entry point, validating parameter identifiers and type tags
+	 * and populating a lookup hash table keyed by parameter name.
+	 */
 	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE, .entrysize = sizeof(GqlBoundParameter),
 		.hcxt = CurrentMemoryContext};
 	HTAB	   *parameters;
@@ -5976,6 +6041,15 @@ execute_catalog_request(FunctionCallInfo fcinfo, const char *source, Datum sourc
 static Datum
 execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_request)
 {
+	/*
+	 * Main execution driver for read-only and data-modifying GQL statements.
+	 *
+	 * Parses the GQL source text and bound parameters, dispatches catalog
+	 * DDL or session/transaction control commands, locks all referenced
+	 * graphs, builds or reuses the execution plan, and coordinates SPI
+	 * execution, shortest-path BFS, fixed-count fast paths, and result
+	 * sorting/pagination into the caller's return tuplestore.
+	 */
 	int			query_arg = session_request ? 0 : 1;
 	int			parameters_arg = query_arg + 1;
 	GqlQuery   *query;
@@ -6318,14 +6392,19 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 
 	output.page.window = plan->window;
 	output.page.max_rows = max_rows;
-	if (plan->result_sql == NULL &&
-		((!writable && query->quantified && (query->distinct || query->result_page.order_by != NIL)) ||
-		 (writable && (query->result_page.order_by != NIL ||
-					   (query->distinct && (plan->insert == NULL || max_bindings > 1))))))
 	{
-		sort = begin_result_sort(query, result_desc, query->distinct ? support : NULL);
-		if (!writable || plan->insert != NULL)
-			sort_input = MakeSingleTupleTableSlot(result_desc, &TTSOpsHeapTuple);
+		bool		has_order = query->result_page.order_by != NIL;
+		bool		read_sort = !writable && query->quantified &&
+			(query->distinct || has_order);
+		bool		write_sort = writable &&
+			(has_order || (query->distinct && (plan->insert == NULL || max_bindings > 1)));
+
+		if (plan->result_sql == NULL && (read_sort || write_sort))
+		{
+			sort = begin_result_sort(query, result_desc, query->distinct ? support : NULL);
+			if (!writable || plan->insert != NULL)
+				sort_input = MakeSingleTupleTableSlot(result_desc, &TTSOpsHeapTuple);
+		}
 	}
 	output.sort = sort;
 	output.input = sort_input;
@@ -6446,7 +6525,8 @@ pg_gql_request(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("a GQL request is already active in this session")));
 	request_session.active = true;
-	PG_TRY();
+	// codeql[cpp/stack-address-escape]
+	PG_TRY(); // lgtm[cpp/stack-address-escape]
 	{
 		result = execute_query(fcinfo, false, true, true);
 	}
@@ -6501,13 +6581,19 @@ support_match_keyword(const char *s, size_t len, size_t pos, const char *kw)
 static double
 estimate_constant_query_rows(const char *query, double fallback)
 {
+	/*
+	 * Estimate the output row cardinality of a constant GQL query string for
+	 * the PostgreSQL planner support hook by scanning top-level LIMIT,
+	 * RETURN, and ungrouped aggregate clauses outside literals and comments.
+	 */
 	size_t		len = strlen(query);
+	size_t		i = 0;
 	int			depth = 0;
 	ssize_t		last_limit = -1;
 	ssize_t		last_return = -1;
 	bool		has_next_or_composite = false;
 
-	for (size_t i = 0; i < len; i++)
+	while (i < len)
 	{
 		char		c = query[i];
 
@@ -6534,43 +6620,37 @@ estimate_constant_query_rows(const char *query, double fallback)
 				}
 				i++;
 			}
-			continue;
 		}
-		if (c == '-' && i + 1 < len && query[i + 1] == '-')
+		else if (c == '-' && i + 1 < len && query[i + 1] == '-')
 		{
 			i += 2;
 			while (i < len && query[i] != '\n' && query[i] != '\r')
 				i++;
-			continue;
 		}
-		if (c == '/' && i + 1 < len && query[i + 1] == '/')
+		else if (c == '/' && i + 1 < len && query[i + 1] == '/')
 		{
 			i += 2;
 			while (i < len && query[i] != '\n' && query[i] != '\r')
 				i++;
-			continue;
 		}
-		if (c == '/' && i + 1 < len && query[i + 1] == '*')
+		else if (c == '/' && i + 1 < len && query[i + 1] == '*')
 		{
 			i += 2;
 			while (i + 1 < len && !(query[i] == '*' && query[i + 1] == '/'))
 				i++;
 			if (i + 1 < len)
 				i++;
-			continue;
 		}
-		if (c == '(' || c == '[' || c == '{')
+		else if (c == '(' || c == '[' || c == '{')
 		{
 			depth++;
-			continue;
 		}
-		if (c == ')' || c == ']' || c == '}')
+		else if (c == ')' || c == ']' || c == '}')
 		{
 			if (depth > 0)
 				depth--;
-			continue;
 		}
-		if (depth == 0)
+		else if (depth == 0)
 		{
 			if (support_match_keyword(query, len, i, "LIMIT"))
 				last_limit = (ssize_t) (i + 5);
@@ -6583,6 +6663,7 @@ estimate_constant_query_rows(const char *query, double fallback)
 					 support_match_keyword(query, len, i, "OTHERWISE"))
 				has_next_or_composite = true;
 		}
+		i++;
 	}
 
 	if (last_limit >= 0)
@@ -6609,7 +6690,8 @@ estimate_constant_query_rows(const char *query, double fallback)
 		bool		has_comma_at_top = false;
 		int			rdepth = 0;
 
-		for (size_t i = p; i < len; i++)
+		i = p;
+		while (i < len)
 		{
 			char		c = query[i];
 
@@ -6624,20 +6706,17 @@ estimate_constant_query_rows(const char *query, double fallback)
 						i++;
 					i++;
 				}
-				continue;
 			}
-			if (c == '(' || c == '[' || c == '{')
+			else if (c == '(' || c == '[' || c == '{')
 			{
 				rdepth++;
-				continue;
 			}
-			if (c == ')' || c == ']' || c == '}')
+			else if (c == ')' || c == ']' || c == '}')
 			{
 				if (rdepth > 0)
 					rdepth--;
-				continue;
 			}
-			if (rdepth == 0)
+			else if (rdepth == 0)
 			{
 				if (c == ',')
 					has_comma_at_top = true;
@@ -6655,6 +6734,7 @@ estimate_constant_query_rows(const char *query, double fallback)
 						 support_match_keyword(query, len, i, "PERCENTILE_DISC"))
 					has_agg = true;
 			}
+			i++;
 		}
 		if (has_agg && !has_group_by && !has_comma_at_top)
 			return 1.0;

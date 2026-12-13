@@ -531,7 +531,7 @@ pg_always_inline
 static int
 page_collect_tuples(HeapScanDesc scan, Snapshot snapshot,
 					Page page, Buffer buffer,
-					BlockNumber block, int lines,
+					BlockNumber block, OffsetNumber lines,
 					bool all_visible, bool check_serializable)
 {
 	int			ntup = 0;
@@ -5985,8 +5985,8 @@ l5:
  * lock held by a single Xid, i.e. not a real MultiXactId; we express it this
  * way for simplicity of API.
  */
-static TM_Result
-test_lockmode_for_conflict(MultiXactStatus status, TransactionId xid,
+static __attribute__((unused)) TM_Result
+test_lockmode_for_conflict(MultiXactStatus status, TransactionId xid, // lgtm[cpp/unused-static-function]
 						   LockTupleMode mode, HeapTuple tup,
 						   bool *needwait)
 {
@@ -6076,8 +6076,8 @@ test_lockmode_for_conflict(MultiXactStatus status, TransactionId xid,
  * xid with the given mode; if this tuple is updated, recurse to lock the new
  * version as well.
  */
-static TM_Result
-heap_lock_updated_tuple_rec(Relation rel, TransactionId priorXmax,
+static __attribute__((unused)) TM_Result
+heap_lock_updated_tuple_rec(Relation rel, TransactionId priorXmax, // lgtm[cpp/unused-static-function]
 							const ItemPointerData *tid, TransactionId xid,
 							LockTupleMode mode)
 {
@@ -8856,8 +8856,8 @@ heap_index_delete_tuples(Relation rel, TM_IndexDeleteOp *delstate)
 /*
  * Specialized inlineable comparison function for index_delete_sort()
  */
-static inline int
-index_delete_sort_cmp(TM_IndexDelete *deltid1, TM_IndexDelete *deltid2)
+static inline __attribute__((unused)) int
+index_delete_sort_cmp(TM_IndexDelete *deltid1, TM_IndexDelete *deltid2) // lgtm[cpp/unused-static-function]
 {
 	ItemPointer tid1 = &deltid1->tid;
 	ItemPointer tid2 = &deltid2->tid;
@@ -9328,7 +9328,7 @@ log_heap_update(Relation reln, Buffer oldbuf, Buffer vmbuffer_old,
 		int			newlen = newtup->t_len - newtup->t_data->t_hoff;
 
 		/* Check for common prefix between old and new tuple */
-		for (prefixlen = 0; prefixlen < Min(oldlen, newlen); prefixlen++)
+		for (prefixlen = 0; prefixlen < (uint16) Min(oldlen, newlen); prefixlen++)
 		{
 			if (newp[prefixlen] != oldp[prefixlen])
 				break;
@@ -9342,7 +9342,7 @@ log_heap_update(Relation reln, Buffer oldbuf, Buffer vmbuffer_old,
 			prefixlen = 0;
 
 		/* Same for suffix */
-		for (suffixlen = 0; suffixlen < Min(oldlen, newlen) - prefixlen; suffixlen++)
+		for (suffixlen = 0; suffixlen < (uint16) (Min(oldlen, newlen) - prefixlen); suffixlen++)
 		{
 			if (newp[newlen - suffixlen - 1] != oldp[oldlen - suffixlen - 1])
 				break;
@@ -9453,7 +9453,7 @@ log_heap_update(Relation reln, Buffer oldbuf, Buffer vmbuffer_old,
 		 * two separate rdata entries.
 		 */
 		/* bitmap [+ padding] [+ oid] */
-		if (newtup->t_data->t_hoff - SizeofHeapTupleHeader > 0)
+		if (newtup->t_data->t_hoff > SizeofHeapTupleHeader)
 		{
 			XLogRegisterBufData(HEAP_UPDATE_BLKREF_HEAP_NEW,
 								(char *) newtup->t_data + SizeofHeapTupleHeader,

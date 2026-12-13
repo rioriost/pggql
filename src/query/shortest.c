@@ -745,6 +745,11 @@ search_layers(GqlQuery *query, GqlBfs *search, SPIPlanPtr expand, int64 start, i
 static void
 emit_batch_direct(GqlBfs *search)
 {
+	/*
+	 * Materialize and emit a batch of shortest-path witness rows or scalar
+	 * length projections directly into the output tuple descriptor without
+	 * round-tripping through an intermediate SPI projection query.
+	 */
 	GqlQueryPlan *plan = search->plan;
 	GqlShortestPlan *shortest = plan->shortest;
 	Oid			graphid = shortest->graphid;
@@ -766,7 +771,8 @@ emit_batch_direct(GqlBfs *search)
 			const GqlExpr *input = gql_projection_input(expr);
 			Oid			typid = INT4OID;
 
-			Assert(input != NULL);
+			if (input == NULL)
+				elog(ERROR, "missing direct GQL shortest projection input");
 			switch (input->kind)
 			{
 				case GQL_EXPR_PATH_LENGTH:
@@ -1012,12 +1018,12 @@ begin_paths(GqlQuery *query, GqlBfs *search, int depth, int buffer_depth)
 								  Max(1, GQL_BFS_BATCH * (GQL_QUERY_MAX_HOPS + 1) / (buffer_depth + 1)));
 	if (query->need_node_ids)
 	{
-		search->nodes = palloc_array(Datum, search->batch_rows * (buffer_depth + 1));
+		search->nodes = palloc_array(Datum, (Size) search->batch_rows * (Size) (buffer_depth + 1));
 		search->path_nodes = palloc_array(Datum, buffer_depth + 1);
 	}
 	if (query->need_edge_ids && buffer_depth != 0)
 	{
-		search->edges = palloc_array(Datum, search->batch_rows * buffer_depth);
+		search->edges = palloc_array(Datum, (Size) search->batch_rows * (Size) buffer_depth);
 		search->path_edges = palloc_array(Datum, buffer_depth);
 	}
 }
@@ -1421,6 +1427,11 @@ bool
 gql_execute_shortest(GqlQuery *query, GqlQueryPlan *plan, int max_states, int *states,
 					 void (*emit) (HeapTuple, TupleDesc, void *), void *emit_data)
 {
+	/*
+	 * Execute a shortest-path or counted-shortest-groups search using
+	 * bidirectional or unidirectional BFS over the prepared expansion plans,
+	 * enforcing state budgets and streaming matched paths to the caller.
+	 */
 	const GqlPattern *pattern = &query->patterns[0];
 	GqlShortestPlan *shortest = plan->shortest;
 	GqlShortestBfsSelection selection = gql_shortest_bfs_selection(query, pattern);

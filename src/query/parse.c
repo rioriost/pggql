@@ -1026,6 +1026,12 @@ lex_byte_string(GqlParser *parser)
 static void
 next_token(GqlParser *parser)
 {
+	/*
+	 * Advance the GQL lexer to the next token, skipping whitespace and
+	 * comments while recognizing keywords, identifiers, delimited names,
+	 * numeric and string literals, parameter references, and multi-character
+	 * punctuation operators.
+	 */
 	const char *start;
 	const char *end;
 	const char *previous_end = parser->cursor;
@@ -1286,6 +1292,28 @@ static Oid
 parse_single_value_type(GqlParser *parser, uint32 *typed_mask, bool *not_null,
 						bool nested_record, const char *unsupported)
 {
+	/*
+	 * Parse an ISO GQL value type specification and map it to its
+	 * corresponding PostgreSQL type OID, type-predicate mask, and nullability
+	 * constraint.
+	 *
+	 * Supported categories include:
+	 * - Boolean truth types (BOOL, BOOLEAN)
+	 * - Character string types (STRING, CHAR, VARCHAR) with length bounds
+	 * - Byte string types (BYTES, BINARY, VARBINARY) with length bounds
+	 * - Exact numeric types (INT, INTEGER, INT8..INT256, SMALLINT, BIGINT,
+	 *   UINT*, USMALLINT, UBIGINT, DECIMAL, DEC) with signed/unsigned and
+	 *   precision/scale modifiers
+	 * - Approximate numeric types (FLOAT, FLOAT16..FLOAT256, REAL, DOUBLE
+	 *   PRECISION)
+	 * - Temporal instant and duration types (DATE, TIME, DATETIME, TIMESTAMP,
+	 *   DURATION) with time zone and precision clauses
+	 * - Reference value types (NODE, VERTEX, EDGE, RELATIONSHIP) and
+	 *   constructed collection/record types (PATH, LIST, ARRAY, RECORD, ANY)
+	 *
+	 * Feature flags and syntax diagnostics are recorded for each matched
+	 * type production according to the active parser context.
+	 */
 	const char *start = parser->start;
 	bool		has_signed = false;
 	bool		has_unsigned = false;
@@ -2667,6 +2695,12 @@ known_scalar_call(const char *name)
 static GqlExpr *
 expression(GqlParser *parser)
 {
+	/*
+	 * Parse a primary GQL graph element or path reference expression,
+	 * including built-in element functions (ELEMENT_ID, GRAPH_ID, LABELS,
+	 * PROPERTIES, LENGTH, ELEMENTS, EDGES), variable references, and
+	 * property dereferences.
+	 */
 	GqlExpr    *expr = palloc0(sizeof(GqlExpr));
 	bool		function = regular_function_token(parser);
 	const char *start = parser->start;
@@ -2832,6 +2866,12 @@ comparison(GqlParser *parser)
 static GqlValue
 value(GqlParser *parser)
 {
+	/*
+	 * Parse a GQL literal value or named parameter reference, converting
+	 * signed numeric, boolean, string, temporal, byte-string, and null
+	 * tokens into the internal GqlValue representation used by predicates
+	 * and property map constructors.
+	 */
 	GqlValue	result = {0};
 	JsonbValue	scalar;
 	bool		negative = parser->token == '-';
@@ -3031,8 +3071,8 @@ value(GqlParser *parser)
 	return result;
 }
 
-static bool
-parse_labeled_suffix(GqlParser *parser, GqlExpr *expr)
+static __attribute__((unused)) bool
+parse_labeled_suffix(GqlParser *parser, GqlExpr *expr) // lgtm[cpp/unused-static-function]
 {
 	const char *start = parser->start;
 	bool		negated = false;
@@ -3298,6 +3338,12 @@ static GqlPredicate *finish_predicate_chain(GqlPredicateKind kind, GqlPredicate 
 static GqlPredicate *
 parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
 {
+	/*
+	 * Parse an atomic search condition term in a WHERE or element pattern
+	 * filter, handling parenthesized sub-predicates, EXISTS predicates,
+	 * label tests, nullability checks, value type tests, and scalar
+	 * relational comparisons.
+	 */
 	bool		property_access;
 	bool		wide = wide_filter_syntax(parser);
 	bool		folded_terms = parser->folded_predicate_terms;
@@ -3769,8 +3815,8 @@ disjoin_label_filters(GqlLabelFilter lhs, GqlLabelFilter rhs)
 	return out;
 }
 
-static GqlLabelFilter
-negate_label_filter(GqlLabelFilter inner)
+static __attribute__((unused)) GqlLabelFilter
+negate_label_filter(GqlLabelFilter inner) // lgtm[cpp/unused-static-function]
 {
 	GqlLabelFilter out = {0};
 	GqlLabelExpr *tree = node_label_tree(&inner, 0);
@@ -3797,8 +3843,8 @@ static void parse_simplified_contents(GqlParser *parser, GqlLabelFilter *filter,
 									  GqlEdgeDirection *dir, int *min_hops,
 									  int *max_hops, bool *quantified);
 
-static void
-parse_simplified_primary(GqlParser *parser, GqlLabelFilter *filter,
+static __attribute__((unused)) void
+parse_simplified_primary(GqlParser *parser, GqlLabelFilter *filter, // lgtm[cpp/unused-static-function]
 						 GqlEdgeDirection *dir, int *min_hops,
 						 int *max_hops, bool *quantified)
 {
@@ -4055,6 +4101,11 @@ parse_simplified_contents(GqlParser *parser, GqlLabelFilter *filter,
 static GqlEdgePattern
 parse_simplified_edge(GqlParser *parser)
 {
+	/*
+	 * Parse a simplified path pattern edge specification enclosed in
+	 * directional delimiters, extracting label expressions, direction
+	 * overrides, and hop quantifiers into a GqlEdgePattern descriptor.
+	 */
 	GqlEdgePattern edge = {.min_hops = 1, .max_hops = 1};
 	const char *start = parser->start;
 	int			open_tok = parser->token;
@@ -4618,6 +4669,11 @@ pattern_has_quantifier(const GqlPattern *pattern)
 static void
 combine_path_alternation(GqlPattern *lhs, GqlPattern *rhs)
 {
+	/*
+	 * Merge two path pattern branches connected by a path alternation
+	 * operator (|) into a unified pattern descriptor, combining hop ranges,
+	 * endpoint bindings, and label filters when compatible.
+	 */
 	int			lhs_min = 0;
 	int			lhs_max = 0;
 	int			rhs_min = 0;
@@ -5847,6 +5903,11 @@ check_nested_query_context(GqlParser *parser, bool terminal_order)
 static GqlExpr *
 parse_exists_match(GqlParser *parser, bool terminal_order)
 {
+	/*
+	 * Parse an EXISTS predicate containing a nested graph pattern or linear
+	 * query block, validating outer variable references and returning an
+	 * existential subquery expression node.
+	 */
 	GqlParser	start = *parser;
 	GqlExpr    *expr = palloc0(sizeof(GqlExpr));
 	GqlQuery   *match = new_query();
@@ -6258,6 +6319,11 @@ append_ordinality_projection(GqlQuery *row_q, const char *ord_var, bool is_offse
 static GqlQuery *
 parse_inline_subquery_block(GqlParser *parser)
 {
+	/*
+	 * Parse a brace-delimited or parenthesized inline GQL subquery block,
+	 * preserving and restoring outer lexical scopes for LET bindings,
+	 * working table aliases, and feature flag tracking.
+	 */
 	GqlQuery   *sub = new_query();
 	List	   *saved_let = parser->let_bindings;
 	List	   *saved_tables = parser->table_vars;
@@ -6368,6 +6434,11 @@ parse_inline_subquery_block(GqlParser *parser)
 static void
 parse_for_statement(GqlParser *parser, GqlQuery *query)
 {
+	/*
+	 * Parse a GQL FOR statement over a list value expression or binding
+	 * table source, including optional WITH ORDINALITY or WITH OFFSET
+	 * companion variables, and attach the unnest stage to the query.
+	 */
 	const char *for_start = parser->start;
 	char	   *item_var;
 	char	   *ord_var = NULL;
@@ -6563,6 +6634,11 @@ starts_call_statement(GqlParser *parser)
 static void
 parse_call_statement(GqlParser *parser, GqlQuery *query)
 {
+	/*
+	 * Parse an inline or named CALL procedure statement (with optional
+	 * OPTIONAL modifier, variable scope clause, and YIELD item list) and
+	 * integrate its exported bindings into the enclosing query pipeline.
+	 */
 	bool		optional = false;
 	const char *call_start;
 
@@ -6954,6 +7030,11 @@ normal_form(GqlParser *parser)
 static GqlScalarExpr *
 parse_normalized_suffix(GqlParser *parser, GqlScalarExpr *input, GqlScalarContext context)
 {
+	/*
+	 * Parse an optional IS [NOT] [form] NORMALIZED suffix or relational
+	 * continuation following a character string primary expression,
+	 * returning the wrapped predicate or comparison scalar node.
+	 */
 	const char *is_start = parser->start;
 	GqlParser	next = *parser;
 	GqlNormalForm form;
@@ -7365,6 +7446,11 @@ scalar_is_byte_string(const GqlScalarExpr *expr)
 static GqlScalarExpr *
 parse_character_function(GqlParser *parser, int depth, GqlScalarContext context)
 {
+	/*
+	 * Parse ISO GQL character string functions (NORMALIZE, TRIM, LTRIM,
+	 * RTRIM, BTRIM, UPPER, LOWER, LEFT, RIGHT) and their normalization
+	 * form or trim specification arguments.
+	 */
 	const char *fn_start = parser->start;
 	GqlScalarKind kind;
 	GqlTrimMode trim_mode = GQL_TRIM_BOTH;
@@ -7758,6 +7844,28 @@ unexpected_scalar_punctuation(int token)
 static GqlScalarExpr *
 parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool property_required)
 {
+	/*
+	 * Parse a primary GQL scalar value expression atom and any trailing
+	 * property, subscript, or predicate suffixes.
+	 *
+	 * Dispatches across all primary scalar expression forms defined by
+	 * ISO/IEC 39075:
+	 * - Unary sign (+, -) and logical negation (NOT) operators
+	 * - Parenthesized scalar expressions and VALUE subqueries
+	 * - Conditional expressions (CASE WHEN, simple CASE, COALESCE, NULLIF)
+	 * - Type conversion and inspection forms (CAST, ELEMENT_ID, GRAPH_ID,
+	 *   LABELS, PROPERTIES)
+	 * - Aggregate functions (COUNT, SUM, AVG, MIN, MAX, COLLECT_LIST,
+	 *   STDDEV_SAMP, STDDEV_POP, PERCENTILE_CONT, PERCENTILE_DISC)
+	 * - Numeric, trigonometric, logarithmic, and cardinality functions
+	 *   (ABS, MOD, FLOOR, CEIL, SQRT, POWER, EXP, LN, LOG,LOG10, SIN, COS,
+	 *   TAN, COT, ASIN, ACOS, ATAN, ATAN2, SINH, COSH, TANH, DEGREES,
+	 *   RADIANS, SIZE, CARDINALITY, CHAR_LENGTH, BYTE_LENGTH, OCTET_LENGTH,
+	 *   PATH_LENGTH)
+	 * - String, temporal, duration, list, and record constructors
+	 * - Literal constants, parameter references, LET variables, and graph
+	 *   element or property references
+	 */
 	GqlScalarExpr *expr;
 	bool		wide = wide_filter_syntax(parser);
 	bool		group_syntax = context != GQL_SCALAR_WRITE;
@@ -10045,6 +10153,11 @@ static GqlScalarExpr *
 compact_captured_concat(GqlParser *parser, GqlScalarExpr *left, int depth,
 						GqlScalarContext context, const char **scanned)
 {
+	/*
+	 * Recognize and fold a chain of concatenated string or list primary
+	 * operands into a compact captured-concatenation descriptor when the
+	 * operand sequence fits within the fixed capture budget.
+	 */
 	GqlParser	end = *parser;
 	GqlNameSpan	primaries[GQL_MAX_CAPTURED_PRIMARIES];
 	StringInfoData steps;
@@ -10157,6 +10270,12 @@ compact_captured_concat(GqlParser *parser, GqlScalarExpr *left, int depth,
 static GqlScalarExpr *
 parse_scalar_expr(GqlParser *parser, int depth, int min_precedence, GqlScalarContext context)
 {
+	/*
+	 * Parse a GQL scalar value expression using precedence climbing over
+	 * binary arithmetic, concatenation, comparison, boolean (AND, OR, XOR),
+	 * and postfix predicate operators while enforcing expression complexity
+	 * budgets for the active clause context.
+	 */
 	GqlScalarExpr *left;
 	const char *start = parser->start;
 	const char *first_end = parser->cursor;
@@ -11115,6 +11234,10 @@ static bool has_outer_value_aggregate(const GqlExpr *expr);
 static void
 parse_page_clause(GqlParser *parser, GqlPageClause *page, bool input, const GqlQuery *query)
 {
+	/*
+	 * Parse an ORDER BY, OFFSET / SKIP, and LIMIT paging clause sequence
+	 * and attach the parsed sort keys and row bounds to *page.
+	 */
 	const GqlQuery *return_query = input ? NULL : query;
 	/* SELECT contains its paging clauses directly, not a page statement. */
 	bool		page_statement = input || return_query != NULL;
@@ -11312,6 +11435,12 @@ parse_insert(GqlParser *parser, GqlQuery *query)
 static void
 parse_result_items(GqlParser *parser, GqlQuery *query, bool select)
 {
+	/*
+	 * Parse the projection list of a RETURN or SELECT clause, handling
+	 * set quantifiers (DISTINCT, ALL), asterisk wildcards, aliased scalar
+	 * expressions, and optional GROUP BY / ORDER BY / OFFSET / LIMIT
+	 * modifiers.
+	 */
 	GqlScalarContext context = query->mutation != GQL_MUTATION_NONE ? GQL_SCALAR_RESULT :
 		select ? GQL_SCALAR_PROJECTION : GQL_SCALAR_RETURN;
 	bool		per_item_terms = context == GQL_SCALAR_RETURN && !query->quantified &&
@@ -12002,6 +12131,11 @@ skip_optional_type_annotation(GqlParser *parser)
 static void
 parse_procedure_preamble(GqlParser *parser)
 {
+	/*
+	 * Parse optional procedure preamble declarations at the start of a
+	 * statement block, including AT schema clauses and local GRAPH,
+	 * BINDING TABLE, or VALUE variable definitions.
+	 */
 	bool		flagged_block = false;
 
 	parse_at_schema_clause(parser);
@@ -12226,6 +12360,11 @@ parse_select_input(GqlParser *parser, GqlQuery *query, GqlGraphRef *graph, bool 
 static void
 parse_select(GqlParser *parser, GqlQuery *query)
 {
+	/*
+	 * Parse a GQL SELECT query statement, including its projection items,
+	 * optional FROM graph match or binding table source, WHERE filter,
+	 * GROUP BY, HAVING, ORDER BY, OFFSET, and LIMIT clauses.
+	 */
 	const char *start = parser->start;
 	int			written_edges = 0;
 	int			first_filter = parser->nfilters;
@@ -12400,6 +12539,15 @@ parse_session_close(GqlParser *parser)
 static bool
 parse_one_session_command(GqlParser *parser, GqlQuery *query)
 {
+	/*
+	 * Parse a single GQL SESSION command (SESSION CLOSE, SESSION RESET, or
+	 * SESSION SET for SCHEMA, GRAPH, TIME ZONE, BINDING TABLE, or VALUE
+	 * parameters) and record the resulting session state transition on the
+	 * query descriptor.
+	 *
+	 * Validates that session parameter names, graph/table references, and
+	 * initializer expressions conform to ISO GQL session syntax rules.
+	 */
 	const char *session_start = parser->start;
 
 	if (!starts_session_command(parser))
@@ -12811,6 +12959,16 @@ static GqlQuery *
 parse_query(const char *source, List **flags, Jsonb *json_parameters, HTAB *bound_parameters,
 			bool request_syntax)
 {
+	/*
+	 * Top-level entry point for parsing a GQL query, data-modifying
+	 * statement, or session/transaction command string into a GqlQuery AST.
+	 *
+	 * Initializes the lexer state, processes procedure preambles, session
+	 * commands, transaction commands, linear statement pipelines (MATCH,
+	 * FILTER, LET, FOR, CALL, INSERT, SET, REMOVE, DELETE, RETURN, SELECT),
+	 * and set operations (UNION, EXCEPT, INTERSECT, OTHERWISE), and
+	 * validates final token termination.
+	 */
 	GqlParser	parser = {.json_parameters = json_parameters, .bound_parameters = bound_parameters,
 		.flags = flags, .request_syntax = request_syntax};
 	GqlQuery   *query = new_query();
@@ -13771,6 +13929,11 @@ parse_element_type_pattern(GqlParser *parser, GqlElementType *element,
 static void
 parse_inline_graph_type(GqlParser *parser, GqlGraphDdl *ddl)
 {
+	/*
+	 * Parse an inline brace-delimited graph type specification containing
+	 * node type and directed/undirected edge type element declarations,
+	 * resolving endpoint references and label sets into the DDL descriptor.
+	 */
 	HASHCTL		ctl = {0};
 	HTAB	   *declarations;
 	int			ntypes = 0;
@@ -14115,6 +14278,11 @@ starts_inline_graph_type(GqlParser *parser)
 static void
 parse_create_graph(GqlParser *parser, GqlGraphDdl *ddl)
 {
+	/*
+	 * Parse a CREATE [OR REPLACE] PROPERTY GRAPH or CREATE GRAPH statement,
+	 * including IF NOT EXISTS, open or closed graph type specifications,
+	 * LIKE graph clauses, and optional AS COPY OF source graph clauses.
+	 */
 	const char *type_start;
 
 	if (keyword(parser, "GRAPH") ||

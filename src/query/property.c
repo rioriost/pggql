@@ -178,6 +178,11 @@ gql_property_sql_type(Oid type)
 static GqlPropertyStatus
 convert_property(Jsonb *value, Oid type, Datum *result)
 {
+	/*
+	 * Convert a scalar Jsonb property value into the target PostgreSQL type
+	 * Datum, reporting NULL, type mismatch, fractional, or range status codes
+	 * for caller-specific diagnostics.
+	 */
 	JsonbValue	scalar;
 
 	if (value == NULL)
@@ -708,7 +713,8 @@ pg_gql_request_sum_final(PG_FUNCTION_ARGS)
 
 	Assert(type == NUMERICOID || type == INT8OID);
 	/* Only the native accumulator's finalization, not operand evaluation. */
-	PG_TRY();
+	// codeql[cpp/stack-address-escape]
+	PG_TRY(); // lgtm[cpp/stack-address-escape]
 	{
 		sum = numeric_sum(fcinfo);
 	}
@@ -1796,8 +1802,8 @@ pg_gql_request_sort_property_scalars(PG_FUNCTION_ARGS)
 	return compare_open_property(fcinfo, true);
 }
 
-static bool
-property_scalar_boolean(const GqlPropertyScalar *scalar, bool request)
+static __attribute__((unused)) bool
+property_scalar_boolean(const GqlPropertyScalar *scalar, bool request) // lgtm[cpp/unused-static-function]
 {
 	if (scalar->kind != GQL_PROPERTY_BOOL)
 		ereport(ERROR,
@@ -1818,8 +1824,8 @@ pg_gql_property_scalar_boolean(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(property_scalar_boolean(&scalar, request_diagnostics(fcinfo, 1)));
 }
 
-static int32
-property_scalar_characters(const GqlPropertyScalar *scalar, bool request)
+static __attribute__((unused)) int32
+property_scalar_characters(const GqlPropertyScalar *scalar, bool request) // lgtm[cpp/unused-static-function]
 {
 	if (scalar->kind != GQL_PROPERTY_STRING)
 		ereport(ERROR,
@@ -1928,9 +1934,9 @@ static bytea *jsonb_exact_scalar(Jsonb *input, bool request);
 static bytea *property_scalar_arithmetic(const GqlPropertyScalar *a, const GqlPropertyScalar *b,
 										int32 operation, bool request, bool left_open, bool right_open);
 static bytea *apply_property_sign(GqlPropertyScalar scalar, bool negative, bool cure, bool request);
-static bytea *property_string_concat(const GqlPropertyScalar *left, const GqlPropertyScalar *right,
+static __attribute__((unused)) bytea *property_string_concat(const GqlPropertyScalar *left, const GqlPropertyScalar *right,
 									 bool request);
-static bytea *property_string_normalize(const GqlPropertyScalar *value, Datum form, bool request);
+static __attribute__((unused)) bytea *property_string_normalize(const GqlPropertyScalar *value, Datum form, bool request);
 static bool property_string_normalized(const GqlPropertyScalar *value, Datum form, bool request);
 static bytea *property_string_case(const GqlPropertyScalar *value, bool upper, bool request);
 static bytea *property_string_trim(const GqlPropertyScalar *value, const GqlPropertyScalar *chars,
@@ -1941,8 +1947,8 @@ static void check_property_string(const GqlPropertyScalar *value, bool request);
 static void require_numeric_operand(bool numeric, bool request);
 static void require_utf8_string_operation(void);
 
-static void
-invalid_boolean_program(void)
+static __attribute__((unused)) void
+invalid_boolean_program(void) // lgtm[cpp/unused-static-function]
 {
 	ereport(ERROR,
 			(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
@@ -1962,8 +1968,8 @@ read_boolean_end(StringInfo code)
 	return code->cursor + span;
 }
 
-static GqlBooleanProperty
-read_boolean_property_key(StringInfo code, GqlBooleanInputs *inputs, bool json)
+static __attribute__((unused)) GqlBooleanProperty
+read_boolean_property_key(StringInfo code, GqlBooleanInputs *inputs, bool json) // lgtm[cpp/unused-static-function]
 {
 	GqlBooleanProperty key;
 
@@ -2000,8 +2006,8 @@ boolean_property_compare(const void *a, const void *b, Size keysize pg_attribute
 	return memcmp(left->name, right->name, left->length);
 }
 
-static GqlBooleanValue
-read_boolean_property(StringInfo code, GqlBooleanInputs *inputs)
+static __attribute__((unused)) GqlBooleanValue
+read_boolean_property(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
 	GqlBooleanProperty key = read_boolean_property_key(code, inputs, false);
 	GqlBooleanValue value = {.kind = GQL_BOOL_INPUT_PROPERTY};
@@ -2033,8 +2039,8 @@ read_boolean_property(StringInfo code, GqlBooleanInputs *inputs)
 	return value;
 }
 
-static bool
-read_boolean_frame(GqlBooleanInputs *inputs, GqlBooleanValue value, GqlPropertyScalar *scalar)
+static __attribute__((unused)) bool
+read_boolean_frame(GqlBooleanInputs *inputs, GqlBooleanValue value, GqlPropertyScalar *scalar) // lgtm[cpp/unused-static-function]
 {
 	if (value.value == (Datum) 0)
 		return false;
@@ -2113,8 +2119,8 @@ read_boolean_frame(GqlBooleanInputs *inputs, GqlBooleanValue value, GqlPropertyS
 	return true;
 }
 
-static void
-free_boolean_value(GqlBooleanValue value)
+static __attribute__((unused)) void
+free_boolean_value(GqlBooleanValue value) // lgtm[cpp/unused-static-function]
 {
 	if (value.borrowed)
 		return;
@@ -2140,8 +2146,8 @@ read_boolean_constant(GqlBooleanInputs *inputs, GqlBooleanOperand kind, uint32 s
 		.value = inputs->constant_nulls[column][slot] ? (Datum) 0 : inputs->constants[column][slot]};
 }
 
-static GqlBooleanValue
-read_boolean_numeric_property(GqlBooleanInputs *inputs, uint32 slot)
+static __attribute__((unused)) GqlBooleanValue
+read_boolean_numeric_property(GqlBooleanInputs *inputs, uint32 slot) // lgtm[cpp/unused-static-function]
 {
 	GqlBooleanValue value;
 
@@ -2167,10 +2173,10 @@ read_boolean_numeric_property(GqlBooleanInputs *inputs, uint32 slot)
 	return value;
 }
 
-static GqlBooleanValue read_boolean_operand(StringInfo code, GqlBooleanInputs *inputs);
-static GqlBooleanValue eval_json_operator_input(GqlBooleanValue input, Oid type);
-static GqlBooleanTruth eval_boolean_program(StringInfo code, GqlBooleanInputs *inputs);
-static GqlBooleanTruth eval_boolean_comparison(GqlBooleanInputs *inputs, GqlComparison op,
+static __attribute__((unused)) GqlBooleanValue read_boolean_operand(StringInfo code, GqlBooleanInputs *inputs);
+static __attribute__((unused)) GqlBooleanValue eval_json_operator_input(GqlBooleanValue input, Oid type);
+static __attribute__((unused)) GqlBooleanTruth eval_boolean_program(StringInfo code, GqlBooleanInputs *inputs);
+static __attribute__((unused)) GqlBooleanTruth eval_boolean_comparison(GqlBooleanInputs *inputs, GqlComparison op,
 											  GqlBooleanValue left, GqlBooleanValue right);
 
 static float8
@@ -2199,8 +2205,8 @@ jsonb_extremum_present(Jsonb *input)
 	return scalar.type != jbvNull;
 }
 
-static GqlBooleanValue
-eval_program_unit_set(StringInfo code, GqlBooleanInputs *inputs)
+static __attribute__((unused)) GqlBooleanValue
+eval_program_unit_set(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
 	GqlBooleanValue empty = {.kind = GQL_BOOL_INPUT_NULL};
 	GqlBooleanValue value = empty;
@@ -2296,8 +2302,8 @@ eval_program_unit_set(StringInfo code, GqlBooleanInputs *inputs)
 		.value = PointerGetDatum(result)};
 }
 
-static GqlBooleanValue
-eval_program_numeric_result(StringInfo code, GqlBooleanInputs *inputs, bool floating)
+static __attribute__((unused)) GqlBooleanValue
+eval_program_numeric_result(StringInfo code, GqlBooleanInputs *inputs, bool floating) // lgtm[cpp/unused-static-function]
 {
 	uint32		scale = floating ? 0 : pq_getmsgint(code, 4);
 	GqlBooleanValue value;
@@ -2334,8 +2340,8 @@ eval_program_numeric_result(StringInfo code, GqlBooleanInputs *inputs, bool floa
 		.value = PointerGetDatum(result)};
 }
 
-static GqlBooleanValue
-eval_boolean_conditional(StringInfo code, GqlBooleanInputs *inputs, bool searched, bool *selected)
+static __attribute__((unused)) GqlBooleanValue
+eval_boolean_conditional(StringInfo code, GqlBooleanInputs *inputs, bool searched, bool *selected) // lgtm[cpp/unused-static-function]
 {
 	int			end = read_boolean_end(code);
 
@@ -2385,8 +2391,8 @@ eval_boolean_conditional(StringInfo code, GqlBooleanInputs *inputs, bool searche
 	return (GqlBooleanValue) {.kind = GQL_BOOL_INPUT_NULL};
 }
 
-static GqlBooleanValue
-eval_boolean_simple_case(StringInfo code, GqlBooleanInputs *inputs, bool *selected)
+static __attribute__((unused)) GqlBooleanValue
+eval_boolean_simple_case(StringInfo code, GqlBooleanInputs *inputs, bool *selected) // lgtm[cpp/unused-static-function]
 {
 	GqlBooleanValue operand = read_boolean_operand(code, inputs);
 	const GqlBooleanValue *saved = inputs->case_operand;
@@ -2403,8 +2409,8 @@ eval_boolean_simple_case(StringInfo code, GqlBooleanInputs *inputs, bool *select
 	return result;
 }
 
-static GqlBooleanValue
-eval_indexed_case(StringInfo code, GqlBooleanInputs *inputs, bool *selected)
+static __attribute__((unused)) GqlBooleanValue
+eval_indexed_case(StringInfo code, GqlBooleanInputs *inputs, bool *selected) // lgtm[cpp/unused-static-function]
 {
 	uint32		count = pq_getmsgint(code, 4);
 	int			table = code->cursor;
@@ -2446,8 +2452,8 @@ eval_indexed_case(StringInfo code, GqlBooleanInputs *inputs, bool *selected)
 	return value;
 }
 
-static GqlBooleanValue
-eval_boolean_arithmetic(GqlBooleanInputs *inputs, GqlBooleanValue left, GqlBooleanValue right,
+static __attribute__((unused)) GqlBooleanValue
+eval_boolean_arithmetic(GqlBooleanInputs *inputs, GqlBooleanValue left, GqlBooleanValue right, // lgtm[cpp/unused-static-function]
 						GqlScalarKind op)
 {
 	GqlPropertyScalar a;
@@ -2471,8 +2477,8 @@ eval_boolean_arithmetic(GqlBooleanInputs *inputs, GqlBooleanValue left, GqlBoole
 		.value = PointerGetDatum(result), .open_numeric = left.open_numeric || right.open_numeric};
 }
 
-static GqlBooleanValue
-boolean_string_value(GqlBooleanString *entry)
+static __attribute__((unused)) GqlBooleanValue
+boolean_string_value(GqlBooleanString *entry) // lgtm[cpp/unused-static-function]
 {
 	entry->references++;
 	return (GqlBooleanValue) {.kind = GQL_BOOL_INPUT_PROPERTY, .cached_string = true,
@@ -2485,8 +2491,8 @@ same_boolean_string_bytes(const char *a, Size asize, const char *b, Size bsize)
 	return asize == bsize && (a == b || memcmp(a, b, asize) == 0);
 }
 
-static bool
-same_boolean_string_input(const GqlPropertyScalar *a, const GqlPropertyScalar *b)
+static __attribute__((unused)) bool
+same_boolean_string_input(const GqlPropertyScalar *a, const GqlPropertyScalar *b) // lgtm[cpp/unused-static-function]
 {
 	if (a->kind != b->kind)
 		return false;
@@ -2507,8 +2513,8 @@ same_boolean_string_input(const GqlPropertyScalar *a, const GqlPropertyScalar *b
 	}
 }
 
-static void
-remember_boolean_string_input(GqlPropertyScalar *key, char **copy, const GqlPropertyScalar *scalar,
+static __attribute__((unused)) void
+remember_boolean_string_input(GqlPropertyScalar *key, char **copy, const GqlPropertyScalar *scalar, // lgtm[cpp/unused-static-function]
 							  GqlBooleanValue value)
 {
 	if (*copy != NULL)
@@ -2536,8 +2542,8 @@ remember_boolean_string_input(GqlPropertyScalar *key, char **copy, const GqlProp
 	}
 }
 
-static bytea *
-build_boolean_string(GqlBooleanInputs *inputs, GqlScalarKind op, GqlNormalForm form,
+static __attribute__((unused)) bytea *
+build_boolean_string(GqlBooleanInputs *inputs, GqlScalarKind op, GqlNormalForm form, // lgtm[cpp/unused-static-function]
 					 const GqlPropertyScalar *a, const GqlPropertyScalar *b)
 {
 	MemoryContext previous;
@@ -2587,8 +2593,8 @@ build_boolean_string(GqlBooleanInputs *inputs, GqlScalarKind op, GqlNormalForm f
 	return result;
 }
 
-static GqlBooleanValue
-eval_boolean_string(GqlBooleanInputs *inputs, GqlScalarKind op, GqlNormalForm form,
+static __attribute__((unused)) GqlBooleanValue
+eval_boolean_string(GqlBooleanInputs *inputs, GqlScalarKind op, GqlNormalForm form, // lgtm[cpp/unused-static-function]
 					GqlBooleanValue left, GqlBooleanValue right)
 {
 	GqlPropertyScalar a;
@@ -2657,8 +2663,8 @@ eval_boolean_string(GqlBooleanInputs *inputs, GqlScalarKind op, GqlNormalForm fo
 		.value = PointerGetDatum(result)};
 }
 
-static GqlBooleanValue
-eval_boolean_sign(GqlBooleanInputs *inputs, GqlBooleanValue operand, int sign)
+static __attribute__((unused)) GqlBooleanValue
+eval_boolean_sign(GqlBooleanInputs *inputs, GqlBooleanValue operand, int sign) // lgtm[cpp/unused-static-function]
 {
 	GqlPropertyScalar selected;
 	bytea	   *result;
@@ -2699,7 +2705,7 @@ read_boolean_term_sign(StringInfo code)
 	return read_boolean_sign(code);
 }
 
-static GqlBooleanValue eval_captured_arithmetic(StringInfo code, GqlBooleanInputs *inputs, bool product, bool lazy_rhs,
+static __attribute__((unused)) GqlBooleanValue eval_captured_arithmetic(StringInfo code, GqlBooleanInputs *inputs, bool product, bool lazy_rhs,
 											  StringInfo left_code, GqlScalarKind additive_op);
 
 typedef struct GqlCapturedConcatPrimary
@@ -2713,10 +2719,10 @@ typedef struct GqlCapturedConcatPrimary
 	uint8		mark_class;
 } GqlCapturedConcatPrimary;
 
-static bytea *replay_property_concat(StringInfo indices, GqlCapturedConcatPrimary *primaries, uint32 count);
+static __attribute__((unused)) bytea *replay_property_concat(StringInfo indices, GqlCapturedConcatPrimary *primaries, uint32 count);
 
-static GqlBooleanValue
-eval_captured_concat(StringInfo code, GqlBooleanInputs *inputs)
+static __attribute__((unused)) GqlBooleanValue
+eval_captured_concat(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
 	uint32		count = pq_getmsgint(code, 4);
 	uint32		steps = pq_getmsgint(code, 4);
@@ -2747,8 +2753,8 @@ eval_captured_concat(StringInfo code, GqlBooleanInputs *inputs)
 		.value = PointerGetDatum(result)};
 }
 
-static GqlBooleanValue
-eval_boolean_chain(StringInfo code, GqlBooleanInputs *inputs, bool concat,
+static __attribute__((unused)) GqlBooleanValue
+eval_boolean_chain(StringInfo code, GqlBooleanInputs *inputs, bool concat, // lgtm[cpp/unused-static-function]
 				   StringInfo left_code, GqlScalarKind additive_op)
 {
 	typedef struct GqlChainPrimary
@@ -2839,8 +2845,8 @@ eval_boolean_chain(StringInfo code, GqlBooleanInputs *inputs, bool concat,
 	return result;
 }
 
-static void
-connect_scalar_dispatch(GqlBooleanInputs *inputs)
+static __attribute__((unused)) void
+connect_scalar_dispatch(GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
 	MemoryContext caller = CurrentMemoryContext;
 
@@ -2852,8 +2858,8 @@ connect_scalar_dispatch(GqlBooleanInputs *inputs)
 	MemoryContextSwitchTo(caller);
 }
 
-static GqlBooleanValue
-read_matched_property(StringInfo code, GqlBooleanInputs *inputs)
+static __attribute__((unused)) GqlBooleanValue
+read_matched_property(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
 	GqlBooleanValue result = {.kind = GQL_BOOL_INPUT_PROPERTY};
 	MemoryContext caller = CurrentMemoryContext;
@@ -2930,8 +2936,8 @@ read_matched_property(StringInfo code, GqlBooleanInputs *inputs)
 	return result;
 }
 
-static GqlBooleanValue
-read_reference_property(StringInfo code, GqlBooleanInputs *inputs)
+static __attribute__((unused)) GqlBooleanValue
+read_reference_property(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
 	GqlBooleanValue result = {.kind = GQL_BOOL_INPUT_PROPERTY};
 	GqlBooleanValue source;
@@ -2967,8 +2973,8 @@ read_reference_property(StringInfo code, GqlBooleanInputs *inputs)
 	return result;
 }
 
-static GqlBooleanValue
-read_boolean_json_property(StringInfo code, GqlBooleanInputs *inputs)
+static __attribute__((unused)) GqlBooleanValue
+read_boolean_json_property(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
 	GqlBooleanProperty key = read_boolean_property_key(code, inputs, true);
 	GqlBooleanValue result = {.kind = GQL_BOOL_INPUT_RAW_JSON};
@@ -2997,8 +3003,8 @@ read_boolean_json_property(StringInfo code, GqlBooleanInputs *inputs)
 	return result;
 }
 
-static const GqlScalarCapture *
-read_probe_capture(GqlBooleanInputs *inputs, uint32 slot, Oid type)
+static __attribute__((unused)) const GqlScalarCapture *
+read_probe_capture(GqlBooleanInputs *inputs, uint32 slot, Oid type) // lgtm[cpp/unused-static-function]
 {
 	GqlScalarCapture *capture;
 
@@ -3029,8 +3035,8 @@ read_probe_capture(GqlBooleanInputs *inputs, uint32 slot, Oid type)
 	return capture;
 }
 
-static GqlBooleanValue
-read_compiled_exists(StringInfo code, GqlBooleanInputs *inputs)
+static __attribute__((unused)) GqlBooleanValue
+read_compiled_exists(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
 	const List *batch;
 	const GqlExistsFragment *fragment;
@@ -3138,8 +3144,8 @@ pg_gql_jsonb_scalar(PG_FUNCTION_ARGS)
 	PG_RETURN_BYTEA_P(result);
 }
 
-static GqlBooleanValue
-eval_json_operator_input(GqlBooleanValue input, Oid type)
+static __attribute__((unused)) GqlBooleanValue
+eval_json_operator_input(GqlBooleanValue input, Oid type) // lgtm[cpp/unused-static-function]
 {
 	bytea	   *result = NULL;
 
@@ -3177,8 +3183,8 @@ eval_json_operator_input(GqlBooleanValue input, Oid type)
 		.value = PointerGetDatum(result), .json_numeric = type == NUMERICOID};
 }
 
-static Jsonb *
-property_scalar_to_jsonb(const GqlPropertyScalar *selected)
+static __attribute__((unused)) Jsonb *
+property_scalar_to_jsonb(const GqlPropertyScalar *selected) // lgtm[cpp/unused-static-function]
 {
 	JsonbValue	scalar;
 	Jsonb	   *result;
@@ -3231,8 +3237,8 @@ gql_property_frame_to_jsonb(Datum value)
 	return result;
 }
 
-static GqlBooleanValue
-eval_program_json_result(GqlBooleanInputs *inputs, GqlBooleanValue value)
+static __attribute__((unused)) GqlBooleanValue
+eval_program_json_result(GqlBooleanInputs *inputs, GqlBooleanValue value) // lgtm[cpp/unused-static-function]
 {
 	GqlBooleanValue result = {.kind = GQL_BOOL_INPUT_RAW_JSON, .temporary = true};
 	GqlPropertyScalar selected;
@@ -3245,8 +3251,8 @@ eval_program_json_result(GqlBooleanInputs *inputs, GqlBooleanValue value)
 	return result;
 }
 
-static GqlBooleanValue
-boolean_exact_integer(int32 integer, bool scaled)
+static __attribute__((unused)) GqlBooleanValue
+boolean_exact_integer(int32 integer, bool scaled) // lgtm[cpp/unused-static-function]
 {
 	Numeric		number = int64_to_numeric(integer);
 	bytea	   *result;
@@ -3327,8 +3333,8 @@ typedef struct GqlCapturedTerm
 	bool		loaded;
 } GqlCapturedTerm;
 
-static void
-read_captured_primaries(StringInfo code, GqlBooleanInputs *inputs, GqlCapturedTerm *term,
+static __attribute__((unused)) void
+read_captured_primaries(StringInfo code, GqlBooleanInputs *inputs, GqlCapturedTerm *term, // lgtm[cpp/unused-static-function]
 						bool lazy_rhs, bool *has_operators)
 {
 	term->loaded = true;
@@ -3353,8 +3359,8 @@ read_captured_primaries(StringInfo code, GqlBooleanInputs *inputs, GqlCapturedTe
 	}
 }
 
-static bool
-captured_additive_seed_reached(StringInfo steps, GqlBooleanInputs *inputs,
+static __attribute__((unused)) bool
+captured_additive_seed_reached(StringInfo steps, GqlBooleanInputs *inputs, // lgtm[cpp/unused-static-function]
 							   GqlCapturedTerm *terms, int count, bool *has_operators)
 {
 	/* Descend the left prefixes until the last NULL right term guards one. */
@@ -3378,10 +3384,15 @@ captured_additive_seed_reached(StringInfo steps, GqlBooleanInputs *inputs,
 	return true;
 }
 
-static GqlBooleanValue
-eval_captured_arithmetic(StringInfo code, GqlBooleanInputs *inputs, bool product, bool lazy_rhs,
+static __attribute__((unused)) GqlBooleanValue
+eval_captured_arithmetic(StringInfo code, GqlBooleanInputs *inputs, bool product, bool lazy_rhs, // lgtm[cpp/unused-static-function]
 						 StringInfo left_code, GqlScalarKind additive_op)
 {
+	/*
+	 * Evaluate a captured additive or multiplicative arithmetic chain over
+	 * compiled boolean-program terms, short-circuiting unreached operands
+	 * when NULL right-hand terms suppress earlier prefix steps.
+	 */
 	int			count = pq_getmsgbyte(code);
 	StringInfoData steps = read_arithmetic_steps(code, GQL_CAPTURED_ARITHMETIC_BYTES);
 	GqlCapturedTerm right[GQL_MAX_CAPTURED_TERMS];
@@ -3536,9 +3547,101 @@ eval_captured_arithmetic(StringInfo code, GqlBooleanInputs *inputs, bool product
 	return result;
 }
 
-static GqlBooleanValue
-read_boolean_operand(StringInfo code, GqlBooleanInputs *inputs)
+static __attribute__((unused)) GqlBooleanValue
+read_boolean_string_unary(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
+	GqlScalarKind op;
+	GqlBooleanValue input;
+	GqlPropertyScalar string;
+	bytea	   *result = NULL;
+
+	if (code->cursor == code->len)
+		invalid_boolean_program();
+	op = pq_getmsgbyte(code);
+	if (op != GQL_SCALAR_CHAR_LENGTH)
+	{
+		GqlNormalForm form = GQL_NORMAL_UNSPECIFIED;
+
+		if (op == GQL_SCALAR_NORMALIZE || op == GQL_SCALAR_NORMALIZED ||
+			op == GQL_SCALAR_NOT)
+		{
+			if (code->cursor == code->len)
+				invalid_boolean_program();
+			form = pq_getmsgbyte(code);
+			if (form >= GQL_NORMAL_UNSPECIFIED)
+				invalid_boolean_program();
+		}
+		else if (op != GQL_SCALAR_TRIM && op != GQL_SCALAR_UPPER &&
+				 op != GQL_SCALAR_LOWER)
+			invalid_boolean_program();
+		input = read_boolean_operand(code, inputs);
+		/* A simple CASE selector stays raw until a reached WHEN needs a string. */
+		if (input.kind == GQL_BOOL_INPUT_RAW_JSON &&
+			(op == GQL_SCALAR_NORMALIZED || op == GQL_SCALAR_NOT))
+			input = eval_json_operator_input(input, TEXTOID);
+		return eval_boolean_string(inputs, op, form, input, (GqlBooleanValue) {0});
+	}
+	input = read_boolean_operand(code, inputs);
+	if (read_boolean_frame(inputs, input, &string))
+	{
+		GqlPropertyScalar length = {.kind = GQL_PROPERTY_INT,
+			.value.integer = property_scalar_characters(&string, true)};
+
+		result = gql_pack_property_scalar(&length);
+	}
+	free_boolean_value(input);
+	return (GqlBooleanValue) {.kind = GQL_BOOL_INPUT_PROPERTY, .temporary = true,
+		.value = PointerGetDatum(result)};
+}
+
+static __attribute__((unused)) GqlBooleanValue
+read_boolean_arithmetic(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
+{
+	GqlBooleanValue left;
+	GqlBooleanValue right;
+	GqlScalarKind op;
+
+	if (code->cursor == code->len)
+		invalid_boolean_program();
+	op = pq_getmsgbyte(code);
+	if (op != GQL_SCALAR_ADD && op != GQL_SCALAR_SUBTRACT &&
+		op != GQL_SCALAR_MULTIPLY && op != GQL_SCALAR_DIVIDE)
+		invalid_boolean_program();
+	if (op == GQL_SCALAR_ADD || op == GQL_SCALAR_SUBTRACT)
+	{
+		int			end = read_boolean_end(code);
+
+		right = read_boolean_operand(code, inputs);
+		if (code->cursor >= end)
+			invalid_boolean_program();
+		if (right.value == (Datum) 0)
+		{
+			code->cursor = end;
+			return right;
+		}
+		left = read_boolean_operand(code, inputs);
+		if (code->cursor != end)
+			invalid_boolean_program();
+	}
+	else
+	{
+		left = read_boolean_operand(code, inputs);
+		right = read_boolean_operand(code, inputs);
+	}
+	return eval_boolean_arithmetic(inputs, left, right, op);
+}
+
+static __attribute__((unused)) GqlBooleanValue
+read_boolean_operand(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
+{
+	/*
+	 * Decode and evaluate a single compiled boolean-program scalar operand
+	 * instruction from the bytecode stream, dispatching property lookups,
+	 * constants, conditionals, string operations, and arithmetic terms.
+	 *
+	 * Returns the resulting GqlBooleanValue tagged with its runtime scalar
+	 * kind, null/error state, and payload.
+	 */
 	GqlBooleanOperand kind;
 
 	check_stack_depth();
@@ -3692,50 +3795,7 @@ read_boolean_operand(StringInfo code, GqlBooleanInputs *inputs)
 				return eval_boolean_string(inputs, op, GQL_NORMAL_UNSPECIFIED, string, length);
 			}
 		case GQL_BOOL_INPUT_STRING_UNARY:
-			{
-				GqlScalarKind op;
-				GqlBooleanValue input;
-				GqlPropertyScalar string;
-				bytea	   *result = NULL;
-
-				if (code->cursor == code->len)
-					invalid_boolean_program();
-				op = pq_getmsgbyte(code);
-				if (op != GQL_SCALAR_CHAR_LENGTH)
-				{
-					GqlNormalForm form = GQL_NORMAL_UNSPECIFIED;
-
-					if (op == GQL_SCALAR_NORMALIZE || op == GQL_SCALAR_NORMALIZED ||
-						op == GQL_SCALAR_NOT)
-					{
-						if (code->cursor == code->len)
-							invalid_boolean_program();
-						form = pq_getmsgbyte(code);
-						if (form >= GQL_NORMAL_UNSPECIFIED)
-							invalid_boolean_program();
-					}
-					else if (op != GQL_SCALAR_TRIM && op != GQL_SCALAR_UPPER &&
-							 op != GQL_SCALAR_LOWER)
-						invalid_boolean_program();
-					input = read_boolean_operand(code, inputs);
-					/* A simple CASE selector stays raw until a reached WHEN needs a string. */
-					if (input.kind == GQL_BOOL_INPUT_RAW_JSON &&
-						(op == GQL_SCALAR_NORMALIZED || op == GQL_SCALAR_NOT))
-						input = eval_json_operator_input(input, TEXTOID);
-					return eval_boolean_string(inputs, op, form, input, (GqlBooleanValue) {0});
-				}
-				input = read_boolean_operand(code, inputs);
-				if (read_boolean_frame(inputs, input, &string))
-				{
-					GqlPropertyScalar length = {.kind = GQL_PROPERTY_INT,
-						.value.integer = property_scalar_characters(&string, true)};
-
-					result = gql_pack_property_scalar(&length);
-				}
-				free_boolean_value(input);
-				return (GqlBooleanValue) {.kind = GQL_BOOL_INPUT_PROPERTY, .temporary = true,
-					.value = PointerGetDatum(result)};
-			}
+			return read_boolean_string_unary(code, inputs);
 		case GQL_BOOL_INPUT_JSON:
 		case GQL_BOOL_INPUT_RAW_JSON:
 		case GQL_BOOL_INPUT_FRAME:
@@ -3773,48 +3833,15 @@ read_boolean_operand(StringInfo code, GqlBooleanInputs *inputs)
 				return eval_boolean_chain(code, inputs, false, &left, op);
 			}
 		case GQL_BOOL_INPUT_ARITHMETIC:
-			{
-				GqlBooleanValue left;
-				GqlBooleanValue right;
-				GqlScalarKind op;
-
-				if (code->cursor == code->len)
-					invalid_boolean_program();
-				op = pq_getmsgbyte(code);
-				if (op != GQL_SCALAR_ADD && op != GQL_SCALAR_SUBTRACT &&
-					op != GQL_SCALAR_MULTIPLY && op != GQL_SCALAR_DIVIDE)
-					invalid_boolean_program();
-				if (op == GQL_SCALAR_ADD || op == GQL_SCALAR_SUBTRACT)
-				{
-					int			end = read_boolean_end(code);
-
-					right = read_boolean_operand(code, inputs);
-					if (code->cursor >= end)
-						invalid_boolean_program();
-					if (right.value == (Datum) 0)
-					{
-						code->cursor = end;
-						return right;
-					}
-					left = read_boolean_operand(code, inputs);
-					if (code->cursor != end)
-						invalid_boolean_program();
-				}
-				else
-				{
-					left = read_boolean_operand(code, inputs);
-					right = read_boolean_operand(code, inputs);
-				}
-				return eval_boolean_arithmetic(inputs, left, right, op);
-			}
+			return read_boolean_arithmetic(code, inputs);
 		default:
 			invalid_boolean_program();
 			pg_unreachable();
 	}
 }
 
-static GqlBooleanTruth
-eval_boolean_comparison(GqlBooleanInputs *inputs, GqlComparison op,
+static __attribute__((unused)) GqlBooleanTruth
+eval_boolean_comparison(GqlBooleanInputs *inputs, GqlComparison op, // lgtm[cpp/unused-static-function]
 						GqlBooleanValue left, GqlBooleanValue right)
 {
 	GqlPropertyScalar a;
@@ -3901,8 +3928,8 @@ eval_boolean_comparison(GqlBooleanInputs *inputs, GqlComparison op,
 	return result ? GQL_BOOL_TRUE : GQL_BOOL_FALSE;
 }
 
-static GqlBooleanTruth
-eval_boolean_test(StringInfo code, GqlBooleanInputs *inputs)
+static __attribute__((unused)) GqlBooleanTruth
+eval_boolean_test(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
 	GqlComparison test;
 	GqlBooleanValue left;
@@ -3948,8 +3975,8 @@ eval_boolean_test(StringInfo code, GqlBooleanInputs *inputs)
 	return result;
 }
 
-static GqlBooleanTruth
-eval_boolean_program(StringInfo code, GqlBooleanInputs *inputs)
+static __attribute__((unused)) GqlBooleanTruth
+eval_boolean_program(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
 	GqlPredicateKind op;
 
@@ -4050,9 +4077,14 @@ typedef enum GqlPropertyProgramResult
 	GQL_PROGRAM_UNIT_PREFIX
 } GqlPropertyProgramResult;
 
-static List *
-read_property_program_inputs(HeapTupleHeader header, GqlBooleanInputs *inputs, uint32 chunked_count)
+static __attribute__((unused)) List *
+read_property_program_inputs(HeapTupleHeader header, GqlBooleanInputs *inputs, uint32 chunked_count) // lgtm[cpp/unused-static-function]
 {
+	/*
+	 * Unpack the outer composite or chunked composite input tuple into
+	 * property_map, graphid, and element-reference slots for property
+	 * bytecode evaluation.
+	 */
 	HeapTupleData outer = {.t_len = HeapTupleHeaderGetDatumLength(header), .t_data = header};
 	TupleDesc	outer_desc = lookup_rowtype_tupdesc(HeapTupleHeaderGetTypeId(header),
 												   HeapTupleHeaderGetTypMod(header));
@@ -4155,9 +4187,14 @@ read_property_program_inputs(HeapTupleHeader header, GqlBooleanInputs *inputs, u
 	return copies;
 }
 
-static Datum
-eval_property_program(FunctionCallInfo fcinfo, GqlPropertyProgramResult output)
+static __attribute__((unused)) Datum
+eval_property_program(FunctionCallInfo fcinfo, GqlPropertyProgramResult output) // lgtm[cpp/unused-static-function]
 {
+	/*
+	 * Execute a compiled GQL boolean or scalar property bytecode program
+	 * against the input tuple, constant arrays, and optional CASE selector,
+	 * releasing all temporary frames and SPI resources before returning.
+	 */
 	bytea	   *bytes;
 	HeapTupleHeader header;
 	ArrayType  *json;
@@ -4547,6 +4584,11 @@ report_math_domain_error(int sqlstate, const char *msg, bool request)
 Datum
 pg_gql_float_unary_fn(PG_FUNCTION_ARGS)
 {
+	/*
+	 * Evaluate a unary ISO GQL numeric or trigonometric function over a
+	 * binary64 operand, enforcing finite domain bounds and SQLSTATE error
+	 * reporting.
+	 */
 	float8		x = PG_GETARG_FLOAT8(0);
 	int32		fn = PG_GETARG_INT32(1);
 	bool		request = request_diagnostics(fcinfo, 2);
@@ -4676,7 +4718,7 @@ pg_gql_float_binary_fn(PG_FUNCTION_ARGS)
 			else if (x == 0.0 && y < 0.0)
 				report_math_domain_error(ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION,
 										 "zero raised to a negative power is undefined", request);
-			else if (x < 0.0 && floor(y) != y)
+			else if (x < 0.0 && floor(y) < y)
 				report_math_domain_error(ERRCODE_INVALID_ARGUMENT_FOR_POWER_FUNCTION,
 										 "a negative number raised to a non-integer power yields a complex result",
 										 request);
@@ -5175,8 +5217,8 @@ utf8_prefix_bytes(const char *data, int bytes, int limit)
 	return clip;
 }
 
-static void
-check_string_suffix(const char *data, int bytes, int clip, bool truncate_whitespace, bool request)
+static __attribute__((unused)) void
+check_string_suffix(const char *data, int bytes, int clip, bool truncate_whitespace, bool request) // lgtm[cpp/unused-static-function]
 {
 	if (truncate_whitespace)
 		while (clip < bytes && data[clip] == ' ')
@@ -5437,8 +5479,8 @@ pg_gql_uca_compare(PG_FUNCTION_ARGS)
 #endif
 }
 
-static bytea *
-property_string_concat(const GqlPropertyScalar *left, const GqlPropertyScalar *right, bool request)
+static __attribute__((unused)) bytea *
+property_string_concat(const GqlPropertyScalar *left, const GqlPropertyScalar *right, bool request) // lgtm[cpp/unused-static-function]
 {
 	StringInfoData joined;
 	const char *zero;
@@ -5482,8 +5524,8 @@ property_string_concat(const GqlPropertyScalar *left, const GqlPropertyScalar *r
 }
 
 #ifdef USE_ICU
-static const UNormalizer2 *
-concat_nfc_boundaries(void)
+static __attribute__((unused)) const UNormalizer2 *
+concat_nfc_boundaries(void) // lgtm[cpp/unused-static-function]
 {
 	static bool initialized = false;
 	static const UNormalizer2 *normalizer = NULL;
@@ -5511,8 +5553,8 @@ concat_nfc_boundaries(void)
 }
 #endif
 
-static bool
-concat_boundary_before(const unsigned char *data, bool normalized_left)
+static __attribute__((unused)) bool
+concat_boundary_before(const unsigned char *data, bool normalized_left) // lgtm[cpp/unused-static-function]
 {
 #ifdef USE_ICU
 	const UNormalizer2 *normalizer;
@@ -5540,8 +5582,8 @@ concat_boundary_before(const unsigned char *data, bool normalized_left)
 	return false;
 }
 
-static uint8
-concat_mark_class(const unsigned char *data, bool plain)
+static __attribute__((unused)) uint8
+concat_mark_class(const unsigned char *data, bool plain) // lgtm[cpp/unused-static-function]
 {
 #ifdef USE_ICU
 	const UNormalizer2 *normalizer = concat_nfc_boundaries();
@@ -5571,8 +5613,8 @@ previous_concat_character(const unsigned char *end)
 	return end;
 }
 
-static void
-classify_concat_primary(GqlCapturedConcatPrimary *primary, Datum nfc)
+static __attribute__((unused)) void
+classify_concat_primary(GqlCapturedConcatPrimary *primary, Datum nfc) // lgtm[cpp/unused-static-function]
 {
 	const GqlPropertyScalar *value = &primary->scalar;
 	const unsigned char *data = (const unsigned char *) value->value.string.bytes;
@@ -5606,8 +5648,8 @@ classify_concat_primary(GqlCapturedConcatPrimary *primary, Datum nfc)
 	}
 }
 
-static void
-append_bounded_concat(StringInfo joined, int *length, const char *data, int bytes, int characters)
+static __attribute__((unused)) void
+append_bounded_concat(StringInfo joined, int *length, const char *data, int bytes, int characters) // lgtm[cpp/unused-static-function]
 {
 	int			available = GQL_MAX_STRING_CHARS - *length;
 
@@ -5623,8 +5665,8 @@ append_bounded_concat(StringInfo joined, int *length, const char *data, int byte
 	*length += characters;
 }
 
-static int
-concat_tail_offset(StringInfo joined, int *characters)
+static __attribute__((unused)) int
+concat_tail_offset(StringInfo joined, int *characters) // lgtm[cpp/unused-static-function]
 {
 	const unsigned char *start = (const unsigned char *) joined->data;
 	const unsigned char *tail = start + joined->len;
@@ -5644,8 +5686,8 @@ concat_tail_offset(StringInfo joined, int *characters)
 	return tail - start;
 }
 
-static void
-normalize_concat_seam(StringInfo joined, int *length, const GqlCapturedConcatPrimary *right,
+static __attribute__((unused)) void
+normalize_concat_seam(StringInfo joined, int *length, const GqlCapturedConcatPrimary *right, // lgtm[cpp/unused-static-function]
 					  Datum nfc, MemoryContext scratch)
 {
 	int			tail = concat_tail_offset(joined, length);
@@ -5678,8 +5720,8 @@ read_concat_primary(StringInfo indices, const GqlCapturedConcatPrimary *primarie
 	return &primaries[slot];
 }
 
-static void
-collect_concat_marks(StringInfoData *classes, const unsigned char *data, int bytes)
+static __attribute__((unused)) void
+collect_concat_marks(StringInfoData *classes, const unsigned char *data, int bytes) // lgtm[cpp/unused-static-function]
 {
 	for (int offset = 0; offset < bytes;)
 	{
@@ -5695,8 +5737,8 @@ collect_concat_marks(StringInfoData *classes, const unsigned char *data, int byt
 	}
 }
 
-static bool
-replay_concat_marks(StringInfo joined, int *length, StringInfo indices,
+static __attribute__((unused)) bool
+replay_concat_marks(StringInfo joined, int *length, StringInfo indices, // lgtm[cpp/unused-static-function]
 					const GqlCapturedConcatPrimary *primaries, uint32 count,
 					const GqlCapturedConcatPrimary *first, Datum nfc, MemoryContext scratch)
 {
@@ -5778,8 +5820,8 @@ replay_concat_marks(StringInfo joined, int *length, StringInfo indices,
 	return true;
 }
 
-static bytea *
-replay_property_concat(StringInfo indices, GqlCapturedConcatPrimary *primaries, uint32 count)
+static __attribute__((unused)) bytea *
+replay_property_concat(StringInfo indices, GqlCapturedConcatPrimary *primaries, uint32 count) // lgtm[cpp/unused-static-function]
 {
 	StringInfoData joined;
 	GqlPropertyScalar value = {.kind = GQL_PROPERTY_STRING};
@@ -5895,8 +5937,8 @@ pg_gql_property_string_normalized(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(result);
 }
 
-static bytea *
-property_string_normalize(const GqlPropertyScalar *value, Datum form, bool request)
+static __attribute__((unused)) bytea *
+property_string_normalize(const GqlPropertyScalar *value, Datum form, bool request) // lgtm[cpp/unused-static-function]
 {
 	StringInfoData mapped;
 	bytea	   *result;

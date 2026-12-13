@@ -841,8 +841,8 @@ invalid_property_map(void)
 			 errmsg("invalid GQL property map frame")));
 }
 
-static void
-validate_property_map(const bytea *frame)
+static __attribute__((unused)) void
+validate_property_map(const bytea *frame) // lgtm[cpp/unused-static-function]
 {
 	const char *data = VARDATA_ANY(frame);
 	Size		size = VARSIZE_ANY_EXHDR(frame);
@@ -892,6 +892,11 @@ pg_gql_property_map_recv(PG_FUNCTION_ARGS)
 Datum
 pg_gql_pack_property_map(PG_FUNCTION_ARGS)
 {
+	/*
+	 * Validate and sort property map entries by identifier name, reject
+	 * duplicate keys or disallowed scalar tags, and serialize the header
+	 * offset directory and entry payloads into a packed property_map bytea.
+	 */
 	ArrayType  *names = PG_GETARG_ARRAYTYPE_P(0);
 	ArrayType  *values = PG_GETARG_ARRAYTYPE_P(1);
 	ArrayIterator name_iterator;

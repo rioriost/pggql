@@ -274,6 +274,11 @@ gql_check_graph_read_acl(const char *graph_name, Oid namespace_oid)
 Oid
 gql_lock_graph(const char *graph_name, const char **version, bool request)
 {
+	/*
+	 * Resolve and lock the target graph schema, verify that every required
+	 * backing storage table and column matches the expected pggql catalog
+	 * layout, and read the active storage format version from metadata.
+	 */
 	Oid			namespace_oid;
 	Oid			gql_namespace;
 	Oid			format_type;
