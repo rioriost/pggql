@@ -1585,31 +1585,32 @@ heapam_index_build_range_scan(Relation heapRelation,
 					break;
 				case HEAPTUPLE_DELETE_IN_PROGRESS:
 					tupleIsAlive = false;
+					indexIt = true;
 					if (anyvisible)
-					{
-						indexIt = true;
 						reltuples += 1;
-					}
-					else if (!TransactionIdIsCurrentTransactionId(
-								 (xwait = HeapTupleHeaderGetUpdateXid(heapTuple->t_data))))
-					{
-						if (!is_system_catalog)
-							elog(WARNING, "concurrent delete in progress within table \"%s\"",
-								 RelationGetRelationName(heapRelation));
-						if (checking_uniqueness || HeapTupleIsHotUpdated(heapTuple))
-						{
-							LockBuffer(hscan->rs_cbuf, BUFFER_LOCK_UNLOCK);
-							XactLockTableWait(xwait, heapRelation, &heapTuple->t_self, XLTW_InsertIndexUnique);
-							CHECK_FOR_INTERRUPTS();
-							goto recheck;
-						}
-						indexIt = true;
-						reltuples += 1;
-					}
-					else if (HeapTupleIsHotUpdated(heapTuple))
-						indexIt = !(indexInfo->ii_BrokenHotChain = true);
 					else
-						indexIt = true;
+					{
+						xwait = HeapTupleHeaderGetUpdateXid(heapTuple->t_data);
+						if (!TransactionIdIsCurrentTransactionId(xwait))
+						{
+							if (!is_system_catalog)
+								elog(WARNING, "concurrent delete in progress within table \"%s\"",
+									 RelationGetRelationName(heapRelation));
+							if (checking_uniqueness || HeapTupleIsHotUpdated(heapTuple))
+							{
+								LockBuffer(hscan->rs_cbuf, BUFFER_LOCK_UNLOCK);
+								XactLockTableWait(xwait, heapRelation, &heapTuple->t_self, XLTW_InsertIndexUnique);
+								CHECK_FOR_INTERRUPTS();
+								goto recheck;
+							}
+							reltuples += 1;
+						}
+						else if (HeapTupleIsHotUpdated(heapTuple))
+						{
+							indexIt = false;
+							indexInfo->ii_BrokenHotChain = true;
+						}
+					}
 					break;
 				default:
 					elog(ERROR, "unexpected HeapTupleSatisfiesVacuum result");
