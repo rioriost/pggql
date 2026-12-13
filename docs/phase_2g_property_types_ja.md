@@ -114,9 +114,13 @@ FROM gql.query(
 ## 無損失の SQL 受け渡し
 
 PostgreSQL 型 `gql.property_scalar` は、`BOOLEAN`、符号付き32ビットの `INTEGER`、
+符号付き64ビットの `BIGINT`、任意精度の正確数 `DECIMAL`（`numeric`、小数点以下最大 16,383 桁）、
 有限の binary64 `FLOAT`、UTF-8 の `STRING` を保持する。`gql.pack_property_scalar` に
-`boolean`、`integer`、`double precision`、`bytea`（UTF-8 バイト列）のいずれかを渡す。
-`gql.unpack_property_scalar` は対応する1列に値を返し、他の3列は NULL になる。
+`boolean`、`integer`、`bigint`、`numeric`、`double precision`、`bytea`（UTF-8 バイト列）のいずれかを渡す。
+`bigint` の入力は `-2147483647`〜`2147483647` の範囲であれば 5 バイトの `INTEGER` フレームに、
+それ以外は正確数フレームに符号化する。
+`gql.unpack_property_scalar` は `boolean`、32ビット `integer`、`double precision`、`bytea` の対応する1列に値を返し、
+他の3列は NULL になる。32ビット範囲外の `bigint` や `numeric` を展開するには `gql.unpack_numeric_scalar` を使う。
 文字列は U+0000 を含められ、上限は Unicode 131,072文字。テキスト・バイナリの `COPY` と
 論理バックアップ・復元を通して、binary64 のゼロの符号を含め、型と値を保持する。
 
@@ -207,7 +211,7 @@ SQL の結果列は `gql.property_scalar` として定義する。
 binary64 の結果を求める。片方が静的に `FLOAT` なら従来どおり SQL の `double precision` で返す。
 それ以外の動的な結果列は `gql.property_scalar` を指定する。`gql.unpack_numeric_scalar(result)` は
 正確数を `exact`（`numeric`）、近似数を `approximate`（`double precision`）に返し、もう片方は NULL になる。
-正確数の結果は計算後の精度と位取りを保持し、格納用マップや型付きパラメータには渡せない。
+正確数の結果は計算後の精度と位取りを保持し、格納用マップや型付きパラメータにもそのまま渡せる。
 正負どちらのゼロで割っても `22012` を返す。
 `gql.request` のスカラー算術では、正確数・`FLOAT`・その混合・型付きプロパティのいずれでも、
 このエラーの `DETAIL` に状態説明を添える（§4.9.2）。直接 SQL の詳細は変えない。

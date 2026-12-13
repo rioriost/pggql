@@ -136,10 +136,16 @@ FROM gql.query(
 ## Lossless SQL transport
 
 `gql.property_scalar` is a PostgreSQL type that preserves `BOOLEAN`, signed
-32-bit `INTEGER`, finite binary64 `FLOAT`, and UTF-8 `STRING`. Use
-`gql.pack_property_scalar` with `boolean`, `integer`, `double precision`, or
-`bytea` (UTF-8 bytes). `gql.unpack_property_scalar` exposes the value in the
-corresponding one of four fields; the other fields are NULL. Strings may
+32-bit `INTEGER`, signed 64-bit `BIGINT`, exact `DECIMAL` (`numeric` up to
+scale 16,383), finite binary64 `FLOAT`, and UTF-8 `STRING`. Use
+`gql.pack_property_scalar` with `boolean`, `integer`, `bigint`, `numeric`,
+`double precision`, or `bytea` (UTF-8 bytes). `bigint` inputs in
+`[-2147483647, 2147483647]` are encoded in the compact 5-byte `INTEGER`
+frame; wider `bigint` and `numeric` inputs use the exact numeric frame.
+`gql.unpack_property_scalar` exposes `boolean`, 32-bit `integer`,
+`double precision`, or `bytea` in the corresponding one of four fields (the
+other fields are NULL); use `gql.unpack_numeric_scalar` to extract wider
+`bigint` and `numeric` values. Strings may
 contain U+0000 and are limited to 131,072 Unicode characters. Text and binary
 `COPY` and logical dump/restore preserve both the type and the value,
 including the sign of binary64 zero.
@@ -251,7 +257,8 @@ gives a SQL `double precision` result column. Otherwise use `gql.property_scalar
 for a dynamic result column. `gql.unpack_numeric_scalar(result)` returns
 the value in either `exact` (`numeric`) or `approximate` (`double precision`),
 with the other field NULL. Exact result frames preserve the computed
-precision and scale and are not accepted in stored maps or typed parameters.
+precision and scale and can also be stored in property maps or passed as
+typed parameters.
 Division by either sign of zero reports `22012`.
 For `gql.request` scalar arithmetic, this error includes the status
 description in `DETAIL` (§4.9.2), whether the operands are exact, `FLOAT`,

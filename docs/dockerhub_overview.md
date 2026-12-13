@@ -19,8 +19,8 @@ All official `rioriost/pggql` images are multi-architecture manifests built for 
 | :--- | :--- | :--- | :--- | :--- |
 | **`latest`**, **`pg18`**, **`pg18.7`** | PostgreSQL 18.7 | `postgres:18.7-bookworm` | `linux/amd64`, `linux/arm64` | Latest production-ready image on PostgreSQL 18 (Recommended) |
 | **`pg19`**, **`pg19.0`** | PostgreSQL 19.0 | `postgres:19.0-bookworm` | `linux/amd64`, `linux/arm64` | Latest image on PostgreSQL 19 |
-| **`1.0.0-rc2`**, **`1.0.0-rc2-pg18`**, **`1.0.0-rc2-pg18.7`** | PostgreSQL 18.7 | `postgres:18.7-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.0-rc2` release for PostgreSQL 18 |
-| **`1.0.0-rc2-pg19`**, **`1.0.0-rc2-pg19.0`** | PostgreSQL 19.0 | `postgres:19.0-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.0-rc2` release for PostgreSQL 19 |
+| **`1.0.0-rc3`**, **`1.0.0-rc3-pg18`**, **`1.0.0-rc3-pg18.7`** | PostgreSQL 18.7 | `postgres:18.7-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.0-rc3` release for PostgreSQL 18 |
+| **`1.0.0-rc3-pg19`**, **`1.0.0-rc3-pg19.0`** | PostgreSQL 19.0 | `postgres:19.0-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.0-rc3` release for PostgreSQL 19 |
 
 ---
 
@@ -99,7 +99,7 @@ $gql$) AS t(reached text, dst_id bigint);
 ```yaml
 services:
   pggql:
-    image: rioriost/pggql:1.0.0-rc2-pg18
+    image: rioriost/pggql:1.0.0-rc3-pg18
     container_name: pggql
     restart: unless-stopped
     ports:

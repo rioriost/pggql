@@ -3448,17 +3448,43 @@ BEGIN
         RAISE EXCEPTION 'exact arithmetic accepted a zero divisor';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
-    BEGIN
-        PERFORM gql.pack_property_map(ARRAY['x'], ARRAY[gql._pack_exact_scalar(2147483648::numeric)]);
-        RAISE EXCEPTION 'an exact query result entered a stored property map';
-    EXCEPTION WHEN datatype_mismatch THEN NULL;
-    END;
-    BEGIN
-        PERFORM FROM gql.query_typed(g, 'RETURN $x',
-            ARRAY[ROW('x', gql._pack_exact_scalar(2147483648::numeric))::gql.parameter]) AS q(v numeric);
-        RAISE EXCEPTION 'an exact query result entered the typed parameter API';
-    EXCEPTION WHEN datatype_mismatch THEN NULL;
-    END;
+    ASSERT (SELECT (gql.unpack_numeric_scalar(gql.get_property_scalar(
+                       gql.pack_property_map(
+                           ARRAY['id64', 'exact_dec'],
+                           ARRAY[gql.pack_property_scalar(2147483648::bigint),
+                                 gql.pack_property_scalar(12345678901234567890.125::numeric)]),
+                       'id64'))).exact = 2147483648::numeric);
+    ASSERT (SELECT v = 2147483648::numeric
+            FROM gql.query_typed(g, 'RETURN $x',
+                ARRAY[ROW('x', gql.pack_property_scalar(2147483648::bigint))::gql.parameter]) AS q(v numeric));
+    ASSERT (SELECT v = 12345678901234567890.125::numeric AND scale(v) = 3
+            FROM gql.query_typed(g, 'RETURN $x',
+                ARRAY[ROW('x', gql.pack_property_scalar(12345678901234567890.125::numeric))::gql.parameter]) AS q(v numeric));
+    UPDATE typed_open.nodes
+       SET properties = gql.pack_property_map(
+               ARRAY['id64', 'amount'],
+               ARRAY[gql.pack_property_scalar(9223372036854775807::bigint),
+                     gql.pack_property_scalar(12345678901234567890.125::numeric)])
+     WHERE id = first_node;
+    ASSERT (SELECT (gql.unpack_numeric_scalar(id64)).exact = 9223372036854775807::numeric
+               AND (gql.unpack_numeric_scalar(amt)).exact = 12345678901234567890.250::numeric
+               AND scale((gql.unpack_numeric_scalar(amt)).exact) = 3
+            FROM gql.query_typed(g,
+                'MATCH (n:Reading WHERE n.id64 = $target) RETURN n.id64, n.amount + $delta',
+                ARRAY[ROW('target', gql.pack_property_scalar(9223372036854775807::bigint))::gql.parameter,
+                      ROW('delta', gql.pack_property_scalar(0.125::numeric))::gql.parameter])
+                AS q(id64 gql.property_scalar, amt gql.property_scalar));
+    ASSERT (SELECT c = 1
+               AND (gql.unpack_numeric_scalar(maximum)).exact = 12345678901234567890.125::numeric
+               AND scale((gql.unpack_numeric_scalar(maximum)).exact) = 3
+               AND (gql.unpack_numeric_scalar(minimum)).exact = 12345678901234567890.000::numeric
+               AND scale((gql.unpack_numeric_scalar(minimum)).exact) = 3
+            FROM gql.request(
+                'USE /typed_open MATCH (n:Reading WHERE n.id64 = $target) RETURN COUNT(DISTINCT n.id64) AS c, MAX(n.amount) AS maximum, MIN(n.amount - $delta) AS minimum GROUP BY ()',
+                ARRAY[ROW('target', gql.pack_property_scalar(9223372036854775807::bigint))::gql.parameter,
+                      ROW('delta', gql.pack_property_scalar(0.125::numeric))::gql.parameter])
+                AS q(c bigint, maximum gql.property_scalar, minimum gql.property_scalar));
+    UPDATE typed_open.nodes SET properties = props WHERE id = first_node;
     ASSERT (SELECT (a).id = first_node AND (a).graph = g AND (a).labels = ARRAY['Reading']
                 AND s.utf8 = decode('610062', 'hex')
                 AND (e).id = link AND (e).graph = g AND (e).source = first_node

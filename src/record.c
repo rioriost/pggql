@@ -609,6 +609,25 @@ pg_gql_pack_property_scalar(PG_FUNCTION_ARGS)
 			scalar.kind = GQL_PROPERTY_INT;
 			scalar.value.integer = PG_GETARG_INT32(0);
 			break;
+		case INT8OID:
+		{
+			int64		integer = PG_GETARG_INT64(0);
+
+			if (integer > PG_INT32_MIN && integer <= PG_INT32_MAX)
+			{
+				scalar.kind = GQL_PROPERTY_INT;
+				scalar.value.integer = (int32) integer;
+				break;
+			}
+			else
+			{
+				Numeric		number = int64_to_numeric(integer);
+
+				frame = gql_pack_exact_scalar(number);
+				pfree(number);
+				PG_RETURN_BYTEA_P(frame);
+			}
+		}
 		case FLOAT8OID:
 			scalar.kind = GQL_PROPERTY_FLOAT;
 			scalar.value.floating = PG_GETARG_FLOAT8(0);
@@ -679,7 +698,7 @@ pg_gql_unpack_property_scalar(PG_FUNCTION_ARGS)
 		case GQL_PROPERTY_EXACT:
 			ereport(ERROR,
 					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("a GQL exact query scalar is not a stored property kind"),
+					 errmsg("a GQL exact numeric scalar outside 32-bit integer cannot be unpacked by unpack_property_scalar"),
 					 errhint("Use gql.unpack_numeric_scalar to extract its numeric value.")));
 			break;
 	}
@@ -862,8 +881,7 @@ validate_property_map(const bytea *frame) // lgtm[cpp/unused-static-function]
 			invalid_property_map();
 		if (map_entry_is_null(&entry))
 			has_null = true;
-		else if (!gql_property_scalar_view(entry.value, entry.value_size, &scalar) ||
-				 scalar.kind == GQL_PROPERTY_EXACT)
+		else if (!gql_property_scalar_view(entry.value, entry.value_size, &scalar))
 			invalid_property_map();
 		previous = entry;
 	}
@@ -950,11 +968,6 @@ pg_gql_pack_property_map(PG_FUNCTION_ARGS)
 					 errmsg("GQL property map names must not be null")));
 		name = DatumGetTextPP(name_datum);
 		value = scalar_isnull ? NULL : DatumGetByteaPP(scalar_datum);
-		if (value != NULL && VARSIZE_ANY_EXHDR(value) != 0 &&
-			(unsigned char) *VARDATA_ANY(value) == GQL_PROPERTY_EXACT)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("a GQL exact query scalar cannot be stored in a property map")));
 		if (value != NULL && VARSIZE_ANY_EXHDR(value) != 0 &&
 			(unsigned char) *VARDATA_ANY(value) == GQL_REQUEST_NULL)
 			ereport(ERROR,

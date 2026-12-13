@@ -5,6 +5,15 @@ All notable changes to **`pggql`** (`pg_gql`) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0-rc3] - 2026-04-16
+
+### Added
+- **64-Bit Integer (`bigint`) & Exact Decimal (`numeric`) Support in `gql.property_map` and `gql.property_scalar`**:
+  - Added `gql.pack_property_scalar(pg_catalog.int8)` and `gql.pack_property_scalar(pg_catalog.numeric)` overloads so external 64-bit keys and exact decimal properties from Neo4j, Cosmos DB Gremlin API, and PostgreSQL relational tables can be stored losslessly in `gql.property_map` (`native-typed-v3` / `native-typed-v2` open graphs) and passed as typed query parameters (`gql.query_typed` / `gql.request`).
+  - `bigint` inputs within `[-2147483647, 2147483647]` automatically use the compact 5-byte `GQL_PROPERTY_INT` (`0x12`) frame and fast comparison path without storage bloat or scan performance degradation; wider 64-bit integers and arbitrary-precision decimals use the `GQL_PROPERTY_EXACT` (`0x15`) frame.
+- **Dedicated Docker Hub Repository Overview (`docs/dockerhub_overview.md`)**:
+  - Added a standalone Docker Hub README with supported tags, 30-second quick start, GQL query examples, Docker Compose configuration, and `tools/sync-dockerhub-overview.py` synchronization helper.
+
 ## [1.0.0-rc2] - 2026-04-16
 
 ### Added

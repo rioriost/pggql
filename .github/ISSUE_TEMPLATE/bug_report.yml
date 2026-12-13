@@ -21,7 +21,7 @@ body:
     id: pggql_version
     attributes:
       label: pggql Version / Docker Tag / Commit SHA
-      placeholder: "e.g., 1.0.0-rc2, rioriost/pggql:pg18, or git commit SHA"
+      placeholder: "e.g., 1.0.0-rc3, rioriost/pggql:pg18, or git commit SHA"
     validations:
       required: true
   - type: textarea

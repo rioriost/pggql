@@ -1528,7 +1528,7 @@ gql.property_scalar)` pairs instead of a JSONB object. Names match the exact
 decoded parameter name. Duplicate names, names outside the decoded identifier
 repertoire, and missing referenced names are errors; a NULL value is a bound
 GQL null. A bare typed parameter projects
-as SQL `boolean`, `integer`, `double precision`, or `gql.property_scalar`
+as SQL `boolean`, `integer`, `numeric`, `double precision`, or `gql.property_scalar`
 for a string, even if the string has no U+0000. As with `gql.query`, a NULL
 graph runs a query without an initial working graph.
 

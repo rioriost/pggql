@@ -1234,7 +1234,7 @@ JSONB オブジェクトの代わりに `(name text, value gql.property_scalar)`
 一次元の `gql.parameter[]` を指定する。名前は復号後の文字列で厳密に比較する。
 重複した名前、識別子として許されない復号後の名前、参照先の欠落はエラーとなり、
 値の NULL は GQL の NULL として束縛する。
-型付きパラメーターを単独で射影すると、SQL の `boolean`、`integer`、`double precision`、
+型付きパラメーターを単独で射影すると、SQL の `boolean`、`integer`、`numeric`、`double precision`、
 文字列では U+0000 の有無にかかわらず `gql.property_scalar` を返す。
 `gql.query` と同じく、グラフに NULL を渡すと初期作業グラフを設定しない。
 

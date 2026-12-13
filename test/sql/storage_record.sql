@@ -122,6 +122,26 @@ BEGIN
         SELECT * INTO r FROM gql.unpack_property_scalar(gql.pack_property_scalar(whole));
         ASSERT r.whole = whole AND num_nonnulls(r.truth, r.approximate, r.utf8) = 0;
     END LOOP;
+    ASSERT gql.property_scalar_send(gql.pack_property_scalar((-2147483647)::bigint)) =
+           gql.property_scalar_send(gql.pack_property_scalar((-2147483647)::integer));
+    ASSERT gql.property_scalar_send(gql.pack_property_scalar(2147483647::bigint)) =
+           gql.property_scalar_send(gql.pack_property_scalar(2147483647::integer));
+    ASSERT (SELECT u.exact = (-9223372036854775808)::numeric AND u.approximate IS NULL
+            FROM gql.unpack_numeric_scalar(gql.pack_property_scalar((-9223372036854775808)::bigint)) AS u);
+    ASSERT (SELECT u.exact = 9223372036854775807::numeric AND u.approximate IS NULL
+            FROM gql.unpack_numeric_scalar(gql.pack_property_scalar(9223372036854775807::bigint)) AS u);
+    ASSERT (SELECT u.exact = 12345678901234567890.125::numeric AND scale(u.exact) = 3 AND u.approximate IS NULL
+            FROM gql.unpack_numeric_scalar(gql.pack_property_scalar(12345678901234567890.125::numeric)) AS u);
+    BEGIN
+        PERFORM gql.unpack_property_scalar(gql.pack_property_scalar(2147483648::bigint));
+        RAISE EXCEPTION 'unpack_property_scalar accepted an exact scalar outside 32-bit integer';
+    EXCEPTION WHEN datatype_mismatch THEN NULL;
+    END;
+    BEGIN
+        PERFORM gql.pack_property_scalar('NaN'::numeric);
+        RAISE EXCEPTION 'accepted a NaN numeric property scalar';
+    EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
+    END;
     FOREACH approximate IN ARRAY ARRAY['-0'::float8, '5e-324'::float8, '1.7976931348623157e308'::float8] LOOP
         SELECT * INTO r FROM gql.unpack_property_scalar(gql.pack_property_scalar(approximate));
         ASSERT float8send(r.approximate) = float8send(approximate)
@@ -194,6 +214,15 @@ BEGIN
     ASSERT (SELECT truth FROM gql.unpack_property_scalar(gql.get_property_scalar(nullable, 'z')));
     ASSERT nullable_raw = gql.property_map_send(
         gql.pack_property_map(ARRAY['z', 'a'], ARRAY[atoms[1], NULL]));
+    ASSERT (SELECT i64.exact = 9223372036854775807::numeric
+               AND dec.exact = 12345678901234567890.125::numeric AND scale(dec.exact) = 3
+            FROM (SELECT gql.pack_property_map(
+                             ARRAY['id64', 'amount'],
+                             ARRAY[gql.pack_property_scalar(9223372036854775807::bigint),
+                                   gql.pack_property_scalar(12345678901234567890.125::numeric)]
+                         )::text::gql.property_map AS m) s,
+                 LATERAL gql.unpack_numeric_scalar(gql.get_property_scalar(s.m, 'id64')) i64,
+                 LATERAL gql.unpack_numeric_scalar(gql.get_property_scalar(s.m, 'amount')) dec);
     BEGIN
         PERFORM gql.pack_property_map(ARRAY['a', 'a'], ARRAY[atoms[1], atoms[2]]);
         RAISE EXCEPTION 'a duplicate property name was accepted';

@@ -5989,11 +5989,6 @@ read_bound_parameters(ArrayType *array, bool session_request)
 			{
 				JsonbValue	number;
 
-				if (!session_request)
-					ereport(ERROR,
-							(errcode(ERRCODE_DATATYPE_MISMATCH),
-							 errmsg("a GQL exact query scalar is not a supported typed parameter"),
-							 errhint("Bind an exact number through the JSONB parameter input instead.")));
 				number.type = jbvNumeric;
 				number.val.numeric = gql_exact_scalar_numeric(&scalar);
 				entry->value.literal = JsonbValueToJsonb(&number);
@@ -6325,7 +6320,10 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 
 		/* Keep the planner's carrier through DISTINCT, ordering, and paging. */
 		if (!attr->attisdropped && attr->atttypmod == -1 && attr->atttypid != type &&
-			session_request && !writable && !query->is_select &&
+			(session_request || (expr->kind == GQL_EXPR_COMPOUND &&
+								 expr->compound->kind == GQL_SCALAR_LITERAL &&
+								 expr->compound->value.bound_parameter)) &&
+			!writable && !query->is_select &&
 			!query->quantified && !gql_has_path_selection(query) && plan->result_sql == NULL &&
 			attr->atttypid == gql_compatible_request_projection_type(expr))
 		{

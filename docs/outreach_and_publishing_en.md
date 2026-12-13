@@ -50,12 +50,12 @@ PostgreSQL Official News (**<https://www.postgresql.org/account/news/>**) and th
 
 **Title:**
 ```text
-pggql 1.0.0-rc2 Released: Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 & 19
+pggql 1.0.0-rc3 Released: Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 & 19
 ```
 
 **Body:**
 ```text
-We are pleased to announce the release of pggql (pg_gql) 1.0.0-rc2, an open-source (MIT License) PostgreSQL extension that embeds a native ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) property graph storage and query execution engine directly inside PostgreSQL 18 and 19.
+We are pleased to announce the release of pggql (pg_gql) 1.0.0-rc3, an open-source (MIT License) PostgreSQL extension that embeds a native ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) property graph storage and query execution engine directly inside PostgreSQL 18 and 19.
 
 Key Highlights:
 * Full ISO/IEC 39075:2024 (GQL) Coverage: Implements all mandatory minimum conformance requirements (Section 23) and all 236 Annex D optional features (G002-GV90), supporting both schema-free (ANY) and strictly typed closed property graphs.
@@ -67,7 +67,7 @@ Key Highlights:
 Links:
 * GitHub Repository: https://github.com/rioriost/pggql
 * Docker Hub: https://hub.docker.com/r/rioriost/pggql
-* Release Notes & Packages: https://github.com/rioriost/pggql/releases/tag/pggql-1.0.0-rc2
+* Release Notes & Packages: https://github.com/rioriost/pggql/releases/tag/pggql-1.0.0-rc3
 * License: MIT
 ```
 

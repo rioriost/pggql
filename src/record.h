@@ -85,7 +85,7 @@ typedef enum GqlPropertyScalarKind
 	GQL_PROPERTY_INT = 0x12,
 	GQL_PROPERTY_FLOAT = 0x13,
 	GQL_PROPERTY_STRING = 0x14,
-	GQL_PROPERTY_EXACT = 0x15	/* Query scalar carrier only, not a stored property kind. */
+	GQL_PROPERTY_EXACT = 0x15
 } GqlPropertyScalarKind;
 
 typedef struct GqlPropertyScalar
