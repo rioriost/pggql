@@ -216,7 +216,7 @@ jobs:
         id: readme_sync
         if: env.HAS_DOCKERHUB_TOKEN == 'true'
         continue-on-error: true
-        uses: peter-evans/dockerhub-description@v4
+        uses: peter-evans/dockerhub-description@v5
         with:
           username: ${{ env.DOCKERHUB_USER }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
