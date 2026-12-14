@@ -24,11 +24,11 @@ for eligible quantified reads.
 
 ```sql
 gql.query(
-    graph text,
-    query text,
-    parameters jsonb DEFAULT '{}',
-    max_rows integer DEFAULT 100000,
-    max_states integer DEFAULT 100000
+    p_graph text,
+    p_query text,
+    p_parameters jsonb DEFAULT '{}',
+    p_max_rows integer DEFAULT 100000,
+    p_max_states integer DEFAULT 100000
 ) RETURNS SETOF record
 ```
 
@@ -1522,7 +1522,7 @@ unevaluated expression (§4.7.3, §22.1). Unused keys are permitted. JSON
 null is a supplied binding and becomes SQL NULL. Parameter values are
 bound, never interpolated.
 
-For lossless scalar input, use `gql.query_typed(graph, query, parameters)`.
+For lossless scalar input, use `gql.query_typed(p_graph, p_query, p_parameters[, p_max_rows, p_max_states])`.
 It takes a one-dimensional `gql.parameter[]` of `(name text, value
 gql.property_scalar)` pairs instead of a JSONB object. Names match the exact
 decoded parameter name. Duplicate names, names outside the decoded identifier
@@ -1558,7 +1558,7 @@ Domains and alternate SQL types are not implicitly converted.
 
 ## Request sessions
 
-For reads, `gql.request(program[, parameters, max_rows, max_states])` uses
+For reads, `gql.request(p_query[, p_parameters, p_max_rows, p_max_states])` uses
 the SQL record result and lossless `gql.parameter[]` inputs of
 `gql.query_typed`, but takes no graph argument. Set the home graph as an
 administrator:
@@ -1569,11 +1569,11 @@ ALTER ROLE analyst SET pg_gql.home_graph TO 'people';
 SELECT id FROM gql.request('MATCH (n) RETURN GRAPH_ID(n) AS id') AS t(id gql.graphid);
 ```
 
-For an exact numeric parameter, use `gql.pack_exact_scalar(numeric)` as the
+For an exact numeric parameter, use `gql.pack_exact_scalar(numeric)` or `gql.pack_property_scalar(numeric)` as the
 value in a `gql.parameter` pair. A request preserves the value and scale,
 without narrowing it to regular `INTEGER` or converting it to `FLOAT`.
-This carrier is accepted by `gql.request`, not `gql.query_typed` or stored
-property maps (§20.4, §22.1).
+This carrier is accepted by `gql.request`, `gql.query_typed`, and stored
+property maps (`gql.property_map`) (§20.4, §22.1).
 
 Use `gql.pack_null_parameter(declared_type, exact_scale)` for a NULL with
 an explicit declared type. Pass a SQL `regtype`: `boolean`, `integer`,

@@ -210,7 +210,7 @@ SELECT gql.compact('my_graph', 1024);
 VACUUM (ANALYZE) my_graph._adj_base, my_graph._adj_delta;
 ```
 
-- The second argument to `gql.compact(graph_name, max_chunks)` (default `128`, range `1`–`65536`) bounds the work per transaction so compaction can run incrementally alongside live traffic without long locks.
+- The second argument to `gql.compact(p_graph, p_max_chunks)` (default `128`, range `1`–`65536`) bounds the work per transaction so compaction can run incrementally alongside live traffic without long locks.
 
 ---
 
@@ -239,7 +239,7 @@ SET LOCAL statement_timeout = '5s';
 
 SELECT * FROM gql.query(
     p_graph      => 'my_graph',
-    p_query      => 'MATCH p = ANY SHORTEST (a {id: 1})-[:KNOWS]->{1,16}(b {id: 999}) RETURN PATH_LENGTH(p) AS hops',
+    p_query      => 'MATCH p = ANY SHORTEST (a)-[:KNOWS]->{1,16}(b) WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 999 RETURN PATH_LENGTH(p) AS hops',
     p_parameters => '{}'::jsonb,
     p_max_rows   => 10000,   -- Maximum result rows returned (default: 100000)
     p_max_states => 100000   -- Maximum quantified-path states expanded (default: 100000)

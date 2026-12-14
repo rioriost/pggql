@@ -242,12 +242,11 @@ SELECT gql.execute_ddl($$
     NODE TYPE Person LABEL Person {
       name STRING NOT NULL,
       city STRING,
-      age INT64
+      age BIGINT
     },
-    DIRECTED EDGE TYPE KNOWS LABEL KNOWS
-      CONNECTING (Person TO Person) {
-      since INT64 NOT NULL
-    }
+    DIRECTED EDGE TYPE KNOWS LABEL KNOWS {
+      since BIGINT NOT NULL
+    } CONNECTING (Person TO Person)
   }
 $$);
 ```
@@ -257,16 +256,18 @@ $$);
 Use `gql.execute` for transactional GQL mutations (`INSERT`, `SET`, `REMOVE`, `DELETE`):
 
 ```sql
--- Insert labeled nodes with properties
+-- Insert labeled nodes and directed edges in a single transactional statement
 SELECT * FROM gql.execute(
   'social',
   $$
-    INSERT (a:Person {name: 'Alice', city: 'Tokyo', age: 30}),
+    INSERT (a:Person {name: 'Alice', city: 'Tokyo', age: 30})
+             -[:KNOWS {since: 2021}]->
            (b:Person {name: 'Bob',   city: 'Osaka', age: 28}),
-           (c:Person {name: 'Carol', city: 'Tokyo', age: 34}),
-           (a)-[:KNOWS {since: 2021}]->(b),
-           (b)-[:KNOWS {since: 2023}]->(c)
-    RETURN a.name AS alice, b.name AS bob, c.name AS carol
+           (b)-[:KNOWS {since: 2023}]->
+           (c:Person {name: 'Carol', city: 'Tokyo', age: 34})
+    RETURN CAST(a.name AS STRING) AS alice,
+           CAST(b.name AS STRING) AS bob,
+           CAST(c.name AS STRING) AS carol
   $$
 ) AS t(alice text, bob text, carol text);
 ```
@@ -281,9 +282,9 @@ SELECT * FROM gql.query(
   $$
     MATCH (p:Person)-[e:KNOWS]->(friend:Person)
     WHERE p.name = $person_name
-    RETURN friend.name AS friend_name,
-           friend.city AS city,
-           CAST(e.since AS INT64) AS friends_since
+    RETURN CAST(friend.name AS STRING) AS friend_name,
+           CAST(friend.city AS STRING) AS city,
+           CAST(e.since AS BIGINT)     AS friends_since
     ORDER BY friends_since ASC
   $$,
   jsonb_build_object('person_name', 'Alice')
@@ -315,8 +316,10 @@ SELECT * FROM gql.execute(
   'social',
   $$
     MATCH (p:Person WHERE p.name = 'Bob')
-    SET p.city = 'Kyoto', p.age = CAST(p.age AS INT64) + 1
-    RETURN p.name AS name, p.city AS new_city, CAST(p.age AS INT64) AS new_age
+    SET p.city = 'Kyoto', p.age = CAST(p.age AS BIGINT) + 1
+    RETURN CAST(p.name AS STRING) AS name,
+           CAST(p.city AS STRING) AS new_city,
+           CAST(p.age AS BIGINT)  AS new_age
   $$
 ) AS t(name text, new_city text, new_age bigint);
 
@@ -327,23 +330,24 @@ SELECT * FROM gql.execute(
     MATCH (p:Person WHERE p.name = 'Carol')
     DETACH DELETE p
   $$
-);
+) AS t(deleted bigint);
 ```
 
 ### 6. Multi-Statement GQL Requests & Procedures (`gql.request`)
 
-`gql.request` executes full ISO GQL session/transaction/catalog/query programs, including `CALL` procedures, `LET`, `FOR`, `FILTER`, `UNION`, and `NEXT` pipelines:
+`gql.request` executes full ISO GQL session/transaction/catalog/query programs, including `CALL` procedures, `LET`, `FOR`, `FILTER`, `UNION`, and `NEXT` pipelines against the role's configured `pg_gql.home_graph`:
 
 ```sql
-SELECT status, result
+ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'social';
+
+SELECT *
 FROM gql.request($$
-  SESSION SET GRAPH social
   MATCH (p:Person)
   LET greeting = 'Hello, ' || CAST(p.name AS STRING)
-  FILTER WHERE CAST(p.age AS INT64) >= 25
+  FILTER WHERE CAST(p.age AS BIGINT) >= 25
   RETURN greeting, CAST(p.city AS STRING) AS city
   ORDER BY greeting
-$$);
+$$) AS t(greeting text, city text);
 ```
 
 ---
@@ -352,14 +356,17 @@ $$);
 
 | SQL Function / Type | Volatility / Parallel | Description |
 | :--- | :--- | :--- |
-| `gql.query(graph, gql_text [, params [, max_states]])` | `STABLE` / `PARALLEL SAFE` | Executes a read-only GQL `MATCH ... RETURN` query under caller ACL/RLS and returns typed SQL rows. |
-| `gql.execute(graph, gql_text [, params [, max_affected, max_output, max_bindings, max_states]])` | `VOLATILE` | Executes a transactional GQL mutation (`INSERT`, `SET`, `REMOVE`, `[DETACH] DELETE`) and returns optional `RETURN` rows. |
-| `gql.execute_ddl(gql_ddl_text)` | `VOLATILE` | Executes GQL catalog DDL (`CREATE/DROP PROPERTY GRAPH`, `CREATE/DROP PROPERTY GRAPH TYPE`). |
-| `gql.request(gql_program [, params])` | `VOLATILE` | Executes a complete ISO GQL request (session commands, catalog DDL, queries, mutations, `NEXT` chains) and returns GQL status codes and results. |
-| `gql.compile(graph, gql_text)` | `STABLE` / `PARALLEL SAFE` | Parses, resolves, and compiles a GQL query into a reusable plan description. |
-| `gql.create_graph(graph)` / `gql.drop_graph(graph)` | `VOLATILE` | SQL lifecycle helpers to provision or drop a native graph schema. |
-| `gql.compact(graph)` | `VOLATILE` | Compacts mutable adjacency delta records into compressed `chunk-v2` adjacency pages. |
+| `gql.query(p_graph, p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `STABLE` / `PARALLEL SAFE` | Executes a read-only GQL query under caller ACL/RLS and returns typed SQL rows (`p_max_rows` and `p_max_states` default to `100000`). |
+| `gql.query_typed(p_graph, p_query, p_parameters [, p_max_rows [, p_max_states]])` | `STABLE` / `PARALLEL SAFE` | Executes a read-only GQL query using lossless `gql.parameter[]` (`gql.property_scalar` / element references) instead of `jsonb`. |
+| `gql.execute(p_graph, p_query [, p_parameters [, p_max_rows [, p_max_mutations [, p_max_bindings [, p_max_states]]]]])` | `VOLATILE` | Executes a transactional GQL mutation (`INSERT`, `SET`, `REMOVE`, `[DETACH] DELETE`) and returns `RETURN` rows or affected count (`p_max_rows` and `p_max_mutations` default to `100000`). |
+| `gql.execute_ddl(p_statement)` | `VOLATILE` | Executes GQL catalog DDL (`CREATE/DROP PROPERTY GRAPH`, `CREATE/DROP PROPERTY GRAPH TYPE`). |
+| `gql.request(p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `VOLATILE` | Executes a complete ISO GQL request (session commands, catalog DDL, queries, mutations, `NEXT` chains) and returns typed SQL rows. |
+| `gql.flag(p_statement)` | `STABLE` / `PARALLEL SAFE` | Parses and validates a GQL statement and returns non-core ISO/IEC 39075 feature flags `(feature_id, character_position)`. |
+| `gql.create_graph(p_graph)` / `gql.drop_graph(p_graph)` | `VOLATILE` | SQL lifecycle helpers to provision or drop a native graph schema. |
+| `gql.compact(p_graph [, p_max_chunks])` | `VOLATILE` | Compacts up to `p_max_chunks` (default `128`) mutable adjacency delta neighborhoods into compressed `chunk-v2` adjacency pages. |
+| `gql.walk(p_graph, p_start, p_max_hops [, p_direction [, p_max_results]])` | `STABLE` | Performs bounded breadth-first neighborhood traversal from `p_start` (`'out'`, `'in'`, or `'both'`). |
 | `gql.graphid` | Scalar Type | Positive signed 64-bit stable element identifier independent of physical heap TIDs. |
+| `gql.property_scalar` / `gql.property_map` | Binary Types | Lossless typed scalar (`bool`, `int4`, `int8`, `numeric`, `float8`, raw UTF-8) and sorted binary property map. |
 | `gql.node_value` / `gql.edge_value` / `gql.path_value` | Composite Types | Strongly typed SQL representations of graph vertices, directed/undirected edges, and traversal paths. |
 
 ---
@@ -397,7 +404,7 @@ with psycopg.connect("postgresql://postgres@localhost:5432/mydb") as conn:
                   INSERT (u:User {name: $name})-[:FOLLOWS]->(v:User {name: $target})
                 $$,
                 %s::jsonb
-            )
+            ) AS t(created bigint)
             """,
             (json.dumps({"name": "Alice", "target": "Bob"}),),
         )
@@ -409,7 +416,7 @@ with psycopg.connect("postgresql://postgres@localhost:5432/mydb") as conn:
                 'app_graph',
                 $$
                   MATCH (u:User WHERE u.name = $name)-[:FOLLOWS]->(f:User)
-                  RETURN f.name AS followed_user
+                  RETURN CAST(f.name AS STRING) AS followed_user
                 $$,
                 %s::jsonb
             ) AS t(followed_user text)
@@ -426,7 +433,7 @@ try (Connection conn = DriverManager.getConnection("jdbc:postgresql://localhost:
     conn.setAutoCommit(false);
     try (PreparedStatement ps = conn.prepareStatement(
             "SELECT * FROM gql.query('app_graph', " +
-            "  'MATCH (u:User WHERE u.name = $name)-[:FOLLOWS]->(f:User) RETURN f.name AS name', " +
+            "  'MATCH (u:User WHERE u.name = $name)-[:FOLLOWS]->(f:User) RETURN CAST(f.name AS STRING) AS name', " +
             "  ?::jsonb) AS t(name text)")) {
         ps.setString(1, "{\"name\": \"Alice\"}");
         try (ResultSet rs = ps.executeQuery()) {

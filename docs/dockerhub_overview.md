@@ -64,32 +64,43 @@ SELECT gql.version();
 SELECT gql.execute_ddl('CREATE PROPERTY GRAPH social ANY');
 
 -- 2. Insert nodes and directed edges (ISO GQL DML)
-SELECT gql.execute($gql$
-  USE social
-  INSERT
-    (a:Person {name: 'Alice', role: 'Architect', city: 'Tokyo'}),
-    (b:Person {name: 'Bob',   role: 'Engineer',  city: 'Osaka'}),
-    (c:Person {name: 'Carol', role: 'Researcher', city: 'Kyoto'}),
-    (a)-[:KNOWS {since: 2021, weight: 1}]->(b),
-    (b)-[:KNOWS {since: 2023, weight: 2}]->(c)
-$gql$);
+SELECT * FROM gql.execute(
+  'social',
+  $gql$
+    INSERT (a:Person {name: 'Alice', role: 'Architect',  city: 'Tokyo'})
+             -[:KNOWS {since: 2021, weight: 1}]->
+           (b:Person {name: 'Bob',   role: 'Engineer',   city: 'Osaka'}),
+           (b)-[:KNOWS {since: 2023, weight: 2}]->
+           (c:Person {name: 'Carol', role: 'Researcher', city: 'Kyoto'})
+    RETURN CAST(a.name AS STRING) AS alice,
+           CAST(b.name AS STRING) AS bob,
+           CAST(c.name AS STRING) AS carol
+  $gql$
+) AS t(alice text, bob text, carol text);
 
 -- 3. Pattern matching with typed projection
 SELECT *
-FROM gql.query($gql$
-  USE social
-  MATCH (p:Person)-[e:KNOWS]->(friend:Person)
-  WHERE p.name = 'Alice'
-  RETURN friend.name AS friend_name, friend.city AS city, e.since AS connected_since
-$gql$) AS t(friend_name text, city text, connected_since int8);
+FROM gql.query(
+  'social',
+  $gql$
+    MATCH (p:Person)-[e:KNOWS]->(friend:Person)
+    WHERE p.name = 'Alice'
+    RETURN CAST(friend.name AS STRING) AS friend_name,
+           CAST(friend.city AS STRING) AS city,
+           CAST(e.since AS BIGINT)     AS connected_since
+  $gql$
+) AS t(friend_name text, city text, connected_since bigint);
 
 -- 4. Shortest path search (ISO GQL ANY SHORTEST)
 SELECT *
-FROM gql.query($gql$
-  USE social
-  MATCH p = ANY SHORTEST (src:Person {name: 'Alice'})-[:KNOWS]->+(dst:Person {name: 'Carol'})
-  RETURN dst.name AS reached, ELEMENT_ID(dst) AS dst_id
-$gql$) AS t(reached text, dst_id bigint);
+FROM gql.query(
+  'social',
+  $gql$
+    MATCH p = ANY SHORTEST (src:Person)-[:KNOWS]->{1,5}(dst:Person)
+    WHERE src.name = 'Alice' AND dst.name = 'Carol'
+    RETURN PATH_LENGTH(p) AS hops, NODE_IDS(p) AS route_nodes
+  $gql$
+) AS t(hops integer, route_nodes gql.graphid[]);
 ```
 
 ---

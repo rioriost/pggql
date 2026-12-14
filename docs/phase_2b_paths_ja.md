@@ -7,11 +7,11 @@
 
 ```sql
 gql.query(
-    graph text,
-    query text,
-    parameters jsonb DEFAULT '{}',
-    max_rows integer DEFAULT 100000,
-    max_states integer DEFAULT 100000
+    p_graph text,
+    p_query text,
+    p_parameters jsonb DEFAULT '{}',
+    p_max_rows integer DEFAULT 100000,
+    p_max_states integer DEFAULT 100000
 ) RETURNS SETOF record
 ```
 

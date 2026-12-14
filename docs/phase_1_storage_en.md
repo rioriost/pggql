@@ -103,7 +103,7 @@ edge identity and recheck the authority. Empty replacement chunks are deleted.
 `_graph.generation` identifies compaction batches for inspection, not commit order
 or visibility. Old versions are physically reclaimed only by normal VACUUM.
 
-`gql.compact(graph, max_chunks DEFAULT 128)` processes at most the specified
+`gql.compact(p_graph, p_max_chunks DEFAULT 128)` processes at most the specified
 number of dirty neighborhoods (`1..65536`) and returns a bigint work-item count.
 Each item combines at most two adjacent old chunks (512 entries) and the first
 256 delta versions within their interval. It rechecks at most 768 candidate
@@ -265,16 +265,16 @@ Properties are non-null JSONB objects, labels are nonempty text.
 
 | Function | Result |
 | --- | --- |
-| `create_graph(graph)` | `void`; transactional schema creation |
-| `drop_graph(graph)` | `void`; **DROP SCHEMA CASCADE**, including all contents and dependent objects; requires ownership |
-| `create_node(graph, properties DEFAULT jsonb_build_object())` | Allocated node ID |
-| `create_edge(graph, source, target, label, properties DEFAULT jsonb_build_object())` | Allocated edge ID |
-| `delete_node(graph, id)` / `delete_edge(graph, id)` | Whether a live entity was deleted |
-| `set_properties(graph, id, properties)` | Whether a live entity was updated; replaces, not merges, the object |
-| `nodes(graph)` | `(id graphid, properties jsonb)` |
-| `edges(graph)` | `(id graphid, source graphid, target graphid, label text, properties jsonb)` |
-| `walk(graph, start, max_hops, direction DEFAULT 'out', max_results DEFAULT 100000)` | `(depth integer, node_id graphid, edge_ids graphid[])` |
-| `compact(graph, max_chunks DEFAULT 128)` | Number of bounded dirty-neighborhood work items processed; requires graph ownership and unfiltered visibility |
+| `create_graph(p_graph)` | `void`; transactional schema creation |
+| `drop_graph(p_graph)` | `void`; **DROP SCHEMA CASCADE**, including all contents and dependent objects; requires ownership |
+| `create_node(p_graph, p_properties DEFAULT jsonb_build_object())` | Allocated node ID |
+| `create_edge(p_graph, p_source, p_target, p_label, p_properties DEFAULT jsonb_build_object())` | Allocated edge ID |
+| `delete_node(p_graph, p_id)` / `delete_edge(p_graph, p_id)` | Whether a live entity was deleted |
+| `set_properties(p_graph, p_id, p_properties)` | Whether a live entity was updated; replaces, not merges, the object |
+| `nodes(p_graph)` | `(id graphid, properties jsonb)` |
+| `edges(p_graph)` | `(id graphid, source graphid, target graphid, label text, properties jsonb)` |
+| `walk(p_graph, p_start, p_max_hops, p_direction DEFAULT 'out', p_max_results DEFAULT 100000)` | `(depth integer, node_id graphid, edge_ids graphid[])` |
+| `compact(p_graph, p_max_chunks DEFAULT 128)` | Number of bounded dirty-neighborhood work items processed; requires graph ownership and unfiltered visibility |
 
 ```sql
 CREATE EXTENSION pg_gql;

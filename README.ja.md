@@ -242,12 +242,11 @@ SELECT gql.execute_ddl($$
     NODE TYPE Person LABEL Person {
       name STRING NOT NULL,
       city STRING,
-      age INT64
+      age BIGINT
     },
-    DIRECTED EDGE TYPE KNOWS LABEL KNOWS
-      CONNECTING (Person TO Person) {
-      since INT64 NOT NULL
-    }
+    DIRECTED EDGE TYPE KNOWS LABEL KNOWS {
+      since BIGINT NOT NULL
+    } CONNECTING (Person TO Person)
   }
 $$);
 ```
@@ -260,12 +259,14 @@ $$);
 SELECT * FROM gql.execute(
   'social',
   $$
-    INSERT (a:Person {name: 'Alice', city: 'Tokyo', age: 30}),
+    INSERT (a:Person {name: 'Alice', city: 'Tokyo', age: 30})
+             -[:KNOWS {since: 2021}]->
            (b:Person {name: 'Bob',   city: 'Osaka', age: 28}),
-           (c:Person {name: 'Carol', city: 'Tokyo', age: 34}),
-           (a)-[:KNOWS {since: 2021}]->(b),
-           (b)-[:KNOWS {since: 2023}]->(c)
-    RETURN a.name AS alice, b.name AS bob, c.name AS carol
+           (b)-[:KNOWS {since: 2023}]->
+           (c:Person {name: 'Carol', city: 'Tokyo', age: 34})
+    RETURN CAST(a.name AS STRING) AS alice,
+           CAST(b.name AS STRING) AS bob,
+           CAST(c.name AS STRING) AS carol
   $$
 ) AS t(alice text, bob text, carol text);
 ```
@@ -280,9 +281,9 @@ SELECT * FROM gql.query(
   $$
     MATCH (p:Person)-[e:KNOWS]->(friend:Person)
     WHERE p.name = $person_name
-    RETURN friend.name AS friend_name,
-           friend.city AS city,
-           CAST(e.since AS INT64) AS friends_since
+    RETURN CAST(friend.name AS STRING) AS friend_name,
+           CAST(friend.city AS STRING) AS city,
+           CAST(e.since AS BIGINT)     AS friends_since
     ORDER BY friends_since ASC
   $$,
   jsonb_build_object('person_name', 'Alice')
@@ -314,8 +315,10 @@ SELECT * FROM gql.execute(
   'social',
   $$
     MATCH (p:Person WHERE p.name = 'Bob')
-    SET p.city = 'Kyoto', p.age = CAST(p.age AS INT64) + 1
-    RETURN p.name AS name, p.city AS new_city, CAST(p.age AS INT64) AS new_age
+    SET p.city = 'Kyoto', p.age = CAST(p.age AS BIGINT) + 1
+    RETURN CAST(p.name AS STRING) AS name,
+           CAST(p.city AS STRING) AS new_city,
+           CAST(p.age AS BIGINT)  AS new_age
   $$
 ) AS t(name text, new_city text, new_age bigint);
 
@@ -326,23 +329,24 @@ SELECT * FROM gql.execute(
     MATCH (p:Person WHERE p.name = 'Carol')
     DETACH DELETE p
   $$
-);
+) AS t(deleted bigint);
 ```
 
 ### 6. 複合 GQL プログラムと手続き呼び出し (`gql.request`)
 
-`gql.request` は、セッション制御、カタログ DDL、`CALL` 手続き、`LET`、`FOR`、`FILTER`、`UNION`、`NEXT` パイプラインを含む完全な ISO GQL プログラムを実行します。
+`gql.request` は、ロールに設定された `pg_gql.home_graph` 等を対象に、セッション制御、カタログ DDL、`CALL` 手続き、`LET`、`FOR`、`FILTER`、`UNION`、`NEXT` パイプラインを含む完全な ISO GQL プログラムを実行します。
 
 ```sql
-SELECT status, result
+ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'social';
+
+SELECT *
 FROM gql.request($$
-  SESSION SET GRAPH social
   MATCH (p:Person)
   LET greeting = 'Hello, ' || CAST(p.name AS STRING)
-  FILTER WHERE CAST(p.age AS INT64) >= 25
+  FILTER WHERE CAST(p.age AS BIGINT) >= 25
   RETURN greeting, CAST(p.city AS STRING) AS city
   ORDER BY greeting
-$$);
+$$) AS t(greeting text, city text);
 ```
 
 ---
@@ -351,14 +355,17 @@ $$);
 
 | SQL 関数 / 型 | 揮発性 / 並列対応 | 説明 |
 | :--- | :--- | :--- |
-| `gql.query(graph, gql_text [, params [, max_states]])` | `STABLE` / `PARALLEL SAFE` | 呼び出し元の ACL / RLS 下で読み取り専用 GQL クエリを実行し、型付き SQL 行を返します。 |
-| `gql.execute(graph, gql_text [, params [, max_affected, max_output, max_bindings, max_states]])` | `VOLATILE` | トランザクション対応の GQL 更新文（`INSERT`, `SET`, `REMOVE`, `[DETACH] DELETE`）を実行します。 |
-| `gql.execute_ddl(gql_ddl_text)` | `VOLATILE` | GQL カタログ DDL（`CREATE/DROP PROPERTY GRAPH`, `CREATE/DROP PROPERTY GRAPH TYPE`）を実行します。 |
-| `gql.request(gql_program [, params])` | `VOLATILE` | セッション設定・DDL・クエリ・更新・`NEXT` 連鎖を含む ISO GQL リクエストを実行し、GQL ステータスと結果を返します。 |
-| `gql.compile(graph, gql_text)` | `STABLE` / `PARALLEL SAFE` | GQL クエリを解析・型検査し、実行計画メタデータを返します。 |
-| `gql.create_graph(graph)` / `gql.drop_graph(graph)` | `VOLATILE` | ネイティブグラフを作成・削除する SQL ライフサイクル関数です。 |
-| `gql.compact(graph)` | `VOLATILE` | 更新差分（`_adj_delta`）を圧縮隣接チャンク（`chunk-v2`）へ統合します。 |
+| `gql.query(p_graph, p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `STABLE` / `PARALLEL SAFE` | 呼び出し元の ACL / RLS 下で読み取り専用 GQL クエリを実行し、型付き SQL 行を返します（`p_max_rows`・`p_max_states` の既定値は `100000`）。 |
+| `gql.query_typed(p_graph, p_query, p_parameters [, p_max_rows [, p_max_states]])` | `STABLE` / `PARALLEL SAFE` | `jsonb` の代わりに無損失の `gql.parameter[]`（`gql.property_scalar` / 要素参照）を受け取って読み取り専用 GQL クエリを実行します。 |
+| `gql.execute(p_graph, p_query [, p_parameters [, p_max_rows [, p_max_mutations [, p_max_bindings [, p_max_states]]]]])` | `VOLATILE` | トランザクション対応の GQL 更新文（`INSERT`, `SET`, `REMOVE`, `[DETACH] DELETE`）を実行します（`p_max_rows`・`p_max_mutations` の既定値は `100000`）。 |
+| `gql.execute_ddl(p_statement)` | `VOLATILE` | GQL カタログ DDL（`CREATE/DROP PROPERTY GRAPH`, `CREATE/DROP PROPERTY GRAPH TYPE`）を実行します。 |
+| `gql.request(p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `VOLATILE` | セッション設定・DDL・クエリ・更新・`NEXT` 連鎖を含む ISO GQL リクエストを実行し、型付き SQL 行を返します。 |
+| `gql.flag(p_statement)` | `STABLE` / `PARALLEL SAFE` | GQL 文の構文を検査し、使用する非コアの ISO/IEC 39075 機能コード `(feature_id, character_position)` を返します。 |
+| `gql.create_graph(p_graph)` / `gql.drop_graph(p_graph)` | `VOLATILE` | ネイティブグラフを作成・削除する SQL ライフサイクル関数です。 |
+| `gql.compact(p_graph [, p_max_chunks])` | `VOLATILE` | 更新差分（`_adj_delta`）を最大 `p_max_chunks`（既定 `128`）単位で圧縮隣接チャンク（`chunk-v2`）へ統合します。 |
+| `gql.walk(p_graph, p_start, p_max_hops [, p_direction [, p_max_results]])` | `STABLE` | `p_start` を起点に有界な幅優先探索を実行します（`p_direction` は `'out'` / `'in'` / `'both'`）。 |
 | `gql.graphid` | スカラー型 | 物理 TID に依存しない正の符号付き 64 ビット論理グラフ要素 ID。 |
+| `gql.property_scalar` / `gql.property_map` | バイナリ型 | 無損失の型付きスカラー（`bool`, `int4`, `int8`, `numeric`, `float8`, 生 UTF-8）およびソート済みバイナリプロパティマップ。 |
 | `gql.node_value` / `gql.edge_value` / `gql.path_value` | 複合型 | ノード・有向/無向エッジ・探索パスを表す SQL 複合型。 |
 
 ---
@@ -396,7 +403,7 @@ with psycopg.connect("postgresql://postgres@localhost:5432/mydb") as conn:
                   INSERT (u:User {name: $name})-[:FOLLOWS]->(v:User {name: $target})
                 $$,
                 %s::jsonb
-            )
+            ) AS t(created bigint)
             """,
             (json.dumps({"name": "Alice", "target": "Bob"}),),
         )
@@ -408,7 +415,7 @@ with psycopg.connect("postgresql://postgres@localhost:5432/mydb") as conn:
                 'app_graph',
                 $$
                   MATCH (u:User WHERE u.name = $name)-[:FOLLOWS]->(f:User)
-                  RETURN f.name AS followed_user
+                  RETURN CAST(f.name AS STRING) AS followed_user
                 $$,
                 %s::jsonb
             ) AS t(followed_user text)
@@ -425,7 +432,7 @@ try (Connection conn = DriverManager.getConnection("jdbc:postgresql://localhost:
     conn.setAutoCommit(false);
     try (PreparedStatement ps = conn.prepareStatement(
             "SELECT * FROM gql.query('app_graph', " +
-            "  'MATCH (u:User WHERE u.name = $name)-[:FOLLOWS]->(f:User) RETURN f.name AS name', " +
+            "  'MATCH (u:User WHERE u.name = $name)-[:FOLLOWS]->(f:User) RETURN CAST(f.name AS STRING) AS name', " +
             "  ?::jsonb) AS t(name text)")) {
         ps.setString(1, "{\"name\": \"Alice\"}");
         try (ResultSet rs = ps.executeQuery()) {

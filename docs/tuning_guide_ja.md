@@ -212,7 +212,7 @@ SELECT gql.compact('my_graph', 1024);
 VACUUM (ANALYZE) my_graph._adj_base, my_graph._adj_delta;
 ```
 
-- `gql.compact(graph_name, max_chunks)` の第 2 引数（デフォルト `128`、範囲 `1`〜`65536`）で 1 トランザクションあたりの処理量を制限できるため、本番トラフィックをブロックせずにオンラインで少しずつコンパクションを進められます。
+- `gql.compact(p_graph, p_max_chunks)` の第 2 引数（デフォルト `128`、範囲 `1`〜`65536`）で 1 トランザクションあたりの処理量を制限できるため、本番トラフィックをブロックせずにオンラインで少しずつコンパクションを進められます。
 
 ---
 
@@ -241,7 +241,7 @@ SET LOCAL statement_timeout = '5s';
 
 SELECT * FROM gql.query(
     p_graph      => 'my_graph',
-    p_query      => 'MATCH p = ANY SHORTEST (a {id: 1})-[:KNOWS]->{1,16}(b {id: 999}) RETURN PATH_LENGTH(p) AS hops',
+    p_query      => 'MATCH p = ANY SHORTEST (a)-[:KNOWS]->{1,16}(b) WHERE GRAPH_ID(a) = 1 AND GRAPH_ID(b) = 999 RETURN PATH_LENGTH(p) AS hops',
     p_parameters => '{}'::jsonb,
     p_max_rows   => 10000,   -- 返却行数の上限（既定: 100000）
     p_max_states => 100000   -- 量化パス探索状態の最大展開数（既定: 100000）

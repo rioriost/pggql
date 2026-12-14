@@ -24,11 +24,11 @@ SET／REMOVE／DELETE を追加したが、本読取り API は STABLE・読取�
 
 ```sql
 gql.query(
-    graph text,
-    query text,
-    parameters jsonb DEFAULT '{}',
-    max_rows integer DEFAULT 100000,
-    max_states integer DEFAULT 100000
+    p_graph text,
+    p_query text,
+    p_parameters jsonb DEFAULT '{}',
+    p_max_rows integer DEFAULT 100000,
+    p_max_states integer DEFAULT 100000
 ) RETURNS SETOF record
 ```
 
@@ -1229,7 +1229,7 @@ SQL の出力順を保証するには外側の `ORDER BY` が必要。
 未使用キーは許可し、JSON null は指定済みの値として SQL NULL にする。
 値は文字列へ埋め込まず bind する。
 
-スカラーを無損失で渡すには `gql.query_typed(graph, query, parameters)` を使う。
+スカラーを無損失で渡すには `gql.query_typed(p_graph, p_query, p_parameters[, p_max_rows, p_max_states])` を使う。
 JSONB オブジェクトの代わりに `(name text, value gql.property_scalar)` の組からなる
 一次元の `gql.parameter[]` を指定する。名前は復号後の文字列で厳密に比較する。
 重複した名前、識別子として許されない復号後の名前、参照先の欠落はエラーとなり、
@@ -1263,7 +1263,7 @@ domain や別の SQL 型に暗黙変換しない。
 
 ## リクエストのセッション
 
-読取りの `gql.request(program[, parameters, max_rows, max_states])` は
+読取りの `gql.request(p_query[, p_parameters, p_max_rows, p_max_states])` は
 `gql.query_typed` と同じ SQL レコード形式と無損失の `gql.parameter[]` を使い、
 グラフ引数は取らない。管理者がホームグラフを設定する。
 
@@ -1273,10 +1273,9 @@ ALTER ROLE analyst SET pg_gql.home_graph TO 'people';
 SELECT id FROM gql.request('MATCH (n) RETURN GRAPH_ID(n) AS id') AS t(id gql.graphid);
 ```
 
-正確数のパラメーターには、`gql.parameter` の値として `gql.pack_exact_scalar(numeric)` を使う。
+正確数のパラメーターには、`gql.parameter` の値として `gql.pack_exact_scalar(numeric)` または `gql.pack_property_scalar(numeric)` を使う。
 要求は通常の `INTEGER` に狭めたり `FLOAT` に変換したりせず、値とスケールを保持する。
-この形式を受け取るのは `gql.request` であり、`gql.query_typed` や格納プロパティマップには
-渡せない（§20.4、§22.1）。
+この形式は `gql.request`、`gql.query_typed`、および格納プロパティマップ（`gql.property_map`）で受け付ける（§20.4、§22.1）。
 
 NULL に宣言型を付けるには `gql.pack_null_parameter(declared_type, exact_scale)` を使う。
 型は SQL の `regtype` で `boolean`、`integer`、`double precision`、`text`（GQL の `STRING`）、

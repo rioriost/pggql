@@ -101,7 +101,7 @@ payload は引き続き `PGA1` ヘッダー、符号なし base-128 の要素数
 `_graph.generation` は確認用の Compaction バッチ番号であり、
 コミット順や可視性を決めるものではない。古い物理版の回収は通常の VACUUM のみが行う。
 
-`gql.compact(graph, max_chunks DEFAULT 128)` は、指定した数までの dirty な近傍を
+`gql.compact(p_graph, p_max_chunks DEFAULT 128)` は、指定した数までの dirty な近傍を
 処理し（`1..65536`）、作業単位数を bigint で返す。
 1単位では隣接する最大2つの既存 Chunk（512要素）と、
 その区間の先頭256版までの Delta を統合する。
@@ -261,16 +261,16 @@ ID と端点は変更できず、プロパティは置換できる。
 
 | 関数 | 結果 |
 | --- | --- |
-| `create_graph(graph)` | `void`。トランザクショナルにスキーマ作成 |
-| `drop_graph(graph)` | `void`。**DROP SCHEMA CASCADE** により全内容と依存オブジェクトを削除。所有権が必要 |
-| `create_node(graph, properties DEFAULT jsonb_build_object())` | 採番したノード ID |
-| `create_edge(graph, source, target, label, properties DEFAULT jsonb_build_object())` | 採番したエッジ ID |
-| `delete_node(graph, id)` / `delete_edge(graph, id)` | 生存中の要素を削除したか |
-| `set_properties(graph, id, properties)` | 生存中の要素を更新したか。object のマージではなく置換 |
-| `nodes(graph)` | `(id graphid, properties jsonb)` |
-| `edges(graph)` | `(id graphid, source graphid, target graphid, label text, properties jsonb)` |
-| `walk(graph, start, max_hops, direction DEFAULT 'out', max_results DEFAULT 100000)` | `(depth integer, node_id graphid, edge_ids graphid[])` |
-| `compact(graph, max_chunks DEFAULT 128)` | 処理した有界な dirty 近傍の作業単位数。グラフ所有権とフィルターされない可視性が必要 |
+| `create_graph(p_graph)` | `void`。トランザクショナルにスキーマ作成 |
+| `drop_graph(p_graph)` | `void`。**DROP SCHEMA CASCADE** により全内容と依存オブジェクトを削除。所有権が必要 |
+| `create_node(p_graph, p_properties DEFAULT jsonb_build_object())` | 採番したノード ID |
+| `create_edge(p_graph, p_source, p_target, p_label, p_properties DEFAULT jsonb_build_object())` | 採番したエッジ ID |
+| `delete_node(p_graph, p_id)` / `delete_edge(p_graph, p_id)` | 生存中の要素を削除したか |
+| `set_properties(p_graph, p_id, p_properties)` | 生存中の要素を更新したか。object のマージではなく置換 |
+| `nodes(p_graph)` | `(id graphid, properties jsonb)` |
+| `edges(p_graph)` | `(id graphid, source graphid, target graphid, label text, properties jsonb)` |
+| `walk(p_graph, p_start, p_max_hops, p_direction DEFAULT 'out', p_max_results DEFAULT 100000)` | `(depth integer, node_id graphid, edge_ids graphid[])` |
+| `compact(p_graph, p_max_chunks DEFAULT 128)` | 処理した有界な dirty 近傍の作業単位数。グラフ所有権とフィルターされない可視性が必要 |
 
 ```sql
 CREATE EXTENSION pg_gql;
