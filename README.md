@@ -23,6 +23,7 @@
   <a href="#-performance--benchmarks">Benchmarks</a> •
   <a href="#-user-guide">User Guide</a> •
   <a href="#-quick-start">Quick Start</a> •
+  <a href="#-data-migration--bulk-loading-pggql-tools">Migration</a> •
   <a href="#-indexing--performance-tuning-for-operators">Tuning Guide</a> •
   <a href="#-developer-guide">Developer Guide</a> •
   <a href="#-documentation">Documentation</a>
@@ -445,6 +446,18 @@ try (Connection conn = DriverManager.getConnection("jdbc:postgresql://localhost:
     conn.commit();
 }
 ```
+
+---
+
+## 🚚 Data Migration & Bulk Loading (pggql-tools)
+
+To migrate existing graphs or bulk-load large datasets into **pggql**, use **[`pggql-tools`](https://github.com/rioriost/pggql-tools)**—the official resumable graph migration and equivalence-verification CLI ([Docker Hub: `rioriost/pggql-tools`](https://hub.docker.com/r/rioriost/pggql-tools)).
+
+- **Supported Sources**: **CSV files**, **PostgreSQL relational tables/queries**, **Apache AGE**, **Neo4j (4.4+ / 5.x)**, and **Azure Cosmos DB (NoSQL & Apache Gremlin APIs)**.
+- **Lossless, Crash-Safe Bulk Loading**: Resolves heterogeneous external IDs to `gql.graphid` without collisions, preserves 64-bit integers and exact `DECIMAL` properties losslessly (`native-typed-v3`), streams bounded-memory batches via PostgreSQL binary `COPY` into an isolated shadow graph with checkpointed resume, and runs `gql.compact()` before cutover.
+- **3-Tier Equivalence Verification**: Validates structural counts and degree histograms, 100% canonical SHA-256 multiset digests across nodes and edges, and live `gql.query` traversals before publishing the migrated graph.
+
+👉 **For installation, connector configuration (`job.yaml`), and CLI usage, see [`rioriost/pggql-tools`](https://github.com/rioriost/pggql-tools).**
 
 ---
 

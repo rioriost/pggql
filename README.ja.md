@@ -23,6 +23,7 @@
   <a href="#-パフォーマンスとベンチマーク">ベンチマーク</a> •
   <a href="#-ユーザーガイド">ユーザーガイド</a> •
   <a href="#-クイックスタート">クイックスタート</a> •
+  <a href="#-データ移行とバルクロードpggql-tools">データ移行</a> •
   <a href="#-インデクシングとパフォーマンスチューニング運用者向け">チューニングガイド</a> •
   <a href="#-開発者ガイド">開発者ガイド</a> •
   <a href="#-ドキュメント一覧">ドキュメント</a>
@@ -444,6 +445,18 @@ try (Connection conn = DriverManager.getConnection("jdbc:postgresql://localhost:
     conn.commit();
 }
 ```
+
+---
+
+## 🚚 データ移行とバルクロード（pggql-tools）
+
+既存のグラフデータベースやリレーショナルテーブルから **pggql** へのデータ移行・大規模バルクロードには、公式移行・等価性検証ツールキット **[`pggql-tools`](https://github.com/rioriost/pggql-tools)**（[日本語ドキュメント](https://github.com/rioriost/pggql-tools/blob/main/README.ja.md) / [Docker Hub: `rioriost/pggql-tools`](https://hub.docker.com/r/rioriost/pggql-tools)）を利用できます。
+
+- **対応データソース**: **CSV ファイル**、**PostgreSQL テーブル／SQL クエリ**、**Apache AGE**、**Neo4j（4.4+ / 5.x）**、**Azure Cosmos DB（NoSQL API / Apache Gremlin API）**。
+- **無損失・再開可能な高速バルクロード**: 異種システム間の外部 ID から `gql.graphid` への決定論的マッピング、64 ビット整数や任意精度 `DECIMAL` を含む属性の無損失格納（`native-typed-v3`）、PostgreSQL バイナリ `COPY` による省メモリストリーミング、チェックポイントからのクラッシュ再開、シャドウグラフへのロードと `gql.compact()` 実行後の無停止切り替えに対応しています。
+- **3段階の等価性検証**: 公開前に、構造カウント・次数分布の照合、全ノード・全エッジの正規化 SHA-256 マルチセットダイジェスト一致、および実 `gql.query` トラバーサル検証を実行できます。
+
+👉 **インストール方法、`job.yaml` のコネクタ設定例、CLI コマンドの詳細は [`rioriost/pggql-tools`（日本語 README）](https://github.com/rioriost/pggql-tools/blob/main/README.ja.md) を参照してください。**
 
 ---
 

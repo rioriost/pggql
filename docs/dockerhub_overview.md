@@ -175,6 +175,7 @@ Because `rioriost/pggql` extends the official [`postgres`](https://hub.docker.co
 - **Operator Performance & Indexing Tuning Guide (EN / JA)**:
   - [Performance & Indexing Tuning Guide (English)](https://github.com/rioriost/pggql/blob/main/docs/tuning_guide_en.md)
   - [インデックス設計・パフォーマンスチューニングガイド (日本語)](https://github.com/rioriost/pggql/blob/main/docs/tuning_guide_ja.md)
+- **Data Migration & Bulk Loading (`pggql-tools`)**: <https://github.com/rioriost/pggql-tools> ([Docker Hub: `rioriost/pggql-tools`](https://hub.docker.com/r/rioriost/pggql-tools))
 - **ISO/IEC 39075:2024 Conformance Matrix**: <https://github.com/rioriost/pggql/blob/main/docs/phase_2_features_en.md>
 - **Security Policy**: <https://github.com/rioriost/pggql/blob/main/SECURITY.md>
 - **License**: [MIT License](https://github.com/rioriost/pggql/blob/main/LICENSE)
