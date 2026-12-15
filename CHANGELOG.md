@@ -5,7 +5,20 @@ All notable changes to **`pggql`** (`pg_gql`) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0-rc3] - 2026-04-16
+## [1.0.0] - 2026-12-16
+
+### Changed
+- **General Availability (`1.0.0`) Release**:
+  - Completed large-scale external graph migration validation with `pggql-tools` (including lossless 64-bit integer and arbitrary-precision `numeric` property preservation).
+  - Promoted official multi-architecture (`linux/amd64`, `linux/arm64`) Docker Hub images (`rioriost/pggql:1.0.0`, `1.0.0-pg18`, `1.0.0-pg19`, `pg18`, `pg19`, `latest`), PGXN archive (`pggql-1.0.0.zip`), Debian binary packages (`postgresql-18-pggql_1.0.0-1_amd64.deb`, `postgresql-19-pggql_1.0.0-1_amd64.deb`), and Homebrew formula (`packaging/homebrew/pggql.rb`) to stable `1.0.0`.
+
+### Fixed
+- **SQL API Documentation & Quickstart Alignment**:
+  - Audited and aligned all SQL function parameter names (`p_*`) and quickstart/driver SQL snippets across `README.md`, `README.ja.md`, `docs/dockerhub_overview.md`, and `docs/` with `sql/pg_gql--1.0.0.sql`.
+- **SemVer Pre-Release Tag Ordering in Release Pipeline**:
+  - Configured `versionsort.suffix` (`-alpha`, `-beta`, `-rc`) in `tools/resolve-pg-images.py` so stable release tags (`pggql-1.0.0`) sort above pre-release tags (`pggql-1.0.0-rc*`) during automated Docker Hub base-image rebuilds.
+
+## [1.0.0-rc3] - 2026-12-13
 
 ### Added
 - **64-Bit Integer (`bigint`) & Exact Decimal (`numeric`) Support in `gql.property_map` and `gql.property_scalar`**:
@@ -14,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dedicated Docker Hub Repository Overview (`docs/dockerhub_overview.md`)**:
   - Added a standalone Docker Hub README with supported tags, 30-second quick start, GQL query examples, Docker Compose configuration, and `tools/sync-dockerhub-overview.py` synchronization helper.
 
-## [1.0.0-rc2] - 2026-04-16
+## [1.0.0-rc2] - 2026-12-13
 
 ### Added
 - **Official Multi-Architecture Docker Hub Images (`rioriost/pggql`)**:
@@ -37,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Fixed `scalar_builtin_family` conditional arm resolution in `src/query/plan.c` to prevent self-recursion on `COALESCE` expressions.
   - Hardened `.github/workflows/security.yml` compiler flags (`-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2`) and Clang `scan-build` invocation.
 
-## [1.0.0-rc1] - 2026-04-16
+## [1.0.0-rc1] - 2026-12-12
 
 ### Added
 - **ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) Full Conformance**:

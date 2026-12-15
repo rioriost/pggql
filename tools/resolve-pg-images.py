@@ -161,15 +161,25 @@ def detect_pggql_version(explicit_version: str = "") -> str:
     if ref_type == "tag" and ref_name:
         return normalize_pggql_version(ref_name)
 
+    git_version_sort = [
+        "git",
+        "-c",
+        "versionsort.suffix=-alpha",
+        "-c",
+        "versionsort.suffix=-beta",
+        "-c",
+        "versionsort.suffix=-rc",
+    ]
+
     try:
         out = subprocess.check_output(
-            ["git", "tag", "--points-at", "HEAD", "--sort=-v:refname"],
+            [*git_version_sort, "tag", "--points-at", "HEAD", "--sort=-v:refname"],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
         if not out:
             out = subprocess.check_output(
-                ["git", "tag", "--list", "pggql-*", "v*.*.*", "--sort=-v:refname"],
+                [*git_version_sort, "tag", "--list", "pggql-*", "v*.*.*", "--sort=-v:refname"],
                 text=True,
                 stderr=subprocess.DEVNULL,
             ).strip()

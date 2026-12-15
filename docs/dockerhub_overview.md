@@ -19,8 +19,8 @@ All official `rioriost/pggql` images are multi-architecture manifests built for 
 | :--- | :--- | :--- | :--- | :--- |
 | **`latest`**, **`pg18`**, **`pg18.7`** | PostgreSQL 18.7 | `postgres:18.7-bookworm` | `linux/amd64`, `linux/arm64` | Latest production-ready image on PostgreSQL 18 (Recommended) |
 | **`pg19`**, **`pg19.0`** | PostgreSQL 19.0 | `postgres:19.0-bookworm` | `linux/amd64`, `linux/arm64` | Latest image on PostgreSQL 19 |
-| **`1.0.0-rc3`**, **`1.0.0-rc3-pg18`**, **`1.0.0-rc3-pg18.7`** | PostgreSQL 18.7 | `postgres:18.7-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.0-rc3` release for PostgreSQL 18 |
-| **`1.0.0-rc3-pg19`**, **`1.0.0-rc3-pg19.0`** | PostgreSQL 19.0 | `postgres:19.0-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.0-rc3` release for PostgreSQL 19 |
+| **`1.0.0`**, **`1.0.0-pg18`**, **`1.0.0-pg18.7`** | PostgreSQL 18.7 | `postgres:18.7-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.0` GA release for PostgreSQL 18 |
+| **`1.0.0-pg19`**, **`1.0.0-pg19.0`** | PostgreSQL 19.0 | `postgres:19.0-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.0` GA release for PostgreSQL 19 |
 
 ---
 
@@ -110,7 +110,7 @@ FROM gql.query(
 ```yaml
 services:
   pggql:
-    image: rioriost/pggql:1.0.0-rc3-pg18
+    image: rioriost/pggql:1.0.0-pg18
     container_name: pggql
     restart: unless-stopped
     ports:
@@ -175,6 +175,6 @@ Because `rioriost/pggql` extends the official [`postgres`](https://hub.docker.co
 - **Operator Performance & Indexing Tuning Guide (EN / JA)**:
   - [Performance & Indexing Tuning Guide (English)](https://github.com/rioriost/pggql/blob/main/docs/tuning_guide_en.md)
   - [インデックス設計・パフォーマンスチューニングガイド (日本語)](https://github.com/rioriost/pggql/blob/main/docs/tuning_guide_ja.md)
-- **ISO/IEC 39075:2024 Conformance Matrix**: <https://github.com/rioriost/pggql/blob/main/docs/gql_conformance_matrix_en.md>
+- **ISO/IEC 39075:2024 Conformance Matrix**: <https://github.com/rioriost/pggql/blob/main/docs/phase_2_features_en.md>
 - **Security Policy**: <https://github.com/rioriost/pggql/blob/main/SECURITY.md>
 - **License**: [MIT License](https://github.com/rioriost/pggql/blob/main/LICENSE)

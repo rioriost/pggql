@@ -31,7 +31,7 @@ RUN make -f Makefile.pgxs \
 
 FROM ${PG_IMAGE} AS runtime
 
-ARG PGGQL_VERSION=1.0.0-rc3
+ARG PGGQL_VERSION=1.0.0
 ARG VCS_REF=unknown
 
 LABEL org.opencontainers.image.title="pggql" \

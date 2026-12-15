@@ -7,8 +7,8 @@
 class Pggql < Formula
   desc "Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL"
   homepage "https://github.com/rioriost/pggql"
-  url "https://github.com/rioriost/pggql/archive/refs/tags/pggql-1.0.0-rc3.tar.gz"
-  version "1.0.0-rc3"
+  url "https://github.com/rioriost/pggql/archive/refs/tags/pggql-1.0.0.tar.gz"
+  version "1.0.0"
   license "MIT"
   head "https://github.com/rioriost/pggql.git", branch: "main"
 
