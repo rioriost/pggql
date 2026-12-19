@@ -18,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Verify no restricted ISO documents or secrets are tracked
         run: |
@@ -83,6 +85,7 @@ jobs:
 
       - name: Run PostgreSQL suites and install the Debian packages from the PGXN sources
         run: |
+          test "$(uname -m)" = x86_64
           out=$PWD
           cd "$RUNNER_TEMP/pggql-$VERSION"
           for pg in 18 19; do
@@ -99,6 +102,7 @@ jobs:
             grep -E '^(cmp|union|nested|variant|edge|node|num)\|' "$RUNNER_TEMP/probe.log" > "$RUNNER_TEMP/c-types.txt"
             cmp "$RUNNER_TEMP/lean-types.txt" "$RUNNER_TEMP/c-types.txt"
             CONTAINER=docker PG_IMAGE="$image" sh tools/build-deb-package.sh "$pg" "$VERSION" "$out"
+            test "$(dpkg-deb -f "$out"/postgresql-"$pg"-pggql_*.deb Architecture)" = amd64
             sh tools/test-deb-package.sh "$image" "$out"/postgresql-"$pg"-pggql_*.deb "$VERSION"
             docker build --build-arg PG_IMAGE="$image" --build-arg PGGQL_VERSION="$VERSION" \
               -f Dockerfile -t "pggql-runtime:pg$pg" .
