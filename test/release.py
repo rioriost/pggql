@@ -15,6 +15,21 @@ version = json.loads(Path("META.json").read_text())["version"]
 
 
 class Distribution(unittest.TestCase):
+    def test_benchmark_build_identity(self):
+        report = runpy.run_path("tools/report-benchmarks.py")
+        check_images = report["check_images"]
+        directory = report["RUN"]
+        images_used = {}
+        read = directory / "patterns-18.csv"
+        check_images(read, "patterns", "18", read.read_text().splitlines(), images_used)
+        tx = directory / "transactions-18.csv"
+        headers = [s for s in tx.read_text().splitlines() if s.startswith("# case=")]
+        check_images(tx, "transactions", "18", headers, images_used)
+        other = headers[0].replace(images_used["pg18"], "sha256:" + "0" * 64)
+        for bad in (headers[1:], [headers[1]] + headers[1:], [other] + headers[1:]):
+            with self.assertRaises(ValueError):
+                check_images(tx, "transactions", "18", bad, images_used)
+
     def test_tags(self):
         detect = images["detect_pggql_version"]
         for prefix in ("v", "pggql-", "refs/tags/pggql-"):

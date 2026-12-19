@@ -1,0 +1,5 @@
+209d6c9d32652fb71e79ef526a7a7e75d047ec951bc3403fbe9c508a17f3a6d1  pggql-1.0.1.zip
+13eb4284efac45f418d9307ca1e0af2a7c5cce1e5a0b2bdfd2e2c46b2d1812cb  postgresql-18-pggql_1.0.1-1_arm64.deb
+175bfcad213545644ad3527115fba0aa87dc2108f2847604451105dd01764a7a  postgresql-19-pggql_1.0.1-1_arm64.deb
+3aa36613415fda37e5bbb7a2cb76a45840c90f9c35753ab0da1717e7a1d09cb8  /usr/lib/postgresql/18/lib/pg_gql.so
+39536d844c6d078fe1f7b6166461b185d254eddb98cf71bb96903f317653b181  /usr/lib/postgresql/19/lib/pg_gql.so

@@ -1,0 +1,38 @@
+# LSQB projected-FK dataset suite=lsqb scale=0.1 queries=q1,q2,q4,q5 warmup=2 samples=6 cpus=2 memory=2g
+# archive=social-network-sf0.1-projected-fk.tar.zst sha256=20b08cfbc0b765bb066135a4c8d99367fb4f0d5c500a63b725e258dcb91b7005
+# pggql edge indexes: off
+# pggql join mode: default
+# pggql label statistics target: 2000
+# pggql fixed cycle count: auto
+# pggql fixed leaf count: auto
+# vertices=424274 edges=1568605
+# q1 expected count=8773828
+# q2 expected count=82990
+# q4 expected count=784511
+# q5 expected count=1079722
+# image=pggql ref=pggql-fixed-kz8:pg18 digest=sha256:aadd12965b23583ce853ef5b4b67fb4baf6fa45200a65ea3961e8afb2c1698d0 platform=linux/arm64
+# pggql: PostgreSQL 18.7 (Debian 18.7-1.pgdg12+5) / pg_gql 1.0.1
+sample,pggql,q5,1,1,79.584
+sample,pggql,q4,1,1,71.642
+sample,pggql,q2,1,1,107.295
+sample,pggql,q1,1,1,118.975
+sample,pggql,q5,1,2,87.406
+sample,pggql,q4,1,2,58.141
+sample,pggql,q2,1,2,64.585
+sample,pggql,q1,1,2,85.617
+sample,pggql,q5,1,3,52.021
+sample,pggql,q4,1,3,65.017
+sample,pggql,q2,1,3,45.939
+sample,pggql,q1,1,3,71.075
+sample,pggql,q5,1,4,36.542
+sample,pggql,q4,1,4,40.020
+sample,pggql,q2,1,4,31.292
+sample,pggql,q1,1,4,57.831
+sample,pggql,q5,1,5,37.151
+sample,pggql,q4,1,5,43.655
+sample,pggql,q2,1,5,35.222
+sample,pggql,q1,1,5,65.716
+sample,pggql,q5,1,6,47.438
+sample,pggql,q4,1,6,40.341
+sample,pggql,q2,1,6,39.902
+sample,pggql,q1,1,6,64.543

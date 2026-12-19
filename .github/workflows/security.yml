@@ -59,13 +59,21 @@ jobs:
           reports = list(pathlib.Path("sarif-results").rglob("*.sarif"))
           if not reports:
               raise SystemExit("CodeQL produced no SARIF report")
-          counts = collections.Counter(result["ruleId"] for report in reports
-                                       for run in json.loads(report.read_text())["runs"]
-                                       for result in run.get("results", []))
+          locations = collections.defaultdict(list)
+          for report in reports:
+              for run in json.loads(report.read_text())["runs"]:
+                  for result in run.get("results", []):
+                      site = (result.get("locations") or [{}])[0].get("physicalLocation", {})
+                      uri = site.get("artifactLocation", {}).get("uri", "unknown")
+                      line = site.get("region", {}).get("startLine", "?")
+                      locations[result["ruleId"]].append(f"{uri}:{line}")
+          count = sum(map(len, locations.values()))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              print(f"CodeQL reported {sum(counts.values())} results before triage.\n", file=summary)
-              for rule, count in sorted(counts.items()):
-                  print(f"- `{rule}` × {count}", file=summary)
+              print(f"CodeQL reported {count} results before triage.\n", file=summary)
+              for rule, sites in sorted(locations.items()):
+                  print(f"- `{rule}` × {len(sites)}", file=summary)
+                  for site in sorted(sites):
+                      print(f"  - `{site}`", file=summary)
           PY
           cat "$GITHUB_STEP_SUMMARY"
 

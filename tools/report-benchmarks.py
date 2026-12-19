@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 
 ROOT = Path(__file__).resolve().parents[1]
-RUN = ROOT / "docs" / "benchmarks" / "2026-12-17"
+RUN = ROOT / "docs" / "benchmarks" / "2026-12-19"
 ENGINES = ("pg18", "pg19", "age", "neo4j")
 HEADERS = ("pggql / PG 18.7", "pggql / PG 19.0", "AGE 1.8.0 / PG 18.7", "Neo4j 5.26.33")
 # Per case: inputs, warmups and timed repetitions per input, exact driver names.
@@ -37,15 +37,33 @@ LEGACY_SHORTEST = {
 }
 
 
+def check_images(path, suite, run, header, images):
+    # A replacement CSV can have valid counts and versions but a different build.
+    # Only the comparison engines use separate images for transaction drivers.
+    tx = suite == "transactions"
+    engines = ["age", "neo4j"] if run == "others" else ["pggql"]
+    if suite == "shortest" and run == "18":
+        engines.extend(["age", "neo4j"])
+    if tx:
+        expected = {f"{e}/{w}/{c}" for e, w, c in product(engines, ("write", "mixed"), (1, 4, 8))}
+        prefix, suffix = "# case=", r" image=\S+ digest=(sha256:[0-9a-f]{64}) .+"
+    else:
+        expected = set(engines)
+        prefix, suffix = "# image=", r" ref=\S+ digest=(sha256:[0-9a-f]{64}) platform=linux/arm64"
+    for line in header:
+        if not line.startswith(prefix):
+            continue
+        match = re.fullmatch(prefix + r"(\S+)" + suffix, line)
+        require(match and match[1] in expected, (path, line))
+        case, digest = match.groups()
+        expected.remove(case)
+        engine = case.split("/")[0]
+        key = "pg" + run if engine == "pggql" else engine + ("-tx" if tx else "")
+        require(images.setdefault(key, digest) == digest, (path, key, "inconsistent image digest"))
+    require(not expected, (path, "missing image records", expected))
+
+
 def check_shortest(path, run, header, lines):
-    if hashlib.sha256(path.read_bytes()).hexdigest() == LEGACY_SHORTEST[run]:
-        return
-    engines = ("pggql", "age", "neo4j") if run == "18" else ("pggql",)
-    for engine in engines:
-        images = [line for line in header if line.startswith(f"# image={engine} ")]
-        require(len(images) == 1 and re.search(
-            r" ref=\S+ digest=sha256:[a-f0-9]{64} platform=linux/arm64$", images[0]),
-            (path, engine, "image digest"))
     version = "18.7" if run == "18" else "19.0"
     require(any(line.startswith(f"# pggql: PostgreSQL {version} ") and line.endswith(" / pg_gql 1.0.1")
                 for line in header), (path, "pggql version"))
@@ -55,13 +73,16 @@ def check_shortest(path, run, header, lines):
         require("Neo4j 5.26.33" in lines, (path, "Neo4j version"))
 
 
-def records(directory, suite, warmup, trials):
+def records(directory, suite, warmup, trials, images):
     # The shortest-path driver includes both comparison engines in the PG18 file.
     fingerprint = None
     for run in (("18", "19") if suite == "shortest" else ("18", "19", "others")):
         path = directory / f"{suite}-{run}.csv"
         lines = path.read_text(encoding="utf-8").splitlines()
         header = [line for line in lines if line.startswith("#")]
+        legacy = suite == "shortest" and hashlib.sha256(path.read_bytes()).hexdigest() == LEGACY_SHORTEST[run]
+        if not legacy:
+            check_images(path, suite, run, header, images)
         settings = [line for line in header if "warmup=" in line]
         conditions = 12 if run == "others" else 6
         require(len(settings) == (conditions if suite == "transactions" else 1), path)
@@ -70,7 +91,8 @@ def records(directory, suite, warmup, trials):
                             "transaction_isolation=read committed"):
                 require(header.count("# " + setting) == 6, (path, setting))
         elif suite == "shortest":
-            check_shortest(path, run, header, lines)
+            if not legacy:
+                check_shortest(path, run, header, lines)
             mode = "compare" if run == "18" else "single"
             require({"width=16", "direction=out", "background=0", "reachable=0",
                      "bfs=auto", "layer_expand=auto", f"mode={mode}", "age_cache_probe=off"} <= set(settings[0].split()), path)
@@ -107,12 +129,12 @@ def records(directory, suite, warmup, trials):
             yield row
 
 
-def read_rows(directory):
+def read_rows(directory, images):
     rows = []
     for suite, (inputs, warmup, trials, cases) in SUITES.items():
         keys = set(product(range(1, inputs + 1), range(1, trials + 1)))
         groups = {key: {} for key in product(cases.split(), ENGINES)}
-        for row in records(directory, suite, warmup, trials):
+        for row in records(directory, suite, warmup, trials, images):
             require(row[0] == "sample" and len(row) == (5 if suite == "shortest" else 6), row)
             group = groups[row[2], row[1]]
             key = (1 if suite == "shortest" else int(row[3]), int(row[-2]))
@@ -131,9 +153,9 @@ def read_rows(directory):
     return rows
 
 
-def transaction_rows(directory):
+def transaction_rows(directory, images):
     rates, latency = {}, {}
-    for row in records(directory, "transactions", 120, 1200):
+    for row in records(directory, "transactions", 120, 1200, images):
         kind, engine, workload, clients, *values = row
         key = workload, int(clients), engine
         if kind == "rate":
@@ -184,7 +206,9 @@ def main():
     mode.add_argument("--write", action="store_true", help="update the two generated sections")
     parser.add_argument("--data", type=Path, default=RUN)
     args = parser.parse_args()
-    reads, tx = read_rows(args.data), transaction_rows(args.data)
+    images = {}
+    reads = read_rows(args.data, images)
+    tx = transaction_rows(args.data, images)
     for lang, path in (("en", ROOT / "README.md"), ("ja", ROOT / "README.ja.md")):
         original = text = path.read_text(encoding="utf-8")
         for name, labels, rows in (

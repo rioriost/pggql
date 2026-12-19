@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+ARG PG_IMAGE
+FROM pggql-transaction:pg18 AS java
+FROM ${PG_IMAGE}
+ARG PG
+USER root
+COPY --from=java /etc/java-17-openjdk/ /etc/java-17-openjdk/
+COPY --from=java /usr/lib/jvm/ /usr/lib/jvm/
+COPY --from=java /usr/share/java/postgresql.jar /usr/share/java/postgresql.jar
+ENV PATH="/usr/lib/jvm/java-17-openjdk-arm64/bin:${PATH}"
+COPY postgresql-${PG}-pggql_1.0.1-1_arm64.deb /tmp/pggql.deb
+RUN dpkg -i /tmp/pggql.deb && java -version && javac -version && sha256sum /usr/lib/postgresql/${PG}/lib/pg_gql.so /usr/share/java/postgresql.jar
+WORKDIR /workspace
+COPY test-container.sh tools/test-container.sh
+USER postgres
+ENTRYPOINT []

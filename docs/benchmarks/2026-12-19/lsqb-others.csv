@@ -1,0 +1,63 @@
+# LSQB projected-FK dataset suite=lsqb scale=0.1 queries=q1,q2,q4,q5 warmup=2 samples=6 cpus=2 memory=2g
+# archive=social-network-sf0.1-projected-fk.tar.zst sha256=20b08cfbc0b765bb066135a4c8d99367fb4f0d5c500a63b725e258dcb91b7005
+# pggql edge indexes: off
+# pggql join mode: default
+# pggql fixed cycle count: auto
+# pggql fixed leaf count: auto
+# vertices=424274 edges=1568605
+# q1 expected count=8773828
+# q2 expected count=82990
+# q4 expected count=784511
+# q5 expected count=1079722
+# image=age ref=pggql-age:pg18-age1.8.0 digest=sha256:096c3ef3d533cdb1228bcd9c4ccd97198dfa1cb9080f229d8928a19df9a95fbc platform=linux/arm64
+# image=neo4j ref=pggql-neo4j-bench:5.26.33 digest=sha256:5e8ed22986cbf54dd4207c9ed88c8f46b7a394400078e5e9cc35a5bde3a8219e platform=linux/arm64
+# age: PostgreSQL 18.7 (Debian 18.7-1.pgdg12+5) / AGE 1.8.0
+sample,age,q5,1,1,386.470
+sample,age,q4,1,1,424.173
+sample,age,q2,1,1,2536.728
+sample,age,q1,1,1,6264.623
+sample,age,q5,1,2,394.619
+sample,age,q4,1,2,376.721
+sample,age,q2,1,2,2778.661
+sample,age,q1,1,2,6775.777
+sample,age,q5,1,3,390.834
+sample,age,q4,1,3,397.775
+sample,age,q2,1,3,2584.760
+sample,age,q1,1,3,6340.185
+sample,age,q5,1,4,356.115
+sample,age,q4,1,4,357.666
+sample,age,q2,1,4,2823.710
+sample,age,q1,1,4,6677.590
+sample,age,q5,1,5,387.139
+sample,age,q4,1,5,373.230
+sample,age,q2,1,5,2786.548
+sample,age,q1,1,5,6296.644
+sample,age,q5,1,6,353.586
+sample,age,q4,1,6,368.860
+sample,age,q2,1,6,2753.494
+sample,age,q1,1,6,6210.556
+# neo4j: Neo4j 5.26.33
+sample,neo4j,q5,1,1,540.310
+sample,neo4j,q4,1,1,663.448
+sample,neo4j,q2,1,1,186.816
+sample,neo4j,q1,1,1,601.978
+sample,neo4j,q5,1,2,633.100
+sample,neo4j,q4,1,2,598.753
+sample,neo4j,q2,1,2,170.346
+sample,neo4j,q1,1,2,486.474
+sample,neo4j,q5,1,3,505.689
+sample,neo4j,q4,1,3,630.612
+sample,neo4j,q2,1,3,183.214
+sample,neo4j,q1,1,3,580.432
+sample,neo4j,q5,1,4,590.296
+sample,neo4j,q4,1,4,723.139
+sample,neo4j,q2,1,4,159.509
+sample,neo4j,q1,1,4,453.955
+sample,neo4j,q5,1,5,474.638
+sample,neo4j,q4,1,5,600.928
+sample,neo4j,q2,1,5,165.362
+sample,neo4j,q1,1,5,528.903
+sample,neo4j,q5,1,6,553.337
+sample,neo4j,q4,1,6,703.601
+sample,neo4j,q2,1,6,213.059
+sample,neo4j,q1,1,6,542.168

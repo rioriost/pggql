@@ -2,7 +2,7 @@
 
 [日本語](engine_comparison_ja.md)
 
-> The [current benchmark tables](../README.md#-performance--benchmarks) are generated from the [recorded driver results](benchmarks/2026-12-17/). The experiments below used earlier builds, settings and data. Compare only within each experiment.
+> The [current benchmark tables](../README.md#-performance--benchmarks) are generated from the [recorded driver results](benchmarks/2026-12-19/). The experiments below used earlier builds, settings and data. Compare only within each experiment.
 
 On Apple Silicon with Apple Container running:
 
@@ -1784,4 +1784,4 @@ scaling result for other RLS policies or graph shapes.
 
 ## Current comparison scope
 
-The earlier Phase 3 summary mixed case names and measurements from different runs. See the [reproducible run](benchmarks/2026-12-17/) for the complete comparison. In the current planner, `emit_unrolled_paths` handles eligible directed patterns with a bound of one or two hops, a fixed start and no requested node or edge ID lists. `gql.query` has a planner support function. Read benchmarks disable PostgreSQL parallel query workers, so they do not quantify parallel speedup.
+The earlier Phase 3 summary mixed case names and measurements from different runs. See the [reproducible run](benchmarks/2026-12-19/) for the complete comparison. In the current planner, `emit_unrolled_paths` handles eligible directed patterns with a bound of one or two hops, a fixed start and no requested node or edge ID lists. `gql.query` has a planner support function. Read benchmarks disable PostgreSQL parallel query workers, so they do not quantify parallel speedup.
