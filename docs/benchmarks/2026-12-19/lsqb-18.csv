@@ -10,29 +10,29 @@
 # q2 expected count=82990
 # q4 expected count=784511
 # q5 expected count=1079722
-# image=pggql ref=pggql-fixed-kz8:pg18 digest=sha256:aadd12965b23583ce853ef5b4b67fb4baf6fa45200a65ea3961e8afb2c1698d0 platform=linux/arm64
+# image=pggql ref=pggql-8ee6dc7:pg18 digest=sha256:96a1a3c70ea8d90755626849944877e39221dd67244700a727aa5cc50fa7ef76 platform=linux/arm64
 # pggql: PostgreSQL 18.7 (Debian 18.7-1.pgdg12+5) / pg_gql 1.0.1
-sample,pggql,q5,1,1,79.584
-sample,pggql,q4,1,1,71.642
-sample,pggql,q2,1,1,107.295
-sample,pggql,q1,1,1,118.975
-sample,pggql,q5,1,2,87.406
-sample,pggql,q4,1,2,58.141
-sample,pggql,q2,1,2,64.585
-sample,pggql,q1,1,2,85.617
-sample,pggql,q5,1,3,52.021
-sample,pggql,q4,1,3,65.017
-sample,pggql,q2,1,3,45.939
-sample,pggql,q1,1,3,71.075
-sample,pggql,q5,1,4,36.542
-sample,pggql,q4,1,4,40.020
-sample,pggql,q2,1,4,31.292
-sample,pggql,q1,1,4,57.831
-sample,pggql,q5,1,5,37.151
-sample,pggql,q4,1,5,43.655
-sample,pggql,q2,1,5,35.222
-sample,pggql,q1,1,5,65.716
-sample,pggql,q5,1,6,47.438
-sample,pggql,q4,1,6,40.341
-sample,pggql,q2,1,6,39.902
-sample,pggql,q1,1,6,64.543
+sample,pggql,q5,1,1,33.446
+sample,pggql,q4,1,1,35.882
+sample,pggql,q2,1,1,31.079
+sample,pggql,q1,1,1,39.477
+sample,pggql,q5,1,2,32.538
+sample,pggql,q4,1,2,36.111
+sample,pggql,q2,1,2,31.673
+sample,pggql,q1,1,2,41.287
+sample,pggql,q5,1,3,31.643
+sample,pggql,q4,1,3,35.540
+sample,pggql,q2,1,3,30.514
+sample,pggql,q1,1,3,39.523
+sample,pggql,q5,1,4,31.379
+sample,pggql,q4,1,4,35.962
+sample,pggql,q2,1,4,31.903
+sample,pggql,q1,1,4,41.525
+sample,pggql,q5,1,5,32.485
+sample,pggql,q4,1,5,36.710
+sample,pggql,q2,1,5,30.971
+sample,pggql,q1,1,5,40.074
+sample,pggql,q5,1,6,33.129
+sample,pggql,q4,1,6,36.235
+sample,pggql,q2,1,6,30.411
+sample,pggql,q1,1,6,40.845

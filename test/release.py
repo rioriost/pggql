@@ -4,6 +4,7 @@
 import json
 from pathlib import Path
 import runpy
+import shutil
 import tempfile
 import unittest
 from zipfile import ZipFile
@@ -29,6 +30,51 @@ class Distribution(unittest.TestCase):
         for bad in (headers[1:], [headers[1]] + headers[1:], [other] + headers[1:]):
             with self.assertRaises(ValueError):
                 check_images(tx, "transactions", "18", bad, images_used)
+
+    def test_benchmark_metadata(self):
+        report = runpy.run_path("tools/report-benchmarks.py")
+
+        def validate(directory):
+            used = {}
+            self.assertEqual(len(report["read_rows"](directory, used)), 22)
+            self.assertEqual(len(report["transaction_rows"](directory, used)), 6)
+
+        # Only the original December 17 shortest-path files omit image information.
+        validate(report["RUN"].parent / "2026-12-17")
+        with tempfile.TemporaryDirectory() as work:
+            directory = Path(work)
+            for source in report["RUN"].glob("*.csv"):
+                shutil.copyfile(source, directory / source.name)
+            validate(directory)
+            for name, good, bad in (
+                ("patterns-18", "width=16", "width=19"),
+                ("snb-others", "SF0.1", "SF0.3"),
+                ("snb-19", "parameters=8", "parameters=2"),
+                ("lsqb-19", "join mode: default", "join mode: hash-preferred"),
+                ("analytics-18", "edge indexes: off", "edge indexes: covering"),
+                ("analytics-19", "scale=0.1", "scale=1.0"),
+                ("analytics-19", " sha256=", " sha256=0"),
+                ("snb-18", "# pggql: PostgreSQL", "# pggql: PostgreSQL 19.0 / pg_gql 1.0.1\n# pggql: PostgreSQL"),
+                ("lsqb-others", "q1 expected count=8773828", "q1 expected count=0"),
+                ("analytics-19", "forum_replies expected rows=20", "forum_replies expected rows=19"),
+                ("transactions-others", "Neo4j 5.26.33\n", ""),
+                ("transactions-18", "shared_buffers=128MB", "shared_buffers=256MB"),
+                ("transactions-others", "age 1.8.0 / JDBC", "age 1.8.8 / JDBC"),
+                ("transactions-18", "transaction_isolation=read committed", "transaction_isolation=serializable"),
+                ("transactions-19", "samples=1200", "samples=1200 profile=on"),
+                ("transactions-19", "rate,pggql,write,1,", "rate,pggql,write,4,"),
+                ("shortest-18", "chain_any,1,", "chain_any,2,"),
+            ):
+                with self.subTest(name=name, bad=bad):
+                    path = directory / (name + ".csv")
+                    original = path.read_text()
+                    self.assertIn(good, original)
+                    path.write_text(original.replace(good, bad, 1))
+                    try:
+                        with self.assertRaises(ValueError):
+                            validate(directory)
+                    finally:
+                        path.write_text(original)
 
     def test_tags(self):
         detect = images["detect_pggql_version"]

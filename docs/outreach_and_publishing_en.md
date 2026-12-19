@@ -2,106 +2,95 @@
 
 **[English](outreach_and_publishing_en.md)** | **[日本語](outreach_and_publishing_ja.md)**
 
-This guide provides step-by-step instructions and ready-to-use templates for registering and announcing **`pggql`** across the PostgreSQL extension ecosystem.
+**Release status.** [1.0.0](https://github.com/rioriost/pggql/releases/tag/pggql-1.0.0) is the previous public release. This checklist prepares 1.0.1. The version in [META.json](../META.json) describes the candidate and does not establish availability on any registry.
 
----
+## Release on GitHub
 
-## 1. Registering on PGXN (PostgreSQL Extension Network)
+1. Review the [upgrade notes](../README.md#updating-existing-databases-to-101) and [changelog](../CHANGELOG.md), especially the change to SELECT grouping. Confirm the release version and date in the changelog and [citation metadata](../CITATION.cff) before tagging.
+2. Verify that CI, Security Audit and Release Gate succeeded on the exact commit to be tagged. Check the Clang and CodeQL counts in the audit log. A manual run on a branch skips publication.
+3. Use **`pggql-1.0.1`** as the sole release tag for this version. The Debian download links, source archives and announcement below use that name. Pushing the tag triggers [Release Gate](../.github/workflows/release.yml), which publishes the GitHub release after validation.
+4. After publication, check the tag's commit and download the release assets from a clean checkout of that tag. Verify the checksums and the contents of the PGXN ZIP before redistributing it.
 
-Repository manifest: [`META.json`](../META.json)
-Archive builder: [`tools/build-pgxn-archive.sh`](../tools/build-pgxn-archive.sh) (`make dist-pgxn`)
-
-### Steps
-1. Request a PGXN Manager account at **<https://manager.pgxn.org/account/register>** (if not already registered).
-2. Build the PGXN distribution zip archive locally (or download `pggql-<version>.zip` from GitHub Releases):
-   ```bash
-   make dist-pgxn
-   ```
-3. Upload `pggql-1.0.0.zip` via **<https://manager.pgxn.org/upload>** or via CLI:
-   ```bash
-   pgxn_release --username <your-pgxn-user> pggql-1.0.0.zip
-   ```
-4. Once indexed, users worldwide can install `pggql` via:
-   ```bash
-   pgxn install pggql
-   ```
-
----
-
-## 2. Publishing to Trunk (`pgt.dev`)
-
-Repository manifest: [`Trunk.toml`](../Trunk.toml)
-
-### Steps
-1. Sign in at **<https://pgt.dev>** with your GitHub account and generate an API token.
-2. Build and publish the extension package:
-   ```bash
-   trunk build
-   trunk publish pg_gql --version 1.0.0
-   ```
-
----
-
-## 3. PostgreSQL Official News (`postgresql.org`) & `pgsql-announce`
-
-PostgreSQL Official News (**<https://www.postgresql.org/account/news/>**) and the **`pgsql-announce@lists.postgresql.org`** mailing list are the primary announcement channels read by DBAs, extension packagers (PGDG `apt.postgresql.org` / `yum.postgresql.org`), and cloud providers.
-
-### Copy-Paste Draft for PostgreSQL News / `pgsql-announce`
-
-**Title:**
-```text
-pggql 1.0.0 Released: Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 & 19
+```bash
+set -eu
+tag=pggql-1.0.1
+base="https://github.com/rioriost/pggql/releases/download/$tag"
+for asset in "$tag.zip" "$tag.tar.gz" \
+    postgresql-18-pggql_1.0.1-1_amd64.deb postgresql-19-pggql_1.0.1-1_amd64.deb
+do
+    curl -fLO "$base/$asset"
+    curl -fLO "$base/$asset.sha256"
+    sha256sum -c "$asset.sha256"
+done
+python3 tools/check-distribution.py "$tag.zip" 1.0.1
 ```
 
-**Body:**
-```text
-We are pleased to announce the release of pggql (pg_gql) 1.0.0, an open-source (MIT License) PostgreSQL extension that embeds a native ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) property graph storage and query execution engine directly inside PostgreSQL 18 and 19.
+## Verify Docker Hub publication
 
-Key Highlights:
-* ISO GQL support includes open and closed graphs. See the feature matrix for syntax flags, execution limits and test evidence.
-* PostgreSQL-Native Storage & Execution: Built on dedicated Node and Edge Table Access Methods (Table AM), versioned chunk-v2 varint-compressed adjacency lists, a cost-based graph query optimizer, parallel CustomScan operators, and bidirectional B-Tree Breadth-First Search (BFS).
-* Enterprise Security & ACID Governance: Runs under caller privileges (SECURITY INVOKER) with native PostgreSQL MVCC, WAL crash recovery, and full Row-Level Security (RLS) enforcement across graph pattern matching and shortest-path traversal.
-* Lean models cover selected semantics and optimizations. CI runs generated SQL checks on both PostgreSQL versions.
-* Multi-Arch Docker Hub & Binary Packages: Official linux/amd64 and linux/arm64 images for PostgreSQL 18 and 19 are available at docker.io/rioriost/pggql alongside Debian (.deb), PGXN, and Homebrew packages.
+[Docker Hub Publish](../.github/workflows/docker-publish.yml) runs after the GitHub release. If `DOCKERHUB_TOKEN` is absent the workflow can succeed with the push skipped. Confirm that both push jobs ran, then inspect the registry.
 
-Links:
-* GitHub Repository: https://github.com/rioriost/pggql
-* Docker Hub: https://hub.docker.com/r/rioriost/pggql
-* Release Notes & Packages: https://github.com/rioriost/pggql/releases/tag/pggql-1.0.0
-* License: MIT
+```bash
+set -eu
+for pg in 18 19; do
+    docker buildx imagetools inspect "rioriost/pggql:1.0.1-pg$pg"
+    docker buildx imagetools inspect "rioriost/pggql:pg$pg"
+done
+docker buildx imagetools inspect rioriost/pggql:latest
 ```
 
----
+Check for both `linux/amd64` and `linux/arm64` in each manifest. Compare each versioned digest with the corresponding digest in the publication job summary. At publication, `pg18` and `latest` should match `1.0.1-pg18`, and `pg19` should match `1.0.1-pg19`. Update the [Docker Hub overview](dockerhub_overview.md) once the new tags are visible.
 
-## 4. Submitting to `awesome-postgres` & PostgreSQL Wiki
+## Distribute through package managers
 
-### `dhamaniasad/awesome-postgres` Pull Request Entry
-Add under the **Extensions** section of <https://github.com/dhamaniasad/awesome-postgres>:
+- **PGXN.** Use a [PGXN Manager account](https://manager.pgxn.org/account/register) to [upload](https://manager.pgxn.org/upload) the verified `pggql-1.0.1.zip`. For a local rehearsal, run `make dist-pgxn` in a clean checkout. After indexing, test `pgxn install pggql` and check the installed version in a fresh database.
+- **Trunk.** The [manifest](../Trunk.toml) targets PostgreSQL 18 on Linux amd64. Verify that [the registry](https://pgt.dev) accepts the build and test the package before announcing its availability.
+- **Homebrew.** The [stable formula](../packaging/homebrew/pggql.rb) still targets 1.0.0. Once the release tarball is public and verified, update its URL to the `pggql-1.0.1.tar.gz` release asset, add the SHA-256 of that exact file, and update the formula version and test expectation together. Build and test on PostgreSQL 18 before updating the Homebrew instructions in both READMEs.
+
+Check a fresh installation for each channel. Both columns should return `1.0.1`.
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_gql;
+SELECT extversion, gql.version() FROM pg_extension WHERE extname = 'pg_gql';
+```
+
+## Announcement draft
+
+Use this draft for [PostgreSQL News](https://www.postgresql.org/account/news/) or `pgsql-announce@lists.postgresql.org` after verifying the GitHub release. Mention other channels only after checking the published version.
+
+```text
+pggql 1.0.1 released for PostgreSQL 18 and 19
+```
+
+```text
+pggql 1.0.1 is available for PostgreSQL 18 and 19. The pg_gql extension
+stores property graphs in PostgreSQL and implements a subset of ISO GQL.
+This release expands support for typed paths, aggregates and assignments.
+
+Before upgrading, review SELECT grouping. Without GROUP BY or with
+GROUP BY (), aggregates now run per input row by default. The upgrade
+guide describes the compatibility setting, how to check stored numeric
+expressions and how to revalidate closed graphs.
+
+Release files and checksums
+https://github.com/rioriost/pggql/releases/tag/pggql-1.0.1
+
+Installation and upgrade guide
+https://github.com/rioriost/pggql/blob/pggql-1.0.1/README.md#updating-existing-databases-to-101
+
+Supported features and limits
+https://github.com/rioriost/pggql/blob/pggql-1.0.1/docs/phase_2_features_en.md
+```
+
+## Community listings and demos
+
+Suggested entry for [awesome-postgres](https://github.com/dhamaniasad/awesome-postgres) or the PostgreSQL wiki.
 
 ```markdown
-- [pggql](https://github.com/rioriost/pggql) - Native ISO/IEC 39075:2024 (GQL) property graph database engine for PostgreSQL 18 & 19 with dedicated Node/Edge Table AMs, bidirectional BFS, Row-Level Security, and Lean 4 formal verification.
+- [pggql](https://github.com/rioriost/pggql) adds property graph storage and a subset of ISO GQL to PostgreSQL 18 and 19.
 ```
 
----
+For a demo, describe the node and edge table access methods, compressed adjacency lists and bidirectional shortest-path search. Link to the [benchmark conditions](../README.md) and explain which semantics are covered by the [Lean models](../formal/). Once the image is verified, export a password as `POSTGRES_PASSWORD` and try the PostgreSQL 18 build locally.
 
-## 5. Community Launch Template (`Show HN` / `r/PostgreSQL`)
-
-**Title:**
-```text
-Show HN: pggql – Native ISO/IEC 39075:2024 (GQL) Graph Engine for PostgreSQL 18 & 19, verified in Lean 4
+```bash
+docker run -d --name pggql -e POSTGRES_PASSWORD -p 127.0.0.1:5432:5432 rioriost/pggql:1.0.1-pg18
 ```
-
-**Summary Points:**
-1. **Why we built `pggql`**: Existing graph approaches either require running a separate database (Neo4j) or rely on openCypher translation over JSONB (Apache AGE). With ISO/IEC 39075:2024 (GQL) standardized as the official international graph query language, `pggql` brings native ISO GQL execution directly into PostgreSQL 18 and 19.
-2. **How it works under the hood**:
-   - Dedicated Node (`gql_node`) and Edge (`gql_edge`) Table Access Methods (Table AM)
-   - `chunk-v2` varint delta-compressed adjacency lists + out-of-line delta compaction
-   - Bidirectional B-Tree BFS and parallel `CustomScan` operators
-   - Full Row-Level Security (`RLS`) integration on nodes and edges
-3. **Formal Verification**:
-   - Lean 4 proofs (`formal/PggqlSpec`, zero `sorry`) for ISO GQL pattern matching, path modes, optimizer equivalence, and RLS commutativity
-   - Frama-C WP + Z3 and CBMC proofs for the C binary varint codec
-4. **Try it in 10 seconds**:
-   ```bash
-   docker run -d --name pggql -e POSTGRES_PASSWORD=postgres -p 5432:5432 rioriost/pggql:latest
-   ```

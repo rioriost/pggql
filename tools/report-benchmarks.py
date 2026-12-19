@@ -63,14 +63,86 @@ def check_images(path, suite, run, header, images):
     require(not expected, (path, "missing image records", expected))
 
 
-def check_shortest(path, run, header, lines):
-    version = "18.7" if run == "18" else "19.0"
-    require(any(line.startswith(f"# pggql: PostgreSQL {version} ") and line.endswith(" / pg_gql 1.0.1")
-                for line in header), (path, "pggql version"))
-    if run == "18":
-        require(any(line.startswith("# age: PostgreSQL 18.7 ") and line.endswith(" / AGE 1.8.0")
-                    for line in header), (path, "AGE version"))
-        require("Neo4j 5.26.33" in lines, (path, "Neo4j version"))
+def check_read_settings(path, suite, run, header, warmup, trials):
+    # Verify the fixture and tuning as well as how many samples were taken.
+    timing = f"warmup={warmup} samples={trials} cpus=2 memory=2g"
+    inputs, _, _, cases = SUITES[suite]
+    options = []
+    if suite == "shortest":
+        mode = "compare" if run == "18" else "single"
+        expected = (f"# width=16 {timing} bfs=auto mode={mode} direction=out background=0 "
+                    "reachable=0 age_cache_probe=off layer_expand=auto")
+    elif suite == "patterns":
+        expected = f"# read patterns width=16 inputs={inputs} {timing}"
+        require("# vertices=2112 link=6720 close=256" in header, path)
+    elif suite == "snb":
+        expected = f"# SNB Interactive v1 SF0.1 read subset suite=core parameters={inputs} {timing}"
+        require("# persons=1528 knows=14073 messages=286744" in header, path)
+        options = ["# pggql edge indexes: off"]
+    else:
+        queries = ",".join(cases.split())
+        expected = f"# LSQB projected-FK dataset suite={suite} scale=0.1 queries={queries} {timing}"
+        require("# vertices=424274 edges=1568605" in header, path)
+        # A timing for a different answer is not comparable, even for the same fixture.
+        answers = ((8773828, 82990, 784511, 1079722) if suite == "lsqb" else (96, 20))
+        unit = "count" if suite == "lsqb" else "rows"
+        expected_answers = [f"# {case} expected {unit}={value}" for case, value in zip(cases.split(), answers)]
+        require([h for h in header if " expected " in h] == expected_answers, (path, "answer checks"))
+        options = ["# pggql edge indexes: off", "# pggql join mode: default",
+                   "# pggql fixed cycle count: auto", "# pggql fixed leaf count: auto"]
+        # The comparison-only driver can print this option but never applies it.
+        stats = "# pggql label statistics target: 2000"
+        if run != "others" or stats in header:
+            options.append(stats)
+    settings = [line for line in header if "warmup=" in line]
+    require(settings == [expected], (path, "read settings", settings))
+    actual = [line for line in header if line.startswith("# pggql ") and ":" in line]
+    require(sorted(actual) == sorted(options), (path, "pggql read options", actual))
+
+
+def check_read_versions(path, suite, run, header, lines):
+    expected = []
+    if run != "others":
+        expected.append(("pggql", "18.7" if run == "18" else "19.0", "pg_gql 1.0.1"))
+    if run == "others" or (suite == "shortest" and run == "18"):
+        expected.append(("age", "18.7", "AGE 1.8.0"))
+        prefix = "Neo4j " if suite == "shortest" else "# neo4j: Neo4j "
+        require([line for line in lines if line.startswith(prefix)] == [prefix + "5.26.33"],
+                (path, "Neo4j version"))
+    for engine, version, extension in expected:
+        versions = [line for line in header if line.startswith(f"# {engine}: ")]
+        require(len(versions) == 1 and versions[0].startswith(f"# {engine}: PostgreSQL {version} ") and
+                versions[0].endswith(" / " + extension), (path, engine, "server version"))
+
+
+def check_transaction_cases(path, run, lines, warmup, trials):
+    # Each case uses a fresh server. A correct version or durability flag in
+    # another case must not mask a missing or inconsistent setting here.
+    starts = [i for i, line in enumerate(lines) if line.startswith("# case=")]
+    for start, end in zip(starts, starts[1:] + [len(lines)]):
+        case = lines[start].split()[1].removeprefix("case=")
+        require(lines[start].split()[4:] == ["cpus=2", "memory=2g", f"warmup={warmup}", f"samples={trials}"],
+                (path, case, "transaction settings"))
+        block = lines[start + 1:end]
+        header = [line for line in block if line.startswith("# ")]
+        neo = case.startswith("neo4j/")
+        versions = [line for line in block if line.startswith("Neo4j ")]
+        require(versions == (["Neo4j 5.26.33"] if neo else []), (path, case, "Neo4j version"))
+        if neo:
+            require(len(header) == 1 and header[0].startswith("# Bolt driver "), (path, case, "Bolt version"))
+        else:
+            version = "19.0" if run == "19" else "18.7"
+            extension = "age 1.8.0" if run == "others" else "pg_gql 1.0.1"
+            versions = [line for line in header if line.startswith("# PostgreSQL ")]
+            require(len(versions) == 1 and versions[0].startswith(f"# PostgreSQL {version} ") and
+                    f" / {extension} / JDBC " in versions[0], (path, case, "server version"))
+            for setting in ("fsync=on", "synchronous_commit=on", "full_page_writes=on",
+                            "autovacuum=on", "shared_buffers=128MB", "transaction_isolation=read committed"):
+                prefix = "# " + setting.split("=")[0] + "="
+                require([h for h in header if h.startswith(prefix)] == ["# " + setting], (path, case, setting))
+        rows = [line for line in block if line.startswith(("rate,", "latency,"))]
+        require(rows and all(line.split(",", 4)[1:4] == case.split("/") for line in rows),
+                (path, case, "transaction rows"))
 
 
 def records(directory, suite, warmup, trials, images):
@@ -83,33 +155,21 @@ def records(directory, suite, warmup, trials, images):
         legacy = suite == "shortest" and hashlib.sha256(path.read_bytes()).hexdigest() == LEGACY_SHORTEST[run]
         if not legacy:
             check_images(path, suite, run, header, images)
-        settings = [line for line in header if "warmup=" in line]
-        conditions = 12 if run == "others" else 6
-        require(len(settings) == (conditions if suite == "transactions" else 1), path)
         if suite == "transactions":
-            for setting in ("fsync=on", "synchronous_commit=on", "full_page_writes=on",
-                            "transaction_isolation=read committed"):
-                require(header.count("# " + setting) == 6, (path, setting))
-        elif suite == "shortest":
-            if not legacy:
-                check_shortest(path, run, header, lines)
-            mode = "compare" if run == "18" else "single"
-            require({"width=16", "direction=out", "background=0", "reachable=0",
-                     "bfs=auto", "layer_expand=auto", f"mode={mode}", "age_cache_probe=off"} <= set(settings[0].split()), path)
+            check_transaction_cases(path, run, lines, warmup, trials)
         else:
-            inputs = {line for line in header if line.startswith(("# archive=", "# fixture="))}
-            require(inputs and (fingerprint is None or fingerprint == inputs), (path, "input hashes"))
-            fingerprint = inputs
-        for line in settings:
-            require({f"warmup={warmup}", f"samples={trials}", "cpus=2", "memory=2g"} <= set(line.split()), line)
-        if suite in ("lsqb", "analytics") and run != "others":
-            require("# pggql label statistics target: 2000" in header, path)
-        if suite != "shortest":
-            version = "PostgreSQL 19.0 " if run == "19" else "PostgreSQL 18.7 "
-            extension = "age 1.8.0" if run == "others" else "pg_gql 1.0.1"
-            require(any(version in line and extension in line.lower() for line in header), path)
-            if run == "others" and suite != "transactions":
-                require("# neo4j: Neo4j 5.26.33" in header, path)
+            check_read_settings(path, suite, run, header, warmup, trials)
+            if not legacy:
+                check_read_versions(path, suite, run, header, lines)
+            if suite != "shortest":
+                inputs = sorted(line for line in header if line.startswith(("# archive=", "# fixture=")))
+                count = {"patterns": 4, "snb": 2, "lsqb": 1, "analytics": 1}[suite]
+                kind = "fixture" if suite == "patterns" else "archive"
+                require(len(inputs) == len(set(inputs)) == count and
+                        all(re.fullmatch(r"# " + kind + r"=\S+ sha256=[0-9a-f]{64}", line) for line in inputs),
+                        (path, "input hashes"))
+                require(fingerprint is None or fingerprint == inputs, (path, "inconsistent input hashes"))
+                fingerprint = inputs
         for row in csv.reader(line for line in lines if not line.startswith("#")):
             if not row or row == ["Neo4j 5.26.33"]:
                 continue

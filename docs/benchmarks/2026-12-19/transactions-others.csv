@@ -11,12 +11,12 @@ server started
 # autovacuum=on
 # shared_buffers=128MB
 # transaction_isolation=read committed
-rate,age,write,1,0,1200,0,0,5.587521,214.76,214.76
-latency,age,write,1,insert,1200,0.394,0.640
-latency,age,write,1,update,1200,0.245,0.392
-latency,age,write,1,delete,1200,1.275,1.875
-latency,age,write,1,commit,1200,3.717,4.810
-latency,age,write,1,write_tx,1200,5.603,7.089
+rate,age,write,1,0,1200,0,0,5.791853,207.19,207.19
+latency,age,write,1,insert,1200,0.459,0.859
+latency,age,write,1,update,1200,0.293,0.641
+latency,age,write,1,delete,1200,1.369,1.836
+latency,age,write,1,commit,1200,3.996,5.170
+latency,age,write,1,write_tx,1200,6.124,7.764
 waiting for server to shut down.... done
 server stopped
 # case=age/write/4 image=pggql-transaction:pg18-age1.8.0 digest=sha256:1e214cedf07e4a1a6e59781524de0f2a9dec28e1d86bc8d401654bee0f02e842 cpus=2 memory=2g warmup=120 samples=1200
@@ -29,12 +29,12 @@ server started
 # autovacuum=on
 # shared_buffers=128MB
 # transaction_isolation=read committed
-rate,age,write,4,0,4800,0,0,10.244653,468.54,468.54
-latency,age,write,4,insert,4800,1.098,2.487
-latency,age,write,4,update,4800,1.115,2.750
-latency,age,write,4,delete,4800,2.942,31.245
-latency,age,write,4,commit,4800,27.670,35.032
-latency,age,write,4,write_tx,4800,33.544,39.183
+rate,age,write,4,0,4800,0,0,10.292231,466.37,466.37
+latency,age,write,4,insert,4800,1.083,2.608
+latency,age,write,4,update,4800,1.128,2.294
+latency,age,write,4,delete,4800,3.256,30.045
+latency,age,write,4,commit,4800,26.593,35.064
+latency,age,write,4,write_tx,4800,32.393,38.803
 waiting for server to shut down.... done
 server stopped
 # case=age/write/8 image=pggql-transaction:pg18-age1.8.0 digest=sha256:1e214cedf07e4a1a6e59781524de0f2a9dec28e1d86bc8d401654bee0f02e842 cpus=2 memory=2g warmup=120 samples=1200
@@ -47,12 +47,12 @@ server started
 # autovacuum=on
 # shared_buffers=128MB
 # transaction_isolation=read committed
-rate,age,write,8,0,9600,0,0,20.585765,466.34,466.34
-latency,age,write,8,insert,9600,2.894,11.294
-latency,age,write,8,update,9600,2.289,5.985
-latency,age,write,8,delete,9600,5.448,35.349
-latency,age,write,8,commit,9600,42.184,46.923
-latency,age,write,8,write_tx,9600,46.156,51.614
+rate,age,write,8,0,9600,0,0,20.841224,460.63,460.63
+latency,age,write,8,insert,9600,2.931,8.646
+latency,age,write,8,update,9600,2.250,6.124
+latency,age,write,8,delete,9600,5.587,35.833
+latency,age,write,8,commit,9600,42.507,47.714
+latency,age,write,8,write_tx,9600,46.675,52.053
 waiting for server to shut down.... done
 server stopped
 # case=age/mixed/1 image=pggql-transaction:pg18-age1.8.0 digest=sha256:1e214cedf07e4a1a6e59781524de0f2a9dec28e1d86bc8d401654bee0f02e842 cpus=2 memory=2g warmup=120 samples=1200
@@ -65,14 +65,14 @@ server started
 # autovacuum=on
 # shared_buffers=128MB
 # transaction_isolation=read committed
-rate,age,mixed,1,900,300,0,0,1.468040,817.42,204.35
-latency,age,mixed,1,read,900,0.234,0.426
-latency,age,mixed,1,insert,300,0.252,0.581
-latency,age,mixed,1,update,300,0.186,0.528
-latency,age,mixed,1,delete,300,1.369,1.831
-latency,age,mixed,1,commit,1200,3.140,3.561
-latency,age,mixed,1,read_tx,900,0.304,0.670
-latency,age,mixed,1,write_tx,300,5.251,7.078
+rate,age,mixed,1,900,300,0,0,1.510023,794.69,198.67
+latency,age,mixed,1,read,900,0.311,0.994
+latency,age,mixed,1,insert,300,0.261,0.431
+latency,age,mixed,1,update,300,0.224,0.504
+latency,age,mixed,1,delete,300,1.339,1.724
+latency,age,mixed,1,commit,1200,3.179,4.033
+latency,age,mixed,1,read_tx,900,0.445,1.153
+latency,age,mixed,1,write_tx,300,5.377,7.055
 waiting for server to shut down.... done
 server stopped
 # case=age/mixed/4 image=pggql-transaction:pg18-age1.8.0 digest=sha256:1e214cedf07e4a1a6e59781524de0f2a9dec28e1d86bc8d401654bee0f02e842 cpus=2 memory=2g warmup=120 samples=1200
@@ -85,14 +85,14 @@ server started
 # autovacuum=on
 # shared_buffers=128MB
 # transaction_isolation=read committed
-rate,age,mixed,4,3600,1200,0,0,2.742881,1749.99,437.50
-latency,age,mixed,4,read,3600,0.184,1.410
-latency,age,mixed,4,insert,1200,0.236,1.237
-latency,age,mixed,4,update,1200,0.820,1.731
-latency,age,mixed,4,delete,1200,3.067,33.152
-latency,age,mixed,4,commit,4800,6.167,30.804
-latency,age,mixed,4,read_tx,3600,0.318,2.286
-latency,age,mixed,4,write_tx,1200,34.141,40.482
+rate,age,mixed,4,3600,1200,0,0,2.685353,1787.47,446.87
+latency,age,mixed,4,read,3600,0.152,1.411
+latency,age,mixed,4,insert,1200,0.253,1.283
+latency,age,mixed,4,update,1200,0.915,1.219
+latency,age,mixed,4,delete,1200,3.183,32.865
+latency,age,mixed,4,commit,4800,6.210,32.054
+latency,age,mixed,4,read_tx,3600,0.364,2.251
+latency,age,mixed,4,write_tx,1200,34.456,39.840
 waiting for server to shut down.... done
 server stopped
 # case=age/mixed/8 image=pggql-transaction:pg18-age1.8.0 digest=sha256:1e214cedf07e4a1a6e59781524de0f2a9dec28e1d86bc8d401654bee0f02e842 cpus=2 memory=2g warmup=120 samples=1200
@@ -105,73 +105,73 @@ server started
 # autovacuum=on
 # shared_buffers=128MB
 # transaction_isolation=read committed
-rate,age,mixed,8,7200,2400,0,0,5.471736,1754.47,438.62
-latency,age,mixed,8,read,7200,1.217,4.681
-latency,age,mixed,8,insert,2400,0.396,3.407
-latency,age,mixed,8,update,2400,1.344,4.269
-latency,age,mixed,8,delete,2400,5.389,33.874
-latency,age,mixed,8,commit,9600,13.603,43.415
-latency,age,mixed,8,read_tx,7200,2.052,7.409
-latency,age,mixed,8,write_tx,2400,45.176,50.648
+rate,age,mixed,8,7200,2400,0,0,5.362368,1790.25,447.56
+latency,age,mixed,8,read,7200,1.231,4.266
+latency,age,mixed,8,insert,2400,0.656,3.457
+latency,age,mixed,8,update,2400,1.103,2.910
+latency,age,mixed,8,delete,2400,4.845,34.451
+latency,age,mixed,8,commit,9600,13.442,43.333
+latency,age,mixed,8,read_tx,7200,2.104,6.432
+latency,age,mixed,8,write_tx,2400,45.760,51.333
 waiting for server to shut down.... done
 server stopped
 # case=neo4j/write/1 image=docker.io/library/neo4j:5.26.33-community digest=sha256:51d0314ef86074f519003da8dd4daaa9fff72b8479672b742d7cab7f3064e3ed cpus=2 memory=2g warmup=120 samples=1200
 Neo4j 5.26.33
 # Bolt driver 5.28.15-9f26e645adfe41a29ff83deec20e3c1fa8f24cf4 / Java 21.0.13+9-LTS
-rate,neo4j,write,1,0,1200,0,0,4.102003,292.54,292.54
-latency,neo4j,write,1,insert,1200,1.527,3.042
-latency,neo4j,write,1,update,1200,1.067,3.837
-latency,neo4j,write,1,delete,1200,1.027,2.567
-latency,neo4j,write,1,commit,1200,3.663,5.650
-latency,neo4j,write,1,write_tx,1200,7.374,10.226
+rate,neo4j,write,1,0,1200,0,0,3.102425,386.79,386.79
+latency,neo4j,write,1,insert,1200,1.285,2.329
+latency,neo4j,write,1,update,1200,1.028,3.140
+latency,neo4j,write,1,delete,1200,0.946,2.405
+latency,neo4j,write,1,commit,1200,2.830,4.799
+latency,neo4j,write,1,write_tx,1200,6.402,9.584
 # case=neo4j/write/4 image=docker.io/library/neo4j:5.26.33-community digest=sha256:51d0314ef86074f519003da8dd4daaa9fff72b8479672b742d7cab7f3064e3ed cpus=2 memory=2g warmup=120 samples=1200
 Neo4j 5.26.33
 # Bolt driver 5.28.15-9f26e645adfe41a29ff83deec20e3c1fa8f24cf4 / Java 21.0.13+9-LTS
-rate,neo4j,write,4,0,4800,0,0,5.360373,895.46,895.46
-latency,neo4j,write,4,insert,4800,1.516,14.160
-latency,neo4j,write,4,update,4800,1.122,3.713
-latency,neo4j,write,4,delete,4800,1.052,2.974
-latency,neo4j,write,4,commit,4800,4.480,25.248
-latency,neo4j,write,4,write_tx,4800,12.058,36.736
+rate,neo4j,write,4,0,4800,0,0,4.763682,1007.62,1007.62
+latency,neo4j,write,4,insert,4800,1.154,4.392
+latency,neo4j,write,4,update,4800,0.959,4.070
+latency,neo4j,write,4,delete,4800,0.898,3.568
+latency,neo4j,write,4,commit,4800,3.829,19.607
+latency,neo4j,write,4,write_tx,4800,9.731,32.525
 # case=neo4j/write/8 image=docker.io/library/neo4j:5.26.33-community digest=sha256:51d0314ef86074f519003da8dd4daaa9fff72b8479672b742d7cab7f3064e3ed cpus=2 memory=2g warmup=120 samples=1200
 Neo4j 5.26.33
 # Bolt driver 5.28.15-9f26e645adfe41a29ff83deec20e3c1fa8f24cf4 / Java 21.0.13+9-LTS
-rate,neo4j,write,8,0,9600,0,0,7.830313,1226.00,1226.00
-latency,neo4j,write,8,insert,9600,1.984,24.238
-latency,neo4j,write,8,update,9600,1.905,13.122
-latency,neo4j,write,8,delete,9600,1.686,5.850
-latency,neo4j,write,8,commit,9600,6.260,34.708
-latency,neo4j,write,8,write_tx,9600,29.663,44.317
+rate,neo4j,write,8,0,9600,0,0,7.052164,1361.28,1361.28
+latency,neo4j,write,8,insert,9600,1.595,19.750
+latency,neo4j,write,8,update,9600,1.543,7.332
+latency,neo4j,write,8,delete,9600,1.550,8.827
+latency,neo4j,write,8,commit,9600,5.302,32.060
+latency,neo4j,write,8,write_tx,9600,26.998,40.648
 # case=neo4j/mixed/1 image=docker.io/library/neo4j:5.26.33-community digest=sha256:51d0314ef86074f519003da8dd4daaa9fff72b8479672b742d7cab7f3064e3ed cpus=2 memory=2g warmup=120 samples=1200
 Neo4j 5.26.33
 # Bolt driver 5.28.15-9f26e645adfe41a29ff83deec20e3c1fa8f24cf4 / Java 21.0.13+9-LTS
-rate,neo4j,mixed,1,900,300,0,0,2.571214,466.71,116.68
-latency,neo4j,mixed,1,read,900,1.331,3.307
-latency,neo4j,mixed,1,insert,300,1.587,2.916
-latency,neo4j,mixed,1,update,300,1.702,3.723
-latency,neo4j,mixed,1,delete,300,1.749,3.248
-latency,neo4j,mixed,1,commit,1200,2.765,4.915
-latency,neo4j,mixed,1,read_tx,900,3.083,5.109
-latency,neo4j,mixed,1,write_tx,300,8.451,12.608
+rate,neo4j,mixed,1,900,300,0,0,2.464546,486.91,121.73
+latency,neo4j,mixed,1,read,900,1.554,3.289
+latency,neo4j,mixed,1,insert,300,2.169,3.577
+latency,neo4j,mixed,1,update,300,1.850,3.398
+latency,neo4j,mixed,1,delete,300,1.727,4.072
+latency,neo4j,mixed,1,commit,1200,2.484,4.855
+latency,neo4j,mixed,1,read_tx,900,3.161,5.619
+latency,neo4j,mixed,1,write_tx,300,8.543,12.299
 # case=neo4j/mixed/4 image=docker.io/library/neo4j:5.26.33-community digest=sha256:51d0314ef86074f519003da8dd4daaa9fff72b8479672b742d7cab7f3064e3ed cpus=2 memory=2g warmup=120 samples=1200
 Neo4j 5.26.33
 # Bolt driver 5.28.15-9f26e645adfe41a29ff83deec20e3c1fa8f24cf4 / Java 21.0.13+9-LTS
-rate,neo4j,mixed,4,3600,1200,0,0,4.096863,1171.63,292.91
-latency,neo4j,mixed,4,read,3600,1.971,8.100
-latency,neo4j,mixed,4,insert,1200,2.306,5.781
-latency,neo4j,mixed,4,update,1200,2.545,22.707
-latency,neo4j,mixed,4,delete,1200,2.342,26.779
-latency,neo4j,mixed,4,commit,4800,4.220,29.262
-latency,neo4j,mixed,4,read_tx,3600,4.535,31.563
-latency,neo4j,mixed,4,write_tx,1200,34.679,45.150
+rate,neo4j,mixed,4,3600,1200,0,0,3.655976,1312.92,328.23
+latency,neo4j,mixed,4,read,3600,1.626,5.783
+latency,neo4j,mixed,4,insert,1200,1.984,5.690
+latency,neo4j,mixed,4,update,1200,1.686,25.675
+latency,neo4j,mixed,4,delete,1200,2.168,26.143
+latency,neo4j,mixed,4,commit,4800,3.893,27.119
+latency,neo4j,mixed,4,read_tx,3600,4.021,31.315
+latency,neo4j,mixed,4,write_tx,1200,31.426,42.609
 # case=neo4j/mixed/8 image=docker.io/library/neo4j:5.26.33-community digest=sha256:51d0314ef86074f519003da8dd4daaa9fff72b8479672b742d7cab7f3064e3ed cpus=2 memory=2g warmup=120 samples=1200
 Neo4j 5.26.33
 # Bolt driver 5.28.15-9f26e645adfe41a29ff83deec20e3c1fa8f24cf4 / Java 21.0.13+9-LTS
-rate,neo4j,mixed,8,7200,2400,0,0,5.031443,1908.00,477.00
-latency,neo4j,mixed,8,read,7200,2.313,24.797
-latency,neo4j,mixed,8,insert,2400,3.018,30.519
-latency,neo4j,mixed,8,update,2400,2.757,14.276
-latency,neo4j,mixed,8,delete,2400,3.089,26.773
-latency,neo4j,mixed,8,commit,9600,4.528,33.125
-latency,neo4j,mixed,8,read_tx,7200,5.964,37.064
-latency,neo4j,mixed,8,write_tx,2400,37.534,45.540
+rate,neo4j,mixed,8,7200,2400,0,0,5.237042,1833.10,458.27
+latency,neo4j,mixed,8,read,7200,2.207,29.933
+latency,neo4j,mixed,8,insert,2400,2.717,28.891
+latency,neo4j,mixed,8,update,2400,3.010,33.277
+latency,neo4j,mixed,8,delete,2400,2.756,30.065
+latency,neo4j,mixed,8,commit,9600,5.046,35.445
+latency,neo4j,mixed,8,read_tx,7200,5.643,38.285
+latency,neo4j,mixed,8,write_tx,2400,39.095,48.362

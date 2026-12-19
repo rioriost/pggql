@@ -2,104 +2,95 @@
 
 **[English](outreach_and_publishing_en.md)** | **[日本語](outreach_and_publishing_ja.md)**
 
-本ドキュメントでは、**`pggql`** を PostgreSQL エクステンションとして広く認知・導入してもらうための各種レジストリ登録手順と、そのままコピー＆ペーストして利用できるリリース告知テンプレートをまとめています。
+[1.0.0](https://github.com/rioriost/pggql/releases/tag/pggql-1.0.0) は公開済みの前版です。この手順は 1.0.1 の正式公開に向けたものです。[META.json](../META.json) の版番号だけでは、各配布先での公開状況は判断できません。
 
----
+## GitHub での正式公開
 
-## 1. PGXN (PostgreSQL Extension Network) への登録
+1. [更新手順](../README.ja.md) と [変更履歴](../CHANGELOG.md) で、特に SELECT のグループ化の変更を確認します。タグ作成前に変更履歴と[引用情報](../CITATION.cff)の版番号、公開日を確認します。
+2. タグを付けるコミットで CI、Security Audit、Release Gate が成功したことを確認します。監査ログで Clang と CodeQL の指摘件数も確認します。ブランチ上の手動実行では公開処理が省略されます。
+3. 正式タグは **`pggql-1.0.1`** に統一します。Debian パッケージのダウンロード先、ソースアーカイブ名、下記の告知案でこの名前を使います。タグをプッシュすると [Release Gate](../.github/workflows/release.yml) が起動し、検証後に GitHub Release が公開されます。
+4. 公開後、タグが指すコミットを確認し、そのタグをチェックアウトした変更のない作業ツリーで配布ファイルを取得します。再配布前にチェックサムと PGXN 用 ZIP の内容を確認します。
 
-リポジトリ内マニフェスト: [`META.json`](../META.json)
-アーカイブ生成スクリプト: [`tools/build-pgxn-archive.sh`](../tools/build-pgxn-archive.sh)（`make dist-pgxn`）
-
-### 手順
-1. **<https://manager.pgxn.org/account/register>** から PGXN Manager アカウントを申請します。
-2. ローカルで PGXN 配布用 ZIP アーカイブを生成します（または GitHub Releases の `pggql-<version>.zip` を使用します）：
-   ```bash
-   make dist-pgxn
-   ```
-3. **<https://manager.pgxn.org/upload>** の Web フォーム、または CLI からアップロードします：
-   ```bash
-   pgxn_release --username <your-pgxn-user> pggql-1.0.0.zip
-   ```
-4. 登録完了後、世界中の PostgreSQL ユーザーが以下の1コマンドで導入できるようになります：
-   ```bash
-   pgxn install pggql
-   ```
-
----
-
-## 2. Trunk (`pgt.dev`) レジストリへの公開
-
-リポジトリ内マニフェスト: [`Trunk.toml`](../Trunk.toml)
-
-### 手順
-1. **<https://pgt.dev>** に GitHub アカウントでサインインし、API トークンを発行します。
-2. 以下のコマンドでビルド・公開します：
-   ```bash
-   trunk build
-   trunk publish pg_gql --version 1.0.0
-   ```
-
----
-
-## 3. PostgreSQL 公式ニュース (`postgresql.org`) および `pgsql-announce` への投稿
-
-PostgreSQL 公式ニュース（**<https://www.postgresql.org/account/news/>**）および **`pgsql-announce@lists.postgresql.org`** メーリングリストは、世界中の DBA、ディストリビューションメンテナ（PGDG `apt.postgresql.org` / `yum.postgresql.org`）、マネージド DB 事業者が購読する最も重要な公式告知チャネルです。
-
-### 投稿用英文テンプレート（コピー＆ペースト用）
-
-**件名 (Title):**
-```text
-pggql 1.0.0 Released: Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 & 19
+```bash
+set -eu
+tag=pggql-1.0.1
+base="https://github.com/rioriost/pggql/releases/download/$tag"
+for asset in "$tag.zip" "$tag.tar.gz" \
+    postgresql-18-pggql_1.0.1-1_amd64.deb postgresql-19-pggql_1.0.1-1_amd64.deb
+do
+    curl -fLO "$base/$asset"
+    curl -fLO "$base/$asset.sha256"
+    sha256sum -c "$asset.sha256"
+done
+python3 tools/check-distribution.py "$tag.zip" 1.0.1
 ```
 
-**本文 (Body):**
-```text
-We are pleased to announce the release of pggql (pg_gql) 1.0.0, an open-source (MIT License) PostgreSQL extension that embeds a native ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) property graph storage and query execution engine directly inside PostgreSQL 18 and 19.
+## Docker Hub の公開確認
 
-Key Highlights:
-* ISO GQL support includes open and closed graphs. See the feature matrix for syntax flags, execution limits and test evidence.
-* PostgreSQL-Native Storage & Execution: Built on dedicated Node and Edge Table Access Methods (Table AM), versioned chunk-v2 varint-compressed adjacency lists, a cost-based graph query optimizer, parallel CustomScan operators, and bidirectional B-Tree Breadth-First Search (BFS).
-* Enterprise Security & ACID Governance: Runs under caller privileges (SECURITY INVOKER) with native PostgreSQL MVCC, WAL crash recovery, and full Row-Level Security (RLS) enforcement across graph pattern matching and shortest-path traversal.
-* Lean models cover selected semantics and optimizations. CI runs generated SQL checks on both PostgreSQL versions.
-* Multi-Arch Docker Hub & Binary Packages: Official linux/amd64 and linux/arm64 images for PostgreSQL 18 and 19 are available at docker.io/rioriost/pggql alongside Debian (.deb), PGXN, and Homebrew packages.
+GitHub Release の公開後に [Docker Hub Publish](../.github/workflows/docker-publish.yml) が実行されます。`DOCKERHUB_TOKEN` が未設定だと、プッシュを省略してもワークフローは成功し得ます。両版のプッシュ処理が実行されたことを確認し、レジストリ上の実物を調べます。
 
-Links:
-* GitHub Repository: https://github.com/rioriost/pggql
-* Docker Hub: https://hub.docker.com/r/rioriost/pggql
-* Release Notes & Packages: https://github.com/rioriost/pggql/releases/tag/pggql-1.0.0
-* License: MIT
+```bash
+set -eu
+for pg in 18 19; do
+    docker buildx imagetools inspect "rioriost/pggql:1.0.1-pg$pg"
+    docker buildx imagetools inspect "rioriost/pggql:pg$pg"
+done
+docker buildx imagetools inspect rioriost/pggql:latest
 ```
 
----
+すべてのマニフェストに `linux/amd64` と `linux/arm64` が含まれることを確認します。版番号付きタグのダイジェストを公開ジョブの集計と照合します。公開直後は `pg18` と `latest` が `1.0.1-pg18` に、`pg19` が `1.0.1-pg19` に一致することも確認します。新しいタグの公開確認後に [Docker Hub の概要](dockerhub_overview.md)を更新します。
 
-## 4. `awesome-postgres` および PostgreSQL Wiki への掲載
+## パッケージマネージャーへの登録
 
-### `dhamaniasad/awesome-postgres` への Pull Request 追記行
-<https://github.com/dhamaniasad/awesome-postgres> の **Extensions** セクションに以下の1行を追加して PR を作成します：
+- **PGXN** の [Manager アカウント](https://manager.pgxn.org/account/register)を使い、検証済みの `pggql-1.0.1.zip` を[アップロード](https://manager.pgxn.org/upload)します。生成手順を手元で確認する場合は、変更のない作業ツリーで `make dist-pgxn` を実行します。登録が反映された後で `pgxn install pggql` を試し、新しいデータベースで導入された版を確認します。
+- **Trunk** の[マニフェスト](../Trunk.toml)の対象は Linux amd64 の PostgreSQL 18 です。[レジストリ](https://pgt.dev)がビルドを受け付け、パッケージが動作することを確認してから告知します。
+- **Homebrew** の[安定版の定義](../packaging/homebrew/pggql.rb)は現在 1.0.0 を参照しています。正式公開後、検証済みの配布ファイル `pggql-1.0.1.tar.gz` の URL に切り替え、同じファイルの SHA-256 を追加します。版番号とテスト期待値も同時に更新します。PostgreSQL 18 でビルドとテストに成功してから日英の README に反映します。
+
+配布先ごとに新しいデータベースで次を実行し、両列が `1.0.1` になることを確認します。
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_gql;
+SELECT extversion, gql.version() FROM pg_extension WHERE extname = 'pg_gql';
+```
+
+## 公開後の英文告知案
+
+GitHub Release の公開確認後、[PostgreSQL 公式ニュース](https://www.postgresql.org/account/news/) や `pgsql-announce@lists.postgresql.org` への投稿に使います。他の配布先に触れる場合は、その版が実際に入手できることを先に確認します。
+
+```text
+pggql 1.0.1 released for PostgreSQL 18 and 19
+```
+
+```text
+pggql 1.0.1 is available for PostgreSQL 18 and 19. The pg_gql extension
+stores property graphs in PostgreSQL and implements a subset of ISO GQL.
+This release expands support for typed paths, aggregates and assignments.
+
+Before upgrading, review SELECT grouping. Without GROUP BY or with
+GROUP BY (), aggregates now run per input row by default. The upgrade
+guide describes the compatibility setting, how to check stored numeric
+expressions and how to revalidate closed graphs.
+
+Release files and checksums
+https://github.com/rioriost/pggql/releases/tag/pggql-1.0.1
+
+Installation and upgrade guide
+https://github.com/rioriost/pggql/blob/pggql-1.0.1/README.md#updating-existing-databases-to-101
+
+Supported features and limits
+https://github.com/rioriost/pggql/blob/pggql-1.0.1/docs/phase_2_features_en.md
+```
+
+## コミュニティへの掲載とデモ
+
+[awesome-postgres](https://github.com/dhamaniasad/awesome-postgres) や PostgreSQL Wiki に掲載する場合の紹介文です。
 
 ```markdown
-- [pggql](https://github.com/rioriost/pggql) - Native ISO/IEC 39075:2024 (GQL) property graph database engine for PostgreSQL 18 & 19 with dedicated Node/Edge Table AMs, bidirectional BFS, Row-Level Security, and Lean 4 formal verification.
+- [pggql](https://github.com/rioriost/pggql) adds property graph storage and a subset of ISO GQL to PostgreSQL 18 and 19.
 ```
 
----
+技術記事ではノードとエッジの専用テーブルアクセスメソッド、圧縮隣接リスト、双方向の最短経路探索を紹介し、[ベンチマークの計測条件](../README.ja.md)や [Lean モデル](../formal/)の検証範囲も示します。イメージの公開確認後、環境変数 `POSTGRES_PASSWORD` にパスワードを設定してエクスポートし、PostgreSQL 18 版をローカルで試せます。
 
-## 5. 技術コミュニティ発信テンプレート（Hacker News `Show HN` / Reddit `r/PostgreSQL` / Zenn・Qiita）
-
-### Hacker News (`Show HN`) / Reddit (`r/PostgreSQL`) タイトル案
-```text
-Show HN: pggql – Native ISO/IEC 39075:2024 (GQL) Graph Engine for PostgreSQL 18 & 19, verified in Lean 4
+```bash
+docker run -d --name pggql -e POSTGRES_PASSWORD -p 127.0.0.1:5432:5432 rioriost/pggql:1.0.1-pg18
 ```
-
-### 日本語技術記事（Zenn / Qiita / ブログ）タイトル・構成案
-- **タイトル案**:
-  `PostgreSQL 18/19 ネイティブの ISO GQL グラフDB拡張「pggql」を開発し、Lean 4 で形式検証して Neo4j / Apache AGE と性能比較した話`
-- **主要トピック**:
-  1. **背景**: 2024年に国際標準化されたグラフ問い合わせ言語 **ISO/IEC 39075:2024 (GQL)** と、別プロセス型（Neo4j）・openCypher 変換型（Apache AGE）の課題
-  2. **アーキテクチャ**: 専用 Node/Edge Table AM、`chunk-v2` 圧縮隣接リスト、双方向 B-Tree BFS、並列 `CustomScan`、行レベルセキュリティ（RLS）のネイティブ統合
-  3. **性能検証**: LDBC SNB Interactive / LSQB / 最短経路探索 / OLTP トランザクションにおける **pggql vs Neo4j 5.26 vs Apache AGE 1.8.0** の再現可能なベンチマーク結果
-  4. **多層形式検証**: Lean 4（`0 sorry`）によるパターン照合・パスモード・最適化等価性・RLS 可換性の機械検証と、Frama-C WP + Z3 / CBMC による C バイナリコーデックのメモリ安全性証明
-  5. **10秒で試せるワンライナー**:
-     ```bash
-     docker run -d --name pggql -e POSTGRES_PASSWORD=postgres -p 5432:5432 rioriost/pggql:latest
-     ```

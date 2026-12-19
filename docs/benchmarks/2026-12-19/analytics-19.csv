@@ -8,17 +8,17 @@
 # vertices=424274 edges=1568605
 # country_membership expected rows=96
 # forum_replies expected rows=20
-# image=pggql ref=pggql-fixed-kz8:pg19 digest=sha256:d1928eb8865f1fa31290c2bf59651f018986b3ad3d383a520d86fcfe6d1e78a5 platform=linux/arm64
+# image=pggql ref=pggql-8ee6dc7:pg19 digest=sha256:f5e91d34ac2059ba26c5b8aed7b0a3957fd8c0df1f5617b3d258cb9e303afa6b platform=linux/arm64
 # pggql: PostgreSQL 19.0 (Debian 19.0-2.pgdg12+1) / pg_gql 1.0.1
-sample,pggql,forum_replies,1,1,33.681
-sample,pggql,country_membership,1,1,33.925
-sample,pggql,forum_replies,1,2,33.253
-sample,pggql,country_membership,1,2,30.555
-sample,pggql,forum_replies,1,3,34.011
-sample,pggql,country_membership,1,3,33.292
-sample,pggql,forum_replies,1,4,32.439
-sample,pggql,country_membership,1,4,33.175
-sample,pggql,forum_replies,1,5,33.890
-sample,pggql,country_membership,1,5,38.223
-sample,pggql,forum_replies,1,6,35.100
-sample,pggql,country_membership,1,6,33.340
+sample,pggql,forum_replies,1,1,33.960
+sample,pggql,country_membership,1,1,32.068
+sample,pggql,forum_replies,1,2,34.224
+sample,pggql,country_membership,1,2,33.669
+sample,pggql,forum_replies,1,3,33.870
+sample,pggql,country_membership,1,3,31.388
+sample,pggql,forum_replies,1,4,32.502
+sample,pggql,country_membership,1,4,29.911
+sample,pggql,forum_replies,1,5,31.609
+sample,pggql,country_membership,1,5,31.182
+sample,pggql,forum_replies,1,6,33.962
+sample,pggql,country_membership,1,6,33.606

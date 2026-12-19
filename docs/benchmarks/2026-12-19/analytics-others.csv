@@ -10,28 +10,28 @@
 # image=age ref=pggql-age:pg18-age1.8.0 digest=sha256:096c3ef3d533cdb1228bcd9c4ccd97198dfa1cb9080f229d8928a19df9a95fbc platform=linux/arm64
 # image=neo4j ref=pggql-neo4j-bench:5.26.33 digest=sha256:5e8ed22986cbf54dd4207c9ed88c8f46b7a394400078e5e9cc35a5bde3a8219e platform=linux/arm64
 # age: PostgreSQL 18.7 (Debian 18.7-1.pgdg12+5) / AGE 1.8.0
-sample,age,forum_replies,1,1,160.742
-sample,age,country_membership,1,1,563.690
-sample,age,forum_replies,1,2,157.895
-sample,age,country_membership,1,2,574.551
-sample,age,forum_replies,1,3,157.702
-sample,age,country_membership,1,3,597.639
-sample,age,forum_replies,1,4,181.351
-sample,age,country_membership,1,4,628.506
-sample,age,forum_replies,1,5,166.379
-sample,age,country_membership,1,5,606.814
-sample,age,forum_replies,1,6,183.881
-sample,age,country_membership,1,6,602.410
+sample,age,forum_replies,1,1,171.106
+sample,age,country_membership,1,1,632.812
+sample,age,forum_replies,1,2,176.253
+sample,age,country_membership,1,2,620.653
+sample,age,forum_replies,1,3,175.213
+sample,age,country_membership,1,3,629.539
+sample,age,forum_replies,1,4,171.937
+sample,age,country_membership,1,4,609.805
+sample,age,forum_replies,1,5,173.803
+sample,age,country_membership,1,5,621.822
+sample,age,forum_replies,1,6,180.127
+sample,age,country_membership,1,6,632.568
 # neo4j: Neo4j 5.26.33
-sample,neo4j,forum_replies,1,1,57.661
-sample,neo4j,country_membership,1,1,53.140
-sample,neo4j,forum_replies,1,2,57.123
-sample,neo4j,country_membership,1,2,61.695
-sample,neo4j,forum_replies,1,3,53.848
-sample,neo4j,country_membership,1,3,43.961
-sample,neo4j,forum_replies,1,4,62.621
-sample,neo4j,country_membership,1,4,49.412
-sample,neo4j,forum_replies,1,5,59.332
-sample,neo4j,country_membership,1,5,49.128
-sample,neo4j,forum_replies,1,6,57.524
-sample,neo4j,country_membership,1,6,73.213
+sample,neo4j,forum_replies,1,1,52.941
+sample,neo4j,country_membership,1,1,40.731
+sample,neo4j,forum_replies,1,2,52.304
+sample,neo4j,country_membership,1,2,44.786
+sample,neo4j,forum_replies,1,3,52.175
+sample,neo4j,country_membership,1,3,40.701
+sample,neo4j,forum_replies,1,4,57.340
+sample,neo4j,country_membership,1,4,41.880
+sample,neo4j,forum_replies,1,5,53.827
+sample,neo4j,country_membership,1,5,45.202
+sample,neo4j,forum_replies,1,6,53.740
+sample,neo4j,country_membership,1,6,41.818

@@ -300,8 +300,9 @@ Extend the [design review](design_review_en.md) coverage with each native
 concurrent/storage/recovery implementation rather than assuming the heap
 reference tests validate it.
 
-Automated GitHub Actions workflows under `.github/workflows/` run on Docker on
-`ubuntu-24.04` and cover PostgreSQL 18 & 19 builds and test suites (`ci.yml`),
-static analysis, ASan/UBSan, CodeQL, and Gitleaks (`security.yml`), release
-gating and `.deb` / PGXN packaging (`release.yml`), and multi-architecture
-(`linux/amd64`, `linux/arm64`) Docker Hub publishing (`docker-publish.yml`).
+[GitHub Actions](../.github/workflows/) runs the following checks on Ubuntu 24.04.
+
+- `ci.yml` runs 45 SQL regression suites, 22 isolation specs and 128 TAP tests on each of PostgreSQL 18 and 19, compares engine results with Lean and checks the adjacency varint encoder with CBMC.
+- `security.yml` runs GCC and Clang with strict warnings, Clang static analysis and CodeQL. Check the job summaries for the number of findings.
+- `release.yml` validates the source archives, installs the Debian packages and tests runtime images on both PostgreSQL versions. Branch runs skip publication.
+- `docker-publish.yml` tests images and handles Docker Hub publication for `linux/amd64` and `linux/arm64`. Follow the [release checklist](outreach_and_publishing_en.md) to verify the published tags.

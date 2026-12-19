@@ -20,12 +20,13 @@ pggql/
 │   ├── adjacency.c / _varint # Versioned chunk-v2 adjacency & varint codec
 │   ├── native/               # Dedicated Node/Edge Table Access Methods & MVCC
 │   └── query/                # ISO GQL parser, analyzer, CBO planner, CustomScan, BFS
-├── sql/pg_gql--1.0.0.sql     # SQL API definitions, operators, catalog tables
+├── sql/                      # SQL API definitions, catalog tables and upgrade scripts
 ├── formal/
-│   ├── PggqlSpec/            # Lean 4 formal semantics & equivalence proofs
+│   ├── PggqlFormal.lean      # Lean 4 models and proofs
+│   ├── PggqlFormalTests.lean # Generated engine comparisons
 │   ├── frama-c/              # Frama-C WP + Z3 ACSL memory-safety proofs
 │   └── cbmc/                 # CBMC bounded model checking harnesses
-├── test/                     # SQL regression (29), isolation (22), TAP (101)
+├── test/                     # SQL regression (45), isolation (22), TAP (128)
 └── tools/                    # Container test runners & 3-engine benchmark suites
 ```
 
@@ -34,26 +35,26 @@ pggql/
 ## 2. Development Workflow & Prerequisites
 
 ### Prerequisites
-- **Container Runtime:** [Apple Container](https://github.com/apple/container) (`container`) or Docker (`CONTAINER=docker`)
-- **Formal Verification (Optional for local dev, required in CI):**
+- Use [Apple Container](https://github.com/apple/container) for the `make` commands below. For Docker, use the `Containerfile` build and run commands from [CI](.github/workflows/ci.yml).
+- CI runs Lean and CBMC. The Frama-C checks run locally.
   - [Lean 4](https://lean-lang.org/) (`elan` / `lake`) for ISO GQL semantic proofs
   - [Frama-C](https://frama-c.com/) + `z3` for ACSL memory safety verification
   - [CBMC](https://www.cprover.org/cbmc/) for varint codec bounded model checking
 
 ### Building and Running Tests
 
-All builds and test suites run inside disposable containers with zero host PostgreSQL dependencies:
+The PostgreSQL test suites use temporary containers. You can run them without installing PostgreSQL on the host.
 
 ```sh
-# Run the full test suite on PostgreSQL 18 (29 SQL regression + 22 isolation + 101 TAP tests)
+# Run the full test suite on PostgreSQL 18 (45 SQL regression suites, 22 isolation specs, 128 TAP tests)
 make test
 
 # Run the full test suite on PostgreSQL 19
 make test-pg19
 
 # Reuse a pre-built base toolchain image for fast iterative testing
-make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-trixie
-TEST_BASE_IMAGE=pggql-test-base:pg18-trixie make test
+make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-bookworm
+TEST_BASE_IMAGE=pggql-test-base:pg18-bookworm make test
 ```
 
 ---
@@ -68,7 +69,7 @@ TEST_BASE_IMAGE=pggql-test-base:pg18-trixie make test
 
 2. **ISO GQL Semantics & Formal Verification:**
    - Derive language behavior directly from **ISO/IEC 39075:2024** and **Cor. 1:2026**, not ad-hoc heuristics.
-   - When modifying path modes, pattern matching, type rules, or query rewrites, update the [Lean 4 specification](formal/README.md) (`formal/PggqlSpec/`) with zero `sorry` axioms and run:
+   - When modifying path modes, pattern matching, type rules, or query rewrites, update the [Lean 4 specification](formal/README.md) (`formal/PggqlFormal.lean`) with zero `sorry` axioms and run:
      ```sh
      make test-formal
      make test-formal-engine
@@ -94,8 +95,8 @@ TEST_BASE_IMAGE=pggql-test-base:pg18-trixie make test
 
 1. **Focused Changes:** Keep pull requests scoped to a single feature, bug fix, or optimization slice.
 2. **Verification Checklist:**
-   - [ ] `make test` passes (PostgreSQL 18: 29 regression, 22 isolation, 101 TAP tests)
-   - [ ] `make test-pg19` passes (PostgreSQL 19: 29 regression, 22 isolation, 101 TAP tests)
+   - [ ] `make test` passes (PostgreSQL 18: 45 SQL regression suites, 22 isolation specs, 128 TAP tests)
+   - [ ] `make test-pg19` passes (PostgreSQL 19: 45 SQL regression suites, 22 isolation specs, 128 TAP tests)
    - [ ] `make test-formal` and `make test-formal-engine` pass without warnings or `sorry`
    - [ ] `make test-frama-c` passes if storage/codec files were touched
    - [ ] Bilingual documentation (`docs/*_en.md` and `docs/*_ja.md`) updated

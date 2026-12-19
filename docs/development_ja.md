@@ -284,8 +284,9 @@ TAP は `test/t/` に置き、期待出力の空白はそのまま保存する�
 今後の並行処理・ストレージ・復旧実装ごとに[設計レビュー](design_review_ja.md)の
 検証を拡張し、heap 参照モデルの試験だけで検証済みとみなさない。
 
-GitHub Actions による自動 CI/CD ワークフロー（`.github/workflows/`）は
-`ubuntu-24.04` 上の Docker で実行され、PostgreSQL 18・19 の全回帰試験（`ci.yml`）、
-静的解析・ASan/UBSan・CodeQL・Gitleaks（`security.yml`）、リリースゲートおよび
-`.deb` / PGXN パッケージ生成（`release.yml`）、Docker Hub へのマルチアーキテクチャ
-（`linux/amd64` / `linux/arm64`）自動公開（`docker-publish.yml`）を担う。
+[GitHub Actions](../.github/workflows/) は Ubuntu 24.04 上で次の検証を行う。
+
+- `ci.yml` は PostgreSQL 18・19 の各版で SQL 回帰試験 45 本、分離試験 22 本、TAP 128 件を実行し、エンジンの結果と Lean を照合する。隣接リストの可変長整数エンコーダーを CBMC で検証する。
+- `security.yml` は GCC と Clang の厳格な警告チェック、Clang の静的解析、CodeQL を実行する。指摘件数は各ジョブの集計で確認する。
+- `release.yml` は配布用ソースを検証し、両版で Debian パッケージの導入とランタイムイメージの動作を確認する。ブランチ上の実行では公開処理を省略する。
+- `docker-publish.yml` はイメージの検証と `linux/amd64`・`linux/arm64` 向けの Docker Hub 公開を担う。[公開手順](outreach_and_publishing_ja.md)に従い実際のタグを確認する。
