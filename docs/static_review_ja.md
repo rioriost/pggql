@@ -22,6 +22,17 @@ SQL で通常生成されない破損した内部計画の全経路を故障注�
 新たな指摘は `plan.c:4513` の閉じた共用型の結合結果。
 `gql_combine_types` が結合不能を NULL で返すのは静的結合モードに限るが、閉じた共用型でこの前提が崩れた場合も参照前に内部エラーとする。
 
+### 未使用と報告された関数の実行確認
+
+PostgreSQL 18.7 で GCC の `-O0 --coverage` を使い、`query_static_review`、`query_type_flow`、`query_fixed_paths` の同じ3本を修正前後の実装で実行した。
+修正前の実装には検査用に修正後の SQL と期待出力を適用した。次の数はこの実行で gcov が記録した呼び出し回数である。
+
+| 関数 | 修正前 | 修正後 |
+| --- | ---: | --- |
+| `merge_path_node` | 86 | 共有境界の処理を `append_path_node` に統合 |
+| `emit_select_having` | 2 | HAVING の条件生成に統合 |
+| `emit_element_shape` | 81 | 81（要素47、始点17、終点17） |
+
 ## Clang の 41 件
 
 | 修正前の位置 | 検査規則 | 判定と対応 |

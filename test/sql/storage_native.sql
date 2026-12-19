@@ -5,6 +5,7 @@
 \pset format unaligned
 \pset tuples_only on
 SET client_min_messages = warning;
+SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = public, gql;
 CREATE FUNCTION pg_temp.native_info(regclass, tid)

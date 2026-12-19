@@ -188,7 +188,7 @@ pg_gql_test_type_resolution(PG_FUNCTION_ARGS)
 	field = linitial(result->fields);
 	VERIFY(!result->nullable && field->type->nullable && field->type->family == GQL_TYPED_FLOAT);
 
-	/* Nullable records containing bounded and unbounded lists. The union
+	/* Records containing bounded and nullable unbounded lists. The union
 	 * of the length ranges and each level's nullability are independent. */
 	{
 		GqlValueType *x = field_record("v", gql_list_type(str, 3, true, false));
