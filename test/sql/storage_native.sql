@@ -294,10 +294,38 @@ VALUES ('2', '1', '1', 'LINK',
         gql.pack_property_map(ARRAY['weight'], ARRAY[gql.pack_property_scalar(42)]));
 UPDATE native_map_edge SET properties =
     gql.pack_property_map(ARRAY['weight'], ARRAY[gql.pack_property_scalar(43)]);
+-- Lock an all-visible row, then exercise both rewrite scans with a NULL
+-- between non-null values in the unsorted input to the map encoder.
+VACUUM (FREEZE) native_map_edge;
+DO $$
+DECLARE
+    saved native_map_edge%ROWTYPE;
+BEGIN
+    SELECT * INTO STRICT saved FROM native_map_edge WHERE id = '2' FOR UPDATE;
+    ASSERT saved.label = 'LINK';
+    UPDATE native_map_edge SET properties = gql.pack_property_map(
+        ARRAY['weight', 'absent', 'enabled'],
+        ARRAY[gql.pack_property_scalar(43), NULL, gql.pack_property_scalar(true)])
+    WHERE id = saved.id RETURNING * INTO STRICT saved;
+    ASSERT gql._property_map_cardinality(saved.properties) = 3;
+    BEGIN
+        UPDATE native_map_edge SET label = '' WHERE id = saved.id;
+        RAISE EXCEPTION 'empty edge label accepted';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+END;
+$$;
 VACUUM FULL native_map_node;
+SET enable_sort = off;
 CLUSTER native_map_edge USING native_map_edge_pkey;
+RESET enable_sort;
+VACUUM FULL native_map_edge;
 DO $$
 BEGIN
+    ASSERT (SELECT label = 'LINK' AND gql._property_map_cardinality(properties) = 3
+                AND gql.get_property_scalar(properties, 'absent') IS NULL AND s.truth
+            FROM native_map_edge,
+                LATERAL gql.unpack_property_scalar(gql.get_property_scalar(properties, 'enabled')) AS s);
     ASSERT (SELECT pg_temp.native_info('native_map_node', ctid) @> '{"tag":65,"external":true}'
             FROM native_map_node);
     ASSERT (SELECT pg_temp.native_info('native_map_edge', ctid) @> '{"tag":50}'

@@ -68,7 +68,11 @@ slot_materialize(TupleTableSlot *slot)
 	MemoryContext old;
 
 	if (TTS_SHOULDFREE(slot))
+	{
+		if (gslot->base.base.tuple == NULL)
+			elog(ERROR, "native graph slot owns a missing tuple");
 		return;
+	}
 	old = MemoryContextSwitchTo(slot->tts_mcxt);
 	if (gslot->base.base.tuple == NULL)
 		gslot->base.base.tuple = heap_form_tuple(slot->tts_tupleDescriptor,

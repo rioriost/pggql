@@ -17,7 +17,8 @@ REGRESS = bootstrap graphid reference storage storage_acl storage_rls storage_ad
 	query_property_constraints query_fixed_paths query_autoplan query_segmented_paths query_graph_ddl \
 	query_graph_types query_graph_like query_pattern_insert query_write_safety query_semantics query_iso_flags query_minimum query_value_types \
 	query_type_resolution query_type_flow query_type_propagation query_typed_paths query_scoped_paths query_path_pages query_scoped_ranking \
-	query_nested_aggregates query_ordinary_aggregates query_select_aggregates query_select_grouping query_select_distinct
+	query_nested_aggregates query_ordinary_aggregates query_select_aggregates query_select_grouping query_select_distinct \
+	query_static_review
 REGRESS_OPTS = --inputdir=test
 
 ISOLATION = reference_integrity reference_visibility reference_serializable \

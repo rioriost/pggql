@@ -673,8 +673,101 @@ gql_combined_carrier(Oid left, Oid right)
 	}
 }
 
-/* Combine one static partition. NULL return means that the partition
- * cannot be combined; the GQL null and empty types have real descriptors. */
+/* Keep the narrowest length interval containing all the input intervals.
+ * A member with no length constraint makes the result unbounded. */
+static GqlValueType *
+combine_lengths(const List *types, uint32 family, bool nullable)
+{
+	ListCell   *lc;
+	GqlValueType *result = gql_value_type(family, nullable);
+	GqlTypeBounds bounds = {GQL_BOUND_LENGTH, PG_INT32_MAX, 0};
+
+	foreach(lc, types)
+	{
+		const GqlValueType *t = lfirst(lc);
+
+		if (t->bounds.kind != GQL_BOUND_LENGTH)
+			return result;
+		bounds.lower = Min(bounds.lower, t->bounds.lower);
+		bounds.upper = Max(bounds.upper, t->bounds.upper);
+	}
+	result->bounds = bounds;
+	return result;
+}
+
+/* A list can be a group only when every member is a group. */
+static GqlValueType *
+combine_lists(const List *types, bool nullable)
+{
+	ListCell   *lc;
+	List	   *elements = NIL;
+	bool		group = true;
+	bool		unbounded = false;
+	int64		maximum = 0;
+	GqlValueType *element;
+
+	foreach(lc, types)
+	{
+		GqlValueType *t = lfirst(lc);
+
+		group &= t->group;
+		unbounded |= t->max_items < 0;
+		maximum = Max(maximum, t->max_items);
+		elements = lappend(elements, t->element ? t->element : gql_value_type(GQL_TYPED_ANY, true));
+	}
+	element = gql_combine_types(elements, GQL_COMBINE_STATIC);
+	if (!element)
+		return NULL;
+	return gql_list_type(element, unbounded ? -1 : maximum, group, nullable);
+}
+
+/* Closed records use canonical field order. Check arity before indexing
+ * the other records, then combine each complete column recursively. */
+static GqlValueType *
+combine_records(const List *types, bool nullable)
+{
+	const GqlValueType *first = linitial(types);
+	ListCell   *lc;
+	List	   *fields = NIL;
+
+	foreach(lc, types)
+	{
+		const GqlValueType *t = lfirst(lc);
+
+		if (t->open || list_length(first->fields) != list_length(t->fields))
+			return NULL;
+	}
+	for (int i = 0; i < list_length(first->fields); i++)
+	{
+		const GqlTypeField *field = list_nth(first->fields, i);
+		List	   *column = NIL;
+		GqlValueType *combined;
+
+		foreach(lc, types)
+		{
+			const GqlValueType *t = lfirst(lc);
+			const GqlTypeField *other = list_nth(t->fields, i);
+
+			if (strcmp(field->name, other->name))
+				return NULL;
+			column = lappend(column, other->type);
+		}
+		combined = gql_combine_types(column, GQL_COMBINE_STATIC);
+		if (!combined)
+			return NULL;
+		fields = lappend(fields, gql_type_field(field->name, combined));
+	}
+	return gql_record_type(fields, nullable);
+}
+
+/*
+ * Combine one nonempty static partition after removing empty and null types.
+ * Determine the common family, nullability and decimal scale in a single pass.
+ * Reference constraints are compared independently of outer nullability.
+ * For lists and records the children must also admit a static combination.
+ * NULL signals incompatibility to the caller, which decides whether it may
+ * form a union. The GQL null and empty types have their own descriptors.
+ */
 static GqlValueType *
 combine_static(List *types)
 {
@@ -710,79 +803,13 @@ combine_static(List *types)
 	{
 		case GQL_TYPED_STRING:
 		case GQL_TYPED_BYTES:
-		{
-			GqlValueType *result = gql_value_type(family, nullable);
-			GqlTypeBounds bounds = {GQL_BOUND_LENGTH, PG_INT32_MAX, 0};
-
-			foreach(lc, types)
-			{
-				const GqlValueType *t = lfirst(lc);
-
-				if (t->bounds.kind != GQL_BOUND_LENGTH)
-					return result;
-				bounds.lower = Min(bounds.lower, t->bounds.lower);
-				bounds.upper = Max(bounds.upper, t->bounds.upper);
-			}
-			result->bounds = bounds;
-			return result;
-		}
+			return combine_lengths(types, family, nullable);
 		case GQL_TYPED_DEC:
 			return gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, nullable);
 		case GQL_TYPED_LIST:
-		{
-			List	   *elements = NIL;
-			bool		group = true;
-			bool		unbounded = false;
-			int64		maximum = 0;
-			GqlValueType *element;
-
-			foreach(lc, types)
-			{
-				GqlValueType *t = lfirst(lc);
-
-				group &= t->group;
-				unbounded |= t->max_items < 0;
-				maximum = Max(maximum, t->max_items);
-				elements = lappend(elements, t->element ? t->element : gql_value_type(GQL_TYPED_ANY, true));
-			}
-			element = gql_combine_types(elements, GQL_COMBINE_STATIC);
-			if (!element)
-				return NULL;
-			return gql_list_type(element, unbounded ? -1 : maximum, group, nullable);
-		}
+			return combine_lists(types, nullable);
 		case GQL_TYPED_RECORD:
-		{
-			List	   *fields = NIL;
-
-			foreach(lc, types)
-			{
-				const GqlValueType *t = lfirst(lc);
-
-				if (t->open || list_length(first->fields) != list_length(t->fields))
-					return NULL;
-			}
-			for (int i = 0; i < list_length(first->fields); i++)
-			{
-				const GqlTypeField *field = list_nth(first->fields, i);
-				List	   *column = NIL;
-				GqlValueType *combined;
-
-				foreach(lc, types)
-				{
-					const GqlValueType *t = lfirst(lc);
-					const GqlTypeField *other = list_nth(t->fields, i);
-
-					if (strcmp(field->name, other->name))
-						return NULL;
-					column = lappend(column, other->type);
-				}
-				combined = gql_combine_types(column, GQL_COMBINE_STATIC);
-				if (!combined)
-					return NULL;
-				fields = lappend(fields, gql_type_field(field->name, combined));
-			}
-			return gql_record_type(fields, nullable);
-		}
+			return combine_records(types, nullable);
 		case GQL_TYPED_NODE:
 		case GQL_TYPED_EDGE:
 		case GQL_TYPED_GRAPH:

@@ -3288,6 +3288,8 @@ value(GqlParser *parser)
 			ErrorData  *error = escontext.error_data;
 
 			MemoryContextSwitchTo(previous);
+			if (error == NULL)
+				elog(ERROR, "GQL numeric input failed without error details");
 			if (error->sqlerrcode == ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
 				parse_error(parser, error->sqlerrcode, "GQL exact numeric literal is out of range");
 			ReThrowError(error);
@@ -4751,9 +4753,18 @@ append_subpath_filter(GqlPattern *body, GqlPredicate *filter)
 			gql_combine_predicates(GQL_PREDICATE_AND, end->predicate, filter);
 }
 
+/* Adjacent path terms share a node. Keep both names, labels and predicates. */
 static void
-merge_path_node(GqlNodePattern *at, const GqlNodePattern *node)
+append_path_node(GqlParser *parser, GqlNodePattern *at, const GqlNodePattern *node, bool has_boundary)
 {
+	if (!has_boundary)
+	{
+		*at = *node;
+		return;
+	}
+	if (++parser->nshared_nodes > GQL_QUERY_MAX_SHARED_NODES)
+		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL node patterns sharing path boundaries");
+
 	if (at->name == NULL)
 	{
 		at->name = node->name;
@@ -4776,19 +4787,6 @@ merge_path_node(GqlNodePattern *at, const GqlNodePattern *node)
 	if (node->predicate != NULL)
 		at->predicate = at->predicate == NULL ? node->predicate :
 			gql_combine_predicates(GQL_PREDICATE_AND, at->predicate, node->predicate);
-}
-
-static void
-append_path_node(GqlParser *parser, GqlNodePattern *at, const GqlNodePattern *node, bool has_boundary)
-{
-	if (!has_boundary)
-		*at = *node;
-	else
-	{
-		if (++parser->nshared_nodes > GQL_QUERY_MAX_SHARED_NODES)
-			parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL node patterns sharing path boundaries");
-		merge_path_node(at, node);
-	}
 }
 
 static void
@@ -7316,6 +7314,20 @@ parse_let_for_filter_sequence(GqlParser *parser, GqlQuery *query, bool disallow_
 	}
 }
 
+/* A request may carry a paged, quantified input into the next MATCH.
+ * A final page feeding RETURN requires a fixed, non-selective input. */
+static bool
+allows_successive_match_pages(GqlParser *parser, const GqlQuery *query)
+{
+	bool		next_match = keyword(parser, "MATCH") || keyword(parser, "OPTIONAL");
+
+	if (next_match && parser->request_syntax)
+		return true;
+	if (!next_match && !keyword(parser, "RETURN"))
+		return false;
+	return !query->quantified && !gql_has_path_selection(query);
+}
+
 static int
 parse_match_sequence(GqlParser *parser, GqlQuery *query, bool pages, bool batch_result)
 {
@@ -7349,11 +7361,7 @@ parse_match_sequence(GqlParser *parser, GqlQuery *query, bool pages, bool batch_
 		if (pages)
 		{
 			parse_page_sequence(parser, &query->input_page, query, batch_result);
-			if (query->input_page.next != NULL &&
-				((!keyword(parser, "RETURN") && !keyword(parser, "MATCH") && !keyword(parser, "OPTIONAL")) ||
-				 ((query->quantified || gql_has_path_selection(query)) &&
-				  !(parser->request_syntax &&
-					(keyword(parser, "MATCH") || keyword(parser, "OPTIONAL"))))))
+			if (query->input_page.next != NULL && !allows_successive_match_pages(parser, query))
 				parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
 							"successive GQL paging stages after MATCH require fixed, non-selective reads");
 		}
@@ -13523,6 +13531,8 @@ flag_select_group_aliases(GqlParser *parser, const GqlQuery *query)
 	List	   *inputs = NIL;
 	ListCell   *cell;
 
+	if (query == NULL)
+		elog(ERROR, "missing GQL SELECT scope for grouping aliases");
 	for (const GqlQuery *scope = query; scope != NULL; scope = scope->aggregate_parent)
 	{
 		for (int i = 0; i < scope->npatterns; i++)
@@ -15621,7 +15631,12 @@ parse_object_constraint(GqlParser *parser, bool graph)
 	}
 	if (graph)
 		return gql_graph_type(list_concat(nodes, edges));
-	result = linitial(nodes ? nodes : edges);
+	if (nodes != NIL)
+		result = linitial(nodes);
+	else if (edges != NIL)
+		result = linitial(edges);
+	else
+		elog(ERROR, "missing element type in standalone GQL constraint");
 	result->constraint_sql = pnstrdup(start, parser->start - start);
 	return result;
 }

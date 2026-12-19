@@ -5502,7 +5502,12 @@ execute_pattern_insert(GqlQueryPlan *plan, GqlQueryOutput *output, bool distinct
 		check_row_bound(rows, page->max_rows);
 	}
 	if (insert->lock_sql != NULL)
+	{
+		/* A standalone INSERT has one implicit binding but no MATCH tuples. */
+		if (match_desc == NULL)
+			elog(ERROR, "GQL INSERT endpoint locks require a MATCH input");
 		lock_insert_endpoints(plan, matches, match_desc, nbindings, snapshot);
+	}
 
 	if (insert->property_inputs.sql != NULL)
 		properties = prepare_insert_sql(plan, insert->property_inputs.sql);
@@ -5893,6 +5898,8 @@ session_item(Jsonb *values, const char *name)
 {
 	JsonbValue	found;
 
+	if (name == NULL)
+		elog(ERROR, "missing GQL session parameter name");
 	if (!values || !getKeyJsonValueFromContainer(&values->root, name, strlen(name), &found))
 		return NULL;
 	return JsonbValueToJsonb(&found);
@@ -5974,10 +5981,17 @@ session_assignable(Jsonb *old, Jsonb *value)
 	return true;
 }
 
-/* Publish a complete batch only after it passed parsing and size checks. */
 static void
 apply_session_edits(const GqlQuery *query, Oid role)
 {
+	/*
+	 * Resolve each edit against the graph and values produced by earlier
+	 * edits in this request. A named target stores a copy of a graph handle
+	 * or table, while an unnamed graph selection changes the active graph.
+	 * Validate access as the requesting role and check assignment types and
+	 * size limits before publishing any changes to the session. Only the
+	 * final dictionary needs to survive the request memory context.
+	 */
 	Oid			graph = request_session.graph;
 	Jsonb	   *values = request_session.values;
 	Jsonb	   *saved = NULL;

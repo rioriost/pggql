@@ -1975,8 +1975,8 @@ static void check_property_string(const GqlPropertyScalar *value, bool request);
 static void require_numeric_operand(bool numeric, bool request);
 static void require_utf8_string_operation(void);
 
-static __attribute__((unused)) void
-invalid_boolean_program(void) // lgtm[cpp/unused-static-function]
+static _Noreturn void
+invalid_boolean_program(void)
 {
 	ereport(ERROR,
 			(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),

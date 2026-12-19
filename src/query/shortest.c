@@ -927,8 +927,12 @@ visit_paths(GqlBfs *search, const GqlBfsVertex *prefix, const GqlBfsVertex *suff
 {
 	int			cut = prefix->depth;
 	int			step = 0;
+	GqlBfsParent *suffix_parents = suffix != NULL ? suffix->parents : NULL;
 
-	Assert(search->depth == cut + (suffix != NULL ? suffix->depth : 0));
+	/* A one-sided walk ends at the cut. Only a joined search continues
+	 * through the reverse frontier, possibly beginning at the cut. */
+	if (search->depth - cut != (suffix != NULL ? suffix->depth : 0))
+		elog(ERROR, "inconsistent GQL shortest path depth at frontier join");
 	if (search->nodes != NULL)
 		search->path_nodes[cut] = Int64GetDatum(prefix->key.id);
 	if (search->depth == 0)
@@ -940,7 +944,7 @@ visit_paths(GqlBfs *search, const GqlBfsVertex *prefix, const GqlBfsVertex *suff
 	/* Walk predecessor choices without putting a frame per hop on the C stack. */
 	if (search->choices == NULL)
 		search->choices = palloc_array(GqlBfsParent *, search->buffer_depth);
-	search->choices[0] = cut > 0 ? prefix->parents : suffix->parents;
+	search->choices[0] = cut > 0 ? prefix->parents : suffix_parents;
 	for (;;)
 	{
 		const GqlBfsParent *parent;
@@ -964,7 +968,7 @@ visit_paths(GqlBfs *search, const GqlBfsVertex *prefix, const GqlBfsVertex *suff
 			if (search->edges != NULL)
 				search->path_edges[edge_index] = Int64GetDatum(parent->edge_id);
 			if (++step < search->depth)
-				search->choices[step] = step == cut ? suffix->parents : parent->vertex->parents;
+				search->choices[step] = step == cut ? suffix_parents : parent->vertex->parents;
 			continue;
 		}
 		if (step == 0)

@@ -1143,7 +1143,6 @@ pg_gql_pack_property_map(PG_FUNCTION_ARGS)
 		bool		name_isnull;
 		bool		scalar_isnull;
 		text	   *name;
-		bytea	   *value;
 		Size		needed;
 
 		if (!array_iterate(name_iterator, &name_datum, &name_isnull) ||
@@ -1154,21 +1153,34 @@ pg_gql_pack_property_map(PG_FUNCTION_ARGS)
 					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 					 errmsg("GQL property map names must not be null")));
 		name = DatumGetTextPP(name_datum);
-		value = scalar_isnull ? NULL : DatumGetByteaPP(scalar_datum);
-		if (value != NULL && VARSIZE_ANY_EXHDR(value) != 0 &&
-			(unsigned char) *VARDATA_ANY(value) == GQL_REQUEST_NULL)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("a typed GQL NULL parameter cannot be stored in a property map")));
-		if (value != NULL && VARSIZE_ANY_EXHDR(value) != 0 &&
-			(*VARDATA_ANY(value) == GQL_REQUEST_NODE || *VARDATA_ANY(value) == GQL_REQUEST_EDGE))
-			ereport(ERROR,
-					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("a GQL element reference cannot be stored in a property map")));
-		has_null |= scalar_isnull;
-		entries[i] = (GqlMapEntry) {VARDATA_ANY(name), VARSIZE_ANY_EXHDR(name),
-			scalar_isnull ? &property_map_null : VARDATA_ANY(value),
-			scalar_isnull ? 1 : VARSIZE_ANY_EXHDR(value)};
+		entries[i].name = VARDATA_ANY(name);
+		entries[i].name_size = VARSIZE_ANY_EXHDR(name);
+		if (scalar_isnull)
+		{
+			has_null = true;
+			entries[i].value = &property_map_null;
+			entries[i].value_size = 1;
+		}
+		else
+		{
+			bytea	   *value = DatumGetByteaPP(scalar_datum);
+
+			entries[i].value = VARDATA_ANY(value);
+			entries[i].value_size = VARSIZE_ANY_EXHDR(value);
+			if (entries[i].value_size != 0)
+			{
+				uint8		tag = (uint8) entries[i].value[0];
+
+				if (tag == GQL_REQUEST_NULL)
+					ereport(ERROR,
+							(errcode(ERRCODE_DATATYPE_MISMATCH),
+							 errmsg("a typed GQL NULL parameter cannot be stored in a property map")));
+				if (tag == GQL_REQUEST_NODE || tag == GQL_REQUEST_EDGE)
+					ereport(ERROR,
+							(errcode(ERRCODE_DATATYPE_MISMATCH),
+							 errmsg("a GQL element reference cannot be stored in a property map")));
+			}
+		}
 		if (!valid_map_name(&entries[i]))
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_NAME),
@@ -1359,8 +1371,9 @@ pack_record(uint8 kind, int64 id, int64 source, int64 target, bool directed,
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("record properties must be a JSON object")));
-	if (edge && !VARATT_IS_EXTERNAL(label_data) &&
-		!VARATT_IS_COMPRESSED(label_data) && VARSIZE_ANY_EXHDR(label_data) == 0)
+	if (edge && (label_data == NULL ||
+				 (!VARATT_IS_EXTERNAL(label_data) && !VARATT_IS_COMPRESSED(label_data) &&
+				  VARSIZE_ANY_EXHDR(label_data) == 0)))
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("edge record label must not be empty")));
@@ -1390,8 +1403,8 @@ pack_record(uint8 kind, int64 id, int64 source, int64 target, bool directed,
 	}
 	if (label_data != NULL)
 		cursor = pack_value(cursor, label_data);
-	cursor = pack_value(cursor, properties);
-	Assert(cursor == (char *) result + size);
+	if (pack_value(cursor, properties) != (char *) result + size)
+		elog(ERROR, "packed graph record length differs from its calculated size");
 	return result;
 }
 

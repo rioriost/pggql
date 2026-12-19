@@ -1961,8 +1961,13 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 				graph = allocate_graph_retry_alias(ddl->name);
 		}
 	}
-	if (ddl->type.name != NULL)
+	if (ddl->kind == GQL_CREATE_GRAPH_TYPE || ddl->kind == GQL_DROP_GRAPH_TYPE ||
+		ddl->kind == GQL_CREATE_GRAPH_OF_TYPE)
+	{
+		if (ddl->type.name == NULL || ddl->type.schema == NULL)
+			elog(ERROR, "missing GQL graph type name in catalog statement");
 		qualified = qualify_graph_type(&ddl->type);
+	}
 
 	if (ddl->kind == GQL_CREATE_GRAPH_TYPE || ddl->kind == GQL_DROP_GRAPH_TYPE)
 		execute_graph_type_ddl(ddl, source, qualified, request);

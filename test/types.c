@@ -187,5 +187,27 @@ pg_gql_test_type_resolution(PG_FUNCTION_ARGS)
 	result = gql_combine_types(list_make2(r, rf), GQL_COMBINE_STATIC);
 	field = linitial(result->fields);
 	VERIFY(!result->nullable && field->type->nullable && field->type->family == GQL_TYPED_FLOAT);
+
+	/* Nullable records containing bounded and unbounded lists. The union
+	 * of the length ranges and each level's nullability are independent. */
+	{
+		GqlValueType *x = field_record("v", gql_list_type(str, 3, true, false));
+		GqlValueType *y = field_record("v", gql_list_type(text8, -1, false, true));
+		GqlValueType *unbounded = gql_value_type(GQL_TYPED_STRING, false);
+		GqlValueType *wide = gql_record_type(list_make2(gql_type_field("v", integer),
+														 gql_type_field("w", str)), false);
+
+		result = gql_combine_types(list_make2(x, y), GQL_COMBINE_STATIC);
+		VERIFY(result && !result->nullable && list_length(result->fields) == 1);
+		field = linitial(result->fields);
+		VERIFY(field->type->nullable && !field->type->group && field->type->max_items == -1);
+		VERIFY(!field->type->element->nullable && field->type->element->bounds.lower == 1 &&
+			   field->type->element->bounds.upper == 8);
+		VERIFY(!gql_type_precedence(result, gql_combine_types(list_make2(y, x), GQL_COMBINE_STATIC)));
+		VERIFY(!gql_combine_types(list_make2(wide, x), GQL_COMBINE_STATIC));
+		VERIFY(!gql_combine_types(list_make2(x, wide), GQL_COMBINE_STATIC));
+		result = gql_combine_types(list_make3(str, unbounded, text8), GQL_COMBINE_STATIC);
+		VERIFY(result && result->bounds.kind == GQL_BOUND_NONE);
+	}
 	PG_RETURN_BOOL(true);
 }

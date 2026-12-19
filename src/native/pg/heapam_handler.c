@@ -810,6 +810,7 @@ heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 #endif
 {
 	RewriteState rwstate;
+	const bool	use_index_scan = OldIndex != NULL && !use_sort;
 	IndexScanDesc indexScan;
 	TableScanDesc tableScan;
 	HeapScanDesc heapScan;
@@ -860,7 +861,7 @@ heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 	 * that still need to be copied, we scan with SnapshotAny and use
 	 * HeapTupleSatisfiesVacuum for the visibility test.
 	 */
-	if (OldIndex != NULL && !use_sort)
+	if (use_index_scan)
 	{
 		const int	ci_index[] = {
 			PROGRESS_CLUSTER_PHASE,
@@ -918,7 +919,7 @@ heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 
 		CHECK_FOR_INTERRUPTS();
 
-		if (indexScan != NULL)
+		if (use_index_scan)
 		{
 			if (!index_getnext_slot(indexScan, ForwardScanDirection, slot))
 				break;
@@ -1066,9 +1067,9 @@ heapam_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 		}
 	}
 
-	if (indexScan != NULL)
+	if (use_index_scan)
 		index_endscan(indexScan);
-	if (tableScan != NULL)
+	else
 		table_endscan(tableScan);
 	if (slot)
 		ExecDropSingleTupleTableSlot(slot);

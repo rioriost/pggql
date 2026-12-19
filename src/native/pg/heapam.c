@@ -4224,7 +4224,6 @@ l2:
 		heaptup = gql_native_encode(logical, RelationGetDescr(relation));
 		if (logical != newtup)
 			heap_freetuple(logical);
-		newtupsize = MAXALIGN(heaptup->t_len);
 	}
 	newpage = BufferGetPage(newbuf);
 
@@ -5611,18 +5610,14 @@ failed:
 
 	END_CRIT_SECTION();
 
-	/* release VM lock first, since it covers many heap blocks */
-	if (unlock_vmbuffer)
-	{
-		LockBuffer(vmbuffer, BUFFER_LOCK_UNLOCK);
-		unlock_vmbuffer = false;
-	}
-
 	result = TM_Ok;
 
 out_locked:
+	/* Release the VM lock before the heap lock. Early exits never took it. */
+	Assert(!unlock_vmbuffer || result == TM_Ok);
+	if (unlock_vmbuffer)
+		LockBuffer(vmbuffer, BUFFER_LOCK_UNLOCK);
 	LockBuffer(*buffer, BUFFER_LOCK_UNLOCK);
-	Assert(!unlock_vmbuffer);
 
 out_unlocked:
 	if (BufferIsValid(vmbuffer))
