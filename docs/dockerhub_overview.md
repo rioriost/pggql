@@ -17,6 +17,8 @@ All official `rioriost/pggql` images are multi-architecture manifests built for 
 | :--- | :--- | :--- | :--- | :--- |
 | **`latest`**, **`pg18`**, **`pg18.7`** | PostgreSQL 18.7 | `postgres:18.7-bookworm` | `linux/amd64`, `linux/arm64` | Latest production-ready image on PostgreSQL 18 (Recommended) |
 | **`pg19`**, **`pg19.0`** | PostgreSQL 19.0 | `postgres:19.0-bookworm` | `linux/amd64`, `linux/arm64` | Latest image on PostgreSQL 19 |
+| **`1.0.1`**, **`1.0.1-pg18`**, **`1.0.1-pg18.7`** | PostgreSQL 18.7 | `postgres:18.7-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.1` GA release for PostgreSQL 18 |
+| **`1.0.1-pg19`**, **`1.0.1-pg19.0`** | PostgreSQL 19.0 | `postgres:19.0-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.1` GA release for PostgreSQL 19 |
 | **`1.0.0`**, **`1.0.0-pg18`**, **`1.0.0-pg18.7`** | PostgreSQL 18.7 | `postgres:18.7-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.0` GA release for PostgreSQL 18 |
 | **`1.0.0-pg19`**, **`1.0.0-pg19.0`** | PostgreSQL 19.0 | `postgres:19.0-bookworm` | `linux/amd64`, `linux/arm64` | Pinned `pggql 1.0.0` GA release for PostgreSQL 19 |
 
@@ -31,18 +33,18 @@ All official `rioriost/pggql` images are multi-architecture manifests built for 
 docker run -d \
   --name pggql \
   -e POSTGRES_PASSWORD=postgres \
-  -p 5432:5432 \
+  -p 127.0.0.1:5432:5432 \
   rioriost/pggql:latest
 
 # Or PostgreSQL 19
 docker run -d \
   --name pggql-pg19 \
   -e POSTGRES_PASSWORD=postgres \
-  -p 5433:5432 \
+  -p 127.0.0.1:5433:5432 \
   rioriost/pggql:pg19
 ```
 
-During initial container startup (`initdb`), `/docker-entrypoint-initdb.d/10-pggql.sh` automatically enables `CREATE EXTENSION IF NOT EXISTS pg_gql;` in `POSTGRES_DB`, `postgres`, and `template1` (so any newly created database also has `pg_gql` pre-installed).
+When the data directory is empty, the initialization script enables `pg_gql` in `POSTGRES_DB` (defaults to `POSTGRES_USER`, normally `postgres`). For other databases, run `CREATE EXTENSION IF NOT EXISTS pg_gql;` in each one. Restarting a container with existing data does not rerun initialization or update the extension.
 
 ### 2. Run Your First ISO GQL Query
 
@@ -103,22 +105,26 @@ FROM gql.query(
 
 ---
 
-## Production Usage with Docker Compose
+## Docker Compose
+
+For a new deployment, mount the volume at `/var/lib/postgresql`. The default data directory is `/var/lib/postgresql/18/docker` on PostgreSQL 18 and `/var/lib/postgresql/19/docker` on PostgreSQL 19. Use a separate volume for each major version.
+
+**Existing deployments** — Check `SHOW data_directory;` and the container's mounts before recreating it. If you mounted only `/var/lib/postgresql/data`, the active cluster may be in a different volume. Back up and verify the data before changing mounts. See the [1.0.1 upgrade guide](https://github.com/rioriost/pggql/blob/pggql-1.0.1/README.md#updating-existing-databases-to-101) for upgrading the extension.
 
 ```yaml
 services:
   pggql:
-    image: rioriost/pggql:1.0.0-pg18
+    image: rioriost/pggql:1.0.1-pg18
     container_name: pggql
     restart: unless-stopped
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: change_me_in_production
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting Compose}
       POSTGRES_DB: appdb
     volumes:
-      - pggql_data:/var/lib/postgresql/data
+      - pggql_data:/var/lib/postgresql
     command:
       - "postgres"
       - "-c"
