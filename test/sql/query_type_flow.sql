@@ -165,6 +165,8 @@ BEGIN
         ('USE flow_closed MATCH (n:Person) RETURN [n] IS TYPED LIST<(:Person {i INT,s STRING})>', true),
         ('USE flow_closed MATCH (n:Person) RETURN CASE n WHEN IS TYPED NODE TYPE City THEN TRUE ELSE FALSE END', false),
         ('USE flow_closed MATCH ()-[e:Born]->() RETURN e IS TYPED DIRECTED EDGE LABEL Born {i INT} CONNECTING (Person TO City)', true),
+        ('USE flow_closed MATCH ()-[e:Born]->() RETURN e IS TYPED DIRECTED EDGE LABEL Born {i INT} CONNECTING (City TO Person)', false),
+        ('USE flow_closed MATCH ()-[e:Born]->() RETURN e IS TYPED DIRECTED EDGE LABEL Born {i INT} CONNECTING (Person TO Missing)', false),
         ('USE flow_closed MATCH ()-[e:Born]->() RETURN e IS TYPED (:City)-[:Born {i INT}]->(:Person)', false),
         ('USE flow_closed RETURN CURRENT_GRAPH IS TYPED GRAPH { (:Person) }', false),
         ('USE flow_closed RETURN CURRENT_GRAPH IS TYPED GRAPH { (p:Person {i INT,s STRING}), (c:City {s STRING}), (p)-[:Born {i INT}]->(c) }', true),

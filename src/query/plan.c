@@ -1360,6 +1360,8 @@ resolve_select_input_column(const GqlQuery *query, GqlExpr *expr, Oid graphid)
 	if (input == NULL)
 		return false;
 	expr->binding = -1;
+	/* Remember the owner even for a direct projection. A later correlated
+	 * reference must read this row, even if a local name is identical. */
 	expr->select_input_owner = query;
 	if (expr->kind == GQL_EXPR_VARIABLE || expr->kind == GQL_EXPR_SOURCE_COLUMN)
 	{
@@ -1378,6 +1380,8 @@ resolve_select_input_column(const GqlQuery *query, GqlExpr *expr, Oid graphid)
 	switch (expr->kind)
 	{
 		case GQL_EXPR_PROPERTY:
+			/* A property map stores a tagged scalar. Only an explicit
+			 * cast should replace that carrier with a SQL scalar type. */
 			if (typed_element_type(input->type))
 			{
 				if (!expr->map_property && OidIsValid(expr->type) && expr->type != JSONBOID)
@@ -3922,6 +3926,8 @@ lower_fixed_scalar_element_tests(const GqlQuery *query, const GqlBindings *bindi
 			const GqlQuery *owner;
 			uint32		elem_mask = 0;
 
+			/* Only look through the query boundary if neither a pattern
+			 * variable nor a projected column supplies the element. */
 			if (input == NULL && binding < 0 &&
 				(owner = find_ambient_select_input(query, operand->variable)) != NULL)
 				input = select_input_column(owner, operand->variable, NULL);
@@ -3953,6 +3959,8 @@ lower_fixed_scalar_element_tests(const GqlQuery *query, const GqlBindings *bindi
 			const GqlBinding *domain = NULL;
 			List	   *refs = NIL;
 
+			/* Defer rewriting the arms until they all agree on a domain.
+			 * Otherwise an ID would lose the graph needed by the type test. */
 			if (collect_fixed_element_results(query, bindings, scalar->left, unit, &domain, &refs) &&
 				domain != NULL)
 			{
@@ -4511,6 +4519,8 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 		durations == GQL_TYPED_DURATION)
 		return;
 	type = gql_combine_types(types, GQL_COMBINE_CLOSED);
+	if (type == NULL)
+		elog(ERROR, "missing result type for a closed GQL union");
 	if (type->family != GQL_TYPED_ANY || type->open)
 		return;
 	root->union_result = true;
@@ -17982,6 +17992,8 @@ let_conversion(GqlScalarExpr *expr, GqlValueType *source, GqlValueType *target)
 	if (!expr || target->open ||
 		(source->family == GQL_TYPED_NULL && !has_row_operand(expr) && !expr->value.parameter))
 		return expr;
+	/* A structured choice has no single scalar carrier. Convert results
+	 * independently, leaving the CASE selector and conditions untouched. */
 	if (!scalar_union && source->family == GQL_TYPED_ANY && !source->open && is_choice(expr))
 	{
 		GqlScalarExpr *arm = expr->kind == GQL_SCALAR_SIMPLE_CASE ? expr->right : expr;
@@ -18005,6 +18017,8 @@ let_conversion(GqlScalarExpr *expr, GqlValueType *source, GqlValueType *target)
 	}
 	if (target->family == GQL_TYPED_ANY)
 	{
+		/* Filter only known sources here. A dynamic source needs every
+		 * candidate in precedence order when its value becomes available. */
 		bool		dynamic = source->family == GQL_TYPED_ANY || source->family == GQL_TYPED_NULL;
 		bool		mixed = false;
 		List	   *scalars = NIL;
@@ -26252,6 +26266,8 @@ emit_json_type_test(StringInfo sql, uint32 mask, const List *limits, bool nullab
 	ListCell   *cell;
 
 	check_stack_depth();
+	/* JSON numbers erase the distinction between approximate and exact
+	 * values. Temporal values also share their encoding with strings. */
 	if (declared && declared->family == GQL_TYPED_FLOAT)
 		approximate = true;
 	if (declared && declared->family != GQL_TYPED_ANY &&
@@ -26299,6 +26315,8 @@ emit_json_type_test(StringInfo sql, uint32 mask, const List *limits, bool nullab
 
 				appendStringInfoString(sql, " AND NOT EXISTS (SELECT FROM pg_catalog.jsonb_array_elements("
 									   "typed_test.v) AS typed_test(v) WHERE NOT (");
+				/* Tagged collections and native property scalars carry
+				 * type information that JSON recursion alone would lose. */
 				if (collection && collection->collection_types)
 					emit_tagged_test(sql, collection->collection_types, element->mask, element->limits, !element->not_null);
 				else if (collection && collection->operand->type == gql_type_oid("property_scalar"))
@@ -27122,8 +27140,8 @@ find_constructor_field(const GqlScalarExpr *expr, const GqlScalarExpr **root)
  * a nullable property still requires a key in both storage formats.
  */
 static void
-emit_element_shape(StringInfo sql, const GqlGraphRef *graph, const GqlValueType *type,
-				   const char *alias)
+emit_element_shape(StringInfo sql, const GqlGraphRef *graph, const GqlGraphDdl *ddl,
+				   const GqlValueType *type, const char *alias)
 {
 	ListCell   *cell;
 	List	   *labels = type->labels;
@@ -27131,7 +27149,6 @@ emit_element_shape(StringInfo sql, const GqlGraphRef *graph, const GqlValueType 
 
 	if (type->type_name)
 	{
-		GqlGraphDdl *ddl = gql_stored_declaration(graph->name);
 		bool		found = false;
 
 		foreach(cell, ddl ? ddl->node_types : NIL)
@@ -27212,8 +27229,16 @@ emit_element_shape(StringInfo sql, const GqlGraphRef *graph, const GqlValueType 
 void
 gql_emit_element_constraint(StringInfo sql, const GqlGraphRef *graph, const GqlValueType *type)
 {
+	const GqlGraphDdl *ddl = NULL;
+
+	/* Resolve all named shapes against the same stored declaration.
+	 * An undirected edge checks both orientations of each endpoint. */
+	if (type->type_name || (type->source && type->source->type_name) ||
+		(type->target && type->target->type_name))
+		ddl = gql_stored_declaration(graph->name);
+
 	appendStringInfoChar(sql, '(');
-	emit_element_shape(sql, graph, type, "r");
+	emit_element_shape(sql, graph, ddl, type, "r");
 	if (type->source || type->target)
 	{
 		appendStringInfoString(sql, " AND (");
@@ -27223,12 +27248,12 @@ gql_emit_element_constraint(StringInfo sql, const GqlGraphRef *graph, const GqlV
 			if (type->source)
 			{
 				appendStringInfoString(sql, " AND ");
-				emit_element_shape(sql, graph, type->source, i ? "t" : "s");
+				emit_element_shape(sql, graph, ddl, type->source, i ? "t" : "s");
 			}
 			if (type->target)
 			{
 				appendStringInfoString(sql, " AND ");
-				emit_element_shape(sql, graph, type->target, i ? "s" : "t");
+				emit_element_shape(sql, graph, ddl, type->target, i ? "s" : "t");
 			}
 			appendStringInfoChar(sql, ')');
 		}

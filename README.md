@@ -562,7 +562,7 @@ flowchart TD
 | `src/query/execute.c` | Query execution, `execute_fixed_count`, parallel `GqlGraphScan` CustomScan, and `DestTuplestore` streaming |
 | `src/query/shortest.c` | Direct B-Tree bidirectional BFS (`GqlBfsDirect`) with RLS visibility caching |
 | `formal/` | **Lean 4** formal specification (`PggqlFormal.lean`), **Frama-C** ACSL contracts, **CBMC** harnesses, and **TLA+** models |
-| `test/` | 44 SQL regression suites (`test/sql/`), 22 concurrency isolation specs (`test/specs/`), and 128 recovery, replication and upgrade TAP tests (`test/t/`) |
+| `test/` | 45 SQL regression suites (`test/sql/`), 22 concurrency isolation specs (`test/specs/`), and 128 recovery, replication and upgrade TAP tests (`test/t/`) |
 | `tools/` | Reproducible container runners and benchmark suites against Apache AGE and Neo4j |
 
 ---
@@ -577,7 +577,7 @@ Using [Apple Container](https://github.com/apple/container) 1.7.1+, neither Dock
 # Start the Apple Container runtime once
 container system start --enable-kernel-install
 
-# Run the full test suite (44 regression, 22 isolation, 128 TAP tests) on PostgreSQL 18
+# Run the full test suite (45 regression, 22 isolation, 128 TAP tests) on PostgreSQL 18
 make test
 
 # Run the full test suite on PostgreSQL 19
@@ -613,7 +613,7 @@ The GitHub Actions workflow [`.github/workflows/docker-publish.yml`](.github/wor
 1. **Triggers**:
    - Release tags publish after the release gate. Pushes to `main` test the images. Scheduled and manual rebuilds use the latest published stable release's source.
    - **Upstream PostgreSQL 18 / 19 updates**: A daily scheduled check (`tools/resolve-pg-images.py`) queries Docker Hub's official `library/postgres` repository for new `18.x-bookworm` and `19.x-bookworm` releases or security rebuilds.
-2. **Verification Gate**: Before any image is pushed, CI runs the full **44 SQL regression**, **22 isolation**, and **128 TAP tests** plus an end-to-end production container smoke test (`tools/test-runtime-image.sh`) on both PostgreSQL 18 and PostgreSQL 19.
+2. **Verification Gate**: Before any image is pushed, CI runs the full **45 SQL regression**, **22 isolation**, and **128 TAP tests** plus an end-to-end production container smoke test (`tools/test-runtime-image.sh`) on both PostgreSQL 18 and PostgreSQL 19.
 3. **Repository Secrets Configuration**: Configure `DOCKERHUB_TOKEN` (Docker Hub Personal Access Token) and optional `DOCKERHUB_USERNAME` (defaults to `rioriost`) in GitHub Repository Secrets/Variables to enable live multi-arch pushing and README synchronization.
 
 ### Reproducing the Benchmarks (`pggql` vs. Apache AGE vs. Neo4j)

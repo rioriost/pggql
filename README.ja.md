@@ -561,7 +561,7 @@ flowchart TD
 | `src/query/execute.c` | クエリ実行、`execute_fixed_count`、並列 `GqlGraphScan` CustomScan、`DestTuplestore` ストリーミング |
 | `src/query/shortest.c` | RLS 可視性キャッシュ対応の B-Tree 直接走査双方向 BFS（`GqlBfsDirect`） |
 | `formal/` | **Lean 4** 形式仕様（`PggqlFormal.lean`）、**Frama-C** ACSL 契約、**CBMC** ハーネス、**TLA+** モデル |
-| `test/` | SQL 回帰テスト 44 本（`test/sql/`）、分離レベルテスト 22 本（`test/specs/`）、リカバリ・レプリケーション・更新の TAP テスト 128 本（`test/t/`） |
+| `test/` | SQL 回帰テスト 45 本（`test/sql/`）、分離レベルテスト 22 本（`test/specs/`）、リカバリ・レプリケーション・更新の TAP テスト 128 本（`test/t/`） |
 | `tools/` | コンテナテストランナーおよび Apache AGE / Neo4j 比較ベンチマークスイート |
 
 ---
@@ -576,7 +576,7 @@ flowchart TD
 # Apple Container ランタイムの起動
 container system start --enable-kernel-install
 
-# PostgreSQL 18 上での全テスト実行（回帰 44 本、分離 22 本、TAP 128 本）
+# PostgreSQL 18 上での全テスト実行（回帰 45 本、分離 22 本、TAP 128 本）
 make test
 
 # PostgreSQL 19 上での全テスト実行
@@ -612,7 +612,7 @@ GitHub Actions ワークフロー [`.github/workflows/docker-publish.yml`](.gith
 1. **自動起動トリガー**:
    - リリースタグは配布物の検証後に公開します。`main` へのプッシュではイメージを検査します。定期・手動の再ビルドには公開済みの最新安定版のソースを使います。
    - **PostgreSQL 18 / 19 のバージョンアップ**: 日次スケジュール実行される `tools/resolve-pg-images.py` が Docker Hub 公式 `library/postgres` の最新 `18.x-bookworm` / `19.x-bookworm` タグおよびイメージ更新日時を監視し、新バージョンまたはセキュリティ再ビルドを自動検知。
-2. **品質ゲート**: プッシュ前に必ず解決された PostgreSQL 18 / 19 の各バージョン上で **SQL 回帰テスト 44 本・分離レベルテスト 22 本・TAP テスト 128 本**、および本番ランタイムイメージの起動・GQL 実行スモークテスト（`tools/test-runtime-image.sh`）を完走させます。
+2. **品質ゲート**: プッシュ前に必ず解決された PostgreSQL 18 / 19 の各バージョン上で **SQL 回帰テスト 45 本・分離レベルテスト 22 本・TAP テスト 128 本**、および本番ランタイムイメージの起動・GQL 実行スモークテスト（`tools/test-runtime-image.sh`）を完走させます。
 3. **シークレット設定**: GitHub リポジトリの Actions Secrets に `DOCKERHUB_TOKEN`（Docker Hub アクセストークン）を設定することで、`linux/amd64` / `linux/arm64` マルチアーキテクチャイメージのプッシュと Docker Hub 概要ページの自動同期が有効になります（ユーザー名は既定で `rioriost`、Variables の `DOCKERHUB_USERNAME` で変更可能）。
 
 ### ベンチマークスイートの再現手順（`pggql` vs. Apache AGE vs. Neo4j）

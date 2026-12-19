@@ -67,6 +67,9 @@ jobs:
                       uri = site.get("artifactLocation", {}).get("uri", "unknown")
                       line = site.get("region", {}).get("startLine", "?")
                       locations[result["ruleId"]].append(f"{uri}:{line}")
+                      # Manual runs skip SARIF upload. Keep the explanation in the job log.
+                      print("CodeQL finding", json.dumps([result["ruleId"], uri, line,
+                                                           result.get("message", {}).get("text")]))
           count = sum(map(len, locations.values()))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               print(f"CodeQL reported {count} results before triage.\n", file=summary)
