@@ -1337,6 +1337,17 @@ resolve_ambient_pattern_column(const GqlQuery *query, const char *name, const ch
 
 static const GqlGraphRef *image_graph(const GqlExpr *expr);
 
+/* A SELECT image keeps its element kind across both property formats. */
+static uint32
+element_image_family(Oid type)
+{
+	if (type == gql_type_oid("node_value") || type == gql_type_oid("typed_node_value"))
+		return GQL_TYPED_NODE;
+	if (type == gql_type_oid("edge_value") || type == gql_type_oid("typed_edge_value"))
+		return GQL_TYPED_EDGE;
+	return 0;
+}
+
 static bool
 typed_element_type(Oid type)
 {
@@ -1353,6 +1364,7 @@ static bool
 resolve_select_input_column(const GqlQuery *query, GqlExpr *expr, Oid graphid)
 {
 	const GqlExpr *input = select_input_column(query, expr->variable, &expr->source_column);
+	uint32		family;
 	bool		node;
 	bool		edge;
 	bool		valid = false;
@@ -1363,20 +1375,22 @@ resolve_select_input_column(const GqlQuery *query, GqlExpr *expr, Oid graphid)
 	/* Remember the owner even for a direct projection. A later correlated
 	 * reference must read this row, even if a local name is identical. */
 	expr->select_input_owner = query;
+	family = element_image_family(input->type);
 	if (expr->kind == GQL_EXPR_VARIABLE || expr->kind == GQL_EXPR_SOURCE_COLUMN)
 	{
 		expr->kind = GQL_EXPR_SOURCE_COLUMN;
 		expr->type = input->type;
 		expr->map_property = input->map_property;
-		if (typed_element_type(input->type))
+		if (family != 0)
 		{
+			/* A subsequent constraint needs the original graph after aliasing. */
 			expr->element_graph = image_graph(input);
-			expr->element_node = input->element_node;
+			expr->element_node = family == GQL_TYPED_NODE;
 		}
 		return true;
 	}
-	node = input->type == gql_type_oid("node_value") || input->type == gql_type_oid("typed_node_value");
-	edge = input->type == gql_type_oid("edge_value") || input->type == gql_type_oid("typed_edge_value");
+	node = family == GQL_TYPED_NODE;
+	edge = family == GQL_TYPED_EDGE;
 	switch (expr->kind)
 	{
 		case GQL_EXPR_PROPERTY:
@@ -2881,7 +2895,7 @@ use_fixed_binding_presence(const GqlQuery *query, const GqlBindings *bindings, G
 	}
 	if (input == NULL)
 		return;
-	if (input->type == gql_type_oid("node_value") || input->type == gql_type_oid("edge_value"))
+	if (element_image_family(input->type) != 0)
 		expr->kind = GQL_EXPR_GRAPH_ID;
 	else if (path_column(input))
 		expr->kind = GQL_EXPR_PATH_LENGTH;
@@ -3933,13 +3947,12 @@ lower_fixed_scalar_element_tests(const GqlQuery *query, const GqlBindings *bindi
 				input = select_input_column(owner, operand->variable, NULL);
 			if (binding >= 0)
 				elem_mask = bindings->entities[binding].node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
-			else if (input != NULL && input->type == gql_type_oid("node_value"))
-				elem_mask = GQL_TYPED_NODE;
-			else if (input != NULL && input->type == gql_type_oid("edge_value"))
-				elem_mask = GQL_TYPED_EDGE;
-			else if ((input != NULL && path_column(input)) ||
-					 find_path(query, operand->variable, NULL) != NULL ||
-					 find_ambient_path(query, operand->variable, NULL, NULL) != NULL)
+			else if (input != NULL)
+				elem_mask = element_image_family(input->type);
+			if (elem_mask == 0 &&
+				((input != NULL && path_column(input)) ||
+				 find_path(query, operand->variable, NULL) != NULL ||
+				 find_ambient_path(query, operand->variable, NULL, NULL) != NULL))
 				elem_mask = GQL_TYPED_PATH;
 			if (elem_mask != 0)
 			{

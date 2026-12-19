@@ -517,5 +517,61 @@ BEGIN
 
     PERFORM gql.request('DROP GRAPH gr');
 END $$;
+
+-- A projected element keeps its kind and graph after each SELECT boundary.
+-- Check both property representations against the same direct MATCH.
+DO $$
+DECLARE
+    g text;
+    clause text;
+    ncol text;
+    ecol text;
+    item record;
+    statement text;
+    hit boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH sel_map ANY');
+    PERFORM gql.execute_ddl('CREATE GRAPH sel_json ANY');
+    FOREACH g IN ARRAY ARRAY['sel_map', 'sel_json'] LOOP
+        PERFORM gql.request('USE ' || g || ' INSERT (:S {i:1})-[:E]->(:T)');
+        clause := g || ' MATCH (n:S)-[e:E]->(m)';
+        ncol := 'n';
+        ecol := 'e';
+        FOR depth IN 0..2 LOOP
+            FOR item IN SELECT * FROM (VALUES
+                (ncol || ' IS NOT NULL', true),
+                (ncol || ' IS TYPED NODE', true),
+                (ncol || ' IS TYPED EDGE', false),
+                (ncol || ' IS TYPED (:S {i INT})', true),
+                (ncol || ' IS TYPED (:T {i INT})', false),
+                (ecol || ' IS NOT NULL', true),
+                (ecol || ' IS TYPED EDGE', true),
+                (ecol || ' IS TYPED NODE', false),
+                (ecol || ' IS TYPED (:S {i INT})-[:E]->(:T)', true),
+                (ecol || ' IS TYPED (:T)-[:E]->(:S {i INT})', false)
+            ) AS tests(expr, expected) LOOP
+                statement := 'SELECT ' || item.expr || ' AS v FROM ' || clause;
+                SELECT v INTO STRICT hit FROM gql.request(statement) AS t(v boolean);
+                ASSERT hit IS NOT DISTINCT FROM item.expected, statement;
+            END LOOP;
+            clause := '{ SELECT ' || ncol || ' AS a, ' || ecol || ' AS b FROM ' || clause || ' }';
+            ncol := 'a';
+            ecol := 'b';
+        END LOOP;
+        -- The local edge alias shadows the outer node. A distinct outer
+        -- alias remains available to a correlated SELECT predicate.
+        ASSERT (SELECT v FROM gql.request(
+            'SELECT EXISTS { SELECT 1 AS p FROM { SELECT e AS n FROM ' || g ||
+            ' MATCH ()-[e]->() } WHERE n IS TYPED (:S {i INT})-[:E]->(:T) } AS v FROM ' ||
+            g || ' MATCH (n:S)') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request(
+            'SELECT EXISTS { SELECT 1 AS p FROM ' || g || ' MATCH (z)
+             WHERE a IS TYPED (:S {i INT}) } AS v FROM { SELECT n AS a FROM ' ||
+            g || ' MATCH (n:S) }') AS t(v boolean));
+        PERFORM gql.request('DROP GRAPH ' || g);
+    END LOOP;
+END;
+$$;
+
 DROP EXTENSION pg_gql;
 SELECT 'SELECT DISTINCT sort scope and typed projections checked';
