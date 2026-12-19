@@ -52,6 +52,23 @@ jobs:
           upload: false
           output: sarif-results
 
+      - name: Count CodeQL findings before optional upload
+        run: |
+          python3 - <<'PY'
+          import collections, json, os, pathlib
+          reports = list(pathlib.Path("sarif-results").rglob("*.sarif"))
+          if not reports:
+              raise SystemExit("CodeQL produced no SARIF report")
+          counts = collections.Counter(result["ruleId"] for report in reports
+                                       for run in json.loads(report.read_text())["runs"]
+                                       for result in run.get("results", []))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"CodeQL reported {sum(counts.values())} results before triage.\n", file=summary)
+              for rule, count in sorted(counts.items()):
+                  print(f"- `{rule}` × {count}", file=summary)
+          PY
+          cat "$GITHUB_STEP_SUMMARY"
+
       - name: Upload SARIF if Code Scanning is enabled
         if: github.event_name != 'workflow_dispatch'
         uses: github/codeql-action/upload-sarif@v4
@@ -87,6 +104,29 @@ jobs:
             PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config \
             HARDEN_CFLAGS="-Werror -Wno-unknown-warning-option -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -Wshadow-all -Wunused -Wunused-parameter -Wunreachable-code -Wcast-function-type-strict -Wredundant-decls -fstack-protector-strong -Wformat -Wformat-security"
           make -f Makefile.pgxs clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
-          scan-build --use-cc=clang make -f Makefile.pgxs \
+          scan-build -plist-html -o "$RUNNER_TEMP/scan" --use-cc=clang make -f Makefile.pgxs \
             PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config \
             HARDEN_CFLAGS="-Werror -Wno-unknown-warning-option -Wall -Wextra -Wno-sign-compare -Wno-missing-field-initializers -Wshadow -Wunused -Wunused-parameter -fstack-protector-strong -Wformat -Wformat-security"
+
+      - name: Summarize analyzer diagnostics, including calls into PostgreSQL headers
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, plistlib
+          reports = pathlib.Path(os.environ["RUNNER_TEMP"]) / "scan"
+          findings = set()
+          for report in reports.rglob("*.plist"):
+              data = plistlib.loads(report.read_bytes())
+              for diagnostic in data["diagnostics"]:
+                  locations = [p["location"] for p in diagnostic["path"] if "location" in p]
+                  locations.append(diagnostic["location"])
+                  frames = [(data["files"][loc["file"]], loc["line"]) for loc in locations]
+                  source = next((f for f in reversed(frames) if not f[0].startswith("/usr/")), frames[-1])
+                  findings.add((diagnostic["check_name"], source, frames[-1]))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"Clang reported {len(findings)} distinct locations before triage.\n", file=summary)
+              for checker, (src, line), (dst, end) in sorted(findings):
+                  print(f"- `{checker}` at `{src}:{line}` → `{dst}:{end}`", file=summary)
+          if findings:
+              print(f"::warning::Review {len(findings)} Clang diagnostics in the job summary.")
+          PY
+          cat "$GITHUB_STEP_SUMMARY"

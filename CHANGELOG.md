@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Support session graph references and single-row constant binding tables in `gql.request`. Add static regression cases for 228 optional feature IDs from the 2024 catalog.
 
 ### Fixed
+- Preserve all pairwise comparisons in SAME and ALL_DIFFERENT predicates regardless of C argument evaluation order.
 - Preserve dynamic property frames and outer variable scope in correlated SELECT queries. Evaluate correlated CASE branches only when selected.
 - Preserve existing exact packing functions and their settings during extension updates. Test both the direct upgrade and the intermediate 1.0.0 step.
 - Validate archive contents and release versions, derive shared-library dependencies from each package and test installation on a clean runtime. Keep development and prerelease images from replacing stable Docker tags.

@@ -9739,6 +9739,20 @@ RETURN @'a\nb''c' AS s1, // inline comment
         'annex_d_bc',
         $gql$INSERT (a:Person {name: 'Alice', age: 30})-[e:KNOWS {since: 2020}]->(b:Person {name: 'Bob'}) RETURN GRAPH_ID(e)$gql$
     ) AS t(id gql.graphid);
+    -- WHERE builds a predicate tree separately from RETURN. Only the first
+    -- pair fails for (a, a, b), so losing it would incorrectly admit the row.
+    ASSERT NOT EXISTS (SELECT FROM gql.query('annex_d_bc', $gql$
+        MATCH (a:Person)-[e:KNOWS]->(b:Person)
+        WHERE ALL_DIFFERENT(a, a, b) RETURN GRAPH_ID(e)
+    $gql$) AS t(id gql.graphid));
+    ASSERT NOT EXISTS (SELECT FROM gql.query('annex_d_bc', $gql$
+        MATCH (a:Person)-[e:KNOWS]->(b:Person)
+        WHERE SAME(a, b) RETURN GRAPH_ID(e)
+    $gql$) AS t(id gql.graphid));
+    ASSERT (SELECT count(*) = 1 FROM gql.query('annex_d_bc', $gql$
+        MATCH (a:Person)-[e:KNOWS]->(b:Person)
+        WHERE SAME(a, a, a) AND ALL_DIFFERENT(a, b) RETURN GRAPH_ID(e)
+    $gql$) AS t(id gql.graphid));
     ASSERT (SELECT dir AND NOT not_dir AND a_src AND NOT a_not_src AND b_dst AND NOT b_not_dst
                AND NOT b_src AND NOT a_dst
                AND diff_ab AND NOT diff_aa AND same_aa AND NOT same_ab

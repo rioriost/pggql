@@ -3677,7 +3677,7 @@ check_legacy_filter_limit(GqlParser *parser, int first_filter)
 		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL filters");
 }
 
-static GqlPredicate *finish_predicate_chain(GqlPredicateKind kind, GqlPredicate *predicate, List *rest);
+static GqlPredicate *balance_predicates(GqlPredicateKind kind, const List *terms, int first, int end);
 
 static GqlPredicate *
 parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
@@ -3800,8 +3800,9 @@ parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
 					terms = lappend(terms, pair);
 				}
 			}
-			predicate = finish_predicate_chain(GQL_PREDICATE_AND, linitial(terms),
-											   list_delete_first(terms));
+			/* All pairs are already in order. Keep the list intact until consumed. */
+			predicate = balance_predicates(GQL_PREDICATE_AND, terms, 0, list_length(terms));
+			list_free(terms);
 			return parse_truth_suffix(parser, predicate);
 		}
 	}
