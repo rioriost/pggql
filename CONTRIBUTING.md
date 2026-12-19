@@ -25,7 +25,7 @@ pggql/
 │   ├── PggqlSpec/            # Lean 4 formal semantics & equivalence proofs
 │   ├── frama-c/              # Frama-C WP + Z3 ACSL memory-safety proofs
 │   └── cbmc/                 # CBMC bounded model checking harnesses
-├── test/                     # SQL regression (27), isolation (22), TAP recovery (90)
+├── test/                     # SQL regression (29), isolation (22), TAP (101)
 └── tools/                    # Container test runners & 3-engine benchmark suites
 ```
 
@@ -45,7 +45,7 @@ pggql/
 All builds and test suites run inside disposable containers with zero host PostgreSQL dependencies:
 
 ```sh
-# Run the full test suite on PostgreSQL 18 (27 SQL regression + 22 isolation + 90 TAP tests)
+# Run the full test suite on PostgreSQL 18 (29 SQL regression + 22 isolation + 101 TAP tests)
 make test
 
 # Run the full test suite on PostgreSQL 19
@@ -94,8 +94,8 @@ TEST_BASE_IMAGE=pggql-test-base:pg18-trixie make test
 
 1. **Focused Changes:** Keep pull requests scoped to a single feature, bug fix, or optimization slice.
 2. **Verification Checklist:**
-   - [ ] `make test` passes (PostgreSQL 18: 27 regression, 22 isolation, 90 TAP tests)
-   - [ ] `make test-pg19` passes (PostgreSQL 19: 27 regression, 22 isolation, 90 TAP tests)
+   - [ ] `make test` passes (PostgreSQL 18: 29 regression, 22 isolation, 101 TAP tests)
+   - [ ] `make test-pg19` passes (PostgreSQL 19: 29 regression, 22 isolation, 101 TAP tests)
    - [ ] `make test-formal` and `make test-formal-engine` pass without warnings or `sorry`
    - [ ] `make test-frama-c` passes if storage/codec files were touched
    - [ ] Bilingual documentation (`docs/*_en.md` and `docs/*_ja.md`) updated

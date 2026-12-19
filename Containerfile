@@ -20,6 +20,7 @@ COPY LICENSES/ LICENSES/
 COPY src/ src/
 COPY sql/ sql/
 COPY test/ test/
+COPY formal/type_checks/ formal/type_checks/
 COPY tools/test-container.sh tools/bench-expand-fixture.sql tools/bench-expand.sql tools/bench-rls.sql tools/
 
 RUN make -f Makefile.pgxs \

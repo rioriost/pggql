@@ -35,6 +35,8 @@ $writer->query_safe(q(
 is($primary->safe_psql('postgres',
         q(SELECT gql.create_edge('durable', '1', '2', 'COMMITTED'))),
     '11', 'committed edge uses the graph-wide allocator');
+$primary->safe_psql('postgres',
+    q(SELECT gql.execute_ddl('CREATE GRAPH durable_copy ANY AS COPY OF durable')));
 $primary->stop('immediate');
 $primary->start;
 $writer->reconnect_and_clear;
@@ -53,6 +55,9 @@ my $in_walk = q(
 );
 my $before_out = "0|1|{}\n1|2|{11}";
 my $before_in = "0|2|{}\n1|1|{11}";
+my $copy_walk = $out_walk =~ s/'durable'/'durable_copy'/r;
+is($primary->safe_psql('postgres', $copy_walk), $before_out,
+    'a committed copy retains only visible edges after crash recovery');
 is($primary->safe_psql('postgres', $out_walk), $before_out,
     'outgoing adjacency survives an immediate restart');
 is($primary->safe_psql('postgres', $in_walk), $before_in,
@@ -497,9 +502,13 @@ my $new_edge = $primary->safe_psql('postgres', q(
     SELECT gql.create_edge('durable', '1', '2', 'REPLACEMENT');
     COMMIT;
 ));
+$primary->safe_psql('postgres',
+    q(SELECT gql.execute_ddl('CREATE OR REPLACE GRAPH durable_copy ANY AS COPY OF durable')));
 $primary->wait_for_replay_catchup($standby);
 my $after_out = "0|1|{}\n1|2|{$new_edge}";
 my $after_in = "0|2|{}\n1|1|{$new_edge}";
+is($standby->safe_psql('postgres', $copy_walk), $after_out,
+    'standby replays graph replacement with a copy of the updated source');
 is($standby->safe_psql('postgres', $out_walk), $after_out,
     'streaming standby replays edge deletion and outgoing replacement');
 is($standby->safe_psql('postgres', $in_walk), $after_in,

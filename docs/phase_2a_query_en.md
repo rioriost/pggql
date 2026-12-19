@@ -99,9 +99,11 @@ not an inner query.
 ## SELECT
 
 `SELECT` (§14.12) is a focused query and requires optional feature `GQ01`
-under §14.3. Without `FROM`, it projects the same unit input as standalone
-`RETURN`. It can also be used inside `EXISTS { ... }`. A bare binding can
-use its own name; other expressions require `AS`, and aliases must be unique.
+under §14.3. Without `FROM`, it evaluates each incoming row like an ungrouped
+`RETURN`. Standalone execution starts with one row. An empty working table
+after `NEXT` produces no rows. A nested `EXISTS { ... }` may also use `SELECT`.
+A bare binding can use its own name. Other expressions require `AS`, and
+aliases must be unique.
 
 ```sql
 SELECT *
@@ -145,10 +147,78 @@ qualifies that match. On the final source, a sole `WHERE` filters the combined
 rows, including NULL extensions; with two `WHERE` clauses, the first
 qualifies the final match itself.
 With an aggregating select item, `HAVING` can compare aggregates (including
-ones not projected) and grouped scalar expressions available in the
-projection or grouping list. It does not see select item aliases. Only
+ones not projected), grouped scalars and properties of grouped elements.
+For example, `GROUP BY n HAVING n.i>1` needs no projection of `n.i`. It does not see select item aliases. Only
 groups for which the condition is true survive, before result sorting and
 paging.
+
+An aggregating item can be a compound expression directly containing a
+vertical aggregate (§14.12). The following query returns the SQL `numeric` value `2`.
+
+```sql
+SELECT v FROM gql.request('SELECT SUM(1)+1 AS v') AS t(v numeric);
+```
+
+`SELECT SUM(x)+1 AS v FROM { SELECT 1 AS x }` also returns `2`.
+When a subquery or `NEXT` passes a value in a SQL `jsonb` column, the
+aggregate recovers the scalar type if the original expression determines
+it. Specify a type for a dynamic numeric graph property, as in
+`SUM(CAST(n.i AS INT))`.
+
+For `SELECT ... FROM`, omitting `GROUP BY` and writing `GROUP BY ()`
+both leave the first `RETURN` ungrouped (§14.12 SR 12b, 21 and 27b).
+Each input row supplies a unit table. With three matches,
+`SELECT COUNT(*) AS hits FROM gr MATCH (n)` returns three rows containing
+`1`. With no matches it returns no rows. An unmatched `OPTIONAL MATCH`
+supplies a null-extended row. Use `MATCH (n) RETURN COUNT(*) AS hits GROUP BY ()`
+on the working graph for a single total, including zero on empty input.
+
+The first projection evaluates the entire aggregating item, so
+`SELECT COUNT(*)+CAST(n.i AS INT) AS v FROM gr MATCH (n)` can read `n.i`.
+`HAVING` can also use the current input, including tests such as
+`HAVING n.i IS NOT NULL AND COUNT(*)=1` and correlated `EXISTS`.
+An ordinary item in the last
+projection needs a grouping key to retain a local variable across `NEXT`.
+For example, add `GROUP BY n` to `SELECT GRAPH_ID(n) AS k, COUNT(*) AS hits FROM gr MATCH (n)`.
+Without grouping keys, sort by a projected alias or an expression without
+direct input references. For a quantified path, project `COUNT(e.x) AS hops`
+and use `ORDER BY hops`. See the [regression tests](../test/sql/query_select_grouping.sql).
+
+For compatibility, `SET LOCAL pg_gql.legacy_select_grouping = on` restores
+whole-input aggregation, implicit keys from the other items and a global
+`GROUP BY ()` for both `gql.request` and `gql.query`. It also restores the
+previous sort-key scope. The default is off. This setting is independent of
+`pg_gql.legacy_return_grouping` and leaves `SELECT` without `FROM` unchanged.
+
+By default, an aggregating `SELECT DISTINCT ... FROM` removes duplicates
+twice. The first key includes grouping keys, aggregating items, aggregating
+sort expressions and the truth value of `HAVING`. After filtering, only
+output columns determine duplicates. Reusing an outer typed node or edge
+name in a correlated `EXISTS` matches the same element. Grouping also
+restricts local variables used inside the final projection's subqueries.
+See the [examples and limitations](iso_select_ja.md) in Japanese.
+
+A fixed match on a typed graph can return nodes, edges and dynamic
+properties directly as `gql.typed_node_value`, `gql.typed_edge_value` and
+`gql.property_scalar`. For example,
+`SELECT DISTINCT n AS person FROM gr MATCH (n) ORDER BY person.age`
+deduplicates by node identity and then sorts by age. Only the node is
+returned. With `SELECT DISTINCT n.age AS age`, use `ORDER BY age+1` for
+a computed key. An expression that needs a discarded value such as
+`n.name` raises `42000`.
+
+With ordinary `SELECT` or `SELECT ALL`, the query
+`SELECT n.age+1 AS age FROM gr MATCH (n) ORDER BY age+n.score DESC`
+returns only `age` as `gql.property_scalar`. If an alias shares an input
+name, a bare key prefers the alias and a compound expression prefers
+the input. With `GROUP BY age` and `COUNT(*) AS c`, the default rules
+accept `ORDER BY c` and `ORDER BY age+1`. Both `ORDER BY c+1` and
+`ORDER BY (c)` raise `42803`. Grouping prefers an input over a conflicting
+alias. With `SELECT -i AS i, COUNT(*) AS c` and `GROUP BY i`, a bare
+`ORDER BY i` sorts on the output, while `ORDER BY (i)` uses the input.
+Grouping by a new alias or an expression and explicit nonempty grouping
+without an aggregating item remain extensions. The legacy option restores
+alias-first grouping. See the [regression cases](../test/sql/query_select_distinct.sql).
 
 `FROM` can instead use one graph-prefixed `{ [MATCH ...] RETURN ... }`
 subquery with fixed, non-selective patterns, or a focused `{ SELECT ... }`
@@ -453,8 +523,8 @@ case-sensitive, not automatically normalized, and limited to 127 decoded
 characters (§21.3). An overlength identifier reports `42000` with its status
 description in `gql.request`, including catalog requests. Direct SQL and
 Flagger retain `42622`.
-In UTF-8 databases, a regular identifier starts with `_` or a Unicode 16.0
-`XID_Start` character and continues with `XID_Continue` characters, excluding
+In UTF-8 databases, a regular identifier starts with `_` or an
+`XID_Start` character (Unicode 16.0 on PG18 and 17.0 on PG19) and continues with `XID_Continue` characters, excluding
 format controls. A format control within an otherwise valid bare name or
 general parameter name is a syntax error (`42601`).
 In other database encodings, bare names are ASCII only.
@@ -638,8 +708,8 @@ On UTF-8 databases, `NORMALIZE(value [, form])` returns normalized `text`,
 and `value IS [NOT] [form] NORMALIZED` tests a string's form (§19.7, §20.24).
 The default is `NFC`; `NFD`, `NFKC` and `NFKD` are also supported. Both
 operations require a string and return NULL on a NULL input, including
-`IS NOT NORMALIZED`. PostgreSQL 18.7 provides the Unicode 16.0 normalization
-tables. If `NORMALIZE` produces more than 131,072 characters (IL013), it
+`IS NOT NORMALIZED`. PostgreSQL 18.7 uses Unicode 16.0 normalization tables.
+PostgreSQL 19.0 uses Unicode 17.0. If `NORMALIZE` produces more than 131,072 characters (IL013), it
 raises `22001`, even if the excess consists only of spaces. These operations
 do not change how other expressions compare strings or how names are resolved.
 
@@ -662,7 +732,7 @@ raises `22001` if any other character would be lost.
 
 `CHAR_LENGTH` and `CHARACTER_LENGTH` count characters, not bytes or grapheme
 clusters. `TRIM(value)` removes only U+0020 spaces from both ends.
-In UTF-8 databases, `UPPER(value)` and `LOWER(value)` use Unicode 16.0
+In UTF-8 databases, `UPPER(value)` and `LOWER(value)` use the server’s Unicode
 character-by-character mappings, including titlecase letters and
 one-to-many mappings. They are locale-independent, do not apply
 word-context rules such as Greek final sigma, and normalize the result to
@@ -1274,7 +1344,7 @@ operands, such as `MIN(EXISTS { (a)-[:KNOWS]->() })`. The Flagger reports
 `PGGQL_AGGREGATE_EXISTS_SHORTHAND`. Under §20.9, `gql.request` rejects
 procedure bodies, including expanded shorthand, in a set-function operand
 with `42000`, even inside a skipped `CASE` arm. Direct SQL and the Flagger
-reject an explicit query body there with `42601`.
+reject an explicit `EXISTS` query body there with `42601`.
 
 In the same fixed read mode, direct `MIN(n)` and `MAX(e)` projections accept
 singleton node and edge references. A non-null operand is returned unchanged
@@ -1383,8 +1453,10 @@ are horizontal: they operate within each match and do not imply grouping.
 `COUNT` accepts the group itself. Scalar expressions must yield an input
 type supported by the aggregate, using `CAST` for a bare JSON property
 passed to `SUM`, `AVG`, `MIN`, or `MAX`. A horizontal result can be a
-`GROUP BY` key or the input to one vertical aggregate, for example
-`SUM(COUNT(e))` or `AVG(SUM(CAST(e.weight AS DECIMAL)))`. Each layer has
+`GROUP BY` key. The direct SQL extension also accepts one vertical
+aggregate over it, such as `SUM(COUNT(e))` or `AVG(SUM(CAST(e.weight AS DECIMAL)))`.
+`gql.request` rejects such nesting with `42000`. Use separate statements
+such as `RETURN COUNT(e) AS h NEXT RETURN SUM(h) AS total GROUP BY ()`. Each layer has
 its own `ALL`/`DISTINCT` and null handling: a zero-hop match contributes
 0 for `COUNT(e)` but null for `SUM(CAST(e.weight AS DECIMAL))`. Two
 vertical aggregates cannot nest. Path selection and clause `WHERE`
@@ -1658,9 +1730,10 @@ does not. The session time zone displacement defaults to `+00:00` (`ID048`),
 independent of PostgreSQL's `TimeZone`. The read-only SQL function
 `gql.session_time_zone_displacement()` inspects the current authorization's
 session without starting one; it returns SQL `NULL` before the first request
-and after `SESSION CLOSE`. The optional GQL time zone commands and temporal
-types are not implemented. No request parameter carries over: the default
-session dictionary is empty (`ID049`).
+and after `SESSION CLOSE`. `SESSION SET TIME ZONE '+09:00'` changes the displacement.
+`SESSION RESET TIME ZONE` restores the default. The session dictionary
+starts empty (`ID049`). Values stored with `SESSION SET` persist until reset
+or close. Explicit request arguments apply to one request.
 
 Each `RETURN` item in a request needs an `AS` alias unless it is a bare
 binding reference (§14.11). This also applies inside `EXISTS` and to
@@ -1678,12 +1751,20 @@ scope, expressions over renamed or computed aliases are not supported;
 use the alias as the whole key. Direct SQL retains its previous behavior
 and diagnostics.
 
-In ambient requests, a vertical aggregate inside another aggregate's
-`RETURN` operand reports `42000` during annotation, including within
-arithmetic, parentheses, or an unselected `CASE` arm on empty input
-(§4.7.3, §20.1, §20.9). A supported horizontal aggregate can still be
-the whole operand; compound operands containing horizontal aggregates
-are not supported. Direct SQL retains its previous diagnostics.
+Requests report `42000` for an aggregate inside another aggregate,
+including a horizontal inner aggregate (§20.9). An aggregate directly
+inside an ordinary value expression must refer to exactly one group
+variable (§20.1 SR 7). For example, `RETURN SUM(1)+2 AS v` succeeds.
+`RETURN (SUM(1)+2) AS v` and `RETURN COALESCE(SUM(1),0) AS v` report
+`42000` by default. This also applies to SELECT, unselected branches
+and empty inputs. To separate the operations, use
+`RETURN SUM(1) AS s NEXT RETURN COALESCE(s,0) AS v`.
+
+For legacy read projections and final sort keys, use
+`SET LOCAL pg_gql.legacy_vertical_subexpressions = on` in a transaction.
+It defaults to off. Restrictions on `COUNT(*)`, nested aggregates,
+predicates, input keys and write values remain in effect. Direct
+`gql.query` keeps its existing extensions.
 
 For fixed ambient reads, a recognized aggregate in ordinary `WHERE`,
 an inline predicate, or a `MATCH` property map without a group variable
@@ -1886,9 +1967,9 @@ The same description accompanies `42000` annotation errors for a missing
 working graph, unresolved or out-of-scope bindings, incompatible shared
 bindings, and `RETURN *` with no named input columns. Direct SQL keeps its
 original diagnostics.
-This entry point does not implement GQL transaction commands, other session
-commands beyond `SESSION CLOSE`, or graph data writes. Explicit-graph interfaces
-remain separate; `gql.query(NULL, …)` still leaves the working graph unset.
+`gql.request` supports [selected session commands and graph writes](phase_2_features_en.md#execution-scope).
+Send settings separately from queries and writes. Use PostgreSQL for
+transaction control. `gql.query(NULL, …)` leaves the working graph unset.
 
 ## Compilation, authorization and snapshots
 

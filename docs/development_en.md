@@ -31,8 +31,8 @@ never stops the global services or prunes unrelated containers/images.
 | `make test-base-image TEST_BASE_IMAGE=...` | Build and retain a toolchain-only image for repeated tests |
 | `make test` | Build, start a fresh private cluster, and run PGXS `installcheck`; remove the temporary image or reuse `TEST_BASE_IMAGE` |
 | `make test-formal-engine` | With the [pinned Lean toolchain](../formal/README.md), compare model results to the engine in a fresh private cluster |
-| `make test-unicode UNICODE_DATA_DIR=...` | Verify Unicode 16.0 normalization, full case mappings, identifier boundaries, and decimal digits in `gql.request` |
-| `make test-uca UNICODE_DATA_DIR=...` | Verify ICU's CLDR 46 root ordering and Unicode 16.0 canonical equivalence through `gql.uca_compare`; use Trixie |
+| `make test-unicode UNICODE_DATA_DIR=...` | Verify Unicode 16.0 (PG18) or 17.0 (PG19) normalization, full case mappings, identifier boundaries, and decimal digits in `gql.request` |
+| `make test-uca UNICODE_DATA_DIR=...` | Verify CLDR 46/Unicode 16.0 or CLDR 48/Unicode 17.0 through `gql.uca_compare` |
 | `make bench-expand` | [Compare the two expansion strategies](phase_2o_expand_benchmark_en.md) on a fresh synthetic graph |
 | `make bench-rls` | [Measure node and edge RLS cost](phase_2r_rls_benchmark_en.md) on a fresh synthetic graph |
 | `make compare-images` / `make compare-smoke` | Prepare [Neo4j and Apache AGE on ARM64](engine_comparison_en.md) and check matched shortest-path cases |
@@ -47,7 +47,8 @@ For the state budget and the migration from legacy traversal settings, see the
 [shortest-path execution contract](phase_2d_shortest_en.md#execution-and-resource-contract).
 
 For `make test-unicode`, put `DerivedCoreProperties.txt`, `NormalizationTest.txt`,
-`SpecialCasing.txt`, and `UnicodeData.txt` from the official [Unicode 16.0.0 UCD](https://www.unicode.org/Public/16.0.0/ucd/)
+`SpecialCasing.txt`, and `UnicodeData.txt` from the [Unicode 16.0 UCD](https://www.unicode.org/Public/16.0.0/ucd/) for PG18
+or the [Unicode 17.0 UCD](https://www.unicode.org/Public/17.0.0/ucd/) for PG19
 in a local directory and pass its path as `UNICODE_DATA_DIR`. The target uses
 Python 3.9 or later and checks the published files against pinned SHA-256 digests.
 It regenerates the XID header without changing it. In a disposable UTF-8
@@ -57,14 +58,15 @@ with code points at and around each XID range boundary in both leading and
 continuation positions, and checks decimal digit values against `UnicodeData.txt`.
 It does not test UTS #10 collation.
 
-For `make test-uca`, add CLDR 46's
-[`CollationTest_CLDR_NON_IGNORABLE.txt`](https://raw.githubusercontent.com/unicode-org/cldr/release-46/common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)
-to the directory containing Unicode 16.0 `NormalizationTest.txt`. This target
-also checks the input files' SHA-256 digests. It verifies all three UCA weight
-levels and tests that GQL uses code-point comparisons even when the disposable
-database defaults to a conflicting ICU order. Use PostgreSQL 18.7 Trixie
-with ICU 76.1 as the reference for tests covering all three synchronized
-Unicode annexes and standards. The default Bookworm image has older ICU data.
+For `make test-uca`, add `CollationTest_CLDR_NON_IGNORABLE.txt` from
+[CLDR 46](https://raw.githubusercontent.com/unicode-org/cldr/release-46/common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)
+to the Unicode 16.0 directory or the [CLDR 48 file](https://raw.githubusercontent.com/unicode-org/cldr/release-48/common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)
+to the Unicode 17.0 directory. The test checks both SHA-256 digests, three
+weight levels, canonical equivalence and a host order different from GQL's.
+Use PG18 with ICU 76.1 or PG19 built with ICU 78.3 for synchronized coverage.
+The PG19 Trixie image uses ICU 76.1, so its explicit comparison test covers
+Unicode 16.0 while the server uses 17.0. Check the reported versions.
+Bookworm's ICU data is too old for these profiles.
 
 ```sh
 make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-trixie \
@@ -281,8 +283,13 @@ and shortest selection with RLS and exact state budgets.
 The [feature and test matrix](phase_2_features_en.md) links the supported
 ISO/IEC 39075:2024 features and their limits to the corresponding acceptance cases.
 
-The default extension version is `1.0.0` (`sql/pg_gql--1.0.0.sql`), with an
-upgrade script from `0.1.0` (`sql/pg_gql--0.1.0--1.0.0.sql`).
+The default extension version is `1.0.1`. New installs use
+`sql/pg_gql--1.0.0.sql` and `sql/pg_gql--1.0.0--1.0.1.sql`.
+Upgrades from 0.1.0 use `sql/pg_gql--0.1.0--1.0.0.sql` followed by the same update.
+Run `make dist-pgxn` in a clean checkout. The release gate builds from the
+unpacked archive and installs both Debian packages on their respective servers
+to check catalog and library versions. Run `python3 test/release.py` to test
+version mismatches, missing archive members and image tag selection.
 
 Add SQL cases under `test/sql/` and expected results under `test/expected/`.
 Register them in `Makefile.pgxs`. Isolation templates are in `test/specs/`;

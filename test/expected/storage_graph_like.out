@@ -64,6 +64,16 @@ t       |t
 (1 row)
 
 
+starting permutation: l_begin l_copy d_begin d_drop_open l_commit d_commit check_copy
+step l_begin: BEGIN;
+step l_copy: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH open_derived ANY AS COPY OF open_like_source'); END $$;
+step d_begin: BEGIN;
+step d_drop_open: DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH open_like_source'); END $$; <waiting ...>
+step l_commit: COMMIT;
+step d_drop_open: <... completed>
+step d_commit: COMMIT;
+step check_copy: DO $$ BEGIN ASSERT (SELECT count(*) = 2 FROM open_derived.nodes) AND (SELECT count(*) = 1 FROM open_derived.edges WHERE label = 'LINK'); END $$;
+
 starting permutation: l_begin l_infer d_begin d_drop_open l_commit d_commit check_independent
 step l_begin: BEGIN;
 step l_infer: DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH open_derived LIKE open_like_source'); END $$;

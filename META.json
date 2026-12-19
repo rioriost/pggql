@@ -1,8 +1,8 @@
 {
   "name": "pggql",
   "abstract": "Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 and 19",
-  "description": "pggql (pg_gql) is a PostgreSQL-native property graph database extension implementing ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) minimum conformance and all 236 Annex D optional features, backed by dedicated Node/Edge Table Access Methods, compressed chunk-v2 adjacency storage, bidirectional B-Tree BFS, parallel CustomScan, Row-Level Security, and Lean 4 formal verification.",
-  "version": "1.0.0",
+  "description": "pggql (pg_gql) is a PostgreSQL-native property graph database extension implementing a subset of ISO/IEC 39075:2024 (GQL), backed by dedicated Node/Edge Table Access Methods, compressed chunk-v2 adjacency storage, bidirectional B-Tree BFS, parallel CustomScan, Row-Level Security, and Lean 4 formal verification.",
+  "version": "1.0.1",
   "maintainer": [
     "rioriost <https://github.com/rioriost>"
   ],
@@ -28,7 +28,7 @@
       "abstract": "Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL",
       "file": "sql/pg_gql--1.0.0.sql",
       "docfile": "README.md",
-      "version": "1.0.0"
+      "version": "1.0.1"
     }
   },
   "resources": {

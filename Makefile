@@ -56,7 +56,12 @@ container_test = env CONTAINER="$(CONTAINER)" PG_IMAGE="$(PG_IMAGE)" \
 	CPUS="$(CPUS)" MEMORY="$(MEMORY)" TEST_BASE_IMAGE="$(TEST_BASE_IMAGE)" \
 	sh tools/run-container-test.sh
 
-.DEFAULT_GOAL := help
+# pgxnclient invokes the top-level makefile with PG_CONFIG.
+.DEFAULT_GOAL := $(if $(PG_CONFIG),all,help)
+.PHONY: all install installcheck clean uninstall
+all install installcheck clean uninstall:
+	$(MAKE) -f Makefile.pgxs $@
+
 .PHONY: help image image-pg19 runtime-image runtime-image-pg19 test-runtime-image test-base-image dist-pgxn dist-deb test test-pg19 test-formal test-formal-engine test-unicode test-uca test-frama-c bench-expand bench-rls compare-images compare-bench-images compare-smoke bench-shortest bench-shortest-rls bench-snb bench-lsqb bench-analytics bench-patterns bench-transactions psql shell
 
 help:
@@ -73,8 +78,8 @@ help:
 		'make test-pg19  Run SQL, isolation, and recovery suites against PostgreSQL 19' \
 		'make test-formal  Build the Lean reference specification and examples' \
 		'make test-formal-engine  Compare Lean path witnesses with a disposable PostgreSQL engine' \
-		'make test-unicode UNICODE_DATA_DIR=...  Check Unicode 16.0 normalization, case mapping, XID, and digits' \
-		'make test-uca UNICODE_DATA_DIR=...  Check CLDR 46 root comparison with Unicode 16.0 ICU (use Trixie)' \
+		'make test-unicode UNICODE_DATA_DIR=...  Check Unicode 16.0/17.0 normalization, case mapping, XID, and digits' \
+		'make test-uca UNICODE_DATA_DIR=...  Check ICU root comparison (CLDR 46/Unicode 16 or CLDR 48/Unicode 17)' \
 		'make test-frama-c  Check the ACSL frame contract with Frama-C WP and Z3' \
 		'make bench-expand  Compare indexed and chunk expansion in a disposable container' \
 		'make bench-rls  Measure node and edge row security in a disposable container' \
@@ -139,8 +144,8 @@ test-formal-engine: test-formal
 		printf '%s\n' "$$sql" | $(container_test) psql -X -q -v ON_ERROR_STOP=1
 
 test-unicode:
-	@test -n "$(UNICODE_DATA_DIR)" || { echo 'Set UNICODE_DATA_DIR to the Unicode 16.0 UCD directory.' >&2; exit 1; }
-	python3 tools/gen-unicode-xid.py < "$(UNICODE_DATA_DIR)/DerivedCoreProperties.txt" | cmp src/query/unicode_xid.h -
+	@test -n "$(UNICODE_DATA_DIR)" || { echo 'Set UNICODE_DATA_DIR to the Unicode 16.0 (PG18) or 17.0 (PG19) UCD directory.' >&2; exit 1; }
+	python3 tools/gen-unicode-xid.py --check < "$(UNICODE_DATA_DIR)/DerivedCoreProperties.txt"
 	python3 test/unicode/normalization.py "$(UNICODE_DATA_DIR)" \
 		$(container_test) psql -X -qAt -v ON_ERROR_STOP=1
 

@@ -95,7 +95,8 @@ SQL の NULL となる。型変換や対応済みのスカラー演算子は、�
 ## SELECT
 
 `SELECT`（§14.12）はグラフを指定する形式に分類され、§14.3 の任意機能 `GQ01` が必要。
-`FROM` を省くと、単独の `RETURN` と同じ初期入力1行を射影する。
+`FROM` を省くと、グループ化しない `RETURN` と同じく入力行ごとに評価する。
+単独なら初期入力は1行。`NEXT` で受け取った作業表が空なら結果も空になる。
 `EXISTS { ... }` の中でも使える。束縛名だけを指定した場合はその名前を別名にできる。
 その他の式には `AS` が必要で、別名は重複できない。
 
@@ -135,8 +136,68 @@ AS q(name jsonb);
 最後の入力に `WHERE` が1つだけある場合は、NULL 補完も含めた結合結果に適用する。
 2つある場合、最初のものは最後の照合自体に適用する。
 集約する射影項目がある場合、`HAVING` では射影されない集約も含めた集約値と、
-射影またはグループ化のリストにあるグループ化済みのスカラー式を比較できる。
+グループ化したスカラー式や要素のプロパティを比較できる。
+例えば `GROUP BY n HAVING n.i>1` で `n.i` を出力する必要はない。
 射影の別名は参照できない。条件を満たしたグループだけが並べ替えとページングの対象になる。
+
+§14.12 の集約項目には、縦方向の集合関数を直接含む複合式も含まれる。
+次の問い合わせは SQL の `numeric` で `2` を返す。
+
+```sql
+SELECT v FROM gql.request('SELECT SUM(1)+1 AS v') AS t(v numeric);
+```
+
+`SELECT SUM(x)+1 AS v FROM { SELECT 1 AS x }` でも結果は `2` になる。
+副問い合わせや `NEXT` で SQL の `jsonb` として渡る列は、元の式から型を確定できれば
+集約時にその型に変換する。型が動的なグラフの数値プロパティには
+`SUM(CAST(n.i AS INT))` のように型を明示する。
+
+既定では `SELECT ... FROM` で `GROUP BY` を省略した場合も `GROUP BY ()` と書いた場合も、
+先頭の `RETURN` にグループ化句は付かない（§14.12 SR 12b、21、27b）。
+入力の各行が単位表を作る。`SELECT COUNT(*) AS hits FROM gr MATCH (n)` は
+3 件の一致で `1` を 3 行、一致がなければ 0 行を返す。`OPTIONAL MATCH` で
+NULL 補完された 1 行は数える。空入力でも 0 を含む合計 1 行を得るには、
+作業グラフ上で `MATCH (n) RETURN COUNT(*) AS hits GROUP BY ()` を使う。
+
+`SELECT COUNT(*)+CAST(n.i AS INT) AS v FROM gr MATCH (n)` は式全体を先頭の
+射影で評価するため、`n.i` を参照できる。`HAVING n.i IS NOT NULL AND COUNT(*)=1` や
+`HAVING` 内の相関した `EXISTS` も入力行を参照できる。
+後段の非集約項目でローカル変数を使うには、グループ化キーとして後段に渡す。
+例えば `SELECT GRAPH_ID(n) AS k, COUNT(*) AS hits FROM gr MATCH (n)` には `GROUP BY n` を加える。
+キーがない場合の並べ替えには射影の別名か、入力変数を直接参照しない式を使う。
+量指定経路では `COUNT(e.x) AS hops` を射影して `ORDER BY hops` を指定できる。
+[回帰テスト](../test/sql/query_select_grouping.sql)に具体例がある。
+
+`SET LOCAL pg_gql.legacy_select_grouping = on` は、入力全体の集約、ほかの項目を
+暗黙のキーにする集約、`GROUP BY ()` の全体集約、従来のソートキーの参照範囲を
+`gql.request` と `gql.query` の両方で復元する。既定は off。
+`pg_gql.legacy_return_grouping` とは独立し、FROM のない SELECT には影響しない。
+
+既定の集約項目付き `SELECT DISTINCT ... FROM` は 2 回重複を除く。
+最初はグループ化キー、集約項目、集約を含む整列式と `HAVING` の真理値を使い、
+条件を通した後は出力列だけを使う。外側の型付きノードや辺を相関した
+`EXISTS` の中で同名で照合すると、同一要素だけが一致する。最終射影の相関式にも
+グループ化による変数の制約がある。[具体例と適用範囲](iso_select_ja.md)を参照。
+
+固定長の照合で型付きグラフのノード、辺、動的プロパティをそのまま返す場合、
+SQL の列型は順に `gql.typed_node_value`、`gql.typed_edge_value`、`gql.property_scalar` になる。
+例えば `SELECT DISTINCT n AS person FROM gr MATCH (n) ORDER BY person.age`
+は、ノードの ID で重複を除いてから年齢順に並べる。年齢の列は返さない。
+`SELECT DISTINCT n.age AS age` なら `ORDER BY age+1` を使える。
+射影から計算できない `ORDER BY n.name` は `42000` になる。
+
+通常の `SELECT` と `SELECT ALL` では、例えば
+`SELECT n.age+1 AS age FROM gr MATCH (n) ORDER BY age+n.score DESC`
+は `age` だけを `gql.property_scalar` で返す。同名の入力があるときは、
+単独のキーで出力の別名を、複合式の中で入力を優先する。
+`GROUP BY age` で `COUNT(*) AS c` を返す場合、既定では
+`ORDER BY c` と `ORDER BY age+1` が使える。`ORDER BY c+1` と `ORDER BY (c)` は `42803` になる。
+`GROUP BY` は既定で同名の入力を優先する。例えば `SELECT -i AS i, COUNT(*) AS c`
+で `GROUP BY i` を使うと、`ORDER BY i` は出力を、`ORDER BY (i)` は入力を指す。
+入力にない別名や式でのグループ化、集約項目のない明示グループ化は拡張として残している。
+従来の別名優先は `pg_gql.legacy_select_grouping` で選べる。
+[§14.12 の条項別確認](iso_select_ja.md)と
+[適用範囲と規格の解釈](iso_types_ja.md#select-distinct-と型付き射影)を参照。
 
 `FROM` には照合リストの代わりに、グラフを指定した `{ [MATCH ...] RETURN ... }` の単一の副クエリ
 （候補を選別しない固定長のパターン）、またはグラフ指定のない `{ SELECT ... }` も使える。
@@ -397,7 +458,7 @@ MATCH のパスと作成パスの型付き射影、MATCH のグループに対�
 自動正規化は行わず、復号後に127文字以下とする（§21.3）。
 上限を超える識別子は、カタログ操作を含む `gql.request` では状態説明付きの `42000`、
 直接 SQL と Flagger では `42622` となる。UTF-8 のデータベースでは通常識別子は
-`_` または Unicode 16.0 の `XID_Start` で始まり、
+`_` または `XID_Start`（PG18 は Unicode 16.0、PG19 は 17.0） で始まり、
 後続文字は書式制御文字を除く `XID_Continue` とする。それ以外のエンコーディングでは
 区切りなしの名前は ASCII に限る。束縛変数やパスの宣言、結果の別名、ラベル、
 プロパティキーは二重引用符やバッククォートでも囲める。
@@ -544,8 +605,8 @@ NULL（任意照合の不成立を含む）は NULL として扱う。集約の�
 UTF-8 のデータベースでは、`NORMALIZE(value [, form])` は正規化した文字列（`text`）を返し、
 `value IS [NOT] [form] NORMALIZED` は文字列が指定の正規形かを判定する（§19.7、§20.24）。
 既定は `NFC` で、`NFD`・`NFKC`・`NFKD` も指定できる。どちらも文字列を受け取り、
-`IS NOT NORMALIZED` も含め、入力が NULL なら NULL を返す。正規化には PostgreSQL 18.7 の
-Unicode 16.0 テーブルを使う。`NORMALIZE` の結果が131,072文字（IL013）を超える場合は、
+`IS NOT NORMALIZED` も含め、入力が NULL なら NULL を返す。正規化には PostgreSQL 18.7 で
+Unicode 16.0、19.0 で Unicode 17.0 のテーブルを使う。`NORMALIZE` の結果が131,072文字（IL013）を超える場合は、
 超過が空白だけでも `22001` を返す。他の式の文字列比較や識別子の解決規則は変わらない。
 
 未正規化の UTF-8 文字列に対する対応済みの比較、文字数、空白除去、切り出し、大文字・小文字変換は、
@@ -563,7 +624,7 @@ Unicode 16.0 テーブルを使う。`NORMALIZE` の結果が131,072文字（IL0
 
 `CHAR_LENGTH` と `CHARACTER_LENGTH` は、バイト数や書記素クラスタ数ではなく文字数を返す。
 `TRIM(value)` は両端の U+0020 の空白だけを取り除く。UTF-8 のデータベースでは、
-`UPPER(value)` と `LOWER(value)` は Unicode 16.0 に従って文字ごとに変換する。
+`UPPER(value)` と `LOWER(value)` はサーバーの Unicode 版に従って文字ごとに変換する。
 タイトルケースと1文字から複数文字への変換にも対応し、ロケールや語末のシグマなどの
 文脈には依存しない。入力が NFC の場合に限り、結果も NFC に正規化する。
 連結と同様に正規化後の長さに上限を適用し、超過した U+0020 だけを切り捨てる。
@@ -1020,7 +1081,7 @@ NULL ではなく、結果表に行があるかどうか。
 `EXISTS` 短縮形を受け付ける。Flagger は `PGGQL_AGGREGATE_EXISTS_SHORTHAND` を報告する。
 §20.9 に従い、`gql.request` は短縮形の展開結果も含め、集合関数の引数にある手続き本体を
 未評価の `CASE` 分岐内でも `42000` として拒否する。直接 SQL と Flagger はこの位置の
-明示的なクエリ本体を `42601` として拒否する。
+明示的な `EXISTS` クエリ本体を `42601` として拒否する。
 
 同じ固定長読取りモードでは、単一ノードやエッジを `MIN(n)`／`MAX(e)` で直接射影できる。
 非 NULL の入力はグラフに対応する SQL スナップショット型で返し、除外した NULL ごとに `01G11` を報告する。
@@ -1112,8 +1173,10 @@ SQL データベースの既定照合順序にかかわらず `UCS_BASIC` で比
 照合ごとに評価し、暗黙にグループ化しない。`COUNT` はグループ変数自体も受け付ける。
 スカラー式の型は集約の入力型に対応する必要があり、JSON プロパティをそのまま `SUM`、
 `AVG`、`MIN`、`MAX` に渡す場合は `CAST` が必要。
-横方向の集約結果は `GROUP BY` のキーにするか、`SUM(COUNT(e))` や
+横方向の集約結果は `GROUP BY` のキーに使える。直接 SQL の拡張では `SUM(COUNT(e))` や
 `AVG(SUM(CAST(e.weight AS DECIMAL)))` のように1段の縦方向の集約に渡せる。
+`gql.request` はこの入れ子を `42000` で拒否する。処理を
+`RETURN COUNT(e) AS h NEXT RETURN SUM(h) AS total GROUP BY ()` のように分ける。
 `ALL`／`DISTINCT` と NULL は各段で独立して扱う。例えばゼロホップの照合では
 `COUNT(e)` は0、`SUM(CAST(e.weight AS DECIMAL))` は NULL となる。
 縦方向の集約同士は入れ子にできない。横方向の集約は経路選択と `WHERE` 節の後に評価する。
@@ -1345,8 +1408,9 @@ PostgreSQL 接続の最初の要求でセッションを初期化する（§4.5.
 タイムゾーン変位の既定値は `+00:00`（`ID048`）で、PostgreSQL の `TimeZone` 設定とは独立している。
 SQL 関数 `gql.session_time_zone_displacement()` はセッションを開始せず、現在の認可ロールの
 セッションの値を参照する。最初の要求の前と `SESSION CLOSE` の後は SQL の `NULL` を返す。
-任意機能である GQL のタイムゾーン設定コマンドや日時型は未対応。
-セッションパラメーターの既定辞書は空（`ID049`）で、要求ごとの値は持ち越さない。
+`SESSION SET TIME ZONE '+09:00'` で時差を設定し、`SESSION RESET TIME ZONE` で既定値に戻せる。
+セッションの辞書は初期状態では空（`ID049`）。`SESSION SET` で保存した値はリセットまたは終了まで残る。
+要求ごとの引数はその要求だけで有効。
 
 要求内の `RETURN` 項目は、束縛変数だけを直接指定する場合を除いて `AS` による
 別名が必要（§14.11）。`EXISTS` 内や括弧付きの変数参照にも適用し、別名がなければ
@@ -1362,10 +1426,14 @@ SQL 関数 `gql.session_time_zone_displacement()` はセッションを開始せ
 別名を含む式には対応していないため、別名だけをキーに指定する。直接 SQL の動作と診断は
 変更しない。
 
-アンビエント要求の `RETURN` で、集約の引数に縦方向の集約を含めると、注釈時に
-`42000` を返す（§4.7.3、§20.1、§20.9）。算術式や括弧内、入力が空の場合、
-選ばれない `CASE` 分岐も検査する。対応する横方向の集約を引数全体に指定できるが、
-横方向の集約を含む複合引数は未対応。直接 SQL の診断は変更しない。
+要求では集約の引数にさらに集約を書くと、横方向の集約でも `42000` を返す（§20.9）。
+また、通常の値式に直接含まれる集約には、ちょうど 1 つのグループ変数が必要になる（§20.1 SR 7）。
+`RETURN SUM(1)+2 AS v` は有効だが、`RETURN (SUM(1)+2) AS v` や
+`RETURN COALESCE(SUM(1),0) AS v` は既定で `42000` になる。
+`SELECT`、未選択の分岐、空入力についても検査する。
+従来の読取りの射影と末尾のソートキーを使う場合は
+`SET LOCAL pg_gql.legacy_vertical_subexpressions = on` をトランザクション内で指定する。
+対象と制約は[型規則の点検表](iso_types_ja.md#通常の値式に直接含まれる集約)を参照。
 
 経路選択を伴わない固定長のアンビエント読取りでは、通常の `WHERE`、インライン条件、
 `MATCH` のプロパティマップで認識した集約がグループ変数を参照しなければ、
@@ -1523,9 +1591,9 @@ UTF-8 のソースに含まれる不正な文字、完結した読取り文の�
 対応するスカラー演算の静的な型違反や、数値型でない `SUM`／`AVG` のオペランドも対象。
 作業グラフの欠落、未定義・スコープ外の変数、共有する束縛の型の衝突、名前付き入力列のない
 `RETURN *` に対する注釈エラー `42000` にも同じ説明を添える。直接 SQL の診断は変えない。
-GQL のトランザクションコマンド、`SESSION CLOSE` 以外のセッションコマンド、
-グラフデータの書込みはこの入口では未実装。
-グラフを明示する既存の入口とは別であり、`gql.query(NULL, …)` は引き続き作業グラフを設定しない。
+`gql.request` は[セッション操作とグラフ更新の一部](phase_2_features_ja.md#execution-scope)を実装している。
+セッション設定は問合せや書込みと別の要求で送る。トランザクションは PostgreSQL 側で制御する。
+`gql.query(NULL, …)` では作業グラフは未設定となる。
 
 ## コンパイル・権限・Snapshot
 

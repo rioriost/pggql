@@ -704,7 +704,7 @@ BEGIN
          MATCH ()-[e:VISIBLE|HIDDEN_TARGET|EDGE_POLICY_ONLY]->() WHERE e.score > 1,
          CURRENT_GRAPH OPTIONAL MATCH (n)') AS t(id gql.graphid, absent boolean)),
         'each source applies its own row visibility before a later optional match';
-    ASSERT (SELECT hits = 2 FROM gql.query('tenant_select_context',
+    ASSERT (SELECT count(*) = 2 AND bool_and(hits = 1) FROM gql.query('tenant_select_context',
         'SELECT COUNT(*) AS hits FROM HOME_GRAPH MATCH (n), HOME_PROPERTY_GRAPH MATCH (n)')
         AS t(hits bigint)), 'the database-specific home graph overrides the role default, not the session setting';
     ASSERT (SELECT id = '7' FROM gql.query('tenant_select_context', $gql$

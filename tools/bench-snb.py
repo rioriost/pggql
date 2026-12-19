@@ -239,6 +239,8 @@ def main():
     parser.add_argument("neo4j_image")
     parser.add_argument("cpus")
     parser.add_argument("memory")
+    parser.add_argument("--engines", nargs="+", choices=("pggql", "age", "neo4j"),
+                        default=("pggql", "age", "neo4j"))
     parser.add_argument("--suite", choices=("core", "extended"), default="core")
     parser.add_argument("--scale", choices=ARCHIVE_HASHES, default="0.1")
     parser.add_argument("--pggql-edge-indexes", choices=("off", "covering", "covering-paths"), default="off",

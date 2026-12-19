@@ -1,0 +1,24 @@
+# LSQB projected-FK dataset suite=analytics scale=0.1 queries=country_membership,forum_replies warmup=2 samples=6 cpus=2 memory=2g
+# archive=social-network-sf0.1-projected-fk.tar.zst sha256=20b08cfbc0b765bb066135a4c8d99367fb4f0d5c500a63b725e258dcb91b7005
+# pggql edge indexes: off
+# pggql join mode: default
+# pggql label statistics target: 2000
+# pggql fixed cycle count: auto
+# pggql fixed leaf count: auto
+# vertices=424274 edges=1568605
+# country_membership expected rows=96
+# forum_replies expected rows=20
+# image=pggql ref=pggql-check:hmresult19 digest=sha256:c8c781526bbb786643cdfb22c629f466f62901c0907b501827c4d5bf75d32ddc platform=linux/arm64
+# pggql: PostgreSQL 19.0 (Debian 19.0-2.pgdg12+1) / pg_gql 1.0.1
+sample,pggql,forum_replies,1,1,34.444
+sample,pggql,country_membership,1,1,30.374
+sample,pggql,forum_replies,1,2,34.828
+sample,pggql,country_membership,1,2,32.105
+sample,pggql,forum_replies,1,3,32.902
+sample,pggql,country_membership,1,3,30.194
+sample,pggql,forum_replies,1,4,32.098
+sample,pggql,country_membership,1,4,30.730
+sample,pggql,forum_replies,1,5,31.454
+sample,pggql,country_membership,1,5,29.073
+sample,pggql,forum_replies,1,6,31.203
+sample,pggql,country_membership,1,6,30.277

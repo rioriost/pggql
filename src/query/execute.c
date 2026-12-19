@@ -74,6 +74,7 @@ PG_FUNCTION_INFO_V1(pg_gql_pack_node_reference);
 PG_FUNCTION_INFO_V1(pg_gql_pack_edge_reference);
 PG_FUNCTION_INFO_V1(pg_gql_matched_element_reference);
 PG_FUNCTION_INFO_V1(pg_gql_reference_property);
+PG_FUNCTION_INFO_V1(pg_gql_reference_is_typed);
 PG_FUNCTION_INFO_V1(pg_gql_session_time_zone_displacement);
 PG_FUNCTION_INFO_V1(pg_gql_execute);
 
@@ -86,6 +87,8 @@ static bool enable_custom_scan;
 static set_rel_pathlist_hook_type prev_set_rel_pathlist_hook = NULL;
 static char *home_graph_setting;
 bool		gql_legacy_return_grouping;
+bool		gql_legacy_select_grouping;
+bool		gql_legacy_vertical_subexpressions;
 bool		gql_typed_open_graphs;
 bool		gql_allow_long_identifiers;
 bool		gql_allow_double_minus_comments;
@@ -98,8 +101,9 @@ static struct
 {
 	Oid			entrypoint;
 	Oid			principal;
+	Jsonb	   *values;
 	Oid			graph;
-	const char *time_zone_displacement;
+	char		time_zone_displacement[7];
 	const GqlQueryPlan *dispatch_plan;
 	Oid			dispatch_user;
 	int			warning;
@@ -166,6 +170,14 @@ gql_status_description(int status)
 			return "error: data exception - invalid value type";
 		case GQL_STATUS_VALUES_NOT_COMPARABLE:
 			return "error: data exception - values not comparable";
+		case GQL_STATUS_INVALID_DURATION:
+			return "error: data exception - invalid duration format";
+		case GQL_STATUS_ARRAY_TRUNCATION:
+			return "error: data exception - array data, right truncation";
+		case GQL_STATUS_MULTIPLE_ASSIGNMENTS:
+			return "error: data exception - multiple assignments to a graph element property";
+		case GQL_STATUS_INVALID_CONSTRAINT:
+			return "error: data exception - reference value, invalid constrained type";
 		case GQL_STATUS_REFERENT_DELETED:
 			return "error: data exception - reference value, referent deleted";
 		case GQL_STATUS_READ_ONLY_TRANSACTION:
@@ -711,6 +723,16 @@ gql_init_query(void)
 							 "This setting does not affect gql.request.",
 							 &gql_legacy_return_grouping, false, PGC_USERSET, 0,
 							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_gql.legacy_select_grouping",
+							 "Enables implicit grouping and global GROUP BY () in GQL SELECT FROM.",
+							 "Applies to gql.request and direct SQL queries, independently of RETURN grouping.",
+							 &gql_legacy_select_grouping, false, PGC_USERSET, 0,
+							 NULL, NULL, NULL);
+	DefineCustomBoolVariable("pg_gql.legacy_vertical_subexpressions",
+							 "Allows legacy vertical aggregates in ordinary result subexpressions in gql.request.",
+							 "COUNT(*) and aggregates inside another aggregate remain prohibited.",
+							 &gql_legacy_vertical_subexpressions, false, PGC_USERSET, 0,
+							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("pg_gql.typed_open_graphs",
 							 "Makes direct gql.execute_ddl calls create lossless typed open graphs.",
 							 NULL, &gql_typed_open_graphs, false, PGC_USERSET, 0,
@@ -747,6 +769,22 @@ path_state_limit_exceeded(int max_states)
 			(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 			 errmsg("GQL query exceeded max_states (%d)", max_states),
 			 errhint("Use a more selective start predicate, a smaller hop bound or a larger state bound.")));
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_check_path_states);
+
+Datum
+pg_gql_check_path_states(PG_FUNCTION_ARGS)
+{
+	int64		used = PG_GETARG_INT64(0);
+	int64		budget = PG_GETARG_INT64(1);
+
+	if (budget < 2 || budget > (int64) GQL_QUERY_MAX_WORK + 1 || used < 0)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid GQL path state budget")));
+	if (used >= budget)
+		path_state_limit_exceeded((int) (budget - 1));
+	PG_RETURN_BOOL(true);
 }
 
 static void
@@ -5000,6 +5038,8 @@ collect_mutation_targets(const GqlQuery *query, GqlQueryPlan *plan, int max_stat
 
 	CommandCounterIncrement();
 	PushActiveSnapshot(GetTransactionSnapshot());
+	if (plan->alternative_budget_arg != 0)
+		plan->values[plan->alternative_budget_arg - 1] = Int64GetDatum((int64) max_states + 1);
 	portal = SPI_cursor_open_with_args(NULL, plan->mutation_match_sql, plan->nargs, plan->types,
 									  plan->values, plan->nulls, true, 0);
 	if (portal == NULL)
@@ -5662,8 +5702,9 @@ report_invisible_element_reference(void)
 
 static Datum
 lookup_element_reference(const GqlGraphRef *graph, GqlElementReference *ref, text *key,
-						 bool *isnull, MemoryContext caller)
+						 const GqlValueType *constraint, bool *isnull, MemoryContext caller)
 {
+	bool		issue = !key && !constraint;
 	const char *table = ref->node ? "nodes" : "edges";
 	const char *name = quote_qualified_identifier(graph->schema, table);
 	const char *from;
@@ -5684,12 +5725,22 @@ lookup_element_reference(const GqlGraphRef *graph, GqlElementReference *ref, tex
 		from = psprintf("FROM %s AS r JOIN %s AS s ON s.id OPERATOR(gql.=) r.source"
 						" JOIN %s AS t ON t.id OPERATOR(gql.=) r.target", name, nodes, nodes);
 	}
-	sql = key == NULL ?
-		psprintf("SELECT r._incarnation %s WHERE r.id OPERATOR(gql.=) $1", from) :
-		psprintf("SELECT r._incarnation, CASE WHEN r._incarnation OPERATOR(pg_catalog.=) $2"
-				 " THEN gql.get_property_scalar(r.properties, $3) END"
-				 " %s WHERE r.id OPERATOR(gql.=) $1", from);
-	if (SPI_execute_with_args(sql, key == NULL ? 1 : lengthof(types),
+	if (issue)
+		sql = psprintf("SELECT r._incarnation %s WHERE r.id OPERATOR(gql.=) $1", from);
+	else
+	{
+		StringInfoData query;
+
+		initStringInfo(&query);
+		appendStringInfoString(&query, "SELECT r._incarnation, CASE WHEN r._incarnation OPERATOR(pg_catalog.=) $2 THEN ");
+		if (constraint)
+			gql_emit_element_constraint(&query, graph, constraint);
+		else
+			appendStringInfoString(&query, "gql.get_property_scalar(r.properties, $3)");
+		appendStringInfo(&query, " END %s WHERE r.id OPERATOR(gql.=) $1", from);
+		sql = query.data;
+	}
+	if (SPI_execute_with_args(sql, issue ? 1 : constraint ? 2 : lengthof(types),
 							  types, args, NULL, true, 1) != SPI_OK_SELECT)
 		elog(ERROR, "could not read a GQL element reference");
 	if (SPI_processed == 0)
@@ -5697,7 +5748,7 @@ lookup_element_reference(const GqlGraphRef *graph, GqlElementReference *ref, tex
 		Oid			schema = get_namespace_oid(graph->schema, false);
 
 		/* Do not distinguish an absent row from one hidden by RLS, even at an endpoint. */
-		if (key == NULL ||
+		if (issue ||
 			check_enable_rls(get_relname_relid(table, schema), InvalidOid, false) == RLS_ENABLED ||
 			(!ref->node &&
 			 check_enable_rls(get_relname_relid("nodes", schema), InvalidOid, false) == RLS_ENABLED))
@@ -5709,14 +5760,14 @@ lookup_element_reference(const GqlGraphRef *graph, GqlElementReference *ref, tex
 	incarnation = DatumGetUUIDP(SPI_getbinval(tuple, desc, 1, isnull));
 	if (*isnull)
 		elog(ERROR, "GQL element incarnation is null");
-	if (key == NULL)
+	if (issue)
 		ref->incarnation = *incarnation;
 	else
 	{
 		if (memcmp(incarnation->data, ref->incarnation.data, UUID_LEN) != 0)
 			report_deleted_element_reference();
 		result = SPI_getbinval(tuple, desc, 2, isnull);
-		if (!*isnull)
+		if (!*isnull && !constraint)
 		{
 			MemoryContext old = MemoryContextSwitchTo(caller);
 
@@ -5749,7 +5800,7 @@ pack_element_reference(FunctionCallInfo fcinfo, bool node)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("GQL element reference parameters require a native-typed-v3 graph")));
-	(void) lookup_element_reference(&graph, &ref, NULL, &isnull, caller);
+	(void) lookup_element_reference(&graph, &ref, NULL, NULL, &isnull, caller);
 	if (SPI_finish() != SPI_OK_FINISH)
 		elog(ERROR, "could not close SPI for a GQL element reference");
 	PG_RETURN_BYTEA_P(gql_pack_element_reference(&ref));
@@ -5778,8 +5829,8 @@ pg_gql_matched_element_reference(PG_FUNCTION_ARGS)
 	PG_RETURN_BYTEA_P(gql_pack_element_reference(&ref));
 }
 
-Datum
-gql_read_reference_property(const bytea *value, text *key, bool *isnull)
+static Datum
+read_reference(const bytea *value, text *key, GqlValueType *constraint, bool *isnull)
 {
 	MemoryContext caller = CurrentMemoryContext;
 	GqlElementReference ref;
@@ -5799,11 +5850,29 @@ gql_read_reference_property(const bytea *value, text *key, bool *isnull)
 	validate_query_graph_storage(&graph, false);
 	if (!OidIsValid(graph.reference_graph))
 		report_deleted_element_reference();
-	result = lookup_element_reference(&graph, &ref, key, isnull, caller);
+	if (constraint && constraint->family != (ref.node ? GQL_TYPED_NODE : GQL_TYPED_EDGE))
+		ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), errmsg("wrong GQL reference base type")));
+	result = lookup_element_reference(&graph, &ref, key, constraint, isnull, caller);
 	if (SPI_finish() != SPI_OK_FINISH)
 		elog(ERROR, "could not close SPI for GQL property access");
 	MemoryContextSwitchTo(caller);
 	return result;
+}
+
+Datum
+gql_read_reference_property(const bytea *value, text *key, bool *isnull)
+{
+	return read_reference(value, key, NULL, isnull);
+}
+
+Datum
+pg_gql_reference_is_typed(PG_FUNCTION_ARGS)
+{
+	GqlValueType *constraint = gql_parse_element_constraint(text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	bool		isnull;
+	Datum		result = read_reference(PG_GETARG_BYTEA_PP(0), NULL, constraint, &isnull);
+
+	PG_RETURN_BOOL(!isnull && DatumGetBool(result));
 }
 
 Datum
@@ -5817,6 +5886,209 @@ pg_gql_reference_property(PG_FUNCTION_ARGS)
 	return result;
 }
 
+/* The session dictionary holds JSON scalars, arrays of table rows, and
+ * private graph handles. Never expose a graph handle as a scalar value. */
+static Jsonb *
+session_item(Jsonb *values, const char *name)
+{
+	JsonbValue	found;
+
+	if (!values || !getKeyJsonValueFromContainer(&values->root, name, strlen(name), &found))
+		return NULL;
+	return JsonbValueToJsonb(&found);
+}
+
+Jsonb *
+gql_session_literal(const char *name)
+{
+	Jsonb	   *item = session_item(request_session.values, name);
+
+	return item && !JB_ROOT_IS_OBJECT(item) ? item : NULL;
+}
+
+static Oid
+session_graph_id(Jsonb *item)
+{
+	JsonbValue	id;
+
+	if (!item || !JB_ROOT_IS_OBJECT(item) ||
+		!getKeyJsonValueFromContainer(&item->root, "graph", 5, &id) || id.type != jbvNumeric)
+		return InvalidOid;
+	return (Oid) numeric_int8_opt_error(id.val.numeric, NULL);
+}
+
+Oid
+gql_session_graph_parameter(const char *name)
+{
+	return session_graph_id(session_item(request_session.values, name));
+}
+
+static Jsonb *
+session_graph_handle(Oid graph)
+{
+	GqlJsonbState state = {0};
+	JsonbValue	key = {.type = jbvString};
+	JsonbValue	id = {.type = jbvNumeric};
+
+	key.val.string.val = "graph";
+	key.val.string.len = 5;
+	id.val.numeric = int64_to_numeric(graph);
+	pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	pushJsonbValue(&state, WJB_KEY, &key);
+	pushJsonbValue(&state, WJB_VALUE, &id);
+	return gql_finish_jsonb(&state, WJB_END_OBJECT);
+}
+
+static bool
+session_assignable(Jsonb *old, Jsonb *value)
+{
+	JsonbValue	a;
+	JsonbValue	b;
+
+	if (JB_ROOT_IS_OBJECT(old))
+		return JB_ROOT_IS_OBJECT(value);
+	if (JB_ROOT_IS_SCALAR(old))
+		return JsonbExtractScalar(&old->root, &a) && JsonbExtractScalar(&value->root, &b) &&
+			a.type == b.type;
+	/* Constant binding tables contain one record. Compare its column names
+	 * and scalar families rather than treating all arrays as interchangeable. */
+	if (!JB_ROOT_IS_ARRAY(value) || JB_ROOT_IS_SCALAR(value))
+		return false;
+	{
+		JsonbIterator *left = JsonbIteratorInit(&old->root);
+		JsonbIterator *right = JsonbIteratorInit(&value->root);
+		JsonbIteratorToken tok;
+
+		do
+		{
+			tok = JsonbIteratorNext(&left, &a, false);
+			if (tok != JsonbIteratorNext(&right, &b, false))
+				return false;
+			if (tok == WJB_KEY && (a.val.string.len != b.val.string.len ||
+								   memcmp(a.val.string.val, b.val.string.val, a.val.string.len)))
+				return false;
+			if (tok == WJB_VALUE && a.type != b.type)
+				return false;
+		} while (tok != WJB_DONE);
+	}
+	return true;
+}
+
+/* Publish a complete batch only after it passed parsing and size checks. */
+static void
+apply_session_edits(const GqlQuery *query, Oid role)
+{
+	Oid			graph = request_session.graph;
+	Jsonb	   *values = request_session.values;
+	Jsonb	   *saved = NULL;
+	ListCell   *cell;
+
+	foreach(cell, query->session_edits)
+	{
+		GqlSessionEdit *edit = lfirst(cell);
+		const char *key_name = edit->target ? edit->target : edit->name;
+		Jsonb	   *incoming = edit->literal;
+		Jsonb	   *prior = key_name && (edit->target || incoming) ? session_item(values, key_name) : NULL;
+
+		if (prior && edit->if_absent)
+			continue;
+		if (edit->kind == GQL_SESSION_RESET_GRAPH)
+		{
+			const char *home = configured_home_graph(role);
+
+			graph = home == NULL ? InvalidOid : gql_graph_catalog_id(home);
+			continue;
+		}
+		if (edit->kind == GQL_SESSION_TABLE_REF)
+		{
+			incoming = session_item(values, edit->name);
+			if (!incoming || !JB_ROOT_IS_ARRAY(incoming) || JB_ROOT_IS_SCALAR(incoming))
+				ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+								errmsg("expected a GQL binding table parameter")));
+		}
+		else if (edit->kind != GQL_SESSION_PARAMETER)
+		{
+			Oid			id;
+
+			if (edit->kind == GQL_SESSION_CURRENT || edit->kind == GQL_SESSION_GRAPH_REF)
+			{
+				GqlGraphRef ref = {.auth_role = role};
+
+				id = edit->kind == GQL_SESSION_CURRENT ? graph : session_graph_id(session_item(values, edit->name));
+				if (!OidIsValid(id))
+					ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+									errmsg("no graph for GQL session reference")));
+				ref.session_graph = id;
+				gql_resolve_session_graph(&ref);
+			}
+			else
+			{
+				const char *name = edit->kind == GQL_SESSION_HOME ? gql_home_graph_name(role) : edit->name;
+
+				(void) gql_validate_query_graph(name, false, role);
+				id = gql_graph_catalog_id(name);
+				if (!OidIsValid(id))
+					ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
+									errmsg("GQL graph \"%s\" does not exist", name)));
+			}
+			if (!edit->target)
+			{
+				graph = id;
+				continue;
+			}
+			incoming = session_graph_handle(id);
+		}
+		if (key_name == NULL)
+			values = NULL;
+		else if (incoming == NULL)
+		{
+			if (values != NULL)
+				values = DatumGetJsonbP(DirectFunctionCall2(jsonb_delete, JsonbPGetDatum(values),
+															CStringGetTextDatum(key_name)));
+		}
+		else
+		{
+			GqlJsonbState state = {0};
+			JsonbValue	key = {.type = jbvString};
+			JsonbValue	payload;
+			Jsonb	   *item;
+
+			if (prior && !session_assignable(prior, incoming))
+				ereport(ERROR,
+						(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+						 errmsg("incompatible assignment to GQL session parameter \"%s\"", key_name)));
+			key.val.string.val = (char *) key_name;
+			key.val.string.len = strlen(key_name);
+			pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+			pushJsonbValue(&state, WJB_KEY, &key);
+			if (!JsonbExtractScalar(&incoming->root, &payload))
+				JsonbToJsonbValue(incoming, &payload);
+			pushJsonbValue(&state, WJB_VALUE, &payload);
+			item = gql_finish_jsonb(&state, WJB_END_OBJECT);
+			values = values == NULL ? item :
+				DatumGetJsonbP(DirectFunctionCall2(jsonb_concat, JsonbPGetDatum(values), JsonbPGetDatum(item)));
+			if (VARSIZE(values) > GQL_QUERY_MAX_PARAMETER_BYTES)
+				ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+								errmsg("GQL session values exceed the parameter byte limit")));
+		}
+	}
+	if (values != request_session.values)
+	{
+		if (values != NULL)
+		{
+			saved = MemoryContextAlloc(TopMemoryContext, VARSIZE(values));
+			memcpy(saved, values, VARSIZE(values));
+		}
+		if (request_session.values != NULL)
+			pfree(request_session.values);
+		request_session.values = saved;
+	}
+	request_session.graph = graph;
+	if (query->session_set_tz != NULL)
+		strlcpy(request_session.time_zone_displacement, query->session_set_tz,
+				sizeof(request_session.time_zone_displacement));
+}
+
 static void
 init_request_session(Oid entrypoint, GqlGraphRef *working)
 {
@@ -5828,7 +6100,10 @@ init_request_session(Oid entrypoint, GqlGraphRef *working)
 
 		/* Pin the graph object, not its name or the privileges of this request. */
 		request_session.graph = home == NULL ? InvalidOid : gql_graph_catalog_id(home);
-		request_session.time_zone_displacement = "+00:00";
+		strcpy(request_session.time_zone_displacement, "+00:00");
+		if (request_session.values != NULL)
+			pfree(request_session.values);
+		request_session.values = NULL;
 		request_session.entrypoint = entrypoint;
 		request_session.principal = principal;
 	}
@@ -6024,10 +6299,13 @@ finish_omitted_request(ReturnSetInfo *result, bool close_session)
 	report_request_completion(GQL_STATUS_OMITTED_RESULT, "omitted");
 	if (close_session)
 	{
+		if (request_session.values != NULL)
+			pfree(request_session.values);
+		request_session.values = NULL;
 		request_session.entrypoint = InvalidOid;
 		request_session.principal = InvalidOid;
 		request_session.graph = InvalidOid;
-		request_session.time_zone_displacement = NULL;
+		request_session.time_zone_displacement[0] = '\0';
 	}
 }
 
@@ -6183,33 +6461,13 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 			return execute_catalog_request(fcinfo, source, PG_GETARG_DATUM(query_arg));
 	}
 	query = gql_parse_query(source, parameters, bound_parameters, session_request);
-	if (session_request)
+	if (session_request && query->session_command_only)
 	{
-		if (query->session_set_tz != NULL)
-			request_session.time_zone_displacement =
-				MemoryContextStrdup(TopMemoryContext, query->session_set_tz);
-		if (query->session_reset_graph)
-		{
-			const char *home = configured_home_graph(working.auth_role);
-
-			request_session.graph = home == NULL ? InvalidOid : gql_graph_catalog_id(home);
-			working.session_graph = request_session.graph;
-		}
-		if (query->session_set_graph != NULL)
-		{
-			Oid			cat_id = gql_graph_catalog_id(query->session_set_graph);
-
-			if (!OidIsValid(cat_id))
-				(void) gql_validate_query_graph(query->session_set_graph, false, working.auth_role);
-			request_session.graph = cat_id;
-			working.session_graph = cat_id;
-		}
-		if (query->session_command_only)
-		{
-			omitted_result = require_omitted_result(fcinfo, "a GQL session or transaction command");
-			finish_omitted_request(omitted_result, query->session_close != GQL_SESSION_KEEP);
-			PG_RETURN_NULL();
-		}
+		omitted_result = require_omitted_result(fcinfo, query->session_close == GQL_SESSION_CLOSE_ONLY ?
+												"a GQL request with SESSION CLOSE" : "a GQL session command");
+		apply_session_edits(query, working.auth_role);
+		finish_omitted_request(omitted_result, query->session_close != GQL_SESSION_KEEP);
+		PG_RETURN_NULL();
 	}
 	if (session_request && query->mutation != GQL_MUTATION_NONE)
 	{
@@ -6249,11 +6507,6 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 												query->session_close != GQL_SESSION_KEEP ?
 												"a GQL request with SESSION CLOSE" :
 												"a GQL request without RETURN");
-		if (query->session_close == GQL_SESSION_CLOSE_ONLY)
-		{
-			finish_omitted_request(omitted_result, true);
-			PG_RETURN_NULL();
-		}
 	}
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "could not connect to SPI for GQL execution");
@@ -6274,6 +6527,8 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 	plan = gql_plan_query(query, &working, parameters, empty_initial_input, chunk_expand,
 						  enable_shortest_bfs, enable_shortest_layer_expand,
 						  enable_fixed_cycle_count, enable_fixed_leaf_count, request_result);
+	if (plan->scope_budget_arg)
+		plan->values[plan->scope_budget_arg - 1] = Int64GetDatum((int64) max_work + 1);
 	gql_check_page_counts(initial_page);
 	gql_check_page_counts(plan);
 	if (!session_request)
@@ -6361,14 +6616,14 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 	}
 	input_columns = list_length(plan->result_inputs);
 	output.desc = result_desc;
-	Assert((plan->result_sql == NULL && (writable || !query->quantified)) ||
+	Assert((plan->result_sql == NULL && (writable || !gql_streams_paths(query))) ||
 		   input_columns <= GQL_QUERY_MAX_INPUT_COLUMNS);
 	if (plan->result_sql != NULL)
 	{
 		output.desc = CreateTemplateTupleDesc(input_columns);
 		output.result_input = tuplestore_begin_heap(false, false, work_mem);
 	}
-	if (plan->result_sql != NULL || (!writable && query->quantified))
+	if (plan->result_sql != NULL || (!writable && gql_streams_paths(query)))
 		foreach(cell, plan->result_inputs)
 		{
 			const GqlExpr *expr = lfirst(cell);
@@ -6379,7 +6634,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 				(input != NULL && input->has_horizontal_aggregate &&
 				 input->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS);
 			bool		check_property = !writable && !placeholder && input != NULL &&
-				!input->elementwise && input->kind == GQL_EXPR_PROPERTY;
+				!input->elementwise && !input->map_property && input->kind == GQL_EXPR_PROPERTY;
 			bool		raw = check_property && gql_has_page(&query->input_page);
 
 			if (plan->result_sql != NULL)
@@ -6392,7 +6647,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 					(gql_is_deferred_horizontal(input) || gql_is_hydrated_projection(input)))
 					type = plan->graphid_array;
 				else if (!placeholder && input != NULL && input->row_scalar)
-					type = JSONBARRAYOID;
+					type = input->has_framed_inputs ? gql_type_oid("_scalar_inputs") : JSONBARRAYOID;
 				snprintf(name, sizeof(name), "c%d", column + 1);
 				TupleDescInitEntry(output.desc, column + 1, name, type, -1, 0);
 				if (!placeholder && input != NULL && type == input->type)
@@ -6415,7 +6670,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 	output.page.max_rows = max_rows;
 	{
 		bool		has_order = query->result_page.order_by != NIL;
-		bool		read_sort = !writable && query->quantified &&
+		bool		read_sort = !writable && gql_streams_paths(query) &&
 			(query->distinct || has_order);
 		bool		write_sort = writable &&
 			(has_order || (query->distinct && (plan->insert == NULL || max_bindings > 1)));
@@ -6447,7 +6702,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 		goto finish_request;
 	}
 
-	if (!query->quantified)
+	if (!gql_streams_paths(query))
 	{
 		if (plan->read_batches != NIL)
 			execute_read_batches(plan, &output);
@@ -6473,6 +6728,8 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, bool session_r
 	}
 	if (plan->path_budget_arg != 0)
 		plan->values[plan->path_budget_arg - 1] = Int64GetDatum((int64) max_work + 1);
+	if (plan->alternative_budget_arg != 0)
+		plan->values[plan->alternative_budget_arg - 1] = Int64GetDatum((int64) max_work + 1);
 	if (empty_initial_input)
 	{
 		portal = open_query_cursor(plan, plan->sql, 0,
@@ -6564,7 +6821,7 @@ pg_gql_request(PG_FUNCTION_ARGS)
 Datum
 pg_gql_session_time_zone_displacement(PG_FUNCTION_ARGS)
 {
-	if (request_session.time_zone_displacement == NULL ||
+	if (request_session.time_zone_displacement[0] == '\0' ||
 		request_session.principal != GetSessionUserId() ||
 		!OidIsValid(get_func_namespace(request_session.entrypoint)))
 		PG_RETURN_NULL();

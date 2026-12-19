@@ -78,6 +78,11 @@ CREATE INDEX ON lsqb.edges (label, source) INCLUDE (target, id);
 CREATE INDEX ON lsqb.edges (label, target) INCLUDE (source, id);
 \endif
 COMMIT;
+\if :{?label_statistics}
+-- Rare labels can be absent from a small ANALYZE sample on SF0.1.
+ALTER TABLE lsqb.nodes ALTER COLUMN labels SET STATISTICS :label_statistics;
+ALTER TABLE lsqb.edges ALTER COLUMN label SET STATISTICS :label_statistics;
+\endif
 VACUUM (ANALYZE) lsqb.nodes, lsqb.edges;
 SELECT format('version,PostgreSQL %s / pg_gql %s', current_setting('server_version'), extversion)
 FROM pg_extension WHERE extname = 'pg_gql';
@@ -115,10 +120,14 @@ SET work_mem = :'pggql_work_mem';
 \endif
 
 SET statement_timeout = '30s';
+\if :{?label_statistics}
+SET client_min_messages = debug1;
+\endif
 SELECT format('SELECT %L || COALESCE(jsonb_agg(to_jsonb(r)), ''[]''::jsonb)::text FROM (%s) r;',
               format('check,%s,%s,', workload, seq), stmt)
 FROM workload ORDER BY workload DESC, seq \gexec
 
+SET client_min_messages = warning;
 \o /dev/null
 \timing on
 SELECT stmt FROM generate_series(1, :warmup + :samples) AS trial CROSS JOIN workload

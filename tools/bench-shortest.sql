@@ -37,6 +37,8 @@ FROM generate_series(0, 2) AS layer, generate_series(0, :width - 1) AS src,
 
 \if :use_age
 CREATE EXTENSION age;
+SELECT format('version,PostgreSQL %s / AGE %s', current_setting('server_version'), extversion)
+FROM pg_catalog.pg_extension WHERE extname = 'age';
 LOAD 'age';
 SET search_path = ag_catalog, pg_catalog, public;
 SELECT create_graph('shortest_bench') \gset
@@ -73,6 +75,8 @@ SELECT k::int, id FROM cypher('shortest_bench',
     $$MATCH (n:Vertex) RETURN n.k, id(n)$$) AS t(k agtype, id agtype);
 \else
 CREATE EXTENSION pg_gql;
+SELECT format('version,PostgreSQL %s / pg_gql %s', current_setting('server_version'), extversion)
+FROM pg_catalog.pg_extension WHERE extname = 'pg_gql';
 SET search_path = gql, pg_catalog, public;
 \if :{?bfs}
 SET pg_gql.enable_shortest_bfs = :'bfs';

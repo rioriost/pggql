@@ -140,14 +140,20 @@ def run_engine(args, engine, image, fixture, expected, counts, sql, java_class, 
     return output
 
 
-def compare(args, fixture, expected, counts, sql_file, java_class, *, pg_vars=(), java_args=(), unordered=()):
-    engines = (("pggql", args.pggql_image), ("age", args.age_image), ("neo4j", args.neo4j_image))
+def report_images(engines):
     container = os.environ.get("CONTAINER", "container")
     for engine, image in engines:
         data = subprocess.check_output([container, "image", "inspect", image], text=True)
         (info,) = json.loads(data)
         digest = info["configuration"]["descriptor"]["digest"]
         print(f"# image={engine} ref={image} digest={digest} platform=linux/arm64", flush=True)
+
+
+def compare(args, fixture, expected, counts, sql_file, java_class, *, pg_vars=(), java_args=(), unordered=()):
+    if len(set(args.engines)) != len(args.engines):
+        raise ValueError("engine names must be unique")
+    engines = [(name, getattr(args, name + "_image")) for name in args.engines]
+    report_images(engines)
     sql = sql_file.read_text(encoding="utf-8")
     outputs = [run_engine(args, engine, image, fixture, expected, counts, sql, java_class,
                           pg_vars, java_args, unordered) for engine, image in engines]

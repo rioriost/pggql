@@ -2,14 +2,14 @@
 
 # pggql
 
-### PostgreSQL のための高速・高信頼 ISO GQL グラフデータベースエンジン
+### PostgreSQL で使える GQL プロパティグラフ
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20%2F%20PostgreSQL-blue.svg" alt="License: MIT / PostgreSQL"></a>
-  <a href="https://www.iso.org/standard/76120.html"><img src="https://img.shields.io/badge/ISO%2FIEC%2039075%3A2024-GQL%20(236%2F236%20Annex%20D)-007ec6.svg" alt="ISO GQL"></a>
+  <a href="https://www.iso.org/standard/76120.html"><img src="https://img.shields.io/badge/ISO%2FIEC%2039075%3A2024-GQL-007ec6.svg" alt="ISO GQL"></a>
   <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/PostgreSQL-18%20%7C%2019-336791.svg" alt="PostgreSQL 18 | 19"></a>
   <a href="https://hub.docker.com/r/rioriost/pggql"><img src="https://img.shields.io/badge/Docker%20Hub-rioriost%2Fpggql-2496ED?logo=docker&logoColor=white" alt="Docker Hub: rioriost/pggql"></a>
-  <a href="formal/README.md"><img src="https://img.shields.io/badge/Verified-Lean%204%20%7C%20Frama--C%20%7C%20CBMC%20%7C%20TLA%2B-2ea44f.svg" alt="Formal Verification"></a>
+  <a href="formal/README.md"><img src="https://img.shields.io/badge/Models-Lean%204%20%7C%20Frama--C%20%7C%20CBMC%20%7C%20TLA%2B-2ea44f.svg" alt="Formal Verification"></a>
 </p>
 
 <p>
@@ -35,20 +35,22 @@
 
 ## 🌐 pggql とは？
 
-**pggql**（`CREATE EXTENSION pg_gql`）は、プロパティグラフの国際標準クエリ言語である **ISO GQL（ISO/IEC 39075:2024 + Cor. 1:2026）** に準拠してゼロから設計・実装された、PostgreSQL ネイティブのグラフデータベース拡張です。
+**pggql**（`CREATE EXTENSION pg_gql`）は PostgreSQL 内でプロパティグラフを扱う拡張です。ISO GQL（ISO/IEC 39075:2024）の一部を実装しています。
 
-別プロセスのグラフデータベースとの二重管理や、単純な JSONB テーブルラッパーとは異なり、**pggql は PostgreSQL カーネル内部に専用のグラフストレージと実行エンジンを直接統合**します。ノード・エッジ専用の Table Access Method（`gql_node` / `gql_edge`）、圧縮隣接チャンク（`chunk-v2`）と更新差分デルタ、グラフ統計に基づくコストベース最適化器、そして C レベルの高速グラフ演算子（`GqlBfsDirect`、`execute_fixed_count`、並列対応 `GqlGraphScan` CustomScan）を備えています。すべてのグラフ読取り・書込みは、PostgreSQL 本体の **MVCC**、**WAL**、**PITR（ポイントインタイムリカバリ）**、**物理ストリーミングレプリケーション**、**直列化可能スナップショット分離（SSI）**、および **行レベルセキュリティ（RLS）** と完全に統合されて動作します。
+[構文検査の回帰テスト](test/sql/query_iso_flags.sql)では、2024年版の任意機能 ID 228 件について、代表例での検出と文字位置を確認します。[機能・試験対応表](docs/phase_2_features_ja.md#execution-scope)に、構文を認識できる範囲、実行できる範囲、適合性の未確認事項をまとめています。最低適合の対象、試験結果、残課題は [§24.2 の条項別点検](docs/iso_24_2_ja.md)を参照してください。
+
+ノード、辺、隣接情報を PostgreSQL に保存し、リレーショナルテーブルと同じトランザクションで更新できます。
 
 ---
 
 ## ✨ pggql の特長
 
-- **国際標準 ISO GQL の包括的サポート**: ISO/IEC 39075:2024 + Cor. 1:2026 の最低適合プロファイル（`GC04` + `GG01`）および **Annex D の全 236 任意機能 ID** を実装。スキーマレスな開放グラフ（`ANY`）、厳格な型制約を持つ閉鎖グラフ（`PROPERTY GRAPH { ... }`）、名前付きグラフ型、パスモード（`WALK` / `TRAIL` / `SIMPLE` / `ACYCLIC`）、最短経路選択（`ALL SHORTEST` / `ANY SHORTEST` / `SHORTEST k` / `SHORTEST k GROUPS`）、量化・複合パス、`CALL` 手続き、`LET` / `FOR` / `FILTER`、トランザクショナルな更新（`INSERT` / `SET` / `REMOVE` / `DETACH DELETE`）を利用できます。
-- **Neo4j および Apache AGE を上回る探索・更新性能**: B-Tree 直接走査による双方向 BFS（`GqlBfsDirect`）、1パスネイティブ固定パターン集約（`execute_fixed_count`）、有界量化パスの非再帰展開、並列 `CustomScan`（`GqlGraphScan`）により、LDBC SNB、LSQB、BI 分析クエリで低レイテンシを実現し、並行グラフトランザクションでは **Apache AGE 1.8.0 や Neo4j 5.26.33 の 3〜14 倍のコミットスループット**を達成しています。
-- **専用 Table Access Method と MVCC ストレージ**: `gql_node` / `gql_edge` Table AM が標準 8 KiB PostgreSQL ページ上に heap 互換の MVCC ヘッダー付きネイティブレコードを格納。コア TOAST、インライン属性のゼロコピー参照、スナップショット安全なバッチ隣接 Compaction を備えます。
-- **マルチテナント対応の行レベルセキュリティ（RLS）**: ノードおよびエッジに対する PostgreSQL の `USING` / `WITH CHECK` RLS ポリシーをすべての探索ホップで強制。ネイティブ C BFS や単一パス集約演算子の内部でも RLS 可視性キャッシュを適用し、権限のない頂点・辺を経由する情報漏えいを防止します。
-- **SQL と GQL のシームレスなハイブリッド統合**: 標準 SQL クエリ内から `gql.query` / `gql.execute` / `gql.request` を直接呼び出し可能。`PARALLEL SAFE` 実行、プランナー行数推定フック（`SUPPORT gql._query_support`）、名前付きパラメーター、`DestTuplestore` による直接ストリーミングに対応しています。
-- **形式手法による意味論・メモリ安全性の証明**: ISO GQL のパターン照合、パスモード、最短経路選択、型束縛単調性、および最適化変換の等価性を **Lean 4**（公理・`sorry` なし）で機械検証し、**Frama-C WP（Z3）**、**CBMC**、**TLA+** による検証を組み合わせています。
+- **GQL の対応範囲**には開放グラフ（`ANY`）、閉鎖グラフ型、パターン照合が含まれます。
+- **実行計画**には双方向 BFS、固定パターンの件数集計、有界パスの展開があります。[実測結果](#-パフォーマンスとベンチマーク)はクエリ別・接続数別に掲載しています。
+- **ストレージ**にはテーブルアクセスメソッド `graph_node_am` と `graph_edge_am` を使用し、PostgreSQL の MVCC と WAL を利用します。
+- **行レベルセキュリティ**にはノードと辺の PostgreSQL ポリシーを使用します。複合ラベルを含む星形集計は通常の SQL で全条件を評価します。
+- **SQL との連携**により、型付きパラメーターを渡し、`gql.query` の結果を PostgreSQL のテーブルと結合できます。
+- **検証**には、Lean モデルの一部の性質の証明、生成 SQL と実装の照合、隣接情報の符号化に対する CBMC の有界検査を使用します。[検証範囲](formal/README.md)を参照してください。
 
 ---
 
@@ -56,51 +58,68 @@
 
 | 比較項目 | **pggql** (`pg_gql`) | **Apache AGE** | **Neo4j Community** |
 | :--- | :--- | :--- | :--- |
-| **クエリ言語規格** | **ISO/IEC 39075:2024 GQL**（最低適合 + Annex D 全236機能） | openCypher サブセット | Cypher（一部 GQL 互換） |
+| **クエリ言語** | ISO GQL の一部 | openCypher の一部 | Cypher（一部 GQL 互換） |
 | **デプロイ形態** | **PostgreSQL プロセス内ネイティブ拡張**（PG 18 / 19） | PostgreSQL プロセス内拡張 | 独立した JVM データベースサーバー |
 | **グラフスキーマ方式** | **開放グラフ（スキーマレス）と閉鎖グラフ型（厳格な型DDL）の双方** | スキーマレス（ラベル単位） | スキーマレス（任意制約） |
 | **ストレージエンジン** | **専用 Node/Edge Table AM** + 圧縮隣接チャンク (`chunk-v2`) + B-Tree | 標準 Heap テーブル + `agtype` | 独自ネイティブストア |
 | **SQL との統合性** | **ネイティブ SQL 関数**、`PARALLEL SAFE`、プランナー `SUPPORT`、`CustomScan` | `cypher()` 集合返却関数 | 外部コネクタ / FDW が必要 |
 | **トランザクション・分離レベル** | **PostgreSQL ACID、MVCC、SSI (`SERIALIZABLE`)、WAL、PITR 完全対応** | PostgreSQL ACID / MVCC | Read Committed 既定、独自 WAL |
 | **行レベルセキュリティ (RLS)** | **ノード・エッジ単位の PostgreSQL RLS を全探索ホップで強制** | 内部テーブルへの手動設定 | Enterprise 版のみ（RBAC） |
-| **形式検証 (Formal Verification)** | **Lean 4**（意味論・最適化）+ **Frama-C / CBMC** + **TLA+** | なし | なし |
 | **ライセンス** | **MIT / PostgreSQL** | Apache-2.0 | GPLv3 (Community) / 商用 |
 
 ---
 
 ## 🚀 パフォーマンスとベンチマーク
 
-同一条件の 2 CPU・2 GiB Linux ARM64 仮想マシン（Apple M4 Max 上の Apple Container、`PostgreSQL 18.7` 上の `pggql` と `Apache AGE 1.8.0`、および `Neo4j 5.26.33 Community`）で、既定のグラフスキーマ・インデックスを用いて測定し、独立したオラクルで全結果行を検証した実測値です。再現手順と詳細な分析は [Neo4j および Apache AGE 比較環境](docs/engine_comparison_ja.md) を参照してください。
+2026年12月17日に Apple M4 Max の共有ホスト上で各条件を1系列ずつ測定しました。各 Linux ARM64 VM は 2 vCPU、2 GiB です。測定対象は、最初の P0・P1 修正を含む [1.0.1 開発版](docs/benchmarks/2026-12-17/source.sha256)です。その後のセッション、グラフ、型の追加修正は含みません。[測定データと再現手順](docs/benchmarks/2026-12-17/)にドライバーの出力、入力のハッシュ、ビルド条件を掲載しています。結果はホストの負荷、データ、クライアント、実行計画によって変わります。
 
-### 探索・分析クエリ応答時間（中央値 `ms` — 小さいほど高速）
+### 読取りの応答時間
 
-| ベンチマーク | ワークロード | クエリ内容 | **pggql** | **Apache AGE 1.8.0** | **Neo4j 5.26.33** |
-| :--- | :--- | :--- | ---: | ---: | ---: |
-| **LDBC SNB** (SF 0.1) | `is3` | 友人の一覧（成立日時・ID順ソート） | **0.174 ms** | 4.655 ms | 0.677 ms |
-| **LDBC SNB** (SF 0.1) | `ic9` | 友人・友人の友人による指定日時前の最新20件の投稿 | **1.720 ms** | 237.419 ms | 31.894 ms |
-| **LDBC SNB** (SF 0.1) | `ic13` | 無向 `KNOWS` エッジ上の無界最短経路長 | **0.273 ms** | 4.922 ms | 0.543 ms |
-| **LSQB** (SF 0.1) | `q1` | 4ホップ有向チェインの件数集計（`8,773,828` 件） | **34.493 ms** | 7,761.183 ms | 343.094 ms |
-| **LSQB** (SF 0.1) | `q2` | 無向辺で閉じる4ホップ閉路の件数集計（`82,990` 件） | **28.111 ms** | 2,092.058 ms | 108.161 ms |
-| **LSQB** (SF 0.1) | `q4` | 3本の有向枝を持つスターパターンの集計（`784,511` 件） | **31.324 ms** | 282.486 ms | 486.963 ms |
-| **LSQB** (SF 0.1) | `q5` | 葉ラベルを共有する3ホップ鎖の集計（`1,079,722` 件） | **28.619 ms** | 304.912 ms | 385.097 ms |
-| **BI 分析** (SF 0.1) | `country_membership` | 国別の3ホップ経路数とユニーク人物数のグループ集計 | **27.256 ms** | 493.863 ms | 32.752 ms |
-| **BI 分析** (SF 0.1) | `forum_replies` | 返信数・ユニーク投稿数による上位20フォーラム抽出 | **29.786 ms** | 134.455 ms | 48.075 ms |
-| **最短経路** (w=16) | `wide_all` | 分岐ダイヤモンドグラフ上の全最短経路列挙 | **0.092 ms** | 0.095 ms | 0.790 ms |
-| **最短経路** (w=16) | `wide_miss` | 非連結端点に対する成分全体の到達不能確認 | **0.118 ms** | 0.141 ms | 0.723 ms |
-| **パターン行列** (w=16) | `triangle` | 始点固定の3エッジ有向三角形パターン探索 | **0.207 ms** | 0.785 ms | 1.244 ms |
+各セルは全入力をまとめた **中央値 / p95（ms）** で、小さいほど高速です。`n` は各構成の計測回数です。最短経路と合成パターンは幅16で、入力ごとに10回の予備実行後に30回計測しました。SNB、LSQB、分析は SF 0.1 で、入力ごとに2回の予備実行後に6回計測しました。標本が6件の行では p95 が最大値になります。
 
-### 並行 ACID グラフトランザクション性能（コミット済み `TPS` — 大きいほど高速）
+<!-- reads:start -->
+| 系列 | ケース | n | pggql / PG 18.7 | pggql / PG 19.0 | AGE 1.8.0 / PG 18.7 | Neo4j 5.26.33 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| shortest | `chain_any` | 30 | 0.0460 / 0.047 | 0.0675 / 0.136 | 0.0490 / 0.070 | 2.2500 / 3.461 |
+| shortest | `wide_any` | 30 | 0.0450 / 0.046 | 0.0790 / 0.129 | 0.0500 / 0.065 | 2.1410 / 4.086 |
+| shortest | `wide_all` | 30 | 0.0450 / 0.047 | 0.0765 / 0.151 | 0.0675 / 0.080 | 2.3225 / 5.535 |
+| shortest | `wide_miss` | 30 | 0.0440 / 0.045 | 0.0715 / 0.125 | 0.0480 / 0.062 | 2.1335 / 3.819 |
+| patterns | `fixed` | 120 | 0.1685 / 0.195 | 0.1595 / 0.198 | 0.4900 / 1.495 | 2.2490 / 8.487 |
+| patterns | `selective` | 120 | 0.0890 / 0.106 | 0.0835 / 0.113 | 0.3315 / 1.037 | 1.9900 / 5.701 |
+| patterns | `wide` | 120 | 0.1965 / 0.243 | 0.1995 / 0.253 | 0.5685 / 2.276 | 2.7260 / 7.939 |
+| patterns | `fork` | 120 | 0.6390 / 0.962 | 0.6470 / 0.943 | 2.0160 / 4.314 | 3.3015 / 7.759 |
+| patterns | `cycle` | 120 | 0.1110 / 0.130 | 0.1070 / 0.132 | 0.7310 / 2.309 | 1.8090 / 6.583 |
+| patterns | `bounded` | 120 | 0.1900 / 0.251 | 0.1815 / 0.230 | 0.3455 / 1.256 | 2.4465 / 6.178 |
+| patterns | `segmented` | 120 | 0.2105 / 0.249 | 0.2120 / 0.274 | 0.3750 / 1.305 | 1.8455 / 5.131 |
+| patterns | `distinct` | 120 | 0.1600 / 0.189 | 0.1595 / 0.199 | 0.5845 / 1.940 | 1.9870 / 6.001 |
+| patterns | `topn` | 120 | 0.1905 / 0.216 | 0.1825 / 0.227 | 0.5430 / 1.473 | 2.5900 / 6.588 |
+| snb | `is3` | 48 | 0.2020 / 0.286 | 0.2045 / 0.243 | 6.0350 / 9.938 | 3.8100 / 10.062 |
+| snb | `ic9` | 48 | 2.2395 / 2.634 | 2.2000 / 2.487 | 304.2000 / 348.054 | 56.7235 / 75.997 |
+| snb | `ic13` | 48 | 0.7655 / 1.394 | 0.7220 / 1.306 | 6.9075 / 11.076 | 4.1515 / 7.092 |
+| lsqb | `q1` | 6 | 40.0185 / 41.911 | 37.1460 / 38.281 | 6735.1215 / 7126.641 | 399.2560 / 449.411 |
+| lsqb | `q2` | 6 | 32.0165 / 34.571 | 28.9905 / 32.094 | 2385.1395 / 2701.303 | 134.0065 / 148.302 |
+| lsqb | `q4` | 6 | 37.8535 / 39.249 | 35.6615 / 35.956 | 347.7430 / 377.519 | 568.5190 / 572.198 |
+| lsqb | `q5` | 6 | 33.1245 / 33.455 | 30.5800 / 32.305 | 350.3055 / 373.196 | 459.6470 / 497.611 |
+| analytics | `country_membership` | 6 | 29.7040 / 31.952 | 30.3255 / 32.105 | 524.7155 / 533.678 | 37.0980 / 41.316 |
+| analytics | `forum_replies` | 6 | 32.5935 / 34.183 | 32.5000 / 34.828 | 145.8815 / 152.144 | 51.4605 / 56.041 |
+<!-- reads:end -->
 
-永続化設定（`fsync=on`, `synchronous_commit=on`）を有効にした状態で、ノード・エッジの挿入、リビジョン更新、旧要素の `DETACH DELETE` を行うトランザクションベンチマーク結果です。
+PostgreSQL は JIT と並列ワーカーを無効にし、psql で計測しました。Neo4j は Java と Bolt を使いました。計測前に結果を照合し、最短経路については件数と長さの最小値・最大値を確認しました。pggql の SNB `ic9` は GQL、SQL、メッセージの新着順索引を併用します。LSQB の `q1` は7ホップ、`q4` は中心に辺が4本あるパターンです。pggql の LSQB 件数集計では従来の暗黙グループ化を有効にしました。PG18 の初回は `q1` が事前確認で30秒を超えました。掲載値は PG18・19 ともに LSQB と分析でノードと辺のラベル列の統計対象を 2,000 に設定して測り直した結果です。
 
-| ワークロード | 同時接続数 | **pggql (TPS / p95)** | **Apache AGE 1.8.0 (TPS / p95)** | **Neo4j 5.26.33 (TPS / p95)** |
-| :--- | ---: | ---: | ---: | ---: |
-| **書込み専用 (Write-Only)** | 1 接続 | **1,510 TPS** (0.90 ms) | 298 TPS (3.70 ms) | 445 TPS (5.63 ms) |
-| **書込み専用 (Write-Only)** | 4 接続 | **2,150 TPS** (2.77 ms) | 526 TPS (32.31 ms) | 1,190 TPS (9.91 ms) |
-| **書込み専用 (Write-Only)** | 8 接続 | **1,792 TPS** (6.91 ms) | 519 TPS (45.15 ms) | 1,670 TPS (24.32 ms) |
-| **混合 (読取り75% / 書込み25%)** | 1 接続 | **4,325 TPS** (0.91 ms) | 1,115 TPS (4.01 ms) | 653 TPS (6.74 ms) |
-| **混合 (読取り75% / 書込み25%)** | 4 接続 | **7,197 TPS** (2.89 ms) | 1,905 TPS (32.73 ms) | 1,624 TPS (26.86 ms) |
-| **混合 (読取り75% / 書込み25%)** | 8 接続 | **7,186 TPS** (6.59 ms) | 1,916 TPS (43.73 ms) | 2,193 TPS (36.83 ms) |
+### コミット済みトランザクション
+
+各セルは **全コミットの TPS / 書込みトランザクションの p95（ms）** です。各接続が独立した小さな部分グラフを使い、120回の予備実行後に1,200回計測しました。`mixed` は読取り75%、書込み25%で、TPS は両方を含みます。書込みの時間はコミット完了までのドライバー計測値です。PostgreSQL は JDBC、分離レベルは Read Committed で、fsync、同期コミット、フルページ書込みを有効にしました。Neo4j は Bolt を使いました。
+
+<!-- transactions:start -->
+| 負荷 | 接続数 | pggql / PG 18.7 | pggql / PG 19.0 | AGE 1.8.0 / PG 18.7 | Neo4j 5.26.33 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| write | 1 | 935.38 / 1.773 | 1194.68 / 1.182 | 143.76 / 12.009 | 148.63 / 13.326 |
+| write | 4 | 1815.60 / 3.239 | 2836.37 / 1.996 | 348.49 / 33.863 | 763.68 / 15.944 |
+| write | 8 | 1496.57 / 24.652 | 2823.54 / 3.704 | 418.71 / 48.613 | 1207.61 / 29.980 |
+| mixed | 1 | 3385.43 / 1.186 | 2703.29 / 1.757 | 814.83 / 5.025 | 157.54 / 22.015 |
+| mixed | 4 | 6233.20 / 2.789 | 6397.75 / 2.505 | 1602.02 / 34.157 | 799.89 / 38.338 |
+| mixed | 8 | 6522.82 / 6.293 | 7357.89 / 4.516 | 1591.60 / 47.129 | 1518.74 / 40.700 |
+<!-- transactions:end -->
 
 ---
 
@@ -143,11 +162,16 @@ docker run -d --name pggql-pg19 \
 
 ### 2. パッケージマネージャーによるインストール（Debian `.deb` / PGXN / Homebrew）
 
-- **Debian / Ubuntu（GitHub Releases の `.deb` バイナリパッケージ）**
+以下の .deb は 1.0.1 公開後の Debian 12 amd64 向けです。公開前の検証や別の環境では、下記のソースビルドを使います。Homebrew の安定版は 1.0.0 を参照しています。
+
+- **Debian 12（GitHub Releases の `.deb` バイナリパッケージ）**
   ```bash
   # PostgreSQL 18 用（PostgreSQL 19 の場合は 18 を 19 に読み替えてください）
-  curl -LO https://github.com/rioriost/pggql/releases/latest/download/postgresql-18-pggql_1.0.0-1_amd64.deb
-  sudo apt-get install -y ./postgresql-18-pggql_1.0.0-1_amd64.deb
+  version=1.0.1
+  package="postgresql-18-pggql_${version}-1_amd64.deb"
+  base="https://github.com/rioriost/pggql/releases/download/pggql-$version"
+  curl -fLO "$base/$package" && curl -fLO "$base/$package.sha256" &&
+    sha256sum -c "$package.sha256" && sudo apt-get install -y "./$package"
   ```
 - **PGXN (`pgxnclient`)**
   ```bash
@@ -192,6 +216,35 @@ sudo make -f Makefile.pgxs install
 make -f Makefile.pgxs PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
 sudo make -f Makefile.pgxs PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install
 ```
+
+#### 既存のデータベースを 1.0.1 に更新する場合
+
+1.0.1 のライブラリと SQL ファイルをインストールしたら、接続プールを含め、旧ライブラリを読み込んだクライアントを再接続してください。0.1.0 または 1.0.0（RC2 を含む）を導入済みのデータベースごとに次の SQL を実行します。
+
+```sql
+ALTER EXTENSION pg_gql UPDATE TO '1.0.1';
+SELECT extversion, gql.version() FROM pg_extension WHERE extname = 'pg_gql';
+```
+
+両方の値が `1.0.1` になったことを確認してください。更新後に解析する式では `bigint` と `numeric` を正確に格納できます。**書込みを再開する前に**、浮動小数点版の関数を使い続けている保存式を調べてください。依存関係があると更新時にも警告が出ます。
+
+```sql
+SELECT pg_catalog.pg_describe_object(classid, objid, objsubid) AS dependent
+FROM pg_catalog.pg_depend
+WHERE refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+  AND refobjid = 'gql.pack_property_scalar(pg_catalog.float8)'::pg_catalog.regprocedure
+  AND deptype = 'n';
+```
+
+意図して浮動小数点を使う式はそのままにします。意図しない変換があれば、ビューなどを元の DDL から再作成してください。PostgreSQL が復元した定義には古い `double precision` への変換が残る場合があります。動的 SQL は別途点検し、過去の丸めが疑われる値は元データと照合してください。
+
+`ALTER EXTENSION` では既存の整数・正確数のパック関数に設定した権限、コスト、関数ごとの設定を保持します。別のデータベースに `pg_dump` から復元する場合は、拡張に含まれる関数の個別設定とコメントを別途記録し、復元後に再適用してください。
+
+更新時には GQL の `SELECT ... FROM` を使った集約をご確認ください。`GROUP BY` を省略した場合と `GROUP BY ()` を指定した場合、既定では入力行ごとに集約します。合計を 1 行で得るには、`MATCH` に続けて `RETURN COUNT(*) AS hits GROUP BY ()` を使います。トランザクション内で `SET LOCAL pg_gql.legacy_select_grouping = on` を指定すると[従来の動作](docs/phase_2a_query_ja.md)に戻せます。
+
+`gql.request` を含むトランザクションは PostgreSQL 側で制御します。削除、経路の分岐、グラフのコピーには[実行上の制限](docs/phase_2_features_ja.md#write-safety)があります。
+
+宣言が保存された既存の閉鎖グラフでは、更新後の保守時間帯にテーブル所有者がグラフごとに `SELECT gql.revalidate_graph_type('my_graph');` を実行してください。保存済みの宣言からノードと辺の制約を再作成し、全行を検査します。排他ロックが必要です。違反があれば変更は取り消されるため、データを確認・修正して再実行してください。
 
 ### 4. ローカルでのコンテナビルド・実行
 
@@ -335,7 +388,7 @@ SELECT * FROM gql.execute(
 
 ### 6. 複合 GQL プログラムと手続き呼び出し (`gql.request`)
 
-`gql.request` は、ロールに設定された `pg_gql.home_graph` 等を対象に、セッション制御、カタログ DDL、`CALL` 手続き、`LET`、`FOR`、`FILTER`、`UNION`、`NEXT` パイプラインを含む完全な ISO GQL プログラムを実行します。
+`gql.request` はセッション設定、カタログ DDL、読取り、更新、インラインの `CALL { ... }` に対応します。名前付き手続きの呼出しは `0A000` を返します。次の例ではロールのホームグラフを使います。
 
 ```sql
 ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'social';
@@ -360,8 +413,8 @@ $$) AS t(greeting text, city text);
 | `gql.query_typed(p_graph, p_query, p_parameters [, p_max_rows [, p_max_states]])` | `STABLE` / `PARALLEL SAFE` | `jsonb` の代わりに無損失の `gql.parameter[]`（`gql.property_scalar` / 要素参照）を受け取って読み取り専用 GQL クエリを実行します。 |
 | `gql.execute(p_graph, p_query [, p_parameters [, p_max_rows [, p_max_mutations [, p_max_bindings [, p_max_states]]]]])` | `VOLATILE` | トランザクション対応の GQL 更新文（`INSERT`, `SET`, `REMOVE`, `[DETACH] DELETE`）を実行します（`p_max_rows`・`p_max_mutations` の既定値は `100000`）。 |
 | `gql.execute_ddl(p_statement)` | `VOLATILE` | GQL カタログ DDL（`CREATE/DROP PROPERTY GRAPH`, `CREATE/DROP PROPERTY GRAPH TYPE`）を実行します。 |
-| `gql.request(p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `VOLATILE` | セッション設定・DDL・クエリ・更新・`NEXT` 連鎖を含む ISO GQL リクエストを実行し、型付き SQL 行を返します。 |
-| `gql.flag(p_statement)` | `STABLE` / `PARALLEL SAFE` | GQL 文の構文を検査し、使用する非コアの ISO/IEC 39075 機能コード `(feature_id, character_position)` を返します。 |
+| `gql.request(p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `VOLATILE` | 対応するセッション設定、カタログ操作、問合せ、更新を実行します。 |
+| `gql.flag(p_statement)` | `STABLE` / `PARALLEL SAFE` | 構文から機能 ID と位置を返します。実行時には未対応の構文も含みます。 |
 | `gql.create_graph(p_graph)` / `gql.drop_graph(p_graph)` | `VOLATILE` | ネイティブグラフを作成・削除する SQL ライフサイクル関数です。 |
 | `gql.compact(p_graph [, p_max_chunks])` | `VOLATILE` | 更新差分（`_adj_delta`）を最大 `p_max_chunks`（既定 `128`）単位で圧縮隣接チャンク（`chunk-v2`）へ統合します。 |
 | `gql.walk(p_graph, p_start, p_max_hops [, p_direction [, p_max_results]])` | `STABLE` | `p_start` を起点に有界な幅優先探索を実行します（`p_direction` は `'out'` / `'in'` / `'both'`）。 |
@@ -377,7 +430,7 @@ $$) AS t(greeting text, city text);
 
 ### 非オートコミット接続におけるトランザクションの扱い
 
-`gql.execute_ddl`、`gql.create_graph`、`gql.execute`、`gql.request` を含むすべての変更操作は、**PostgreSQL の標準トランザクション管理下**で動作します。接続ごとの `LOAD` や `SET search_path` が不要なため、暗黙トランザクションの罠（savepoint 問題）も発生しません。
+グラフの更新と DDL は呼出し元の PostgreSQL トランザクションに従います。`BEGIN`、`COMMIT`、`ROLLBACK` は SQL またはドライバーから実行してください。セッション値はトランザクションをまたいで接続に残ります。接続プールに返す前に `SESSION CLOSE` で消去してください。
 
 | 実行文 | トランザクション対象 | 非オートコミット時に他セッションへの公開に `COMMIT` が必要か？ |
 | :--- | :---: | :---: |
@@ -462,11 +515,11 @@ try (Connection conn = DriverManager.getConnection("jdbc:postgresql://localhost:
 
 ## 📈 インデクシングとパフォーマンスチューニング（運用者向け）
 
-**pggql** は、独自のカスタム Index Access Method（Index AM）を実装せず、**PostgreSQL ネイティブのインデックス（`nbtree`・`gin`）と専用の Table Access Method（`graph_node_am`・`graph_edge_am`）の組み合わせだけで、Neo4j や Apache AGE と同等以上の探索・更新性能を発揮する**設計となっています。
+pggql はグラフデータに PostgreSQL の索引を使います。適した索引構成はクエリや更新頻度によって変わります。
 
 - **64-bit `gql.graphid` と C レベル直接 B-Tree 走査 (`GqlBfsDirect`)**: `btint8cmp` / `btint8sortsupport` によるレジスタ比較に加え、固定端点の最短経路探索では SQL/SPI を介さず `nodes_pkey`・`outgoing`・`incoming` B-Tree を C から直接双方向走査します（`0.077〜0.186 ms`）。
-- **カバリングインデックスによるヒープ参照ゼロの多段展開**: グラフ作成時に自動生成される `outgoing (source, id) INCLUDE (target)` および `incoming (target, id) INCLUDE (source)` により、PostgreSQL ネイティブの **Index-Only Scan** でエッジテーブル本体に触れずに高速展開します。
-- **部分タプルデコードと低い書き込み増幅**: `graph_node_am` / `graph_edge_am` が不要な `jsonb` プロパティ展開をスキップしつつ、二次インデックス肥大化による書き込み増幅を抑えることで、**1,290〜2,065 書き込み TPS（4〜8 CPU 環境で最大 5,800+ TPS）・混合 5,777 TPS** を実現します。
+- カバリングインデックスを使用すると、可視性マップの状態に応じてインデックスオンリースキャンを利用できます。
+- 二次索引の追加には書込みコストが伴います。変更後は読取りとコミットの両方を測定してください。
 
 👉 **多様なエッジラベルを持つ大規模グラフ向けのカバリングインデックス／部分インデックス設計、プロパティ検索用の式・GIN インデックス、バルクロード後の `VACUUM (ANALYZE)`、`gql.compact()` の運用手順、`pg_gql.*` GUC および `postgresql.conf` の推奨設定については、[パフォーマンス＆インデックスチューニングガイド](docs/tuning_guide_ja.md) を参照してください。**
 
@@ -486,7 +539,7 @@ flowchart TD
     CBO --> FixedAgg["1パスネイティブ固定パターン集約 (execute_fixed_count)"]
     CBO --> CustomScan["並列対応 CustomScan プロバイダ (GqlGraphScan)"]
     CBO --> UnrolledSQL["非再帰展開 / 再帰 SQL 生成 & DestTuplestore 直接ストリーミング"]
-    DirectBFS --> Storage["専用 Node / Edge Table AM (gql_node / gql_edge)"]
+    DirectBFS --> Storage["専用 Node / Edge Table AM (graph_node_am / graph_edge_am)"]
     FixedAgg --> Storage
     CustomScan --> Storage
     UnrolledSQL --> Storage
@@ -502,13 +555,13 @@ flowchart TD
 | `src/pg_gql.c`, `src/storage.c` | 拡張モジュール初期化、グラフカタログ管理、ID 採番、SQL API エントリポイント |
 | `src/record.c`, `src/record.h` | `native-v2` / `native-typed-v3` ノード・エッジレコードのバイナリエンコード・デコード |
 | `src/adjacency.c` | `chunk-v2` varint 圧縮隣接リスト、デルタマージ、バッチ Compaction |
-| `src/native/` | `gql_node` / `gql_edge` 専用 Table AM、カスタム TupleTableSlot、PostgreSQL 18 / 19 MVCC・WAL 統合 |
-| `src/query/parse.c` | ISO/IEC 39075:2024 GQL 字句解析・再帰下降パーサー・意味解析器 |
+| `src/native/` | `graph_node_am` / `graph_edge_am` 専用 Table AM、カスタム TupleTableSlot、PostgreSQL 18 / 19 MVCC・WAL 統合 |
+| `src/query/parse.c` | 対応する GQL 構文の字句解析・再帰下降パーサー・意味解析器 |
 | `src/query/plan.c` | グラフコストベース最適化器、`GqlEndpointStatCache`、非再帰パス展開、SQL コード生成 |
 | `src/query/execute.c` | クエリ実行、`execute_fixed_count`、並列 `GqlGraphScan` CustomScan、`DestTuplestore` ストリーミング |
 | `src/query/shortest.c` | RLS 可視性キャッシュ対応の B-Tree 直接走査双方向 BFS（`GqlBfsDirect`） |
 | `formal/` | **Lean 4** 形式仕様（`PggqlFormal.lean`）、**Frama-C** ACSL 契約、**CBMC** ハーネス、**TLA+** モデル |
-| `test/` | SQL 回帰テスト 27 本（`test/sql/`）、分離レベルテスト 22 本（`test/specs/`）、リカバリ・レプリケーション TAP テスト 90 本（`test/t/`） |
+| `test/` | SQL 回帰テスト 44 本（`test/sql/`）、分離レベルテスト 22 本（`test/specs/`）、リカバリ・レプリケーション・更新の TAP テスト 128 本（`test/t/`） |
 | `tools/` | コンテナテストランナーおよび Apache AGE / Neo4j 比較ベンチマークスイート |
 
 ---
@@ -523,7 +576,7 @@ flowchart TD
 # Apple Container ランタイムの起動
 container system start --enable-kernel-install
 
-# PostgreSQL 18 上での全テスト実行（回帰 27 本、分離 22 本、TAP 90 本）
+# PostgreSQL 18 上での全テスト実行（回帰 44 本、分離 22 本、TAP 128 本）
 make test
 
 # PostgreSQL 19 上での全テスト実行
@@ -546,9 +599,10 @@ make test-formal-engine
 # Frama-C WP と Z3 による varint 隣接エンコーダの ACSL 契約検証
 make test-frama-c
 
-# Unicode 16.0 正規化・識別子 (XID) および CLDR 46 UCA 照合順序の検証
+# 正規化・識別子は PG18 で Unicode 16.0、PG19 で 17.0 を使用
+# Trixie では CLDR 46 と Unicode 16.0、ICU 78.3 では CLDR 48 と Unicode 17.0 を使用
 make test-unicode UNICODE_DATA_DIR=/path/to/ucd
-make test-uca UNICODE_DATA_DIR=/path/to/ucd
+make test-uca UNICODE_DATA_DIR=/path/to/ucd16-with-cldr46
 ```
 
 ### Docker Hub 自動ビルド・テスト・プッシュ CI/CD パイプライン
@@ -556,12 +610,14 @@ make test-uca UNICODE_DATA_DIR=/path/to/ucd
 GitHub Actions ワークフロー [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml) により、PostgreSQL 18 / 19 組込み済み公式イメージ（`rioriost/pggql`）のビルド・テスト・Docker Hub プッシュが自動化されています。
 
 1. **自動起動トリガー**:
-   - **`pggql` のバージョンアップ**: 新しいリリースタグ（`pggql-*`, `v*.*.*`）または `main` ブランチへの変更プッシュ時。
+   - リリースタグは配布物の検証後に公開します。`main` へのプッシュではイメージを検査します。定期・手動の再ビルドには公開済みの最新安定版のソースを使います。
    - **PostgreSQL 18 / 19 のバージョンアップ**: 日次スケジュール実行される `tools/resolve-pg-images.py` が Docker Hub 公式 `library/postgres` の最新 `18.x-bookworm` / `19.x-bookworm` タグおよびイメージ更新日時を監視し、新バージョンまたはセキュリティ再ビルドを自動検知。
-2. **品質ゲート**: プッシュ前に必ず解決された PostgreSQL 18 / 19 の各バージョン上で **SQL 回帰テスト 27 本・分離レベルテスト 22 本・リカバリ/レプリケーション TAP テスト 90 本**、および本番ランタイムイメージの起動・GQL 実行スモークテスト（`tools/test-runtime-image.sh`）を完走させます。
+2. **品質ゲート**: プッシュ前に必ず解決された PostgreSQL 18 / 19 の各バージョン上で **SQL 回帰テスト 44 本・分離レベルテスト 22 本・TAP テスト 128 本**、および本番ランタイムイメージの起動・GQL 実行スモークテスト（`tools/test-runtime-image.sh`）を完走させます。
 3. **シークレット設定**: GitHub リポジトリの Actions Secrets に `DOCKERHUB_TOKEN`（Docker Hub アクセストークン）を設定することで、`linux/amd64` / `linux/arm64` マルチアーキテクチャイメージのプッシュと Docker Hub 概要ページの自動同期が有効になります（ユーザー名は既定で `rioriost`、Variables の `DOCKERHUB_USERNAME` で変更可能）。
 
 ### ベンチマークスイートの再現手順（`pggql` vs. Apache AGE vs. Neo4j）
+
+掲載値を確認するには `python3 tools/report-benchmarks.py --check` を実行します。[今回の実行条件とコマンド](docs/benchmarks/2026-12-17/)を参照してください。以下は条件を変えて試すための例です。
 
 ```bash
 # 比較用コンテナイメージ（pggql, Apache AGE 1.8.0, Neo4j 5.26.33）の作成とスモーク検証

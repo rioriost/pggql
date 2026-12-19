@@ -10,7 +10,6 @@ from datetime import datetime
 import json
 import os
 import re
-import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -81,6 +80,8 @@ def resolve_latest_pg_tag(
     override_tag: str = "",
 ) -> dict[str, str]:
     if override_tag:
+        if not re.fullmatch(rf"{major}\.[0-9]+-{re.escape(distro)}", override_tag):
+            raise ValueError(f"Expected PostgreSQL {major}.x-{distro} tag")
         version = override_tag.split("-", 1)[0]
         return {
             "major": str(major),
@@ -153,54 +154,20 @@ def normalize_pggql_version(raw: str) -> str:
 
 
 def detect_pggql_version(explicit_version: str = "") -> str:
-    if explicit_version:
-        return normalize_pggql_version(explicit_version)
-
-    ref_type = os.environ.get("GITHUB_REF_TYPE", "")
-    ref_name = os.environ.get("GITHUB_REF_NAME", "")
-    if ref_type == "tag" and ref_name:
-        return normalize_pggql_version(ref_name)
-
-    git_version_sort = [
-        "git",
-        "-c",
-        "versionsort.suffix=-alpha",
-        "-c",
-        "versionsort.suffix=-beta",
-        "-c",
-        "versionsort.suffix=-rc",
-    ]
-
-    try:
-        out = subprocess.check_output(
-            [*git_version_sort, "tag", "--points-at", "HEAD", "--sort=-v:refname"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        if not out:
-            out = subprocess.check_output(
-                [*git_version_sort, "tag", "--list", "pggql-*", "v*.*.*", "--sort=-v:refname"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            ).strip()
-        if out:
-            first_tag = out.splitlines()[0].strip()
-            if first_tag:
-                return normalize_pggql_version(first_tag)
-    except (subprocess.SubprocessError, OSError):
-        pass
-
-    try:
-        with open("pg_gql.control", "r", encoding="utf-8") as ctrl:
+    # Do not infer the version from an unrelated tag on another commit.
+    raw = explicit_version
+    if not raw and os.environ.get("GITHUB_REF_TYPE") == "tag":
+        raw = os.environ["GITHUB_REF_NAME"]
+    if not raw:
+        with open("pg_gql.control", encoding="utf-8") as ctrl:
             for line in ctrl:
                 if line.strip().startswith("default_version"):
-                    parts = line.split("=", 1)[1].strip().strip("'\"")
-                    if parts:
-                        return parts
-    except OSError:
-        pass
-
-    return "1.0.0"
+                    raw = line.split("=", 1)[1].strip().strip("'\"")
+                    break
+    version = normalize_pggql_version(raw)
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)[0-9]+)?", version):
+        raise ValueError(f"Invalid pggql version: {raw!r}")
+    return version
 
 
 def parse_iso_timestamp(value: str) -> datetime | None:
@@ -246,12 +213,13 @@ def compute_docker_tags(
     tags = [
         f"{dockerhub_repo}:{pggql_version}-pg{pg_version}",
         f"{dockerhub_repo}:{pggql_version}-pg{pg_major}",
-        f"{dockerhub_repo}:pg{pg_version}",
-        f"{dockerhub_repo}:pg{pg_major}",
     ]
     if is_default_pg_major:
         tags.append(f"{dockerhub_repo}:{pggql_version}")
-        tags.append(f"{dockerhub_repo}:latest")
+    if "-" not in pggql_version:
+        tags.extend([f"{dockerhub_repo}:pg{pg_version}", f"{dockerhub_repo}:pg{pg_major}"])
+        if is_default_pg_major:
+            tags.append(f"{dockerhub_repo}:latest")
     return tags
 
 

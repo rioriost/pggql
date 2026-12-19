@@ -14,6 +14,7 @@
 #endif
 #endif
 
+#define GQL_STATUS_MULTIPLE_ASSIGNMENTS MAKE_SQLSTATE('2', '2', 'G', '0', 'M')
 #define GQL_MAX_STRING_CHARS 131072
 
 #define GQL_NODE_RECORD_V1 0x11

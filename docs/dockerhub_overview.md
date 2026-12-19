@@ -1,13 +1,11 @@
 # pggql (`pg_gql`) — Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL
 
-[![ISO GQL](https://img.shields.io/badge/ISO%2FIEC_39075%3A2024-GQL_100%25_Conformant-0052CC?logo=postgresql&logoColor=white)](https://github.com/rioriost/pggql)
+[![ISO GQL](https://img.shields.io/badge/ISO%2FIEC_39075%3A2024-GQL_subset-0052CC?logo=postgresql&logoColor=white)](https://github.com/rioriost/pggql)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18_%7C_19-336791?logo=postgresql&logoColor=white)](https://github.com/rioriost/pggql)
 [![Verified in Lean 4](https://img.shields.io/badge/Formal_Proofs-Lean_4_%7C_Frama--C_%7C_CBMC-2ea44f)](https://github.com/rioriost/pggql/tree/main/formal)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/rioriost/pggql/blob/main/LICENSE)
 
-**`pggql`** (PostgreSQL extension name: **`pg_gql`**) embeds a dedicated **ISO/IEC 39075:2024 + Cor. 1:2026 (GQL)** property graph storage and query execution engine directly inside **PostgreSQL 18 and 19**.
-
-Unlike external graph databases (such as Neo4j) that split transactional state across two engines, or openCypher translation wrappers over `jsonb`, `pggql` executes ISO GQL natively inside PostgreSQL using dedicated Node/Edge Table Access Methods (`gql_node`, `gql_edge`), varint delta-compressed adjacency lists (`chunk-v2`), parallel `CustomScan` operators, bidirectional B-Tree Breadth-First Search (`BFS`), and full PostgreSQL **Row-Level Security (`RLS`)**.
+**`pggql`** (extension name `pg_gql`) implements a subset of ISO GQL inside PostgreSQL 18 and 19. The [feature matrix](https://github.com/rioriost/pggql/blob/main/docs/phase_2_features_en.md#execution-scope) describes the syntax, execution limits and remaining work on minimum conformance. Features in the development branch may differ from the tagged images.
 
 ---
 
@@ -151,19 +149,18 @@ Because `rioriost/pggql` extends the official [`postgres`](https://hub.docker.co
 
 ## Key Capabilities
 
-1. **100% ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) Conformance**
-   - Full mandatory minimum conformance (Section 23) plus all **236 Annex D optional features (`G002`–`GV90`)**.
-   - Supports both schema-free (`CREATE PROPERTY GRAPH ... ANY`) and strictly typed closed property graphs (`CREATE PROPERTY GRAPH ... { NODE TABLES ..., EDGE TABLES ... }`).
-   - Full path mode support (`WALK`, `TRAIL`, `SIMPLE`, `ACYCLIC`), search prefixes (`ALL PATHS`, `ANY PATH`, `ALL SHORTEST`, `ANY SHORTEST`, `SHORTEST k`, `SHORTEST k GROUPS`), and quantified path patterns (`{m,n}`, `+`, `*`).
+1. **ISO GQL support**
+   - Open graphs, closed graph types and selected data modification statements.
+   - Fixed and bounded paths, selected path modes and shortest-path searches.
+   - `gql.flag` identifies syntax without executing the statement.
 2. **PostgreSQL-Native Storage & Indexing**
-   - Dedicated Node (`gql_node`) and Edge (`gql_edge`) Table Access Methods with MVCC, WAL logging, crash recovery, and `VACUUM` integration.
+   - Dedicated node (`graph_node_am`) and edge (`graph_edge_am`) table access methods with MVCC, WAL logging, crash recovery, and `VACUUM` integration.
    - `chunk-v2` varint delta-compressed adjacency lists + automatic out-of-line delta merging.
    - Bidirectional B-Tree Breadth-First Search (`BFS`) and parallel-safe `CustomScan` graph execution plans.
 3. **Enterprise Security (`SECURITY INVOKER` + Row-Level Security)**
    - Executes strictly under caller privileges (`SECURITY INVOKER`) and enforces PostgreSQL `CREATE POLICY` Row-Level Security (`RLS`) across node/edge scans, `CustomScan` plans, parallel workers, and shortest-path traversals.
-4. **Multi-Layered Formal Verification**
-   - **Lean 4** (`formal/PggqlSpec`, zero `sorry`): Machine-checked proofs of pattern matching, path modes, type inference, optimizer rewrite equivalences, and RLS commutativity.
-   - **Frama-C WP + Z3** & **CBMC**: Memory-safety and round-trip proofs for the C binary varint adjacency codec.
+4. **Verification**
+   - The [verification notes](https://github.com/rioriost/pggql/blob/main/formal/README.md) describe which properties have Lean proofs, which examples are checked against the engine, and the scope of the C codec checks.
 
 ---
 

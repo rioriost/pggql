@@ -1,0 +1,172 @@
+-- SPDX-License-Identifier: MIT
+\set ECHO none
+\set ON_ERROR_STOP 1
+\pset format unaligned
+\pset tuples_only on
+SET client_min_messages = error;
+SET plpgsql.check_asserts = on;
+CREATE EXTENSION pg_gql;
+SET search_path = pg_catalog, gql;
+
+DO $$
+DECLARE
+    source text;
+    detail text;
+    expected text;
+    q text := 'USE gr MATCH (a:S)-[e:R]->{1,2}(b) ';
+    ordinary text := 'a GQL aggregate in an ordinary value expression requires a group binding';
+BEGIN
+    PERFORM gql.request('CREATE GRAPH gr ANY');
+    PERFORM gql.request('USE gr INSERT (:S {i:1})-[:R {x:1}]->(:M {i:2})-[:R {x:2}]->(:T {i:3})');
+    PERFORM gql.request('USE gr MATCH (a:S),(b:T) INSERT (a)-[:R {x:9}]->(b)');
+    ASSERT current_setting('pg_gql.legacy_vertical_subexpressions') = 'off';
+
+    -- §20.1 SR 7. Check the individual aggregate in its lexical scope
+    -- before evaluating a row, a CASE arm, or the containing statement.
+    FOR source, expected IN
+        SELECT s, ordinary FROM (VALUES
+            ('RETURN (SUM(1)) AS v'),
+            ('RETURN (SUM(1)+2) AS v'),
+            ('RETURN (COUNT(1)) = 1 AS v'),
+            ('RETURN CASE WHEN TRUE THEN 1 ELSE COUNT(1) END AS v'),
+            ('RETURN CASE 1 WHEN 2 THEN SUM(1 / 0) ELSE 0 END AS v'),
+            ('RETURN CASE WHEN TRUE THEN SUM(1) ELSE 0 END AS v'),
+            ('RETURN COALESCE(1,SUM(2)) AS v'),
+            ('RETURN NULLIF(1,SUM(1)) AS v'),
+            ('RETURN CAST(SUM(1) AS INT) AS v'),
+            ('RETURN (PERCENTILE_DISC(1,0.5)) AS v'),
+            ('RETURN [SUM(1)] AS v'),
+            ('RETURN CARDINALITY([SUM(1)]) AS v'),
+            ('RETURN SIZE(LIST[SUM(1)]) AS v'),
+            ('RETURN VALUE { RETURN (SUM(1)) AS n } AS v'),
+            ('RETURN (MIN(TRUE)) IS NULL AS v'),
+            ('RETURN CASE WHEN TRUE THEN (SUM(1)=1) ELSE FALSE END AS v'),
+            ('RETURN COALESCE(TRUE,SUM(1)=1) AS v'),
+            ('RETURN CASE WHEN (COUNT(1)) = 1 THEN TRUE ELSE FALSE END AS v'),
+            ('RETURN {a:SUM(1)} AS v'),
+            ('RETURN LET x = SUM(1) IN 1 END AS v'),
+            ('RETURN LET x = 1 IN SUM(1) END AS v'),
+            ('LET x = SUM(1) RETURN 1 AS v'),
+            ('FOR x IN [SUM(1)] RETURN x AS v'),
+            ('RETURN EXISTS { RETURN (SUM(1)) AS c } AS v'),
+            ('RETURN SUM(1) AS v NEXT RETURN (SUM(v)) AS v'),
+            ('RETURN SUM(1) AS v ORDER BY (SUM(1))'),
+            ('RETURN COUNT(*) AS v GROUP BY (SUM(1))'),
+            ('SELECT (SUM(1)) AS v'),
+            ('SELECT COALESCE(SUM(1),2) AS v FROM gr MATCH (n)'),
+            ('SELECT COUNT(*) AS v FROM gr MATCH (n) HAVING (SUM(1))=1'),
+            ('SELECT COUNT(*) AS v FROM gr MATCH (n) ORDER BY (SUM(1))'),
+            ('USE gr MATCH (n:Missing) RETURN (COUNT(n.i)) AS v'),
+            ('USE gr MATCH (n:S) SET n.i=SUM(1)'),
+            (q || 'RETURN (SUM(1)) AS v LIMIT 0'),
+            (q || 'RETURN (COUNT(a.i)) AS v'),
+            (q || 'RETURN (COUNT(e.x)+SUM(1)) AS v'),
+            (q || 'ORDER BY (SUM(1)) RETURN 1 AS v'),
+            (q || 'WHERE SUM(1)=1 RETURN 1 AS v'),
+            (q || 'RETURN TRUE AS v ORDER BY (SUM(1))')
+        ) AS t(s)
+        UNION ALL VALUES
+            (q || 'MATCH (b)-[f:R]->{0,1}(c) RETURN (COUNT(e.x+f.x)) AS v',
+             'a GQL horizontal aggregate must reference exactly one group variable'),
+            ('RETURN (COUNT(*)) AS v', 'GQL COUNT(*) requires an aggregating value expression')
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(source) AS t(v numeric);
+            RAISE EXCEPTION 'ordinary aggregate accepted in %', source;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLERRM = expected AND detail = 'Status: error: syntax error or access rule violation',
+                source || ' / ' || SQLERRM || ' / ' || coalesce(detail,'');
+        END;
+    END LOOP;
+
+    -- Boolean grouping does not introduce a value expression. Neither
+    -- arithmetic nor a fresh subquery inherits the ordinary operand.
+    ASSERT (SELECT a AND b = 1 AND c = 3 AND d FROM gql.request(
+        'RETURN (SUM(1)=1) AS a, CASE WHEN COUNT(*)=1 THEN 1 ELSE 0 END AS b,
+                SUM(1)+2 AS c, (MIN(TRUE)) IS TRUE AS d')
+        AS t(a boolean,b numeric,c numeric,d boolean));
+    ASSERT (SELECT v FROM gql.request(
+        'RETURN COALESCE(EXISTS { RETURN SUM(1) AS x },FALSE) AS v') AS t(v boolean));
+    ASSERT (SELECT v = 1 FROM gql.request('RETURN SUM(1) AS v NEXT RETURN COALESCE(v,0) AS v')
+        AS t(v numeric));
+    ASSERT (SELECT v FROM gql.request('USE gr MATCH (n:S) RETURN n.i = 1 AS v') AS t(v boolean));
+
+    ASSERT (SELECT v FROM gql.request('RETURN (MIN(TRUE)) AS v') AS t(v boolean));
+    ASSERT (SELECT v FROM gql.request(
+        'RETURN (CASE WHEN COUNT(1) = 1 THEN TRUE ELSE FALSE END) AS v') AS t(v boolean));
+    ASSERT (SELECT v = 1 FROM gql.request(
+        'RETURN COALESCE(VALUE { RETURN SUM(1) AS v },0) AS v') AS t(v numeric));
+    ASSERT (SELECT count(*) = 3 AND bool_and(v) FROM gql.request(
+        q || 'RETURN EXISTS { RETURN (COUNT(e.x)) AS n } AS v') AS t(v boolean));
+    ASSERT (SELECT array_agg(v ORDER BY v) = ARRAY[1,1,2,2]::numeric[] FROM gql.request(
+        q || 'MATCH (b)-[f:R]->{0,1}(c) RETURN (COUNT(e.x)+COUNT(f.x)) AS v') AS t(v numeric));
+    FOR source IN VALUES
+        (q || 'RETURN (COUNT(e.x)) AS v'),
+        (q || 'RETURN (COUNT(e.x+a.i)) AS v'),
+        (q || 'RETURN LET v = COUNT(e.x) IN v END AS v'),
+        (q || 'RETURN (COUNT(e.x+e.x)) AS v'),
+        (q || 'ORDER BY (COUNT(e.x)) RETURN COUNT(e.x) AS v'),
+        (q || 'WHERE COUNT(e.x)>0 RETURN (COUNT(e.x)) AS v'),
+        ('SELECT (COUNT(e.x)) AS v FROM gr MATCH (a:S)-[e:R]->{1,2}(b)')
+    LOOP
+        ASSERT (SELECT array_agg(v ORDER BY v) = ARRAY[1,1,2]::bigint[]
+                FROM gql.request(source) AS t(v bigint)), source;
+    END LOOP;
+    ASSERT (SELECT array_agg(v::text ORDER BY v::text) = ARRAY['1','1','2']
+        FROM gql.request(q || 'RETURN COALESCE(COUNT(e.x),0) AS v') AS t(v jsonb));
+    ASSERT (SELECT array_agg(v::text ORDER BY v::text) = ARRAY['1','1','2']
+        FROM gql.request(q || 'RETURN CASE WHEN TRUE THEN COUNT(e.x) ELSE 0 END AS v') AS t(v jsonb));
+
+    -- Source positions, including non-ASCII text. The flagger accepts
+    -- nonstandard syntax independently of the execution setting.
+    FOR source IN VALUES
+        ('/* 元 */ RETURN (SUM(1)) AS v'),
+        ('SELECT (SUM(1)) AS v FROM gr MATCH (n)'),
+        ('RETURN LET x = SUM(1) IN x+x END AS v'),
+        ('RETURN {a:[SUM(1)]} AS v'),
+        ('RETURN CARDINALITY([SUM(1)]) AS v'),
+        ('RETURN SUM(SUM(1)) AS v'),
+        ('RETURN 1 AS v ORDER BY (SUM(1))'),
+        ('ORDER BY (SUM(1)) RETURN 1 AS v'),
+        (q || 'WHERE SUM(1)=1 RETURN TRUE AS v')
+    LOOP
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(source)
+                     WHERE feature_id = 'PGGQL_VERTICAL_AGGREGATE_SUBEXPRESSION') =
+               ARRAY[strpos(source,'SUM(1)')], source;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(source) WHERE feature_id = 'GE09'), source;
+    END LOOP;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(
+        'RETURN (MIN(TRUE)) AS a, COALESCE(VALUE { RETURN SUM(1) AS v },0) AS b')
+        WHERE feature_id IN ('PGGQL_VERTICAL_AGGREGATE_SUBEXPRESSION','GE09'));
+    source := q || 'RETURN EXISTS { RETURN (COUNT(e.x)) AS n } AS v';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(source) WHERE feature_id = 'GE09') =
+        ARRAY[strpos(source,'COUNT(e.x)')];
+    source := 'SELECT (COUNT(e.x)) AS v FROM gr MATCH (a:S)-[e:R]->{1,2}(b)';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(source) WHERE feature_id = 'GE09') =
+        ARRAY[strpos(source,'COUNT(e.x)')];
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(source)
+                       WHERE feature_id = 'PGGQL_VERTICAL_AGGREGATE_SUBEXPRESSION');
+
+    ASSERT (SELECT v = 1 FROM gql.query(NULL, 'RETURN (SUM(1)) AS v') AS t(v numeric));
+    SET LOCAL pg_gql.legacy_vertical_subexpressions = on;
+    ASSERT (SELECT v = 1 FROM gql.request('RETURN COALESCE(SUM(1),0) AS v') AS t(v numeric));
+    ASSERT EXISTS (SELECT FROM gql.flag('RETURN (SUM(1)) AS v')
+                   WHERE feature_id = 'PGGQL_VERTICAL_AGGREGATE_SUBEXPRESSION');
+    FOR source, expected IN VALUES
+        ('RETURN (COUNT(*)) AS v', 'GQL COUNT(*) requires an aggregating value expression'),
+        ('RETURN SUM(COUNT(1)) AS v', 'a GQL aggregate cannot contain another aggregate'),
+        ('ORDER BY (SUM(1)) RETURN 1 AS v', ordinary),
+        (q || 'WHERE SUM(1)=1 RETURN 1 AS v', ordinary)
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(source) AS t(v numeric);
+            RAISE EXCEPTION 'compatibility setting changed %', source;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM = expected, source || ' / ' || SQLERRM;
+        END;
+    END LOOP;
+    PERFORM gql.request('DROP GRAPH gr');
+END $$;
+DROP EXTENSION pg_gql;
+SELECT 'ordinary aggregate scope, horizontal groups and legacy subexpressions checked';

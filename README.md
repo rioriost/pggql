@@ -2,14 +2,14 @@
 
 # pggql
 
-### High-Performance ISO GQL Graph Database Engine for PostgreSQL
+### GQL property graphs for PostgreSQL
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20%2F%20PostgreSQL-blue.svg" alt="License: MIT / PostgreSQL"></a>
-  <a href="https://www.iso.org/standard/76120.html"><img src="https://img.shields.io/badge/ISO%2FIEC%2039075%3A2024-GQL%20(236%2F236%20Annex%20D)-007ec6.svg" alt="ISO GQL"></a>
+  <a href="https://www.iso.org/standard/76120.html"><img src="https://img.shields.io/badge/ISO%2FIEC%2039075%3A2024-GQL-007ec6.svg" alt="ISO GQL"></a>
   <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/PostgreSQL-18%20%7C%2019-336791.svg" alt="PostgreSQL 18 | 19"></a>
   <a href="https://hub.docker.com/r/rioriost/pggql"><img src="https://img.shields.io/badge/Docker%20Hub-rioriost%2Fpggql-2496ED?logo=docker&logoColor=white" alt="Docker Hub: rioriost/pggql"></a>
-  <a href="formal/README.md"><img src="https://img.shields.io/badge/Verified-Lean%204%20%7C%20Frama--C%20%7C%20CBMC%20%7C%20TLA%2B-2ea44f.svg" alt="Formal Verification"></a>
+  <a href="formal/README.md"><img src="https://img.shields.io/badge/Models-Lean%204%20%7C%20Frama--C%20%7C%20CBMC%20%7C%20TLA%2B-2ea44f.svg" alt="Formal Verification"></a>
 </p>
 
 <p>
@@ -35,20 +35,22 @@
 
 ## 🌐 What is pggql?
 
-**pggql** (`CREATE EXTENSION pg_gql`) is a PostgreSQL-native property graph database extension built from the ground up for **ISO GQL (ISO/IEC 39075:2024 + Cor. 1:2026)**—the official international standard query language for property graphs.
+**pggql** (`CREATE EXTENSION pg_gql`) implements a subset of ISO GQL (ISO/IEC 39075:2024) for property graphs inside PostgreSQL.
 
-Unlike bolt-on relational wrappers or external graph servers that require dual-database synchronization, **pggql embeds a dedicated graph storage and execution engine directly inside PostgreSQL**. It combines custom node and edge Table Access Methods (`gql_node` / `gql_edge`), compressed adjacency chunks (`chunk-v2`) with mutable deltas, a graph-aware cost-based optimizer, and hardware-speed C execution operators (`GqlBfsDirect`, `execute_fixed_count`, and parallel `GqlGraphScan` CustomScan). Every graph read and write participates natively in PostgreSQL **MVCC**, **WAL**, **Point-in-Time Recovery (PITR)**, **physical streaming replication**, **Serializable Snapshot Isolation (SSI)**, and **Row-Level Security (RLS)**.
+The [flagger regression](test/sql/query_iso_flags.sql) checks example occurrences and positions for 228 optional feature IDs from the 2024 catalog. The [feature matrix](docs/phase_2_features_en.md#execution-scope) distinguishes syntax recognition from executable forms and lists open conformance questions. The [§24.2 audit (Japanese)](docs/iso_24_2_ja.md) tracks the minimum profile and its regression evidence.
+
+Nodes, edges and adjacency data live in PostgreSQL and participate in the same transactions as relational tables.
 
 ---
 
 ## ✨ Why pggql?
 
-- **Complete ISO GQL Standard Coverage**: Implements the ISO/IEC 39075:2024 + Cor. 1:2026 minimum conformance profile (`GC04` + `GG01`) and **all 236 Annex D optional feature IDs**—including schema-free open graphs (`ANY`), strict closed graph types (`PROPERTY GRAPH { ... }`), named graph types, rich path modes (`WALK`, `TRAIL`, `SIMPLE`, `ACYCLIC`), shortest-path selectors (`ALL SHORTEST`, `ANY SHORTEST`, `SHORTEST k`, `SHORTEST k GROUPS`), quantified & segmented paths, `CALL` procedures, `LET`/`FOR`/`FILTER`, and transactional mutations (`INSERT`, `SET`, `REMOVE`, `DETACH DELETE`).
-- **Faster than Neo4j & Apache AGE**: Direct B-Tree bidirectional BFS (`GqlBfsDirect`), single-pass native pattern aggregation (`execute_fixed_count`), unrolled bounded path plans, and parallel `CustomScan` (`GqlGraphScan`) deliver lower traversal latency and **3×–14× higher concurrent ACID transaction throughput** than Apache AGE 1.8.0 and Neo4j 5.26.33 on LDBC SNB, LSQB, and BI workloads.
-- **Native Table Access Methods & MVCC Storage**: Dedicated `gql_node` and `gql_edge` Table AMs store compact native records on standard 8 KiB PostgreSQL pages with heap-compatible MVCC headers, core TOAST integration, zero-copy inline attribute borrowing, and snapshot-safe batch adjacency compaction.
-- **Fine-Grained Row-Level Security (RLS)**: Multi-tenant node and edge `USING` / `WITH CHECK` policies are enforced at every hop and pattern position—including inside native C BFS and single-pass aggregation operators—guaranteeing that traversals never leak or route through unauthorized vertices or edges.
-- **Hybrid SQL + GQL Composition**: Invoke GQL seamlessly inside standard SQL queries with `PARALLEL SAFE` execution, planner cardinality support (`SUPPORT gql._query_support`), named parameters, and direct `DestTuplestore` result streaming.
-- **Formally Verified Correctness & Safety**: Core GQL pattern matching, path modes, shortest-path selection, type-binding monotonicity, and optimizer equivalence rewrites are machine-checked in **Lean 4** (zero `sorry` axioms), complemented by **Frama-C WP (Z3)**, **CBMC**, and **TLA+** specifications.
+- **GQL support** includes open graphs (`ANY`), closed graph types and pattern matching.
+- **Query plans** include bidirectional BFS, fixed-pattern counts and bounded path expansion. The [benchmarks](#-performance--benchmarks) show results by query and client count.
+- **Storage** uses the `graph_node_am` and `graph_edge_am` table access methods with PostgreSQL MVCC and WAL.
+- **Row-level security** uses PostgreSQL policies on nodes and edges. Complex star predicates fall back to ordinary SQL so all labels are tested.
+- **SQL integration** lets you join `gql.query` results with PostgreSQL tables and bind typed parameters.
+- **Verification** includes Lean proofs for selected model properties, SQL comparisons against the engine, and bounded CBMC checks for the adjacency codec. See [verification scope](formal/README.md).
 
 ---
 
@@ -56,51 +58,68 @@ Unlike bolt-on relational wrappers or external graph servers that require dual-d
 
 | Capability | **pggql** (`pg_gql`) | **Apache AGE** | **Neo4j Community** |
 | :--- | :--- | :--- | :--- |
-| **Query Language Standard** | **ISO/IEC 39075:2024 GQL** (Minimum Conformance + all 236 Annex D features) | openCypher subset | Cypher (partial GQL compatibility) |
+| **Query language** | ISO GQL subset | openCypher subset | Cypher (partial GQL compatibility) |
 | **Deployment Architecture** | **In-process PostgreSQL Extension** (PostgreSQL 18 & 19) | In-process PostgreSQL Extension | Separate JVM Database Server |
 | **Graph Schema Modes** | **Both** Schema-free Open Graphs (`ANY`) **and** Strict Closed Graph Types (DDL) | Schema-free labels | Schema-free with optional constraints |
 | **Storage Engine** | **Dedicated Node/Edge Table AMs** + Compressed Adjacency (`chunk-v2`) + B-Tree | Standard PostgreSQL Heap + `agtype` | Custom Native Graph Store |
 | **SQL + Graph Composition** | **Native SQL functions**, `PARALLEL SAFE`, planner `SUPPORT`, `CustomScan` | `cypher()` set-returning function | Requires external connector / FDW |
 | **Transactions & Isolation** | **Full PostgreSQL ACID, MVCC, SSI (`SERIALIZABLE`), WAL & PITR** | PostgreSQL ACID & MVCC | Read Committed (default), separate WAL |
 | **Multi-Tenant Security (RLS)** | **Native PostgreSQL Node & Edge RLS** enforced at every traversal hop | Manual underlying table policies | Enterprise Edition only (RBAC) |
-| **Formal Verification** | **Lean 4** (semantics/optimizer) + **Frama-C / CBMC** (memory) + **TLA+** (concurrency) | None | None |
 | **License** | **MIT / PostgreSQL** | Apache-2.0 | GPLv3 (Community) / Commercial |
 
 ---
 
 ## 🚀 Performance & Benchmarks
 
-All benchmarks run in identical, isolated 2-CPU, 2-GiB Linux ARM64 virtual machines on Apple M4 Max (`PostgreSQL 18.7` for `pggql` and `Apache AGE 1.8.0`, and `Neo4j 5.26.33 Community`) using default graph schemas and verified against independent ordered result oracles. Full reproduction scripts and analysis are documented in [Neo4j and Apache AGE Comparison Environment](docs/engine_comparison_en.md).
+On 17 December 2026 we ran one series on a shared Apple M4 Max. Each Linux ARM64 VM had 2 vCPUs and 2 GiB. We measured the [1.0.1 development snapshot](docs/benchmarks/2026-12-17/source.sha256) after the initial P0/P1 fixes and before the later session, graph and type changes. The [measurements and commands](docs/benchmarks/2026-12-17/) include the driver output, input hashes and build details. Results depend on the host, data, client and plan.
 
-### Read Traversal & Analytical Latency (Median in `ms` — Lower is Better)
+### Read latency
 
-| Benchmark Suite | Workload | Description | **pggql** | **Apache AGE 1.8.0** | **Neo4j 5.26.33** |
-| :--- | :--- | :--- | ---: | ---: | ---: |
-| **LDBC SNB** (SF 0.1) | `is3` | 1-hop friends ordered by creation date | **0.174 ms** | 4.655 ms | 0.677 ms |
-| **LDBC SNB** (SF 0.1) | `ic9` | Friends & friends-of-friends latest 20 messages | **1.720 ms** | 237.419 ms | 31.894 ms |
-| **LDBC SNB** (SF 0.1) | `ic13` | Unbounded shortest path on undirected `KNOWS` | **0.273 ms** | 4.922 ms | 0.543 ms |
-| **LSQB** (SF 0.1) | `q1` | 4-hop directed chain count (`8,773,828` paths) | **34.493 ms** | 7,761.183 ms | 343.094 ms |
-| **LSQB** (SF 0.1) | `q2` | 4-hop cycle with undirected closing edge (`82,990` matches) | **28.111 ms** | 2,092.058 ms | 108.161 ms |
-| **LSQB** (SF 0.1) | `q4` | Star pattern with 3 directed arms (`784,511` matches) | **31.324 ms** | 282.486 ms | 486.963 ms |
-| **LSQB** (SF 0.1) | `q5` | 3-hop chain with shared leaf labels (`1,079,722` matches) | **28.619 ms** | 304.912 ms | 385.097 ms |
-| **BI Analytics** (SF 0.1) | `country_membership` | 3-hop grouped path & distinct person aggregation | **27.256 ms** | 493.863 ms | 32.752 ms |
-| **BI Analytics** (SF 0.1) | `forum_replies` | Top-20 forums by reply volume & distinct posts | **29.786 ms** | 134.455 ms | 48.075 ms |
-| **Shortest Path** (w=16) | `wide_all` | All shortest paths across branching diamond | **0.092 ms** | 0.095 ms | 0.790 ms |
-| **Shortest Path** (w=16) | `wide_miss` | Unreachable endpoint search across full component | **0.118 ms** | 0.141 ms | 0.723 ms |
-| **Pattern Matrix** (w=16) | `triangle` | Anchored 3-edge directed triangle closure | **0.207 ms** | 0.785 ms | 1.244 ms |
+Cells show **median / p95 in milliseconds** across all inputs. Lower is faster. `n` is the number of timed queries per configuration. Shortest paths and synthetic patterns used width 16 and 10 warmups plus 30 timings per input. SNB, LSQB and analytics used SF 0.1 and 2 warmups plus 6 timings per input. With six observations the reported p95 is the maximum.
 
-### Concurrent ACID Graph Transactions (Committed `TPS` — Higher is Better)
+<!-- reads:start -->
+| Suite | Case | n | pggql / PG 18.7 | pggql / PG 19.0 | AGE 1.8.0 / PG 18.7 | Neo4j 5.26.33 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| shortest | `chain_any` | 30 | 0.0460 / 0.047 | 0.0675 / 0.136 | 0.0490 / 0.070 | 2.2500 / 3.461 |
+| shortest | `wide_any` | 30 | 0.0450 / 0.046 | 0.0790 / 0.129 | 0.0500 / 0.065 | 2.1410 / 4.086 |
+| shortest | `wide_all` | 30 | 0.0450 / 0.047 | 0.0765 / 0.151 | 0.0675 / 0.080 | 2.3225 / 5.535 |
+| shortest | `wide_miss` | 30 | 0.0440 / 0.045 | 0.0715 / 0.125 | 0.0480 / 0.062 | 2.1335 / 3.819 |
+| patterns | `fixed` | 120 | 0.1685 / 0.195 | 0.1595 / 0.198 | 0.4900 / 1.495 | 2.2490 / 8.487 |
+| patterns | `selective` | 120 | 0.0890 / 0.106 | 0.0835 / 0.113 | 0.3315 / 1.037 | 1.9900 / 5.701 |
+| patterns | `wide` | 120 | 0.1965 / 0.243 | 0.1995 / 0.253 | 0.5685 / 2.276 | 2.7260 / 7.939 |
+| patterns | `fork` | 120 | 0.6390 / 0.962 | 0.6470 / 0.943 | 2.0160 / 4.314 | 3.3015 / 7.759 |
+| patterns | `cycle` | 120 | 0.1110 / 0.130 | 0.1070 / 0.132 | 0.7310 / 2.309 | 1.8090 / 6.583 |
+| patterns | `bounded` | 120 | 0.1900 / 0.251 | 0.1815 / 0.230 | 0.3455 / 1.256 | 2.4465 / 6.178 |
+| patterns | `segmented` | 120 | 0.2105 / 0.249 | 0.2120 / 0.274 | 0.3750 / 1.305 | 1.8455 / 5.131 |
+| patterns | `distinct` | 120 | 0.1600 / 0.189 | 0.1595 / 0.199 | 0.5845 / 1.940 | 1.9870 / 6.001 |
+| patterns | `topn` | 120 | 0.1905 / 0.216 | 0.1825 / 0.227 | 0.5430 / 1.473 | 2.5900 / 6.588 |
+| snb | `is3` | 48 | 0.2020 / 0.286 | 0.2045 / 0.243 | 6.0350 / 9.938 | 3.8100 / 10.062 |
+| snb | `ic9` | 48 | 2.2395 / 2.634 | 2.2000 / 2.487 | 304.2000 / 348.054 | 56.7235 / 75.997 |
+| snb | `ic13` | 48 | 0.7655 / 1.394 | 0.7220 / 1.306 | 6.9075 / 11.076 | 4.1515 / 7.092 |
+| lsqb | `q1` | 6 | 40.0185 / 41.911 | 37.1460 / 38.281 | 6735.1215 / 7126.641 | 399.2560 / 449.411 |
+| lsqb | `q2` | 6 | 32.0165 / 34.571 | 28.9905 / 32.094 | 2385.1395 / 2701.303 | 134.0065 / 148.302 |
+| lsqb | `q4` | 6 | 37.8535 / 39.249 | 35.6615 / 35.956 | 347.7430 / 377.519 | 568.5190 / 572.198 |
+| lsqb | `q5` | 6 | 33.1245 / 33.455 | 30.5800 / 32.305 | 350.3055 / 373.196 | 459.6470 / 497.611 |
+| analytics | `country_membership` | 6 | 29.7040 / 31.952 | 30.3255 / 32.105 | 524.7155 / 533.678 | 37.0980 / 41.316 |
+| analytics | `forum_replies` | 6 | 32.5935 / 34.183 | 32.5000 / 34.828 | 145.8815 / 152.144 | 51.4605 / 56.041 |
+<!-- reads:end -->
 
-Durable (`fsync=on`, `synchronous_commit=on`) multi-statement graph transactions inserting nodes/edges, updating root revisions, and detaching/deleting obsolete items:
+PostgreSQL used psql with JIT and parallel query workers disabled. Neo4j used Java and Bolt. The drivers checked results before timing. Shortest-path checks cover count and minimum and maximum length. SNB `ic9` combines GQL, SQL and an index on recent messages. LSQB `q1` spans seven edges and `q4` has four incident edges. The pggql LSQB counts use legacy implicit grouping. The first PG18 `q1` preflight timed out at 30 seconds. Both reported pggql runs use a statistics target of 2,000 on LSQB node and edge labels, including analytics.
 
-| Workload | Concurrency | **pggql (TPS / p95)** | **Apache AGE 1.8.0 (TPS / p95)** | **Neo4j 5.26.33 (TPS / p95)** |
-| :--- | ---: | ---: | ---: | ---: |
-| **Write-Only** | 1 client | **1,510 TPS** (0.90 ms) | 298 TPS (3.70 ms) | 445 TPS (5.63 ms) |
-| **Write-Only** | 4 clients | **2,150 TPS** (2.77 ms) | 526 TPS (32.31 ms) | 1,190 TPS (9.91 ms) |
-| **Write-Only** | 8 clients | **1,792 TPS** (6.91 ms) | 519 TPS (45.15 ms) | 1,670 TPS (24.32 ms) |
-| **Mixed (75% Read / 25% Write)** | 1 client | **4,325 TPS** (0.91 ms) | 1,115 TPS (4.01 ms) | 653 TPS (6.74 ms) |
-| **Mixed (75% Read / 25% Write)** | 4 clients | **7,197 TPS** (2.89 ms) | 1,905 TPS (32.73 ms) | 1,624 TPS (26.86 ms) |
-| **Mixed (75% Read / 25% Write)** | 8 clients | **7,186 TPS** (6.59 ms) | 1,916 TPS (43.73 ms) | 2,193 TPS (36.83 ms) |
+### Committed transactions
+
+Cells show **total committed TPS / write transaction p95 in milliseconds**. Each connection ran 120 warmups and 1,200 timed transactions against its own small graph component. `mixed` contains 75% reads and 25% writes. TPS includes both. The driver reports write latency through commit. The PostgreSQL runs used JDBC, read committed isolation, and enabled fsync, synchronous commit and full-page writes. Neo4j used Bolt.
+
+<!-- transactions:start -->
+| Workload | Clients | pggql / PG 18.7 | pggql / PG 19.0 | AGE 1.8.0 / PG 18.7 | Neo4j 5.26.33 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| write | 1 | 935.38 / 1.773 | 1194.68 / 1.182 | 143.76 / 12.009 | 148.63 / 13.326 |
+| write | 4 | 1815.60 / 3.239 | 2836.37 / 1.996 | 348.49 / 33.863 | 763.68 / 15.944 |
+| write | 8 | 1496.57 / 24.652 | 2823.54 / 3.704 | 418.71 / 48.613 | 1207.61 / 29.980 |
+| mixed | 1 | 3385.43 / 1.186 | 2703.29 / 1.757 | 814.83 / 5.025 | 157.54 / 22.015 |
+| mixed | 4 | 6233.20 / 2.789 | 6397.75 / 2.505 | 1602.02 / 34.157 | 799.89 / 38.338 |
+| mixed | 8 | 6522.82 / 6.293 | 7357.89 / 4.516 | 1591.60 / 47.129 | 1518.74 / 40.700 |
+<!-- transactions:end -->
 
 ---
 
@@ -143,11 +162,16 @@ docker run -d --name pggql-pg19 \
 
 ### 2. Install via Package Managers (Debian `.deb` / PGXN / Homebrew)
 
-- **Debian / Ubuntu (`.deb` Binary Package from GitHub Releases)**
+The Debian example targets Debian 12 amd64 after the 1.0.1 release. Use the source build below for pre-release testing or other platforms. The stable Homebrew formula still targets 1.0.0.
+
+- **Debian 12 (`.deb` Binary Package from GitHub Releases)**
   ```bash
   # PostgreSQL 18 (replace 18 with 19 for PostgreSQL 19)
-  curl -LO https://github.com/rioriost/pggql/releases/latest/download/postgresql-18-pggql_1.0.0-1_amd64.deb
-  sudo apt-get install -y ./postgresql-18-pggql_1.0.0-1_amd64.deb
+  version=1.0.1
+  package="postgresql-18-pggql_${version}-1_amd64.deb"
+  base="https://github.com/rioriost/pggql/releases/download/pggql-$version"
+  curl -fLO "$base/$package" && curl -fLO "$base/$package.sha256" &&
+    sha256sum -c "$package.sha256" && sudo apt-get install -y "./$package"
   ```
 - **PGXN (`pgxnclient`)**
   ```bash
@@ -192,6 +216,35 @@ If `pg_config` is not in your default `PATH`, pass `PG_CONFIG` explicitly:
 make -f Makefile.pgxs PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config
 sudo make -f Makefile.pgxs PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config install
 ```
+
+#### Updating existing databases to 1.0.1
+
+After installing the 1.0.1 library and SQL files, reconnect all clients that loaded the old library, including connection pools. In each database with 0.1.0 or 1.0.0 (including RC2), run
+
+```sql
+ALTER EXTENSION pg_gql UPDATE TO '1.0.1';
+SELECT extversion, gql.version() FROM pg_extension WHERE extname = 'pg_gql';
+```
+
+Both versions should read `1.0.1`. New expressions now resolve the exact `bigint` and `numeric` overloads. **Before resuming writes**, check for stored expressions that still call the floating-point overload. The upgrade warns if these dependencies exist.
+
+```sql
+SELECT pg_catalog.pg_describe_object(classid, objid, objsubid) AS dependent
+FROM pg_catalog.pg_depend
+WHERE refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+  AND refobjid = 'gql.pack_property_scalar(pg_catalog.float8)'::pg_catalog.regprocedure
+  AND deptype = 'n';
+```
+
+Keep intentional floating-point calls. For unintended conversions, recreate the affected view or expression from its original DDL. A definition reconstructed by PostgreSQL may include the old cast to `double precision`. Review dynamic SQL separately and check previously rounded values against the original data.
+
+`ALTER EXTENSION` preserves privileges, cost and per-function settings on existing integer and numeric packing functions. Before restoring a `pg_dump` into a separate database, record custom settings and comments on extension member functions and reapply them after restore.
+
+Check existing GQL `SELECT ... FROM` aggregations when upgrading. With an omitted `GROUP BY` or `GROUP BY ()`, the default now evaluates aggregates per input row. Use `RETURN COUNT(*) AS hits GROUP BY ()` after `MATCH` for a single total. `SET LOCAL pg_gql.legacy_select_grouping = on` restores the [previous behavior](docs/phase_2a_query_en.md) within a transaction.
+
+Use PostgreSQL transaction commands around calls to `gql.request`. See the [execution limits](docs/phase_2_features_en.md#write-safety) for DELETE, path alternatives and graph copies.
+
+For each existing closed graph with a saved declaration, run `SELECT gql.revalidate_graph_type('my_graph');` as the table owner after upgrading. This rebuilds the node and edge checks from the stored declaration and scans existing rows under exclusive locks. A violation rolls back both replacements. Review and correct invalid data before retrying.
 
 ### 4. Build Runtime or Development Containers Locally
 
@@ -336,7 +389,7 @@ SELECT * FROM gql.execute(
 
 ### 6. Multi-Statement GQL Requests & Procedures (`gql.request`)
 
-`gql.request` executes full ISO GQL session/transaction/catalog/query programs, including `CALL` procedures, `LET`, `FOR`, `FILTER`, `UNION`, and `NEXT` pipelines against the role's configured `pg_gql.home_graph`:
+`gql.request` supports session commands, catalog DDL, reads, writes and inline `CALL { ... }`. Named procedures raise `0A000`. The following example uses the role’s configured home graph.
 
 ```sql
 ALTER ROLE CURRENT_USER SET pg_gql.home_graph TO 'social';
@@ -361,8 +414,8 @@ $$) AS t(greeting text, city text);
 | `gql.query_typed(p_graph, p_query, p_parameters [, p_max_rows [, p_max_states]])` | `STABLE` / `PARALLEL SAFE` | Executes a read-only GQL query using lossless `gql.parameter[]` (`gql.property_scalar` / element references) instead of `jsonb`. |
 | `gql.execute(p_graph, p_query [, p_parameters [, p_max_rows [, p_max_mutations [, p_max_bindings [, p_max_states]]]]])` | `VOLATILE` | Executes a transactional GQL mutation (`INSERT`, `SET`, `REMOVE`, `[DETACH] DELETE`) and returns `RETURN` rows or affected count (`p_max_rows` and `p_max_mutations` default to `100000`). |
 | `gql.execute_ddl(p_statement)` | `VOLATILE` | Executes GQL catalog DDL (`CREATE/DROP PROPERTY GRAPH`, `CREATE/DROP PROPERTY GRAPH TYPE`). |
-| `gql.request(p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `VOLATILE` | Executes a complete ISO GQL request (session commands, catalog DDL, queries, mutations, `NEXT` chains) and returns typed SQL rows. |
-| `gql.flag(p_statement)` | `STABLE` / `PARALLEL SAFE` | Parses and validates a GQL statement and returns non-core ISO/IEC 39075 feature flags `(feature_id, character_position)`. |
+| `gql.request(p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `VOLATILE` | Executes supported GQL session, catalog, query and mutation requests. |
+| `gql.flag(p_statement)` | `STABLE` / `PARALLEL SAFE` | Reports syntax feature IDs and positions. Execution can still fail. |
 | `gql.create_graph(p_graph)` / `gql.drop_graph(p_graph)` | `VOLATILE` | SQL lifecycle helpers to provision or drop a native graph schema. |
 | `gql.compact(p_graph [, p_max_chunks])` | `VOLATILE` | Compacts up to `p_max_chunks` (default `128`) mutable adjacency delta neighborhoods into compressed `chunk-v2` adjacency pages. |
 | `gql.walk(p_graph, p_start, p_max_hops [, p_direction [, p_max_results]])` | `STABLE` | Performs bounded breadth-first neighborhood traversal from `p_start` (`'out'`, `'in'`, or `'both'`). |
@@ -378,7 +431,7 @@ Because **pggql** is a native PostgreSQL extension, it works out of the box with
 
 ### Transaction Semantics in Non-Autocommit Clients
 
-All **pggql** operations—including `gql.execute_ddl`, `gql.create_graph`, `gql.execute`, and `gql.request`—are **fully transactional PostgreSQL writes**. Unlike systems that require per-session `LOAD` or `search_path` boilerplate, `pg_gql` functions live in the `gql` schema and participate directly in standard SQL transactions:
+Graph writes and DDL participate in the caller’s PostgreSQL transaction. Issue `BEGIN`, `COMMIT` and `ROLLBACK` through SQL or the client driver. Session values persist on the connection across transaction boundaries. Use `SESSION CLOSE` before reusing a pooled connection.
 
 | Operation | Transactional? | Needs `COMMIT` in non-autocommit clients? |
 | :--- | :---: | :---: |
@@ -463,11 +516,11 @@ To migrate existing graphs or bulk-load large datasets into **pggql**, use **[`p
 
 ## 📈 Indexing & Performance Tuning (For Operators)
 
-**pggql** achieves traversal and transactional performance matching or exceeding Neo4j and Apache AGE **using PostgreSQL's native indexing (`nbtree` and `gin`) paired with dedicated Table Access Methods (`graph_node_am` and `graph_edge_am`)—without requiring a custom Index Access Method (Index AM)**:
+pggql uses PostgreSQL indexes for graph data. The best layout depends on the query and update mix.
 
 - **Direct C-Level B-Tree Traversal (`GqlBfsDirect`)**: Fixed 64-bit `gql.graphid` keys use native `btint8cmp` / `btint8sortsupport`, and `GqlBfsDirect` traverses `nodes_pkey`, `outgoing`, and `incoming` B-Tree indexes directly from C without per-hop SQL/SPI overhead (`0.077–0.186 ms` shortest-path latency).
-- **Zero-Heap-Fetch Multi-Hop Expansion**: Default `outgoing (source, id) INCLUDE (target)` and `incoming (target, id) INCLUDE (source)` covering B-Tree indexes satisfy multi-hop neighbor lookups via PostgreSQL **Index-Only Scans** without touching the `edges` table.
-- **Partial Tuple Decoding & Low Write Amplification**: `graph_node_am` / `graph_edge_am` skip unused `jsonb` properties during scans and avoid custom secondary-index write amplification, sustaining **1,290–2,065 write-only TPS** (up to **5,800+ TPS** on 4–8 CPUs) and **5,777 mixed TPS**.
+- Covering indexes allow index-only scans when the visibility map permits them.
+- Secondary indexes add write work. Measure both reads and commits after changing them.
 
 👉 **For workload-specific index recipes (covering label indexes, partial indexes, expression/GIN property indexes), post-bulk-load `VACUUM (ANALYZE)`, online `gql.compact()` maintenance, and `pg_gql.*` / `postgresql.conf` tuning, see the [Performance & Indexing Tuning Guide](docs/tuning_guide_en.md).**
 
@@ -487,7 +540,7 @@ flowchart TD
     CBO --> FixedAgg["Single-Pass Native Pattern Aggregation (execute_fixed_count)"]
     CBO --> CustomScan["Parallel CustomScan Provider (GqlGraphScan)"]
     CBO --> UnrolledSQL["Unrolled / Recursive Parameterized SQL & DestTuplestore"]
-    DirectBFS --> Storage["Dedicated Node & Edge Table AMs (gql_node / gql_edge)"]
+    DirectBFS --> Storage["Dedicated Node & Edge Table AMs (graph_node_am / graph_edge_am)"]
     FixedAgg --> Storage
     CustomScan --> Storage
     UnrolledSQL --> Storage
@@ -503,13 +556,13 @@ flowchart TD
 | `src/pg_gql.c`, `src/storage.c` | Extension initialization, graph catalog lifecycle, ID allocation, and SQL entry points |
 | `src/record.c`, `src/record.h` | Binary encoding/decoding for `native-v2` and `native-typed-v3` node and edge records |
 | `src/adjacency.c` | `chunk-v2` varint-compressed adjacency lists, delta merging, and batch compaction |
-| `src/native/` | Dedicated `gql_node` and `gql_edge` Table Access Methods, custom TupleTableSlots, and PostgreSQL 18/19 MVCC/WAL integration |
-| `src/query/parse.c` | Full ISO/IEC 39075:2024 GQL lexer, recursive-descent parser, and semantic analyzer |
+| `src/native/` | Dedicated `graph_node_am` and `graph_edge_am` Table Access Methods, custom TupleTableSlots, and PostgreSQL 18/19 MVCC/WAL integration |
+| `src/query/parse.c` | Lexer, recursive-descent parser and semantic checks for the supported GQL subset |
 | `src/query/plan.c` | Graph cost-based planner, `GqlEndpointStatCache`, unrolled path generator, and SQL codegen |
 | `src/query/execute.c` | Query execution, `execute_fixed_count`, parallel `GqlGraphScan` CustomScan, and `DestTuplestore` streaming |
 | `src/query/shortest.c` | Direct B-Tree bidirectional BFS (`GqlBfsDirect`) with RLS visibility caching |
 | `formal/` | **Lean 4** formal specification (`PggqlFormal.lean`), **Frama-C** ACSL contracts, **CBMC** harnesses, and **TLA+** models |
-| `test/` | 27 SQL regression suites (`test/sql/`), 22 concurrency isolation specs (`test/specs/`), and 90 recovery/replication TAP tests (`test/t/`) |
+| `test/` | 44 SQL regression suites (`test/sql/`), 22 concurrency isolation specs (`test/specs/`), and 128 recovery, replication and upgrade TAP tests (`test/t/`) |
 | `tools/` | Reproducible container runners and benchmark suites against Apache AGE and Neo4j |
 
 ---
@@ -524,7 +577,7 @@ Using [Apple Container](https://github.com/apple/container) 1.7.1+, neither Dock
 # Start the Apple Container runtime once
 container system start --enable-kernel-install
 
-# Run the full test suite (27 regression, 22 isolation, 90 TAP tests) on PostgreSQL 18
+# Run the full test suite (44 regression, 22 isolation, 128 TAP tests) on PostgreSQL 18
 make test
 
 # Run the full test suite on PostgreSQL 19
@@ -547,9 +600,10 @@ make test-formal-engine
 # Verify the C varint adjacency codec against its ACSL contract using Frama-C WP and Z3
 make test-frama-c
 
-# Verify Unicode 16.0 normalization, XID identifiers, and CLDR 46 UCA collation
+# Use the server UCD for normalization and XID (PG18 16.0, PG19 17.0).
+# Trixie uses CLDR 46/UCD 16.0. ICU 78.3 uses CLDR 48/UCD 17.0.
 make test-unicode UNICODE_DATA_DIR=/path/to/ucd
-make test-uca UNICODE_DATA_DIR=/path/to/ucd
+make test-uca UNICODE_DATA_DIR=/path/to/ucd16-with-cldr46
 ```
 
 ### Automated CI/CD & Docker Hub Image Pipeline
@@ -557,12 +611,14 @@ make test-uca UNICODE_DATA_DIR=/path/to/ucd
 The GitHub Actions workflow [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml) automatically builds, tests, and publishes official multi-architecture (`linux/amd64`, `linux/arm64`) images to Docker Hub (`rioriost/pggql`):
 
 1. **Triggers**:
-   - **New `pggql` version tags / releases** (`pggql-*`, `v*.*.*`) and changes on `main`.
+   - Release tags publish after the release gate. Pushes to `main` test the images. Scheduled and manual rebuilds use the latest published stable release's source.
    - **Upstream PostgreSQL 18 / 19 updates**: A daily scheduled check (`tools/resolve-pg-images.py`) queries Docker Hub's official `library/postgres` repository for new `18.x-bookworm` and `19.x-bookworm` releases or security rebuilds.
-2. **Verification Gate**: Before any image is pushed, CI runs the full **27 SQL regression**, **22 isolation**, and **90 TAP recovery/replication tests** plus an end-to-end production container smoke test (`tools/test-runtime-image.sh`) on both PostgreSQL 18 and PostgreSQL 19.
+2. **Verification Gate**: Before any image is pushed, CI runs the full **44 SQL regression**, **22 isolation**, and **128 TAP tests** plus an end-to-end production container smoke test (`tools/test-runtime-image.sh`) on both PostgreSQL 18 and PostgreSQL 19.
 3. **Repository Secrets Configuration**: Configure `DOCKERHUB_TOKEN` (Docker Hub Personal Access Token) and optional `DOCKERHUB_USERNAME` (defaults to `rioriost`) in GitHub Repository Secrets/Variables to enable live multi-arch pushing and README synchronization.
 
 ### Reproducing the Benchmarks (`pggql` vs. Apache AGE vs. Neo4j)
+
+Run `python3 tools/report-benchmarks.py --check` to verify the published tables. See [exact settings and commands for this run](docs/benchmarks/2026-12-17/). The examples below explore other settings.
 
 ```bash
 # Build comparison images (pggql, Apache AGE 1.8.0, Neo4j 5.26.33) and run smoke oracle checks

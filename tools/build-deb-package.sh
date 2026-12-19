@@ -11,7 +11,8 @@ set -eu
 
 CONTAINER="${CONTAINER:-docker}"
 PG_MAJOR="${1:-18}"
-RAW_VERSION="${2:-1.0.0}"
+BUILDER_IMAGE="${BUILDER_IMAGE:-pggql-deb-builder:pg${PG_MAJOR}}"
+RAW_VERSION="${2:-1.0.1}"
 OUT_DIR="${3:-.}"
 
 DEB_VERSION=$(printf '%s' "$RAW_VERSION" | sed 's/^pggql-//; s/^v//; s/-rc/~rc/; s/-alpha/~alpha/; s/-beta/~beta/')
@@ -29,6 +30,12 @@ case "$PG_MAJOR" in
         ;;
 esac
 
+# Never label a package with a different extension version.
+actual=$(sed -n "s/^default_version *= *'\([^']*\)'/\1/p" pg_gql.control)
+[ "$DEB_VERSION" = "$(printf '%s' "$actual" | tr - '~')" ] || {
+    echo "Requested package version differs from pg_gql.control" >&2
+    exit 1
+}
 mkdir -p "$OUT_DIR"
 ABS_OUT_DIR=$(cd "$OUT_DIR" && pwd)
 
@@ -36,14 +43,15 @@ ABS_OUT_DIR=$(cd "$OUT_DIR" && pwd)
     --target builder \
     --build-arg "PG_IMAGE=${PG_IMAGE}" \
     -f Dockerfile \
-    -t "pggql-deb-builder:pg${PG_MAJOR}" .
+    -t "$BUILDER_IMAGE" .
 
 "$CONTAINER" run --rm \
     -v "${ABS_OUT_DIR}:/out" \
     -e "PG_MAJOR=${PG_MAJOR}" \
     -e "DEB_VERSION=${DEB_VERSION}" \
-    "pggql-deb-builder:pg${PG_MAJOR}" \
+    "$BUILDER_IMAGE" \
     sh -ceu '
+        test "$(pg_config --version | cut -d" " -f2 | cut -d. -f1)" = "$PG_MAJOR"
         ARCH=$(dpkg --print-architecture)
         PKG_NAME="postgresql-${PG_MAJOR}-pggql"
         STAGE="/tmp/${PKG_NAME}_${DEB_VERSION}-1_${ARCH}"
@@ -51,13 +59,25 @@ ABS_OUT_DIR=$(cd "$OUT_DIR" && pwd)
         mkdir -p "$STAGE/DEBIAN"
         cp -a /install/usr "$STAGE/"
 
+        # Only the runtime image uses /usr/local. Debian packages must
+        # depend on the exact shared-library ABI that was linked.
+        mkdir -p "$STAGE/usr/share/doc/$PKG_NAME" debian
+        cp -a "$STAGE/usr/local/share/doc/pggql/." "$STAGE/usr/share/doc/$PKG_NAME/"
+        rm -rf "$STAGE/usr/local"
+        cp LICENSE "$STAGE/usr/share/doc/$PKG_NAME/copyright"
+        module="$STAGE$(pg_config --pkglibdir)/pg_gql.so"
+        test -f "$module"
+        touch debian/control
+        deps=$(dpkg-shlibdeps -O --warnings=1 "$module")
+        deps=${deps#shlibs:Depends=}
+        test -n "$deps"
         cat > "$STAGE/DEBIAN/control" <<EOF
 Package: ${PKG_NAME}
 Version: ${DEB_VERSION}-1
 Section: database
 Priority: optional
 Architecture: ${ARCH}
-Depends: postgresql-${PG_MAJOR}, libc6, libicu72 | libicu76
+Depends: postgresql-${PG_MAJOR}, ${deps}
 Maintainer: rioriost <https://github.com/rioriost/pggql>
 Homepage: https://github.com/rioriost/pggql
 Description: Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL ${PG_MAJOR}

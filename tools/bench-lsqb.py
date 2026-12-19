@@ -179,6 +179,8 @@ def main():
     parser.add_argument("neo4j_image")
     parser.add_argument("cpus")
     parser.add_argument("memory")
+    parser.add_argument("--engines", nargs="+", choices=("pggql", "age", "neo4j"),
+                        default=("pggql", "age", "neo4j"))
     parser.add_argument("--scale", choices=ARCHIVE_HASHES, default="0.1")
     parser.add_argument("--archive", type=Path, help="local archive for the selected scale")
     parser.add_argument("--suite", choices=("lsqb", "analytics"), default="lsqb")
@@ -189,6 +191,8 @@ def main():
     parser.add_argument("--samples", type=int, default=6, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--pggql-edge-indexes", choices=("off", "covering"), default="off",
                         help="add benchmark-only label-leading edge indexes (default: built-in indexes only)")
+    parser.add_argument("--pggql-label-statistics", type=int, choices=range(1, 10001), metavar="N",
+                        help="override the statistics target on pggql node and edge labels before ANALYZE")
     parser.add_argument("--pggql-profile", choices=("off", "on"), default="off",
                         help="log pggql's nested SQL plans and buffers after the timed rounds")
     parser.add_argument("--pggql-join-mode", choices=("default", "no-nestloop", "hash-preferred"),
@@ -226,6 +230,9 @@ def main():
                    f"covering_edges={'on' if args.pggql_edge_indexes == 'covering' else 'off'}",
                    f"pggql_profile={args.pggql_profile}",
                    f"pggql_join_mode={args.pggql_join_mode}"]
+        if args.pggql_label_statistics is not None:
+            print(f"# pggql label statistics target: {args.pggql_label_statistics}", flush=True)
+            pg_vars.append(f"label_statistics={args.pggql_label_statistics}")
         if args.pggql_work_mem_mb is not None:
             print(f"# pggql work_mem override: {args.pggql_work_mem_mb}MB")
             pg_vars.append(f"pggql_work_mem={args.pggql_work_mem_mb}MB")

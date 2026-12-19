@@ -182,9 +182,12 @@ extern void gql_close_rls_filter(GqlRlsFilter *filter);
 #define GQL_STATUS_OMITTED_RESULT MAKE_SQLSTATE('0', '0', '0', '0', '1')
 #define GQL_STATUS_MISSING_GRAPH MAKE_SQLSTATE('0', '1', 'G', '0', '3')
 #define GQL_STATUS_NULL_ELIMINATED MAKE_SQLSTATE('0', '1', 'G', '1', '1')
+#define GQL_STATUS_ARRAY_TRUNCATION MAKE_SQLSTATE('2', '2', '0', '2', 'F')
 #define GQL_STATUS_NEGATIVE_LIMIT MAKE_SQLSTATE('2', '2', 'G', '0', '2')
 #define GQL_STATUS_INVALID_VALUE_TYPE MAKE_SQLSTATE('2', '2', 'G', '0', '3')
 #define GQL_STATUS_VALUES_NOT_COMPARABLE MAKE_SQLSTATE('2', '2', 'G', '0', '4')
+#define GQL_STATUS_INVALID_DURATION MAKE_SQLSTATE('2', '2', 'G', '0', 'H')
+#define GQL_STATUS_INVALID_CONSTRAINT MAKE_SQLSTATE('2', '2', 'G', '0', 'W')
 #define GQL_STATUS_REFERENT_DELETED MAKE_SQLSTATE('2', '2', 'G', '1', '1')
 #define GQL_STATUS_READ_ONLY_TRANSACTION MAKE_SQLSTATE('2', '5', 'G', '0', '3')
 
@@ -337,6 +340,25 @@ typedef struct GqlNameSpan
 	int			bytes;
 } GqlNameSpan;
 
+/* Persisted in closed-graph CHECK expressions. Keep numeric tags stable. */
+typedef enum GqlBoundKind
+{
+	GQL_BOUND_NONE = 0,
+	GQL_BOUND_SIGNED = 1,
+	GQL_BOUND_UNSIGNED = 2,
+	GQL_BOUND_DECIMAL = 3,
+	GQL_BOUND_LENGTH = 4,
+	GQL_BOUND_UNSIGNED_DECIMAL = 5,
+	GQL_BOUND_FLOAT32 = 6
+} GqlBoundKind;
+
+typedef struct GqlTypeBounds
+{
+	GqlBoundKind kind;
+	int			lower;			/* Minimum length, decimal scale, or zero. */
+	int			upper;			/* Maximum length, precision, or bit width. */
+} GqlTypeBounds;
+
 typedef struct GqlExpr
 {
 	GqlExprKind kind;
@@ -358,7 +380,11 @@ typedef struct GqlExpr
 	GqlExistsRun *exists_run;	/* Ordered probes using shared fixed plans. */
 	const char *wide_result_sql;	/* Lazy SQL around compiled scalar spans. */
 	const char *staged_input_sql;	/* Raw operand SQL evaluated on a qualified fixed row. */
+	List	   *collection_types;	/* Private tags for heterogeneous non-scalar items. */
+	bool		typed_extremum;	/* Carry the winning partition to IS TYPED. */
+	bool		typed_collection;	/* Retain element tags for a consuming type test. */
 	const GqlGraphRef *element_graph;
+	const GqlGraphRef *group_graph;	/* Graph that supplied the member IDs. */
 	const struct GqlQuery *select_input_owner;
 	const struct GqlPattern *path;
 	const struct GqlQuery *ambient_path_query;
@@ -366,6 +392,7 @@ typedef struct GqlExpr
 	const struct GqlRepeatedPath *repeat;
 	List	   *group_members;	/* Distinct group bindings in a compound mapping. */
 	List	   *group_broadcasts;	/* Distinct singleton bindings in a compound mapping. */
+	int			scalar_hop;		/* One-based local edge slot of a deferred hop test. */
 	List	   *scalar_inputs;	/* Raw operands of a deferred singleton expression. */
 	struct GqlLabelFilter *label_filter;
 	int			position;
@@ -384,9 +411,13 @@ typedef struct GqlExpr
 	GqlAggregate aggregate;
 	bool		distinct;
 	bool		checked_distinct;	/* Compare scalar operands using GQL value rules. */
-	bool		nested_value_expression;	/* Flagger boundary on a flattened reference or CAST. */
+	const struct GqlQuery *aggregate_owner; /* Parser scope before VALUE or LET folding. */
+	bool		nested_value_expression;	/* Value boundary on a flattened reference or CAST. */
 	bool		map_property;	/* Dynamic property_scalar, not a known framed string. */
 	bool		order_key;		/* Direct sort expression, not a projected alias. */
+	bool		having_input;	/* A private value of a grouped element. */
+	bool		after_group_filter; /* A source expression evaluated after HAVING. */
+	bool		group_key;		/* Projected value used to form an explicit group. */
 	bool		horizontal;
 	bool		elementwise;
 	bool		row_scalar;
@@ -398,6 +429,9 @@ typedef struct GqlExpr
 	bool		deferred_sort_key;	/* Evaluate this key after input qualification. */
 	bool		staged_scalar_input;	/* Private input resolved by its scalar result. */
 	bool		group_node;
+	bool		cast_source_column; /* Recover a known aggregate operand type from JSONB. */
+	bool		cast_map_property;	/* Explicit cast of a singleton property frame. */
+	bool		group_frame;	/* A typed property read from a hydrated group row. */
 	bool		group_broadcast;	/* A scalar operand, not a member of the group. */
 	bool		nested_edge_group;
 	bool		element_node;
@@ -423,7 +457,7 @@ typedef struct GqlExpr
 #define GQL_TYPED_FLOAT			(1u << 3)
 #define GQL_TYPED_STRING		(1u << 4)
 #define GQL_TYPED_BYTES			(1u << 5)
-#define GQL_TYPED_TEMPORAL		(1u << 6)
+#define GQL_TYPED_DATE			(1u << 6)
 #define GQL_TYPED_RECORD		(1u << 7)
 #define GQL_TYPED_LIST			(1u << 8)
 #define GQL_TYPED_PATH			(1u << 9)
@@ -432,6 +466,15 @@ typedef struct GqlExpr
 #define GQL_TYPED_GRAPH			(1u << 12)
 #define GQL_TYPED_TABLE			(1u << 13)
 #define GQL_TYPED_NULL			(1u << 14)
+#define GQL_TYPED_LOCAL_TIME	(1u << 15)
+#define GQL_TYPED_ZONED_TIME	(1u << 16)
+#define GQL_TYPED_LOCAL_DATETIME (1u << 17)
+#define GQL_TYPED_ZONED_DATETIME (1u << 18)
+#define GQL_TYPED_DAY_TIME		(1u << 19)
+#define GQL_TYPED_YEAR_MONTH	(1u << 20)
+#define GQL_TYPED_DURATION		(GQL_TYPED_DAY_TIME | GQL_TYPED_YEAR_MONTH)
+#define GQL_TYPED_TEMPORAL		(GQL_TYPED_DATE | GQL_TYPED_LOCAL_TIME | GQL_TYPED_ZONED_TIME | \
+								 GQL_TYPED_LOCAL_DATETIME | GQL_TYPED_ZONED_DATETIME | GQL_TYPED_DURATION)
 #define GQL_TYPED_PROPERTY_MASK	(GQL_TYPED_BOOL | GQL_TYPED_INT | GQL_TYPED_DEC | \
 								 GQL_TYPED_FLOAT | GQL_TYPED_STRING | GQL_TYPED_BYTES | \
 								 GQL_TYPED_TEMPORAL)
@@ -439,6 +482,63 @@ typedef struct GqlExpr
 								 GQL_TYPED_LIST | GQL_TYPED_PATH | GQL_TYPED_NODE | \
 								 GQL_TYPED_EDGE | GQL_TYPED_GRAPH | GQL_TYPED_TABLE)
 #define GQL_TYPED_ANY			(GQL_TYPED_ALL_NONNULL | GQL_TYPED_NULL)
+
+/*
+ * Value types are independent of the SQL carrier. The family is one
+ * GQL_TYPED_* constant. NULL also represents NOTHING when !nullable.
+ * ANY is open, or has a normalized finite list of static alternatives.
+ * Instances live in the caller's memory context. Never mutate a descriptor
+ * after publishing it as an element, field or alternative of another type.
+ */
+typedef struct GqlValueType
+{
+	uint32		family;
+	bool		nullable;
+	bool		open;
+	bool		group;
+	bool		directed;
+	GqlTypeBounds bounds;
+	int			scale;			/* -1 when unknown. */
+	int64		max_items;		/* -1 for an unbounded list, 0 for the empty list. */
+	struct GqlValueType *element;
+	List	   *fields;			/* GqlTypeField, ordered by field name. */
+	List	   *members;		/* Union components or graph element types. */
+	const char *constraint_sql;	/* Parsed source for a live reference parameter. */
+	const char *type_name;		/* Unresolved standalone endpoint or element name. */
+	List	   *labels;			/* Canonical label set of a constrained reference. */
+	struct GqlValueType *source;
+	struct GqlValueType *target;
+} GqlValueType;
+
+typedef struct GqlTypeField
+{
+	const char *name;
+	GqlValueType *type;
+} GqlTypeField;
+
+typedef enum GqlCombinationMode
+{
+	GQL_COMBINE_STATIC,			/* §22.19 or §22.18 without GV65. */
+	GQL_COMBINE_OPEN,			/* GV66 only. */
+	GQL_COMBINE_CLOSED			/* GV67, retaining finite alternatives. */
+} GqlCombinationMode;
+
+extern GqlValueType *gql_value_type(uint32 family, bool nullable);
+extern GqlValueType *gql_type_variant(GqlValueType *type, bool nullable);
+extern GqlValueType *gql_numeric_type(Oid carrier, GqlTypeBounds bounds, int scale, bool nullable);
+extern GqlValueType *gql_list_type(GqlValueType *element, int64 maximum, bool group, bool nullable);
+extern GqlTypeField *gql_type_field(const char *name, GqlValueType *type);
+extern GqlValueType *gql_record_type(List *fields, bool nullable);
+extern GqlValueType *gql_reference_type(uint32 family, List *labels, GqlValueType *record,
+									   GqlValueType *source, GqlValueType *target, bool directed);
+extern GqlValueType *gql_graph_type(List *elements);
+extern int	gql_type_precedence(const GqlValueType *a, const GqlValueType *b);
+extern List *gql_order_types(List *types);
+extern GqlValueType *gql_union_type(List *types);
+extern GqlValueType *gql_combine_types(List *types, GqlCombinationMode mode);
+extern GqlValueType *gql_type_component(GqlValueType *type, uint32 family);
+extern uint32 gql_carrier_family(Oid oid);
+extern Oid	gql_combined_carrier(Oid left, Oid right);
 
 static inline bool
 gql_is_path_metadata(const GqlExpr *expr)
@@ -497,6 +597,7 @@ gql_projection_input(const GqlExpr *expr)
 
 typedef struct GqlValue
 {
+	GqlGraphRef *graph_value;
 	char	   *parameter;
 	Jsonb	   *literal;
 	bytea	   *string_scalar;	/* A lossless UTF-8 literal or bound parameter. */
@@ -648,6 +749,7 @@ typedef struct GqlTest
 	GqlComparison comparison;
 	int			argument;
 	bool		inline_condition;
+	bool		path_condition;	/* A parenthesized path filter sees completed groups. */
 } GqlTest;
 
 typedef enum GqlPredicateKind
@@ -822,6 +924,8 @@ typedef enum GqlScalarKind
 	GQL_SCALAR_XOR,
 	GQL_SCALAR_NUMERIC_FUNC,
 	GQL_SCALAR_BYTE_LENGTH,
+	GQL_SCALAR_CONSTRUCTOR,
+	GQL_SCALAR_FIELD,
 	GQL_SCALAR_TYPED_TEST
 } GqlScalarKind;
 
@@ -867,9 +971,39 @@ typedef enum GqlTrimMode
 	GQL_TRIM_TRAILING
 } GqlTrimMode;
 
+/* Element and field tests have their own nullability and union members. */
+typedef struct GqlTypeTest
+{
+	const char *name;			/* NULL for a list element. */
+	uint32		mask;
+	bool		not_null;
+	List	   *limits;
+} GqlTypeTest;
+
+/* A bounded or constructed member needs more than the family bit mask. */
+typedef struct GqlTypedLimit
+{
+	GqlValueType *reference;	/* A constrained object, never a scalar bound. */
+	bool		table;			/* Parse a table heading with the record grammar. */
+	Oid			type;
+	GqlTypeBounds bounds;
+	List	   *fields;			/* RECORDOID, a list of GqlTypeTest. */
+	GqlTypeTest *element;		/* ANYARRAYOID, NULL for any element. */
+	int64		max_items;		/* Zero if no explicit cardinality limit. */
+} GqlTypedLimit;
+
+typedef struct GqlConstructorItem
+{
+	const char *name;
+	struct GqlScalarExpr *value;
+	int			column;			/* Input index, or -1 for a nested constructor. */
+	GqlValueType *target;		/* Static partition before open-union normalization. */
+} GqlConstructorItem;
+
 typedef struct GqlScalarExpr
 {
 	GqlScalarKind kind;
+	GqlTypeBounds bounds;
 	struct GqlScalarExpr *left;
 	struct GqlScalarExpr *right;
 	struct GqlScalarExpr *otherwise;	/* Next WHEN, or ELSE. */
@@ -893,19 +1027,33 @@ typedef struct GqlScalarExpr
 	GqlNumericFunc numeric_func;
 	bool		single_char_trim;
 	bool		byte_string_trim;
-	uint32		typed_mask;
+	GqlValueType *declared_type;	/* Common result of recursive type combination. */
+	int			collection_tag;	/* 1-based index in the consuming COLLECT_LIST. */
+	GqlTypeTest *assignment_test;	/* Consuming site of an inlined LET. */
+	List	   *assignment_candidates;	/* §22.10 destinations for a runtime scalar. */
+	List	   *assignment_bounds;	/* Ordered alternatives for a bounded LET assignment. */
+	List	   *typed_limits;
+	uint32		typed_mask;		/* Families admitted without a bound. */
+	uint32		duration_family;	/* INTERVALOID alone loses the qualifier, even for zero. */
+	uint32		object_family;	/* Graph/table identity before SQL JSONB conversion. */
 	bool		typed_not_null;
+	const GqlGraphRef *typed_graph;	/* Relation of a lowered element identity. */
+	uint32		typed_element;	/* Element family retained when lowered to an ID. */
 	int			captured_rhs_count;	/* Nonzero when right is a roster of captured operands. */
 	uint16		concat_rhs_count;
 	bool		nested_value_expression;	/* Parentheses. */
 	bool		request_semantics;	/* Use GQL request typing and diagnostics. */
 	bool		default_null_type;	/* Use nullable BOOLEAN for an untyped RETURN result. */
 	bool		open_value;		/* Computed result returning a dynamic property scalar. */
+	bool		union_result;	/* Alternatives with no single static result type. */
+	GqlValueType *union_targets;	/* §22.18 SR 6, before adding dynamic arms. */
 	bool		property_node;
 	uint8		choice_carriers;	/* JSONB and result arms requiring a scalar frame. */
 	bool		captured_lazy_rhs;
 	bool		continues_conditional;	/* Next WHEN or COALESCE argument in this expression. */
+	bool		assignment_leaf;	/* A constructor leaf with a typed destination. */
 	bool		constructed_collection;
+	List	   *constructor_items;	/* Original expressions before conversion to JSONB. */
 	bool		value_subquery;
 } GqlScalarExpr;
 
@@ -974,10 +1122,13 @@ typedef struct GqlPattern
 	char	   *name;
 	GqlGraphRef *graph;
 	int			position;
+	const GqlSubpath *ambient_subpath; /* Slice of the inherited path, if any. */
 	const struct GqlPattern *ambient_path;	/* Same-name inherited path checked at this clause. */
 	const struct GqlQuery *ambient_path_query;
 	const GqlExpr *ambient_column;
 	GqlPathMode path_mode;
+	List	   *alternatives;	/* Intact GqlPattern branches sharing endpoint bindings. */
+	bool		multiset;		/* Keep duplicate paths for |+|. */
 	List	   *local_modes;	/* GqlPathModeRange entries in flattened positions. */
 	List	   *subpaths;		/* GqlSubpath entries in the same positions. */
 	List	   *repeat_scopes;	/* Outer path's repetitions in control order. */
@@ -1094,6 +1245,26 @@ typedef struct GqlForOrdinality
 	int64		ordinal;
 } GqlForOrdinality;
 
+typedef enum GqlSessionEditKind
+{
+	GQL_SESSION_PARAMETER,
+	GQL_SESSION_GRAPH,
+	GQL_SESSION_HOME,
+	GQL_SESSION_CURRENT,
+	GQL_SESSION_GRAPH_REF,
+	GQL_SESSION_TABLE_REF,
+	GQL_SESSION_RESET_GRAPH
+} GqlSessionEditKind;
+
+typedef struct GqlSessionEdit
+{
+	GqlSessionEditKind kind;
+	char	   *target;			/* Parameter to bind instead of changing the working graph. */
+	char	   *name;			/* NULL resets all parameters. */
+	Jsonb	   *literal;		/* NULL removes this name. */
+	bool		if_absent;
+} GqlSessionEdit;
+
 typedef struct GqlQuery
 {
 	const char *source;
@@ -1105,15 +1276,21 @@ typedef struct GqlQuery
 	bool		implicit_exists_result;
 	bool		omitted_result;
 	bool		session_command_only;
-	bool		session_reset_graph;
+	bool		session_reset_seen;
 	bool		has_for_statement;
+	List	   *graph_values;
+	const char *use_graph;
+	bool		use_home_graph;
+	List	   *session_edits;
 	char	   *session_set_tz;
-	char	   *session_set_graph;
 	GqlSessionClose session_close;
+	GqlGraphRef incoming_graph;	/* Before this branch's USE. */
 	GqlGraphRef working_graph;
+	bool		next_input;
 	struct GqlQuery *select_input;
 	GqlGraphRef *select_input_graph;
 	const struct GqlQuery *ambient_query;
+	const struct GqlQuery *aggregate_parent; /* Correlated group declarations during parsing. */
 	int			ambient_pattern_end;
 	int			exists_depth;
 	GqlPattern *patterns;
@@ -1128,6 +1305,7 @@ typedef struct GqlQuery
 	bool		has_match_pages;
 	bool		optional_match; /* Standalone OPTIONAL MATCH. */
 	bool		is_select;
+	bool		select_without_from;	/* NEXT can still supply a working table. */
 	bool		distinct;
 	bool		has_path_selection;
 	bool		quantified;
@@ -1163,6 +1341,8 @@ typedef struct GqlQuery
 	GqlPageClause initial_page;
 	GqlPageClause input_page;
 	GqlPageClause result_page;
+	bool		clause_predicate; /* MATCH WHERE is evaluated after path selection. */
+	bool		scoped_paths;	/* SQL handles the path stream within this query. */
 	unsigned int path_dependencies[GQL_QUERY_MAX_PATTERNS];
 	int			active_pattern;
 	bool		joined_paths;
@@ -1172,6 +1352,14 @@ typedef struct GqlQuery
 	GqlPredicate *select_where;	/* Evaluated after the SELECT source, including NULL extension. */
 	List	   *updates;
 } GqlQuery;
+
+/* Scoped paths have already been filtered, sorted and paged in SQL.
+ * Only the separate path executor needs a projection sort or cast buffer. */
+static inline bool
+gql_streams_paths(const GqlQuery *query)
+{
+	return query->quantified && !query->scoped_paths;
+}
 
 static inline bool
 gql_has_path_selection(const GqlQuery *query)
@@ -1220,7 +1408,8 @@ static inline bool
 gql_segmented_path(const GqlQuery *query)
 {
 	return query->quantified &&
-		(query->batch_quantified_mutation || (query->insert != NULL && query->unbounded) ||
+		(query->scoped_paths || query->working_graph.typed_properties || query->batch_quantified_mutation ||
+		 (query->insert != NULL && query->unbounded) ||
 		 query->has_group_where || query->npatterns > 1 || query->repeated || query->patterns[0].nedges > 1 ||
 		 query->patterns[0].local_modes != NIL || query->patterns[0].subpaths != NIL);
 }
@@ -1419,6 +1608,8 @@ typedef struct GqlQueryPlan
 	List	   *result_inputs;	/* RETURN projections, hidden result keys, input sort keys. */
 	List	   *deferred_result_inputs;	/* Wide fixed RETURN operands kept out of the target list. */
 	List	   *write_witness_inputs;	/* Path and group inputs for write property expressions. */
+	bool		late_select_exists;	/* Restore aliases at the final SELECT projection. */
+	bool		group_condition_exists; /* Restore aliases while evaluating HAVING. */
 	int			nresult_inputs;	/* Excludes input sort keys. */
 	char	   *mutation_match_sql;
 	char	   *detach_sql;
@@ -1426,6 +1617,8 @@ typedef struct GqlQueryPlan
 	int			mutation_ids_arg;
 	int			mutation_limit_arg;
 	int			path_budget_arg;
+	int			scope_budget_arg;
+	int			alternative_budget_arg;	/* Cap the input to path-union ranking. */
 	int			counted_leaf;	/* One-based edge position, or zero. */
 	bool		counted_pair;
 	bool		index_edge_labels;	/* Matched edge columns use deterministic collations. */
@@ -1448,6 +1641,9 @@ typedef struct GqlQueryPlan
 	bool		exists_subtree_reserved;
 	bool		empty_initial_input;
 	bool		unit_return_aggregates;
+	List	   *projected_order;	/* Keys evaluated after SELECT has produced its aliases. */
+	List	   *order_inputs;	/* Private sort inputs, available only without DISTINCT. */
+	int			unit_having_column;	/* §14.12 SR 16, hidden result of the first RETURN. */
 	bool		grouped_result;
 	bool		has_staged_scalar;
 	bool		wide_fixed_match;	/* Internal SQL includes a fixed request over 64 edge terms. */
@@ -1457,6 +1653,7 @@ typedef struct GqlQueryPlan
 	bool		defer_page_errors;
 	bool		runtime_page_errors;	/* Evaluate counts only when the nested read runs. */
 	bool		request_semantics;
+	bool		typed_write;	/* Fixed request assignments to native-typed-v3. */
 	bool		compile_matched_values;	/* Request result programs may use identities and read properties. */
 	bool		compile_matched_json;	/* JSONB selections keep their own result carrier. */
 	bool		compile_exists_probes;	/* Hybrid result programs with working-row capture. */
@@ -1481,11 +1678,13 @@ typedef struct GqlPropertyType
 {
 	const char *name;
 	Oid			type;
+	GqlTypeBounds bounds;
 	bool		required;
 } GqlPropertyType;
 
 typedef struct GqlEndpointType
 {
+	GqlValueType *property_record;	/* Inline endpoint in a reference type. */
 	const char *name;
 	List	   *labels;		/* Canonical final set after endpoint resolution. */
 	List	   *key_labels;
@@ -1496,16 +1695,19 @@ static inline bool
 gql_typed_endpoint(const GqlEndpointType *endpoint)
 {
 	/* A name or implication can resolve to the empty set; () is unrestricted. */
-	return endpoint->name != NULL || endpoint->labels != NIL || endpoint->has_implication;
+	return endpoint->name != NULL || endpoint->labels != NIL || endpoint->has_implication ||
+		endpoint->property_record != NULL;
 }
 
 typedef struct GqlElementType
 {
+	bool		undirected;		/* Read-only edge constraint. */
 	const char *name;		/* Optional name of a node or edge type. */
 	const char *alias;		/* Local endpoint reference when explicitly declared. */
 	List	   *labels;		/* Canonical final set; edges have one label. */
 	List	   *key_labels;	/* Explicit key set of a label implication, or NIL. */
 	List	   *properties;
+	GqlValueType *property_record;	/* §22.20 SR 3, closed and non-null. */
 	GqlEndpointType source;
 	GqlEndpointType target;
 	int			variant;		/* Nonzero for labels with multiple endpoint pairs. */
@@ -1546,6 +1748,18 @@ typedef struct GqlGraphDdl
 	List	   *edge_types;
 } GqlGraphDdl;
 
+extern bool gql_type_bounds_match(Datum value, Oid type, GqlTypeBounds bounds);
+extern GqlTypeTest *gql_compile_type_test(GqlValueType *type);
+extern GqlScalarExpr *gql_assign_let_value(GqlScalarExpr *expr, GqlValueType *target, const char *name);
+extern GqlValueType *gql_parse_element_constraint(const char *source);
+extern void gql_emit_element_constraint(StringInfo sql, const GqlGraphRef *graph, const GqlValueType *type);
+extern GqlGraphDdl *gql_stored_declaration(const char *name);
+
+extern Jsonb *gql_session_literal(const char *name);
+extern Oid gql_session_graph_parameter(const char *name);
+typedef bool (*GqlBindingTest) (const char *name, const void *context);
+extern bool gql_expr_uses_binding(const GqlExpr *expr, GqlBindingTest test, const void *context,
+								  bool descend);
 extern GqlQuery *gql_parse_query(const char *source, Jsonb *json_parameters, HTAB *bound_parameters,
 								bool request_syntax);
 extern GqlGraphDdl *gql_parse_graph_ddl(const char *source);
@@ -1571,6 +1785,8 @@ extern bool gql_run_exists_values(const GqlExistsFragment *fragment, const Datum
 extern const char *gql_home_graph_name(Oid role);
 extern void gql_emit_identifier(StringInfo out, const char *name);
 extern bool gql_legacy_return_grouping;
+extern bool gql_legacy_select_grouping;
+extern bool gql_legacy_vertical_subexpressions;
 extern bool gql_typed_open_graphs;
 extern bool gql_allow_long_identifiers;
 extern bool gql_allow_double_minus_comments;

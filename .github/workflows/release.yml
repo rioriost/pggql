@@ -29,12 +29,13 @@ jobs:
       - name: Verify SPDX License Headers on Source Files
         run: |
           missing=0
-          for f in $(find src sql test/t tools -type f \( -name '*.c' -o -name '*.h' -o -name '*.sql' -o -name '*.pl' -o -name '*.sh' \)); do
-            if ! head -n 5 "$f" | grep -q "SPDX-License-Identifier:"; then
+          while IFS= read -r -d '' f; do
+            if ! grep -q 'SPDX-License-Identifier:' <(head -n 5 "$f"); then
               echo "Missing SPDX-License-Identifier in $f" >&2
               missing=1
             fi
-          done
+          done < <(find src sql test/t tools -type f \
+              \( -name '*.c' -o -name '*.h' -o -name '*.sql' -o -name '*.pl' -o -name '*.sh' \) -print0)
           exit "$missing"
 
       - name: Verify Lean 4 Formal Proofs (Zero sorry)
@@ -47,46 +48,63 @@ jobs:
             exit 1
           fi
           lake build --wfail
-          lake env lean --run PggqlFormalTests.lean
+          lake env leanchecker --fresh PggqlFormal
+          lake env leanchecker --fresh PggqlFormalTests
+          python3 audit.py "$RUNNER_TEMP/inventory"
+          lake env lean --run PggqlFormalTests.lean > "$RUNNER_TEMP/lean.sql"
+          python3 check_sql.py "$RUNNER_TEMP/lean.sql"
+          lake env lean --run PggqlFormalTests.lean --type-probe > "$RUNNER_TEMP/lean-types.txt"
+          test -s "$RUNNER_TEMP/lean-types.txt"
+
+      - name: Verify release metadata and image tags
+        run: python3 test/release.py
+
+      - name: Check README tables against the benchmark samples
+        run: python3 tools/report-benchmarks.py --check
 
       - name: Verify CBMC Varint Memory Safety
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cbmc
+          sh tools/install-ci-cbmc.sh
           cbmc formal/cbmc/adjacency_varint_harness.c \
             --bounds-check --pointer-check --signed-overflow-check \
             --unsigned-overflow-check --undefined-shift-check \
             --unwind 10 --unwinding-assertions
 
-      - name: Verify PostgreSQL 18 Full Test Suite
+      - name: Validate and unpack the release sources
         run: |
-          docker build \
-            --build-arg PG_IMAGE="docker.io/library/postgres:18.7-bookworm" \
-            -f Containerfile \
-            -t pggql-release:pg18 .
-          docker run --rm pggql-release:pg18
+          version=$(python3 -c 'import json; print(json.load(open("META.json"))["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" == "pggql-$version" || "$GITHUB_REF_NAME" == "v$version" ]]
+          fi
+          sh tools/build-pgxn-archive.sh "$version" .
+          git archive --format=tar.gz --prefix="pggql-$version/" -o "pggql-$version.tar.gz" HEAD
+          unzip -q "pggql-$version.zip" -d "$RUNNER_TEMP"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Verify PostgreSQL 19 Full Test Suite
+      - name: Run PostgreSQL suites and install the Debian packages from the PGXN sources
         run: |
-          docker build \
-            --build-arg PG_IMAGE="docker.io/library/postgres:19.0-bookworm" \
-            -f Containerfile \
-            -t pggql-release:pg19 .
-          docker run --rm pggql-release:pg19
-
-      - name: Build PGXN Archive and Debian (.deb) Packages (PG18 & PG19)
-        run: |
-          VERSION="${GITHUB_REF_NAME#pggql-}"
-          VERSION="${VERSION#v}"
-          case "$VERSION" in
-            [0-9]*) ;;
-            *) VERSION="1.0.0" ;;
-          esac
-          ARCHIVE="pggql-${VERSION}.tar.gz"
-          git archive --format=tar.gz --prefix="pggql-${VERSION}/" -o "${ARCHIVE}" HEAD
-          sh tools/build-pgxn-archive.sh "${VERSION}" .
-          CONTAINER=docker sh tools/build-deb-package.sh 18 "${VERSION}" .
-          CONTAINER=docker sh tools/build-deb-package.sh 19 "${VERSION}" .
+          out=$PWD
+          cd "$RUNNER_TEMP/pggql-$VERSION"
+          for pg in 18 19; do
+            case "$pg" in
+              18) image=docker.io/library/postgres:18.7-bookworm ;;
+              19) image=docker.io/library/postgres:19.0-bookworm ;;
+            esac
+            docker build --build-arg PG_IMAGE="$image" -f Containerfile -t "pggql-release:pg$pg" .
+            docker run --rm "pggql-release:pg$pg"
+            docker run --rm -i "pggql-release:pg$pg" \
+              sh tools/test-container.sh psql -X -q -v ON_ERROR_STOP=1 < "$RUNNER_TEMP/lean.sql"
+            docker run --rm "pggql-release:pg$pg" \
+              sh tools/test-container.sh sh formal/type_checks/probe.sh > "$RUNNER_TEMP/probe.log"
+            grep -E '^(cmp|union|nested|variant|edge|node|num)\|' "$RUNNER_TEMP/probe.log" > "$RUNNER_TEMP/c-types.txt"
+            cmp "$RUNNER_TEMP/lean-types.txt" "$RUNNER_TEMP/c-types.txt"
+            CONTAINER=docker PG_IMAGE="$image" sh tools/build-deb-package.sh "$pg" "$VERSION" "$out"
+            sh tools/test-deb-package.sh "$image" "$out"/postgresql-"$pg"-pggql_*.deb "$VERSION"
+            docker build --build-arg PG_IMAGE="$image" --build-arg PGGQL_VERSION="$VERSION" \
+              -f Dockerfile -t "pggql-runtime:pg$pg" .
+            sh tools/test-runtime-image.sh "pggql-runtime:pg$pg"
+          done
+          cd "$out"
           for f in pggql-*.tar.gz pggql-*.zip postgresql-*-pggql_*.deb; do
             sha256sum "$f" > "${f}.sha256"
           done
@@ -105,3 +123,10 @@ jobs:
             pggql-*.zip.sha256
             postgresql-*-pggql_*.deb
             postgresql-*-pggql_*.deb.sha256
+
+  runtime-images:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: release-gate
+    uses: ./.github/workflows/docker-publish.yml
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

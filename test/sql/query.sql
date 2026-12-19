@@ -556,6 +556,7 @@ BEGIN
     ASSERT (SELECT array_agg(feature_id ORDER BY character_position) = ARRAY['GQ01', 'GQ01']
             FROM gql.flag('RETURN EXISTS { { SELECT n FROM { SELECT 1 AS n } } } AS hit')),
         'SELECT is a focused query even underneath an ambient wrapper';
+    SET LOCAL pg_gql.legacy_select_grouping = on;
     ASSERT (SELECT array_agg(feature_id ORDER BY character_position, feature_id) =
                    ARRAY['GQ01', 'PGGQL_SELECT_IMPLICIT_GROUPING', 'GQ01', 'GQ14', 'GA03']
             FROM gql.flag('SELECT COUNT(*) AS hits FROM { SELECT 1 AS one }
@@ -573,12 +574,13 @@ BEGIN
     ASSERT NOT EXISTS (
         SELECT FROM (VALUES
             ('SELECT COUNT(*) AS hits', ARRAY['GQ01']),
-            ('SELECT COUNT(*) AS hits FROM { SELECT 1 AS x } GROUP BY ()', ARRAY['GQ01', 'GQ01', 'GQ15']),
-            ('SELECT x, COUNT(*) AS hits FROM { SELECT 1 AS x }', ARRAY['GQ01', 'GQ01'])
+            ('SELECT COUNT(*) AS hits FROM { SELECT 1 AS x } GROUP BY ()', ARRAY['GQ01', 'PGGQL_SELECT_EMPTY_GROUPING', 'GQ01', 'GQ15']),
+            ('SELECT x, COUNT(*) AS hits FROM { SELECT 1 AS x }', ARRAY['GQ01', 'PGGQL_SELECT_IMPLICIT_GROUPING', 'GQ01'])
         ) AS input(q, features)
         WHERE ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY character_position, feature_id)
               IS DISTINCT FROM features),
-        'unit-input, explicit and keyed SELECT results do not use implicit whole-input grouping';
+        'legacy grouping flags distinguish omitted and empty grouping from unit input';
+    SET LOCAL pg_gql.legacy_select_grouping = off;
     ASSERT (SELECT ARRAY(SELECT character_position FROM gql.flag(q)
                          WHERE feature_id = 'GA07' ORDER BY character_position) =
                    ARRAY[strpos(q, 'sortkey,'), strpos(q, 'sortkey +')]
@@ -1144,9 +1146,9 @@ BEGIN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
         ASSERT detail = '', detail;
     END;
-    FOR source IN VALUES ('RETURN [1, 2] AS v'),
-                         ('RETURN { k: 1 } AS v'),
-                         ('RETURN SIZE(1) AS v'),
+    ASSERT (SELECT v = '[1,2]'::jsonb FROM gql.request('RETURN [1, 2] AS v') AS t(v jsonb));
+    ASSERT (SELECT v = '{"k":1}'::jsonb FROM gql.request('RETURN { k: 1 } AS v') AS t(v jsonb));
+    FOR source IN VALUES ('RETURN SIZE(1) AS v'),
                          ('INSERT ()~[:Link]~()'),
                          ('MATCH ()-[e]->() RETURN CASE e WHEN IS DIRECTED THEN TRUE END AS v'),
                          ('MATCH (n)-[e]->() RETURN CASE n WHEN IS SOURCE OF e THEN TRUE END AS v'),
@@ -1218,7 +1220,7 @@ BEGIN
             RAISE EXCEPTION 'a request accepted an invalid nested aggregate: %', source;
         EXCEPTION WHEN SQLSTATE '42000' THEN
             GET STACKED DIAGNOSTICS state = RETURNED_SQLSTATE, detail = PG_EXCEPTION_DETAIL;
-            ASSERT state = '42000' AND SQLERRM = 'a nested GQL aggregate must be horizontal'
+            ASSERT state = '42000' AND SQLERRM = 'a GQL aggregate cannot contain another aggregate'
                 AND detail = 'Status: error: syntax error or access rule violation',
                 state || ': ' || detail || ': ' || source;
         END;
@@ -2252,6 +2254,8 @@ BEGIN
             FROM gql.request(format('RETURN COALESCE(1, 0.%s1) AS v', repeat('0', 16382)))
                 AS t(v numeric)),
         'the largest supported scale can pad a shorter exact branch';
+    -- Exercise the pre-§20.1 extension explicitly, only within these assertions.
+    SET LOCAL pg_gql.legacy_vertical_subexpressions = on;
     ASSERT (SELECT a = 1 AND scale(a) = 3 AND b = 2 AND scale(b) = 2
                    AND c = 4.1 AND scale(c) = 5
             FROM gql.request('RETURN COALESCE(1, SUM(4.000)) AS a, COALESCE(2, MAX(3.00)) AS b,
@@ -2268,6 +2272,7 @@ BEGIN
         RAISE EXCEPTION 'a terminal limit suppressed a selected standalone aggregate error';
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
+    SET LOCAL pg_gql.legacy_vertical_subexpressions = off;
     ASSERT (SELECT mean = tiny::numeric AND scale(mean) = 16383
             FROM (VALUES ('0.' || repeat('0', 16382) || '1')) AS input(tiny)
             CROSS JOIN LATERAL gql.request(format('RETURN AVG(%s) AS mean', tiny)) AS t(mean numeric)),
@@ -2379,7 +2384,7 @@ BEGIN
             MATCH (n) RETURN COALESCE(MIN(n.s || '\u0000'), '\u00FF') AS payload
         $gql$) AS q(payload gql.property_scalar), LATERAL gql.unpack_property_scalar(q.payload) AS s),
         'framed unit extrema compose with conditionals and retain one result per input';
-    ASSERT (SELECT s.utf8 = decode('5a00', 'hex')
+    ASSERT (SELECT count(*) = 2 AND bool_and(s.utf8 = decode('5a00', 'hex'))
         FROM gql.query(g, $gql$
             SELECT MIN(x) AS least
             FROM CURRENT_GRAPH { MATCH (n) RETURN n.s || '\u0000' AS x }
@@ -3135,15 +3140,8 @@ BEGIN
         ASSERT (SELECT v FROM gql.request(source) AS t(v boolean)),
             'a retained combining mark blocks composition of a subsequent mark of the same class';
         DECLARE
-            repetitions integer := 520;
-            empty_string constant gql.property_scalar := gql.pack_property_scalar('\x'::bytea);
+            repetitions constant integer := 65536;
         BEGIN
-            BEGIN
-                -- The capacity case needs ICU data matching PostgreSQL's Unicode version.
-                PERFORM gql.uca_compare(empty_string, empty_string);
-                repetitions := 65536;
-            EXCEPTION WHEN feature_not_supported THEN NULL;
-            END;
             source := $gql$RETURN ('a'$gql$ || repeat($gql$||'\u0327\u0301'$gql$, repetitions)
                 || ') = $combining_result AS v';
             ASSERT (SELECT v FROM gql.request(source,
@@ -4298,6 +4296,8 @@ SET client_min_messages = error;
 DO $$
 DECLARE g constant text := 'query "graph';
 BEGIN
+    -- Preserve the historical whole-input SELECT assertions in this block.
+    SET LOCAL pg_gql.legacy_select_grouping = on;
     ASSERT (SELECT hits = 2 FROM gql.query(g,
         '{ { MATCH ()-[:KNOWS]->() RETURN COUNT(*) AS hits } };') AS t(hits bigint)),
         'bare nested query statements preserve the ambient graph and multiplicity';
@@ -4505,7 +4505,7 @@ BEGIN
         FROM CURRENT_GRAPH { OPTIONAL MATCH p = (n:Missing) RETURN n, p }
         WHERE n IS NULL AND p IS NULL
         $gql$) AS t(hits bigint, present bigint)), 'outer predicates see an optional source null extension';
-    ASSERT (SELECT hits = 0 FROM gql.query(g, $gql$
+    ASSERT (SELECT count(*) = 0 FROM gql.query(g, $gql$
         SELECT COUNT(*) AS hits FROM CURRENT_GRAPH { MATCH (n:Missing) RETURN n }
         $gql$) AS t(hits bigint)), 'empty subquery input is not the unit input';
     ASSERT NOT EXISTS (SELECT FROM gql.query(g, $gql$
@@ -6167,15 +6167,9 @@ $$;
 SET statement_timeout = '10s';
 DO $$
 DECLARE
-    repetitions integer := 520;
-    empty_string constant gql.property_scalar := gql.pack_property_scalar('\x'::bytea);
+    repetitions constant integer := 65536;
     source text;
 BEGIN
-    BEGIN
-        PERFORM gql.uca_compare(empty_string, empty_string);
-        repetitions := 65536;
-    EXCEPTION WHEN feature_not_supported THEN NULL;
-    END;
     source := $gql$RETURN ('\u1100'$gql$ || repeat($gql$||'\u1161\u11A8'$gql$, repetitions)
         || ') = $expected AS v';
     ASSERT (SELECT v FROM gql.request(source,

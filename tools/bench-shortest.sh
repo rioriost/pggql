@@ -15,11 +15,12 @@ either=false
 
 case "$mode" in
     compare) age_image=$8 neo4j_image=$9 ;;
+    single) ;;
     rls) bfs=auto layer_expand=auto ;;
-    *) echo 'Expected compare or rls benchmark mode' >&2; exit 1 ;;
+    *) echo 'Expected compare, single or rls benchmark mode' >&2; exit 1 ;;
 esac
 case "$mode:$direction" in
-    compare:out|rls:out) ;;
+    compare:out|single:out|rls:out) ;;
     rls:either) either=true ;;
     *) echo 'SHORTEST_DIRECTION must be out, or either in rls mode' >&2; exit 1 ;;
 esac
@@ -32,7 +33,7 @@ case "$layer_expand" in
     *) echo 'SHORTEST_LAYER_EXPAND must be auto, on, or off' >&2; exit 1 ;;
 esac
 case "$mode:$cache_probe" in
-    compare:on|compare:off|rls:off) ;;
+    compare:on|compare:off|single:off|rls:off) ;;
     *) echo 'SHORTEST_AGE_CACHE_PROBE must be off, or on in compare mode' >&2; exit 1 ;;
 esac
 for value in "$width" "$warmup" "$samples" "$background"; do
@@ -84,6 +85,7 @@ bench_pg()
         printf '%s\n' "$output" | awk -v engine="$engine" -v warmup="$warmup" -v samples="$samples" \
             -v cache_probe="$cache_probe" '
             BEGIN { split("chain_any wide_any wide_all wide_miss", names) }
+            /^version,/ { print "# " engine ": " substr($0, 9); versions++ }
             /^BENCH_BEGIN$/ { inside = 1 }
             /^BENCH_END$/ { inside = 0; ended = 1 }
             inside && /^Time: [0-9.]+ ms$/ {
@@ -94,7 +96,7 @@ bench_pg()
             }
             /^cache_sample,age,wide_all,/ { print; cache_samples++ }
             END {
-                if (!ended || count != 4 * (warmup + samples) + 1) {
+                if (versions != 1 || !ended || count != 4 * (warmup + samples) + 1) {
                     print "Unexpected psql timing output for " engine > "/dev/stderr"
                     exit 1
                 }
@@ -109,6 +111,16 @@ bench_pg()
     fi
 }
 
+# Inspect the exact image references used by this run before timing.
+set -- pggql "$pggql_image"
+if [ "$mode" = compare ]; then set -- "$@" age "$age_image" neo4j "$neo4j_image"; fi
+PYTHONDONTWRITEBYTECODE=1 python3 - "$@" <<'PYTHON'
+import sys
+sys.path.insert(0, "tools")
+from bench_read import report_images
+report_images(zip(sys.argv[1::2], sys.argv[2::2]))
+PYTHON
+
 printf '# width=%s warmup=%s samples=%s cpus=%s memory=%s bfs=%s mode=%s direction=%s background=%s reachable=%s age_cache_probe=%s layer_expand=%s\n' \
     "$width" "$warmup" "$samples" "$cpus" "$memory" "$bfs" "$mode" "$direction" "$background" "$reachable" "$cache_probe" "$layer_expand"
 if [ "$mode" = rls ]; then
@@ -116,6 +128,8 @@ if [ "$mode" = rls ]; then
     bench_pg pggql_rls_on "$pggql_image" false -v rls=on
 else
     bench_pg pggql "$pggql_image" false
-    bench_pg age "$age_image" true
-    run "$neo4j_image" "$width" "$warmup" "$samples" "$background" "$reachable" </dev/null
+    if [ "$mode" = compare ]; then
+        bench_pg age "$age_image" true
+        run "$neo4j_image" "$width" "$warmup" "$samples" "$background" "$reachable" </dev/null
+    fi
 fi

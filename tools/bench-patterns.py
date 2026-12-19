@@ -128,6 +128,8 @@ def main():
     parser.add_argument("neo4j_image")
     parser.add_argument("cpus")
     parser.add_argument("memory")
+    parser.add_argument("--engines", nargs="+", choices=("pggql", "age", "neo4j"),
+                        default=("pggql", "age", "neo4j"))
     parser.add_argument("--width", type=int, default=16, choices=range(8, 65), metavar="8..64")
     parser.add_argument("--warmup", type=int, default=10, choices=range(1, 101), metavar="1..100")
     parser.add_argument("--samples", type=int, default=30, choices=range(1, 201), metavar="1..200")

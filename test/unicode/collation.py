@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 
-"""Check pggql's UCS_BASIC and CLDR 46 root collation profiles."""
+"""Check pggql's UCS_BASIC and CLDR 46/48 root collation profiles."""
 
 import hashlib
 import io
 from pathlib import Path
 import sys
 
-from normalization import NORMALIZATION_HASH, read_ucd, run_probe
+from normalization import PROFILES, read_ucd, run_probe
 
 
 CLDR_FILE = "CollationTest_CLDR_NON_IGNORABLE.txt"
-CLDR_HASH = "f1c8db88e40e6500bfe543dc6c7397be08479905aa79187afb760b9d56284849"
+CLDR_PROFILES = {
+    "f1c8db88e40e6500bfe543dc6c7397be08479905aa79187afb760b9d56284849": ("46", "16.0"),
+    "a409a9253563c2062cf7df0834b8afe18e4c1d68ee30990ce30fc3723b7a8b43": ("48", "17.0"),
+}
 
 SETUP = r"""
 CREATE DATABASE gql_uca_host TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und';
@@ -23,8 +26,8 @@ DO $$
 DECLARE a gql.property_scalar := gql.pack_property_scalar('\x610062'::bytea);
         b gql.property_scalar := gql.pack_property_scalar('\x610063'::bytea);
 BEGIN
-    IF getdatabaseencoding() <> 'UTF8' OR unicode_version() <> '16.0' THEN
-        RAISE EXCEPTION 'expected a UTF-8 database with Unicode 16.0 tables';
+    IF getdatabaseencoding() <> 'UTF8' OR icu_unicode_version() <> '@unicode@' THEN
+        RAISE EXCEPTION 'expected a UTF-8 database with ICU Unicode @unicode@ tables';
     END IF;
     IF gql.uca_compare(a, b) IS DISTINCT FROM -1 OR gql.uca_compare(b, a) IS DISTINCT FROM 1 THEN
         RAISE EXCEPTION 'UCA comparison did not compare the suffix following U+0000';
@@ -55,6 +58,8 @@ BEGIN
         RAISE EXCEPTION 'expected distinct UCS_BASIC strings and equal UCA strings';
     END IF;
 END $$;
+SELECT format('Server Unicode %s, ICU Unicode %s, synchronized: %s',
+              unicode_version(), icu_unicode_version(), unicode_version() = icu_unicode_version());
 """
 
 CHECK_UCS_BASIC = r"""
@@ -133,7 +138,7 @@ BEGIN
             bad.previous_line, bad.line, bad.expected, bad.actual;
     END IF;
 END $$;
-SELECT format('CLDR 46 root: %s adjacent comparisons at tertiary strength', count(*) - 1) FROM corpus;
+SELECT format('CLDR @cldr@ root: %s adjacent comparisons at tertiary strength', count(*) - 1) FROM corpus;
 
 CREATE TEMP TABLE canonical (line integer, source text, nfc text, nfd text, nfkc text, nfkd text);
 COPY canonical FROM STDIN;
@@ -153,7 +158,7 @@ BEGIN
             bad.line, bad.left_hex, bad.right_hex;
     END IF;
 END $$;
-SELECT format('UCA 16.0 canonical equivalence: %s comparisons', count(*) * 3) FROM canonical;
+SELECT format('UCA @unicode@ canonical equivalence: %s comparisons', count(*) * 3) FROM canonical;
 """
 
 
@@ -166,12 +171,15 @@ def main() -> None:
         raise SystemExit(f"usage: {sys.argv[0]} DATA_DIRECTORY PSQL_COMMAND [ARG ...]")
     directory = Path(sys.argv[1])
     source = (directory / CLDR_FILE).read_bytes()
-    if hashlib.sha256(source).hexdigest() != CLDR_HASH:
-        raise SystemExit(f"expected the original CLDR 46 {CLDR_FILE}")
-    canonical = read_ucd(directory, "NormalizationTest.txt", NORMALIZATION_HASH)
+    profile = CLDR_PROFILES.get(hashlib.sha256(source).hexdigest())
+    if profile is None:
+        raise SystemExit(f"expected the original CLDR 46 or 48 {CLDR_FILE}")
+    cldr, unicode_version = profile
+    checksum = next(key for key, value in PROFILES.items() if value[0] == unicode_version)
+    canonical = read_ucd(directory, "NormalizationTest.txt", checksum)
 
     sql = io.StringIO()
-    sql.write(SETUP)
+    sql.write(SETUP.replace("@unicode@", unicode_version))
     sql.write(CHECK_UCS_BASIC)
     for line_no, line in enumerate(source.decode("utf-8").splitlines(), 1):
         sequence = line.partition("#")[0].strip().removesuffix(";")
@@ -185,7 +193,7 @@ def main() -> None:
         weight = " ".join(line.rsplit("[", 1)[1].removesuffix("]").split())
         sql.write(f"{line_no}\t{encoded}\t{weight}\n")
     sql.write("\\.\n")
-    sql.write(CHECK_ORDER)
+    sql.write(CHECK_ORDER.replace("@cldr@", cldr))
     canonical_count = 0
     for line_no, line in enumerate(canonical.splitlines(), 1):
         data = line.partition("#")[0].strip()
@@ -194,9 +202,9 @@ def main() -> None:
             sql.write("\t".join([str(line_no), *columns]) + "\n")
             canonical_count += 1
     sql.write("\\.\n")
-    sql.write(CHECK_EQUIVALENCE)
+    sql.write(CHECK_EQUIVALENCE.replace("@unicode@", unicode_version))
     run_probe(sys.argv[2:], sql.getvalue(),
-              f"UCA 16.0 canonical equivalence: {canonical_count * 3} comparisons")
+              f"UCA {unicode_version} canonical equivalence: {canonical_count * 3} comparisons")
 
 
 if __name__ == "__main__":

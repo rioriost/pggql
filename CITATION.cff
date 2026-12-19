@@ -9,8 +9,7 @@ repository-code: "https://github.com/rioriost/pggql"
 url: "https://hub.docker.com/r/rioriost/pggql"
 abstract: >-
   pggql (pg_gql) is a PostgreSQL-native property graph database engine implementing
-  ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) minimum conformance and all 236 Annex D
-  optional features, with dedicated Node/Edge Table Access Methods, compressed
+  a subset of ISO/IEC 39075:2024 (GQL), with dedicated Node/Edge Table Access Methods, compressed
   chunk-v2 adjacency storage, bidirectional B-Tree BFS, Row-Level Security, and
   machine-checked Lean 4 formal verification.
 keywords:

@@ -15,8 +15,9 @@ copy is provided in LICENSES/PostgreSQL.txt in the source tree and installed
 as PostgreSQL.txt with the extension documentation. Other image packages
 retain their respective licenses.
 
-src/query/unicode_xid.h is generated from the Unicode 16.0.0 Character
-Database (DerivedCoreProperties.txt), copyright 2024 Unicode, Inc. The
+src/query/unicode_xid.h and src/query/unicode_xid_17.h are generated from
+the Unicode 16.0.0 and 17.0.0 Character Database (DerivedCoreProperties.txt),
+copyright 2024 and 2025 Unicode, Inc., respectively. The
 data is licensed under the Unicode License v3 in LICENSES/Unicode.txt.
 
 When incorporating or adapting PostgreSQL implementation source, preserve

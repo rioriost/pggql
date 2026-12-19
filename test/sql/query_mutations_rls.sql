@@ -87,6 +87,14 @@ BEGIN
         AS t(id gql.graphid)), 'a hidden intermediate node cannot qualify a write';
     ASSERT (SELECT count(*) = 0 FROM gql.execute('mutation_tenants', pattern, '{"w":7}')
         AS t(id gql.graphid)), 'a hidden witness edge cannot qualify a write';
+    ASSERT NOT EXISTS (SELECT FROM gql.execute('mutation_tenants',
+        'MATCH ACYCLIC (a)-[:ABSENT]->(b) | (a)-[:LINK]->()-[:LINK]->(b)
+         SET b.via_hidden = TRUE RETURN GRAPH_ID(b)') AS t(id gql.graphid)),
+        'the only acyclic two-hop alternative crosses a hidden node';
+    ASSERT (SELECT count(*) = 2 FROM gql.query('mutation_tenants',
+        'MATCH (a)-[:LINK]->(b) |+| (a)-[:LINK]->(b)
+         WHERE GRAPH_ID(a) = 1 RETURN GRAPH_ID(b)') AS t(id gql.graphid)),
+        'each branch sees only the visible parallel edge and endpoints';
     ASSERT (SELECT array_agg(id::bigint) = ARRAY[1]::bigint[]
         FROM gql.execute('mutation_tenants', pattern, '{"w":6}', 1, 1)
         AS t(id gql.graphid)), 'visible witnesses require only SELECT on the edge table';

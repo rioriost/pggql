@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: MIT
+
+use strict;
+use warnings;
+
+use File::Copy qw(copy);
+use FindBin;
+use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
+use Test::More;
+
+my $node = PostgreSQL::Test::Cluster->new('upgrade');
+$node->init;
+
+# Compare each upgraded catalog with a fresh install from the system path.
+$node->start;
+$node->safe_psql('postgres', 'CREATE EXTENSION pg_gql');
+my $signatures = q{
+    SELECT p.oid::regprocedure, p.prorettype::regtype, p.prosrc
+    FROM pg_proc p JOIN pg_depend d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+    JOIN pg_extension e ON e.oid = d.refobjid AND d.refclassid = 'pg_extension'::regclass
+    WHERE d.deptype = 'e' AND e.extname = 'pg_gql' AND p.proname = 'pack_property_scalar'
+    ORDER BY p.oid::regprocedure::text;
+};
+my $fresh = $node->safe_psql('postgres', $signatures);
+my $catalog = q{
+    SELECT p.oid::regprocedure, pg_get_function_result(p.oid), p.prokind,
+           p.provolatile, p.proparallel, p.proisstrict, p.prosecdef, p.proconfig,
+           p.probin, md5(p.prosrc), obj_description(p.oid, 'pg_proc')
+    FROM pg_proc AS p
+    JOIN pg_depend AS d ON d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+    JOIN pg_extension AS e ON d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid
+    WHERE d.deptype = 'e' AND e.extname = 'pg_gql'
+    ORDER BY p.oid::regprocedure::text COLLATE "C";
+};
+my $fresh_catalog = $node->safe_psql('postgres', $catalog);
+my $versions = q{
+    SELECT extversion, gql.version(), obj_description('gql.version()'::regprocedure, 'pg_proc')
+    FROM pg_extension WHERE extname = 'pg_gql';
+};
+is($node->safe_psql('postgres', $versions),
+    '1.0.1|1.0.1|Version of the loaded pg_gql shared library',
+    'fresh default install has the correct library, catalog and description');
+$node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
+
+# Exercise the real GA install script before enabling the historical
+# fixture path. Do not lose administrator settings or existing dependencies.
+$node->safe_psql('postgres', q{
+    CREATE EXTENSION pg_gql VERSION '1.0.0';
+    CREATE VIEW public.ga_view AS
+        SELECT gql.pack_property_scalar(9007199254740993::bigint) AS n;
+    REVOKE EXECUTE ON FUNCTION gql.pack_property_scalar(bigint) FROM PUBLIC;
+    ALTER FUNCTION gql.pack_property_scalar(bigint) COST 20;
+    ALTER FUNCTION gql.pack_property_scalar(numeric) SET search_path TO pg_catalog;
+    COMMENT ON FUNCTION gql.pack_exact_scalar(numeric) IS 'Local description';
+});
+my $settings = q{
+    SELECT oid, procost, proconfig, proacl, obj_description(oid, 'pg_proc')
+    FROM pg_proc
+    WHERE oid IN ('gql.pack_property_scalar(bigint)'::regprocedure,
+                  'gql.pack_property_scalar(numeric)'::regprocedure,
+                  'gql.pack_exact_scalar(numeric)'::regprocedure)
+    ORDER BY oid;
+};
+my $ga = $node->safe_psql('postgres', $settings);
+$node->safe_psql('postgres', 'ALTER EXTENSION pg_gql UPDATE');
+is($node->safe_psql('postgres', $settings), $ga,
+    'GA upgrade retains OIDs, ACLs, costs, function settings and user comments');
+is($node->safe_psql('postgres', q{
+    SELECT extversion, exact, approximate IS NULL
+    FROM pg_extension, public.ga_view CROSS JOIN LATERAL gql.unpack_numeric_scalar(n)
+    WHERE extname = 'pg_gql';
+}), '1.0.1|9007199254740993|t', 'GA view still uses the original exact overload');
+$node->safe_psql('postgres', 'DROP VIEW public.ga_view');
+$node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
+$node->stop;
+
+# Keep the historical install scripts private to this test cluster. The
+# 0.1.0 and RC2 SQL catalogs differed from the GA base only by two overloads
+# and a comment. RC2 already identified itself as 1.0.0.
+my $root = $node->basedir;
+my $dir = "$root/extension";
+mkdir $dir or die "mkdir $dir: $!";
+my $src = "$FindBin::RealBin/../..";
+copy("$src/pg_gql.control", $dir) or die "copy control: $!";
+for my $script (glob "$src/sql/pg_gql--*--*.sql")
+{
+    copy($script, $dir) or die "copy $script: $!";
+}
+my $old = slurp_file("$src/sql/pg_gql--1.0.0.sql");
+my $removed = ($old =~ s/CREATE FUNCTION gql\.pack_property_scalar\(pg_catalog\.(?:int8|numeric)\)\n.*?PARALLEL SAFE;\n\n//sg);
+is($removed, 2, 'reconstructed historical scalar overload set');
+my $comment = ($old =~ s/Lossless exact numeric carrier for GQL parameters and property values/Lossless exact numeric carrier for gql.request parameters; not a stored property value/);
+is($comment, 1, 'reconstructed historical scalar comment');
+for my $version ('0.1.0', '1.0.0')
+{
+    append_to_file("$dir/pg_gql--$version.sql", $old);
+}
+$node->append_conf('postgresql.conf', "extension_control_path = '$root'\n");
+$node->start;
+
+# Run the documented single command in addition to the staged upgrade below.
+$node->safe_psql('postgres', q{
+    CREATE EXTENSION pg_gql VERSION '0.1.0';
+    ALTER EXTENSION pg_gql UPDATE TO '1.0.1';
+});
+is($node->safe_psql('postgres', $catalog), $fresh_catalog,
+    'direct 0.1.0 update matches all fresh extension routines');
+$node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
+
+# A user-defined overload in an RC2 database must not be adopted or
+# replaced. The first missing overload must roll back on the second conflict.
+$node->safe_psql('postgres', q{
+    CREATE EXTENSION pg_gql VERSION '1.0.0';
+    CREATE FUNCTION gql.pack_property_scalar(numeric) RETURNS gql.property_scalar
+    LANGUAGE SQL AS 'SELECT NULL::gql.property_scalar';
+});
+my ($conflict_rc) = $node->psql('postgres', 'ALTER EXTENSION pg_gql UPDATE');
+isnt($conflict_rc, 0, 'RC2 update rejects a conflicting user overload');
+is($node->safe_psql('postgres', q{
+    SELECT extversion, to_regprocedure('gql.pack_property_scalar(bigint)') IS NULL,
+           gql.pack_property_scalar(1::numeric) IS NULL
+    FROM pg_extension WHERE extname = 'pg_gql';
+}), '1.0.0|t|t', 'failed update is atomic and leaves the user overload intact');
+$node->safe_psql('postgres', q{
+    DROP FUNCTION gql.pack_property_scalar(numeric);
+    DROP EXTENSION pg_gql;
+});
+
+sub check_exact
+{
+    my ($label) = @_;
+    is($node->safe_psql('postgres', $signatures), $fresh, "$label has the fresh overloads");
+    is($node->safe_psql('postgres', q{
+        SELECT bool_and(exact IS NOT DISTINCT FROM n::numeric AND approximate IS NULL)
+        FROM unnest(ARRAY['-9223372036854775808', '9007199254740991',
+                          '9007199254740993', '9223372036854775807']::bigint[]) AS v(n)
+        CROSS JOIN LATERAL gql.unpack_numeric_scalar(gql.pack_property_scalar(n));
+        SELECT exact, approximate IS NULL
+        FROM gql.unpack_numeric_scalar(gql.pack_property_scalar(12345678901234567890.123456789::numeric));
+        SELECT properties->>'key' FROM sample_graph.nodes;
+    }), "t\n12345678901234567890.123456789|t\npreexisting",
+        "$label preserves exact values and existing graph data");
+}
+
+for my $version ('0.1.0', '1.0.0')
+{
+    $node->safe_psql('postgres', "CREATE EXTENSION pg_gql VERSION '$version'");
+    is($node->safe_psql('postgres', q{
+        SELECT to_regprocedure('gql.pack_property_scalar(bigint)') IS NULL,
+               to_regprocedure('gql.pack_property_scalar(numeric)') IS NULL;
+    }), 't|t', "$version fixture lacks both exact overloads");
+    $node->safe_psql('postgres', q{
+        SELECT gql.create_graph('sample_graph');
+        SELECT gql.create_node('sample_graph','{"key":"preexisting"}');
+        CREATE TABLE public.originals(n bigint, d numeric);
+        CREATE VIEW public.packed AS
+            SELECT gql.pack_property_scalar(n) AS i, gql.pack_property_scalar(d) AS f
+            FROM public.originals;
+    });
+    if ($version eq '0.1.0')
+    {
+        $node->safe_psql('postgres', "ALTER EXTENSION pg_gql UPDATE TO '1.0.0'");
+        check_exact('0.1.0 to 1.0.0');
+    }
+    my ($rc, $stdout, $stderr) = $node->psql('postgres', "ALTER EXTENSION pg_gql UPDATE TO '1.0.1'");
+    is($rc, 0, "$version upgrade with a dependent view") or diag $stderr;
+    like($stderr, qr/stored expressions still depend on gql\.pack_property_scalar\(float8\)/,
+        "$version warns about previously resolved expressions");
+    check_exact("$version to 1.0.1");
+    is($node->safe_psql('postgres', $catalog), $fresh_catalog,
+        "$version update matches all fresh extension routines");
+    is($node->safe_psql('postgres', q{
+        SELECT ok FROM gql.request($q$RETURN 'a\u0000b' IS TYPED VARCHAR(3) AS ok$q$) AS r(ok boolean);
+    }), 't', "$version upgrade installs the lossless type predicate");
+    is($node->safe_psql('postgres', q{
+        SELECT gql._property_frame_to_jsonb(gql.pack_property_scalar(9007199254740993::bigint));
+    }), '9007199254740993', "$version upgrade provides exact conversion for collection results");
+    is($node->safe_psql('postgres', q{
+        SELECT gql._property_map_has_key(gql._merge_property_maps(
+            gql.pack_property_map(ARRAY['x'], ARRAY[gql.pack_property_scalar(1)]),
+            gql.pack_property_map(ARRAY['y'], ARRAY[NULL::gql.property_scalar])), 'y'),
+            gql._check_type_bounds(256::numeric, ARRAY[1,0,8,1,0,16]),
+            to_regprocedure('gql._reference_is_typed(gql.property_scalar,text)') IS NOT NULL;
+    }), 't|256|t', "$version upgrade installs typed assignments and referent checks");
+    is($node->safe_psql('postgres', q{
+        SELECT gql._scalar_is_typed(gql._assign_scalar(gql.pack_property_scalar(1.5::numeric),
+                    ARRAY[4,1,0,8,8,0,0,0]), 8, ARRAY[]::integer[]),
+            cardinality(gql._assign_components(ARRAY[gql.pack_property_scalar(1)],
+                    ARRAY[1,1,1,4,1,0,8])),
+            gql._property_map_has_key(gql._apply_property_maps(
+                gql.pack_property_map(ARRAY['x'], ARRAY[gql.pack_property_scalar(1)]),
+                ARRAY[gql.pack_property_map(ARRAY['y'], ARRAY[NULL::gql.property_scalar])],
+                ARRAY[true]), 'x');
+    }), 't|1|f', "$version upgrade installs runtime assignments and typed map edits");
+    is($node->safe_psql('postgres', q{
+        SELECT (gql._assign_tree(ARRAY[gql.pack_property_scalar(1)],
+                    ARRAY[1,-1,0,4,0,4,1,0,8])).tags[1],
+            gql._property_map_has_key(gql._apply_property_maps(
+                gql.pack_property_map(ARRAY['x'], ARRAY[gql.pack_property_scalar(1)]),
+                ARRAY[gql.pack_property_map(ARRAY['x'], ARRAY[NULL::gql.property_scalar])],
+                ARRAY[false], true), 'x');
+    }), '4|f', "$version upgrade installs nested assignments and typed removals");
+    is($node->safe_psql('postgres', q{
+        SELECT gql._check_path_states(1,2),
+            gql._temporal_value('"2024-01-01T23:00:00+03:30"', 'timestamptz',
+                                'timestamp', '+00:00') #>> '{}';
+    }), 't|2024-01-02T02:30:00', "$version upgrade installs scoped paths and temporal conversions");
+    is($node->safe_psql('postgres', q{
+        INSERT INTO public.originals VALUES (9007199254740993,12345678901234567890.123456789);
+        SELECT approximate::bigint FROM public.packed CROSS JOIN LATERAL gql.unpack_numeric_scalar(i);
+        CREATE OR REPLACE VIEW public.packed AS
+            SELECT gql.pack_property_scalar(n) AS i, gql.pack_property_scalar(d) AS f
+            FROM public.originals;
+        SELECT a.exact, b.exact FROM public.packed
+        CROSS JOIN LATERAL gql.unpack_numeric_scalar(i) a
+        CROSS JOIN LATERAL gql.unpack_numeric_scalar(f) b;
+    }), "9007199254740992\n9007199254740993|12345678901234567890.123456789",
+        "$version re-parsing the original DDL restores precision for both columns");
+    $node->safe_psql('postgres', q{
+        DROP VIEW public.packed;
+        DROP TABLE public.originals;
+        SELECT gql.drop_graph('sample_graph');
+        DROP EXTENSION pg_gql;
+    });
+}
+$node->stop;
+done_testing();

@@ -24,6 +24,7 @@ step "l_derive" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE derived
 step "l_repeat" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
 step "l_snapshot" { SELECT count(*) FROM open_like_source.nodes; }
 step "l_infer" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH open_derived LIKE open_like_source'); END $$; }
+step "l_copy" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH open_derived ANY AS COPY OF open_like_source'); END $$; }
 step "l_commit" { COMMIT; }
 step "l_abort" { ROLLBACK; }
 
@@ -41,6 +42,7 @@ step "d_update" {
 step "d_commit" { COMMIT; }
 
 session "observer"
+step "check_copy" { DO $$ BEGIN ASSERT (SELECT count(*) = 2 FROM open_derived.nodes) AND (SELECT count(*) = 1 FROM open_derived.edges WHERE label = 'LINK'); END $$; }
 step "check" {
   SELECT to_regnamespace('like_source') IS NOT NULL AS source_exists,
          to_regtype('public.derived') IS NOT NULL AS type_exists;
@@ -58,4 +60,5 @@ step "check_independent" {
 permutation "l_begin" "l_derive" "d_begin" "d_drop" "l_commit" "d_commit" "check"
 permutation "d_begin" "d_drop" "l_begin" "l_derive" "d_commit" "l_abort" "check"
 permutation "l_repeat" "l_snapshot" "d_update" "l_infer" "l_commit" "check_inferred"
+permutation "l_begin" "l_copy" "d_begin" "d_drop_open" "l_commit" "d_commit" "check_copy"
 permutation "l_begin" "l_infer" "d_begin" "d_drop_open" "l_commit" "d_commit" "check_independent"

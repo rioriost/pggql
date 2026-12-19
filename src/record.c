@@ -42,6 +42,9 @@ PG_FUNCTION_INFO_V1(pg_gql_property_map_in);
 PG_FUNCTION_INFO_V1(pg_gql_property_map_recv);
 PG_FUNCTION_INFO_V1(pg_gql_pack_property_map);
 PG_FUNCTION_INFO_V1(pg_gql_property_map_cardinality);
+PG_FUNCTION_INFO_V1(pg_gql_property_map_has_key);
+PG_FUNCTION_INFO_V1(pg_gql_merge_property_maps);
+PG_FUNCTION_INFO_V1(pg_gql_apply_property_maps);
 PG_FUNCTION_INFO_V1(pg_gql_get_property_scalar);
 
 Oid
@@ -907,6 +910,193 @@ pg_gql_property_map_recv(PG_FUNCTION_ARGS)
 	PG_RETURN_BYTEA_P(frame);
 }
 
+static bytea *
+pack_map_entries(const GqlMapEntry *entries, int count, Size size, bool has_null)
+{
+	bytea	   *frame;
+	char	   *data;
+	char	   *cursor;
+
+	frame = palloc(VARHDRSZ + size);
+	SET_VARSIZE(frame, VARHDRSZ + size);
+	data = VARDATA(frame);
+	/* Only v2 permits the map-specific NULL tag in place of a scalar. */
+	data[0] = has_null ? GQL_PROPERTY_MAP_V2 : GQL_PROPERTY_MAP_V1;
+	map_write_uint32(data + 1, count);
+	cursor = data + property_map_header_size(count);
+	for (int i = 0; i < count; i++)
+	{
+		const GqlMapEntry *entry = &entries[i];
+
+		map_write_uint32(data + property_map_header_size(i), cursor - data);
+		map_write_uint32(cursor, entry->name_size);
+		cursor += sizeof(uint32);
+		memcpy(cursor, entry->name, entry->name_size);
+		cursor += entry->name_size;
+		memcpy(cursor, entry->value, entry->value_size);
+		cursor += entry->value_size;
+	}
+	Assert(cursor == data + size);
+	return frame;
+}
+
+/* Merge two sorted maps. Updates replace equal names. Copy scalar frames
+ * directly so that unrelated keys, NULL entries and numeric tags survive. */
+static bytea *
+merge_property_maps(bytea *base, bytea *changes, bool remove)
+{
+	const char *data[] = {VARDATA_ANY(base), VARDATA_ANY(changes)};
+	Size		len[] = {VARSIZE_ANY_EXHDR(base), VARSIZE_ANY_EXHDR(changes)};
+	uint32		n[2];
+	uint32		pos[2] = {0, 0};
+	GqlMapEntry *entries;
+	int			count = 0;
+	bool		has_null = false;
+	Size		size = property_map_header_size(0);
+	bytea	   *result;
+
+	for (int i = 0; i < 2; i++)
+		if (!map_count(data[i], len[i], &n[i]))
+			invalid_property_map();
+	entries = palloc_array(GqlMapEntry, n[0] + n[1]);
+	while (pos[0] < n[0] || pos[1] < n[1])
+	{
+		GqlMapEntry entry[2];
+		int			order;
+		Size		needed;
+
+		for (int i = 0; i < 2; i++)
+			if (pos[i] < n[i] && !map_entry(data[i], len[i], n[i], pos[i], &entry[i]))
+				invalid_property_map();
+		order = pos[0] == n[0] ? 1 : pos[1] == n[1] ? -1 : compare_map_names(&entry[0], &entry[1]);
+		/* REMOVE is idempotent, including for a key absent in the base. */
+		if (remove && order >= 0)
+		{
+			pos[0] += order == 0;
+			pos[1]++;
+			continue;
+		}
+		entries[count] = entry[order >= 0];
+		pos[0] += order <= 0;
+		pos[1] += order >= 0;
+		has_null |= map_entry_is_null(&entries[count]);
+		needed = 2 * sizeof(uint32) + entries[count].name_size + entries[count].value_size;
+		if (needed > GQL_PROPERTY_MAP_MAX_BYTES - size)
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							errmsg("GQL property map exceeds %d bytes", GQL_PROPERTY_MAP_MAX_BYTES)));
+		size += needed;
+		count++;
+	}
+	result = pack_map_entries(entries, count, size, has_null);
+	pfree(entries);
+	return result;
+}
+
+Datum
+pg_gql_merge_property_maps(PG_FUNCTION_ARGS)
+{
+	bytea	   *base = PG_GETARG_BYTEA_PP(0);
+	bytea	   *changes = PG_GETARG_BYTEA_PP(1);
+	bytea	   *result = merge_property_maps(base, changes, false);
+
+	PG_FREE_IF_COPY(base, 0);
+	PG_FREE_IF_COPY(changes, 1);
+	PG_RETURN_BYTEA_P(result);
+}
+
+/* §13.3 GR 6-8. All right-hand sides are materialized before updating.
+ * Check the complete set of (element, key) assignments, even those that
+ * precede a replacement. Only the last replacement and later edits survive. */
+typedef struct GqlMapChange
+{
+	GqlMapEntry entry;			/* first, for compare_map_names */
+	int			step;
+} GqlMapChange;
+
+Datum
+pg_gql_apply_property_maps(PG_FUNCTION_ARGS)
+{
+	bytea	   *base = PG_GETARG_BYTEA_PP(0);
+	ArrayType  *maps = PG_GETARG_ARRAYTYPE_P(1);
+	ArrayType  *flags = PG_GETARG_ARRAYTYPE_P(2);
+	bool		remove = PG_NARGS() == 4 && PG_GETARG_BOOL(3);
+	int			steps = ArrayGetNItems(ARR_NDIM(maps), ARR_DIMS(maps));
+	ArrayIterator it;
+	bool	   *replace;
+	GqlMapChange *changes = NULL;
+	GqlMapEntry *entries;
+	int			capacity = 0;
+	int			count = 0;
+	int			reset = -1;
+	int			kept = 0;
+	bool		has_null = false;
+	Size		size = property_map_header_size(0);
+	bytea	   *patch;
+
+	if (ARR_NDIM(maps) > 1 || ARR_NDIM(flags) > 1 || array_contains_nulls(maps) ||
+		array_contains_nulls(flags) || steps != ArrayGetNItems(ARR_NDIM(flags), ARR_DIMS(flags)))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("GQL property edits require matching arrays without nulls")));
+	replace = (bool *) ARR_DATA_PTR(flags);
+	it = array_create_iterator(maps, 0, NULL);
+	for (int step = 0; step < steps; step++)
+	{
+		Datum		datum;
+		bool		isnull;
+		bytea	   *map;
+		uint32		n;
+
+		if (!array_iterate(it, &datum, &isnull) || isnull)
+			invalid_property_map();
+		map = DatumGetByteaPP(datum);
+		if (!map_count(VARDATA_ANY(map), VARSIZE_ANY_EXHDR(map), &n))
+			invalid_property_map();
+		if (!remove && replace[step])
+			reset = step;
+		if (n > MaxAllocSize / sizeof(GqlMapChange) - count)
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							errmsg("too many GQL property assignments")));
+		if (count + n > capacity)
+		{
+			capacity = Min(MaxAllocSize / sizeof(GqlMapChange), Max(capacity * 2, count + (int) n));
+			changes = changes ? repalloc_array(changes, GqlMapChange, capacity) :
+				palloc_array(GqlMapChange, capacity);
+		}
+		for (uint32 i = 0; i < n; i++)
+		{
+			if (!map_entry(VARDATA_ANY(map), VARSIZE_ANY_EXHDR(map), n, i, &changes[count].entry))
+				invalid_property_map();
+			changes[count++].step = step;
+		}
+	}
+	array_free_iterator(it);
+	if (count > 1)
+		qsort(changes, count, sizeof(*changes), compare_map_names);
+	entries = palloc_array(GqlMapEntry, count);
+	for (int i = 0; i < count; i++)
+	{
+		GqlMapEntry *entry = &changes[i].entry;
+		Size		needed;
+
+		if (remove && i && compare_map_names(&changes[i - 1].entry, entry) == 0)
+			continue;
+		if (i && compare_map_names(&changes[i - 1].entry, entry) == 0)
+			ereport(ERROR, (errcode(GQL_STATUS_MULTIPLE_ASSIGNMENTS),
+							errmsg("multiple assignments to a graph element property")));
+		if (changes[i].step < reset)
+			continue;
+		needed = 2 * sizeof(uint32) + entry->name_size + entry->value_size;
+		if (needed > GQL_PROPERTY_MAP_MAX_BYTES - size)
+			ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							errmsg("GQL property map exceeds %d bytes", GQL_PROPERTY_MAP_MAX_BYTES)));
+		size += needed;
+		has_null |= map_entry_is_null(entry);
+		entries[kept++] = *entry;
+	}
+	patch = pack_map_entries(entries, kept, size, has_null);
+	PG_RETURN_BYTEA_P(reset >= 0 ? patch : merge_property_maps(base, patch, remove));
+}
+
 Datum
 pg_gql_pack_property_map(PG_FUNCTION_ARGS)
 {
@@ -922,9 +1112,6 @@ pg_gql_pack_property_map(PG_FUNCTION_ARGS)
 	int			count;
 	GqlMapEntry *entries;
 	Size		size;
-	bytea	   *frame;
-	char	   *data;
-	char	   *cursor;
 	bool		has_null = false;
 
 	if (GetDatabaseEncoding() != PG_UTF8)
@@ -1004,27 +1191,7 @@ pg_gql_pack_property_map(PG_FUNCTION_ARGS)
 					 errmsg("duplicate GQL property name \"%.*s\"",
 							(int) entries[i].name_size, entries[i].name)));
 
-	frame = palloc(VARHDRSZ + size);
-	SET_VARSIZE(frame, VARHDRSZ + size);
-	data = VARDATA(frame);
-	/* Only v2 permits the map-specific NULL tag in place of a scalar. */
-	data[0] = has_null ? GQL_PROPERTY_MAP_V2 : GQL_PROPERTY_MAP_V1;
-	map_write_uint32(data + 1, count);
-	cursor = data + property_map_header_size(count);
-	for (int i = 0; i < count; i++)
-	{
-		const GqlMapEntry *entry = &entries[i];
-
-		map_write_uint32(data + property_map_header_size(i), cursor - data);
-		map_write_uint32(cursor, entry->name_size);
-		cursor += sizeof(uint32);
-		memcpy(cursor, entry->name, entry->name_size);
-		cursor += entry->name_size;
-		memcpy(cursor, entry->value, entry->value_size);
-		cursor += entry->value_size;
-	}
-	Assert(cursor == data + size);
-	PG_RETURN_BYTEA_P(frame);
+	PG_RETURN_BYTEA_P(pack_map_entries(entries, count, size, has_null));
 }
 
 Datum
@@ -1039,9 +1206,8 @@ pg_gql_property_map_cardinality(PG_FUNCTION_ARGS)
 	PG_RETURN_INT32(count);
 }
 
-const char *
-gql_property_scalar_by_name_view(const bytea *frame, const char *name,
-								 Size length, Size *value_size)
+static const char *
+map_value_by_name(const bytea *frame, const char *name, Size length, Size *value_size, bool *present)
 {
 	const char *data = VARDATA_ANY(frame);
 	Size		size = VARSIZE_ANY_EXHDR(frame);
@@ -1072,6 +1238,8 @@ gql_property_scalar_by_name_view(const bytea *frame, const char *name,
 		order = compare_map_names(&key, &entry);
 		if (order == 0)
 		{
+			if (present)
+				*present = true;
 			if (map_entry_is_null(&entry))
 				break;
 			*value_size = entry.value_size;
@@ -1083,6 +1251,27 @@ gql_property_scalar_by_name_view(const bytea *frame, const char *name,
 			lo = middle + 1;
 	}
 	return NULL;
+}
+
+const char *
+gql_property_scalar_by_name_view(const bytea *frame, const char *name,
+								 Size length, Size *value_size)
+{
+	return map_value_by_name(frame, name, length, value_size, NULL);
+}
+
+Datum
+pg_gql_property_map_has_key(PG_FUNCTION_ARGS)
+{
+	bytea	   *frame = PG_GETARG_BYTEA_PP(0);
+	text	   *key = PG_GETARG_TEXT_PP(1);
+	Size		size;
+	bool		present = false;
+
+	(void) map_value_by_name(frame, VARDATA_ANY(key), VARSIZE_ANY_EXHDR(key), &size, &present);
+	PG_FREE_IF_COPY(frame, 0);
+	PG_FREE_IF_COPY(key, 1);
+	PG_RETURN_BOOL(present);
 }
 
 bytea *

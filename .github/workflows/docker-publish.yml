@@ -5,11 +5,11 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*.*.*"
-      - "pggql-*"
-  release:
-    types: [published]
+  # Tagged builds are called by release.yml only after the release gate.
+  workflow_call:
+    secrets:
+      DOCKERHUB_TOKEN:
+        required: false
   schedule:
     # Check daily at 04:00 UTC for new upstream PostgreSQL 18.x / 19.x releases or base image rebuilds
     - cron: "0 4 * * *"
@@ -48,6 +48,7 @@ jobs:
     name: Resolve pggql & PostgreSQL 18/19 Versions
     runs-on: ubuntu-24.04
     outputs:
+      revision: ${{ steps.meta.outputs.revision }}
       pggql_version: ${{ steps.meta.outputs.pggql_version }}
       any_publish: ${{ steps.meta.outputs.any_publish }}
       pg18_image: ${{ steps.meta.outputs.pg18_image }}
@@ -68,7 +69,7 @@ jobs:
           DOCKERHUB_USER: "${{ vars.DOCKERHUB_USERNAME || 'rioriost' }}"
           DOCKERHUB_TOKEN: "${{ secrets.DOCKERHUB_TOKEN }}"
           EVENT_NAME: "${{ github.event_name }}"
-          GITHUB_REF_NAME_VAL: "${{ github.ref }}"
+          GH_TOKEN: "${{ github.token }}"
           FORCE_INPUT: "${{ inputs.force_publish }}"
           OVERVIEW_ONLY: "${{ inputs.overview_only }}"
           PG18_OVERRIDE: "${{ inputs.pg18_tag }}"
@@ -79,21 +80,22 @@ jobs:
             echo "matrix={\"include\":[]}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          revision=$GITHUB_SHA
           force_flag=""
-          if [ "$EVENT_NAME" = "release" ] || echo "$GITHUB_REF_NAME_VAL" | grep -q '^refs/tags/'; then
-            force_flag="--force"
-          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$FORCE_INPUT" = "true" ]; then
-            force_flag="--force"
-          elif [ "$EVENT_NAME" = "push" ]; then
-            if git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-              if git diff --name-only HEAD~1 HEAD | grep -qvE '^(\.github/workflows/docker-publish\.yml|docs/.*|tools/sync-dockerhub-overview\.py|.*\.md)$'; then
-                force_flag="--force"
-              fi
-            else
-              force_flag="--force"
-            fi
+          if [[ "$EVENT_NAME" == schedule || "$EVENT_NAME" == workflow_dispatch ]]; then
+            # A maintenance rebuild must use the published source, even if
+            # main already contains the next version.
+            tag=$(gh release view --json tagName --jq .tagName)
+            revision=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+            if [[ "$FORCE_INPUT" == true ]]; then force_flag=--force; fi
+          else
+            force_flag=--force
           fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          version=$(git show "$revision:pg_gql.control" | sed -n "s/^default_version *= *'\([^']*\)'/\1/p")
+          test -n "$version"
           python3 tools/resolve-pg-images.py \
+            --pggql-version "$version" \
             --dockerhub-repo "$DOCKERHUB_REPO" \
             --pg18-tag "$PG18_OVERRIDE" \
             --pg19-tag "$PG19_OVERRIDE" \
@@ -111,6 +113,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.revision }}
 
       - name: Verify no restricted ISO documents or secrets are tracked
         run: |
@@ -132,7 +136,7 @@ jobs:
           docker build \
             --build-arg PG_IMAGE="${{ matrix.pg_image }}" \
             --build-arg PGGQL_VERSION="${{ matrix.pggql_version }}" \
-            --build-arg VCS_REF="${{ github.sha }}" \
+            --build-arg VCS_REF="${{ needs.resolve.outputs.revision }}" \
             -f Dockerfile \
             -t "pggql-runtime:pg${{ matrix.pg_major }}" .
 
@@ -143,7 +147,8 @@ jobs:
   publish-dockerhub:
     name: Publish to Docker Hub (PG ${{ matrix.pg_version }})
     needs: [resolve, build-and-test]
-    if: needs.resolve.outputs.any_publish == 'true'
+    # A branch push exercises the runtime tests without changing any public tags.
+    if: needs.resolve.outputs.any_publish == 'true' && (github.event_name != 'push' || github.ref_type == 'tag')
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -155,6 +160,8 @@ jobs:
       - name: Checkout repository
         if: matrix.needs_publish == true
         uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.resolve.outputs.revision }}
 
       - name: Set up QEMU for Multi-Arch Builds
         if: matrix.needs_publish == true
@@ -183,7 +190,7 @@ jobs:
           build-args: |
             PG_IMAGE=${{ matrix.pg_image }}
             PGGQL_VERSION=${{ matrix.pggql_version }}
-            VCS_REF=${{ github.sha }}
+            VCS_REF=${{ needs.resolve.outputs.revision }}
           cache-from: type=gha,scope=runtime-pg${{ matrix.pg_major }}
           cache-to: type=gha,mode=max,scope=runtime-pg${{ matrix.pg_major }}
 
@@ -200,8 +207,8 @@ jobs:
             echo "=== Inspecting $tag ==="
             info=$(docker buildx imagetools inspect "$tag")
             echo "$info"
-            echo "$info" | grep -q "linux/amd64"
-            echo "$info" | grep -q "linux/arm64"
+            grep -q "linux/amd64" <<< "$info"
+            grep -q "linux/arm64" <<< "$info"
             digest=$(echo "$info" | awk '/^Digest:/ {print $2; exit}')
             echo "| \`$tag\` | \`$digest\` | \`linux/amd64\`, \`linux/arm64\` |" >> "$GITHUB_STEP_SUMMARY"
           done

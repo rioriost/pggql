@@ -58,10 +58,10 @@ pggql 1.0.0 Released: Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for 
 We are pleased to announce the release of pggql (pg_gql) 1.0.0, an open-source (MIT License) PostgreSQL extension that embeds a native ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) property graph storage and query execution engine directly inside PostgreSQL 18 and 19.
 
 Key Highlights:
-* Full ISO/IEC 39075:2024 (GQL) Coverage: Implements all mandatory minimum conformance requirements (Section 23) and all 236 Annex D optional features (G002-GV90), supporting both schema-free (ANY) and strictly typed closed property graphs.
+* ISO GQL support includes open and closed graphs. See the feature matrix for syntax flags, execution limits and test evidence.
 * PostgreSQL-Native Storage & Execution: Built on dedicated Node and Edge Table Access Methods (Table AM), versioned chunk-v2 varint-compressed adjacency lists, a cost-based graph query optimizer, parallel CustomScan operators, and bidirectional B-Tree Breadth-First Search (BFS).
 * Enterprise Security & ACID Governance: Runs under caller privileges (SECURITY INVOKER) with native PostgreSQL MVCC, WAL crash recovery, and full Row-Level Security (RLS) enforcement across graph pattern matching and shortest-path traversal.
-* Multi-Layered Formal Verification: Core pattern matching, path modes (WALK, TRAIL, SIMPLE, ACYCLIC), type rules, optimizer rewrites, and RLS commutativity are formally verified in Lean 4 (zero sorry), complemented by Frama-C WP + Z3 and CBMC memory-safety proofs for the binary varint codec.
+* Lean models cover selected semantics and optimizations. CI runs generated SQL checks on both PostgreSQL versions.
 * Multi-Arch Docker Hub & Binary Packages: Official linux/amd64 and linux/arm64 images for PostgreSQL 18 and 19 are available at docker.io/rioriost/pggql alongside Debian (.deb), PGXN, and Homebrew packages.
 
 Links:

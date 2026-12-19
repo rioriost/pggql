@@ -5,6 +5,36 @@ All notable changes to **`pggql`** (`pg_gql`) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- Review aggregating GQL SELECT queries before upgrading. With omitted GROUP BY or GROUP BY (), SELECT now aggregates per input row. Set `pg_gql.legacy_select_grouping` to restore the previous behavior. RETURN has its own compatibility setting.
+- SELECT DISTINCT checks intermediate keys and the HAVING result before filtering. Previously accepted references to local variables lost at grouping can now raise `42803`, and incomparable intermediate values can raise `22G04`.
+
+### Added
+- Extend typed and quantified path queries, nested assignment and aggregate handling. Document supported clauses and compatibility extensions in `docs/iso_select_ja.md` and `docs/iso_types_ja.md`.
+- Check floating-point storage bits, temporal conversion and assignment retries against Lean and compare type ordering with C on both PostgreSQL versions.
+- Check the server's Unicode 16.0 or 17.0 data and generate matching XID tables. Use ICU 76.1 for the independent CLDR 46 root comparison on both PostgreSQL versions. Exercise large combining sequences even with older ICU data.
+- Record image digests and PostgreSQL extension versions for shortest-path benchmarks.
+- Support session graph references and single-row constant binding tables in `gql.request`. Add static regression cases for 228 optional feature IDs from the 2024 catalog.
+
+### Fixed
+- Preserve dynamic property frames and outer variable scope in correlated SELECT queries. Evaluate correlated CASE branches only when selected.
+- Preserve existing exact packing functions and their settings during extension updates. Test both the direct upgrade and the intermediate 1.0.0 step.
+- Validate archive contents and release versions, derive shared-library dependencies from each package and test installation on a clean runtime. Keep development and prerelease images from replacing stable Docker tags.
+- Reject unsupported graph parameters in catalog commands before they can reach a graph named `param_graph`. Keep `$$name` substitutions separate from `$name`.
+- Apply session changes in order after validation, clear parameters on full reset and reject incompatible assignments. Preserve the graph selected in each query scope and distinguish graph literals from text in comparisons.
+- Check individual member bounds in `IS TYPED` unions. Warn about stored expressions that still use floating-point packing during upgrade. Review these before resuming writes.
+- Retain complete star label predicates under RLS by using ordinary SQL when the fast count cannot represent them.
+- Enforce integer bounds, decimal precision and scale, and string lengths in casts and closed graph checks. After upgrading, owners can rebuild existing checks with `gql.revalidate_graph_type`.
+- Keep scalar session literals until reset or close, resolve graph values against the query's working graph, and materialize single-row constant table expressions. Reject unsupported forms explicitly.
+- Check generated Lean SQL on PostgreSQL 18 and 19 in CI and release builds. Generate the English and Japanese benchmark tables from recorded driver output.
+- Reject non-element `DELETE` expressions before mutation, including property projections inside `VALUE`.
+- Evaluate supported path alternatives independently. `|` deduplicates full paths and `|+|` keeps their multiplicity. Reject unsupported combinations before execution.
+- Resolve and lock the source before `AS COPY OF` replacement. Reject self-replacement and preserve typed property maps and edge direction on compatible copies.
+- Reject transaction control in `gql.request` with SQLSTATE `0A000`. Use PostgreSQL transactions around GQL calls.
+- Restore exact `bigint` and `numeric` packing on upgrade from 0.1.0 or a 1.0.0 catalog missing these overloads (including RC2). After installing the 1.0.1 files, reconnect and run `ALTER EXTENSION pg_gql UPDATE TO '1.0.1'` in each database. Previously rounded values require a separate check against the original data.
+
 ## [1.0.0] - 2026-12-16
 
 ### Changed
@@ -53,20 +83,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.0.0-rc1] - 2026-12-12
 
 ### Added
-- **ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) Full Conformance**:
-  - Complete minimum conformance (Section 23) plus all **236 Annex D optional features** (`G002`–`GV90`).
+- **ISO/IEC 39075:2024 + Cor. 1:2026 (GQL) frontend**:
+  - Syntax flags for optional features. See the current feature matrix for execution limits.
   - Property graph DDL (`CREATE PROPERTY GRAPH ... ANY` open graphs and strictly typed closed graphs, `ALTER PROPERTY GRAPH`, `DROP PROPERTY GRAPH`) and DML (`INSERT`, `MATCH ... SET`, `REMOVE`, `DELETE`, `DETACH DELETE`).
   - Path modes (`WALK`, `TRAIL`, `SIMPLE`, `ACYCLIC`), search prefixes (`ALL PATHS`, `ANY PATH`, `ALL SHORTEST`, `ANY SHORTEST`, `SHORTEST k`, `SHORTEST k GROUPS`), quantified path patterns (`{m,n}`, `+`, `*`), and parenthesized path expressions with `WHERE` and `COST`.
-  - Complete ISO GQL value type system including temporal types (`DATE`, `TIME`, `ZONED TIME`, `LOCAL DATETIME`, `ZONED DATETIME`, `DURATION`), lists, records, byte strings, decimals, big integers/unsigned integers, and 3-valued logic (`BOOL`).
+  - GQL type syntax including temporal types (`DATE`, `TIME`, `ZONED TIME`, `LOCAL DATETIME`, `ZONED DATETIME`, `DURATION`), lists, records, byte strings, decimals, big integers/unsigned integers, and 3-valued logic (`BOOL`).
 - **PostgreSQL-Native Storage & Execution Engine**:
-  - Dedicated Node (`gql_node`) and Edge (`gql_edge`) Table Access Methods (Table AM) with native MVCC, WAL logging, crash recovery, and vacuum integration.
+  - Dedicated Node (`graph_node_am`) and Edge (`graph_edge_am`) Table Access Methods (Table AM) with native MVCC, WAL logging, crash recovery, and vacuum integration.
   - Versioned `chunk-v2` compressed adjacency lists with varint delta encoding and out-of-line delta merging.
   - Native cost-based query optimizer (CBO), PostgreSQL `CustomScan` operators, parallel-safe graph scan workers, and bidirectional B-Tree Breadth-First Search (`BFS`).
   - Full PostgreSQL Row-Level Security (`RLS`) enforcement across Table AM scans, CustomScan plans, parallel workers, and bidirectional BFS.
 - **PostgreSQL 18 & 19 Compatibility**:
   - Built and verified against PostgreSQL 18 (`18.7-bookworm`) and PostgreSQL 19 (`19.0-bookworm`).
 - **Multi-Layered Formal Verification**:
-  - **Lean 4** (`formal/PggqlSpec`): Machine-checked proofs (`0 sorry`) covering pattern matching, path modes, type rules, optimizer rewrite equivalences, and RLS commutativity.
+  - **Lean 4** (`formal/PggqlFormal.lean`): Machine-checked proofs (`0 sorry`) covering pattern matching, path modes, type rules, and selected optimizer rewrite equivalences.
   - **Frama-C WP + Z3** (`formal/frama-c`): ACSL memory-safety proofs for the varint codec.
   - **CBMC** (`formal/cbmc`): Bounded model checking for varint encode/decode round-trip and buffer bounds.
   - **TLA+** (`formal/tla`): Concurrent MVCC and adjacency compaction specifications.

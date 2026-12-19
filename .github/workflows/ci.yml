@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   pg-test-matrix:
-    name: PostgreSQL ${{ matrix.pg_major }} (Regress + Isolation + TAP)
+    name: PostgreSQL ${{ matrix.pg_major }} (Regress + Isolation + TAP + Lean SQL)
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -45,13 +45,6 @@ jobs:
             -t "pggql-ci:pg${{ matrix.pg_major }}" .
           docker run --rm "pggql-ci:pg${{ matrix.pg_major }}"
 
-  lean4-formal:
-    name: Lean 4 Formal Verification & Engine Equivalence
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
       - name: Install Elan and Lean 4 toolchain
         run: |
           curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
@@ -65,10 +58,29 @@ jobs:
             exit 1
           fi
           lake build --wfail
-          lake env lean --run PggqlFormalTests.lean
+          python3 audit.py "$RUNNER_TEMP/inventory"
+          lake env lean --run PggqlFormalTests.lean > "$RUNNER_TEMP/lean.sql"
+          python3 check_sql.py "$RUNNER_TEMP/lean.sql"
+          lake env lean --run PggqlFormalTests.lean --type-probe > "$RUNNER_TEMP/lean-types.txt"
+          test -s "$RUNNER_TEMP/lean-types.txt"
+
+      - name: Verify release metadata and image tags
+        run: python3 test/release.py
+
+      - name: Check README tables against the benchmark samples
+        run: python3 tools/report-benchmarks.py --check
+
+      - name: Compare the engine with Lean on PostgreSQL ${{ matrix.pg_major }}
+        run: |
+          docker run --rm -i "pggql-ci:pg${{ matrix.pg_major }}" \
+            sh tools/test-container.sh psql -X -q -v ON_ERROR_STOP=1 < "$RUNNER_TEMP/lean.sql"
+          docker run --rm "pggql-ci:pg${{ matrix.pg_major }}" \
+            sh tools/test-container.sh sh formal/type_checks/probe.sh > "$RUNNER_TEMP/probe.log"
+          grep -E '^(cmp|union|nested|variant|edge|node|num)\|' "$RUNNER_TEMP/probe.log" > "$RUNNER_TEMP/c-types.txt"
+          cmp "$RUNNER_TEMP/lean-types.txt" "$RUNNER_TEMP/c-types.txt"
 
   memory-safety-verification:
-    name: CBMC & Frama-C WP Memory Safety
+    name: CBMC adjacency varint checks
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -76,8 +88,7 @@ jobs:
 
       - name: Install CBMC
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cbmc
+          sh tools/install-ci-cbmc.sh
 
       - name: Run CBMC varint bounded model checks
         run: |

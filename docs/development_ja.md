@@ -32,8 +32,8 @@ Apple 推奨 Linux カーネルをダウンロードする場合がある。
 | `make test-base-image TEST_BASE_IMAGE=...` | 反復テスト用にツールチェーンだけのイメージを作成して保持 |
 | `make test` | 新規の非公開クラスタで PGXS `installcheck` を実行。一時イメージは削除し、`TEST_BASE_IMAGE` を指定した場合は再利用 |
 | `make test-formal-engine` | [版を固定した Lean](../formal/README.md) を使い、新規の非公開クラスタで参照モデルと実装の結果を比較 |
-| `make test-unicode UNICODE_DATA_DIR=...` | Unicode 16.0 の正規化・完全な大小文字変換と `gql.request` の識別子境界・十進数字を検証 |
-| `make test-uca UNICODE_DATA_DIR=...` | Trixie を使い、`gql.uca_compare` で ICU の CLDR 46 ルート照合の順序と Unicode 16.0 の正準等価性を検証 |
+| `make test-unicode UNICODE_DATA_DIR=...` | Unicode 16.0（PG18）または 17.0（PG19）の正規化・完全な大小文字変換と `gql.request` の識別子境界・十進数字を検証 |
+| `make test-uca UNICODE_DATA_DIR=...` | `gql.uca_compare` で CLDR 46／Unicode 16.0 または CLDR 48／Unicode 17.0 の照合を検証 |
 | `make bench-expand` | 作成した合成グラフで[2つの展開経路を比較測定](phase_2o_expand_benchmark_ja.md) |
 | `make bench-rls` | 作成した合成グラフで[ノード・エッジ RLS のコストを測定](phase_2r_rls_benchmark_ja.md) |
 | `make compare-images` / `make compare-smoke` | [Neo4j・Apache AGE の ARM64 環境](engine_comparison_ja.md)を準備し、同じ条件で最短経路を確認 |
@@ -46,7 +46,8 @@ Apple 推奨 Linux カーネルをダウンロードする場合がある。
 
 状態上限と旧設定からの移行は[最短経路の公開仕様](phase_2d_shortest_ja.md#実行方式と資源制限)を参照。
 
-`make test-unicode` では、公式の [Unicode 16.0.0 UCD](https://www.unicode.org/Public/16.0.0/ucd/) から
+`make test-unicode` では、PG18 では [Unicode 16.0 UCD](https://www.unicode.org/Public/16.0.0/ucd/)、
+PG19 では [Unicode 17.0 UCD](https://www.unicode.org/Public/17.0.0/ucd/) から
 `DerivedCoreProperties.txt`、`NormalizationTest.txt`、`SpecialCasing.txt`、`UnicodeData.txt` をローカルの同じ
 ディレクトリに置き、そのパスを `UNICODE_DATA_DIR` に指定する。Python 3.9 以降を使用し、
 入力ファイルを固定の SHA-256 ダイジェストで検査する。XID ヘッダーを変更せずに再生成結果と
@@ -56,13 +57,13 @@ Apple 推奨 Linux カーネルをダウンロードする場合がある。
 十進数字の値を `UnicodeData.txt` と照合する。
 UTS #10 の照合順序は対象外。
 
-`make test-uca` では、Unicode 16.0 の `NormalizationTest.txt` と同じディレクトリに CLDR 46 の
-[`CollationTest_CLDR_NON_IGNORABLE.txt`](https://raw.githubusercontent.com/unicode-org/cldr/release-46/common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)
-を置く。このターゲットでも入力ファイルの SHA-256 ダイジェストを検査する。
-UCA の3レベルの重みに加え、使い捨て DB の既定の ICU 照合順序が異なっていても、
-GQL がコードポイント順で比較することを確認する。
-同期する3つの Unicode 規格・附属書にわたる検証には、ICU 76.1 を備えた PostgreSQL 18.7 Trixie を
-基準とする。既定の Bookworm イメージは ICU データが古いため、この検証には使わない。
+`make test-uca` では、Unicode 16.0 のディレクトリに [CLDR 46](https://raw.githubusercontent.com/unicode-org/cldr/release-46/common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)、
+Unicode 17.0 には [CLDR 48](https://raw.githubusercontent.com/unicode-org/cldr/release-48/common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)
+の `CollationTest_CLDR_NON_IGNORABLE.txt` を置く。両方の入力ファイルの SHA-256、
+3段階の重み、正準等価性、ホストと異なる既定の GQL 照合を検査する。
+版をそろえるには PG18 と ICU 76.1、または ICU 78.3 でビルドした PG19 を使う。
+PG19 の Trixie イメージでは ICU が16.0、サーバーが17.0を使うため、試験が出力する
+版の組合せを確認する。Bookworm の ICU データは対象外。
 
 ```sh
 make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-trixie \
@@ -266,8 +267,13 @@ Snapshot を跨ぐ Compaction を確認する。
 最短経路の選択を確認する。
 [機能・試験対応表](phase_2_features_ja.md)から、対応する ISO/IEC 39075:2024 機能・制限と受け入れ試験を参照できる。
 
-既定の拡張バージョンは `1.0.0`（`sql/pg_gql--1.0.0.sql`）であり、`0.1.0` からの
-アップグレードスクリプト（`sql/pg_gql--0.1.0--1.0.0.sql`）を備える。
+既定の拡張バージョンは `1.0.1`。新規導入は `sql/pg_gql--1.0.0.sql` と
+`sql/pg_gql--1.0.0--1.0.1.sql`、0.1.0 からの更新は
+`sql/pg_gql--0.1.0--1.0.0.sql` と後者を使う。
+`make dist-pgxn` は変更をコミットした作業ツリーで実行する。
+配布試験では ZIP を展開してビルドし、各版の PostgreSQL にパッケージを導入して
+カタログとライブラリの版が一致することを確認する。
+`python3 test/release.py` で版の不一致、ファイルの不足、公開タグの扱いを検査できる。
 
 SQL ケースは `test/sql/`、期待結果は `test/expected/` に追加し、
 `Makefile.pgxs` に登録する。

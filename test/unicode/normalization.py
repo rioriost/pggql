@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 
-"""Check Unicode 16.0 normalization, full case mapping, and lexical profiles."""
+"""Check Unicode 16.0 and 17.0 normalization, full case mapping, and lexical profiles."""
 
 from collections.abc import Iterator
 import hashlib
@@ -15,6 +15,15 @@ NORMALIZATION_HASH = "d811971453e7075e1ad56fb1b301eece5aa80757b81f6156e74a1bfb3a
 UNICODE_DATA_HASH = "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f"
 DERIVED_PROPERTIES_HASH = "39d35161f2954497f69e08bdb9e701493f476a3d30222de20028feda36c1dabd"
 SPECIAL_CASING_HASH = "8d5de354eef79f2395a54c9c7dcebbaf3d30fc962d0f85611ea97aa973a0c451"
+PROFILES = {
+    NORMALIZATION_HASH: ("16.0", UNICODE_DATA_HASH, DERIVED_PROPERTIES_HASH, SPECIAL_CASING_HASH),
+    "5019ffd530751a741900c849c0e010332f142a3612234639bd200b82138a87db": (
+        "17.0",
+        "2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c",
+        "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08",
+        "efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588",
+    ),
+}
 CODE_POINT_LIMIT = 0x110000
 
 SETUP = r"""
@@ -22,8 +31,8 @@ SET client_min_messages = warning;
 CREATE EXTENSION pg_gql;
 DO $$
 BEGIN
-    IF getdatabaseencoding() <> 'UTF8' OR unicode_version() <> '16.0' THEN
-        RAISE EXCEPTION 'expected a UTF-8 database with Unicode 16.0 tables';
+    IF getdatabaseencoding() <> 'UTF8' OR unicode_version() <> '@UCD@' THEN
+        RAISE EXCEPTION 'expected a UTF-8 database with Unicode @UCD@ tables';
     END IF;
 END $$;
 
@@ -73,7 +82,8 @@ FROM gql.request('MATCH (n) RETURN n.case_id AS case_id,
     NORMALIZE(n.source_text, NFC) AS normal_c, NORMALIZE(n.source_text, NFD) AS normal_d,
     NORMALIZE(n.source_text, NFKC) AS normal_kc, NORMALIZE(n.source_text, NFKD) AS normal_kd,
     n.source_text IS NFC NORMALIZED AS yes_c, n.source_text IS NFD NORMALIZED AS yes_d,
-    n.source_text IS NFKC NORMALIZED AS yes_kc, n.source_text IS NFKD NORMALIZED AS yes_kd')
+    n.source_text IS NFKC NORMALIZED AS yes_kc, n.source_text IS NFKD NORMALIZED AS yes_kd',
+    p_max_rows => (SELECT count(*)::int FROM samples))
 AS t(case_id gql.property_scalar,
      normal_c gql.property_scalar, normal_d gql.property_scalar,
      normal_kc gql.property_scalar, normal_kd gql.property_scalar,
@@ -104,7 +114,7 @@ BEGIN
             bad.line, bad.col, bad.form, bad.input;
     END IF;
 END $$;
-SELECT format('Unicode 16.0 normalization: %s corpus rows; %s comparisons per path',
+SELECT format('Unicode @UCD@ normalization: %s corpus rows; %s comparisons per path',
               (SELECT count(*) FROM corpus), (SELECT count(*) * 4 FROM samples));
 
 CREATE TEMP TABLE invariants AS
@@ -132,7 +142,7 @@ BEGIN
             upper(to_hex(bad.cp)), bad.form;
     END IF;
 END $$;
-SELECT format('Unicode 16.0 identity: %s assigned scalars outside Part 1, all four forms',
+SELECT format('Unicode @UCD@ identity: %s assigned scalars outside Part 1, all four forms',
               count(*)) FROM invariants;
 """
 
@@ -173,7 +183,7 @@ BEGIN
         RAISE EXCEPTION 'GQL lowercasing must not apply the contextual final sigma rule';
     END IF;
 END $$;
-SELECT format('Unicode 16.0 full case mapping: %s points, %s comparisons per path',
+SELECT format('Unicode @UCD@ full case mapping: %s points, %s comparisons per path',
               count(*), count(*) * 2) FROM case_mappings;
 """
 
@@ -198,7 +208,7 @@ BEGIN
         END IF;
     END LOOP;
 END $$;
-SELECT format('Unicode 16.0 decimal digits: %s code points in four numeric positions', count(*))
+SELECT format('Unicode @UCD@ decimal digits: %s code points in four numeric positions', count(*))
 FROM decimal_digits;
 """
 
@@ -242,14 +252,14 @@ BEGIN
         END IF;
     END LOOP;
 END $$;
-SELECT format('Unicode 16.0 XID: %s lexer cases', count(*)) FROM xid_cases;
+SELECT format('Unicode @UCD@ XID: %s lexer cases', count(*)) FROM xid_cases;
 """
 
 
 def read_ucd(directory: Path, filename: str, expected_hash: str) -> str:
     source = (directory / filename).read_bytes()
     if hashlib.sha256(source).hexdigest() != expected_hash:
-        raise SystemExit(f"expected the original Unicode 16.0 {filename}")
+        raise SystemExit(f"unexpected Unicode data or version mismatch for {filename}")
     return source.decode("utf-8")
 
 
@@ -325,10 +335,15 @@ def main() -> None:
     if len(sys.argv) < 3:
         raise SystemExit(f"usage: {sys.argv[0]} UCD_DIRECTORY PSQL_COMMAND [ARG ...]")
     directory = Path(sys.argv[1])
-    corpus = read_ucd(directory, "NormalizationTest.txt", NORMALIZATION_HASH)
-    unicode_data = read_ucd(directory, "UnicodeData.txt", UNICODE_DATA_HASH)
-    derived_properties = read_ucd(directory, "DerivedCoreProperties.txt", DERIVED_PROPERTIES_HASH)
-    special_casing = read_ucd(directory, "SpecialCasing.txt", SPECIAL_CASING_HASH)
+    data = (directory / "NormalizationTest.txt").read_bytes()
+    profile = PROFILES.get(hashlib.sha256(data).hexdigest())
+    if not profile:
+        raise SystemExit("expected the original Unicode 16.0 or 17.0 NormalizationTest.txt")
+    version, unicode_hash, derived_hash, casing_hash = profile
+    corpus = data.decode("utf-8")
+    unicode_data = read_ucd(directory, "UnicodeData.txt", unicode_hash)
+    derived_properties = read_ucd(directory, "DerivedCoreProperties.txt", derived_hash)
+    special_casing = read_ucd(directory, "SpecialCasing.txt", casing_hash)
 
     sql = io.StringIO()
     sql.write(SETUP)
@@ -372,7 +387,7 @@ def main() -> None:
         sql.write(f"{cp}\t{int(leading)}\t{expected}\n")
     sql.write("\\.\n")
     sql.write(CHECK_XID)
-    run_probe(sys.argv[2:], sql.getvalue(), f"Unicode 16.0 XID: {len(cases)} lexer cases")
+    run_probe(sys.argv[2:], sql.getvalue().replace("@UCD@", version), f"Unicode {version} XID: {len(cases)} lexer cases")
 
 
 if __name__ == "__main__":

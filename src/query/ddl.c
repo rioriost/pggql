@@ -48,6 +48,7 @@
 #include "query.h"
 
 PG_FUNCTION_INFO_V1(pg_gql_execute_ddl);
+PG_FUNCTION_INFO_V1(pg_gql_revalidate_graph_type);
 PG_FUNCTION_INFO_V1(pg_gql_lock_graph_ddl);
 PG_FUNCTION_INFO_V1(pg_gql_prepare_graph_storage);
 PG_FUNCTION_INFO_V1(pg_gql_check_graph_catalog_name);
@@ -594,10 +595,14 @@ emit_property_checks(StringInfo sql, List *properties)
 
 		appendStringInfo(sql,
 						 " AND gql.property_satisfies(properties -> %s, "
-						 "'pg_catalog.%s'::pg_catalog.regtype, %s)",
+						 "'pg_catalog.%s'::pg_catalog.regtype, %s",
 						 quote_literal_cstr(property->name),
 						 gql_property_sql_type(property->type),
 						 property->required ? "true" : "false");
+		if (property->bounds.kind != GQL_BOUND_NONE)
+			appendStringInfo(sql, ", %d, %d, %d", property->bounds.kind,
+							 property->bounds.lower, property->bounds.upper);
+		appendStringInfoChar(sql, ')');
 	}
 }
 
@@ -617,7 +622,7 @@ emit_type_labels(StringInfo sql, List *labels)
 }
 
 static void
-add_type_check(const char *graph, List *types, bool edge)
+add_type_check(const char *graph, List *types, bool edge, bool replace)
 {
 	const char *table = quote_qualified_identifier(graph, edge ? "edges" : "nodes");
 	StringInfoData sql;
@@ -625,6 +630,8 @@ add_type_check(const char *graph, List *types, bool edge)
 	bool		multilabel = false;
 
 	initStringInfo(&sql);
+	if (replace)
+		appendStringInfo(&sql, "ALTER TABLE %s DROP CONSTRAINT " GQL_GRAPH_TYPE_CHECK ";", table);
 	appendStringInfo(&sql, "ALTER TABLE %s ADD CONSTRAINT " GQL_GRAPH_TYPE_CHECK " CHECK (", table);
 	if (types == NIL)
 		appendStringInfoString(&sql, "false");
@@ -652,7 +659,7 @@ add_type_check(const char *graph, List *types, bool edge)
 		appendStringInfoString(&sql, " ELSE false END");
 	}
 	appendStringInfoString(&sql, ");");
-	if (multilabel)
+	if (multilabel && !replace)
 		appendStringInfo(&sql, "CREATE TRIGGER gql_sort_node_labels BEFORE INSERT OR UPDATE OF labels ON %s "
 						 "FOR EACH ROW EXECUTE FUNCTION gql._sort_node_labels()", table);
 	if (SPI_execute(sql.data, false, 0) != SPI_OK_UTILITY)
@@ -1342,7 +1349,7 @@ infer_graph_declaration(const char *graph, Oid nsp, int metadata_columns, const 
 }
 
 static GqlGraphDdl *
-load_graph_declaration(const char *name, const char **source_out)
+load_graph_declaration(const char *name, const char **source_out, bool require_stored)
 {
 	const char *graph = gql_resolve_graph_storage(name);
 	const char *version;
@@ -1357,6 +1364,10 @@ load_graph_declaration(const char *name, const char **source_out)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("GQL LIKE does not support typed open graph properties yet")));
+	if (require_stored && !AttributeNumberIsValid(attnum))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("GQL type validation requires a stored closed graph declaration")));
 	if (!AttributeNumberIsValid(attnum))
 	{
 		Oid			nsp = RelationGetNamespace(metadata);
@@ -1373,6 +1384,44 @@ load_graph_declaration(const char *name, const char **source_out)
 	expr = TupleDescGetDefault(desc, attnum);
 	table_close(metadata, NoLock);
 	return parse_stored_type(expr, quote_identifier(graph), source_out);
+}
+
+/* A type test must not infer a schema from the currently visible rows. */
+GqlGraphDdl *
+gql_stored_declaration(const char *name)
+{
+	const char *source;
+	const char *version;
+	Oid			relid = gql_lock_graph(gql_resolve_graph_storage(name), &version, false);
+
+	if (strcmp(version, GQL_FORMAT_JSONB) != 0 ||
+		!AttributeNumberIsValid(get_attnum(relid, GQL_GRAPH_DECLARATION)))
+		return NULL;
+	return load_graph_declaration(name, &source, true);
+}
+
+/*
+ * The old CHECK expressions only recorded PostgreSQL type OIDs. Rebuild
+ * them as the table owner, never by scanning user schemas as the extension
+ * installer. A validation failure rolls back both replacements.
+ */
+Datum
+pg_gql_revalidate_graph_type(PG_FUNCTION_ARGS)
+{
+	const char *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *graph;
+	const char *source;
+	const GqlGraphDdl *definition;
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "could not connect to SPI for GQL type validation");
+	lock_ddl_name(name, false);
+	graph = gql_resolve_graph_storage(name);
+	definition = load_graph_declaration(name, &source, true);
+	add_type_check(graph, definition->node_types, false, true);
+	add_type_check(graph, definition->edge_types, true, true);
+	SPI_finish();
+	PG_RETURN_VOID();
 }
 
 static void
@@ -1448,7 +1497,7 @@ execute_graph_type_ddl(const GqlGraphDdl *ddl, const char *source, const char *q
 			ReleaseSysCache(tuple);
 		}
 		else if (ddl->like_graph != NULL)
-			load_graph_declaration(ddl->like_graph, &source);
+			load_graph_declaration(ddl->like_graph, &source, false);
 		if (HeapTupleIsValid(replaced))
 		{
 			ReleaseSysCache(replaced);
@@ -1922,6 +1971,24 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 		Oid			argtype = TEXTOID;
 		Datum		name = CStringGetTextDatum(graph);
 		Oid			array_oid = InvalidOid;
+		const char *src_graph = NULL;
+		const char *src_version = NULL;
+
+		/* Resolve once, before OR REPLACE can destroy the source. */
+		if (ddl->copy_of_graph != NULL)
+		{
+			src_graph = gql_resolve_graph_storage(ddl->copy_of_graph);
+			(void) gql_lock_graph(src_graph, &src_version, request);
+			if (OidIsValid(graph_to_drop) &&
+				get_namespace_oid(src_graph, false) == graph_to_drop)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("cannot replace a GQL graph with a copy of itself")));
+			if (ddl->kind != GQL_CREATE_OPEN_GRAPH && strcmp(src_version, GQL_FORMAT_JSONB) != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot copy typed open graph properties into a closed graph")));
+		}
 
 		if (ddl->kind == GQL_CREATE_GRAPH_OF_TYPE)
 		{
@@ -1934,7 +2001,7 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 		else if (ddl->kind == GQL_CREATE_CLOSED_GRAPH)
 			definition = ddl;
 		else if (ddl->kind == GQL_CREATE_GRAPH_LIKE)
-			definition = load_graph_declaration(ddl->like_graph, &source);
+			definition = load_graph_declaration(ddl->like_graph, &source, false);
 
 		if (OidIsValid(graph_to_drop) &&
 			drop_graph_storage(graph, graph_to_drop, argtype, name, request) &&
@@ -1948,13 +2015,12 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 			Oid			types[] = {TEXTOID, TEXTOID, BOOLOID, BOOLOID};
 			Datum		args[] = {name, CStringGetTextDatum(ddl->name),
 				BoolGetDatum(!ddl->conditional && !ddl->replace), BoolGetDatum(request)};
-			bool		typed_open = ddl->kind == GQL_CREATE_OPEN_GRAPH &&
-				ddl->copy_of_graph == NULL && (request || gql_typed_open_graphs);
-			const char *sql = typed_open && request ?
-				"SELECT gql._create_graph_storage($1, $2, '" GQL_FORMAT_TYPED_INCARNATION "', $3, $4)" :
-				typed_open ?
-				"SELECT gql._create_graph_storage($1, $2, '" GQL_FORMAT_TYPED_DIRECTION "', $3, $4)" :
-				"SELECT gql._create_graph_storage($1, $2, '" GQL_FORMAT_JSONB "', $3, $4)";
+			const char *format = src_version != NULL ? src_version :
+				ddl->kind != GQL_CREATE_OPEN_GRAPH ? GQL_FORMAT_JSONB :
+				request ? GQL_FORMAT_TYPED_INCARNATION :
+				gql_typed_open_graphs ? GQL_FORMAT_TYPED_DIRECTION : GQL_FORMAT_JSONB;
+			const char *sql = psprintf("SELECT gql._create_graph_storage($1, $2, %s, $3, $4)",
+									   quote_literal_cstr(format));
 
 			if (SPI_execute_with_args(sql, lengthof(types), types, args, NULL, false, 0) != SPI_OK_SELECT)
 				elog(ERROR, "could not create GQL graph");
@@ -1977,25 +2043,25 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 		}
 		if (definition != NULL)
 		{
-			add_type_check(graph, definition->node_types, false);
-			add_type_check(graph, definition->edge_types, true);
+			add_type_check(graph, definition->node_types, false, false);
+			add_type_check(graph, definition->edge_types, true, false);
 			add_endpoint_checks(graph, definition->edge_types);
 			store_graph_declaration(graph, source);
 		}
-		if (ddl->copy_of_graph != NULL)
+		if (src_graph != NULL)
 		{
-			const char *src_graph = gql_resolve_graph_storage(ddl->copy_of_graph);
-			const char *src_version;
+			const char *direction = (strcmp(src_version, GQL_FORMAT_TYPED_DIRECTION) == 0 ||
+									 strcmp(src_version, GQL_FORMAT_TYPED_INCARNATION) == 0) ? ", directed" : "";
 			char	   *copy_sql;
 
-			(void) gql_lock_graph(src_graph, &src_version, false);
+			/* The destination's insertion triggers assign fresh incarnations. */
 			copy_sql = psprintf(
 				"INSERT INTO %s (id, kind) "
 				"SELECT id, 'n' FROM ONLY %s UNION ALL SELECT id, 'e' FROM ONLY %s; "
 				"INSERT INTO %s (id, properties, labels) "
 				"SELECT id, properties, labels FROM ONLY %s; "
-				"INSERT INTO %s (id, source, target, label, properties) "
-				"SELECT id, source, target, label, properties FROM ONLY %s; "
+				"INSERT INTO %s (id, source, target, label, properties%s) "
+				"SELECT id, source, target, label, properties%s FROM ONLY %s; "
 				"SELECT pg_catalog.setval(%s, "
 				"COALESCE((SELECT pg_catalog.max(id::pg_catalog.int8) FROM ONLY %s), 1), "
 				"EXISTS (SELECT 1 FROM ONLY %s));",
@@ -2004,7 +2070,7 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 				quote_qualified_identifier(src_graph, "edges"),
 				quote_qualified_identifier(graph, "nodes"),
 				quote_qualified_identifier(src_graph, "nodes"),
-				quote_qualified_identifier(graph, "edges"),
+				quote_qualified_identifier(graph, "edges"), direction, direction,
 				quote_qualified_identifier(src_graph, "edges"),
 				quote_literal_cstr(quote_qualified_identifier(graph, "id_seq")),
 				quote_qualified_identifier(graph, "_ids"),

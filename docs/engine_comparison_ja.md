@@ -2,6 +2,8 @@
 
 [English](engine_comparison_en.md)
 
+> [現在の実測表](../README.ja.md#-パフォーマンスとベンチマーク)は[保存した測定結果](benchmarks/2026-12-17/)から生成します。以下は過去の版や条件での実験記録です。数値の比較は各実験の中に限ってください。
+
 Apple Silicon で Apple Container を起動した状態で実行する。
 
 ```sh
@@ -1549,39 +1551,6 @@ RLS 無効時の中央値の変化は、全4ケースで4%未満だった。同�
 2.646 ms、0.928 ms だった。条件を揃えたウォーム時の値であり、他のポリシーや
 グラフ構成への一般化はできない。
 
-## Phase 3 統合実行最適化とベンチマーク総括
+## 現在の比較範囲
 
-Phase 3 では、グラフの既定スキーマや標準索引を変更することなく、以下の6つの実行・統合最適化を導入した。
-
-1. **直接 B-Tree BFS（`GqlBfsDirect`）**: RLS が無効で呼出し元が `SELECT` 権限を持つ場合、固定端点の最短経路および有界／無界の `WALK`／`TRAIL` 探索で `nodes_pkey` と `edges_source_idx`／`edges_target_idx` の B-Tree を C から直接走査し、層ごとの SPI クエリを介さずに C 内で直接経路を投影する（`direct_project`）。
-2. **有界量化パスの展開（`emit_unrolled_paths`）**: `max_hops <= 4` で `REPEATABLE ELEMENTS` 指定のない量化パスクエリを、再帰 CTE（`WITH RECURSIVE`）ではなくホップ数ごとの直接インデックス結合の `UNION ALL` に展開し、カスタム `DestReceiver`（`DestTuplestore`）で結果タプルストアへ直接ストリーミングする。
-3. **2ホップ逆方向閉路結合（`emit_unrolled_reverse_cycle`）**: 始点が固定された三角形・閉路パターンにおいて、閉じる辺を始点から全件走査するのではなく、既存の端点索引で `(source = n2.id AND target = n0.id)` を直接照合する。
-4. **トランザクション内端点統計キャッシュ（`GqlEndpointStatCache`）**: `pg_statistic` の MCV・ヒストグラム・ラベル頻度をトランザクション内でグラフリレーションごとにキャッシュし、計画時の `SysCache` 参照と展開の繰り返しを省く。
-5. **1パスネイティブ固定パターン集約（`execute_fixed_count`）**: 星形（`q4`）、共通末端を持つ3ホップ鎖（`q5`）、共通末端を持つ4サイクル（`q2`）、多段の有向鎖（`q1`）のスカラー `COUNT(*)`、および末端集約（`country_membership`、`forum_replies`）において、`gql_heap_getnext` でネイティブのノード・エッジ表を1パス走査し、端点を復号する前にインラインの 1 バイト varlena エッジラベルで絞り込む。
-6. **外側 SQL 統合と並列実行対応**: プランナーの行数推定補助関数 `SUPPORT gql._query_support` の追加、読取り専用関数（`gql.query`、`gql.Compilation`、`gql.compile`）への `PARALLEL SAFE` 指定、および C キャッシュ化された `gql_graph_storage_version` による SQL 経由のストレージバージョン照会の排除を行った。
-
-同一条件の 2 CPU・2 GiB Apple Container VM（PostgreSQL 18.7 / `pg_gql` 0.1.0、Apache AGE 1.8.0 / PostgreSQL 18.7、Neo4j 5.26.33 Community）において、`pggql` は全ベンチマークスイートで Neo4j および Apache AGE と同等以上の性能を達成した。
-
-| スイート | ケース | `pggql` | Apache AGE 1.8.0 | Neo4j 5.26.33 |
-| --- | --- | ---: | ---: | ---: |
-| `bench-shortest`（幅16、中央値 ms） | `chain_any` | **0.077** | 0.088 | 0.594 |
-| `bench-shortest`（幅16、中央値 ms） | `wide_any` | **0.082** | 0.097 | 0.728 |
-| `bench-shortest`（幅16、中央値 ms） | `wide_all` | **0.092** | 0.095 | 0.790 |
-| `bench-shortest`（幅16、中央値 ms） | `wide_miss` | **0.118** | 0.141 | 0.723 |
-| `bench-patterns`（幅16、中央値 ms） | `hop2` | **0.232** | 0.440 | 0.684 |
-| `bench-patterns`（幅16、中央値 ms） | `hop3` | **0.659** | 1.988 | 2.633 |
-| `bench-patterns`（幅16、中央値 ms） | `var13` | **0.750** | 1.716 | 1.662 |
-| `bench-patterns`（幅16、中央値 ms） | `filter_hop3` | **0.215** | 0.746 | 1.622 |
-| `bench-patterns`（幅16、中央値 ms） | `triangle` | **0.207** | 0.785 | 1.244 |
-| `bench-snb`（SF 0.1 core、中央値 ms） | `is3` | **0.174** | 4.655 | 0.677 |
-| `bench-snb`（SF 0.1 core、中央値 ms） | `ic9` | **1.720** | 237.419 | 31.894 |
-| `bench-snb`（SF 0.1 core、中央値 ms） | `ic13` | **0.273** | 4.922 | 0.543 |
-| `bench-lsqb`（SF 0.1、標準索引、中央値 ms） | `q1` | **34.493** | 7,761.183 | 343.094 |
-| `bench-lsqb`（SF 0.1、標準索引、中央値 ms） | `q2` | **28.111** | 2,092.058 | 108.161 |
-| `bench-lsqb`（SF 0.1、標準索引、中央値 ms） | `q4` | **31.324** | 282.486 | 486.963 |
-| `bench-lsqb`（SF 0.1、標準索引、中央値 ms） | `q5` | **28.619** | 304.912 | 385.097 |
-| `bench-analytics`（SF 0.1、標準索引、中央値 ms） | `country_membership` | **27.256** | 493.863 | 32.752 |
-| `bench-analytics`（SF 0.1、標準索引、中央値 ms） | `forum_replies` | **29.786** | 134.455 | 48.075 |
-| `bench-transactions`（tx/s） | `write`（1 / 4 / 8 接続） | **1,510 / 2,150 / 1,792** | 298 / 526 / 519 | 445 / 1,190 / 1,670 |
-| `bench-transactions`（tx/s） | `mixed`（1 / 4 / 8 接続） | **4,325 / 7,197 / 7,186** | 1,115 / 1,905 / 1,916 | 653 / 1,624 / 2,193 |
-
+以前の Phase 3 総括には異なる実行回のケース名と測定値が混在していました。比較には[再計測した全件](benchmarks/2026-12-17/)を使用してください。現在の `emit_unrolled_paths` は始点が固定され、ノード・辺の ID 列を要求しない、上限1～2ホップの有向パターンの一部を展開します。`gql.query` にはプランナー支援関数があります。読取り計測では PostgreSQL の並列ワーカーを無効にしているため、並列処理による高速化の程度は判断できません。

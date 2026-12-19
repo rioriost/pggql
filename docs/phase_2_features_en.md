@@ -7,6 +7,43 @@ It records implemented features, test evidence, and the ISO GQL feature matrix.
 It is not a formal standards conformance claim. `make test` runs the SQL regressions,
 isolation tests and TAP suites in Apple Container.
 
+<a id="execution-scope"></a>
+
+## Syntax flags and execution evidence
+
+The [flagger regression](../test/sql/query_iso_flags.sql) checks representative occurrences and character positions for all 228 optional feature IDs in the 2024 catalog. A statement can exercise multiple features. Most assertions check inclusion, with selected negative controls for extra flags. Additional controls check `GS09`, `GS17` and `GS18` from [Cor. 1 §7](https://www.iteh.asia/catalog/standards/iso/e9bee956-a206-4886-bbc7-97c3684e6f76/iso-iec-39075-2024-cor-1-2026). Verification of §24.2 minimum conformance, optional execution semantics and corrigendum changes remains incomplete.
+
+`gql.flag` reports feature IDs and source positions. It does not execute a query, validate its data against the catalog or establish conformance. The [public API regressions](../test/sql/query_semantics.sql) cover the following cases.
+
+| Feature | Recognized syntax | Execution and checks |
+| --- | --- | --- |
+| Session values | `GS03`, `GS14` | Send `SESSION SET VALUE $v = 42` to `gql.request` separately. Exact numbers, booleans and ordinary text literals persist on the connection. Explicit arguments override a value for one request. `IF NOT EXISTS` keeps an existing value. Typed declarations and general initializer expressions are unsupported. |
+| Settings and resets | `GS04`–`GS09`, `GS15`–`GS18` | A request validates changes in order and applies them together on success. `SESSION RESET` and `SESSION RESET ALL CHARACTERISTICS` also clear parameters. Only the root schema is available. Time zone offsets accept `Z`, ±HH, ±HHMM and ±HH:MM up to ±14:00. |
+| Graph references | `GS01`, `GS12`, `GE01`, `GE04` | `SESSION SET GRAPH $g = ga` retains graph identity for `USE $g` and `GRAPH $g`. Access after a drop or replacement fails with `22G11`. `CURRENT_GRAPH` uses the working graph of each branch or stage. SQL receives the name as a JSON string. Graph constructors are unsupported. |
+| Binding tables | `GS02`, `GS10`, `GS13`, `GE02`, `GE05`, `GQ23` | After `SESSION SET TABLE $t = TABLE { RETURN 1 AS a }`, `RETURN TABLE $t AS t` yields `[{"a":1}]`. For `FOR r IN TABLE $t WITH ORDINALITY ord RETURN r.a AS a, ord AS j` declare SQL columns `a jsonb, j bigint`. This supports one row of aliased scalar constants and copies of such a table. Persistent named tables and general table subqueries are unsupported. |
+| Procedures | Inline and named `CALL` | Inline calls execute through `gql.query`. Calling a named procedure such as `my_proc(1)` raises `0A000`. |
+| Scalar types | `CAST`, `IS TYPED`, closed graph DDL | The regression checks both endpoints, overflow, fractions, Unicode lengths and byte lengths. `gql.execute_ddl` installs node and edge checks. GQL writes and direct SQL updates must satisfy the same checks. |
+| Star counts | Label filters under RLS | The native counter accepts one plain edge label and at most one plain leaf label per arm. Compare the count with optimization on and off under a non-owner role, parallel edges, compound predicates and restricted node and edge visibility. |
+
+`IS TYPED` checks the bounds of each member in forms such as `ANY<UINT8 | VARCHAR(1)>` and `UINT8 | UINT16`. Bounded unions in `CAST` and DDL are outside this support. Simple CASE also accepts WHEN IS TYPED. Direct list and record tests check element types, cardinality and fields recursively. Dynamic properties preserve exact and approximate numbers and U+0000. A direct graph value compares unequal to its name as text. The implementation-defined cross-family order (IV010) for recognized operands is scalar, graph, then binding table. Homogeneous `CASE` and `COALESCE` expressions preserve these references. Mixed graph, table and scalar result branches in those forms and explicit composite columns raise `0A000` where detected. The SQL carrier alone does not preserve the reference type. General expression coverage remains incomplete.
+
+Integer names ending in a width use that many bits, including `INT8` (−128 through 127) and `UINT8` (0 through 255). `INT(p)` uses decimal digits. `DECIMAL(p,s)` rejects overflow and excess nonzero fractional digits. Lengths count characters for text and octets for binary values. `FLOAT(p)` uses the PostgreSQL binary precision bands 1–24 and 25–53. `FLOAT32` and `REAL` check the single-precision range and round casts to single precision while retaining the SQL `float8` carrier. Scaled floats and widths 16, 128 and 256 are flag-only forms. These are implementation choices for the supported scalar subset.
+
+After updating the extension, the table owner must run `SELECT gql.revalidate_graph_type('my_graph');` for each pre-existing closed graph with a stored declaration. It takes exclusive table locks, rebuilds both checks, and validates existing rows. A violation leaves the data and old constraints intact. Review invalid values before retrying. Open graphs and graphs without a saved declaration cannot use this operation.
+
+<a id="write-safety"></a>
+
+## Execution limits for writes and path alternatives
+
+- Use concrete graph names in catalog operations. Unsupported graph parameters raise `0A000`. Executing a `$$name` substitution also raises `0A000` before it can access a parameter called `$name`.
+- `gql.request` reports `0A000` for `START TRANSACTION`, `COMMIT` and `ROLLBACK`. Control the transaction through PostgreSQL or the driver. The flagger recognizes the GQL syntax.
+- `DELETE` accepts a node or edge variable, including `(n)` and the identity projection `VALUE { RETURN n }`. Property access, computed values and subqueries with their own match or filter are rejected before writing.
+- In a standalone `MATCH`, `|` deduplicates complete paths by node and edge ID sequences. `|+|` retains repetitions. Each branch matches its own sequence of anonymous hops or one bounded quantified hop, with common endpoint variables. Parallel edges remain distinct. All visited prefixes count toward `max_states` during recursive expansion.
+- A simple one-hop label union can also preserve a shared edge variable. Nested fixed matches support one-hop alternatives with the same direction and require disjoint labels for multiset alternatives. Unsupported combinations, including mixed operators, branch-specific intermediate bindings and staged writes with branch-local target filters, fail before execution. Put common target filters in `WHERE`.
+- Use `gql.execute_ddl` for `AS COPY OF`. Replacing the source itself raises `22023`. A copy into an open graph preserves the source format and edge direction. Copying a typed open graph into a closed graph is unsupported.
+
+See the [SQL regressions](../test/sql/query_write_safety.sql), [upgrade tests](../test/t/003_upgrade.pl) and [Lean path comparisons](../formal/PggqlFormalTests.lean).
+
 ## Current implementation
 
 | Area | Implemented and tested | Limits and deferred features | Acceptance evidence |
@@ -50,6 +87,9 @@ isolation tests and TAP suites in Apple Container.
 
 ## Minimum conformance audit (§24.2)
 
+See the [clause review and executable checks (Japanese)](iso_24_2_ja.md) for the tested profile.
+The [type rules audit (Japanese)](iso_types_ja.md) covers §§4.12–4.14 and 22.18–22.20.
+
 The minimum covers the data model and requirements not gated by optional
 features. The [full Cor. 1:2026](https://www.evs.ee/en/iso-iec-39075-2024-cor-1-2026)
 replaces the first edition's graph-type alternative with **`GC00` or `GC04`**.
@@ -70,7 +110,7 @@ sign-off or a conformance claim.
 | Graph data model (§4, §17–§18, §19.3, §22.3, §22.12) | Fixed, non-selective reads compare same-graph nodes or edges by identity and order by graph-local ID. [Typed snapshots](phase_2g_property_types_en.md#typed-open-graphs) preserve whole properties; direct `RETURN DISTINCT`, explicit `GROUP BY`, and terminal `ORDER BY` on snapshot projections use element or ordered member identity. The new typed layout stores undirected edges and the core `-[e]-` pattern matches them in this scope. Optional undirected-only pattern syntax and the full graph-object, reference-value and property-type rules are not implemented. |
 | Required property types (§4.16, §18.9, §24.2) | `STRING`/`VARCHAR`, `BOOLEAN`/`BOOL`, `INTEGER`/`INT`/`SIGNED INTEGER`, and binary64 `FLOAT` have [restricted DDL and cast support](phase_2g_property_types_en.md). [Typed open graphs](phase_2g_property_types_en.md#typed-open-graphs) preserve these kinds in storage and direct fixed-read projections. Catalog requests use that layout for new and replaced open graphs; JSONB remains the default for direct SQL creation APIs. Dynamic expressions, implicit schema typing and the full type, cast, and assignment rules remain incomplete. |
 | Numeric literals, arithmetic and comparison (§19.3, §20.21, §21.2) | [Unsuffixed scientific literals](phase_2g_property_types_en.md#types-and-comparisons) and arithmetic with a typed `FLOAT` operand use finite binary64. Unary sign preserves known numeric operand types. Decimal point variants and digit separators are accepted; unsigned counts still require integer syntax. Compound and fixed-read comparisons between typed `FLOAT` and exact numbers preserve the numeric values. Exact multiplication preserves the sum of input scales; exact division uses PostgreSQL `numeric` rounding. Out-of-range products and nonzero quotients rounded to zero report `22003`. General type inference, remaining precision and scale rules, other comparison contexts, and preserving property types in open graphs remain incomplete. |
-| Unicode (§19.3, §19.7, §20.24, §21, §24.2) | The UTF-8 lexer recognizes Unicode 16.0 `White_Space` and `XID_Start`/`XID_Continue` (with the GQL underscore and format-control rules). It accepts bracketed comments and GQL escapes and checks decoded names for the prohibited §21.3 categories. Bare names use Unicode case normalization to exclude the corrected reserved-word set, including `TYPE`; general parameters also accept delimited names. The canonical name (IW023) is the exact decoded string. GQL graph names and internal names allow 127 characters; named graph types and their SQL schema qualifiers still have a PostgreSQL byte limit. Explicit `NORMALIZE` and normalization tests support all four forms using PostgreSQL 18.7's Unicode tables. Supported typed and compound string comparisons use `UCS_BASIC`, without padding or implicit normalization. Full coverage of string comparison and unnormalized value semantics remains open. |
+| Unicode (§19.3, §19.7, §20.24, §21, §24.2) | The UTF-8 lexer uses the server Unicode version (16.0 on PG18, 17.0 on PG19) for `White_Space` and `XID_Start`/`XID_Continue` (with the GQL underscore and format-control rules). It accepts bracketed comments and GQL escapes and checks decoded names for the prohibited §21.3 categories. Bare names use Unicode case normalization to exclude the corrected reserved-word set, including `TYPE`; general parameters also accept delimited names. The canonical name (IW023) is the exact decoded string. GQL graph names and internal names allow 127 characters; named graph types and their SQL schema qualifiers still have a PostgreSQL byte limit. Explicit `NORMALIZE` and normalization tests support all four forms using the server's Unicode tables. Supported typed and compound string comparisons use `UCS_BASIC`, without padding or implicit normalization. Full coverage of string comparison and unnormalized value semantics remains open. |
 | Character string representation (§4.16.3, §18.9, §21.2) | Decoded literals, typed properties, referenced string parameters, evaluated scalar property values, and GQL property assignments enforce the 131,072-character maximum. The query text budget accommodates a fully escaped maximum-length UTF-8 literal. The [lossless SQL carrier](phase_2g_property_types_en.md#lossless-sql-transport) preserves U+0000 in literals and [`gql.query_typed` parameters](phase_2a_query_en.md#parameters-and-types), through supported projections, comparisons, character functions, conditionals and vertical extrema. The typed graph layout preserves U+0000 in stored properties and direct projections; JSONB cannot represent it. Legacy JSONB storage APIs, whole-element composites, and legacy uncast filters do not enforce the length bound. |
 | Minimum query forms (§14–§16) | [Standalone `RETURN` and ambient query wrappers](phase_2a_query_en.md#standalone-return), [read-only `RETURN *`](phase_2a_query_en.md#star-projection), simple `OPTIONAL MATCH`, and [fixed clause chains](phase_2a_query_en.md#fixed-match-chains) cover parts of ambient queries. [Node and edge property maps](phase_2a_query_en.md#compound-comparisons-in-fixed-match-where) qualify fixed, non-selective reads. General expression and composition semantics remain incomplete. [`SELECT`](phase_2a_query_en.md#select) is focused (`GQ01`); `FILTER` (`GQ08`), `LET` (`GQ09`), bracketed `OPTIONAL` blocks (`GQ21`), `FINISH` (`GQ27`, added by Cor. 1), and inline and named calls (`GP01`/`GP04`) are also optional. |
 | Scalar expressions (§20) | [Expressions on matched rows](phase_2a_query_en.md#scalar-expressions-on-matched-rows) support selected numeric, string and Boolean operations. `CASE` and `COALESCE` combine statically numeric arms to binary64 when a `FLOAT` arm is present; `NULLIF` preserves a `FLOAT` first operand. They do not evaluate unused arms. String functions include NFC-aware concatenation, character length, default `TRIM`, `UPPER`/`LOWER`, and `LEFT`/`RIGHT`. In requests, nonnegative fractional slice lengths keep whole character positions within the specified length. `NORMALIZE`, concatenation, and case conversion enforce 131,072 characters after normalization; only concatenation and case conversion may truncate excess U+0020. [Non-selective fixed reads](phase_2a_query_en.md#compound-comparisons-in-fixed-match-where) accept explicit casts, uncast scalar comparisons, compound comparisons, null and truth tests, and direct Boolean conditions in clause `WHERE` and inline predicates. Staged equality and ordering report `22G04` for incomparable non-null scalars. General expression contexts, result typing, numeric promotion and string length enforcement at other boundaries remain incomplete. |
@@ -503,8 +543,17 @@ exact operands and produces binary64 when a runtime operand is `FLOAT`.
 These numeric operators report `22G03` for non-numeric inputs. Arithmetic
 results are usable in supported predicates, projections, and vertical `COUNT`,
 `MIN`, and `MAX` without changing the property map format.
-General combination of declared types (§22.18), including dynamic union types
-(`GV65`), is not verified.
+CASE, COALESCE, list and record constructors share type descriptors with
+type predicates (§§22.18–22.20). For example,
+`CASE WHEN TRUE THEN [1] ELSE [2e0] END IS TYPED LIST<FLOAT>` is true.
+Record fields combine by name regardless of declaration order. Top-level
+RETURN can project heterogeneous alternatives independent of row values
+as JSONB. Vertical and horizontal COUNT, MIN, MAX and COLLECT_LIST use the
+combined type. Typed LET tries compatible destinations in precedence order.
+Fixed-pattern SET can update multiple typed nodes and edges using their
+original values for every right-hand side. SQL tests cover
+constrained NODE, EDGE, GRAPH and TABLE references.
+See [examples and limitations (Japanese)](iso_types_ja.md).
 Supported request character concatenation checks all simply contained primaries
 for NULL before applying the chain's concatenation operators (§20.23).
 Parenthesized primaries keep their own evaluation and diagnostics.
@@ -996,8 +1045,8 @@ Fixed requests also report `42000` for recognized aggregates with no group
 variable in `WHERE` (including inline predicates and property maps).
 In contrast, an outer vertical aggregate in an input `ORDER BY` key uses
 the current row and a unit table, independent of result grouping (§16.17).
-Ordinary value expressions nested inside a sort key or `RETURN` item
-still reject `COUNT(*)` (§20.1, §20.9).
+By default, vertical aggregates inside ordinary value expressions in
+sort keys, RETURN or SELECT report `42000` (§20.1, §20.9).
 Recognized nested aggregates in ordinary predicates report `42000` rather
 than PostgreSQL's grouping error, even with no matches. Requests also reject
 shorthand `EXISTS` in aggregate operands and terminal sort keys, where its
@@ -1464,15 +1513,14 @@ conformance: it distinguishes canonically equivalent strings with different
 code-point sequences. The explicit SQL extension function
 `gql.uca_compare(gql.property_scalar, gql.property_scalar)` compares two
 UTF-8 GQL strings, including strings with embedded U+0000, and returns
-`-1`, `0`, or `1`. It uses the CLDR 46 root tailoring, not DUCET or the
-GQL `UNICODE` collation. The profile uses primary, secondary, and tertiary
+`-1`, `0`, or `1`. It uses the CLDR 46 or 48 root tailoring. GQL's default remains `UCS_BASIC`. The profile uses primary, secondary, and tertiary
 weights and non-ignorable handling without an identical-level tie-break.
-It explicitly applies NFD with PostgreSQL's Unicode 16.0 tables before
-comparison: ICU 76.1's normalization mode alone missed canonical
+It explicitly applies NFD using the active ICU tables before comparison.
+ICU 76.1's normalization mode alone missed canonical
 equivalents in the Unicode 16.0 Tulu-Tigalari cases. Searching, matching,
 and per-call tailoring are not exposed. The default GQL collation and name
 resolution are unchanged. The function requires ICU data for Unicode and
-UCA 16.0 and CLDR 46.
+UCA 16.0 with CLDR 46 or Unicode and UCA 17.0 with CLDR 48.
 PostgreSQL 18.7 Trixie supplies this profile through ICU 76.1; Bookworm
 reports Unicode 15.0 for ICU 72.1 and the function rejects that data with `0A000`.
 [`make test-uca`](development_en.md#commands) reproduced all 204,518 adjacent
@@ -1481,8 +1529,15 @@ checks from the Unicode 16.0 normalization corpus on Trixie. The same test
 checks each of the three weight levels independently. An ICU-default database
 orders `a` before `Z` in SQL, but GQL uses code-point order for predicates,
 input and terminal sort keys, `DISTINCT`, and extrema.
-Both corpus targets were rerun with the current catalog and scalar changes on
-PostgreSQL 18.7 Trixie.
+Trixie supplies Unicode 16.0 for the explicit ICU comparison on both servers.
+For a synchronized PG19 test, PostgreSQL 19.0 was built with ICU 78.3.
+CLDR 48 passed 206,267 adjacent and 60,102 canonical-equivalence checks.
+The PG19 lexer, normalization and case conversion use Unicode 17.0. On PG19
+the [Unicode tests](../test/unicode/normalization.py) checked 20,034 normalization
+rows, 3,037 case-mapped code points, 770 decimal digits and 7,538 XID cases.
+The collation test prints the server and ICU Unicode versions independently.
+The server's combining classes keep the 65,536-step mark and Jamo
+concatenation regressions active even when ICU uses an older Unicode version.
 In both native typed and legacy JSONB open graphs, `gql.request` also ordered
 `Zebra` before `a` when the key was a computed `TRIM(CASE ...)` string, in
 input sorting and terminal alias sorting with and without `DISTINCT`.
@@ -1490,9 +1545,9 @@ A terminal `DISTINCT` sort retained the same order and the full UTF-8 bytes
 when the computed strings ended in U+0000.
 
 The UTS #10 evidence is scoped to the explicit comparison service: C1 uses
-the specified CLDR 46 root table and canonical equivalence; C2 uses three
+the selected CLDR 46 or 48 root table and canonical equivalence; C2 uses three
 levels; the profile does not expose backward levels, shifted variable
-weighting, or semi-stability (C3). Its version is UCA 16.0 (C4), and it
+weighting, or semi-stability (C3). Its version is UCA 16.0 or 17.0 (C4), and it
 makes no search or matching claim (C5). GQL §4.16.3.2 and §22.16 permit
 `UCS_BASIC` as the sole default, so this evidence does not depend on
 switching the GQL language to DUCET. It is not a §24.2 sign-off.
@@ -1510,7 +1565,7 @@ supported contexts described above, not to the full language.
 | `IL015` (result records) | A `RETURN` result record has at most 64 fields, including fields expanded from `RETURN *`. A wider `RETURN` in `gql.request` fails annotation with `42000` and status detail, even inside an unevaluated arm. The direct SQL query API retains `54000`. This is not a claim about arbitrary record, path, or list constructors. |
 | `IL020`, `IW015`, `IW016` | The [request catalog](phase_2_graph_ddl_en.md) exposes one unnamed root schema, also the home and current schema. Bare `name`, `/name`, `./name`, `CURRENT_SCHEMA/name`, and `HOME_SCHEMA/name` address the same logical graph. Directory depth is zero: pggql does not create or populate GQL directories or provision graphs in the root automatically. PostgreSQL storage schemas are not GQL directories. |
 | `ID022`, `IA015`, `IW014`, `IW023` | Supported UTF-8 comparisons use `UCS_BASIC` without padding. A canonical name is its exact decoded spelling. No pair of names is classified as visually confusable. |
-| `IE003` | The UTF-8 bare-name profile follows UAX31-R1-2, with UAX31-R1-1 as its base. Use Unicode 16.0 `XID_Start` plus U+005F for Start, `XID_Continue` for Continue, and an empty Medial set. Remove the §21.3 forbidden categories from both sets (in particular `Cf` removes U+200C and U+200D). Require 1–127 characters and exclude spellings whose case-normal form is a reserved word. A bare general parameter name may also start with a Continue character. |
+| `IE003` | The UTF-8 bare-name profile follows UAX31-R1-2, with UAX31-R1-1 as its base. Use the server Unicode version’s `XID_Start` plus U+005F for Start, `XID_Continue` for Continue, and an empty Medial set. Remove the §21.3 forbidden categories from both sets (in particular `Cf` removes U+200C and U+200D). Require 1–127 characters and exclude spellings whose case-normal form is a reserved word. A bare general parameter name may also start with a Continue character. |
 | `IV001` | The UTF-8 profile receives source in PostgreSQL `text`, which cannot carry a literal U+0000. GQL string literals can represent it with a Unicode escape. |
 | `IW006` | Each `gql.request` takes its parameter dictionary from a `gql.parameter[]` argument that is empty by default and one-dimensional if populated. Names are matched against the exact decoded GQL name, without case folding or normalization. Duplicate entries are rejected; a referenced name absent from the dictionary reports `42000` with status detail, rather than producing NULL. Direct SQL supplies parameters as a JSONB object (`gql.query`/`gql.execute`) or as `gql.parameter[]` (`gql.query_typed`). Only `gql.request` accepts exact numeric frames, explicitly typed NULLs, and node and edge references from `native-typed-v3` in that array, preserving scale and declared type (§20.4, §22.1). A plain SQL NULL field carries no explicit parameter value type. Fixed requests can compare and combine supplied references with singleton `MATCH` bindings from `native-typed-v3`. |
 | `IA014`, `ID085` | A `NULL` projected with no contextual type by a request `RETURN` defaults to nullable `BOOLEAN`, without `42001` (§4.12.6, §21.2). This covers bare and parenthesized `NULL`, valid `CASE`, `COALESCE`, and `NULLIF` with no other result type, and projected vertical `MIN`/`MAX` with such an operand (§20.9). The fallback does not override operand context. Typing in other contexts remains open; `GV71` (`NULL` type syntax) is not claimed. |
@@ -1534,7 +1589,7 @@ supported contexts described above, not to the full language.
 | `IE008`, `IE009`, `IE010` (request completion) | The request bridge does not define additional GQL warning, informational, or successful-completion subclasses. PostgreSQL can independently emit its own diagnostics. |
 | `ID062` | Supported `LIMIT` and `OFFSET`/`SKIP` counts use exact scale-zero `bigint`. A bound NULL, negative exact scale-zero value, or invalid type or range reports `22004`, `22G02`, or `22G03`, respectively (§20.3). In fixed ambient requests, nested `EXISTS` checks these values when the page runs, after the preceding table has been evaluated. |
 | `IS001` | Input and result sorts place NULL last in ascending order (the default) and first in descending order unless the key specifies `NULLS FIRST` or `NULLS LAST`. In an ICU-default PostgreSQL 18.7 database, 18 unflagged fixed-read requests per storage layout verified these defaults and secondary-key ordering of ties, including multiple NULLs, for direct, `CASE`, and `TRIM` string keys. Non-null strings followed `UCS_BASIC` (`B`, `Z`, `a`), not the SQL default (`a`, `B`, `Z`). |
-| `IV011` | The typed open-graph property carrier stores Boolean, signed 32-bit integer, finite binary64 and UTF-8 string values, with explicit NULL members preserved. Both the native typed and JSONB open-graph property domains exclude element references; fixed requests check that distinction without inspecting stored values. General dynamic union typing is not implemented. |
+| `IV011` | The typed open-graph property carrier stores Boolean, signed 32-bit integer, exact numeric (including all signed 64-bit integers), finite binary64 and UTF-8 string values. It preserves explicit NULL members. Both the native typed and JSONB open-graph property domains exclude element references; fixed requests check that distinction without inspecting stored values. General dynamic union typing is not implemented. |
 | `IW018` (dynamic property operands) | Supported fixed request arithmetic, Boolean operations, character-string functions, and slice lengths require the corresponding runtime scalar family. They do not generate lax casts from lookalike values, such as a string containing decimal digits used as a number. This applies to typed and JSONB open graphs, independently of explicit `CAST`. Reached string primaries in concatenation and the source of `LEFT`/`RIGHT` are checked during operand evaluation, before the operator's NULL guard. |
 | `IW019` (character strings) | For supported `CASE` and `COALESCE` with known character-string arms, the common type is the regular variable-length `STRING` with the documented limit, not a length inferred from the arms. The SQL carrier may differ to preserve U+0000. |
 | `IW019` (open element references) | In fixed open-graph requests, the common type of supported same-kind `CASE` and `COALESCE` arms is the open node or edge reference type for that kind. Labels and graph identity do not create subtypes; an optional match can make the reference nullable. Tests on PostgreSQL 18.7 used references with the same local ID in two request-created typed graphs, covering comparisons, dereferences, input sorting, correlated queries, typed NULLs, and skipped versus reached deleted referents. Node and edge arms have no common reference type and are rejected during annotation, even on empty input. |
@@ -1544,7 +1599,7 @@ supported contexts described above, not to the full language.
 | `IW022` (inferred scalar results) | Supported fixed request scalar results do not use an additional non-null proof to specialize an inferred nullable type to its material variant. This choice does not override rules that explicitly determine nullability. |
 | `ID023`, `IV008` | The normal names of the four supported regular scalar types are `STRING`, `BOOLEAN`, `INTEGER`, and `FLOAT` (§18.9). `VARCHAR`, `BOOL`, and `SIGNED INTEGER`/`INT` denote the same types as their respective normal forms. These names do not change the SQL transport types. |
 | `ID089`, `ID090`, `ID091` (open graphs) | pggql uses `GRAPH`, `NODE`, and `EDGE` as the preferred terms for open graphs and their references, including `NODE REFERENCE` and `EDGE REFERENCE` as base type names. `PROPERTY GRAPH` is an alternative spelling for graph catalog commands and the open type. `gql.request` does not expose GQL type descriptors. |
-| `ID028` | Signed regular `INTEGER` has binary precision 31 (excluding the sign) and scale zero. The supported `BIGINT` cast target has binary precision 63 and scale zero; it is not a typed open-graph property type. |
+| `ID028` | Signed regular `INTEGER` has binary precision 31 (excluding the sign) and scale zero. The `BIGINT` cast target has binary precision 63 and scale zero. The property carrier preserves its values in compact integer or exact numeric form without a separate BIGINT tag. |
 | `ID037`, `ID079` | Regular `FLOAT` and unsuffixed scientific literals use finite IEEE binary64: binary precision 52 and exponent scale 10 in GQL terms, including subnormals and both signs of zero. |
 | `IA004`–`IA006` (approximate literals) | For scientific literals of regular `FLOAT`, the request and Flagger convert the signed decimal value (mantissa times a power of ten) directly to binary64 (§4.16.5, §21.2). Conversion rounds to nearest with ties to even, including nonzero values rounded to signed zero. A literal outside the finite magnitude bound raises `22003` before it can round into range. |
 | `IA005`, `IA006` (implicit conditional casts) | In supported request `CASE` and `COALESCE` expressions with declared `FLOAT` result type, the selected exact number rounds to nearest binary64, ties to even (§20.7–§20.8). Unlike a literal, a selected value just beyond the finite magnitude bound can round back into range. A result that would overflow or round from nonzero to zero raises `22003` with the status description. Unselected arms are not converted. |
@@ -1578,8 +1633,9 @@ numeric carrier used for integer literals and arithmetic. `ID074` and
 The `IL015` limit for declared list types is outside this profile (`GV50`);
 it is separate from the `RETURN` record-width limit above.
 `IA013` concerns selective paths. `IL003` concerns key-label sets on
-constraining element types, not labels in an open graph. `IA017` and `IW012`
-concern updates and insertion, not SQL loading. The minimum route does not
+constraining element types. For `IA017`, typed SET raises `22G0M` for
+repeated assignments to a property of the same element, even for equal
+values (§13.3 GR 7 a). `IW012` concerns GQL insertion. The minimum route does not
 require byte-string comparison (`IA016`), IEEE special values (`IA025`),
 temporal values (`IA026`, `IL024`; `GV39`–`GV41`), path element lists or list ordinality
 (`ID005`, `ID057`, `ID058`), advanced numeric functions and aggregates
@@ -2050,10 +2106,17 @@ when a top-level aggregate in the projection or a terminal `ORDER BY` key
 establishes implicit grouping. In quantified patterns it distinguishes
 horizontal aggregates over group variables from vertical aggregates over
 constants, singleton bindings, or the result of a horizontal aggregate.
-`PGGQL_SELECT_IMPLICIT_GROUPING` reports once at `SELECT` for `SELECT ... FROM`
-with only aggregate result items and no `GROUP BY`. This whole-input
-aggregation also applies to `gql.request`, independently of the legacy setting.
-`GQ01` still marks `SELECT`; explicit `GROUP BY` reports `GQ15` without this flag.
+For `SELECT ... FROM` the default evaluates aggregates per input row when
+the grouping list is absent or empty. With `pg_gql.legacy_select_grouping = on`,
+`gql.flag` reports `PGGQL_SELECT_IMPLICIT_GROUPING` once for implicit grouping
+at `SELECT`, including mixed items and compound vertical aggregates. A horizontal
+aggregate alone supplies no implicit group. An explicit empty set reports
+`PGGQL_SELECT_EMPTY_GROUPING` in compatibility mode. The ordinary `GQ01`
+and explicit `GQ15` flags remain available in either mode.
+For nonempty grouping lists, `PGGQL_SELECT_GROUP_ALIAS` marks a grouping
+name introduced by the projection and absent from the input.
+`PGGQL_SELECT_GROUP_WITHOUT_AGGREGATE` marks grouping without an
+aggregating select item.
 The `pg_gql.typed_open_graphs` setting selects `native-v2` (off) or
 `native-typed-v2` (on) for direct SQL `gql.execute_ddl` open-graph creation;
 `gql.request` always creates open graphs as `native-typed-v3`. This is a
@@ -2113,9 +2176,15 @@ In input `ORDER BY` and read `RETURN`, value-expression parentheses, `CAST`,
 `COALESCE`, `NULLIF`, and `CASE` result arms can introduce ordinary value
 expressions inside an aggregating expression. A horizontal aggregate there
 is flagged as `GE09`; outer input aggregates do not require `GE09`, `GQ14`,
-or `GF20`. The vertical extension inside a `RETURN` ordinary value expression
-uses `PGGQL_VERTICAL_AGGREGATE_SUBEXPRESSION`.
+or `GF20`. The flagger reports `PGGQL_VERTICAL_AGGREGATE_SUBEXPRESSION`
+for vertical aggregates in ordinary value expressions regardless of
+`pg_gql.legacy_vertical_subexpressions`. This compatibility setting
+applies to read projections and final sort keys.
 Parentheses used just for Boolean grouping do not introduce this boundary.
+`PGGQL_NESTED_AGGREGATE` marks each inner aggregate in an aggregate argument.
+`PGGQL_AGGREGATE_PROCEDURE_BODY` marks the `VALUE` or `TABLE` keyword for a
+braced subquery in an aggregate. Both forms violate §20.9 in `gql.request`.
+Separate projections with `NEXT` to aggregate a previous result.
 `PGGQL_AGGREGATE_EXISTS_SHORTHAND` reports the direct SQL extension that
 permits graph-pattern or `MATCH`-block shorthand in an aggregate operand.
 It marks `EXISTS`; the `GQ22` flag for a `MATCH` block is independent.
@@ -2144,7 +2213,7 @@ Standalone and terminal `SESSION CLOSE` report `GS18` at `SESSION`
 (§7.3 as corrected by Cor. 1:2026). Flagging does not close the session.
 With an explicit `RETURN` or `SELECT` list, each reference in a result sort key
 to a name not projected as an alias reports `GA07` at the reference's position,
-including in compound and aggregate expressions. After `RETURN`, `GQ16` also
+including in compound and aggregate expressions. For both statements `GQ16` also
 reports such references in the outer value expression of supported keys, for example
 `ORDER BY n.score + 1`. An intervening value expression, such as a `COALESCE`
 argument, a `CASE` result, or a parenthesized value expression, still reports
@@ -2170,8 +2239,8 @@ Other tracked features include
 questioned paths (`G037`), path multiset alternation and path union (`G030`–`G033`), simplified path pattern expressions (`G039`, `G080`–`G082`), adjacent vertex patterns (`G046`), optional edge forms (`G043`–`G045`, not the three core full forms), undirected edge patterns (`GH02`),
 edges adjacent to parenthesized paths instead of direct node patterns (`G047`),
 label wildcards (`G074`), directed predicates (`G110`), labeled predicates (`G111`), source/destination predicates (`G112`), `ALL_DIFFERENT` (`G113`), `SAME` (`G114`), `PROPERTY_EXISTS` (`G115`),
-`ELEMENT_ID` (`G100`), graph reference value expressions and graph/binding-table subqueries (`GE01`–`GE06`), Boolean `XOR` (`GE07`), reference value comparisons (`GE08`), advanced numeric, trigonometric, and logarithmic functions (`GF01`–`GF03`), `PATH_LENGTH` (`GF04`), `ELEMENTS` (`GF04` and `GV50`), `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM` (`GF06`), byte-string trim and length functions (`GF07`), `COLLECT_LIST` (`GF10`), `PERCENTILE_CONT`/`PERCENTILE_DISC` (`GF11`), `CARDINALITY` (`GF12`), `SIZE` (`GF13`),
-composite query operators (`GQ02`–`GQ07`), `FILTER` statements (`GQ08`), `LET` statements (`GQ09`), `FOR` statements with `ORDINALITY`/`OFFSET` (`GQ10`, `GQ11`, `GQ23`, `GQ24`), `MATCH ... YIELD` (`GQ19`), `NEXT YIELD` (`GQ20`), braced/parenthesized `OPTIONAL` (`GQ21`), procedure calls, variable scope clauses, `AT` schema clauses, and value/graph/binding-table variable definitions (`GP01`–`GP18`), session and transaction management statements (`GS01`–`GS16`, `GT01`–`GT03`), IEEE 754 floating-point infinity/NaN comparisons (`GA01`), universal comparison (`GA04`), casts (`GA05`), value type predicates `IS [NOT] TYPED` (`GA06`), external object references (`GH01`),
+`ELEMENT_ID` (`G100`), graph reference value expressions and graph/binding-table subqueries (`GE01`–`GE06`), Boolean `XOR` (`GE07`), reference parameters (`GE08`), advanced numeric, trigonometric, and logarithmic functions (`GF01`–`GF03`), `PATH_LENGTH` (`GF04`), `ELEMENTS` (`GF04` and `GV50`), `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM` (`GF06`), byte-string trim and length functions (`GF07`), `COLLECT_LIST` (`GF10`), `PERCENTILE_CONT`/`PERCENTILE_DISC` (`GF11`), `CARDINALITY` (`GF12`), `SIZE` (`GF13`),
+composite query operators (`GQ02`–`GQ07`), `FILTER` statements (`GQ08`), `LET` statements (`GQ09`), `FOR` statements with `ORDINALITY`/`OFFSET` (`GQ10`, `GQ11`, `GQ23`, `GQ24`), `MATCH ... YIELD` (`GQ19`), `NEXT YIELD` (`GQ20`), braced/parenthesized `OPTIONAL` (`GQ21`), procedure calls, variable scope clauses, `AT` schema clauses, and value/graph/binding-table variable definitions (`GP01`–`GP18`), session and transaction management statements (`GS01`–`GS18`, `GT01`–`GT03`), IEEE 754 floating-point infinity/NaN comparisons (`GA01`), universal comparison (`GA04`), casts (`GA05`), value type predicates `IS [NOT] TYPED` (`GA06`), external object references (`GH01`),
 signed and unsigned integer types (`GV01`–`GV16`, `GV18`, `GV19`), `DECIMAL[(p[,s])]`/`DEC[(p[,s])]` (`GV17`), approximate numeric types (`GV20`–`GV26`), explicit-length `STRING`/`VARCHAR`/`CHAR` (`GV30`–`GV32`), byte string types and literals (`GV35`–`GV38`), date, time, datetime, and duration types and literals (`GV39`–`GV41`), record types and constructors (`GV45`–`GV48`), list value types (`GV50`, `GV51`), path/graph/binding-table/dynamic-union/null/nothing value types (`GV55`, `GV60`, `GV61`, `GV66`–`GV68`, `GV71`, `GV72`), explicit `NOT NULL` (`GV90`),
 `//` line comments (`GB03`), base-prefixed integer literals (`GL01`–`GL03`), exact literals with a decimal point (`GL04`), suffixed exact and approximate numeric literals (`GL05`–`GL10`), no-escape `@` literals and identifiers (`GL11`),
 explicit write `FINISH`, writes, label changes, and `DELETE` with simple/subquery expressions (`GD01`–`GD04`), schema management (`GC01`, `GC02`), conditional graph and
@@ -2221,26 +2290,25 @@ simple expressions), not the reverse. References for identifiers and clauses inc
 
 **Partial** means a restricted implementation, **Scoped complete** is defined
 above, and **Unassessed** means the conformance scope has not been checked.
-Of the 35 tracked ISO GQL feature IDs, **all 35 are scoped complete, 0 remain
-partial, and none are unimplemented. None are verified fully conformant**.
+The 35 tracked IDs describe the limited scope of the original matrix. None are verified fully conformant. See the [current execution evidence](#execution-scope).
 Outside that baseline, graph-pattern [`KEEP` (`G006`, `G007`)](phase_2d_shortest_en.md#keep-g006-g007),
 path multiset alternation and path union (`G030`–`G033`), questioned paths (`G037`), simplified path pattern expressions (`G039`, `G080`–`G082`), adjacent vertex patterns (`G046`), undirected edge patterns (`GH02`),
 `//` line comments (`GB03`), base-prefixed integer literals (`GL01`–`GL03`, in counts and general scalar expressions), suffixed exact and approximate numeric literals (`GL05`–`GL10`), no-escape `@` string literals and delimited identifiers (`GL11`),
 IEEE 754 floating-point comparisons (`GA01`), universal comparison (`GA04`), value type predicates `IS [NOT] TYPED` (`GA06`), external object references (`GH01`),
 signed and unsigned integer, decimal, floating-point, string, byte-string, temporal, duration, record, list, path, graph, binding-table, dynamic-union, null, and nothing types and literals (`GV01`–`GV26`, `GV30`–`GV32`, `GV35`–`GV41`, `GV45`–`GV48`, `GV50`, `GV51`, `GV55`, `GV60`, `GV61`, `GV66`–`GV68`, `GV71`, `GV72`, `GV90`),
 element predicates (`G110`: `IS [NOT] DIRECTED`, `G112`: `IS [NOT] SOURCE|DESTINATION OF`, `G113`: `ALL_DIFFERENT`, `G114`: `SAME`, `G115`: `PROPERTY_EXISTS`),
-graph reference value expressions and graph/binding-table subqueries (`GE01`–`GE06`), Boolean `XOR` (`GE07`, in predicates and scalar value expressions), reference value comparisons (`GE08`),
+graph reference value expressions and graph/binding-table subqueries (`GE01`–`GE06`), Boolean `XOR` (`GE07`, in predicates and scalar value expressions), reference parameters (`GE08`),
 advanced numeric functions (`GF01`: `ABS`, `MOD`, `FLOOR`, `CEIL`/`CEILING`, `SQRT`),
 trigonometric functions (`GF02`: `SIN`, `COS`, `TAN`, `COT`, `SINH`, `COSH`, `TANH`, `ASIN`, `ACOS`, `ATAN`, `DEGREES`, `RADIANS`),
 logarithmic, exponential, and power functions (`GF03`: `LN`, `LOG`, `LOG10`, `EXP`, `POWER`),
 the multi-character trim functions `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM([LEADING|TRAILING|BOTH] [trim_char] FROM source)` (`GF06`, including
 on framed UTF-8 strings containing U+0000 and `22027` trim-character validation), byte-string trim and length functions (`GF07`: `BTRIM`/`LTRIM`/`RTRIM`/`TRIM`/`BYTE_LENGTH`/`OCTET_LENGTH`),
 `COLLECT_LIST` (`GF10`), `PERCENTILE_CONT`/`PERCENTILE_DISC` (`GF11`), `CARDINALITY` (`GF12`), `SIZE` (`GF13`),
-composite query operators (`GQ02`: `OTHERWISE`, `GQ03`: `UNION MAX`, `GQ04`: `UNION [DISTINCT|ALL]`, `GQ05`: `EXCEPT DISTINCT`, `GQ06`: `EXCEPT ALL`, `GQ07`: `INTERSECT [DISTINCT|ALL]`),
+composite query operators (`GQ02`: `OTHERWISE`, `GQ03`: `UNION [DISTINCT|ALL]`, `GQ04`: `EXCEPT [DISTINCT]`, `GQ05`: `EXCEPT ALL`, `GQ06`: `INTERSECT [DISTINCT]`, `GQ07`: `INTERSECT ALL`),
 `FILTER [WHERE]` statements (`GQ08`), `LET` statements (`GQ09`), `FOR` statements with `ORDINALITY`/`OFFSET` (`GQ10`, `GQ11`, `GQ23`, `GQ24`), `MATCH ... YIELD` (`GQ19`), `NEXT YIELD` (`GQ20`), braced/parenthesized `OPTIONAL` (`GQ21`),
 procedure calls, variable scope clauses, `AT` schema clauses, and value/graph/binding-table variable definitions (`GP01`–`GP18`),
-session and transaction management statements (`GS01`–`GS16`, `GT01`–`GT03`),
-schema management (`GC01`, `GC02`), `AS COPY OF` and extended graph-type DDL (`GG05`, `GG10`–`GG13`, `GG20`–`GG26`), and `DELETE` with simple/subquery expressions (`GD03`, `GD04`) are also supported (covering all 236 Annex D feature IDs in ISO/IEC 39075:2024 + Cor. 1:2026). `KEEP` supplies
+session and transaction syntax (`GS01`–`GS18`, `GT01`–`GT03`),
+schema management (`GC01`, `GC02`), `AS COPY OF` and extended graph-type DDL (`GG05`, `GG10`–`GG13`, `GG20`–`GG26`), and `DELETE` expressions (`GD03`, `GD04`) are recognized by the flagger. The flagged forms include syntax with [execution limits](#write-safety). `KEEP` supplies
 a common mode or selector for paths without their own
 prefixes, subject to the same read and write limits as per-path prefixes.
 
