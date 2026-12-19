@@ -66,10 +66,10 @@ pggql 1.0.1 is available for PostgreSQL 18 and 19. The pg_gql extension
 stores property graphs in PostgreSQL and implements a subset of ISO GQL.
 This release expands support for typed paths, aggregates and assignments.
 
-Before upgrading, review SELECT grouping. Without GROUP BY or with
-GROUP BY (), aggregates now run per input row by default. The upgrade
-guide describes the compatibility setting, how to check stored numeric
-expressions and how to revalidate closed graphs.
+SELECT retains the 1.0.0 grouping defaults, including after NEXT.
+Set pg_gql.legacy_select_grouping to off to opt in to per-row aggregation
+when GROUP BY is omitted or empty. The upgrade guide explains how to
+check stored numeric expressions and revalidate closed graphs.
 
 Release files and checksums
 https://github.com/rioriost/pggql/releases/tag/pggql-1.0.1
