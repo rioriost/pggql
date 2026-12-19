@@ -79,6 +79,9 @@ jobs:
             [[ "$GITHUB_REF_NAME" == "pggql-$version" || "$GITHUB_REF_NAME" == "v$version" ]]
           fi
           sh tools/build-pgxn-archive.sh "$version" .
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python3 tools/check-distribution.py "pggql-$version.zip" "$version" --release
+          fi
           git archive --format=tar.gz --prefix="pggql-$version/" -o "pggql-$version.tar.gz" HEAD
           unzip -q "pggql-$version.zip" -d "$RUNNER_TEMP"
           echo "VERSION=$version" >> "$GITHUB_ENV"

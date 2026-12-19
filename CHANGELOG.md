@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
-- Review aggregating GQL SELECT queries before upgrading. With omitted GROUP BY or GROUP BY (), SELECT now aggregates per input row. Set `pg_gql.legacy_select_grouping` to restore the previous behavior. RETURN has its own compatibility setting.
-- SELECT DISTINCT checks intermediate keys and the HAVING result before filtering. Previously accepted references to local variables lost at grouping can now raise `42803`, and incomparable intermediate values can raise `22G04`.
+- Preserve 1.0.0 grouping by default for SELECT, including NEXT SELECT, omitted GROUP BY and GROUP BY (). Set `pg_gql.legacy_select_grouping = off` for per-row aggregation. RETURN has its own setting.
+- With `pg_gql.legacy_select_grouping = off`, SELECT DISTINCT checks intermediate keys and the HAVING result before filtering. Previously accepted references to local variables lost at grouping can now raise `42803`, and incomparable intermediate values can raise `22G04`.
 
 ### Added
 - Extend typed and quantified path queries, nested assignment and aggregate handling. Document supported clauses and compatibility extensions in `docs/iso_select_ja.md` and `docs/iso_types_ja.md`.
@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Support session graph references and single-row constant binding tables in `gql.request`. Add static regression cases for 228 optional feature IDs from the 2024 catalog.
 
 ### Fixed
+- Respect the PostgreSQL build's existing fortify setting and validate the citation version and release date against the packaged changelog.
+- Separate automatic registry statistics from the original transaction benchmark's initial manual analysis. Report blocks accessed by foreign key checks in diagnostic runs.
 - Keep node and edge types and their graph identity across SELECT subqueries. This restores presence and constrained type tests for projected elements in both property formats.
 - Validate benchmark settings, reported answer sizes and server versions for each configuration before rendering the README tables.
 - Preserve all pairwise comparisons in SAME and ALL_DIFFERENT predicates regardless of C argument evaluation order.

@@ -7,6 +7,7 @@ SET client_min_messages = error;
 SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
+SET pg_gql.legacy_select_grouping = off;
 
 -- §5.3 and §20.9 SR 3–4. Check syntax even for an empty input or
 -- an unselected arm. The request interface reports the GQL condition.

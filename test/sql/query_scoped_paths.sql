@@ -7,6 +7,7 @@ SET client_min_messages = error;
 SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
+SET pg_gql.legacy_select_grouping = off;
 SET TIME ZONE 'America/Los_Angeles';
 
 DO $$

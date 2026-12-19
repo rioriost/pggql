@@ -233,5 +233,7 @@ SELECT gql.drop_graph('renamed');
 SELECT gql.drop_graph('native');
 
 DROP SCHEMA gql_reference CASCADE;
+\set ECHO none
+registry growth checks passed
 RESET search_path;
 DROP EXTENSION pg_gql;

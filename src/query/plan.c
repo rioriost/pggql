@@ -10988,9 +10988,10 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 	resolve_projection_aggregates(query, bindings);
 	/* §14.12 SR 21, 27 and §14.11 GR 3b. Without a grouping list the
 	 * first RETURN evaluates aggregates on a unit table for each input
-	 * row. SELECT without FROM is a plain RETURN, even after NEXT. */
+	 * row. A standalone SELECT starts with one row, but NEXT may supply
+	 * a whole table even without FROM. Preserve 1.0.0 totals for it. */
 	if (query->is_select && query->grouping == GQL_GROUP_IMPLICIT &&
-		(query->select_without_from || !gql_legacy_select_grouping))
+		(!gql_legacy_select_grouping || (query->select_without_from && !query->next_input)))
 	{
 		if (!query->select_without_from)
 			check_ungrouped_select(query, bindings);

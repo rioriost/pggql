@@ -38,8 +38,11 @@ def main():
     parser.add_argument("--workloads", nargs="+", choices=("write", "mixed", "rls"),
                         default=("write", "mixed", "rls"))
     parser.add_argument("--profile", action="store_true", help="collect separate pggql CPU, SQL, wait and WAL diagnostics")
-    parser.add_argument("--analyze-ids", action="store_true",
-                        help="refresh pggql registry statistics between warmup and measurement")
+    stats = parser.add_mutually_exclusive_group()
+    stats.add_argument("--auto-ids", action="store_true",
+                       help="leave pggql registry statistics to PostgreSQL, skipping the initial manual vacuum/analyze")
+    stats.add_argument("--analyze-ids", action="store_true",
+                       help="refresh pggql registry statistics between warmup and measurement")
     parser.add_argument("--pggql-edge-indexes", choices=("off", "covering-paths"), default="off",
                         help="add the two SNB covering-path indexes to the pggql fixture only")
     args = parser.parse_args()
@@ -49,7 +52,8 @@ def main():
         parser.error("the rls workload requires pggql")
     if args.pggql_edge_indexes != "off" and "pggql" not in args.engines:
         parser.error("--pggql-edge-indexes covering-paths requires the pggql engine")
-    for enabled, flag in ((args.profile, "--profile"), (args.analyze_ids, "--analyze-ids")):
+    for enabled, flag in ((args.profile, "--profile"), (args.analyze_ids, "--analyze-ids"),
+                          (args.auto_ids, "--auto-ids")):
         if enabled and (args.engines != ["pggql"] or args.workloads != ["write"]):
             parser.error(f"{flag} requires --engines pggql --workloads write")
     container = os.environ.get("CONTAINER", "container")
@@ -77,6 +81,8 @@ def main():
             env = []
             if args.profile:
                 env += ["--env", "PG_TEST_TX_PROFILE=1"]
+            if args.auto_ids:
+                env += ["--env", "PG_TEST_TX_AUTO_IDS=1"]
             if args.analyze_ids:
                 env += ["--env", "PG_TEST_TX_ANALYZE_IDS=1"]
             if covering_paths:
@@ -90,6 +96,7 @@ def main():
                 print(f"# case={engine}/{workload}/{clients} image={image} digest={digest} "
                       f"cpus={args.cpus} memory={args.memory} warmup={args.warmup} samples={args.samples}"
                       f"{' profile=on' if args.profile else ''}{' analyze_ids=on' if args.analyze_ids else ''}"
+                      f"{' auto_ids=on' if args.auto_ids else ''}"
                       f"{' edge_indexes=covering-paths' if covering_paths else ''}",
                       flush=True)
                 subprocess.run(cmd + [str(clients), workload, str(args.warmup), str(args.samples), engine],

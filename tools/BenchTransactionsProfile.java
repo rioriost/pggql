@@ -135,7 +135,8 @@ final class BenchTransactionsProfile implements AutoCloseable {
         System.out.printf(Locale.ROOT, "profile_wal,%.0f,%.3f,%.0f,%.3f%n", wal[0] - walStart[0],
                 wal[1] - walStart[1], wal[2] - walStart[2], wal[3] - walStart[3]);
         try (var stmt = monitor.createStatement(); var rs = stmt.executeQuery("""
-                SELECT toplevel, calls, total_exec_time, mean_exec_time, wal_bytes, query
+                SELECT toplevel, calls, total_exec_time, mean_exec_time, wal_bytes, query,
+                       shared_blks_hit, shared_blks_read, queryid
                 FROM (
                     SELECT *, row_number() OVER (PARTITION BY toplevel ORDER BY total_exec_time DESC, queryid) AS rank
                     FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
@@ -144,11 +145,15 @@ final class BenchTransactionsProfile implements AutoCloseable {
                                      AND strpos(query, 'FOR KEY SHARE') > 0)
                 ORDER BY toplevel DESC, rank
                 """)) {
+            System.out.println("# profile_sql_blocks,scope,calls,shared_blks_hit,shared_blks_read,queryid,sql");
             while (rs.next()) {
+                String scope = rs.getBoolean(1) ? "top" : "nested";
+                long calls = rs.getLong(2);
                 String query = rs.getString(6).replaceAll("\\s+", " ").replace("\"", "\"\"");
                 System.out.printf(Locale.ROOT, "profile_sql,%s,%d,%.3f,%.4f,%s,\"%s\"%n",
-                        rs.getBoolean(1) ? "top" : "nested", rs.getLong(2), rs.getDouble(3),
-                        rs.getDouble(4), rs.getBigDecimal(5).toPlainString(), query);
+                        scope, calls, rs.getDouble(3), rs.getDouble(4), rs.getBigDecimal(5).toPlainString(), query);
+                System.out.printf(Locale.ROOT, "profile_sql_blocks,%s,%d,%d,%d,%d,\"%s\"%n",
+                        scope, calls, rs.getLong(7), rs.getLong(8), rs.getLong(9), query);
             }
         }
     }

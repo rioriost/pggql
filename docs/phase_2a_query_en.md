@@ -99,9 +99,11 @@ not an inner query.
 ## SELECT
 
 `SELECT` (§14.12) is a focused query and requires optional feature `GQ01`
-under §14.3. Without `FROM`, it evaluates each incoming row like an ungrouped
-`RETURN`. Standalone execution starts with one row. An empty working table
-after `NEXT` produces no rows. A nested `EXISTS { ... }` may also use `SELECT`.
+under §14.3. A standalone `SELECT` without `FROM` starts with one row.
+By default, `NEXT SELECT COUNT(*) AS hits` counts rows from the previous
+statement and returns a single zero for empty input. With
+`pg_gql.legacy_select_grouping = off`, it returns one `1` per input row
+and no rows for empty input. A nested `EXISTS { ... }` may also use `SELECT`.
 A bare binding can use its own name. Other expressions require `AS`, and
 aliases must be unique.
 
@@ -165,8 +167,18 @@ aggregate recovers the scalar type if the original expression determines
 it. Specify a type for a dynamic numeric graph property, as in
 `SUM(CAST(n.i AS INT))`.
 
-For `SELECT ... FROM`, omitting `GROUP BY` and writing `GROUP BY ()`
-both leave the first `RETURN` ungrouped (§14.12 SR 12b, 21 and 27b).
+By default, `pg_gql.legacy_select_grouping` is on for both `gql.request`
+and `gql.query`. This keeps the grouping behavior of 1.0.0. A vertical
+aggregate in `SELECT ... FROM` groups by the other items if `GROUP BY`
+is omitted. With no such items, or with `GROUP BY ()`, it aggregates the
+whole input. For example, `SELECT COUNT(*) AS hits FROM gr MATCH (n)`
+returns a single row with `3` for three matches or `0` for no matches.
+This setting is independent of `pg_gql.legacy_return_grouping`.
+
+To use the ISO grouping rules within a transaction, run
+`SET LOCAL pg_gql.legacy_select_grouping = off`. In this mode, omitting
+`GROUP BY` and writing `GROUP BY ()` in `SELECT ... FROM` both leave
+the first `RETURN` ungrouped (§14.12 SR 12b, 21 and 27b).
 Each input row supplies a unit table. With three matches,
 `SELECT COUNT(*) AS hits FROM gr MATCH (n)` returns three rows containing
 `1`. With no matches it returns no rows. An unmatched `OPTIONAL MATCH`
@@ -184,13 +196,7 @@ Without grouping keys, sort by a projected alias or an expression without
 direct input references. For a quantified path, project `COUNT(e.x) AS hops`
 and use `ORDER BY hops`. See the [regression tests](../test/sql/query_select_grouping.sql).
 
-For compatibility, `SET LOCAL pg_gql.legacy_select_grouping = on` restores
-whole-input aggregation, implicit keys from the other items and a global
-`GROUP BY ()` for both `gql.request` and `gql.query`. It also restores the
-previous sort-key scope. The default is off. This setting is independent of
-`pg_gql.legacy_return_grouping` and leaves `SELECT` without `FROM` unchanged.
-
-By default, an aggregating `SELECT DISTINCT ... FROM` removes duplicates
+With the setting off, an aggregating `SELECT DISTINCT ... FROM` removes duplicates
 twice. The first key includes grouping keys, aggregating items, aggregating
 sort expressions and the truth value of `HAVING`. After filtering, only
 output columns determine duplicates. Reusing an outer typed node or edge
@@ -211,14 +217,14 @@ With ordinary `SELECT` or `SELECT ALL`, the query
 `SELECT n.age+1 AS age FROM gr MATCH (n) ORDER BY age+n.score DESC`
 returns only `age` as `gql.property_scalar`. If an alias shares an input
 name, a bare key prefers the alias and a compound expression prefers
-the input. With `GROUP BY age` and `COUNT(*) AS c`, the default rules
+the input. With `GROUP BY age` and `COUNT(*) AS c`, the ISO rules
 accept `ORDER BY c` and `ORDER BY age+1`. Both `ORDER BY c+1` and
 `ORDER BY (c)` raise `42803`. Grouping prefers an input over a conflicting
 alias. With `SELECT -i AS i, COUNT(*) AS c` and `GROUP BY i`, a bare
 `ORDER BY i` sorts on the output, while `ORDER BY (i)` uses the input.
 Grouping by a new alias or an expression and explicit nonempty grouping
-without an aggregating item remain extensions. The legacy option restores
-alias-first grouping. See the [regression cases](../test/sql/query_select_distinct.sql).
+without an aggregating item remain extensions. The default compatibility setting retains
+alias-first grouping and the previous sort-key scope. See the [regression cases](../test/sql/query_select_distinct.sql).
 
 `FROM` can instead use one graph-prefixed `{ [MATCH ...] RETURN ... }`
 subquery with fixed, non-selective patterns, or a focused `{ SELECT ... }`

@@ -95,8 +95,10 @@ SQL の NULL となる。型変換や対応済みのスカラー演算子は、�
 ## SELECT
 
 `SELECT`（§14.12）はグラフを指定する形式に分類され、§14.3 の任意機能 `GQ01` が必要。
-`FROM` を省くと、グループ化しない `RETURN` と同じく入力行ごとに評価する。
-単独なら初期入力は1行。`NEXT` で受け取った作業表が空なら結果も空になる。
+`FROM` のない単独の `SELECT` は 1 行の入力で始まる。
+`NEXT SELECT COUNT(*) AS hits` は、既定では前の文から受け取った行数を返す。
+空入力なら `0` を 1 行返す。`pg_gql.legacy_select_grouping = off` の場合は
+入力の各行に対して `1` を返し、空入力なら結果も空になる。
 `EXISTS { ... }` の中でも使える。束縛名だけを指定した場合はその名前を別名にできる。
 その他の式には `AS` が必要で、別名は重複できない。
 
@@ -152,7 +154,16 @@ SELECT v FROM gql.request('SELECT SUM(1)+1 AS v') AS t(v numeric);
 集約時にその型に変換する。型が動的なグラフの数値プロパティには
 `SUM(CAST(n.i AS INT))` のように型を明示する。
 
-既定では `SELECT ... FROM` で `GROUP BY` を省略した場合も `GROUP BY ()` と書いた場合も、
+`gql.request` と `gql.query` は、1.0.0 との互換性を保つため、
+`pg_gql.legacy_select_grouping` の既定値を on としている。
+縦方向集約を含む `SELECT ... FROM` で `GROUP BY` を省略すると、ほかの項目を
+暗黙のキーにする。キーがない場合と `GROUP BY ()` を指定した場合は入力全体を集約する。
+例えば `SELECT COUNT(*) AS hits FROM gr MATCH (n)` は 3 件の一致で `3` を 1 行、
+一致がなければ `0` を 1 行返す。この設定は `pg_gql.legacy_return_grouping` とは独立している。
+
+トランザクション内で `SET LOCAL pg_gql.legacy_select_grouping = off` を実行すると、
+ISO GQL のグループ化規則を使える。この場合、`SELECT ... FROM` で
+`GROUP BY` を省略した場合も `GROUP BY ()` と書いた場合も、
 先頭の `RETURN` にグループ化句は付かない（§14.12 SR 12b、21、27b）。
 入力の各行が単位表を作る。`SELECT COUNT(*) AS hits FROM gr MATCH (n)` は
 3 件の一致で `1` を 3 行、一致がなければ 0 行を返す。`OPTIONAL MATCH` で
@@ -168,12 +179,7 @@ NULL 補完された 1 行は数える。空入力でも 0 を含む合計 1 行
 量指定経路では `COUNT(e.x) AS hops` を射影して `ORDER BY hops` を指定できる。
 [回帰テスト](../test/sql/query_select_grouping.sql)に具体例がある。
 
-`SET LOCAL pg_gql.legacy_select_grouping = on` は、入力全体の集約、ほかの項目を
-暗黙のキーにする集約、`GROUP BY ()` の全体集約、従来のソートキーの参照範囲を
-`gql.request` と `gql.query` の両方で復元する。既定は off。
-`pg_gql.legacy_return_grouping` とは独立し、FROM のない SELECT には影響しない。
-
-既定の集約項目付き `SELECT DISTINCT ... FROM` は 2 回重複を除く。
+互換設定が off のとき、集約項目付き `SELECT DISTINCT ... FROM` は 2 回重複を除く。
 最初はグループ化キー、集約項目、集約を含む整列式と `HAVING` の真理値を使い、
 条件を通した後は出力列だけを使う。外側の型付きノードや辺を相関した
 `EXISTS` の中で同名で照合すると、同一要素だけが一致する。最終射影の相関式にも
@@ -190,12 +196,12 @@ SQL の列型は順に `gql.typed_node_value`、`gql.typed_edge_value`、`gql.pr
 `SELECT n.age+1 AS age FROM gr MATCH (n) ORDER BY age+n.score DESC`
 は `age` だけを `gql.property_scalar` で返す。同名の入力があるときは、
 単独のキーで出力の別名を、複合式の中で入力を優先する。
-`GROUP BY age` で `COUNT(*) AS c` を返す場合、既定では
+`GROUP BY age` で `COUNT(*) AS c` を返す場合、ISO GQL の規則では
 `ORDER BY c` と `ORDER BY age+1` が使える。`ORDER BY c+1` と `ORDER BY (c)` は `42803` になる。
-`GROUP BY` は既定で同名の入力を優先する。例えば `SELECT -i AS i, COUNT(*) AS c`
+このとき `GROUP BY` は同名の入力を優先する。例えば `SELECT -i AS i, COUNT(*) AS c`
 で `GROUP BY i` を使うと、`ORDER BY i` は出力を、`ORDER BY (i)` は入力を指す。
 入力にない別名や式でのグループ化、集約項目のない明示グループ化は拡張として残している。
-従来の別名優先は `pg_gql.legacy_select_grouping` で選べる。
+既定の互換設定では、従来どおり別名を優先し、ソートキーの参照範囲も維持する。
 [§14.12 の条項別確認](iso_select_ja.md)と
 [適用範囲と規格の解釈](iso_types_ja.md#select-distinct-と型付き射影)を参照。
 

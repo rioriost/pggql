@@ -6,7 +6,7 @@
 
 ## Release on GitHub
 
-1. Review the [upgrade notes](../README.md#updating-existing-databases-to-101) and [changelog](../CHANGELOG.md), especially the change to SELECT grouping. Confirm the release version and date in the changelog and [citation metadata](../CITATION.cff) before tagging.
+1. Review the [upgrade notes](../README.md#updating-existing-databases-to-101) and [changelog](../CHANGELOG.md), including SELECT grouping compatibility. Keep the version in [CITATION.cff](../CITATION.cff) aligned with `META.json`. While the date is undecided, omit `date-released` and keep the changes under `## [Unreleased]`. Before tagging, add `date-released` and move the changes to `## [1.0.1] - YYYY-MM-DD` using the same date. The tag workflow checks these fields in the ZIP before publishing.
 2. Verify that CI, Security Audit and Release Gate succeeded on the exact commit to be tagged. Check the Clang and CodeQL counts in the audit log. A manual run on a branch skips publication.
 3. Use **`pggql-1.0.1`** as the sole release tag for this version. The Debian download links, source archives and announcement below use that name. Pushing the tag triggers [Release Gate](../.github/workflows/release.yml), which publishes the GitHub release after validation.
 4. After publication, check the tag's commit and download the release assets from a clean checkout of that tag. Verify the checksums and the contents of the PGXN ZIP before redistributing it.
@@ -22,7 +22,7 @@ do
     curl -fLO "$base/$asset.sha256"
     sha256sum -c "$asset.sha256"
 done
-python3 tools/check-distribution.py "$tag.zip" 1.0.1
+python3 tools/check-distribution.py "$tag.zip" 1.0.1 --release
 ```
 
 ## Verify Docker Hub publication

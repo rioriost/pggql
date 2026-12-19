@@ -2384,6 +2384,14 @@ BEGIN
             MATCH (n) RETURN COALESCE(MIN(n.s || '\u0000'), '\u00FF') AS payload
         $gql$) AS q(payload gql.property_scalar), LATERAL gql.unpack_property_scalar(q.payload) AS s),
         'framed unit extrema compose with conditionals and retain one result per input';
+    ASSERT (SELECT count(*) = 1 AND bool_and(s.utf8 = decode('5a00', 'hex'))
+        FROM gql.query(g, $gql$
+            SELECT MIN(x) AS least
+            FROM CURRENT_GRAPH { MATCH (n) RETURN n.s || '\u0000' AS x }
+            HAVING MIN(x) = 'Z\u0000'
+        $gql$) AS q(least gql.property_scalar), LATERAL gql.unpack_property_scalar(q.least) AS s),
+        'default SELECT keeps extrema comparisons framed in HAVING';
+    SET LOCAL pg_gql.legacy_select_grouping = off;
     ASSERT (SELECT count(*) = 2 AND bool_and(s.utf8 = decode('5a00', 'hex'))
         FROM gql.query(g, $gql$
             SELECT MIN(x) AS least
@@ -2391,6 +2399,7 @@ BEGIN
             HAVING MIN(x) = 'Z\u0000'
         $gql$) AS q(least gql.property_scalar), LATERAL gql.unpack_property_scalar(q.least) AS s),
         'focused SELECT keeps extrema comparisons framed in HAVING';
+    SET LOCAL pg_gql.legacy_select_grouping = on;
     ASSERT (SELECT row_count = 4 AND absent = 1 AND valid = 3
             FROM (SELECT count(*) AS row_count, count(*) FILTER (WHERE absent) AS absent,
                          count(*) FILTER (WHERE least = raw AND greatest = raw) AS valid
@@ -4505,7 +4514,7 @@ BEGIN
         FROM CURRENT_GRAPH { OPTIONAL MATCH p = (n:Missing) RETURN n, p }
         WHERE n IS NULL AND p IS NULL
         $gql$) AS t(hits bigint, present bigint)), 'outer predicates see an optional source null extension';
-    ASSERT (SELECT count(*) = 0 FROM gql.query(g, $gql$
+    ASSERT (SELECT hits = 0 FROM gql.query(g, $gql$
         SELECT COUNT(*) AS hits FROM CURRENT_GRAPH { MATCH (n:Missing) RETURN n }
         $gql$) AS t(hits bigint)), 'empty subquery input is not the unit input';
     ASSERT NOT EXISTS (SELECT FROM gql.query(g, $gql$

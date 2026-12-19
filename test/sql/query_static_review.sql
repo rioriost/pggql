@@ -49,6 +49,7 @@ DO $plan_tail$
 DECLARE
     args gql.parameter[];
 BEGIN
+    SET LOCAL pg_gql.legacy_select_grouping = off;
     PERFORM gql.request('CREATE GRAPH review_plan_tail ANY');
     PERFORM gql.request('USE review_plan_tail INSERT
         (:S {i:1})-[:R {x:1}]->(:M {i:2})-[:R {x:2}]->(:T {i:3})');
@@ -131,6 +132,7 @@ BEGIN
         FROM gql.request('RETURN CURRENT_GRAPH AS g, TABLE $u AS v') AS t(g jsonb,v jsonb));
     PERFORM gql.request('SESSION RESET ALL CHARACTERISTICS');
 
+    SET LOCAL pg_gql.legacy_select_grouping = off;
     -- Delay GROUP BY alias classification until the enclosing FROM is known.
     ASSERT EXISTS (SELECT FROM gql.flag(
         'SELECT x FROM { SELECT m.x AS x FROM review_q MATCH (m) GROUP BY x }')

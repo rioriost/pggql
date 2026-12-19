@@ -16,6 +16,8 @@ DECLARE
     path text := ' FROM gr MATCH (a:S)-[e:R]->{1,2}(b)';
     source text;
     suffix text;
+    next_count text := 'USE gr MATCH (n) RETURN 1 AS x NEXT SELECT COUNT(*) AS v';
+    next_empty text := 'USE gr MATCH (n:Missing) RETURN 1 AS x NEXT SELECT COUNT(*) AS v';
     implicit_flag text := 'PGGQL_SELECT_IMPLICIT_GROUPING';
     empty_flag text := 'PGGQL_SELECT_EMPTY_GROUPING';
 BEGIN
@@ -23,6 +25,29 @@ BEGIN
     PERFORM gql.request('USE gr INSERT (:S {i:1})-[:R {x:1}]->(:M {i:2})-[:R {x:2}]->(:T {i:3})');
     PERFORM gql.request('USE gr MATCH (a:S),(b:T) INSERT (a)-[:R {x:9}]->(b)');
 
+    -- A fresh installation or an upgrade from 1.0.0 must preserve totals
+    -- without requiring a SET in each client, including the empty result.
+    ASSERT current_setting('pg_gql.legacy_select_grouping') = 'on';
+    FOR suffix IN VALUES (''), (' GROUP BY ()')
+    LOOP
+        source := 'SELECT COUNT(*) AS v' || q || suffix;
+        ASSERT ARRAY(SELECT v FROM gql.request(source) AS t(v bigint)) = ARRAY[3]::bigint[];
+        ASSERT ARRAY(SELECT v FROM gql.query(NULL,source) AS t(v bigint)) = ARRAY[3]::bigint[];
+        source := 'SELECT COUNT(*) AS v' || q || ' WHERE FALSE' || suffix;
+        ASSERT ARRAY(SELECT v FROM gql.request(source) AS t(v bigint)) = ARRAY[0]::bigint[];
+        ASSERT ARRAY(SELECT v FROM gql.query(NULL,source) AS t(v bigint)) = ARRAY[0]::bigint[];
+    END LOOP;
+
+    ASSERT ARRAY(SELECT v FROM gql.request(next_count) AS t(v bigint)) = ARRAY[3]::bigint[];
+    ASSERT ARRAY(SELECT v FROM gql.request(next_empty) AS t(v bigint)) = ARRAY[0]::bigint[];
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(next_count) WHERE feature_id=implicit_flag)
+        = ARRAY[strpos(next_count,'SELECT')];
+    ASSERT NOT EXISTS (SELECT FROM gql.flag('SELECT COUNT(*) AS v') WHERE feature_id=implicit_flag);
+
+    SET LOCAL pg_gql.legacy_select_grouping = off;
+    ASSERT ARRAY(SELECT v FROM gql.request(next_count) AS t(v bigint)) = ARRAY[1,1,1]::bigint[];
+    ASSERT NOT EXISTS (SELECT FROM gql.request(next_empty) AS t(v bigint));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(next_count) WHERE feature_id=implicit_flag);
     FOR suffix IN VALUES (''), (' GROUP BY ()')
     LOOP
         source := 'SELECT COUNT(*) AS v' || q || suffix;
@@ -155,11 +180,22 @@ BEGIN
         WHERE feature_id=implicit_flag) = ARRAY[1];
     ASSERT ARRAY(SELECT v FROM gql.query('gr','MATCH (n) RETURN COUNT(*) AS v') AS t(v bigint))
         = ARRAY[1,1,1]::bigint[];
-    ASSERT ARRAY(SELECT v FROM gql.request('USE gr MATCH (n) RETURN 1 AS x NEXT SELECT COUNT(*) AS v')
-        AS t(v bigint)) = ARRAY[1,1,1]::bigint[];
+    ASSERT ARRAY(SELECT v FROM gql.request(next_count) AS t(v bigint)) = ARRAY[3]::bigint[];
     SET LOCAL pg_gql.legacy_select_grouping = off;
     ASSERT ARRAY(SELECT v FROM gql.request('SELECT COUNT(*) AS v' || q) AS t(v bigint))
         = ARRAY[1,1,1]::bigint[];
+END $$;
+
+-- Both transaction-local changes and a session RESET restore the default.
+DO $$
+BEGIN
+    ASSERT current_setting('pg_gql.legacy_select_grouping') = 'on';
+    SET pg_gql.legacy_select_grouping = off;
+    ASSERT ARRAY(SELECT v FROM gql.request('SELECT COUNT(*) AS v FROM gr MATCH (n)') AS t(v bigint))
+        = ARRAY[1,1,1]::bigint[];
+    RESET pg_gql.legacy_select_grouping;
+    ASSERT ARRAY(SELECT v FROM gql.request('SELECT COUNT(*) AS v FROM gr MATCH (n)') AS t(v bigint))
+        = ARRAY[3]::bigint[];
     PERFORM gql.request('DROP GRAPH gr');
 END $$;
 DROP EXTENSION pg_gql;

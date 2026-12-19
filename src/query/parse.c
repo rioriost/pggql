@@ -13603,6 +13603,11 @@ parse_select(GqlParser *parser, GqlQuery *query)
 		if (query->return_star_position != 0)
 			parse_error(parser, ERRCODE_SYNTAX_ERROR, "GQL SELECT * requires FROM");
 		inspect_return_aggregates(parser, query, start);
+		/* NEXT supplies projected columns, never a local group variable.
+		 * An aggregate here can group multiple rows unlike a lone SELECT. */
+		if (parser->flags != NULL && query->next_input && gql_legacy_select_grouping &&
+			query->grouping == GQL_GROUP_IMPLICIT)
+			flag_feature(parser, "PGGQL_SELECT_IMPLICIT_GROUPING", start);
 		check_legacy_filter_limit(parser, first_filter);
 		return;
 	}

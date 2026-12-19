@@ -21,6 +21,7 @@ final class BenchTransactionsPg implements BenchTransactions.Store {
     private static final String TABLES = "tx_bench.nodes, tx_bench.edges, tx_bench._ids, tx_bench._adj_delta";
     private final boolean age;
     private final boolean profiling = "1".equals(System.getenv("PG_TEST_TX_PROFILE"));
+    private final boolean autoIds = "1".equals(System.getenv("PG_TEST_TX_AUTO_IDS"));
     private final boolean analyzeIds = "1".equals(System.getenv("PG_TEST_TX_ANALYZE_IDS"));
     private final boolean coveringPaths = "1".equals(System.getenv("PG_TEST_TX_COVERING_PATHS"));
     private BenchTransactionsProfile profile;
@@ -124,7 +125,17 @@ final class BenchTransactionsPg implements BenchTransactions.Store {
                             CREATE POLICY tenant_edges ON tx_bench.edges USING (properties->>'owner' = current_user);
                             """);
                 }
-                exec(c, "VACUUM (ANALYZE) " + TABLES);
+                // The compatibility workload analyzes the tiny ID registry up front.
+                // Leave it untouched in the automatic-statistics control, as a new
+                // graph would be. VACUUM alone would also set its row estimate.
+                if (autoIds) {
+                    exec(c, "VACUUM (ANALYZE) tx_bench.nodes, tx_bench.edges, tx_bench._adj_delta");
+                    String rows = scalar(c, "SELECT reltuples FROM pg_class WHERE oid='tx_bench._ids'::regclass");
+                    if (Double.parseDouble(rows) != -1)
+                        throw new IllegalStateException("The new ID registry already has a row estimate: " + rows);
+                } else {
+                    exec(c, "VACUUM (ANALYZE) " + TABLES);
+                }
             }
         }
     }

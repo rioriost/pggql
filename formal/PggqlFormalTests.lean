@@ -1322,6 +1322,7 @@ SELECT gql.request('USE lean_typed MATCH (s:S),(t:T) INSERT (s)-[:R {x:9}]->(t)'
   emitBagComparison ("USE lean_typed MATCH (a:S)-[e:R]->{1,2}(b:T) " ++
     "RETURN SUM(CAST(e.x AS INT))+COUNT(e.x) AS h NEXT RETURN SUM(h) AS v GROUP BY ()")
     "v numeric" "v::text" [toString total] (request := true)
+  IO.println "SET pg_gql.legacy_select_grouping = off;"
   let selectCounts := "USE lean_typed SELECT SUM(h) AS v FROM { SELECT COUNT(e.x) AS h " ++
     "FROM CURRENT_GRAPH MATCH (a:S)-[e:R]->{1,2}(b:T) }"
   let source := " FROM CURRENT_GRAPH MATCH (a:S)-[e:R]->{1,2}(b:T)"

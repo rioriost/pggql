@@ -36,12 +36,20 @@ TAP_TESTS = 1
 PROVE_TESTS = test/t/*.pl
 
 PG_CONFIG ?= pg_config
-HARDEN_CFLAGS ?= -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wformat -Wformat-security -Wshadow -Wunused -Wunused-parameter
+HARDEN_CFLAGS ?= -fstack-protector-strong -Wformat -Wformat-security -Wshadow -Wunused -Wunused-parameter
 PG_CPPFLAGS += -isystem $(shell $(PG_CONFIG) --includedir-server)
 PG_CFLAGS += $(HARDEN_CFLAGS)
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 SHLIB_LINK += $(ICU_LIBS)
 include $(PGXS)
+
+# PGXS imports the server's CPPFLAGS and CFLAGS, which may already select a
+# fortify level. Respect explicit -D/-U options and custom HARDEN_CFLAGS.
+ifeq ($(origin HARDEN_CFLAGS),file)
+ifeq ($(findstring _FORTIFY_SOURCE,$(CFLAGS) $(CPPFLAGS)),)
+override CFLAGS += -D_FORTIFY_SOURCE=2
+endif
+endif
 
 src/adjacency.o src/adjacency.bc: src/adjacency_varint.h
 src/record.o src/record.bc test/record.o test/record.bc: src/record.h

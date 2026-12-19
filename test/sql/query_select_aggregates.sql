@@ -7,6 +7,7 @@ SET client_min_messages = error;
 SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
+SET pg_gql.legacy_select_grouping = off;
 
 DO $$
 DECLARE
@@ -43,7 +44,7 @@ BEGIN
     ASSERT (SELECT v = 6 FROM gql.request(
         'SELECT COUNT(x)+SUM(x) AS v FROM { SELECT 1 AS x FROM gr MATCH (n) }') AS t(v numeric));
     ASSERT ARRAY(SELECT v FROM gql.request(
-        'USE gr MATCH (n) RETURN 1 AS x NEXT SELECT SUM(x)+1 AS v') AS t(v numeric)) = ARRAY[2,2,2]::numeric[];
+        'USE gr MATCH (n) RETURN 1 AS x NEXT SELECT SUM(x)+1 AS v') AS t(v numeric)) = ARRAY[4]::numeric[];
     ASSERT (SELECT count(*) = 1 AND bool_and(v IS NULL) FROM gql.request(
         'SELECT SUM(x)+1 AS v FROM { SELECT 1 AS x FROM gr MATCH (n:Missing) }') AS t(v numeric));
     ASSERT (SELECT v = 5 FROM gql.request(

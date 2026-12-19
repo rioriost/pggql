@@ -1434,7 +1434,7 @@ BEGIN
     ASSERT (SELECT present FROM gql.query(other,
         'RETURN EXISTS { SELECT n FROM /' || name || ' MATCH (n:Tag) }')
         AS t(present boolean)), 'nested SELECT can use a nonempty named graph from an empty ambient graph';
-    ASSERT (SELECT count(*) = 0 FROM gql.query(other,
+    ASSERT (SELECT hits = 0 FROM gql.query(other,
         'SELECT COUNT(*) AS hits FROM /' || name || ' MATCH (), CURRENT_GRAPH MATCH ()')
         AS t(hits bigint)), 'each SELECT source uses its own graph';
     PERFORM FROM gql.execute(g, 'MATCH (n:Tag) INSERT (n)-[:Link {side: ''named''}]->(n)')
@@ -1514,7 +1514,7 @@ BEGIN
             WHERE p <> q AND GRAPH_ID(a) = GRAPH_ID(b)')
         AS t(a gql.node_value, b gql.node_value, nodes gql.node_value[], edge_path gql.path_value)),
         'colliding graph-local IDs do not erase node or path provenance';
-    ASSERT (SELECT count(*) = 0 FROM gql.query('long_copy',
+    ASSERT (SELECT hits = 0 FROM gql.query('long_copy',
         'SELECT COUNT(*) AS hits FROM /' || name || ' MATCH (a), CURRENT_GRAPH MATCH (a)')
         AS t(hits bigint)), 'the same binding cannot join colliding IDs from different graphs';
     ASSERT (SELECT (a).graph = g AND missing
@@ -7418,7 +7418,7 @@ BEGIN
         AS t(has_directed boolean, has_link boolean));
     ASSERT (SELECT (e).id IS NULL FROM gql.query(g,
         'MATCH (a:`Right`) OPTIONAL MATCH (a)-[e:Link]->() RETURN e') AS t(e gql.typed_edge_value));
-    ASSERT (SELECT count(*) = 3 AND bool_and(n = 1) FROM gql.query(NULL,
+    ASSERT (SELECT n = 3 FROM gql.query(NULL,
         'SELECT COUNT(*) AS n FROM /orientation_graph
          MATCH ()-[e WHERE NOT EXISTS { SELECT 1 AS one FROM CURRENT_GRAPH MATCH ()-[e]->() }]-()')
         AS t(n bigint)), 'explicit and inherited graph selection retain orientation';

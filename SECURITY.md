@@ -1,14 +1,15 @@
 # Security Policy
 
-## Supported Versions
+## Versions and security reports
 
-| Version | PostgreSQL Versions | Status |
+| Version | PostgreSQL versions | Status |
 | :--- | :--- | :--- |
+| `1.0.x` | PostgreSQL 18.7+, PostgreSQL 19.0+ | Report issues in tagged releases and release candidates using the private channel below. |
 | `0.1.x` | PostgreSQL 18.7+, PostgreSQL 19.0+ | Actively supported |
 
-For reports about newer builds, distinguish the published `pggql-1.0.0` tag
-from the `1.0.1` release candidate. The `main` branch can change between
-releases. Identify a branch build by its exact commit and include the
+For reports about 1.0.x, specify the published tag (for example,
+`pggql-1.0.0`) or the exact commit of a candidate or branch build.
+Several builds can share the same version number. Include both the
 installed SQL and library versions from the affected database.
 
 ```sql
@@ -52,4 +53,5 @@ We aim to acknowledge reports within **48 hours** and provide a remediation plan
 
 4. **Memory safety and compiler hardening**
    - [Frama-C WP](formal/frama-c/README.md) checks the write footprint, cursor and termination of the adjacency `put_varint` encoder under its stated preconditions. [CBMC](formal/cbmc/README.md) checks the encoder against a nine-byte buffer for inputs from zero through `INT64_MAX`.
-   - Default PGXS builds enable `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2` and `-Wformat-security`. The [Security Audit workflow](.github/workflows/security.yml) runs GCC and Clang warning checks, Clang Static Analyzer via `scan-build`, and CodeQL on pushes and pull requests targeting `main`, on a schedule and on manual dispatch. Review the diagnostic counts in each job summary even when the job succeeds.
+   - Default PGXS builds enable `-fstack-protector-strong` and `-Wformat-security`. They preserve the server or caller's `_FORTIFY_SOURCE` setting and default to level 2 when no setting is present. Explicit `HARDEN_CFLAGS` replace the project's defaults.
+   - The [Security Audit workflow](.github/workflows/security.yml) runs GCC and Clang warning checks, Clang Static Analyzer via `scan-build`, and CodeQL on pushes and pull requests targeting `main`, on a schedule and on manual dispatch. Review the diagnostic counts in each job summary even when the job succeeds.

@@ -240,7 +240,7 @@ WHERE refclassid = 'pg_catalog.pg_proc'::pg_catalog.regclass
 
 `ALTER EXTENSION` では既存の整数・正確数のパック関数に設定した権限、コスト、関数ごとの設定を保持します。別のデータベースに `pg_dump` から復元する場合は、拡張に含まれる関数の個別設定とコメントを別途記録し、復元後に再適用してください。
 
-更新時には GQL の `SELECT ... FROM` を使った集約をご確認ください。`GROUP BY` を省略した場合と `GROUP BY ()` を指定した場合、既定では入力行ごとに集約します。合計を 1 行で得るには、`MATCH` に続けて `RETURN COUNT(*) AS hits GROUP BY ()` を使います。トランザクション内で `SET LOCAL pg_gql.legacy_select_grouping = on` を指定すると[従来の動作](docs/phase_2a_query_ja.md)に戻せます。
+GQL の `SELECT` は、`NEXT` の後も含め、既定で 1.0.0 の集約動作を維持します。例えば `SELECT COUNT(*) AS hits FROM g MATCH (n)` は全体の件数を1行で返し、入力が空なら 0 を返します。`GROUP BY ()` を付けても同じです。トランザクション内で `SET LOCAL pg_gql.legacy_select_grouping = off` を指定すると入力行ごとの集約になり、ノードが2件なら 1 が2行、0件なら結果は0行になります。[SELECT の集約設定](docs/phase_2a_query_ja.md)は RETURN の設定とは独立しています。入力行ごとのモードでは、別名の参照範囲と二段階の DISTINCT も検査します。
 
 `gql.request` を含むトランザクションは PostgreSQL 側で制御します。削除、経路の分岐、グラフのコピーには[実行上の制限](docs/phase_2_features_ja.md#write-safety)があります。
 

@@ -240,7 +240,7 @@ Keep intentional floating-point calls. For unintended conversions, recreate the 
 
 `ALTER EXTENSION` preserves privileges, cost and per-function settings on existing integer and numeric packing functions. Before restoring a `pg_dump` into a separate database, record custom settings and comments on extension member functions and reapply them after restore.
 
-Check existing GQL `SELECT ... FROM` aggregations when upgrading. With an omitted `GROUP BY` or `GROUP BY ()`, the default now evaluates aggregates per input row. Use `RETURN COUNT(*) AS hits GROUP BY ()` after `MATCH` for a single total. `SET LOCAL pg_gql.legacy_select_grouping = on` restores the [previous behavior](docs/phase_2a_query_en.md) within a transaction.
+GQL `SELECT` retains the 1.0.0 grouping defaults, including after `NEXT`. For example, `SELECT COUNT(*) AS hits FROM g MATCH (n)` returns one total, including zero on empty input. The same applies with `GROUP BY ()`. To evaluate the aggregate once per input row, use `SET LOCAL pg_gql.legacy_select_grouping = off` in a transaction. With two nodes this gives two rows of 1, and with no nodes it gives no rows. [SELECT grouping](docs/phase_2a_query_en.md) is independent of the RETURN setting. The per-row mode also enables the stricter alias scope and two-stage DISTINCT checks.
 
 Use PostgreSQL transaction commands around calls to `gql.request`. See the [execution limits](docs/phase_2_features_en.md#write-safety) for DELETE, path alternatives and graph copies.
 

@@ -7,6 +7,7 @@ SET client_min_messages = error;
 SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
+SET pg_gql.legacy_select_grouping = off;
 
 -- §14.12 SR 27b, §14.10 SR 4c. The last projection determines the
 -- DISTINCT key. A computed sort key must not affect the result arity.

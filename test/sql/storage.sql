@@ -153,5 +153,68 @@ SELECT gql.drop_graph('quoted"; --');
 SELECT gql.drop_graph('renamed');
 SELECT gql.drop_graph('native');
 DROP SCHEMA gql_reference CASCADE;
+\set ECHO none
+\set ON_ERROR_STOP 1
+SET plpgsql.check_asserts = on;
+-- The append-only ID registry grows even if the live graph stays small.
+-- Check the maintenance policy and integrity across a statistics refresh
+-- without depending on elapsed time, autoanalyze timing or the chosen plan.
+DO $$
+BEGIN
+    PERFORM gql.create_graph('registry_growth');
+    ASSERT (SELECT array_agg(relname::text)
+            FROM pg_class WHERE relnamespace = 'registry_growth'::regnamespace
+            AND 'autovacuum_analyze_threshold=1000' = ANY(reloptions)) = ARRAY['_ids'];
+    PERFORM gql.create_node('registry_growth') FROM generate_series(1, 2);
+END;
+$$;
+ANALYZE registry_growth._ids;
+DO $$
+DECLARE
+    node_id gql.graphid;
+    edge_id gql.graphid;
+BEGIN
+    -- Grow past the threshold cheaply, then exercise both ID foreign keys.
+    INSERT INTO registry_growth._ids (kind) SELECT 'n' FROM generate_series(1, 1024);
+    FOR i IN 1..8 LOOP
+        node_id := gql.create_node('registry_growth');
+        edge_id := gql.create_edge('registry_growth', '1', node_id, 'LINK');
+        ASSERT gql.delete_edge('registry_growth', edge_id);
+        ASSERT gql.delete_node('registry_growth', node_id);
+    END LOOP;
+END;
+$$;
+ANALYZE registry_growth._ids;
+DO $$
+DECLARE
+    reserved gql.graphid;
+BEGIN
+    ASSERT (SELECT count(*) FROM registry_growth._ids) = 1042;
+    ASSERT (SELECT count(*) FROM registry_growth.nodes) = 2;
+    ASSERT NOT EXISTS (SELECT FROM registry_growth.edges);
+    ASSERT (SELECT count(DISTINCT conrelid) FROM pg_constraint
+            WHERE contype = 'f' AND convalidated AND confrelid = 'registry_growth._ids'::regclass
+            AND conrelid IN ('registry_growth.nodes'::regclass, 'registry_growth.edges'::regclass)
+            AND cardinality(confkey) = 2) = 2;
+    BEGIN
+        INSERT INTO registry_growth.nodes (id) VALUES ('1027');
+        RAISE EXCEPTION 'reused a deleted node ID after ANALYZE';
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+    INSERT INTO registry_growth._ids (kind) VALUES ('e') RETURNING id INTO reserved;
+    BEGIN
+        INSERT INTO registry_growth.nodes (id) VALUES (reserved);
+        RAISE EXCEPTION 'used a fresh edge reservation for a node';
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+    INSERT INTO registry_growth.edges (id, source, target, label) VALUES (reserved, '1', '2', 'LINK');
+    ASSERT gql.create_node('registry_growth') > reserved;
+    PERFORM gql.drop_graph('registry_growth');
+END;
+$$;
+RESET plpgsql.check_asserts;
+SELECT 'registry growth checks passed';
+\set ON_ERROR_STOP 0
+\set ECHO all
 RESET search_path;
 DROP EXTENSION pg_gql;

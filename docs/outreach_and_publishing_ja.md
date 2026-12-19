@@ -6,7 +6,7 @@
 
 ## GitHub での正式公開
 
-1. [更新手順](../README.ja.md) と [変更履歴](../CHANGELOG.md) で、特に SELECT のグループ化の変更を確認します。タグ作成前に変更履歴と[引用情報](../CITATION.cff)の版番号、公開日を確認します。
+1. [更新手順](../README.ja.md) と [変更履歴](../CHANGELOG.md) で、SELECT のグループ化の互換性を確認します。[引用情報](../CITATION.cff)の版番号は `META.json` に合わせます。公開日が未定の間は `date-released` を省き、変更点を `## [Unreleased]` に記載します。タグ作成前に `date-released` を追加し、変更点を同じ日付の `## [1.0.1] - YYYY-MM-DD` に移します。タグの公開処理では配布 ZIP 内のこれらの項目を検査します。
 2. タグを付けるコミットで CI、Security Audit、Release Gate が成功したことを確認します。監査ログで Clang と CodeQL の指摘件数も確認します。ブランチ上の手動実行では公開処理が省略されます。
 3. 正式タグは **`pggql-1.0.1`** に統一します。Debian パッケージのダウンロード先、ソースアーカイブ名、下記の告知案でこの名前を使います。タグをプッシュすると [Release Gate](../.github/workflows/release.yml) が起動し、検証後に GitHub Release が公開されます。
 4. 公開後、タグが指すコミットを確認し、そのタグをチェックアウトした変更のない作業ツリーで配布ファイルを取得します。再配布前にチェックサムと PGXN 用 ZIP の内容を確認します。
@@ -22,7 +22,7 @@ do
     curl -fLO "$base/$asset.sha256"
     sha256sum -c "$asset.sha256"
 done
-python3 tools/check-distribution.py "$tag.zip" 1.0.1
+python3 tools/check-distribution.py "$tag.zip" 1.0.1 --release
 ```
 
 ## Docker Hub の公開確認

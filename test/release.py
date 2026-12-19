@@ -2,20 +2,68 @@
 # SPDX-License-Identifier: MIT
 """Offline checks for source/version selection and release artifacts."""
 import json
+import os
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import tempfile
 import unittest
 from zipfile import ZipFile
 
 
 images = runpy.run_path("tools/resolve-pg-images.py")
-check = runpy.run_path("tools/check-distribution.py")["check"]
+distribution = runpy.run_path("tools/check-distribution.py")
+check = distribution["check"]
 version = json.loads(Path("META.json").read_text())["version"]
 
 
 class Distribution(unittest.TestCase):
+    def test_fortify_flags(self):
+        # Model PGXS merging the server's options after the project sets PG_CFLAGS.
+        # Release checks also run before PostgreSQL headers have been installed.
+        with tempfile.TemporaryDirectory() as work:
+            pgxs = Path(work) / "pgxs.mk"
+            pgxs.write_text(
+                "override CFLAGS := $(SERVER_CFLAGS) $(PG_CFLAGS)\n"
+                "override CPPFLAGS := $(PG_CPPFLAGS) $(SERVER_CPPFLAGS)\n"
+                "show-flags:\n\t@echo '$(CFLAGS) $(CPPFLAGS)'\n")
+            for setting, expected in (
+                ("SERVER_CPPFLAGS=", ["-D_FORTIFY_SOURCE=2"]),
+                ("SERVER_CPPFLAGS=-D_FORTIFY_SOURCE=3", ["-D_FORTIFY_SOURCE=3"]),
+                ("SERVER_CFLAGS=-D_FORTIFY_SOURCE=1", ["-D_FORTIFY_SOURCE=1"]),
+                ("PG_CPPFLAGS=-U_FORTIFY_SOURCE", ["-U_FORTIFY_SOURCE"]),
+                ("PG_CFLAGS=-D_FORTIFY_SOURCE=0", ["-D_FORTIFY_SOURCE=0"]),
+                ("HARDEN_CFLAGS=-Werror", []),
+            ):
+                with self.subTest(setting=setting):
+                    cmd = ["make", "-s", "-f", "Makefile.pgxs", "PG_CONFIG=true",
+                           f"PGXS={pgxs}", setting, "show-flags"]
+                    # Keep callers' MAKEFLAGS and build options out of the fixture.
+                    env = {"PATH": os.environ.get("PATH", os.defpath)}
+                    flags = subprocess.check_output(cmd, text=True, env=env).split()
+                    self.assertEqual([f for f in flags if "_FORTIFY_SOURCE" in f], expected)
+
+    def test_citation_dates(self):
+        verify = distribution["check_citation"]
+        pending = f'version: "{version}"\n'
+        published = pending + 'date-released: "2024-02-29"\n'
+        dated = f"## [{version}] - 2024-02-29\n"
+        verify(pending, "## [Unreleased]", version, False)
+        verify(published, dated, version, True)
+        for citation, changes, release in (
+            (pending, "## [Unreleased]", True),
+            (pending, dated, False),
+            (published, "## [Unreleased]", False),
+            (published.replace(version, "0.0.0"), dated, False),
+            (published + pending, dated, True),
+            (published, dated.replace("29", "28"), True),
+            (published.replace("29", "30"), dated.replace("29", "30"), True),
+        ):
+            with self.subTest(citation=citation, changes=changes, release=release):
+                with self.assertRaises(SystemExit):
+                    verify(citation, changes, version, release)
+
     def test_benchmark_build_identity(self):
         report = runpy.run_path("tools/report-benchmarks.py")
         check_images = report["check_images"]
@@ -30,6 +78,17 @@ class Distribution(unittest.TestCase):
         for bad in (headers[1:], [headers[1]] + headers[1:], [other] + headers[1:]):
             with self.assertRaises(ValueError):
                 check_images(tx, "transactions", "18", bad, images_used)
+
+    def test_registry_controls(self):
+        # Diagnostic flags must never silently change a mixed or cross-engine run.
+        base = ["python3", "tools/bench-transactions.py", "pg", "age", "neo", "2", "2g"]
+        for args in (["--auto-ids"], ["--auto-ids", "--engines", "pggql", "--workloads", "mixed"],
+                     ["--auto-ids", "--analyze-ids", "--engines", "pggql", "--workloads", "write"]):
+            with self.subTest(args=args):
+                result = subprocess.run(base + args, capture_output=True, text=True,
+                                        env=dict(os.environ, CONTAINER="unused-in-argument-checks"))
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("--auto-ids", result.stderr)
 
     def test_benchmark_metadata(self):
         report = runpy.run_path("tools/report-benchmarks.py")
@@ -62,6 +121,7 @@ class Distribution(unittest.TestCase):
                 ("transactions-others", "age 1.8.0 / JDBC", "age 1.8.8 / JDBC"),
                 ("transactions-18", "transaction_isolation=read committed", "transaction_isolation=serializable"),
                 ("transactions-19", "samples=1200", "samples=1200 profile=on"),
+                ("transactions-18", "samples=1200", "samples=1200 auto_ids=on"),
                 ("transactions-19", "rate,pggql,write,1,", "rate,pggql,write,4,"),
                 ("shortest-18", "chain_any,1,", "chain_any,2,"),
             ):
@@ -97,13 +157,14 @@ class Distribution(unittest.TestCase):
                 self.assertTrue(pre and all(suffix in t for t in pre))
 
     def test_archive(self):
-        files = ["META.json", "pg_gql.control", "Trunk.toml", "src/pg_gql.c", "Makefile.pgxs",
+        files = ["META.json", "CITATION.cff", "CHANGELOG.md",
+                 "pg_gql.control", "Trunk.toml", "src/pg_gql.c", "Makefile.pgxs",
                  "README.md", "Makefile", "LICENSE", "NOTICE", "src/query/types.c",
                  "src/query/unicode_xid_17.h", "test/types.c", "formal/type_checks/probe.c"]
         files.extend(str(p) for p in Path("sql").glob("pg_gql--*.sql"))
         with tempfile.TemporaryDirectory() as work:
             artifact = Path(work) / "source.zip"
-            for mutation in ("clean", "missing", "old", "restricted"):
+            for mutation in ("clean", "missing", "old", "citation", "restricted"):
                 with ZipFile(artifact, "w") as z:
                     prefix = f"pggql-{version}/"
                     for name in files:
@@ -111,6 +172,8 @@ class Distribution(unittest.TestCase):
                             continue
                         data = Path(name).read_bytes()
                         if mutation == "old" and name == "pg_gql.control":
+                            data = data.replace(version.encode(), b"0.0.1")
+                        if mutation == "citation" and name == "CITATION.cff":
                             data = data.replace(version.encode(), b"0.0.1")
                         z.writestr(prefix + name, data)
                     if mutation == "restricted":

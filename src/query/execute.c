@@ -724,9 +724,9 @@ gql_init_query(void)
 							 &gql_legacy_return_grouping, false, PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("pg_gql.legacy_select_grouping",
-							 "Enables implicit grouping and global GROUP BY () in GQL SELECT FROM.",
-							 "Applies to gql.request and direct SQL queries, independently of RETURN grouping.",
-							 &gql_legacy_select_grouping, false, PGC_USERSET, 0,
+							 "Enables implicit grouping and global GROUP BY () in GQL SELECT.",
+							 "Preserves 1.0.0 grouping for gql.request and gql.query. Turn off for ISO GQL per-row aggregation.",
+							 &gql_legacy_select_grouping, true, PGC_USERSET, 0,
 							 NULL, NULL, NULL);
 	DefineCustomBoolVariable("pg_gql.legacy_vertical_subexpressions",
 							 "Allows legacy vertical aggregates in ordinary result subexpressions in gql.request.",

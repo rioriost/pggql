@@ -2106,10 +2106,13 @@ when a top-level aggregate in the projection or a terminal `ORDER BY` key
 establishes implicit grouping. In quantified patterns it distinguishes
 horizontal aggregates over group variables from vertical aggregates over
 constants, singleton bindings, or the result of a horizontal aggregate.
-For `SELECT ... FROM` the default evaluates aggregates per input row when
-the grouping list is absent or empty. With `pg_gql.legacy_select_grouping = on`,
+With `pg_gql.legacy_select_grouping = off`, `SELECT ... FROM` evaluates
+aggregates per input row when the grouping list is absent or empty.
+With the 1.0.0 compatibility setting (on by default),
 `gql.flag` reports `PGGQL_SELECT_IMPLICIT_GROUPING` once for implicit grouping
-at `SELECT`, including mixed items and compound vertical aggregates. A horizontal
+at `SELECT`, including mixed items and compound vertical aggregates. This also
+applies to vertical aggregates in `NEXT SELECT` without `FROM`. A standalone
+`SELECT` without `FROM` gets no implicit grouping flag. A horizontal
 aggregate alone supplies no implicit group. An explicit empty set reports
 `PGGQL_SELECT_EMPTY_GROUPING` in compatibility mode. The ordinary `GQ01`
 and explicit `GQ15` flags remain available in either mode.

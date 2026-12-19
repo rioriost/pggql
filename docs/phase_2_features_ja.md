@@ -1525,10 +1525,13 @@ SQL スキーマで修飾したグラフ型名のドットは `PGGQL_SQL_TYPE_SC
 暗黙のグループ化を起こすと、`RETURN` の位置に `PGGQL_LEGACY_RETURN_GROUPING` を1回報告する。
 量化パターンでは、グループ変数に対する水平集約と、定数・単一束縛・水平集約の結果に
 対する縦方向の集約を区別する。
-既定の `SELECT ... FROM` はグループ化リストが空または省略されたとき、各入力行で集約する。
-`pg_gql.legacy_select_grouping = on` で暗黙の集約を使うと、`gql.flag` は
+`pg_gql.legacy_select_grouping = off` の場合、`SELECT ... FROM` はグループ化リストが
+空または省略されたとき、各入力行で集約する。
+既定の互換設定（on）で暗黙の集約を使うと、`gql.flag` は
 `SELECT` の位置に `PGGQL_SELECT_IMPLICIT_GROUPING` を 1 回報告する。
-縦方向集約を含む複合式や非集約項目との混在も対象になる。横方向集約だけでは
+縦方向集約を含む複合式や非集約項目との混在も対象になる。`FROM` がない場合も、
+`NEXT SELECT` で縦方向集約を使えば対象になる。単独の `SELECT` で `FROM` を
+省いた場合には暗黙のグループ化のフラグは付かない。横方向集約だけでは
 暗黙のグループを作らない。互換設定で空のグループ化集合を明示した場合は
 `PGGQL_SELECT_EMPTY_GROUPING` を報告する。どちらの設定でも `SELECT` の
 `GQ01` と明示的な `GROUP BY` の `GQ15` を報告する。
