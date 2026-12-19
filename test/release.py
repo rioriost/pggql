@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Offline checks for source/version selection and release artifacts."""
+import csv
 import json
 import os
 from pathlib import Path
@@ -78,6 +79,45 @@ class Distribution(unittest.TestCase):
         for bad in (headers[1:], [headers[1]] + headers[1:], [other] + headers[1:]):
             with self.assertRaises(ValueError):
                 check_images(tx, "transactions", "18", bad, images_used)
+
+    def test_registry_profiles(self):
+        directory = Path("docs/benchmarks/2026-12-19")
+        profiles = directory / "registry"
+        table = (profiles / "README.md").read_text().splitlines()
+        for pg in (18, 19):
+            raw = (directory / f"transactions-{pg}.csv").read_text().splitlines()
+            base, = (s for s in raw if s.startswith("# case=pggql/write/8 "))
+            version, = {s for s in raw if s.startswith("# PostgreSQL ")}
+            for mode, option in (("initial", ""), ("auto", " auto_ids=on"), ("refresh", " analyze_ids=on")):
+                name = f"rc{pg}-{mode}"
+                lines = (profiles / f"{name}.csv").read_text().splitlines()
+                self.assertEqual([s for s in lines if s.startswith("# case=")], [base + " profile=on" + option])
+                self.assertIn(version, lines)
+                rows = [r for r in csv.reader(lines) if r]
+                rate, = [r for r in rows if r[0] == "rate"]
+                self.assertEqual(rate[1:8], ["pggql", "write", "8", "0", "9600", "0", "0"])
+                self.assertEqual(sum(r[0] == "pg_analyze_ids_ms" for r in rows), int(mode == "refresh"))
+                # Count logical accesses for the registry only. The node endpoint
+                # check is also FOR KEY SHARE, but belongs to a different table.
+                cpu = {r[1]: r[2] for r in rows if r[0] == "profile_linux"}
+                fk = {}
+                for kind in ("profile_sql_blocks", "profile_sql"):
+                    self.assertTrue(any(r[0] == kind and r[1] == "nested" and
+                                        "INSERT INTO tx_bench._ids" in r[-1] for r in rows))
+                    fk[kind] = [r for r in rows if r[0] == kind and r[1] == "nested"
+                                and '"tx_bench"."_ids"' in r[-1] and "FOR KEY SHARE" in r[-1]]
+                if pg == 19 and not any(fk.values()):
+                    # No separately observed registry FK statement in this capture.
+                    metrics = "— | — | — | —"
+                else:
+                    for records in fk.values():
+                        calls = sum(int(r[2]) for r in records)
+                        self.assertEqual(calls, 19200, name)
+                    blocks = sum(int(r[3]) + int(r[4]) for r in fk["profile_sql_blocks"])
+                    times = sum(float(r[3]) for r in fk["profile_sql"])
+                    metrics = f"{calls:,} | {blocks:,} | {blocks/calls:.3f} | {times/calls:.4f}"
+                self.assertIn(f"| [{name}]({name}.csv) | {metrics} | "
+                              f"{cpu['nr_throttled']} / {cpu['nr_periods']} |", table)
 
     def test_registry_controls(self):
         # Diagnostic flags must never silently change a mixed or cross-engine run.

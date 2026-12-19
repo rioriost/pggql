@@ -6,9 +6,9 @@
 
 ## Run conditions
 
-- We ran one series per configuration on a shared Apple M4 Max using Apple Container. Each Linux ARM64 VM had 2 vCPUs and 2 GiB, with external networking disabled during the run. The amd64 correctness checks ran separately. We used no cross-run averaging.
-- The [measured commit `8ee6dc7`](https://github.com/rioriost/pggql/tree/8ee6dc73dcd4597d12aca0c01043766b596b924c) includes the static analysis fixes and preserves element types and graph identity through nested SELECTs. We built both Debian 12 ARM64 packages from the PGXN ZIP of that commit. The [package hashes](packages.sha256) identify the ZIP, both .deb files and the installed modules. [Source hashes](source.sha256) cover the extension, benchmark drivers and measurement image recipe. Git archive metadata and package timestamps can change on a rebuild.
-- We loaded six large pggql fixtures in parallel, then ran the answer checks, warmups and measurements for one configuration at a time. We collected all 17 files again, including the comparison engines. The PG18 shortest-path driver includes AGE and Neo4j. The [previous series](https://github.com/rioriost/pggql/tree/eefd8925658f1f114d4d7f36ef5ee1f136c02f80/docs/benchmarks/2026-12-19) is separate.
+- We ran one series per configuration on a shared Apple M4 Max using Apple Container. Each Linux ARM64 VM had 2 vCPUs and 2 GiB, with external networking disabled during the run. The amd64 correctness checks ran separately. Other processes on the host were reduced before this run. No local compilation or other benchmark ran during timed trials. We used no cross-run averaging.
+- The [measured commit `1540636`](https://github.com/rioriost/pggql/tree/15406369770f5a0d1911cb22d33aa88baf49571d) includes the static analysis fixes, the 1.0.0 SELECT grouping defaults and the new registry diagnostics. We built both Debian 12 ARM64 packages from the PGXN ZIP of that commit. The [package hashes](packages.sha256) identify the ZIP, both .deb files and the installed modules. [Source hashes](source.sha256) cover the extension, benchmark drivers and measurement image recipe. Git archive metadata and package timestamps can change on a rebuild.
+- We loaded six large pggql fixtures in parallel, then ran the answer checks, warmups and measurements for one configuration at a time. We collected all 17 files again, including the comparison engines. The PG18 shortest-path driver includes AGE and Neo4j. The [previous series](https://github.com/rioriost/pggql/tree/103a671a6b3a7f14805688323d21708cf5e29d2b/docs/benchmarks/2026-12-19) is separate.
 - Both pggql LSQB and analytics runs used a statistics target of 2,000 on the two label columns before `VACUUM (ANALYZE)`, with a 30-second statement timeout. This follows the [previous tuned run](../2026-12-17/). AGE and Neo4j used their original loaders. We did not measure the effect of tuning in isolation.
 
 ## What is measured
@@ -18,13 +18,33 @@
 | `shortest-*.csv` | 1 × 30 | Width 16, directed, no background. Check count and shortest/longest lengths before timing. The checks do not compare every path ID. |
 | `patterns-*.csv` | 4 × 30 | Width 16, nine driver workloads including `cycle`. Result bags or ordered rows are checked per input. |
 | `snb-*.csv` | 8 × 6 | SNB Interactive v1 SF 0.1 core read subset. pggql `ic9` joins GQL candidates to SQL using a message recency index. The other engines also use fixture indexes or uniqueness constraints. |
-| `lsqb-*.csv` | 1 × 6 | LSQB SF 0.1 projected foreign keys, 424,274 vertices and 1,568,605 edges. Expected counts are 8,773,828, 82,990, 784,511 and 1,079,722 for q1, q2, q4 and q5. Legacy implicit grouping is enabled for pggql counts. |
+| `lsqb-*.csv` | 1 × 6 | LSQB SF 0.1 projected foreign keys, 424,274 vertices and 1,568,605 edges. Expected counts are 8,773,828, 82,990, 784,511 and 1,079,722 for q1, q2, q4 and q5. The driver enables pg_gql.legacy_return_grouping for pggql counts. This is independent of SELECT grouping. |
 | `analytics-*.csv` | 1 × 6 | Same underlying LSQB data with IDs for group keys. Check the country membership and top forum reply results. |
 | `transactions-*.csv` | 1, 4 or 8 clients × 1,200 | Synthetic, with a separate write target per client and rotating read targets in the mixed run. Verify fixture state before and after, including IDs and versions. This does not measure shared-hub contention. |
 
 Reads use 10 warmups per input for shortest paths and patterns, 2 for the other suites. The SQL drivers disable JIT and parallel query workers. PostgreSQL uses psql timings, Neo4j uses Java with Bolt. Client conversion and protocol costs differ. The drivers collect validation results before the timed repetitions and reject mismatches before reporting a series. For each workload, pool all input/trial pairs, take the median and the sorted observation at rank `ceil(0.95 × n)` (one-based). At n = 6, p95 is the maximum. No extra pggql covering edge indexes were added.
 
 The transaction driver warms up 120 transactions per connection. The mixed workload has 900 reads and 300 writes per connection. In a multi-client run each client reads across all components while writing only to its own. Rates use all commits divided by elapsed wall time. The latency shown is the driver's `write_tx` p95 through commit, including only writes. The driver reports counts and percentiles, so individual transaction timings cannot be reconstructed. It aborts on failure and emits zero failure and retry fields on success. The generator checks the case settings and server versions, commit counts, write counts, rates within printed precision, individual operation counts and ordering of p95 and p99.
+
+## ID registry diagnostics
+
+The standard comparison keeps the original setup, including a manual `VACUUM (ANALYZE)` on the small pggql ID registry before warmup. ID reservations persist after nodes and edges are deleted. Statistics gathered on a tiny registry can therefore keep a foreign key check scanning many more blocks as the registry grows. These results should not be extrapolated to a steady state. We changed neither the foreign keys nor the durability settings.
+
+[Separate diagnostic runs](registry/) use the same packages and write workload at eight clients. Run them after the image build below. The first case matches the original setup, the second leaves the registry to PostgreSQL's automatic maintenance and the third updates its statistics once after warmup. The two switches are mutually exclusive. Profiling adds overhead and none of its timings enter the README tables.
+
+```sh
+for pg in 18 19; do
+  for mode in initial auto refresh; do
+    set --
+    case "$mode" in
+      auto) set -- --auto-ids ;;
+      refresh) set -- --analyze-ids ;;
+    esac
+    python3 tools/bench-transactions.py "pggql-run:pg$pg" unused unused 2 2g \
+      --engines pggql --workloads write --clients 8 --profile "$@" > "rc$pg-$mode.csv"
+  done
+done
+```
 
 ## Reproduction
 

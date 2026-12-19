@@ -1,7 +1,7 @@
 # rate,engine,workload,clients,reads,writes,failed,retried,seconds,committed_tps,write_tps
 # latency,engine,workload,clients,operation,samples,p95_ms,p99_ms
 # pg_table,phase,relation,estimated_live,estimated_dead,autovacuums,total_bytes
-# case=pggql/write/1 image=pggql-8ee6dc7:pg19 digest=sha256:f5e91d34ac2059ba26c5b8aed7b0a3957fd8c0df1f5617b3d258cb9e303afa6b cpus=2 memory=2g warmup=120 samples=1200
+# case=pggql/write/1 image=pggql-quiet-pf:pg19 digest=sha256:951ae0bfe9c05dbea140058a0b9a7c5db736a693dc0fb2bd6aa43aa248e247ad cpus=2 memory=2g warmup=120 samples=1200
 waiting for server to start.... done
 server started
 # PostgreSQL 19.0 (Debian 19.0-2.pgdg12+1) / pg_gql 1.0.1 / JDBC 42.7.15 / Java 17.0.21.1+2-1-deb12u1-Debian
@@ -17,20 +17,20 @@ pg_table,before_vacuum,_adj_delta,2672,40,0,409600
 pg_table,before_vacuum,_ids,2680,0,0,393216
 pg_table,before_vacuum,edges,16,1320,0,319488
 pg_table,before_vacuum,nodes,24,1334,0,98304
-pg_vacuum_ms,3.026
+pg_vacuum_ms,2.843
 pg_table,after_vacuum,_adj_delta,2672,0,0,409600
 pg_table,after_vacuum,_ids,2680,0,0,393216
 pg_table,after_vacuum,edges,16,0,0,319488
 pg_table,after_vacuum,nodes,24,0,0,98304
-rate,pggql,write,1,0,1200,0,0,0.907664,1322.08,1322.08
-latency,pggql,write,1,insert,1200,0.470,0.666
-latency,pggql,write,1,update,1200,0.172,0.225
-latency,pggql,write,1,delete,1200,0.187,0.232
-latency,pggql,write,1,commit,1200,0.151,0.253
-latency,pggql,write,1,write_tx,1200,0.991,1.497
+rate,pggql,write,1,0,1200,0,0,0.745622,1609.39,1609.39
+latency,pggql,write,1,insert,1200,0.354,0.434
+latency,pggql,write,1,update,1200,0.118,0.143
+latency,pggql,write,1,delete,1200,0.124,0.152
+latency,pggql,write,1,commit,1200,0.119,0.133
+latency,pggql,write,1,write_tx,1200,0.711,0.976
 waiting for server to shut down.... done
 server stopped
-# case=pggql/write/4 image=pggql-8ee6dc7:pg19 digest=sha256:f5e91d34ac2059ba26c5b8aed7b0a3957fd8c0df1f5617b3d258cb9e303afa6b cpus=2 memory=2g warmup=120 samples=1200
+# case=pggql/write/4 image=pggql-quiet-pf:pg19 digest=sha256:951ae0bfe9c05dbea140058a0b9a7c5db736a693dc0fb2bd6aa43aa248e247ad cpus=2 memory=2g warmup=120 samples=1200
 waiting for server to start.... done
 server started
 # PostgreSQL 19.0 (Debian 19.0-2.pgdg12+1) / pg_gql 1.0.1 / JDBC 42.7.15 / Java 17.0.21.1+2-1-deb12u1-Debian
@@ -40,26 +40,26 @@ server started
 # autovacuum=on
 # shared_buffers=128MB
 # transaction_isolation=read committed
-pg_wal,11365784
+pg_wal,11359192
 pg_lock_waits_50ms,0
-pg_table,before_vacuum,_adj_delta,10592,389,0,1466368
+pg_table,before_vacuum,_adj_delta,10592,339,0,1449984
 pg_table,before_vacuum,_ids,10600,0,0,1310720
 pg_table,before_vacuum,edges,16,5280,0,933888
-pg_table,before_vacuum,nodes,24,5341,0,344064
-pg_vacuum_ms,10.060
-pg_table,after_vacuum,_adj_delta,10592,0,0,1466368
+pg_table,before_vacuum,nodes,24,5367,0,335872
+pg_vacuum_ms,9.436
+pg_table,after_vacuum,_adj_delta,10592,0,0,1449984
 pg_table,after_vacuum,_ids,10600,0,0,1310720
 pg_table,after_vacuum,edges,16,0,0,933888
-pg_table,after_vacuum,nodes,24,0,0,344064
-rate,pggql,write,4,0,4800,0,0,1.795423,2673.46,2673.46
-latency,pggql,write,4,insert,4800,0.764,1.239
-latency,pggql,write,4,update,4800,0.628,1.206
-latency,pggql,write,4,delete,4800,0.489,0.715
-latency,pggql,write,4,commit,4800,0.543,1.371
-latency,pggql,write,4,write_tx,4800,1.941,23.978
+pg_table,after_vacuum,nodes,24,0,0,335872
+rate,pggql,write,4,0,4800,0,0,1.577979,3041.87,3041.87
+latency,pggql,write,4,insert,4800,0.607,0.877
+latency,pggql,write,4,update,4800,0.594,0.784
+latency,pggql,write,4,delete,4800,0.414,0.514
+latency,pggql,write,4,commit,4800,0.453,0.772
+latency,pggql,write,4,write_tx,4800,1.513,13.437
 waiting for server to shut down.... done
 server stopped
-# case=pggql/write/8 image=pggql-8ee6dc7:pg19 digest=sha256:f5e91d34ac2059ba26c5b8aed7b0a3957fd8c0df1f5617b3d258cb9e303afa6b cpus=2 memory=2g warmup=120 samples=1200
+# case=pggql/write/8 image=pggql-quiet-pf:pg19 digest=sha256:951ae0bfe9c05dbea140058a0b9a7c5db736a693dc0fb2bd6aa43aa248e247ad cpus=2 memory=2g warmup=120 samples=1200
 waiting for server to start.... done
 server started
 # PostgreSQL 19.0 (Debian 19.0-2.pgdg12+1) / pg_gql 1.0.1 / JDBC 42.7.15 / Java 17.0.21.1+2-1-deb12u1-Debian
@@ -69,26 +69,26 @@ server started
 # autovacuum=on
 # shared_buffers=128MB
 # transaction_isolation=read committed
-pg_wal,22766560
+pg_wal,22769768
 pg_lock_waits_50ms,0
-pg_table,before_vacuum,_adj_delta,21152,770,0,2883584
-pg_table,before_vacuum,_ids,21160,0,0,2514944
-pg_table,before_vacuum,edges,16,10560,0,1794048
-pg_table,before_vacuum,nodes,24,10664,0,622592
-pg_vacuum_ms,20.652
-pg_table,after_vacuum,_adj_delta,21152,0,0,2883584
-pg_table,after_vacuum,_ids,21160,0,0,2514944
-pg_table,after_vacuum,edges,16,0,0,1794048
-pg_table,after_vacuum,nodes,24,0,0,622592
-rate,pggql,write,8,0,9600,0,0,3.306962,2902.97,2902.97
-latency,pggql,write,8,insert,9600,1.117,2.108
-latency,pggql,write,8,update,9600,1.085,2.846
-latency,pggql,write,8,delete,9600,0.766,1.917
-latency,pggql,write,8,commit,9600,1.255,5.115
-latency,pggql,write,8,write_tx,9600,3.958,33.251
+pg_table,before_vacuum,_adj_delta,21152,710,0,2850816
+pg_table,before_vacuum,_ids,21160,0,0,2531328
+pg_table,before_vacuum,edges,16,10560,0,1785856
+pg_table,before_vacuum,nodes,24,10720,0,630784
+pg_vacuum_ms,18.491
+pg_table,after_vacuum,_adj_delta,21152,0,0,2850816
+pg_table,after_vacuum,_ids,21160,0,0,2531328
+pg_table,after_vacuum,edges,16,0,0,1785856
+pg_table,after_vacuum,nodes,24,0,0,630784
+rate,pggql,write,8,0,9600,0,0,3.041223,3156.62,3156.62
+latency,pggql,write,8,insert,9600,0.992,1.765
+latency,pggql,write,8,update,9600,0.956,4.116
+latency,pggql,write,8,delete,9600,0.687,1.528
+latency,pggql,write,8,commit,9600,1.048,3.735
+latency,pggql,write,8,write_tx,9600,3.179,32.670
 waiting for server to shut down.... done
 server stopped
-# case=pggql/mixed/1 image=pggql-8ee6dc7:pg19 digest=sha256:f5e91d34ac2059ba26c5b8aed7b0a3957fd8c0df1f5617b3d258cb9e303afa6b cpus=2 memory=2g warmup=120 samples=1200
+# case=pggql/mixed/1 image=pggql-quiet-pf:pg19 digest=sha256:951ae0bfe9c05dbea140058a0b9a7c5db736a693dc0fb2bd6aa43aa248e247ad cpus=2 memory=2g warmup=120 samples=1200
 waiting for server to start.... done
 server started
 # PostgreSQL 19.0 (Debian 19.0-2.pgdg12+1) / pg_gql 1.0.1 / JDBC 42.7.15 / Java 17.0.21.1+2-1-deb12u1-Debian
@@ -104,22 +104,22 @@ pg_table,before_vacuum,_adj_delta,692,31,0,147456
 pg_table,before_vacuum,_ids,700,0,0,163840
 pg_table,before_vacuum,edges,16,330,0,131072
 pg_table,before_vacuum,nodes,24,342,0,73728
-pg_vacuum_ms,2.099
+pg_vacuum_ms,1.644
 pg_table,after_vacuum,_adj_delta,692,0,0,147456
 pg_table,after_vacuum,_ids,700,0,0,163840
 pg_table,after_vacuum,edges,16,0,0,131072
 pg_table,after_vacuum,nodes,24,0,0,73728
-rate,pggql,mixed,1,900,300,0,0,0.411248,2917.95,729.49
-latency,pggql,mixed,1,read,900,0.151,0.275
-latency,pggql,mixed,1,insert,300,0.596,0.982
-latency,pggql,mixed,1,update,300,0.236,0.956
-latency,pggql,mixed,1,delete,300,0.235,0.363
-latency,pggql,mixed,1,commit,1200,0.190,0.268
-latency,pggql,mixed,1,read_tx,900,0.189,0.435
-latency,pggql,mixed,1,write_tx,300,1.388,2.474
+rate,pggql,mixed,1,900,300,0,0,0.280915,4271.75,1067.94
+latency,pggql,mixed,1,read,900,0.104,0.287
+latency,pggql,mixed,1,insert,300,0.426,0.633
+latency,pggql,mixed,1,update,300,0.158,0.573
+latency,pggql,mixed,1,delete,300,0.153,0.181
+latency,pggql,mixed,1,commit,1200,0.113,0.134
+latency,pggql,mixed,1,read_tx,900,0.138,0.437
+latency,pggql,mixed,1,write_tx,300,0.867,1.299
 waiting for server to shut down.... done
 server stopped
-# case=pggql/mixed/4 image=pggql-8ee6dc7:pg19 digest=sha256:f5e91d34ac2059ba26c5b8aed7b0a3957fd8c0df1f5617b3d258cb9e303afa6b cpus=2 memory=2g warmup=120 samples=1200
+# case=pggql/mixed/4 image=pggql-quiet-pf:pg19 digest=sha256:951ae0bfe9c05dbea140058a0b9a7c5db736a693dc0fb2bd6aa43aa248e247ad cpus=2 memory=2g warmup=120 samples=1200
 waiting for server to start.... done
 server started
 # PostgreSQL 19.0 (Debian 19.0-2.pgdg12+1) / pg_gql 1.0.1 / JDBC 42.7.15 / Java 17.0.21.1+2-1-deb12u1-Debian
@@ -129,28 +129,28 @@ server started
 # autovacuum=on
 # shared_buffers=128MB
 # transaction_isolation=read committed
-pg_wal,2823224
+pg_wal,2820912
 pg_lock_waits_50ms,0
-pg_table,before_vacuum,_adj_delta,2672,94,0,393216
+pg_table,before_vacuum,_adj_delta,2672,82,0,393216
 pg_table,before_vacuum,_ids,2680,0,0,401408
 pg_table,before_vacuum,edges,16,1320,0,286720
-pg_table,before_vacuum,nodes,24,1382,0,131072
-pg_vacuum_ms,3.238
+pg_table,before_vacuum,nodes,24,1383,0,122880
+pg_vacuum_ms,3.251
 pg_table,after_vacuum,_adj_delta,2672,0,0,393216
 pg_table,after_vacuum,_ids,2680,0,0,401408
 pg_table,after_vacuum,edges,16,0,0,286720
-pg_table,after_vacuum,nodes,24,0,0,131072
-rate,pggql,mixed,4,3600,1200,0,0,0.953615,5033.48,1258.37
-latency,pggql,mixed,4,read,3600,0.324,0.763
-latency,pggql,mixed,4,insert,1200,1.095,1.902
-latency,pggql,mixed,4,update,1200,0.872,2.573
-latency,pggql,mixed,4,delete,1200,0.684,2.818
-latency,pggql,mixed,4,commit,4800,0.501,1.294
-latency,pggql,mixed,4,read_tx,3600,0.600,1.471
-latency,pggql,mixed,4,write_tx,1200,3.076,27.678
+pg_table,after_vacuum,nodes,24,0,0,122880
+rate,pggql,mixed,4,3600,1200,0,0,0.666990,7196.51,1799.13
+latency,pggql,mixed,4,read,3600,0.171,0.394
+latency,pggql,mixed,4,insert,1200,0.762,1.499
+latency,pggql,mixed,4,update,1200,0.642,1.803
+latency,pggql,mixed,4,delete,1200,0.366,0.714
+latency,pggql,mixed,4,commit,4800,0.330,0.591
+latency,pggql,mixed,4,read_tx,3600,0.393,0.662
+latency,pggql,mixed,4,write_tx,1200,1.946,27.886
 waiting for server to shut down.... done
 server stopped
-# case=pggql/mixed/8 image=pggql-8ee6dc7:pg19 digest=sha256:f5e91d34ac2059ba26c5b8aed7b0a3957fd8c0df1f5617b3d258cb9e303afa6b cpus=2 memory=2g warmup=120 samples=1200
+# case=pggql/mixed/8 image=pggql-quiet-pf:pg19 digest=sha256:951ae0bfe9c05dbea140058a0b9a7c5db736a693dc0fb2bd6aa43aa248e247ad cpus=2 memory=2g warmup=120 samples=1200
 waiting for server to start.... done
 server started
 # PostgreSQL 19.0 (Debian 19.0-2.pgdg12+1) / pg_gql 1.0.1 / JDBC 42.7.15 / Java 17.0.21.1+2-1-deb12u1-Debian
@@ -160,24 +160,24 @@ server started
 # autovacuum=on
 # shared_buffers=128MB
 # transaction_isolation=read committed
-pg_wal,5672360
+pg_wal,5662888
 pg_lock_waits_50ms,0
-pg_table,before_vacuum,_adj_delta,5312,157,0,720896
+pg_table,before_vacuum,_adj_delta,5312,161,0,720896
 pg_table,before_vacuum,_ids,5320,0,0,704512
 pg_table,before_vacuum,edges,16,2640,0,532480
-pg_table,before_vacuum,nodes,24,2732,0,204800
-pg_vacuum_ms,5.470
+pg_table,before_vacuum,nodes,24,2728,0,253952
+pg_vacuum_ms,5.336
 pg_table,after_vacuum,_adj_delta,5312,0,0,720896
 pg_table,after_vacuum,_ids,5320,0,0,704512
 pg_table,after_vacuum,edges,16,0,0,532480
-pg_table,after_vacuum,nodes,24,0,0,204800
-rate,pggql,mixed,8,7200,2400,0,0,1.313881,7306.60,1826.65
-latency,pggql,mixed,8,read,7200,0.448,1.067
-latency,pggql,mixed,8,insert,2400,1.172,4.624
-latency,pggql,mixed,8,update,2400,1.394,2.937
-latency,pggql,mixed,8,delete,2400,0.795,2.452
-latency,pggql,mixed,8,commit,9600,0.918,3.210
-latency,pggql,mixed,8,read_tx,7200,0.835,1.845
-latency,pggql,mixed,8,write_tx,2400,4.804,34.977
+pg_table,after_vacuum,nodes,24,0,0,253952
+rate,pggql,mixed,8,7200,2400,0,0,1.239498,7745.07,1936.27
+latency,pggql,mixed,8,read,7200,0.435,1.006
+latency,pggql,mixed,8,insert,2400,1.061,3.822
+latency,pggql,mixed,8,update,2400,1.377,4.862
+latency,pggql,mixed,8,delete,2400,0.751,2.289
+latency,pggql,mixed,8,commit,9600,0.854,1.950
+latency,pggql,mixed,8,read_tx,7200,0.799,1.674
+latency,pggql,mixed,8,write_tx,2400,3.955,36.068
 waiting for server to shut down.... done
 server stopped

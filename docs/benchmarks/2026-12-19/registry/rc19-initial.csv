@@ -1,0 +1,109 @@
+# rate,engine,workload,clients,reads,writes,failed,retried,seconds,committed_tps,write_tps
+# latency,engine,workload,clients,operation,samples,p95_ms,p99_ms
+# pg_table,phase,relation,estimated_live,estimated_dead,autovacuums,total_bytes
+# profile_sql,scope,calls,total_exec_ms,mean_exec_ms,wal_bytes,sql
+# profile_wal,writes,write_ms,fsyncs,fsync_ms
+# case=pggql/write/8 image=pggql-quiet-pf:pg19 digest=sha256:951ae0bfe9c05dbea140058a0b9a7c5db736a693dc0fb2bd6aa43aa248e247ad cpus=2 memory=2g warmup=120 samples=1200 profile=on
+waiting for server to start.... done
+server started
+# PostgreSQL 19.0 (Debian 19.0-2.pgdg12+1) / pg_gql 1.0.1 / JDBC 42.7.15 / Java 17.0.21.1+2-1-deb12u1-Debian
+# fsync=on
+# synchronous_commit=on
+# full_page_writes=on
+# autovacuum=on
+# shared_buffers=128MB
+# transaction_isolation=read committed
+# Linux 6.18.56 (aarch64); cgroup cpu.max=200000 100000 memory.max=2147483648; JVM CPUs=2
+profile_linux,usage_usec,6366914
+profile_linux,user_usec,5772852
+profile_linux,system_usec,594062
+profile_linux,nr_periods,32
+profile_linux,nr_throttled,32
+profile_linux,throttled_usec,2247513
+profile_linux,mem_high,0
+profile_linux,mem_max,0
+profile_linux,mem_oom,0
+profile_linux,mem_oom_kill,0
+profile_linux,iowait_ticks,9
+profile_linux,steal_ticks,0
+profile_wait_polls,233
+profile_wait,active/Buffer:BufferExclusive,3
+profile_wait,active/Buffer:BufferShared,2
+profile_wait,active/Client:ClientRead,8
+profile_wait,active/IO:WalInitSync,1
+profile_wait,active/IO:WalInitWrite,1
+profile_wait,active/IO:WalSync,129
+profile_wait,active/IO:WalWrite,3
+profile_wait,active/LWLock:WALWrite,247
+profile_wait,active/Timeout:SpinDelay,1
+profile_wait,active/none,645
+profile_wait,idle in transaction/Client:ClientRead,356
+profile_wait,idle in transaction/IO:WalSync,1
+profile_wait,idle in transaction/IO:WalWrite,1
+profile_wait,idle in transaction/LWLock:WALWrite,5
+profile_wait,idle in transaction/none,347
+profile_wait,idle/Client:ClientRead,79
+profile_wait,idle/none,35
+profile_wal,6589,23.299,6585,1338.781
+# profile_sql_blocks,scope,calls,shared_blks_hit,shared_blks_read,queryid,sql
+profile_sql,top,9600,4140.065,0.4313,16944644,"SELECT * FROM gql.execute('tx_bench', $graph$MATCH (r:Root) WHERE GRAPH_ID(r) = $id INSERT (r)-[:HAS_ITEM {rev:$rev, owner:$owner}]->(i:Item {lane:$lane, rev:$rev, owner:$owner}) RETURN GRAPH_ID(i)$graph$, $1::jsonb) AS r(c0 gql.graphid)"
+profile_sql_blocks,top,9600,767266,0,6919371287758441981,"SELECT * FROM gql.execute('tx_bench', $graph$MATCH (r:Root) WHERE GRAPH_ID(r) = $id INSERT (r)-[:HAS_ITEM {rev:$rev, owner:$owner}]->(i:Item {lane:$lane, rev:$rev, owner:$owner}) RETURN GRAPH_ID(i)$graph$, $1::jsonb) AS r(c0 gql.graphid)"
+profile_sql,top,9600,2079.090,0.2166,1208438,"SELECT * FROM gql.execute('tx_bench', $graph$MATCH (r:Root) WHERE GRAPH_ID(r) = $id SET r.rev = CAST(r.rev + 1 AS INTEGER) RETURN CAST(r.rev AS INTEGER)$graph$, $1::jsonb) AS r(c0 integer) LIMIT ALL"
+profile_sql_blocks,top,9600,96201,0,5224045333415606668,"SELECT * FROM gql.execute('tx_bench', $graph$MATCH (r:Root) WHERE GRAPH_ID(r) = $id SET r.rev = CAST(r.rev + 1 AS INTEGER) RETURN CAST(r.rev AS INTEGER)$graph$, $1::jsonb) AS r(c0 integer) LIMIT ALL"
+profile_sql,top,9600,1878.881,0.1957,3663090,"SELECT * FROM gql.execute('tx_bench', $graph$MATCH (i:Item) WHERE GRAPH_ID(i) = $id DETACH DELETE i RETURN CAST(i.rev AS INTEGER)$graph$, $1::jsonb) AS r(c0 integer) OFFSET 0"
+profile_sql_blocks,top,9600,765454,0,-247542526827871256,"SELECT * FROM gql.execute('tx_bench', $graph$MATCH (i:Item) WHERE GRAPH_ID(i) = $id DETACH DELETE i RETURN CAST(i.rev AS INTEGER)$graph$, $1::jsonb) AS r(c0 integer) OFFSET 0"
+profile_sql,top,9608,0.736,0.0001,0,"BEGIN"
+profile_sql_blocks,top,9608,0,0,4854991825702068830,"BEGIN"
+profile_sql,top,8,0.005,0.0006,0,"SELECT pg_stat_force_next_flush()"
+profile_sql_blocks,top,8,0,0,9010521442579349520,"SELECT pg_stat_force_next_flush()"
+profile_sql,top,1,0.002,0.0023,0,"SET application_name = $1"
+profile_sql_blocks,top,1,0,0,-6638236131011848862,"SET application_name = $1"
+profile_sql,nested,9600,1321.796,0.1377,11568135,"WITH reserved AS (INSERT INTO tx_bench._ids (kind) VALUES ($20) RETURNING id) INSERT INTO tx_bench.edges AS g1 (id, source, target, label, properties) SELECT reserved.id, $12, $14, $19, gql._cast_property(pg_catalog.jsonb_build_object($2, $3, $4, $5), $21::pg_catalog.jsonb) FROM reserved RETURNING g1.id, g1.source OPERATOR(gql.=) $12 AND g1.target OPERATOR(gql.=) $14"
+profile_sql_blocks,nested,9600,506946,0,4582146465053994019,"WITH reserved AS (INSERT INTO tx_bench._ids (kind) VALUES ($20) RETURNING id) INSERT INTO tx_bench.edges AS g1 (id, source, target, label, properties) SELECT reserved.id, $12, $14, $19, gql._cast_property(pg_catalog.jsonb_build_object($2, $3, $4, $5), $21::pg_catalog.jsonb) FROM reserved RETURNING g1.id, g1.source OPERATOR(gql.=) $12 AND g1.target OPERATOR(gql.=) $14"
+profile_sql,nested,9600,1305.766,0.1360,3663090,"DELETE FROM tx_bench.nodes AS g0 WHERE (g0.labels COLLATE pg_catalog.""C"" OPERATOR(pg_catalog.@>) ARRAY[$2::pg_catalog.text]) AND g0.id OPERATOR(gql.=) $1 RETURNING gql._cast_property(g0.properties OPERATOR(pg_catalog.->) $3::pg_catalog.text, $4::pg_catalog.int4), g0.id"
+profile_sql_blocks,nested,9600,736654,0,-8474062689888651493,"DELETE FROM tx_bench.nodes AS g0 WHERE (g0.labels COLLATE pg_catalog.""C"" OPERATOR(pg_catalog.@>) ARRAY[$2::pg_catalog.text]) AND g0.id OPERATOR(gql.=) $1 RETURNING gql._cast_property(g0.properties OPERATOR(pg_catalog.->) $3::pg_catalog.text, $4::pg_catalog.int4), g0.id"
+profile_sql,nested,9600,508.638,0.0530,3082538,"DELETE FROM tx_bench.edges AS e USING pg_catalog.unnest($1) AS n(id) WHERE e.source OPERATOR(gql.=) n.id OR e.target OPERATOR(gql.=) n.id RETURNING $2"
+profile_sql_blocks,nested,9600,201008,0,6121240587273259248,"DELETE FROM tx_bench.edges AS e USING pg_catalog.unnest($1) AS n(id) WHERE e.source OPERATOR(gql.=) n.id OR e.target OPERATOR(gql.=) n.id RETURNING $2"
+profile_sql,nested,9600,502.290,0.0523,4849447,"WITH reserved AS (INSERT INTO tx_bench._ids (kind) VALUES ($19) RETURNING id) INSERT INTO tx_bench.nodes AS g2 (id, labels, properties) SELECT reserved.id, $18, gql._cast_property(pg_catalog.jsonb_build_object($6, $7, $8, $9, $10, $11), $20::pg_catalog.jsonb) FROM reserved RETURNING g2.id"
+profile_sql_blocks,nested,9600,164122,0,-1783769416340519710,"WITH reserved AS (INSERT INTO tx_bench._ids (kind) VALUES ($19) RETURNING id) INSERT INTO tx_bench.nodes AS g2 (id, labels, properties) SELECT reserved.id, $18, gql._cast_property(pg_catalog.jsonb_build_object($6, $7, $8, $9, $10, $11), $20::pg_catalog.jsonb) FROM reserved RETURNING g2.id"
+profile_sql,nested,9600,276.554,0.0288,551228,"SELECT gql._lock_endpoints(TG_TABLE_SCHEMA, NEW.source, NEW.target)"
+profile_sql_blocks,nested,9600,74023,0,2119531349012258369,"SELECT gql._lock_endpoints(TG_TABLE_SCHEMA, NEW.source, NEW.target)"
+profile_sql,nested,19200,240.398,0.0125,7067118,"INSERT INTO tx_bench._adj_delta (node_id, incoming, edge_id, neighbor_id, present) VALUES ($1, $5, $3, $2, $4), ($2, $6, $3, $1, $4) ON CONFLICT (node_id, incoming, edge_id) DO UPDATE SET neighbor_id = excluded.neighbor_id, present = excluded.present"
+profile_sql_blocks,nested,19200,214087,0,8522627414598992094,"INSERT INTO tx_bench._adj_delta (node_id, incoming, edge_id, neighbor_id, present) VALUES ($1, $5, $3, $2, $4), ($2, $6, $3, $1, $4) ON CONFLICT (node_id, incoming, edge_id) DO UPDATE SET neighbor_id = excluded.neighbor_id, present = excluded.present"
+profile_sql,nested,9600,200.084,0.0208,1208438,"UPDATE tx_bench.nodes AS g0 SET properties = (g0.properties OPERATOR(pg_catalog.-) $1) OPERATOR(pg_catalog.||) gql._cast_property((SELECT COALESCE(pg_catalog.jsonb_object_agg(entry.k, entry.v), $5::pg_catalog.jsonb) FROM (VALUES ($1, pg_catalog.to_jsonb(gql._cast_property(pg_catalog.to_jsonb((gql._cast_property(gql._cast_property(g0.properties OPERATOR(pg_catalog.->) $2, $6::pg_catalog.jsonb), $7::pg_catalog.numeric) OPERATOR(pg_catalog.+) gql._cast_property($3, $8::pg_catalog.numeric))), $9::pg_catalog.int4)))) AS entry(k, v) WHERE entry.v IS NOT NULL), $10::pg_catalog.jsonb) WHERE (g0.labels COLLATE pg_catalog.""C"" OPERATOR(pg_catalog.@>) ARRAY[$11::pg_catalog.text]) AND g0.id OPERATOR(gql.=) $4 RETURNING gql._cast_property(g0.properties OPERATOR(pg_catalog.->) $12::pg_catalog.text, $13::pg_catalog.int4)"
+profile_sql_blocks,nested,9600,67401,0,3845449291027006532,"UPDATE tx_bench.nodes AS g0 SET properties = (g0.properties OPERATOR(pg_catalog.-) $1) OPERATOR(pg_catalog.||) gql._cast_property((SELECT COALESCE(pg_catalog.jsonb_object_agg(entry.k, entry.v), $5::pg_catalog.jsonb) FROM (VALUES ($1, pg_catalog.to_jsonb(gql._cast_property(pg_catalog.to_jsonb((gql._cast_property(gql._cast_property(g0.properties OPERATOR(pg_catalog.->) $2, $6::pg_catalog.jsonb), $7::pg_catalog.numeric) OPERATOR(pg_catalog.+) gql._cast_property($3, $8::pg_catalog.numeric))), $9::pg_catalog.int4)))) AS entry(k, v) WHERE entry.v IS NOT NULL), $10::pg_catalog.jsonb) WHERE (g0.labels COLLATE pg_catalog.""C"" OPERATOR(pg_catalog.@>) ARRAY[$11::pg_catalog.text]) AND g0.id OPERATOR(gql.=) $4 RETURNING gql._cast_property(g0.properties OPERATOR(pg_catalog.->) $12::pg_catalog.text, $13::pg_catalog.int4)"
+profile_sql,nested,9600,135.676,0.0141,25306,"SELECT 1 FROM ONLY ""tx_bench"".""edges"" x WHERE $1 OPERATOR(gql.=) ""source"" FOR KEY SHARE OF x"
+profile_sql_blocks,nested,9600,229388,0,3359555269976157241,"SELECT 1 FROM ONLY ""tx_bench"".""edges"" x WHERE $1 OPERATOR(gql.=) ""source"" FOR KEY SHARE OF x"
+profile_sql,nested,9600,91.128,0.0095,1808,"SELECT 1 FROM ONLY ""tx_bench"".""edges"" x WHERE $1 OPERATOR(gql.=) ""target"" FOR KEY SHARE OF x"
+profile_sql_blocks,nested,9600,229187,0,234630023578216002,"SELECT 1 FROM ONLY ""tx_bench"".""edges"" x WHERE $1 OPERATOR(gql.=) ""target"" FOR KEY SHARE OF x"
+profile_sql,nested,9600,82.026,0.0085,518400,"WITH locked AS MATERIALIZED (SELECT id FROM tx_bench.nodes WHERE id OPERATOR(gql.=) ANY($17) ORDER BY id USING OPERATOR(gql.<) FOR KEY SHARE) SELECT (SELECT count(*) FROM locked) = (SELECT count(DISTINCT id) FROM pg_catalog.unnest($17) AS e(id))"
+profile_sql_blocks,nested,9600,38435,0,93580130437071438,"WITH locked AS MATERIALIZED (SELECT id FROM tx_bench.nodes WHERE id OPERATOR(gql.=) ANY($17) ORDER BY id USING OPERATOR(gql.<) FOR KEY SHARE) SELECT (SELECT count(*) FROM locked) = (SELECT count(DISTINCT id) FROM pg_catalog.unnest($17) AS e(id))"
+profile_sql,nested,9600,51.288,0.0053,551228,"SELECT id FROM tx_bench.nodes WHERE id = $1 OR id = $2 ORDER BY id FOR KEY SHARE"
+profile_sql_blocks,nested,9600,74023,0,-8594724225263289755,"SELECT id FROM tx_bench.nodes WHERE id = $1 OR id = $2 ORDER BY id FOR KEY SHARE"
+profile_sql,nested,19200,46.985,0.0024,0,"TG_TABLE_NAME <> 'edges' OR (SELECT nspowner FROM pg_catalog.pg_namespace WHERE nspname = TG_TABLE_SCHEMA) <> current_user::pg_catalog.regrole"
+profile_sql_blocks,nested,19200,19200,0,2363967823685772565,"TG_TABLE_NAME <> 'edges' OR (SELECT nspowner FROM pg_catalog.pg_namespace WHERE nspname = TG_TABLE_SCHEMA) <> current_user::pg_catalog.regrole"
+profile_sql,nested,19200,40.926,0.0021,0,"SELECT gql._is_current_reservation(reservation) FROM tx_bench._ids WHERE id = $1 AND kind = $2"
+profile_sql_blocks,nested,19200,58128,0,-1775153404640068322,"SELECT gql._is_current_reservation(reservation) FROM tx_bench._ids WHERE id = $1 AND kind = $2"
+profile_sql,nested,9600,30.850,0.0032,8662,"SELECT g0.id FROM tx_bench.nodes AS g0 WHERE (g0.labels COLLATE pg_catalog.""C"" OPERATOR(pg_catalog.@>) ARRAY[$17::pg_catalog.text]) AND g0.id OPERATOR(gql.=) $1 LIMIT $16"
+profile_sql_blocks,nested,9600,28963,0,-5668060867976153831,"SELECT g0.id FROM tx_bench.nodes AS g0 WHERE (g0.labels COLLATE pg_catalog.""C"" OPERATOR(pg_catalog.@>) ARRAY[$17::pg_catalog.text]) AND g0.id OPERATOR(gql.=) $1 LIMIT $16"
+profile_sql,nested,9600,3.508,0.0004,0,"SELECT g2.id FROM (SELECT $12 AS id) AS g0 CROSS JOIN (SELECT $13 AS id) AS g1 CROSS JOIN (SELECT $14 AS id) AS g2"
+profile_sql_blocks,nested,9600,0,0,-4515796975731344644,"SELECT g2.id FROM (SELECT $12 AS id) AS g0 CROSS JOIN (SELECT $13 AS id) AS g1 CROSS JOIN (SELECT $14 AS id) AS g2"
+pg_wal,22760016
+pg_lock_waits_50ms,0
+pg_table,before_vacuum,_adj_delta,21152,668,0,2859008
+pg_table,before_vacuum,_ids,21160,0,0,2531328
+pg_table,before_vacuum,edges,16,10560,0,1785856
+pg_table,before_vacuum,nodes,24,10693,0,630784
+pg_vacuum_ms,18.282
+pg_table,after_vacuum,_adj_delta,21152,0,0,2859008
+pg_table,after_vacuum,_ids,21160,0,0,2531328
+pg_table,after_vacuum,edges,16,0,0,1785856
+pg_table,after_vacuum,nodes,24,0,0,630784
+rate,pggql,write,8,0,9600,0,0,3.211613,2989.15,2989.15
+latency,pggql,write,8,insert,9600,1.049,2.021
+latency,pggql,write,8,update,9600,1.043,2.664
+latency,pggql,write,8,delete,9600,0.705,1.212
+latency,pggql,write,8,commit,9600,1.103,4.886
+latency,pggql,write,8,write_tx,9600,3.350,33.862
+waiting for server to shut down.... done
+server stopped

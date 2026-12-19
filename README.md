@@ -71,7 +71,7 @@ Nodes, edges and adjacency data live in PostgreSQL and participate in the same t
 
 ## 🚀 Performance & Benchmarks
 
-We measured [pggql 1.0.1 candidate `8ee6dc7`](https://github.com/rioriost/pggql/tree/8ee6dc73dcd4597d12aca0c01043766b596b924c) on 19 December 2026 using its Debian packages for PostgreSQL 18.7 and 19.0. We ran one series per configuration on a shared Apple M4 Max with 2 vCPUs and 2 GiB per Linux ARM64 VM. The [samples and reproduction steps](docs/benchmarks/2026-12-19/) include package hashes and driver settings. These timings apply to this ARM64 host. We tested amd64 separately for correctness.
+We measured [pggql 1.0.1 candidate `1540636`](https://github.com/rioriost/pggql/tree/15406369770f5a0d1911cb22d33aa88baf49571d) on 19 December 2026 using its Debian packages for PostgreSQL 18.7 and 19.0. We ran one series per configuration on a shared Apple M4 Max with 2 vCPUs and 2 GiB per Linux ARM64 VM. The [samples and reproduction steps](docs/benchmarks/2026-12-19/) include package hashes and driver settings. These timings apply to this ARM64 host. We tested amd64 separately for correctness.
 
 ### Read latency
 
@@ -80,28 +80,28 @@ Cells show **median / p95 in milliseconds** across all inputs. Lower is faster. 
 <!-- reads:start -->
 | Suite | Case | n | pggql / PG 18.7 | pggql / PG 19.0 | AGE 1.8.0 / PG 18.7 | Neo4j 5.26.33 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| shortest | `chain_any` | 30 | 0.0530 / 0.111 | 0.0410 / 0.047 | 0.0645 / 0.129 | 2.6590 / 4.846 |
-| shortest | `wide_any` | 30 | 0.0515 / 0.139 | 0.0400 / 0.046 | 0.0690 / 0.133 | 2.6195 / 5.728 |
-| shortest | `wide_all` | 30 | 0.0530 / 0.089 | 0.0400 / 0.045 | 0.0880 / 0.137 | 2.7995 / 4.522 |
-| shortest | `wide_miss` | 30 | 0.0505 / 0.065 | 0.0395 / 0.045 | 0.0640 / 0.089 | 2.7420 / 5.000 |
-| patterns | `fixed` | 120 | 0.2265 / 0.288 | 0.1530 / 0.220 | 0.3365 / 0.407 | 0.7880 / 3.141 |
-| patterns | `selective` | 120 | 0.1185 / 0.170 | 0.0860 / 0.102 | 0.2345 / 0.300 | 0.7320 / 2.181 |
-| patterns | `wide` | 120 | 0.2425 / 0.322 | 0.1765 / 0.215 | 0.4505 / 0.526 | 0.9800 / 2.650 |
-| patterns | `fork` | 120 | 0.7575 / 1.236 | 0.6110 / 0.895 | 1.5865 / 2.111 | 1.2375 / 4.647 |
-| patterns | `cycle` | 120 | 0.1440 / 0.202 | 0.1030 / 0.122 | 0.5920 / 0.727 | 0.5955 / 1.855 |
-| patterns | `bounded` | 120 | 0.2350 / 0.307 | 0.1755 / 0.208 | 0.2515 / 0.297 | 0.8050 / 1.991 |
-| patterns | `segmented` | 120 | 0.2805 / 0.369 | 0.2000 / 0.233 | 0.2755 / 0.367 | 0.6235 / 2.049 |
-| patterns | `distinct` | 120 | 0.2105 / 0.284 | 0.1510 / 0.187 | 0.3400 / 0.410 | 0.5940 / 1.703 |
-| patterns | `topn` | 120 | 0.2440 / 0.294 | 0.1710 / 0.220 | 0.4415 / 0.504 | 0.7115 / 2.624 |
-| snb | `is3` | 48 | 0.2515 / 0.369 | 0.1945 / 0.262 | 6.1565 / 7.479 | 1.7665 / 3.665 |
-| snb | `ic9` | 48 | 2.6150 / 2.923 | 2.2095 / 2.592 | 298.3620 / 331.766 | 45.0595 / 54.703 |
-| snb | `ic13` | 48 | 0.8960 / 1.429 | 0.6745 / 1.135 | 6.7835 / 9.452 | 2.1420 / 3.795 |
-| lsqb | `q1` | 6 | 40.4595 / 41.525 | 38.0470 / 39.863 | 6220.2665 / 6322.016 | 413.3275 / 445.745 |
-| lsqb | `q2` | 6 | 31.0250 / 31.903 | 29.8735 / 30.928 | 2445.9760 / 2528.997 | 138.1560 / 156.352 |
-| lsqb | `q4` | 6 | 36.0365 / 36.710 | 36.8770 / 38.097 | 341.3935 / 347.381 | 579.7995 / 607.518 |
-| lsqb | `q5` | 6 | 32.5115 / 33.446 | 32.0445 / 34.174 | 346.7020 / 353.945 | 468.1815 / 484.590 |
-| analytics | `country_membership` | 6 | 27.1835 / 28.003 | 31.7280 / 33.669 | 625.6805 / 632.812 | 41.8490 / 45.202 |
-| analytics | `forum_replies` | 6 | 30.1790 / 30.487 | 33.9150 / 34.224 | 174.5080 / 180.127 | 53.3405 / 57.340 |
+| shortest | `chain_any` | 30 | 0.0410 / 0.047 | 0.0410 / 0.046 | 0.0400 / 0.045 | 1.7205 / 3.393 |
+| shortest | `wide_any` | 30 | 0.0400 / 0.045 | 0.0400 / 0.045 | 0.0420 / 0.048 | 1.6985 / 6.727 |
+| shortest | `wide_all` | 30 | 0.0400 / 0.045 | 0.0400 / 0.045 | 0.0570 / 0.062 | 1.7400 / 7.825 |
+| shortest | `wide_miss` | 30 | 0.0390 / 0.044 | 0.0390 / 0.044 | 0.0400 / 0.042 | 1.5440 / 2.874 |
+| patterns | `fixed` | 120 | 0.1520 / 0.184 | 0.1430 / 0.176 | 0.2605 / 0.282 | 0.5840 / 1.606 |
+| patterns | `selective` | 120 | 0.0820 / 0.106 | 0.0780 / 0.095 | 0.1760 / 0.189 | 0.6140 / 1.726 |
+| patterns | `wide` | 120 | 0.1795 / 0.222 | 0.1695 / 0.192 | 0.3665 / 0.406 | 0.8010 / 2.281 |
+| patterns | `fork` | 120 | 0.5925 / 0.870 | 0.5560 / 0.800 | 1.2355 / 1.567 | 1.1005 / 4.089 |
+| patterns | `cycle` | 120 | 0.1010 / 0.128 | 0.0950 / 0.109 | 0.4570 / 0.484 | 0.4950 / 1.990 |
+| patterns | `bounded` | 120 | 0.1735 / 0.213 | 0.1625 / 0.184 | 0.1710 / 0.203 | 0.6460 / 3.066 |
+| patterns | `segmented` | 120 | 0.1950 / 0.243 | 0.1840 / 0.209 | 0.1865 / 0.206 | 0.5785 / 1.689 |
+| patterns | `distinct` | 120 | 0.1500 / 0.182 | 0.1420 / 0.165 | 0.2670 / 0.288 | 0.5060 / 1.362 |
+| patterns | `topn` | 120 | 0.1720 / 0.204 | 0.1620 / 0.188 | 0.3220 / 0.347 | 0.5585 / 1.393 |
+| snb | `is3` | 48 | 0.1710 / 0.199 | 0.1710 / 0.184 | 4.8875 / 5.477 | 1.3855 / 3.580 |
+| snb | `ic9` | 48 | 1.7920 / 2.003 | 1.7860 / 2.018 | 262.3525 / 287.613 | 38.8530 / 47.676 |
+| snb | `ic13` | 48 | 0.5670 / 0.912 | 0.5375 / 0.911 | 5.3530 / 6.411 | 1.6020 / 5.297 |
+| lsqb | `q1` | 6 | 35.6585 / 36.841 | 33.5035 / 34.708 | 6058.2725 / 6067.626 | 340.9240 / 348.940 |
+| lsqb | `q2` | 6 | 27.8955 / 28.535 | 27.7500 / 28.402 | 2092.1605 / 2093.776 | 106.5505 / 109.769 |
+| lsqb | `q4` | 6 | 32.4580 / 33.209 | 32.2450 / 33.887 | 296.6365 / 300.435 | 490.9705 / 495.783 |
+| lsqb | `q5` | 6 | 29.0750 / 29.715 | 28.2190 / 28.815 | 310.6505 / 313.397 | 387.5835 / 397.057 |
+| analytics | `country_membership` | 6 | 27.3895 / 28.095 | 28.8970 / 29.309 | 537.2730 / 553.490 | 33.6595 / 38.161 |
+| analytics | `forum_replies` | 6 | 29.8730 / 30.637 | 30.5150 / 31.989 | 143.1170 / 149.147 | 48.1465 / 49.535 |
 <!-- reads:end -->
 
 PostgreSQL used psql with JIT and parallel query workers disabled. Neo4j used Java and Bolt. The drivers rejected results that failed validation before reporting timings. Shortest-path checks cover count and minimum and maximum length. SNB `ic9` combines GQL, SQL and an index on recent messages. LSQB `q1` spans seven edges and `q4` has four incident edges. The pggql LSQB counts use legacy implicit grouping. Both pggql runs use a statistics target of 2,000 on LSQB node and edge labels, including analytics. These single series on a shared host cannot isolate the effect of the PostgreSQL version.
@@ -113,13 +113,15 @@ Cells show **total committed TPS / write transaction p95 in milliseconds**. Each
 <!-- transactions:start -->
 | Workload | Clients | pggql / PG 18.7 | pggql / PG 19.0 | AGE 1.8.0 / PG 18.7 | Neo4j 5.26.33 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| write | 1 | 987.98 / 1.327 | 1322.08 / 0.991 | 207.19 / 6.124 | 386.79 / 6.402 |
-| write | 4 | 1778.16 / 3.093 | 2673.46 / 1.941 | 466.37 / 32.393 | 1007.62 / 9.731 |
-| write | 8 | 1480.98 / 23.099 | 2902.97 / 3.958 | 460.63 / 46.675 | 1361.28 / 26.998 |
-| mixed | 1 | 3406.57 / 1.202 | 2917.95 / 1.388 | 794.69 / 5.377 | 486.91 / 8.543 |
-| mixed | 4 | 5958.02 / 2.964 | 5033.48 / 3.076 | 1787.47 / 34.456 | 1312.92 / 31.426 |
-| mixed | 8 | 6249.48 / 6.708 | 7306.60 / 4.804 | 1790.25 / 45.760 | 1833.10 / 39.095 |
+| write | 1 | 1499.83 / 0.737 | 1609.39 / 0.711 | 298.68 / 3.496 | 429.59 / 6.078 |
+| write | 4 | 2134.58 / 2.538 | 3041.87 / 1.513 | 520.47 / 32.502 | 1160.20 / 8.430 |
+| write | 8 | 1882.69 / 5.724 | 3156.62 / 3.179 | 515.11 / 44.914 | 1607.53 / 17.088 |
+| mixed | 1 | 4130.89 / 0.948 | 4271.75 / 0.867 | 1109.13 / 3.667 | 676.36 / 6.815 |
+| mixed | 4 | 6619.54 / 2.542 | 7196.51 / 1.946 | 1918.12 / 33.438 | 1645.61 / 28.326 |
+| mixed | 8 | 6890.94 / 4.811 | 7745.07 / 3.955 | 1951.28 / 43.532 | 2157.48 / 36.273 |
 <!-- transactions:end -->
+
+The comparison keeps the original manual statistics update on the small ID registry before warmup. As writes accumulate, this can increase the cost of foreign key checks. [Separate PG18 and PG19 diagnostics](docs/benchmarks/2026-12-19/registry/) show the effect of leaving registry statistics to PostgreSQL or refreshing them after warmup.
 
 ---
 
