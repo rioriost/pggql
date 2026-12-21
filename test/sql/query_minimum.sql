@@ -469,6 +469,79 @@ BEGIN
         (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
     ),q;
 END $correlated_shared_edge$;
+
+-- §24.2 and §4.3.5.1. Two mandatory MATCH clauses can traverse the
+-- same mixed-graph edge independently without changing its identity.
+CREATE FUNCTION pg_temp.mixed_graph_heading(text,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_mixed_graph_heading' LANGUAGE C STRICT;
+DO $mixed_graph_model$
+DECLARE
+    a_id gql.graphid;
+    b_id gql.graphid;
+    edge_id gql.graphid;
+    c record;
+    q text;
+    empty_q text;
+    edge_properties gql.property_map := (SELECT properties FROM opening65.edges WHERE label='Arc' LIMIT 1);
+BEGIN
+    SELECT DISTINCT source,target INTO STRICT a_id,b_id FROM opening65.edges
+        WHERE label='Arc' AND source<>target;
+    FOR c IN SELECT * FROM (VALUES
+        (true,false),(true,false),(false,false),(false,false),(true,true),(false,true)
+    ) shapes(directed,is_loop) LOOP
+        INSERT INTO opening65._ids(kind) VALUES ('e') RETURNING id INTO edge_id;
+        INSERT INTO opening65.edges(id,source,target,label,directed,properties)
+            VALUES (edge_id,a_id,CASE WHEN c.is_loop THEN a_id ELSE b_id END,'Mixed',c.directed,edge_properties);
+    END LOOP;
+
+    FOR c IN
+        WITH modes(direction, before_edge, after_edge) AS (VALUES
+            ('any','-[',']-'),('right','-[',']->'),('left','<-[',']-')
+        ) SELECT first.direction AS first_mode, second.direction AS second_mode,
+            format('MATCH (:Repeat),(u)%se:Mixed%s(v) MATCH (x)%se%s(y) RETURN u,e,v,x,y',
+                first.before_edge,first.after_edge,second.before_edge,second.after_edge) AS source
+            FROM modes first CROSS JOIN modes second
+    LOOP
+        q := c.source;
+        empty_q := replace(q,':Repeat',':Missing');
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.mixed_graph_heading('opening65',q),q;
+        ASSERT pg_temp.mixed_graph_heading('opening65',empty_q),empty_q;
+        ASSERT NOT EXISTS (SELECT FROM gql.request(empty_q)
+            t(u gql.typed_node_value,e gql.typed_edge_value,v gql.typed_node_value,
+              x gql.typed_node_value,y gql.typed_node_value)),empty_q;
+        ASSERT NOT EXISTS (
+            WITH edges AS (
+                SELECT id,source,target,directed,gql.property_map_send(properties) AS payload
+                    FROM opening65.edges WHERE label='Mixed'
+            ), orientations AS (
+                SELECT *,source AS first_node,target AS second_node,true AS forward FROM edges
+                UNION ALL
+                SELECT *,target,source,false FROM edges WHERE source<>target
+            ), expected AS (
+                SELECT a.first_node,a.id,a.second_node,b.first_node,b.second_node,a.directed,
+                       CASE WHEN a.directed THEN a.source ELSE least(a.source,a.target) END,
+                       CASE WHEN a.directed THEN a.target ELSE greatest(a.source,a.target) END,
+                       a.payload,true
+                    FROM orientations a JOIN orientations b USING (id) CROSS JOIN generate_series(1,2)
+                    WHERE (c.first_mode='any' OR a.directed AND (a.source=a.target OR a.forward=(c.first_mode='right')))
+                      AND (c.second_mode='any' OR b.directed AND (b.source=b.target OR b.forward=(c.second_mode='right')))
+            ), actual AS (
+                SELECT (u).id,(e).id,(v).id,(x).id,(y).id,(e).directed,
+                       CASE WHEN (e).directed THEN (e).source ELSE least((e).source,(e).target) END,
+                       CASE WHEN (e).directed THEN (e).target ELSE greatest((e).source,(e).target) END,
+                       gql.property_map_send((e).properties),
+                       (u).graph='opening65' AND (v).graph='opening65' AND (x).graph='opening65'
+                           AND (y).graph='opening65' AND (e).graph='opening65' AND (e).label='Mixed'
+                    FROM gql.request(q) t(u gql.typed_node_value,e gql.typed_edge_value,v gql.typed_node_value,
+                        x gql.typed_node_value,y gql.typed_node_value)
+            )
+            (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+            UNION ALL
+            (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+        ),q;
+    END LOOP;
+END $mixed_graph_model$;
 ROLLBACK;
 
 -- §24.2(1), Cor. 1. One root schema, GC04 + GG01. No automatic population.

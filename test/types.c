@@ -3128,6 +3128,27 @@ fixed_result_query(const char *graph, const char *source)
 	return query;
 }
 
+/* §24.2. Inspect the declared heading of a fixed mixed-graph read. */
+PG_FUNCTION_INFO_V1(pg_gql_test_mixed_graph_heading);
+
+Datum
+pg_gql_test_mixed_graph_heading(PG_FUNCTION_ARGS)
+{
+	GqlQuery   *query;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
+								text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	VERIFY(list_length(query->sites->composite.result->element->fields) == 5);
+	checked_result_field(query, "u", GQL_TYPED_NODE, false, -1);
+	checked_result_field(query, "e", GQL_TYPED_EDGE, false, -1);
+	checked_result_field(query, "v", GQL_TYPED_NODE, false, -1);
+	checked_result_field(query, "x", GQL_TYPED_NODE, false, -1);
+	checked_result_field(query, "y", GQL_TYPED_NODE, false, -1);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §4.15.4 D23. The dynamic projection must be checked before SQL
  * chooses representatives, whether or not the Boolean column is checked. */
 PG_FUNCTION_INFO_V1(pg_gql_test_distinct_field_domains);

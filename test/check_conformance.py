@@ -354,7 +354,7 @@ class InventoryTests(unittest.TestCase):
         rules = iso.index()
         iso.evidence(rules)
         samples = {
-            "24.2:model": ("open_model_probe", "path_orientations"),
+            "24.2:model": ("open_model_probe", "path_orientations", "mixed_graph_model"),
             "24.2:semantics": (
                 "syntax_semantics_probe", "path_orientations", "scalar_comparison_matrix",
                 "fixed_match_natural_join",
