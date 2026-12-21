@@ -5171,8 +5171,13 @@ BEGIN
                 INTO STRICT actual USING q;
             ASSERT actual IS NOT DISTINCT FROM atom.expected,q;
         END LOOP;
-        q := 'RETURN COALESCE('||repeat('NULL,',520)||atom.material||') AS v';
+        -- Both material ends survive compaction even when every NULL
+        -- argument between them is removed from the execution plan.
+        q := format('RETURN COALESCE(%1$s,%2$s%1$s) AS v',atom.material,repeat('NULL,',520));
         ASSERT pg_temp.null_site('USE minimum MATCH (:Missing) '||q,atom.family,true),q;
+        EXECUTE format('SELECT to_jsonb(v) FROM gql.request($1) t(v %s)',atom.carrier)
+            INTO STRICT actual USING q;
+        ASSERT actual IS NOT DISTINCT FROM atom.expected,q;
     END LOOP;
 
     -- A written CASE needs a result expression. The abbreviation
