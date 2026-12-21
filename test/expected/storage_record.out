@@ -1,3 +1,5 @@
 -- SPDX-License-Identifier: MIT
 \set ECHO none
+record value header boundary passed
+open graph property boundaries checked
 record codec checks passed

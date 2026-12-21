@@ -5,6 +5,7 @@
 \pset format unaligned
 \pset tuples_only on
 SET client_min_messages = error;
+SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = public, gql;
 DO $$
@@ -861,6 +862,9 @@ BEGIN
     ASSERT (SELECT n = '12'::jsonb AND fraction::text = '0.20' AND approx = 0.01 AND hit
         FROM gql.request(source) AS t(n jsonb, fraction jsonb, approx double precision, hit boolean)),
         'Unicode decimal digits retain their values and scale in mixed-script tokens';
+    -- One token consumes a two-, three- and four-byte decimal digit.
+    ASSERT (SELECT ok FROM gql.request(U&'RETURN \0661\FF12\+01D7D1=123
+        AND 0b1010=10 AND 0o17=15 AND 0xAf=175 AS ok') AS t(ok boolean));
     ASSERT ARRAY(SELECT format('%s@%s', feature_id, character_position)
         FROM gql.flag(source) ORDER BY character_position) =
         ARRAY['GL04@' || strpos(source, U&'.\0662'), 'GQ13@' || strpos(source, 'LIMIT')],
@@ -895,7 +899,7 @@ BEGIN
     END LOOP;
 END;
 $$;
-DO $$
+DO $integer_limit$
 DECLARE
     max_digits constant integer := 131072;
     unicode_zeroes constant text := repeat(U&'\+01D7E2', max_digits - 1);
@@ -940,8 +944,7 @@ BEGIN
         RAISE EXCEPTION 'flagging accepted too many digits in an integer count';
     EXCEPTION WHEN program_limit_exceeded THEN NULL;
     END;
-END;
-$$;
+END $integer_limit$;
 DO $$
 DECLARE
     source text;
@@ -1253,8 +1256,6 @@ BEGIN
                          ('RETURN UNKNOWN = 1 AS hit'),
                          ('RETURN NULLIF(UNKNOWN, 1) IS NULL AS hit'),
                          ($gql$RETURN (CASE 1 WHEN 's' THEN FALSE END) IS NOT NULL AS hit$gql$),
-                         ($gql$RETURN (CASE WHEN TRUE THEN 7 ELSE 'str' END) IS NOT NULL AS hit$gql$),
-                         ('RETURN COALESCE(NULL, TRUE, 7) IS NOT NULL AS hit'),
                          ('RETURN SUM(TRUE) = 0 AS hit'),
                          ($gql$RETURN CASE WHEN FALSE THEN AVG('str') ELSE 0 END = 0 AS hit$gql$),
                          ('RETURN EXISTS { LIMIT 0 RETURN SUM(FALSE) AS invalid } AS hit')
@@ -1275,6 +1276,18 @@ BEGIN
                 GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
                 ASSERT detail = 'Cannot compare boolean and numeric.', detail;
             END IF;
+        END;
+    END LOOP;
+    -- §19.5 accepts a union-valued primary. The legacy SQL entry point
+    -- still enforces a single result family for these expressions.
+    FOR source IN VALUES ($gql$RETURN (CASE WHEN TRUE THEN 7 ELSE 'str' END) IS NOT NULL AS hit$gql$),
+                         ('RETURN COALESCE(NULL, TRUE, 7) IS NOT NULL AS hit')
+    LOOP
+        ASSERT (SELECT hit FROM gql.request(source) t(hit boolean)),source;
+        BEGIN
+            PERFORM FROM gql.query(NULL, source) AS t(hit boolean);
+            RAISE EXCEPTION 'a direct query accepted mixed conditional results: %',source;
+        EXCEPTION WHEN datatype_mismatch THEN NULL;
         END;
     END LOOP;
     ASSERT (SELECT missing AND more FROM gql.request(
@@ -3712,13 +3725,7 @@ BEGIN
     FOR source IN VALUES ('RETURN COUNT(*) AS hits ORDER BY COUNT(*) + 1'),
                          ('RETURN COUNT(*) AS hits ORDER BY (COUNT(*) = 1)')
     LOOP
-        BEGIN
-            PERFORM FROM gql.request(source) AS t(hits bigint);
-            RAISE EXCEPTION 'a request executed an unsupported compound aggregate sort key: %', source;
-        EXCEPTION WHEN feature_not_supported THEN
-            ASSERT SQLERRM = 'compound GQL terminal sort keys containing aggregates are not supported',
-                SQLERRM || ': ' || source;
-        END;
+        ASSERT (SELECT array_agg(hits)=ARRAY[1::bigint] FROM gql.request(source) AS t(hits bigint)),source;
     END LOOP;
     ASSERT EXISTS (SELECT FROM gql.query(g,
         'MATCH (n) RETURN DISTINCT n AS renamed ORDER BY n') AS t(renamed gql.node_value)),
@@ -3748,11 +3755,19 @@ BEGIN
                 AND detail = 'Status: error: syntax error or access rule violation', source;
         END;
     END LOOP;
+    BEGIN
+        PERFORM FROM gql.request($gql$
+            MATCH ("row\u0020item") RETURN EXISTS { RETURN "row item" } AS hit
+        $gql$) AS t(hit boolean);
+        RAISE EXCEPTION 'inherited name accepted as an implicit result alias';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM LIKE 'GQL RETURN name % conflicts with a fixed outer binding', SQLERRM;
+    END;
     ASSERT EXISTS (SELECT FROM gql.request('MATCH (n) RETURN n') AS t(n gql.node_value))
         AND (SELECT bool_and(hit) FROM gql.request($gql$
-            MATCH ("row\u0020item") RETURN EXISTS { RETURN "row item" } AS hit
+            MATCH ("row\u0020item") RETURN EXISTS { RETURN `row item` AS inner_item } AS hit
         $gql$) AS t(hit boolean)),
-        'bare bindings get implicit aliases, including inherited decoded names';
+        'local bindings get implicit aliases and an inherited decoded name can be renamed';
     RESET SESSION AUTHORIZATION;
     PERFORM gql.create_node(g, jsonb_build_object(
         'name', 'length check', 'at_limit', repeat(chr(128578), 131072),

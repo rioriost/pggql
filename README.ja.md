@@ -37,7 +37,7 @@
 
 **pggql**（`CREATE EXTENSION pg_gql`）は PostgreSQL 内でプロパティグラフを扱う拡張です。ISO GQL（ISO/IEC 39075:2024）の一部を実装しています。
 
-[構文検査の回帰テスト](test/sql/query_iso_flags.sql)では、2024年版の任意機能 ID 228 件について、代表例での検出と文字位置を確認します。[機能・試験対応表](docs/phase_2_features_ja.md#execution-scope)に、構文を認識できる範囲、実行できる範囲、適合性の未確認事項をまとめています。最低適合の対象、試験結果、残課題は [§24.2 の条項別点検](docs/iso_24_2_ja.md)を参照してください。
+[構文検査の回帰テスト](test/sql/query_iso_flags.sql)では、2024年版の任意機能 ID 228 件について、代表例での検出と文字位置を確認します。[機能・試験対応表](docs/phase_2_features_ja.md#execution-scope)に、構文を認識できる範囲、実行できる範囲、適合性の未確認事項をまとめています。最低適合の対象、試験結果、残課題は [§24.2 の条項別点検](docs/iso_24_2_ja.md)を参照してください。 [必須規則の台帳](test/conformance/README.md)では、両版の試験で確認した経路と、規則全体の判定を分けて集計しています。
 
 ノード、辺、隣接情報を PostgreSQL に保存し、リレーショナルテーブルと同じトランザクションで更新できます。
 
@@ -246,6 +246,12 @@ GQL の `SELECT` は、`NEXT` の後も含め、既定で 1.0.0 の集約動作�
 
 `gql.request` を含むトランザクションは PostgreSQL 側で制御します。削除、経路の分岐、グラフのコピーには[実行上の制限](docs/phase_2_features_ja.md#write-safety)があります。
 
+**開発版での数値型の変更**　更新前に、閉鎖グラフの保存済み宣言とデータを[新しい精度の規則](docs/phase_2_features_ja.md)と照合してください。
+`INT(p)` と `UINT(p)` は二進精度を指定します。p が77以上の場合、以前は格納できた値が新しい値域を超えることがあります。
+`FLOAT(24)` は倍精度になります。`FLOAT(1)`、符号付き255ビットまたは符号なし256ビットを超える精度の指定は移行前に見直してください。
+引数なしの `CHAR` は1文字に限定されます。131,072文字を超える長さ指定も移行前に確認してください。
+既存の CHECK 制約には更新前の範囲が残ります。再検証では保存済み宣言に新しい規則を適用します。
+
 宣言が保存された既存の閉鎖グラフでは、更新後の保守時間帯にテーブル所有者がグラフごとに `SELECT gql.revalidate_graph_type('my_graph');` を実行してください。保存済みの宣言からノードと辺の制約を再作成し、全行を検査します。排他ロックが必要です。違反があれば変更は取り消されるため、データを確認・修正して再実行してください。
 
 ### 4. ローカルでのコンテナビルド・実行
@@ -417,6 +423,7 @@ $$) AS t(greeting text, city text);
 | `gql.execute_ddl(p_statement)` | `VOLATILE` | GQL カタログ DDL（`CREATE/DROP PROPERTY GRAPH`, `CREATE/DROP PROPERTY GRAPH TYPE`）を実行します。 |
 | `gql.request(p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `VOLATILE` | 対応するセッション設定、カタログ操作、問合せ、更新を実行します。 |
 | `gql.flag(p_statement)` | `STABLE` / `PARALLEL SAFE` | 構文から機能 ID と位置を返します。実行時には未対応の構文も含みます。 |
+| `gql.flag(p_statement, p_working_graph)` | `STABLE` / `PARALLEL RESTRICTED` | 指定した初期グラフの型を参照し、固定 MATCH と OPTIONAL MATCH のソートキーの宣言型も検査します。 |
 | `gql.create_graph(p_graph)` / `gql.drop_graph(p_graph)` | `VOLATILE` | ネイティブグラフを作成・削除する SQL ライフサイクル関数です。 |
 | `gql.compact(p_graph [, p_max_chunks])` | `VOLATILE` | 更新差分（`_adj_delta`）を最大 `p_max_chunks`（既定 `128`）単位で圧縮隣接チャンク（`chunk-v2`）へ統合します。 |
 | `gql.walk(p_graph, p_start, p_max_hops [, p_direction [, p_max_results]])` | `STABLE` | `p_start` を起点に有界な幅優先探索を実行します（`p_direction` は `'out'` / `'in'` / `'both'`）。 |
@@ -563,7 +570,7 @@ flowchart TD
 | `src/query/execute.c` | クエリ実行、`execute_fixed_count`、並列 `GqlGraphScan` CustomScan、`DestTuplestore` ストリーミング |
 | `src/query/shortest.c` | RLS 可視性キャッシュ対応の B-Tree 直接走査双方向 BFS（`GqlBfsDirect`） |
 | `formal/` | **Lean 4** 形式仕様（`PggqlFormal.lean`）、**Frama-C** ACSL 契約、**CBMC** ハーネス、**TLA+** モデル |
-| `test/` | SQL 回帰テスト 45 本（`test/sql/`）、分離レベルテスト 22 本（`test/specs/`）、リカバリ・レプリケーション・更新の TAP テスト 128 本（`test/t/`） |
+| `test/` | SQL 回帰テスト 46 本（`test/sql/`）、分離レベルテスト 22 本（`test/specs/`）、リカバリ・レプリケーション・更新・セッションの TAP テスト 162 本（`test/t/`） |
 | `tools/` | コンテナテストランナーおよび Apache AGE / Neo4j 比較ベンチマークスイート |
 
 ---
@@ -578,7 +585,7 @@ flowchart TD
 # Apple Container ランタイムの起動
 container system start --enable-kernel-install
 
-# PostgreSQL 18 上での全テスト実行（回帰 45 本、分離 22 本、TAP 128 本）
+# PostgreSQL 18 上での全テスト実行（回帰 46 本、分離 22 本、TAP 162 本）
 make test
 
 # PostgreSQL 19 上での全テスト実行
@@ -598,7 +605,7 @@ make test-formal
 # Lean 4 形式モデルと実 PostgreSQL エンジンの差分検証
 make test-formal-engine
 
-# Frama-C WP と Z3 による varint 隣接エンコーダの ACSL 契約検証
+# 隣接リストの可変長整数、プロパティマップ、正確数、レコード形式の ACSL 契約を検証
 make test-frama-c
 
 # 正規化・識別子は PG18 で Unicode 16.0、PG19 で 17.0 を使用
@@ -614,7 +621,7 @@ GitHub Actions ワークフロー [`.github/workflows/docker-publish.yml`](.gith
 1. **自動起動トリガー**:
    - リリースタグは配布物の検証後に公開します。`main` へのプッシュではイメージを検査します。定期・手動の再ビルドには公開済みの最新安定版のソースを使います。
    - **PostgreSQL 18 / 19 のバージョンアップ**: 日次スケジュール実行される `tools/resolve-pg-images.py` が Docker Hub 公式 `library/postgres` の最新 `18.x-bookworm` / `19.x-bookworm` タグおよびイメージ更新日時を監視し、新バージョンまたはセキュリティ再ビルドを自動検知。
-2. **品質ゲート**: プッシュ前に必ず解決された PostgreSQL 18 / 19 の各バージョン上で **SQL 回帰テスト 45 本・分離レベルテスト 22 本・TAP テスト 128 本**、および本番ランタイムイメージの起動・GQL 実行スモークテスト（`tools/test-runtime-image.sh`）を完走させます。
+2. **品質ゲート**: プッシュ前に必ず解決された PostgreSQL 18 / 19 の各バージョン上で **SQL 回帰テスト 46 本・分離レベルテスト 22 本・TAP テスト 162 本**、および本番ランタイムイメージの起動・GQL 実行スモークテスト（`tools/test-runtime-image.sh`）を完走させます。
 3. **シークレット設定**: GitHub リポジトリの Actions Secrets に `DOCKERHUB_TOKEN`（Docker Hub アクセストークン）を設定することで、`linux/amd64` / `linux/arm64` マルチアーキテクチャイメージのプッシュと Docker Hub 概要ページの自動同期が有効になります（ユーザー名は既定で `rioriost`、Variables の `DOCKERHUB_USERNAME` で変更可能）。
 
 ### ベンチマークスイートの再現手順（`pggql` vs. Apache AGE vs. Neo4j）

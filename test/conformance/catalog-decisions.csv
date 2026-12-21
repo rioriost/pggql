@@ -1,0 +1,33 @@
+rules,verdict,basis
+4.8.2:L1.2,pass,pg_gql_request establishes the active root before execute_query. Both attempts to reenter from the same DDL callback see the guard even after catching the first error
+4.8.2:L1.5,pass,PG_FINALLY clears the root guard on success and ERROR. After each exit an independent read sees the saved session value and a following DDL request can enter again
+12.1:BNF54,pass,parse_graph_ddls starts with a mandatory clause and loops over adjacent CREATE and DROP clauses. The catalog tests exercise single and mixed sequences
+12.1:BNF55 12.1:BNF56,pass,parse_graph_ddl dispatches both GC04 primitives. Schema and closed type management and procedure calls have no production in the selected profile
+12.1:SR1,pass,The parsed list remains one statement. The catalog loop runs successive clauses with command counter advances so later clauses see earlier changes
+12.1:GR2,pass,execute_catalog_request calls finish_omitted_request after successful SPI execution. catalog_open checks the absence of rows and query_minimum/completion also records 00001 for a sequence
+12.4:SR1 12.4:SR2,pass,parse_create_graph records the open CREATE and its graph target independently of PROPERTY and the placement of OR REPLACE. The spelling matrix exercises both operations
+12.4:SR3 12.5:SR2,pass,parse_graph_name restricts both targets to the single root. catalog_open rejects directory paths and private_type_targets rejects both operations under actual graph and type parents
+12.4:SR4 12.5:SR3,pass,parse_root_catalog_parent normalizes all explicit root forms to the same scope as the implicit parent. Cross-spelling duplicate and missing checks observe a single catalog
+12.4:SR5 12.5:SR4,pass,Both operations retain the decoded target identifier through lock and lookup. Tests include GRAPH and PROPERTY as names and quoted names in private_type_targets
+12.4:SR6,pass,Without replacement the writable path checks is_catalog_graph and the sequence path checks the projected name state. Duplicate requests fail with 42000 even under changed helper ACLs
+12.4:GR2,pass,lock_graph_for_drop obtains the existing descriptor only when present. Replacement clears populated storage and changes identity. Missing targets are created and denied replacements fire no drop trigger
+12.4:GR3,pass,The GG01 path can erase the unused name. Two 32-bit OID spaces plus bounded program and parameter names and one fresh name per CREATE fit below the 2^62 legal candidates of FreshContext.choose_fresh. private_type_targets exercises the 63-byte spelling and conflicting namespaces
+12.4:GR4 17.3:BNF301,pass,The generated type target pairs the resolved root with that fresh name. open_name_erasure covers the validated GG01 path after any replacement drop. execute_graph_ddl omits type DDL and the event trigger checks even transient operations
+12.5:SR1,pass,The DROP branch records one graph name for either GRAPH spelling. catalog_open checks every root spelling with both forms
+12.5:SR5,pass,lock_graph_for_drop handles standalone misses and annotate_catalog_request_names handles projected misses. Both raise 42000 and a failing sequence preserves prior registration
+12.5:GR2,pass,lock_graph_for_drop validates logical name and schema identity under lock before removal. The matrix tracks the exact metadata OID and catalog_acl checks rejected access
+12.5:GR3,pass,The GG01 descriptor has no constraining type. The drop path has no type to release and private_type_targets verifies that an unrelated domain survives unchanged
+12.5:GR4,pass,drop_graph_storage destroys the descriptor or marks retained physical storage retired so has_graph_identity rejects it. query_graph_ddl checks both physical removal and logical removal with a dependent SQL view
+17.1:BNF289 17.1:SR1,pass,parse_root_catalog_parent accepts absolute and relative root references. GE08 substitution is outside the profile
+17.1:BNF290 17.1:SR2,pass,Only the single slash identifies the absolute root schema. parse_graph_name rejects additional path segments and the tests cover the root and named subpaths
+17.1:BNF292 17.1:SR3,pass,Relative selection accepts predefined names through parse_root_catalog_parent. The parent-step branch fails at the root as tested by catalog_open
+17.1:BNF293 17.1:SR4,pass,The matrix checks HOME_SCHEMA and CURRENT_SCHEMA and the single dot. ID002 fixes home and current to the same root for every principal
+17.1:BNF294 17.1:BNF296 17.1:SR5,pass,IL020 sets directory depth to zero. parse_graph_name rejects the remaining slash in absolute schema paths with zero or multiple intervening directories
+17.1:BNF295 17.1:SR6,pass,Under Cor.1 each relative directory path starts with a parent step. parse_root_catalog_parent cannot ascend from the root and catalog_open rejects single and repeated ascents
+17.2:BNF298,pass,parse_graph_name accepts explicit and omitted parents and keeps the final graph name. Both creation and removal resolve all five spellings
+17.2:SR2,pass,annotate_catalog_request_names and the standalone catalog checks distinguish absent names from graphs and conflicting types. catalog_read_only checks wrong-kind conflicts before write checks. IW014 classifies no names as confusable
+17.3:SR2,pass,Only the fresh generated target is reachable. private_type_missing proves absence in the root for a complete forbidden set. private_type_targets checks that the open path leaves the graph type catalog unchanged
+17.6:BNF306 17.6:SR2,pass,Explicit schema parents and the default current root share one namespace. parse_graph_name rejects object chains with and without a schema prefix
+17.6:SR1,pass,parse_root_catalog_parent consumes one slash for the root and requires a slash after predefined names. catalog_open rejects missing and doubled slashes including comment-separated tokens
+17.6:SR3 17.6:SR4 17.6:SR5,pass,For GC04 only an empty object chain can end at a schema. The parser short-circuits all nonempty chains and catalog_open exercises zero and one and multiple names
+17.6:SR6,pass,The final object exists only on the nonempty branch of SR5. It cannot serve as a graph parent under GC04. private_type_targets rejects existing graph and type parents on CREATE and DROP

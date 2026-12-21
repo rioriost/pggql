@@ -86,7 +86,10 @@ Graph data copying and optional catalog calls remain unsupported (`0A000`).
 Direct `gql.execute_ddl` does not attach GQL status descriptions.
 
 For this SQL entry point the GQL catalog presents a single root schema, also
-used as the home and current schema. `scratch`, `/scratch`, `./scratch`,
+used as the home and current schema. Its owner is the current database
+owner (`pg_database.datdba`). A database `CREATE` grant allows creation
+without transferring ownership of the root or another graph.
+`scratch`, `/scratch`, `./scratch`,
 `CURRENT_SCHEMA/scratch`, and `HOME_SCHEMA/scratch` address the same graph.
 These prefixes also work on names in `LIKE` and on graph type names, which
 map to `public` by default. Write `CREATE GRAPH /scratch TYPED /MyType` to
@@ -109,7 +112,7 @@ spelling. A graph stays mapped if the unrelated schema is later renamed or
 removed. `gql.graphs` shows the logical `graph_name` and its `storage_schema`.
 Use `storage_schema` for SQL `GRANT`, RLS policies and lower-level storage
 functions such as `gql.nodes`. Do not rename a mapped storage schema or edit
-its managed `_graph.format` column comment: the comment stores the decoded
+its managed `_graph.format` column comment. The comment stores the decoded
 name and is preserved by `pg_dump`/`pg_restore`. If an unrelated SQL schema
 occupies the generated alias, `gql.request` allocates another. It continues
 to resolve the graph by its logical name even after the earlier aliases are
@@ -118,6 +121,26 @@ freed. Dropping a missing logical graph reports `42000`, or `01G03` with
 a physical collision when it would need to create storage at an occupied alias.
 Use GQL DDL to create or replace a mapped graph; the SQL `gql.create_graph` helper creates a physical
 schema and cannot create a second graph with the same logical name.
+
+New graphs also store a random 128-bit instance identifier in the comment
+on `_graph.generation`. The column value can change without affecting this
+identifier. Keep both managed comments when dumping and restoring graphs.
+Changing or removing the identifier invalidates existing session references.
+Using such a reference raises `22G11`, even if the name and metadata OID
+still match. Rebind the graph by name to select the current instance.
+
+Older graphs without this identifier remain usable without a migration or
+a write on first access. Sessions distinguish them by the OIDs of the storage
+schema and the `_graph`, `nodes` and `edges` tables. Restart sessions running
+an older extension binary after upgrading. Simultaneous reuse of all four
+OIDs cannot distinguish two unmarked graphs.
+
+If another connection creates or replaces a graph after the snapshot was
+taken, catalog lookup can resolve a graph whose metadata is invisible to
+that snapshot. Reads and drops then fail with SQLSTATE `40001`. For such
+a request the [libpq adapter](../src/pggql_client.h) adds GQLSTATUS `40000`.
+Retry the entire transaction. Missing metadata that is still absent in
+the current graph or a storage format mismatch raises `55000`.
 
 - Under pggql's exact-label policy, a node must match exactly one declared
   label set, with no missing or extra labels. Omitting all labels from a node type

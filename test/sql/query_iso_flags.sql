@@ -46,7 +46,7 @@ BEGIN
         ('G035@24', $q$MATCH (p = (a)-[]->(b)){2} RETURN GRAPH_ID(a)$q$),
         ('G037@23', $q$MATCH (a:Person)-[e]->? (b:Person) RETURN COUNT(*) AS cnt GROUP BY ()$q$),
         ('G038@7 G048@8', $q$MATCH (part = ()) RETURN *$q$),
-        ('G039@12 G080@10 G081@12', $q$MATCH (a)-/<KNOWS/-(b) RETURN a AS a, b AS b$q$),
+        ('G039@10 G081@13', $q$MATCH (a)<-/<KNOWS>/->(b) RETURN a AS a, b AS b$q$),
         ('G041@27', $q$MATCH (a)-[WHERE $keep]->(WHERE a.score > 1) RETURN a$q$),
         ('G043@9', $q$MATCH ()<-[:Link]->() RETURN COUNT(*) AS n GROUP BY ()$q$),
         ('G044@10', $q$MATCH (n)<-(m) WHERE n.age<-2 RETURN m$q$),
@@ -58,12 +58,12 @@ BEGIN
         ('G051@49', $q$MATCH WALK p = (:`Start`)-[e]->{1}() (()-[]->() WHERE GRAPH_ID(e) = 7){1} RETURN PATH_LENGTH(p)$q$),
         ('G060@14', $q$MATCH ()-[]->{1,2}() RETURN 1 AS answer$q$),
         ('G074@10 G111@22', $q$MATCH (n:%) RETURN n IS LABELED % AS labeled$q$),
-        ('G082@12', $q$MATCH (a)-/-KNOWS/->(b) RETURN a AS a, b AS b$q$),
+        ('G080@10 G082@12', $q$MATCH (a)-/-KNOWS/->(b) RETURN a AS a, b AS b$q$),
         ('G100@18', $q$MATCH (n) RETURN ELEMENT_ID(n) AS id$q$),
         ('G110@56 G112@74 G113@119 G114@143 G115@158 GF12@188 GF13@242 GQ19@24', $q$MATCH p = (a)-[e]->(b) YIELD a, e, b, p FILTER WHERE e IS DIRECTED AND a IS SOURCE OF e AND b IS DESTINATION OF e AND ALL_DIFFERENT(a, b) AND SAME(a, a) AND PROPERTY_EXISTS(a, id) RETURN CARDINALITY(p) AS c1, CARDINALITY(ELEMENTS(p)) AS c2, SIZE(NODES(p)) AS s1, SIZE(EDGES(p)) AS s2, CARDINALITY([1, 2, 3]) AS c3, SIZE(LIST[1, 2]) AS s3$q$),
         ('GA01@8', $q$RETURN INFINITY AS inf, -INFINITY AS ninf, NAN AS nan_val$q$),
         ('GA03@40', $q$MATCH (n) RETURN n.val AS p ORDER BY p NULLS FIRST LIMIT 1$q$),
-        ('GA04@8', $q$RETURN [1, 2] = [1, 2] AS eq, [1, 2] <> [1, 3] AS ne, {a: 1} = RECORD {a: 1} AS req$q$),
+        ('GA04@13', $q$RETURN {a:1}={b:2} AS v$q$),
         ('GA05@8 GV02@18', $q$RETURN CAST(1 AS INT8) AS v$q$),
         ('GA06@10 GV65@19 GV66@19', $q$RETURN 1 IS TYPED ANY AS v$q$),
         ('GA07@40 GQ16@40', $q$MATCH (n) RETURN n AS renamed ORDER BY n$q$),
@@ -102,7 +102,7 @@ BEGIN
         ('GG22@27', $q$CREATE GRAPH TYPE Bare { (:A) }$q$),
         ('GG24@100', $q$CREATE GRAPH mutation_replace_typed { (:Person {tenant STRING NOT NULL, score INTEGER NOT NULL}), (:Person)-[:LINK]->(:Person) }$q$),
         ('GH01@76', $q$CREATE GRAPH g_copy ANY AS COPY OF g_src CREATE GRAPH g_ext ANY AS COPY OF EXTERNAL '/ext/g'$q$),
-        ('GH02@10', $q$MATCH (a)~[e1]~(b)<~[e2]~(c)~[e3]~>(d), (a)~(b)<~(c)~>(d) RETURN a AS a$q$),
+        ('GH02@10', $q$INSERT ()~[:E]~()$q$),
         ('GL01@8 GL02@19 GL03@30', $q$RETURN 0x10 AS h, 0o10 AS o, 0b10 AS b$q$),
         ('GL04@8', $q$RETURN 0.1 AS x$q$),
         ('GL05@8 GL06@31', $q$RETURN 123m AS a, 1.25M AS b, 1.5e2m AS c, 2E-1M AS d$q$),
@@ -133,7 +133,7 @@ BEGIN
         ('GQ20@15', $q$RETURN 1 AS x NEXT YIELD x RETURN x$q$),
         ('GQ21@1', $q$OPTIONAL { MATCH (n) } RETURN TRUE AS v$q$),
         ('GQ22@17', $q$RETURN EXISTS { MATCH (a) MATCH (a)-[]->(b) } AS ok$q$),
-        ('GQ24@122', $q$LET x = 1, y = x + 2 FOR z IN [10, 20] WITH ORDINALITY ord RETURN y + z + ord AS v UNION ALL FOR item IN ['a', 'b'] WITH OFFSET off RETURN off AS v$q$),
+        ('GQ24@125', $q$LET x = 1 LET y = x + 2 FOR z IN [10, 20] WITH ORDINALITY ord RETURN y + z + ord AS v UNION ALL FOR item IN ['a', 'b'] WITH OFFSET off RETURN off AS v$q$),
         ('GS01@1 GS12@24', $q$SESSION SET GRAPH $g = CURRENT_GRAPH$q$),
         ('GS02@1 GS13@25', $q$SESSION SET TABLE $t2 = $other_t$q$),
         ('GS03@1 GS14@24', $q$SESSION SET VALUE $v = 42$q$),
@@ -202,6 +202,37 @@ BEGIN
     END LOOP;
     ASSERT cardinality(seen) = 228 AND
         (SELECT count(DISTINCT split_part(code, '@', 1)) = 228 FROM unnest(seen) AS t(code));
+    -- §7.2 SR 2 and CR 2, 6 (Cor. 1). Check complete flag sets
+    -- independently of the one witness per feature above.
+    FOR item IN SELECT * FROM (VALUES
+        ('SESSION RESET', ARRAY['GS04@1']),
+        ('SESSION RESET CHARACTERISTICS', ARRAY['GS04@1']),
+        ('SESSION RESET ALL CHARACTERISTICS', ARRAY['GS04@1']),
+        ('SESSION RESET ALL PARAMETERS', ARRAY['GS04@1','GS08@1']),
+        ('SESSION RESET PARAMETERS', ARRAY['GS04@1','GS08@1']),
+        ('SESSION RESET PARAMETER $v', ARRAY['GS16@1']),
+        ('SESSION RESET $v', ARRAY['GS16@1']),
+        ('FOR r IN TABLE { RETURN 10 AS a, 20 AS b } WITH ORDINALITY ord RETURN r.a AS a, r.b AS b, ord',
+         ARRAY['GQ23@1','GQ11@49']),
+        ('/* 時 */ SESSION RESET PARAMETERS SESSION RESET ALL PARAMETERS',
+         ARRAY['GS04@9','GS08@9','GS04@34','GS08@34'])
+    ) AS cases(statement, expected) LOOP
+        SELECT array_agg(feature_id || '@' || character_position ORDER BY character_position, feature_id)
+            INTO actual FROM gql.flag(item.statement);
+        ASSERT actual = item.expected, format('%s -> %s', item.statement, actual);
+    END LOOP;
+    -- §§14.5 and 19.4. CALL is in an explicit query, including
+    -- OPTIONAL CALL, and does not activate the MATCH shorthand flag.
+    FOR item IN SELECT * FROM (VALUES
+        ('RETURN EXISTS { CALL { RETURN 1 AS item } RETURN item } AS v', ARRAY['GP01@17','GP02@22']),
+        ('RETURN EXISTS { CALL () { RETURN 1 AS item } RETURN item } AS v', ARRAY['GP01@17','GP03@22']),
+        ('RETURN EXISTS { OPTIONAL CALL { RETURN 1 AS item } RETURN item } AS v', ARRAY['GP01@26','GP02@31']),
+        ('RETURN EXISTS { CALL my_proc(1) RETURN TRUE AS item } AS v', ARRAY['GP04@17'])
+    ) AS cases(statement, expected) LOOP
+        SELECT array_agg(feature_id || '@' || character_position ORDER BY character_position, feature_id)
+            INTO actual FROM gql.flag(item.statement);
+        ASSERT actual IS NOT DISTINCT FROM item.expected,format('%s -> %s',item.statement,actual);
+    END LOOP;
     -- §18.9, Cor. 1. A length bound belongs to the type, not a list value.
     FOR item IN SELECT * FROM (VALUES
         ('LIST<INT>[8]', ARRAY['GA06@10','GV50@19','GV51@28']),
@@ -263,6 +294,566 @@ BEGIN
     ASSERT (SELECT array_agg(feature_id) = ARRAY['GS18'] AND min(character_position) = 1
             FROM gql.flag('SESSION CLOSE'));
 END $flags$;
+
+-- §20.7 SR 5, §22.18 SR 2 and 9. Check the declared result even when a
+-- branch can never be reached. CASE operand types and NULLIF's second
+-- argument are not result types. An open graph property needs no new flag.
+DO $case_type_flags$
+DECLARE
+    item record;
+    q text;
+    flags text[];
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN CASE WHEN TRUE THEN 1 ELSE 'text' END AS v$q$, 8, '1'::jsonb),
+        ($q$RETURN CASE WHEN FALSE THEN 1 ELSE 'text' END AS v$q$, 8, '"text"'::jsonb),
+        ($q$RETURN CASE 0 WHEN 0 THEN 'text' WHEN 1 THEN FALSE END AS v$q$, 8, '"text"'::jsonb),
+        ($q$RETURN CASE WHEN TRUE THEN -2 ELSE 'text' END AS v$q$, 8, '-2'::jsonb),
+        ($q$RETURN CASE WHEN TRUE THEN (1) ELSE 'text' END AS v$q$, 8, '1'::jsonb),
+        ($q$RETURN CASE WHEN TRUE THEN 1+1 ELSE UPPER('x') END AS v$q$, 8, '2'::jsonb),
+        ($q$RETURN CASE WHEN TRUE THEN LOWER('X') ELSE 2*3 END AS v$q$, 8, '"x"'::jsonb),
+        ($q$RETURN COALESCE(1+1, NOT TRUE) AS v$q$, 8, '2'::jsonb),
+        ($q$/* 前 */ RETURN CASE WHEN TRUE THEN 'text' WHEN FALSE THEN 1 ELSE NULL END AS v$q$,
+            16, '"text"'::jsonb),
+        ($q$RETURN COALESCE(NULL, 1, 'text') AS v$q$, 8, '1'::jsonb),
+        ($q$RETURN COALESCE(NULL, 'text', 1) AS v$q$, 8, '"text"'::jsonb),
+        ($q$RETURN CASE WHEN TRUE THEN 0 ELSE COALESCE(1, 'text') END AS v$q$, 35, '0'::jsonb)
+    ) AS probes(statement, position, expected) LOOP
+        SELECT array_agg(feature_id || '@' || character_position ORDER BY feature_id, character_position)
+            INTO flags FROM gql.flag(item.statement);
+        ASSERT flags IS NOT DISTINCT FROM ARRAY['GV65@' || item.position, 'GV67@' || item.position],
+            format('%s -> %s', item.statement, flags);
+        ASSERT (SELECT v FROM gql.request(item.statement) AS t(v jsonb)) IS NOT DISTINCT FROM item.expected,
+            item.statement;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN CASE WHEN TRUE THEN 1 ELSE 2e0 END AS v',
+        'RETURN CASE WHEN TRUE THEN 1+1 ELSE 2e0*1 END AS v',
+        'RETURN CASE WHEN TRUE THEN NULL ELSE 1+1 END AS v',
+        'RETURN CASE WHEN TRUE THEN (NULL+1) ELSE 2 END AS v',
+        'RETURN CASE WHEN FALSE THEN 1 END AS v',
+        'RETURN CASE WHEN TRUE THEN NULL ELSE 1 END AS v',
+        'RETURN CASE WHEN TRUE THEN 1 ELSE NULL END AS v',
+        'RETURN COALESCE(NULL, 1, 2e0) AS v',
+        'RETURN NULLIF(1, 2) AS v',
+        'MATCH (n:N) RETURN CASE WHEN n.b THEN n.i ELSE n.s END AS v',
+        'MATCH (n:N) RETURN CASE WHEN n.b THEN 1 WHEN FALSE THEN n.i ELSE ''text'' END AS v',
+        'MATCH (n:N) RETURN COALESCE(n.i, n.s) AS v',
+        'MATCH (n:N) RETURN CASE WHEN n.b THEN n.i+1 ELSE UPPER(n.s) END AS v',
+        'MATCH (n:N) RETURN COALESCE(n.i+1, UPPER(''str'')) AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+    END LOOP;
+    -- The flagger inlines LET, without applying its declared conversion.
+    -- A reference to a LET result needs its own declared-type analysis.
+    FOREACH q IN ARRAY ARRAY[
+        'LET x TYPED FLOAT = 1 RETURN CASE WHEN TRUE THEN x ELSE TRUE END AS v',
+        'LET x TYPED FLOAT = -1 RETURN CASE WHEN TRUE THEN (x) ELSE TRUE END AS v',
+        'LET x TYPED FLOAT = 1 RETURN CASE WHEN TRUE THEN +x ELSE TRUE END AS v',
+        'LET x TYPED FLOAT = 1 RETURN CASE WHEN TRUE THEN x+1 ELSE TRUE END AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id IN ('GV65','GV67')), q;
+    END LOOP;
+    q := 'RETURN CASE '||repeat('WHEN FALSE THEN 1+1 ',1050)||$q$ELSE UPPER('last') END AS v$q$;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY feature_id) =
+           ARRAY['GV65@8','GV67@8'];
+    ASSERT (SELECT v = '"LAST"'::jsonb FROM gql.request(q) t(v jsonb));
+    q := 'RETURN CASE 1 '||repeat('WHEN 2 THEN 1+1 ',1050)||$q$ELSE UPPER('last') END AS v$q$;
+    ASSERT (SELECT v = '"LAST"'::jsonb FROM gql.request(q) t(v jsonb));
+
+    -- A skipped arm participates in the static type, but does not run.
+    q := 'RETURN CASE WHEN TRUE THEN 1+1 WHEN TRUE THEN 1/0 '||
+         repeat('WHEN FALSE THEN 1/0 ',1050)||
+         $q$ELSE UPPER('last') END AS v$q$;
+    ASSERT (SELECT v = '2'::jsonb FROM gql.request(q) t(v jsonb));
+    q := replace(q, 'WHEN TRUE THEN 1+1', 'WHEN TRUE THEN 1/0');
+    BEGIN
+        PERFORM FROM gql.request(q) t(v jsonb);
+        RAISE EXCEPTION 'expected division by zero in the selected CASE arm';
+    EXCEPTION WHEN division_by_zero THEN
+        NULL;
+    END;
+    q := 'RETURN CASE WHEN TRUE THEN 1+1 '||repeat('WHEN FALSE THEN 0.00 ',1050)||
+         $q$ELSE UPPER('last') END AS v$q$;
+    ASSERT (SELECT v::text = '2.00' FROM gql.request(q) t(v jsonb));
+
+    -- Keep the selected type tag and bytes when the alternatives need a frame.
+    q := 'RETURN CASE '||repeat('WHEN FALSE THEN 1+1 ',1050)||
+         $q$ELSE UPPER('a\u0000b') END AS v$q$;
+    ASSERT (SELECT gql.property_scalar_send(v) =
+                   gql.property_scalar_send(gql.pack_property_scalar(decode('410042','hex')))
+            FROM gql.request(q) t(v gql.property_scalar));
+    q := replace(q, 'RETURN CASE ', 'RETURN CASE WHEN TRUE THEN -0e0 ');
+    ASSERT (SELECT gql.property_scalar_send(v) =
+                   gql.property_scalar_send(gql.pack_property_scalar('-0'::float8))
+            FROM gql.request(q) t(v gql.property_scalar));
+    q := replace(q, 'WHEN TRUE THEN -0e0 ', 'WHEN TRUE THEN 1+1 WHEN FALSE THEN 0e0 ');
+    ASSERT (SELECT gql.property_scalar_send(v) =
+                   gql.property_scalar_send(gql.pack_property_scalar(2::float8))
+            FROM gql.request(q) t(v gql.property_scalar));
+    q := 'RETURN CASE '||repeat('WHEN FALSE THEN 1+1 ',1050)||'ELSE 2+3 END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT v=5 FROM gql.request(q) t(v numeric));
+    ASSERT (SELECT v = 2e0 FROM gql.request('RETURN CASE WHEN FALSE THEN 1 ELSE 2e0 END AS v')
+            AS t(v double precision));
+    ASSERT (SELECT v IS NULL FROM gql.request('RETURN CASE WHEN TRUE THEN NULL ELSE 1 END AS v')
+            AS t(v numeric));
+    ASSERT (SELECT v = 1e0 FROM gql.request('RETURN COALESCE(NULL, 1, 2e0) AS v')
+            AS t(v double precision));
+END $case_type_flags$;
+
+-- §5.3.7. Pin each public vendor ID independently of the implementation
+-- table. A multibyte prefix distinguishes character positions from bytes.
+DO $vendor_ids$
+DECLARE
+    probe record;
+    stmt text;
+    positions integer[];
+    expected text[];
+    actual text[];
+BEGIN
+    ASSERT current_setting('pg_gql.flag_vendor_ids') = 'off';
+    FOR probe IN SELECT * FROM (VALUES
+        ('V001', 'PGGQL_AGGREGATE_EXISTS_SHORTHAND', ARRAY[22],
+            'RETURN COUNT(EXISTS { () }) AS hits'),
+        ('V002', 'PGGQL_AGGREGATE_PROCEDURE_BODY', ARRAY[22],
+            'RETURN COUNT(VALUE { RETURN 1 AS n }) AS v'),
+        ('V003', 'PGGQL_ANONYMOUS_INLINE_WHERE', ARRAY[20,35],
+            'MATCH (a)-[WHERE $keep]->(WHERE a.score > 1) RETURN a'),
+        ('V004', 'PGGQL_COMPARISON_PREDICATE_OPERAND', ARRAY[16],
+            'RETURN 1 IS NULL = FALSE AS hit'),
+        ('V005', 'PGGQL_DELIMITED_NODE_TYPE_ALIAS', ARRAY[114,123],
+            'CREATE GRAPH TYPE alias_type AS { NODE :A AS src, NODE :B AS dst, DIRECTED EDGE TYPE Link :E CONNECTING ("src" TO "dst") }'),
+        ('V006', 'PGGQL_DELIMITED_VARIABLE', ARRAY[16,28],
+            'MATCH ("元") RETURN "元"'),
+        ('V007', 'PGGQL_ELEMENT_LABELS', ARRAY[26],
+            'MATCH (n) RETURN LABELS(n) AS names'),
+        ('V008', 'PGGQL_EMPTY_GRAPH_TYPE', ARRAY[41],
+            'CREATE GRAPH TYPE empty_type AS {}'),
+        ('V009', 'PGGQL_EMPTY_INSERT_PROPERTIES', ARRAY[26,46],
+            'INSERT (a:Person {/*empty*/})-[:Link {}]->(b) RETURN a'),
+        ('V010', 'PGGQL_GRAPH_ID', ARRAY[26],
+            'MATCH (n) RETURN GRAPH_ID(n) AS id LIMIT 1'),
+        ('V011', 'PGGQL_GROUP_ACCESSORS', ARRAY[36],
+            'MATCH ()-[e]->{1}() RETURN GROUP_ELEMENTS(e) AS refs'),
+        ('V012', 'PGGQL_GROUP_BY_EXPRESSION', ARRAY[66],
+            'MATCH (n) RETURN n.age AS age, COUNT(*) AS hits GROUP BY n.age'),
+        ('V013', 'PGGQL_GROUP_LEAF_AGGREGATE', ARRAY[73],
+            'MATCH WALK (:Origin) ((a)-[e:LOOP]->{1}(b)){2} (:Origin) RETURN COUNT(e) AS per_leaf'),
+        ('V014', 'PGGQL_GROUP_MEMBER_PREDICATE', ARRAY[37],
+            'MATCH (n)-[e]->{1}(m) WHERE (e.rank + e.extra) = $mapped RETURN n'),
+        ('V015', 'PGGQL_GROUP_MEMBER_PROJECTION', ARRAY[38],
+            'MATCH (n)-[e]->{1}(m) RETURN e.rank AS ranks'),
+        ('V016', 'PGGQL_GROUP_MEMBER_SORT_KEY', ARRAY[40],
+            'MATCH (n)-[e]->{1}(m) ORDER BY e.rank DESC LIMIT 1 SET n.chosen = TRUE RETURN n'),
+        ('V017', 'PGGQL_GROUP_MEMBER_WRITE_VALUE', ARRAY[46],
+            'MATCH (n)-[e]->{1}(m) SET n.mapped = e.rank + 2 RETURN n'),
+        ('V018', 'PGGQL_INSERT_PATH_NAME', ARRAY[16],
+            'INSERT p = (a:Person)-[:Link]->(b) RETURN p'),
+        ('V019', 'PGGQL_INTEGER_TYPE_ABBREVIATION', ARRAY[26],
+            'RETURN CAST(1 AS SIGNED INT) = 1 AS ok'),
+        ('V020', 'PGGQL_LEGACY_RETURN_GROUPING', ARRAY[19],
+            'MATCH (n) RETURN COUNT(n) AS hits'),
+        ('V021', 'PGGQL_MIXED_QUERY_CONJUNCTIONS', ARRAY[43],
+            'RETURN 1 AS x UNION RETURN 2 AS x UNION ALL RETURN 3 AS x'),
+        ('V022', 'PGGQL_MULTI_LABEL_UPDATE', ARRAY[24],
+            'MATCH (n) SET n:Seen&Reviewed&Done FINISH'),
+        ('V023', 'PGGQL_NESTED_AGGREGATE', ARRAY[44],
+            'MATCH ()-[e:R]->{1,2}() RETURN SUM(COUNT(e)) AS n'),
+        ('V024', 'PGGQL_NULL_TEST_EXPRESSION', ARRAY[22],
+            'RETURN 1 + 2 IS NOT NULL AS ok'),
+        ('V025', 'PGGQL_PATH_ACCESSORS', ARRAY[36],
+            'MATCH p = ()-[]->() RETURN NODE_IDS(p) AS ids'),
+        ('V026', 'PGGQL_PATH_PREFIX_BEFORE_VARIABLE', ARRAY[15],
+            'MATCH ANY p = ()-[]->() RETURN p'),
+        ('V027', 'PGGQL_PATH_SUFFIX_BEFORE_MODE', ARRAY[26],
+            'MATCH SHORTEST 1 GROUPS TRAIL ()-[]->() RETURN COUNT(*) AS hits'),
+        ('V028', 'PGGQL_SELECT_EMPTY_GROUPING', ARRAY[9],
+            'SELECT COUNT(*) AS hits FROM { SELECT 1 AS x } GROUP BY ()'),
+        ('V029', 'PGGQL_SELECT_GROUP_ALIAS', ARRAY[67],
+            'SELECT n.k AS x, COUNT(*) AS c FROM gr MATCH (n) GROUP BY x'),
+        ('V030', 'PGGQL_SELECT_GROUP_WITHOUT_AGGREGATE', ARRAY[9],
+            'SELECT n FROM gr MATCH (n) GROUP BY n'),
+        ('V031', 'PGGQL_SELECT_IMPLICIT_GROUPING', ARRAY[9],
+            'SELECT x, COUNT(*) AS hits FROM { SELECT 1 AS x }'),
+        ('V032', 'PGGQL_SET_PROPERTY_MAP_PARAMETER', ARRAY[27],
+            'MATCH (n) SET n = $properties FINISH'),
+        ('V033', 'PGGQL_SIMPLE_CASE_EXPRESSION', ARRAY[21],
+            'RETURN CASE CHAR_LENGTH(''ab'') WHEN 2 THEN TRUE ELSE FALSE END AS sized'),
+        ('V034', 'PGGQL_SQL_TYPE_SCHEMA', ARRAY[44],
+            'CREATE GRAPH TYPE other_type_schema.shared_name { (:Tag) }'),
+        ('V035', 'PGGQL_TRAILING_SEMICOLON', ARRAY[22],
+            'SESSION CLOSE;'),
+        ('V036', 'PGGQL_UNION_MAX', ARRAY[23],
+            'RETURN 1 AS x UNION MAX RETURN 2 AS x'),
+        ('V037', 'PGGQL_UNNAMED_RETURN_ITEM', ARRAY[29,36],
+            'MATCH (n) RETURN n, n.age, (n), 1 AS one ORDER BY (n)'),
+        ('V038', 'PGGQL_VERTICAL_AGGREGATE_SUBEXPRESSION', ARRAY[17],
+            'RETURN (SUM(1)) AS v'),
+        ('V039', 'PGGQL_ZERO_PATH_COUNT', ARRAY[24],
+            'MATCH SHORTEST 0 GROUPS ()-[]->() RETURN COUNT(*) AS hits'),
+        ('V040', 'PGGQL_FLOAT53', ARRAY[26],
+            'RETURN CAST(1 AS FLOAT(53)) AS v'),
+        ('V041', 'PGGQL_ZERO_PATH_UPPER_BOUND', ARRAY[22,32],
+            'MATCH ()-[]->{0}()-[]->{0,0}()-[]->{0,1}() RETURN COUNT(*) AS hits')
+    ) AS cases(vendor_id, sql_alias, offsets, source) LOOP
+        stmt := '/* 元 */ ' || probe.source;
+        PERFORM set_config('pg_gql.legacy_return_grouping',
+                           CASE WHEN probe.vendor_id = 'V020' THEN 'on' ELSE 'off' END, true);
+        SET LOCAL pg_gql.flag_vendor_ids = off;
+        SELECT array_agg(character_position ORDER BY character_position)
+                   FILTER (WHERE feature_id = probe.sql_alias),
+               array_agg((CASE WHEN feature_id = probe.sql_alias THEN probe.vendor_id ELSE feature_id END)
+                         || '@' || character_position ORDER BY ordinality)
+            INTO positions, expected
+            FROM gql.flag(stmt) WITH ORDINALITY;
+        ASSERT positions = probe.offsets, format('%s positions %s', probe.sql_alias, positions);
+        SET LOCAL pg_gql.flag_vendor_ids = on;
+        SELECT array_agg(feature_id || '@' || character_position ORDER BY ordinality)
+            INTO actual FROM gql.flag(stmt) WITH ORDINALITY;
+        ASSERT actual = expected, format('%s expected %s got %s', stmt, expected, actual);
+    END LOOP;
+END $vendor_ids$;
+
+-- §21.3. Check the delimiter itself and the feature at its point of use.
+-- Every optional edge spelling has a minimal control with the same endpoints.
+DO $delimiters$
+DECLARE
+    sample record;
+    q text;
+    flags text[];
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        ('-[]-', ''), ('<-[]-', ''), ('-[]->', ''),
+        ('<-[]->', 'G043@10'), ('~[]~', 'G043@10'),
+        ('<~[]~', 'G043@10'), ('~[]~>', 'G043@10'),
+        ('-', 'G044@10'), ('<-', 'G044@10'), ('->', 'G044@10'),
+        ('<->', 'G045@10'), ('~', 'G045@10'), ('<~', 'G045@10'), ('~>', 'G045@10'),
+        ('-/L/-', 'G080@10'), ('<-/L/-', 'G080@10'), ('-/L/->', 'G080@10'),
+        ('<-/L/->', 'G039@10'), ('~/L/~', 'G039@10'), ('<~/L/~', 'G039@10'),
+        ('~/L/~>', 'G039@10'), ('-/L|+|M/->', 'G080@10'),
+        ('-/<L/-', 'G080@10 G082@12'), ('-/L>/-', 'G080@10 G082@13'),
+        ('-/-L/-', 'G080@10 G082@12'), ('-/<L>/-', 'G080@10 G081@12'),
+        ('-/~L/-', 'G080@10 G081@12'), ('-/<~L/-', 'G080@10 G081@12'),
+        ('-/~L>/-', 'G080@10 G081@12'), ('-[]->?', 'G037@15')
+    ) AS examples(edge, expected) LOOP
+        q := 'MATCH (a)' || sample.edge || '(b) RETURN a';
+        flags := ARRAY(SELECT feature_id || '@' || character_position
+                       FROM gql.flag(q) ORDER BY feature_id);
+        ASSERT flags = string_to_array(sample.expected,' '), format('%s got %s',q,flags);
+    END LOOP;
+    -- Cor. 1 moves |+| into the delimiter class. A juxtaposed separator is unnecessary.
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position
+                 FROM gql.flag('MATCH (a)-[:L]->(b)|+|(a)-[:T]->(b) RETURN a')) = ARRAY['G030@20'];
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag('MATCH ()-/L|+|T/-() RETURN 1 AS n')) = ARRAY['G080'];
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag('INSERT ()~[:E]~()') ORDER BY 1) = ARRAY['GD01','GH02'];
+    FOR sample IN SELECT * FROM (VALUES
+        ('(A)~[:E]~(A)',33), ('UNDIRECTED EDGE E (A)~[:E]~(A)',30),
+        ('UNDIRECTED EDGE E :E CONNECTING (A~A)',30)
+    ) AS examples(edge, pos) LOOP
+        q := 'CREATE GRAPH g {NODE A (:A), ' || sample.edge || '}';
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GH02') = ARRAY[sample.pos],q;
+    END LOOP;
+    -- Recognizing GH02 cannot silently insert or declare directed edges.
+    FOREACH q IN ARRAY ARRAY['INSERT ()~[:E]~()', 'CREATE GRAPH g {NODE A (:A), (A)~[:E]~(A)}'] LOOP
+        BEGIN
+            PERFORM gql.request(q);
+            RAISE EXCEPTION 'executed an unsupported undirected edge in %',q;
+        EXCEPTION WHEN feature_not_supported THEN
+            ASSERT SQLERRM LIKE 'undirected GQL edge %', SQLERRM;
+        END;
+    END LOOP;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(
+        'CREATE GRAPH g {NODE A (:A=>:B)}') WHERE feature_id = 'GG21') = ARRAY[27];
+    ASSERT NOT EXISTS (SELECT FROM gql.flag('CREATE GRAPH g::ANY') WHERE feature_id NOT IN ('GC04','GG01'));
+    ASSERT (SELECT ok FROM gql.request(
+        $q$RETURN 1<2 AND 1<=2 AND 2>1 AND 2>=1 AND 2<>1 AND 1=1 AND
+            -3<-2 AND 4/-2=-2 AND 'A'||'B'='AB' AS ok$q$) AS t(ok boolean));
+    -- A parent step is one delimiter even though the root cannot have a parent.
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH ../invalid ANY');
+        RAISE EXCEPTION 'parent above the catalog root accepted';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'GQL directory path climbs above the catalog root', SQLERRM;
+    END;
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH ()- []->() RETURN 1 AS v','MATCH ()-[] ->() RETURN 1 AS v',
+        'MATCH ()<- []-() RETURN 1 AS v','MATCH ()<-[] -() RETURN 1 AS v',
+        'MATCH ()-/T/ ->() RETURN 1 AS v','MATCH ()-/T/~() RETURN 1 AS v',
+        'MATCH ()~/T/-() RETURN 1 AS v','MATCH ()<~/T/~>() RETURN 1 AS v',
+        'MATCH ()-/T/ -() RETURN 1 AS v','MATCH ()~/T/ ~>() RETURN 1 AS v',
+        'RETURN 1< =2 AS v','RETURN 1> =2 AS v','RETURN 1< >2 AS v',
+        $q$RETURN 'A'| |'B' AS v$q$,'CREATE GRAPH invalid: :ANY'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'accepted a malformed delimiter in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+END $delimiters$;
+
+CREATE FUNCTION pg_temp.decimal_digits() RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_decimal_digits' LANGUAGE C;
+DO $terminals$
+DECLARE
+    digits text := pg_temp.decimal_digits();
+    q text;
+    block text;
+    other_chars text;
+    seen integer := 0;
+BEGIN
+    -- Every Unicode scalar fits the source repertoire. Exercise one plane at
+    -- a time in comments. SQL text cannot carry a zero byte and the profile
+    -- forbids nine bidi controls in comments, so use literal escapes for those.
+    FOR plane IN 0..16 LOOP
+        SELECT string_agg(chr(cp),'' ORDER BY cp) INTO other_chars
+        FROM generate_series(plane*65536, (plane+1)*65536-1) AS all_cp(cp)
+        WHERE cp <> 0 AND cp NOT BETWEEN 55296 AND 57343
+          AND cp NOT BETWEEN 8234 AND 8238 AND cp NOT BETWEEN 8294 AND 8297;
+        seen := seen + char_length(other_chars);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag('RETURN/*' || other_chars || '*/TRUE AS ok'));
+    END LOOP;
+    ASSERT seen = 1114112 - 2048 - 9 - 1;
+    ASSERT (SELECT ok FROM gql.request(
+        $q$RETURN CHAR_LENGTH('\u0000\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069')=10 AS ok$q$) AS t(ok boolean));
+
+    -- §21.4. All Nd characters for this server's Unicode release. Test both
+    -- endpoints of every run in addition to embedding the whole run after 1.
+    ASSERT length(digits) = CASE WHEN current_setting('server_version_num')::int >= 190000 THEN 770 ELSE 760 END;
+    ASSERT left(digits,10) = '0123456789';
+    FOR i IN 0..length(digits)/10-1 LOOP
+        block := substr(digits,10*i+1,10);
+        q := format('RETURN 1%s=10123456789 AND %s=0 AND %s=9 AS ok',
+                    block,left(block,1),right(block,1));
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+        ASSERT (SELECT ok FROM gql.request(q) AS t(ok boolean)), q;
+    END LOOP;
+    ASSERT (SELECT ok FROM gql.request('RETURN 1.٢e٠=1.2e0 AND １２٣=123 AS ok') AS t(ok boolean));
+    ASSERT (SELECT ok FROM gql.request(
+        'RETURN 0b1010=10 AND 0o76543210=16434824 AND 0xAf=175 AS ok') AS t(ok boolean));
+    FOR i IN 0..15 LOOP
+        q := format($q$RETURN '\u004%s'='\u004%s' AND '\u004%s'='%s' AS ok$q$,
+                    to_hex(i),upper(to_hex(i)),to_hex(i),chr(64+i));
+        ASSERT (SELECT ok FROM gql.request(q) AS t(ok boolean)),q;
+    END LOOP;
+    ASSERT (SELECT ok FROM gql.request(
+        $q$ReTuRn UPPER('abcdefghijklmnopqrstuvwxyz')='ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+            AND LOWER('ABCDEFGHIJKLMNOPQRSTUVWXYZ')='abcdefghijklmnopqrstuvwxyz'
+            AND "\u0041"='A' AND '東😀'='\u6771\U01F600'
+            AND CHAR_LENGTH('\u0000\U10FFFF')=2 AS _v$q$) AS t(ok boolean));
+    ASSERT (SELECT ok FROM gql.request(
+        $q$RETURN @'\n'='\\n' AND $p+2*3=7 AS `_v`$q$, ARRAY[ROW('p',gql.pack_property_scalar(1))::gql.parameter]) AS t(ok boolean));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(
+        'MATCH (n:X&!Y|Z) RETURN EXISTS {(n)-[]->()} AS v'));
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag('MATCH (n:%) RETURN n'))=ARRAY['G074'];
+    FOREACH q IN ARRAY ARRAY['1²','1Ⅿ','0b2','0o8','0xG',$q$'\u00G0'$q$,$q$'\u０000'$q$] LOOP
+        BEGIN
+            PERFORM FROM gql.request('RETURN ' || q || ' AS v') AS t(v numeric);
+            RAISE EXCEPTION 'accepted invalid digit in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+END $terminals$;
+DROP FUNCTION pg_temp.decimal_digits();
+
+-- §§16.17 SR1 and 22.14 CR1. The declared property domain depends on
+-- the initial graph, even if the query would produce no match.
+BEGIN;
+DO $flag_graph_order_types$
+DECLARE
+    direct constant text := 'MATCH (n:FlagProbe) ORDER BY n.word RETURN n';
+    parent_match constant text := 'MATCH (a:FlagProbe)-[e:Arc]->(b) ';
+    query text;
+    key_position integer;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH flag_order_open ANY');
+    PERFORM gql.request('CREATE GRAPH flag_order_closed { (:FlagProbe {word STRING}) }');
+    PERFORM set_config('pg_gql.typed_open_graphs','off',true);
+    PERFORM gql.execute_ddl('CREATE GRAPH flag_order_legacy ANY');
+
+    FOREACH query IN ARRAY ARRAY[direct,
+        'MATCH (n:FlagProbe)-[e:Arc]->(m) RETURN e.word AS sort_word ORDER BY sort_word',
+        'MATCH (n:FlagProbe) MATCH (m:FlagProbe)-[e:Arc]->(n) ORDER BY e.word RETURN m',
+        'OPTIONAL MATCH (n:FlagProbe)-[e:Arc]->(m) RETURN m.word AS sort_word ORDER BY sort_word'
+    ] LOOP
+        key_position := strpos(query,'ORDER BY ') + length('ORDER BY ');
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(query)),query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04')
+            = ARRAY[key_position],query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_legacy') WHERE feature_id = 'GA04')
+            = ARRAY[key_position],query;
+    END LOOP;
+
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(direct,'flag_order_closed'));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(direct,NULL::text));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(
+        'USE flag_order_closed ' || direct,'flag_order_open') WHERE feature_id = 'GA04');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(
+        'MATCH (n:FlagProbe) RETURN n.word IS TRUE AS mark ORDER BY mark',
+        'flag_order_open') WHERE feature_id = 'GA04');
+
+    query := parent_match || 'RETURN EXISTS { MATCH (k:FlagProbe)
+        ORDER BY k.word,e.word RETURN k } AS hit';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open')
+        WITH ORDINALITY AS f(feature_id,character_position,ord)
+        WHERE feature_id = 'GA04' ORDER BY ord) =
+        ARRAY[strpos(query,'ORDER BY k.word')+length('ORDER BY '),strpos(query,',e.word')+1],query;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(query)),query;
+
+    query := parent_match || 'RETURN EXISTS { MATCH (k:FlagProbe)
+        RETURN k.word AS local_key ORDER BY local_key } AS hit,
+        e.word AS outer_key ORDER BY outer_key';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_legacy')
+        WITH ORDINALITY AS f(feature_id,character_position,ord)
+        WHERE feature_id = 'GA04' ORDER BY ord) = ARRAY[
+        strpos(query,'ORDER BY local_key')+length('ORDER BY '),
+        strpos(query,'ORDER BY outer_key')+length('ORDER BY ')],query;
+
+    query := 'RETURN EXISTS { USE flag_order_closed MATCH (k:FlagProbe)
+        RETURN k.word AS local_key ORDER BY local_key } AS hit';
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(query,'flag_order_open')) =
+        ARRAY(SELECT feature_id FROM gql.flag(query)),query;
+    ASSERT EXISTS (SELECT FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GQ01');
+
+    BEGIN
+        PERFORM FROM gql.flag(direct,'');
+        RAISE EXCEPTION 'accepted an empty working graph name';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+END $flag_graph_order_types$;
+ROLLBACK;
+
+-- §§16.17 SR1 and 20.11 SR3. Parentheses and same-kind fixed
+-- reference choices keep the open property comparison domain.
+BEGIN;
+DO $computed_property$
+DECLARE
+    source constant text := 'MATCH (a:First196)-[e:Left196]->(b:Middle196)-[f:Right196]->(c:Last196) ';
+    fixture record;
+    mode text;
+    q text;
+    expected integer[];
+    observed integer[];
+    words text[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH flag_property196 ANY');
+    PERFORM gql.request('CREATE GRAPH flag_property_closed196 { (:First196 {word STRING, choose BOOL}) }');
+    PERFORM gql.request('SESSION SET GRAPH flag_property196');
+    PERFORM gql.request($gql$INSERT
+        (:First196 {word:'zebra',choose:TRUE})-[:Left196 {word:'zebra'}]->(:Middle196 {word:'bat'})-[:Right196 {word:'cat'}]->(:Last196),
+        (:First196 {word:'yak',choose:FALSE})-[:Left196 {word:'elk'}]->(:Middle196 {word:'ant'})-[:Right196 {word:'ant'}]->(:Last196)$gql$);
+
+    FOR fixture IN
+        SELECT expr, sorted FROM (VALUES
+            ('a.word', ARRAY['yak','zebra']),
+            ('(a).word', ARRAY['yak','zebra']),
+            ('((a)).word', ARRAY['yak','zebra']),
+            ('(e).word', ARRAY['elk','zebra']),
+            ('(CASE WHEN a.choose = TRUE THEN a ELSE b END).word', ARRAY['ant','zebra']),
+            ('(CASE WHEN a.choose = TRUE THEN e ELSE f END).word', ARRAY['ant','zebra']),
+            ('(COALESCE(a,b)).word', ARRAY['yak','zebra']),
+            ('(COALESCE(e,f)).word', ARRAY['elk','zebra']),
+            ('(CASE WHEN a.choose = TRUE THEN a END).word', ARRAY['zebra',NULL]),
+            ('(COALESCE(CASE WHEN a.choose = TRUE THEN a END,b)).word', ARRAY['ant','zebra'])
+        ) x(expr, sorted)
+    LOOP
+        FOREACH mode IN ARRAY ARRAY['input','alias'] LOOP
+            q := source || CASE mode WHEN 'input'
+                THEN 'ORDER BY '||fixture.expr||' RETURN '||fixture.expr||' AS key_word'
+                ELSE 'RETURN '||fixture.expr||' AS key_word ORDER BY key_word' END;
+            expected := ARRAY[strpos(q,'ORDER BY ')+length('ORDER BY ')];
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+            observed := ARRAY(SELECT character_position FROM gql.flag(q,'flag_property196')
+                WHERE feature_id='GA04');
+            ASSERT observed = expected, format('%s expected %s got %s',q,expected,observed);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'flag_property_closed196')), q;
+            SELECT array_agg(convert_from((gql.unpack_property_scalar(key_word)).utf8,'UTF8') ORDER BY pos)
+            INTO words FROM ROWS FROM (gql.request(q) AS (key_word gql.property_scalar))
+                WITH ORDINALITY AS t(key_word,pos);
+            ASSERT words IS NOT DISTINCT FROM fixture.sorted,
+                format('%s expected %s got %s',q,fixture.sorted,words);
+        END LOOP;
+    END LOOP;
+    -- A property read after a null-complemented MATCH still declares IV011.
+    q := 'MATCH (a:First196) OPTIONAL MATCH (a)-[e:Absent196]->(b)
+          RETURN (COALESCE(b,a)).word AS key_word ORDER BY key_word';
+    expected := ARRAY[strpos(q,'ORDER BY ')+length('ORDER BY ')];
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,'flag_property196')
+        WHERE feature_id='GA04') = expected,q;
+    SELECT array_agg(convert_from((gql.unpack_property_scalar(key_word)).utf8,'UTF8') ORDER BY pos)
+    INTO words FROM ROWS FROM (gql.request(q) AS (key_word gql.property_scalar)) WITH ORDINALITY AS t(key_word,pos);
+    ASSERT words IS NOT DISTINCT FROM ARRAY['yak','zebra'],q;
+
+    FOREACH q IN ARRAY ARRAY[
+        source||'RETURN CAST((a).word AS STRING) AS key_word ORDER BY key_word',
+        source||'RETURN (COALESCE(a,$other)).word AS key_word ORDER BY key_word',
+        source||'RETURN LET x TYPED STRING = (a).word IN x END AS key_word ORDER BY key_word',
+        source||'RETURN LET x TYPED STRING = CASE WHEN TRUE THEN
+            (CASE WHEN a.choose = TRUE THEN a ELSE b END).word END IN x END AS key_word ORDER BY key_word',
+        'USE flag_property_closed196 MATCH (a:First196) RETURN (a).word AS key_word ORDER BY key_word'
+    ] LOOP
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,'flag_property196')) =
+            ARRAY(SELECT feature_id FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS(SELECT FROM gql.flag(q,'flag_property196') WHERE feature_id='GA04'),q;
+    END LOOP;
+    -- A folded LET with known heterogeneous arms has an unconditional
+    -- GA04. The second key needs the open-graph argument.
+    q := source||'RETURN LET v TYPED ANY<BOOL | STRING> =
+        CASE WHEN TRUE THEN TRUE ELSE ''ant'' END IN v END AS mixed_key,
+        (a).word AS key_word ORDER BY mixed_key,key_word';
+    expected := ARRAY[strpos(q,'ORDER BY ')+length('ORDER BY ')];
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q)
+        WHERE feature_id='GA04') = expected,q;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,'flag_property_closed196')
+        WHERE feature_id='GA04') = expected,q;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,'flag_property196')
+        WHERE feature_id='GA04' ORDER BY character_position) =
+        expected||ARRAY[strpos(q,',key_word')+1],q;
+
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $computed_property$;
+ROLLBACK;
+
+-- §§16.17 SR1 and 20.7 SR5. A WHERE restriction preserves the
+-- declared property domain. A CASE condition does not type its result.
+BEGIN;
+DO $order_declared_flow$
+DECLARE
+    active bool;
+    args gql.parameter[];
+    stmt text;
+    words text[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH declared_order197 ANY');
+    PERFORM gql.request('SESSION SET GRAPH declared_order197');
+    PERFORM gql.request($gql$INSERT
+        (:OrderProbe197 {word:'zebra',keep:TRUE}), (:OrderProbe197 {word:'ant',keep:TRUE}),
+        (:OrderProbe197 {word:FALSE,keep:FALSE})$gql$);
+    FOREACH active IN ARRAY ARRAY[true,false] LOOP
+        args := ARRAY[ROW('enabled',gql.pack_property_scalar(active))::gql.parameter];
+        stmt := 'MATCH (n:OrderProbe197) WHERE n.keep IS TRUE AND $enabled IS TRUE
+                 RETURN n.word AS word_key ORDER BY word_key';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt));
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(stmt,'declared_order197')
+            WHERE feature_id='GA04') = ARRAY[strpos(stmt,'ORDER BY ')+length('ORDER BY ')],stmt;
+        SELECT array_agg(convert_from((gql.unpack_property_scalar(word_key)).utf8,'UTF8') ORDER BY pos)
+        INTO words FROM ROWS FROM (gql.request(stmt,args) AS (word_key gql.property_scalar))
+            WITH ORDINALITY AS t(word_key,pos);
+        ASSERT words IS NOT DISTINCT FROM CASE WHEN active THEN ARRAY['ant','zebra'] ELSE NULL END,stmt;
+
+        stmt := 'MATCH (n:OrderProbe197) RETURN CASE WHEN n.keep IS TRUE AND $enabled IS TRUE
+                 THEN ''shown'' ELSE ''hidden'' END AS key_value ORDER BY key_value';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt,'declared_order197'));
+        SELECT array_agg(key_value ORDER BY pos) INTO words
+        FROM ROWS FROM (gql.request(stmt,args) AS (key_value text)) WITH ORDINALITY AS t(key_value,pos);
+        ASSERT words IS NOT DISTINCT FROM
+            CASE WHEN active THEN ARRAY['hidden','shown','shown'] ELSE ARRAY['hidden','hidden','hidden'] END,stmt;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $order_declared_flow$;
+ROLLBACK;
+
 RESET pg_gql.allow_double_minus_comments;
 RESET pg_gql.allow_long_identifiers;
 DROP EXTENSION pg_gql;

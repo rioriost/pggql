@@ -5,6 +5,7 @@
 \pset format unaligned
 \pset tuples_only on
 SET client_min_messages = error;
+SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = public, gql;
 -- Keep the implicit aggregates over the selected paths in this fixture.
@@ -844,6 +845,27 @@ BEGIN
         'an oversized quota enumerates directly rather than charging an impossible BFS probe';
 END;
 $$;
+-- A counted shortest TRAIL must replan when the first layer cannot
+-- fill its quota. Check a failing budget and a successful retry in the
+-- same session. The rows must use the new projection for both layers.
+DO $stack_fallback$
+DECLARE
+    q text := 'MATCH SHORTEST 2 TRAIL p = (a)-[:BATCH]->{1,2}(b)
+               WHERE GRAPH_ID(a)=6 AND GRAPH_ID(b)=5 RETURN PATH_LENGTH(p) AS hops';
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH ' || quote_ident('shortest "graph') ||
+                        ' SESSION SET VALUE $saved = 42');
+    BEGIN
+        PERFORM FROM gql.request(q,'{}',2,171) AS t(hops integer);
+        RAISE EXCEPTION 'the fallback lost the probe budget';
+    EXCEPTION WHEN program_limit_exceeded THEN
+        ASSERT SQLERRM LIKE '%max_states%',SQLERRM;
+    END;
+    ASSERT ARRAY(SELECT hops FROM gql.request(q,'{}',2,172) AS t(hops integer)
+                 ORDER BY hops) = ARRAY[1,2];
+    ASSERT (SELECT v=42 FROM gql.request('RETURN $saved AS v') AS t(v numeric));
+    PERFORM gql.request('SESSION CLOSE');
+END $stack_fallback$;
 DO $$
 DECLARE
     first_edge gql.graphid;
@@ -883,6 +905,8 @@ DECLARE
     g text := 'shortest "graph';
     groups text := 'MATCH SHORTEST 3 WALK GROUPS p = (n)-[:SPILL]-{0,10}(n) WHERE GRAPH_ID(n) = 6';
     projection text := ' RETURN PATH_LENGTH(p), NODE_IDS(p), EDGE_IDS(p)';
+    counted text := replace(groups, 'SHORTEST 3 WALK GROUPS', 'SHORTEST 4 WALK') ||
+        ' RETURN DISTINCT PATH_LENGTH(p)';
     expected text[];
 BEGIN
     PERFORM set_config('pg_gql.enable_shortest_bfs','off',true);
@@ -896,6 +920,16 @@ BEGIN
         FROM gql.query(g, groups || projection, '{}', 7, 12)
              AS t(hops int,nodes gql.graphid[],edges gql.graphid[])),
         'the first three layers include the seed and every distinct edge sequence, at 1 + 4 + 7 states';
+    -- One slot remains when the last layer offers four witnesses.
+    -- Charge only that slot but count it even under DISTINCT.
+    ASSERT ARRAY(SELECT hops FROM gql.query(g, counted, '{}', 3, 9)
+                 AS t(hops int) ORDER BY hops) = ARRAY[0,1,2];
+    BEGIN
+        PERFORM FROM gql.query(g, counted, '{}', 3, 8) AS t(hops int);
+        RAISE EXCEPTION 'DISTINCT failed to charge the remaining selected witness';
+    EXCEPTION WHEN program_limit_exceeded THEN
+        ASSERT strpos(SQLERRM, 'max_states (8)') > 0;
+    END;
     ASSERT ARRAY(SELECT hops FROM gql.query(g, groups ||
             ' AND PATH_LENGTH(p) <> 0 RETURN DISTINCT PATH_LENGTH(p)', '{}', 2, 12)
             AS t(hops int) ORDER BY hops) = ARRAY[1,2],
@@ -1299,6 +1333,10 @@ BEGIN
         'MATCH SHORTEST 2 GROUPS' || replace(length_pattern, '->+', '->{1,5}') || fixed ||
         ' RETURN EDGE_IDS(p)', length_params) AS q(es gql.graphid[]);
     ASSERT qualified = oracle, 'unbounded length classes and bounded enumeration must select the same path bag';
+    ASSERT NOT EXISTS (SELECT FROM gql.query(g,
+        'MATCH ANY SHORTEST' || replace(length_pattern, 'a.name <> b.name', 'a.name = a.missing') ||
+        fixed || ' RETURN PATH_LENGTH(p)', length_params, 1, 8) AS q(hops int)),
+        'a NULL length qualifier must reject the candidate';
 
     ASSERT (SELECT es = '{}'::gql.graphid[] FROM gql.query(g,
         'MATCH ANY SHORTEST WALK p = (n)-[e:STEP WHERE PATH_LENGTH(p) = NULL]->*(n)

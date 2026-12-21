@@ -9,16 +9,20 @@
 #include "access/table.h"
 #include "access/xact.h"
 #include "catalog/namespace.h"
+#include "catalog/objectaccess.h"
 #include "catalog/objectaddress.h"
+#include "catalog/pg_authid_d.h"
 #include "catalog/pg_class_d.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_database_d.h"
+#include "catalog/pg_language_d.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_proc_d.h"
 #include "catalog/pg_type.h"
 #include "commands/comment.h"
 #include "commands/dbcommands.h"
+#include "commands/proclang.h"
 #include "common/cryptohash.h"
 #include "common/hashfn.h"
 #include "common/sha2.h"
@@ -60,6 +64,7 @@ PG_FUNCTION_INFO_V1(pg_gql_catalog_graph_name);
 #define GQL_GRAPH_ALIAS_PREFIX "_pggql_"
 #define GQL_GRAPH_NAME_MARKER "pggql logical graph: "
 #define GQL_GRAPH_RETIRED_MARKER "pggql retired graph"
+#define GQL_GRAPH_INSTANCE_MARKER "pggql graph instance: "
 #define GQL_GRAPH_ALIAS_RETRY_START (NAMEDATALEN - sizeof("_00000000"))
 
 StaticAssertDecl(NAMEDATALEN - sizeof(GQL_GRAPH_ALIAS_PREFIX) <= 2 * PG_SHA256_DIGEST_LENGTH,
@@ -162,12 +167,29 @@ graph_storage_alias_matches(const char *schema, const char *primary)
 }
 
 static bool
-graph_storage_retired(Oid metadata, AttrNumber format)
+graph_storage_unavailable(Oid metadata, AttrNumber format, bool listing)
 {
 	char	   *comment = AttributeNumberIsValid(format) ?
 		GetComment(metadata, RelationRelationId, format) : NULL;
 	bool		retired = comment != NULL && strcmp(comment, GQL_GRAPH_RETIRED_MARKER) == 0;
 
+	/* A host rename can move a marked graph out of its alias range. Do
+	 * not publish or resolve that storage as a new direct graph. */
+	if (comment && strncmp(comment, GQL_GRAPH_NAME_MARKER, sizeof(GQL_GRAPH_NAME_MARKER) - 1) == 0)
+	{
+		const char *name = comment + sizeof(GQL_GRAPH_NAME_MARKER) - 1;
+		const char *schema = get_namespace_name(get_rel_namespace(metadata));
+
+		if (!schema || !*name || gql_identifier_too_long(name, strlen(name)) ||
+			!graph_storage_alias_matches(schema, graph_storage_alias(name)))
+		{
+			if (!listing)
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("invalid GQL graph name metadata in storage relation %u", metadata)));
+			retired = true;
+		}
+	}
 	if (comment != NULL)
 		pfree(comment);
 	return retired;
@@ -188,7 +210,7 @@ has_graph_identity(Oid nsp)
 							 ObjectIdGetDatum(get_namespace_oid("gql", false)));
 	format = get_attnum(metadata, "format");
 	return OidIsValid(version) && get_atttype(metadata, format) == version &&
-		!graph_storage_retired(metadata, format);
+		!graph_storage_unavailable(metadata, format, false);
 }
 
 static const char *
@@ -222,12 +244,45 @@ stored_graph_name(const char *schema, Oid nsp)
 	return name;
 }
 
-static const char *
-find_mapped_graph_schema(const char *name, const char *primary)
+static void
+report_ambiguous_graph(const char *name)
 {
-	Oid			nsp = get_namespace_oid(primary, true);
-	const char *stored = OidIsValid(nsp) && has_graph_identity(nsp) ?
-		stored_graph_name(primary, nsp) : NULL;
+	ereport(ERROR,
+			(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+			 errmsg("multiple storage schemas identify GQL graph \"%s\"", name),
+			 errhint("Restore unique PostgreSQL schema names and the original managed graph comments.")));
+}
+
+/* Remember only the absence of any possible namespace for one short
+ * name. Never cache a graph, a marker, or an occupied alias. COMMENT
+ * and relation changes can therefore change the next lookup freely. */
+static char empty_alias_name[NAMEDATALEN];
+static uint64 namespace_epoch;
+
+static void
+forget_empty_alias(Datum arg, int cacheid, uint32 hashvalue)
+{
+	(void) arg;
+	(void) cacheid;
+	(void) hashvalue;
+	empty_alias_name[0] = '\0';
+	namespace_epoch++;
+}
+
+static bool
+no_graph_alias(const char *name)
+{
+	return empty_alias_name[0] != '\0' && strcmp(empty_alias_name, name) == 0;
+}
+
+static const char *
+find_mapped_graph_schema(const char *name, const char *primary, bool *ambiguous)
+{
+	static bool registered;
+	uint64		epoch;
+	bool		empty;
+	Oid			nsp;
+	const char *stored;
 	Relation	catalog;
 	NameData	first;
 	NameData	last;
@@ -236,8 +291,17 @@ find_mapped_graph_schema(const char *name, const char *primary)
 	HeapTuple	tuple;
 	const char *schema = NULL;
 
+	if (!registered)
+	{
+		CacheRegisterSyscacheCallback(NAMESPACENAME, forget_empty_alias, (Datum) 0);
+		registered = true;
+	}
+	epoch = namespace_epoch;
+	nsp = get_namespace_oid(primary, true);
+	empty = !OidIsValid(nsp);
+	stored = !empty && has_graph_identity(nsp) ? stored_graph_name(primary, nsp) : NULL;
 	if (stored != NULL && strcmp(stored, name) == 0)
-		return primary;
+		schema = primary;
 
 	/* Search the hash prefix, not just consecutive slots: SQL schemas can disappear. */
 	namestrcpy(&first, primary);
@@ -255,17 +319,28 @@ find_mapped_graph_schema(const char *name, const char *primary)
 		Form_pg_namespace entry = (Form_pg_namespace) GETSTRUCT(tuple);
 		const char *candidate = NameStr(entry->nspname);
 
+		empty = false;
 		if (!graph_storage_alias_matches(candidate, primary) || !has_graph_identity(entry->oid))
 			continue;
 		stored = stored_graph_name(candidate, entry->oid);
 		if (stored != NULL && strcmp(stored, name) == 0)
 		{
+			if (schema != NULL)
+			{
+				if (ambiguous != NULL)
+					*ambiguous = true;
+				else
+					report_ambiguous_graph(name);
+				break;
+			}
 			schema = pstrdup(candidate);
-			break;
 		}
 	}
 	systable_endscan(scan);
 	table_close(catalog, AccessShareLock);
+	/* Ignore a negative result if invalidations arrived during the scan. */
+	if (empty && epoch == namespace_epoch && strlen(name) < NAMEDATALEN)
+		strlcpy(empty_alias_name, name, sizeof(empty_alias_name));
 	return schema;
 }
 
@@ -317,15 +392,111 @@ check_graph_creation_acl(bool request)
 }
 
 static void
-check_graph_creation_helper_acl(void)
+check_catalog_helper_acl(const char *name, int nargs, Oid *argtypes)
 {
-	Oid			argtype = TEXTOID;
-	Oid			function = LookupFuncName(list_make2(makeString("gql"), makeString("create_graph")),
-										  1, &argtype, false);
+	Oid			function = LookupFuncName(list_make2(makeString("gql"), makeString(pstrdup(name))),
+										  nargs, argtypes, false);
 	AclResult	aclresult = object_aclcheck(ProcedureRelationId, function, GetUserId(), ACL_EXECUTE);
 
 	if (aclresult != ACLCHECK_OK)
-		aclcheck_error(aclresult, OBJECT_FUNCTION, "create_graph");
+		aclcheck_error(aclresult, OBJECT_FUNCTION, name);
+}
+
+/* ALTER DEFAULT PRIVILEGES can even revoke the creator's own rights.
+ * A new storage schema has no per-schema defaults. Respect inherited
+ * grants and PostgreSQL's predefined data roles as well as direct ACLs. */
+static bool
+new_graph_privileges(ObjectType kind, AclMode required)
+{
+	Oid			role = GetUserId();
+	Acl		   *acl;
+	AclMode		held;
+
+	if (superuser())
+		return true;
+	acl = get_user_default_acl(kind, role, InvalidOid);
+	if (!acl)
+		return true;
+	if (kind == OBJECT_FUNCTION)
+	{
+		/* _create_graph_storage revokes PUBLIC before CREATE TRIGGER. */
+		AclItem    *items = ACL_DAT(acl);
+
+		for (int i = 0; i < ACL_NUM(acl); i++)
+			if (items[i].ai_grantee == ACL_ID_PUBLIC)
+				ACLITEM_SET_PRIVS(items[i], 0);
+	}
+	held = aclmask(acl, role, role, required, ACLMASK_ALL);
+	pfree(acl);
+	if (held != required)
+	{
+		if (kind == OBJECT_SCHEMA && (has_privs_of_role(role, ROLE_PG_READ_ALL_DATA) ||
+									  has_privs_of_role(role, ROLE_PG_WRITE_ALL_DATA)))
+			held |= ACL_USAGE;
+		else if (kind == OBJECT_TABLE)
+		{
+			if (has_privs_of_role(role, ROLE_PG_READ_ALL_DATA))
+				held |= ACL_SELECT;
+			if (has_privs_of_role(role, ROLE_PG_WRITE_ALL_DATA))
+				held |= ACL_INSERT;
+		}
+	}
+	return (held & required) == required;
+}
+
+/*
+ * Check the storage entry points before the first catalog mutation. A later
+ * permission failure rolls back the catalog but cannot undo, for example, a
+ * sequence advance by a DROP event trigger during OR REPLACE.
+ */
+static void
+check_graph_creation_helper_acl(void)
+{
+	Oid			schema = get_namespace_oid("gql", false);
+	Oid			version = GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid,
+										 CStringGetDatum("storage_version"), ObjectIdGetDatum(schema));
+	Oid			create_args[] = {TEXTOID, TEXTOID, version, BOOLOID, BOOLOID};
+	Oid			prepare_args[] = {TEXTOID, TEXTOID, BOOLOID, BOOLOID};
+	Oid			check_args[] = {TEXTOID, BOOLOID};
+	Oid			required_types[] = {
+		version, INT8OID,
+		GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("graphid"), ObjectIdGetDatum(schema)),
+		TEXTOID, BYTEAOID,
+		GetSysCacheOid2(TYPENAMENSP, Anum_pg_type_oid, CStringGetDatum("property_map"), ObjectIdGetDatum(schema)),
+		UUIDOID, BOOLOID, TRIGGEROID
+	};
+	AclResult	acl;
+
+	check_catalog_helper_acl("create_graph", 1, create_args);
+	check_catalog_helper_acl("_create_graph_storage", lengthof(create_args), create_args);
+	check_catalog_helper_acl("_prepare_graph_storage", lengthof(prepare_args), prepare_args);
+	check_catalog_helper_acl("_check_graph_catalog_name", lengthof(check_args), check_args);
+	/* CREATE TRIGGER requires EXECUTE even for a new, empty graph. */
+	check_catalog_helper_acl("_immutable_entity", 0, NULL);
+	check_catalog_helper_acl("_fresh_id", 0, NULL);
+	check_catalog_helper_acl("_visible_endpoints", 0, NULL);
+	check_catalog_helper_acl("_protect_ids", 0, NULL);
+	check_catalog_helper_acl("_reject_truncate", 0, NULL);
+
+	/* GG01 requests create native-typed-v3 storage. PostgreSQL requires
+	 * USAGE on column types and on the language and result type of the
+	 * per-graph adjacency function. Check before an implicit DROP or an
+	 * earlier clause can fire a nontransactional SQL event trigger. */
+	for (int i = 0; i < lengthof(required_types); i++)
+	{
+		acl = object_aclcheck(TypeRelationId, required_types[i], GetUserId(), ACL_USAGE);
+		if (acl != ACLCHECK_OK)
+			aclcheck_error(acl, OBJECT_TYPE, format_type_be(required_types[i]));
+	}
+	acl = object_aclcheck(LanguageRelationId, get_language_oid("plpgsql", false), GetUserId(), ACL_USAGE);
+	if (acl != ACLCHECK_OK)
+		aclcheck_error(acl, OBJECT_LANGUAGE, "plpgsql");
+	if (!new_graph_privileges(OBJECT_SCHEMA, ACL_CREATE | ACL_USAGE) ||
+		!new_graph_privileges(OBJECT_TABLE, ACL_INSERT | ACL_REFERENCES | ACL_TRIGGER) ||
+		!new_graph_privileges(OBJECT_FUNCTION, ACL_EXECUTE))
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("default privileges prevent creating GQL graph storage")));
 }
 
 static void
@@ -387,10 +558,68 @@ check_graph_catalog_name(const char *name, bool request)
 		report_catalog_name_conflict(name, true, request);
 }
 
+/* _create_graph_storage calls this hook after creating the relations and
+ * publishing any logical name. Reserve a separate metadata comment: neither
+ * the existing format marker nor the table layout changes on upgrade. */
+static bool
+mark_new_graph_instance(Oid metadata)
+{
+	Relation	relation;
+	AttrNumber	generation;
+	bool		marked = false;
+
+	if (!OidIsValid(metadata) || !object_ownercheck(RelationRelationId, metadata, GetUserId()))
+		return false;
+	relation = table_open(metadata, AccessShareLock);
+	generation = get_attnum(metadata, "generation");
+	/* The hook is also SQL-callable. Never stamp an old relation or
+	 * overwrite an existing marker, even on a second call by its owner. */
+	if (relation->rd_createSubid != InvalidSubTransactionId &&
+		RelationGetForm(relation)->relowner == GetUserId() &&
+		AttributeNumberIsValid(generation) && !GetComment(metadata, RelationRelationId, generation))
+	{
+		char		random[GQL_GRAPH_INSTANCE_BYTES];
+		char		marker[sizeof(GQL_GRAPH_INSTANCE_MARKER) + 2 * GQL_GRAPH_INSTANCE_BYTES] =
+			GQL_GRAPH_INSTANCE_MARKER;
+
+		if (!pg_strong_random(random, sizeof(random)))
+			ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("could not generate GQL graph identity")));
+		(void) hex_encode(random, sizeof(random), marker + sizeof(GQL_GRAPH_INSTANCE_MARKER) - 1);
+		CreateComments(metadata, RelationRelationId, generation, marker);
+		CommandCounterIncrement();
+		marked = true;
+	}
+	table_close(relation, AccessShareLock);
+	return marked;
+}
+
+/* A graph may be renamed or moved by a trigger in this very backend.
+ * Keep the actual storage addresses for each CREATE, including nested
+ * calls. An existing table may have been created in this transaction,
+ * so rd_createSubid by itself cannot identify the intended instance. */
+#define GQL_PRIMARY_TABLES "_graph", "_ids", "nodes", "edges", "_adj_base", "_adj_delta"
+static const char *const base_storage[] = {GQL_PRIMARY_TABLES, "id_seq"};
+
+typedef struct GqlStorageSite
+{
+	const char *schema;
+	Oid			nsp;
+	Oid			relations[lengthof(base_storage)];
+	GqlGraphIdentity identity;
+} GqlStorageSite;
+
+static GqlStorageSite *active_create;
+
 Datum
 pg_gql_check_graph_catalog_name(PG_FUNCTION_ARGS)
 {
-	check_graph_catalog_name(text_to_cstring(PG_GETARG_TEXT_PP(0)), PG_GETARG_BOOL(1));
+	const char *name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	Oid			metadata;
+
+	check_graph_catalog_name(name, PG_GETARG_BOOL(1));
+	metadata = gql_graph_catalog_id(name);
+	if (mark_new_graph_instance(metadata) && active_create && metadata == active_create->relations[0])
+		active_create->identity = gql_graph_identity(metadata);
 	PG_RETURN_VOID();
 }
 
@@ -435,7 +664,7 @@ pg_gql_prepare_graph_storage(PG_FUNCTION_ARGS)
 		}
 	}
 	check_graph_catalog_name(name, request);
-	stored = find_mapped_graph_schema(name, alias);
+	stored = find_mapped_graph_schema(name, alias, NULL);
 	if (stored != NULL && (direct || strcmp(stored, schema) != 0))
 	{
 		ereport(ERROR,
@@ -452,6 +681,36 @@ pg_gql_prepare_graph_storage(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%s%s", GQL_GRAPH_NAME_MARKER, name)));
 }
 
+/* A host ALTER SCHEMA can give an ordinary graph the logical name of a
+ * mapped graph. Never pick the first one: a saved graph can be resolved
+ * by identity and then used by name in the same statement. */
+static bool
+direct_graph_exists(const char *name, Oid nsp)
+{
+	return OidIsValid(nsp) && has_graph_identity(nsp) && stored_graph_name(name, nsp) == NULL;
+}
+
+static bool
+graph_name_ambiguous(const char *schema, const char *stored)
+{
+	if (stored != NULL)
+	{
+		bool		ambiguous = false;
+
+		if (strlen(stored) < NAMEDATALEN && direct_graph_exists(stored, get_namespace_oid(stored, true)))
+			return true;
+		(void) find_mapped_graph_schema(stored, graph_storage_alias(stored), &ambiguous);
+		return ambiguous;
+	}
+	if (!no_graph_alias(schema))
+	{
+		bool		ambiguous = false;
+
+		return find_mapped_graph_schema(schema, graph_storage_alias(schema), &ambiguous) != NULL;
+	}
+	return false;
+}
+
 Datum
 pg_gql_catalog_graph_name(PG_FUNCTION_ARGS)
 {
@@ -460,9 +719,13 @@ pg_gql_catalog_graph_name(PG_FUNCTION_ARGS)
 	Oid			metadata = get_relname_relid("_graph", nsp);
 	const char *name;
 
-	if (OidIsValid(metadata) && graph_storage_retired(metadata, get_attnum(metadata, "format")))
+	if (OidIsValid(metadata) && graph_storage_unavailable(metadata, get_attnum(metadata, "format"), true))
 		PG_RETURN_NULL();
 	name = stored_graph_name(schema, nsp);
+	/* Neither conflicting row is an unambiguous dictionary entry. Keep
+	 * unrelated entries available to callers of gql.graphs. */
+	if (OidIsValid(metadata) && graph_name_ambiguous(schema, name))
+		PG_RETURN_NULL();
 
 	return CStringGetTextDatum(name != NULL ? name : schema);
 }
@@ -477,17 +740,17 @@ graph_storage_candidate(const char *name)
 	const char *alias;
 	const char *mapped;
 
-	if (ordinary && OidIsValid(direct) && has_graph_identity(direct))
+	if (direct_graph_exists(name, direct))
+	{
+		if (graph_name_ambiguous(name, NULL))
+			report_ambiguous_graph(name);
 		return name;
-
+	}
 	alias = graph_storage_alias(name);
-	mapped = find_mapped_graph_schema(name, alias);
+	mapped = find_mapped_graph_schema(name, alias, NULL);
 	if (mapped != NULL)
 		return mapped;
 	if (ordinary && !OidIsValid(direct))
-		return name;
-	if (alias_spelling && OidIsValid(direct) &&
-		has_graph_identity(direct) && stored_graph_name(name, direct) == NULL)
 		return name;
 	return alias;
 }
@@ -505,7 +768,7 @@ check_storage_graph_name(const char *name, const char *schema, Oid nsp)
 {
 	Oid			metadata = get_relname_relid("_graph", nsp);
 
-	if (OidIsValid(metadata) && graph_storage_retired(metadata, get_attnum(metadata, "format")))
+	if (OidIsValid(metadata) && graph_storage_unavailable(metadata, get_attnum(metadata, "format"), false))
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_SCHEMA),
 				 errmsg("GQL graph \"%s\" does not exist", name)));
@@ -532,6 +795,45 @@ gql_graph_catalog_id(const char *name)
 		get_relname_relid("_graph", nsp) : InvalidOid;
 }
 
+GqlGraphIdentity
+gql_graph_identity(Oid metadata)
+{
+	GqlGraphIdentity graph = {.metadata = metadata};
+	AttrNumber	generation;
+	char	   *marker;
+	Oid			nsp;
+	const char *schema;
+	char	   *instance = graph.instance;
+	const size_t digits = 2 * GQL_GRAPH_INSTANCE_BYTES;
+
+	if (!OidIsValid(metadata))
+		return graph;
+	/* Stored instance markers keep their existing 128-bit format.
+	 * Only the in-memory pin distinguishes alias-backed and direct sites:
+	 * removing a name marker must not retarget an already bound graph. */
+	nsp = get_rel_namespace(metadata);
+	schema = OidIsValid(nsp) ? get_namespace_name(nsp) : NULL;
+	if (schema && stored_graph_name(schema, nsp) != NULL)
+		*instance++ = 'M';
+	generation = get_attnum(metadata, "generation");
+	marker = AttributeNumberIsValid(generation) ?
+		GetComment(metadata, RelationRelationId, generation) : NULL;
+	if (marker && strncmp(marker, GQL_GRAPH_INSTANCE_MARKER, sizeof(GQL_GRAPH_INSTANCE_MARKER) - 1) == 0 &&
+		strlen(marker) == sizeof(GQL_GRAPH_INSTANCE_MARKER) - 1 + digits &&
+		strspn(marker + sizeof(GQL_GRAPH_INSTANCE_MARKER) - 1, graph_alias_hex) == digits)
+		memcpy(instance, marker + sizeof(GQL_GRAPH_INSTANCE_MARKER) - 1, digits + 1);
+	else
+	{
+		/* Pre-upgrade graphs need no write on first use. Keep their
+		 * namespace and element relations in a disjoint identity space. */
+		snprintf(instance, digits + 1, "L%08x%08x%08x", nsp,
+				 get_relname_relid("nodes", nsp), get_relname_relid("edges", nsp));
+	}
+	if (marker)
+		pfree(marker);
+	return graph;
+}
+
 bool
 gql_resolve_graph_identity(Oid graph, GqlGraphRef *ref)
 {
@@ -546,6 +848,8 @@ gql_resolve_graph_identity(Oid graph, GqlGraphRef *ref)
 	if (schema == NULL || get_relname_relid("_graph", nsp) != graph || !has_graph_identity(nsp))
 		return false;
 	name = stored_graph_name(schema, nsp);
+	if (graph_name_ambiguous(schema, name))
+		report_ambiguous_graph(name != NULL ? name : schema);
 	ref->name = name != NULL ? name : schema;
 	ref->schema = schema;
 	return true;
@@ -1275,11 +1579,39 @@ emit_inferred_declaration(HTAB *types, HTAB *property_types)
 	return declaration.data;
 }
 
-static GqlGraphDdl *
-infer_graph_declaration(const char *graph, Oid nsp, int metadata_columns, const char **source_out)
+static bool
+legacy_graph_has_open_type(Oid nsp, int metadata_columns)
 {
 	Oid			nodes = get_relname_relid("nodes", nsp);
 	Oid			edges = get_relname_relid("edges", nsp);
+
+	/* Older closed graphs have enforcement objects but no saved declaration. */
+	return metadata_columns == 2 &&
+		!OidIsValid(get_relname_relid("_edge_type_keys", nsp)) &&
+		!OidIsValid(get_relation_constraint_oid(nodes, GQL_GRAPH_TYPE_CHECK, true)) &&
+		!OidIsValid(get_relation_constraint_oid(edges, GQL_GRAPH_TYPE_CHECK, true));
+}
+
+bool
+gql_graph_has_open_property_type(const GqlGraphRef *graph)
+{
+	Oid			nsp;
+	Relation	metadata;
+	bool		open;
+
+	/* The caller has validated and locked the storage for reading. */
+	if (graph->typed_properties)
+		return true;
+	nsp = get_namespace_oid(graph->schema, false);
+	metadata = table_open(get_relname_relid("_graph", nsp), NoLock);
+	open = legacy_graph_has_open_type(nsp, RelationGetDescr(metadata)->natts);
+	table_close(metadata, NoLock);
+	return open;
+}
+
+static GqlGraphDdl *
+infer_graph_declaration(const char *graph, Oid nsp, int metadata_columns, const char **source_out)
+{
 	Oid			argtype = TEXTOID;
 	Datum		arg = CStringGetTextDatum(graph);
 	const char *node_table = quote_qualified_identifier(graph, "nodes");
@@ -1293,10 +1625,7 @@ infer_graph_declaration(const char *graph, Oid nsp, int metadata_columns, const 
 	int			ntypes = 0;
 	int			guc_level;
 
-	/* Older closed graphs have enforcement objects but no saved declaration. */
-	if (metadata_columns != 2 || OidIsValid(get_relname_relid("_edge_type_keys", nsp)) ||
-		OidIsValid(get_relation_constraint_oid(nodes, GQL_GRAPH_TYPE_CHECK, true)) ||
-		OidIsValid(get_relation_constraint_oid(edges, GQL_GRAPH_TYPE_CHECK, true)))
+	if (!legacy_graph_has_open_type(nsp, metadata_columns))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot infer a GQL type from a graph with ambiguous closed type metadata")));
@@ -1568,7 +1897,16 @@ static void
 check_graph_drop_acl(const char *name, Oid nsp, bool request)
 {
 	if (!OidIsValid(nsp))
+	{
+		/* A graph created by an earlier clause has no actual OID yet.
+		 * Apply the same SELECT check as gql_check_graph_read_acl. */
+		if (!new_graph_privileges(OBJECT_TABLE, ACL_SELECT))
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errmsg("permission denied to read a GQL graph"),
+					 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION)));
 		return;
+	}
 	if (!object_ownercheck(NamespaceRelationId, nsp, GetUserId()))
 	{
 		if (request)
@@ -1592,9 +1930,17 @@ static Oid
 lock_graph_for_drop(const char *name, const char *graph, bool missing_ok, bool request)
 {
 	ObjectAddress address;
+	Oid			prior = get_namespace_oid(graph, true);
 
 	address = get_object_address(OBJECT_SCHEMA, (Node *) makeString(pstrdup(graph)),
 								 NULL, AccessExclusiveLock, true);
+	/* SQL ALTER SCHEMA does not take the logical-name lock. PostgreSQL
+	 * may retry lookup under the lock and return a different namespace
+	 * after a wait. A disappearing target still follows IF EXISTS. */
+	if (OidIsValid(address.objectId) && address.objectId != prior)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("GQL graph \"%s\" changed while locking storage", name)));
 	if (request && OidIsValid(address.objectId) &&
 		!is_catalog_graph(name, graph, address.objectId))
 	{
@@ -1621,9 +1967,42 @@ typedef struct GqlCatalogNameState
 	Oid			graph_schema;	/* InvalidOid for a graph created within the sequence. */
 	bool		graph_exists;
 	bool		type_exists;
+	GqlGraphIdentity occupant;	/* Pinned at annotation or by the producing clause. */
 } GqlCatalogNameState;
 
+/* LIKE is a graph reference, not a direct SQL schema lookup. Resolve
+ * the logical name before storage details or read-only errors can hide
+ * an invalid reference. Earlier clauses can change the visible graph. */
 static void
+check_like_graph_source(const char *name, HTAB *names)
+{
+	GqlCatalogNameState *prior = names ? hash_search(names, name, HASH_FIND, NULL) : NULL;
+	Oid			nsp;
+	const char *schema;
+
+	if (prior)
+	{
+		if (!prior->graph_exists)
+			report_missing_graph(name, true);
+		if (!OidIsValid(prior->graph_schema))
+			return;				/* Created earlier in this sequence. */
+		nsp = prior->graph_schema;
+	}
+	else
+	{
+		Oid			graph = gql_graph_catalog_id(name);
+
+		if (!OidIsValid(graph))
+			report_missing_graph(name, true);
+		nsp = get_rel_namespace(graph);
+	}
+	schema = get_namespace_name(nsp);
+	if (!schema)
+		report_missing_graph(name, true);
+	gql_check_graph_read_acl(schema, nsp);
+}
+
+static HTAB *
 annotate_catalog_request_names(List *statements, bool check_graph_state)
 {
 	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE,
@@ -1632,6 +2011,7 @@ annotate_catalog_request_names(List *statements, bool check_graph_state)
 									 &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
 	ListCell   *cell;
 	bool		creates_graph = false;
+	bool		drops_graph = false;
 
 	foreach(cell, statements)
 	{
@@ -1643,6 +2023,8 @@ annotate_catalog_request_names(List *statements, bool check_graph_state)
 
 		if (ddl->kind == GQL_CREATE_SCHEMA || ddl->kind == GQL_DROP_SCHEMA)
 			continue;
+		if (ddl->like_graph)
+			check_like_graph_source(ddl->like_graph, names);
 		if (graph_type)
 		{
 			if (strcmp(ddl->type.schema, GQL_ROOT_TYPE_SCHEMA) != 0)
@@ -1658,6 +2040,8 @@ annotate_catalog_request_names(List *statements, bool check_graph_state)
 			if (!XactReadOnly)
 				lock_ddl_name(name, false);
 			graph = gql_graph_catalog_id(name);
+			if (check_graph_state && !XactReadOnly)
+				state->occupant = gql_graph_identity(graph);
 			state->graph_schema = OidIsValid(graph) ? get_rel_namespace(graph) : InvalidOid;
 			state->graph_exists = OidIsValid(state->graph_schema);
 			state->type_exists = has_root_graph_type(name);
@@ -1677,7 +2061,9 @@ annotate_catalog_request_names(List *statements, bool check_graph_state)
 			{
 				if (!state->graph_exists && !ddl->conditional)
 					report_missing_graph(name, true);
-				check_graph_drop_acl(name, state->graph_schema, true);
+				if (state->graph_exists)
+					check_graph_drop_acl(name, state->graph_schema, true);
+				drops_graph |= state->graph_exists;
 			}
 			state->graph_exists = false;
 		}
@@ -1696,6 +2082,7 @@ annotate_catalog_request_names(List *statements, bool check_graph_state)
 					if (!ddl->replace)
 						report_existing_graph(name, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION, true);
 					check_graph_drop_acl(name, state->graph_schema, true);
+					drops_graph = true;
 				}
 			}
 			creates_graph = true;
@@ -1703,9 +2090,45 @@ annotate_catalog_request_names(List *statements, bool check_graph_state)
 		}
 		state->graph_schema = InvalidOid;
 	}
-	/* The storage helper otherwise checks this only when a create runs. */
-	if (creates_graph && check_graph_state && !XactReadOnly)
-		check_graph_creation_helper_acl();
+	if (check_graph_state && !XactReadOnly)
+	{
+		if (creates_graph)
+			check_graph_creation_helper_acl();
+		if (drops_graph)
+		{
+			Oid			args[] = {TEXTOID, BOOLOID, BOOLOID};
+
+			check_catalog_helper_acl("_check_graph", 2, args);
+			check_catalog_helper_acl("_graph_storage_version", 3, args);
+		}
+	}
+	return check_graph_state && !XactReadOnly ? names : NULL;
+}
+
+/*
+ * §4.17.2. A catalog name denotes a static site. Name locks prevent
+ * another backend from rebinding it, but an SQL event trigger can run
+ * nested DDL in this very transaction. Never substitute a new occupant
+ * for the object determined by annotation or by an earlier CREATE.
+ */
+static GqlCatalogNameState *
+check_catalog_site(HTAB *sites, const GqlGraphDdl *ddl)
+{
+	GqlCatalogNameState *site;
+	GqlGraphIdentity current;
+
+	if (!sites || ddl->kind == GQL_CREATE_SCHEMA || ddl->kind == GQL_DROP_SCHEMA)
+		return NULL;
+	site = hash_search(sites, ddl->name, HASH_FIND, NULL);
+	if (!site)
+		elog(ERROR, "missing GQL catalog site annotation");
+	current = gql_graph_identity(gql_graph_catalog_id(ddl->name));
+	if (current.metadata != site->occupant.metadata ||
+		strcmp(current.instance, site->occupant.instance) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("GQL graph \"%s\" changed during catalog request", ddl->name)));
+	return site;
 }
 
 static bool
@@ -1737,7 +2160,7 @@ lock_graph_endpoint_keys(Oid nsp)
 	return typed;
 }
 
-static void
+static Oid
 lock_graph_storage_function(Relation edges, Oid nsp, const char *trigger, const char *function)
 {
 	TriggerDesc *desc = edges->trigdesc;
@@ -1754,7 +2177,7 @@ lock_graph_storage_function(Relation edges, Oid nsp, const char *trigger, const 
 			LockDatabaseObject(ProcedureRelationId, oid, 0, AccessExclusiveLock);
 			name = get_func_name(oid);
 			if (name != NULL && strcmp(name, function) == 0 && get_func_namespace(oid) == nsp)
-				return;
+				return oid;
 			break;
 		}
 	}
@@ -1780,11 +2203,211 @@ gql_ddl_exception_stack_frame(sigjmp_buf *frame)
 		{ \
 			PG_exception_stack = gql_ddl_exception_stack_frame(&_local_sigjmp_buf##__VA_ARGS__)
 
-static void
-execute_storage_drop(const char *sql)
+/* PostgreSQL invokes ddl_command_start before looking up the names in
+ * DROP. A nested trigger can even remove the original objects and put
+ * different ones in their place. Check the actual addresses passed to
+ * deleteOneObject, independently of whether the original OIDs survive. */
+static const char *const drop_tables[] = {
+	GQL_PRIMARY_TABLES, "_edge_type_keys"
+};
+
+typedef struct GqlDropTargets
 {
-	if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
-		elog(ERROR, "could not drop GQL graph storage");
+	struct GqlDropTargets *parent;
+	const char *graph;
+	Oid			nsp;
+	Oid			relations[lengthof(drop_tables)];
+	int			count;
+	Oid			adjacency;
+	Oid			endpoints;
+} GqlDropTargets;
+
+static GqlDropTargets *active_drop;
+static object_access_hook_type previous_storage_hook;
+static bool storage_hook_installed;
+
+/* OAT_POST_CREATE may precede the command counter increment. SnapshotSelf
+ * sees the row just inserted, without making other writes visible early.
+ * Record only the first address for each required storage name. */
+static void
+capture_created_storage(GqlStorageSite *site, Oid classId, Oid objectId)
+{
+	bool		schema = classId == NamespaceRelationId;
+	ScanKeyData key;
+	Relation	catalog;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+
+	if (schema ? OidIsValid(site->nsp) : (classId != RelationRelationId || !OidIsValid(site->nsp)))
+		return;
+	ScanKeyInit(&key, schema ? Anum_pg_namespace_oid : Anum_pg_class_oid,
+				BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(objectId));
+	catalog = table_open(classId, AccessShareLock);
+	scan = systable_beginscan(catalog, schema ? NamespaceOidIndexId : ClassOidIndexId,
+							   true, SnapshotSelf, 1, &key);
+	tuple = systable_getnext(scan);
+	if (HeapTupleIsValid(tuple))
+	{
+		if (schema)
+		{
+			Form_pg_namespace ns = (Form_pg_namespace) GETSTRUCT(tuple);
+
+			if (strcmp(NameStr(ns->nspname), site->schema) == 0)
+				site->nsp = objectId;
+		}
+		else
+		{
+			Form_pg_class rel = (Form_pg_class) GETSTRUCT(tuple);
+
+			if (rel->relnamespace == site->nsp)
+			{
+				for (int i = 0; i < lengthof(base_storage); i++)
+					if (!OidIsValid(site->relations[i]) && strcmp(NameStr(rel->relname), base_storage[i]) == 0)
+						site->relations[i] = objectId;
+			}
+		}
+	}
+	systable_endscan(scan);
+	table_close(catalog, AccessShareLock);
+}
+
+static void
+guard_storage_access(ObjectAccessType access, Oid classId, Oid objectId, int subId, void *arg)
+{
+	GqlDropTargets *targets;
+	Oid			nsp;
+	const char *schema;
+
+	if (active_create && access == OAT_POST_CREATE && subId == 0)
+		capture_created_storage(active_create, classId, objectId);
+	if (previous_storage_hook)
+		previous_storage_hook(access, classId, objectId, subId, arg);
+	if (!active_drop || access != OAT_DROP || subId != 0)
+		return;
+	if (classId == NamespaceRelationId)
+		nsp = objectId;
+	else if (classId == RelationRelationId)
+		nsp = get_rel_namespace(objectId);
+	else if (classId == ProcedureRelationId)
+		nsp = get_func_namespace(objectId);
+	else
+		return;
+	schema = OidIsValid(nsp) ? get_namespace_name(nsp) : NULL;
+	if (!schema)
+		return;
+	for (targets = active_drop; targets; targets = targets->parent)
+	{
+		Oid			expected = InvalidOid;
+
+		if (strcmp(schema, targets->graph) != 0)
+			continue;
+		if (classId == NamespaceRelationId)
+			expected = targets->nsp;
+		else if (classId == RelationRelationId)
+		{
+			const char *name = get_rel_name(objectId);
+
+			for (int i = 0; name && i < targets->count; i++)
+				if (strcmp(name, drop_tables[i]) == 0)
+					expected = targets->relations[i];
+		}
+		else if (get_func_nargs(objectId) == 0)
+		{
+			const char *name = get_func_name(objectId);
+
+			if (name && strcmp(name, "_record_adjacency") == 0)
+				expected = targets->adjacency;
+			else if (name && strcmp(name, "_sync_edge_type_key") == 0)
+				expected = targets->endpoints;
+		}
+		if (OidIsValid(expected) && expected != objectId)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("GQL graph storage \"%s\" changed during removal", targets->graph)));
+	}
+}
+
+static void
+install_storage_hook(void)
+{
+	if (!storage_hook_installed)
+	{
+		previous_storage_hook = object_access_hook;
+		object_access_hook = guard_storage_access;
+		storage_hook_installed = true;
+	}
+}
+
+static void
+restore_storage_hook(void)
+{
+	/* Do not displace a later hook installed by an event trigger.
+	 * In that case we remain an inert delegate outside this scope. */
+	if (!active_drop && !active_create && object_access_hook == guard_storage_access)
+	{
+		object_access_hook = previous_storage_hook;
+		storage_hook_installed = false;
+	}
+}
+
+static void
+execute_storage_drop(const char *sql, GqlDropTargets *targets)
+{
+	targets->parent = active_drop;
+	active_drop = targets;
+	install_storage_hook();
+	PG_TRY();
+	{
+		if (SPI_execute(sql, false, 0) != SPI_OK_UTILITY)
+			elog(ERROR, "could not drop GQL graph storage");
+	}
+	PG_FINALLY();
+	{
+		active_drop = targets->parent;
+		restore_storage_hook();
+	}
+	PG_END_TRY();
+}
+
+static void
+execute_storage_create(GqlStorageSite *site, const char *sql, int nargs, Oid *types, Datum *args)
+{
+	GqlStorageSite *parent = active_create;
+
+	active_create = site;
+	install_storage_hook();
+	PG_TRY();
+	{
+		if (SPI_execute_with_args(sql, nargs, types, args, NULL, false, 0) != SPI_OK_SELECT)
+			elog(ERROR, "could not create GQL graph");
+	}
+	PG_FINALLY();
+	{
+		active_create = parent;
+		restore_storage_hook();
+	}
+	PG_END_TRY();
+}
+
+static void
+check_storage_site(const GqlStorageSite *site, const char *name)
+{
+	GqlGraphIdentity current;
+	bool		matches = OidIsValid(site->nsp) && site->nsp == get_namespace_oid(site->schema, true);
+
+	for (int i = 0; matches && i < lengthof(base_storage); i++)
+		matches = OidIsValid(site->relations[i]) &&
+			site->relations[i] == get_relname_relid(base_storage[i], site->nsp);
+	if (matches && site->identity.metadata == site->relations[0])
+	{
+		current = gql_graph_identity(gql_graph_catalog_id(name));
+		if (current.metadata == site->identity.metadata &&
+			strcmp(current.instance, site->identity.instance) == 0)
+			return;
+	}
+	ereport(ERROR,
+			(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+			 errmsg("GQL graph \"%s\" changed during creation", name)));
 }
 
 typedef struct GqlStorageDropContext
@@ -1805,7 +2428,7 @@ check_storage_drop_context(void *arg)
 static bool
 drop_graph_storage(const char *graph, Oid nsp, Oid argtype, Datum name, bool request)
 {
-	static const char *const tables[] = {"_graph", "_ids", "nodes", "edges", "_adj_base", "_adj_delta"};
+	GqlDropTargets targets = {.graph = graph, .nsp = nsp};
 	StringInfoData sql;
 	Relation	edges;
 	bool		typed;
@@ -1819,26 +2442,28 @@ drop_graph_storage(const char *graph, Oid nsp, Oid argtype, Datum name, bool req
 	edges = table_open(get_relname_relid("edges", nsp), NoLock);
 	retain_dependencies = request &&
 		AttributeNumberIsValid(get_attnum(RelationGetRelid(edges), "_incarnation"));
-	lock_graph_storage_function(edges, nsp, "edge_adjacency", "_record_adjacency");
+	targets.adjacency = lock_graph_storage_function(edges, nsp, "edge_adjacency", "_record_adjacency");
 	if (typed)
-		lock_graph_storage_function(edges, nsp, "00_edge_type_key", "_sync_edge_type_key");
+		targets.endpoints = lock_graph_storage_function(edges, nsp, "00_edge_type_key", "_sync_edge_type_key");
 	table_close(edges, NoLock);
 
 	/* Drop the storage as a set so its internal FKs do not need CASCADE. */
 	initStringInfo(&sql);
 	appendStringInfoString(&sql, "DROP TABLE ");
-	for (int i = 0; i < lengthof(tables); i++)
+	targets.count = typed ? lengthof(drop_tables) : lengthof(drop_tables) - 1;
+	for (int i = 0; i < targets.count; i++)
+	{
+		targets.relations[i] = get_relname_relid(drop_tables[i], nsp);
 		appendStringInfo(&sql, "%s%s", i == 0 ? "" : ", ",
-						 quote_qualified_identifier(graph, tables[i]));
-	if (typed)
-		appendStringInfo(&sql, ", %s", quote_qualified_identifier(graph, "_edge_type_keys"));
+						 quote_qualified_identifier(graph, drop_tables[i]));
+	}
 	appendStringInfo(&sql, " RESTRICT; DROP FUNCTION %s()",
 					 quote_qualified_identifier(graph, "_record_adjacency"));
 	if (typed)
 		appendStringInfo(&sql, ", %s()", quote_qualified_identifier(graph, "_sync_edge_type_key"));
 	appendStringInfo(&sql, " RESTRICT; DROP SCHEMA %s RESTRICT", quote_identifier(graph));
 	if (!retain_dependencies)
-		execute_storage_drop(sql.data);
+		execute_storage_drop(sql.data, &targets);
 	else
 	{
 		MemoryContext context = CurrentMemoryContext;
@@ -1853,7 +2478,7 @@ drop_graph_storage(const char *graph, Oid nsp, Oid argtype, Datum name, bool req
 		PG_TRY();
 		{
 			error_context_stack = &drop->callback;
-			execute_storage_drop(sql.data);
+			execute_storage_drop(sql.data, &targets);
 			error_context_stack = drop->callback.previous;
 			ReleaseCurrentSubTransaction();
 			MemoryContextSwitchTo(context);
@@ -1889,6 +2514,23 @@ drop_graph_storage(const char *graph, Oid nsp, Oid argtype, Datum name, bool req
 					   GQL_GRAPH_RETIRED_MARKER);
 		CommandCounterIncrement();
 	}
+	else
+	{
+		/* A ddl_command_start trigger in the same backend can rename or
+		 * exchange locked schemas, relations and functions. Name-based
+		 * DROP may then succeed on an unrelated graph. Abort the entire
+		 * operation if any of the originally locked targets survived. */
+		bool		survived = SearchSysCacheExists1(NAMESPACEOID, ObjectIdGetDatum(nsp)) ||
+			SearchSysCacheExists1(PROCOID, ObjectIdGetDatum(targets.adjacency)) ||
+			(typed && SearchSysCacheExists1(PROCOID, ObjectIdGetDatum(targets.endpoints)));
+
+		for (int i = 0; i < targets.count && !survived; i++)
+			survived = SearchSysCacheExists1(RELOID, ObjectIdGetDatum(targets.relations[i]));
+		if (survived)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("GQL graph storage \"%s\" changed during removal", graph)));
+	}
 	pfree(sql.data);
 	return retained;
 }
@@ -1908,6 +2550,8 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 	const char *graph = NULL;
 	Oid			graph_to_drop = InvalidOid;
 
+	if (request && ddl->like_graph)
+		check_like_graph_source(ddl->like_graph, NULL);
 	if (ddl->kind == GQL_CREATE_SCHEMA || ddl->kind == GQL_DROP_SCHEMA)
 	{
 		char	   *sql;
@@ -1951,15 +2595,20 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 		}
 		else if (ddl->conditional && skip_existing_graph_create(ddl->name, graph, request))
 			return;
-		if (request && ddl->kind == GQL_CREATE_OPEN_GRAPH && OidIsValid(graph_to_drop))
-			check_graph_creation_helper_acl();
 		if (request && ddl->kind != GQL_DROP_GRAPH && !OidIsValid(graph_to_drop))
 		{
 			Oid			nsp = get_namespace_oid(graph, true);
 
-			if (OidIsValid(nsp) && !is_catalog_graph(ddl->name, graph, nsp))
-				graph = allocate_graph_retry_alias(ddl->name);
+			if (OidIsValid(nsp))
+			{
+				if (!is_catalog_graph(ddl->name, graph, nsp))
+					graph = allocate_graph_retry_alias(ddl->name);
+				else if (ddl->kind == GQL_CREATE_OPEN_GRAPH && !ddl->replace && !ddl->conditional)
+					report_existing_graph(ddl->name, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION, true);
+			}
 		}
+		if (request && ddl->kind == GQL_CREATE_OPEN_GRAPH)
+			check_graph_creation_helper_acl();
 	}
 	if (ddl->kind == GQL_CREATE_GRAPH_TYPE || ddl->kind == GQL_DROP_GRAPH_TYPE ||
 		ddl->kind == GQL_CREATE_GRAPH_OF_TYPE)
@@ -1978,12 +2627,18 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 		Oid			array_oid = InvalidOid;
 		const char *src_graph = NULL;
 		const char *src_version = NULL;
+		GqlStorageSite created = {0};
+		GqlStorageSite original = {0};
 
 		/* Resolve once, before OR REPLACE can destroy the source. */
 		if (ddl->copy_of_graph != NULL)
 		{
 			src_graph = gql_resolve_graph_storage(ddl->copy_of_graph);
-			(void) gql_lock_graph(src_graph, &src_version, request);
+			original.schema = src_graph;
+			original.identity = gql_graph_identity(gql_lock_graph(src_graph, &src_version, request));
+			original.nsp = get_rel_namespace(original.identity.metadata);
+			for (int i = 0; i < lengthof(base_storage); i++)
+				original.relations[i] = get_relname_relid(base_storage[i], original.nsp);
 			if (OidIsValid(graph_to_drop) &&
 				get_namespace_oid(src_graph, false) == graph_to_drop)
 				ereport(ERROR,
@@ -2015,6 +2670,13 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 			graph = allocate_graph_retry_alias(ddl->name);
 			name = CStringGetTextDatum(graph);
 		}
+		/*
+		 * §12.4 GR 3–4 introduces a fresh graph type target. For GG01
+		 * no subsequent rule reads or binds it: GR 9a omits the type.
+		 * Leave this private name unmaterialized. Even 62 binary letter
+		 * choices after a fixed initial letter suffice to avoid all catalog
+		 * OIDs, parameter names and identifiers of a bounded program.
+		 */
 		if (ddl->kind != GQL_DROP_GRAPH)
 		{
 			Oid			types[] = {TEXTOID, TEXTOID, BOOLOID, BOOLOID};
@@ -2027,8 +2689,9 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 			const char *sql = psprintf("SELECT gql._create_graph_storage($1, $2, %s, $3, $4)",
 									   quote_literal_cstr(format));
 
-			if (SPI_execute_with_args(sql, lengthof(types), types, args, NULL, false, 0) != SPI_OK_SELECT)
-				elog(ERROR, "could not create GQL graph");
+			created.schema = graph;
+			execute_storage_create(&created, sql, lengthof(types), types, args);
+			check_storage_site(&created, ddl->name);
 		}
 		if (OidIsValid(array_oid))
 		{
@@ -2052,6 +2715,7 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 			add_type_check(graph, definition->edge_types, true, false);
 			add_endpoint_checks(graph, definition->edge_types);
 			store_graph_declaration(graph, source);
+			check_storage_site(&created, ddl->name);
 		}
 		if (src_graph != NULL)
 		{
@@ -2060,6 +2724,7 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 			char	   *copy_sql;
 
 			/* The destination's insertion triggers assign fresh incarnations. */
+			check_storage_site(&original, ddl->copy_of_graph);
 			copy_sql = psprintf(
 				"INSERT INTO %s (id, kind) "
 				"SELECT id, 'n' FROM ONLY %s UNION ALL SELECT id, 'e' FROM ONLY %s; "
@@ -2082,6 +2747,8 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 				quote_qualified_identifier(graph, "_ids"));
 			if (SPI_execute(copy_sql, false, 0) != SPI_OK_SELECT)
 				elog(ERROR, "could not copy GQL graph elements");
+			check_storage_site(&original, ddl->copy_of_graph);
+			check_storage_site(&created, ddl->name);
 		}
 	}
 }
@@ -2092,6 +2759,7 @@ pg_gql_execute_ddl(PG_FUNCTION_ARGS)
 	List	   *statements;
 	ListCell   *cell;
 	bool		sequence;
+	HTAB	   *sites = NULL;
 	bool		request = gql_claim_catalog_request();
 	int			max_bytes = request ? GQL_QUERY_MAX_BYTES : GQL_DDL_MAX_BYTES;
 
@@ -2106,7 +2774,8 @@ pg_gql_execute_ddl(PG_FUNCTION_ARGS)
 	statements = gql_parse_graph_ddl_sequence(text_to_cstring(PG_GETARG_TEXT_PP(0)));
 	sequence = list_length(statements) > 1;
 	if (request && (XactReadOnly || sequence))
-		annotate_catalog_request_names(statements, XactReadOnly || gql_is_open_graph_ddl_sequence(statements));
+		sites = annotate_catalog_request_names(statements,
+											   XactReadOnly || gql_is_open_graph_ddl_sequence(statements));
 	if (XactReadOnly)
 		ereport(ERROR,
 				(errcode(GQL_STATUS_READ_ONLY_TRANSACTION),
@@ -2118,13 +2787,24 @@ pg_gql_execute_ddl(PG_FUNCTION_ARGS)
 		PushCopiedSnapshot(GetActiveSnapshot());
 	foreach(cell, statements)
 	{
+		const GqlGraphDdl *ddl = lfirst(cell);
+		GqlCatalogNameState *site;
+
 		if (cell != list_head(statements))
 		{
 			/* Later clauses see this statement's earlier changes, also in read-only SPI calls. */
 			CommandCounterIncrement();
 			UpdateActiveSnapshotCommandId();
 		}
-		execute_graph_ddl(lfirst(cell), request);
+		site = check_catalog_site(sites, ddl);
+		execute_graph_ddl(ddl, request);
+		if (site)
+		{
+			if (ddl->kind == GQL_DROP_GRAPH)
+				site->occupant = (GqlGraphIdentity) {0};
+			else if (!ddl->conditional || !OidIsValid(site->occupant.metadata))
+				site->occupant = gql_graph_identity(gql_graph_catalog_id(ddl->name));
+		}
 	}
 	if (sequence)
 		PopActiveSnapshot();

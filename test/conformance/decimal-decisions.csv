@@ -1,0 +1,4 @@
+rules,verdict,basis
+4.16.5.1:D7,pass,Exact frames encode numeric_out in base ten. valid_exact_scalar checks integer and fractional digits separately. The SQL and GQL round trips retain scale zero through 16383 including trailing zeros
+4.16.5.2:D4,pass,The storage decoder bounds the integer part independently of the scale. general_decimal_precision gives 131072+s at every concrete general scale s. All 16384 choices are checked. general_range and general_join establish the corresponding decimal bound and preservation under scale extension
+4.16.5.2:D5,pass,The exact decoder passes checked decimal digits to numeric_in with no typmod. Byte checks and value comparisons exercise negative fractions and both digit limits across SQL and GQL writes without a binary floating conversion

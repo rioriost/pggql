@@ -9,6 +9,468 @@ SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
 
+-- §24.2. Independent cross-checks of the opening obligations.
+BEGIN;
+DO $open_model_probe$
+DECLARE
+    source text := 'CREATE GRAPH opening65 ANY';
+    a_id gql.graphid;
+    b_id gql.graphid;
+    c_id gql.graphid;
+    edge_id gql.graphid;
+    payload gql.property_map := gql.pack_property_map(
+        ARRAY['i','f','b','s'], ARRAY[gql.pack_property_scalar(1),
+        gql.pack_property_scalar('-0'::float8),gql.pack_property_scalar(true),
+        gql.pack_property_scalar(decode('610062','hex'))]);
+BEGIN
+    ASSERT (SELECT array_agg(feature_id ORDER BY feature_id)=ARRAY['GC04','GG01']
+            FROM gql.flag(source)),source;
+    PERFORM gql.request(source);
+    PERFORM gql.request('SESSION SET GRAPH opening65');
+    -- SQL seeds two distinct nodes with identical properties, an isolated
+    -- node, two parallel edges with identical properties, and one loop.
+    INSERT INTO opening65._ids(kind) VALUES ('n') RETURNING id INTO a_id;
+    INSERT INTO opening65._ids(kind) VALUES ('n') RETURNING id INTO b_id;
+    INSERT INTO opening65._ids(kind) VALUES ('n') RETURNING id INTO c_id;
+    INSERT INTO opening65.nodes(id,labels,properties)
+        VALUES (a_id,ARRAY['Seed'],payload),(b_id,ARRAY['Seed'],payload);
+    INSERT INTO opening65.nodes(id,labels) VALUES (c_id,ARRAY['Seed']);
+    FOR i IN 1..3 LOOP
+        INSERT INTO opening65._ids(kind) VALUES ('e') RETURNING id INTO edge_id;
+        INSERT INTO opening65.edges(id,source,target,label,properties)
+            VALUES (edge_id,CASE WHEN i<3 THEN a_id ELSE b_id END,b_id,'Arc',payload);
+    END LOOP;
+    source := 'MATCH (u:Seed)-[e:Arc]->(v:Seed) RETURN u,e,v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(source)),source;
+    ASSERT (SELECT count(*)=3 AND count(DISTINCT (e).id)=3
+            AND count(*) FILTER (WHERE (u).id=a_id)=2
+            AND count(*) FILTER (WHERE (u).id=b_id)=1
+            AND bool_and((u).graph='opening65' AND (v).graph='opening65'
+                AND (e).graph='opening65' AND (v).id=b_id
+                AND (e).source=(u).id AND (e).target=(v).id
+                AND (e).directed AND (e).label='Arc')
+            FROM gql.request(source) t(u gql.typed_node_value,e gql.typed_edge_value,v gql.typed_node_value)),source;
+END $open_model_probe$;
+
+-- §§4.8.2 and 16.3. Retain incoming occurrences and compare the endpoint
+-- bindings separately from the stored endpoints of the edge they share.
+DO $path_orientations$
+DECLARE
+    node_id gql.graphid;
+    source text := 'MATCH (:Repeat),(u:Seed)-[e:Arc]-(v:Seed)
+                    MATCH (x)-[e]-(y) RETURN u,v,e,x,y';
+BEGIN
+    FOR i IN 1..2 LOOP
+        INSERT INTO opening65._ids(kind) VALUES ('n') RETURNING id INTO node_id;
+        INSERT INTO opening65.nodes(id,labels) VALUES (node_id,ARRAY['Repeat']);
+    END LOOP;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(source)),source;
+    ASSERT NOT EXISTS (
+        WITH orientation AS (
+            SELECT id, e.source AS u, e.target AS v, e.source AS stored_source, e.target AS stored_target
+                FROM opening65.edges e
+            UNION ALL
+            SELECT id, e.target, e.source, e.source, e.target FROM opening65.edges e WHERE e.source<>e.target
+        ), expected AS (
+            SELECT a.u,a.v,a.id,b.u AS x,b.v AS y,a.stored_source,a.stored_target
+                FROM orientation a JOIN orientation b USING (id) CROSS JOIN generate_series(1,2)
+        ), actual AS (
+            SELECT (u).id,(v).id,(e).id,(x).id,(y).id,(e).source,(e).target
+                FROM gql.request(source) t(u gql.typed_node_value,v gql.typed_node_value,
+                    e gql.typed_edge_value,x gql.typed_node_value,y gql.typed_node_value)
+        )
+        (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+        UNION ALL
+        (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+    ),source;
+
+    -- Separately exercise the quantified and NEXT optional features.
+    FOREACH source IN ARRAY ARRAY[
+        'MATCH (:Repeat),(u:Seed) RETURN u NEXT
+         MATCH p=(u)-[:Arc]-{0,2}(v:Seed) RETURN u,v,p',
+        'MATCH (:Repeat),(v:Seed) RETURN v NEXT
+         MATCH p=(u:Seed)-[:Arc]-{0,2}(v) RETURN u,v,p',
+        'MATCH (:Repeat),(u:Seed),(v:Seed) RETURN u,v NEXT
+         MATCH p=(u)-[:Arc]-{0,2}(v) RETURN u,v,p'
+    ] LOOP
+        ASSERT NOT EXISTS (
+            WITH RECURSIVE orientation AS (
+                SELECT id, e.source AS u, e.target AS v FROM opening65.edges e
+                UNION ALL
+                SELECT id, e.target, e.source FROM opening65.edges e WHERE e.source<>e.target
+            ), walk(u,v,nodes,edges) AS (
+                SELECT id,id,ARRAY[id],ARRAY[]::gql.graphid[]
+                    FROM opening65.nodes WHERE labels @> ARRAY['Seed']
+                UNION ALL
+                SELECT w.u,o.v,w.nodes||o.v,w.edges||o.id
+                    FROM walk w JOIN orientation o ON w.v=o.u WHERE cardinality(w.edges)<2
+            ), expected AS (
+                SELECT w.* FROM walk w CROSS JOIN generate_series(1,2)
+            ), actual AS (
+                SELECT (u).id,(v).id,
+                    ARRAY(SELECT n.id FROM unnest((p).nodes) WITH ORDINALITY n ORDER BY n.ordinality),
+                    ARRAY(SELECT e.id FROM unnest((p).edges) WITH ORDINALITY e ORDER BY e.ordinality)
+                    FROM gql.request(source) t(u gql.typed_node_value,v gql.typed_node_value,
+                        p gql.typed_path_value)
+            )
+            (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+            UNION ALL
+            (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+        ),source;
+    END LOOP;
+
+    ASSERT (SELECT count(*)=2 AND bool_and((u).id=(v).id AND cardinality((p).edges)=0)
+            FROM gql.request('MATCH (:Repeat),(u:Seed) RETURN u NEXT
+                MATCH p=(u)-[:Arc]-{0,2}(v:Seed) ORDER BY PATH_LENGTH(p) LIMIT 2
+                MATCH (u)-[:Arc]-{0}(v) RETURN u,v,p')
+                t(u gql.typed_node_value,v gql.typed_node_value,p gql.typed_path_value));
+    ASSERT (SELECT count(*)=1 AND bool_and(u IS NULL AND v IS NULL AND p IS NULL)
+            FROM gql.request('OPTIONAL MATCH (u:Missing) RETURN u NEXT
+                OPTIONAL MATCH p=(u)-[:Arc]-{0,2}(v:Seed) RETURN u,v,p')
+                t(u gql.typed_node_value,v gql.typed_node_value,p gql.typed_path_value));
+    ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (u:Missing) RETURN u NEXT
+                MATCH p=(u)-[:Arc]-{0,2}(v:Seed) WHERE 1/0=0 RETURN u,v,p', p_max_states=>1)
+                t(u gql.typed_node_value,v gql.typed_node_value,p gql.typed_path_value));
+END $path_orientations$;
+
+-- §§16.3 GR 6, 16.4 GR 9 and 20.20. Compare each complete binding
+-- multiset, including the preserved caller fields of an optional row.
+DO $fixed_match_natural_join$
+DECLARE
+    seed_ids gql.graphid[];
+    accepted gql.graphid[] := ARRAY[]::gql.graphid[];
+    rejected gql.graphid[] := ARRAY[]::gql.graphid[];
+    edge_id gql.graphid;
+    fixture_edge record;
+    c record;
+    join_kind text;
+    stmt text;
+    agreed boolean;
+BEGIN
+    SELECT array_agg(id ORDER BY id) INTO seed_ids FROM opening65.nodes WHERE labels @> ARRAY['Seed'];
+    FOR fixture_edge IN SELECT * FROM (VALUES
+        (1,2,true),(1,2,true),(2,1,false),(2,2,NULL),(3,1,false),(1,3,NULL)
+    ) t(a,b,keep) LOOP
+        INSERT INTO opening65._ids(kind) VALUES ('e') RETURNING id INTO edge_id;
+        INSERT INTO opening65.edges(id,source,target,label,properties)
+            VALUES (edge_id,seed_ids[fixture_edge.a],seed_ids[fixture_edge.b],'Choice',
+                CASE WHEN fixture_edge.keep IS NOT NULL THEN gql.pack_property_map(
+                    ARRAY['keep'],ARRAY[gql.pack_property_scalar(fixture_edge.keep)])
+                    ELSE gql.pack_property_map(ARRAY[]::text[],ARRAY[]::gql.property_scalar[]) END);
+        IF fixture_edge.keep IS TRUE THEN
+            accepted := array_append(accepted,edge_id);
+        ELSIF fixture_edge.keep IS FALSE THEN
+            rejected := array_append(rejected,edge_id);
+        END IF;
+    END LOOP;
+
+    FOR c IN SELECT * FROM (VALUES
+        ('TRUE','e.keep=TRUE','e.keep'),
+        ('TRUE','NOT (e.keep=TRUE)','NOT e.keep'),
+        ('TRUE','(e.keep=TRUE) IS UNKNOWN','e.keep IS UNKNOWN'),
+        ('TRUE','(e.keep=TRUE) IS NOT TRUE','e.keep IS NOT TRUE'),
+        ('TRUE','(a.b=TRUE) AND (e.keep=TRUE)','a.b AND e.keep'),
+        ('TRUE','(a.b=TRUE) OR (e.keep=TRUE)','a.b OR e.keep'),
+        ('a.b IS NULL','e.keep=TRUE','e.keep'),
+        ('FALSE','e.keep=TRUE','e.keep'),
+        ('UNKNOWN','e.keep=TRUE','e.keep')
+    ) t(caller_test,gql_condition,sql_condition) LOOP
+        FOREACH join_kind IN ARRAY ARRAY['JOIN','LEFT JOIN'] LOOP
+            stmt := 'MATCH (:Repeat),(a:Seed) WHERE '||c.caller_test||
+                CASE WHEN join_kind='LEFT JOIN' THEN ' OPTIONAL MATCH ' ELSE ' MATCH ' END||
+                '(x:Seed)-[e:Choice]->(a:Seed) WHERE '||c.gql_condition||
+                ' RETURN a,x,e,a.b IS NULL AS an,x.b IS NULL AS xn,e.keep IS NULL AS en';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+            EXECUTE format($sql$
+                WITH nodes AS (
+                    SELECT id, CASE WHEN id<>($2)[3] THEN true END AS b
+                        FROM unnest($2) ids(id)
+                ), edges AS (
+                    SELECT id,source,target, CASE WHEN id=ANY($3) THEN true
+                                                      WHEN id=ANY($4) THEN false END AS keep
+                        FROM opening65.edges WHERE label='Choice'
+                ), expected AS (
+                    SELECT a.id,q.x,q.e,a.b IS NULL,q.b IS NULL,q.keep IS NULL
+                        FROM nodes a CROSS JOIN generate_series(1,2)
+                        %1$s LATERAL (
+                            SELECT x.id AS x,e.id AS e,x.b,e.keep
+                                FROM edges e JOIN nodes x ON x.id=e.source
+                                WHERE e.target=a.id AND (%2$s) IS TRUE
+                        ) AS q ON true WHERE (%3$s) IS TRUE
+                ), actual AS (
+                    SELECT (a).id,(x).id,(e).id,an,xn,en
+                        FROM gql.request($1) t(a gql.typed_node_value,x gql.typed_node_value,
+                            e gql.typed_edge_value,an boolean,xn boolean,en boolean)
+                )
+                SELECT NOT EXISTS (
+                    (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                    UNION ALL
+                    (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected))
+            $sql$,join_kind,c.sql_condition,
+                CASE WHEN c.caller_test='UNKNOWN' THEN 'NULL::boolean' ELSE c.caller_test END)
+            INTO agreed USING stmt,seed_ids,accepted,rejected;
+            ASSERT agreed,stmt;
+        END LOOP;
+    END LOOP;
+
+    -- A redeclared edge and node keep their original identities even
+    -- when the local search condition produces an optional fallback.
+    stmt := 'MATCH (:Repeat),(x:Seed)-[e:Choice]->(a:Seed)
+             OPTIONAL MATCH (x:Seed)-[e]->(b:Seed) WHERE e.keep=TRUE RETURN a,b,x,e';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+    ASSERT NOT EXISTS (
+        WITH expected AS (
+            SELECT e.target AS a,CASE WHEN e.id=ANY(accepted) THEN e.target END AS b,e.source AS x,e.id
+                FROM opening65.edges e CROSS JOIN generate_series(1,2) WHERE e.label='Choice'
+        ), actual AS (
+            SELECT (a).id,(b).id,(x).id,(e).id
+                FROM gql.request(stmt) t(a gql.typed_node_value,b gql.typed_node_value,
+                    x gql.typed_node_value,e gql.typed_edge_value)
+        )
+        (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+        UNION ALL
+        (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+    ),stmt;
+
+    -- Local conditions run before comparing the redeclared identity.
+    -- A nonempty input whose only identity cannot join still reaches
+    -- the failing candidate, while an earlier UNKNOWN leaves no input.
+    stmt := 'MATCH (a:Seed) WHERE a.b IS NULL
+             MATCH (a:Seed) WHERE CASE WHEN a.b IS TRUE THEN 1/0=0 ELSE TRUE END RETURN TRUE AS ok';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+    BEGIN
+        PERFORM FROM gql.request(stmt) t(ok boolean);
+        RAISE EXCEPTION 'the unjoinable candidate did not evaluate its condition';
+    EXCEPTION WHEN SQLSTATE '22012' THEN NULL;
+    END;
+    stmt := replace(stmt,'a.b IS NULL','UNKNOWN');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(stmt) t(ok boolean)),stmt;
+END $fixed_match_natural_join$;
+
+-- §4.3.6 D20. Both shared names identify the candidate. An anonymous
+-- parallel edge adds another occurrence without adding an output column.
+DO $optional_shared_names$
+DECLARE
+    optional_query constant text :=
+        'MATCH (a:Seed),(b:Seed) OPTIONAL MATCH (b:Seed)<-[:Choice]-(a:Seed) RETURN a,b';
+    complete_query constant text := 'MATCH (a:Seed)-[:Choice]->(b:Seed) RETURN a,b';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(optional_query)),optional_query;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(complete_query)),complete_query;
+    ASSERT (
+        WITH seed AS (
+            SELECT (n).id FROM gql.request('MATCH (n:Seed) RETURN n') t(n gql.typed_node_value)
+        ), matched AS (
+            SELECT (a).id AS src,(b).id AS dst FROM gql.request(complete_query)
+                t(a gql.typed_node_value,b gql.typed_node_value)
+        ), expected AS (
+            SELECT a.id AS src,b.id AS dst,m.src IS NOT NULL AS has_witness
+                FROM seed a CROSS JOIN seed b
+                LEFT JOIN matched m ON m.src=a.id AND m.dst=b.id
+        ), actual AS (
+            SELECT (a).id AS src,(b).id AS dst FROM gql.request(optional_query)
+                t(a gql.typed_node_value,b gql.typed_node_value)
+        )
+        SELECT EXISTS (SELECT FROM expected WHERE NOT has_witness)
+            AND EXISTS (SELECT FROM matched GROUP BY src,dst HAVING count(*)>1)
+            AND NOT EXISTS (
+                (SELECT src,dst FROM expected EXCEPT ALL SELECT src,dst FROM actual)
+                UNION ALL
+                (SELECT src,dst FROM actual EXCEPT ALL SELECT src,dst FROM expected))
+    ),optional_query;
+END $optional_shared_names$;
+
+-- §16.3 GR 6. Compare the full result bag for equal, overlapping and
+-- disjoint implicit headings. Cases with unequal headings record the
+-- public request's overlap-only behavior.
+DO $pattern_record_headings$
+DECLARE
+    c record;
+    stmt text;
+    agreed boolean;
+BEGIN
+    FOR c IN SELECT * FROM (VALUES
+        ('MATCH (a:Seed) RETURN a,a AS b',
+            'SELECT a.id,a.id FROM seed a'),
+        ('MATCH (:Repeat) MATCH (a:Seed) RETURN a,a AS b',
+            'SELECT a.id,a.id FROM seed a CROSS JOIN repetitions'),
+        ('MATCH (:Repeat),(a:Seed),(b:Seed) MATCH (b:Seed),(a:Seed)
+            WHERE b.i IS NULL OR a.i IS NULL RETURN a,b',
+            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b CROSS JOIN repetitions
+                WHERE a.missing_i OR b.missing_i'),
+        ('MATCH (:Repeat),(a:Seed),(b:Seed) WHERE b.i IS NULL
+            MATCH (b:Seed),(a:Seed) WHERE b.i=1 RETURN a,b',
+            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b WHERE false'),
+        ('MATCH (:Repeat),(a:Seed),(b:Seed) MATCH (a:Seed) RETURN a,b',
+            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b CROSS JOIN repetitions'),
+        ('MATCH (:Repeat),(a:Seed) MATCH (a:Seed),(b:Seed) RETURN a,b',
+            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b CROSS JOIN repetitions'),
+        ('MATCH (:Repeat),(a:Seed),(b:Seed) WHERE b.i IS NULL
+            MATCH (b:Seed),(c:Seed) WHERE c.i=1 RETURN a,c AS b',
+            'SELECT a.id,c.id FROM seed a CROSS JOIN seed b CROSS JOIN seed c CROSS JOIN repetitions
+                WHERE b.missing_i AND NOT c.missing_i'),
+        ('MATCH (:Repeat),(a:Seed) MATCH (b:Seed) RETURN a,b',
+            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b CROSS JOIN repetitions'),
+        ('MATCH (:Repeat),(a:Seed) OPTIONAL MATCH (a:Missing),(b:Seed) RETURN a,b',
+            'SELECT a.id,NULL::gql.graphid FROM seed a CROSS JOIN repetitions'),
+        ('OPTIONAL MATCH (a:Missing) MATCH (:Repeat),(b:Seed) RETURN a,b',
+            'SELECT NULL::gql.graphid,b.id FROM seed b CROSS JOIN repetitions'),
+        ('MATCH (a:Missing) MATCH (:Repeat),(b:Seed) RETURN a,b',
+            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b WHERE false'),
+        ('OPTIONAL MATCH (a:Missing) MATCH (a:Seed) RETURN a,a AS b',
+            'SELECT a.id,a.id FROM seed a WHERE false')
+    ) t(gql_query, sql_bag) LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(c.gql_query)),c.gql_query;
+        EXECUTE format($sql$
+            WITH seed AS (
+                SELECT id,gql.get_property_scalar(properties,'i') IS NULL AS missing_i
+                    FROM opening65.nodes WHERE labels @> ARRAY['Seed']
+            ), repetitions AS (
+                SELECT id FROM opening65.nodes WHERE labels @> ARRAY['Repeat']
+            ), expected AS (%s), actual AS (
+                SELECT (a).id,(b).id FROM gql.request($1)
+                    t(a gql.typed_node_value,b gql.typed_node_value)
+            ) SELECT NOT EXISTS (
+                (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                UNION ALL
+                (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected))
+        $sql$,c.sql_bag) INTO agreed USING c.gql_query;
+        ASSERT agreed,c.gql_query;
+    END LOOP;
+
+    -- The child match has both an inherited working record and rows from
+    -- its own preceding MATCH. Joining the complete heading requires both
+    -- the caller's reference and the child's reference to keep their IDs.
+    stmt := 'MATCH (:Repeat),(a:Seed) RETURN a,EXISTS {
+             MATCH (b:Seed) WHERE b.i IS NULL
+             MATCH (b:Seed),(a:Seed) WHERE b.i IS NULL AND a.i=1
+             RETURN TRUE AS witness } AS present';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+    ASSERT NOT EXISTS (
+        WITH expected AS (
+            SELECT a.id,gql.get_property_scalar(a.properties,'i') IS NOT NULL
+                FROM opening65.nodes a CROSS JOIN opening65.nodes r
+                WHERE a.labels @> ARRAY['Seed'] AND r.labels @> ARRAY['Repeat']
+        ), actual AS (
+            SELECT (a).id,present FROM gql.request(stmt) t(a gql.typed_node_value,present boolean)
+        )
+        (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+        UNION ALL
+        (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+    ),stmt;
+END $pattern_record_headings$;
+
+-- §4.17.4.1. Objects have no null membership. A nullable reference
+-- created by OPTIONAL MATCH does not add a node or edge to the graph.
+DO $material_objects$
+DECLARE
+    stmt text;
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM opening65._graph WHERE format IS NULL OR generation IS NULL);
+    ASSERT NOT EXISTS (SELECT FROM opening65.nodes WHERE id IS NULL);
+    ASSERT NOT EXISTS (SELECT FROM opening65.edges WHERE id IS NULL OR source IS NULL OR target IS NULL);
+    ASSERT (SELECT count(*)=0 FROM gql.request('MATCH (n:Missing) RETURN n AS v')
+            AS t(v gql.typed_node_value));
+    ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL)
+            FROM gql.request('OPTIONAL MATCH (n:Missing) RETURN n AS v')
+            AS t(v gql.typed_node_value));
+    ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH ()-[e:Missing]->() RETURN e AS v')
+            AS t(v gql.typed_edge_value));
+    ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL)
+            FROM gql.request('OPTIONAL MATCH ()-[e:Missing]->() RETURN e AS v')
+            AS t(v gql.typed_edge_value));
+    ASSERT (SELECT count(*)=1 FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
+    ASSERT (SELECT count(*)=0 FROM gql.request('FILTER FALSE RETURN TRUE AS v')
+            AS t(v boolean));
+
+    -- A graph-less session has no graph site. It still supports the
+    -- starting working table of a linear query without a graph.
+    PERFORM gql.request('SESSION RESET GRAPH');
+    ASSERT (SELECT count(*)=1 AND bool_and(v)
+            FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n) RETURN n AS v') AS t(v gql.typed_node_value);
+        RAISE EXCEPTION 'MATCH unexpectedly acquired a graph';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'this GQL expression requires a working graph';
+    END;
+
+    -- A child MATCH requires the same graph during annotation of an
+    -- unselected CASE or COALESCE branch.
+    ASSERT (SELECT v FROM gql.request('RETURN EXISTS { RETURN TRUE AS witness } AS v') t(v boolean));
+    FOREACH stmt IN ARRAY ARRAY[
+        'RETURN CASE WHEN TRUE THEN TRUE ELSE EXISTS { MATCH (:Seed) RETURN TRUE AS witness } END AS v',
+        'RETURN COALESCE(TRUE, EXISTS { MATCH (:Seed) RETURN TRUE AS witness }) AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+        BEGIN
+            PERFORM FROM gql.request(stmt) t(v boolean);
+            RAISE EXCEPTION 'accepted a child MATCH without a graph in %',stmt;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM = 'this GQL expression requires a working graph',stmt;
+        END;
+    END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH opening65');
+END $material_objects$;
+
+DO $syntax_semantics_probe$
+DECLARE
+    prefix constant text := 'MATCH (u:Seed) OPTIONAL MATCH (u)-[e:Arc]->(v:Seed) RETURN ';
+    source text;
+BEGIN
+    -- §19.3 and §20.7. Compare both forms to an independently known
+    -- multiset. Equality with the unbound endpoint must remain Unknown.
+    source := prefix||'u=v AS eq, NOT (u<>v) AS rev,
+        CASE u WHEN v THEN TRUE WHEN <> v THEN FALSE END AS simple_hit,
+        CASE WHEN u=v THEN TRUE WHEN u<>v THEN FALSE ELSE NULL END AS searched_hit,
+        e IS NULL AS absent';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(source)),source;
+    ASSERT (SELECT count(*)=4 AND count(*) FILTER(WHERE eq)=1
+            AND count(*) FILTER(WHERE NOT eq)=2 AND count(*) FILTER(WHERE eq IS NULL)=1
+            AND bool_and((eq IS NOT DISTINCT FROM rev)
+                AND (eq IS NOT DISTINCT FROM simple_hit)
+                AND (eq IS NOT DISTINCT FROM searched_hit)
+                AND (absent IS NOT DISTINCT FROM (eq IS NULL)))
+            FROM gql.request(source) t(eq bool,rev bool,simple_hit bool,searched_hit bool,absent bool)),source;
+    source := prefix||'DISTINCT u=v AS eq';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(source)),source;
+    ASSERT (SELECT count(*)=3 AND count(*) FILTER(WHERE eq)=1
+            AND count(*) FILTER(WHERE NOT eq)=1 AND count(*) FILTER(WHERE eq IS NULL)=1
+            FROM gql.request(source) t(eq bool)),source;
+END $syntax_semantics_probe$;
+
+-- §4.3.6 D20. Both child MATCH headings contain the same two nodes and
+-- edge as the fixed outer row. The parallel edges differ only in keep.
+DO $correlated_shared_edge$
+DECLARE
+    q constant text := $gql$MATCH (a:SharedSite)-[e:SharedRoad]->(b:SharedSite)
+        RETURN e.keep IS TRUE AS chosen, a=b AS is_loop,
+            EXISTS { MATCH (b)<-[e]-(a) WHERE e.keep IS TRUE
+                     RETURN TRUE AS witness } AS aligned,
+            EXISTS { MATCH (b)-[e]->(a) WHERE e.keep IS TRUE
+                     RETURN TRUE AS witness } AS opposing$gql$;
+BEGIN
+    PERFORM gql.request($gql$INSERT (src:SharedSite)-[:SharedRoad {keep:TRUE}]->(dst:SharedSite),
+        (src)-[:SharedRoad {keep:FALSE}]->(dst),
+        (loop_site:SharedSite)-[:SharedRoad {keep:TRUE}]->(loop_site)$gql$);
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (
+        WITH expected(chosen,is_loop,aligned,opposing) AS (VALUES
+            (true,false,true,false),
+            (false,false,false,false),
+            (true,true,true,true)
+        ), actual AS (
+            SELECT * FROM gql.request(q)
+                t(chosen boolean,is_loop boolean,aligned boolean,opposing boolean)
+        )
+        (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+        UNION ALL
+        (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+    ),q;
+END $correlated_shared_edge$;
+ROLLBACK;
+
 -- §24.2(1), Cor. 1. One root schema, GC04 + GG01. No automatic population.
 DO $catalog$
 DECLARE
@@ -40,8 +502,3297 @@ BEGIN
     ASSERT gql._check_graph('minimum') AND NOT EXISTS (SELECT FROM minimum.nodes);
 END $catalog$;
 
+-- §5.3.2.4. GC04 and GG01 have CREATE, REPLACE and DROP. Observe
+-- actual storage operations, including attempts that roll back.
+BEGIN;
+CREATE SEQUENCE public.gql_catalog_step_count;
+CREATE FUNCTION public.gql_observe_catalog_order() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM nextval('public.gql_catalog_step_count');
+    PERFORM set_config('gql_probe.catalog_steps',coalesce(current_setting('gql_probe.catalog_steps',true),'') ||
+        CASE TG_TAG WHEN 'CREATE SCHEMA' THEN 'C' ELSE 'D' END,true);
+END $$;
+CREATE EVENT TRIGGER gql_observe_catalog_order ON ddl_command_start
+    WHEN TAG IN ('CREATE SCHEMA','DROP SCHEMA') EXECUTE FUNCTION public.gql_observe_catalog_order();
+DO $catalog_order$
+DECLARE
+    initial boolean;
+    live boolean;
+    valid boolean;
+    q text;
+    ops text;
+    op text;
+    run text[];
+    guard_id oid;
+    before_id oid;
+    first_step bigint;
+    clauses text[] := ARRAY['CREATE GRAPH /eval_subject ANY',
+        'CREATE OR REPLACE PROPERTY GRAPH HOME_SCHEMA/eval_subject TYPED ANY GRAPH',
+        'DROP GRAPH ./eval_subject'];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH eval_guard ANY');
+    PERFORM gql.request('USE eval_guard INSERT (:Keep)');
+    guard_id := 'eval_guard._graph'::regclass;
+    FOR initial IN VALUES (false),(true) LOOP
+        IF initial THEN
+            PERFORM gql.request('CREATE GRAPH eval_subject ANY');
+            PERFORM gql.request('USE eval_subject INSERT (:A {k:1})-[:E]->(:B)');
+            before_id := 'eval_subject._graph'::regclass;
+        END IF;
+        -- Every operation and every pair from either initial state.
+        FOR run IN
+            SELECT ARRAY[a] FROM unnest(clauses) a
+            UNION ALL
+            SELECT ARRAY[a,b] FROM unnest(clauses) a CROSS JOIN unnest(clauses) b
+        LOOP
+            live := initial;
+            ops := '';
+            q := '';
+            valid := true;
+            FOREACH op IN ARRAY run LOOP
+                q := q || ' ' || op;
+                IF op=clauses[3] THEN
+                    valid := valid AND live;
+                    live := false;
+                    ops := ops || 'D';
+                ELSE
+                    valid := valid AND (NOT live OR op=clauses[2]);
+                    ops := ops || CASE WHEN live THEN 'DC' ELSE 'C' END;
+                    live := true;
+                END IF;
+            END LOOP;
+            ASSERT (SELECT count(*) FILTER (WHERE feature_id='GC04')=cardinality(run)
+                       AND count(*) FILTER (WHERE feature_id='GG01')=
+                           cardinality(array_remove(run,clauses[3]))
+                       AND bool_and(feature_id IN ('GC04','GG01')) FROM gql.flag(q)),q;
+            BEGIN
+                PERFORM set_config('gql_probe.catalog_steps','',true);
+                first_step := nextval('public.gql_catalog_step_count');
+                BEGIN
+                    PERFORM gql.request(q);
+                    ASSERT valid,q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    ASSERT NOT valid,q || ' ' || SQLERRM;
+                END;
+                IF valid THEN
+                    ASSERT current_setting('gql_probe.catalog_steps')=ops,q || ' ' || current_setting('gql_probe.catalog_steps');
+                    ASSERT EXISTS (SELECT FROM gql.graphs WHERE graph_name='eval_subject')=live,q;
+                    IF live THEN
+                        ASSERT to_regclass('eval_subject._graph') IS DISTINCT FROM before_id,q;
+                        ASSERT gql._check_graph('eval_subject');
+                        ASSERT NOT EXISTS (SELECT FROM eval_subject.nodes);
+                        ASSERT NOT EXISTS (SELECT FROM eval_subject.edges);
+                    ELSE
+                        ASSERT to_regnamespace('eval_subject') IS NULL;
+                    END IF;
+                ELSE
+                    -- nextval survives exception rollback, unlike DDL.
+                    ASSERT currval('public.gql_catalog_step_count')=first_step,q;
+                    ASSERT to_regclass('eval_subject._graph') IS NOT DISTINCT FROM before_id,q;
+                    IF initial THEN
+                        ASSERT (SELECT count(*)=2 FROM eval_subject.nodes);
+                        ASSERT (SELECT count(*)=1 FROM eval_subject.edges);
+                    END IF;
+                END IF;
+                ASSERT 'eval_guard._graph'::regclass=guard_id;
+                ASSERT (SELECT count(*)=1 AND bool_and(labels=ARRAY['Keep']) FROM eval_guard.nodes);
+                -- Restore the same initial state for the next sequence.
+                RAISE SQLSTATE 'P9999';
+            EXCEPTION WHEN SQLSTATE 'P9999' THEN NULL;
+            END;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'CREATE OR REPLACE GRAPH eval_subject ANY CREATE GRAPH bad ANY PROPERTY',
+        'DROP GRAPH eval_subject CREATE GRAPH bad',
+        'DROP GRAPH eval_subject CREATE GRAPH bad ANY DROP GRAPH ../bad'
+    ] LOOP
+        first_step := nextval('public.gql_catalog_step_count');
+        BEGIN
+            PERFORM gql.request(q);
+            RAISE EXCEPTION 'accepted invalid suffix in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+        ASSERT currval('public.gql_catalog_step_count')=first_step,q;
+    END LOOP;
+END $catalog_order$;
+ROLLBACK;
+
+-- §21.1. Application names are independent of the spelling used to quote
+-- them. A graph can also be distinguished by case or Unicode composition.
+DO $catalog_names$
+DECLARE
+    item record;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('Náme','"N\u00E1me"','`Náme`'),('náme','`náme`','náme'),
+        (U&'Na\0301me','"Na\u0301me"',U&'Na\0301me'),
+        ('TYPE','"TYPE"','`TYPE`'),('a b','`a b`','"a\u0020b"')
+    ) AS cases(decoded,spelling,alternate) LOOP
+        PERFORM gql.request('CREATE GRAPH /' || item.spelling || ' ANY GRAPH');
+        ASSERT (SELECT count(*) = 1 FROM gql.graphs WHERE graph_name = item.decoded);
+        PERFORM gql.request('DROP GRAPH /' || item.alternate);
+        ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = item.decoded);
+    END LOOP;
+    PERFORM gql.request('CREATE GRAPH NÁME ANY GRAPH CREATE GRAPH náme ANY GRAPH CREATE GRAPH "na\u0301me" ANY GRAPH');
+    ASSERT (SELECT count(DISTINCT storage_schema) = 3 FROM gql.graphs
+            WHERE graph_name IN ('NÁME','náme',U&'na\0301me'));
+    PERFORM gql.request('DROP GRAPH `NÁME` DROP GRAPH náme DROP GRAPH "na\u0301me"');
+END $catalog_names$;
+
+-- §§11.1, 16.2, 17.1, 21.1. Neither a target nor a binding alone
+-- introduces an object expression. Each explicit USE does.
+DO $name_scope$
+DECLARE
+    q text;
+    saved oid;
+    item record;
+BEGIN
+    q := 'CREATE GRAPH /scope_graph ANY';
+    ASSERT (SELECT array_agg(feature_id ORDER BY feature_id) = ARRAY['GC04','GG01']
+            FROM gql.flag(q));
+    PERFORM gql.request(q);
+    saved := 'scope_graph._graph'::regclass::oid;
+    q := 'MATCH (scope_graph) RETURN scope_graph';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    q := '/* 語 */ uSe scope_graph RETURN 1 AS k NEXT USE minimum RETURN k';
+    ASSERT (SELECT array_agg(character_position ORDER BY character_position) =
+                   ARRAY[strpos(q,'uSe'), strpos(q,'USE')] FROM gql.flag(q) WHERE feature_id='GQ01');
+    ASSERT (SELECT count(*)=1 FROM gql.flag(q) WHERE feature_id='GT03');
+    FOR item IN VALUES ('USE CURRENT_GRAPH RETURN 1 AS n','GQ01'),
+                       ('USE /scope_graph MATCH (n) RETURN n','GQ01'),
+                       ('USE "scope_graph" RETURN 1 AS n','GQ01'),
+                       ('SESSION SET GRAPH scope_graph','GS17'),
+                       ('RETURN GRAPH scope_graph AS g','GE01'),
+                       ('RETURN TABLE scope_graph AS t','GE02')
+    LOOP
+        ASSERT (SELECT count(*)=1 FROM gql.flag(item.column1) WHERE feature_id=item.column2),item.column1;
+    END LOOP;
+    -- Slashes and periods *inside* a delimited graph name are data.
+    PERFORM gql.request('CREATE GRAPH /"scope_graph/child" ANY CREATE GRAPH /"scope_graph.child" ANY');
+    FOR q IN VALUES ('DROP GRAPH /scope_graph/child'),
+                    ('DROP GRAPH /"scope_graph"/"child"'),
+                    ('DROP GRAPH /"scope_graph".child'),
+                    ('DROP GRAPH /"scope_graph/child".scope_graph'),
+                    ('DROP GRAPH ../"scope_graph"/child'),
+                    ('CREATE GRAPH /"scope_graph"/"scope_graph"/child ANY')
+    LOOP
+        BEGIN
+            PERFORM gql.request(q);
+            RAISE EXCEPTION 'unexpected catalog resolution in %', q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+    ASSERT 'scope_graph._graph'::regclass::oid=saved;
+    ASSERT (SELECT count(*)=2 FROM gql.graphs WHERE graph_name IN ('scope_graph/child','scope_graph.child'));
+    PERFORM gql.request('DROP GRAPH ./`scope_graph/child` DROP GRAPH HOME_SCHEMA/"scope_graph.child" DROP GRAPH scope_graph');
+END $name_scope$;
+
+-- §§4.3.3 and 5.3.3. A host rename can shadow a mapped graph without
+-- touching its schema or its logical-name marker. No operation should
+-- silently choose the direct graph or redirect an existing reference.
+DO $descriptor_dictionary$
+DECLARE
+    alias_name name;
+    old_id oid;
+    other_id oid;
+    q text;
+    n bigint;
+    stmt constant text := ' MATCH (:A)-[:L]->(:B) RETURN COUNT(*) AS k GROUP BY ()';
+BEGIN
+    CREATE SCHEMA shadowed;
+    PERFORM gql.request('CREATE GRAPH shadowed ANY CREATE GRAPH direct_graph ANY');
+    PERFORM gql.request('SESSION SET GRAPH shadowed SESSION SET GRAPH $saved = CURRENT_GRAPH');
+    PERFORM gql.request('INSERT (:A {v:1})-[:L {v:2}]->(:B {v:3})');
+    SELECT storage_schema INTO STRICT alias_name FROM gql.graphs WHERE graph_name='shadowed';
+    ASSERT alias_name <> 'shadowed';
+    old_id := format('%I._graph',alias_name)::regclass;
+    other_id := 'direct_graph._graph'::regclass;
+    ASSERT old_id <> other_id;
+    ALTER SCHEMA shadowed RENAME TO unrelated_schema;
+    ASSERT (SELECT k=1 FROM gql.request('USE $saved' || stmt) AS t(k bigint));
+    ALTER SCHEMA direct_graph RENAME TO shadowed;
+    ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name='shadowed');
+    ASSERT EXISTS (SELECT FROM gql.graphs WHERE graph_name='minimum');
+    FOREACH q IN ARRAY ARRAY[
+        'USE shadowed' || stmt, 'USE $saved' || stmt, 'USE CURRENT_GRAPH' || stmt,
+        'SESSION SET GRAPH shadowed', 'INSERT (:C)', 'USE $saved INSERT (:C)',
+        'CREATE GRAPH shadowed ANY', 'CREATE OR REPLACE GRAPH shadowed ANY',
+        'CREATE GRAPH IF NOT EXISTS shadowed ANY', 'DROP GRAPH IF EXISTS shadowed',
+        'DROP GRAPH shadowed'
+    ] LOOP
+        BEGIN
+            IF q LIKE '%COUNT(*)%' THEN
+                PERFORM * FROM gql.request(q) AS t(k bigint);
+            ELSE
+                PERFORM gql.request(q);
+            END IF;
+            RAISE EXCEPTION 'ambiguous descriptor resolved by %',q;
+        EXCEPTION WHEN SQLSTATE '55000' THEN
+            ASSERT SQLERRM LIKE 'multiple storage schemas%';
+        END;
+    END LOOP;
+    BEGIN
+        PERFORM * FROM gql.query('shadowed', 'MATCH (n) RETURN n') AS t(n jsonb);
+        RAISE EXCEPTION 'ambiguous SQL access accepted';
+    EXCEPTION WHEN SQLSTATE '55000' THEN NULL;
+    END;
+    ALTER SCHEMA shadowed RENAME TO direct_graph;
+    ASSERT (SELECT count(*)=1 FROM gql.graphs WHERE graph_name='shadowed' AND storage_schema=alias_name);
+    ASSERT format('%I._graph',alias_name)::regclass::oid=old_id;
+    ASSERT 'direct_graph._graph'::regclass::oid=other_id;
+    ASSERT NOT EXISTS (SELECT FROM direct_graph.nodes);
+    EXECUTE format('SELECT count(*) FROM %I.nodes',alias_name) INTO n;
+    ASSERT n=2;
+    ASSERT (SELECT k=1 FROM gql.request('USE $saved' || stmt) AS t(k bigint));
+    ASSERT (SELECT ok FROM gql.request(
+        'USE shadowed MATCH (x:A)-[y:L]->(z:B) RETURN x.v=1 AND y.v=2 AND z.v=3 AS ok'
+    ) AS t(ok boolean));
+    PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.request('DROP GRAPH shadowed DROP GRAPH direct_graph');
+    DROP SCHEMA unrelated_schema;
+END $descriptor_dictionary$;
+
+-- §§4.3.3 and 5.3.3. Host edits cannot make two mapped sites
+-- interchangeable, even when the primary alias is absent.
+DO $alias_dictionary$
+DECLARE
+    original name;
+    retry_name name;
+    later_name name;
+    marker text;
+    q text;
+    k integer;
+BEGIN
+    CREATE SCHEMA occupied_site;
+    PERFORM gql.request('CREATE GRAPH occupied_site ANY CREATE GRAPH site_peer ANY');
+    PERFORM gql.request('SESSION SET GRAPH occupied_site SESSION SET GRAPH $saved = CURRENT_GRAPH');
+    PERFORM gql.request('INSERT (:Original)');
+    SELECT storage_schema INTO STRICT original FROM gql.graphs WHERE graph_name='occupied_site';
+    retry_name := left(original,length(original)-9)||'_00000008';
+    later_name := left(original,length(original)-9)||'_fffffffe';
+    marker := col_description(format('%I._graph',original)::regclass,1);
+    ASSERT marker = 'pggql logical graph: occupied_site';
+    EXECUTE format('ALTER SCHEMA site_peer RENAME TO %I',retry_name);
+    FOR k IN 1..2 LOOP
+        IF k=2 THEN EXECUTE format('ALTER SCHEMA %I RENAME TO %I',original,later_name); END IF;
+        ASSERT (SELECT count(*)=1 FROM gql.graphs WHERE graph_name='occupied_site');
+        -- No schema change here: editing a comment alone introduces a duplicate.
+        EXECUTE format('COMMENT ON COLUMN %I._graph.format IS %L',retry_name,marker);
+        ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name='occupied_site');
+        ASSERT EXISTS (SELECT FROM gql.graphs WHERE graph_name='minimum');
+        FOREACH q IN ARRAY ARRAY['DROP GRAPH occupied_site','CREATE OR REPLACE GRAPH occupied_site ANY',
+                                  'USE occupied_site INSERT (:Wrong)','USE $saved INSERT (:Wrong)','INSERT (:Wrong)']
+        LOOP
+            BEGIN
+                PERFORM gql.request(q);
+                RAISE EXCEPTION 'resolved duplicate aliases in %',q;
+            EXCEPTION WHEN SQLSTATE '55000' THEN
+                ASSERT SQLERRM LIKE 'multiple storage schemas%';
+            END;
+        END LOOP;
+        EXECUTE format('COMMENT ON COLUMN %I._graph.format IS NULL',retry_name);
+        ASSERT (SELECT count(*)=1 FROM gql.graphs WHERE graph_name='occupied_site');
+    END LOOP;
+    EXECUTE format('ALTER SCHEMA %I RENAME TO site_peer',retry_name);
+    ASSERT NOT EXISTS (SELECT FROM site_peer.nodes);
+    EXECUTE format('ALTER SCHEMA %I RENAME TO wrong_name',later_name);
+    ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name='wrong_name');
+    FOREACH q IN ARRAY ARRAY['DROP GRAPH wrong_name','USE wrong_name INSERT (:Wrong)','INSERT (:Wrong)']
+    LOOP
+        BEGIN
+            PERFORM gql.request(q);
+            RAISE EXCEPTION 'renamed marked schema accepted by %',q;
+        EXCEPTION WHEN SQLSTATE '55000' THEN
+            ASSERT SQLERRM LIKE 'invalid GQL graph name metadata%';
+        END;
+    END LOOP;
+    EXECUTE format('ALTER SCHEMA wrong_name RENAME TO %I',original);
+    EXECUTE format('COMMENT ON COLUMN %I._graph.format IS NULL',original);
+    FOREACH q IN ARRAY ARRAY['INSERT (:Wrong)','USE $saved INSERT (:Wrong)'] LOOP
+        BEGIN
+            PERFORM gql.request(q);
+            RAISE EXCEPTION 'lost logical name silently rebound in %',q;
+        EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+        END;
+    END LOOP;
+    EXECUTE format('COMMENT ON COLUMN %I._graph.format IS %L',original,marker);
+    ASSERT (SELECT k1=1 FROM gql.request('USE $saved MATCH (n) RETURN COUNT(*) AS k1 GROUP BY ()') AS t(k1 bigint));
+    PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.request('DROP GRAPH occupied_site DROP GRAPH site_peer');
+    DROP SCHEMA occupied_site;
+END $alias_dictionary$;
+
+-- §§5.3.2.3 and 5.3.3. PostgreSQL event triggers can run inside a
+-- single catalog action, after annotation has pinned its target.
+BEGIN;
+CREATE SCHEMA hold_site;
+CREATE SCHEMA empty_site;
+CREATE TABLE empty_site._graph (v integer);
+CREATE FUNCTION empty_site._record_adjacency() RETURNS integer LANGUAGE SQL RETURN 1;
+CREATE SCHEMA spare_schema;
+CREATE FUNCTION public.gql_swap_storage() RETURNS event_trigger LANGUAGE plpgsql AS $$
+DECLARE
+    action text := current_setting('site_probe.action',true);
+BEGIN
+    IF action IS NULL OR action='' OR TG_TAG<>current_setting('site_probe.tag',true) THEN RETURN; END IF;
+    IF TG_TAG='CREATE TRIGGER' AND NOT EXISTS (
+        SELECT FROM pg_trigger WHERE tgrelid=to_regclass('create_site._adj_delta') AND tgname='no_truncate'
+    ) THEN RETURN; END IF;
+    PERFORM set_config('site_probe.action','',true);
+    CASE action
+    WHEN 'create' THEN
+        ALTER SCHEMA create_site RENAME TO displaced_site;
+        ALTER SCHEMA protected_site RENAME TO create_site;
+    WHEN 'swap' THEN
+        ALTER SCHEMA drop_site RENAME TO displaced_site;
+        ALTER SCHEMA protected_site RENAME TO drop_site;
+    WHEN 'double' THEN
+        PERFORM gql.execute_ddl('DROP GRAPH drop_site');
+        ALTER SCHEMA protected_site RENAME TO drop_site;
+    WHEN 'table' THEN
+        ALTER TABLE drop_site._graph SET SCHEMA hold_site;
+        ALTER TABLE empty_site._graph SET SCHEMA drop_site;
+    WHEN 'function' THEN
+        ALTER FUNCTION drop_site._record_adjacency() SET SCHEMA hold_site;
+        ALTER FUNCTION empty_site._record_adjacency() SET SCHEMA drop_site;
+    WHEN 'schema' THEN
+        ALTER SCHEMA drop_site RENAME TO displaced_site;
+        ALTER SCHEMA spare_schema RENAME TO drop_site;
+    WHEN 'unrelated' THEN
+        PERFORM gql.execute_ddl('DROP GRAPH nested_site');
+        DROP TABLE empty_site._graph;
+    WHEN 'exception' THEN
+        ASSERT EXISTS (SELECT FROM gql.graphs WHERE graph_name='prior_action');
+        RAISE EXCEPTION 'trigger failure';
+    END CASE;
+END $$;
+CREATE EVENT TRIGGER gql_swap_create ON ddl_command_end
+    WHEN TAG IN ('CREATE TRIGGER') EXECUTE FUNCTION public.gql_swap_storage();
+CREATE EVENT TRIGGER gql_swap_drop ON ddl_command_start
+    WHEN TAG IN ('DROP TABLE','DROP FUNCTION','DROP SCHEMA') EXECUTE FUNCTION public.gql_swap_storage();
+DO $catalog_action$
+DECLARE
+    item record;
+    old_id oid;
+    keep_id oid;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH protected_site ANY CREATE GRAPH drop_site ANY CREATE GRAPH nested_site ANY');
+    PERFORM gql.request('USE protected_site INSERT (:Survivor)');
+    old_id := 'drop_site._graph'::regclass;
+    keep_id := 'protected_site._graph'::regclass;
+    FOR item IN VALUES
+        ('create','CREATE TRIGGER','CREATE GRAPH create_site ANY DROP GRAPH create_site'),
+        ('swap','DROP TABLE','DROP GRAPH drop_site'),
+        ('swap','DROP TABLE','CREATE OR REPLACE GRAPH drop_site ANY'),
+        ('double','DROP TABLE','DROP GRAPH drop_site'),
+        ('table','DROP TABLE','DROP GRAPH drop_site'),
+        ('function','DROP FUNCTION','DROP GRAPH drop_site'),
+        ('schema','DROP SCHEMA','DROP GRAPH drop_site')
+    LOOP
+        BEGIN
+            PERFORM set_config('site_probe.action',item.column1,true);
+            PERFORM set_config('site_probe.tag',item.column2,true);
+            PERFORM gql.request(item.column3);
+            RAISE EXCEPTION 'catalog action changed its target in %',item.column1;
+        EXCEPTION WHEN serialization_failure THEN
+            ASSERT SQLERRM LIKE 'GQL graph %changed during %',SQLERRM;
+        END;
+        ASSERT to_regnamespace('create_site') IS NULL AND to_regnamespace('displaced_site') IS NULL;
+        ASSERT 'drop_site._graph'::regclass::oid=old_id AND 'protected_site._graph'::regclass::oid=keep_id;
+        ASSERT (SELECT count(*)=1 FROM protected_site.nodes);
+    END LOOP;
+    PERFORM set_config('site_probe.tag','DROP TABLE',true);
+    BEGIN
+        PERFORM set_config('site_probe.action','exception',true);
+        -- This failure occurs during execution after the first action,
+        -- not during the up-front validation of catalog names.
+        PERFORM gql.request('CREATE GRAPH prior_action ANY DROP GRAPH drop_site');
+        RAISE EXCEPTION 'event trigger error ignored';
+    EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM='trigger failure',SQLERRM;
+    END;
+    ASSERT to_regnamespace('prior_action') IS NULL AND 'drop_site._graph'::regclass::oid=old_id;
+    PERFORM set_config('site_probe.action','unrelated',true);
+    PERFORM gql.request('DROP GRAPH drop_site');
+    ASSERT to_regnamespace('drop_site') IS NULL AND to_regnamespace('nested_site') IS NULL;
+    ASSERT to_regclass('empty_site._graph') IS NULL;
+    ASSERT 'protected_site._graph'::regclass::oid=keep_id;
+    PERFORM gql.request('CREATE GRAPH drop_site ANY DROP GRAPH drop_site');
+    ASSERT to_regnamespace('drop_site') IS NULL;
+END $catalog_action$;
+ROLLBACK;
+
+-- §§5.3.2.3, 5.3.3. A newly stamped metadata row can still be an
+-- older object created in the same transaction. COPY must also retain
+-- the original source across all DDL for the destination.
+BEGIN;
+CREATE FUNCTION public.gql_swap_creation() RETURNS event_trigger LANGUAGE plpgsql AS $$
+DECLARE
+    action text := current_setting('site_probe.create_action',true);
+BEGIN
+    IF action IS NULL OR action='' THEN RETURN; END IF;
+    IF action='late' THEN
+        IF TG_TAG<>'ALTER TABLE' OR NOT EXISTS (
+            SELECT FROM pg_attribute WHERE attrelid=to_regclass('test_create._graph')
+                AND attname='_type_declaration'
+        ) THEN RETURN; END IF;
+    ELSIF TG_TAG<>'CREATE TRIGGER' OR NOT EXISTS (
+        SELECT FROM pg_trigger WHERE tgrelid=to_regclass('test_create._adj_delta') AND tgname='no_truncate'
+    ) THEN RETURN; END IF;
+    PERFORM set_config('site_probe.create_action','',true);
+    CASE action
+    WHEN 'copy' THEN
+        ALTER SCHEMA old_schema RENAME TO displaced_schema;
+        ALTER SCHEMA safe_schema RENAME TO old_schema;
+    WHEN 'relation' THEN
+        ALTER TABLE test_create._adj_delta RENAME TO saved_delta;
+        CREATE TABLE test_create._adj_delta (v integer);
+    WHEN 'nested' THEN
+        PERFORM gql._check_graph_catalog_name('test_create',true);
+        PERFORM gql.execute_ddl('CREATE GRAPH child_schema ANY DROP GRAPH child_schema');
+        BEGIN
+            PERFORM gql.execute_ddl('CREATE GRAPH child_schema ANY');
+            RAISE EXCEPTION 'cancel nested creation';
+        EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM='cancel nested creation',SQLERRM;
+        END;
+    WHEN 'early','late' THEN
+        IF action='early' THEN COMMENT ON COLUMN safe_schema._graph.generation IS NULL; END IF;
+        ALTER SCHEMA test_create RENAME TO displaced_schema;
+        ALTER SCHEMA safe_schema RENAME TO test_create;
+    END CASE;
+END $$;
+CREATE EVENT TRIGGER gql_swap_create ON ddl_command_end
+    WHEN TAG IN ('CREATE TRIGGER','ALTER TABLE') EXECUTE FUNCTION public.gql_swap_creation();
+DO $catalog_creation$
+DECLARE
+    action text;
+    safe_id oid;
+    old_id oid;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH safe_schema ANY CREATE GRAPH old_schema ANY');
+    PERFORM gql.request('USE safe_schema INSERT (:Safe)');
+    PERFORM gql.request('USE old_schema INSERT (:Old)');
+    safe_id := 'safe_schema._graph'::regclass;
+    old_id := 'old_schema._graph'::regclass;
+    FOREACH action IN ARRAY ARRAY['early','late','relation','copy']
+    LOOP
+        BEGIN
+            PERFORM set_config('site_probe.create_action',action,true);
+            CASE action
+            WHEN 'early' THEN PERFORM gql.request('CREATE GRAPH test_create ANY DROP GRAPH test_create');
+            WHEN 'late' THEN PERFORM gql.execute_ddl('CREATE GRAPH test_create GRAPH { (:Safe) }');
+            WHEN 'relation' THEN PERFORM gql.request('CREATE GRAPH test_create ANY');
+            WHEN 'copy' THEN PERFORM gql.execute_ddl('CREATE GRAPH test_create ANY AS COPY OF old_schema');
+            END CASE;
+            RAISE EXCEPTION 'accepted a different graph during creation in %',action;
+        EXCEPTION WHEN serialization_failure THEN
+            ASSERT SQLERRM LIKE 'GQL graph %changed during creation',SQLERRM;
+        END;
+        ASSERT to_regnamespace('test_create') IS NULL AND to_regnamespace('displaced_schema') IS NULL;
+        ASSERT 'safe_schema._graph'::regclass::oid=safe_id AND 'old_schema._graph'::regclass::oid=old_id;
+        ASSERT (SELECT count(*)=1 FROM safe_schema.nodes);
+    END LOOP;
+    PERFORM set_config('site_probe.create_action','nested',true);
+    PERFORM gql.execute_ddl('CREATE GRAPH test_create ANY AS COPY OF old_schema');
+    ASSERT to_regnamespace('child_schema') IS NULL;
+    ASSERT (SELECT count(*)=1 AND bool_and(labels=ARRAY['Old']) FROM test_create.nodes);
+    ASSERT current_setting('site_probe.create_action')='';
+    PERFORM gql.request('DROP GRAPH test_create');
+    PERFORM gql.request('SESSION CLOSE');
+END $catalog_creation$;
+ROLLBACK;
+
+-- §§4.3.1, 4.3.3, 4.4.4, 5.3.3, 11.2. Compare references inside GQL.
+-- Equal SQL renderings of independent referents must not collapse them.
+DO $table_identity$
+DECLARE
+    data_row jsonb := '[{"a":1}]';
+    cmd text;
+    select_grouping text := current_setting('pg_gql.legacy_select_grouping');
+BEGIN
+    PERFORM gql.request('CREATE GRAPH table_identity ANY');
+    PERFORM gql.execute_ddl('CREATE GRAPH table_identity_copy ANY AS COPY OF table_identity');
+    PERFORM gql.request('SESSION SET GRAPH table_identity
+                         SESSION SET GRAPH $saved = CURRENT_GRAPH SESSION SET GRAPH $snapshot = $saved
+                         SESSION SET GRAPH $dup = table_identity_copy
+                         SESSION SET TABLE $t = TABLE { RETURN 1 AS a }
+                         SESSION SET TABLE $u = $t
+                         SESSION SET TABLE $v = TABLE { RETURN 1 AS a }
+                         SESSION SET TABLE $with_null = TABLE { RETURN NULL AS a }
+                         SESSION SET TABLE $null_alias = $with_null');
+    ASSERT (SELECT eq AND NOT copied AND aliases AND NOT fresh FROM gql.request(
+        'RETURN $saved = $snapshot AS eq, $saved = $dup AS copied,
+                TABLE $t = TABLE $u AS aliases, $t = $v AS fresh')
+        r(eq bool, copied bool, aliases bool, fresh bool));
+    -- Equal rows do not make a new constant TABLE refer to the
+    -- same object as a session table parameter.
+    ASSERT (SELECT NOT literal_left AND NOT literal_right AND NOT picked
+                   AND fresh_rows=data_row AND stored_rows=data_row
+            FROM gql.request('RETURN TABLE { RETURN 1 AS a } = TABLE $t AS literal_left,
+              TABLE $t = TABLE { RETURN 1 AS a } AS literal_right,
+              CASE TABLE { RETURN 1 AS a } WHEN TABLE $t THEN TRUE ELSE FALSE END AS picked,
+              TABLE { RETURN 1 AS a } AS fresh_rows,TABLE $t AS stored_rows')
+            r(literal_left bool,literal_right bool,picked bool,fresh_rows jsonb,stored_rows jsonb));
+    ASSERT (SELECT NOT same_object AND self_match AND forwarded FROM gql.request(
+        'RETURN TABLE { RETURN 1 AS a } AS first_ref, TABLE $t AS second_ref NEXT
+         RETURN first_ref=second_ref AS same_object, first_ref=first_ref AS self_match,
+                second_ref=TABLE $u AS forwarded')
+        r(same_object bool,self_match bool,forwarded bool));
+    -- §19.3 GR 3 h). A TABLE comparison uses the referent's identity
+    -- even when its contents have another heading or include NULL.
+    ASSERT (SELECT NOT left_eq AND NOT right_eq AND left_ne AND right_ne AND chosen AND same_ref
+            FROM gql.request('RETURN TABLE { RETURN FALSE AS b }=TABLE $t AS left_eq,
+              TABLE $t=TABLE { RETURN FALSE AS b } AS right_eq,
+              TABLE { RETURN 1 AS a,2 AS b }<>TABLE $t AS left_ne,
+              TABLE $t<>TABLE { RETURN 1 AS a,2 AS b } AS right_ne,
+              CASE TABLE $t WHEN TABLE { RETURN FALSE AS b } THEN FALSE ELSE TRUE END AS chosen,
+              CASE TABLE $with_null WHEN TABLE $null_alias THEN TRUE ELSE FALSE END AS same_ref')
+            r(left_eq bool,right_eq bool,left_ne bool,right_ne bool,chosen bool,same_ref bool));
+    ASSERT (SELECT left_unknown IS NULL AND right_unknown IS NULL AND both_unknown IS NULL AND hit
+            FROM gql.request('RETURN (CASE WHEN FALSE THEN TABLE $t END)=TABLE { RETURN 1 AS b } AS left_unknown,
+              TABLE { RETURN 1 AS b }<>(CASE WHEN FALSE THEN TABLE $t END) AS right_unknown,
+              (CASE WHEN FALSE THEN TABLE $t END)=(CASE WHEN FALSE THEN TABLE $u END) AS both_unknown,
+              CASE CASE WHEN FALSE THEN TABLE $t END WHEN TABLE { RETURN 1 AS b } THEN FALSE
+                   WHEN IS NULL THEN TRUE ELSE FALSE END AS hit')
+            r(left_unknown bool,right_unknown bool,both_unknown bool,hit bool));
+    ASSERT (SELECT retained AND separate_ref FROM gql.request(
+        'RETURN TABLE $with_null AS a,TABLE $null_alias AS b,TABLE { RETURN FALSE AS z } AS c
+         NEXT RETURN a=b AS retained,a<>c AS separate_ref') r(retained bool,separate_ref bool));
+    ASSERT (SELECT same_ref AND retained AND missing FROM gql.request(
+        'RETURN NULLIF(TABLE $t,TABLE $u) IS NULL AS same_ref,
+           NULLIF(TABLE $t,TABLE { RETURN FALSE AS b })=TABLE $t AS retained,
+           NULLIF(CASE WHEN FALSE THEN TABLE $u END,TABLE $t) IS NULL AS missing')
+        r(same_ref bool,retained bool,missing bool));
+    ASSERT (SELECT NOT equal_lists AND chosen FROM gql.request(
+        'RETURN [1,2,3]=[4,5,3] AS equal_lists,
+           CASE [1,2,3] WHEN [4,5,3] THEN FALSE ELSE TRUE END AS chosen')
+        r(equal_lists bool,chosen bool));
+    ASSERT (SELECT equal_lists AND chosen FROM gql.request(
+        'RETURN [1,2,3]=[1,2,3] AS equal_lists,
+           CASE [1,2,3] WHEN [1,2,3] THEN TRUE ELSE FALSE END AS chosen')
+        r(equal_lists bool,chosen bool));
+    ASSERT (SELECT eq AND NOT copied AND NOT same_rows AND p=data_row FROM gql.request(
+        'RETURN $t AS x, TABLE $u AS y, $v AS z NEXT YIELD x,y,z
+         RETURN x=y AS eq, x=z AS copied,
+                TABLE { RETURN 1 AS a } = TABLE { RETURN 1 AS a } AS same_rows, x AS p')
+        r(eq bool, copied bool, same_rows bool, p jsonb));
+    ASSERT (SELECT ok AND v=data_row FROM gql.request(
+        'LET x = TABLE { RETURN 1 AS a } RETURN x=x AS ok, x AS v') r(ok bool,v jsonb));
+    ASSERT (SELECT ok AND v=data_row FROM gql.request(
+        'RETURN TABLE { RETURN 1 AS a } AS x NEXT RETURN x=x AS ok, x AS v') r(ok bool,v jsonb));
+    ASSERT (SELECT count(*)=2 AND bool_and(x=data_row) FROM gql.request(
+        'RETURN $t AS x UNION RETURN $u AS x UNION RETURN $v AS x') r(x jsonb));
+    ASSERT (SELECT eq AND typed AND NOT is_list AND v=data_row FROM gql.request(
+        'RETURN RECORD {t:$t} AS x NEXT RETURN x.t=$u AS eq, x.t IS TYPED TABLE {a INT} AS ok,
+         x.t IS TYPED LIST<ANY>[3] AS is_list, x.t AS v') r(eq bool,typed bool,is_list bool,v jsonb));
+    ASSERT (SELECT eq FROM gql.request('RETURN RECORD {t:$t}.t=$u AS eq') r(eq bool));
+    ASSERT (SELECT plain AND ok AND NOT other AND NOT is_list FROM gql.request(
+        'RETURN [$t] AS x NEXT RETURN x AS y NEXT RETURN y IS TYPED LIST<TABLE> AS plain,
+         y IS TYPED LIST<TABLE {a INT}> AS ok,
+         y IS TYPED LIST<TABLE {a STRING}> AS other, y IS TYPED LIST<LIST<ANY>[3]> AS is_list')
+        r(plain bool,ok bool,other bool,is_list bool));
+    ASSERT (SELECT ok AND NOT other FROM gql.request(
+        'RETURN RECORD {r:[$t]} AS x NEXT RETURN x IS TYPED RECORD {r LIST<TABLE {a INT}>} AS ok,
+         x IS TYPED RECORD {r LIST<TABLE {a STRING}>} AS other') r(ok bool,other bool));
+    ASSERT (SELECT count(*)=3 AND bool_and(x=data_row) FROM gql.request(
+        'FOR n IN [1,2,3] RETURN DISTINCT TABLE { RETURN 1 AS a } AS x') r(x jsonb));
+    ASSERT (SELECT count(*)=1 AND bool_and(x=data_row) FROM gql.request(
+        'FOR n IN [1,2,3] RETURN DISTINCT $u AS x') r(x jsonb));
+    -- Force the projection store past work_mem. A separate JSONB
+    -- column must pass through intact, including on spilled tuples.
+    PERFORM set_config('work_mem','64kB',true);
+    cmd := 'FOR n IN [' || repeat('1,',79) || '1] RETURN TABLE { RETURN 1 AS a } AS x, [' ||
+           quote_literal(repeat('z',2048)) || '] AS y';
+    ASSERT (SELECT count(*)=80 AND bool_and(x=data_row AND y=jsonb_build_array(repeat('z',2048)))
+            FROM gql.request(cmd) r(x jsonb,y jsonb));
+    ASSERT (SELECT ok AND NOT bad AND nr='{"k":[[{"a":1}]]}'
+            AND untouched='[{"a":1},"01234567890123456789012345678901","1234"]'
+        FROM gql.request('RETURN $u IS TYPED TABLE {a INT} AS ok,
+                         $u IS TYPED TABLE {a STRING} AS bad, RECORD {k:[$t]} AS nr,
+                         [RECORD {a:1},"01234567890123456789012345678901","1234"] AS untouched')
+        r(ok bool,bad bool,nr jsonb,untouched jsonb));
+    -- Nested TABLE results preserve list order and expose only their rows.
+    ASSERT (SELECT payload='{"items":[[{"a":2}],[{"a":1}]],"tail":[9,7]}'::jsonb
+        FROM gql.request('RETURN RECORD {items:[TABLE { RETURN 2 AS a },TABLE { RETURN 1 AS a }],
+                                         tail:[9,7]} AS payload') r(payload jsonb));
+    PERFORM gql.request('INSERT (:LetRow {k:1}),(:LetRow {k:2}),(:LetRow {k:3})');
+    ASSERT (SELECT count(*)=3 AND bool_and(hit) FROM gql.request(
+        'MATCH (n:LetRow) WHERE TABLE $t <> TABLE { RETURN FALSE AS b }
+         RETURN CASE TABLE $t WHEN TABLE { RETURN FALSE AS b } THEN FALSE ELSE TRUE END AS hit') r(hit bool));
+    FOREACH cmd IN ARRAY ARRAY['FOR n IN [1,1,1]', 'MATCH (n:LetRow)'] LOOP
+        ASSERT (SELECT count(*)=3 AND bool_and(x=data_row) FROM gql.request(
+            cmd || ' LET x = TABLE { RETURN 1 AS a } RETURN DISTINCT x') r(x jsonb)),cmd;
+        ASSERT (SELECT count(*)=3 AND bool_and(ok) FROM gql.request(
+            cmd || ' LET x = TABLE { RETURN 1 AS a } RETURN x AS a, x AS b NEXT RETURN a=b AS ok')
+            r(ok bool)),cmd;
+        ASSERT (SELECT count(*)=1 AND bool_and(x=data_row) FROM gql.request(
+            cmd || ' LET x = TABLE $t RETURN DISTINCT x') r(x jsonb)),cmd;
+    END LOOP;
+    -- Same row contents can denote different table objects. A chosen
+    -- session reference is forwarded while each chosen literal is new.
+    FOREACH cmd IN ARRAY ARRAY[
+        'MATCH (n:LetRow) LET t = COALESCE(NULL,TABLE { RETURN 1 AS a }) RETURN DISTINCT t',
+        'MATCH (n:LetRow) LET r = RECORD {t:TABLE { RETURN 1 AS a }} RETURN DISTINCT r.t AS t',
+        'MATCH (n:LetRow) LET t = CASE WHEN n.k=2 THEN $t ELSE TABLE { RETURN 1 AS a } END RETURN DISTINCT t',
+        'MATCH (n:LetRow) LET t = CASE WHEN n.k=2 THEN TABLE { RETURN 1 AS a } ELSE $t END RETURN DISTINCT t'
+    ] LOOP
+        ASSERT (SELECT count(*)=CASE WHEN cmd LIKE '%THEN TABLE%' THEN 2 ELSE 3 END
+                    AND bool_and(t=data_row) FROM gql.request(cmd) r(t jsonb)),cmd;
+    END LOOP;
+    ASSERT (SELECT count(*)=1 AND bool_and(t=data_row) FROM gql.request(
+        'MATCH (n:LetRow) LET t = COALESCE($t,TABLE { RETURN 1 AS a }) RETURN DISTINCT t') r(t jsonb));
+    ASSERT (SELECT count(*)=3 AND bool_and(ok AND NOT fresh) FROM gql.request(
+        'MATCH (n:LetRow) LET r = RECORD {t:TABLE { RETURN 1 AS a }}
+        LET v = r.t RETURN r.t=v AS ok, v=$t AS fresh') r(ok bool,fresh bool));
+    ASSERT (SELECT count(*)=3 AND bool_and(ok) AND count(*) FILTER (WHERE saved)=1
+        FROM gql.request('MATCH (n:LetRow)
+            LET t = CASE WHEN n.k=2 THEN $t ELSE TABLE { RETURN 1 AS a } END
+            RETURN t AS a, t AS b NEXT RETURN a=b AS ok, a=$t AS saved')
+        r(ok bool,saved bool));
+    ASSERT (SELECT count(*)=9 AND bool_and(t=data_row) FROM gql.request(
+        'MATCH (:LetRow),(:LetRow)
+        LET t = COALESCE(NULL,TABLE { RETURN 1 AS a }) RETURN DISTINCT t') r(t jsonb));
+    -- Preserve the same occurrence when the working row is paged
+    -- before projection or used as an input to a grouped reduction.
+    FOREACH cmd IN ARRAY ARRAY[
+        'MATCH (n:LetRow) LET t = COALESCE(NULL,TABLE { RETURN 1 AS a })
+            ORDER BY n.k LIMIT 2 RETURN DISTINCT t',
+        'MATCH (n:LetRow) ORDER BY n.k LIMIT 2
+            LET t = COALESCE(NULL,TABLE { RETURN 1 AS a }) RETURN DISTINCT t',
+        'MATCH (n:LetRow) LET t = COALESCE(NULL,TABLE { RETURN 1 AS a })
+            ORDER BY n.k DESC LIMIT 3 ORDER BY n.k LIMIT 2 RETURN DISTINCT t',
+        'MATCH (n:LetRow) LET t = COALESCE(NULL,TABLE { RETURN 1 AS a })
+            ORDER BY n.k DESC LIMIT 2' || repeat(' ORDER BY n.k',16) || ' RETURN DISTINCT t'
+    ] LOOP
+        ASSERT (SELECT count(*)=2 AND bool_and(t=data_row) FROM gql.request(cmd) r(t jsonb)),cmd;
+    END LOOP;
+    ASSERT (SELECT count(*)=3 AND bool_and(t=data_row) FROM gql.request(
+        'MATCH (n:LetRow) LET t = COALESCE(NULL,TABLE { RETURN 1 AS a }) RETURN t GROUP BY t') r(t jsonb));
+    ASSERT (SELECT c=3 FROM gql.request('MATCH (n:LetRow)
+        LET t = CASE WHEN n.k=2 THEN $t ELSE TABLE { RETURN 1 AS a } END
+        RETURN COUNT(DISTINCT t) AS c GROUP BY ()') r(c bigint));
+    ASSERT (SELECT c=2 FROM gql.request('MATCH (n:LetRow)
+        LET t = CASE WHEN n.k<=2 THEN $t ELSE TABLE { RETURN 1 AS a } END
+        RETURN COUNT(DISTINCT t) AS c GROUP BY ()') r(c bigint));
+    ASSERT (SELECT c=2 FROM gql.request('MATCH (n:LetRow)
+        LET t = COALESCE(NULL,TABLE { RETURN 1 AS a }) ORDER BY n.k LIMIT 2
+        RETURN COUNT(DISTINCT t) AS c GROUP BY ()') r(c bigint));
+    ASSERT (SELECT c=0 FROM gql.request('MATCH (n:Missing)
+        LET t = COALESCE(NULL,TABLE { RETURN 1 AS a })
+        RETURN COUNT(DISTINCT t) AS c GROUP BY ()') r(c bigint));
+    -- The SELECT clauses use the published table occurrences from the
+    -- child. A private LET in the child is outside that scope.
+    PERFORM set_config('pg_gql.legacy_select_grouping','off',true);
+    ASSERT (SELECT count(*)=1 AND bool_and(t=data_row AND c=2) FROM gql.request(
+        'SELECT t,COUNT(*) AS c FROM { USE CURRENT_GRAPH MATCH (n:LetRow)
+            LET t = CASE WHEN n.k<=2 THEN $t ELSE TABLE { RETURN 1 AS a } END
+            RETURN t
+        } GROUP BY t HAVING COUNT(*)=2') r(t jsonb,c bigint));
+    ASSERT (SELECT c=2 FROM gql.request(
+        'SELECT COUNT(DISTINCT t) AS c FROM { USE CURRENT_GRAPH MATCH (n:LetRow)
+            LET t = CASE WHEN n.k<=2 THEN $t ELSE TABLE { RETURN 1 AS a } END
+            RETURN t,TRUE AS g
+        } GROUP BY g HAVING COUNT(DISTINCT t)=2') r(c bigint));
+    ASSERT (SELECT c=3 FROM gql.request(
+        'SELECT COUNT(DISTINCT t) AS c FROM { USE CURRENT_GRAPH MATCH (n:LetRow)
+            LET t = TABLE { RETURN 1 AS a } RETURN t,TRUE AS g
+        } GROUP BY g HAVING COUNT(DISTINCT t)=3') r(c bigint));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(
+        'SELECT COUNT(DISTINCT t) AS c FROM { USE CURRENT_GRAPH MATCH (n:Missing)
+            LET t = TABLE { RETURN 1 AS a } RETURN t,TRUE AS g
+        } GROUP BY g HAVING COUNT(DISTINCT t)=0') r(c bigint));
+    BEGIN
+        PERFORM FROM gql.request(
+            'SELECT exposed IS TRUE AS ok FROM { USE CURRENT_GRAPH
+                LET private = 1 RETURN TRUE AS exposed
+            } WHERE private=1') r(ok bool);
+        RAISE EXCEPTION 'accepted a private LET from a SELECT source';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM LIKE '%undefined GQL variable%';
+    END;
+    PERFORM set_config('pg_gql.legacy_select_grouping',select_grouping,true);
+    PERFORM gql.request('SESSION SET TABLE $t = TABLE { RETURN 1 AS a }
+                         SESSION SET TABLE $w = $u');
+    ASSERT (SELECT NOT eq AND copied AND p=data_row FROM gql.request(
+        'RETURN $t=$u AS eq, $u=$w AS copied, NULLIF($t,$u) AS p') r(eq bool,copied bool,p jsonb));
+    ASSERT (SELECT a='1' FROM gql.request('FOR r IN TABLE $w RETURN r.a AS a') r(a jsonb));
+    -- Comparison operands retain identity in both native and legacy writes.
+    PERFORM gql.request('INSERT (:N {x:$t=$v, y:$u=$w})');
+    ASSERT (SELECT NOT x AND y FROM gql.request('MATCH (n:N) RETURN
+        CAST(n.x AS BOOL) AS x, CAST(n.y AS BOOL) AS y') r(x bool,y bool));
+    PERFORM gql.request('MATCH (n:N) SET n.y=($t=$v)');
+    ASSERT (SELECT NOT y FROM gql.request('MATCH (n:N) RETURN CAST(n.y AS BOOL) AS y') r(y bool));
+    PERFORM gql.request('DROP GRAPH table_identity CREATE GRAPH table_identity ANY');
+    PERFORM gql.request('SESSION SET GRAPH $stale = $snapshot SESSION SET GRAPH table_identity_copy
+                         SESSION SET GRAPH $fresh = table_identity');
+    FOREACH cmd IN ARRAY ARRAY['USE $saved', 'USE $snapshot', 'USE $stale'] LOOP
+        BEGIN
+            PERFORM FROM gql.request(cmd || ' RETURN 1 AS x') r(x jsonb);
+            RAISE EXCEPTION 'followed a stale graph through %',cmd;
+        EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+        END;
+    END LOOP;
+    ASSERT (SELECT ok AND NOT same_graph AND same_table FROM gql.request(
+        'USE $fresh RETURN CURRENT_GRAPH=GRAPH table_identity AS ok,
+          $fresh=$dup AS same_graph, $w=$u AS same_table') r(ok bool,same_graph bool,same_table bool));
+    PERFORM gql.request('DROP GRAPH table_identity DROP GRAPH table_identity_copy');
+
+    -- Legacy JSONB property assignments continue to persist ordinary
+    -- rows only. Read storage directly so output adaptation cannot hide
+    -- a private identity accidentally written into a property.
+    PERFORM gql.create_graph('table_identity_legacy');
+    PERFORM gql.request('SESSION SET GRAPH table_identity_legacy');
+    PERFORM gql.request('INSERT (:N {x:$t, y:TABLE $t, z:[$t], q:RECORD {f:$t},
+                                    r:TABLE { RETURN 3 AS a }})');
+    ASSERT (SELECT properties='{"q":{"f":[{"a":1}]},"r":[{"a":3}],"x":[{"a":1}],
+                                 "y":[{"a":1}],"z":[[{"a":1}]]}' FROM table_identity_legacy.nodes);
+    PERFORM gql.request('MATCH (n:N) SET n.x=TABLE { RETURN 2 AS a }, n.y=$t');
+    ASSERT (SELECT properties->'x'='[{"a":2}]' AND properties->'y'=data_row
+            FROM table_identity_legacy.nodes);
+    PERFORM gql.request('MATCH (n:N) SET n.b=($t=$v), n.c=CASE WHEN $t=$v THEN 2 ELSE 3 END,
+                         n.d=CASE $t WHEN $v THEN 2 ELSE 3 END, n.e=NULLIF($t,$v),
+                         n.f=NULLIF([$t],[$v]), n.g=[$t]=[$v]');
+    ASSERT (SELECT properties @> '{"b":false,"c":3,"d":3,"e":[{"a":1}],"f":[[{"a":1}]],"g":false}'
+            FROM table_identity_legacy.nodes);
+    ASSERT (SELECT n=1 FROM gql.execute('table_identity_legacy',
+        'INSERT (:N {x:TABLE { RETURN 33 AS a }})') t(n bigint));
+    ASSERT EXISTS (SELECT FROM table_identity_legacy.nodes WHERE properties='{"x":[{"a":33}]}');
+    ASSERT (SELECT x='[{"a":4}]' FROM gql.request(
+        'INSERT (m:N {x:TABLE { RETURN 4 AS a }}) RETURN m.x AS x') r(x jsonb));
+    ASSERT (SELECT count(*)=3 AND bool_and(x=data_row AND y=data_row) FROM gql.request(
+        'MATCH ANY SHORTEST (a)-[e]->{0,2}(b) RETURN TABLE { RETURN 1 AS a } AS x, $t AS y')
+        r(x jsonb,y jsonb));
+    PERFORM gql.drop_graph('table_identity_legacy');
+    PERFORM gql.request('SESSION CLOSE');
+END $table_identity$;
+
+-- §§4.8.1–2, 14.4, 14.11, 19.4. Amendment fixes the outer row,
+-- the child starts with its own unit table, and RETURN preserves the
+-- fixed names. Only EXISTS shorthands invent a private result name.
+CREATE FUNCTION pg_temp.check_child_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_child_sites' LANGUAGE C;
+
+DO $child_sites$
+DECLARE
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH ctx25 ANY');
+    PERFORM gql.request('SESSION SET GRAPH ctx25');
+    PERFORM gql.request('INSERT (:N {v:1}),(:N {v:2})');
+    ASSERT pg_temp.check_child_sites();
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:N) RETURN EXISTS { MATCH (n) RETURN TRUE AS n } AS v',
+        'MATCH (n:N) RETURN EXISTS { MATCH (m) RETURN n } AS v',
+        'MATCH (n:Missing) RETURN EXISTS { RETURN TRUE AS n } AS v',
+        'MATCH (n:N) RETURN TRUE OR EXISTS { RETURN TRUE AS n } AS v',
+        'MATCH (n:N) RETURN EXISTS { MATCH (m) RETURN EXISTS { RETURN FALSE AS n } AS z } AS v',
+        'MATCH (n:N) RETURN EXISTS { MATCH (m) RETURN EXISTS { RETURN FALSE AS m } AS z } AS v',
+        'MATCH (n:N) RETURN EXISTS { RETURN TRUE AS x } OR EXISTS { RETURN TRUE AS n } AS v',
+        'MATCH (n:N) WHERE n.v=1 AND EXISTS { RETURN TRUE AS n } RETURN TRUE AS v',
+        'MATCH (n:N) MATCH (m:N) WHERE EXISTS { RETURN TRUE AS n } RETURN TRUE AS v',
+        'MATCH (n:N) WHERE EXISTS { RETURN n } MATCH (m:N) RETURN TRUE AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'duplicate fixed/iterated name accepted in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLERRM LIKE 'GQL RETURN name % conflicts with a fixed outer binding'
+                   AND detail='Status: error: syntax error or access rule violation',q;
+        END;
+    END LOOP;
+    -- A fixed name cannot reappear in the iterated RETURN heading,
+    -- including empty paths, unselected branches and a second child.
+    FOREACH q IN ARRAY ARRAY[
+        'SELECT EXISTS { RETURN TRUE AS n } AS v FROM ctx25 MATCH (n:N)',
+        'SELECT TRUE OR EXISTS { RETURN TRUE AS n } AS v FROM ctx25 MATCH (n:Missing)',
+        'SELECT EXISTS { RETURN TRUE AS n } AS v FROM { SELECT n FROM ctx25 MATCH (n:N) }',
+        'SELECT EXISTS { MATCH (m:N) RETURN EXISTS { RETURN FALSE AS n } AS z } AS v FROM ctx25 MATCH (n:N)',
+        'MATCH (n:N)-[e]->{1,2}(b) RETURN EXISTS { RETURN TRUE AS e } AS v',
+        'MATCH ANY SHORTEST (n:N)-[e]->+(b) RETURN EXISTS { RETURN TRUE AS n } AS v',
+        'MATCH (n:N) RETURN EXISTS { MATCH (x)-[e]->{1,2}(b) RETURN TRUE AS n } AS v',
+        'SELECT EXISTS { RETURN TRUE AS e } AS v FROM ctx25 OPTIONAL MATCH (n)-[e]->{1,2}(m)',
+        'SELECT TRUE AS v FROM ctx25 MATCH (n:N) WHERE EXISTS { RETURN TRUE AS n }'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'duplicate correlated name accepted in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLERRM LIKE 'GQL RETURN name % conflicts with a fixed outer binding'
+                   AND detail='Status: error: syntax error or access rule violation',q;
+        END;
+    END LOOP;
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'SELECT EXISTS { SELECT n FROM ctx25 MATCH (n:N) } AS v FROM ctx25 MATCH (n:N)') t(v boolean));
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'SELECT EXISTS { SELECT n AS y FROM { SELECT TRUE AS z,FALSE AS n,TRUE AS a } WHERE NOT n }
+         AS v FROM ctx25 MATCH (n:N)') t(v boolean));
+    -- The SELECT source can shadow a fixed LET name in the extension
+    -- just as it can shadow a fixed pattern variable.
+    ASSERT (SELECT hit AND parent FROM gql.request('LET x=TRUE RETURN
+        EXISTS { SELECT x FROM { SELECT FALSE AS x } WHERE NOT x } AS hit,
+        x IS TRUE AS parent') t(hit boolean,parent boolean));
+    ASSERT (SELECT hit FROM gql.request('LET x=TRUE RETURN EXISTS {
+        SELECT v FROM { SELECT x IS FALSE AS v FROM { SELECT FALSE AS x } } WHERE v
+        } AS hit') t(hit boolean));
+    ASSERT (SELECT hit FROM gql.request('LET x={a:1} RETURN EXISTS {
+        SELECT v FROM { SELECT x.a=2 AS v FROM { SELECT {a:2} AS x } } WHERE v
+        } AS hit') t(hit boolean));
+    ASSERT (SELECT hit AND parent FROM gql.request('LET x=TRUE RETURN
+        EXISTS { SELECT k FROM { SELECT TRUE AS k } WHERE k AND x } AS hit,
+        x IS TRUE AS parent') t(hit boolean,parent boolean));
+    ASSERT (SELECT hit FROM gql.request('RETURN EXISTS {
+        SELECT v FROM { SELECT LET x=TRUE IN x END AS v FROM { SELECT FALSE AS x } }
+        WHERE v
+        } AS hit') t(hit boolean));
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'SELECT EXISTS { RETURN n AS x } AS v FROM ctx25 MATCH (n:N)') t(v boolean));
+    ASSERT (SELECT count(*)=1 AND bool_and(v) FROM gql.request(
+        'OPTIONAL MATCH (n)-[e]->{1,2}(m) RETURN EXISTS { RETURN TRUE AS ok } AS v') t(v boolean));
+    -- §§16.3, 22.6. This condition never references n. The current
+    -- graph pattern need not project that field into the child record.
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'MATCH (n:N) WHERE EXISTS { RETURN TRUE AS n } RETURN TRUE AS v') t(v boolean));
+    -- The same name can be a later MATCH column, a nested field or a
+    -- local output alias when it is absent from the fixed record.
+    ASSERT (SELECT count(*)=4 AND bool_and(v) FROM gql.request(
+        'MATCH (n:N) WHERE EXISTS { RETURN TRUE AS m } MATCH (m:N) RETURN TRUE AS v') t(v boolean));
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'MATCH (n:N) RETURN EXISTS { MATCH (n),(m) RETURN * } AS v') t(v boolean));
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'MATCH (n:N) RETURN EXISTS { RETURN RECORD {n:n} AS x } AS v') t(v boolean));
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'MATCH (n:N) RETURN EXISTS { MATCH (m) WHERE m=n RETURN m ORDER BY m } AS v') t(v boolean));
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'MATCH (n:N) RETURN EXISTS { MATCH (m) RETURN EXISTS { MATCH (n),(r) RETURN r } AS z } AS v') t(v boolean));
+    -- The legacy SQL extension continues to admit alias shadowing.
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.query('ctx25',
+        'MATCH (n:N) RETURN EXISTS { MATCH (n) RETURN TRUE AS n } AS v') t(v boolean));
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.query_typed('ctx25',
+        'MATCH (n:N) RETURN EXISTS { MATCH (n) RETURN TRUE AS n } AS v',
+        ARRAY[]::gql.parameter[]) t(v boolean));
+END $child_sites$;
+
+-- §§4.8.2 L2.1–L2.2. Each grandchild sees the fixed caller and
+-- the current child row. Reusing local names in a sibling preserves
+-- that sibling's own working table.
+BEGIN;
+DO $child_amended_rows$
+DECLARE
+    left_operand constant text := 'EXISTS { MATCH (m:Child482) WHERE EXISTS {
+        MATCH (p:Witness482) WHERE p.caller=n.k AND p.child=m.k
+        RETURN FALSE AS witness } RETURN m }';
+    right_operand constant text := 'EXISTS { MATCH (m:Control482) WHERE EXISTS {
+        MATCH (p:Witness482) WHERE p.caller=n.k AND p.child=m.k
+        RETURN TRUE AS witness } RETURN m }';
+    q text;
+    swapped boolean;
+BEGIN
+    PERFORM gql.request('INSERT (:Parent482 {k:1,key:10}),(:Parent482 {k:2,key:20}),
+        (:Parent482 {k:3,key:30})');
+    PERFORM gql.request('INSERT (:Child482 {k:10}),(:Child482 {k:20}),
+        (:Control482 {k:10}),(:Control482 {k:99})');
+    PERFORM gql.request('INSERT (:Witness482 {caller:1,child:20}),(:Witness482 {caller:2,child:10}),
+        (:Witness482 {caller:3,child:30,free:TRUE})');
+    PERFORM gql.request('INSERT (:Repeat482),(:Repeat482)');
+
+    FOREACH swapped IN ARRAY ARRAY[false,true] LOOP
+        q := format('MATCH (:Repeat482),(n:Parent482)
+            RETURN n.k=1 AS is_one,n.k=2 AS is_two,%s AS a,%s AS b,
+            EXISTS { OPTIONAL MATCH (m:Child482) WHERE m.k=n.key
+                MATCH (p:Witness482)
+                WHERE p.caller=n.k AND ((m IS NULL AND p.free IS TRUE) OR m.k=p.child)
+                RETURN p } AS fallback',
+            CASE WHEN swapped THEN right_operand ELSE left_operand END,
+            CASE WHEN swapped THEN left_operand ELSE right_operand END);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT count(*)=6 AND count(*) FILTER (WHERE is_one)=2
+                    AND count(*) FILTER (WHERE is_two)=2
+                    AND bool_and((a IS NOT DISTINCT FROM (CASE WHEN swapped THEN is_two ELSE is_one OR is_two END))
+                        AND (b IS NOT DISTINCT FROM (CASE WHEN swapped THEN is_one OR is_two ELSE is_two END))
+                        AND (fallback IS NOT DISTINCT FROM (NOT is_one AND NOT is_two)))
+                FROM gql.request(q) t(is_one boolean,is_two boolean,a boolean,b boolean,fallback boolean)),q;
+    END LOOP;
+END $child_amended_rows$;
+ROLLBACK;
+
+-- §4.15.4 D16. A nested predicate reads the fixed caller row,
+-- including its optional field, alongside the current candidate.
+BEGIN;
+CREATE FUNCTION pg_temp.check_nullable_child_amendment(text,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_nullable_child_amendment' LANGUAGE C STRICT;
+DO $child_nullable_amendment$
+DECLARE
+    q constant text := $gql$MATCH (n:CallerD16) OPTIONAL MATCH (n)-[:ChoiceD16]->(o:OptionLeafD16)
+        RETURN n.v='yes' AS caller_yes,n.enabled IS TRUE AS caller_enabled,o IS NULL AS missing,
+            EXISTS { MATCH (c:CandidateD16) WHERE EXISTS {
+                MATCH (w:WitnessD16) WHERE w.v=c.v AND c.v=n.v AND n.enabled IS TRUE AND o IS NULL
+                RETURN TRUE AS witness } RETURN c } AS hit$gql$;
+BEGIN
+    PERFORM gql.request('INSERT (:CallerD16 {v:''yes'',enabled:TRUE})-[:ChoiceD16]->(:OptionLeafD16),
+        (:CallerD16 {v:''yes'',enabled:TRUE}),(:CallerD16 {v:''no'',enabled:TRUE}),
+        (:CallerD16 {v:''yes'',enabled:FALSE})');
+    PERFORM gql.request('INSERT (:CandidateD16 {v:''yes''}),(:CandidateD16 {v:''no''}),
+        (:WitnessD16 {v:''yes''})');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_nullable_child_amendment('ctx25',q);
+    ASSERT (
+        WITH expected AS (
+            VALUES (true,true,false,false),(true,true,true,true),
+                   (false,true,true,false),(true,false,true,false)
+        ), actual AS (
+            SELECT * FROM gql.request(q)
+                t(caller_yes boolean,caller_enabled boolean,missing boolean,hit boolean)
+        )
+        SELECT NOT EXISTS (
+            (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+            UNION ALL
+            (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected))
+    ),q;
+END $child_nullable_amendment$;
+ROLLBACK;
+
+-- §4.8.2 D4. The innermost predicate receives one independently
+-- nullable binding from each of its two ancestor scopes.
+BEGIN;
+DO $nested_optional_null_matrix$
+DECLARE
+    condition text;
+    expected_hit text;
+    q text;
+BEGIN
+    PERFORM gql.request($gql$INSERT
+        (:NullParent {tag:'both',k:'yes'})-[:NullOuter]->(:NullLeaf),
+        (:NullParent {tag:'outer',k:'no'})-[:NullOuter]->(:NullLeaf),
+        (:NullParent {tag:'inner',k:'yes'}),(:NullParent {tag:'neither',k:'no'})$gql$);
+    PERFORM gql.request($gql$INSERT (:NullInner {k:'yes'}),(:NullWitness)$gql$);
+    FOR condition,expected_hit IN VALUES
+        ('a IS NULL AND b IS NOT NULL','inner'),
+        ('a IS NOT NULL AND b IS NULL','outer')
+    LOOP
+        q := format($gql$MATCH (p:NullParent)
+            OPTIONAL MATCH (p)-[:NullOuter]->(a:NullLeaf)
+            RETURN p.tag AS tag,a IS NULL AS outer_missing,
+                EXISTS {
+                    OPTIONAL MATCH (b:NullInner) WHERE b.k=p.k
+                    MATCH (:NullWitness) WHERE EXISTS {
+                        MATCH (:NullWitness) WHERE %s RETURN TRUE AS seen
+                    }
+                    RETURN TRUE AS witness
+                } AS hit$gql$,condition);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (
+            WITH expected AS (
+                SELECT tag,outer_missing,tag=expected_hit AS hit FROM (VALUES
+                    ('both',false),('outer',false),('inner',true),('neither',true)
+                ) expected_rows(tag,outer_missing)
+            ), actual AS (
+                SELECT convert_from((gql.unpack_property_scalar(tag)).utf8,'UTF8'),outer_missing,hit
+                    FROM gql.request(q) t(tag gql.property_scalar,outer_missing boolean,hit boolean)
+            )
+            (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+            UNION ALL
+            (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+        ),q;
+    END LOOP;
+END $nested_optional_null_matrix$;
+ROLLBACK;
+
+-- §4.8.2 D9. The same EXISTS text observes the candidate in WHERE
+-- and the resulting row after OPTIONAL MATCH in RETURN.
+BEGIN;
+DO $optional_child_occurrences$
+DECLARE
+    witness constant text := 'EXISTS { MATCH (w:ScopeWitness183)
+        WHERE w.s=m.s RETURN TRUE AS present }';
+    q text;
+    after_optional boolean;
+BEGIN
+    PERFORM gql.request('INSERT
+        (:ScopeParent183 {blocked:TRUE})-[:Choice]->(:ScopeMatch183 {s:''yes''}),
+        (:ScopeParent183 {blocked:FALSE})-[:Choice]->(:ScopeMatch183 {s:''yes''}),
+        (:ScopeParent183 {blocked:TRUE})-[:Choice]->(:ScopeMatch183 {s:''no''})');
+    PERFORM gql.request('INSERT (:ScopeWitness183 {s:''yes''})');
+
+    FOR q,after_optional IN VALUES
+        (format('MATCH (n:ScopeParent183)-[:Choice]->(m:ScopeMatch183)
+            RETURN n.blocked IS TRUE AS blocked,m IS NULL AS missing,%s AS hit',witness),false),
+        (format('MATCH (n:ScopeParent183) OPTIONAL MATCH (n)-[:Choice]->(m:ScopeMatch183)
+            WHERE NOT (n.blocked IS TRUE AND %1$s)
+            RETURN n.blocked IS TRUE AS blocked,m IS NULL AS missing,%1$s AS hit',witness),true)
+    LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (
+            WITH expected AS (
+                VALUES (true,after_optional,NOT after_optional),(false,false,true),(true,false,false)
+            ), actual AS (
+                SELECT * FROM gql.request(q) t(blocked boolean,missing boolean,hit boolean)
+            )
+            SELECT NOT EXISTS (
+                (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                UNION ALL
+                (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected))
+        ),q;
+    END LOOP;
+END $optional_child_occurrences$;
+ROLLBACK;
+
+-- §§4.8.2 and 16.13. A NULL-filled caller still invokes its child.
+-- Sorting preserves the caller and the preceding MATCH candidates.
+DO $child_null_input$
+DECLARE
+    item record;
+    observed boolean[];
+BEGIN
+    FOR item IN VALUES
+        ('OPTIONAL MATCH (n:Missing) RETURN EXISTS { MATCH (m:N) WHERE n IS NULL RETURN TRUE AS r } AS hit',
+         ARRAY[true]),
+        ('MATCH (n:Missing) RETURN EXISTS { MATCH (m:N) WHERE n IS NULL RETURN TRUE AS r } AS hit',
+         NULL::boolean[]),
+        ('OPTIONAL MATCH (n:Missing) RETURN EXISTS { MATCH (n:N) RETURN n AS r } AS hit',
+         ARRAY[false]),
+        ('OPTIONAL MATCH (n:Missing) RETURN EXISTS { ORDER BY n MATCH (m:N) WHERE n IS NULL RETURN TRUE AS r } AS hit',
+         ARRAY[true]),
+        ('OPTIONAL MATCH (n:Missing) RETURN EXISTS { OPTIONAL MATCH (m:Missing) ORDER BY m
+            MATCH (p:N) WHERE n IS NULL AND m IS NULL RETURN TRUE AS r } AS hit', ARRAY[true]),
+        ('OPTIONAL MATCH (n:Missing) RETURN EXISTS { MATCH (m:Missing) ORDER BY m
+            MATCH (p:N) WHERE 1/0=0 RETURN TRUE AS r } AS hit', ARRAY[false]),
+        ('MATCH (n:Missing) RETURN EXISTS { RETURN 1/0 AS r } AS hit', NULL::boolean[])
+    LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(item.column1)), item.column1;
+        SELECT array_agg(hit) INTO observed FROM gql.request(item.column1) t(hit boolean);
+        ASSERT observed IS NOT DISTINCT FROM item.column2, item.column1;
+    END LOOP;
+    BEGIN
+        PERFORM FROM gql.request('OPTIONAL MATCH (n:Missing) RETURN EXISTS {
+            ORDER BY n MATCH (m:N) WHERE 1/0=0 RETURN TRUE AS r } AS hit') t(hit boolean);
+        RAISE EXCEPTION 'skipped MATCH qualification for a present NULL row';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+END $child_null_input$;
+
+-- LIMIT can suppress downstream qualification. It still observes
+-- diagnostics from the stages before it, even for an empty result.
+DO $child_page_qualification$
+DECLARE
+    input text := 'OPTIONAL MATCH (n:Missing) RETURN EXISTS { ';
+    body text;
+BEGIN
+    FOREACH body IN ARRAY ARRAY[
+        'ORDER BY n LIMIT 0 MATCH (m:N) WHERE 1/0=0 RETURN TRUE AS r',
+        'OPTIONAL MATCH (m:Missing) ORDER BY m LIMIT 0 MATCH (p:N) WHERE 1/0=0 RETURN TRUE AS r'
+    ] LOOP
+        ASSERT (SELECT hit IS FALSE FROM gql.request(input || body || ' } AS hit') t(hit boolean)), body;
+    END LOOP;
+    FOREACH body IN ARRAY ARRAY[
+        'ORDER BY n LIMIT 1 MATCH (m:N) WHERE 1/0=0 RETURN TRUE AS r',
+        'MATCH (m:N) WHERE 1/0=0 ORDER BY m LIMIT 0 MATCH (p:N) RETURN TRUE AS r',
+        'MATCH (m:N) WHERE 1/0=0 RETURN TRUE AS r LIMIT 0'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(input || body || ' } AS hit') t(hit boolean);
+            RAISE EXCEPTION 'skipped reachable qualification in %', body;
+        EXCEPTION WHEN division_by_zero THEN NULL;
+        END;
+    END LOOP;
+END $child_page_qualification$;
+
+-- §§4.8.2 and 14.6. Each leading FILTER reads its caller's row
+-- before the local MATCH runs. The leading stage has no columns.
+CREATE FUNCTION pg_temp.check_child_filter_row() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_child_filter_row' LANGUAGE C;
+
+DO $child_filter_row$
+DECLARE
+    item record;
+    q text;
+    result boolean[];
+BEGIN
+    ASSERT pg_temp.check_child_filter_row();
+    FOR item IN VALUES ('CALL',ARRAY[2],ARRAY[true]),
+                       ('OPTIONAL CALL',ARRAY[1,2],ARRAY[NULL,true])
+    LOOP
+        q := 'MATCH (n:N) ' || item.column1 || ' (n) {
+            FILTER n.v=2 RETURN TRUE AS w }
+            RETURN CAST(n.v AS INT) AS i,w AS chosen';
+        ASSERT (SELECT array_agg(i ORDER BY i) = item.column2
+                   AND array_agg(chosen ORDER BY i) IS NOT DISTINCT FROM item.column3
+                FROM gql.request(q) t(i integer,chosen boolean)), q;
+    END LOOP;
+    FOR item IN VALUES
+        ('FILTER n.v=2 RETURN TRUE AS r', ARRAY[false,true]),
+        ('{ FILTER n.v=2 RETURN TRUE AS r }', ARRAY[false,true]),
+        ('FILTER n.v=2 MATCH (m:N) RETURN m AS r', ARRAY[false,true]),
+        ('FILTER n.v=2 OPTIONAL MATCH (m:Missing) RETURN m AS r', ARRAY[false,true]),
+        ('FILTER n.v=2 AND EXISTS { FILTER n.v=2 RETURN TRUE AS w } RETURN TRUE AS r', ARRAY[false,true]),
+        ('FILTER n.v=2 RETURN DISTINCT TRUE AS r LIMIT 0', ARRAY[false,false]),
+        ('LIMIT 0 FILTER 1/0=0 RETURN TRUE AS r', ARRAY[false,false]),
+        ('LIMIT 0 FILTER 1/0=0 MATCH (m:N) RETURN TRUE AS r', ARRAY[false,false]),
+        ('FILTER FALSE MATCH (m:N) WHERE 1/0=0 RETURN TRUE AS r', ARRAY[false,false]),
+        ('MATCH (m:N) FILTER m.v=1 AND n.v=2 RETURN TRUE AS r', ARRAY[false,true]),
+        ('OPTIONAL MATCH (m:Missing) FILTER m IS NULL AND n.v=2 RETURN TRUE AS r', ARRAY[false,true])
+    LOOP
+        q := 'MATCH (n:N) RETURN CAST(n.v AS INT) AS i, EXISTS { ' || item.column1 || ' } AS hit';
+        SELECT array_agg(hit ORDER BY i) INTO result FROM gql.request(q) t(i integer,hit boolean);
+        ASSERT result IS NOT DISTINCT FROM item.column2, q;
+        ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GQ08'), q;
+    END LOOP;
+    -- Reaching the predicate still reports its own diagnostic even
+    -- when the final page of the EXISTS result is empty.
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n:N) RETURN EXISTS { FILTER 1/(2-n.v)>0
+            RETURN TRUE AS r LIMIT 0 } AS hit') t(hit boolean);
+        RAISE EXCEPTION 'correlated FILTER error was skipped';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+END $child_filter_row$;
+
+-- §§9.1–9.2. NEXT passes the result table while retaining the
+-- original correlated record on both sides of the boundary.
+CREATE FUNCTION pg_temp.check_child_next_rows() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_child_next_rows' LANGUAGE C;
+
+DO $child_next_rows$
+DECLARE
+    item record;
+    observed boolean[];
+BEGIN
+    ASSERT pg_temp.check_child_next_rows();
+    FOR item IN VALUES
+        ('RETURN EXISTS { RETURN TRUE AS x NEXT RETURN x AS y NEXT RETURN y AS r } AS hit', ARRAY[true]),
+        ('RETURN EXISTS { { RETURN TRUE AS x NEXT YIELD x AS y RETURN y AS r } } AS hit', ARRAY[true]),
+        ('MATCH (n:N) RETURN EXISTS { RETURN n.v AS x NEXT MATCH (m:N)
+            WHERE n.v=x AND m.v=x AND m.v=2 RETURN TRUE AS r } AS hit', ARRAY[false,true]),
+        ('OPTIONAL MATCH (n:Missing) RETURN EXISTS { RETURN n AS x NEXT
+            MATCH (m:N) WHERE x IS NULL AND n IS NULL RETURN * } AS hit', ARRAY[true]),
+        ('OPTIONAL MATCH (n:Missing) RETURN EXISTS { MATCH (z:Missing) RETURN z NEXT
+            MATCH (m:N) WHERE 1/0=0 RETURN TRUE AS r } AS hit', ARRAY[false]),
+        ('RETURN EXISTS { MATCH (z:Missing) RETURN z NEXT RETURN 1/0 AS r } AS hit', ARRAY[false]),
+        ('RETURN EXISTS { RETURN TRUE AS x LIMIT 0 NEXT RETURN 1/0 AS r } AS hit', ARRAY[false]),
+        ('MATCH (n:Missing) RETURN EXISTS { RETURN TRUE AS x NEXT RETURN 1/0 AS r } AS hit', NULL::boolean[])
+    LOOP
+        ASSERT EXISTS (SELECT FROM gql.flag(item.column1) WHERE feature_id='GQ20'), item.column1;
+        SELECT array_agg(hit ORDER BY hit) INTO observed FROM gql.request(item.column1) t(hit boolean);
+        ASSERT observed IS NOT DISTINCT FROM item.column2, item.column1;
+    END LOOP;
+    BEGIN
+        PERFORM FROM gql.request('RETURN EXISTS { MATCH (m:N) RETURN TRUE AS x NEXT RETURN m AS r } AS hit')
+            t(hit boolean);
+        RAISE EXCEPTION 'a private MATCH name crossed NEXT';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n:N) RETURN EXISTS { SELECT TRUE AS n NEXT SELECT n } AS hit')
+            t(hit boolean);
+        RAISE EXCEPTION 'a NEXT column replaced a fixed field';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+END $child_next_rows$;
+
+DO $child_next_diagnostics$
+DECLARE
+    q text;
+    params gql.parameter[] := ARRAY[ROW('page_count', gql.pack_property_scalar(-1))::gql.parameter];
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN EXISTS { MATCH (m:N) RETURN 1/(1-m.v) AS x NEXT MATCH (p:Missing) RETURN TRUE AS r } AS hit',
+        'RETURN EXISTS { MATCH (m:N) RETURN 1/(1-m.v) AS x LIMIT 0 NEXT MATCH (p:Missing) RETURN TRUE AS r } AS hit',
+        'RETURN EXISTS { MATCH (m:N) RETURN 1/(1-m.v) AS x NEXT LIMIT 0 MATCH (p:N) RETURN TRUE AS r } AS hit'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(hit boolean);
+            RAISE EXCEPTION 'skipped a completed NEXT producer in %', q;
+        EXCEPTION WHEN division_by_zero THEN NULL;
+        END;
+    END LOOP;
+    q := 'EXISTS { RETURN TRUE AS x NEXT RETURN x AS y LIMIT $page_count NEXT RETURN y AS r } AS hit';
+    ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (n:Missing) RETURN ' || q, params) t(hit boolean));
+    BEGIN
+        PERFORM FROM gql.request('RETURN ' || q, params) t(hit boolean);
+        RAISE EXCEPTION 'skipped a reached NEXT producer page diagnostic';
+    EXCEPTION WHEN SQLSTATE '22G02' THEN NULL;
+    END;
+END $child_next_diagnostics$;
+
+-- Optional grouped controls. In the 1.0.0 SELECT mode, an alias
+-- inside a grouped EXISTS may still shadow the grouping name.
+CREATE FUNCTION pg_temp.check_grouped_children() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_grouped_children' LANGUAGE C;
+DO $grouped_children$
+DECLARE
+    q text;
+    detail text;
+BEGIN
+    SET LOCAL pg_gql.legacy_select_grouping = on;
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'SELECT EXISTS { RETURN TRUE AS n } AS v, COUNT(*) AS c FROM ctx25 MATCH (n:N) GROUP BY n')
+        t(v boolean,c bigint));
+    SET LOCAL pg_gql.legacy_select_grouping = off;
+    ASSERT pg_temp.check_grouped_children();
+    FOREACH q IN ARRAY ARRAY[
+        'SELECT EXISTS { RETURN TRUE AS n } AS v,COUNT(*) AS c FROM ctx25 MATCH (n:N) GROUP BY n',
+        'SELECT EXISTS { RETURN n } AS v,COUNT(*) AS c FROM ctx25 MATCH (n:Missing) GROUP BY n',
+        'SELECT EXISTS { RETURN n } AS v,COUNT(*) AS c FROM ctx25 OPTIONAL MATCH (n:Missing) GROUP BY n',
+        'SELECT DISTINCT EXISTS { MATCH (m) RETURN EXISTS { RETURN TRUE AS n } AS z } AS v,
+         COUNT(*) AS c FROM ctx25 MATCH (n:N) GROUP BY n',
+        'SELECT EXISTS { RETURN TRUE AS n } AS v,COUNT(*) AS c FROM { SELECT n FROM ctx25 MATCH (n) } GROUP BY n',
+        'SELECT 1=1 AS v,COUNT(*) AS c FROM ctx25 MATCH (n:N) GROUP BY n HAVING EXISTS { RETURN TRUE AS n }',
+        'SELECT 1=1 AS v,COUNT(*) AS c FROM ctx25 MATCH (n:N) GROUP BY () HAVING EXISTS { RETURN TRUE AS n }',
+        'SELECT EXISTS { RETURN TRUE AS n } AS v,COUNT(*) AS c FROM ctx25 MATCH (n)-[e]->{1,2}(m) GROUP BY n',
+        'MATCH (n:N) RETURN EXISTS { RETURN TRUE AS n } AS v,COUNT(*) AS c GROUP BY v',
+        'MATCH (n:N) ORDER BY EXISTS { RETURN TRUE AS n } RETURN TRUE AS v,COUNT(*) AS c GROUP BY v'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean,c bigint);
+            RAISE EXCEPTION 'fixed group name accepted in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLERRM LIKE 'GQL RETURN name % conflicts with a fixed outer binding'
+                   AND detail='Status: error: syntax error or access rule violation',q;
+        END;
+    END LOOP;
+    ASSERT (SELECT count(*)=2 AND bool_and(v AND c=2) FROM gql.request(
+        'SELECT EXISTS { RETURN TRUE AS m } AS v,COUNT(*) AS c FROM ctx25 MATCH (n:N),(m:N)
+         GROUP BY n HAVING EXISTS { RETURN n AS valid }') t(v boolean,c bigint));
+    ASSERT (SELECT count(*)=2 AND bool_and(c=1 AND v) FROM gql.request(
+        'SELECT EXISTS { RETURN TRUE AS n } AS v,COUNT(*) AS c FROM ctx25 MATCH (n:N)
+         GROUP BY () HAVING EXISTS { RETURN TRUE AS ok }') t(v boolean,c bigint));
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'SELECT EXISTS { SELECT n FROM ctx25 MATCH (n:N) } AS v,COUNT(*) AS c
+         FROM ctx25 MATCH (n:N) GROUP BY n') t(v boolean,c bigint));
+    BEGIN
+        PERFORM FROM gql.request('SELECT EXISTS { RETURN m AS ok } AS v,COUNT(*) AS c
+            FROM ctx25 MATCH (n:N),(m:N) GROUP BY n') t(v boolean,c bigint);
+        RAISE EXCEPTION 'ungrouped m was available to a nested SELECT';
+    EXCEPTION WHEN grouping_error THEN NULL;
+    END;
+END $grouped_children$;
+
+-- §§16.3, 20 and 21.2. Check the planned descriptors before SQL
+-- coercion, then exercise both delivery and consumption through NEXT.
+CREATE FUNCTION pg_temp.check_result_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_result_sites' LANGUAGE C;
+DO $result_sites$
+DECLARE
+    q text;
+BEGIN
+    ASSERT pg_temp.check_result_sites();
+    ASSERT (SELECT b AND d IS NULL FROM gql.request(
+        'RETURN $b AS b,$d AS d',
+        ARRAY[ROW('b',gql.pack_property_scalar(true))::gql.parameter,
+              ROW('d',gql.pack_null_parameter('numeric',4))::gql.parameter]) t(b boolean,d numeric));
+    ASSERT (SELECT ok FROM gql.request(
+        'RETURN 1.200 AS a,1e0 AS f NEXT RETURN -a AS m,+f AS p
+         NEXT RETURN m=-1.2 AND p=1e0 AS ok') t(ok boolean));
+    FOREACH q IN ARRAY ARRAY[
+        $q$RETURN UPPER('a\u0000b') AS s NEXT RETURN CHAR_LENGTH(s)=3 AND s='A\u0000B' AS ok$q$,
+        $q$RETURN TRIM('x' FROM 'xa\u0000bx') AS s NEXT RETURN CHAR_LENGTH(s)=3 AS ok$q$,
+        $q$RETURN RIGHT('a\u0000b',2) AS s NEXT RETURN CHAR_LENGTH(s)=2 AS ok$q$,
+        $q$RETURN 'a'||'\u0000b' AS s NEXT RETURN CHAR_LENGTH(s)=3 AS ok$q$,
+        $q$RETURN LEFT('xy',NULL) IS NULL AND TRIM(NULL FROM 'ab') IS NULL AS ok$q$,
+        $q$RETURN NORMALIZE(NULL,NFC) IS NULL AND LOWER(NULL) IS NULL AS ok$q$
+    ] LOOP
+        ASSERT (SELECT ok FROM gql.request(q) t(ok boolean)),q;
+    END LOOP;
+END $result_sites$;
+
+-- §20.4 SR 3. A typed NULL keeps its parameter value type in a
+-- string operand. A plain SQL NULL uses the legacy host convention.
+DO $parameter_null_type_boundary$
+DECLARE
+    plain constant gql.parameter[] := ARRAY[ROW('p',NULL)::gql.parameter];
+    bool_null constant gql.parameter[] := ARRAY[
+        ROW('p',gql.pack_null_parameter('boolean'))::gql.parameter];
+    string_null constant gql.parameter[] := ARRAY[
+        ROW('p',gql.pack_null_parameter('text'))::gql.parameter];
+    projection constant text := 'RETURN $p AS v';
+    string_operand constant text := 'RETURN CHAR_LENGTH($p) AS v';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(projection));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(string_operand));
+    ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL)
+        FROM gql.request(projection,plain) t(v boolean));
+    ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL)
+        FROM gql.request(projection,bool_null) t(v boolean));
+    ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL)
+        FROM gql.request(projection,string_null) t(v gql.property_scalar));
+    ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL)
+        FROM gql.request(string_operand,plain) t(v integer));
+    ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL)
+        FROM gql.request(string_operand,string_null) t(v integer));
+    BEGIN
+        PERFORM FROM gql.request(string_operand,bool_null) t(v integer);
+        RAISE EXCEPTION 'CHAR_LENGTH accepted a parameter with Boolean PVT';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        NULL;
+    END;
+END $parameter_null_type_boundary$;
+
+-- §§20.4 SR 3, 5.3.2.3 and 5.3.2.4. The supplied parameter type
+-- applies to a string operand before the CASE branch is selected.
+DO $parameter_annotation_branch$
+DECLARE
+    item record;
+    q text;
+    result text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        (FALSE,gql.pack_property_scalar(convert_to('fox','UTF8')),TRUE,'keep'::text),
+        (TRUE,gql.pack_property_scalar(convert_to('fox','UTF8')),TRUE,'FOX'),
+        (TRUE,gql.pack_null_parameter('text'),TRUE,NULL),
+        (FALSE,gql.pack_property_scalar(TRUE),FALSE,NULL),
+        (TRUE,gql.pack_property_scalar(TRUE),FALSE,NULL),
+        (FALSE,gql.pack_null_parameter('boolean'),FALSE,NULL)
+    ) AS cases(take_branch,payload,valid,expected)
+    LOOP
+        q := format('RETURN CASE WHEN %s THEN UPPER($p) ELSE ''keep'' END AS v',
+                    CASE WHEN item.take_branch THEN 'TRUE' ELSE 'FALSE' END);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            SELECT convert_from((gql.unpack_property_scalar(v)).utf8,'UTF8') INTO STRICT result
+            FROM gql.request(q,ARRAY[ROW('p',item.payload)::gql.parameter]) t(v gql.property_scalar);
+            ASSERT item.valid AND result IS NOT DISTINCT FROM item.expected,q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT NOT item.valid,q;
+        END;
+    END LOOP;
+END $parameter_annotation_branch$;
+
+-- §§5.3.1, 20.7 SR1(b), and 24.3. The implicit NULLIF comparison
+-- is evaluated only when its branch is reached.
+DO $nullif_implicit_comparison$
+DECLARE
+    q text;
+    trial record;
+    code text;
+    detail text;
+    args constant gql.parameter[] := ARRAY[
+        ROW('b',gql.pack_null_parameter('boolean'))::gql.parameter,
+        ROW('s',gql.pack_null_parameter('text'))::gql.parameter];
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN CASE WHEN TRUE THEN TRUE ELSE NULLIF(TRUE,''fox'') END AS ok',
+        'RETURN CASE WHEN FALSE THEN NULLIF(''fox'',TRUE) IS NULL ELSE TRUE END AS ok',
+        'RETURN NULLIF(TRUE,FALSE) IS TRUE AND NULLIF(TRUE,TRUE) IS NULL AS ok',
+        'RETURN NULLIF(''fox'',''wolf'')=''fox'' AND NULLIF(''fox'',''fox'') IS NULL AS ok',
+        'RETURN NULLIF($b,''fox'') IS NULL AND NULLIF(TRUE,$s) IS TRUE AS ok',
+        'RETURN NULLIF($s,TRUE) IS NULL AND NULLIF(''fox'',$b)=''fox'' AS ok'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT ok IS TRUE FROM gql.request(q,args) t(ok boolean)),q;
+    END LOOP;
+    FOR trial IN SELECT * FROM (VALUES
+        ('RETURN NULLIF(TRUE,''fox'') IS NULL AS ok','22G04',NULL),
+        ('RETURN NULLIF(''fox'',TRUE) IS NULL AS ok','22G04',NULL),
+        ('RETURN CASE WHEN TRUE THEN TRUE ELSE TRUE = ''fox'' END AS ok','42000','GA04'),
+        ('RETURN CASE TRUE WHEN ''fox'' THEN FALSE ELSE TRUE END AS ok','42000','GA04')
+    ) AS cases(statement,sqlstate,feature) LOOP
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(trial.statement))
+            = array_remove(ARRAY[trial.feature],NULL),trial.statement;
+        BEGIN
+            PERFORM FROM gql.request(trial.statement) t(ok boolean);
+            RAISE EXCEPTION 'expected % in %',trial.sqlstate,trial.statement;
+        EXCEPTION WHEN SQLSTATE '22G04' OR SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS code = RETURNED_SQLSTATE, detail = PG_EXCEPTION_DETAIL;
+            ASSERT code = trial.sqlstate,trial.statement || ': ' || code;
+            IF code = '22G04' THEN
+                ASSERT detail = 'Status: error: data exception - values not comparable',trial.statement;
+            END IF;
+        END;
+    END LOOP;
+END $nullif_implicit_comparison$;
+
+-- §§20.21 SR 2, 20.22 GR 5. A field keeps its own integer range,
+-- including through ABS and extrema. A CASE (including NULLIF) or
+-- dyadic expression combines exact numbers at general precision.
+DO $factor_domains$
+DECLARE
+    typ text;
+    floor_value numeric;
+    head text;
+    expr text;
+    q text;
+BEGIN
+    FOR typ, floor_value IN VALUES ('INT8',-128), ('INT16',-32768),
+        ('INT32',-2147483648), ('INT64',-9223372036854775808)
+    LOOP
+        head := format('LET x TYPED RECORD {v %s} = {v:%s} RETURN ', typ, floor_value);
+        FOREACH expr IN ARRAY ARRAY[
+            '-x.v', 'ABS(x.v)', 'ABS(ABS(x.v))', 'ABS(+x.v)',
+            'ABS(CAST(' || floor_value || ' AS ' || typ || '))',
+            '-{z:CAST(' || floor_value || ' AS ' || typ || ')}.z',
+            'x.v AS a NEXT RETURN ABS(a)', 'MIN(x.v) AS a NEXT RETURN -a',
+            'MAX(x.v) AS a NEXT RETURN ABS(a)'
+        ] LOOP
+            q := head || expr || '=0 AS ok';
+            BEGIN
+                PERFORM FROM gql.request(q) t(ok boolean);
+                RAISE EXCEPTION 'missed integer overflow in %', q;
+            EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
+            END;
+        END LOOP;
+        FOREACH expr IN ARRAY ARRAY[
+            'NULLIF(x.v,0)', 'COALESCE(x.v,x.v)', 'CASE WHEN TRUE THEN x.v END',
+            'CASE 1 WHEN 1 THEN x.v ELSE x.v END', 'x.v+0'
+        ] LOOP
+            q := head || expr || ' AS y NEXT RETURN y AS z NEXT RETURN -z=' ||
+                 (-floor_value) || ' AND ABS(z)=' || (-floor_value) || ' AS ok';
+            ASSERT (SELECT ok FROM gql.request(q) t(ok boolean)),q;
+        END LOOP;
+        q := head || 'CASE WHEN TRUE THEN 7 ELSE ABS(x.v) END = 7 AS ok';
+        ASSERT (SELECT ok FROM gql.request(q) t(ok boolean)),q;
+    END LOOP;
+    ASSERT (SELECT ok FROM gql.request(
+        'LET x TYPED RECORD {v INT8}={v:-127} RETURN ABS(x.v)=127 AND -x.v=127 AS ok') t(ok boolean));
+    ASSERT (SELECT ok FROM gql.request(
+        'RETURN ABS(CAST(NULL AS INT8)) IS NULL AND ABS(CAST(255 AS UINT8))=255 AS ok') t(ok boolean));
+    BEGIN
+        PERFORM FROM gql.request('LET x TYPED RECORD {v UINT8}={v:1} RETURN -ABS(x.v)=0 AS ok') t(ok boolean);
+        RAISE EXCEPTION 'unsigned ABS lost its domain';
+    EXCEPTION WHEN numeric_value_out_of_range THEN NULL;
+    END;
+    -- An unselected overflow cannot poison the widened output.
+    ASSERT (SELECT ok FROM gql.request(
+        'LET x TYPED RECORD {v INT8}={v:-128} RETURN CASE WHEN TRUE THEN x.v ELSE ABS(x.v) END AS v
+         NEXT RETURN ABS(v)=128 AS ok') t(ok boolean));
+    ASSERT (SELECT ok FROM gql.request(
+        'LET x TYPED RECORD {v INT8}={v:-128} RETURN NULLIF(x.v,x.v) AS v
+         NEXT RETURN ABS(v) IS NULL AS ok') t(ok boolean));
+    q := 'RETURN ' || repeat('ABS(',28) || 'CAST(-127 AS INT8)' || repeat(')',28) || '=127 AS ok';
+    ASSERT (SELECT ok FROM gql.request(q) t(ok boolean)),q;
+END $factor_domains$;
+
+-- §§16.3, 22.6 and 22.13. Keep both complete operands separate
+-- from the child record used to evaluate the local candidate.
+CREATE FUNCTION pg_temp.check_pattern_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_pattern_sites' LANGUAGE C;
+BEGIN;
+DO $pattern_sites$
+DECLARE
+    stmt text;
+    pattern text;
+    cond text;
+    expected integer;
+BEGIN
+    ASSERT pg_temp.check_pattern_sites();
+    FOR stmt,expected IN VALUES
+        ('MATCH () WHERE EXISTS { RETURN TRUE AS t } RETURN TRUE AS b',2),
+        ('MATCH (x:N),(y:N) MATCH (y),(x) WHERE EXISTS { RETURN x AS t } RETURN TRUE AS b',4),
+        ('MATCH (x:N),(f:N) RETURN EXISTS { MATCH (y:N),(p:N) ORDER BY y.v MATCH (x),(y),(z)
+            WHERE EXISTS { RETURN x.v+z.v AS k } RETURN z } AS b',4),
+        ('MATCH (n:N) RETURN EXISTS { OPTIONAL MATCH (n:Missing)
+            MATCH (m:N) WHERE EXISTS { RETURN n AS z } RETURN m } AS b',2),
+        ('MATCH (x:N) MATCH (x:Missing) WHERE EXISTS { RETURN x AS k } RETURN TRUE AS b',0)
+    LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+        ASSERT (SELECT count(*)=expected AND coalesce(bool_and(b),true)
+                FROM gql.request(stmt) t(b boolean)),stmt;
+    END LOOP;
+    PERFORM gql.request('INSERT (:A {b:TRUE,v:1})-[:E {b:TRUE,v:1}]->(:A {b:TRUE,v:1})');
+    FOR pattern,expected IN VALUES
+        ('(x:A%s)',2), ('(z:A)<-[x:E%s]-(w:A)',1),
+        ('(z:A)-[x:E%s]->(w:A)',1), ('(z:A)-[x:E%s]-(w:A)',2)
+    LOOP
+        FOREACH cond IN ARRAY ARRAY[
+            ' WHERE EXISTS { RETURN TRUE AS x }',
+            ' WHERE x.b = (EXISTS { RETURN TRUE AS t })',
+            ' {b: EXISTS { RETURN TRUE AS t }}',
+            ' {v:1,b: EXISTS { RETURN x AS t }}']
+        LOOP
+            stmt := 'MATCH '||format(pattern,cond)||' RETURN TRUE AS b';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+            ASSERT (SELECT count(*)=expected AND bool_and(b)
+                    FROM gql.request(stmt) t(b boolean)),stmt;
+        END LOOP;
+        FOREACH cond IN ARRAY ARRAY[
+            ' WHERE x.b = (EXISTS { RETURN TRUE AS x })',
+            ' {b: EXISTS { RETURN TRUE AS x }}',
+            ' {v:1,b: EXISTS { RETURN EXISTS { RETURN TRUE AS x } AS t }}']
+        LOOP
+            stmt := 'MATCH '||format(pattern,cond)||' RETURN TRUE AS b';
+            BEGIN
+                PERFORM FROM gql.request(stmt) t(b boolean);
+                RAISE EXCEPTION 'missing property owner in %',stmt;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM LIKE '%"x" conflicts with a fixed outer binding%',SQLERRM;
+            END;
+        END LOOP;
+    END LOOP;
+    -- An anonymous property owner introduces no visible x.
+    ASSERT (SELECT count(*)=2 FROM gql.request(
+        'MATCH (:A {b: EXISTS { RETURN TRUE AS x }}) RETURN TRUE AS b') t(b boolean));
+END $pattern_sites$;
+ROLLBACK;
+
+-- §4.8.2 and §16.3 GR 6 d). An unreferenced overlap disappears
+-- only inside the candidate. The caller keeps every original field.
+DO $child_overrides$
+DECLARE
+    q text;
+    expected int;
+    hits int;
+    name text;
+BEGIN
+    FOR q,expected,hits IN VALUES
+        ('MATCH (x:N) MATCH (x:N) WHERE EXISTS { RETURN TRUE AS x } RETURN x.v=1 AS b',2,1),
+        ('MATCH (x:N) OPTIONAL MATCH (x:Missing) WHERE EXISTS { RETURN TRUE AS x }
+          RETURN x.v=1 AS b',2,1),
+        ('MATCH (x:N),(p:N) MATCH (x:N WHERE EXISTS { RETURN TRUE AS x })
+          MATCH (p:N) RETURN x IS NOT NULL AS b',4,4),
+        ('MATCH (x:N),(f:N) RETURN EXISTS { MATCH (y:N),(p:N) ORDER BY y MATCH (x),(y),(z)
+          WHERE EXISTS { RETURN TRUE AS x,TRUE AS y } RETURN z } AS b',4,4),
+        ('MATCH (x:N) RETURN EXISTS { MATCH (x:N WHERE EXISTS { RETURN TRUE AS x })
+          RETURN x AS inner_node } AS b',2,2)
+    LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT count(*)=expected AND count(*) FILTER (WHERE b)=hits
+                FROM gql.request(q) t(b boolean)),q;
+    END LOOP;
+    FOR q,name IN VALUES
+        ('MATCH (x:N),(f:N) RETURN EXISTS { MATCH (y:N),(p:N) ORDER BY y MATCH (x),(y),(z)
+          WHERE EXISTS { RETURN TRUE AS f } RETURN z } AS b','f'),
+        ('MATCH (x:N),(f:N) RETURN EXISTS { MATCH (y:N),(p:N) ORDER BY y MATCH (x),(y),(z)
+          WHERE EXISTS { RETURN TRUE AS p } RETURN z } AS b','p'),
+        ('MATCH (x:N) MATCH (x:N) WHERE EXISTS { RETURN TRUE AS x }
+          MATCH (m:N) WHERE EXISTS { RETURN TRUE AS x } RETURN TRUE AS b','x'),
+        ('MATCH (x:N) MATCH (x:N) WHERE EXISTS { RETURN TRUE AS x }
+          ORDER BY EXISTS { RETURN TRUE AS x } RETURN TRUE AS b','x'),
+        ('MATCH (x:N) MATCH (x:N) WHERE EXISTS { RETURN TRUE AS x }
+          RETURN EXISTS { RETURN TRUE AS x } AS b','x'),
+        ('MATCH (x:N) RETURN EXISTS { MATCH (x:N) WHERE EXISTS { RETURN TRUE AS x }
+          RETURN TRUE AS t } AND EXISTS { RETURN TRUE AS x } AS b','x')
+    LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            PERFORM FROM gql.request(q) t(b boolean);
+            RAISE EXCEPTION 'child hid a caller field in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM=format('GQL RETURN name "%s" conflicts with a fixed outer binding',name),q;
+        END;
+    END LOOP;
+    PERFORM gql.request('CREATE GRAPH edge_override ANY');
+    PERFORM gql.request('USE edge_override INSERT (:A)-[:E]->(:B)');
+    PERFORM gql.request('SESSION SET GRAPH edge_override');
+    q := 'MATCH ()-[e:E]->() MATCH ()-[e:E WHERE EXISTS { RETURN TRUE AS e }]->()
+          RETURN e IS NOT NULL AS b';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(b) FROM gql.request(q) t(b boolean));
+    PERFORM gql.request('SESSION SET GRAPH ctx25');
+    PERFORM gql.request('DROP GRAPH edge_override');
+END $child_overrides$;
+
+-- §§14.4 and 16.3. A later required pattern narrows a shared
+-- reference. An unbound OPTIONAL row cannot match a material node.
+DO $pattern_boundaries$
+DECLARE
+    stmt text;
+    expected integer;
+BEGIN
+    FOR stmt,expected IN VALUES
+        ('OPTIONAL MATCH (n:N) ORDER BY n MATCH (n:N)
+          WHERE EXISTS { RETURN n AS t } RETURN n IS NOT NULL AS b',2),
+        ('OPTIONAL MATCH (n:Missing) ORDER BY n MATCH (n:N)
+          WHERE EXISTS { RETURN n AS t } RETURN n IS NOT NULL AS b',0),
+        ('OPTIONAL MATCH (x:N),(f:N) RETURN EXISTS {
+            OPTIONAL MATCH (x:N),(z:N),(a:N) ORDER BY z MATCH (x:N),(a:N)
+            WHERE EXISTS { RETURN x AS t } RETURN z,a } AS b',4),
+        ('OPTIONAL MATCH (n:N) ORDER BY n' || repeat(' MATCH (n:N)',129) ||
+            ' RETURN n IS NOT NULL AS b',2)
+    LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+        ASSERT (SELECT count(*)=expected AND coalesce(bool_and(b),true)
+                FROM gql.request(stmt) t(b boolean)),stmt;
+    END LOOP;
+END $pattern_boundaries$;
+
+-- A present row with a null binding still evaluates local conditions
+-- before joining. An empty table contributes no comparisons at all.
+DO $pattern_candidate_order$
+DECLARE
+    stmt text;
+BEGIN
+    FOR stmt IN VALUES
+        ('OPTIONAL MATCH (n:Missing) ORDER BY n MATCH (n:N)
+          WHERE n.v=TRUE RETURN TRUE AS b'),
+        ('OPTIONAL MATCH (n:Missing) RETURN EXISTS {
+            MATCH (n:N) WHERE n.v=TRUE RETURN TRUE AS t } AS b'),
+        ('OPTIONAL MATCH (n:Missing) RETURN EXISTS {
+            OPTIONAL MATCH (n:Missing) MATCH (n:N) WHERE n.v=TRUE RETURN TRUE AS t } AS b')
+    LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+        BEGIN
+            PERFORM FROM gql.request(stmt) t(b boolean);
+            RAISE EXCEPTION 'suppressed a reached local comparison in %',stmt;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+        ASSERT NOT EXISTS (SELECT FROM gql.request(substr(stmt,length('OPTIONAL ')+1)) t(b boolean)),stmt;
+    END LOOP;
+    FOR stmt IN VALUES
+        ('OPTIONAL MATCH (n:Missing) ORDER BY n MATCH ()-[n]->() RETURN TRUE AS b'),
+        ('OPTIONAL MATCH (n:Missing) RETURN EXISTS { MATCH ()-[n]->() RETURN TRUE AS t } AS b')
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(stmt) t(b boolean);
+            RAISE EXCEPTION 'accepted a node as an edge in %',stmt;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+END $pattern_candidate_order$;
+
+-- §§4.8.1–2. Check the boundaries before, between and after the
+-- simple statements of a child with one inherited field.
+-- §4.8.1. A catalog statement has an omitted result. An ordered
+-- query with no matching rows still publishes its table heading.
+CREATE FUNCTION pg_temp.check_statement_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_statement_sites' LANGUAGE C;
+DO $statement_sites$
+BEGIN
+    ASSERT pg_temp.check_statement_sites();
+    PERFORM gql.request('CREATE GRAPH site72 ANY DROP GRAPH site72');
+    ASSERT NOT EXISTS (SELECT FROM gql.request(
+        'MATCH (n:N) WHERE FALSE RETURN n.v AS x ORDER BY x') t(x gql.property_scalar));
+    ASSERT (SELECT count(*)=2 FROM gql.request(
+        'MATCH (n:N) RETURN n.v AS x ORDER BY x') t(x gql.property_scalar));
+END $statement_sites$;
+
+CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_boolean_sites' LANGUAGE C;
+DO $boolean_sites$
+DECLARE
+    q text := 'MATCH (n:N) RETURN n IS NULL OR UNKNOWN AS x, UNKNOWN AND n IS NOT NULL AS y';
+BEGIN
+    ASSERT pg_temp.check_boolean_sites();
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT (SELECT count(*)=2 AND count(x)=0 AND count(y)=0
+            FROM gql.request(q) t(x boolean,y boolean));
+END $boolean_sites$;
+
+-- §20.1 SR 1. An operand can be NULL while its enclosing expression
+-- has a regular result. Empty constructors also produce real values.
+CREATE FUNCTION pg_temp.check_value_expression_types() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_value_expression_types' LANGUAGE C;
+DO $value_expression_types$
+DECLARE
+    q text := 'RETURN NULL IS NULL AS a, (NULL = TRUE) IS UNKNOWN AS b,
+        (CASE WHEN TRUE THEN NULL ELSE FALSE END) IS NULL AS c';
+BEGIN
+    ASSERT pg_temp.check_value_expression_types();
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(a AND b AND c) FROM gql.request(q)
+        t(a boolean,b boolean,c boolean)),q;
+    q := 'RETURN CASE WHEN FALSE THEN NULL WHEN TRUE THEN FALSE END AS branch';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(branch IS FALSE)
+        FROM gql.request(q) t(branch boolean)),q;
+    q := 'RETURN COALESCE(NULL, UNKNOWN, FALSE, TRUE) AS chosen,
+                 COALESCE(NULL, UNKNOWN, NULL) AS absent';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(chosen IS FALSE AND absent IS UNKNOWN)
+        FROM gql.request(q) t(chosen boolean,absent boolean)),q;
+    q := 'MATCH (:Missing) ' || q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(chosen boolean,absent boolean)),q;
+    q := 'MATCH (n:N)
+        WHERE (CASE WHEN n.v=1 THEN NULL ELSE FALSE END) IS UNKNOWN
+            AND (NULL = TRUE) IS UNKNOWN
+        RETURN TRUE AS hit';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(hit) FROM gql.request(q) t(hit boolean)),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(rec='{}'::jsonb AND xs='[]'::jsonb
+               AND obj='[{"item":null}]'::jsonb)
+        FROM gql.request('RETURN RECORD {} AS rec, [] AS xs, TABLE { RETURN NULL AS item } AS obj')
+        t(rec jsonb,xs jsonb,obj jsonb));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(
+        'MATCH (n:N) WHERE FALSE RETURN NULL AS absent,
+         CASE WHEN FALSE THEN NULL WHEN TRUE THEN FALSE END AS branch') t(absent boolean,branch boolean));
+END $value_expression_types$;
+
+CREATE FUNCTION pg_temp.check_predicate_inheritance() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_predicate_inheritance' LANGUAGE C;
+
+-- A null test gives a regular Boolean result, even though the unary
+-- <predicate> and <boolean primary> declare no independent outputs.
+DO $predicate_inheritance$
+DECLARE
+    q text := 'OPTIONAL MATCH (n:Missing) RETURN EXISTS { MATCH (m:N)
+        WHERE n IS NULL AND NOT (m IS NULL) RETURN n IS NULL AS outer_null } AS hit';
+BEGIN
+    ASSERT pg_temp.check_predicate_inheritance();
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT hit IS TRUE FROM gql.request(q) t(hit boolean)),q;
+    q := replace(q,'NOT (m IS NULL)','(m IS NULL)');
+    ASSERT (SELECT hit IS FALSE FROM gql.request(q) t(hit boolean)),q;
+    q := 'MATCH (n:N) WHERE UNKNOWN RETURN n AS r';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(r gql.typed_node_value)),q;
+END $predicate_inheritance$;
+
+CREATE FUNCTION pg_temp.check_sort_inheritance() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_sort_inheritance' LANGUAGE C;
+DO $sort_inheritance$
+DECLARE
+    q text := 'MATCH (n:N) RETURN EXISTS { MATCH (m:N)
+        ORDER BY EXISTS { RETURN COUNT(m) AS v },
+        EXISTS { RETURN COUNT(n) AS v } DESC RETURN UNKNOWN AS z } AS hit';
+BEGIN
+    ASSERT pg_temp.check_sort_inheritance();
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT (SELECT count(*)=2 AND bool_and(hit IS TRUE) FROM gql.request(q) t(hit boolean));
+    ASSERT (SELECT count(*)=2 AND bool_and(hit IS TRUE)
+            FROM gql.request(replace(q, 'AS v },', 'AS v } ASC,')) t(hit boolean));
+    -- The first key ties. The second correlated key must decide the page.
+    q := 'MATCH (n:N) ORDER BY EXISTS { RETURN COUNT(n) AS v },
+          EXISTS { MATCH (m:N) WHERE m=n AND m.v=1 RETURN m } DESC
+          LIMIT 1 RETURN n.v=1 AS ok';
+    ASSERT (SELECT ok FROM gql.request(q) t(ok boolean));
+    ASSERT (SELECT ok FROM gql.request(replace(q, 'AS v },', 'AS v } ASC,')) t(ok boolean));
+    ASSERT (SELECT NOT ok FROM gql.request(replace(q, ' DESC', ' ASC')) t(ok boolean));
+END $sort_inheritance$;
+
+-- §16.17 SR5. Project both declared keys before terminal ORDER BY.
+-- The second key orders peers of the first key, including FALSE rows.
+BEGIN;
+DO $nullable_sort_keys$
+DECLARE
+    q text;
+    quantifier text;
+    flags boolean[];
+    labels text[];
+BEGIN
+    PERFORM gql.request($gql$INSERT (:BoolStringSort184 {mark:FALSE,word:'fox'}),
+        (:BoolStringSort184 {mark:FALSE,word:'owl'}),
+        (:BoolStringSort184 {mark:TRUE,word:'fox'}),(:BoolStringSort184)$gql$);
+    FOREACH quantifier IN ARRAY ARRAY['','DISTINCT '] LOOP
+        q := 'MATCH (n:BoolStringSort184) RETURN '||quantifier||
+            'CASE WHEN n.mark IS NULL THEN NULL WHEN n.mark IS TRUE THEN TRUE ELSE FALSE END AS flag,
+             CASE WHEN n.word IS NULL THEN NULL WHEN n.word=''owl'' THEN ''OWL'' ELSE ''FOX'' END AS label_word
+             ORDER BY flag,label_word DESC';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        SELECT array_agg(flag ORDER BY pos),array_agg(label_word ORDER BY pos)
+          INTO flags,labels
+          FROM ROWS FROM (gql.request(q) AS (flag boolean,label_word text))
+              WITH ORDINALITY t(flag,label_word,pos);
+        ASSERT flags IS NOT DISTINCT FROM ARRAY[false,false,true,NULL]
+            AND labels IS NOT DISTINCT FROM ARRAY['OWL','FOX','FOX',NULL],q;
+        q := replace(q,':BoolStringSort184)',':NoBoolStringSort184)');
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(flag boolean,label_word text)),q;
+    END LOOP;
+END $nullable_sort_keys$;
+ROLLBACK;
+
+CREATE FUNCTION pg_temp.check_simple_match_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_simple_match_sites' LANGUAGE C;
+DO $simple_match_sites$
+DECLARE
+    q text := 'MATCH (n:N) RETURN EXISTS { MATCH (m:N) WHERE n=m RETURN UNKNOWN AS v } AS hit,
+                  EXISTS { MATCH (m:N) WHERE n=m AND FALSE RETURN UNKNOWN AS v } AS miss';
+BEGIN
+    ASSERT pg_temp.check_simple_match_sites();
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT (SELECT count(*)=2 AND bool_and(hit IS TRUE AND miss IS FALSE)
+            FROM gql.request(q) t(hit boolean,miss boolean));
+END $simple_match_sites$;
+
+CREATE FUNCTION pg_temp.check_inherited_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_inherited_sites' LANGUAGE C;
+DO $inherited_sites$
+BEGIN
+    ASSERT pg_temp.check_inherited_sites();
+    ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(
+        'MATCH (n:N) RETURN EXISTS { ORDER BY n.v MATCH (m:N) ORDER BY m.v
+           RETURN m AS v ORDER BY v } AS hit') t(hit boolean));
+END $inherited_sites$;
+
+CREATE FUNCTION pg_temp.check_nested_optional_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_nested_optional_sites' LANGUAGE C;
+DO $nested_optional_sites$
+DECLARE
+    nested text;
+    q text;
+BEGIN
+    ASSERT pg_temp.check_nested_optional_sites();
+    FOREACH nested IN ARRAY ARRAY['%s','{ %s }'] LOOP
+        q := 'MATCH (n:N) RETURN EXISTS { '||
+             format(nested,'MATCH (l:N) WHERE l=n ORDER BY l.v
+                 OPTIONAL MATCH (m:N) WHERE l=m AND n.v=1
+                 ORDER BY m.v MATCH (m) RETURN UNKNOWN AS z ORDER BY z')||
+             ' } AS hit, n.v=1 AS is_first';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT array_agg(hit ORDER BY is_first DESC)=ARRAY[true,false]
+                FROM gql.request(q) t(hit boolean,is_first boolean)),q;
+        q := replace(q,'MATCH (m) RETURN','RETURN');
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT array_agg(hit ORDER BY is_first DESC)=ARRAY[true,true]
+                FROM gql.request(q) t(hit boolean,is_first boolean)),q;
+    END LOOP;
+END $nested_optional_sites$;
+
+CREATE FUNCTION pg_temp.check_aggregate_contexts() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_aggregate_contexts' LANGUAGE C;
+DO $aggregate_contexts$
+DECLARE
+    op text;
+    q text;
+BEGIN
+    ASSERT pg_temp.check_aggregate_contexts();
+    FOREACH op IN ARRAY ARRAY['COUNT','MIN','MAX','SUM','AVG'] LOOP
+        q := format('MATCH (n:N) RETURN EXISTS { OPTIONAL MATCH (m:N) ORDER BY m.v
+            RETURN %1$s(CASE WHEN n.v=m.v THEN NULL ELSE 1 END) AS x,
+                   %1$s(1)*%1$s(1) AS y,COUNT(*) AS k } AS hit',op);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean)),q;
+    END LOOP;
+END $aggregate_contexts$;
+
+
+-- §14.3 SR 3-6. Nested specifications carry the same fixed record
+-- and unit table through each wrapper, including empty MATCH results.
+CREATE FUNCTION pg_temp.check_linear_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_linear_sites' LANGUAGE C;
+DO $linear_sites$
+DECLARE
+    stmt text;
+    expected integer;
+BEGIN
+    ASSERT pg_temp.check_linear_sites();
+    FOR stmt,expected IN VALUES
+        ('{ { ORDER BY TRUE RETURN TRUE AS b } }',1),
+        ('{ { MATCH (n:N) ORDER BY n.v ORDER BY n.v MATCH (m:N) WHERE n=m RETURN TRUE AS b ORDER BY b } }',2),
+        ('MATCH (n:N) RETURN EXISTS { { { RETURN n AS z } } } AS b',2),
+        ('MATCH (n:N) RETURN EXISTS { { ORDER BY TRUE ORDER BY FALSE MATCH (n),(m:N)
+            ORDER BY m.v ORDER BY m.v MATCH (r:N) ORDER BY r.v RETURN m AS z ORDER BY z } } AS b',2)
+    LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+        ASSERT (SELECT count(*)=expected AND bool_and(b) FROM gql.request(stmt) t(b boolean)),stmt;
+    END LOOP;
+    ASSERT (SELECT count(*)=2 AND NOT bool_or(b) FROM gql.request(
+        'MATCH (n:N) RETURN EXISTS { { MATCH (m:Missing) ORDER BY m.v
+            MATCH (r:N) RETURN m AS z ORDER BY z } } AS b') t(b boolean));
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n:N) RETURN EXISTS { { ORDER BY TRUE MATCH (m:N)
+            ORDER BY m.v MATCH (r:N) RETURN r AS n } } AS b') t(b boolean);
+        RAISE EXCEPTION 'nested RETURN lost the fixed incoming name';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM LIKE 'GQL RETURN name % conflicts with a fixed outer binding';
+    END;
+END $linear_sites$;
+
+-- §19.4 GR 1. A child with a successful witness must still finish
+-- its predicates. Exercise both possible failing values so the
+-- test does not depend on the physical scan order of the two nodes.
+DO $existential_completion$
+DECLARE
+    q text;
+    template text;
+    bad int;
+BEGIN
+    PERFORM gql.request('INSERT (:S),(:T {w:1}),(:T {w:TRUE})');
+    FOREACH template IN ARRAY ARRAY[
+        'MATCH (m:N) WHERE @ RETURN DISTINCT TRUE AS b',
+        'RETURN EXISTS { (m:N) WHERE @ } AS b',
+        'RETURN EXISTS ((m:N) WHERE @) AS b',
+        'RETURN EXISTS { MATCH (m:N) WHERE @ RETURN DISTINCT TRUE AS k } AS b',
+        'RETURN EXISTS { MATCH (m:N WHERE @) RETURN DISTINCT NULL AS k } AS b',
+        'RETURN EXISTS { OPTIONAL MATCH (m:N) WHERE @ RETURN DISTINCT FALSE AS k } AS b',
+        'RETURN EXISTS { MATCH (z:S) MATCH (m:N) WHERE @ RETURN DISTINCT TRUE AS k } AS b',
+        'RETURN EXISTS { MATCH (m:N) WHERE @ MATCH (z:S) RETURN DISTINCT FALSE AS k } AS b',
+        'RETURN EXISTS { MATCH (m:N)'||repeat(',(:S)',127)||
+            ' WHERE @ RETURN DISTINCT TRUE AS k } AS b',
+        'RETURN EXISTS { '||repeat('MATCH (z:S) ',128)||
+            'MATCH (m:N) WHERE @ RETURN DISTINCT TRUE AS k } AS b',
+        'RETURN COALESCE('||repeat('NULLIF(EXISTS { RETURN TRUE AS t },TRUE),',520)||
+            'EXISTS { MATCH (m:N) WHERE @ RETURN DISTINCT TRUE AS k }) AS b'
+    ] LOOP
+        FOR bad IN 1..2 LOOP
+            q := replace(template,'@',format('EXISTS { RETURN 1/(%s-m.v) AS x }',bad));
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(b boolean);
+                RAISE EXCEPTION 'EXISTS skipped a failed candidate in %',q;
+            EXCEPTION WHEN division_by_zero THEN NULL;
+            END;
+        END LOOP;
+    END LOOP;
+    q := 'RETURN EXISTS { MATCH (m:T) WHERE m.w=1 RETURN DISTINCT FALSE AS k } AS b';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    BEGIN
+        PERFORM FROM gql.request(q) t(b boolean);
+        RAISE EXCEPTION 'EXISTS skipped a non-comparable value';
+    EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+    END;
+    -- A false or missing value in a surviving row is still a witness.
+    -- An empty input and an unselected branch must not reach an error.
+    FOR q IN VALUES
+        ('RETURN EXISTS { MATCH (m:N) WHERE m.v=1 RETURN DISTINCT FALSE AS k } AS b'),
+        ('RETURN EXISTS { MATCH (m:N) WHERE m.v>0 RETURN DISTINCT * } AS b'),
+        ('RETURN EXISTS { MATCH (m:N) WHERE m.v>0 ORDER BY m.v RETURN DISTINCT m.v AS k } AS b'),
+        ('RETURN NOT EXISTS { MATCH (m:N) WHERE m.v>0 MATCH (:Missing) RETURN DISTINCT TRUE AS k } AS b'),
+        ('RETURN EXISTS { OPTIONAL MATCH (m:N) WHERE m.v=3 RETURN DISTINCT NULL AS k } AS b'),
+        ('RETURN NOT EXISTS { MATCH (m:Missing) WHERE 1/0=0 RETURN DISTINCT TRUE AS k } AS b'),
+        ('RETURN CASE WHEN TRUE THEN TRUE ELSE EXISTS {
+            MATCH (m:N) WHERE 1/(2-m.v)>0 RETURN DISTINCT TRUE AS k } END AS b')
+    LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT b FROM gql.request(q) t(b boolean)),q;
+    END LOOP;
+END $existential_completion$;
+
+-- §4.7.6. A caught error in an inner execution must leave no current
+-- dispatch in the next request. Exercise inline and outlined children.
+DO $current_frame$
+DECLARE
+    depth int;
+    q text;
+    arg int;
+BEGIN
+    FOREACH depth IN ARRAY ARRAY[0,67,520] LOOP
+        q := 'RETURN COALESCE('||
+             repeat('NULLIF(EXISTS { RETURN TRUE AS k },TRUE),',depth)||
+             'EXISTS { MATCH (m:N) WHERE EXISTS { RETURN 1/($d-m.v) AS x }
+                       RETURN DISTINCT TRUE AS k }, FALSE) AS b';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        FOREACH arg IN ARRAY ARRAY[1,3,2,4] LOOP
+            BEGIN
+                ASSERT (SELECT b FROM gql.request(q,ARRAY[ROW('d',gql.pack_exact_scalar(arg::numeric))::gql.parameter]) t(b boolean)),q;
+                ASSERT arg>2,q;
+            EXCEPTION WHEN division_by_zero THEN
+                ASSERT arg<=2,q;
+            END;
+            ASSERT (SELECT b FROM gql.request('RETURN EXISTS { RETURN TRUE AS hit } AS b')
+                    t(b boolean)),q;
+        END LOOP;
+    END LOOP;
+END $current_frame$;
+
+-- GQ12 and GQ13. Pagination affects only the completed cardinality.
+DO $existential_pages$
+DECLARE
+    suffix text;
+    expected boolean;
+BEGIN
+    FOR suffix,expected IN VALUES
+        ('',true),(' LIMIT 0',false),(' LIMIT 1',true),
+        (' OFFSET 1',true),(' OFFSET 1 LIMIT 0',false),(' OFFSET 2 LIMIT 1',false),
+        (' OFFSET 9223372036854775807 LIMIT 1',false)
+    LOOP
+        ASSERT (SELECT b=expected FROM gql.request(
+            'RETURN EXISTS { MATCH (m:N) RETURN NULL AS k'||suffix||' } AS b') t(b boolean)),suffix;
+    END LOOP;
+    BEGIN
+        PERFORM FROM gql.request('RETURN EXISTS { MATCH (m:N) WHERE 1/(2-m.v)>0
+            RETURN DISTINCT TRUE AS k LIMIT 0 } AS b') t(b boolean);
+        RAISE EXCEPTION 'terminal LIMIT 0 bypassed child completion';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+END $existential_pages$;
+
+-- §4.8.2. Each reached occurrence eliminates NULL exactly once on its
+-- own unit table. One warning on each row makes accidental sharing and
+-- duplicate evaluation observable independently of the Boolean result.
+SET client_min_messages = warning;
+\set VERBOSITY sqlstate
+-- §4.8.2 and §20.9 GR 5. Of the four candidate pairs, only
+-- the two equal ones supply a null operand. DISTINCT
+-- operates on results and cannot merge the two written occurrences.
+\echo two matching pairs in each of two independent operands
+DO $child_factors$
+DECLARE
+    q text := 'MATCH (n:N) RETURN EXISTS { MATCH (m:N)
+               RETURN DISTINCT MIN(CASE WHEN n.v=m.v THEN NULL ELSE 1 END)
+                      *MAX(CASE WHEN n.v=m.v THEN NULL ELSE 2 END) AS x } AS hit';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean));
+END $child_factors$;
+\echo optional fallback runs one nested operand per parent
+DO $child_optional_operand$
+DECLARE
+    q text := 'MATCH (n:N) RETURN EXISTS { OPTIONAL MATCH (m:Missing)
+               RETURN EXISTS { RETURN SUM(CASE WHEN n.v=m.v THEN 1 ELSE NULL END) AS x } AS y } AS hit';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(replace(q,'(n:N)','(n:Missing)')) t(hit boolean));
+END $child_optional_operand$;
+\echo two occurrences on two outer rows
+DO $child_occurrences$
+BEGIN
+    ASSERT (SELECT count(*)=2 AND bool_and(v AND w) FROM gql.request(
+        'MATCH (n:N) RETURN EXISTS { RETURN COUNT(NULL) AS x } AS v,
+         EXISTS { RETURN COUNT(NULL) AS x } AS w') t(v boolean,w boolean));
+END $child_occurrences$;
+-- §§4.8.2, 19.4 and 20.9. A child query runs for each reached
+-- occurrence, including equal rows in the preceding NEXT result.
+\echo two warnings for equal NEXT input rows
+DO $next_child_occurrences$
+DECLARE
+    q text := 'MATCH (n:N) RETURN NULL AS a NEXT
+               RETURN EXISTS { RETURN COUNT(NULL) AS c } AS v';
+BEGIN
+    ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q)) = ARRAY['GQ20'],q;
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(q) t(v boolean)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(replace(q,'(n:N)','(n:Missing)')) t(v boolean));
+END $next_child_occurrences$;
+\echo two warnings for reached arms in four NEXT input rows
+DO $next_child_branch$
+DECLARE
+    q text := 'MATCH (n:N),(m:N) RETURN n.v AS a,m.v AS b NEXT
+               RETURN CASE WHEN a=b THEN EXISTS { RETURN COUNT(NULL) AS c } ELSE FALSE END AS v';
+BEGIN
+    ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q)) = ARRAY['GQ20'],q;
+    ASSERT (SELECT count(*)=4 AND count(*) FILTER (WHERE v)=2 FROM gql.request(q) t(v boolean)),q;
+END $next_child_branch$;
+\echo four warnings in two nested NEXT invocations
+DO $nested_next_child$
+DECLARE
+    q text := 'MATCH (n:N) RETURN EXISTS { MATCH (m:N) RETURN m.v AS a NEXT
+               RETURN EXISTS { RETURN COUNT(NULL) AS c } AS h } AS v';
+BEGIN
+    ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q)) = ARRAY['GQ20'],q;
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(q) t(v boolean)),q;
+END $nested_next_child$;
+\echo one predicate on two candidates
+DO $child_predicate_unit$
+DECLARE
+    q text := 'MATCH (n:N) WHERE EXISTS { RETURN COUNT(NULL) AS x } RETURN TRUE AS hit';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean));
+END $child_predicate_unit$;
+\echo one sort key on two rows
+DO $child_sort_unit$
+DECLARE
+    q text := 'MATCH (n:N) ORDER BY EXISTS { RETURN COUNT(NULL) AS x } RETURN TRUE AS hit';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean));
+END $child_sort_unit$;
+-- §4.8.2 D9 / §20.9 GR5. Repeated aggregate keys are separate
+-- occurrences even when the first key already determines the order.
+\echo two keys on two rows before an empty MATCH
+DO $sort_occurrences$
+DECLARE
+    q text := 'MATCH (n:N) ORDER BY n.v, COUNT(n.x), COUNT(n.x)
+               MATCH (m:Missing) RETURN TRUE AS hit';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(hit boolean));
+END $sort_occurrences$;
+\echo two keys on two rows before a second sort
+DO $sort_repeated$
+DECLARE
+    q text := 'MATCH (n:N) ORDER BY COUNT(n.x), COUNT(n.x) DESC
+               ORDER BY n.v DESC RETURN n.v=1 AS hit';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT array_agg(hit ORDER BY pos)=ARRAY[FALSE,TRUE] FROM ROWS FROM
+        (gql.request(q) AS (hit boolean)) WITH ORDINALITY t(hit,pos));
+END $sort_repeated$;
+\echo two callers each evaluating two rows and two keys
+DO $sort_child_batch$
+DECLARE
+    q text := 'MATCH (u:N) RETURN EXISTS { MATCH (n:N) ' ||
+        repeat('ORDER BY n.v ORDER BY n.x ',33) ||
+        'ORDER BY COUNT(n.x), COUNT(n.x) RETURN DISTINCT TRUE AS v } AS hit';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(replace(q,'(u:N)','(u:Missing)')) t(hit boolean));
+END $sort_child_batch$;
+\echo one null per repeated key in separate rank batches
+DO $sort_key_batch$
+DECLARE
+    q text := 'MATCH (n:N) ORDER BY COUNT(NULLIF(n.v,1)), ' ||
+        (SELECT string_agg('n.blank'||i,',' ORDER BY i) FROM generate_series(1,835) t(i)) ||
+        ',COUNT(NULLIF(n.v,1)) RETURN TRUE AS hit';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean));
+END $sort_key_batch$;
+\echo two byte casts on two rows in the same ranked page
+DO $sort_cast_batch$
+BEGIN
+    ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(
+        $q$MATCH (n:N) ORDER BY CAST(X'4100' AS BINARY(1)), CAST(X'4100' AS BINARY(1))
+           ORDER BY n.v RETURN TRUE AS hit$q$) t(hit boolean));
+END $sort_cast_batch$;
+-- GF20. A written aggregate gets its own generated column under
+-- §14.10 SR4 c VII. Reading an alias never evaluates its source again.
+\echo two rows with one projected and two hidden occurrences
+DO $sort_hidden_warnings$
+DECLARE
+    q text := 'MATCH (n:N) RETURN COUNT(n.x) AS z ORDER BY z,COUNT(n.x),COUNT(n.x) DESC';
+BEGIN
+    ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GF20'),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(z=0) FROM gql.request(q) t(z bigint));
+END $sort_hidden_warnings$;
+\echo one grouped result with two nulls in each hidden occurrence
+DO $sort_group_warnings$
+BEGIN
+    ASSERT (SELECT z=2 FROM gql.request(
+        'MATCH (n:N) RETURN COUNT(*) AS z GROUP BY () ORDER BY COUNT(n.x),COUNT(n.x)')
+        t(z bigint));
+    -- A list longer than the SQL target list still accepts the
+    -- previous non-null, repeated expression without adding columns.
+    ASSERT (SELECT count(*)=2 AND bool_and(z=1) FROM gql.request(
+        'MATCH (n:N) RETURN COUNT(n.v) AS z ORDER BY ' ||
+        repeat('COUNT(n.v),',1699) || 'COUNT(n.v)') t(z bigint));
+END $sort_group_warnings$;
+-- GF20. The repeated COUNT(*) is a peer key and cannot eliminate
+-- NULL. Keep the warning oracle small even across the SQL column limit.
+\echo two hidden occurrences among 1700 keys before LIMIT zero
+DO $sort_shared_warnings$
+DECLARE
+    q text := 'MATCH (n:N) RETURN COUNT(*) AS z ORDER BY COUNT(n.x),' ||
+              repeat('COUNT(*),',1698) || 'COUNT(n.x) DESC LIMIT 0';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(z bigint));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(replace(q,'(n:N)','(n:Missing)')) t(z bigint));
+END $sort_shared_warnings$;
+\echo a projected constant and two repeated expressions before DISTINCT
+DO $sort_distinct_warnings$
+BEGIN
+    ASSERT (SELECT array_agg(z)=ARRAY[0::bigint] FROM gql.request(
+        'MATCH (n:N) RETURN DISTINCT COUNT(NULL) AS z ORDER BY z,COUNT(NULL),COUNT(NULL) DESC')
+        t(z bigint));
+END $sort_distinct_warnings$;
+\echo two hidden aggregates before DISTINCT and LIMIT zero
+DO $sort_distinct_hidden$
+DECLARE
+    q text := 'MATCH (n:N) RETURN DISTINCT COUNT(*) AS z ORDER BY COUNT(n.x),' ||
+              repeat('COUNT(*),',1698) || 'COUNT(n.x) DESC LIMIT 0';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(z bigint));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(replace(q,'(n:N)','(n:Missing)')) t(z bigint));
+END $sort_distinct_hidden$;
+\echo two hidden aggregate occurrences with both levels of DISTINCT
+DO $sort_distinct_grouped$
+BEGIN
+    ASSERT (SELECT z=2 FROM gql.request(
+        'MATCH (n:N) RETURN DISTINCT COUNT(*) AS z GROUP BY () ORDER BY COUNT(DISTINCT n.x),COUNT(DISTINCT n.x)')
+        t(z bigint));
+END $sort_distinct_grouped$;
+\echo three aggregate occurrences in compound and direct keys
+DO $sort_mixed_aggregates$
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.request(
+        'MATCH (n:N) RETURN COUNT(*) AS z ORDER BY COUNT(n.x)+1,COUNT(n.x),COUNT(n.x) LIMIT 0')
+        t(z bigint));
+END $sort_mixed_aggregates$;
+\echo two compound keys before grouped DISTINCT
+DO $sort_compound_aggregates$
+BEGIN
+    ASSERT (SELECT z=2 FROM gql.request(
+        'MATCH (n:N) RETURN DISTINCT COUNT(*) AS z GROUP BY () ORDER BY COUNT(DISTINCT n.x)+1,COUNT(DISTINCT n.x)+1')
+        t(z bigint));
+END $sort_compound_aggregates$;
+\echo three occurrences with a shared visible aggregate and a result alias
+DO $sort_aggregate_alias$
+BEGIN
+    ASSERT (SELECT z=0 FROM gql.request(
+        'MATCH (n:N) RETURN COUNT(n.x) AS z GROUP BY () ORDER BY COUNT(n.x)+z+COUNT(n.x)')
+        t(z bigint));
+END $sort_aggregate_alias$;
+\echo two written aggregates and one shared alias before DISTINCT
+DO $sort_distinct_alias$
+BEGIN
+    ASSERT (SELECT array_agg(z)=ARRAY[0::bigint] FROM gql.request(
+        'MATCH (n:N) RETURN DISTINCT COUNT(n.x) AS z ORDER BY COUNT(n.x)+z')
+        t(z bigint));
+END $sort_distinct_alias$;
+\echo one visible and two hidden occurrences before pagination
+DO $sort_distinct_alias_page$
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.request(
+        'MATCH (n:N) RETURN DISTINCT COUNT(n.x) AS z GROUP BY () ORDER BY COUNT(n.x)+z,COUNT(n.x) LIMIT 0')
+        t(z bigint));
+END $sort_distinct_alias_page$;
+\echo two hidden DISTINCT operands on two grouped rows
+DO $sort_group_batch$
+BEGIN
+    ASSERT (SELECT z=2 FROM gql.request(
+        'MATCH (n:N) RETURN COUNT(*) AS z GROUP BY () ORDER BY COUNT(DISTINCT n.x),' ||
+        repeat('COUNT(*),',831) || 'COUNT(DISTINCT n.x)') t(z bigint));
+END $sort_group_batch$;
+-- §4.8.2 and §16.3 GR 6. Each of two callers must evaluate
+-- both candidates before the identity join. Neither a witness
+-- cached across callers nor an early DISTINCT stop is equivalent.
+\echo two candidates for each of two correlated calls
+DO $child_witnesses$
+DECLARE
+    q text := 'MATCH (n:N) RETURN EXISTS { MATCH (n:N)
+               WHERE EXISTS { RETURN COUNT(NULL) AS w } RETURN TRUE AS k } AS b';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(b) FROM gql.request(q) t(b boolean));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(replace(q,'MATCH (n:N) RETURN EXISTS',
+                                                       'MATCH (n:Missing) RETURN EXISTS')) t(b boolean));
+END $child_witnesses$;
+\echo complete both candidates before DISTINCT
+DO $child_distinct_witnesses$
+DECLARE
+    q text := 'MATCH (n:N) RETURN EXISTS { MATCH (n:N WHERE EXISTS { RETURN COUNT(NULL) AS w })
+               RETURN DISTINCT TRUE AS k } AS b';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(b) FROM gql.request(q) t(b boolean));
+END $child_distinct_witnesses$;
+\echo complete both candidates before an uncorrelated DISTINCT
+DO $child_distinct_candidates$
+DECLARE
+    q text := 'MATCH (n:N) RETURN EXISTS { MATCH (m:N)
+               WHERE EXISTS { RETURN COUNT(NULL) AS w } RETURN DISTINCT TRUE AS k } AS b';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(b) FROM gql.request(q) t(b boolean));
+END $child_distinct_candidates$;
+\echo one null candidate per caller
+DO $child_candidate_value$
+DECLARE
+    q text := 'MATCH (n:N) RETURN EXISTS { MATCH (n:N)
+               WHERE EXISTS { RETURN COUNT(NULLIF(n.v,1)) AS w } RETURN TRUE AS k } AS b';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(b) FROM gql.request(q) t(b boolean));
+END $child_candidate_value$;
+\echo complete the top level candidates before DISTINCT
+DO $root_distinct_candidates$
+DECLARE
+    q text := 'MATCH (m:N) WHERE EXISTS { RETURN COUNT(NULL) AS w } RETURN DISTINCT TRUE AS b';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(b) FROM gql.request(q) t(b boolean));
+END $root_distinct_candidates$;
+\echo one occurrence on four nested rows
+DO $child_nested$
+BEGIN
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'MATCH (n:N) RETURN EXISTS { MATCH (m:N) RETURN EXISTS { RETURN COUNT(NULL) AS x } AS z } AS v')
+        t(v boolean));
+END $child_nested$;
+\echo one reached branch and an empty input
+DO $child_branch$
+BEGIN
+    ASSERT (SELECT count(*)=2 AND count(*) FILTER (WHERE v)=1 FROM gql.request(
+        'MATCH (n:N) RETURN CASE WHEN n.v=1 THEN EXISTS { RETURN COUNT(NULL) AS x } ELSE FALSE END AS v')
+        t(v boolean));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(
+        'MATCH (n:Missing) RETURN EXISTS { RETURN COUNT(NULL) AS x } AS v') t(v boolean));
+END $child_branch$;
+-- §§4.8.2 L2.3 and 20.7. Evaluate the selected second child in its own
+-- context. The following MATCH still sees the original pair, including
+-- the two occurrences of each input row.
+BEGIN;
+DO $child_order_fixture$
+BEGIN
+    PERFORM gql.request('INSERT (:ParentOrder482 {k:1}),(:ParentOrder482 {k:2}),
+        (:RepeatOrder482),(:RepeatOrder482)');
+    PERFORM gql.request('INSERT (:MiddleOrder482 {k:1}),(:MiddleOrder482 {k:2}),
+        (:MiddleOrder482 {k:3})');
+    PERFORM gql.request('INSERT (:LeftOrder482 {p:1,m:1}),(:LeftOrder482 {p:1,m:2}),
+        (:LeftOrder482 {p:1,m:3}),(:LeftOrder482 {p:2,m:1})');
+    PERFORM gql.request('INSERT (:RightOrder482 {p:1,m:2}),(:RightOrder482 {p:2,m:1}),
+        (:RightOrder482 {p:2,m:2})');
+    PERFORM gql.request('INSERT (:EndOrder482 {p:1,m:2,mark:TRUE}),(:EndOrder482 {p:2,m:1,mark:FALSE})');
+END $child_order_fixture$;
+
+CREATE FUNCTION pg_temp.child_execution_order(swapped boolean) RETURNS boolean LANGUAGE plpgsql AS $case$
+DECLARE
+    left_operand constant text := 'EXISTS { MATCH (p:LeftOrder482)
+        WHERE p.p=n.k AND p.m=m.k RETURN COUNT(p.absent) AS observed }';
+    right_operand constant text := 'EXISTS { MATCH (p:RightOrder482)
+        WHERE p.p=n.k AND p.m=m.k RETURN COUNT(p.absent) AS observed }';
+    q text := format('MATCH (:RepeatOrder482),(n:ParentOrder482)
+        MATCH (m:MiddleOrder482) WHERE CASE WHEN %s THEN %s ELSE FALSE END
+        MATCH (z:EndOrder482) WHERE z.p=n.k AND z.m=m.k
+        RETURN n.k=1 AS is_left,m.k=2 AS is_high,z.mark IS TRUE AS marked',
+        CASE WHEN swapped THEN right_operand ELSE left_operand END,
+        CASE WHEN swapped THEN left_operand ELSE right_operand END);
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    RETURN (SELECT count(*)=4 AND count(*) FILTER (WHERE is_left)=2
+                   AND bool_and(is_left IS NOT DISTINCT FROM is_high)
+                   AND bool_and(is_left IS NOT DISTINCT FROM marked)
+            FROM gql.request(q) t(is_left boolean,is_high boolean,marked boolean));
+END $case$;
+
+\echo left condition selects the second child
+DO $child_execution_order$
+BEGIN
+    ASSERT pg_temp.child_execution_order(false);
+END $child_execution_order$;
+\echo right condition selects the second child
+DO $child_execution_order_swap$
+BEGIN
+    ASSERT pg_temp.child_execution_order(true);
+END $child_execution_order_swap$;
+ROLLBACK;
+
+-- §§4.15.4 D23 and 22.12 GR 2. Compare the values of corresponding
+-- fields even when another field already distinguishes the rows.
+BEGIN;
+CREATE FUNCTION pg_temp.check_distinct_field_domains(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_distinct_field_domains' LANGUAGE C STRICT;
+DO $distinct_field_values$
+DECLARE
+    value_expr constant text := 'CASE WHEN n.active IS TRUE THEN n.v END AS val';
+    projection text;
+    item record;
+    q text;
+BEGIN
+    PERFORM gql.request('INSERT (:D23ProbeMixed {mark:TRUE,active:TRUE,v:TRUE}),
+        (:D23ProbeMixed {mark:FALSE,active:TRUE,v:''yes''})');
+    PERFORM gql.request('INSERT (:D23ProbeBools {mark:TRUE,active:TRUE,v:TRUE}),
+        (:D23ProbeBools {mark:TRUE,active:TRUE,v:TRUE}),(:D23ProbeBools {mark:TRUE,active:TRUE,v:FALSE})');
+    PERFORM gql.request('INSERT (:D23ProbeTexts {mark:TRUE,active:TRUE,v:''yes''}),
+        (:D23ProbeTexts {mark:TRUE,active:TRUE,v:''yes''}),(:D23ProbeTexts {mark:FALSE,active:TRUE,v:''yes''}),
+        (:D23ProbeTexts {mark:FALSE,active:TRUE,v:''no''})');
+    PERFORM gql.request('INSERT (:D23ProbeNulls {mark:TRUE,active:FALSE,v:TRUE}),
+        (:D23ProbeNulls {mark:TRUE,active:FALSE,v:''yes''}),(:D23ProbeNulls {mark:FALSE,active:TRUE,v:''yes''}),
+        (:D23ProbeNulls {mark:FALSE,active:FALSE})');
+
+    FOREACH projection IN ARRAY ARRAY['TRUE','n.mark IS TRUE'] LOOP
+        q := 'MATCH (n:D23ProbeMixed) RETURN DISTINCT '||projection||' AS mark,'||value_expr;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.check_distinct_field_domains('ctx25',q,projection = 'TRUE');
+        BEGIN
+            PERFORM FROM gql.request(q) t(mark boolean,val gql.property_scalar);
+            RAISE EXCEPTION 'accepted incomparable corresponding values in %',q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+    END LOOP;
+
+    FOR item IN VALUES
+        ('D23ProbeBools',ARRAY['[true,true,null,false]','[true,false,null,false]']::jsonb[]),
+        ('D23ProbeTexts',ARRAY['[true,null,"yes",false]','[false,null,"yes",false]',
+                               '[false,null,"no",false]']::jsonb[]),
+        ('D23ProbeNulls',ARRAY['[true,null,null,true]','[false,null,"yes",false]',
+                               '[false,null,null,true]']::jsonb[])
+    LOOP
+        q := format('MATCH (n:%s) RETURN DISTINCT n.mark IS TRUE AS mark,%s',item.column1,value_expr);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.check_distinct_field_domains('ctx25',q,false);
+        ASSERT (
+            WITH expected AS (
+                SELECT * FROM unnest(item.column2)
+            ), actual AS (
+                SELECT jsonb_build_array(mark,scalar.truth,convert_from(scalar.utf8,'UTF8'),val IS NULL)
+                    FROM gql.request(q) t(mark boolean,val gql.property_scalar)
+                    LEFT JOIN LATERAL gql.unpack_property_scalar(val) AS scalar ON true
+            )
+            SELECT NOT EXISTS (
+                (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                UNION ALL
+                (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected))
+        ),q;
+    END LOOP;
+END $distinct_field_values$;
+ROLLBACK;
+
+-- §§14.11 GR 3–4 and 19.4 GR 1. Complete the projected rows before
+-- DISTINCT compares their values, even when EXISTS needs only cardinality.
+\echo projections complete before a DISTINCT comparison failure
+DO $distinct_projection_completion$
+DECLARE
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH distinct_completion ANY');
+    PERFORM gql.request('SESSION SET GRAPH distinct_completion');
+    PERFORM gql.request('INSERT (:N {a:1,k:1}),(:N {a:"x",k:2}),(:N {a:2,k:3}),(:N {a:1,k:4})');
+    FOR q IN VALUES
+        ('RETURN EXISTS { MATCH (n:N) RETURN DISTINCT n.a AS a,
+            CASE WHEN n.k=3 THEN 1/0 ELSE 1 END AS b } AS v'),
+        ('RETURN EXISTS { MATCH (n:N) RETURN DISTINCT CASE WHEN n.k=3 THEN 1/0 ELSE 1 END AS b,
+            n.a AS a } AS v')
+    LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'DISTINCT bypassed a failing projection in %',q;
+        EXCEPTION WHEN division_by_zero THEN NULL;
+        END;
+    END LOOP;
+    q := 'RETURN EXISTS { MATCH (n:N) RETURN DISTINCT n.a AS a,
+        EXISTS { RETURN COUNT(NULL) AS c } AS b } AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    BEGIN
+        PERFORM FROM gql.request(q) AS t(v boolean);
+        RAISE EXCEPTION 'DISTINCT accepted incompatible domains in %',q;
+    EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+    END;
+    ASSERT (SELECT NOT v FROM gql.request(replace(q,'(n:N)','(n:Missing)')) AS t(v boolean)),q;
+    q := 'RETURN EXISTS { MATCH (n:N) RETURN DISTINCT n.missing AS a, TRUE AS b } AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)),q;
+    PERFORM gql.request('SESSION SET GRAPH ctx25');
+    PERFORM gql.request('DROP GRAPH distinct_completion');
+END $distinct_projection_completion$;
+
+-- §19.4 GR 1 a). A nonempty child still evaluates each projected value.
+BEGIN;
+DO $existential_string_projection$
+DECLARE
+    queries constant text[] := ARRAY[
+        'RETURN EXISTS { MATCH (n:ExistsProjection182) RETURN UPPER(n.s) AS text_value } AS hit',
+        'RETURN EXISTS { MATCH (n:ExistsProjection182) RETURN MIN(UPPER(n.s)) AS text_value } AS hit'];
+    q text;
+BEGIN
+    FOREACH q IN ARRAY queries LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT ARRAY(SELECT hit FROM gql.request(q) t(hit boolean))
+            IS NOT DISTINCT FROM ARRAY[false],q;
+    END LOOP;
+
+    PERFORM gql.request('INSERT (:ExistsProjection182 {s:''fox''}),(:ExistsProjection182 {s:''Fox''})');
+    ASSERT ARRAY(SELECT folded_ok FROM gql.request(
+        'MATCH (n:ExistsProjection182) RETURN UPPER(n.s) = ''FOX'' AS folded_ok') t(folded_ok boolean))
+        IS NOT DISTINCT FROM ARRAY[true,true];
+    FOREACH q IN ARRAY queries LOOP
+        ASSERT ARRAY(SELECT hit FROM gql.request(q) t(hit boolean))
+            IS NOT DISTINCT FROM ARRAY[true],q;
+    END LOOP;
+
+    PERFORM gql.request('INSERT (:ExistsProjection182 {s:TRUE})');
+    FOREACH q IN ARRAY queries LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(hit boolean);
+            RAISE EXCEPTION 'EXISTS accepted a non-string operand in %',q;
+        EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+        END;
+    END LOOP;
+
+    PERFORM gql.request('INSERT (:ExistsMinWarning)');
+END $existential_string_projection$;
+
+-- §5.3.2.4 D9. Qualify a reached MATCH before its empty sibling.
+DO $sibling_match_order$
+DECLARE
+    q text;
+    code text;
+    detail text;
+BEGIN
+    q := 'MATCH (n:ExistsProjection182) WHERE UPPER(n.s) = ''FOX''
+          MATCH (:SiblingOrderMissing) RETURN TRUE AS hit';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    BEGIN
+        PERFORM FROM gql.request(q) t(hit boolean);
+        RAISE EXCEPTION 'later empty MATCH suppressed a prior diagnostic';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN
+        GET STACKED DIAGNOSTICS code = RETURNED_SQLSTATE, detail = PG_EXCEPTION_DETAIL;
+        ASSERT code = '22G03' AND detail = 'Status: error: data exception - invalid value type';
+    END;
+    q := 'MATCH (:SiblingOrderMissing)
+          MATCH (n:ExistsProjection182) WHERE UPPER(n.s) = ''FOX'' RETURN TRUE AS hit';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(hit boolean)),q;
+END $sibling_match_order$;
+
+-- §§5.3.2.4 D5, 19.4 GR1, and 20.7 GR2. Resolve a reached child
+-- before NOT, CASE, and UPPER consume its result.
+DO $nested_rule_order$
+DECLARE
+    trial record;
+    q text;
+    args gql.parameter[];
+    result text;
+    detail text;
+BEGIN
+    FOR trial IN VALUES
+        (TRUE,'MATCH (w:NestedRuleMissing)','ABSENT'),
+        (TRUE,'OPTIONAL MATCH (w:NestedRuleMissing)','FOUND'),
+        (FALSE,'MATCH (w:ExistsProjection182)','SKIPPED'),
+        (TRUE,'MATCH (w:ExistsProjection182)','22G03')
+    LOOP
+        q := format('RETURN UPPER(CASE WHEN $take THEN
+             CASE WHEN NOT EXISTS { %s RETURN UPPER(w.s) AS word }
+                  THEN ''absent'' ELSE ''found'' END ELSE ''skipped'' END) AS v',
+             trial.column2);
+        args := ARRAY[ROW('take',gql.pack_property_scalar(trial.column1))::gql.parameter];
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            SELECT t.v INTO STRICT result FROM gql.request(q,args) t(v text);
+        EXCEPTION WHEN SQLSTATE '22G03' THEN
+            GET STACKED DIAGNOSTICS result = RETURNED_SQLSTATE, detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - invalid value type',q;
+        END;
+        ASSERT result IS NOT DISTINCT FROM trial.column3,q;
+    END LOOP;
+END $nested_rule_order$;
+
+-- §20.7 SR1(b). Resolve the implicit NULLIF equality only in the
+-- chosen branch, using the types of the stored-value expressions.
+DO $nullif_stored_operands$
+DECLARE
+    trial record;
+    q text;
+    observed boolean;
+    code text;
+    detail text;
+BEGIN
+    PERFORM gql.request('INSERT (:NullifStored194 {active:TRUE,word:''fox''}),(:NullifGuard194)');
+    FOR trial IN SELECT * FROM (VALUES
+        ('NullifGuard194','NULLIF(n.active IS TRUE,UPPER(n.word)) IS TRUE','00000'),
+        ('NullifMissing194','NULLIF(n.active IS TRUE,UPPER(n.word)) IS TRUE','22G04'),
+        ('NullifGuard194','NULLIF(UPPER(n.word),n.active IS TRUE) IS NULL','00000'),
+        ('NullifMissing194','NULLIF(UPPER(n.word),n.active IS TRUE) IS NULL','22G04'),
+        ('NullifMissing194','NULLIF(n.active IS TRUE,UPPER(n.absent)) IS TRUE AND
+                             NULLIF(UPPER(n.absent),n.active IS TRUE) IS NULL','00000'),
+        ('NullifMissing194','NULLIF(n.active IS TRUE,TRUE) IS NULL AND
+                             NULLIF(UPPER(n.word),''fox'')=''FOX''','00000')
+    ) AS cases(label,expr,expected) LOOP
+        q := format('MATCH (n:NullifStored194) RETURN
+                     CASE WHEN EXISTS { (:%s) } THEN TRUE ELSE %s END AS ok',
+                     trial.label,trial.expr);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        code := '00000';
+        BEGIN
+            SELECT ok INTO STRICT observed FROM gql.request(q) t(ok boolean);
+            ASSERT observed IS TRUE,q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN
+            GET STACKED DIAGNOSTICS code = RETURNED_SQLSTATE, detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - values not comparable',q;
+        END;
+        ASSERT code = trial.expected,q;
+    END LOOP;
+END $nullif_stored_operands$;
+
+-- §5.3.1 D4. A NULL reference stops the property read. LEFT and
+-- RIGHT then return NULL before checking the length. COUNT(*) still
+-- counts the row supplied by OPTIONAL MATCH.
+DO $rule_transfer$
+DECLARE
+    unmatched constant text := 'MATCH (n:RuleTransferMissing)';
+    count_result constant text := ' RETURN COUNT(*) AS nrows';
+    slice text;
+    q text;
+    detail text;
+    flags text[];
+    counted bigint;
+    word gql.property_scalar;
+BEGIN
+    PERFORM gql.request('INSERT (:RuleTransferString {s:''fox''})');
+    SELECT ARRAY(SELECT feature_id FROM gql.flag('OPTIONAL '||unmatched||count_result)) INTO flags;
+    ASSERT cardinality(flags) = 0, 'COUNT flags: '||flags::text;
+    SELECT nrows INTO STRICT counted FROM gql.request('OPTIONAL '||unmatched||count_result) t(nrows bigint);
+    ASSERT counted = 1, format('count on optional row: %s',counted);
+    ASSERT NOT EXISTS (SELECT FROM gql.request(unmatched||count_result) t(nrows bigint)), 'count on empty input';
+    FOREACH slice IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
+        q := format(' RETURN %s(n.s,-1) AS word',slice);
+        SELECT ARRAY(SELECT feature_id FROM gql.flag('OPTIONAL '||unmatched||q)) INTO flags;
+        ASSERT cardinality(flags) = 0, q||' flags: '||flags::text;
+        SELECT t.word INTO STRICT word
+        FROM gql.request('OPTIONAL '||unmatched||q) t(word gql.property_scalar);
+        ASSERT word IS NULL,q;
+        ASSERT NOT EXISTS (SELECT FROM gql.request(unmatched||q) t(word gql.property_scalar)),q;
+        BEGIN
+            SELECT t.word INTO STRICT word
+            FROM gql.request('MATCH (n:RuleTransferString)'||q) t(word gql.property_scalar);
+            RAISE EXCEPTION 'negative length accepted on a non-NULL source in %',q;
+        EXCEPTION WHEN SQLSTATE '22011' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - substring error',q;
+        END;
+    END LOOP;
+END $rule_transfer$;
+
+-- §5.3.1 D3. Apply the fixed MATCH condition before computing
+-- projected fields, then eliminate duplicates from the completed rows.
+DO $general_rule_order$
+DECLARE
+    projection constant text := ' RETURN DISTINCT UPPER(n.word) = ''FOX'' AS ok';
+    query_prefix constant text := 'MATCH (n:GeneralRuleOrder) WHERE n.enabled IS ';
+    q text;
+    observed boolean;
+    detail text;
+BEGIN
+    PERFORM gql.request($gql$INSERT
+        (:GeneralRuleOrder {word:'Fox',enabled:TRUE}),
+        (:GeneralRuleOrder {word:'fox',enabled:TRUE}),
+        (:GeneralRuleOrder {word:FALSE,enabled:FALSE})$gql$);
+    q := query_prefix||'TRUE'||projection;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    SELECT t.ok INTO STRICT observed FROM gql.request(q) t(ok boolean);
+    ASSERT observed IS TRUE,q;
+
+    q := query_prefix||'FALSE'||projection;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    BEGIN
+        SELECT t.ok INTO STRICT observed FROM gql.request(q) t(ok boolean);
+        RAISE EXCEPTION 'invalid projected value survived %',q;
+    EXCEPTION WHEN SQLSTATE '22G03' THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT detail = 'Status: error: data exception - invalid value type',q;
+    END;
+END $general_rule_order$;
+
+-- A unit aggregate eliminating NULL produces a row and a warning.
+SET LOCAL client_min_messages = notice;
+\echo EXISTS keeps the null-elimination warning from its STRING aggregate
+SELECT hit FROM gql.request('RETURN EXISTS { MATCH (n:ExistsMinWarning)
+    RETURN MIN(UPPER(n.word)) AS text_value } AS hit') t(hit boolean);
+ROLLBACK;
+
+-- GA05 and GV38. A truncating byte CAST can issue 01004 even
+-- without any aggregate. An unselected arm must stay silent.
+\echo two byte truncations in two child evaluations
+DO $child_byte_warnings$
+BEGIN
+    ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(
+        $q$MATCH (n:N) RETURN EXISTS { RETURN CAST(X'4100' AS BINARY(1)) AS w } AS hit$q$)
+        t(hit boolean));
+    ASSERT (SELECT count(*)=2 AND NOT bool_or(hit) FROM gql.request(
+        $q$MATCH (n:N) RETURN CASE WHEN FALSE THEN EXISTS {
+            RETURN CAST(X'4100' AS BINARY(1)) AS w } ELSE FALSE END AS hit$q$)
+        t(hit boolean));
+END $child_byte_warnings$;
+-- §§15.1, 16.17: the preceding page can consume the only input row.
+\echo no warnings from CALL with empty input
+DO $paged_call_empty$
+BEGIN
+    ASSERT (SELECT NOT v FROM gql.request(
+        $q$RETURN EXISTS { LIMIT 0 CALL { RETURN CAST(X'4100' AS BINARY(1)) AS item }
+            RETURN item } AS v$q$) t(v boolean));
+END $paged_call_empty$;
+\echo one warning from the page and none from the skipped CALL
+DO $paged_call_key$
+BEGIN
+    ASSERT (SELECT NOT v FROM gql.request(
+        $q$RETURN EXISTS { ORDER BY CAST(X'4100' AS BINARY(1)) LIMIT 0
+            CALL { RETURN CAST(X'4100' AS BINARY(1)) AS item } RETURN item } AS v$q$) t(v boolean));
+END $paged_call_key$;
+\echo two warnings from two CALL input rows
+DO $paged_call_live$
+BEGIN
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        $q$MATCH (n:N) RETURN EXISTS { LIMIT 1 CALL () { RETURN CAST(X'4100' AS BINARY(1)) AS item }
+            RETURN item } AS v$q$) t(v boolean));
+END $paged_call_live$;
+\echo four byte truncations before the identity join
+DO $child_candidate_byte_warnings$
+BEGIN
+    ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(
+        $q$MATCH (n:N) RETURN EXISTS { MATCH (n:N)
+            WHERE EXISTS { RETURN CAST(X'4100' AS BINARY(1)) AS w }
+            RETURN DISTINCT TRUE AS k } AS hit$q$) t(hit boolean));
+END $child_candidate_byte_warnings$;
+\echo one optional fallback and two outlined probes
+DO $child_dispatch$
+BEGIN
+    ASSERT (SELECT count(*)=1 AND bool_and(v) FROM gql.request(
+        'OPTIONAL MATCH (n:Missing) RETURN EXISTS { RETURN COUNT(NULL) AS x } AS v') t(v boolean));
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'MATCH (n:N) RETURN COALESCE('||repeat('NULLIF(EXISTS { RETURN COUNT(*) AS ok }, TRUE),',520)||
+        'EXISTS { RETURN COUNT(NULL) AS warn }) AS v') t(v boolean));
+    PERFORM gql.request('DROP GRAPH ctx25');
+    PERFORM gql.request('SESSION CLOSE');
+END $child_dispatch$;
+\set VERBOSITY default
+SET client_min_messages = error;
+
+-- §5.3.2.3. Reuse the same SQL call site after changing the catalog,
+-- session and request descriptors. Neither an empty input nor a true
+-- left operand can hide a missing or incompatible static binding.
+DO $descriptor_time$
+DECLARE
+    args gql.parameter[];
+    expected text;
+    stage integer;
+    rows_seen integer;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH descriptor_time ANY');
+    PERFORM gql.request('SESSION SET GRAPH descriptor_time SESSION SET VALUE $v = TRUE');
+    FOR stage IN 1..12 LOOP
+        expected := NULL;
+        args := ARRAY[]::gql.parameter[];
+        CASE stage
+        WHEN 1 THEN NULL;
+        WHEN 2 THEN
+            PERFORM gql.request('SESSION RESET PARAMETER $v');
+            expected := '42000';
+        WHEN 3 THEN
+            PERFORM gql.request('SESSION SET VALUE $v = 7');
+            expected := '42000';
+        WHEN 4 THEN
+            PERFORM gql.request('SESSION RESET PARAMETER $v');
+            args := ARRAY[ROW('v',gql.pack_property_scalar(false))::gql.parameter];
+        WHEN 5 THEN expected := '42000';
+        WHEN 6 THEN
+            PERFORM gql.request('SESSION SET VALUE $v = FALSE');
+        WHEN 7 THEN
+            args := ARRAY[ROW('v',gql.pack_property_scalar(1))::gql.parameter];
+            expected := '42000';
+        WHEN 8 THEN
+            PERFORM gql.request('INSERT (:N)');
+        WHEN 9 THEN
+            PERFORM gql.request('DROP GRAPH descriptor_time');
+            expected := '22G11';
+        WHEN 10 THEN
+            PERFORM gql.request('CREATE GRAPH descriptor_time ANY');
+            expected := '22G11';
+        WHEN 11 THEN
+            PERFORM gql.request('SESSION SET GRAPH descriptor_time');
+        WHEN 12 THEN
+            PERFORM gql.request('INSERT (:N)');
+        END CASE;
+        BEGIN
+            SELECT count(*) INTO rows_seen FROM gql.request(
+                'MATCH (:N) RETURN TRUE OR $v AS ok',args) AS t(ok boolean) WHERE ok;
+            ASSERT expected IS NULL AND rows_seen=CASE WHEN stage IN (8,12) THEN 1 ELSE 0 END,stage;
+        EXCEPTION WHEN SQLSTATE '42000' OR SQLSTATE '22G11' THEN
+            ASSERT expected=SQLSTATE,stage;
+        END;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.request('DROP GRAPH descriptor_time');
+END $descriptor_time$;
+
+-- §4.3.4 (IV011). Exercise every open graph property tag through both
+-- kinds of element, including stored NULL and absent entries. Test both
+-- the property site and a column transmitted through a query boundary.
+DO $property_sites$
+DECLARE
+    props gql.property_map := gql.pack_property_map(
+        ARRAY['b','j','i','d','f','s','z'], ARRAY[
+            gql.pack_property_scalar(false),gql.pack_property_scalar(7),
+            gql.pack_property_scalar('-9223372036854775808'::bigint),
+            gql.pack_property_scalar(7.250::numeric),gql.pack_property_scalar(1.75::float8),
+            gql.pack_property_scalar(decode('6100e69db1','hex')),NULL]);
+    prefix constant text := 'USE property_sites MATCH (n:A)-[e:L]->() RETURN ';
+    item record;
+    owner_name text;
+    expr text;
+    q text;
+    r record;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH property_sites ANY');
+    PERFORM gql.request('USE property_sites INSERT (:A)-[:L]->(:B)');
+    UPDATE property_sites.nodes SET properties=props WHERE 'A'=ANY(labels);
+    UPDATE property_sites.edges SET properties=props;
+    FOREACH owner_name IN ARRAY ARRAY['n','e'] LOOP
+        FOR item IN VALUES ('b','BOOLEAN'),('j','INT32'),('i','INT64'),('d','DECIMAL(6,3)'),
+                           ('f','FLOAT64'),('s','STRING'),('z',NULL),('missing',NULL) LOOP
+            expr := owner_name || '.' || item.column1;
+            FOREACH q IN ARRAY ARRAY[
+                prefix || format('%1$s IS TYPED PROPERTY VALUE AS a, %1$s IS TYPED ANY PROPERTY VALUE NOT NULL AS b,
+                                 %1$s IS TYPED %2$s AS c',expr,coalesce(item.column2,'NULL')),
+                prefix || expr || ' AS p NEXT RETURN p IS TYPED ANY PROPERTY VALUE AS a,
+                    p IS TYPED PROPERTY VALUE NOT NULL AS b, p IS TYPED ' || coalesce(item.column2,'NULL') || ' AS c'
+            ] LOOP
+                SELECT * INTO STRICT r FROM gql.request(q) AS t(a boolean,b boolean,c boolean);
+                ASSERT r.a AND r.b=(item.column2 IS NOT NULL) AND r.c,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('DROP GRAPH property_sites');
+END $property_sites$;
+
+-- §5.3.3. Capture every dependent catalog object, including implicit
+-- indexes, row types and internal triggers. Inspect the old OIDs after
+-- replacement and deletion, even when the same names are reused.
+BEGIN;
+CREATE TEMP TABLE graph_parts (classid oid, objid oid, PRIMARY KEY(classid,objid)) ON COMMIT DROP;
+CREATE TEMP TABLE shared_parts (classid oid, objid oid, PRIMARY KEY(classid,objid)) ON COMMIT DROP;
+DO $auxiliary_objects$
+DECLARE
+    item record;
+    storage oid;
+    peer oid;
+    live boolean;
+    replace_first boolean := true;
+    g text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH aux_peer ANY CREATE GRAPH aux_owner ANY');
+    peer := 'aux_peer._graph'::regclass::oid;
+    FOREACH g IN ARRAY ARRAY['aux_owner','aux_owner','aux_peer'] LOOP
+        SELECT storage_schema::regnamespace::oid INTO STRICT storage FROM gql.graphs WHERE graph_name = g;
+        ASSERT gql._check_graph(g);
+        ASSERT (SELECT array_agg(relname::text ORDER BY relname::text COLLATE "C") =
+                       ARRAY['_adj_base','_adj_delta','_graph','_ids','edges','nodes']
+                FROM pg_class WHERE relnamespace=storage AND relkind='r');
+        ASSERT (SELECT count(*)=1 FROM pg_class WHERE relnamespace=storage
+                AND relkind='S' AND relname='id_seq');
+        ASSERT (SELECT count(*)=2 FROM pg_class WHERE relnamespace=storage
+                AND relkind='i' AND relname IN ('incoming','outgoing'));
+        ASSERT (SELECT count(*)=1 FROM pg_proc WHERE pronamespace=storage AND proname='_record_adjacency');
+        ASSERT (SELECT count(*)=2 FROM pg_policy p JOIN pg_class c ON c.oid=p.polrelid
+                WHERE c.relnamespace=storage AND c.relname='_ids');
+        ASSERT (SELECT count(*)=13 AND bool_and(tgenabled='O')
+                FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid
+                WHERE c.relnamespace=storage AND NOT tgisinternal);
+        INSERT INTO pg_temp.graph_parts
+            WITH RECURSIVE owned(classid,objid) AS (
+                VALUES ('pg_namespace'::regclass::oid,storage)
+                UNION
+                SELECT d.classid,d.objid FROM pg_depend d JOIN owned p
+                    ON (d.refclassid,d.refobjid)=(p.classid,p.objid)
+            ) SELECT * FROM owned;
+        ASSERT (SELECT count(DISTINCT classid)=8 FROM pg_temp.graph_parts WHERE classid IN (
+            'pg_class'::regclass,'pg_type'::regclass,'pg_namespace'::regclass,'pg_trigger'::regclass,
+            'pg_policy'::regclass,'pg_proc'::regclass,'pg_constraint'::regclass,'pg_attrdef'::regclass));
+        -- References out of this closure must survive, including the
+        -- graph access methods, SQL types and shared trigger functions.
+        INSERT INTO pg_temp.shared_parts
+            SELECT DISTINCT d.refclassid,d.refobjid FROM pg_depend d
+                JOIN pg_temp.graph_parts p USING (classid,objid)
+                WHERE NOT EXISTS (SELECT FROM pg_temp.graph_parts x
+                                  WHERE (x.classid,x.objid)=(d.refclassid,d.refobjid));
+        ASSERT (SELECT count(DISTINCT classid)=2 FROM pg_temp.shared_parts
+                WHERE classid IN ('pg_proc'::regclass,'pg_type'::regclass));
+        IF replace_first THEN
+            replace_first := false;
+            PERFORM gql.request('USE aux_owner INSERT (:N)-[:E]->(:N)');
+            BEGIN
+                PERFORM gql.request('CREATE OR REPLACE GRAPH aux_owner ANY');
+                RAISE SQLSTATE 'PZ001';
+            EXCEPTION WHEN SQLSTATE 'PZ001' THEN NULL;
+            END;
+            ASSERT (SELECT count(*)=1 FROM aux_owner.edges);
+            ASSERT storage='aux_owner'::regnamespace::oid;
+            PERFORM gql.request('CREATE OR REPLACE GRAPH aux_owner ANY');
+            ASSERT (SELECT count(*)=0 FROM aux_owner.nodes);
+            PERFORM gql.request('USE aux_owner INSERT (:N)');
+        ELSE
+            PERFORM gql.request('DROP GRAPH ' || g);
+        END IF;
+        IF g='aux_owner' THEN
+            ASSERT 'aux_peer._graph'::regclass::oid=peer AND gql._check_graph('aux_peer');
+        END IF;
+        FOR item IN SELECT DISTINCT classid::regclass AS catalog FROM pg_temp.graph_parts LOOP
+            EXECUTE format('SELECT EXISTS (SELECT FROM %s c JOIN pg_temp.graph_parts p
+                ON p.classid=$1 AND p.objid=c.oid)',item.catalog) INTO live USING item.catalog;
+            ASSERT NOT live, item.catalog::text;
+        END LOOP;
+        FOR item IN SELECT DISTINCT classid::regclass AS catalog FROM pg_temp.shared_parts LOOP
+            EXECUTE format('SELECT NOT EXISTS (SELECT FROM pg_temp.shared_parts p
+                WHERE p.classid=$1 AND NOT EXISTS (SELECT FROM %s c WHERE c.oid=p.objid))',
+                item.catalog) INTO live USING item.catalog;
+            ASSERT live, item.catalog::text;
+        END LOOP;
+        DELETE FROM pg_temp.shared_parts;
+        DELETE FROM pg_temp.graph_parts;
+    END LOOP;
+END $auxiliary_objects$;
+ROLLBACK;
+
+BEGIN;
+CREATE ROLE "Principal 東";
+GRANT USAGE ON SCHEMA gql TO "Principal 東";
+SET LOCAL SESSION AUTHORIZATION "Principal 東";
+DO $authorization_name$
+BEGIN
+    ASSERT (SELECT v = 'Principal 東' FROM gql.request('RETURN SESSION_USER AS v') AS t(v text));
+    ASSERT NOT has_schema_privilege(SESSION_USER,'minimum','CREATE');
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n) RETURN TRUE AS v') AS t(v boolean);
+        RAISE EXCEPTION 'new principal inherited a working graph';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'this GQL expression requires a working graph', SQLERRM;
+    END;
+    PERFORM gql.request('SESSION SET VALUE $local_key = 5');
+    ASSERT (SELECT v FROM gql.request('RETURN $local_key = 5 AS v') AS t(v boolean));
+    PERFORM gql.request('SESSION CLOSE');
+    ASSERT gql.session_time_zone_displacement() IS NULL;
+    BEGIN
+        PERFORM FROM gql.request('RETURN $local_key = 5 AS v') AS t(v boolean);
+        RAISE EXCEPTION 'new session inherited a session parameter';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    ASSERT (SELECT v = 'Principal 東' FROM gql.request('RETURN SESSION_USER AS v') AS t(v text));
+    ASSERT gql.session_time_zone_displacement() = '+00:00';
+END $authorization_name$;
+ROLLBACK;
+
 -- The host selects the initial graph. Graph updates and USE are optional.
 SELECT gql.request('SESSION SET GRAPH minimum');
+
+-- §5.3.2.4. Containing and contained restrictions apply together.
+-- A prohibited construct must fail even if its parent runs zero times.
+DO $static_order$
+DECLARE
+    enclosing text;
+    expr text;
+    q text;
+    forbidden constant text[] := ARRAY[
+        'EXISTS { MATCH (q) RETURN NO BINDINGS }',
+        'EXISTS { MATCH (q) YIELD NO BINDINGS RETURN q }',
+        'EXISTS { MATCH (TEMP q) RETURN q }',
+        'EXISTS { MATCH ()-[TEMP e]->() RETURN e }',
+        'EXISTS { RETURN 1 IS TYPED GROUP LIST<INT> AS v }',
+        'EXISTS { RETURN 1 IS TYPED LIST<ANY<INT>> AS v }'
+    ];
+    invalid constant text[] := ARRAY[
+        'missing IS NULL','missing.k IS NULL','$missing IS NULL','NOT 1','1 AND TRUE',
+        '1 = TRUE','TRUE < 1','TRUE+1=0','(TRUE-1)=0','UPPER(1) IS NULL',
+        'SUM(TRUE) IS NULL','AVG(FALSE) IS NULL','COUNT(missing) = 0',
+        'CASE WHEN 1 THEN TRUE ELSE FALSE END','CASE WHEN FALSE THEN 1 ELSE TRUE END',
+        'COALESCE(TRUE,1)','NULLIF(TRUE,1)','1 || TRUE IS NULL','NOT (1=TRUE)','(1=TRUE) IS FALSE',
+        'EXISTS { MATCH (q) RETURN missing AS v }','EXISTS { MATCH (q) RETURN 1 AS v,2 AS v }',
+        'EXISTS { MATCH (q) RETURN 1 }','EXISTS { MATCH (q) WHERE missing=1 RETURN q }',
+        'EXISTS { MATCH (q) RETURN q ORDER BY unknown_name }','EXISTS { RETURN * }',
+        'EXISTS { MATCH (q) RETURN q AS x ORDER BY COUNT(*) }'
+    ];
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM minimum.nodes);
+    FOREACH enclosing IN ARRAY ARRAY[
+        'RETURN %s AS ok',
+        'MATCH (n) RETURN %s AS ok',
+        'MATCH (n WHERE %s) RETURN TRUE AS ok',
+        'MATCH (n) WHERE %s RETURN TRUE AS ok',
+        'MATCH (n) OPTIONAL MATCH (m) WHERE %s RETURN TRUE AS ok',
+        'MATCH (n) MATCH (m) WHERE %s RETURN TRUE AS ok',
+        'MATCH (n) WHERE FALSE AND %s RETURN TRUE AS ok',
+        'RETURN CASE WHEN TRUE THEN TRUE ELSE %s END AS ok',
+        'RETURN TRUE OR %s AS ok',
+        'RETURN COALESCE(TRUE,%s) AS ok',
+        'RETURN CASE WHEN 1/0=0 THEN TRUE ELSE %s END AS ok',
+        'RETURN COALESCE(1/0=0,%s) AS ok',
+        'RETURN EXISTS { MATCH (m) RETURN %s AS v } AS ok',
+        'RETURN EXISTS { MATCH (m) WHERE %s RETURN TRUE AS v } AS ok',
+        'RETURN EXISTS { MATCH (m) RETURN %s AS v LIMIT 0 } AS ok',
+        'RETURN CASE WHEN FALSE THEN EXISTS { MATCH (m) RETURN %s AS v } ELSE TRUE END AS ok'
+    ] LOOP
+        -- First prove the enclosing grammar and result type independently.
+        q := format(replace(enclosing,'1/0','1/1'),'EXISTS { MATCH (TEMP) RETURN TEMP }');
+        PERFORM FROM gql.request(q) t(ok boolean);
+        PERFORM FROM gql.flag(q);
+        FOREACH expr IN ARRAY forbidden || invalid LOOP
+            q := format(enclosing,expr);
+            IF expr = ANY(forbidden) THEN
+                BEGIN
+                    PERFORM FROM gql.flag(q);
+                    RAISE EXCEPTION 'flagger accepted %',q;
+                EXCEPTION WHEN syntax_error OR SQLSTATE '42000' THEN NULL;
+                END;
+            END IF;
+            BEGIN
+                PERFORM FROM gql.request(q) t(ok boolean);
+                RAISE EXCEPTION 'accepted %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+            END;
+        END LOOP;
+    END LOOP;
+
+    -- The one differing child cannot borrow a previous valid
+    -- annotation merely because its inputs and all probes are empty.
+    FOREACH expr IN ARRAY ARRAY['missing','m AS x,m AS x','NO BINDINGS','m AS n',
+        'm ORDER BY unknown_name','1','TRUE + 1 AS x','1 AND TRUE AS x']
+    LOOP
+        q := 'MATCH (n) RETURN COALESCE(' ||
+             repeat('NULLIF(EXISTS { MATCH (m) RETURN m },TRUE),',520) ||
+             'EXISTS { MATCH (m) RETURN ' || expr || ' }) AS v';
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'accepted invalid final probe %',expr;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+    -- These operands are well-typed. A missing outer row never
+    -- reaches the child and a non-empty input reports the inner error.
+    FOR expr IN VALUES ('ABS(1/0)>0'),('EXISTS { RETURN 1/0 AS v }'),
+        ('EXISTS { RETURN EXISTS { RETURN 1/0 AS v } AS hit }')
+    LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (n) RETURN ' || expr || ' AS v')
+            t(v boolean)),expr;
+        BEGIN
+            PERFORM FROM gql.request('RETURN ' || expr || ' AS v') t(v boolean);
+            RAISE EXCEPTION 'missed reached child error %',expr;
+        EXCEPTION WHEN division_by_zero THEN NULL;
+        END;
+    END LOOP;
+END $static_order$;
+
+CREATE FUNCTION pg_temp.status_count() RETURNS integer
+AS '$libdir/pg_gql', 'pg_gql_test_status_count' LANGUAGE C;
+CREATE FUNCTION pg_temp.status_description(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_status_description' LANGUAGE C STRICT;
+
+-- §4.9.2. Rebuild the expected digest independently with index.py.
+-- This covers all server mappings without publishing a copy of Table 8.
+DO $status_descriptions$
+DECLARE
+    code text;
+    descriptions text := '';
+    checked text[] := '{}';
+BEGIN
+    FOREACH code IN ARRAY ARRAY[
+        '00000','00001','01004','01G03','01G11','02000','22001','22003','22004',
+        '22011','22012','22018','2201E','2201F','22027','2202F','22G02','22G03',
+        '22G04','22G0H','22G0M','22G0W','22G11','25G03','42000'
+    ] LOOP
+        -- §23.1. Every registered server code is standard and must
+        -- occur exactly once in the XML-checked list. 40PGA is client-only.
+        ASSERT code COLLATE "C" ~ '^[0-4A-H][0-9A-Z][0-4A-H][0-9A-Z]{2}$', code;
+        ASSERT NOT code = ANY(checked), code;
+        checked := array_append(checked,code);
+        ASSERT pg_temp.status_description(code) IS NOT NULL, code;
+        descriptions := descriptions || code || ' ' || pg_temp.status_description(code) || chr(10);
+    END LOOP;
+    ASSERT cardinality(checked) = pg_temp.status_count();
+    ASSERT pg_temp.status_description('00000') = 'note: successful completion';
+    ASSERT pg_temp.status_description('22012') = 'error: data exception - division by zero';
+    ASSERT pg_temp.status_description('25G03') = 'error: invalid transaction state - read-only GQL-transaction';
+    FOREACH code IN ARRAY ARRAY['22000', '23505', '42P01', 'ZZZZZ'] LOOP
+        ASSERT pg_temp.status_description(code) IS NULL, code;
+    END LOOP;
+    ASSERT encode(sha256(convert_to(descriptions, 'UTF8')), 'hex') =
+        'e474a28ebab59fe5dea4824f573f20ec9e5095acf59cb7dcc6cde7418e035ee5';
+END $status_descriptions$;
+
+-- §4.7.3 step 4. Language errors use one status even when the SQL
+-- entry points historically distinguish several parser conditions.
+DO $invalid_programs$
+DECLARE
+    q text;
+    detail text;
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN TABLE { RETURN 1 AS x, 2 AS x } AS v',
+        'RETURN 1 IS TYPED LIST<unknown_type> AS v',
+        'RETURN CAST(1 AS unknown_type) AS v',
+        'LET x TYPED unknown_type = 1 RETURN x AS v',
+        'MATCH (a)-[e]->{2,1}(b) RETURN a AS v',
+        'MATCH ((x)-[e]->(y)){0} RETURN x AS v',
+        'INSERT (:N&N)',
+        'SESSION SET TABLE $bad_table = TABLE { RETURN 1 AS a, 2 AS a }',
+        'CREATE GRAPH bad_source { NODE TYPE N LABEL N {p INT, p INT} }',
+        'CREATE GRAPH bad_source { NODE TYPE N LABEL N, NODE TYPE N LABEL M }',
+        'CREATE GRAPH bad_source LIKE missing_source',
+        'CREATE GRAPH TYPE bad_source LIKE missing_source',
+        'CREATE GRAPH bad_source LIKE pg_catalog',
+        'CREATE GRAPH IF NOT EXISTS minimum LIKE missing_source',
+        'CREATE GRAPH new_source ANY DROP GRAPH new_source CREATE GRAPH bad_source LIKE new_source'
+    ] LOOP
+        BEGIN
+            IF q ~ '^(SESSION|CREATE)' THEN
+                PERFORM gql.request(q);
+            ELSE
+                PERFORM FROM gql.request(q) AS t(v jsonb);
+            END IF;
+            RAISE EXCEPTION 'accepted invalid program %', q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: ' || pg_temp.status_description('42000'), q;
+        END;
+        ASSERT to_regnamespace('bad_source') IS NULL AND to_regnamespace('new_source') IS NULL;
+        ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
+    END LOOP;
+    PERFORM gql.request('CREATE GRAPH new_source { NODE TYPE N LABEL N }
+                         CREATE GRAPH good_copy LIKE new_source');
+    ASSERT to_regnamespace('good_copy') IS NOT NULL;
+    PERFORM gql.request('DROP GRAPH good_copy DROP GRAPH new_source');
+    BEGIN
+        PERFORM FROM gql.query('minimum','MATCH (a)-[e]->{2,1}(b) RETURN GRAPH_ID(a)') AS t(v gql.graphid);
+        RAISE EXCEPTION 'reversed path bounds accepted by direct SQL';
+    EXCEPTION WHEN SQLSTATE '22023' THEN NULL;
+    END;
+    BEGIN
+        PERFORM gql.execute_ddl('CREATE GRAPH bad_source LIKE missing_source');
+        RAISE EXCEPTION 'unknown LIKE graph accepted by direct SQL';
+    EXCEPTION WHEN SQLSTATE '3F000' THEN NULL;
+    END;
+END $invalid_programs$;
+
+BEGIN READ ONLY;
+DO $readonly_source$
+DECLARE
+    detail text;
+BEGIN
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH bad_source LIKE missing_source');
+        RAISE EXCEPTION 'missing graph not detected during annotation';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT detail = 'Status: ' || pg_temp.status_description('42000');
+    END;
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH bad_source LIKE minimum');
+        RAISE EXCEPTION 'accepted graph creation while read only';
+    EXCEPTION WHEN SQLSTATE '25G03' THEN NULL;
+    END;
+END $readonly_source$;
+ROLLBACK;
+
+BEGIN;
+CREATE ROLE source_reader;
+GRANT USAGE ON SCHEMA gql TO source_reader;
+SELECT format('GRANT CREATE ON DATABASE %I TO source_reader', current_database()) \gexec
+SET LOCAL ROLE source_reader;
+DO $source_privileges$
+DECLARE
+    detail text;
+    hint text;
+    stmt text;
+BEGIN
+    FOR stmt IN VALUES ('CREATE GRAPH bad_copy LIKE minimum'),
+                       ('CREATE GRAPH TYPE bad_copy_type LIKE minimum')
+    LOOP
+        BEGIN
+            PERFORM gql.request(stmt);
+            RAISE EXCEPTION 'read inaccessible source in %', stmt;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, hint = PG_EXCEPTION_HINT;
+            ASSERT SQLERRM = 'permission denied to read a GQL graph', stmt;
+            ASSERT detail = 'Status: error: syntax error or access rule violation', stmt;
+            ASSERT hint LIKE 'USAGE privilege is required on schema %', stmt;
+        END;
+    END LOOP;
+END $source_privileges$;
+ROLLBACK;
+
+-- §§4.6.4 and 4.7.3. An exception block is a host subtransaction.
+-- Recover twice, including rethrow from an inner handler. The original
+-- graph and the outer transaction survive, but neither inner graph does.
+BEGIN;
+DO $host_recovery$
+DECLARE
+    original oid := 'minimum._graph'::regclass;
+    detail text;
+    outer_xid xid8;
+    item record;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH outer_saved ANY');
+    outer_xid := pg_current_xact_id();
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH middle_lost ANY');
+        BEGIN
+            PERFORM gql.request('CREATE OR REPLACE GRAPH minimum ANY CREATE GRAPH inner_lost ANY');
+            ASSERT 'minimum._graph'::regclass::oid <> original;
+            PERFORM FROM gql.request('RETURN 1/0 AS v') AS t(v numeric);
+            RAISE EXCEPTION 'zero divisor accepted';
+        EXCEPTION WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: ' || pg_temp.status_description('22012'),detail;
+            ASSERT 'minimum._graph'::regclass::oid = original;
+            ASSERT to_regnamespace('inner_lost') IS NULL AND to_regnamespace('middle_lost') IS NOT NULL;
+            ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
+            RAISE;
+        END;
+    EXCEPTION WHEN division_by_zero THEN
+        ASSERT to_regnamespace('middle_lost') IS NULL AND to_regnamespace('outer_saved') IS NOT NULL;
+        ASSERT pg_current_xact_id() = outer_xid;
+    END;
+    -- Validation, narrow bounded casts, arithmetic and substring errors
+    -- must all return the status and its matching description.
+    FOR item IN SELECT * FROM (VALUES
+        ('RETURN CAST(TRUE AS STRING(2)) AS v','text','22001'),
+        ('RETURN CAST(FALSE AS VARCHAR(1)) AS v','text','22001'),
+        ('RETURN CAST(256 AS UINT8) AS v','int','22003'),
+        ('RETURN CAST(-129 AS INT8) AS v','int','22003'),
+        ('RETURN CAST(100 AS DECIMAL(3,1)) AS v','numeric','22003'),
+        ('RETURN 1e308 * 2 AS v','float8','22003'),
+        ('RETURN 1e-300 / 1e300 AS v','float8','22003'),
+        ('RETURN SUM(1/0) AS v','numeric','22012'),
+        ('RETURN RIGHT(''abc'',-1) AS v','text','22011'),
+        ('RETURN LEFT(''abc'',-1) AS v','text','22011'),
+        ('RETURN CASE WHEN TRUE THEN 1 ELSE $absent END AS v','numeric','42000')
+    ) AS failures(source,carrier,state)
+    LOOP
+        BEGIN
+            PERFORM gql.request('CREATE GRAPH inner_lost ANY');
+            EXECUTE format('SELECT v FROM gql.request($1) AS t(v %s)',item.carrier) USING item.source;
+            RAISE EXCEPTION 'accepted %',item.source;
+        EXCEPTION WHEN OTHERS THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLSTATE = item.state AND detail = 'Status: ' || pg_temp.status_description(item.state),
+                item.source || ' -> ' || SQLSTATE || ' ' || SQLERRM || ' ' || detail;
+        END;
+        ASSERT to_regnamespace('inner_lost') IS NULL AND pg_current_xact_id() = outer_xid;
+        ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
+    END LOOP;
+    PERFORM gql.request('DROP GRAPH outer_saved');
+END $host_recovery$;
+ROLLBACK;
+
+DO $shift_sign$
+DECLARE
+    item record;
+    bad text;
+    detail text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('Z','+00:00'), ('+00','+00:00'), ('+0000','+00:00'), ('+00:00','+00:00'),
+        ('-00:01','-00:01'), ('-0030','-00:30'), ('-01','-01:00'), ('+1359','+13:59'),
+        ('+14:00','+14:00'), ('-14','-14:00')
+    ) AS shifts(src,expected)
+    LOOP
+        PERFORM gql.request(format('SESSION SET TIME ZONE %L',item.src));
+        ASSERT gql.session_time_zone_displacement() = item.expected, item.src;
+    END LOOP;
+    FOREACH bad IN ARRAY ARRAY['-00', '-0000', '-00:00', '-14:01', '+1460',
+                               '+15', '-12:60', '+0X', '+0:0', '+000:', '-00:0x', '+00:00 ']
+    LOOP
+        BEGIN
+            PERFORM gql.request(format('SESSION SET TIME ZONE %L',bad));
+            RAISE EXCEPTION 'accepted invalid offset %',bad;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: ' || pg_temp.status_description(SQLSTATE), bad;
+        END;
+        ASSERT gql.session_time_zone_displacement() = '-14:00';
+    END LOOP;
+    PERFORM gql.request('SESSION RESET TIME ZONE');
+    ASSERT gql.session_time_zone_displacement() = '+00:00';
+END $shift_sign$;
+
+-- §20.8 GR4 q and §23.1. An explicit conversion must not change
+-- the input domain of a predicate or of a store assignment.
+BEGIN;
+DO $cast_diagnostics$
+DECLARE
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH cast_checks ANY');
+    PERFORM gql.request('SESSION SET GRAPH cast_checks');
+    PERFORM gql.request($q$INSERT (:N {s:' True ',f:'FaLse',b:TRUE,u:'UNKNOWN',bad:'t'})$q$);
+    ASSERT (SELECT a AND NOT b AND c IS NULL AND d='TRUE' AND e='FALSE'
+            FROM gql.request($q$MATCH (n:N) RETURN CAST(n.s AS BOOLEAN) AS a,
+                CAST(n.f AS BOOLEAN) AS b, CAST(n.u AS BOOLEAN) AS c,
+                CAST(n.b AS STRING) AS d, CAST(FALSE AS STRING) AS e$q$)
+            AS t(a bool,b bool,c bool,d text,e text));
+    ASSERT (SELECT v FROM gql.request($q$MATCH (n:N) WHERE CAST(n.s AS BOOLEAN)
+        LET x TYPED BOOLEAN = n.b RETURN x AS y NEXT RETURN
+        CAST(y AS STRING)='TRUE' AND EXISTS {MATCH (m:N) WHERE CAST(m.s AS BOOLEAN)} AS v$q$)
+        AS t(v bool));
+    ASSERT (SELECT v FROM gql.request($q$RETURN CASE WHEN FALSE THEN CAST('bad' AS BOOLEAN)
+        ELSE CAST('tRuE' AS BOOLEAN) END AS v$q$) AS t(v bool));
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN CAST(''yes'' AS BOOLEAN) AS v',
+        'RETURN CAST(''1'' AS BOOLEAN) AS v',
+        'RETURN CAST(''TRUE!'' AS BOOLEAN) AS v',
+        'MATCH (n:N) WHERE CAST(n.bad AS BOOLEAN) RETURN TRUE AS v',
+        'MATCH (n:N) LET x TYPED STRING = n.bad RETURN x AS y NEXT RETURN CAST(y AS BOOLEAN) AS v'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v bool);
+            RAISE EXCEPTION 'accepted %',q;
+        EXCEPTION WHEN SQLSTATE '22018' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: ' || pg_temp.status_description(SQLSTATE), q;
+        END;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:N) RETURN n.s AND TRUE AS v',
+        'MATCH (n:N) LET x TYPED BOOLEAN = n.s RETURN x IS TRUE AS v',
+        'MATCH (n:N) RETURN n.s=n.b AS v'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v bool);
+            RAISE EXCEPTION 'accepted %',q;
+        EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '22G04' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLSTATE = CASE WHEN q LIKE '%n.s=n.b%' THEN '22G04' ELSE '22G03' END
+                AND detail = 'Status: ' || pg_temp.status_description(SQLSTATE), q;
+        END;
+    END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH minimum');
+END $cast_diagnostics$;
+ROLLBACK;
+
 DO $values$
 DECLARE
     keys text[] := ARRAY['s','b','i','f','d','wide','nothing_here'];
@@ -126,6 +3877,129 @@ BEGIN
             AS t(g gql.typed_node_value));
     ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH ()-[e:U]->() RETURN e') AS t(e gql.typed_edge_value));
 
+    -- §16.3 CR 1. NO, BINDINGS and TEMP are identifiers when used alone.
+    FOR stmt IN VALUES
+        ('MATCH (NO:L) YIELD NO RETURN NO.b IS TRUE AS ok'),
+        ('MATCH (no:L)-[bindings:E]->(TEMP) YIELD no, bindings, TEMP RETURN no.b AND bindings.b AND TEMP IS NOT NULL AS ok'),
+        ('MATCH (bindings:L) YIELD bindings RETURN bindings.b IS TRUE AS ok'),
+        ('MATCH (TEMP:L) YIELD TEMP RETURN TEMP.b IS TRUE AS ok')
+    LOOP
+        ASSERT (SELECT count(*) = 1 FROM gql.flag(stmt) WHERE feature_id = 'GQ19'), stmt;
+        SELECT v INTO STRICT hit FROM gql.request(stmt) AS t(v boolean);
+        ASSERT hit, stmt;
+    END LOOP;
+
+    -- Static flagging must also reject specification-only syntax.
+    FOREACH stmt IN ARRAY ARRAY[
+        'RETURN NO BINDINGS',
+        'MATCH (p) YIELD NO BINDINGS RETURN TRUE AS v',
+        'MATCH (TEMP p) RETURN TRUE AS v',
+        'RETURN 1 IS TYPED GROUP LIST<INT> AS v',
+        'RETURN 1 IS TYPED ANY<INT> AS v'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.flag(stmt);
+            RAISE EXCEPTION 'flagger accepted %', stmt;
+        EXCEPTION WHEN syntax_error OR SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+
+    -- §18.9 CR 1 and 51 also apply within procedure and session declarations.
+    -- A valid but unsupported session initializer must still report 0A000.
+    FOR stmt IN VALUES
+        ('SESSION SET TABLE $t TABLE { k ANY<INT> } = $other'),
+        ('SESSION SET VALUE $v GROUP ARRAY = 1'),
+        ('SESSION SET GRAPH $g GRAPH { (:T { a GROUP ARRAY }) } = minimum'),
+        ('SESSION SET TABLE $t TYPED TABLE { k ANY<INT> } = $other'),
+        ('SESSION SET TABLE $t :: TABLE { k GROUP LIST<INT> } = $other'),
+        ('SESSION SET TABLE $t :: ANY BINDING TABLE { k LIST<ANY<INT>> } = $other'),
+        ('SESSION SET VALUE $v TYPED ANY<INT> = 1'),
+        ('SESSION SET VALUE $v :: INT GROUP ARRAY = 1'),
+        ('SESSION SET GRAPH $g TYPED GRAPH { (:T { a ANY<INT> }) } = minimum'),
+        ('{ TABLE t :: TABLE { k GROUP LIST<INT> } = $other RETURN TRUE AS ok }'),
+        ('{ TABLE t :: TABLE { k RECORD { a :: ANY<INT> } } = $other RETURN TRUE AS ok }'),
+        ('{ VALUE v TYPED ANY<INT> = 1 RETURN TRUE AS ok }'),
+        ('{ GRAPH g TYPED GRAPH { (:T { a GROUP ARRAY }) } = minimum RETURN TRUE AS ok }')
+    LOOP
+        BEGIN
+            PERFORM FROM gql.flag(stmt);
+            RAISE EXCEPTION 'flagger accepted a prohibited annotation in %', stmt;
+        EXCEPTION WHEN syntax_error OR SQLSTATE '42000' THEN NULL;
+        END;
+        BEGIN
+            IF starts_with(stmt, 'SESSION') THEN
+                PERFORM gql.request(stmt);
+            ELSE
+                PERFORM FROM gql.request(stmt) AS q(ok boolean);
+            END IF;
+            RAISE EXCEPTION 'request accepted a prohibited annotation in %', stmt;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: syntax error or access rule violation', stmt;
+        END;
+    END LOOP;
+    FOR item IN SELECT * FROM (VALUES
+        ('SESSION SET TABLE $t TABLE { k ANY<INT | STRING> } = $other', 'GV67'),
+        ('SESSION SET VALUE $v ANY<INT | STRING> = 1', 'GV67'),
+        ('SESSION SET GRAPH $g ANY PROPERTY GRAPH = minimum', 'GV60'),
+        ('SESSION SET TABLE $t :: ANY TABLE { k INT } = $other', 'GV61'),
+        ('SESSION SET TABLE $t :: BINDING TABLE { k :: ANY VALUE<INT | STRING> } = $other', 'GV67'),
+        ('SESSION SET VALUE $v TYPED ANY<INT | STRING> = 1', 'GV67'),
+        ('SESSION SET GRAPH $g TYPED ANY PROPERTY GRAPH = minimum', 'GV60')
+    ) AS annotations(q, feature) LOOP
+        ASSERT EXISTS (SELECT FROM gql.flag(item.q) WHERE feature_id = item.feature), item.q;
+        BEGIN
+            PERFORM gql.request(item.q);
+            RAISE EXCEPTION 'unexpected execution of %', item.q;
+        EXCEPTION WHEN feature_not_supported THEN NULL;
+        END;
+    END LOOP;
+    FOR stmt IN VALUES
+        ('{ VALUE v ANY<INT | STRING> = 1 RETURN v = 1 AS ok }'),
+        ('{ TABLE t TABLE { k ANY<INT | STRING> } = TABLE { RETURN 1 AS k } RETURN TRUE AS ok }'),
+        ('{ VALUE v TYPED ANY<INT | STRING> = 1 RETURN v = 1 AS ok }'),
+        ('{ VALUE v :: ANY VALUE<INT | INT> = 1 RETURN v = 1 AS ok }'),
+        ('{ TABLE t :: TABLE { k ANY<INT | STRING> } = TABLE { RETURN 1 AS k } RETURN TRUE AS ok }')
+    LOOP
+        ASSERT EXISTS (SELECT FROM gql.flag(stmt) WHERE feature_id = 'GV67'), stmt;
+        ASSERT (SELECT ok FROM gql.request(stmt) AS q(ok boolean)), stmt;
+    END LOOP;
+
+    stmt := '{ GRAPH g ANY PROPERTY GRAPH = minimum RETURN TRUE AS ok }';
+    ASSERT EXISTS (SELECT FROM gql.flag(stmt) WHERE feature_id = 'GV60'), stmt;
+    ASSERT (SELECT ok FROM gql.request(stmt) AS q(ok boolean)), stmt;
+
+    -- §21.3 SR 1–6, 14–21, 24–25. Escapes contribute their decoded
+    -- length. Ordinary identifiers preserve case, even across delimiters.
+    FOR stmt IN VALUES
+        ('mAtCh (a:L)-[e:E]->(A) rEtUrN `a` <> A AND e.b IS TRUE AS ok'),
+        ('MATCH (`a`:L) RETURN a.b IS TRUE AS ok'),
+        ('MATCH (`a b`:L) RETURN `a\u0020b`.b IS TRUE AS ok'),
+        ('MATCH (`\uE000`:L) RETURN `' || chr(57344) || '`.b IS TRUE AS ok'),
+        ('MATCH (' || repeat('東',127) || ':L) RETURN `' || repeat('\u6771',127) || '`.b IS TRUE AS ok'),
+        ('RETURN' || chr(133) || 'TRUE' || chr(8232) || 'AS' || chr(12288) || 'ok'),
+        ('RETURN/* gap */TRUE/* gap */AS/* gap */ok')
+    LOOP
+        SELECT v INTO STRICT hit FROM gql.request(stmt) AS t(v boolean);
+        ASSERT hit, stmt;
+    END LOOP;
+
+    -- §21.2 SR 54–57, §21.3 SR 13–16. Each byte literal part must
+    -- contain complete octets, including after comment replacement.
+    FOR stmt IN VALUES
+        ($q$RETURN x'4 1 4 2' AS v$q$),
+        ($q$RETURN X'41'
+            '42' AS v$q$),
+        ($q$RETURN X'4 1'/* line
+            break */'4 2' AS v$q$),
+        (E'RETURN X''41''// line\r\n''42'' AS v'),
+        (E'RETURN X''''\n''4142''\n'''' AS v')
+    LOOP
+        ASSERT (SELECT count(*) = 1 AND min(character_position) = 8
+                FROM gql.flag(stmt) WHERE feature_id = 'GV35'), stmt;
+        ASSERT (SELECT v = decode('4142','hex') FROM gql.request(stmt) AS t(v bytea)), stmt;
+    END LOOP;
+
     -- §§14,16,19–22. Explicit and absent null properties, optional matches,
     -- three-valued logic, Unicode, numeric combination, unit set functions.
     FOR stmt IN VALUES
@@ -157,6 +4031,9 @@ BEGIN
 
     -- §§4.7, 22.1, 23.1. Validation of unreachable code precedes evaluation.
     FOR item IN SELECT * FROM (VALUES
+        ('MATCH (p:L) RETURN p.b + 1 AS v','22G03'),
+        ('MATCH (p:L) RETURN UPPER(p.i) AS v','22G03'),
+        ('RETURN TRIM(BOTH ''ab'' FROM ''abba'') IS NULL AS v','22027'),
         ('RETURN 1 / 0 AS v','22012'),
         ('MATCH (p:L) RETURN -p.i AS v','22003'),
         ('MATCH (p:L) RETURN p.b = p.s AS v','22G04'),
@@ -164,6 +4041,37 @@ BEGIN
         ('RETURN CASE WHEN TRUE THEN TRUE ELSE $missing END AS v','42000'),
         ('MATCH (p:Missing) RETURN unknown_name AS v','42000'),
         ('MATCH (type) RETURN type','42000'),
+        -- §14.11, §16.3, §16.7 CR 1 and §18.9 CR 1, 51. These
+        -- prohibitions apply even with optional features enabled.
+        ('MATCH (NO) RETURN NO BINDINGS','42000'),
+        ('MATCH (p) YIELD NO BINDINGS RETURN TRUE AS v','42000'),
+        ('MATCH (NO) YIELD NO BINDINGS RETURN TRUE AS v','42000'),
+        ('MATCH (p) WHERE EXISTS { MATCH (q) YIELD NO BINDINGS RETURN TRUE AS v } RETURN TRUE AS v','42000'),
+        ('MATCH (a)-[TEMP b]->(d) RETURN TRUE AS v','42000'),
+        ('RETURN 1 IS TYPED GROUP LIST<INT> AS v','42000'),
+        ('RETURN 1 IS TYPED GROUP ARRAY AS v','42000'),
+        ('RETURN 1 IS TYPED INT GROUP LIST AS v','42000'),
+        ('RETURN 1 IS TYPED LIST<ANY<INT>> AS v','42000'),
+        ('RETURN 1 IS TYPED ANY VALUE<INT> AS v','42000'),
+        -- §21.3 SR 3–5, 11, 14, 17–18 and CR 1; §21.2 SR 54–57.
+        ('MATCH (``:L) RETURN TRUE AS v','42000'),
+        ('MATCH (`\u0000`:L) RETURN TRUE AS v','42000'),
+        ('MATCH (`\u00A0`:L) RETURN TRUE AS v','42000'),
+        ('MATCH (`\u200D`:L) RETURN TRUE AS v','42000'),
+        ('MATCH (`\u2028`:L) RETURN TRUE AS v','42000'),
+        ('MATCH (`\u2029`:L) RETURN TRUE AS v','42000'),
+        ('MATCH (`' || repeat('\u6771',128) || '`:L) RETURN TRUE AS v','42000'),
+        ('MATCH (' || repeat('東',128) || ':L) RETURN TRUE AS v','42000'),
+        ('MATCH (ſelect:L) RETURN TRUE AS v','42000'),
+        ('MATCH (`\u0378`:L) RETURN TRUE AS v','42000'),
+        ('RETURN /*' || chr(8238) || '*/TRUE AS v','42000'),
+        ('RETURN TRUE AS v //' || chr(8294),'42000'),
+        ('RETURN 1AS v','42000'),
+        ('RETURN X''41''AS v','42000'),
+        ('RETURN X''41'' ''42'' AS v','42000'),
+        ('RETURN X''41''/* gap */''42'' AS v','42000'),
+        (E'RETURN X''4''\n''142'' AS v','42000'),
+        (E'RETURN X''41\n42'' AS v','42000'),
         ('MATCH (TEMP p) RETURN p IS NOT NULL AS ok','42000'),
         ('RETURN NO BINDINGS','42000'),
         ('RETURN *','42000'),
@@ -173,7 +4081,7 @@ BEGIN
         BEGIN
             IF item.state = '22012' THEN
                 PERFORM FROM gql.request(item.q) AS t(v numeric);
-            ELSIF item.state IN ('22003','22011') THEN
+            ELSIF item.state IN ('22003','22011','22G03') THEN
                 PERFORM FROM gql.request(item.q) AS t(v gql.property_scalar);
             ELSE
                 PERFORM FROM gql.request(item.q) AS t(v boolean);
@@ -181,12 +4089,2067 @@ BEGIN
             RAISE EXCEPTION 'accepted %', item.q;
         EXCEPTION WHEN OTHERS THEN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
-            ASSERT SQLSTATE = item.state AND detail LIKE 'Status: error: %',
+            ASSERT SQLSTATE = item.state AND detail = 'Status: ' || pg_temp.status_description(item.state),
                 item.q || ' -> ' || SQLSTATE || ' ' || SQLERRM || ' ' || detail;
         END;
     END LOOP;
+    ASSERT (SELECT ok FROM gql.request('MATCH (p:L) RETURN p.b AND $p = 7 AS ok',
+            ARRAY[ROW('p', gql.pack_property_scalar(7))::gql.parameter]) AS t(ok boolean));
 END $values$;
+
+-- §§5.3.2.6 D1–D2 and 20.24 SR 3. Preserve the written TRIM syntax
+-- for feature detection while applying the same defaults to graph values.
+BEGIN;
+DO $trim_defaults_fixed$
+DECLARE
+    item record;
+    q text;
+    observed text[];
+BEGIN
+    PERFORM gql.request('INSERT (:TrimDefaults181 {kind:''both'',s:'' fox ''}),
+        (:TrimDefaults181 {kind:''left'',s:'' fox''}),(:TrimDefaults181 {kind:''right'',s:''fox ''}),
+        (:TrimDefaults181 {kind:''other'',s:'' fox# ''})');
+    PERFORM gql.request('INSERT (:TrimDefaults181 {kind:''missing''}),
+        (:TrimCharacter181 {s:'' fox '',c:''ab''})');
+
+    FOR item IN VALUES
+        ('n.s',ARRAY[]::text[],ARRAY['both','left','right']),
+        ('BOTH FROM n.s',ARRAY['GF06'],ARRAY['both','left','right']),
+        (''' '' FROM n.s',ARRAY['GF06'],ARRAY['both','left','right']),
+        ('BOTH '' '' FROM n.s',ARRAY['GF06'],ARRAY['both','left','right']),
+        ('LEADING FROM n.s',ARRAY['GF06'],ARRAY['left']),
+        ('TRAILING FROM n.s',ARRAY['GF06'],ARRAY['right'])
+    LOOP
+        q := format('MATCH (n:TrimDefaults181) WHERE TRIM(%s) = ''fox'' RETURN n.kind AS kind',
+                    item.column1);
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q)) = item.column2,q;
+        SELECT array_agg(name ORDER BY name) INTO observed
+        FROM (SELECT convert_from((gql.unpack_property_scalar(kind)).utf8,'UTF8') AS name
+              FROM gql.request(q) t(kind gql.property_scalar)) AS names;
+        ASSERT observed IS NOT DISTINCT FROM item.column3,q;
+    END LOOP;
+
+    q := 'MATCH (n:TrimDefaults181) WHERE n.kind = ''missing'' RETURN (TRIM(n.s)) IS NULL AS ok';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT ok FROM gql.request(q) t(ok boolean))
+        IS NOT DISTINCT FROM ARRAY[true],q;
+
+    q := 'MATCH (n:TrimDefaults181) WHERE TRIM(FROM n.s) = ''fox'' RETURN TRUE AS ok';
+    BEGIN
+        PERFORM FROM gql.flag(q);
+        RAISE EXCEPTION 'accepted bare FROM in %',q;
+    EXCEPTION WHEN syntax_error THEN NULL;
+    END;
+    BEGIN
+        PERFORM FROM gql.request(q) t(ok boolean);
+        RAISE EXCEPTION 'accepted bare FROM in %',q;
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+
+    q := 'MATCH (n:TrimCharacter181) WHERE TRIM(n.c FROM n.s) = ''fox'' RETURN TRUE AS ok';
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q)) = ARRAY['GF06'],q;
+    BEGIN
+        PERFORM FROM gql.request(q) t(ok boolean);
+        RAISE EXCEPTION 'accepted a two-character trim string in %',q;
+    EXCEPTION WHEN SQLSTATE '22027' THEN NULL;
+    END;
+END $trim_defaults_fixed$;
+ROLLBACK;
+
+-- §19.4. The shorthand, its explicit expansion and a query projecting
+-- false or null have the same test of non-emptiness. A private result name
+-- keeps the output disjoint from the fixed outer bindings.
+DO $existential_scope$
+DECLARE
+    q text;
+    pattern text;
+    item record;
+    detail text;
+BEGIN
+    FOREACH pattern IN ARRAY ARRAY[
+        '(n:L)', '(n)-[:E]->()', '(m:M) WHERE m=n AND m.b',
+        '(m:M) WHERE EXISTS { (n)-[:E]->(m) }'
+    ] LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'EXISTS { '||pattern||' }',
+            'EXISTS ('||pattern||')',
+            'EXISTS { MATCH '||pattern||' RETURN TRUE AS z }',
+            'EXISTS { MATCH '||pattern||' RETURN FALSE AS z }',
+            'EXISTS { MATCH '||pattern||' RETURN NULL AS z }'
+        ] LOOP
+            q := 'MATCH (n:M) RETURN '||q||' AS hit, n.b IS TRUE AS expected ORDER BY expected';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT (SELECT array_agg(hit)=ARRAY[false,true] AND bool_and(hit=expected)
+                    FROM gql.request(q) AS t(hit boolean,expected boolean)),q;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'EXISTS { (m) }','EXISTS ((m))','EXISTS { ()-[e]->() }',
+        'EXISTS { MATCH (m) RETURN TRUE AS z }',
+        'EXISTS { MATCH ()-[e]->() RETURN TRUE AS z }'
+    ] LOOP
+        q := 'MATCH (n:M) OPTIONAL MATCH (n)-[e:E]->(m) RETURN '||q||' AS hit ORDER BY hit';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT array_agg(hit)=ARRAY[false,true] FROM gql.request(q) AS t(hit boolean)),q;
+    END LOOP;
+    FOR item IN SELECT * FROM (VALUES
+        ('RETURN NULL AS v',true), ('RETURN FALSE AS v',true),
+        ('{ RETURN DISTINCT FALSE AS v ORDER BY v }',true),
+        ('MATCH (n:Missing) RETURN n',false),
+        ('OPTIONAL MATCH (n:Missing) RETURN n',true),
+        ('MATCH (n:M) RETURN DISTINCT *',true),
+        ('MATCH (n:M) RETURN EXISTS { (:Missing) } AS v',true)
+    ) AS cases(body,expected) LOOP
+        q := 'RETURN EXISTS { '||item.body||' } AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT v=item.expected FROM gql.request(q) AS t(v boolean)),q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY['RETURN EXISTS { MATCH (:L) } AS hit',
+                               'RETURN EXISTS (MATCH (:L) MATCH (:M)) AS hit'] LOOP
+        ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GQ22'),q;
+        ASSERT (SELECT hit FROM gql.request(q) AS t(hit boolean)),q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN EXISTS { FINISH } AS v',
+        'RETURN EXISTS { CREATE GRAPH invalid_child ANY } AS v',
+        'RETURN EXISTS { MATCH (n:M) RETURN TRUE AS v,FALSE AS v } AS v',
+        'RETURN EXISTS { (:L) RETURN TRUE AS v } AS v',
+        'RETURN EXISTS (MATCH (:L) RETURN TRUE AS v) AS v',
+        'RETURN EXISTS { (m:M) } AND m IS NOT NULL AS v'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'invalid existential body or leaked binding in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+    -- A successful witness does not suppress the error from a different
+    -- row when executing the nested query to completion.
+    FOREACH q IN ARRAY ARRAY[
+        'EXISTS { (m:M) WHERE 1 / CASE WHEN m.b THEN 1 ELSE 0 END > 0 }',
+        'EXISTS ((m:M) WHERE 1 / CASE WHEN m.b THEN 1 ELSE 0 END > 0)',
+        'EXISTS { MATCH (m:M) RETURN 1 / CASE WHEN m.b THEN 1 ELSE 0 END AS v }'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request('RETURN '||q||' AS v') AS t(v boolean);
+            RAISE EXCEPTION 'suppressed a nested query error in %',q;
+        EXCEPTION WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - division by zero',q;
+        END;
+    END LOOP;
+END $existential_scope$;
+
+-- §19.5 and §20.2. Test the syntax boundary in both parsers.
+-- Every input row here binds exactly one node/edge pair.
+DO $null_primaries$
+DECLARE
+    prefix constant text := 'MATCH (n:L)-[e:E]->(m) ';
+    args constant gql.parameter[] := ARRAY[ROW('arg', gql.pack_exact_scalar(7))::gql.parameter];
+    item record;
+    q text;
+    term text;
+    suffix text;
+    expected boolean;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('n',false),('e',false),('n.b',false),('e.d',false),('m.b',true),
+        ('NULL',true),('TRUE',false),('FALSE',false),('UNKNOWN',true),
+        ('1',false),('1e0',false),('''abc''',false),
+        ('SESSION_USER',false),('$arg',false),
+        ('(-1)',false),('(+1)',false),('(1+2)',false),('(n=m)',false),
+        ('(TRUE AND UNKNOWN)',true),('(''a''||''b'')',false),
+        ('(EXISTS { (n:L) })',false),('(CHAR_LENGTH(''a''))',false),
+        ('COALESCE(NULL,n.b)',false),('NULLIF(n.b,e.b)',true),
+        ('CASE n.b WHEN TRUE THEN FALSE END',false),
+        ('CASE WHEN m.b THEN TRUE END',true),
+        ('COUNT(*)',false),('COUNT(DISTINCT n.b)',false),('COUNT(NULL)',false),
+        ('MIN(NULL)',true),('MAX(TRUE)',false),('AVG(1)',false),('SUM(1)',false)
+    ) AS cases(expr,missing) LOOP
+        FOREACH suffix IN ARRAY ARRAY[' IS NULL',' IS NOT NULL'] LOOP
+            term := item.expr||suffix;
+            expected := item.missing=(suffix=' IS NULL');
+            q := prefix||'RETURN '||term||' AS hit';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT (SELECT hit=expected FROM gql.request(q,args) t(hit boolean)),q;
+            IF item.expr !~ '^(COUNT|MIN|MAX|AVG|SUM)' THEN
+                q := prefix||'WHERE '||term||' RETURN TRUE AS hit';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT (SELECT count(*)=expected::int FROM gql.request(q,args) t(hit boolean)),q;
+            END IF;
+        END LOOP;
+    END LOOP;
+    FOREACH term IN ARRAY ARRAY[
+        '-1','+1','1+2','''a''||''b''','CHAR_LENGTH(''a'')','EXISTS { (n:L) }'
+    ] LOOP
+        FOREACH q IN ARRAY ARRAY[
+            prefix||'RETURN '||term||' IS NULL AS hit',
+            prefix||'WHERE '||term||' IS NOT NULL RETURN TRUE AS hit'
+        ] LOOP
+            ASSERT EXISTS (SELECT FROM gql.flag(q)
+                           WHERE feature_id='PGGQL_NULL_TEST_EXPRESSION'
+                             AND character_position=strpos(q,' IS ')+1),q;
+        END LOOP;
+    END LOOP;
+END $null_primaries$;
+
+-- §19.4. Cross the EXISTS batch threshold with a live outer binding.
+-- The nullable endpoint must not turn into an unconstrained pattern.
+DO $existential_batches$
+DECLARE
+    prefix constant text := 'MATCH (n:M) OPTIONAL MATCH (n)-[e:E]->(m) RETURN CASE ';
+    probe text;
+    q text;
+BEGIN
+    FOREACH probe IN ARRAY ARRAY[
+        'EXISTS { (m) }','EXISTS ((m))','EXISTS { ()-[e]->() }',
+        'EXISTS { MATCH (m) RETURN NULL AS v }',
+        'EXISTS { MATCH ()-[e]->() RETURN FALSE AS v }'
+    ] LOOP
+        q := prefix||repeat('WHEN '||probe||' THEN TRUE ',520)||
+             'ELSE FALSE END AS hit,n.b IS TRUE AS expected ORDER BY expected';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT array_agg(hit)=ARRAY[false,true] AND bool_and(hit=expected)
+                FROM gql.request(q) t(hit boolean,expected boolean)),q;
+    END LOOP;
+    q := prefix||repeat('WHEN EXISTS { (m:Missing) } THEN FALSE ',520)||
+         'WHEN EXISTS { MATCH (m) RETURN NULL AS v } THEN TRUE ELSE FALSE END AS hit ORDER BY hit';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT array_agg(hit)=ARRAY[false,true] FROM gql.request(q) t(hit boolean)),q;
+    -- A late child must still complete when an early match in that
+    -- child has already produced a row.
+    FOREACH probe IN ARRAY ARRAY[
+        'EXISTS { (a:M) WHERE 1 / CASE WHEN a.b THEN 1 ELSE 0 END > 0 }',
+        'EXISTS { MATCH (a:M) RETURN 1 / CASE WHEN a.b THEN 1 ELSE 0 END AS v }'
+    ] LOOP
+        q := prefix||repeat('WHEN EXISTS { (m:Missing) } THEN FALSE ',520)||
+             'WHEN '||probe||' THEN TRUE ELSE FALSE END AS hit';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            PERFORM FROM gql.request(q) t(hit boolean);
+            RAISE EXCEPTION 'suppressed late child error in %',probe;
+        EXCEPTION WHEN division_by_zero THEN NULL;
+        END;
+    END LOOP;
+END $existential_batches$;
+
+-- §19.3 SR 4. Compare the six operators against a known order and
+-- against the four equivalent expressions. NULL means Unknown.
+DO $comparison_rewrites$
+DECLARE
+    prefix constant text := 'MATCH (n:L)-[e:E]->(m) ';
+    item record;
+    q text;
+    op text;
+    term text;
+    observed record;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('n','m',-1),('m','n',1),('e','e',0),('n','NULL',NULL),
+        ('CASE WHEN TRUE THEN n ELSE m END','n',0),
+        ('COALESCE(NULL,e)','e',0),('NULLIF(n,n)','m',NULL),
+        ('CASE WHEN m.b THEN n END','n',NULL),
+        ('n.b','FALSE',1),('UNKNOWN','n.b',NULL),('FALSE','TRUE',-1),
+        ('n.s','e.s',0),('CASE WHEN n.b THEN n.s ELSE n.i END','e.s',0),('''a''','''ab''',-1),('''a ''','''a''',1),
+        ('n.i','e.f',-1),('n.d','9007199254740992e0',1),
+        ('n.wide','9223372036854775808e0',-1),
+        ('9007199254740993','9007199254740992e0',1),
+        ('1','1e0',0),('m.b','TRUE',NULL),('NULL','NULL',NULL),
+        ('COUNT(*)','1',0),('MAX(NULL)','TRUE',NULL)
+    ) a(l,r,cmp) LOOP
+        q := prefix||format('RETURN %1$s=%2$s AS eq,%1$s<>%2$s AS ne,
+                %1$s<%2$s AS lt,%1$s>%2$s AS gt,%1$s<=%2$s AS le,%1$s>=%2$s AS ge,
+                NOT (%1$s=%2$s) AS neq,%2$s<%1$s AS rev,
+                (%1$s<%2$s OR %1$s=%2$s) AS lo,(%2$s<%1$s OR %2$s=%1$s) AS hi',
+                item.l,item.r);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        SELECT * INTO STRICT observed FROM gql.request(q) t(eq boolean,ne boolean,
+          lt boolean,gt boolean,le boolean,ge boolean,neq boolean,rev boolean,lo boolean,hi boolean);
+        ASSERT ARRAY[observed.eq,observed.ne,observed.lt,observed.gt,observed.le,observed.ge]
+             = ARRAY[item.cmp=0,item.cmp<>0,item.cmp<0,item.cmp>0,item.cmp<=0,item.cmp>=0]
+          AND ARRAY[observed.ne,observed.gt,observed.le,observed.ge]
+             = ARRAY[observed.neq,observed.rev,observed.lo,observed.hi],
+             q||' returned '||observed::text;
+    END LOOP;
+    -- WHERE drops Unknown and keeps True for comparisons of a nullable
+    -- binding with itself. NOT does not turn Unknown into True.
+    FOREACH term IN ARRAY ARRAY['m=m','e=e','m<=m','m>=m','NOT (e<>e)',
+                                  'NOT (m<m)','NOT (e>e)'] LOOP
+        q := 'MATCH (n:M) OPTIONAL MATCH (n)-[e:E]->(m) MATCH (n) WHERE '||
+             term||' RETURN n.b IS TRUE AS hit';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT array_agg(hit)=ARRAY[true] FROM gql.request(q) t(hit boolean)),q;
+    END LOOP;
+    FOREACH op IN ARRAY ARRAY['=','<>','<','>','<=','>='] LOOP
+        FOREACH term IN ARRAY ARRAY['n%se','e%sn','n%sTRUE','e%s1','TRUE%s1','1%s''a''',
+                                    'n.b%sn.i','e.f%sn.s','n.s%sTRUE','CASE WHEN n.b THEN n.i ELSE n.s END%se.s'] LOOP
+            term := format(term,op);
+            FOREACH q IN ARRAY ARRAY[prefix||'RETURN '||term||' AS hit',
+                                     prefix||'WHERE '||term||' RETURN TRUE AS hit'] LOOP
+                BEGIN
+                    PERFORM FROM gql.request(q) t(hit boolean);
+                    RAISE EXCEPTION 'accepted incompatible operands in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' OR SQLSTATE '22G04' THEN
+                    ASSERT SQLSTATE=CASE WHEN term LIKE '%.%' THEN '22G04' ELSE '42000' END,
+                           q||' raised '||SQLSTATE;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $comparison_rewrites$;
+
+-- §19.3 GR2–3. Force both ordinary and compiled comparisons. The
+-- last arm must run, including inside a correlated existential query.
+DO $comparison_status$
+DECLARE
+    prefix constant text := 'MATCH (n:L)-[e:E]->(m) ';
+    item record;
+    q text;
+    op text;
+    term text;
+    wrapper text;
+    detail text;
+    caught int := 0;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('n.b','n.i'),('n.i','n.b'),('n.b','n.s'),('n.s','n.b'),
+        ('n.s','e.f'),('e.f','n.s'),('n.s','1e0'),('TRUE','n.i'),
+        ('n.d','''a'''),('''a''','n.b')
+    ) AS a(l,r) LOOP
+        FOREACH op IN ARRAY ARRAY['=','<>','<','>','<=','>='] LOOP
+            term := item.l||op||item.r;
+            FOREACH wrapper IN ARRAY ARRAY[term,'CASE '||repeat('WHEN FALSE THEN FALSE ',520)||
+                                                  'ELSE '||term||' END'] LOOP
+                FOREACH q IN ARRAY ARRAY[
+                    prefix||'RETURN '||wrapper||' AS hit',
+                    prefix||'RETURN EXISTS { RETURN '||wrapper||' AS v } AS hit'
+                ] LOOP
+                    BEGIN
+                        PERFORM FROM gql.request(q) AS t(hit boolean);
+                        RAISE EXCEPTION 'missed incomparable pair %',term;
+                    EXCEPTION WHEN SQLSTATE '22G04' THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT detail = 'Status: error: data exception - values not comparable',term;
+                        caught := caught + 1;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT caught=240;
+    FOREACH term IN ARRAY ARRAY['n.b=TRUE','FALSE<n.b','n.b>FALSE','n.b=n.b',
+                                'NOT (n.b<FALSE)','NOT (TRUE<n.b)','n.b<>FALSE'] LOOP
+        q := prefix||'RETURN CASE '||repeat('WHEN FALSE THEN FALSE ',520)||'ELSE '||term||' END AS hit';
+        ASSERT (SELECT hit FROM gql.request(q) AS t(hit boolean)),term;
+    END LOOP;
+END $comparison_status$;
+
+
+-- A single wide child takes the buffered read route, unlike repeated
+-- sibling probes. Preserve the outer identity across the page boundary.
+DO $existential_chain$
+DECLARE
+    q text;
+    projection text;
+BEGIN
+    FOREACH projection IN ARRAY ARRAY['FALSE','NULL'] LOOP
+        q := 'MATCH (n:M) RETURN EXISTS { '||repeat('MATCH (n:M) ',128)||
+             'MATCH (n:L) RETURN '||projection||' AS z } AS hit,n.b IS TRUE AS expected ORDER BY expected';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT array_agg(hit)=ARRAY[false,true] AND bool_and(hit=expected)
+                FROM gql.request(q) t(hit boolean,expected boolean)),q;
+    END LOOP;
+    q := 'RETURN EXISTS { '||repeat('MATCH (a:L) ',128)||
+         'MATCH (b:M) RETURN 1 / CASE WHEN b.b THEN 1 ELSE 0 END AS z } AS hit';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    BEGIN
+        PERFORM FROM gql.request(q) t(hit boolean);
+        RAISE EXCEPTION 'suppressed child error across MATCH batches';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+END $existential_chain$;
+
+-- §§22.15 and 4.16.7. DISTINCT in a set function covers just its input.
+-- A separate RETURN DISTINCT groups the projected rows, including nulls.
+DO $grouping_operands$
+DECLARE
+    prefix constant text := 'MATCH (n:M),(q:M) RETURN ';
+    q text;
+    r record;
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        'COUNT(DISTINCT n) AS c',
+        'DISTINCT COUNT(DISTINCT n) AS c',
+        'DISTINCT n.b AS b',
+        'DISTINCT n.b IS TRUE AS x,q.b IS TRUE AS y',
+        'DISTINCT n'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(prefix||q)),q;
+    END LOOP;
+    ASSERT (SELECT count(*)=4 AND bool_and(c=1)
+            FROM gql.request(prefix||'COUNT(DISTINCT n) AS c') AS t(c bigint));
+    ASSERT (SELECT count(*)=1 AND bool_and(c=1)
+            FROM gql.request(prefix||'DISTINCT COUNT(DISTINCT n) AS c') AS t(c bigint));
+    ASSERT (SELECT count(*)=2 AND count(b)=1
+            FROM gql.request(prefix||'DISTINCT n.b AS b') AS t(b gql.property_scalar));
+    ASSERT (SELECT count(*)=4 AND count(DISTINCT (x,y))=4
+            FROM gql.request(prefix||'DISTINCT n.b IS TRUE AS x,q.b IS TRUE AS y') AS t(x bool,y bool));
+    ASSERT (SELECT count(*)=2 AND count(DISTINCT (n).id)=2 AND bool_and((n).graph='minimum')
+            FROM gql.request(prefix||'DISTINCT n') AS t(n gql.typed_node_value));
+    q := 'MATCH (a)-[e:E]->(b),(q:M) RETURN DISTINCT a,e,b';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    SELECT * INTO STRICT r FROM gql.request(q)
+        AS t(a gql.typed_node_value,e gql.typed_edge_value,b gql.typed_node_value);
+    ASSERT (r.a).graph='minimum' AND (r.e).graph='minimum' AND (r.b).graph='minimum';
+    ASSERT (r.e).source=(r.a).id AND (r.e).target=(r.b).id AND (r.a).id<>(r.b).id;
+    ASSERT (r.e).directed AND (r.e).label='E';
+    ASSERT EXISTS (SELECT FROM minimum.edges WHERE id=(r.e).id AND source=(r.a).id AND target=(r.b).id);
+END $grouping_operands$;
+
+-- §20.21 GR 4 and GR 6 remain mandatory when GA01 is disabled.
+DO $finite_results$
+DECLARE
+    item record;
+    q text;
+    detail text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('0e0/0e0','22012'),('1e0/-0e0','22012'),('1/-0e0','22012'),
+        ('1.7976931348623157e308*2','22003'),('5e-324/2e0','22003')
+    ) AS cases(expression,code) LOOP
+        q := 'RETURN '||item.expression||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v float8);
+            RAISE EXCEPTION 'accepted exceptional result in %',q;
+        EXCEPTION WHEN division_by_zero OR numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLSTATE=item.code AND detail LIKE 'Status: error: data exception - %',q;
+        END;
+    END LOOP;
+    ASSERT EXISTS (SELECT FROM gql.flag('RETURN INFINITY AS v') WHERE feature_id='GA01');
+    ASSERT EXISTS (SELECT FROM gql.flag('RETURN NAN AS v') WHERE feature_id='GA01');
+END $finite_results$;
+
+-- §4.9.3 and §23.1. Observe notices in addition to row counts. A
+-- populated result with an aggregate warning retains its warning status.
+SET client_min_messages = notice;
+\set VERBOSITY sqlstate
+DO $completion$
+BEGIN
+    ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
+    ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (p:Missing) RETURN TRUE AS v') AS t(v boolean));
+    ASSERT (SELECT array_agg(v ORDER BY v) = ARRAY[0,1]::bigint[] FROM gql.request('MATCH (p) RETURN COUNT(p.b) AS v') AS t(v bigint));
+    PERFORM gql.request('CREATE GRAPH status_probe ANY DROP GRAPH status_probe');
+    ASSERT NOT FOUND;
+END $completion$;
+\set VERBOSITY default
+SET client_min_messages = error;
+-- §21.3 SR 3–5, GB01 off. Count decoded characters in regular,
+-- extended, backtick and double-quoted forms, including parameter names.
+DO $identifier_forms$
+DECLARE
+    ch text;
+    delim text;
+    spelling text;
+    decoded text;
+    q text;
+    params gql.parameter[];
+BEGIN
+    PERFORM set_config('pg_gql.allow_long_identifiers', 'off', true);
+    FOREACH ch IN ARRAY ARRAY['a','é','東','𠮷'] LOOP
+        decoded := repeat(ch,127);
+        FOREACH delim IN ARRAY ARRAY['','`','"'] LOOP
+            spelling := delim || decoded || delim;
+            q := format('MATCH (%s:L) RETURN `%s`.b IS TRUE AS v', spelling, decoded);
+            ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)), q;
+            -- Leading digits are allowed in extended names after $.
+            IF delim = '' THEN
+                spelling := '0' || repeat(ch,126);
+            END IF;
+            params := ARRAY[ROW(CASE WHEN delim = '' THEN spelling ELSE decoded END,
+                            gql.pack_property_scalar(7))::gql.parameter];
+            q := 'RETURN $' || spelling || ' = 7 AS v';
+            ASSERT (SELECT v FROM gql.request(q,params) AS t(v boolean)), q;
+        END LOOP;
+    END LOOP;
+    -- Ordinary space and private-use characters are admitted by IA020.
+    FOREACH delim IN ARRAY ARRAY['`','"'] LOOP
+        FOR spelling, decoded IN VALUES
+            ('a\u0020b', 'a b'), ('\uE000', chr(57344)),
+            (repeat('\U020BB7',127), repeat('𠮷',127)),
+            (repeat(delim,254), repeat(delim,127))
+        LOOP
+            q := format('MATCH (%s:L) RETURN %s.b IS TRUE AS v', delim || spelling || delim,
+                        delim || replace(decoded,delim,delim||delim) || delim);
+            ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)), q;
+            q := 'RETURN $' || delim || spelling || delim || ' = 7 AS v';
+            params := ARRAY[ROW(decoded,gql.pack_property_scalar(7))::gql.parameter];
+            ASSERT (SELECT v FROM gql.request(q,params) AS t(v boolean)), q;
+        END LOOP;
+    END LOOP;
+    -- Cc (including NUL and DEL), Cf, Cn, Cs, Zl, Zp, Zs.
+    FOREACH delim IN ARRAY ARRAY['','`','"'] LOOP
+        FOREACH decoded IN ARRAY ARRAY[
+            '', 'a\u0000b','\u007F','\u0080','\u200D','\u0378',
+            '\uD800','\uDFFF','\u2028','\u2029','\u00A0',
+            repeat('a',128), repeat('é',128), repeat('東',128), repeat('𠮷',128),
+            repeat('\U020BB7',128), repeat(delim,256)
+        ] LOOP
+            IF delim = '' AND (decoded = '' OR strpos(decoded,'\') > 0) THEN
+                CONTINUE;
+            END IF;
+            spelling := delim || decoded || delim;
+            FOR q IN VALUES
+                ('MATCH (' || spelling || ':L) RETURN TRUE AS v'),
+                ('RETURN TRUE AS ' || spelling),
+                ('RETURN $' || spelling || ' = 7 AS v')
+            LOOP
+                BEGIN
+                    PERFORM FROM gql.flag(q);
+                    RAISE EXCEPTION 'flagger accepted %', q;
+                EXCEPTION WHEN syntax_error OR name_too_long OR SQLSTATE '42000' THEN NULL;
+                END;
+                BEGIN
+                    PERFORM FROM gql.request(q) AS t(v boolean);
+                    RAISE EXCEPTION 'request accepted %', q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    -- Bare parameter names use the extended character set from the start.
+    FOR q IN VALUES ('RETURN $ AS v'), ('RETURN $0' || repeat('東',127) || ' AS v') LOOP
+        BEGIN
+            PERFORM FROM gql.flag(q);
+            RAISE EXCEPTION 'flagger accepted %', q;
+        EXCEPTION WHEN syntax_error OR name_too_long OR SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+    -- Invalid host parameters must also fail before any lookup.
+    FOREACH decoded IN ARRAY ARRAY['', chr(8), chr(127), chr(128), chr(8205),
+        chr(888), chr(8232), chr(8233), chr(160), repeat('a',128), repeat('𠮷',128)]
+    LOOP
+        BEGIN
+            params := ARRAY[ROW(decoded,gql.pack_property_scalar(7))::gql.parameter];
+            PERFORM FROM gql.request('RETURN TRUE AS v',params) AS t(v boolean);
+            RAISE EXCEPTION 'accepted parameter key %', decoded;
+        EXCEPTION WHEN invalid_parameter_value THEN NULL;
+        END;
+    END LOOP;
+END $identifier_forms$;
+
+-- §21.3 SR 17–18, 25. The independent annex check in conformance/index.py
+-- pins the sorted word set. Exercise the parser, including the last entry.
+CREATE FUNCTION pg_temp.reserved_word(integer) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_reserved_word' LANGUAGE C STRICT;
+
+DO $keywords$
+DECLARE
+    word text;
+    spelling text;
+    q text;
+    params gql.parameter[];
+BEGIN
+    ASSERT pg_temp.reserved_word(264) IS NULL;
+    FOR i IN 1..263 LOOP
+        word := pg_temp.reserved_word(i);
+        ASSERT word IS NOT NULL;
+        FOREACH spelling IN ARRAY ARRAY[word,lower(word COLLATE "C"),
+            left(word,1) || lower(substr(word,2) COLLATE "C")] LOOP
+            FOR q IN VALUES ('RETURN TRUE AS ' || spelling),
+                            ('RETURN $' || spelling || ' AS v'),
+                            ('MATCH (n:' || spelling || ') RETURN TRUE AS v')
+            LOOP
+                BEGIN
+                    PERFORM FROM gql.flag(q);
+                    RAISE EXCEPTION 'flag accepted %',q;
+                EXCEPTION WHEN syntax_error OR SQLSTATE '42000' THEN NULL;
+                END;
+                BEGIN
+                    PERFORM FROM gql.request(q) AS t(v boolean);
+                    RAISE EXCEPTION 'request accepted %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+                END;
+            END LOOP;
+        END LOOP;
+        params := ARRAY[ROW(word,gql.pack_property_scalar(true))::gql.parameter];
+        q := format('rEtUrN $"%1$s" aS "%1$s"',word);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        q := format('rEtUrN $`%1$s` aS "%1$s"',word);
+        ASSERT (SELECT v FROM gql.request(q,params) AS t(v boolean)),q;
+    END LOOP;
+    -- Unicode case-normalization is used for exclusion only. The long s,
+    -- dotless i, sharp s and ligatures can expand to ASCII.
+    FOREACH spelling IN ARRAY ARRAY['ſelect','ın','seßion','ﬂoat','oﬀset','conﬆraint','caﬅ'] LOOP
+        q := 'RETURN TRUE AS ' || spelling;
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'accepted %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+    ASSERT (SELECT v FROM gql.request('RETURN TRUE AS ſelect_') AS t(v boolean));
+END $keywords$;
+
+-- §21.1, §21.3. Canonical names preserve case and the exact scalar sequence.
+BEGIN;
+DO $canonical_names$
+DECLARE
+    params gql.parameter[] := ARRAY[
+        ROW('X',gql.pack_property_scalar(1))::gql.parameter,
+        ROW('x',gql.pack_property_scalar(2))::gql.parameter,
+        ROW('é',gql.pack_property_scalar(3))::gql.parameter,
+        ROW(U&'e\0301',gql.pack_property_scalar(4))::gql.parameter,
+        ROW(U&'\0301',gql.pack_property_scalar(5))::gql.parameter];
+    q text;
+    a gql.graphid;
+BEGIN
+    FOR q IN VALUES
+        ('RETURN $X = 1 AND $x = 2 AND $"\u0058" = 1 AND $`x` = 2 AS v'),
+        (U&'RETURN $é = 3 AND $e\0301 = 4 AND $\0301 = 5 AS v'),
+        ('RETURN $`\u00E9` = 3 AND $"e\u0301" = 4 AND $"\u0301" = 5 AS v'),
+        ('MATCH (X:L)-[x:E]->(y) RETURN X.b AND x IS NOT NULL AND y <> X AS v')
+    LOOP
+        ASSERT (SELECT v FROM gql.request(q,params) AS t(v boolean)),q;
+    END LOOP;
+    INSERT INTO minimum._ids(kind) VALUES ('n') RETURNING id INTO a;
+    INSERT INTO minimum.nodes(id,labels,properties)
+        VALUES (a,ARRAY['É'],gql.pack_property_map(
+            ARRAY['X','x','é',U&'e\0301'],ARRAY[gql.pack_property_scalar(1),gql.pack_property_scalar(2),
+            gql.pack_property_scalar(3),gql.pack_property_scalar(4)]));
+    FOR q IN VALUES
+        ('MATCH (n:É) RETURN n.X = 1 AND n.x = 2 AND n.é = 3 AND n."e\u0301" = 4 AS v'),
+        ('MATCH (n:"\u00C9") RETURN n.`X` = 1 AND n."x" = 2 AND n."é" = 3 AND n.`e\u0301` = 4 AS v'),
+        ('MATCH (n:`É`) RETURN n."\u0058" = 1 AND n.x = 2 AS v')
+    LOOP
+        ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)),q;
+    END LOOP;
+    ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (n:é) RETURN TRUE AS v') AS t(v boolean));
+END $canonical_names$;
+ROLLBACK;
+
+DO $token_separation$
+DECLARE
+    cp integer;
+    q text;
+    gap text;
+BEGIN
+    -- §21.2 SR 9 and §21.3 SR 1, 2, 10–12. Exercise the five lexical
+    -- witnesses used in check_sites.py. The byte continuation requires LF.
+    q := 'RETURN/*x*/9E9 AS _0, X''41''' || chr(10) || '''42'' AS b';
+    ASSERT (SELECT _0 = 9000000000::float8 AND b = decode('4142','hex')
+            FROM gql.request(q) AS t(_0 float8,b bytea)),q;
+    FOREACH cp IN ARRAY ARRAY[9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,
+        8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288] LOOP
+        gap := chr(cp);
+        q := format('RETURN%1$s%1$sTRUE%1$sAS%1$sv%1$s',gap);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),cp;
+        ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)),cp;
+    END LOOP;
+    FOREACH gap IN ARRAY ARRAY['/**/','/*/*/','/***/','/*a*/ /**/','/*東/*''"*/'] LOOP
+        q := format('RETURN%1$sTRUE%1$sAS%1$sv',gap);
+        ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)),q;
+    END LOOP;
+    ASSERT (SELECT v FROM gql.request('RETURN(1=1)AS"v"') AS t(v boolean));
+    FOR q IN VALUES
+        ('RETURN/*x*/9E AS _0'),('RETURN/*x*/9E9 AS 0'),
+        ('RETURN$param AS v'),('RETURN 1AS v'),('RETURN 1e0AS v'),
+        ('RETURN 1$param AS v'),('RETURN $"x"AS v'),('RETURN $/**/x AS v'),
+        ('RET/**/URN TRUE AS v'),('RETURN 1/**/0 AS v'),('RETURN /*/'),
+        ('RETURN TR' || chr(9) || 'UE AS v'),('RETURN' || chr(8203) || 'TRUE AS v'),
+        ('RETURN' || chr(65279) || 'TRUE AS v'),('RETURN' || chr(28) || 'TRUE AS v')
+    LOOP
+        BEGIN
+            PERFORM FROM gql.flag(q);
+            RAISE EXCEPTION 'flag accepted %',q;
+        EXCEPTION WHEN syntax_error OR SQLSTATE '42000' OR feature_not_supported THEN NULL;
+        END;
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'request accepted %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+END $token_separation$;
+
+-- §21.3 SR 8, 11–12 and 16. Distinguish ordinary whitespace from a
+-- line break using a byte literal whose continuation requires a break.
+DO $line_separators$
+DECLARE
+    line text;
+    gap text;
+    q text;
+    cp integer;
+BEGIN
+    PERFORM set_config('pg_gql.allow_double_minus_comments', 'on', true);
+    FOREACH line IN ARRAY ARRAY[chr(10),chr(13),chr(13)||chr(10)] LOOP
+        FOREACH gap IN ARRAY ARRAY[line, '/*' || line || '*/', '/*a*//*' || line || '*//*b*/',
+                                     '// note' || line, '-- note' || line] LOOP
+            q := 'RETURN' || gap || 'TRUE AS v';
+            ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)), q;
+            q := 'RETURN X''41''' || gap || '''42'' AS v';
+            ASSERT (SELECT v = decode('4142','hex') FROM gql.request(q) AS t(v bytea)), q;
+        END LOOP;
+    END LOOP;
+    FOREACH gap IN ARRAY ARRAY[' ',chr(9),chr(133),chr(8232),chr(8233),'/*x*//*y*/'] LOOP
+        ASSERT (SELECT v FROM gql.request('RETURN' || gap || 'TRUE AS v') AS t(v boolean));
+        BEGIN
+            PERFORM FROM gql.request('RETURN X''41''' || gap || '''42'' AS v') AS t(v bytea);
+            RAISE EXCEPTION 'accepted non-newline separator %', gap;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+    FOREACH cp IN ARRAY ARRAY[8234,8235,8236,8237,8238,8294,8295,8296,8297] LOOP
+        FOREACH gap IN ARRAY ARRAY['/*' || chr(cp) || '*/', '//' || chr(cp) || chr(10),
+                                    '--' || chr(cp) || chr(13)] LOOP
+            BEGIN
+                PERFORM FROM gql.request('RETURN' || gap || 'TRUE AS v') AS t(v boolean);
+                RAISE EXCEPTION 'accepted control % in comment', cp;
+            EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+            END;
+        END LOOP;
+    END LOOP;
+END $line_separators$;
+-- §21.2. Read the decoded value through the public result column. A
+-- framed property is required for strings containing an embedded U+0000.
+DO $quoted_literals$
+DECLARE
+    mark text;
+    item record;
+    cp integer;
+    esc text;
+    q text;
+    bytes bytea;
+BEGIN
+    FOREACH mark IN ARRAY ARRAY[chr(39),chr(34)] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('',''), ('a' || mark || mark || 'b','a' || mark || 'b'),
+            ('/*outer*/ // -- ','/*outer*/ // -- '),
+            ($s$\\$s$,chr(92)), ($s$\'$s$,chr(39)), ($s$\"$s$,chr(34)), ($s$\`$s$,chr(96)),
+            ('\t',chr(9)), ('\b',chr(8)), ('\n',chr(10)), ('\r',chr(13)), ('\f',chr(12)),
+            ('\u00e9','é'), ('\U0000E9','é'), ('\U01F600','😀'),
+            ('\u005Cn',chr(92)||'n'), ('\u0041B','AB'), ('\U000041B','AB'),
+            ('文\u0301\U010000','文'||chr(769)||chr(65536))
+        ) AS src(spelling, decoded) LOOP
+            q := 'RETURN ' || mark || item.spelling || mark || ' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+            ASSERT (SELECT convert_to(v,'UTF8')=convert_to(item.decoded,'UTF8')
+                    FROM gql.request(q) AS t(v text)),q;
+        END LOOP;
+        -- GL11 is optional. It disables escapes while retaining doubled delimiters.
+        q := 'RETURN @' || mark || '\t\n\u0041' || mark || mark || mark || ' AS v';
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q)) = ARRAY['GL11'],q;
+        ASSERT (SELECT v='\t\n\u0041'||mark FROM gql.request(q) AS t(v text)),q;
+        -- Every nonzero Cc plus unassigned and directional controls. Escapes
+        -- always work. Only White_Space controls can also occur directly.
+        FOR cp IN SELECT n FROM generate_series(1,159) AS s(n) WHERE n < 32 OR n >= 127
+                  UNION ALL SELECT unnest(ARRAY[888,65535,1114111,8234,8235,8236,8237,8238,
+                                                8294,8295,8296,8297]) LOOP
+            esc := '\U'||lpad(to_hex(cp),6,'0');
+            q := 'RETURN ' || mark || esc || mark || ' AS v';
+            ASSERT (SELECT v=chr(cp) FROM gql.request(q) AS t(v text)),cp;
+            q := 'RETURN ' || mark || chr(cp) || mark || ' AS v';
+            IF cp IN (9,10,11,12,13,133) THEN
+                ASSERT (SELECT v=chr(cp) FROM gql.request(q) AS t(v text)),cp;
+            ELSE
+                BEGIN
+                    PERFORM FROM gql.request(q) AS t(v text);
+                    RAISE EXCEPTION 'accepted unescaped code point %', cp;
+                EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+                END;
+            END IF;
+        END LOOP;
+        q := 'RETURN ' || mark || '\u0000é\U000000\U01F600' || mark || ' AS v';
+        SELECT (gql.unpack_property_scalar(v)).utf8 INTO STRICT bytes
+            FROM gql.request(q) AS t(v gql.property_scalar);
+        ASSERT bytes = decode('00c3a900f09f9880','hex'),q;
+        FOREACH esc IN ARRAY ARRAY['\0','\N','\x41','\ t','\'||chr(10)||'n','\/**/t',
+            '\u','\uABC','\U00041','\u00G0','\u00 0','\U110000','\UD80000','\uD800',
+            '\uDFFF','\U00D800','\uD83D\uDE00','\',mark||' '||mark,mark||'/**/'||mark] LOOP
+            q := 'RETURN ' || mark || esc || mark || ' AS v';
+            BEGIN
+                PERFORM FROM gql.request(q) AS t(v text);
+                RAISE EXCEPTION 'accepted malformed quoted string %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+            END;
+        END LOOP;
+    END LOOP;
+    ASSERT (SELECT a AND b AND c FROM gql.request($q$
+        RETURN '' IS TYPED STRING NOT NULL AS a, "x" IS TYPED STRING NOT NULL AS b,
+               'a\u0000b' IS TYPED STRING NOT NULL AS c$q$) AS t(a boolean,b boolean,c boolean));
+    -- Decode doubled and escaped delimiters by resolving the same binding.
+    FOR q IN VALUES
+        ($q$MATCH (`a``b`:L) RETURN `a\`b`.b IS TRUE AS v$q$),
+        ($q$MATCH ("a""b":L) RETURN "a\"b".b IS TRUE AS v$q$),
+        ($q$MATCH (`a\u0062`:L) RETURN "ab".b IS TRUE AS v$q$),
+        ($q$MATCH (@`a\n`:L) RETURN `a\\n`.b IS TRUE AS v$q$),
+        ($q$MATCH (x:L) RETURN "x"='x' AS v$q$)
+    LOOP
+        ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)),q;
+    END LOOP;
+    FOR q IN VALUES ($q$MATCH (`a` `b`) RETURN TRUE AS v$q$),
+                    ($q$MATCH (`a`/**/`b`) RETURN TRUE AS v$q$),
+                    ($q$MATCH (`a\ t`) RETURN TRUE AS v$q$),
+                    ($q$RETURN @ 'x' AS v$q$)
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'accepted malformed quote in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+END $quoted_literals$;
+
+-- §21.2 SR 21 and 67. UNKNOWN is Boolean. Bare NULL can obtain a
+-- contextual type or the implementation's nullable Boolean default.
+BEGIN;
+DO $truth_literals$
+DECLARE
+    r record;
+    q text;
+BEGIN
+    q := 'RETURN tRuE AS a, FaLsE AS b, UnKnOwN AS c, NuLl AS d,
+                 (NULL) AS e, COALESCE(NULL,NULL) AS f, NULLIF(NULL,1) AS g,
+                 CASE WHEN TRUE THEN (NULL) ELSE NULL END AS h, MIN(NULL) AS i, MAX(NULL) AS j';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    SELECT * INTO STRICT r FROM gql.request(q) AS t(a boolean,b boolean,c boolean,d boolean,e boolean,
+        f boolean,g boolean,h boolean,i boolean,j boolean);
+    ASSERT r.a AND NOT r.b AND ROW(r.c,r.d,r.e,r.f,r.g,r.h,r.i,r.j) IS NULL;
+    q := $q$RETURN CASE WHEN TRUE THEN NULL ELSE 'text' END AS s,
+                   NULL||'text' AS t, 1+NULL AS i, NULL+1e0 AS f,
+                   CASE WHEN FALSE THEN 1e0 ELSE NULL END AS f2,
+                   COALESCE(NULL,TRUE) AS b, NULL=42 AS e, UNKNOWN IS UNKNOWN AS u$q$;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    SELECT * INTO STRICT r FROM gql.request(q) AS t(s text,t text,i numeric,f float8,
+                                                   f2 float8,b boolean,e boolean,u boolean);
+    ASSERT ROW(r.s,r.t,r.i,r.f,r.f2,r.e) IS NULL AND r.b AND r.u;
+    -- Optional writes must use the same Boolean literal as projections.
+    PERFORM gql.request('INSERT (:TruthLiteral {k: UNKNOWN})');
+    ASSERT (SELECT v FROM gql.request('MATCH (a:TruthLiteral) RETURN a.k IS UNKNOWN AS v') AS t(v boolean));
+    PERFORM gql.request('MATCH (a:TruthLiteral) SET a.k=TRUE');
+    ASSERT (SELECT v FROM gql.request('MATCH (a:TruthLiteral) RETURN a.k IS TRUE AS v') AS t(v boolean));
+    PERFORM gql.request('MATCH (a:TruthLiteral) SET a.k=UNKNOWN');
+    ASSERT (SELECT v FROM gql.request('MATCH (a:TruthLiteral) RETURN a.k IS NULL AS v') AS t(v boolean));
+    FOREACH q IN ARRAY ARRAY['RETURN UNKNOWN+1 AS v','INSERT (:TruthLiteral {k: UNKNOWN+1})',
+                             'MATCH (a:TruthLiteral) SET a.k=UNKNOWN+1'] LOOP
+        BEGIN
+            IF starts_with(q,'RETURN') THEN
+                PERFORM FROM gql.request(q) AS t(v numeric);
+            ELSE
+                PERFORM gql.request(q);
+            END IF;
+            RAISE EXCEPTION 'accepted arithmetic on UNKNOWN in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+END $truth_literals$;
+ROLLBACK;
+
+-- §21.2 SR 67. An unresolved result defaults only at the projection
+-- boundary. In particular, the generated NULL in a CASE arm can still
+-- inherit the type from the other result. Check actual SQL carriers.
+DO $contextual_nulls$
+DECLARE
+    item text;
+    q text;
+    r record;
+BEGIN
+    FOREACH item IN ARRAY ARRAY['NULL','(NULL)','COALESCE(NULL,NULL)',
+        'CASE WHEN TRUE THEN (NULL) END','CASE 1 WHEN 1 THEN (NULL) END','NULLIF(NULL,1)'] LOOP
+        q := format($q$RETURN %1$s AS a, COALESCE(%1$s,7) AS b,
+            CASE WHEN TRUE THEN %1$s ELSE 7 END AS c, %1$s||'s' AS d,
+            CASE WHEN FALSE THEN 's' ELSE %1$s END AS e,
+            COALESCE(%1$s,7e0) AS f, NULLIF(7,%1$s) AS g,
+            %1$s=TRUE AS h, %1$s=7 AS i, %1$s='s' AS j,
+            %1$s IS UNKNOWN AS k, COALESCE(%1$s,'text') AS l$q$,item);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        SELECT * INTO STRICT r FROM gql.request(q) t(a boolean,b numeric,c numeric,d text,
+            e text,f float8,g numeric,h boolean,i boolean,j boolean,k boolean,l text);
+        ASSERT ROW(r.a,r.c,r.d,r.e,r.h,r.i,r.j) IS NULL AND r.b=7 AND r.f=7
+            AND r.g=7 AND r.k AND r.l='text',item;
+    END LOOP;
+    q := $q$RETURN COUNT(NULL) AS a,MIN(NULL) AS b,MAX(COALESCE(NULL,NULL)) AS c,
+        SUM(CASE WHEN TRUE THEN NULL ELSE 1 END) AS d,
+        AVG(CASE WHEN TRUE THEN NULL ELSE 1e0 END) AS e,
+        MIN(CASE WHEN FALSE THEN 's' END) AS f,MAX(NULLIF(1,1)) AS g$q$;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    SELECT * INTO STRICT r FROM gql.request(q) t(a bigint,b boolean,c boolean,d numeric,
+        e float8,f text,g numeric);
+    ASSERT r.a=0 AND ROW(r.b,r.c,r.d,r.e,r.f,r.g) IS NULL;
+    q := 'MATCH (n) RETURN CASE WHEN TRUE THEN NULL ELSE n END AS a,
+             COALESCE(NULL,n)=n AS b, n=NULL AS c, NULL=n AS d';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)>0 AND bool_and(a IS NULL AND b AND c IS NULL AND d IS NULL)
+            FROM gql.request(q) t(a gql.typed_node_value,b boolean,c boolean,d boolean));
+END $contextual_nulls$;
+
+-- §21.2 SR 67 and §4.17.4.3. A SQL NULL alone cannot distinguish an
+-- inferred material type from a nullable type or identify a reference.
+CREATE FUNCTION pg_temp.null_site(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
+DO $null_sites$
+DECLARE
+    atom record;
+    choice record;
+    item record;
+    q text;
+BEGIN
+    FOR atom IN SELECT * FROM (VALUES
+        ('TRUE','BOOLEAN DATA'),('''s''','STRING DATA'),
+        ('1','EXACT NUMERIC DATA'),('1e0','FLOAT NUMERIC DATA')
+    ) a(term,base) LOOP
+        FOR choice IN SELECT * FROM (VALUES
+            ('%1$s',false),
+            ('COALESCE(NULL,%1$s)',false),
+            ('CASE WHEN TRUE THEN %1$s ELSE %1$s END',false),
+            ('CASE WHEN TRUE THEN %1$s END',true),
+            ('NULLIF(%1$s,NULL)',true),
+            ('MIN(%1$s)',false),
+            ('MAX(CASE WHEN TRUE THEN %1$s ELSE %1$s END)',false),
+            ('MIN(COALESCE(NULL,%1$s))',false)
+        ) c(body,nullable) LOOP
+            q := 'RETURN '||format(choice.body,atom.term)||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT pg_temp.null_site(q,atom.base,choice.nullable),q;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY['NULL','UNKNOWN','COALESCE(NULL,NULL)',
+            'CASE WHEN FALSE THEN (NULL) ELSE (NULL) END','MIN(COALESCE(NULL,NULL))',
+            'MIN(CASE WHEN FALSE THEN (NULL) ELSE (NULL) END)','MAX(NULLIF(NULL,1))',
+            'MAX(CASE WHEN FALSE THEN TRUE END)','CASE WHEN TRUE THEN UNKNOWN ELSE FALSE END'] LOOP
+        q := 'RETURN '||q||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.null_site(q,'BOOLEAN DATA',true),q;
+        ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    -- The second MATCH inherits a mandatory n, but may add NULL for m and e.
+    FOR item IN SELECT * FROM (VALUES
+        ('CASE WHEN TRUE THEN n END','NODE REFERENCE',true,true),
+        ('CASE WHEN TRUE THEN e END','EDGE REFERENCE',true,true),
+        ('CASE WHEN TRUE THEN n ELSE n END','NODE REFERENCE',false,false),
+        ('CASE WHEN FALSE THEN n ELSE m END','NODE REFERENCE',false,true),
+        ('CASE 1 WHEN 1 THEN e ELSE e END','EDGE REFERENCE',false,true),
+        ('COALESCE(NULL,n)','NODE REFERENCE',false,false),
+        ('COALESCE(NULL,m)','NODE REFERENCE',false,true),
+        ('COALESCE(NULL,e)','EDGE REFERENCE',false,true),
+        ('COALESCE(m,n)','NODE REFERENCE',false,false),
+        ('COALESCE(n,m)','NODE REFERENCE',false,false),
+        ('COALESCE(CASE WHEN FALSE THEN n END,m)','NODE REFERENCE',false,true),
+        ('MAX(CASE WHEN TRUE THEN n ELSE n END)','NODE REFERENCE',false,false),
+        ('MIN(CASE WHEN TRUE THEN e END)','EDGE REFERENCE',true,true),
+        ('MIN(COALESCE(NULL,e))','EDGE REFERENCE',false,true)
+    ) a(expr,base,mandatory,outer_match) LOOP
+        q := 'MATCH (n)-[e]->(m) RETURN '||item.expr||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.null_site('USE minimum '||q,item.base,item.mandatory),q;
+        q := 'MATCH (n) OPTIONAL MATCH (n)-[e]->(m) RETURN '||item.expr||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.null_site('USE minimum '||q,item.base,item.outer_match),q;
+    END LOOP;
+END $null_sites$;
+
+-- §21.2 SR 67, §§19.4–5 and Table 7. An unknown operand still
+-- gives a material Boolean for IS and its negation. Check descriptors
+-- as well as runtime values through the public projection.
+DO $predicate_nulls$
+DECLARE
+    term text;
+    suffix text;
+    predicate text;
+    wrapper text;
+    q text;
+    expected boolean;
+    actual boolean;
+BEGIN
+    FOREACH term IN ARRAY ARRAY['NULL','(NULL)','UNKNOWN','COALESCE(NULL,NULL)',
+            'CASE WHEN FALSE THEN TRUE END','NULLIF(NULL,1)'] LOOP
+        FOREACH suffix IN ARRAY ARRAY['NULL','NOT NULL','TRUE','NOT TRUE',
+                                      'FALSE','NOT FALSE','UNKNOWN','NOT UNKNOWN'] LOOP
+            predicate := '('||term||' IS '||suffix||')';
+            FOREACH wrapper IN ARRAY ARRAY['%s','NOT %s','MIN(%s)',
+                    'CASE WHEN TRUE THEN %s ELSE TRUE END','COALESCE(NULL,%s)'] LOOP
+                expected := (suffix IN ('NULL','UNKNOWN','NOT TRUE','NOT FALSE')) <> (wrapper='NOT %s');
+                q := format('RETURN '||wrapper||' AS v',predicate);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT pg_temp.null_site(q,'BOOLEAN DATA',false),q;
+                SELECT v INTO STRICT actual FROM gql.request(q) t(v boolean);
+                ASSERT actual = expected,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    FOREACH term IN ARRAY ARRAY['NULL=TRUE','NOT UNKNOWN','NULL IS NORMALIZED',
+            'CASE WHEN FALSE THEN NULL IS NULL END','NULLIF(UNKNOWN IS UNKNOWN,TRUE)'] LOOP
+        q := 'RETURN '||term||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.null_site(q,'BOOLEAN DATA',true),q;
+        ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    FOREACH term IN ARRAY ARRAY['EXISTS { RETURN TRUE AS ok }','NOT EXISTS { RETURN TRUE AS ok }',
+            'CASE WHEN TRUE THEN EXISTS { RETURN TRUE AS ok } ELSE FALSE END'] LOOP
+        q := 'RETURN '||term||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.null_site(q,'BOOLEAN DATA',false),q;
+        ASSERT (SELECT v=(term NOT LIKE 'NOT %') FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+END $predicate_nulls$;
+
+-- The aggregate is a primary in each predicate. The Boolean result
+-- of an IS test must not acquire the operand's nullability.
+DO $aggregate_nulls$
+DECLARE
+    item record;
+    q text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('MIN(NULL) IS NULL',true),
+        ('MAX(COALESCE(NULL,NULL)) IS UNKNOWN',true),
+        ('MIN(NULL) IS TRUE',false),
+        ('MAX(NULL) IS NOT UNKNOWN',false),
+        ('MAX(NULL)=TRUE',NULL),
+        ('MIN(NULL)=1',NULL),
+        ('NOT (MAX(NULL) IS FALSE)',true),
+        ('MAX(CASE WHEN FALSE THEN TRUE END) IS NOT TRUE',true),
+        ('MIN(NULLIF(NULL,1)) IS NOT NULL',false),
+        ('COUNT(NULL) IS NULL',false),
+        ('MAX(NULL) IS NORMALIZED',NULL),
+        ('MAX(NULL)=MIN(NULL)',NULL),
+        ('MAX(COALESCE(NULL,NULL)) IS NOT NULL',false)
+    ) a(expr,expected) LOOP
+        q := 'MATCH (n) RETURN '||item.expr||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.null_site('USE minimum '||q,'BOOLEAN DATA',item.expected IS NULL),q;
+        ASSERT (SELECT count(*)>0 AND bool_and(v IS NOT DISTINCT FROM item.expected)
+                  FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+END $aggregate_nulls$;
+-- §§5.3, 20.9 GR 5, 20.21 GR 1 and 21.2 SR 67. An additive
+-- prefix is a separate numeric expression. All factors of the
+-- current term are still primaries of the enclosing expression.
+SET client_min_messages = warning;
+\set VERBOSITY sqlstate
+\echo null right term skips the additive prefix
+DO $null_prefix$
+DECLARE
+    q text;
+BEGIN
+    FOREACH q IN ARRAY ARRAY['MIN(1/0)+MIN(NULL)', 'MIN(1/0)-MAX(NULLIF(1,1))*1',
+                              'MIN(1/0)+1+MIN(COALESCE(NULL,NULL))'] LOOP
+        q := 'RETURN '||q||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.null_site(q,'EXACT NUMERIC DATA',true),q;
+        ASSERT (SELECT v IS NULL FROM gql.request(q) t(v numeric)),q;
+    END LOOP;
+END $null_prefix$;
+\echo both factors eliminate a null
+DO $null_factors$
+DECLARE
+    q text := 'RETURN MIN(1/0)+COUNT(NULL)*MIN(NULL) AS v';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.null_site(q,'EXACT NUMERIC DATA',true),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v numeric)),q;
+END $null_factors$;
+\set VERBOSITY default
+SET client_min_messages = error;
+DO $null_factor_errors$
+DECLARE
+    pre text;
+    term text;
+    q text;
+BEGIN
+    FOREACH pre IN ARRAY ARRAY['','MATCH (n) ','MATCH (n) RETURN DISTINCT '] LOOP
+        FOREACH term IN ARRAY ARRAY['MIN(1/0)*MIN(NULL)','MAX(NULL)*MIN(1/0)',
+                                     'COUNT(NULL)+MIN(NULL)*MIN(1/0)'] LOOP
+            q := pre||CASE WHEN pre LIKE '%DISTINCT %' THEN '' ELSE 'RETURN ' END||term||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v numeric);
+                RAISE EXCEPTION 'missed division by zero %',q;
+            EXCEPTION WHEN SQLSTATE '22012' THEN NULL;
+            END;
+        END LOOP;
+    END LOOP;
+END $null_factor_errors$;
+
+DROP FUNCTION pg_temp.null_site(text,text,boolean);
+
+-- Optional bindings and statement boundaries retain the chosen type
+-- even through an empty input or when a consumer is skipped.
+DO $bound_nulls$
+DECLARE
+    prefix text;
+    item text;
+    q text;
+    detail text;
+    r record;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['RETURN NULL AS x NEXT RETURN ',
+        'RETURN NULL AS y NEXT YIELD y AS x RETURN ',
+        'RETURN MIN(NULL) AS x NEXT RETURN ',
+        'CALL { RETURN COALESCE(NULL,NULL) AS x } RETURN ',
+        'LET x=NULL RETURN ','LET x=NULLIF(NULL,1) RETURN ','LET x=COALESCE(NULL,NULL) RETURN ',
+        'LET x=CASE 1 WHEN 1 THEN (NULL) END RETURN '] LOOP
+        SELECT * INTO STRICT r FROM gql.request(prefix||
+            'x IS UNKNOWN AS a, NOT x AS b, COALESCE(x,TRUE) AS c, COALESCE(x,7) AS d')
+            t(a boolean,b boolean,c boolean,d jsonb);
+        ASSERT r.a AND r.b IS NULL AND r.c AND r.d='7',prefix;
+        FOREACH item IN ARRAY ARRAY['x+1','x=1','CHAR_LENGTH(x)','x||''s'''] LOOP
+            q := prefix||'CASE WHEN TRUE THEN TRUE ELSE ('||item||') IS NULL END AS v';
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'lost nullable Boolean declaration in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+    END LOOP;
+    q := $q$RETURN CASE WHEN FALSE THEN 's' END AS x NEXT RETURN
+            CHAR_LENGTH(x) AS a,COALESCE(x,'ok') AS b,COALESCE(x,7) AS c$q$;
+    SELECT * INTO STRICT r FROM gql.request(q) t(a integer,b text,c jsonb);
+    ASSERT r.a IS NULL AND r.b='ok' AND r.c='7';
+    FOREACH q IN ARRAY ARRAY[
+        $q$RETURN CASE WHEN FALSE THEN 's' END AS x NEXT RETURN x IS UNKNOWN AS v$q$,
+        $q$RETURN CASE WHEN FALSE THEN 's' END AS x NEXT RETURN (x+1) IS NULL AS v$q$,
+        'RETURN LET x=NULL IN x=1 END AS v',
+        'MATCH (n:NotHere) RETURN NULL AS x NEXT RETURN x=1 AS v'] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'accepted incompatible operand in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: syntax error or access rule violation',q;
+        END;
+    END LOOP;
+    ASSERT (SELECT v FROM gql.request('LET x TYPED INT=NULL RETURN x+1 IS NULL AS v') t(v boolean));
+    ASSERT (SELECT v FROM gql.request('RETURN LET x TYPED STRING=NULL IN CHAR_LENGTH(x) IS NULL END AS v') t(v boolean));
+END $bound_nulls$;
+
+-- Optional SESSION SET VALUE uses the same typed UNKNOWN. In a session
+-- parameter it must remain distinguishable from RESET and from a number.
+DO $session_truth$
+DECLARE
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('SESSION SET VALUE $probe = UNKNOWN');
+    ASSERT (SELECT v IS NULL FROM gql.request('RETURN $probe AS v') AS t(v boolean));
+    ASSERT (SELECT v FROM gql.request('RETURN $probe IS TRUE AS v',
+            ARRAY[ROW('probe', gql.pack_property_scalar(TRUE))::gql.parameter]) AS t(v boolean));
+    PERFORM gql.request('SESSION SET VALUE IF NOT EXISTS $probe = 42');
+    ASSERT (SELECT v FROM gql.request('RETURN $probe IS UNKNOWN AS v') AS t(v boolean));
+    BEGIN
+        PERFORM FROM gql.request('RETURN $probe+1 AS v') AS t(v numeric);
+        RAISE EXCEPTION 'the session parameter lost its Boolean type';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    FOREACH q IN ARRAY ARRAY['SESSION SET VALUE $probe = 42',
+                             'SESSION SET VALUE $probe = ''x''',
+                             'SESSION SET VALUE $probe = FALSE SESSION SET VALUE $probe = 42'] LOOP
+        BEGIN
+            PERFORM gql.request(q);
+            RAISE EXCEPTION 'accepted a non-Boolean value in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLERRM = 'incompatible assignment to GQL session parameter "probe"'
+               AND detail = 'Status: error: syntax error or access rule violation',q;
+        END;
+        ASSERT (SELECT v FROM gql.request('RETURN $probe IS UNKNOWN AS v') AS t(v boolean));
+    END LOOP;
+    PERFORM gql.request('SESSION SET VALUE $probe = TRUE');
+    ASSERT (SELECT v FROM gql.request('RETURN $probe AS v') AS t(v boolean));
+    PERFORM gql.request('SESSION SET VALUE $probe = UNKNOWN');
+    ASSERT (SELECT v FROM gql.request('RETURN $probe IS UNKNOWN AS v') AS t(v boolean));
+    PERFORM gql.request('SESSION SET VALUE $probe = FALSE');
+    ASSERT (SELECT NOT v FROM gql.request('RETURN $probe AS v') AS t(v boolean));
+    PERFORM gql.request('SESSION RESET PARAMETER $probe');
+    PERFORM gql.request('SESSION SET VALUE $probe = 42');
+    BEGIN
+        PERFORM gql.request('SESSION SET VALUE $probe = UNKNOWN');
+        RAISE EXCEPTION 'a Boolean UNKNOWN replaced an exact number';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'incompatible assignment to GQL session parameter "probe"';
+    END;
+    ASSERT (SELECT v=42 FROM gql.request('RETURN $probe AS v') AS t(v numeric));
+    PERFORM gql.request('SESSION RESET PARAMETER $probe');
+END $session_truth$;
+
+-- §7.1 SR6 and §21.2 SR67. A prior setting supplies the type of NULL,
+-- even when both settings are in one request. RESET forgets the type.
+DO $session_nulls$
+DECLARE
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('SESSION SET VALUE $probe = NULL');
+    ASSERT (SELECT v FROM gql.request('RETURN $probe IS UNKNOWN AS v') AS t(v boolean));
+    PERFORM gql.request('SESSION SET VALUE $probe = TRUE SESSION SET VALUE $probe = NULL');
+    ASSERT (SELECT v IS NULL FROM gql.request('RETURN $probe AS v') AS t(v boolean));
+    PERFORM gql.request('SESSION RESET PARAMETER $probe');
+    PERFORM gql.request('SESSION SET VALUE $probe = 42 SESSION SET VALUE $probe = NULL');
+    PERFORM gql.request('SESSION SET VALUE $probe = NULL');
+    PERFORM gql.request('SESSION SET VALUE IF NOT EXISTS $probe = 7');
+    ASSERT (SELECT v IS NULL AND hit AND x=7 FROM gql.request(
+            'RETURN $probe AS v, $probe+1 IS NULL AS hit, COALESCE($probe,7) AS x')
+            AS t(v numeric,hit boolean,x numeric));
+    ASSERT (SELECT v FROM gql.request('RETURN $probe=8 AS v',
+            ARRAY[ROW('probe',gql.pack_property_scalar(8))::gql.parameter]) AS t(v boolean));
+    PERFORM gql.request('SESSION SET VALUE $fraction = 1.00 SESSION SET VALUE $fraction = NULL');
+    ASSERT (SELECT v=2 AND scale(v)=2 FROM gql.request('RETURN COALESCE($fraction,2) AS v')
+            AS t(v numeric));
+    PERFORM gql.request('SESSION SET VALUE $txt = ''foo''');
+    PERFORM gql.request('SESSION SET VALUE $txt = NULL');
+    PERFORM gql.request('SESSION SET GRAPH $g = minimum');
+    PERFORM gql.request('SESSION SET TABLE $t = TABLE { RETURN 1 AS a }');
+    FOREACH q IN ARRAY ARRAY['SESSION SET VALUE $probe = UNKNOWN',
+                             'SESSION SET VALUE $txt = UNKNOWN',
+                             'SESSION SET VALUE $txt = 42',
+                             'SESSION SET VALUE $txt = ''bad'' SESSION SET VALUE $probe = TRUE',
+                             'SESSION SET GRAPH $probe = minimum',
+                             'SESSION SET TABLE $txt = TABLE { RETURN 1 AS a }',
+                             'SESSION SET VALUE $g = NULL',
+                             'SESSION SET VALUE $t = NULL'] LOOP
+        BEGIN
+            PERFORM gql.request(q);
+            RAISE EXCEPTION 'accepted an incompatible assignment in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT starts_with(SQLERRM,'incompatible assignment to GQL session parameter')
+               AND detail = 'Status: error: syntax error or access rule violation',q;
+        END;
+    END LOOP;
+    ASSERT (SELECT v IS NULL AND hit AND x='ok' FROM gql.request(
+            'RETURN $txt AS v, $txt || ''!'' IS NULL AS hit, COALESCE($txt,''ok'') AS x')
+            AS t(v text,hit boolean,x text));
+    ASSERT (SELECT v IS NULL FROM gql.request('RETURN $probe AS v') AS t(v numeric));
+    PERFORM gql.request('SESSION SET VALUE $probe = 9 SESSION SET VALUE $txt = ''new''');
+    ASSERT (SELECT v=9 AND x='new' FROM gql.request('RETURN $probe AS v, $txt AS x')
+            AS t(v numeric,x text));
+    PERFORM gql.request('SESSION RESET PARAMETER $probe SESSION RESET PARAMETER $txt
+                         SESSION RESET PARAMETER $fraction SESSION RESET PARAMETER $g
+                         SESSION RESET PARAMETER $t');
+END $session_nulls$;
+
+-- §4.3.5.1 IL001 and IL002. Populate through SQL and read the exact
+-- boundary through the current request graph. Both edge kinds are live.
+DO $cardinality$
+DECLARE
+    at_limit gql.property_map;
+    above_limit gql.property_map;
+    labels16 text[];
+    bad text[];
+BEGIN
+    SELECT array_agg('p' || i ORDER BY i) INTO labels16 FROM generate_series(1,16) AS s(i);
+    SELECT gql.pack_property_map(array_agg('p' || i ORDER BY i) FILTER (WHERE i <= 65536),
+                                 array_fill(gql.pack_property_scalar(TRUE), ARRAY[65536])),
+           gql.pack_property_map(array_agg('p' || i ORDER BY i),
+                                 array_fill(gql.pack_property_scalar(TRUE), ARRAY[65536]) ||
+                                 ARRAY[NULL]::gql.property_scalar[])
+    INTO at_limit, above_limit FROM generate_series(1,65537) AS s(i);
+    UPDATE minimum.nodes SET labels = '{}' WHERE cardinality(labels) = 1;
+    UPDATE minimum.nodes SET labels = labels16, properties = at_limit WHERE cardinality(labels) > 0;
+    UPDATE minimum.edges SET label = 'p1', properties = at_limit;
+    ASSERT (SELECT count(*) = 1 FROM minimum.nodes WHERE labels = '{}');
+    ASSERT (SELECT count(*) = 2 FROM gql.request('MATCH (a) RETURN TRUE AS v') AS t(v boolean));
+    ASSERT (SELECT count(*) = 1 AND bool_and((gql.unpack_property_scalar(v)).truth)
+            FROM gql.request('MATCH (a:p16) RETURN a.p65536 AS v') AS t(v gql.property_scalar));
+    ASSERT (SELECT count(*) = 1 AND bool_and((gql.unpack_property_scalar(x)).truth AND
+                                            (gql.unpack_property_scalar(y)).truth)
+            FROM gql.request('MATCH (a:p1)-[e:p1]->() RETURN a.p1 AS x, e.p1 AS y')
+                AS t(x gql.property_scalar, y gql.property_scalar));
+    ASSERT (SELECT count(*) = 2 AND bool_and((gql.unpack_property_scalar(v)).truth)
+            FROM gql.request('MATCH (a:p16)-[e:p1]-() RETURN e.p65536 AS v') AS t(v gql.property_scalar));
+    FOREACH bad SLICE 1 IN ARRAY ARRAY[labels16 || ARRAY['p17'], labels16 || ARRAY['p1']] LOOP
+        BEGIN
+            UPDATE minimum.nodes SET labels = bad;
+            RAISE EXCEPTION 'node accepted an excess label';
+        EXCEPTION WHEN check_violation THEN NULL;
+        END;
+    END LOOP;
+    BEGIN
+        UPDATE minimum.nodes SET labels = ARRAY['p1','p1'];
+        RAISE EXCEPTION 'duplicate node label';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE minimum.edges SET label = NULL;
+        RAISE EXCEPTION 'edge accepted a null label';
+    EXCEPTION WHEN not_null_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE minimum.edges SET label = '';
+        RAISE EXCEPTION 'edge accepted an empty label';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE minimum.nodes SET properties = above_limit;
+        RAISE EXCEPTION 'node accepted a 65537th property';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE minimum.edges SET properties = above_limit;
+        RAISE EXCEPTION 'edge accepted a 65537th property';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        PERFORM gql.pack_property_map(ARRAY['p1','p1'], ARRAY[gql.pack_property_scalar(TRUE), NULL]);
+        RAISE EXCEPTION 'duplicate property name with NULL was accepted';
+    EXCEPTION WHEN duplicate_object THEN NULL;
+    END;
+END $cardinality$;
 SELECT gql.request('SESSION CLOSE');
 SELECT gql.request('DROP GRAPH CURRENT_SCHEMA/minimum');
+
+-- §21.3 SR22–23. User identifiers and parameters can look exactly like
+-- the private names in the Lean model. Anonymous elements, a shorthand
+-- EXISTS and a hidden aggregate must not introduce public columns.
+BEGIN;
+DO $private_names$
+DECLARE
+    prefix text := 'z' || repeat('a', 59);
+    site text := prefix || 'aaa';
+    key_name text := prefix || 'aab';
+    session_name text := prefix || 'aba';
+    supplied text := prefix || 'abb';
+    arg gql.parameter[] := ARRAY[ROW(supplied,gql.pack_property_scalar(2))::gql.parameter];
+    name text;
+    q text;
+    values_seen integer[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH '||site||' ANY');
+    PERFORM gql.request('SESSION SET GRAPH '||site||' SESSION SET VALUE $'||session_name||' = 1');
+    PERFORM gql.request('INSERT (:N {k:1})-[:R {k:1}]->(:N {k:2}), (:N {k:2}), (:N {k:3})');
+    FOREACH name IN ARRAY ARRAY[site, key_name, session_name, supplied, prefix||'baa',
+                                 prefix||'bab', prefix||'bba', prefix||'bbb', 'z'||repeat('b',62)]
+    LOOP
+        q := format('MATCH (%1$s:N) RETURN CAST(%1$s.k AS INT) AS %2$s ' ||
+                    'GROUP BY %2$s ORDER BY COUNT(*) DESC, %2$s NEXT RETURN *', name, key_name);
+        SELECT array_agg(k ORDER BY pos) INTO STRICT values_seen
+            FROM ROWS FROM (gql.request(q,arg) AS (k integer)) WITH ORDINALITY t(k,pos);
+        ASSERT values_seen = ARRAY[2,1,3],q;
+        q := format('MATCH (%1$s:N) RETURN %1$s.k AS %2$s, ' ||
+                    'EXISTS { (%1$s)-[:R {k:$%3$s}]->(:N {k:$%4$s}) } AS hit ' ||
+                    'NEXT RETURN hit, %2$s = $%3$s AS expected', name, key_name, session_name, supplied);
+        ASSERT (SELECT count(*)=4 AND count(*) FILTER (WHERE hit)=1
+                       AND bool_and(hit IS NOT DISTINCT FROM expected)
+                FROM gql.request(q,arg) AS t(hit boolean,expected boolean)),q;
+    END LOOP;
+    -- The candidate is already a session parameter. Unprefixed use
+    -- may not resolve to either a parameter or an implicit output slot.
+    q := format('MATCH (n:N) RETURN n.k AS k GROUP BY k ORDER BY COUNT(*) NEXT RETURN %s AS v',
+                session_name);
+    BEGIN
+        PERFORM * FROM gql.request(q,arg) AS t(v bigint);
+        RAISE EXCEPTION 'implicit column escaped its scope';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.request('DROP GRAPH '||site);
+END $private_names$;
+ROLLBACK;
+
+-- §21.3 SR 23. Reject the internal prefix on public names even when
+-- escaped. Its printable suffix has no special meaning to the planner.
+BEGIN;
+DO $private_slots$
+DECLARE
+    suffix text;
+    bad text;
+    q text;
+    ref text;
+    dynamic_arg gql.parameter[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH private_slots ANY');
+    PERFORM gql.request('SESSION SET GRAPH private_slots');
+    PERFORM gql.request('INSERT (:M {k:1}),(:M {k:2}),(:M {k:3})');
+    FOREACH suffix IN ARRAY ARRAY['sort0','sort1','exists','yield_1_z','let_1_a'] LOOP
+        bad := chr(1)||suffix;
+        dynamic_arg := ARRAY[ROW(bad,gql.pack_property_scalar(3))::gql.parameter];
+        BEGIN
+            PERFORM FROM gql.request('RETURN 1 AS v',dynamic_arg) t(v numeric);
+            RAISE EXCEPTION 'accepted private parameter';
+        EXCEPTION WHEN invalid_parameter_value THEN NULL;
+        END;
+        FOREACH ref IN ARRAY ARRAY[bad,chr(92)||'u0001'||suffix] LOOP
+            q := 'RETURN 1 AS `'||ref||'`';
+            BEGIN
+                PERFORM FROM gql.request(q) t(v numeric);
+                RAISE EXCEPTION 'accepted private identifier';
+            EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+            END;
+        END LOOP;
+        -- EXISTS itself is reserved.
+        IF suffix = 'exists' THEN suffix := 'exists_'; END IF;
+        q := format('MATCH (%1$s) MATCH (z) YIELD z RETURN %1$s ORDER BY %1$s',suffix);
+        ASSERT (SELECT count(*)=9 FROM gql.request(q) t(v gql.typed_node_value)),q;
+        q := format('MATCH (%1$s) LET a=%1$s MATCH (a) RETURN *',suffix);
+        ASSERT (SELECT count(*)=3 AND bool_and((a).id=(b).id)
+                FROM gql.request(q) t(a gql.typed_node_value,b gql.typed_node_value)),q;
+        q := format('MATCH (z), (%1$s) YIELD %1$s RETURN *',suffix);
+        ASSERT (SELECT count(*)=9 FROM gql.request(q) t(a gql.typed_node_value)),q;
+        q := format('MATCH (n) RETURN CAST(n.k AS INT) AS %1$s GROUP BY %1$s ORDER BY COUNT(*) DESC,%1$s NEXT RETURN *',suffix);
+        ASSERT ARRAY(SELECT v FROM gql.request(q) t(v integer))=ARRAY[1,2,3],q;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.request('DROP GRAPH private_slots');
+END $private_slots$;
+ROLLBACK;
+
+-- §§4.7.7 and 4.10.2.4. Leave writes enabled to catch even successful
+-- reads that accidentally change the catalog, storage or session.
+BEGIN;
+CREATE FUNCTION pg_temp.read_image() RETURNS text[] LANGUAGE plpgsql AS $image$
+DECLARE
+    g record;
+    r record;
+    rows text[];
+    image text[] := ARRAY[]::text[];
+BEGIN
+    FOR g IN SELECT graph_name, owner, storage_schema::regnamespace::oid AS site
+             FROM gql.graphs ORDER BY graph_name LOOP
+        image := array_append(image,g::text);
+        IF g.graph_name IN ('read_a','read_b') THEN
+            FOR r IN SELECT oid, relname, relkind FROM pg_class
+                     WHERE relnamespace = g.site ORDER BY oid LOOP
+                image := array_append(image,r::text);
+                IF r.relkind = 'r' THEN
+                    EXECUTE format('SELECT array_agg(ROW(ctid,xmin,t)::text ORDER BY ctid) FROM %s t',
+                                   r.oid::regclass) INTO rows;
+                    image := image || rows;
+                ELSIF r.relkind = 'S' THEN
+                    EXECUTE format('SELECT ARRAY[ROW(last_value,log_cnt,is_called)::text] FROM %s t',r.oid::regclass) INTO rows;
+                    image := image || rows;
+                END IF;
+            END LOOP;
+        END IF;
+    END LOOP;
+    RETURN image;
+END $image$;
+DO $read_effects$
+DECLARE
+    image text[];
+    xid xid8;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH read_a ANY CREATE GRAPH read_b ANY');
+    PERFORM gql.request('SESSION SET GRAPH read_a SESSION SET GRAPH $other = read_b ' ||
+                        'SESSION SET VALUE $n = 7 SESSION SET TABLE $t = { RETURN 3 AS v } ' ||
+                        'SESSION SET TIME ZONE ''+09:30''');
+    PERFORM gql.request('INSERT (:N {v:7})-[:L]->(:N {v:8})');
+    PERFORM gql.compact('read_a');
+    PERFORM gql.request('USE read_b INSERT (:N {v:9})-[:L]->(:N {v:10})');
+    ASSERT EXISTS (SELECT FROM read_a._adj_base) AND EXISTS (SELECT FROM read_b._adj_delta);
+    -- Nested effects are visible after the compound operation, and a
+    -- failed suffix must not publish its earlier session or catalog edits.
+    ASSERT (SELECT count(*)=2 FROM read_a.nodes) AND (SELECT count(*)=2 FROM read_b.nodes);
+    image := pg_temp.read_image();
+    BEGIN
+        PERFORM gql.request('SESSION SET GRAPH read_b SESSION SET VALUE $n = 12 ' ||
+                            'SESSION SET TIME ZONE ''-04:00'' SESSION SET GRAPH $missing');
+        RAISE EXCEPTION 'unbound graph parameter accepted';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    BEGIN
+        PERFORM gql.request('DROP GRAPH read_b CREATE GRAPH read_b ANY DROP GRAPH read_missing');
+        RAISE EXCEPTION 'missing graph accepted';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    ASSERT image = pg_temp.read_image();
+    xid := pg_current_xact_id();
+    FOREACH q IN ARRAY ARRAY[
+        '{ { RETURN TRUE AS ok } }',
+        'MATCH (x:N {v:7})-[:L]->(y:N) RETURN y.v = 8 AS ok',
+        'RETURN EXISTS { MATCH (:N {v:$n}) } AS ok',
+        'USE $other MATCH (x:N {v:9}) RETURN x.v = 9 AS ok NEXT RETURN ok',
+        'USE /read_b MATCH (x:N) RETURN COUNT(*) = 2 AS ok GROUP BY ()',
+        'SELECT DISTINCT TRUE AS ok FROM read_a MATCH (x:N) ORDER BY ok',
+        'MATCH (a:N)-[:L]->{1,2}(b:N) RETURN b.v = 8 AS ok',
+        'MATCH ANY SHORTEST WALK (a:N)-[:L]->+(b:N) RETURN b.v = 8 AS ok',
+        'USE read_b MATCH TRAIL (a:N)-[:L]->+(b:N) RETURN b.v = 10 AS ok',
+        'USE read_b MATCH (a:N)-[:L]->{1,2}(b:N) RETURN 1/0 AS v',
+        'RETURN missing AS ok'
+    ] LOOP
+        IF q = 'RETURN missing AS ok' THEN
+            BEGIN
+                PERFORM FROM gql.request(q) AS t(ok boolean);
+                RAISE EXCEPTION 'unbound variable accepted';
+            EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+            END;
+        ELSIF q LIKE '%1/0%' THEN
+            BEGIN
+                PERFORM FROM gql.request(q) AS t(v numeric);
+                RAISE EXCEPTION 'missing runtime error';
+            EXCEPTION WHEN division_by_zero THEN NULL;
+            END;
+        ELSIF q LIKE 'SELECT %' THEN
+            ASSERT (SELECT count(*) = 1 AND bool_and(ok = 'true') FROM gql.request(q) AS t(ok jsonb)),q;
+        ELSE
+            ASSERT (SELECT count(*) = 1 AND bool_and(ok) FROM gql.request(q) AS t(ok boolean)),q;
+        END IF;
+        ASSERT (SELECT g = '"read_a"' AND h = '"read_b"' AND n = 7 AND a = '[{"v":3}]'
+                FROM gql.request('RETURN CURRENT_GRAPH AS g, GRAPH $other AS h, $n AS n, TABLE $t AS a')
+                AS t(g jsonb,h jsonb,n numeric,a jsonb)),q;
+        ASSERT gql.session_time_zone_displacement() = '+09:30' AND pg_current_xact_id() = xid,q;
+        ASSERT image = pg_temp.read_image(),q;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $read_effects$;
+ROLLBACK;
+
+-- §§19.3 and 24.2. Check scalar comparison on an open graph without
+-- requiring an optional feature. The numeric ranks distinguish exact
+-- 0.1 and 2^53+1 from the nearest binary64 values.
+BEGIN;
+DO $scalar_comparison_matrix$
+DECLARE
+    probe record;
+    q text;
+    actual boolean;
+    expected boolean;
+    comparable boolean;
+    checked int := 0;
+    incompatible int := 0;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH mandatory_comparison ANY');
+    PERFORM gql.request('SESSION SET GRAPH mandatory_comparison');
+    CREATE TEMP TABLE sample_comparands(key integer, domain text, precedence integer, image gql.property_scalar);
+    INSERT INTO sample_comparands VALUES
+        (0,'missing',NULL,NULL),
+        (1,'number',1,gql.pack_property_scalar(-1)),
+        (2,'number',2,gql.pack_property_scalar(0)),
+        (3,'number',2,gql.pack_property_scalar('-0'::float8)),
+        (4,'number',3,gql.pack_exact_scalar(0.1)),
+        (5,'number',4,gql.pack_property_scalar(0.1::float8)),
+        (6,'number',5,gql.pack_exact_scalar(9007199254740992)),
+        (7,'number',5,gql.pack_property_scalar(9007199254740992::float8)),
+        (8,'number',6,gql.pack_exact_scalar(9007199254740993)),
+        (9,'number',7,gql.pack_property_scalar(9007199254740994::float8)),
+        (10,'truth',0,gql.pack_property_scalar(false)),
+        (11,'truth',1,gql.pack_property_scalar(true)),
+        (12,'text',0,gql.pack_property_scalar(decode('610062','hex'))),
+        (13,'text',1,gql.pack_property_scalar(decode('610063','hex')));
+    WITH ids AS (
+        INSERT INTO mandatory_comparison._ids(kind) SELECT 'n' FROM sample_comparands RETURNING id
+    ), ranked AS (
+        SELECT id,(row_number() OVER (ORDER BY id)-1)::int AS key FROM ids
+    )
+    INSERT INTO mandatory_comparison.nodes(id,labels,properties)
+    SELECT ranked.id, ARRAY['Sample'||ranked.key], CASE WHEN image IS NULL
+        THEN gql.pack_property_map(ARRAY[]::text[],ARRAY[]::gql.property_scalar[])
+        ELSE gql.pack_property_map(ARRAY['p'], ARRAY[image]) END
+    FROM ranked JOIN sample_comparands USING (key);
+
+    FOR probe IN
+        SELECT l.key AS left_key,r.key AS right_key,l.domain AS left_domain,r.domain AS right_domain,
+               l.precedence AS left_rank,r.precedence AS right_rank,comparator,predicate
+        FROM sample_comparands l CROSS JOIN sample_comparands r
+        CROSS JOIN (VALUES ('=',false),('<>',false),('<',false),('<=',false),
+                           ('>',false),('>=',false),('<',true)) ops(comparator,predicate)
+        ORDER BY l.key,r.key,comparator,predicate
+    LOOP
+        comparable := 'missing' IN (probe.left_domain,probe.right_domain) OR probe.left_domain=probe.right_domain;
+        expected := CASE probe.comparator
+            WHEN '=' THEN probe.left_rank=probe.right_rank
+            WHEN '<>' THEN probe.left_rank<>probe.right_rank
+            WHEN '<' THEN probe.left_rank<probe.right_rank
+            WHEN '<=' THEN probe.left_rank<=probe.right_rank
+            WHEN '>' THEN probe.left_rank>probe.right_rank
+            WHEN '>=' THEN probe.left_rank>=probe.right_rank END;
+        IF probe.predicate THEN
+            q := format('MATCH (l:Sample%s),(r:Sample%s) WHERE l.p %s r.p RETURN TRUE AS v',
+                        probe.left_key,probe.right_key,probe.comparator);
+        ELSE
+            q := format('MATCH (l:Sample%s),(r:Sample%s) RETURN l.p %s r.p AS v',
+                        probe.left_key,probe.right_key,probe.comparator);
+        END IF;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            IF probe.predicate THEN
+                SELECT EXISTS (SELECT FROM gql.request(q) t(v boolean)) INTO actual;
+                expected := expected IS TRUE;
+            ELSE
+                SELECT v INTO STRICT actual FROM gql.request(q) t(v boolean);
+            END IF;
+            ASSERT comparable AND actual IS NOT DISTINCT FROM expected,q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN
+            ASSERT NOT comparable,q;
+            incompatible := incompatible+1;
+        END;
+        checked := checked+1;
+    END LOOP;
+    ASSERT checked = 1372 AND incompatible = 560;
+    PERFORM gql.request('SESSION CLOSE');
+END $scalar_comparison_matrix$;
+ROLLBACK;
+
+-- §§20.4 and 22.1. The same parameter type and value follow the name
+-- into every candidate occurrence and into a nested fixed read.
+BEGIN;
+DO $parameter_domain_bindings$
+DECLARE
+    sample record;
+    node_id gql.graphid;
+    node_ids gql.graphid[];
+    params gql.parameter[];
+    statement text;
+    expected gql.graphid[];
+    row_count integer;
+    cases integer := 0;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH parambind ANY');
+    PERFORM gql.request('SESSION SET GRAPH parambind');
+
+    FOR sample IN SELECT * FROM (VALUES
+        ('ParamBool', gql.pack_property_scalar(true), gql.pack_property_scalar(false)),
+        ('ParamInt', gql.pack_property_scalar(-2147483648::bigint), gql.pack_property_scalar(-2147483647::bigint)),
+        ('ParamExact', gql.pack_exact_scalar(9007199254740993.0150), gql.pack_exact_scalar(9007199254740993.0151)),
+        ('ParamFloat', gql.pack_property_scalar('-0'::float8), gql.pack_property_scalar(0.001::float8)),
+        ('ParamString', gql.pack_property_scalar(decode('610062','hex')), gql.pack_property_scalar(decode('6162','hex')))
+    ) s(label, matching, other)
+    LOOP
+        node_ids := ARRAY[]::gql.graphid[];
+        FOR i IN 1..4 LOOP
+            INSERT INTO parambind._ids(kind) VALUES ('n') RETURNING id INTO node_id;
+            node_ids := array_append(node_ids,node_id);
+            INSERT INTO parambind.nodes(id,labels,properties)
+                VALUES (node_id,ARRAY[sample.label],
+                    CASE WHEN i=4 THEN gql.pack_property_map(ARRAY['id'],ARRAY[gql.pack_property_scalar(i)])
+                         ELSE gql.pack_property_map(ARRAY['id','v'],ARRAY[gql.pack_property_scalar(i),
+                             CASE WHEN i=3 THEN sample.other ELSE sample.matching END])
+                    END);
+        END LOOP;
+        params := ARRAY[ROW('unused',sample.other)::gql.parameter,ROW('p',sample.matching)::gql.parameter];
+        FOR statement,expected,row_count IN VALUES
+            (format('MATCH (n:%s) WHERE n.v=$p RETURN n AS material_ref,TRUE AS b',sample.label),node_ids[1:2],2),
+            (format('MATCH (n:%s) WHERE $p=n.v RETURN n AS material_ref,TRUE AS b',sample.label),node_ids[1:2],2),
+            (format('MATCH (n:%s) RETURN n AS material_ref,(n.v=$p) IS UNKNOWN AS b',sample.label),node_ids[4:4],4),
+            (format('MATCH (n:%s) RETURN n AS material_ref, EXISTS { MATCH (n:%s) WHERE $p=n.v
+                              RETURN TRUE AS hit } AS b',sample.label,sample.label),node_ids[1:2],4)
+        LOOP
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(statement)),statement;
+            ASSERT (SELECT count(*)=row_count
+                    AND array_agg((material_ref).id ORDER BY (material_ref).id) FILTER (WHERE b)=expected
+                    FROM gql.request(statement,params) t(material_ref gql.typed_node_value,b boolean)),statement;
+            cases := cases+1;
+        END LOOP;
+        statement := format('MATCH (n:%s) RETURN ($p=n.v) AND ($p=n.v) AS check_eq',sample.label);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(statement)),statement;
+        ASSERT (SELECT count(*)=4 AND count(*) FILTER (WHERE check_eq)=2 AND
+                count(*) FILTER (WHERE NOT check_eq)=1 AND count(*) FILTER (WHERE check_eq IS NULL)=1
+                FROM gql.request(statement,params) t(check_eq boolean)),statement;
+        cases := cases+1;
+    END LOOP;
+
+    ASSERT (SELECT d=9007199254740993.0150 AND scale(d)=4 FROM gql.request(
+        'RETURN $d AS d',ARRAY[ROW('d',gql.pack_exact_scalar(9007199254740993.0150))::gql.parameter])
+        t(d numeric));
+    ASSERT (SELECT encode(float8send(f),'hex')='8000000000000000' FROM gql.request(
+        'RETURN $f AS f',ARRAY[ROW('f',gql.pack_property_scalar('-0'::float8))::gql.parameter])
+        t(f float8));
+    ASSERT cases=25,cases;
+END $parameter_domain_bindings$;
+ROLLBACK;
+
+-- A local element name and a parameter name use separate dictionaries.
+BEGIN;
+DO $parameter_null_nested$
+DECLARE
+    params gql.parameter[] := ARRAY[
+        ROW('unused',gql.pack_property_scalar(2))::gql.parameter,
+        ROW('p',gql.pack_null_parameter('numeric',4))::gql.parameter
+    ];
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH param_null_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH param_null_probe');
+    PERFORM gql.request('INSERT (:N {v:1}), (:N {v:2})');
+
+    q := 'MATCH (p:N) RETURN $p AS d, ((p.v=$p) AND ($p=p.v)) IS UNKNOWN AS unknown_value,
+          EXISTS { MATCH (p:N) WHERE $p=p.v RETURN TRUE AS hit } AS present';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(d IS NULL AND unknown_value AND NOT present)
+            FROM gql.request(q,params) t(d numeric,unknown_value boolean,present boolean)),q;
+
+    q := 'MATCH (p:N) WHERE $p=p.v RETURN TRUE AS hit';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q,params) t(hit boolean)),q;
+
+    q := 'MATCH (p:N) RETURN EXISTS { MATCH (p:N) WHERE p.v IS NOT NULL AND $p IS NULL
+                                      RETURN TRUE AS hit } AS present';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(present)
+            FROM gql.request(q,params) t(present boolean)),q;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $parameter_null_nested$;
+ROLLBACK;
+
+-- §4.17.2 D2 and D8. The optional row supplies a dynamic binding
+-- and the same-spelled parameter comes from a fixed request dictionary.
+BEGIN;
+DO $dynamic_optional_sites$
+DECLARE
+    q constant text := $gql$MATCH (n:SiteParent) OPTIONAL MATCH (n)-[:Choice]->(m:SiteChild)
+        RETURN n.connected=TRUE AS is_connected,m IS NULL AS missing_child,
+            m.v='yes' AS selected_yes,$m='yes' AS argument_yes,m.v=$m AS parent_equal,
+            EXISTS { MATCH (m:SiteChild) WHERE m.v=$m RETURN TRUE AS witness } AS child_equal$gql$;
+    argument text;
+    is_yes boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH dynamic_site_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH dynamic_site_probe');
+    PERFORM gql.request('INSERT (:SiteParent {connected:TRUE})-[:Choice]->(:SiteChild {v:''yes''}),
+        (:SiteParent {connected:FALSE}),(:SiteChild {v:''no''})');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+
+    FOREACH argument IN ARRAY ARRAY['yes','no'] LOOP
+        is_yes := argument='yes';
+        ASSERT (
+            WITH expected AS (
+                VALUES (true,false,true,is_yes,is_yes,is_yes),
+                       (false,true,NULL::boolean,is_yes,NULL::boolean,false)
+            ), actual AS (
+                SELECT * FROM gql.request(q,
+                    ARRAY[ROW('m',gql.pack_property_scalar(convert_to(argument,'UTF8')))::gql.parameter])
+                    t(is_connected boolean,missing_child boolean,selected_yes boolean,
+                      argument_yes boolean,parent_equal boolean,child_equal boolean)
+            )
+            SELECT NOT EXISTS (
+                (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                UNION ALL
+                (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected))
+        ),argument;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $dynamic_optional_sites$;
+ROLLBACK;
+
+-- §§20.4 SR 3 and 22.1 SR 5. A child and its parent share the request
+-- dictionary. The child checks the guard type before scanning for rows.
+BEGIN;
+DO $parameter_child_result_types$
+DECLARE
+    params gql.parameter[] := ARRAY[
+        ROW('p',gql.pack_null_parameter('text'))::gql.parameter,
+        ROW('b',gql.pack_property_scalar(false))::gql.parameter,
+        ROW('guard',gql.pack_property_scalar(true))::gql.parameter
+    ];
+    child_label text;
+    wrong_guard gql.property_scalar;
+    q text;
+    message text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH param_child_types ANY');
+    PERFORM gql.request('SESSION SET GRAPH param_child_types');
+    PERFORM gql.request('INSERT (:N), (:N)');
+
+    FOREACH child_label IN ARRAY ARRAY['N','Missing'] LOOP
+        q := format('MATCH (p:N) RETURN EXISTS { MATCH (p),(m:%s) WHERE $guard
+                        RETURN $b AS cb,$p AS cs } AS present,$p AS s,$b AS b', child_label);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT count(*)=2 AND bool_and(s IS NULL AND NOT b AND present=(child_label='N'))
+                FROM gql.request(q,params) t(present bool,s gql.property_scalar,b bool)),q;
+        ASSERT (SELECT count(*)=2 AND bool_and(s IS NULL AND NOT b AND present IS FALSE)
+                FROM gql.request(q,params[1:2] ||
+                    ROW('guard',gql.pack_null_parameter('boolean'))::gql.parameter)
+                    t(present bool,s gql.property_scalar,b bool)),q;
+        FOREACH wrong_guard IN ARRAY ARRAY[gql.pack_property_scalar(convert_to('true','UTF8')),
+                                            gql.pack_null_parameter('text')] LOOP
+            BEGIN
+                PERFORM FROM gql.request(q,params[1:2] || ROW('guard',wrong_guard)::gql.parameter)
+                    t(present bool,s gql.property_scalar,b bool);
+                RAISE EXCEPTION 'accepted a STRING guard in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS message = MESSAGE_TEXT;
+                ASSERT message LIKE '%require Boolean operands%',message;
+            END;
+        END LOOP;
+    END LOOP;
+
+    BEGIN
+        PERFORM FROM gql.request(q,params[1:2]) t(present bool,s gql.property_scalar,b bool);
+        RAISE EXCEPTION 'accepted an unbound parameter in the child';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        GET STACKED DIAGNOSTICS message = MESSAGE_TEXT;
+        ASSERT message LIKE '%missing GQL parameter "guard"%',message;
+    END;
+
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $parameter_child_result_types$;
+ROLLBACK;
+
+-- §§20.4 SR 3, 20.7 SR 5 and 16.17. Sort a nullable STRING chosen
+-- by CASE in the result heading, keeping the embedded zero in the key.
+BEGIN;
+DO $parameter_sort_keys$
+DECLARE
+    params gql.parameter[] := ARRAY[
+        ROW('framed',gql.pack_property_scalar(decode('610062','hex')))::gql.parameter,
+        ROW('plain',gql.pack_property_scalar(decode('6162','hex')))::gql.parameter,
+        ROW('missing',gql.pack_null_parameter('text'))::gql.parameter
+    ];
+    choice text;
+    direction text;
+    q text;
+    payload text[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH parameter_sort_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH parameter_sort_probe');
+    PERFORM gql.request('INSERT (:N {k:2}),(:N {k:3}),(:N {k:1})');
+
+    FOREACH choice IN ARRAY ARRAY[
+        'CASE WHEN n.k=1 THEN $framed WHEN n.k=2 THEN $plain ELSE $missing END',
+        'CASE n.k WHEN 1 THEN $framed WHEN 2 THEN $plain ELSE $missing END'
+    ] LOOP
+        FOREACH direction IN ARRAY ARRAY['',' DESC'] LOOP
+            q := 'MATCH (n:N) RETURN '||choice||' AS v ORDER BY v'||direction;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            SELECT array_agg(encode(gql.property_scalar_send(v),'hex') ORDER BY pos)
+            INTO payload
+            FROM ROWS FROM(gql.request(q,params) AS (v gql.property_scalar))
+            WITH ORDINALITY AS t(v,pos);
+            ASSERT payload IS NOT DISTINCT FROM CASE WHEN direction=''
+                THEN ARRAY['14610062','146162',NULL] ELSE ARRAY[NULL,'146162','14610062'] END,q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $parameter_sort_keys$;
+ROLLBACK;
+
+-- §§20.4 SR 3, 20.9 SR 8 c). Keep a known STRING through grouping and NEXT.
+BEGIN;
+DO $grouped_parameter_frame$
+DECLARE
+    params gql.parameter[] := ARRAY[
+        ROW('p',gql.pack_property_scalar(decode('610062','hex')))::gql.parameter
+    ];
+    q constant text := 'MATCH (n:%s) RETURN MIN($p) AS lo,MAX($p) AS hi GROUP BY ()
+                        NEXT RETURN CHAR_LENGTH(lo) AS a,CHAR_LENGTH(hi) AS b';
+BEGIN
+    PERFORM gql.request('CREATE GRAPH grouped_param ANY');
+    PERFORM gql.request('SESSION SET GRAPH grouped_param');
+    PERFORM gql.request('INSERT (:Present),(:Present)');
+    ASSERT (SELECT count(*)=1 AND bool_and(a=3 AND b=3)
+            FROM gql.request(format(q,'Present'),params) t(a int4,b int4));
+    ASSERT (SELECT count(*)=1 AND bool_and(a IS NULL AND b IS NULL)
+            FROM gql.request(format(q,'Missing'),params) t(a int4,b int4));
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $grouped_parameter_frame$;
+ROLLBACK;
+
+-- §20.9 SR 8 and GR 5. An OPTIONAL MATCH fallback contributes one
+-- NULL operand to each reduction. Reading the result alias for sorting
+-- preserves its scale and does not evaluate MAX a second time.
+BEGIN;
+SET LOCAL client_min_messages = warning;
+\set VERBOSITY sqlstate
+\echo three independent unit reductions over an optional fallback
+DO $optional_unit_exact_sort$
+DECLARE
+    params gql.parameter[] := ARRAY[
+        ROW('lo_arg',gql.pack_exact_scalar(1.2500))::gql.parameter,
+        ROW('hi_arg',gql.pack_exact_scalar(2.5))::gql.parameter
+    ];
+    q text := 'MATCH (n:Parent) OPTIONAL MATCH (n)-[:R]->(m:Child)
+               RETURN n.k=1 AS first_row,n.k=2 AS second_row,COUNT(ALL m.k) AS c,
+                  SUM(CASE WHEN m.k=30 THEN $lo_arg WHEN m.k=10 THEN $hi_arg END) AS total,
+                  MAX(CASE WHEN m.k=30 THEN $hi_arg WHEN m.k=10 THEN $lo_arg END) AS sort_key
+               ORDER BY sort_key';
+    seen int[];
+    counts bigint[];
+    totals numeric[];
+    scales int[];
+    keys numeric[];
+    key_scales int[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH optional_units ANY');
+    PERFORM gql.request('SESSION SET GRAPH optional_units');
+    PERFORM gql.request('INSERT (:Parent {k:1})-[:R]->(:Child {k:30}),
+                         (:Parent {k:3}),(:Parent {k:2})-[:R]->(:Child {k:10})');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    SELECT array_agg(CASE WHEN first_row THEN 1 WHEN second_row THEN 2 ELSE 3 END ORDER BY pos),
+           array_agg(c ORDER BY pos),array_agg(total ORDER BY pos),array_agg(scale(total) ORDER BY pos),
+           array_agg(sort_key ORDER BY pos),array_agg(scale(sort_key) ORDER BY pos)
+    INTO seen,counts,totals,scales,keys,key_scales
+    FROM ROWS FROM(gql.request(q,params) AS (first_row boolean,second_row boolean,c bigint,total numeric,sort_key numeric))
+    WITH ORDINALITY AS t(first_row,second_row,c,total,sort_key,pos);
+    ASSERT seen IS NOT DISTINCT FROM ARRAY[2,1,3],seen;
+    ASSERT counts IS NOT DISTINCT FROM ARRAY[1,1,0]::bigint[],counts;
+    ASSERT totals IS NOT DISTINCT FROM ARRAY[2.5000,1.2500,NULL],totals;
+    ASSERT scales IS NOT DISTINCT FROM ARRAY[4,4,NULL],scales;
+    ASSERT keys IS NOT DISTINCT FROM ARRAY[1.2500,2.5000,NULL],keys;
+    ASSERT key_scales IS NOT DISTINCT FROM ARRAY[4,4,NULL],key_scales;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $optional_unit_exact_sort$;
+\set VERBOSITY default
+ROLLBACK;
+
+-- §16.17 SR 5. Sort a correlated result using projected DECIMAL and
+-- node names, for ordinary and deduplicated headings.
+BEGIN;
+DO $correlated_terminal_keys$
+DECLARE
+    params gql.parameter[] := ARRAY[ROW('amount',gql.pack_exact_scalar(2.5000))::gql.parameter];
+    quantifier text;
+    ascending text;
+    choice text;
+    q text;
+    match_count bigint;
+    hit_count bigint;
+    ordered text[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH sort_terminal_keys ANY');
+    PERFORM gql.request('SESSION SET GRAPH sort_terminal_keys');
+    PERFORM gql.request('INSERT (:N {k:2}),(:N {k:1}),(:N {k:3})');
+
+    FOREACH quantifier IN ARRAY ARRAY['','DISTINCT '] LOOP
+        FOREACH ascending IN ARRAY ARRAY['',' ASC'] LOOP
+            choice := 'RETURN '||quantifier||'CASE WHEN m.k=1 THEN $amount END AS score,
+                        m AS chosen ORDER BY score'||ascending||',chosen DESC';
+            q := 'MATCH (n:N) RETURN EXISTS {
+                      MATCH (m:N) WHERE (n.k=2 AND m.k=1) OR (n.k=3 AND (m.k=1 OR m.k=2)) '
+                      ||choice||' } AS hit';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            SELECT count(*),count(*) FILTER (WHERE hit) INTO match_count,hit_count
+            FROM gql.request(q,params) t(hit boolean);
+            ASSERT (match_count,hit_count)=(3::bigint,2::bigint),q;
+
+            q := 'MATCH (m:N) '||choice;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            SELECT array_agg((chosen).id::text ORDER BY pos) INTO ordered
+            FROM ROWS FROM(gql.request(q,params) AS (score numeric,chosen gql.typed_node_value))
+            WITH ORDINALITY AS t(score,chosen,pos);
+            ASSERT ordered IS NOT DISTINCT FROM ARRAY['2','3','1'],q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $correlated_terminal_keys$;
+ROLLBACK;
+
+-- §16.17. A middle page must read the same key on either side of
+-- the planner's fixed MATCH width threshold.
+BEGIN;
+DO $packed_intermediate_order$
+DECLARE
+    stages integer;
+    limit_text text;
+    sort_keys text;
+    prefix text;
+    suffix text;
+    q text;
+    flags text[];
+    keys integer[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH packed_order_graph ANY');
+    PERFORM gql.request('SESSION SET GRAPH packed_order_graph');
+    PERFORM gql.request('INSERT (a:Anchor {k:1})-[:F]->(:Middle {k:1})-[:B]->(a)');
+    PERFORM gql.request('INSERT (a:Anchor {k:2})-[:F]->(:Middle {k:1})-[:B]->(a)');
+    FOR stages IN 25..26 LOOP
+        SELECT string_agg(format(' MATCH (n)-[:F]->(m%s:Middle)-[:B]->(n) WHERE m%s.k=1',i,i),'' ORDER BY i)
+            FILTER (WHERE i<=13),
+          string_agg(format(' MATCH (n)-[:F]->(m%s:Middle)-[:B]->(n) WHERE m%s.k=1',i,i),'' ORDER BY i)
+            FILTER (WHERE i>13)
+        INTO prefix,suffix FROM generate_series(1,stages) x(i);
+        FOREACH sort_keys IN ARRAY ARRAY[
+            'n DESC','EXISTS { RETURN COUNT(m13) AS v } DESC,n DESC'
+        ] LOOP
+            FOREACH limit_text IN ARRAY ARRAY['',' LIMIT 1'] LOOP
+                q := 'MATCH (n:Anchor)'||prefix||' ORDER BY '||sort_keys||limit_text||suffix||
+                    ' RETURN n.k=2 AS high_key';
+                SELECT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q) ORDER BY feature_id) INTO flags;
+                SELECT array_agg(CASE WHEN high_key THEN 2 ELSE 1 END ORDER BY high_key)
+                    INTO keys FROM gql.request(q) t(high_key bool);
+                ASSERT keys=CASE WHEN limit_text='' THEN ARRAY[1,2] ELSE ARRAY[2] END,q;
+                ASSERT flags=CASE WHEN limit_text='' THEN ARRAY[]::text[] ELSE ARRAY['GQ13'] END,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $packed_intermediate_order$;
+ROLLBACK;
+
+-- §§19.3 and 20.7. Compare ordinary and normalized strings in NULLIF
+-- across direct, computed MATCH and correlated contexts.
+BEGIN;
+DO $string_null_choice$
+DECLARE
+    pair record;
+    ctx record;
+    q text;
+    inputs gql.parameter[];
+    left_bytes bytea;
+    right_bytes bytea;
+    equals boolean;
+    null_result boolean;
+    expected boolean[];
+    actual boolean[];
+    checked int := 0;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH string_choice_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH string_choice_probe');
+    PERFORM gql.request('INSERT (:N {k:1})');
+
+    FOR pair IN SELECT * FROM (VALUES
+        ('empty','', '',true),
+        ('empty versus zero','', '00',false),
+        ('equal after zero','610062','610062',true),
+        ('different after zero','610062','610063',false),
+        ('prefix before zero','61','610062',false),
+        ('trailing space','61','6120',false),
+        ('different normal forms','65cc81','c3a9',true),
+        ('normalize before zero','65cc810078','c3a90078',true),
+        ('zero blocks composition','6500cc81','c3a9',false),
+        ('non-BMP order','efbfbf','f09f9880',false),
+        ('typed NULL on left',NULL,'00',NULL),
+        ('typed NULL on right','00',NULL,NULL),
+        ('two typed NULLs',NULL,NULL,NULL)
+    ) t(label,l,r,nfc_equal) LOOP
+        left_bytes := decode(pair.l,'hex');
+        right_bytes := decode(pair.r,'hex');
+        equals := left_bytes=right_bytes;
+        null_result := (left_bytes IS NULL OR equals IS TRUE);
+        inputs := ARRAY[
+            ROW('lhs',coalesce(gql.pack_property_scalar(left_bytes),gql.pack_null_parameter('text')))::gql.parameter,
+            ROW('rhs',coalesce(gql.pack_property_scalar(right_bytes),gql.pack_null_parameter('text')))::gql.parameter,
+            ROW('fallback',gql.pack_property_scalar(convert_to('fallback!','UTF8')))::gql.parameter
+        ];
+        expected := ARRAY[null_result,CASE WHEN NOT null_result THEN true END,
+            left_bytes<right_bytes,equals IS TRUE,left_bytes IS NULL OR pair.nfc_equal IS TRUE,
+            null_result,null_result];
+
+        FOR ctx IN SELECT * FROM (VALUES
+            ('direct','','$lhs','$rhs'),
+            ('MATCH parameter','MATCH (n:N) ','$lhs','$rhs'),
+            ('MATCH CASE','MATCH (n:N) ',
+                'CASE WHEN n.k=1 THEN $lhs END','CASE WHEN n.k=1 THEN $rhs END')
+        ) t(label,prefix,lhs,rhs) LOOP
+            q := ctx.prefix||format('RETURN
+                NULLIF(%1$s,%2$s) IS NULL AS a,
+                NULLIF(%1$s,%2$s)=(%1$s) AS b,
+                (%1$s)<(%2$s) AS c,
+                CASE %1$s WHEN %2$s THEN TRUE ELSE FALSE END AS d,
+                NULLIF(NORMALIZE(%1$s),NORMALIZE(%2$s)) IS NULL AS e,
+                COALESCE(NULLIF(%1$s,%2$s),$fallback)=$fallback AS f,
+                (CASE WHEN (%1$s)=(%2$s) THEN NULL ELSE %1$s END) IS NULL AS g',ctx.lhs,ctx.rhs);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            SELECT ARRAY[a,b,c,d,e,f,g] INTO STRICT actual
+            FROM gql.request(q,inputs) t(a boolean,b boolean,c boolean,d boolean,e boolean,f boolean,g boolean);
+            ASSERT actual IS NOT DISTINCT FROM expected,format('%s/%s returned %s for %s',pair.label,ctx.label,actual,q);
+            checked := checked+1;
+        END LOOP;
+
+        q := 'MATCH (n:N) RETURN EXISTS { MATCH (m:N) WHERE m.k=n.k AND
+              NULLIF(CASE WHEN n.k=1 THEN $lhs END,CASE WHEN m.k=1 THEN $rhs END) IS NULL
+              RETURN TRUE AS witness } AS a';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        SELECT ARRAY[a] INTO STRICT actual FROM gql.request(q,inputs) t(a boolean);
+        ASSERT actual IS NOT DISTINCT FROM ARRAY[null_result],pair.label;
+        checked := checked+1;
+    END LOOP;
+    ASSERT checked=52,checked;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $string_null_choice$;
+ROLLBACK;
+
 DROP EXTENSION pg_gql;
 SELECT 'minimum profile checked';

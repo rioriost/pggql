@@ -1,0 +1,59 @@
+rules,scope,tests,reason
+4.3.6:L1.1 4.3.6:L1.2,required,query_minimum/values query_minimum/completion query_binding_tables/table_rows query_binding_tables/table_copy,Ordered and unordered table iteration
+4.4.2:L1.1,required,query_minimum/values query_binding_tables/order_domains query_binding_tables/table_rows query_binding_tables/sort_keys query_semantics/pattern_join query_type_resolution/set_frames query_type_resolution/set_choices,Comparable scalar and element reference pairs
+4.4.2:L1.2,required,query_binding_tables/order_domains query_binding_tables/table_rows query_binding_tables/sort_keys query_semantics/pattern_join,Check any choices of additional comparable types
+4.12.8:L1.1 4.12.8:L1.4,required,query_binding_tables/site_types query_type_resolution/type_bases query_type_resolution/case_types,Record and element descriptors and implicit unions
+4.12.8:L1.3,required,query_binding_tables/site_types query_type_resolution/type_bases query_type_resolution/case_types query_type_flow/reference_shapes query_type_flow/edge_shapes,Unconstrained element bindings and controls with normalized closed reference shapes
+4.12.8:L1.2,excluded,,Explicit lists require GV50 and group lists require repetition
+4.14.4.2:L1.1 4.14.4.2:L1.2 4.14.4.2:L1.3 4.14.4.2:L1.4 4.14.4.2:L1.5 4.14.4.2:L1.6 4.14.4.2:L1.7 4.14.4.2:L1.8,required,query_minimum/values query_type_resolution/case_types query_type_resolution/dynamic_cases query_semantics/predicates query_semantics/null_arithmetic query_type_resolution/choice_operands query_type_resolution/strict_candidates query_type_resolution/primary_types query_type_resolution/numeric_descriptors query_type_resolution/intermediate_fields query_type_resolution/intermediate_frames query_type_resolution/arithmetic_candidates query_type_resolution/choice_candidates query_type_resolution/leaf_candidates query_type_resolution/grouped_frames query_type_resolution/numeric_choice_arms query_type_resolution/numeric_leaf_alias,The dynamic property implementation chooses the implicit rewrite for incompatible operand types
+4.14.4.3:L1.1 4.14.4.3:L1.2 4.14.4.3:L1.3 4.14.4.3:L1.4 4.14.4.3:L1.5 4.14.4.3:L1.6,required,query_minimum/values query_type_resolution/case_types query_type_resolution/dynamic_cases query_semantics/predicates query_semantics/null_arithmetic query_type_resolution/choice_operands query_type_resolution/strict_candidates query_type_resolution/primary_types query_type_resolution/numeric_descriptors query_type_resolution/intermediate_fields query_type_resolution/intermediate_frames query_type_resolution/arithmetic_candidates query_type_resolution/choice_candidates query_type_resolution/numeric_choice_arms query_type_resolution/numeric_choice_pairs query_type_resolution/nested_numeric_partition query_type_resolution/nested_choice_status query_type_resolution/strict_choice_inputs,Multiple dynamic operands including numeric operations and Cor.1 invalid type 22G03
+4.15.4:L1.1,required,query_binding_tables/table_layout query_type_resolution/numeric_descriptors query_semantics/pattern_join query_binding_tables/record_amendment query_binding_tables/working_types query_binding_tables/record_combination query_binding_tables/record_roles query_binding_tables/record_transfers query_binding_tables/table_joins query_binding_tables/record_pairs query_binding_tables/equality_operations,Collect field types from the two comparable records and combine each group of equal names under 22.18
+4.15.4:L1.2,required,query_binding_tables/table_layout query_type_resolution/numeric_descriptors query_semantics/pattern_join query_binding_tables/record_amendment query_binding_tables/working_types query_binding_tables/record_combination query_binding_tables/record_roles query_binding_tables/record_transfers query_binding_tables/table_joins query_binding_tables/record_pairs query_binding_tables/equality_operations,Collect field types from the two comparable records and combine each group of equal names under 22.18
+4.17.4.3:L1.1 4.17.4.3:L1.2,required,query_binding_tables/site_types query_type_resolution/type_bases query_type_resolution/case_types query_type_resolution/simple_descriptors query_type_resolution/numeric_descriptors query_minimum/null_sites query_minimum/predicate_nulls query_minimum/aggregate_nulls query_minimum/result_sites query_type_resolution/nullable_record_sites query_binding_column_order/optional_string_nullability,Nullability inference for newly bound sites
+5.2:L1.1 5.2:L1.2 5.2:L1.3 5.2:L1.4 5.2:L1.5,required,query_binding_tables/grammar_derivation,Derivation rules apply across all reachable productions
+23.1:00000 23.1:00001 23.1:01G11 23.1:02000,required,query_minimum/completion,Compare SQLSTATE notices with the PGXS expected output including null elimination
+23.1:22G03,required,query_minimum/values query_minimum/status_descriptions query_value_types/value_identity query_type_resolution/frame_assignment_targets query_minimum/cast_diagnostics query_type_resolution/next_frame_assignment,Invalid operands and incomparable values
+23.1:22G04,required,query_binding_tables/distinct_domains query_binding_tables/distinct_containers query_binding_tables/distinct_frames query_minimum/values query_minimum/status_descriptions query_value_types/value_identity query_minimum/comparison_status query_binding_tables/return_distinct_keys query_type_resolution/frame_assignment_targets query_minimum/cast_diagnostics query_type_resolution/set_frames query_type_resolution/set_choices query_minimum/scalar_comparison_matrix,Invalid operands and incomparable values
+23.1:22G11,required,query_semantics/graph_diagnostics query_minimum/status_descriptions query_semantics/graph_resolution,A session retains a stale graph reference after removal
+23.1:25G03,required,query_graph_ddl/catalog_read_only,Read-only host transaction
+23.1:01004 23.1:22018 23.1:22G0U,excluded,,Explicit cast diagnostics under GA05
+23.1:01G03 23.1:01G04,excluded,,Conditional drop requires GC05
+23.1:22007 23.1:22008 23.1:22015 23.1:22G05 23.1:22G06 23.1:22G07 23.1:22G0H 23.1:22G14,excluded,,Temporal and duration types require GV39 through GV41
+23.1:22G02,excluded,,Limit and offset and explicit path search outside this profile
+23.1:22G0F,excluded,,Explicit path search prefixes require optional features
+23.1:22G0M 23.1:22G0N 23.1:22G0P 23.1:22G0Q 23.1:22G0R 23.1:22G0S 23.1:22G0T 23.1:G1001 23.1:G1002 23.1:G1003,excluded,,GQL graph updates require GD01
+23.1:22G0Z 23.1:22G10,excluded,,Explicit path value construction outside the profile
+23.1:22G12,excluded,,Cor.1 routes all former 4.14.4 and 20.11 uses to 22G03
+23.1:42006 23.1:42007 23.1:42008 23.1:42009 23.1:42010 23.1:42011 23.1:42012 23.1:42013 23.1:42014 23.1:42015 23.1:G2000,excluded,,Constraints on graph type declarations require GG02 or a graph update
+23.2:GR1 23.2:GR2,excluded,,GA08 not selected. Status descriptions remain in scope
+4.6.2:P1,required,query_semantics/host_commit query_semantics/host_rollback tap/004_session tap/005_client query_minimum/host_recovery,Host transactions preserve atomic graph modifications and undo on disconnect
+4.7.1:P1,required,query_semantics/source_repertoire query_semantics/string_lengths query_minimum/values query_semantics/string_values query_binding_tables/grammar_derivation,UTF8 source repertoire and escaped code points
+4.9.2:P1,excluded,,GA08 diagnostic extensions are not selected
+4.9.3:P1,required,query_minimum/completion,Informational subclass is never the primary result
+4.10.2.3:P1,excluded,,Named procedure calls require GP04
+4.11.4:P1,required,query_semantics/pattern_namespace query_semantics/pattern_elements query_semantics/pattern_machinery,One graph variable per regular identifier within a pattern binding table
+4.11.5:P1,required,query_minimum/values query_semantics/predicates query_semantics/pattern_join query_binding_tables/call_first_exists,Correlated outer singleton references
+4.11.5:P2,excluded,,Multiple group references require a quantified path
+4.11.5:P3,excluded,,Selective search prefixes are outside the profile
+4.12.6:P1,required,query_binding_tables/working_types query_type_resolution/type_bases query_binding_tables/site_types,Static base type remains defined for all material values
+4.15.4:P1,required,query_binding_tables/column_order query_binding_tables/record_width,Respect the supported record field count
+4.16.3.1:P1,required,storage_record/bounds,Enforce the string length floor in characters
+4.16.3.1:P2,required,query_minimum/values query_semantics/string_values query_semantics/predicates,Require the versioned UAX 15 corpus as well as SQL cases for all four forms
+4.16.3.1:P3,required,query_semantics/query_blocks,IW014 never reports an identifier as confusable with itself
+4.16.4:P1,excluded,,Byte strings require GV35
+4.16.5.5:P1,excluded,,Only GA01 permits additional arithmetic results under Annex A 1 a i. Exceptional results without GA01 are covered by 20.21 GR4 and GR6
+4.16.6.1:P1 4.16.6.2:P1 4.16.6.3:P1,excluded,,Temporal types and durations require GV39 through GV41
+23.1:P1,excluded,,No custom completion subclasses are defined by report_request_completion
+23.1:22027,excluded,,An invalid trim character requires explicit FROM under GF06
+23.1:2201E 23.1:2201F,excluded,,Logarithm and power are optional numeric functions under 20.22
+23.1:22004 23.1:25G01 23.1:25G02 23.1:25G04 23.1:2D000,excluded,,Explicit paging or path counts and predicate arguments or transaction control and GD01 or GQ01 are required
+23.1:2202F 23.1:22G0V 23.1:22G0W 23.1:22G0X 23.1:22G0Y,excluded,,Store assignment conditions belong to 22.10
+23.1:22G0B 23.1:22G0C 23.1:22G13,excluded,,List values or group variables require GV50 or path repetition
+23.1:42004,excluded,,IW014 does not classify visually confusable identifiers
+23.1:42001,excluded,,SR67 in 21.2 permits the IA014 no-exception choice. Defaulting an uncontextualized NULL to nullable Boolean remains a separate obligation
+23.1:01000 23.1:03000,excluded,,No additional generic warning or information class condition is selected under IE008 or IE009. Null elimination has its own subclass
+23.1:08000 23.1:22000 23.1:25000,excluded,,All specified sources of these classes use more specific subclasses. A host SQL error alone does not require a generic GQL diagnostic
+23.1:40000,required,tap/005_client,The client selects the general transaction rollback class for serialization failures during a request. Rejected commits have a separate implementation-defined subclass under 8.4 GR1b
+23.1:42002,excluded,,Table 8 defines a code without a specified trigger in this profile. Unresolved graph names and invalidated references use 42000 and 22G11
+23.1:G1000,excluded,,The specified sources are optional graph updates under GD01 and use specific subclasses
+23.1:08007 23.1:40003,required,tap/005_client,The libpq adapter detects connection loss while a request or commit is blocked inside a trigger

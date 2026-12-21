@@ -4,18 +4,19 @@ EXTENSION = pg_gql
 MODULE_big = pg_gql
 OBJS = src/pg_gql.o src/graphid.o src/storage.o src/adjacency.o src/record.o \
 	src/query/parse.o src/query/plan.o src/query/execute.o src/query/shortest.o src/query/property.o \
-	src/query/ddl.o src/query/types.o \
+	src/query/ddl.o src/query/types.o src/query/status.o \
 	src/native/tuple.o src/native/slot.o src/native/ddl.o src/native/pg/heapam.o \
 	src/native/pg/heapam_handler.o src/native/pg/rewriteheap.o \
 	test/record.o test/types.o
-DATA = sql/pg_gql--1.0.0.sql sql/pg_gql--0.1.0--1.0.0.sql sql/pg_gql--1.0.0--1.0.1.sql
+DATA = sql/pg_gql--1.0.0.sql sql/pg_gql--0.1.0--1.0.0.sql \
+	sql/pg_gql--1.0.0--1.0.1.sql sql/pg_gql--1.0.1--1.0.2-alpha1.sql
 DOCS = LICENSE NOTICE LICENSES/PostgreSQL.txt LICENSES/Unicode.txt src/native/pg/COPYRIGHT
 
 REGRESS = bootstrap graphid reference storage storage_acl storage_rls storage_adjacency \
-	storage_record storage_native query query_paths query_path_metadata query_shortest \
+	storage_record storage_native query query_paths query_path_metadata query_shortest query_shortest_cut \
 	query_mutations query_mutations_rls query_insert query_insert_rls query_property_types query_labels \
 	query_property_constraints query_fixed_paths query_autoplan query_segmented_paths query_graph_ddl \
-	query_graph_types query_graph_like query_pattern_insert query_write_safety query_semantics query_iso_flags query_minimum query_value_types \
+	query_graph_types query_graph_like query_pattern_insert query_write_safety query_semantics query_iso_flags query_minimum query_binding_tables query_binding_column_order query_value_types \
 	query_type_resolution query_type_flow query_type_propagation query_typed_paths query_scoped_paths query_path_pages query_scoped_ranking \
 	query_nested_aggregates query_ordinary_aggregates query_select_aggregates query_select_grouping query_select_distinct \
 	query_static_review
@@ -52,16 +53,70 @@ endif
 endif
 
 src/adjacency.o src/adjacency.bc: src/adjacency_varint.h
-src/record.o src/record.bc test/record.o test/record.bc: src/record.h
-$(filter src/native/%.o,$(OBJS)) $(patsubst %.o,%.bc,$(filter src/native/%.o,$(OBJS))): src/native/native.h src/native/renames.h src/record.h
-src/storage.o src/storage.bc: src/native/native.h src/labels.h src/storage.h
-src/pg_gql.o src/pg_gql.bc: src/query/query.h src/labels.h
-src/query/parse.o src/query/parse.bc: src/query/unicode_xid.h src/query/unicode_xid_17.h
-src/query/execute.o src/query/execute.bc: src/storage.h
+RECORD_HEADERS = src/record.h src/record_layout.h src/element_reference_type.h
+src/record.o src/record.bc: src/property_map.h src/property_bytes.h src/exact_scalar.h src/record_checks.h src/request_null_view.h
+src/record.o src/record.bc: src/property_names.h src/property_lookup.h
+src/record.o src/record.bc test/record.o test/record.bc: $(RECORD_HEADERS)
+src/record.o src/record.bc: src/pack_record_id.h src/read_record_id.h src/element_reference_view.h src/element_reference_compare.h src/element_reference_write.h
+src/record.o src/record.bc: src/pack_record_value.h src/read_record_value.h
+$(filter src/native/%.o,$(OBJS)) $(patsubst %.o,%.bc,$(filter src/native/%.o,$(OBJS))): src/native/native.h src/native/renames.h $(RECORD_HEADERS)
+src/storage.o src/storage.bc: $(RECORD_HEADERS) src/native/native.h src/labels.h src/storage.h
+src/storage.o src/storage.bc test/types.o test/types.bc: src/storage_domain.h
+src/query/property.o src/query/property.bc: src/query/property_types.h src/query/assignment_word.h src/query/property_checks.h src/query/property_program.h
+src/query/property.o src/query/property.bc: src/query/byte_assignment.h
+src/query/property.o src/query/property.bc: src/query/character_assignment.h
+src/pg_gql.o src/pg_gql.bc: $(RECORD_HEADERS) src/query/query.h src/query/type_domain.h src/query/working_state.h src/query/working_types.h src/labels.h
+src/query/execute.o src/query/execute.bc src/query/parse.o src/query/parse.bc src/query/plan.o src/query/plan.bc: src/query/page_order.h
+src/query/execute.o src/query/execute.bc test/types.o test/types.bc src/query/parse.o src/query/parse.bc: src/query/request_context.h
+src/query/parse.o src/query/parse.bc test/types.o test/types.bc: src/query/identifier_search.h src/query/unicode_xid.h src/query/unicode_xid_17.h
+src/query/parse.o src/query/parse.bc test/types.o test/types.bc: src/query/type_labels.h src/query/property_shape.h
+src/query/parse.o src/query/parse.bc: src/query/order_checks.h src/query/graph_ddl_sequence.h src/query/type_implication.h src/query/edge_implication.h
+src/query/parse.o src/query/parse.bc: src/query/token_checks.h src/query/table_literal_field.h
+src/query/parse.o src/query/parse.bc: src/query/field_inputs.h src/query/aggregate_names.h src/query/boolean_extremum.h
+src/query/parse.o src/query/parse.bc: src/query/lexical_profile.h src/query/reserved_words.h src/query/numeric_lexeme.h src/query/number_digit_width.h src/query/vendor_features.h src/query/parse_capture.h
+src/query/parse.o src/query/parse.bc src/query/property.o src/query/property.bc: src/query/decimal_domain.h
+src/query/execute.o src/query/execute.bc test/types.o test/types.bc: src/query/execute_domain.h src/query/page_order.h
+src/query/plan.o src/query/plan.bc: src/query/conditional_natural_type.h src/query/direct_projection_binding_type.h
+src/query/plan.o src/query/plan.bc: src/query/plan_argument_slots.h
+src/query/plan.o src/query/plan.bc test/types.o test/types.bc: src/query/plan_domain.h src/query/item_sites.h src/query/native_reference_pair.h
+src/query/plan.o src/query/plan.bc: src/query/for_table_heading.h src/query/for_table_position.h
+src/query/plan.o src/query/plan.bc: src/query/child_records.h src/query/cached_child_input.h src/query/projection_checks.h src/query/result_checks.h src/query/path_checks.h src/query/expression_checks.h src/query/result_column_ordinal.h
+src/query/plan.o src/query/plan.bc: src/query/projected_field_type.h src/query/match_column_refinement.h src/query/binding_column_order.h src/query/native_reference_domain.h src/query/input_column_layout.h src/query/select_input_column.h src/query/binding_layout_fill.h
+test/types.o test/types.bc: src/query/binding_column_order.h src/query/input_column_layout.h src/query/select_input_column.h src/query/binding_layout_fill.h
+src/query/plan.o src/query/plan.bc: src/query/implicit_call_inputs.h src/query/call_result_checks.h src/query/call_heading.h
+src/query/plan.o src/query/plan.bc: src/query/declaration_fields.h src/query/completed_exists_count.h src/query/distinct_domain_column.h src/query/nested_element_join.h
+src/query/plan.o src/query/plan.bc: src/query/comparison_view_kind.h src/query/zoned_datetime_comparison_view.h src/query/instant_key.h
+src/query/plan.o src/query/plan.bc: src/query/input_types.h src/query/select_having_stage.h src/query/return_input_heading.h
+src/query/plan.o src/query/plan.bc: src/query/binding_checks.h src/query/sort_checks.h src/query/projected_order_type.h src/query/member_checks.h src/query/constructor_checks.h
+src/query/property.o src/query/property.bc test/types.o test/types.bc: src/query/truth_domain.h src/query/assignment_domain.h src/query/decimal_domain.h src/query/character_domain.h
+src/query/property.o src/query/property.bc: src/query/assignment_check.h
+src/query/property.o src/query/property.bc: src/query/jsonb_comparison.h
+src/query/property.o src/query/property.bc: src/query/assignment_leaf.h src/query/assignment_site.h src/query/assignment_scan.h
+src/query/property.o src/query/property.bc: src/query/assignment_inputs.h
+src/query/property.o src/query/property.bc: src/query/assignment_retry.h
+src/query/parse.o src/query/parse.bc test/types.o test/types.bc: src/query/parse_domain.h
+src/query/property.o src/query/property.bc src/query/parse.o src/query/parse.bc test/types.o test/types.bc: src/query/utf8_domain.h
+src/query/parse.o src/query/parse.bc src/query/types.o src/query/types.bc test/types.o test/types.bc: src/query/record_width.h
+src/query/types.o src/query/types.bc: src/query/descriptor_inspection.h src/query/descriptor_constructors.h src/query/numeric_precision.h src/query/descriptor_rank.h src/query/descriptor_members.h src/query/type_decision.h
+src/query/types.o src/query/types.bc: src/query/descriptor_fields.h src/query/descriptor_defaults.h src/query/descriptor_labels.h src/query/variant_members.h src/query/descriptor_variant.h
+src/query/types.o src/query/types.bc: src/query/static_type_summary.h
+src/query/types.o src/query/types.bc: src/query/descriptor_children.h
+src/query/types.o src/query/types.bc: src/query/pair_ranks.h src/query/rank_placement.h src/query/rank_compaction.h src/query/union_votes.h
+src/query/types.o src/query/types.bc: src/query/record_constructor.h src/query/reference_constructor.h src/query/working_records.h
+src/query/types.o src/query/types.bc src/query/plan.o src/query/plan.bc src/query/parse.o src/query/parse.bc test/types.o test/types.bc: src/query/site_domain.h
+src/query/types.o src/query/types.bc src/query/parse.o src/query/parse.bc src/query/property.o src/query/property.bc: src/query/character_domain.h
+src/query/execute.o src/query/execute.bc test/types.o test/types.bc: src/query/count_domain.h
+src/query/property.o src/query/property.bc: src/query/count_domain.h src/query/average_state.h src/query/average_divrem.h src/query/average_transition.h src/query/average_scale.h src/query/average_align.h src/query/average_recompose.h src/query/average_result_scale.h src/query/average_ordinary_division.h src/query/average_final.h
+src/query/plan.o src/query/plan.bc: src/query/scalar_source.h src/query/table_operand.h src/query/equality_operand.h src/query/table_row_type_test.h src/query/zoned_comparison_carrier.h
+src/query/execute.o src/query/execute.bc: src/query/parameter_binding.h src/query/query_graph_storage.h
+src/query/execute.o src/query/execute.bc: src/query/fast_native_edge.h src/query/fast_native_node.h
+src/query/execute.o src/query/execute.bc: src/query/fixed_count_labels.h src/query/fixed_count_groups.h
+src/query/execute.o src/query/execute.bc: src/storage.h src/query/request_dispatch.h src/query/table_projection_metadata.h
+src/query/shortest.o src/query/shortest.bc: src/query/shortest_budget.h src/query/shortest_qualification.h src/query/shortest_frontier.h src/query/shortest_cut.h
 src/query/ddl.o src/query/ddl.bc: src/storage.h
 test/record.o test/record.bc: src/native/native.h
-test/types.o test/types.bc: src/query/query.h src/labels.h src/record.h
-$(filter src/query/%.o,$(OBJS)) $(patsubst %.o,%.bc,$(filter src/query/%.o,$(OBJS))): src/query/query.h src/labels.h src/record.h
+test/types.o test/types.bc: src/query/reserved_words.h src/query/query.h src/query/type_domain.h src/query/working_state.h src/query/working_types.h src/labels.h $(RECORD_HEADERS)
+$(filter src/query/%.o,$(OBJS)) $(patsubst %.o,%.bc,$(filter src/query/%.o,$(OBJS))): src/query/query.h src/query/type_domain.h src/query/working_state.h src/query/working_types.h src/labels.h $(RECORD_HEADERS)
 
 test/specs/reference_%.spec: test/specs/reference_%.spec.in test/reference/graph.sql
 	{ printf 'setup\n{\n' && cat test/reference/graph.sql \
@@ -82,3 +137,5 @@ test/specs/storage_conditional_ddl.spec: test/specs/storage_conditional_ddl.spec
 
 test/specs/storage_graph_like.spec: test/specs/storage_graph_like.spec.in
 	cp "$<" "$@"
+
+test/types.o test/types.bc: src/query/shortest_frontier.h src/query/shortest_cut.h

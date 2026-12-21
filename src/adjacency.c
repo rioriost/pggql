@@ -28,28 +28,14 @@ invalid_chunk(void)
 }
 
 static uint64
-get_varint(const unsigned char **cursor, const unsigned char *end)
+read_chunk_varint(const unsigned char **cursor, const unsigned char *end)
 {
-	uint64		value = 0;
-	int			shift;
+	GqlVarint	decoded = get_varint(*cursor, end - *cursor);
 
-	for (shift = 0; shift <= 56; shift += 7)
-	{
-		unsigned char byte;
-
-		if (*cursor == end)
-			invalid_chunk();
-		byte = *(*cursor)++;
-		value |= ((uint64) (byte & 127)) << shift;
-		if (!(byte & 128))
-		{
-			if (shift > 0 && byte == 0)
-				invalid_chunk();
-			return value;
-		}
-	}
-	invalid_chunk();
-	return 0;					/* not reached */
+	if (decoded.length == 0)
+		invalid_chunk();
+	*cursor += decoded.length;
+	return decoded.value;
 }
 
 Datum
@@ -131,15 +117,15 @@ pg_gql_unpack_adjacency(PG_FUNCTION_ARGS)
 		memcmp(cursor, ADJ_MAGIC, ADJ_MAGIC_LEN) != 0)
 		invalid_chunk();
 	cursor += ADJ_MAGIC_LEN;
-	count = get_varint(&cursor, end);
+	count = read_chunk_varint(&cursor, end);
 	if (count > ADJ_CHUNK_ENTRIES)
 		invalid_chunk();
 
 	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
 	for (i = 0; i < count; i++)
 	{
-		uint64		delta = get_varint(&cursor, end);
-		uint64		neighbor = get_varint(&cursor, end);
+		uint64		delta = read_chunk_varint(&cursor, end);
+		uint64		neighbor = read_chunk_varint(&cursor, end);
 		Datum		values[2];
 		bool		nulls[2] = {false, false};
 

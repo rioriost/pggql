@@ -3,7 +3,7 @@
 
 [extension]
 name = "pg_gql"
-version = "1.0.1"
+version = "1.0.2-alpha1"
 repository = "https://github.com/rioriost/pggql"
 license = "MIT"
 description = "Native ISO/IEC 39075:2024 (GQL) Graph Database Engine for PostgreSQL 18 & 19"

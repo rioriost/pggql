@@ -27,6 +27,7 @@
 #include "native/native.h"
 #include "query/query.h"
 #include "storage.h"
+#include "storage_domain.h"
 
 #if PG_VERSION_NUM / 10000 != 18 && PG_VERSION_NUM / 10000 != 19
 #error "pg_gql storage currently requires PostgreSQL 18 or 19"
@@ -45,13 +46,6 @@ PG_FUNCTION_INFO_V1(pg_gql_valid_typed_label);
 static unsigned char reservation_token[16];
 static bool reservation_valid = false;
 static bool reservation_callback_registered = false;
-
-static bool
-valid_label_name(const char *name, Size size, bool strict_names)
-{
-	return size > 0 && !gql_identifier_too_long(name, size) &&
-		(!strict_names || !gql_identifier_has_forbidden_chars(name, size, GetDatabaseEncoding()));
-}
 
 Datum
 pg_gql_valid_typed_label(PG_FUNCTION_ARGS)
@@ -210,12 +204,6 @@ static const char *const graph_storage_tables[] = {
 	"_graph", "_ids", "nodes", "edges", "_adj_base", "_adj_delta"
 };
 
-static bool
-graph_table_requires_select(int index)
-{
-	return index == 0 || index == 2 || index == 3;
-}
-
 static void
 check_graph_schema_usage(const char *graph_name, Oid namespace_oid, bool request)
 {
@@ -238,8 +226,9 @@ static void
 check_graph_table_select(const char *graph_name, const char *table_name, Oid relation_oid,
 						 bool request)
 {
-	AclResult	aclresult = object_aclcheck(RelationRelationId, relation_oid,
-											GetUserId(), ACL_SELECT);
+	/* pg_class_aclmask also accounts for pg_read_all_data. */
+	AclResult	aclresult = pg_class_aclmask(relation_oid, GetUserId(), ACL_SELECT,
+										  ACLMASK_ANY) ? ACLCHECK_OK : ACLCHECK_NO_PRIV;
 
 	if (aclresult != ACLCHECK_OK)
 	{
@@ -402,6 +391,42 @@ pg_gql_lock_graph(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(version));
 }
 
+/* A graph has exactly one format row, of type gql.storage_version. */
+static bool
+graph_format_matches(Relation metadata, AttrNumber format_attnum,
+					 Snapshot snapshot, const char *expected, bool *empty)
+{
+	TupleTableSlot *slot;
+	TableScanDesc scan;
+	bool		matches = false;
+
+	slot = table_slot_create(metadata, NULL);
+	scan = gql_table_beginscan(metadata, snapshot, 0, NULL);
+	*empty = !table_scan_getnextslot(scan, ForwardScanDirection, slot);
+	if (!*empty)
+	{
+		bool		isnull;
+		Datum		datum = slot_getattr(slot, format_attnum, &isnull);
+
+		if (!isnull)
+		{
+			Oid			typoutput;
+			bool		typIsVarlena;
+			char	   *format;
+
+			getTypeOutputInfo(TupleDescAttr(slot->tts_tupleDescriptor, format_attnum - 1)->atttypid,
+							  &typoutput, &typIsVarlena);
+			format = OidOutputFunctionCall(typoutput, datum);
+			matches = strcmp(format, expected) == 0 &&
+				!table_scan_getnextslot(scan, ForwardScanDirection, slot);
+			pfree(format);
+		}
+	}
+	table_endscan(scan);
+	ExecDropSingleTupleTableSlot(slot);
+	return matches;
+}
+
 const char *
 gql_graph_storage_version(const char *graph_name, bool require_jsonb, bool request)
 {
@@ -409,10 +434,9 @@ gql_graph_storage_version(const char *graph_name, bool require_jsonb, bool reque
 	Oid			metadata_oid;
 	Relation	metadata;
 	AttrNumber	format_attnum;
-	TupleTableSlot *slot;
-	TableScanDesc scan;
-	int64		rows = 0;
-	char	   *format = NULL;
+	bool		empty;
+	bool		valid;
+	bool		stale;
 
 	if (graph_name == NULL)
 		ereport(ERROR,
@@ -422,45 +446,33 @@ gql_graph_storage_version(const char *graph_name, bool require_jsonb, bool reque
 	metadata = table_open(metadata_oid, AccessShareLock);
 	format_attnum = get_attnum(metadata_oid, "format");
 	if (format_attnum == InvalidAttrNumber)
-	{
-		table_close(metadata, AccessShareLock);
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_COLUMN),
 				 errmsg("column \"format\" of relation \"%s\" does not exist",
 						RelationGetRelationName(metadata))));
-	}
 
-	slot = table_slot_create(metadata, NULL);
-#if PG_VERSION_NUM >= 190000
-	scan = table_beginscan(metadata, GetActiveSnapshot(), 0, NULL, SO_NONE);
-#else
-	scan = table_beginscan(metadata, GetActiveSnapshot(), 0, NULL);
-#endif
-	while (table_scan_getnextslot(scan, ForwardScanDirection, slot))
-	{
-		bool		isnull;
-		Datum		datum = slot_getattr(slot, format_attnum, &isnull);
-
-		rows++;
-		if (!isnull && format == NULL)
-		{
-			Oid			typoutput;
-			bool		typIsVarlena;
-
-			getTypeOutputInfo(TupleDescAttr(slot->tts_tupleDescriptor, format_attnum - 1)->atttypid,
-							  &typoutput, &typIsVarlena);
-			format = OidOutputFunctionCall(typoutput, datum);
-		}
-	}
-	table_endscan(scan);
-	ExecDropSingleTupleTableSlot(slot);
+	valid = graph_format_matches(metadata, format_attnum, GetActiveSnapshot(),
+								 expected, &empty);
+	/*
+	 * Catalog lookup can select a newly created or replaced relation whose
+	 * contents postdate the active snapshot. Use SnapshotSelf only to
+	 * distinguish that conflict from broken metadata. It must never allow
+	 * the request to read or change a graph outside its original snapshot.
+	 */
+	stale = empty && graph_format_matches(metadata, format_attnum, SnapshotSelf,
+										 expected, &empty);
 	table_close(metadata, AccessShareLock);
 
-	if (rows != 1 || format == NULL || strcmp(format, expected) != 0)
+	if (stale)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("GQL graph metadata is newer than the active snapshot"),
+				 errhint("Retry the transaction.")));
+	if (!valid)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("unsupported or missing graph storage version")));
-	if (require_jsonb && strcmp(format, GQL_FORMAT_JSONB) != 0)
+	if (require_jsonb && strcmp(expected, GQL_FORMAT_JSONB) != 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("this operation requires JSONB graph properties")));

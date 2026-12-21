@@ -115,6 +115,18 @@ BEGIN
         AS t(v bigint)) = ARRAY[1,1,1]::bigint[];
     ASSERT ARRAY(SELECT v FROM gql.request(
         'SELECT 1 AS v' || q || ' GROUP BY ()') AS t(v jsonb)) = ARRAY['1','1','1']::jsonb[];
+    -- The non-aggregate scalar result survives the HAVING stage for
+    -- the selected unit or explicit group and uses the chosen input row.
+    ASSERT (SELECT count(*)=2 AND bool_and(k=5 AND v=1) FROM gql.request(
+        'SELECT 2+3 AS k, COUNT(*) AS v' || q || ' HAVING n.i>1 AND COUNT(*)=1')
+        AS t(k numeric,v bigint));
+    ASSERT (SELECT count(*)=2 AND bool_and(k=7 AND v=1) FROM gql.request(
+        'SELECT 3+4 AS k, COUNT(*) AS v FROM { SELECT CAST(n.i AS INT) AS x' || q ||
+            ' } HAVING x>1 AND COUNT(*)=1') AS t(k numeric,v bigint));
+    ASSERT (SELECT ARRAY_AGG(k ORDER BY k)=ARRAY[4,6]::numeric[] AND bool_and(v=1)
+        FROM gql.request('SELECT CAST(n.i AS INT)*2 AS k, COUNT(*) AS v' || q ||
+            ' GROUP BY n HAVING COUNT(*)=1 AND CAST(n.i AS INT)>1')
+        AS t(k numeric,v bigint));
     FOR source IN VALUES (q), (' FROM { SELECT 1 AS x' || q || ' }')
     LOOP
         -- An ordinary item belongs to the last RETURN. An aggregating

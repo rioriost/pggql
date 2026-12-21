@@ -10,6 +10,7 @@ use PostgreSQL::Test::Utils;
 use Test::More;
 
 my $node = PostgreSQL::Test::Cluster->new('upgrade');
+my $target = '1.0.2-alpha1';
 $node->init;
 
 # Compare each upgraded catalog with a fresh install from the system path.
@@ -39,7 +40,7 @@ my $versions = q{
     FROM pg_extension WHERE extname = 'pg_gql';
 };
 is($node->safe_psql('postgres', $versions),
-    '1.0.1|1.0.1|Version of the loaded pg_gql shared library',
+    "$target|$target|Version of the loaded pg_gql shared library",
     'fresh default install has the correct library, catalog and description');
 $node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
 
@@ -70,9 +71,88 @@ is($node->safe_psql('postgres', q{
     SELECT extversion, exact, approximate IS NULL
     FROM pg_extension, public.ga_view CROSS JOIN LATERAL gql.unpack_numeric_scalar(n)
     WHERE extname = 'pg_gql';
-}), '1.0.1|9007199254740993|t', 'GA view still uses the original exact overload');
+}), "$target|9007199254740993|t", 'GA view still uses the original exact overload');
 $node->safe_psql('postgres', 'DROP VIEW public.ga_view');
 $node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
+
+# Exercise a 1.0.1 catalog produced by the released installation scripts.
+$node->safe_psql('postgres', q{
+    CREATE EXTENSION pg_gql VERSION '1.0.1';
+    SELECT gql.request('CREATE GRAPH flag_upgrade ANY');
+    CREATE VIEW public.old_flag AS
+        SELECT * FROM gql.flag('MATCH (n:Entry) ORDER BY n.word RETURN n');
+});
+is($node->safe_psql('postgres', q{
+    SELECT extversion, to_regprocedure('gql.flag(text,text)') IS NULL
+    FROM pg_extension WHERE extname = 'pg_gql';
+}), '1.0.1|t', 'released 1.0.1 catalog has only the original flagger');
+my $old_flag = $node->safe_psql('postgres', q{SELECT 'gql.flag(text)'::regprocedure::oid});
+$node->safe_psql('postgres', 'ALTER EXTENSION pg_gql UPDATE');
+is($node->safe_psql('postgres', $versions),
+    "$target|$target|Version of the loaded pg_gql shared library",
+    '1.0.1 upgrade uses the new library and SQL version');
+is($node->safe_psql('postgres', $catalog), $fresh_catalog,
+    '1.0.1 upgrade matches all fresh extension routines');
+is($node->safe_psql('postgres', q{SELECT 'gql.flag(text)'::regprocedure::oid}), $old_flag,
+    'existing flagger keeps its OID');
+is($node->safe_psql('postgres', q{
+    SELECT flag.feature_id, flag.character_position,
+           (SELECT count(*) FROM public.old_flag WHERE feature_id = 'GA04')
+    FROM gql.flag('MATCH (n:Entry) ORDER BY n.word RETURN n', 'flag_upgrade') AS flag
+    WHERE flag.feature_id = 'GA04';
+}), 'GA04|26|0', 'upgraded overload uses the existing graph and legacy view keeps its behavior');
+$node->safe_psql('postgres', q{
+    DROP VIEW public.old_flag;
+    SELECT gql.request('DROP GRAPH flag_upgrade');
+    DROP EXTENSION pg_gql;
+});
+
+# Working 1.0.1 builds can already own the two cast helpers.
+$node->safe_psql('postgres', q{
+    CREATE EXTENSION pg_gql VERSION '1.0.1';
+    CREATE FUNCTION gql._numeric_cast_value(gql.property_scalar) RETURNS numeric
+        AS '$libdir/pg_gql', 'pg_gql_numeric_cast_value' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+    CREATE FUNCTION gql._unsigned_numeric_cast_value(gql.property_scalar) RETURNS numeric
+        AS '$libdir/pg_gql', 'pg_gql_unsigned_numeric_cast_value' LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+    ALTER EXTENSION pg_gql ADD FUNCTION gql._numeric_cast_value(gql.property_scalar);
+    ALTER EXTENSION pg_gql ADD FUNCTION gql._unsigned_numeric_cast_value(gql.property_scalar);
+    REVOKE EXECUTE ON FUNCTION gql._numeric_cast_value(gql.property_scalar) FROM PUBLIC;
+    ALTER FUNCTION gql._unsigned_numeric_cast_value(gql.property_scalar) SET search_path TO pg_catalog;
+});
+my $cast_settings = q{
+    SELECT oid, proacl, proconfig
+    FROM pg_proc
+    WHERE oid IN ('gql._numeric_cast_value(gql.property_scalar)'::regprocedure,
+                  'gql._unsigned_numeric_cast_value(gql.property_scalar)'::regprocedure)
+    ORDER BY oid;
+};
+my $working_casts = $node->safe_psql('postgres', $cast_settings);
+$node->safe_psql('postgres', 'ALTER EXTENSION pg_gql UPDATE');
+is($node->safe_psql('postgres', $cast_settings), $working_casts,
+    'working 1.0.1 upgrade preserves owned cast helpers and their OIDs, ACLs and settings');
+is($node->safe_psql('postgres', q{
+    SELECT extversion, to_regprocedure('gql.flag(text,text)') IS NOT NULL
+    FROM pg_extension WHERE extname = 'pg_gql';
+}), "$target|t", 'working 1.0.1 gets the graph-aware flagger');
+$node->safe_psql('postgres', q{
+    DROP EXTENSION pg_gql;
+    CREATE EXTENSION pg_gql VERSION '1.0.1';
+    CREATE FUNCTION gql._unsigned_numeric_cast_value(gql.property_scalar) RETURNS numeric
+        LANGUAGE SQL AS 'SELECT 7::numeric';
+});
+my ($cast_conflict, undef, $cast_error) = $node->psql('postgres', 'ALTER EXTENSION pg_gql UPDATE');
+isnt($cast_conflict, 0, 'an unrelated cast helper with the same signature prevents the upgrade');
+like($cast_error, qr/function .* already exists/, 'upgrade reports the conflicting function');
+is($node->safe_psql('postgres', q{
+    SELECT extversion, to_regprocedure('gql.flag(text,text)') IS NULL,
+           to_regprocedure('gql._numeric_cast_value(gql.property_scalar)') IS NULL,
+           gql._unsigned_numeric_cast_value(NULL)
+    FROM pg_extension WHERE extname = 'pg_gql';
+}), '1.0.1|t|t|7', 'a rejected upgrade leaves 1.0.1 and the conflicting function intact');
+$node->safe_psql('postgres', q{
+    DROP FUNCTION gql._unsigned_numeric_cast_value(gql.property_scalar);
+    DROP EXTENSION pg_gql;
+});
 $node->stop;
 
 # Keep the historical install scripts private to this test cluster. The
@@ -102,8 +182,8 @@ $node->start;
 # Run the documented single command in addition to the staged upgrade below.
 $node->safe_psql('postgres', q{
     CREATE EXTENSION pg_gql VERSION '0.1.0';
-    ALTER EXTENSION pg_gql UPDATE TO '1.0.1';
 });
+$node->safe_psql('postgres', "ALTER EXTENSION pg_gql UPDATE TO '$target'");
 is($node->safe_psql('postgres', $catalog), $fresh_catalog,
     'direct 0.1.0 update matches all fresh extension routines');
 $node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
@@ -168,8 +248,6 @@ for my $version ('0.1.0', '1.0.0')
     like($stderr, qr/stored expressions still depend on gql\.pack_property_scalar\(float8\)/,
         "$version warns about previously resolved expressions");
     check_exact("$version to 1.0.1");
-    is($node->safe_psql('postgres', $catalog), $fresh_catalog,
-        "$version update matches all fresh extension routines");
     is($node->safe_psql('postgres', q{
         SELECT ok FROM gql.request($q$RETURN 'a\u0000b' IS TYPED VARCHAR(3) AS ok$q$) AS r(ok boolean);
     }), 't', "$version upgrade installs the lossless type predicate");
@@ -217,6 +295,9 @@ for my $version ('0.1.0', '1.0.0')
         CROSS JOIN LATERAL gql.unpack_numeric_scalar(f) b;
     }), "9007199254740992\n9007199254740993|12345678901234567890.123456789",
         "$version re-parsing the original DDL restores precision for both columns");
+    $node->safe_psql('postgres', "ALTER EXTENSION pg_gql UPDATE TO '$target'");
+    is($node->safe_psql('postgres', $catalog), $fresh_catalog,
+        "$version staged update matches all fresh extension routines");
     $node->safe_psql('postgres', q{
         DROP VIEW public.packed;
         DROP TABLE public.originals;

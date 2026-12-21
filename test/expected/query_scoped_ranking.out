@@ -1,3 +1,16 @@
 -- SPDX-License-Identifier: MIT
 \set ECHO none
+inline child warnings from the path and each reached input row
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+two warnings for each pair of equal NEXT or intermediate page rows
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
 scoped ranking, subpath correlation and compound aggregates checked

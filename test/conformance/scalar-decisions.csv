@@ -1,0 +1,5 @@
+rules,verdict,basis
+24.2:3.string,pass,STRING and VARCHAR share the UTF-8 property tag 0x14. gql_property_string_length counts embedded zero and validates multibyte input. Open graph node and edge projections preserve empty and decomposed strings and the 131072-character limit byte for byte
+24.2:3.boolean,pass,BOOLEAN and BOOL use tag 0x11. scalar_bool_payload admits exactly the two single-byte truth values. Node and edge projections preserve both values separately from the map null marker. Query checks also distinguish FALSE from UNKNOWN
+24.2:3.integer,pass,SIGNED INTEGER and INTEGER and INT use tag 0x12 for the signed regular type. map_write_uint32 and scalar_int_payload preserve four-byte two's complement values with precision 31 and scale zero. Node and edge projections check both endpoints
+24.2:3.float,pass,FLOAT uses tag 0x13 with binary64 precision 52 and scale 10. Packing and scalar_finite_bits exclude nonfinite encodings. Node and edge projections preserve negative zero and the least positive subnormal and both finite endpoints bit for bit

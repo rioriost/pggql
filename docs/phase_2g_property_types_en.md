@@ -79,7 +79,7 @@ quotient scale. A `FLOAT` value written as
 JSONB uses a decimal that round trips to the same binary64 number,
 independent of `extra_float_digits`. JSONB does not retain the FLOAT type
 or the sign of zero. String-to-number casts, automatic schema-typed property
-access, optional `FLOAT(p, s)` and general numeric type inference remain
+access and general numeric type inference remain
 unsupported.
 
 For supported `gql.request` reads, a null numeric primary makes its enclosing

@@ -1,0 +1,112 @@
+source,part,path,kind,slots,applies,next_check
+6:SR9,-,1,set,ir,root,Inspect the material unit before choosing a program activity
+6:SR10,-,1,set,it,root,Distinguish one empty record from zero rows
+9.1:SR2,-,32,set,result,nested query,Trace the specification result through the delimiters
+9.2:SR10,b,34/37/38,set,ir,first statement without local declarations,Trace the body record through the block
+9.2:SR11,-,34/37/38,set,it,first statement,Trace the body table through the block
+9.2:SR13,-,34,set,result,procedure body,Compare the last statement with the body before publication
+12.1:SR2,-,54,set,or,catalog sequence,Preserve the record across mixed graph operations
+12.1:SR3,-,54,set,ot,catalog sequence,Preserve the unit table across mixed graph operations
+12.1:SR4,-,54,set,result,catalog sequence,Distinguish a present empty type from an absent descriptor
+14.1:SR2,-,96,set,or,composite statement,Compare input and output record identity
+14.1:SR3,-,96,set,ot,composite statement,Compare the table with the expression result
+14.1:SR4,-,96,set,result,composite statement,Observe the table result even with zero rows
+14.2:SR8,-,97/100/101,set,ir,linear query under primary,Check a nested linear query before the prefix
+14.2:SR9,-,97/100/101,set,it,linear query under primary,Check the initial table of a nested linear query
+14.2:SR10,b,97,set,result,no query conjunction,Check how the primary obtains its outgoing table
+14.3:SR3,-,101/107/108/109,case,ir,first simple statement,Trace the first MATCH or working page
+14.3:SR4,-,101/107/108/109,case,it,first simple statement,Check the first table before sorting
+14.3:SR5,a,101/107/108/109,case,ir,later simple statement,Replay the preceding clause across a fused page
+14.3:SR5,b,101/107/108/109,case,it,later simple statement,Replay the preceding clause across a fused page
+14.3:SR3,-,101/107/127,case,ir,result statement first,Check standalone RETURN without MATCH
+14.3:SR4,-,101/107/127,case,it,result statement first,Check standalone RETURN on the unit
+14.3:SR5,a,101/107/127,case,ir,result statement after a simple statement,Trace fixed outer fields past a MATCH
+14.3:SR5,b,101/107/127,case,it,result statement after a simple statement,Trace the final page into RETURN
+14.3:SR3,-,101/107/32,case,ir,nested specification as the first statement,Separate the nested statement from an EXISTS child
+14.3:SR4,-,101/107/32,case,it,nested specification as the first statement,Separate the nested statement from an EXISTS child
+14.3:SR6,-,101,set,result,last member of the linear sequence,Check the missing outgoing record and table separately
+14.4:SR4,f,111,rewrite,-,optional match,Compare the rewritten call and fallback without inheriting fixed names as columns
+14.4:SR5,c,111,case,or,simple match,Trace overlap with the fixed record
+14.4:SR5,d,111,case,ot,simple match,Trace output columns without the retained record names
+14.4:SR6,-,111,set,result,match,Check the empty declaration before the next clause
+14.9:SR4,-,126/280,set,ir,working or terminal sort,Observe the order clause before each fused key
+14.9:SR5,-,126/280,set,it,working or terminal sort,Observe the projected table before hidden column removal
+14.9:SR6,-,126,set,result,page statement,Check outgoing types independently of this empty result
+14.10:SR4,a,127/128,set,ir,RETURN,Compare the primitive statement and RETURN input
+14.10:SR4,b,127/128,set,it,RETURN,Compare the original table before row amendment
+14.10:SR4,c.i.1,127/126,set,ir,terminal page,Trace outer names after projection
+14.10:SR4,c.i.2.A.IX,127/128/129/130,rewrite,-,terminal ORDER BY,Compare ordinary and DISTINCT scope before building the hidden keys
+14.10:SR4,c.i.2.A.X,127/126,case,it,terminal ORDER BY,Trace rewritten RETURN including the auxiliary columns
+14.10:SR4,c.i.2.A.XI,127,derive,-,terminal ORDER BY,Remove auxiliary columns before publishing the table
+14.10:SR4,c.i.2.A.XII,127,case,ot result,terminal ORDER BY,Check both slots after removing auxiliary columns
+14.10:SR4,c.ii,127,case,result,no terminal page,Record whether the missing outgoing table has a separate source
+14.11:SR6,e,128,rewrite,-,star,Expand in canonical name order before marking item sites
+14.11:SR8,a,128/129/130/131,rewrite,-,bare variable,Compare the implicit alias with an explicit alias of the same name
+14.11:SR10,b.i,128/129/130/131,set,it,ungrouped item,Compare the declared input with the table used at evaluation
+14.11:SR10,b.ii,128/129/130/131,set,ir,ungrouped item,Distinguish inherited input from the amended evaluation record
+14.11:SR11,-,128,derive,-,initial table heading,Inspect the star and every aliased expression before SR12
+14.11:SR12,-,128,set,ot,RETURN,Compare the output descriptor with the initial heading
+14.11:SR13,-,128,set,or,RETURN,Check fixed names after duplicate elimination
+14.11:SR14,-,128,set,result,RETURN,Distinguish the empty result from the primitive statement result
+16.3:SR25,a,152/156/166/417,case,ir,pattern condition evaluated under 22.6,Compare the projected overlap in graph and element WHERE
+16.3:SR25,b,152/156/166/417,case,it,pattern condition evaluated under 22.6,Inspect a fresh unit inside each graph and element WHERE
+16.3:SR25,a,152/156/162/163/191/194/196/199/200/201/202/206/207/417,case,ir,node WHERE evaluated under 22.6,Check projected names and overlap at the node WHERE
+16.3:SR25,b,152/156/162/163/191/194/196/199/200/201/202/206/207/417,case,it,node WHERE evaluated under 22.6,Check a fresh material unit at the node WHERE
+16.3:SR25,a,152/156/162/163/191/194/196/199/200/201/202/206/208/209/210/443,case,ir,node property evaluated under 22.6,Check projected names and overlap at the node property
+16.3:SR25,b,152/156/162/163/191/194/196/199/200/201/202/206/208/209/210/443,case,it,node property evaluated under 22.6,Check a fresh material unit at the node property
+16.3:SR25,a,152/156/162/163/191/194/196/199/200/211/212/213/202/206/207/417,case,ir,left edge WHERE evaluated under 22.6,Check projected names and overlap at the left edge WHERE
+16.3:SR25,b,152/156/162/163/191/194/196/199/200/211/212/213/202/206/207/417,case,it,left edge WHERE evaluated under 22.6,Check a fresh material unit at the left edge WHERE
+16.3:SR25,a,152/156/162/163/191/194/196/199/200/211/212/213/202/206/208/209/210/443,case,ir,left edge property evaluated under 22.6,Check projected names and overlap at the left edge property
+16.3:SR25,b,152/156/162/163/191/194/196/199/200/211/212/213/202/206/208/209/210/443,case,it,left edge property evaluated under 22.6,Check a fresh material unit at the left edge property
+16.3:SR25,a,152/156/162/163/191/194/196/199/200/211/212/215/202/206/207/417,case,ir,right edge WHERE evaluated under 22.6,Check projected names and overlap at the right edge WHERE
+16.3:SR25,b,152/156/162/163/191/194/196/199/200/211/212/215/202/206/207/417,case,it,right edge WHERE evaluated under 22.6,Check a fresh material unit at the right edge WHERE
+16.3:SR25,a,152/156/162/163/191/194/196/199/200/211/212/215/202/206/208/209/210/443,case,ir,right edge property evaluated under 22.6,Check projected names and overlap at the right edge property
+16.3:SR25,b,152/156/162/163/191/194/196/199/200/211/212/215/202/206/208/209/210/443,case,it,right edge property evaluated under 22.6,Check a fresh material unit at the right edge property
+16.3:SR25,a,152/156/162/163/191/194/196/199/200/211/212/219/202/206/207/417,case,ir,any-direction edge WHERE evaluated under 22.6,Check projected names and overlap at the any-direction edge WHERE
+16.3:SR25,b,152/156/162/163/191/194/196/199/200/211/212/219/202/206/207/417,case,it,any-direction edge WHERE evaluated under 22.6,Check a fresh material unit at the any-direction edge WHERE
+16.3:SR25,a,152/156/162/163/191/194/196/199/200/211/212/219/202/206/208/209/210/443,case,ir,any-direction edge property evaluated under 22.6,Check projected names and overlap at the any-direction edge property
+16.3:SR25,b,152/156/162/163/191/194/196/199/200/211/212/219/202/206/208/209/210/443,case,it,any-direction edge property evaluated under 22.6,Check a fresh material unit at the any-direction edge property
+16.3:SR27,-,152,set,result,graph pattern binding table,Compare the combined heading with the matched rows
+16.16:SR3,-,280,set,result,order clause,Keep the table type distinct from the enclosing page result
+16.17:SR5,b,281/282,rewrite,-,implicit direction,Compare implicit and explicit directions at the key site
+16.17:SR5,c,281/282/283,set,ir,each sort key,Check the amended input record before resolving the key
+16.17:SR5,d,281/282/283,set,it,each sort key,Check a material unit even after the first key
+16.17:SR5,e,281/282/283,set,result,each sort key,Compare each typed key with its own expression
+16.17:SR7,-,281,set,result,sort list,Compare the table before and after the list
+19.3:SR4,-,419,rewrite,-,rewritten comparisons,Preserve three-valued outcomes across reversed or repeated operands
+19.4:SR2,b,423,rewrite,-,pattern shorthand,Inspect the synthetic Boolean projection
+19.4:SR5,-,423/32,require,result,EXISTS operand,Check the table requirement without inferring a new declaration
+20.1:SR1,-,443,require,result,non-return expression,Reject an empty type without forcing a result type
+20.1:SR4,-,448,require,result,node reference,Check the inherited reference kind
+20.1:SR5,-,449,require,result,edge reference,Check the inherited reference kind
+20.3:SR2,-,459,case,result,session user,Separate the principal value from a parameter reference
+20.4:SR3,-,460,set,result,dynamic parameter,Inspect the type selected from the parameter dictionary
+20.7:SR1,b-d,463/464,rewrite,-,abbreviation,Follow the effective CASE through the result arms
+20.7:SR2,e,465/466,rewrite,-,simple case,Trace the effective searched conditions
+20.7:SR5,-,465,set,result,case specification,Trace the combined result through each conditional form
+20.9:SR7,b,479,case,result,count star,Compare the scale and materiality with COUNT of an expression
+20.9:SR8,c,479,case,result,extremum,Trace the operand type through the row site
+20.9:SR8,d,479,case,result,sum or average,Check exact and approximate operands separately
+20.11:SR3,b,488,case,result,open element property,Check the dynamic union before any SQL cast
+20.12:SR9,-,490,set,result,binding reference,Compare each use with its record field
+20.12:SR13,-,490,derive,-,projected graph field,Distinguish field construction from the reference result
+20.20:SR1,-,515,set,result,Boolean expression,Track nullability through the truth operations
+20.20:SR2,-,522,set,result,parenthesized Boolean,Compare with the nested Boolean expression
+20.20:SR3,-,521,require,result,unparenthesized predicand,Validate Boolean operands independently of inheritance
+20.21:SR1,-,523,case,result,dyadic addition or subtraction,Separate a binary operation from a lone term
+20.21:SR1,-,524,case,result,dyadic multiplication or division,Separate a binary operation from a lone factor
+20.21:SR2,-,525,set,result,numeric factor,Check the primary type across a sign
+20.21:SR3,-,526,require,result,numeric primary,Validate the inherited operand type
+20.22:SR1,-,528,set,result,length,Check the nullable exact integer before the enclosing function
+20.23:SR1,-,554,set,result,string concatenation,Trace length and nullability of both operands
+20.23:SR2,-,555,require,result,string primary,Validate the inherited operand type
+20.24:SR1,-,560,set,result,substring,Inspect the source character type
+20.24:SR2,-,561,set,result,case conversion,Inspect the source character type
+20.24:SR3,a,563,set,result,single character trim,Check the trim source rather than the trim options
+20.24:SR5,a,569,set,result,normalization,Retain the type through character normalization
+21.2:SR18,-,665,set,result,exact literal,Check precision and scale before sign handling
+21.2:SR19,-,677,set,result,approximate literal,Check the selected precision
+21.2:SR21,-,631,set,result,Boolean literal,Distinguish UNKNOWN from an omitted declaration
+21.2:SR53,-,632,set,result,character literal,Check the type after unescaping
+21.2:SR67,a,701,rewrite,-,contextual null,Check the nullable target before adapting the SQL carrier
+21.2:SR67,-,701,set,result,null literal,Distinguish contextual typing and fallback

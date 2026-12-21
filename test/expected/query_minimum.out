@@ -1,3 +1,225 @@
 -- SPDX-License-Identifier: MIT
 \set ECHO none
+two matching pairs in each of two independent operands
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+optional fallback runs one nested operand per parent
+WARNING:  01G11
+WARNING:  01G11
+two occurrences on two outer rows
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two warnings for equal NEXT input rows
+WARNING:  01G11
+WARNING:  01G11
+two warnings for reached arms in four NEXT input rows
+WARNING:  01G11
+WARNING:  01G11
+four warnings in two nested NEXT invocations
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+one predicate on two candidates
+WARNING:  01G11
+WARNING:  01G11
+one sort key on two rows
+WARNING:  01G11
+WARNING:  01G11
+two keys on two rows before an empty MATCH
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two keys on two rows before a second sort
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two callers each evaluating two rows and two keys
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+one null per repeated key in separate rank batches
+WARNING:  01G11
+WARNING:  01G11
+two byte casts on two rows in the same ranked page
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+two rows with one projected and two hidden occurrences
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+one grouped result with two nulls in each hidden occurrence
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two hidden occurrences among 1700 keys before LIMIT zero
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+a projected constant and two repeated expressions before DISTINCT
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two hidden aggregates before DISTINCT and LIMIT zero
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two hidden aggregate occurrences with both levels of DISTINCT
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+three aggregate occurrences in compound and direct keys
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two compound keys before grouped DISTINCT
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+three occurrences with a shared visible aggregate and a result alias
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two written aggregates and one shared alias before DISTINCT
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+one visible and two hidden occurrences before pagination
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two hidden DISTINCT operands on two grouped rows
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two candidates for each of two correlated calls
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+complete both candidates before DISTINCT
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+complete both candidates before an uncorrelated DISTINCT
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+one null candidate per caller
+WARNING:  01G11
+WARNING:  01G11
+complete the top level candidates before DISTINCT
+WARNING:  01G11
+WARNING:  01G11
+one occurrence on four nested rows
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+one reached branch and an empty input
+WARNING:  01G11
+left condition selects the second child
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+right condition selects the second child
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+projections complete before a DISTINCT comparison failure
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+EXISTS keeps the null-elimination warning from its STRING aggregate
+WARNING:  01G11
+NOTICE:  01G11
+t
+two byte truncations in two child evaluations
+WARNING:  01004
+WARNING:  01004
+no warnings from CALL with empty input
+one warning from the page and none from the skipped CALL
+WARNING:  01004
+two warnings from two CALL input rows
+WARNING:  01004
+WARNING:  01004
+four byte truncations before the identity join
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+one optional fallback and two outlined probes
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+NOTICE:  00000
+NOTICE:  02000
+WARNING:  01G11
+NOTICE:  01G11
+NOTICE:  00001
+null right term skips the additive prefix
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+both factors eliminate a null
+WARNING:  01G11
+WARNING:  01G11
+three independent unit reductions over an optional fallback
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
 minimum profile checked

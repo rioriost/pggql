@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Reproduce the numeric index from a licensed 2024 PDF. No standard text is exported."""
+import csv
+import hashlib
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from copy import deepcopy
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def corrected_grammar(grammar):
+    """Apply Cor.1 to a fresh XML tree for both derivation and counting."""
+    amended = deepcopy(grammar)
+    table = {d.attrib["name"]: d.find("rhs") for d in amended}
+
+    def move(source, target, tag, value):
+        def matches(alt):
+            return (len(alt) == 1 and alt.tag == "alt" and alt[0].tag == tag
+                    and alt[0].attrib.get("name", alt[0].text) == value)
+        found = [a for a in table[source] if matches(a)]
+        if len(found) != 1 or any(matches(a) for a in table[target]):
+            raise ValueError("unexpected original alternative for " + source)
+        table[source].remove(found[0])
+        table[target].append(found[0])
+
+    # §17.1 removes only the last two atoms from the scope of the option.
+    path = table["relative directory path"]
+    if ([p.tag for p in path] != ["BNF", "opt"] or
+            [p.tag for p in path[1]] != ["group", "repeat", "BNF", "opt"]):
+        raise ValueError("unexpected original directory production")
+    for atom in list(path[1])[2:]:
+        path[1].remove(atom)
+        path.append(atom)
+    # §18.9 makes the repeated suffix mandatory.
+    components = table["component type list"]
+    if ([p.tag for p in components] != ["BNF", "opt"] or
+            [p.tag for p in components[1]] != ["group", "repeat"]):
+        raise ValueError("unexpected original component production")
+    components[1].tag = "group"
+    move("non-delimiter token", "delimiter token", "BNF", "multiset alternation operator")
+    # In the published 2024 XML the source is the non-reserved list.
+    move("non-reserved word", "reserved word", "kw", "TYPE")
+    return amended
+
+
+def check_keywords(grammar):
+    """Apply the Cor.1 TYPE correction and check both sides of the partition."""
+    root = Path(__file__).resolve().parents[2]
+    words = {node.attrib["name"]: {kw.text for kw in node.iter("kw")} for node in corrected_grammar(grammar)}
+    reserved = words["reserved word"] | words["pre-reserved word"]
+    ordinary = words["non-reserved word"]
+    if len(reserved) != 263 or len(ordinary) != 47 or reserved & ordinary:
+        raise ValueError("unexpected keyword partition")
+    table = (root / "src/query/reserved_words.h").read_text()
+    if re.findall(r'"([A-Z][A-Z0-9_]*)"', table) != sorted(reserved):
+        raise ValueError("reserved table differs from corrected annex")
+    tests = (root / "test/sql/query_minimum.sql").read_text()
+    loop = tests.split("-- §21.1/§21.3. Non-reserved words", 1)[1].split("] LOOP", 1)[0]
+    exercised = {word.upper() for word in re.findall(r"'([A-Za-z_0-9]+)'", loop)}
+    if ordinary - exercised or exercised & reserved:
+        raise ValueError("non-reserved binding tests differ from corrected annex")
+
+
+def immediate_arities(node):
+    """Possible immediate nonterminal counts, saturated at 2. None means opaque."""
+    if node.tag == "seeTheRules":
+        return None
+    if node.tag == "BNF":
+        return {1}
+    if node.tag in ("kw", "terminalsymbol"):
+        return {0}
+    if node.tag not in ("alt", "opt", "rhs", "group"):
+        raise ValueError(f"unrecognized EBNF construct {node.tag}")
+    union = node.find("alt") is not None
+    terms = []
+    for child in node:
+        if child.tag == "repeat":
+            if not terms or union:
+                raise ValueError("repeat requires a preceding atom")
+            # One or more copies. Two already suffice for the 2+ category.
+            if 1 in terms[-1]:
+                terms[-1].add(2)
+            continue
+        term = immediate_arities(child)
+        if term is None:
+            return None
+        if union and child.tag != "alt":
+            raise ValueError("mixed alternative and sequence")
+        terms.append(term)
+    if union:
+        counts = set().union(*terms)
+    else:
+        counts = {0}
+        for term in terms:
+            counts = {min(2, a + b) for a in counts for b in term}
+    if node.tag == "opt":
+        counts.add(0)
+    return counts
+
+
+def site_arities(grammar):
+    """§4.8.1 uses every possible instance, including optional branches."""
+    for ordinal, definition in enumerate(corrected_grammar(grammar), 1):
+        counts = immediate_arities(definition.find("rhs"))
+        yield str(ordinal), "opaque" if counts is None else " ".join(map(str, sorted(counts)))
+
+
+def check_arities(grammar):
+    path = Path(__file__).with_name("site-arities.csv")
+    with path.open() as stream:
+        if list(csv.reader(stream)) != [["production", "arities"], *map(list, site_arities(grammar))]:
+            raise ValueError("§4.8.1 production arities do not match the corrected grammar")
+
+
+def productions(grammar):
+    """Compile the XML EBNF into alternatives without distributing nested groups."""
+    rules = defaultdict(list)
+    names = {definition.attrib["name"] for definition in grammar}
+    synthetic = 0
+
+    def group(node, lhs):
+        nonlocal synthetic
+        if node.tag == "opt":
+            rules[lhs].append(())
+        if node.find("alt") is not None:
+            for alt in node:
+                if alt.tag == "seeTheRules":
+                    continue
+                if alt.tag != "alt":
+                    raise ValueError("mixed alternative and sequence")
+                group(alt, lhs)
+            return
+        seq = []
+        for part in node:
+            if part.tag == "BNF":
+                name = part.attrib["name"]
+                if name not in names:
+                    raise ValueError("unresolved grammar reference")
+                seq.append(name)
+            elif part.tag in ("kw", "terminalsymbol"):
+                seq.append(("token", part.text))
+            elif part.tag == "seeTheRules":
+                # Opaque lexical predicates have no transitions in this corpus.
+                return
+            elif part.tag in ("opt", "group"):
+                synthetic += 1
+                seq.append(synthetic)
+                group(part, synthetic)
+            elif part.tag == "repeat":
+                # Only the immediately preceding atom is repeated, at least once.
+                synthetic += 1
+                atom = seq.pop()
+                rules[synthetic] = [(atom,), (atom, synthetic)]
+                seq.append(synthetic)
+            else:
+                raise ValueError(f"unknown EBNF operator {part.tag}")
+        rules[lhs].append(tuple(seq))
+
+    corrected = corrected_grammar(grammar)
+    for definition in corrected:
+        group(definition.find("rhs"), definition.attrib["name"])
+    # A word can have a literal production and also be a regular identifier
+    # in the ASCII corpus. Reserve only the catalogued keyword classes.
+    reserved = {kw.text for d in corrected
+                if d.attrib["name"] in ("reserved word", "pre-reserved word")
+                for kw in d.iter("kw")}
+    identifiers = {"id"}
+    identifiers.update(part.text for d in corrected for part in d.iter()
+                       if part.tag in ("kw", "terminalsymbol")
+                       and re.fullmatch(r"[A-Z_][A-Z_0-9]*", part.text)
+                       and part.text not in reserved)
+    rules["regular identifier"] = [(("token", word),) for word in sorted(identifiers)]
+    return rules
+
+
+@dataclass(frozen=True)
+class Derivation:
+    symbol: str | int
+    rhs: tuple
+    children: tuple
+
+
+def replay_derivation(rules, symbol, derivation):
+    """Emit the leaves by expanding the leftmost remaining nonterminal."""
+    if derivation.symbol != symbol or derivation.rhs not in rules.get(symbol, ()):
+        raise ValueError(f"invalid production in derivation of {symbol!r}")
+    children = iter(derivation.children)
+    for part in derivation.rhs:
+        if isinstance(part, tuple):
+            yield part
+        else:
+            child = next(children, None)
+            if child is None:
+                raise ValueError(f"missing child in derivation of {symbol!r}")
+            yield from replay_derivation(rules, part, child)
+    if next(children, None) is not None:
+        raise ValueError(f"extra child in derivation of {symbol!r}")
+
+
+def derives(rules, source):
+    """Recognize the input and replay one accepted expansion from the chart."""
+    words = re.findall(r"[A-Za-z_][A-Za-z_0-9]*|[(){},]", source)
+    if "".join(words) != re.sub(r"[ \t\n\r]", "", source):
+        raise ValueError("unexpected test terminal")
+    terminals = {symbol[1] for alternatives in rules.values() for rhs in alternatives
+                 for symbol in rhs if isinstance(symbol, tuple)}
+    tokens = [("token", word.upper() if word in "(){}," or word.upper() in terminals else "id")
+              for word in words]
+    chart = [{} for _ in range(len(tokens) + 1)]
+    entry = ("GQL-program",)
+    chart[0][(None, entry, 0)] = (entry, ())
+    for end, states in enumerate(chart):
+        pending = list(states)
+        nullable = {}
+        while pending:
+            lhs, tail, start = pending.pop()
+            rhs, children = states[lhs, tail, start]
+            if not tail:
+                if lhs is None:
+                    continue
+                child = Derivation(lhs, rhs, children)
+                if start == end:
+                    nullable.setdefault(lhs, child)
+                additions = [((head, rest[1:], pos), (parent, descent + (child,)))
+                             for (head, rest, pos), (parent, descent) in chart[start].items()
+                             if rest and rest[0] == lhs]
+            elif isinstance(tail[0], tuple):
+                if end < len(tokens) and tokens[end] == tail[0]:
+                    chart[end + 1].setdefault((lhs, tail[1:], start), (rhs, children))
+                continue
+            else:
+                symbol = tail[0]
+                additions = [((symbol, choice, end), (choice, ())) for choice in rules.get(symbol, ())]
+                if symbol in nullable:
+                    additions.append(((lhs, tail[1:], start), (rhs, children + (nullable[symbol],))))
+            for state, witness in additions:
+                if state not in states:
+                    states[state] = witness
+                    pending.append(state)
+    accepted = chart[-1].get((None, (), 0))
+    if accepted is None:
+        return False
+    _, (root,) = accepted
+    if list(replay_derivation(rules, "GQL-program", root)) != tokens:
+        raise ValueError("leftmost derivation did not reproduce the source tokens")
+    return True
+
+
+def check_corrections(rules):
+    """Exercise the changed branches independently of the program examples."""
+    # Replace each immediate child by a distinct terminal. This leaves the
+    # grouping, repetition and optionality of the parent in the compiled CFG.
+    first, second, third = probes = ("PROBE_A0", "PROBE_B0", "PROBE_C0")
+    cases = (
+        ("relative directory path", ("double period", "solidus", "simple directory path"),
+         ((first, False), (f"{first} {second}", True), (f"{first} {second} {third}", True),
+          (f"{first} {second} {first} {second}", True))),
+        ("component type list", ("component type", "vertical bar"),
+         ((first, False), (f"{first} {second}", False), (f"{first} {second} {first}", True),
+          (f"{first} {second} {first} {second} {first}", True))),
+        ("non-delimiter token", ("multiset alternation operator",), ((first, False),)),
+        ("delimiter token", ("multiset alternation operator",), ((first, True),)),
+        ("reserved word", (), (("TYPE", True),)),
+        ("non-reserved word", (), (("TYPE", False),)),
+    )
+    for parent, children, witnesses in cases:
+        local = dict(rules)
+        local["GQL-program"] = [(parent,)]
+        for child, token in zip(children, probes):
+            local[child] = [(("token", token),)]
+        for source, expected in witnesses:
+            if derives(local, source) != expected:
+                raise ValueError(f"incorrect Cor.1 derivation for {parent}: {source!r}")
+
+
+def check_derivations(grammar):
+    """Check the expected decisions in the actual SQL corpus against the XML."""
+    sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
+    block = sql.split("DO $grammar_derivation$", 1)[1].split("END $grammar_derivation$;", 1)[0]
+    cases = re.findall(r"^\s*\('([^']+)', (true|false), [0-3]\)", block, re.M)
+    if len({src for src, _ in cases}) != 37 or len(cases) != 37:
+        raise ValueError("unexpected §5.2 witness count")
+    rules = productions(grammar)
+    check_corrections(rules)
+    for source, valid in cases:
+        if derives(rules, source) != (valid == "true"):
+            raise ValueError(f"unexpected XML derivation for {source!r}")
+
+
+def check_descriptions(conditions):
+    """§4.9.2. Rebuild the test digest from licensed condition names."""
+    catalog = {}
+    for cls in conditions:
+        category = cls.attrib["category"]
+        prefix = {"S": "note", "N": "note", "X": "error", "I": "info", "W": "warn"}[category]
+        name = cls.attrib["name"]
+        for sub in cls:
+            text = sub.attrib["name"]
+            if category in "SNX":
+                text = name + " - " + text
+            catalog[cls.attrib["code"] + sub.attrib["code"]] = prefix + ": " + text
+        if category in "SNX":
+            catalog[cls.attrib["code"] + "000"] = prefix + ": " + name
+
+    root = Path(__file__).resolve().parents[2]
+    sql = (root / "test/sql/query_minimum.sql").read_text()
+    block = sql.split("DO $status_descriptions$", 1)[1].split("END $status_descriptions$;", 1)[0]
+    codes = re.findall(r"'([0-9A-Z]{5})'", block.split("] LOOP")[0])
+    if len(codes) != 25 or codes != sorted(set(codes)):
+        raise ValueError("unexpected server condition inventory")
+    text = "".join(code + " " + catalog[code] + "\n" for code in codes)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    if re.findall(r"'([0-9a-f]{64})'", block) != [digest]:
+        raise ValueError("status descriptions disagree with the XML")
+    client = (root / "src/pggql_client.h").read_text()
+    known = re.findall(
+        r'static const PggqlClientStatus pggql_response_([0-9A-Z]{5})\s*=\s*'
+        r'\{\s*"([0-9A-Z]{5})",\s*"([^"]+)"\s*\};', client)
+    if len(known) != 5 or {code for _, code, _ in known} != {
+            "40000", "40003", "08007", "42000", "40PGA"}:
+        raise ValueError("unexpected client condition inventory")
+    for label, code, desc in known:
+        if label != code or (code != "40PGA" and desc != catalog[code]):
+            raise ValueError(f"unexpected client description for {code}")
+
+
+def inventory(pdf, annex):
+    text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], text=True)
+    toc = text.split("Annex A (informative)", 1)[0]
+    toc = toc[re.search(r"^1\s+Scope\.", toc, re.M).start():]
+    sections = [s for s in re.findall(r"^(\d+(?:\.\d+)*)\s", toc, re.M)
+                if 4 <= int(s.split('.')[0]) <= 23]
+    if len(set(sections)) != 334 or len(sections) != 334:
+        raise ValueError("Unexpected table of contents")
+    headings = []
+    parts = defaultdict(list)
+    labels = {"Syntax Rules": "SR", "General Rules": "GR", "Conformance Rules": "CR",
+              "Format": "FMT", "Function": "Function"}
+    section = None
+    for line in text[re.search(r"^4\s+Concepts$", text, re.M).start():].splitlines():
+        header = re.match(r"^(\d+(?:\.\d+)*)\s+\S", line)
+        if header and header[1] == '24':
+            break
+        if header and header[1] in sections:
+            section = header[1]
+            headings.append(section)
+            part = "DM"
+        if not section:
+            continue
+        if line in labels:
+            part = labels[line]
+        parts[section, part].append(line)
+    if headings != sections:
+        raise ValueError("Body does not match contents")
+
+    # Compare every implementation choice ID referenced in the body. IA012
+    # belongs to the flagger outside this minimum inventory. Cor.1 adds UA003.
+    choices = set()
+    for suffix, expected in (("defined", 117), ("dependent", 20)):
+        xml = ET.parse(annex / f"ISO_IEC_39075(en)-implementation-{suffix}.xml")
+        ids = {node.findtext("code") for node in xml.getroot()}
+        if len(ids) != expected or choices & ids:
+            raise ValueError("unexpected implementation choice catalog")
+        choices |= ids
+    references = {s: set() for s in sections}
+    for (s, _), lines in parts.items():
+        references[s].update(re.findall(r"\b[IU][A-Z]\d{3}\b", " ".join(lines)))
+    if set.union(*references.values()) != choices - {"IA012"}:
+        raise ValueError("implementation choices disagree with XML")
+
+    grammar = ET.parse(annex / "ISO_IEC_39075(en).bnf.xml").getroot()
+    names = [line.split("::=")[0].strip().strip("<> ")
+             for (section, part), lines in parts.items() if part == "FMT"
+             for line in lines if "::=" in line]
+    if len(names) != 814 or names != [node.attrib["name"] for node in grammar]:
+        raise ValueError("grammar ordinals disagree with the supplied XML")
+    check_keywords(grammar)
+    check_arities(grammar)
+    check_derivations(grammar)
+    conditions = ET.parse(annex / "ISO_IEC_39075(en)-conditions.xml").getroot()
+    check_descriptions(conditions)
+    codes = [node.attrib["code"] + code for node in conditions
+             for code in ["000", *(x.attrib["code"] for x in node)]]
+    if len(set(codes)) != 80:
+        raise ValueError("unexpected condition codes")
+    rows = []
+    for section in sections:
+        columns = []
+        for kind in ("DM", "SR", "GR", "CR"):
+            numbers = []
+            for line in parts[section, kind]:
+                match = re.match(r"^(\d+)\)\s*(.*)", line)
+                if not match:
+                    continue
+                n = int(match[1])
+                if kind == "CR":
+                    if n != len(numbers) + 1:
+                        raise ValueError((section, line[:4]))
+                    gate = re.match(r"Without Feature ([A-Z0-9]{4})\b", match[2])
+                    numbers.append(gate[1] if gate else "-")
+                else:
+                    numbers.append(n)
+            if kind == "CR":
+                columns.append(" ".join(numbers))
+                continue
+            # Two nested sublists start at the left margin in the PDF layout.
+            if kind == "GR" and section == "13.2":
+                if numbers[4:11] != list(range(5, 12)):
+                    raise ValueError(section)
+                del numbers[4:11]
+            if kind == "GR" and section == "22.3":
+                if numbers[3:5] != [1, 2]:
+                    raise ValueError(section)
+                del numbers[3:5]
+            if kind == "DM":
+                # Distinguish lists with restarted numbering in §§4.7.4, 4.8.2.
+                counts = []
+                for n in numbers:
+                    if n == 1:
+                        counts.append(0)
+                    if n != counts[-1] + 1:
+                        raise ValueError(section)
+                    counts[-1] = n
+                columns.append(" ".join(map(str, counts)))
+            else:
+                if numbers != list(range(1, len(numbers) + 1)):
+                    raise ValueError((section, kind, numbers))
+                columns.append(len(numbers))
+        count = sum("::=" in line for line in parts[section, "FMT"])
+        rows.append([section, count, *columns, " ".join(codes) if section == "23.1" else "",
+                     " ".join(sorted(references[section]))])
+    return rows
+
+
+if __name__ == '__main__':
+    out = csv.writer(sys.stdout, lineterminator="\n")
+    out.writerow(["section", "productions", "lists", "syntax", "general", "restrictions", "conditions", "choices"])
+    out.writerows(inventory(Path(sys.argv[1]), Path(sys.argv[2])))

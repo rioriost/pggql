@@ -9,11 +9,330 @@ SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
 
+-- Runtime assignment decides on NULL before consulting compatibility.
+DO $assignment_nullability$
+DECLARE
+    args record;
+    expected text;
+    assigned integer;
+BEGIN
+    FOR args IN
+        SELECT v.input, m.compatible, r.required
+        FROM (VALUES (NULL::integer), (-17)) v(input)
+        CROSS JOIN (VALUES (NULL::boolean), (false), (true)) m(compatible)
+        CROSS JOIN (VALUES (NULL::boolean), (false), (true)) r(required)
+    LOOP
+        expected := CASE
+            WHEN args.input IS NULL AND args.required IS TRUE THEN '22004'
+            WHEN args.input IS NULL THEN NULL
+            WHEN args.compatible IS NULL THEN '22G03'
+            WHEN args.compatible IS FALSE THEN '22G0W'
+        END;
+        BEGIN
+            assigned := gql._check_assignment(args.input, args.compatible, args.required);
+            ASSERT expected IS NULL, format('expected %s for %s', expected, args);
+            ASSERT assigned IS NOT DISTINCT FROM args.input, format('changed input in %s', args);
+        EXCEPTION WHEN SQLSTATE '22004' OR SQLSTATE '22G03' OR SQLSTATE '22G0W' THEN
+            ASSERT SQLSTATE IS NOT DISTINCT FROM expected, format('got %s for %s', SQLSTATE, args);
+        END;
+    END LOOP;
+END $assignment_nullability$;
+
+-- The leaf executor preserves a permitted NULL and reports material
+-- conversion failures independently of the planner's NULL status.
+DO $assignment_leaf$
+DECLARE
+    args record;
+    assigned record;
+    exact_value numeric;
+    signed_byte_candidate constant integer[] := ARRAY[2,1,0,8];
+BEGIN
+    FOR args IN SELECT * FROM (VALUES
+        (NULL::gql.property_scalar, 0, NULL::text, NULL::numeric),
+        (NULL::gql.property_scalar, 1, '22004', NULL::numeric),
+        (gql.pack_property_scalar(128), 0, '22003', NULL::numeric),
+        (gql.pack_property_scalar('a'::bytea), 0, '22G03', NULL::numeric),
+        (gql.pack_property_scalar(127), 0, NULL::text, 127::numeric)
+    ) AS cases(input, status, expected_state, expected_value)
+    LOOP
+        BEGIN
+            SELECT * INTO STRICT assigned
+            FROM gql._assign_tree(ARRAY[args.input],
+                                  ARRAY[1,-1,0,17,args.status] || signed_byte_candidate);
+            ASSERT args.expected_state IS NULL, format('expected %s from assignment leaf', args.expected_state);
+            ASSERT assigned.tags = ARRAY[17];
+            IF args.expected_value IS NULL THEN
+                ASSERT assigned.frames IS NOT DISTINCT FROM ARRAY[NULL::gql.property_scalar];
+            ELSE
+                SELECT exact INTO STRICT exact_value FROM gql.unpack_numeric_scalar(assigned.frames[1]);
+                ASSERT exact_value IS NOT DISTINCT FROM args.expected_value;
+            END IF;
+        EXCEPTION WHEN SQLSTATE '22004' OR SQLSTATE '22003' OR SQLSTATE '22G03' THEN
+            ASSERT SQLSTATE IS NOT DISTINCT FROM args.expected_state;
+        END;
+    END LOOP;
+END $assignment_leaf$;
+
+-- Validate every scalar candidate before converting, even after a match.
+DO $assignment_candidate_words$
+DECLARE
+    input constant gql.property_scalar := gql.pack_property_scalar(true);
+    valid_bool constant integer[] := ARRAY[1,0,0,0];
+    invalid_bool constant integer[] := ARRAY[1,-1,0,0];
+    assigned record;
+BEGIN
+    ASSERT gql._assign_scalar(input, ARRAY[16,0,0,0] || valid_bool) IS NOT DISTINCT FROM input;
+    BEGIN
+        PERFORM gql._assign_scalar(input, valid_bool || invalid_bool);
+        RAISE EXCEPTION 'accepted an invalid candidate after a matching candidate';
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+        ASSERT SQLERRM = 'invalid GQL assignment component';
+    END;
+    BEGIN
+        PERFORM gql._assign_components(ARRAY[input], ARRAY[1,0,2] || valid_bool || invalid_bool);
+        RAISE EXCEPTION 'accepted an invalid candidate at a flat constructor leaf';
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+        ASSERT SQLERRM = 'invalid GQL assignment component';
+    END;
+    BEGIN
+        PERFORM gql._assign_tree(ARRAY[input], ARRAY[1,-1,0,7,0] || invalid_bool);
+        RAISE EXCEPTION 'accepted an invalid candidate at an active tree leaf';
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+        ASSERT SQLERRM = 'invalid GQL assignment component';
+    END;
+    SELECT * INTO STRICT assigned FROM gql._assign_tree(
+        ARRAY[NULL::gql.property_scalar], ARRAY[1,-1,0,7,0] || invalid_bool);
+    ASSERT assigned.tags = ARRAY[7] AND assigned.frames[1] IS NULL;
+END $assignment_candidate_words$;
+
+-- Keep the first successful conversion and read the next complete
+-- candidate when a value exceeds the earlier destination's range.
+DO $assignment_candidate_order$
+DECLARE
+    input constant gql.property_scalar := gql.pack_property_scalar(128);
+    signed_byte constant integer[] := ARRAY[2,1,0,8];
+    floating constant integer[] := ARRAY[8,0,0,0];
+    exact_decimal constant integer[] := ARRAY[4,0,0,0];
+    as_float bytea;
+    as_decimal bytea;
+BEGIN
+    as_float := gql.property_scalar_send(gql._assign_scalar(input, floating));
+    as_decimal := gql.property_scalar_send(gql._assign_scalar(input, exact_decimal));
+    ASSERT as_float IS DISTINCT FROM as_decimal;
+    ASSERT gql.property_scalar_send(gql._assign_scalar(input, floating || exact_decimal))
+           IS NOT DISTINCT FROM as_float;
+    ASSERT gql.property_scalar_send(gql._assign_scalar(input, exact_decimal || floating))
+           IS NOT DISTINCT FROM as_decimal;
+    ASSERT gql.property_scalar_send(gql._assign_scalar(input, signed_byte || exact_decimal))
+           IS NOT DISTINCT FROM as_decimal;
+END $assignment_candidate_order$;
+
+-- Malformed assignment programs are rejected at their first incomplete
+-- or invalid node, including nodes in an unused alternative.
+DO $assignment_cursor$
+DECLARE
+    frames constant gql.property_scalar[] := ARRAY[gql.pack_property_scalar(7), NULL::gql.property_scalar];
+    args record;
+    assigned record;
+    material numeric;
+BEGIN
+    FOR args IN SELECT * FROM (VALUES
+        (ARRAY[]::integer[], 'invalid GQL constructor assignment arrays'),
+        (ARRAY[NULL::integer], 'invalid GQL constructor assignment arrays'),
+        (ARRAY[0], 'invalid GQL constructor assignment tree'),
+        (ARRAY[1,2147483647,0], 'incomplete GQL constructor assignment'),
+        (ARRAY[1,0,0], 'incomplete GQL constructor assignment'),
+        (ARRAY[1,0,-1,0,0], 'invalid GQL constructor assignment tree'),
+        (ARRAY[1,0,2,0,0], 'invalid GQL constructor assignment tree'),
+        (ARRAY[1,0,0,0,4], 'invalid GQL constructor assignment tree'),
+        (ARRAY[1,-2,0,0,0], 'invalid GQL constructor assignment tree'),
+        (ARRAY[1,-1,0,0,0,2,1,0], 'invalid GQL constructor assignment tree'),
+        (ARRAY[2,0,0,1,0,-1,0,2,0,2,1,0], 'invalid GQL constructor assignment tree'),
+        (ARRAY[1,0,0,0,0,99], 'unexpected trailing GQL constructor assignment data')
+    ) AS cases(program, expected_message)
+    LOOP
+        BEGIN
+            PERFORM gql._assign_tree(frames, args.program);
+            RAISE EXCEPTION 'accepted malformed assignment program %', args.program;
+        EXCEPTION WHEN SQLSTATE '22023' THEN
+            ASSERT SQLERRM = args.expected_message, format('%s returned %s', args.program, SQLERRM);
+        END;
+    END LOOP;
+
+    SELECT * INTO STRICT assigned FROM gql._assign_tree(
+        frames, ARRAY[1,2,0, 1,-1,0,5,0,2,1,0,8, 1,0,1,6,0]);
+    ASSERT assigned.tags = ARRAY[5,6] AND assigned.frames[2] IS NULL;
+    SELECT exact INTO STRICT material FROM gql.unpack_numeric_scalar(assigned.frames[1]);
+    ASSERT material = 7;
+END $assignment_cursor$;
+
+-- Input array width and program length count independent sequences.
+-- The wire format uses slot offsets, independently of SQL lower bounds.
+DO $assignment_inputs$
+DECLARE
+    inputs constant gql.property_scalar[] := ARRAY[gql.pack_property_scalar(7), NULL::gql.property_scalar];
+    tag_only constant integer[] := ARRAY[1,0,0,11,0];
+    shifted_inputs gql.property_scalar[] := array_fill(NULL::gql.property_scalar, ARRAY[3], ARRAY[-2]);
+    shifted_program integer[] := array_fill(0, ARRAY[9], ARRAY[10]);
+    args record;
+    assigned record;
+    material numeric;
+BEGIN
+    FOR args IN SELECT * FROM (VALUES
+        (ARRAY[]::gql.property_scalar[], tag_only),
+        (ARRAY[inputs,inputs], tag_only),
+        (inputs, ARRAY[[1],[0],[0],[11],[0]])
+    ) AS cases(frames, program)
+    LOOP
+        BEGIN
+            PERFORM gql._assign_tree(args.frames, args.program);
+            RAISE EXCEPTION 'accepted a non-vector assignment input';
+        EXCEPTION WHEN SQLSTATE '22023' THEN
+            ASSERT SQLERRM = 'invalid GQL constructor assignment arrays';
+        END;
+    END LOOP;
+
+    shifted_inputs[-1] := gql.pack_property_scalar(7);
+    shifted_program[10:18] := ARRAY[1,-1,1,13,0,2,1,0,8];
+    SELECT * INTO STRICT assigned FROM gql._assign_tree(shifted_inputs, shifted_program);
+    ASSERT assigned.tags = ARRAY[0,13,0];
+    ASSERT array_lower(assigned.frames,1) = 1 AND cardinality(assigned.frames) = 3;
+    ASSERT assigned.frames[1] IS NULL AND assigned.frames[3] IS NULL;
+    SELECT exact INTO STRICT material FROM gql.unpack_numeric_scalar(assigned.frames[2]);
+    ASSERT material = 7;
+END $assignment_inputs$;
+
+-- Each nested site and its children consume distinct words, even when
+-- the parent selected another alternative before reaching this branch.
+DO $assignment_descent$
+DECLARE
+    frames constant gql.property_scalar[] := ARRAY[gql.pack_property_scalar(7)];
+    program integer[] := ARRAY[1,-1,0,27,0,2,1,0,8];
+    skipped integer[];
+    assigned record;
+    material numeric;
+BEGIN
+    FOR depth IN 1..64 LOOP
+        program := ARRAY[1,1,0] || program;
+    END LOOP;
+    SELECT * INTO STRICT assigned FROM gql._assign_tree(frames, program);
+    ASSERT assigned.tags = ARRAY[27];
+    SELECT exact INTO STRICT material FROM gql.unpack_numeric_scalar(assigned.frames[1]);
+    ASSERT material = 7;
+
+    skipped := ARRAY[2,0,0,31,0] || program[2:];
+    SELECT * INTO STRICT assigned FROM gql._assign_tree(frames, skipped);
+    ASSERT assigned.tags = ARRAY[31] AND assigned.frames[1] IS NULL;
+
+    BEGIN
+        PERFORM gql._assign_tree(frames, skipped[1:cardinality(skipped)-1]);
+        RAISE EXCEPTION 'accepted a short scalar candidate in an unselected nested branch';
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+        ASSERT SQLERRM = 'invalid GQL constructor assignment tree';
+    END;
+END $assignment_descent$;
+
+-- §22.10 GR 4 b i. A candidate can be excluded by a later leaf
+-- after a previous conversion has already failed.
+DO $assignment_retry$
+DECLARE
+    inputs constant gql.property_scalar[] := ARRAY[
+        gql.pack_property_scalar(128), gql.pack_property_scalar(true), NULL::gql.property_scalar
+    ];
+    signed_byte constant integer[] := ARRAY[2,1,0,8];
+    overflows constant integer[] := ARRAY[1,-1,0,17,0] || signed_byte;
+    incompatible constant integer[] := ARRAY[1,-1,1,18,0] || signed_byte;
+    rejects_null constant integer[] := ARRAY[0,2,19,1];
+    args record;
+    assigned record;
+    material numeric;
+BEGIN
+    FOR args IN SELECT * FROM (VALUES
+        (ARRAY[2,2,0] || overflows || incompatible || rejects_null, '22004'),
+        (ARRAY[2] || overflows[2:] || rejects_null, '22003'),
+        (ARRAY[1,2,0] || overflows || incompatible, '22G03')
+    ) AS cases(program, expected_state)
+    LOOP
+        BEGIN
+            PERFORM gql._assign_tree(inputs, args.program);
+            RAISE EXCEPTION 'expected assignment failure %', args.expected_state;
+        EXCEPTION WHEN SQLSTATE '22004' OR SQLSTATE '22003' OR SQLSTATE '22G03' THEN
+            ASSERT SQLSTATE = args.expected_state, format('expected %s, got %s', args.expected_state, SQLSTATE);
+        END;
+    END LOOP;
+
+    SELECT * INTO STRICT assigned FROM gql._assign_tree(
+        inputs, ARRAY[2] || overflows[2:] || ARRAY[-1,0,23,0,2,1,0,16]);
+    ASSERT assigned.tags[1] = 23;
+    SELECT exact INTO STRICT material FROM gql.unpack_numeric_scalar(assigned.frames[1]);
+    ASSERT material = 128;
+
+    -- The required first leaf fails. Inspect the second leaf's type
+    -- without allowing its out-of-range value to replace that failure.
+    BEGIN
+        PERFORM gql._assign_components(ARRAY[inputs[3],inputs[1]],
+            ARRAY[2,0,1] || signed_byte || ARRAY[1,1] || signed_byte);
+        RAISE EXCEPTION 'required NULL component was accepted';
+    EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
+    END;
+END $assignment_retry$;
+
+-- §19.3. The JSONB comparison entry points distinguish Unknown, scalar
+-- orders and equality on constructed values.
+DO $jsonb_comparison$
+DECLARE
+    args record;
+    actual integer;
+BEGIN
+    FOR args IN SELECT * FROM (VALUES
+        ('null'::jsonb, '[]'::jsonb, NULL::integer),
+        ('{}', 'null', NULL),
+        ('null', 'null', NULL),
+        ('3', '5', -1),
+        ('-12', '-13', 1),
+        ('1.0', '1', 0),
+        ('"aa"', '"aa "', -1),
+        ('false', 'true', -1),
+        ('true', 'true', 0)
+    ) AS cases(lhs, rhs, expected_order)
+    LOOP
+        actual := gql._compare_ordered_scalars(args.lhs, args.rhs, true);
+        ASSERT sign(actual) IS NOT DISTINCT FROM args.expected_order, format('order for %s', args);
+        ASSERT gql._equal_scalars(args.lhs, args.rhs, true) IS NOT DISTINCT FROM (args.expected_order = 0),
+            format('equality for %s', args);
+    END LOOP;
+
+    ASSERT gql._equal_scalars('[1,null]', '[1,2]', true) IS NULL;
+    ASSERT gql._equal_scalars('[0,null]', '[1,2]', true) IS FALSE;
+    ASSERT gql._equal_scalars('{"k":1}', '{"k":1.0}', true) IS TRUE;
+    ASSERT gql._request_sort_scalars('[1,null]'::jsonb, '[1,2]'::jsonb) <> 0;
+
+    FOR args IN SELECT * FROM (VALUES
+        ('1'::jsonb, 'true'::jsonb, false),
+        ('true', '"true"', true),
+        ('[]', '[]', false),
+        ('{}', '{}', false),
+        ('[]', '1', true),
+        ('[]', '{}', true)
+    ) AS cases(lhs, rhs, equality)
+    LOOP
+        BEGIN
+            IF args.equality THEN
+                PERFORM gql._equal_scalars(args.lhs, args.rhs, true);
+            ELSE
+                PERFORM gql._compare_ordered_scalars(args.lhs, args.rhs, true);
+            END IF;
+            RAISE EXCEPTION 'compared incompatible operands %', args;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+    END LOOP;
+END $jsonb_comparison$;
+
 -- Check the types themselves, including static and dynamic alternatives
 -- that are indistinguishable after JSONB projection.
 CREATE FUNCTION pg_temp.check_types(boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_type_resolution' LANGUAGE C STRICT;
-DO $$
+DO $numeric_descriptors$
 BEGIN
     ASSERT pg_temp.check_types(false);
     BEGIN
@@ -22,8 +341,463 @@ BEGIN
     EXCEPTION WHEN feature_not_supported THEN
         ASSERT SQLERRM LIKE '%no consistent pairwise precedence order%';
     END;
-END $$;
+END $numeric_descriptors$;
 DROP FUNCTION pg_temp.check_types(boolean);
+
+-- §22.20. Verify ranked members and the mandatory pair directions
+-- even for types that cannot be spelled without optional syntax.
+CREATE FUNCTION pg_temp.check_precedence(boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_precedence' LANGUAGE C STRICT;
+DO $precedence_sets$
+BEGIN
+    ASSERT pg_temp.check_precedence(false);
+    BEGIN
+        PERFORM pg_temp.check_precedence(true);
+        RAISE EXCEPTION 'four mandatory edges were reordered';
+    EXCEPTION WHEN feature_not_supported THEN
+        ASSERT SQLERRM LIKE '%no consistent pairwise precedence order%';
+    END;
+END $precedence_sets$;
+DROP FUNCTION pg_temp.check_precedence(boolean);
+
+-- A common material record value does not remove a cycle inherited
+-- from the precedence of its field types.
+CREATE FUNCTION pg_temp.check_common_record_cycle() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_common_record_cycle' LANGUAGE C;
+DO $common_record_cycle$
+BEGIN
+    PERFORM pg_temp.check_common_record_cycle();
+    RAISE EXCEPTION 'inconsistent record candidates were ordered';
+EXCEPTION WHEN feature_not_supported THEN
+    ASSERT SQLERRM LIKE '%no consistent pairwise precedence order%';
+END $common_record_cycle$;
+DROP FUNCTION pg_temp.check_common_record_cycle();
+
+-- §22.20 SR5l,t. The typed RECORD descriptors survive a NEXT boundary.
+-- Their common Boolean value is accepted in isolation. The order set
+-- formed by CASE still has a cycle through its four field unions.
+DO $common_record_query$
+DECLARE
+    prefix constant text := 'LET a TYPED RECORD{v ANY<BOOL | INT32 | STRING(3)>} = {v:TRUE}
+        LET b TYPED RECORD{v ANY<BOOL | INT64>} = {v:TRUE}
+        LET c TYPED RECORD{v ANY<BOOL | INT128 | STRING(1)>} = {v:TRUE}
+        LET d TYPED RECORD{v ANY<BOOL | STRING(2)>} = {v:TRUE} ';
+    choice constant text := 'RETURN CASE WHEN TRUE THEN a WHEN FALSE THEN b WHEN FALSE THEN c ELSE d END AS v';
+    q text;
+BEGIN
+    ASSERT (SELECT ok FROM gql.request('RETURN
+           {v:TRUE} IS TYPED RECORD{v ANY<BOOL | INT32 | STRING(3)>}
+       AND {v:TRUE} IS TYPED RECORD{v ANY<BOOL | INT64>}
+       AND {v:TRUE} IS TYPED RECORD{v ANY<BOOL | INT128 | STRING(1)>}
+       AND {v:TRUE} IS TYPED RECORD{v ANY<BOOL | STRING(2)>} AS ok') t(ok boolean));
+    ASSERT (SELECT v='{"v":true}'::jsonb FROM gql.request(prefix||choice) t(v jsonb));
+    q := prefix||'RETURN a,b,c,d NEXT '||choice;
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q)) @> ARRAY['GQ09','GQ20','GV45','GV65','GV67'];
+    BEGIN
+        PERFORM FROM gql.request(q) t(v jsonb);
+        RAISE EXCEPTION 'ordered the cyclic declared RECORD alternatives';
+    EXCEPTION WHEN feature_not_supported THEN
+        ASSERT SQLERRM LIKE '%no consistent pairwise precedence order%';
+    END;
+END $common_record_query$;
+
+-- §18.9 SR 4–19 and GR 1–2. Inspect canonical names and bounds before
+-- the SQL carrier erases the distinction between fixed and varying types.
+CREATE FUNCTION pg_temp.check_simple_types() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_simple_types' LANGUAGE C STRICT;
+DO $simple_descriptors$
+DECLARE
+    q text;
+    t text;
+    ok boolean;
+    item record;
+    decl constant text := 'CREATE GRAPH TYPE gt AS { NODE TYPE A (:A { x :: %s }), NODE TYPE B (:B { x :: %s }) }';
+BEGIN
+    ASSERT pg_temp.check_simple_types();
+    FOREACH t IN ARRAY ARRAY['BOOL','BOOLEAN','CHAR','CHAR(1)','STRING','VARCHAR','STRING(1,1)'] LOOP
+        q := format('RETURN NULL IS TYPED %s AS a, NULL IS NOT TYPED %s NOT NULL AS b',t,t);
+        ASSERT (SELECT a AND b FROM gql.request(q) AS r(a boolean,b boolean)), q;
+    END LOOP;
+    FOR item IN SELECT * FROM (VALUES
+        ('BOOL','BOOLEAN',false), ('BOOL','BOOLEAN NOT NULL',true),
+        ('CHAR','STRING(1,1)',false), ('CHAR','CHAR(1)',false), ('CHAR','VARCHAR(1)',true),
+        ('CHAR','STRING',true), ('VARCHAR','STRING(0,131072)',false),
+        ('STRING(7)','STRING(0,7)',false), ('CHAR(7)','STRING(7,7)',false),
+        ('STRING(1,7)','VARCHAR(7)',true), ('STRING','STRING(131073)',true),
+        ('CHAR(2147483648)','STRING(2147483648,2147483648)',false),
+        ('STRING(2147483649)','VARCHAR(2147483648)',true)
+    ) AS examples(a,b,different) LOOP
+        q := format(decl,item.a,item.b);
+        ASSERT (EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GG26')) = item.different, q;
+    END LOOP;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag('RETURN CAST(1 AS CHAR) AS v') WHERE feature_id='GV32');
+    ASSERT EXISTS (SELECT FROM gql.flag('RETURN CAST(1 AS CHAR(1)) AS v') WHERE feature_id='GV32');
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN TRUE IS TYPED BOOL NOT NULL', 'RETURN FALSE IS TYPED BOOLEAN',
+        'RETURN TRUE IS NOT TYPED STRING', 'RETURN '''' IS TYPED VARCHAR',
+        'RETURN '''' IS NOT TYPED CHAR', 'RETURN ''a'' IS TYPED CHAR',
+        'RETURN ''日'' IS TYPED CHAR', 'RETURN ''🙂'' IS TYPED CHAR',
+        'RETURN ''ab'' IS NOT TYPED CHAR', 'RETURN ''ab'' IS TYPED STRING(2,3)',
+        'RETURN ''日月火'' IS TYPED STRING(2,3)', 'RETURN ''日'' IS NOT TYPED STRING(2,3)',
+        'RETURN ''日月火水'' IS NOT TYPED STRING(2,3)',
+        $q$RETURN '\u0000' IS TYPED CHAR$q$, $q$RETURN 'a\u0000b' IS TYPED STRING(3,3)$q$,
+        'RETURN [''é'',''東''] IS TYPED LIST<CHAR>', 'RETURN [''ab''] IS NOT TYPED CHAR LIST',
+        'RETURN {s:NULL} IS TYPED RECORD {s CHAR} NOT NULL',
+        'RETURN {s:NULL} IS NOT TYPED RECORD {s CHAR NOT NULL}',
+        'RETURN [NULL] IS NOT TYPED LIST<BOOLEAN NOT NULL>',
+        'RETURN [NULL] IS TYPED LIST<BOOLEAN> NOT NULL',
+        'LET x TYPED CHAR = '''' RETURN x = '' ''',
+        'LET x TYPED CHAR = ''🙂  '' RETURN x = ''🙂''',
+        'LET x TYPED CHAR|VARCHAR(2) = ''日本'' RETURN x = ''日本''',
+        'LET x TYPED STRING(2,3) = ''日'' RETURN x = ''日 ''',
+        'LET x TYPED STRING(2,3) = ''🙂月火 '' RETURN x = ''🙂月火'''
+    ] LOOP
+        SELECT v INTO STRICT ok FROM gql.request(q || ' AS v') AS r(v boolean);
+        ASSERT ok, q;
+    END LOOP;
+    FOR item IN SELECT * FROM (VALUES
+        ('STRING(0)','42000'), ('CHAR(0)','42000'), ('VARCHAR(0)','42000'),
+        ('STRING(2,1)','42000'), ('CHAR(131073)','54000'), ('STRING(131073)','54000'),
+        ('VARCHAR(131073)','54000'), ('STRING(0,131073)','54000')
+    ) AS bad(name,code) LOOP
+        BEGIN
+            PERFORM FROM gql.request('RETURN ''x'' IS TYPED ' || item.name || ' AS v') AS r(v boolean);
+            RAISE EXCEPTION 'accepted %', item.name;
+        EXCEPTION WHEN OTHERS THEN
+            ASSERT SQLSTATE = item.code, item.name || ' got ' || SQLSTATE;
+        END;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY['ab','a　','a🙂','a' || chr(9)] LOOP
+        BEGIN
+            PERFORM FROM gql.request(format('LET x TYPED CHAR = %L RETURN x AS v',q)) AS r(v text);
+            RAISE EXCEPTION 'accepted significant truncation of %', q;
+        EXCEPTION WHEN SQLSTATE '22001' THEN NULL;
+        END;
+    END LOOP;
+END $simple_descriptors$;
+DROP FUNCTION pg_temp.check_simple_types();
+
+-- §4.16.3.1 and §22.10. An assigned value can be padded or have
+-- trailing U+0020 removed. A stored value must already be in range.
+DO $string_sites$
+DECLARE
+    args gql.parameter[];
+    n int;
+    m int;
+    t text;
+    v text;
+    val text;
+    expect text;
+    q text;
+    test_bounds int[];
+BEGIN
+    FOREACH n IN ARRAY ARRAY[0,1,2,3] LOOP
+        FOR m IN greatest(n,1)..4 LOOP
+            t := format('STRING(%s,%s)', n,m);
+            FOREACH val IN ARRAY ARRAY['',' ','a','ab','日 ','a b','あ🙂b ','🦊あ  ','ab   ','🙂　 ','日' || chr(9)] LOOP
+                args := ARRAY[ROW('s',gql.pack_property_scalar(convert_to(val,'UTF8')))::gql.parameter];
+                q := format('RETURN $s IS TYPED %s AS ok',t);
+                ASSERT (SELECT ok = (length(val) BETWEEN n AND m) FROM gql.request(q,args) AS r(ok boolean)), q;
+                q := format('LET x TYPED %s = $s RETURN x AS z',t);
+                BEGIN
+                    SELECT convert_from((gql.unpack_property_scalar(z)).utf8,'UTF8') INTO STRICT v
+                    FROM gql.request(q,args) AS r(z gql.property_scalar);
+                    ASSERT length(rtrim(val,' ')) <= m, q || ' accepted ' || val;
+                    expect := rpad(val,greatest(n,least(m,length(val))),' ');
+                    ASSERT v = expect, q || ' returned ' || v;
+                EXCEPTION WHEN SQLSTATE '22001' THEN
+                    ASSERT length(rtrim(val,' ')) > m, q || ' rejected ' || val;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT (SELECT length(z) = 131072 AND left(z,1) = '日' AND rtrim(z) = '日' FROM gql.request(
+        'LET x TYPED CHAR(131072) = ''日'' RETURN x AS z') AS r(z text));
+    ASSERT (SELECT r.v IS NULL FROM gql.request('LET x TYPED CHAR = NULL RETURN x AS v') AS r(v text));
+    ASSERT (SELECT r.v FROM gql.request(
+        $q$LET x TYPED CHAR(3) = 'a\u0000' RETURN x = 'a\u0000 ' AS v$q$) AS r(v boolean));
+    -- Both limits are inclusive in characters, including embedded U+0000.
+    args := ARRAY[ROW('s',gql.pack_property_scalar(decode(repeat('00f09f9982',65536),'hex')))::gql.parameter];
+    ASSERT (SELECT a AND b AND c FROM gql.request('RETURN $s IS TYPED CHAR(131072) AS a,
+            $s IS NOT TYPED STRING(131071) AS b, $s IS TYPED VARCHAR AS c',args)
+            AS r(a boolean,b boolean,c boolean));
+    FOREACH test_bounds SLICE 1 IN ARRAY ARRAY[[16,4,0,0],[16,4,-1,1],[16,4,0,131073],[16,4,3,1]] LOOP
+        BEGIN
+            PERFORM gql._assign_scalar(gql.pack_property_scalar('a'::bytea),test_bounds);
+            RAISE EXCEPTION 'invalid target accepted';
+        EXCEPTION WHEN invalid_parameter_value THEN NULL;
+        END;
+    END LOOP;
+    PERFORM gql.execute_ddl('CREATE GRAPH char_sites { NODE TYPE N LABEL N { s CHAR, ok BOOL } }');
+    PERFORM FROM gql.execute('char_sites','INSERT (:N {s: ''🙂'', ok: TRUE})') AS t1(k bigint);
+    PERFORM gql.revalidate_graph_type('char_sites');
+    FOREACH val IN ARRAY ARRAY['','ab','a ','日月'] LOOP
+        BEGIN
+            UPDATE char_sites.nodes SET properties = jsonb_build_object('s',val);
+            RAISE EXCEPTION 'stored outside CHAR range';
+        EXCEPTION WHEN check_violation THEN NULL;
+        END;
+    END LOOP;
+    ASSERT (SELECT properties = '{"s":"🙂","ok":true}'::jsonb FROM char_sites.nodes);
+    PERFORM gql.execute_ddl('DROP GRAPH char_sites');
+END $string_sites$;
+
+-- §23.1 and §§20.23–24. Check the diagnostic after clipping at the
+-- character boundary, including a frame with an embedded U+0000.
+DO $truncation_status$
+DECLARE
+    args gql.parameter[];
+    stmt text;
+    detail text;
+    term text;
+    suffix text;
+    src bytea;
+    caught int := 0;
+    expected constant text := 'Status: error: data exception - string data, right truncation';
+BEGIN
+    FOREACH src IN ARRAY ARRAY[
+        convert_to(repeat('猫',131072),'UTF8'),
+        decode(repeat('00f09f9982',65536),'hex')
+    ] LOOP
+        args := ARRAY[ROW('s',gql.pack_property_scalar(src))::gql.parameter];
+        FOREACH term IN ARRAY ARRAY['$s', '$s'||repeat(' || ''''',520)] LOOP
+            stmt := 'RETURN CHAR_LENGTH('||term||' || ''  '') = 131072 AS ok';
+            ASSERT (SELECT ok FROM gql.request(stmt,args) AS t(ok boolean));
+            FOREACH suffix IN ARRAY ARRAY['a','　',chr(9),$q$\u0000$q$] LOOP
+                FOREACH stmt IN ARRAY ARRAY[
+                    'RETURN ('||term||' || '' '||suffix||''') IS NULL AS ok',
+                    'RETURN EXISTS { RETURN CHAR_LENGTH('||term||' || '' '||suffix||''') AS n } AS ok'
+                ] LOOP
+                    BEGIN
+                        PERFORM FROM gql.request(stmt,args) AS t(ok boolean);
+                        RAISE EXCEPTION 'missed 22001 for %',left(stmt,70);
+                    EXCEPTION WHEN string_data_right_truncation THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT detail = expected,left(stmt,70);
+                        caught := caught + 1;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT caught=32;
+    -- §20.9 GR3. MIN/MAX preserve their inputs. Oversized intermediate
+    -- strings must fail before they can become aggregate arguments.
+    FOREACH term IN ARRAY ARRAY[
+        $q$$s || 'x'$q$,
+        $q$UPPER($u)$q$,
+        $q$LOWER($l)$q$,
+        $q$NORMALIZE($e,NFD)$q$,
+        $q$NORMALIZE($e,NFKD)$q$
+    ] LOOP
+        args := ARRAY[
+            ROW('s',gql.pack_property_scalar(src))::gql.parameter,
+            ROW('u',gql.pack_property_scalar(convert_to(repeat('ß',65537),'UTF8')))::gql.parameter,
+            ROW('l',gql.pack_property_scalar(convert_to(repeat(chr(304),65537),'UTF8')))::gql.parameter,
+            ROW('e',gql.pack_property_scalar(convert_to(repeat('é',65536)||' ','UTF8')))::gql.parameter];
+        FOREACH stmt IN ARRAY ARRAY[
+            'RETURN CHAR_LENGTH('||term||') IS NULL AS ok',
+            'RETURN MIN('||term||') IS NULL AS ok',
+            'RETURN MAX('||term||') IS NULL AS ok',
+            'RETURN EXISTS { RETURN MAX('||term||') AS v } AS ok'
+        ] LOOP
+            BEGIN
+                PERFORM FROM gql.request(stmt,args) AS t(ok boolean);
+                RAISE EXCEPTION 'missed 22001 for %',stmt;
+            EXCEPTION WHEN string_data_right_truncation THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT detail = expected,stmt;
+                caught := caught + 1;
+            END;
+        END LOOP;
+    END LOOP;
+    ASSERT caught=52;
+    ASSERT (SELECT ok FROM gql.request('RETURN TRUE AS ok') AS t(ok boolean));
+END $truncation_status$;
+
+
+-- §4.16.3.1 IA003. U+0301 precedes U+0323 out of canonical order.
+-- Neither the native text value nor its framed variant has any normal form.
+DO $unnormalized_strings$
+DECLARE
+    sample text;
+    stmt text;
+BEGIN
+    ASSERT NOT (U&'e\0301\0323' IS NFC NORMALIZED)
+        AND NOT (U&'e\0301\0323' IS NFD NORMALIZED)
+        AND NOT (U&'e\0301\0323' IS NFKC NORMALIZED)
+        AND NOT (U&'e\0301\0323' IS NFKD NORMALIZED);
+    FOREACH sample IN ARRAY ARRAY[$q$'e\u0301\u0323'$q$, $q$'e\u0301\u0323\u0000'$q$] LOOP
+        stmt := format($q$LET x = %1$s RETURN
+            x IS NOT NFC NORMALIZED AND x IS NOT NFD NORMALIZED
+            AND x IS NOT NFKC NORMALIZED AND x IS NOT NFKD NORMALIZED
+            AND x <> NORMALIZE(x,NFD) AND x <> NORMALIZE(x,NFC)
+            AND x < NORMALIZE(x,NFD) AND x < NORMALIZE(x,NFC)
+            AND LEFT(x,3) = 'e\u0301\u0323' AND RIGHT(LEFT(x,3),2) = '\u0301\u0323'
+            AND CHAR_LENGTH(x) = %2$s AND TRIM(' ' || x || ' ') = x
+            AND LEFT(UPPER(x),3) = 'E\u0301\u0323' AND LOWER(UPPER(x)) = x
+            AND CHAR_LENGTH(x || 'e' || '\u0301') = %2$s + 2
+            AND NULLIF(x,NORMALIZE(x)) = x AND COALESCE(NULL,x) = x
+            AND CASE x WHEN NORMALIZE(x) THEN FALSE ELSE TRUE END AS ok$q$,
+            sample, CASE WHEN position('\u0000' in sample) = 0 THEN 3 ELSE 4 END);
+        ASSERT (SELECT ok FROM gql.request(stmt) AS r(ok boolean)), stmt;
+    END LOOP;
+END $unnormalized_strings$;
+
+-- §4.16.3.1. Test the assigned field before a SQL JSONB projection.
+-- A NUL belongs to the string, participates in length, and blocks composition.
+DO $framed_fields$
+DECLARE
+    args gql.parameter[] := ARRAY[
+        ROW('s',gql.pack_property_scalar(decode('6100','hex')))::gql.parameter];
+    src text;
+    q text;
+BEGIN
+    FOREACH src IN ARRAY ARRAY[$q$'a\u0000'$q$, '$s'] LOOP
+        q := format($q$LET x TYPED RECORD {s STRING(3,4)} = {s:%s} RETURN
+            x.s IS TYPED CHAR(3) AND x.s IS NOT TYPED CHAR(2)
+            AND CHAR_LENGTH(x.s) = 3 AND x.s = 'a\u0000 ' AND x.s < 'a '
+            AND UPPER(x.s) = 'A\u0000 ' AND TRIM(x.s) = 'a\u0000'
+            AND NULLIF(x.s,'a') = 'a\u0000 ' AND COALESCE(x.s,'') = x.s
+            AND CASE WHEN TRUE THEN x.s ELSE 'b' END = x.s
+            AND CAST(x.s AS STRING) = x.s AND CHAR_LENGTH(x.s || '日') = 4 AS ok$q$, src);
+        ASSERT (SELECT ok FROM gql.request(q,args) AS r(ok boolean)), q;
+    END LOOP;
+    ASSERT (SELECT ok FROM gql.request($q$LET x TYPED RECORD {sub RECORD {s CHAR(2)}, b BOOL}
+        = {b:TRUE, sub:{s:'a\u0000  '}} RETURN x.sub.s = 'a\u0000' AND x.b AS ok$q$)
+        AS r(ok boolean));
+    ASSERT (SELECT ok FROM gql.request($q$LET x TYPED LIST<STRING(2,3)> = ['a','a\u0000','🚀日  ']
+        RETURN x IS TYPED LIST<STRING(2,3)> AND x IS NOT TYPED LIST<CHAR(2)> AS ok$q$)
+        AS r(ok boolean));
+    FOREACH q IN ARRAY ARRAY[
+        $q$LET x TYPED RECORD {s CHAR(1)} = {s:'a\u0000'} RETURN x.s IS NOT NULL AS ok$q$,
+        $q$LET x TYPED RECORD {s STRING(1,2), t CHAR(1)} = {s:$s,t:'日月'} RETURN CHAR_LENGTH(x.s)=2 AS ok$q$,
+        $q$LET x TYPED LIST<CHAR(1)> = ['a','a\u0000'] RETURN x IS TYPED LIST<CHAR(1)> AS ok$q$
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q,args) AS r(ok boolean);
+            RAISE EXCEPTION 'accepted truncated field in %',q;
+        EXCEPTION WHEN SQLSTATE '22001' THEN NULL;
+        END;
+    END LOOP;
+    -- Membership precedes assignment. In particular U+0020 still counts
+    -- against a length bound, and a union does not fill in gaps.
+    ASSERT (SELECT ok FROM gql.request($q$RETURN
+        'a' IS TYPED CHAR(1)|CHAR(3) AND 'a  ' IS TYPED CHAR(1)|CHAR(3)
+        AND 'a ' IS NOT TYPED CHAR(1)|CHAR(3) AND $s IS NOT TYPED CHAR(1)|CHAR(3)
+        AND ['a','🙂月','🚀日 '] IS TYPED LIST<STRING(1,3)>
+        AND ['a','🙂月','🚀日 '] IS NOT TYPED LIST<STRING(2,3)>
+        AND ['a','🙂月','🚀日 '] IS NOT TYPED LIST<STRING(1,2)>
+        AND {s:$s} IS TYPED RECORD {s STRING(2,3)}
+        AND {s:$s} IS NOT TYPED RECORD {s CHAR(1)|CHAR(3)} AS ok$q$,args) AS r(ok boolean));
+    ASSERT (SELECT v = '"日 "'::jsonb FROM gql.request($q$LET x TYPED RECORD {s CHAR(2), t CHAR(2)}
+        = {s:'日',t:$s} RETURN x.s AS v$q$,args) AS r(v jsonb));
+    FOREACH q IN ARRAY ARRAY[
+        $q$LET x TYPED RECORD {s CHAR(2)} = {s:'a\u0000'} RETURN x.s + 1 AS ok$q$,
+        $q$LET x TYPED RECORD {s CHAR(2)} = {s:'a\u0000'} RETURN x.s = TRUE AS ok$q$
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) AS r(ok boolean);
+            RAISE EXCEPTION 'accepted incompatible string field in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+END $framed_fields$;
+
+-- §4.16.3.2. The order below must survive both materializers, even in
+-- a database with a locale that puts lowercase a before uppercase Z.
+DO $string_collation$
+DECLARE
+    expr text;
+    q text;
+    results text[];
+    expected constant text[] := ARRAY['Z','a','a ',U&'e\0301', 'é'];
+    g text;
+BEGIN
+    FOREACH g IN ARRAY ARRAY['char_open','char_closed'] LOOP
+        IF g = 'char_open' THEN
+            PERFORM gql.request('CREATE GRAPH char_open ANY');
+        ELSE
+            PERFORM gql.execute_ddl('CREATE GRAPH char_closed { NODE TYPE N LABEL N { s STRING } }');
+        END IF;
+        PERFORM gql.request('SESSION SET GRAPH ' || g);
+        IF g = 'char_open' THEN
+            INSERT INTO char_open._ids(id,kind)
+            SELECT n::text::gql.graphid, 'n' FROM generate_series(1,6) AS t(n);
+            INSERT INTO char_open.nodes(id,labels,properties)
+            SELECT n::text::gql.graphid, ARRAY['N'],
+                gql.pack_property_map(ARRAY['s'], ARRAY[gql.pack_property_scalar(convert_to(s,'UTF8'))])
+            FROM unnest(ARRAY['a','é','a ','Z',U&'e\0301','Z']) WITH ORDINALITY AS t(s,n);
+        ELSE
+            PERFORM FROM gql.execute(g,$q$INSERT (:N {s:'a'}),(:N {s:'é'}),(:N {s:'a '})$q$) AS r(k bigint);
+            PERFORM FROM gql.execute(g,$q$INSERT (:N {s:'Z'}),(:N {s:'e\u0301'}),(:N {s:'Z'})$q$) AS r(k bigint);
+        END IF;
+        FOREACH expr IN ARRAY ARRAY['n.s', 'COALESCE(n.s,'''')'] LOOP
+            FOREACH q IN ARRAY ARRAY[
+                format('MATCH (n:N) RETURN DISTINCT %s AS v ORDER BY v', expr),
+                format('MATCH (n:N) RETURN DISTINCT %s AS v NEXT RETURN v AS w ORDER BY w', expr)
+            ] LOOP
+                IF g = 'char_open' THEN
+                    SELECT ARRAY(SELECT convert_from((gql.unpack_property_scalar(v)).utf8,'UTF8')
+                        FROM gql.request(q) AS r(v gql.property_scalar)) INTO results;
+                ELSE
+                    SELECT ARRAY(SELECT v #>> '{}' FROM gql.request(q) AS r(v jsonb)) INTO results;
+                END IF;
+                ASSERT results = expected, g || ' ' || q;
+            END LOOP;
+        END LOOP;
+        ASSERT (SELECT array_agg(v) = ARRAY['Z','a'] FROM gql.request($q$MATCH (n:N)
+            RETURN DISTINCT CASE WHEN n.s = 'Z' THEN 'Z' ELSE 'a' END AS v ORDER BY v$q$)
+            AS r(v text)), g;
+        ASSERT (SELECT ok FROM gql.request($q$MATCH (n:N) WHERE n.s < 'a'
+            RETURN COUNT(*) = 2 AND MIN(n.s) = 'Z' AND MAX(n.s) = 'Z' AS ok GROUP BY ()$q$)
+            AS r(ok boolean)), g;
+        ASSERT (SELECT ok FROM gql.request($q$MATCH (n:N)
+            ORDER BY n.s DESC LIMIT 1 RETURN n.s = 'é' AS ok$q$) AS r(ok boolean)), g;
+        PERFORM gql.request('SESSION RESET GRAPH');
+        PERFORM gql.execute_ddl('DROP GRAPH ' || g);
+    END LOOP;
+END $string_collation$;
+
+-- §4.16.2 and §4.16.3.1–2. Strict order by Unicode scalar sequence.
+-- Include a proper prefix, embedded U+0000, non-NFC input and adjacent
+-- UTF-8 width transitions. Do not let the database collation order it.
+DO $simple_comparison$
+DECLARE
+    samples constant bytea[] := ARRAY[
+        ''::bytea, decode('00','hex'), decode('0000','hex'), decode('0041','hex'),
+        ' '::bytea, 'A'::bytea, decode('4100','hex'), 'AA'::bytea,
+        convert_to(U&'e\0301','UTF8'), decode('7f','hex'), decode('c280','hex'),
+        convert_to('é','UTF8'), decode('dfbf','hex'), decode('e0a080','hex'),
+        decode('ed9fbf','hex'), decode('ee8080','hex'), decode('efbfbf','hex'),
+        decode('f0908080','hex'), decode('f48fbfbf','hex')];
+    args gql.parameter[];
+    r record;
+    q text;
+BEGIN
+    FOR i IN 1..cardinality(samples) LOOP
+        FOR j IN 1..cardinality(samples) LOOP
+            args := ARRAY[ROW('a',gql.pack_property_scalar(samples[i]))::gql.parameter,
+                          ROW('b',gql.pack_property_scalar(samples[j]))::gql.parameter];
+            SELECT * INTO STRICT r FROM gql.request(
+                'RETURN $a = $b AS eq, $a <> $b AS ne, $a < $b AS lt, $a > $b AS gt,
+                        $a <= $b AS le, $a >= $b AS ge',args)
+                AS t(eq boolean,ne boolean,lt boolean,gt boolean,le boolean,ge boolean);
+            ASSERT r.eq = (i = j) AND r.ne = (i <> j) AND r.lt = (i < j)
+               AND r.gt = (i > j) AND r.le = (i <= j) AND r.ge = (i >= j), format('%s vs %s',i,j);
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY['BOOL','BOOLEAN'] LOOP
+        ASSERT (SELECT v FROM gql.request(format('LET x TYPED %s NOT NULL = TRUE RETURN x AS v',q)) AS t(v boolean));
+        ASSERT (SELECT NOT v FROM gql.request(format('LET x TYPED %s = FALSE RETURN x AS v',q)) AS t(v boolean));
+        ASSERT (SELECT v IS NULL FROM gql.request(format('LET x TYPED %s = NULL RETURN x AS v',q)) AS t(v boolean));
+        BEGIN
+            PERFORM FROM gql.request(format('LET x TYPED %s NOT NULL = NULL RETURN x AS v',q)) AS t(v boolean);
+            RAISE EXCEPTION 'unexpected null assignment';
+        EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
+        END;
+    END LOOP;
+END $simple_comparison$;
 
 -- §22.18. Static partitions are combined before dynamic components join.
 -- §22.19. Conversions apply recursively and do not evaluate skipped arms.
@@ -53,7 +827,7 @@ BEGIN
         ('CASE WHEN TRUE THEN NULL ELSE [1] END IS TYPED NULL'),
         ('CASE WHEN TRUE THEN 1 ELSE ''a'' END IS TYPED INT'),
         ('CASE WHEN TRUE THEN 1 ELSE FALSE END IS TYPED INT'),
-        ('COALESCE(1,TRUE,2e0) IS TYPED FLOAT'),
+        ('COALESCE(1,TRUE,2e0) IS TYPED INT'),
         ('CASE WHEN TRUE THEN 1 WHEN FALSE THEN 2e0 ELSE COALESCE(2,TRUE) END IS TYPED FLOAT'),
         ('CASE WHEN TRUE THEN 1 WHEN FALSE THEN 2e0 ELSE COALESCE(2,TRUE) END IS NOT TYPED INT'),
         ('CASE WHEN FALSE THEN 1 WHEN FALSE THEN 2e0 ELSE COALESCE(2,TRUE) END IS TYPED INT'),
@@ -96,7 +870,7 @@ BEGIN
         ('CASE WHEN FALSE THEN 1 ELSE ''a'' END','"a"'),
         ('CASE 1 WHEN 1 THEN 2.0 ELSE ''a'' END','2.0'),
         ('COALESCE(FALSE,1)','false'),
-        ('COALESCE(1,TRUE,2.00)','1.00'),
+        ('COALESCE(1,TRUE,2.00)','1'),
         ('CASE WHEN TRUE THEN 1 ELSE FALSE END','1'),
         ('[1+2]','[3]'), ('RECORD {x:1e0}','{"x": 1}'), ('LIST[1e0]','[1]'),
         ('LIST[1,2.00]','[1.00, 2.00]'), ('LIST[1e0,2]','[1, 2]'),
@@ -135,14 +909,91 @@ BEGIN
     END LOOP;
 END $$;
 
+-- §20.7 and Cor.1. COALESCE combines the selected suffix first.
+-- Test the physical value as well as the type before numeric JSON conversion.
+CREATE FUNCTION pg_temp.check_coalesce_types() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_coalesce_types' LANGUAGE C STRICT;
+DO $case_types$
+DECLARE
+    q text;
+    rec record;
+    args gql.parameter[];
+    item record;
+BEGIN
+    ASSERT pg_temp.check_coalesce_types();
+    FOR item IN VALUES
+        ('9007199254740993,TRUE,2e0', '9007199254740993','TRUE,2e0','9007199254740993'),
+        ('1,TRUE,2.00','1','TRUE,2.00','1'),
+        ('1,2.00,TRUE','1','2.00,TRUE','1'),
+        ('1,2e0,TRUE','1','2e0,TRUE','1'),
+        ('UNKNOWN,1,2.00','UNKNOWN','1,2.00','1.00'),
+        ('NULL,1,TRUE,2.00','NULL','1,TRUE,2.00','1'),
+        ('NULL,UNKNOWN,1,2.00','NULL','UNKNOWN,1,2.00','1.00')
+    LOOP
+        q := format('RETURN COALESCE(%s) AS a,
+             CASE WHEN %s IS NOT NULL THEN %s ELSE COALESCE(%s) END AS b',
+             item.column1,item.column2,item.column2,item.column3);
+        SELECT * INTO STRICT rec FROM gql.request(q) AS t(a jsonb,b jsonb);
+        ASSERT rec.a::text=item.column4 AND rec.b::text=item.column4,q;
+    END LOOP;
+    -- Unknown conditions do not win. Stop at the first true condition.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN UNKNOWN THEN 1/0 WHEN FALSE THEN 2 WHEN TRUE THEN 3 WHEN TRUE THEN 4 END=3',
+        'CASE WHEN UNKNOWN THEN 1 ELSE 2 END=2',
+        'CASE WHEN FALSE THEN 2 END IS NULL',
+        'CASE UNKNOWN WHEN IS NULL THEN 1 ELSE 2 END=1',
+        'CASE 1 WHEN 2,3 THEN 2 WHEN =1, > (1/0) THEN 3 WHEN 1 THEN 4 ELSE 5 END=3',
+        'CASE 1 WHEN 1 THEN 42 WHEN =1/0 THEN 3 END=42',
+        'CASE 1 WHEN 3 THEN 1/0 END IS NULL',
+        'CASE ''a'' WHEN IS NFC NORMALIZED, IS NULL THEN TRUE ELSE FALSE END',
+        'CASE WHEN TRUE THEN (NULL) ELSE NULL END IS NULL',
+        'CASE WHEN TRUE THEN UNKNOWN ELSE NULL END IS UNKNOWN',
+        'CASE WHEN TRUE THEN NULL ELSE 4 END IS NULL',
+        'NULLIF(1,1.00) IS NULL', 'NULLIF(1,NULL)=1', 'NULLIF(1,2)=1',
+        'COALESCE(NULL,NULL,3,1/0)=3',
+        'COALESCE(1,TRUE,2e0,3) IS TYPED INT',
+        'COALESCE(UNKNOWN,1,2e0,3) IS TYPED FLOAT',
+        'COALESCE(1,2e0,TRUE) IS NOT TYPED FLOAT'
+    ] LOOP
+        ASSERT (SELECT v FROM gql.request('RETURN ' || q || ' AS v') AS r(v boolean)),q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN TRUE THEN NULL END',
+        'CASE 1 WHEN 1 THEN NULL WHEN 2 THEN NULL ELSE NULL END',
+        'CASE WHEN FALSE THEN NULL ELSE NULL END',
+        'CASE WHEN 42 THEN TRUE ELSE FALSE END',
+        'CASE TRUE WHEN 1 THEN TRUE ELSE FALSE END',
+        'CASE (1) WHEN 1 THEN TRUE END','CASE 1 WHEN (1) THEN TRUE END',
+        'COALESCE(TRUE)','NULLIF(TRUE)','NULLIF(TRUE,FALSE,TRUE)'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request('RETURN ' || q || ' AS v') AS r(v boolean);
+            RAISE EXCEPTION 'accepted malformed CASE %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+    -- §20.3–4. One name is used at several levels of the CASE tree.
+    q := 'RETURN CASE $x WHEN IS NULL THEN 0 WHEN > 4 THEN $x ELSE 1 END AS v,
+                 SESSION_USER AS principal';
+    FOREACH args SLICE 1 IN ARRAY ARRAY[
+        ARRAY[ROW('x',gql.pack_exact_scalar(7))::gql.parameter],
+        ARRAY[ROW('x',gql.pack_exact_scalar(9))::gql.parameter]
+    ] LOOP
+        SELECT * INTO STRICT rec FROM gql.request(q,args) AS t(v numeric,principal text);
+        ASSERT rec.v=(gql.unpack_numeric_scalar((args[1]).value)).exact AND rec.principal=SESSION_USER;
+    END LOOP;
+END $case_types$;
+DROP FUNCTION pg_temp.check_coalesce_types();
+
 -- A dynamic property does not erase the promotions between static members.
 SELECT gql.request('CREATE GRAPH type_resolution ANY');
 SELECT gql.request('SESSION SET GRAPH type_resolution');
 WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
 INSERT INTO type_resolution.nodes(id, labels, properties)
-SELECT id, ARRAY['X'], gql.pack_property_map(ARRAY['i','f','s','b'], ARRAY[
+SELECT id, ARRAY['X'], gql.pack_property_map(ARRAY['i','f','s','b','d'], ARRAY[
     gql.pack_property_scalar(7), gql.pack_property_scalar(1::float8),
-    gql.pack_property_scalar(decode('6162','hex')), gql.pack_property_scalar(true)]) FROM ids;
+    gql.pack_property_scalar(decode('6162','hex')), gql.pack_property_scalar(true),
+    gql.pack_property_scalar(7.250::numeric)]) FROM ids;
 
 DO $$
 DECLARE
@@ -168,6 +1019,6551 @@ BEGIN
             AS q(a jsonb,b jsonb,c jsonb,d jsonb,e gql.property_scalar),
             LATERAL gql.unpack_numeric_scalar(e) AS s);
 END $$;
+CREATE FUNCTION pg_temp.check_type_bases() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_type_bases' LANGUAGE C STRICT;
+DO $type_bases$
+DECLARE
+    r record;
+    item record;
+    i int;
+    j int;
+    t text;
+    q text;
+    operands constant text[] := ARRAY['n.b','n.i','n.f','n.s','n','e','n.m'];
+    targets constant text[] := ARRAY['BOOLEAN','INT','FLOAT','STRING','NODE','EDGE'];
+    prefix constant text := 'MATCH (n:X), ()-[e:L]->() RETURN ';
+BEGIN
+    ASSERT pg_temp.check_type_bases();
+    PERFORM gql.request('INSERT (:A)-[:L]->(:B)');
+    -- The exact component covers both tags without rescaling their data.
+    ASSERT (SELECT a AND b AND c AND u.exact=7.25 AND scale(u.exact)=3
+            FROM gql.request('MATCH (n:X) RETURN n.i IS TYPED DECIMAL(147455,16383) AS a,
+                n.d IS TYPED DECIMAL(147455,16383) AS b, n.d IS NOT TYPED INT AS c, n.d AS d')
+                 AS rowval(a boolean,b boolean,c boolean,d gql.property_scalar),
+                 LATERAL gql.unpack_numeric_scalar(rowval.d) AS u);
+    -- Each material value belongs to exactly one of these disjoint bases.
+    -- An absent property belongs to all and only their nullable variants.
+    FOR i IN 1..cardinality(operands) LOOP
+        FOR j IN 1..cardinality(targets) LOOP
+            q := prefix || format('%1$s IS TYPED %2$s AS a, %1$s IS TYPED %2$s NOT NULL AS b',
+                                  operands[i], targets[j]);
+            SELECT * INTO STRICT r FROM gql.request(q) AS res(a boolean,b boolean);
+            ASSERT r.a = (i=j OR i=7) AND r.b = (i=j), q;
+        END LOOP;
+        q := prefix || format('%1$s IS TYPED ANY PROPERTY VALUE AS a, %1$s IS TYPED PROPERTY VALUE NOT NULL AS b,
+                               %1$s IS TYPED ANY AS c, %1$s IS TYPED ANY NOT NULL AS d',operands[i]);
+        SELECT * INTO STRICT r FROM gql.request(q) AS res(a boolean,b boolean,c boolean,d boolean);
+        ASSERT r.a = (i<=4 OR i=7) AND r.b = (i<=4) AND r.c AND r.d = (i<>7), q;
+    END LOOP;
+    FOR item IN VALUES ('NODE',true), ('VERTEX',true), ('ANY NODE',true), ('ANY VERTEX',true),
+                       ('EDGE',false), ('RELATIONSHIP',false), ('ANY EDGE',false), ('ANY RELATIONSHIP',false)
+    LOOP
+        t := item.column1;
+        q := prefix || format('n IS TYPED %1$s NOT NULL AS a, e IS TYPED %1$s NOT NULL AS b,
+                               NULL IS TYPED %1$s AS c, NULL IS NOT TYPED %1$s NOT NULL AS d',t);
+        SELECT * INTO STRICT r FROM gql.request(q) AS res(a boolean,b boolean,c boolean,d boolean);
+        ASSERT r.a = item.column2 AND r.b <> item.column2 AND r.c AND r.d, q;
+    END LOOP;
+    FOREACH t IN ARRAY ARRAY[
+        'n IS TYPED NODE | EDGE', 'e IS TYPED ANY<EDGE | VERTEX>',
+        'n IS NOT TYPED EDGE | STRING', 'e IS NOT TYPED NODE | STRING',
+        '{n:n,e:e} IS TYPED RECORD {e EDGE,n ANY VERTEX}',
+        '{e:e,n:n} IS TYPED RECORD {n NODE,e ANY RELATIONSHIP} NOT NULL',
+        'NULL IS TYPED RECORD {n NODE NOT NULL}',
+        'NULL IS NOT TYPED RECORD {n NODE} NOT NULL',
+        '{n:NULL} IS NOT TYPED RECORD {n NODE NOT NULL}',
+        '{n:NULL} IS TYPED RECORD {n NODE} NOT NULL',
+        '[e,n] IS TYPED LIST<NODE | EDGE>',
+        'n.f IS NOT TYPED INT | BOOLEAN | STRING',
+        'n.i IS NOT TYPED FLOAT | BOOLEAN | STRING'
+    ] LOOP
+        q := prefix || t || ' AS v';
+        ASSERT (SELECT v FROM gql.request(q) AS res(v boolean)), q;
+    END LOOP;
+END $type_bases$;
+DROP FUNCTION pg_temp.check_type_bases();
+-- §§4.14.4 and 20.7. Distinguish a static type error from a reached
+-- dynamic mismatch, including unselected WHEN and result expressions.
+-- §§20.7 and 20.9. The physical carrier of a NEXT column does not
+-- determine its declared scale. Check both selected and skipped arms.
+DO $choice_scales$
+DECLARE
+    item record;
+    actual numeric;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('RETURN 1.20 AS a NEXT RETURN AVG(a) AS v',1.20,21),
+        ('RETURN 1.20 AS a NEXT RETURN a AS b NEXT RETURN AVG(b) AS v',1.20,21),
+        ('RETURN 1.20 AS a NEXT RETURN SUM(a) AS v',1.20,2),
+        ('RETURN 1.20 AS a NEXT RETURN COALESCE(2,a) AS v',2,2),
+        ('RETURN 1.20 AS a NEXT RETURN CASE WHEN TRUE THEN 2 ELSE a END AS v',2,2),
+        ('RETURN 1.20 AS a NEXT RETURN CASE 1 WHEN 1 THEN 2 ELSE a END AS v',2,2),
+        ('RETURN 1.20 AS a NEXT RETURN AVG(COALESCE(2,a)) AS v',2,21),
+        ('RETURN 1.20 AS a NEXT RETURN AVG(NULLIF(a,2)) AS v',1.20,21),
+        ('RETURN 1.20 AS a NEXT RETURN AVG((a+1)*2.00) AS v',4.4,23),
+        ('RETURN 1.20 AS a NEXT RETURN AVG(a) AS b NEXT RETURN AVG(b) AS v',1.20,40),
+        ('RETURN 1.20 AS a NEXT RETURN a+2.345 AS b NEXT RETURN AVG(b) AS v',3.545,22),
+        ('RETURN 1.20 AS a NEXT RETURN COALESCE(a,2.345) AS b NEXT RETURN AVG(b) AS v',1.2,22),
+        ('RETURN 1.20 AS a NEXT RETURN MIN(a) AS b NEXT RETURN AVG(b) AS v',1.20,21),
+        ('RETURN MAX(1.20) AS a NEXT RETURN COALESCE(1,a) AS v',1,2),
+        ('RETURN AVG(1.20) AS a NEXT RETURN COALESCE(2,a) AS v',2,21),
+        ('RETURN SUM(1.20) AS a NEXT RETURN AVG(a) AS v',1.20,21),
+        ('RETURN COUNT(*) AS a NEXT RETURN AVG(a) AS v',1,19),
+        ('RETURN CAST(1.20 AS DECIMAL(6,3)) AS a NEXT RETURN AVG(a) AS v',1.20,22),
+        ('RETURN 1.20 AS a NEXT RETURN AVG(1) AS v',1,19)
+    ) t(src,expected,digits)
+    LOOP
+        SELECT v INTO STRICT actual FROM gql.request(item.src) t(v numeric);
+        ASSERT actual = item.expected AND scale(actual) = item.digits, item.src;
+    END LOOP;
+    ASSERT (SELECT v = '2'::jsonb AND scale(v::numeric) = 2 FROM gql.request(
+        'RETURN 1.20 AS a NEXT RETURN COALESCE(2,a) AS v') t(v jsonb));
+    ASSERT (SELECT x = 1.20 AND y = 1.20 AND z = 1.20 FROM gql.request(
+        'RETURN 1.20 AS a NEXT RETURN COALESCE(a,2e0) AS x,
+            CASE WHEN TRUE THEN a ELSE 2e0 END AS y,COALESCE(NULL,a,2e0) AS z')
+        t(x float8,y float8,z float8));
+    ASSERT (SELECT x = '1.20'::jsonb AND scale(x::numeric) = 2 AND y = '1'::jsonb FROM gql.request(
+        'RETURN 1.20 AS a NEXT RETURN COALESCE(a,TRUE,2e0) AS x,COALESCE(1,TRUE,a) AS y') t(x jsonb,y jsonb));
+    ASSERT (SELECT count(*) = 2 AND min(scale(v)) = 22 AND max(scale(v)) = 22 AND sum(v) = 3
+        FROM gql.request('RETURN 1.0 AS a UNION ALL RETURN 2.000 AS a NEXT RETURN AVG(a) AS v') t(v numeric));
+END $choice_scales$;
+
+-- §20.9 SR 6 and 8 d). The field of a known record can be numeric
+-- even when its SQL transport is JSONB. Do not sample an open field.
+DO $aggregate_fields$
+DECLARE
+    q text;
+    item record;
+BEGIN
+    FOR item IN VALUES
+        ('RETURN SUM({x:1.20}.x) AS s, AVG({x:1.20}.x) AS a',1.20,2),
+        ('RETURN {x:1.20} AS r NEXT RETURN SUM(r.x) AS s, AVG(r.x) AS a',1.20,2),
+        ('RETURN {x:1.20} AS r NEXT RETURN SUM(COALESCE(r.x,1)) AS s,
+            AVG(COALESCE(r.x,1)) AS a',1.20,2),
+        ('MATCH (n:X) RETURN {x:CAST(n.i AS INT8)} AS r NEXT RETURN SUM(r.x) AS s,
+            AVG(DISTINCT r.x) AS a',7,0),
+        ('MATCH (n:X) RETURN {x:CAST(n.d AS DECIMAL(6,4)),other:n.f} AS r NEXT
+            RETURN SUM(DISTINCT r.x) AS s, AVG(r.x) AS a',7.25,4),
+        ('MATCH (n:X) RETURN {x:CAST(n.d AS DECIMAL(6,4))} AS r NEXT YIELD r AS z
+            RETURN SUM(z.x) AS s, AVG(z.x) AS a GROUP BY ()',7.25,4),
+        ('MATCH (n:X) RETURN {x:CASE WHEN n.b THEN 1.20 ELSE 1.345 END} AS r NEXT
+            RETURN SUM(r.x) AS s, AVG(r.x) AS a',1.20,3),
+        ('MATCH (n:X) RETURN SUM({x:CAST(n.d AS DECIMAL(6,3))}.x) AS s,
+            AVG({x:CAST(n.d AS DECIMAL(6,3))}.x) AS a',7.25,3)
+    LOOP
+        ASSERT (SELECT s=item.column2 AND a=s AND scale(s)=item.column3 AND scale(a)=item.column3+19
+            FROM gql.request(item.column1) t(s numeric,a numeric)),item.column1;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:X) RETURN {x:CAST(n.f AS FLOAT)} AS r NEXT RETURN SUM(r.x) AS s,AVG(r.x) AS a',
+        'MATCH (n:X) RETURN SUM({x:n.f+0E0}.x) AS s,AVG({x:n.f+0E0}.x) AS a'
+    ] LOOP
+        ASSERT (SELECT s=1 AND a=1 FROM gql.request(q) t(s float8,a float8)),q;
+    END LOOP;
+    q := 'RETURN {x:1.20} AS r UNION ALL RETURN {x:1.345} AS r NEXT
+          RETURN SUM(r.x) AS s,AVG(r.x) AS a';
+    ASSERT (SELECT count(*)=2 AND sum(s)=2.545 AND bool_and(s=a AND scale(s)=3 AND scale(a)=22)
+            FROM gql.request(q) t(s numeric,a numeric)),q;
+    q := 'RETURN {x:1.20} AS r UNION ALL RETURN {x:1.200} AS r NEXT
+          RETURN SUM(DISTINCT r.x) AS s,AVG(DISTINCT r.x) AS a GROUP BY ()';
+    ASSERT (SELECT s=1.2 AND s=a AND scale(s)=3 AND scale(a)=22
+            FROM gql.request(q) t(s numeric,a numeric)),q;
+    ASSERT (SELECT v=1.2 AND scale(v)=40 FROM gql.request(
+        'RETURN AVG({x:{y:1.20}}.x.y) AS m NEXT RETURN AVG(m) AS v') t(v numeric));
+    ASSERT (SELECT s IS NULL AND a IS NULL FROM gql.request(
+        'RETURN {x:CAST(NULL AS DECIMAL(6,3))} AS r NEXT RETURN SUM(r.x) AS s,AVG(r.x) AS a')
+        t(s numeric,a numeric));
+    -- Rejected statically even on empty input. The second expression
+    -- has a numeric material value but lacks a declared numeric type.
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:Missing) RETURN {x:TRUE} AS r NEXT RETURN SUM(r.x) AS v',
+        'MATCH (n:X) RETURN {x:n.d} AS r NEXT RETURN AVG(r.x) AS v',
+        'MATCH (n:X) RETURN SUM({x:n.i}.x) AS v'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v numeric);
+            RAISE EXCEPTION 'unexpected aggregate operand %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+END $aggregate_fields$;
+
+-- §4.14.4.2–3. Alias the operand in another statement before the
+-- generated test. The failing operator must be reached to raise 22G03.
+DO $choice_operands$
+DECLARE
+    prefix constant text := 'MATCH (n:X) RETURN n.i AS a,n.s AS b,n.m AS m NEXT RETURN ';
+    expr text;
+    detail text;
+BEGIN
+    FOREACH expr IN ARRAY ARRAY[
+        'CASE a WHEN IS NULL, 7 THEN TRUE END',
+        'CASE WHEN a+1>1 THEN TRUE ELSE FALSE END',
+        'CASE WHEN a=7 THEN TRUE ELSE a+b>1 END',
+        'COALESCE(a,1,2e0) IS TYPED INT',
+        'COALESCE(1,a,2e0) IS TYPED INT',
+        'COALESCE(m,1,2e0) IS TYPED FLOAT'
+    ] LOOP
+        ASSERT (SELECT v FROM gql.request(prefix || expr || ' AS v') t(v boolean)),expr;
+    END LOOP;
+    FOREACH expr IN ARRAY ARRAY[
+        'CASE WHEN a THEN TRUE ELSE FALSE END',
+        'CASE WHEN a+b>1 THEN TRUE ELSE FALSE END',
+        'CASE WHEN b+a>1 THEN TRUE ELSE FALSE END',
+        'CASE WHEN a=8 THEN TRUE ELSE a+b>1 END'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(prefix || expr || ' AS v') t(v boolean);
+            RAISE EXCEPTION 'accepted incompatible alias in %',expr;
+        EXCEPTION WHEN SQLSTATE '22G03' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - invalid value type',expr;
+        END;
+    END LOOP;
+END $choice_operands$;
+
+DO $dynamic_cases$
+DECLARE
+    q text;
+    prefix constant text := 'MATCH (n:X) RETURN ';
+    detail text;
+    r record;
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN TRUE ELSE FALSE END',
+        'CASE WHEN n.m THEN FALSE ELSE TRUE END',
+        'CASE n.i WHEN IS NULL, <5, 7 THEN TRUE ELSE FALSE END',
+        'CASE n.s WHEN IS NORMALIZED THEN TRUE ELSE FALSE END',
+        'CASE n.m WHEN IS NULL THEN TRUE ELSE FALSE END',
+        'CASE n WHEN IS NULL, n THEN TRUE ELSE FALSE END',
+        'CASE WHEN n.b THEN TRUE WHEN n.s THEN FALSE ELSE FALSE END',
+        'CASE WHEN n.b THEN TRUE ELSE n.s+1 = 1 END',
+        'CASE WHEN n.i+n.f=8e0 AND n.f+n.i=8e0 THEN TRUE END',
+        'CASE WHEN n.d+n.i=14.25 AND n.s||n.s=''abab'' THEN TRUE END',
+        'CASE WHEN n.m+n.i IS NULL THEN TRUE END',
+        'COALESCE(1,n.s,2e0) IS TYPED INT',
+        'COALESCE(1,2e0,n.s) IS TYPED INT',
+        'COALESCE(n.m,1,2e0) IS TYPED FLOAT'
+    ] LOOP
+        ASSERT (SELECT v FROM gql.request(prefix || q || ' AS v') AS t(v boolean)),q;
+    END LOOP;
+    SELECT * INTO STRICT r FROM gql.request(prefix ||
+        'COALESCE(n.m,1,2e0) AS a, COALESCE(1,n.s,2e0) AS b, COALESCE(n.m,1,2.00) AS c')
+        AS t(a gql.property_scalar,b gql.property_scalar,c gql.property_scalar);
+    ASSERT gql.property_scalar_send(r.a)=gql.property_scalar_send(gql.pack_property_scalar(1::float8));
+    ASSERT (gql.unpack_numeric_scalar(r.b)).exact=1 AND scale((gql.unpack_numeric_scalar(r.b)).exact)=0;
+    ASSERT (gql.unpack_numeric_scalar(r.c)).exact=1 AND scale((gql.unpack_numeric_scalar(r.c)).exact)=2;
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.s THEN TRUE ELSE FALSE END',
+        'CASE n.i WHEN IS NORMALIZED THEN TRUE ELSE FALSE END',
+        'CASE WHEN n.s+1=1 THEN TRUE ELSE FALSE END',
+        'CASE WHEN n.i+n.s=1 THEN TRUE ELSE FALSE END',
+        'CASE WHEN n.s+n.i=1 THEN TRUE ELSE FALSE END',
+        'CASE WHEN n.i||n.s=''abc'' THEN TRUE ELSE FALSE END',
+        'CASE WHEN n.b THEN n.m||n.i IS NULL ELSE FALSE END'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(prefix || q || ' AS v') AS t(v boolean);
+            RAISE EXCEPTION 'dynamic type mismatch was masked for %',q;
+        EXCEPTION WHEN SQLSTATE '22G03' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - invalid value type',q;
+        END;
+    END LOOP;
+    ASSERT (SELECT v FROM gql.request('MATCH (a)-[e:L]->(b)
+        RETURN CASE e WHEN IS NULL, e THEN TRUE ELSE FALSE END AS v') AS t(v boolean));
+    BEGIN
+        PERFORM FROM gql.request('MATCH (a)-[e:L]->(b)
+            RETURN CASE e WHEN IS NULL, a THEN TRUE ELSE FALSE END AS v') AS t(v boolean);
+        RAISE EXCEPTION 'compared node and edge in a simple CASE';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+END $dynamic_cases$;
+
+-- §20.7 and §22.18. Keep a STRING carrying U+0000 in the same
+-- typed frame as the other scalar partitions of a short CASE.
+DO $framed_case_projection$
+DECLARE
+    q text;
+    upper_nul constant bytea := gql.property_scalar_send(gql.pack_property_scalar(decode('410042','hex')));
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        $gql$RETURN CASE WHEN FALSE THEN 1+1 ELSE UPPER('a\u0000b') END AS v$gql$,
+        $gql$RETURN CASE 0 WHEN 1 THEN 1+1 ELSE UPPER('a\u0000b') END AS v$gql$,
+        $gql$RETURN CASE WHEN TRUE THEN UPPER('a\u0000b') WHEN TRUE THEN 1/0 END AS v$gql$,
+        $gql$RETURN CASE WHEN FALSE THEN 'other' ELSE UPPER('a\u0000b') END AS v$gql$
+    ] LOOP
+        ASSERT (SELECT gql.property_scalar_send(v)=upper_nul
+                FROM gql.request(q) t(v gql.property_scalar)), q;
+    END LOOP;
+
+    q := $gql$RETURN CASE 1 WHEN 1 THEN 1+1 WHEN 0 THEN 0.00 ELSE 'a\u0000b' END AS v$gql$;
+    ASSERT (SELECT scale((gql.unpack_numeric_scalar(v)).exact)=2
+                   AND (gql.unpack_numeric_scalar(v)).exact=2
+            FROM gql.request(q) t(v gql.property_scalar));
+    q := $gql$RETURN CASE WHEN TRUE THEN 1+1 WHEN FALSE THEN 0e0 ELSE 'a\u0000b' END AS x
+              NEXT RETURN x IS TYPED FLOAT AS v$gql$;
+    ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean));
+    ASSERT (SELECT v IS FALSE FROM gql.request(replace(q, 'WHEN TRUE THEN', 'WHEN FALSE THEN')) t(v boolean));
+    q := $gql$RETURN CASE WHEN TRUE THEN -0e0 ELSE 'a\u0000b' END AS x NEXT RETURN x AS v$gql$;
+    ASSERT (SELECT float8send((gql.unpack_numeric_scalar(v)).approximate)=decode('8000000000000000','hex')
+            FROM gql.request(q) t(v gql.property_scalar));
+
+    q := $gql$RETURN CASE WHEN TRUE THEN 1/0 WHEN TRUE THEN UPPER('a\u0000b') END AS v$gql$;
+    BEGIN
+        PERFORM FROM gql.request(q) t(v gql.property_scalar);
+        RAISE EXCEPTION 'expected division by zero in the selected CASE arm';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+
+    q := $gql$RETURN CASE WHEN FALSE THEN 1+1 ELSE UPPER('last') END AS v$gql$;
+    ASSERT (SELECT v='"LAST"'::jsonb FROM gql.request(q) t(v jsonb));
+    q := replace(q, 'last', $gql$a\u0000b$gql$);
+    BEGIN
+        PERFORM FROM gql.request(q) t(v jsonb);
+        RAISE EXCEPTION 'a CASE with a framed string must declare its binary result carrier';
+    EXCEPTION WHEN datatype_mismatch THEN NULL;
+    END;
+    q := $gql$MATCH (n:X) RETURN CASE WHEN n.b THEN n.i ELSE UPPER('a\u0000b') END AS v$gql$;
+    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).exact=7 FROM gql.request(q) t(v gql.property_scalar));
+    ASSERT (SELECT gql.property_scalar_send(v)=upper_nul
+            FROM gql.request(replace(q, 'WHEN n.b', 'WHEN NOT n.b')) t(v gql.property_scalar));
+END $framed_case_projection$;
+
+-- §§4.14.4.2-3 and 20.21. A record field used as a dynamic operand
+-- keeps the same tag, candidate and error behavior as the property.
+DO $strict_candidates$
+DECLARE
+    operand text;
+    template text;
+    q text;
+    detail text;
+    prefix constant text := 'MATCH (n:X) RETURN ';
+    r record;
+BEGIN
+    FOREACH operand IN ARRAY ARRAY[
+        'n.s*n.i','n.i*n.s','n.i/n.b','n.b/n.f','n.i+n.s','n.f-n.b',
+        'n.i*n.f*n.s','n.d*n.f/ -n.s','n.f+COALESCE(n.m,n.s)',
+        'n.i*CASE WHEN n.b THEN n.s ELSE n.i END',
+        'n.m||n.i','n.i||n.m','n.s IS TRUE','n.i IS NORMALIZED'
+    ] LOOP
+        FOREACH template IN ARRAY ARRAY[
+            'MATCH (n:X) RETURN (%s) IS NULL AS v',
+            'MATCH (n:X) WHERE (%s) IS NULL RETURN TRUE AS v',
+            'MATCH (n:X) RETURN EXISTS { MATCH (n:X) WHERE (%s) IS NULL } AS v',
+            'MATCH (n:X) RETURN CASE '||repeat('WHEN FALSE THEN TRUE ',520)||
+                'WHEN (%s) IS NULL THEN TRUE ELSE FALSE END AS v'
+        ] LOOP
+            q := format(template,operand);
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'missing strict cast for %',operand;
+            EXCEPTION WHEN SQLSTATE '22G03' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT detail = 'Status: error: data exception - invalid value type',operand;
+            END;
+        END LOOP;
+        q := prefix||'CASE WHEN n.b THEN TRUE ELSE ('||operand||') IS NULL END AS v';
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),operand;
+    END LOOP;
+    FOREACH operand IN ARRAY ARRAY['*n.f*n.s','/n.b*n.f','+n.f+n.s','+n.s*n.f'] LOOP
+        q := prefix||'1'||repeat(operand,520)||' IS NULL AS v';
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'missing replay type test for %',operand;
+        EXCEPTION WHEN SQLSTATE '22G03' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - invalid value type',operand;
+        END;
+    END LOOP;
+    FOREACH operand IN ARRAY ARRAY['n.s+n.m','1/0+n.m','1/n.i*n.m','n.m/0',
+        'n.m+n.s','n.s*n.m','n.m/n.b','{x:n.s}.x*n.m','n.m+{x:n.s}.x','{y:{x:n.b}}.y.x/n.m',
+        '1'||repeat('+n.s+n.m',520),'1'||repeat('+n.b/n.i+n.m',520),
+        '1'||repeat('*n.i*n.m',520)] LOOP
+        ASSERT (SELECT v FROM gql.request(prefix||operand||' IS NULL AS v') t(v boolean)),operand;
+    END LOOP;
+    -- User bindings that resemble SQL implementation names do not
+    -- capture an implicit test or alter the other operand's type.
+    q := 'MATCH (numeric_guard:X),(numeric_primaries:X)
+          RETURN numeric_guard.b IS TRUE AS v, numeric_primaries.s IS NORMALIZED AS w,
+                 numeric_guard.i*numeric_primaries.d=5075e-2 AS p,
+                 numeric_primaries.f+numeric_guard.d=8.25e0 AS q';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    SELECT * INTO STRICT r FROM gql.request(q) t(v bool,w bool,p bool,q bool);
+    ASSERT r.v AND r.w AND r.p AND r.q;
+    q := 'MATCH (n:X) RETURN n.s AS p1,n.m AS ready NEXT RETURN p1 * COALESCE(ready,1) IS NULL AS v';
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'missing type test on NEXT columns';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+    END;
+    FOREACH operand IN ARRAY ARRAY['{x:n.f}.x','{a:n.i,b:{x:n.f}}.b.x',
+        '{x:CASE WHEN n.b THEN n.f ELSE n.i END}.x','{x:COALESCE(n.m,n.f)}.x'] LOOP
+        q := format('MATCH (n:X) RETURN +%1$s IS TYPED FLOAT AS a,
+            %1$s+n.i IS TYPED FLOAT AS b,n.i*%1$s IS TYPED FLOAT AS c,
+            %1$s+9007199254740992=9007199254740992e0 AS d',operand);
+        SELECT * INTO STRICT r FROM gql.request(q) t(a bool,b bool,c bool,d bool);
+        ASSERT r.a AND r.b AND r.c AND r.d,operand;
+    END LOOP;
+    ASSERT (SELECT a AND b AND c FROM gql.request(
+        'MATCH (n:X) RETURN {x:n.s}.x IS NORMALIZED AS a,
+        {x:n.b}.x IS TRUE AS b,{x:n.m}.x IS UNKNOWN AS c') t(a bool,b bool,c bool));
+    ASSERT (SELECT v='7' FROM gql.request(
+        'MATCH (n:X) RETURN {x:n.i}.x AS y NEXT RETURN y AS v') t(v jsonb));
+    FOREACH operand IN ARRAY ARRAY['{x:n.s}.x*1','{a:{x:n.b}}.a.x+1',
+         '{x:n.i}.x IS TRUE','{x:n.f}.x IS NORMALIZED'] LOOP
+        BEGIN
+            PERFORM FROM gql.request(prefix||'('||operand||') IS NULL AS v') t(v boolean);
+            RAISE EXCEPTION 'missing type check for field %',operand;
+        EXCEPTION WHEN SQLSTATE '22G03' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - invalid value type',operand;
+        END;
+    END LOOP;
+END $strict_candidates$;
+
+-- §§4.14.4.2–3. A selected scalar keeps its tag and is evaluated
+-- once in each operand position, including in a wide condition.
+SET client_min_messages = warning;
+\set VERBOSITY sqlstate
+\echo one reached dynamic operand
+DO $strict_occurrences$
+DECLARE
+    q text := 'MATCH (n:X) RETURN (CASE WHEN EXISTS { RETURN COUNT(NULL) AS w }
+        THEN n.i ELSE n.s END)+1=8 AS v';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    ASSERT (SELECT v FROM gql.request('MATCH (n:X) RETURN CASE WHEN FALSE THEN
+        (CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } THEN n.i ELSE n.s END)+1=8
+        ELSE TRUE END AS v') t(v boolean));
+END $strict_occurrences$;
+\echo two dynamic operands in each of two layouts
+DO $strict_wide_occurrences$
+DECLARE
+    expression text := '(CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } THEN n.i ELSE n.s END)+
+        (CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } THEN n.f ELSE n.s END)=8';
+BEGIN
+    ASSERT (SELECT v FROM gql.request('MATCH (n:X) RETURN '||expression||' AS v') t(v boolean));
+    ASSERT (SELECT v FROM gql.request('MATCH (n:X) RETURN CASE '||repeat('WHEN FALSE THEN TRUE ',520)||
+        'WHEN '||expression||' THEN TRUE ELSE FALSE END AS v') t(v boolean));
+END $strict_wide_occurrences$;
+\echo one reached dynamic operand in a child condition
+DO $strict_child_occurrence$
+BEGIN
+    ASSERT (SELECT v FROM gql.request('MATCH (n:X) RETURN EXISTS { MATCH (:X)
+        WHERE (CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } THEN n.i ELSE n.s END)+1=8
+        RETURN TRUE AS r } AS v') t(v boolean));
+END $strict_child_occurrence$;
+SET client_min_messages = error;
+\set VERBOSITY default
+
+-- Compare the selected type without using the optional value type
+-- predicate. A FLOAT crosses 2^53+1 differently from an exact number.
+DO $strict_contexts$
+DECLARE
+    choice record;
+    expression text;
+    q text;
+BEGIN
+    FOR choice IN SELECT * FROM (VALUES
+        ('n.f', ARRAY[]::text[]),
+        ('NULLIF(n.f,n.m)', ARRAY[]::text[]),
+        ('COALESCE(n.m,n.f)', ARRAY[]::text[]),
+        ('CASE WHEN n.b THEN n.f ELSE FALSE END', ARRAY[]::text[]),
+        ('CASE WHEN n.b THEN 1e0 ELSE n.s END', ARRAY[]::text[]),
+        ('CASE WHEN n.b THEN 1 WHEN FALSE THEN 0.5e0 ELSE FALSE END', ARRAY['GV65','GV67'])
+    ) AS cases(operand, flags) LOOP
+        expression := format('((%s)+9007199254740992)-9007199254740992=0',choice.operand);
+        q := 'MATCH (n:X) RETURN '||expression||' AS v';
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = choice.flags,q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)), q;
+        q := 'MATCH (n:X) RETURN EXISTS { MATCH (:X) WHERE '||expression||' RETURN TRUE AS r } AS v';
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = choice.flags,q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)), q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:X) RETURN COALESCE(n.m,n.s) AND TRUE AS v',
+        'MATCH (n:X) WHERE COALESCE(n.m,n.s) RETURN TRUE AS v',
+        'MATCH (n:X) RETURN CASE WHEN COALESCE(n.m,n.s) THEN TRUE ELSE FALSE END AS v',
+        'MATCH (n:X) RETURN EXISTS { MATCH (:X) WHERE COALESCE(n.m,n.s) RETURN TRUE AS r } AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'accepted a dynamic string as a Boolean operand in %',q;
+        EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+        END;
+    END LOOP;
+END $strict_contexts$;
+
+-- Dynamic fields must not become exact numbers just because JSONB
+-- would spell a FLOAT identically. NEXT and YIELD are extensions of
+-- the minimum profile. Keep the final SQL carriers compatible.
+DO $intermediate_fields$
+DECLARE
+    q text;
+    item text;
+    r record;
+BEGIN
+    FOREACH item IN ARRAY ARRAY['n.f','COALESCE(n.m,n.f)',
+            'CASE WHEN n.b THEN n.f ELSE n.i END'] LOOP
+        q := format('MATCH (n:X) RETURN {x:%1$s}.x AS x,
+            {x:%1$s,i:n.i,b:n.b,s:n.s,m:n.m} AS y
+            NEXT YIELD y AS rec,x AS val RETURN rec AS z,val AS a
+            NEXT RETURN z.x IS TYPED FLOAT AS f,z.x IS TYPED INT AS i,
+                a IS TYPED FLOAT AS af, a IS TYPED INT AS ai,
+                z.b IS TRUE AS b,z.m IS UNKNOWN AS m,z.s IS NORMALIZED AS s,
+                z.x+9007199254740992=9007199254740992e0 AS rounded,
+                a+9007199254740992=9007199254740992e0 AS rounded2,
+                z IS TYPED RECORD {x FLOAT,s STRING,i INT,b BOOL,m STRING} AS shape',item);
+        SELECT * INTO STRICT r FROM gql.request(q) t(f bool,i bool,af bool,ai bool,b bool,m bool,s bool,
+            rounded bool,rounded2 bool,shape bool);
+        ASSERT r.f AND NOT r.i AND r.af AND NOT r.ai AND r.b AND r.m AND r.s
+            AND r.rounded AND r.rounded2 AND r.shape,q;
+    END LOOP;
+    q := 'MATCH (n:X) RETURN {n:n.i,x:n.f,m:n.m,s:n.s} AS rec,{x:n.f}.x AS v
+          NEXT RETURN rec AS j,rec.x AS f,v AS raw,v+1 AS a,ABS(rec.x) AS b,
+             COALESCE(rec.x,1) AS y,rec.s||rec.s AS s,UPPER(rec.s) AS up,
+             CAST(rec.x AS FLOAT) AS d,rec.absent IS NULL AS missing';
+    SELECT * INTO STRICT r FROM gql.request(q) t(j jsonb,f jsonb,raw jsonb,a numeric,b numeric,y jsonb,
+        s text,up text,d float8,missing bool);
+    ASSERT r.j='{"x":1,"n":7,"m":null,"s":"ab"}' AND r.f='1' AND r.raw='1'
+        AND r.a=2 AND r.b=1 AND r.y='1' AND r.s='abab' AND r.up='AB' AND r.d=1 AND r.missing;
+    q := 'MATCH (n:X) RETURN {a:7,b:{x:n.f,s:n.s,m:n.m},v:n.f} AS y,[n.i,n.f] AS z
+         NEXT RETURN y IS TYPED RECORD {v FLOAT,a INT,b RECORD {x FLOAT,s STRING,m INT}} AS a,
+            y.b IS TYPED RECORD {s STRING,m STRING,x FLOAT} AS b,
+            y.b IS TYPED RECORD {s STRING,m STRING,x INT} AS c,
+            y.a AS d,y.b AS e,z IS TYPED LIST<INT|FLOAT> AS f,z AS g';
+    SELECT * INTO STRICT r FROM gql.request(q) t(a bool,b bool,c bool,d jsonb,e jsonb,f bool,g jsonb);
+    ASSERT r.a AND r.b AND NOT r.c AND r.d='7' AND r.e='{"s":"ab","m":null,"x":1}'
+        AND r.f AND r.g='[7,1]';
+    ASSERT (SELECT v='{"x":1}' FROM gql.request(
+        'MATCH (n:X) RETURN {x:n.f} AS y NEXT RETURN y AS v NEXT RETURN *') t(v jsonb));
+    ASSERT (SELECT v FROM gql.request('MATCH (n:X) RETURN {x:n.f} AS y NEXT RETURN y.x AS z
+        NEXT RETURN z IS TYPED FLOAT AS v') t(v boolean));
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n:X) RETURN {x:n.s} AS y NEXT RETURN y.x+1 IS NULL AS v') t(v bool);
+        RAISE EXCEPTION 'accepted a nonnumeric field';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+    END;
+
+    SELECT * INTO STRICT r FROM gql.request(
+        'MATCH (n:X) RETURN [9007199254740993,2e0,n.s] AS x,[1,2.00,n.s] AS y
+         NEXT RETURN x IS TYPED LIST<FLOAT|STRING> AS a,x AS b,y AS c')
+        t(a bool,b jsonb,c jsonb);
+    ASSERT r.a AND r.b='[9007199254740992,2,"ab"]' AND scale((r.c->>0)::numeric)=2;
+END $intermediate_fields$;
+
+-- A sibling containing U+0000 must not force JSONB serialization.
+BEGIN;
+DO $intermediate_frames$
+DECLARE
+    r record;
+BEGIN
+    WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
+    INSERT INTO type_resolution.nodes(id,labels,properties)
+    SELECT id, ARRAY['Tags'], gql.pack_property_map(ARRAY['s','f','a','w'], ARRAY[
+        gql.pack_property_scalar(decode('610062','hex')),
+        gql.pack_property_scalar('-0'::float8),
+        gql.pack_exact_scalar(7.000::numeric),
+        gql.pack_exact_scalar(9223372036854775808.00::numeric)])
+    FROM ids;
+    SELECT * INTO STRICT r FROM gql.request(
+        'MATCH (n:Tags) RETURN {f:n.f,s:n.s,a:n.a,w:n.w,t:7,v:{i:n.a}} AS y
+         NEXT RETURN y.f AS z, CHAR_LENGTH(y.s) AS k, y.a AS a,y.w AS w,
+             y.t AS t,y.v AS v,y.m IS NULL AS m')
+        t(z gql.property_scalar,k integer,a gql.property_scalar,w gql.property_scalar,t jsonb,v jsonb,m bool);
+    ASSERT float8send((gql.unpack_numeric_scalar(r.z)).approximate)=decode('8000000000000000','hex')
+        AND r.k=3 AND r.t='7' AND r.v='{"i":7}' AND r.m
+        AND (gql.unpack_numeric_scalar(r.a)).exact::text='7.000'
+        AND (gql.unpack_numeric_scalar(r.w)).exact::text='9223372036854775808.00';
+    -- Only the selected field is observable, even if the layouts
+    -- differ and a sibling cannot be represented as JSONB.
+    SELECT * INTO STRICT r FROM gql.request(
+        'MATCH (n:Tags) RETURN CASE WHEN n.a=7 THEN {x:[],z:n.s} ELSE {x:[],y:n.s} END AS m
+         NEXT RETURN m.x AS x NEXT RETURN x=[] AS v,x IS TYPED LIST<INT NOT NULL> NOT NULL AS t')
+        t(v bool,t bool);
+    ASSERT r.v AND r.t;
+    SELECT * INTO STRICT r FROM gql.request(
+        'MATCH (n:Tags) RETURN CASE WHEN n.a=7 THEN {x:[NULL],z:n.s} ELSE {x:[],y:n.s} END AS m
+         NEXT RETURN m.x AS x,m.missing AS y')
+        t(x jsonb,y jsonb);
+    ASSERT r.x='[null]'::jsonb AND r.y IS NULL;
+    SELECT * INTO STRICT r FROM gql.request(
+        'MATCH (n:Tags) RETURN CASE WHEN n.a=7 THEN {y:n.s} ELSE {x:[],z:n.s} END AS m
+         NEXT RETURN m.x AS x NEXT RETURN x IS NULL AS v')
+        t(v bool);
+    ASSERT r.v;
+    SELECT * INTO STRICT r FROM gql.request(
+        'MATCH (n:Tags) RETURN CASE WHEN n.a=8 THEN {x:[],z:n.s} WHEN n.a=9 THEN {x:[],y:n.s} END AS m
+         NEXT RETURN m.x AS x NEXT RETURN x IS NULL AS v')
+        t(v bool);
+    ASSERT r.v;
+END $intermediate_frames$;
+
+-- §20.7 and §22.18. GG01 gives each dynamic result its own tag.
+-- Only the static result alternatives contribute to the conversion.
+DO $open_framed_case$
+DECLARE
+    q text;
+    r record;
+    nul constant bytea := gql.property_scalar_send(gql.pack_property_scalar(decode('610062','hex')));
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        $gql$MATCH (n:Tags) RETURN CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE WHEN FALSE THEN 1+1 ELSE 'c\u0000d' END AS v$gql$,
+        $gql$MATCH (n:Tags) RETURN CASE 0 WHEN 0 THEN n.s WHEN 1 THEN 1+1 ELSE 'c\u0000d' END AS v$gql$,
+        $gql$MATCH (n:Tags) RETURN CASE WHEN TRUE THEN n.s WHEN FALSE THEN 1+1 ELSE 'c\u0000d' END AS x
+             NEXT RETURN x AS v$gql$,
+        'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END AS v',
+        'MATCH (n:Tags) RETURN CASE 0 WHEN 0 THEN n.s WHEN 1 THEN FALSE ELSE 1+1 END AS x
+         NEXT RETURN x AS v'
+    ] LOOP
+        ASSERT (SELECT gql.property_scalar_send(v)=nul FROM gql.request(q) t(v gql.property_scalar)), q;
+    END LOOP;
+    q := $gql$MATCH (n:Tags) RETURN CASE WHEN TRUE THEN n.a WHEN TRUE THEN 1+1
+              WHEN FALSE THEN 0e0 ELSE 'c\u0000d' END AS v$gql$;
+    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).exact::text='7.000'
+            FROM gql.request(q) t(v gql.property_scalar));
+    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).approximate=2::float8
+            FROM gql.request(replace(q, 'WHEN TRUE THEN n.a', 'WHEN FALSE THEN n.a')) t(v gql.property_scalar));
+
+    q := 'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN n.a WHEN TRUE THEN 1+1
+          WHEN FALSE THEN 0e0 ELSE n.s END AS v';
+    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).exact::text='7.000' FROM gql.request(q) t(v gql.property_scalar));
+    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).approximate=2::float8
+            FROM gql.request(replace(q, 'WHEN TRUE THEN n.a', 'WHEN FALSE THEN n.a')) t(v gql.property_scalar));
+    q := 'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN n.f WHEN FALSE THEN FALSE ELSE 1+1 END AS v';
+    ASSERT (SELECT float8send((gql.unpack_numeric_scalar(v)).approximate)=decode('8000000000000000','hex')
+            FROM gql.request(q) t(v gql.property_scalar));
+    q := 'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN n.missing WHEN TRUE THEN n.s+1 ELSE FALSE END AS v';
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v gql.property_scalar));
+
+    q := $gql$MATCH (n:Tags) RETURN CASE WHEN TRUE THEN n.s WHEN TRUE THEN n.s+1
+              WHEN FALSE THEN 1+1 ELSE 'c\u0000d' END AS v$gql$;
+    ASSERT (SELECT gql.property_scalar_send(v)=nul FROM gql.request(q) t(v gql.property_scalar));
+    BEGIN
+        PERFORM FROM gql.request(replace(q, 'WHEN TRUE THEN n.s WHEN', 'WHEN FALSE THEN n.s WHEN'))
+            t(v gql.property_scalar);
+        RAISE EXCEPTION 'expected a type error in the selected dynamic CASE arm';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+    END;
+    SELECT * INTO STRICT r FROM gql.request(
+        $gql$MATCH (n:Tags) RETURN COALESCE(n.s,1+1,'c\u0000d') AS s,
+             COALESCE(n.missing,1+1,0e0) AS f$gql$) t(s gql.property_scalar,f gql.property_scalar);
+    ASSERT gql.property_scalar_send(r.s)=nul AND (gql.unpack_numeric_scalar(r.f)).approximate=2::float8;
+END $open_framed_case$;
+
+-- §20.7 SR 1 c–d. An open argument retains its tag. A static suffix
+-- still combines recursively, while earlier arguments retain their type.
+DO $open_framed_coalesce$
+DECLARE
+    q text;
+    r record;
+    nul constant bytea := gql.property_scalar_send(gql.pack_property_scalar(decode('610062','hex')));
+BEGIN
+    q := 'MATCH (n:Tags) RETURN COALESCE(n.missing,n.s,n.s+1,TRUE) AS v';
+    ASSERT (SELECT gql.property_scalar_send(v)=nul FROM gql.request(q) t(v gql.property_scalar));
+    BEGIN
+        PERFORM FROM gql.request(replace(q, 'n.missing,n.s,n.s+1', 'n.missing,n.s+1'))
+            t(v gql.property_scalar);
+        RAISE EXCEPTION 'expected a type error in the reached dynamic COALESCE argument';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN
+        ASSERT SQLERRM = 'GQL numeric expression requires a numeric operand';
+    END;
+
+    SELECT * INTO STRICT r FROM gql.request(
+        'MATCH (n:Tags) RETURN COALESCE(n.missing,1+1,0e0,n.s,0e0) AS a,
+             COALESCE(n.missing,n.other+1,1+1,0e0) AS f, COALESCE(n.missing,n.other+1,TRUE) AS b')
+        t(a gql.property_scalar,f gql.property_scalar,b gql.property_scalar);
+    ASSERT (gql.unpack_numeric_scalar(r.a)).exact=2
+        AND (gql.unpack_numeric_scalar(r.f)).approximate=2::float8
+        AND gql.property_scalar_send(r.b)=gql.property_scalar_send(gql.pack_property_scalar(TRUE));
+
+    q := 'MATCH (n:MissingTag) RETURN COALESCE(n.s,n.s+1,TRUE) AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v gql.property_scalar));
+    BEGIN
+        PERFORM FROM gql.request(q) t(v jsonb);
+        RAISE EXCEPTION 'an empty COALESCE result bypassed the heading type check';
+    EXCEPTION WHEN datatype_mismatch THEN NULL;
+    END;
+    BEGIN
+        PERFORM FROM gql.request(replace(q, 'n.s+1', $gql$'bad'+1$gql$)) t(v jsonb);
+        RAISE EXCEPTION 'an empty COALESCE result bypassed the static argument type check';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'GQL arithmetic requires numeric operands';
+    END;
+END $open_framed_coalesce$;
+
+-- §20.7 SR 5 and §22.18. A nested CASE is one result expression.
+-- Its selected member keeps the type produced by its own partitions.
+DO $nested_framed_case$
+DECLARE
+    q text;
+    nul constant bytea := gql.property_scalar_send(gql.pack_property_scalar(decode('610062','hex')));
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN
+             CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE 0e0 END AS v',
+        'MATCH (n:Tags) RETURN CASE 0 WHEN 0 THEN
+             CASE n.a WHEN 7 THEN n.s WHEN 1 THEN FALSE ELSE 1+1 END ELSE 0e0 END AS x
+         NEXT RETURN x AS v'
+    ] LOOP
+        ASSERT (SELECT gql.property_scalar_send(v)=nul FROM gql.request(q) t(v gql.property_scalar)), q;
+    END LOOP;
+    q := 'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN 1+1 ELSE
+              CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 0e0 END END AS v';
+    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).exact=2 FROM gql.request(q) t(v gql.property_scalar));
+    q := 'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN
+              CASE WHEN TRUE THEN 1+1 WHEN FALSE THEN 0e0 ELSE n.s END ELSE FALSE END AS v';
+    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).approximate=2::float8
+            FROM gql.request(q) t(v gql.property_scalar));
+    q := $gql$MATCH (n:Tags) RETURN CASE WHEN TRUE THEN
+              CASE WHEN TRUE THEN -0e0 ELSE 'c\u0000d' END ELSE n.s END AS v$gql$;
+    ASSERT (SELECT float8send((gql.unpack_numeric_scalar(v)).approximate)=decode('8000000000000000','hex')
+            FROM gql.request(q) t(v gql.property_scalar));
+
+    q := 'MATCH (n:Tags) RETURN CASE WHEN n.a=7 THEN
+              CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END WHEN n.a THEN TRUE ELSE FALSE END AS v';
+    ASSERT (SELECT gql.property_scalar_send(v)=nul FROM gql.request(q) t(v gql.property_scalar));
+    BEGIN
+        PERFORM FROM gql.request(replace(q, 'n.a=7', 'n.a=8')) t(v gql.property_scalar);
+        RAISE EXCEPTION 'expected a type error in the reached outer CASE condition';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN
+        ASSERT SQLERRM = 'GQL Boolean expression requires a Boolean operand';
+    END;
+    q := 'MATCH (n:Tags) RETURN CASE WHEN n.a=7 THEN n.s ELSE
+              CASE WHEN TRUE THEN 1/0 WHEN FALSE THEN n.a ELSE FALSE END END AS v';
+    ASSERT (SELECT gql.property_scalar_send(v)=nul FROM gql.request(q) t(v gql.property_scalar));
+    BEGIN
+        PERFORM FROM gql.request(replace(q, 'n.a=7', 'n.a=8')) t(v gql.property_scalar);
+        RAISE EXCEPTION 'expected division by zero in the reached nested CASE arm';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+
+    q := 'MATCH (n:MissingTag) RETURN CASE WHEN FALSE THEN
+              CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE 0e0 END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v gql.property_scalar));
+    BEGIN
+        PERFORM FROM gql.request(q) t(v jsonb);
+        RAISE EXCEPTION 'expected a heading type error for the empty nested CASE';
+    EXCEPTION WHEN datatype_mismatch THEN NULL;
+    END;
+    BEGIN
+        PERFORM FROM gql.request(replace(q, 'WHEN TRUE THEN n.s', 'WHEN 1 THEN n.s')) t(v jsonb);
+        RAISE EXCEPTION 'expected a static condition type error in the skipped nested CASE';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'GQL Boolean expressions require Boolean operands';
+    END;
+END $nested_framed_case$;
+
+-- §19.4 GR 1 and §20.7. EXISTS tests the completed RETURN table.
+DO $exists_nested_framed_case$
+DECLARE
+    body text;
+    q text;
+BEGIN
+    body := 'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN
+                 CASE n.a WHEN 7 THEN n.s WHEN 1 THEN FALSE ELSE 1+1 END ELSE 0e0 END AS x';
+    ASSERT (SELECT hit FROM gql.request('RETURN EXISTS { '||body||' } AS hit') t(hit boolean));
+    ASSERT (SELECT hit FROM gql.request(
+        'RETURN EXISTS { '||replace(body, 'THEN n.s', 'THEN n.missing')||' } AS hit') t(hit boolean));
+
+    q := 'RETURN EXISTS { MATCH (n:MissingTag) RETURN CASE WHEN TRUE THEN
+              CASE WHEN TRUE THEN 1/0 WHEN FALSE THEN n.s ELSE TRUE END ELSE n.s END AS x } AS hit';
+    ASSERT (SELECT NOT hit FROM gql.request(q) t(hit boolean));
+    BEGIN
+        PERFORM FROM gql.request(replace(q, 'WHEN TRUE THEN 1/0', 'WHEN 1 THEN 1/0')) t(hit boolean);
+        RAISE EXCEPTION 'expected static validation inside an empty and unselected nested CASE';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'GQL Boolean expressions require Boolean operands';
+    END;
+
+    body := 'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN n.s ELSE
+                 CASE WHEN TRUE THEN 1/0 WHEN FALSE THEN n.s ELSE TRUE END END AS x';
+    ASSERT (SELECT hit FROM gql.request('RETURN EXISTS { '||body||' } AS hit') t(hit boolean));
+    body := replace(body, 'WHEN TRUE THEN n.s', 'WHEN FALSE THEN n.s');
+    ASSERT (SELECT hit FROM gql.request(
+        'RETURN CASE WHEN FALSE THEN EXISTS { '||body||' } ELSE TRUE END AS hit') t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request('RETURN EXISTS { LIMIT 0 '||body||' } AS hit') t(hit boolean));
+    BEGIN
+        PERFORM FROM gql.request('RETURN EXISTS { '||body||' LIMIT 0 } AS hit') t(hit boolean);
+        RAISE EXCEPTION 'the terminal page bypassed evaluation of a selected nested CASE';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+
+    WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
+    INSERT INTO type_resolution.nodes(id,labels,properties)
+    SELECT id, ARRAY['Tags'], gql.pack_property_map(ARRAY['a'],ARRAY[gql.pack_property_scalar(8)])
+    FROM ids;
+    q := 'RETURN EXISTS { '||replace(body, 'WHEN FALSE THEN n.s ELSE', 'WHEN n.a=7 THEN n.s ELSE')||
+         ' ORDER BY n.a LIMIT 1 } AS hit';
+    BEGIN
+        PERFORM FROM gql.request(q) t(hit boolean);
+        RAISE EXCEPTION 'a preceding successful row bypassed completion of the child table';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+END $exists_nested_framed_case$;
+
+-- §14.12 SR 25–27 and §19.4 GR 1. A fixed SELECT receives its
+-- correlated bindings and computes the complete projected table.
+DO $select_exists_nested_framed_case$
+DECLARE
+    body text;
+    q text;
+BEGIN
+    body := 'SELECT CASE WHEN TRUE THEN
+                 CASE n.a WHEN 7 THEN p.s WHEN 1 THEN FALSE ELSE 1+1 END ELSE 0e0 END AS x
+             FROM CURRENT_GRAPH MATCH (n:Tags) WHERE n.a=7 AND n.a=p.a';
+    ASSERT (SELECT hit FROM gql.request(
+        'MATCH (p:Tags) WHERE p.a=7 RETURN EXISTS { '||body||' } AS hit') t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request(
+        'MATCH (p:Tags) WHERE p.a=8 RETURN EXISTS { '||
+        replace(body, 'THEN p.s WHEN 1 THEN FALSE ELSE 1+1', 'THEN 1/0 WHEN 1 THEN FALSE ELSE p.s')||
+        ' } AS hit') t(hit boolean));
+
+    q := 'SELECT CASE WHEN TRUE THEN
+              CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE 0e0 END AS x
+          FROM CURRENT_GRAPH MATCH (n:Tags) WHERE n.a=7 NEXT RETURN x IS TYPED STRING AS hit';
+    ASSERT (SELECT hit FROM gql.request(q) t(hit boolean));
+
+    q := 'RETURN EXISTS { SELECT CASE WHEN TRUE THEN
+              CASE WHEN TRUE THEN 1/0 WHEN FALSE THEN n.s ELSE TRUE END ELSE 0e0 END AS x
+          FROM CURRENT_GRAPH MATCH (n:MissingTag) } AS hit';
+    ASSERT (SELECT NOT hit FROM gql.request(q) t(hit boolean));
+    BEGIN
+        PERFORM FROM gql.request(replace(q, 'WHEN TRUE THEN 1/0', 'WHEN 1 THEN 1/0')) t(hit boolean);
+        RAISE EXCEPTION 'expected static validation inside an empty SELECT in EXISTS';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'GQL Boolean expressions require Boolean operands';
+    END;
+
+    body := 'SELECT CASE WHEN n.a=7 THEN n.s ELSE
+                 CASE WHEN TRUE THEN 1/0 WHEN FALSE THEN n.s ELSE TRUE END END AS x, CAST(n.a AS INT) AS idx
+             FROM CURRENT_GRAPH MATCH (n:Tags) ORDER BY idx LIMIT 1';
+    BEGIN
+        PERFORM FROM gql.request('RETURN EXISTS { '||body||' } AS hit') t(hit boolean);
+        RAISE EXCEPTION 'a preceding successful SELECT row bypassed completion of the child table';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    ASSERT (SELECT hit FROM gql.request(
+        'RETURN CASE WHEN FALSE THEN EXISTS { '||body||' } ELSE TRUE END AS hit') t(hit boolean));
+END $select_exists_nested_framed_case$;
+
+-- §§14.12, 19.4 and 22.12. Check the materialized dynamic key before
+-- DISTINCT and terminal paging, after all result expressions run.
+DO $select_distinct_exists_frame$
+DECLARE
+    body text;
+    q text;
+BEGIN
+    WITH ids AS (INSERT INTO type_resolution._ids(kind) SELECT 'n' FROM generate_series(1,3) RETURNING id),
+        ranked AS (SELECT id, row_number() OVER (ORDER BY id) AS n FROM ids)
+    INSERT INTO type_resolution.nodes(id,labels,properties)
+    SELECT id, CASE WHEN n<=2 THEN ARRAY['DistinctCase','DistinctPair'] ELSE ARRAY['DistinctCase'] END,
+           gql.pack_property_map(ARRAY['a','s','u','number_value','small_value'], ARRAY[
+              gql.pack_property_scalar((n+6)::integer), gql.pack_property_scalar(decode('610062','hex')),
+              gql.pack_property_scalar(decode(CASE n WHEN 1 THEN '610062' ELSE '610063' END,'hex')),
+              CASE n WHEN 1 THEN gql.pack_exact_scalar(1.00) ELSE gql.pack_property_scalar(1::float8) END,
+              CASE n WHEN 1 THEN gql.pack_exact_scalar(0.1) ELSE gql.pack_property_scalar(0.1::float8) END])
+    FROM ranked;
+
+    body := 'SELECT DISTINCT CASE WHEN TRUE THEN
+                 CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE 0e0 END AS x
+             FROM CURRENT_GRAPH MATCH (n:DistinctPair)';
+    q := 'RETURN EXISTS { '||body||' ORDER BY x OFFSET 1 LIMIT 1 } AS hit';
+    ASSERT (SELECT NOT hit FROM gql.request(q) t(hit boolean));
+    ASSERT (SELECT hit FROM gql.request(replace(q, 'THEN n.s', 'THEN n.u')) t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'THEN n.s', 'THEN n.number_value')) t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'THEN n.s', 'THEN n.missing')) t(hit boolean));
+
+    body := replace(body, 'THEN n.s', 'THEN n.u')||' WHERE n.a<=p.a OFFSET 1';
+    ASSERT (SELECT NOT hit FROM gql.request(
+        'MATCH (p:DistinctPair) WHERE p.a=7 RETURN EXISTS { '||body||' } AS hit') t(hit boolean));
+    ASSERT (SELECT hit FROM gql.request(
+        'MATCH (p:DistinctPair) WHERE p.a=8 RETURN EXISTS { '||body||' } AS hit') t(hit boolean));
+
+    q := 'RETURN EXISTS { SELECT DISTINCT CASE WHEN n.a=7 THEN
+              CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE TRUE END AS x
+          FROM CURRENT_GRAPH MATCH (n:DistinctPair) LIMIT 0 } AS hit';
+    BEGIN
+        PERFORM FROM gql.request(q) t(hit boolean);
+        RAISE EXCEPTION 'the terminal page bypassed comparison of incompatible DISTINCT values';
+    EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+    END;
+
+    body := 'SELECT DISTINCT CASE
+                 WHEN n.a=7 THEN CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END
+                 WHEN n.a=8 THEN TRUE ELSE CASE WHEN TRUE THEN 1/0 WHEN FALSE THEN n.s ELSE TRUE END END AS x
+             FROM CURRENT_GRAPH MATCH (n:DistinctCase) LIMIT 0';
+    BEGIN
+        PERFORM FROM gql.request('RETURN EXISTS { '||body||' } AS hit') t(hit boolean);
+        RAISE EXCEPTION 'DISTINCT compared projected values before the last projection error';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    body := replace(body, 'n:DistinctCase', 'n:MissingTag');
+    ASSERT (SELECT NOT hit FROM gql.request('RETURN EXISTS { '||body||' } AS hit') t(hit boolean));
+    BEGIN
+        PERFORM FROM gql.request('RETURN EXISTS { '||replace(body, 'WHEN TRUE THEN 1/0', 'WHEN 1 THEN 1/0')||
+                                 ' } AS hit') t(hit boolean);
+        RAISE EXCEPTION 'empty DISTINCT result bypassed the static nested CASE condition';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'GQL Boolean expressions require Boolean operands';
+    END;
+END $select_distinct_exists_frame$;
+
+-- §22.12. Different leading integer keys do not hide incomparable
+-- values in the later framed key. Finish both projections first.
+DO $select_distinct_exists_pair$
+DECLARE
+    body text;
+    q text;
+BEGIN
+    body := 'SELECT DISTINCT CAST(7 AS INT) AS k, CASE WHEN TRUE THEN
+                 CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE 0e0 END AS x
+             FROM CURRENT_GRAPH MATCH (n:DistinctPair)';
+    q := 'RETURN EXISTS { '||body||' ORDER BY x,k OFFSET 1 LIMIT 1 } AS hit';
+    ASSERT (SELECT NOT hit FROM gql.request(q) t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, '7 AS INT', '7 AS INT64')) t(hit boolean));
+    ASSERT (SELECT hit FROM gql.request(replace(q, 'THEN n.s', 'THEN n.u')) t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'THEN n.s', 'THEN n.number_value')) t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'THEN n.s', 'THEN n.missing')) t(hit boolean));
+    ASSERT (SELECT hit FROM gql.request(replace(q, 'CAST(7 AS INT)', 'CAST(n.a AS INT)')) t(hit boolean));
+
+    body := replace(body, 'CAST(7 AS INT)', 'CAST(n.a AS INT)')||' WHERE n.a<=p.a OFFSET 1';
+    ASSERT (SELECT NOT hit FROM gql.request(
+        'MATCH (p:DistinctPair) WHERE p.a=7 RETURN EXISTS { '||body||' } AS hit') t(hit boolean));
+    ASSERT (SELECT hit FROM gql.request(
+        'MATCH (p:DistinctPair) WHERE p.a=8 RETURN EXISTS { '||body||' } AS hit') t(hit boolean));
+
+    q := 'RETURN EXISTS { SELECT DISTINCT CAST(n.a AS INT) AS k, CASE WHEN n.a=7 THEN
+              CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE TRUE END AS x
+          FROM CURRENT_GRAPH MATCH (n:DistinctPair) LIMIT 0 } AS hit';
+    BEGIN
+        PERFORM FROM gql.request(q) t(hit boolean);
+        RAISE EXCEPTION 'different leading keys masked incomparable values in the second column';
+    EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+    END;
+
+    body := 'SELECT DISTINCT CAST(n.a AS INT) AS k, CASE
+                 WHEN n.a=7 THEN CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END
+                 WHEN n.a=8 THEN TRUE ELSE CASE WHEN TRUE THEN 1/0 WHEN FALSE THEN n.s ELSE TRUE END END AS x
+             FROM CURRENT_GRAPH MATCH (n:DistinctCase) ORDER BY k LIMIT 1';
+    BEGIN
+        PERFORM FROM gql.request('RETURN EXISTS { '||body||' } AS hit') t(hit boolean);
+        RAISE EXCEPTION 'the second-column domain diagnostic hid a later projection error';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    body := replace(body, 'n:DistinctCase', 'n:MissingTag');
+    ASSERT (SELECT NOT hit FROM gql.request('RETURN EXISTS { '||body||' } AS hit') t(hit boolean));
+    BEGIN
+        PERFORM FROM gql.request('RETURN EXISTS { '||replace(body, 'WHEN TRUE THEN 1/0', 'WHEN 1 THEN 1/0')||
+                                 ' } AS hit') t(hit boolean);
+        RAISE EXCEPTION 'empty DISTINCT input bypassed validation of the second result column';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'GQL Boolean expressions require Boolean operands';
+    END;
+END $select_distinct_exists_pair$;
+
+-- §22.12. Check each materialized projection, regardless of the number
+-- or position of other columns. Pagination follows both projection
+-- and DISTINCT, including when there are no witnesses.
+DO $select_distinct_exists_columns$
+DECLARE
+    k constant text := 'CAST(n.a AS INT) AS k';
+    frame_x constant text := 'CASE WHEN TRUE THEN
+        CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE 0e0 END AS x';
+    frame_y constant text := 'CASE WHEN TRUE THEN
+        CASE WHEN TRUE THEN n.number_value WHEN FALSE THEN FALSE ELSE 1+1 END ELSE 0e0 END AS y';
+    mixed constant text := 'CASE WHEN n.a=7 THEN
+        CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE TRUE END AS y';
+    projection text;
+    q text;
+BEGIN
+    FOREACH projection IN ARRAY ARRAY[
+        frame_x||', CAST(7 AS INT64) AS k',
+        frame_x||', CAST(7 AS INT64) AS k, '||frame_y,
+        frame_y||', '||frame_x||', CAST(7 AS INT64) AS k',
+        'CAST(7 AS INT64) AS k, '||frame_y||', '||frame_x
+    ] LOOP
+        q := 'RETURN EXISTS { SELECT DISTINCT '||projection||'
+                FROM CURRENT_GRAPH MATCH (n:DistinctPair) ORDER BY x,k OFFSET 1 } AS hit';
+        ASSERT (SELECT NOT hit FROM gql.request(q) t(hit boolean)), projection;
+        ASSERT (SELECT hit FROM gql.request(replace(q, 'THEN n.s', 'THEN n.u')) t(hit boolean)), projection;
+        ASSERT (SELECT hit FROM gql.request(replace(q, '7 AS INT64', 'n.a AS INT64')) t(hit boolean)), projection;
+    END LOOP;
+
+    q := 'SELECT DISTINCT '||frame_x||', '||k||', '||frame_y||'
+          FROM CURRENT_GRAPH MATCH (n:DistinctPair) WHERE n.a<=p.a OFFSET 1';
+    ASSERT (SELECT NOT hit FROM gql.request('MATCH (p:DistinctPair) WHERE p.a=7
+        RETURN EXISTS { '||q||' } AS hit') t(hit boolean));
+    ASSERT (SELECT hit FROM gql.request('MATCH (p:DistinctPair) WHERE p.a=8
+        RETURN EXISTS { '||q||' } AS hit') t(hit boolean));
+
+    FOREACH projection IN ARRAY ARRAY[
+        mixed||', '||k||', '||frame_x,
+        k||', '||mixed||', '||frame_x,
+        k||', '||frame_x||', '||mixed
+    ] LOOP
+        q := 'RETURN EXISTS { SELECT DISTINCT '||projection||'
+                FROM CURRENT_GRAPH MATCH (n:DistinctPair) LIMIT 0 } AS hit';
+        BEGIN
+            PERFORM FROM gql.request(q) t(hit boolean);
+            RAISE EXCEPTION 'incomparable DISTINCT column was skipped in %',projection;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+        ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'n:DistinctPair', 'n:MissingTag')) t(hit boolean));
+    END LOOP;
+
+    q := 'RETURN EXISTS { SELECT DISTINCT '||mixed||', '||k||',
+        CAST(CASE WHEN n.a=9 THEN 1/0 ELSE 1 END AS INT) AS x
+        FROM CURRENT_GRAPH MATCH (n:DistinctCase) LIMIT 0 } AS hit';
+    BEGIN
+        PERFORM FROM gql.request(q) t(hit boolean);
+        RAISE EXCEPTION 'an earlier DISTINCT domain hid a later projection error';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+END $select_distinct_exists_columns$;
+
+-- §§19.3, 22.12. Native keys use their static comparison domains.
+-- A zoned time compares by instant while retaining its stored offset.
+DO $select_distinct_exists_native$
+DECLARE
+    frame constant text := 'CASE WHEN TRUE THEN
+        CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END ELSE 0e0 END AS x';
+    test record;
+    q text;
+BEGIN
+    FOR test IN SELECT * FROM (VALUES
+        ('TRUE', 'NOT FALSE', 'FALSE'),
+        ('1.0000', '1.00', '1.0000000000000000000001'),
+        ('-0e0', '0e0', '1e-300'),
+        ($v$DATE '2025-12-31'$v$, $v$DATE '2025-12-31'$v$, $v$DATE '2026-01-01'$v$),
+        ($v$LOCAL TIME '12:00:00'$v$, $v$LOCAL TIME '12:00:00.000000'$v$, $v$LOCAL TIME '12:00:00.000001'$v$),
+        ($v$LOCAL DATETIME '2025-12-31T23:00:00'$v$, $v$LOCAL DATETIME '2025-12-31T23:00:00.000000'$v$,
+                                                   $v$LOCAL DATETIME '2025-12-31T23:00:00.000001'$v$),
+        ($v$ZONED TIME '12:00:00.000001+01:00'$v$, $v$ZONED TIME '11:00:00.000001+00:00'$v$,
+                                                 $v$ZONED TIME '11:00:00.000002+00:00'$v$),
+        ($v$ZONED DATETIME '2025-12-31T23:30:00-02:00'$v$, $v$ZONED DATETIME '2026-01-01T01:30:00+00:00'$v$,
+                                                         $v$ZONED DATETIME '2026-01-01T01:30:01+00:00'$v$)
+    ) AS t(first_key, same_key, other_key) LOOP
+        q := 'RETURN EXISTS { SELECT DISTINCT CASE WHEN n.a=7 THEN %s ELSE %s END AS k, '||frame||'
+              FROM CURRENT_GRAPH MATCH (n:DistinctPair) ORDER BY k,x OFFSET 1 } AS hit';
+        ASSERT (SELECT NOT hit FROM gql.request(format(q, test.first_key, test.same_key)) t(hit boolean)), test.first_key;
+        ASSERT (SELECT hit FROM gql.request(format(q, test.first_key, test.other_key)) t(hit boolean)), test.first_key;
+        q := 'RETURN EXISTS { SELECT DISTINCT '||frame||', CASE WHEN n.a=%s THEN %s END AS k,
+              -0e0 AS f FROM CURRENT_GRAPH MATCH (n:DistinctPair) ORDER BY x,k,f OFFSET 1 } AS hit';
+        ASSERT (SELECT NOT hit FROM gql.request(format(q, 9, test.first_key)) t(hit boolean)), test.first_key;
+        ASSERT (SELECT hit FROM gql.request(format(q, 7, test.first_key)) t(hit boolean)), test.first_key;
+    END LOOP;
+
+    q := $q$RETURN EXISTS { SELECT DISTINCT CASE WHEN n.a=7 THEN ZONED TIME '23:30:00-01:00'
+                  ELSE ZONED TIME '00:30:00+00:00' END AS k
+            FROM CURRENT_GRAPH MATCH (n:DistinctPair) ORDER BY k OFFSET 1 } AS hit$q$;
+    ASSERT (SELECT hit FROM gql.request(q) t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, '23:30:00-01:00', '01:30:00+01:00')) t(hit boolean));
+    q := replace(replace(q, 'CASE WHEN', 'CAST(CASE WHEN'), 'END AS k', 'END AS ZONED TIME) AS k');
+    ASSERT (SELECT hit FROM gql.request(q) t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, '23:30:00-01:00', '01:30:00+01:00')) t(hit boolean));
+
+    q := 'RETURN EXISTS { SELECT DISTINCT n.a=7 AS k, CASE WHEN n.a=7 THEN
+                  CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END
+                  ELSE TRUE END AS x, 1.0 AS d, 0e0 AS f
+            FROM CURRENT_GRAPH MATCH (n:DistinctPair) LIMIT 0 } AS hit';
+    BEGIN
+        PERFORM FROM gql.request(q) t(hit boolean);
+        RAISE EXCEPTION 'native keys concealed incomparable framed values';
+    EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+    END;
+    q := replace(q, '0e0 AS f', 'CASE WHEN n.a=9 THEN CAST(1/0 AS FLOAT) ELSE 0e0 END AS f');
+    q := replace(q, 'n:DistinctPair', 'n:DistinctCase');
+    BEGIN
+        PERFORM FROM gql.request(q) t(hit boolean);
+        RAISE EXCEPTION 'a DISTINCT comparison preceded the last projection error';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'n:DistinctCase', 'n:MissingTag')) t(hit boolean));
+END $select_distinct_exists_native$;
+
+-- §§4.15.3–4 and 22.12. Compare shared positions and names after
+-- projecting the entire table, even when an earlier key differs.
+DO $select_distinct_exists_structures$
+DECLARE
+    item record;
+    q text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('[n.number_value,NULL]', false),
+        ('[n.small_value,NULL]', true),
+        ('CASE WHEN n.a=7 THEN [1.00,NULL] ELSE [1.000,NULL] END', false),
+        ('CASE WHEN n.a=7 THEN [-0e0] ELSE [0e0] END', false),
+        ('[n.s]', false),
+        ('[n.u]', true),
+        ('{a:{b:[n.small_value,NULL]},c:NULL}', true),
+        ('CASE WHEN n.a=7 THEN {a:[n.number_value],b:NULL} ELSE {b:NULL,a:[n.number_value]} END', false),
+        ('CASE WHEN n.a=7 THEN [n.number_value] ELSE [n.number_value,NULL] END', true),
+        ('CASE WHEN n.a=7 THEN [NULL] END', true),
+        ('CASE WHEN n.a=9 THEN [NULL] END', false),
+        ('CASE WHEN n.a=7 THEN [] ELSE [NULL] END', true),
+        ('CASE WHEN n.a=7 THEN [n.s] ELSE [] END', true)
+    ) t(e, distinct_values) LOOP
+        q := 'RETURN EXISTS { SELECT DISTINCT '||item.e||' AS v, TRUE AS b
+                  FROM CURRENT_GRAPH MATCH (n:DistinctPair) ORDER BY b,v OFFSET 1 } AS hit';
+        ASSERT (SELECT hit=item.distinct_values FROM gql.request(q) t(hit boolean)), item.e;
+        ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'n:DistinctPair', 'n:MissingTag')) t(hit boolean)), item.e;
+    END LOOP;
+
+    ASSERT (SELECT hit FROM gql.request('RETURN EXISTS {
+        SELECT DISTINCT CASE WHEN n.a=7 THEN [n.number_value] ELSE [1/0] END AS v, TRUE AS b
+        FROM CURRENT_GRAPH MATCH (n:DistinctPair) WHERE n.a=7 } AS hit') t(hit boolean));
+    q := 'RETURN EXISTS { SELECT DISTINCT [n.number_value] AS a, {b:[n.small_value]} AS b,
+        CASE WHEN TRUE THEN CASE WHEN TRUE THEN n.s WHEN FALSE THEN FALSE ELSE 1+1 END END AS c
+        FROM CURRENT_GRAPH MATCH (n:DistinctPair) ORDER BY c,a,b OFFSET 1 } AS hit';
+    ASSERT (SELECT hit FROM gql.request(q) t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'n.small_value', 'n.number_value')) t(hit boolean));
+
+    FOR item IN SELECT * FROM (VALUES
+        ('[CASE WHEN n.a=7 THEN n.s ELSE n.a END]'),
+        ('CASE WHEN n.a=7 THEN [n.s] ELSE [n.a,n.a] END'),
+        ('CASE WHEN n.a=7 THEN {a:[n.s]} ELSE {a:[n.a,n.a]} END'),
+        ('{a:{b:[CASE WHEN n.a=7 THEN n.s ELSE n.a END]},c:NULL}')
+    ) t(e) LOOP
+        q := 'RETURN EXISTS { SELECT DISTINCT CAST(n.a AS INT) AS k, '||item.e||' AS v
+                  FROM CURRENT_GRAPH MATCH (n:DistinctPair) LIMIT 0 } AS hit';
+        BEGIN
+            PERFORM FROM gql.request(q) t(hit boolean);
+            RAISE EXCEPTION 'incomparable values were allowed in %', item.e;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+    END LOOP;
+
+    q := 'RETURN EXISTS { SELECT DISTINCT {a:[CASE WHEN n.a=7 THEN n.s ELSE n.a END]} AS v,
+                  CASE WHEN n.a=9 THEN CAST(1/0 AS FLOAT) ELSE 0e0 END AS f
+              FROM CURRENT_GRAPH MATCH (n:DistinctCase) LIMIT 0 } AS hit';
+    BEGIN
+        PERFORM FROM gql.request(q) t(hit boolean);
+        RAISE EXCEPTION 'DISTINCT comparison preceded the last projection error';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+END $select_distinct_exists_structures$;
+
+-- §§19.3 and 22.12. Compare each instant and fixed-domain referent
+-- of a constructor from the values materialized before DISTINCT.
+DO $select_distinct_exists_typed_leaves$
+DECLARE
+    item record;
+    q text;
+    clock constant text := $v$CASE WHEN n.a=7 THEN ZONED TIME '12:00:00.000001+01:00'
+                         ELSE ZONED TIME '11:00:00.000001+00:00' END$v$;
+    instant constant text := $v$CASE WHEN n.a=7 THEN ZONED DATETIME '2025-12-31T23:30:00-02:00'
+                           ELSE ZONED DATETIME '2026-01-01T01:30:00+00:00' END$v$;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ($v$[CASE WHEN n.a=7 THEN DATE '2025-12-31' ELSE DATE '2025-12-31' END, NULL]$v$, false),
+        ($v$[CASE WHEN n.a=7 THEN DATE '2025-12-31' ELSE DATE '2026-01-01' END, NULL]$v$, true),
+        ($v$[CASE WHEN n.a=9 THEN LOCAL TIME '12:00:00' END]$v$, false),
+        ($v$[CASE WHEN n.a=7 THEN LOCAL TIME '12:00:00' END]$v$, true),
+        ($v${a:{d:CASE WHEN n.a=7 THEN LOCAL DATETIME '2025-12-31T01:00:00'
+                       ELSE LOCAL DATETIME '2025-12-31T01:00:00.000001' END},b:NULL}$v$, true),
+        ('{a:['||clock||'],b:n.s}', false),
+        ('{a:['||clock||'],b:n.u}', true),
+        ('[['||instant||'],[NULL]]', false),
+        ('{a:['||clock||'],b:['||instant||']}', false),
+        ('{a:[n],b:['||instant||']}', true)
+    ) t(e, distinct_values) LOOP
+        q := 'RETURN EXISTS { SELECT DISTINCT TRUE AS b, '||item.e||' AS v
+                  FROM CURRENT_GRAPH MATCH (n:DistinctPair) ORDER BY v,b OFFSET 1 } AS hit';
+        ASSERT (SELECT hit=item.distinct_values FROM gql.request(q) t(hit boolean)), item.e;
+        ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'n:DistinctPair', 'n:MissingTag')) t(hit boolean)), item.e;
+    END LOOP;
+
+    q := 'RETURN EXISTS { SELECT DISTINCT {r:[p],d:['||instant||'],s:n.s} AS v
+              FROM CURRENT_GRAPH MATCH (n:DistinctPair) OFFSET 1 } AS hit';
+    ASSERT (SELECT NOT hit FROM gql.request('MATCH (p:DistinctPair) WHERE p.a=7 '||q) t(hit boolean));
+    ASSERT (SELECT hit FROM gql.request('MATCH (p:DistinctPair) WHERE p.a=7 '||replace(q, 'r:[p]', 'r:[n]')) t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request('OPTIONAL MATCH (p:MissingTag) '||q) t(hit boolean));
+
+    PERFORM gql.request('MATCH (n:DistinctPair) WHERE n.a=7
+        INSERT (n)-[:DistinctRef]->(:DistinctRefNode), (n)-[:DistinctRef]->(:DistinctRefNode)');
+    q := 'RETURN EXISTS { SELECT DISTINCT {r:[e],d:['||instant||'],s:n.s} AS v
+              FROM CURRENT_GRAPH MATCH (n:DistinctPair)-[e:DistinctRef]->(:DistinctRefNode) OFFSET 1 } AS hit';
+    ASSERT (SELECT hit FROM gql.request(q) t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'r:[e]', 'r:[n]')) t(hit boolean));
+
+    q := 'RETURN EXISTS { SELECT DISTINCT CAST(n.a AS INT) AS k,
+              {r:[n],d:['||clock||'],s:CASE WHEN n.a=7 THEN n.s ELSE n.a END} AS v
+              FROM CURRENT_GRAPH MATCH (n:DistinctPair) LIMIT 0 } AS hit';
+    BEGIN
+        PERFORM FROM gql.request(q) t(hit boolean);
+        RAISE EXCEPTION 'an incomparable sibling of a reference and a time was accepted';
+    EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+    END;
+    q := replace(q, ' AS v',
+        ' AS v, CASE WHEN n.a=9 THEN CAST(1/0 AS FLOAT) ELSE 0e0 END AS f');
+    q := replace(q, 'n:DistinctPair', 'n:DistinctCase');
+    BEGIN
+        PERFORM FROM gql.request(q) t(hit boolean);
+        RAISE EXCEPTION 'DISTINCT reported a comparison error before completing projection';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'n:DistinctCase', 'n:MissingTag')) t(hit boolean));
+END $select_distinct_exists_typed_leaves$;
+
+-- §§4.15.3 and 22.12. Validate common positions on the original
+-- structured values, then convert the selected representatives to JSONB.
+DO $structured_distinct_publication$
+DECLARE
+    syntax record;
+    item record;
+    q text;
+BEGIN
+    FOR syntax IN SELECT * FROM (VALUES
+        ('SELECT DISTINCT ', ' AS v FROM CURRENT_GRAPH MATCH (n:DistinctPair)', ''),
+        ('MATCH (n:DistinctPair) RETURN DISTINCT ', ' AS v', ''),
+        ('SELECT DISTINCT ', ' AS v FROM CURRENT_GRAPH MATCH (n:DistinctPair)', ' ORDER BY v'),
+        ('MATCH (n:DistinctPair) RETURN DISTINCT ', ' AS v', ' ORDER BY v')
+    ) t(prefix, suffix, ordering) LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('CASE WHEN n.a=7 THEN [n.s] ELSE [n.a,n.a] END'),
+            ('CASE WHEN n.a=7 THEN {a:[n.s]} ELSE {a:[n.a,n.a]} END')
+        ) t(expr) LOOP
+            q := syntax.prefix||item.expr||syntax.suffix||syntax.ordering||' LIMIT 0';
+            BEGIN
+                PERFORM FROM gql.request(q) t(v jsonb);
+                RAISE EXCEPTION 'incomparable common position was not checked in %', q;
+            EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+            END;
+        END LOOP;
+        q := syntax.prefix||'[n.small_value]'||syntax.suffix||syntax.ordering;
+        ASSERT (SELECT count(*)=2 AND bool_and(v='[0.1]'::jsonb)
+                FROM gql.request(q) t(v jsonb)), q;
+        q := syntax.prefix||'[n.number_value]'||syntax.suffix||syntax.ordering;
+        ASSERT (SELECT count(*)=1 AND bool_and(v='[1]'::jsonb)
+                FROM gql.request(q) t(v jsonb)), q;
+        q := syntax.prefix||'CASE WHEN n.a=7 THEN [] ELSE [NULL] END'||syntax.suffix||syntax.ordering;
+        ASSERT (SELECT count(*)=2 AND count(*) FILTER (WHERE v='[]'::jsonb)=1
+                AND count(*) FILTER (WHERE v='[null]'::jsonb)=1
+                FROM gql.request(q) t(v jsonb)), q;
+    END LOOP;
+END $structured_distinct_publication$;
+
+DO $structured_result_order$
+DECLARE
+    syntax record;
+    q text;
+    images jsonb[];
+BEGIN
+    FOR syntax IN SELECT * FROM (VALUES
+        ('SELECT ', ' AS v FROM CURRENT_GRAPH MATCH (n:DistinctPair)'),
+        ('MATCH (n:DistinctPair) RETURN ', ' AS v')
+    ) t(prefix, suffix) LOOP
+        q := syntax.prefix||'CASE WHEN n.a=7 THEN [n.s] ELSE [n.a,n.a] END'||
+             syntax.suffix||' ORDER BY v LIMIT 0';
+        BEGIN
+            PERFORM FROM gql.request(q) t(v jsonb);
+            RAISE EXCEPTION 'incomparable sort positions were not checked in %', q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+        q := syntax.prefix||'CASE WHEN n.a=7 THEN [n.a] ELSE [n.a,n.a] END'||syntax.suffix;
+        SELECT ARRAY(SELECT v FROM gql.request(q||' ORDER BY v DESC') t(v jsonb)) INTO images;
+        ASSERT images=ARRAY['[8,8]'::jsonb,'[7]'::jsonb], q;
+        ASSERT (SELECT v='[7]'::jsonb FROM gql.request(q||' ORDER BY v DESC OFFSET 1 LIMIT 1') t(v jsonb)), q;
+    END LOOP;
+END $structured_result_order$;
+
+SET LOCAL client_min_messages = warning;
+\set VERBOSITY sqlstate
+\echo two reached constructors on each of two qualified rows
+DO $select_distinct_exists_typed_warnings$
+DECLARE
+    q constant text := $q$RETURN EXISTS { SELECT DISTINCT
+        {r:[n],d:CASE WHEN CAST(X'4142' AS VARBINARY(1))=X'41' THEN DATE '2025-12-31'
+                     ELSE DATE '2026-01-01' END} AS d,
+        [CASE WHEN CAST(X'4243' AS VARBINARY(1))=X'42' THEN ZONED TIME '11:00:00+00:00'
+              ELSE ZONED TIME '12:00:00+01:00' END] AS t
+        FROM CURRENT_GRAPH MATCH (n:DistinctPair) LIMIT 0 } AS hit$q$;
+BEGIN
+    ASSERT (SELECT NOT hit FROM gql.request(q) t(hit boolean));
+    ASSERT (SELECT NOT hit FROM gql.request(replace(q, 'n:DistinctPair', 'n:MissingTag')) t(hit boolean));
+END $select_distinct_exists_typed_warnings$;
+
+-- §§14.11 and 14.12. Keep warnings from constant constructors attached
+-- to each selected row even when DISTINCT or sorting precedes LIMIT 0.
+\echo one constructor on each of two qualified rows in four comparison routes
+DO $structured_comparison_warnings$
+DECLARE
+    item record;
+    expr constant text := $expr$[CASE WHEN CAST(X'4142' AS VARBINARY(1))=X'41' THEN 1 ELSE 2 END]$expr$;
+    q text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('SELECT DISTINCT ', ' AS v FROM CURRENT_GRAPH MATCH (n:DistinctPair)'),
+        ('MATCH (n:DistinctPair) RETURN DISTINCT ', ' AS v'),
+        ('SELECT ', ' AS v FROM CURRENT_GRAPH MATCH (n:DistinctPair) ORDER BY v'),
+        ('MATCH (n:DistinctPair) RETURN ', ' AS v ORDER BY v')
+    ) t(prefix, suffix) LOOP
+        q := item.prefix||expr||item.suffix||' LIMIT 0';
+        ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v jsonb));
+        q := replace(q,'n:DistinctPair','n:MissingTag');
+        ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v jsonb));
+    END LOOP;
+END $structured_comparison_warnings$;
+\set VERBOSITY default
+SET LOCAL client_min_messages = error;
+ROLLBACK;
+
+-- §20.21 SR 1–3, GR 1, 3, 5–6 and §4.14.4. Only open inputs
+-- require candidate selection. An integral arithmetic result still has
+-- the range and scale determined by its operator. No optional syntax.
+BEGIN;
+DO $arithmetic_candidates$
+DECLARE
+    item record;
+    nterms integer;
+    wrapped boolean;
+    q text;
+    body text;
+    detail text;
+    err text;
+    value numeric;
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+    choice constant text := 'CASE '||repeat('WHEN FALSE THEN 0 ',520)||'WHEN n.b THEN ';
+    units constant text := '(n.i/n.i)'||repeat('*(n.i/n.i)',15);
+    overflowed constant text := units||'*(n.i/n.i)';
+BEGIN
+    WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
+    INSERT INTO type_resolution.nodes(id,labels,properties)
+    SELECT id, ARRAY['Numbers'], gql.pack_property_map(
+        ARRAY['i','d','u','p','x','y','w','f','hi','lo','b','z','s'], ARRAY[
+        gql.pack_property_scalar(7),gql.pack_exact_scalar(7.250),gql.pack_exact_scalar(7.000),
+        gql.pack_exact_scalar(2147483648.000),gql.pack_exact_scalar(-2147483648.000),
+        gql.pack_exact_scalar(-9223372036854775808.000),gql.pack_exact_scalar(9223372036854775808.000),
+        gql.pack_property_scalar(1::float8),gql.pack_property_scalar(1e308::float8),
+        gql.pack_property_scalar(5e-324::float8),gql.pack_property_scalar(true),gql.pack_property_scalar(0),
+        gql.pack_property_scalar(convert_to('x','UTF8'))])
+    FROM ids;
+    FOREACH nterms IN ARRAY ARRAY[1,520] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('n.u'||repeat('+n.u',nterms),7*(1+nterms),0),
+            ('n.d*4'||repeat('*1',nterms),29,3),
+            ('n.d-n.d'||repeat('+n.u',nterms),7*nterms,3),
+            ('n.i/n.i'||repeat('+1',nterms),1+nterms,1000),
+            ('1'||repeat('+n.i/n.i',nterms),1+nterms,1000),
+            ('-(n.x'||repeat('+n.z',nterms)||')',2147483648,0),
+            ('-(n.y'||repeat('*1',nterms)||')',9223372036854775808,0)
+        ) t(expr,want,digits) LOOP
+            q := prefix||item.expr||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),left(q,80);
+            SELECT (gql.unpack_numeric_scalar(v)).exact INTO STRICT value
+                FROM gql.request(q) t(v gql.property_scalar);
+            ASSERT value=item.want AND scale(value)=item.digits,left(q,80);
+        END LOOP;
+    END LOOP;
+    FOREACH wrapped IN ARRAY ARRAY[false,true] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('-(-n.p)',2147483648,0),('-(+(-n.w))',9223372036854775808,3),
+            ('-n.w*1',-9223372036854775808,3),('-(n.x+0)',2147483648,0),
+            ('-(n.y-0)',9223372036854775808,0),('n.d*(n.i/n.i)',7.25,1003),
+            ('(n.i/n.i)*n.d',7.25,1003),('-(n.d*4)',-29,3),(units,1,16000)
+        ) t(expr,want,digits) LOOP
+            body := CASE WHEN wrapped THEN choice||item.expr||' ELSE 0 END' ELSE item.expr END;
+            q := prefix||body||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),left(q,80);
+            SELECT (gql.unpack_numeric_scalar(v)).exact INTO STRICT value
+                FROM gql.request(q) t(v gql.property_scalar);
+            ASSERT value=item.want AND scale(value)=item.digits,item.expr;
+        END LOOP;
+        FOR item IN SELECT * FROM (VALUES
+            ('-n.x','22003'),('-(+n.y)','22003'),('n.m*(-n.x)','22003'),
+            ('n.hi*n.hi','22003'),('n.m+n.lo/2','22003'),(overflowed,'22003'),
+            ('-n.x*n.m',NULL),('n.hi*n.hi+n.m',NULL),('n.lo/2*n.m',NULL),(overflowed||'*n.m',NULL),
+            ('n.b*n.m',NULL),('n.b*n.i','22G03'),('n.i/n.i+n.b','22G03'),('n.m+n.i/n.z','22012')
+        ) t(expr,state) LOOP
+            body := CASE WHEN wrapped THEN choice||item.expr||' ELSE 0 END' ELSE item.expr END;
+            q := prefix||body||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),left(q,80);
+            BEGIN
+                ASSERT (SELECT v IS NULL FROM gql.request(q) t(v gql.property_scalar)),item.expr;
+                ASSERT item.state IS NULL,item.expr;
+            EXCEPTION WHEN SQLSTATE '22G03' OR numeric_value_out_of_range OR division_by_zero THEN
+                GET STACKED DIAGNOSTICS err = RETURNED_SQLSTATE, detail = PG_EXCEPTION_DETAIL;
+                ASSERT err=item.state AND detail='Status: error: data exception - '||
+                    CASE err WHEN '22012' THEN 'division by zero' WHEN '22G03' THEN 'invalid value type'
+                         ELSE 'numeric value out of range' END,item.expr||' '||err;
+            END;
+        END LOOP;
+    END LOOP;
+END $arithmetic_candidates$;
+
+-- §4.17.3 and §22.10 GR 4 b i. A dynamic source can rule out
+-- a whole destination even after an earlier field has overflowed.
+-- Check both the scalar frame and the tree with a temporal sibling.
+SAVEPOINT dynamic_target_filters;
+DO $dynamic_target_filters$
+DECLARE
+    item record;
+    q text;
+    state text;
+    hit boolean;
+    prefix constant text := 'MATCH (n:Assign) LET x TYPED ';
+BEGIN
+    WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
+    INSERT INTO type_resolution.nodes(id,labels,properties)
+    SELECT id, ARRAY['Assign'], gql.pack_property_map(ARRAY['i','s','b','f','u'],ARRAY[
+        gql.pack_exact_scalar(128.000),gql.pack_property_scalar(convert_to('ab','UTF8')),
+        gql.pack_property_scalar(true),gql.pack_property_scalar(1.25::float8),
+        gql.pack_property_scalar(decode('610062','hex'))])
+    FROM ids;
+    -- The public carrier is unchanged, including an embedded NUL.
+    ASSERT (SELECT v::text=gql.pack_property_scalar(true)::text FROM gql.request(
+        prefix||'BOOLEAN = n.b RETURN x AS v') t(v gql.property_scalar));
+    ASSERT (SELECT v::text=gql.pack_property_scalar(decode('610062','hex'))::text FROM gql.request(
+        prefix||'STRING = n.u RETURN x AS v') t(v gql.property_scalar));
+    FOR item IN SELECT * FROM (VALUES
+        ('BOOLEAN','n.i','22G03'), ('BOOLEAN','n.s','22G03'),
+        ('STRING','n.i','22G03'), ('STRING','n.b','22G03'),
+        ('BOOLEAN|INT8','n.i','22003'),
+        ('LIST<BOOLEAN>|LIST<INT8>','[n.i]','22003'),
+        ('LIST<INT8>|LIST<BOOLEAN>','[n.f]','22003'),
+        ('LIST<BOOLEAN>|LIST<UINT8>','[-n.i]','22003'),
+        ('LIST<BOOLEAN>|LIST<UINT8>','[n.s]','22G03'),
+        ('LIST<RECORD {a INT8}>|LIST<RECORD {a CHAR(1)}>','[{a:n.s}]','22001'),
+        ('RECORD {a INT8,b BOOLEAN}|RECORD {a INT16,b CHAR(1)}','{a:n.i,b:n.s}','22001'),
+        ('RECORD {a INT8,b BOOLEAN}|RECORD {a INT16,b FLOAT}','{a:n.i,b:n.s}','22G03'),
+        ('RECORD {a INT8,b CHAR(1)}|RECORD {a INT16,b BOOLEAN}','{a:n.i,b:n.s}','22003'),
+        ('RECORD {a BOOLEAN,d DATE}|RECORD {a INT8,d DATE}', '{a:n.i,d:DATE ''2020-01-01''}','22003'),
+        ('RECORD {a INT8,b BOOLEAN,d DATE}|RECORD {a INT16,b CHAR(1),d DATE}',
+         '{a:n.i,b:n.s,d:DATE ''2020-01-01''}','22001')
+    ) t(target,src,err) LOOP
+        q := prefix||item.target||' = '||item.src||' RETURN x IS NOT NULL AS v';
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'incorrectly assigned %',q;
+        EXCEPTION WHEN SQLSTATE '22G03' OR numeric_value_out_of_range OR string_data_right_truncation THEN
+            GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE;
+            ASSERT state=item.err,q||' '||state;
+        END;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'BOOLEAN = n.b RETURN x IS TRUE',
+        'STRING = n.s RETURN x=''ab''',
+        'STRING = n.u RETURN CHAR_LENGTH(x)=3',
+        'BOOLEAN = n.m RETURN x IS NULL',
+        'STRING = n.m RETURN x IS NULL',
+        'LIST<BOOLEAN>|LIST<UINT8> = [n.i] RETURN x IS TYPED LIST<UINT8>',
+        'LIST<INT8>|LIST<BOOLEAN> = [-n.i] RETURN x IS TYPED LIST<INT8>',
+        'LIST<BOOLEAN>|LIST<INT8>|LIST<FLOAT> = [n.f] RETURN x IS TYPED LIST<FLOAT>',
+        'RECORD {a INT8,b BOOLEAN}|RECORD {a INT16,b STRING} = {a:n.i,b:n.s}
+              RETURN x IS TYPED RECORD {a INT16,b STRING}',
+        'RECORD {a INT8,d DATE}|RECORD {a FLOAT,d DATE} = {a:n.i,d:DATE ''2020-01-01''}
+              RETURN x IS TYPED RECORD {a FLOAT,d DATE}'
+    ] LOOP
+        SELECT v INTO STRICT hit FROM gql.request(prefix||q||' AS v') t(v boolean);
+        ASSERT hit,q;
+    END LOOP;
+    -- A checked assignment must remain usable by an explicit CAST,
+    -- both here and after a projection. NEXT may carry a JSONB scalar.
+    FOREACH q IN ARRAY ARRAY[
+        prefix||'STRING = n.s RETURN CAST(x AS STRING) = ''ab''',
+        prefix||'STRING = n.s RETURN x AS y NEXT RETURN CAST(y AS STRING) = ''ab''',
+        prefix||'STRING = n.m RETURN CAST(x AS STRING) IS NULL',
+        'RETURN CASE WHEN TRUE THEN TRUE ELSE 1 END AS z NEXT LET x TYPED BOOLEAN = z RETURN x IS TRUE',
+        'RETURN CASE WHEN TRUE THEN ''ab'' ELSE 1 END AS z NEXT LET x TYPED STRING = z RETURN x=''ab''',
+        'RETURN {x:''ab''} AS z NEXT LET x TYPED STRING = z.x RETURN x=''ab''',
+        'RETURN {x:TRUE} AS z NEXT LET x TYPED BOOLEAN = z.x RETURN x IS TRUE'
+    ] LOOP
+        SELECT v INTO STRICT hit FROM gql.request(q||' AS v') t(v boolean);
+        ASSERT hit,q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        prefix||'STRING = n.b RETURN CAST(x AS STRING) IS NULL',
+        'RETURN CASE WHEN FALSE THEN TRUE ELSE 1 END AS z NEXT LET x TYPED BOOLEAN = z RETURN x IS TRUE',
+        'RETURN CASE WHEN FALSE THEN ''ab'' ELSE 1 END AS z NEXT LET x TYPED STRING = z RETURN x=''ab'''
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q||' AS v') t(v boolean);
+            RAISE EXCEPTION 'unexpected dynamic assignment in %',q;
+        EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+        END;
+    END LOOP;
+END $dynamic_target_filters$;
+ROLLBACK TO dynamic_target_filters;
+
+-- §4.14.4.3 and §22.10. A property frame cannot supply a DATE,
+-- a byte string or a constructed value. Evaluate the original input
+-- first, retaining an earlier diagnostic or the actual null.
+DO $frame_assignment_targets$
+DECLARE
+    item record;
+    dest text;
+    q text;
+    state text;
+    detail text;
+    hit boolean;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('n.i','22G03'), ('n.b','22G03'), ('COALESCE(n.m,n.s)','22G03'),
+        ('NULLIF(n.i,n.b)','22G04'),
+        ('CASE WHEN n.b THEN n.hi*2 ELSE n.s END','22003'),
+        ('CASE WHEN n.b THEN n.i/n.z ELSE n.s END','22012'),
+        ('n.m',NULL), ('NULLIF(n.i,n.i)',NULL)
+    ) t(src,err) LOOP
+        FOREACH dest IN ARRAY ARRAY['DATE','LIST<INT8>','RECORD {i INT8}','BYTES','NULL',
+                                     'LOCAL TIME','ZONED TIME','LOCAL DATETIME','ZONED DATETIME'] LOOP
+            FOREACH q IN ARRAY ARRAY[
+                'MATCH (n:Numbers) LET x TYPED '||dest||' = '||item.src||' RETURN x IS NULL AS v',
+                'MATCH (n:Numbers) RETURN {v:'||item.src||'} AS r NEXT LET x TYPED '||dest||
+                ' = r.v RETURN x IS NULL AS v'
+            ] LOOP
+                BEGIN
+                    SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+                    ASSERT hit AND item.err IS NULL,q;
+                EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '22G04' OR numeric_value_out_of_range
+                    OR division_by_zero THEN
+                    GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+                    ASSERT state=item.err AND detail='Status: error: data exception - '||
+                        CASE state WHEN '22G03' THEN 'invalid value type'
+                                   WHEN '22G04' THEN 'values not comparable'
+                                   WHEN '22003' THEN 'numeric value out of range'
+                                   ELSE 'division by zero' END,q||' '||state;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN {v:ZONED TIME ''23:45:00+03:30''} AS r NEXT LET x TYPED LOCAL TIME = r.v
+            RETURN CAST(x AS STRING)=''03:15:00'' AS v',
+        'RETURN {v:ZONED DATETIME ''2024-01-31T23:45:00+03:30''} AS r
+            NEXT LET x TYPED LOCAL DATETIME = r.v
+            RETURN CAST(x AS STRING)=''2024-02-01T03:15:00'' AS v',
+        'RETURN DATE ''2021-02-03'' AS d NEXT LET x TYPED DATE = d RETURN x IS TYPED DATE AS v',
+        'RETURN TIME ''12:34:56+03:00'' AS d NEXT LET x TYPED LOCAL TIME = d
+            RETURN x IS TYPED LOCAL TIME AS v',
+        'RETURN LOCAL DATETIME ''2020-01-01T12:34:56'' AS d NEXT LET x TYPED ZONED DATETIME = d
+            RETURN x IS TYPED ZONED DATETIME AS v',
+        'RETURN [3] AS l NEXT LET x TYPED LIST<INT8> = l RETURN x IS TYPED LIST<INT8> AS v',
+        'RETURN {i:4} AS r NEXT LET x TYPED RECORD {i INT8} = r RETURN x.i=4 AS v'
+    ] LOOP
+        SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+        ASSERT hit,q;
+    END LOOP;
+END $frame_assignment_targets$;
+
+-- §14.7 and §22.10 SR 4–8. NEXT cannot conceal a known input
+-- shape from a typed LET, including one discarded before execution.
+DO $next_assignment_inputs$
+DECLARE
+    q text;
+    hit boolean;
+    detail text;
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN [3] AS a NEXT LET x TYPED DATE = a RETURN x IS NULL AS v',
+        'RETURN [3] AS a NEXT LET x TYPED DATE = a RETURN TRUE AS v',
+        'RETURN [3] AS a NEXT RETURN LET x TYPED DATE = a IN x IS NULL END AS v',
+        'RETURN [3] AS a NEXT RETURN a AS b NEXT LET x TYPED DATE = b RETURN TRUE AS v',
+        'RETURN [3] AS a NEXT RETURN {v:a} AS r NEXT LET x TYPED DATE = r.v RETURN TRUE AS v',
+        'RETURN {u:{v:[3]}} AS r NEXT RETURN r.u AS u NEXT LET x TYPED DATE = u.v RETURN TRUE AS v',
+        'RETURN [3] AS a NEXT RETURN {v:a} AS r NEXT LET x TYPED RECORD {v DATE} = r RETURN TRUE AS v',
+        'RETURN {v:[3]} AS r NEXT LET x TYPED RECORD {v LIST<BOOLEAN>} = r RETURN TRUE AS v',
+        'RETURN {v:[3]} AS r NEXT LET x TYPED RECORD {w LIST<INT8>} = r RETURN TRUE AS v',
+        'RETURN {v:[3]} AS r NEXT LET x TYPED TIME = r RETURN TRUE AS v',
+        'MATCH (n:Empty) RETURN [3] AS a NEXT LET x TYPED DATE = a RETURN TRUE AS v',
+        'RETURN [3] AS a NEXT LET x TYPED DATE|BOOLEAN = a RETURN TRUE AS v',
+        'RETURN [3] AS a NEXT LET x TYPED RECORD {v DATE} = {v:a} RETURN TRUE AS v',
+        'RETURN [3] AS a NEXT LET x TYPED LIST<DATE> = [a] RETURN TRUE AS v',
+        'RETURN [3] AS a NEXT LET x TYPED DATE = COALESCE(a,a) RETURN TRUE AS v',
+        'RETURN [3] AS a NEXT LET x TYPED DATE = CASE WHEN TRUE THEN a ELSE a END RETURN TRUE AS v',
+        'RETURN [3] AS a NEXT LET x TYPED DATE = NULLIF(a,a) RETURN TRUE AS v',
+        'RETURN [[1],[2]] AS a NEXT LET x TYPED LIST<DATE> = a RETURN TRUE AS v',
+        'RETURN {v:1} AS r NEXT RETURN {u:r} AS s NEXT LET x TYPED RECORD {u RECORD {v BOOLEAN}} = s RETURN TRUE AS v',
+        'RETURN [3] AS a NEXT RETURN {a:a,b:a} AS r NEXT '||
+        repeat('RETURN {a:r,b:r} AS r NEXT ',20)||'LET x TYPED DATE = r RETURN TRUE AS v'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'missed incompatible NEXT input %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT SQLERRM='incompatible GQL assignment to LET variable "x"' AND
+                   detail='Status: error: syntax error or access rule violation',q||' '||SQLERRM;
+        END;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN [3] AS a NEXT LET x TYPED LIST<INT8> = a RETURN x IS TYPED LIST<INT8> AS v',
+        'RETURN {v:[3]} AS r NEXT LET x TYPED LIST<INT8> = r.v RETURN x IS TYPED LIST<INT8> AS v',
+        'RETURN [3] AS a NEXT LET x TYPED DATE|LIST<INT8> = a RETURN x IS TYPED LIST<INT8> AS v',
+        'RETURN {v:[3]} AS r NEXT LET x TYPED RECORD {v LIST<INT8>} = r RETURN x IS TYPED RECORD {v LIST<INT8>} AS v',
+        'RETURN [] AS a NEXT LET x TYPED LIST<BOOLEAN> = a RETURN x IS TYPED LIST<BOOLEAN> AS v',
+        'RETURN {i:NULL} AS a NEXT LET x TYPED RECORD {i DATE} = a RETURN x IS TYPED RECORD {i DATE} AS v',
+        'RETURN [3] AS a NEXT RETURN LET x TYPED LIST<INT8> = a IN x IS NOT NULL END AS v',
+        'RETURN [3] AS a NEXT RETURN a AS b NEXT LET x TYPED LIST<INT8> = b RETURN x IS NOT NULL AS v',
+        'RETURN [3] AS a NEXT RETURN {v:a} AS r NEXT LET x TYPED LIST<INT8> = r.v RETURN x IS NOT NULL AS v'
+    ] LOOP
+        SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+        ASSERT hit,q;
+    END LOOP;
+END $next_assignment_inputs$;
+
+-- §§4.17.3 and 22.10 GR 4 a. The store test is the same after a
+-- NEXT, in a LET expression, and for a nested result whose carrier
+-- alone cannot identify its declared type.
+DO $assignment_null_sites$
+DECLARE
+    item record;
+    target text;
+    source text;
+    prefix text;
+    statement text;
+    diagnostic text;
+    outcome boolean;
+    carry boolean;
+    scoped boolean;
+    material boolean;
+BEGIN
+    PERFORM gql.create_graph('assignment_null_sites');
+    PERFORM gql.request('USE assignment_null_sites INSERT (:N {v:1})-[:E]->(:N {v:2})');
+    FOR item IN SELECT * FROM (VALUES
+        ('MATCH (n:N) WHERE n.v=1', 'n.missing', 'INT', 'INT NOT NULL', true),
+        ('OPTIONAL MATCH (n:Missing)', 'n', 'NODE', 'NODE NOT NULL', true),
+        ('OPTIONAL MATCH ()-[e:Missing]->()', 'e', 'EDGE', 'EDGE NOT NULL', true),
+        ('MATCH (n:N) WHERE n.v=1', 'CASE WHEN n.v<>1 THEN [1] END',
+         'LIST<INT>', 'LIST<INT> NOT NULL', true),
+        ('MATCH (n:N) WHERE n.v=1', 'CASE WHEN n.v<>1 THEN {a:1} END',
+         'RECORD {a INT}', 'RECORD {a INT} NOT NULL', true),
+        ('MATCH (n:N) WHERE n.v=1', 'n.missing', 'ANY<BOOL|INT>',
+         'ANY<BOOL NOT NULL|INT NOT NULL>', true),
+        ('MATCH (n:N) WHERE n.v=1', 'n', 'NODE', 'NODE NOT NULL', false),
+        ('MATCH (n:N) WHERE n.v=1', '{a:n.missing}', 'RECORD {a INT}',
+         'RECORD {a INT} NOT NULL', false)
+    ) t(match, expr, nullable, required, missing) LOOP
+        FOREACH carry IN ARRAY ARRAY[false,true] LOOP
+            FOREACH scoped IN ARRAY ARRAY[false,true] LOOP
+                FOREACH material IN ARRAY ARRAY[false,true] LOOP
+                    prefix := 'USE assignment_null_sites ' || item.match || ' ';
+                    source := item.expr;
+                    IF carry THEN
+                        prefix := prefix || format('RETURN %s AS a NEXT ', source);
+                        source := 'a';
+                    END IF;
+                    target := CASE WHEN material THEN item.required ELSE item.nullable END;
+                    statement := prefix || CASE WHEN scoped THEN
+                        format('RETURN LET x TYPED %s = %s IN x IS NULL END AS v', target, source)
+                    ELSE
+                        format('LET x TYPED %s = %s RETURN x IS NULL AS v', target, source)
+                    END;
+                    BEGIN
+                        SELECT v INTO STRICT outcome FROM gql.request(statement) AS t(v boolean);
+                        ASSERT NOT (material AND item.missing) AND outcome=item.missing, statement;
+                    EXCEPTION WHEN null_value_not_allowed THEN
+                        GET STACKED DIAGNOSTICS diagnostic=PG_EXCEPTION_DETAIL;
+                        ASSERT material AND item.missing
+                           AND diagnostic='Status: error: data exception - null value not allowed',
+                           statement || ' ' || diagnostic;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('DROP GRAPH assignment_null_sites');
+END $assignment_null_sites$;
+
+-- §22.10 GR 4 b. Use the original property frames for NEXT
+-- constructor assignments. Every consumer must see the same store,
+-- including a field projected after a sibling has overflowed.
+DO $next_frame_assignment$
+DECLARE
+    q text;
+    item record;
+    state text;
+    detail text;
+    hit boolean;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('[128]','LIST<INT8>','x IS NOT NULL','22003'),
+        ('[1.25e0]','LIST<INT8>','x IS NOT NULL','22003'),
+        ('[1,NULL]','LIST<INT8>[1]','x=[1]',NULL),
+        ('[NULL]','LIST<INT8 NOT NULL>','x IS NOT NULL','22004'),
+        ('{v:[128]}','RECORD {v LIST<INT8>}','x IS NOT NULL','22003'),
+        ('[{v:128}]','LIST<RECORD {v INT8}>','x IS NOT NULL','22003'),
+        ('[n.p]','LIST<INT8>','x IS NOT NULL','22003'),
+        ('[n.p]','DATE|LIST<INT8>','x IS TYPED LIST<INT8>','22003'),
+        ('[n.p]','BOOLEAN|LIST<INT8>','x IS NOT NULL','22003'),
+        ('[n.i]','LIST<RECORD {v INT8}>','x IS NOT NULL','22G03'),
+        ('[n.m]','LIST<INT8 NOT NULL>','x IS TYPED LIST<INT8>','22004'),
+        ('[n.i,n.i]','LIST<INT8>[1]','x IS NOT NULL','2202F'),
+        ('[n.p,n.s]','LIST<INT8>','x IS NOT NULL','22G03'),
+        ('[[n.p]]','LIST<LIST<INT8>>','x IS NOT NULL','22003'),
+        ('{v:[n.p]}','RECORD {v LIST<INT8>}','x IS NOT NULL','22003'),
+        ('{a:n.i,b:n.p}','RECORD {a INT8,b INT8}','x.a=7','22003'),
+        ('[n.m]','LIST<INT8>','x IS TYPED LIST<INT8>',NULL),
+        ('[n.i,n.m]','LIST<INT8>[1]','x=[7]',NULL),
+        ('[n.p]','LIST<INT8>|LIST<FLOAT>','x IS TYPED LIST<FLOAT>',NULL),
+        ('[n.p]','LIST<INT8|FLOAT>','x IS TYPED LIST<FLOAT>',NULL),
+        ('{z:n.s}','RECORD {z CHAR(3)}','x.z=''x  ''',NULL),
+        ('[n.s]','LIST<CHAR(3)>','x=[''x  '']',NULL),
+        -- The binary64 representation of 1/10 differs from exact decimal 0.1.
+        ('[n.i/70]','LIST<FLOAT>','x<>[0.1] AND x=[1e-1]',NULL),
+        ('[n.i/70]','LIST<FLOAT>','NULLIF(x,[1e-1]) IS NULL',NULL),
+        ('[n.i/70]','LIST<FLOAT>','NULLIF(x,[0.1])=[1e-1]',NULL),
+        ('{v:n.i/70}','RECORD {v FLOAT}','NULLIF(x,{v:0.1})={v:1e-1}',NULL)
+    ) t(src,dest,pred,err) LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'MATCH (n:Numbers) RETURN '||item.src||' AS a NEXT LET x TYPED '||item.dest||
+            ' = a RETURN '||item.pred||' AS v',
+            'MATCH (n:Numbers) RETURN {a:n.b,v:'||item.src||',z:n.s} AS r NEXT LET x TYPED '||item.dest||
+            ' = r.v RETURN '||item.pred||' AS v'
+        ] LOOP
+            BEGIN
+                SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+                ASSERT hit AND item.err IS NULL,q;
+            EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '2202F' OR numeric_value_out_of_range
+                OR null_value_not_allowed THEN
+                GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+                ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
+            END;
+        END LOOP;
+    END LOOP;
+    ASSERT (SELECT v='["x  "]'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN [n.s] AS a NEXT LET x TYPED LIST<CHAR(3)> = a RETURN x AS v') t(v jsonb));
+    ASSERT (SELECT v FROM gql.request(
+        'MATCH (n:Numbers) RETURN [n.i] AS a NEXT LET x TYPED LIST<FLOAT> = a
+         RETURN x NEXT RETURN x IS TYPED LIST<FLOAT> AS v') t(v boolean));
+    -- Only members present in a varying list must satisfy NOT NULL.
+    -- The selected suffix may contain NULL even when the count varies.
+    FOR item IN SELECT * FROM (VALUES
+        ('CASE WHEN n.b THEN [n.p] ELSE [n.p,n.p] END','LIST<INT8>','x IS NOT NULL','22003'),
+        ('CASE WHEN n.b THEN [n.i] ELSE [n.i,n.s] END','LIST<INT8 NOT NULL>','x=[7]',NULL),
+        ('CASE WHEN n.b THEN [n.m] ELSE [] END','LIST<INT8 NOT NULL>','x IS NOT NULL','22004'),
+        ('CASE WHEN n.b THEN [] ELSE [n.i] END','LIST<INT8 NOT NULL>','x=[]',NULL),
+        ('CASE WHEN n.b THEN [n.i,n.m] ELSE [] END','LIST<INT8 NOT NULL>[1]','x=[7]',NULL),
+        ('CASE WHEN n.b THEN [n.i,n.i] ELSE [] END','LIST<INT8>[1]','x IS NOT NULL','2202F')
+    ) t(src,dest,pred,err) LOOP
+        q := 'MATCH (n:Numbers) RETURN '||item.src||' AS a NEXT LET x TYPED '||item.dest||
+             ' = a RETURN '||item.pred||' AS v';
+        BEGIN
+            SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+            ASSERT hit AND item.err IS NULL,q;
+        EXCEPTION WHEN SQLSTATE '2202F' OR numeric_value_out_of_range OR null_value_not_allowed THEN
+            GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE;
+            ASSERT state=item.err,q||' '||state;
+        END;
+    END LOOP;
+END $next_frame_assignment$;
+
+-- §22.10 GR 4. The second store consumes the first store's result,
+-- including padding and truncation. Every store must check overflow.
+-- A projected FLOAT of integral value must keep its runtime type.
+DO $assignment_stages$
+DECLARE
+    item record;
+    q text;
+    prefix text;
+    suffix text;
+    hit boolean;
+    state text;
+    detail text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('[n.p]', 'LIST<INT8>|LIST<FLOAT>', 'x IS TYPED LIST<FLOAT>', NULL),
+        ('[n.p]', 'LIST<INT8|FLOAT>', 'x IS TYPED LIST<FLOAT>', NULL),
+        ('[[n.p]]', 'LIST<LIST<INT8>>|LIST<LIST<FLOAT>>', 'x IS TYPED LIST<LIST<FLOAT>>', NULL),
+        ('{v:n.p}', 'RECORD {v INT8}|RECORD {v FLOAT}', 'x.v IS TYPED FLOAT', NULL),
+        ('{v:[n.p]}', 'RECORD {v LIST<INT8>}|RECORD {v LIST<FLOAT>}',
+         'x IS TYPED RECORD {v LIST<FLOAT>}', NULL),
+        ('[n.i/70]', 'LIST<FLOAT>', 'NULLIF(x,[0.1])=[1e-1]', NULL),
+        ('[n.i,n.m]', 'LIST<INT8>[1];LIST<INT8 NOT NULL>', 'x=[7]', NULL),
+        ('[n.i,n.m]', 'LIST<INT8>;LIST<INT8 NOT NULL>', 'x IS NOT NULL', '22004'),
+        ('{v:[n.i,n.m],a:n.p}', 'RECORD {v LIST<INT8>[1],a INT64};RECORD {v LIST<INT8 NOT NULL>,a INT64}',
+         'x={v:[7],a:2147483648}', NULL),
+        ('[n.s]', 'LIST<CHAR(3)>;LIST<STRING>', 'x=[''x  '']', NULL),
+        ('[n.p]', 'LIST<INT8>;LIST<FLOAT>', 'x IS NOT NULL', '22003'),
+        ('[n.p]', 'LIST<FLOAT>;LIST<INT8>', 'x IS NOT NULL', '22003'),
+        ('[n.p]', 'LIST<FLOAT>;LIST<INT64>', 'x IS TYPED LIST<INT64>', NULL),
+        ('{v:n.p,b:n.i}', 'RECORD {v INT8,b INT8};RECORD {v FLOAT,b INT8}', 'x.b=7', '22003'),
+        ('{v:n.p,b:n.i}', 'RECORD {v FLOAT,b INT8};RECORD {v INT8,b INT8}', 'x.b=7', '22003')
+    ) t(src,dest,pred,err) LOOP
+        FOREACH prefix IN ARRAY ARRAY[
+            'LET x TYPED %s = '||item.src,
+            'RETURN '||item.src||' AS a NEXT LET x TYPED %s = a',
+            'RETURN {a:n.b,v:'||item.src||',z:n.s} AS r NEXT LET x TYPED %s = r.v'
+        ] LOOP
+            IF strpos(item.dest,';')>0 THEN
+                prefix := format(replace(prefix,'LET x TYPED','LET y TYPED'),split_part(item.dest,';',1))||
+                    ' LET x TYPED '||split_part(item.dest,';',2)||' = y';
+            ELSE
+                prefix := format(prefix,item.dest);
+            END IF;
+            FOREACH suffix IN ARRAY ARRAY['', 'RETURN x NEXT ', 'RETURN x AS o NEXT RETURN o AS x NEXT '] LOOP
+                q := 'MATCH (n:Numbers) '||prefix||' '||suffix||'RETURN '||item.pred||' AS v';
+                BEGIN
+                    SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+                    ASSERT hit AND item.err IS NULL,q;
+                EXCEPTION WHEN numeric_value_out_of_range OR null_value_not_allowed THEN
+                    GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+                    ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $assignment_stages$;
+
+-- Non-terminal LIST widths must not consume the next named field.
+DO $record_list_width$
+DECLARE
+    item record;
+    q text;
+    rec text;
+    hit boolean;
+    state text;
+    detail text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('[n.p]', '[n.i,n.i]', 'LIST<INT8>', 'x IS NOT NULL', '22003'),
+        ('[n.i]', '[n.p,n.p]', 'LIST<INT8 NOT NULL>', 'x=[7]', NULL),
+        ('[n.i,n.m]', '[n.i]', 'LIST<INT8 NOT NULL>', 'x IS NOT NULL', '22004'),
+        ('[n.i,n.m]', '[n.i]', 'LIST<INT8>[1]', 'x=[7]', NULL),
+        ('[n.i,n.i]', '[n.i]', 'LIST<INT8>[1]', 'x IS NOT NULL', '2202F'),
+        ('[n.m]', '[]', 'LIST<INT8 NOT NULL>', 'x IS NOT NULL', '22004'),
+        ('[]', '[n.m]', 'LIST<INT8 NOT NULL>', 'x=[]', NULL),
+        ('[n.p]', '[n.i,n.i]', 'LIST<INT8>|LIST<FLOAT>', 'x IS TYPED LIST<FLOAT>', NULL)
+    ) t(a,b,dest,pred,err) LOOP
+        FOREACH rec IN ARRAY ARRAY['{v:%s,a:n.b,z:n.s}', '{a:n.b,v:%s,z:n.s}', '{a:n.b,z:n.s,v:%s}'] LOOP
+            q := 'MATCH (n:Numbers) RETURN '||
+                format(rec,'CASE WHEN n.b THEN '||item.a||' ELSE '||item.b||' END')||
+                ' AS r NEXT LET x TYPED '||item.dest||' = r.v RETURN r.a AND r.z=''x'' AND '||
+                item.pred||' AS v';
+            BEGIN
+                SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+                ASSERT hit AND item.err IS NULL,q;
+            EXCEPTION WHEN numeric_value_out_of_range OR null_value_not_allowed OR SQLSTATE '2202F' THEN
+                GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+                ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
+            END;
+        END LOOP;
+    END LOOP;
+    ASSERT (SELECT v FROM gql.request(
+        'MATCH (n:Numbers) RETURN {v:CASE WHEN n.b THEN [n.i] ELSE [n.i,n.i] END,z:n.s} AS r
+         NEXT RETURN r IS TYPED RECORD {v LIST<INT8>[1], z STRING}
+              AND r IS NOT TYPED RECORD {v LIST<INT8>[1], b STRING}
+              AND r IS NOT TYPED RECORD {v LIST<INT8>[1], z INT8} AS v') t(v boolean));
+END $record_list_width$;
+
+-- §22.10 GR 4. Assign the complete record, including the selected
+-- LIST. A scalar sibling cannot bypass conversion of that LIST.
+DO $record_assignment_width$
+DECLARE
+    item record;
+    q text;
+    key text;
+    src text;
+    dest text;
+    prefix text;
+    suffix text;
+    hit boolean;
+    state text;
+    detail text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('CASE WHEN n.b THEN [n.p] ELSE [n.i,n.i] END', 'LIST<INT8>', '22003'),
+        ('CASE WHEN n.b THEN [n.p,n.p] ELSE [n.i] END', 'LIST<INT8>', '22003'),
+        ('CASE WHEN n.b THEN [n.p] ELSE [n.i] END', 'LIST<FLOAT>', NULL),
+        ('CASE WHEN n.b THEN [n.i] ELSE [n.p,n.p] END', 'LIST<INT8 NOT NULL>', NULL),
+        ('CASE WHEN n.b THEN [n.i,n.m] ELSE [n.i] END', 'LIST<INT8 NOT NULL>', '22004'),
+        ('CASE WHEN n.b THEN [n.i,n.m] ELSE [n.i] END', 'LIST<INT8 NOT NULL>[1]', NULL),
+        ('CASE WHEN n.b THEN [n.i,n.i] ELSE [n.i] END', 'LIST<INT8>[1]', '2202F'),
+        ('CASE WHEN n.b THEN [n.m] ELSE [] END', 'LIST<INT8 NOT NULL>', '22004'),
+        ('CASE WHEN n.b THEN [] ELSE [n.m] END', 'LIST<INT8 NOT NULL>', NULL),
+        ('CASE n.b WHEN TRUE THEN [n.p] ELSE [n.i,n.i] END', 'LIST<FLOAT>', NULL),
+        ('COALESCE([n.p],[n.i,n.i])', 'LIST<INT8>', '22003')
+    ) t(choice,target,err) LOOP
+        FOREACH key IN ARRAY ARRAY['v','zz'] LOOP
+            src := format('{a:n.b,%s:%s,z:n.s}',key,item.choice);
+            dest := format('RECORD {a BOOL,%s %s,z STRING}',key,item.target);
+            FOREACH prefix IN ARRAY ARRAY[
+                'LET x TYPED '||dest||' = '||src||' ',
+                'RETURN '||src||' AS r NEXT LET x TYPED '||dest||' = r '
+            ] LOOP
+                FOREACH suffix IN ARRAY ARRAY[
+                    'RETURN x.a AND x.z=''x'' AS v',
+                    'RETURN x.'||key||' IS TYPED '||item.target||' AS v',
+                    'RETURN x NEXT RETURN x IS TYPED '||dest||' AS v'
+                ] LOOP
+                    q := 'MATCH (n:Numbers) '||prefix||suffix;
+                    BEGIN
+                        SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+                        ASSERT hit AND item.err IS NULL,q;
+                    EXCEPTION WHEN numeric_value_out_of_range OR null_value_not_allowed OR SQLSTATE '2202F' THEN
+                        GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+                        ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $record_assignment_width$;
+
+-- One fixed sibling loses NULL suffix positions while the other
+-- LIST chooses a runtime type and length. Preserve both through NEXT.
+DO $record_sibling_widths$
+DECLARE
+    q text;
+    prefix text;
+    suffix text;
+    src constant text := '{a:[n.i,n.m,n.m,n.m,n.m],z:n.s,zz:CASE WHEN n.b THEN [n.p] ELSE [n.i,n.i] END}';
+    dest constant text := 'RECORD {a LIST<INT8>[3], z STRING, zz LIST<INT8>|LIST<FLOAT>}';
+    narrow constant text := 'RECORD {a LIST<INT8 NOT NULL>[1], z STRING, zz LIST<INT8>|LIST<FLOAT>}';
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY[
+        'LET x TYPED '||dest||' = '||src||' ',
+        'RETURN '||src||' AS r NEXT LET x TYPED '||dest||' = r '
+    ] LOOP
+        FOREACH suffix IN ARRAY ARRAY[
+            'RETURN x.a IS TYPED LIST<INT8>[3] AND x.a IS NOT TYPED LIST<INT8>[2]
+             AND x.zz IS TYPED LIST<FLOAT> AND x.z=''x'' AS v',
+            'RETURN x NEXT RETURN x IS TYPED RECORD {a LIST<INT8>[3],z STRING,zz LIST<FLOAT>[1]}
+             AND x.a IS NOT TYPED LIST<INT8>[2] AS v',
+            'RETURN x NEXT LET y TYPED '||narrow||' = x RETURN y NEXT
+             RETURN y.a=[7] AND y.zz IS TYPED LIST<FLOAT> AND y.z=''x'' AS v'
+        ] LOOP
+            q := 'MATCH (n:Numbers) '||prefix||suffix;
+            ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+END $record_sibling_widths$;
+
+-- A sibling field moves together with all its nested leaves. Literal
+-- values still require their selected LIST to be checked at the store.
+DO $record_assignment_positions$
+DECLARE
+    item record;
+    q text;
+    src text;
+    dest text;
+    prefix text;
+    detail text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('[n.i,n.i]', 'LIST<INT8>', 'x.b=[7,7]'),
+        ('{v:[n.i,n.i],s:n.s}', 'RECORD {v LIST<INT8>,s STRING}', 'x.b={v:[7,7],s:''x''}'),
+        ('[7,7]', 'LIST<INT8>', 'x.b=[7,7]')
+    ) t(sibling,target,pred) LOOP
+        src := '{a:CASE WHEN n.b THEN [128] ELSE [1,2] END,b:'||item.sibling||'}';
+        FOREACH prefix IN ARRAY ARRAY[
+            'LET x TYPED %s = '||src||' ',
+            'RETURN '||src||' AS r NEXT LET x TYPED %s = r '
+        ] LOOP
+            dest := 'RECORD {a LIST<FLOAT>,b '||item.target||'}';
+            q := 'MATCH (n:Numbers) '||format(prefix,dest)||
+                'RETURN x NEXT RETURN x.a IS TYPED LIST<FLOAT> AND '||item.pred||' AS v';
+            ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+            dest := 'RECORD {a LIST<INT8>,b '||item.target||'}';
+            q := 'MATCH (n:Numbers) '||format(prefix,dest)||'RETURN '||item.pred||' AS v';
+            BEGIN
+                PERFORM * FROM gql.request(q) t(v boolean);
+                ASSERT false,q;
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT detail LIKE 'Status: error: data exception - %',q;
+            END;
+        END LOOP;
+    END LOOP;
+END $record_assignment_positions$;
+
+-- [] is present even when its internal slot is NULL. The sibling
+-- fields still require assignment and their own type checks.
+DO $record_empty_slot$
+DECLARE
+    item record;
+    q text;
+    prefix text;
+    hit boolean;
+    detail text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('{a:[],b:n.p}','RECORD {a LIST<INT8>,b FLOAT}','x.a=[] AND x.b IS TYPED FLOAT',NULL),
+        ('{a:[],b:n.p}','RECORD {a LIST<INT8>,b INT8}','x.a=[]','22003'),
+        ('{a:[],b:n.m}','RECORD {a LIST<INT8> NOT NULL,b FLOAT NOT NULL}','x.a=[]','22004'),
+        ('{a:[],b:[n.m],c:n.p}','RECORD {a LIST<INT8>,b LIST<INT8>,c FLOAT}',
+         'x.a=[] AND x.b IS NOT TYPED LIST<INT8 NOT NULL> AND x.c IS TYPED FLOAT',NULL),
+        ('{a:[],b:CASE WHEN n.b THEN [n.p] ELSE [n.i,n.i] END}',
+         'RECORD {a LIST<INT8> NOT NULL,b LIST<FLOAT>}','x.a=[] AND x.b IS TYPED LIST<FLOAT>',NULL),
+        ('{a:[],b:CASE WHEN n.b THEN [n.p] ELSE [n.i,n.i] END}',
+         'RECORD {a LIST<INT8> NOT NULL,b LIST<INT8>}','x.a=[]','22003')
+    ) t(src,dest,pred,err) LOOP
+        FOREACH prefix IN ARRAY ARRAY[
+            'LET x TYPED '||item.dest||' = '||item.src,
+            'RETURN '||item.src||' AS r NEXT LET x TYPED '||item.dest||' = r',
+            'RETURN {a:n.b,v:'||item.src||',z:n.s} AS r NEXT LET x TYPED '||item.dest||' = r.v'
+        ] LOOP
+            q := 'MATCH (n:Numbers) '||prefix||' RETURN x NEXT RETURN '||item.pred||' AS v';
+            BEGIN
+                SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+                ASSERT hit AND item.err IS NULL,q;
+            EXCEPTION WHEN numeric_value_out_of_range OR null_value_not_allowed THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT SQLSTATE=item.err AND detail LIKE 'Status: error: data exception - %',q;
+            END;
+        END LOOP;
+    END LOOP;
+END $record_empty_slot$;
+
+-- §20.7 and §22.10. Independent LIST choices in one RECORD have
+-- independent lengths. NULL, [] and [NULL] are different values.
+DO $independent_list_slots$
+DECLARE
+    item record;
+    q text;
+    src text;
+    target text;
+    prefix text;
+    suffix text;
+    hit boolean;
+    state text;
+    detail text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('CASE WHEN NOT n.b THEN [n.p] END','LIST<INT8 NOT NULL>',
+         'n.s','STRING','x.a IS NULL AND x.b=''x''',NULL),
+        ('CASE WHEN NOT n.b THEN [n.p] END','LIST<INT8> NOT NULL',
+         'n.s','STRING','x.b=''x''','22004'),
+        ('CASE WHEN n.b THEN [n.p] END','LIST<INT8>',
+         'n.s','STRING','x.b=''x''','22003'),
+        ('CASE WHEN n.b THEN [n.m] END','LIST<INT8 NOT NULL>',
+         'n.s','STRING','x IS NOT NULL','22004'),
+        ('CASE WHEN n.b THEN [n.p] ELSE [n.i,n.i] END','LIST<INT8>',
+         'CASE WHEN n.b THEN [n.p] ELSE [n.i,n.i] END','LIST<FLOAT>','x IS NOT NULL','22003'),
+        ('CASE WHEN n.b THEN [n.p] ELSE [n.i,n.i] END','LIST<FLOAT>',
+         'CASE WHEN n.b THEN [n.p] ELSE [n.i,n.i] END','LIST<INT8>','x IS NOT NULL','22003'),
+        ('CASE WHEN n.b THEN [n.p] ELSE [n.i,n.i] END','LIST<FLOAT>',
+         'CASE WHEN n.b THEN [n.i,n.i] ELSE [n.p] END','LIST<INT8>',
+         'x.a IS TYPED LIST<FLOAT>[1] AND x.b=[7,7]',NULL),
+        ('CASE WHEN n.b THEN [] ELSE [n.i] END','LIST<INT8 NOT NULL>',
+         'CASE WHEN n.b THEN [n.m] ELSE [n.i,n.i] END','LIST<FLOAT>',
+         'x.a=[] AND x.b IS NOT NULL AND x.b IS NOT TYPED LIST<FLOAT NOT NULL>',NULL),
+        ('CASE WHEN n.b THEN [n.i,n.m] ELSE [n.i] END','LIST<INT8 NOT NULL>[1]',
+         'CASE WHEN n.b THEN [n.p] ELSE [n.i,n.i] END','LIST<FLOAT>','x.a=[7]',NULL),
+        ('CASE WHEN n.b THEN [n.i,n.i] ELSE [n.i] END','LIST<INT8>[1]',
+         'CASE WHEN n.b THEN [n.p] ELSE [n.i,n.i] END','LIST<FLOAT>','x IS NOT NULL','2202F'),
+        ('CASE WHEN NOT n.b THEN [n.i] END','LIST<INT8>',
+         'CASE WHEN NOT n.b THEN [n.i] END','LIST<FLOAT>','x.a IS NULL AND x.b IS NULL',NULL)
+    ) t(a,ta,b,tb,pred,err) LOOP
+        src := format('{a:%s,b:%s}',item.a,item.b);
+        target := format('RECORD {a %s,b %s}',item.ta,item.tb);
+        FOREACH prefix IN ARRAY ARRAY[
+            'LET x TYPED '||target||' = '||src,
+            'RETURN '||src||' AS r NEXT LET x TYPED '||target||' = r'
+        ] LOOP
+            FOREACH suffix IN ARRAY ARRAY[' RETURN '||item.pred, ' RETURN x NEXT RETURN '||item.pred,
+                                          ' RETURN x NEXT RETURN x IS TYPED '||target] LOOP
+                q := 'MATCH (n:Numbers) '||prefix||suffix||' AS v';
+                BEGIN
+                    SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+                    ASSERT hit AND item.err IS NULL,q;
+                EXCEPTION WHEN numeric_value_out_of_range OR null_value_not_allowed OR SQLSTATE '2202F' THEN
+                    GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+                    ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT (SELECT v FROM gql.request(
+        'MATCH (n:Numbers) RETURN {a:CASE WHEN n.b THEN [n.i] ELSE [n.i,n.i] END,
+        b:CASE WHEN NOT n.b THEN [n.i] END} AS r NEXT
+        RETURN r.a AS a,r.b AS b NEXT RETURN a=[7] AND b IS NULL AS v') t(v boolean));
+    ASSERT (SELECT v FROM gql.request(
+        'MATCH (n:Numbers) RETURN {a:CASE WHEN n.b THEN [] ELSE [n.i] END,
+        b:CASE WHEN n.b THEN [n.m] ELSE [n.i,n.i] END} AS r NEXT
+        LET y TYPED LIST<INT8 NOT NULL> = r.a RETURN y=[] AND r.b IS NOT TYPED LIST<INT8 NOT NULL> AS v') t(v boolean));
+    -- The inner RECORD already has slot tags. A nullable outer
+    -- CASE must not interpret its scalar tail as a LIST constructor.
+    ASSERT (SELECT x='{"a":[7],"b":"x"}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN {r:CASE WHEN n.b THEN {a:CASE WHEN n.b THEN [n.i] END,b:n.s} END}
+         AS m NEXT RETURN m.r AS r NEXT RETURN r AS x') t(x jsonb));
+    ASSERT (SELECT x='{"a":null,"b":"x"}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN {r:CASE WHEN n.b THEN {a:CASE WHEN NOT n.b THEN [n.i] END,b:n.s} END}
+         AS m NEXT RETURN m.r AS r NEXT RETURN r AS x') t(x jsonb));
+    ASSERT (SELECT x IS NULL FROM gql.request(
+        'MATCH (n:Numbers) RETURN {r:CASE WHEN NOT n.b THEN {a:CASE WHEN n.b THEN [n.i] END,b:n.s} END}
+         AS m NEXT RETURN m.r AS r NEXT RETURN r AS x') t(x jsonb));
+    ASSERT (SELECT x='{"a":null,"b":[]}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) LET r TYPED RECORD {a LIST<INT8>,b LIST<INT64>}
+         = {a:CASE WHEN NOT n.b THEN [n.i] END,b:[]} RETURN r AS x') t(x jsonb));
+    ASSERT (SELECT x='{"a":null,"b":[]}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {a:CASE WHEN NOT n.b THEN [n.i] END,b:[]}
+         ELSE {a:[n.i],b:[n.p]} END AS r NEXT RETURN r AS x') t(x jsonb));
+    ASSERT (SELECT x='{"b":null}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN {a:CASE WHEN n.b THEN [n.i] END,
+        z:{b:CASE WHEN NOT n.b THEN [n.i,n.i] END}} AS y NEXT RETURN y.z AS r NEXT RETURN r AS x') t(x jsonb));
+    ASSERT (SELECT x='{"b":[],"c":"x"}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN {a:CASE WHEN n.b THEN [n.i] END,
+        z:{b:CASE WHEN n.b THEN [] ELSE [n.i] END,c:n.s}} AS y NEXT
+        LET r TYPED RECORD {b LIST<INT64>,c STRING} = y.z RETURN r AS x') t(x jsonb));
+    BEGIN
+        PERFORM FROM gql.request(
+            'MATCH (n:Numbers) RETURN {a:CASE WHEN n.b THEN [n.i] END,
+            z:{b:CASE WHEN NOT n.b THEN [n.i] END,c:n.s}} AS y NEXT
+            LET r TYPED RECORD {b LIST<INT64> NOT NULL,c STRING} = y.z RETURN r AS x') t(x jsonb);
+        RAISE EXCEPTION 'nullable child assigned to a NOT NULL list';
+    EXCEPTION WHEN null_value_not_allowed THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        ASSERT detail LIKE 'Status: error: data exception - %';
+    END;
+    ASSERT (SELECT x='{"p":{"b":null,"c":7}}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN {a:CASE WHEN n.b THEN [n.i] END,
+        z:{p:{b:CASE WHEN NOT n.b THEN [n.i,n.i] END,c:n.i}}} AS y
+        NEXT RETURN y.z AS r NEXT RETURN r AS x') t(x jsonb));
+    ASSERT (SELECT x='{"p":[null]}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN {a:CASE WHEN n.b THEN [n.i] END,
+        z:{p:[CASE WHEN NOT n.b THEN [n.i] END]}} AS y
+        NEXT RETURN y.z AS r NEXT RETURN r AS x') t(x jsonb));
+    ASSERT (SELECT x='[{"b":null}]'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN {z:{p:[{b:CASE WHEN NOT n.b THEN [n.i] END}]}} AS y
+        NEXT RETURN y.z AS r NEXT RETURN r.p AS q NEXT RETURN q AS x') t(x jsonb));
+    ASSERT (SELECT x='{"p":{"b":[]},"s":"x"}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN {a:CASE WHEN n.b THEN [n.i] END,
+        z:{p:{b:CASE WHEN n.b THEN [] ELSE [n.i] END},s:n.s}} AS y
+        NEXT RETURN y.z AS r NEXT RETURN r AS x') t(x jsonb));
+    -- All result arms share the same offset for presence tags.
+    ASSERT (SELECT x='{"a":[7],"z":[]}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN NOT n.b THEN
+         {a:CASE WHEN NOT n.b THEN [n.i] END,z:CASE WHEN n.b THEN [] ELSE [n.i] END}
+         ELSE {a:[n.i],z:[]} END AS y NEXT RETURN y AS x') t(x jsonb));
+    ASSERT (SELECT x='[null]'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN NOT n.b THEN
+         {a:CASE WHEN NOT n.b THEN [n.i] END,z:CASE WHEN n.b THEN [] ELSE [n.i,n.i] END}
+         ELSE {a:[n.i],z:[n.m]} END AS y NEXT RETURN y.z AS r NEXT RETURN r AS x') t(x jsonb));
+    ASSERT (SELECT x='{"a":[7],"z":[7]}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN {a:[n.i],z:[n.i]} AS a,
+        {a:CASE WHEN NOT n.b THEN [n.i] END,z:CASE WHEN n.b THEN [n.i,n.i] ELSE [n.i] END} AS b
+        NEXT RETURN CASE WHEN FALSE THEN b ELSE a END AS y NEXT RETURN y AS x') t(x jsonb));
+    ASSERT (SELECT x='{"a":[7],"z":[null]}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN {a:[n.i],z:[n.m]} AS a,
+        {a:CASE WHEN NOT n.b THEN [n.i] END,z:CASE WHEN n.b THEN [n.i,n.i] ELSE [n.i] END} AS b
+        NEXT RETURN CASE WHEN TRUE THEN a ELSE b END AS y NEXT RETURN y AS x') t(x jsonb));
+END $independent_list_slots$;
+
+-- When the two arms exchange fixed and nullable LISTs, the fixed
+-- sibling can move to a different slot without gaining tags of its own.
+DO $swapped_slots$
+DECLARE
+    fixed_first constant text :=
+      '{a:[n.p,n.i],b:CASE WHEN NOT n.b THEN [n.p,n.i] END}';
+    fixed_last constant text :=
+      '{a:CASE WHEN NOT n.b THEN [n.p,n.i] END,b:[n.p,n.i]}';
+    choice text;
+    q text;
+BEGIN
+    FOREACH choice IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN '||fixed_first||' ELSE '||fixed_last||' END',
+        'CASE WHEN NOT n.b THEN '||fixed_last||' ELSE '||fixed_first||' END'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN '||choice||' AS r NEXT RETURN r.b AS z NEXT RETURN z AS x';
+        ASSERT (SELECT x IS NULL FROM gql.request(q) t(x jsonb)),q;
+        q := 'MATCH (n:Numbers) RETURN '||choice||' AS r NEXT RETURN r.a AS z NEXT RETURN z AS x';
+        ASSERT (SELECT x='[2147483648,7]'::jsonb FROM gql.request(q) t(x jsonb)),q;
+    END LOOP;
+    -- Maximum widths belong to different arms. The narrow assignment
+    -- discards only the selected NULL suffix and preserves the other LIST.
+    ASSERT (SELECT x='{"a":[7],"b":[null]}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN NOT n.b THEN {a:[n.i],b:[n.p,n.i,n.i]}
+         WHEN n.b THEN {a:[n.i,n.m],b:[n.m]} ELSE {a:[],b:[]} END AS r NEXT
+         LET y TYPED RECORD {a LIST<INT64 NOT NULL>[1],b LIST<INT64>} = r
+         RETURN y NEXT LET x TYPED RECORD {a LIST<INT64>,b LIST<INT64>} = y RETURN x') t(x jsonb));
+    ASSERT (SELECT x='{"a":[7],"m":"x","b":[null]}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {a:[n.i,n.m],m:n.s,b:[n.m]}
+         ELSE {a:[n.i],m:n.s,b:[n.p,n.i,n.i]} END AS r NEXT
+         LET y TYPED RECORD {a LIST<INT64 NOT NULL>[1],m STRING,b LIST<INT64>} = r
+         RETURN y NEXT LET x TYPED RECORD {a LIST<INT64>,m STRING,b LIST<INT64>} = y RETURN x') t(x jsonb));
+    BEGIN
+        PERFORM FROM gql.request(
+            'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {a:[n.i,n.i],b:[n.m]}
+             ELSE {a:[n.i],b:[n.p,n.i,n.i]} END AS r NEXT
+             LET y TYPED RECORD {a LIST<INT64>[1],b LIST<INT64>} = r
+             RETURN y NEXT RETURN y.b AS x') t(x jsonb);
+        RAISE EXCEPTION 'discarded a non-NULL suffix';
+    EXCEPTION WHEN SQLSTATE '2202F' THEN
+        ASSERT SQLERRM='value does not fit the declared GQL type',SQLERRM;
+    END;
+    -- LET assigns each arm before the projection. Retain its FLOAT
+    -- tag even when the result has a short exact JSON representation.
+    ASSERT (SELECT v FROM gql.request(
+        'MATCH (n:Numbers) LET y TYPED RECORD {a LIST<INT64>,b LIST<FLOAT>} =
+        CASE WHEN n.b THEN {a:[n.i,n.i],b:[n.f/10]} ELSE {a:[n.f/10],b:[n.i,n.i]} END
+        RETURN y AS x NEXT RETURN x IS TYPED RECORD {a LIST<INT64>,b LIST<FLOAT>} AS v') t(v boolean));
+    ASSERT (SELECT v FROM gql.request(
+        'MATCH (n:Numbers) LET y TYPED RECORD {a LIST<FLOAT>,b LIST<FLOAT>} =
+        CASE WHEN n.b THEN {a:[n.i],b:[n.i,n.i]} ELSE {a:[n.f/10,n.i],b:[n.i]} END
+        LET x TYPED RECORD {a LIST<FLOAT>,b LIST<FLOAT>} = y RETURN x
+        NEXT RETURN x IS TYPED RECORD {a LIST<FLOAT>,b LIST<FLOAT>} AS v') t(v boolean));
+END $swapped_slots$;
+
+-- A LIST of structured elements counts elements, not scalar slots.
+-- A present record with NULL fields is not an absent list position.
+DO $structured_slots$
+DECLARE
+    item record;
+    q text;
+    state text;
+    detail text;
+    doc jsonb;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('CASE WHEN n.b THEN {a:[{v:n.p}]} ELSE {a:[]} END',
+         'RECORD {a LIST<RECORD {v INT8}>}', '22003'),
+        ('CASE WHEN n.b THEN {a:[],b:[{v:n.m}]} ELSE {b:[],a:[{v:n.i}]} END',
+         'RECORD {a LIST<RECORD {v INT64}>,b LIST<RECORD {v INT64 NOT NULL}>}', '22004'),
+        ('CASE WHEN n.b THEN {a:[{v:n.i},{v:n.m}],b:[]} ELSE {a:[],b:[{v:n.i}]} END',
+         'RECORD {a LIST<RECORD {v INT64}>[1],b LIST<RECORD {v INT64}>}', '2202F'),
+        ('CASE WHEN n.b THEN {a:[[[n.p]]],b:[]} ELSE {a:[],b:[[[n.i]]]} END',
+         'RECORD {a LIST<LIST<LIST<INT8>>>,b LIST<LIST<LIST<INT64>>>}', '22003'),
+        ('{a:CASE WHEN NOT n.b THEN [[n.i]] END,b:n.s}',
+         'RECORD {a LIST<LIST<INT64>> NOT NULL,b STRING}', '22004'),
+        ('{a:CASE WHEN n.b THEN [{v:n.p}] ELSE [] END,b:CASE WHEN n.b THEN [] ELSE [{v:n.i}] END}',
+         'RECORD {a LIST<RECORD {v INT8}>,b LIST<RECORD {v INT64}>}', '22003')
+    ) t(src,dest,err) LOOP
+        q := 'MATCH (n:Numbers) RETURN '||item.src||' AS r NEXT LET y TYPED '||
+             item.dest||' = r RETURN y NEXT RETURN y AS x';
+        BEGIN
+            SELECT x INTO STRICT doc FROM gql.request(q) t(x jsonb);
+            RAISE EXCEPTION 'unvalidated structured assignment % returned %',q,doc;
+        EXCEPTION WHEN numeric_value_out_of_range OR null_value_not_allowed OR SQLSTATE '2202F' THEN
+            GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+            ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
+        END;
+    END LOOP;
+    ASSERT (SELECT x='{"a":[{"m":"x","v":null}],"b":[]}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {b:[],a:[{v:n.m,m:n.s}]}
+         ELSE {a:[],b:[{m:n.s,v:n.i}]} END AS r NEXT
+         LET x TYPED RECORD {a LIST<RECORD {m STRING,v INT64}>,b LIST<RECORD {m STRING,v INT64}>} = r
+         RETURN x NEXT RETURN x') t(x jsonb));
+    ASSERT (SELECT x='{"a":null,"b":"x"}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) LET x TYPED RECORD {a LIST<LIST<INT64> NOT NULL>,b STRING} =
+         {a:CASE WHEN NOT n.b THEN [[n.i]] END,b:n.s} RETURN x NEXT RETURN x') t(x jsonb));
+    ASSERT (SELECT x='{"a":[],"b":[{"v":7}]}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) LET x TYPED RECORD {a LIST<RECORD {v INT64 NOT NULL}>,b LIST<RECORD {v INT64}>} =
+         {a:CASE WHEN n.b THEN [] ELSE [{v:n.m}] END,b:CASE WHEN n.b THEN [{v:n.i}] ELSE [] END}
+         RETURN x NEXT RETURN x') t(x jsonb));
+    ASSERT (SELECT v FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {a:[{v:n.i}]} ELSE {a:[{v:n.i},{v:n.m}]} END AS r
+         NEXT LET y TYPED LIST<RECORD {v INT64 NOT NULL}>[1] = r.a RETURN y
+         NEXT RETURN y IS TYPED LIST<RECORD {v INT64 NOT NULL}>[1] AS v') t(v boolean));
+    -- A NULL in one result arm may stand for an entire element of
+    -- another arm. Its element tag survives slicing and reassignment.
+    ASSERT (SELECT x='[null,{"m":"x","v":7}]'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {a:[NULL,{m:n.s,v:n.i}],b:[{m:n.s,v:n.i}]}
+         ELSE {a:[{m:n.s,v:n.i}],b:[NULL,{m:n.s,v:n.i}]} END AS r
+         NEXT RETURN r.a AS y NEXT LET x TYPED LIST<RECORD {m STRING,v INT64}> = y RETURN x') t(x jsonb));
+    ASSERT (SELECT x='{"a":[{"v":7}]}'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {a:[{v:n.i},NULL]}
+         ELSE {a:[NULL,{v:n.i}]} END AS r NEXT
+         LET y TYPED RECORD {a LIST<RECORD {v INT64}>[1]} = r
+         RETURN y NEXT LET x TYPED RECORD {a LIST<RECORD {v INT64} NOT NULL>} = y RETURN x') t(x jsonb));
+    BEGIN
+        PERFORM FROM gql.request(
+            'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {a:[NULL,{v:n.i}]}
+             ELSE {a:[{v:n.i}]} END AS r NEXT
+             LET x TYPED RECORD {a LIST<RECORD {v INT64} NOT NULL>} = r RETURN x') t(x jsonb);
+        RAISE EXCEPTION 'accepted a NULL record under a NOT NULL element type';
+    EXCEPTION WHEN null_value_not_allowed THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        ASSERT detail LIKE 'Status: error: data exception - %';
+    END;
+END $structured_slots$;
+
+-- §20.7 and §22.10. Different CASE branches can have equal physical
+-- widths and different positions for an empty list or a nested NULL.
+DO $alternate_stores$
+DECLARE
+    item record;
+    q text;
+    state text;
+    detail text;
+    doc jsonb;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('{a:[[n.p]],b:[[]]}', '{a:[[]],b:[[n.p]]}',
+         'LET x TYPED RECORD {a LIST<LIST<INT8>>,b LIST<LIST<INT64>>} = r RETURN x', '22003'),
+        ('{a:[[]],b:[[n.m]]}', '{a:[[n.m]],b:[[]]}',
+         'LET x TYPED LIST<LIST<INT64 NOT NULL>> = r.b RETURN x', '22004'),
+        ('{a:[NULL],b:[[]]}', '{a:[[]],b:[NULL]}',
+         'RETURN r.a AS y NEXT LET x TYPED LIST<LIST<INT64> NOT NULL> = y RETURN x', '22004'),
+        ('{a:[[],[n.i]],b:[[n.i]]}', '{a:[[n.i]],b:[[],[n.i]]}',
+         'LET x TYPED LIST<LIST<INT64>>[1] = r.a RETURN x', '2202F'),
+        ('{a:[{v:n.m}],b:[n.i]}', '{a:[n.i],b:[{v:n.m}]}',
+         'LET y TYPED RECORD {a LIST<INT64|RECORD {v INT64}>,b LIST<INT64|RECORD {v INT64}>} = r
+          RETURN y NEXT LET x TYPED LIST<INT64|RECORD {v INT64 NOT NULL}> = y.a RETURN x', '22004'),
+        ('{a:[n.p],b:[{v:n.i}]}', '{a:[{v:n.i}],b:[n.p]}',
+         'LET x TYPED RECORD {a LIST<INT8|RECORD {v INT64}>,b LIST<INT64|RECORD {v INT64}>} = r RETURN x', '22003')
+    ) t(chosen,other,store,err) LOOP
+        q := 'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN '||item.chosen||
+             ' ELSE '||item.other||' END AS r NEXT '||item.store;
+        BEGIN
+            SELECT x INTO STRICT doc FROM gql.request(q) t(x jsonb);
+            RAISE EXCEPTION 'unvalidated CASE branch % returned %',q,doc;
+        EXCEPTION WHEN numeric_value_out_of_range OR null_value_not_allowed OR SQLSTATE '2202F' THEN
+            GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+            ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
+        END;
+    END LOOP;
+    ASSERT (SELECT x='[[]]'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN NOT n.b THEN {a:[[n.p]],b:[[]]}
+         ELSE {a:[[]],b:[[n.p]]} END AS r NEXT RETURN r.a AS a
+         NEXT LET x TYPED LIST<LIST<INT8 NOT NULL>> = a RETURN x') t(x jsonb));
+    ASSERT (SELECT x='[[7]]'::jsonb FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {a:[[n.i,n.m]],b:[]}
+         ELSE {a:[],b:[[n.i,n.m]]} END AS r NEXT
+         LET y TYPED RECORD {a LIST<LIST<INT64>[1]>,b LIST<LIST<INT64>>} = r
+         RETURN y NEXT RETURN y.a AS a NEXT RETURN a AS x') t(x jsonb));
+    -- A previous LET may remove a NULL inside a nested list.
+    -- The retained element still needs the next destination's check.
+    FOREACH q IN ARRAY ARRAY[
+        'LET y TYPED RECORD {a LIST<LIST<INT64>[1]>,b LIST<LIST<INT64>>} =
+         CASE WHEN n.b THEN {a:[[n.p,n.m]],b:[[]]} ELSE {a:[[]],b:[[n.i]]} END RETURN y',
+        'RETURN CASE WHEN n.b THEN {a:[[n.p,n.m]],b:[[]]} ELSE {a:[[]],b:[[n.i]]} END AS r
+         NEXT LET y TYPED RECORD {a LIST<LIST<INT64>[1]>,b LIST<LIST<INT64>>} = r RETURN y'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request('MATCH (n:Numbers) '||q||
+                ' NEXT LET x TYPED RECORD {a LIST<LIST<INT8>>,b LIST<LIST<INT64>>} = y RETURN x') t(x jsonb);
+            RAISE EXCEPTION 'skipped assignment after truncation in %',q;
+        EXCEPTION WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail LIKE 'Status: error: data exception - %';
+        END;
+    END LOOP;
+END $alternate_stores$;
+
+-- §20.7 and §22.10. A single CASE can have more than two distinct
+-- constructor shapes. Preserve each shape through projection and LET.
+DO $fixed_alternatives$
+DECLARE
+    item record;
+    q text;
+    state text;
+    detail text;
+    doc jsonb;
+    target constant text := 'LIST<INT8 | LIST<INT8 NOT NULL> | RECORD {v INT8 NOT NULL}>';
+    wide constant text := 'LIST<INT64 | LIST<INT64> | RECORD {v INT64}>';
+    path text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('WHEN n.b THEN {a:[n.p]} WHEN NOT n.b THEN {a:[[n.m]]} ELSE {a:[{v:n.i}]}','22003'),
+        ('WHEN NOT n.b THEN {a:[n.p]} WHEN n.b THEN {a:[[n.m]]} ELSE {a:[{v:n.i}]}','22004'),
+        ('WHEN NOT n.b THEN {a:[n.i]} WHEN NOT n.b THEN {a:[[n.i]]} ELSE {a:[{v:n.p}]}','22003'),
+        ('WHEN NOT n.b THEN {a:[n.i]} WHEN NOT n.b THEN {a:[[]]}
+          WHEN NOT n.b THEN {a:[[n.i]]} ELSE {a:[{v:n.m}]}','22004')
+    ) t(branches,err) LOOP
+        FOREACH path IN ARRAY ARRAY[
+            'LET x TYPED '||target||' = r.a RETURN x',
+            'RETURN r.a AS v NEXT LET x TYPED '||target||' = v RETURN x NEXT RETURN x',
+            'LET y TYPED RECORD {a '||wide||'} = r RETURN y NEXT LET x TYPED '||target||' = y.a RETURN x'
+        ] LOOP
+            q := 'MATCH (n:Numbers) RETURN CASE '||item.branches||' END AS r NEXT '||path;
+            BEGIN
+                SELECT x INTO STRICT doc FROM gql.request(q) t(x jsonb);
+                RAISE EXCEPTION 'unvalidated alternative % returned %',q,doc;
+            EXCEPTION WHEN numeric_value_out_of_range OR null_value_not_allowed THEN
+                GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+                ASSERT state=item.err AND detail LIKE 'Status: error: data exception - %',q||' '||state;
+            END;
+        END LOOP;
+    END LOOP;
+    q := 'MATCH (n:Numbers) RETURN CASE WHEN NOT n.b THEN {a:[n.p]} WHEN n.b THEN {a:[[]]}
+          WHEN n.b THEN {a:[[n.m]]} ELSE {a:[{v:n.m}]} END AS r NEXT LET x TYPED '||
+          target||' = r.a RETURN x NEXT RETURN x';
+    ASSERT (SELECT x='[[]]'::jsonb FROM gql.request(q) t(x jsonb)),q;
+    q := 'MATCH (n:Numbers) RETURN CASE WHEN NOT n.b THEN {a:[n.p]} WHEN NOT n.b THEN {a:[[n.i]]}
+          WHEN NOT n.b THEN {a:[{v:n.i}]} END AS r NEXT LET x TYPED '||target||' = r.a RETURN x NEXT RETURN x';
+    ASSERT (SELECT x IS NULL FROM gql.request(q) t(x jsonb)),q;
+    -- NEXT can carry each alternative separately before the CASE.
+    FOREACH path IN ARRAY ARRAY[
+        'WHEN sel THEN a1 ELSE a2',
+        'WHEN sel THEN a1 WHEN NOT sel THEN a2 ELSE a3'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN {a:[n.p],b:n.s} AS a1,{a:[[n.m]],b:n.s} AS a2,
+              {a:[{v:n.i}],b:n.s} AS a3,n.b AS sel NEXT RETURN CASE '||path||
+              ' END AS r NEXT RETURN r.a AS a NEXT LET x TYPED '||target||' = a RETURN x';
+        BEGIN
+            PERFORM FROM gql.request(q) t(x jsonb);
+            RAISE EXCEPTION 'skipped previously projected alternative in %',q;
+        EXCEPTION WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail LIKE 'Status: error: data exception - %';
+        END;
+    END LOOP;
+    -- A repeated reference already carries its shape discriminator.
+    ASSERT (SELECT v FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {x:[n.f/10]} WHEN NOT n.b THEN {x:[]}
+         ELSE {x:n.i} END AS x NEXT RETURN COALESCE(x,x) AS x
+         NEXT RETURN x={x:[0.1e0]} AND x<>{x:[0.1]} AS v') t(v boolean));
+    ASSERT (SELECT v FROM gql.request(
+        'MATCH (n:Numbers) RETURN CASE WHEN NOT n.b THEN {x:[n.f/10]} WHEN n.b THEN {x:[]}
+         ELSE {x:n.i} END AS x NEXT RETURN x.x AS k NEXT RETURN k=[] AND k IS NOT NULL AS v') t(v boolean));
+    -- A missing member is NULL. It cannot disable validation of the
+    -- same field on a different branch.
+    FOREACH path IN ARRAY ARRAY[
+        'WHEN n.b THEN {a:[n.p],b:n.s} ELSE {b:n.s}',
+        'WHEN NOT n.b THEN {a:[],b:n.s} WHEN n.b THEN {a:[n.p],b:n.s} ELSE {b:n.s}'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN CASE '||path||' END AS r NEXT LET x TYPED '||
+             target||' = r.a RETURN x NEXT RETURN x';
+        BEGIN
+            PERFORM FROM gql.request(q) t(x jsonb);
+            RAISE EXCEPTION 'skipped present field in %',q;
+        EXCEPTION WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail LIKE 'Status: error: data exception - %';
+        END;
+    END LOOP;
+    q := 'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {b:n.s}
+          WHEN NOT n.b THEN {a:[[n.m]],b:n.s} ELSE {a:[n.p],b:n.s} END AS r NEXT LET y TYPED '||target;
+    ASSERT (SELECT x IS NULL FROM gql.request(q||' = r.a RETURN y NEXT RETURN y AS x') t(x jsonb));
+    BEGIN
+        PERFORM FROM gql.request(q||' NOT NULL = r.a RETURN y NEXT RETURN y AS x') t(x jsonb);
+        RAISE EXCEPTION 'accepted a missing field under a NOT NULL type';
+    EXCEPTION WHEN null_value_not_allowed THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        ASSERT detail LIKE 'Status: error: data exception - %';
+    END;
+END $fixed_alternatives$;
+
+-- Check the declared result type separately from the SQL JSONB carrier.
+-- A null record has no field value even if its field type is material.
+CREATE FUNCTION pg_temp.null_site(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
+DO $nullable_record_sites$
+DECLARE
+    item record;
+    q text;
+    value jsonb;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('RECORD {v INT64 NOT NULL}', 'NULL', 'RETURN r.v AS v', true, NULL::jsonb),
+        ('RECORD {v INT64 NOT NULL}', 'NULL', 'RETURN r NEXT RETURN r.v AS v', true, NULL),
+        ('RECORD {v INT64 NOT NULL}', 'COALESCE(NULL,NULL)', 'RETURN r NEXT RETURN r.v AS v', true, NULL),
+        ('RECORD {v INT64 NOT NULL}', '{v:1}', 'RETURN r NEXT RETURN r.v AS v', true, '1'),
+        ('RECORD {v INT64 NOT NULL} NOT NULL', '{v:1}', 'RETURN r NEXT RETURN r.v AS v', false, '1'),
+        ('RECORD {a RECORD {v INT64 NOT NULL} NOT NULL}', 'NULL',
+         'RETURN r NEXT RETURN r.a AS s NEXT RETURN s.v AS v', true, NULL),
+        ('RECORD {a RECORD {v INT64 NOT NULL} NOT NULL}', '{a:{v:1}}',
+         'RETURN r NEXT RETURN r.a AS s NEXT RETURN s.v AS v', true, '1'),
+        ('RECORD {a RECORD {v INT64 NOT NULL} NOT NULL} NOT NULL', '{a:{v:1}}',
+         'RETURN r NEXT RETURN r.a AS s NEXT RETURN s.v AS v', false, '1')
+    ) AS cases(type_name,source,suffix,nullable,expected) LOOP
+        q := format('LET r TYPED %s = %s %s',item.type_name,item.source,item.suffix);
+        SELECT v INTO STRICT value FROM gql.request(q) AS t(v jsonb);
+        ASSERT value IS NOT DISTINCT FROM item.expected,q;
+        ASSERT pg_temp.null_site(q,'EXACT NUMERIC DATA',item.nullable),q;
+    END LOOP;
+END $nullable_record_sites$;
+
+-- §4.12.1 D4. For each ordered pair, probe the target's length
+-- boundary and a nullable leaf independently through public IS TYPED.
+CREATE TEMP TABLE bounded_bool_list_witnesses AS
+WITH descriptions AS
+(
+    SELECT i, lim, nullable,
+           format('items LIST<BOOLEAN%s>[%s] NOT NULL',
+               CASE WHEN nullable THEN '' ELSE ' NOT NULL' END, lim) AS items_type
+    FROM (VALUES (0,1,false), (1,1,true), (2,2,false), (3,2,true)) AS d(i,lim,nullable)
+)
+SELECT a.i AS src_id, b.i AS dst_id, w.kind, r.src_ok, r.dst_ok,
+       CASE w.kind WHEN 0 THEN a.lim > b.lim ELSE a.nullable END AS src_expected,
+       CASE w.kind WHEN 0 THEN false ELSE b.nullable END AS dst_expected,
+       a.lim <= b.lim AND (NOT a.nullable OR b.nullable) AS included
+FROM descriptions a CROSS JOIN descriptions b
+CROSS JOIN (VALUES (0), (1)) AS w(kind)
+CROSS JOIN LATERAL (SELECT format('RECORD {anchor:TRUE,items:[%s]}',
+    CASE w.kind WHEN 0 THEN repeat('TRUE,',b.lim) || 'TRUE' ELSE 'NULL' END) AS literal) AS x
+CROSS JOIN LATERAL gql.request(format(
+    'RETURN %1$s IS TYPED RECORD {anchor BOOLEAN NOT NULL,%2$s} NOT NULL AS src_ok,
+            %1$s IS TYPED RECORD {%3$s,anchor BOOLEAN NOT NULL} NOT NULL AS dst_ok',
+    x.literal,a.items_type,b.items_type)) AS r(src_ok boolean,dst_ok boolean);
+
+DO $bounded_bool_list_subtyping$
+BEGIN
+    ASSERT (SELECT count(*)=32 AND bool_and(src_ok IS NOT DISTINCT FROM src_expected
+                                           AND dst_ok IS NOT DISTINCT FROM dst_expected)
+            FROM bounded_bool_list_witnesses);
+    ASSERT (SELECT count(*)=16 AND bool_and(witness_inclusion = included)
+            FROM (SELECT bool_and(NOT src_ok OR dst_ok) AS witness_inclusion, included
+                  FROM bounded_bool_list_witnesses GROUP BY src_id,dst_id,included) AS dirs);
+END $bounded_bool_list_subtyping$;
+DROP TABLE bounded_bool_list_witnesses;
+
+-- §4.12.1 D5. Each witness is tested against both nested list headings
+-- to observe inclusion separately from candidate selection and ordering.
+CREATE FUNCTION pg_temp.check_site_type_relationships() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_site_type_relationships' LANGUAGE C;
+DO $site_type_relationships$
+DECLARE
+    left_shape constant text := 'RECORD {payload RECORD {
+        a LIST<BOOLEAN NOT NULL>[1] NOT NULL,b LIST<BOOLEAN NOT NULL>[2] NOT NULL
+    } NOT NULL} NOT NULL';
+    right_shape constant text := 'RECORD {payload RECORD {
+        a LIST<BOOLEAN NOT NULL>[2] NOT NULL,b LIST<BOOLEAN NOT NULL>[1] NOT NULL
+    } NOT NULL} NOT NULL';
+    shared_shape constant text := 'RECORD {payload RECORD {
+        a LIST<BOOLEAN NOT NULL>[2] NOT NULL,b LIST<BOOLEAN NOT NULL>[2] NOT NULL
+    } NOT NULL} NOT NULL';
+    required_mark constant text := 'RECORD {payload RECORD {mark BOOLEAN NOT NULL} NOT NULL} NOT NULL';
+    permitted_mark constant text := 'RECORD {payload RECORD {mark BOOLEAN} NOT NULL} NOT NULL';
+    item record;
+    q text;
+    observed_left boolean;
+    observed_right boolean;
+BEGIN
+    ASSERT pg_temp.check_site_type_relationships();
+    FOR item IN SELECT * FROM (VALUES
+        ('RECORD {payload:RECORD {a:[TRUE],b:[FALSE,TRUE]}}',left_shape,right_shape,true,false,true),
+        ('RECORD {payload:RECORD {a:[FALSE,TRUE],b:[TRUE]}}',left_shape,right_shape,false,true,true),
+        ('RECORD {payload:RECORD {a:[TRUE],b:[FALSE]}}',left_shape,right_shape,true,true,true),
+        ('RECORD {payload:RECORD {mark:TRUE}}',required_mark,permitted_mark,true,true,false),
+        ('RECORD {payload:RECORD {mark:NULL}}',required_mark,permitted_mark,false,true,false)
+    ) AS cases(expr,left_type,right_type,expected_l,expected_r,check_shared) LOOP
+        q := format('RETURN %s IS TYPED %s AS la,%s IS TYPED %s AS lb',
+                    item.expr,item.left_type,item.expr,item.right_type);
+        SELECT la,lb INTO STRICT observed_left,observed_right FROM gql.request(q) t(la boolean,lb boolean);
+        ASSERT observed_left IS NOT DISTINCT FROM item.expected_l
+            AND observed_right IS NOT DISTINCT FROM item.expected_r,q;
+        IF item.check_shared THEN
+            q := format('RETURN %s IS TYPED %s AS fits',item.expr,shared_shape);
+            ASSERT (SELECT count(*)=1 AND bool_and(fits) FROM gql.request(q) t(fits boolean)),q;
+        END IF;
+    END LOOP;
+
+    q := format('LET v TYPED %s = RECORD {payload:RECORD {mark:NULL}}
+        RETURN v AS retained NEXT RETURN retained.payload AS inner_rec
+        NEXT RETURN inner_rec.mark AS val NEXT RETURN val IS NULL AS ok',permitted_mark);
+    ASSERT (SELECT count(*)=1 AND bool_and(ok) FROM gql.request(q) t(ok boolean)),q;
+    q := 'LET v TYPED RECORD {payload RECORD {x INT16,y FLOAT} NOT NULL} NOT NULL =
+             RECORD {payload:RECORD {y:7,x:CAST(127 AS INT8)}}
+          RETURN v AS retained NEXT RETURN retained.payload AS inner_rec
+          NEXT RETURN inner_rec.x AS num_v, inner_rec.y AS float_v
+          NEXT RETURN num_v=127 AS qx, float_v IS TYPED FLOAT AS qy, float_v=7e0 AS qz';
+    ASSERT (SELECT count(*)=1 AND bool_and(qx AND qy AND qz)
+            FROM gql.request(q) t(qx boolean,qy boolean,qz boolean)),q;
+END $site_type_relationships$;
+
+-- §14.2 SR10 / GR2, §22.11–12. Compare the full materialized
+-- records, independent of output order and early disjoint columns.
+DO $set_frames$
+DECLARE
+    op text;
+    q text;
+    detail text;
+    hit boolean;
+    n int;
+    lhs constant text := 'MATCH (n:Numbers) RETURN 1 AS k,{x:[{f:n.f}],a:n.i} AS r ';
+    rhs constant text := ' MATCH (m:Numbers) RETURN {a:m.i,x:[{f:m.f}]} AS r,1 AS k';
+BEGIN
+    FOREACH op IN ARRAY ARRAY['UNION ALL','OTHERWISE','UNION DISTINCT',
+                                'INTERSECT','INTERSECT ALL','EXCEPT','EXCEPT ALL'] LOOP
+        q := lhs || op || rhs;
+        n := CASE WHEN op='UNION ALL' THEN 2 WHEN op LIKE 'EXCEPT%' THEN 0 ELSE 1 END;
+        ASSERT (SELECT count(*)=n AND COALESCE(bool_and(k='1' AND r='{"a":7,"x":[{"f":1}]}'),true)
+                FROM gql.request(q) t(k jsonb,r jsonb)),q;
+        q := q || ' NEXT RETURN r IS TYPED RECORD{a INT,x LIST<RECORD{f FLOAT}>} AS v';
+        ASSERT (SELECT count(*)=n AND COALESCE(bool_and(v IS TRUE),true)
+                FROM gql.request(q) t(v boolean)),q;
+        IF op IN ('UNION ALL','OTHERWISE') THEN
+            CONTINUE;
+        END IF;
+        -- Even an empty INTERSECT must check all cross-input pairs.
+        FOREACH q IN ARRAY ARRAY[
+            lhs || op || replace(replace(rhs,'m.f','m.s'),'1 AS k','2 AS k'),
+            'MATCH (n:Numbers) RETURN n.i AS v ' || op ||
+                ' MATCH (m:Numbers) RETURN m.b AS v',
+            'MATCH (n:Numbers) RETURN [n.i,n.s] AS v ' || op ||
+                ' MATCH (m:Numbers) RETURN [m.i,m.b] AS v'
+        ] LOOP
+            BEGIN
+                PERFORM FROM gql.request(q || ' NEXT RETURN TRUE AS v') t(v boolean);
+                RAISE EXCEPTION 'missed comparison in %',q;
+            EXCEPTION WHEN SQLSTATE '22G04' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: data exception - values not comparable',q;
+            END;
+        END LOOP;
+    END LOOP;
+    -- No material value on the other side. Two incompatible values
+    -- on the same side alone do not cause a cross-input failure.
+    q := 'MATCH (n:Numbers) RETURN {x:n.i} AS y UNION ALL
+          MATCH (n:Numbers) RETURN {x:n.s} AS y INTERSECT
+          MATCH (n:Numbers) RETURN {x:n.missing} AS y NEXT RETURN TRUE AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
+    q := 'MATCH (n:Numbers) WHERE FALSE RETURN {x:n.i} AS y OTHERWISE
+          MATCH (n:Numbers) RETURN {x:n.f} AS y NEXT RETURN y.x IS TYPED FLOAT AS v';
+    SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+    ASSERT hit,q;
+    q := 'MATCH (n:Numbers) RETURN {k:n.i,s:TRUE} AS y UNION ALL
+          MATCH (n:Numbers) WHERE FALSE RETURN {s:1,k:n.i} AS y NEXT RETURN TRUE AS v';
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'property hid an incompatible sibling';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    -- The shared NEXT input and the set check use separate WITH scopes.
+    FOREACH q IN ARRAY ARRAY[
+        'CALL { RETURN 1 AS a NEXT MATCH (n:Numbers) RETURN n.i AS z
+            UNION DISTINCT MATCH (m:Numbers) RETURN m.u AS z } RETURN z=7 AS v',
+        'CALL { MATCH (n:Numbers) RETURN n.i AS a NEXT RETURN a AS z
+            UNION DISTINCT RETURN a AS z } RETURN z=7 AS v'
+    ] LOOP
+        SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+        ASSERT hit,q;
+    END LOOP;
+    -- Do not let the first branch determine whether reading a field
+    -- keeps its approximate tag. The decimal images coincide.
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:Numbers) RETURN {x:1,z:n.i} AS y UNION ALL
+         MATCH (n:Numbers) RETURN {x:1e0,z:n.i} AS y',
+        'MATCH (n:Numbers) RETURN {x:1e0,z:n.i} AS y UNION ALL
+         MATCH (n:Numbers) RETURN {x:1,z:n.i} AS y',
+        'RETURN {x:1,z:7} AS y UNION ALL MATCH (n:Numbers) RETURN {x:n.f,z:n.i} AS y'
+    ] LOOP
+        ASSERT (SELECT count(*)=2 AND count(*) FILTER (WHERE v)=1
+                FROM gql.request(q || ' NEXT RETURN y.x IS TYPED FLOAT AS v') t(v boolean)),q;
+    END LOOP;
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'MATCH (n:Numbers) RETURN {x:n.f} AS y UNION ALL RETURN {x:1e0} AS y
+         NEXT RETURN y IS TYPED RECORD{x FLOAT} AS v') t(v boolean));
+END $set_frames$;
+
+-- §14.2 GR 2. A CASE without ELSE contributes an implicit NULL.
+-- Conditions and selectors never supply the output field.
+DO $set_choices$
+DECLARE
+    arm text;
+    lhs text;
+    rhs text;
+    q text;
+    hit boolean;
+    op text;
+BEGIN
+    FOREACH arm IN ARRAY ARRAY[
+        'CASE n.b WHEN FALSE THEN n.i WHEN TRUE THEN n.f END',
+        'CASE WHEN n.b THEN n.f ELSE n.i END',
+        'COALESCE(n.missing,n.f)',
+        'NULLIF(n.f,2)'
+    ] LOOP
+        lhs := 'MATCH (n:Numbers) RETURN {x:[{v:'||arm||'}]} AS y';
+        rhs := 'MATCH (n:Numbers) WHERE FALSE RETURN {x:[{v:1}]} AS y';
+        FOREACH q IN ARRAY ARRAY[lhs||' UNION ALL '||rhs,rhs||' UNION DISTINCT '||lhs,
+                                  lhs||' EXCEPT ALL '||rhs,rhs||' OTHERWISE '||lhs] LOOP
+            SELECT v INTO STRICT hit FROM gql.request(q||
+                ' NEXT RETURN y IS TYPED RECORD{x LIST<RECORD{v FLOAT NOT NULL}>} AS v') t(v boolean);
+            ASSERT hit,q;
+        END LOOP;
+        FOREACH op IN ARRAY ARRAY['UNION DISTINCT','EXCEPT','EXCEPT ALL','INTERSECT','INTERSECT ALL'] LOOP
+            q := lhs||' '||op||' MATCH (n:Numbers) RETURN {x:[{v:n.s}]} AS y';
+            BEGIN
+                PERFORM FROM gql.request(q) t(y jsonb);
+                RAISE EXCEPTION 'missed conditional comparison in %',q;
+            EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+            END;
+        END LOOP;
+    END LOOP;
+    q := 'MATCH (n:Numbers) RETURN {x:CASE WHEN FALSE THEN n.f END} AS y
+          UNION ALL MATCH (n:Numbers) WHERE FALSE RETURN {x:n.i} AS y
+          NEXT RETURN y.x IS NULL AS v';
+    SELECT v INTO STRICT hit FROM gql.request(q) t(v boolean);
+    ASSERT hit,q;
+END $set_choices$;
+
+
+-- §23.1, §20.21 GR4. Check the data exception where it reaches the
+-- host, including a second throw from a nested exception handler.
+DO $division_status$
+DECLARE
+    args gql.parameter[] := ARRAY[
+        ROW('z',gql.pack_property_scalar('-0'::float8))::gql.parameter,
+        ROW('f',gql.pack_property_scalar(1::float8))::gql.parameter];
+    q text;
+    item text;
+    prefix text;
+    detail text;
+    caught int := 0;
+    expected constant text := 'Status: error: data exception - division by zero';
+BEGIN
+    FOREACH item IN ARRAY ARRAY[
+        '1/0', '1/$z', '$f/0', '$f/$z', 'n.i/n.z', 'n.i/$z', 'n.f/n.z', 'n.f/$z',
+        '1'||repeat('*n.i/n.i',520)||'/n.z',
+        'n.f'||repeat('*$f',520)||'/$z'
+    ] LOOP
+        FOREACH prefix IN ARRAY ARRAY['', 'CASE '||repeat('WHEN FALSE THEN 0 ',520)||'WHEN n.b THEN '] LOOP
+            FOREACH q IN ARRAY ARRAY[
+                'MATCH (n:Numbers) RETURN ('||prefix||item||
+                    CASE WHEN prefix='' THEN '' ELSE ' ELSE 0 END' END||') IS NULL AS hit',
+                'RETURN EXISTS { MATCH (n:Numbers) WHERE ('||prefix||item||
+                    CASE WHEN prefix='' THEN '' ELSE ' ELSE 0 END' END||') IS NULL RETURN n } AS hit'
+            ] LOOP
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),left(q,80);
+                BEGIN
+                    BEGIN
+                        PERFORM FROM gql.request(q,args) AS t(hit boolean);
+                        RAISE EXCEPTION 'missed 22012 for %',left(q,80);
+                    EXCEPTION WHEN division_by_zero THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT detail = expected,left(q,80);
+                        RAISE;
+                    END;
+                EXCEPTION WHEN division_by_zero THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT detail = expected,left(q,80);
+                    caught := caught + 1;
+                END;
+                ASSERT (SELECT hit FROM gql.request('RETURN TRUE AS hit') AS t(hit boolean));
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT caught=40;
+END $division_status$;
+
+
+-- §4.14.4.3 and §20.7 SR 5. Cross the result alternatives in
+-- both operand positions. NULL suppresses an outer product's checks,
+-- but a selected primary still has to evaluate its own operators.
+DO $choice_candidates$
+DECLARE
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+    replay constant text := 'CASE '||repeat('WHEN FALSE THEN 0 ',520)||'WHEN n.b THEN ';
+    item record;
+    q text;
+    expr text;
+    detail text;
+    err text;
+    frame gql.property_scalar;
+    actual numeric;
+    want numeric;
+    digits integer;
+    state text;
+BEGIN
+    FOR item IN WITH inputs(term,kind,x,s) AS (VALUES
+        ('CASE WHEN n.b THEN n.d*4 END','exact',29,3),
+        ('CASE n.i WHEN 7 THEN n.i/n.i ELSE n.d*4 END','exact',1,1000),
+        ('CASE WHEN n.b THEN n.d*4 ELSE n.s END','exact',29,0),
+        ('COALESCE(NULLIF(NULL,1),n.d*4,1)','exact',29,3),
+        ('COALESCE(n.u,n.i/n.i)','exact',7,0),
+        ('NULLIF(n.d*4,n.z)','exact',29,3),
+        ('CASE WHEN n.b THEN n.f ELSE n.d*4 END','float',1,NULL),
+        ('CASE WHEN NOT n.b THEN n.i ELSE NULL END','missing',NULL,NULL),
+        ('CASE WHEN NOT n.b THEN n.d*4 ELSE n.s END','invalid',NULL,NULL),
+        ('COALESCE(n.m,n.b,n.i/n.i)','invalid',NULL,NULL)
+    )
+    SELECT '('||a.term||')*('||b.term||')' AS product,
+        'missing' IN (a.kind,b.kind) AS missing, 'invalid' IN (a.kind,b.kind) AS invalid,
+        'float' IN (a.kind,b.kind) AS approximate,a.x*b.x AS expected,a.s+b.s AS places
+    FROM inputs a CROSS JOIN inputs b LOOP
+        want := item.expected;
+        digits := item.places;
+        state := CASE WHEN item.invalid AND NOT item.missing THEN '22G03' END;
+        FOREACH expr IN ARRAY ARRAY[item.product,replay||item.product||' ELSE 0 END'] LOOP
+            q := prefix||expr||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),item.product;
+            BEGIN
+                SELECT v INTO STRICT frame FROM gql.request(q) t(v gql.property_scalar);
+                ASSERT state IS NULL,item.product;
+                IF item.missing THEN
+                    ASSERT frame IS NULL,item.product;
+                ELSIF item.approximate THEN
+                    ASSERT (gql.unpack_numeric_scalar(frame)).approximate=want::float8,item.product;
+                ELSE
+                    actual := (gql.unpack_numeric_scalar(frame)).exact;
+                    ASSERT actual=want AND scale(actual)=digits,item.product;
+                END IF;
+            EXCEPTION WHEN SQLSTATE '22G03' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT state='22G03' AND detail='Status: error: data exception - invalid value type',item.product;
+            END;
+        END LOOP;
+    END LOOP;
+
+    FOR item IN SELECT * FROM (VALUES
+        ('-(CASE WHEN n.b THEN n.x+0 END)',2147483648,0,NULL),
+        ('-(CASE n.i WHEN 7 THEN n.y+0 ELSE n.i/n.i END)',9223372036854775808,0,NULL),
+        ('-(CASE WHEN n.b THEN -n.w ELSE NULL END)',9223372036854775808,3,NULL),
+        ('-NULLIF(n.x+0,n.z)',2147483648,0,NULL),
+        ('-COALESCE(NULL,n.d*4,n.i/n.i)',-29,3,NULL),
+        ('-(CASE WHEN n.b THEN n.d*4 ELSE 1/n.z END)',-29,3,NULL),
+        ('-(CASE WHEN n.b THEN n.i/n.i ELSE CASE WHEN n.b THEN n.d*4 END END)',-1,1000,NULL),
+        ('-(CASE WHEN n.b THEN n.x+0 ELSE n.i END)',NULL,NULL,'22003'),
+        ('-(CASE WHEN n.b THEN +n.x ELSE NULL END)',NULL,NULL,'22003'),
+        ('-(CASE WHEN n.b THEN n.i/n.z ELSE n.m END)*n.m',NULL,NULL,'22012')
+    ) t(term,expected,places,expected_state) LOOP
+        FOREACH expr IN ARRAY ARRAY[item.term,item.term||repeat('+0',520),
+            item.term||repeat('*1',520),replay||item.term||' ELSE 0 END'] LOOP
+            q := prefix||expr||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),item.term;
+            BEGIN
+                SELECT (gql.unpack_numeric_scalar(v)).exact INTO STRICT actual
+                    FROM gql.request(q) t(v gql.property_scalar);
+                ASSERT item.expected_state IS NULL AND actual=item.expected
+                    AND scale(actual)=item.places,item.term;
+            EXCEPTION WHEN numeric_value_out_of_range OR division_by_zero THEN
+                GET STACKED DIAGNOSTICS err = RETURNED_SQLSTATE,detail = PG_EXCEPTION_DETAIL;
+                ASSERT err=item.expected_state AND detail='Status: error: data exception - '||
+                    CASE err WHEN '22003' THEN 'numeric value out of range' ELSE 'division by zero' END,
+                    item.term||' '||err;
+            END;
+        END LOOP;
+    END LOOP;
+END $choice_candidates$;
+
+-- §4.14.4.2. Raw GG01 leaves in the minimum RETURN DISTINCT, plus
+-- controls for GQ20, GQ15 and GQ03. Reaching a selected negative
+-- minimum distinguishes early selection from general exact arithmetic.
+DO $leaf_candidates$
+DECLARE
+    item record;
+    src text;
+    expr text;
+    q text;
+    detail text;
+    state text;
+    want text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('f','@+9007199254740992=9007199254740992e0',NULL),
+        ('p','-(-@)=2147483648',NULL),('w','-(-@)=9223372036854775808',NULL),
+        ('b','@ IS TRUE',NULL),('m','@ IS UNKNOWN',NULL),('s','@ IS NORMALIZED',NULL),
+        ('x','-@=1','22003'),('y','-@=1','22003'),
+        ('s','@ IS TRUE','22G03'),('b','@ IS NORMALIZED','22G03'),('s','@+0=0','22G03')
+    ) t(key,body,err) LOOP
+        src := 'MATCH (n:Numbers) RETURN n.'||item.key||' AS t';
+        expr := replace(item.body,'@','t')||' AS v';
+        FOREACH q IN ARRAY ARRAY[
+            'MATCH (n:Numbers) RETURN DISTINCT '||replace(item.body,'@','n.'||item.key)||' AS v',
+            src||' GROUP BY n NEXT RETURN '||expr,
+            src||' UNION '||src||' NEXT RETURN '||expr
+        ] LOOP
+            IF position(' NEXT ' IN q)=0 THEN
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            END IF;
+            BEGIN
+                ASSERT (SELECT v FROM gql.request(q) t(v bool)),q;
+                ASSERT item.err IS NULL,q;
+            EXCEPTION WHEN SQLSTATE '22G03' OR numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL,state=RETURNED_SQLSTATE;
+                want := CASE state WHEN '22003' THEN 'numeric value out of range' ELSE 'invalid value type' END;
+                ASSERT state=item.err AND detail='Status: error: data exception - '||want,q;
+            END;
+        END LOOP;
+    END LOOP;
+END $leaf_candidates$;
+
+-- §4.14.4.2–3. Apply the strict family test to the selected result,
+-- including separate character and numeric operands of LEFT/RIGHT.
+-- A disjoint conditional still fails before any branch is evaluated.
+DO $strict_choice_inputs$
+DECLARE
+    item record;
+    q text;
+    detail text;
+    state text;
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+    replay constant text := 'CASE '||repeat('WHEN FALSE THEN FALSE ',520)||'ELSE ';
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('(CASE WHEN TRUE THEN TRUE ELSE 1 END) IS TRUE',NULL,1),
+        ('NOT (CASE 1 WHEN 1 THEN FALSE ELSE 1 END)',NULL,1),
+        ('CASE WHEN COALESCE(TRUE,1) THEN TRUE ELSE FALSE END',NULL,1),
+        ('(CASE WHEN FALSE THEN TRUE WHEN FALSE THEN 1 END) IS UNKNOWN',NULL,1),
+        ('(CASE WHEN FALSE THEN TRUE WHEN FALSE THEN 1 END) IS NOT TRUE',NULL,1),
+        ('(CASE WHEN TRUE THEN TRUE ELSE 1 END) IS NOT FALSE',NULL,1),
+        ('NOT (CASE WHEN TRUE THEN FALSE ELSE 1 END) IS TRUE',NULL,1),
+        ('(CASE WHEN TRUE THEN TRUE ELSE 1 END) IS NOT UNKNOWN',NULL,1),
+        ('NULLIF(CASE WHEN TRUE THEN TRUE ELSE 1 END,TRUE) IS UNKNOWN',NULL,1),
+        ('(CASE WHEN TRUE THEN ''x'' ELSE TRUE END) IS NORMALIZED',NULL,1),
+        ('CHAR_LENGTH(COALESCE(''ab'',1))=2',NULL,1),
+        ('UPPER(CASE 1 WHEN 1 THEN ''a'' ELSE FALSE END)=''A''',NULL,1),
+        ('TRIM(CASE WHEN TRUE THEN '' a '' ELSE 2 END)=''a''',NULL,1),
+        ('RIGHT(COALESCE(''ab'',TRUE),CASE WHEN TRUE THEN 1 ELSE ''x'' END)=''b''',NULL,2),
+        ('NORMALIZE(CASE WHEN TRUE THEN COALESCE(''x'',1) ELSE TRUE END)=''x''',NULL,1),
+        ('(CASE WHEN TRUE THEN ''a'' ELSE FALSE END)||COALESCE(''b'',2)=''ab''',NULL,2),
+        ('CASE WHEN TRUE THEN TRUE ELSE (CASE WHEN TRUE THEN 1 ELSE TRUE END) IS TRUE END',NULL,1),
+        ('CASE WHEN TRUE THEN TRUE ELSE CHAR_LENGTH(COALESCE(TRUE,''x''))=1 END',NULL,1),
+        ('(CASE WHEN TRUE THEN 1 ELSE TRUE END) IS TRUE','22G03',1),
+        ('NOT COALESCE(1,TRUE)','22G03',1),
+        ('CASE WHEN COALESCE(1,TRUE) THEN TRUE ELSE FALSE END','22G03',1),
+        ('(CASE WHEN TRUE THEN TRUE ELSE ''x'' END) IS NORMALIZED','22G03',1),
+        ('CHAR_LENGTH(COALESCE(TRUE,''x''))=1','22G03',1),
+        ('LEFT(COALESCE(1,''ab''),COALESCE(1,FALSE))=''a''','22G03',2),
+        ('RIGHT(COALESCE(''ab'',TRUE),COALESCE(FALSE,1))=''b''','22G03',2),
+        ('COALESCE(''a'',FALSE)||COALESCE(2,''b'')=''ab''','22G03',2),
+        ('COALESCE(FALSE,''a'')||COALESCE(''b'',2)=''ab''','22G03',2),
+        ('CASE WHEN TRUE THEN TRUE ELSE (CASE WHEN TRUE THEN 1 ELSE ''x'' END) IS TRUE END','42000',1),
+        ('CASE WHEN TRUE THEN TRUE ELSE CHAR_LENGTH(COALESCE(TRUE,1))=1 END','42000',1)
+    ) t(expr,err,unions) LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN '||item.expr||' AS v',
+            prefix||item.expr||' AS v',
+            prefix||replay||item.expr||' END AS v',
+            'RETURN EXISTS { MATCH (n:Numbers) WHERE '||item.expr||' RETURN n } AS v'
+        ] LOOP
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) =
+                array_fill('GV65'::text,ARRAY[item.unions]) ||
+                array_fill('GV67'::text,ARRAY[item.unions]),right(q,140);
+            BEGIN
+                ASSERT (SELECT v FROM gql.request(q) t(v boolean)),right(q,140);
+                ASSERT item.err IS NULL,right(q,140);
+            EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+                ASSERT state=item.err AND detail='Status: error: '||CASE state
+                    WHEN '42000' THEN 'syntax error or access rule violation'
+                    ELSE 'data exception - invalid value type' END,
+                    right(q,140)||' '||state||' '||SQLERRM;
+            END;
+        END LOOP;
+    END LOOP;
+    -- GF01 controls use the same strict numeric selection.
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN ABS(CASE WHEN TRUE THEN -1 ELSE FALSE END)=1 AS v',
+        'RETURN MOD(COALESCE(3,FALSE),COALESCE(2,''x''))=1 AS v',
+        'RETURN SQRT(CASE WHEN TRUE THEN 1 ELSE FALSE END)=1 AS v'
+    ] LOOP
+        ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GF01'),q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+END $strict_choice_inputs$;
+
+-- §4.14.4.2–3. A closed choice with one numeric alternative can
+-- reach a strict numeric arm. Distinguish a missing operand from
+-- a selected value outside that arm and from a disjoint static type.
+DO $numeric_choice_arms$
+DECLARE
+    item record;
+    q text;
+    state text;
+    detail text;
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+    replay constant text := 'CASE '||repeat('WHEN FALSE THEN FALSE ',520)||'ELSE ';
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('+(CASE WHEN TRUE THEN 1 ELSE FALSE END)=1',NULL,1),
+        ('2*(CASE 1 WHEN 1 THEN 3 ELSE ''x'' END)=6',NULL,1),
+        ('COALESCE(UNKNOWN,1)+1=2',NULL,1),
+        ('(CASE WHEN TRUE THEN 1e0 ELSE FALSE END)+9007199254740992=9007199254740992e0',NULL,1),
+        ('(CASE WHEN TRUE THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE TRUE END)-9007199254740992=0',NULL,1),
+        ('((CASE WHEN FALSE THEN TRUE WHEN FALSE THEN 1 END)+1) IS NULL',NULL,1),
+        ('((CASE WHEN TRUE THEN FALSE ELSE 1 END)*NULL) IS NULL',NULL,1),
+        ('(NULL/(CASE 1 WHEN 1 THEN ''x'' ELSE 0 END)) IS NULL',NULL,1),
+        ('CASE WHEN TRUE THEN TRUE ELSE +(CASE WHEN TRUE THEN FALSE ELSE 1 END)=1 END',NULL,1),
+        ('+(CASE WHEN TRUE THEN FALSE ELSE 1 END)=1','22G03',1),
+        ('1+(CASE 1 WHEN 1 THEN ''x'' ELSE 2 END)=3','22G03',1),
+        ('COALESCE(''x'',1)-1=1','22G03',1),
+        ('-(CASE WHEN TRUE THEN -2147483648 ELSE FALSE END)=1','22003',1),
+        ('-(CASE WHEN TRUE THEN -9223372036854775808 ELSE FALSE END)=1','22003',1),
+        ('((CASE WHEN TRUE THEN 1/0 ELSE FALSE END)*NULL) IS NULL','22012',1),
+        ('((CASE WHEN TRUE THEN TRUE ELSE ''x'' END)*NULL) IS NULL','42000',1),
+        ('CASE WHEN TRUE THEN TRUE ELSE +(CASE 1 WHEN 1 THEN TRUE ELSE ''x'' END)=1 END','42000',1)
+    ) t(expr,err,unions) LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN '||item.expr||' AS v',
+            prefix||item.expr||' AS v',
+            prefix||replay||item.expr||' END AS v',
+            'RETURN EXISTS { MATCH (n:Numbers) WHERE '||item.expr||' RETURN n } AS v'
+        ] LOOP
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) =
+                array_fill('GV65'::text,ARRAY[item.unions]) ||
+                array_fill('GV67'::text,ARRAY[item.unions]),right(q,120);
+            BEGIN
+                ASSERT (SELECT v FROM gql.request(q) t(v boolean)),right(q,120);
+                ASSERT item.err IS NULL,right(q,120);
+            EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '42000' OR numeric_value_out_of_range OR division_by_zero THEN
+                GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+                ASSERT state=item.err AND detail='Status: error: '||CASE state
+                    WHEN '42000' THEN 'syntax error or access rule violation'
+                    WHEN '22G03' THEN 'data exception - invalid value type'
+                    WHEN '22012' THEN 'data exception - division by zero'
+                    ELSE 'data exception - numeric value out of range' END,
+                    right(q,120)||' '||state||' '||SQLERRM;
+            END;
+        END LOOP;
+    END LOOP;
+END $numeric_choice_arms$;
+
+-- The two candidate lists are independent. A nonnumeric selection
+-- in either position must fail only when the product is needed.
+DO $numeric_choice_pairs$
+DECLARE
+    pair record;
+    q text;
+    detail text;
+    r record;
+BEGIN
+    FOR pair IN WITH cases(expr,kind) AS (VALUES
+        ('CASE WHEN n.b THEN 7 ELSE FALSE END','exact'),
+        ('CASE n.i WHEN 7 THEN 7e0 ELSE ''x'' END','float'),
+        ('COALESCE(UNKNOWN,7)','exact'),
+        ('CASE WHEN n.b THEN TRUE ELSE 7 END','bad'),
+        ('CASE n.i WHEN 7 THEN ''x'' ELSE 7 END','bad'),
+        ('CASE WHEN NOT n.b THEN 7 WHEN NOT n.b THEN ''x'' END','missing')
+    )
+    SELECT '('||a.expr||')*('||b.expr||')' AS product,
+           'missing' IN (a.kind,b.kind) AS missing,
+           'bad' IN (a.kind,b.kind) AS invalid,
+           'float' IN (a.kind,b.kind) AS approximate
+        FROM cases a CROSS JOIN cases b
+    LOOP
+        q := 'MATCH (n:Numbers) RETURN ('||pair.product||')'||
+            CASE WHEN pair.missing THEN ' IS NULL' ELSE '=49' END||' AS v';
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) =
+            ARRAY['GV65','GV65','GV67','GV67'],q;
+        BEGIN
+            ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+            ASSERT pair.missing OR NOT pair.invalid,q;
+        EXCEPTION WHEN SQLSTATE '22G03' THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT pair.invalid AND NOT pair.missing
+                AND detail='Status: error: data exception - invalid value type',q;
+        END;
+        IF NOT pair.missing AND NOT pair.invalid THEN
+            SELECT (gql.unpack_numeric_scalar(v)).* INTO STRICT r
+                FROM gql.request('MATCH (n:Numbers) RETURN '||pair.product||' AS v') t(v gql.property_scalar);
+            ASSERT CASE WHEN pair.approximate THEN r.approximate=49 AND r.exact IS NULL
+                ELSE r.exact=49 AND r.approximate IS NULL END,q;
+        END IF;
+    END LOOP;
+END $numeric_choice_pairs$;
+
+-- GQ20 control. The following statement sees a single reference
+-- with no operands. As above, the static check precedes execution.
+DO $numeric_leaf_alias$
+DECLARE
+    item record;
+    q text;
+    state text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('CASE WHEN TRUE THEN 1 ELSE ''s'' END','+t=1',NULL),
+        ('CASE WHEN FALSE THEN 1 WHEN FALSE THEN ''s'' END','(+t) IS NULL',NULL),
+        ('CASE WHEN TRUE THEN ''s'' ELSE 1 END','CASE WHEN TRUE THEN TRUE ELSE +t=1 END',NULL),
+        ('CASE WHEN TRUE THEN ''s'' ELSE 1 END','+t=1','22G03'),
+        ('CASE WHEN TRUE THEN -2147483648 ELSE FALSE END','-t=1','22003'),
+        ('CASE WHEN TRUE THEN -9223372036854775808 ELSE FALSE END','-t=1','22003'),
+        ('CASE WHEN TRUE THEN TRUE ELSE ''s'' END','CASE WHEN TRUE THEN TRUE ELSE +t=1 END','42000')
+    ) t(src,expr,err) LOOP
+        q := 'RETURN '||item.src||' AS t NEXT RETURN '||item.expr||' AS v';
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) =
+            ARRAY['GQ20','GV65','GV67'],q;
+        BEGIN
+            ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+            ASSERT item.err IS NULL,q;
+        EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '42000' OR numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE;
+            ASSERT state=item.err,q||' '||state;
+        END;
+    END LOOP;
+END $numeric_leaf_alias$;
+
+-- §20.7 SR 5 and §22.18 SR 6–8. A nested dynamic choice keeps
+-- its own numeric partition. Static siblings in the enclosing choice
+-- still combine with one another before §20.21 selects a factor.
+DO $nested_numeric_partition$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('a',gql.pack_exact_scalar(7.250))::gql.parameter,
+        ROW('b',gql.pack_exact_scalar(0.12345))::gql.parameter,
+        ROW('c',gql.pack_exact_scalar(1.1))::gql.parameter,
+        ROW('d',gql.pack_exact_scalar(7.25))::gql.parameter,
+        ROW('e',gql.pack_exact_scalar(1.23456))::gql.parameter];
+    exact_arm constant text := 'CASE WHEN TRUE THEN $a WHEN FALSE THEN $b ELSE TRUE END';
+    float_arm constant text := 'CASE 1 WHEN 1 THEN 9007199254740993 WHEN 2 THEN 1e0 ELSE FALSE END';
+    replay constant text := 'CASE '||repeat('WHEN FALSE THEN 0 ',520)||'ELSE ';
+    item record;
+    q text;
+    r record;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('+(CASE WHEN TRUE THEN 7/2 WHEN FALSE THEN (1/3)*(1/4) ELSE TRUE END)',3.5,2000,0),
+        ('-(CASE WHEN TRUE THEN 7/2 WHEN FALSE THEN (1/3)*(1/4) ELSE TRUE END)',-3.5,2000,0),
+        ('+(CASE WHEN n.b THEN $d WHEN FALSE THEN $e ELSE n.s END)',7.25,5,0),
+        ('-(CASE WHEN n.b THEN $d WHEN FALSE THEN $e ELSE n.i+1 END)',-7.25,5,0),
+        ('+(CASE WHEN n.b THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE n.m END)',9007199254740992,NULL,0),
+        ('+(CASE WHEN n.b THEN n.d WHEN FALSE THEN $d ELSE $e END)',7.25,3,0),
+        ('+(CASE WHEN n.b THEN n.f WHEN FALSE THEN $d ELSE $e END)',1,NULL,0),
+        ('+('||exact_arm||')',7.25,5,0),
+        ('-('||exact_arm||')',-7.25,5,0),
+        ('('||exact_arm||')*$a',52.5625,8,0),
+        ('$c+('||exact_arm||')',8.35,5,0),
+        ('+(CASE 1 WHEN 1 THEN $d WHEN 2 THEN $b ELSE FALSE END)',7.25,5,0),
+        ('+(CASE WHEN TRUE THEN '||exact_arm||' ELSE 1e0 END)',7.25,5,0),
+        ('-COALESCE(NULLIF(NULL,1),'||exact_arm||',FALSE)',-7.25,5,0),
+        ('+NULLIF('||exact_arm||',8)',7.25,5,0),
+        ('+COALESCE($a,$b,TRUE)',7.25,3,0),
+        ('+COALESCE($a,TRUE,$b)',7.25,3,0),
+        ('+(CASE WHEN FALSE THEN '||float_arm||' WHEN TRUE THEN $d ELSE $e END)',7.25,5,1),
+        ('+(CASE WHEN TRUE THEN '||float_arm||' ELSE $d END)',9007199254740992,NULL,1),
+        ('-(CASE WHEN FALSE THEN '||exact_arm||' WHEN TRUE THEN 9007199254740993 ELSE 1e0 END)',
+            -9007199254740992,NULL,0),
+        ('+COALESCE(UNKNOWN,'||float_arm||',FALSE)',9007199254740992,NULL,1),
+        ('+NULLIF('||float_arm||',8)',9007199254740992,NULL,1),
+        ('+(CASE WHEN TRUE THEN CASE WHEN TRUE THEN 9007199254740993 ELSE TRUE END ELSE 1e0 END)',
+            9007199254740993,0,1)
+    ) t(expr,want,digits,unions) LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN '||item.expr||' AS v',
+            'MATCH (n:Numbers) RETURN '||item.expr||' AS v',
+            'MATCH (n:Numbers) RETURN '||replay||item.expr||' END AS v'
+        ] LOOP
+            IF starts_with(q,'RETURN ') AND position('n.' IN item.expr)>0 THEN
+                CONTINUE;
+            END IF;
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) =
+                array_fill('GV65'::text,ARRAY[item.unions]) ||
+                array_fill('GV67'::text,ARRAY[item.unions]),right(q,200);
+            SELECT (gql.unpack_numeric_scalar(v)).* INTO STRICT r
+                FROM gql.request(q,args) t(v gql.property_scalar);
+            IF item.digits IS NULL THEN
+                ASSERT r.approximate=item.want::float8 AND r.exact IS NULL,right(q,200);
+            ELSE
+                ASSERT r.exact=item.want AND scale(r.exact)=item.digits AND r.approximate IS NULL,
+                    right(q,200)||' '||r::text;
+            END IF;
+        END LOOP;
+    END LOOP;
+END $nested_numeric_partition$;
+
+DO $nested_choice_status$
+DECLARE
+    item record;
+    q text;
+    pred text;
+    state text;
+    detail text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('+(CASE WHEN n.b THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE n.m END)-9007199254740992=0',NULL,0),
+        ('+COALESCE(UNKNOWN,CASE n.i WHEN 7 THEN 9007199254740993 WHEN 0 THEN 1e0 ELSE FALSE END)-9007199254740992=0',NULL,1),
+        ('+(CASE WHEN n.b THEN CASE WHEN n.b THEN n.i ELSE TRUE END ELSE 0 END)=7',NULL,0),
+        ('(-NULLIF(CASE WHEN n.b THEN 7 ELSE FALSE END,7)) IS NULL',NULL,1),
+        ('-(CASE WHEN n.b THEN CASE WHEN n.b THEN n.x ELSE FALSE END ELSE 0 END)=1','22003',0),
+        ('-COALESCE(NULL,CASE n.i WHEN 7 THEN n.y ELSE TRUE END,1)=1','22003',0),
+        ('+COALESCE(NULLIF(NULL,1),CASE WHEN n.b THEN FALSE ELSE 1 END,1)=1','22G03',1),
+        ('(n.m*(CASE WHEN n.b THEN CASE WHEN n.b THEN TRUE ELSE 1 END ELSE 2 END)) IS NULL',NULL,1),
+        ('(n.m*(CASE WHEN n.b THEN CASE WHEN n.b THEN TRUE ELSE ''x'' END ELSE FALSE END)) IS NULL','42000',1),
+        ('CASE WHEN n.b THEN TRUE ELSE +NULLIF(CASE WHEN n.b THEN TRUE ELSE ''x'' END,1)=1 END','42000',1)
+    ) t(expr,err,unions) LOOP
+        pred := 'EXISTS { MATCH (n:Numbers) WHERE '||item.expr||' RETURN n }';
+        FOREACH q IN ARRAY ARRAY[
+            'MATCH (n:Numbers) RETURN '||item.expr||' AS v',
+            'RETURN '||pred||' AS v',
+            'RETURN CASE '||repeat('WHEN FALSE THEN FALSE ',520)||'ELSE '||pred||' END AS v'
+        ] LOOP
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) =
+                array_fill('GV65'::text,ARRAY[item.unions]) ||
+                array_fill('GV67'::text,ARRAY[item.unions]),right(q,180);
+            BEGIN
+                ASSERT (SELECT v FROM gql.request(q) t(v bool)),right(q,180);
+                ASSERT item.err IS NULL,right(q,180);
+            EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '42000' OR numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+                ASSERT state=item.err AND detail='Status: error: '||CASE state
+                    WHEN '42000' THEN 'syntax error or access rule violation'
+                    WHEN '22G03' THEN 'data exception - invalid value type'
+                    ELSE 'data exception - numeric value out of range' END,
+                    right(q,180)||' '||state||' '||SQLERRM;
+            END;
+        END LOOP;
+    END LOOP;
+END $nested_choice_status$;
+
+-- §20.7 SR 2 (Cor.1). Compare each abbreviated WHEN with its
+-- effective searched predicate. Include omitted ELSE, an unknown
+-- first comparison, a wide OR list and a later matching clause.
+DO $simple_when_predicates$
+DECLARE
+    item record;
+    q text;
+    v bool;
+    state text;
+    prefix constant text := 'MATCH (n:Numbers) RETURN CASE ';
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('n.i','7','= 7',true,NULL),('n.i','= 7','= 7',true,NULL),
+        ('n.i','<> 7','<> 7',false,NULL),('n.i','< 8','< 8',true,NULL),
+        ('n.i','<= 6','<= 6',false,NULL),('n.i','> 6','> 6',true,NULL),
+        ('n.i','>= (4+3)','>= (4+3)',true,NULL),
+        ('n.i','NULL','= NULL',false,NULL),
+        ('n.i','CASE WHEN n.b THEN 7 END','= CASE WHEN n.b THEN 7 END',true,NULL),
+        ('n.i','COALESCE(n.m,7)','= COALESCE(n.m,7)',true,NULL),
+        ('n.m','IS NULL','IS NULL',true,NULL),
+        ('n.m','IS NOT NULL','IS NOT NULL',false,NULL),
+        ('n.s','IS NORMALIZED','IS NORMALIZED',true,NULL),
+        ('n.s','IS NOT NFC NORMALIZED','IS NOT NFC NORMALIZED',false,NULL),
+        ('n.s','IS NFD NORMALIZED','IS NFD NORMALIZED',true,NULL),
+        ('n.s','IS NOT NFKC NORMALIZED','IS NOT NFKC NORMALIZED',false,NULL),
+        ('n.s','IS NFKD NORMALIZED','IS NFKD NORMALIZED',true,NULL),
+        ('n','n','= n',true,NULL),('n','IS NULL','IS NULL',false,NULL),
+        ('n.b','TRUE','= TRUE',true,NULL),
+        ('n.i','n.s','= n.s',NULL,'22G04'),
+        ('n.i','IS NORMALIZED','IS NORMALIZED',NULL,'22G03'),
+        ('TRUE','1','= 1',NULL,'42000'),
+        ('1','IS NORMALIZED','IS NORMALIZED',NULL,'42000')
+    ) t(sel,abbrev,pred,want,err) LOOP
+        FOREACH q IN ARRAY ARRAY[
+            prefix||item.sel||' WHEN '||item.abbrev||' THEN TRUE ELSE FALSE END AS v',
+            prefix||'WHEN '||item.sel||' '||item.pred||' THEN TRUE ELSE FALSE END AS v'
+        ] LOOP
+            IF item.sel='TRUE' AND item.abbrev='1' THEN
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=
+                       ARRAY['GA04@'||CASE WHEN position('=' IN q)>0 THEN position('=' IN q)
+                                          ELSE position('1 THEN' IN q) END],q;
+            ELSE
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            END IF;
+            BEGIN
+                SELECT x INTO STRICT v FROM gql.request(q) t(x bool);
+                ASSERT item.err IS NULL AND v=item.want,q;
+            EXCEPTION WHEN SQLSTATE '42000' OR SQLSTATE '22G03' OR SQLSTATE '22G04' THEN
+                GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE;
+                ASSERT state=item.err,q||' '||state;
+            END;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        prefix||'n.i WHEN n.m, < 6, 7 THEN TRUE WHEN 7 THEN FALSE ELSE FALSE END AS v',
+        prefix||'n WHEN IS NULL, n THEN TRUE ELSE FALSE END AS v',
+        prefix||'n.i WHEN 7, = (1/0) THEN TRUE ELSE FALSE END AS v',
+        prefix||'n.i WHEN '||repeat('n.m, ',520)||'7 THEN TRUE ELSE FALSE END AS v',
+        prefix||'n.i '||repeat('WHEN n.m THEN FALSE ',520)||'WHEN 7 THEN TRUE END AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),right(q,100);
+        ASSERT (SELECT x FROM gql.request(q) t(x bool)),right(q,100);
+    END LOOP;
+    ASSERT (SELECT x IS NULL FROM gql.request(prefix||'n.m WHEN 7 THEN TRUE END AS v') t(x bool));
+END $simple_when_predicates$;
+
+-- §20.7 SR 2g. Flag the predicate created by each WHEN, using the
+-- original suffix position. Reusing an element in a second test must
+-- not expose the first test's rewritten expression.
+DO $simple_when_flags$
+DECLARE
+    item record;
+    q text;
+    prefix constant text := 'MATCH (n)-[e]->(m) RETURN CASE ';
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('e','IS DIRECTED','G110'),('e','IS NOT DIRECTED','G110'),
+        ('n','IS LABELED A','G111'),('n','IS NOT LABELED A','G111'),
+        ('n',':A','G111'),
+        ('n','IS SOURCE OF e','G112'),('n','IS NOT SOURCE OF e','G112'),
+        ('m','IS DESTINATION OF e','G112'),('m','IS NOT DESTINATION OF e','G112'),
+        ('n.i','IS TYPED INT','GA06'),('n.i','IS NOT :: INT','GA06')
+    ) t(sel,part,id) LOOP
+        FOREACH q IN ARRAY ARRAY[
+            prefix||item.sel||' WHEN '||item.part||' THEN TRUE ELSE FALSE END AS v',
+            prefix||'WHEN '||item.sel||' '||item.part||' THEN TRUE ELSE FALSE END AS v'
+        ] LOOP
+            ASSERT (SELECT count(*)=1 AND bool_and(feature_id=item.id AND
+                    character_position=position(item.part IN q)) FROM gql.flag(q)),q;
+        END LOOP;
+    END LOOP;
+    q := prefix||'e WHEN IS NULL, IS DIRECTED, :A THEN TRUE WHEN IS NOT LABELED A THEN FALSE END AS v';
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id)=ARRAY['G110','G111','G111'],q;
+    -- Unlike field sets require universal comparison. The implicit
+    -- equality is attributed to the first character of its operand.
+    FOREACH q IN ARRAY ARRAY['RETURN CASE {a:1} WHEN {b:2} THEN 1 END AS v',
+                             'RETURN CASE {a:1} WHEN = {b:2} THEN 1 END AS v'] LOOP
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q)
+                     WHERE feature_id='GA04')=ARRAY[24],q;
+    END LOOP;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag('RETURN CASE {a:1} WHEN {a:2} THEN 1 END AS v')
+                       WHERE feature_id='GA04');
+    FOREACH q IN ARRAY ARRAY['IS DIRECTED','IS LABELED A',':A','IS SOURCE OF e',
+                             'IS NOT DESTINATION OF e','IS TRUE'] LOOP
+        BEGIN
+            PERFORM * FROM gql.flag(prefix||'n.i WHEN '||q||' THEN TRUE END AS v');
+            ASSERT false,q;
+        EXCEPTION WHEN syntax_error THEN NULL;
+        END;
+    END LOOP;
+END $simple_when_flags$;
+
+-- §19.3 GR 2 and §20.7 SR 2 / GR 2. A known nested difference
+-- dominates Unknown. An otherwise unknown equality must not take
+-- a WHEN branch. Check each selected result and the feature profile
+-- of the constructed operands and exact decimal branches.
+DO $case_compound_truth$
+DECLARE
+    item record;
+    q text;
+    fallback text;
+    compared record;
+    result numeric;
+    expected numeric;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('[{a:[NULL,2]}]','[{a:[1,2]}]',NULL::boolean),
+        ('[{a:[NULL,2]}]','[{a:[1,3]}]',false),
+        ('[{a:[NULL,2]}]','[]',false),
+        ('{a:[NULL],b:2}','{b:2,a:[1]}',NULL),
+        ('{a:[NULL],b:2}','{b:3,a:[1]}',false),
+        ('{a:[],b:2}','{b:2,a:[]}',true)
+    ) AS operands(l,r,want) LOOP
+        q := format('RETURN %1$s = %2$s AS eq, %1$s <> %2$s AS ne',item.l,item.r);
+        ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q) ORDER BY feature_id)=
+               ARRAY['GV45','GV50'],q;
+        SELECT * INTO STRICT compared FROM gql.request(q) t(eq boolean,ne boolean);
+        ASSERT compared.eq IS NOT DISTINCT FROM item.want AND
+               compared.ne IS NOT DISTINCT FROM (NOT item.want),q;
+        FOREACH fallback IN ARRAY ARRAY['','ELSE 4.567'] LOOP
+            expected := CASE WHEN item.want THEN 1.200 WHEN NOT item.want THEN 2.340
+                             WHEN fallback<>'' THEN 4.567 END;
+            FOREACH q IN ARRAY ARRAY[
+                format('RETURN CASE %1$s WHEN %2$s THEN 1.2
+                        WHEN NULL, <> %2$s THEN 2.34 WHEN = %2$s THEN 3.456 %3$s END AS v',
+                       item.l,item.r,fallback),
+                format('RETURN CASE WHEN %1$s = %2$s THEN 1.2
+                        WHEN %1$s = NULL OR %1$s <> %2$s THEN 2.34
+                        WHEN %1$s = %2$s THEN 3.456 %3$s END AS v',
+                       item.l,item.r,fallback)
+            ] LOOP
+                ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q) ORDER BY feature_id)=
+                       ARRAY['GL04','GV45','GV50'],q;
+                SELECT v INTO STRICT result FROM gql.request(q) t(v numeric);
+                ASSERT result IS NOT DISTINCT FROM expected AND
+                       (result IS NULL OR scale(result)=3),q||' returned '||result;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $case_compound_truth$;
+
+-- §20.7 SR 1. Preserve the selected value through comparisons and
+-- NULL tests, including the right-nested conditional in COALESCE.
+DO $abbreviation_predicates$
+DECLARE
+    item record;
+    q text;
+    term text;
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('NULLIF(n.i,7)','CASE WHEN n.i=7 THEN NULL ELSE n.i END',true),
+        ('NULLIF(n.i,n.m)','CASE WHEN n.i=n.m THEN NULL ELSE n.i END',false),
+        ('NULLIF(n,n)','CASE WHEN n=n THEN NULL ELSE n END',true),
+        ('COALESCE(UNKNOWN,1)','CASE WHEN NOT UNKNOWN IS NULL THEN UNKNOWN ELSE 1 END',false),
+        ('COALESCE(n.m,TRUE,1)',
+         'CASE WHEN NOT n.m IS NULL THEN n.m ELSE CASE WHEN NOT TRUE IS NULL THEN TRUE ELSE 1 END END',false),
+        ('COALESCE(1,TRUE,n.i)',
+         'CASE WHEN NOT 1 IS NULL THEN 1 ELSE CASE WHEN NOT TRUE IS NULL THEN TRUE ELSE n.i END END',false),
+        ('COALESCE(UNKNOWN,n.i,1)',
+         'CASE WHEN NOT UNKNOWN IS NULL THEN UNKNOWN ELSE CASE WHEN NOT n.i IS NULL THEN n.i ELSE 1 END END',false),
+        ('COALESCE(NULL,n.m,UNKNOWN,1)','COALESCE(NULL,COALESCE(n.m,COALESCE(UNKNOWN,1)))',false),
+        ('COALESCE(n.m,NULL,UNKNOWN)','COALESCE(n.m,COALESCE(NULL,UNKNOWN))',true),
+        ('COALESCE(1,TRUE,n.i/n.z)','COALESCE(1,COALESCE(TRUE,n.i/n.z))',false)
+    ) t(abbrev,expanded,absent) LOOP
+        FOREACH term IN ARRAY ARRAY[item.abbrev,item.expanded] LOOP
+            FOREACH q IN ARRAY ARRAY[
+                prefix||term||' IS NULL AS v',
+                prefix||'CASE '||term||' WHEN IS NULL THEN TRUE ELSE FALSE END AS v',
+                prefix||'CASE '||repeat('WHEN FALSE THEN FALSE ',520)||'ELSE '||term||' IS NULL END AS v'
+            ] LOOP
+                ASSERT (SELECT v=item.absent FROM gql.request(q) t(v bool)),right(q,180);
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'COALESCE(1,TRUE,n.i)=1','COALESCE(UNKNOWN,n.i,1)=7',
+        'NULLIF(COALESCE(1,TRUE,n.i),1) IS NULL',
+        'CASE WHEN TRUE THEN COALESCE(1,TRUE,n.i) ELSE TRUE END IS NOT NULL',
+        'COALESCE(COALESCE(UNKNOWN,n.i,1),TRUE) IS NOT NULL'
+    ] LOOP
+        ASSERT (SELECT v FROM gql.request(prefix||q||' AS v') t(v bool)),q;
+    END LOOP;
+    q := 'RETURN NULLIF({a:1},{b:2}) AS v';
+    -- §24.3. Only the written predicate precedes the §20.7 SR 1b rewrite.
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+    q := 'RETURN CASE WHEN {a:1}={b:2} THEN NULL ELSE {a:1} END AS v';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[position('=' IN q)],q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag('RETURN NULLIF({a:1},{a:2}) AS v') WHERE feature_id='GA04');
+END $abbreviation_predicates$;
+
+-- GQ20. A scalar with a closed set of alternatives must keep its
+-- selected numeric tag across NEXT. Both the direct and NEXT
+-- forms use a closed result type. An exact 1 would round differently here.
+DO $next_numeric_choices$
+DECLARE
+    src text;
+    expr text;
+    q text;
+    r record;
+    detail text;
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+    test constant text := '+9007199254740992=9007199254740992e0 AS v';
+BEGIN
+    FOREACH expr IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN 1e0 ELSE FALSE END',
+        'CASE n.i WHEN 7 THEN 1e0 ELSE ''x'' END',
+        'CASE WHEN n.b THEN 1e0 WHEN FALSE THEN TRUE ELSE 1 END',
+        'COALESCE(UNKNOWN,1e0)',
+        'COALESCE(1e0,TRUE)',
+        'NULLIF(CASE WHEN n.b THEN 1e0 ELSE TRUE END,2e0)',
+        'CASE WHEN n.b THEN CASE WHEN TRUE THEN 1e0 ELSE TRUE END ELSE 1 END',
+        'CASE WHEN n.b THEN 1e0 ELSE CASE WHEN TRUE THEN FALSE ELSE 1 END END'
+    ] LOOP
+        q := prefix||'('||expr||')'||test;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = ARRAY['GV65','GV67'],q;
+        ASSERT (SELECT v FROM gql.request(q) t(v bool)),q;
+        src := prefix||expr||' AS x';
+        FOREACH q IN ARRAY ARRAY[
+            src||' NEXT RETURN x'||test,
+            src||' NEXT MATCH (m:Numbers) RETURN x'||test,
+            src||' NEXT YIELD x AS a RETURN a AS b NEXT RETURN b'||test,
+            prefix||'DISTINCT '||expr||' AS x NEXT RETURN x'||test,
+            src||',n.i AS i ORDER BY i NEXT RETURN x'||test,
+            src||' GROUP BY n NEXT RETURN x'||test,
+            src||' NEXT RETURN x'||test||' GROUP BY x'
+        ] LOOP
+            ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GQ20'),q;
+            ASSERT (SELECT v FROM gql.request(q) t(v bool)),q;
+        END LOOP;
+        -- Keep the successful 1.0.x public result declarations.
+        q := src||' NEXT RETURN x AS j,+x AS p,x+1 AS a,x+1e0 AS f,
+            ABS(x) AS m,COALESCE(x,1) AS c,x IS TYPED FLOAT AS b';
+        SELECT * INTO STRICT r FROM gql.request(q)
+            t(j jsonb,p numeric,a numeric,f float8,m numeric,c jsonb,b bool);
+        ASSERT r.j='1' AND r.p=1 AND r.a=2 AND r.f=2 AND r.m=1 AND r.c='1' AND r.b,q;
+    END LOOP;
+    -- A dynamic exact member is independent of a static FLOAT sibling.
+    q := 'RETURN CASE WHEN TRUE THEN CASE WHEN TRUE THEN 9007199254740993 ELSE FALSE END
+        ELSE 1e0 END AS x NEXT RETURN x-9007199254740992=1 AS v';
+    ASSERT (SELECT v FROM gql.request(q) t(v bool)),q;
+    q := 'RETURN CASE WHEN TRUE THEN -0e0 ELSE FALSE END AS x NEXT RETURN x AS v';
+    ASSERT (SELECT float8send((gql.unpack_numeric_scalar(v)).approximate)=decode('8000000000000000','hex')
+        FROM gql.request(q) t(v gql.property_scalar)),q;
+    q := 'RETURN CASE WHEN FALSE THEN 1e0 WHEN FALSE THEN TRUE END AS x
+          NEXT RETURN (x+1) IS NULL AS v';
+    ASSERT (SELECT v FROM gql.request(q) t(v bool)),q;
+    q := 'RETURN CASE WHEN TRUE THEN TRUE ELSE 1e0 END AS x NEXT RETURN x+1 AS v';
+    BEGIN
+        PERFORM FROM gql.request(q) t(v numeric);
+        RAISE EXCEPTION 'accepted nonnumeric alias';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        ASSERT detail='Status: error: data exception - invalid value type',q;
+    END;
+END $next_numeric_choices$;
+
+-- §20.7 SR1b. A closed choice in the second argument of NULLIF
+-- participates in equality only. Compare the expanded CASE for
+-- true, false, unknown, non-comparable and failing evaluations.
+DO $nullif_comparands$
+DECLARE
+    item record;
+    value_expr text;
+    q text;
+    detail text;
+    state text;
+    unions integer;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('TRUE','CASE WHEN TRUE THEN FALSE ELSE 1 END',false,NULL,0,1),
+        ('TRUE','CASE 1 WHEN 1 THEN TRUE ELSE 1 END',true,NULL,0,1),
+        ('1','COALESCE(1,FALSE)',true,NULL,0,1),
+        ('''x''','CASE WHEN FALSE THEN 1 WHEN FALSE THEN TRUE END',false,NULL,0,1),
+        ('TRUE','NULLIF(CASE WHEN TRUE THEN TRUE ELSE 2 END,FALSE)',true,NULL,0,1),
+        ('TRUE','CASE WHEN TRUE THEN TRUE ELSE 1/0 END',true,NULL,0,1),
+        ('TRUE','COALESCE(1,FALSE)',NULL,'22G04',0,1),
+        ('CASE WHEN TRUE THEN TRUE ELSE 2 END','CASE WHEN TRUE THEN 1 ELSE TRUE END',NULL,'22G04',1,1),
+        ('1','CASE WHEN TRUE THEN 1/0 ELSE FALSE END',NULL,'22012',0,1)
+    ) t(a,b,want,err,a_unions,b_unions) LOOP
+        FOREACH value_expr IN ARRAY ARRAY[
+            format('NULLIF(%s,%s)',item.a,item.b),
+            format('CASE WHEN %s=%s THEN NULL ELSE %s END',item.a,item.b,item.a)
+        ] LOOP
+            FOREACH q IN ARRAY ARRAY[
+                'RETURN '||value_expr||' IS NULL AS v',
+                'MATCH (n:Numbers) RETURN CASE '||repeat('WHEN FALSE THEN FALSE ',520)
+                    ||' ELSE '||value_expr||' IS NULL END AS v'
+            ] LOOP
+                unions := item.a_unions + item.b_unions;
+                IF value_expr LIKE 'CASE WHEN %' THEN
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                                 WHERE feature_id='GA04') =
+                           ARRAY['GA04@'||position('=' IN q)],right(q,140);
+                    unions := unions + item.a_unions;
+                ELSE
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),right(q,140);
+                END IF;
+                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q)
+                             WHERE feature_id<>'GA04' ORDER BY feature_id) =
+                    array_fill('GV65'::text,ARRAY[unions]) || array_fill('GV67'::text,ARRAY[unions]),
+                    right(q,140);
+                BEGIN
+                    ASSERT (SELECT v=item.want FROM gql.request(q) t(v boolean)),right(q,140);
+                    ASSERT item.err IS NULL,right(q,140);
+                EXCEPTION WHEN SQLSTATE '22G04' OR division_by_zero THEN
+                    GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+                    ASSERT state=item.err AND detail='Status: error: data exception - '||
+                        CASE state WHEN '22G04' THEN 'values not comparable' ELSE 'division by zero' END,
+                        right(q,140);
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $nullif_comparands$;
+
+-- §20.7. The result of NULLIF retains the family of the selected
+-- first operand even without a surrounding predicate or NEXT.
+DO $terminal_nullif_choices$
+DECLARE
+    item record;
+    q text;
+    prefix text;
+    detail text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('NULLIF(CASE WHEN TRUE THEN TRUE ELSE 1 END,FALSE)','true'::jsonb),
+        ('NULLIF(CASE WHEN TRUE THEN 7 ELSE TRUE END,2)','7'),
+        ('NULLIF(CASE WHEN TRUE THEN TRUE ELSE 1 END,TRUE)',NULL),
+        ('NULLIF(CASE '||repeat('WHEN FALSE THEN 1 ',520)||' ELSE TRUE END,FALSE)','true'),
+        ('NULLIF(COALESCE('||repeat('NULL,',520)||'''s'',1),''x'')','"s"')
+    ) t(expr,want) LOOP
+        FOREACH prefix IN ARRAY ARRAY['RETURN ','MATCH (n:Numbers) RETURN DISTINCT '] LOOP
+            q := prefix||item.expr||' AS v';
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = ARRAY['GV65','GV67'],
+                right(q,120);
+            ASSERT (SELECT v IS NOT DISTINCT FROM item.want FROM gql.request(q) t(v jsonb)),right(q,120);
+        END LOOP;
+    END LOOP;
+    q := 'MATCH (n:Numbers) RETURN NULLIF(CASE WHEN n.b THEN 1.250 ELSE TRUE END,2) AS v';
+    ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GL04'),q;
+    ASSERT (SELECT scale((gql.unpack_numeric_scalar(v)).exact)=3
+        FROM gql.request(q) t(v gql.property_scalar)),q;
+    q := 'RETURN NULLIF(CASE WHEN TRUE THEN 1 ELSE TRUE END,TRUE) AS v';
+    BEGIN
+        PERFORM FROM gql.request(q) t(v jsonb);
+        RAISE EXCEPTION 'compared numeric and Boolean members';
+    EXCEPTION WHEN SQLSTATE '22G04' THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        ASSERT detail='Status: error: data exception - values not comparable',q;
+    END;
+END $terminal_nullif_choices$;
+
+-- §§14.2,14.12 and 20.7. Preserve the same NULLIF result through a
+-- SELECT and through NEXT. Keep the declared alternatives on both
+-- branches for the separate comparability check in a set operation.
+DO $select_nullif_choices$
+DECLARE
+    item record;
+    q text;
+    op text;
+    err text;
+    alt constant text := 'NULLIF(CASE WHEN TRUE THEN TRUE ELSE 1 END,FALSE) AS v';
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('NULLIF(CASE WHEN TRUE THEN TRUE ELSE 1 END,FALSE)','true'::jsonb),
+        ('NULLIF(CASE 1 WHEN 1 THEN TRUE ELSE 1 END,TRUE)',NULL),
+        ('NULLIF(COALESCE(''a'',TRUE),''b'')','"a"'),
+        ('NULLIF(CASE WHEN TRUE THEN 1e0 ELSE FALSE END,2e0)','1')
+    ) t(expr,want) LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'SELECT '||item.expr||' AS v',
+            'SELECT DISTINCT '||item.expr||' AS v',
+            'SELECT '||item.expr||' AS v NEXT RETURN v AS v',
+            'SELECT '||replace(item.expr,'WHEN TRUE','WHEN n.b')||' AS v FROM type_resolution MATCH (n:Numbers)'
+        ] LOOP
+            ASSERT (SELECT v IS NOT DISTINCT FROM item.want FROM gql.request(q) t(v jsonb)),right(q,120);
+        END LOOP;
+    END LOOP;
+    FOREACH op IN ARRAY ARRAY[' UNION ALL ',' UNION DISTINCT ',' EXCEPT ',' INTERSECT ',' OTHERWISE '] LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN '||alt||op||'RETURN TRUE AS v',
+            'RETURN TRUE AS v'||op||'RETURN '||alt,
+            'SELECT '||alt||op||'SELECT '||alt
+        ] LOOP
+            BEGIN
+                PERFORM FROM gql.request(q) t(v jsonb);
+                RAISE EXCEPTION 'combined disjoint alternatives in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM LIKE 'GQL composite query branches must have matching names%',q||' '||SQLERRM;
+            END;
+        END LOOP;
+    END LOOP;
+    ASSERT (SELECT count(*)=2 AND count(v)=1 FROM gql.request(
+        'SELECT NULLIF(TRUE,CASE WHEN TRUE THEN FALSE ELSE 1 END) AS v
+         UNION ALL SELECT NULLIF(TRUE,CASE WHEN TRUE THEN TRUE ELSE 1 END) AS v') t(v jsonb));
+    BEGIN
+        PERFORM FROM gql.request('SELECT NULLIF(CASE WHEN TRUE THEN 1 ELSE TRUE END,TRUE) AS v') t(v jsonb);
+        RAISE EXCEPTION 'ignored the selected non-comparable member';
+    EXCEPTION WHEN SQLSTATE '22G04' THEN
+        GET STACKED DIAGNOSTICS err=PG_EXCEPTION_DETAIL;
+        ASSERT err='Status: error: data exception - values not comparable';
+    END;
+END $select_nullif_choices$;
+
+-- §§19.3 and 20.7. A shortest decimal is not the mathematical value
+-- of a FLOAT. Keep comparison and public JSON projection separate,
+-- recursively through named fields and list elements.
+DO $projected_float_components$
+DECLARE
+    shape text;
+    src text;
+    lhs text;
+    rhs text;
+    q text;
+BEGIN
+    FOREACH shape IN ARRAY ARRAY['[@]','{x:@}','[{x:@}]','{x:[@]}',
+                                    '[{x:{y:[@]}}]','{x:[{y:[@]}]}'] LOOP
+        lhs := replace(shape,'@','0.1e0');
+        rhs := replace(shape,'@','0.1');
+        FOREACH src IN ARRAY ARRAY[
+            'RETURN '||lhs,
+            'RETURN NULLIF('||lhs||','||replace(shape,'@','NULL')||')',
+            'MATCH (n:Numbers) RETURN '||replace(shape,'@','n.f/10'),
+            'MATCH (n:Numbers) RETURN '||replace(shape,'@','CASE WHEN n.b THEN 0.1e0 ELSE TRUE END')
+        ] LOOP
+            q := format('%s AS x NEXT RETURN x=%s AS a, %s<>x AS b,
+                NULLIF(x,%s) IS NULL AS c, NULLIF(x,%s) IS NOT NULL AS d,
+                CASE x WHEN %s THEN FALSE WHEN %s THEN TRUE END AS e,
+                x AS j, NULLIF(x,%s) AS k',src,lhs,rhs,lhs,rhs,rhs,lhs,rhs);
+            ASSERT (SELECT a AND b AND c AND d AND e AND j=k AND j=replace(replace(replace(shape,'@','0.1'),'x:', '"x":'),'y:', '"y":')::jsonb
+                FROM gql.request(q) t(a bool,b bool,c bool,d bool,e bool,j jsonb,k jsonb)),q;
+        END LOOP;
+    END LOOP;
+    q := 'RETURN [{x:0.1e0},{x:NULL},{x:0.5e0}] AS x NEXT RETURN
+        x=[{x:0.1e0},{x:NULL},{x:0.5}] AS x1,
+        x=[{x:0.1},{x:NULL},{x:0.5}] AS x2';
+    ASSERT (SELECT x1 IS NULL AND x2 IS FALSE FROM gql.request(q) t(x1 bool,x2 bool)),q;
+    -- Compare a dynamically typed leaf after materialization, including
+    -- a second projection, a later MATCH and a staged group input.
+    FOREACH q IN ARRAY ARRAY[
+        'NULLIF([n.f/10],[NULL]) AS x NEXT RETURN x=[0.1e0] AND x<>[0.1] AS v',
+        'NULLIF([n.f/10],[0.1e0]) AS x NEXT RETURN x IS NULL AND x IS TYPED LIST<FLOAT>
+             AND x IS NOT TYPED LIST<FLOAT> NOT NULL AS v',
+        '{a:[n.f/10]} AS x NEXT MATCH (m:Numbers) RETURN x={a:[0.1e0]} AS v',
+        '{a:[n.f/10]} AS x NEXT RETURN NULLIF(x,{a:[0.1]}) AS y NEXT RETURN y={a:[0.1e0]} AS v',
+        '{a:[n.f/10]} AS x NEXT RETURN x={a:[0.1e0]} AS v GROUP BY x',
+        'NULLIF({a:[n.f/10]},{a:[NULL]}) AS x NEXT RETURN x={a:[0.1e0]} AS v GROUP BY x'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN '||q;
+        ASSERT (SELECT v FROM gql.request(q) t(v bool)),q;
+    END LOOP;
+    q := 'MATCH (n:Numbers) RETURN NULLIF([n.f/10],[0.1e0]) AS x NEXT RETURN NULLIF(x,[0.1]) AS v';
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v jsonb)),q;
+END $projected_float_components$;
+
+-- §20.7, §4.14.4.2–3. Evaluate only the selected arm and preserve its
+-- scalar tags across compatible constructors and a second projection.
+DO $constructor_choices$
+DECLARE
+    e text;
+    q text;
+BEGIN
+    FOREACH e IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN [n.f/10] ELSE [1/0] END',
+        'CASE n.i WHEN 7 THEN [n.f/10] ELSE [NULL] END',
+        'COALESCE(NULL,[n.f/10],[1/0])',
+        'NULLIF(COALESCE([n.f/10],[NULL]),[NULL])',
+        'COALESCE(NULLIF([n.f/10],[NULL]),[1/0])'
+    ] LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'MATCH (n:Numbers) RETURN '||e||' AS x ORDER BY n.i NEXT SELECT x=[0.1e0] AND x<>[0.1] AS v',
+            'MATCH (n:Numbers) RETURN DISTINCT '||e||' AS x NEXT RETURN x IS TYPED LIST<FLOAT> AS v',
+            'MATCH (n:Numbers) RETURN '||e||' AS x NEXT RETURN x AS y ORDER BY y NEXT RETURN y=[0.1e0] AS v',
+            'SELECT '||e||' AS x FROM type_resolution MATCH (n:Numbers) ORDER BY x NEXT RETURN
+                COALESCE(x,x) AS x NEXT RETURN CASE WHEN TRUE THEN x ELSE [0.1] END AS y
+                NEXT RETURN y=[0.1e0] AND y<>[0.1] AS v GROUP BY y'
+        ] LOOP
+            ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN {x:n.f/10,y:2} ELSE {x:1,y:n.f} END AS r
+            NEXT RETURN r.x=0.1e0 AND r.x<>0.1 AND r.y=2 AS v',
+        'CASE WHEN NOT n.b THEN {x:n.f,y:2} ELSE {x:1,y:n.f/10} END AS r
+            NEXT RETURN r.y=0.1e0 AND r.y<>0.1 AND r.x=1 AS v',
+        'CASE WHEN n.b THEN {x:[n.f/10]} END AS r NEXT RETURN r.x=[0.1e0] AND r.x<>[0.1] AS v',
+        'CASE WHEN NOT n.b THEN [n.f/10] END AS x NEXT RETURN x IS NULL AS v'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN '||q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    -- A short arm does not gain trailing NULLs. Record fields retain
+    -- their names even when their spelling order differs.
+    q := 'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN [n.f] ELSE [n.f,2] END AS x NEXT RETURN x';
+    ASSERT (SELECT x='[1]'::jsonb FROM gql.request(q) t(x jsonb)),q;
+    q := 'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {x:n.f,y:2} ELSE {y:n.f,x:3} END AS r NEXT RETURN r';
+    ASSERT (SELECT r='{"x":1,"y":2}'::jsonb FROM gql.request(q) t(r jsonb)),q;
+    -- The branch may differ at a static FLOAT leaf even when only a
+    -- sibling is dynamic. Slice nested fields in their own index space.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN {x:0.1e0,y:n.i} ELSE {x:0.1,y:n.f} END AS r
+            NEXT RETURN r.x=0.1e0 AND r.x<>0.1 AND r.x IS TYPED FLOAT AS v',
+        'CASE WHEN NOT n.b THEN {x:0.1e0,y:n.i} ELSE {x:0.1,y:n.f} END AS r
+            NEXT RETURN r.x=0.1 AND r.x<>0.1e0 AND r.x IS NOT TYPED FLOAT AS v',
+        'CASE WHEN n.b THEN {a:[n.f/10]} ELSE {a:[0.1]} END AS x
+            NEXT RETURN x.a AS y NEXT RETURN y=[0.1e0] AND y<>[0.1] AS v',
+        '{a:TRUE,b:[n.f/10],c:FALSE} AS x NEXT RETURN DISTINCT x.b AS y ORDER BY y
+            NEXT RETURN y=[0.1e0] AS v',
+        '{a:TRUE,b:{x:{y:[n.f/10]}},c:FALSE} AS x NEXT RETURN x.b AS y NEXT RETURN y.x AS z
+            NEXT RETURN z={y:[0.1e0]} AND z<>{y:[0.1]} AS v',
+        'NULLIF({a:[n.f/10]},{a:[0.1e0]}) AS x NEXT RETURN x.a AS y NEXT RETURN y IS NULL AS v'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN '||q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    -- A single trailing LIST may have different lengths. Preserve
+    -- FLOAT identity, distinguish a missing element from a NULL slot
+    -- and count whole elements even when each spans multiple leaves.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN [n.f/10] ELSE [1,1/0] END AS x ORDER BY x
+            NEXT RETURN x=[0.1e0] AND x<>[0.1] AND x IS TYPED LIST<FLOAT NOT NULL>[1] AS v',
+        'CASE n.i WHEN 7 THEN [n.f/10,NULL] ELSE [n.f] END AS x
+            NEXT RETURN x IS NOT TYPED LIST<FLOAT>[1] AND x IS TYPED LIST<FLOAT>[2]
+            AND x IS NOT TYPED LIST<FLOAT NOT NULL> AS v',
+        'COALESCE(NULL,[n.f/10],[],[1,2,3]) AS x NEXT RETURN DISTINCT x
+            NEXT RETURN x=[0.1e0] AND x<>[0.1] AS v',
+        'CASE WHEN n.b THEN [] ELSE [n.f/10] END AS x
+            NEXT RETURN x=[] AND x IS TYPED LIST<FLOAT NOT NULL>[1] NOT NULL AS v',
+        'CASE WHEN n.b THEN [n.f/10] ELSE [] END AS x NEXT RETURN x=[0.1e0] AND x<>[0.1] AS v',
+        'NULLIF(CASE WHEN n.b THEN [n.f/10] ELSE [1,2] END,[0.1e0]) AS x
+            NEXT RETURN x IS NULL AS v',
+        'CASE WHEN n.b THEN {a:1,b:{c:2,d:[{k:n.f/10,l:TRUE}]}}
+              ELSE {a:1,b:{c:2,d:[{k:n.f,l:TRUE},{k:3,l:FALSE}]}} END AS x
+            NEXT RETURN x.b AS y NEXT RETURN y.d AS z NEXT RETURN
+            z=[{k:0.1e0,l:TRUE}] AND z<>[{k:0.1,l:TRUE}]
+            AND z IS TYPED LIST<RECORD{k FLOAT,l BOOL}>[1] AS v',
+        'CASE WHEN n.b THEN [[n.f/10],[2]] ELSE [[n.i]] END AS x
+            NEXT RETURN COALESCE(x,x) AS x NEXT RETURN x=[[0.1e0],[2]] AND x<>[[0.1],[2]] AS v'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN '||q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    -- Selecting a record instead of a scalar at the same position
+    -- changes the layout, even when both arms occupy two slots.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN [{x:n.f/10}] ELSE [n.f,1] END AS x
+            NEXT RETURN x=[{x:0.1e0}] AND x<>[{x:0.1}] AND x IS TYPED LIST<RECORD{x FLOAT}> AS v',
+        'COALESCE([{x:{y:[n.f/10]}}],[n.f,1]) AS x
+            NEXT RETURN x=[{x:{y:[0.1e0]}}] AND x<>[{x:{y:[0.1]}}] AS v',
+        'CASE n.i WHEN 1 THEN {a:TRUE,b:n.f} ELSE {a:TRUE,b:[n.f/10]} END AS x
+            NEXT RETURN DISTINCT x NEXT RETURN x={a:TRUE,b:[0.1e0]} AND x<>{a:TRUE,b:[0.1]} AS v',
+        'CASE WHEN n.b THEN {a:TRUE,b:[n.f/10]} ELSE {a:TRUE,b:n.f} END AS x
+            NEXT RETURN x IS TYPED RECORD{a BOOL,b LIST<FLOAT>} AND x.a AS v',
+        'CASE WHEN n.b THEN {a:TRUE,b:[n.f/10]} ELSE {a:TRUE,b:n.f} END AS x
+            NEXT RETURN x.b=[0.1e0] AND x.b<>[0.1] AND x.b IS TYPED LIST<FLOAT> AS v',
+        'CASE WHEN NOT n.b THEN {a:TRUE,b:[n.f]} ELSE {a:TRUE,b:n.f/10} END AS x
+            NEXT RETURN x.b=0.1e0 AND x.b<>0.1 AND x.b IS TYPED FLOAT AS v',
+        'CASE WHEN n.b THEN {a:TRUE,b:[n.f/10]} ELSE {a:TRUE,b:n.f} END AS x
+            NEXT RETURN x.b AS b NEXT RETURN b=[0.1e0] AND b<>[0.1] AS v',
+        'CASE WHEN NOT n.b THEN {a:[n.i],b:[n.f]} ELSE {b:n.f/10} END AS x
+            NEXT RETURN DISTINCT x.b AS b NEXT RETURN b=0.1e0 AND b<>0.1 AND b IS TYPED FLOAT AS v',
+        'CASE WHEN n.b THEN {a:n.i} ELSE {b:[n.f]} END AS x
+            NEXT RETURN x.b AS b ORDER BY b NEXT RETURN b IS NULL AS v',
+        'CASE WHEN n.b THEN {b:NULL} ELSE {a:n.i,b:[n.f]} END AS x
+            NEXT RETURN x.b AS b NEXT RETURN b IS NULL AND b IS TYPED FLOAT AS v',
+        'COALESCE({a:n.i,b:[NULL]},{b:n.f}) AS x NEXT RETURN x.b AS b
+            NEXT RETURN b IS NOT NULL AND b IS NOT TYPED LIST<FLOAT NOT NULL> AS v',
+        'CASE WHEN NOT n.b THEN {a:n.i} ELSE {b:{x:n.f/10}} END AS x
+            NEXT RETURN x.b AS b NEXT RETURN b.x AS v NEXT RETURN v=0.1e0 AND v<>0.1 AS v'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN '||q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    -- Layouts can recur in different arms. A trailing empty list
+    -- contributes zero slots, unlike a NULL list or a list of NULLs.
+    -- A fixed, non-null constructor choice can span several slots.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN {x:[n.f/10]} ELSE {x:[]} END AS x
+            NEXT RETURN x={x:[0.1e0]} AND x<>{x:[0.1]} AS v',
+        'CASE WHEN n.b THEN [[n.f/10]] ELSE [[]] END AS x
+            NEXT RETURN x=[[0.1e0]] AND x<>[[0.1]] AS v',
+        'CASE WHEN n.b THEN {x:[n.f/10]} WHEN n.i=7 THEN {x:n.f} ELSE {x:[]} END AS x
+            NEXT RETURN x={x:[0.1e0]} AND x<>{x:[0.1]} AS v',
+        'CASE WHEN n.b THEN {x:[n.f/10]} WHEN n.i=7 THEN {x:n.f} ELSE {x:[1]} END AS x
+            NEXT RETURN x={x:[0.1e0]} AND x<>{x:[0.1]} AS v',
+        'CASE WHEN n.b THEN {x:COALESCE([n.f/10],[n.i])} ELSE {x:[1]} END AS x
+            NEXT RETURN x={x:[0.1e0]} AND x<>{x:[0.1]} AS v',
+        'CASE WHEN n.b THEN {a:TRUE,x:[]} ELSE {a:TRUE,x:[n.f/10]} END AS r
+            NEXT RETURN r.x AS x
+            NEXT RETURN x=[] AND x IS TYPED LIST<FLOAT NOT NULL> NOT NULL AS v',
+        'CASE WHEN n.b THEN {a:TRUE,x:[NULL]} WHEN n.i=7 THEN {a:TRUE,x:[]} ELSE {a:TRUE,x:n.f} END AS r
+            NEXT RETURN DISTINCT r.x AS x
+            NEXT RETURN x IS NOT NULL AND x IS NOT TYPED LIST<FLOAT NOT NULL> AS v',
+        'CASE WHEN n.b THEN {a:TRUE,x:NULL} WHEN n.i=7 THEN {a:TRUE,x:[]} ELSE {a:TRUE,x:[n.f/10]} END AS r
+            NEXT RETURN r.x AS x
+            NEXT RETURN x IS NULL AS v',
+        'CASE WHEN n.b THEN {a:TRUE,x:n.f/10} WHEN n.i=7 THEN {a:TRUE,x:[]} ELSE {a:TRUE,x:[n.f,2]} END AS r ORDER BY r
+            NEXT RETURN r.x AS x
+            NEXT RETURN x IS TYPED FLOAT AND x=0.1e0 AND x<>0.1 AS v',
+        '{a:[1,2],x:CASE n.i WHEN 1 THEN [1/0,2] ELSE [n.f/10,2] END,z:[7,8]} AS r
+            NEXT RETURN r.x AS x
+            NEXT RETURN x=[0.1e0,2] AND x<>[0.1,2] AS v',
+        '{a:COALESCE([{k:n.f/10,v:TRUE}],[{k:1/0,v:FALSE}]),b:[2]} AS r
+            NEXT RETURN r.a AS x
+            NEXT RETURN x=[{k:0.1e0,v:TRUE}] AND x<>[{k:0.1,v:TRUE}] AS v'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN '||q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    -- A nullable terminal constructor needs a distinct representation
+    -- for a missing result, an empty list, and a list of NULLs.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN {x:CASE WHEN n.b THEN [n.f/10] END} ELSE {x:[1]} END AS x
+            NEXT RETURN x={x:[0.1e0]} AND x<>{x:[0.1]} AS v',
+        'CASE WHEN n.b THEN {x:COALESCE([n.f/10],[n.i,1])} ELSE {x:[1]} END AS x
+            NEXT RETURN x={x:[0.1e0]} AND x<>{x:[0.1]} AS v',
+        'CASE WHEN n.b THEN {x:COALESCE([n.f/10],[])} ELSE {x:[1]} END AS x
+            NEXT RETURN x={x:[0.1e0]} AND x<>{x:[0.1]} AS v',
+        '{x:CASE WHEN NOT n.b THEN [n.f/10] END} AS m
+            NEXT RETURN m.x IS NULL AND m IS TYPED RECORD{x LIST<FLOAT>} AND m IS NOT TYPED RECORD{x LIST<FLOAT> NOT NULL} AS v',
+        '{x:CASE WHEN n.b THEN [NULL] WHEN FALSE THEN [n.f/10] END} AS m
+            NEXT RETURN m.x AS x
+            NEXT RETURN x IS NOT NULL AND x IS NOT TYPED LIST<FLOAT NOT NULL> AS v',
+        '{a:TRUE,x:CASE WHEN NOT n.b THEN [n.f/10] WHEN n.b THEN [] END} AS m
+            NEXT RETURN DISTINCT m.x AS x
+            NEXT RETURN x=[] AND x IS TYPED LIST<FLOAT NOT NULL> NOT NULL AS v',
+        '{a:TRUE,x:CASE WHEN NOT n.b THEN [n.f/10] WHEN FALSE THEN [] END} AS m
+            NEXT RETURN m.x AS x
+            NEXT RETURN x IS NULL AS v',
+        '{a:TRUE,x:CASE n.i WHEN 7 THEN [n.f/10] END} AS m
+            NEXT RETURN m.x AS x
+            NEXT RETURN x=[0.1e0] AND x<>[0.1] AS v',
+        '{a:TRUE,x:NULLIF([n.f/10],[0.1])} AS m
+            NEXT RETURN m.x AS x
+            NEXT RETURN x=[0.1e0] AND x<>[0.1] AS v',
+        '{a:{x:NULLIF([n.f/10],[0.1e0])},z:TRUE} AS m
+            NEXT RETURN m.a AS a
+            NEXT RETURN a.x IS NULL AS v',
+        '{a:2,z:{x:CASE WHEN NOT n.b THEN [n.f/10] END}} AS m
+            NEXT RETURN m.z AS z
+            NEXT RETURN z.x AS x
+            NEXT RETURN x IS NULL AS v'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN '||q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    -- Non-final empty lists have a fixed slot. Keep the remaining
+    -- fields in place and distinguish [] from NULL and [NULL].
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN {x:[n.f/10],z:2} ELSE {x:[],z:2} END AS x
+            NEXT RETURN x={x:[0.1e0],z:2} AND x<>{x:[0.1],z:2} AS v',
+        'CASE WHEN NOT n.b THEN {x:[],z:2} ELSE {x:[n.f/10],z:2} END AS m
+            NEXT RETURN m.x AS x NEXT RETURN x=[0.1e0] AND x<>[0.1] AS v',
+        'CASE WHEN n.b THEN {x:[],z:n.f/10} ELSE {x:[n.f/10],z:2} END AS m
+            NEXT RETURN m.x=[] AND m.x IS TYPED LIST<INT NOT NULL> NOT NULL
+              AND m IS TYPED RECORD{x LIST<INT>, z FLOAT} AND m.z<>0.1 AS v',
+        'CASE WHEN n.b THEN {x:[],z:n.f} ELSE {x:[{a:n.f/10,b:1}],z:2} END AS m
+            NEXT RETURN DISTINCT m.x AS x NEXT RETURN x=[] AND x IS NOT NULL AS v',
+        'CASE WHEN n.b THEN {x:[NULL],z:n.f} ELSE {x:[],z:2} END AS m
+            NEXT RETURN m.x AS x NEXT RETURN x IS NOT NULL AND x IS NOT TYPED LIST<FLOAT NOT NULL> AS v',
+        'CASE WHEN n.b THEN {x:NULL,z:n.f} ELSE {x:[],z:2} END AS m
+            NEXT RETURN m.x AS x NEXT RETURN x IS NULL AS v',
+        'CASE WHEN n.b THEN {x:n.f/10,z:2} ELSE {x:[],z:2} END AS m
+            NEXT RETURN m.x AS x NEXT RETURN x=0.1e0 AND x<>0.1 AS v',
+        'CASE WHEN n.b THEN {x:[],z:n.f/10} END AS m
+            NEXT RETURN m.x=[] AND m.z=0.1e0 AND m.z<>0.1 AS v'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN '||q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+END $constructor_choices$;
+
+-- §19.3 SR 2–3, §20.7 SR 2g and §22.13 CR 1. The declared
+-- scalar alternatives matter even if only comparable values reach
+-- the operator. Mark the expected character position with @.
+DO $scalar_comparison_flags$
+DECLARE
+    q text;
+    pos int;
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN CASE WHEN TRUE THEN 1 ELSE FALSE END @= 1 AS v',
+        'RETURN ''語'' @<> COALESCE(''s'',TRUE) AS v',
+        'RETURN CASE COALESCE(1,FALSE) WHEN @1 THEN TRUE ELSE FALSE END AS v',
+        'RETURN CASE 1 WHEN @= COALESCE(1,FALSE) THEN TRUE ELSE FALSE END AS v',
+        'MATCH (n:Numbers) WHERE CASE WHEN TRUE THEN 1 ELSE FALSE END @= 1 RETURN TRUE AS v',
+        'RETURN COALESCE(1,FALSE) AS x NEXT RETURN x AS y NEXT RETURN y @= 1 AS v',
+        'RETURN CASE WHEN TRUE THEN TRUE ELSE COALESCE(1,FALSE) @= 1 END AS v',
+        'RETURN NULLIF(COALESCE(1,FALSE) @= 1,TRUE) IS NULL AS v',
+        'RETURN (NULLIF(COALESCE(1,FALSE),1) @= 1) IS UNKNOWN AS v'
+    ] LOOP
+        pos := position('@' IN q);
+        q := replace(q,'@','');
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[pos],q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN NULLIF(COALESCE(1,FALSE),1) IS NULL AS v',
+        'RETURN CASE COALESCE(1,FALSE) WHEN IS NOT NULL THEN TRUE END AS v',
+        'RETURN CASE WHEN TRUE THEN 1 ELSE 1e0 END=1 AS v',
+        'RETURN (CASE WHEN TRUE THEN 1 ELSE FALSE END=NULL) IS UNKNOWN AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+END $scalar_comparison_flags$;
+
+-- §19.3. A later record constructor or choice can reuse a field
+-- from an earlier projection. Only the selected field contributes.
+DO $next_field_comparisons$
+DECLARE
+    q text;
+    body text;
+    pos int;
+    source constant text := 'RETURN {x:COALESCE(1,FALSE),z:1} AS r NEXT ';
+BEGIN
+    FOREACH body IN ARRAY ARRAY[
+        'RETURN {y:r.x} AS s NEXT RETURN s.y = 1 AS v',
+        'RETURN COALESCE(r.x,1) AS s NEXT RETURN s = 1 AS v',
+        'RETURN {y:r.x,z:r.z} AS s NEXT RETURN CASE s.y WHEN 1 THEN TRUE END AS v',
+        'RETURN {y:r.x} AS s NEXT RETURN s AS u NEXT RETURN u.y = 1 AS v',
+        'RETURN CASE WHEN TRUE THEN {y:r.x} ELSE {y:r.z} END AS s NEXT RETURN s.y = 1 AS v'
+    ] LOOP
+        q := source||body;
+        pos := CASE WHEN strpos(q,'WHEN 1 THEN')>0 THEN strpos(q,'WHEN 1 THEN')+5 ELSE strpos(q,'= 1') END;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[pos],q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    FOREACH body IN ARRAY ARRAY[
+        'RETURN {y:r.x,z:r.z} AS s NEXT RETURN s.z = 1 AS v',
+        'RETURN COALESCE(r.z,1e0) AS s NEXT RETURN s = 1 AS v',
+        'RETURN {x:r.z} AS r NEXT RETURN r.x = 1 AS v'
+    ] LOOP
+        q := source||body;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    -- Repeated references must not expand the entire input tree.
+    FOREACH body IN ARRAY ARRAY[
+        repeat('RETURN {x:r.x} AS r NEXT ',520),
+        repeat('RETURN {x:COALESCE(r.x,r.x)} AS r NEXT ',40)
+    ] LOOP
+        q := source||body||'RETURN r.x = 1 AS v';
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=
+               ARRAY[position('= 1' IN q)],right(q,120);
+    END LOOP;
+END $next_field_comparisons$;
+
+-- §19.3 SR 3. Rebuilding a record must preserve the declared
+-- alternatives inside a copied list or record. Check the operator
+-- position across aliases, repeated copies and simple CASE.
+DO $rebuilt_field_comparisons$
+DECLARE
+    item record;
+    alt text;
+    body text;
+    q text;
+    pos int;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('{z:COALESCE(1,#)}','{z:1}','{z:NULL}'),
+        ('[COALESCE(1,#)]','[1]','[]'),
+        ('{子:[{z:COALESCE(1,#)}]}','{子:[{z:1}]}','{子:[]}')
+    ) t(src,rhs,neutral) LOOP
+        FOREACH alt IN ARRAY ARRAY['FALSE','2e0','NULL'] LOOP
+            FOREACH body IN ARRAY ARRAY[
+                'RETURN r.x @= ?',
+                'RETURN r.x AS a NEXT RETURN a @= ?',
+                'RETURN {y:r.x} AS s NEXT RETURN s.y @= ?',
+                'RETURN {y:r.x} AS s NEXT RETURN {t:s.y} AS u NEXT RETURN ? @= u.t',
+                'RETURN {y:COALESCE(r.x,r.x)} AS s NEXT RETURN CASE s.y WHEN @? THEN TRUE END',
+                'RETURN CASE WHEN TRUE THEN {y:r.x} ELSE {y:r.x} END AS s NEXT RETURN s.y @= s.y'
+            ] LOOP
+                q := 'RETURN {x:'||replace(item.src,'#',alt)||'} AS r NEXT '||
+                     replace(body,'?',item.rhs)||' AS v';
+                pos := position('@' IN q);
+                q := replace(q,'@','');
+                ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=
+                       CASE WHEN alt='FALSE' THEN ARRAY[pos] ELSE ARRAY[]::int[] END,q;
+                ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+        FOREACH body IN ARRAY ARRAY[
+            'RETURN {a:r.x,b:r.k} AS s NEXT RETURN s.b = ?',
+            'RETURN {a:r.x} AS s NEXT RETURN s.a = '||item.neutral,
+            'RETURN {a:r.x} AS s NEXT RETURN NULLIF(s.a,?) IS NULL'
+        ] LOOP
+            q := 'RETURN {x:'||replace(item.src,'#','FALSE')||',k:'||item.rhs||'} AS r NEXT '||
+                 replace(body,'?',item.rhs)||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+            PERFORM FROM gql.request(q) t(v boolean);
+        END LOOP;
+    END LOOP;
+    -- Reuse a shared input twice per level. Expanding every path
+    -- would make even this short chain impractical to check.
+    FOREACH alt IN ARRAY ARRAY['FALSE','2e0'] LOOP
+        q := 'RETURN {x:{z:COALESCE(1,'||alt||')}} AS r NEXT '||
+             repeat('RETURN {x:{a:r.x,b:r.x}} AS r NEXT ',40)||'RETURN r.x = r.x AS v';
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=
+               CASE WHEN alt='FALSE' THEN ARRAY[position('= r.x' IN q)] ELSE ARRAY[]::int[] END,right(q,120);
+    END LOOP;
+    -- Different record layouts can still expose the same field.
+    -- Neither a missing field nor its unrelated siblings give
+    -- evidence of an incompatible pair at that position.
+    FOR item IN SELECT * FROM (VALUES
+        ('{x:1}','{w:1,x:FALSE}',true),
+        ('{x:1}','{w:1,x:2e0}',false),
+        ('{x:1}','{w:FALSE}',false),
+        ('{x:COALESCE(1,FALSE)}','{w:1}',true),
+        ('{x:COALESCE(1,FALSE)}','TRUE',true),
+        ('{x:1}','[]',false)
+    ) t(a,b,need) LOOP
+        q := 'RETURN {x:CASE WHEN TRUE THEN '||item.a||' ELSE '||item.b||' END} AS r NEXT '||
+             'RETURN {y:r.x} AS s NEXT RETURN s.y AS t NEXT RETURN t.x = 1 AS v';
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=
+               CASE WHEN item.need THEN ARRAY[position('= 1' IN q)] ELSE ARRAY[]::int[] END,q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+END $rebuilt_field_comparisons$;
+
+-- Inline predicates that read a NEXT input are qualified once,
+-- before OPTIONAL MATCH supplies the missing row.
+DO $next_inline_inputs$
+DECLARE
+    item record;
+    q text;
+    opt text;
+    results boolean[];
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('COALESCE(1,FALSE)','x=1',true),
+        ('1','x=1',true), ('1','x=2',false),
+        ('7','m.i=x',true), ('1','m.i=x',false),
+        ('7','x=m.i',true), ('1','x=m.i',false),
+        ('CAST(NULL AS INT)','x IS NULL',true),
+        ('CAST(NULL AS INT)','x=1',false),
+        ('1','x=1 AND m.i=7',true), ('1','x=2 AND m.i=7',false),
+        ('1','x=2 OR m.i=7',true), ('1','m.i=7',true)
+    ) t(input,pred,hit) LOOP
+        FOREACH opt IN ARRAY ARRAY['','OPTIONAL '] LOOP
+            FOREACH q IN ARRAY ARRAY[
+                format('RETURN %s AS x NEXT %sMATCH (m:Numbers WHERE %s) RETURN m IS NOT NULL AS v',
+                       item.input,opt,item.pred),
+                format('RETURN %s AS x NEXT %sMATCH (m:Numbers) WHERE %s RETURN m IS NOT NULL AS v',
+                       item.input,opt,item.pred)
+            ] LOOP
+                SELECT ARRAY(SELECT v FROM gql.request(q) t(v boolean)) INTO results;
+                ASSERT results=CASE WHEN item.hit THEN ARRAY[true] WHEN opt='' THEN ARRAY[]::boolean[]
+                                    ELSE ARRAY[false] END,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $next_inline_inputs$;
+
+-- §19.3 SR 2–3, §20.7 SR 5 and §22.13 CR 1. Without GA04 the
+-- declared alternatives must be pairwise comparable, including arms
+-- the current row cannot select. Attribute both predicates to their
+-- operators, not to the CASE selector or a field inside the result.
+DO $structured_comparisons$
+DECLARE
+    q text;
+    item record;
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN {x:n.f/10} ELSE {x:[]} END AS x
+            NEXT RETURN x={x:0.1e0} AND x<>{x:0.1} AS v',
+        'CASE WHEN n.b THEN {x:[n.f/10]} WHEN n.i=7 THEN {x:n.f} ELSE {x:{v:n.f}} END AS x
+            NEXT RETURN x={x:[0.1e0]} AND x<>{x:[0.1]} AS v'
+    ] LOOP
+        q := prefix||q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'
+                     ORDER BY character_position)=ARRAY[position('x={' IN q)+1,position('<>' IN q)],q;
+        BEGIN
+            PERFORM v FROM gql.request(q) t(v boolean);
+            ASSERT false,q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM='GQL comparison operands have incompatible component types',q;
+        END;
+    END LOOP;
+    FOR item IN SELECT * FROM (VALUES
+        ('{x:{a:1}}={x:{b:1}}','='),
+        ('[{x:1}]=[{x:TRUE}]','='),
+        ('CASE {x:[1]} WHEN {x:1} THEN TRUE ELSE FALSE END','{x:1}'),
+        ('CASE WHEN {x:[1]}={x:[TRUE]} THEN NULL ELSE {x:[1]} END IS NULL','='),
+        ('CASE WHEN TRUE THEN {x:1} ELSE {x:[]} END={x:1}','='),
+        ('[1] AS a NEXT RETURN NULLIF(a,a)=1','='),
+        ('{x:1} AS a NEXT RETURN a AS r NEXT RETURN r={x:[1]}','='),
+        ('{x:1} AS a NEXT RETURN a.x=[1]','='),
+        ('{x:[1],y:1}.x=[TRUE]','='),
+        ('[] AS a NEXT RETURN {x:a}={x:1}','=')
+    ) vars(expr,op) LOOP
+        q := 'RETURN '||item.expr||' AS v';
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=
+               ARRAY[position(item.op IN q)],q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN TRUE THEN [1] ELSE [] END=[1]',
+        'CASE [1] WHEN [1] THEN {x:1} END={x:2e0}',
+        '{b:[1],a:TRUE}={a:FALSE,b:[2e0]}',
+        'COALESCE(NULLIF({x:1},{x:2}),NULL)={x:1}',
+        'NULLIF({x:[1]},{x:[TRUE]}) IS NULL',
+        '[NULL]=[TRUE]', '[1,TRUE]=[]',
+        '{x:1,y:[TRUE]}.x=1',
+        '{x:[1],z:2} AS a NEXT RETURN a.x=[1e0]'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag('RETURN '||q||' AS v') WHERE feature_id='GA04'),q;
+    END LOOP;
+END $structured_comparisons$;
+
+-- Equal JSON spellings do not imply equal numeric grouping keys.
+SAVEPOINT grouped_float;
+WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
+INSERT INTO type_resolution.nodes(id,labels,properties)
+SELECT id, ARRAY['Numbers'], gql.pack_property_map(ARRAY['f'], ARRAY[gql.pack_exact_scalar(0.1)])
+FROM ids;
+DO $grouped_float_components$
+DECLARE
+    q text;
+BEGIN
+    -- An interior truncation can make distinct CASE layouts equal.
+    q := 'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {a:[[7,n.m]],b:[[]]}
+          ELSE {a:[[7]],b:[[]]} END AS r
+          NEXT LET x TYPED RECORD {a LIST<LIST<INT64>[1]>,b LIST<LIST<INT64>>} = r RETURN x';
+    ASSERT (SELECT count(*)=1 AND bool_and(x='{"a":[[7]],"b":[[]]}'::jsonb)
+            FROM gql.request(q||' NEXT RETURN DISTINCT x NEXT RETURN x') t(x jsonb)),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(c=2)
+            FROM gql.request(q||' NEXT RETURN count(*) AS c GROUP BY x') t(c bigint)),q;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN [CASE WHEN n.b THEN n.f/10 ELSE n.f END] AS x NEXT RETURN count(*) AS c GROUP BY x',
+        'RETURN [CASE WHEN n.b THEN n.f/10 ELSE n.f END] AS x NEXT RETURN count(*) AS c, x GROUP BY x'
+    ] LOOP
+        q := 'MATCH (n:Numbers) '||q;
+        IF position(' AS c, x' IN q)>0 THEN
+            ASSERT (SELECT count(*)=2 AND bool_and(c=1 AND x='[0.1]'::jsonb)
+                    FROM gql.request(q) t(c bigint,x jsonb)),q;
+        ELSE
+            ASSERT (SELECT count(*)=2 AND bool_and(c=1) FROM gql.request(q) t(c bigint)),q;
+        END IF;
+    END LOOP;
+    q := 'MATCH (n:Numbers) RETURN {a:[CASE WHEN n.b THEN n.f/10 ELSE n.f END]} AS x
+          NEXT RETURN count(*)>0 AND x.a=[0.1e0] AS v GROUP BY x';
+    ASSERT (SELECT array_agg(v ORDER BY v)=ARRAY[false,true] FROM gql.request(q) t(v boolean)),q;
+    q := 'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {a:[n.f/10]} ELSE {a:[n.f]} END AS x
+          ORDER BY x NEXT RETURN count(*)>0 AND x.a=[0.1e0] AS v GROUP BY x';
+    ASSERT (SELECT array_agg(v ORDER BY v)=ARRAY[false,true] FROM gql.request(q) t(v boolean)),q;
+    -- §22.12 and §19.3. SQL arrays can agree on all scalar tags
+    -- even when the selected structures are not comparable.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN {a:TRUE,b:[n.f]} ELSE {a:TRUE,b:n.f} END',
+        'CASE WHEN n.b THEN [{x:n.f}] ELSE [n.f] END',
+        'CASE WHEN n.b THEN {k:n.f} ELSE {j:n.f} END',
+        'CASE WHEN n.b THEN {k:n.f,l:TRUE} ELSE {x:{y:n.f,l:TRUE}} END',
+        'CASE WHEN n.b THEN [[n.f],1] ELSE [n.f,2] END',
+        'CASE WHEN n.f IS NOT NULL THEN {k:CASE WHEN n.b THEN n.f ELSE TRUE END} ELSE {j:n.f} END'
+    ] LOOP
+        BEGIN
+            PERFORM x FROM gql.request('MATCH (n:Numbers) RETURN '||q||
+                ' AS x ORDER BY x NEXT RETURN x') t(x jsonb);
+            ASSERT false,q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+        BEGIN
+            PERFORM x FROM gql.request('MATCH (n:Numbers) RETURN '||q||
+                ' AS x NEXT RETURN DISTINCT x NEXT RETURN x') t(x jsonb);
+            ASSERT false,q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+    END LOOP;
+    -- Computed keys trigger a separate sort over the projection.
+    FOREACH q IN ARRAY ARRAY[
+        ', n.f AS y ORDER BY y+1, x',
+        ', n.f AS y ORDER BY x, y+1',
+        ', count(*) AS c GROUP BY n ORDER BY x, MAX(n.f)+1',
+        ', n.f AS y ORDER BY y+1, x, x DESC LIMIT 1'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN {k:n.f} ELSE {j:n.f} END AS x' ||
+            q || ' NEXT RETURN x';
+        BEGIN
+            PERFORM x FROM gql.request(q) t(x jsonb);
+            ASSERT false,q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+    END LOOP;
+    -- Unselected shapes, NULL components, unequal list lengths and
+    -- discarded record fields cannot witness a shape mismatch.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.f IS NOT NULL THEN {k:n.f} ELSE {j:n.f} END AS x ORDER BY x NEXT RETURN x',
+        'CASE WHEN n.b THEN {a:TRUE,b:[n.f]} ELSE {a:TRUE,b:NULL} END AS x
+            NEXT RETURN DISTINCT x NEXT RETURN x',
+        'CASE WHEN n.b THEN [{x:n.f}] ELSE [n.f,1] END AS x ORDER BY x NEXT RETURN x',
+        'CASE WHEN n.b THEN [{x:n.f}] ELSE [n.f,1] END AS x, n.f AS y
+            ORDER BY y+1, x NEXT RETURN x',
+        'CASE WHEN n.b THEN {j:1,k:[n.f]} ELSE {k:[n.f]} END AS r
+            NEXT RETURN DISTINCT r.k AS x NEXT RETURN x',
+        'CASE WHEN n.b THEN {j:1,k:[n.f]} ELSE {j:1} END AS r
+            NEXT RETURN r.k AS x ORDER BY x NEXT RETURN x'
+    ] LOOP
+        q := 'MATCH (n:Numbers) RETURN '||q;
+        ASSERT (SELECT count(*)=2 FROM gql.request(q) t(x jsonb)),q;
+    END LOOP;
+    -- §19.3 GR2 b ii. A different list cardinality decides
+    -- inequality before any element comparison. No unselected
+    -- alternative can change the cardinality of a selected list.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN {z:[n.f]} ELSE {z:[TRUE,2]} END',
+        'CASE WHEN n.b THEN {z:[n.f]} WHEN FALSE THEN {z:n.f} ELSE {z:[TRUE,2]} END',
+        'CASE WHEN n.b THEN {z:[{k:n.f,v:TRUE}]} ELSE {z:[{k:n.f,v:1},{k:n.f,v:2}]} END',
+        'CASE WHEN n.b THEN {z:[]} WHEN FALSE THEN {z:n.f} ELSE {z:[{k:n.f,v:TRUE}]} END'
+    ] LOOP
+        ASSERT (SELECT count(*)=2 FROM gql.request('MATCH (n:Numbers) RETURN '||q||
+            ' AS x ORDER BY x NEXT RETURN x') t(x jsonb)),q;
+        ASSERT (SELECT count(*)=2 FROM gql.request('MATCH (n:Numbers) RETURN '||q||
+            ' AS x NEXT RETURN DISTINCT x NEXT RETURN x') t(x jsonb)),q;
+    END LOOP;
+    -- A field outside the variable tail is still compared globally.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN {a:n.f,z:[1]} ELSE {a:TRUE,z:[1,2]} END',
+        'CASE WHEN n.b THEN {z:[n.f]} WHEN FALSE THEN {z:n.f} ELSE {z:[TRUE]} END'
+    ] LOOP
+        BEGIN
+            PERFORM x FROM gql.request('MATCH (n:Numbers) RETURN '||q||
+                ' AS x NEXT RETURN DISTINCT x NEXT RETURN x') t(x jsonb);
+            ASSERT false,q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+    END LOOP;
+    -- The conflict can occur at a shorter observed length only.
+    -- A non-null record and a Boolean are not comparable there.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN [{a:n.f}] WHEN m.b THEN [TRUE] ELSE [TRUE,2] END',
+        'CASE WHEN m.b THEN [TRUE] WHEN n.b THEN [{a:n.f}] ELSE [TRUE,2] END',
+        'CASE WHEN n.b THEN {x:[{a:n.f}]} WHEN m.b THEN {x:[TRUE]} ELSE {x:[TRUE,2]} END'
+    ] LOOP
+        BEGIN
+            PERFORM x FROM gql.request('MATCH (n:Numbers) MATCH (m:Numbers) RETURN '||q||
+                ' AS x NEXT RETURN DISTINCT x NEXT RETURN x') t(x jsonb);
+            ASSERT false,q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+    END LOOP;
+    -- No equal length, or a NULL element at the shared position.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN [{a:n.f}] WHEN m.b THEN [] ELSE [TRUE,2] END',
+        'CASE WHEN n.b THEN [{a:n.f}] WHEN m.b THEN [NULL] ELSE [TRUE,2] END'
+    ] LOOP
+        ASSERT (SELECT count(*)=3 FROM gql.request('MATCH (n:Numbers) MATCH (m:Numbers) RETURN '||q||
+            ' AS x NEXT RETURN DISTINCT x NEXT RETURN x') t(x jsonb)),q;
+    END LOOP;
+    -- A single layout still needs leaf checks on the first ORDER BY
+    -- key, after a computed key, and after renaming the input via NEXT.
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN [n.f] ELSE [TRUE] END AS x ORDER BY x',
+        'CASE WHEN n.b THEN [n.f] ELSE [TRUE] END AS x, n.f AS y ORDER BY y+1, x',
+        'CASE WHEN n.b THEN [n.f] ELSE [TRUE] END AS r NEXT RETURN r AS x ORDER BY x',
+        'CASE WHEN n.b THEN {a:n.f,z:[1]} ELSE {a:TRUE,z:[1,2]} END AS x ORDER BY x'
+    ] LOOP
+        BEGIN
+            PERFORM x FROM gql.request('MATCH (n:Numbers) RETURN '||q||
+                ' NEXT RETURN x') t(x jsonb);
+            ASSERT false,q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+    END LOOP;
+    -- Three rows, one shared length. A longer list cannot hide a
+    -- shorter conflict or cause an error against a different length.
+    WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
+    INSERT INTO type_resolution.nodes(id,labels,properties)
+    SELECT id, ARRAY['Numbers'], gql.pack_property_map(ARRAY['b'], ARRAY[gql.pack_property_scalar(false)])
+    FROM ids;
+    q := 'MATCH (n:Numbers) RETURN CASE WHEN n.b THEN [n.f] WHEN n.b IS FALSE THEN [TRUE]
+            ELSE [TRUE,2] END AS x ORDER BY x NEXT RETURN x';
+    BEGIN
+        PERFORM x FROM gql.request(q) t(x jsonb);
+        ASSERT false,q;
+    EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+    END;
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN [n.f] WHEN n.b IS FALSE THEN [] ELSE [TRUE,2] END AS x ORDER BY x',
+        'CASE WHEN n.b THEN [n.f] WHEN n.b IS FALSE THEN [NULL] ELSE [TRUE,2] END AS x,
+            n.f AS y ORDER BY y+1, x'
+    ] LOOP
+        ASSERT (SELECT count(*)=3 FROM gql.request('MATCH (n:Numbers) RETURN '||q||
+            ' NEXT RETURN x') t(x jsonb)),q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN {x:[n.f/10],z:1} ELSE {x:[],z:1} END',
+        'CASE WHEN n.b THEN {x:[],z:1} ELSE {x:[NULL],z:n.f} END'
+    ] LOOP
+        ASSERT (SELECT count(*)=2 AND count(*) FILTER (WHERE x='[]'::jsonb)=1
+                FROM gql.request('MATCH (n:Numbers) RETURN '||q||
+                    ' AS m ORDER BY m NEXT RETURN DISTINCT m.x AS x NEXT RETURN x') t(x jsonb)),q;
+    END LOOP;
+END $grouped_float_components$;
+ROLLBACK TO grouped_float;
+RELEASE SAVEPOINT grouped_float;
+
+-- §20.7 and §4.14.4.3 with GQ20. NULLIF returns a member of its
+-- first operand only. Preserve the selected family or NULL across
+-- NEXT and keep a comparison error distinct from a failed type test.
+DO $next_nullif_choices$
+DECLARE
+    item record;
+    q text;
+    src text;
+    detail text;
+    state text;
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('NULLIF(CASE WHEN n.b THEN TRUE ELSE 1 END,FALSE)','@ IS TRUE',NULL),
+        ('NULLIF(CASE n.i WHEN 7 THEN TRUE ELSE ''x'' END,TRUE)','@ IS UNKNOWN',NULL),
+        ('NULLIF(COALESCE(''x'',FALSE),''y'')','@ IS NORMALIZED',NULL),
+        ('NULLIF(CASE WHEN n.b THEN 1.25 ELSE FALSE END,2)','@+0=1.25',NULL),
+        ('NULLIF(NULLIF(CASE WHEN n.b THEN 1 ELSE TRUE END,2),1)','@ IS NULL',NULL),
+        ('NULLIF(CASE WHEN n.b THEN 1 ELSE TRUE END,TRUE)','@ IS NULL','22G04'),
+        ('NULLIF(CASE WHEN n.b THEN 1 ELSE TRUE END,2)','@ IS TRUE','22G03')
+    ) t(expr,body,err) LOOP
+        src := item.expr||' AS x';
+        FOREACH q IN ARRAY ARRAY[
+            prefix||replace(item.body,'@',item.expr)||' AS v',
+            prefix||src||' NEXT RETURN '||replace(item.body,'@','x')||' AS v',
+            prefix||'DISTINCT '||src||' NEXT RETURN '||replace(item.body,'@','x')||' AS v',
+            prefix||src||' GROUP BY n NEXT YIELD x AS y RETURN '||replace(item.body,'@','y')||' AS v'
+        ] LOOP
+            ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GQ20')=(position(' NEXT ' IN q)>0),q;
+            BEGIN
+                ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+                ASSERT item.err IS NULL,q;
+            EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '22G04' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL,state=RETURNED_SQLSTATE;
+                ASSERT state=item.err AND detail='Status: error: data exception - '||
+                    CASE state WHEN '22G03' THEN 'invalid value type' ELSE 'values not comparable' END,q;
+            END;
+        END LOOP;
+    END LOOP;
+    q := prefix||'NULLIF(CASE WHEN n.b THEN TRUE ELSE 1 END,FALSE) AS x,
+        NULLIF(CASE n.i WHEN 7 THEN ''s'' ELSE TRUE END,''x'') AS y,
+        NULLIF(COALESCE(1.250,FALSE),2) AS z NEXT RETURN x,y,z,
+        x IS TYPED BOOL AS a,y IS TYPED STRING AS b,z IS TYPED FLOAT AS c';
+    ASSERT (SELECT x='true' AND y='"s"' AND z='1.25' AND a AND b AND NOT c
+        FROM gql.request(q) t(x jsonb,y jsonb,z jsonb,a boolean,b boolean,c boolean)),q;
+    ASSERT (SELECT scale((gql.unpack_numeric_scalar(z)).exact)=3
+        FROM gql.request(q) t(x jsonb,y jsonb,z gql.property_scalar,a boolean,b boolean,c boolean)),q;
+END $next_nullif_choices$;
+
+-- A tagged column retains the same domain checks as the original
+-- projection, including when the next statement requests no rows.
+SAVEPOINT choice_domains;
+DO $next_choice_domains$
+DECLARE
+    q text;
+    detail text;
+    after_projection text;
+    expr constant text := 'CASE WHEN n.i=1 THEN 1e0 ELSE TRUE END AS x';
+BEGIN
+    PERFORM gql.request('INSERT (:ChoiceTags {i:1}), (:ChoiceTags {i:2})');
+    FOREACH after_projection IN ARRAY ARRAY['',' NEXT RETURN x AS v',' NEXT RETURN x AS v LIMIT 0'] LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'MATCH (n:ChoiceTags) RETURN DISTINCT '||expr||after_projection,
+            'MATCH (n:ChoiceTags) RETURN '||expr||' ORDER BY x'||after_projection
+        ] LOOP
+            IF after_projection='' THEN
+                IF q LIKE '% ORDER BY x' THEN
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) =
+                        ARRAY['GA04','GV65','GV67'],q;
+                ELSE
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = ARRAY['GV65','GV67'],q;
+                END IF;
+            END IF;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v jsonb);
+                RAISE EXCEPTION 'accepted incomparable values for %',q;
+            EXCEPTION WHEN SQLSTATE '22G04' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: data exception - values not comparable',q;
+            END;
+        END LOOP;
+    END LOOP;
+END $next_choice_domains$;
+
+-- §16.17 SR 1 / §22.14 CR 1 / §24.6. Comparability is a property
+-- of the declared result arms, even on empty input. Check the
+-- position of the offending key and leave independent keys alone.
+DO $sort_domains$
+DECLARE
+    q text;
+    arm text;
+    prefix constant text := 'MATCH (n:ChoiceTags) ORDER BY n.i, ';
+    detail text;
+BEGIN
+    FOREACH arm IN ARRAY ARRAY[
+        'CASE WHEN TRUE THEN 1 ELSE FALSE END',
+        'CASE 1 WHEN 1 THEN ''s'' WHEN 2 THEN TRUE ELSE NULL END',
+        'CASE WHEN TRUE THEN COALESCE(NULL, 1e0) ELSE LOWER(''S'') END',
+        'COALESCE(NULL, 1, FALSE)',
+        'CASE WHEN TRUE THEN NULLIF(1, 2) ELSE (1 = 2) END',
+        'CASE WHEN TRUE THEN 1+1 ELSE CASE WHEN TRUE THEN ''t'' END END',
+        'CASE WHEN TRUE THEN 1 ELSE UNKNOWN END',
+        'CASE WHEN TRUE THEN 1 ELSE EXISTS { RETURN 1 AS x } END'
+    ] LOOP
+        q := prefix || arm || ' DESC RETURN TRUE AS ok';
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') =
+               ARRAY[length(prefix)+1],q;
+        q := 'RETURN ' || arm || ' AS z, TRUE AS t ORDER BY t, z';
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') =
+               ARRAY[length(q)],q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN TRUE AS b, 1 AS i, ''x'' AS s ORDER BY b,i,s',
+        'RETURN CASE WHEN TRUE THEN 1 ELSE FALSE END AS z, 1 AS v ORDER BY v',
+        'RETURN CASE WHEN TRUE THEN 1 ELSE 1e0 END AS z ORDER BY z',
+        'RETURN CASE 1 WHEN 1 THEN FALSE ELSE UNKNOWN END AS z ORDER BY z',
+        'RETURN COALESCE(NULL, NULLIF(1,2),1e0) AS z ORDER BY z',
+        'RETURN CASE WHEN TRUE THEN NULL ELSE ''x'' END AS z ORDER BY z',
+        'RETURN (CASE WHEN TRUE THEN 1 ELSE FALSE END) IS NULL AS z ORDER BY z',
+        'MATCH (n:ChoiceTags) ORDER BY n.i,n RETURN n'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+    END LOOP;
+    q := 'SELECT CASE WHEN TRUE THEN TRUE ELSE 1 END AS z FROM CURRENT_GRAPH MATCH (n:ChoiceTags) ORDER BY z';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') =
+           ARRAY[length(q)],q;
+    q := 'MATCH (n:ChoiceTags) RETURN CASE WHEN TRUE THEN ''出力'' ELSE 1 END AS n ORDER BY n';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') =
+           ARRAY[length(q)],q;
+    q := 'RETURN COALESCE(' || repeat('NULL,',1050) || '1,FALSE) AS z ORDER BY z,z DESC';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'
+                 ORDER BY character_position) = ARRAY[length(q)-7,length(q)-5],q;
+    -- The extension still runs a homogeneous selection. Reaching a
+    -- second incomparable family raises the request diagnostic.
+    q := 'RETURN CASE WHEN TRUE THEN TRUE ELSE 1 END AS z ORDER BY z';
+    ASSERT (SELECT z='true'::jsonb FROM gql.request(q) t(z jsonb));
+    q := prefix || 'MIN(CASE WHEN TRUE THEN 1 ELSE FALSE END) RETURN TRUE AS ok';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') =
+           ARRAY[length(prefix)+1],q;
+    ASSERT (SELECT count(*)=2 FROM gql.request(q) t(ok boolean));
+    q := prefix || 'MAX(CASE WHEN n.i=1 THEN 1 ELSE FALSE END) RETURN TRUE AS ok';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') =
+           ARRAY[length(prefix)+1],q;
+    BEGIN
+        PERFORM FROM gql.request(q) t(ok boolean);
+        ASSERT false,q;
+    EXCEPTION WHEN SQLSTATE '22G04' THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        ASSERT detail='Status: error: data exception - values not comparable',q;
+    END;
+END $sort_domains$;
+ROLLBACK TO choice_domains;
+RELEASE choice_domains;
+
+-- The wide compiler fixes its carrier before normal result adaptation.
+DO $wide_next_choice$
+DECLARE
+    q text;
+    repeated text;
+    suffix text;
+    detail text;
+BEGIN
+    FOREACH repeated IN ARRAY ARRAY['',repeat('WHEN n.i=0 THEN FALSE ',520)] LOOP
+        FOREACH suffix IN ARRAY ARRAY['RETURN','SELECT'] LOOP
+            q := 'MATCH (n:Numbers) RETURN CASE '||repeated||'WHEN n.b THEN 1e0 ELSE FALSE END AS x
+                  NEXT '||suffix||' x+9007199254740992=9007199254740992e0 AS v';
+            ASSERT (SELECT v FROM gql.request(q) t(v bool)),right(q,150);
+            q := 'MATCH (n:Numbers) RETURN CASE '||repeated||'WHEN n.b THEN 9007199254740993
+                  WHEN FALSE THEN 1e0 ELSE TRUE END AS x NEXT '||suffix||' x-9007199254740992=0 AS v';
+            ASSERT (SELECT v FROM gql.request(q) t(v bool)),right(q,150);
+            q := 'MATCH (n:Numbers) RETURN CASE '||repeated||'WHEN n.b THEN TRUE ELSE 1e0 END AS x
+                  NEXT '||suffix||' x+1=2 AS v';
+            BEGIN
+                PERFORM FROM gql.request(q) t(v bool);
+                RAISE EXCEPTION 'invalid selected tag in %',right(q,150);
+            EXCEPTION WHEN SQLSTATE '22G03' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: data exception - invalid value type',right(q,150);
+            END;
+        END LOOP;
+    END LOOP;
+END $wide_next_choice$;
+
+-- GV45 constructors before NEXT must preserve each scalar tag. Check
+-- both projected fields and whole records, including duplicate and
+-- distinct rows, a NULL slot and a sibling containing U+0000.
+SAVEPOINT dup_tags;
+DO $grouped_frames$
+DECLARE
+    q text;
+    item record;
+    r record;
+BEGIN
+    WITH ids AS (
+        INSERT INTO type_resolution._ids(kind)
+        SELECT 'n' FROM generate_series(1,3) RETURNING id
+    )
+    INSERT INTO type_resolution.nodes(id,labels,properties)
+    SELECT id, ARRAY['DupTags'], gql.pack_property_map(ARRAY['f','s','d','b'], ARRAY[
+        gql.pack_property_scalar(1::float8),gql.pack_property_scalar(decode('610062','hex')),
+        gql.pack_exact_scalar(7.250),gql.pack_property_scalar(row_number() OVER ()=1)])
+    FROM ids;
+    q := 'MATCH (n:DupTags) RETURN DISTINCT n.b IS TRUE AS b';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND count(*) FILTER (WHERE b)=1 AND count(*) FILTER (WHERE NOT b)=1
+        FROM gql.request(q) t(b bool)),q;
+    FOR item IN SELECT * FROM (VALUES
+        ('DISTINCT ','',2),('',' GROUP BY n',3),('DISTINCT ',' GROUP BY n',2),('',' GROUP BY y,a,z',2)
+    ) t(qual,grp,cnt) LOOP
+        q := 'MATCH (n:DupTags) RETURN '||item.qual||
+            '{x:n.f,m:n.m,s:n.s,d:n.d,b:n.b} AS y,{x:n.f}.x AS a,[n.f] AS z'||item.grp||
+            ' NEXT RETURN y.x IS TYPED FLOAT AS f, a IS TYPED FLOAT AS g,
+            y.x+9007199254740992=9007199254740992e0 AS x,
+            a+9007199254740992=9007199254740992e0 AS z,z IS TYPED LIST<FLOAT> AS l,
+            y.m IS UNKNOWN AS m, CHAR_LENGTH(y.s) AS k, y.d AS d,y.b IS TRUE AS b';
+        SELECT count(*) AS n,count(*) FILTER (WHERE b) AS hits,
+            bool_and((f AND g AND x AND z AND l AND m AND k=3 AND
+                (gql.unpack_numeric_scalar(d)).exact::text='7.250') IS TRUE) AS ok INTO STRICT r
+            FROM gql.request(q) t(f bool,g bool,x bool,z bool,l bool,m bool,k integer,d gql.property_scalar,b bool);
+        ASSERT r.n=item.cnt AND r.hits=1 AND r.ok,q;
+        q := 'MATCH (n:Numbers) RETURN '||item.qual||
+            '{x:n.f} AS y,{x:n.f}.x AS a,[n.f] AS z'||item.grp||
+            ' NEXT RETURN y AS rec,y.x AS f,a AS num,z AS arr';
+        SELECT * INTO STRICT r FROM gql.request(q) t(rec jsonb,f jsonb,num jsonb,arr jsonb);
+        ASSERT r.rec='{"x":1}' AND r.f='1' AND r.num='1' AND r.arr='[1]',q;
+    END LOOP;
+END $grouped_frames$;
+ROLLBACK TO dup_tags;
+RELEASE dup_tags;
+
+-- §20.21 SR 2 and GR 3/5. A property frame can hold either a raw
+-- property needing its first numeric selection or an already resolved
+-- arithmetic result. MIN and MAX preserve that distinction (§20.9).
+DO $signed_extrema$
+DECLARE
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+    input record;
+    agg text;
+    op text;
+    term text;
+    q text;
+    state text;
+    details text;
+    actual numeric;
+    frame gql.property_scalar;
+    replay text := 'CASE '||repeat('WHEN FALSE THEN 0 ',520)||'WHEN TRUE THEN ';
+BEGIN
+    FOR input IN SELECT * FROM (VALUES
+        ('n.x',-2147483648::numeric,0,true),
+        ('+n.x',-2147483648,0,true),
+        ('n.x+0',-2147483648,0,false),
+        ('n.y',-9223372036854775808,0,true),
+        ('n.y*1',-9223372036854775808,0,false),
+        ('-n.w',-9223372036854775808,3,false),
+        ('n.d*4',29,3,false),
+        ('n.i/n.i',1,1000,false),
+        ('NULLIF(n.x+0,n.z)',-2147483648,0,false),
+        ('CASE WHEN n.b THEN n.x+0 ELSE NULL END',-2147483648,0,false),
+        ('CASE WHEN n.b THEN n.x+0 ELSE n.i END',-2147483648,0,true)
+    ) t(src,x,places,narrow) LOOP
+        FOREACH agg IN ARRAY ARRAY['MIN','MAX'] LOOP
+            FOREACH op IN ARRAY ARRAY['+','-'] LOOP
+                term := op||agg||'('||input.src||')';
+                state := CASE WHEN op='-' AND input.narrow THEN '22003' END;
+                FOREACH q IN ARRAY ARRAY[
+                    term||' AS v',
+                    term||' AS v ORDER BY v',
+                    op||agg||'('||replay||input.src||' END) AS v',
+                    -- Optional GQ20. Check the same domain after renaming.
+                    input.src||' AS t NEXT RETURN '||op||agg||'(t) AS v',
+                    agg||'('||input.src||') AS t NEXT RETURN t AS u NEXT RETURN '||op||'u AS v'
+                ] LOOP
+                    q := prefix||q;
+                    IF position(' NEXT ' IN q)=0 THEN
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),term;
+                    END IF;
+                    BEGIN
+                        SELECT v INTO STRICT frame FROM gql.request(q) t(v gql.property_scalar);
+                        actual := (gql.unpack_numeric_scalar(frame)).exact;
+                        ASSERT state IS NULL AND scale(actual)=input.places AND
+                            actual=CASE WHEN op='-' THEN -input.x ELSE input.x END, right(q,120);
+                    EXCEPTION WHEN SQLSTATE '22003' THEN
+                        GET STACKED DIAGNOSTICS details = PG_EXCEPTION_DETAIL;
+                        ASSERT state='22003' AND details='Status: error: data exception - numeric value out of range',
+                            right(q,120);
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $signed_extrema$;
+
+-- §20.21 SR 1–3, §§4.15.4 and 14.2 (optional GQ03). A numeric property result
+-- cannot acquire Boolean or string alternatives from the SQL carrier.
+-- Exercise both branch orders and the ordinal permutation by name.
+DO $arithmetic_sets$
+DECLARE
+    item record;
+    left_arm text;
+    right_arm text;
+    q text;
+    src text;
+    got numeric;
+    f float8;
+    value gql.property_scalar;
+    leg int;
+    details text;
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('n.x+0','n.x*1',-2147483648::numeric,0),
+        ('n.y-0','n.y+0',-9223372036854775808::numeric,0),
+        ('-n.w','MIN(-n.w)',-9223372036854775808::numeric,3),
+        ('n.d*4','MAX(n.d*4)',29,3),
+        ('n.i/n.i','NULLIF(n.i/n.i,n.z)',1,1000),
+        ('CASE WHEN n.b THEN n.x+0 END','CASE n.i WHEN 7 THEN n.x*1 END',-2147483648,0)
+    ) t(a,b,x,places) LOOP
+        FOR leg IN 1..2 LOOP
+            left_arm := prefix||CASE leg WHEN 1 THEN item.a ELSE item.b END||' AS t';
+            right_arm := prefix||CASE leg WHEN 1 THEN item.b ELSE item.a END||' AS t';
+            q := left_arm||' UNION '||right_arm;
+            ASSERT (SELECT array_agg(feature_id)=ARRAY['GQ03'] FROM gql.flag(q)),q;
+            SELECT t INTO STRICT value FROM gql.request(q) z(t gql.property_scalar);
+            got := (gql.unpack_numeric_scalar(value)).exact;
+            ASSERT got=item.x AND scale(got)=item.places,q;
+            -- Optional GQ20 after a GQ03 UNION. A third operand
+            -- must preserve the combined domain, even after a rename.
+            q := q||' UNION '||left_arm||' NEXT RETURN t AS u NEXT RETURN -MIN(u) AS v';
+            SELECT (gql.unpack_numeric_scalar(v)).exact INTO STRICT got
+                FROM gql.request(q) z(v gql.property_scalar);
+            ASSERT got=-item.x AND scale(got)=item.places,q;
+        END LOOP;
+    END LOOP;
+
+    FOREACH src IN ARRAY ARRAY['NULL','1','1e0','-0e0','1/1'] LOOP
+        FOR leg IN 1..2 LOOP
+            left_arm := prefix||'n.x+0 AS t,1 AS k';
+            right_arm := 'RETURN 2 AS k,'||src||' AS t';
+            IF leg=1 THEN
+                q := left_arm||' UNION '||right_arm;
+                SELECT t INTO STRICT value FROM gql.request(q) z(t gql.property_scalar,k jsonb)
+                    WHERE k='2'::jsonb;
+            ELSE
+                q := right_arm||' UNION '||left_arm;
+                SELECT t INTO STRICT value FROM gql.request(q) z(k jsonb,t gql.property_scalar)
+                    WHERE k='2'::jsonb;
+            END IF;
+            ASSERT (SELECT array_agg(feature_id)=ARRAY['GQ03'] FROM gql.flag(q)),q;
+            IF src='NULL' THEN
+                ASSERT value IS NULL,q;
+            ELSIF src IN ('1e0','-0e0') THEN
+                f := (gql.unpack_numeric_scalar(value)).approximate;
+                ASSERT encode(float8send(f),'hex')=CASE src WHEN '1e0' THEN '3ff0000000000000'
+                    ELSE '8000000000000000' END,q;
+            ELSE
+                got := (gql.unpack_numeric_scalar(value)).exact;
+                ASSERT got=1 AND scale(got)=CASE src WHEN '1/1' THEN 1000 ELSE 0 END,q;
+            END IF;
+        END LOOP;
+    END LOOP;
+    -- An actual raw input still needs candidate selection. The
+    -- arithmetic arms on either side must not override that decision.
+    q := prefix||'MIN(n.x) AS t UNION '||prefix||'MAX(n.x) AS t';
+    SELECT (gql.unpack_numeric_scalar(t)).exact INTO STRICT got FROM gql.request(q) z(t gql.property_scalar);
+    ASSERT got=-2147483648 AND scale(got)=3;
+    FOREACH q IN ARRAY ARRAY[
+        q||' NEXT RETURN -t AS v',
+        prefix||'n.x+0 AS t UNION '||prefix||'n.x AS t UNION '||prefix||'n.x*1 AS t NEXT RETURN -t AS v'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) z(v gql.property_scalar);
+            RAISE EXCEPTION 'missed narrow endpoint in %',q;
+        EXCEPTION WHEN SQLSTATE '22003' THEN
+            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+            ASSERT details='Status: error: data exception - numeric value out of range',q;
+        END;
+    END LOOP;
+    -- Numeric columns still reject a statically incomparable branch.
+    BEGIN
+        PERFORM FROM gql.request(prefix||'n.d*4 AS t UNION RETURN TRUE AS t') z(t gql.property_scalar);
+        RAISE EXCEPTION 'combined an arithmetic result with a Boolean';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM='GQL composite query branches must have matching names and comparable column types';
+    END;
+END $arithmetic_sets$;
+
+-- §20.21 SR 1–3 in the minimum profile. Check the selected carrier,
+-- value and scale both directly and inside an extremum. The other
+-- CASE arm is typed, but its divisor must never be evaluated.
+DO $conditional_arithmetic_domains$
+DECLARE
+    item record;
+    op text;
+    primary_expr text;
+    full_expr text;
+    q text;
+    frame gql.property_scalar;
+    exact_value numeric;
+    float_value float8;
+    input_value numeric;
+    places int;
+    expected numeric;
+    desired_scale int;
+    fmt text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('n.d*4',29,3,false),('n.i/n.i',1,1000,false),
+        ('n.f*n.i',7,0,true),('n.i+n.f',8,0,true)
+    ) t(src,x,s,approx) LOOP
+        FOREACH op IN ARRAY ARRAY['+','-','*','/'] LOOP
+            primary_expr := '(CASE WHEN n.b THEN '||item.src||' ELSE n.i/n.z END)';
+            full_expr := primary_expr||op||'n.d';
+            input_value := item.x;
+            places := item.s;
+            expected := CASE op WHEN '+' THEN input_value+7.25 WHEN '-' THEN input_value-7.25
+                WHEN '*' THEN input_value*7.25 ELSE input_value/7.25 END;
+            desired_scale := CASE op WHEN '*' THEN places+3 WHEN '/' THEN 1000 ELSE greatest(places,3) END;
+            FOREACH fmt IN ARRAY ARRAY['%s','+MIN(%s)','MAX(%s)',
+                'CASE '||repeat('WHEN FALSE THEN 0 ',520)||'WHEN n.b THEN %s END'] LOOP
+                q := 'MATCH (n:Numbers) RETURN '||format(fmt,full_expr)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),right(q,110);
+                SELECT v INTO STRICT frame FROM gql.request(q) t(v gql.property_scalar);
+                SELECT (gql.unpack_numeric_scalar(frame)).exact,(gql.unpack_numeric_scalar(frame)).approximate
+                    INTO exact_value,float_value;
+                IF item.approx THEN
+                    ASSERT float_value=CASE op WHEN '/' THEN input_value::float8/7.25::float8
+                        ELSE expected::float8 END,right(q,110);
+                ELSE
+                    ASSERT scale(exact_value)=desired_scale,right(q,110);
+                    IF op='/' THEN
+                        -- The decimal quotient is within half a unit at scale 1000.
+                        ASSERT abs(exact_value*7.25-input_value)<=3.625e-1000::numeric,right(q,110);
+                    ELSE
+                        ASSERT exact_value=expected,right(q,110);
+                    END IF;
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $conditional_arithmetic_domains$;
+
+-- Scale is observable in an EXISTS predicate even without a type
+-- predicate. Sixteen quotients fit, the seventeenth exceeds 16383.
+DO $shared_scale$
+DECLARE
+    prefix constant text := 'RETURN CASE '||repeat(
+        'WHEN NOT EXISTS { MATCH (n:Numbers) WHERE n.i/n.i=1 RETURN n } THEN 0 ',520);
+    item text := '(CASE WHEN n.b THEN n.i/n.i ELSE n.i/n.z END)';
+    q text;
+    got numeric;
+    details text;
+    count_terms int;
+BEGIN
+    FOREACH count_terms IN ARRAY ARRAY[16,17] LOOP
+        q := prefix||'WHEN EXISTS { MATCH (n:Numbers) WHERE '||
+            item||repeat('*'||item,count_terms-1)||'=1 RETURN n } THEN 1 ELSE 0 END AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),count_terms;
+        BEGIN
+            SELECT v INTO STRICT got FROM gql.request(q) z(v numeric);
+            ASSERT count_terms=16 AND got=1,count_terms;
+        EXCEPTION WHEN SQLSTATE '22003' THEN
+            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+            ASSERT count_terms=17 AND details='Status: error: data exception - numeric value out of range',count_terms;
+        END;
+    END LOOP;
+END $shared_scale$;
+
+-- §20.21 GR 1. Compare ordered projections with the first and last
+-- predicate of a shared EXISTS plan. The last NULL term shields its
+-- left prefix. A separately evaluated primary can still fail.
+DO $null_predicates$
+DECLARE
+    valid constant text := 'WHEN NOT EXISTS { MATCH (n:Numbers) WHERE (n.i+n.m) IS NULL RETURN n } THEN FALSE ';
+    expr text;
+    pred text;
+    q text;
+    got boolean;
+    err text;
+    details text;
+    item record;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('n.i + n.m',NULL),('n.m - n.d',NULL),('n.f * n.m',NULL),('n.m / n.z',NULL),
+        ('n.m * n.s',NULL),('n.b * n.m',NULL),('n.i / n.z * n.m',NULL),
+        ('-n.x * n.m',NULL),('n.i / n.z + n.m',NULL),('n.hi * n.hi + n.m',NULL),
+        ('n.m + n.i / n.z','22012'),('n.m * (n.i / n.z)','22012'),
+        ('n.m + n.hi * n.hi','22003'),('n.m * (-n.x)','22003')
+    ) t(src,state) LOOP
+        expr := '('||item.src||') IS NULL';
+        pred := 'EXISTS { MATCH (n:Numbers) WHERE '||expr||' RETURN n }';
+        FOREACH q IN ARRAY ARRAY[
+            'MATCH (n:Numbers) RETURN DISTINCT '||expr||' AS v ORDER BY v',
+            'RETURN '||pred||' AS v',
+            'RETURN CASE '||repeat(valid,520)||'WHEN '||pred||' THEN TRUE ELSE FALSE END AS v'
+        ] LOOP
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),right(q,130);
+            BEGIN
+                SELECT v INTO STRICT got FROM gql.request(q) t(v boolean);
+                ASSERT item.state IS NULL AND got,right(q,130);
+            EXCEPTION WHEN SQLSTATE '22003' OR SQLSTATE '22012' THEN
+                GET STACKED DIAGNOSTICS err=RETURNED_SQLSTATE,details=PG_EXCEPTION_DETAIL;
+                ASSERT item.state=err AND details='Status: error: data exception - '||
+                    CASE err WHEN '22012' THEN 'division by zero' ELSE 'numeric value out of range' END,
+                    right(q,130);
+            END;
+        END LOOP;
+    END LOOP;
+END $null_predicates$;
+
+-- Unary plus must also preserve a binary64 primary without a
+-- decimal round trip. Compare signs on both zero and a subnormal.
+DO $float_extrema_signs$
+DECLARE
+    item record;
+    fmt text;
+    q text;
+    actual float8;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('-(n.z*n.f)','8000000000000000','0000000000000000'),
+        ('n.lo','0000000000000001','8000000000000001'),
+        ('-n.lo','8000000000000001','0000000000000001')
+    ) t(src,pos,neg) LOOP
+        FOREACH fmt IN ARRAY ARRAY[
+            '+MIN(%s) AS v','-MAX(%s) AS v',
+            '+MIN(%s) AS v ORDER BY v','-MAX(%s) AS v ORDER BY v',
+            '+MIN(t) AS v','-MAX(t) AS v'
+        ] LOOP
+            q := 'MATCH (n:Numbers) RETURN '||CASE WHEN position('(t)' IN fmt)>0
+                THEN item.src||' AS t NEXT RETURN '||fmt ELSE format(fmt,item.src) END;
+            SELECT (gql.unpack_numeric_scalar(v)).approximate INTO STRICT actual
+                FROM gql.request(q) t(v gql.property_scalar);
+            ASSERT encode(float8send(actual),'hex')=
+                CASE WHEN left(fmt,1)='+' THEN item.pos ELSE item.neg END,q;
+        END LOOP;
+    END LOOP;
+END $float_extrema_signs$;
+
+-- The last predicate has a different sign or operand. Sharing the
+-- earlier predicate must not narrow the computed result back to INT.
+DO $shared_signs$
+DECLARE
+    valid constant text := 'WHEN NOT EXISTS { MATCH (n:Numbers) WHERE +n.x=-2147483648 RETURN n } THEN 0 ';
+    expr text;
+    q text;
+    details text;
+    got numeric;
+BEGIN
+    FOREACH expr IN ARRAY ARRAY['-(n.x+0)=2147483648','-(n.y*1)=9223372036854775808',
+        '-(-n.w)=9223372036854775808','-(CASE WHEN n.b THEN n.x+0 END)=2147483648',
+        '-n.x=0','-(+n.y)=0','-n.lo<0','+n.f=1'] LOOP
+        q := 'RETURN CASE '||repeat(valid,520)||'WHEN EXISTS { MATCH (n:Numbers) WHERE '||
+            expr||' RETURN n } THEN 1 ELSE 0 END AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),expr;
+        BEGIN
+            SELECT v INTO STRICT got FROM gql.request(q) t(v numeric);
+            ASSERT right(expr,2)<>'=0' AND got=1,expr;
+        EXCEPTION WHEN SQLSTATE '22003' THEN
+            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+            ASSERT right(expr,2)='=0' AND details='Status: error: data exception - numeric value out of range',expr;
+        END;
+    END LOOP;
+END $shared_signs$;
+
+-- §20.21 SR 3 with optional constructed values. Neither a NULL
+-- factor nor a skipped arm may hide a statically impossible use.
+DO $choice_primary_types$
+DECLARE
+    src text;
+    fmt text;
+    q text;
+    details text;
+BEGIN
+    FOREACH src IN ARRAY ARRAY[
+        'CASE WHEN n.b THEN [1] ELSE TRUE END',
+        'CASE n.i WHEN 7 THEN [1] ELSE ''text'' END',
+        'CASE WHEN n.b THEN RECORD {x:1} ELSE TRUE END',
+        'COALESCE([1],TRUE)'
+    ] LOOP
+        FOREACH fmt IN ARRAY ARRAY[
+            '+(%s) IS NULL', 'n.m * (%s) IS NULL',
+            'CASE WHEN n.b THEN TRUE ELSE +(%s) IS NULL END',
+            'CASE '||repeat('WHEN FALSE THEN TRUE ',520)||'WHEN n.b THEN TRUE ELSE +(%s) IS NULL END'
+        ] LOOP
+            q := 'MATCH (n:Numbers) RETURN '||format(fmt,src)||' AS v';
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted nonnumeric result arms in %',right(q,120);
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM='GQL arithmetic requires numeric operands'
+                    AND details='Status: error: syntax error or access rule violation',src||' '||SQLERRM;
+            END;
+        END LOOP;
+    END LOOP;
+    -- An open alternative can supply a number. Test reached, skipped
+    -- and NULL-protected nonnumeric values as well as a valid selection.
+    q := 'MATCH (n:Numbers) RETURN (CASE WHEN n.b THEN n.i ELSE n.b END)+1=8 AS a,
+        (n.m*(CASE WHEN n.b THEN n.b ELSE n.i END)) IS NULL AS b,
+        CASE WHEN n.b THEN TRUE ELSE (+(CASE WHEN n.b THEN n.b ELSE n.i END)) IS NULL END AS c';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT (SELECT a AND b AND c FROM gql.request(q) t(a boolean,b boolean,c boolean));
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n:Numbers) RETURN
+            (+(CASE WHEN n.b THEN n.b ELSE n.i END)) IS NULL AS v') t(v boolean);
+        RAISE EXCEPTION 'accepted a selected Boolean';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN
+        GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+        ASSERT details='Status: error: data exception - invalid value type';
+    END;
+END $choice_primary_types$;
+
+-- NULL, [] and [NULL] must survive as three distinct keys. Each
+-- value occurs twice, so checking both cardinality and values matters.
+DO $slot_groups$
+DECLARE
+    src constant text := '{a:CASE WHEN n.i=1 THEN [n.m] WHEN n.i=2 THEN [] END,
+                            b:CASE WHEN n.i>0 THEN [1] ELSE [] END}';
+    prefix text;
+    suffix text;
+    q text;
+BEGIN
+    FOR j IN 1..2 LOOP
+        PERFORM gql.request('INSERT (:SlotGroups {i:1}),(:SlotGroups {i:2}),(:SlotGroups {i:3})');
+    END LOOP;
+    FOREACH prefix IN ARRAY ARRAY[
+        'RETURN '||src||' AS r NEXT ',
+        'LET r TYPED RECORD {a LIST<INT8>,b LIST<INT8>} = '||src||' ',
+        'RETURN '||src||' AS z NEXT LET r TYPED RECORD {a LIST<INT8>,b LIST<INT8>} = z '
+    ] LOOP
+        FOREACH suffix IN ARRAY ARRAY[
+            'RETURN DISTINCT r AS x NEXT RETURN x.a AS v',
+            'RETURN r AS x GROUP BY r NEXT RETURN x.a AS v',
+            'RETURN r.a AS v NEXT RETURN DISTINCT v',
+            'RETURN r.a AS v NEXT RETURN v GROUP BY v'
+        ] LOOP
+            q := 'MATCH (n:SlotGroups) '||prefix||suffix;
+            ASSERT (SELECT count(*)=3 AND count(*) FILTER (WHERE v IS NULL)=1
+                    AND count(*) FILTER (WHERE v='[]'::jsonb)=1
+                    AND count(*) FILTER (WHERE v='[null]'::jsonb)=1
+                    FROM gql.request(q) t(v jsonb)),q;
+        END LOOP;
+    END LOOP;
+    -- The first length differs, but the two later alternatives have
+    -- the same length and incomparable element domains.
+    FOREACH suffix IN ARRAY ARRAY[
+        'RETURN DISTINCT r NEXT RETURN r AS x',
+        'RETURN r AS x ORDER BY x NEXT RETURN x',
+        'RETURN r.a AS a NEXT RETURN DISTINCT a NEXT RETURN a AS x'
+    ] LOOP
+        prefix := 'MATCH (n:SlotGroups) RETURN CASE WHEN n.i=1 THEN {a:[1,2]}
+                   WHEN n.i=2 THEN {a:[{v:n.i}]} ELSE {a:[[n.i]]} END AS r NEXT ';
+        BEGIN
+            PERFORM FROM gql.request(prefix||suffix) t(x jsonb);
+            RAISE EXCEPTION 'missed equal-length comparison for %',suffix;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+        q := replace(prefix,'a:[[n.i]]','a:[[n.i],[n.i],[n.i]]')||suffix;
+        ASSERT (SELECT count(*)=CASE WHEN suffix LIKE '%ORDER BY%' THEN 6 ELSE 3 END
+                FROM gql.request(q) t(x jsonb)),q;
+    END LOOP;
+END $slot_groups$;
+ROLLBACK;
+
+-- Separate GV45 coverage. A directly selected field also retains the
+-- type of its value expression (§20.19 SR 5).
+DO $arithmetic_fields$
+DECLARE
+    r record;
+BEGIN
+    SELECT * INTO STRICT r FROM gql.request(
+        'MATCH (n:X) RETURN {x:n.d*4}.x*2 AS a,-{x:n.i-2147483655}.x AS b,
+             {x:n.i/n.i}.x+1 AS c')
+        t(a gql.property_scalar,b gql.property_scalar,c gql.property_scalar);
+    ASSERT (gql.unpack_numeric_scalar(r.a)).exact::text='58.000'
+        AND (gql.unpack_numeric_scalar(r.b)).exact=2147483648
+        AND scale((gql.unpack_numeric_scalar(r.c)).exact)=1000;
+END $arithmetic_fields$;
+
+-- §20.21 SR 3. The SQL carrier can mask a known non-numeric type.
+-- Its use must be rejected even before an empty MATCH, NULL or CASE
+-- can skip the operation. A dynamic property is different.
+DO $primary_types$
+DECLARE
+    primary_expr text;
+    q text;
+    detail text;
+BEGIN
+    -- Required forms use neither a constructor nor a NEXT boundary.
+    FOREACH primary_expr IN ARRAY ARRAY[
+        'FALSE','UNKNOWN','NULLIF(TRUE,TRUE)','CASE WHEN n.i=7 THEN TRUE END',
+        'COALESCE(NULL,FALSE)','''text''','n','EXISTS { RETURN 1 AS x }'
+    ] LOOP
+        q := 'MATCH (n:X) RETURN CASE WHEN n.i=7 THEN 1 ELSE ('||primary_expr||')*1 END AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            PERFORM FROM gql.request(q) t(v numeric);
+            RAISE EXCEPTION 'accepted a non-numeric primary in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: syntax error or access rule violation',q;
+        END;
+    END LOOP;
+    -- Known constructor types and fields use a generic SQL carrier.
+    FOREACH primary_expr IN ARRAY ARRAY[
+        '[1]','RECORD {x:1}','TABLE {RETURN 1 AS x}',
+        'RECORD {x:FALSE}.x','RECORD {x:[1]}.x',
+        'CASE WHEN TRUE THEN [1] ELSE [2] END'
+    ] LOOP
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN +('||primary_expr||') IS NULL AS v',
+            'RETURN NULL * ('||primary_expr||') IS NULL AS v',
+            'MATCH (n:Absent) RETURN (1 - ('||primary_expr||')) IS NULL AS v',
+            'RETURN CASE WHEN TRUE THEN TRUE ELSE (1 / ('||primary_expr||')) IS NULL END AS v',
+            'RETURN '||primary_expr||' AS x NEXT RETURN CASE WHEN FALSE THEN (-x + 1) IS NULL ELSE TRUE END AS v'
+        ] LOOP
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted a non-numeric primary in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM='GQL arithmetic requires numeric operands'
+                    AND detail='Status: error: syntax error or access rule violation',q||' '||SQLERRM;
+            END;
+        END LOOP;
+    END LOOP;
+    ASSERT (SELECT v FROM gql.request(
+        'MATCH (n:X) RETURN CASE WHEN TRUE THEN RECORD {x:1}.x+1=2 ELSE n.b+1=2 END AS v')
+        t(v boolean));
+    q := 'MATCH (n:X) RETURN CASE WHEN n.i=7 THEN TRUE ELSE n.b+1=2 END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT (SELECT v FROM gql.request(q) t(v boolean));
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n:X) RETURN CASE WHEN n.i=8 THEN TRUE ELSE n.b+1=2 END AS v')
+            t(v boolean);
+        RAISE EXCEPTION 'accepted a Boolean value from an open property';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT detail='Status: error: data exception - invalid value type';
+    END;
+END $primary_types$;
+
+-- §20.21 SR 1–2 and GR 1,3–6. Compare an ordinary term with a chain
+-- longer than the scalar tree budget. Exercise each chain directly and
+-- in a conditional, using exact frames whose trailing zeros matter.
+DO $arithmetic_replay$
+DECLARE
+    args gql.parameter[] := ARRAY[
+        ROW('s',gql.pack_exact_scalar(1.000))::gql.parameter,
+        ROW('tiny',gql.pack_exact_scalar(('0.'||repeat('0',16382)||'1')::numeric))::gql.parameter,
+        ROW('i',gql.pack_property_scalar(1))::gql.parameter,
+        ROW('m',gql.pack_property_scalar((-2147483648)::integer))::gql.parameter,
+        ROW('z',gql.pack_property_scalar(0))::gql.parameter,
+        ROW('d',gql.pack_property_scalar(1::float8))::gql.parameter,
+        ROW('o',gql.pack_property_scalar(1e308::float8))::gql.parameter,
+        ROW('n',NULL)::gql.parameter];
+    n integer;
+    template text;
+    item record;
+    q text;
+    err text;
+    detail text;
+    x numeric;
+BEGIN
+    FOREACH template IN ARRAY ARRAY['RETURN %s AS v','RETURN CASE WHEN TRUE THEN %s ELSE 2 END AS v'] LOOP
+        FOREACH n IN ARRAY ARRAY[1,600] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('+$s',1+n,3),('-$s',1-n,3),('*$s',1,3*n),('/$s',1,1000),
+                ('+$i/$s',1+n,1000),('+$m*-1',1+n::bigint*2147483648,0)
+            ) AS t(step,expected,digits) LOOP
+                q := format(template,'1'||repeat(item.step,n));
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),left(q,80);
+                SELECT v INTO STRICT x FROM gql.request(q,args) AS t(v numeric);
+                ASSERT x=item.expected AND scale(x)=item.digits,left(q,80);
+            END LOOP;
+            q := format(template,'1'||repeat('+$d',n));
+            ASSERT (SELECT v=1+n FROM gql.request(q,args) AS t(v float8)),left(q,80);
+            FOREACH q IN ARRAY ARRAY['/$z*$n','+$i/$z+$n','+ -$m+$n'] LOOP
+                ASSERT (SELECT v IS NULL FROM gql.request(format(template,'1'||repeat(q,n)),args)
+                    AS t(v numeric)),q;
+            END LOOP;
+            ASSERT (SELECT v IS NULL FROM gql.request(format(template,'1'||repeat('*$o*$n',n)),args)
+                AS t(v float8));
+            FOR item IN SELECT * FROM (VALUES
+                ('+$tiny*$s','22003',false),('+$tiny/$i','22003',false),
+                ('+$i/$z','22012',false),('+$n+$i/$z','22012',false),('/$z','22012',false),
+                ('+ -$m','22003',false),('+$n+ -$m','22003',false),('*$d/$z','22012',true),
+                ('*$o*$o','22003',true),('/$o/$o','22003',true)
+            ) AS t(step,expected,approx) LOOP
+                q := format(template,'1'||repeat(item.step,n));
+                BEGIN
+                    IF item.approx THEN
+                        PERFORM FROM gql.request(q,args) AS t(v float8);
+                    ELSE
+                        PERFORM FROM gql.request(q,args) AS t(v numeric);
+                    END IF;
+                    RAISE EXCEPTION 'missing error in %',left(q,80);
+                EXCEPTION WHEN division_by_zero OR numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS err = RETURNED_SQLSTATE, detail = PG_EXCEPTION_DETAIL;
+                    ASSERT err=item.expected AND detail='Status: error: data exception - '||
+                        CASE err WHEN '22012' THEN 'division by zero' ELSE 'numeric value out of range' END,
+                        left(q,80);
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $arithmetic_replay$;
+
+-- §20.21 GR 4. Repeat all operator and operand combinations across
+-- 528 probes. Multiplying by eight keeps every oracle an exact integer.
+DO $shared_arithmetic$
+DECLARE
+    args gql.parameter[] := ARRAY[
+        ROW('two',gql.pack_property_scalar(2::float8))::gql.parameter,
+        ROW('zero',gql.pack_property_scalar(0::float8))::gql.parameter];
+    q text;
+    reply numeric;
+    detail text;
+BEGIN
+    WITH ops AS (
+        SELECT k, (ARRAY['+','-','*','/'])[1+k%4] AS op,
+            (ARRAY['i','d','f'])[1+(k/4)%3] AS prop, (ARRAY[7,7.25,1])[1+(k/4)%3] AS a,
+            (ARRAY['2','$two'])[1+(k/12)%2] AS b FROM generate_series(0,527) k
+    )
+    SELECT 'RETURN CASE '||string_agg(format(
+        'WHEN NOT EXISTS { MATCH (a:X) WHERE (a.%s %s %s)*8=%s RETURN a } THEN %s ',
+        prop,op,b,(8*CASE op WHEN '+' THEN a+2 WHEN '-' THEN a-2 WHEN '*' THEN a*2 ELSE a/2 END)::int,
+        k+1),'' ORDER BY k)||'ELSE 0 END AS answer' INTO q FROM ops;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    SELECT answer INTO STRICT reply FROM gql.request(q,args) t(answer numeric);
+    ASSERT reply=0,format('wrong operation at occurrence %s',reply);
+    -- Only the last occurrence fails. No earlier result may replace it.
+    q := replace(q,'(a.f / $two)*8=4 RETURN a } THEN 528 ','(a.f / $zero)*8=0 RETURN a } THEN 528 ');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    BEGIN
+        PERFORM FROM gql.request(q,args) t(answer numeric);
+        RAISE EXCEPTION 'missed a shared zero divisor';
+    EXCEPTION WHEN division_by_zero THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT detail='Status: error: data exception - division by zero';
+    END;
+    -- Stop at the first mismatch and leave the last divisor unreached.
+    q := replace(q,'(a.i + 2)*8=72 RETURN a } THEN 1 ','(a.i + 2)*8=0 RETURN a } THEN 1 ');
+    ASSERT (SELECT answer=1 FROM gql.request(q,args) t(answer numeric));
+END $shared_arithmetic$;
+
+-- §20.21 GR 6. Check exponent overflow and underflow. Also compare
+-- the implementation's stricter magnitude checks just past each
+-- endpoint when rounding alone could conceal the excursion.
+DO $shared_float_bounds$
+DECLARE
+    args gql.parameter[] := ARRAY[
+        ROW('hi',gql.pack_property_scalar('1.7976931348623157e308'::float8))::gql.parameter,
+        ROW('lo',gql.pack_property_scalar('5e-324'::float8))::gql.parameter,
+        ROW('six',gql.pack_exact_scalar(6.5::numeric))::gql.parameter,
+        ROW('five',gql.pack_exact_scalar(5.75::numeric))::gql.parameter,
+        ROW('gtone',gql.pack_exact_scalar(1.00000000000000001::numeric))::gql.parameter,
+        ROW('ltone',gql.pack_exact_scalar(0.99999999999999999::numeric))::gql.parameter,
+        ROW('tiny',gql.pack_exact_scalar(1e-325::numeric))::gql.parameter];
+    valid constant text := 'WHEN NOT EXISTS { MATCH (a:X) WHERE a.f*$lo=$lo RETURN a } THEN 1 ';
+    stop constant text := 'WHEN NOT EXISTS { MATCH (a:X) WHERE a.f*$lo=0 RETURN a } THEN 2 ';
+    prefix text;
+    tail text;
+    q text;
+    detail text;
+    reply numeric;
+    op text;
+BEGIN
+    FOREACH op IN ARRAY ARRAY[
+        '$hi + $hi', '-$hi - $hi', '$hi * a.i', 'a.i / $lo', '-$lo / a.i',
+        '9.190499168125522e307 * 1.9560342718892494e0',
+        '$hi + a.f', '-$hi - a.f', '$lo * (a.f - 0.25e0)', '-$lo / (a.f + 0.5e0)',
+        'a.d + $hi', 'a.d - -$hi', '(a.d - $six) * $lo', '-$lo / (a.d - $five)',
+        '$lo - $tiny', '-$lo + $tiny', '$hi * $gtone', '$hi / $ltone'
+    ] LOOP
+        tail := 'WHEN NOT EXISTS { MATCH (a:X) WHERE ('||op||')=0 RETURN a } THEN 3 ELSE 0 END AS v';
+        FOREACH prefix IN ARRAY ARRAY['RETURN CASE ','RETURN CASE '||repeat(valid,520)] LOOP
+            q := prefix||tail;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),op;
+            BEGIN
+                PERFORM FROM gql.request(q,args) t(v numeric);
+                RAISE EXCEPTION 'missing exponent error in % at length %',op,length(q);
+            EXCEPTION WHEN SQLSTATE '22003' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: data exception - numeric value out of range',op;
+            END;
+            SELECT v INTO STRICT reply FROM gql.request(prefix||stop||tail,args) t(v numeric);
+            ASSERT reply=2,op;
+        END LOOP;
+    END LOOP;
+END $shared_float_bounds$;
+
+-- §20.21 GR 5. Verify exact range failures and neighbouring successes
+-- when projection keys are reused or sorted and compared to a plain projection.
+DO $projected_exact_bounds$
+DECLARE
+    args gql.parameter[] := ARRAY[
+        ROW('x',gql.pack_exact_scalar((repeat('9',131072)||'.'||repeat('9',16383))::numeric))::gql.parameter,
+        ROW('y',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter,
+        ROW('m',gql.pack_property_scalar((-2147483648)::int))::gql.parameter];
+    fmt text;
+    expr text;
+    q text;
+    detail text;
+    reply boolean;
+BEGIN
+    FOREACH fmt IN ARRAY ARRAY[
+        'MATCH (a:X) RETURN DISTINCT %s AS v ORDER BY v',
+        'MATCH (a:X) RETURN %s AS v',
+        'MATCH (a:X) RETURN %s AS v ORDER BY v DESC'
+    ] LOOP
+        FOREACH expr IN ARRAY ARRAY['$x + a.i','-$x - a.i','$x * a.i','$y * a.d',
+            '$x / (a.i - 6)', 'a.i / $x', '$y / a.i','-$m'] LOOP
+            q := format(fmt,'('||expr||')=0');
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            BEGIN
+                PERFORM FROM gql.request(q,args) t(v boolean);
+                RAISE EXCEPTION 'missing exact error in %',q;
+            EXCEPTION WHEN SQLSTATE '22003' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: data exception - numeric value out of range',q;
+            END;
+        END LOOP;
+        FOREACH expr IN ARRAY ARRAY['$x - a.i < $x','-$x + a.i > -$x','$x * (a.i - 6) = $x',
+            '$y * a.i > 0','$x / $x = 1','0 / $x = 0','+$m = $m'] LOOP
+            q := format(fmt,expr);
+            SELECT v INTO STRICT reply FROM gql.request(q,args) t(v boolean);
+            ASSERT reply,q;
+        END LOOP;
+    END LOOP;
+END $projected_exact_bounds$;
+
+-- §20.21. The left-recursive sum consumes each preceding result.
+-- A literal seed does not make a product of parameters a constant.
+-- In binary64 the first +1 rounds back to 2^53. After -2 the rest
+-- are exact. Combining the suffix into a single delta is off by one.
+DO $captured_range$
+DECLARE
+    args gql.parameter[] := ARRAY[
+        ROW('hi',gql.pack_property_scalar('1.7976931348623157e308'::float8))::gql.parameter,
+        ROW('wide',gql.pack_property_scalar(9007199254740992::float8))::gql.parameter,
+        ROW('x',gql.pack_exact_scalar(repeat('9',131072)::numeric))::gql.parameter,
+        ROW('one',gql.pack_property_scalar(1))::gql.parameter];
+    seed text;
+    suffix text;
+    q text;
+    k int;
+    detail text;
+    got float8;
+    factor text;
+BEGIN
+    FOREACH k IN ARRAY ARRAY[1,520] LOOP
+        seed := 'RETURN 1'||repeat('*$one',k);
+        suffix := repeat('+1-2',k);
+        q := seed||'*$wide'||suffix||' AS v';
+        SELECT v INTO STRICT got FROM gql.request(q,args) t(v float8);
+        ASSERT got=9007199254740992::float8-(k+1),format('width %s got %s',k,got);
+        -- For FLOAT this checks the request's stricter pre-rounding
+        -- magnitude bound. For exact, the first addition exceeds precision.
+        FOREACH factor IN ARRAY ARRAY['*$hi','*$x'] LOOP
+            q := seed||factor||repeat('+1-1',k)||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),k;
+            BEGIN
+                IF factor='*$hi' THEN
+                    PERFORM FROM gql.request(q,args) t(v float8);
+                ELSE
+                    PERFORM FROM gql.request(q,args) t(v numeric);
+                END IF;
+                RAISE EXCEPTION 'missed range error for % at width %',factor,k;
+            EXCEPTION WHEN SQLSTATE '22003' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: data exception - numeric value out of range',k;
+            END;
+        END LOOP;
+    END LOOP;
+END $captured_range$;
+
+-- §20.21. Exercise both signs at the representable decimal limits,
+-- including a carry that overflows only when rounded to quotient scale.
+DO $numeric_operators$
+DECLARE
+    q text;
+    detail text;
+    r record;
+    largest numeric := (repeat('9',131072)||'.'||repeat('9',16383))::numeric;
+    tiny numeric := ('0.'||repeat('0',16382)||'1')::numeric;
+    args gql.parameter[] := ARRAY[
+        ROW('x',gql.pack_exact_scalar(largest))::gql.parameter,
+        ROW('y',gql.pack_exact_scalar(tiny))::gql.parameter];
+BEGIN
+    PERFORM set_config('pg_gql.allow_double_minus_comments','off',true);
+    SELECT * INTO STRICT r FROM gql.request('RETURN
+        8-3-1 AS a,12/3/2 AS b,1--2*3 AS c,1- -2 AS d,1-/*sep*/-2 AS e,
+        +1.20+2.001 AS f,-1.20-2.001 AS g,1.20*-2.001 AS h,
+        1e0*2+3 AS j,1+2*3e0 AS k,(1/0)+NULL AS m,1/0*NULL AS n')
+        AS t(a numeric,b numeric,c numeric,d numeric,e numeric,f numeric,g numeric,h numeric,
+             j float8,k float8,m numeric,n numeric);
+    ASSERT r.a=4 AND r.b=2 AND scale(r.b)=1000 AND r.c=7 AND r.d=3 AND r.e=3;
+    ASSERT r.f=3.201 AND r.g=-3.201 AND r.h=-2.40120
+        AND scale(r.f)=3 AND scale(r.g)=3 AND scale(r.h)=5;
+    ASSERT r.j=5 AND r.k=7 AND r.m IS NULL AND r.n IS NULL;
+    FOREACH q IN ARRAY ARRAY['1--2','1--(2)','--2','++2','-TRUE','1/''x'''] LOOP
+        BEGIN
+            PERFORM FROM gql.request('RETURN '||q||' AS v') AS t(v numeric);
+            RAISE EXCEPTION 'accepted invalid numeric expression %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+    SELECT * INTO STRICT r FROM gql.request('RETURN
+        +$x AS a,-$x AS b,$x-$x AS c,$y*1 AS d,$x/$x AS e,
+        $x*0e0 AS f,0e0/$y AS g',args)
+        AS t(a numeric,b numeric,c numeric,d numeric,e numeric,f float8,g float8);
+    ASSERT r.a=largest AND r.b=-largest AND scale(r.a)=16383 AND scale(r.b)=16383;
+    ASSERT r.c=0 AND scale(r.c)=16383 AND r.d=tiny AND scale(r.d)=16383;
+    ASSERT r.e=1 AND scale(r.e)=1000 AND r.f=0 AND r.g=0;
+    FOREACH q IN ARRAY ARRAY['$x+1','-$x-1','$x*2','$x*1.0','$y*0.0','$x/1','1/$x','-$y/1',
+                             '1e0-$x','-$x+0e0','$y-0e0','0e0-$y','1e0/$x','$x*1e-300'] LOOP
+        BEGIN
+            IF position('e' IN q)>0 THEN
+                PERFORM FROM gql.request('RETURN '||q||' AS v',args) AS t(v float8);
+            ELSE
+                PERFORM FROM gql.request('RETURN '||q||' AS v',args) AS t(v numeric);
+            END IF;
+            RAISE EXCEPTION 'range error missing for %',q;
+        EXCEPTION WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - numeric value out of range',q;
+            ASSERT length(SQLERRM)<256,q;
+        END;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY['$x/0','$x/-0e0','1e0/0','1e0/0e0'] LOOP
+        BEGIN
+            IF position('e' IN q)>0 THEN
+                PERFORM FROM gql.request('RETURN '||q||' AS v',args) AS t(v float8);
+            ELSE
+                PERFORM FROM gql.request('RETURN '||q||' AS v',args) AS t(v numeric);
+            END IF;
+            RAISE EXCEPTION 'division by zero accepted for %',q;
+        EXCEPTION WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - division by zero',q;
+        END;
+    END LOOP;
+END $numeric_operators$;
+
+-- Operand conversion must not round away the low bit before cancellation
+-- or overflow/underflow an intermediate that is not a declared result.
+DO $mixed_operators$
+DECLARE
+    r record;
+    expected bytea := gql.property_scalar_send(gql.pack_property_scalar(13510798882111490::float8));
+BEGIN
+    WITH n AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
+    INSERT INTO type_resolution.nodes(id,labels,properties)
+    SELECT id, ARRAY['Z'],gql.pack_property_map(ARRAY['wide','tiny','huge','f','negz'],ARRAY[
+        gql.pack_exact_scalar(9007199254740993),gql.pack_exact_scalar('1e-600'::numeric),
+        gql.pack_exact_scalar('1e600'::numeric),gql.pack_property_scalar(1.5::float8),
+        gql.pack_property_scalar('-0'::float8)]) FROM n;
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:Z) RETURN
+        n.wide-9007199254740992e0 AS a,9007199254740992e0-n.wide AS b,
+        n.tiny*1e300 AS c,n.huge/1e300 AS d,n.wide*n.f AS e,n.f*n.wide AS f,
+        +n.negz AS g,-n.negz AS h,n.m/0 AS j,1e0/n.m AS k')
+        AS t(a float8,b float8,c float8,d float8,e gql.property_scalar,f gql.property_scalar,
+             g gql.property_scalar,h gql.property_scalar,j gql.property_scalar,k float8);
+    ASSERT r.a=1 AND r.b=-1 AND r.c=1e-300::float8 AND r.d=9.999999999999999e299::float8;
+    ASSERT gql.property_scalar_send(r.e)=expected AND gql.property_scalar_send(r.f)=expected;
+    ASSERT gql.property_scalar_send(r.g)=gql.property_scalar_send(gql.pack_property_scalar('-0'::float8));
+    ASSERT gql.property_scalar_send(r.h)=gql.property_scalar_send(gql.pack_property_scalar('0'::float8));
+    ASSERT r.j IS NULL AND r.k IS NULL;
+END $mixed_operators$;
+
+-- §20.9. Keep three rows so duplicate elimination changes the divisor
+-- and a third term can restore a sum whose partial sum is out of range.
+SELECT gql.request('INSERT (:Measure {i:1,d:1.20,k:127}),(:Measure {i:2,d:1.25,k:128}),(:Measure {i:3})');
+
+-- Optional GA05. A numeric CAST with explicit limits stays in the
+-- expression tree instead of folding into the property reference.
+DO $bound_casts$
+DECLARE
+    q text;
+    detail text;
+BEGIN
+    ASSERT (SELECT s = 2.45 AND scale(s) = 3 AND a = 1.225 AND scale(a) = 22
+                AND lo = 1.20 AND hi = 1.25 AND scale(lo) = 3 AND scale(hi) = 3
+                AND n = 2 AND missing IS NULL
+        FROM gql.request('MATCH (n:Measure) RETURN SUM(CAST(n.d AS DECIMAL(6,3))) AS s,
+            AVG(CAST(n.d AS DECIMAL(6,3))) AS a, MIN(CAST(n.d AS DECIMAL(6,3))) AS lo,
+            MAX(CAST(n.d AS DECIMAL(6,3))) AS hi, COUNT(CAST(n.d AS DECIMAL(6,3))) AS n,
+            SUM(CAST(n.m AS DECIMAL(6,3))) AS missing GROUP BY ()')
+        t(s numeric,a numeric,lo numeric,hi numeric,n bigint,missing numeric));
+    ASSERT (SELECT a = 2 AND scale(a) = 22 FROM gql.request(
+        'MATCH (n:Measure) RETURN CAST(n.i AS DECIMAL(6,3)) AS v NEXT RETURN AVG(v) AS a GROUP BY ()')
+        t(a numeric));
+    ASSERT (SELECT s = 6 AND a = 127.5 AND scale(a) = 19 AND wide = 2
+        FROM gql.request('MATCH (n:Measure) RETURN SUM(CAST(COALESCE(n.m,n.i) AS INT8)) AS s,
+            AVG(CAST(n.k AS UINT8)) AS a, AVG(CAST(n.i AS UINT32)) AS wide GROUP BY ()')
+        t(s bigint,a numeric,wide numeric));
+    ASSERT (SELECT v = (1.2::float4::float8 + 1.25::float8) / 2
+        FROM gql.request('MATCH (n:Measure) RETURN AVG(CAST(n.d AS FLOAT32)) AS v GROUP BY ()') t(v float8));
+    FOREACH q IN ARRAY ARRAY[
+        'AVG(CAST(n.k AS INT8))', 'AVG(CAST(n.d AS INT8))',
+        'AVG(CAST(n.k AS DECIMAL(3,1)))', 'AVG(CAST(n.d AS DECIMAL(3,1)))'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request('MATCH (n:Measure) RETURN '||q||' AS v GROUP BY ()') t(v numeric);
+            RAISE EXCEPTION 'accepted a loss of precision in %',q;
+        EXCEPTION WHEN SQLSTATE '22003' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - numeric value out of range',q;
+        END;
+    END LOOP;
+END $bound_casts$;
+
+-- §20.8 GR 4 h) ii). A character value takes the unsigned literal
+-- syntax, including an optional exponent sign and radix prefixes.
+DO $unsigned_character_cast$
+DECLARE
+    item record;
+    q text;
+    detail text;
+    args gql.parameter[] := ARRAY[
+        ROW('p',gql.pack_property_scalar(convert_to('18446744073709551615','UTF8')))::gql.parameter];
+BEGIN
+    ASSERT (SELECT a=255 AND b=255 AND c=25 AND d=255 AND e IS NULL
+        FROM gql.request($q$RETURN CAST(' 0xFF ' AS UINT8) AS a,
+            CAST('254.5' AS UINT8) AS b, CAST('2.5E+1' AS UINT8) AS c,
+            CAST('0b1111_1111' AS UINT8) AS d, CAST(CAST(NULL AS STRING) AS UINT8) AS e$q$)
+        t(a int4,b int4,c int4,d int4,e int4));
+    ASSERT (SELECT v=18446744073709551615 FROM gql.request(
+        'RETURN CAST($p AS UINT64) AS u NEXT RETURN u AS v',args) t(v numeric));
+    ASSERT (SELECT v=255 FROM gql.request($q$SELECT CAST('0o377' AS UINT8) AS v$q$) t(v int4));
+
+    PERFORM gql.request($q$INSERT (:UIntText {s:'0xFF',n:255}), (:UIntText {s:'254.5',n:2.5}),
+        (:UIntText {n:1})$q$);
+    PERFORM gql.request($q$INSERT (:UIntBad {s:'-0'})$q$);
+    ASSERT (SELECT array_agg(v ORDER BY v NULLS LAST) IS NOT DISTINCT FROM ARRAY[255,255,NULL]
+        FROM gql.request('MATCH (n:UIntText) RETURN CAST(n.s AS UINT8) AS v') t(v int4));
+    ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(
+        'MATCH (n:UIntText) WHERE CAST(n.s AS UINT8)=255 RETURN TRUE AS v') t(v boolean));
+    ASSERT (SELECT v=255 FROM gql.request(
+        'MATCH (n:UIntText) RETURN AVG(CAST(n.s AS UINT8)) AS v GROUP BY ()') t(v numeric));
+    ASSERT (SELECT v=7 FROM gql.request($q$RETURN CAST(
+        CASE WHEN TRUE THEN '7' ELSE '-0' END AS UINT8) AS v$q$) t(v int4));
+
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN CAST('+1' AS UINT8) AS v$q$,'22018'),
+        ($q$RETURN CAST('-0' AS UINT8) AS v$q$,'22018'),
+        ($q$RETURN CAST('0b2' AS UINT8) AS v$q$,'22018'),
+        ($q$RETURN CAST('255.5' AS UINT8) AS v$q$,'22003'),
+        ('MATCH (n:UIntBad) WHERE CAST(n.s AS UINT8)=0 RETURN TRUE AS v','22018'),
+        ('MATCH (n:UIntText) RETURN AVG(CAST(n.n AS UINT8)) AS v GROUP BY ()','22003')
+    ) t(query,state) LOOP
+        q := item.query;
+        BEGIN
+            IF q LIKE '%AVG(%' THEN
+                PERFORM FROM gql.request(q) t(v numeric);
+            ELSIF q LIKE '%TRUE AS%' THEN
+                PERFORM FROM gql.request(q) t(v boolean);
+            ELSE
+                PERFORM FROM gql.request(q) t(v int4);
+            END IF;
+            RAISE EXCEPTION 'unexpected successful CAST: %',q;
+        EXCEPTION WHEN SQLSTATE '22018' OR SQLSTATE '22003' THEN
+            ASSERT SQLSTATE=item.state,q;
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = CASE item.state
+                WHEN '22018' THEN 'Status: error: data exception - invalid character value for cast'
+                ELSE 'Status: error: data exception - numeric value out of range' END,q;
+        END;
+    END LOOP;
+END $unsigned_character_cast$;
+
+-- §20.8 GR 4 g) ii). The NUMERIC carrier still has a signed
+-- binary width. Apply it after reading and rounding the character literal.
+DO $wide_signed_text_cast$
+DECLARE
+    item record;
+    q text;
+    args gql.parameter[] := ARRAY[ROW('p',gql.pack_property_scalar(convert_to('-0b1111','UTF8')))::gql.parameter];
+    int128_max constant numeric := 170141183460469231731687303715884105727;
+    int256_max constant numeric := 57896044618658097711785492504343953926634992332820282019728792003956564819967;
+BEGIN
+    ASSERT (SELECT a=-255 AND b=255 AND c=-3 AND d=int128_max AND e=-int256_max-1
+        FROM gql.request($q$RETURN CAST('-0xFF' AS INT128) AS a, CAST('+0xFF' AS INT256) AS b,
+            CAST('-2.5' AS INT256) AS c,
+            CAST('170141183460469231731687303715884105727.49' AS INT128) AS d,
+            CAST('-57896044618658097711785492504343953926634992332820282019728792003956564819968.49' AS INT256) AS e$q$)
+        t(a numeric,b numeric,c numeric,d numeric,e numeric));
+    ASSERT (SELECT v=-15 FROM gql.request('RETURN CAST($p AS INT128) AS z NEXT RETURN z AS v',args)
+        t(v numeric));
+    PERFORM gql.request($q$INSERT (:WideText {s:'-0xFF',n:2.5}),(:WideText {s:'+0xFF',n:-2.5}),(:WideText)$q$);
+    ASSERT (SELECT array_agg(v ORDER BY v NULLS LAST) IS NOT DISTINCT FROM ARRAY[-255::numeric,255,NULL]
+        FROM gql.request('MATCH (n:WideText) RETURN CAST(n.s AS INT128) AS v') t(v numeric));
+    ASSERT (SELECT count(*)=1 AND bool_and(hit) FROM gql.request(
+        'MATCH (n:WideText) WHERE CAST(n.s AS INT256)=-255 RETURN TRUE AS hit') t(hit boolean));
+    ASSERT (SELECT v=0 FROM gql.request(
+        'MATCH (n:WideText) RETURN AVG(CAST(n.s AS INT256)) AS v GROUP BY ()') t(v numeric));
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN CAST('--2' AS INT128) AS v$q$,'22018'),
+        ($q$RETURN CAST('170141183460469231731687303715884105727.5' AS INT128) AS v$q$,'22003'),
+        ($q$RETURN CAST('-57896044618658097711785492504343953926634992332820282019728792003956564819968.5' AS INT256) AS v$q$,'22003'),
+        ('MATCH (n:WideText) RETURN AVG(CAST(n.n AS INT256)) AS v GROUP BY ()','22003')
+    ) e(stmt,status) LOOP
+        BEGIN
+            PERFORM FROM gql.request(item.stmt) t(v numeric);
+            RAISE EXCEPTION 'Unexpected valid CAST: %',item.stmt;
+        EXCEPTION WHEN SQLSTATE '22018' OR SQLSTATE '22003' THEN
+            ASSERT SQLSTATE=item.status,item.stmt;
+        END;
+    END LOOP;
+END $wide_signed_text_cast$;
+
+-- §20.9 GR 3 and 7. Generate expected endpoint strings independently of
+-- numeric division (whose PostgreSQL display scale is much narrower).
+DO $exact_reductions$
+DECLARE
+    hi constant numeric := (repeat('9',131072)||'.'||repeat('9',16383))::numeric;
+    third constant numeric := (repeat('3',131072)||'.'||repeat('3',16383))::numeric;
+    tiny constant numeric := 1e-16383::numeric;
+    args gql.parameter[] := ARRAY[ROW('hi',gql.pack_exact_scalar(hi))::gql.parameter,
+                                  ROW('tiny',gql.pack_exact_scalar(tiny))::gql.parameter];
+    item record;
+    actual numeric;
+    detail text;
+    expr text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('SUM(CASE WHEN n.i<3 THEN $hi ELSE -$hi END)',hi),
+        ('SUM(DISTINCT CASE WHEN n.i<3 THEN $hi ELSE -$hi END)',0),
+        ('AVG(CASE WHEN n.i<3 THEN $hi ELSE -$hi END)',third),
+        ('AVG(DISTINCT CASE WHEN n.i<3 THEN $hi ELSE -$hi END)',0),
+        ('AVG($hi)',hi), ('AVG(-$hi)',-hi),
+        ('MIN(CASE WHEN n.i=1 THEN $hi ELSE -$hi END)',-hi),
+        ('MAX(CASE WHEN n.i=1 THEN $hi ELSE -$hi END)',hi),
+        ('AVG(CASE WHEN n.i<3 THEN $tiny ELSE 0 END)',tiny),
+        ('AVG(DISTINCT CASE WHEN n.i=1 THEN $tiny ELSE 0 END)',tiny),
+        ('AVG(DISTINCT CASE WHEN n.i=1 THEN -$tiny ELSE 0 END)',-tiny),
+        ('AVG(CASE WHEN n.i=1 THEN -$hi ELSE $tiny END)',-third+tiny)
+    ) t(src,expected) LOOP
+        SELECT v INTO STRICT actual FROM gql.request(
+            'MATCH (n:Measure) RETURN '||item.src||' AS v GROUP BY ()',args) t(v numeric);
+        ASSERT actual = item.expected AND scale(actual) = 16383,item.src;
+    END LOOP;
+    FOREACH expr IN ARRAY ARRAY['SUM($hi)','SUM(-$hi)',
+        'AVG(CASE WHEN n.i=1 THEN $tiny ELSE 0 END)',
+        'AVG(CASE WHEN n.i=1 THEN -$tiny ELSE 0 END)']
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request('MATCH (n:Measure) RETURN '||expr||' AS v GROUP BY ()',args) t(v numeric);
+            RAISE EXCEPTION 'missing range check in %',expr;
+        EXCEPTION WHEN SQLSTATE '22003' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - numeric value out of range',expr;
+        END;
+    END LOOP;
+END $exact_reductions$;
+
+DO $binary_reductions$
+DECLARE
+    args gql.parameter[] := ARRAY[
+        ROW('hi',gql.pack_property_scalar('1.7976931348623157e308'::float8))::gql.parameter,
+        ROW('tiny',gql.pack_property_scalar('5e-324'::float8))::gql.parameter];
+    item record;
+    actual float8;
+    detail text;
+    expr text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('SUM(CASE WHEN n.i<3 THEN $hi ELSE -$hi END)','7fefffffffffffff'),
+        ('SUM(CASE n.i WHEN 1 THEN $hi WHEN 2 THEN $tiny ELSE -$hi END)','0000000000000001'),
+        ('AVG($hi)','7fefffffffffffff'), ('AVG(-$hi)','ffefffffffffffff'),
+        ('MIN(CASE WHEN n.i=1 THEN $hi ELSE -$hi END)','ffefffffffffffff'),
+        ('MAX(CASE WHEN n.i=1 THEN $hi ELSE -$hi END)','7fefffffffffffff'),
+        ('SUM(DISTINCT CASE WHEN n.i<3 THEN $hi ELSE -$hi END)','0000000000000000'),
+        ('AVG(DISTINCT CASE WHEN n.i<3 THEN $hi ELSE -$hi END)','0000000000000000'),
+        ('AVG(CASE WHEN n.i<3 THEN $tiny ELSE 0e0 END)','0000000000000001'),
+        ('AVG(CASE WHEN n.i<3 THEN -$tiny ELSE 0e0 END)','8000000000000001'),
+        ('AVG(DISTINCT CASE WHEN n.i=1 THEN 1e0 ELSE 1.0000000000000002e0 END)','3ff0000000000000'),
+        ('AVG(DISTINCT CASE WHEN n.i=1 THEN 1.0000000000000002e0 ELSE 1.0000000000000004e0 END)','3ff0000000000002')
+    ) t(src,expected) LOOP
+        SELECT v INTO STRICT actual FROM gql.request(
+            'MATCH (n:Measure) RETURN '||item.src||' AS v GROUP BY ()',args) t(v float8);
+        ASSERT encode(float8send(actual),'hex') = item.expected,item.src;
+    END LOOP;
+    FOREACH expr IN ARRAY ARRAY['SUM($hi)','SUM(-$hi)',
+        'SUM(CASE WHEN n.i=1 THEN $hi ELSE $tiny END)',
+        'AVG(DISTINCT CASE WHEN n.i=1 THEN $tiny ELSE 0e0 END)',
+        'AVG(DISTINCT CASE WHEN n.i=1 THEN -$tiny ELSE 0e0 END)']
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request('MATCH (n:Measure) RETURN '||expr||' AS v GROUP BY ()',args) t(v float8);
+            RAISE EXCEPTION 'missing range check in %',expr;
+        EXCEPTION WHEN SQLSTATE '22003' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - numeric value out of range',expr;
+        END;
+    END LOOP;
+END $binary_reductions$;
+
+-- IV002 uses local element identity order within a single graph.
+DO $reference_reductions$
+DECLARE
+    r record;
+    ids bigint[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH agg_nodes ANY');
+    PERFORM gql.request('SESSION SET GRAPH agg_nodes');
+    PERFORM gql.request($q$INSERT (:T {i:1,s:'a',b:TRUE,u:'a\u0000x'}),
+        (:T {i:2,s:'b',b:FALSE,u:'a\u0000y'}),(:T {i:3}),(:T {i:4,s:'a',b:TRUE,u:'a\u0000x'})$q$);
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:T) RETURN
+        MIN(n.u) AS lo,MAX(n.u) AS hi,COUNT(DISTINCT n.s) AS d,COUNT(DISTINCT n.u) AS u,
+        COUNT(DISTINCT n.b) AS b,MIN(n.b) AS f,MAX(n.b) AS t GROUP BY ()')
+        t(lo gql.property_scalar,hi gql.property_scalar,d bigint,u bigint,b bigint,
+          f gql.property_scalar,t gql.property_scalar);
+    ASSERT gql.property_scalar_send(r.lo) = decode('14610078','hex')
+        AND gql.property_scalar_send(r.hi) = decode('14610079','hex')
+        AND r.d = 2 AND r.u = 2 AND r.b = 2
+        AND gql.property_scalar_send(r.f) = decode('1100','hex')
+        AND gql.property_scalar_send(r.t) = decode('1101','hex');
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:T) RETURN MIN(n) AS lo,MAX(n) AS hi GROUP BY ()
+        NEXT RETURN lo.i=1 AS a,hi.i=4 AS z') t(a boolean,z boolean);
+    ASSERT r.a AND r.z;
+    SELECT (lo).id::bigint AS a,(hi).id::bigint AS z INTO STRICT r FROM gql.request(
+        'MATCH (n:T) RETURN n AS x NEXT RETURN MIN(x) AS lo,MAX(x) AS hi GROUP BY ()')
+        t(lo gql.typed_node_value,hi gql.typed_node_value);
+    ASSERT r.a = 1 AND r.z = 4;
+    SELECT (lo).id::bigint AS a,(hi).id::bigint AS z INTO STRICT r FROM gql.request(
+        'MATCH (n:T) RETURN MIN(CASE WHEN n.i>1 THEN n END) AS lo,MAX(COALESCE(n,n)) AS hi GROUP BY ()')
+        t(lo gql.typed_node_value,hi gql.typed_node_value);
+    ASSERT r.a = 2 AND r.z = 4;
+    SELECT array_agg((hi).id::bigint) INTO ids FROM gql.request(
+        'MATCH (n:T) RETURN DISTINCT MIN(n) AS lo,MAX(n) AS hi GROUP BY n.b ORDER BY hi DESC')
+        t(lo gql.typed_node_value,hi gql.typed_node_value);
+    ASSERT ids = ARRAY[4,3,2]::bigint[];
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:Absent)
+        RETURN MIN(n) AS lo,MAX(n) AS hi,COUNT(n) AS c GROUP BY ()')
+        t(lo gql.typed_node_value,hi gql.typed_node_value,c bigint);
+    ASSERT r.lo IS NULL AND r.hi IS NULL AND r.c = 0;
+    SELECT * INTO STRICT r FROM gql.request('OPTIONAL MATCH (n:Absent)
+        RETURN MIN(n) AS lo,MAX(n) AS hi,COUNT(n) AS c GROUP BY ()')
+        t(lo gql.typed_node_value,hi gql.typed_node_value,c bigint);
+    ASSERT r.lo IS NULL AND r.hi IS NULL AND r.c = 0;
+    PERFORM gql.request('INSERT (:V)-[:Link]->(:V)-[:Link]->(:V)');
+    SELECT (lo).id::bigint AS a,(hi).id::bigint AS z INTO STRICT r FROM gql.request(
+        'MATCH ()-[e:Link]->() RETURN MIN(e) AS lo,MAX(e) AS hi GROUP BY ()')
+        t(lo gql.typed_edge_value,hi gql.typed_edge_value);
+    ASSERT r.a = (SELECT min(id::bigint) FROM agg_nodes.edges)
+        AND r.z = (SELECT max(id::bigint) FROM agg_nodes.edges);
+    -- Equal local IDs in different graphs cannot identify a result image.
+    PERFORM gql.request('CREATE GRAPH agg_other ANY');
+    PERFORM gql.request('USE agg_other INSERT (:T {i:5})');
+    BEGIN
+        PERFORM FROM gql.request('USE agg_nodes MATCH (n:T) RETURN n AS v
+            UNION ALL USE agg_other MATCH (n:T) RETURN n AS v
+            NEXT RETURN MIN(v) AS lo GROUP BY ()') t(lo gql.typed_node_value);
+        RAISE EXCEPTION 'aggregate assumed first graph for a composite source';
+    EXCEPTION WHEN feature_not_supported THEN NULL;
+    END;
+    PERFORM gql.request('SESSION SET GRAPH type_resolution');
+    PERFORM gql.request('DROP GRAPH agg_other');
+    PERFORM gql.request('DROP GRAPH agg_nodes');
+END $reference_reductions$;
+
+-- Direct COUNT transitions at the int8 boundary and the compressed
+-- legacy graph path, which can reach 2^63 without emitting that many rows.
+SET statement_timeout = '15s';
+DO $count_limit$
+DECLARE
+    n bigint;
+    detail text;
+    spokes text := 'MATCH ' || repeat('(:L)<-[:X]-(a)-[:X]->(:L),',3);
+    tail text := ' RETURN COUNT(*) AS n GROUP BY ()';
+    full_query text := spokes || '(:L)<-[:X]-(a)-[:X]->(:L)' || tail;
+BEGIN
+    BEGIN
+        PERFORM pg_catalog.int8inc(9223372036854775807);
+        RAISE EXCEPTION 'COUNT(*) transition did not check overflow';
+    EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
+    END;
+    BEGIN
+        PERFORM pg_catalog.int8inc_any(9223372036854775807,1);
+        RAISE EXCEPTION 'COUNT(value) transition did not check overflow';
+    EXCEPTION WHEN SQLSTATE '22003' THEN NULL;
+    END;
+    PERFORM gql.create_graph('count_bound');
+    PERFORM gql.request('SESSION SET GRAPH count_bound');
+    WITH ids AS (INSERT INTO count_bound._ids(kind) SELECT 'n' FROM generate_series(1,128) RETURNING id)
+    INSERT INTO count_bound.nodes(id,labels) SELECT id,ARRAY['L'] FROM ids;
+    WITH ids AS (INSERT INTO count_bound._ids(kind) SELECT 'e' FROM generate_series(1,16384) RETURNING id)
+    INSERT INTO count_bound.edges(id,source,target,label)
+        SELECT id,(1+id::bigint%128)::gql.graphid,'1','X' FROM ids;
+    ANALYZE count_bound.edges;
+    ANALYZE count_bound.nodes;
+    SELECT t.n INTO STRICT n FROM gql.request(spokes || '(a)-[:X]->(:L)' || tail) t(n bigint);
+    ASSERT n = 72057594037927936;
+    BEGIN
+        PERFORM FROM gql.request(full_query) t(n bigint);
+        RAISE EXCEPTION 'COUNT(*) returned 2^63';
+    EXCEPTION WHEN SQLSTATE '22003' THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT detail = 'Status: error: data exception - numeric value out of range';
+    END;
+    BEGIN
+        PERFORM FROM gql.query('count_bound',full_query) t(n bigint);
+        RAISE EXCEPTION 'legacy COUNT(*) returned 2^63';
+    EXCEPTION WHEN SQLSTATE '22003' THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT detail = '';
+    END;
+    PERFORM gql.request('SESSION SET GRAPH type_resolution');
+    PERFORM gql.drop_graph('count_bound');
+END $count_limit$;
+RESET statement_timeout;
+
+-- A prefix with 4096^7 witnesses has no suffix. Do not report a range
+-- error until a matching final edge actually contributes to COUNT.
+-- As for the star test, use the SQL graph layout to exercise the
+-- optimized plan without materializing its enormous intermediate bag.
+SET statement_timeout = '15s';
+DO $chain_count_limit$
+DECLARE
+    stem text := 'MATCH ()'||repeat('-[:X]->()',7);
+    finish text := ' RETURN COUNT(*) AS n GROUP BY ()';
+    detail text;
+BEGIN
+    PERFORM gql.create_graph('deadends');
+    PERFORM gql.request('SESSION SET GRAPH deadends');
+    WITH ids AS (INSERT INTO deadends._ids(kind) SELECT 'n' FROM generate_series(1,128) RETURNING id)
+    INSERT INTO deadends.nodes(id,labels) SELECT id,ARRAY['L'] FROM ids;
+    WITH ids AS (INSERT INTO deadends._ids(kind) SELECT 'e' FROM generate_series(1,8192) RETURNING id)
+    INSERT INTO deadends.edges(id,source,target,label)
+    SELECT id,(1+id::bigint%2)::gql.graphid,(1+id::bigint%2)::gql.graphid,
+           CASE WHEN id::bigint%2=0 THEN 'X' ELSE 'Y' END FROM ids;
+    ANALYZE deadends.edges;
+    ANALYZE deadends.nodes;
+    ASSERT (SELECT n=0 FROM gql.request(stem||'-[:Y]->()'||finish) t(n bigint));
+    PERFORM gql.create_edge('deadends','2','2','X');
+    ASSERT (SELECT n=4096 FROM gql.request(stem||'-[:Y]->()'||finish) t(n bigint));
+    BEGIN
+        PERFORM FROM gql.request(stem||'-[:X]->()'||finish) t(n bigint);
+        RAISE EXCEPTION 'COUNT should overflow for complete paths';
+    EXCEPTION WHEN SQLSTATE '22003' THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT detail = 'Status: error: data exception - numeric value out of range';
+    END;
+    PERFORM gql.request('SESSION SET GRAPH type_resolution');
+    PERFORM gql.drop_graph('deadends');
+END $chain_count_limit$;
+RESET statement_timeout;
+
+-- A fixed star must publish the last in-range count and then reject one more.
+SET statement_timeout = '15s';
+DO $fixed_count_publication$
+DECLARE
+    count_sql text := 'MATCH ' ||
+        (SELECT string_agg(format('(a)-[:S%s]->(:L)', s), ', ' ORDER BY s)
+         FROM generate_series(0, 7) AS t(s)) || ' RETURN COUNT(*) AS n GROUP BY ()';
+    overflow_detail text;
+BEGIN
+    PERFORM gql.create_graph('fixed_count_publication');
+    PERFORM gql.request('SESSION SET GRAPH fixed_count_publication');
+
+    -- One hub contributes 2^k for each k between 0 and 62.
+    WITH ids AS (
+        INSERT INTO fixed_count_publication._ids(kind)
+            SELECT 'n' FROM generate_series(1, 128) RETURNING id
+    )
+    INSERT INTO fixed_count_publication.nodes(id, labels)
+        SELECT id, ARRAY['H', 'L'] FROM ids;
+
+    WITH degrees AS (
+        SELECT k + 1 AS hub, s, 1 << LEAST(8, GREATEST(0, k - 8 * s)) AS degree
+        FROM generate_series(0, 62) AS h(k)
+        CROSS JOIN generate_series(0, 7) AS spoke(s)
+        UNION ALL
+        SELECT 65 + s, s, 5000 FROM generate_series(0, 7) AS noise(s)
+    ), numbered AS (
+        SELECT hub, s, row_number() OVER (ORDER BY hub, s, j) AS ordinal
+        FROM degrees CROSS JOIN LATERAL generate_series(1, degree) AS e(j)
+    ), ids AS (
+        INSERT INTO fixed_count_publication._ids(kind)
+            SELECT 'e' FROM numbered ORDER BY ordinal RETURNING id
+    )
+    INSERT INTO fixed_count_publication.edges(id, source, target, label)
+        SELECT id, hub::bigint::gql.graphid, '64'::gql.graphid, format('S%s', s)
+        FROM ids JOIN numbered ON id::bigint = ordinal + 128;
+    ANALYZE fixed_count_publication.nodes;
+    ANALYZE fixed_count_publication.edges;
+
+    ASSERT (SELECT n = 0 FROM gql.request(replace(count_sql, ':S7', ':Missing')) t(n bigint));
+    ASSERT (SELECT n = 9223372036854775807 FROM gql.request(count_sql) t(n bigint)),
+        'optimized COUNT failed to publish INT64_MAX';
+    ASSERT (SELECT n = 9223372036854775807 FROM gql.query('fixed_count_publication', count_sql, '{}', 1) t(n bigint)),
+        'legacy COUNT failed to publish INT64_MAX';
+
+    -- This extra edge adds one match on the smallest hub.
+    PERFORM gql.create_edge('fixed_count_publication', '1', '64', 'S0');
+    BEGIN
+        PERFORM FROM gql.request(count_sql) t(n bigint);
+        RAISE EXCEPTION 'COUNT published a value at the overflow boundary';
+    EXCEPTION WHEN SQLSTATE '22003' THEN
+        GET STACKED DIAGNOSTICS overflow_detail = PG_EXCEPTION_DETAIL;
+        ASSERT overflow_detail = 'Status: error: data exception - numeric value out of range';
+    END;
+    BEGIN
+        PERFORM FROM gql.query('fixed_count_publication', count_sql, '{}', 1) t(n bigint);
+        RAISE EXCEPTION 'legacy COUNT published a value at the overflow boundary';
+    EXCEPTION WHEN SQLSTATE '22003' THEN
+        GET STACKED DIAGNOSTICS overflow_detail = PG_EXCEPTION_DETAIL;
+        ASSERT overflow_detail = '';
+    END;
+    BEGIN
+        PERFORM FROM gql.query('fixed_count_publication', count_sql, '{}', 0) t(n bigint);
+        RAISE EXCEPTION 'COUNT bypassed the entry-point row limit validation';
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+        NULL;
+    END;
+    PERFORM gql.request('SESSION SET GRAPH type_resolution');
+    PERFORM gql.drop_graph('fixed_count_publication');
+END $fixed_count_publication$;
+RESET statement_timeout;
+
+-- §20.9 minimum RETURN uses one unit table per input row.
+DO $reference_units$
+DECLARE
+    q text := 'MATCH (n:T) RETURN MIN(n)=n AS a, MIN(n)=MAX(n) AS b, MAX(n).i=n.i AS c';
+BEGIN
+    PERFORM gql.request('CREATE GRAPH agg_units ANY');
+    PERFORM gql.request('SESSION SET GRAPH agg_units');
+    PERFORM gql.request('INSERT (:T {i:1}),(:T {i:2}),(:T {i:3})');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT (SELECT count(*) = 3 AND count(*) FILTER (WHERE a AND b AND c) = 3
+        FROM gql.request(q) t(a boolean,b boolean,c boolean));
+    PERFORM gql.request('SESSION SET GRAPH type_resolution');
+    PERFORM gql.request('DROP GRAPH agg_units');
+END $reference_units$;
+
+-- §19.13 (G115). Property presence is independent of the stored value.
+DO $property_presence$
+DECLARE
+    q text;
+    r record;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH key_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH key_probe');
+    PERFORM gql.request('INSERT (:A {v:NULL,s:FALSE,i:0})-[:E {v:NULL}]->(:B)');
+    PERFORM gql.request('INSERT (:LookupOrder {ab:13, aa:NULL, `é`:15, a:11, `aé`:14, aaa:12})');
+    ASSERT (SELECT ok FROM gql.request(
+        'MATCH (n:LookupOrder) RETURN n NEXT
+         RETURN n.a = 11 AND n.aaa = 12 AND n.ab = 13 AND n.`aé` = 14 AND n.`é` = 15
+            AND PROPERTY_EXISTS(n,aa) AND n.aa IS NULL
+            AND NOT PROPERTY_EXISTS(n,aab) AND n.aab IS NULL AS ok') t(ok boolean)),
+        'element transfer preserves strict-prefix property keys, explicit NULL and missing keys';
+    ASSERT (SELECT gql._property_map_has_key(properties,'v')
+                   AND NOT gql._property_map_has_key(properties,'z')
+                   AND gql.get_property_scalar(properties,'v') IS NULL
+            FROM key_probe.nodes WHERE labels=ARRAY['A']);
+    q := 'MATCH (a:A) RETURN PROPERTY_EXISTS(a,v) AS k,PROPERTY_EXISTS(a,z) AS m';
+    ASSERT (SELECT count(*)=2 FROM gql.flag(q) WHERE feature_id='G115');
+    ASSERT (SELECT k AND NOT m FROM gql.request(q) t(k boolean,m boolean));
+    SELECT * INTO STRICT r FROM gql.request(
+        'MATCH (a:A)-[e:E]->(b) RETURN PROPERTY_EXISTS(e,v) AS ev,
+          PROPERTY_EXISTS(b,v) AS bv,PROPERTY_EXISTS(a,s) AS s,a.s IS TRUE AS truth,
+          PROPERTY_EXISTS(a,i) AS i,a.v IS NULL AS nv,a.z IS NULL AS nz')
+        t(ev boolean,bv boolean,s boolean,truth boolean,i boolean,nv boolean,nz boolean);
+    ASSERT r.ev AND NOT r.bv AND r.s AND NOT r.truth AND r.i AND r.nv AND r.nz;
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (a:A) WHERE PROPERTY_EXISTS(a,v) RETURN TRUE AS ok',
+        'MATCH (a:A WHERE PROPERTY_EXISTS(a,v)) RETURN TRUE AS ok',
+        'MATCH (a:A) RETURN a NEXT RETURN PROPERTY_EXISTS(a,v) AS ok',
+        'MATCH (a:A) RETURN PROPERTY_EXISTS(a,v) AND NOT PROPERTY_EXISTS(a,z) AS ok',
+        'MATCH (a:A) RETURN EXISTS { MATCH (b:B) WHERE PROPERTY_EXISTS(a,v) RETURN b } AS ok',
+        'MATCH (a:A) RETURN CASE '||repeat('WHEN PROPERTY_EXISTS(a,z) THEN FALSE ',520)||
+             'ELSE PROPERTY_EXISTS(a,v) END AS ok',
+        'OPTIONAL MATCH (a:Missing) RETURN PROPERTY_EXISTS(a,v) IS UNKNOWN AS ok',
+        'OPTIONAL MATCH ()-[e:Missing]->() RETURN PROPERTY_EXISTS(e,v) IS UNKNOWN AS ok',
+        'MATCH (a:A) SET a.j = PROPERTY_EXISTS(a,v) RETURN a.j IS TRUE AS ok',
+        'MATCH (a:A) REMOVE a.v RETURN NOT PROPERTY_EXISTS(a,v) AS ok',
+        'MATCH (a:A) SET a.v=NULL RETURN PROPERTY_EXISTS(a,v) AS ok'
+    ] LOOP
+        ASSERT (SELECT ok FROM gql.request(q) t(ok boolean)),q;
+    END LOOP;
+    BEGIN
+        PERFORM FROM gql.request('RETURN 1 AS x NEXT RETURN PROPERTY_EXISTS(x,v) AS p') t(p boolean);
+        RAISE EXCEPTION 'accepted a scalar as an element';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    PERFORM gql.request('SESSION SET GRAPH type_resolution');
+    PERFORM gql.request('DROP GRAPH key_probe');
+
+    -- Older graphs have a JSONB column. A JSON null still has a key.
+    PERFORM gql.create_graph('key_json');
+    INSERT INTO key_json._ids(id,kind) VALUES ('1','n');
+    INSERT INTO key_json.nodes(id,labels,properties)
+        VALUES ('1',ARRAY['A'],'{"v":null,"s":false}');
+    ASSERT (SELECT v AND NOT z AND s FROM gql.query('key_json',
+        'MATCH (a:A) RETURN PROPERTY_EXISTS(a,v) AS v, PROPERTY_EXISTS(a,z) AS z,
+         PROPERTY_EXISTS(a,s) AS s') t(v boolean,z boolean,s boolean));
+    PERFORM gql.drop_graph('key_json');
+END $property_presence$;
+
+-- §§19.11–12. Scan all arguments before deciding the result of a pair.
+CREATE FUNCTION pg_temp.element_site(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
+DO $element_relations$
+DECLARE
+    q text;
+    t record;
+    state text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH relation_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH relation_probe');
+    PERFORM gql.request('INSERT (:A)-[:E]->(:B)');
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (x:A)-[e:E]->(y) RETURN SAME(x,x,x) AND NOT SAME(x,y) AS ok',
+        'MATCH (x:A)-[e:E]->(y) RETURN ALL_DIFFERENT(x,y) AND NOT ALL_DIFFERENT(x,y,y) AS ok',
+        'MATCH (x:A)-[e:E]->(y) FILTER WHERE ALL_DIFFERENT(x,y) AND SAME(e,e) RETURN TRUE AS ok',
+        'MATCH (x:A)-[e:E]->(y) RETURN x,e,y NEXT RETURN SAME(x,x) AND ALL_DIFFERENT(x,y) AS ok',
+        'OPTIONAL MATCH (x:Missing) RETURN (x=x) IS UNKNOWN AS ok',
+        'OPTIONAL MATCH (x:Missing) RETURN CASE WHEN FALSE THEN SAME(x,x) ELSE TRUE END AS ok'
+    ] LOOP
+        ASSERT (SELECT ok FROM gql.request(q) t(ok boolean)), q;
+    END LOOP;
+    FOR t IN SELECT * FROM (VALUES
+        ('OPTIONAL MATCH (x:Missing) RETURN SAME(x,x) AS ok','22004'),
+        ('OPTIONAL MATCH (x:Missing) FILTER WHERE SAME(x,x) RETURN TRUE AS ok','22004'),
+        ('MATCH (x:A) OPTIONAL MATCH (y:Missing) RETURN ALL_DIFFERENT(x,x,y) AS ok','22004'),
+        ('MATCH (x:A) OPTIONAL MATCH (y:Missing) FILTER WHERE ALL_DIFFERENT(x,x,y) RETURN TRUE AS ok','22004'),
+        ('MATCH (x:A)-[e:E]->(y) OPTIONAL MATCH (z:Missing) RETURN SAME(x,y,z) AS ok','22004'),
+        ('MATCH (x:A)-[e:E]->(y) OPTIONAL MATCH (z:Missing) RETURN SAME(x,e,z) AS ok','22004'),
+        ('MATCH (x:A)-[e:E]->(y) RETURN SAME(x,e) AS ok','22G04'),
+        ('MATCH (x:A)-[e:E]->(y) RETURN ALL_DIFFERENT(x,x,e) AS ok','22G04'),
+        ('MATCH (x:A)-[e:E]->(y) FILTER WHERE SAME(x,e) RETURN TRUE AS ok','22G04'),
+        ('MATCH (x:A)-[e:E]->(y) RETURN x,e NEXT RETURN ALL_DIFFERENT(x,e) AS ok','22G04')
+    ) AS cases(stmt,expected)
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(t.stmt) res(ok boolean);
+            RAISE EXCEPTION 'missing exception in %',t.stmt;
+        EXCEPTION WHEN SQLSTATE '22004' OR SQLSTATE '22G04' THEN
+            GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,detail=PG_EXCEPTION_DETAIL;
+            ASSERT state=t.expected AND detail LIKE 'Status: error: data exception%',t.stmt;
+        END;
+    END LOOP;
+    ASSERT pg_temp.element_site('USE relation_probe MATCH (a:A),(b:B) RETURN ALL_DIFFERENT(a,b,b) AS v',
+                                'BOOLEAN DATA',false);
+    ASSERT pg_temp.element_site('USE relation_probe MATCH (a:A),(b:B) RETURN NOT SAME(a,b) AS v',
+                                'BOOLEAN DATA',false);
+    q := 'MATCH (x:A)-[e:E]->(y) RETURN CASE '||
+         repeat('WHEN FALSE THEN FALSE ',520)||'ELSE ALL_DIFFERENT(x,y,y) END AS ok';
+    ASSERT (SELECT NOT ok FROM gql.request(q) res(ok boolean)),q;
+    q := 'MATCH (x:A)-[e:E]->(y) RETURN CASE '||
+         repeat('WHEN ALL_DIFFERENT(x,y,y) THEN TRUE ',520)||'ELSE FALSE END AS ok';
+    ASSERT (SELECT NOT ok FROM gql.request(q) res(ok boolean)),q;
+    q := 'MATCH (x:A)-[e:E]->(y) OPTIONAL MATCH (z:Missing) RETURN CASE '||
+         repeat('WHEN FALSE THEN FALSE ',520)||'ELSE SAME(x,y,z) END AS ok';
+    BEGIN
+        PERFORM FROM gql.request(q) res(ok boolean);
+        RAISE EXCEPTION 'wide CASE lost the last null';
+    EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
+    END;
+    -- A graph-local ID alone does not identify the referent.
+    PERFORM gql.request('CREATE GRAPH relation_other ANY');
+    PERFORM gql.request('USE relation_other INSERT (:A)-[:E]->(:B)');
+    q := 'USE relation_probe MATCH (a:A) RETURN a AS x NEXT USE relation_other MATCH (y:A)
+          RETURN SAME(x,y) AS k, ALL_DIFFERENT(x,y) AS m';
+    ASSERT (SELECT NOT k AND m FROM gql.request(q) res(k boolean,m boolean)),q;
+    -- Equal local IDs in both graphs, including edge IDs. Align the
+    -- fields by name and distinguish the origin of each result row.
+    q := 'USE relation_probe MATCH (a:A)-[e:E]->(b) RETURN a AS x,e,b AS y UNION ALL
+          USE relation_other MATCH (a:A)-[e:E]->(b) RETURN e,b AS y,a AS x
+          NEXT USE relation_probe MATCH (z:A)-[f:E]->(w)
+          RETURN SAME(x,z) AS k, SAME(f,e) AS d, ALL_DIFFERENT(x,y,z) AS m,
+                 ALL_DIFFERENT(z,x,x) AS dup, SAME(z,x,z) AS triple';
+    ASSERT (SELECT count(*)=2 AND count(*) FILTER (WHERE k AND d AND NOT m AND NOT dup AND triple)=1
+          AND count(*) FILTER (WHERE NOT k AND NOT d AND m AND NOT dup AND NOT triple)=1
+          FROM gql.request(q) res(k boolean,d boolean,m boolean,dup boolean,triple boolean)),q;
+    q := 'USE relation_probe MATCH (a:A) RETURN a AS x UNION ALL
+          USE relation_other MATCH (b:A) RETURN b AS x NEXT RETURN x AS t
+          NEXT USE relation_probe MATCH (y:A) FILTER WHERE ALL_DIFFERENT(t,y)
+          RETURN CASE WHEN SAME(t,y) THEN FALSE ELSE SAME(t,t) END AS ok';
+    ASSERT (SELECT count(*)=1 AND count(*) FILTER (WHERE ok)=1 FROM gql.request(q) res(ok boolean)),q;
+    q := 'USE relation_probe MATCH (a:A) RETURN a AS x UNION ALL
+          USE relation_other OPTIONAL MATCH (b:Missing) RETURN b AS x
+          NEXT USE relation_probe MATCH (y:A)-[e:E]->(z) ';
+    ASSERT (SELECT count(*)=2 AND count(*) FILTER (WHERE ok)=2
+          FROM gql.request(q||'RETURN CASE WHEN FALSE THEN SAME(x,e) ELSE TRUE END AS ok') res(ok boolean)),q;
+    BEGIN
+        PERFORM FROM gql.request(q||'RETURN ALL_DIFFERENT(y,y,x) AS ok') res(ok boolean);
+        RAISE EXCEPTION 'duplicate pair masked NULL';
+    EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
+    END;
+    BEGIN
+        PERFORM FROM gql.request(q||'FILTER WHERE x IS NULL RETURN SAME(y,e,x) AS ok') res(ok boolean);
+        RAISE EXCEPTION 'incomparability masked NULL';
+    EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
+    END;
+    BEGIN
+        PERFORM FROM gql.request(q||'FILTER WHERE x IS NOT NULL RETURN ALL_DIFFERENT(x,x,e) AS ok') res(ok boolean);
+        RAISE EXCEPTION 'duplicate pair masked incomparable values';
+    EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+    END;
+    PERFORM gql.request('DROP GRAPH relation_other');
+    PERFORM gql.request('SESSION SET GRAPH type_resolution');
+    PERFORM gql.request('DROP GRAPH relation_probe');
+END $element_relations$;
+
+-- Separate optional GQ15, GQ20 and GE01 from the minimum unit case.
+DO $reference_extrema$
+DECLARE
+    r record;
+    q text := 'MATCH (n:T) RETURN MIN(CURRENT_GRAPH) AS lo GROUP BY ()
+        NEXT RETURN lo=CURRENT_GRAPH AS a, lo IS TYPED GRAPH AS b, lo=''agg_refs'' AS c';
+BEGIN
+    PERFORM gql.request('CREATE GRAPH agg_refs ANY');
+    PERFORM gql.request('SESSION SET GRAPH agg_refs');
+    PERFORM gql.request('INSERT (:T {i:1})-[:L]->(:T {i:2})-[:L]->(:T {i:3})');
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:T) RETURN MIN(n)=MAX(n) AS a,
+        MIN(n)<MAX(n) AS b, MIN(n).i=1 AS c, MIN(CASE WHEN n.i>1 THEN n END)<MAX(n) AS d
+        GROUP BY ()') t(a boolean,b boolean,c boolean,d boolean);
+    ASSERT NOT r.a AND r.b AND r.c AND r.d;
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:T) RETURN MIN(n) AS lo,MAX(n) AS hi GROUP BY ()
+        NEXT RETURN lo=lo AS a,lo<hi AS b,hi<>lo AS c') t(a boolean,b boolean,c boolean);
+    ASSERT r.a AND r.b AND r.c;
+    SELECT * INTO STRICT r FROM gql.request('MATCH ()-[e:L]->() RETURN MIN(e) AS lo,MAX(e) AS hi GROUP BY ()
+        NEXT RETURN lo=hi AS a,lo<hi AS b') t(a boolean,b boolean);
+    ASSERT NOT r.a AND r.b;
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:Missing) RETURN MIN(n)=MAX(n) AS a,
+        MIN(n) IS NULL AS b GROUP BY ()') t(a boolean,b boolean);
+    ASSERT r.a IS NULL AND r.b;
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n)-[e:L]->() RETURN MIN(n)=MAX(e) AS v GROUP BY ()') t(v boolean);
+        RAISE EXCEPTION 'node and edge IDs compared';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    SELECT * INTO STRICT r FROM gql.request(q) t(a boolean,b boolean,c boolean);
+    ASSERT r.a AND r.b AND NOT r.c;
+    ASSERT (SELECT count(*) = 1 FROM gql.flag(q) WHERE feature_id='GA04');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag('MATCH (n:T) RETURN MIN(CURRENT_GRAPH) AS lo GROUP BY ()
+        NEXT RETURN lo=CURRENT_GRAPH AS v') WHERE feature_id='GA04');
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:T) RETURN MIN(CURRENT_GRAPH)=CURRENT_GRAPH AS a,
+        MAX(CURRENT_GRAPH)=CURRENT_GRAPH AS b GROUP BY ()') t(a boolean,b boolean);
+    ASSERT r.a AND r.b;
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:T) RETURN CURRENT_GRAPH AS x
+        NEXT RETURN MIN(x) AS lo GROUP BY () NEXT RETURN lo=CURRENT_GRAPH AS v') t(v boolean);
+    ASSERT r.v;
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:Missing) RETURN MIN(CURRENT_GRAPH) AS lo GROUP BY ()
+        NEXT RETURN lo=CURRENT_GRAPH AS a,lo IS NULL AS b') t(a boolean,b boolean);
+    ASSERT r.a IS NULL AND r.b;
+    PERFORM gql.request('CREATE GRAPH agg_alt ANY');
+    PERFORM gql.request('USE agg_alt INSERT (:T {i:5})');
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:T) RETURN MIN(CURRENT_GRAPH) AS lo GROUP BY ()
+        NEXT USE agg_alt RETURN lo=CURRENT_GRAPH AS v') t(v boolean);
+    ASSERT NOT r.v;
+    -- The two branches reorder their named columns. Follow v through a rename.
+    q := 'USE agg_refs MATCH (n:T) RETURN n AS v,1 AS u UNION ALL
+        USE agg_refs MATCH (m:T) RETURN 2 AS u,m AS v NEXT RETURN v AS x
+        NEXT RETURN MIN(x) AS lo GROUP BY () NEXT RETURN lo.i=1 AS ok';
+    SELECT * INTO STRICT r FROM gql.request(q) t(ok boolean);
+    ASSERT r.ok;
+    BEGIN
+        PERFORM FROM gql.request(replace(q,'agg_refs MATCH (m','agg_alt MATCH (m')) t(ok boolean);
+        RAISE EXCEPTION 'aliased set operation lost its graph boundary';
+    EXCEPTION WHEN feature_not_supported THEN NULL;
+    END;
+    PERFORM gql.request('SESSION SET GRAPH type_resolution');
+    PERFORM gql.request('DROP GRAPH agg_alt');
+    PERFORM gql.request('DROP GRAPH agg_refs');
+END $reference_extrema$;
+
+CREATE FUNCTION pg_temp.aggregate_site(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_aggregate_site' LANGUAGE C STRICT;
+
+-- §20.9 SR 7. Only a procedure boundary interrupts direct
+-- containment (§5.3). Independently, §20.1 SR 7 and CR 4 restrict
+-- aggregates inside ordinary value expressions.
+DO $count_sites$
+DECLARE
+    item record;
+    q text;
+    term text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH set_sites ANY');
+    PERFORM gql.request('SESSION SET GRAPH set_sites');
+    PERFORM gql.request('INSERT (:L {x:1})-[:E]->(:L {x:1}),(:L)');
+    FOR item IN SELECT * FROM (VALUES
+        ('RETURN COUNT(*) AS v',1,1),
+        ('MATCH (n:L) RETURN COUNT(*) AS v',3,1),
+        ('MATCH (n:L) RETURN COUNT(*) AS v GROUP BY ()',1,3),
+        ('MATCH (n:L) RETURN COUNT(ALL n.x) AS v GROUP BY ()',1,2),
+        ('MATCH (n:L) RETURN COUNT(DISTINCT n.x) AS v GROUP BY ()',1,1),
+        ('MATCH (n:Missing) RETURN COUNT(*) AS v GROUP BY ()',1,0),
+        ('OPTIONAL MATCH (n:Missing) RETURN COUNT(n) AS v',1,0),
+        ('ORDER BY COUNT(*) MATCH (n:L) ORDER BY COUNT(*) RETURN COUNT(*) AS v',3,1),
+        ('MATCH (n:L) RETURN COUNT(*) AS v GROUP BY () ORDER BY COUNT(*)',1,3)
+    ) t(body,rows,want) LOOP
+        q := item.body;
+        IF q LIKE '%GROUP BY ()%' THEN
+            ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GQ15'),q;
+        ELSE
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        END IF;
+        ASSERT pg_temp.aggregate_site('USE set_sites '||q,'INT64',false),q;
+        ASSERT (SELECT count(*)=item.rows AND bool_and(v=item.want)
+                FROM gql.request(q) t(v bigint)),q;
+    END LOOP;
+    FOREACH term IN ARRAY ARRAY['COUNT(*)+1=2','(COUNT(*)=1) AND TRUE',
+           'CASE WHEN COUNT(*)=1 THEN TRUE END','CASE COUNT(*) WHEN 1 THEN TRUE END',
+           'CASE 1 WHEN COUNT(*) THEN TRUE END','COUNT(*) IS NOT NULL',
+           'EXISTS { MATCH (x:L) RETURN COUNT(*) AS c }'] LOOP
+        q := 'RETURN '||term||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN (COUNT(*)) AS v','RETURN COALESCE(1,COUNT(*)) AS v',
+        'RETURN CASE WHEN FALSE THEN COUNT(*) ELSE 1 END AS v',
+        'RETURN CASE WHEN TRUE THEN 1 ELSE COUNT(*) END AS v',
+        'RETURN NULLIF(COUNT(*),1) AS v',
+        'ORDER BY (COUNT(*)) RETURN 1 AS v',
+        'MATCH (n:L) ORDER BY (COUNT(*)) RETURN 1 AS v',
+        'RETURN 1 AS v ORDER BY (COUNT(*))',
+        'MATCH (n:Missing) WHERE COUNT(*)=1 RETURN 1 AS v',
+        'MATCH (n:L WHERE COUNT(*)=1) RETURN 1 AS v',
+        'RETURN EXISTS { RETURN (COUNT(*)) AS v } AS hit',
+        'RETURN EXISTS { MATCH (n:L) WHERE COUNT(*)=1 RETURN n } AS hit',
+        'RETURN EXISTS { (n:L) WHERE COUNT(*)=1 } AS hit',
+        'RETURN EXISTS ((n:L) WHERE COUNT(*)=1) AS hit',
+        'RETURN COUNT(ALL *) AS v','RETURN COUNT(DISTINCT *) AS v',
+        'RETURN COUNT(COUNT(*)) AS v'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v bigint);
+            RAISE EXCEPTION 'accepted invalid star in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+END $count_sites$;
+
+DO $aggregate_sites$
+DECLARE
+    item record;
+    q text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('AVG(1)','DECIMAL(131091,19)'),
+        ('SUM(1)','DECIMAL(131072,0)'),
+        ('SUM(1e0)','FLOAT64'),('AVG(1e0)','FLOAT64'),
+        ('MIN(1e0)','FLOAT64'),('MAX(1e0)','FLOAT64')
+    ) t(expr,name) LOOP
+        q := 'MATCH (n:L) RETURN '||item.expr||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.aggregate_site('USE set_sites '||q,item.name,item.expr NOT LIKE 'M%'),q;
+        ASSERT pg_temp.aggregate_site('USE set_sites '||q||' GROUP BY ()',item.name,true),q;
+    END LOOP;
+END $aggregate_sites$;
+-- Optional scalar casts provide narrower source descriptors than the
+-- default integer and floating literals. Verify the limits at the site
+-- before the SQL receiver can coerce the aggregate result.
+DO $set_boundaries$
+DECLARE
+    q text;
+    item record;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('SUM(CAST(1 AS INT32))','INT64'),
+        ('SUM(CAST(1 AS INT64))','DECIMAL(131072,0)'),
+        ('AVG(CAST(1 AS INT32))','DECIMAL(131091,19)'),
+        ('AVG(CAST(1 AS REAL))','FLOAT64'),('SUM(CAST(1 AS REAL))','FLOAT64'),
+        ('MIN(CAST(1 AS REAL))','FLOAT32'),('MAX(CAST(1 AS REAL))','FLOAT32'),
+        ('MIN(CAST(1 AS DECIMAL(8,3)))','DECIMAL(8,3)'),
+        ('MAX(CAST(1 AS DECIMAL(8,3)))','DECIMAL(8,3)'),
+        ('SUM(CAST(1 AS DECIMAL(8,3)))','DECIMAL(131075,3)'),
+        ('AVG(CAST(1 AS DECIMAL(8,3)))','DECIMAL(131094,22)'),
+        ('AVG(CAST(1 AS DECIMAL(16365,16364)))','DECIMAL(147455,16383)'),
+        ('SUM(CAST(1 AS DECIMAL(16384,16383)))','DECIMAL(147455,16383)'),
+        ('AVG(CAST(1 AS DECIMAL(16384,16383)))','DECIMAL(147455,16383)')
+    ) t(expr,name) LOOP
+        q := 'MATCH (n:L) RETURN '||item.expr||' AS v GROUP BY ()';
+        ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA05'),q;
+        ASSERT pg_temp.aggregate_site('USE set_sites '||q,item.name,true),q;
+    END LOOP;
+END $set_boundaries$;
+
+DROP FUNCTION pg_temp.aggregate_site(text,text,boolean);
+
+-- §20.9 GR 3. A failing operand must be evaluated even for COUNT and
+-- even when evaluating a sort key on a single incoming row.
+DO $set_overflow$
+DECLARE
+    fn text;
+    q text;
+    term text;
+    detail text;
+    largest numeric := (repeat('9',131072)||'.'||repeat('9',16383))::numeric;
+    args gql.parameter[] := ARRAY[ROW('x',gql.pack_exact_scalar(largest))::gql.parameter];
+BEGIN
+    FOREACH fn IN ARRAY ARRAY['COUNT','MIN','MAX','SUM','AVG'] LOOP
+        q := 'RETURN '||fn||'($x+1) IS NULL AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            PERFORM FROM gql.request(q,args) t(v boolean);
+            RAISE EXCEPTION 'missed exact overflow in %',q;
+        EXCEPTION WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - numeric value out of range',q;
+        END;
+        FOREACH term IN ARRAY ARRAY[fn||'(1e308*1e308)',fn||'(DISTINCT 1e308*1e308)'] LOOP
+            FOREACH q IN ARRAY ARRAY[
+                'RETURN '||term||' IS NULL AS v',
+                'MATCH (n:L) RETURN '||term||' IS NULL AS v',
+                'RETURN EXISTS { RETURN '||term||' AS x } AS v',
+                'ORDER BY '||term||' RETURN TRUE AS v',
+                'MATCH (n:L) RETURN COUNT(*)=1 AS v ORDER BY '||term
+            ] LOOP
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id NOT IN ('GQ14','GF20')),q;
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v boolean);
+                    RAISE EXCEPTION 'missed overflowing operand in %',q;
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                    ASSERT detail='Status: error: data exception - numeric value out of range',q;
+                END;
+            END LOOP;
+            q := 'MATCH (n:Missing) RETURN '||term||' IS NULL AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+END $set_overflow$;
+
+-- §20.9 GR 7. A mandatory RETURN sees the current binding on a
+-- unit table. DISTINCT cannot change its only material input.
+DO $aggregate_endpoints$
+DECLARE
+    q text;
+    qual text;
+    r record;
+    largest numeric := (repeat('9',131072)||'.'||repeat('9',16383))::numeric;
+    tiny numeric := ('0.'||repeat('0',16382)||'1')::numeric;
+    args gql.parameter[] := ARRAY[
+        ROW('x',gql.pack_exact_scalar(largest))::gql.parameter,
+        ROW('y',gql.pack_exact_scalar(tiny))::gql.parameter];
+BEGIN
+    FOREACH qual IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+        q := format('RETURN SUM(%1$s$x) AS a,AVG(%1$s$x) AS b,
+            MIN(%1$s$y) AS c,MAX(%1$s$y) AS d,COUNT(%1$s$x) AS e,
+            AVG(%1$s$y) AS f,SUM(%1$s$y) AS g',qual);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        SELECT * INTO STRICT r FROM gql.request(q,args)
+            t(a numeric,b numeric,c numeric,d numeric,e bigint,f numeric,g numeric);
+        ASSERT r.a=largest AND r.b=largest AND r.c=tiny AND r.d=tiny AND r.e=1
+           AND r.f=tiny AND r.g=tiny AND scale(r.b)=16383 AND scale(r.f)=16383,q;
+        q := format('RETURN MIN(%1$s5e-324) AS a,MAX(%1$s1.7976931348623157e308) AS b,
+            AVG(%1$s5e-324) AS c,SUM(%1$s1.7976931348623157e308) AS d',qual);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        SELECT * INTO STRICT r FROM gql.request(q) t(a float8,b float8,c float8,d float8);
+        ASSERT r.a='5e-324'::float8 AND r.b='1.7976931348623157e308'::float8
+           AND r.a=r.c AND r.b=r.d,q;
+    END LOOP;
+END $aggregate_endpoints$;
+
+-- The unit's extremum must retain the actual property frame, including
+-- its dynamic tag. A null input leaves no surviving operand.
+DO $unit_domains$
+DECLARE
+    q text;
+BEGIN
+    PERFORM gql.request($q$INSERT (:P {v:1}),(:P {v:1e0}),(:P {v:'a\u0000b'}),(:P {v:TRUE})$q$);
+    PERFORM gql.request($q$INSERT (:P)$q$);
+    q := 'MATCH (n:P) RETURN n.v AS x,MIN(n.v) AS lo,MAX(DISTINCT n.v) AS hi';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=5 AND count(x)=4 AND
+                bool_and(gql.property_scalar_send(lo) IS NOT DISTINCT FROM gql.property_scalar_send(x)
+                     AND gql.property_scalar_send(hi) IS NOT DISTINCT FROM gql.property_scalar_send(x))
+          FROM gql.request(q) t(x gql.property_scalar,lo gql.property_scalar,hi gql.property_scalar)),q;
+    q := 'MATCH (n:L)-[e:E]->() RETURN MIN(n)=n AS a,MAX(n)=n AS b,MIN(e)=e AS c,MAX(e)=e AS d';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT a AND b AND c AND d FROM gql.request(q) t(a boolean,b boolean,c boolean,d boolean)),q;
+    q := 'OPTIONAL MATCH (n)-[e:Missing]->() RETURN MIN(n) IS NULL AS a,MAX(e) IS NULL AS b';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT a AND b FROM gql.request(q) t(a boolean,b boolean)),q;
+END $unit_domains$;
+
+-- §20.9 GR 5. A DISTINCT key does not remove NULL before its diagnostic.
+-- Each set function sees one absent property. Test one warning per row,
+-- two separate occurrences, and no warning for an unreachable expression.
+SET client_min_messages = warning;
+\set VERBOSITY sqlstate
+\echo five per-row nulls
+DO $set_warning_units$
+DECLARE
+    q text;
+BEGIN
+    q := 'MATCH (n:L) RETURN COUNT(n.x) AS c,COUNT(DISTINCT n.x) AS d,
+          MIN(n.x) AS lo,MAX(DISTINCT n.x) AS hi,COUNT(ALL n.x) AS a ORDER BY c';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT array_agg(c)=ARRAY[0,1,1]::bigint[] AND bool_and(c=d AND d=a AND
+                   (lo IS NULL)=(c=0) AND (hi IS NULL)=(c=0))
+          FROM gql.request(q) t(c bigint,d bigint,lo gql.property_scalar,hi gql.property_scalar,a bigint));
+END $set_warning_units$;
+\echo two numeric reductions
+DO $set_warning_numeric$
+BEGIN
+    ASSERT (SELECT count(v)=2 AND count(w)=2 FROM gql.request(
+        'MATCH (n:L) RETURN SUM(CASE WHEN n.x IS NOT NULL THEN 1 END) AS v,
+         AVG(CASE WHEN n.x IS NOT NULL THEN 1 END) AS w') t(v numeric,w numeric));
+END $set_warning_numeric$;
+\echo four eliminated operands including distinct
+DO $set_warnings$
+DECLARE
+    r record;
+BEGIN
+    SELECT * INTO STRICT r FROM gql.request('MATCH (n:L) RETURN
+        COUNT(n.x) AS c,COUNT(DISTINCT n.x) AS d,MIN(n.x) AS lo,MAX(DISTINCT n.x) AS hi GROUP BY ()')
+        t(c bigint,d bigint,lo gql.property_scalar,hi gql.property_scalar);
+    ASSERT r.c=2 AND r.d=1 AND r.lo IS NOT NULL AND r.hi IS NOT NULL;
+    ASSERT (SELECT count(*)=3 AND bool_and(v) FROM gql.request(
+        'MATCH (n:L) RETURN CASE WHEN TRUE THEN TRUE WHEN COUNT(n.x)=0 THEN FALSE END AS v') t(v boolean));
+END $set_warnings$;
+\echo three incoming rows and one aggregate
+DO $set_warning_rows$
+BEGIN
+    ASSERT (SELECT v=0 FROM gql.request(
+        'MATCH (n:L) RETURN COUNT(DISTINCT n.missing) AS v GROUP BY ()') t(v bigint));
+END $set_warning_rows$;
+\echo one optional fallback and one nested result
+DO $set_warning_nested$
+BEGIN
+    ASSERT (SELECT v FROM gql.request(
+        'OPTIONAL MATCH (n:Missing) RETURN MIN(n) IS NULL AS v') t(v boolean));
+    ASSERT (SELECT v FROM gql.request(
+        'RETURN EXISTS { MATCH (n:L) RETURN COUNT(n.x) AS k } AS v') t(v boolean));
+END $set_warning_nested$;
+\echo two occurrences of the same aggregate
+DO $set_warn_twice$
+BEGIN
+    ASSERT (SELECT count(*)=3 AND bool_and(v=w) FROM gql.request(
+        'MATCH (n:L) RETURN COUNT(n.x) AS v,COUNT(n.x) AS w') t(v bigint,w bigint));
+END $set_warn_twice$;
+\echo one sort key and one evaluation inside a Boolean expression
+DO $set_warn_sort$
+BEGIN
+    ASSERT (SELECT count(*)=3 FROM gql.request(
+        'MATCH (n:L) ORDER BY COUNT(n.x) RETURN TRUE AS v') t(v boolean));
+    ASSERT (SELECT count(*)=3 AND bool_and(v) FROM gql.request(
+        'MATCH (n:L) RETURN (COUNT(n.x)=1 OR n.x IS NULL) AS v') t(v boolean));
+END $set_warn_sort$;
+\echo one selected branch of a shared CASE
+DO $set_warn_shared$
+DECLARE
+    q text;
+BEGIN
+    q := 'MATCH (n:L) RETURN CASE '||repeat('WHEN FALSE THEN TRUE ',520)||
+         'WHEN COUNT(n.x)=0 THEN TRUE ELSE FALSE END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=3 AND count(*) FILTER (WHERE v)=1 FROM gql.request(q) t(v boolean)),q;
+END $set_warn_shared$;
+
+-- §§20.7 GR 2 and 20.9 GR 5. Only the reached CASE result runs its
+-- child query, whose independent RETURN can eliminate a NULL operand.
+CREATE FUNCTION pg_temp.check_case_unit_result(q text) RETURNS boolean
+LANGUAGE plpgsql AS $check$
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=3
+        AND count(*) FILTER (WHERE selected_branch AND supplied_value AND v IS TRUE)=1
+        AND count(*) FILTER (WHERE selected_branch AND NOT supplied_value AND v IS TRUE)=1
+        AND count(*) FILTER (WHERE NOT selected_branch AND NOT supplied_value AND v IS FALSE)=1
+        FROM gql.request(q) t(selected_branch boolean,supplied_value boolean,v boolean)),q;
+    RETURN true;
+END $check$;
+DO $case_unit_setup$
+BEGIN
+    PERFORM gql.request('CREATE GRAPH case_unit_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH case_unit_probe');
+    PERFORM gql.request('INSERT (:Probe {take:TRUE,present:TRUE}),
+        (:Probe {take:TRUE}),(:Probe {take:FALSE})');
+END $case_unit_setup$;
+\echo one null elimination in the selected simple CASE result
+DO $simple_case_unit_result$
+BEGIN
+    ASSERT pg_temp.check_case_unit_result($gql$
+        MATCH (n:Probe)
+        RETURN n.take IS TRUE AS selected_branch,n.present IS TRUE AS supplied_value,
+            CASE n.take WHEN TRUE THEN
+                EXISTS { RETURN MIN(CASE WHEN n.present IS TRUE THEN FALSE END) AS x }
+                ELSE FALSE END AS v
+    $gql$);
+END $simple_case_unit_result$;
+\echo one null elimination in the selected searched CASE result
+DO $searched_case_unit_result$
+BEGIN
+    ASSERT pg_temp.check_case_unit_result($gql$
+        MATCH (n:Probe)
+        RETURN n.take IS TRUE AS selected_branch,n.present IS TRUE AS supplied_value,
+            CASE WHEN n.take=TRUE THEN
+                EXISTS { RETURN MIN(CASE WHEN n.present IS TRUE THEN FALSE END) AS x }
+                ELSE FALSE END AS v
+    $gql$);
+    PERFORM gql.request('DROP GRAPH case_unit_probe SESSION CLOSE');
+END $searched_case_unit_result$;
+\set VERBOSITY default
+SET client_min_messages = error;
+
+SELECT gql.request('SESSION SET GRAPH type_resolution');
+SELECT gql.request('DROP GRAPH set_sites');
+
+-- §19.3 and §4.4.4. The same local identifier in another graph
+-- denotes a different element. OPTIONAL supplies an absent reference.
+DO $exists_graph_reference$
+BEGIN
+    PERFORM gql.request('CREATE GRAPH ref_left ANY CREATE GRAPH ref_right ANY');
+    PERFORM gql.request('USE ref_left INSERT (:Cross {k:1})-[:CrossEdge]->(:Cross {k:2})');
+    PERFORM gql.request('USE ref_right INSERT (:Cross {k:1})-[:CrossEdge]->(:Cross {k:2})');
+    PERFORM gql.request('SESSION SET GRAPH ref_left');
+
+    ASSERT (SELECT count(*)=2 AND bool_and(eq_current AND NOT eq_other AND ne_other)
+        FROM gql.request('MATCH (n:Cross) RETURN
+            EXISTS { USE CURRENT_GRAPH MATCH (m:Cross) WHERE m=n RETURN TRUE AS ok } AS eq_current,
+            EXISTS { USE ref_right { MATCH (m:Cross)
+                WHERE GRAPH_ID(m)=GRAPH_ID(n) AND m=n RETURN TRUE AS ok } } AS eq_other,
+            EXISTS { USE ref_right { MATCH (m:Cross)
+                WHERE GRAPH_ID(m)=GRAPH_ID(n) AND m<>n RETURN TRUE AS ok } } AS ne_other')
+        t(eq_current bool,eq_other bool,ne_other bool));
+    ASSERT (SELECT count(*)=1 AND bool_and(eq_current AND NOT eq_other AND ne_other)
+        FROM gql.request('MATCH ()-[e:CrossEdge]->() RETURN
+            EXISTS { USE CURRENT_GRAPH MATCH ()-[r:CrossEdge]->()
+                WHERE r=e RETURN TRUE AS ok } AS eq_current,
+            EXISTS { USE ref_right MATCH ()-[r:CrossEdge]->()
+                WHERE GRAPH_ID(r)=GRAPH_ID(e) AND r=e RETURN TRUE AS ok } AS eq_other,
+            EXISTS { USE ref_right MATCH ()-[r:CrossEdge]->()
+                WHERE GRAPH_ID(r)=GRAPH_ID(e) AND r<>e RETURN TRUE AS ok } AS ne_other')
+        t(eq_current bool,eq_other bool,ne_other bool));
+    ASSERT (SELECT NOT eq_other AND NOT ne_other FROM gql.request(
+        'OPTIONAL MATCH (n:Missing) RETURN
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE m=n RETURN TRUE AS ok } AS eq_other,
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE m<>n RETURN TRUE AS ok } AS ne_other')
+        t(eq_other bool,ne_other bool));
+
+    PERFORM gql.request('SESSION SET GRAPH type_resolution');
+    ASSERT (SELECT count(*)=2 AND bool_and(NOT eq_other AND ne_other AND left_other)
+        FROM gql.request('USE ref_left MATCH (n:Cross) RETURN
+            EXISTS { USE ref_right { MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND CASE WHEN m=n THEN TRUE ELSE FALSE END RETURN TRUE AS yes } } AS eq_other,
+            EXISTS { USE ref_right { MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND CASE WHEN m<>n THEN TRUE ELSE FALSE END RETURN TRUE AS yes } } AS ne_other,
+            EXISTS { USE ref_right { MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND NULLIF(m,n) IS NOT NULL RETURN TRUE AS yes } } AS left_other')
+        t(eq_other bool,ne_other bool,left_other bool));
+    ASSERT (SELECT count(*)=1 AND bool_and(ne_other AND left_other)
+        FROM gql.request('USE ref_left MATCH ()-[e:CrossEdge]->() RETURN
+            EXISTS { USE ref_right MATCH ()-[r:CrossEdge]->() WHERE GRAPH_ID(r)=GRAPH_ID(e)
+                AND CASE WHEN r<>e THEN TRUE ELSE FALSE END RETURN TRUE AS yes } AS ne_other,
+            EXISTS { USE ref_right MATCH ()-[r:CrossEdge]->() WHERE GRAPH_ID(r)=GRAPH_ID(e)
+                AND NULLIF(r,e) IS NOT NULL RETURN TRUE AS yes } AS left_other')
+        t(ne_other bool,left_other bool));
+
+    ASSERT (SELECT count(*)=2 AND bool_and(NOT eq_other AND first_match AND typed_other AND computed)
+        FROM gql.request('USE ref_left MATCH (n:Cross) RETURN
+            EXISTS { USE ref_right { MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND CASE m WHEN n THEN TRUE ELSE FALSE END RETURN TRUE AS yes } } AS eq_other,
+            EXISTS { USE ref_right { MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND CASE m WHEN n THEN FALSE WHEN IS NULL,m THEN TRUE WHEN <> n THEN FALSE ELSE FALSE END
+                RETURN TRUE AS yes } } AS first_match,
+            EXISTS { USE ref_right { MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND CASE m WHEN n THEN FALSE
+                    WHEN IS TYPED NODE LABEL Cross {k STRING} THEN FALSE
+                    WHEN IS TYPED NODE LABEL Cross {k INT} THEN TRUE ELSE FALSE END
+                RETURN TRUE AS yes } } AS typed_other,
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND CASE COALESCE(m,m) WHEN COALESCE(n,n) THEN FALSE WHEN m THEN TRUE ELSE FALSE END
+                RETURN TRUE AS yes } AS computed')
+        t(eq_other bool,first_match bool,typed_other bool,computed bool));
+    ASSERT (SELECT count(*)=1 AND bool_and(eq_current AND ne_other)
+        FROM gql.request('USE ref_left MATCH ()-[e:CrossEdge]->() RETURN
+            EXISTS { USE CURRENT_GRAPH MATCH ()-[r:CrossEdge]->()
+                WHERE CASE r WHEN e THEN TRUE ELSE FALSE END RETURN TRUE AS yes } AS eq_current,
+            EXISTS { USE ref_right MATCH ()-[r:CrossEdge]->() WHERE GRAPH_ID(r)=GRAPH_ID(e)
+                AND CASE r WHEN e THEN FALSE WHEN <> e THEN TRUE ELSE FALSE END RETURN TRUE AS yes } AS ne_other')
+        t(eq_current bool,ne_other bool));
+    ASSERT (SELECT NOT matched AND missing FROM gql.request(
+        'USE ref_left OPTIONAL MATCH (n:Missing) RETURN
+            EXISTS { USE ref_right MATCH (m:Cross)
+                WHERE CASE n WHEN m THEN TRUE WHEN <> m THEN TRUE ELSE FALSE END RETURN TRUE AS yes } AS matched,
+            EXISTS { USE ref_right MATCH (m:Cross)
+                WHERE CASE n WHEN m THEN FALSE WHEN IS NULL THEN TRUE ELSE FALSE END RETURN TRUE AS yes } AS missing')
+        t(matched bool,missing bool));
+
+    ASSERT (SELECT count(*)=2 AND bool_and(chosen AND NOT other_graph AND searched AND simple_case)
+        FROM gql.request('USE ref_left MATCH (n:Cross) RETURN
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND COALESCE(m,n)=m RETURN TRUE AS yes } AS chosen,
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND COALESCE(m,n)=n RETURN TRUE AS yes } AS other_graph,
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND CASE WHEN TRUE THEN m ELSE n END=m RETURN TRUE AS yes } AS searched,
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND CASE NULLIF(COALESCE(m,n),n) WHEN m THEN TRUE ELSE FALSE END
+                RETURN TRUE AS yes } AS simple_case')
+        t(chosen bool,other_graph bool,searched bool,simple_case bool));
+    ASSERT (SELECT count(*)=2 AND bool_and(fallback AND NOT missing)
+        FROM gql.request('USE ref_left MATCH (n:Cross) RETURN
+            EXISTS { USE ref_right OPTIONAL MATCH (m:Missing) FILTER COALESCE(m,n)=n
+                RETURN TRUE AS yes } AS fallback,
+            EXISTS { USE ref_right OPTIONAL MATCH (m:Missing) FILTER COALESCE(m,n)=m
+                RETURN TRUE AS yes } AS missing')
+        t(fallback bool,missing bool));
+    ASSERT (SELECT count(*)=1 AND bool_and(edge_comparison)
+        FROM gql.request('USE ref_left MATCH ()-[e:CrossEdge]->() RETURN
+            EXISTS { USE ref_right MATCH ()-[r:CrossEdge]->() WHERE GRAPH_ID(r)=GRAPH_ID(e)
+                AND CASE COALESCE(r,e) WHEN e THEN FALSE WHEN r THEN TRUE ELSE FALSE END
+                RETURN TRUE AS yes } AS edge_comparison')
+        t(edge_comparison bool));
+    ASSERT (SELECT count(*)=2 AND bool_and((less_than <> greater_than) AND less_than=at_most
+        AND greater_than=at_least AND greater_than=reverse_less AND less_than=simple_less)
+        FROM gql.request('USE ref_left MATCH (n:Cross) RETURN
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND m<n RETURN TRUE AS yes } AS lt,
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND m>n RETURN TRUE AS yes } AS gt,
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND COALESCE(m,n)<=n RETURN TRUE AS yes } AS le,
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND COALESCE(m,n)>=n RETURN TRUE AS yes } AS ge,
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND n<m RETURN TRUE AS yes } AS reverse_lt,
+            EXISTS { USE ref_right MATCH (m:Cross) WHERE GRAPH_ID(m)=GRAPH_ID(n)
+                AND CASE COALESCE(m,n) WHEN < n THEN TRUE ELSE FALSE END
+                RETURN TRUE AS yes } AS simple_lt')
+        t(less_than bool,greater_than bool,at_most bool,at_least bool,reverse_less bool,simple_less bool));
+    PERFORM gql.request('DROP GRAPH ref_left DROP GRAPH ref_right');
+END $exists_graph_reference$;
+
+-- §§19.3 GR 3 d), 20.28 GR 5 d). Compare time displacement before
+-- discarding the original clock and offset from the comparison key.
+\echo checked zoned time scalar comparisons
+DO $zoned_time_scalars$
+DECLARE
+    zone_name text;
+    literals constant text := $gql$RETURN
+        ZONED TIME '12:00:00.000001+01:00' = ZONED TIME '11:00:00.000001+00:00' AS equal_offset,
+        ZONED TIME '12:00:00.000001+01:00' <> ZONED TIME '11:00:00.000001+00:00' AS not_equal_offset,
+        ZONED TIME '23:00:00+14:00' < ZONED TIME '11:00:00+00:00' AS earlier,
+        ZONED TIME '23:30:00-01:00' = ZONED TIME '00:30:00+00:00' AS wraps,
+        ZONED TIME '00:30:00+00:00' < ZONED TIME '23:30:00-01:00' AS day_forward,
+        ZONED TIME '00:15:00+00:30' < ZONED TIME '00:00:00+00:00' AS negative_coordinate,
+        ZONED TIME '12:00:00.000001+01:00' AS retained
+    $gql$;
+    fields constant text := $gql$
+        LET rec={clock_val:ZONED TIME '12:00:00.000001+01:00', nil_tm:CAST(NULL AS ZONED TIME)}
+        RETURN rec.clock_val = ZONED TIME '11:00:00.000001+00:00' AS equal_field,
+            ZONED TIME '11:00:00.000001+00:00' <> rec.clock_val AS not_equal_field,
+            rec.clock_val < ZONED TIME '11:00:00.000002+00:00' AS earlier_field,
+            rec.nil_tm = rec.clock_val AS null_eq,
+            rec.clock_val <> rec.nil_tm AS null_ne,
+            rec.nil_tm < rec.clock_val AS null_lt,
+            rec AS image
+    $gql$;
+BEGIN
+    FOREACH zone_name IN ARRAY ARRAY['UTC','America/St_Johns'] LOOP
+        PERFORM set_config('TimeZone',zone_name,true);
+        ASSERT (SELECT equal_offset AND NOT not_equal_offset AND earlier AND NOT wraps
+                AND day_forward AND negative_coordinate AND EXTRACT(TIMEZONE FROM retained)=3600
+            FROM gql.request(literals) r(equal_offset boolean,not_equal_offset boolean,
+                earlier boolean,wraps boolean,day_forward boolean,negative_coordinate boolean,retained timetz)),
+            zone_name;
+        ASSERT (SELECT equal_field AND NOT not_equal_field AND earlier_field
+                AND null_eq IS NULL AND null_ne IS NULL AND null_lt IS NULL
+                AND image='{"clock_val":"12:00:00.000001+01:00","nil_tm":null}'::jsonb
+            FROM gql.request(fields) r(equal_field boolean,not_equal_field boolean,earlier_field boolean,
+                null_eq boolean,null_ne boolean,null_lt boolean,image jsonb)),
+            zone_name;
+    END LOOP;
+END $zoned_time_scalars$;
+
 SELECT gql.request('SESSION CLOSE');
 SELECT gql.request('DROP GRAPH type_resolution');
 DROP EXTENSION pg_gql;

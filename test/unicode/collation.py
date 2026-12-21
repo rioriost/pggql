@@ -117,20 +117,22 @@ COPY corpus FROM STDIN;
 """
 
 CHECK_ORDER = r"""
+CREATE TEMP TABLE comparisons AS
+SELECT line, lag(line) OVER seq AS previous_line,
+       framed, lag(framed) OVER seq AS previous_framed,
+       CASE WHEN weight = lag(weight) OVER seq THEN 0 ELSE -1 END AS expected,
+       gql.uca_compare(lag(framed) OVER seq, framed) AS actual
+FROM (
+    SELECT line, weight, gql.pack_property_scalar(decode(encoded, 'hex')) AS framed
+    FROM corpus
+) AS strings
+WINDOW seq AS (ORDER BY line);
+
 DO $$
 DECLARE bad record;
 BEGIN
     SELECT line, previous_line, expected, actual INTO bad
-    FROM (
-        SELECT line, lag(line) OVER seq AS previous_line,
-               CASE WHEN weight = lag(weight) OVER seq THEN 0 ELSE -1 END AS expected,
-               gql.uca_compare(lag(framed) OVER seq, framed) AS actual
-        FROM (
-            SELECT line, weight, gql.pack_property_scalar(decode(encoded, 'hex')) AS framed
-            FROM corpus
-        ) AS strings
-        WINDOW seq AS (ORDER BY line)
-    ) AS pairs
+    FROM comparisons
     WHERE previous_line IS NOT NULL AND actual IS DISTINCT FROM expected
     LIMIT 1;
     IF FOUND THEN
@@ -139,6 +141,31 @@ BEGIN
     END IF;
 END $$;
 SELECT format('CLDR @cldr@ root: %s adjacent comparisons at tertiary strength', count(*) - 1) FROM corpus;
+
+-- UTS #10 S3.10 and the conformance test procedure use identical strength.
+-- Only tertiary ties need the NFD code-point tie-break. UTF-8 byte order
+-- preserves scalar order and bytea retains U+0000. The server normalizes,
+-- so a mixed-version installation can only report the tertiary checks.
+CREATE TEMP TABLE ties AS
+SELECT line, previous_line,
+       (gql.unpack_property_scalar(gql._property_string_normalize(previous_framed, 'NFD', true))).utf8 AS lo,
+       (gql.unpack_property_scalar(gql._property_string_normalize(framed, 'NFD', true))).utf8 AS hi
+FROM comparisons
+WHERE previous_line IS NOT NULL AND actual = 0 AND unicode_version() = icu_unicode_version();
+
+DO $$
+DECLARE bad record;
+BEGIN
+    SELECT line, previous_line INTO bad FROM ties
+    WHERE (lo <= hi) IS DISTINCT FROM true
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'CLDR identical order mismatch at lines % and %', bad.previous_line, bad.line;
+    END IF;
+END $$;
+SELECT format('CLDR @cldr@ identical: %s adjacent comparisons, %s tertiary ties, %s NFD differences',
+              (SELECT count(previous_line) FROM comparisons), count(*), count(*) FILTER (WHERE lo < hi))
+FROM ties HAVING unicode_version() = icu_unicode_version();
 
 CREATE TEMP TABLE canonical (line integer, source text, nfc text, nfd text, nfkc text, nfkd text);
 COPY canonical FROM STDIN;

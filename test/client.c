@@ -1,0 +1,558 @@
+/* SPDX-License-Identifier: MIT */
+/* Exercise the public libpq adapter against a private TAP cluster. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include "../src/pggql_client.h"
+
+static void
+check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		fprintf(stderr, "client check failed: %s\n", what);
+		exit(1);
+	}
+}
+
+static PGresult *
+execute(PGconn *conn, const char *sql)
+{
+	PGresult   *res = PQexec(conn, sql);
+
+	check(PQresultStatus(res) == PGRES_COMMAND_OK ||
+		  PQresultStatus(res) == PGRES_TUPLES_OK, PQerrorMessage(conn));
+	return res;
+}
+
+static void
+expect(PGconn *conn, PGresult *res, bool commit, const char *code, const char *description)
+{
+	PggqlClientStatus status = pggql_client_status(conn, res, commit);
+
+	if (code)
+	{
+		check(status.code && strcmp(status.code, code) == 0, code);
+		check(strlen(status.code) == 5 && strspn(status.code, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") == 5,
+			  "invalid GQLSTATUS spelling");
+		check(strchr("01234ABCDEFGH", status.code[0]) != NULL &&
+			  (strchr("01234ABCDEFGH", status.code[2]) != NULL) == (strcmp(status.code, "40PGA") != 0),
+			  "invalid GQLSTATUS code range");
+		check(status.description && strcmp(status.description, description) == 0, description);
+	}
+	else
+		check(!status.code && !status.description, "unexpected override");
+	PQclear(res);
+}
+
+typedef struct Notices
+{
+	int			warnings;
+	int			truncations;
+	int			completions;
+	char		code[6];
+} Notices;
+
+static void
+receive_notice(void *arg, const PGresult *notice)
+{
+	Notices    *seen = arg;
+	const char *severity = PQresultErrorField(notice, PG_DIAG_SEVERITY_NONLOCALIZED);
+	const char *message = PQresultErrorField(notice, PG_DIAG_MESSAGE_PRIMARY);
+	const char *code = PQresultErrorField(notice, PG_DIAG_SQLSTATE);
+
+	if (severity && strcmp(severity, "WARNING") == 0)
+	{
+		const char *detail = PQresultErrorField(notice, PG_DIAG_MESSAGE_DETAIL);
+
+		if (code && strcmp(code, "01004") == 0)
+		{
+			check(detail && strcmp(detail, "Status: warn: string data, right truncation") == 0,
+				  "missing CAST warning detail");
+			seen->truncations++;
+			return;
+		}
+		check(code && strcmp(code, "01G03") == 0, "missing graph warning code");
+		check(message && strstr(message, "warning_missing"), "wrong warning source");
+		check(detail && strcmp(detail, "Status: warn: graph does not exist") == 0,
+			  "missing warning detail");
+		seen->warnings++;
+	}
+	else if (message && strcmp(message, "GQL request completion") == 0)
+	{
+		check(code && strlen(code) == 5, "missing completion code");
+		memcpy(seen->code, code, sizeof(seen->code));
+		seen->completions++;
+	}
+}
+
+/* §§4.7.3 and 4.9.3. This profile retains the first exception raised.
+ * Multiple invalid operands need not all be evaluated (UA002). Failed
+ * requests publish no terminal success notice and no partial rows. */
+static void
+request_outcomes(PGconn *conn, Notices *seen)
+{
+	static const struct
+	{
+		const char *sql;
+		const char *state;
+		const char *detail;
+	} failures[] = {
+		{"SELECT * FROM gql.request('RETURN $miss_a + $miss_b AS v') AS t(v numeric)",
+			"42000", "Status: error: syntax error or access rule violation"},
+		{"SELECT * FROM gql.request('RETURN 1/0 AS v, 2/0 AS w') AS t(v numeric, w numeric)",
+			"22012", "Status: error: data exception - division by zero"},
+		{"SELECT * FROM gql.request('RETURN CAST(''t'' AS BOOLEAN) AS v') AS t(v boolean)",
+			"22018", "Status: error: data exception - invalid character value for cast"},
+		{"SELECT * FROM gql.request('RETURN CAST(TRUE AS STRING(2)) AS v') AS t(v text)",
+			"22001", "Status: error: data exception - string data, right truncation"}
+	};
+	PGresult   *res;
+	int			start = seen->completions;
+	Oid			carrier;
+
+	for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); i++)
+	{
+		const char *state;
+		const char *detail;
+
+		res = PQexec(conn, failures[i].sql);
+		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+		detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
+		check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && detail &&
+			  strcmp(state, failures[i].state) == 0 && strcmp(detail, failures[i].detail) == 0,
+			  PQerrorMessage(conn));
+		check(PQtransactionStatus(conn) == PQTRANS_IDLE && PQntuples(res) == 0 &&
+			  seen->completions == start, "failed outcome exposed a result or completion");
+		expect(conn, res, false, NULL, NULL);
+	}
+	res = execute(conn, "SELECT v FROM gql.request('USE warning_saved MATCH (:Missing) "
+				  "RETURN TRUE AS v') AS t(v boolean)");
+	check(PQntuples(res) == 0 && PQnfields(res) == 1 && PQftype(res, 0) != 0 &&
+		  seen->completions == start + 1 && strcmp(seen->code, "02000") == 0,
+		  "missing typed empty result");
+	carrier = PQftype(res, 0);
+	PQclear(res);
+	res = execute(conn, "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+	check(PQntuples(res) == 1 && PQnfields(res) == 1 && PQftype(res, 0) == carrier &&
+		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 && seen->completions == start + 2 &&
+		  strcmp(seen->code, "00000") == 0, "wrong typed populated result");
+	PQclear(res);
+}
+
+/* §4.9.3. Test the wire order after catalog preflight has succeeded.
+ * Keep the notice receiver alive for this connection's entire lifetime. */
+static void
+warning_then_error(PGconn *conn)
+{
+	Notices		seen = {0};
+	PGresult   *res;
+	const char *state;
+	const char *message;
+
+	PQclear(execute(conn, "SET client_min_messages = notice;"
+					"SELECT gql.request('CREATE GRAPH warning_saved ANY');"
+					"SELECT gql.request('USE warning_saved INSERT (:Keep {n:42})');"
+					"CREATE TEMP TABLE saved AS SELECT 'warning_saved._graph'::regclass::oid AS id"));
+	PQsetNoticeReceiver(conn, receive_notice, &seen);
+	res = PQexec(conn, "SELECT gql.request('DROP GRAPH IF EXISTS warning_missing "
+				 "DROP GRAPH warning_saved CREATE GRAPH warning_first ANY "
+				 "CREATE GRAPH warning_victim ANY CREATE GRAPH warning_after ANY')");
+	check(seen.warnings == 1 && seen.completions == 0, "expected just the earlier 01G03");
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQtransactionStatus(conn) == PQTRANS_IDLE,
+		  "expected failed request and automatic rollback");
+	state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+	message = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
+	check(state && strcmp(state, "42501") == 0 && message &&
+		  strcmp(message, "denied after graph warning") == 0, PQerrorMessage(conn));
+	expect(conn, res, false, "42000", "error: syntax error or access rule violation");
+	res = execute(conn, "SELECT is_called AND last_value = 2 AND "
+				  "id = 'warning_saved._graph'::regclass::oid AND NOT EXISTS "
+				  "(SELECT FROM gql.graphs WHERE graph_name IN "
+				  "('warning_first','warning_victim','warning_after')) FROM warning_steps, saved");
+	check(strcmp(PQgetvalue(res, 0, 0), "t") == 0, "exception did not stop and restore DDL");
+	PQclear(res);
+	res = execute(conn, "SELECT ok FROM gql.request('USE warning_saved MATCH (p:Keep) "
+				  "RETURN p.n=42 AS ok') AS t(ok boolean)");
+	check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0, "lost graph data");
+	PQclear(res);
+	check(seen.warnings == 1 && seen.completions == 1 && strcmp(seen.code, "00000") == 0,
+		  "warning leaked into the next request");
+	request_outcomes(conn, &seen);
+	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH warning_saved')"));
+	check(seen.warnings == 1 && seen.completions == 4 && strcmp(seen.code, "00001") == 0,
+		  "wrong omitted-result status");
+	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH IF EXISTS warning_missing')"));
+	check(seen.warnings == 2 && seen.completions == 5 && strcmp(seen.code, "01G03") == 0,
+		  "missing warning completion on successful request");
+	check(seen.truncations == 0, "unexpected truncation before CAST");
+	res = execute(conn, "SELECT v FROM gql.request('RETURN CAST(''test'' AS STRING(2)) AS v') AS t(v text)");
+	check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "te") == 0 &&
+		  seen.truncations == 1 && seen.completions == 6 && strcmp(seen.code, "01004") == 0,
+		  "wrong truncated value or warning completion");
+	PQclear(res);
+	PQfinish(conn);
+}
+
+/* §4.6.3. Establish an old snapshot without taking a relation lock that
+ * would prevent the other session from replacing the graph. */
+static void
+stale_graph(const char *dsn, PGconn *conn)
+{
+	const char *begin[] = {
+		"BEGIN ISOLATION LEVEL REPEATABLE READ",
+		"BEGIN ISOLATION LEVEL SERIALIZABLE"
+	};
+	const char *replace = "SELECT gql.request('CREATE OR REPLACE GRAPH rr_open ANY')";
+	const char *request[] = {
+		"SELECT count(*) FROM gql.request('USE rr_open MATCH (n) RETURN n') AS r(n gql.typed_node_value)",
+		"SELECT gql.request('DROP GRAPH rr_open')",
+		replace
+	};
+	const char *corrupt[] = {
+		"DELETE FROM rr_open._graph",
+		"UPDATE rr_open._graph SET format = 'native-v2'",
+		"INSERT INTO rr_open._graph (format) VALUES ('native-v2')"
+	};
+	PGconn	   *peer = PQconnectdb(dsn);
+	PGresult   *res;
+	const char *state;
+
+	check(PQstatus(peer) == CONNECTION_OK, PQerrorMessage(peer));
+	PQclear(execute(peer, "SET lock_timeout = '5s'; SET client_min_messages = warning"));
+	PQclear(execute(conn, "SELECT gql.request('CREATE GRAPH rr_open ANY')"));
+	for (size_t i = 0; i < sizeof(begin) / sizeof(begin[0]); i++)
+		for (size_t j = 0; j < sizeof(request) / sizeof(request[0]); j++)
+		{
+			PQclear(execute(conn, begin[i]));
+			PQclear(execute(conn, "SELECT pg_current_snapshot()"));
+			PQclear(execute(peer, replace));
+			res = PQexec(conn, request[j]);
+			state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && state &&
+				  strcmp(state, "40001") == 0 && PQtransactionStatus(conn) == PQTRANS_INERROR,
+				  PQerrorMessage(conn));
+			expect(conn, res, false, "40000", "error: transaction rollback");
+			PQclear(execute(conn, "ROLLBACK"));
+			expect(conn, execute(conn, request[0]), false, NULL, NULL);
+		}
+
+	/* An aborted replacement leaves the old graph usable. */
+	PQclear(execute(conn, begin[0]));
+	PQclear(execute(conn, "SELECT pg_current_snapshot()"));
+	PQclear(execute(peer, "BEGIN"));
+	PQclear(execute(peer, replace));
+	PQclear(execute(peer, "ROLLBACK"));
+	expect(conn, execute(conn, request[0]), false, NULL, NULL);
+	PQclear(execute(conn, "COMMIT"));
+
+	/* A broken format must remain a storage error, even when the broken
+	 * relation itself is newer than the snapshot. */
+	for (size_t i = 0; i < sizeof(corrupt) / sizeof(corrupt[0]); i++)
+		for (size_t j = 0; j < sizeof(request) / sizeof(request[0]); j++)
+		{
+			PQclear(execute(conn, begin[0]));
+			PQclear(execute(conn, "SELECT pg_current_snapshot()"));
+			PQclear(execute(peer, "BEGIN"));
+			PQclear(execute(peer, replace));
+			PQclear(execute(peer, corrupt[i]));
+			PQclear(execute(peer, "COMMIT"));
+			res = PQexec(conn, request[j]);
+			state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && state &&
+				  strcmp(state, "55000") == 0, PQerrorMessage(conn));
+			expect(conn, res, false, NULL, NULL);
+			PQclear(execute(conn, "ROLLBACK"));
+			res = PQexec(conn, request[j]);
+			state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && state &&
+				  strcmp(state, "55000") == 0, PQerrorMessage(conn));
+			expect(conn, res, false, NULL, NULL);
+			PQclear(execute(peer, "DELETE FROM rr_open._graph; INSERT INTO rr_open._graph DEFAULT VALUES"));
+		}
+	PQfinish(peer);
+	expect(conn, execute(conn, request[1]), false, NULL, NULL);
+	puts("catalog snapshot");
+}
+
+/* §4.9.3. A host integrity failure during a GQL write selects the
+ * transaction rollback condition and retains the underlying SQLSTATE. */
+static void
+transaction_integrity_rollback(PGconn *conn)
+{
+	PGresult   *res;
+	const char *state;
+
+	PQclear(execute(conn, "BEGIN; SELECT gql.request('CREATE GRAPH rollback_probe ANY');"
+					"SELECT gql.request('SESSION SET GRAPH rollback_probe');"
+					"CREATE FUNCTION pg_temp.reject_integrity() RETURNS trigger LANGUAGE plpgsql AS $$"
+					" BEGIN RAISE SQLSTATE '40002' USING MESSAGE = 'test transaction integrity'; END $$;"
+					"CREATE TRIGGER reject_integrity BEFORE INSERT ON rollback_probe.nodes "
+					"FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_integrity()"));
+	res = PQexec(conn, "SELECT gql.request('INSERT (:Probe)')");
+	state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, "40002") == 0 &&
+		  PQtransactionStatus(conn) == PQTRANS_INERROR, PQerrorMessage(conn));
+	expect(conn, res, false, "40000", "error: transaction rollback");
+	PQclear(execute(conn, "ROLLBACK"));
+	res = execute(conn, "SELECT to_regnamespace('rollback_probe') IS NULL AND v "
+					"FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+	check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0,
+		  "integrity rollback retained changes or prevented the next request");
+	PQclear(res);
+	PQclear(execute(conn, "SELECT gql.request('SESSION CLOSE')"));
+	puts("transaction integrity rollback");
+}
+
+/* §§4.6.4 and 8.4. An error while committing is not a failed request,
+ * even for SQLSTATEs which have specific mappings on the request path. */
+static void
+commit_priority(PGconn *conn)
+{
+	const char *codes[] = {"42501", "40001", "40002"};
+	PGresult   *res;
+
+	PQclear(execute(conn, "CREATE TEMP TABLE commit_probe (code text);"
+					"CREATE FUNCTION pg_temp.reject_probe() RETURNS trigger LANGUAGE plpgsql AS $$"
+					" BEGIN RAISE EXCEPTION USING ERRCODE = NEW.code, MESSAGE = 'deferred host error'; END $$;"
+					"CREATE CONSTRAINT TRIGGER reject_probe AFTER INSERT ON commit_probe "
+					"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_probe()"));
+	for (size_t i = 0; i < sizeof(codes) / sizeof(codes[0]); i++)
+	{
+		const char *state;
+
+		PQclear(execute(conn, "BEGIN; SELECT gql.request('CREATE GRAPH priority_probe ANY')"));
+		res = PQexecParams(conn, "INSERT INTO commit_probe VALUES ($1)", 1, NULL, &codes[i],
+						   NULL, NULL, 0);
+		check(PQresultStatus(res) == PGRES_COMMAND_OK, PQerrorMessage(conn));
+		PQclear(res);
+		res = PQexec(conn, "COMMIT");
+		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+		check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, codes[i]) == 0 &&
+			  PQtransactionStatus(conn) == PQTRANS_IDLE, PQerrorMessage(conn));
+		expect(conn, res, true, "40PGA", "error: transaction rollback - commit failed");
+		res = execute(conn, "SELECT to_regnamespace('priority_probe') IS NULL AND "
+					  "NOT EXISTS (SELECT FROM commit_probe) AND v "
+					  "FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+		check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0,
+			  "failed commit retained changes or blocked the next request");
+		PQclear(res);
+	}
+	puts("commit priority");
+}
+
+static void
+interrupted(const char *dsn, PGconn *control, bool commit)
+{
+	PGconn	   *conn = PQconnectdb(dsn);
+	char		sql[256];
+	PGresult   *res;
+	int			pid;
+	int			i;
+
+	check(PQstatus(conn) == CONNECTION_OK, PQerrorMessage(conn));
+	pid = PQbackendPID(conn);
+	PQclear(execute(control, "SELECT pg_advisory_lock(80193)"));
+	PQclear(execute(conn, "BEGIN"));
+	if (commit)
+	{
+		PQclear(execute(conn, "SELECT gql.request('CREATE GRAPH commit_lost ANY');"
+						"INSERT INTO gated VALUES (1)"));
+	}
+	check(PQsendQueryParams(conn, commit ? "COMMIT" :
+			"SELECT gql.request('CREATE GRAPH request_lost ANY')",
+			0, NULL, NULL, NULL, NULL, 0) == 1, PQerrorMessage(conn));
+
+	/* Wait for the event trigger (request) or the deferred trigger (commit).
+	 * A sleep alone cannot establish which operation lost the connection. */
+	snprintf(sql, sizeof(sql), "SELECT pg_backend_pid() = ANY(pg_blocking_pids(%d))", pid);
+	for (i = 0; i < 500; i++)
+	{
+		bool		ready;
+
+		res = execute(control, sql);
+		ready = strcmp(PQgetvalue(res, 0, 0), "t") == 0;
+		PQclear(res);
+		if (ready)
+			break;
+		usleep(10000);
+	}
+	check(i < 500, "client did not reach the intended lock");
+	snprintf(sql, sizeof(sql), "SELECT pg_terminate_backend(%d,5000)", pid);
+	res = execute(control, sql);
+	check(strcmp(PQgetvalue(res, 0, 0), "t") == 0, "interrupt backend");
+	PQclear(res);
+	res = PQgetResult(conn);
+	for (;;)
+	{
+		PGresult   *more = PQgetResult(conn);
+
+		if (!more)
+			break;
+		PQclear(res);
+		res = more;
+	}
+	check(PQstatus(conn) == CONNECTION_BAD, "connection still open");
+	if (commit)
+		expect(conn, res, true, "08007", "error: connection exception - transaction resolution unknown");
+	else
+		expect(conn, res, false, "40003", "error: transaction rollback - statement completion unknown");
+	PQfinish(conn);
+	PQclear(execute(control, "SELECT pg_advisory_unlock(80193)"));
+	/* This particular interruption was before publication. The disconnected
+	 * client must not infer that fact from the transport error. */
+	res = execute(control, "SELECT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name IN "
+				  "('commit_lost','request_lost')) AND NOT EXISTS (SELECT FROM gated)");
+	check(strcmp(PQgetvalue(res, 0, 0), "t") == 0, "lost changes leaked");
+	PQclear(res);
+	puts(commit ? "commit interrupted" : "request interrupted");
+}
+
+/* §4.8.2. A sequence counts actual evaluations even when the SQL
+ * transaction rolls back. Observe each terminal status on the wire. */
+static void
+single_dispatch(const char *conninfo)
+{
+	PGconn	   *conn = PQconnectdb(conninfo);
+	Notices		seen = {0};
+	PGresult   *res;
+
+	check(PQstatus(conn) == CONNECTION_OK, PQerrorMessage(conn));
+	PQsetNoticeReceiver(conn, receive_notice, &seen);
+	PQclear(execute(conn, "SELECT gql.request('CREATE GRAPH once_only ANY')"));
+	check(seen.completions == 1 && strcmp(seen.code, "00001") == 0, "catalog completion");
+	PQclear(execute(conn, "CREATE TEMP SEQUENCE attempts;"
+					"CREATE FUNCTION pg_temp.count_writes() RETURNS trigger AS $$ "
+					"BEGIN IF nextval('pg_temp.attempts') = 3 THEN "
+					"RAISE SQLSTATE 'P0099' USING MESSAGE='third attempt'; END IF; "
+					"RETURN NEW; END $$ LANGUAGE plpgsql;"
+					"CREATE TRIGGER count_writes BEFORE INSERT ON once_only.nodes "
+					"FOR EACH ROW EXECUTE FUNCTION pg_temp.count_writes()"));
+	PQclear(execute(conn, "SELECT gql.request('SESSION SET GRAPH once_only')"));
+	check(seen.completions == 2 && strcmp(seen.code, "00001") == 0, "session completion");
+	PQclear(execute(conn, "SELECT gql.request('INSERT (:N)')"));
+	check(seen.completions == 3 && strcmp(seen.code, "00001") == 0, "write completion");
+	res = PQexec(conn, "SELECT gql.request('INSERT (:N),(:N)')");
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && seen.completions == 3 &&
+		  PQresultErrorField(res, PG_DIAG_SQLSTATE) &&
+		  strcmp(PQresultErrorField(res, PG_DIAG_SQLSTATE), "P0099") == 0,
+		  "a failed write must preserve the exception and skip completion");
+	PQclear(res);
+	res = execute(conn, "SELECT last_value=3 AND (SELECT count(*)=1 FROM once_only.nodes) "
+				  "FROM pg_temp.attempts");
+	check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0,
+		  "unexpected statement execution count or partial write");
+	PQclear(res);
+	res = execute(conn, "SELECT v FROM gql.request('MATCH (n:N) RETURN TRUE AS x NEXT RETURN x AS v') "
+				  "AS t(v boolean)");
+	check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0 &&
+		  seen.completions == 4 && strcmp(seen.code, "00000") == 0, "nested execution completion");
+	PQclear(res);
+	PQclear(execute(conn, "DROP TRIGGER count_writes ON once_only.nodes;"
+					"SELECT gql.request('DROP GRAPH once_only SESSION CLOSE')"));
+	check(seen.completions == 5 && strcmp(seen.code, "00001") == 0, "catalog close completion");
+	PQfinish(conn);
+}
+
+/* §4.9.3. A real PostgreSQL deadlock aborts a transaction and must
+ * reach the client as a transaction rollback condition. */
+static void
+deadlock_rollback(const char *dsn, PGconn *conn)
+{
+	PGconn	   *peer = PQconnectdb(dsn);
+	PGconn	   *sessions[] = {conn, peer};
+	int			aborted = 0;
+
+	check(PQstatus(peer) == CONNECTION_OK, PQerrorMessage(peer));
+	for (int i = 0; i < 2; i++)
+		PQclear(execute(sessions[i], "BEGIN; SET LOCAL deadlock_timeout = '100ms'; "
+						"SET LOCAL lock_timeout = '5s'"));
+	PQclear(execute(conn, "SELECT pg_advisory_xact_lock(39485, 1)"));
+	PQclear(execute(peer, "SELECT pg_advisory_xact_lock(39485, 2)"));
+
+	check(PQsendQuery(conn, "SELECT pg_advisory_xact_lock(39485, 2)") == 1, PQerrorMessage(conn));
+	check(PQsendQuery(peer, "SELECT pg_advisory_xact_lock(39485, 1)") == 1, PQerrorMessage(peer));
+	for (int i = 0; i < 2; i++)
+	{
+		PGresult   *res = PQgetResult(sessions[i]);
+
+		check(res != NULL, "deadlock request must return a result");
+		if (PQresultStatus(res) == PGRES_FATAL_ERROR)
+		{
+			const char *state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+
+			check(state && strcmp(state, "40P01") == 0, PQerrorMessage(sessions[i]));
+			expect(sessions[i], res, false, "40000", "error: transaction rollback");
+			aborted++;
+		}
+		else
+		{
+			check(PQresultStatus(res) == PGRES_TUPLES_OK, PQerrorMessage(sessions[i]));
+			expect(sessions[i], res, false, NULL, NULL);
+		}
+		check(PQgetResult(sessions[i]) == NULL, "unexpected second deadlock result");
+	}
+	check(aborted == 1, "expected exactly one deadlock victim");
+	for (int i = 0; i < 2; i++)
+		PQclear(execute(sessions[i], "ROLLBACK"));
+	PQfinish(peer);
+}
+
+int
+main(int argc, char **argv)
+{
+	PGconn	   *conn;
+	PGresult   *res;
+	const char *failed = "error: transaction rollback - commit failed";
+
+	check(argc == 2 || (argc == 3 && strcmp(argv[2], "--warning") == 0), "expected a connection string");
+	conn = PQconnectdb(argv[1]);
+	check(PQstatus(conn) == CONNECTION_OK, PQerrorMessage(conn));
+	if (argc == 3)
+	{
+		warning_then_error(conn);
+		return 0;
+	}
+	PQclear(execute(conn, "BEGIN; SELECT gql.request('CREATE GRAPH original ANY')"));
+	expect(conn, execute(conn, "COMMIT"), true, NULL, NULL);
+	PQclear(execute(conn, "CREATE TEMP TABLE saved AS SELECT 'original._graph'::regclass::oid AS id;"
+					"CREATE TEMP TABLE parent(id integer PRIMARY KEY);"
+					"CREATE TEMP TABLE child(id integer REFERENCES parent DEFERRABLE INITIALLY DEFERRED)"));
+	PQclear(execute(conn, "BEGIN; INSERT INTO child VALUES (1);"
+					"SELECT gql.request('CREATE OR REPLACE GRAPH original ANY')"));
+	res = PQexec(conn, "COMMIT");
+	check(PQtransactionStatus(conn) == PQTRANS_IDLE && PQresultStatus(res) == PGRES_FATAL_ERROR,
+		  "expected deferred failure");
+	check(PQresultErrorField(res, PG_DIAG_SQLSTATE) &&
+		  strcmp(PQresultErrorField(res, PG_DIAG_SQLSTATE), "23503") == 0, "raw SQLSTATE");
+	expect(conn, res, true, "40PGA", failed);
+	res = execute(conn, "SELECT id = 'original._graph'::regclass::oid AND NOT EXISTS (SELECT FROM child) FROM saved");
+	check(strcmp(PQgetvalue(res, 0, 0), "t") == 0, "identity not restored");
+	PQclear(res);
+	puts("deferred failure");
+	PQclear(execute(conn, "BEGIN"));
+	res = PQexec(conn, "SELECT gql.request('DROP GRAPH absent')");
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR, "request did not fail");
+	expect(conn, res, false, NULL, NULL);
+	expect(conn, execute(conn, "COMMIT"), true, "40PGA", failed);
+	expect(conn, execute(conn, "SELECT gql.request('DROP GRAPH original')"), false, NULL, NULL);
+	puts("aborted and recovered");
+
+	PQclear(execute(conn, "SET SESSION AUTHORIZATION limited_client"));
+	res = PQexec(conn, "SELECT gql.request('CREATE GRAPH denied ANY')");
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR &&
+		  PQresultErrorField(res, PG_DIAG_SQLSTATE) &&
+		  strcmp(PQresultErrorField(res, PG_DIAG_SQLSTATE), "42501") == 0, PQerrorMessage(conn));
+	expect(conn, res, false, "42000", "error: syntax error or access rule violation");
+	PQclear(execute(conn, "RESET SESSION AUTHORIZATION"));
+	puts("access denied");
+	single_dispatch(argv[1]);
+	transaction_integrity_rollback(conn);
+	commit_priority(conn);
+	stale_graph(argv[1], conn);
+	deadlock_rollback(argv[1], conn);
+	interrupted(argv[1], conn, false);
+	interrupted(argv[1], conn, true);
+	PQfinish(conn);
+	return 0;
+}

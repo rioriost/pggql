@@ -1,0 +1,10 @@
+-- SPDX-License-Identifier: MIT
+\set ECHO none
+binding column order checked
+fixed RETURN heading checked
+fixed RETURN nullability checked
+fixed STRING nullability checked
+optional MATCH row membership checked
+child RETURN heading checked
+fixed RETURN row membership checked
+fixed value expression types checked

@@ -42,6 +42,21 @@
 #include "utils/varlena.h"
 
 #include "query.h"
+#include "character_domain.h"
+#include "count_domain.h"
+#include "decimal_domain.h"
+#include "assignment_domain.h"
+#include "assignment_check.h"
+#include "assignment_retry.h"
+#include "property_checks.h"
+#include "jsonb_comparison.h"
+#include "assignment_word.h"
+#include "assignment_inputs.h"
+#include "byte_assignment.h"
+#include "truth_domain.h"
+#include "utf8_domain.h"
+#include "character_assignment.h"
+#include "property_types.h"
 
 PG_FUNCTION_INFO_V1(pg_gql_cast_property);
 PG_FUNCTION_INFO_V1(pg_gql_cure_property);
@@ -96,6 +111,8 @@ PG_FUNCTION_INFO_V1(pg_gql_eval_unit_jsonb);
 PG_FUNCTION_INFO_V1(pg_gql_eval_scalar_prefix);
 PG_FUNCTION_INFO_V1(pg_gql_eval_unit_scalar_prefix);
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_numeric);
+PG_FUNCTION_INFO_V1(pg_gql_numeric_cast_value);
+PG_FUNCTION_INFO_V1(pg_gql_unsigned_numeric_cast_value);
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_float);
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_sign);
 PG_FUNCTION_INFO_V1(pg_gql_jsonb_exact_scalar);
@@ -131,64 +148,22 @@ typedef enum GqlPropertyStatus
 	GQL_PROPERTY_OUT_OF_RANGE
 } GqlPropertyStatus;
 
-static const struct
-{
-	Oid			type;
-	const char *gql;
-	const char *sql;
-} property_types[] = {
-	{BOOLOID, "BOOLEAN", "bool"},
-	{INT4OID, "INTEGER", "int4"},
-	{INT8OID, "BIGINT", "int8"},
-	{NUMERICOID, "DECIMAL", "numeric"},
-	{FLOAT8OID, "FLOAT", "float8"},
-	{TEXTOID, "STRING", "text"},
-	{BOOLOID, "BOOL", "bool"},
-	{INT4OID, "INT", "int4"},
-	{INT4OID, "INT32", "int4"},
-	{INT4OID, "INTEGER32", "int4"},
-	{INT8OID, "INT64", "int8"},
-	{INT8OID, "INTEGER64", "int8"},
-	{NUMERICOID, "DEC", "numeric"},
-	{FLOAT8OID, "REAL", "float8"},
-	{FLOAT8OID, "DOUBLE", "float8"},
-	{FLOAT8OID, "FLOAT64", "float8"},
-	{TEXTOID, "VARCHAR", "text"},
-	{INT4OID, "INT16", "int4"},
-	{INT4OID, "INTEGER16", "int4"},
-	{INT4OID, "SMALLINT", "int4"},
-	{FLOAT8OID, "FLOAT32", "float8"},
-	{TEXTOID, "CHAR", "text"},
-	{BYTEAOID, "BYTES", "bytea"},
-	{BYTEAOID, "BYTEA", "bytea"},
-	{DATEOID, "DATE", "date"},
-	{TIMEOID, "TIME", "time"},
-	{TIMETZOID, "TIMETZ", "timetz"},
-	{TIMESTAMPOID, "TIMESTAMP", "timestamp"},
-	{TIMESTAMPTZOID, "TIMESTAMPTZ", "timestamptz"},
-	{INTERVALOID, "DURATION", "interval"}
-};
+static int numeric_compare_integer(Numeric number, int32 value);
 
-Oid
-gql_property_type(const char *name)
+/* §4.16.5.2, IA005/IA006. The direct expression path (JSONB numbers)
+ * and the compiled path (property frames) must round the same decimal
+ * once at binary64 precision. Do not expose the source in diagnostics.
+ * Implicit casts accept a rounded finite endpoint. Strict assignment
+ * and arithmetic additionally check the original magnitude below. */
+static bool
+implicit_binary64(Numeric exact, float8 *result)
 {
-	for (int i = 0; i < lengthof(property_types); i++)
-		if (pg_strcasecmp(name, property_types[i].gql) == 0)
-			return property_types[i].type;
-	return InvalidOid;
-}
-
-const char *
-gql_property_sql_type(Oid type)
-{
-	for (int i = 0; i < lengthof(property_types); i++)
-		if (type == property_types[i].type)
-			return property_types[i].sql;
-	return NULL;
+	*result = DatumGetFloat8(DirectFunctionCall1(numeric_float8_no_overflow, NumericGetDatum(exact)));
+	return isfinite(*result) && (*result != 0 || numeric_compare_integer(exact, 0) == 0);
 }
 
 static GqlPropertyStatus
-convert_property(Jsonb *value, Oid type, Datum *result)
+convert_property(Jsonb *value, Oid type, Datum *result, bool explicit_request)
 {
 	/*
 	 * Convert a scalar Jsonb property value into the target PostgreSQL type
@@ -203,6 +178,40 @@ convert_property(Jsonb *value, Oid type, Datum *result)
 		return GQL_PROPERTY_TYPE_MISMATCH;
 	if (scalar.type == jbvNull)
 		return GQL_PROPERTY_NULL;
+	/* §20.8 GR 4 j v and q. An explicit request CAST may cross
+	 * the Boolean/string boundary. Ordinary operand checks and
+	 * IS TYPED must never parse a string as a Boolean. */
+	if (explicit_request && scalar.type == jbvBool && type == TEXTOID)
+	{
+		*result = CStringGetTextDatum(scalar.val.boolean ? "TRUE" : "FALSE");
+		return GQL_PROPERTY_OK;
+	}
+	if (explicit_request && scalar.type == jbvString && type == BOOLOID)
+	{
+		const char *s = scalar.val.string.val;
+		int			len = scalar.val.string.len;
+
+		/* IV023 is U+0020. Accept complete GQL literals only. */
+		while (len && *s == ' ')
+		{
+			s++;
+			len--;
+		}
+		while (len && s[len - 1] == ' ')
+			len--;
+		if (len == 4 && !pg_strncasecmp(s, "TRUE", 4))
+			*result = BoolGetDatum(true);
+		else if (len == 5 && !pg_strncasecmp(s, "FALSE", 5))
+			*result = BoolGetDatum(false);
+		else if (len == 7 && !pg_strncasecmp(s, "UNKNOWN", 7))
+			return GQL_PROPERTY_NULL;
+		else
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_CHARACTER_VALUE_FOR_CAST),
+					 errmsg("invalid character value for GQL Boolean cast"),
+					 gql_status_detail(ERRCODE_INVALID_CHARACTER_VALUE_FOR_CAST)));
+		return GQL_PROPERTY_OK;
+	}
 	if (scalar.type == jbvBool && type == BOOLOID)
 	{
 		if (result != NULL)
@@ -269,13 +278,9 @@ convert_property(Jsonb *value, Oid type, Datum *result)
 		}
 		if (type == FLOAT8OID)
 		{
-			ErrorSaveContext escontext = {.type = T_ErrorSaveContext};
-			char	   *decimal = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(number)));
-			float8		converted = float8in_internal(decimal, NULL, "double precision", decimal,
-													  (Node *) &escontext);
+			float8		converted;
 
-			pfree(decimal);
-			if (escontext.error_occurred || !isfinite(converted))
+			if (!implicit_binary64(number, &converted))
 				return GQL_PROPERTY_OUT_OF_RANGE;
 			if (result != NULL)
 				*result = Float8GetDatum(converted);
@@ -347,7 +352,7 @@ cast_property(Jsonb *value, Oid type, bool *isnull, int type_sqlstate, bool requ
 			(JsonbExtractScalar(&value->root, &scalar) && scalar.type == jbvNull);
 		return *isnull ? (Datum) 0 : JsonbPGetDatum(value);
 	}
-	switch (convert_property(value, type, &result))
+	switch (convert_property(value, type, &result, request && type_sqlstate == ERRCODE_DATATYPE_MISMATCH))
 	{
 		case GQL_PROPERTY_OK:
 			return result;
@@ -542,6 +547,16 @@ float_product(float8 left, float8 right, bool divide, bool request)
 		report_float_range_error(true, request);
 	if (unlikely(result == 0.0) && left != 0.0 && (divide ? !isinf(right) : right != 0.0))
 		report_float_range_error(false, request);
+	/* A product or quotient just above DBL_MAX can round back to it.
+	 * A fused subtraction recovers the sign of the unrounded excess. */
+	if (unlikely(fabs(result) == DBL_MAX))
+	{
+		float8		excess = divide ? fma(-DBL_MAX, fabs(right), fabs(left)) :
+			fma(fabs(left), fabs(right), -DBL_MAX);
+
+		if (excess > 0.0)
+			report_float_range_error(true, request);
+	}
 	if (fabs(result) == DBL_TRUE_MIN)
 	{
 		const int	minimum = DBL_MIN_EXP - DBL_MANT_DIG;
@@ -581,6 +596,18 @@ float_arithmetic(float8 left, float8 right, int32 operation, bool request)
 			result = operation == GQL_SCALAR_ADD ? left + right : left - right;
 			if (unlikely(isinf(result)) && !isinf(left) && !isinf(right))
 				report_float_range_error(true, request);
+			if (unlikely(fabs(result) == DBL_MAX))
+			{
+				float8		a = fabs(left);
+				float8		b = fabs(right);
+				bool		same_sign = (left < 0.0) == (right < 0.0);
+
+				/* For like-signed addends reaching the endpoint, the larger
+				 * is at least DBL_MAX/2, so this subtraction is exact. */
+				if ((operation == GQL_SCALAR_ADD ? same_sign : !same_sign) &&
+					Min(a, b) > DBL_MAX - Max(a, b))
+					report_float_range_error(true, request);
+			}
 			return result;
 		default:
 			ereport(ERROR,
@@ -612,6 +639,12 @@ exact_arithmetic(Numeric left, Numeric right, int32 operation, bool request)
 		case GQL_SCALAR_MULTIPLY:
 			scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(left))) +
 				DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(right)));
+			/* Reject the declared scale before PG computes a rounded product. */
+			if (scale > GQL_MAX_EXACT_SCALE)
+				ereport(ERROR,
+						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						 errmsg("GQL exact multiplication exceeds the supported result scale"),
+						 request ? gql_status_detail(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE) : 0));
 			result = numeric_mul_opt_error(left, right, have_error);
 			break;
 		case GQL_SCALAR_DIVIDE:
@@ -647,13 +680,6 @@ exact_arithmetic(Numeric left, Numeric right, int32 operation, bool request)
 				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 				 errmsg("GQL exact arithmetic exceeds the supported result precision"),
 				 gql_status_detail(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)));
-	/* PostgreSQL rounds rather than failing when the product's scale is too large. */
-	if (operation == GQL_SCALAR_MULTIPLY &&
-		DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(result))) != scale)
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("GQL exact multiplication exceeds the supported result scale"),
-				 request ? gql_status_detail(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE) : 0));
 	if (zero != NULL)
 	{
 		if (DatumGetBool(DirectFunctionCall2(numeric_eq, NumericGetDatum(result), NumericGetDatum(zero))) &&
@@ -902,13 +928,7 @@ numeric_from_decimal(const char *coefficient, int exponent)
 	return result;
 }
 
-typedef struct GqlExactAvgState
-{
-	int64		count;
-	Datum		low;
-	Datum		high;
-	int			scale;
-} GqlExactAvgState;
+#include "average_state.h"
 
 static Datum
 avg_split_base(void)
@@ -917,16 +937,8 @@ avg_split_base(void)
 	return NumericGetDatum(numeric_from_decimal("1", 131051));
 }
 
-static Datum
-numeric_quotient_remainder(Datum value, Datum divisor, Datum *remainder)
-{
-	Datum		quotient = DirectFunctionCall2(numeric_div_trunc, value, divisor);
-	Datum		product = DirectFunctionCall2(numeric_mul, quotient, divisor);
-
-	*remainder = DirectFunctionCall2(numeric_sub, value, product);
-	pfree(DatumGetPointer(product));
-	return quotient;
-}
+#include "average_divrem.h"
+#include "average_transition.h"
 
 Datum
 pg_gql_avg_exact_step(PG_FUNCTION_ARGS)
@@ -935,40 +947,23 @@ pg_gql_avg_exact_step(PG_FUNCTION_ARGS)
 	MemoryContext aggregate;
 	MemoryContext previous;
 	Datum		low;
-	Datum		high = 0;
-	Datum		base;
-	Datum		magnitude;
+	Datum		high;
+	int64		count;
 	int			scale = PG_NARGS() == 3 ? request_average_scale(fcinfo, 2) : -1;
 
 	if (!AggCheckCallContext(fcinfo, &aggregate))
 		elog(ERROR, "GQL exact average transition called outside an aggregate");
-	if (state != NULL && state->scale != scale)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("GQL exact average result scale must be constant within a group")));
-	if (PG_ARGISNULL(1))
+	count = average_step_count(state, PG_ARGISNULL(1), scale);
+	if (count == 0)
 	{
 		if (state == NULL)
 			PG_RETURN_NULL();
 		PG_RETURN_POINTER(state);
 	}
-	if (state != NULL && state->count == PG_INT64_MAX)
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("GQL exact average operand count is out of range")));
 
 	low = NumericGetDatum(PG_GETARG_NUMERIC(1));
 	require_average_operand(DatumGetNumeric(low), scale);
-	base = avg_split_base();
-	magnitude = DirectFunctionCall1(numeric_abs, low);
-	if (DatumGetInt32(DirectFunctionCall2(numeric_cmp, magnitude, base)) >= 0)
-		high = numeric_quotient_remainder(low, base, &low);
-	if (state != NULL)
-	{
-		low = DirectFunctionCall2(numeric_add, state->low, low);
-		if (high != 0 && state->high != 0)
-			high = DirectFunctionCall2(numeric_add, state->high, high);
-	}
+	low = average_accumulate_parts(low, state, &high);
 
 	previous = MemoryContextSwitchTo(aggregate);
 	if (state == NULL)
@@ -978,99 +973,25 @@ pg_gql_avg_exact_step(PG_FUNCTION_ARGS)
 	}
 	else
 		pfree(DatumGetPointer(state->low));
-	state->low = NumericGetDatum(DatumGetNumericCopy(low));
-	if (high != 0)
-	{
-		if (state->high != 0)
-			pfree(DatumGetPointer(state->high));
-		state->high = NumericGetDatum(DatumGetNumericCopy(high));
-	}
-	state->count++;
+	average_store_parts(state, low, high, count);
 	MemoryContextSwitchTo(previous);
 	PG_RETURN_POINTER(state);
 }
 
-static Datum
-divide_at_scale(Datum total, Datum divisor, int64 count, int scale)
-{
-	Datum		remainder;
-	Datum		whole = numeric_quotient_remainder(total, divisor, &remainder);
-	char	   *digits = DatumGetCString(DirectFunctionCall1(numeric_out, remainder));
-	Datum		coefficient = NumericGetDatum(numeric_from_decimal(digits, scale));
-	Datum		fraction = numeric_quotient_remainder(coefficient, divisor, &remainder);
-	int64		residue = numeric_int8_opt_error(DatumGetNumeric(remainder), NULL);
-	int64		midpoint = count / 2 + count % 2;
+#include "average_scale.h"
 
-	/* Shift only the remainder so a wide integer part cannot overflow. */
-	if (residue >= midpoint || residue <= -midpoint)
-		fraction = DirectFunctionCall2(numeric_add, fraction,
-									 NumericGetDatum(int64_to_numeric(residue < 0 ? -1 : 1)));
-	digits = DatumGetCString(DirectFunctionCall1(numeric_out, fraction));
-	return DirectFunctionCall2(numeric_add, whole,
-							   NumericGetDatum(numeric_from_decimal(digits, -scale)));
-}
+#include "average_align.h"
+#include "average_recompose.h"
+#include "average_result_scale.h"
+#include "average_ordinary_division.h"
+#include "average_final.h"
 
 Datum
 pg_gql_avg_exact_final(PG_FUNCTION_ARGS)
 {
 	const GqlExactAvgState *state = (GqlExactAvgState *) PG_GETARG_POINTER(0);
-	Datum		divisor = NumericGetDatum(int64_to_numeric(state->count));
-	Datum		zero = NumericGetDatum(int64_to_numeric(0));
-	Datum		low = state->low;
-	Datum		whole = 0;
-	Datum		result;
-	int			scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, low));
 
-	if (state->high != 0)
-	{
-		Datum		base = avg_split_base();
-		Datum		carry = numeric_quotient_remainder(low, base, &low);
-		Datum		high = DirectFunctionCall2(numeric_add, state->high, carry);
-		int			high_sign = DatumGetInt32(DirectFunctionCall2(numeric_cmp, high, zero));
-		int			low_sign = DatumGetInt32(DirectFunctionCall2(numeric_cmp, low, zero));
-		Datum		remainder;
-		Datum		prefix;
-
-		/* Align signs so a rounding tie in the remainder follows the total. */
-		if ((high_sign > 0 && low_sign < 0) || (high_sign < 0 && low_sign > 0))
-		{
-			Datum		unit = NumericGetDatum(int64_to_numeric(high_sign > 0 ? 1 : -1));
-
-			high = DirectFunctionCall2(numeric_sub, high, unit);
-			low = DirectFunctionCall2(high_sign > 0 ? numeric_add : numeric_sub, low, base);
-		}
-		prefix = numeric_quotient_remainder(high, divisor, &remainder);
-		low = DirectFunctionCall2(numeric_add, low, DirectFunctionCall2(numeric_mul, remainder, base));
-		if (!DatumGetBool(DirectFunctionCall2(numeric_eq, prefix, zero)))
-			whole = DirectFunctionCall2(numeric_mul, prefix, base);
-	}
-
-	if (state->scale >= 0)
-		scale = state->scale;
-	else if (whole == 0 && scale <= NUMERIC_MAX_DISPLAY_SCALE)
-	{
-		result = DirectFunctionCall2(numeric_div, low, divisor);
-		if (!DatumGetBool(DirectFunctionCall2(numeric_eq, result, zero)) ||
-			DatumGetBool(DirectFunctionCall2(numeric_eq, low, zero)))
-			PG_RETURN_DATUM(result);
-	}
-	if (state->scale < 0 && (scale > NUMERIC_MAX_DISPLAY_SCALE || whole == 0))
-	{
-		/* Keep enough extra places for dividing one input unit by the count. */
-		for (int64 n = state->count - 1; n > 0; n /= 10)
-			scale++;
-		scale = Min(scale, GQL_MAX_EXACT_SCALE);
-	}
-	result = divide_at_scale(low, divisor, state->count, scale);
-	if (whole != 0)
-		result = DirectFunctionCall2(numeric_add, whole, result);
-	else if (DatumGetBool(DirectFunctionCall2(numeric_eq, result, zero)) &&
-			 !DatumGetBool(DirectFunctionCall2(numeric_eq, low, zero)))
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("nonzero GQL exact average rounded to zero"),
-				 state->scale >= 0 ? gql_status_detail(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE) : 0));
-	PG_RETURN_DATUM(result);
+	PG_RETURN_DATUM(average_final_result(state));
 }
 
 static Numeric
@@ -1228,6 +1149,8 @@ typedef enum GqlFloatRatioMode
 	GQL_FLOAT_RATIO_REQUEST_AVERAGE
 } GqlFloatRatioMode;
 
+static bool assign_exact_float(Numeric exact, bool single, float8 *result);
+
 static float8
 round_float_ratio(Datum numerator, Datum denominator, float8 estimate, GqlFloatRatioMode mode)
 {
@@ -1261,6 +1184,12 @@ round_float_ratio(Datum numerator, Datum denominator, float8 estimate, GqlFloatR
 	/* A quotient below one unit is outside the exponent range before rounding. */
 	if (mode == GQL_FLOAT_RATIO_REQUEST_ARITHMETIC && rounded == 0)
 		report_float_range_error(false, request);
+	/* At the largest finite significand, any remainder is overflow even
+	 * if it is smaller than half an ULP. */
+	if (mode == GQL_FLOAT_RATIO_REQUEST_ARITHMETIC && exponent == DBL_MAX_EXP - 1 &&
+		rounded == (INT64CONST(1) << DBL_MANT_DIG) - 1 &&
+		numeric_compare_integer(DatumGetNumeric(remainder), 0) != 0)
+		report_float_range_error(true, request);
 	doubled = numeric_times_power(remainder, 2, 1);
 	midpoint = DatumGetInt32(DirectFunctionCall2(numeric_cmp, doubled, scaled_denominator));
 	if (scaled_numerator != numerator)
@@ -1339,36 +1268,17 @@ mixed_float_product(float8 floating, Numeric exact, bool divide, bool float_firs
 static float8
 float_from_exact_result(Datum value, bool request)
 {
-	ErrorSaveContext escontext = {.type = T_ErrorSaveContext, .details_wanted = true};
-	char	   *decimal;
 	float8		result;
 
 	if (!request)
 		return DatumGetFloat8(DirectFunctionCall1(numeric_float8, value));
-	decimal = DatumGetCString(DirectFunctionCall1(numeric_out, value));
-	result = float8in_internal(decimal, NULL, "double precision", decimal, (Node *) &escontext);
-	if (escontext.error_occurred)
-	{
-		ErrorData  *error = escontext.error_data;
-
-		if (error->sqlerrcode != ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
-			ReThrowError(error);
-		ereport(ERROR,
-				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg_internal("%s", error->message),
-				 gql_status_detail(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)));
-	}
-	pfree(decimal);
-
-	if (fabs(result) == DBL_TRUE_MIN)
-	{
-		Numeric		limit = exact_float_numeric(result);
-		int32		order = DatumGetInt32(DirectFunctionCall2(numeric_cmp, value, NumericGetDatum(limit)));
-
-		pfree(limit);
-		if (result > 0.0 ? order < 0 : order > 0)
-			report_float_range_error(false, request);
-	}
+	/*
+	 * Use the same endpoint checks as implicit conversion.  A throwing
+	 * float8 input routine could echo a whole 147456-byte intermediate
+	 * (including bound parameter values) in the request diagnostic.
+	 */
+	if (!assign_exact_float(DatumGetNumeric(value), false, &result))
+		report_float_range_error(fabs(result) >= DBL_MAX, request);
 	return result;
 }
 
@@ -1590,6 +1500,84 @@ pg_gql_compare_float_scalar(PG_FUNCTION_ARGS)
 	PG_RETURN_INT32(result);
 }
 
+/*
+ * §19.3 GR 2: a comparison is not an identity or DISTINCT test. A pair
+ * containing NULL contributes Unknown unless another pair disproves
+ * equality. JSONB visits record keys in canonical order and keeps list
+ * elements in input order. Skip nested containers here and recurse on
+ * their views, so a single NULL may stand for a whole substructure.
+ */
+static bool
+equal_jsonb_containers(JsonbContainer *left, JsonbContainer *right, bool *isnull)
+{
+	bool		record = JsonContainerIsObject(left);
+	JsonbIterator *a;
+	JsonbIterator *b;
+	bool		equal = true;
+	bool		unknown = false;
+	JsonbValue	x;
+	JsonbValue	y;
+
+	check_stack_depth();
+	*isnull = false;
+	if (record != JsonContainerIsObject(right))
+		goto incompatible;
+	if (JsonContainerSize(left) != JsonContainerSize(right))
+	{
+		if (record)
+			goto incompatible;
+		return false;
+	}
+	a = JsonbIteratorInit(left);
+	b = JsonbIteratorInit(right);
+	(void) JsonbIteratorNext(&a, &x, true);
+	(void) JsonbIteratorNext(&b, &y, true);
+	for (uint32 i = 0; i < JsonContainerSize(left); i++)
+	{
+		if (record)
+		{
+			(void) JsonbIteratorNext(&a, &x, true);
+			(void) JsonbIteratorNext(&b, &y, true);
+			if (x.val.string.len != y.val.string.len ||
+				memcmp(x.val.string.val, y.val.string.val, x.val.string.len) != 0)
+				goto incompatible;
+		}
+		(void) JsonbIteratorNext(&a, &x, true);
+		(void) JsonbIteratorNext(&b, &y, true);
+		if (x.type == jbvNull || y.type == jbvNull)
+			unknown = true;
+		else if (x.type != y.type)
+			goto incompatible;
+		else if (x.type == jbvBinary)
+		{
+			bool		child_null;
+
+			if (!equal_jsonb_containers(x.val.binary.data, y.val.binary.data, &child_null))
+				equal = false;
+			unknown |= child_null;
+		}
+		else if (x.type == jbvNumeric)
+			equal &= DatumGetBool(DirectFunctionCall2(numeric_eq, NumericGetDatum(x.val.numeric),
+													  NumericGetDatum(y.val.numeric)));
+		else if (x.type == jbvBool)
+			equal &= x.val.boolean == y.val.boolean;
+		else if (x.val.string.len != y.val.string.len ||
+				 memcmp(x.val.string.val, y.val.string.val, x.val.string.len) != 0)
+			equal = false;
+	}
+	pfree(a);
+	pfree(b);
+	*isnull = equal && unknown;
+	return equal;
+
+incompatible:
+	ereport(ERROR,
+			(errcode(GQL_STATUS_VALUES_NOT_COMPARABLE),
+			 errmsg("GQL constructed values are not comparable"),
+			 gql_status_detail(GQL_STATUS_VALUES_NOT_COMPARABLE)));
+	pg_unreachable();
+}
+
 static int
 compare_jsonb_scalars(Jsonb *left, Jsonb *right, bool allow_containers, bool request, bool *isnull)
 {
@@ -1597,40 +1585,35 @@ compare_jsonb_scalars(Jsonb *left, Jsonb *right, bool allow_containers, bool req
 	JsonbValue	b;
 	bool		a_scalar = JsonbExtractScalar(&left->root, &a);
 	bool		b_scalar = JsonbExtractScalar(&right->root, &b);
-	int			result;
+	GqlJsonbComparison rule = gql_jsonb_comparison(a_scalar ? &a : NULL,
+												  b_scalar ? &b : NULL, allow_containers);
 
-	*isnull = (a_scalar && a.type == jbvNull) || (b_scalar && b.type == jbvNull);
-	if (*isnull)
-		return 0;
-	if (a_scalar && b_scalar && a.type == jbvNumeric && b.type == jbvNumeric)
-		result = DatumGetInt32(DirectFunctionCall2(numeric_cmp, NumericGetDatum(a.val.numeric),
-												   NumericGetDatum(b.val.numeric)));
-	else if (a_scalar && b_scalar && a.type == jbvString && b.type == jbvString)
-		/* Byte order is Unicode scalar order in UTF-8. Never pad either operand. */
-		result = varstr_cmp(a.val.string.val, a.val.string.len,
-							b.val.string.val, b.val.string.len, C_COLLATION_OID);
-	else if (a_scalar && b_scalar && a.type == jbvBool && b.type == jbvBool)
-		result = (int) a.val.boolean - (int) b.val.boolean;
-	else if (allow_containers && !a_scalar && !b_scalar)
-		result = compareJsonbContainers(&left->root, &right->root);
-	else
-		ereport(ERROR,
-				(errcode(GQL_STATUS_VALUES_NOT_COMPARABLE),
-				 errmsg("GQL values are not comparable"),
-				 request ? gql_status_detail(GQL_STATUS_VALUES_NOT_COMPARABLE) :
-				 errdetail("Scalar comparisons require two numbers, two strings, or two Booleans.")));
-	return result;
-}
-
-static void
-require_string_operand(bool string, bool request)
-{
-	if (!string)
-		ereport(ERROR,
-				(errcode(GQL_STATUS_VALUES_NOT_COMPARABLE),
-				 errmsg("GQL values are not comparable"),
-				 request ? gql_status_detail(GQL_STATUS_VALUES_NOT_COMPARABLE) :
-				 errdetail("A scalar comparison with STRING requires another string.")));
+	*isnull = rule == GQL_JSONB_COMPARE_NULL;
+	switch (rule)
+	{
+		case GQL_JSONB_COMPARE_NULL:
+			return 0;
+		case GQL_JSONB_COMPARE_NUMERIC:
+			return DatumGetInt32(DirectFunctionCall2(numeric_cmp, NumericGetDatum(a.val.numeric),
+													 NumericGetDatum(b.val.numeric)));
+		case GQL_JSONB_COMPARE_STRING:
+			/* Byte order is Unicode scalar order in UTF-8. Never pad either operand. */
+			return varstr_cmp(a.val.string.val, a.val.string.len,
+							  b.val.string.val, b.val.string.len, C_COLLATION_OID);
+		case GQL_JSONB_COMPARE_BOOLEAN:
+			return gql_boolean_order(a.val.boolean, b.val.boolean);
+		case GQL_JSONB_COMPARE_CONTAINER:
+			return request ? !equal_jsonb_containers(&left->root, &right->root, isnull) :
+				compareJsonbContainers(&left->root, &right->root);
+		case GQL_JSONB_COMPARE_INCOMPATIBLE:
+			ereport(ERROR,
+					(errcode(GQL_STATUS_VALUES_NOT_COMPARABLE),
+					 errmsg("GQL values are not comparable"),
+					 request ? gql_status_detail(GQL_STATUS_VALUES_NOT_COMPARABLE) :
+					 errdetail("Scalar comparisons require two numbers, two strings, or two Booleans.")));
+			break;
+	}
+	pg_unreachable();
 }
 
 Datum
@@ -1687,12 +1670,6 @@ compare_exact_numbers(Numeric left, Numeric right)
 											 NumericGetDatum(right)));
 }
 
-static bool
-property_is_numeric(const GqlPropertyScalar *scalar)
-{
-	return gql_property_is_numeric(scalar);
-}
-
 static Numeric
 property_as_numeric(const GqlPropertyScalar *scalar)
 {
@@ -1738,7 +1715,7 @@ compare_open_properties(const GqlPropertyScalar *left, const GqlPropertyScalar *
 	if (property_is_numeric(left) && property_is_numeric(right))
 		return gql_compare_property_numbers(left, right);
 	if (left->kind == GQL_PROPERTY_BOOL && right->kind == GQL_PROPERTY_BOOL)
-		return (int) left->value.boolean - (int) right->value.boolean;
+		return gql_boolean_order(left->value.boolean, right->value.boolean);
 	if (left->kind == GQL_PROPERTY_STRING && right->kind == GQL_PROPERTY_STRING)
 		return gql_compare_property_strings(left, right->value.string.bytes, right->value.string.length);
 	ereport(ERROR,
@@ -1767,7 +1744,7 @@ compare_open_jsonb(const GqlPropertyScalar *a, Jsonb *right, bool request, bool 
 		return order;
 	}
 	if (scalar && b.type == jbvBool && a->kind == GQL_PROPERTY_BOOL)
-		return (int) a->value.boolean - (int) b.val.boolean;
+		return gql_boolean_order(a->value.boolean, b.val.boolean);
 	if (scalar && b.type == jbvString && a->kind == GQL_PROPERTY_STRING)
 	{
 		if (GetDatabaseEncoding() != PG_UTF8)
@@ -1785,31 +1762,43 @@ compare_open_jsonb(const GqlPropertyScalar *a, Jsonb *right, bool request, bool 
 }
 
 static Datum
-compare_open_property(FunctionCallInfo fcinfo, bool request)
+compare_open_property(FunctionCallInfo fcinfo, bool request, bool allow_references)
 {
 	bytea	   *left;
-	GqlPropertyScalar a;
 	int			comparison;
 	bool		isnull = false;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		PG_RETURN_NULL();
 	left = PG_GETARG_BYTEA_PP(0);
-	gql_decode_property_scalar(left, &a);
 	if (get_fn_expr_argtype(fcinfo->flinfo, 1) == JSONBOID)
 	{
 		Jsonb	   *right = PG_GETARG_JSONB_P(1);
+		GqlPropertyScalar a;
 
+		gql_decode_property_scalar(left, &a);
 		comparison = compare_open_jsonb(&a, right, request, &isnull);
 		PG_FREE_IF_COPY(right, 1);
 	}
 	else
 	{
 		bytea	   *right = PG_GETARG_BYTEA_PP(1);
-		GqlPropertyScalar b;
+		GqlElementReference a_ref;
+		GqlElementReference b_ref;
 
-		gql_decode_property_scalar(right, &b);
-		comparison = compare_open_properties(&a, &b, request);
+		if (allow_references &&
+			gql_element_reference_view(left, &a_ref) && gql_element_reference_view(right, &b_ref) &&
+			a_ref.node == b_ref.node)
+			comparison = gql_compare_element_references(left, right);
+		else
+		{
+			GqlPropertyScalar a;
+			GqlPropertyScalar b;
+
+			gql_decode_property_scalar(left, &a);
+			gql_decode_property_scalar(right, &b);
+			comparison = compare_open_properties(&a, &b, request);
+		}
 		PG_FREE_IF_COPY(right, 1);
 	}
 	PG_FREE_IF_COPY(left, 0);
@@ -1821,24 +1810,13 @@ compare_open_property(FunctionCallInfo fcinfo, bool request)
 Datum
 pg_gql_compare_open_property(PG_FUNCTION_ARGS)
 {
-	return compare_open_property(fcinfo, request_diagnostics(fcinfo, 2));
+	return compare_open_property(fcinfo, request_diagnostics(fcinfo, 2), false);
 }
 
 Datum
 pg_gql_request_sort_property_scalars(PG_FUNCTION_ARGS)
 {
-	return compare_open_property(fcinfo, true);
-}
-
-static __attribute__((unused)) bool
-property_scalar_boolean(const GqlPropertyScalar *scalar, bool request) // lgtm[cpp/unused-static-function]
-{
-	if (scalar->kind != GQL_PROPERTY_BOOL)
-		ereport(ERROR,
-				(errcode(GQL_STATUS_INVALID_VALUE_TYPE),
-				 errmsg("GQL Boolean expression requires a Boolean operand"),
-				 request ? gql_status_detail(GQL_STATUS_INVALID_VALUE_TYPE) : 0));
-	return scalar->value.boolean;
+	return compare_open_property(fcinfo, true, true);
 }
 
 Datum
@@ -1851,112 +1829,6 @@ pg_gql_property_scalar_boolean(PG_FUNCTION_ARGS)
 	PG_FREE_IF_COPY(frame, 0);
 	PG_RETURN_BOOL(property_scalar_boolean(&scalar, request_diagnostics(fcinfo, 1)));
 }
-
-static __attribute__((unused)) int32
-property_scalar_characters(const GqlPropertyScalar *scalar, bool request) // lgtm[cpp/unused-static-function]
-{
-	if (scalar->kind != GQL_PROPERTY_STRING)
-		ereport(ERROR,
-				(errcode(GQL_STATUS_INVALID_VALUE_TYPE),
-				 errmsg("GQL CHAR_LENGTH requires a string"),
-				 request ? gql_status_detail(GQL_STATUS_INVALID_VALUE_TYPE) : 0));
-	return scalar->value.string.characters;
-}
-
-typedef enum GqlBooleanTruth
-{
-	GQL_BOOL_FALSE,
-	GQL_BOOL_UNKNOWN,
-	GQL_BOOL_TRUE
-} GqlBooleanTruth;
-
-typedef struct GqlBooleanFrame
-{
-	bytea	   *bytes;
-	GqlPropertyScalar scalar;
-} GqlBooleanFrame;
-
-typedef struct GqlBooleanString
-{
-	GqlScalarKind op;
-	GqlNormalForm form;
-	GqlPropertyScalar left;
-	GqlPropertyScalar right;
-	char	   *left_copy;
-	char	   *right_copy;
-	GqlBooleanFrame result;
-	int			references;
-} GqlBooleanString;
-
-typedef struct GqlBooleanValue
-{
-	Datum		value;
-	GqlBooleanOperand kind;
-	uint32		slot;
-	bool		temporary;
-	bool		cached_string;
-	bool		borrowed;
-	bool		open_numeric;	/* Dynamic operand in request arithmetic. */
-	bool		json_numeric;	/* Cured JSONB input, not an open result type. */
-} GqlBooleanValue;
-
-typedef struct GqlBooleanProperty
-{
-	const char *name;
-	uint32		length;
-	uint32		slot;
-} GqlBooleanProperty;
-
-typedef struct GqlBooleanPropertyValue
-{
-	GqlBooleanProperty property;
-	const char *bytes;
-	Size		size;
-	GqlPropertyScalar scalar;
-	bool		decoded;
-} GqlBooleanPropertyValue;
-
-typedef struct GqlScalarProbePlan
-{
-	const GqlExistsFragment *fragment;
-	SPIPlanPtr	stmt;
-} GqlScalarProbePlan;
-
-typedef struct GqlScalarCapture
-{
-	Oid			type;
-	Datum		value;
-	bool		isnull;
-	HeapTupleHeader copy;
-} GqlScalarCapture;
-
-typedef struct GqlBooleanInputs
-{
-	int			count;
-	Datum	   *values;
-	bool	   *nulls;
-	bool	   *identities;
-	bytea	  **maps;
-	Jsonb	  **json_maps;
-	bool	   *json_map_slots;
-	int			nconstants[2];
-	Datum	   *constants[2];
-	bool	   *constant_nulls[2];
-	GqlBooleanFrame *frames[2];
-	HTAB	   *properties;
-	const GqlBooleanValue *case_operand;
-	const GqlQueryPlan *dispatch;
-	int			capture_count;
-	bool	   *reference_captures;
-	GqlScalarCapture *probe_captures;
-	GqlScalarProbePlan probe_plans[8];
-	const List *matched_graphs;
-	SPIPlanPtr *matched_plans;
-	bool		unit_sets;
-	bool		spi_connected;
-	MemoryContext string_scratch;
-	GqlBooleanString strings[4];
-} GqlBooleanInputs;
 
 static bytea *jsonb_exact_scalar(Jsonb *input, bool request);
 static bytea *property_scalar_arithmetic(const GqlPropertyScalar *a, const GqlPropertyScalar *b,
@@ -1971,8 +1843,6 @@ static bytea *property_string_trim(const GqlPropertyScalar *value, const GqlProp
 								   int32 trim_mode, bool request);
 static int string_slice_count(Numeric length, int chars, bool request);
 static bytea *property_string_slice(const GqlPropertyScalar *value, int count, bool right, bool request);
-static void check_property_string(const GqlPropertyScalar *value, bool request);
-static void require_numeric_operand(bool numeric, bool request);
 static void require_utf8_string_operation(void);
 
 static _Noreturn void
@@ -1983,37 +1853,7 @@ invalid_boolean_program(void)
 			 errmsg("invalid compiled GQL Boolean property expression")));
 }
 
-static int
-read_boolean_end(StringInfo code)
-{
-	uint32		span;
-
-	if (code->len - code->cursor < 4)
-		invalid_boolean_program();
-	span = pq_getmsgint(code, 4);
-	if (span > (uint32) (code->len - code->cursor))
-		invalid_boolean_program();
-	return code->cursor + span;
-}
-
-static __attribute__((unused)) GqlBooleanProperty
-read_boolean_property_key(StringInfo code, GqlBooleanInputs *inputs, bool json) // lgtm[cpp/unused-static-function]
-{
-	GqlBooleanProperty key;
-
-	if (code->len - code->cursor < 8)
-		invalid_boolean_program();
-	key.slot = (uint32) pq_getmsgint(code, 4) - 1;
-	key.length = pq_getmsgint(code, 4);
-	if (key.slot >= (uint32) inputs->count || key.length > (uint32) (code->len - code->cursor))
-		invalid_boolean_program();
-	if (inputs->identities != NULL && inputs->identities[key.slot])
-		invalid_boolean_program();
-	if (json != (inputs->json_map_slots != NULL && inputs->json_map_slots[key.slot]))
-		invalid_boolean_program();
-	key.name = pq_getmsgbytes(code, key.length);
-	return key;
-}
+#include "property_program.h"
 
 static uint32
 boolean_property_hash(const void *key, Size keysize pg_attribute_unused())
@@ -2163,17 +2003,6 @@ free_boolean_value(GqlBooleanValue value) // lgtm[cpp/unused-static-function]
 		pfree(DatumGetPointer(value.value));
 }
 
-static GqlBooleanValue
-read_boolean_constant(GqlBooleanInputs *inputs, GqlBooleanOperand kind, uint32 slot)
-{
-	int			column = kind == GQL_BOOL_INPUT_JSON || kind == GQL_BOOL_INPUT_RAW_JSON ? 0 : 1;
-
-	if (slot >= (uint32) inputs->nconstants[column])
-		invalid_boolean_program();
-	return (GqlBooleanValue) {.kind = kind, .slot = slot,
-		.value = inputs->constant_nulls[column][slot] ? (Datum) 0 : inputs->constants[column][slot]};
-}
-
 static __attribute__((unused)) GqlBooleanValue
 read_boolean_numeric_property(GqlBooleanInputs *inputs, uint32 slot) // lgtm[cpp/unused-static-function]
 {
@@ -2208,13 +2037,23 @@ static __attribute__((unused)) GqlBooleanTruth eval_boolean_comparison(GqlBoolea
 											  GqlBooleanValue left, GqlBooleanValue right);
 
 static float8
-property_as_float(const GqlPropertyScalar *scalar)
+property_as_float(const GqlPropertyScalar *scalar, bool request)
 {
 	if (scalar->kind == GQL_PROPERTY_EXACT)
 	{
 		Numeric		number = gql_exact_scalar_numeric(scalar);
-		float8		result = DatumGetFloat8(DirectFunctionCall1(numeric_float8, NumericGetDatum(number)));
+		float8		result;
 
+		if (request)
+		{
+			if (!implicit_binary64(number, &result))
+				ereport(ERROR,
+						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						 errmsg("double precision out of range"),
+						 gql_status_detail(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)));
+		}
+		else
+			result = DatumGetFloat8(DirectFunctionCall1(numeric_float8, NumericGetDatum(number)));
 		pfree(number);
 		return result;
 	}
@@ -2320,7 +2159,7 @@ eval_program_unit_set(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unu
 		float8		number;
 
 		require_numeric_operand(property_is_numeric(&operand), true);
-		number = property_as_float(&operand);
+		number = property_as_float(&operand, true);
 		/* The SQL SUM and AVG convert through exact numbers, so -0 becomes +0. */
 		operand = (GqlPropertyScalar) {.kind = GQL_PROPERTY_FLOAT, .value.floating = number == 0 ? 0.0 : number};
 		result = gql_pack_property_scalar(&operand);
@@ -2346,7 +2185,7 @@ eval_program_numeric_result(StringInfo code, GqlBooleanInputs *inputs, bool floa
 		require_numeric_operand(property_is_numeric(&selected), true);
 		if (floating)
 		{
-			GqlPropertyScalar cast = {.kind = GQL_PROPERTY_FLOAT, .value.floating = property_as_float(&selected)};
+			GqlPropertyScalar cast = {.kind = GQL_PROPERTY_FLOAT, .value.floating = property_as_float(&selected, true)};
 
 			result = gql_pack_property_scalar(&cast);
 		}
@@ -2501,8 +2340,11 @@ eval_boolean_arithmetic(GqlBooleanInputs *inputs, GqlBooleanValue left, GqlBoole
 	}
 	free_boolean_value(right);
 	free_boolean_value(left);
+	/* The result has its own exact scale or approximate tag. Only an
+	 * enclosing open expression (for example CASE) can request a new
+	 * round of candidate selection via GQL_BOOL_INPUT_OPEN_NUMERIC. */
 	return (GqlBooleanValue) {.kind = GQL_BOOL_INPUT_PROPERTY, .temporary = true,
-		.value = PointerGetDatum(result), .open_numeric = left.open_numeric || right.open_numeric};
+		.value = PointerGetDatum(result)};
 }
 
 static __attribute__((unused)) GqlBooleanValue
@@ -2511,12 +2353,6 @@ boolean_string_value(GqlBooleanString *entry) // lgtm[cpp/unused-static-function
 	entry->references++;
 	return (GqlBooleanValue) {.kind = GQL_BOOL_INPUT_PROPERTY, .cached_string = true,
 		.value = PointerGetDatum(entry)};
-}
-
-static bool
-same_boolean_string_bytes(const char *a, Size asize, const char *b, Size bsize)
-{
-	return asize == bsize && (a == b || memcmp(a, b, asize) == 0);
 }
 
 static __attribute__((unused)) bool
@@ -2704,33 +2540,52 @@ eval_boolean_sign(GqlBooleanInputs *inputs, GqlBooleanValue operand, int sign) /
 	if (!read_boolean_frame(inputs, operand, &selected))
 		return operand;
 	require_numeric_operand(property_is_numeric(&selected), true);
-	result = apply_property_sign(selected, (sign & GQL_BOOL_SIGN_NEGATE) != 0,
-								 operand.open_numeric || operand.json_numeric ||
-								 (sign & GQL_BOOL_SIGN_CURE) != 0, true);
+	if (sign & GQL_BOOL_SIGN_EXACT)
+	{
+		int			width = sign >> GQL_BOOL_SIGN_WIDTH_SHIFT;
+		bool		uns = (sign & GQL_BOOL_SIGN_UNSIGNED) != 0;
+		Numeric		input;
+		Numeric		output;
+
+		/* Apply the sign only after the surrounding NULL guard. The
+		 * JSON carrier does not determine the width of this factor. */
+		if (selected.kind != GQL_PROPERTY_INT && selected.kind != GQL_PROPERTY_EXACT)
+			invalid_boolean_program();
+		input = property_as_numeric(&selected);
+		output = (sign & GQL_BOOL_SIGN_NEGATE) ?
+			DatumGetNumeric(DirectFunctionCall1(numeric_uminus, NumericGetDatum(input))) : input;
+		/* Negation preserves decimal scale and magnitude. For unsigned
+		 * decimals only the sign can invalidate an already checked input. */
+		if (width)
+		{
+			GqlTypeBounds b = {uns ? GQL_BOUND_UNSIGNED : GQL_BOUND_SIGNED, 0, width};
+
+			if (!gql_type_bounds_match(NumericGetDatum(output), NUMERICOID, b))
+				report_request_negation_overflow(NUMERICOID);
+		}
+		else if (uns)
+		{
+			Numeric		zero = int64_to_numeric(0);
+
+			if (DatumGetBool(DirectFunctionCall2(numeric_lt, NumericGetDatum(output), NumericGetDatum(zero))))
+				report_request_negation_overflow(NUMERICOID);
+			pfree(zero);
+		}
+		result = gql_pack_exact_scalar(output);
+		if (output != input)
+			pfree(output);
+		pfree(input);
+	}
+	else
+		result = apply_property_sign(selected, (sign & GQL_BOOL_SIGN_NEGATE) != 0,
+									 operand.open_numeric || operand.json_numeric ||
+									 (sign & GQL_BOOL_SIGN_CURE) != 0, true);
 	if (result == NULL)
 		return operand;
 	free_boolean_value(operand);
 	return (GqlBooleanValue) {.kind = GQL_BOOL_INPUT_PROPERTY, .temporary = true,
-		.value = PointerGetDatum(result), .open_numeric = operand.open_numeric};
-}
-
-static int
-read_boolean_sign(StringInfo code)
-{
-	int			sign = pq_getmsgbyte(code);
-
-	if ((sign & ~(GQL_BOOL_SIGN_NEGATE | GQL_BOOL_SIGN_CURE)) != 0)
-		invalid_boolean_program();
-	return sign;
-}
-
-static int
-read_boolean_term_sign(StringInfo code)
-{
-	if (code->cursor == code->len || code->data[code->cursor] != GQL_BOOL_INPUT_TERM_SIGN)
-		return -1;
-	code->cursor++;
-	return read_boolean_sign(code);
+		.value = PointerGetDatum(result),
+		.open_numeric = operand.open_numeric && !(sign & GQL_BOOL_SIGN_NEGATE)};
 }
 
 static __attribute__((unused)) GqlBooleanValue eval_captured_arithmetic(StringInfo code, GqlBooleanInputs *inputs, bool product, bool lazy_rhs,
@@ -3084,7 +2939,7 @@ read_compiled_exists(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unus
 	if (list_length(batch) != 1)
 		invalid_boolean_program();
 	fragment = linitial(batch);
-	count = fragment->nargs - fragment->first_capture + 1;
+	count = gql_capture_width(fragment) - 1;
 	if (count < 0 || count > (code->len - code->cursor) / 4)
 		invalid_boolean_program();
 	fields = palloc_array(Datum, count + 1);
@@ -3095,7 +2950,7 @@ read_compiled_exists(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unus
 	{
 		uint32		slot = pq_getmsgint(code, 4);
 		const GqlScalarCapture *capture =
-			read_probe_capture(inputs, slot, fragment->types[fragment->first_capture + i - 1]);
+			read_probe_capture(inputs, slot, fragment->types[gql_capture_arg(fragment, i + 1)]);
 
 		fields[i + 1] = capture->value;
 		missing[i + 1] = capture->isnull;
@@ -3304,27 +3159,6 @@ boolean_exact_integer(int32 integer, bool scaled) // lgtm[cpp/unused-static-func
 	pfree(number);
 	return (GqlBooleanValue) {.kind = GQL_BOOL_INPUT_PROPERTY, .temporary = true,
 		.value = PointerGetDatum(result)};
-}
-
-static StringInfoData
-read_arithmetic_steps(StringInfo code, int step_bytes)
-{
-	int			size = pq_getmsgint(code, 4);
-	StringInfoData steps;
-
-	if (size <= 0 || size % step_bytes != 0 || size >= code->len - code->cursor)
-		invalid_boolean_program();
-	steps = (StringInfoData) {.data = code->data + code->cursor, .len = size};
-	code->cursor += size;
-	return steps;
-}
-
-static GqlScalarKind
-checked_additive_operator(int op)
-{
-	if (op != GQL_SCALAR_ADD && op != GQL_SCALAR_SUBTRACT)
-		invalid_boolean_program();
-	return op;
 }
 
 static GqlBooleanValue
@@ -3880,7 +3714,6 @@ eval_boolean_comparison(GqlBooleanInputs *inputs, GqlComparison op, // lgtm[cpp/
 {
 	GqlPropertyScalar a;
 	int			order;
-	bool		result;
 
 	if (left.value == (Datum) 0 || right.value == (Datum) 0)
 		return GQL_BOOL_UNKNOWN;
@@ -3949,17 +3782,7 @@ eval_boolean_comparison(GqlBooleanInputs *inputs, GqlComparison op, // lgtm[cpp/
 			return GQL_BOOL_UNKNOWN;
 		order = compare_open_properties(&a, &b, true);
 	}
-	switch (op)
-	{
-		case GQL_COMPARE_EQ: result = order == 0; break;
-		case GQL_COMPARE_NE: result = order != 0; break;
-		case GQL_COMPARE_LT: result = order < 0; break;
-		case GQL_COMPARE_LE: result = order <= 0; break;
-		case GQL_COMPARE_GT: result = order > 0; break;
-		case GQL_COMPARE_GE: result = order >= 0; break;
-		default: pg_unreachable();
-	}
-	return result ? GQL_BOOL_TRUE : GQL_BOOL_FALSE;
+	return gql_order_truth(op, order);
 }
 
 static __attribute__((unused)) GqlBooleanTruth
@@ -4009,6 +3832,123 @@ eval_boolean_test(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-
 	return result;
 }
 
+typedef struct GqlElementIdentity
+{
+	uint32		owner;
+	bytea	   *graph;
+	int64		id;
+	Jsonb	   *image;
+} GqlElementIdentity;
+
+static int
+element_identity_order(const void *a, const void *b)
+{
+	const GqlElementIdentity *x = a;
+	const GqlElementIdentity *y = b;
+
+	if (x->graph)
+	{
+		Size		nx = VARSIZE_ANY_EXHDR(x->graph);
+		Size		ny = VARSIZE_ANY_EXHDR(y->graph);
+		int			cmp;
+
+		if (nx != ny)
+			return nx < ny ? -1 : 1;
+		cmp = memcmp(VARDATA_ANY(x->graph), VARDATA_ANY(y->graph), nx);
+		if (cmp != 0)
+			return cmp;
+	}
+	else if (x->owner != y->owner)
+		return x->owner < y->owner ? -1 : 1;
+	if (x->image)
+		return compareJsonbContainers(&x->image->root, &y->image->root);
+	return (x->id > y->id) - (x->id < y->id);
+}
+
+/* §§19.11–12 GR 2. Null takes priority over incomparability, and both
+ * take priority over a pair that already decides the result. The standalone
+ * evaluator has JSON images, the packed evaluator has direct graph IDs. */
+static bool
+eval_element_relation(StringInfo code, const GqlBooleanInputs *inputs, bool packed)
+{
+	int			same = pq_getmsgbyte(code);
+	int			n = packed ? pq_getmsgint(code, 4) : inputs->nconstants[0];
+	bool		mixed = false;
+	bool		first_node = false;
+	bool		row_owners = !packed && inputs->nconstants[1] != 0;
+	bool		has_null = false;
+	bool		result = true;
+	GqlElementIdentity *keys;
+
+	if (same > 1 || n < 2 || !inputs->unit_sets ||
+		n > (code->len - code->cursor) / (packed ? 9 : 5) ||
+		(row_owners && inputs->nconstants[1] != n) ||
+		(!packed && (inputs->count || inputs->capture_count)))
+		invalid_boolean_program();
+	keys = palloc0_array(GqlElementIdentity, n);
+	for (int i = 0; i < n; i++)
+	{
+		int			node = pq_getmsgbyte(code);
+
+		if (node > 1)
+			invalid_boolean_program();
+		keys[i].owner = (uint32) pq_getmsgint(code, 4);
+		if (i == 0)
+			first_node = node;
+		else
+			mixed |= node != first_node;
+		if (packed)
+		{
+			uint32		slot = (uint32) pq_getmsgint(code, 4) - 1;
+
+			if (slot >= (uint32) inputs->count || !inputs->identities[slot])
+				invalid_boolean_program();
+			if (inputs->nulls[slot])
+				has_null = true;
+			else
+				keys[i].id = DatumGetInt64(inputs->values[slot]);
+		}
+		else if (inputs->constant_nulls[0][i])
+			has_null = true;
+		else
+		{
+			JsonbValue	scalar;
+
+			keys[i].image = DatumGetJsonbP(inputs->constants[0][i]);
+			if (!JsonbExtractScalar(&keys[i].image->root, &scalar))
+				invalid_boolean_program();
+			has_null |= scalar.type == jbvNull;
+			if (row_owners && scalar.type != jbvNull)
+			{
+				/* Bytewise graph names follow same_graph even under ICU. */
+				if (inputs->constant_nulls[1][i])
+					invalid_boolean_program();
+				keys[i].graph = DatumGetByteaPP(inputs->constants[1][i]);
+			}
+		}
+	}
+	if (has_null)
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+						errmsg("GQL element predicate does not allow NULL"),
+						gql_status_detail(ERRCODE_NULL_VALUE_NOT_ALLOWED)));
+	if (mixed)
+		ereport(ERROR, (errcode(GQL_STATUS_VALUES_NOT_COMPARABLE),
+						errmsg("GQL element predicate requires comparable elements"),
+						gql_status_detail(GQL_STATUS_VALUES_NOT_COMPARABLE)));
+	if (!same && n > 2)
+		qsort(keys, n, sizeof(*keys), element_identity_order);
+	for (int i = 1; i < n; i++)
+	{
+		if ((element_identity_order(&keys[i - 1], &keys[i]) == 0) != same)
+		{
+			result = false;
+			break;
+		}
+	}
+	pfree(keys);
+	return result;
+}
+
 static __attribute__((unused)) GqlBooleanTruth
 eval_boolean_program(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unused-static-function]
 {
@@ -4019,6 +3959,8 @@ eval_boolean_program(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unus
 	if (code->cursor == code->len)
 		goto invalid;
 	op = pq_getmsgbyte(code);
+	if ((int) op == GQL_BOOL_PROGRAM_ELEMENTS)
+		return eval_element_relation(code, inputs, true) ? GQL_BOOL_TRUE : GQL_BOOL_FALSE;
 	switch (op)
 	{
 		case GQL_PREDICATE_TEST:
@@ -4042,7 +3984,7 @@ eval_boolean_program(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unus
 				right = eval_boolean_program(code, inputs);
 				if (code->cursor != end)
 					goto invalid;
-				return is_and ? Min(left, right) : Max(left, right);
+				return gql_binary_truth(is_and, left, right);
 			}
 		case GQL_PREDICATE_XOR:
 			{
@@ -4056,40 +3998,22 @@ eval_boolean_program(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unus
 				right = eval_boolean_program(code, inputs);
 				if (code->cursor != end)
 					goto invalid;
-				if (left == GQL_BOOL_UNKNOWN || right == GQL_BOOL_UNKNOWN)
-					return GQL_BOOL_UNKNOWN;
-				return left != right ? GQL_BOOL_TRUE : GQL_BOOL_FALSE;
+				return gql_xor_truth(left, right);
 			}
 		case GQL_PREDICATE_NOT:
-			return GQL_BOOL_TRUE - eval_boolean_program(code, inputs);
+			return gql_negate_truth(eval_boolean_program(code, inputs));
 		case GQL_PREDICATE_TRUTH_TEST:
 			{
 				GqlComparison test;
 				GqlBooleanTruth value;
-				bool		matches;
 
 				if (code->cursor == code->len)
 					goto invalid;
 				test = pq_getmsgbyte(code);
 				value = eval_boolean_program(code, inputs);
-				switch (test)
-				{
-					case GQL_COMPARE_IS_TRUE:
-					case GQL_COMPARE_IS_NOT_TRUE:
-						matches = (value == GQL_BOOL_TRUE) == (test == GQL_COMPARE_IS_TRUE);
-						break;
-					case GQL_COMPARE_IS_FALSE:
-					case GQL_COMPARE_IS_NOT_FALSE:
-						matches = (value == GQL_BOOL_FALSE) == (test == GQL_COMPARE_IS_FALSE);
-						break;
-					case GQL_COMPARE_IS_UNKNOWN:
-					case GQL_COMPARE_IS_NOT_UNKNOWN:
-						matches = (value == GQL_BOOL_UNKNOWN) == (test == GQL_COMPARE_IS_UNKNOWN);
-						break;
-					default:
-						goto invalid;
-				}
-				return matches ? GQL_BOOL_TRUE : GQL_BOOL_FALSE;
+				if (!gql_is_truth_test(test))
+					goto invalid;
+				return gql_truth_result(test, value);
 			}
 		default:
 			goto invalid;
@@ -4221,6 +4145,159 @@ read_property_program_inputs(HeapTupleHeader header, GqlBooleanInputs *inputs, u
 	return copies;
 }
 
+/* §20.8 GR 4 j iii and v. Only a character source allows
+ * truncation. Keep the original tag until that decision, and report
+ * 01004 only when a selected arm discards non-space characters. */
+static Jsonb *
+eval_character_cast(StringInfo code, const GqlBooleanInputs *inputs)
+{
+	int			minlen;
+	int			maxlen;
+	int			n;
+	int			delta;
+	Jsonb	   *input;
+	JsonbValue	value;
+	JsonbValue	result = {.type = jbvString};
+	bool		isnull;
+	Datum		converted;
+	text	   *str;
+	int			bytes;
+	char	   *data;
+
+	code->cursor++;
+	minlen = pq_getmsgint(code, 4);
+	maxlen = pq_getmsgint(code, 4);
+	pq_getmsgend(code);
+	if (inputs->nconstants[0] != 1 || inputs->nconstants[1] != 0 ||
+		inputs->count || inputs->capture_count || minlen < 0 || maxlen < 1 ||
+		minlen > maxlen || maxlen > GQL_MAX_STRING_CHARS)
+		invalid_boolean_program();
+	if (inputs->constant_nulls[0][0])
+		return NULL;
+	input = DatumGetJsonbP(inputs->constants[0][0]);
+	if (!JsonbExtractScalar(&input->root, &value))
+		invalid_boolean_program();
+	converted = gql_cast_property(input, TEXTOID, &isnull, true);
+	if (isnull)
+		return NULL;
+	str = DatumGetTextPP(converted);
+	bytes = VARSIZE_ANY_EXHDR(str);
+	data = VARDATA_ANY(str);
+	n = pg_mbstrlen_with_len(data, bytes);
+	delta = character_adjustment(n, minlen, maxlen);
+	if (delta > 0)
+	{
+		char	   *padded = palloc(bytes + delta);
+
+		memcpy(padded, data, bytes);
+		memset(padded + bytes, ' ', delta);
+		data = padded;
+		bytes += delta;
+	}
+	else if (delta < 0)
+	{
+		int			clip = pg_mbcharcliplen(data, bytes, maxlen);
+
+		if (value.type != jbvString)
+			ereport(ERROR,
+					(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
+					 errmsg("GQL cast result exceeds the target length"),
+					 gql_status_detail(ERRCODE_STRING_DATA_RIGHT_TRUNCATION)));
+		if (!character_suffix_fits(data + clip, bytes - clip, true))
+		{
+			int			status = ERRCODE_WARNING_STRING_DATA_RIGHT_TRUNCATION;
+			bool		recorded = gql_record_request_warning(status);
+
+			ereport(WARNING,
+					(errcode(status),
+					 errmsg("GQL character string truncated by CAST"),
+					 recorded ? gql_status_detail(status) : 0));
+		}
+		bytes = clip;
+	}
+	result.val.string.val = data;
+	result.val.string.len = bytes;
+	return JsonbValueToJsonb(&result);
+}
+
+/*
+ * §§20.8 GR 4 r and 20.25. A standalone unit program accepts one raw
+ * bytea and, for slicing, a numeric count. Return hex without a bytea
+ * output prefix, as used by byte literals and TRIM. Only the volatile
+ * evaluator may report a warning for the selected arm of a conditional.
+ */
+static Jsonb *
+eval_byte_operation(StringInfo code, const GqlBooleanInputs *inputs)
+{
+	int			kind;
+	bool		request;
+	int			minlen = 0;
+	int			maxlen = 0;
+	JsonbValue	length;
+	JsonbValue	result;
+	bytea	   *input;
+	int			size;
+	GqlByteWindow window;
+	int			count;
+	char	   *hex;
+
+	code->cursor++;
+	kind = pq_getmsgbyte(code);
+	request = pq_getmsgbyte(code) != 0;
+	if (inputs->nconstants[1] != 1 || inputs->count || inputs->capture_count)
+		invalid_boolean_program();
+	if (kind == GQL_SCALAR_CAST)
+	{
+		minlen = pq_getmsgint(code, 4);
+		maxlen = pq_getmsgint(code, 4);
+		if (inputs->nconstants[0] != 0 || minlen < 0 || maxlen < 1 || minlen > maxlen)
+			invalid_boolean_program();
+	}
+	else if ((kind != GQL_SCALAR_LEFT && kind != GQL_SCALAR_RIGHT) || inputs->nconstants[0] != 1)
+		invalid_boolean_program();
+	pq_getmsgend(code);
+	if (inputs->constant_nulls[1][0] ||
+		(kind != GQL_SCALAR_CAST && inputs->constant_nulls[0][0]))
+		return NULL;
+	input = DatumGetByteaPP(inputs->constants[1][0]);
+	size = VARSIZE_ANY_EXHDR(input);
+	if (kind == GQL_SCALAR_CAST)
+	{
+		count = gql_byte_cast_count(size, minlen, maxlen);
+		if (count < size)
+		{
+			int			status = ERRCODE_WARNING_STRING_DATA_RIGHT_TRUNCATION;
+			bool		recorded = request && gql_record_request_warning(status);
+
+			ereport(WARNING,
+					(errcode(status),
+					 errmsg("GQL byte string truncated by CAST"),
+					 recorded ? gql_status_detail(status) : 0));
+		}
+	}
+	else
+	{
+		Jsonb	   *n = DatumGetJsonbP(inputs->constants[0][0]);
+
+		if (!JsonbExtractScalar(&n->root, &length) || length.type != jbvNumeric)
+			invalid_boolean_program();
+		count = string_slice_count(length.val.numeric, size, request);
+	}
+	if (count > JENTRY_OFFLENMASK / 2)
+		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						errmsg("GQL byte string exceeds the intermediate size limit")));
+	window = gql_byte_window(size, count, kind == GQL_SCALAR_RIGHT);
+	hex = palloc(window.hex_length + 1);
+	if (window.bytes)
+		(void) hex_encode(VARDATA_ANY(input) + window.start, window.bytes, hex);
+	if (count > window.bytes)
+		memset(hex + 2 * window.bytes, '0', window.hex_length - 2 * window.bytes);
+	result.type = jbvString;
+	result.val.string.len = window.hex_length;
+	result.val.string.val = hex;
+	return JsonbValueToJsonb(&result);
+}
+
 static __attribute__((unused)) Datum
 eval_property_program(FunctionCallInfo fcinfo, GqlPropertyProgramResult output) // lgtm[cpp/unused-static-function]
 {
@@ -4297,7 +4374,22 @@ eval_property_program(FunctionCallInfo fcinfo, GqlPropertyProgramResult output) 
 					  &inputs.constants[0], &inputs.constant_nulls[0], &inputs.nconstants[0]);
 	deconstruct_array(framed, BYTEAOID, -1, false, TYPALIGN_INT,
 					  &inputs.constants[1], &inputs.constant_nulls[1], &inputs.nconstants[1]);
-	if (output != GQL_PROGRAM_BOOLEAN)
+	if (output == GQL_PROGRAM_UNIT_JSON && PG_NARGS() == 4 && code.cursor == 0 &&
+		code.len > 0 && (unsigned char) code.data[0] == GQL_BOOL_PROGRAM_BYTES)
+		matched_json = eval_byte_operation(&code, &inputs);
+	else if (output == GQL_PROGRAM_UNIT_JSON && PG_NARGS() == 4 && code.cursor == 0 &&
+			 code.len > 0 && (unsigned char) code.data[0] == GQL_BOOL_PROGRAM_CHARACTER_CAST)
+		matched_json = eval_character_cast(&code, &inputs);
+	else if (output == GQL_PROGRAM_UNIT_JSON && PG_NARGS() == 4 && code.cursor == 0 &&
+			 code.len > 0 && (unsigned char) code.data[0] == GQL_BOOL_PROGRAM_ELEMENTS)
+	{
+		JsonbValue	value = {.type = jbvBool};
+
+		code.cursor++;
+		value.val.boolean = eval_element_relation(&code, &inputs, false);
+		matched_json = JsonbValueToJsonb(&value);
+	}
+	else if (output != GQL_PROGRAM_BOOLEAN)
 	{
 		GqlBooleanValue value;
 		GqlPropertyScalar selected;
@@ -4485,16 +4577,6 @@ pg_gql_eval_unit_scalar_prefix(PG_FUNCTION_ARGS)
 	return eval_property_program(fcinfo, GQL_PROGRAM_UNIT_PREFIX);
 }
 
-static void
-require_numeric_operand(bool numeric, bool request)
-{
-	if (!numeric)
-		ereport(ERROR,
-				(errcode(GQL_STATUS_INVALID_VALUE_TYPE),
-				 errmsg("GQL numeric expression requires a numeric operand"),
-				 request ? gql_status_detail(GQL_STATUS_INVALID_VALUE_TYPE) : 0));
-}
-
 Datum
 pg_gql_property_scalar_numeric(PG_FUNCTION_ARGS)
 {
@@ -4509,6 +4591,60 @@ pg_gql_property_scalar_numeric(PG_FUNCTION_ARGS)
 	PG_RETURN_NUMERIC(result);
 }
 
+/* §20.8 GR 4 g) and h). Parse character data only on explicit integer
+ * conversion paths. Implicit numeric operands still require a numeric tag. */
+static Datum
+numeric_cast_value(FunctionCallInfo fcinfo, bool signed_literal)
+{
+	bytea	   *frame = PG_GETARG_BYTEA_PP(0);
+	GqlPropertyScalar scalar;
+	Numeric		number;
+
+	gql_decode_property_scalar(frame, &scalar);
+	if (scalar.kind == GQL_PROPERTY_STRING)
+	{
+		GqlValue	literal = gql_cast_numeric_literal(scalar.value.string.bytes,
+													scalar.value.string.length, signed_literal);
+		Numeric		rounded;
+
+		if (literal.approximate)
+			number = exact_float_numeric(literal.float_value);
+		else
+		{
+			JsonbValue	numeric;
+
+			if (!JsonbExtractScalar(&literal.literal->root, &numeric) || numeric.type != jbvNumeric)
+				elog(ERROR, "invalid GQL numeric literal datum");
+			number = DatumGetNumericCopy(NumericGetDatum(numeric.val.numeric));
+			pfree(literal.literal);
+		}
+		/* String casts permit rounding. Preserve the numeric tag's
+		 * value for consumers that require an integral operand. */
+		rounded = DatumGetNumeric(DirectFunctionCall2(numeric_round, NumericGetDatum(number), Int32GetDatum(0)));
+		pfree(number);
+		number = rounded;
+	}
+	else
+	{
+		require_numeric_operand(property_is_numeric(&scalar), true);
+		number = property_as_numeric(&scalar);
+	}
+	PG_FREE_IF_COPY(frame, 0);
+	PG_RETURN_NUMERIC(number);
+}
+
+Datum
+pg_gql_numeric_cast_value(PG_FUNCTION_ARGS)
+{
+	return numeric_cast_value(fcinfo, true);
+}
+
+Datum
+pg_gql_unsigned_numeric_cast_value(PG_FUNCTION_ARGS)
+{
+	return numeric_cast_value(fcinfo, false);
+}
+
 Datum
 pg_gql_property_scalar_float(PG_FUNCTION_ARGS)
 {
@@ -4518,7 +4654,7 @@ pg_gql_property_scalar_float(PG_FUNCTION_ARGS)
 
 	gql_decode_property_scalar(frame, &scalar);
 	require_numeric_operand(property_is_numeric(&scalar), request_diagnostics(fcinfo, 1));
-	result = property_as_float(&scalar);
+	result = property_as_float(&scalar, request_diagnostics(fcinfo, 1));
 	PG_FREE_IF_COPY(frame, 0);
 	PG_RETURN_FLOAT8(result);
 }
@@ -5087,8 +5223,11 @@ sort_scalars(FunctionCallInfo fcinfo, bool request)
 	bool		isnull;
 	int			comparison = compare_jsonb_scalars(left, right, true, request, &isnull);
 
-	/* SQL NULLs are handled by the sort; a JSON null still needs a btree order. */
-	if (isnull)
+	/* A request checks comparability above, including nested members.
+	 * For containers that check returns an equality flag, not a signed
+	 * order. Use the JSONB btree comparator for unequal containers and
+	 * for Unknown (including embedded nulls). */
+	if (isnull || (request && comparison != 0 && !JB_ROOT_IS_SCALAR(left)))
 		comparison = compareJsonbContainers(&left->root, &right->root);
 	PG_FREE_IF_COPY(left, 0);
 	PG_FREE_IF_COPY(right, 1);
@@ -5106,15 +5245,6 @@ pg_gql_request_sort_scalars(PG_FUNCTION_ARGS)
 {
 	return sort_scalars(fcinfo, true);
 }
-
-typedef enum GqlDistinctScalarDomain
-{
-	GQL_DISTINCT_NO_VALUE = 0,
-	GQL_DISTINCT_NUMBER,
-	GQL_DISTINCT_STRING,
-	GQL_DISTINCT_BOOLEAN,
-	GQL_DISTINCT_CONTAINER
-} GqlDistinctScalarDomain;
 
 Datum
 pg_gql_distinct_scalar_domain_trans(PG_FUNCTION_ARGS)
@@ -5173,15 +5303,13 @@ pg_gql_distinct_scalar_domain_trans(PG_FUNCTION_ARGS)
 		}
 		PG_FREE_IF_COPY(input, 1);
 	}
-	if (current == GQL_DISTINCT_NO_VALUE)
-		PG_RETURN_INT32(previous);
-	if (previous != GQL_DISTINCT_NO_VALUE && previous != current)
+	if (!gql_distinct_domains_compatible(previous, current))
 		ereport(ERROR,
 				(errcode(GQL_STATUS_VALUES_NOT_COMPARABLE),
 				 errmsg("GQL values are not comparable"),
 				 request_diagnostics(fcinfo, 2) ? gql_status_detail(GQL_STATUS_VALUES_NOT_COMPARABLE) :
 				 errdetail("A DISTINCT result column contains incompatible value kinds.")));
-	PG_RETURN_INT32(current);
+	PG_RETURN_INT32(current == GQL_DISTINCT_NO_VALUE ? previous : current);
 }
 
 /* Equality for DISTINCT is numeric across INT, DECIMAL and FLOAT. Use
@@ -5321,39 +5449,6 @@ normalize_from_nfc_inputs(text *result, text *first, text *second)
 	return result;
 }
 
-static int
-utf8_prefix_bytes(const char *data, int bytes, int limit)
-{
-	int			clip = 0;
-
-	for (int chars = 0; chars < limit && clip < bytes; chars++)
-		clip += pg_utf_mblen((const unsigned char *) data + clip);
-	return clip;
-}
-
-static __attribute__((unused)) void
-check_string_suffix(const char *data, int bytes, int clip, bool truncate_whitespace, bool request) // lgtm[cpp/unused-static-function]
-{
-	if (truncate_whitespace)
-		while (clip < bytes && data[clip] == ' ')
-			clip++;
-	if (clip < bytes)
-		ereport(ERROR,
-				(errcode(ERRCODE_STRING_DATA_RIGHT_TRUNCATION),
-				 errmsg("GQL string result exceeds %d characters", GQL_MAX_STRING_CHARS),
-				 request ? gql_status_detail(ERRCODE_STRING_DATA_RIGHT_TRUNCATION) : 0));
-}
-
-static int
-bounded_string_prefix(const char *data, int bytes, bool truncate_whitespace, bool framed_utf8, bool request)
-{
-	int			clip = framed_utf8 ? utf8_prefix_bytes(data, bytes, GQL_MAX_STRING_CHARS) :
-		pg_mbcharcliplen(data, bytes, GQL_MAX_STRING_CHARS);
-
-	check_string_suffix(data, bytes, clip, truncate_whitespace, request);
-	return clip;
-}
-
 static text *
 truncate_string_result(text *result, bool request)
 {
@@ -5396,23 +5491,6 @@ pg_gql_property_scalar_char_length(PG_FUNCTION_ARGS)
 	length = property_scalar_characters(&scalar, request_diagnostics(fcinfo, 1));
 	PG_FREE_IF_COPY(frame, 0);
 	PG_RETURN_INT32(length);
-}
-
-static void
-check_property_string(const GqlPropertyScalar *value, bool request)
-{
-	if (value->kind != GQL_PROPERTY_STRING)
-		ereport(ERROR,
-				(errcode(GQL_STATUS_INVALID_VALUE_TYPE),
-				 errmsg("GQL string operation requires a string operand"),
-				 request ? gql_status_detail(GQL_STATUS_INVALID_VALUE_TYPE) : 0));
-}
-
-static void
-decode_property_string(const bytea *frame, GqlPropertyScalar *value, bool request)
-{
-	gql_decode_property_scalar(frame, value);
-	check_property_string(value, request);
 }
 
 Datum
@@ -5527,16 +5605,6 @@ uca_decompose(const GqlPropertyScalar *value, int32_t *length)
 	return result;
 }
 #endif
-
-static bytea *
-pack_string_result(const char *data, int bytes, bool truncate_whitespace, bool request)
-{
-	GqlPropertyScalar result = {.kind = GQL_PROPERTY_STRING};
-
-	result.value.string.bytes = data;
-	result.value.string.length = bounded_string_prefix(data, bytes, truncate_whitespace, true, request);
-	return gql_pack_property_scalar(&result);
-}
 
 static int
 normalize_property_segments(const char *data, int bytes, Datum form, StringInfo result)
@@ -5761,12 +5829,9 @@ concat_mark_class(const unsigned char *data, bool plain)
 }
 
 static const unsigned char *
-previous_concat_character(const unsigned char *end)
+previous_concat_character(const unsigned char *start, const unsigned char *end)
 {
-	do
-		end--;
-	while ((*end & 0xC0) == 0x80);
-	return end;
+	return start + utf8_previous_offset((const char *) start, (int) (end - start));
 }
 
 static __attribute__((unused)) void
@@ -5829,7 +5894,7 @@ concat_tail_offset(StringInfo joined, int *characters) // lgtm[cpp/unused-static
 
 	while (tail > start)
 	{
-		const unsigned char *previous = previous_concat_character(tail);
+		const unsigned char *previous = previous_concat_character(start, tail);
 
 		/* U+0000 supplies a boundary but cannot be sent to a PostgreSQL text function. */
 		if (*previous == '\0')
@@ -5933,7 +5998,7 @@ replay_concat_marks(StringInfo joined, int *length, StringInfo indices, // lgtm[
 	marks = data + bytes;
 	while (marks > data)
 	{
-		const unsigned char *last = previous_concat_character(marks);
+		const unsigned char *last = previous_concat_character(data, marks);
 
 		if (concat_mark_class(last, false) == 0)
 			break;
@@ -6016,7 +6081,7 @@ replay_property_concat(StringInfo indices, GqlCapturedConcatPrimary *primaries, 
 
 			/* A retained mark of the same class blocks composition without reordering. */
 			if (part->mark_class == 0 ||
-				part->mark_class != concat_mark_class(previous_concat_character(end), true))
+				part->mark_class != concat_mark_class(previous_concat_character((const unsigned char *) joined.data, end), true))
 			{
 				normalize_concat_seam(&joined, &length, part, nfc, scratch);
 				head_bytes = part->head_bytes;
@@ -6215,24 +6280,6 @@ pg_gql_property_string_case(PG_FUNCTION_ARGS)
 	PG_RETURN_BYTEA_P(result);
 }
 
-static bool
-utf8_char_in_trim_set(const char *ch, int ch_len, const char *trim_chars, int trim_len)
-{
-	if (trim_chars == NULL)
-		return ch_len == 1 && ch[0] == ' ';
-	for (int off = 0; off < trim_len;)
-	{
-		int			w = pg_utf_mblen((const unsigned char *) trim_chars + off);
-
-		if (w <= 0 || off + w > trim_len)
-			w = 1;
-		if (w == ch_len && memcmp(trim_chars + off, ch, ch_len) == 0)
-			return true;
-		off += w;
-	}
-	return false;
-}
-
 static bytea *
 property_string_trim(const GqlPropertyScalar *value, const GqlPropertyScalar *chars,
 					 int32 trim_mode, bool request)
@@ -6262,10 +6309,9 @@ property_string_trim(const GqlPropertyScalar *value, const GqlPropertyScalar *ch
 	{
 		while (begin < end)
 		{
-			int			w = pg_utf_mblen((const unsigned char *) begin);
+			int			w = utf8_character_span(pg_utf_mblen((const unsigned char *) begin),
+											(int) (end - begin));
 
-			if (w <= 0 || begin + w > end)
-				w = 1;
 			if (!utf8_char_in_trim_set(begin, w, trim_chars, trim_len))
 				break;
 			begin += w;
@@ -6275,10 +6321,8 @@ property_string_trim(const GqlPropertyScalar *value, const GqlPropertyScalar *ch
 	{
 		while (end > begin)
 		{
-			const char *prev = end - 1;
+			const char *prev = begin + utf8_previous_offset(begin, (int) (end - begin));
 
-			while (prev > begin && (((unsigned char) *prev) & 0xC0) == 0x80)
-				prev--;
 			if (!utf8_char_in_trim_set(prev, (int) (end - prev), trim_chars, trim_len))
 				break;
 			end = prev;
@@ -6560,7 +6604,9 @@ gql_type_bounds_match(Datum value, Oid type, GqlTypeBounds bounds)
 		if (type != FLOAT8OID)
 			return false;
 		f = DatumGetFloat8(value);
-		return isfinite(f) && fabs(f) <= FLT_MAX && (f == 0 || (float4) f != 0);
+		/* §22.10 GR 4 b vii, IA021: round only within the target range.
+		 * A cast to float4 can round a smaller magnitude up to 2^-149. */
+		return isfinite(f) && fabs(f) <= FLT_MAX && (f == 0 || fabs(f) >= FLT_TRUE_MIN);
 	}
 	if (bounds.kind == GQL_BOUND_LENGTH)
 	{
@@ -6579,13 +6625,13 @@ gql_type_bounds_match(Datum value, Oid type, GqlTypeBounds bounds)
 		}
 		else
 			return false;
-		return len >= bounds.lower && len <= bounds.upper;
+		return character_length_matches(len, bounds.lower, bounds.upper);
 	}
 	binary = bounds.kind == GQL_BOUND_SIGNED || bounds.kind == GQL_BOUND_UNSIGNED;
 	uns = bounds.kind == GQL_BOUND_UNSIGNED || bounds.kind == GQL_BOUND_UNSIGNED_DECIMAL;
 	if ((!binary && bounds.kind != GQL_BOUND_DECIMAL && bounds.kind != GQL_BOUND_UNSIGNED_DECIMAL) ||
-		bounds.lower < 0 || bounds.upper <= 0 || bounds.lower > bounds.upper ||
-		bounds.upper > (binary ? 256 : NUMERIC_MAX_PRECISION))
+		(binary ? (bounds.lower != 0 || bounds.upper <= 0 || bounds.upper > 256) :
+		 !valid_decimal_dimensions(bounds.upper, bounds.lower)))
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("invalid GQL numeric bounds")));
 	if (type == INT4OID)
@@ -6602,6 +6648,19 @@ gql_type_bounds_match(Datum value, Oid type, GqlTypeBounds bounds)
 	if (scale > (binary ? 0 : bounds.lower))
 		return false;
 	exponent = binary ? bounds.upper - !uns : bounds.upper - bounds.lower;
+	/* A 131072-digit integral part is valid but its exclusive upper
+	 * bound 10^131072 cannot itself be represented by numeric. For
+	 * wide decimals count digits in the operand instead of building a
+	 * power of ten proportional to the declared precision. */
+	if (!binary && exponent > NUMERIC_MAX_PRECISION)
+	{
+		char	   *text = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(number)));
+		bool		negative = *text == '-';
+		bool		fits = !(uns && negative) && strcspn(text + negative, ".") <= (size_t) exponent;
+
+		pfree(text);
+		return fits;
+	}
 	limit = DatumGetNumeric(DirectFunctionCall2(numeric_power,
 											   NumericGetDatum(int64_to_numeric(binary ? 2 : 10)),
 											   NumericGetDatum(int64_to_numeric(exponent))));
@@ -6666,7 +6725,7 @@ pg_gql_scalar_is_typed(PG_FUNCTION_ARGS)
 
 		if (bound.kind == GQL_BOUND_LENGTH)
 			match = value.kind == GQL_PROPERTY_STRING &&
-				value.value.string.characters >= bound.lower && value.value.string.characters <= bound.upper;
+				character_length_matches(value.value.string.characters, bound.lower, bound.upper);
 		else if (bound.kind == GQL_BOUND_FLOAT32)
 			match = value.kind == GQL_PROPERTY_FLOAT && fabs(value.value.floating) <= FLT_MAX &&
 				(float8) (float4) value.value.floating == value.value.floating;
@@ -6681,165 +6740,167 @@ pg_gql_scalar_is_typed(PG_FUNCTION_ARGS)
 Datum
 pg_gql_check_assignment(PG_FUNCTION_ARGS)
 {
-	if (PG_ARGISNULL(0))
+	switch (assignment_check_status(fcinfo))
 	{
-		if (!PG_ARGISNULL(2) && PG_GETARG_BOOL(2))
+		case ERRCODE_NULL_VALUE_NOT_ALLOWED:
 			ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 							errmsg("NULL is not permitted in this GQL assignment"),
 							gql_status_detail(ERRCODE_NULL_VALUE_NOT_ALLOWED)));
+			break;
+		case GQL_STATUS_INVALID_VALUE_TYPE:
+			ereport(ERROR, (errcode(GQL_STATUS_INVALID_VALUE_TYPE),
+							errmsg("no compatible GQL assignment target"),
+							gql_status_detail(GQL_STATUS_INVALID_VALUE_TYPE)));
+			break;
+		case GQL_STATUS_INVALID_CONSTRAINT:
+			ereport(ERROR, (errcode(GQL_STATUS_INVALID_CONSTRAINT),
+							errmsg("the GQL referent does not satisfy the assignment constraint"),
+							gql_status_detail(GQL_STATUS_INVALID_CONSTRAINT)));
+			break;
+		case 0:
+			break;
+	}
+	if (PG_ARGISNULL(0))
 		PG_RETURN_NULL();
-	}
-	if (PG_ARGISNULL(1) || !PG_GETARG_BOOL(1))
-		ereport(ERROR, (errcode(GQL_STATUS_INVALID_CONSTRAINT),
-						errmsg("the GQL referent does not satisfy the assignment constraint"),
-						gql_status_detail(GQL_STATUS_INVALID_CONSTRAINT)));
 	PG_RETURN_DATUM(PG_GETARG_DATUM(0));
-}
-
-/* §22.10 GR 4 b. The caller supplies the normalized §22.20 order. Evaluate
- * the source once, then try each applicable component against the original
- * value. Never catch an exception from evaluation of the source expression. */
-static bytea *
-assign_string(const GqlPropertyScalar *value, GqlTypeBounds b)
-{
-	GqlPropertyScalar result = *value;
-	int			n = value->value.string.characters;
-	int			bytes = value->value.string.length;
-	const char *data = value->value.string.bytes;
-
-	if (n > b.upper)
-	{
-		int			clip = utf8_prefix_bytes(data, bytes, b.upper);
-
-		for (int i = clip; i < bytes; i++)
-			if (data[i] != ' ')
-				return NULL;
-		result.value.string.length = clip;
-	}
-	else if (n < b.lower)
-	{
-		char	   *padded;
-
-		if (b.lower > GQL_MAX_STRING_CHARS)
-			return NULL;
-		padded = palloc(bytes + b.lower - n);
-		memcpy(padded, data, bytes);
-		memset(padded + bytes, ' ', b.lower - n);
-		result.value.string.bytes = padded;
-		result.value.string.length = bytes + b.lower - n;
-	}
-	return gql_pack_property_scalar(&result);
-}
-
-static bool
-valid_assignment_component(uint32 family, GqlTypeBounds b)
-{
-	if (!b.kind)
-		return family == GQL_TYPED_BOOL || family == GQL_TYPED_STRING ||
-			family == GQL_TYPED_DEC || family == GQL_TYPED_FLOAT;
-	if (b.lower < 0 || b.upper < b.lower)
-		return false;
-	switch (b.kind)
-	{
-		case GQL_BOUND_SIGNED:
-		case GQL_BOUND_UNSIGNED:
-			return (family == GQL_TYPED_INT || family == GQL_TYPED_DEC) && !b.lower && b.upper > 0 && b.upper <= 256;
-		case GQL_BOUND_DECIMAL:
-		case GQL_BOUND_UNSIGNED_DECIMAL:
-			return (family == GQL_TYPED_DEC || family == GQL_TYPED_INT) &&
-				b.upper > 0 && b.upper <= NUMERIC_MAX_PRECISION;
-		case GQL_BOUND_FLOAT32:
-			return family == GQL_TYPED_FLOAT && !b.lower && b.upper == 32;
-		case GQL_BOUND_LENGTH:
-			return family == GQL_TYPED_STRING;
-		default:
-			return false;
-	}
 }
 
 /* PG's non-throwing conversion can round across a range boundary.
  * Check an endpoint against the exact source before accepting it. */
 static bool
-assignment_float_in_range(Numeric exact, float8 f)
+assignment_float_in_range(Numeric exact, float8 f, bool single)
 {
+	float8		minimum = single ? FLT_TRUE_MIN : DBL_TRUE_MIN;
+	float8		maximum = single ? FLT_MAX : DBL_MAX;
 	Numeric		limit;
 	int32		order;
 
 	if (!isfinite(f))
 		return false;
-	if (f != 0 && fabs(f) != DBL_TRUE_MIN && fabs(f) != DBL_MAX)
+	if (f != 0 && fabs(f) != minimum && fabs(f) != maximum)
 		return true;
 	limit = exact_float_numeric(f);
 	order = DatumGetInt32(DirectFunctionCall2(numeric_cmp, NumericGetDatum(exact), NumericGetDatum(limit)));
 	pfree(limit);
 	if (f == 0)
 		return order == 0;
-	if (fabs(f) == DBL_MAX)
+	if (fabs(f) == maximum)
 		return f > 0 ? order <= 0 : order >= 0;
 	return f > 0 ? order >= 0 : order <= 0;
 }
 
+/* A decimal can round to a binary64 midpoint between two binary32
+ * values. Round once at the destination precision, leaving the original
+ * available if this alternative fails (§22.10 GR 4 b). */
+static bool
+assign_exact_float(Numeric exact, bool single, float8 *result)
+{
+	if (single)
+	{
+		ErrorSaveContext escontext = {.type = T_ErrorSaveContext};
+		char	   *decimal = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(exact)));
+		Datum		value;
+		bool		ok = DirectInputFunctionCallSafe(float4in, decimal, InvalidOid, -1,
+													(Node *) &escontext, &value);
+
+		pfree(decimal);
+		if (!ok)
+			return false;
+		*result = DatumGetFloat4(value);
+	}
+	else if (!implicit_binary64(exact, result))
+		return false;
+	return assignment_float_in_range(exact, *result, single);
+}
+
+#include "assignment_scan.h"
+
+static bool
+assignment_try_component(bytea *frame, const GqlPropertyScalar *value,
+						 const int32_t *words, GqlAssignmentTrial *trial, bool check_only)
+{
+	GqlAssignmentComponent component = assignment_read_component(words);
+	uint32		family = component.family;
+	GqlTypeBounds b = component.bounds;
+
+	if (family == GQL_TYPED_BOOL && value->kind == GQL_PROPERTY_BOOL)
+	{
+		trial->result = frame;
+		return true;
+	}
+	if (family == GQL_TYPED_STRING && value->kind == GQL_PROPERTY_STRING)
+	{
+		bytea	   *result = b.kind && !check_only ? assign_string(value, b) : frame;
+
+		if (result)
+		{
+			trial->result = result;
+			return true;
+		}
+		trial->failure = ERRCODE_STRING_DATA_RIGHT_TRUNCATION;
+	}
+	if (!gql_property_is_numeric(value) ||
+		!(family & (GQL_TYPED_INT | GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
+		return false;
+	if (check_only)
+	{
+		trial->result = frame;
+		return true;
+	}
+	trial->failure = ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE;
+	if (family == GQL_TYPED_FLOAT)
+	{
+		GqlPropertyScalar result = {.kind = GQL_PROPERTY_FLOAT};
+		float8		f;
+
+		if (value->kind == GQL_PROPERTY_EXACT)
+		{
+			if (!trial->exact)
+				trial->exact = property_as_numeric(value);
+			if (!assign_exact_float(trial->exact, b.kind == GQL_BOUND_FLOAT32, &f))
+				return false;
+		}
+		else
+		{
+			f = property_as_float(value, false);
+			if (b.kind == GQL_BOUND_FLOAT32)
+			{
+				/* Check the unrounded value just as for exact inputs. */
+				if (!gql_type_bounds_match(Float8GetDatum(f), FLOAT8OID, b))
+					return false;
+				f = (float4) f;
+			}
+		}
+		result.value.floating = f;
+		trial->result = gql_pack_property_scalar(&result);
+		return true;
+	}
+	if (!trial->exact)
+		trial->exact = property_as_numeric(value);
+	if (!b.kind)
+	{
+		trial->result = gql_pack_exact_scalar(trial->exact);
+		return true;
+	}
+	if (gql_type_bounds_match(NumericGetDatum(trial->exact), NUMERICOID, b))
+	{
+		trial->result = gql_pack_exact_scalar(DatumGetNumeric(
+			DirectFunctionCall2(numeric_round, NumericGetDatum(trial->exact), Int32GetDatum(b.lower))));
+		return true;
+	}
+	return false;
+}
+
 static bytea *
-try_assignment(bytea *frame, const int32 *items, int count, int *error)
+try_assignment(bytea *frame, const int32 *items, int count, int *error, bool check_only)
 {
 	GqlPropertyScalar value;
-	Numeric		exact = NULL;
-	int			failure = 0;
 
-	for (int i = 0; i < count; i += 4)
-		if (!valid_assignment_component(items[i], (GqlTypeBounds) {items[i + 1], items[i + 2], items[i + 3]}))
-			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-							errmsg("invalid GQL assignment component")));
+	if (!assignment_options_valid(items, count))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid GQL assignment component")));
 	gql_decode_property_scalar(frame, &value);
-	for (int i = 0; i < count; i += 4)
-	{
-		uint32		family = items[i];
-		GqlTypeBounds b = {items[i + 1], items[i + 2], items[i + 3]};
-
-		if (family == GQL_TYPED_BOOL && value.kind == GQL_PROPERTY_BOOL)
-			return frame;
-		if (family == GQL_TYPED_STRING && value.kind == GQL_PROPERTY_STRING)
-		{
-			bytea	   *result = b.kind ? assign_string(&value, b) : frame;
-
-			if (result)
-				return result;
-			failure = ERRCODE_STRING_DATA_RIGHT_TRUNCATION;
-		}
-		if (!gql_property_is_numeric(&value) ||
-			!(family & (GQL_TYPED_INT | GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
-			continue;
-		failure = ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE;
-		if (family == GQL_TYPED_FLOAT)
-		{
-			GqlPropertyScalar result = {.kind = GQL_PROPERTY_FLOAT};
-			float8		f;
-
-			if (value.kind == GQL_PROPERTY_EXACT)
-			{
-				if (!exact)
-					exact = property_as_numeric(&value);
-				f = DatumGetFloat8(DirectFunctionCall1(numeric_float8_no_overflow, NumericGetDatum(exact)));
-				if (!assignment_float_in_range(exact, f))
-					continue;
-			}
-			else
-				f = property_as_float(&value);
-			if (b.kind && !gql_type_bounds_match(Float8GetDatum(f), FLOAT8OID, b))
-				continue;
-			result.value.floating = b.kind ? (float4) f : f;
-			return gql_pack_property_scalar(&result);
-		}
-		if (!exact)
-			exact = property_as_numeric(&value);
-		if (!b.kind)
-			return gql_pack_exact_scalar(exact);
-		if (gql_type_bounds_match(NumericGetDatum(exact), NUMERICOID, b))
-			return gql_pack_exact_scalar(DatumGetNumeric(
-				DirectFunctionCall2(numeric_round, NumericGetDatum(exact), Int32GetDatum(b.lower))));
-	}
-	*error = failure ? failure : GQL_STATUS_INVALID_VALUE_TYPE;
-	return NULL;
+	return assignment_scan_components(frame, &value, items, count, error, check_only);
 }
 
 static void
@@ -6863,7 +6924,7 @@ pg_gql_assign_scalar(PG_FUNCTION_ARGS)
 	if (ARR_NDIM(options) != 1 || ARR_HASNULL(options) || !count || count % 4)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("expected GQL assignment candidates as integer quadruples")));
-	result = try_assignment(PG_GETARG_BYTEA_PP(0), items, count, &failure);
+	result = try_assignment(PG_GETARG_BYTEA_PP(0), items, count, &failure, false);
 	if (!result)
 		assignment_failure(failure);
 	PG_RETURN_BYTEA_P(result);
@@ -6909,6 +6970,7 @@ pg_gql_assign_components(PG_FUNCTION_ARGS)
 		{
 			int			nullable;
 			int			n;
+			GqlAssignmentVisit visit;
 
 			if (count - pos < 2)
 				goto invalid;
@@ -6916,23 +6978,23 @@ pg_gql_assign_components(PG_FUNCTION_ARGS)
 			n = items[pos++];
 			if ((nullable != 0 && nullable != 1) || n < 1 || n > (count - pos) / 4)
 				goto invalid;
-			if (!failure && selected < 0)
+			visit = assignment_child_visit(selected < 0, false, failure);
+			if (visit.active)
 			{
 				if (nulls[i])
 				{
-					if (!nullable)
+					if (!nullable && !failure)
 						failure = ERRCODE_NULL_VALUE_NOT_ALLOWED;
 				}
 				else
 					output[i] = PointerGetDatum(try_assignment(DatumGetByteaPP(input[i]),
-															   items + pos, 4 * n, &failure));
+															   items + pos, 4 * n, &failure, visit.check_only));
 			}
 			pos += 4 * n;
 		}
 		if (selected < 0 && !failure)
 			selected = keep;
-		if (!first_error)
-			first_error = failure;
+		first_error = assignment_first_diagnostic(first_error, failure);
 	}
 	if (selected >= 0)
 	{
@@ -6949,109 +7011,9 @@ invalid:
 	PG_RETURN_NULL();
 }
 
-/* §22.10 GR 4 b. A choice belongs to a particular site. A failed child
- * invalidates the entire enclosing alternative. Every successful branch
- * writes the same leaf slots, including a zero tag for discarded NULLs.
- * Parse skipped branches as well, since this function is callable from SQL. */
-typedef struct AssignmentTree
-{
-	const int32 *next;
-	const int32 *end;
-	int			width;
-	Datum	   *input;
-	bool	   *nulls;
-	Datum	   *converted;
-	bool	   *empty;
-	Datum	   *tags;
-} AssignmentTree;
+#include "assignment_leaf.h"
 
-static int
-assignment_word(AssignmentTree *tree)
-{
-	if (tree->next == tree->end)
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						errmsg("incomplete GQL constructor assignment")));
-	return *tree->next++;
-}
-
-static int
-assign_site(AssignmentTree *tree, bool active)
-{
-	int			count = assignment_word(tree);
-	int			first = 0;
-	bool		selected = false;
-
-	check_stack_depth();
-	if (count <= 0)
-		goto invalid;
-	for (int i = 0; i < count; i++)
-	{
-		int			children = assignment_word(tree);
-		int			failure = 0;
-		bool		attempt = active && !selected;
-
-		if (children > 0)
-		{
-			/* Check the discarded suffix before converting any element. */
-			if (assignment_word(tree))
-				failure = GQL_STATUS_ARRAY_TRUNCATION;
-			for (int j = 0; j < children; j++)
-			{
-				int			status = assign_site(tree, attempt && !failure);
-
-				if (!failure)
-					failure = status;
-			}
-		}
-		else
-		{
-			int			n = assignment_word(tree);
-			int			tag = assignment_word(tree);
-			int			status = assignment_word(tree);
-
-			if (n < 0 || n >= tree->width || status < 0 || status > 3)
-				goto invalid;
-			if (attempt)
-			{
-				tree->tags[n] = Int32GetDatum(tag);
-				tree->empty[n] = true;
-				if (status)
-					failure = status == 1 ? ERRCODE_NULL_VALUE_NOT_ALLOWED :
-						status == 2 ? GQL_STATUS_INVALID_CONSTRAINT : GQL_STATUS_INVALID_VALUE_TYPE;
-			}
-			if (children == -1)
-			{
-				if (tree->end - tree->next < 4)
-					goto invalid;
-				if (attempt && !failure && !tree->nulls[n])
-				{
-					bytea	   *frame = try_assignment(DatumGetByteaPP(tree->input[n]),
-													   tree->next, 4, &failure);
-
-					if (frame)
-					{
-						tree->converted[n] = PointerGetDatum(frame);
-						tree->empty[n] = false;
-					}
-				}
-				tree->next += 4;
-			}
-			else if (children != 0)
-				goto invalid;
-		}
-		if (attempt && !failure)
-			selected = true;
-		/* §22.10 GR 4 b i. Incompatible dynamic types are not in
-		 * the list of candidates whose first error is significant. */
-		if (failure && (!first || first == GQL_STATUS_INVALID_VALUE_TYPE))
-			first = failure;
-	}
-	return selected || !active ? 0 : first;
-invalid:
-	ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					errmsg("invalid GQL constructor assignment tree")));
-	return 0;
-}
+#include "assignment_site.h"
 
 Datum
 pg_gql_assign_tree(PG_FUNCTION_ARGS)
@@ -7061,23 +7023,24 @@ pg_gql_assign_tree(PG_FUNCTION_ARGS)
 	AssignmentTree tree = {0};
 	TupleDesc	desc;
 	Datum		result[2];
+	Datum	   *converted;
+	Datum	   *tags;
+	bool	   *empty;
 	bool		nulls[2] = {false, false};
 	int			lower = 1;
 	int			status;
 
-	if (ARR_NDIM(values) != 1 || ARR_NDIM(program) != 1 || ARR_HASNULL(program) ||
+	if (!assignment_input_shape(values, program) ||
 		get_call_result_type(fcinfo, NULL, &desc) != TYPEFUNC_COMPOSITE)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("invalid GQL constructor assignment arrays")));
-	tree.next = (const int32 *) ARR_DATA_PTR(program);
-	tree.end = tree.next + ARR_DIMS(program)[0];
-	deconstruct_array(values, ARR_ELEMTYPE(values), -1, false, TYPALIGN_INT,
-					  &tree.input, &tree.nulls, &tree.width);
-	tree.converted = palloc0_array(Datum, tree.width);
-	tree.empty = palloc_array(bool, tree.width);
-	memset(tree.empty, true, tree.width * sizeof(bool));
-	tree.tags = palloc0_array(Datum, tree.width);
-	status = assign_site(&tree, true);
+	assignment_read_inputs(&tree, values, program);
+	converted = palloc0_array(Datum, tree.width);
+	empty = palloc_array(bool, tree.width);
+	memset(empty, true, tree.width * sizeof(bool));
+	tags = palloc0_array(Datum, tree.width);
+	assignment_set_output_slots(&tree, converted, empty, tags);
+	status = assign_site(&tree, true, false);
 	if (tree.next != tree.end)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("unexpected trailing GQL constructor assignment data")));
@@ -7087,33 +7050,6 @@ pg_gql_assign_tree(PG_FUNCTION_ARGS)
 												 ARR_ELEMTYPE(values), -1, false, TYPALIGN_INT));
 	result[1] = PointerGetDatum(construct_array(tree.tags, tree.width, INT4OID, 4, true, TYPALIGN_INT));
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(desc, result, nulls)));
-}
-
-/* §22.10 GR 4 b v-vi. Byte strings use zero octets for both padding
- * and truncation. A failed attempt leaves the input untouched. */
-static bytea *
-assign_bytes(bytea *input, GqlTypeBounds b)
-{
-	const char *data = VARDATA_ANY(input);
-	int			len = VARSIZE_ANY_EXHDR(input);
-	bytea	   *result;
-	int			size;
-
-	if (b.kind != GQL_BOUND_LENGTH || b.lower < 0 || b.upper < b.lower)
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						errmsg("invalid GQL byte string assignment bounds")));
-	for (int i = b.upper; i < len; i++)
-		if (data[i] != 0)
-			return NULL;
-	size = Max(b.lower, Min(len, b.upper));
-	if (size == len)
-		return input;
-	if (size > MaxAllocSize - VARHDRSZ)
-		return NULL;
-	result = palloc0(VARHDRSZ + size);
-	SET_VARSIZE(result, VARHDRSZ + size);
-	memcpy(VARDATA(result), data, Min(len, size));
-	return result;
 }
 
 Datum
@@ -7160,10 +7096,8 @@ pg_gql_check_type_bounds(PG_FUNCTION_ARGS)
 		match = gql_type_bounds_match(PG_GETARG_DATUM(0), type, bounds);
 	}
 	if (!match)
-		ereport(ERROR,
-				(errcode(bounds.kind == GQL_BOUND_LENGTH ? ERRCODE_STRING_DATA_RIGHT_TRUNCATION :
-						 ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
-				 errmsg("value does not fit the declared GQL type")));
+		assignment_failure(bounds.kind == GQL_BOUND_LENGTH ? ERRCODE_STRING_DATA_RIGHT_TRUNCATION :
+						   ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE);
 	/* Validation above has already ruled out discarding significant digits. */
 	if (type == NUMERICOID && (bounds.kind == GQL_BOUND_DECIMAL ||
 							   bounds.kind == GQL_BOUND_UNSIGNED_DECIMAL ||
@@ -7194,7 +7128,7 @@ pg_gql_property_satisfies(PG_FUNCTION_ARGS)
 				 errmsg("property constraints support boolean, integer, bigint, numeric, double precision and text")));
 
 	value = PG_ARGISNULL(0) ? NULL : PG_GETARG_JSONB_P(0);
-	status = convert_property(value, type, PG_NARGS() == 6 ? &converted : NULL);
+	status = convert_property(value, type, PG_NARGS() == 6 ? &converted : NULL, false);
 	if (status == GQL_PROPERTY_OK && PG_NARGS() == 6)
 	{
 		GqlTypeBounds bounds;

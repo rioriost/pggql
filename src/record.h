@@ -6,6 +6,9 @@
 #include "utils/jsonb.h"
 #include "utils/uuid.h"
 
+#include "element_reference_type.h"
+#include "record_layout.h"
+
 #ifndef pg_fallthrough
 #if !defined(__FRAMAC__) && (defined(__GNUC__) || defined(__clang__))
 #define pg_fallthrough __attribute__((fallthrough))
@@ -15,45 +18,6 @@
 #endif
 
 #define GQL_STATUS_MULTIPLE_ASSIGNMENTS MAKE_SQLSTATE('2', '2', 'G', '0', 'M')
-#define GQL_MAX_STRING_CHARS 131072
-
-#define GQL_NODE_RECORD_V1 0x11
-#define GQL_EDGE_RECORD_V1 0x12
-#define GQL_EDGE_RECORD_V2 0x22
-#define GQL_NODE_RECORD_V3 0x31
-#define GQL_EDGE_RECORD_V3 0x32
-#define GQL_NODE_RECORD_V4 0x41
-#define GQL_EDGE_RECORD_V4 0x42
-#define GQL_NODE_RECORD_V5 0x51
-#define GQL_EDGE_RECORD_V5 0x52
-
-static inline bool
-gql_edge_record_kind(uint8 kind)
-{
-	return kind == GQL_EDGE_RECORD_V1 || kind == GQL_EDGE_RECORD_V2 ||
-		kind == GQL_EDGE_RECORD_V3 || kind == GQL_EDGE_RECORD_V4 ||
-		kind == GQL_EDGE_RECORD_V5;
-}
-
-static inline bool
-gql_directed_record_layout(uint8 kind)
-{
-	return kind == GQL_EDGE_RECORD_V4 || kind == GQL_EDGE_RECORD_V5;
-}
-
-static inline bool
-gql_incarnation_record_layout(uint8 kind)
-{
-	return kind == GQL_NODE_RECORD_V5 || kind == GQL_EDGE_RECORD_V5;
-}
-
-static inline bool
-gql_stored_record_kind(uint8 kind)
-{
-	return kind == GQL_NODE_RECORD_V3 || kind == GQL_EDGE_RECORD_V2 ||
-		kind == GQL_NODE_RECORD_V4 || kind == GQL_EDGE_RECORD_V3 ||
-		kind == GQL_EDGE_RECORD_V4 || gql_incarnation_record_layout(kind);
-}
 
 typedef struct GqlRecordBytes
 {
@@ -75,59 +39,6 @@ typedef struct GqlRecordView
 	GqlRecordBytes labels;
 	GqlRecordBytes properties;
 } GqlRecordView;
-
-#define GQL_MAX_EXACT_SCALE 16383
-#define GQL_REQUEST_NODE 0x17
-#define GQL_REQUEST_EDGE 0x18
-
-typedef enum GqlPropertyScalarKind
-{
-	GQL_PROPERTY_BOOL = 0x11,
-	GQL_PROPERTY_INT = 0x12,
-	GQL_PROPERTY_FLOAT = 0x13,
-	GQL_PROPERTY_STRING = 0x14,
-	GQL_PROPERTY_EXACT = 0x15
-} GqlPropertyScalarKind;
-
-typedef struct GqlPropertyScalar
-{
-	GqlPropertyScalarKind kind;
-	union
-	{
-		bool		boolean;
-		int32		integer;
-		float8		floating;
-		struct
-		{
-			const char *bytes;
-			Size		length;
-		}			exact;
-		struct
-		{
-			const char *bytes;
-			Size		length;
-			int			characters;		/* Set by the decoder. */
-		}			string;
-	}			value;
-} GqlPropertyScalar;
-
-static inline bool
-gql_property_is_numeric(const GqlPropertyScalar *scalar)
-{
-	return scalar->kind == GQL_PROPERTY_INT ||
-		scalar->kind == GQL_PROPERTY_FLOAT ||
-		scalar->kind == GQL_PROPERTY_EXACT;
-}
-
-typedef struct GqlElementReference
-{
-	uint64		system;
-	Oid			database;
-	Oid			graph;
-	int64		id;
-	pg_uuid_t	incarnation;
-	bool		node;
-} GqlElementReference;
 
 /* Length-bounded UTF-8 count including U+0000; -1 for invalid UTF-8. */
 extern int gql_property_string_length(const char *data, Size size);

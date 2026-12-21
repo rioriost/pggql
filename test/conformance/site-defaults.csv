@@ -1,0 +1,42 @@
+outer,inner,direction,absent,block,review
+96,97,input,-,query_minimum/inherited_sites,The composite statement supplies the fixed record and unit table to its expression
+97,100,input,-,query_minimum/inherited_sites,The primary receives the expression inputs before any page
+100,101,output,-,query_minimum/inherited_sites,The sole linear child publishes its record and ordered table and material result together
+109,110,input,-,query_minimum/inherited_sites,The simple statement passes its incoming sites to the primitive
+109,110,output,-,query_minimum/inherited_sites,The primitive supplies the next boundary and an omitted execution result
+110,111,input,-,query_minimum/inherited_sites,A MATCH following the initial sort receives an ordered table and a fixed outer field
+110,111,output,-,query_minimum/inherited_sites,The following sort sees the unordered MATCH output with a new local column
+110,126,input,-,query_minimum/inherited_sites,The first and last simple pages receive different input headings
+110,126,output,-,query_minimum/inherited_sites,An initial and a later sort propagate the ordering and the empty result type
+38,54,input,-,query_minimum/statement_sites,The catalog child receives the program record and its unit table
+38,54,output,-,query_minimum/statement_sites,The statement retains both sites and publishes the catalog empty type
+38,96,input,-,query_minimum/statement_sites,The query statement receives the program sites before the first MATCH
+38,96,output,-,query_minimum/statement_sites,An empty ordered result keeps a material table type with the projected heading
+101,107,input,-,query_minimum/statement_sites,The linear body sees both sites before the first simple clause
+107,108,input,-,query_minimum/statement_sites,The simple sequence starts before MATCH adds a column to its heading
+128,129,input,-,query_minimum/boolean_sites,The body inherits RETURN input before any item is evaluated
+129,130,input,-,query_minimum/boolean_sites,The list sees the original MATCH heading for both Boolean expressions
+131,451,input,-,query_minimum/boolean_sites,The aggregating expression sees the declared item input before row amendment
+451,443,input,-,query_minimum/boolean_sites,An ungrouped value expression retains the declared row and table
+443,515,input,-,query_minimum/boolean_sites,The Boolean child inherits the local node column outside a pattern
+443,515,output,or ot,query_minimum/boolean_sites,The expression keeps both absent working outputs and a material nullable Boolean
+451,443,output,or ot,query_minimum/boolean_sites,The aggregating expression publishes the same nullable Boolean in both columns
+29,34,output,or ot,query_minimum/statement_sites,Only the omitted result type of the catalog body reaches the catalog specification
+28,29,output,or ot,query_minimum/statement_sites,The procedure retains the empty type without exposing statement working sites
+33,34,output,or ot,query_minimum/statement_sites,An empty ordered query still passes its table type to the query specification
+28,33,output,or ot,query_minimum/statement_sites,The procedure receives the table type without outgoing working sites
+111,112,input,-,query_minimum/simple_match_sites,The correlated field remains fixed on entry to the simple match
+112,152,input,-,query_minimum/simple_match_sites,The binding table starts with an empty local heading and a fixed node
+152,156,input,-,query_minimum/simple_match_sites,The graph pattern receives the outer field before declaring its own node
+112,152,output,or ot,query_minimum/simple_match_sites,The combined table includes both nodes even on no rows while MATCH itself has the empty result type
+280,281,input,-,query_minimum/sort_inheritance,ORDER BY gives the list the incoming table and fixed outer field before amendment
+281,282,input,-,query_minimum/sort_inheritance,Both sort specifications see the same fixed record and the local MATCH column
+283,451,input,-,query_minimum/sort_inheritance,Each correlated key passes its amended record and unit table to the operand
+520,418,input,-,query_minimum/predicate_inheritance,The Boolean primary gives its fixed and local types to the predicate
+418,424,input,-,query_minimum/predicate_inheritance,The null predicate receives the same local heading and fixed outer field
+418,424,output,or ot result,query_minimum/predicate_inheritance,The unary predicate retains absent declarations while the null test evaluates to a Boolean
+520,418,output,or ot result,query_minimum/predicate_inheritance,The Boolean primary retains absent declarations before the enclosing Boolean expression declares its result
+417,515,input,-,query_minimum/predicate_inheritance,The search condition gives the Boolean expression its candidate record and unit table
+417,515,output,or ot,query_minimum/predicate_inheritance,The search condition inherits the declared nullable Boolean even when the input row is discarded
+32,33,input,-,query_minimum/nested_optional_sites,Ambient braces preserve the fixed caller record and unit table at the nested specification boundary
+111,113,input,-,query_minimum/nested_optional_sites,The optional branch retains the fixed caller and receives the preceding ordered local heading

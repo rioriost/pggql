@@ -310,7 +310,8 @@ BEGIN
     BEGIN
         PERFORM * FROM gql.request('USE gr MATCH p = (a:S)-[e:R]->{1,2}(b) ORDER BY PATH_LENGTH(p) LIMIT 0 MATCH (x) RETURN x.i AS v',p_max_states=>1) AS t(v gql.property_scalar);
         RAISE EXCEPTION 'expected program_limit_exceeded';
-    EXCEPTION WHEN program_limit_exceeded THEN NULL;
+    EXCEPTION WHEN OTHERS THEN
+        ASSERT SQLSTATE = '54000', SQLSTATE;
     END;
     BEGIN
         PERFORM * FROM gql.request('USE gr MATCH (a:S)-[e:R]->{1,3}(b) ORDER BY c.i LIMIT 1 MATCH (b)-[f:R]->{1,2}(c) RETURN c.i AS v') AS t(v gql.property_scalar);
@@ -325,6 +326,81 @@ BEGIN
     PERFORM gql.request('DROP GRAPH gr2');
     PERFORM gql.request('DROP GRAPH gr');
 END $$;
+
+-- §4.8.1. A nonempty result containing UNKNOWN is neither an empty
+-- binding table nor an omitted result. Keep the path operand layout
+-- separate from the final projection's SQL carriers.
+DO $quantified_results$
+DECLARE
+    q text;
+    prefix constant text := 'MATCH (a:N)-[e:E]->{1,2}(b) RETURN ';
+    item record;
+    observed boolean[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH result_paths ANY');
+    PERFORM gql.request('SESSION SET GRAPH result_paths');
+    PERFORM gql.request('INSERT (a:N)-[:E]->(a),(b:N)-[:E]->(b)');
+    ASSERT (SELECT count(*)=4 AND count(v)=0 FROM gql.request(prefix||'UNKNOWN AS v') t(v boolean));
+    ASSERT (SELECT count(*)=4 AND count(v)=0 FROM gql.request(prefix||'UNKNOWN AS v') t(v jsonb));
+    ASSERT (SELECT count(*)=4 AND count(v)=0 AND bool_and(w AND x=1.25 AND y='abc')
+        FROM gql.request(prefix||$g$NULL AS v,TRUE AS w,1.25 AS x,'abc' AS y$g$)
+        t(v boolean,w boolean,x numeric,y text));
+    ASSERT (SELECT count(*)=1 AND count(v)=0 FROM gql.request(
+        prefix||'DISTINCT UNKNOWN AS v ORDER BY v') t(v boolean));
+    ASSERT (SELECT count(*)=2 AND count(v)=0 FROM gql.request(
+        prefix||'UNKNOWN AS v ORDER BY v OFFSET 1 LIMIT 2') t(v boolean));
+    ASSERT (SELECT count(*)=2 AND count(v)=0 FROM gql.request(
+        'MATCH ANY SHORTEST (a:N)-[e:E]->+(b) RETURN UNKNOWN AS v') t(v boolean));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(prefix||'UNKNOWN AS v LIMIT 0') t(v boolean));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(replace(prefix,':N',':Missing')||'1/0=0 AS v') t(v boolean));
+    BEGIN
+        PERFORM FROM gql.request(prefix||'TRUE AS v LIMIT 0') t(v integer);
+        RAISE EXCEPTION 'incompatible carrier on an empty table';
+    EXCEPTION WHEN datatype_mismatch THEN NULL;
+    END;
+    FOREACH q IN ARRAY ARRAY[
+        prefix||'1/0=0 AS v LIMIT 0',
+        prefix||'1/0=0 AS v ORDER BY v LIMIT 0',
+        prefix||'1/0=0 AS v LIMIT 0 UNION ALL RETURN 1=1 AS v',
+        prefix||'1/0=0 AS v LIMIT 0 UNION ALL RETURN TRUE AS v',
+        'MATCH ANY SHORTEST (a:N)-[e:E]->+(b) RETURN 1/0=0 AS v LIMIT 0'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'page skipped result evaluation in %', q;
+        EXCEPTION WHEN division_by_zero THEN NULL;
+        END;
+    END LOOP;
+    -- §14.2. A streamed left branch still contributes an entire table.
+    FOR item IN SELECT * FROM (VALUES
+        ('1=1 AS v UNION ALL RETURN TRUE AS v',ARRAY[true,true,true,true,true]),
+        ('TRUE AS v UNION ALL RETURN 1=0 AS v',ARRAY[false,true,true,true,true]),
+        ('UNKNOWN AS v UNION ALL RETURN TRUE AS v',ARRAY[true,NULL,NULL,NULL,NULL]),
+        ('UNKNOWN AS v UNION DISTINCT RETURN TRUE AS v',ARRAY[true,NULL]),
+        ('UNKNOWN AS v EXCEPT RETURN TRUE AS v',ARRAY[NULL]::boolean[]),
+        ('TRUE AS v EXCEPT ALL RETURN TRUE AS v',ARRAY[true,true,true]),
+        ('TRUE AS v INTERSECT ALL RETURN TRUE AS v',ARRAY[true]),
+        ('UNKNOWN AS v INTERSECT RETURN TRUE AS v',ARRAY[]::boolean[]),
+        ('UNKNOWN AS v OTHERWISE RETURN TRUE AS v',ARRAY[NULL,NULL,NULL,NULL]::boolean[]),
+        ('UNKNOWN AS v LIMIT 0 OTHERWISE RETURN TRUE AS v',ARRAY[true])
+    ) s(stmt,want) LOOP
+        q := prefix||item.stmt;
+        SELECT coalesce(array_agg(v ORDER BY v),ARRAY[]::boolean[]) INTO observed
+        FROM gql.request(q) AS t(v boolean);
+        ASSERT observed IS NOT DISTINCT FROM item.want,q;
+    END LOOP;
+    ASSERT (SELECT count(*)=3 AND count(v)=1 FROM gql.request(
+        'MATCH ANY SHORTEST (a:N)-[e:E]->+(b) RETURN UNKNOWN AS v UNION ALL RETURN TRUE AS v')
+        t(v boolean));
+    BEGIN
+        PERFORM FROM gql.request(prefix||'UNKNOWN AS v UNION ALL RETURN TRUE AS v',p_max_states=>1)
+            t(v boolean);
+        RAISE EXCEPTION 'a composite path omitted its state budget';
+    EXCEPTION WHEN program_limit_exceeded THEN NULL;
+    END;
+    ASSERT NOT EXISTS (SELECT FROM (SELECT gql.request(prefix||'UNKNOWN AS v SESSION CLOSE')) s);
+    PERFORM gql.request('DROP GRAPH result_paths');
+END $quantified_results$;
 
 DROP EXTENSION pg_gql;
 SELECT 'correlated paths and intermediate MATCH pages checked';

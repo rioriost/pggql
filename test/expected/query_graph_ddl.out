@@ -1,5 +1,8 @@
 -- SPDX-License-Identifier: MIT
 \set ECHO none
+open graph create, replace and drop checked
+open graph descriptor name lifecycle checked
+request stack entry and cleanup checked
 NOTICE:  00000
 t
 NOTICE:  00000

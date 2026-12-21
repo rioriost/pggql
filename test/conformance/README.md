@@ -1,0 +1,237 @@
+# Minimum conformance review
+
+This ledger tracks the GC04 + GG01 profile on UTF-8 databases. The scope
+is [ISO/IEC 39075:2024](https://www.iso.org/standard/76120.html) with
+[Cor.1](https://www.iso.org/standard/93701.html). See the
+[review notes in Japanese](../../docs/iso_24_2_ja.md) for decisions,
+implementation choices and open issues.
+
+## Reproduce the report
+
+`prerequisites.csv` connects the opening obligations of §24.2 to the
+individual checks in `rules.csv`. Filter on a claim and results other than
+`pass` to see unresolved prerequisites. For language semantics the review
+uses all required or pending rules outside §24.2. For the data model it
+checks at least §§4.2–4.4, 4.12–4.17, 5.3 and 18.8–18.9. This subset is
+a project review choice. The lists overlap and never add to the rule
+count. Passing every prerequisite does not establish either claim.
+Each still needs its own review and evidence on both servers.
+The `open_model_probe` and `syntax_semantics_probe` blocks of
+`query_minimum` provide examples for those two claims. Both claims remain
+partial. Even if all required items have observed examples, the completion
+gate rejects unresolved rules and leaves the conformance percentage unset.
+
+The generated `site-arities.csv` records the possible counts of immediate
+children for each grammar production before profile selection. The counts
+are saturated at two (0, 1, 2 or more). Opaque productions need manual
+review. The report joins these shapes to rule decisions in `sites.csv`.
+Even a single child does not establish that a parent inherits its output.
+These observations alone never promote a rule to pass.
+
+The hand-reviewed [site-overrides.csv](site-overrides.csv) maps §4.8.1
+exceptions to required syntax rules under GC04 and GG01 with Cor.1.
+Each row identifies the rule, subdivision (a dash for the whole rule),
+and one path of production numbers from its clause to a target occurrence.
+A path is an example of containment. Repetition, recursion and rewrites
+can yield further occurrences. The final column identifies a check that
+would be needed to connect the path to the implementation.
+
+* `set` identifies a descriptor declaration on the given route.
+  `case` also needs the indicated branch or evaluation context.
+  Keep distinct alternatives separate. The input pair `ir it` names
+  record and table, and the output triple `or ot result` also includes the
+  expression or statement type. One declaration blocks the default for its
+  entire group. A declared empty type still counts.
+* `require` constrains an existing type. `rewrite` and `derive` identify
+  relevant substitutions and intermediate constructions. These entries
+  alone supply no declaration.
+* The generated `site-review.csv` covers all 327 required productions.
+  References have the form `kind:rule/part@path`. Each of the five site
+  columns records known declarations only. `mapped-paths` applies to those
+  occurrences only. An empty cell leaves the question open. In particular,
+  `review-unary` calls for checking the absence of explicit declarations.
+  `non-unary` rules out the joint output default even for a parse with
+  one child. `unknown-arity` needs a separate grammar review.
+
+The `runtime` column tracks per-occurrence execution evidence separately
+from individual rule decisions. The `probes` column links specific
+declarations in `site-probes.csv` to SQL blocks that call C descriptor
+checks. Each listed block must belong to its source rule. A paired run
+marks a production `sampled` only when every listed probe has associated
+evidence on both servers. This covers just the named examples. All other
+productions and static runs stay `unverified`. Neither the probe links
+nor the optional XML and Lean checks affect the score.
+
+The `query_minimum/result_sites` block compares logical field descriptors
+at the planned projection and result. A PostgreSQL carrier such as JSONB
+can represent several distinct GQL types. The page probes also follow
+the source column in projection order before looking up its alias in
+the normalized input record. Neither check establishes that an unlisted
+occurrence inherits a default site.
+
+The separate `site-defaults.csv` records reviewed immediate edges.
+The XML audit checks direct containment. For output probes the
+`absent` column selects the individual rules for missing working records
+(`or`), working tables (`ot`) and results (`result`). A dash means that all
+three descriptors exist, including an empty type for an omitted result.
+Input probes always use a dash. Input inheritance requires
+both incoming sites to be unspecified at the child. Output inheritance
+also requires a unary parent in the full grammar and all three parent
+outputs to be unspecified. An input override on a terminal page does
+not apply to a page contained in a primitive query statement. When
+statements are fused, the C check reconstructs the boundary and compares
+it with adjacent sites of the actual plan.
+
+Read `inherited_inputs`, `inherited_outputs` and `inheritance_runtime`
+independently of the explicit declaration columns. Only the listed edges
+are sampled. Count a production once if either runtime column is sampled.
+These checks do not promote a partial clause to a pass.
+
+With a local copy of the 2024 annex, add
+`--site-xml "docs/iso39075/ISO_IEC_39075(en).bnf.xml"` to the commands
+below that invoke `tools/iso_coverage.py`. The optional `site-routes.csv`
+reports numeric parent and child IDs after Cor.1. It groups immediate
+references by pair and direction, recording the number of references
+before expansion of repetitions. Output candidates require a unary
+parent in the full grammar. Both endpoints must be in the selected profile.
+
+* `override` records an explicit declaration on a known route. Its
+  conditions may hold only for some occurrences.
+* `sampled` and `unverified` distinguish probes with and without runtime
+  evidence for the relevant rules.
+* `review` includes lexical productions and optional alternatives whose
+  endpoints are required elsewhere. No default is inferred for these rows.
+
+The route counts are a review inventory. They do not enter the rule
+denominator. The report includes hashes for the source XML and route CSV.
+
+Run from the repository root. A static run checks references and reports
+zero observed passes. It requires neither database images nor ISO files.
+
+```sh
+python3 -B test/check_conformance.py
+python3 -B tools/iso_coverage.py /tmp/pggql-index
+python3 -B tools/iso_coverage.py /tmp/pggql-paired --container container \
+    --bases "$IMAGE18" "$IMAGE19" --unicode-data "$UCD16" "$UCD17"
+```
+
+Supply local, trusted Linux build images containing PGXS for each major,
+a C compiler, libpq development headers and library, Perl TAP dependencies, Python 3, `runuser` and a
+`postgres` user. Use `--container docker` for Docker. Images must provide a
+working `pg_config` on PATH. The paired run rebuilds the extension in
+two disposable containers without network access. Set `--jobs 1` to run
+them in sequence when disk space is limited. Both versions must pass
+the same checks in either mode. The run includes regression,
+isolation and TAP tests, then the [Unicode checks](unicode.sh) with
+version-matched PostgreSQL and ICU. Use the pinned corpora for Unicode
+16.0 with CLDR 46 and Unicode 17.0 with CLDR 48 respectively. See
+[Unicode test inputs](../../docs/development_en.md). Omitting
+`--unicode-data` leaves the four §24.2 Unicode claims and the four §21.3
+XID rules without execution evidence. The latter also require SQL checks.
+Use a new output directory for each run.
+
+With access to licensed local sources, reproduce the numeric 2024 index
+with `python3 test/conformance/index.py docs/ISO_IEC_39075_2024.pdf docs/iso39075 | cmp - test/conformance/2024.csv`.
+This also checks the reserved table and the non-reserved binding tests
+against the annex after applying the Cor.1 correction for TYPE.
+The [indexer](index.py) applies the grammar corrections to a copy of the
+XML tree before computing arities, checking keyword classes or recognizing
+derivations. Twelve branch checks exercise the corrected alternatives and
+repetitions. The [collector](../../tools/iso_coverage.py) tracks rule changes.
+The optional [Lean cross-check](../../formal/check_sites.py) compares
+the structural counts with the executable model after a local Lean build.
+Review the changes to individual alternatives inside a numbered rule
+under the same identifier. The ledger contains no ISO text.
+
+The index check also compiles the XML productions into a recognition grammar
+and runs an Earley chart over the 37 programs in `grammar_derivation`.
+Each accepted program supplies an expansion tree. The checker replays its
+leftmost expansions and verifies that their terminal sequence is the source.
+The SQL request tests independently check the same acceptance decisions.
+The flag parser also accepts every valid witness. The corpus covers
+case-insensitive ASCII keywords, regular ASCII identifiers and parentheses,
+braces and commas. It checks that a contiguous word such as `ASx` is
+one token and that a non-reserved keyword can act as an identifier.
+Fixed MATCH witnesses exercise mandatory and optional clauses and nested
+predicates in the same corpus.
+External lexical predicates are opaque. The correspondence between SQL
+parser decisions and leftmost derivations remains open.
+
+The same index check derives the English descriptions of the server
+conditions from the condition XML. Its digest is compared with the one
+used by `query_minimum/status_descriptions` on the actual C lookup. Client
+overrides are checked separately. The private commit subclass 40PGA is
+outside the standard dictionary.
+
+## Counting
+
+- `BNF` is a production in document order. `SR`, `GR` and `CR` identify
+  top-level numbered syntax, general and conformance rules. A compound
+  rule only earns a pass once its applicable branches have been reviewed.
+  A single observed branch cannot discharge the other branches.
+- `L` identifies numbered concept lists by list and item. `P` identifies
+  independent obligations in unnumbered prose using local ordinals.
+  `TEXT` is a temporary index marker for a leaf section. Each marker
+  is replaced by its individually classified `D` rows from the three
+  `prose-*.csv` files. Each section starts at D1. An entry with scope
+  `reference` explains descriptive text or cross-references an existing
+  obligation. These rows have no verdict and earn no credit. Missing
+  sections, duplicate keys and gaps in numbering fail validation.
+- §23.1 uses condition codes. §24.2 has separate items for the overall
+  model, semantics, feature selection, synchronized Unicode standards,
+  supported property types and the four mandatory property families.
+  The GC04/GG01 verdict depends on the required rules in §§12.1, 12.4,
+  12.5, 17.1–3 and 17.6. The property set also requires each of the four
+  mandatory families to pass. A missing prerequisite blocks the claim.
+- Feature-dependent restrictions, including two implicit `ICR` gates,
+  are recorded separately. Three restrictions are relaxed by the profile.
+  Exclusions apply to specific optional paths, including their dependency
+  chains. Support for an extension does not itself select that feature.
+  The five unconditional restrictions count as requirements.
+- `section_choices` lists implementation decisions referenced by the section.
+  It does not imply each decision applies to every rule in the section.
+
+The scope tables and `*decisions.csv` serve different purposes. The first
+link rules to specific SQL assertion blocks or TAP files. The second give
+the reviewer's verdict and rationale. Audit these links whenever a rule,
+test or implementation changes. A witness only means its suite passed
+on **both** servers. Unicode witnesses also require synchronized corpus
+logs. A `pass` needs both a witness and a favorable review. A `partial`
+or `fail` verdict remains visible without a successful test run.
+
+`rules.csv` records the join by rule. `sections.csv` groups it by section.
+`result.json` records the test input fingerprint, review input digest, rule table digest,
+log digests and counts. The input digest covers the engine and test inputs, not the
+reviewer's judgment or external images. The following ratios are separate.
+
+| Metric | Numerator | Denominator |
+| --- | --- | --- |
+| observed_percent | Required items with an executed witness | Classified required items |
+| classified_pass_percent | Confirmed passes | Classified required items |
+| progress_percent | Confirmed passes | Classified required items plus pending review units |
+| conformance_percent | Confirmed passes | Final required items after review |
+
+The last value remains `null` until scope review is complete and every
+required item has a final pass or fail verdict on a paired run. The denominator changes when a review identifies new obligations or corrects the scope. `--require-complete` exits
+unsuccessfully unless every required item passes and no review unit is
+pending. These are project metrics and do not establish certification.
+
+## Binary64 midpoint corpus
+
+In a fresh disposable database with the candidate library installed,
+run `python3 test/conformance/float_midpoints.py | psql -Xq`. The test
+rolls back the extension and graph after checking both signs of exact
+decimal midpoints and their neighbours across 2,047 finite exponent
+bins. It exercises the numeric suffix of a dynamic COALESCE. It does
+not enumerate all significands or count as another conformance rule.
+
+Run the additional transition corpus separately in a fresh database with
+`python3 test/conformance/float_midpoints.py --transitions | psql -Xq`.
+Its 12,282 signed cases cover each of the 2,046 changes between finite
+exponent fields and the last adjacent finite pair. For each pair the
+generator takes the exact midpoint and one decimal neighbour on each
+side. The same expected bytes check searched CASE, simple CASE, static
+COALESCE and an open property followed by a numeric suffix. A comparison
+in a wide Boolean expression checks the compiled result against that
+verified binary64 value. The `binary64_endpoints` regression checks
+underflow and overflow separately at the outer half-unit boundaries.

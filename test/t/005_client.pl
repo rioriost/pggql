@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: MIT
+use strict;
+use warnings;
+use FindBin;
+use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
+use Test::More;
+use IPC::Run qw(run);
+
+my $node = PostgreSQL::Test::Cluster->new('client');
+$node->init;
+$node->append_conf('postgresql.conf', "max_prepared_transactions = 2");
+$node->start;
+$node->safe_psql('postgres', q{
+    CREATE EXTENSION pg_gql;
+    CREATE ROLE limited_client;
+    GRANT USAGE ON SCHEMA gql TO limited_client;
+    GRANT CREATE ON DATABASE postgres TO limited_client;
+    REVOKE EXECUTE ON FUNCTION gql._fresh_id() FROM PUBLIC;
+    CREATE TABLE gated (id integer);
+    CREATE FUNCTION block_commit() RETURNS trigger AS $$
+    BEGIN
+        PERFORM pg_advisory_xact_lock(80193);
+        RETURN NEW;
+    END $$ LANGUAGE plpgsql;
+    CREATE CONSTRAINT TRIGGER gated_commit AFTER INSERT ON gated
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION block_commit();
+    CREATE SEQUENCE warning_steps;
+    CREATE FUNCTION block_request() RETURNS event_trigger AS $$
+    BEGIN
+        IF current_query() LIKE '%request_lost%' THEN
+            PERFORM pg_advisory_xact_lock(80193);
+        ELSIF current_query() LIKE '%warning_victim%' THEN
+            -- Sequence advances survive rollback. The first CREATE must run
+            -- and the third must never reach the event trigger.
+            IF nextval('public.warning_steps') = 2 THEN
+                RAISE SQLSTATE '42501' USING MESSAGE = 'denied after graph warning';
+            END IF;
+        END IF;
+    END $$ LANGUAGE plpgsql;
+    CREATE EVENT TRIGGER gated_request ON ddl_command_start
+        WHEN TAG IN ('CREATE SCHEMA') EXECUTE FUNCTION block_request();
+});
+my $exe = PostgreSQL::Test::Utils::tempdir() . '/client';
+chomp(my $inc = `pg_config --includedir`);
+chomp(my $lib = `pg_config --libdir`);
+command_ok(['cc', '-Wall', '-Wextra', '-Werror', "-I$inc", "$FindBin::RealBin/../client.c",
+            "-L$lib", "-Wl,-rpath,$lib", '-lpq', '-o', $exe], 'build the libpq client');
+command_ok([$exe, $node->connstr('postgres'), '--warning'],
+           'an exception after 01G03 aborts the request and leaves the next outcome clean');
+my ($out, $err);
+ok(run([$exe, $node->connstr('postgres')], '>', \$out, '2>', \$err), 'client probe succeeds')
+    or diag($err);
+is_deeply([split /\n/, $out], ['deferred failure', 'aborted and recovered', 'access denied',
+          'transaction integrity rollback', 'commit priority', 'catalog snapshot',
+          'request interrupted', 'commit interrupted'], 'all transaction diagnostics reached');
+# §4.6.4. An external PostgreSQL transaction manager can terminate an
+# encompassing transaction in a different session. The same decision
+# applies to SQL data and graph catalog changes made in that transaction.
+$node->safe_psql('postgres', 'CREATE TABLE coordinator_log (id integer PRIMARY KEY)');
+for my $action ('ROLLBACK', 'COMMIT')
+{
+    my $id = lc($action);
+    my $name = "host_$id";
+    $node->safe_psql('postgres', qq{
+        BEGIN;
+        INSERT INTO coordinator_log VALUES (1);
+        SELECT gql.request('CREATE GRAPH $name ANY');
+        PREPARE TRANSACTION '$name';
+    });
+    is($node->safe_psql('postgres', qq{
+        SELECT count(*), to_regnamespace('$name') IS NULL, NOT EXISTS (SELECT FROM coordinator_log)
+          FROM pg_prepared_xacts WHERE gid = '$name';
+    }), '1|t|t', "$action waits for a coordinator decision without publishing either write");
+    $node->safe_psql('postgres', "$action PREPARED '$name'");
+    is($node->safe_psql('postgres', qq{
+        SELECT to_regnamespace('$name') IS NOT NULL, EXISTS (SELECT FROM coordinator_log),
+               NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE gid = '$name');
+    }), $action eq 'COMMIT' ? 't|t|t' : 'f|f|t', "$action PREPARED applies to SQL and GQL together");
+}
+my ($rc, $trace, $errors) = $node->psql('postgres', q{
+    BEGIN;
+    INSERT INTO coordinator_log VALUES (2);
+    SELECT gql.request('CREATE GRAPH host_failed ANY');
+    \set ON_ERROR_STOP off
+    SELECT gql.request('SESSION SET TABLE $bad = TABLE { RETURN 1 AS a, 2 AS a }');
+    \echo :SQLSTATE
+    SELECT 1;
+    \echo :SQLSTATE
+    PREPARE TRANSACTION 'host_failed';
+    \set ON_ERROR_STOP on
+    SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+});
+is_deeply([$rc,$trace], [0, "42000\n25P02\nt"],
+          'a failed program aborts host work before prepare and the connection recovers') or diag $errors;
+is($node->safe_psql('postgres', q{
+    SELECT NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE gid = 'host_failed'),
+           to_regnamespace('host_failed') IS NULL, NOT EXISTS (SELECT FROM coordinator_log WHERE id = 2);
+}), 't|t|t', 'a failed transaction cannot leave a prepared branch or either provisional write');
+
+$node->stop;
+done_testing();

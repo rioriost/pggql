@@ -26,5 +26,5 @@ _PG_init(void)
 Datum
 pg_gql_version(PG_FUNCTION_ARGS pg_attribute_unused())
 {
-	PG_RETURN_TEXT_P(cstring_to_text("1.0.1"));
+	PG_RETURN_TEXT_P(cstring_to_text("1.0.2-alpha1"));
 }

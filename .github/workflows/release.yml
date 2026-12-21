@@ -53,6 +53,8 @@ jobs:
           lake env leanchecker --fresh PggqlFormal
           lake env leanchecker --fresh PggqlFormalTests
           python3 audit.py "$RUNNER_TEMP/inventory"
+          python3 -B test_audits.py
+          python3 -B check_proofs.py "$RUNNER_TEMP/inventory"
           lake env lean --run PggqlFormalTests.lean > "$RUNNER_TEMP/lean.sql"
           python3 check_sql.py "$RUNNER_TEMP/lean.sql"
           lake env lean --run PggqlFormalTests.lean --type-probe > "$RUNNER_TEMP/lean-types.txt"
@@ -60,6 +62,9 @@ jobs:
 
       - name: Verify release metadata and image tags
         run: python3 test/release.py
+
+      - name: Check the rule inventory and evidence gates
+        run: python3 -B test/check_conformance.py
 
       - name: Check README tables against the benchmark samples
         run: python3 tools/report-benchmarks.py --check
@@ -99,10 +104,11 @@ jobs:
             docker build --build-arg PG_IMAGE="$image" -f Containerfile -t "pggql-release:pg$pg" .
             docker run --rm "pggql-release:pg$pg"
             docker run --rm -i "pggql-release:pg$pg" \
-              sh tools/test-container.sh psql -X -q -v ON_ERROR_STOP=1 < "$RUNNER_TEMP/lean.sql"
+              sh tools/test-container.sh psql -X -q -v ON_ERROR_STOP=1 < "$RUNNER_TEMP/lean.sql" 2> "$RUNNER_TEMP/lean.log" || { cat "$RUNNER_TEMP/lean.log" >&2; exit 1; }
+            python3 formal/check_sql.py "$RUNNER_TEMP/lean.sql" --log "$RUNNER_TEMP/lean.log"
             docker run --rm "pggql-release:pg$pg" \
               sh tools/test-container.sh sh formal/type_checks/probe.sh > "$RUNNER_TEMP/probe.log"
-            grep -E '^(cmp|union|nested|variant|edge|node|num)\|' "$RUNNER_TEMP/probe.log" > "$RUNNER_TEMP/c-types.txt"
+            grep -E '^(client|cmp|union|nested|variant|edge|node|num|text)\|' "$RUNNER_TEMP/probe.log" > "$RUNNER_TEMP/c-types.txt"
             cmp "$RUNNER_TEMP/lean-types.txt" "$RUNNER_TEMP/c-types.txt"
             CONTAINER=docker PG_IMAGE="$image" sh tools/build-deb-package.sh "$pg" "$VERSION" "$out"
             test "$(dpkg-deb -f "$out"/postgresql-"$pg"-pggql_*.deb Architecture)" = amd64

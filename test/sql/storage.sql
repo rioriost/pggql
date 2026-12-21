@@ -156,6 +156,33 @@ DROP SCHEMA gql_reference CASCADE;
 \set ECHO none
 \set ON_ERROR_STOP 1
 SET plpgsql.check_asserts = on;
+DO $stored_ids$
+DECLARE
+    origin gql.graphid;
+    destination gql.graphid;
+    edge_id gql.graphid;
+BEGIN
+    PERFORM gql.create_graph('wire_id_storage');
+    origin := gql.create_node('wire_id_storage');
+    PERFORM setval('wire_id_storage.id_seq', 72623859790382855);
+    destination := gql.create_node('wire_id_storage');
+    PERFORM setval('wire_id_storage.id_seq', 9223372036854775806);
+    edge_id := gql.create_edge('wire_id_storage', origin, destination, 'WIRE');
+
+    ASSERT (SELECT ARRAY[source::bigint, id::bigint, target::bigint]
+            FROM wire_id_storage.edges WHERE id = edge_id)
+        = ARRAY[1,9223372036854775807,72623859790382856]::bigint[],
+        'stored edge identifiers retain each network-order lane';
+    ASSERT (SELECT ARRAY[s::bigint, e::bigint, d::bigint]
+            FROM gql.query('wire_id_storage',
+                'MATCH (s)-[e:WIRE]->(d) RETURN GRAPH_ID(s), GRAPH_ID(e), GRAPH_ID(d)')
+                AS q(s gql.graphid, e gql.graphid, d gql.graphid))
+        = ARRAY[1,9223372036854775807,72623859790382856]::bigint[],
+        'MATCH retains the wide identifier and endpoint order';
+    PERFORM gql.drop_graph('wire_id_storage');
+END $stored_ids$;
+SELECT 'stored graph ID checks passed';
+
 -- The append-only ID registry grows even if the live graph stays small.
 -- Check the maintenance policy and integrity across a statistics refresh
 -- without depending on elapsed time, autoanalyze timing or the chosen plan.
