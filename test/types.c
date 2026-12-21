@@ -5206,6 +5206,7 @@ pg_gql_test_working_types(PG_FUNCTION_ARGS pg_attribute_unused())
 		VERIFY(gql_closed_field_type(table->element, "n")->family == GQL_TYPED_DEC);
 		VERIFY(gql_closed_field_type(table->element, "n")->nullable);
 		VERIFY(gql_closed_field_type(table->element, "f")->family == GQL_TYPED_FLOAT);
+		VERIFY(gql_closed_field_type(table->element, "f")->nullable);
 		VERIFY(gql_closed_field_type(table->element, "b")->family == GQL_TYPED_BOOL);
 		VERIFY(gql_closed_field_type(table->element, "b")->nullable);
 		query = working_query("RETURN FALSE AS v, CAST(NULL AS STRING) AS s");

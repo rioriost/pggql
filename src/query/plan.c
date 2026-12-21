@@ -5736,12 +5736,13 @@ expression_descriptor(const GqlScalarExpr *expr)
 			return gql_null_static_type();
 		if (expr->kind != GQL_SCALAR_COALESCE)
 			return type;
-		/* §§20.7 SR 1 c/d and SR 5, 22.19 SR 5. Homogeneous Boolean and
-		 * character choices combine the nullability of every result
-		 * expression in the CASE expansion. Even a bare NULL argument
+		/* §§20.7 SR 1 c/d and SR 5, 22.19 SR 5. Statically combined
+		 * Boolean, character and numeric choices take their nullability
+		 * from the CASE result expressions. Even a bare NULL argument
 		 * is a value expression with a nullable type (§21.2 SR 67). */
 		if (expr->request_semantics &&
-			(type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING))
+			(type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING ||
+			 gql_is_numeric_family(type->family)))
 			return gql_type_variant(type, any_nullable);
 		return gql_type_variant(type, all_nullable);
 	}

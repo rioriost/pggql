@@ -293,6 +293,8 @@ BEGIN
     FOR c IN SELECT * FROM (VALUES
         ('MATCH (a:Seed) RETURN a,a AS b',
             'SELECT a.id,a.id FROM seed a'),
+        ('MATCH (a:Missing) RETURN a,a AS b',
+            'SELECT a.id,a.id FROM seed a WHERE false'),
         ('MATCH (:Repeat) MATCH (a:Seed) RETURN a,a AS b',
             'SELECT a.id,a.id FROM seed a CROSS JOIN repetitions'),
         ('MATCH (:Repeat),(a:Seed),(b:Seed) MATCH (b:Seed),(a:Seed)
@@ -5074,13 +5076,13 @@ BEGIN
     ) a(term,base) LOOP
         FOR choice IN SELECT * FROM (VALUES
             ('%1$s',false),
-            ('COALESCE(NULL,%1$s)',atom.base IN ('BOOLEAN DATA','STRING DATA')),
+            ('COALESCE(NULL,%1$s)',true),
             ('CASE WHEN TRUE THEN %1$s ELSE %1$s END',false),
             ('CASE WHEN TRUE THEN %1$s END',true),
             ('NULLIF(%1$s,NULL)',true),
             ('MIN(%1$s)',false),
             ('MAX(CASE WHEN TRUE THEN %1$s ELSE %1$s END)',false),
-            ('MIN(COALESCE(NULL,%1$s))',atom.base IN ('BOOLEAN DATA','STRING DATA'))
+            ('MIN(COALESCE(NULL,%1$s))',true)
         ) c(body,nullable) LOOP
             q := 'RETURN '||format(choice.body,atom.term)||' AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
@@ -5135,7 +5137,9 @@ DECLARE
 BEGIN
     FOR atom IN SELECT * FROM (VALUES
         ('TRUE','UNKNOWN','BOOLEAN DATA','boolean','true'::jsonb),
-        ('''sand''','CASE WHEN FALSE THEN ''sand'' END','STRING DATA','text','"sand"'::jsonb)
+        ('''sand''','CASE WHEN FALSE THEN ''sand'' END','STRING DATA','text','"sand"'::jsonb),
+        ('1','CASE WHEN FALSE THEN 1 END','EXACT NUMERIC DATA','numeric','1'::jsonb),
+        ('1e0','CASE WHEN FALSE THEN 1e0 END','FLOAT NUMERIC DATA','float8','1'::jsonb)
     ) a(material,typed_null,family,carrier,expected) LOOP
         FOR choice IN SELECT * FROM (VALUES
             ('COALESCE(%1$s,%1$s)','CASE WHEN %1$s IS NOT NULL THEN %1$s ELSE %1$s END',false),
@@ -5178,6 +5182,19 @@ BEGIN
         EXECUTE format('SELECT to_jsonb(v) FROM gql.request($1) t(v %s)',atom.carrier)
             INTO STRICT actual USING q;
         ASSERT actual IS NOT DISTINCT FROM atom.expected,q;
+    END LOOP;
+
+    -- Static combination widens exact and approximate arms to FLOAT
+    -- without narrowing the nullability of a trailing NULL result.
+    FOREACH expr IN ARRAY ARRAY[
+        'COALESCE(1,2e0,NULL)',
+        'CASE WHEN 1 IS NOT NULL THEN 1
+              ELSE CASE WHEN 2e0 IS NOT NULL THEN 2e0 ELSE (NULL) END END'
+    ] LOOP
+        q := 'RETURN '||expr||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.null_site(q,'FLOAT NUMERIC DATA',true),q;
+        ASSERT (SELECT v IS NOT DISTINCT FROM 1::float8 FROM gql.request(q) t(v float8)),q;
     END LOOP;
 
     -- A written CASE needs a result expression. The abbreviation
