@@ -3149,6 +3149,26 @@ pg_gql_test_mixed_graph_heading(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §§20.7 SR 5 and 20.11 SR 3. Inspect IV011 before SQL carrier coercion. */
+PG_FUNCTION_INFO_V1(pg_gql_test_property_result_heading);
+
+Datum
+pg_gql_test_property_result_heading(PG_FUNCTION_ARGS)
+{
+	GqlQuery   *query;
+	const GqlValueType *field;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
+							   text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	field = gql_closed_field_type(query->sites->composite.result->element, "v");
+	VERIFY(field && field->family == GQL_TYPED_ANY && field->nullable);
+	VERIFY(!field->open && list_length(field->members) == 4);
+	VERIFY(gql_type_precedence(field, gql_scalar_property_type()) == 0);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §4.15.4 D23. The dynamic projection must be checked before SQL
  * chooses representatives, whether or not the Boolean column is checked. */
 PG_FUNCTION_INFO_V1(pg_gql_test_distinct_field_domains);
