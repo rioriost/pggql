@@ -19,6 +19,8 @@ END $$;
 
 -- §24.2(3), IV011. SQL supplies the GG01 property map. Check the bytes
 -- after ordinary assignment through three expressions on each element.
+CREATE FUNCTION pg_temp.property_result_heading(text,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_property_result_heading' LANGUAGE C STRICT;
 DO $property_profile$
 DECLARE
     frames gql.property_scalar[] := ARRAY[
@@ -39,6 +41,9 @@ DECLARE
     q text;
     r record;
     v gql.property_scalar;
+    arm record;
+    shape text;
+    pattern text;
 BEGIN
     PERFORM gql.request('CREATE GRAPH profile_g ANY');
     PERFORM gql.request('SESSION SET GRAPH profile_g');
@@ -58,6 +63,26 @@ BEGIN
                  d gql.property_scalar,f gql.property_scalar,g gql.property_scalar);
         FOREACH v IN ARRAY ARRAY[r.a,r.b,r.c,r.d,r.f,r.g] LOOP
             ASSERT gql.property_scalar_send(v) IS NOT DISTINCT FROM gql.property_scalar_send(frames[i]),q;
+        END LOOP;
+    END LOOP;
+    -- The value frames above do not distinguish the closed IV011
+    -- descriptor from open ANY. Check the logical heading with and
+    -- without MATCH rows, and again after publishing the input to NEXT.
+    FOR arm IN SELECT * FROM (VALUES
+        ('n.p1','TRUE'), ('(COALESCE(e,e)).p7','''fallback''')
+    ) a(property, fallback) LOOP
+        FOREACH shape IN ARRAY ARRAY[
+            '%1$s',
+            'CASE WHEN TRUE THEN %1$s ELSE %2$s END',
+            'COALESCE(%1$s,%2$s)',
+            'NULLIF(%1$s,%2$s)'
+        ] LOOP
+            FOREACH pattern IN ARRAY ARRAY['(n:A)-[e:R]->()', '(n:Absent)-[e:R]->()'] LOOP
+                q := 'MATCH '||pattern||' RETURN '||format(shape,arm.property,arm.fallback)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'profile_g')),q;
+                ASSERT pg_temp.property_result_heading('profile_g',q),q;
+                ASSERT pg_temp.property_result_heading('profile_g',q||' NEXT RETURN v AS v'),q;
+            END LOOP;
         END LOOP;
     END LOOP;
     PERFORM gql.request('SESSION CLOSE');
