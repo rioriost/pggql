@@ -13144,6 +13144,28 @@ flag_ambient_element_arms(const GqlScalarExpr *expr, GqlSortScope scope, uint32 
 	return true;
 }
 
+static bool
+flag_ambient_property_reference(const GqlExpr *expr, GqlSortScope scope)
+{
+	return expr->kind == GQL_EXPR_PROPERTY && expr->variable && expr->property &&
+		!expr->operand && !OidIsValid(expr->type) &&
+		(!expr->nested_value_expression || expr->direct_property_source) &&
+		flag_ambient_element_family(scope, expr->variable);
+}
+
+static bool
+flag_ambient_property_operand(const GqlScalarExpr *expr, GqlSortScope scope)
+{
+	uint32		element = 0;
+
+	if (!scope.ambient_open || !scalar_direct_property_source(expr))
+		return false;
+	if (expr->kind == GQL_SCALAR_REFERENCE)
+		return flag_ambient_property_reference(expr->reference, scope);
+	return expr->kind == GQL_SCALAR_PROPERTY && !scope.projected &&
+		flag_ambient_element_arms(expr->left, scope, &element) && element != 0;
+}
+
 static uint32
 flag_sort_scalar(const GqlScalarExpr *expr, GqlSortScope scope)
 {
@@ -13183,13 +13205,8 @@ flag_sort_scalar(const GqlScalarExpr *expr, GqlSortScope scope)
 				arm = scalar_literal_family(expr);
 				break;
 			case GQL_SCALAR_PROPERTY:
-				if (scope.ambient_open && !scope.projected)
-				{
-					uint32		element = 0;
-
-					if (flag_ambient_element_arms(expr->left, scope, &element) && element)
-						arm = GQL_TYPED_ANY;
-				}
+				if (flag_ambient_property_operand(expr, scope))
+					arm = GQL_TYPED_ANY;
 				break;
 			case GQL_SCALAR_CONCAT:
 			case GQL_SCALAR_LEFT:
@@ -13256,10 +13273,7 @@ flag_sort_family(const GqlExpr *expr, GqlSortScope scope)
 		return 0;
 	if (expr->kind == GQL_EXPR_VARIABLE && expr->variable)
 		return flag_sort_binding(scope, expr->variable, NULL);
-	if (expr->kind == GQL_EXPR_PROPERTY && expr->variable && expr->property &&
-		!expr->operand && !OidIsValid(expr->type) &&
-		(!expr->nested_value_expression || expr->direct_property_source) &&
-		flag_ambient_element_family(scope, expr->variable))
+	if (flag_ambient_property_reference(expr, scope))
 		return GQL_TYPED_ANY;
 	if (expr->kind == GQL_EXPR_EXISTS || expr->kind == GQL_EXPR_LABELED)
 		return GQL_TYPED_BOOL;
@@ -13899,6 +13913,19 @@ flag_field_family(GqlSortScope scope, const GqlExpr *ref)
 	return shape.family;
 }
 
+/* §21.2 SR 67. Parentheses preserve the literal. Whether NULL takes
+ * the nullable IV011 context or defaults to nullable Boolean (ID085),
+ * its declared type has pairs that are incomparable with IV011.
+ * Use this fact only for an operand proven to be an open property. */
+static bool
+flag_contextual_property_null(const GqlScalarExpr *property, const GqlScalarExpr *literal,
+							  GqlSortScope scope)
+{
+	return case_literal_family(literal) == GQL_TYPED_NULL &&
+		scalar_direct_property_source(literal) &&
+		flag_ambient_property_operand(property, scope);
+}
+
 static bool
 incompatible_comparison_types(const GqlParser *parser, const GqlScalarExpr *a,
 							  const GqlScalarExpr *b, bool ambient_open)
@@ -13910,6 +13937,9 @@ incompatible_comparison_types(const GqlParser *parser, const GqlScalarExpr *a,
 	GqlComparisonShape left = {0};
 	GqlComparisonShape right = {0};
 
+	if (ambient_open && (flag_contextual_property_null(a, b, scope) ||
+						 flag_contextual_property_null(b, a, scope)))
+		return true;
 	/* Compare declared alternatives even when all selected values
 	 * happen to agree. An unresolved operand supplies no type evidence. */
 	flag_shape_add(&left, a, scope, NULL);

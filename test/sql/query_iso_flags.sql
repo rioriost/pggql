@@ -740,7 +740,8 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH flag_compare_open ANY');
     PERFORM gql.request('CREATE GRAPH flag_compare_closed { (:FlagProbe {word STRING}) }');
     PERFORM gql.request('SESSION SET GRAPH flag_compare_open');
-    PERFORM gql.request($gql$INSERT (:FlagProbe {word:'ant'}),(:FlagBool {word:TRUE})$gql$);
+    PERFORM gql.request($gql$INSERT
+        (:FlagProbe {word:'ant'})-[:FlagArc {word:'ant'}]->(:FlagEnd),(:FlagBool {word:TRUE})$gql$);
 
     FOREACH comparator IN ARRAY ARRAY['=','<>','<','<=','>','>='] LOOP
         FOREACH q IN ARRAY ARRAY[
@@ -796,22 +797,8 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
 
-    -- A bare NULL supplies no incompatible material type. UNKNOWN
-    -- supplies a nullable Boolean type and still needs the graph check.
-    FOREACH q IN ARRAY ARRAY[
-        source||'RETURN n.word = NULL AS v',
-        source||'RETURN NULL = n.word AS v',
-        source||'RETURN n.word <> (NULL) AS v',
-        source||'RETURN n.word IS NULL AS v',
-        source||'RETURN CASE n.word WHEN NULL THEN TRUE ELSE FALSE END AS v',
-        'USE flag_compare_closed '||source||'RETURN n.word = ''ant'' AS v'
-    ] LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
-    END LOOP;
-    q := source||'RETURN n.word = UNKNOWN AS v';
-    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
-        WHERE feature_id='GA04') = ARRAY[strpos(q,'= ')],q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    q := 'USE flag_compare_closed '||source||'RETURN n.word = ''ant'' AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
 
     -- The declared type still has incomparable pairs when both
     -- occurrences read the same property in the same row.
@@ -857,8 +844,69 @@ BEGIN
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
         ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
     END LOOP;
-    PERFORM gql.request('SESSION RESET GRAPH');
 END $flag_graph_comparison_types$;
+
+DO $flag_graph_comparison_nulls$
+DECLARE
+    open_graph constant text := 'flag_compare_open';
+    closed_graph constant text := 'flag_compare_closed';
+    source constant text := 'MATCH (n:FlagProbe) ';
+    fixture record;
+    q text;
+    expected integer[];
+BEGIN
+    -- §§21.2 SR67, 22.13 CR1 and 22.14 CR1. Literal NULL and typed
+    -- NULL still compare as UNKNOWN at runtime. The graph's declared
+    -- property domain requires GA04 for the written comparisons.
+    FOR fixture IN SELECT * FROM (VALUES
+        (source||'RETURN n.word = NULL AS v','= ',ARRAY[NULL::boolean]),
+        (source||'RETURN (NULL) < n.word AS v','< ',ARRAY[NULL::boolean]),
+        ('MATCH (n:AbsentFlagProbe) RETURN n.word = NULL AS v','= ',ARRAY[]::boolean[]),
+        (source||'WHERE NULL = n.word RETURN TRUE AS v','= ',ARRAY[]::boolean[]),
+        (source||'WHERE n.word >= (NULL) RETURN TRUE AS v','>= ',ARRAY[]::boolean[]),
+        (source||'RETURN CASE n.word WHEN NULL THEN TRUE ELSE FALSE END AS v','NULL THEN',ARRAY[false]),
+        (source||'RETURN CASE n.word WHEN = (NULL) THEN TRUE ELSE FALSE END AS v','= ',ARRAY[false]),
+        (source||'RETURN CASE NULL WHEN n.word THEN TRUE ELSE FALSE END AS v','n.word THEN',ARRAY[false]),
+        (source||'RETURN (COALESCE(n,n)).word <> (NULL) AS v','<> ',ARRAY[NULL::boolean]),
+        ('MATCH ()-[e:FlagArc]->() RETURN NULL = (COALESCE(e,e)).word AS v','= ',ARRAY[NULL::boolean]),
+        (source||'RETURN n.word = UNKNOWN AS v','= ',ARRAY[NULL::boolean]),
+        (source||'RETURN n.word = CAST(NULL AS STRING) AS v','= ',ARRAY[NULL::boolean]),
+        ('MATCH (n:FlagBool) RETURN n.word = FALSE AS v','= ',ARRAY[false])
+    ) AS cases(statement,marker,result) LOOP
+        q := fixture.statement;
+        expected := ARRAY[strpos(q,fixture.marker)];
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+            WHERE feature_id='GA04') = expected,q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph) WHERE feature_id='GA04'),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,NULL::text) WHERE feature_id='GA04'),q;
+        ASSERT ARRAY(SELECT v FROM gql.request(q) t(v boolean)) IS NOT DISTINCT FROM fixture.result,q;
+    END LOOP;
+
+    FOREACH q IN ARRAY ARRAY[
+        source||'RETURN n.word = $arg AS v',
+        source||'RETURN ($arg) < n.word AS v',
+        'RETURN $arg = (NULL) AS v',
+        source||'RETURN n.word IS NULL AS v',
+        source||'RETURN CAST(n.word AS STRING) = (NULL) AS v',
+        'RETURN ''ant'' = NULL AS v',
+        'RETURN NULL = NULL AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
+    END LOOP;
+    q := source||'RETURN (CASE WHEN TRUE THEN 1 ELSE ''ant'' END) = NULL AS v';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04') =
+           ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'),q;
+
+    -- §24.3. NULL in implicit comparisons adds no GA04 flag.
+    q := source||'RETURN NULLIF(n.word,(NULL)) IS NOT NULL AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
+    ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
+    q := 'MATCH (:FlagProbe {word:NULL}) RETURN TRUE AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $flag_graph_comparison_nulls$;
 ROLLBACK;
 
 -- §§16.17 SR1 and 20.11 SR3. Parentheses and same-kind fixed
