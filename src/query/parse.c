@@ -2692,7 +2692,7 @@ node_prefix(GqlParser *parser, bool match)
 }
 
 static GqlPredicate *parse_predicate(GqlParser *parser, int depth, bool clause_where);
-static GqlPredicate *parse_element_condition(GqlParser *parser, char *name);
+static GqlPredicate *parse_element_condition(GqlParser *parser, char *name, uint32 family);
 
 static GqlNodePattern
 node_pattern(GqlParser *parser)
@@ -2700,7 +2700,7 @@ node_pattern(GqlParser *parser)
 	GqlNodePattern node;
 
 	node = node_prefix(parser, true);
-	node.predicate = parse_element_condition(parser, node.name);
+	node.predicate = parse_element_condition(parser, node.name, GQL_TYPED_NODE);
 	expect_token(parser, ')');
 	return node;
 }
@@ -3264,8 +3264,8 @@ value_expression(GqlParser *parser)
 }
 
 static GqlScalarExpr *make_scalar_expr(GqlParser *parser, GqlScalarKind kind, GqlScalarContext context);
-static bool incompatible_comparison_types(const GqlParser *parser, const GqlScalarExpr *a,
-										 const GqlScalarExpr *b);
+static void flag_comparison_domain(GqlParser *parser, const GqlScalarExpr *a,
+								   const GqlScalarExpr *b, const char *start);
 static void lower_object_comparison(GqlParser *parser, GqlScalarExpr *expr, const GqlScalarExpr *lhs,
 									GqlScalarContext context, const char *op);
 static GqlExpr *parse_where_value(GqlParser *parser, GqlValue *literal, bool clause_where, GqlScalarExpr **operand);
@@ -3540,8 +3540,8 @@ parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
 		}
 		/* §19.3. WHERE keeps operands separate instead of building
 		 * a scalar comparison. Use the same static check here. */
-		else if (parser->flags && incompatible_comparison_types(parser, left_scalar, right_scalar))
-			flag_feature(parser, "GA04", op);
+		else if (parser->flags)
+			flag_comparison_domain(parser, left_scalar, right_scalar, op);
 		if (wide && test->right_expr == NULL &&
 			test->left->kind == GQL_EXPR_PROPERTY && !OidIsValid(test->left->type))
 		{
@@ -4179,7 +4179,7 @@ match_edge(GqlParser *parser)
 	}
 
 	edge_filler(parser, &edge, true);
-	edge.predicate = parse_element_condition(parser, edge.name);
+	edge.predicate = parse_element_condition(parser, edge.name, GQL_TYPED_EDGE);
 	if (prefix == TOKEN_LEFT_ARROW_TILDE_BRACKET)
 	{
 		if (parser->token != TOKEN_BRACKET_TILDE)
@@ -11863,14 +11863,16 @@ lower_object_comparison(GqlParser *parser, GqlScalarExpr *expr, const GqlScalarE
 	GqlScalarExpr *answer;
 	JsonbValue	result = {.type = jbvBool};
 
-	if (left == right &&
-		!(parser->flags && incompatible_comparison_types(parser, lhs, expr->right)))
-		return;
 	if (parser->flags)
 	{
-		flag_feature(parser, "GA04", op);
+		if (left != right)
+			flag_feature(parser, "GA04", op);
+		else
+			flag_comparison_domain(parser, lhs, expr->right, op);
 		return;
 	}
+	if (left == right)
+		return;
 	test = make_scalar_expr(parser, GQL_SCALAR_AND, context);
 	test->left = make_scalar_expr(parser, GQL_SCALAR_IS_TEST, context);
 	test->left->left = expr->left;
@@ -12609,10 +12611,11 @@ other_element_binding(const char *reference, const void *context)
 }
 
 static GqlPredicate *
-parse_element_condition(GqlParser *parser, char *name)
+parse_element_condition(GqlParser *parser, char *name, uint32 family)
 {
 	GqlPredicate *predicate = NULL;
-	GqlQuotedMatchScope scope = {.element_name = name, .outer = parser->quoted_match_scope};
+	GqlQuotedMatchScope scope = {.element_name = name, .element_family = family,
+		.outer = parser->quoted_match_scope};
 	bool		wide = wide_filter_syntax(parser);
 	List	   *rest = NIL;
 
@@ -13068,6 +13071,15 @@ static uint32 flag_sort_binding(GqlSortScope scope, const char *name, const GqlP
 static uint32 flag_sort_family(const GqlExpr *expr, GqlSortScope scope);
 static uint32 flag_field_family(GqlSortScope scope, const GqlExpr *ref);
 
+static bool
+flag_has_initial_graph(const GqlParser *parser, const GqlQuery *query)
+{
+	return query && query == parser->graph_flag_query &&
+		!query->select_input && !query->is_select && !query->quantified &&
+		!query->let_names && !query->composite_steps &&
+		query->mutation == GQL_MUTATION_NONE && query->grouping == GQL_GROUP_NONE;
+}
+
 /* IV011 includes BOOL and STRING for an ambient open element.
  * OPTIONAL MATCH can supply a null reference without changing
  * that declared property domain (§20.11 SR 3 b, GR 3 a). */
@@ -13075,10 +13087,20 @@ static uint32
 flag_ambient_element_family(GqlSortScope scope, const char *name)
 {
 	const GqlPattern *source = NULL;
+	const GqlFlagBindingScope *clause = scope.parser->flag_scope.clause;
 	uint32		family;
 
 	if (!scope.ambient_open || scope.projected || scope.query != scope.parser->graph_flag_query)
 		return 0;
+	if (clause && clause->query == scope.query && clause->end == 0)
+	{
+		const GqlQuotedMatchScope *local = scope.parser->quoted_match_scope;
+
+		/* A local candidate is known before it is added to the parsed
+		 * path. Other bindings in the unfinished path may be shadowed. */
+		return local && local->element_name && strcmp(local->element_name, name) == 0 ?
+			local->element_family : 0;
+	}
 	family = flag_sort_binding(scope, name, &source);
 	return source && !source->graph && (family == GQL_TYPED_NODE || family == GQL_TYPED_EDGE) ?
 		family : 0;
@@ -13670,6 +13692,8 @@ flag_shape_add(GqlComparisonShape *shape, const GqlScalarExpr *expr,
 		const GqlScalarExpr *first = conditional_result_child(expr, false);
 		const GqlScalarExpr *next = conditional_result_child(expr, true);
 
+		if (scope.ambient_open && !scalar_direct_property_source(expr))
+			scope.ambient_open = false;
 		if (!first)
 			break;
 		if (next)
@@ -13876,17 +13900,18 @@ flag_field_family(GqlSortScope scope, const GqlExpr *ref)
 }
 
 static bool
-incompatible_comparison_types(const GqlParser *parser, const GqlScalarExpr *a, const GqlScalarExpr *b)
+incompatible_comparison_types(const GqlParser *parser, const GqlScalarExpr *a,
+							  const GqlScalarExpr *b, bool ambient_open)
 {
 	HTAB	   *cache = NULL;
 	HTAB	   *shapes = NULL;
-	GqlSortScope scope = {parser, parser->flag_scope.query, false, &cache, &shapes, NULL, false};
+	GqlSortScope scope = {parser, parser->flag_scope.query, false, &cache, &shapes, NULL, ambient_open};
 	bool		incompatible;
 	GqlComparisonShape left = {0};
 	GqlComparisonShape right = {0};
 
 	/* Compare declared alternatives even when all selected values
-	 * happen to agree. Open properties provide no static evidence. */
+	 * happen to agree. An unresolved operand supplies no type evidence. */
 	flag_shape_add(&left, a, scope, NULL);
 	flag_shape_add(&right, b, scope, NULL);
 	incompatible = flag_merge_shapes(scope, &left, &right);
@@ -13895,6 +13920,20 @@ incompatible_comparison_types(const GqlParser *parser, const GqlScalarExpr *a, c
 	if (cache)
 		hash_destroy(cache);
 	return incompatible;
+}
+
+/* §§22.13 and 22.14 CR 1. Called for written comparisons and for
+ * simple CASE, whose rewrite expressly imports conformance rules
+ * (§20.7 SR 2 g). Resolve the initial graph after parsing switches. */
+static void
+flag_comparison_domain(GqlParser *parser, const GqlScalarExpr *a,
+					   const GqlScalarExpr *b, const char *start)
+{
+	if (incompatible_comparison_types(parser, a, b, false))
+		flag_feature(parser, "GA04", start);
+	else if (flag_has_initial_graph(parser, parser->flag_scope.query) &&
+			 incompatible_comparison_types(parser, a, b, true))
+		flag_feature_at(parser, "GA04", source_position(parser, start))->requires_open_graph = true;
 }
 
 static void
@@ -13908,10 +13947,7 @@ flag_sort_domain(GqlParser *parser, const GqlExpr *key, const GqlQuery *result, 
 
 	if (flag_sort_family(key, scope) == GQL_TYPED_ANY)
 		flag_feature(parser, "GA04", start);
-	else if (query && query == parser->graph_flag_query &&
-			 !query->select_input && !query->is_select &&
-			 !query->quantified && !query->let_names && !query->composite_steps &&
-			 query->mutation == GQL_MUTATION_NONE && query->grouping == GQL_GROUP_NONE)
+	else if (flag_has_initial_graph(parser, query))
 	{
 		/* Record the conditional diagnostic in syntax order. Resolve
 		 * the graph only after parsing the entire statement for overrides. */

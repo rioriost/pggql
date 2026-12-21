@@ -93,6 +93,7 @@ typedef struct GqlQuotedMatchScope
 {
 	const GqlQuery *query;
 	char	   *element_name;
+	uint32		element_family;
 	const struct GqlQuotedMatchScope *outer;
 } GqlQuotedMatchScope;
 

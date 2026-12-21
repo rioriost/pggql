@@ -724,6 +724,143 @@ BEGIN
 END $flag_graph_order_types$;
 ROLLBACK;
 
+-- §§22.13 and 22.14 CR1. Written comparisons use the native open
+-- property's declared domain even when the reached value is a string.
+BEGIN;
+DO $flag_graph_comparison_types$
+DECLARE
+    open_graph constant text := 'flag_compare_open';
+    closed_graph constant text := 'flag_compare_closed';
+    source constant text := 'MATCH (n:FlagProbe) ';
+    comparator text;
+    q text;
+    expected integer[];
+    observed integer[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH flag_compare_open ANY');
+    PERFORM gql.request('CREATE GRAPH flag_compare_closed { (:FlagProbe {word STRING}) }');
+    PERFORM gql.request('SESSION SET GRAPH flag_compare_open');
+    PERFORM gql.request($gql$INSERT (:FlagProbe {word:'ant'}),(:FlagBool {word:TRUE})$gql$);
+
+    FOREACH comparator IN ARRAY ARRAY['=','<>','<','<=','>','>='] LOOP
+        FOREACH q IN ARRAY ARRAY[
+            source||format('RETURN n.word %s ''ant'' AS v',comparator),
+            source||format('WHERE n.word %s ''ant'' RETURN TRUE AS v',comparator)
+        ] LOOP
+            expected := ARRAY[strpos(q,'n.word ')+length('n.word ')];
+            ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+                WHERE feature_id='GA04') = expected,q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,NULL::text)),q;
+        END LOOP;
+    END LOOP;
+
+    FOREACH comparator IN ARRAY ARRAY['','>= '] LOOP
+        q := source||'RETURN CASE n.word WHEN '||comparator||'''ant'' THEN TRUE ELSE FALSE END AS v';
+        expected := ARRAY[strpos(q,'WHEN ')+length('WHEN ')];
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+            WHERE feature_id='GA04') = expected,q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    END LOOP;
+
+    -- One comparison is already known to be incompatible without a
+    -- graph. Report it only once and count the multibyte prefix as text.
+    q := source||$gql$RETURN '蟻' AS prefix, n.word = 'ant' AS ordinary,
+        (CASE WHEN TRUE THEN n.word ELSE TRUE END) <> 'ant' AS known$gql$;
+    expected := ARRAY[strpos(q,'= '),strpos(q,'<> ')];
+    observed := ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+        WHERE feature_id='GA04' ORDER BY character_position);
+    ASSERT observed = expected,format('%s expected %s got %s',q,expected,observed);
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,closed_graph)
+        WHERE feature_id='GA04') = ARRAY[expected[2]],q;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q)
+        WHERE feature_id='GA04') = ARRAY[expected[2]],q;
+
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:FlagProbe WHERE n.word = ''ant'') RETURN TRUE AS v',
+        'MATCH ()-[e:FlagArc WHERE e.word <> ''ant'']->() RETURN TRUE AS v'
+    ] LOOP
+        expected := ARRAY[strpos(q,'.word ')+length('.word ')];
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+            WHERE feature_id='GA04') = expected,q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    END LOOP;
+    q := source||$gql$RETURN CASE WHEN n.word = 'ant' THEN 'yes' ELSE 'no' END AS mark,
+        n.word AS sort_word ORDER BY sort_word$gql$;
+    expected := ARRAY[strpos(q,'= '),strpos(q,'ORDER BY ')+length('ORDER BY ')];
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+        WHERE feature_id='GA04' ORDER BY character_position) = expected,q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+
+    -- A bare NULL supplies no incompatible material type. UNKNOWN
+    -- supplies a nullable Boolean type and still needs the graph check.
+    FOREACH q IN ARRAY ARRAY[
+        source||'RETURN n.word = NULL AS v',
+        source||'RETURN NULL = n.word AS v',
+        source||'RETURN n.word <> (NULL) AS v',
+        source||'RETURN n.word IS NULL AS v',
+        source||'RETURN CASE n.word WHEN NULL THEN TRUE ELSE FALSE END AS v',
+        'USE flag_compare_closed '||source||'RETURN n.word = ''ant'' AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
+    END LOOP;
+    q := source||'RETURN n.word = UNKNOWN AS v';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+        WHERE feature_id='GA04') = ARRAY[strpos(q,'= ')],q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+
+    -- The declared type still has incomparable pairs when both
+    -- occurrences read the same property in the same row.
+    FOREACH q IN ARRAY ARRAY[
+        source||'RETURN n.word = n.word AS v',
+        source||'RETURN n.word < n.word AS v'
+    ] LOOP
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+            WHERE feature_id='GA04') = ARRAY[strpos(q,'n.word ')+length('n.word ')],q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
+    END LOOP;
+    q := source||'RETURN CAST(n.word AS STRING) = ''ant'' AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
+
+    -- §24.3. Comparisons introduced by the property specification or
+    -- NULLIF do not acquire a flag from the equivalent written syntax.
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:FlagProbe {keep:n.word = ''ant''}) RETURN TRUE AS v',
+        source||'RETURN NULLIF(n.word = ''ant'',FALSE) IS NULL AS v'
+    ] LOOP
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+            WHERE feature_id='GA04') = ARRAY[strpos(q,'= ')],q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (:FlagProbe {word:''ant''}) RETURN TRUE AS v',
+        'MATCH (n:FlagBool) RETURN NULLIF(n.word,TRUE) IS NULL AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
+        ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (:FlagProbe {word:TRUE}) RETURN TRUE AS v',
+        source||'RETURN NULLIF(n.word,TRUE) IS NULL AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'implicit comparison accepted incompatible values: %',q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
+        END;
+        q := replace(q,':FlagProbe',':AbsentFlagProbe');
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $flag_graph_comparison_types$;
+ROLLBACK;
+
 -- §§16.17 SR1 and 20.11 SR3. Parentheses and same-kind fixed
 -- reference choices keep the open property comparison domain.
 BEGIN;
@@ -750,12 +887,12 @@ BEGIN
             ('(a).word', ARRAY['yak','zebra']),
             ('((a)).word', ARRAY['yak','zebra']),
             ('(e).word', ARRAY['elk','zebra']),
-            ('(CASE WHEN a.choose = TRUE THEN a ELSE b END).word', ARRAY['ant','zebra']),
-            ('(CASE WHEN a.choose = TRUE THEN e ELSE f END).word', ARRAY['ant','zebra']),
+            ('(CASE WHEN a.choose IS TRUE THEN a ELSE b END).word', ARRAY['ant','zebra']),
+            ('(CASE WHEN a.choose IS TRUE THEN e ELSE f END).word', ARRAY['ant','zebra']),
             ('(COALESCE(a,b)).word', ARRAY['yak','zebra']),
             ('(COALESCE(e,f)).word', ARRAY['elk','zebra']),
-            ('(CASE WHEN a.choose = TRUE THEN a END).word', ARRAY['zebra',NULL]),
-            ('(COALESCE(CASE WHEN a.choose = TRUE THEN a END,b)).word', ARRAY['ant','zebra'])
+            ('(CASE WHEN a.choose IS TRUE THEN a END).word', ARRAY['zebra',NULL]),
+            ('(COALESCE(CASE WHEN a.choose IS TRUE THEN a END,b)).word', ARRAY['ant','zebra'])
         ) x(expr, sorted)
     LOOP
         FOREACH mode IN ARRAY ARRAY['input','alias'] LOOP
@@ -790,7 +927,7 @@ BEGIN
         source||'RETURN (COALESCE(a,$other)).word AS key_word ORDER BY key_word',
         source||'RETURN LET x TYPED STRING = (a).word IN x END AS key_word ORDER BY key_word',
         source||'RETURN LET x TYPED STRING = CASE WHEN TRUE THEN
-            (CASE WHEN a.choose = TRUE THEN a ELSE b END).word END IN x END AS key_word ORDER BY key_word',
+            (CASE WHEN a.choose IS TRUE THEN a ELSE b END).word END IN x END AS key_word ORDER BY key_word',
         'USE flag_property_closed196 MATCH (a:First196) RETURN (a).word AS key_word ORDER BY key_word'
     ] LOOP
         ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,'flag_property196')) =
