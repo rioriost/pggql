@@ -7445,6 +7445,121 @@ pg_gql_test_null_site(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(match);
 }
 
+/* §21.2 SR 67. Distinguish NULL's declared type from its SQL carrier. */
+static bool
+check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *literal,
+							  const char *expected)
+{
+	const GqlValueType *type;
+
+	if (scalar && scalar->kind == GQL_SCALAR_CAST && scalar->explicit_cast &&
+		untyped_null_literal(scalar->left))
+	{
+		VERIFY(strcmp(expected, "CAST STRING(12)") == 0);
+		VERIFY(scalar->type == TEXTOID && scalar->bounds.kind == GQL_BOUND_LENGTH);
+		VERIFY(scalar->bounds.lower == 0 && scalar->bounds.upper == 12);
+		VERIFY(!scalar->left->value.comparison_null_type);
+		return true;
+	}
+	if (scalar && scalar->kind == GQL_SCALAR_LITERAL)
+		literal = &scalar->value;
+	if (!literal)
+		return false;
+	type = literal->comparison_null_type;
+	if (literal->boolean_null)
+	{
+		VERIFY(strcmp(expected, "UNKNOWN") == 0 && !type);
+		return true;
+	}
+	if (!type)
+		return false;
+	VERIFY(type->nullable);
+	if (strcmp(expected, "IV011") == 0)
+	{
+		VERIFY(type->family == GQL_TYPED_ANY && !type->open && list_length(type->members) == 4);
+		VERIFY(gql_type_precedence(type, gql_scalar_property_type()) == 0);
+	}
+	else if (strcmp(expected, "STRING(12)") == 0)
+	{
+		VERIFY(type->family == GQL_TYPED_STRING && type->bounds.kind == GQL_BOUND_LENGTH);
+		VERIFY(type->bounds.lower == 0 && type->bounds.upper == 12);
+	}
+	else
+	{
+		VERIFY(strcmp(expected, "BOOLEAN") == 0);
+		VERIFY(type->family == GQL_TYPED_BOOL);
+	}
+	return true;
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_comparison_null_sites);
+
+Datum
+pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
+{
+	char	   *expected = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	GqlQuery   *query;
+	const GqlPredicate *predicate;
+	const GqlScalarExpr *left = NULL;
+	const GqlScalarExpr *right = NULL;
+	const GqlValue *literal = NULL;
+	const GqlScalarExpr *comparison = NULL;
+	int			checked;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
+							   text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	predicate = query->where;
+	if (!predicate && query->nmatch_clauses)
+		predicate = query->match_clauses[0].where;
+	if (predicate)
+	{
+		const GqlTest *test = &predicate->data.test;
+
+		VERIFY(predicate->kind == GQL_PREDICATE_TEST);
+		if (test->comparison == GQL_COMPARE_BOOLEAN)
+			comparison = test->left->compound;
+		else
+		{
+			left = test->left->kind == GQL_EXPR_COMPOUND ? test->left->compound : NULL;
+			right = test->right_expr && test->right_expr->kind == GQL_EXPR_COMPOUND ?
+				test->right_expr->compound : NULL;
+			if (!test->right_expr)
+				literal = &test->right;
+		}
+	}
+	else
+		comparison = ((const GqlExpr *) linitial(query->projections))->compound;
+	if (comparison && comparison->kind == GQL_SCALAR_SIMPLE_CASE)
+	{
+		const GqlScalarExpr *arm = comparison->right;
+
+		checked = check_comparison_null_operand(comparison->left, NULL, expected);
+		for (;;)
+		{
+			VERIFY(arm && arm->kind == GQL_SCALAR_CASE);
+			VERIFY(arm->left->kind == GQL_SCALAR_COMPARE);
+			checked += check_comparison_null_operand(arm->left->right, NULL, expected);
+			if (!arm->continues_conditional)
+				break;
+			arm = arm->otherwise;
+		}
+	}
+	else
+	{
+		if (comparison)
+		{
+			VERIFY(comparison->kind == GQL_SCALAR_COMPARE);
+			left = comparison->left;
+			right = comparison->right;
+		}
+		checked = check_comparison_null_operand(left, NULL, expected);
+		checked += check_comparison_null_operand(right, literal, expected);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(checked == PG_GETARG_INT32(3));
+}
+
 /* §20.9. Inspect the projected GQL type before any SQL result coercion. */
 PG_FUNCTION_INFO_V1(pg_gql_test_aggregate_site);
 

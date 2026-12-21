@@ -5059,6 +5059,67 @@ BEGIN
             FROM gql.request(q) t(a gql.typed_node_value,b boolean,c boolean,d boolean));
 END $contextual_nulls$;
 
+-- §21.2 SR 67. Compare the planned NULL operand's declared type
+-- separately from the comparison's UNKNOWN value and Boolean carrier.
+CREATE FUNCTION pg_temp.check_comparison_null_sites(text,text,text,integer) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
+BEGIN;
+DO $comparison_null_sites$
+DECLARE
+    fixture record;
+    pattern text;
+    q text;
+    nrows integer;
+    nnull integer;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH comparison_null_open ANY');
+    PERFORM gql.request($gql$CREATE GRAPH comparison_null_closed {
+        (:Probe {word STRING(12), flag BOOL}),
+        (:OtherProbe {word STRING(12), flag BOOL, other BOOL})
+    }$gql$);
+    PERFORM gql.request($gql$USE comparison_null_open INSERT (:Probe {word:'ant',flag:TRUE})$gql$);
+    PERFORM gql.request($gql$USE comparison_null_closed INSERT (:Probe {word:'ant',flag:TRUE})$gql$);
+    FOR fixture IN SELECT * FROM (VALUES
+        ('comparison_null_open','n.word = NULL','IV011',1),
+        ('comparison_null_open','(NULL) < n.word','IV011',1),
+        ('comparison_null_open','n.word <> (NULL)','IV011',1),
+        ('comparison_null_open','(COALESCE(n,n)).word = NULL','IV011',1),
+        ('comparison_null_closed','n.word = NULL','STRING(12)',1),
+        ('comparison_null_closed','(NULL) < n.word','STRING(12)',1),
+        ('comparison_null_closed','n.flag = (NULL)','BOOLEAN',1),
+        ('comparison_null_open','NULL = (NULL)','BOOLEAN',2),
+        ('comparison_null_open','n.word = UNKNOWN','UNKNOWN',1),
+        ('comparison_null_open','n.word = CAST(NULL AS STRING(12))','CAST STRING(12)',1),
+        ('comparison_null_closed','n.other = NULL','',0),
+        ('comparison_null_closed','n.missing = NULL','',0)
+    ) cases(graph,comparison,declared,checked) LOOP
+        FOREACH pattern IN ARRAY ARRAY['Probe','AbsentProbe'] LOOP
+            q := format('MATCH (n:%s) RETURN %s AS v',pattern,fixture.comparison);
+            ASSERT pg_temp.check_comparison_null_sites(fixture.graph,q,fixture.declared,fixture.checked),q;
+            SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
+                FROM gql.request('USE '||fixture.graph||' '||q) t(v boolean);
+            ASSERT nrows = nnull AND nrows = CASE WHEN pattern='Probe' THEN 1 ELSE 0 END,q;
+            q := format('MATCH (n:%s) WHERE %s RETURN TRUE AS v',pattern,fixture.comparison);
+            ASSERT pg_temp.check_comparison_null_sites(fixture.graph,q,fixture.declared,fixture.checked),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.request('USE '||fixture.graph||' '||q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+
+    FOR fixture IN SELECT * FROM (VALUES
+        ('comparison_null_open','CASE n.word WHEN NULL THEN TRUE ELSE FALSE END','IV011',1),
+        ('comparison_null_closed','CASE n.word WHEN = (NULL) THEN TRUE ELSE FALSE END','STRING(12)',1),
+        ('comparison_null_open','CASE NULL WHEN n.word THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END','',0)
+    ) cases(graph,comparison,declared,checked) LOOP
+        q := 'MATCH (n:Probe) RETURN '||fixture.comparison||' AS v';
+        ASSERT pg_temp.check_comparison_null_sites(fixture.graph,q,fixture.declared,fixture.checked),q;
+        ASSERT (SELECT v IS FALSE FROM gql.request('USE '||fixture.graph||' '||q) t(v boolean)),q;
+        q := 'MATCH (n:Probe) WHERE '||fixture.comparison||' RETURN TRUE AS v';
+        ASSERT pg_temp.check_comparison_null_sites(fixture.graph,q,fixture.declared,fixture.checked),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.request('USE '||fixture.graph||' '||q) t(v boolean)),q;
+    END LOOP;
+END $comparison_null_sites$;
+ROLLBACK;
+
 -- §21.2 SR 67 and §4.17.4.3. A SQL NULL alone cannot distinguish an
 -- inferred material type from a nullable type or identify a reference.
 CREATE FUNCTION pg_temp.null_site(text,text,boolean) RETURNS boolean

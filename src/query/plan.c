@@ -1250,20 +1250,27 @@ resolve_ambient_pattern_column(const GqlQuery *query, const char *name, const ch
 /* JSONB does not encode a numeric domain or its precision. Preserve
  * the declared type separately from the carrier for arithmetic, including
  * a later NEXT alias. A cast supplies its own bounds. */
-static void
-bind_property_bounds(GqlBindings *bindings, const GqlGraphRef *graph, GqlExpr *expr)
+static const GqlGraphDdl *
+read_closed_declaration(GqlBindings *bindings, const GqlGraphRef *graph)
 {
-	const GqlValueType *field;
-
-	if (!graph || graph->typed_properties || !graph->name || !OidIsValid(graph->auth_role) ||
-		!expr->property || (OidIsValid(expr->type) && expr->type != JSONBOID))
-		return;
+	if (!graph || graph->typed_properties || !graph->name || !OidIsValid(graph->auth_role))
+		return NULL;
 	if (!same_graph(graph, bindings->property_graph))
 	{
 		bindings->property_graph = graph;
 		bindings->property_declaration = gql_stored_declaration(graph->name);
 	}
-	field = closed_graph_field(bindings->property_declaration, expr->property);
+	return bindings->property_declaration;
+}
+
+static void
+bind_property_bounds(GqlBindings *bindings, const GqlGraphRef *graph, GqlExpr *expr)
+{
+	const GqlValueType *field;
+
+	if (!expr->property || (OidIsValid(expr->type) && expr->type != JSONBOID))
+		return;
+	field = closed_graph_field(read_closed_declaration(bindings, graph), expr->property);
 	if (field && (field->family == GQL_TYPED_DEC || field->family == GQL_TYPED_FLOAT))
 	{
 		expr->property_float = field->family == GQL_TYPED_FLOAT;
@@ -5615,6 +5622,8 @@ expression_descriptor(const GqlScalarExpr *expr)
 	check_stack_depth();
 	if (!expr)
 		return gql_value_type(GQL_TYPED_NULL, true);
+	if (expr->kind == GQL_SCALAR_LITERAL && expr->value.comparison_null_type)
+		return expr->value.comparison_null_type;
 	if (expr->request_semantics && character_result(expr))
 	{
 		const GqlScalarExpr *source = expr;
@@ -6349,6 +6358,153 @@ resolve_strict_inputs(GqlScalarExpr *scalar)
 		resolve_strict_choice(scalar->right, right, NULL);
 }
 
+/* Keep §21.2 SR 67 metadata separate from the literal's SQL carrier.
+ * A parameter or a typed NULL already has its own typing rules. */
+static bool
+comparison_null_literal(const GqlValue *literal)
+{
+	const GqlScalarExpr expr = {.kind = GQL_SCALAR_LITERAL, .value = *literal};
+
+	return untyped_null_literal(&expr) && !literal->bound_parameter &&
+		!literal->bound_isnull && !literal->occurrence_sql &&
+		!literal->byte_string && !literal->graph_value;
+}
+
+static GqlValue *
+scalar_comparison_null(GqlScalarExpr *expr)
+{
+	if (expr->kind != GQL_SCALAR_LITERAL || expr->declared_type || expr->object_family ||
+		expr->inlined_let || expr->value_subquery || expr->assignment_test || expr->assignment_bounds ||
+		!comparison_null_literal(&expr->value))
+		return NULL;
+	return &expr->value;
+}
+
+/* §20.11 SR 3 a. A closed declaration gives a key one scalar domain
+ * throughout the graph. Require the key on every type of the resolved
+ * element kind until the MATCH constraining type can be determined. */
+static GqlValueType *
+closed_comparison_property(GqlBindings *bindings, const GqlGraphRef *graph,
+						   const char *name, bool node)
+{
+	const GqlGraphDdl *ddl = read_closed_declaration(bindings, graph);
+	GqlValueType *type = NULL;
+	ListCell   *cell;
+
+	if (!ddl || !name)
+		return NULL;
+	foreach(cell, node ? ddl->node_types : ddl->edge_types)
+	{
+		const GqlElementType *element = lfirst(cell);
+
+		type = gql_closed_field_type(element->property_record, name);
+		if (!type)
+			return NULL;
+	}
+	return type;
+}
+
+static GqlValueType *
+comparison_property_type(GqlBindings *bindings, const GqlExpr *expr)
+{
+	if (expr->kind != GQL_EXPR_PROPERTY || expr->property_exists || expr->pattern_property ||
+		expr->elementwise || expr->source_column || expr->operand)
+		return NULL;
+	if (expr->map_property)
+		return gql_scalar_property_type();
+	if (expr->type == JSONBOID && expr->binding >= 0 && expr->binding < bindings->count)
+	{
+		const GqlBinding *binding = &bindings->entities[expr->binding];
+
+		return closed_comparison_property(bindings, binding->graph, expr->property, binding->node);
+	}
+	return NULL;
+}
+
+static GqlValueType *
+comparison_scalar_property_type(GqlBindings *bindings, const GqlScalarExpr *expr)
+{
+	if (expr->kind == GQL_SCALAR_REFERENCE)
+		return comparison_property_type(bindings, expr->reference);
+	if (expr->kind == GQL_SCALAR_PROPERTY && expr->property_graph != NULL)
+		return expr->property_graph->typed_properties ? gql_scalar_property_type() :
+			closed_comparison_property(bindings, expr->property_graph,
+									   expr->property_name, expr->property_node);
+	return NULL;
+}
+
+static void
+resolve_test_property_null(GqlBindings *bindings, GqlTest *test, const GqlValue *literal)
+{
+	if (comparison_null_literal(literal))
+	{
+		GqlValueType *type = comparison_property_type(bindings, test->left);
+
+		if (type)
+			test->right.comparison_null_type = gql_type_variant(type, true);
+	}
+}
+
+static void
+resolve_when_null(GqlScalarExpr *test, GqlValueType *type)
+{
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+	{
+		resolve_when_null(test->left, type);
+		resolve_when_null(test->right, type);
+	}
+	else if (test->kind == GQL_SCALAR_COMPARE && test->left->kind == GQL_SCALAR_CASE_OPERAND)
+	{
+		GqlValue   *literal = scalar_comparison_null(test->right);
+
+		if (literal)
+			literal->comparison_null_type = type;
+	}
+}
+
+static void
+resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
+{
+	GqlValue   *left;
+	GqlValue   *right;
+	GqlValue   *literal;
+	GqlValueType *type;
+
+	if (!expr->request_semantics)
+		return;
+	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
+	{
+		/* Use the original selector. The WHEN placeholder is a runtime
+		 * slot, and one arm cannot type a shared NULL selector. */
+		type = comparison_scalar_property_type(bindings, expr->left);
+		if (type)
+		{
+			type = gql_type_variant(type, true);
+			for (GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
+				 arm = arm->continues_conditional ? arm->otherwise : NULL)
+				resolve_when_null(arm->left, type);
+		}
+		return;
+	}
+	if (expr->kind != GQL_SCALAR_COMPARE)
+		return;
+	left = scalar_comparison_null(expr->left);
+	right = scalar_comparison_null(expr->right);
+	if (left && right)
+	{
+		/* Neither literal determines a contextual type. Use ID085. */
+		left->comparison_null_type = right->comparison_null_type = gql_null_static_type();
+		return;
+	}
+	literal = left ? left : right;
+	if (!literal)
+		return;
+	type = comparison_scalar_property_type(bindings, left ? expr->right : expr->left);
+	if (type)
+		literal->comparison_null_type = gql_type_variant(type, true);
+}
+
 static void
 resolve_open_scalar_result(const GqlQuery *query, GqlScalarExpr *scalar,
 						   GqlExpressionUse use, int position)
@@ -6619,6 +6775,7 @@ resolve_row_scalar_inputs(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr,
 							  probes);
 	if (reference_property)
 		resolve_reference_property(query, scalar);
+	resolve_scalar_comparison_nulls(bindings, scalar);
 	resolve_open_scalar_result(query, scalar, use, expr->position);
 }
 
@@ -8619,6 +8776,7 @@ resolve_staged_scalar_inputs(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 	resolve_staged_scalar_inputs(query, bindings, plan, scalar->otherwise, graphid, otherwise, position, input_sort, false);
 	if (reference_property)
 		resolve_reference_property(query, scalar);
+	resolve_scalar_comparison_nulls(bindings, scalar);
 	resolve_open_scalar_result(query, scalar, use, position);
 	/* Resolve a flat suffix once after grouped references have their
 	 * carriers, just as for ordinary row expressions. */
@@ -15210,6 +15368,8 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 				test->right = *literal;
 			else
 				test->argument = bind_open_scalar_literal(plan, literal, parameters);
+			if (plan->request_semantics)
+				resolve_test_property_null(bindings, test, literal);
 			test->right_expr = NULL;
 		}
 		if (!left->map_property && (right == NULL || !right->map_property))
@@ -15292,6 +15452,8 @@ resolve_test(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 					 internalerrposition(right->position)));
 		return;
 	}
+	if (comparison && plan->request_semantics)
+		resolve_test_property_null(bindings, test, &test->right);
 	if (comparison && left->hop_integer_cast)
 	{
 		test->argument = bind_open_scalar_literal(plan, &test->right, parameters);
