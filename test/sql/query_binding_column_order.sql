@@ -84,7 +84,7 @@ SELECT 'fixed RETURN nullability checked';
 CREATE FUNCTION pg_temp.check_optional_string_nullability(text,text) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_optional_string_nullability' LANGUAGE C STRICT;
 
--- §4.17.4.3. UPPER preserves the CASE or COALESCE result's STRING type
+-- §20.7 SR5. UPPER preserves the CASE or COALESCE result's STRING type
 -- and nullability, including when the surrounding MATCH returns no rows.
 DO $optional_string_nullability$
 DECLARE
@@ -92,8 +92,11 @@ DECLARE
         RETURN UPPER(CASE WHEN m IS NOT NULL THEN 'a' ELSE 'b' END) AS required_text,
                UPPER(CASE WHEN m IS NOT NULL THEN 'a' END) AS optional_text,
                UPPER(COALESCE(CASE WHEN m IS NOT NULL THEN 'a' END,'c')) AS fallback_text,
+               UPPER(CASE WHEN (CASE WHEN m IS NOT NULL THEN 'a' END) IS NOT NULL
+                          THEN CASE WHEN m IS NOT NULL THEN 'a' END ELSE 'c' END) AS expanded_text,
                UPPER(COALESCE(CASE WHEN m IS NOT NULL THEN 'a' END,
-                              CASE WHEN m IS NOT NULL THEN 'd' END)) AS nullable_fallback$gql$;
+                              CASE WHEN m IS NOT NULL THEN 'd' END)) AS nullable_fallback,
+               UPPER(COALESCE(NULL,'x','y')) AS material_fallback$gql$;
     empty_result constant text := replace(populated,':Src)',':AbsentSrc)');
 BEGIN
     PERFORM gql.request('CREATE GRAPH fixed_string_choice ANY');
@@ -105,13 +108,13 @@ BEGIN
     ASSERT pg_temp.check_optional_string_nullability('fixed_string_choice',empty_result);
     ASSERT (SELECT count(*)=2
         AND count(*) FILTER (WHERE required_text='A' AND optional_text='A'
-            AND fallback_text='A' AND nullable_fallback='A')=1
+            AND fallback_text='A' AND expanded_text='A' AND nullable_fallback='A' AND material_fallback='X')=1
         AND count(*) FILTER (WHERE required_text='B' AND optional_text IS NULL
-            AND fallback_text='C' AND nullable_fallback IS NULL)=1
+            AND fallback_text='C' AND expanded_text='C' AND nullable_fallback IS NULL AND material_fallback='X')=1
         FROM gql.request(populated)
-            t(required_text text,optional_text text,fallback_text text,nullable_fallback text));
+            t(required_text text,optional_text text,fallback_text text,expanded_text text,nullable_fallback text,material_fallback text));
     ASSERT NOT EXISTS (SELECT FROM gql.request(empty_result)
-        t(required_text text,optional_text text,fallback_text text,nullable_fallback text));
+        t(required_text text,optional_text text,fallback_text text,expanded_text text,nullable_fallback text,material_fallback text));
 END $optional_string_nullability$;
 SELECT 'fixed STRING nullability checked';
 

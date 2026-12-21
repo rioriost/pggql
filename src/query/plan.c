@@ -5711,6 +5711,7 @@ expression_descriptor(const GqlScalarExpr *expr)
 		List	   *arms = choice_results(expr);
 		ListCell   *lc;
 		bool		all_nullable = true;
+		bool		nullable_typed_arm = false;
 		GqlValueType *type;
 
 		foreach(lc, arms)
@@ -5718,6 +5719,7 @@ expression_descriptor(const GqlScalarExpr *expr)
 			GqlValueType *arm = expression_descriptor(lfirst(lc));
 
 			all_nullable &= arm->nullable;
+			nullable_typed_arm |= arm->nullable && arm->family != GQL_TYPED_NULL;
 			types = lappend(types, arm);
 		}
 		if (expr->kind == GQL_SCALAR_COALESCE && expr->request_semantics &&
@@ -5732,7 +5734,16 @@ expression_descriptor(const GqlScalarExpr *expr)
 			type = gql_combine_types(types, GQL_COMBINE_CLOSED);
 		if (expr->default_null_type && type->family == GQL_TYPED_NULL)
 			return gql_null_static_type();
-		return expr->kind == GQL_SCALAR_COALESCE ? gql_type_variant(type, all_nullable) : type;
+		if (expr->kind != GQL_SCALAR_COALESCE)
+			return type;
+		/* §§20.7 SR 1 c/d, SR 5 and 22.19 SR 5. A request's
+		 * homogeneous Boolean or character COALESCE has the declared
+		 * type of its CASE expansion, including typed nullable result
+		 * arms. An untyped NULL still obtains its type from context. */
+		if (expr->request_semantics &&
+			(type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING))
+			return gql_type_variant(type, nullable_typed_arm);
+		return gql_type_variant(type, all_nullable);
 	}
 	if (expr->kind == GQL_SCALAR_NULLIF)
 	{

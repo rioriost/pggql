@@ -3186,7 +3186,8 @@ pg_gql_test_fixed_result_nullability(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
-/* §4.17.4.3. Character functions inherit nullability from CASE and COALESCE. */
+/* §§20.7 SR 5 and 22.19 SR 5. Character functions retain the
+ * declared nullability of the CASE result, including abbreviations. */
 PG_FUNCTION_INFO_V1(pg_gql_test_optional_string_nullability);
 
 Datum
@@ -3197,11 +3198,13 @@ pg_gql_test_optional_string_nullability(PG_FUNCTION_ARGS)
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
 								text_to_cstring(PG_GETARG_TEXT_PP(1)));
-	VERIFY(list_length(query->sites->composite.result->element->fields) == 4);
+	VERIFY(list_length(query->sites->composite.result->element->fields) == 6);
 	checked_result_field(query, "required_text", GQL_TYPED_STRING, false, -1);
 	checked_result_field(query, "optional_text", GQL_TYPED_STRING, true, -1);
-	checked_result_field(query, "fallback_text", GQL_TYPED_STRING, false, -1);
+	checked_result_field(query, "fallback_text", GQL_TYPED_STRING, true, -1);
+	checked_result_field(query, "expanded_text", GQL_TYPED_STRING, true, -1);
 	checked_result_field(query, "nullable_fallback", GQL_TYPED_STRING, true, -1);
+	checked_result_field(query, "material_fallback", GQL_TYPED_STRING, false, -1);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
@@ -6159,11 +6162,19 @@ pg_gql_test_value_expression_types(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(gql_omitted_type(query->sites->projection.result));
 	VERIFY(!gql_omitted_type(query->sites->composite.result));
 
-	query = working_query("USE ctx25 MATCH (:Missing) RETURN "
-						  "COALESCE(NULL, UNKNOWN, FALSE, TRUE) AS chosen,"
-						  "COALESCE(NULL, UNKNOWN, NULL) AS absent");
-	checked_result_field(query, "chosen", GQL_TYPED_BOOL, false, -1);
+	query = fixed_result_query("ctx25", "MATCH (:Missing) RETURN "
+							   "COALESCE(NULL, UNKNOWN, FALSE, TRUE) AS chosen,"
+							   "COALESCE(NULL, UNKNOWN, NULL) AS absent,"
+							   "COALESCE(TRUE,UNKNOWN) AS abbreviated,"
+							   "CASE WHEN TRUE IS NOT NULL THEN TRUE ELSE UNKNOWN END AS expanded,"
+							   "COALESCE(TRUE,FALSE) AS both_material,"
+							   "COALESCE(NULL,TRUE) AS contextual_null");
+	checked_result_field(query, "chosen", GQL_TYPED_BOOL, true, -1);
 	checked_result_field(query, "absent", GQL_TYPED_BOOL, true, -1);
+	checked_result_field(query, "abbreviated", GQL_TYPED_BOOL, true, -1);
+	checked_result_field(query, "expanded", GQL_TYPED_BOOL, true, -1);
+	checked_result_field(query, "both_material", GQL_TYPED_BOOL, false, -1);
+	checked_result_field(query, "contextual_null", GQL_TYPED_BOOL, false, -1);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
