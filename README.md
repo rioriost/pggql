@@ -37,7 +37,7 @@
 
 **pggql** (`CREATE EXTENSION pg_gql`) implements a subset of ISO GQL (ISO/IEC 39075:2024) for property graphs inside PostgreSQL.
 
-The [flagger regression](test/sql/query_iso_flags.sql) checks example occurrences and positions for 228 optional feature IDs from the 2024 catalog. The [feature matrix](docs/phase_2_features_en.md#execution-scope) distinguishes syntax recognition from executable forms and lists open conformance questions. The [§24.2 audit (Japanese)](docs/iso_24_2_ja.md) tracks the minimum profile and its regression evidence.
+The [flagger regression](test/sql/query_iso_flags.sql) checks example occurrences and positions for 228 optional feature IDs from the 2024 catalog. The [feature matrix](docs/phase_2_features_en.md#execution-scope) distinguishes syntax recognition from executable forms and lists open conformance questions. The [§24.2 audit (Japanese)](docs/iso_24_2_ja.md) tracks the minimum profile and its regression evidence. The [minimum conformance ledger](test/conformance/README.md) separates paths exercised on both server versions from reviewed rule verdicts.
 
 Nodes, edges and adjacency data live in PostgreSQL and participate in the same transactions as relational tables.
 
@@ -246,6 +246,12 @@ GQL `SELECT` retains the 1.0.0 grouping defaults, including after `NEXT`. For ex
 
 Use PostgreSQL transaction commands around calls to `gql.request`. See the [execution limits](docs/phase_2_features_en.md#write-safety) for DELETE, path alternatives and graph copies.
 
+**Unreleased numeric type changes.** Before upgrading a closed graph, review its saved declaration and values against the [new precision rules](docs/phase_2_features_en.md).
+`INT(p)` and `UINT(p)` now request binary precision. For p ≥ 77 some previously accepted values exceed the new range.
+`FLOAT(24)` now selects double precision. Replace `FLOAT(1)` and requests above 255 signed or 256 unsigned bits before migration.
+Bare `CHAR` now requires exactly one character. Review declared string bounds above 131,072 before migration.
+Existing CHECK constraints keep their old bounds until rebuilt. Revalidation uses the saved declaration under the new rules.
+
 For each existing closed graph with a saved declaration, run `SELECT gql.revalidate_graph_type('my_graph');` as the table owner after upgrading. This rebuilds the node and edge checks from the stored declaration and scans existing rows under exclusive locks. A violation rolls back both replacements. Review and correct invalid data before retrying.
 
 ### 4. Build Runtime or Development Containers Locally
@@ -418,6 +424,7 @@ $$) AS t(greeting text, city text);
 | `gql.execute_ddl(p_statement)` | `VOLATILE` | Executes GQL catalog DDL (`CREATE/DROP PROPERTY GRAPH`, `CREATE/DROP PROPERTY GRAPH TYPE`). |
 | `gql.request(p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `VOLATILE` | Executes supported GQL session, catalog, query and mutation requests. |
 | `gql.flag(p_statement)` | `STABLE` / `PARALLEL SAFE` | Reports syntax feature IDs and positions. Execution can still fail. |
+| `gql.flag(p_statement, p_working_graph)` | `STABLE` / `PARALLEL RESTRICTED` | Also checks declared ordering-key types against the named initial graph in fixed MATCH and OPTIONAL MATCH. |
 | `gql.create_graph(p_graph)` / `gql.drop_graph(p_graph)` | `VOLATILE` | SQL lifecycle helpers to provision or drop a native graph schema. |
 | `gql.compact(p_graph [, p_max_chunks])` | `VOLATILE` | Compacts up to `p_max_chunks` (default `128`) mutable adjacency delta neighborhoods into compressed `chunk-v2` adjacency pages. |
 | `gql.walk(p_graph, p_start, p_max_hops [, p_direction [, p_max_results]])` | `STABLE` | Performs bounded breadth-first neighborhood traversal from `p_start` (`'out'`, `'in'`, or `'both'`). |
@@ -564,7 +571,7 @@ flowchart TD
 | `src/query/execute.c` | Query execution, `execute_fixed_count`, parallel `GqlGraphScan` CustomScan, and `DestTuplestore` streaming |
 | `src/query/shortest.c` | Direct B-Tree bidirectional BFS (`GqlBfsDirect`) with RLS visibility caching |
 | `formal/` | **Lean 4** formal specification (`PggqlFormal.lean`), **Frama-C** ACSL contracts, **CBMC** harnesses, and **TLA+** models |
-| `test/` | 45 SQL regression suites (`test/sql/`), 22 concurrency isolation specs (`test/specs/`), and 128 recovery, replication and upgrade TAP tests (`test/t/`) |
+| `test/` | 46 SQL regression suites (`test/sql/`), 22 concurrency isolation specs (`test/specs/`), and 162 recovery, replication, upgrade and session TAP tests (`test/t/`) |
 | `tools/` | Reproducible container runners and benchmark suites against Apache AGE and Neo4j |
 
 ---
@@ -579,7 +586,7 @@ Using [Apple Container](https://github.com/apple/container) 1.7.1+, neither Dock
 # Start the Apple Container runtime once
 container system start --enable-kernel-install
 
-# Run the full test suite (45 regression, 22 isolation, 128 TAP tests) on PostgreSQL 18
+# Run the full test suite (46 regression, 22 isolation, 162 TAP tests) on PostgreSQL 18
 make test
 
 # Run the full test suite on PostgreSQL 19
@@ -599,7 +606,7 @@ make test-formal
 # Differential testing: compare Lean 4 formal model outputs against a live PostgreSQL engine
 make test-formal-engine
 
-# Verify the C varint adjacency codec against its ACSL contract using Frama-C WP and Z3
+# Check ACSL contracts for adjacency varints, property maps, exact scalars and record layouts
 make test-frama-c
 
 # Use the server UCD for normalization and XID (PG18 16.0, PG19 17.0).
@@ -615,7 +622,7 @@ The GitHub Actions workflow [`.github/workflows/docker-publish.yml`](.github/wor
 1. **Triggers**:
    - Release tags publish after the release gate. Pushes to `main` test the images. Scheduled and manual rebuilds use the latest published stable release's source.
    - **Upstream PostgreSQL 18 / 19 updates**: A daily scheduled check (`tools/resolve-pg-images.py`) queries Docker Hub's official `library/postgres` repository for new `18.x-bookworm` and `19.x-bookworm` releases or security rebuilds.
-2. **Verification Gate**: Before any image is pushed, CI runs the full **45 SQL regression**, **22 isolation**, and **128 TAP tests** plus an end-to-end production container smoke test (`tools/test-runtime-image.sh`) on both PostgreSQL 18 and PostgreSQL 19.
+2. **Verification Gate**: Before any image is pushed, CI runs the full **46 SQL regression**, **22 isolation**, and **162 TAP tests** plus an end-to-end production container smoke test (`tools/test-runtime-image.sh`) on both PostgreSQL 18 and PostgreSQL 19.
 3. **Repository Secrets Configuration**: Configure `DOCKERHUB_TOKEN` (Docker Hub Personal Access Token) and optional `DOCKERHUB_USERNAME` (defaults to `rioriost`) in GitHub Repository Secrets/Variables to enable live multi-arch pushing and README synchronization.
 
 ### Reproducing the Benchmarks (`pggql` vs. Apache AGE vs. Neo4j)

@@ -76,10 +76,15 @@ def check(archive, version, release=False):
         for name in ("Makefile", "LICENSE", "NOTICE", "src/query/types.c", "src/query/unicode_xid_17.h",
                      "test/types.c", "formal/type_checks/probe.c"):
             read(name)
-        for sql in ("0.1.0--1.0.0", "1.0.0", f"1.0.0--{version}"):
+        sql_versions = ["0.1.0--1.0.0", "1.0.0", "1.0.0--1.0.1"]
+        if version != "1.0.1":
+            sql_versions.append(f"1.0.1--{version}")
+        installed = re.findall(r"(?m)^DATA[ \t]*=[ \t]*(.*)$", pgxs.replace("\\\n", " "))
+        require(len(installed) == 1, "Missing or duplicate PGXS DATA list")
+        for sql in sql_versions:
             name = f"sql/pg_gql--{sql}.sql"
             read(name)
-            require(name in pgxs, f"Missing PGXS installation rule for {name}")
+            require(name in installed[0].split(), f"Missing PGXS installation rule for {name}")
         print(f"Validated {len(names)} archive entries for pggql {version}")
 
 

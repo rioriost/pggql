@@ -5,12 +5,9 @@
 #ifndef PG_GQL_UNICODE_XID_H
 #define PG_GQL_UNICODE_XID_H
 
-static const struct
-{
-	pg_wchar	first;
-	pg_wchar	last;
-	bool		start;
-} gql_xid_ranges[] = {
+#include "identifier_search.h"
+
+static const GqlXidRange gql_xid_ranges[] = {
 	{0x00AA, 0x00AA, true},
 	{0x00B5, 0x00B5, true},
 	{0x00B7, 0x00B7, false},

@@ -1,0 +1,39 @@
+-- SPDX-License-Identifier: MIT
+\set ECHO none
+nine occurrences before DISTINCT
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+one selected probe per row
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+three discarded rows before NEXT
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+three correlated evaluations before NEXT
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+six evaluations in two paged branches
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two nulls in each of two projected aggregates
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+typed correlated SELECT sources
+queried TABLE native datetime carriers
+binding tables checked

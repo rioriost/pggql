@@ -1,0 +1,57 @@
+# libpq での GQL 診断
+
+[クライアント用ヘッダー](../src/pggql_client.h)は、PostgreSQL の結果と接続状態を読み、
+GQL で区別する必要がある失敗に追加のコードと説明を返す。
+[判定部分](../src/client_status.h)と一緒にソース配布物に含まれる。
+サーバーの設定や既存の SQLSTATE、libpq の通知ハンドラーは変更しない。
+
+| 操作と観測結果 | GQLSTATUS | 根拠 |
+| --- | --- | --- |
+| 要求中の権限不足で PostgreSQL が 42501 を返した | 42000 | §4.2.4.2 |
+| 要求中に PostgreSQL が 40001、40002、40P01 を返した | 40000 | §4.6.3、§4.9.3、§23.1。直列化失敗、トランザクション整合性違反、デッドロックをトランザクションのロールバックとして扱う |
+| SQL の COMMIT がエラーで拒否された、または中断済みのトランザクションで ROLLBACK を返した | 40PGA | §4.6.4、§8.4 GR1(b)、§23.1。PGA はこの連携で定義した副クラス |
+| 要求を送った後、確定応答が届く前に接続喪失を検出した | 40003 | §4.2.3.2 |
+| COMMIT を送った後、確定応答が届く前に接続喪失を検出した | 08007 | §4.2.3.2 |
+
+PostgreSQL のコードと分類は各版の一覧を参照する。[PostgreSQL 18](https://www.postgresql.org/docs/18/errcodes-appendix.html)・[PostgreSQL 19](https://www.postgresql.org/docs/19/errcodes-appendix.html)
+
+## 使い方
+
+アプリケーションが管理する接続で単一の SQL 文を送信し、応答の取得を終えた直後に
+`pggql_client_status(conn, result, commit)` を呼ぶ。第3引数は GQL 要求なら
+`false`、ホストが管理する実行中のトランザクションの COMMIT なら `true` にする。
+次は送信に成功した後、全応答を取得済みの呼び出し側で使う例である。
+
+```c
+#include <stdio.h>
+#include "pggql_client.h"
+
+void report_commit(PGconn *conn, PGresult *result)
+{
+    PggqlClientStatus gql = pggql_client_status(conn, result, true);
+    if (gql.code)
+        fprintf(stderr, "%s %s\n", gql.code, gql.description);
+    if (result && PQresultStatus(result) == PGRES_FATAL_ERROR)
+        fputs(PQresultErrorMessage(result), stderr);
+}
+```
+
+コンパイル時に `src` と `pg_config --includedir` を検索パスに加え、libpq をリンクする。
+両ポインターが NULL なら追加の状態がない。通常の結果、エラー、NOTICE は従来どおり
+呼び出し側で扱う。結果の所有権は呼び出し側にあり、確認後に `PQclear` する。
+送信前の障害、複文、COPY、パイプライン、COMMIT AND CHAIN は対象外。
+応答が確定していれば後続の切断で判定を変えない。結果が不明な場合は再実行で二重に
+更新するおそれがあるため、接続を復旧し永続状態を確認する。
+
+[回帰試験](../test/client.c)は遅延制約違反の 23503 とグラフ識別子の復元、ROLLBACK タグ、
+回復後の次の要求、権限不足を検査する。別の接続でグラフの置換を確定し、古いスナップショットで
+読み取りや削除を行った場合の SQLSTATE 40001 と追加の GQLSTATUS 40000 も照合する。
+メタデータ自体の欠落による 55000 には追加の状態を返さない。
+切断試験は専用の PostgreSQL クラスターで行い、
+要求中はイベントトリガー、コミット中は遅延トリガーで待機したことを別接続から確認する。
+その後に試験接続だけを終了し、失敗の種類と説明を照合する。観測したロールバックを
+任意の切断で保証することはできない。
+
+[Lean モデル](../formal/PggqlFormal.lean)と Frama-C WP で論理入力から状態を選ぶ規則を扱い、
+独立にコンパイルした C と Lean を全64入力で比較する。libpq が各結果を作る過程と、
+接続・応答から論理入力を取り出す処理の全経路は未証明である。

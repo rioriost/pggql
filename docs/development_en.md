@@ -302,7 +302,7 @@ reference tests validate it.
 
 [GitHub Actions](../.github/workflows/) runs the following checks on Ubuntu 24.04.
 
-- `ci.yml` runs 45 SQL regression suites, 22 isolation specs and 128 TAP tests on each of PostgreSQL 18 and 19, compares engine results with Lean and checks the adjacency varint encoder with CBMC.
+- `ci.yml` runs 46 SQL regression suites, 22 isolation specs and 162 TAP tests on each of PostgreSQL 18 and 19, compares engine results with Lean, validates the minimum conformance ledger and checks adjacency varint encoding and decoding with CBMC.
 - `security.yml` runs GCC and Clang with strict warnings, Clang static analysis and CodeQL. Check the job summaries for the number of findings.
 - `release.yml` validates the source archives, installs the Debian packages and tests runtime images on both PostgreSQL versions. Branch runs skip publication.
 - `docker-publish.yml` tests images and handles Docker Hub publication for `linux/amd64` and `linux/arm64`. Follow the [release checklist](outreach_and_publishing_en.md) to verify the published tags.

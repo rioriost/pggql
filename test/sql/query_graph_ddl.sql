@@ -5,6 +5,7 @@
 \pset format unaligned
 \pset tuples_only on
 SET client_min_messages = warning;
+SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
 CREATE ROLE gql_ddl_owner;
@@ -12,16 +13,911 @@ CREATE ROLE gql_ddl_writer;
 SELECT format('GRANT CREATE ON DATABASE %I TO gql_ddl_owner', current_database()) \gexec
 GRANT USAGE ON SCHEMA gql TO gql_ddl_owner, gql_ddl_writer;
 
+-- §4.2.4.2 and §4.2.5.3. The database owns the root descriptor.
+-- A grant to create an object there confers neither root ownership nor
+-- the right to replace another creator's graph. Recheck on each request.
+BEGIN;
+DO $root_owner$
+DECLARE
+    db_owner oid;
+    owner_name name;
+    original oid;
+    q text;
+BEGIN
+    SELECT datdba,pg_get_userbyid(datdba) INTO STRICT db_owner,owner_name
+        FROM pg_database WHERE datname = current_database();
+    ASSERT owner_name IS NOT NULL AND owner_name NOT IN ('gql_ddl_writer','gql_ddl_owner');
+    ASSERT has_database_privilege(db_owner,current_database(),'CREATE');
+    SET LOCAL ROLE gql_ddl_owner;
+    ASSERT (SELECT v = SESSION_USER AND v <> CURRENT_USER
+            FROM gql.request('RETURN SESSION_USER AS actor') AS t(v text));
+    PERFORM gql.request('CREATE GRAPH /acl_root ANY');
+    original := 'acl_root._graph'::regclass::oid;
+    ASSERT (SELECT nspowner = CURRENT_USER::regrole AND nspowner <> db_owner
+            FROM pg_namespace WHERE nspname = 'acl_root');
+    RESET ROLE;
+    EXECUTE format('GRANT CREATE ON DATABASE %I TO gql_ddl_writer',current_database());
+    GRANT USAGE ON SCHEMA acl_root TO gql_ddl_writer;
+    GRANT SELECT ON acl_root._graph,acl_root.nodes,acl_root.edges TO gql_ddl_writer;
+    SET LOCAL ROLE gql_ddl_writer;
+    PERFORM gql.request('CREATE GRAPH ./acl_peer ANY');
+    FOR q IN VALUES ('DROP GRAPH /acl_root'), ('CREATE OR REPLACE GRAPH HOME_SCHEMA/acl_root ANY') LOOP
+        BEGIN
+            PERFORM gql.request(q);
+            RAISE EXCEPTION 'CREATE privilege implied ownership of a peer graph';
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM = 'must be owner of GQL graph "acl_root"', SQLERRM;
+        END;
+    END LOOP;
+    RESET ROLE;
+    EXECUTE format('REVOKE CREATE ON DATABASE %I FROM gql_ddl_writer',current_database());
+    SET LOCAL ROLE gql_ddl_writer;
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH CURRENT_SCHEMA/acl_revoked ANY');
+        RAISE EXCEPTION 'used a revoked grant';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'permission denied to create a GQL graph', SQLERRM;
+    END;
+    PERFORM gql.request('DROP GRAPH acl_peer');
+    ASSERT 'acl_root._graph'::regclass::oid = original AND to_regnamespace('acl_revoked') IS NULL;
+    ASSERT (SELECT datdba = db_owner FROM pg_database WHERE datname = current_database());
+    RESET ROLE;
+END $root_owner$;
+ROLLBACK;
+
+-- §6 SR 9–10 and §12.1 SR 2–4. Inspect transient working types in the
+-- same parser used by gql.request without exposing them as SQL columns.
+CREATE FUNCTION pg_temp.check_catalog_types(text) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_catalog_types' LANGUAGE C STRICT;
+
+-- §12.4 SR 1–6, GR 2, 8, 9a, 11b, 12 and §12.5 SR 1–5, GR 2–4.
+-- Exercise each open graph spelling with every parent of a single root.
+DO $catalog_open$
+DECLARE
+    spec record;
+    definition text;
+    drop_stmt text;
+    first_id oid;
+    next_id oid;
+    node gql.graphid;
+    cases integer := 0;
+BEGIN
+    FOR spec IN SELECT *
+        FROM (VALUES ('GRAPH '), ('PROPERTY GRAPH ')) AS graph_kw(kind)
+        CROSS JOIN (VALUES (''), ('/'), ('./'), ('HOME_SCHEMA/'), ('CURRENT_SCHEMA/')) AS path(parent)
+        CROSS JOIN (VALUES (''), (':: '), ('TYPED ')) AS annotation(prefix)
+        CROSS JOIN (VALUES (''), (' GRAPH'), (' PROPERTY GRAPH')) AS graph_type(suffix)
+    LOOP
+        definition := spec.kind || spec.parent || 'ddl_open_probe ' || spec.prefix || 'ANY' || spec.suffix;
+        drop_stmt := 'DROP ' || spec.kind || spec.parent || 'ddl_open_probe';
+        ASSERT pg_temp.check_catalog_types('CREATE ' || definition);
+        ASSERT pg_temp.check_catalog_types('CREATE OR REPLACE ' || definition);
+        ASSERT pg_temp.check_catalog_types(drop_stmt);
+        ASSERT pg_temp.check_catalog_types('CREATE ' || definition || ' ' || drop_stmt);
+        ASSERT (SELECT array_agg(feature_id ORDER BY character_position) = ARRAY['GC04','GG01','GC04']
+                FROM gql.flag('CREATE ' || definition || ' ' || drop_stmt)), definition;
+        BEGIN
+            PERFORM gql.request('CREATE ' || definition);
+            ASSERT NOT FOUND, 'catalog modification returned a row';
+            first_id := to_regclass('ddl_open_probe._graph')::oid;
+            ASSERT gql._graph_storage_version('ddl_open_probe') = 'native-typed-v3';
+            ASSERT (SELECT count(*) = 1 AND bool_and(storage_schema = 'ddl_open_probe')
+                    FROM gql.graphs WHERE graph_name = 'ddl_open_probe'), definition;
+            -- 9a and 11b exclude both a named type and an inline constraint.
+            ASSERT NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = first_id
+                    AND attname IN ('graph_type', '_type_declaration') AND NOT attisdropped);
+            ASSERT NOT EXISTS (SELECT FROM pg_constraint WHERE conname = 'gql_graph_type'
+                    AND conrelid IN (to_regclass('ddl_open_probe.nodes'), to_regclass('ddl_open_probe.edges')));
+            ASSERT NOT EXISTS (SELECT FROM ddl_open_probe.nodes)
+                AND NOT EXISTS (SELECT FROM ddl_open_probe.edges);
+            INSERT INTO ddl_open_probe._ids (kind) VALUES ('n') RETURNING id INTO node;
+            INSERT INTO ddl_open_probe.nodes(id, labels) VALUES (node, ARRAY['Unconstrained']);
+            BEGIN
+                PERFORM gql.request('CREATE GRAPH ./ddl_open_probe ANY');
+                RAISE EXCEPTION 'a duplicate graph was accepted after %', definition;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM = 'GQL graph "ddl_open_probe" already exists', SQLERRM;
+            END;
+            PERFORM gql.request('CREATE OR REPLACE ' || definition);
+            next_id := to_regclass('ddl_open_probe._graph')::oid;
+            ASSERT next_id <> first_id AND NOT EXISTS (SELECT FROM ddl_open_probe.nodes)
+                AND NOT EXISTS (SELECT FROM ddl_open_probe.edges), definition;
+            ASSERT NOT EXISTS (SELECT FROM pg_class WHERE oid = first_id)
+                AND NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = next_id
+                    AND attname IN ('graph_type', '_type_declaration') AND NOT attisdropped);
+            PERFORM gql.request(drop_stmt);
+            ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_open_probe'), drop_stmt;
+            ASSERT NOT EXISTS (SELECT FROM pg_class WHERE oid = next_id), drop_stmt;
+            BEGIN
+                PERFORM gql.request(drop_stmt);
+                RAISE EXCEPTION 'a missing graph was dropped by %', drop_stmt;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM = 'GQL graph "ddl_open_probe" does not exist', SQLERRM;
+            END;
+            PERFORM gql.request('CREATE OR REPLACE ' || definition);
+            ASSERT to_regclass('ddl_open_probe._graph')::oid <> next_id
+                AND NOT EXISTS (SELECT FROM ddl_open_probe.nodes), definition;
+            -- Bound DDL lock consumption and verify transactional restoration.
+            RAISE SQLSTATE 'PZ001';
+        EXCEPTION WHEN SQLSTATE 'PZ001' THEN NULL;
+        END;
+        ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_open_probe');
+        cases := cases + 1;
+    END LOOP;
+    ASSERT cases = 90;
+    -- §17.1 and §17.6. There are no directory ancestors or child
+    -- schemas. An object path cannot serve as a schema for a new graph.
+    FOR definition IN VALUES
+        ('../ddl_open_probe'), ('../../ddl_open_probe'), ('../d/ddl_open_probe'),
+        ('/s/ddl_open_probe'), ('/d/s/ddl_open_probe'), ('/d1/d2/s/ddl_open_probe'),
+        ('./p.ddl_open_probe'), ('p.ddl_open_probe'), ('HOME_SCHEMA/p.q.ddl_open_probe'),
+        ('CURRENT_SCHEMA.ddl_open_probe'), ('HOME_SCHEMA ddl_open_probe'),
+        ('. ddl_open_probe'), ('/ /ddl_open_probe'), ('/ /* gap */ /ddl_open_probe')
+    LOOP
+        BEGIN
+            PERFORM gql.request('CREATE GRAPH ' || definition || ' ANY');
+            RAISE EXCEPTION 'accepted a non-schema parent in %', definition;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_open_probe');
+        END;
+    END LOOP;
+    -- The root is already a slash. Predefined names take one extra slash.
+    PERFORM gql.request('CREATE GRAPH / /* gap */ ddl_open_probe ANY');
+    ASSERT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_open_probe');
+    PERFORM gql.request('DROP GRAPH . /* gap */ / ddl_open_probe');
+    ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_open_probe');
+    PERFORM gql.request('SESSION CLOSE');
+END $catalog_open$;
+DROP FUNCTION pg_temp.check_catalog_types(text);
+SELECT 'open graph create, replace and drop checked';
+
+-- §5.3.3 D7. A new graph with the same name has a different descriptor.
+BEGIN;
+DO $catalog_name_lifecycle$
+DECLARE
+    create_graph constant text := 'CREATE GRAPH /`ddl descriptor.name` ANY';
+    drop_graph constant text := 'DROP GRAPH CURRENT_SCHEMA/`ddl descriptor.name`';
+BEGIN
+    ASSERT (SELECT array_agg(feature_id ORDER BY character_position) = ARRAY['GC04','GG01','GC04']
+            FROM gql.flag(create_graph || ' ' || drop_graph));
+    PERFORM gql.request(create_graph);
+    ASSERT (SELECT count(*) = 1 FROM gql.graphs WHERE graph_name = 'ddl descriptor.name');
+
+    -- Session selection and its saved reference also exercise the referent.
+    PERFORM gql.request('SESSION SET GRAPH HOME_SCHEMA/`ddl descriptor.name`');
+    PERFORM gql.request('INSERT (:DescriptorBefore)');
+    PERFORM gql.request('SESSION SET GRAPH $prior = CURRENT_GRAPH');
+    PERFORM gql.request('SESSION SET GRAPH $prior');
+    ASSERT (SELECT v FROM gql.request('MATCH (:DescriptorBefore) RETURN TRUE AS v') AS t(v boolean));
+
+    PERFORM gql.request(drop_graph);
+    ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl descriptor.name');
+    PERFORM gql.request(create_graph);
+    ASSERT (SELECT count(*) = 1 FROM gql.graphs WHERE graph_name = 'ddl descriptor.name');
+    BEGIN
+        PERFORM FROM gql.request('MATCH () RETURN TRUE AS v') AS t(v boolean);
+        RAISE EXCEPTION 'current graph was silently rebound';
+    EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+    END;
+    BEGIN
+        PERFORM gql.request('SESSION SET GRAPH $prior');
+        RAISE EXCEPTION 'saved graph reference was silently rebound';
+    EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+    END;
+
+    PERFORM gql.request('SESSION SET GRAPH ./`ddl descriptor.name`');
+    ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH () RETURN TRUE AS v') AS t(v boolean));
+    PERFORM gql.request('INSERT (:DescriptorAfter)');
+    ASSERT (SELECT v FROM gql.request('MATCH (:DescriptorAfter) RETURN TRUE AS v') AS t(v boolean));
+    PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.request(drop_graph);
+    ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl descriptor.name');
+END $catalog_name_lifecycle$;
+ROLLBACK;
+SELECT 'open graph descriptor name lifecycle checked';
+
+-- §§12.1, 12.4 and 12.5. Check all triples of the three operations
+-- with an absent or live name. Its SQL schema is unrelated to the
+-- graph and must survive both successful and rolled-back operations.
+BEGIN;
+CREATE SCHEMA seq_open;
+DO $catalog_sequences$
+DECLARE
+    clauses text[] := ARRAY['CREATE GRAPH /seq_open ANY',
+        'CREATE OR REPLACE PROPERTY GRAPH HOME_SCHEMA/seq_open TYPED ANY GRAPH',
+        'DROP GRAPH ./seq_open'];
+    owner_schema oid := 'seq_open'::regnamespace;
+    original oid;
+    actual oid;
+    occupied boolean;
+    live boolean;
+    command integer;
+    ops integer[];
+    source text;
+    expected text;
+    successful integer := 0;
+    rejected integer := 0;
+BEGIN
+    FOREACH occupied IN ARRAY ARRAY[false,true] LOOP
+        IF occupied THEN
+            PERFORM gql.request(clauses[1]);
+            SELECT format('%I._graph',storage_schema)::regclass::oid INTO STRICT original
+                FROM gql.graphs WHERE graph_name = 'seq_open';
+        END IF;
+        FOR ops IN SELECT ARRAY[i,j,k] FROM generate_series(1,3) i
+                    CROSS JOIN generate_series(1,3) j CROSS JOIN generate_series(1,3) k
+        LOOP
+            live := occupied;
+            expected := NULL;
+            source := '';
+            FOREACH command IN ARRAY ops LOOP
+                source := source || ' ' || clauses[command];
+                IF expected IS NULL THEN
+                    IF command = 1 AND live THEN
+                        expected := 'GQL graph "seq_open" already exists';
+                    ELSIF command = 3 AND NOT live THEN
+                        expected := 'GQL graph "seq_open" does not exist';
+                    ELSE
+                        live := command <> 3;
+                    END IF;
+                END IF;
+            END LOOP;
+            BEGIN
+                PERFORM gql.request(source);
+                ASSERT NOT FOUND AND expected IS NULL,source;
+                IF live THEN
+                    SELECT format('%I._graph',storage_schema)::regclass::oid INTO STRICT actual
+                        FROM gql.graphs WHERE graph_name = 'seq_open';
+                    ASSERT actual IS DISTINCT FROM original,source;
+                    ASSERT NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = actual
+                        AND NOT attisdropped AND attname IN ('graph_type','_type_declaration')), source;
+                ELSE
+                    ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'seq_open'),source;
+                END IF;
+                ASSERT 'seq_open'::regnamespace::oid = owner_schema;
+                RAISE SQLSTATE 'PZ001';
+            EXCEPTION
+                WHEN SQLSTATE 'PZ001' THEN successful := successful+1;
+                WHEN SQLSTATE '42000' THEN
+                    ASSERT expected IS NOT NULL AND SQLERRM = expected,source || ': ' || SQLERRM;
+                    rejected := rejected+1;
+            END;
+            SELECT format('%I._graph',storage_schema)::regclass::oid INTO actual
+                FROM gql.graphs WHERE graph_name = 'seq_open';
+            ASSERT actual IS NOT DISTINCT FROM original AND 'seq_open'::regnamespace::oid = owner_schema;
+        END LOOP;
+    END LOOP;
+    ASSERT successful = 16 AND rejected = 38;
+    PERFORM gql.request('SESSION CLOSE');
+END $catalog_sequences$;
+ROLLBACK;
+
+-- §17.1 SR5a and SR6d precede §22.9. Even existing SQL namespaces
+-- and graph storage do not supply a directory from which to descend.
+BEGIN;
+CREATE SCHEMA dir_host;
+DO $directory_boundary$
+DECLARE
+    stmt text;
+    original oid;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH dir_graph ANY');
+    original := 'dir_graph._graph'::regclass::oid;
+    FOR stmt IN VALUES
+        ('CREATE GRAPH /dir_host/s/dir_child ANY'),
+        ('CREATE GRAPH /dir_graph/dir_host/s/dir_child ANY'),
+        ('DROP GRAPH /dir_host/s/dir_graph'),
+        ('DROP GRAPH /dir_graph/dir_host/s/dir_graph')
+    LOOP
+        BEGIN
+            PERFORM gql.request(stmt);
+            RAISE EXCEPTION 'used SQL storage as a directory in %',stmt;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM = 'GQL graph parent must identify the catalog root schema', SQLERRM;
+        END;
+    END LOOP;
+    FOR stmt IN VALUES ('CREATE GRAPH ../dir_host/s/dir_child ANY'), ('DROP GRAPH ../../dir_host/s/dir_graph')
+    LOOP
+        BEGIN
+            PERFORM gql.request(stmt);
+            RAISE EXCEPTION 'ascended from the root in %',stmt;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM = 'GQL directory path climbs above the catalog root',SQLERRM;
+        END;
+    END LOOP;
+    ASSERT 'dir_graph._graph'::regclass::oid = original AND to_regnamespace('dir_child') IS NULL;
+END $directory_boundary$;
+
+-- §21.1. IL020 is zero, so every directory or named schema requires
+-- a parent which cannot exist. A slash inside a quoted graph name does
+-- not descend into that directory, even when the SQL schema exists.
+DO $root_components$
+DECLARE
+    path text;
+    stmt text;
+    before_names text[];
+    original oid := 'dir_graph._graph'::regclass;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH /`dir_host/dir_graph` ANY');
+    SELECT array_agg(graph_name ORDER BY graph_name) INTO before_names FROM gql.graphs;
+    ASSERT 'dir_host/dir_graph' = ANY(before_names);
+    FOR path IN VALUES
+        ('/dir_host/'), ('/`dir_host`/'), ('/"dir_host"/'), ('/`\u0073`/'),
+        ('/dir_host/`dir_graph`/'), ('/"dir_host"/"dir_graph"/'),
+        ('/`dir_host/dir_graph`/s/'), ('/`a b`/d/"s"/'),
+        ('../dir_host/'), ('../`dir_host`/s/'), ('../../"dir_host"/"s"/')
+    LOOP
+        FOR stmt IN VALUES
+            ('CREATE GRAPH ' || path || 'dir_child ANY'),
+            ('DROP GRAPH ' || path || 'dir_graph'),
+            ('USE ' || path || 'dir_graph RETURN 1 AS v')
+        LOOP
+            BEGIN
+                PERFORM gql.request(stmt);
+                RAISE EXCEPTION 'accepted directory or named schema in %', stmt;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM = CASE WHEN path LIKE '..%' THEN 'GQL directory path climbs above the catalog root'
+                                      ELSE 'GQL graph parent must identify the catalog root schema' END,
+                       stmt || ' ' || SQLERRM;
+            END;
+            ASSERT original = 'dir_graph._graph'::regclass::oid;
+            ASSERT before_names = (SELECT array_agg(graph_name ORDER BY graph_name) FROM gql.graphs);
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('DROP GRAPH CURRENT_SCHEMA/"dir_host/dir_graph"');
+    ASSERT original = 'dir_graph._graph'::regclass::oid;
+    ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'dir_host/dir_graph');
+END $root_components$;
+
+DO $close_directory$
+BEGIN
+    PERFORM gql.request('DROP GRAPH ./dir_graph');
+    ASSERT to_regnamespace('dir_graph') IS NULL AND to_regnamespace('dir_host') IS NOT NULL;
+    PERFORM gql.request('SESSION CLOSE');
+END $close_directory$;
+ROLLBACK;
+
+-- §4.3.1, §4.3.5 and §4.4.4. Reservations and endpoints belong to one
+-- graph. Neither graph names nor local element numbers are identities.
+DO $open_identity$
+DECLARE
+    old_node gql.node_reference;
+    old_edge gql.edge_reference;
+    params gql.parameter[];
+    frame gql.property_scalar;
+    probe record;
+    stmt text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH open_ids ANY CREATE PROPERTY GRAPH open_peer TYPED ANY GRAPH');
+    INSERT INTO open_ids._ids (id,kind) VALUES ('1','n'),('2','n'),('3','e'),('4','e');
+    INSERT INTO open_ids.nodes (id,labels) VALUES ('1',ARRAY['A']), ('2',ARRAY['B']);
+    INSERT INTO open_ids.edges (id,source,target,label,directed)
+        VALUES ('3','1','2','E',true), ('4','1','2','E',false);
+    INSERT INTO open_peer._ids (id,kind) VALUES ('9','n');
+    INSERT INTO open_peer.nodes (id) VALUES ('9');
+    FOR probe IN VALUES ('1','9',true),('9','1',false),('9','9',true) LOOP
+        BEGIN
+            INSERT INTO open_ids._ids (id,kind) VALUES ('5','e');
+            INSERT INTO open_ids.edges (id,source,target,label,directed)
+                VALUES ('5',probe.column1::gql.graphid,probe.column2::gql.graphid,'E',probe.column3);
+            RAISE EXCEPTION 'accepted an endpoint from another graph';
+        EXCEPTION WHEN foreign_key_violation THEN NULL;
+        END;
+    END LOOP;
+    ASSERT (SELECT count(*) = 1 AND bool_and((e).directed AND (e).source = '1' AND (e).target = '2')
+            FROM gql.request('USE open_ids MATCH (:B)<-[e:E]-(:A) RETURN e') AS r(e gql.typed_edge_value));
+    ASSERT NOT EXISTS (SELECT FROM gql.request('USE open_ids MATCH (:B)-[e:E]->(:A) RETURN e')
+                       AS r(e gql.typed_edge_value));
+    ASSERT (SELECT count(*) = 2 AND count(*) FILTER (WHERE (e).directed) = 1
+            FROM gql.request('USE open_ids MATCH (:B)-[e:E]-(:A) RETURN e') AS r(e gql.typed_edge_value));
+    old_node := gql.pack_node_reference('open_ids','1');
+    old_edge := gql.pack_edge_reference('open_ids','3');
+    FOREACH frame IN ARRAY ARRAY[old_node::gql.property_scalar,old_edge::gql.property_scalar] LOOP
+        BEGIN
+            PERFORM gql.pack_property_map(ARRAY['p'],ARRAY[frame]);
+            RAISE EXCEPTION 'a reference became a stored property';
+        EXCEPTION WHEN datatype_mismatch THEN
+            ASSERT SQLERRM = 'a GQL element reference cannot be stored in a property map';
+        END;
+    END LOOP;
+    ASSERT gql._compare_references(old_node,gql.pack_node_reference('open_ids','2')) <> 0;
+    ASSERT gql._compare_references(old_edge,gql.pack_edge_reference('open_ids','4')) <> 0;
+    UPDATE open_ids.nodes SET labels = ARRAY['Changed'] WHERE id = '1';
+    UPDATE open_ids.edges SET label = 'Changed' WHERE id = '3';
+    ASSERT gql._compare_references(old_node,gql.pack_node_reference('open_ids','1')) = 0;
+    ASSERT gql._compare_references(old_edge,gql.pack_edge_reference('open_ids','3')) = 0;
+    -- Optional GG05 is available via the direct DDL helper. A copy may
+    -- reuse local numbers but its descriptor and incarnations are fresh.
+    PERFORM gql.execute_ddl('CREATE GRAPH open_clone ANY AS COPY OF open_ids');
+    ASSERT 'open_clone._graph'::regclass <> 'open_ids._graph'::regclass;
+    ASSERT (SELECT count(*) = 2 AND bool_and(a._incarnation <> b._incarnation)
+            FROM open_clone.nodes a JOIN open_ids.nodes b USING (id));
+    ASSERT (SELECT count(*) = 2 AND bool_and(a._incarnation <> b._incarnation AND a.directed = b.directed)
+            FROM open_clone.edges a JOIN open_ids.edges b USING (id));
+    ASSERT gql._compare_references(old_node,gql.pack_node_reference('open_clone','1')) <> 0;
+    ASSERT gql._compare_references(old_edge,gql.pack_edge_reference('open_clone','3')) <> 0;
+    params := ARRAY[ROW('n',old_node)::gql.parameter, ROW('e',old_edge)::gql.parameter];
+    ASSERT (SELECT v FROM gql.request(
+        'RETURN $n = $n AND $e = $e AND $n <> $cn AND $e <> $ce AS v',
+        params || ARRAY[ROW('cn',gql.pack_node_reference('open_clone','1'))::gql.parameter,
+                        ROW('ce',gql.pack_edge_reference('open_clone','3'))::gql.parameter]) AS r(v boolean));
+    ASSERT (SELECT v FROM gql.request(
+        'RETURN $n IS TYPED NODE LABEL Changed AND $e IS TYPED (:Changed)-[:Changed]->(:B) AS v',
+        params) AS r(v boolean));
+    -- §4.1. Even when SQL dependencies retain the physical node and
+    -- edge tables, neither GQL object survives the containing graph.
+    BEGIN
+        CREATE VIEW open_ids.saved_pairs AS SELECT n.id AS src,e.id AS eid
+            FROM open_ids.nodes n JOIN open_ids.edges e ON e.source = n.id;
+        PERFORM gql.request('CREATE OR REPLACE GRAPH open_ids ANY');
+        ASSERT (SELECT count(*) = 2 FROM open_ids.saved_pairs);
+        ASSERT NOT EXISTS (SELECT FROM gql.request('USE open_ids MATCH (n) RETURN n')
+                           AS r(n gql.typed_node_value));
+        FOR stmt IN VALUES ('RETURN $n.p AS v'),('RETURN $e.p AS v') LOOP
+            BEGIN
+                PERFORM FROM gql.request(stmt,params) AS r(v gql.property_scalar);
+                RAISE EXCEPTION 'retained storage kept a component alive in %', stmt;
+            EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+            END;
+        END LOOP;
+        RAISE SQLSTATE 'PZ001';
+    EXCEPTION WHEN SQLSTATE 'PZ001' THEN NULL;
+    END;
+    ASSERT (SELECT v FROM gql.request(
+        'RETURN $n IS TYPED NODE LABEL Changed AND $e IS TYPED (:Changed)-[:Changed]->(:B) AS v',
+        params) AS r(v boolean));
+    PERFORM gql.request('DROP GRAPH open_ids CREATE GRAPH /open_ids ANY');
+    ASSERT NOT EXISTS (SELECT FROM open_ids.nodes) AND NOT EXISTS (SELECT FROM open_ids.edges);
+    INSERT INTO open_ids._ids (id,kind) VALUES ('1','n'),('3','e');
+    INSERT INTO open_ids.nodes (id) VALUES ('1');
+    INSERT INTO open_ids.edges (id,source,target,label) VALUES ('3','1','1','E');
+    ASSERT gql._compare_references(old_node,gql.pack_node_reference('open_ids','1')) <> 0;
+    ASSERT gql._compare_references(old_edge,gql.pack_edge_reference('open_ids','3')) <> 0;
+    ASSERT (SELECT gql._compare_references(n,old_node) = 0 AND gql._compare_references(e,old_edge) = 0
+            FROM gql.request('RETURN $n AS n, $e AS e',params) AS r(n gql.node_reference,e gql.edge_reference));
+    FOR stmt IN VALUES ('RETURN $n.p AS v'),('RETURN $e.p AS v') LOOP
+        BEGIN
+            PERFORM FROM gql.request(stmt,params) AS r(v gql.property_scalar);
+            RAISE EXCEPTION 'a stale reference was rebound in %', stmt;
+        EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+        END;
+    END LOOP;
+    FOR stmt IN VALUES ('RETURN $n IS TYPED NODE LABEL Changed AS v'),
+                       ('RETURN $e IS TYPED (:Changed)-[:Changed]->(:B) AS v') LOOP
+        BEGIN
+            PERFORM FROM gql.request(stmt,params) AS r(v boolean);
+            RAISE EXCEPTION 'a stale descriptor was read in %', stmt;
+        EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+        END;
+    END LOOP;
+    PERFORM gql.request('DROP GRAPH open_ids DROP GRAPH open_peer DROP GRAPH open_clone SESSION CLOSE');
+END $open_identity$;
+
+-- §4.3.3. A mapped open graph has its own descriptor and identity.
+-- Replacing it does not change an independent graph's live references.
+DO $graph_primary_identity$
+DECLARE
+    mapped constant text := repeat('graph_primary_',5);
+    peer constant text := 'primary_identity_peer';
+    read_graph constant text := 'MATCH (a:Probe)-[e:Link]->(b:Probe) RETURN a,e,b';
+    separate_refs constant text := 'RETURN $mapped_node <> $peer_node
+        AND $mapped_edge <> $peer_edge AS ok';
+    stable_refs constant text := 'RETURN $peer_node = $after_node
+        AND $peer_edge = $after_edge AS ok';
+    target text;
+    actual record;
+    mapped_ids gql.graphid[];
+    mapped_params gql.parameter[];
+    peer_params gql.parameter[];
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(read_graph));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(separate_refs));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(stable_refs));
+    FOREACH target IN ARRAY ARRAY[mapped,peer] LOOP
+        PERFORM gql.request(format('CREATE GRAPH `%s` ANY',target));
+        PERFORM gql.request(format('SESSION SET GRAPH `%s`',target));
+        PERFORM gql.request('INSERT (:Probe)-[:Link]->(:Probe)');
+        SELECT * INTO STRICT actual FROM gql.request(read_graph)
+            t(a gql.typed_node_value,e gql.typed_edge_value,b gql.typed_node_value);
+        ASSERT (actual.a).graph=target AND (actual.e).graph=target AND (actual.b).graph=target
+            AND (actual.e).source=(actual.a).id AND (actual.e).target=(actual.b).id;
+        IF target=mapped THEN
+            ASSERT (SELECT storage_schema::text<>mapped FROM gql.graphs WHERE graph_name=mapped);
+            mapped_ids := ARRAY[(actual.a).id,(actual.e).id,(actual.b).id];
+            mapped_params := ARRAY[ROW('mapped_node',gql.pack_node_reference(mapped,(actual.a).id))::gql.parameter,
+                ROW('mapped_edge',gql.pack_edge_reference(mapped,(actual.e).id))::gql.parameter];
+        ELSE
+            ASSERT ARRAY[(actual.a).id,(actual.e).id,(actual.b).id]=mapped_ids;
+            peer_params := ARRAY[ROW('peer_node',gql.pack_node_reference(peer,(actual.a).id))::gql.parameter,
+                ROW('peer_edge',gql.pack_edge_reference(peer,(actual.e).id))::gql.parameter];
+        END IF;
+    END LOOP;
+    ASSERT (SELECT ok FROM gql.request(separate_refs,mapped_params||peer_params) t(ok boolean));
+
+    PERFORM gql.request(format('CREATE OR REPLACE GRAPH `%s` ANY',mapped));
+    SELECT * INTO STRICT actual FROM gql.request(read_graph)
+        t(a gql.typed_node_value,e gql.typed_edge_value,b gql.typed_node_value);
+    ASSERT (actual.a).graph=peer AND (actual.e).graph=peer AND (actual.b).graph=peer;
+    peer_params := peer_params || ARRAY[ROW('after_node',gql.pack_node_reference(peer,(actual.a).id))::gql.parameter,
+        ROW('after_edge',gql.pack_edge_reference(peer,(actual.e).id))::gql.parameter];
+    ASSERT (SELECT ok FROM gql.request(stable_refs,peer_params) t(ok boolean));
+    PERFORM gql.request(format('SESSION SET GRAPH `%s`',mapped));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(read_graph)
+        t(a gql.typed_node_value,e gql.typed_edge_value,b gql.typed_node_value));
+    PERFORM gql.request(format('DROP GRAPH `%s` DROP GRAPH `%s` SESSION CLOSE',mapped,peer));
+END $graph_primary_identity$;
+
+-- §4.17.2. A reentrant SQL trigger runs in the same transaction and
+-- therefore holds the same advisory locks as its enclosing request.
+BEGIN;
+CREATE FUNCTION public.gql_change_pending_site() RETURNS event_trigger LANGUAGE plpgsql AS $$
+DECLARE
+    action text := current_setting('site_probe.action', true);
+BEGIN
+    IF action IS NULL OR action = '' THEN RETURN; END IF;
+    IF current_setting('site_probe.skip', true) = 'yes' THEN
+        PERFORM set_config('site_probe.skip','no',true);
+        RETURN;
+    END IF;
+    PERFORM set_config('site_probe.action','',true);
+    CASE action
+        WHEN 'replace' THEN PERFORM gql.execute_ddl('CREATE OR REPLACE GRAPH pending_site ANY');
+        WHEN 'create' THEN PERFORM gql.execute_ddl('CREATE GRAPH new_site ANY');
+        WHEN 'drop' THEN PERFORM gql.execute_ddl('DROP GRAPH pending_site');
+        WHEN 'generation' THEN COMMENT ON COLUMN pending_site._graph.generation IS NULL;
+        WHEN 'unrelated' THEN PERFORM gql.execute_ddl('CREATE GRAPH unrelated_site ANY');
+    END CASE;
+END;
+$$;
+CREATE EVENT TRIGGER gql_change_pending_site ON ddl_command_start
+    WHEN TAG IN ('CREATE SCHEMA') EXECUTE FUNCTION public.gql_change_pending_site();
+DO $catalog_sites$
+DECLARE
+    original oid;
+    generation text;
+    probe record;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH pending_site ANY');
+    original := 'pending_site._graph'::regclass;
+    generation := col_description(original,2);
+    FOR probe IN VALUES
+        ('replace','no','CREATE GRAPH trigger_site ANY DROP GRAPH ./pending_site','pending_site'),
+        ('drop','no','CREATE GRAPH trigger_site ANY CREATE OR REPLACE GRAPH pending_site ANY','pending_site'),
+        ('generation','no','CREATE GRAPH trigger_site ANY DROP GRAPH pending_site','pending_site'),
+        ('create','no','CREATE GRAPH trigger_site ANY CREATE OR REPLACE GRAPH new_site ANY','new_site'),
+        ('replace','yes','CREATE OR REPLACE GRAPH pending_site ANY
+                          CREATE GRAPH trigger_site ANY DROP GRAPH /pending_site','pending_site')
+    LOOP
+        BEGIN
+            PERFORM set_config('site_probe.skip',probe.column2,true);
+            PERFORM set_config('site_probe.action',probe.column1,true);
+            PERFORM gql.request(probe.column3);
+            RAISE EXCEPTION 'a nested DDL command rebound a static site in %',probe.column3;
+        EXCEPTION WHEN serialization_failure THEN
+            ASSERT SQLERRM = format('GQL graph "%s" changed during catalog request',probe.column4),SQLERRM;
+        END;
+        ASSERT 'pending_site._graph'::regclass::oid = original AND col_description(original,2) = generation;
+        ASSERT to_regnamespace('trigger_site') IS NULL AND to_regnamespace('new_site') IS NULL;
+    END LOOP;
+    PERFORM set_config('site_probe.action','unrelated',true);
+    PERFORM gql.request('CREATE GRAPH trigger_site ANY DROP GRAPH pending_site');
+    ASSERT to_regnamespace('pending_site') IS NULL AND to_regnamespace('unrelated_site') IS NOT NULL;
+    PERFORM gql.request('SESSION CLOSE');
+END $catalog_sites$;
+ROLLBACK;
+
+-- §4.17.2 and §20.3. Reuse the same SQL statement and graph with a
+-- different authorization identifier. SET ROLE changes only SQL access.
+BEGIN;
+DO $static_values$
+DECLARE
+    actor text := SESSION_USER;
+    i integer;
+    source text := 'MATCH (n) WHERE SESSION_USER = $actor
+                    RETURN CASE WHEN n.p = 1 THEN SESSION_USER ELSE SESSION_USER END AS principal,
+                           SESSION_USER AS again';
+BEGIN
+    SET LOCAL ROLE gql_ddl_owner;
+    PERFORM gql.request('CREATE GRAPH static_values ANY');
+    PERFORM gql.request('USE static_values INSERT (:N {p:1}), (:N {p:2})');
+    FOR i IN 1..3 LOOP
+        IF i = 2 THEN
+            RESET ROLE;
+            SET LOCAL SESSION AUTHORIZATION gql_ddl_owner;
+        ELSIF i = 3 THEN
+            RESET SESSION AUTHORIZATION;
+            SET LOCAL ROLE gql_ddl_owner;
+        END IF;
+        ASSERT SESSION_USER = CASE WHEN i = 2 THEN 'gql_ddl_owner' ELSE actor END;
+        ASSERT CURRENT_USER = 'gql_ddl_owner';
+        PERFORM gql.request('SESSION SET GRAPH static_values');
+        ASSERT (SELECT count(*) = 2 AND bool_and(principal = SESSION_USER AND again = SESSION_USER)
+            FROM gql.request(source,
+              ARRAY[ROW('actor',gql.pack_property_scalar(convert_to(SESSION_USER::text,'UTF8')))::gql.parameter])
+            AS r(principal text, again text));
+        PERFORM gql.request('SESSION CLOSE');
+    END LOOP;
+END $static_values$;
+ROLLBACK;
+
+-- §4.3.2, §4.4.4. Simulate OID recycling by changing only the
+-- incarnation at a fixed name and OID. No system catalog edits are needed.
+DO $graph_instance$
+DECLARE
+    logical_name text := 'pg_generation_peer';
+    graph_id oid;
+    original text;
+    other text;
+    replacement text;
+    stmt text;
+    peer regclass;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH generation_target ANY CREATE GRAPH pg_generation_peer ANY');
+    graph_id := 'generation_target._graph'::regclass;
+    SELECT format('%I._graph',storage_schema)::regclass INTO STRICT peer
+        FROM gql.graphs WHERE graph_name = logical_name;
+    ASSERT col_description(peer,1) = 'pggql logical graph: ' || logical_name;
+    original := col_description(graph_id,2);
+    other := col_description(peer,2);
+    ASSERT original ~ '^pggql graph instance: [0-9a-f]{32}$' AND original <> other;
+    PERFORM gql.request('SESSION SET GRAPH generation_target SESSION SET GRAPH $saved = CURRENT_GRAPH');
+    FOREACH replacement IN ARRAY ARRAY[other,NULL,'user annotation'] LOOP
+        BEGIN
+            EXECUTE format('COMMENT ON COLUMN generation_target._graph.generation IS %L', replacement);
+            ASSERT 'generation_target._graph'::regclass::oid = graph_id;
+            PERFORM gql.request('SESSION SET GRAPH $alias = $saved SESSION SET GRAPH $snapshot = CURRENT_GRAPH');
+            FOREACH stmt IN ARRAY ARRAY['MATCH (n) RETURN n','USE $saved MATCH (n) RETURN n',
+                                        'USE $alias MATCH (n) RETURN n','USE $snapshot MATCH (n) RETURN n'] LOOP
+                BEGIN
+                    PERFORM FROM gql.request(stmt) AS r(n gql.typed_node_value);
+                    RAISE EXCEPTION 'stale graph rebound by OID in %', stmt;
+                EXCEPTION WHEN SQLSTATE '22G11' THEN
+                    ASSERT SQLERRM = 'the GQL session graph no longer exists';
+                END;
+            END LOOP;
+            BEGIN
+                PERFORM gql.request('SESSION SET GRAPH $alias');
+                RAISE EXCEPTION 'used a stale handle as the working graph';
+            EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+            END;
+            ASSERT NOT EXISTS (SELECT FROM gql.request('USE generation_target MATCH (n) RETURN n')
+                               AS r(n gql.typed_node_value));
+            RAISE SQLSTATE 'PZ001';
+        EXCEPTION WHEN SQLSTATE 'PZ001' THEN NULL;
+        END;
+        ASSERT col_description(graph_id,2) = original;
+        ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value));
+        ASSERT NOT EXISTS (SELECT FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value));
+    END LOOP;
+    -- A graph predating instance markers is usable even with a private
+    -- comment. The lookup must not rewrite an owner's metadata.
+    COMMENT ON COLUMN generation_target._graph.generation IS 'legacy metadata';
+    PERFORM gql.request('SESSION SET GRAPH generation_target SESSION SET GRAPH $old = CURRENT_GRAPH');
+    ASSERT NOT EXISTS (SELECT FROM gql.request('USE $old MATCH (n) RETURN n') AS r(n gql.typed_node_value));
+    ASSERT col_description(graph_id,2) = 'legacy metadata';
+    EXECUTE format('COMMENT ON COLUMN generation_target._graph.generation IS %L', other);
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value);
+        RAISE EXCEPTION 'a new marker reused the legacy graph identity';
+    EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+    END;
+    PERFORM gql.request('DROP GRAPH generation_target DROP GRAPH pg_generation_peer SESSION CLOSE');
+END $graph_instance$;
+
+-- §12.4 GR 3–4 and §17.3 SR 2. The synthetic type target is private.
+-- Catch even a short-lived SQL domain operation, not only a leaked one.
+BEGIN;
+SELECT gql.execute_ddl('CREATE GRAPH TYPE z' || repeat('a',61) || 'b { (:Guard) }') \gset
+CREATE FUNCTION public.gql_guard_private_type() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'open graph performed % on a domain', tg_tag;
+END $$;
+CREATE EVENT TRIGGER gql_guard_private_type ON ddl_command_start
+    WHEN TAG IN ('CREATE DOMAIN', 'ALTER DOMAIN', 'DROP DOMAIN')
+    EXECUTE FUNCTION public.gql_guard_private_type();
+DO $private_type_targets$
+DECLARE
+    occupied text := 'z' || repeat('a',62);
+    typename text := 'z' || repeat('a',61) || 'b';
+    saved text := 'z' || repeat('b',62);
+    supplied text := 'z' || repeat('b',61) || 'a';
+    stamp oid := to_regtype('public.' || typename)::oid;
+    original oid;
+    stmt text;
+BEGIN
+    ASSERT stamp IS NOT NULL;
+    PERFORM gql.request('CREATE GRAPH /' || occupied || ' ANY');
+    original := to_regclass(occupied || '._graph')::oid;
+    PERFORM gql.request('SESSION SET VALUE $' || saved || ' = 7');
+    -- Equally spelled graph names and parameters occupy distinct namespaces.
+    -- Later graph targets and repeated targets must also stay available.
+    PERFORM gql.request(format(
+        'CREATE GRAPH ./%1$s ANY CREATE GRAPH /`%2$s` ANY ' ||
+        'CREATE OR REPLACE GRAPH CURRENT_SCHEMA/%1$s TYPED ANY GRAPH', saved, supplied),
+        ARRAY[ROW(supplied, gql.pack_exact_scalar(11::numeric))::gql.parameter]);
+    ASSERT (SELECT count(*) = 3 FROM gql.graphs WHERE graph_name IN (occupied, saved, supplied));
+    ASSERT (SELECT v = 7 FROM gql.request('RETURN $' || saved || ' AS v') AS q(v numeric));
+    ASSERT NOT EXISTS (SELECT FROM pg_attribute
+        WHERE attrelid IN (to_regclass(saved || '._graph'), to_regclass(supplied || '._graph'))
+        AND attname IN ('graph_type', '_type_declaration') AND NOT attisdropped);
+    -- §17.6 SR 5b/6. Even a real graph or type cannot parent graph DDL.
+    FOR stmt IN VALUES
+        ('CREATE GRAPH /' || occupied || '.child ANY'),
+        ('DROP GRAPH ' || occupied || '.' || saved),
+        ('CREATE GRAPH ./' || typename || '.child ANY'),
+        ('DROP GRAPH HOME_SCHEMA/' || typename || '.' || supplied)
+    LOOP
+        BEGIN
+            PERFORM gql.request(stmt);
+            RAISE EXCEPTION 'used an object as a graph schema in %', stmt;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM = 'GQL graph parent must identify the catalog root schema', SQLERRM;
+        END;
+    END LOOP;
+    PERFORM gql.request(format('DROP GRAPH /%s DROP GRAPH ./%s', saved, supplied));
+    ASSERT (SELECT count(*) = 1 FROM gql.graphs WHERE graph_name IN (occupied, saved, supplied));
+    ASSERT to_regclass(occupied || '._graph')::oid = original;
+    ASSERT to_regtype('public.' || typename)::oid = stamp;
+    PERFORM gql.request('SESSION CLOSE');
+END $private_type_targets$;
+ROLLBACK;
+
+-- §21.1 and §12.4 GR 3–4. Exercise the representation of typeCandidate
+-- independently of the fresh choice. Explicit GG02 operations here are
+-- parsing and lookup controls. GG01 must never bind its private target.
+BEGIN;
+DO $type_name_image$
+DECLARE
+    parent text;
+    word text;
+    spelling text;
+    tag text;
+    bound oid;
+    n integer := 0;
+BEGIN
+    FOREACH parent IN ARRAY ARRAY['','/','./','CURRENT_SCHEMA/','HOME_SCHEMA/'] LOOP
+        FOR word IN
+            SELECT 'z' || overlay(repeat(x,62) placing y from pos for 1)
+            FROM (VALUES ('a','b'),('b','a')) AS ab(x,y), generate_series(1,62) AS g(pos)
+            UNION ALL SELECT 'z' || repeat('a',62)
+            UNION ALL SELECT 'z' || repeat('b',62)
+        LOOP
+            ASSERT octet_length(word)=63;
+            -- Every position of the 62-bit suffix, both polarities.
+            SELECT string_agg(feature_id,',' ORDER BY character_position)
+              INTO tag FROM gql.flag('DROP GRAPH TYPE ' || parent || word);
+            ASSERT tag='GG02', coalesce(tag,'missing type flag');
+            n := n+1;
+        END LOOP;
+        word := 'z' || repeat('ab',31);
+        spelling := parent || '`' || word || '`';
+        PERFORM gql.execute_ddl('CREATE GRAPH TYPE ' || spelling || ' { (:Guard) }');
+        bound := to_regtype('public.' || word)::oid;
+        ASSERT bound IS NOT NULL;
+        BEGIN
+            PERFORM gql.request('CREATE GRAPH ' || parent || word || ' ANY');
+            RAISE EXCEPTION 'explicit type name was rebound as a graph';
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+        ASSERT to_regtype('public.' || word)::oid = bound;
+        PERFORM gql.execute_ddl('DROP GRAPH TYPE ' || parent || word);
+        ASSERT to_regtype('public.' || word) IS NULL;
+        PERFORM gql.request('CREATE GRAPH ' || spelling || ' ANY DROP GRAPH ' || parent || word);
+        ASSERT to_regtype('public.' || word) IS NULL;
+    END LOOP;
+    ASSERT n=630;
+END $type_name_image$;
+ROLLBACK;
+
+-- §4.8.2. Exercise re-entry from an executing request and the cleanup
+-- of the root context on both normal completion and an exception.
+BEGIN;
+CREATE TEMP SEQUENCE gql_request_probes;
+CREATE FUNCTION public.gql_probe_request_stack() RETURNS event_trigger LANGUAGE plpgsql AS $$
+BEGIN
+    BEGIN
+        PERFORM FROM gql.request('RETURN TRUE AS ok') AS q(ok boolean);
+        RAISE EXCEPTION 'a nested request replaced its caller';
+    EXCEPTION WHEN object_not_in_prerequisite_state THEN
+        ASSERT SQLERRM = 'a GQL request is already active in this session', SQLERRM;
+    END;
+    -- Catching the first error must not clear the outer request's guard.
+    BEGIN
+        PERFORM gql.request('SESSION CLOSE');
+        RAISE EXCEPTION 'a nested request closed the session';
+    EXCEPTION WHEN object_not_in_prerequisite_state THEN
+        ASSERT SQLERRM = 'a GQL request is already active in this session', SQLERRM;
+    END;
+    IF nextval('pg_temp.gql_request_probes') = 2 THEN
+        RAISE SQLSTATE 'PZ002' USING MESSAGE = 'abort the second outer request';
+    END IF;
+END $$;
+CREATE EVENT TRIGGER gql_probe_request_stack ON ddl_command_start
+    WHEN TAG IN ('CREATE SCHEMA') EXECUTE FUNCTION public.gql_probe_request_stack();
+DO $request_stack$
+BEGIN
+    PERFORM gql.request('SESSION SET VALUE $saved = 7');
+    PERFORM gql.request('CREATE GRAPH stack_first ANY');
+    ASSERT NOT FOUND;
+    ASSERT (SELECT is_called AND last_value = 1 FROM pg_temp.gql_request_probes);
+    ASSERT (SELECT v = 7 FROM gql.request('RETURN $saved AS v') AS q(v numeric));
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH stack_failed ANY');
+        RAISE EXCEPTION 'the second request did not abort';
+    EXCEPTION WHEN SQLSTATE 'PZ002' THEN
+        ASSERT SQLERRM = 'abort the second outer request';
+    END;
+    ASSERT (SELECT last_value = 2 FROM pg_temp.gql_request_probes);
+    ASSERT to_regnamespace('stack_failed') IS NULL;
+    ASSERT (SELECT v = 8 FROM gql.request('RETURN $saved + 1 AS v') AS q(v numeric));
+    PERFORM gql.request('CREATE GRAPH stack_last ANY');
+    ASSERT (SELECT last_value = 3 FROM pg_temp.gql_request_probes);
+    ASSERT (SELECT count(*) = 2 FROM gql.graphs WHERE graph_name IN ('stack_first','stack_last'));
+    PERFORM gql.request('SESSION CLOSE');
+END $request_stack$;
+ROLLBACK;
+-- §§4.7.6 and 4.8.2. Compare the fused path with the same two
+-- predicates evaluated independently. The two children reuse m and
+-- the grandchildren reuse k. None may shadow the surrounding n.
+BEGIN;
+DO $stack_children$
+DECLARE
+    q text;
+    args gql.parameter[] := ARRAY[ROW('probe',gql.pack_property_scalar(2))::gql.parameter];
+    a constant text := 'EXISTS { MATCH (m:B) WHERE m.v=n.v AND EXISTS {
+        MATCH (k:C) WHERE k.v=m.v AND k.v=$probe } }';
+    b constant text := 'EXISTS { MATCH (m:B) WHERE m.v=n.v AND EXISTS {
+        MATCH (k:D) WHERE k.v=m.v } }';
+    answer boolean[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH child_rows ANY');
+    PERFORM gql.request('SESSION SET GRAPH child_rows SESSION SET VALUE $probe=7');
+    PERFORM gql.request('INSERT (:A {v:1}),(:A {v:2}),(:A {v:2}),(:A {v:3})');
+    PERFORM gql.request('INSERT (:B {v:1}),(:B {v:2}),(:C {v:2}),(:D {v:1})');
+    FOREACH q IN ARRAY ARRAY[a,b] LOOP
+        SELECT array_agg(hit ORDER BY v) INTO STRICT answer
+            FROM gql.request('MATCH (n:A) RETURN CAST(n.v AS INT) AS v,'||q||' AS hit',args)
+            AS t(v integer,hit boolean);
+        ASSERT answer=CASE WHEN q=a THEN ARRAY[false,true,true,false] ELSE ARRAY[true,false,false,false] END,q;
+    END LOOP;
+    q := 'MATCH (n:A) RETURN CAST(n.v AS INT) AS v,' || a || ' AS first_hit,' ||
+          b || ' AS second_hit,' || a || ' AS again NEXT RETURN v,first_hit,second_hit,again';
+    ASSERT (SELECT count(*)=4 AND bool_and(first_hit=(v=2) AND second_hit=(v=1) AND first_hit=again)
+        FROM gql.request(q,args) AS t(v integer,first_hit boolean,second_hit boolean,again boolean));
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n:A) RETURN EXISTS { MATCH (m:B) WHERE
+            m.v=n.v AND EXISTS { MATCH (k:C) WHERE k.v=m.v AND 1/0=1 } } AS bad',args) AS t(hit boolean);
+        RAISE EXCEPTION 'nested execution failed to propagate an exception';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    FOREACH q IN ARRAY ARRAY['m','k'] LOOP
+        BEGIN
+            PERFORM FROM gql.request('MATCH (n:A) RETURN '||a||' AS hit,'||q||' IS NULL AS leaked',args)
+                AS t(hit boolean,leaked boolean);
+            RAISE EXCEPTION 'a child reference escaped its scope';
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+    ASSERT (SELECT count(*)=4 AND NOT bool_or(hit)
+        FROM gql.request('MATCH (n:A) RETURN '||a||' AS hit') AS t(hit boolean));
+    ASSERT (SELECT value_seen=7 AND graph_seen='"child_rows"'
+        FROM gql.request('RETURN $probe AS value_seen, CURRENT_GRAPH AS graph_seen')
+        AS t(value_seen numeric,graph_seen jsonb));
+    PERFORM gql.request('SESSION CLOSE');
+END $stack_children$;
+ROLLBACK;
+SELECT 'request stack entry and cleanup checked';
+
 BEGIN;
 SET LOCAL TIME ZONE 'Asia/Tokyo';
-DO $$ BEGIN
+DO $session_start$ BEGIN
     ASSERT gql.session_time_zone_displacement() IS NULL;
     PERFORM FROM gql.query(NULL, 'RETURN TRUE') AS t(hit jsonb);
     ASSERT gql.session_time_zone_displacement() IS NULL, 'direct SQL does not start a GQL session';
     PERFORM FROM gql.request('RETURN TRUE AS hit') AS t(hit boolean);
     ASSERT gql.session_time_zone_displacement() IS NOT DISTINCT FROM '+00:00',
         'GQL initializes UTC independently of the SQL time zone';
-END $$;
+END $session_start$;
 SET LOCAL ROLE gql_ddl_writer;
 SET LOCAL TIME ZONE 'America/New_York';
 DO $$ BEGIN
@@ -30,7 +926,7 @@ DO $$ BEGIN
 END $$;
 RESET ROLE;
 SET LOCAL SESSION AUTHORIZATION gql_ddl_owner;
-DO $$ BEGIN
+DO $session_validation$ BEGIN
     ASSERT gql.session_time_zone_displacement() IS NULL,
         'a different SQL principal does not see the previous session context';
     BEGIN
@@ -42,7 +938,7 @@ DO $$ BEGIN
         'a submitted request initializes session context before syntax checks';
     PERFORM gql.request('SESSION CLOSE');
     ASSERT gql.session_time_zone_displacement() IS NULL;
-END $$;
+END $session_validation$;
 ROLLBACK;
 
 BEGIN;
@@ -104,7 +1000,7 @@ ALTER ROLE gql_ddl_owner SET pg_gql.home_graph TO 'ddl_request_home';
 SET SESSION AUTHORIZATION gql_ddl_owner;
 BEGIN;
 SET LOCAL pg_gql.typed_open_graphs TO off;
-DO $$
+DO $element_lifetime$
 DECLARE
     state text;
     detail text;
@@ -923,8 +1819,7 @@ BEGIN
     PERFORM FROM gql.flag('SESSION CLOSE');
     ASSERT gql.session_time_zone_displacement() IS NOT NULL,
         'flagging a session command does not close the active session';
-END;
-$$;
+END $element_lifetime$;
 DO $$
 DECLARE
     old_node gql.graphid;
@@ -971,7 +1866,7 @@ SELECT gql.execute_ddl('CREATE GRAPH TYPE ddl_read_only_type { (:Tag) }') \gset
 ALTER DOMAIN public.ddl_read_only_type OWNER TO gql_ddl_owner;
 BEGIN READ ONLY;
 SET LOCAL ROLE gql_ddl_owner;
-DO $$
+DO $catalog_read_only$
 DECLARE
     probe record;
     detail text;
@@ -979,6 +1874,12 @@ BEGIN
     FOR probe IN VALUES
         ('CREATE GRAPH /ddl_read_only_existing ANY', '42000',
          'GQL graph "ddl_read_only_existing" already exists'),
+        ('DROP GRAPH ./ddl_read_only_existing', '25G03', NULL),
+        ('CREATE OR REPLACE GRAPH /ddl_read_only_existing ANY', '25G03', NULL),
+        ('DROP GRAPH ./ddl_read_only_existing CREATE GRAPH CURRENT_SCHEMA/ddl_read_only_existing ANY',
+         '25G03', NULL),
+        ('DROP GRAPH /ddl_read_only_existing.child', '42000',
+         'GQL graph parent must identify the catalog root schema'),
         ('DROP GRAPH HOME_SCHEMA/ddl_request_home', '42000',
          'GQL graph "ddl_request_home" does not exist'),
         ('CREATE GRAPH ddl_request_home ANY CREATE GRAPH ./ddl_request_home ANY', '42000',
@@ -1019,7 +1920,7 @@ BEGIN
     END;
     ASSERT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_read_only_existing');
     ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_request_home');
-END $$;
+END $catalog_read_only$;
 SET LOCAL ROLE gql_ddl_writer;
 DO $$
 DECLARE detail text;
@@ -1195,15 +2096,28 @@ BEGIN
             ASSERT SQLERRM = 'successive GQL paging stages after MATCH require fixed, non-selective reads', SQLERRM;
         END;
     END LOOP;
+    -- Both continuations are now valid. With no working graph MATCH
+    -- itself must fail annotation. query_binding_tables checks the rows.
+    FOR statement IN VALUES
+        ('MATCH () ORDER BY 1 ORDER BY 2 LET item = TRUE RETURN item AS hit'),
+        ('MATCH () ORDER BY 1 ORDER BY 2 RETURN TRUE AS hit NEXT RETURN TRUE AS hit')
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(statement) AS t(hit boolean);
+            RAISE EXCEPTION 'a graphless MATCH was accepted: %', statement;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLERRM = 'this GQL expression requires a working graph'
+                AND detail = 'Status: error: syntax error or access rule violation', statement;
+        END;
+    END LOOP;
     FOREACH statement IN ARRAY ARRAY[
         'FINISH',
         'FILTER TRUE RETURN TRUE AS hit',
-        'LET item = TRUE RETURN item AS hit',
         'FOR item IN [TRUE] RETURN item AS hit',
         'CALL { RETURN TRUE AS item } RETURN item AS hit',
         'OPTIONAL CALL probe() RETURN TRUE AS hit',
-        'INSERT (:Probe)',
-        'RETURN TRUE AS hit NEXT RETURN TRUE AS hit'
+        'INSERT (:Probe)'
     ] LOOP
         statement := 'MATCH () ORDER BY 1 ORDER BY 2 ' || statement;
         BEGIN
@@ -1216,7 +2130,7 @@ BEGIN
     END LOOP;
 END;
 $$;
-DO $$
+DO $completion_order$
 BEGIN
     PERFORM FROM gql.request('RETURN 1 = 1 AS hit') AS t(hit boolean);
     PERFORM FROM gql.request('RETURN 1 = 1 AS hit LIMIT 0') AS t(hit boolean);
@@ -1248,8 +2162,7 @@ BEGIN
     PERFORM gql.request('SESSION CLOSE');
     PERFORM gql.request('RETURN TRUE AS hit LIMIT 0 SESSION CLOSE');
     PERFORM gql.request('RETURN COUNT(NULL) AS n SESSION CLOSE');
-END;
-$$;
+END $completion_order$;
 CREATE TEMP SEQUENCE gql_completion_ddl_count;
 CREATE FUNCTION gql_completion_trigger() RETURNS event_trigger LANGUAGE plpgsql AS $$
 DECLARE state text; detail text;
@@ -1394,7 +2307,7 @@ END $$;
 ROLLBACK;
 
 BEGIN;
-DO $$
+DO $long_graph_names$
 DECLARE
     stem constant text := repeat(chr(67008), 125);
     g constant text := stem || chr(233) || '`';
@@ -1586,7 +2499,7 @@ BEGIN
     EXECUTE format('ALTER TABLE %I.nodes ENABLE ROW LEVEL SECURITY', storage);
     EXECUTE format($sql$CREATE POLICY visible ON %I.nodes FOR SELECT TO gql_ddl_writer
                          USING (labels @> ARRAY['Tag'])$sql$, storage);
-END $$;
+END $long_graph_names$;
 SET LOCAL ROLE gql_ddl_writer;
 DO $$ BEGIN
     ASSERT (SELECT hits = 1 FROM gql.query(repeat(chr(67008), 127),
@@ -1803,6 +2716,40 @@ END $$;
 DROP SCHEMA nongraph CASCADE;
 \set VERBOSITY default
 
+-- The predefined data roles still provide these rights even when
+-- default grants to the graph creator have been removed.
+BEGIN;
+RESET ROLE;
+ALTER DEFAULT PRIVILEGES FOR ROLE gql_ddl_owner REVOKE USAGE ON SCHEMAS FROM gql_ddl_owner;
+ALTER DEFAULT PRIVILEGES FOR ROLE gql_ddl_owner REVOKE SELECT,INSERT ON TABLES FROM gql_ddl_owner;
+GRANT pg_read_all_data, pg_write_all_data TO gql_ddl_owner;
+SET LOCAL ROLE gql_ddl_owner;
+DO $catalog_inherited_acl$
+BEGIN
+    PERFORM gql.request('CREATE GRAPH inherited_acl ANY DROP GRAPH inherited_acl');
+    ASSERT to_regnamespace('inherited_acl') IS NULL;
+END $catalog_inherited_acl$;
+ROLLBACK;
+
+-- Only creation of new typed open storage needs USAGE on property_map.
+BEGIN;
+DO $catalog_drop_acl$
+BEGIN
+    PERFORM gql.request('CREATE GRAPH drop_only ANY');
+    RESET ROLE;
+    REVOKE USAGE ON TYPE gql.property_map FROM PUBLIC;
+    SET LOCAL ROLE gql_ddl_owner;
+    ASSERT NOT has_type_privilege('gql.property_map','USAGE');
+    PERFORM gql.request('DROP GRAPH drop_only');
+    ASSERT to_regnamespace('drop_only') IS NULL;
+    PERFORM set_config('pg_gql.typed_open_graphs','off',true);
+    PERFORM gql.execute_ddl('CREATE GRAPH legacy_acl ANY');
+    ASSERT gql._graph_storage_version('legacy_acl') = 'native-v2';
+    PERFORM gql.execute_ddl('DROP GRAPH legacy_acl');
+    ASSERT to_regnamespace('legacy_acl') IS NULL;
+END $catalog_drop_acl$;
+ROLLBACK;
+
 SELECT gql.execute_ddl('CREATE GRAPH denied_existing ANY') \gset
 RESET ROLE;
 BEGIN;
@@ -1814,7 +2761,138 @@ BEGIN
 END;
 $$;
 CREATE EVENT TRIGGER gql_count_denied_graph_ddl ON ddl_command_start
-    WHEN TAG IN ('DROP TABLE') EXECUTE FUNCTION public.gql_count_denied_graph_ddl();
+    WHEN TAG IN ('DROP TABLE', 'CREATE SCHEMA') EXECUTE FUNCTION public.gql_count_denied_graph_ddl();
+-- A helper revoked by the SQL administrator must not let an earlier
+-- catalog action (including the implicit DROP of GR 2) fire a DDL trigger.
+DO $catalog_acl$
+DECLARE
+    helper regprocedure;
+    source text;
+    before_id oid := to_regclass('denied_existing._graph');
+BEGIN
+    FOREACH helper IN ARRAY ARRAY[
+        'gql._create_graph_storage(text,text,gql.storage_version,boolean,boolean)'::regprocedure,
+        'gql._prepare_graph_storage(text,text,boolean,boolean)'::regprocedure,
+        'gql._check_graph_catalog_name(text,boolean)'::regprocedure,
+        'gql._immutable_entity()'::regprocedure,
+        'gql._fresh_id()'::regprocedure,
+        'gql._visible_endpoints()'::regprocedure,
+        'gql._protect_ids()'::regprocedure,
+        'gql._reject_truncate()'::regprocedure,
+        'gql._check_graph(text,boolean)'::regprocedure,
+        'gql._graph_storage_version(text,boolean,boolean)'::regprocedure
+    ] LOOP
+        EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', helper);
+        SET LOCAL ROLE gql_ddl_owner;
+        FOR source IN VALUES
+            ('CREATE OR REPLACE PROPERTY GRAPH HOME_SCHEMA/denied_existing TYPED ANY GRAPH'),
+            ('DROP GRAPH denied_existing CREATE GRAPH /denied_storage ANY'),
+            ('CREATE GRAPH ./denied_storage ANY DROP GRAPH CURRENT_SCHEMA/denied_existing')
+        LOOP
+            BEGIN
+                PERFORM gql.request(source);
+                RAISE EXCEPTION 'request did not require % for %', helper, source;
+            EXCEPTION WHEN insufficient_privilege THEN
+                ASSERT SQLERRM = 'permission denied for function ' ||
+                    (SELECT proname FROM pg_proc WHERE oid = helper), SQLERRM;
+            END;
+            ASSERT NOT (SELECT is_called FROM pg_temp.gql_denied_graph_ddl_count),
+                format('event trigger ran before checking %s for %s', helper, source);
+            ASSERT to_regclass('denied_existing._graph') = before_id
+                AND to_regclass('denied_storage._graph') IS NULL;
+        END LOOP;
+        BEGIN
+            PERFORM gql.request('CREATE PROPERTY GRAPH /denied_existing ANY');
+            RAISE EXCEPTION 'a duplicate graph was accepted';
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM = 'GQL graph "denied_existing" already exists', SQLERRM;
+        END;
+        -- An existing graph is not replaced by a conditional create.
+        PERFORM gql.request('CREATE GRAPH IF NOT EXISTS denied_existing ANY');
+        RESET ROLE;
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO PUBLIC', helper);
+    END LOOP;
+END $catalog_acl$;
+
+-- §4.7.3(4d) and §12.4 GR 2. A missing SQL storage privilege must
+-- fail before the first DDL event, including an implicit replacement.
+DO $catalog_type_acl$
+DECLARE
+    dependency text;
+    source text;
+    original oid := 'denied_existing._graph'::regclass;
+BEGIN
+    FOR dependency IN VALUES
+        ('TYPE gql.storage_version'), ('TYPE gql.graphid'), ('TYPE gql.property_map'),
+        ('TYPE pg_catalog.int8'), ('TYPE pg_catalog.text'), ('TYPE pg_catalog.bytea'),
+        ('TYPE pg_catalog.uuid'), ('TYPE pg_catalog.bool'), ('TYPE pg_catalog.trigger'),
+        ('LANGUAGE plpgsql')
+    LOOP
+        EXECUTE 'REVOKE USAGE ON ' || dependency || ' FROM PUBLIC';
+        SET LOCAL ROLE gql_ddl_owner;
+        FOR source IN VALUES
+            ('CREATE GRAPH denied_storage ANY'),
+            ('CREATE OR REPLACE GRAPH /denied_existing :: ANY PROPERTY GRAPH'),
+            ('DROP PROPERTY GRAPH ./denied_existing CREATE GRAPH denied_storage ANY'),
+            ('CREATE GRAPH denied_storage ANY DROP GRAPH CURRENT_SCHEMA/denied_existing')
+        LOOP
+            BEGIN
+                PERFORM gql.request(source);
+                RAISE EXCEPTION 'missing USAGE on % accepted in %',dependency,source;
+            EXCEPTION WHEN insufficient_privilege THEN
+                ASSERT SQLERRM LIKE 'permission denied for type %' OR
+                       SQLERRM = 'permission denied for language plpgsql', SQLERRM;
+            END;
+            ASSERT NOT (SELECT is_called FROM pg_temp.gql_denied_graph_ddl_count),
+                format('event fired before checking USAGE on %s for %s',dependency,source);
+            ASSERT 'denied_existing._graph'::regclass::oid = original
+                AND to_regnamespace('denied_storage') IS NULL;
+        END LOOP;
+        -- No storage creation occurs for this GC05 extension.
+        PERFORM gql.request('CREATE GRAPH IF NOT EXISTS denied_existing ANY');
+        ASSERT NOT (SELECT is_called FROM pg_temp.gql_denied_graph_ddl_count);
+        RESET ROLE;
+        EXECUTE 'GRANT USAGE ON ' || dependency || ' TO PUBLIC';
+    END LOOP;
+END $catalog_type_acl$;
+-- An owner may also have removed their own default privileges.
+-- Missing SELECT matters for a later DROP of a just-created graph.
+DO $catalog_default_acl$
+DECLARE
+    dependency text;
+    original oid := 'denied_existing._graph'::regclass;
+    source text;
+BEGIN
+    FOR dependency IN VALUES ('USAGE ON SCHEMAS'),('CREATE ON SCHEMAS'),
+        ('INSERT ON TABLES'),('REFERENCES ON TABLES'),('TRIGGER ON TABLES'),
+        ('EXECUTE ON FUNCTIONS'),('SELECT ON TABLES')
+    LOOP
+        EXECUTE 'ALTER DEFAULT PRIVILEGES FOR ROLE gql_ddl_owner REVOKE ' ||
+            dependency || ' FROM gql_ddl_owner';
+        SET LOCAL ROLE gql_ddl_owner;
+        FOR source IN VALUES
+            ('CREATE OR REPLACE GRAPH denied_existing ANY DROP GRAPH denied_existing'),
+            ('CREATE GRAPH denied_storage ANY CREATE OR REPLACE GRAPH ./denied_storage ANY')
+        LOOP
+            BEGIN
+                PERFORM gql.request(source);
+                RAISE EXCEPTION 'missing default privilege % accepted in %',dependency,source;
+            EXCEPTION WHEN insufficient_privilege OR SQLSTATE '42000' THEN
+                IF dependency = 'SELECT ON TABLES' THEN
+                    ASSERT SQLSTATE = '42000' AND SQLERRM = 'permission denied to read a GQL graph', SQLERRM;
+                ELSE
+                    ASSERT SQLSTATE = '42501' AND SQLERRM =
+                        'default privileges prevent creating GQL graph storage', SQLERRM;
+                END IF;
+            END;
+            ASSERT NOT (SELECT is_called FROM pg_temp.gql_denied_graph_ddl_count),dependency;
+            ASSERT 'denied_existing._graph'::regclass::oid = original AND to_regnamespace('denied_storage') IS NULL;
+        END LOOP;
+        RESET ROLE;
+        EXECUTE 'ALTER DEFAULT PRIVILEGES FOR ROLE gql_ddl_owner GRANT ' ||
+            dependency || ' TO gql_ddl_owner';
+    END LOOP;
+END $catalog_default_acl$;
 REVOKE EXECUTE ON FUNCTION gql.create_graph(text) FROM PUBLIC;
 SET LOCAL ROLE gql_ddl_owner;
 DO $$
@@ -4321,20 +5399,41 @@ BEGIN
                 AND detail = 'Status: error: syntax error or access rule violation';
         END;
     END LOOP;
-    FOREACH statement IN ARRAY ARRAY[
-        'MATCH (n:Missing)
-         RETURN CASE WHEN TRUE THEN 1 WHEN FALSE THEN FALSE ELSE n.metric END AS claimed',
-        'MATCH (n:Reading) WHERE COALESCE(TRUE, n.active, 2) RETURN n.val AS claimed'
-    ] LOOP
-        BEGIN
-            PERFORM FROM gql.request(statement) AS q(claimed gql.property_scalar);
-            RAISE EXCEPTION 'a typed request accepted incompatible conditional results: %', statement;
-        EXCEPTION WHEN SQLSTATE '42000' THEN
-            GET STACKED DIAGNOSTICS state = RETURNED_SQLSTATE, detail = PG_EXCEPTION_DETAIL;
-            ASSERT state = '42000' AND detail = 'Status: error: syntax error or access rule violation',
-                state || ': ' || detail;
-        END;
-    END LOOP;
+    -- §20.7 SR 5. All result types are resolved before execution, even
+    -- on empty input. The static and dynamic partitions can form a union.
+    statement := 'MATCH (n:Missing)
+                  RETURN CASE WHEN TRUE THEN 1 WHEN FALSE THEN FALSE ELSE n.metric END AS claimed';
+    ASSERT NOT EXISTS (SELECT FROM gql.request(statement) AS q(claimed gql.property_scalar));
+    ASSERT (SELECT bool_and((gql.unpack_numeric_scalar(claimed)).exact = 1)
+            FROM gql.request(replace(statement, 'n:Missing', 'n:Reading')) AS q(claimed gql.property_scalar));
+    ASSERT NOT EXISTS (SELECT FROM gql.request(replace(statement, 'WHEN TRUE THEN 1', 'WHEN n.metric THEN 1/0'))
+                       AS q(claimed gql.property_scalar));
+    BEGIN
+        PERFORM FROM gql.request(statement) AS q(claimed jsonb);
+        RAISE EXCEPTION 'an empty result bypassed the heading type check';
+    EXCEPTION WHEN datatype_mismatch THEN NULL;
+    END;
+    BEGIN
+        PERFORM FROM gql.request(replace(statement, 'WHEN TRUE THEN 1', 'WHEN 1 THEN 1')) AS q(claimed jsonb);
+        RAISE EXCEPTION 'an empty result bypassed the static condition type check';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'GQL Boolean expressions require Boolean operands';
+    END;
+    BEGIN
+        PERFORM FROM gql.request(replace(statement, 'THEN FALSE ELSE', 'THEN unknown_binding.metric ELSE'))
+            AS q(claimed gql.property_scalar);
+        RAISE EXCEPTION 'an empty result bypassed binding a skipped result expression';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = 'undefined GQL variable "unknown_binding"';
+    END;
+    BEGIN
+        PERFORM FROM gql.request('MATCH (n:Reading) WHERE COALESCE(TRUE, n.active, 2) RETURN n.val AS claimed')
+            AS q(claimed gql.property_scalar);
+        RAISE EXCEPTION 'a typed request accepted incompatible COALESCE results in WHERE';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT detail = 'Status: error: syntax error or access rule violation', detail;
+    END;
     BEGIN
         PERFORM FROM gql.request($gql$
             RETURN CASE WHEN FALSE THEN EXISTS {
@@ -4571,7 +5670,10 @@ BEGIN
             ('COALESCE(n.missing, $fraction) + 1', '2.250'),
             ('COALESCE(n.missing, $max_scale) * $tenth', '0.7'),
             ('$tenth * ' || compiled_factor, '0.7'),
-            (compiled_factor || ' * $unity * $tenth', '0.7')
+            -- Only the initial dynamic operand selects INTEGER.
+            -- §20.21 SR 1 preserves each static parameter's scale.
+            (compiled_factor || ' * $unity', '7.0'),
+            (compiled_factor || ' * $unity * $tenth', '0.70')
         LOOP
             statement := 'MATCH (n:Reading) RETURN ' || statement || ' AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(statement));
@@ -4988,6 +6090,15 @@ BEGIN
     $gql$;
     ASSERT (SELECT count(*) = 5 AND bool_and(feature_id = 'PGGQL_DELIMITED_VARIABLE')
             FROM gql.flag(statement)), 'quoted self-references in nested RETURN need neither an alias nor nonlocal predicates';
+    BEGIN
+        PERFORM FROM gql.request(statement) AS q(hit boolean);
+        RAISE EXCEPTION 'implicit RETURN name collided with its fixed binding';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM LIKE 'GQL RETURN name % conflicts with a fixed outer binding', SQLERRM;
+    END;
+    statement := replace(replace(statement, 'RETURN "local node" ORDER BY "local node"',
+                                  'RETURN `local node` AS inside_n ORDER BY inside_n'),
+                         'RETURN "local edge"', 'RETURN `local edge` AS inside_e');
     ASSERT (SELECT hit FROM gql.request(statement) AS q(hit boolean)),
         'nested RETURN in inline node and edge predicates projects its element by decoded name';
     statement := $gql$
@@ -4995,6 +6106,13 @@ BEGIN
     $gql$;
     ASSERT (SELECT count(*) = 2 AND bool_and(feature_id = 'PGGQL_DELIMITED_VARIABLE')
             FROM gql.flag(statement)), 'a nested RETURN in a property map can reference the declared element by quoted name';
+    BEGIN
+        PERFORM FROM gql.request(statement) AS q(hit boolean);
+        RAISE EXCEPTION 'implicit RETURN name collided with its fixed binding';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM LIKE 'GQL RETURN name % conflicts with a fixed outer binding', SQLERRM;
+    END;
+    statement := replace(statement, 'RETURN "local"', 'RETURN `local` AS inside_n');
     ASSERT (SELECT hit FROM gql.request(statement) AS q(hit boolean)),
         'the quoted element alias is visible in a nested property-map result';
     statement := $gql$
@@ -6485,12 +7603,12 @@ BEGIN
         AS q(hit boolean)), 'explicit matches retain correlation, result evaluation and short-circuiting';
     ASSERT (SELECT hit IS NULL FROM gql.request('MATCH (n:Reading) RETURN CASE ' ||
         repeat('WHEN EXISTS { MATCH (n)-[:LINK]->() WHERE FALSE RETURN 1/0 AS bad } THEN TRUE ', 512) ||
-        'WHEN EXISTS { MATCH (n)-[:LINK]->() WHERE TRUE RETURN n } THEN UNKNOWN ELSE FALSE END AS hit')
+        'WHEN EXISTS { MATCH (n)-[:LINK]->() WHERE TRUE RETURN n AS inner_n } THEN UNKNOWN ELSE FALSE END AS hit')
         AS q(hit boolean)), 'shared WHERE bodies qualify each candidate before evaluating RETURN';
     ASSERT (SELECT hit IS NULL FROM gql.request('MATCH (n:Reading) RETURN CASE ' ||
-        (SELECT string_agg(format('WHEN EXISTS { MATCH (n:Reading) WHERE n.Val = %s AND n.zero = %s RETURN n } THEN TRUE ',
+        (SELECT string_agg(format('WHEN EXISTS { MATCH (n:Reading) WHERE n.Val = %s AND n.zero = %s RETURN n AS inner_n } THEN TRUE ',
                                   -i, i), '' ORDER BY i) FROM generate_series(1, 600) AS t(i)) ||
-        'WHEN EXISTS { MATCH (n:Reading) WHERE n.Val = 42 AND n.zero = 0 RETURN n } THEN UNKNOWN ' ||
+        'WHEN EXISTS { MATCH (n:Reading) WHERE n.Val = 42 AND n.zero = 0 RETURN n AS inner_n } THEN UNKNOWN ' ||
         'WHEN EXISTS { RETURN 1/0 AS bad } THEN FALSE ELSE FALSE END AS hit') AS q(hit boolean)),
         'shared explicit WHERE bodies use both operands of the late correlated match';
     DECLARE
@@ -6608,19 +7726,19 @@ BEGIN
     ASSERT (SELECT hit IS NULL FROM gql.request('MATCH (n:Reading) RETURN CASE ' ||
         (SELECT string_agg(format($gql$WHEN EXISTS {
             MATCH (n:Reading {val: 'a\u0000%s', Val: %s})-[e:LINK WHERE e.cost = %s]->(m)
-            WHERE n.zero = %s RETURN n ORDER BY n } THEN TRUE $gql$, i, -i, i, i),
+            WHERE n.zero = %s RETURN n AS inner_n ORDER BY inner_n } THEN TRUE $gql$, i, -i, i, i),
             '' ORDER BY i) FROM generate_series(1, 600) AS t(i)) ||
         $gql$WHEN EXISTS {
             MATCH (n:Reading {val: 'a\u0000b', Val: 42})-[e:LINK WHERE e.cost = 0]->(m)
-            WHERE n.zero = 0 RETURN n ORDER BY n } THEN UNKNOWN $gql$ ||
+            WHERE n.zero = 0 RETURN n AS inner_n ORDER BY inner_n } THEN UNKNOWN $gql$ ||
         'WHEN EXISTS { RETURN 1/0 AS bad } THEN TRUE ELSE FALSE END AS hit') AS q(hit boolean)),
         'explicit EXISTS shares node map, inline edge and clause literals in source order';
     ASSERT (SELECT hit IS NULL FROM gql.request('MATCH (n:Reading) RETURN CASE ' ||
         (SELECT string_agg(format($gql$WHEN EXISTS { MATCH (n:Reading {Val: %s})
-            RETURN DISTINCT %s AS score, 'a\u0000%s' AS tag, n ORDER BY score } THEN TRUE $gql$,
+            RETURN DISTINCT %s AS score, 'a\u0000%s' AS tag, n AS inner_n ORDER BY score } THEN TRUE $gql$,
             -i, i, i), '' ORDER BY i) FROM generate_series(1, 600) AS t(i)) ||
         $gql$WHEN EXISTS { MATCH (n:Reading {Val: 42})
-            RETURN DISTINCT 42 AS score, 'a\u0000b' AS tag, n ORDER BY score } THEN UNKNOWN $gql$ ||
+            RETURN DISTINCT 42 AS score, 'a\u0000b' AS tag, n AS inner_n ORDER BY score } THEN UNKNOWN $gql$ ||
         'WHEN EXISTS { RETURN 1/0 AS bad } THEN TRUE ELSE FALSE END AS hit') AS q(hit boolean)),
         'explicit EXISTS shares ungrouped RETURN literals without changing DISTINCT or ORDER BY';
     DECLARE
@@ -6659,10 +7777,10 @@ BEGIN
     BEGIN
         FOREACH arm IN ARRAY ARRAY[
             'WHEN EXISTS { MATCH (n:Reading) WHERE n.Val = %1$s
-                AND 1/(n.Val - %2$s) = 1 RETURN n ORDER BY n } THEN TRUE ',
+                AND 1/(n.Val - %2$s) = 1 RETURN n AS inner_n ORDER BY inner_n } THEN TRUE ',
             'WHEN EXISTS { MATCH (n:Reading WHERE n.Val = %1$s
                 AND n.Val = CASE WHEN n.Val > %2$s THEN n.Val ELSE 1/(n.Val - 42) END)
-                RETURN n } THEN TRUE '
+                RETURN n AS inner_n } THEN TRUE '
         ] LOOP
             SELECT string_agg(format(arm, -i, i + 100), '' ORDER BY i)
             INTO misses FROM generate_series(1, 600) AS t(i);
@@ -6847,7 +7965,7 @@ BEGIN
         string_agg(format('WHEN FALSE AND EXISTS { MATCH (:Reading) WHERE FALSE%s RETURN 1/0 AS v } THEN 4 ',
             (SELECT string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN ' AND FALSE' ELSE ' OR FALSE' END,
                               '' ORDER BY bit) FROM generate_series(0, 8) bit)), '' ORDER BY i) ||
-        'WHEN EXISTS { MATCH (n:Reading) WHERE n.Val = 42 AND q IS NULL RETURN n, 1/1 AS v } ' ||
+        'WHEN EXISTS { MATCH (n:Reading) WHERE n.Val = 42 AND q IS NULL RETURN n AS inner_n, 1/1 AS v } ' ||
         'THEN 8 ELSE 0 END AS hit'
     INTO statement FROM generate_series(0, 511) i;
     ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
@@ -7028,7 +8146,7 @@ BEGIN
         'WHEN EXISTS { MATCH (n)-[:LINK]->(m) RETURN m AS chosen ORDER BY chosen } THEN TRUE ELSE FALSE END AS hit')
         AS q(hit boolean)), 'shared ordered probes resolve terminal keys from the returned bindings';
     ASSERT (SELECT hit FROM gql.request('MATCH (n:Reading) RETURN CASE ' ||
-        repeat('WHEN EXISTS { MATCH (n)-[:Absent]->() WHERE EXISTS { RETURN 1/0 AS bad } RETURN n } THEN FALSE ', 512) ||
+        repeat('WHEN EXISTS { MATCH (n)-[:Absent]->() WHERE EXISTS { RETURN 1/0 AS bad } RETURN n AS inner_n } THEN FALSE ', 512) ||
         'WHEN EXISTS { RETURN CASE ' ||
         repeat('WHEN EXISTS { (n:Absent) } THEN 0 ', 512) ||
         'WHEN EXISTS { (n:Reading) } THEN 1 ELSE 1/0 END AS witness } THEN TRUE ELSE FALSE END AS hit')
@@ -9701,9 +10819,9 @@ RETURN @'a\nb''c' AS s1, // inline comment
             )) = ARRAY['GA05', 'GV04', 'GA05', 'GV04', 'GA05', 'GV04',
                        'GA05', 'GV18', 'GA05', 'GV18', 'GA05', 'GV18',
                        'GA05', 'GV09', 'GA05', 'GV09', 'GA05', 'GV09',
-                       'GA05', 'GV17', 'GA05', 'GV17',
+                       'GA05', 'GV09', 'GV17', 'GA05', 'GV09', 'GV17',
                        'GA05', 'GV21', 'GA05', 'GV22', 'GA05', 'GV22',
-                       'GA05', 'GV32', 'GA05', 'GV32',
+                       'GA05', 'GA05', 'GV32',
                        'GA05', 'GV31', 'GA05', 'GV31', 'GA05', 'GV30', 'GV31'];
     ASSERT (SELECT a = 1 AND b = 2 AND c = 3 AND d = 4 AND e = 5 AND f = 6
                AND g = 7 AND h = 8 AND i = 9 AND j = 10.5 AND k = 11
@@ -9916,7 +11034,7 @@ RETURN @'a\nb''c' AS s1, // inline comment
     -- Wave 2 Batch G: GQ09, GQ10, GQ11, GQ24
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
             FROM gql.flag(
-                'LET x = 1, y = x + 2 ' ||
+                'LET x = 1 LET y = x + 2 ' ||
                 'FOR z IN [10, 20] WITH ORDINALITY ord ' ||
                 'RETURN y + z + ord AS v ' ||
                 'UNION ALL ' ||
@@ -9925,7 +11043,7 @@ RETURN @'a\nb''c' AS s1, // inline comment
             )) = ARRAY['GQ03', 'GQ09', 'GQ10', 'GQ11', 'GQ24', 'GV50'];
     ASSERT (SELECT array_agg(v ORDER BY v) = ARRAY[14::numeric, 25::numeric]
             FROM gql.request($gql$
-                LET x = 1, y = x + 2
+                LET x = 1 LET y = x + 2
                 FOR z IN [10, 20] WITH ORDINALITY ord
                 RETURN y + z + ord AS v
             $gql$) AS t(v numeric));
@@ -9986,7 +11104,7 @@ RETURN @'a\nb''c' AS s1, // inline comment
 
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
             FROM gql.flag('RETURN [1, 2] = [1, 2] AS eq, [1, 2] <> [1, 3] AS ne, RECORD {a: 1} = RECORD {a: 1} AS req'))
-           = ARRAY['GA04', 'GV45', 'GV50'];
+           = ARRAY['GV45', 'GV50'];
     ASSERT (SELECT eq AND ne AND req
             FROM gql.request('RETURN LIST [1, 2] = ARRAY [1, 2] AS eq, LIST [1, 2] <> LIST [1, 3] AS ne, RECORD {a: 1} = RECORD {a: 1} AS req')
             AS t(eq bool, ne bool, req bool));
@@ -10024,10 +11142,10 @@ RETURN @'a\nb''c' AS s1, // inline comment
 
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
             FROM gql.flag('USE GRAPH $g RETURN 1 AS x'))
-           = ARRAY['GE01', 'GE04'];
+           = ARRAY['GE01', 'GE04', 'GQ01'];
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
             FROM gql.flag('USE $' || '$g RETURN 1 AS x'))
-           = ARRAY['GE01', 'GE04', 'GE08'];
+           = ARRAY['GE01', 'GE04', 'GE08', 'GQ01'];
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
             FROM gql.flag('FOR x IN TABLE $t RETURN x AS x'))
            = ARRAY['GE02', 'GE05', 'GQ10', 'GQ23'];
@@ -10103,7 +11221,7 @@ RETURN @'a\nb''c' AS s1, // inline comment
            = ARRAY['GT01'];
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
             FROM gql.flag('USE g1 MATCH (n) RETURN n AS n NEXT USE g2 MATCH (m) RETURN m AS m'))
-           = ARRAY['GQ20', 'GT03'];
+           = ARRAY['GQ01', 'GQ20', 'GT03'];
     -- Transaction control is recognized by the flagger only.
     -- query_write_safety checks rejection and PostgreSQL rollback.
 
@@ -10146,7 +11264,7 @@ RETURN @'a\nb''c' AS s1, // inline comment
     ASSERT (SELECT total = 42 FROM gql.query('annex_d_bc', '{ AT HOME_SCHEMA VALUE x = 15 VALUE y = 27 RETURN x + y AS total }') AS t(total numeric));
     ASSERT (SELECT sum_val = 11 FROM gql.query('annex_d_bc', '{ TABLE t = TABLE { RETURN 5 AS a, 6 AS b } FOR r IN t RETURN r.a + r.b AS sum_val }') AS t(sum_val numeric));
 
-    -- Wave 3 Batch K: G030, G031, G032, G033, G039, G046, G080, G081, G082, GH02
+    -- Wave 3 Batch K: G030, G031, G032, G033, G043, G045, G046, G080, G082
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
             FROM gql.flag('MATCH (a:Person)(b:Person) RETURN a AS a, b AS b'))
            = ARRAY['G046'];
@@ -10154,7 +11272,7 @@ RETURN @'a\nb''c' AS s1, // inline comment
             FROM gql.flag(
                 'MATCH (a)~[e1]~(b)<~[e2]~(c)~[e3]~>(d), ' ||
                 '(a)~(b)<~(c)~>(d) RETURN a AS a'
-            )) = ARRAY['G044', 'GH02'];
+            )) = ARRAY['G043', 'G045'];
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
             FROM gql.flag('MATCH (a)-[:KNOWS]->(b) |+| (a)-[:LIKES]->(b) RETURN a AS a, b AS b'))
            = ARRAY['G030'];
@@ -10172,10 +11290,10 @@ RETURN @'a\nb''c' AS s1, // inline comment
            = ARRAY['G080'];
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
             FROM gql.flag('MATCH (a)-/<KNOWS/-(b) RETURN a AS a, b AS b'))
-           = ARRAY['G039', 'G080', 'G081'];
+           = ARRAY['G080', 'G082'];
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
             FROM gql.flag('MATCH (a)-/-KNOWS/->(b) RETURN a AS a, b AS b'))
-           = ARRAY['G039', 'G080', 'G081', 'G082'];
+           = ARRAY['G080', 'G082'];
 
     -- G046 execution: adjacent vertex patterns bind the same graph vertex
     ASSERT (SELECT a_name = '"Alice"'::jsonb AND b_name = '"Alice"'::jsonb AND same_id
@@ -10184,7 +11302,7 @@ RETURN @'a\nb''c' AS s1, // inline comment
                 'RETURN a.name AS a_name, b.name AS b_name, GRAPH_ID(a) = GRAPH_ID(b) AS same_id'
             ) AS t(a_name jsonb, b_name jsonb, same_id bool));
 
-    -- GH02 execution: undirected / left-or-undirected / undirected-or-right edges
+    -- G043 and G045 execution: undirected / left-or-undirected / undirected-or-right edges
     ASSERT (SELECT out_ok AND in_ok AND NOT undir_ok
                AND abb_out AND abb_in AND NOT abb_undir
             FROM gql.query('annex_d_bc', $gql$

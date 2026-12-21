@@ -3,12 +3,15 @@
 teardown
 {
   DROP SCHEMA IF EXISTS conditional_graph CASCADE;
+  DROP SCHEMA IF EXISTS displaced_graph, protected_graph, new_graph CASCADE;
   DROP DOMAIN IF EXISTS public.conditional_type;
   DO $$ BEGIN PERFORM gql.execute_ddl('DROP GRAPH IF EXISTS ' || repeat('mapped', 20)); END $$;
 }
 
 session "first"
 setup { SET client_min_messages = warning; }
+step "a_setup_sites" { DO $$ BEGIN PERFORM gql.request('CREATE GRAPH conditional_graph ANY CREATE GRAPH protected_graph ANY'); PERFORM gql.request('USE protected_graph INSERT (:Safe)'); END $$; }
+step "a_swap" { ALTER SCHEMA conditional_graph RENAME TO displaced_graph; ALTER SCHEMA protected_graph RENAME TO conditional_graph; }
 step "a_begin" { BEGIN; }
 step "a_graph" { DO $$ BEGIN PERFORM gql.create_graph('conditional_graph'); END $$; }
 step "a_type" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE conditional_type ' || chr(123) || ' (:A) ' || chr(125)); END $$; }
@@ -21,6 +24,9 @@ step "a_abort" { ROLLBACK; }
 
 session "second"
 setup { SET client_min_messages = warning; SET quote_all_identifiers = on; }
+step "b_drop_wait" { DO $$ BEGIN PERFORM gql.request('CREATE GRAPH new_graph ANY DROP GRAPH conditional_graph'); RAISE EXCEPTION 'drop changed target'; EXCEPTION WHEN serialization_failure THEN ASSERT SQLERRM LIKE 'GQL graph %changed while locking storage',SQLERRM; END $$; }
+step "b_replace_wait" { DO $$ BEGIN PERFORM gql.request('CREATE OR REPLACE GRAPH conditional_graph ANY'); RAISE EXCEPTION 'replace changed target'; EXCEPTION WHEN serialization_failure THEN ASSERT SQLERRM LIKE 'GQL graph %changed while locking storage',SQLERRM; END $$; }
+step "b_recover" { DO $$ BEGIN PERFORM gql.request('DROP GRAPH conditional_graph'); END $$; }
 step "b_begin" { BEGIN ISOLATION LEVEL REPEATABLE READ; }
 step "b_graph" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH IF NOT EXISTS conditional_graph ' || chr(123) || ' (:B) ' || chr(125)); END $$; }
 step "b_type" { DO $$ BEGIN PERFORM gql.execute_ddl('CREATE GRAPH TYPE IF NOT EXISTS public.conditional_type ' || chr(123) || ' (:B) ' || chr(125)); END $$; }
@@ -47,6 +53,8 @@ setup {
         ELSE 'open'
       END AS graph_kind;
 }
+step "check_protected" { DO $$ BEGIN ASSERT to_regnamespace('new_graph') IS NULL AND to_regnamespace('displaced_graph') IS NOT NULL AND (SELECT count(*)=1 FROM conditional_graph.nodes); END $$; }
+step "check_recovered" { DO $$ BEGIN ASSERT to_regnamespace('conditional_graph') IS NULL AND (SELECT count(*)=1 FROM protected_graph.nodes); END $$; }
 step "check" { TABLE conditional_state; }
 step "check_no_graph" { DO $$ BEGIN ASSERT to_regclass('conditional_graph.nodes') IS NULL; END $$; }
 step "check_mapped_open" { DO $$ BEGIN ASSERT (SELECT n = 1 FROM gql.query(repeat('mapped', 20), 'MATCH () RETURN COUNT(*)') AS t(n bigint)); END $$; }
@@ -67,3 +75,7 @@ permutation "a_begin" "a_mapped" "b_begin" "b_mapped" "a_abort" "b_commit" "chec
 permutation "a_begin" "a_graph" "b_request" "a_commit" "check_no_graph"
 permutation "a_begin" "a_graph" "b_begin" "b_type_conflict" "a_commit" "b_commit"
 permutation "a_begin" "a_type" "b_begin" "b_graph_conflict" "a_commit" "b_commit"
+
+permutation "a_setup_sites" "a_begin" "a_swap" "b_drop_wait" "a_commit" "check_protected"
+permutation "a_setup_sites" "a_begin" "a_swap" "b_replace_wait" "a_commit" "check_protected"
+permutation "a_setup_sites" "a_begin" "a_swap" "b_recover" "a_abort" "check_recovered"

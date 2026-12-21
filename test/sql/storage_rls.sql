@@ -502,10 +502,10 @@ BEGIN
     BEGIN
         PERFORM FROM gql.request('MATCH (n) RETURN CAST(n.tenant AS BOOLEAN) IS FALSE AS hit')
             AS t(hit boolean);
-        RAISE EXCEPTION 'an explicit cast accepted a string as a Boolean';
-    EXCEPTION WHEN datatype_mismatch THEN
+        RAISE EXCEPTION 'an explicit cast accepted an invalid Boolean literal';
+    EXCEPTION WHEN SQLSTATE '22018' THEN
         GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
-        ASSERT detail = '', detail;
+        ASSERT detail = 'Status: error: data exception - invalid character value for cast', detail;
     END;
     FOR source IN VALUES
         ('MATCH (n:Missing) WHERE CHAR_LENGTH(n.tenant) RETURN 1 = 1 AS hit'),

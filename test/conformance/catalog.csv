@@ -1,0 +1,69 @@
+rules,scope,tests,reason
+4.7.3:L1.1,required,query_graph_ddl/session_start query_graph_ddl/session_validation query_binding_tables/request_context query_binding_tables/parameter_sources query_graph_ddl/catalog_open query_graph_ddl/request_stack query_graph_ddl/completion_order query_minimum/completion,New session for each principal before parsing even an invalid first request
+4.7.3:L1.2,required,query_semantics/request_parameters query_graph_ddl/catalog_open query_binding_tables/request_context query_binding_tables/parameter_sources query_graph_ddl/session_start query_graph_ddl/session_validation query_graph_ddl/request_stack query_graph_ddl/completion_order query_minimum/completion,Observe the initial schema and graph and the saved parameters
+4.7.3:L1.3 4.7.3:L1.5 4.7.3:L1.6,required,query_semantics/request_parameters query_binding_tables/request_context query_binding_tables/parameter_sources query_graph_ddl/session_start query_graph_ddl/session_validation query_graph_ddl/catalog_open query_graph_ddl/request_stack query_graph_ddl/completion_order query_minimum/completion,A request parameter shadows the same session key for one evaluation
+4.7.3:L1.7 4.7.3:L1.9,required,query_semantics/query_blocks query_semantics/graph_diagnostics query_binding_tables/request_context query_binding_tables/parameter_sources query_graph_ddl/session_start query_graph_ddl/session_validation query_graph_ddl/catalog_open query_graph_ddl/request_stack query_graph_ddl/completion_order query_minimum/completion query_minimum/host_recovery tap/005_client,Failed validation returns a status and successful execution returns a typed result
+4.7.3:L1.8,required,tap/004_session,IW003 disconnect rolls back pending host DDL. Explicit close requires GS18 and leaves the SQL transaction active
+4.7.3:L1.10,required,query_semantics/request_parameters query_graph_ddl/session_validation query_binding_tables/request_context query_binding_tables/parameter_sources query_graph_ddl/session_start query_graph_ddl/catalog_open query_graph_ddl/request_stack query_graph_ddl/completion_order query_minimum/completion,The next request loses temporary parameters and closing releases the session context
+4.7.4:L1.1 4.7.4:L2.1,required,query_graph_ddl/catalog_open query_binding_tables/request_context query_binding_tables/parameter_sources query_graph_ddl/session_start query_graph_ddl/session_validation,Implicit and current schema references select the same root
+4.7.4:L1.2 4.7.4:L2.2,excluded,,ID002 and IL020 assign the single root to every principal. Without GS commands no program can lose that schema
+4.8.2:L1.1 4.8.2:L1.3 4.8.2:L1.4,required,query_semantics/query_blocks query_binding_tables/request_context query_binding_tables/parameter_sources query_binding_tables/result_scope query_binding_tables/table_rows query_binding_tables/table_layout query_graph_ddl/request_stack query_graph_ddl/completion_order query_minimum/completion tap/005_client query_minimum/host_recovery,Root request dispatch and propagation of results and errors through nested evaluation and client protocol
+4.8.2:L1.2 4.8.2:L1.5,required,query_graph_ddl/request_stack,Top-level entry prevents re-entry from DDL and both normal and exceptional exits release the request
+4.8.2:L2.1 4.8.2:L2.2,required,query_binding_tables/sort_children query_minimum/values query_binding_tables/request_context query_binding_tables/parameter_sources query_semantics/query_blocks query_binding_tables/result_scope query_binding_tables/table_rows query_binding_tables/table_layout query_minimum/child_sites query_minimum/child_occurrences query_minimum/child_nested query_minimum/child_branch query_minimum/child_dispatch query_graph_ddl/stack_children query_semantics/child_aggregate query_binding_tables/return_rows query_minimum/aggregate_contexts query_minimum/child_factors query_minimum/child_optional_operand query_minimum/child_amended_rows query_minimum/child_null_input query_minimum/child_page_qualification,Per-row property evaluation and correlated EXISTS read the current binding
+4.8.2:L2.3,required,query_binding_tables/sort_children query_minimum/values query_binding_tables/request_context query_binding_tables/parameter_sources query_semantics/query_blocks query_binding_tables/result_scope query_binding_tables/table_rows query_binding_tables/table_layout query_minimum/child_sites query_minimum/child_occurrences query_minimum/child_nested query_minimum/child_branch query_minimum/child_execution_order query_minimum/child_execution_order_swap query_minimum/child_dispatch query_graph_ddl/stack_children query_semantics/child_aggregate query_binding_tables/return_rows query_minimum/aggregate_contexts query_minimum/child_factors query_minimum/child_optional_operand query_minimum/child_null_input query_minimum/child_page_qualification,Per-row property evaluation and correlated EXISTS read the current binding
+4.9.2:L1.1 4.9.2:L1.2 4.9.2:L1.3,required,query_semantics/graph_diagnostics query_graph_ddl/catalog_read_only query_minimum/status_descriptions query_minimum/values query_minimum/completion tap/005_client,Check status text for a class code and two subclasses including 22G11 and 25G03
+6:BNF1 6:BNF2 6:BNF4 6:SR1 6:GR1,required,query_minimum/catalog query_semantics/query_blocks,Run both catalog and query programs with no explicit transaction command
+6:BNF3 6:GR2,excluded,,SET and RESET need GS01 through GS09 or GS15 through GS17 under Cor.1
+6:BNF5,excluded,,GT01 gates explicit transaction termination but not the host effects in 8.3 and 8.4
+6:SR2 6:SR3 6:SR5 6:SR6,required,query_graph_ddl/catalog_open query_minimum/values query_semantics/program_scope query_semantics/program_reopen query_semantics/graph_resolution tap/004_session,The root schema and chosen working graph are in scope throughout a program
+6:SR4,required,query_semantics/query_blocks,IW014 permits no homograph classification. Latin and Cyrillic names remain distinct
+6:SR7 6:SR8,required,query_minimum/values query_semantics/program_scope query_semantics/program_reopen query_semantics/graph_resolution query_semantics/pattern_elements,Ambient MATCH reads the chosen open graph without USE
+6:SR9 6:SR10,required,query_semantics/query_blocks query_graph_ddl/catalog_open query_binding_tables/working_types,A scalar RETURN produces exactly one row without incoming bindings
+6:GR3,excluded,,Cor.1 reserves explicit session close for GS18
+7.1:BNF6 7.1:BNF7 7.1:BNF8 7.1:BNF9 7.1:BNF10 7.1:BNF11 7.1:BNF12 7.1:BNF13 7.1:BNF14 7.1:BNF15 7.1:SR1 7.1:SR2 7.1:SR3 7.1:SR4 7.1:SR5 7.1:SR6 7.1:GR1 7.1:GR2 7.1:GR3 7.1:GR4 7.1:GR5,excluded,,All SET variants require GS01 to GS03 or GS09 or GS15 or GS17 under Cor.1
+7.2:BNF16 7.2:BNF17 7.2:SR1 7.2:SR2 7.2:SR3 7.2:SR4 7.2:GR1 7.2:GR2 7.2:GR3 7.2:GR4 7.2:GR5 7.2:GR6,excluded,,RESET including omitted arguments requires GS04 to GS08 or GS16 under Cor.1
+7.3:BNF18 7.3:SR1 7.3:GR1 7.3:GR2,excluded,,Cor.1 adds GS18 for explicit session close
+7.4:BNF19,excluded,,Parameter targets occur only in GS01 to GS03 and GS16 actions
+8.1:BNF20 8.1:SR1 8.1:SR2 8.1:GR1 8.1:GR2 8.1:GR3 8.1:GR4,excluded,,GT01 gates START. Procedure initiation under 9.1 GR1 does not synthesize START
+8.2:BNF21 8.2:BNF22 8.2:BNF23 8.2:BNF24 8.2:SR1 8.2:SR2 8.2:SR3,excluded,,GT01 gates START including its default modes. Explicit modes also require GT02
+8.3:BNF25 8.3:GR1,excluded,,GT01 gates explicit ROLLBACK and the associated external agent error
+8.3:GR2 8.3:GR3,required,query_semantics/host_rollback tap/004_session,Section 4.6.4 host rollback restores both graph registrations before the next request
+8.4:BNF26,excluded,,GT01 gates explicit COMMIT syntax
+8.4:GR1 8.4:GR2,required,query_semantics/host_commit tap/004_session tap/005_client query_minimum/host_recovery,Section 4.6.4 host commit and deferred violation restore identities and permit the next request on the same connection
+9.1:BNF27 9.1:SR1,excluded,,The general nested procedure form belongs to GP01 inline calls
+9.1:BNF28 9.1:BNF29 9.1:SR4 9.1:SR5,required,query_minimum/catalog query_semantics/query_blocks,Catalog procedures execute a linear block and reject a mixed block
+9.1:BNF30 9.1:BNF31 9.1:SR3 9.1:SR6,excluded,,Modifying data requires GD01 or an optional modifying procedure call under GP01 or GP04
+9.1:BNF32 9.1:BNF33 9.1:SR2 9.1:SR7,required,query_semantics/query_blocks query_semantics/program_scope query_semantics/program_reopen query_semantics/graph_resolution query_binding_tables/working_types,Nested and direct query blocks yield the same scalar result
+9.1:GR1,required,query_semantics/host_commit query_semantics/host_rollback tap/004_session query_semantics/program_scope,Procedure entry via an encompassing SQL transaction
+9.2:BNF34 9.2:BNF37 9.2:BNF38 9.2:SR1 9.2:SR3,required,query_minimum/catalog query_semantics/query_blocks,Single statement body for catalog operations and queries
+9.2:BNF35 9.2:BNF36 9.2:SR2 9.2:GR1,excluded,,GP17 gates the declaration block and its initialization
+9.2:BNF39 9.2:SR12 9.2:GR3,excluded,,GQ20 gates NEXT and all subsequent statements
+9.2:SR4,required,query_semantics/query_blocks query_minimum/catalog,Reject NEXT on either side of catalog DDL but allow multiple primitive DDL clauses
+9.2:SR5 9.2:SR6,excluded,,Focused forms including SELECT require GQ01 under 14.3 and 13.1
+9.2:SR7 9.2:SR8 9.2:SR9,required,query_semantics/query_blocks query_semantics/program_scope query_graph_ddl/catalog_open,The ambient block contains one statement with no NEXT and no mixed query forms
+9.2:SR10 9.2:SR11 9.2:SR13 9.2:GR2 9.2:GR4,required,query_semantics/query_blocks query_binding_tables/working_types query_graph_ddl/catalog_open query_semantics/program_scope query_graph_ddl/completion_order,Initial unit input reaches the first and only statement whose result is returned
+12.1:BNF54 12.1:BNF55 12.1:BNF56 12.1:SR1,required,query_minimum/catalog query_graph_ddl/catalog_open query_graph_ddl/catalog_sequences,GC04 and GG01 sequences with multiple primitive catalog statements
+12.1:SR2 12.1:SR3,required,query_graph_ddl/catalog_open query_binding_tables/working_types,Inspect unit input and unchanged output working descriptors and the empty result in the request parser
+12.1:SR4,required,query_graph_ddl/catalog_open query_binding_tables/working_types,Inspect unit input and unchanged output working descriptors and the empty result in the request parser
+12.1:GR1,required,query_graph_ddl/catalog_read_only,Host read-only transactions reject valid DDL with 25G03 after annotation
+12.1:GR2,required,query_graph_ddl/catalog_open query_graph_ddl/catalog_sequences,An open graph creation request returns no row
+12.2:BNF57 12.2:SR1 12.2:SR2 12.2:SR3 12.2:SR4 12.2:SR5 12.2:GR1 12.2:GR2 12.2:GR3 12.2:GR4,excluded,,GC01 gates schema creation
+12.3:BNF58 12.3:SR1 12.3:SR2 12.3:SR3 12.3:SR4 12.3:SR5 12.3:SR6 12.3:SR7 12.3:GR1 12.3:GR2,excluded,,GC01 gates schema removal
+12.4:BNF61 12.4:BNF62,excluded,,GG02 gates closed declarations and GG04 also gates LIKE
+12.4:BNF63,excluded,,GG05 gates creation from a graph source
+12.6:BNF65 12.6:BNF66 12.6:BNF67 12.6:SR1 12.6:SR2 12.6:SR3 12.6:SR4 12.6:SR5 12.6:SR6 12.6:SR7 12.6:GR1 12.6:GR2 12.6:GR3 12.6:GR4 12.6:GR5,excluded,,GG02 gates graph type creation. No type creation is synthesized for GG01 without GG05
+12.7:BNF68 12.7:SR1 12.7:SR2 12.7:SR3 12.7:SR4 12.7:SR5 12.7:SR6 12.7:GR1 12.7:GR2 12.7:GR3,excluded,,GG02 gates graph type removal and an open graph has no associated type to remove
+12.8:BNF69 12.8:SR1 12.8:SR2 12.8:SR3,excluded,,Catalog calls require GP01 inline or GP04 named procedures
+17.1:BNF289 17.1:BNF290 17.1:BNF292 17.1:BNF293 17.1:SR1 17.1:SR2 17.1:SR3 17.1:SR4,required,query_graph_ddl/catalog_open,The single root accepts absolute and predefined schema names
+17.1:BNF291,excluded,,The schema target production belongs only to GC01 create and drop
+17.1:BNF294 17.1:BNF296 17.1:SR5 17.1:SR6,required,query_graph_ddl/catalog_open query_graph_ddl/directory_boundary,Reject absolute directory chains and attempts to leave the single root with parent steps
+17.2:BNF297 17.2:BNF299,excluded,,Graph expressions including the 11.1 rewrite require GS01 GS17 GP11 GG04 GG05 GQ01 or GV60. GC04 uses the parent form
+17.2:BNF298 17.2:SR2,required,query_graph_ddl/catalog_open query_minimum/catalog query_graph_ddl/catalog_sequences,Resolve implicit and explicit parents of GC04 graph targets
+17.3:BNF300 17.3:SR1,excluded,,GG02 gates graph type references. The generated target in 12.4 GR4 uses the parent form instead
+17.3:BNF301 17.3:SR2,required,query_graph_ddl/private_type_targets,The private target in 12.4 GR4 is unbound and GG01 neither registers it nor changes existing graph types
+17.4:BNF302 17.4:BNF303 17.4:SR1 17.4:SR2,excluded,,Catalog table expressions need GS02 or GP08 or GV61. None is generated by open graph DDL
+17.5:BNF304 17.5:BNF305 17.5:SR1 17.5:SR2 17.5:SR3,excluded,,GP04 gates named procedure references
+17.6:BNF306 17.6:SR1 17.6:SR2 17.6:SR3 17.6:SR4 17.6:SR5,required,query_graph_ddl/catalog_open,Graph parents accept the root and reject object chains including missing first objects
+17.6:SR6,required,query_graph_ddl/private_type_targets,For nonempty paths the final object cannot be the schema required by GC04. Empty paths already resolve under SR5a
+17.7:BNF307 17.7:SR1 17.7:SR2 17.7:SR3 17.7:SR4 17.7:SR5,excluded,,GE08 gates substituted reference parameters
+17.8:BNF308 17.8:SR1 17.8:SR2 17.8:SR3 17.8:SR4 17.8:SR5,excluded,,GH01 gates external references

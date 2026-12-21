@@ -5,6 +5,7 @@
 \pset format unaligned
 \pset tuples_only on
 SET client_min_messages = warning;
+SET plpgsql.check_asserts = on;
 SET search_path = pg_catalog, gql;
 CREATE EXTENSION pg_gql;
 DO $$
@@ -55,6 +56,35 @@ BEGIN
     END;
 END;
 $$;
+-- Hand-encoded payloads test the production decoder independently of
+-- the encoder. Include both sides of every seven-bit length transition.
+DO $varint$
+DECLARE
+    smallest text;
+    largest text;
+    bad text;
+    prefix text;
+    decoded record;
+BEGIN
+    FOR n IN 1..9 LOOP
+        smallest := repeat('80', n - 1) || '01';
+        largest := repeat('ff', n - 1) || '7f';
+        SELECT * INTO STRICT decoded FROM gql._unpack_adjacency(
+            decode('5047413101' || smallest || largest, 'hex'));
+        ASSERT decoded.edge_id::bigint = 1::bigint << (7 * (n - 1));
+        ASSERT decoded.neighbor_id::bigint = (power(128::numeric, n) - 1)::bigint;
+        -- Stop before the terminator or encode a redundant zero high digit.
+        FOREACH bad IN ARRAY ARRAY[repeat('80', n), repeat('80', n) || '00'] LOOP
+            FOREACH prefix IN ARRAY ARRAY['50474131', '5047413101', '504741310101'] LOOP
+                BEGIN
+                    PERFORM FROM gql._unpack_adjacency(decode(prefix || bad, 'hex'));
+                    RAISE EXCEPTION 'accepted malformed varint: %', prefix || bad;
+                EXCEPTION WHEN invalid_binary_representation THEN NULL;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $varint$;
 DO $$
 BEGIN
     PERFORM gql.create_graph('adjacency_graph');

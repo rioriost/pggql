@@ -16,6 +16,11 @@ FROM unnest(ARRAY['1', '9223372036854775807', '0', '-1',
 SELECT input, (pg_input_error_info(input, 'gql.graphid')).sql_error_code
 FROM unnest(ARRAY['0', '-1', '9223372036854775808', 'invalid']) AS input;
 
+SELECT '0x7fff_ffff_ffff_ffff'::gql.graphid::bigint AS text_max,
+       '9223372036854775807'::bigint::gql.graphid::bigint AS cast_max;
+SELECT (pg_input_error_info('0xzz', 'gql.graphid')).sql_error_code AS parser_sqlstate,
+       (pg_input_error_info('-0x8000_0000_0000_0000', 'gql.graphid')).sql_error_code AS range_sqlstate,
+       pg_input_is_valid('0x1', 'gql.graphid') AS fresh_context;
 SELECT '0'::gql.graphid;
 SELECT (-1::bigint)::gql.graphid;
 SELECT '9223372036854775807'::bigint::gql.graphid;
@@ -65,6 +70,11 @@ CREATE TEMP TABLE graph_binary_ids (id gql.graphid);
 \copy graph_binary_ids FROM 'results/graphid.bin' (FORMAT binary)
 SELECT id FROM graph_binary_ids ORDER BY id;
 
+CREATE TEMP TABLE graph_wire_ids (id gql.graphid, companion gql.graphid);
+\copy (VALUES (1::bigint, 9223372036854775807::bigint), (72623859790382856::bigint, 4294967297::bigint)) TO 'results/graphid-wire.bin' (FORMAT binary)
+\copy graph_wire_ids FROM 'results/graphid-wire.bin' (FORMAT binary)
+SELECT id::bigint, companion::bigint FROM graph_wire_ids ORDER BY id;
+DROP TABLE graph_wire_ids;
 \copy (SELECT 0::bigint) TO 'results/graphid-invalid.bin' (FORMAT binary)
 \copy graph_binary_ids FROM 'results/graphid-invalid.bin' (FORMAT binary)
 \copy (SELECT (-1)::bigint) TO 'results/graphid-invalid.bin' (FORMAT binary)
@@ -82,6 +92,10 @@ RESET ROLE;
 REVOKE USAGE ON SCHEMA gql FROM pggql_graphid_reader;
 DROP ROLE pggql_graphid_reader;
 
+SELECT id::text, encode(gql.graphid_send(id), 'hex')
+FROM (VALUES ('1'::gql.graphid), ('72623859790382856'::gql.graphid),
+             ('9223372036854775807'::gql.graphid)) AS sample(id)
+ORDER BY id;
 DROP TABLE graph_ids, graph_hash_ids, graph_binary_ids, graph_partitioned_ids;
 RESET search_path;
 DROP EXTENSION pg_gql;

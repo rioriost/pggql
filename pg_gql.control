@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 
 comment = 'pggql ISO/IEC 39075:2024 GQL graph database extension'
-default_version = '1.0.1'
+default_version = '1.0.2-alpha1'
 module_pathname = '$libdir/pg_gql'
 relocatable = false
 schema = 'gql'

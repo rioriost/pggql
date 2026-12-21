@@ -996,6 +996,13 @@ BEGIN
             PERFORM set_config('pg_gql.enable_fixed_cycle_count', 'off', true);
             PERFORM set_config('pg_gql.enable_fixed_leaf_count', 'off', true);
         END IF;
+        -- A Closing source has one edge to its Terminal peer. A Closing target has two.
+        PERFORM set_config('client_min_messages', 'warning', true);
+        ASSERT (SELECT hits = 36864 FROM gql.query('fixed_aggregate_auto',
+                       replace(shared_cycle, '->(y) RETURN', '->(y:Closing) RETURN'), '{}', 1, 1)
+                AS q(hits bigint)),
+            'native short labels and directed endpoints preserve parallel-edge multiplicity';
+        PERFORM set_config('client_min_messages', 'debug1', true);
         ASSERT (SELECT hits = 99840 FROM gql.query('fixed_aggregate_auto', cycle, '{}', 1, 1) AS q(hits bigint)),
             'automatic cycle counting preserves closing-edge orientations and counts a self-loop once';
         ASSERT (SELECT hits = 59904 FROM gql.query('fixed_aggregate_auto', shared_cycle, '{}', 1, 1) AS q(hits bigint)),
@@ -1006,6 +1013,13 @@ BEGIN
                      AS q(bucket bigint, paths bigint, members bigint))
             = ARRAY[[0,15360,768],[1,15360,768],[NULL,7680,1536]]::bigint[],
             'automatic leaf aggregation preserves multiplicity and distinct counts';
+        PERFORM set_config('client_min_messages', 'warning', true);
+        ASSERT ARRAY(SELECT ARRAY[bucket, paths, members] FROM gql.query('fixed_aggregate_auto',
+                     replace(leaf, 'ORDER BY bucket', 'ORDER BY members ASC, bucket DESC NULLS FIRST LIMIT 1'))
+                     AS q(bucket bigint, paths bigint, members bigint))
+            = ARRAY[[1,15360,768]]::bigint[],
+            'a tied count uses the second sort key before paging';
+        PERFORM set_config('client_min_messages', 'debug1', true);
         ASSERT (SELECT hits = 13 FROM gql.query('fixed_aggregate_auto', replace(cycle, ':FIRST', ':RARE'))
                 AS q(hits bigint)), 'a selective edge label keeps the ordinary cycle plan';
         ASSERT (SELECT hits = 65 FROM gql.query('fixed_aggregate_auto', replace(cycle, '(a)', '(a:RareEndpoint)'))

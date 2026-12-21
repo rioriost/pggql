@@ -204,13 +204,19 @@ class Distribution(unittest.TestCase):
         files.extend(str(p) for p in Path("sql").glob("pg_gql--*.sql"))
         with tempfile.TemporaryDirectory() as work:
             artifact = Path(work) / "source.zip"
-            for mutation in ("clean", "missing", "old", "citation", "restricted"):
+            previous_migration = "sql/pg_gql--0.1.0--1.0.0.sql"
+            for mutation in ("clean", "missing", "missing_ancestor", "uninstalled",
+                             "old", "citation", "restricted"):
                 with ZipFile(artifact, "w") as z:
                     prefix = f"pggql-{version}/"
                     for name in files:
                         if mutation == "missing" and name.endswith(f"--{version}.sql"):
                             continue
+                        if mutation == "missing_ancestor" and name == previous_migration:
+                            continue
                         data = Path(name).read_bytes()
+                        if mutation == "uninstalled" and name == "Makefile.pgxs":
+                            data = data.replace(previous_migration.encode(), b"")
                         if mutation == "old" and name == "pg_gql.control":
                             data = data.replace(version.encode(), b"0.0.1")
                         if mutation == "citation" and name == "CITATION.cff":

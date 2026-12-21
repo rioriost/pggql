@@ -15,10 +15,10 @@ DECLARE
     decl constant text := 'CREATE GRAPH TYPE gt AS { NODE TYPE A LABEL A { x INT }, NODE TYPE B LABEL B { x %s } }';
     spelling text;
 BEGIN
-    FOREACH spelling IN ARRAY ARRAY['INTEGER','SIGNED INTEGER','INT32'] LOOP
+    FOREACH spelling IN ARRAY ARRAY['INTEGER','SIGNED INTEGER','INT32','INT(4)'] LOOP
         ASSERT NOT EXISTS (SELECT FROM gql.flag(format(decl, spelling)) WHERE feature_id = 'GG26'), spelling;
     END LOOP;
-    FOREACH spelling IN ARRAY ARRAY['INT NOT NULL','SMALLINT','INT(4)','STRING'] LOOP
+    FOREACH spelling IN ARRAY ARRAY['INT NOT NULL','SMALLINT','INT(10)','STRING'] LOOP
         ASSERT (SELECT count(*) = 1 AND min(character_position) = 80 FROM gql.flag(format(decl, spelling))
                 WHERE feature_id = 'GG26'), spelling;
     END LOOP;
@@ -54,6 +54,88 @@ BEGIN
             ASSERT SQLERRM LIKE '%implied by a key';
         END;
     END LOOP;
+END $$;
+
+-- §18.1 SR6–16. An explicit empty key is implied by every other key.
+-- Endpoint consistency compares resolved labels and property declarations.
+DO $$
+DECLARE
+    nodes constant text := '(a:A {p INT}), (ab:A&B {p INT NOT NULL}), (b:B), (c:A&C), ';
+    spelling text;
+BEGIN
+    FOREACH spelling IN ARRAY ARRAY[
+        '(a)-[:E =>]->(b), (ab)-[:E]->(b)',
+        '(ab)-[:E]->(b), (a)-[:E =>]->(b)',
+        '(a)-[:E =>]->(b), (b)<-[:E]-(ab)',
+        '(a)-[=> :E]->(b), (ab)-[:E]->(b)',
+        '(a)-[:E =>]->(b), (b)-[:E =>]->(a)',
+        '(a)-[:E]->(b), (b)-[:E]->(a)',
+        '(a)-[:E =>]->(b), (b)-[:F =>]->(a)',
+        'DIRECTED EDGE :E IMPLIES CONNECTING (a TO b), (ab)-[:E]->(b)'
+    ] LOOP
+        PERFORM gql.request('CREATE GRAPH type_ddl {' || nodes || spelling || '}');
+        PERFORM gql.request('DROP GRAPH type_ddl');
+    END LOOP;
+    FOREACH spelling IN ARRAY ARRAY[
+        '(a)-[:E =>]->(b), (c)-[:E]->(b)',
+        '(c)-[:E]->(b), (a)-[:E =>]->(b)',
+        '(ab)-[:E =>]->(b), (a)-[:E]->(b)',
+        '(a)-[:E =>]->(b), (b)-[:E]->(a)',
+        '(a)-[:E =>]->(b), (ab)-[:E]->(a)',
+        '(a)-[:E =>]->(b), (ab)-[:E]->()',
+        '(a)-[=> :E]->(b), (ab)-[:F]->(b)',
+        '(a)-[=> :E]->(b), (ab)-[=> :F]->(b)',
+        '(a)-[:E => {x INT NOT NULL}]->(b), (ab)-[:E {x INT}]->(b)',
+        'DIRECTED EDGE :E IMPLIES CONNECTING (a TO b), (c)-[:E]->(b)'
+    ] LOOP
+        BEGIN
+            PERFORM gql.request('CREATE GRAPH type_ddl {' || nodes || spelling || '}');
+            RAISE EXCEPTION 'invalid edge implication accepted %', spelling;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM LIKE '%endpoints implied by a key', SQLERRM;
+        END;
+    END LOOP;
+    FOREACH spelling IN ARRAY ARRAY[
+        '(=> :A), (:B)', '(:B), NODE => :A',
+        '(=> :A {x INT}), (:A&B)', '(=> :A), (=> :B)'
+    ] LOOP
+        BEGIN
+            PERFORM gql.request('CREATE GRAPH type_ddl {' || spelling || '}');
+            RAISE EXCEPTION 'invalid empty node key accepted %', spelling;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM LIKE '%implied by a key' OR SQLERRM LIKE '%empty GQL node type key', SQLERRM;
+        END;
+    END LOOP;
+    PERFORM gql.request('CREATE GRAPH type_ddl { (=> :A), (:A&B) }');
+    PERFORM gql.request('DROP GRAPH type_ddl');
+END $$;
+
+DO $$
+DECLARE
+    spelling text;
+BEGIN
+    FOREACH spelling IN ARRAY ARRAY[
+        '(a:A), (b:B), EDGE E (a)-[:E]->(b), (b)-[:E]->(a)',
+        '(a:A), (b:B), (a)-[:E =>]->(b), (b)-[:E]->(a)',
+        '(a:A), (b:B), (a)-[:E =>]->(b), (a)~[:E]~(b)',
+        '(a:A), (b:B), (a)~[:E =>]~(b), (a)~[:E]~(a)'
+    ] LOOP
+        BEGIN
+            PERFORM * FROM gql.request('RETURN CURRENT_GRAPH IS TYPED GRAPH {' || spelling || '} AS v') AS t(v BOOL);
+            RAISE EXCEPTION 'invalid graph constraint accepted %', spelling;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM LIKE '%endpoints implied by a key', SQLERRM;
+        END;
+    END LOOP;
+END $$;
+
+-- Undirected endpoint correspondence also permits the swapped pair.
+DO $$
+BEGIN
+    PERFORM gql.request('CREATE GRAPH type_ddl ANY');
+    ASSERT (SELECT v FROM gql.request('USE type_ddl RETURN CURRENT_GRAPH IS TYPED GRAPH {
+        (a:A), (ab:A&B), (b:B), (a)~[:E =>]~(b), (b)~[:E]~(ab) } AS v') AS t(v boolean));
+    PERFORM gql.request('DROP GRAPH type_ddl');
 END $$;
 
 -- §4.12, §4.14 and §22.20. Equal SQL numbers can have different static base types.
@@ -105,7 +187,7 @@ BEGIN
         ('CASE WHEN FALSE THEN 1 / 0 ELSE TRUE END IS TYPED BOOL'),
         ('CASE WHEN FALSE THEN 1 ELSE ''a'' END IS TYPED STRING'),
         ('CASE 1 WHEN 2 THEN 2 ELSE FALSE END IS TYPED BOOL'),
-        ('COALESCE(1, TRUE, 1e0) IS TYPED FLOAT'),
+        ('COALESCE(1, TRUE, 1e0) IS TYPED INT'),
         ('EXISTS { (x:X) WHERE x.f IS TYPED FLOAT }')
     LOOP
         SELECT ok INTO STRICT v FROM gql.request('MATCH (p:X) RETURN ' || expr || ' AS ok') AS t(ok boolean);
@@ -182,7 +264,7 @@ DECLARE
 BEGIN
     FOR expr IN VALUES
         ('(CASE WHEN TRUE THEN 1 ELSE ''a'' END) IS TYPED INT'),
-        ('COALESCE(1, TRUE, 1e0) IS TYPED FLOAT'), ('COALESCE(1, TRUE) IS TYPED INT'),
+        ('COALESCE(1, TRUE, 1e0) IS TYPED INT'), ('COALESCE(1, TRUE) IS TYPED INT'),
         ('CASE 1 WHEN 2 THEN 2 ELSE FALSE END IS TYPED BOOL'),
         ('[1,2] IS NOT TYPED LIST<INT>[1]'), ('[1,''a''] IS NOT TYPED LIST<INT>'),
         ('{a:1e0} IS TYPED RECORD {a FLOAT NOT NULL}'), ('[1+2,1e0] IS TYPED FLOAT ARRAY'),
@@ -223,6 +305,213 @@ BEGIN
     END LOOP;
 END $body$;
 -- The GQL session offset, not the PostgreSQL setting, determines the instant.
+-- §§4.4.5 and 19.3. Neither identity nor duplicate elimination models
+-- predicate equality when one or more operands contain unknown values.
+DO $value_identity$
+DECLARE
+    q text;
+    op text;
+    b boolean;
+    r record;
+BEGIN
+    FOREACH q IN ARRAY ARRAY['NULL','UNKNOWN','FALSE','1','1e0','''x''','[]','{}',
+                             '[NULL]','{a:NULL}','DATE ''2025-05-04'''] LOOP
+        FOREACH op IN ARRAY ARRAY['=','<>'] LOOP
+            SELECT * INTO STRICT r FROM gql.request(format(
+                'RETURN NULL %1$s %2$s AS a,%2$s %1$s NULL AS b',op,q)) AS t(a boolean,b boolean);
+            ASSERT r.a IS NULL AND r.b IS NULL,q;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        '[NULL]=[NULL]', '[NULL]<>[NULL]', '[1,NULL]=[1,2]',
+        '{a:NULL,b:5}={b:5,a:NULL}', '{a:NULL}<>RECORD {a:1}',
+        '{a:[{x:1,y:NULL}]}={a:[{y:NULL,x:1}]}', '[NULL]=[[1,2]]',
+        'NULL=NULL', 'UNKNOWN<>FALSE'
+    ] LOOP
+        SELECT v INTO STRICT b FROM gql.request('RETURN '||q||' AS v') AS t(v boolean);
+        ASSERT b IS NULL,q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        '[]=[]', '{}={}', '[1,2]<>[2,1]', '[NULL]<>[]', '[NULL,1]<>[NULL,2]',
+        '[1,NULL]<>[2,NULL]', '{a:1,b:NULL}<>{b:NULL,a:2}',
+        '[{a:1,b:FALSE}]=[{b:FALSE,a:1e0}]',
+        'CASE [NULL] WHEN [NULL] THEN FALSE ELSE TRUE END',
+        'NULLIF([NULL],[NULL]) IS NOT NULL','UNKNOWN IS NULL'
+    ] LOOP
+        SELECT v INTO STRICT b FROM gql.request('RETURN '||q||' AS v') AS t(v boolean);
+        ASSERT b,q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        '{a:1}={b:1}', '{a:1,b:2}={a:1}', '{a:1}={a:TRUE}',
+        '[{a:1}]=[{b:1}]', '[1]=[TRUE,NULL]', '[1]<>{a:1}', 'NULLIF({a:1},{b:1}) IS NULL'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request('RETURN '||q||' AS v LIMIT 0') AS t(v boolean);
+            RAISE EXCEPTION 'incompatible operands accepted for %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+    -- §22.11. Numeric equality alone cannot identify a stored value's family.
+    SELECT * INTO STRICT r FROM gql.request('MATCH (p:X) RETURN p.i=p.z AS a,
+        p.f=1 AS b,p.f IS TYPED FLOAT AS c,p.f IS NOT TYPED INT AS d,
+        p.i IS TYPED INT AS e,p.i IS NOT TYPED FLOAT AS f,p.m=p.m AS g,
+        p.absent<>p.b AS h,p<>NULL AS j,NULL=p AS k')
+        AS t(a bool,b bool,c bool,d bool,e bool,f bool,g bool,h bool,j bool,k bool);
+    ASSERT r.a AND r.b AND r.c AND r.d AND r.e AND r.f;
+    ASSERT r.g IS NULL AND r.h IS NULL AND r.j IS NULL AND r.k IS NULL;
+END $value_identity$;
+
+-- §§19.3 and 20.7. The NULL branch of NULLIF cannot hide the
+-- declared type of its first argument, even in a skipped comparison.
+DO $nested_nullif_components$
+DECLARE
+    src text;
+    rhs text;
+    val text;
+    q text;
+    prefix constant text := 'MATCH (n:X) RETURN ';
+BEGIN
+    FOREACH src IN ARRAY ARRAY['[1]','{x:1}','{y:1}'] LOOP
+        FOREACH rhs IN ARRAY ARRAY[src,'n.i','n.m','n.b'] LOOP
+            FOREACH val IN ARRAY ARRAY[
+                'NULLIF('||src||','||rhs||')',
+                'CASE WHEN '||src||'='||rhs||' THEN NULL ELSE '||src||' END'
+            ] LOOP
+                -- §24.3. Only the explicit equality requires GA04.
+                q := prefix||val||'=1 AS v';
+                ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')
+                       =ARRAY[position('=1 AS v' IN q)],q;
+                q := prefix||'NULLIF('||val||',1) IS NULL AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v boolean);
+                    RAISE EXCEPTION 'accepted incompatible NULLIF operands in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    ASSERT SQLERRM='GQL comparison operands have incompatible component types',q;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN NULLIF(1,NULLIF([1],[1])) IS NULL',
+        'RETURN CASE NULLIF([1],[1]) WHEN 1 THEN TRUE ELSE FALSE END',
+        'RETURN CASE 1 WHEN NULLIF([1],[1]) THEN TRUE ELSE FALSE END',
+        'RETURN CASE WHEN TRUE THEN TRUE ELSE NULLIF([1],[1])<1 END',
+        'RETURN CASE WHEN TRUE THEN NULLIF([1],[1]) END=1',
+        'RETURN 1<>COALESCE(NULLIF([1],[1]),NULL)',
+        'RETURN NULLIF(NULLIF([{a:1}],[{a:1}]),NULL)=[{b:1}]',
+        'RETURN [1] AS a NEXT RETURN NULLIF(a,a)=1',
+        'RETURN NULLIF({x:1},{x:1}) AS a NEXT RETURN NULLIF(a,a)=1'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q||' AS v LIMIT 0') t(v boolean);
+            RAISE EXCEPTION 'accepted incompatible nested result types in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM='GQL comparison operands have incompatible component types',q;
+        END;
+    END LOOP;
+    -- A comparison argument, selector or condition is never a result.
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN NULLIF(NULLIF(NULL,[1]),1) IS NULL',
+        'RETURN COALESCE(NULLIF(NULL,[1]),1)=1',
+        'RETURN CASE [1] WHEN [1] THEN 7 END=7',
+        'RETURN CASE WHEN NULLIF([1],[1]) IS NULL THEN 1 ELSE 2 END=1',
+        'RETURN NULLIF(NULLIF([1],[2]),NULLIF([1],[2])) IS NULL',
+        'RETURN NULLIF([NULL],[NULL]) IS NOT NULL',
+        'RETURN NULLIF({x:1},{x:2})={x:1}',
+        'RETURN [1] AS a NEXT RETURN NULLIF(a,[2])=[1]',
+        'RETURN NULLIF(NULLIF(1,1),2) IS NULL',
+        'RETURN NULLIF(NULLIF(1,2),3)=1'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q||' AS v') WHERE feature_id='GA04'),q;
+        ASSERT (SELECT v FROM gql.request(q||' AS v') t(v boolean)),q;
+    END LOOP;
+END $nested_nullif_components$;
+
+-- §§19.3, 22.11 and 22.20. Compare the value after type selection,
+-- keeping the original numeric family for type tests and the shortest
+-- round-tripping decimal only for output. 0.1 is not a binary fraction.
+DO $numeric_components$
+DECLARE
+    q text;
+    r record;
+BEGIN
+    FOREACH q IN ARRAY ARRAY[
+        '0.1e0<>0.1', '[0.1e0]<>[0.1]', '{x:0.1}<>{x:0.1e0}',
+        '[0.1e0]=[0.1000000000000000055511151231257827021181583404541015625]',
+        '[1e0]=[1]', '[1e0] IS NOT TYPED INT LIST', '[0.1e0]=[0.1e0]',
+        '[0.1e0,1]<>[0.1,1]', '[0.1,1e0]=[0.1e0,1e0]',
+        '[{x:[0.1e0]}]<>[{x:[0.1]}]', '{x:[0.1e0,NULL]}<>{x:[0.1,NULL]}',
+        'CASE [0.1e0] WHEN [0.1] THEN FALSE WHEN [0.1e0] THEN TRUE END',
+        'CASE [0.1] WHEN [0.1e0] THEN FALSE ELSE TRUE END',
+        'COALESCE(NULL,[0.1e0])<>[0.1]', '(CASE WHEN TRUE THEN [0.1e0] END)<>[0.1]',
+        'NULLIF([0.1e0],[0.1]) IS NOT NULL', 'NULLIF([0.1],[0.1e0]) IS NOT NULL',
+        'NULLIF([0.1e0],[0.1]) IS TYPED FLOAT LIST NOT NULL',
+        'NULLIF([0.1e0],[0.1]) IS NOT TYPED INT LIST',
+        'NULLIF([0.1e0],[0.1e0]) IS NOT TYPED FLOAT LIST NOT NULL',
+        'NULLIF(NULLIF([0.1e0],[1]),[0.1]) IS NOT NULL',
+        'NULLIF(NULLIF([0.1e0],[1]),[0.1e0]) IS NULL',
+        'CASE NULLIF([0.1e0],[1]) WHEN [0.1] THEN FALSE ELSE TRUE END',
+        'NULLIF(COALESCE(NULLIF([0.1e0],[1]),[1]),[0.1]) IS NOT NULL',
+        'NULLIF(CASE WHEN TRUE THEN NULLIF([0.1e0],[1]) END,[0.1]) IS NOT NULL',
+        'CASE COALESCE(NULLIF([0.1e0],[1]),[1]) WHEN [0.1e0] THEN TRUE END',
+        'COALESCE(NULLIF([0.1e0],[1]),[1]) IS TYPED LIST<FLOAT>',
+        'NULLIF({x:1e0},{x:0}) IS NOT TYPED RECORD{x INT}',
+        'NULLIF([],[]) IS NULL','NULLIF([],[1])=[]','NULLIF({},{}) IS NULL'
+    ] LOOP
+        ASSERT (SELECT v FROM gql.request('RETURN '||q||' AS v') AS t(v boolean)), q;
+    END LOOP;
+    SELECT * INTO STRICT r FROM gql.request('MATCH (p:X) RETURN
+        [p.tiny]<>[0.1] AS a,[p.tiny]=[0.1e0] AS b,
+        {f:p.tiny,x:p.b}<>{x:TRUE,f:0.1} AS c,
+        CASE [p.tiny] WHEN [0.1] THEN FALSE ELSE TRUE END AS d,
+        NULLIF([p.tiny],[0.1]) IS NOT NULL AS e')
+        AS t(a boolean,b boolean,c boolean,d boolean,e boolean);
+    ASSERT r.a AND r.b AND r.c AND r.d AND r.e;
+    SELECT * INTO STRICT r FROM gql.request('LET v TYPED RECORD {x FLOAT32}={x:0.1}
+        RETURN v<>{x:0.10000000149011612} AS a,
+        v={x:0.100000001490116119384765625} AS b,
+        NULLIF(v,{x:0.10000000149011612}) IS NOT NULL AS c')
+        AS t(a boolean,b boolean,c boolean);
+    ASSERT r.a AND r.b AND r.c;
+    SELECT * INTO STRICT r FROM gql.request('RETURN [0.1e0] AS a,
+        NULLIF([0.1e0],[0.1]) AS b,
+        NULLIF(COALESCE(NULL,[0.1e0]),[0.1]) AS c,
+        NULLIF(CASE WHEN TRUE THEN [0.1e0] END,[0.1]) AS d')
+        AS t(a jsonb,b jsonb,c jsonb,d jsonb);
+    ASSERT r.a='[0.1]'::jsonb AND r.b=r.a AND r.c=r.a AND r.d=r.a;
+END $numeric_components$;
+
+DO $record_sites$
+DECLARE
+    q text;
+    item record;
+BEGIN
+    FOREACH q IN ARRAY ARRAY['NULL','NULL NOT NULL','NOTHING'] LOOP
+        BEGIN
+            PERFORM gql.request('CREATE GRAPH type_immaterial { NODE TYPE X LABEL X { x '||q||' } }');
+            RAISE EXCEPTION 'immaterial property type accepted for %',q;
+        EXCEPTION WHEN feature_not_supported THEN NULL;
+        END;
+    END LOOP;
+    ASSERT (SELECT v FROM gql.request('LET x TYPED RECORD {a INT,b FLOAT} = {b:1.0,a:1}
+        RETURN x.a=1 AND x.b IS TYPED FLOAT AS v') AS t(v boolean));
+    ASSERT (SELECT v FROM gql.request('LET x TYPED RECORD {a INT,b FLOAT} = {b:NULL,a:1}
+        RETURN x.a=1 AND x.b IS NULL AS v') AS t(v boolean));
+    FOR item IN SELECT * FROM (VALUES
+        ('{b:1,c:1}','42000'), ('{b:1}','42000'), ('{a:1,b:1,c:1}','42000'),
+        ('{a:TRUE,b:1}','42000'), ('{a:NULL,b:1}','22004'), ('{a:128,b:1}','22003')
+    ) AS items(value,code) LOOP
+        BEGIN
+            PERFORM FROM gql.request('LET x TYPED RECORD {a INT8 NOT NULL,b FLOAT} = '||
+                item.value||' RETURN x.a IS NULL AS v') AS t(v boolean);
+            RAISE EXCEPTION 'invalid record assignment accepted for %',item.value;
+        EXCEPTION WHEN OTHERS THEN
+            ASSERT SQLSTATE=item.code, item.value||' raised '||SQLSTATE;
+        END;
+    END LOOP;
+END $record_sites$;
+
 SET TIME ZONE 'America/Los_Angeles';
 SELECT gql.request('SESSION SET TIME ZONE ''+09:30''');
 DO $$

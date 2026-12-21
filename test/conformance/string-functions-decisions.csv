@@ -1,0 +1,16 @@
+rules,verdict,basis
+20.22:BNF527 20.22:BNF528 20.22:BNF531,pass,parse_character_function accepts both character length spellings. A byte string is not a character primary
+20.22:SR1 20.22:GR1,pass,scalar_operator_type returns INT4OID under ID068. SQL and framed paths count code points including combining marks and embedded zero and propagate NULL
+20.23:BNF552 20.23:BNF553 20.23:BNF554 20.23:BNF555,pass,parse_scalar_expr recognizes character primaries and chained or parenthesized concatenation. Mixed static byte and character operands are rejected
+20.23:SR1,pass,In the selected profile the literal and open string carriers have bounds zero to IL013. Concatenation retains that range by IL009 and the IL013 cap. Declaring fixed strings for operands requires additional features such as GA05 or GQ09
+20.23:SR2,pass,check_string_operand and resolve_string_family reject incompatible known types before scanning. Dynamic property inputs require a character value when reached
+20.23:GR1,pass,SQL and framed concatenation propagate null for missing operands at either end and inside chains
+20.23:GR2,pass,NFC inputs recompose across boundaries including Hangul and embedded-zero segments. IW017 preserves other sequences. At IL013 excess spaces are discarded but a nonspace raises 22001
+20.24:BNF559 20.24:BNF560 20.24:BNF571,pass,LEFT and RIGHT accept numeric expressions including fractional and computed lengths. Invalid static length types fail even on empty inputs
+20.24:BNF561 20.24:BNF562 20.24:BNF563 20.24:BNF565 20.24:BNF566,pass,parse_character_function accepts both folds and simple TRIM. It distinguishes implicit space removal from GF06 forms and rejects bare FROM in character TRIM
+20.24:BNF569 20.24:BNF570,pass,All four normalization names and the omitted form are checked against exact code-point sequences
+20.24:SR1 20.24:SR2 20.24:SR3 20.24:SR5,pass,scalar_operator_type retains the ordinary or framed string domain for character operations in the selected profile. Simple TRIM uses both ends and a space. NORMALIZE defaults to NFC. The result_sites probe checks logical string types across U+0000 and NEXT and nullable auxiliary operands.
+20.24:GR1,pass,string_slice_count propagates the negative length error 22011 after the null guard. Empty and clipped results use UTF8 character boundaries. For fractional lengths the implementation keeps complete positions within the requested length
+20.24:GR2,pass,Normalization handles all four forms and null inputs. Segmentation at U+0000 prevents cross-boundary composition and exceeding IL013 raises 22001 even for excess spaces
+20.24:GR3,pass,map_utf8_case handles titlecase and expanding Unicode mappings. NFC input triggers recomposition. Tests distinguish allowed excess spaces from nonspace overflow and include null and embedded zero
+20.24:GR4,pass,Simple TRIM removes only U+0020 on both ends including all-space and empty input. It preserves tab and other whitespace and returns null on null input

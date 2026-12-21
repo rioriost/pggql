@@ -1,0 +1,691 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Check the ISO ledger without requiring the licensed ISO documents or a database."""
+
+from collections import Counter
+from pathlib import Path
+import re
+import runpy
+import sys
+import unittest
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import iso_coverage as iso
+
+
+class InventoryTests(unittest.TestCase):
+    def test_leftmost_replay(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        derives = indexer["derives"]
+        replay = indexer["replay_derivation"]
+        node = indexer["Derivation"]
+        first, last = ("token", "A"), ("token", "B")
+        rules = {"GQL-program": [("prefix", "suffix")],
+                 "prefix": [(), ("prefix", first)],
+                 "suffix": [(last,)]}
+        for source, expected in (("B", True), ("A A B", True), ("A B A", False), ("A", False)):
+            with self.subTest(source=source):
+                self.assertEqual(derives(rules, source), expected)
+        prefix = node("prefix", (), ())
+        suffix = node("suffix", (last,), ())
+        heading = ("prefix", "suffix")
+        correct = node("GQL-program", heading, (prefix, suffix))
+        self.assertEqual(list(replay(rules, "GQL-program", correct)), [last])
+        for altered in (node("GQL-program", heading, (suffix, prefix)),
+                        node("GQL-program", heading, (prefix,)),
+                        node("GQL-program", heading, (prefix, suffix, suffix)),
+                        node("GQL-program", ("extra",), (prefix, suffix))):
+            with self.subTest(derivation=altered), self.assertRaises(ValueError):
+                list(replay(rules, "GQL-program", altered))
+
+    def test_immediate_children(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        arities = indexer["immediate_arities"]
+        for body, expected in [
+                ("<kw/>", {0}),
+                ("<kw/><group><BNF/></group>", {1}),
+                ("<alt><BNF/></alt><alt><kw/><BNF/></alt>", {1}),
+                ("<opt><BNF/></opt>", {0, 1}),
+                ("<opt><BNF/><BNF/></opt>", {0, 2}),
+                ("<BNF/><repeat/>", {1, 2}),
+                ("<opt><BNF/></opt><repeat/>", {0, 1, 2}),
+                ("<alt><BNF/></alt><alt><seeTheRules/></alt>", None)]:
+            self.assertEqual(arities(ET.fromstring("<rhs>" + body + "</rhs>")), expected, body)
+        with self.assertRaises(ValueError):
+            arities(ET.fromstring("<rhs><repeat/></rhs>"))
+        rules = iso.index()
+        iso.evidence(rules)
+        inventory = list(iso.site_candidates(rules))
+        self.assertEqual(len(inventory), 814)
+        self.assertEqual(Counter(r[3] for r in inventory), dict(unary=330, opaque=23, other=461))
+        self.assertEqual(Counter(r[3] for r in inventory if r[1] == "required"),
+                         dict(unary=124, opaque=18, other=185))
+        for key in ("18.9:BNF387", "18.9:BNF395", "18.9:BNF397", "18.9:BNF398",
+                    "18.9:BNF400", "21.3:BNF768", "21.3:BNF770"):
+            self.assertEqual(rules[key].scope, "excluded", key)
+        for key in ("18.9:SR3", "18.9:SR60", "18.9:SR61", "18.9:SR63", "18.9:SR64",
+                    "18.9:GR11", "18.9:GR13"):
+            self.assertEqual(rules[key].scope, "required", key)
+            self.assertIn("query_graph_ddl/open_identity", rules[key].tests.split())
+        for key, _, counts, _ in inventory:
+            if key in ("17.1:BNF295", "18.9:BNF413"):
+                self.assertEqual(counts, "2")
+
+    def test_site_probe_links(self):
+        rules = iso.index()
+        iso.evidence(rules)
+        declarations = iso.site_overrides(rules)
+        probes = list(iso.site_probes(rules, declarations))
+        self.assertEqual(len(probes), 115)
+        self.assertFalse(any(hit for _, _, hit in probes))
+        self.assertEqual(len({probe.partition("=")[0] for _, probe, _ in probes}), 91)
+        row = dict(source="14.1:SR2", part="-", path="96", block="output_sites")
+        for bad in ([], [row, row], [dict(row, part="a")], [dict(row, path="101")],
+                    [dict(row, block="return_rows")], [dict(row, block="table_rows")],
+                    [dict(row, block="query_binding_tables/output_sites")],
+                    [dict(row, block="query_minimum/../output_sites")]):
+            with self.subTest(rows=bad), self.assertRaises(ValueError):
+                list(iso.site_probes(rules, declarations, bad))
+        before = {k: r.verdict for k, r in rules.items()}
+        passed = {t if t.startswith("tap/") else t.partition("/")[0]
+                  for r in rules.values() for t in r.tests.split()}
+        iso.evaluate(rules, passed, True)
+        sites = {s["key"]: s for s in iso.site_review(rules)}
+        self.assertEqual({key for key, r in sites.items() if r["runtime"] == "sampled"},
+                         {"6:BNF1", "9.1:BNF32", "9.2:BNF34", "9.2:BNF38", "12.1:BNF54",
+                          "14.1:BNF96", "14.2:BNF97", "14.3:BNF101", "14.3:BNF109",
+                          "14.4:BNF111", "14.9:BNF126", "14.10:BNF127", "14.11:BNF128",
+                          "16.17:BNF281", "16.17:BNF283", "19.1:BNF417", "20.1:BNF443",
+                          "16.16:BNF280", "14.11:BNF131", "16.3:BNF152", "20.3:BNF459",
+                          "20.4:BNF460", "20.7:BNF465", "20.9:BNF479", "20.11:BNF488",
+                          "20.12:BNF490", "20.20:BNF515", "20.20:BNF522", "20.21:BNF523",
+                          "20.21:BNF524", "20.21:BNF525", "20.22:BNF528", "20.23:BNF554",
+                          "20.24:BNF560", "20.24:BNF561", "20.24:BNF563", "20.24:BNF569",
+                          "21.2:BNF631", "21.2:BNF632", "21.2:BNF665", "21.2:BNF677",
+                          "21.2:BNF701"})
+        self.assertEqual(set(sites["20.9:BNF479"]["probes"].split()),
+                         {f"20.9:{part}@479=query_minimum/result_sites"
+                          for part in ("SR7/b", "SR8/c", "SR8/d")})
+        self.assertEqual(set(sites["9.1:BNF32"]["probes"].split()),
+                         {"9.1:SR2/-@32=query_binding_tables/working_types",
+                          "14.3:SR3/-@101/107/32=query_minimum/linear_sites",
+                          "14.3:SR4/-@101/107/32=query_minimum/linear_sites"})
+        self.assertIn("16.17:SR5/e@281/282/283=query_binding_tables/page_bindings",
+                      sites["16.17:BNF283"]["probes"])
+        for site, paths in {
+            "6:BNF1": ("6:SR9/-@1", "6:SR10/-@1"),
+            "9.2:BNF34": ("9.2:SR13/-@34",),
+            "9.2:BNF38": ("9.2:SR10/b@34/37/38", "9.2:SR11/-@34/37/38"),
+            "12.1:BNF54": ("12.1:SR2/-@54", "12.1:SR3/-@54", "12.1:SR4/-@54"),
+        }.items():
+            self.assertEqual(set(sites[site]["probes"].split()),
+                             {f"{path}=query_binding_tables/working_types" for path in paths})
+        self.assertEqual(set(sites["14.11:BNF131"]["probes"].split()),
+                         {f"14.11:SR10/b.{part}@128/129/130/131=query_binding_tables/return_rows"
+                          for part in ("i", "ii")})
+        self.assertEqual(set(sites["16.16:BNF280"]["probes"].split()),
+                         {f"14.9:SR{n}/-@126/280=query_binding_tables/{block}"
+                          for n in (4, 5) for block in ("working_types", "return_rows", "page_bindings")} |
+                         {"16.16:SR3/-@280=query_binding_tables/page_bindings"})
+        self.assertEqual(sites["16.17:BNF281"]["probes"],
+                         "16.17:SR7/-@281=query_binding_tables/page_bindings")
+        self.assertIn("14.2:SR9/-@97/100/101=query_minimum/child_sites", sites["14.3:BNF101"]["probes"])
+        self.assertIn("14.3:SR4/-@101/107/127=query_minimum/linear_sites", sites["14.10:BNF127"]["probes"])
+        elements = [f"152/156/162/163/191/194/196/199/200/{step}/202/206"
+                    for step in ("201", "211/212/213", "211/212/215", "211/212/219")]
+        for key, paths in {
+            "19.1:BNF417": ["152/156/166/417", *(f"{e}/207/417" for e in elements)],
+            "20.1:BNF443": [f"{e}/208/209/210/443" for e in elements],
+        }.items():
+            self.assertEqual(set(sites[key]["probes"].split()),
+                             {f"16.3:SR25/{part}@{path}=query_minimum/pattern_sites"
+                              for part in ("a", "b") for path in paths})
+        self.assertEqual(sites["16.17:BNF283"]["runtime"], "sampled")
+        self.assertIn("14.1:SR2/-@96=query_binding_tables/output_sites", sites["14.1:BNF96"]["probes"])
+        self.assertEqual(rules["16.17:SR5"].result, "partial")
+        self.assertEqual(before, {k: r.verdict for k, r in rules.items()})
+        iso.evaluate(rules, None, False)
+        self.assertTrue(all(s["runtime"] == "unverified" for s in iso.site_review(rules)))
+
+    def test_site_routes(self):
+        grammar = ET.fromstring('<grammar><rule name="a"><rhs><BNF name="c"/></rhs></rule>'
+                                '<rule name="b"><rhs><BNF name="c"/><BNF name="c"/></rhs></rule>'
+                                '<rule name="c"><rhs><kw/></rhs></rule></grammar>')
+        required = {"1": "unary", "2": "other", "3": "other"}
+        declaration = dict(kind="case", slots="it", source="test", path="2/3")
+        hits = [("3", "input", "1/3=probe", True), ("1", "output", "1/3=probe", False)]
+        self.assertEqual(list(iso.site_routes(grammar, required, [declaration], hits)), [
+            ("1", "3", "input", 1, "sampled", "", "probe"),
+            ("1", "3", "output", 1, "unverified", "", "probe"),
+            ("2", "3", "input", 2, "override", "test", "")])
+        self.assertEqual(len(list(iso.site_routes(grammar, {"2": "other", "3": "other"}, [], []))), 1)
+        for path in ["1/2", "2/3"]:
+            with self.assertRaises(ValueError):
+                list(iso.site_routes(grammar, required, [declaration], [("3", "input", path+"=probe", True)]))
+        with self.assertRaises(ValueError):
+            list(iso.site_routes(grammar, required, [dict(declaration, path="1/2/3")], []))
+
+    def test_site_defaults(self):
+        rules = iso.index()
+        iso.evidence(rules)
+        declarations = iso.site_overrides(rules)
+        defaults = list(iso.site_defaults(rules, declarations))
+        self.assertEqual(len(defaults), 41)
+        self.assertFalse(any(hit for _, _, _, hit in defaults))
+        row = dict(outer="100", inner="101", direction="output", absent="-",
+                   block="query_minimum/inherited_sites", review="primary")
+        for bad in ([], [row, row], [dict(row, outer="97")], [dict(row, inner="0")],
+                    [dict(row, outer="127", inner="126", direction="input")],
+                    [dict(row, outer="101", inner="107")], [dict(row, direction="input")],
+                    [dict(row, block="query_minimum/child_sites", review="")],
+                    [dict(row, absent="ot or")], [dict(row, absent="result")], [dict(row, absent="or or")],
+                    [dict(row, absent="ir")], [dict(row, outer="96", inner="97", direction="input", absent="ot")],
+                    [dict(row, direction="inputs")], [dict(row, block="query_minimum/aggregate_contexts")]):
+            with self.subTest(rows=bad), self.assertRaises(ValueError):
+                list(iso.site_defaults(rules, declarations, bad))
+        passed = {t if t.startswith("tap/") else t.partition("/")[0]
+                  for r in rules.values() for t in r.tests.split()}
+        iso.evaluate(rules, passed, True)
+        sites = {s["key"]: s for s in iso.site_review(rules)}
+        self.assertEqual({k for k, r in sites.items() if r["inheritance_runtime"] == "sampled"},
+                         {"16.17:BNF281", "16.17:BNF282",
+                          "9.1:BNF28", "9.1:BNF29", "9.1:BNF33", "14.4:BNF112", "14.4:BNF113",
+                          "16.3:BNF152", "16.4:BNF156",
+                          "9.2:BNF38", "12.1:BNF54", "14.1:BNF96", "14.3:BNF107", "14.3:BNF108",
+                          "14.2:BNF97", "14.2:BNF100", "14.3:BNF109", "14.3:BNF110",
+                          "14.4:BNF111", "14.9:BNF126", "14.11:BNF129", "14.11:BNF130",
+                          "19.1:BNF417", "19.2:BNF418", "19.5:BNF424", "20.20:BNF520",
+                          "20.1:BNF451", "20.1:BNF443", "20.20:BNF515"})
+        self.assertEqual(set(sites["9.1:BNF28"]["inherited_outputs"].split()),
+                         {"28/29=query_minimum/statement_sites", "28/33=query_minimum/statement_sites"})
+        for slot in ("inherited_inputs", "inherited_outputs"):
+            self.assertIn("query_minimum/simple_match_sites", sites["14.4:BNF112"][slot])
+        self.assertIn("32/33=query_minimum/nested_optional_sites", sites["9.1:BNF33"]["inherited_inputs"])
+        self.assertEqual(sites["14.4:BNF113"]["inherited_inputs"], "111/113=query_minimum/nested_optional_sites")
+        self.assertEqual(sites["14.4:BNF113"]["inherited_outputs"], "")
+        self.assertIn("283/451=query_minimum/sort_inheritance", sites["20.1:BNF451"]["inherited_inputs"])
+        primary = sites["14.2:BNF100"]
+        self.assertEqual(primary["inherited_inputs"], "97/100=query_minimum/inherited_sites")
+        self.assertEqual(primary["inherited_outputs"], "100/101=query_minimum/inherited_sites")
+        self.assertEqual(primary["runtime"], "unverified")
+        self.assertEqual(len(sites["14.3:BNF110"]["inherited_outputs"].split()), 2)
+        self.assertEqual(sites["19.2:BNF418"]["inherited_outputs"],
+                         "418/424=query_minimum/predicate_inheritance")
+        rules["4.8.1:D10"].observed = False
+        sites = {s["key"]: s for s in iso.site_review(rules)}
+        self.assertEqual(sites["19.2:BNF418"]["inheritance_runtime"], "unverified")
+        self.assertEqual(sites["19.1:BNF417"]["inheritance_runtime"], "sampled")
+        rules["4.8.1:D10"].observed = True
+        for n in (6, 8):
+            rules[f"4.8.1:D{n}"].observed = False
+            checks = {r["key"]: r for r in iso.site_review(rules)}
+            self.assertEqual(checks["20.1:BNF443"]["inheritance_runtime"], "unverified")
+            self.assertEqual(checks["14.2:BNF100"]["inheritance_runtime"], "sampled")
+            rules[f"4.8.1:D{n}"].observed = True
+        rules["4.8.1:D7"].observed = False
+        sites = {s["key"]: s for s in iso.site_review(rules)}
+        self.assertEqual(sites["14.2:BNF100"]["inheritance_runtime"], "unverified")
+        self.assertEqual(sites["14.2:BNF97"]["inheritance_runtime"], "sampled")
+
+    def test_site_review(self):
+        rules = iso.index()
+        iso.evidence(rules)
+        targets = {r["key"]: r for r in iso.site_review(rules)}
+        self.assertEqual(list(targets), [key for key, scope, _, _ in iso.site_candidates(rules)
+                                         if scope == "required"])
+        self.assertEqual(len(targets), 327)
+        self.assertTrue(all(r["runtime"] == "unverified" and r["next_check"] for r in targets.values()))
+        self.assertEqual(Counter(r["output_review"] for r in targets.values()),
+                         {"mapped-paths": 36, "unknown-arity": 18, "review-unary": 113, "non-unary": 160})
+        self.assertEqual(sum(bool(r["ir"] or r["it"]) for r in targets.values()), 13)
+        # A result alone blocks the output default, even for a unary production.
+        linear = targets["14.3:BNF101"]
+        self.assertEqual((linear["structure"], linear["or"], linear["ot"], linear["output_review"]),
+                         ("unary", "", "", "mapped-paths"))
+        self.assertEqual(linear["result"], "set:14.3:SR6/-@101")
+        self.assertTrue(all(targets["14.1:BNF96"][s] for s in iso.SITE_OUTPUT))
+        self.assertEqual(targets["14.9:BNF126"]["ot"], "")
+        # Same symbol, different occurrences. Do not synthesize a combined mask.
+        self.assertIn("case:14.3:SR5/b@101/107/108/109", targets["14.3:BNF109"]["it"])
+        self.assertIn("case:14.10:SR4/c.ii@127", targets["14.10:BNF127"]["result"])
+        self.assertNotIn("c.ii@", targets["14.10:BNF127"]["ot"])
+        self.assertEqual(len(targets["19.1:BNF417"]["ir"].split()), 5)
+        self.assertEqual(len(targets["20.1:BNF443"]["it"].split()), 4)
+        self.assertIn("rewrite:19.4:SR2", targets["19.4:BNF423"]["related"])
+        ref = targets["20.1:BNF448"]
+        self.assertEqual(ref["output_review"], "review-unary")
+        self.assertEqual(ref["result"], "")
+        self.assertIn("require:20.1:SR4", ref["related"])
+
+    def test_site_override_validation(self):
+        rules = iso.index()
+        iso.evidence(rules)
+        rows = iso.site_overrides(rules)
+        self.assertEqual(Counter(row["kind"] for row in rows),
+                         dict(set=51, case=40, require=7, rewrite=10, derive=3))
+        for change in (dict(source="6:SR999"), dict(source="6:BNF1"), dict(path="3"),
+                       dict(path="1/3/2"), dict(path="32"), dict(slots="ir ir"),
+                       dict(slots="it or"), dict(slots="-"), dict(applies=""),
+                       dict(next_check=""), dict(kind="rewrite"), dict(kind="pass")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                iso.site_overrides(rules, [dict(rows[0], **change)])
+        with self.assertRaises(ValueError):
+            iso.site_overrides(rules, [rows[0], rows[0]])
+        with self.assertRaises(ValueError):
+            iso.site_overrides(rules, [])
+        # Same-clause ordinals alone do not imply an immediate-child edge.
+        check = runpy.run_path(str(iso.ROOT / "formal/check_sites.py"))["annotation_guards"]
+        grammar = ET.fromstring('<g><d name="a"><rhs><BNF name="b"/></rhs></d>'
+                                '<d name="b"><rhs><kw/></rhs></d></g>')
+        self.assertEqual(len(list(check(grammar, [dict(rows[0], path="1/2")]))), 1)
+        with self.assertRaises(ValueError):
+            list(check(grammar, [dict(rows[0], path="1/1")]))
+
+    def test_index(self):
+        rules = iso.index()
+        counts = Counter(re.split(r"\d", key.split(":")[1])[0] for key in rules)
+        for kind, total in dict(SR=1021, GR=457, CR=276, ICR=2, BNF=814, L=56, TEXT=133, P=20).items():
+            self.assertEqual(counts[kind], total, kind)
+        self.assertEqual(sum(key.startswith("23.1:") for key in rules), 82)
+        self.assertEqual(sum(key.startswith("24.2:") for key in rules), 12)
+        self.assertEqual({r.key for r in rules.values() if r.scope == "relaxed"},
+                         {"12.4:CR1", "12.4:CR3", "12.5:CR1"})
+        self.assertEqual(rules["14.10:CR2"].feature, "GQ16")
+        self.assertEqual(rules["14.10:CR2-C1"].feature, "GQ27")
+        self.assertNotIn("14.7:SR7", rules)
+        self.assertNotIn("14.12:CR3", rules)
+        self.assertEqual(rules["14.12:SR12"].edition, "Cor.1")
+        self.assertEqual(rules["21.2:CR11.1"].feature, "GV35")
+        self.assertEqual({r.key for r in rules.values() if ":CR" in r.key and not r.feature},
+                         {"14.11:CR1", "16.3:CR1", "16.7:CR1", "18.9:CR1", "18.9:CR51"})
+
+    def test_inventory_never_grants_pass(self):
+        rules = iso.index()
+        iso.evidence(rules)
+        self.assertFalse([k for k, r in rules.items()
+                          if not r.reason and not r.feature and not k.endswith(":TEXT")
+                          and not k.startswith("23.1:")])
+        self.assertEqual(iso.evaluate(rules, None, False)["confirmed"], 0)
+        self.assertIsNone(iso.evaluate(rules, None, False)["conformance_percent"])
+        with self.assertRaises(ValueError):
+            iso.evaluate(rules, {"query_minimum"}, False)
+
+    def test_minimum_claim_dependencies(self):
+        rules = iso.index()
+        iso.evidence(rules)
+        passed = {t if t.startswith("tap/") else t.partition("/")[0]
+                  for r in rules.values() for t in r.tests.split()}
+        iso.evaluate(rules, passed, True)
+        for key, child, case in (
+            ("24.2:1", "12.4:SR1", "query_graph_ddl/catalog_default_acl"),
+            ("24.2:3.all", "24.2:3.integer", "query_type_propagation/property_profile"),
+        ):
+            self.assertEqual(rules[key].result, "pass")
+            self.assertIn(case, rules[key].tests.split())
+            self.assertEqual(rules[child].scope, "required")
+            rules[child].verdict = "partial"
+            iso.evaluate(rules, passed, True)
+            self.assertEqual(rules[key].result, "partial")
+
+    def test_whole_claims_need_independent_review_and_prerequisites(self):
+        claims = ("24.2:model", "24.2:semantics")
+        rules = {key: iso.Rule(key, scope="required", tests="sample", verdict="pass")
+                 for key in (*claims, "4.3.1:D1", "4.10.2.4:D3", "24.2:1")}
+        rules["4.3.1:D1"].verdict = "partial"
+        summary = iso.evaluate(rules, {"sample"}, True)
+        for key in claims:
+            self.assertEqual(rules[key].result, "partial")
+        self.assertEqual(summary["prerequisites"][claims[0]], {"partial": 1})
+        self.assertEqual(summary["prerequisites"][claims[1]], {"pass": 1, "partial": 1})
+        rules["4.3.1:D1"].verdict = "pass"
+        rules["4.10.2.4:D3"].verdict = "partial"
+        iso.evaluate(rules, {"sample"}, True)
+        self.assertEqual(rules[claims[0]].result, "pass")
+        self.assertEqual(rules[claims[1]].result, "partial")
+        rules["4.10.2.4:D3"].verdict = "pass"
+        for key in claims:
+            rules[key].tests = rules[key].verdict = ""
+        iso.evaluate(rules, {"sample"}, True)
+        for key in claims:
+            self.assertEqual(rules[key].result, "unverified")
+
+    def test_minimum_samples_do_not_certify_the_whole_profile(self):
+        rules = iso.index()
+        iso.evidence(rules)
+        samples = {
+            "24.2:model": ("open_model_probe", "path_orientations"),
+            "24.2:semantics": (
+                "syntax_semantics_probe", "path_orientations", "scalar_comparison_matrix",
+                "fixed_match_natural_join",
+                "pattern_record_headings", "parameter_domain_bindings", "parameter_null_nested",
+            ),
+        }
+        passed = {t if t.startswith("tap/") else t.partition("/")[0]
+                  for r in rules.values() for t in r.tests.split()}
+        for inputs in (None, passed):
+            summary = iso.evaluate(rules, inputs, True)
+            for key, blocks in samples.items():
+                self.assertEqual(set(rules[key].tests.split()), {
+                    f"query_minimum/{block}" for block in blocks})
+                self.assertEqual(rules[key].observed, inputs is not None)
+                self.assertEqual(rules[key].result, "partial")
+                self.assertGreater(summary["prerequisites"][key]["partial"], 0)
+            self.assertIsNone(summary["conformance_percent"])
+
+    def test_profile_evidence(self):
+        rules = iso.index()
+        iso.evidence(rules)
+        for key in ("21.1:BNF608", "21.1:BNF609", "21.1:GR4", "21.1:GR5",
+                    "4.3.4:D2", "5.3.3:D4", "17.6:SR1", "4.8.2:L1.2", "4.8.2:L1.5", "18.9:CR51",
+                    "24.2:1", "24.2:3.all", "24.2:3.string", "24.2:3.boolean", "24.2:3.integer", "24.2:3.float"):
+            self.assertTrue(rules[key].tests, key)
+            self.assertEqual(rules[key].verdict, "pass", key)
+        for key in ("4.3.6:D10", "4.3.6:D11", "4.3.6:D25", "4.3.6:D26"):
+            self.assertEqual(rules[key].verdict, "pass", key)
+            self.assertIn("query_binding_tables/table_joins", rules[key].tests.split())
+        for key in ("5.3.2.4:D6", "5.3.2.4:D7"):
+            self.assertEqual(rules[key].verdict, "pass", key)
+            self.assertIn("query_binding_tables/predicate_order", rules[key].tests.split())
+            self.assertIn("query_semantics/match_labels", rules[key].tests.split())
+        for key, witness in (("4.15.4:P1", "query_binding_tables/record_width"),
+                             ("4.15.4:D14", "query_semantics/pattern_join"),
+                             ("4.14.4.2:L1.5", "query_type_resolution/strict_candidates"),
+                             ("4.14.4.3:L1.2", "query_type_resolution/strict_candidates"),
+                             ("14.1:SR2", "query_binding_tables/output_sites"),
+                             ("14.2:SR8", "query_minimum/child_sites"),
+                             ("16.3:SR25", "query_minimum/pattern_sites"),
+                             ("22.6:GR7", "query_minimum/pattern_sites"),
+                             ("14.2:SR9", "query_binding_tables/working_types"),
+                             ("14.4:SR6", "query_binding_tables/working_types"),
+                             ("14.4:GR3", "query_semantics/match_completion"),
+                             ("14.11:GR7", "query_semantics/return_completion"),
+                             ("14.11:SR10", "query_binding_tables/return_rows"),
+                             ("4.3.6:D6", "query_binding_tables/table_stages"),
+                             ("4.3.6:D18", "query_binding_tables/table_stages"),
+                             ("14.11:SR12", "query_binding_tables/table_stages"),
+                             ("19.3:GR3", "query_minimum/comparison_status"),
+                             ("19.3:GR3", "query_type_propagation/numeric_comparability"),
+                             ("19.3:SR4", "query_minimum/comparison_rewrites"),
+                             ("19.5:BNF424", "query_minimum/null_primaries"),
+                             ("14.11:SR13", "query_binding_tables/return_rows"),
+                             ("14.11:SR14", "query_binding_tables/return_rows"),
+                             ("4.16.5.2:D14", "query_type_propagation/numeric_comparability"),
+                             ("4.16.5.2:D16", "query_type_propagation/aggregate_assignment"),
+                             ("4.16.5.2:D17", "query_type_propagation/shared_numeric_assignment"),
+                             ("4.16.5.2:D18", "query_type_propagation/aggregate_assignment"),
+                             ("4.16.5.2:D27", "query_type_propagation/shared_numeric_assignment"),
+                             ("23.1:22001", "query_type_resolution/truncation_status"),
+                             ("23.1:22012", "query_type_resolution/division_status"),
+                             ("20.21:GR4", "query_type_resolution/shared_arithmetic"),
+                             ("20.21:GR6", "query_type_resolution/shared_float_bounds"),
+                             ("20.21:GR1", "query_type_resolution/null_predicates"),
+                             ("20.21:GR3", "query_type_resolution/float_extrema_signs"),
+                             ("20.21:GR5", "query_type_resolution/signed_extrema")):
+            self.assertEqual(rules[key].verdict, "pass", key)
+            self.assertIn(witness, rules[key].tests.split())
+        for key in ("22.12:GR2", "14.11:GR4", "23.1:22G04"):
+            for probe in ("distinct_domains", "distinct_containers", "distinct_frames"):
+                self.assertIn("query_binding_tables/" + probe, rules[key].tests.split(), key)
+        for key in ("20.21:GR5", "20.21:GR6"):
+            self.assertIn("query_type_resolution/captured_range", rules[key].tests.split())
+        self.assertIn("query_type_resolution/projected_exact_bounds", rules["20.21:GR5"].tests.split())
+        self.assertEqual(rules["4.8.2:D5"].verdict, "pass")
+        for witness in ("query_binding_tables/child_tables", "query_minimum/child_predicate_unit",
+                        "query_minimum/child_sort_unit", "query_minimum/pattern_sites",
+                        "query_minimum/child_dispatch", "query_binding_tables/return_split"):
+            self.assertIn(witness, rules["4.8.2:D5"].tests.split())
+        for key in ("4.7.6:D3", "4.8.2:D7"):
+            self.assertEqual(rules[key].verdict, "pass", key)
+            self.assertIn("query_minimum/child_overrides", rules[key].tests.split())
+            self.assertIn("query_binding_tables/request_context", rules[key].tests.split())
+        for witness in ("query_minimum/pattern_sites", "query_semantics/pattern_context"):
+            self.assertIn(witness, rules["4.8.2:D7"].tests.split())
+        for key in ("4.8.2:D4", "4.8.2:D9", "4.8.2:D10"):
+            self.assertEqual(rules[key].verdict, "partial", key)
+            self.assertIn("query_minimum/child_candidate_value", rules[key].tests.split())
+        for probe in ("child_witnesses", "child_distinct_witnesses", "child_distinct_candidates",
+                      "root_distinct_candidates"):
+            self.assertIn("query_minimum/" + probe, rules["4.8.2:D9"].tests.split())
+        for key in ("4.8.2:D9", "20.9:GR5"):
+            for probe in ("sort_occurrences", "sort_repeated", "sort_child_batch", "sort_key_batch",
+                          "sort_hidden_warnings", "sort_group_warnings", "sort_shared_warnings",
+                          "sort_distinct_warnings", "sort_group_batch", "sort_distinct_hidden",
+                          "sort_distinct_grouped", "sort_mixed_aggregates", "sort_compound_aggregates",
+                          "sort_aggregate_alias"):
+                self.assertIn("query_minimum/" + probe, rules[key].tests.split(), key)
+        self.assertIn("query_minimum/sort_cast_batch", rules["4.8.2:D9"].tests.split())
+        self.assertEqual(rules["4.8.2:D6"].verdict, "pass")
+        self.assertIn("query_binding_tables/request_context", rules["4.8.2:D6"].tests.split())
+        for key in ("4.8.1:D2", "4.8.1:D12", "4.8.2:D4", "4.8.2:D5", "4.8.2:D6",
+                    "4.8.2:L2.1", "4.8.2:L2.2", "4.8.2:L2.3"):
+            self.assertIn("query_semantics/child_aggregate", rules[key].tests.split())
+        self.assertIn("query_binding_tables/result_sites", rules["4.8.1:D12"].tests.split())
+        for ordinal in (*range(3, 11), 12):
+            key = f"4.8.1:D{ordinal}"
+            self.assertIn("query_binding_tables/primary_sites", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, "partial")
+        self.assertIn("query_binding_tables/site_types", rules["4.12.8:L1.4"].tests.split())
+        self.assertEqual(rules["4.12.8:L1.4"].verdict, "partial")
+        self.assertEqual(rules["4.12.3:D1"].verdict, "partial")
+        self.assertEqual(rules["4.12.3:D2"].verdict, "pass")
+        self.assertIn("query_binding_column_order/fixed_return_heading", rules["4.12.3:D2"].tests.split())
+        for key, verdict in (("18.8:SR2", "pass"), ("4.13.3:D1", "partial"),
+                             ("4.13.3:D2", "partial"), ("4.13.3:D3", "pass")):
+            self.assertIn("query_binding_tables/table_normal_form", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, verdict, key)
+        self.assertIn("query_binding_column_order/child_return_heading", rules["4.13.3:D3"].tests.split())
+        for key in ("4.13.3:D1", "4.13.3:D2", "4.13.3:D3", "4.13.3:D6", "4.8.1:D12"):
+            self.assertIn("query_binding_tables/next_headings", rules[key].tests.split())
+        self.assertEqual(rules["4.13.3:D6"].verdict, "pass")
+        self.assertIn("query_binding_tables/working_types", rules["4.13.3:D6"].tests.split())
+        for key in ("14.11:GR4", "22.12:GR2"):
+            self.assertIn("query_binding_tables/offset_keys", rules[key].tests.split())
+        for key in ("14.11:GR3", "4.8.1:D12"):
+            self.assertIn("query_path_pages/quantified_results", rules[key].tests.split())
+        for key in ("21.1:BNF612", "21.1:SR3", "21.1:GR8"):
+            self.assertIn("query_graph_ddl/type_name_image", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, "pass" if key == "21.1:BNF612" else "partial")
+        for key in ("4.8.2:D9", "20.9:GR5"):
+            for probe in ("sort_distinct_alias", "sort_distinct_alias_page"):
+                self.assertIn("query_minimum/" + probe, rules[key].tests.split())
+        for key in ("4.7.6:D2", "4.7.6:D3", "4.7.6:D4"):
+            self.assertEqual(rules[key].verdict, "pass", key)
+            self.assertIn("query_graph_ddl/stack_children", rules[key].tests.split())
+            self.assertIn("query_shortest/stack_fallback", rules[key].tests.split())
+        for witness in ("query_binding_tables/request_context", "query_minimum/current_frame",
+                        "query_minimum/existential_completion", "query_graph_ddl/request_stack"):
+            self.assertIn(witness, rules["4.7.6:D4"].tests.split())
+        for key in ("4.7.7:D2", "4.10.2.4:D3"):
+            self.assertEqual(rules[key].verdict, "pass", key)
+            self.assertIn("query_minimum/read_effects", rules[key].tests.split())
+        self.assertIn("query_minimum/catalog_action", rules["4.7.7:D2"].tests.split())
+        for key in ("14.11:GR3", "14.11:GR4"):
+            for probe in ("return_occurrences", "return_split", "return_distinct_keys"):
+                self.assertIn(f"query_binding_tables/{probe}", rules[key].tests.split())
+        self.assertEqual(rules["14.11:SR4"].verdict, "pass")
+        self.assertIn("query_binding_tables/distinct_owners", rules["14.11:SR4"].tests.split())
+        for key in ("4.6.2:D5", "4.7.3:L1.7", "4.7.3:L1.9", "8.4:GR1",
+                    "4.8.2:L1.3", "4.8.2:L1.4"):
+            self.assertEqual(rules[key].verdict, "pass", key)
+            self.assertIn("tap/005_client", rules[key].tests.split())
+            self.assertIn("query_minimum/host_recovery", rules[key].tests.split())
+        for key in ("4.12.6:D4", "4.12.6:D6"):
+            self.assertEqual(rules[key].verdict, "pass", key)
+            self.assertIn("query_minimum/null_sites", rules[key].tests.split())
+            self.assertIn("query_binding_tables/working_types", rules[key].tests.split())
+        for key in ("4.3.6:D1", "14.11:SR11", "14.10:SR4", "19.3:SR2",
+                    "19.3:GR2", "23.1:22G04", "19.4:GR1"):
+            self.assertEqual(rules[key].verdict, "partial", key)
+        for key in ("4.8.1:D2", "4.8.2:L2.1", "4.8.2:L2.2", "4.8.2:L2.3",
+                    "4.8.2:D4", "4.8.2:D5", "14.1:SR2", "16.17:SR5"):
+            self.assertIn("query_binding_tables/sort_children", rules[key].tests.split(), key)
+        for key in ("20.9:SR6", "20.9:SR8"):
+            self.assertIn("query_type_resolution/aggregate_fields", rules[key].tests.split())
+        for site in ("query_binding_tables/alias_sort_scope", "query_binding_tables/compound_return_order",
+                     "query_semantics/implicit_names", "query_binding_tables/renamed_element_order"):
+            self.assertIn(site, rules["14.10:SR4"].tests.split())
+        self.assertIn("query_semantics/implicit_names", rules["14.11:SR8"].tests.split())
+        self.assertIn("query_value_types/nested_nullif_components", rules["20.7:SR1"].tests.split())
+        self.assertIn("query_binding_tables/amended_sort", rules["16.17:SR5"].tests.split())
+        for key in ("16.17:SR1", "22.14:SR1", "22.14:SR2"):
+            self.assertIn("query_type_resolution/sort_domains", rules[key].tests.split(), key)
+        self.assertIn("query_binding_tables/sort_references", rules["16.17:GR1"].tests.split())
+        for key in ("5.3.2.6:D1", "5.3.2.6:D2"):
+            self.assertIn("query_semantics/implicit_syntax", rules[key].tests.split())
+            self.assertIn("query_semantics/implicit_names", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, "partial")
+        self.assertEqual(rules["20.7:SR2"].verdict, "pass")
+        self.assertEqual(rules["16.17:GR1"].verdict, "pass")
+        self.assertIn("query_minimum/existential_chain", rules["19.4:GR1"].tests.split())
+        self.assertIn("query_minimum/existential_pages", rules["19.4:GR1"].tests.split())
+        for key in ("4.8.2:D9", "4.8.2:D10", "19.4:GR1"):
+            self.assertIn("query_minimum/existential_completion", rules[key].tests.split())
+        for key in ("16.3:SR20", "16.3:GR4", "16.3:GR6", "16.3:SR26", "14.4:SR5", "22.13:SR2"):
+            self.assertIn("query_minimum/pattern_boundaries", rules[key].tests.split())
+        for key in ("16.3:SR20", "16.3:GR6", "22.13:SR2"):
+            self.assertIn("query_minimum/pattern_candidate_order", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, "partial", key)
+            self.assertIn("query_minimum/pattern_sites", rules[key].tests.split())
+        for key in ("21.2:SR67", "4.17.4.3:L1.1", "4.17.4.3:L1.2"):
+            self.assertIn("query_minimum/predicate_nulls", rules[key].tests.split())
+            self.assertIn("query_minimum/aggregate_nulls", rules[key].tests.split())
+        for key in ("14.10:SR4", "14.11:GR3", "14.11:GR4"):
+            self.assertIn("query_binding_tables/group_order_fields", rules[key].tests.split())
+            self.assertIn("query_binding_tables/distinct_terminal_aggregate", rules[key].tests.split())
+            self.assertIn("query_binding_tables/compound_terminal_aggregate", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, "partial")
+        self.assertEqual(rules["4.7.1:P1"].verdict, "pass")
+        for site in ("query_semantics/source_repertoire", "query_semantics/string_lengths"):
+            self.assertIn(site, rules["4.7.1:P1"].tests.split())
+        for key in ("21.3:SR22", "21.3:SR23"):
+            self.assertIn("query_minimum/private_slots", rules[key].tests.split())
+        for key in ("21.3:SR22", "21.3:SR23", "6:SR7", "20.21:SR1", "20.21:SR2", "20.21:SR3",
+                    "24.2:model", "24.2:semantics", "4.6.4:D1", "4.6.2:P1",
+                    "4.16.5.2:D15", "4.16.5.2:D19", "23.1:22003", "21.2:SR67",
+                    "4.17.4.3:L1.1", "4.17.4.3:L1.2"):
+            self.assertNotEqual(rules[key].verdict, "pass", key)
+        for key in ("11.1:BNF49", "11.2:BNF51", "21.1:BNF607", "21.1:GR3"):
+            self.assertEqual(rules[key].scope, "excluded", key)
+        for key in ("5.3.3:D13", "5.3.3:D14", "5.3.3:D15"):
+            self.assertIn("query_minimum/auxiliary_objects", rules[key].tests.split())
+        self.assertFalse(any(k.endswith(":TEXT") for k in rules))
+        self.assertEqual({k.partition(":")[0] for k in rules if ":D" in k},
+                         {k[:-5] for k in iso.index() if k.endswith(":TEXT")})
+        self.assertTrue(all(not r.verdict and not r.tests for r in rules.values()
+                            if r.scope == "reference"))
+
+    def test_prose_and_vendor_inventory(self):
+        rules = iso.index()
+        iso.evidence(rules)
+        parts = [k for k in rules if re.search(r":D[1-9]\d*$", k)]
+        self.assertEqual(len(parts), 913)
+        self.assertEqual(len({k.split(":")[0] for k in parts}), 133)
+        self.assertEqual(rules["4.8.4:D1"].edition, "Cor.1")
+        self.assertEqual(rules["4.2.1:D1"].scope, "reference")
+        self.assertIn("tap/005_client", rules["23.1:08007"].tests)
+        header = (iso.ROOT / "src/query/vendor_features.h").read_text()
+        parser = (iso.ROOT / "src/query/parse.c").read_text()
+        mapping = re.findall(r'\{"(PGGQL_[A-Z0-9_]+)", "(V[0-9]{3})"\}', header)
+        self.assertEqual(len(mapping), 41)
+        self.assertEqual(len(dict(mapping)), 41)
+        self.assertEqual({alias for alias, _ in mapping}, set(re.findall(r'"(PGGQL_[A-Z0-9_]+)"', parser)))
+        self.assertEqual([code for _, code in mapping], [f"V{i:03d}" for i in range(1, 42)])
+        tests = (iso.ROOT / "test/sql/query_iso_flags.sql").read_text()
+        for alias, code in mapping:
+            self.assertEqual(tests.count(f"('{code}', '{alias}',"), 1)
+
+    def test_review_and_runtime_are_both_needed(self):
+        rules = {
+            "a": iso.Rule("a", scope="required", tests="foo/block", verdict="pass"),
+            "b": iso.Rule("b", scope="required", tests="foo/block"),
+            "c": iso.Rule("c", scope="required", tests="foo/block", verdict="partial"),
+            "d": iso.Rule("d", scope="review", tests="foo/block"),
+            "e": iso.Rule("e", scope="excluded"),
+            "24.2:2.version": iso.Rule("24.2:2.version", scope="required", verdict="pass"),
+        }
+        s = iso.evaluate(rules, {"foo"}, False)
+        self.assertEqual((s["confirmed"], s["required"], s["pending"]), (1, 4, 1))
+        self.assertEqual(s["progress_percent"], 20.0)
+        self.assertIsNone(s["conformance_percent"])
+        self.assertEqual(iso.evaluate(rules, {"foo"}, True)["confirmed"], 2)
+        self.assertEqual(iso.evaluate(rules, None, False)["confirmed"], 0)
+        for key in ("b", "c"):
+            rules[key].verdict = "fail"
+        rules["d"].scope = "excluded"
+        self.assertEqual(iso.evaluate(rules, {"foo"}, True)["conformance_percent"], 50.0)
+
+    def test_xid_requires_paired_unicode_and_sql(self):
+        rules = iso.index()
+        iso.evidence(rules)
+        for key in iso.XID:
+            case = {key: rules[key]}
+            self.assertTrue(rules[key].tests)
+            required = {"query_minimum", "query_binding_tables"}
+            self.assertEqual(iso.evaluate(case, required, False)["confirmed"], 0)
+            for missing in required:
+                with self.assertRaises(ValueError):
+                    iso.evaluate(case, required - {missing}, True)
+            self.assertEqual(iso.evaluate(case, required, True)["confirmed"], 1)
+
+    def test_isolation_wait_requires_checked_recovery(self):
+        spec = (iso.ROOT / "test/specs/storage_conditional_ddl.spec.in").read_text()
+        log = (iso.ROOT / "test/expected/storage_conditional_ddl.out").read_text()
+        iso.check_isolation_wait(spec, log, "b_drop_wait")
+        for invalid in (log.replace("<waiting ...>", ""),
+                        log.replace("step b_drop_wait: <... completed>", ""),
+                        log.replace("step check_protected:", "step skipped:"),
+                        log.replace("step check_protected:", "ERROR: failed\nstep check_protected:"),
+                        log + log):
+            with self.assertRaises(ValueError):
+                iso.check_isolation_wait(spec, invalid, "b_drop_wait")
+        with self.assertRaises(ValueError):
+            iso.check_isolation_wait(spec, log, "b_missing")
+
+    def test_log_rejects_wrong_server_missing_and_failed_tests(self):
+        makefile = (iso.ROOT / "Makefile.pgxs").read_text().replace("\\\n", " ")
+        log = "PostgreSQL 18.7\n"
+        for suite in ("REGRESS", "ISOLATION"):
+            names = re.search(r"^" + suite + r" = (.*)$", makefile, re.M)[1].split()
+            log += "".join(f"ok {i} - {name} 20 ms\n" for i, name in enumerate(names, 1))
+            log += f"# All {len(names)} tests passed.\n"
+        taps = list((iso.ROOT / "test/t").glob("*.pl"))
+        log += "".join(f"test/t/{t.name} .. ok\n" for t in taps)
+        log += f"Files={len(taps)}, Tests=219,  3 wallclock secs\nResult: PASS\n"
+        self.assertIn("tap/004_session", iso.check_log(log, 18))
+        for invalid in (log.replace("18.7", "19.0"), log + log, log.replace("219,", "209,"),
+                        log.replace("219,", "191,"), log.replace("219,", "196,"),
+                        log.replace("219,", "197,"), log.replace("219,", "206,"), log.replace("219,", "205,"),
+                        log.replace("219,", "185,"), log.replace("219,", "162,"), log + "not ok 1\n",
+                        log.replace("ok 2 - ", "ok 1 - ", 1), log + "ok 1 - bootstrap 20 ms\n",
+                        log.replace("bootstrap", "swap_suite").replace("reference_integrity", "bootstrap")
+                        .replace("swap_suite", "reference_integrity"),
+                        log + "Result: FAIL\n", log.replace("Result: PASS", "Result: PASSING"),
+                        log.replace("query_minimum", "query_wrong"), log.replace("004_session", "001_reference"),
+                        log.replace("Result: PASS", "Result: FAIL"), log.replace(".. ok", ".. skipped")):
+            with self.assertRaises(ValueError):
+                iso.check_log(invalid, 18)
+
+    def test_unicode_profiles(self):
+        log = """PostgreSQL 18.7
+Inputs SHA-256: digest
+Unicode 16.0 normalization: 19965 corpus rows; 399300 comparisons per path
+Unicode 16.0 identity: 275446 assigned scalars outside Part 1, all four forms
+Unicode 16.0 full case mapping: 2981 points, 5962 comparisons per path
+Unicode 16.0 decimal digits: 760 code points in four numeric positions
+Unicode 16.0 XID: 2224126 lexer cases
+Server Unicode 16.0, ICU Unicode 16.0, synchronized: t
+UCS_BASIC vs ICU host: passed
+CLDR 46 root: 204518 adjacent comparisons at tertiary strength
+CLDR 46 identical: 204518 adjacent comparisons, 25199 tertiary ties, 20876 NFD differences
+UCA 16.0 canonical equivalence: 59895 comparisons
+Unicode suite complete"""
+        iso.check_unicode(log, 18, "digest")
+        for invalid in (log.replace("digest", "old"), log.replace("2224126", "7432"),
+                        log.replace("synchronized: t", "synchronized: f"), log.replace("20876", "20875"), log[:-10]):
+            with self.assertRaises(ValueError):
+                iso.check_unicode(invalid, 18, "digest")
+
+
+if __name__ == "__main__":
+    unittest.main()

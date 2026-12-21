@@ -46,7 +46,7 @@ pggql/
 The PostgreSQL test suites use temporary containers. You can run them without installing PostgreSQL on the host.
 
 ```sh
-# Run the full test suite on PostgreSQL 18 (45 SQL regression suites, 22 isolation specs, 128 TAP tests)
+# Run the full test suite on PostgreSQL 18 (46 SQL regression suites, 22 isolation specs, 162 TAP tests)
 make test
 
 # Run the full test suite on PostgreSQL 19
@@ -95,8 +95,8 @@ TEST_BASE_IMAGE=pggql-test-base:pg18-bookworm make test
 
 1. **Focused Changes:** Keep pull requests scoped to a single feature, bug fix, or optimization slice.
 2. **Verification Checklist:**
-   - [ ] `make test` passes (PostgreSQL 18: 45 SQL regression suites, 22 isolation specs, 128 TAP tests)
-   - [ ] `make test-pg19` passes (PostgreSQL 19: 45 SQL regression suites, 22 isolation specs, 128 TAP tests)
+   - [ ] `make test` passes (PostgreSQL 18: 46 SQL regression suites, 22 isolation specs, 162 TAP tests)
+   - [ ] `make test-pg19` passes (PostgreSQL 19: 46 SQL regression suites, 22 isolation specs, 162 TAP tests)
    - [ ] `make test-formal` and `make test-formal-engine` pass without warnings or `sorry`
    - [ ] `make test-frama-c` passes if storage/codec files were touched
    - [ ] Bilingual documentation (`docs/*_en.md` and `docs/*_ja.md`) updated

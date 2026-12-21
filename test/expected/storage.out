@@ -234,6 +234,7 @@ SELECT gql.drop_graph('native');
 
 DROP SCHEMA gql_reference CASCADE;
 \set ECHO none
+stored graph ID checks passed
 registry growth checks passed
 RESET search_path;
 DROP EXTENSION pg_gql;

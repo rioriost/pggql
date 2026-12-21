@@ -3,13 +3,73 @@
 /* Test-only module. Compile the actual type algebra in this translation
  * unit so we can identify the output by structural key, independently of
  * the precedence comparisons under test. No installed SQL entry points. */
+/* The isolated type probe has no request executor or message catalog.
+ * Preserve the error and report its SQLSTATE if a record exceeds IL015. */
+#define gql_status_detail pggql_probe_status_detail
 #include "../../src/query/types.c"
+#undef gql_status_detail
 
 #include "fmgr.h"
 #include "utils/builtins.h"
 
 PG_MODULE_MAGIC;
 PG_FUNCTION_INFO_V1(pggql_type_probe);
+
+int
+pggql_probe_status_detail(int status)
+{
+	return errdetail_internal("GQL type probe SQLSTATE %s", unpack_sql_state(status));
+}
+
+/* Read the production dictionary for each single tag and the ANY mask. */
+PG_FUNCTION_INFO_V1(pggql_base_name_probe);
+
+Datum
+pggql_base_name_probe(PG_FUNCTION_ARGS)
+{
+	int			index = PG_GETARG_INT32(0);
+	uint32		family;
+	const GqlTypeBase *base;
+
+	if (index < 0 || index > 21)
+		elog(ERROR, "invalid base name probe index");
+	family = index == 21 ? GQL_TYPED_ANY : (1u << index);
+	base = gql_type_base(family);
+	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%u|%s|%s", family, base->name,
+											 base->object_base ? base->object_base : "")));
+}
+
+static GqlValueType *
+bounded_bool_list_case(int i)
+{
+	static const int64 bounds[] = {1, 2, PG_INT64_MAX};
+	GqlTypeField *anchor;
+	GqlTypeField *items;
+	GqlValueType *leaf;
+
+	if (i < 0 || i >= 4 * lengthof(bounds))
+		elog(ERROR, "invalid closed record probe index");
+	leaf = gql_value_type(GQL_TYPED_BOOL, (i & 1) != 0);
+	anchor = gql_type_field("anchor", gql_value_type(GQL_TYPED_BOOL, false));
+	items = gql_type_field("items", gql_list_type(leaf, bounds[i / 4], false, false));
+	return gql_record_type((i & 2) ? list_make2(items, anchor) : list_make2(anchor, items), false);
+}
+
+/* Compare canonical keys for independently constructed material records. */
+PG_FUNCTION_INFO_V1(pggql_bounded_bool_list_probe);
+
+Datum
+pggql_bounded_bool_list_probe(PG_FUNCTION_ARGS)
+{
+	GqlValueType *a = bounded_bool_list_case(PG_GETARG_INT32(0));
+	GqlValueType *b = bounded_bool_list_case(PG_GETARG_INT32(1));
+	const GqlValueType *x = gql_closed_field_type(a, "items");
+	const GqlValueType *y = gql_closed_field_type(b, "items");
+
+	PG_RETURN_TEXT_P(cstring_to_text(psprintf(INT64_FORMAT "|" INT64_FORMAT "|%d|%d|%d",
+											 x->max_items, y->max_items, x->element->nullable,
+											 y->element->nullable, type_key(a, b, false) == 0)));
+}
 
 #define NATOMS 18
 #define NVARIANTS 15
@@ -137,6 +197,87 @@ pggql_type_probe(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(buf.data));
 }
 
+/* Use SQL carriers deliberately shared by different GQL types. */
+static GqlValueType *
+simple_case(int i, bool nullable)
+{
+	static const int lengths[][2] = {
+		{0, 1}, {1, 1}, {2, 7}, {7, 7}, {1, 131072}, {131072, 131072}
+	};
+	GqlValueType *t;
+
+	if (i < 0 || i > 7)
+		elog(ERROR, "invalid simple descriptor case");
+	t = gql_value_type(i ? GQL_TYPED_STRING : GQL_TYPED_BOOL, nullable);
+	if (i >= 2)
+		t->bounds = (GqlTypeBounds) {GQL_BOUND_LENGTH, lengths[i - 2][0], lengths[i - 2][1]};
+	return t;
+}
+
+PG_FUNCTION_INFO_V1(pggql_simple_probe);
+Datum
+pggql_simple_probe(PG_FUNCTION_ARGS)
+{
+	int			i = PG_GETARG_INT32(0);
+	int			j = PG_GETARG_INT32(1);
+	GqlSimpleDescriptor d;
+	GqlValueType *t;
+
+	if (j == -1)
+	{
+		bool		nullable = PG_GETARG_BOOL(2);
+
+		t = gql_type_variant(simple_case(i, !nullable), nullable);
+		if (!gql_simple_descriptor(t, &d))
+			elog(ERROR, "missing simple descriptor");
+		PG_RETURN_TEXT_P(cstring_to_text(psprintf("%d|%s|%s|%d|%d", d.nullable, d.base,
+												 d.preferred, d.minimum, d.maximum)));
+	}
+	t = gql_combine_types(list_make2(simple_case(i, i % 2 != 0), simple_case(j, j % 3 == 2)),
+						  GQL_COMBINE_STATIC);
+	if (!t)
+		PG_RETURN_TEXT_P(cstring_to_text("-1|-1|-1"));
+	if (!gql_simple_descriptor(t, &d))
+		elog(ERROR, "unknown simple result type");
+	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%d|%d|%d", d.nullable, d.minimum, d.maximum)));
+}
+
+PG_FUNCTION_INFO_V1(pggql_descriptor_probe);
+Datum
+pggql_descriptor_probe(PG_FUNCTION_ARGS)
+{
+	int			i = PG_GETARG_INT32(0);
+	bool		nullable = PG_GETARG_BOOL(1);
+	GqlTypeBounds bounds = {0};
+	GqlValueType *t;
+	GqlNumericDescriptor desc;
+	Oid			carrier = NUMERICOID;
+
+	if (i < 0 || i > 15)
+		elog(ERROR, "invalid numeric descriptor case");
+	if (i < 12)
+	{
+		bounds.kind = i < 6 ? GQL_BOUND_SIGNED : GQL_BOUND_UNSIGNED;
+		bounds.upper = 8 << (i % 6);
+		if (bounds.upper < 32)
+			carrier = INT4OID;
+	}
+	else if (i < 14)
+	{
+		carrier = FLOAT8OID;
+		if (i == 12)
+			bounds = (GqlTypeBounds) {GQL_BOUND_FLOAT32, 0, 32};
+	}
+	else
+		bounds = i == 14 ? (GqlTypeBounds) {GQL_BOUND_DECIMAL, 2, 8} :
+			(GqlTypeBounds) {GQL_BOUND_DECIMAL, 1000, 1000};
+	t = gql_numeric_type(carrier, bounds, -1, !nullable);
+	if (!gql_numeric_descriptor(gql_type_variant(t, nullable), &desc))
+		elog(ERROR, "missing numeric descriptor");
+	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%d|%s|%s|%d|%d|%d", desc.nullable, desc.base,
+											 desc.preferred, desc.radix, desc.precision, desc.scale)));
+}
+
 /* Exercise signed and unsigned precisions, equal-precision scales and
  * the boundary above the widest available binary type. */
 PG_FUNCTION_INFO_V1(pggql_numeric_probe);
@@ -217,4 +358,82 @@ pggql_reference_probe(PG_FUNCTION_ARGS)
 		appendStringInfoChar(&buf, sign < 0 ? '<' : sign > 0 ? '>' : '=');
 	}
 	PG_RETURN_TEXT_P(cstring_to_text(buf.data));
+}
+
+/* Check the comparator over numeric descriptors near alias and rank boundaries. */
+static int
+canonical_numeric_order(const void *first, const void *second)
+{
+	const GqlValueType *const *a = first;
+	const GqlValueType *const *b = second;
+
+	return type_key(*a, *b, false);
+}
+
+PG_FUNCTION_INFO_V1(pggql_numeric_order_probe);
+Datum
+pggql_numeric_order_probe(PG_FUNCTION_ARGS)
+{
+	GqlValueType *types[4096];
+	int groups[lengthof(types)];
+	int used = 0;
+	int64 checked = 0;
+	static const int scales[] = {0, 1, 2, 3, 32, 255, 256, 1000, 16383};
+	static const int precisions[] = {1, 2, 3, 7, 8, 15, 16, 31, 32, 77, 78, 255, 256, 1000};
+
+	(void) fcinfo;
+
+	for (int nullable = 0; nullable < 2; nullable++)
+	{
+		for (int width = 1; width <= 256; width++)
+		{
+			types[used++] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {GQL_BOUND_SIGNED, 0, width}, 0, nullable);
+			types[used++] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {GQL_BOUND_UNSIGNED, 0, width}, 0, nullable);
+		}
+		types[used++] = gql_numeric_type(FLOAT8OID, (GqlTypeBounds) {0}, 0, nullable);
+		types[used++] = gql_numeric_type(FLOAT8OID, (GqlTypeBounds) {GQL_BOUND_FLOAT32, 0, 32}, 0, nullable);
+		for (size_t i = 0; i < lengthof(scales); i++)
+		{
+			int scale = scales[i];
+			int max = 131072 + scale;
+
+			types[used++] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, nullable);
+			for (int p = max - 1; p <= max + 1; p++)
+			{
+				types[used++] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {GQL_BOUND_DECIMAL, scale, p}, scale, nullable);
+				types[used++] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {GQL_BOUND_UNSIGNED_DECIMAL, scale, p}, scale, nullable);
+			}
+			for (size_t j = 0; j < lengthof(precisions); j++)
+			{
+				if (scale > precisions[j])
+					continue;
+				types[used++] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {GQL_BOUND_DECIMAL, scale, precisions[j]}, scale, nullable);
+				types[used++] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {GQL_BOUND_UNSIGNED_DECIMAL, scale, precisions[j]}, scale, nullable);
+			}
+		}
+	}
+	if (used >= (int) lengthof(types))
+		elog(ERROR, "numeric coherence fixture too large");
+	qsort(types, used, sizeof(types[0]), canonical_numeric_order);
+	groups[0] = 0;
+	for (int i = 1; i < used; i++)
+		groups[i] = groups[i - 1] + (type_key(types[i - 1], types[i], false) != 0);
+	for (int a = 0; a < used; a++)
+		for (int b = a; b < used; b++)
+		{
+			int expected = groups[a] == groups[b] ? 0 : -1;
+			int forward = type_key(types[a], types[b], false);
+			int backward = type_key(types[b], types[a], false);
+			int precedes = gql_type_precedence(types[a], types[b]);
+
+			if (compare_int(forward, 0) != expected || compare_int(backward, 0) != -expected ||
+				compare_int(precedes, 0) != expected)
+				elog(ERROR, "incoherent numeric comparison %d/%d -> %d/%d/%d expected %d: (%u,%d,%d,%d,%d,%d) (%u,%d,%d,%d,%d,%d)",
+					 a, b, forward, backward, precedes, expected,
+					 types[a]->family, types[a]->bounds.kind, types[a]->bounds.lower, types[a]->bounds.upper, types[a]->scale, types[a]->nullable,
+					 types[b]->family, types[b]->bounds.kind, types[b]->bounds.lower, types[b]->bounds.upper, types[b]->scale, types[b]->nullable);
+			checked++;
+		}
+	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%d descriptors, %d equivalence classes and " INT64_FORMAT " type pairs",
+											 used, groups[used - 1] + 1, checked)));
 }

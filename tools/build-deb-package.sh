@@ -12,7 +12,7 @@ set -eu
 CONTAINER="${CONTAINER:-docker}"
 PG_MAJOR="${1:-18}"
 BUILDER_IMAGE="${BUILDER_IMAGE:-pggql-deb-builder:pg${PG_MAJOR}}"
-RAW_VERSION="${2:-1.0.1}"
+RAW_VERSION="${2:-1.0.2-alpha1}"
 OUT_DIR="${3:-.}"
 
 DEB_VERSION=$(printf '%s' "$RAW_VERSION" | sed 's/^pggql-//; s/^v//; s/-rc/~rc/; s/-alpha/~alpha/; s/-beta/~beta/')

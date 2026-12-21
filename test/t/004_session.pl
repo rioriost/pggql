@@ -1,0 +1,477 @@
+# SPDX-License-Identifier: MIT
+
+use strict;
+use warnings;
+
+use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
+use Test::More;
+
+my $node = PostgreSQL::Test::Cluster->new('session');
+$node->init;
+$node->start;
+$node->safe_psql('postgres', q{
+    CREATE EXTENSION pg_gql;
+    CREATE ROLE session_owner;
+    GRANT USAGE ON SCHEMA gql TO session_owner;
+    GRANT CREATE ON DATABASE postgres TO session_owner;
+    DROP SCHEMA public RESTRICT;
+});
+
+# The GQL home schema is the catalog root even when the host has neither
+# a public schema nor a current SQL schema. No session commands are needed.
+my $owner = q{
+    SET SESSION AUTHORIZATION session_owner;
+    SET search_path = '';
+    SET client_min_messages = error;
+};
+my $before = $node->safe_psql('postgres', $owner . q{
+    SELECT gql.request('CREATE GRAPH retained ANY CREATE GRAPH /restored ANY');
+    SELECT current_schema IS NULL, 'retained._graph'::regclass::oid,
+           'restored._graph'::regclass::oid;
+});
+like($before, qr/^t\|\d+\|\d+$/, 'bare and absolute graph targets work with no SQL schema');
+
+# §§4.5.2.2 and 4.6.1. A fresh backend can start a GQL session in
+# the host's read-only transaction. Neither reads nor session edits alone
+# allocate a write XID. Successful session edits survive host boundaries.
+is($node->safe_psql('postgres', $owner . q{
+    BEGIN ISOLATION LEVEL SERIALIZABLE READ ONLY;
+    SELECT gql.session_time_zone_displacement() IS NULL, pg_current_xact_id_if_assigned() IS NULL;
+    SELECT gql.request('SESSION SET GRAPH retained SESSION SET TIME ZONE ''+08:30''
+                        SESSION SET VALUE $saved = 17');
+    SELECT pg_current_xact_id_if_assigned() IS NULL,
+           current_setting('transaction_read_only'), current_setting('transaction_isolation');
+    ROLLBACK;
+    BEGIN;
+    SELECT g,v,gql.session_time_zone_displacement() FROM gql.request(
+        'RETURN CURRENT_GRAPH AS g, $saved AS v') AS r(g jsonb,v numeric);
+    SELECT gql.request('SESSION SET GRAPH restored SESSION SET VALUE $saved = 23');
+    COMMIT;
+    SELECT g,v,gql.session_time_zone_displacement() FROM gql.request(
+        'RETURN CURRENT_GRAPH AS g, $saved AS v') AS r(g jsonb,v numeric);
+    SELECT gql.request('SESSION CLOSE');
+    SELECT gql.session_time_zone_displacement() IS NULL;
+}), join("\n", 't|t','t|on|serializable','"retained"|17|+08:30','"restored"|23|+08:30','t'),
+   'session state outlives host rollback and commit until explicit close');
+
+# Warm a direct lookup while no storage alias exists. An independent
+# backend can create a matching namespace or alter its marker later.
+my $probe = $node->background_psql('postgres');
+my $alias_name = $node->safe_psql('postgres', $owner . q{
+    CREATE SCHEMA cache_site;
+    SELECT gql.request('CREATE GRAPH cache_site ANY');
+    SELECT left(storage_schema,length(storage_schema)-9)||'_00000007'
+        FROM gql.graphs WHERE graph_name='cache_site';
+    SELECT gql.request('DROP GRAPH cache_site');
+    DROP SCHEMA cache_site;
+    SELECT gql.request('CREATE GRAPH cache_site ANY CREATE GRAPH cache_peer ANY');
+});
+like($alias_name, qr/^_pggql_[a-f0-9]+_00000007$/, 'retry alias for the namespace invalidation probe');
+my $lookup = q{
+    SELECT * FROM gql.request('USE cache_site RETURN CURRENT_GRAPH AS g') AS t(g jsonb);
+};
+my $collision = q{
+    DO $$
+    BEGIN
+        PERFORM gql.request('USE cache_site INSERT (:Wrong)');
+        RAISE EXCEPTION 'reused an invalidated namespace lookup';
+    EXCEPTION WHEN SQLSTATE '55000' THEN NULL;
+    END $$;
+    SELECT count(*) FROM gql.graphs WHERE graph_name='cache_site';
+};
+my $rename = "ALTER SCHEMA cache_peer RENAME TO $alias_name;";
+my $mark = "COMMENT ON COLUMN $alias_name._graph.format IS 'pggql logical graph: cache_site';";
+my $clear = "COMMENT ON COLUMN $alias_name._graph.format IS NULL;";
+is($probe->query_safe($owner . $lookup), '"cache_site"', 'cache a direct name with no aliases');
+$node->safe_psql('postgres', $owner . "BEGIN; $rename $mark ROLLBACK;");
+is($probe->query_safe($lookup), '"cache_site"', 'a peer rollback leaves the original site visible');
+$node->safe_psql('postgres', $owner . "BEGIN; $rename $mark COMMIT;");
+is($probe->query_safe($collision), '0', 'committing a peer rename invalidates a negative lookup');
+$node->safe_psql('postgres', $owner . $clear);
+is($probe->query_safe($lookup), '"cache_site"', 'an unmarked retry schema is a separate direct site');
+$node->safe_psql('postgres', $owner . $mark);
+is($probe->query_safe($collision), '0', 'a marker-only edit cannot be hidden by a previous lookup');
+my $undo = "ALTER SCHEMA $alias_name RENAME TO cache_peer;";
+is($probe->query_safe("BEGIN; $clear $undo" . $lookup . ' ROLLBACK;'), '"cache_site"',
+   'a local rename can make a previously ambiguous site usable');
+is($probe->query_safe($collision), '0', 'rollback invalidates a negative lookup from the aborted transaction');
+$probe->quit;
+is($node->safe_psql('postgres', $owner . $clear . $undo . q{
+    SELECT NOT EXISTS (SELECT FROM cache_site.nodes) AND NOT EXISTS (SELECT FROM cache_peer.nodes);
+    SELECT gql.request('DROP GRAPH cache_site DROP GRAPH cache_peer');
+}), 't', 'both sites remained intact and can be removed normally');
+
+# IE004. Both connections see an empty graph. The second commits a
+# matching insert before the first re-reads and attempts its own insert.
+# SERIALIZABLE must prevent both writers committing on the old predicate.
+for my $level ('READ UNCOMMITTED', 'READ COMMITTED', 'REPEATABLE READ', 'SERIALIZABLE')
+{
+    $node->safe_psql('postgres', $owner . q{
+        SELECT gql.request('CREATE GRAPH tx_probe ANY');
+    });
+    my $count = q{
+        SELECT count(*) FROM gql.request('USE tx_probe MATCH (:Probe) RETURN TRUE AS v') AS t(v boolean);
+    };
+    my $insert = q{SELECT gql.request('USE tx_probe INSERT (:Probe)');};
+    my $first = $node->background_psql('postgres');
+    my $begin = "BEGIN ISOLATION LEVEL $level;";
+    is($first->query_safe($owner . $begin . $count), '0', "$level starts with no matching node");
+    is($node->safe_psql('postgres', $owner . $begin . $count . $insert . ' COMMIT;'),
+        '0', "$level peer committed after observing the same empty predicate");
+    my $refresh = $level eq 'READ COMMITTED' || $level eq 'READ UNCOMMITTED';
+    is($first->query_safe($count), $refresh ? '1' : '0', "$level uses the host snapshot policy");
+    my ($status, $failed) = $first->query(qq{
+        \\set ON_ERROR_STOP off
+        $insert
+        \\echo :SQLSTATE
+        COMMIT;
+        \\echo :SQLSTATE
+    });
+    if ($level eq 'SERIALIZABLE')
+    {
+        ok($failed && $status =~ /^(?:40001\n00000|00000\n40001)$/,
+            "SERIALIZABLE rejects a stale writer at statement or commit ($status)");
+    }
+    else
+    {
+        is($status, "00000\n00000", "$level permits the two inserts");
+    }
+    $first->quit;
+    is($node->safe_psql('postgres', $owner . $count . q{
+        SELECT gql.request('DROP GRAPH tx_probe');
+    }), $level eq 'SERIALIZABLE' ? '1' : '2', "$level committed exactly the permitted writes");
+}
+
+# §§8.3 GR3 and 9.1 GR1. An enclosing rollback ends the transaction.
+# Use the same backend, so reconnecting cannot mask a stale registration.
+is($node->safe_psql('postgres', $owner . q{
+    BEGIN;
+    SELECT gql.request('CREATE GRAPH tx_cancelled ANY');
+    SELECT pg_backend_pid() AS backend, pg_current_xact_id() AS old_id \gset
+    SELECT to_regclass('tx_cancelled._graph') IS NOT NULL;
+    ROLLBACK;
+    BEGIN READ ONLY;
+    SELECT pg_backend_pid() = :backend, pg_current_xact_id_if_assigned() IS NULL,
+           to_regnamespace('tx_cancelled') IS NULL;
+    SELECT v FROM gql.request('{ RETURN TRUE AS ok }') AS r(v boolean);
+    COMMIT;
+    BEGIN;
+    SELECT gql.request('CREATE GRAPH tx_cancelled ANY');
+    SELECT pg_backend_pid() = :backend, pg_current_xact_id() <> :'old_id'::xid8;
+    SELECT gql.request('DROP GRAPH tx_cancelled');
+    COMMIT;
+}), "t\nt|t|t\nt\nt|t", 'rollback permits a fresh read-only query and a new catalog transaction');
+
+# A failed GQL request must abort all earlier catalog effects in the same
+# SQL transaction. No later request is eligible before rollback.
+my ($abort_rc, $abort_out, $abort_err) = $node->psql('postgres', $owner . q{
+    SELECT pg_backend_pid() AS backend \gset
+    BEGIN;
+    SELECT gql.request('CREATE GRAPH abort_first ANY');
+    SELECT to_regnamespace('abort_first') IS NOT NULL;
+    \set ON_ERROR_STOP off
+    SELECT v FROM gql.request('RETURN 1/0 AS v') AS t(v numeric);
+    \echo :SQLSTATE
+    SELECT gql.request('CREATE GRAPH abort_second ANY');
+    \echo :SQLSTATE
+    ROLLBACK;
+    \set ON_ERROR_STOP on
+    SELECT pg_backend_pid() = :backend, pg_current_xact_id_if_assigned() IS NULL,
+           to_regnamespace('abort_first') IS NULL, to_regnamespace('abort_second') IS NULL;
+    SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+});
+is_deeply([$abort_rc, $abort_out], [0, "t\n22012\n25P02\nt|t|t|t\nt"],
+    'failure aborts the catalog transaction until rollback on the same connection') or diag $abort_err;
+
+# §4.6.4. Only the host controls savepoints. Errors reach that agent,
+# including the failed state until ROLLBACK TO. A released inner savepoint
+# is still subordinate to an outer one. The original backend remains usable.
+my ($sp_rc, $sp_out, $sp_err) = $node->psql('postgres', $owner . q{
+    SELECT pg_backend_pid() AS pid, 'retained._graph'::regclass::oid AS old_id \gset
+    BEGIN;
+    SELECT gql.request('CREATE GRAPH sp_keep ANY');
+    SELECT pg_current_xact_id() AS outer_xid \gset
+    SAVEPOINT enclosing;
+    SELECT gql.request('CREATE OR REPLACE GRAPH retained ANY');
+    SAVEPOINT nested;
+    SELECT gql.request('CREATE GRAPH sp_lost ANY');
+    RELEASE SAVEPOINT nested;
+    SELECT to_regnamespace('sp_lost') IS NOT NULL, 'retained._graph'::regclass::oid <> :old_id;
+    \set ON_ERROR_STOP off
+    SELECT v FROM gql.request('RETURN 1/0 AS v') AS t(v numeric);
+    \echo :SQLSTATE
+    SELECT gql.request('DROP GRAPH sp_keep');
+    \echo :SQLSTATE
+    ROLLBACK TO SAVEPOINT enclosing;
+    \set ON_ERROR_STOP on
+    SELECT pg_current_xact_id() = :'outer_xid'::xid8, 'retained._graph'::regclass::oid = :old_id,
+           to_regnamespace('sp_lost') IS NULL, to_regnamespace('sp_keep') IS NOT NULL;
+    SELECT gql.request('CREATE GRAPH sp_recovered ANY');
+    RELEASE SAVEPOINT enclosing;
+    COMMIT;
+    SELECT pg_backend_pid() = :pid, v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+});
+is_deeply([$sp_rc, $sp_out], [0, "t|t\n22012\n25P02\nt|t|t|t\nt|t"],
+    'savepoint recovery cancels released inner changes and preserves the outer XID') or diag $sp_err;
+is($node->safe_psql('postgres', $owner . q{
+    SELECT to_regnamespace('sp_lost') IS NULL,
+           to_regnamespace('sp_recovered') IS NOT NULL, to_regnamespace('sp_keep') IS NOT NULL;
+    SELECT gql.request('DROP GRAPH sp_keep DROP GRAPH sp_recovered');
+}), 't|t|t', 'a fresh backend sees exactly the surviving effects after commit');
+
+# §4.6.4 and §8.4 GR 1(b). The surrounding SQL COMMIT runs after the
+# GQL request has succeeded. Observe the host's own diagnostics here.
+# This does not test a GQL client's mapping to a class 40 condition.
+my ($rc, $out, $err) = $node->psql('postgres', $owner . q{
+    CREATE TEMP TABLE commit_parent (id integer PRIMARY KEY);
+    CREATE TEMP TABLE commit_child (
+        id integer CONSTRAINT commit_failure_fk REFERENCES pg_temp.commit_parent(id)
+        DEFERRABLE INITIALLY DEFERRED
+    );
+    BEGIN;
+    INSERT INTO pg_temp.commit_child VALUES (42);
+    SELECT gql.request('DROP GRAPH /restored CREATE OR REPLACE GRAPH retained ANY
+                        CREATE GRAPH ./transient ANY');
+    SELECT 'retained._graph'::regclass::oid,
+           to_regnamespace('restored') IS NULL,
+           to_regnamespace('transient') IS NOT NULL,
+           (SELECT count(*) FROM pg_temp.commit_child);
+    \set ON_ERROR_STOP off
+    COMMIT;
+    \echo :SQLSTATE
+    \set ON_ERROR_STOP on
+    SELECT 'retained._graph'::regclass::oid, 'restored._graph'::regclass::oid;
+    SELECT count(*), to_regnamespace('transient') IS NULL,
+           (SELECT count(*) FROM pg_temp.commit_child)
+    FROM gql.graphs WHERE graph_name IN ('retained','restored');
+    SELECT gql.request('CREATE GRAPH CURRENT_SCHEMA/transient ANY DROP GRAPH transient');
+    SELECT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'transient');
+});
+is($rc, 0, 'the same SQL connection continued after the failed commit');
+my ($pending, $state, $recovered, $catalog, $next) = split /\n/, $out;
+like($pending, qr/^\d+\|t\|t\|1$/, 'the catalog changes and deferred constraint violation coexisted');
+isnt((split /\|/, $pending)[0], (split /\|/, $before)[1],
+    'the replacement was live before the commit attempt');
+is($state, '23503', 'SQL COMMIT reported the host foreign key violation');
+like($err, qr/commit_failure_fk/, 'the error came from the deferred constraint');
+is($recovered, (split /\|/, $before, 2)[1], 'the failed commit restored both graph identities');
+is($catalog, '2|t|0', 'both graph registrations returned and new SQL and GQL changes disappeared');
+is($next, 't', 'the next request reused the rolled-back name in the same session');
+
+# IW003: EOF ends the session. Leave the encompassing SQL transaction open
+# and confirm that its catalog changes actually ran before disconnecting.
+my $during = $node->safe_psql('postgres', $owner . q{
+    BEGIN;
+    SELECT gql.request('DROP GRAPH HOME_SCHEMA/restored
+                        CREATE OR REPLACE GRAPH ./retained ANY
+                        CREATE GRAPH CURRENT_SCHEMA/transient ANY');
+    SELECT pg_backend_pid(), 'retained._graph'::regclass::oid,
+           to_regnamespace('restored') IS NULL, to_regnamespace('transient') IS NOT NULL;
+});
+my ($pid, $replacement, $dropped, $created) = split /\|/, $during;
+like($pid, qr/^\d+$/, 'identified the disconnecting client backend');
+isnt($replacement, (split /\|/, $before)[1], 'replacement has a new graph identity');
+is($dropped, 't', 'drop was visible to the issuing session');
+is($created, 't', 'creation was visible to the issuing session');
+
+ok($node->poll_query_until('postgres',
+    "SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $pid)"),
+    'the client session ended with an uncommitted transaction');
+
+# §4.5, §4.6.4 and §4.7.3(8): the server rolls back on disconnect. Probe
+# identities as well as names so that a drop-and-recreate cannot pass.
+is($node->safe_psql('postgres', $owner . q{
+    SELECT current_schema IS NULL, 'retained._graph'::regclass::oid,
+           'restored._graph'::regclass::oid;
+}), $before, 'both previously committed graph identities were restored');
+is($node->safe_psql('postgres', $owner . q{
+    SELECT to_regnamespace('transient') IS NULL,
+           NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'transient');
+    SELECT gql.request('DROP GRAPH retained DROP GRAPH /restored');
+}), 't|t', 'no physical or catalog residue and the next session can reuse the root');
+
+# The backend keeps its initial graph and a copy in a session parameter
+# across SQL transactions. Change the generation in a second connection to
+# model a replacement at exactly the same catalog OID and logical name.
+$node->safe_psql('postgres', q{
+    ALTER ROLE session_owner SET pg_gql.home_graph = 'session_target';
+} . $owner . q{
+    SELECT gql.request('CREATE GRAPH session_target ANY CREATE GRAPH pg_session_peer ANY');
+    SELECT gql.create_graph('session_legacy');
+    COMMENT ON COLUMN session_legacy._graph.generation IS NULL;
+});
+my $reader = $node->background_psql('postgres');
+$reader->query_safe($owner . q{
+    SELECT gql.request('SESSION SET GRAPH $saved = CURRENT_GRAPH');
+});
+my $read = q{
+    SELECT count(*) FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value);
+    SELECT count(*) FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value);
+};
+my $stale = q{
+    DO $$
+    DECLARE q text;
+    BEGIN
+        FOREACH q IN ARRAY ARRAY['MATCH (n) RETURN n','USE $saved MATCH (n) RETURN n'] LOOP
+            BEGIN
+                PERFORM FROM gql.request(q) AS r(n gql.typed_node_value);
+                RAISE EXCEPTION 'stale session graph reached a replacement';
+            EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+            END;
+        END LOOP;
+    END $$;
+    SELECT count(*) FROM gql.request('USE session_target MATCH (n) RETURN n') AS r(n gql.typed_node_value);
+};
+my $stamp = q{
+    SELECT 'session_target._graph'::regclass::oid, col_description('session_target._graph'::regclass,2);
+};
+my $change = q{
+    SELECT format('COMMENT ON COLUMN session_target._graph.generation IS %L',
+                  col_description(format('%I._graph',storage_schema)::regclass,2))
+        FROM gql.graphs WHERE graph_name = 'pg_session_peer' \gexec
+};
+my $pinned = $node->safe_psql('postgres', $owner . $stamp);
+like($pinned, qr/^\d+\|pggql graph instance: [0-9a-f]{32}$/, 'the metadata OID has a generation');
+is($reader->query_safe($read), "0\n0", 'both pins initially resolve');
+$node->safe_psql('postgres', $owner . 'BEGIN;' . $change . 'ROLLBACK;');
+is($reader->query_safe($read), "0\n0", 'rollback preserved both pins across sessions');
+my $changed = $node->safe_psql('postgres', $owner . $change . $stamp);
+is((split /\|/, $changed)[0], (split /\|/, $pinned)[0], 'the simulated recycled OID is identical');
+isnt($changed, $pinned, 'the committed generation differs');
+is($reader->query_safe($stale), '0', 'OID reuse invalidates both pins but permits explicit lookup');
+$reader->query_safe(q{
+    SELECT gql.request('SESSION CLOSE');
+    SELECT gql.request('SESSION SET GRAPH $saved = CURRENT_GRAPH');
+});
+is($reader->query_safe($read), "0\n0", 'a fresh session takes the current identity');
+$node->safe_psql('postgres', $owner . q{
+    SELECT gql.request('CREATE OR REPLACE GRAPH session_target ANY');
+});
+is($reader->query_safe($stale), '0', 'ordinary same-name replacement also invalidates both pins');
+$reader->quit;
+
+# A normal dump preserves the instance independently of the logical name.
+# A graph with no generation marker simulates storage from an older release.
+my $markers = $owner . q{
+    SELECT graph_name, col_description(format('%I._graph',storage_schema)::regclass,2)
+        FROM gql.graphs ORDER BY graph_name;
+};
+my $saved = $node->safe_psql('postgres', $markers);
+like($saved, qr/^session_legacy\|$/m, 'the legacy graph has no marker');
+like($saved, qr/^pg_session_peer\|pggql graph instance: [0-9a-f]{32}$/m, 'the mapped name still resolves');
+my $dump = $node->basedir . '/session.dump';
+$node->command_ok(['pg_dump', '--format=custom', '--file', $dump, '--dbname', $node->connstr('postgres')],
+    'dump graph names and instance markers');
+$node->safe_psql('postgres', 'CREATE DATABASE session_restored');
+$node->command_ok(['pg_restore', '--exit-on-error', '--dbname', $node->connstr('session_restored'), $dump],
+    'restore graphs with and without markers');
+is($node->safe_psql('session_restored', $markers), $saved, 'names and markers survive logical restore');
+is($node->safe_psql('session_restored', $owner . q{
+    SELECT gql.request('SESSION SET GRAPH session_legacy SESSION SET GRAPH $old = CURRENT_GRAPH');
+    SELECT count(*) FROM gql.request('USE $old MATCH (n) RETURN n') AS r(n gql.node_value);
+    SELECT gql.request('SESSION SET GRAPH pg_session_peer');
+    SELECT count(*) FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value);
+}), "0\n0", 'restored legacy and mapped graphs both support session access');
+
+# §§4.3.1, 4.4.4 and 4.16.7. A physical database copy preserves the
+# graph metadata OID, graph and row generations and local IDs. The database
+# itself must still distinguish the copied objects on lookup and comparison.
+$node->safe_psql('postgres', q{
+    SELECT gql.request('CREATE GRAPH scope_graph ANY');
+    BEGIN;
+    INSERT INTO scope_graph._ids (id,kind) VALUES ('1','n'),('2','e');
+    INSERT INTO scope_graph.nodes (id,labels) VALUES ('1',ARRAY['N']);
+    INSERT INTO scope_graph.edges (id,source,target,label) VALUES ('2','1','1','E');
+    COMMIT;
+    CREATE TABLE scope_graph.saved_refs AS
+        SELECT * FROM gql.request('USE scope_graph MATCH (n:N)-[e:E]->() RETURN n, e')
+        AS r(n gql.node_reference,e gql.edge_reference);
+});
+my $identity = q{
+    SELECT 'scope_graph._graph'::regclass::oid, n._incarnation, e._incarnation
+        FROM scope_graph.nodes n CROSS JOIN scope_graph.edges e;
+};
+my $base_ids = $node->safe_psql('postgres', $identity);
+my $compare = q{
+    SELECT gql._compare_references(n,gql.pack_node_reference('scope_graph','1')) = 0,
+           gql._compare_references(e,gql.pack_edge_reference('scope_graph','2')) = 0
+        FROM scope_graph.saved_refs;
+};
+is($node->safe_psql('postgres', $compare), 't|t', 'live MATCH references survive a backend change');
+$node->safe_psql('postgres', 'CREATE DATABASE scope_clone TEMPLATE postgres');
+is($node->safe_psql('scope_clone', $identity), $base_ids,
+    'template copy preserves the graph OID and both row incarnations');
+my $foreign = q{
+    SET plpgsql.check_asserts = on;
+    DO $refs$
+    DECLARE
+        params gql.parameter[];
+        statement text;
+    BEGIN
+        SELECT ARRAY[ROW('n',n)::gql.parameter,ROW('e',e)::gql.parameter]
+        INTO STRICT params FROM scope_graph.saved_refs;
+        ASSERT (SELECT v FROM gql.request(
+            'USE scope_graph MATCH (n:N)-[e:E]->() RETURN n <> $n AND e <> $e AS v',
+            params) AS r(v boolean));
+        ASSERT (SELECT gql._compare_references(n,params[1].value) = 0
+                   AND gql._compare_references(e,params[2].value) = 0
+            FROM gql.request('RETURN $n AS n, $e AS e',params) AS r(n gql.node_reference,e gql.edge_reference));
+        FOR statement IN VALUES ('RETURN $n.p AS v'), ('RETURN $e.p AS v') LOOP
+            BEGIN
+                PERFORM FROM gql.request(statement,params) AS r(v gql.property_scalar);
+                RAISE EXCEPTION 'a foreign reference read a local property in %',statement;
+            EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+            END;
+        END LOOP;
+        FOR statement IN VALUES ('RETURN $n IS TYPED NODE LABEL N AS v'),
+                                ('RETURN $e IS TYPED (:N)-[:E]->(:N) AS v') LOOP
+            BEGIN
+                PERFORM FROM gql.request(statement,params) AS r(v boolean);
+                RAISE EXCEPTION 'a foreign reference read a local descriptor in %',statement;
+            EXCEPTION WHEN SQLSTATE '22G11' THEN NULL;
+            END;
+        END LOOP;
+    END $refs$;
+};
+is($node->safe_psql('scope_clone', $compare . $foreign), 'f|f',
+    'references from another database can be copied but cannot bind or resolve locally');
+
+# Use the MATCH encoder in a separate cluster with identical graph and
+# row coordinates. Only the system identifier differs between the frames.
+my $other = PostgreSQL::Test::Cluster->new('reference');
+$other->init(force_initdb => 1);
+$other->start;
+my ($graph_oid, $node_uuid, $edge_uuid) = split /\|/, $base_ids;
+my $encoded = $other->safe_psql('postgres', qq{
+    CREATE EXTENSION pg_gql;
+    SELECT gql._matched_element_reference($graph_oid,'1','$node_uuid',true),
+           gql._matched_element_reference($graph_oid,'2','$edge_uuid',false);
+});
+$other->stop;
+my ($node_ref, $edge_ref) = split /\|/, $encoded;
+is($node->safe_psql('postgres', qq{
+    UPDATE scope_graph.saved_refs SET n = '$node_ref', e = '$edge_ref';
+} . $compare . $foreign), 'f|f',
+    'another cluster cannot reuse either reference despite identical database and object coordinates');
+
+# §20.9 GR5. Check every status from a wide GF20 terminal sort without
+# writing thousands of warnings to a regression expected file.
+my ($keys_rc, $keys_out, $keys_err) = $node->psql('postgres', $owner . q{
+    SELECT gql.request('CREATE GRAPH wide_keys ANY');
+    SELECT gql.request('SESSION SET GRAPH wide_keys');
+    SELECT gql.request('INSERT (:N),(:N)');
+    SET client_min_messages = warning;
+    \set VERBOSITY sqlstate
+    SELECT count(*) FROM gql.request(
+        'MATCH (n:N) RETURN COUNT(*) AS z ORDER BY ' ||
+        repeat('COUNT(n.x),',1699) || 'COUNT(n.x)') AS t(z bigint);
+});
+is($keys_rc, 0, 'wide terminal aggregate sort succeeds');
+is($keys_out, '2', 'repeated terminal keys retain both input rows');
+my @key_warnings = ($keys_err =~ /\bWARNING:\s+01G11\b/g);
+is(scalar @key_warnings, 3400, 'each of 1700 key occurrences eliminates one NULL per row')
+    or diag(substr($keys_err, 0, 200));
+
+$node->stop;
+done_testing();

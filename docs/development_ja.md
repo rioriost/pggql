@@ -286,7 +286,7 @@ TAP は `test/t/` に置き、期待出力の空白はそのまま保存する�
 
 [GitHub Actions](../.github/workflows/) は Ubuntu 24.04 上で次の検証を行う。
 
-- `ci.yml` は PostgreSQL 18・19 の各版で SQL 回帰試験 45 本、分離試験 22 本、TAP 128 件を実行し、エンジンの結果と Lean を照合する。隣接リストの可変長整数エンコーダーを CBMC で検証する。
+- `ci.yml` は PostgreSQL 18・19 の各版で SQL 回帰試験 46 本、分離試験 22 本、TAP 162 件を実行し、エンジンの結果と Lean を照合する。最低適合の規則台帳を検査し、隣接リストの可変長整数の符号化・復号を CBMC で検証する。
 - `security.yml` は GCC と Clang の厳格な警告チェック、Clang の静的解析、CodeQL を実行する。指摘件数は各ジョブの集計で確認する。
 - `release.yml` は配布用ソースを検証し、両版で Debian パッケージの導入とランタイムイメージの動作を確認する。ブランチ上の実行では公開処理を省略する。
 - `docker-publish.yml` はイメージの検証と `linux/amd64`・`linux/arm64` 向けの Docker Hub 公開を担う。[公開手順](outreach_and_publishing_ja.md)に従い実際のタグを確認する。

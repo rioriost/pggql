@@ -133,7 +133,6 @@ BEGIN
     PERFORM gql.request('USE gr MATCH (a:S),(b:T) INSERT (a)-[:R {x:9}]->(b)');
     ASSERT (SELECT v IS NULL FROM gql.request('USE gr OPTIONAL MATCH ALL SHORTEST (a:S)-[e:R]->{1,2}(b:T)
         WHERE COUNT(e.x)=2 RETURN COLLECT_LIST(e.x) AS v') AS t(v jsonb));
-    PERFORM gql.request('DROP GRAPH gr');
 END $$;
 
 -- The SQL session zone and the current GQL displacement intentionally differ.
@@ -186,7 +185,51 @@ BEGIN
         EXCEPTION WHEN SQLSTATE '22007' THEN NULL;
         END;
     END LOOP;
+    -- §19.3 and §22.11. Equal instants may carry different offsets.
+    -- The later instant here sorts earlier if compared as local text.
+    ASSERT (SELECT v FROM gql.request($q$
+        RETURN ZONED DATETIME '2024-01-01T11:00:00-00:30' AS k
+        NEXT RETURN k = ZONED DATETIME '2024-01-01T11:30:00+00:00' AND
+                    k > ZONED DATETIME '2024-01-01T11:30:00+01:00' AND
+                    k < ZONED DATETIME '2024-01-01T11:30:00.000001+00:00' AS v$q$) AS t(v boolean));
+    ASSERT (SELECT v FROM gql.request($q$
+        LET k = ZONED DATETIME '2024-01-01T00:00:00+14:00'
+        RETURN CASE k WHEN ZONED DATETIME '2023-12-30T20:00:00-14:00'
+                      THEN TRUE ELSE FALSE END AS v$q$) AS t(v boolean));
+    ASSERT (SELECT v FROM gql.request($q$
+        USE gr MATCH (n:S)
+        RETURN NULLIF(ZONED DATETIME '2024-01-01T11:00:00-00:30',
+                      ZONED DATETIME '2024-01-01T11:30:00+00:00') IS NULL AS v$q$) AS t(v boolean));
+    ASSERT (SELECT v='2024-01-01T11:00:00-00:30' FROM gql.request($q$
+        RETURN CAST(NULLIF(ZONED DATETIME '2024-01-01T11:00:00-00:30',
+                           ZONED DATETIME '2024-01-01T11:00:00+00:00') AS STRING) AS v$q$) AS t(v text));
+    ASSERT (SELECT v IS NULL FROM gql.request($q$
+        RETURN CAST(NULL AS ZONED DATETIME) <> ZONED DATETIME '2024-01-01T11:00:00+00:00' AS v$q$) AS t(v boolean));
+    -- NEXT retains the displacement for GQL consumers, including a
+    -- second rename. A direct SQL projection still returns the instant.
+    ASSERT (SELECT v='2024-01-01T00:00:00.5+09:30' FROM gql.request($q$
+        RETURN CAST(LOCAL DATETIME '2024-01-01T00:00:00.5' AS ZONED DATETIME) AS k
+        NEXT RETURN k AS d NEXT RETURN CAST(d AS STRING) AS v$q$) AS t(v text));
+    ASSERT (SELECT v=timestamptz '2024-01-01 11:30:00+00' FROM gql.request($q$
+        RETURN ZONED DATETIME '2024-01-01T11:00:00-00:30' AS k
+        NEXT RETURN k AS v$q$) AS t(v timestamptz));
+    ASSERT (SELECT v=timestamp '2024-01-01 10:30:00' FROM gql.request($q$
+        RETURN ZONED DATETIME '2024-01-01T11:00:00-00:30' AS k
+        NEXT RETURN CAST(k AS LOCAL DATETIME) AS v$q$) AS t(v timestamp));
+    ASSERT (SELECT v='["2024-01-01T11:05:00-00:30"]' FROM gql.request($q$
+        USE gr MATCH (n:S) RETURN ZONED DATETIME '2024-01-01T11:00:00-00:30' AS k
+        NEXT RETURN [k + DURATION 'PT5M'] AS v$q$) AS t(v jsonb));
+    ASSERT (SELECT v='2024-01-01T11:00:00+05:45' FROM gql.request($q$
+        RETURN ZONED DATETIME '2024-01-01T11:00:00+05:45' AS k
+        NEXT USE gr MATCH (n:S) RETURN CAST(COALESCE(k,NULL) AS STRING) AS v$q$) AS t(v text));
+    ASSERT (SELECT v='2024-01-01T11:00:00-00:30' FROM gql.request($q$
+        RETURN CASE WHEN TRUE THEN ZONED DATETIME '2024-01-01T11:00:00-00:30' ELSE NULL END AS k
+        NEXT SELECT CAST(k AS STRING) AS v$q$) AS t(v text));
+    ASSERT (SELECT v IS NULL FROM gql.request($q$
+        RETURN CAST(NULL AS ZONED DATETIME) AS k
+        NEXT RETURN CAST(k AS STRING) AS v$q$) AS t(v text));
     PERFORM gql.request('SESSION RESET TIME ZONE');
+    PERFORM gql.request('DROP GRAPH gr');
 END $$;
 
 DROP EXTENSION pg_gql;

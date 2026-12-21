@@ -25,44 +25,7 @@
 
 #define GQL_BFS_BATCH 128
 
-typedef struct GqlBfsVertex GqlBfsVertex;
-
-typedef struct GqlBfsKey
-{
-	int64		id;
-	int64		partition;		/* First edge for branched TRAIL, depth for layered WALK. */
-} GqlBfsKey;
-
-typedef struct GqlBfsParent
-{
-	GqlBfsVertex *vertex;
-	int64		edge_id;
-	struct GqlBfsParent *next;
-} GqlBfsParent;
-
-struct GqlBfsVertex
-{
-	GqlBfsKey	key;
-	int			depth;
-	int			path_count;
-	GqlBfsVertex *next;
-	GqlBfsParent *parents;
-};
-
-typedef struct GqlBfsSide
-{
-	HTAB	   *visited;
-	GqlBfsVertex *frontier;
-	int			count;
-	int			depth;
-} GqlBfsSide;
-
-typedef enum GqlBfsOutput
-{
-	GQL_BFS_WITNESSES,
-	GQL_BFS_SCALAR_ROWS,
-	GQL_BFS_DISTINCT_SCALARS
-} GqlBfsOutput;
+#include "shortest_frontier.h"
 
 typedef struct GqlBfsDirect
 {
@@ -83,38 +46,6 @@ typedef struct GqlBfsDirect
 	const char *edge_label;
 	Size		edge_label_len;
 } GqlBfsDirect;
-
-typedef struct GqlBfs
-{
-	GqlQuery *query;
-	GqlQueryPlan *plan;
-	GqlBfsDirect *direct;
-	SPIPlanPtr	project;
-	TupleDesc	project_desc;
-	Datum	   *project_values;
-	bool	   *project_nulls;
-	GqlBfsOutput output;
-	Datum	   *nodes;
-	Datum	   *edges;
-	Datum	   *path_nodes;
-	Datum	   *path_edges;
-	GqlBfsParent **choices;
-	HTAB	   *viable;
-	int			max_states;
-	int			states;
-	int			min_hops;
-	int			max_hops;
-	int64		path_limit;
-	int64		groups_left;
-	int			selected;
-	int			batch_rows;
-	int			buffer_depth;
-	int			rows;
-	int			depth;
-	int			depth_key_limit;	/* Zero unless depth contributes to the key. */
-	void		(*emit) (HeapTuple, TupleDesc, void *);
-	void	   *emit_data;
-} GqlBfs;
 
 static void
 close_direct_scan(GqlBfsDirect *direct)
@@ -175,31 +106,7 @@ close_direct_scan(GqlBfsDirect *direct)
 	}
 }
 
-static void
-charge_states(GqlBfs *search, int count)
-{
-	CHECK_FOR_INTERRUPTS();
-	if (count > search->max_states - search->states)
-	{
-		close_direct_scan(search->direct);
-		ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("GQL shortest search exceeded max_states (%d)", search->max_states),
-				 errhint("Use a smaller hop bound or a larger state bound.")));
-	}
-	search->states += count;
-}
-
-static void
-charge_paths(GqlBfs *search, int64 paths)
-{
-	int			count = Min(paths, search->max_states);
-
-	if (search->path_limit > 0)
-		count = Min(count, search->path_limit - search->selected);
-	charge_states(search, count);
-	search->selected += count;
-}
+#include "shortest_budget.h"
 
 static ArrayType *
 id_array(Datum *ids, int count, Oid graphid)
@@ -1129,13 +1036,7 @@ search_walk_layers(GqlQuery *query, GqlBfs *search, SPIPlanPtr expand, SPIPlanPt
 		search->groups_left = remaining;
 }
 
-static GqlBfsVertex *
-match_cut(const GqlBfsSide *other, const GqlBfsVertex *vertex)
-{
-	GqlBfsVertex *match = hash_search(other->visited, &vertex->key, HASH_FIND, NULL);
-
-	return match != NULL && match->depth == other->depth ? match : NULL;
-}
+#include "shortest_cut.h"
 
 static bool
 search_bidirectional(GqlQuery *query, GqlBfs *search, SPIPlanPtr expand,
@@ -1275,20 +1176,7 @@ search_pair(GqlQuery *query, GqlBfs *search, SPIPlanPtr expand, SPIPlanPtr reach
 	return complete;
 }
 
-static bool
-qualifies_length(SPIPlanPtr qualify, GqlQueryPlan *plan)
-{
-	bool		isnull;
-	Datum		result;
-
-	if (qualify == NULL)
-		return true;
-	if (SPI_execute_plan(qualify, plan->values, plan->nulls, true, 1) != SPI_OK_SELECT || SPI_processed != 1)
-		elog(ERROR, "could not qualify GQL shortest search length range");
-	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
-	SPI_freetuptable(SPI_tuptable);
-	return !isnull && DatumGetBool(result);
-}
+#include "shortest_qualification.h"
 
 static void
 copy_history(HeapTuple tuple, TupleDesc desc, int column, Datum *dest, int expected, Oid graphid)

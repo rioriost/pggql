@@ -174,3 +174,30 @@ step b_graph_conflict: DO $$ BEGIN PERFORM gql.request('CREATE GRAPH conditional
 step a_commit: COMMIT;
 step b_graph_conflict: <... completed>
 step b_commit: COMMIT;
+
+starting permutation: a_setup_sites a_begin a_swap b_drop_wait a_commit check_protected
+step a_setup_sites: DO $$ BEGIN PERFORM gql.request('CREATE GRAPH conditional_graph ANY CREATE GRAPH protected_graph ANY'); PERFORM gql.request('USE protected_graph INSERT (:Safe)'); END $$;
+step a_begin: BEGIN;
+step a_swap: ALTER SCHEMA conditional_graph RENAME TO displaced_graph; ALTER SCHEMA protected_graph RENAME TO conditional_graph;
+step b_drop_wait: DO $$ BEGIN PERFORM gql.request('CREATE GRAPH new_graph ANY DROP GRAPH conditional_graph'); RAISE EXCEPTION 'drop changed target'; EXCEPTION WHEN serialization_failure THEN ASSERT SQLERRM LIKE 'GQL graph %changed while locking storage',SQLERRM; END $$; <waiting ...>
+step a_commit: COMMIT;
+step b_drop_wait: <... completed>
+step check_protected: DO $$ BEGIN ASSERT to_regnamespace('new_graph') IS NULL AND to_regnamespace('displaced_graph') IS NOT NULL AND (SELECT count(*)=1 FROM conditional_graph.nodes); END $$;
+
+starting permutation: a_setup_sites a_begin a_swap b_replace_wait a_commit check_protected
+step a_setup_sites: DO $$ BEGIN PERFORM gql.request('CREATE GRAPH conditional_graph ANY CREATE GRAPH protected_graph ANY'); PERFORM gql.request('USE protected_graph INSERT (:Safe)'); END $$;
+step a_begin: BEGIN;
+step a_swap: ALTER SCHEMA conditional_graph RENAME TO displaced_graph; ALTER SCHEMA protected_graph RENAME TO conditional_graph;
+step b_replace_wait: DO $$ BEGIN PERFORM gql.request('CREATE OR REPLACE GRAPH conditional_graph ANY'); RAISE EXCEPTION 'replace changed target'; EXCEPTION WHEN serialization_failure THEN ASSERT SQLERRM LIKE 'GQL graph %changed while locking storage',SQLERRM; END $$; <waiting ...>
+step a_commit: COMMIT;
+step b_replace_wait: <... completed>
+step check_protected: DO $$ BEGIN ASSERT to_regnamespace('new_graph') IS NULL AND to_regnamespace('displaced_graph') IS NOT NULL AND (SELECT count(*)=1 FROM conditional_graph.nodes); END $$;
+
+starting permutation: a_setup_sites a_begin a_swap b_recover a_abort check_recovered
+step a_setup_sites: DO $$ BEGIN PERFORM gql.request('CREATE GRAPH conditional_graph ANY CREATE GRAPH protected_graph ANY'); PERFORM gql.request('USE protected_graph INSERT (:Safe)'); END $$;
+step a_begin: BEGIN;
+step a_swap: ALTER SCHEMA conditional_graph RENAME TO displaced_graph; ALTER SCHEMA protected_graph RENAME TO conditional_graph;
+step b_recover: DO $$ BEGIN PERFORM gql.request('DROP GRAPH conditional_graph'); END $$; <waiting ...>
+step a_abort: ROLLBACK;
+step b_recover: <... completed>
+step check_recovered: DO $$ BEGIN ASSERT to_regnamespace('conditional_graph') IS NULL AND (SELECT count(*)=1 FROM protected_graph.nodes); END $$;

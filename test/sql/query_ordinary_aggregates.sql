@@ -93,6 +93,10 @@ BEGIN
     ASSERT (SELECT v FROM gql.request('USE gr MATCH (n:S) RETURN n.i = 1 AS v') AS t(v boolean));
 
     ASSERT (SELECT v FROM gql.request('RETURN (MIN(TRUE)) AS v') AS t(v boolean));
+    ASSERT (SELECT lo AND NOT hi AND absent IS NULL FROM gql.request($q$
+        RETURN (MIN(CAST(TRUE AS BOOL))) AS lo,(MAX(1=0)) AS hi,
+               (MAX(CAST(NULL AS BOOL))) AS absent
+    $q$) AS t(lo boolean,hi boolean,absent boolean));
     ASSERT (SELECT v FROM gql.request(
         'RETURN (CASE WHEN COUNT(1) = 1 THEN TRUE ELSE FALSE END) AS v') AS t(v boolean));
     ASSERT (SELECT v = 1 FROM gql.request(

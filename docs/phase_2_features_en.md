@@ -7,6 +7,30 @@ It records implemented features, test evidence, and the ISO GQL feature matrix.
 It is not a formal standards conformance claim. `make test` runs the SQL regressions,
 isolation tests and TAP suites in Apple Container.
 
+## Binding tables and scalar session values
+
+The [binding table tests](../test/sql/query_binding_tables.sql) check the order of
+explicit items and the ascending order of names in `RETURN *`, including local
+`LET` variables. A bare `LET` reference keeps its name. In the supported
+`NEXT` and inline `CALL` forms, `YIELD` projects the completed result, after
+`DISTINCT` and paging. Hidden names cannot reach earlier columns.
+[Fixed pattern tests](../test/sql/query_semantics.sql) cover repeated node, edge
+and path names, candidate errors and an intervening limit. Quantified patterns,
+adjacent node patterns and typed element aliases in a subsequent `LET` can
+still give incorrect results or fail after `NEXT`.
+
+[Session tests](../test/sql/query_minimum.sql) check that `SESSION SET VALUE`
+preserves the scalar family and numeric scale of an existing parameter on
+assignment of `NULL`. A new parameter without a contextual type defaults to
+nullable Boolean. `UNKNOWN` has Boolean type even when used in property writes.
+
+For fixed reads, a page after `NEXT` operates on the preceding table.
+Earlier sort keys are resolved before later `LET` bindings are introduced.
+Sequential sorts retain the source fields until projection, including when
+the result is an aggregate. A leading or terminal `FILTER` on a simple fixed
+match has a separate evaluation stage. Intermediate filters and filters with
+multiple input stages or quantified patterns still have unsupported cases.
+
 <a id="execution-scope"></a>
 
 ## Syntax flags and execution evidence
@@ -17,7 +41,7 @@ The [flagger regression](../test/sql/query_iso_flags.sql) checks representative 
 
 | Feature | Recognized syntax | Execution and checks |
 | --- | --- | --- |
-| Session values | `GS03`, `GS14` | Send `SESSION SET VALUE $v = 42` to `gql.request` separately. Exact numbers, booleans and ordinary text literals persist on the connection. Explicit arguments override a value for one request. `IF NOT EXISTS` keeps an existing value. Typed declarations and general initializer expressions are unsupported. |
+| Session values | `GS03`, `GS14` | Send `SESSION SET VALUE $v = 42` to `gql.request` separately. Exact numbers, booleans and ordinary text literals persist on the connection. An initializer can copy a scalar parameter. A preceding SET takes priority over a supplied argument, which otherwise shadows the saved value for one request. A referenced argument must fit the declared type. Reassignment preserves int32 bounds and decimal scale through NULL and rejects precision loss with 22003. `IF NOT EXISTS` retains the value but still checks source names. Explicit type annotations, floating-point initializers, text containing U+0000 and general expressions remain unsupported. |
 | Settings and resets | `GS04`–`GS09`, `GS15`–`GS18` | A request validates changes in order and applies them together on success. `SESSION RESET` and `SESSION RESET ALL CHARACTERISTICS` also clear parameters. Only the root schema is available. Time zone offsets accept `Z`, ±HH, ±HHMM and ±HH:MM up to ±14:00. |
 | Graph references | `GS01`, `GS12`, `GE01`, `GE04` | `SESSION SET GRAPH $g = ga` retains graph identity for `USE $g` and `GRAPH $g`. Access after a drop or replacement fails with `22G11`. `CURRENT_GRAPH` uses the working graph of each branch or stage. SQL receives the name as a JSON string. Graph constructors are unsupported. |
 | Binding tables | `GS02`, `GS10`, `GS13`, `GE02`, `GE05`, `GQ23` | After `SESSION SET TABLE $t = TABLE { RETURN 1 AS a }`, `RETURN TABLE $t AS t` yields `[{"a":1}]`. For `FOR r IN TABLE $t WITH ORDINALITY ord RETURN r.a AS a, ord AS j` declare SQL columns `a jsonb, j bigint`. This supports one row of aliased scalar constants and copies of such a table. Persistent named tables and general table subqueries are unsupported. |
@@ -27,7 +51,34 @@ The [flagger regression](../test/sql/query_iso_flags.sql) checks representative 
 
 `IS TYPED` checks the bounds of each member in forms such as `ANY<UINT8 | VARCHAR(1)>` and `UINT8 | UINT16`. Bounded unions in `CAST` and DDL are outside this support. Simple CASE also accepts WHEN IS TYPED. Direct list and record tests check element types, cardinality and fields recursively. Dynamic properties preserve exact and approximate numbers and U+0000. A direct graph value compares unequal to its name as text. The implementation-defined cross-family order (IV010) for recognized operands is scalar, graph, then binding table. Homogeneous `CASE` and `COALESCE` expressions preserve these references. Mixed graph, table and scalar result branches in those forms and explicit composite columns raise `0A000` where detected. The SQL carrier alone does not preserve the reference type. General expression coverage remains incomplete.
 
-Integer names ending in a width use that many bits, including `INT8` (−128 through 127) and `UINT8` (0 through 255). `INT(p)` uses decimal digits. `DECIMAL(p,s)` rejects overflow and excess nonzero fractional digits. Lengths count characters for text and octets for binary values. `FLOAT(p)` uses the PostgreSQL binary precision bands 1–24 and 25–53. `FLOAT32` and `REAL` check the single-precision range and round casts to single precision while retaining the SQL `float8` carrier. Scaled floats and widths 16, 128 and 256 are flag-only forms. These are implementation choices for the supported scalar subset.
+Integer suffixes give the bit width. For example, `INT8` covers −128 through 127 and `UINT8` covers 0 through 255.
+The parameter in `INT(p)` or `UINT(p)` specifies a minimum number of binary magnitude bits.
+Requests of 1–9, 10–18, 19–38 and 39 through the maximum select 32, 64, 128 and 256 bits respectively.
+The maximum request is 255 for signed integers and 256 for unsigned integers. To keep existing SQL carriers,
+`UINT(10)` through `UINT(18)` use 63 unsigned bits in a PostgreSQL `bigint`, with preferred name `UINT(18)`.
+A value outside the requested decimal digit count can now fit the selected integer type.
+Use `DECIMAL(p,s)` to limit decimal precision and scale. The integer part may have up to 131,072 digits and the fractional part up to 16,383 digits. A bounded exact assignment rejects overflow or lost nonzero digits with `22003`.
+Bare `DECIMAL` retains the variable scale of SQL `numeric`. Text lengths count characters and binary lengths count octets.
+
+A bare `CHAR` has length one. `CHAR(n)` and `STRING(n,n)` describe the same fixed interval.
+`STRING` and `VARCHAR` accept zero through 131,072 characters. Explicit upper lengths above this limit are rejected.
+A typed `LET` pads short inputs with spaces and can discard only U+0020 from the end.
+Discarding any other character raises `22001`. Type predicates and graph constraints check the original length.
+The flagger reports GV32 only for a written fixed length. Before rebuilding closed graph constraints,
+check existing bare `CHAR` fields and declarations with lengths above 131,072.
+
+An explicit CAST in `gql.request` pads short character strings on the right and truncates long
+strings, reporting `01004` if any discarded character differs from U+0020. If the Boolean spelling
+`TRUE` or `FALSE` exceeds the limit, the request fails with `22001`. A CAST from a string to Boolean
+trims U+0020 at both ends and accepts `TRUE`, `FALSE` and `UNKNOWN` case-insensitively.
+Any other spelling raises `22018`.
+
+`FLOAT(p[,s])` accepts precision 2–52 and exponent scale 0–10. Precision up to 23 with scale omitted or at most 7
+selects binary32. Larger supported requests select binary64. This changes the previous interpretation of precisions 1 and 24.
+The one-argument `FLOAT(53)` remains a binary64 extension flagged as `PGGQL_FLOAT53` (V040).
+The two GQL descriptors have precision and scale (23,7) and (52,10). The significands used in rounding have 24 and 53 bits.
+`FLOAT32` and `REAL` use the SQL `float8` carrier. A cast or typed `LET` rounds exact input directly to the target format,
+breaking ties to even. Floating widths 16, 128 and 256 are recognized only by the flagger.
 
 After updating the extension, the table owner must run `SELECT gql.revalidate_graph_type('my_graph');` for each pre-existing closed graph with a stored declaration. It takes exclusive table locks, rebuilds both checks, and validates existing rows. A violation leaves the data and old constraints intact. Review invalid values before retrying. Open graphs and graphs without a saved declaration cannot use this operation.
 
@@ -385,7 +436,7 @@ paths (`G004`/`GA09`) and columns from
 `SELECT` subqueries (`GQ01`) are optional and do not count as
 minimum-conformance gaps. The source limit
 is separate from `IL018` for quantifiers and
-`IL015` for result record width. `gql.flag` also inspected
+`IL015` for record width. `gql.flag` also inspected
 299,588 edge terms, 699,041 comma patterns, and more than 209,000
 consecutive clauses at the same source limit.
 
@@ -534,6 +585,22 @@ Unary `+` and `-` on these properties preserve the numeric kind (§20.21).
 Supported request arithmetic checks the simply contained numeric primaries
 before applying that expression's operators. A null primary can therefore
 null the expression without evaluating an earlier operation in the same term.
+In the typed open graph profile, arithmetic applies the strict numeric
+test when the operator is reached (§§4.14.4.2–3, 20.21). For example, if
+`n.s` is a string and `n.m` is missing, both `n.s*n.m` and `{x:n.s}.x*n.m`
+return NULL. Both reject the string with `22G03` when the other factor
+is 1. This is the implementation's choice of when to apply the optional
+repair. An unassigned record field used directly by a scalar operator
+retains the original property tag, including for nested fields.
+For a simple ungrouped `NEXT` (including `YIELD`), pggql keeps the frames
+of open scalar leaves inside list and record constructors and of fields
+projected individually. This preserves numeric tags through renaming and
+allows direct field reads without converting sibling strings to JSONB.
+The final SQL result can still request the previous JSONB, numeric or text
+carrier for supported projections. Arithmetic now uses the retained type,
+so a FLOAT calculation can return a different value or scale. Grouping,
+set operations, producers with DISTINCT or ORDER BY, non-scalar leaves
+and further projection of a nested record can still lose dynamic tags.
 Legacy JSONB numeric conversion is part of the reached operator, not the
 primary's NULL check. The guard does not suppress errors from evaluating
 another computed primary, such as a `CASE` operand of multiplication or division. Direct SQL
@@ -1562,13 +1629,13 @@ supported contexts described above, not to the full language.
 | `IL001`, `IL002` | In `native-typed-v3` open graphs, label counts range from 0 to 16 for nodes and are exactly 1 for edges. The maximum is 65,536 properties per element, including explicit NULL members, with a separate 16 MiB map storage limit. PostgreSQL 18.7 public requests read values at these bounds in a request-created graph. SQL storage rejected 17 node labels, an empty edge label, 65,537 properties on either kind of element, and a map one byte over 16 MiB. Legacy JSONB was a read control, not a check of native storage limits. |
 | `IL009` | Supported variable-length character string concatenation has a minimum result length of zero, including with framed strings. |
 | `IL010`, `IL013`, `IV023` | An unsigned integer token may contain up to 131,072 digits, excluding separators and its radix prefix. Supported scalar strings have a 131,072-character limit, measured in characters, not bytes. In fixed `gql.request` reads, evaluated scalar property values are checked in projections, comparisons, map and inline predicates, input sorts, and explicit `EXISTS` query projections; an oversized legacy JSONB string reports `22001` even if only its trailing U+0020 exceeds the limit. No value is checked on an empty match or in a skipped arm. Where an operation permits truncation of excess whitespace, only U+0020 can be discarded. |
-| `IL015` (result records) | A `RETURN` result record has at most 64 fields, including fields expanded from `RETURN *`. A wider `RETURN` in `gql.request` fails annotation with `42000` and status detail, even inside an unevaluated arm. The direct SQL query API retains `54000`. This is not a claim about arbitrary record, path, or list constructors. |
+| `IL015` (record types) | A GQL record has at most 524,288 fields. A name shared by two records counts once after amendment. The 2 MiB source limit and expression limits can be reached earlier. The SQL interface accepts at most 64 `RETURN` columns including fields expanded from `RETURN *`. A wider `RETURN` in `gql.request` fails annotation with `42000` and status detail, even in an unevaluated arm. The direct SQL query API retains `54000`. |
 | `IL020`, `IW015`, `IW016` | The [request catalog](phase_2_graph_ddl_en.md) exposes one unnamed root schema, also the home and current schema. Bare `name`, `/name`, `./name`, `CURRENT_SCHEMA/name`, and `HOME_SCHEMA/name` address the same logical graph. Directory depth is zero: pggql does not create or populate GQL directories or provision graphs in the root automatically. PostgreSQL storage schemas are not GQL directories. |
 | `ID022`, `IA015`, `IW014`, `IW023` | Supported UTF-8 comparisons use `UCS_BASIC` without padding. A canonical name is its exact decoded spelling. No pair of names is classified as visually confusable. |
 | `IE003` | The UTF-8 bare-name profile follows UAX31-R1-2, with UAX31-R1-1 as its base. Use the server Unicode version’s `XID_Start` plus U+005F for Start, `XID_Continue` for Continue, and an empty Medial set. Remove the §21.3 forbidden categories from both sets (in particular `Cf` removes U+200C and U+200D). Require 1–127 characters and exclude spellings whose case-normal form is a reserved word. A bare general parameter name may also start with a Continue character. |
-| `IV001` | The UTF-8 profile receives source in PostgreSQL `text`, which cannot carry a literal U+0000. GQL string literals can represent it with a Unicode escape. |
-| `IW006` | Each `gql.request` takes its parameter dictionary from a `gql.parameter[]` argument that is empty by default and one-dimensional if populated. Names are matched against the exact decoded GQL name, without case folding or normalization. Duplicate entries are rejected; a referenced name absent from the dictionary reports `42000` with status detail, rather than producing NULL. Direct SQL supplies parameters as a JSONB object (`gql.query`/`gql.execute`) or as `gql.parameter[]` (`gql.query_typed`). Only `gql.request` accepts exact numeric frames, explicitly typed NULLs, and node and edge references from `native-typed-v3` in that array, preserving scale and declared type (§20.4, §22.1). A plain SQL NULL field carries no explicit parameter value type. Fixed requests can compare and combine supplied references with singleton `MATCH` bindings from `native-typed-v3`. |
-| `IA014`, `ID085` | A `NULL` projected with no contextual type by a request `RETURN` defaults to nullable `BOOLEAN`, without `42001` (§4.12.6, §21.2). This covers bare and parenthesized `NULL`, valid `CASE`, `COALESCE`, and `NULLIF` with no other result type, and projected vertical `MIN`/`MAX` with such an operand (§20.9). The fallback does not override operand context. Typing in other contexts remains open; `GV71` (`NULL` type syntax) is not claimed. |
+| `IV001` | Source text in the UTF-8 profile comprises U+0001 through U+D7FF and U+E000 through U+10FFFF, subject to token-specific restrictions. PostgreSQL `text` excludes U+0000. GQL string literals can represent it with a Unicode escape. |
+| `IW006` | Each `gql.request` takes its parameter dictionary from a `gql.parameter[]` argument that is empty by default and one-dimensional if populated. Names are matched against the exact decoded GQL name, without case folding or normalization. Duplicate entries are rejected; a referenced name absent from the dictionary reports `42000` with status detail, rather than producing NULL. Direct SQL supplies parameters as a JSONB object (`gql.query`/`gql.execute`) or as `gql.parameter[]` (`gql.query_typed`). Both `gql.query_typed` and `gql.request` preserve the scale of exact numeric frames in that array. The request interface also accepts explicitly typed NULLs and node and edge references from `native-typed-v3` (§20.4, §22.1). A plain SQL NULL field carries no explicit parameter value type. Fixed requests can compare and combine supplied references with singleton `MATCH` bindings from `native-typed-v3`. |
+| `IA014`, `ID085` | A `NULL` projected with no contextual type by a request `RETURN` defaults to nullable `BOOLEAN`, without `42001` (§4.12.6, §21.2). This covers bare and parenthesized `NULL`, valid `CASE`, `COALESCE`, and `NULLIF` with no other result type, and projected vertical `MIN`/`MAX` with such an operand (§20.9). A numeric or character result in another branch can supply the context instead. For example, `CASE WHEN FALSE THEN 's' END` yields a nullable string. `SUM(NULL)` and `AVG(NULL)` alone supply no unique numeric type and raise `42000`. A numeric branch such as `SUM(CASE WHEN TRUE THEN NULL ELSE 1 END)` provides the missing type. In supported `LET`, `NEXT` and inline `CALL` forms, later expressions see the selected type even when the SQL carrier is JSONB. Inference at other sites remains open. `GV71` (the `NULL` type syntax) remains outside this profile. |
 | `IA019` | Bidirectional controls must be escaped in string literals and are not permitted in comments. |
 | `IA020` | UTF-8 delimited identifiers may contain private-use characters (`Co`). These characters are not part of the bare-identifier repertoire. |
 | `IA003` | Supported UTF-8 comparisons and string functions for length, trimming, slicing, and case conversion use the original code-point sequence of unnormalized strings rather than normalizing it first. This includes strings containing U+0000. |
@@ -1578,7 +1645,7 @@ supported contexts described above, not to the full language.
 | `ID001`, `IV015`, `IW002` | The PostgreSQL session authorization role is the GQL principal. Authorization identifiers use SQL role names, with PostgreSQL's regular and quoted identifier rules and its name limit (63 bytes in the reference build). PostgreSQL role management creates and removes these principals; pggql has no separate principal registry. |
 | `ID002` | The principal's home schema is the root. A database-specific `ALTER ROLE ... SET pg_gql.home_graph` takes precedence over a global role setting; a plain `SET` does not configure the association. An unset or empty setting or a nonexistent named graph leaves the initial working graph unset. If present, the initial graph is pinned by identity. Neither changing the setting nor creating or replacing the named graph refreshes the initial choice. An ambient read that needs the unset graph reports `42000`; one that needs a dropped or replaced pinned graph reports `22G11`. |
 | `ID003` | Each request uses the effective SQL role; privileges are not cached with the session. Reads apply storage schema and table ACLs and RLS. The role needs SQL `EXECUTE` on `gql.request` and, for catalog requests, on `gql.execute_ddl`. Creating or replacing an open graph requires database `CREATE` and `EXECUTE` on the storage helper `gql.create_graph(text)`; dropping or replacing an existing graph requires storage schema ownership and graph read privileges. |
-| `IW001` | A client opens a PostgreSQL connection and submits a program to `gql.request`. After the SQL arguments are accepted, the first call initializes the logical session before parsing GQL. The client can end it with `SESSION CLOSE` or by disconnecting. |
+| `IW001` | A client opens a PostgreSQL connection and submits a program to `gql.request`. After the SQL arguments are accepted, the first call initializes the logical session before parsing GQL. The client can end it with `SESSION CLOSE` or by disconnecting. See the [libpq adapter](../src/pggql_client.h) for transaction diagnostics and [usage notes](client_status_ja.md). |
 | `ID048`, `ID049`, `IW003` | [`gql.request`](phase_2a_query_en.md#request-sessions) starts with a `+00:00` time zone displacement independent of PostgreSQL `TimeZone`, and an empty session parameter dictionary. Request parameters do not carry over. A request under a different SQL session authorization starts a new session; `SET ROLE` alone does not. A successful standalone or terminal `SESSION CLOSE` ends the session without disconnecting or committing the SQL transaction. A failure in the preceding program does not close it. |
 | `ID006`, `IE002`, `IE004`, `IW004`, `IW005` | In the reference environment PostgreSQL defaults to `READ COMMITTED`, `READ WRITE`, and `NOT DEFERRABLE`. Requests inherit PostgreSQL's transaction characteristics and isolation behavior. Use SQL `BEGIN`, `COMMIT`, and `ROLLBACK`; standalone SQL statements use implicit transactions. The SQL command result or error reports transaction termination, not the GQL request completion notice. |
 | `IW025` | One request can contain consecutive open-graph create, replace, and drop clauses without intervening semicolons. The bridge checks syntax, graph state, and catalog permissions before executing such a sequence; clauses run in order and see earlier changes. In a writable transaction, denied execution of `gql.create_graph(text)` for a create that would run reports SQL `42501` before any earlier drop or replacement can fire DDL event triggers. In a read-only transaction the catalog checks still run before `25G03`; an invalid name or denied catalog access can report `42000` first. Separate successful catalog requests can share the caller's SQL transaction and roll back together. |
@@ -1594,15 +1661,16 @@ supported contexts described above, not to the full language.
 | `IW019` (character strings) | For supported `CASE` and `COALESCE` with known character-string arms, the common type is the regular variable-length `STRING` with the documented limit, not a length inferred from the arms. The SQL carrier may differ to preserve U+0000. |
 | `IW019` (open element references) | In fixed open-graph requests, the common type of supported same-kind `CASE` and `COALESCE` arms is the open node or edge reference type for that kind. Labels and graph identity do not create subtypes; an optional match can make the reference nullable. Tests on PostgreSQL 18.7 used references with the same local ID in two request-created typed graphs, covering comparisons, dereferences, input sorting, correlated queries, typed NULLs, and skipped versus reached deleted referents. Node and edge arms have no common reference type and are rejected during annotation, even on empty input. |
 | `IW019` (declared container scope) | The checked list and closed-record declarations require optional syntax. Returning list or object shapes through direct SQL JSONB is not evidence that either is a declared GQL container type. This scope check does not close the general common-type audit. |
-| `IW021` (dynamic exact arithmetic operands) | In supported fixed requests on either storage layout, exact arithmetic chooses the first exact type that contains each reached dynamic operand: `INTEGER`, `BIGINT`, then general exact numeric. A selected integer's range applies to unary signs before any broader result conversion; both integer types contribute scale zero to binary arithmetic. Static exact operands and general exact numeric candidates retain their scale. `BIGINT` uses a scale-zero exact SQL carrier. Bare property projections and direct SQL do not apply this selection. This is not a general precedence or assignment mechanism. |
+| `IW021` (dynamic exact arithmetic operands) | In supported fixed requests on either storage layout, exact arithmetic chooses the first exact type that contains each reached dynamic operand: `INTEGER`, `BIGINT`, then general exact numeric. A selected integer's range applies to unary signs before any broader result conversion; both integer types contribute scale zero to binary arithmetic. Static exact operands and general exact numeric candidates retain their scale. An arithmetic result keeps the range and scale selected by the operation, even when its value happens to fit a narrower integer. This also applies when another sign reverses a preceding negation. With only arithmetic results and NULL alternatives, `CASE` and `COALESCE` preserve the range and scale. A raw open property in any result arm can require another type selection, even if a different arm supplies the value. Only the first operand of `NULLIF` contributes to its result type. `BIGINT` uses a scale-zero exact SQL carrier. Bare property projections and direct SQL do not apply this selection. This is not a general precedence or assignment mechanism. |
 | `IW021` (string operand controls) | In `UPPER` and concatenation inside `CHAR_LENGTH`, the tested dynamic operand requires a `STRING`. Both layouts returned the expected string result, propagated missing properties as NULL, and reported `22G03` with its status description for reached Boolean, integer, and floating-point inputs (a JSONB number surrogate in the legacy layout). Unselected arms did not cure their inputs. This checks a single candidate family, not the general precedence among multiple candidates. |
-| `IW022` (inferred scalar results) | Supported fixed request scalar results do not use an additional non-null proof to specialize an inferred nullable type to its material variant. This choice does not override rules that explicitly determine nullability. |
-| `ID023`, `IV008` | The normal names of the four supported regular scalar types are `STRING`, `BOOLEAN`, `INTEGER`, and `FLOAT` (§18.9). `VARCHAR`, `BOOL`, and `SIGNED INTEGER`/`INT` denote the same types as their respective normal forms. These names do not change the SQL transport types. |
+| `IW022` (inferred scalar results) | In fixed requests, non-null Boolean, string and numeric literals have material types. A scalar `CASE` with material results in every branch, including `ELSE`, preserves that property. An omitted `ELSE`, a `NULL` result arm or `NULLIF` keeps the result nullable. For `COALESCE` a guaranteed material argument suffices to exclude NULL. A single-row `MIN` or `MAX` inherits its operand type. `EXISTS`, `IS [NOT] NULL` and truth tests yield a material Boolean even under `NOT`. Ordinary comparisons and normalization tests can return UNKNOWN. The same distinction applies to predicates testing aggregate results. Element choices retain their reference family. A mandatory binding stays material through an optional match. New optional bindings can be NULL. Inference does not override explicit requirements. Unary signs preserve the numeric type across NEXT. Character operations preserve the source’s nullability and also allow NULL when a trim character or substring length can be NULL. A string containing U+0000 remains a string. |
+| `ID023`, `IV008` | The regular representatives are `STRING`, `BOOLEAN`, `INT32` and `FLOAT64`. The STRING descriptor carries both length bounds. The regular names `INTEGER` and `FLOAT` retain their SQL carriers. |
 | `ID089`, `ID090`, `ID091` (open graphs) | pggql uses `GRAPH`, `NODE`, and `EDGE` as the preferred terms for open graphs and their references, including `NODE REFERENCE` and `EDGE REFERENCE` as base type names. `PROPERTY GRAPH` is an alternative spelling for graph catalog commands and the open type. `gql.request` does not expose GQL type descriptors. |
 | `ID028` | Signed regular `INTEGER` has binary precision 31 (excluding the sign) and scale zero. The `BIGINT` cast target has binary precision 63 and scale zero. The property carrier preserves its values in compact integer or exact numeric form without a separate BIGINT tag. |
 | `ID037`, `ID079` | Regular `FLOAT` and unsuffixed scientific literals use finite IEEE binary64: binary precision 52 and exponent scale 10 in GQL terms, including subnormals and both signs of zero. |
 | `IA004`–`IA006` (approximate literals) | For scientific literals of regular `FLOAT`, the request and Flagger convert the signed decimal value (mantissa times a power of ten) directly to binary64 (§4.16.5, §21.2). Conversion rounds to nearest with ties to even, including nonzero values rounded to signed zero. A literal outside the finite magnitude bound raises `22003` before it can round into range. |
 | `IA005`, `IA006` (implicit conditional casts) | In supported request `CASE` and `COALESCE` expressions with declared `FLOAT` result type, the selected exact number rounds to nearest binary64, ties to even (§20.7–§20.8). Unlike a literal, a selected value just beyond the finite magnitude bound can round back into range. A result that would overflow or round from nonzero to zero raises `22003` with the status description. Unselected arms are not converted. |
+| `IA007` (exact division) | At the fixed quotient scale of 1,000, a magnitude less than half a unit (`5 × 10^-1001`) above the maximum rounds to the endpoint. An excess of half a unit or more raises `22003` for either sign. A nonzero quotient rounded to zero raises an arithmetic error independently of whether an in-range approximation exists. |
 | `IL023` | The normal binary64 exponent range is -1022 through 1023; subnormals extend nonzero magnitudes down to `2^-1074`. `gql.request` scalar arithmetic reports `22003` for overflow and for nonzero magnitudes below `2^-1074`, even if they would round to that bound. Supported scalar `FLOAT` arithmetic attaches the status description, including mixed exact/`FLOAT` sums and differences. |
 | `IA010`, `IA011`, `ID063`, `ID064`, `ID067` | Arithmetic involving `FLOAT` uses finite binary64 with the exponent limits above; exact dyadic arithmetic uses PostgreSQL `numeric`. Request exact division has precision 132,072 and fixed scale 1,000, with one rounding to nearest and ties away from zero. Direct SQL retains the variable quotient scale. Requests attach the `22003` description for exact precision overflow, excess product scale, and a nonzero quotient rounding to zero. |
 | `IA010`, `IL011` (exact `numeric`), `ID065`, `ID066` | Exact addition, subtraction, and multiplication use the unconstrained PostgreSQL `numeric` range: up to 131,072 digits before the decimal point and 16,383 after it. Addition and subtraction keep the larger operand scale; multiplication adds the scales. A result beyond either bound raises `22003` rather than losing digits. The integer literal token limit is separate. |
@@ -1610,13 +1678,17 @@ supported contexts described above, not to the full language.
 | `ID076` (optional `G100`) | Fixed singleton `ELEMENT_ID` uses a character string, carried as SQL `text`. The identifier is graph-scoped, string comparisons use `UCS_BASIC`, and an optional match miss yields NULL. |
 | `ID059`, `ID095` | Scalar `COUNT` returns PostgreSQL `bigint`. Exact `SUM` uses `bigint` for `INTEGER` input and `numeric` for the other supported exact input types. The request interface attaches the `22003` status description if the final exact or `FLOAT` sum is out of range. |
 | `ID096`, `ID097` | Request exact `AVG` returns `numeric` with 131,072 integral digits and a scale of the declared operand scale plus 19, capped at 16,383 (also the fallback for exact types without a narrower known scale). Direct SQL retains the existing value-dependent scale. `FLOAT` `SUM` and `AVG` return binary64. Requests include the `22003` description for a nonzero `AVG` that rounds to zero. |
-| `IA012` | [`gql.flag`](#static-flagger) reports selected pggql extensions and the direct SQL legacy grouping alternative with `PGGQL_` IDs, alongside recognized ISO feature use. These are parser checks, not a complete list of extensions or processing alternatives. |
+| `IA012` | [`gql.flag`](#static-flagger) reports selected pggql extensions and processing options. By default it shows their historical SQL aliases (`PGGQL_*`). Set `pg_gql.flag_vendor_ids = on` for the [stable V001–V041 identifiers](../src/query/vendor_features.h) under §5.3.7. Standard IDs follow the concrete spellings in the specification. The setting preserves character positions and order. |
 
 `IA023` defines the line terminator for simple comments, which are optional
-(`GB02`, `GB03`); `--` (`GB02`) and `//` (`GB03`) terminated by LF or CRLF are supported. The root catalog route does not require
+(`GB02`, `GB03`); `--` (`GB02`) and `//` (`GB03`) terminated by LF, CR or CRLF are supported.
+For compatibility, an unterminated final line comment is also accepted at
+end of input. It does not contribute a newline to a separator.
+The root catalog route does not require
 constraining graph types, so this audit does not establish their normal
-forms (`IV003`) or preferred names for their descriptors. `gql.request`
-does not execute data modifications (`GD01`). Loading typed properties
+forms (`IV003`) or preferred names for their descriptors. The minimum profile
+excludes optional data modifications (`GD01`). The separate [storage test](../test/sql/storage_record.sql)
+uses `gql.request` to insert, update and remove properties on nodes and edges. Loading typed properties
 through SQL binds an explicit value and is not GQL store assignment (§22.10).
 In particular, that loading API does not exercise numeric assignment to a
 narrower exact type (`IA005`–`IA007`, `IA021`) or assignment to a dynamic type.
@@ -2058,6 +2130,9 @@ for `GROUP_ELEMENTS` and `GROUP_PATHS`, at the function name.
 `PGGQL_PATH_PREFIX_BEFORE_VARIABLE` marks a search or mode prefix before a
 path declaration, `PGGQL_PATH_SUFFIX_BEFORE_MODE` marks a path or group
 suffix before the mode, and `PGGQL_ZERO_PATH_COUNT` marks a zero selector count.
+`PGGQL_ZERO_PATH_UPPER_BOUND` (V041) marks an explicit upper bound of zero
+in a graph pattern quantifier, including `{0}` and `{0,0}`. A lower bound of
+zero with a positive or omitted upper bound does not trigger this flag.
 `PGGQL_DELIMITED_VARIABLE` marks the opening delimiter of a quoted variable
 declaration or reference (§§16.7, 20.12, 21.1), including subpath names and
 quoted sort keys resolved as variables. Identical operands in compacted
@@ -2082,6 +2157,10 @@ empty `INSERT` property specification. A `SET` replacement can use `{}` without
 that flag. `PGGQL_MULTI_LABEL_UPDATE` marks the `:` or `IS` of a `SET` or
 `REMOVE` item joining multiple labels with `&` (§13.3–§13.4); separate
 single-label items do not use that extension. The ISO write flags are unchanged.
+`PGGQL_INTEGER_TYPE_ABBREVIATION` marks the start of an extended integer spelling
+such as `SIGNED INT`, `UNSIGNED INT32`, or `SMALL INT` (§18.9). Standard spellings
+include `INT`, `SIGNED INTEGER`, `UNSIGNED INTEGER32`, and `SMALL INTEGER`.
+Width and size flags still apply to the corresponding extensions.
 `PGGQL_NULL_TEST_EXPRESSION` marks the `IS` of a null test on a non-primary
 value expression, such as `n.age + 1 IS NULL` without parentheses (§19.5).
 `PGGQL_COMPARISON_PREDICATE_OPERAND` marks an unparenthesized predicate used
@@ -2239,7 +2318,7 @@ bindings inherited by `EXISTS`, and captures through fixed, non-selective
 ambient `EXISTS` in the path predicate. Local declarations, path variables,
 and nested result aliases do not count as non-local element references.
 Other tracked features include
-questioned paths (`G037`), path multiset alternation and path union (`G030`–`G033`), simplified path pattern expressions (`G039`, `G080`–`G082`), adjacent vertex patterns (`G046`), optional edge forms (`G043`–`G045`, not the three core full forms), undirected edge patterns (`GH02`),
+questioned paths (`G037`), path multiset alternation and path union (`G030`–`G033`), simplified path pattern expressions (`G039`, `G080`–`G082`), adjacent vertex patterns (`G046`), optional MATCH edge forms (`G043`–`G045`), undirected edges in INSERT and edge type declarations (`GH02`),
 edges adjacent to parenthesized paths instead of direct node patterns (`G047`),
 label wildcards (`G074`), directed predicates (`G110`), labeled predicates (`G111`), source/destination predicates (`G112`), `ALL_DIFFERENT` (`G113`), `SAME` (`G114`), `PROPERTY_EXISTS` (`G115`),
 `ELEMENT_ID` (`G100`), graph reference value expressions and graph/binding-table subqueries (`GE01`–`GE06`), Boolean `XOR` (`GE07`), reference parameters (`GE08`), advanced numeric, trigonometric, and logarithmic functions (`GF01`–`GF03`), `PATH_LENGTH` (`GF04`), `ELEMENTS` (`GF04` and `GV50`), `BTRIM`/`LTRIM`/`RTRIM` (`GF05`), explicit `TRIM` (`GF06`), byte-string trim and length functions (`GF07`), `COLLECT_LIST` (`GF10`), `PERCENTILE_CONT`/`PERCENTILE_DISC` (`GF11`), `CARDINALITY` (`GF12`), `SIZE` (`GF13`),
@@ -2295,7 +2374,7 @@ simple expressions), not the reverse. References for identifiers and clauses inc
 above, and **Unassessed** means the conformance scope has not been checked.
 The 35 tracked IDs describe the limited scope of the original matrix. None are verified fully conformant. See the [current execution evidence](#execution-scope).
 Outside that baseline, graph-pattern [`KEEP` (`G006`, `G007`)](phase_2d_shortest_en.md#keep-g006-g007),
-path multiset alternation and path union (`G030`–`G033`), questioned paths (`G037`), simplified path pattern expressions (`G039`, `G080`–`G082`), adjacent vertex patterns (`G046`), undirected edge patterns (`GH02`),
+path multiset alternation and path union (`G030`–`G033`), questioned paths (`G037`), simplified path pattern expressions (`G039`, `G080`–`G082`), adjacent vertex patterns (`G046`), undirected edges in INSERT and edge type declarations (`GH02`),
 `//` line comments (`GB03`), base-prefixed integer literals (`GL01`–`GL03`, in counts and general scalar expressions), suffixed exact and approximate numeric literals (`GL05`–`GL10`), no-escape `@` string literals and delimited identifiers (`GL11`),
 IEEE 754 floating-point comparisons (`GA01`), universal comparison (`GA04`), value type predicates `IS [NOT] TYPED` (`GA06`), external object references (`GH01`),
 signed and unsigned integer, decimal, floating-point, string, byte-string, temporal, duration, record, list, path, graph, binding-table, dynamic-union, null, and nothing types and literals (`GV01`–`GV26`, `GV30`–`GV32`, `GV35`–`GV41`, `GV45`–`GV48`, `GV50`, `GV51`, `GV55`, `GV60`, `GV61`, `GV66`–`GV68`, `GV71`, `GV72`, `GV90`),
@@ -2323,7 +2402,7 @@ the chosen behavior and its rationale separately from pggql extensions.
 | ISO GQL clause or ID | pggql GQL implementation and gaps |
 | --- | --- |
 | §14.4, §16.4, §16.7: `MATCH`, graph patterns and path concatenation | **Partial**. Connected and disconnected fixed and quantified paths in reads and staged writes, and fixed/quantified concatenation. [Read-only `OPTIONAL MATCH`](phase_2a_query_en.md#optional-match) works standalone or in fixed, non-selective chains; a miss null-extends new bindings per incoming row. Optional blocks (`GQ21`) remain unsupported in legacy direct SQL entry points. [Query tests](../test/sql/query.sql), [fixed tests](../test/sql/query_fixed_paths.sql), [segmented tests](../test/sql/query_segmented_paths.sql) |
-| §16.7, §22.3, `G043`–`G045`: Full and abbreviated edge patterns | **Outside the tracked 35.** `G044`'s basic `->`, `<-`, and `-` are accepted in `MATCH`. `G043` and `G045` are partial: the left-or-right-directed `<-[e]->` and `<->` are supported in legacy layouts, and tilde undirected patterns (`GH02`) are supported in `gql.request`. [Direction scope and Lean comparison](phase_2l_either_direction_en.md) |
+| §16.7, §22.3, `G043`–`G045`: Full and abbreviated edge patterns | **Outside the tracked 35.** `G044`'s basic `->`, `<-`, and `-` are accepted in `MATCH`. The legacy layouts support the left-or-right-directed `<-[e]->` and `<->`. In `MATCH`, `gql.flag` classifies tilde forms as `G043` (full) or `G045` (abbreviated). `GH02` covers undirected edge insertion and edge type declarations. The flagger recognizes those forms even though execution cannot create undirected edges. [Direction scope and Lean comparison](phase_2l_either_direction_en.md) |
 | §16.4, §16.13: Graph patterns and `WHERE` | **Partial**. Boolean clause and inline predicates. Fixed, non-selective read clauses, including in chains, accept uncast scalar equality, inequality and ordering, compound comparisons, null and truth tests, and direct Boolean conditions. Broader expression contexts remain open. [Predicate tests](../test/sql/query.sql) |
 | `G041`: Non-local element pattern predicates | **Scoped complete** (§16.7). Inline predicates can use other bindings in scope. Under §16.6, selective paths cannot refer to variables declared only by another path or share strict interior variables with another path. A non-selective path can test other paths, and clause `WHERE` filters after selection and the join. Quantified patterns and writes also accept singleton `IS [NOT] NULL`, element equality/inequality, left-hand literals/parameters in comparisons, and static `42000` for incompatible comparison types in `gql.request`. General history-dependent predicates in unbounded `WALK` follow the `G061` finite-control rules. [Fixed tests](../test/sql/query_fixed_paths.sql), [segmented tests](../test/sql/query_segmented_paths.sql), [DDL and request tests](../test/sql/query_graph_ddl.sql), [concurrent rechecks](../test/specs/storage_query_mutations.spec.in) |
 | §16.8, `G074`: Label expressions and wildcard | **Scoped complete for `G074`**. `%` tests for a nonempty label set and composes with Boolean operators. It works in node and edge MATCH patterns introduced by `:` or `IS` and in supported labeled predicates. The surrounding label grammar still bounds names and nesting. [Label tests](../test/sql/query_labels.sql) |

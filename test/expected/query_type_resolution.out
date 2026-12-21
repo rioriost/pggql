@@ -1,3 +1,60 @@
 -- SPDX-License-Identifier: MIT
 \set ECHO none
+one reached dynamic operand
+WARNING:  01G11
+two dynamic operands in each of two layouts
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+one reached dynamic operand in a child condition
+WARNING:  01G11
+two reached constructors on each of two qualified rows
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+one constructor on each of two qualified rows in four comparison routes
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+WARNING:  01004
+five per-row nulls
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+two numeric reductions
+WARNING:  01G11
+WARNING:  01G11
+four eliminated operands including distinct
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+three incoming rows and one aggregate
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+one optional fallback and one nested result
+WARNING:  01G11
+WARNING:  01G11
+two occurrences of the same aggregate
+WARNING:  01G11
+WARNING:  01G11
+one sort key and one evaluation inside a Boolean expression
+WARNING:  01G11
+WARNING:  01G11
+one selected branch of a shared CASE
+WARNING:  01G11
+one null elimination in the selected simple CASE result
+WARNING:  01G11
+one null elimination in the selected searched CASE result
+WARNING:  01G11
+checked zoned time scalar comparisons
 type resolution checked

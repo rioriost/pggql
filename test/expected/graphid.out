@@ -27,6 +27,13 @@ FROM unnest(ARRAY['0', '-1', '9223372036854775808', 'invalid']) AS input;
 -1|22003
 9223372036854775808|22003
 invalid|22P02
+SELECT '0x7fff_ffff_ffff_ffff'::gql.graphid::bigint AS text_max,
+       '9223372036854775807'::bigint::gql.graphid::bigint AS cast_max;
+9223372036854775807|9223372036854775807
+SELECT (pg_input_error_info('0xzz', 'gql.graphid')).sql_error_code AS parser_sqlstate,
+       (pg_input_error_info('-0x8000_0000_0000_0000', 'gql.graphid')).sql_error_code AS range_sqlstate,
+       pg_input_is_valid('0x1', 'gql.graphid') AS fresh_context;
+22P02|22003|t
 SELECT '0'::gql.graphid;
 ERROR:  graphid value must be between 1 and 9223372036854775807
 LINE 1: SELECT '0'::gql.graphid;
@@ -105,6 +112,13 @@ SELECT id FROM graph_binary_ids ORDER BY id;
 10
 4294967297
 9223372036854775807
+CREATE TEMP TABLE graph_wire_ids (id gql.graphid, companion gql.graphid);
+\copy (VALUES (1::bigint, 9223372036854775807::bigint), (72623859790382856::bigint, 4294967297::bigint)) TO 'results/graphid-wire.bin' (FORMAT binary)
+\copy graph_wire_ids FROM 'results/graphid-wire.bin' (FORMAT binary)
+SELECT id::bigint, companion::bigint FROM graph_wire_ids ORDER BY id;
+1|9223372036854775807
+72623859790382856|4294967297
+DROP TABLE graph_wire_ids;
 \copy (SELECT 0::bigint) TO 'results/graphid-invalid.bin' (FORMAT binary)
 \copy graph_binary_ids FROM 'results/graphid-invalid.bin' (FORMAT binary)
 ERROR:  graphid value must be between 1 and 9223372036854775807
@@ -131,6 +145,13 @@ LINE 1: CREATE TABLE gql.not_allowed (id gql.graphid);
 RESET ROLE;
 REVOKE USAGE ON SCHEMA gql FROM pggql_graphid_reader;
 DROP ROLE pggql_graphid_reader;
+SELECT id::text, encode(gql.graphid_send(id), 'hex')
+FROM (VALUES ('1'::gql.graphid), ('72623859790382856'::gql.graphid),
+             ('9223372036854775807'::gql.graphid)) AS sample(id)
+ORDER BY id;
+1|0000000000000001
+72623859790382856|0102030405060708
+9223372036854775807|7fffffffffffffff
 DROP TABLE graph_ids, graph_hash_ids, graph_binary_ids, graph_partitioned_ids;
 RESET search_path;
 DROP EXTENSION pg_gql;

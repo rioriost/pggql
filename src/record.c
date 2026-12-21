@@ -19,15 +19,16 @@
 #include "utils/numeric.h"
 #include "utils/syscache.h"
 
+#include "exact_scalar.h"
 #include "labels.h"
+#include "property_map.h"
 #include "record.h"
+#include "record_checks.h"
+#include "request_null_view.h"
 
 StaticAssertDecl(sizeof(float8) == sizeof(uint64) && FLT_RADIX == 2 &&
 				 DBL_MANT_DIG == 53 && DBL_MAX_EXP == 1024,
 				 "pggql FLOAT property storage requires binary64");
-
-#define GQL_REQUEST_NULL 0x16
-#define GQL_REFERENCE_BYTES (1 + 8 + 4 + 4 + 8 + UUID_LEN)
 
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_in);
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_recv);
@@ -85,40 +86,6 @@ gql_property_string_length(const char *data, Size size)
 	return length;
 }
 
-static bool
-exact_scalar_digit(char c)
-{
-	return c >= '0' && c <= '9';
-}
-
-static bool
-valid_exact_scalar(const char *data, Size size)
-{
-	/* The unconstrained PostgreSQL numeric bounds, in decimal digits. */
-	const Size max_integer = 131072;
-	const Size max_scale = GQL_MAX_EXACT_SCALE;
-	const char *end = data + size;
-	const char *start;
-
-	if (size == 0 || size > max_integer + max_scale + 2)
-		return false;
-	if (*data == '-')
-		data++;
-	start = data;
-	while (data < end && exact_scalar_digit(*data))
-		data++;
-	if (data == start || data - start > max_integer ||
-		(*start == '0' && data - start != 1))
-		return false;
-	if (data == end)
-		return true;
-	if (*data++ != '.' || data == end || end - data > max_scale)
-		return false;
-	while (data < end && exact_scalar_digit(*data))
-		data++;
-	return data == end;
-}
-
 bytea *
 gql_pack_property_scalar(const GqlPropertyScalar *scalar)
 {
@@ -174,12 +141,8 @@ gql_pack_property_scalar(const GqlPropertyScalar *scalar)
 			*payload = scalar->value.boolean ? 1 : 0;
 			break;
 		case GQL_PROPERTY_INT:
-		{
-			uint32		bits = pg_hton32((uint32) scalar->value.integer);
-
-			memcpy(payload, &bits, sizeof(bits));
+			map_write_uint32(payload, (uint32) scalar->value.integer);
 			break;
-		}
 		case GQL_PROPERTY_FLOAT:
 		{
 			uint64		bits;
@@ -212,21 +175,13 @@ gql_property_scalar_view(const char *data, Size size, GqlPropertyScalar *result)
 	switch (scalar.kind)
 	{
 		case GQL_PROPERTY_BOOL:
-			if (size != 1 || (data[0] != 0 && data[0] != 1))
+			if (!scalar_bool_payload(data, size, &scalar.value.boolean))
 				return false;
-			scalar.value.boolean = data[0] != 0;
 			break;
 		case GQL_PROPERTY_INT:
-		{
-			uint32		bits;
-
-			if (size != sizeof(bits))
+			if (!scalar_int_payload(data, size, &scalar.value.integer))
 				return false;
-			memcpy(&bits, data, sizeof(bits));
-			bits = pg_ntoh32(bits);
-			memcpy(&scalar.value.integer, &bits, sizeof(bits));
 			break;
-		}
 		case GQL_PROPERTY_FLOAT:
 		{
 			uint64		bits;
@@ -235,9 +190,9 @@ gql_property_scalar_view(const char *data, Size size, GqlPropertyScalar *result)
 				return false;
 			memcpy(&bits, data, sizeof(bits));
 			bits = pg_ntoh64(bits);
-			memcpy(&scalar.value.floating, &bits, sizeof(bits));
-			if (!isfinite(scalar.value.floating))
+			if (!scalar_finite_bits(bits))
 				return false;
+			memcpy(&scalar.value.floating, &bits, sizeof(bits));
 			break;
 		}
 		case GQL_PROPERTY_STRING:
@@ -264,84 +219,16 @@ gql_property_scalar_view(const char *data, Size size, GqlPropertyScalar *result)
 	return true;
 }
 
-bool
-gql_request_null_view(const bytea *frame, uint8 *kind, int *scale)
-{
-	const unsigned char *data = (const unsigned char *) VARDATA_ANY(frame);
-	int			digits;
-
-	if (VARSIZE_ANY_EXHDR(frame) != 4 || data[0] != GQL_REQUEST_NULL)
-		return false;
-	digits = ((int) data[2] << 8) | data[3];
-	switch (data[1])
-	{
-		case GQL_PROPERTY_BOOL:
-		case GQL_PROPERTY_INT:
-		case GQL_PROPERTY_FLOAT:
-		case GQL_PROPERTY_STRING:
-		case GQL_REQUEST_NODE:
-		case GQL_REQUEST_EDGE:
-			if (digits != 0)
-				return false;
-			break;
-		case GQL_PROPERTY_EXACT:
-			if (digits > GQL_MAX_EXACT_SCALE)
-				return false;
-			break;
-		default:
-			return false;
-	}
-	*kind = data[1];
-	*scale = digits;
-	return true;
-}
-
-bool
-gql_element_reference_view(const bytea *frame, GqlElementReference *reference)
-{
-	const char *data = VARDATA_ANY(frame);
-	uint64		system;
-	uint32		database;
-	uint32		graph;
-	uint64		id;
-
-	if (VARSIZE_ANY_EXHDR(frame) != GQL_REFERENCE_BYTES ||
-		(*data != GQL_REQUEST_NODE && *data != GQL_REQUEST_EDGE))
-		return false;
-	memcpy(&system, data + 1, sizeof(system));
-	memcpy(&database, data + 9, sizeof(database));
-	memcpy(&graph, data + 13, sizeof(graph));
-	memcpy(&id, data + 17, sizeof(id));
-	reference->system = pg_ntoh64(system);
-	reference->database = pg_ntoh32(database);
-	reference->graph = pg_ntoh32(graph);
-	id = pg_ntoh64(id);
-	if (reference->system == 0 || !OidIsValid(reference->database) ||
-		!OidIsValid(reference->graph) || id == 0 || id > PG_INT64_MAX)
-		return false;
-	reference->id = (int64) id;
-	reference->node = *data == GQL_REQUEST_NODE;
-	memcpy(reference->incarnation.data, data + 25, UUID_LEN);
-	return true;
-}
+#include "element_reference_view.h"
+#include "element_reference_write.h"
 
 bytea *
 gql_pack_element_reference(const GqlElementReference *reference)
 {
 	bytea	   *frame = palloc(VARHDRSZ + GQL_REFERENCE_BYTES);
-	char	   *data = VARDATA(frame);
-	uint64		system = pg_hton64(reference->system);
-	uint32		database = pg_hton32(reference->database);
-	uint32		graph = pg_hton32(reference->graph);
-	uint64		id = pg_hton64(reference->id);
 
 	SET_VARSIZE(frame, VARHDRSZ + GQL_REFERENCE_BYTES);
-	*data = reference->node ? GQL_REQUEST_NODE : GQL_REQUEST_EDGE;
-	memcpy(data + 1, &system, sizeof(system));
-	memcpy(data + 9, &database, sizeof(database));
-	memcpy(data + 13, &graph, sizeof(graph));
-	memcpy(data + 17, &id, sizeof(id));
-	memcpy(data + 25, reference->incarnation.data, UUID_LEN);
+	gql_write_element_reference(VARDATA(frame), reference);
 	return frame;
 }
 
@@ -428,10 +315,7 @@ pg_gql_pack_null_parameter(PG_FUNCTION_ARGS)
 	frame = palloc(VARHDRSZ + 4);
 	SET_VARSIZE(frame, VARHDRSZ + 4);
 	data = (unsigned char *) VARDATA(frame);
-	data[0] = GQL_REQUEST_NULL;
-	data[1] = kind;
-	data[2] = scale >> 8;
-	data[3] = scale & 0xFF;
+	write_request_null(data, kind, scale);
 	PG_RETURN_BYTEA_P(frame);
 }
 
@@ -468,29 +352,7 @@ gql_exact_scalar_numeric(const GqlPropertyScalar *scalar)
 	return result;
 }
 
-int
-gql_compare_property_strings(const GqlPropertyScalar *left, const char *right, Size length)
-{
-	Size		left_length = left->value.string.length;
-	int			order = memcmp(left->value.string.bytes, right, Min(left_length, length));
-
-	if (order != 0)
-		return order;
-	return (left_length > length) - (left_length < length);
-}
-
-int
-gql_compare_element_references(const bytea *a, const bytea *b)
-{
-	GqlElementReference ref;
-
-	if (!gql_element_reference_view(a, &ref) || !gql_element_reference_view(b, &ref) ||
-		*VARDATA_ANY(a) != *VARDATA_ANY(b))
-		ereport(ERROR,
-				(errcode(ERRCODE_DATATYPE_MISMATCH),
-				 errmsg("GQL reference comparison requires two element references of the same kind")));
-	return memcmp(VARDATA_ANY(a), VARDATA_ANY(b), GQL_REFERENCE_BYTES);
-}
+#include "element_reference_compare.h"
 
 Datum
 pg_gql_compare_references(PG_FUNCTION_ARGS)
@@ -699,10 +561,11 @@ pg_gql_unpack_property_scalar(PG_FUNCTION_ARGS)
 			nulls[3] = false;
 			break;
 		case GQL_PROPERTY_EXACT:
+			/* The tag distinguishes numeric from int4 even for numeric '1'. */
 			ereport(ERROR,
 					(errcode(ERRCODE_DATATYPE_MISMATCH),
-					 errmsg("a GQL exact numeric scalar outside 32-bit integer cannot be unpacked by unpack_property_scalar"),
-					 errhint("Use gql.unpack_numeric_scalar to extract its numeric value.")));
+					 errmsg("unpack_property_scalar does not accept GQL exact numeric frames"),
+					 errhint("Use gql.unpack_numeric_scalar to preserve the numeric value and scale.")));
 			break;
 	}
 	tuple = heap_form_tuple(BlessTupleDesc(desc), values, nulls);
@@ -754,106 +617,7 @@ pg_gql_unpack_numeric_scalar(PG_FUNCTION_ARGS)
 	PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
 }
 
-static Size
-property_map_header_size(uint32 count)
-{
-	return 1 + sizeof(uint32) + (Size) count * sizeof(uint32);
-}
-
-#define GQL_PROPERTY_MAP_V1 1
-#define GQL_PROPERTY_MAP_V2 2
-#define GQL_PROPERTY_MAP_MAX_BYTES (16 * 1024 * 1024)
-#define GQL_PROPERTY_MAP_MIN_ENTRY_BYTES (2 * sizeof(uint32) + 2)
-
-static const char property_map_null = '\0';
-
-typedef struct GqlMapEntry
-{
-	const char *name;
-	Size		name_size;
-	const char *value;
-	Size		value_size;
-} GqlMapEntry;
-
-static uint32
-map_uint32(const char *data)
-{
-	uint32		word;
-
-	memcpy(&word, data, sizeof(word));
-	return pg_ntoh32(word);
-}
-
-static void
-map_write_uint32(char *data, uint32 word)
-{
-	word = pg_hton32(word);
-	memcpy(data, &word, sizeof(word));
-}
-
-static int
-compare_map_names(const void *a, const void *b)
-{
-	const GqlMapEntry *left = a;
-	const GqlMapEntry *right = b;
-	int			order = memcmp(left->name, right->name, Min(left->name_size, right->name_size));
-
-	if (order != 0)
-		return order;
-	return (left->name_size > right->name_size) - (left->name_size < right->name_size);
-}
-
-static bool
-valid_map_name(const GqlMapEntry *entry)
-{
-	int			characters;
-
-	if (entry->name_size == 0 || entry->name_size >= GQL_IDENTIFIER_BUFSIZE ||
-		memchr(entry->name, '\0', entry->name_size) != NULL)
-		return false;
-	characters = gql_property_string_length(entry->name, entry->name_size);
-	return characters > 0 && characters <= GQL_MAX_IDENTIFIER_CHARS &&
-		!gql_identifier_has_forbidden_chars(entry->name, entry->name_size, PG_UTF8);
-}
-
-static bool
-map_count(const char *data, Size size, uint32 *count)
-{
-	if (size < property_map_header_size(0) ||
-		size > GQL_PROPERTY_MAP_MAX_BYTES ||
-		(data[0] != GQL_PROPERTY_MAP_V1 && data[0] != GQL_PROPERTY_MAP_V2))
-		return false;
-	*count = map_uint32(data + 1);
-	return *count == 0 ? size == property_map_header_size(0) :
-		*count <= (size - property_map_header_size(0)) /
-		GQL_PROPERTY_MAP_MIN_ENTRY_BYTES;
-}
-
-static bool
-map_entry(const char *data, Size size, uint32 count, uint32 index, GqlMapEntry *entry)
-{
-	Size		header = property_map_header_size(count);
-	Size		start = map_uint32(data + property_map_header_size(index));
-	Size		end = index + 1 < count ?
-		map_uint32(data + property_map_header_size(index + 1)) : size;
-
-	if ((index == 0 ? start != header : start < header) ||
-		end > size || end <= start || end - start <= sizeof(uint32))
-		return false;
-	entry->name_size = map_uint32(data + start);
-	if (entry->name_size == 0 || entry->name_size >= end - start - sizeof(uint32))
-		return false;
-	entry->name = data + start + sizeof(uint32);
-	entry->value = entry->name + entry->name_size;
-	entry->value_size = end - start - sizeof(uint32) - entry->name_size;
-	return true;
-}
-
-static bool
-map_entry_is_null(const GqlMapEntry *entry)
-{
-	return entry->value_size == 1 && entry->value[0] == property_map_null;
-}
+#include "property_names.h"
 
 static void
 invalid_property_map(void)
@@ -1218,59 +982,7 @@ pg_gql_property_map_cardinality(PG_FUNCTION_ARGS)
 	PG_RETURN_INT32(count);
 }
 
-static const char *
-map_value_by_name(const bytea *frame, const char *name, Size length, Size *value_size, bool *present)
-{
-	const char *data = VARDATA_ANY(frame);
-	Size		size = VARSIZE_ANY_EXHDR(frame);
-	GqlMapEntry key = {.name = name, .name_size = length};
-	uint32		count;
-	uint32		lo = 0;
-	uint32		hi;
-
-	if (GetDatabaseEncoding() != PG_UTF8)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("GQL property map names require a UTF-8 database")));
-	if (!valid_map_name(&key))
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_NAME),
-				 errmsg("invalid GQL property name")));
-	if (!map_count(data, size, &count))
-		invalid_property_map();
-	hi = count;
-	while (lo < hi)
-	{
-		uint32		middle = lo + (hi - lo) / 2;
-		GqlMapEntry entry;
-		int			order;
-
-		if (!map_entry(data, size, count, middle, &entry))
-			invalid_property_map();
-		order = compare_map_names(&key, &entry);
-		if (order == 0)
-		{
-			if (present)
-				*present = true;
-			if (map_entry_is_null(&entry))
-				break;
-			*value_size = entry.value_size;
-			return entry.value;
-		}
-		if (order < 0)
-			hi = middle;
-		else
-			lo = middle + 1;
-	}
-	return NULL;
-}
-
-const char *
-gql_property_scalar_by_name_view(const bytea *frame, const char *name,
-								 Size length, Size *value_size)
-{
-	return map_value_by_name(frame, name, length, value_size, NULL);
-}
+#include "property_lookup.h"
 
 Datum
 pg_gql_property_map_has_key(PG_FUNCTION_ARGS)
@@ -1315,37 +1027,9 @@ pg_gql_get_property_scalar(PG_FUNCTION_ARGS)
 	PG_RETURN_NULL();
 }
 
-static Size
-packed_size(const struct varlena *value)
-{
-	if (VARATT_CAN_MAKE_SHORT(value))
-		return VARATT_CONVERTED_SHORT_SIZE(value);
-	return VARSIZE_ANY(value);
-}
+#include "pack_record_value.h"
 
-static char *
-pack_value(char *cursor, const struct varlena *value)
-{
-	Size		size = packed_size(value);
-
-	if (VARATT_CAN_MAKE_SHORT(value))
-	{
-		SET_VARSIZE_SHORT(cursor, size);
-		memcpy(cursor + VARHDRSZ_SHORT, VARDATA(value), size - VARHDRSZ_SHORT);
-	}
-	else
-		memcpy(cursor, value, size);
-	return cursor + size;
-}
-
-static char *
-pack_id(char *cursor, int64 id)
-{
-	uint64		bits = pg_hton64((uint64) id);
-
-	memcpy(cursor, &bits, sizeof(bits));
-	return cursor + sizeof(bits);
-}
+#include "pack_record_id.h"
 
 static bytea *
 pack_record(uint8 kind, int64 id, int64 source, int64 target, bool directed,
@@ -1432,65 +1116,9 @@ gql_pack_edge_record(int64 id, int64 source, int64 target,
 					   (struct varlena *) properties);
 }
 
-static bool
-read_id(const char **cursor, const char *end, int64 *result)
-{
-	uint64		bits;
+#include "read_record_id.h"
 
-	if (end - *cursor < sizeof(bits))
-		return false;
-	memcpy(&bits, *cursor, sizeof(bits));
-	bits = pg_ntoh64(bits);
-	if (bits == 0 || bits > PG_INT64_MAX)
-		return false;
-	*cursor += sizeof(bits);
-	*result = (int64) bits;
-	return true;
-}
-
-static bool
-read_value(const char **cursor, const char *end, GqlRecordBytes *result,
-		   bool stored)
-{
-	Size		size;
-	Size		header;
-
-	if (*cursor == end)
-		return false;
-	if (VARATT_IS_1B_E(*cursor))
-	{
-		if (!stored || end - *cursor < VARHDRSZ_EXTERNAL ||
-			!VARATT_IS_EXTERNAL_ONDISK(*cursor))
-			return false;
-		size = VARHDRSZ_EXTERNAL + sizeof(varatt_external);
-		header = VARHDRSZ_EXTERNAL;
-	}
-	else if (VARATT_IS_1B(*cursor))
-	{
-		size = VARSIZE_1B(*cursor);
-		header = VARHDRSZ_SHORT;
-	}
-	else
-	{
-		varattrib_4b word;
-
-		if (end - *cursor < VARHDRSZ)
-			return false;
-		memcpy(&word, *cursor, VARHDRSZ);
-		if (!VARATT_IS_4B_U(&word) && !(stored && VARATT_IS_4B_C(&word)))
-			return false;
-		size = VARSIZE_4B(&word);
-		header = VARATT_IS_4B_C(&word) ? VARHDRSZ_COMPRESSED : VARHDRSZ;
-	}
-	if (size < header || size > (Size) (end - *cursor))
-		return false;
-	result->data = *cursor + header;
-	result->size = size - header;
-	result->datum = *cursor;
-	result->datum_size = size;
-	*cursor += size;
-	return true;
-}
+#include "read_record_value.h"
 
 static bool
 record_view(const char *data, Size size, GqlRecordView *result, bool stored)

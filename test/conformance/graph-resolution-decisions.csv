@@ -1,0 +1,6 @@
+rules,verdict,basis
+4.7.5:D1,pass,resolve_match_graphs keeps GqlGraphRef descriptors for incoming and local sites. Both CURRENT spellings resolve to the same open graph and the type predicate observes a graph reference
+4.7.5:D2,pass,require_working_graph resolves the occupied session site through gql_resolve_session_graph. Matching reads the selected graph and replacement distinguishes the stale site from a fresh explicit name with 22G11
+4.7.5:D3,pass,resolve_match_graphs copies the enclosing site before local USE. A nested CALL inherits that site and the next statement outside its scope sees the original session graph
+4.7.5:D4,pass,The missing site permits a constant projection. require_working_graph rejects MATCH and explicit CURRENT references with 42000 even under LIMIT zero and in unexecuted expressions
+4.11.4:P1,pass,bind_entity reuses a local node or edge slot and rejects conflicting kinds before matching. Single-column star results and distinct IDs cover repeated quoted and unquoted names including parallel edges. Path and subpath declarations need G004 or G048

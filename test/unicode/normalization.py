@@ -298,7 +298,7 @@ def case_mappings(unicode_data: str, special_casing: str) -> Iterator[tuple[int,
             yield cp, upper.encode("utf-8").hex(), lower.encode("utf-8").hex()
 
 
-def xid_boundary_cases(properties: str, unicode_data: str) -> Iterator[tuple[int, bool, int]]:
+def xid_cases(properties: str, unicode_data: str, exhaustive: bool = False) -> Iterator[tuple[int, bool, int]]:
     profiles = {name: bytearray(CODE_POINT_LIMIT) for name in ("XID_Start", "XID_Continue")}
     boundaries = {ord("_") - 1, ord("_"), ord("_") + 1}
     for line in properties.splitlines():
@@ -316,7 +316,10 @@ def xid_boundary_cases(properties: str, unicode_data: str) -> Iterator[tuple[int
             for profile in profiles.values():
                 profile[first:last + 1] = bytes(last - first + 1)
 
-    for cp in sorted(boundaries):
+    # PostgreSQL text cannot carry U+0000 or surrogate code points.
+    # Check every other scalar in both positions through the real lexer.
+    points = range(1, CODE_POINT_LIMIT) if exhaustive else sorted(boundaries)
+    for cp in points:
         if 0 < cp < CODE_POINT_LIMIT and not 0xD800 <= cp <= 0xDFFF:
             yield cp, True, profiles["XID_Start"][cp]
             yield cp, False, profiles["XID_Continue"][cp]
@@ -332,9 +335,11 @@ def run_probe(command: list[str], sql: str, completion: str) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) < 3:
-        raise SystemExit(f"usage: {sys.argv[0]} UCD_DIRECTORY PSQL_COMMAND [ARG ...]")
-    directory = Path(sys.argv[1])
+    exhaustive = sys.argv[1:2] == ["--all-xid"]
+    args = sys.argv[2:] if exhaustive else sys.argv[1:]
+    if len(args) < 2:
+        raise SystemExit(f"usage: {sys.argv[0]} [--all-xid] UCD_DIRECTORY PSQL_COMMAND [ARG ...]")
+    directory = Path(args[0])
     data = (directory / "NormalizationTest.txt").read_bytes()
     profile = PROFILES.get(hashlib.sha256(data).hexdigest())
     if not profile:
@@ -382,12 +387,14 @@ def main() -> None:
     sql.write(CHECK_DECIMAL_DIGITS)
 
     sql.write(XID_CASES)
-    cases = list(xid_boundary_cases(derived_properties, unicode_data))
+    cases = xid_cases(derived_properties, unicode_data, exhaustive)
+    count = 0
     for cp, leading, expected in cases:
+        count += 1
         sql.write(f"{cp}\t{int(leading)}\t{expected}\n")
     sql.write("\\.\n")
     sql.write(CHECK_XID)
-    run_probe(sys.argv[2:], sql.getvalue().replace("@UCD@", version), f"Unicode {version} XID: {len(cases)} lexer cases")
+    run_probe(args[1:], sql.getvalue().replace("@UCD@", version), f"Unicode {version} XID: {count} lexer cases")
 
 
 if __name__ == "__main__":

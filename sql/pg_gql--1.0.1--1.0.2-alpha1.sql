@@ -1,0 +1,41 @@
+-- SPDX-License-Identifier: MIT
+\echo Use "ALTER EXTENSION pg_gql UPDATE TO '1.0.2-alpha1'" to load this file. \quit
+
+CREATE FUNCTION gql.flag(p_statement pg_catalog.text, p_working_graph pg_catalog.text)
+RETURNS TABLE (feature_id pg_catalog.text, character_position pg_catalog.int4)
+AS 'MODULE_PATHNAME', 'pg_gql_flag'
+LANGUAGE C STABLE PARALLEL RESTRICTED
+SET search_path = pg_catalog, gql, pg_temp;
+
+COMMENT ON FUNCTION gql.flag(pg_catalog.text, pg_catalog.text) IS
+    'Report GQL features using the named initial graph to resolve supported ordering-key types';
+
+-- Some working builds added these helpers while still reporting 1.0.1.
+-- Keep their settings if they belong to this extension.
+DO $cast_helpers$
+DECLARE
+    helper record;
+BEGIN
+    FOR helper IN SELECT * FROM (VALUES
+        ('gql._numeric_cast_value(gql.property_scalar)', 'pg_gql_numeric_cast_value'),
+        ('gql._unsigned_numeric_cast_value(gql.property_scalar)', 'pg_gql_unsigned_numeric_cast_value')
+    ) AS helpers(signature, symbol)
+    LOOP
+        IF NOT EXISTS (
+            SELECT FROM pg_catalog.pg_depend AS d
+            JOIN pg_catalog.pg_extension AS e ON e.oid = d.refobjid
+            WHERE d.classid = 'pg_catalog.pg_proc'::pg_catalog.regclass
+              AND d.objid = pg_catalog.to_regprocedure(helper.signature)
+              AND d.refclassid = 'pg_catalog.pg_extension'::pg_catalog.regclass
+              AND e.extname = 'pg_gql' AND d.deptype = 'e'
+        ) THEN
+            EXECUTE pg_catalog.format($ddl$
+                CREATE FUNCTION %s
+                RETURNS pg_catalog.numeric
+                AS 'MODULE_PATHNAME', %L
+                LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE
+            $ddl$, helper.signature, helper.symbol);
+        END IF;
+    END LOOP;
+END
+$cast_helpers$;
