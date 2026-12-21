@@ -3204,7 +3204,7 @@ pg_gql_test_optional_string_nullability(PG_FUNCTION_ARGS)
 	checked_result_field(query, "fallback_text", GQL_TYPED_STRING, true, -1);
 	checked_result_field(query, "expanded_text", GQL_TYPED_STRING, true, -1);
 	checked_result_field(query, "nullable_fallback", GQL_TYPED_STRING, true, -1);
-	checked_result_field(query, "material_fallback", GQL_TYPED_STRING, false, -1);
+	checked_result_field(query, "contextual_fallback", GQL_TYPED_STRING, true, -1);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
@@ -6174,7 +6174,7 @@ pg_gql_test_value_expression_types(PG_FUNCTION_ARGS pg_attribute_unused())
 	checked_result_field(query, "abbreviated", GQL_TYPED_BOOL, true, -1);
 	checked_result_field(query, "expanded", GQL_TYPED_BOOL, true, -1);
 	checked_result_field(query, "both_material", GQL_TYPED_BOOL, false, -1);
-	checked_result_field(query, "contextual_null", GQL_TYPED_BOOL, false, -1);
+	checked_result_field(query, "contextual_null", GQL_TYPED_BOOL, true, -1);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

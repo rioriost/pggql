@@ -5001,13 +5001,13 @@ BEGIN
     ) a(term,base) LOOP
         FOR choice IN SELECT * FROM (VALUES
             ('%1$s',false),
-            ('COALESCE(NULL,%1$s)',false),
+            ('COALESCE(NULL,%1$s)',atom.base IN ('BOOLEAN DATA','STRING DATA')),
             ('CASE WHEN TRUE THEN %1$s ELSE %1$s END',false),
             ('CASE WHEN TRUE THEN %1$s END',true),
             ('NULLIF(%1$s,NULL)',true),
             ('MIN(%1$s)',false),
             ('MAX(CASE WHEN TRUE THEN %1$s ELSE %1$s END)',false),
-            ('MIN(COALESCE(NULL,%1$s))',false)
+            ('MIN(COALESCE(NULL,%1$s))',atom.base IN ('BOOLEAN DATA','STRING DATA'))
         ) c(body,nullable) LOOP
             q := 'RETURN '||format(choice.body,atom.term)||' AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
@@ -5049,6 +5049,81 @@ BEGIN
     END LOOP;
 END $null_sites$;
 
+-- §§20.7 SR 1, 3–5, 21.2 SR 67 and 22.19 SR 5. Inspect the GQL
+-- heading before the SQL column declaration can hide a type mismatch.
+DO $coalesce_result_types$
+DECLARE
+    atom record;
+    choice record;
+    null_arm text;
+    expr text;
+    q text;
+    actual jsonb;
+BEGIN
+    FOR atom IN SELECT * FROM (VALUES
+        ('TRUE','UNKNOWN','BOOLEAN DATA','boolean','true'::jsonb),
+        ('''sand''','CASE WHEN FALSE THEN ''sand'' END','STRING DATA','text','"sand"'::jsonb)
+    ) a(material,typed_null,family,carrier,expected) LOOP
+        FOR choice IN SELECT * FROM (VALUES
+            ('COALESCE(%1$s,%1$s)','CASE WHEN %1$s IS NOT NULL THEN %1$s ELSE %1$s END',false),
+            ('COALESCE(%2$s,%1$s)','CASE WHEN (%2$s) IS NOT NULL THEN %2$s ELSE %1$s END',true),
+            ('COALESCE(%1$s,%2$s)','CASE WHEN %1$s IS NOT NULL THEN %1$s ELSE %2$s END',true),
+            ('COALESCE(%1$s,%2$s,%2$s)',
+             'CASE WHEN %1$s IS NOT NULL THEN %1$s
+                   ELSE CASE WHEN (%2$s) IS NOT NULL THEN %2$s ELSE %2$s END END',true)
+        ) c(abbreviated,expanded,nullable) LOOP
+            FOREACH null_arm IN ARRAY ARRAY['NULL','(NULL)',atom.typed_null] LOOP
+                FOREACH expr IN ARRAY ARRAY[
+                    format(choice.abbreviated,atom.material,null_arm),
+                    format(choice.expanded,atom.material,
+                           CASE WHEN null_arm='NULL' THEN '(NULL)' ELSE null_arm END)
+                ] LOOP
+                    q := 'RETURN '||expr||' AS v';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                    ASSERT pg_temp.null_site(q,atom.family,choice.nullable),q;
+                    ASSERT pg_temp.null_site('USE minimum MATCH (:Missing) '||q,atom.family,choice.nullable),q;
+                    EXECUTE format('SELECT to_jsonb(v) FROM gql.request($1) t(v %s)',atom.carrier)
+                        INTO STRICT actual USING q;
+                    ASSERT actual IS NOT DISTINCT FROM atom.expected,q;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+        FOREACH expr IN ARRAY ARRAY[
+            format('CASE WHEN NULL IS NOT NULL THEN NULL ELSE %s END',atom.material),
+            format('CASE WHEN %1$s IS NOT NULL THEN %1$s ELSE NULL END',atom.material)
+        ] LOOP
+            q := 'RETURN '||expr||' AS v';
+            ASSERT pg_temp.null_site(q,atom.family,true),q;
+            EXECUTE format('SELECT to_jsonb(v) FROM gql.request($1) t(v %s)',atom.carrier)
+                INTO STRICT actual USING q;
+            ASSERT actual IS NOT DISTINCT FROM atom.expected,q;
+        END LOOP;
+        q := 'RETURN COALESCE('||repeat('NULL,',520)||atom.material||') AS v';
+        ASSERT pg_temp.null_site('USE minimum MATCH (:Missing) '||q,atom.family,true),q;
+    END LOOP;
+
+    -- A written CASE needs a result expression. The abbreviation
+    -- already supplies value expressions, even when every value is NULL.
+    FOREACH expr IN ARRAY ARRAY[
+        'COALESCE(NULL,NULL,NULL)',
+        'CASE WHEN NULL IS NOT NULL THEN (NULL)
+              ELSE CASE WHEN NULL IS NOT NULL THEN (NULL) ELSE (NULL) END END'
+    ] LOOP
+        q := 'RETURN '||expr||' AS v';
+        ASSERT pg_temp.null_site(q,'BOOLEAN DATA',true),q;
+        ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+        q := 'RETURN ('||expr||') || ''suffix'' AS v';
+        ASSERT pg_temp.null_site(q,'STRING DATA',true),q;
+        ASSERT (SELECT v IS NULL FROM gql.request(q) t(v text)),q;
+    END LOOP;
+    BEGIN
+        PERFORM FROM gql.request('RETURN CASE WHEN NULL IS NOT NULL THEN NULL ELSE NULL END AS v')
+            t(v boolean);
+        RAISE EXCEPTION 'all-bare CASE was accepted';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+END $coalesce_result_types$;
+
 -- §21.2 SR 67, §§19.4–5 and Table 7. An unknown operand still
 -- gives a material Boolean for IS and its negation. Check descriptors
 -- as well as runtime values through the public projection.
@@ -5072,9 +5147,9 @@ BEGIN
                 expected := (suffix IN ('NULL','UNKNOWN','NOT TRUE','NOT FALSE')) <> (wrapper='NOT %s');
                 q := format('RETURN '||wrapper||' AS v',predicate);
                 ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-                ASSERT pg_temp.null_site(q,'BOOLEAN DATA',false),q;
+                ASSERT pg_temp.null_site(q,'BOOLEAN DATA',wrapper='COALESCE(NULL,%s)'),q;
                 SELECT v INTO STRICT actual FROM gql.request(q) t(v boolean);
-                ASSERT actual = expected,q;
+                ASSERT actual IS NOT DISTINCT FROM expected,q;
             END LOOP;
         END LOOP;
     END LOOP;

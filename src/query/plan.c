@@ -5711,7 +5711,7 @@ expression_descriptor(const GqlScalarExpr *expr)
 		List	   *arms = choice_results(expr);
 		ListCell   *lc;
 		bool		all_nullable = true;
-		bool		nullable_typed_arm = false;
+		bool		any_nullable = expr->coalesce_removed_null;
 		GqlValueType *type;
 
 		foreach(lc, arms)
@@ -5719,7 +5719,7 @@ expression_descriptor(const GqlScalarExpr *expr)
 			GqlValueType *arm = expression_descriptor(lfirst(lc));
 
 			all_nullable &= arm->nullable;
-			nullable_typed_arm |= arm->nullable && arm->family != GQL_TYPED_NULL;
+			any_nullable |= arm->nullable;
 			types = lappend(types, arm);
 		}
 		if (expr->kind == GQL_SCALAR_COALESCE && expr->request_semantics &&
@@ -5736,13 +5736,13 @@ expression_descriptor(const GqlScalarExpr *expr)
 			return gql_null_static_type();
 		if (expr->kind != GQL_SCALAR_COALESCE)
 			return type;
-		/* §§20.7 SR 1 c/d, SR 5 and 22.19 SR 5. A request's
-		 * homogeneous Boolean or character COALESCE has the declared
-		 * type of its CASE expansion, including typed nullable result
-		 * arms. An untyped NULL still obtains its type from context. */
+		/* §§20.7 SR 1 c/d and SR 5, 22.19 SR 5. Homogeneous Boolean and
+		 * character choices combine the nullability of every result
+		 * expression in the CASE expansion. Even a bare NULL argument
+		 * is a value expression with a nullable type (§21.2 SR 67). */
 		if (expr->request_semantics &&
 			(type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING))
-			return gql_type_variant(type, nullable_typed_arm);
+			return gql_type_variant(type, any_nullable);
 		return gql_type_variant(type, all_nullable);
 	}
 	if (expr->kind == GQL_SCALAR_NULLIF)
@@ -11747,6 +11747,7 @@ equivalent_scalar_expr(const GqlScalarExpr *left, const GqlScalarExpr *right)
 		left->captured_rhs_count != right->captured_rhs_count ||
 		left->concat_rhs_count != right->concat_rhs_count ||
 		left->captured_lazy_rhs != right->captured_lazy_rhs ||
+		left->coalesce_removed_null != right->coalesce_removed_null ||
 		left->continues_conditional != right->continues_conditional)
 		return false;
 	if (!same_scalar_steps(left->arithmetic_steps, right->arithmetic_steps) ||
@@ -13190,7 +13191,10 @@ compact_coalesce_args(GqlScalarExpr *root)
 
 		arg_terms += compact_return_conditionals(arg);
 		if (untyped_null_literal(arg) || same_stable_scalar(last != NULL ? last->left : NULL, arg))
+		{
+			root->coalesce_removed_null |= untyped_null_literal(arg);
 			removed += 2;		/* An argument and its COALESCE link. */
+		}
 		else if (last == NULL)
 		{
 			root->left = arg;

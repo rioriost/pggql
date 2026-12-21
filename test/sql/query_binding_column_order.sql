@@ -96,7 +96,7 @@ DECLARE
                           THEN CASE WHEN m IS NOT NULL THEN 'a' END ELSE 'c' END) AS expanded_text,
                UPPER(COALESCE(CASE WHEN m IS NOT NULL THEN 'a' END,
                               CASE WHEN m IS NOT NULL THEN 'd' END)) AS nullable_fallback,
-               UPPER(COALESCE(NULL,'x','y')) AS material_fallback$gql$;
+               UPPER(COALESCE(NULL,'x','y')) AS contextual_fallback$gql$;
     empty_result constant text := replace(populated,':Src)',':AbsentSrc)');
 BEGIN
     PERFORM gql.request('CREATE GRAPH fixed_string_choice ANY');
@@ -108,13 +108,13 @@ BEGIN
     ASSERT pg_temp.check_optional_string_nullability('fixed_string_choice',empty_result);
     ASSERT (SELECT count(*)=2
         AND count(*) FILTER (WHERE required_text='A' AND optional_text='A'
-            AND fallback_text='A' AND expanded_text='A' AND nullable_fallback='A' AND material_fallback='X')=1
+            AND fallback_text='A' AND expanded_text='A' AND nullable_fallback='A' AND contextual_fallback='X')=1
         AND count(*) FILTER (WHERE required_text='B' AND optional_text IS NULL
-            AND fallback_text='C' AND expanded_text='C' AND nullable_fallback IS NULL AND material_fallback='X')=1
+            AND fallback_text='C' AND expanded_text='C' AND nullable_fallback IS NULL AND contextual_fallback='X')=1
         FROM gql.request(populated)
-            t(required_text text,optional_text text,fallback_text text,expanded_text text,nullable_fallback text,material_fallback text));
+            t(required_text text,optional_text text,fallback_text text,expanded_text text,nullable_fallback text,contextual_fallback text));
     ASSERT NOT EXISTS (SELECT FROM gql.request(empty_result)
-        t(required_text text,optional_text text,fallback_text text,expanded_text text,nullable_fallback text,material_fallback text));
+        t(required_text text,optional_text text,fallback_text text,expanded_text text,nullable_fallback text,contextual_fallback text));
 END $optional_string_nullability$;
 SELECT 'fixed STRING nullability checked';
 

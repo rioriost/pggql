@@ -1274,6 +1274,7 @@ typedef struct GqlScalarExpr
 	bool		union_result;	/* Alternatives with no single static result type. */
 	GqlValueType *union_targets;	/* §22.18 SR 6, before adding dynamic arms. */
 	int			coalesce_prefix;	/* Arguments outside the final static combination. */
+	bool		coalesce_removed_null;	/* A compacted argument still contributes to typing. */
 	bool		property_node;
 	uint8		choice_carriers;	/* JSONB and result arms requiring a scalar frame. */
 	bool		captured_lazy_rhs;
