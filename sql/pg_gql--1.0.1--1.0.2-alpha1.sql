@@ -8,7 +8,7 @@ LANGUAGE C STABLE PARALLEL RESTRICTED
 SET search_path = pg_catalog, gql, pg_temp;
 
 COMMENT ON FUNCTION gql.flag(pg_catalog.text, pg_catalog.text) IS
-    'Report GQL features using the named initial graph to resolve supported ordering-key types';
+    'Report GQL features using the named initial graph to resolve supported comparison operand and sort key types';
 
 -- Some working builds added these helpers while still reporting 1.0.1.
 -- Keep their settings if they belong to this extension.

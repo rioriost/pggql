@@ -424,7 +424,7 @@ $$) AS t(greeting text, city text);
 | `gql.execute_ddl(p_statement)` | `VOLATILE` | Executes GQL catalog DDL (`CREATE/DROP PROPERTY GRAPH`, `CREATE/DROP PROPERTY GRAPH TYPE`). |
 | `gql.request(p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `VOLATILE` | Executes supported GQL session, catalog, query and mutation requests. |
 | `gql.flag(p_statement)` | `STABLE` / `PARALLEL SAFE` | Reports syntax feature IDs and positions. Execution can still fail. |
-| `gql.flag(p_statement, p_working_graph)` | `STABLE` / `PARALLEL RESTRICTED` | Also checks declared ordering-key types against the named initial graph in fixed MATCH and OPTIONAL MATCH. |
+| `gql.flag(p_statement, p_working_graph)` | `STABLE` / `PARALLEL RESTRICTED` | Uses the named initial graph to check declared types for supported comparisons, simple CASE operands and sort keys in fixed MATCH and OPTIONAL MATCH. |
 | `gql.create_graph(p_graph)` / `gql.drop_graph(p_graph)` | `VOLATILE` | SQL lifecycle helpers to provision or drop a native graph schema. |
 | `gql.compact(p_graph [, p_max_chunks])` | `VOLATILE` | Compacts up to `p_max_chunks` (default `128`) mutable adjacency delta neighborhoods into compressed `chunk-v2` adjacency pages. |
 | `gql.walk(p_graph, p_start, p_max_hops [, p_direction [, p_max_results]])` | `STABLE` | Performs bounded breadth-first neighborhood traversal from `p_start` (`'out'`, `'in'`, or `'both'`). |

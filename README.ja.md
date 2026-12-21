@@ -423,7 +423,7 @@ $$) AS t(greeting text, city text);
 | `gql.execute_ddl(p_statement)` | `VOLATILE` | GQL カタログ DDL（`CREATE/DROP PROPERTY GRAPH`, `CREATE/DROP PROPERTY GRAPH TYPE`）を実行します。 |
 | `gql.request(p_query [, p_parameters [, p_max_rows [, p_max_states]]])` | `VOLATILE` | 対応するセッション設定、カタログ操作、問合せ、更新を実行します。 |
 | `gql.flag(p_statement)` | `STABLE` / `PARALLEL SAFE` | 構文から機能 ID と位置を返します。実行時には未対応の構文も含みます。 |
-| `gql.flag(p_statement, p_working_graph)` | `STABLE` / `PARALLEL RESTRICTED` | 指定した初期グラフの型を参照し、固定 MATCH と OPTIONAL MATCH のソートキーの宣言型も検査します。 |
+| `gql.flag(p_statement, p_working_graph)` | `STABLE` / `PARALLEL RESTRICTED` | 指定した初期グラフの型を参照し、固定 MATCH と OPTIONAL MATCH で型を解決できる比較、単純 CASE の比較オペランド、ソートキーを検査します。 |
 | `gql.create_graph(p_graph)` / `gql.drop_graph(p_graph)` | `VOLATILE` | ネイティブグラフを作成・削除する SQL ライフサイクル関数です。 |
 | `gql.compact(p_graph [, p_max_chunks])` | `VOLATILE` | 更新差分（`_adj_delta`）を最大 `p_max_chunks`（既定 `128`）単位で圧縮隣接チャンク（`chunk-v2`）へ統合します。 |
 | `gql.walk(p_graph, p_start, p_max_hops [, p_direction [, p_max_results]])` | `STABLE` | `p_start` を起点に有界な幅優先探索を実行します（`p_direction` は `'out'` / `'in'` / `'both'`）。 |
