@@ -456,7 +456,7 @@ typedef struct GqlExpr
 	bool		checked_distinct;	/* Compare scalar operands using GQL value rules. */
 	const struct GqlQuery *aggregate_owner; /* Parser scope before VALUE or LET folding. */
 	bool		nested_value_expression;	/* Value boundary on a flattened reference or CAST. */
-	bool		direct_property_source; /* Plain variable wrapped before property lookup. */
+	bool		direct_property_source; /* Flagger provenance for a written variable property lookup. */
 	bool		property_exists;	/* §19.13 tests membership, including an explicit NULL. */
 	bool		property_map_input; /* PROPERTY_EXISTS on a framed property map. */
 	bool		map_property;	/* Dynamic property_scalar, not a known framed string. */

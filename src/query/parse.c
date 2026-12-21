@@ -2880,6 +2880,8 @@ expression(GqlParser *parser)
 		{
 			expr->kind = GQL_EXPR_PROPERTY;
 			expr->variable = name;
+			/* A value-expression wrapper preserves a written property lookup. */
+			expr->direct_property_source = parser->flags != NULL;
 			record_name_span(parser, &expr->property_span);
 			expr->property = identifier(parser);
 		}

@@ -673,6 +673,7 @@ BEGIN
     PERFORM gql.execute_ddl('CREATE GRAPH flag_order_legacy ANY');
 
     FOREACH query IN ARRAY ARRAY[direct,
+        'MATCH (n:FlagProbe) ORDER BY (n.word) RETURN n',
         'MATCH (n:FlagProbe)-[e:Arc]->(m) RETURN e.word AS sort_word ORDER BY sort_word',
         'MATCH (n:FlagProbe) MATCH (m:FlagProbe)-[e:Arc]->(n) ORDER BY e.word RETURN m',
         'OPTIONAL MATCH (n:FlagProbe)-[e:Arc]->(m) RETURN m.word AS sort_word ORDER BY sort_word'
@@ -920,6 +921,7 @@ DECLARE
     fixture record;
     q text;
     label text;
+    operand text;
     low_word text;
     high_word text;
 BEGIN
@@ -932,7 +934,7 @@ BEGIN
         (source||'MAX(DISTINCT (n).word) AS hi','(n).word'),
         (source||'MIN(ALL (COALESCE(n,n)).word) AS lo','(COALESCE'),
         ('MATCH (n:AbsentProbe) RETURN MAX(n.word) AS hi','n.word'),
-        ('MATCH ()-[e:AbsentEdge]->() RETURN MIN(e.word) AS lo','e.word'),
+        ('MATCH ()-[e:AbsentEdge]->() RETURN MIN((e.word)) AS lo','(e.word)'),
         (source||'CASE WHEN FALSE THEN MIN(n.word) ELSE ''other'' END AS lo','n.word')
     ) cases(query,operand) LOOP
         q := fixture.query;
@@ -943,8 +945,8 @@ BEGIN
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q,NULL::text) WHERE feature_id='GA04'),q;
     END LOOP;
 
-    q := source||'COUNT(*) AS c ORDER BY MAX(n.word)';
-    ASSERT strpos(q,'n.word') = ANY(ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+    q := source||'COUNT(*) AS c ORDER BY MAX((n.word))';
+    ASSERT strpos(q,'(n.word)') = ANY(ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
         WHERE feature_id='GA04')),q;
 
     q := 'RETURN MAX(CASE WHEN TRUE THEN ''ant'' ELSE FALSE END) AS hi';
@@ -955,25 +957,33 @@ BEGIN
 
     FOREACH q IN ARRAY ARRAY[
         source||'MIN(CAST(n.word AS STRING(12))) AS lo,MAX(''zebra'') AS hi',
+        source||'MIN(CAST((n.word) AS STRING(12))) AS lo,MAX((CAST(n.word AS STRING))) AS hi',
+        source||'MIN((LET w TYPED STRING = n.word IN w END)) AS lo',
         source||'MAX(n.word IS TRUE) AS hi,COUNT(DISTINCT n.word) AS c',
-        'USE flag_extrema_closed '||source||'MIN(n.word) AS lo,MAX(n.word) AS hi'
+        'USE flag_extrema_closed '||source||'MIN((n.word)) AS lo,MAX((n.word)) AS hi'
     ] LOOP
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
     END LOOP;
 
     FOREACH label IN ARRAY ARRAY['FlagProbe','AbsentProbe'] LOOP
-        q := format('MATCH (n:%s) RETURN MIN(n.word) AS lo,MAX(n.word) AS hi GROUP BY ()',label);
-        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
-            WHERE feature_id='GA04' ORDER BY character_position) =
-            ARRAY[strpos(q,'MIN(')+4,strpos(q,'MAX(')+4],q;
-        SELECT convert_from((gql.unpack_property_scalar(v.lo)).utf8,'UTF8'),
-               convert_from((gql.unpack_property_scalar(v.hi)).utf8,'UTF8') INTO STRICT low_word,high_word
-        FROM gql.request('USE '||open_graph||' '||q) v(lo gql.property_scalar,hi gql.property_scalar);
-        IF label = 'FlagProbe' THEN
-            ASSERT ROW(low_word,high_word) IS NOT DISTINCT FROM ROW('ant','zebra'),q;
-        ELSE
-            ASSERT ROW(low_word,high_word) IS NULL,q;
-        END IF;
+        -- Grouping the source or the value leaves the declared IV011
+        -- operand domain intact, including with multiple wrappers.
+        FOREACH operand IN ARRAY ARRAY['n.word','(n).word','(n.word)','((n.word))'] LOOP
+            q := format('MATCH (n:%1$s) RETURN MIN(ALL %2$s) AS lo,MAX(DISTINCT %2$s) AS hi GROUP BY ()',label,operand);
+            ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+                WHERE feature_id='GA04' ORDER BY character_position) =
+                ARRAY[strpos(q,'MIN(ALL ')+length('MIN(ALL '),strpos(q,'MAX(DISTINCT ')+length('MAX(DISTINCT ')],q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph) WHERE feature_id='GA04'),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+            SELECT convert_from((gql.unpack_property_scalar(v.lo)).utf8,'UTF8'),
+                   convert_from((gql.unpack_property_scalar(v.hi)).utf8,'UTF8') INTO STRICT low_word,high_word
+            FROM gql.request('USE '||open_graph||' '||q) v(lo gql.property_scalar,hi gql.property_scalar);
+            IF label = 'FlagProbe' THEN
+                ASSERT ROW(low_word,high_word) IS NOT DISTINCT FROM ROW('ant','zebra'),q;
+            ELSE
+                ASSERT ROW(low_word,high_word) IS NULL,q;
+            END IF;
+        END LOOP;
     END LOOP;
 END $flag_extrema_operands$;
 ROLLBACK;
