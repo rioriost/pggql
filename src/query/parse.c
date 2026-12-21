@@ -12711,6 +12711,8 @@ parse_element_condition(GqlParser *parser, char *name, uint32 family)
 }
 
 static GqlExpr *result_expression(GqlParser *parser, GqlScalarContext context, bool nested);
+static void flag_ordering_domain(GqlParser *parser, const GqlExpr *operand, const GqlQuery *result,
+								 bool aggregate_input, HTAB **cache, HTAB **open_cache, const char *start);
 
 static GqlExpr *
 aggregate_expression(GqlParser *parser, GqlAggregate aggregate, GqlScalarContext context, bool nested, int depth)
@@ -12754,10 +12756,12 @@ aggregate_expression(GqlParser *parser, GqlAggregate aggregate, GqlScalarContext
 	{
 		bool		inside_aggregate = parser->inside_aggregate;
 		int			terms = parser->nscalar_terms;
+		const char *operand_start;
 
 		expr->distinct = keyword(parser, "DISTINCT");
 		if (expr->distinct || keyword(parser, "ALL"))
 			next_token(parser);
+		operand_start = parser->start;
 		parser->inside_aggregate = true;
 		if (context == GQL_SCALAR_RETURN || context == GQL_SCALAR_RESULT ||
 			context == GQL_SCALAR_GROUP_OPERAND ||
@@ -12766,6 +12770,19 @@ aggregate_expression(GqlParser *parser, GqlAggregate aggregate, GqlScalarContext
 			expr->operand = scalar_value_expression(parser, depth, context);
 		else
 			expr->operand = result_expression(parser, context, true);
+		/* §§20.9 SR 8 b and 22.14 CR 1. The operand sees the input
+		 * scope even when the aggregate is a terminal sort key. */
+		if (parser->flags != NULL && (aggregate == GQL_AGG_MIN || aggregate == GQL_AGG_MAX))
+		{
+			HTAB	   *domains = NULL;
+			HTAB	   *open_domains = NULL;
+
+			flag_ordering_domain(parser, expr->operand, NULL, true, &domains, &open_domains, operand_start);
+			if (domains)
+				hash_destroy(domains);
+			if (open_domains)
+				hash_destroy(open_domains);
+		}
 		if (!inside_aggregate && parser->wide_result_arms &&
 			(scalar_projection_context(context) || context == GQL_SCALAR_INPUT_ORDER ||
 			 context == GQL_SCALAR_RETURN_ORDER))
@@ -13072,12 +13089,12 @@ static uint32 flag_sort_family(const GqlExpr *expr, GqlSortScope scope);
 static uint32 flag_field_family(GqlSortScope scope, const GqlExpr *ref);
 
 static bool
-flag_has_initial_graph(const GqlParser *parser, const GqlQuery *query)
+flag_has_initial_graph(const GqlParser *parser, const GqlQuery *query, bool aggregate_input)
 {
 	return query && query == parser->graph_flag_query &&
 		!query->select_input && !query->is_select && !query->quantified &&
 		!query->let_names && !query->composite_steps &&
-		query->mutation == GQL_MUTATION_NONE && query->grouping == GQL_GROUP_NONE;
+		query->mutation == GQL_MUTATION_NONE && (aggregate_input || query->grouping == GQL_GROUP_NONE);
 }
 
 /* IV011 includes BOOL and STRING for an ambient open element.
@@ -13961,23 +13978,23 @@ flag_comparison_domain(GqlParser *parser, const GqlScalarExpr *a,
 {
 	if (incompatible_comparison_types(parser, a, b, false))
 		flag_feature(parser, "GA04", start);
-	else if (flag_has_initial_graph(parser, parser->flag_scope.query) &&
+	else if (flag_has_initial_graph(parser, parser->flag_scope.query, false) &&
 			 incompatible_comparison_types(parser, a, b, true))
 		flag_feature_at(parser, "GA04", source_position(parser, start))->requires_open_graph = true;
 }
 
 static void
-flag_sort_domain(GqlParser *parser, const GqlExpr *key, const GqlQuery *result, HTAB **cache,
-				 HTAB **open_cache, const char *start)
+flag_ordering_domain(GqlParser *parser, const GqlExpr *operand, const GqlQuery *result,
+					 bool aggregate_input, HTAB **cache, HTAB **open_cache, const char *start)
 {
 	HTAB	   *shapes = NULL;
 	GqlSortScope scope = {parser, result ? result : parser->flag_scope.query,
 		result != NULL, cache, &shapes, NULL, false};
 	const GqlQuery *query = scope.query;
 
-	if (flag_sort_family(key, scope) == GQL_TYPED_ANY)
+	if (flag_sort_family(operand, scope) == GQL_TYPED_ANY)
 		flag_feature(parser, "GA04", start);
-	else if (flag_has_initial_graph(parser, query))
+	else if (flag_has_initial_graph(parser, query, aggregate_input))
 	{
 		/* Record the conditional diagnostic in syntax order. Resolve
 		 * the graph only after parsing the entire statement for overrides. */
@@ -13986,7 +14003,7 @@ flag_sort_domain(GqlParser *parser, const GqlExpr *key, const GqlQuery *result, 
 		scope.cache = open_cache;
 		scope.shapes = &open_shapes;
 		scope.ambient_open = true;
-		if (flag_sort_family(key, scope) == GQL_TYPED_ANY)
+		if (flag_sort_family(operand, scope) == GQL_TYPED_ANY)
 			flag_feature_at(parser, "GA04", source_position(parser, start))->requires_open_graph = true;
 		if (open_shapes)
 			hash_destroy(open_shapes);
@@ -14041,7 +14058,7 @@ parse_page_clause(GqlParser *parser, GqlPageClause *page, bool input, const GqlQ
 				 * It still has a projected alias scope. */
 				const GqlQuery *result = page_statement ? return_query : parser->flag_scope.query;
 
-				flag_sort_domain(parser, key->expr, result, &domains, &open_domains, start);
+				flag_ordering_domain(parser, key->expr, result, false, &domains, &open_domains, start);
 			}
 			key->contains_aggregate = key->expr->kind == GQL_EXPR_AGGREGATE ||
 				scalar_contains_aggregate(key->expr->compound);

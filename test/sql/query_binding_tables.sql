@@ -1603,7 +1603,6 @@ BEGIN
         'MATCH (a)-[e]->{1,2}(b) RETURN CASE WHEN TRUE THEN a ELSE 1 END AS x ORDER BY x',
         prefix || 'RETURN v AS x ORDER BY x',
         prefix || 'RETURN * ORDER BY v',
-        prefix || 'RETURN 1 AS v ORDER BY MIN(v)',
         prefix || 'RETURN v AS v ORDER BY v',
         prefix || 'RETURN v AS w NEXT RETURN w AS z ORDER BY z',
         'RETURN 1 AS v NEXT RETURN CASE WHEN TRUE THEN v ELSE FALSE END AS a ORDER BY a',
@@ -1620,6 +1619,12 @@ BEGIN
         pos := strpos(q,'ORDER BY ') + length('ORDER BY ');
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') = ARRAY[pos], q;
     END LOOP;
+    -- The aggregate orders the mixed NEXT input, and the sort key
+    -- orders the aggregate result. The projected v cannot type MIN(v).
+    q := prefix || 'RETURN 1 AS v ORDER BY MIN(v)';
+    pos := strpos(q,'ORDER BY ') + length('ORDER BY ');
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'
+                 ORDER BY character_position) = ARRAY[pos,pos+4],q;
     FOREACH q IN ARRAY ARRAY[
         'MATCH (n) WHERE EXISTS { MATCH (z) ORDER BY CASE WHEN TRUE THEN n ELSE z END
                                   RETURN TRUE AS w } RETURN TRUE AS v',

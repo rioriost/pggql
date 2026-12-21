@@ -5424,13 +5424,14 @@ BEGIN
     -- second incomparable family raises the request diagnostic.
     q := 'RETURN CASE WHEN TRUE THEN TRUE ELSE 1 END AS z ORDER BY z';
     ASSERT (SELECT z='true'::jsonb FROM gql.request(q) t(z jsonb));
+    -- Both the sort key and the aggregate operand are ordering sites.
     q := prefix || 'MIN(CASE WHEN TRUE THEN 1 ELSE FALSE END) RETURN TRUE AS ok';
-    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') =
-           ARRAY[length(prefix)+1],q;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'
+                 ORDER BY character_position) = ARRAY[length(prefix)+1,length(prefix)+5],q;
     ASSERT (SELECT count(*)=2 FROM gql.request(q) t(ok boolean));
     q := prefix || 'MAX(CASE WHEN n.i=1 THEN 1 ELSE FALSE END) RETURN TRUE AS ok';
-    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') =
-           ARRAY[length(prefix)+1],q;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'
+                 ORDER BY character_position) = ARRAY[length(prefix)+1,length(prefix)+5],q;
     BEGIN
         PERFORM FROM gql.request(q) t(ok boolean);
         ASSERT false,q;

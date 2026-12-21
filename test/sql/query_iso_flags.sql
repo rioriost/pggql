@@ -909,6 +909,75 @@ BEGIN
 END $flag_graph_comparison_nulls$;
 ROLLBACK;
 
+-- §§20.9 SR8b and 22.14 CR1. MIN and MAX compare the declared
+-- operand domain even when the input is empty or contains only strings.
+BEGIN;
+DO $flag_extrema_operands$
+DECLARE
+    open_graph constant text := 'flag_extrema_open';
+    closed_graph constant text := 'flag_extrema_closed';
+    source constant text := 'MATCH (n:FlagProbe) RETURN ';
+    fixture record;
+    q text;
+    label text;
+    low_word text;
+    high_word text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH flag_extrema_open ANY');
+    PERFORM gql.request('CREATE GRAPH flag_extrema_closed { (:FlagProbe {word STRING(12)}) }');
+    PERFORM gql.request($gql$USE flag_extrema_open INSERT (:FlagProbe {word:'zebra'}), (:FlagProbe {word:'ant'})$gql$);
+
+    FOR fixture IN SELECT * FROM (VALUES
+        (source||'MIN(n.word) AS lo','n.word'),
+        (source||'MAX(DISTINCT (n).word) AS hi','(n).word'),
+        (source||'MIN(ALL (COALESCE(n,n)).word) AS lo','(COALESCE'),
+        ('MATCH (n:AbsentProbe) RETURN MAX(n.word) AS hi','n.word'),
+        ('MATCH ()-[e:AbsentEdge]->() RETURN MIN(e.word) AS lo','e.word'),
+        (source||'CASE WHEN FALSE THEN MIN(n.word) ELSE ''other'' END AS lo','n.word')
+    ) cases(query,operand) LOOP
+        q := fixture.query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04') =
+            ARRAY[strpos(q,fixture.operand)],q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph) WHERE feature_id='GA04'),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,NULL::text) WHERE feature_id='GA04'),q;
+    END LOOP;
+
+    q := source||'COUNT(*) AS c ORDER BY MAX(n.word)';
+    ASSERT strpos(q,'n.word') = ANY(ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+        WHERE feature_id='GA04')),q;
+
+    q := 'RETURN MAX(CASE WHEN TRUE THEN ''ant'' ELSE FALSE END) AS hi';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') =
+        ARRAY[strpos(q,'CASE')],q;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04') =
+        ARRAY[strpos(q,'CASE')],q;
+
+    FOREACH q IN ARRAY ARRAY[
+        source||'MIN(CAST(n.word AS STRING(12))) AS lo,MAX(''zebra'') AS hi',
+        source||'MAX(n.word IS TRUE) AS hi,COUNT(DISTINCT n.word) AS c',
+        'USE flag_extrema_closed '||source||'MIN(n.word) AS lo,MAX(n.word) AS hi'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
+    END LOOP;
+
+    FOREACH label IN ARRAY ARRAY['FlagProbe','AbsentProbe'] LOOP
+        q := format('MATCH (n:%s) RETURN MIN(n.word) AS lo,MAX(n.word) AS hi GROUP BY ()',label);
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+            WHERE feature_id='GA04' ORDER BY character_position) =
+            ARRAY[strpos(q,'MIN(')+4,strpos(q,'MAX(')+4],q;
+        SELECT convert_from((gql.unpack_property_scalar(v.lo)).utf8,'UTF8'),
+               convert_from((gql.unpack_property_scalar(v.hi)).utf8,'UTF8') INTO STRICT low_word,high_word
+        FROM gql.request('USE '||open_graph||' '||q) v(lo gql.property_scalar,hi gql.property_scalar);
+        IF label = 'FlagProbe' THEN
+            ASSERT ROW(low_word,high_word) IS NOT DISTINCT FROM ROW('ant','zebra'),q;
+        ELSE
+            ASSERT ROW(low_word,high_word) IS NULL,q;
+        END IF;
+    END LOOP;
+END $flag_extrema_operands$;
+ROLLBACK;
+
 -- §§16.17 SR1 and 20.11 SR3. Parentheses and same-kind fixed
 -- reference choices keep the open property comparison domain.
 BEGIN;
