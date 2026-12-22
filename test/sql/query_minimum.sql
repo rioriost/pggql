@@ -9008,6 +9008,60 @@ BEGIN
     END LOOP;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $input_sort_signed_null$;
+
+-- §§16.17 SR 5 e), 20.7 SR 1, 20.21 SR 3 and 21.2 SR 67.
+-- A conditional sort key keeps the local predicate's type requirements.
+DO $input_sort_choice_predicate_null$
+DECLARE
+    fixture record;
+    control record;
+    key text;
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH sort_null_sites');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('SortRow',2),('Absent',0)
+    ) AS inputs(label,row_count) LOOP
+        FOREACH key IN ARRAY ARRAY[
+            'COALESCE(-NULL,1)',
+            'CASE WHEN (-NULL) IS NULL THEN 1 ELSE 2 END',
+            'CASE WHEN (-NULL) < (+NULL) THEN 1 ELSE 2 END',
+            'NULLIF(-NULL,NULL)','NULLIF(NULL,+(NULL))',
+            '1, COALESCE(-NULL,1)'
+        ] LOOP
+            q := format('MATCH (n:%s) ORDER BY %s RETURN TRUE AS v',fixture.label,key);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted a signed NULL in an input sort choice predicate in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                    AND detail = 'Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+        FOR control IN SELECT * FROM (VALUES
+            ('COALESCE(-CAST(NULL AS INTEGER),1)','EXACT NUMERIC DATA',true,ARRAY['GA05']),
+            ('CASE WHEN (-CAST(NULL AS INTEGER)) IS NULL THEN 1 ELSE 2 END','EXACT NUMERIC DATA',false,ARRAY['GA05']),
+            ('CASE WHEN (-NULL) < 1e0 THEN 1 ELSE 2 END',NULL,false,ARRAY[]::text[]),
+            ('NULLIF(-CAST(NULL AS INTEGER),NULL)','EXACT NUMERIC DATA',true,ARRAY['GA05']),
+            ('NULLIF(-NULL,1e0)',NULL,true,ARRAY[]::text[]),
+            ('COALESCE(NULL,NULL)','BOOLEAN DATA',true,ARRAY[]::text[])
+        ) AS controls(expr,base,nullable,flags) LOOP
+            q := format('MATCH (n:%s) ORDER BY %s RETURN TRUE AS v',fixture.label,control.expr);
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
+                AND ARRAY(SELECT feature_id FROM gql.flag(q,'sort_null_sites') ORDER BY feature_id) = control.flags,q;
+            IF control.base IS NOT NULL THEN
+                ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,control.base,control.nullable),q;
+            END IF;
+            ASSERT (SELECT count(*)=fixture.row_count AND count(v)=fixture.row_count AND coalesce(bool_and(v),true)
+                FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $input_sort_choice_predicate_null$;
 ROLLBACK;
 
 -- §4.15.4 D16. Read the same material and null-extended parent

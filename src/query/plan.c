@@ -14811,6 +14811,19 @@ check_projected_nullif_null_signs(GqlScalarExpr *expr)
 		check_arithmetic_operand(&primary);
 }
 
+/* An operand retains the local predicate contexts of its choices. */
+static void
+check_scalar_operand_null_signs(GqlScalarExpr *operand)
+{
+	if (monadic_sign(operand))
+		check_contextless_null_sign(operand);
+	/* NULLIF's implicit equality keeps its own operand context. */
+	else if (operand->kind == GQL_SCALAR_NULLIF && !operand->inlined_let && !operand->value_subquery)
+		check_comparison_null_signs(GQL_COMPARE_EQ, operand->left, operand->right, NULL);
+	else
+		check_nested_choice_null_signs(operand);
+}
+
 /* §20.9 SR 6–8 use the operand's declaration. Neither a
  * numeric requirement nor ordering supplies a type under a sign. */
 static void
@@ -14822,18 +14835,7 @@ check_direct_aggregate_null_signs(GqlExpr *expr)
 		!expr->order_key && !expr->compiled_unit_set && operand != NULL &&
 		operand->kind == GQL_EXPR_COMPOUND && !operand->unit_scalar &&
 		!operand->has_horizontal_aggregate && operand->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
-	{
-		GqlScalarExpr *argument = operand->compound;
-
-		if (monadic_sign(argument))
-			check_contextless_null_sign(argument);
-		/* NULLIF's implicit equality keeps its own operand context. */
-		else if (argument->kind == GQL_SCALAR_NULLIF &&
-				 !argument->inlined_let && !argument->value_subquery)
-			check_comparison_null_signs(GQL_COMPARE_EQ, argument->left, argument->right, NULL);
-		else
-			check_nested_choice_null_signs(argument);
-	}
+		check_scalar_operand_null_signs(operand->compound);
 }
 
 static void
@@ -15457,12 +15459,11 @@ resolve_read_input_order(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 						 internalerrquery(query->source),
 						 internalerrposition(key->expr->position)));
 			/* §16.17 SR 5 e). The key takes the expression's type.
-			 * Sorting does not declare the primary under a sign. */
+			 * A local choice predicate keeps its operand context. */
 			if (check_null_signs && page->statements &&
 				key->expr->kind == GQL_EXPR_COMPOUND &&
-				key->expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
-				monadic_sign(key->expr->compound))
-				check_contextless_null_sign(key->expr->compound);
+				key->expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
+				check_scalar_operand_null_signs(key->expr->compound);
 			lower_fixed_sort_key(query, bindings, key);
 			if (query->batched_input_order)
 				resolve_result_expr(query, bindings, plan, key->expr, graphid, GQL_USE_OPEN_SCALAR);
