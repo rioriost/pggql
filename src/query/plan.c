@@ -6624,12 +6624,6 @@ comparison_open_binary64(const GqlScalarExpr *expr)
 
 	if (left_open == right_open)
 		return false;
-	/* The first operation of a fixed replay with one right-hand term
-	 * includes the declared approximate operand. Later operations keep
-	 * the FLOAT64 accumulator. */
-	if (expr->arithmetic_steps &&
-		(expr->captured_rhs_count != 1 || expr->arithmetic_program_sql))
-		return false;
 	/* §20.21 SR 1 a and ID063. Every numeric alternative of the
 	 * cured open operand gives binary64 beside a declared FLOAT64. */
 	declared = left_open ? expr->right : expr->left;
@@ -6642,8 +6636,12 @@ comparison_open_binary64(const GqlScalarExpr *expr)
 static pg_noinline bool
 comparison_replayed_arithmetic_declared(const GqlScalarExpr *expr)
 {
-	const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
+	const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES + 1];
 	Oid			carrier = scalar_operator_type(expr);
+	bool		fixed_binary64 = carrier == FLOAT8OID && !expr->arithmetic_program_sql;
+	bool		has_approximate = false;
+	bool		requires_cure = false;
+	int			offset;
 	int			count;
 
 	/* §20.21 SR 1 a and ID063 select binary64 for dyadic arithmetic
@@ -6657,13 +6655,26 @@ comparison_replayed_arithmetic_declared(const GqlScalarExpr *expr)
 			comparison_declared_scalar(expr->left, true) && comparison_declared_scalar(expr->right, true);
 	/* A captured addition keeps its seed outside the roster. A
 	 * captured product includes its seed as the first primary. */
-	if (!captured_product(expr) && !comparison_declared_scalar(expr->left, true))
-		return false;
-	count = captured_arithmetic_primaries(expr, primaries, NULL);
+	offset = captured_product(expr) ? 0 : 1;
+	count = offset + captured_arithmetic_primaries(expr, primaries + offset, NULL);
+	if (offset)
+		primaries[0] = expr->left;
 	for (int i = 0; i < count; i++)
-		if (!comparison_declared_scalar(primaries[i], true))
-			return false;
-	return true;
+	{
+		const GqlScalarExpr *primary = primaries[i];
+
+		if (!comparison_declared_scalar(primary, true))
+		{
+			if (!fixed_binary64 || !scalar_is_open_value(primary))
+				return false;
+			requires_cure = true;
+		}
+		else if (fixed_binary64 && !has_approximate)
+			has_approximate = scalar_natural_type(primary) == FLOAT8OID;
+	}
+	/* Every roster entry is used in a fixed replay. A proven FLOAT64
+	 * primary fixes the result even with multiple cured numeric inputs. */
+	return !requires_cure || has_approximate;
 }
 
 static GqlValueType *
@@ -6781,10 +6792,10 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 	{
 		if (scalar_is_open_value(expr))
 			return NULL;
-		if (comparison_open_binary64(expr))
-			return expr;
 		if (expr->arithmetic_steps)
 			return comparison_replayed_arithmetic_declared(expr) ? expr : NULL;
+		if (comparison_open_binary64(expr))
+			return expr;
 		return comparison_declared_scalar(expr->left, true) &&
 			comparison_declared_scalar(expr->right, true) ? expr : NULL;
 	}

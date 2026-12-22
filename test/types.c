@@ -4195,7 +4195,13 @@ check_replayed_arithmetic_context(void)
 		{"USE ctx25 MATCH (n:N) ", "n.v", "*$q", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 1, 520},
 		{"USE ctx25 MATCH (n:N) ", "$q", "+n.v", {.literal = exact}, -1, 1, 2},
 		{"USE ctx25 MATCH (n:N) ", "$q", "+n.v", {0}, -1, 1, 2},
-		{"USE ctx25 MATCH (n:N) ", "$f", "+n.v+n.missing", {0}, -1, 2, 520},
+		{"USE ctx25 MATCH (n:N) ", "$f", "+n.v+n.missing", {0}, 10, 2, 260},
+		{"USE ctx25 MATCH (n:N) ", "$f", "+n.v*n.v+n.v", {0}, 10, 2, 260},
+		{"USE ctx25 MATCH (n:N) ", "$f", "*n.v/n.v", {0}, 10, 1, 260},
+		{"USE ctx25 MATCH (n:N) ", "n.v", "*$q*n.v", {.approximate = true, .float_value = 1.0}, 10, 2, 260},
+		{"USE ctx25 MATCH (n:N) ", "n.v", "*$q*n.v", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 2, 260},
+		{"USE ctx25 MATCH (n:N) ", "$q", "+n.v+n.missing", {.literal = exact}, -1, 2, 260},
+		{"USE ctx25 MATCH (n:N) ", "$f", "+n.v+$q", {0}, -1, 2, 260},
 		{"USE ctx25 MATCH (n:N) ", "n.v", "+8/-2", {0}, -1, 0, 520}
 	};
 	static const char *const forms[] = {

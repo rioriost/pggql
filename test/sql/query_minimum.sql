@@ -1957,7 +1957,9 @@ BEGIN
     FOR operation IN SELECT * FROM (VALUES
         ('$q+n.v+n.v',ARRAY[3::float8,5::float8]),
         ('$q' || repeat('*n.v',520),ARRAY[1::float8,power(2::float8,520)]),
-        ('n.v' || repeat('*$q',520),ARRAY[1::float8,2::float8])
+        ('n.v' || repeat('*$q',520),ARRAY[1::float8,2::float8]),
+        ('$q' || repeat('+n.v*n.v+n.v',260),ARRAY[521::float8,1561::float8]),
+        ('n.v' || repeat('*$q*n.v',260),ARRAY[1::float8,power(2::float8,261)])
     ) AS cases(peer,expected) LOOP
         FOR seed IN SELECT * FROM (VALUES
             (gql.pack_property_scalar(1::float8),false),
