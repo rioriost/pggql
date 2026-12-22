@@ -6989,5 +6989,70 @@ BEGIN
 END $nonlocal_singleton$;
 ROLLBACK;
 
+-- §4.12.6 P1. The selected member of an open conditional preserves
+-- its base even when another base can represent the same number.
+BEGIN;
+DO $material_static_base$
+DECLARE
+    item record;
+    expression text;
+    q text;
+    value_id gql.graphid;
+    source_id gql.graphid;
+    target_id gql.graphid;
+    frame gql.property_scalar;
+    numeric_value record;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH base_carries ANY');
+    PERFORM gql.request('SESSION SET GRAPH base_carries');
+    FOR item IN SELECT * FROM (VALUES
+        ('ExactValue',gql.pack_exact_scalar(9007199254740992.000)),
+        ('ApproxValue',gql.pack_property_scalar(9007199254740992::float8)),
+        ('TruthValue',gql.pack_property_scalar(true)),
+        ('WordValue',gql.pack_property_scalar(decode('610062','hex')))
+    ) AS input(label,property) LOOP
+        INSERT INTO base_carries._ids(kind) VALUES ('n') RETURNING id INTO value_id;
+        INSERT INTO base_carries.nodes(id,labels,properties)
+        VALUES (value_id,ARRAY[item.label],gql.pack_property_map(ARRAY['p'],ARRAY[item.property]));
+
+        FOREACH expression IN ARRAY ARRAY['n.p','CASE WHEN TRUE THEN n.p ELSE FALSE END',
+            'CASE 1 WHEN 1 THEN n.p ELSE FALSE END','COALESCE(n.p,FALSE)','NULLIF(n.p,NULL)'] LOOP
+            q := format('MATCH (n:%s) RETURN %s AS v',item.label,expression);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'base_carries')),q;
+            SELECT v INTO STRICT frame FROM gql.request(q) t(v gql.property_scalar);
+            IF item.label IN ('ExactValue','ApproxValue') THEN
+                SELECT * INTO STRICT numeric_value FROM gql.unpack_numeric_scalar(frame);
+                IF item.label='ExactValue' THEN
+                    ASSERT numeric_value.exact=9007199254740992 AND scale(numeric_value.exact)=3
+                        AND numeric_value.approximate IS NULL,q;
+                ELSE
+                    ASSERT numeric_value.approximate=9007199254740992 AND numeric_value.exact IS NULL,q;
+                END IF;
+                q := format('MATCH (n:%s) RETURN (%s)+1 > 9007199254740992 AS v',item.label,expression);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'base_carries')),q;
+                ASSERT (SELECT v=(item.label='ExactValue') FROM gql.request(q) t(v boolean)),q;
+            ELSIF item.label='TruthValue' THEN
+                ASSERT (gql.unpack_property_scalar(frame)).truth IS TRUE,q;
+            ELSE
+                ASSERT (gql.unpack_property_scalar(frame)).utf8=decode('610062','hex'),q;
+            END IF;
+        END LOOP;
+    END LOOP;
+
+    SELECT id INTO STRICT source_id FROM base_carries.nodes WHERE 'ExactValue'=ANY(labels);
+    SELECT id INTO STRICT target_id FROM base_carries.nodes WHERE 'ApproxValue'=ANY(labels);
+    INSERT INTO base_carries._ids(kind) VALUES ('e') RETURNING id INTO value_id;
+    INSERT INTO base_carries.edges(id,source,target,label) VALUES (value_id,source_id,target_id,'Link');
+    q := 'MATCH (n:ExactValue)-[e:Link]->() RETURN CASE WHEN TRUE THEN n END AS x,COALESCE(NULL,e) AS y';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'base_carries')),q;
+    ASSERT (SELECT gql._element_reference_kind(x)='n' AND gql._element_reference_kind(y)='e'
+            FROM gql.request(q) t(x gql.node_reference,y gql.edge_reference)),q;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $material_static_base$;
+ROLLBACK;
+
 DROP EXTENSION pg_gql;
 SELECT 'minimum profile checked';

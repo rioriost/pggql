@@ -35,7 +35,7 @@ rules,scope,tests,reason
 4.11.5:P1,required,query_minimum/values query_semantics/predicates query_semantics/pattern_join query_binding_tables/call_first_exists query_minimum/nonlocal_singleton,Non-local singleton reference degree in fixed patterns and correlated child queries
 4.11.5:P2,excluded,,Multiple group references require a quantified path
 4.11.5:P3,excluded,,Selective search prefixes are outside the profile
-4.12.6:P1,required,query_binding_tables/working_types query_type_resolution/type_bases query_binding_tables/site_types,Static base type remains defined for all material values
+4.12.6:P1,required,query_binding_tables/working_types query_type_resolution/type_bases query_binding_tables/site_types query_minimum/material_static_base,Static base type remains defined for all material values
 4.15.4:P1,required,query_binding_tables/column_order query_binding_tables/record_width,Respect the supported record field count
 4.16.3.1:P1,required,storage_record/bounds,Enforce the string length floor in characters
 4.16.3.1:P2,required,query_minimum/values query_semantics/string_values query_semantics/predicates,Require the versioned UAX 15 corpus as well as SQL cases for all four forms
