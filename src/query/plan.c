@@ -209,7 +209,7 @@ static bool json_scalar_choice(const GqlScalarExpr *value);
 static bool checked_distinct_record(const GqlQuery *query, const GqlQueryPlan *plan);
 static bool check_order_domains(const GqlQuery *query, const List *keys, const GqlQueryPlan *plan);
 static void resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan,
-								  const GqlExpr *lexical_projection, bool lexical_star);
+								  const GqlExpr *lexical_projection, int lexical_column, bool lexical_star);
 static void publish_projected_aggregate_types(GqlQuery *query, List *keys);
 static void init_exists_types(GqlQuery *query, GqlBindings *bindings);
 static GqlWorkingTypes select_source_types(const GqlQuery *source);
@@ -42734,7 +42734,7 @@ plan_nested_fixed(GqlQuery *match, GqlBindings *bindings, GqlQueryPlan *parent,
 	if (exists && !explicit_result)
 		match->implicit_exists_result = true;
 	if ((exists || match->ambient_query) && plan->request_semantics && match->program_input.record)
-		resolve_working_types(match, plan, NULL, false);
+		resolve_working_types(match, plan, NULL, 0, false);
 	for (int i = 0; i < first_local; i++)
 	{
 		bindings->entities[i].properties |= inner->entities[i].properties;
@@ -44072,11 +44072,16 @@ exists_unqualified_occurrence(const GqlQuery *child)
 }
 
 static bool
-exists_unit_occurrence_return(const GqlQuery *child)
+exists_unqualified_unit_return(const GqlQuery *child)
 {
 	return child->npatterns == 0 && !child->optional_match && !child->distinct &&
-		exists_occurrence_return(child) && exists_unqualified_occurrence(child) &&
-		list_length(child->projections) == 1;
+		exists_occurrence_return(child) && exists_unqualified_occurrence(child);
+}
+
+static bool
+exists_unit_occurrence_return(const GqlQuery *child)
+{
+	return exists_unqualified_unit_return(child) && list_length(child->projections) == 1;
 }
 
 /* §14.1 SR 2. A shared unit RETURN can declare the outgoing record
@@ -44190,6 +44195,18 @@ exists_same_match_shape(const GqlPattern *pattern, const GqlPattern *model)
 /* §14.11. Verify the representative actually projected this fixed
  * reference with the type declared at its RETURN site. */
 static uint32
+exists_inherited_projection_family(const GqlExpr *item, const GqlExpr *resolved,
+									const GqlValueType *declared, const GqlValueType *published)
+{
+	if (!declared || (declared->family != GQL_TYPED_NODE && declared->family != GQL_TYPED_EDGE) ||
+		!same_name(item->variable, resolved->variable) ||
+		(resolved->kind != GQL_EXPR_ELEMENT && resolved->kind != GQL_EXPR_ELEMENT_REFERENCE &&
+		 resolved->kind != GQL_EXPR_SOURCE_COLUMN))
+		return 0;
+	return published && !gql_type_precedence(declared, published) ? declared->family : 0;
+}
+
+static uint32
 exists_inherited_occurrence_family(const GqlExpr *item, const GqlQuery *representative,
 								   const GqlValueType *declared)
 {
@@ -44197,16 +44214,13 @@ exists_inherited_occurrence_family(const GqlExpr *item, const GqlQuery *represen
 	const GqlExpr *resolved;
 	const GqlValueType *published;
 
-	if (!declared || (declared->family != GQL_TYPED_NODE && declared->family != GQL_TYPED_EDGE) ||
-		list_length(representative->projections) != 1 || !gql_returns_working_table(&sites->composite))
+	if (list_length(representative->projections) != 1 || !gql_returns_working_table(&sites->composite))
 		return 0;
 	resolved = linitial(representative->projections);
-	if (!same_name(item->variable, resolved->variable) || !resolved->alias ||
-		(resolved->kind != GQL_EXPR_ELEMENT && resolved->kind != GQL_EXPR_ELEMENT_REFERENCE &&
-		 resolved->kind != GQL_EXPR_SOURCE_COLUMN))
+	if (!resolved->alias)
 		return 0;
 	published = gql_closed_field_type(sites->composite.result->element, resolved->alias);
-	return published && !gql_type_precedence(declared, published) ? declared->family : 0;
+	return exists_inherited_projection_family(item, resolved, declared, published);
 }
 
 static uint32
@@ -44306,6 +44320,65 @@ exists_occurrence_ambient_scope(const GqlExistsRun *run, const GqlQuery *child,
 								  child->ambient_pattern_end == run->ambient_pattern_end));
 }
 
+/* §14.11 SR 11. Check the fixed reference and the literal against
+ * the representative's declared columns at their respective ordinals. */
+static int
+exists_mixed_unit_projection(const GqlExistsRun *run, const GqlQuery *child,
+							 const GqlQuery *representative, GqlExpr *projection)
+{
+	const GqlQuerySites *sites = representative->sites;
+	const GqlValueType *record;
+	const List *heading;
+	const char *previous = NULL;
+	ListCell   *lexical;
+	ListCell   *planned;
+	ListCell   *column;
+	int			reference_column = -1;
+
+	if (!exists_unqualified_unit_return(child) || !exists_unqualified_unit_return(representative) ||
+		list_length(child->projections) != 2 || list_length(representative->projections) != 2 ||
+		!exists_occurrence_ambient_scope(run, child, representative) ||
+		!representative->working_graph.typed_properties || !gql_returns_working_table(&sites->composite))
+		return -1;
+	record = gql_composite_output_record(representative);
+	heading = gql_effective_columns(&sites->composite.output);
+	if (record != representative->program_input.record || list_length(heading) != 2)
+		return -1;
+	forthree(lexical, child->projections, planned, representative->projections, column, heading)
+	{
+		const GqlExpr *item = lfirst(lexical);
+		const GqlExpr *resolved = lfirst(planned);
+		const GqlTypeField *field = lfirst(column);
+
+		if (!item->alias || same_name(previous, item->alias) ||
+			gql_closed_field_type(record, item->alias) || !same_name(resolved->alias, field->name))
+			return -1;
+		previous = item->alias;
+		if (item->kind == GQL_EXPR_VARIABLE)
+		{
+			uint32		family;
+
+			if (reference_column >= 0 || !item->variable || item->nested_value_expression ||
+				!resolved->from_ambient)
+				return -1;
+			family = exists_inherited_projection_family(item, resolved,
+														gql_closed_field_type(record, item->variable),
+														field->type);
+			if (!family)
+				return -1;
+			*projection = (GqlExpr) {.kind = GQL_EXPR_ELEMENT_REFERENCE, .variable = item->variable,
+				.element_node = family == GQL_TYPED_NODE};
+			reference_column = foreach_current_index(lexical);
+		}
+		else if (item->kind != GQL_EXPR_COMPOUND || item->compound->kind != GQL_SCALAR_LITERAL ||
+				 !exists_heading_scalar(item->compound, GQL_TYPED_PROPERTY_MASK) ||
+				 resolved->kind != GQL_EXPR_COMPOUND || resolved->compound->kind != GQL_SCALAR_LITERAL ||
+				 gql_type_precedence(gql_projection_site_type(item, record, false), field->type))
+			return -1;
+	}
+	return reference_column;
+}
+
 static bool
 exists_occurrence_star_return(const GqlQuery *child)
 {
@@ -44399,6 +44472,7 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 		uint32		family;
 		GqlExpr		projection;
 		const GqlExpr *lexical_projection = NULL;
+		int			lexical_column = 0;
 		bool		scalar_heading = false;
 		bool		lexical_star = false;
 
@@ -44418,6 +44492,8 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 			lexical_projection = &projection;
 		}
 		else if (exists_inherited_property_projection(child, representative, &projection))
+			lexical_projection = &projection;
+		else if ((lexical_column = exists_mixed_unit_projection(run, child, representative, &projection)) >= 0)
 			lexical_projection = &projection;
 		else if (exists_unit_heading(child, &representative->program_input))
 			scalar_heading = true;
@@ -44444,7 +44520,7 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 				}
 			}
 		}
-		resolve_working_types(child, &unit, lexical_projection, lexical_star);
+		resolve_working_types(child, &unit, lexical_projection, lexical_column, lexical_star);
 	}
 }
 
@@ -49050,7 +49126,8 @@ gql_linear_prefix(const GqlQuery *query, const GqlWorkingTypes *input, int end_p
  * when MATCH, filtering or pagination produces no records. SELECT
  * publishes its final RETURN heading, independent of its SQL layout. */
 static void
-resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *lexical_projection, bool lexical_star)
+resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan,
+					  const GqlExpr *lexical_projection, int lexical_column, bool lexical_star)
 {
 	const List *visible_groups = plan->visible_group_results;
 	List	   *physical = query->projections;
@@ -49128,6 +49205,7 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *
 		foreach(cell, query->projections)
 		{
 			const GqlExpr *expr = lfirst(cell);
+			const GqlExpr *lexical = foreach_current_index(cell) == lexical_column ? lexical_projection : NULL;
 			GqlReturnItemSites item = gql_ungrouped_item(sites, expr);
 			const GqlWorkingTypes *declared = item.declared ? item.declared : &projection->input;
 			const char *name = expr->alias;
@@ -49146,16 +49224,16 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *
 					type = gql_value_type(carrier == gql_type_oid("node_reference") ? GQL_TYPED_NODE : GQL_TYPED_EDGE,
 										  nullable);
 			}
-			if (lexical_projection && lexical_projection->kind == GQL_EXPR_ELEMENT_REFERENCE)
+			if (lexical && lexical->kind == GQL_EXPR_ELEMENT_REFERENCE)
 			{
-				uint32		family = lexical_projection->element_node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+				uint32		family = lexical->element_node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
 
-				type = direct_projection_binding_type(lexical_projection, row);
+				type = direct_projection_binding_type(lexical, row);
 				if (!type || type->family != family)
 					elog(ERROR, "inconsistent GQL shared projection binding declaration");
 			}
 			else if (!type)
-				type = gql_projection_site_type(lexical_projection ? lexical_projection : expr,
+				type = gql_projection_site_type(lexical ? lexical : expr,
 												item.operand ? item.operand->record : row,
 												item.row != NULL);
 
@@ -49556,7 +49634,7 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 		}
 	}
 	if (plan->request_semantics)
-		resolve_working_types(query, plan, NULL, false);
+		resolve_working_types(query, plan, NULL, 0, false);
 	if (query->nmatch_clauses != 0)
 		resolve_chained_match_where(query, &bindings, plan, graphid, parameters);
 	else if (query->where != NULL)
