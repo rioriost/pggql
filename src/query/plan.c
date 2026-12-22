@@ -48369,13 +48369,16 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 		}
 		/* A field of a typed LET record can still travel in JSONB
 		 * before binding. Preserve the combined numeric domain through
-		 * NEXT instead of curing the stored value as a raw integer. */
+		 * NEXT instead of curing the stored value as a raw integer.
+		 * A property carrier can also carry a conditional's combined
+		 * domain rather than the declaration of a raw IV011 property. */
 		if (expr->compound->request_semantics && conditional_operand(expr->compound) &&
-			scalar_natural_type(expr->compound) == JSONBOID)
+			(expr->map_property || scalar_natural_type(expr->compound) == JSONBOID))
 		{
 			GqlValueType *combined = expression_descriptor(expr->compound);
 
-			if (gql_is_numeric_family(combined->family))
+			if (gql_is_numeric_family(combined->family) ||
+				(expr->map_property && known_scalar_result(combined)))
 				return combined;
 		}
 		/* Sites may precede bind_compound_args. Derive the descriptor

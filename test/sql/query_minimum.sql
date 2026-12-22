@@ -6202,12 +6202,15 @@ END $contextual_nulls$;
 -- separately from the comparison's UNKNOWN value and Boolean carrier.
 CREATE FUNCTION pg_temp.check_comparison_null_sites(text,text,text,integer) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.null_site(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
 BEGIN;
 DO $comparison_null_sites$
 DECLARE
     fixture record;
     pattern text;
     q text;
+    wanted jsonb;
     nrows integer;
     nnull integer;
 BEGIN
@@ -6293,6 +6296,27 @@ BEGIN
             q := format('MATCH (n:%s) WHERE %s RETURN TRUE AS v',pattern,fixture.comparison);
             ASSERT pg_temp.check_comparison_null_sites(fixture.graph,q,fixture.declared,fixture.checked),q;
             ASSERT NOT EXISTS (SELECT FROM gql.request('USE '||fixture.graph||' '||q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+
+    -- §§14.11 SR 11 and 20.7 SR 5. The same combined declaration
+    -- applies when a choice is published or supplies NULL's context.
+    FOR fixture IN SELECT * FROM (VALUES
+        ('n.word','IV011',to_jsonb('ant'::text),NULL::jsonb),
+        ($q$CASE WHEN TRUE THEN n.word ELSE 'fallback' END$q$,'IV011',to_jsonb('ant'::text),NULL::jsonb),
+        ('CASE WHEN TRUE THEN n.word ELSE 17 END','IV011 | DECIMAL(131072,0)',to_jsonb('ant'::text),NULL::jsonb),
+        ('CASE TRUE WHEN TRUE THEN n.word ELSE 17 END','IV011 | DECIMAL(131072,0)',to_jsonb('ant'::text),NULL::jsonb),
+        ('COALESCE(n.word,17)','IV011 | DECIMAL(131072,0)',to_jsonb('ant'::text),to_jsonb(17)),
+        ('COALESCE(17,n.word)','IV011 | DECIMAL(131072,0)',to_jsonb(17),to_jsonb(17))
+    ) cases(expression,declared,material,padded) LOOP
+        FOREACH pattern IN ARRAY ARRAY['MATCH (n:Probe)','MATCH (n:AbsentProbe)','OPTIONAL MATCH (n:AbsentProbe)'] LOOP
+            q := format('USE comparison_null_open %s RETURN %s AS v',pattern,fixture.expression);
+            ASSERT pg_temp.null_site(q,fixture.declared,true),q;
+            wanted := CASE WHEN pattern='MATCH (n:Probe)' THEN fixture.material ELSE fixture.padded END;
+            ASSERT (SELECT count(*) = CASE WHEN pattern='MATCH (n:AbsentProbe)' THEN 0 ELSE 1 END
+                       AND count(*) FILTER (WHERE CASE WHEN wanted IS NULL THEN v IS NULL
+                                                       ELSE gql._compare_open_property(v,wanted)=0 END) = count(*)
+                    FROM gql.request(q) t(v gql.property_scalar)),q;
         END LOOP;
     END LOOP;
 
@@ -6926,8 +6950,6 @@ ROLLBACK;
 
 -- §21.2 SR 67 and §4.17.4.3. A SQL NULL alone cannot distinguish an
 -- inferred material type from a nullable type or identify a reference.
-CREATE FUNCTION pg_temp.null_site(text,text,boolean) RETURNS boolean
-AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
 DO $null_sites$
 DECLARE
     atom record;

@@ -8813,6 +8813,17 @@ pg_gql_test_child_next_rows(PG_FUNCTION_ARGS pg_attribute_unused())
 	PG_RETURN_BOOL(true);
 }
 
+static GqlValueType *
+test_scalar_property_domain(const char *name)
+{
+	if (!strcmp(name, "IV011"))
+		return gql_scalar_property_type();
+	if (!strcmp(name, "IV011 | DECIMAL(131072,0)"))
+		return gql_union_type(list_make2(gql_scalar_property_type(),
+										 gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 0, true)));
+	return NULL;
+}
+
 /* §4.17.4.3. Inspect the logical result before a SQL carrier can
  * obscure the family or collapse nullable and material descriptors. */
 PG_FUNCTION_INFO_V1(pg_gql_test_null_site);
@@ -8824,14 +8835,17 @@ pg_gql_test_null_site(PG_FUNCTION_ARGS)
 	char	   *base = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	GqlQuery   *query;
 	GqlValueType *field;
+	GqlValueType *domain;
 	bool		match;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	query = working_query(source);
 	field = gql_closed_field_type(query->sites->composite.result->element, "v");
 	VERIFY(field);
-	match = !strcmp(gql_type_base(field->family)->name, base) &&
-		field->nullable == PG_GETARG_BOOL(2);
+	domain = test_scalar_property_domain(base);
+	match = field->nullable == PG_GETARG_BOOL(2) &&
+		(domain ? !gql_type_precedence(field, domain) :
+		 !strcmp(gql_type_base(field->family)->name, base));
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(match);
 }
@@ -8842,6 +8856,7 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 							  const char *expected)
 {
 	const GqlValueType *type;
+	GqlValueType *domain;
 
 	if (scalar && scalar->kind == GQL_SCALAR_CAST && scalar->explicit_cast &&
 		untyped_null_literal(scalar->left))
@@ -8875,13 +8890,9 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 	if (!type)
 		return false;
 	VERIFY(type->nullable);
-	if (strcmp(expected, "IV011") == 0 || strcmp(expected, "IV011 | DECIMAL(131072,0)") == 0)
+	domain = test_scalar_property_domain(expected);
+	if (domain)
 	{
-		GqlValueType *domain = gql_scalar_property_type();
-
-		if (strcmp(expected, "IV011") != 0)
-			domain = gql_union_type(list_make2(domain,
-											 gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 0, true)));
 		VERIFY(type->family == GQL_TYPED_ANY && !type->open &&
 			   list_length(type->members) == list_length(domain->members));
 		VERIFY(gql_type_precedence(type, domain) == 0);
