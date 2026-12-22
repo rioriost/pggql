@@ -6771,6 +6771,27 @@ comparison_general_string_input(const GqlScalarExpr *expr)
 }
 
 static bool
+comparison_general_string_choice(const GqlValueType *type)
+{
+	ListCell   *cell;
+	bool		has_string = false;
+
+	if (!type || type->family != GQL_TYPED_ANY || !known_scalar_result(type))
+		return false;
+	foreach(cell, type->members)
+	{
+		const GqlValueType *member = lfirst(cell);
+
+		if (member->family != GQL_TYPED_STRING)
+			continue;
+		if (member->bounds.kind != GQL_BOUND_NONE)
+			return false;
+		has_string = true;
+	}
+	return has_string;
+}
+
+static bool
 comparison_inference_source(const GqlScalarExpr *expr)
 {
 	/* Removing a NULL-valued argument cannot establish its declaration. */
@@ -6946,6 +6967,19 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	}
 	if (!comparison_inference_source(expr))
 		return NULL;
+	if (character_result(expr) && conditional_operand(expr->left) &&
+		expr->kind != GQL_SCALAR_CONCAT &&
+		(expr->kind != GQL_SCALAR_TRIM || expr->right == NULL))
+	{
+		/* §§4.14.4 and 20.24. A framed choice can have
+		 * a single character type even when other families remain
+		 * in its declaration. For a slice, keep the proof to
+		 * sources that already admit a null result. */
+		type = comparison_context_type(bindings, expr->left);
+		if (comparison_general_string_choice(type) &&
+			(expr->right == NULL || type->nullable))
+			return comparison_scalar_descriptor(expr);
+	}
 	if (bindings && expr->kind == GQL_SCALAR_REFERENCE && expr->reference->unit_extremum &&
 		expr->reference->operand)
 	{

@@ -6833,6 +6833,54 @@ BEGIN
         RAISE EXCEPTION 'numeric property accepted as a character source';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    -- A closed result choice can also supply the STRING alternative
+    -- before slicing or folding. Observe the NULL's type on every input.
+    FOR fixture IN SELECT * FROM (VALUES
+        ($q$LEFT(CASE WHEN TRUE THEN n.word ELSE 'fallback' END,2)$q$,'an',NULL::text),
+        ($q$RIGHT(COALESCE(n.word,'fallback'),2)$q$,'nt','ck'),
+        ($q$RIGHT(COALESCE(n.word,'fallback'),NULLIF(2,2))$q$,NULL,NULL),
+        ($q$UPPER(CASE TRUE WHEN TRUE THEN n.word ELSE 'fallback' END)$q$,'ANT',NULL::text),
+        ($q$UPPER(NULLIF(n.word,'other'))$q$,'ANT',NULL::text),
+        ($q$LOWER(COALESCE(n.word,'BIRD'))$q$,'ant','bird'),
+        ($q$TRIM(COALESCE(n.word,' fallback '))$q$,'ant','fallback'),
+        ($q$NORMALIZE(COALESCE(n.word,'é'),NFD)$q$,'ant',U&'e\0301')
+    ) cases(peer,material,padded) LOOP
+        FOREACH pattern IN ARRAY ARRAY['MATCH (n:Probe)','MATCH (n:AbsentProbe)',
+                                       'OPTIONAL MATCH (n:AbsentProbe)'] LOOP
+            q := format('%s RETURN %s AS v',pattern,fixture.peer);
+            ASSERT pg_temp.null_site('USE comparison_null_open '||q,'STRING DATA',true),q;
+            ASSERT (SELECT count(*) = CASE WHEN pattern='MATCH (n:AbsentProbe)' THEN 0 ELSE 1 END
+                           AND count(*) FILTER (WHERE (gql.unpack_property_scalar(v)).utf8
+                               IS NOT DISTINCT FROM convert_to(CASE WHEN pattern='MATCH (n:Probe)'
+                                   THEN fixture.material ELSE fixture.padded END,'UTF8')) = count(*)
+                    FROM gql.request(q) t(v gql.property_scalar)),q;
+            q := format('%s RETURN (NULL) = %s AS l,%s = NULL AS r',pattern,fixture.peer,fixture.peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',
+                format('%s RETURN (NULL) = %s AS v',pattern,fixture.peer),'STRING',1),q;
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',
+                format('%s RETURN %s = NULL AS v',pattern,fixture.peer),'STRING',1),q;
+            ASSERT (SELECT count(*) = CASE WHEN pattern='MATCH (n:AbsentProbe)' THEN 0 ELSE 1 END
+                           AND count(*) FILTER (WHERE l IS NULL AND r IS NULL) = count(*)
+                    FROM gql.request(q) t(l boolean,r boolean)),q;
+            q := format('%s RETURN CASE NULL WHEN = %s THEN TRUE
+                         WHEN = (NULL) THEN TRUE ELSE FALSE END AS v',pattern,fixture.peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
+            ASSERT (SELECT count(*) = CASE WHEN pattern='MATCH (n:AbsentProbe)' THEN 0 ELSE 1 END
+                           AND count(*) FILTER (WHERE v IS FALSE) = count(*)
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    q := $q$MATCH (n:Probe) RETURN NULL = UPPER(COALESCE(n.amount,'other')) AS v$q$;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'numeric choice accepted as a character source';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+    END;
     q := $q$RETURN (NULL) = LEFT('bird',-1) AS v$q$;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
     BEGIN
