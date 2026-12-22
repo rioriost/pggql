@@ -2776,6 +2776,48 @@ BEGIN
 END $shared_exists_inherited_sites$;
 ROLLBACK;
 
+-- §§4.8.1 and 14.4. A required MATCH refines an inherited NODE at
+-- RETURN. OPTIONAL MATCH preserves its nullability.
+DO $shared_exists_inherited_match_sites$
+DECLARE
+    form record;
+    p record;
+    arms text;
+    q text;
+    control text;
+    first_exists text;
+    second_exists text;
+BEGIN
+    FOR form IN SELECT * FROM (VALUES
+        ('MATCH (n:N) RETURN n AS a','MATCH (n:N) RETURN n AS b',false,false),
+        ('MATCH (n:N) RETURN n AS a','MATCH (n:N) RETURN n AS a',false,false),
+        ('OPTIONAL MATCH (n:N) RETURN n AS a','OPTIONAL MATCH (n:N) RETURN n AS b',true,false),
+        ('OPTIONAL MATCH (n:N) RETURN n AS a','OPTIONAL MATCH (n:N) RETURN n AS a',true,false),
+        ('MATCH (n:N) RETURN n AS a','MATCH (m:N) RETURN m AS b',false,true)
+    ) AS f(first_body,second_body,optional,fresh) LOOP
+        first_exists := format('EXISTS { %s }',form.first_body);
+        second_exists := format('EXISTS { %s }',form.second_body);
+        arms := format('WHEN %s THEN FALSE WHEN %s THEN TRUE ',first_exists,second_exists);
+        FOR p IN SELECT * FROM (VALUES
+            ('MATCH (n:N) ',2,false,false),
+            ('OPTIONAL MATCH (n:N) ',2,true,false),
+            ('OPTIONAL MATCH (n:Missing) ',1,true,true),
+            ('MATCH (n:Missing) ',0,false,false)
+        ) AS i(prefix,rows,nullable,padded) LOOP
+            q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE FALSE END AS v';
+            control := p.prefix || 'RETURN CASE ' || arms || 'ELSE FALSE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.check_shared_exists_match_sites(q,control,p.nullable AND form.optional),
+                   form.second_body || ' ' || p.prefix;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=(p.padded AND form.fresh))=count(*)
+                    FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=(form.optional OR NOT p.padded))=count(*)
+                    FROM gql.request(p.prefix || 'RETURN ' || first_exists || ' AS v') t(v boolean)),
+                   form.first_body || ' ' || p.prefix;
+        END LOOP;
+    END LOOP;
+END $shared_exists_inherited_match_sites$;
+
 -- §§4.8.1 and 19.4 SR 2. A shared graph-pattern shortcut still
 -- declares the system-named TRUE result at every source occurrence.
 CREATE FUNCTION pg_temp.check_shared_exists_shorthand_sites(text,text,boolean,boolean) RETURNS boolean

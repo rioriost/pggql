@@ -7327,15 +7327,20 @@ pg_gql_test_shared_exists_match_sites(PG_FUNCTION_ARGS)
 
 		VERIFY(sites && expected && !control->exists_run);
 		VERIFY(gql_linear_sites_match(sites) && gql_linear_sites_match(expected));
+		VERIFY(gql_returns_working_table(&sites->composite) && gql_returns_working_table(&expected->composite));
 		VERIFY(sites->match_count == 1 && gql_omitted_type(sites->match.result));
 		VERIFY(gql_unit_child_input(&sites->match.input));
 		VERIFY(!gql_type_precedence(sites->match.input.record, expected->match.input.record));
 		VERIFY(!gql_type_precedence(sites->match.output.record, expected->match.output.record));
 		VERIFY(!gql_type_precedence(sites->match.output.table, expected->match.output.table));
+		VERIFY(!gql_type_precedence(sites->projection.input.record, expected->projection.input.record));
+		VERIFY(!gql_type_precedence(sites->projection.input.table, expected->projection.input.table));
 		expected_type = gql_closed_field_type(expected->composite.result->element, projection->alias);
 		binding = gql_closed_field_type(sites->return_row.record, projection->variable);
 		VERIFY(expected_type && (expected_type->family == GQL_TYPED_NODE || expected_type->family == GQL_TYPED_EDGE));
 		VERIFY(binding && binding->nullable == nullable && !gql_type_precedence(binding, expected_type));
+		VERIFY(sites->composite.output.record == sites->composite.input.record);
+		VERIFY(!gql_type_precedence(sites->composite.output.record, expected->composite.output.record));
 		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);

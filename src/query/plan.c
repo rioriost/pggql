@@ -43972,7 +43972,8 @@ exists_unit_heading(const GqlQuery *child, const GqlWorkingTypes *input)
 }
 
 static const GqlPattern *
-exists_local_match_pattern(const GqlQuery *child, const GqlValueType *record)
+exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *record,
+								bool allow_inherited_node)
 {
 	const GqlPattern *pattern;
 	const GqlEdgePattern *edge;
@@ -43993,7 +43994,8 @@ exists_local_match_pattern(const GqlQuery *child, const GqlValueType *record)
 		const GqlNodePattern *node = &pattern->nodes[i];
 
 		if (node->aliases || node->predicate ||
-			(node->name && gql_closed_field_type(record, node->name)))
+			((pattern->nedges != 0 || !allow_inherited_node) &&
+			 node->name && gql_closed_field_type(record, node->name)))
 			return NULL;
 	}
 	if (pattern->nedges == 0)
@@ -44022,17 +44024,17 @@ exists_same_local_match_shape(const GqlPattern *pattern, const GqlPattern *model
 		 (pattern->nodes[1].name == NULL) == (model->nodes[1].name == NULL));
 }
 
-/* §§14.4 SR 5 and 14.11. All pattern names are local. A fixed
- * reference projected by both occurrences keeps its incoming type. */
+/* §14.11. Verify the representative actually projected this fixed
+ * reference with the type declared at its RETURN site. */
 static uint32
-exists_inherited_occurrence_family(const GqlExpr *item, const GqlQuery *representative)
+exists_inherited_occurrence_family(const GqlExpr *item, const GqlQuery *representative,
+								   const GqlValueType *declared)
 {
-	const GqlValueType *incoming = gql_closed_field_type(representative->program_input.record, item->variable);
 	const GqlQuerySites *sites = representative->sites;
 	const GqlExpr *resolved;
 	const GqlValueType *published;
 
-	if (!incoming || (incoming->family != GQL_TYPED_NODE && incoming->family != GQL_TYPED_EDGE) ||
+	if (!declared || (declared->family != GQL_TYPED_NODE && declared->family != GQL_TYPED_EDGE) ||
 		list_length(representative->projections) != 1 || !gql_returns_working_table(&sites->composite))
 		return 0;
 	resolved = linitial(representative->projections);
@@ -44041,7 +44043,7 @@ exists_inherited_occurrence_family(const GqlExpr *item, const GqlQuery *represen
 		 resolved->kind != GQL_EXPR_SOURCE_COLUMN))
 		return 0;
 	published = gql_closed_field_type(sites->composite.result->element, resolved->alias);
-	return published && !gql_type_precedence(incoming, published) ? incoming->family : 0;
+	return published && !gql_type_precedence(declared, published) ? declared->family : 0;
 }
 
 static uint32
@@ -44056,8 +44058,8 @@ exists_occurrence_element_family(const GqlQuery *child, const GqlQuery *represen
 	if (!exists_occurrence_return(child) || list_length(child->projections) != 1 ||
 		child->optional_match != representative->optional_match)
 		return 0;
-	pattern = exists_local_match_pattern(child, input->record);
-	model = exists_local_match_pattern(representative, input->record);
+	pattern = exists_occurrence_match_pattern(child, input->record, true);
+	model = exists_occurrence_match_pattern(representative, input->record, true);
 	if (!pattern || !model || pattern->graph || model->graph != &representative->working_graph ||
 		!exists_same_local_match_shape(pattern, model))
 		return 0;
@@ -44068,9 +44070,29 @@ exists_occurrence_element_family(const GqlQuery *child, const GqlQuery *represen
 	name = pattern->nedges == 0 ? pattern->nodes[0].name : pattern->edges[0].name;
 	if (!name)
 		return 0;
+	if (pattern->nedges == 0)
+	{
+		const char *model_name = model->nodes[0].name;
+		const GqlValueType *fixed = gql_closed_field_type(input->record, name);
+
+		if (fixed || gql_closed_field_type(input->record, model_name))
+		{
+			const GqlValueType *matched;
+
+			if (!fixed || fixed->family != GQL_TYPED_NODE || !same_name(name, model_name) ||
+				!same_name(name, item->variable) || !exists_occurrence_return(representative))
+				return 0;
+			/* §14.4 SR 4–5. MATCH may refine the fixed NODE before
+			 * RETURN. The child's own prefix rebuilds that declaration. */
+			matched = gql_closed_field_type(representative->sites->match.output.record, name);
+			return matched && matched->family == GQL_TYPED_NODE ?
+				exists_inherited_occurrence_family(item, representative, matched) : 0;
+		}
+	}
 	if (same_name(item->variable, name))
 		return pattern->nedges == 0 ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
-	return exists_inherited_occurrence_family(item, representative);
+	return exists_inherited_occurrence_family(item, representative,
+											   gql_closed_field_type(input->record, item->variable));
 }
 
 /* §19.4 SR 2. A graph-pattern shorthand has a logical TRUE column
@@ -44087,8 +44109,8 @@ exists_occurrence_shorthand(const GqlQuery *child, const GqlQuery *representativ
 		child->projections || child->optional_match || representative->optional_match ||
 		!exists_occurrence_scope(child))
 		return false;
-	pattern = exists_local_match_pattern(child, record);
-	model = exists_local_match_pattern(representative, record);
+	pattern = exists_occurrence_match_pattern(child, record, false);
+	model = exists_occurrence_match_pattern(representative, record, false);
 	return pattern && model && !pattern->graph && model->graph == &representative->working_graph &&
 		exists_same_local_match_shape(pattern, model);
 }
