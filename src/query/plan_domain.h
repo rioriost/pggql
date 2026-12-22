@@ -1025,6 +1025,7 @@ typedef struct GqlBinding
 	bool		labels;
 	bool		endpoints;
 	bool		incarnation;
+	bool		inherited_open_reference; /* Declaration proved by the enclosing fixed MATCH. */
 	int			first_pattern;
 	Bitmapset  *patterns;
 	int			oriented_pattern;	/* One plus the path index, or zero. */

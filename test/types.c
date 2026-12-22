@@ -7887,6 +7887,18 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
 							   text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	/* Explicit EXISTS projections expose the same comparison sites in their
+	 * nested predicates and RETURN expressions as the outer query does. */
+	while (query->projections != NIL)
+	{
+		const GqlExpr *result = linitial(query->projections);
+
+		if (result->kind == GQL_EXPR_COMPOUND && result->compound->kind == GQL_SCALAR_REFERENCE)
+			result = result->compound->reference;
+		if (result->kind != GQL_EXPR_EXISTS)
+			break;
+		query = projected_exists_child(result);
+	}
 	predicate = query->where;
 	if (!predicate && query->nmatch_clauses)
 		predicate = query->match_clauses[0].where;

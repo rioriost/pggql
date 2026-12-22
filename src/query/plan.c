@@ -4733,13 +4733,20 @@ collect_fixed_reference_element_results(const GqlQuery *query, const GqlBindings
 	return false;
 }
 
+static bool
+open_match_reference_declared(const GqlBinding *binding)
+{
+	return binding->inherited_open_reference ||
+		(binding->scope == GQL_BIND_SINGLETON && binding->patterns != NULL &&
+		 binding->ambient_column == NULL && binding->ambient_index == 0 &&
+		 binding->graph != NULL && binding->graph->typed_properties);
+}
+
 /* Preserve the declaration of a fixed open-graph reference across ID lowering. */
 static void
 remember_open_match_reference(const GqlBinding *domain, GqlScalarExpr *expr)
 {
-	if (domain == NULL || domain->patterns == NULL || domain->ambient_column != NULL ||
-		domain->ambient_index != 0 || domain->graph == NULL || !domain->graph->typed_properties ||
-		!expr->request_semantics)
+	if (domain == NULL || !open_match_reference_declared(domain) || !expr->request_semantics)
 		return;
 	expr->comparison_reference_family = domain->node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
 }
@@ -42030,6 +42037,7 @@ plan_nested_fixed(GqlQuery *match, GqlBindings *bindings, GqlQueryPlan *parent,
 	{
 		inner->entities[i].node = bindings->entities[i].node;
 		inner->entities[i].graph = bindings->entities[i].graph;
+		inner->entities[i].inherited_open_reference = open_match_reference_declared(&bindings->entities[i]);
 	}
 	if (gql_has_page(&match->initial_page))
 	{

@@ -5807,6 +5807,39 @@ BEGIN
     q := 'MATCH (n:Head) RETURN (NULL) = GRAPH_ID(n) AS v';
     ASSERT EXISTS (SELECT FROM gql.flag(q,'reference_null_open') WHERE feature_id='PGGQL_GRAPH_ID'),q;
     ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'',0),q;
+
+    -- The inner plan must retain the declaration of the original MATCH binding.
+    FOR fixture IN SELECT * FROM (VALUES
+        ('MATCH (n:Head)-[e:Link]->(m:Tail)',
+         'MATCH (a:Tail) WHERE (NULL) = n RETURN TRUE AS v','NODE',1,1,FALSE),
+        ('MATCH (n:Head)-[e:Link]->(m:Tail)',
+         'MATCH (a:Tail) WHERE (NULL) = a RETURN TRUE AS v','NODE',1,1,FALSE),
+        ('MATCH (n:Head)-[e:Link]->(m:Tail)',
+         'MATCH (a:Tail) RETURN CASE e WHEN = (NULL) THEN TRUE ELSE FALSE END AS v','EDGE',1,1,TRUE),
+        ('MATCH (n:Head)-[e:Link]->(m:Tail)',
+         'MATCH (a:Tail) WHERE CASE NULL WHEN = e THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END RETURN TRUE AS v',
+         'EDGE',2,1,FALSE),
+        ('MATCH (n:Head)-[e:Link]->(m:Tail)',
+         'MATCH (a:Tail) RETURN EXISTS { MATCH (b:Head) WHERE n = NULL RETURN TRUE AS u } AS v','NODE',1,1,TRUE),
+        ('MATCH (n:Head)-[e:Link]->(m:Tail)',
+         'MATCH (a:Tail) RETURN EXISTS { MATCH (b:Head) WHERE a = NULL RETURN TRUE AS u } AS v','NODE',1,1,TRUE),
+        ('OPTIONAL MATCH (n:Absent)-[e:Link]->(m:Tail)',
+         'MATCH (a:Tail) WHERE e = NULL RETURN TRUE AS v','EDGE',1,1,FALSE),
+        ('MATCH (n:Absent)',
+         'MATCH (a:Tail) WHERE n = NULL RETURN TRUE AS v','NODE',1,0,FALSE),
+        ('MATCH (n:Head)',
+         'MATCH (a:Absent) WHERE n = NULL RETURN TRUE AS v','NODE',1,1,FALSE)
+    ) AS cases(prefix,body,declared,checked,nrows,result) LOOP
+        q := fixture.prefix || ' RETURN EXISTS { ' || fixture.body || ' } AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+        ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,fixture.declared,fixture.checked),q;
+        ASSERT (SELECT count(*) = fixture.nrows AND (fixture.nrows = 0 OR bool_and(v = fixture.result))
+                FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    q := 'MATCH (n:Head) RETURN EXISTS { MATCH (a:Tail) WHERE (NULL) = GRAPH_ID(n) RETURN TRUE AS v } AS v';
+    ASSERT EXISTS (SELECT FROM gql.flag(q,'reference_null_open') WHERE feature_id='PGGQL_GRAPH_ID'),q;
+    ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'',0),q;
     PERFORM gql.request('SESSION SET GRAPH minimum');
 END $reference_null_sites$;
 ROLLBACK;
