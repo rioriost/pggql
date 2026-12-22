@@ -3481,6 +3481,76 @@ pg_gql_test_optional_next_heading(PG_FUNCTION_ARGS)
 
 static GqlQuery *checked_exists_child(const GqlQuery *parent);
 
+/* An occurrence input can vary in value while its declaration remains
+ * fixed across every arm using the shared probe. */
+static void
+check_shared_literal_null_sites(void)
+{
+	static const struct
+	{
+		const char *first;
+		const char *second;
+		uint32		family;
+		int			scale;
+	} cases[] = {
+		{"1", "2", GQL_TYPED_DEC, 0},
+		{"1.0", "2.0", GQL_TYPED_DEC, 1},
+		{"1e0", "2e0", GQL_TYPED_FLOAT, -1},
+		{"'a'", "'bb'", GQL_TYPED_STRING, -1}
+	};
+	static const char *const forms[] = {
+		"(NULL) = %s", "%s = NULL", "CASE NULL WHEN = %s THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END"
+	};
+
+	for (int i = 0; i < lengthof(cases); i++)
+		for (int form = 0; form < lengthof(forms); form++)
+		{
+			StringInfoData source;
+			const char *first = fixture_value(forms[form], cases[i].first);
+			const char *second = fixture_value(forms[form], cases[i].second);
+			const GqlQuery *query;
+			const GqlExpr *projection;
+			const GqlExpr *probe;
+			const GqlExpr *result;
+			const GqlScalarExpr *peer;
+			const GqlScalarExpr *null_operand;
+			const GqlValueType *context;
+
+			initStringInfo(&source);
+			appendStringInfoString(&source, "RETURN CASE ");
+			for (int j = 0; j < 260; j++)
+				appendStringInfo(&source,
+								 "WHEN EXISTS { MATCH (n:Missing) RETURN %s AS k } THEN FALSE "
+								 "WHEN EXISTS { MATCH (n:Missing) RETURN %s AS k } THEN FALSE ", first, second);
+			appendStringInfoString(&source, "ELSE TRUE END AS v");
+			query = fixed_result_query("ctx25", source.data);
+			projection = linitial(query->projections);
+			VERIFY(projection->kind == GQL_EXPR_COMPOUND && projection->compound->kind == GQL_SCALAR_CASE);
+			probe = projection->compound->left->reference;
+			VERIFY(probe && probe->kind == GQL_EXPR_EXISTS && probe->exists_run);
+			result = linitial(probe->exists_match->projections);
+			VERIFY(result->kind == GQL_EXPR_COMPOUND);
+			peer = form == 0 ? result->compound->right : result->compound->left;
+			null_operand = form == 0 ? result->compound->left : result->compound->right;
+			if (form == 2)
+			{
+				VERIFY(result->compound->kind == GQL_SCALAR_SIMPLE_CASE);
+				peer = result->compound->right->left->right;
+				null_operand = result->compound->left;
+			}
+			VERIFY(peer->kind == GQL_SCALAR_LITERAL &&
+				   peer->value.occurrence_sql && peer->value.scalar_literal_slot);
+			VERIFY(null_operand->kind == GQL_SCALAR_LITERAL);
+			context = null_operand->value.comparison_null_type;
+			VERIFY(context && context->family == cases[i].family && context->nullable);
+			if (cases[i].scale >= 0)
+				VERIFY(context->scale == cases[i].scale);
+			if (form == 2)
+				VERIFY(result->compound->right->otherwise->left->right->value.comparison_null_type == context);
+			pfree(source.data);
+		}
+}
+
 /* Compare the literal's contextual type with the separate RETURN
  * declaration made from the same parameter result arms. */
 static void
@@ -4203,6 +4273,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_parameter_sites();
 	check_replayed_arithmetic_context();
 	check_reference_parameter_choices();
+	check_shared_literal_null_sites();
 	check_implicit_property_order();
 	q = working_query("RETURN SESSION_USER AS u,TRUE AS b,(UNKNOWN) AS z,NULL AS d,"
 					  "(TRUE AND FALSE) AS x,NOT (FALSE IS TRUE) AS y,'a''b' AS s");

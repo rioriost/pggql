@@ -1886,6 +1886,35 @@ BEGIN
         t(src gql.property_scalar,cut gql.property_scalar,tail gql.property_scalar));
 END $result_sites$;
 
+-- §21.2 SR 67. The shared EXISTS tests use distinct literal values and
+-- both populated and empty child input. The C probe checks the declaration.
+DO $shared_literal_context$
+DECLARE
+    peer record;
+    expr text;
+    label text;
+    arms text;
+    q text;
+BEGIN
+    FOR peer IN VALUES ('1','2'),('1e0','2e0'),($v$'a'$v$,$v$'bb'$v$) LOOP
+        FOREACH expr IN ARRAY ARRAY[
+            '(NULL) = %s',
+            '%s = NULL',
+            'CASE NULL WHEN = %s THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END'
+        ] LOOP
+            FOREACH label IN ARRAY ARRAY['N','Missing'] LOOP
+                arms := format('WHEN EXISTS { MATCH (n:%1$s) RETURN CASE WHEN %2$s THEN 1/0 ELSE 1 END AS k } THEN FALSE ' ||
+                               'WHEN EXISTS { MATCH (n:%1$s) RETURN CASE WHEN %3$s THEN 1/0 ELSE 1 END AS k } THEN FALSE ',
+                               label,format(expr,peer.column1),format(expr,peer.column2));
+                q := 'RETURN CASE '||repeat(arms,260)||'ELSE TRUE END AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT v = (label='Missing') FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $shared_literal_context$;
+
 -- §§20.21 SR 1 and 21.2 SR 67. check_result_sites inspects the
 -- captured and replayed comparison inputs. Check public execution and flags.
 DO $captured_comparison_context$

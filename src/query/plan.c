@@ -6787,8 +6787,10 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 	{
 		const GqlValue *value = &expr->value;
 
+		/* Shared EXISTS may substitute the value of a written scalar
+		 * literal. Such slots preserve its family and exact scale. */
 		if (value->parameter || (!value->bound_parameter && OidIsValid(value->bound_type)) ||
-			value->occurrence_sql ||
+			(value->occurrence_sql && !value->scalar_literal_slot) ||
 			value->comparison_literal_has_context || untyped_null_literal(expr))
 			return NULL;
 	}
