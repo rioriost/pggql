@@ -7320,6 +7320,68 @@ BEGIN
     END;
 END $declared_product_scale$;
 
+-- §20.9 SR 8 d) iii). Exact AVG keeps at least the operand's declared
+-- precision and scale, even when all input values are NULL.
+CREATE FUNCTION pg_temp.check_average_null_site(text,text,text,integer) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
+DO $declared_average_scale$
+DECLARE
+    form record;
+    operand text;
+    q text;
+    prefix text;
+    details text;
+BEGIN
+    FOR form IN SELECT * FROM (VALUES
+        (16,'DECIMAL(147091,16019)'),
+        (17,'DECIMAL(148072,17000)')
+    ) AS scales(factors,expected) LOOP
+        operand := 'NULLIF(1/3,1/3)'||repeat('*(1/3)',form.factors-1);
+        q := 'RETURN AVG('||operand||') AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        ASSERT pg_temp.aggregate_site(q,form.expected,true),q;
+        ASSERT (SELECT v IS NULL FROM gql.request(q) AS t(v numeric)),q;
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN (NULL) = AVG('||operand||') AS v',
+            'RETURN AVG('||operand||') = NULL AS v'
+        ] LOOP
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+            ASSERT pg_temp.check_average_null_site('type_resolution',q,form.expected,1),q;
+            ASSERT (SELECT v IS NULL FROM gql.request(q) AS t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+
+    operand := '(1/3)'||repeat('*(1/3)',16);
+    q := 'RETURN AVG(CASE WHEN TRUE THEN 1 ELSE '||operand||' END) AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+        NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+    ASSERT pg_temp.aggregate_site(q,'DECIMAL(148072,17000)',true),q;
+    ASSERT (SELECT v=1 AND scale(v)=16383 FROM gql.request(q) AS t(v numeric)),q;
+
+    -- GQ20 control. A direct alias keeps the carrier scale of AVG
+    -- in later expressions even though its declaration has wider scale.
+    operand := 'NULLIF(1/3,1/3)'||repeat('*(1/3)',16);
+    prefix := 'RETURN AVG('||operand||') AS a NEXT RETURN ';
+    FOREACH q IN ARRAY ARRAY[
+        prefix||'CASE WHEN TRUE THEN 1 ELSE a END AS v',
+        prefix||'COALESCE(a,1) AS v'
+    ] LOOP
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GQ20'],q;
+        ASSERT (SELECT v=1 AND scale(v)=16383 FROM gql.request(q) AS t(v numeric)),q;
+    END LOOP;
+    q := prefix||'(CASE WHEN TRUE THEN 1 ELSE a END)*(1/3) AS v';
+    BEGIN
+        PERFORM FROM gql.request(q) AS t(v numeric);
+        RAISE EXCEPTION 'material product did not report numeric value out of range';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS details = PG_EXCEPTION_DETAIL;
+        ASSERT details='Status: error: data exception - numeric value out of range',details;
+    END;
+END $declared_average_scale$;
+DROP FUNCTION pg_temp.check_average_null_site(text,text,text,integer);
+
 -- §§20.9 SR 8 c) and 20.21 SR 2. An outer sign preserves the unit
 -- extremum's numeric declaration as well as its value.
 DO $signed_unit_extrema$
