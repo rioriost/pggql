@@ -1829,6 +1829,7 @@ DO $null_arithmetic$
 DECLARE
     node_id gql.graphid;
     arg text;
+    signs text;
     q text;
     r record;
 BEGIN
@@ -1838,12 +1839,14 @@ BEGIN
     INSERT INTO null_arithmetic_probe.nodes(id,labels,properties) VALUES (node_id,ARRAY['L'],
         gql.pack_property_map(ARRAY['z','i'],ARRAY[NULL,gql.pack_property_scalar(1)]));
     FOREACH arg IN ARRAY ARRAY['NULL','NULLIF(3,3)','NULLIF(3e0,3e0)','p.absent','p.z','NULLIF(p.i,1)'] LOOP
-        q := format('MATCH (p:L) RETURN (+%1$s) IS NULL AS a, (-%1$s) IS NULL AS b,
+        signs := CASE WHEN arg = 'NULL' THEN 'TRUE AS a, TRUE AS b,'
+            ELSE format('(+%1$s) IS NULL AS a, (-%1$s) IS NULL AS b,',arg) END;
+        q := format('MATCH (p:L) RETURN %2$s
                     (%1$s + 1) IS NULL AS c, (1 + %1$s) IS NULL AS d,
                     (%1$s - 1) IS NULL AS e, (1 - %1$s) IS NULL AS f,
                     (%1$s * 1) IS NULL AS g, (1 * %1$s) IS NULL AS h,
                     (%1$s / 0) IS NULL AS i, (0 / %1$s) IS NULL AS j,
-                    (1 / 0 * %1$s) IS NULL AS k, (1e0 / 0 + %1$s) IS NULL AS l',arg);
+                    (1 / 0 * %1$s) IS NULL AS k, (1e0 / 0 + %1$s) IS NULL AS l',arg,signs);
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
         SELECT * INTO STRICT r FROM gql.request(q) AS t(a boolean,b boolean,c boolean,d boolean,
             e boolean,f boolean,g boolean,h boolean,i boolean,j boolean,k boolean,l boolean);
@@ -1867,6 +1870,58 @@ BEGIN
     END LOOP;
     PERFORM gql.request('SESSION CLOSE');
 END $null_arithmetic$;
+ROLLBACK;
+
+-- §§19.5, 20.21 SR 2–3 and 21.2 SR 67. A sign with no typed
+-- expression supplying a context applies ID085 to its primary.
+BEGIN;
+DO $contextless_signed_null$
+DECLARE
+    fixture record;
+    test record;
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH signed_null_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH signed_null_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (p:Probe) ',1),('MATCH (p:Absent) ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOR test IN SELECT * FROM (VALUES
+            ('-NULL','numeric'),('+(NULL)','numeric'),('(-NULL)','numeric'),
+            ('-NULLIF(NULL,NULL)','numeric'),('+NULLIF((NULL),NULL)','numeric'),
+            ('(+NULL) IS NULL','boolean'),('(-NULLIF(NULL,(NULL))) IS NOT NULL','boolean')
+        ) AS expressions(body,carrier) LOOP
+            q := fixture.prefix || 'RETURN ' || test.body || ' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                AND NOT EXISTS (SELECT FROM gql.flag(q,'signed_null_probe')),q;
+            BEGIN
+                EXECUTE format('SELECT v FROM gql.request($1) t(v %s)',test.carrier) USING q;
+                RAISE EXCEPTION 'accepted a contextless signed NULL in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                    AND detail = 'Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+        q := fixture.prefix || 'RETURN -CAST(NULL AS INTEGER) AS i,+CAST(NULL AS FLOAT) AS f';
+        ASSERT (SELECT count(*) = fixture.row_count AND count(i)=0 AND count(f)=0
+            FROM gql.request(q) t(i integer,f float8)),q;
+        q := fixture.prefix || 'RETURN -NULLIF(1,1) AS i,+NULLIF(1e0,1e0) AS f,
+            -NULL + 1 AS j,1e0 + (-NULL) AS g,
+            CASE WHEN TRUE THEN -NULL ELSE 1e0 END AS h';
+        ASSERT (SELECT count(*) = fixture.row_count AND count(i)=0 AND count(f)=0
+                AND count(j)=0 AND count(g)=0 AND count(h)=0
+            FROM gql.request(q) t(i numeric,f float8,j numeric,g float8,h float8)),q;
+    END LOOP;
+    FOR test IN VALUES ('RETURN -NULL AS v UNION ALL RETURN 1 AS v'),
+                       ('RETURN 1 AS v UNION ALL RETURN +(NULL) AS v') LOOP
+        ASSERT (SELECT count(*)=2 AND count(v)=1 AND min(v)=1
+            FROM gql.request(test.column1) t(v numeric)),test.column1;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $contextless_signed_null$;
 ROLLBACK;
 
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated

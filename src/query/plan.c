@@ -14585,6 +14585,29 @@ append_call_match_references(GqlQuery *query, const GqlBindings *bindings)
 	query->projections = list_concat(query->projections, references);
 }
 
+/* §20.21 SR 2–3. A sign requires a numeric primary but cannot choose
+ * its type. A projected null test supplies no type either (§19.5).
+ * Apply ID085 before checking the primary of these standalone forms. */
+static void
+check_projected_null_sign(GqlScalarExpr *expr)
+{
+	GqlScalarExpr *primary;
+
+	if (expr->kind == GQL_SCALAR_IS_TEST &&
+		(expr->comparison == GQL_COMPARE_IS_NULL || expr->comparison == GQL_COMPARE_IS_NOT_NULL))
+		expr = expr->left;
+	if (!monadic_sign(expr))
+		return;
+	primary = expr->left;
+	if (primary->kind != GQL_SCALAR_LITERAL &&
+		(primary->kind != GQL_SCALAR_NULLIF ||
+		 !scalar_has_comparison_null_literal(primary->left) ||
+		 !scalar_has_comparison_null_literal(primary->right)))
+		return;
+	if (default_contextless_result_nulls(primary, true))
+		check_arithmetic_operand(primary);
+}
+
 static void
 resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 					  Oid graphid, TupleDesc request_result)
@@ -14601,6 +14624,10 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 	List	   *group_keys = NIL;
 	Bitmapset  *grouped_elements = NULL;
 	bool		fixed;
+	bool		flat_return = plan->request_semantics && !plan->argument_plan &&
+		!query->is_select && !query->exists_depth && !query->select_input &&
+		!query->composite_steps && !query->next_input &&
+		query->grouping == GQL_GROUP_NONE && can_stage_fixed_predicates(query);
 
 	/* Both terminal and nested requests use the extended RETURN. */
 	expand_return_order_items(query, plan);
@@ -14626,6 +14653,8 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 		bool		aggregate = expr->kind == GQL_EXPR_AGGREGATE;
 		GqlExpr    *input = aggregate ? expr->operand : expr;
 
+		if (flat_return && expr->kind == GQL_EXPR_COMPOUND && !expr->order_key)
+			check_projected_null_sign(expr->compound);
 		if (!query->is_select && expr->unit_scalar &&
 			(!use_unit_return_aggregates(query) ||
 			 query->quantified || gql_has_path_selection(query)))
