@@ -3459,11 +3459,16 @@ check_parameter_sites(void)
 	{
 		const char *query;
 		bool		empty_group;
+		bool		numeric_only;
 	} extrema[] = {
-		{"RETURN MIN($p) AS v", false},
-		{"RETURN $p AS x NEXT RETURN MAX(x) AS v", false},
-		{"USE ctx25 MATCH (n:N) RETURN MIN($p) AS v", false},
-		{"USE ctx25 MATCH (n:Missing) RETURN MIN($p) AS v GROUP BY ()", true}
+		{"RETURN MIN($p) AS v", false, false},
+		{"RETURN $p AS x NEXT RETURN MAX(x) AS v", false, false},
+		{"USE ctx25 MATCH (n:N) RETURN MIN($p) AS v", false, false},
+		{"USE ctx25 MATCH (n:Missing) RETURN MIN($p) AS v GROUP BY ()", true, false},
+		{"RETURN +MIN($p) AS v", false, true},
+		{"USE ctx25 MATCH (n:N) RETURN -MAX($p) AS v", false, true},
+		{"USE ctx25 OPTIONAL MATCH (n:Missing) RETURN +MIN($p) AS v", false, true},
+		{"USE ctx25 MATCH (n:Missing) RETURN +MIN($p) AS v", false, true}
 	};
 	static const char *const choices[] = {
 		"CASE WHEN n.v=1 THEN $p WHEN n.v=2 THEN $plain ELSE $missing END",
@@ -3490,9 +3495,12 @@ check_parameter_sites(void)
 			const char *gql = extremum < 0 ? projections[j] : extrema[extremum].query;
 			bool		nullable = inputs[i].value.bound_isnull ||
 				(extremum >= 0 && extrema[extremum].empty_group);
-			GqlQuery   *query = gql_parse_query(gql, NULL, parameters, &root);
+			GqlQuery   *query;
 			const GqlValueType *field;
 
+			if (extremum >= 0 && extrema[extremum].numeric_only && !gql_is_numeric_family(inputs[i].family))
+				continue;
+			query = gql_parse_query(gql, NULL, parameters, &root);
 			VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
 			VERIFY(query->sites);
 			check_linear_sites(query);

@@ -7269,6 +7269,35 @@ END $reference_extrema$;
 CREATE FUNCTION pg_temp.aggregate_site(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_aggregate_site' LANGUAGE C STRICT;
 
+-- §§20.9 SR 8 c) and 20.21 SR 2. An outer sign preserves the unit
+-- extremum's numeric declaration as well as its value.
+DO $signed_unit_extrema$
+DECLARE
+    item record;
+    q text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('MIN(17)',17::numeric),
+        ('+MIN(17)',17),
+        ('MIN(+17)',17),
+        ('-MAX(17)',-17),
+        ('MAX(-17)',-17)
+    ) AS t(expr,want)
+    LOOP
+        q := 'RETURN '||item.expr||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        ASSERT pg_temp.aggregate_site(q,'DECIMAL(131072,0)',false),q;
+        ASSERT (SELECT v IS NOT DISTINCT FROM item.want FROM gql.request(q) AS t(v numeric)),q;
+    END LOOP;
+    q := 'RETURN -MAX(1e0) AS v';
+    ASSERT pg_temp.aggregate_site(q,'FLOAT64',false),q;
+    ASSERT (SELECT v = -1e0 FROM gql.request(q) AS t(v float8)),q;
+    q := 'RETURN +MIN(CAST(NULL AS DECIMAL(9,4))) AS v';
+    ASSERT pg_temp.aggregate_site(q,'DECIMAL(9,4)',true),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) AS t(v numeric)),q;
+END $signed_unit_extrema$;
+
 -- §20.9 SR 7. Only a procedure boundary interrupts direct
 -- containment (§5.3). Independently, §20.1 SR 7 and CR 4 restrict
 -- aggregates inside ordinary value expressions.

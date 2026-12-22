@@ -5774,6 +5774,17 @@ expression_descriptor(const GqlScalarExpr *expr)
 	}
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->map_property)
 		return gql_scalar_property_type();
+	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->unit_extremum &&
+		supported_numeric_type(expr->reference->type) &&
+		expr->reference->operand->kind == GQL_EXPR_COMPOUND)
+	{
+		/* §20.9 SR 8 c). A unit MIN/MAX selects its only operand.
+		 * Preserve this declaration inside a numeric factor too. */
+		GqlValueType *type = gql_projection_site_type(expr->reference->operand, NULL, false);
+
+		if (gql_is_numeric_family(type->family))
+			return type;
+	}
 	if (scalar_is_open_value(expr))
 		return gql_value_type(GQL_TYPED_ANY, true);
 	carrier = scalar_natural_type(expr);
@@ -9230,6 +9241,7 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 		return;
 	}
 	extremum = expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX;
+	expr->unit_extremum = unit && extremum && !expr->horizontal && request_reference_diagnostics(query);
 	/*
 	 * §14.10 SR 4 c) i) 2) A) VII. An aggregate key without a
 	 * projected counterpart is a hidden RETURN item. Reduce its
