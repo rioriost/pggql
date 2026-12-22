@@ -3627,7 +3627,8 @@ check_parameter_sites(void)
 	{
 		static const char *const computed[] = {
 			"RETURN (NULL) = 2 * $p AS v",
-			"RETURN (NULL) = CASE WHEN TRUE THEN $p ELSE 3 END AS v"
+			"RETURN (NULL) = CASE WHEN TRUE THEN $p ELSE 3 END AS v",
+			"RETURN (NULL) = -(CASE WHEN TRUE THEN $p ELSE 3 END) AS v"
 		};
 
 		for (int i = 0; i < lengthof(exact_inputs); i++)
@@ -7942,6 +7943,8 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 			context = "BOOLEAN";
 		else if (right->kind == GQL_SCALAR_DIVIDE)
 			context = "DECIMAL(132072,1000)";
+		else if (right->kind == GQL_SCALAR_SUBTRACT && right->left->kind == GQL_SCALAR_CASE)
+			context = "FLOAT64";
 		else if (right->kind == GQL_SCALAR_LITERAL)
 		{
 			JsonbValue value;

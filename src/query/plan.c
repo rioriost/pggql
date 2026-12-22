@@ -6485,28 +6485,30 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 	/* Only the declared result arms supply a comparison type (§20.7).
 	 * Require their declarations before combining them. An unresolved
 	 * reference can look immaterial before the working row is bound. */
-	if (!numeric_only && is_choice(expr) && !scalar_is_open_value(expr))
+	if (is_choice(expr) && !scalar_is_open_value(expr))
 	{
 		List	   *arms = choice_results(expr);
 		ListCell   *cell;
-		bool		declared = true;
+		bool		has_declared_arm = false;
+		bool		declared;
 
 		foreach(cell, arms)
 		{
 			const GqlScalarExpr *arm = lfirst(cell);
 
-			if (arm && !comparison_declared_scalar(arm, false) &&
-				!(scalar_has_comparison_null_literal(arm) && !arm->value.comparison_null_type))
-			{
-				declared = false;
+			if (!arm || (scalar_has_comparison_null_literal(arm) && !arm->value.comparison_null_type))
+				continue;
+			if (!comparison_declared_scalar(arm, numeric_only))
 				break;
-			}
+			has_declared_arm = true;
 		}
+		/* A typeless choice cannot establish a numeric primary. */
+		declared = cell == NULL && (!numeric_only || has_declared_arm);
 		list_free(arms);
 		return declared ? expr : NULL;
 	}
-	if (!numeric_only && expr->kind == GQL_SCALAR_NULLIF && !scalar_is_open_value(expr))
-		return comparison_declared_scalar(expr->left, false) ? expr : NULL;
+	if (expr->kind == GQL_SCALAR_NULLIF && !scalar_is_open_value(expr))
+		return comparison_declared_scalar(expr->left, numeric_only) ? expr : NULL;
 	if (expr->kind == GQL_SCALAR_LITERAL)
 	{
 		const GqlValue *value = &expr->value;

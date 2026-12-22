@@ -5252,6 +5252,14 @@ BEGIN
         ('comparison_null_open','(NULL) = CASE WHEN TRUE THEN UNKNOWN ELSE (NULL) END','BOOLEAN',1),
         ('comparison_null_open','(NULL) = CASE TRUE WHEN FALSE THEN 17 ELSE 19 END','DECIMAL(131072,0)',1),
         ('comparison_null_open','(NULL) = CASE WHEN FALSE THEN 17 ELSE 1e0 END','FLOAT64',1),
+        ('comparison_null_open','(NULL) = -(CASE WHEN TRUE THEN 17 ELSE 1e0 END)','FLOAT64',1),
+        ('comparison_null_open','(NULL) = (CASE TRUE WHEN FALSE THEN 17 ELSE 19 END) + 1','DECIMAL(131072,0)',1),
+        ('comparison_null_open','(NULL) = 3 * COALESCE(NULL,17)','DECIMAL(131072,0)',1),
+        ('comparison_null_open','(NULL) = -NULLIF(17,18)','DECIMAL(131072,0)',1),
+        ('comparison_null_open','(NULL) = -NULLIF(17,17)','DECIMAL(131072,0)',1),
+        ('comparison_null_open','(NULL) = -(CASE WHEN TRUE THEN (NULL) END)','',0),
+        ('comparison_null_open','(NULL) = (CASE WHEN TRUE THEN (NULL) END) + 1','',0),
+        ('comparison_null_open','(NULL) = -(NULLIF((NULL),17))','',0),
         ('comparison_null_open',$q$COALESCE((NULL),'ant','bat') = NULL$q$,'STRING',1),
         ('comparison_null_open',$q$(NULL) = NULLIF('ant','bat')$q$,'STRING',1),
         ('comparison_null_open',$q$(NULL) = CASE WHEN TRUE THEN CAST(NULL AS STRING(12))
@@ -5321,6 +5329,8 @@ BEGIN
                       WHEN = (NULL) THEN TRUE ELSE FALSE END$q$,'STRING',2,FALSE),
         ($q$CASE NULL WHEN = COALESCE((NULL),'ant'), = CASE WHEN TRUE THEN 17 ELSE 19 END THEN TRUE
                       WHEN = (NULL) THEN TRUE ELSE FALSE END$q$,'',0,FALSE),
+        ('CASE NULL WHEN = -(CASE TRUE WHEN TRUE THEN 17 ELSE 18 END), = +NULLIF(19,20) THEN TRUE
+                    WHEN = (NULL) THEN TRUE ELSE FALSE END','DECIMAL(131072,0)',2,FALSE),
         ('CASE NULL WHEN CAST(NULL AS DECIMAL(9,4)) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END',
          'DECIMAL(9,4)',3,FALSE),
         ('CASE NULL WHEN 17 THEN TRUE WHEN 1e0 THEN TRUE WHEN NULL THEN TRUE ELSE FALSE END',
@@ -6768,6 +6778,7 @@ BEGIN
             ('NULLIF((NULL),1e0)','BOOLEAN DATA',true),
             ('NULLIF((NULL),1 / 4)','BOOLEAN DATA',true),
             ('NULLIF((NULL),CASE WHEN TRUE THEN ''ant'' ELSE ''bat'' END)','BOOLEAN DATA',true),
+            ('NULLIF((NULL),-(CASE WHEN TRUE THEN 17 ELSE 1e0 END))','BOOLEAN DATA',true),
             ('CASE WHEN (NULL)=''ant'' THEN NULL ELSE (NULL) END','BOOLEAN DATA',true),
             ('COALESCE(NULLIF((NULL),''ant''),NULL)','BOOLEAN DATA',true),
             ('CASE WHEN TRUE THEN NULLIF((NULL),''ant'') END','BOOLEAN DATA',true),
