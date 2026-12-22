@@ -41,8 +41,8 @@ character_order(const GqlSimpleDescriptor *x, const GqlSimpleDescriptor *y)
 	return diff ? diff : (int) x->nullable - (int) y->nullable;
 }
 
-/* The unbounded SQL carrier can hold 131072 integral digits at every
- * supported scale. A deferred scale is not a concrete decimal type. */
+/* The general exact descriptor includes the full declared scale.
+ * A deferred scale has no concrete decimal precision. */
 // codeql[cpp/commented-out-code]
 /*@ requires \valid_read(type); // @{
     requires type->bounds.kind == GQL_BOUND_SIGNED ==> type->bounds.upper >= 1; // @{
@@ -55,7 +55,7 @@ character_order(const GqlSimpleDescriptor *x, const GqlSimpleDescriptor *y)
             type->bounds.kind == GQL_BOUND_DECIMAL || type->bounds.kind == GQL_BOUND_UNSIGNED_DECIMAL) ==> // @{
             \result == type->bounds.upper; // @{
     ensures type->family != GQL_TYPED_FLOAT && type->bounds.kind == GQL_BOUND_NONE ==> // @{
-            \result == (0 <= type->scale <= 16383 ? 131072 + type->scale : -1); // @{
+            \result == (0 <= type->scale <= GQL_MAX_DECLARED_EXACT_SCALE ? 131072 + type->scale : -1); // @{
     ensures type->family != GQL_TYPED_FLOAT && type->bounds.kind != GQL_BOUND_NONE && // @{
             type->bounds.kind != GQL_BOUND_SIGNED && type->bounds.kind != GQL_BOUND_UNSIGNED && // @{
             type->bounds.kind != GQL_BOUND_DECIMAL && type->bounds.kind != GQL_BOUND_UNSIGNED_DECIMAL ==> // @{
@@ -77,7 +77,7 @@ numeric_precision(const GqlValueType *type)
 		case GQL_BOUND_UNSIGNED_DECIMAL:
 			return b.upper;
 		case GQL_BOUND_NONE:
-			if (type->scale >= 0 && type->scale <= GQL_MAX_EXACT_SCALE)
+			if (type->scale >= 0 && type->scale <= GQL_MAX_DECLARED_EXACT_SCALE)
 				return general_decimal_precision(type->scale);
 			break;
 		default:
@@ -101,7 +101,7 @@ numeric_precision(const GqlValueType *type)
     ensures type->bounds.kind != GQL_BOUND_SIGNED && type->bounds.kind != GQL_BOUND_UNSIGNED && // @{
             type->family == GQL_TYPED_FLOAT ==> \result == (type->bounds.kind == GQL_BOUND_FLOAT32 ? 23000 : 52000); // @{
     ensures type->family != GQL_TYPED_FLOAT && type->bounds.kind == GQL_BOUND_NONE ==> // @{
-            \result == (0 <= type->scale <= 16383 ? 3322 * (131072 + type->scale) : 9223372036854775807); // @{
+            \result == (0 <= type->scale <= GQL_MAX_DECLARED_EXACT_SCALE ? 3322 * (131072 + type->scale) : 9223372036854775807); // @{
     ensures type->family != GQL_TYPED_FLOAT && // @{
             (type->bounds.kind == GQL_BOUND_DECIMAL || type->bounds.kind == GQL_BOUND_UNSIGNED_DECIMAL) ==> // @{
             \result == (type->bounds.upper < 0 ? 9223372036854775807 : 3322 * type->bounds.upper); // @{

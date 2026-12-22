@@ -7275,6 +7275,51 @@ END $reference_extrema$;
 CREATE FUNCTION pg_temp.aggregate_site(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_aggregate_site' LANGUAGE C STRICT;
 
+-- §20.21 SR 1 b). The declaration includes every factor's scale
+-- even when the sum exceeds the material carrier's scale limit.
+DO $declared_product_scale$
+DECLARE
+    product constant text := '(1/3)'||repeat('*(1/3)',16);
+    nullable_product constant text := 'NULLIF(1/3,1/3)'||repeat('*(1/3)',16);
+    form record;
+    q text;
+    details text;
+BEGIN
+    FOR form IN SELECT * FROM (VALUES
+        (nullable_product,NULL::numeric),
+        ('MIN('||nullable_product||')',NULL),
+        ('SUM('||nullable_product||')',NULL),
+        ('NULLIF(('||nullable_product||'),1)',NULL),
+        ('COALESCE(('||nullable_product||'),1)',1),
+        ('CASE WHEN TRUE THEN 1 ELSE '||product||' END',1)
+    ) AS choices(expr,value) LOOP
+        q := 'RETURN '||form.expr||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        ASSERT pg_temp.aggregate_site(q,'DECIMAL(148072,17000)',true),q;
+        ASSERT (SELECT v IS NOT DISTINCT FROM form.value FROM gql.request(q) AS t(v numeric)),q;
+    END LOOP;
+
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN (NULL) = ('||nullable_product||') AS v',
+        'RETURN ('||nullable_product||') = NULL AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        ASSERT (SELECT v IS NULL FROM gql.request(q) AS t(v boolean)),q;
+    END LOOP;
+    q := 'RETURN NULL = ('||product||') AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+        NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+    BEGIN
+        PERFORM FROM gql.request(q) AS t(v boolean);
+        RAISE EXCEPTION 'material product did not report numeric value out of range';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS details = PG_EXCEPTION_DETAIL;
+        ASSERT details='Status: error: data exception - numeric value out of range',details;
+    END;
+END $declared_product_scale$;
+
 -- §§20.9 SR 8 c) and 20.21 SR 2. An outer sign preserves the unit
 -- extremum's numeric declaration as well as its value.
 DO $signed_unit_extrema$

@@ -2850,6 +2850,25 @@ append_exact_scale_sql(StringInfo sql, GqlExactScale scale)
 		appendStringInfo(sql, "%d", Min(scale.value, GQL_EXACT_SCALE_OUT_OF_RANGE));
 }
 
+/* Material emission uses the carrier limit. A known result type keeps
+ * its scale even when that scale cannot be applied to a PostgreSQL value. */
+static int
+exact_descriptor_scale(GqlExactScale scale)
+{
+	if (scale.sql)
+	{
+		pfree(scale.sql);
+		return -1;
+	}
+	return scale.value == GQL_UNKNOWN_EXACT_SCALE ? -1 : scale.value;
+}
+
+static bool
+can_pad_exact_scale(int scale)
+{
+	return scale > 0 && scale <= GQL_MAX_EXACT_SCALE;
+}
+
 static const GqlConstructorItem *assigned_frame_field(const GqlScalarExpr *expr,
 													  const GqlScalarExpr **root, bool string_only);
 
@@ -6008,11 +6027,8 @@ expression_descriptor(const GqlScalarExpr *expr)
 	if (supported_numeric_type(carrier))
 	{
 		GqlExactScale scale = carrier == FLOAT8OID ? (GqlExactScale) {0} : gql_scalar_declared_scale(expr);
-		int			digits = scale.sql ? -1 : static_exact_scale(scale);
 
-		if (scale.sql)
-			pfree(scale.sql);
-		return gql_numeric_type(carrier, factor_bounds(expr), digits, nullable);
+		return gql_numeric_type(carrier, factor_bounds(expr), exact_descriptor_scale(scale), nullable);
 	}
 	family = gql_carrier_family(carrier);
 	if (carrier == INTERVALOID)
@@ -18260,7 +18276,7 @@ compile_choice_conversion(StringInfo code, const GqlScalarExpr *arm, const GqlVa
 		return;
 	if (target->family == GQL_TYPED_FLOAT)
 		pq_sendbyte(code, GQL_BOOL_INPUT_FLOAT_RESULT);
-	else if (target->family == GQL_TYPED_DEC && target->scale > 0)
+	else if (target->family == GQL_TYPED_DEC && can_pad_exact_scale(target->scale))
 	{
 		pq_sendbyte(code, GQL_BOOL_INPUT_EXACT_RESULT);
 		pq_sendint32(code, target->scale);
@@ -22585,7 +22601,7 @@ exact_avg_scale(const GqlExpr *operand)
 		scale.sql = sql;
 	}
 	else
-		scale.value = Min(scale.value + 19, GQL_MAX_EXACT_SCALE);
+		scale.value = Min(scale.value, GQL_MAX_EXACT_SCALE - 19) + 19;
 	return scale;
 }
 
@@ -23592,7 +23608,7 @@ emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
 		source->cast_source_column && source->type == NUMERICOID)
 	{
 		field = numeric_source_column(source, source_column_descriptor(source));
-		if (field && (field->family != GQL_TYPED_DEC || field->scale <= 0))
+		if (field && (field->family != GQL_TYPED_DEC || !can_pad_exact_scale(field->scale)))
 			field = NULL;
 	}
 	/* A local reference keeps the aggregate in the unit-table subquery. */
@@ -31427,13 +31443,14 @@ check_conditional_result_types(const GqlScalarExpr *expr)
 	}
 }
 
-/* Keep unknown separate from an out-of-range sum of known scales. */
+/* §20.21 SR 1 b). Preserve the sum for the logical result type. Its
+ * scale and integral digit budget must fit the descriptor's precision. */
 static int
 add_declared_exact_scales(int left, int right)
 {
-	if (left == GQL_UNKNOWN_EXACT_SCALE || right == GQL_UNKNOWN_EXACT_SCALE)
-		return GQL_UNKNOWN_EXACT_SCALE;
-	return Min(left + right, GQL_EXACT_SCALE_OUT_OF_RANGE);
+	int64		sum = (int64) left + right;
+
+	return sum > GQL_MAX_DECLARED_EXACT_SCALE ? GQL_UNKNOWN_EXACT_SCALE : (int) sum;
 }
 
 static GqlExactScale
@@ -31504,7 +31521,7 @@ arithmetic_declared_scale(const GqlScalarExpr *expr)
 			pfree(left.sql);
 		if (right.sql != NULL)
 			pfree(right.sql);
-		result = (GqlExactScale) {.value = Max(left.value, right.value)};
+		result = (GqlExactScale) {.value = GQL_UNKNOWN_EXACT_SCALE};
 	}
 	else
 	{
@@ -31575,7 +31592,7 @@ conditional_declared_scale(const GqlScalarExpr *expr)
 	if (sql.data != NULL && maximum >= GQL_EXACT_SCALE_OUT_OF_RANGE)
 	{
 		pfree(sql.data);
-		sql.data = NULL;
+		return (GqlExactScale) {.value = GQL_UNKNOWN_EXACT_SCALE};
 	}
 	if (sql.data != NULL)
 		appendStringInfo(&sql, "%d)", maximum);
@@ -32413,7 +32430,7 @@ bind_typed_input(StringInfo sql, const GqlScalarExpr *v, const GqlScalarSource *
 		bound->case_operand_type = FLOAT8OID;
 		emit_scalar_cast(sql, v, source, conditional, FLOAT8OID);
 	}
-	else if (natural != FLOAT8OID && supported_numeric_type(natural) && exact && exact->scale > 0)
+	else if (natural != FLOAT8OID && supported_numeric_type(natural) && exact && can_pad_exact_scale(exact->scale))
 	{
 		appendStringInfoString(sql, "pg_catalog.to_jsonb(pg_catalog.round(");
 		emit_scalar_cast(sql, v, source, conditional, NUMERICOID);
@@ -35774,7 +35791,7 @@ emit_scalar_conditional(StringInfo sql, const GqlScalarExpr *expr,
 	{
 		GqlValueType *exact = gql_type_component(expr->union_targets, GQL_TYPED_DEC);
 
-		if (exact && exact->scale > 0)
+		if (exact && can_pad_exact_scale(exact->scale))
 		{
 			selected = source ? *source : (GqlScalarSource) {0};
 			selected.choice_type = exact;
@@ -35805,7 +35822,7 @@ emit_scalar_conditional(StringInfo sql, const GqlScalarExpr *expr,
 	if (expr->request_semantics && !expr->union_result && (jsonb || type == NUMERICOID) &&
 		(expr->kind == GQL_SCALAR_CASE || expr->kind == GQL_SCALAR_COALESCE))
 		scale = gql_scalar_declared_scale(expr);
-	pad = scale.value > 0 && scale.value <= GQL_MAX_EXACT_SCALE;
+	pad = can_pad_exact_scale(scale.value);
 	if (scale.sql != NULL)
 		emit_occurrence_scaled_result_open(sql, type);
 	else if (pad)
@@ -36795,7 +36812,7 @@ emit_hybrid_conditional(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *
 	Oid			family = scalar_builtin_family(selector);
 	Oid			natural = scalar_natural_type(value);
 	GqlExactScale scale = natural == NUMERICOID ? gql_scalar_declared_scale(value) : (GqlExactScale) {0};
-	bool		pad = scale.value > 0 && scale.value <= GQL_MAX_EXACT_SCALE;
+	bool		pad = can_pad_exact_scale(scale.value);
 	GqlScalarExpr *first = NULL;
 	const GqlScalarExpr *last = NULL;
 	int			last_binding = -1;
@@ -48652,15 +48669,9 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 	}
 	if (expr->kind == GQL_EXPR_AGGREGATE && supported_numeric_type(expr->type))
 	{
-		GqlExactScale scale;
-		int			digits;
+		GqlExactScale scale = exact_operand_scale(expr);
 
-		scale = exact_operand_scale(expr);
-		digits = scale.sql ? -1 : static_exact_scale(scale);
-
-		if (scale.sql)
-			pfree(scale.sql);
-		return gql_numeric_type(expr->type, (GqlTypeBounds) {0}, digits,
+		return gql_numeric_type(expr->type, (GqlTypeBounds) {0}, exact_descriptor_scale(scale),
 								expr->aggregate != GQL_AGG_COUNT);
 	}
 	/* A defaulted result may travel as JSONB, including via MIN/MAX.
