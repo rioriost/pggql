@@ -6994,6 +6994,25 @@ pg_gql_test_statement_sites(PG_FUNCTION_ARGS)
 
 /* §4.8.1. A shared EXISTS plan still has a lexical result for each
  * occurrence. Keep the original children before CASE compaction. */
+static List *
+case_exists_occurrences(const GqlExpr *result)
+{
+	List	   *occurrences = NIL;
+
+	for (const GqlScalarExpr *arm = result->compound; arm->kind == GQL_SCALAR_CASE; arm = arm->otherwise)
+	{
+		const GqlScalarExpr *test = arm->left;
+
+		if (test->kind == GQL_SCALAR_AND)
+			test = test->left;
+		VERIFY(test->kind == GQL_SCALAR_REFERENCE && test->reference->kind == GQL_EXPR_EXISTS);
+		occurrences = lappend(occurrences, test->reference);
+		if (!arm->continues_conditional)
+			break;
+	}
+	return occurrences;
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_occurrence_sites);
 
 Datum
@@ -7008,24 +7027,14 @@ pg_gql_test_shared_exists_occurrence_sites(PG_FUNCTION_ARGS)
 	GqlGraphRef working;
 	GqlQuery   *query;
 	GqlExpr    *result;
-	List	   *occurrences = NIL;
+	List	   *occurrences;
 	ListCell   *cell;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
 	query = parse_test_request(source);
 	result = linitial(query->projections);
-	for (GqlScalarExpr *arm = result->compound; arm->kind == GQL_SCALAR_CASE; arm = arm->otherwise)
-	{
-		const GqlScalarExpr *test = arm->left;
-
-		if (test->kind == GQL_SCALAR_AND)
-			test = test->left;
-		VERIFY(test->kind == GQL_SCALAR_REFERENCE && test->reference->kind == GQL_EXPR_EXISTS);
-		occurrences = lappend(occurrences, test->reference);
-		if (!arm->continues_conditional)
-			break;
-	}
+	occurrences = case_exists_occurrences(result);
 	VERIFY(list_length(occurrences) == 180);
 	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
 	check_linear_sites(query);
@@ -7065,6 +7074,57 @@ pg_gql_test_shared_exists_occurrence_sites(PG_FUNCTION_ARGS)
 			VERIFY(!probe->exists_run_member && !probe->exists_run && probe->exists_sql);
 		else if (!stable && index == 1)
 			VERIFY(probe->exists_run_member && !probe->exists_sql);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §§4.8.1, 14.4 and 14.11. Compare the lexical MATCH and result
+ * of each shared occurrence with its independently planned body. */
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_match_sites);
+
+Datum
+pg_gql_test_shared_exists_match_sites(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		nullable = PG_GETARG_BOOL(2);
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlExpr    *result;
+	List	   *occurrences;
+	List	   *controls;
+	ListCell   *cell;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+	query = parse_test_request(source);
+	result = linitial(query->projections);
+	occurrences = case_exists_occurrences(result);
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	controls = case_exists_occurrences(linitial(fixed_result_query("ctx25", independent)->projections));
+	VERIFY(list_length(occurrences) == 180 && list_length(controls) == 2);
+	VERIFY(((const GqlExpr *) linitial(occurrences))->exists_run);
+	VERIFY(((const GqlExpr *) lsecond(occurrences))->exists_run_member);
+	foreach(cell, occurrences)
+	{
+		const GqlExpr *probe = lfirst(cell);
+		const GqlExpr *control = list_nth(controls, foreach_current_index(cell) % 2);
+		const GqlQuerySites *sites = probe->exists_match->sites;
+		const GqlQuerySites *expected = control->exists_match->sites;
+		const char *name = probe->exists_match->patterns[0].nodes[0].name;
+		const GqlValueType *binding;
+
+		VERIFY(sites && expected && !control->exists_run);
+		VERIFY(gql_linear_sites_match(sites) && gql_linear_sites_match(expected));
+		VERIFY(sites->match_count == 1 && gql_omitted_type(sites->match.result));
+		VERIFY(gql_unit_child_input(&sites->match.input));
+		VERIFY(!gql_type_precedence(sites->match.input.record, expected->match.input.record));
+		VERIFY(!gql_type_precedence(sites->match.output.record, expected->match.output.record));
+		VERIFY(!gql_type_precedence(sites->match.output.table, expected->match.output.table));
+		binding = gql_closed_field_type(sites->match.output.table->element, name);
+		VERIFY(binding && binding->family == GQL_TYPED_NODE && binding->nullable == nullable);
+		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
