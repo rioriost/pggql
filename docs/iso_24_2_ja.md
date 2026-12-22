@@ -356,6 +356,12 @@ MIN・MAX・SUM・AVG では、引数の宣言から集約結果の型を確定�
 引数の位取りを確認してから結果型を使う。RETURN、入力 ORDER BY、単純 CASE の比較 WHEN で、空入力、
 NULL 補完行、型付き NULL も検査した。[集約比較の回帰](../test/sql/query_minimum.sql)
 
+§20.20 SR1–2 と §21.2 SR67 a に従い、EXISTS、NULL 述語、真理値テスト、明示比較、論理演算が
+比較のオペランドとなるときは、その宣言型から裸の NULL を NULL 許容 BOOL とする。
+RETURN、入力 ORDER BY、単純 CASE の比較 WHEN で、相関の有無と単位表、空入力、NULL 補完行を
+検査した。`UNKNOWN` は型付きの対照で、NULL リテラルへの型注釈を必要としない。
+[ブール式との比較の回帰](../test/sql/query_minimum.sql)
+
 §20.9 SR8 c と §20.21 SR2 では、単位表の数値 MIN・MAX に単項符号を付けても、
 オペランドから受け継いだ精度、位取り、NULL 許容性を保つ。整数リテラルと近似数、
 型付きの引数を使い、符号を集約の内側と外側に置いた結果を比較した。

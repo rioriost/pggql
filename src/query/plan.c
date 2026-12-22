@@ -6475,6 +6475,13 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		numeric_only = true;
 		expr = expr->left;
 	}
+	/* A predicate or logical operator has a Boolean declaration
+	 * regardless of its operands or the outcome of evaluation. */
+	if (!numeric_only &&
+		(bare_exists_test(expr) || expr->kind == GQL_SCALAR_COMPARE ||
+		 expr->kind == GQL_SCALAR_IS_TEST || expr->kind == GQL_SCALAR_NOT ||
+		 expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR || expr->kind == GQL_SCALAR_XOR))
+		return expr;
 	if (expr->kind == GQL_SCALAR_REFERENCE)
 	{
 		const GqlExpr *aggregate = expr->reference;

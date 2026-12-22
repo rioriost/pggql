@@ -5326,6 +5326,42 @@ BEGIN
     ASSERT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open') WHERE feature_id='GA05'),q;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING(12)',1),q;
     ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+
+    -- A Boolean expression supplies a comparison type before it runs.
+    -- In particular, an EXISTS child need not return a row.
+    FOR fixture IN SELECT * FROM (VALUES
+        ('','(EXISTS { (a:Probe) })',1),
+        ('','(EXISTS { MATCH (a:AbsentProbe) RETURN TRUE AS hit })',1),
+        ('MATCH (n:Probe) ','(EXISTS { (n) })',1),
+        ('MATCH (n:AbsentProbe) ','(EXISTS { (n) })',0),
+        ('OPTIONAL MATCH (n:AbsentProbe) ','(EXISTS { (n) })',1),
+        ('','(NOT EXISTS { (a:AbsentProbe) })',1),
+        ('','(FALSE IS UNKNOWN)',1),
+        ('MATCH (n:Probe) ','(n.word IS NULL)',1),
+        ('','((NULL) IS NULL)',1),
+        ('','(1 < 2)',1),
+        ('','(TRUE AND UNKNOWN)',1),
+        ('','(FALSE OR TRUE)',1),
+        ('','(CASE WHEN FALSE THEN TRUE ELSE (NOT FALSE) END)',1)
+    ) cases(prefix,peer,cardinality) LOOP
+        FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
+            q := fixture.prefix || format(pattern,fixture.peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'BOOLEAN',1),q;
+            SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
+                FROM gql.request(q) t(v boolean);
+            ASSERT nrows=nnull AND nrows=fixture.cardinality,q;
+        END LOOP;
+    END LOOP;
+    q := 'RETURN CASE NULL WHEN = (EXISTS { (a:Probe) }) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'BOOLEAN',2),q;
+    ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
+    q := 'RETURN UNKNOWN = (EXISTS { (a:Probe) }) AS v';
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'UNKNOWN',1),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
     PERFORM gql.request('SESSION SET GRAPH minimum');
 
     FOR fixture IN SELECT * FROM (VALUES
@@ -6851,7 +6887,8 @@ BEGIN
         END LOOP;
         FOR key IN SELECT * FROM (VALUES
             ('COUNT(1)','INT64'),('+COUNT(NULL)','INT64'),
-            ('SUM(17)','DECIMAL(131072,0)'),($q$MIN('ant')$q$,'STRING'),('MIN(NULL)','')
+            ('SUM(17)','DECIMAL(131072,0)'),($q$MIN('ant')$q$,'STRING'),('MIN(NULL)',''),
+            ('(EXISTS { (a:SortRow) })','BOOLEAN'),('((NULL) IS NULL)','BOOLEAN')
         ) peers(expression,declared) LOOP
             q := format(fixture.source,'(NULL) = ' || key.expression);
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
