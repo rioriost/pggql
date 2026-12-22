@@ -2366,6 +2366,8 @@ extern bool gql_allow_long_identifiers;
 extern bool gql_flag_vendor_ids;
 extern bool gql_allow_double_minus_comments;
 extern void gql_init_query(void);
+struct ArrayType;
+extern HTAB *gql_read_bound_parameters(struct ArrayType *array, bool session_request);
 extern GqlQueryPlan *gql_plan_initial_page(const GqlQuery *query, const GqlGraphRef *working,
 										  Jsonb *parameters, bool *empty);
 extern void gql_check_page_counts(const GqlQueryPlan *plan);

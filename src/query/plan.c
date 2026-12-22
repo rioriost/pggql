@@ -43856,6 +43856,23 @@ exists_occurrence_return(const GqlQuery *child)
 	return exists_occurrence_scope(child) && !child->implicit_exists_result && child->projections != NIL;
 }
 
+static bool
+exists_heading_input(const GqlScalarExpr *scalar)
+{
+	if (!scalar || !scalar->request_semantics || scalar->declared_type || scalar->object_family ||
+		scalar->inlined_let || scalar->assignment_test || scalar->assignment_bounds ||
+		scalar->value_subquery || scalar->arithmetic_steps || scalar->concat_steps)
+		return false;
+	if (scalar->kind == GQL_SCALAR_LITERAL)
+	{
+		const GqlValue *literal = &scalar->value;
+
+		return !literal->parameter && !literal->occurrence_sql && !literal->comparison_null_type &&
+			!literal->graph_value && !literal->byte_string;
+	}
+	return true;
+}
+
 /* A closed scalar expression can use ordinary resolution without
  * binding any row names or evaluating the value. */
 static bool
@@ -43865,9 +43882,7 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families)
 	const GqlValue *literal;
 	GqlExistsLiteralKind kind;
 
-	if (!scalar || !scalar->request_semantics || scalar->declared_type || scalar->object_family ||
-		scalar->inlined_let || scalar->assignment_test || scalar->assignment_bounds ||
-		scalar->value_subquery || scalar->arithmetic_steps || scalar->concat_steps)
+	if (!exists_heading_input(scalar))
 		return false;
 	check_stack_depth();
 	if (scalar->kind == GQL_SCALAR_CASE || scalar->kind == GQL_SCALAR_COALESCE)
@@ -43908,9 +43923,7 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families)
 	if (scalar->kind != GQL_SCALAR_LITERAL)
 		return false;
 	literal = &scalar->value;
-	if (literal->parameter || literal->bound_parameter || OidIsValid(literal->bound_type) ||
-		literal->bound_isnull || literal->occurrence_sql || literal->comparison_null_type ||
-		literal->graph_value || literal->byte_string)
+	if (literal->bound_parameter || OidIsValid(literal->bound_type) || literal->bound_isnull)
 		return false;
 	kind = exists_literal_kind(literal);
 	if (kind == GQL_EXISTS_LITERAL_BOOL || literal->boolean_null)
@@ -43920,6 +43933,22 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families)
 	if (kind == GQL_EXISTS_LITERAL_FRAMED_STRING || kind == GQL_EXISTS_LITERAL_STRING)
 		return (families & GQL_TYPED_STRING) != 0;
 	return (families & GQL_TYPED_NULL) && scalar_has_comparison_null_literal(scalar);
+}
+
+/* §20.4 SR 3. A direct projection reads the scalar PVT already
+ * attached by request annotation. The host's plain SQL NULL has no
+ * wire type, and a reference parameter follows a separate path. */
+static bool
+exists_heading_projection(const GqlScalarExpr *scalar)
+{
+	Oid			family;
+
+	if (!scalar || scalar->kind != GQL_SCALAR_LITERAL || !scalar->value.bound_parameter)
+		return exists_heading_scalar(scalar, GQL_TYPED_PROPERTY_MASK | GQL_TYPED_NULL);
+	if (!exists_heading_input(scalar) || scalar->value.bound_reference || untyped_null_literal(scalar))
+		return false;
+	family = scalar_builtin_family(scalar);
+	return family == BOOLOID || family == TEXTOID || supported_numeric_type(family);
 }
 
 /* §4.8.1. Shared probes can differ in their result names and types. */
@@ -43936,7 +43965,7 @@ exists_unit_heading(const GqlQuery *child, const GqlWorkingTypes *input)
 
 		if (item->kind != GQL_EXPR_COMPOUND || !item->alias ||
 			gql_closed_field_type(input->record, item->alias) ||
-			!exists_heading_scalar(item->compound, GQL_TYPED_PROPERTY_MASK | GQL_TYPED_NULL))
+			!exists_heading_projection(item->compound))
 			return false;
 	}
 	return true;

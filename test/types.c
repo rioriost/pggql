@@ -7213,6 +7213,81 @@ pg_gql_test_shared_exists_occurrence_sites(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* Independently plan both lexical bodies with the host dictionary,
+ * then check every source occurrence, including shared members. */
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_bound_parameter_sites);
+
+Datum
+pg_gql_test_shared_bound_parameter_sites(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *bodies[] = {text_to_cstring(PG_GETARG_TEXT_PP(1)), text_to_cstring(PG_GETARG_TEXT_PP(2))};
+	ArrayType  *parameters = PG_GETARG_ARRAYTYPE_P(3);
+	bool		typed = PG_GETARG_BOOL(4);
+	GqlRootInput root = gql_root_input();
+	GqlGraphRef working;
+	HTAB	   *dictionary;
+	GqlQuery   *query;
+	const List *expected[lengthof(bodies)];
+	List	   *occurrences;
+	ListCell   *cell;
+	int			headings = 0;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+	dictionary = gql_read_bound_parameters(parameters, true);
+	for (int i = 0; i < lengthof(bodies); i++)
+	{
+		GqlQuery   *body = gql_parse_query(bodies[i], NULL, dictionary, &root);
+
+		VERIFY(gql_plan_query(body, &working, NULL, false, false, false, false, false, false, NULL));
+		VERIFY(gql_returns_working_table(&body->sites->composite));
+		expected[i] = gql_effective_columns(&body->sites->composite.output);
+		VERIFY(list_length(expected[i]) == 2);
+	}
+	query = gql_parse_query(source, NULL, dictionary, &root);
+	occurrences = case_exists_occurrences(linitial(query->projections));
+	VERIFY(list_length(occurrences) == 180);
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	VERIFY(((const GqlExpr *) linitial(occurrences))->exists_run);
+
+	foreach(cell, occurrences)
+	{
+		const GqlExpr *probe = lfirst(cell);
+		const GqlQuerySites *sites = probe->exists_match->sites;
+		const List *columns;
+		ListCell   *observed;
+		ListCell   *control;
+
+		if (!sites)
+		{
+			VERIFY(!typed);
+			continue;
+		}
+		headings++;
+		VERIFY(gql_unit_child_input(&sites->composite.input));
+		VERIFY(gql_linear_sites_match(sites) && gql_returns_working_table(&sites->composite));
+		columns = gql_effective_columns(&sites->composite.output);
+		VERIFY(list_length(columns) == 2);
+		forboth(observed, columns, control, expected[foreach_current_index(cell) % 2])
+		{
+			const GqlTypeField *actual = lfirst(observed);
+			const GqlTypeField *reference = lfirst(control);
+			const GqlValueType *type = actual->type;
+			const GqlValueType *declared = reference->type;
+
+			VERIFY(!strcmp(actual->name, reference->name));
+			VERIFY(type->family == declared->family && type->nullable == declared->nullable &&
+				   type->scale == declared->scale && !gql_type_precedence(type, declared));
+			VERIFY(type->bounds.kind == declared->bounds.kind && type->bounds.lower == declared->bounds.lower &&
+				   type->bounds.upper == declared->bounds.upper);
+		}
+	}
+	VERIFY(headings == (typed ? list_length(occurrences) : 1));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §§4.8.1, 14.4 and 14.11. Compare the lexical MATCH and result
  * of each shared occurrence with its independently planned body. */
 PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_match_sites);

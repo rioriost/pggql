@@ -2610,6 +2610,57 @@ BEGIN
     END LOOP;
 END $shared_exists_occurrence_sites$;
 
+-- §§20.4 and 22.1. Each shared unit EXISTS keeps the declaration
+-- of the scalar parameter supplied at its own RETURN site.
+CREATE FUNCTION pg_temp.check_shared_bound_parameter_sites(text,text,text,gql.parameter[],boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_shared_bound_parameter_sites' LANGUAGE C STRICT;
+DO $shared_bound_parameter_sites$
+DECLARE
+    trial record;
+    args gql.parameter[];
+    outer_prefix text;
+    first_body constant text := 'RETURN $p285 AS a,$q285 AS z';
+    body text;
+    q text;
+    rows_expected int;
+BEGIN
+    FOR trial IN SELECT * FROM (VALUES
+        (gql.pack_property_scalar(7::integer),gql.pack_exact_scalar(7::numeric),
+            'RETURN $p285 AS a,$q285 AS z',true),
+        (gql.pack_property_scalar(7::integer),gql.pack_exact_scalar(7.0000),
+            'RETURN $p285 AS z,$q285 AS a',true),
+        (gql.pack_null_parameter('int4'),gql.pack_exact_scalar(7.0000),
+            'RETURN $q285 AS a,$p285 AS z',true),
+        (gql.pack_null_parameter('numeric',4),gql.pack_null_parameter('numeric'),
+            'RETURN $p285 AS z,$q285 AS a',true),
+        (gql.pack_property_scalar('-0'::float8),gql.pack_null_parameter('float8'),
+            'RETURN $p285 AS z,$q285 AS a',true),
+        (gql.pack_property_scalar(decode('610062','hex')),gql.pack_null_parameter('text'),
+            'RETURN $q285 AS a,$p285 AS z',true),
+        (gql.pack_property_scalar(TRUE),gql.pack_null_parameter('boolean'),
+            'RETURN $p285 AS z,$q285 AS a',true),
+        (NULL::gql.property_scalar,gql.pack_null_parameter('boolean'),
+            'RETURN $p285 AS a,$q285 AS z',false)
+    ) AS cases(p,q,second_body,typed) LOOP
+        args := ARRAY[ROW('p285',trial.p)::gql.parameter,ROW('q285',trial.q)::gql.parameter];
+        body := repeat('WHEN EXISTS { '||first_body||' } AND FALSE THEN FALSE '||
+                       'WHEN EXISTS { '||trial.second_body||' } AND FALSE THEN FALSE ',89)||
+                'WHEN EXISTS { '||first_body||' } AND FALSE THEN FALSE '||
+                'WHEN EXISTS { '||trial.second_body||' } THEN FALSE ELSE TRUE END AS hit';
+        FOREACH outer_prefix IN ARRAY ARRAY['','MATCH (host:N) ','MATCH (host:Missing) '] LOOP
+            q := outer_prefix||'RETURN CASE '||body;
+            rows_expected := CASE outer_prefix WHEN '' THEN 1 WHEN 'MATCH (host:N) ' THEN 2 ELSE 0 END;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.check_shared_bound_parameter_sites(q,first_body,trial.second_body,args,trial.typed),
+                trial.second_body;
+            ASSERT (SELECT count(*)=rows_expected AND count(*) FILTER (WHERE hit IS FALSE)=rows_expected
+                    FROM gql.request(q,args) t(hit boolean)),trial.second_body;
+        END LOOP;
+    END LOOP;
+END $shared_bound_parameter_sites$;
+DROP FUNCTION pg_temp.check_shared_bound_parameter_sites(text,text,text,gql.parameter[],boolean);
+
 -- §§4.8.1, 14.4 and 14.11. Each shared MATCH keeps its own local
 -- variable and RETURN alias even if the child table has no rows.
 CREATE FUNCTION pg_temp.check_shared_exists_match_sites(text,text,boolean) RETURNS boolean

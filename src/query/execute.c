@@ -6250,8 +6250,8 @@ init_request_session(Oid entrypoint, GqlGraphRef *working)
 #include "parameter_binding.h"
 #undef GQL_INPUT_TYPE
 
-static HTAB *
-read_bound_parameters(ArrayType *array, bool session_request)
+HTAB *
+gql_read_bound_parameters(ArrayType *array, bool session_request)
 {
 	/*
 	 * Decode the array of bound GQL request parameters supplied to an
@@ -6632,7 +6632,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, GqlRequestCont
 					 errmsg("GQL max_states must be between 1 and %d", GQL_QUERY_MAX_WORK)));
 	}
 	if (typed)
-		bound_parameters = read_bound_parameters(PG_GETARG_ARRAYTYPE_P(parameters_arg), session_request);
+		bound_parameters = gql_read_bound_parameters(PG_GETARG_ARRAYTYPE_P(parameters_arg), session_request);
 	else
 	{
 		parameters = PG_GETARG_JSONB_P(parameters_arg);
