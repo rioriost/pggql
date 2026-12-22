@@ -52,6 +52,9 @@ void report_commit(PGconn *conn, PGresult *result)
 1. 送信前に `pggql_client_session_begin` を呼ぶ。前の状態が消去される。
 2. アプリケーションの通知受信関数で `pggql_client_session_notice(session, notice)` を
    呼んで、通知の `PGresult` を転送する。追加の警告はアプリケーションの受信関数に届く。
+   通知受信関数とその引数は、接続とその接続から取得したすべての `PGresult` を解放するまで保持する。
+   [PostgreSQL 18 の通知処理](https://www.postgresql.org/docs/18/libpq-notice-processing.html)
+   [PostgreSQL 19 の通知処理](https://www.postgresql.org/docs/19/libpq-notice-processing.html)
 3. 応答の取得を終えたら `PQclear` より先に
    `pggql_client_session_finish(session, conn, result, commit)` を呼ぶ。
    `commit` の意味は `pggql_client_status` と同じである。送信自体が失敗した場合は

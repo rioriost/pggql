@@ -6616,13 +6616,18 @@ static const GqlScalarExpr *comparison_declared_scalar(const GqlScalarExpr *expr
 
 /* Keep the roster out of the recursive walk for ordinary expressions. */
 static pg_noinline bool
-comparison_captured_arithmetic_declared(const GqlScalarExpr *expr)
+comparison_replayed_arithmetic_declared(const GqlScalarExpr *expr)
 {
 	const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
 	int			count;
 
-	if (expr->captured_rhs_count == 0 || scalar_operator_type(expr) != NUMERICOID)
+	if (scalar_operator_type(expr) != NUMERICOID)
 		return false;
+	/* A literal addition replay keeps an exact numeric surrogate for
+	 * the suffix. Its scale records whether any term was a quotient. */
+	if (expr->captured_rhs_count == 0)
+		return expr->kind == GQL_SCALAR_ADD && expr->right->kind == GQL_SCALAR_LITERAL &&
+			comparison_declared_scalar(expr->left, true) && comparison_declared_scalar(expr->right, true);
 	/* A captured addition keeps its seed outside the roster. A
 	 * captured product includes its seed as the first primary. */
 	if (!captured_product(expr) && !comparison_declared_scalar(expr->left, true))
@@ -6744,7 +6749,7 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		if (scalar_is_open_value(expr))
 			return NULL;
 		if (expr->arithmetic_steps)
-			return comparison_captured_arithmetic_declared(expr) ? expr : NULL;
+			return comparison_replayed_arithmetic_declared(expr) ? expr : NULL;
 		return comparison_declared_scalar(expr->left, true) &&
 			comparison_declared_scalar(expr->right, true) ? expr : NULL;
 	}

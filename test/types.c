@@ -4034,9 +4034,10 @@ check_parameter_sites(void)
 	hash_destroy(parameters);
 }
 
-/* Compare the declarations at actual comparison inputs after capture. */
+/* Compare the declarations at actual comparison inputs after arithmetic
+ * is captured or compressed into a literal addition replay. */
 static void
-check_captured_arithmetic_context(void)
+check_replayed_arithmetic_context(void)
 {
 	Jsonb	   *exact = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(psprintf("1.%0481d", 0))));
 	const struct
@@ -4046,16 +4047,24 @@ check_captured_arithmetic_context(void)
 		const char *term;
 		GqlValue	value;
 		int			scale;
+		bool		literal_suffix;
 	} cases[] = {
-		{"", "$q", "*$p", {.literal = exact}, 1001},
-		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1001},
-		{"", "$q", "+$p", {.literal = exact}, 481},
-		{"", "$q", "+$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481},
-		{"", "$p", "+$q", {0}, -1},
-		{"", "$q", "+$p", {0}, -1},
+		{"", "$q", "*$p", {.literal = exact}, 1001, false},
+		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1001, false},
+		{"", "$q", "+$p", {.literal = exact}, 481, false},
+		{"", "$q", "+$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481, false},
+		{"", "$p", "+$q", {0}, -1, false},
+		{"", "$q", "+$p", {0}, -1, false},
 		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = GQL_MAX_EXACT_SCALE - 519,
-			.bound_isnull = true}, -1},
-		{"USE ctx25 MATCH (n:N) ", "n.v", "+$p", {0}, -1}
+			.bound_isnull = true}, -1, false},
+		{"USE ctx25 MATCH (n:N) ", "n.v", "+$p", {0}, -1, false},
+		{"", "$q", "+ -2", {.literal = exact}, 481, true},
+		{"", "$q", "+ -2", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481, true},
+		{"", "$q", "+8/-2", {.literal = exact}, 1000, true},
+		{"", "$q", "+8/-2", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1000, true},
+		{"", "$q", "+8/-2", {0}, -1, true},
+		{"", "$q", "+ -2", {.approximate = true, .float_value = 1.0}, -1, true},
+		{"USE ctx25 MATCH (n:N) ", "n.v", "+8/-2", {0}, -1, true}
 	};
 	static const char *const forms[] = {
 		"%sRETURN (NULL) = (%s) AS v",
@@ -4084,6 +4093,16 @@ check_captured_arithmetic_context(void)
 		appendStringInfoString(&peer, cases[i].seed);
 		for (int step = 0; step < 520; step++)
 			appendStringInfoString(&peer, cases[i].term);
+		if (cases[i].literal_suffix && expected)
+		{
+			const char *source = psprintf("RETURN %s AS v", peer.data);
+			GqlQuery   *query = gql_parse_query(source, NULL, parameters, &root);
+			const GqlValueType *heading;
+
+			VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+			heading = checked_result_field(query, "v", GQL_TYPED_DEC, true, cases[i].scale);
+			VERIFY(!gql_type_precedence(heading, expected));
+		}
 		for (int form = 0; form < lengthof(forms); form++)
 		{
 			const char *source = psprintf(forms[form], cases[i].prefix, peer.data);
@@ -4112,7 +4131,7 @@ check_captured_arithmetic_context(void)
 				next = arm->otherwise->left->right;
 				VERIFY(next->kind == GQL_SCALAR_LITERAL && next->value.comparison_null_type == context);
 			}
-			VERIFY(arithmetic->arithmetic_steps && arithmetic->captured_rhs_count == 1);
+			VERIFY(arithmetic->arithmetic_steps && arithmetic->captured_rhs_count == (cases[i].literal_suffix ? 0 : 1));
 			if (expected)
 				VERIFY(context && context->nullable && !gql_type_precedence(context, expected));
 			else
@@ -4171,7 +4190,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	check_parameter_sites();
-	check_captured_arithmetic_context();
+	check_replayed_arithmetic_context();
 	check_reference_parameter_choices();
 	check_implicit_property_order();
 	q = working_query("RETURN SESSION_USER AS u,TRUE AS b,(UNKNOWN) AS z,NULL AS d,"
