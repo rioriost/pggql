@@ -44126,6 +44126,18 @@ exists_heading_projection(const GqlScalarExpr *scalar)
 	return family == BOOLOID || family == TEXTOID || supported_numeric_type(family);
 }
 
+static void
+resolve_exists_heading_projection(const GqlQuery *child, GqlExpr *item)
+{
+	item->compound->default_null_type = true;
+	if (item->compound->kind != GQL_SCALAR_LITERAL)
+	{
+		GqlBindings bindings = {0};
+
+		resolve_unit_scalar(child, &bindings, item);
+	}
+}
+
 /* §4.8.1. Shared probes can differ in their result names and types. */
 static bool
 exists_unit_heading(const GqlQuery *child, const GqlWorkingTypes *input)
@@ -44397,18 +44409,20 @@ exists_occurrence_ambient_scope(const GqlExistsRun *run, const GqlQuery *child,
 								  child->ambient_pattern_end == run->ambient_pattern_end));
 }
 
-/* §14.11 SR 11. Certify each lexical item against the representative
- * field at that ordinal. The caller still publishes the lexical alias. */
+/* §14.11 SR 11. Verify fixed bindings at their representative ordinal
+ * and resolve closed scalars from the lexical occurrence itself. */
 static const List *
-exists_unit_projection_heading(const GqlExistsRun *run, const GqlQuery *child,
+exists_unit_projection_heading(const GqlExistsRun *run, GqlQuery *child,
 							   const GqlQuery *representative)
 {
 	const GqlQuerySites *sites = representative->sites;
 	const GqlValueType *record = child->program_input.record;
 	const List *heading;
+	List	   *local_heading;
 	ListCell   *lexical;
 	ListCell   *planned;
 	ListCell   *column;
+	bool		closed_scalar = false;
 
 	if (!record || record != representative->program_input.record ||
 		!exists_unit_occurrence_record(child) || !exists_unit_occurrence_record(representative) ||
@@ -44441,13 +44455,36 @@ exists_unit_projection_heading(const GqlExistsRun *run, const GqlQuery *child,
 			if (!exists_inherited_open_property(item, resolved, record, field->type))
 				return NIL;
 		}
-		else if (item->kind != GQL_EXPR_COMPOUND || item->compound->kind != GQL_SCALAR_LITERAL ||
-				 !exists_heading_scalar(item->compound, GQL_TYPED_PROPERTY_MASK) ||
-				 resolved->kind != GQL_EXPR_COMPOUND || resolved->compound->kind != GQL_SCALAR_LITERAL ||
-				 gql_type_precedence(gql_projection_site_type(item, record, false), field->type))
+		else if (item->kind == GQL_EXPR_COMPOUND)
+		{
+			const GqlScalarExpr *value = item->compound;
+
+			/* Mixed result families also need the carrier selection
+			 * performed by the ordinary projection planner. */
+			if (!(value->kind == GQL_SCALAR_LITERAL ? exists_heading_projection(value) :
+				  exists_heading_comparand(value)))
+				return NIL;
+			closed_scalar = true;
+		}
+		else
 			return NIL;
 	}
-	return heading;
+	if (!closed_scalar)
+		return heading;
+
+	/* Verify every ordinal before modifying any of the closed items. */
+	local_heading = list_copy(heading);
+	forboth(lexical, child->projections, column, local_heading)
+	{
+		GqlExpr    *item = lfirst(lexical);
+
+		if (item->kind == GQL_EXPR_COMPOUND)
+		{
+			resolve_exists_heading_projection(child, item);
+			lfirst(column) = gql_type_field(item->alias, gql_projection_site_type(item, record, false));
+		}
+	}
+	return local_heading;
 }
 
 static bool
@@ -44585,17 +44622,7 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 			ListCell   *cell;
 
 			foreach(cell, child->projections)
-			{
-				GqlExpr    *item = lfirst(cell);
-
-				item->compound->default_null_type = true;
-				if (item->compound->kind != GQL_SCALAR_LITERAL)
-				{
-					GqlBindings bindings = {0};
-
-					resolve_unit_scalar(child, &bindings, item);
-				}
-			}
+				resolve_exists_heading_projection(child, lfirst(cell));
 		}
 		resolve_working_types(child, &unit, lexical_projection, lexical_heading, lexical_star);
 	}
