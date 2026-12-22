@@ -6474,14 +6474,23 @@ resolve_test_property_null(GqlBindings *bindings, GqlTest *test, const GqlValue 
  * selector. Collect a single proven context before annotating any NULL. */
 static bool
 collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
-						  GqlValueType **type)
+						  GqlValueType **type, bool *requires_string)
 {
+	const GqlScalarExpr *normalized;
 	GqlValueType *peer;
 
 	check_stack_depth();
 	if (test->kind == GQL_SCALAR_OR)
-		return collect_when_null_context(bindings, test->left, type) &&
-			collect_when_null_context(bindings, test->right, type);
+		return collect_when_null_context(bindings, test->left, type, requires_string) &&
+			collect_when_null_context(bindings, test->right, type, requires_string);
+	/* §19.7 requires a character string of any length. A comparison
+	 * can supply its declaration, including any length constraint. */
+	normalized = boolean_program_normalized(test);
+	if (normalized)
+	{
+		*requires_string = true;
+		return normalized->left->kind == GQL_SCALAR_CASE_OPERAND;
+	}
 	/* §19.5 tests the value without constraining the selector's type. */
 	if (test->kind == GQL_SCALAR_IS_TEST)
 		return test->left->kind == GQL_SCALAR_CASE_OPERAND &&
@@ -6541,11 +6550,17 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 		literal = scalar_comparison_null(expr->left);
 		if (literal)
 		{
+			bool		requires_string = false;
+
 			type = NULL;
 			for (const GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
 				 arm = arm->continues_conditional ? arm->otherwise : NULL)
-				if (!collect_when_null_context(bindings, arm->left, &type))
+				if (!collect_when_null_context(bindings, arm->left, &type, &requires_string))
 					return;
+			/* A string family constraint alone cannot establish a
+			 * declaration, and the ID085 BOOL would violate it. */
+			if (requires_string && (!type || type->family != GQL_TYPED_STRING))
+				return;
 			/* No comparison supplies a declaration. Use ID085. */
 			if (!type)
 				type = gql_null_static_type();

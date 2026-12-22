@@ -7505,11 +7505,12 @@ check_when_comparison_nulls(const GqlScalarExpr *test, const char *expected)
 			check_when_comparison_nulls(test->right, expected);
 	if (test->kind == GQL_SCALAR_NOT)
 	{
-		VERIFY(test->left && test->left->kind == GQL_SCALAR_TYPED_TEST);
+		VERIFY(test->left && (test->left->kind == GQL_SCALAR_TYPED_TEST ||
+							  test->left->kind == GQL_SCALAR_NORMALIZED));
 		test = test->left;
 	}
 	VERIFY(test->left && test->left->kind == GQL_SCALAR_CASE_OPERAND);
-	if (test->kind == GQL_SCALAR_TYPED_TEST)
+	if (test->kind == GQL_SCALAR_TYPED_TEST || test->kind == GQL_SCALAR_NORMALIZED)
 	{
 		VERIFY(!test->right);
 		return 0;

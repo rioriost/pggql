@@ -5200,7 +5200,27 @@ BEGIN
          'BOOLEAN',1,TRUE),
         ('CASE CAST(NULL AS STRING(12)) WHEN IS NOT TYPED BOOL NOT NULL THEN TRUE
              WHEN = (NULL) THEN FALSE ELSE FALSE END',
-         'STRING(12)',2,TRUE)
+         'STRING(12)',2,TRUE),
+        -- §19.7 constrains the family. A proven comparison supplies the declaration.
+        ($q$CASE NULL WHEN IS NORMALIZED THEN TRUE WHEN 'ant' THEN TRUE ELSE FALSE END$q$,
+         'STRING',1,FALSE),
+        ($q$CASE NULL WHEN CAST('ant' AS STRING(12)), IS NOT NFKD NORMALIZED THEN TRUE
+                  WHEN = (NULL) THEN TRUE WHEN CAST('bat' AS STRING(12)) THEN TRUE ELSE FALSE END$q$,
+         'STRING(12)',2,FALSE),
+        ('CASE NULL WHEN IS NORMALIZED THEN TRUE ELSE FALSE END',
+         '',0,FALSE),
+        ('CASE NULL WHEN IS NOT NORMALIZED THEN TRUE WHEN IS NFD NORMALIZED THEN TRUE ELSE FALSE END',
+         '',0,FALSE),
+        ('CASE NULL WHEN IS NOT NFC NORMALIZED, = (NULL) THEN TRUE ELSE FALSE END',
+         '',0,FALSE),
+        ('CASE NULL WHEN TRUE THEN TRUE WHEN IS NFKC NORMALIZED THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END',
+         '',0,FALSE),
+        ($q$CASE NULL WHEN IS NFC NORMALIZED THEN TRUE WHEN CAST('ant' AS STRING(12)) THEN TRUE
+                  WHEN CAST('bat' AS STRING(8)) THEN TRUE ELSE FALSE END$q$,
+         '',0,FALSE),
+        ('CASE CAST(NULL AS STRING(12)) WHEN IS NOT NFD NORMALIZED THEN TRUE
+             WHEN = (NULL) THEN TRUE ELSE FALSE END',
+         'STRING(12)',2,FALSE)
     ) cases(comparison,declared,checked,result) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN %s AS v',
                                         'MATCH (n:Probe) RETURN %s AS v',
@@ -5215,6 +5235,13 @@ BEGIN
             END IF;
         END LOOP;
     END LOOP;
+
+    q := 'RETURN CASE UNKNOWN WHEN IS NORMALIZED THEN TRUE ELSE FALSE END AS v';
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'typed BOOL NULL accepted by NORMALIZED';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
 
     q := 'RETURN (NULL) = CAST(NULL AS STRING(12)) AS v';
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING(12)',2),q;
