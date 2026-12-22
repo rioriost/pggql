@@ -6726,9 +6726,18 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 			comparison_unbounded_string(expr->left) && comparison_unbounded_string(expr->right) ?
 			expr : NULL;
 	/* §20.24 SR 1–3 and 5. The source determines the character
-	 * domain. A length or trim argument may make the result nullable. */
+	 * domain. The only character alternative of an IV011 property
+	 * is general STRING. A length or trim argument may make the
+	 * result nullable. */
 	if (!numeric_only && character_result(expr) && !scalar_is_open_value(expr))
-		return comparison_unbounded_string(expr->left) ? expr : NULL;
+	{
+		const GqlScalarExpr *source = expr->left;
+
+		if (source->kind == GQL_SCALAR_REFERENCE &&
+			source->reference->kind == GQL_EXPR_PROPERTY && source->reference->map_property)
+			return expr;
+		return comparison_unbounded_string(source) ? expr : NULL;
+	}
 	/* §20.22 SR 1. Length has the ID068 declaration even when the
 	 * operand is a dynamic property or evaluates to null. */
 	if (expr->kind == GQL_SCALAR_CHAR_LENGTH || expr->kind == GQL_SCALAR_BYTE_LENGTH)

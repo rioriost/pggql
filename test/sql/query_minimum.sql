@@ -5731,11 +5731,42 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
     ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
-    q := 'MATCH (n:Probe) RETURN (NULL) = UPPER(n.word) AS v';
+    -- The IV011 source contributes only its character alternative to
+    -- these functions even when the property is missing.
+    FOR fixture IN SELECT * FROM (VALUES
+        ('MATCH (n:Probe) ',            'UPPER(n.word)',1),
+        ('MATCH (n:Probe) ',            'LOWER((n).word)',1),
+        ('MATCH (n:Probe) ',            'LEFT((n.word),2)',1),
+        ('MATCH (n:Probe) ',            'RIGHT(n.word,NULL)',1),
+        ('MATCH (n:Probe) ',            'TRIM(n.word)',1),
+        ('MATCH (n:Probe) ',            'NORMALIZE(n.word,NFD)',1),
+        ('MATCH (n:Probe) ',            'LEFT(UPPER(n.word),2)',1),
+        ('MATCH (n:Probe) ',            'UPPER(n.missing)',1),
+        ('MATCH (n:AbsentProbe) ',      'UPPER(n.word)',0),
+        ('OPTIONAL MATCH (n:AbsentProbe) ', 'UPPER(n.word)',1)
+    ) cases(prefix,peer,cardinality) LOOP
+        FOREACH pattern IN ARRAY ARRAY['RETURN (NULL) = %s AS v','RETURN %s = NULL AS v'] LOOP
+            q := fixture.prefix || format(pattern,fixture.peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
+            SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
+            FROM gql.request(q) t(v boolean);
+            ASSERT nrows=nnull AND nrows=fixture.cardinality,q;
+        END LOOP;
+    END LOOP;
+    q := 'MATCH (n:Probe) RETURN CASE NULL WHEN = UPPER(n.word) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v';
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
-    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'',0),q;
-    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
+    ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
+    q := 'MATCH (n:Probe) RETURN NULL=UPPER(n.amount) AS v';
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'numeric property accepted as a character source';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+    END;
     q := $q$RETURN (NULL) = LEFT('bird',-1) AS v$q$;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
     BEGIN
