@@ -2650,6 +2650,44 @@ BEGIN
         'MATCH (n:N) RETURN EXISTS { RETURN COUNT(NULL) AS x } AS v,
          EXISTS { RETURN COUNT(NULL) AS x } AS w') t(v boolean,w boolean));
 END $child_occurrences$;
+-- §§20.7 SR 1 and 4.9.2. The effective CASE and abbreviated forms
+-- agree on row results and primary status. Secondary warning counts
+-- show the two written uses of the selected CASE operand.
+CREATE FUNCTION pg_temp.fixed_match_packing(text,text) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_fixed_match_packing' LANGUAGE C STRICT;
+SET client_min_messages = notice;
+\echo abbreviation and CASE completion on unit fixed packed and empty inputs
+DO $case_abbreviation_occurrences$
+DECLARE
+    operand constant text := 'CASE WHEN TRUE THEN EXISTS { RETURN COUNT(NULL) AS c } ELSE FALSE END';
+    padding constant text := repeat('MATCH (:N {v:1}) ',128);
+    route record;
+    sample record;
+    q text;
+BEGIN
+    FOR route IN SELECT * FROM (VALUES
+        (''::text,1,false),('MATCH (n:N) ',2,false),
+        (padding || 'MATCH (n:N) ',2,true),('MATCH (n:Missing) ',0,false)
+    ) inputs(prefix,cardinality,packed) LOOP
+        FOR sample IN SELECT * FROM (VALUES
+            ('COALESCE(%1$s,FALSE)',true),
+            ('CASE WHEN NOT %1$s IS NULL THEN %1$s ELSE FALSE END',true),
+            ('NULLIF(%1$s,FALSE)',true),
+            ('CASE WHEN %1$s=FALSE THEN NULL ELSE %1$s END',true),
+            ('NULLIF(%1$s,TRUE)',NULL::boolean),
+            ('CASE WHEN %1$s=TRUE THEN NULL ELSE %1$s END',NULL::boolean)
+        ) probes(expression,expected) LOOP
+            q := route.prefix || 'RETURN ' || format(sample.expression,operand) || ' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.fixed_match_packing('ctx25',q)=route.packed,q;
+            ASSERT (SELECT count(*)=route.cardinality AND
+                           (route.cardinality=0 OR bool_and(v IS NOT DISTINCT FROM sample.expected))
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+END $case_abbreviation_occurrences$;
+SET client_min_messages = warning;
 -- §§4.8.2, 19.4 and 20.9. A child query runs for each reached
 -- occurrence, including equal rows in the preceding NEXT result.
 \echo two warnings for equal NEXT input rows

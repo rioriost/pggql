@@ -1847,6 +1847,10 @@ catalog or session close result `00001`. A GQL warning from the request takes
 precedence over `00000` or `00001`, but not over `02000`. Request warnings are sent separately as
 PostgreSQL `WARNING`s (IA002), with the original message and standard English
 status description in `DETAIL`. Warnings from direct SQL calls stay unchanged.
+`NULLIF` and `COALESCE` may reuse the first operand's value in the predicate and
+the selected result. Two written occurrences in a searched `CASE` can therefore
+emit an additional instance of the same warning. The primary completion status
+is the same in this case (§4.9.2 IA002, §4.9.3 UA002, §5.3.2.4, §20.7 SR 1).
 A failed request sends the PostgreSQL error instead of
 a completion notice. The first line of `DETAIL` distinguishes `Result: binding table`,
 `Result: empty binding table`, and `Result: omitted` even if a warning is primary.

@@ -3158,6 +3158,22 @@ fixed_result_query(const char *graph, const char *source)
 	return query;
 }
 
+PG_FUNCTION_INFO_V1(pg_gql_test_fixed_match_packing);
+
+Datum
+pg_gql_test_fixed_match_packing(PG_FUNCTION_ARGS)
+{
+	GqlQuery   *query;
+	bool		packed;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
+							   text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	packed = query->batched_fixed_match;
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(packed);
+}
+
 /* §4.8.4. Check that a selected NULL and a missed prefix exercise
  * the compiled CASE and its separate EXISTS fallback. */
 PG_FUNCTION_INFO_V1(pg_gql_test_scalar_outcome_fallback);
