@@ -6703,6 +6703,8 @@ parse_query_conjunction(GqlParser *parser, List *steps)
 		}
 		else
 		{
+			if (keyword(parser, "DISTINCT"))
+				parser->norder_ref_restrictions++;
 			if (all || keyword(parser, "DISTINCT"))
 				next_token(parser);
 			if (is_union)
@@ -12871,6 +12873,7 @@ aggregate_expression(GqlParser *parser, GqlAggregate aggregate, GqlScalarContext
 {
 	GqlExpr    *expr = palloc0(sizeof(GqlExpr));
 
+	parser->norder_ref_restrictions++;
 	/* §5.3, §20.9 SR 4. The nearest enclosing aggregate suffices.
 	 * Ordinary value-expression boundaries (parentheses, CASE, casts)
 	 * do not reset containment. A horizontal aggregate inside a vertical
@@ -12982,6 +12985,7 @@ parse_group_by(GqlParser *parser, GqlQuery *query)
 
 	if (!keyword(parser, "GROUP"))
 		return;
+	parser->ngroup_clauses++;
 	flag_feature(parser, "GQ15", parser->start);
 	next_token(parser);
 	expect_keyword(parser, "BY");
@@ -14483,6 +14487,8 @@ parse_result_items(GqlParser *parser, GqlQuery *query, bool select)
 
 	expect_keyword(parser, clause);
 	query->distinct = keyword(parser, "DISTINCT");
+	if (query->distinct)
+		parser->norder_ref_restrictions++;
 	if (query->distinct || keyword(parser, "ALL"))
 		next_token(parser);
 	if (parser->token == '*')
@@ -15160,11 +15166,17 @@ parse_return(GqlParser *parser, GqlQuery *query)
 {
 	const char *start = parser->start;
 	GqlQuotedMatchScope scope = {.query = query, .outer = parser->quoted_match_scope};
+	int			restrictions = parser->norder_ref_restrictions;
+	int			groups = parser->ngroup_clauses;
 
 	parser->quoted_match_scope = &scope;
 	parse_result_items(parser, query, false);
 	parser->quoted_match_scope = scope.outer;
 	parse_group_by(parser, query);
+	/* §14.10 SR 4 c i 2 A III uses containment through nested
+	 * procedure bodies. Grouping and duplicate removal remain local. */
+	query->return_order_aliases_only = parser->ngroup_clauses == groups &&
+		parser->norder_ref_restrictions != restrictions;
 	if (query->return_star_position != 0 && query->grouping == GQL_GROUP_EXPLICIT)
 		parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
 					"GQL RETURN * cannot use GROUP BY");

@@ -1348,6 +1348,33 @@ BEGIN
     END;
 END $page_bindings$;
 
+-- §14.10 SR 4 c i 2 A III. A child aggregate or DISTINCT limits the outer ORDER BY heading.
+CREATE FUNCTION pg_temp.check_contained_return_order(text,boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_contained_return_order' LANGUAGE C STRICT;
+DO $contained_return_order$
+DECLARE
+    form record;
+    route record;
+    q text;
+BEGIN
+    FOR form IN SELECT * FROM (VALUES
+        ('RETURN TRUE AS hit',true,true),
+        ('RETURN EXISTS { RETURN ''COUNT(*) DISTINCT GROUP BY'' AS c } AS hit',true,true),
+        ('WHERE EXISTS { RETURN COUNT(*) AS c } RETURN TRUE AS hit',true,true),
+        ('RETURN EXISTS { RETURN COUNT(*) AS c } AS hit',false,true),
+        ('RETURN EXISTS { MATCH (m:Missing) RETURN DISTINCT m AS k } AS hit',false,false),
+        ('RETURN EXISTS { RETURN EXISTS { RETURN COUNT(*) AS c } AS d } AS hit',false,true)
+    ) forms(source,auxiliary,expected) LOOP
+        FOR route IN SELECT * FROM (VALUES ('N',3),('Missing',0)) routes(label,rows) LOOP
+            q := format('MATCH (n:%s) %s ORDER BY hit',route.label,form.source);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'bag')),q;
+            ASSERT pg_temp.check_contained_return_order(q,form.auxiliary),q;
+            ASSERT (SELECT count(*)=route.rows AND count(*) FILTER (WHERE hit=form.expected)=route.rows
+                    FROM gql.request(q) t(hit boolean)),q;
+        END LOOP;
+    END LOOP;
+END $contained_return_order$;
+
 CREATE FUNCTION pg_temp.check_sort_children() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_sort_children' LANGUAGE C;
 
