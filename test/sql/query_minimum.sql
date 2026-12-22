@@ -3068,6 +3068,61 @@ BEGIN
     END LOOP;
 END $shared_exists_conditional_headings$;
 
+-- §14.11 SR 11. Each closed scalar item is typed at its own
+-- occurrence when an adjacent item is supplied by the working record.
+BEGIN;
+DO $shared_exists_mixed_scalar_headings$
+DECLARE
+    route record;
+    form record;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    PERFORM gql.request($gql$INSERT
+        (:Q312Host {word:'ant',code:7})-[:Q312Edge {word:'bee',code:11}]->(:Q312Target)$gql$);
+    FOR route IN SELECT * FROM (VALUES
+        ('MATCH (host:Q312Host) ',1),
+        ('OPTIONAL MATCH (host:Missing) ',1),
+        ('MATCH (host:Missing) ',0),
+        ('MATCH ()-[host:Q312Edge]->() ',1),
+        ('OPTIONAL MATCH ()-[host:Missing]->() ',1),
+        ('MATCH ()-[host:Missing]->() ',0)
+    ) routes(prefix,rows) LOOP
+        FOR form IN SELECT * FROM (VALUES
+            ('host AS z,CASE 1 WHEN 1 THEN 1 ELSE 1/3 END AS a',
+             'host AS y,CASE 2 WHEN 2 THEN 2 ELSE 2/3 END AS b'),
+            ('CASE WHEN 1=1 THEN 1 ELSE 1/3 END AS z,host AS a',
+             'CASE WHEN 2=2 THEN 2 ELSE 2/3 END AS y,host AS b'),
+            ('host.word AS z,NULLIF(1/3,2) AS a',
+             'host.code AS y,NULLIF(2/3,1) AS b'),
+            ($q$host AS z,CASE NULL WHEN IS NULL THEN 1 WHEN 'ant' THEN 1/3 ELSE 2 END AS b,host.word AS a$q$,
+             $q$host AS y,CASE NULL WHEN IS NULL THEN 2 WHEN 'bee' THEN 2/3 ELSE 1 END AS a,host.code AS c$q$)
+        ) forms(items,paired_items) LOOP
+            arms := format('WHEN EXISTS { RETURN %s } THEN FALSE WHEN EXISTS { RETURN %s } THEN TRUE ',
+                           form.items,form.paired_items);
+            q := route.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+            control := route.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
+            ASSERT pg_temp.check_shared_exists_return_sites(q,control,true,true,false),control;
+            ASSERT (SELECT count(*)=route.rows AND count(*) FILTER (WHERE v IS FALSE)=route.rows
+                    FROM gql.request(q) t(v boolean)),control;
+        END LOOP;
+    END LOOP;
+
+    -- A heterogeneous result needs the ordinary tagged projection.
+    -- Keep the representative's declaration and each lexical input.
+    arms := $q$WHEN EXISTS { RETURN host AS z,CASE WHEN TRUE THEN TRUE ELSE 'ant' END AS a } THEN FALSE
+                WHEN EXISTS { RETURN host AS y,CASE WHEN TRUE THEN FALSE ELSE 'bee' END AS b } THEN TRUE $q$;
+    q := 'MATCH (host:Q312Host) RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+    control := 'MATCH (host:Q312Host) RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+    ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q) ORDER BY feature_id)=ARRAY['GV65','GV67'],control;
+    ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q,'ctx25') ORDER BY feature_id)=ARRAY['GV65','GV67'],control;
+    ASSERT pg_temp.check_shared_exists_return_sites(q,control,false,true,false),control;
+    ASSERT (SELECT count(*)=1 AND bool_and(v IS FALSE) FROM gql.request(q) t(v boolean)),control;
+END $shared_exists_mixed_scalar_headings$;
+ROLLBACK;
+
 -- §§4.8.1 and 20.11 SR 3 b). Each shared raw property projection
 -- declares IV011 under its own alias, including on a padded row.
 -- §20.11 SR 3 b). A varying key neither changes the declared
