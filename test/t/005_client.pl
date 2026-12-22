@@ -46,9 +46,9 @@ chomp(my $inc = `pg_config --includedir`);
 chomp(my $lib = `pg_config --libdir`);
 command_ok(['cc', '-Wall', '-Wextra', '-Werror', "-I$inc", "$FindBin::RealBin/../client.c",
             "-L$lib", "-Wl,-rpath,$lib", '-lpq', '-o', $exe], 'build the libpq client');
-command_ok([$exe, $node->connstr('postgres'), '--warning'],
-           'an exception after 01G03 aborts the request and leaves the next outcome clean');
 my ($out, $err);
+ok(run([$exe, $node->connstr('postgres'), '--warning'], '>', \$out, '2>', \$err),
+   'catalog and nested diagnostics reach the client and leave the next outcome clean') or diag($err);
 ok(run([$exe, $node->connstr('postgres')], '>', \$out, '2>', \$err), 'client probe succeeds')
     or diag($err);
 is_deeply([split /\n/, $out], ['deferred failure', 'aborted and recovered', 'access denied',

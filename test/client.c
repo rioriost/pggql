@@ -49,8 +49,10 @@ typedef struct Notices
 {
 	int			warnings;
 	int			truncations;
+	int			eliminations;
 	int			completions;
 	char		code[6];
+	char		detail[128];
 } Notices;
 
 static void
@@ -60,16 +62,22 @@ receive_notice(void *arg, const PGresult *notice)
 	const char *severity = PQresultErrorField(notice, PG_DIAG_SEVERITY_NONLOCALIZED);
 	const char *message = PQresultErrorField(notice, PG_DIAG_MESSAGE_PRIMARY);
 	const char *code = PQresultErrorField(notice, PG_DIAG_SQLSTATE);
+	const char *detail = PQresultErrorField(notice, PG_DIAG_MESSAGE_DETAIL);
 
 	if (severity && strcmp(severity, "WARNING") == 0)
 	{
-		const char *detail = PQresultErrorField(notice, PG_DIAG_MESSAGE_DETAIL);
-
 		if (code && strcmp(code, "01004") == 0)
 		{
 			check(detail && strcmp(detail, "Status: warn: string data, right truncation") == 0,
 				  "missing CAST warning detail");
 			seen->truncations++;
+			return;
+		}
+		if (code && strcmp(code, "01G11") == 0)
+		{
+			check(detail && strcmp(detail, "Status: warn: null value eliminated in set function") == 0,
+				  "missing set-function warning detail");
+			seen->eliminations++;
 			return;
 		}
 		check(code && strcmp(code, "01G03") == 0, "missing graph warning code");
@@ -80,8 +88,12 @@ receive_notice(void *arg, const PGresult *notice)
 	}
 	else if (message && strcmp(message, "GQL request completion") == 0)
 	{
+		size_t		length = detail ? strlen(detail) : sizeof(seen->detail);
+
 		check(code && strlen(code) == 5, "missing completion code");
+		check(length < sizeof(seen->detail), "missing completion detail");
 		memcpy(seen->code, code, sizeof(seen->code));
+		memcpy(seen->detail, detail, length + 1);
 		seen->completions++;
 	}
 }
@@ -129,15 +141,63 @@ request_outcomes(PGconn *conn, Notices *seen)
 	res = execute(conn, "SELECT v FROM gql.request('USE warning_saved MATCH (:Missing) "
 				  "RETURN TRUE AS v') AS t(v boolean)");
 	check(PQntuples(res) == 0 && PQnfields(res) == 1 && PQftype(res, 0) != 0 &&
-		  seen->completions == start + 1 && strcmp(seen->code, "02000") == 0,
+		  seen->completions == start + 1 && strcmp(seen->code, "02000") == 0 &&
+		  strcmp(seen->detail, "Result: empty binding table\nStatus: note: no data") == 0,
 		  "missing typed empty result");
 	carrier = PQftype(res, 0);
 	PQclear(res);
 	res = execute(conn, "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
 	check(PQntuples(res) == 1 && PQnfields(res) == 1 && PQftype(res, 0) == carrier &&
 		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 && seen->completions == start + 2 &&
-		  strcmp(seen->code, "00000") == 0, "wrong typed populated result");
+		  strcmp(seen->code, "00000") == 0 &&
+		  strcmp(seen->detail, "Result: binding table\nStatus: note: successful completion") == 0,
+		  "wrong typed populated result");
 	PQclear(res);
+}
+
+/* §4.9.1. A child warning reaches the submitting client in either
+ * outcome. Its own request has exactly one terminal response. */
+static void
+request_child_outcomes(PGconn *conn, Notices *seen)
+{
+	const char *queries[] = {
+		"SELECT v FROM gql.request('RETURN CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } "
+			"THEN EXISTS { RETURN 1/0 AS x } ELSE FALSE END AS v') AS t(v boolean)",
+		"SELECT v FROM gql.request('RETURN COALESCE(' || "
+			"repeat('NULLIF(EXISTS { RETURN TRUE AS t },TRUE),', 600) || "
+			"'CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } "
+			"THEN EXISTS { RETURN 1/0 AS x } ELSE FALSE END) AS v') AS t(v boolean)"
+	};
+
+	for (size_t i = 0; i < sizeof(queries) / sizeof(queries[0]); i++)
+	{
+		int			completions = seen->completions;
+		int			eliminations = seen->eliminations;
+		PGresult   *res = PQexec(conn, queries[i]);
+		const char *code = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+		const char *detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
+
+		check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
+			  code && strcmp(code, "22012") == 0 && detail &&
+			  strcmp(detail, "Status: error: data exception - division by zero") == 0, PQerrorMessage(conn));
+		check(seen->eliminations == eliminations + 1 && seen->completions == completions &&
+			  PQtransactionStatus(conn) == PQTRANS_IDLE, "wrong diagnostic outcome for failed child");
+		PQclear(res);
+
+		res = execute(conn, "SELECT v FROM gql.request('RETURN EXISTS { RETURN COUNT(NULL) AS w } AS v')"
+					  " AS t(v boolean)");
+		check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0 &&
+			  seen->eliminations == eliminations + 2 && seen->completions == completions + 1 &&
+			  strcmp(seen->code, "01G11") == 0 &&
+			  strcmp(seen->detail, "Result: binding table\nStatus: warn: null value eliminated in set function") == 0,
+			  "wrong diagnostic outcome for successful child");
+		PQclear(res);
+		res = execute(conn, "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+		check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0 &&
+			  seen->eliminations == eliminations + 2 && seen->completions == completions + 2 &&
+			  strcmp(seen->code, "00000") == 0, "child warning carried into a later request");
+		PQclear(res);
+	}
 }
 
 /* §4.9.3. Test the wire order after catalog preflight has succeeded.
@@ -180,17 +240,21 @@ warning_then_error(PGconn *conn)
 		  "warning leaked into the next request");
 	request_outcomes(conn, &seen);
 	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH warning_saved')"));
-	check(seen.warnings == 1 && seen.completions == 4 && strcmp(seen.code, "00001") == 0,
+	check(seen.warnings == 1 && seen.completions == 4 && strcmp(seen.code, "00001") == 0 &&
+		  strcmp(seen.detail, "Result: omitted\nStatus: note: successful completion - omitted result") == 0,
 		  "wrong omitted-result status");
 	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH IF EXISTS warning_missing')"));
-	check(seen.warnings == 2 && seen.completions == 5 && strcmp(seen.code, "01G03") == 0,
+	check(seen.warnings == 2 && seen.completions == 5 && strcmp(seen.code, "01G03") == 0 &&
+		  strcmp(seen.detail, "Result: omitted\nStatus: warn: graph does not exist") == 0,
 		  "missing warning completion on successful request");
 	check(seen.truncations == 0, "unexpected truncation before CAST");
 	res = execute(conn, "SELECT v FROM gql.request('RETURN CAST(''test'' AS STRING(2)) AS v') AS t(v text)");
 	check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "te") == 0 &&
-		  seen.truncations == 1 && seen.completions == 6 && strcmp(seen.code, "01004") == 0,
+		  seen.truncations == 1 && seen.completions == 6 && strcmp(seen.code, "01004") == 0 &&
+		  strcmp(seen.detail, "Result: binding table\nStatus: warn: string data, right truncation") == 0,
 		  "wrong truncated value or warning completion");
 	PQclear(res);
+	request_child_outcomes(conn, &seen);
 	PQfinish(conn);
 }
 

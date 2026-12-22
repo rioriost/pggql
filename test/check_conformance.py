@@ -523,6 +523,9 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(rules[key].verdict, "pass", key)
             self.assertIn("tap/005_client", rules[key].tests.split())
             self.assertIn("query_minimum/host_recovery", rules[key].tests.split())
+        self.assertEqual(rules["4.9.1:D1"].verdict, "pass")
+        self.assertIn("tap/005_client", rules["4.9.1:D1"].tests.split())
+        self.assertEqual(rules["4.9.2:D5"].verdict, "partial")
         for key in ("4.12.6:D4", "4.12.6:D6"):
             self.assertEqual(rules[key].verdict, "pass", key)
             self.assertIn("query_minimum/null_sites", rules[key].tests.split())
