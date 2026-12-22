@@ -5756,6 +5756,7 @@ BEGIN;
 DO $reference_null_sites$
 DECLARE
     fixture record;
+    choice record;
     q text;
     args gql.parameter[];
     result record;
@@ -5866,6 +5867,38 @@ BEGIN
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
             NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
         ASSERT (SELECT v IS FALSE FROM gql.request(q,args) t(v boolean)),q;
+    END LOOP;
+
+    FOR fixture IN SELECT * FROM (VALUES
+        (gql.pack_node_reference('reference_null_open',
+             (SELECT id FROM reference_null_open.nodes WHERE 'Head'=ANY(labels)))::gql.property_scalar,
+         'gql.node_reference'::regtype),
+        (gql.pack_edge_reference('reference_null_open',
+             (SELECT id FROM reference_null_open.edges WHERE label='Link'))::gql.property_scalar,
+         'gql.edge_reference'::regtype)
+    ) AS cases(value,carrier) LOOP
+        args := ARRAY[ROW('p',fixture.value)::gql.parameter,
+                      ROW('q',gql.pack_null_parameter(fixture.carrier))::gql.parameter];
+        FOR choice IN VALUES
+            ('COALESCE($p,$q)',TRUE),
+            ('CASE WHEN $p IS NOT NULL THEN $p ELSE $q END',TRUE),
+            ('CASE FALSE WHEN TRUE THEN $q ELSE $p END',TRUE),
+            ('CASE WHEN FALSE THEN $p END',FALSE),
+            ('NULLIF($p,$p)',FALSE),
+            ('NULLIF($p,$q)',TRUE),
+            ('COALESCE(NULLIF($p,$p),CASE WHEN TRUE THEN $p END)',TRUE)
+        LOOP
+            q := format('RETURN %1$s AS v, (NULL) = (%1$s) AS l, (%1$s) = NULL AS r',
+                        choice.column1);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+            EXECUTE format('SELECT gql.property_scalar_send(v) AS v,l,r
+                            FROM gql.request($1,$2) t(v %s,l boolean,r boolean)',
+                           fixture.carrier)
+                INTO STRICT result USING q,args;
+            ASSERT result.l IS NULL AND result.r IS NULL AND result.v IS NOT DISTINCT FROM
+                CASE WHEN choice.column2 THEN gql.property_scalar_send(fixture.value) END,q;
+        END LOOP;
     END LOOP;
     PERFORM gql.request('SESSION SET GRAPH minimum');
 END $reference_null_sites$;

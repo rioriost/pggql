@@ -5534,6 +5534,70 @@ choice_results(const GqlScalarExpr *expr)
 	return lappend(results, (void *) expr);
 }
 
+/* §§20.4 and 20.7. Combine the declarations supplied by reference
+ * parameters in the result arms, including arms which will not run. */
+static bool
+collect_bound_reference_result(const GqlScalarExpr *expr, Oid *carrier, bool *nullable)
+{
+	if (expr == NULL)
+	{
+		*nullable = true;		/* Implicit ELSE. */
+		return true;
+	}
+	check_stack_depth();
+	if (expr->inlined_let || expr->value_subquery || expr->declared_type ||
+		expr->assignment_test || expr->assignment_bounds || expr->coalesce_removed_null)
+		return false;
+	if (expr->kind == GQL_SCALAR_LITERAL)
+	{
+		const GqlValue *value = &expr->value;
+		Oid			type;
+
+		if (!value->bound_parameter || !value->bound_reference || value->occurrence_sql != NULL)
+			return false;
+		type = element_reference_type(value->bound_type);
+		if (!OidIsValid(type) || (OidIsValid(*carrier) && *carrier != type))
+			return false;
+		*carrier = type;
+		*nullable |= value->bound_isnull;
+		return true;
+	}
+	if (expr->kind == GQL_SCALAR_NULLIF)
+	{
+		*nullable = true;
+		return collect_bound_reference_result(expr->left, carrier, nullable);
+	}
+	if (is_choice(expr))
+	{
+		List	   *arms = choice_results(expr);
+		ListCell   *cell;
+		bool		known;
+
+		foreach(cell, arms)
+		{
+			if (!collect_bound_reference_result(lfirst(cell), carrier, nullable))
+				break;
+		}
+		known = cell == NULL;
+		list_free(arms);
+		return known;
+	}
+	return false;
+}
+
+static GqlValueType *
+bound_reference_choice_type(const GqlScalarExpr *expr)
+{
+	Oid			carrier = InvalidOid;
+	bool		nullable = false;
+
+	if (!conditional_operand(expr) || !expr->request_semantics ||
+		!collect_bound_reference_result(expr, &carrier, &nullable) || !OidIsValid(carrier))
+		return NULL;
+	return gql_value_type(carrier == gql_type_oid("node_reference") ? GQL_TYPED_NODE : GQL_TYPED_EDGE,
+						  nullable);
+}
+
 /* CASE can select a bound element or a scalar in one constructor
  * position. Preserve graph identity alongside each selected element ID.
  * Leave homogeneous element choices on the ordinary reference path. */
@@ -5661,6 +5725,13 @@ expression_descriptor(const GqlScalarExpr *expr)
 		return gql_value_type(GQL_TYPED_NULL, true);
 	if (expr->kind == GQL_SCALAR_LITERAL && expr->value.comparison_null_type)
 		return expr->value.comparison_null_type;
+	if (conditional_operand(expr))
+	{
+		GqlValueType *reference = bound_reference_choice_type(expr);
+
+		if (reference)
+			return reference;
+	}
 	if (expr->request_semantics && character_result(expr))
 	{
 		const GqlScalarExpr *source = expr;
@@ -6651,6 +6722,9 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 		return gql_value_type(expr->comparison_reference_family, true);
 	if (expr->kind == GQL_SCALAR_LITERAL && expr->value.bound_parameter && expr->value.bound_reference)
 		return expression_descriptor(expr);
+	type = bound_reference_choice_type(expr);
+	if (type)
+		return type;
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_PROPERTY)
 		return bindings ? comparison_property_type(bindings, expr->reference) : NULL;
 	if (expr->kind == GQL_SCALAR_PROPERTY && bindings && expr->property_graph != NULL)
@@ -47332,6 +47406,8 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 		return binding_type;
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound)
 	{
+		GqlValueType *reference;
+
 		/* A nested TABLE literal carries the descriptor of its row. The
 		 * projected field is the reference, not the referred-to record. */
 		if (expr->compound->object_family == GQL_TYPED_TABLE && expr->compound->declared_type &&
@@ -47339,6 +47415,9 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 			return gql_binding_table_type(expr->compound->declared_type, false);
 		if (expr->compound->declared_type)
 			return expr->compound->declared_type;
+		reference = bound_reference_choice_type(expr->compound);
+		if (reference)
+			return reference;
 		if (expr->compound->request_semantics && character_result(expr->compound))
 			return expression_descriptor(expr->compound);
 		if (expr->compound->request_semantics && two_valued_predicate(expr->compound))

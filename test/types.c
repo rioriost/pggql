@@ -3481,6 +3481,95 @@ pg_gql_test_optional_next_heading(PG_FUNCTION_ARGS)
 
 static GqlQuery *checked_exists_child(const GqlQuery *parent);
 
+/* Compare the literal's contextual type with the separate RETURN
+ * declaration made from the same parameter result arms. */
+static void
+check_reference_parameter_choices(void)
+{
+	static const struct
+	{
+		const char *peer;
+		bool		nullable;
+	} choices[] = {
+		{"COALESCE($p,$p)", false},
+		{"COALESCE($p,$q)", true},
+		{"COALESCE($q,$p)", true},
+		{"COALESCE($q,$q)", true},
+		{"CASE WHEN TRUE THEN $p ELSE $p END", false},
+		{"CASE FALSE WHEN TRUE THEN $q ELSE $p END", true},
+		{"CASE WHEN FALSE THEN $p END", true},
+		{"NULLIF($p,$q)", true},
+		{"NULLIF($p,$p)", true},
+		{"NULLIF($p,(NULL))", true},
+		{"COALESCE(NULLIF($q,$p),CASE WHEN TRUE THEN $p END)", true}
+	};
+	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE, .entrysize = sizeof(GqlBoundParameter),
+		.hcxt = CurrentMemoryContext};
+	HTAB	   *parameters = hash_create("reference choice parameters", 3, &ctl,
+										 HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+	GqlBoundParameter *material = hash_search(parameters, "p", HASH_ENTER, NULL);
+	GqlBoundParameter *typed = hash_search(parameters, "q", HASH_ENTER, NULL);
+	GqlBoundParameter *untagged = hash_search(parameters, "untagged", HASH_ENTER, NULL);
+	GqlGraphRef working = {.auth_role = GetSessionUserId()};
+	GqlRootInput root = gql_root_input();
+
+	untagged->value = (GqlValue) {0};
+	for (int node = 0; node < 2; node++)
+	{
+		GqlElementReference element = {.system = 1, .database = 1, .graph = 1, .id = 1, .node = node != 0};
+		Oid			carrier = gql_type_oid(node ? "node_reference" : "edge_reference");
+		uint32		family = node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+		GqlQuery   *control;
+		const GqlExpr *comparison;
+
+		material->value = (GqlValue) {.bound_type = carrier, .bound_reference = true,
+			.bound_value = PointerGetDatum(gql_pack_element_reference(&element))};
+		typed->value = (GqlValue) {.bound_type = carrier, .bound_reference = true, .bound_isnull = true};
+		for (int i = 0; i < lengthof(choices); i++)
+		{
+			const char *peer = choices[i].peer;
+			const char *source = psprintf("RETURN %s AS v, (NULL) = (%s) AS l, (%s) = NULL AS r, "
+										  "CASE NULL WHEN = %s THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS c",
+										  peer, peer, peer, peer);
+			GqlQuery   *query = gql_parse_query(source, NULL, parameters, &root);
+			const GqlValueType *result;
+			const GqlScalarExpr *test;
+			const GqlValueType *left;
+			const GqlValueType *right;
+
+			VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+			check_linear_sites(query);
+			result = checked_result_field(query, "v", family, choices[i].nullable, -1);
+			comparison = list_nth(query->projections, 1);
+			left = comparison->compound->left->value.comparison_null_type;
+			comparison = list_nth(query->projections, 2);
+			right = comparison->compound->right->value.comparison_null_type;
+			VERIFY(left && right && left->nullable && right->nullable);
+			VERIFY(gql_type_precedence(left, gql_type_variant(unconstify(GqlValueType *, result), true)) == 0);
+			VERIFY(gql_type_precedence(left, right) == 0);
+			comparison = list_nth(query->projections, 3);
+			test = comparison->compound;
+			VERIFY(test->kind == GQL_SCALAR_SIMPLE_CASE);
+			left = test->left->value.comparison_null_type;
+			VERIFY(left && left->family == family && left->nullable);
+			VERIFY(test->right->otherwise->left->right->value.comparison_null_type == left);
+		}
+		control = gql_parse_query("RETURN (NULL) = COALESCE($p,$untagged) AS v, "
+								  "(NULL) = NULLIF((NULL),$p) AS w", NULL, parameters, &root);
+		VERIFY(gql_plan_query(control, &working, NULL, false, false, false, false, false, false, NULL));
+		comparison = linitial(control->projections);
+		VERIFY(!comparison->compound->left->value.comparison_null_type);
+		comparison = lsecond(control->projections);
+		VERIFY(!comparison->compound->left->value.comparison_null_type);
+		VERIFY(comparison->compound->right->kind == GQL_SCALAR_NULLIF);
+		{
+			const GqlValueType *inner = comparison->compound->right->left->value.comparison_null_type;
+
+			VERIFY(inner && inner->family == family && inner->nullable);
+		}
+	}
+}
+
 /* §20.4 SR 3. Use the request dictionary and check the descriptor before
  * SQL delivery widens the value or erases a typed NULL's family. */
 static void
@@ -3869,6 +3958,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	check_parameter_sites();
+	check_reference_parameter_choices();
 	check_implicit_property_order();
 	q = working_query("RETURN SESSION_USER AS u,TRUE AS b,(UNKNOWN) AS z,NULL AS d,"
 					  "(TRUE AND FALSE) AS x,NOT (FALSE IS TRUE) AS y,'a''b' AS s");
