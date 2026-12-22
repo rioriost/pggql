@@ -7394,8 +7394,8 @@ pg_gql_test_shared_exists_projection_sites(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
-/* §14.11 SR 11. A fixed reference and a scalar literal keep their
- * declarations at their lexical RETURN ordinals. */
+/* §14.11 SR 11. Shared items keep their declared types at the
+ * lexical RETURN ordinals. */
 PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_mixed_projection);
 
 Datum
@@ -7403,8 +7403,8 @@ pg_gql_test_shared_exists_mixed_projection(PG_FUNCTION_ARGS)
 {
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
-	bool		literal = PG_GETARG_BOOL(2);
-	bool		record_only = PG_GETARG_BOOL(3);
+	bool		headings = PG_GETARG_BOOL(2);
+	bool		records = PG_GETARG_BOOL(3);
 	GqlGraphRef working;
 	GqlQuery   *query;
 	List	   *occurrences;
@@ -7434,13 +7434,14 @@ pg_gql_test_shared_exists_mixed_projection(PG_FUNCTION_ARGS)
 		ListCell   *column;
 		ListCell   *independent_column;
 
-		VERIFY(expected && wanted_record && !control->exists_run && list_length(child->projections) == 2);
+		VERIFY(expected && wanted_record && !control->exists_run);
+		VERIFY(list_length(child->projections) == list_length(control->exists_match->projections));
 		if (index)
 			VERIFY(((const GqlExpr *) linitial(child->projections))->kind == GQL_EXPR_VARIABLE ||
 				   ((const GqlExpr *) lsecond(child->projections))->kind == GQL_EXPR_VARIABLE);
 		if (!sites)
 		{
-			if (record_only)
+			if (records)
 			{
 				VERIFY(record == child->program_input.record);
 				VERIFY(gql_unit_child_input(&child->program_input));
@@ -7455,7 +7456,7 @@ pg_gql_test_shared_exists_mixed_projection(PG_FUNCTION_ARGS)
 		VERIFY(gql_returns_working_table(&sites->composite));
 		VERIFY(!gql_type_precedence(record, wanted_record));
 		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
-		VERIFY(list_length(sites->projection.output.preferred) == 2 && list_length(expected->projection.output.preferred) == 2);
+		VERIFY(list_length(sites->projection.output.preferred) == list_length(expected->projection.output.preferred));
 		forboth(column, sites->projection.output.preferred, independent_column, expected->projection.output.preferred)
 		{
 			const GqlTypeField *actual = lfirst(column);
@@ -7464,7 +7465,7 @@ pg_gql_test_shared_exists_mixed_projection(PG_FUNCTION_ARGS)
 			VERIFY(!strcmp(actual->name, wanted->name) && !gql_type_precedence(actual->type, wanted->type));
 		}
 	}
-	VERIFY(present == (literal ? 180 : 1));
+	VERIFY(present == (headings ? 180 : 1));
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

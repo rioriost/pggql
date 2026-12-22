@@ -2849,10 +2849,8 @@ BEGIN
 END $shared_exists_unit_reference_sites$;
 ROLLBACK;
 
--- §14.11 SR 11. Shared unit projections preserve the fixed
--- reference and literal declarations at their own ordinals.
--- §§14.1 SR 2 and 14.11 SR 13 restore the record even when
--- the mixed property's result declaration is unavailable.
+-- §14.11 SR 11. A shared unit keeps its own aliases and declared
+-- types for fixed references, properties and literals.
 CREATE FUNCTION pg_temp.check_shared_exists_mixed_projection(text,text,boolean,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_mixed_projection' LANGUAGE C STRICT;
 BEGIN;
@@ -2865,7 +2863,7 @@ DECLARE
     control text;
     detail text;
 BEGIN
-    PERFORM gql.request('INSERT (:Q299Source{word:''ant''})-[:Q299Link{word:''bee''}]->(:Q299Target)');
+    PERFORM gql.request('INSERT (:Q299Source{word:''ant'',code:17})-[:Q299Link{word:''bee'',code:42}]->(:Q299Target)');
     FOR p IN SELECT * FROM (VALUES
         ('MATCH (host:Q299Source) ',1),
         ('OPTIONAL MATCH (host:Q299Source) ',1),
@@ -2881,15 +2879,19 @@ BEGIN
             ('FALSE AS z,host AS a','TRUE AS y,host AS b',true),
             ('host AS z,''ant'' AS a','host AS y,''bee'' AS b',true),
             ('UNKNOWN AS z,host AS a','UNKNOWN AS y,host AS b',true),
-            ('host AS z,host.word AS a','host AS y,host.word AS b',false),
-            ('host AS z,host.word AS a','host AS y,host.missing AS b',false)
-        ) AS projections(first_items,second_items,literal) LOOP
+            ('host AS z,host.word AS a','host AS y,host.word AS b',true),
+            ('host AS z,host.word AS a','host AS y,host.missing AS b',true),
+            ('host.word AS z,host AS a','host.missing AS y,host AS b',true),
+            ('host AS z,host.word AS a,host.code AS k,17 AS i',
+             'host AS y,host.code AS b,host.word AS j,42 AS m',true),
+            ('host AS z,host.word IS NULL AS a','host AS y,host.missing IS NULL AS b',false)
+        ) AS projections(first_items,second_items,headings) LOOP
             arms := format('WHEN EXISTS { RETURN %s } THEN FALSE WHEN EXISTS { RETURN %s } THEN TRUE ',
                            form.first_items,form.second_items);
             q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
             control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
-            ASSERT pg_temp.check_shared_exists_mixed_projection(q,control,form.literal,true),control;
+            ASSERT pg_temp.check_shared_exists_mixed_projection(q,control,form.headings,true),control;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
                     FROM gql.request(q) t(v boolean)),control;
         END LOOP;
@@ -2921,8 +2923,8 @@ ROLLBACK;
 
 -- §§4.8.1 and 20.11 SR 3 b). Each shared raw property projection
 -- declares IV011 under its own alias, including on a padded row.
--- §14.1 SR 2 preserves the record even when different keys share
--- a representative and only its result table has a declaration.
+-- §20.11 SR 3 b). A varying key neither changes the declared
+-- result domain nor changes the fixed owner's declaration.
 BEGIN;
 DO $shared_exists_unit_property_sites$
 DECLARE
@@ -2948,7 +2950,7 @@ BEGIN
                 FROM gql.request(p.prefix || 'RETURN host.word AS v') t(v gql.property_scalar)),p.prefix;
         FOR form IN SELECT * FROM (VALUES
             ('word','word','b',180),('word','word','a',180),
-            ('missing','missing','b',180),('word','missing','b',1)
+            ('missing','missing','b',180),('word','missing','b',180)
         ) AS properties(first_key,second_key,second_alias,sites) LOOP
             arms := format('WHEN EXISTS { RETURN host.%s AS a } THEN FALSE WHEN EXISTS { RETURN host.%s AS %s } THEN TRUE ',
                            form.first_key,form.second_key,form.second_alias);
