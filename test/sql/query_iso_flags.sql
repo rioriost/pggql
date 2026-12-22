@@ -666,6 +666,7 @@ DECLARE
     parent_match constant text := 'MATCH (a:FlagProbe)-[e:Arc]->(b) ';
     query text;
     key_position integer;
+    without_graph record;
 BEGIN
     PERFORM gql.request('CREATE GRAPH flag_order_open ANY');
     PERFORM gql.request('CREATE GRAPH flag_order_closed { (:FlagProbe {word STRING}) }');
@@ -716,6 +717,45 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id FROM gql.flag(query,'flag_order_open')) =
         ARRAY(SELECT feature_id FROM gql.flag(query)),query;
     ASSERT EXISTS (SELECT FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GQ01');
+
+    -- §14.10 SR4(c). A terminal property key uses the projected owner
+    -- if present. GA04 is independent of the key's other feature flags.
+    FOREACH query IN ARRAY ARRAY[
+        'MATCH (n:FlagProbe) RETURN n AS x ORDER BY n.word',
+        'MATCH (n:FlagProbe) RETURN n AS x ORDER BY x.word',
+        'MATCH (n:FlagProbe) RETURN n AS x ORDER BY (x.word)',
+        'MATCH (n:FlagProbe) RETURN n AS x ORDER BY (x).word',
+        'MATCH (n:FlagProbe) RETURN n AS x ORDER BY (COALESCE(x,x)).word',
+        'MATCH (n:FlagProbe) RETURN n AS x ORDER BY (CASE WHEN TRUE THEN x ELSE x END).word',
+        'MATCH (n:Absent) RETURN DISTINCT n AS x ORDER BY (x).word',
+        'MATCH (n:FlagProbe) RETURN DISTINCT * ORDER BY (n).word',
+        parent_match || 'RETURN e AS x ORDER BY (x).word',
+        'OPTIONAL MATCH (n:Absent) RETURN n AS x ORDER BY (x).word'
+    ] LOOP
+        key_position := strpos(query,'ORDER BY ') + length('ORDER BY ');
+        SELECT array_agg(feature_id ORDER BY feature_id,character_position) AS features,
+               array_agg(character_position ORDER BY feature_id,character_position) AS positions
+        INTO without_graph FROM gql.flag(query);
+        ASSERT EXISTS (SELECT FROM gql.flag(query) WHERE feature_id = 'GQ14'),query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04')
+            = ARRAY[key_position],query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_legacy') WHERE feature_id = 'GA04')
+            = ARRAY[key_position],query;
+        ASSERT (SELECT array_agg(feature_id ORDER BY feature_id,character_position) = without_graph.features
+                       AND array_agg(character_position ORDER BY feature_id,character_position) = without_graph.positions
+                FROM gql.flag(query,'flag_order_open') WHERE feature_id <> 'GA04'),query;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(query,'flag_order_closed') WHERE feature_id = 'GA04'),query;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(query,NULL::text) WHERE feature_id = 'GA04'),query;
+    END LOOP;
+
+    FOREACH query IN ARRAY ARRAY[
+        'MATCH (n:FlagProbe) RETURN n AS x ORDER BY CAST((x).word AS STRING)',
+        'MATCH (n:FlagProbe) RETURN DISTINCT n AS x ORDER BY n.word',
+        'MATCH (n:FlagProbe) RETURN RECORD {word:''ant''} AS n ORDER BY (n).word',
+        'USE flag_order_closed MATCH (n:FlagProbe) RETURN n AS x ORDER BY (x).word'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04'),query;
+    END LOOP;
 
     BEGIN
         PERFORM FROM gql.flag(direct,'');

@@ -2263,6 +2263,7 @@ CREATE FUNCTION pg_temp.check_value_expression_types() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_value_expression_types' LANGUAGE C;
 DO $value_expression_types$
 DECLARE
+    child_case record;
     q text := 'RETURN NULL IS NULL AS a, (NULL = TRUE) IS UNKNOWN AS b,
         (CASE WHEN TRUE THEN NULL ELSE FALSE END) IS NULL AS c';
 BEGIN
@@ -2295,6 +2296,17 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.request(
         'MATCH (n:N) WHERE FALSE RETURN NULL AS absent,
          CASE WHEN FALSE THEN NULL WHEN TRUE THEN FALSE END AS branch') t(absent boolean,branch boolean));
+
+    FOR child_case IN SELECT * FROM (VALUES
+        ('MATCH (n) ', true),
+        ('MATCH (n)-[:Missing]->(m:N) ', false),
+        ('OPTIONAL MATCH (n)-[:Missing]->(m:N) ', true)
+    ) AS cases(pattern, hit) LOOP
+        q := 'MATCH (n:N) RETURN EXISTS { ' || child_case.pattern || 'RETURN MIN(NULL) AS c } AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT count(*)=2 AND bool_and(v IS NOT DISTINCT FROM child_case.hit)
+            FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
 END $value_expression_types$;
 
 CREATE FUNCTION pg_temp.check_predicate_inheritance() RETURNS boolean

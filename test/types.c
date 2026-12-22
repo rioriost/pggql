@@ -6219,6 +6219,8 @@ Datum
 pg_gql_test_value_expression_types(PG_FUNCTION_ARGS pg_attribute_unused())
 {
 	GqlQuery   *query;
+	GqlQuery   *child;
+	const GqlExpr *minimum;
 	const GqlValueType *list;
 	const GqlValueType *record;
 	const GqlValueType *table;
@@ -6269,6 +6271,19 @@ pg_gql_test_value_expression_types(PG_FUNCTION_ARGS pg_attribute_unused())
 	checked_result_field(query, "expanded", GQL_TYPED_BOOL, true, -1);
 	checked_result_field(query, "both_material", GQL_TYPED_BOOL, false, -1);
 	checked_result_field(query, "contextual_null", GQL_TYPED_BOOL, true, -1);
+
+	/* §§4.8.1 and 20.9. The defaulted aggregate operand and the
+	 * nullable child column survive a null-complemented MATCH. */
+	query = fixed_result_query("ctx25", "MATCH (n:N) RETURN EXISTS { "
+							   "OPTIONAL MATCH (n)-[:Missing]->(m:N) RETURN MIN(NULL) AS c } AS hit");
+	child = checked_exists_child(query);
+	minimum = linitial(child->projections);
+	VERIFY(gql_is_vertical_aggregate(minimum) && minimum->aggregate == GQL_AGG_MIN);
+	VERIFY(minimum->operand && minimum->operand->kind == GQL_EXPR_COMPOUND);
+	VERIFY(minimum->operand->compound->kind == GQL_SCALAR_LITERAL);
+	VERIFY(minimum->operand->compound->default_null_type);
+	checked_result_field(child, "c", GQL_TYPED_BOOL, true, -1);
+	checked_result_field(query, "hit", GQL_TYPED_BOOL, false, -1);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

@@ -13227,7 +13227,8 @@ flag_has_initial_graph(const GqlParser *parser, const GqlQuery *query, bool aggr
 
 /* IV011 includes BOOL and STRING for an ambient open element.
  * OPTIONAL MATCH can supply a null reference without changing
- * that declared property domain (§20.11 SR 3 b, GR 3 a). */
+ * that declared property domain (§20.11 SR 3 b, GR 3 a).
+ * A terminal key can reach the same element through a RETURN alias. */
 static uint32
 flag_ambient_element_family(GqlSortScope scope, const char *name)
 {
@@ -13235,7 +13236,7 @@ flag_ambient_element_family(GqlSortScope scope, const char *name)
 	const GqlFlagBindingScope *clause = scope.parser->flag_scope.clause;
 	uint32		family;
 
-	if (!scope.ambient_open || scope.projected || scope.query != scope.parser->graph_flag_query)
+	if (!scope.ambient_open || scope.query != scope.parser->graph_flag_query)
 		return 0;
 	if (clause && clause->query == scope.query && clause->end == 0)
 	{
@@ -13307,7 +13308,7 @@ flag_ambient_property_operand(const GqlScalarExpr *expr, GqlSortScope scope)
 		return false;
 	if (expr->kind == GQL_SCALAR_REFERENCE)
 		return flag_ambient_property_reference(expr->reference, scope);
-	return expr->kind == GQL_SCALAR_PROPERTY && !scope.projected &&
+	return expr->kind == GQL_SCALAR_PROPERTY &&
 		flag_ambient_element_arms(expr->left, scope, &element) && element != 0;
 }
 
@@ -13537,7 +13538,10 @@ flag_sort_binding(GqlSortScope scope, const char *name, const GqlPattern **sourc
 					break;
 				}
 			}
-			if (scope.projected && !local && !q->return_star_position)
+			/* A terminal DISTINCT property key can only use a published
+			 * owner. Do not recover a hidden input when tracing provenance. */
+			if (scope.projected && !q->return_star_position &&
+				(!local || (q->distinct && source)))
 				return 0;
 			if (scope.projected && local)
 			{
