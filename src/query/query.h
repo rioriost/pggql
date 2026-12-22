@@ -1754,6 +1754,7 @@ typedef struct GqlQuery
 	bool		is_select;
 	bool		select_without_from;	/* NEXT can still supply a working table. */
 	bool		distinct;
+	bool		return_order_aliases_only; /* Written containment under §14.10 SR 4. */
 	bool		has_path_selection;
 	bool		quantified;
 	bool		repeated;

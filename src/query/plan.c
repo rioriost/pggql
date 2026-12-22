@@ -48927,6 +48927,7 @@ order_columns(const GqlQuery *query, const GqlWorkingTypes *input, List *visible
 	List	   *hidden = NIL;
 	ListCell   *cell;
 	int			id = 0;
+	bool		aliases_only = query->return_order_aliases_only && query->result_page.order_by != NIL;
 
 	foreach(cell, query->result_page.order_by)
 	{
@@ -48934,6 +48935,9 @@ order_columns(const GqlQuery *query, const GqlWorkingTypes *input, List *visible
 		const GqlExpr *expr;
 		char	   *name;
 
+		if (aliases_only)
+			aliases_only = key->expr->kind == GQL_EXPR_VARIABLE && key->expr->variable &&
+						   gql_closed_field_type(names, key->expr->variable);
 		if (!key->contains_aggregate)
 			continue;
 		name = next_order_column_name(names, available, &id);
@@ -48963,7 +48967,7 @@ order_columns(const GqlQuery *query, const GqlWorkingTypes *input, List *visible
 		}
 		available = gql_filter_record_type(available, gql_record_type(keys, false), true);
 	}
-	else if (query->distinct || query->grouping != GQL_GROUP_NONE || has_return_aggregate(query))
+	else if (query->distinct || query->grouping != GQL_GROUP_NONE || has_return_aggregate(query) || aliases_only)
 		return hidden;
 	if (!gql_disjoint_record_types(available, names))
 		available = gql_filter_record_type(available, names, false);

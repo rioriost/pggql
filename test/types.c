@@ -7012,6 +7012,42 @@ pg_gql_test_page_bindings(PG_FUNCTION_ARGS pg_attribute_unused())
 	PG_RETURN_BOOL(true);
 }
 
+PG_FUNCTION_INFO_V1(pg_gql_test_contained_return_order);
+
+Datum
+pg_gql_test_contained_return_order(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		auxiliary = PG_GETARG_BOOL(1);
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlQueryPlan *plan;
+	const GqlPageSites *site;
+	const GqlValueType *input;
+	const GqlValueType *result;
+	const GqlValueType *hit;
+	const GqlValueType *node;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("bag", false, GetSessionUserId());
+	query = parse_test_request(source);
+	plan = gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL);
+	VERIFY(plan && query->sites && gql_linear_sites_match(query->sites));
+	site = check_bound_page(&query->result_page,
+							plan->projected_order ? plan->projected_order : query->result_page.order_by,
+							auxiliary ? 2 : 1, 0, false);
+	VERIFY(site->input.table == query->sites->projection.output.table);
+	input = site->input.table->element;
+	result = query->sites->primitive.result->element;
+	hit = gql_closed_field_type(input, "hit");
+	node = gql_closed_field_type(input, "n");
+	VERIFY(hit && hit->family == GQL_TYPED_BOOL);
+	VERIFY(auxiliary ? node && node->family == GQL_TYPED_NODE && !node->nullable : node == NULL);
+	VERIFY(list_length(result->fields) == 1 && gql_closed_field_type(result, "hit") == hit);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_sort_children);
 
 Datum

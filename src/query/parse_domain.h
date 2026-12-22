@@ -123,6 +123,8 @@ typedef struct GqlParser
 	int			nscalar_terms;
 	int			nresult_terms;
 	int			nexists;
+	int			norder_ref_restrictions;	/* Written DISTINCT and aggregate occurrences. */
+	int			ngroup_clauses;	/* Written GROUP BY occurrences. */
 	bool		write_uses_match;
 	bool		where_truth_test;
 	bool		match_property_map;
