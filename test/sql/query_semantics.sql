@@ -2246,6 +2246,61 @@ BEGIN
 END $predicate_signed_null_equality$;
 ROLLBACK;
 
+-- §§19.3, 20.21 SR 3, 21.2 SR 67 and 22.13–22.14. Inequality
+-- and ordering also leave two untyped NULL operands without a numeric type.
+BEGIN;
+DO $signed_null_comparison_operators$
+DECLARE
+    fixture record;
+    operands record;
+    op text;
+    detail text;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH signed_operator_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH signed_operator_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('RETURN %s AS v',ARRAY[NULL]::boolean[]),
+        ('MATCH (p:Probe) WHERE %s RETURN TRUE AS v',ARRAY[]::boolean[]),
+        ('MATCH (p:Absent) WHERE %s RETURN TRUE AS v',ARRAY[]::boolean[]),
+        ('RETURN CASE WHEN %s THEN TRUE ELSE FALSE END AS v',ARRAY[false]),
+        ('MATCH (p:Probe) RETURN CASE WHEN TRUE THEN TRUE WHEN %s THEN FALSE ELSE FALSE END AS v',ARRAY[true])
+    ) AS sites(template,expected) LOOP
+        FOREACH op IN ARRAY ARRAY['<>','<','<=','>','>='] LOOP
+            FOR operands IN SELECT * FROM (VALUES
+                ('(-NULL)','(+NULL)',true,ARRAY[]::text[]),
+                ('(-NULL)','(NULL)',true,ARRAY[]::text[]),
+                ('(NULL)','(+NULL)',true,ARRAY[]::text[]),
+                ('(-UNKNOWN)','(NULL)',true,ARRAY[]::text[]),
+                ('NULL','NULL',false,ARRAY[]::text[]),
+                ('(-NULL)','1e0',false,ARRAY[]::text[]),
+                ('(-CAST(NULL AS INTEGER))','(NULL)',false,ARRAY['GA05'])
+            ) AS inputs(lhs,rhs,reject,flags) LOOP
+                q := format(fixture.template, format('%s %s %s',operands.lhs,op,operands.rhs));
+                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = operands.flags
+                    AND ARRAY(SELECT feature_id FROM gql.flag(q,'signed_operator_probe')
+                              ORDER BY feature_id) = operands.flags,q;
+                IF operands.reject THEN
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(v boolean);
+                        RAISE EXCEPTION 'accepted a signed NULL without a typed comparison operand in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                            AND detail = 'Status: error: syntax error or access rule violation',q;
+                    END;
+                ELSE
+                    ASSERT ARRAY(SELECT v FROM gql.request(q) t(v boolean))
+                        IS NOT DISTINCT FROM fixture.expected,q;
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $signed_null_comparison_operators$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;
