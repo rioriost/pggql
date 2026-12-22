@@ -48633,16 +48633,18 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 			return expression_descriptor(expr->compound);
 		if (expr->compound->request_semantics && two_valued_predicate(expr->compound))
 			return gql_value_type(GQL_TYPED_BOOL, false);
-		/* §20.7 SR 5. Use the same result-arm analysis as for numbers.
-		 * A Boolean or character carrier alone loses nullability. Element
-		 * images need their reference family even with an implicit ELSE. */
+		/* §20.7 SR 1 b) and SR 5. The image carrier identifies the
+		 * reference family. NULLIF can introduce NULL even with a
+		 * material first operand. */
+		if (expr->compound->request_semantics && conditional_operand(expr->compound) &&
+			expr->type >= FirstNormalObjectId &&
+			(family = element_image_family(expr->type)) != 0)
+			return gql_value_type(family, !material_element_result(expr->compound, row, family));
+		/* A Boolean or character carrier alone loses nullability. */
 		if (expr->compound->request_semantics && is_choice(expr->compound))
 		{
 			Oid			carrier = scalar_natural_type(expr->compound);
 
-			if (expr->type >= FirstNormalObjectId &&
-				(family = element_image_family(expr->type)) != 0)
-				return gql_value_type(family, !material_element_result(expr->compound, row, family));
 			if (carrier == BOOLOID || carrier == TEXTOID ||
 				(gql_carrier_family(carrier) & GQL_TYPED_TEMPORAL) ||
 				scalar_is_framed_string(expr->compound))

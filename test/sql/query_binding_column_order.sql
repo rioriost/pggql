@@ -246,6 +246,62 @@ BEGIN
 END $reference_choice_nullability$;
 SELECT 'fixed reference nullability checked';
 
+CREATE FUNCTION pg_temp.check_nullable_element_heading(text,text,text,text) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_nullable_element_heading' LANGUAGE C STRICT;
+
+-- §20.7 SR 1 b) and SR 5. NULLIF on an element binding has the
+-- same nullable reference type and values as its searched CASE.
+DO $element_nullif_heading$
+DECLARE
+    projections constant text := $gql$ RETURN
+        NULLIF(m,n) AS node_nullif,
+        CASE WHEN m=n THEN NULL ELSE m END AS node_case,
+        NULLIF(e,f) AS edge_nullif,
+        CASE WHEN e=f THEN NULL ELSE e END AS edge_case,
+        NULLIF(e,e) AS same_edge_nullif,
+        CASE WHEN e=e THEN NULL ELSE e END AS same_edge_case$gql$;
+    fixture record;
+    adapter record;
+    actual record;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH element_nullif ANY');
+    PERFORM gql.request('SESSION SET GRAPH element_nullif');
+    PERFORM gql.request('INSERT (a:Origin)-[:Link]->(b:Target),(a)-[:Link]->(a),
+        (b)-[:Marker]->(:Tail),(a)-[:Marker]->(:Tail)');
+    PERFORM gql.request('INSERT (:Origin)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('MATCH (n:Origin)-[e:Link]->(m)-[f:Marker]->(p)',2,1,2),
+        ('MATCH (n:Origin) OPTIONAL MATCH (n)-[e:Link]->(m)-[f:Marker]->(p)',3,1,2),
+        ('MATCH (n:AbsentOrigin)-[e:Link]->(m)-[f:Marker]->(p)',0,0,0)
+    ) AS cases(prefix,total,node_values,edge_values) LOOP
+        q := fixture.prefix || projections;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+            AND NOT EXISTS (SELECT FROM gql.flag(q,'element_nullif')),q;
+        ASSERT pg_temp.check_nullable_element_heading('element_nullif',q,'inferred','NNEEEE'),q;
+        FOR adapter IN SELECT * FROM (VALUES
+            ('images','gql.typed_node_value','gql.typed_edge_value'),
+            ('references','gql.node_reference','gql.edge_reference')
+        ) AS layouts(name,node_type,edge_type) LOOP
+            ASSERT pg_temp.check_nullable_element_heading('element_nullif',q,adapter.name,'NNEEEE'),q;
+            EXECUTE format($sql$
+                SELECT count(*) AS total, count(node_nullif) AS node_values,
+                       count(edge_nullif) AS edge_values, count(same_edge_nullif) AS same_edge_values,
+                       coalesce(bool_and(node_nullif::text IS NOT DISTINCT FROM node_case::text
+                           AND edge_nullif::text IS NOT DISTINCT FROM edge_case::text
+                           AND same_edge_nullif::text IS NOT DISTINCT FROM same_edge_case::text),TRUE)
+                           AS agrees
+                FROM gql.request(%1$L) t(node_nullif %2$s,node_case %2$s,
+                    edge_nullif %3$s,edge_case %3$s,same_edge_nullif %3$s,same_edge_case %3$s)
+            $sql$,q,adapter.node_type,adapter.edge_type) INTO STRICT actual;
+            ASSERT actual.total=fixture.total AND actual.node_values=fixture.node_values
+                AND actual.edge_values=fixture.edge_values AND actual.same_edge_values=0 AND actual.agrees,q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('DROP GRAPH element_nullif SESSION CLOSE');
+END $element_nullif_heading$;
+SELECT 'fixed element NULLIF heading checked';
+
 CREATE FUNCTION pg_temp.check_child_return_heading(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_child_return_heading' LANGUAGE C STRICT;
 CREATE FUNCTION pg_temp.check_count_sibling_heading(text,text) RETURNS boolean

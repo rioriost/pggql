@@ -3659,6 +3659,64 @@ pg_gql_test_reference_choice_nullability(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* Inspect nullable NODE and EDGE columns before SQL adaptation, with
+ * an inferred, image or reference tuple descriptor. */
+PG_FUNCTION_INFO_V1(pg_gql_test_nullable_element_heading);
+
+Datum
+pg_gql_test_nullable_element_heading(PG_FUNCTION_ARGS)
+{
+	const char *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	const char *layout = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	const char *families = text_to_cstring(PG_GETARG_TEXT_PP(3));
+	bool		inferred = !strcmp(layout, "inferred");
+	bool		references = !strcmp(layout, "references");
+	TupleDesc	result = NULL;
+	GqlGraphRef working;
+	GqlQuery   *query;
+	ListCell   *cell;
+	Oid			node;
+	Oid			edge;
+
+	VERIFY(inferred || references || !strcmp(layout, "images"));
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph(graph, false, GetSessionUserId());
+	VERIFY(working.typed_properties && OidIsValid(working.reference_graph));
+	query = parse_test_request(source);
+	VERIFY(strlen(families) == (size_t) list_length(query->projections));
+	node = gql_type_oid(references ? "node_reference" : "typed_node_value");
+	edge = gql_type_oid(references ? "edge_reference" : "typed_edge_value");
+	if (!inferred)
+	{
+		result = CreateTemplateTupleDesc(list_length(query->projections));
+		foreach(cell, query->projections)
+		{
+			const GqlExpr *expr = lfirst(cell);
+			int			index = foreach_current_index(cell);
+
+			TupleDescInitEntry(result, index + 1, expr->alias,
+							   families[index] == 'N' ? node : edge, -1, 0);
+		}
+	}
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, result));
+	check_linear_sites(query);
+	VERIFY(gql_returns_working_table(&query->sites->composite));
+	foreach(cell, query->projections)
+	{
+		const GqlExpr *expr = lfirst(cell);
+		char		family = families[foreach_current_index(cell)];
+
+		VERIFY(family == 'N' || family == 'E');
+		VERIFY(expr->type == (family == 'N' ? node : edge));
+		checked_result_field(query, expr->alias, family == 'N' ? GQL_TYPED_NODE : GQL_TYPED_EDGE, true, -1);
+	}
+	if (result)
+		FreeTupleDesc(result);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §4.13.3 D2. Check the closed RETURN row before and after a
  * mandatory rebind of the optional edge and destination. */
 PG_FUNCTION_INFO_V1(pg_gql_test_optional_element_row);

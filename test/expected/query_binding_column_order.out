@@ -6,6 +6,7 @@ fixed RETURN nullability checked
 fixed STRING nullability checked
 optional MATCH row membership checked
 fixed reference nullability checked
+fixed element NULLIF heading checked
 child RETURN heading checked
 fixed RETURN row membership checked
 fixed value expression types checked
