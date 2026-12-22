@@ -2663,7 +2663,8 @@ DROP FUNCTION pg_temp.check_shared_bound_parameter_sites(text,text,text,gql.para
 
 -- §§4.8.1, 14.4 and 14.11. Each shared MATCH keeps its own local
 -- variable and RETURN alias even if the child table has no rows.
-CREATE FUNCTION pg_temp.check_shared_exists_projection_sites(text,text,boolean,integer DEFAULT 1,integer DEFAULT 180) RETURNS boolean
+CREATE FUNCTION pg_temp.check_shared_exists_projection_sites(text,text,boolean,
+    integer DEFAULT 1,integer DEFAULT 180,boolean DEFAULT true) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_projection_sites' LANGUAGE C STRICT;
 DO $shared_exists_match_sites$
 DECLARE
@@ -2850,6 +2851,8 @@ ROLLBACK;
 
 -- §§4.8.1 and 20.11 SR 3 b). Each shared raw property projection
 -- declares IV011 under its own alias, including on a padded row.
+-- §14.1 SR 2 preserves the record even when different keys share
+-- a representative and only its result table has a declaration.
 BEGIN;
 DO $shared_exists_unit_property_sites$
 DECLARE
@@ -2888,6 +2891,14 @@ BEGIN
                     FROM gql.request(q) t(v boolean)),p.prefix;
         END LOOP;
     END LOOP;
+    arms := 'WHEN EXISTS { USE CURRENT_GRAPH RETURN host.word AS a } THEN FALSE ' ||
+            'WHEN EXISTS { USE CURRENT_GRAPH RETURN host.word AS b } THEN TRUE ';
+    q := 'MATCH (host:Q292Source) RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+    control := 'MATCH (host:Q292Source) RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+    ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q) ORDER BY feature_id)=ARRAY['GQ01'],q;
+    ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q,'ctx25') ORDER BY feature_id)=ARRAY['GQ01'],q;
+    ASSERT pg_temp.check_shared_exists_projection_sites(q,control,false,0,1,false),control;
+    ASSERT (SELECT count(*)=1 AND bool_and(v IS FALSE) FROM gql.request(q) t(v boolean)),control;
 END $shared_exists_unit_property_sites$;
 ROLLBACK;
 

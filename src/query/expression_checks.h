@@ -10,6 +10,8 @@ struct GqlExistsRun
 	List	   *probes;
 	List	   *order;
 	List	   *occurrences;	/* Source EXISTS expressions indexed by order. */
+	const GqlQuery *ambient_query;	/* Scope used to collect all source occurrences. */
+	int			ambient_pattern_end;
 	List	   *label_first;
 	List	   *label_slots;
 	List	   *literal_first;

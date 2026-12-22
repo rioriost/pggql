@@ -2373,6 +2373,7 @@ extern GqlQueryPlan *gql_plan_initial_page(const GqlQuery *query, const GqlGraph
 extern void gql_check_page_counts(const GqlQueryPlan *plan);
 extern Oid gql_compatible_request_projection_type(const GqlExpr *expr);
 extern GqlValueType *gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit);
+extern const GqlValueType *gql_composite_output_record(const GqlQuery *query);
 extern GqlExactScale gql_scalar_declared_scale(const GqlScalarExpr *expr);
 extern List *gql_match_preference(const GqlQuery *query, const GqlWorkingTypes *input, int end_pattern);
 extern GqlStatementTypes gql_page_site(const GqlWorkingTypes *input, const GqlPageClause *page, int index);
