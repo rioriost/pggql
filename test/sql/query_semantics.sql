@@ -2719,6 +2719,74 @@ BEGIN
 END $aggregate_signed_null_argument$;
 ROLLBACK;
 
+-- §§20.7 SR 1, 20.21 SR 3 and 21.2 SR 67. The set function's
+-- argument type does not supply a type inside a choice predicate.
+BEGIN;
+DO $aggregate_choice_predicate$
+DECLARE
+    fixture record;
+    aggr record;
+    control record;
+    arg text;
+    q text;
+    detail text;
+    agrees boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH aggregate_choice_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH aggregate_choice_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (p:Probe) ',1),('MATCH (p:Absent) ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOR aggr IN SELECT * FROM (VALUES
+            ('COUNT','bigint'),('MIN','numeric'),('MAX','numeric'),('SUM','numeric'),('AVG','numeric')
+        ) AS aggregates(name,carrier) LOOP
+            FOREACH arg IN ARRAY ARRAY[
+                'COALESCE(-NULL,1)',
+                'CASE WHEN (-NULL) IS NOT NULL THEN -NULL ELSE 1 END',
+                'COALESCE(1,+(NULL),2)',
+                'CASE WHEN TRUE THEN 1 WHEN (+(NULL)) IS NOT NULL THEN 2 ELSE 3 END',
+                'CASE WHEN (-NULL) IS NULL THEN 1 ELSE 2 END',
+                'CASE WHEN (-NULL)>=(+NULL) THEN 1 ELSE 2 END',
+                'NULLIF(-NULL,NULL)',
+                'CASE WHEN (-NULL)=(NULL) THEN NULL ELSE -NULL END',
+                'COALESCE(-UNKNOWN,1)'
+            ] LOOP
+                q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,arg);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                    AND NOT EXISTS (SELECT FROM gql.flag(q,'aggregate_choice_probe')),q;
+                BEGIN
+                    EXECUTE format('SELECT v FROM gql.request($1) t(v %s)',aggr.carrier) USING q;
+                    RAISE EXCEPTION 'accepted a contextless signed NULL in an aggregate choice predicate in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                        AND detail = 'Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+            FOR control IN SELECT * FROM (VALUES
+                ('COALESCE(-CAST(NULL AS INTEGER),1)',ARRAY['GA05']),
+                ('CASE WHEN (-CAST(NULL AS INTEGER)) IS NULL THEN 1 ELSE 2 END',ARRAY['GA05']),
+                ('NULLIF(1,+CAST(NULL AS INTEGER))',ARRAY['GA05']),
+                ('CASE WHEN (NULL)=(NULL) THEN 0 ELSE 1 END',ARRAY[]::text[]),
+                ('COALESCE(1,-NULL)',ARRAY[]::text[])
+            ) AS controls(operand,flags) LOOP
+                q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,control.operand);
+                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
+                    AND ARRAY(SELECT feature_id FROM gql.flag(q,'aggregate_choice_probe')
+                              ORDER BY feature_id) = control.flags,q;
+                EXECUTE format('SELECT count(*)=$2 AND min(v)::numeric IS NOT DISTINCT FROM $3
+                    FROM gql.request($1) t(v %s)',aggr.carrier)
+                    INTO STRICT agrees USING q,fixture.row_count,
+                        CASE WHEN fixture.row_count > 0 THEN 1::numeric END;
+                ASSERT agrees,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $aggregate_choice_predicate$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;

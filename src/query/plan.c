@@ -14821,9 +14821,19 @@ check_direct_aggregate_null_signs(GqlExpr *expr)
 	if (gql_is_vertical_aggregate(expr) && expr->aggregate <= GQL_AGG_MAX &&
 		!expr->order_key && !expr->compiled_unit_set && operand != NULL &&
 		operand->kind == GQL_EXPR_COMPOUND && !operand->unit_scalar &&
-		!operand->has_horizontal_aggregate && operand->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
-		monadic_sign(operand->compound))
-		check_contextless_null_sign(operand->compound);
+		!operand->has_horizontal_aggregate && operand->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
+	{
+		GqlScalarExpr *argument = operand->compound;
+
+		if (monadic_sign(argument))
+			check_contextless_null_sign(argument);
+		/* NULLIF's implicit equality keeps its own operand context. */
+		else if (argument->kind == GQL_SCALAR_NULLIF &&
+				 !argument->inlined_let && !argument->value_subquery)
+			check_comparison_null_signs(GQL_COMPARE_EQ, argument->left, argument->right, NULL);
+		else
+			check_nested_choice_null_signs(argument);
+	}
 }
 
 static void
