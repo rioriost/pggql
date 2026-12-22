@@ -137,6 +137,8 @@ typedef struct GqlRlsFilter
 	struct ExprState *qual;
 } GqlRlsFilter;
 
+struct RowSecurityPolicy;
+extern bool gql_rls_policy_applies_to_role(const struct RowSecurityPolicy *policy, Oid roleid);
 extern bool gql_relation_rls_native_supported(Oid relid);
 extern bool gql_graph_rls_native_supported(const char *graph);
 extern void gql_open_rls_filter(struct RelationData *rel, GqlRlsFilter *filter);
@@ -2312,6 +2314,7 @@ extern bool gql_expr_uses_binding(const GqlExpr *expr, GqlBindingTest test, cons
 								  bool descend);
 extern bool gql_predicate_uses_pattern_binding(const GqlPredicate *predicate, GqlBindingTest test,
 											   const void *context);
+extern void gql_supply_exists_result(GqlQuery *match, int position);
 extern GqlQuery *gql_parse_query(const char *source, Jsonb *json_parameters, HTAB *bound_parameters,
 								const GqlRootInput *root);
 extern GqlGraphDdl *gql_parse_graph_ddl(const char *source);

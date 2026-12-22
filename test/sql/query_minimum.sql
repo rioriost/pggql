@@ -2547,6 +2547,8 @@ BEGIN
         'RETURN EXISTS { OPTIONAL MATCH (m:N) WHERE @ RETURN DISTINCT FALSE AS k } AS b',
         'RETURN EXISTS { MATCH (z:S) MATCH (m:N) WHERE @ RETURN DISTINCT TRUE AS k } AS b',
         'RETURN EXISTS { MATCH (m:N) WHERE @ MATCH (z:S) RETURN DISTINCT FALSE AS k } AS b',
+        'RETURN EXISTS { MATCH (m:N) WHERE @ MATCH (:Missing) RETURN TRUE AS k } AS b',
+        'RETURN EXISTS { MATCH (m:N) ORDER BY @ MATCH (:Missing) RETURN TRUE AS k } AS b',
         'RETURN EXISTS { MATCH (m:N)'||repeat(',(:S)',127)||
             ' WHERE @ RETURN DISTINCT TRUE AS k } AS b',
         'RETURN EXISTS { '||repeat('MATCH (z:S) ',128)||
@@ -2556,7 +2558,8 @@ BEGIN
     ] LOOP
         FOR bad IN 1..2 LOOP
             q := replace(template,'@',format('EXISTS { RETURN 1/(%s-m.v) AS x }',bad));
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'minimum')),q;
             BEGIN
                 PERFORM FROM gql.request(q) t(b boolean);
                 RAISE EXCEPTION 'EXISTS skipped a failed candidate in %',q;
@@ -7485,6 +7488,128 @@ BEGIN
             FROM gql.request(q) t(x gql.node_reference,y gql.edge_reference)),q;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $material_static_base$;
+ROLLBACK;
+
+-- §19.4 GR 1 and ID003. Shortened EXISTS and the expanded child
+-- complete the same PostgreSQL row qualifications.
+BEGIN;
+DO $exists_policy_setup$
+BEGIN
+    PERFORM gql.request('CREATE GRAPH exists_policy_completion ANY');
+    PERFORM gql.request('USE exists_policy_completion INSERT (:Visible),(:Visible),(:Visible),(:Hidden)');
+    PERFORM gql.request('USE exists_policy_completion INSERT (:Caller),(:Caller)');
+    PERFORM gql.request('USE exists_policy_completion INSERT (:EdgeOrigin)-[:Visible]->(:EdgeEnd),
+        (:EdgeOrigin)-[:Visible]->(:EdgeEnd),
+        (:EdgeOrigin)-[:Visible]->(:EdgeEnd)');
+END $exists_policy_setup$;
+CREATE ROLE gql_exists_policy_reader;
+GRANT USAGE ON SCHEMA exists_policy_completion,gql TO gql_exists_policy_reader;
+GRANT SELECT ON ALL TABLES IN SCHEMA exists_policy_completion TO gql_exists_policy_reader;
+CREATE SEQUENCE exists_policy_completion.calls;
+GRANT USAGE,SELECT ON SEQUENCE exists_policy_completion.calls TO gql_exists_policy_reader;
+CREATE FUNCTION exists_policy_completion.visible(labels text[]) RETURNS boolean
+LANGUAGE plpgsql VOLATILE STRICT AS $policy$
+BEGIN
+    IF 'Visible'=ANY(labels) THEN
+        PERFORM nextval('exists_policy_completion.calls');
+        RETURN TRUE;
+    END IF;
+    RETURN FALSE;
+END $policy$;
+ALTER TABLE exists_policy_completion.nodes ENABLE ROW LEVEL SECURITY;
+CREATE POLICY fixture_visibility ON exists_policy_completion.nodes FOR SELECT TO gql_exists_policy_reader
+    USING (exists_policy_completion.visible(labels));
+SET SESSION AUTHORIZATION gql_exists_policy_reader;
+DO $exists_policy_completion$
+DECLARE
+    sample record;
+    q text;
+    first_count bigint;
+    prior_count bigint;
+    qualified_count bigint;
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH exists_policy_completion');
+    FOR sample IN SELECT * FROM (VALUES
+        ('RETURN EXISTS { (:Visible) } AS v',
+         'RETURN EXISTS { MATCH (:Visible) RETURN TRUE AS t } AS v',1,TRUE,3),
+        ('RETURN EXISTS ((:Visible)) AS v',
+         'RETURN EXISTS { MATCH (:Visible) RETURN ALL TRUE AS t } AS v',1,TRUE,3),
+        ('RETURN EXISTS { (:Hidden) } AS v',
+         'RETURN EXISTS { MATCH (:Hidden) RETURN TRUE AS t } AS v',1,FALSE,NULL),
+        ('MATCH (n:Visible) RETURN EXISTS { (n:Visible) } AS v',
+         'MATCH (n:Visible) RETURN EXISTS { MATCH (n:Visible) RETURN TRUE AS t } AS v',3,TRUE,NULL)
+    ) AS cases(short,expanded,nrows,result,calls) LOOP
+        first_count := NULL;
+        FOREACH q IN ARRAY ARRAY[sample.expanded,sample.short] LOOP
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'exists_policy_completion')),q;
+            SELECT CASE WHEN is_called THEN last_value ELSE 0 END INTO STRICT prior_count
+                FROM exists_policy_completion.calls;
+            ASSERT (SELECT count(*)=sample.nrows AND bool_and(v IS NOT DISTINCT FROM sample.result)
+                    FROM gql.request(q) t(v boolean)),q;
+            SELECT CASE WHEN is_called THEN last_value ELSE 0 END - prior_count INTO STRICT qualified_count
+                FROM exists_policy_completion.calls;
+            ASSERT sample.calls IS NULL OR qualified_count=sample.calls,q;
+            ASSERT first_count IS NULL OR qualified_count=first_count,q;
+            first_count := qualified_count;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $exists_policy_completion$;
+RESET SESSION AUTHORIZATION;
+
+-- Applying row security to edges makes the count independent of the
+-- outer node scans. Each reached child occurrence qualifies all edges.
+ALTER TABLE exists_policy_completion.nodes DISABLE ROW LEVEL SECURITY;
+ALTER TABLE exists_policy_completion.edges ENABLE ROW LEVEL SECURITY;
+CREATE POLICY fixture_edge_visibility ON exists_policy_completion.edges FOR SELECT TO gql_exists_policy_reader
+    USING (exists_policy_completion.visible(ARRAY[label]));
+SET SESSION AUTHORIZATION gql_exists_policy_reader;
+DO $exists_edge_policy_completion$
+DECLARE
+    sample record;
+    prior_count bigint;
+    qualified_count bigint;
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH exists_policy_completion');
+    FOR sample IN SELECT * FROM (VALUES
+        ('MATCH (:Caller) RETURN EXISTS { ()-[:Visible]->() } AS v',6),
+        ('MATCH (:Caller) RETURN EXISTS { MATCH ()-[:Visible]->() RETURN TRUE AS t } AS v',6),
+        ('MATCH (:Caller) RETURN CASE WHEN TRUE THEN TRUE
+            ELSE EXISTS { ()-[:Visible]->() } END AS v',0)
+    ) AS cases(q,calls) LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(sample.q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(sample.q,'exists_policy_completion')),sample.q;
+        SELECT last_value INTO STRICT prior_count FROM exists_policy_completion.calls;
+        ASSERT (SELECT count(*)=2 AND bool_and(v IS TRUE) FROM gql.request(sample.q) t(v boolean)),sample.q;
+        SELECT last_value - prior_count INTO STRICT qualified_count FROM exists_policy_completion.calls;
+        ASSERT qualified_count=sample.calls,format('%s qualified %s rows',sample.q,qualified_count);
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $exists_edge_policy_completion$;
+RESET SESSION AUTHORIZATION;
+
+-- A policy for a different role does not affect this reader's witness.
+CREATE ROLE gql_exists_policy_other;
+ALTER TABLE exists_policy_completion.nodes ENABLE ROW LEVEL SECURITY;
+ALTER POLICY fixture_visibility ON exists_policy_completion.nodes USING (true);
+CREATE POLICY other_visibility ON exists_policy_completion.nodes FOR SELECT TO gql_exists_policy_other
+    USING (exists_policy_completion.visible(labels));
+SET SESSION AUTHORIZATION gql_exists_policy_reader;
+DO $exists_total_policy$
+DECLARE
+    q constant text := 'RETURN EXISTS { '||repeat('(:Visible),',128)||'(:Visible) } AS v';
+    prior_count bigint;
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH exists_policy_completion');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+        NOT EXISTS (SELECT FROM gql.flag(q,'exists_policy_completion')),q;
+    SELECT last_value INTO STRICT prior_count FROM exists_policy_completion.calls;
+    ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
+    ASSERT (SELECT last_value = prior_count FROM exists_policy_completion.calls),q;
+    PERFORM gql.request('SESSION CLOSE');
+END $exists_total_policy$;
+RESET SESSION AUTHORIZATION;
 ROLLBACK;
 
 DROP EXTENSION pg_gql;

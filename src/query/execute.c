@@ -157,8 +157,8 @@ report_request_completion(const GqlRequestContext *request)
 			 errdetail_internal("Result: %s\nStatus: %s", result_kind, description)));
 }
 
-static bool
-rls_policy_applies_to_role(const RowSecurityPolicy *policy, Oid roleid)
+bool
+gql_rls_policy_applies_to_role(const RowSecurityPolicy *policy, Oid roleid)
 {
 	Datum	   *roles = (Datum *) ARR_DATA_PTR(policy->roles);
 	int			nroles = ARR_DIMS(policy->roles)[0];
@@ -194,7 +194,7 @@ rls_build_select_quals(Relation rel, Oid roleid, List **quals_out, bool *deny_al
 
 		if (policy->polcmd != '*' && policy->polcmd != ACL_SELECT_CHR)
 			continue;
-		if (!rls_policy_applies_to_role(policy, roleid))
+		if (!gql_rls_policy_applies_to_role(policy, roleid))
 			continue;
 		if (policy->hassublinks)
 			return false;

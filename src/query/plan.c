@@ -41980,6 +41980,53 @@ emit_scoped_paths(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan,
 	query->joined_paths = false;
 }
 
+static bool fixed_seek_policies(Relation relation);
+
+static bool
+policy_requires_exists_completion(Oid oid)
+{
+	Relation	relation;
+	bool		requires_completion;
+
+	if (check_enable_rls(oid, InvalidOid, true) != RLS_ENABLED)
+		return false;
+	relation = table_open(oid, AccessShareLock);
+	/* The same total, row-local policy check permits witness shortcuts
+	 * and reuse of fixed seeks without suppressing a policy diagnostic. */
+	requires_completion = !fixed_seek_policies(relation);
+	table_close(relation, AccessShareLock);
+	return requires_completion;
+}
+
+static bool
+exists_policy_requires_completion(const GqlQuery *match)
+{
+	const GqlGraphRef *previous = NULL;
+	Oid			namespace_oid = InvalidOid;
+	bool		checked_edges = false;
+
+	for (int i = 0; i < match->npatterns; i++)
+	{
+		const GqlPattern *pattern = &match->patterns[i];
+
+		if (pattern->graph != previous)
+		{
+			previous = pattern->graph;
+			namespace_oid = get_namespace_oid(previous->schema, false);
+			checked_edges = false;
+			if (policy_requires_exists_completion(get_relname_relid("nodes", namespace_oid)))
+				return true;
+		}
+		if (pattern->nedges != 0 && !checked_edges)
+		{
+			checked_edges = true;
+			if (policy_requires_exists_completion(get_relname_relid("edges", namespace_oid)))
+				return true;
+		}
+	}
+	return false;
+}
+
 static const char *
 plan_nested_fixed(GqlQuery *match, GqlBindings *bindings, GqlQueryPlan *parent,
 				  const GqlGraphRef *working, Oid graphid, int position, bool exists,
@@ -42081,10 +42128,19 @@ plan_nested_fixed(GqlQuery *match, GqlBindings *bindings, GqlQueryPlan *parent,
 				offset++;
 		}
 	}
-	if (!explicit_result)
-		plan->exists_row_guard = NULL;
 	plan->graphid_array = get_array_type(graphid);
 	plan->index_edge_labels = resolve_match_graphs(match, bindings, working, true);
+	if (exists && plan->request_semantics && exists_policy_requires_completion(match))
+	{
+		/* §19.4 GR 1. A policy with observable evaluation must run
+		 * as part of the completed child result. */
+		if (!explicit_result)
+			gql_supply_exists_result(match, position);
+		explicit_result = true;
+		plan->can_warn_on_evaluation = true;
+	}
+	if (!explicit_result)
+		plan->exists_row_guard = NULL;
 	if (probe == NULL)
 		compact_redundant_node_matches(match);
 	plan->graph = match->working_graph.schema;
@@ -45195,6 +45251,7 @@ fixed_seek_policies(Relation relation)
 	if (relation->rd_rsdesc != NULL)
 	{
 		ListCell   *cell;
+		Oid			roleid = GetUserId();
 
 		foreach(cell, relation->rd_rsdesc->policies)
 		{
@@ -45202,6 +45259,7 @@ fixed_seek_policies(Relation relation)
 
 			/* The seeks still apply RLS; only total, row-local filters permit reuse. */
 			if ((policy->polcmd == ACL_SELECT_CHR || policy->polcmd == '*') &&
+				gql_rls_policy_applies_to_role(policy, roleid) &&
 				unsafe_fixed_policy((Node *) policy->qual, RelationGetDescr(relation)))
 				return false;
 		}

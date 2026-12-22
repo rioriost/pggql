@@ -6095,6 +6095,24 @@ parse_exists_next(GqlParser *parser, GqlQuery *query, List *fixed, const GqlFlag
 	return query;
 }
 
+/* §19.4 SR 2 and SR 3. The implicit result is a private TRUE column. */
+void
+gql_supply_exists_result(GqlQuery *match, int position)
+{
+	GqlExpr    *projection = palloc0(sizeof(GqlExpr));
+	GqlScalarExpr *scalar = palloc0(sizeof(GqlScalarExpr));
+	JsonbValue	truth = {.type = jbvBool, .val.boolean = true};
+
+	Assert(match->projections == NIL && match->return_star_position == 0);
+	scalar->kind = GQL_SCALAR_LITERAL;
+	scalar->value.literal = JsonbValueToJsonb(&truth);
+	projection->kind = GQL_EXPR_COMPOUND;
+	projection->position = position;
+	projection->compound = scalar;
+	match->projections = list_make1(projection);
+	match->implicit_exists_result = true;
+}
+
 static GqlExpr *
 parse_exists_match(GqlParser *parser, bool terminal_order)
 {
@@ -6233,20 +6251,7 @@ parse_exists_match(GqlParser *parser, bool terminal_order)
 		if (match_statement)
 			flag_feature(parser, "GQ22", operand_start);
 		if (exists_shorthand_needs_result(match))
-		{
-			GqlExpr    *projection = palloc0(sizeof(GqlExpr));
-			GqlScalarExpr *scalar = palloc0(sizeof(GqlScalarExpr));
-			JsonbValue	truth = {.type = jbvBool, .val.boolean = true};
-
-			/* Run the block to completion, including qualification and optional fallback. */
-			scalar->kind = GQL_SCALAR_LITERAL;
-			scalar->value.literal = JsonbValueToJsonb(&truth);
-			projection->kind = GQL_EXPR_COMPOUND;
-			projection->position = expr->position;
-			projection->compound = scalar;
-			match->projections = list_make1(projection);
-			match->implicit_exists_result = true;
-		}
+			gql_supply_exists_result(match, expr->position);
 	}
 	goto done;
 
