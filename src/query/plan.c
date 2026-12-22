@@ -14586,10 +14586,10 @@ append_call_match_references(GqlQuery *query, const GqlBindings *bindings)
 }
 
 /* §20.21 SR 2–3. A sign requires a numeric primary but cannot choose
- * its type. A projected null test supplies no type either (§19.5).
+ * its type. A null test supplies no type either (§19.5).
  * Apply ID085 before checking the primary of these standalone forms. */
 static void
-check_projected_null_sign(GqlScalarExpr *expr)
+check_contextless_null_sign(GqlScalarExpr *expr)
 {
 	GqlScalarExpr *primary;
 
@@ -14608,6 +14608,32 @@ check_projected_null_sign(GqlScalarExpr *expr)
 		check_arithmetic_operand(primary);
 }
 
+static bool
+flat_fixed_read(const GqlQuery *query, const GqlQueryPlan *plan)
+{
+	return plan->request_semantics && !plan->argument_plan &&
+		!query->is_select && !query->exists_depth && !query->select_input &&
+		!query->composite_steps && !query->next_input &&
+		query->grouping == GQL_GROUP_NONE && can_stage_fixed_predicates(query);
+}
+
+static void
+check_where_null_sign(const GqlPredicate *predicate)
+{
+	const GqlTest *test;
+	GqlScalarExpr *scalar;
+
+	if (predicate->kind != GQL_PREDICATE_TEST)
+		return;
+	test = &predicate->data.test;
+	if (test->inline_condition || test->left->kind != GQL_EXPR_COMPOUND)
+		return;
+	scalar = test->left->compound;
+	if (test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL ||
+		(test->comparison == GQL_COMPARE_BOOLEAN && scalar->kind == GQL_SCALAR_IS_TEST))
+		check_contextless_null_sign(scalar);
+}
+
 static void
 resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 					  Oid graphid, TupleDesc request_result)
@@ -14624,10 +14650,7 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 	List	   *group_keys = NIL;
 	Bitmapset  *grouped_elements = NULL;
 	bool		fixed;
-	bool		flat_return = plan->request_semantics && !plan->argument_plan &&
-		!query->is_select && !query->exists_depth && !query->select_input &&
-		!query->composite_steps && !query->next_input &&
-		query->grouping == GQL_GROUP_NONE && can_stage_fixed_predicates(query);
+	bool		flat_return = flat_fixed_read(query, plan);
 
 	/* Both terminal and nested requests use the extended RETURN. */
 	expand_return_order_items(query, plan);
@@ -14654,7 +14677,7 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 		GqlExpr    *input = aggregate ? expr->operand : expr;
 
 		if (flat_return && expr->kind == GQL_EXPR_COMPOUND && !expr->order_key)
-			check_projected_null_sign(expr->compound);
+			check_contextless_null_sign(expr->compound);
 		if (!query->is_select && expr->unit_scalar &&
 			(!use_unit_return_aggregates(query) ||
 			 query->quantified || gql_has_path_selection(query)))
@@ -49879,7 +49902,11 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 	if (query->nmatch_clauses != 0)
 		resolve_chained_match_where(query, &bindings, plan, graphid, parameters);
 	else if (query->where != NULL)
+	{
+		if (flat_fixed_read(query, plan) && !query->batched_fixed_match)
+			check_where_null_sign(query->where);
 		resolve_predicate(query, &bindings, plan, query->where, graphid, parameters, -1, NULL);
+	}
 	if (query->select_where != NULL)
 		resolve_predicate(query, &bindings, plan, query->select_where, graphid, parameters, -1, NULL);
 
