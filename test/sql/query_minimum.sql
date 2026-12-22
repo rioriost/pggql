@@ -3292,6 +3292,33 @@ END $child_dispatch$;
 \set VERBOSITY default
 SET client_min_messages = error;
 
+-- §4.8.4. The compiled CASE produces NULL on a selected arm and
+-- evaluates the EXISTS fallback only when no prefix arm matches.
+-- Alternating results keeps the planner from merging identical arms.
+CREATE FUNCTION pg_temp.check_scalar_outcome_fallback(text, text) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_scalar_outcome_fallback' LANGUAGE C STRICT;
+DO $scalar_outcome_fallback$
+DECLARE
+    q constant text := 'MATCH (p:OutcomeP) OPTIONAL MATCH (p)-[:Hit]->(n:OutcomeN)
+        RETURN CASE WHEN p.selected IS TRUE THEN NULL '||
+        repeat('WHEN FALSE THEN TRUE WHEN FALSE THEN FALSE ',260)||
+        'ELSE EXISTS { MATCH (m:OutcomeN)
+            WHERE 1/(CASE WHEN n IS NULL THEN 0 ELSE 1 END)>0 RETURN TRUE AS hit }
+        END AS v,n IS NOT NULL AS k ORDER BY k';
+BEGIN
+    PERFORM gql.request('CREATE GRAPH scalar_outcome ANY');
+    PERFORM gql.request('SESSION SET GRAPH scalar_outcome');
+    PERFORM gql.request('INSERT (:OutcomeP {selected:FALSE})-[:Hit]->(:OutcomeN),
+                                (:OutcomeP {selected:TRUE})');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'scalar_outcome'));
+    ASSERT pg_temp.check_scalar_outcome_fallback('scalar_outcome',q);
+    ASSERT (SELECT array_agg(v ORDER BY k) IS NOT DISTINCT FROM ARRAY[NULL,true]
+               AND array_agg(k ORDER BY k) IS NOT DISTINCT FROM ARRAY[false,true]
+            FROM gql.request(q) t(v boolean,k boolean));
+    PERFORM gql.request('DROP GRAPH scalar_outcome SESSION CLOSE');
+END $scalar_outcome_fallback$;
+
 -- §5.3.2.3. Reuse the same SQL call site after changing the catalog,
 -- session and request descriptors. Neither an empty input nor a true
 -- left operand can hide a missing or incompatible static binding.

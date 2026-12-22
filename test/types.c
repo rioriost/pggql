@@ -3158,6 +3158,32 @@ fixed_result_query(const char *graph, const char *source)
 	return query;
 }
 
+/* §4.8.4. Check that a selected NULL and a missed prefix exercise
+ * the compiled CASE and its separate EXISTS fallback. */
+PG_FUNCTION_INFO_V1(pg_gql_test_scalar_outcome_fallback);
+
+Datum
+pg_gql_test_scalar_outcome_fallback(PG_FUNCTION_ARGS)
+{
+	char	   *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	GqlQuery   *query;
+	const GqlExpr *expr;
+	const GqlScalarProgram *program;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query(graph, source);
+	expr = linitial(query->projections);
+	program = expr->scalar_program;
+	VERIFY(expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_CASE);
+	VERIFY(expr->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS);
+	VERIFY(program && program->code > 0);
+	VERIFY(program->fallback && program->fallback->kind == GQL_EXPR_EXISTS);
+	VERIFY(program->fallback->exists_sql);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §24.2. Inspect the declared heading of a fixed mixed-graph read. */
 PG_FUNCTION_INFO_V1(pg_gql_test_mixed_graph_heading);
 
