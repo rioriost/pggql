@@ -283,38 +283,57 @@ transaction_integrity_rollback(PGconn *conn)
 	static const struct
 	{
 		const char *state;
-		bool		generic;
+		const char *recovered;
+		const char *code;
+		const char *description;
 	} cases[] = {
-		{"40000", true},
-		{"40002", true},
-		{"40003", false}
+		{"40000", "42501", "40000", "error: transaction rollback"},
+		{"40002", "22012", "40000", "error: transaction rollback"},
+		{"40003", "42501", NULL, NULL},
+		{"42501", "40002", "42000", "error: syntax error or access rule violation"}
 	};
 
-	PQclear(execute(conn, "CREATE FUNCTION pg_temp.reject_rollback() RETURNS trigger LANGUAGE plpgsql AS $$"
-					" BEGIN RAISE EXCEPTION USING ERRCODE = TG_ARGV[0], MESSAGE = 'test transaction rollback'; END $$"));
+	check(pggql_client_condition(false, true, true, false, true, true) == PGGQL_TRANSACTION_ROLLBACK,
+		  "rollback must win when both conditions reach the classifier");
+	PQclear(execute(conn, "CREATE TEMP SEQUENCE rollback_probe_recovered;"
+					"CREATE FUNCTION pg_temp.reject_rollback() RETURNS trigger LANGUAGE plpgsql AS $$"
+					" BEGIN"
+					"   BEGIN RAISE EXCEPTION USING ERRCODE = TG_ARGV[1], MESSAGE = 'recovered error';"
+					"   EXCEPTION WHEN insufficient_privilege OR division_by_zero OR SQLSTATE '40002' THEN"
+					"     PERFORM nextval('pg_temp.rollback_probe_recovered');"
+					"   END;"
+					"   RAISE EXCEPTION USING ERRCODE = TG_ARGV[0], MESSAGE = 'terminal error';"
+					" END $$"));
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
 	{
 		PGresult   *res;
 		const char *state;
+		const char *message;
 		char		sql[256];
 
 		PQclear(execute(conn, "BEGIN; SELECT gql.request('CREATE GRAPH rollback_probe ANY');"
 						"SELECT gql.request('SESSION SET GRAPH rollback_probe')"));
 		snprintf(sql, sizeof(sql), "CREATE TRIGGER reject_rollback BEFORE INSERT ON rollback_probe.nodes "
-				 "FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_rollback('%s')", cases[i].state);
+				 "FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_rollback('%s','%s')",
+				 cases[i].state, cases[i].recovered);
 		PQclear(execute(conn, sql));
-		res = PQexec(conn, "SELECT gql.request('INSERT (:Probe)')");
+		check(PQsendQuery(conn, "SELECT gql.request('INSERT (:Probe)')") == 1, PQerrorMessage(conn));
+		res = PQgetResult(conn);
+		check(res != NULL, "expected a terminal request result");
 		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+		message = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
 		check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, cases[i].state) == 0 &&
-			  PQtransactionStatus(conn) == PQTRANS_INERROR, PQerrorMessage(conn));
-		/* An explicit statement-completion-unknown status stays distinct. */
-		expect(conn, res, false, cases[i].generic ? "40000" : NULL,
-			   cases[i].generic ? "error: transaction rollback" : NULL);
+			  message && strcmp(message, "terminal error") == 0, PQerrorMessage(conn));
+		expect(conn, res, false, cases[i].code, cases[i].description);
+		check(PQgetResult(conn) == NULL, "expected one terminal request result");
+		check(PQtransactionStatus(conn) == PQTRANS_INERROR, "expected the host transaction to abort");
 		PQclear(execute(conn, "ROLLBACK"));
-		res = execute(conn, "SELECT to_regnamespace('rollback_probe') IS NULL AND v "
-						"FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+		snprintf(sql, sizeof(sql), "SELECT to_regnamespace('rollback_probe') IS NULL AND v AND "
+				 "is_called AND last_value = %zu FROM pg_temp.rollback_probe_recovered, "
+				 "gql.request('RETURN TRUE AS v') AS t(v boolean)", i + 1);
+		res = execute(conn, sql);
 		check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0,
-			  "rollback retained changes or prevented the next request");
+			  "recovery handler did not run or rollback affected the next request");
 		PQclear(res);
 		PQclear(execute(conn, "SELECT gql.request('SESSION CLOSE')"));
 	}
