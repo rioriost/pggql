@@ -2785,6 +2785,74 @@ BEGIN
 END $reference_sort_keys$;
 ROLLBACK;
 
+-- §16.17 SR5. Reconstruct the same key type on both sides of the
+-- packed MATCH threshold while leaving the packed row layouts private.
+CREATE FUNCTION pg_temp.check_packed_reference_sort_keys(text,boolean,boolean,boolean,integer) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_packed_reference_sort_keys' LANGUAGE C;
+BEGIN;
+DO $packed_reference_sort_keys$
+DECLARE
+    start_from constant text := 'MATCH (p:PackedSortPad) ';
+    reference_match constant text := 'MATCH (n:PackedSortSource)-[e:PackedSortRef]->(:PackedSortLeaf) ';
+    missing_match constant text := 'MATCH (n:PackedSortMissing)-[e:PackedSortNever]->(:PackedSortLeaf) ';
+    stages integer;
+    prefix text;
+    suffix text;
+    trial record;
+    q text;
+    actual boolean[];
+BEGIN
+    PERFORM gql.request('INSERT (p:PackedSortPad)-[:PackedSortForward]->(:PackedSortMid)-[:PackedSortBack]->(p)');
+    PERFORM gql.request('INSERT (:PackedSortSource {mark:TRUE})-[:PackedSortRef]->(:PackedSortLeaf)');
+    PERFORM gql.request('INSERT (:PackedSortSource {mark:FALSE})-[:PackedSortRef]->(:PackedSortLeaf)');
+    FOR stages IN 24..25 LOOP
+        SELECT string_agg(format(' MATCH (p)-[:PackedSortForward]->(m%s:PackedSortMid)-[:PackedSortBack]->(p)',i),
+                          '' ORDER BY i) FILTER (WHERE i <= 13),
+               string_agg(format(' MATCH (p)-[:PackedSortForward]->(m%s:PackedSortMid)-[:PackedSortBack]->(p)',i),
+                          '' ORDER BY i) FILTER (WHERE i > 13)
+          INTO prefix,suffix FROM generate_series(1,stages) AS s(i);
+        FOR trial IN SELECT * FROM (VALUES
+            (reference_match,'e DESC,n','',false,false,2,'n.mark IS TRUE',ARRAY[false,true]),
+            (reference_match,'e DESC,n ORDER BY n DESC,e','',false,false,4,'n.mark IS TRUE',ARRAY[false,true]),
+            ('OPTIONAL '||missing_match,'n,e DESC','',true,false,2,'n IS NULL AND e IS NULL',ARRAY[true]),
+            (missing_match,'n,e DESC','',false,false,2,'n IS NULL AND e IS NULL',ARRAY[]::boolean[]),
+            ('OPTIONAL '||reference_match,'n,e DESC',reference_match,true,false,2,'n IS NULL AND e IS NULL',ARRAY[false,false]),
+            ('OPTIONAL '||reference_match||reference_match,'n,e DESC','',false,false,2,'n IS NULL AND e IS NULL',ARRAY[false,false]),
+            (reference_match,'GRAPH_ID(n) DESC,n,e','',false,true,3,'n.mark IS TRUE',ARRAY[false,true])
+        ) AS cases(matches,keys,after_sort,nullable,explicit_id,key_count,value_expr,expected) LOOP
+            q := start_from||trial.matches||prefix||' ORDER BY '||trial.keys||' '||trial.after_sort||
+                suffix||' RETURN '||trial.value_expr||' AS v';
+            ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q))
+                = CASE WHEN trial.explicit_id THEN ARRAY['PGGQL_GRAPH_ID'] ELSE ARRAY[]::text[] END,q;
+            ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q,'ctx25'))
+                = CASE WHEN trial.explicit_id THEN ARRAY['PGGQL_GRAPH_ID'] ELSE ARRAY[]::text[] END,q;
+            ASSERT pg_temp.check_packed_reference_sort_keys(q,stages=25,trial.nullable,trial.explicit_id,trial.key_count),q;
+            SELECT coalesce(array_agg(v ORDER BY v),ARRAY[]::boolean[]) INTO actual
+            FROM gql.request(q) AS t(v boolean);
+            ASSERT actual IS NOT DISTINCT FROM trial.expected,q;
+        END LOOP;
+        -- The first sort selects a row before the next MATCH. The
+        -- simple LIMIT is an optional control for the runtime order.
+        FOREACH q IN ARRAY ARRAY[
+            start_from||reference_match||prefix||' ORDER BY n,e DESC LIMIT 1'||suffix||' RETURN n.mark IS TRUE AS v',
+            start_from||reference_match||prefix||' ORDER BY e DESC,n LIMIT 1'||suffix||' RETURN n.mark IS FALSE AS v'
+        ] LOOP
+            ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q))=ARRAY['GQ13'],q;
+            ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q,'ctx25'))=ARRAY['GQ13'],q;
+            ASSERT pg_temp.check_packed_reference_sort_keys(q,stages=25,false,false,2),q;
+            ASSERT (SELECT array_agg(v)=ARRAY[true] FROM gql.request(q) AS t(v boolean)),q;
+        END LOOP;
+        q := start_from||reference_match||prefix||' ORDER BY m14'||suffix||' RETURN TRUE AS v';
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'accepted a binding from the next MATCH in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM LIKE '%undefined GQL variable "m14"%',SQLERRM;
+        END;
+    END LOOP;
+END $packed_reference_sort_keys$;
+ROLLBACK;
+
 -- §16.17 SR5. Project both declared keys before terminal ORDER BY.
 -- The second key orders peers of the first key, including FALSE rows.
 BEGIN;
