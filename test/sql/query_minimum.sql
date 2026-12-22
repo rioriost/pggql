@@ -3535,6 +3535,89 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
     ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean));
 END $child_sort_unit$;
+
+-- §§4.15.4 and 16.17 GR 1 e)–f). A key's amended value record
+-- keeps the fixed bindings and the current candidate, including NULLs.
+CREATE FUNCTION pg_temp.check_sort_value_amendment(q text, expected boolean) RETURNS boolean
+LANGUAGE sql AS $$
+    SELECT NOT EXISTS (SELECT FROM gql.flag(q))
+       AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25'))
+       AND (SELECT array_agg(hit)=ARRAY[expected] FROM gql.request(q) t(hit boolean)
+            HAVING count(*)=1) IS TRUE
+$$;
+
+CREATE FUNCTION pg_temp.sort_value_presence(present integer, flipped integer) RETURNS text
+LANGUAGE sql AS $$
+    SELECT format('OPTIONAL MATCH (n:%s) OPTIONAL MATCH ()-[e:%s]->()
+        RETURN EXISTS {
+            OPTIONAL MATCH (m:%s) OPTIONAL MATCH ()-[f:%s]->()
+            ORDER BY EXISTS { RETURN COUNT(CASE WHEN
+                n IS %sNULL AND e IS %sNULL AND m IS %sNULL AND f IS %sNULL
+                THEN NULL ELSE TRUE END) AS v }
+            RETURN TRUE AS selected
+        } AS hit',
+        CASE WHEN present & 1 <> 0 THEN 'D16First' ELSE 'D16Missing' END,
+        CASE WHEN present & 2 <> 0 THEN 'D16FirstLink' ELSE 'D16MissingLink' END,
+        CASE WHEN present & 4 <> 0 THEN 'D16Second' ELSE 'D16Missing' END,
+        CASE WHEN present & 8 <> 0 THEN 'D16SecondLink' ELSE 'D16MissingLink' END,
+        CASE WHEN (present # flipped) & 1 <> 0 THEN 'NOT ' ELSE '' END,
+        CASE WHEN (present # flipped) & 2 <> 0 THEN 'NOT ' ELSE '' END,
+        CASE WHEN (present # flipped) & 4 <> 0 THEN 'NOT ' ELSE '' END,
+        CASE WHEN (present # flipped) & 8 <> 0 THEN 'NOT ' ELSE '' END)
+$$;
+BEGIN;
+SELECT gql.request('INSERT (:D16First)-[:D16FirstLink]->(:D16End),
+                           (:D16Second)-[:D16SecondLink]->(:D16End)');
+\echo one warning for each of sixteen matching amended binding combinations
+DO $sort_value_amendment$
+BEGIN
+    FOR present IN 0..15 LOOP
+        ASSERT pg_temp.check_sort_value_amendment(pg_temp.sort_value_presence(present,0),true),present::text;
+    END LOOP;
+END $sort_value_amendment$;
+\echo no warnings when any one amended binding has the opposite presence
+DO $sort_value_presence_controls$
+BEGIN
+    FOR present IN 0..15 LOOP
+        FOR binding IN 0..3 LOOP
+            ASSERT pg_temp.check_sort_value_amendment(pg_temp.sort_value_presence(present,1 << binding),true),
+                format('presence %s binding %s',present,binding);
+        END LOOP;
+    END LOOP;
+    ASSERT pg_temp.check_sort_value_amendment(
+        replace(pg_temp.sort_value_presence(0,0),'OPTIONAL MATCH (m:D16Missing)','MATCH (m:D16Missing)'),
+        false);
+END $sort_value_presence_controls$;
+
+CREATE FUNCTION pg_temp.sort_value_identity(node_label text, edge_label text) RETURNS text
+LANGUAGE sql AS $$
+    SELECT format('MATCH (n:D16First) MATCH ()-[e:D16FirstLink]->()
+        RETURN EXISTS {
+            MATCH (m:%s) MATCH ()-[f:%s]->()
+            ORDER BY EXISTS { RETURN COUNT(CASE WHEN
+                n=m AND e=f THEN NULL ELSE TRUE END) AS v }
+            RETURN TRUE AS selected
+        } AS hit',node_label,edge_label)
+$$;
+\echo one warning when both node and edge identities agree
+DO $sort_value_identity$
+BEGIN
+    ASSERT pg_temp.check_sort_value_amendment(pg_temp.sort_value_identity('D16First','D16FirstLink'),true);
+END $sort_value_identity$;
+\echo no warnings when either material identity differs
+DO $sort_value_identity_controls$
+DECLARE
+    candidate record;
+BEGIN
+    FOR candidate IN SELECT * FROM (VALUES
+         ('D16First','D16SecondLink'),('D16Second','D16FirstLink'),('D16Second','D16SecondLink')
+    ) AS candidates(node_label,edge_label) LOOP
+        ASSERT pg_temp.check_sort_value_amendment(
+            pg_temp.sort_value_identity(candidate.node_label,candidate.edge_label),true),
+            candidate.node_label || ' ' || candidate.edge_label;
+    END LOOP;
+END $sort_value_identity_controls$;
+ROLLBACK;
 -- §4.8.2 D9 / §20.9 GR5. Repeated aggregate keys are separate
 -- occurrences even when the first key already determines the order.
 \echo two keys on two rows before an empty MATCH

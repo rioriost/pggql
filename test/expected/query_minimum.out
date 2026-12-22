@@ -95,6 +95,27 @@ WARNING:  01G11
 one sort key on two rows
 WARNING:  01G11
 WARNING:  01G11
+one warning for each of sixteen matching amended binding combinations
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+no warnings when any one amended binding has the opposite presence
+one warning when both node and edge identities agree
+WARNING:  01G11
+no warnings when either material identity differs
 two keys on two rows before an empty MATCH
 WARNING:  01G11
 WARNING:  01G11
