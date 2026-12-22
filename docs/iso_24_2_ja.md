@@ -278,7 +278,12 @@ RETURN 前の ORDER BY のキーは、§16.17 SR5 により補正済み作業レ
 には、§21.2 SR67 b と ID085 の NULL 許容 BOOL を適用する。直接の MIN・MAX も
 §20.9 SR8 c に沿ってオペランドの型を引き継ぐ。初期単位表、MATCH 間、0行、NULL 補完行、
 相関子でキーの論理型と実行結果を照合した。文字列との比較と明示 CAST は独自の型を保つ。
-§20.1 SR1 と §21.2 SR67 は、他の式文脈の確認が残るため部分判定とする。
+§20.7 SR3–5 に従って少なくとも一つの括弧付き NULL を結果式に持つ検索 CASE と単純 CASE、
+入れ子の全 NULL COALESCE、両引数が文脈型を持たない NULLIF でも、キーは NULL 許容 BOOL
+になる。ELSE を省略した CASE と CASE を直接集約する MIN も検査した。
+結果に STRING を含む CASE や COALESCE はその型を使う。
+§20.1 SR1、§20.7 SR1・SR5、§21.2 SR67 は、混在する NULLIF や他の式文脈の確認が
+残るため部分判定とする。
 [入力ソートの回帰](../test/sql/query_minimum.sql)
 
 §5.3.2.4 D5 では、固定 EXISTS の結果が NOT と CASE を経て外側の UPPER に届く順序を検査した。

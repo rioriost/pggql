@@ -14253,42 +14253,52 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 	plan->nresult_inputs = list_length(plan->result_inputs);
 }
 
-/* §16.17 SR 5 and §21.2 SR 67 b). The sort supplies no type
- * to a standalone NULL or to a COALESCE of only untyped NULLs. */
+/* §20.7 and §21.2 SR 67 b). Follow result arms only. A typed arm
+ * can supply the context for a NULL anywhere in the choice. */
+static bool
+default_contextless_sort_nulls(GqlScalarExpr *expr, bool apply)
+{
+	bool		searched;
+
+	if (expr == NULL)
+		return true;			/* Implicit ELSE NULL. */
+	if (scalar_comparison_null(expr) && !expr->value.comparison_null_type)
+	{
+		if (apply)
+			expr->default_null_type = true;
+		return true;
+	}
+	if (expr->declared_type || expr->object_family || expr->assignment_bounds)
+		return false;
+	check_stack_depth();
+	/* NULLIF compares its two arguments. Apply the fallback only when
+	 * neither argument can supply the declaration of the other. */
+	if (expr->kind == GQL_SCALAR_NULLIF)
+		return default_contextless_sort_nulls(expr->left, apply) &&
+			default_contextless_sort_nulls(expr->right, apply);
+	if (!is_choice(expr))
+		return false;
+	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
+		expr = expr->right;
+	searched = expr->kind == GQL_SCALAR_CASE;
+	for (;;)
+	{
+		if (!default_contextless_sort_nulls(searched ? expr->right : expr->left, apply))
+			return false;
+		if (!expr->continues_conditional)
+			break;
+		expr = searched ? expr->otherwise : expr->right;
+	}
+	return default_contextless_sort_nulls(searched ? expr->otherwise : expr->right, apply);
+}
+
 static void
 default_input_sort_null(GqlExpr *expr)
 {
-	GqlScalarExpr *scalar;
-	GqlScalarExpr *arm;
-
-	if (expr->kind != GQL_EXPR_COMPOUND || !expr->compound->request_semantics)
-		return;
-	scalar = expr->compound;
-	if (scalar_comparison_null(scalar) && !scalar->value.comparison_null_type)
-	{
-		scalar->default_null_type = true;
-		return;
-	}
-	if (scalar->kind != GQL_SCALAR_COALESCE || scalar->declared_type)
-		return;
-	for (arm = scalar; ; arm = arm->right)
-	{
-		if (!scalar_comparison_null(arm->left) || arm->left->value.comparison_null_type)
-			return;
-		if (!arm->continues_conditional)
-			break;
-	}
-	if (!scalar_comparison_null(arm->right) || arm->right->value.comparison_null_type)
-		return;
-	/* Establish that no argument supplies a context before typing any
-	 * literal. A mixed COALESCE must infer its type from its arguments. */
-	arm->right->default_null_type = true;
-	for (arm = scalar; ; arm = arm->right)
-	{
-		arm->left->default_null_type = true;
-		if (!arm->continues_conditional)
-			break;
-	}
+	/* Check the entire result before introducing a default. */
+	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->request_semantics &&
+		default_contextless_sort_nulls(expr->compound, false))
+		(void) default_contextless_sort_nulls(expr->compound, true);
 }
 
 static void

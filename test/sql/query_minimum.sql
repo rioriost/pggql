@@ -6598,6 +6598,13 @@ BEGIN
             ('NULL','BOOLEAN DATA',true),
             ('(NULL)','BOOLEAN DATA',true),
             ('COALESCE(NULL,(NULL),NULL)','BOOLEAN DATA',true),
+            ('COALESCE((NULL),COALESCE(NULL,(NULL)))','BOOLEAN DATA',true),
+            ('CASE WHEN FALSE THEN (NULL) ELSE (NULL) END','BOOLEAN DATA',true),
+            ('CASE WHEN TRUE THEN NULL ELSE (NULL) END','BOOLEAN DATA',true),
+            ('CASE WHEN FALSE THEN (NULL) END','BOOLEAN DATA',true),
+            ('CASE TRUE WHEN FALSE THEN (NULL) ELSE (NULL) END','BOOLEAN DATA',true),
+            ('NULLIF((NULL),(NULL))','BOOLEAN DATA',true),
+            ('MIN(CASE WHEN FALSE THEN (NULL) ELSE (NULL) END)','BOOLEAN DATA',true),
             ('MIN((NULL))','BOOLEAN DATA',true),
             ('MAX(NULL)','BOOLEAN DATA',true),
             ('UNKNOWN','BOOLEAN DATA',true),
@@ -6606,6 +6613,8 @@ BEGIN
             ('NULLIF(TRUE,TRUE)','BOOLEAN DATA',true),
             ('((NULL) = ''ant'')','BOOLEAN DATA',true),
             ('COALESCE(NULL,''ant'')','STRING DATA',true),
+            ('CASE WHEN FALSE THEN (NULL) ELSE ''ant'' END','STRING DATA',true),
+            ('COALESCE(CASE WHEN TRUE THEN (NULL) END,''ant'')','STRING DATA',true),
             ('TRUE','BOOLEAN DATA',false)
         ) AS t(expr,base,nullable)
         LOOP
