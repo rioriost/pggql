@@ -15189,6 +15189,7 @@ parse_optional_use_clause(GqlParser *parser, GqlQuery *query)
 {
 	const char *use_start;
 	const char *graph_kw_start = NULL;
+	bool		current_graph;
 
 	if (!keyword(parser, "USE"))
 		return;
@@ -15209,7 +15210,12 @@ parse_optional_use_clause(GqlParser *parser, GqlQuery *query)
 		graph_kw_start = parser->start;
 		next_token(parser);
 	}
-	if (keyword(parser, "CURRENT_GRAPH") || keyword(parser, "CURRENT_PROPERTY_GRAPH"))
+	current_graph = keyword(parser, "CURRENT_GRAPH") || keyword(parser, "CURRENT_PROPERTY_GRAPH");
+	/* A graph switch changes this scope. CURRENT_GRAPH retains its
+	 * enclosing graph, including when that graph is unknown here. */
+	if (!current_graph)
+		parser->graph_flag_query = NULL;
+	if (current_graph)
 	{
 		if (graph_kw_start != NULL)
 			flag_feature(parser, "GE01", graph_kw_start);
@@ -18305,8 +18311,9 @@ gql_parse_catalog_request(const char *source, const GqlRootInput *root)
 	return request;
 }
 
-/* The explicit context describes the initial ambient graph. Decline
- * graph facts when syntax can switch it, including nested USE. */
+/* The explicit context describes the initial ambient graph. USE
+ * switches clear it for their own body while parsing. Session and
+ * procedure transitions can change the context for the whole request. */
 static bool
 resolve_open_graph_flags(List **flags, Datum graph_name)
 {
@@ -18320,13 +18327,14 @@ resolve_open_graph_flags(List **flags, Datum graph_name)
 	{
 		const GqlFeatureFlag *flag = lfirst(cell);
 
-		if (strcmp(flag->id, "GQ01") == 0 || strcmp(flag->id, "GP16") == 0 ||
+		if (strcmp(flag->id, "GP16") == 0 ||
 			strcmp(flag->id, "GP18") == 0 || strcmp(flag->id, "GP05") == 0 ||
 			strcmp(flag->id, "GQ08") == 0 || strcmp(flag->id, "GQ09") == 0 ||
 			strcmp(flag->id, "GQ12") == 0 ||
 			strcmp(flag->id, "GQ13") == 0 || strcmp(flag->id, "GQ20") == 0 ||
 			strcmp(flag->id, "GQ21") == 0 ||
-			strncmp(flag->id, "GS", 2) == 0 || strncmp(flag->id, "GT", 2) == 0)
+			strncmp(flag->id, "GS", 2) == 0 ||
+			strcmp(flag->id, "GT01") == 0 || strcmp(flag->id, "GT02") == 0)
 			return false;
 		required |= flag->requires_open_graph;
 	}

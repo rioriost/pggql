@@ -930,6 +930,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH flag_compare_open ANY');
     PERFORM gql.request('CREATE GRAPH flag_compare_closed { (:FlagProbe {word STRING}) }');
+    PERFORM gql.request('USE flag_compare_closed INSERT (:FlagProbe {word:''ant''})');
     PERFORM gql.request('SESSION SET GRAPH flag_compare_open');
     PERFORM gql.request($gql$INSERT
         (:FlagProbe {word:'ant'})-[:FlagArc {word:'ant'}]->(:FlagEnd),(:FlagBool {word:TRUE})$gql$);
@@ -990,6 +991,48 @@ BEGIN
 
     q := 'USE flag_compare_closed '||source||'RETURN n.word = ''ant'' AS v';
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
+
+    -- An explicit graph inside EXISTS changes that scope. A written
+    -- comparison in the enclosing RETURN still reads the initial graph.
+    FOREACH q IN ARRAY ARRAY[
+        source||$gql$RETURN n.word = 'ant' AS matched,
+            EXISTS { USE flag_compare_closed MATCH (x:FlagProbe) WHERE x.word <> 'bat' RETURN TRUE AS hit } AS switched$gql$,
+        source||$gql$RETURN EXISTS {
+            USE flag_compare_closed MATCH (x:FlagProbe) WHERE x.word <> 'bat' RETURN TRUE AS hit } AS switched,
+            n.word >= 'ant' AS matched$gql$
+    ] LOOP
+        expected := ARRAY[strpos(q,'n.word ')+length('n.word ')];
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+            WHERE feature_id='GA04') = expected,q;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,open_graph) WHERE feature_id<>'GA04') = ARRAY['GQ01'],q;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,closed_graph)) = ARRAY['GQ01'],q;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q)) = ARRAY['GQ01'],q;
+    END LOOP;
+    ASSERT (SELECT switched IS TRUE AND matched IS TRUE FROM gql.request(q) t(switched boolean,matched boolean)),q;
+
+    -- CURRENT_GRAPH keeps the enclosing scope, even when an outer
+    -- query changed graphs relative to the explicit flag context.
+    FOREACH q IN ARRAY ARRAY[
+        $gql$USE CURRENT_GRAPH MATCH (n:FlagProbe) RETURN n.word = 'ant' AS v$gql$,
+        $gql$RETURN EXISTS {
+            USE CURRENT_GRAPH MATCH (n:FlagProbe) WHERE n.word = 'ant' RETURN TRUE AS hit } AS v$gql$
+    ] LOOP
+        expected := ARRAY[strpos(q,'n.word ')+length('n.word ')];
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+            WHERE feature_id='GA04') = expected,q;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,closed_graph)) = ARRAY['GQ01'],q;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q)) = ARRAY['GQ01'],q;
+        ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    q := source||$gql$RETURN EXISTS { USE flag_compare_closed RETURN EXISTS {
+        USE CURRENT_GRAPH MATCH (x:FlagProbe) WHERE x.word = 'ant' RETURN TRUE AS hit } AS nested } AS switched,
+        n.word = 'ant' AS matched$gql$;
+    expected := ARRAY[strpos(q,'n.word ')+length('n.word ')];
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
+        WHERE feature_id='GA04') = expected,q;
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,open_graph) WHERE feature_id<>'GA04') = ARRAY['GQ01','GQ01','GT03'],q;
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,closed_graph)) = ARRAY['GQ01','GQ01','GT03'],q;
+    ASSERT (SELECT switched IS TRUE AND matched IS TRUE FROM gql.request(q) t(switched boolean,matched boolean)),q;
 
     -- The declared type still has incomparable pairs when both
     -- occurrences read the same property in the same row.
