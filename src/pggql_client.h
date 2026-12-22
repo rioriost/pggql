@@ -20,6 +20,7 @@ typedef struct PggqlClientStatus
 #ifndef __FRAMAC__
 static const char pggql_sql_error[] = "ERROR";
 static const char pggql_sql_denied[] = "42501";
+static const char pggql_sql_transaction_rollback[] = "40000";
 static const char pggql_sql_serialization[] = "40001";
 static const char pggql_sql_transaction_integrity[] = "40002";
 static const char pggql_sql_deadlock[] = "40P01";
@@ -27,6 +28,7 @@ static const char pggql_sql_rollback[] = "ROLLBACK";
 #else
 extern const char pggql_sql_error[6];
 extern const char pggql_sql_denied[6];
+extern const char pggql_sql_transaction_rollback[6];
 extern const char pggql_sql_serialization[6];
 extern const char pggql_sql_transaction_integrity[6];
 extern const char pggql_sql_deadlock[6];
@@ -50,6 +52,7 @@ static const PggqlClientStatus pggql_response_40000 = {
 
 // codeql[cpp/commented-out-code]
 /*@ predicate host_rollback_status(char *state) =
+      strcmp(state, &pggql_sql_transaction_rollback[0]) == 0 ||
       strcmp(state, &pggql_sql_serialization[0]) == 0 ||
       strcmp(state, &pggql_sql_transaction_integrity[0]) == 0 ||
       strcmp(state, &pggql_sql_deadlock[0]) == 0; // @{
@@ -76,6 +79,7 @@ static const PggqlClientStatus pggql_response_40000 = {
              valid_read_string(result->tag); // @{
     requires valid_read_string(&pggql_sql_error[0]); // @{
     requires valid_read_string(&pggql_sql_denied[0]); // @{
+    requires valid_read_string(&pggql_sql_transaction_rollback[0]); // @{
     requires valid_read_string(&pggql_sql_serialization[0]); // @{
     requires valid_read_string(&pggql_sql_transaction_integrity[0]); // @{
     requires valid_read_string(&pggql_sql_deadlock[0]); // @{
@@ -125,7 +129,8 @@ pggql_client_status(const PGconn *conn, PGresult *result, bool commit)
 		known = severity != NULL && strcmp(severity, pggql_sql_error) == 0;
 		failed = known;
 		denied = strcmp(state, pggql_sql_denied) == 0;
-		rollback = strcmp(state, pggql_sql_serialization) == 0 ||
+		rollback = strcmp(state, pggql_sql_transaction_rollback) == 0 ||
+			strcmp(state, pggql_sql_serialization) == 0 ||
 			strcmp(state, pggql_sql_transaction_integrity) == 0 ||
 			strcmp(state, pggql_sql_deadlock) == 0;
 	}
@@ -169,7 +174,7 @@ pggql_client_status(const PGconn *conn, PGresult *result, bool commit)
 			status = pggql_response_42000;
 			break;
 		case PGGQL_TRANSACTION_ROLLBACK:
-			/* §23.1 has no dedicated subclasses for these host conditions. */
+			/* §23.1 uses the generic rollback condition for these host states. */
 			status = pggql_response_40000;
 			break;
 		case PGGQL_NO_OVERRIDE:

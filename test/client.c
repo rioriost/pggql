@@ -275,32 +275,49 @@ stale_graph(const char *dsn, PGconn *conn)
 	puts("catalog snapshot");
 }
 
-/* §4.9.3. A host integrity failure during a GQL write selects the
- * transaction rollback condition and retains the underlying SQLSTATE. */
+/* §§4.9.3 and 23.1. Retain the host SQLSTATE and supply the generic
+ * rollback condition for a known generic or integrity rollback. */
 static void
 transaction_integrity_rollback(PGconn *conn)
 {
-	PGresult   *res;
-	const char *state;
+	static const struct
+	{
+		const char *state;
+		bool		generic;
+	} cases[] = {
+		{"40000", true},
+		{"40002", true},
+		{"40003", false}
+	};
 
-	PQclear(execute(conn, "BEGIN; SELECT gql.request('CREATE GRAPH rollback_probe ANY');"
-					"SELECT gql.request('SESSION SET GRAPH rollback_probe');"
-					"CREATE FUNCTION pg_temp.reject_integrity() RETURNS trigger LANGUAGE plpgsql AS $$"
-					" BEGIN RAISE SQLSTATE '40002' USING MESSAGE = 'test transaction integrity'; END $$;"
-					"CREATE TRIGGER reject_integrity BEFORE INSERT ON rollback_probe.nodes "
-					"FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_integrity()"));
-	res = PQexec(conn, "SELECT gql.request('INSERT (:Probe)')");
-	state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
-	check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, "40002") == 0 &&
-		  PQtransactionStatus(conn) == PQTRANS_INERROR, PQerrorMessage(conn));
-	expect(conn, res, false, "40000", "error: transaction rollback");
-	PQclear(execute(conn, "ROLLBACK"));
-	res = execute(conn, "SELECT to_regnamespace('rollback_probe') IS NULL AND v "
-					"FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
-	check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0,
-		  "integrity rollback retained changes or prevented the next request");
-	PQclear(res);
-	PQclear(execute(conn, "SELECT gql.request('SESSION CLOSE')"));
+	PQclear(execute(conn, "CREATE FUNCTION pg_temp.reject_rollback() RETURNS trigger LANGUAGE plpgsql AS $$"
+					" BEGIN RAISE EXCEPTION USING ERRCODE = TG_ARGV[0], MESSAGE = 'test transaction rollback'; END $$"));
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+	{
+		PGresult   *res;
+		const char *state;
+		char		sql[256];
+
+		PQclear(execute(conn, "BEGIN; SELECT gql.request('CREATE GRAPH rollback_probe ANY');"
+						"SELECT gql.request('SESSION SET GRAPH rollback_probe')"));
+		snprintf(sql, sizeof(sql), "CREATE TRIGGER reject_rollback BEFORE INSERT ON rollback_probe.nodes "
+				 "FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_rollback('%s')", cases[i].state);
+		PQclear(execute(conn, sql));
+		res = PQexec(conn, "SELECT gql.request('INSERT (:Probe)')");
+		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+		check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, cases[i].state) == 0 &&
+			  PQtransactionStatus(conn) == PQTRANS_INERROR, PQerrorMessage(conn));
+		/* An explicit statement-completion-unknown status stays distinct. */
+		expect(conn, res, false, cases[i].generic ? "40000" : NULL,
+			   cases[i].generic ? "error: transaction rollback" : NULL);
+		PQclear(execute(conn, "ROLLBACK"));
+		res = execute(conn, "SELECT to_regnamespace('rollback_probe') IS NULL AND v "
+						"FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+		check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0,
+			  "rollback retained changes or prevented the next request");
+		PQclear(res);
+		PQclear(execute(conn, "SELECT gql.request('SESSION CLOSE')"));
+	}
 	puts("transaction integrity rollback");
 }
 
@@ -309,7 +326,7 @@ transaction_integrity_rollback(PGconn *conn)
 static void
 commit_priority(PGconn *conn)
 {
-	const char *codes[] = {"42501", "40001", "40002"};
+	const char *codes[] = {"42501", "40000", "40001", "40002"};
 	PGresult   *res;
 
 	PQclear(execute(conn, "CREATE TEMP TABLE commit_probe (code text);"
