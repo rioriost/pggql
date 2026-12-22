@@ -1022,6 +1022,57 @@ next_token(GqlParser *parser)
 		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a separator between GQL tokens");
 }
 
+/* Registered only by the regression suite. Report the token categories
+ * and half-open byte ranges used by the independent ASCII XML corpus. */
+PG_FUNCTION_INFO_V1(pg_gql_test_literal_tokens);
+
+Datum
+pg_gql_test_literal_tokens(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	GqlParser	parser = {.source = source, .cursor = source, .request_syntax = true};
+	StringInfoData trace;
+
+	initStringInfo(&trace);
+	for (next_token(&parser); parser.token != TOKEN_END; next_token(&parser))
+	{
+		const char *kind;
+
+		switch (parser.token)
+		{
+			case TOKEN_IDENTIFIER:
+				kind = "word";
+				break;
+			case TOKEN_NUMBER:
+				kind = "integer";
+				break;
+			case TOKEN_EXTENDED_INTEGER:
+				kind = "extended-integer";
+				break;
+			case TOKEN_APPROX_NUMBER:
+				kind = "scientific";
+				break;
+			case TOKEN_STRING:
+				kind = "single-quoted";
+				break;
+			case TOKEN_DOUBLE_QUOTED:
+				kind = "double-quoted";
+				break;
+			case '+':
+				kind = "plus";
+				break;
+			case '-':
+				kind = "minus";
+				break;
+			default:
+				elog(ERROR, "unexpected token in GQL literal test corpus");
+		}
+		appendStringInfo(&trace, "%s%s:%d-%d", trace.len ? " " : "", kind,
+						 (int) (parser.start - source), (int) (parser.cursor - source));
+	}
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(trace.data, trace.len));
+}
+
 #define GQL_TOKEN_WORD(name) #name
 #include "token_checks.h"
 #undef GQL_TOKEN_WORD

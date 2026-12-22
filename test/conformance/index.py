@@ -206,12 +206,12 @@ def replay_derivation(rules, symbol, derivation):
         raise ValueError(f"extra child in derivation of {symbol!r}")
 
 
-def derives(rules, source):
-    """Check the lexical productions before deriving a complete program."""
+def derive_corpus_program(rules, source):
+    """Return the program decision and the spans of its recognized lexemes."""
     scientific_type = "unsigned decimal in scientific notation"
     scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
-    words = re.findall(rf"""{scientific}|[A-Za-z_0-9]+|''|""|[()+,{{}}-]""", source)
-    if "".join(words) != re.sub(r"[ \t\n\r]", "", source):
+    words = list(re.finditer(rf"""{scientific}|[A-Za-z_0-9]+|''|""|[()+,{{}}-]""", source))
+    if "".join(word.group() for word in words) != re.sub(r"[ \t\n\r]", "", source):
         raise ValueError("unexpected test terminal")
     terminals = {symbol[1] for alternatives in rules.values() for rhs in alternatives
                  for symbol in rhs if isinstance(symbol, tuple)}
@@ -220,27 +220,41 @@ def derives(rules, source):
     # separate source lexemes, even when it sees no complete one.
     lexical[scientific_type] = set()
     tokens = []
-    for word in words:
+    trace = []
+    for match in words:
+        word = match.group()
         if re.fullmatch(scientific, word):
             symbol = scientific_type
+            kind = "scientific"
         elif word[0].isdigit():
             symbol = "unsigned decimal integer"
+            kind = "extended-integer" if "_" in word or (len(word) > 1 and word[0] == "0") else "integer"
         elif word in ("''", '""'):
             symbol = "character string literal"
+            kind = "single-quoted" if word[0] == "'" else "double-quoted"
         else:
+            symbol = None
+            kind = {"+": "plus", "-": "minus"}.get(word, "word" if word[0].isalnum() or word[0] == "_" else "punctuation")
+        if symbol is None:
             tokens.append(("token", word.upper() if word.upper() in terminals else "id"))
-            continue
-        if word not in lexical[symbol]:
-            if not derives_tokens(rules, symbol, [("token", c) for c in word.upper()]):
-                return False
-            lexical[symbol].add(word)
-        tokens.append(("lexeme", word))
+        else:
+            if word not in lexical[symbol]:
+                if not derives_tokens(rules, symbol, [("token", c) for c in word.upper()]):
+                    return False, None
+                lexical[symbol].add(word)
+            tokens.append(("lexeme", word))
+        trace.append(f"{kind}:{match.start()}-{match.end()}")
     # Keep each recognized lexeme atomic in the program chart. Two
     # integers separated by whitespace cannot become a single integer.
     program = dict(rules)
     for symbol, spellings in lexical.items():
         program[symbol] = [(("lexeme", spelling),) for spelling in sorted(spellings)]
-    return derives_tokens(program, "GQL-program", tokens)
+    return derives_tokens(program, "GQL-program", tokens), " ".join(trace)
+
+
+def derives(rules, source):
+    """Check the lexical productions before deriving a complete program."""
+    return derive_corpus_program(rules, source)[0]
 
 
 def derives_tokens(rules, start_symbol, tokens):
@@ -320,14 +334,21 @@ def check_derivations(grammar):
     if len({src for src, _ in cases}) != 43 or len(cases) != 43:
         raise ValueError("unexpected §5.2 witness count")
     literals = sql.split("DO $literal_derivation$", 1)[1].split("END $literal_derivation$;", 1)[0]
-    literal_cases = re.findall(r"^\s*\(\$q\$(.+?)\$q\$, (true|false), ", literals, re.M)
-    if len({src for src, _ in literal_cases}) != 17 or len(literal_cases) != 17:
+    literal_cases = re.findall(
+        r"^\s*\(\$q\$(.+?)\$q\$, (true|false), '[a-z]+', (?:'[^']*'|NULL), ('[^']*'|NULL)\),?$",
+        literals, re.M,
+    )
+    if len({src for src, _, _ in literal_cases}) != 17 or len(literal_cases) != 17:
         raise ValueError("unexpected §5.2 literal witness count")
     rules = productions(grammar)
     check_corrections(rules)
-    for source, valid in cases + literal_cases:
+    for source, valid in cases:
         if derives(rules, source) != (valid == "true"):
             raise ValueError(f"unexpected XML derivation for {source!r}")
+    for source, valid, expected in literal_cases:
+        accepted, trace = derive_corpus_program(rules, source)
+        if accepted != (valid == "true") or trace != (None if expected == "NULL" else expected[1:-1]):
+            raise ValueError(f"unexpected XML literal derivation or token spans for {source!r}")
 
 
 def check_descriptions(conditions):

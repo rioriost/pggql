@@ -3800,34 +3800,45 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
 END $grammar_derivation$;
 
+CREATE FUNCTION pg_temp.literal_token_spans(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_literal_tokens' LANGUAGE C STRICT;
+
 -- §5.2. The XML recognizer checks each literal before combining the
--- complete lexemes in the program derivation.
+-- complete lexemes in the program derivation. Both recognizers must agree
+-- with the same token boundaries, including lexically valid rejections.
 DO $literal_derivation$
 DECLARE
     item record;
     ok boolean;
     value text;
+    spans text;
 BEGIN
     FOR item IN SELECT * FROM (VALUES
-        ($q$RETURN 7 AS v$q$, true, 'numeric', '7'),
-        ($q$RETURN 1_2_3 AS v$q$, true, 'numeric', '123'),
-        ($q$RETURN 123 AS v$q$, true, 'numeric', '123'),
-        ($q$RETURN '' AS v$q$, true, 'text', ''),
-        ($q$RETURN "" AS v$q$, true, 'text', ''),
-        ($q$RETURN 7E0 AS v$q$, true, 'float', '7'),
-        ($q$RETURN 1.e-1 AS v$q$, true, 'float', '0.1'),
-        ($q$RETURN .5E+1 AS v$q$, true, 'float', '5'),
-        ($q$RETURN -1_2.5e1 AS v$q$, true, 'float', '-125'),
-        ($q$RETURN 1__2 AS v$q$, false, 'numeric', NULL),
-        ($q$RETURN 12AS v$q$, false, 'numeric', NULL),
-        ($q$RETURN 1 2 AS v$q$, false, 'numeric', NULL),
-        ($q$RETURN 1e AS v$q$, false, 'float', NULL),
-        ($q$RETURN 1e+ AS v$q$, false, 'float', NULL),
-        ($q$RETURN 1 e0 AS v$q$, false, 'float', NULL),
-        ($q$RETURN 1 E 0 AS v$q$, false, 'float', NULL),
-        ($q$RETURN 1 E -1 AS v$q$, false, 'float', NULL)
-    ) AS cases(src, valid, carrier, expected)
+        ($q$RETURN 7 AS v$q$, true, 'numeric', '7', 'word:0-6 integer:7-8 word:9-11 word:12-13'),
+        ($q$RETURN 1_2_3 AS v$q$, true, 'numeric', '123', 'word:0-6 extended-integer:7-12 word:13-15 word:16-17'),
+        ($q$RETURN 123 AS v$q$, true, 'numeric', '123', 'word:0-6 integer:7-10 word:11-13 word:14-15'),
+        ($q$RETURN '' AS v$q$, true, 'text', '', 'word:0-6 single-quoted:7-9 word:10-12 word:13-14'),
+        ($q$RETURN "" AS v$q$, true, 'text', '', 'word:0-6 double-quoted:7-9 word:10-12 word:13-14'),
+        ($q$RETURN 7E0 AS v$q$, true, 'float', '7', 'word:0-6 scientific:7-10 word:11-13 word:14-15'),
+        ($q$RETURN 1.e-1 AS v$q$, true, 'float', '0.1', 'word:0-6 scientific:7-12 word:13-15 word:16-17'),
+        ($q$RETURN .5E+1 AS v$q$, true, 'float', '5', 'word:0-6 scientific:7-12 word:13-15 word:16-17'),
+        ($q$RETURN -1_2.5e1 AS v$q$, true, 'float', '-125', 'word:0-6 minus:7-8 scientific:8-15 word:16-18 word:19-20'),
+        ($q$RETURN 1__2 AS v$q$, false, 'numeric', NULL, NULL),
+        ($q$RETURN 12AS v$q$, false, 'numeric', NULL, NULL),
+        ($q$RETURN 1 2 AS v$q$, false, 'numeric', NULL, 'word:0-6 integer:7-8 integer:9-10 word:11-13 word:14-15'),
+        ($q$RETURN 1e AS v$q$, false, 'float', NULL, NULL),
+        ($q$RETURN 1e+ AS v$q$, false, 'float', NULL, NULL),
+        ($q$RETURN 1 e0 AS v$q$, false, 'float', NULL, 'word:0-6 integer:7-8 word:9-11 word:12-14 word:15-16'),
+        ($q$RETURN 1 E 0 AS v$q$, false, 'float', NULL, 'word:0-6 integer:7-8 word:9-10 integer:11-12 word:13-15 word:16-17'),
+        ($q$RETURN 1 E -1 AS v$q$, false, 'float', NULL, 'word:0-6 integer:7-8 word:9-10 minus:11-12 integer:12-13 word:14-16 word:17-18')
+    ) AS cases(src, valid, carrier, expected, lexemes)
     LOOP
+        BEGIN
+            spans := pg_temp.literal_token_spans(item.src);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            spans := NULL;
+        END;
+        ASSERT spans IS NOT DISTINCT FROM item.lexemes, item.src;
         ok := true;
         BEGIN
             CASE item.carrier
