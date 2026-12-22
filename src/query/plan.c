@@ -14634,6 +14634,16 @@ check_where_null_sign(const GqlPredicate *predicate)
 		check_contextless_null_sign(scalar);
 }
 
+/* Validate every search condition before deciding which WHEN runs.
+ * A direct null test does not supply a type to the signed primary. */
+static void
+check_case_null_signs(GqlScalarExpr *expr)
+{
+	for (GqlScalarExpr *arm = expr; arm != NULL; arm = arm->continues_conditional ? arm->otherwise : NULL)
+		if (arm->left->kind == GQL_SCALAR_IS_TEST)
+			check_contextless_null_sign(arm->left);
+}
+
 static void
 resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 					  Oid graphid, TupleDesc request_result)
@@ -14677,7 +14687,13 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 		GqlExpr    *input = aggregate ? expr->operand : expr;
 
 		if (flat_return && expr->kind == GQL_EXPR_COMPOUND && !expr->order_key)
+		{
 			check_contextless_null_sign(expr->compound);
+			if (expr->compound->kind == GQL_SCALAR_CASE && !expr->unit_scalar &&
+				expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
+				!query->batched_fixed_match && !query->exists_bodies && !query->table_expressions)
+				check_case_null_signs(expr->compound);
+		}
 		if (!query->is_select && expr->unit_scalar &&
 			(!use_unit_return_aggregates(query) ||
 			 query->quantified || gql_has_path_selection(query)))

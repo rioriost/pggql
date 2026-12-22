@@ -1972,6 +1972,62 @@ BEGIN
 END $where_signed_null$;
 ROLLBACK;
 
+-- §§19.5, 20.7, 20.21 SR 3 and 21.2 SR 67. A searched WHEN
+-- null test supplies no type to the primary of a signed NULL.
+BEGIN;
+DO $case_signed_null$
+DECLARE
+    fixture record;
+    control record;
+    condition text;
+    later boolean;
+    detail text;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH case_signed_null_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH case_signed_null_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (p:Probe) ',1),('MATCH (p:Absent) ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOREACH condition IN ARRAY ARRAY[
+            '(-NULL) IS NULL','(+(NULL)) IS NOT NULL','(-NULLIF(NULL,NULL)) IS NULL',
+            '(-UNKNOWN) IS NULL'
+        ] LOOP
+            FOREACH later IN ARRAY ARRAY[false,true] LOOP
+                q := fixture.prefix || 'RETURN CASE ' ||
+                    CASE WHEN later THEN 'WHEN TRUE THEN FALSE ' ELSE '' END ||
+                    'WHEN ' || condition || ' THEN TRUE ELSE FALSE END AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                    AND NOT EXISTS (SELECT FROM gql.flag(q,'case_signed_null_probe')),q;
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v boolean);
+                    RAISE EXCEPTION 'accepted a contextless signed NULL in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                        AND detail = 'Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+        END LOOP;
+        FOR control IN SELECT * FROM (VALUES
+            ('(-CAST(NULL AS INTEGER)) IS NULL',true),
+            ('(+CAST(NULL AS FLOAT)) IS NOT NULL',false),
+            ('(-NULLIF(1,1)) IS NULL',true),
+            ('((-NULL) + 1e0) IS NULL',true),
+            ('1e0 = (NULL)',false),
+            ('NULL IS NULL',true)
+        ) AS contexts(body,is_true) LOOP
+            q := fixture.prefix || 'RETURN CASE WHEN ' || control.body || ' THEN TRUE ELSE FALSE END AS v';
+            ASSERT (SELECT count(*)=fixture.row_count
+                    AND count(*) FILTER (WHERE v) = CASE WHEN control.is_true THEN fixture.row_count ELSE 0 END
+                FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $case_signed_null$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;
