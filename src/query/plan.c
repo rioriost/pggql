@@ -9823,6 +9823,11 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 				 !argument->value.comparison_null_type) ||
 				(is_choice(argument) && default_contextless_result_nulls(argument, false)))
 				argument->default_null_type = true;
+			/* §20.7 SR 1 b. The ELSE occurrence of V1 has no type
+			 * context from the same literal's comparison occurrence. */
+			else if (argument->kind == GQL_SCALAR_NULLIF && !argument->inlined_let &&
+					 !argument->declared_type && scalar_has_comparison_null_literal(argument->left))
+				argument->default_null_type = true;
 		}
 		if (!expr->horizontal && !operand->horizontal &&
 			operand->kind != GQL_EXPR_COMPOUND)

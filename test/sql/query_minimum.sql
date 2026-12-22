@@ -6528,6 +6528,8 @@ BEGIN
             ('DISTINCT CASE TRUE WHEN FALSE THEN (NULL) ELSE NULL END','choice'),
             ('DISTINCT COALESCE(NULL,(NULL))','choice'),
             ('COALESCE(CASE WHEN FALSE THEN (NULL) END,(NULL))','choice'),
+            ($q$ALL NULLIF(NULL,'ant')$q$,'nullif'),
+            ($q$DISTINCT NULLIF((NULL),'ant')$q$,'nullif'),
             ('DISTINCT CASE WHEN TRUE THEN NULL ELSE 17 END','numeric_choice')
         ) cases(expression, site) LOOP
             q := input.prefix||'RETURN COUNT('||fixture.expression||') AS v';
@@ -6550,6 +6552,11 @@ BEGIN
         ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA05'] AND
                ARRAY(SELECT feature_id FROM gql.flag(q,graph))=ARRAY['GA05'],q;
         ASSERT pg_temp.check_count_operand_site(graph,q,'cast'),q;
+        ASSERT (SELECT v=0 FROM gql.request(q) t(v bigint)),q;
+        q := 'RETURN COUNT('||arg||$q$NULLIF(CAST(NULL AS STRING),'ant')) AS v$q$;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA05'] AND
+               ARRAY(SELECT feature_id FROM gql.flag(q,graph))=ARRAY['GA05'],q;
+        ASSERT pg_temp.check_count_operand_site(graph,q,'typed_nullif'),q;
         ASSERT (SELECT v=0 FROM gql.request(q) t(v bigint)),q;
         q := 'MATCH (n:Counter) RETURN COUNT('||arg||'n.word) AS v';
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,graph)),q;

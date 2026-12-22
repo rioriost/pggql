@@ -8619,6 +8619,20 @@ pg_gql_test_count_operand_site(PG_FUNCTION_ARGS)
 				VERIFY(is_choice(scalar) && !scalar->default_null_type && type->family == GQL_TYPED_DEC);
 				VERIFY(type->scale == 0);
 			}
+			else if (strcmp(expected, "nullif") == 0)
+			{
+				const GqlValueType *context = scalar->left->value.comparison_null_type;
+
+				VERIFY(scalar->kind == GQL_SCALAR_NULLIF && scalar->default_null_type);
+				VERIFY(type->family == GQL_TYPED_BOOL && operand->type == JSONBOID);
+				VERIFY(context && context->family == GQL_TYPED_STRING && context->nullable);
+				VERIFY(!scalar->left->default_null_type);
+			}
+			else if (strcmp(expected, "typed_nullif") == 0)
+			{
+				VERIFY(scalar->kind == GQL_SCALAR_NULLIF && scalar->left->kind == GQL_SCALAR_CAST);
+				VERIFY(type->family == GQL_TYPED_STRING && !scalar->default_null_type);
+			}
 			else
 			{
 				bool		defaulted = strcmp(expected, "default") == 0;
