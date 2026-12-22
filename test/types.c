@@ -6925,6 +6925,84 @@ pg_gql_test_statement_sites(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §4.8.1. A shared EXISTS plan still has a lexical result for each
+ * occurrence. Keep the original children before CASE compaction. */
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_occurrence_sites);
+
+Datum
+pg_gql_test_shared_exists_occurrence_sites(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *mode = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		stable = strcmp(mode, "stable") == 0 || strcmp(mode, "nulls") == 0;
+	bool		nulls = strcmp(mode, "nulls") == 0;
+	bool		rollback = strcmp(mode, "rollback") == 0;
+	bool		scale = strcmp(mode, "scale") == 0;
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlExpr    *result;
+	List	   *occurrences = NIL;
+	ListCell   *cell;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+	query = parse_test_request(source);
+	result = linitial(query->projections);
+	for (GqlScalarExpr *arm = result->compound; arm->kind == GQL_SCALAR_CASE; arm = arm->otherwise)
+	{
+		const GqlScalarExpr *test = arm->left;
+
+		if (test->kind == GQL_SCALAR_AND)
+			test = test->left;
+		VERIFY(test->kind == GQL_SCALAR_REFERENCE && test->reference->kind == GQL_EXPR_EXISTS);
+		occurrences = lappend(occurrences, test->reference);
+		if (!arm->continues_conditional)
+			break;
+	}
+	VERIFY(list_length(occurrences) == 180);
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	check_linear_sites(query);
+	VERIFY(((GqlExpr *) linitial(occurrences))->exists_run);
+	VERIFY(result->compound->continues_conditional != stable);
+	foreach(cell, occurrences)
+	{
+		const GqlExpr *probe = lfirst(cell);
+		const GqlQuerySites *sites = probe->exists_match->sites;
+		int			index = foreach_current_index(cell);
+		bool		odd = index % 2 != 0;
+		List	   *columns;
+		const GqlTypeField *first;
+		const GqlTypeField *second;
+		GqlNumericDescriptor numeric;
+
+		VERIFY(sites && gql_unit_child_input(&sites->composite.input));
+		VERIFY(!gql_type_precedence(sites->composite.input.record, query->sites->return_row.record));
+		VERIFY(gql_linear_sites_match(sites));
+		VERIFY(gql_omitted_type(sites->projection.result));
+		VERIFY(gql_returns_working_table(&sites->composite));
+		columns = gql_effective_columns(&sites->composite.output);
+		VERIFY(list_length(columns) == 2);
+		first = linitial(columns);
+		second = lsecond(columns);
+		VERIFY(!strcmp(first->name, odd && !nulls ? "a" : "z"));
+		VERIFY(!strcmp(second->name, odd && !nulls ? "z" : "a"));
+		VERIFY(second->type->family == GQL_TYPED_BOOL && second->type->nullable == nulls);
+		if (nulls)
+			VERIFY(first->type->family == GQL_TYPED_BOOL && first->type->nullable);
+		else
+		{
+			VERIFY(gql_numeric_descriptor(first->type, &numeric) && !numeric.nullable);
+			VERIFY(numeric.scale == (scale && odd ? 1 : 0));
+		}
+		if (rollback && index == 90)
+			VERIFY(!probe->exists_run_member && !probe->exists_run && probe->exists_sql);
+		else if (!stable && index == 1)
+			VERIFY(probe->exists_run_member && !probe->exists_sql);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 
 /* §20.1 SR 1. Null values and zero-element constructors have
  * declared value types alongside the omitted statement result. */

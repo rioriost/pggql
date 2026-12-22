@@ -8801,6 +8801,7 @@ add_occurrence:
 	first_literal = list_length(run->literal_slots);
 	first_property = list_length(run->property_slots);
 	run->order = lappend_int(run->order, number);
+	run->occurrences = lappend(run->occurrences, expr);
 	run->label_first = lappend_int(run->label_first, first_label + 1);
 	run->literal_first = lappend_int(run->literal_first, first_literal + 1);
 	run->property_first = lappend_int(run->property_first, first_property + 1);
@@ -8901,6 +8902,7 @@ discard_exists_probes(GqlExistsRun *run, int probes, int occurrences, int labels
 		pfree(list_nth(run->label_slots, i));
 	truncate_exists_run_list(&run->probes, probes);
 	truncate_exists_run_list(&run->order, occurrences);
+	truncate_exists_run_list(&run->occurrences, occurrences);
 	truncate_exists_run_list(&run->label_first, occurrences);
 	truncate_exists_run_list(&run->label_slots, labels);
 	truncate_exists_run_list(&run->literal_first, occurrences);
@@ -43733,6 +43735,78 @@ emit_exists_probe_dispatch(StringInfo sql, GqlQuery *query, GqlBindings *binding
 		appendStringInfoString(sql, " END");
 }
 
+/* §4.8.1. Shared probes can differ in their result names and exact
+ * types. A direct literal can be typed from the lexical occurrence. */
+static bool
+exists_literal_heading(const GqlQuery *child, const GqlWorkingTypes *input)
+{
+	ListCell   *cell;
+
+	if (!is_standalone_return(child) || child->is_select || child->select_where ||
+		child->grouping != GQL_GROUP_NONE || child->yield_projection || child->omitted_result ||
+		child->implicit_exists_result || child->return_star_position != 0 ||
+		gql_has_page(&child->initial_page) || gql_has_page(&child->input_page) ||
+		gql_has_page(&child->result_page) || child->projections == NIL)
+		return false;
+	foreach(cell, child->projections)
+	{
+		const GqlExpr *item = lfirst(cell);
+		const GqlScalarExpr *scalar;
+		const GqlValue *literal;
+
+		if (item->kind != GQL_EXPR_COMPOUND || !item->alias || !item->compound)
+			return false;
+		scalar = item->compound;
+		if (scalar->kind != GQL_SCALAR_LITERAL || !scalar->request_semantics ||
+			scalar->declared_type || scalar->object_family || scalar->inlined_let ||
+			scalar->assignment_test || scalar->assignment_bounds || scalar->value_subquery ||
+			gql_closed_field_type(input->record, item->alias))
+			return false;
+		literal = &scalar->value;
+		if (literal->parameter || literal->bound_parameter || OidIsValid(literal->bound_type) ||
+			literal->bound_isnull || literal->occurrence_sql || literal->comparison_null_type ||
+			literal->graph_value || literal->byte_string)
+			return false;
+		if (!literal->boolean_null && exists_literal_kind(literal) == GQL_EXISTS_LITERAL_UNSUPPORTED &&
+			!scalar_has_comparison_null_literal(scalar))
+			return false;
+	}
+	return true;
+}
+
+static void
+bind_exists_occurrence_sites(const GqlExistsRun *run)
+{
+	const GqlQueryPlan unit = {.request_semantics = true};
+	ListCell   *occurrence;
+	ListCell   *order;
+
+	Assert(list_length(run->occurrences) == run->count && list_length(run->order) == run->count);
+	forboth(occurrence, run->occurrences, order, run->order)
+	{
+		const GqlExpr *expr = lfirst(occurrence);
+		GqlQuery   *child = expr->exists_match;
+		const GqlExistsProbe *probe = list_nth(run->probes, lfirst_int(order) - 1);
+		const GqlQuery *representative = probe->expr->exists_match;
+		ListCell   *cell;
+
+		if (child->sites || !representative->sites ||
+			!gql_unit_child_input(&representative->program_input) ||
+			!exists_literal_heading(child, &representative->program_input))
+			continue;
+		/* Build the child's result from its own projection and the
+		 * immutable declaration of the common incoming scope. */
+		child->program_input = representative->program_input;
+		foreach(cell, child->projections)
+		{
+			const GqlExpr *item = lfirst(cell);
+
+			item->compound->default_null_type = true;
+		}
+		resolve_working_types(child, &unit);
+	}
+}
+
 static void
 resolve_exists_match_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 							  GqlExpr *expr, Oid graphid, bool program_probe)
@@ -43847,6 +43921,8 @@ resolve_exists_match_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPl
 		else
 			emit_exists_probe_dispatch(&sql, query, bindings, plan, graphid, run, row_guard,
 									   &inputs, occurrence, selector, 0, probes);
+		if (plan->request_semantics)
+			bind_exists_occurrence_sites(run);
 		if (selector != NULL)
 			pfree(selector);
 		if (run->selects_arm)

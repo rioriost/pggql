@@ -9,6 +9,7 @@ struct GqlExistsRun
 {
 	List	   *probes;
 	List	   *order;
+	List	   *occurrences;	/* Source EXISTS expressions indexed by order. */
 	List	   *label_first;
 	List	   *label_slots;
 	List	   *literal_first;

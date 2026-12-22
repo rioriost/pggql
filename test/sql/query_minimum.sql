@@ -2562,6 +2562,47 @@ BEGIN
         'MATCH (n:N) RETURN n.v AS x ORDER BY x') t(x gql.property_scalar));
 END $statement_sites$;
 
+-- §§4.8.1 and 14.11. A shared EXISTS probe has its own logical heading
+-- at each source occurrence, including arms removed from the outer CASE.
+CREATE FUNCTION pg_temp.check_shared_exists_occurrence_sites(text,text) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_occurrence_sites' LANGUAGE C STRICT;
+DO $shared_exists_occurrence_sites$
+DECLARE
+    form record;
+    p record;
+    q text;
+    body text;
+BEGIN
+    FOR form IN SELECT * FROM (VALUES ('stable',false),('scheduled',true),('rollback',false),
+                                     ('nulls',false),('scale',true)) AS f(mode,expected) LOOP
+        SELECT string_agg('WHEN EXISTS { RETURN ' ||
+                   CASE WHEN form.mode='nulls' THEN 'NULL AS z, UNKNOWN AS a'
+                        WHEN n%2=1 THEN '1 AS z, TRUE AS a'
+                        WHEN form.mode='scale' THEN '2.0 AS a, FALSE AS z'
+                        ELSE '2 AS a, FALSE AS z' END ||
+                   ' }' ||
+                   CASE WHEN form.mode IN ('stable','nulls') THEN ''
+                        WHEN form.mode='rollback' AND n=91 THEN
+                            ' AND (CASE WHEN EXISTS { RETURN TRUE AS checkpoint } THEN TRUE ELSE FALSE END)'
+                        ELSE ' AND FALSE' END ||
+                   ' THEN FALSE ', '' ORDER BY n) || 'ELSE TRUE END AS v'
+            INTO body FROM generate_series(1,180) n;
+        FOR p IN SELECT * FROM (VALUES ('',1),('MATCH (host:N) ',2),('MATCH (host:Missing) ',0),
+                        ('OPTIONAL MATCH (host:Missing) ',1)) AS i(prefix,rows) LOOP
+            q := p.prefix || 'RETURN CASE ' || body;
+            IF form.mode='scale' THEN
+                ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q))=ARRAY['GL04'],q;
+                ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q,'ctx25'))=ARRAY['GL04'],q;
+            ELSE
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            END IF;
+            ASSERT pg_temp.check_shared_exists_occurrence_sites(q,form.mode),form.mode || ' ' || p.prefix;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=form.expected)=count(*)
+                    FROM gql.request(q) t(v boolean)),form.mode || ' ' || p.prefix;
+        END LOOP;
+    END LOOP;
+END $shared_exists_occurrence_sites$;
+
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_boolean_sites' LANGUAGE C;
 DO $boolean_sites$
