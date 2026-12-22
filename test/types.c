@@ -7085,7 +7085,7 @@ pg_gql_test_shared_exists_occurrence_sites(PG_FUNCTION_ARGS)
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *mode = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	bool		nulls = strcmp(mode, "nulls") == 0;
-	bool		computed = strcmp(mode, "computed") == 0;
+	bool		computed = strcmp(mode, "computed") == 0 || strcmp(mode, "choices") == 0;
 	bool		computed_text = strcmp(mode, "computed_text") == 0;
 	bool		stable = strcmp(mode, "stable") == 0 || nulls || computed || computed_text;
 	bool		rollback = strcmp(mode, "rollback") == 0;

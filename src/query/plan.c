@@ -43793,10 +43793,29 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families)
 
 	if (!scalar || !scalar->request_semantics || scalar->declared_type || scalar->object_family ||
 		scalar->inlined_let || scalar->assignment_test || scalar->assignment_bounds ||
-		scalar->value_subquery || scalar->continues_conditional ||
-		scalar->arithmetic_steps || scalar->concat_steps)
+		scalar->value_subquery || scalar->arithmetic_steps || scalar->concat_steps)
 		return false;
 	check_stack_depth();
+	if (scalar->kind == GQL_SCALAR_CASE || scalar->kind == GQL_SCALAR_COALESCE)
+	{
+		bool		searched = scalar->kind == GQL_SCALAR_CASE;
+		const GqlScalarExpr *arm = scalar;
+
+		for (;;)
+		{
+			const GqlScalarExpr *result = searched ? arm->right : arm->left;
+			const GqlScalarExpr *tail = gql_scalar_tail(arm);
+
+			if ((searched && !exists_heading_scalar(arm->left, GQL_TYPED_BOOL)) ||
+				(result && !exists_heading_scalar(result, families | GQL_TYPED_NULL)))
+				return false;
+			if (!arm->continues_conditional)
+				return !tail || exists_heading_scalar(tail, families | GQL_TYPED_NULL);
+			if (!tail || tail->kind != scalar->kind)
+				return false;
+			arm = tail;
+		}
+	}
 	if (scalar_is_arithmetic(scalar))
 		return (families & numeric) && exists_heading_scalar(scalar->left, numeric) &&
 			(monadic_sign(scalar) || exists_heading_scalar(scalar->right, numeric));
