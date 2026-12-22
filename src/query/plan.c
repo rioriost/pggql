@@ -6928,6 +6928,18 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	}
 	if (!comparison_inference_source(expr))
 		return NULL;
+	if (bindings && expr->kind == GQL_SCALAR_REFERENCE && expr->reference->unit_extremum &&
+		expr->reference->map_property && expr->reference->operand)
+	{
+		const GqlExpr *operand = expr->reference->operand;
+
+		/* §20.9 SR 8 c). The open carrier of a unit MIN/MAX can
+		 * still carry the full proven scalar declaration of its operand. */
+		type = operand->kind == GQL_EXPR_COMPOUND ?
+			comparison_context_type(bindings, operand->compound) :
+			comparison_property_type(bindings, operand);
+		return known_scalar_result(type) ? type : NULL;
+	}
 	if (expr->kind == GQL_SCALAR_NULLIF && !scalar_has_comparison_null_literal(expr->left))
 	{
 		type = comparison_context_type(bindings, expr->left);

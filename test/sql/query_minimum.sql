@@ -6600,6 +6600,34 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22011' THEN NULL;
     END;
 
+    -- A unit extremum keeps the operand declaration for comparison
+    -- NULLs even when no operand row supplies a material value.
+    FOR fixture IN
+        SELECT * FROM (VALUES
+            ('MATCH (n:Probe) ',1),
+            ('MATCH (n:AbsentProbe) ',0),
+            ('OPTIONAL MATCH (n:AbsentProbe) ',NULL)
+        ) branches(prefix,cardinality) CROSS JOIN (VALUES
+            ('MIN(n.word)','IV011'),
+            ('MAX((n).word)','IV011'),
+            ('MAX(CASE WHEN TRUE THEN n.word ELSE 17 END)','IV011 | DECIMAL(131072,0)'),
+            ('MIN(COALESCE(n.word,17))','IV011 | DECIMAL(131072,0)'),
+            ($q$MAX(CASE WHEN TRUE THEN n.word ELSE 'ant' END)$q$,'IV011')
+        ) expressions(peer,declared)
+    LOOP
+        q := fixture.prefix || 'RETURN ' || fixture.peer || ' AS v';
+        ASSERT pg_temp.null_site('USE comparison_null_open '||q,fixture.declared,true),q;
+        FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
+            q := fixture.prefix || format(pattern,fixture.peer);
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,1),q;
+            IF fixture.cardinality IS NOT NULL THEN
+                SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
+                    FROM gql.request(q) t(v boolean);
+                ASSERT nrows=nnull AND nrows=fixture.cardinality,q;
+            END IF;
+        END LOOP;
+    END LOOP;
+
     -- §20.22 SR 1. The declared length type does not depend on the
     -- runtime type or presence of the source character string.
     FOR fixture IN SELECT * FROM (VALUES
