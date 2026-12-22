@@ -2521,20 +2521,36 @@ pg_gql_test_coalesce_types(PG_FUNCTION_ARGS pg_attribute_unused())
 
 		VERIFY(SPI_connect() == SPI_OK_CONNECT);
 		query = parse_test_request("RETURN CASE WHEN TRUE THEN 1 WHEN FALSE THEN TRUE END AS a, "
-								"CASE 1 WHEN 1 THEN 1 WHEN 2 THEN TRUE ELSE NULL END AS b, "
-								"CASE WHEN FALSE THEN 1 ELSE TRUE END AS c, "
-								"COALESCE(UNKNOWN,1) AS d, COALESCE(UNKNOWN,1,2e0) AS e");
+									"CASE 1 WHEN 1 THEN 1 WHEN 2 THEN TRUE ELSE NULL END AS b, "
+									"CASE WHEN FALSE THEN 1 ELSE TRUE END AS c, "
+									"COALESCE(UNKNOWN,1) AS d, COALESCE(UNKNOWN,1,2e0) AS e, "
+									"COALESCE(UNKNOWN,'a') AS f, "
+									"CASE WHEN NOT UNKNOWN IS NULL THEN UNKNOWN ELSE 'a' END AS g, "
+									"COALESCE('a',UNKNOWN) AS h, "
+									"COALESCE(UNKNOWN,'a','b') AS i, "
+									"COALESCE('a',FALSE) AS j");
 		VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
-		VERIFY(list_length(query->projections) == 5);
+		VERIFY(list_length(query->projections) == 10);
 		foreach(lc, query->projections)
 		{
 			const GqlExpr *expr = lfirst(lc);
 			const GqlValueType *declared;
+			const GqlValueType *published;
+			int			index = foreach_current_index(lc);
 
 			VERIFY(expr->compound != NULL);
 			declared = expr->compound->declared_type;
 			VERIFY(declared && declared->family == GQL_TYPED_ANY && !declared->open);
-			VERIFY(declared->nullable == (foreach_current_index(lc) < 2));
+			VERIFY(declared->nullable == (index != 2 && index != 9));
+			published = gql_closed_field_type(query->sites->composite.result->element, expr->alias);
+			VERIFY(published && !gql_type_precedence(published, declared));
+			if (index >= 5)
+			{
+				GqlValueType *expected = gql_union_type(list_make2(gql_value_type(GQL_TYPED_BOOL, declared->nullable),
+																 gql_value_type(GQL_TYPED_STRING, declared->nullable)));
+
+				VERIFY(!gql_type_precedence(declared, expected));
+			}
 		}
 		VERIFY(SPI_finish() == SPI_OK_FINISH);
 	}

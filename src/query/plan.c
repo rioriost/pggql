@@ -5769,6 +5769,30 @@ factor_bounds(const GqlScalarExpr *expr)
 
 #include "projected_field_type.h"
 
+static bool
+known_scalar_result(const GqlValueType *type)
+{
+	if (!type)
+		return false;
+	if (type->family == GQL_TYPED_ANY && !type->open && type->members)
+	{
+		ListCell   *cell;
+
+		/* Normalized closed unions contain static members. */
+		foreach(cell, type->members)
+		{
+			const GqlValueType *member = lfirst(cell);
+
+			if (member->family != GQL_TYPED_BOOL && member->family != GQL_TYPED_STRING &&
+				!(gql_is_numeric_family(member->family) && member->scale >= 0))
+				return false;
+		}
+		return true;
+	}
+	return type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING ||
+		(gql_is_numeric_family(type->family) && type->scale >= 0);
+}
+
 /* §§20.7, 22.18 and 22.19. Use the same combination for the result
  * heading and for a comparison whose other operand is a NULL literal. */
 static GqlValueType *
@@ -5802,8 +5826,7 @@ choice_result_descriptor(const GqlScalarExpr *expr, List *types)
 	/* Even a bare NULL contributes to the nullability of the CASE
 	 * result expressions in a statically combined COALESCE. */
 	if (expr->request_semantics &&
-		(type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING ||
-		 gql_is_numeric_family(type->family)))
+		(gql_is_numeric_family(type->family) || known_scalar_result(type)))
 		return gql_type_variant(type, any_nullable);
 	return gql_type_variant(type, all_nullable);
 }
@@ -6170,6 +6193,7 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 	bool		framed_member = false;
 	bool		null_result = false;
 	bool		all_nullable = true;
+	bool		any_nullable = false;
 	int			prefix = 0;
 	GqlValueType *target = NULL;
 	uint32		durations = 0;
@@ -6186,6 +6210,7 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 	if (predicate || scalar_frame)
 		use = GQL_UNION_FRAME;
 	recursive = input->kind == GQL_SCALAR_COALESCE && input->continues_conditional;
+	null_result = input->coalesce_removed_null;
 	arms = choice_results(input);
 	foreach(lc, arms)
 	{
@@ -6256,6 +6281,7 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 											 GQL_TYPED_INT | GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
 			return;
 		all_nullable &= declared->nullable;
+		any_nullable |= declared->nullable;
 		if (recursive)
 			coalesce_types = lappend(coalesce_types, declared);
 		if (family == INTERVALOID)
@@ -6314,11 +6340,13 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 		root->union_targets = type;
 	if (type->family != GQL_TYPED_ANY || (type->open && !(open && prefix)))
 		return;
-	/* A bare NULL or an omitted ELSE contributes nullability but not
-	 * a family to the static partition. COALESCE only returns NULL when
-	 * none of its arguments can supply a material value. */
-	type = gql_type_variant(type, input->kind == GQL_SCALAR_COALESCE ?
-							all_nullable : null_result || type->nullable);
+	/* §20.7 SR 1 c/d and §22.18 SR 9 d. For a closed scalar union
+	 * the CASE result declarations determine nullability, including
+	 * a NULL argument removed by compaction. */
+	if (input->kind == GQL_SCALAR_COALESCE && !known_scalar_result(type))
+		type = gql_type_variant(type, all_nullable);
+	else
+		type = gql_type_variant(type, null_result || any_nullable || type->nullable);
 	root->union_result = true;
 	/* A nested union can introduce a second numeric component. It
 	 * participates in the result type but never in sibling conversions. */
@@ -6870,30 +6898,6 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		expr : NULL;
 }
 
-static bool
-comparison_known_scalar_type(const GqlValueType *type)
-{
-	if (!type)
-		return false;
-	if (type->family == GQL_TYPED_ANY && !type->open && type->members)
-	{
-		ListCell   *cell;
-
-		/* Normalized closed unions contain static members. */
-		foreach(cell, type->members)
-		{
-			const GqlValueType *member = lfirst(cell);
-
-			if (member->family != GQL_TYPED_BOOL && member->family != GQL_TYPED_STRING &&
-				!(gql_is_numeric_family(member->family) && member->scale >= 0))
-				return false;
-		}
-		return true;
-	}
-	return type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING ||
-		(gql_is_numeric_family(type->family) && type->scale >= 0);
-}
-
 static GqlValueType *
 comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 {
@@ -6918,7 +6922,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	if (declared)
 	{
 		type = comparison_scalar_descriptor(declared);
-		if (comparison_known_scalar_type(type))
+		if (known_scalar_result(type))
 			return type;
 	}
 	if (!comparison_inference_source(expr))
@@ -6926,7 +6930,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	if (expr->kind == GQL_SCALAR_NULLIF && !scalar_has_comparison_null_literal(expr->left))
 	{
 		type = comparison_context_type(bindings, expr->left);
-		return comparison_known_scalar_type(type) ? nullif_result_descriptor(expr, type) : NULL;
+		return known_scalar_result(type) ? nullif_result_descriptor(expr, type) : NULL;
 	}
 	/* IV011 is a known closed scalar domain even while its carrier is
 	 * dynamic. A choice can propagate it when each result arm has a
@@ -6947,7 +6951,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 			else
 			{
 				type = comparison_context_type(bindings, arm);
-				if (!comparison_known_scalar_type(type))
+				if (!known_scalar_result(type))
 					break;
 				has_context = true;
 			}
@@ -7010,7 +7014,7 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 		return true;
 	peer = comparison_context_type(bindings, test->right);
 	if (!peer || (peer->family != GQL_TYPED_NODE && peer->family != GQL_TYPED_EDGE &&
-				  !comparison_known_scalar_type(peer)))
+				  !known_scalar_result(peer)))
 		return false;
 	peer = gql_type_variant(peer, true);
 	if (*type)

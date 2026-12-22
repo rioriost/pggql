@@ -921,6 +921,12 @@ DECLARE
     item record;
 BEGIN
     ASSERT pg_temp.check_coalesce_types();
+    SELECT * INTO STRICT rec FROM gql.request($q$RETURN COALESCE(UNKNOWN,'a') AS a,
+        CASE WHEN NOT UNKNOWN IS NULL THEN UNKNOWN ELSE 'a' END AS b,
+        COALESCE('a',UNKNOWN) AS c, COALESCE(UNKNOWN,'a','b') AS d,
+        COALESCE('a',FALSE) AS e$q$) AS t(a jsonb,b jsonb,c jsonb,d jsonb,e jsonb);
+    ASSERT rec.a = to_jsonb('a'::text) AND ROW(rec.a,rec.b,rec.c,rec.d,rec.e) =
+        ROW(rec.a,rec.a,rec.a,rec.a,rec.a);
     FOR item IN VALUES
         ('9007199254740993,TRUE,2e0', '9007199254740993','TRUE,2e0','9007199254740993'),
         ('1,TRUE,2.00','1','TRUE,2.00','1'),
