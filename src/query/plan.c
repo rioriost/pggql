@@ -14751,9 +14751,27 @@ default_input_sort_null(GqlExpr *expr)
 		(void) default_contextless_result_nulls(expr->compound, true);
 }
 
+/* §16.17 SR 5. A binding reference keeps the declared type from this
+ * key's amended record when the ordering uses its graph-local ID. */
 static void
-lower_fixed_sort_key(const GqlQuery *query, const GqlBindings *bindings, GqlExpr *expr)
+lower_sort_binding_id(GqlOrderKey *key)
 {
+	GqlExpr    *expr = key->expr;
+
+	if (key->sites)
+	{
+		GqlValueType *type = gql_closed_field_type(key->sites->key.record, expr->variable);
+
+		if (type && (type->family == GQL_TYPED_NODE || type->family == GQL_TYPED_EDGE))
+			expr->sort_reference_type = type;
+	}
+	expr->kind = GQL_EXPR_GRAPH_ID;
+}
+
+static void
+lower_fixed_sort_key(const GqlQuery *query, const GqlBindings *bindings, GqlOrderKey *key)
+{
+	GqlExpr    *expr = key->expr;
 	int			binding;
 
 	expr->order_key = true;
@@ -14775,8 +14793,7 @@ lower_fixed_sort_key(const GqlQuery *query, const GqlBindings *bindings, GqlExpr
 		return;
 	binding = find_entity(bindings, expr->variable);
 	if (binding >= 0 && bindings->entities[binding].scope == GQL_BIND_SINGLETON)
-		/* The sort key has a fixed graph and kind; ordering needs only its identity. */
-		expr->kind = GQL_EXPR_GRAPH_ID;
+		lower_sort_binding_id(key);
 }
 
 static void
@@ -14972,7 +14989,7 @@ resolve_read_input_order(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 						 errmsg("GQL ORDER BY before RETURN does not support vertical aggregates"),
 						 internalerrquery(query->source),
 						 internalerrposition(key->expr->position)));
-			lower_fixed_sort_key(query, bindings, key->expr);
+			lower_fixed_sort_key(query, bindings, key);
 			if (query->batched_input_order)
 				resolve_result_expr(query, bindings, plan, key->expr, graphid, GQL_USE_OPEN_SCALAR);
 			else
@@ -16972,11 +16989,11 @@ resolve_chained_match_pages(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan
 					int			binding = find_entity(bindings, expr->variable);
 
 					if (binding >= 0 && bindings->entities[binding].scope == GQL_BIND_SINGLETON)
-						expr->kind = GQL_EXPR_GRAPH_ID;
+						lower_sort_binding_id(key);
 					else if (binding < 0 && find_path(query, expr->variable, NULL))
 						expr->kind = GQL_EXPR_PATH_IDENTITY;
 				}
-				lower_fixed_sort_key(query, bindings, expr);
+				lower_fixed_sort_key(query, bindings, key);
 				if (expr->kind == GQL_EXPR_COMPOUND && expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
 				{
 					ListCell   *input;
@@ -24277,7 +24294,7 @@ emit_initial_page_sequence(StringInfo sql, const GqlQuery *query, GqlQuery *scop
 							 errmsg("GQL ORDER BY before RETURN does not support vertical aggregates"),
 							 internalerrquery(query->source),
 							 internalerrposition(expr->position)));
-				lower_fixed_sort_key(scope, bindings, expr);
+				lower_fixed_sort_key(scope, bindings, key);
 				resolve_result_expr(scope, bindings, plan, expr, graphid, GQL_USE_OPERAND);
 				if (expr->row_scalar)
 				{
@@ -47683,6 +47700,8 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 	const GqlExpr *ref = expr;
 	GqlValueType *binding_type;
 
+	if (expr->kind == GQL_EXPR_GRAPH_ID && expr->sort_reference_type)
+		return expr->sort_reference_type;
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound &&
 		expr->compound->kind == GQL_SCALAR_REFERENCE)
 	{

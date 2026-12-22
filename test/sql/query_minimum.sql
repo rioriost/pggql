@@ -2709,6 +2709,40 @@ BEGIN
     ASSERT (SELECT NOT ok FROM gql.request(replace(q, ' DESC', ' ASC')) t(ok boolean));
 END $sort_inheritance$;
 
+-- §16.17 SR5. A direct input key keeps its NODE or EDGE type even
+-- when order is computed from an ID and no element is returned.
+CREATE FUNCTION pg_temp.check_reference_sort_keys() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_reference_sort_keys' LANGUAGE C;
+BEGIN;
+DO $reference_sort_keys$
+DECLARE
+    trial record;
+    actual boolean[];
+BEGIN
+    PERFORM gql.request('INSERT (:SortRefStart {mark:TRUE})-[:SortRefLink {mark:TRUE}]->()');
+    PERFORM gql.request('INSERT (:SortRefStart {mark:FALSE})-[:SortRefLink {mark:FALSE}]->()');
+    PERFORM gql.request('INSERT (:SortRefPass)');
+    ASSERT pg_temp.check_reference_sort_keys();
+    FOR trial IN SELECT * FROM (VALUES
+        ('MATCH (n:SortRefStart) ORDER BY n RETURN n.mark IS TRUE AS v',ARRAY[true,false]),
+        ('MATCH (n:SortRefStart) ORDER BY n ORDER BY n DESC RETURN n.mark IS TRUE AS v',ARRAY[false,true]),
+        ('MATCH ()-[e:SortRefLink]->() ORDER BY e DESC RETURN e.mark IS TRUE AS v',ARRAY[false,true]),
+        ('OPTIONAL MATCH (n:SortRefMissing) ORDER BY n RETURN n IS NULL AS v',ARRAY[true]),
+        ('OPTIONAL MATCH ()-[e:SortRefMissing]->() ORDER BY e RETURN e IS NULL AS v',ARRAY[true]),
+        ('MATCH (n:SortRefMissing) ORDER BY n RETURN n IS NULL AS v',ARRAY[]::boolean[]),
+        ('MATCH ()-[e:SortRefMissing]->() ORDER BY e RETURN e IS NULL AS v',ARRAY[]::boolean[]),
+        ('OPTIONAL MATCH (n:SortRefStart) ORDER BY n MATCH (n:SortRefStart) RETURN n IS NULL AS v',ARRAY[false,false]),
+        ('MATCH ()-[e:SortRefLink]->() ORDER BY e MATCH (:SortRefPass) RETURN e IS NULL AS v',ARRAY[false,false])
+    ) AS cases(q, expected) LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(trial.q)),trial.q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(trial.q,'ctx25')),trial.q;
+        SELECT coalesce(array_agg(v ORDER BY pos),ARRAY[]::boolean[]) INTO actual
+        FROM ROWS FROM (gql.request(trial.q) AS (v boolean)) WITH ORDINALITY t(v,pos);
+        ASSERT actual IS NOT DISTINCT FROM trial.expected,trial.q;
+    END LOOP;
+END $reference_sort_keys$;
+ROLLBACK;
+
 -- §16.17 SR5. Project both declared keys before terminal ORDER BY.
 -- The second key orders peers of the first key, including FALSE rows.
 BEGIN;

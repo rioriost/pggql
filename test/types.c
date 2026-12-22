@@ -6892,6 +6892,70 @@ pg_gql_test_sort_children(PG_FUNCTION_ARGS pg_attribute_unused())
 	PG_RETURN_BOOL(true);
 }
 
+/* §16.17 SR 5 e). Both input paths can order by the SQL ID while
+ * preserving the exact NODE or EDGE declaration from the key row. */
+PG_FUNCTION_INFO_V1(pg_gql_test_reference_sort_keys);
+
+Datum
+pg_gql_test_reference_sort_keys(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	const struct
+	{
+		const char *source;
+		const char *binding;
+		uint32		family;
+		bool		nullable;
+		bool		middle;
+	} cases[] = {
+		{"MATCH (n:SortRefStart) ORDER BY n RETURN n IS NULL AS v", "n", GQL_TYPED_NODE, false, false},
+		{"OPTIONAL MATCH (n:SortRefMissing) ORDER BY n RETURN n IS NULL AS v", "n", GQL_TYPED_NODE, true, false},
+		{"MATCH (n:SortRefMissing) ORDER BY n RETURN n IS NULL AS v", "n", GQL_TYPED_NODE, false, false},
+		{"MATCH (n:SortRefStart) ORDER BY n ORDER BY n DESC RETURN n IS NULL AS v", "n", GQL_TYPED_NODE, false, false},
+		{"OPTIONAL MATCH (n:SortRefStart) ORDER BY n MATCH (n:SortRefStart) RETURN n IS NULL AS v",
+		 "n", GQL_TYPED_NODE, true, true},
+		{"MATCH ()-[e:SortRefLink]->() ORDER BY e DESC RETURN e IS NULL AS v", "e", GQL_TYPED_EDGE, false, false},
+		{"OPTIONAL MATCH ()-[e:SortRefMissing]->() ORDER BY e RETURN e IS NULL AS v",
+		 "e", GQL_TYPED_EDGE, true, false},
+		{"MATCH ()-[e:SortRefMissing]->() ORDER BY e RETURN e IS NULL AS v", "e", GQL_TYPED_EDGE, false, false},
+		{"MATCH ()-[e:SortRefLink]->() ORDER BY e MATCH (:SortRefPass) RETURN e IS NULL AS v",
+		 "e", GQL_TYPED_EDGE, false, true}
+	};
+	GqlQuery   *query;
+	const GqlOrderKey *key;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	for (int i = 0; i < lengthof(cases); i++)
+	{
+		const GqlPageClause *page;
+		const GqlValueType *result;
+
+		query = working_query(psprintf("USE ctx25 %s", cases[i].source));
+		page = cases[i].middle ? &query->match_clauses[0].page_after : &query->input_page;
+		VERIFY(page->order_by);
+		for (; page; page = page->next)
+		{
+			const GqlValueType *bound;
+
+			VERIFY(list_length(page->order_by) == 1);
+			key = linitial(page->order_by);
+			VERIFY(key->sites && gql_unit_child_input(&key->sites->key));
+			bound = gql_closed_field_type(key->sites->key.record, cases[i].binding);
+			VERIFY(bound && bound->family == cases[i].family && bound->nullable == cases[i].nullable);
+			VERIFY(key->expr->kind == GQL_EXPR_GRAPH_ID && key->expr->type == gql_type_oid("graphid"));
+			VERIFY(gql_projection_site_type(key->expr, NULL, false) == bound);
+		}
+		result = query->sites->composite.result;
+		VERIFY(list_length(result->element->fields) == 1);
+		VERIFY(gql_closed_field_type(result->element, "v")->family == GQL_TYPED_BOOL);
+	}
+	query = working_query("USE ctx25 MATCH (n:SortRefStart) ORDER BY GRAPH_ID(n) RETURN n IS NULL AS v");
+	key = linitial(query->input_page.order_by);
+	VERIFY(key->expr->kind == GQL_EXPR_GRAPH_ID && !key->expr->sort_reference_type);
+	VERIFY(gql_projection_site_type(key->expr, key->sites->key.record, false)->family != GQL_TYPED_NODE);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §14.3 SR 3–6. Test the nested statement itself, before PostgreSQL
  * can erase projection names or discard an empty row set. */
 /* §§4.8.1 and 14.3. In a fixed read the planner fuses the simple
