@@ -43978,12 +43978,12 @@ exists_heading_input(const GqlScalarExpr *scalar)
 	return true;
 }
 
-static bool exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families);
+static bool exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families, bool bound_parameters);
 
 /* Equality and ordering of closed scalar expressions require the same
  * family, with exact and approximate numbers sharing a numeric domain. */
 static uint32
-exists_heading_comparand(const GqlScalarExpr *scalar)
+exists_heading_comparand(const GqlScalarExpr *scalar, bool bound_parameters)
 {
 	Oid			carrier;
 	uint32		family;
@@ -43999,7 +43999,7 @@ exists_heading_comparand(const GqlScalarExpr *scalar)
 		family = GQL_TYPED_DEC | GQL_TYPED_FLOAT;
 	else
 		family = GQL_TYPED_NULL;
-	return exists_heading_scalar(scalar, family) ? family : 0;
+	return exists_heading_scalar(scalar, family, bound_parameters) ? family : 0;
 }
 
 static bool
@@ -44011,17 +44011,18 @@ exists_heading_comparable(uint32 left, uint32 right)
 /* A simple CASE's comparison operands refer to its one lexical selector.
  * Preserve that link when verifying each alternative of a WHEN clause. */
 static bool
-exists_heading_when(const GqlScalarExpr *test, uint32 selector)
+exists_heading_when(const GqlScalarExpr *test, uint32 selector, bool bound_parameters)
 {
 	if (!exists_heading_input(test))
 		return false;
 	check_stack_depth();
 	if (test->kind == GQL_SCALAR_OR)
-		return exists_heading_when(test->left, selector) && exists_heading_when(test->right, selector);
+		return exists_heading_when(test->left, selector, bound_parameters) &&
+			exists_heading_when(test->right, selector, bound_parameters);
 	if (!test->left || test->left->kind != GQL_SCALAR_CASE_OPERAND)
 		return false;
 	if (test->kind == GQL_SCALAR_COMPARE)
-		return exists_heading_comparable(selector, exists_heading_comparand(test->right));
+		return exists_heading_comparable(selector, exists_heading_comparand(test->right, bound_parameters));
 	return test->kind == GQL_SCALAR_IS_TEST &&
 		(test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL);
 }
@@ -44029,7 +44030,7 @@ exists_heading_when(const GqlScalarExpr *test, uint32 selector)
 /* A closed scalar expression can use ordinary resolution without
  * binding any row names or evaluating the value. */
 static bool
-exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families)
+exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families, bool bound_parameters)
 {
 	const uint32 numeric = GQL_TYPED_DEC | GQL_TYPED_FLOAT;
 	const GqlValue *literal;
@@ -44046,7 +44047,7 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families)
 
 		if (scalar->kind == GQL_SCALAR_SIMPLE_CASE)
 		{
-			selector = exists_heading_comparand(scalar->left);
+			selector = exists_heading_comparand(scalar->left, bound_parameters);
 			arm = scalar->right;
 			if (!selector || !arm || arm->kind != GQL_SCALAR_CASE)
 				return false;
@@ -44058,13 +44059,13 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families)
 			const GqlScalarExpr *result = searched ? arm->right : arm->left;
 			const GqlScalarExpr *tail = gql_scalar_tail(arm);
 
-			if (searched && !(selector ? exists_heading_when(arm->left, selector) :
-							  exists_heading_scalar(arm->left, GQL_TYPED_BOOL)))
+			if (searched && !(selector ? exists_heading_when(arm->left, selector, bound_parameters) :
+							  exists_heading_scalar(arm->left, GQL_TYPED_BOOL, bound_parameters)))
 				return false;
-			if (result && !exists_heading_scalar(result, families | GQL_TYPED_NULL))
+			if (result && !exists_heading_scalar(result, families | GQL_TYPED_NULL, bound_parameters))
 				return false;
 			if (!arm->continues_conditional)
-				return !tail || exists_heading_scalar(tail, families | GQL_TYPED_NULL);
+				return !tail || exists_heading_scalar(tail, families | GQL_TYPED_NULL, bound_parameters);
 			if (!tail || tail->kind != arm->kind)
 				return false;
 			arm = tail;
@@ -44072,33 +44073,48 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families)
 	}
 	if (scalar->kind == GQL_SCALAR_COMPARE || scalar->kind == GQL_SCALAR_NULLIF)
 	{
-		uint32		left = exists_heading_comparand(scalar->left);
+		uint32		left = exists_heading_comparand(scalar->left, bound_parameters);
 		uint32		result = scalar->kind == GQL_SCALAR_COMPARE ? GQL_TYPED_BOOL : left;
 
-		return (families & result) && exists_heading_comparable(left, exists_heading_comparand(scalar->right));
+		return (families & result) &&
+			exists_heading_comparable(left, exists_heading_comparand(scalar->right, bound_parameters));
 	}
 	if (scalar->kind == GQL_SCALAR_IS_TEST &&
 		(scalar->comparison == GQL_COMPARE_IS_NULL || scalar->comparison == GQL_COMPARE_IS_NOT_NULL))
-		return (families & GQL_TYPED_BOOL) && exists_heading_comparand(scalar->left);
+		return (families & GQL_TYPED_BOOL) && exists_heading_comparand(scalar->left, bound_parameters);
 	if (scalar_is_arithmetic(scalar))
-		return (families & numeric) && exists_heading_scalar(scalar->left, numeric) &&
-			(monadic_sign(scalar) || exists_heading_scalar(scalar->right, numeric));
+		return (families & numeric) && exists_heading_scalar(scalar->left, numeric, bound_parameters) &&
+			(monadic_sign(scalar) || exists_heading_scalar(scalar->right, numeric, bound_parameters));
 	if (scalar->kind == GQL_SCALAR_NOT || scalar->kind == GQL_SCALAR_AND ||
 		scalar->kind == GQL_SCALAR_OR || scalar->kind == GQL_SCALAR_XOR)
-		return (families & GQL_TYPED_BOOL) && exists_heading_scalar(scalar->left, GQL_TYPED_BOOL) &&
-			(scalar->kind == GQL_SCALAR_NOT || exists_heading_scalar(scalar->right, GQL_TYPED_BOOL));
+		return (families & GQL_TYPED_BOOL) && exists_heading_scalar(scalar->left, GQL_TYPED_BOOL, bound_parameters) &&
+			(scalar->kind == GQL_SCALAR_NOT || exists_heading_scalar(scalar->right, GQL_TYPED_BOOL, bound_parameters));
 	if (character_result(scalar))
 	{
-		if (!(families & GQL_TYPED_STRING) || !exists_heading_scalar(scalar->left, GQL_TYPED_STRING))
+		if (!(families & GQL_TYPED_STRING) || !exists_heading_scalar(scalar->left, GQL_TYPED_STRING, bound_parameters))
 			return false;
 		if (scalar->kind == GQL_SCALAR_LEFT || scalar->kind == GQL_SCALAR_RIGHT)
-			return exists_heading_scalar(scalar->right, numeric) && scalar_exact_scale(scalar->right) == 0;
-		return !scalar->right || exists_heading_scalar(scalar->right, GQL_TYPED_STRING);
+			return exists_heading_scalar(scalar->right, numeric, bound_parameters) &&
+				scalar_exact_scale(scalar->right) == 0;
+		return !scalar->right || exists_heading_scalar(scalar->right, GQL_TYPED_STRING, bound_parameters);
 	}
 	if (scalar->kind != GQL_SCALAR_LITERAL)
 		return false;
 	literal = &scalar->value;
-	if (literal->bound_parameter || OidIsValid(literal->bound_type) || literal->bound_isnull)
+	if (literal->bound_parameter)
+	{
+		Oid			carrier;
+
+		/* §20.4 SR 3. Use the annotated PVT, including a typed NULL.
+		 * Tagless NULLs and references have no scalar declaration here. */
+		if (!bound_parameters || literal->bound_reference || untyped_null_literal(scalar))
+			return false;
+		carrier = scalar_builtin_family(scalar);
+		return ((families & GQL_TYPED_BOOL) && carrier == BOOLOID) ||
+			((families & GQL_TYPED_STRING) && carrier == TEXTOID) ||
+			((families & numeric) && supported_numeric_type(carrier));
+	}
+	if (OidIsValid(literal->bound_type) || literal->bound_isnull)
 		return false;
 	kind = exists_literal_kind(literal);
 	if (kind == GQL_EXISTS_LITERAL_BOOL || literal->boolean_null)
@@ -44110,20 +44126,13 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families)
 	return (families & GQL_TYPED_NULL) && scalar_has_comparison_null_literal(scalar);
 }
 
-/* §20.4 SR 3. A direct projection reads the scalar PVT already
- * attached by request annotation. The host's plain SQL NULL has no
- * wire type, and a reference parameter follows a separate path. */
 static bool
 exists_heading_projection(const GqlScalarExpr *scalar)
 {
-	Oid			family;
-
-	if (!scalar || scalar->kind != GQL_SCALAR_LITERAL || !scalar->value.bound_parameter)
-		return exists_heading_scalar(scalar, GQL_TYPED_PROPERTY_MASK | GQL_TYPED_NULL);
-	if (!exists_heading_input(scalar) || scalar->value.bound_reference || untyped_null_literal(scalar))
-		return false;
-	family = scalar_builtin_family(scalar);
-	return family == BOOLOID || family == TEXTOID || supported_numeric_type(family);
+	/* Resolve an added parameter expression only when its result has
+	 * one proven comparison family. */
+	return exists_heading_scalar(scalar, GQL_TYPED_PROPERTY_MASK | GQL_TYPED_NULL, false) ||
+		exists_heading_comparand(scalar, true);
 }
 
 static void
@@ -44461,8 +44470,7 @@ exists_unit_projection_heading(const GqlExistsRun *run, GqlQuery *child,
 
 			/* Mixed result families also need the carrier selection
 			 * performed by the ordinary projection planner. */
-			if (!(value->kind == GQL_SCALAR_LITERAL ? exists_heading_projection(value) :
-				  exists_heading_comparand(value)))
+			if (!exists_heading_comparand(value, true))
 				return NIL;
 			closed_scalar = true;
 		}
