@@ -3615,6 +3615,48 @@ check_reference_parameter_choices(void)
 				VERIFY(context && context->family == family && context->nullable);
 			}
 		}
+		/* A unit extremum carries only its input's proven reference
+		 * declaration into explicit and abbreviated comparisons. */
+		{
+			const char *name = node ? "n" : "e";
+			const char *peers[] = {
+				"MIN($p)", "MAX($q)",
+				psprintf("MIN(COALESCE(%s,$p))", name),
+				psprintf("MAX(CASE WHEN TRUE THEN $q ELSE %s END)", name),
+				psprintf("MAX(COALESCE(%s,$untagged,$p))", name)
+			};
+
+			for (int i = 0; i < lengthof(peers); i++)
+			{
+				const char *peer = peers[i];
+				const char *source = psprintf(
+					"MATCH (n:N)-[e:Arc]->() RETURN (NULL) = %1$s AS l, %1$s = NULL AS r, "
+					"CASE NULL WHEN = %1$s THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS c", peer);
+				GqlQuery   *query = gql_parse_query(source, NULL, parameters, &root);
+				const GqlScalarExpr *left;
+				const GqlScalarExpr *right;
+				const GqlScalarExpr *simple;
+				const GqlValueType *context;
+
+				VERIFY(gql_plan_query(query, &graph, NULL, false, false, false, false, false, false, NULL));
+				left = ((GqlExpr *) linitial(query->projections))->compound;
+				right = ((GqlExpr *) lsecond(query->projections))->compound;
+				simple = ((GqlExpr *) lthird(query->projections))->compound;
+				context = simple->left->value.comparison_null_type;
+				VERIFY(simple->right->otherwise->left->right->value.comparison_null_type == context);
+				if (i == lengthof(peers) - 1)
+				{
+					VERIFY(!context && !left->left->value.comparison_null_type &&
+						   !right->right->value.comparison_null_type);
+				}
+				else
+				{
+					VERIFY(context && context->family == family && context->nullable);
+					VERIFY(gql_type_precedence(context, left->left->value.comparison_null_type) == 0);
+					VERIFY(gql_type_precedence(context, right->right->value.comparison_null_type) == 0);
+				}
+			}
+		}
 		for (int i = 0; i < lengthof(scopes); i++)
 		{
 			const char *name = node ? "n" : "e";
@@ -3635,6 +3677,19 @@ check_reference_parameter_choices(void)
 			comparison = llast(query->projections);
 			context = comparison->compound->left->value.comparison_null_type;
 			VERIFY(context && context->family == family && context->nullable);
+
+			if (scopes[i].child_match == NULL)
+			{
+				source = psprintf("%s RETURN MIN(COALESCE(%s,$p)) AS v, "
+								  "MAX(CASE WHEN TRUE THEN $p ELSE %s END) AS w, "
+								  "MAX(NULLIF(%s,$p)) AS x",
+								  scopes[i].match, name, name, name);
+				query = gql_parse_query(source, NULL, parameters, &root);
+				VERIFY(gql_plan_query(query, &graph, NULL, false, false, false, false, false, false, NULL));
+				checked_result_field(query, "v", family, scopes[i].nullable, -1);
+				checked_result_field(query, "w", family, scopes[i].nullable, -1);
+				checked_result_field(query, "x", family, true, -1);
+			}
 		}
 	}
 }

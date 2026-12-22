@@ -5920,6 +5920,15 @@ BEGIN
                     FROM gql.request($1,$2) t(v %s)',fixture.carrier)
                 INTO STRICT result USING q,args,fixture.value;
             ASSERT result.n=choice.column2 AND result.matched=result.n,q;
+            q := format('%s RETURN (NULL) = MIN(COALESCE(%s,$p)) AS l, MAX($q) = NULL AS r, ' ||
+                        'CASE NULL WHEN = MIN($p) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS c, ' ||
+                        'CASE $q WHEN = MAX($p) THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END AS t',
+                        choice.column1,fixture.variable);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+            ASSERT (SELECT count(*)=choice.column2 AND
+                           count(*) FILTER (WHERE l IS NULL AND r IS NULL AND c IS FALSE AND t IS FALSE)=count(*)
+                    FROM gql.request(q,args) t(l boolean,r boolean,c boolean,t boolean)),q;
         END LOOP;
     END LOOP;
     PERFORM gql.request('SESSION SET GRAPH minimum');

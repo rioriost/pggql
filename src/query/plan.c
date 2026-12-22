@@ -5534,6 +5534,24 @@ choice_results(const GqlScalarExpr *expr)
 	return lappend(results, (void *) expr);
 }
 
+static Oid reference_result_carrier(const GqlScalarExpr *expr, const GqlValueType *row,
+									bool comparison, bool *nullable);
+
+/* §20.9 SR 8 c). On a unit input the extremum keeps its operand type.
+ * Require a proven native declaration for that operand. */
+static Oid
+unit_extremum_reference_carrier(const GqlExpr *ref, const GqlValueType *row,
+								bool comparison, bool *nullable)
+{
+	Oid			carrier;
+
+	if (!ref->unit_extremum || !OidIsValid(element_reference_type(ref->type)) ||
+		ref->operand == NULL || ref->operand->kind != GQL_EXPR_COMPOUND)
+		return InvalidOid;
+	carrier = reference_result_carrier(ref->operand->compound, row, comparison, nullable);
+	return carrier == ref->type ? carrier : InvalidOid;
+}
+
 /* §§20.4 and 20.7. Combine the declarations of the result arms,
  * including arms which will not run. */
 static Oid
@@ -5560,6 +5578,8 @@ reference_result_carrier(const GqlScalarExpr *expr, const GqlValueType *row,
 		const GqlValueType *field;
 		Oid			type;
 
+		if (ref->unit_extremum)
+			return unit_extremum_reference_carrier(ref, row, comparison, nullable);
 		if ((!comparison && row == NULL) ||
 			ref->kind != GQL_EXPR_ELEMENT_REFERENCE || ref->variable == NULL ||
 			ref->element_graph == NULL || !ref->element_graph->typed_properties ||
@@ -5617,12 +5637,14 @@ reference_result_carrier(const GqlScalarExpr *expr, const GqlValueType *row,
 }
 
 static GqlValueType *
-reference_choice_type(const GqlScalarExpr *expr, const GqlValueType *row, bool comparison)
+reference_expression_type(const GqlScalarExpr *expr, const GqlValueType *row, bool comparison)
 {
 	Oid			carrier;
 	bool		nullable = false;
 
-	if (!conditional_operand(expr) || !expr->request_semantics)
+	if (!expr->request_semantics ||
+		(!conditional_operand(expr) &&
+		 (expr->kind != GQL_SCALAR_REFERENCE || !expr->reference->unit_extremum)))
 		return NULL;
 	carrier = reference_result_carrier(expr, row, comparison, &nullable);
 	if (!OidIsValid(carrier))
@@ -5760,7 +5782,7 @@ expression_descriptor(const GqlScalarExpr *expr)
 		return expr->value.comparison_null_type;
 	if (conditional_operand(expr))
 	{
-		GqlValueType *reference = reference_choice_type(expr, NULL, false);
+		GqlValueType *reference = reference_expression_type(expr, NULL, false);
 
 		if (reference)
 			return reference;
@@ -6755,7 +6777,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 		return gql_value_type(expr->comparison_reference_family, true);
 	if (expr->kind == GQL_SCALAR_LITERAL && expr->value.bound_parameter && expr->value.bound_reference)
 		return expression_descriptor(expr);
-	type = reference_choice_type(expr, NULL, true);
+	type = reference_expression_type(expr, NULL, true);
 	if (type)
 		return type;
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_PROPERTY)
@@ -47512,7 +47534,7 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 			return gql_binding_table_type(expr->compound->declared_type, false);
 		if (expr->compound->declared_type)
 			return expr->compound->declared_type;
-		reference = reference_choice_type(expr->compound, NULL, false);
+		reference = reference_expression_type(expr->compound, NULL, false);
 		if (reference)
 			return reference;
 		if (expr->compound->request_semantics && character_result(expr->compound))
@@ -48300,7 +48322,16 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan)
 			if (item.operand && !item.operand->table)
 				sites->aggregate_row = amended_row_types(item.row);
 			if (item.row && item.operand == item.row && expr->kind == GQL_EXPR_COMPOUND && !query->is_select)
-				type = reference_choice_type(expr->compound, item.row->record, false);
+				type = reference_expression_type(expr->compound, item.row->record, false);
+			if (item.operand && expr->unit_extremum && !query->is_select)
+			{
+				bool		nullable = false;
+				Oid			carrier = unit_extremum_reference_carrier(expr, item.operand->record, false, &nullable);
+
+				if (OidIsValid(carrier))
+					type = gql_value_type(carrier == gql_type_oid("node_reference") ? GQL_TYPED_NODE : GQL_TYPED_EDGE,
+										  nullable);
+			}
 			if (!type)
 				type = gql_projection_site_type(expr, item.operand ? item.operand->record : row,
 												item.row != NULL);
