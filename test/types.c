@@ -3478,11 +3478,13 @@ check_parameter_sites(void)
 	{
 		const char *query;
 		bool		input_sort;
+		bool		signed_parameter;
 	} comparisons[] = {
-		{"RETURN (NULL)=$p AS v,$p AS pvt", false},
-		{"RETURN CASE NULL WHEN $p THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v,$p AS pvt", false},
-		{"USE ctx25 MATCH (n:N) ORDER BY (NULL)=$p RETURN TRUE AS v,$p AS pvt", true},
-		{"USE ctx25 MATCH (n:N) ORDER BY NULLIF((NULL),$p) RETURN TRUE AS v,$p AS pvt", true}
+		{"RETURN (NULL)=$p AS v,$p AS pvt", false, false},
+		{"RETURN CASE NULL WHEN $p THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v,$p AS pvt", false, false},
+		{"USE ctx25 MATCH (n:N) ORDER BY (NULL)=$p RETURN TRUE AS v,$p AS pvt", true, false},
+		{"USE ctx25 MATCH (n:N) ORDER BY NULLIF((NULL),$p) RETURN TRUE AS v,$p AS pvt", true, false},
+		{"USE ctx25 MATCH (n:N) ORDER BY NULLIF((NULL),-($p)) RETURN TRUE AS v,$p AS pvt", true, true}
 	};
 	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE, .entrysize = sizeof(GqlBoundParameter),
 		.hcxt = CurrentMemoryContext};
@@ -3530,11 +3532,14 @@ check_parameter_sites(void)
 		entry->value = untagged ? (GqlValue) {0} : inputs[i].value;
 		for (int j = 0; j < lengthof(comparisons); j++)
 		{
-			GqlQuery   *query = gql_parse_query(comparisons[j].query, NULL, parameters, &root);
+			GqlQuery   *query;
 			const GqlExpr *expr;
 			const GqlScalarExpr *scalar;
 			const GqlValueType *context;
 
+			if (comparisons[j].signed_parameter && (untagged || !gql_is_numeric_family(inputs[i].family)))
+				continue;
+			query = gql_parse_query(comparisons[j].query, NULL, parameters, &root);
 			VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
 			expr = linitial(query->projections);
 			if (comparisons[j].input_sort)
@@ -3584,7 +3589,16 @@ check_parameter_sites(void)
 				VERIFY(test->right->value.comparison_null_type == context);
 			}
 			else
-				VERIFY(scalar->right->value.bound_parameter && !scalar->right->value.comparison_null_type);
+			{
+				const GqlScalarExpr *parameter = scalar->right;
+
+				if (comparisons[j].signed_parameter)
+				{
+					VERIFY(parameter->kind == GQL_SCALAR_SUBTRACT && parameter->left && !parameter->right);
+					parameter = parameter->left;
+				}
+				VERIFY(parameter->value.bound_parameter && !parameter->value.comparison_null_type);
+			}
 		}
 	}
 	/* §20.24 SR 1 and GR 1 c. The current heading becomes

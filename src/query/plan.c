@@ -6447,6 +6447,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 {
 	Oid			family;
 	GqlValueType *type;
+	bool		signed_numeric = false;
 
 	if (expr->kind == GQL_SCALAR_REFERENCE)
 		return bindings ? comparison_property_type(bindings, expr->reference) : NULL;
@@ -6456,9 +6457,18 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 									   expr->property_name, expr->property_node);
 	/* A literal or explicit CAST can supply a declaration. A bound scalar
 	 * parameter supplies its PVT from the request's declared carrier. */
-	if (expr->default_null_type || expr->inlined_let || expr->value_subquery || expr->declared_type ||
-		expr->object_family || expr->assignment_test || expr->assignment_bounds)
-		return NULL;
+	for (;;)
+	{
+		if (expr->default_null_type || expr->inlined_let || expr->value_subquery || expr->declared_type ||
+			expr->object_family || expr->assignment_test || expr->assignment_bounds)
+			return NULL;
+		/* §20.21 SR 2. A monadic sign preserves the primary's numeric
+		 * declaration, including the bounds and scale of a known peer. */
+		if (!monadic_sign(expr))
+			break;
+		signed_numeric = true;
+		expr = expr->left;
+	}
 	if (expr->kind == GQL_SCALAR_LITERAL)
 	{
 		const GqlValue *value = &expr->value;
@@ -6471,7 +6481,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	else if (expr->kind != GQL_SCALAR_CAST || !expr->explicit_cast)
 		return NULL;
 	family = scalar_builtin_family(expr);
-	if (family != BOOLOID && family != TEXTOID && !supported_numeric_type(family))
+	if (!supported_numeric_type(family) && (signed_numeric || (family != BOOLOID && family != TEXTOID)))
 		return NULL;
 	type = expression_descriptor(expr);
 	/* A numeric peer supplies its declaration only when the scale
