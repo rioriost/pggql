@@ -6964,7 +6964,16 @@ PG_FUNCTION_INFO_V1(pg_gql_test_nullable_child_amendment);
 Datum
 pg_gql_test_nullable_child_amendment(PG_FUNCTION_ARGS)
 {
-	static const char *const names[] = {"n", "o"};
+	static const struct
+	{
+		const char *name;
+		uint32		family;
+		bool		nullable;
+	} callers[] = {
+		{"n", GQL_TYPED_NODE, false},
+		{"o", GQL_TYPED_NODE, true},
+		{"e", GQL_TYPED_EDGE, true}
+	};
 	GqlQuery   *parent;
 	const GqlQuery *child;
 	const GqlWorkingTypes *observed;
@@ -6975,18 +6984,19 @@ pg_gql_test_nullable_child_amendment(PG_FUNCTION_ARGS)
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	parent = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
 								text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	VERIFY(parent->batched_fixed_match == PG_GETARG_BOOL(2));
 	child = projected_exists_child(llast(parent->projections));
 	VERIFY(child->npatterns == 1 && child->where && child->sites);
 	VERIFY(gql_unit_child_input(&child->sites->linear.input));
 	pattern = checked_predicate_sites(child, child->where);
 	observed = &predicate_exists_child(child->where)->sites->linear.input;
 	VERIFY(gql_material_row(observed->record));
-	for (int i = 0; i < lengthof(names); i++)
+	for (int i = 0; i < lengthof(callers); i++)
 	{
-		const char *name = names[i];
+		const char *name = callers[i].name;
 		const GqlValueType *fixed = gql_closed_field_type(child->sites->linear.input.record, name);
 
-		VERIFY(fixed && fixed->family == GQL_TYPED_NODE && fixed->nullable == (i == 1));
+		VERIFY(fixed && fixed->family == callers[i].family && fixed->nullable == callers[i].nullable);
 		VERIFY(gql_closed_field_type(pattern.combined, name) == fixed);
 		VERIFY(gql_closed_field_type(pattern.sanitized, name) == fixed);
 		VERIFY(gql_closed_field_type(observed->record, name) == fixed);

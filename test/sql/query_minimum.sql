@@ -1497,14 +1497,14 @@ ROLLBACK;
 -- §4.15.4 D16. A nested predicate reads the fixed caller row,
 -- including its optional field, alongside the current candidate.
 BEGIN;
-CREATE FUNCTION pg_temp.check_nullable_child_amendment(text,text) RETURNS boolean
+CREATE FUNCTION pg_temp.check_nullable_child_amendment(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_nullable_child_amendment' LANGUAGE C STRICT;
 DO $child_nullable_amendment$
 DECLARE
-    q constant text := $gql$MATCH (n:CallerD16) OPTIONAL MATCH (n)-[:ChoiceD16]->(o:OptionLeafD16)
+    q constant text := $gql$MATCH (n:CallerD16) OPTIONAL MATCH (n)-[e:ChoiceD16]->(o:OptionLeafD16)
         RETURN n.v='yes' AS caller_yes,n.enabled IS TRUE AS caller_enabled,o IS NULL AS missing,
             EXISTS { MATCH (c:CandidateD16) WHERE EXISTS {
-                MATCH (w:WitnessD16) WHERE w.v=c.v AND c.v=n.v AND n.enabled IS TRUE AND o IS NULL
+                MATCH (w:WitnessD16) WHERE w.v=c.v AND c.v=n.v AND n.enabled IS TRUE AND o IS NULL AND e IS NULL
                 RETURN TRUE AS witness } RETURN c } AS hit$gql$;
 BEGIN
     PERFORM gql.request('INSERT (:CallerD16 {v:''yes'',enabled:TRUE})-[:ChoiceD16]->(:OptionLeafD16),
@@ -1513,7 +1513,7 @@ BEGIN
     PERFORM gql.request('INSERT (:CandidateD16 {v:''yes''}),(:CandidateD16 {v:''no''}),
         (:WitnessD16 {v:''yes''})');
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-    ASSERT pg_temp.check_nullable_child_amendment('ctx25',q);
+    ASSERT pg_temp.check_nullable_child_amendment('ctx25',q,false);
     ASSERT (
         WITH expected AS (
             VALUES (true,true,false,false),(true,true,true,true),
@@ -6635,6 +6635,66 @@ BEGIN
     ASSERT (SELECT count(*) = 2 AND bool_and(v) FROM gql.request(q) AS t(v boolean)),q;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $input_sort_null_sites$;
+ROLLBACK;
+
+-- §4.15.4 D16. Read the same material and null-extended parent
+-- fields from an inner candidate on both sides of the pack threshold.
+BEGIN;
+CREATE FUNCTION pg_temp.check_nullable_child_amendment(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_nullable_child_amendment' LANGUAGE C STRICT;
+DO $packed_child_amendment$
+DECLARE
+    stages integer;
+    predicate text;
+    seek_missing boolean;
+    padding text;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH child_amendment {
+        (caller:Caller {word STRING,enabled BOOL}), (leaf:Leaf {word STRING}),
+        (:Candidate {word STRING}), (:Witness {word STRING}), (pad:Pad),
+        (caller)-[:Chosen {enabled BOOL}]->(leaf),
+        (caller)-[:Fwd]->(pad), (pad)-[:Back]->(caller)
+    }');
+    PERFORM gql.request('SESSION SET GRAPH child_amendment');
+    PERFORM gql.request('INSERT
+        (:Caller {word:''yes'',enabled:TRUE})-[:Chosen {enabled:TRUE}]->(:Leaf {word:''kept''}),
+        (:Caller {word:''yes'',enabled:TRUE}),(:Caller {word:''no'',enabled:TRUE}),
+        (:Caller {word:''yes'',enabled:FALSE})');
+    PERFORM gql.request('INSERT (:Candidate {word:''yes''}),(:Candidate {word:''no''}),(:Witness {word:''yes''})');
+    PERFORM gql.request('MATCH (n:Caller) INSERT (n)-[:Fwd]->(:Pad)-[:Back]->(n)');
+
+    FOR stages IN 24..25 LOOP
+        SELECT string_agg(format(' MATCH (n)-[:Fwd]->(pad%s:Pad)-[:Back]->(n)',i),'' ORDER BY i)
+            INTO STRICT padding FROM generate_series(1,stages) AS t(i);
+        FOR predicate,seek_missing IN VALUES
+            ('o IS NULL AND e IS NULL',true),
+            ('o.word=''kept'' AND e.enabled IS TRUE',false)
+        LOOP
+            q := format($gql$MATCH (n:Caller) OPTIONAL MATCH (n)-[e:Chosen]->(o:Leaf)%s
+                RETURN n.word='yes' AS caller_yes,n.enabled IS TRUE AS caller_enabled,o IS NULL AS missing,
+                    EXISTS { MATCH (c:Candidate) WHERE EXISTS {
+                        MATCH (w:Witness) WHERE w.word=c.word AND c.word=n.word AND n.enabled IS TRUE AND (%s)
+                        RETURN TRUE AS witness } RETURN c } AS hit$gql$,padding,predicate);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'child_amendment')),q;
+            ASSERT pg_temp.check_nullable_child_amendment('child_amendment',q,stages=25),q;
+            ASSERT NOT EXISTS (
+                WITH expected AS (
+                    VALUES (true,true,false,NOT seek_missing),(true,true,true,seek_missing),
+                           (false,true,true,false),(true,false,true,false)
+                ), actual AS (
+                    SELECT * FROM gql.request(q)
+                        t(caller_yes boolean,caller_enabled boolean,missing boolean,hit boolean)
+                )
+                (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                UNION ALL
+                (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+            ),q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $packed_child_amendment$;
 ROLLBACK;
 
 DROP EXTENSION pg_gql;
