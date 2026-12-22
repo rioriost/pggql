@@ -1423,11 +1423,13 @@ require a `CAST` where supported.
 | `MIN`, `MAX` | `integer`, `bigint`, `numeric`, `double precision`, `text`, `boolean`; `jsonb` or `gql.property_scalar` for supported dynamic scalar operands | Same as input |
 
 Exact `AVG` divides the exact total without requiring that the total itself
-fit in a `numeric` value. For `gql.request`, its scale is the declared
-operand scale plus 19, capped at 16,383; an exact numeric operand without
-a narrower known scale uses that cap. The result can hold 131,072 integral
-digits in addition to that scale (`ID096`). The declared scale does not
-depend on the row count or values and participates in conditional typing.
+fit in a `numeric` value. For `gql.request`, a known operand scale up to
+16,383 gains up to 19 decimal places, with a cap of 16,383. A known operand
+scale above 16,383 is inherited by the result's GQL declaration. When the
+operand scale is unavailable, the result uses 16,383. The GQL declaration
+allows 131,072 integral digits (`ID096`) and governs conditional typing
+independently of the rows or values. PostgreSQL `numeric` carries material
+results at a scale of at most 16,383.
 Direct SQL `AVG` of `numeric` operands preserves at least the largest
 retained input scale, including after operand `DISTINCT`. At ordinary scales
 it uses PostgreSQL's quotient representation when that does not lose a

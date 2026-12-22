@@ -7382,6 +7382,72 @@ BEGIN
 END $declared_average_scale$;
 DROP FUNCTION pg_temp.check_average_null_site(text,text,text,integer);
 
+-- §20.9 SR 8 d) iii). Check declared precision and scale on both sides
+-- of the SQL limit with typed inputs, including an unselected wider arm.
+CREATE FUNCTION pg_temp.bound_average_site(text,gql.parameter[],integer,integer) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_bound_average_site' LANGUAGE C STRICT;
+\set VERBOSITY sqlstate
+\echo one null product eliminated by AVG
+DO $bound_average_scale$
+DECLARE
+    input_scale int;
+    exec_scale int;
+    numeric_input numeric;
+    item record;
+    args gql.parameter[];
+    q text;
+    form text;
+    actual numeric;
+    details text;
+BEGIN
+    FOREACH input_scale IN ARRAY ARRAY[16363,16364,16365,16383,16384] LOOP
+        exec_scale := least(16383,input_scale+19);
+        numeric_input := ('-1.'||repeat('0',least(input_scale,16383)-1)||'7')::numeric;
+        args := ARRAY[
+            ROW('large_arg',gql.pack_exact_scalar(numeric_input))::gql.parameter,
+            ROW('nil_arg',gql.pack_null_parameter('numeric',least(input_scale,16383)))::gql.parameter,
+            ROW('short_arg',gql.pack_exact_scalar(3.1))::gql.parameter,
+            ROW('unit_arg',gql.pack_exact_scalar(1.0))::gql.parameter];
+        FOR item IN SELECT * FROM (VALUES
+            ('CASE WHEN TRUE THEN $large_arg ELSE $short_arg END',numeric_input,false),
+            ('CASE WHEN TRUE THEN $short_arg ELSE $large_arg END',3.1,false),
+            ('CASE WHEN FALSE THEN $short_arg ELSE $nil_arg END',NULL::numeric,false),
+            ('$nil_arg*$unit_arg',NULL,true),
+            ('CASE WHEN TRUE THEN $short_arg ELSE $large_arg*$unit_arg END',3.1,true)
+        ) AS cases(operand,expected,over_limit)
+        WHERE over_limit = (input_scale > 16383) LOOP
+            q := format('RETURN AVG(%s) AS v',item.operand);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+            ASSERT pg_temp.bound_average_site(q,args,input_scale,greatest(input_scale,exec_scale)),q;
+            SELECT v INTO STRICT actual FROM gql.request(q,args) AS t(v numeric);
+            ASSERT actual IS NOT DISTINCT FROM item.expected AND
+                (actual IS NULL OR scale(actual)=exec_scale),q;
+            FOREACH form IN ARRAY ARRAY['RETURN (NULL) = AVG(%s) AS v','RETURN AVG(%s) = NULL AS v'] LOOP
+                q := format(form,item.operand);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                    NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+                ASSERT pg_temp.bound_average_site(q,args,input_scale,greatest(input_scale,exec_scale)),q;
+                ASSERT (SELECT v IS NULL FROM gql.request(q,args) AS t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+
+    q := 'RETURN AVG($large_arg*$unit_arg) AS v';
+    ASSERT pg_temp.bound_average_site(q,args,16384,16384),q;
+    BEGIN
+        PERFORM FROM gql.request(q,args) AS t(v numeric);
+        RAISE EXCEPTION 'material AVG operand did not report numeric value out of range';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS details = PG_EXCEPTION_DETAIL;
+        ASSERT details='Status: error: data exception - numeric value out of range',details;
+    END;
+    PERFORM set_config('client_min_messages','warning',true);
+    ASSERT (SELECT v IS NULL FROM gql.request('RETURN AVG($nil_arg*$unit_arg) AS v',args) AS t(v numeric));
+END $bound_average_scale$;
+\set VERBOSITY default
+DROP FUNCTION pg_temp.bound_average_site(text,gql.parameter[],integer,integer);
+
 -- §§20.9 SR 8 c) and 20.21 SR 2. An outer sign preserves the unit
 -- extremum's numeric declaration as well as its value.
 DO $signed_unit_extrema$

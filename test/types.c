@@ -9584,6 +9584,65 @@ pg_gql_test_aggregate_site(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(match);
 }
 
+/* §§20.9 SR 8 d) and 21.2 SR 67. Check the input, the declared AVG,
+ * and the heading or contextual NULL before adapting the SQL result. */
+PG_FUNCTION_INFO_V1(pg_gql_test_bound_average_site);
+
+Datum
+pg_gql_test_bound_average_site(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	int			input_scale = PG_GETARG_INT32(2);
+	int			result_scale = PG_GETARG_INT32(3);
+	GqlGraphRef working = {.auth_role = GetSessionUserId()};
+	GqlRootInput root = gql_root_input();
+	const GqlScalarExpr *literal = NULL;
+	const GqlExpr *projection;
+	const GqlExpr *average;
+	const GqlValueType *type;
+	const GqlValueType *field;
+	GqlNumericDescriptor descriptor;
+	GqlQuery   *query;
+	HTAB	   *parameters;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	parameters = gql_read_bound_parameters(PG_GETARG_ARRAYTYPE_P(1), true);
+	query = gql_parse_query(source, NULL, parameters, &root);
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	check_linear_sites(query);
+	projection = linitial(query->projections);
+	average = projection;
+	if (projection->kind == GQL_EXPR_COMPOUND)
+	{
+		const GqlScalarExpr *comparison = projection->compound;
+		const GqlScalarExpr *peer;
+
+		VERIFY(comparison->kind == GQL_SCALAR_COMPARE && comparison->comparison == GQL_COMPARE_EQ);
+		literal = comparison->left->kind == GQL_SCALAR_LITERAL ? comparison->left : comparison->right;
+		peer = literal == comparison->left ? comparison->right : comparison->left;
+		VERIFY(literal->kind == GQL_SCALAR_LITERAL && peer->kind == GQL_SCALAR_REFERENCE);
+		average = peer->reference;
+	}
+	VERIFY(gql_is_vertical_aggregate(average) && average->aggregate == GQL_AGG_AVG);
+	type = gql_projection_site_type(average->operand, query->sites->return_row.record, false);
+	VERIFY(type && gql_numeric_descriptor(type, &descriptor) && descriptor.radix == 10);
+	VERIFY(descriptor.scale == input_scale && descriptor.precision == GQL_MAX_EXACT_INTEGER_DIGITS + input_scale);
+	type = gql_projection_site_type(average, query->sites->return_row.record, false);
+	VERIFY(type && gql_numeric_descriptor(type, &descriptor) && descriptor.radix == 10 && descriptor.nullable);
+	VERIFY(descriptor.scale == result_scale && descriptor.precision == GQL_MAX_EXACT_INTEGER_DIGITS + result_scale);
+	field = gql_closed_field_type(query->sites->composite.result->element, "v");
+	VERIFY(field && field->nullable);
+	if (literal)
+	{
+		VERIFY(field->family == GQL_TYPED_BOOL);
+		VERIFY(check_comparison_null_operand(literal, NULL, descriptor.preferred));
+	}
+	else
+		VERIFY(!gql_type_precedence(type, field));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §21.2 SR 67 b. Observe the COUNT operand before SQL erases the
  * distinction between a typed NULL and a NULL without a declaration. */
 PG_FUNCTION_INFO_V1(pg_gql_test_count_operand_site);
