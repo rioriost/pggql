@@ -7566,9 +7566,19 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 	if (scalar && scalar->kind == GQL_SCALAR_CAST && scalar->explicit_cast &&
 		untyped_null_literal(scalar->left))
 	{
-		VERIFY(strcmp(expected, "CAST STRING(12)") == 0 || strcmp(expected, "STRING(12)") == 0);
-		VERIFY(scalar->type == TEXTOID && scalar->bounds.kind == GQL_BOUND_LENGTH);
-		VERIFY(scalar->bounds.lower == 0 && scalar->bounds.upper == 12);
+		if (gql_is_numeric_family(gql_carrier_family(scalar->type)))
+		{
+			GqlNumericDescriptor numeric;
+			GqlValueType *cast = gql_numeric_type(scalar->type, scalar->bounds, 0, true);
+
+			VERIFY(gql_numeric_descriptor(cast, &numeric) && strcmp(numeric.preferred, expected) == 0);
+		}
+		else
+		{
+			VERIFY(strcmp(expected, "CAST STRING(12)") == 0 || strcmp(expected, "STRING(12)") == 0);
+			VERIFY(scalar->type == TEXTOID && scalar->bounds.kind == GQL_BOUND_LENGTH);
+			VERIFY(scalar->bounds.lower == 0 && scalar->bounds.upper == 12);
+		}
 		VERIFY(!scalar->left->value.comparison_null_type);
 		return true;
 	}
@@ -7599,10 +7609,13 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 	{
 		VERIFY(type->family == GQL_TYPED_STRING && type->bounds.kind == GQL_BOUND_NONE);
 	}
+	else if (strcmp(expected, "BOOLEAN") == 0)
+		VERIFY(type->family == GQL_TYPED_BOOL);
 	else
 	{
-		VERIFY(strcmp(expected, "BOOLEAN") == 0);
-		VERIFY(type->family == GQL_TYPED_BOOL);
+		GqlNumericDescriptor numeric;
+
+		VERIFY(gql_numeric_descriptor(type, &numeric) && strcmp(numeric.preferred, expected) == 0);
 	}
 	return true;
 }
@@ -7767,6 +7780,16 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 			context = "IV011";
 		else if (untyped_null_literal(right))
 			context = "BOOLEAN";
+		else if (right->kind == GQL_SCALAR_LITERAL)
+		{
+			JsonbValue value;
+
+			if (right->value.approximate)
+				context = "FLOAT64";
+			else if (right->value.literal && JsonbExtractScalar(&right->value.literal->root, &value) &&
+					 value.type == jbvNumeric)
+				context = "DECIMAL(131072,0)";
+		}
 		VERIFY(type->family == GQL_TYPED_BOOL && expr->compound->default_null_type);
 		VERIFY(!expr->compound->left->default_null_type);
 		VERIFY(check_comparison_null_operand(expr->compound->left, NULL, context));

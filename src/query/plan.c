@@ -6446,6 +6446,7 @@ static GqlValueType *
 comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 {
 	Oid			family;
+	GqlValueType *type;
 
 	if (expr->kind == GQL_SCALAR_REFERENCE)
 		return bindings ? comparison_property_type(bindings, expr->reference) : NULL;
@@ -6470,7 +6471,12 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	else if (expr->kind != GQL_SCALAR_CAST || !expr->explicit_cast)
 		return NULL;
 	family = scalar_builtin_family(expr);
-	return family == BOOLOID || family == TEXTOID ? expression_descriptor(expr) : NULL;
+	if (family != BOOLOID && family != TEXTOID && !supported_numeric_type(family))
+		return NULL;
+	type = expression_descriptor(expr);
+	/* A numeric peer supplies its declaration only when the scale
+	 * and bounds are already known, independently of its value. */
+	return gql_is_numeric_family(type->family) && type->scale < 0 ? NULL : type;
 }
 
 static void
@@ -6521,7 +6527,8 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 	if (scalar_comparison_null(test->right))
 		return true;
 	peer = comparison_context_type(bindings, test->right);
-	if (!peer || (peer->family != GQL_TYPED_BOOL && peer->family != GQL_TYPED_STRING))
+	if (!peer || (peer->family != GQL_TYPED_BOOL && peer->family != GQL_TYPED_STRING &&
+				  !(gql_is_numeric_family(peer->family) && peer->scale >= 0)))
 		return false;
 	peer = gql_type_variant(peer, true);
 	if (*type)
