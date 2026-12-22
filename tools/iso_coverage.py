@@ -321,7 +321,7 @@ def check_log(text, major):
     return cases | {"tap/" + name for name in tap}
 
 
-def check_unicode(text, major, stamp):
+def check_unicode(text, major, stamp, *, server_only=False):
     ucd, cldr, norm, ident, case, digits, adjacent, ties, differences, equivalent = {
         18: ("16.0", 46, 19965, 275446, 2981, 760, 204518, 25199, 20876, 59895),
         19: ("17.0", 48, 20034, 280248, 3037, 770, 206267, 25432, 21109, 60102),
@@ -334,13 +334,18 @@ def check_unicode(text, major, stamp):
         f"Unicode {ucd} full case mapping: {case} points, {case * 2} comparisons per path",
         f"Unicode {ucd} decimal digits: {digits} code points in four numeric positions",
         f"Unicode {ucd} XID: 2224126 lexer cases",
-        f"Server Unicode {ucd}, ICU Unicode {ucd}, synchronized: t",
-        "UCS_BASIC vs ICU host: passed",
-        f"CLDR {cldr} root: {adjacent} adjacent comparisons at tertiary strength",
-        f"CLDR {cldr} identical: {adjacent} adjacent comparisons, {ties} tertiary ties, {differences} NFD differences",
-        f"UCA {ucd} canonical equivalence: {equivalent} comparisons",
-        "Unicode suite complete",
     ]
+    if server_only:
+        expected.append("Server Unicode suite complete")
+    else:
+        expected += [
+            f"Server Unicode {ucd}, ICU Unicode {ucd}, synchronized: t",
+            "UCS_BASIC vs ICU host: passed",
+            f"CLDR {cldr} root: {adjacent} adjacent comparisons at tertiary strength",
+            f"CLDR {cldr} identical: {adjacent} adjacent comparisons, {ties} tertiary ties, {differences} NFD differences",
+            f"UCA {ucd} canonical equivalence: {equivalent} comparisons",
+            "Unicode suite complete",
+        ]
     markers = ("Inputs SHA-256:", "Unicode ", "Server Unicode ", "UCS_BASIC ", "CLDR ", "UCA ")
     if (re.findall(r"^PostgreSQL (\d+)\.\d+.*$", text, re.M) != [str(major)] or
             [line for line in lines if line.startswith(markers)] != expected or
@@ -348,7 +353,7 @@ def check_unicode(text, major, stamp):
         raise ValueError(f"incomplete or mismatched PG{major} Unicode suite")
 
 
-def run(major, image, output, container, ucd=None):
+def run(major, image, output, container, ucd=None, *, server_only=False):
     before = fingerprint()
     log = output / f"pg{major}.log"
     volumes = ["src", "sql", "test", "LICENSES", "Makefile.pgxs", "pg_gql.control",
@@ -372,16 +377,17 @@ def run(major, image, output, container, ucd=None):
             runuser -u postgres -- sh tools/test-container.sh
             if test -d /ucd; then
                 echo "Unicode tests"
-                runuser -u postgres -- sh test/conformance/unicode.sh /ucd
+                runuser -u postgres -- sh test/conformance/unicode.sh /ucd "$1"
             fi
-        """], stdout=f, stderr=subprocess.STDOUT, check=True)
+        """, "pggql-conformance", "--server-only" if server_only else ""],
+                       stdout=f, stderr=subprocess.STDOUT, check=True)
     if fingerprint() != before:
         raise ValueError("inputs changed while running tests")
     sql, marker, unicode_text = log.read_text().partition("\nUnicode tests\n")
     if bool(marker) != bool(ucd):
         raise ValueError("unexpected or missing Unicode suite")
     if ucd:
-        check_unicode(unicode_text, major, before)
+        check_unicode(unicode_text, major, before, server_only=server_only)
     return check_log(sql, major)
 
 
@@ -710,14 +716,17 @@ def site_review(catalog):
                    runtime="sampled" if recorded and all(hit for _, hit in recorded) else "unverified")
 
 
-def evaluate(rules, passed, unicode_ok):
+def evaluate(rules, passed, unicode_ok, *, server_unicode_ok=False):
+    missing_unicode = set() if unicode_ok else UNICODE.copy()
+    if not (unicode_ok or server_unicode_ok):
+        missing_unicode.update(XID | NORMALIZATION)
     for r in rules.values():
         r.result = "unverified"
         r.observed = False
         if r.scope in ("excluded", "relaxed", "restriction", "reference"):
             r.result = r.scope
         elif (passed is not None and (r.tests or r.key in UNICODE)
-              and (unicode_ok or r.key not in UNICODE | XID | NORMALIZATION)):
+              and r.key not in missing_unicode):
             if not all((case if case.startswith("tap/") else case.split("/")[0]) in passed for case in r.tests.split()):
                 raise ValueError("evidence not run on both servers: " + r.key)
             r.observed = True
@@ -768,9 +777,13 @@ def main():
     parser.add_argument("--jobs", type=int, choices=(1, 2), default=2,
                         help="maximum simultaneous PostgreSQL suites (default: 2)")
     parser.add_argument("--unicode-data", nargs=2, type=Path, metavar=("PG18", "PG19"))
+    parser.add_argument("--unicode-server-only", action="store_true",
+                        help="run server normalization and XID without claiming synchronized collation")
     parser.add_argument("--require-complete", action="store_true",
                         help="fail if any required rule or applicability review is open")
     args = parser.parse_args()
+    if args.unicode_server_only and not args.unicode_data:
+        parser.error("use --unicode-server-only with --unicode-data")
     if args.unicode_data and not args.bases:
         parser.error("use --unicode-data with --bases")
     args.output.mkdir(exist_ok=True, parents=True)
@@ -784,15 +797,19 @@ def main():
     if args.bases:
         with ThreadPoolExecutor(args.jobs) as pool:
             jobs = [pool.submit(run, major, image, args.output, args.container,
-                                args.unicode_data[major - 18] if args.unicode_data else None)
+                                args.unicode_data[major - 18] if args.unicode_data else None,
+                                server_only=args.unicode_server_only)
                     for major, image in enumerate(args.bases, 18)]
             passed = set.intersection(*(job.result() for job in jobs))
         if fingerprint() != stamp:
             sys.exit("inputs changed across PostgreSQL versions")
     if review_fingerprint() != review:
         sys.exit("review inputs changed during collection")
-    summary = evaluate(catalog, passed, bool(args.unicode_data))
-    summary.update(inputs=stamp, review_sha256=review, bases=args.bases, unicode=bool(args.unicode_data))
+    server_unicode = bool(args.unicode_data)
+    synchronized = server_unicode and not args.unicode_server_only
+    summary = evaluate(catalog, passed, synchronized, server_unicode_ok=server_unicode)
+    summary.update(inputs=stamp, review_sha256=review, bases=args.bases,
+                   unicode=synchronized, server_unicode=server_unicode)
     if args.bases:
         summary["log_sha256"] = {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest()

@@ -113,6 +113,8 @@ python3 -B test/check_conformance.py
 python3 -B tools/iso_coverage.py /tmp/pggql-index
 python3 -B tools/iso_coverage.py /tmp/pggql-paired --container container \
     --bases "$IMAGE18" "$IMAGE19" --unicode-data "$UCD16" "$UCD17"
+python3 -B tools/iso_coverage.py /tmp/pggql-bookworm --container container \
+    --bases "$BOOKWORM18" "$BOOKWORM19" --unicode-data "$UCD16" "$UCD17" --unicode-server-only
 ```
 
 Supply local, trusted Linux build images containing PGXS for each major,
@@ -122,12 +124,18 @@ working `pg_config` on PATH. The paired run rebuilds the extension in
 two disposable containers without network access. Set `--jobs 1` to run
 them in sequence when disk space is limited. Both versions must pass
 the same checks in either mode. The run includes regression,
-isolation and TAP tests, then the [Unicode checks](unicode.sh) with
-version-matched PostgreSQL and ICU. Use the pinned corpora for Unicode
+isolation and TAP tests. `--unicode-data` then runs the [Unicode checks](unicode.sh)
+with version-matched PostgreSQL and ICU. Use the pinned corpora for Unicode
 16.0 with CLDR 46 and Unicode 17.0 with CLDR 48 respectively. See
-[Unicode test inputs](../../docs/development_en.md). Omitting
-`--unicode-data` leaves the four §24.2 Unicode claims and the four §21.3
-XID rules without execution evidence. The latter also require SQL checks.
+[Unicode test inputs](../../docs/development_en.md).
+
+Use `--unicode-server-only` with both corpora for builds such as Bookworm
+with older ICU data. The full normalization and lexer sweeps, together
+with the required SQL witnesses, attest §4.16.3.1 P2 and the four §21.3 XID
+rules. The four §24.2(2) claims require the synchronized suite. In
+`result.json`, `server_unicode` records verified server evidence and
+`unicode` records verified synchronized evidence. Both are false when
+`--unicode-data` is omitted.
 Use a new output directory for each run.
 
 With access to licensed local sources, reproduce the numeric 2024 index

@@ -615,18 +615,24 @@ class InventoryTests(unittest.TestCase):
         rules["d"].scope = "excluded"
         self.assertEqual(iso.evaluate(rules, {"foo"}, True)["conformance_percent"], 50.0)
 
-    def test_xid_requires_paired_unicode_and_sql(self):
+    def test_identifier_and_normalization_require_server_unicode_and_sql(self):
         rules = iso.index()
         iso.evidence(rules)
-        for key in iso.XID:
-            case = {key: rules[key]}
-            self.assertTrue(rules[key].tests)
-            required = {"query_minimum", "query_binding_tables"}
-            self.assertEqual(iso.evaluate(case, required, False)["confirmed"], 0)
-            for missing in required:
-                with self.assertRaises(ValueError):
-                    iso.evaluate(case, required - {missing}, True)
-            self.assertEqual(iso.evaluate(case, required, True)["confirmed"], 1)
+        for key in iso.XID | iso.NORMALIZATION:
+            with self.subTest(key=key):
+                case = {key: rules[key]}
+                required = {witness.split("/")[0] for witness in rules[key].tests.split()}
+                self.assertTrue(required)
+                self.assertEqual(iso.evaluate(case, required, False)["confirmed"], 0)
+                self.assertEqual(iso.evaluate(case, None, False, server_unicode_ok=True)["confirmed"], 0)
+                for missing in required:
+                    with self.assertRaises(ValueError):
+                        iso.evaluate(case, required - {missing}, False, server_unicode_ok=True)
+                self.assertEqual(iso.evaluate(case, required, False, server_unicode_ok=True)["confirmed"], 1)
+                self.assertEqual(iso.evaluate(case, required, True)["confirmed"], 1)
+        claims = {key: rules[key] for key in iso.UNICODE}
+        self.assertEqual(iso.evaluate(claims, set(), False, server_unicode_ok=True)["confirmed"], 0)
+        self.assertEqual(iso.evaluate(claims, set(), True)["confirmed"], 4)
 
     def test_isolation_wait_requires_checked_recovery(self):
         spec = (iso.ROOT / "test/specs/storage_conditional_ddl.spec.in").read_text()
@@ -685,6 +691,25 @@ Unicode suite complete"""
                         log.replace("synchronized: t", "synchronized: f"), log.replace("20876", "20875"), log[:-10]):
             with self.assertRaises(ValueError):
                 iso.check_unicode(invalid, 18, "digest")
+        server = log.partition("\nServer Unicode 16.0,")[0] + "\nServer Unicode suite complete"
+        iso.check_unicode(server, 18, "digest", server_only=True)
+        server19 = """PostgreSQL 19.0
+Inputs SHA-256: digest
+Unicode 17.0 normalization: 20034 corpus rows; 400680 comparisons per path
+Unicode 17.0 identity: 280248 assigned scalars outside Part 1, all four forms
+Unicode 17.0 full case mapping: 3037 points, 6074 comparisons per path
+Unicode 17.0 decimal digits: 770 code points in four numeric positions
+Unicode 17.0 XID: 2224126 lexer cases
+Server Unicode suite complete"""
+        iso.check_unicode(server19, 19, "digest", server_only=True)
+        with self.assertRaises(ValueError):
+            iso.check_unicode(server, 18, "digest")
+        for invalid in (log, server.replace("digest", "old"), server.replace("2224126", "7432"),
+                        server.replace("16.0", "17.0"), server + "\nUnicode suite complete",
+                        server.replace("Server Unicode suite complete", ""),
+                        server.replace("Unicode 16.0 XID:", "CLDR skipped\nUnicode 16.0 XID:")):
+            with self.assertRaises(ValueError):
+                iso.check_unicode(invalid, 18, "digest", server_only=True)
 
 
 if __name__ == "__main__":
