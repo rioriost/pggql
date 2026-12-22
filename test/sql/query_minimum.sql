@@ -1887,7 +1887,7 @@ BEGIN
 END $result_sites$;
 
 -- §§20.21 SR 1 and 21.2 SR 67. check_result_sites inspects the
--- captured comparison inputs. Check public execution and feature flags.
+-- captured and replayed comparison inputs. Check public execution and flags.
 DO $captured_comparison_context$
 DECLARE
     op record;
@@ -1898,8 +1898,10 @@ DECLARE
     value numeric;
     comparison boolean;
 BEGIN
-    FOR op IN SELECT * FROM (VALUES ('*',1001,1),('+',481,521)) AS ops(token,result_scale,result_value) LOOP
-        peer := '$q' || repeat(op.token || '$p',520);
+    FOR op IN SELECT * FROM (VALUES
+        ('*$p',1001,1),('+$p',481,521),('+ -2',481,-1039),('+8/-2',1000,-2079)
+    ) AS ops(term,result_scale,result_value) LOOP
+        peer := '$q' || repeat(op.term,520);
         FOR seed IN SELECT * FROM (VALUES
             (gql.pack_exact_scalar(('1.' || repeat('0',481))::numeric),false),
             (gql.pack_null_parameter('numeric',481),true),
@@ -1930,6 +1932,58 @@ BEGIN
         END LOOP;
     END LOOP;
 END $captured_comparison_context$;
+
+-- Keep open and approximate operands outside the exact declaration proof.
+-- Ordered replay must still raise the first reached arithmetic error.
+DO $literal_suffix_context$
+DECLARE
+    maximum constant gql.property_scalar := gql.pack_exact_scalar(repeat('9',131072)::numeric);
+    typed_null constant gql.property_scalar := gql.pack_null_parameter('numeric',481);
+    item record;
+    args gql.parameter[];
+    q text;
+    comparison boolean;
+    detail text;
+BEGIN
+    q := 'MATCH (n:N) RETURN (NULL) = (n.v' || repeat('+8/-2',520) || ') AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+    ASSERT (SELECT count(*) = 2 AND bool_and(v IS NULL) FROM gql.request(q) t(v boolean)),q;
+    args := ARRAY[ROW('q',gql.pack_property_scalar(1::float8))::gql.parameter];
+    q := 'RETURN $q' || repeat('+ -2',520) || ' AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+    ASSERT (SELECT v = -1039 FROM gql.request(q,args) t(v float8)),q;
+    q := 'RETURN (NULL) = ($q' || repeat('+ -2',520) || ') AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+    SELECT v INTO STRICT comparison FROM gql.request(q,args) t(v boolean);
+    ASSERT comparison IS NULL,q;
+
+    FOR item IN SELECT * FROM (VALUES
+        ('$q' || repeat('+1-1',260) || '+1/0',maximum,'22003'),
+        ('$q' || repeat('+1-1',260) || '+1/0',typed_null,'22012'),
+        ('1/0+$q' || repeat('+1',520),maximum,'22012'),
+        ('$q' || repeat('-1+1',260),maximum,NULL)
+    ) AS cases(peer,seed,status) LOOP
+        args := ARRAY[ROW('q',item.seed)::gql.parameter];
+        FOREACH q IN ARRAY ARRAY[
+            format('RETURN (%s) = NULL AS v',item.peer),
+            format('RETURN (NULL) = (%s) AS v',item.peer)
+        ] LOOP
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                SELECT v INTO STRICT comparison FROM gql.request(q,args) t(v boolean);
+                ASSERT item.status IS NULL AND comparison IS NULL,q;
+            EXCEPTION WHEN division_by_zero OR numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLSTATE = item.status AND detail = 'Status: error: data exception - ' ||
+                    CASE item.status WHEN '22003' THEN 'numeric value out of range' ELSE 'division by zero' END,q;
+            END;
+        END LOOP;
+    END LOOP;
+END $literal_suffix_context$;
 
 -- §20.21 SR 2. The signs retain the material declaration of COUNT
 -- while a null operand or padded element supplies the value zero.
