@@ -3391,6 +3391,50 @@ pg_gql_test_mixed_graph_heading(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §§4.3.6 and 16.3. Compare a nullable incoming heading with its
+ * material local candidates before checking the published join heading. */
+PG_FUNCTION_INFO_V1(pg_gql_test_nullable_match_heading);
+
+Datum
+pg_gql_test_nullable_match_heading(PG_FUNCTION_ARGS)
+{
+	static const struct
+	{
+		const char *name;
+		uint32		family;
+		bool		nullable;
+	} columns[] = {
+		{"u", GQL_TYPED_NODE, false},
+		{"e", GQL_TYPED_EDGE, true},
+		{"v", GQL_TYPED_NODE, true}
+	};
+	bool		optional = PG_GETARG_BOOL(2);
+	GqlQuery   *query;
+	GqlPatternSites sites;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
+								text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	VERIFY(query->nmatch_clauses == 3);
+	VERIFY(query->match_clauses[2].optional == optional);
+	sites = gql_pattern_sites(query, &query->sites->linear.input, query->match_clauses[2].end, NULL);
+	VERIFY(sites.comparable && !sites.sanitized->fields);
+	VERIFY(gql_material_row(sites.combined) && list_length(sites.combined->fields) == lengthof(columns));
+	VERIFY(gql_material_row(sites.inner) && list_length(sites.inner->fields) == lengthof(columns));
+	VERIFY(list_length(query->sites->composite.result->element->fields) == lengthof(columns));
+	for (int i = 0; i < lengthof(columns); i++)
+	{
+		const GqlValueType *incoming = gql_closed_field_type(sites.combined, columns[i].name);
+		const GqlValueType *candidate = gql_closed_field_type(sites.inner, columns[i].name);
+
+		VERIFY(incoming && incoming->family == columns[i].family && incoming->nullable == columns[i].nullable);
+		VERIFY(candidate && candidate->family == columns[i].family && !candidate->nullable);
+		checked_result_field(query, columns[i].name, columns[i].family, optional && columns[i].nullable, -1);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §§20.7 SR 5 and 20.11 SR 3. Inspect IV011 before SQL carrier coercion. */
 PG_FUNCTION_INFO_V1(pg_gql_test_property_result_heading);
 

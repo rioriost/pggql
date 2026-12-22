@@ -591,6 +591,62 @@ BEGIN
         ),q;
     END LOOP;
 END $mixed_graph_model$;
+
+-- §4.3.6. A nullable shared binding can compare with a local candidate
+-- without joining it. The OPTIONAL fallback retains each incoming row.
+CREATE FUNCTION pg_temp.nullable_match_heading(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_nullable_match_heading' LANGUAGE C STRICT;
+DO $nullable_shared_match$
+DECLARE
+    c record;
+    q text;
+BEGIN
+    PERFORM gql.request('INSERT (:NullableJoinStart)-[:NullableChosen {marker:TRUE}]->(:NullableJoinEnd),
+        (:NullableJoinStart)-[:NullableOther {marker:FALSE}]->(:NullableJoinEnd)');
+    FOR c IN SELECT * FROM (VALUES
+        ('Repeat','Repeat',false,4),('Repeat','Repeat',true,6),
+        ('Repeat','Missing',false,0),('Repeat','Missing',true,4),
+        ('Missing','Repeat',false,0),('Missing','Repeat',true,0)
+    ) cases(outer_label,inner_label,is_optional,expected_rows) LOOP
+        q := format('MATCH (:%s),(u:NullableJoinStart)
+                     OPTIONAL MATCH (u)-[e:NullableChosen]->(v:NullableJoinEnd)
+                     %s (u)-[e]->(v),(:%s) RETURN u,e,v',
+            c.outer_label, CASE WHEN c.is_optional THEN 'OPTIONAL MATCH' ELSE 'MATCH' END,
+            c.inner_label);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'opening65')),q;
+        ASSERT pg_temp.nullable_match_heading('opening65',q,c.is_optional),q;
+        ASSERT (
+            WITH edges AS (
+                SELECT id,source,target,label,directed,gql.property_map_send(properties) AS payload
+                    FROM opening65.edges WHERE label IN ('NullableChosen','NullableOther')
+            ), incoming AS (
+                SELECT u.id AS u,e.id AS e,e.target AS v,e.label,e.directed,e.payload
+                    FROM opening65.nodes u CROSS JOIN opening65.nodes outer_witness
+                    LEFT JOIN edges e ON e.source=u.id AND e.label='NullableChosen'
+                    WHERE u.labels @> ARRAY['NullableJoinStart'] AND outer_witness.labels @> ARRAY[c.outer_label]
+            ), expected AS (
+                SELECT a.*,true
+                    FROM incoming a LEFT JOIN LATERAL (
+                        SELECT b.id FROM edges b CROSS JOIN opening65.nodes inner_witness
+                            WHERE b.id=a.e AND b.source=a.u AND b.target=a.v AND b.directed
+                              AND inner_witness.labels @> ARRAY[c.inner_label]
+                    ) matched ON true
+                    WHERE c.is_optional OR matched.id IS NOT NULL
+            ), actual AS (
+                SELECT (u).id,(e).id,(v).id,(e).label,(e).directed,gql.property_map_send((e).properties),
+                       (u).graph='opening65' AND ((e).id IS NULL OR (e).graph='opening65')
+                           AND ((v).id IS NULL OR (v).graph='opening65')
+                    FROM gql.request(q) t(u gql.typed_node_value,e gql.typed_edge_value,v gql.typed_node_value)
+            )
+            SELECT (SELECT count(*) FROM expected)=c.expected_rows AND NOT EXISTS (
+                (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                UNION ALL
+                (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+            )
+        ),q;
+    END LOOP;
+END $nullable_shared_match$;
 ROLLBACK;
 
 -- §24.2(1), Cor. 1. One root schema, GC04 + GG01. No automatic population.
