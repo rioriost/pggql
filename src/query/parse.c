@@ -3227,6 +3227,18 @@ quoted_label_operand(const GqlParser *parser)
 	return scan_labeled_keyword(&next, &negated);
 }
 
+static void
+parse_label_predicate(GqlParser *parser, GqlExpr *expr, const char *start, bool negated)
+{
+	if (expr->kind != GQL_EXPR_VARIABLE)
+		parse_error(parser, ERRCODE_SYNTAX_ERROR, "a GQL labeled predicate requires an element variable");
+	flag_feature(parser, "G111", start);
+	expr->kind = GQL_EXPR_LABELED;
+	expr->label_negated = negated;
+	expr->label_filter = palloc(sizeof(GqlLabelFilter));
+	*expr->label_filter = parse_label_filter(parser);
+}
+
 static bool
 parse_labeled_suffix(GqlParser *parser, GqlExpr *expr)
 {
@@ -3246,13 +3258,7 @@ parse_labeled_suffix(GqlParser *parser, GqlExpr *expr)
 	}
 	else
 		return false;
-	if (expr->kind != GQL_EXPR_VARIABLE)
-		parse_error(parser, ERRCODE_SYNTAX_ERROR, "a GQL labeled predicate requires an element variable");
-	flag_feature(parser, "G111", start);
-	expr->kind = GQL_EXPR_LABELED;
-	expr->label_negated = negated;
-	expr->label_filter = palloc(sizeof(GqlLabelFilter));
-	*expr->label_filter = parse_label_filter(parser);
+	parse_label_predicate(parser, expr, start, negated);
 	return true;
 }
 
@@ -7927,31 +7933,34 @@ prepare_constructor(GqlParser *parser, GqlScalarExpr *expr, GqlScalarContext con
 
 static bool flag_sort_pattern(const GqlPattern *p, const char *name, uint32 *family);
 
-/* §20.7 SR 2g (Cor.1) applies §19.8 to the original selector.
- * Only check binding kinds visible in the completed local MATCH. */
-static void
-check_simple_directed_selector(GqlParser *parser, const GqlScalarExpr *selector)
+/* §20.7 SR 2g (Cor.1) applies §19.8 and §19.9 to the original
+ * selector. A completed local MATCH can prove singleton degree. */
+static bool
+check_simple_element_selector(GqlParser *parser, const GqlScalarExpr *selector, bool edge_only)
 {
 	const GqlQuotedMatchScope *scope = parser->quoted_match_scope;
 	const GqlQuery *query = parser->flag_scope.query;
 
 	if (!element_predicate_operand(selector))
 		parse_error(parser, ERRCODE_SYNTAX_ERROR,
-					"GQL IS DIRECTED requires an element variable reference");
+					edge_only ? "GQL IS DIRECTED requires an element variable reference" :
+					"a GQL labeled predicate requires an element variable reference");
 	if (!query || !scope || scope->query != query)
-		return;
+		return false;
 	for (int i = 0; i < query->npatterns; i++)
 	{
 		uint32		family;
 
 		if (flag_sort_pattern(&query->patterns[i], selector->reference->variable, &family))
 		{
-			if (family != GQL_TYPED_EDGE)
+			if (family != GQL_TYPED_EDGE && (edge_only || family != GQL_TYPED_NODE))
 				parse_error(parser, ERRCODE_SYNTAX_ERROR,
-							"GQL IS DIRECTED requires a singleton edge variable");
-			return;
+							edge_only ? "GQL IS DIRECTED requires a singleton edge variable" :
+							"a GQL labeled predicate requires a singleton element variable");
+			return true;
 		}
 	}
+	return false;
 }
 
 static GqlScalarExpr *
@@ -8000,7 +8009,7 @@ parse_normalized_suffix(GqlParser *parser, GqlScalarExpr *input, GqlScalarContex
 		}
 	}
 	else if (form == GQL_NORMAL_UNSPECIFIED && case_selector && keyword(&next, "DIRECTED"))
-		check_simple_directed_selector(parser, case_selector);
+		(void) check_simple_element_selector(parser, case_selector, true);
 	else if (form == GQL_NORMAL_UNSPECIFIED && input->kind != GQL_SCALAR_CASE_OPERAND &&
 			 keyword(&next, "DIRECTED"))
 	{
@@ -8176,10 +8185,41 @@ balance_simple_when(GqlParser *parser, GqlScalarContext context, const List *tes
 	return either;
 }
 
-/* §20.7 SR 2g (Cor.1). The flagger must recognize the same optional
- * predicates as a searched CASE, including the colon spelling. These
- * parsers rewrite the variable in place, so each alternative needs
- * its own copy. Keep the selector intact for the next WHEN. */
+static GqlScalarExpr *
+parse_simple_labeled_when(GqlParser *parser, GqlScalarContext context,
+						  const GqlScalarExpr *selector, bool *expand_case)
+{
+	const char *start = parser->start;
+	GqlParser	next = *parser;
+	GqlScalarExpr *test;
+	bool		negated = false;
+
+	if (parser->token != ':')
+	{
+		if (!keyword(parser, "IS"))
+			return NULL;
+		if (!scan_labeled_keyword(&next, &negated))
+		{
+			if (next.text != NULL)
+				pfree(next.text);
+			return NULL;
+		}
+	}
+	if (!check_simple_element_selector(parser, selector, false) && !parser->flags)
+		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
+					"GQL simple CASE label predicates require a local singleton MATCH binding");
+	*parser = next;
+	test = make_scalar_expr(parser, GQL_SCALAR_REFERENCE, context);
+	test->reference = palloc_object(GqlExpr);
+	*test->reference = *selector->reference;
+	next_token(parser);
+	parse_label_predicate(parser, test->reference, start, negated);
+	*expand_case = parser->flags == NULL;
+	return test;
+}
+
+/* §20.7 SR 2g (Cor.1). The flagger recognizes the remaining
+ * optional element predicates using a separate copy for each WHEN. */
 static GqlScalarExpr *
 flag_simple_element_predicate(GqlParser *parser, GqlScalarContext context,
 							  const GqlScalarExpr *selector)
@@ -8191,13 +8231,12 @@ flag_simple_element_predicate(GqlParser *parser, GqlScalarContext context,
 	input = make_scalar_expr(parser, GQL_SCALAR_REFERENCE, context);
 	input->reference = palloc_object(GqlExpr);
 	*input->reference = *selector->reference;
-	if (parse_labeled_suffix(parser, input->reference))
-		return input;
 	return parse_normalized_suffix(parser, input, context, NULL);
 }
 
 static GqlScalarExpr *
-parse_simple_when(GqlParser *parser, int depth, GqlScalarContext context, const GqlScalarExpr *selector)
+parse_simple_when(GqlParser *parser, int depth, GqlScalarContext context,
+				  const GqlScalarExpr *selector, bool *expand_case)
 {
 	GqlScalarExpr *condition = NULL;
 	GqlScalarExpr *operand = NULL;
@@ -8218,10 +8257,11 @@ parse_simple_when(GqlParser *parser, int depth, GqlScalarContext context, const 
 		else
 			operand = make_scalar_expr(parser, GQL_SCALAR_CASE_OPERAND, context);
 		operand->object_family = selector->object_family;
-		test = parse_normalized_suffix(parser, operand, context, selector);
-		if (test == NULL && parser->flags &&
-			(parser->token == ':' || (keyword(parser, "IS") &&
-									  is_test_suffix(parser, false, false) == GQL_COMPARE_BOOLEAN)))
+		test = parse_simple_labeled_when(parser, context, selector, expand_case);
+		if (test == NULL)
+			test = parse_normalized_suffix(parser, operand, context, selector);
+		if (test == NULL && parser->flags && keyword(parser, "IS") &&
+			is_test_suffix(parser, false, false) == GQL_COMPARE_BOOLEAN)
 			test = flag_simple_element_predicate(parser, context, selector);
 
 		if (test == NULL && keyword(parser, "IS"))
@@ -8446,6 +8486,28 @@ parse_case_result(GqlParser *parser, int depth, GqlScalarContext context,
 	return result;
 }
 
+static GqlScalarExpr *copy_scalar_expr(const GqlScalarExpr *src);
+
+/* §20.7 SR 2e. A validated label predicate already reads the
+ * binding directly. Expand the selector in the other alternatives.
+ * The right-hand operand of a comparison has its own scope. */
+static void
+expand_simple_case_condition(GqlScalarExpr **link, const GqlScalarExpr *selector)
+{
+	GqlScalarExpr *test = *link;
+
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_CASE_OPERAND)
+	{
+		*link = copy_scalar_expr(selector);
+		return;
+	}
+	if (test->left)
+		expand_simple_case_condition(&test->left, selector);
+	if (test->kind == GQL_SCALAR_OR)
+		expand_simple_case_condition(&test->right, selector);
+}
+
 static GqlScalarExpr *
 parse_case(GqlParser *parser, int depth, GqlScalarContext context)
 {
@@ -8456,6 +8518,7 @@ parse_case(GqlParser *parser, int depth, GqlScalarContext context)
 	bool		wide = wide_scalar_arm_syntax(parser, context);
 	int		   *budget = scalar_result_context(context) ? &parser->nresult_terms : &parser->nwrite_terms;
 	bool		simple;
+	bool		expand_case = false;
 	bool		has_result_expression = false;
 	bool		known_arms = parser->flags != NULL;
 	bool		seen = false;
@@ -8482,7 +8545,7 @@ parse_case(GqlParser *parser, int depth, GqlScalarContext context)
 			*budget = arm_terms;
 		branch = make_scalar_expr(parser, GQL_SCALAR_CASE, context);
 		expect_keyword(parser, "WHEN");
-		branch->left = simple ? parse_simple_when(parser, depth + 1, context, first->left) :
+		branch->left = simple ? parse_simple_when(parser, depth + 1, context, first->left, &expand_case) :
 			parse_scalar_expr(parser, depth + 1, 1, context);
 		expect_keyword(parser, "THEN");
 		branch->right = parse_case_result(parser, depth + 1, context, &has_result_expression);
@@ -8512,6 +8575,12 @@ parse_case(GqlParser *parser, int depth, GqlScalarContext context)
 	expect_keyword(parser, "END");
 	if (known_arms)
 		flag_case_result_union(parser, start, result_family);
+	if (expand_case)
+	{
+		for (GqlScalarExpr *arm = first->right; arm; arm = arm->continues_conditional ? arm->otherwise : NULL)
+			expand_simple_case_condition(&arm->left, first->left);
+		first = first->right;
+	}
 	first->object_family = family;
 	return first;
 }
@@ -8823,7 +8892,7 @@ find_let_binding(const GqlParser *parser, const char *name)
 }
 
 static GqlScalarExpr *
-copy_let_scalar_expr(const GqlScalarExpr *src)
+copy_scalar_expr(const GqlScalarExpr *src)
 {
 	GqlScalarExpr *dst;
 
@@ -8837,9 +8906,9 @@ copy_let_scalar_expr(const GqlScalarExpr *src)
 		dst->reference = palloc(sizeof(GqlExpr));
 		*dst->reference = *src->reference;
 	}
-	dst->left = copy_let_scalar_expr(src->left);
-	dst->right = copy_let_scalar_expr(src->right);
-	dst->otherwise = copy_let_scalar_expr(src->otherwise);
+	dst->left = copy_scalar_expr(src->left);
+	dst->right = copy_scalar_expr(src->right);
+	dst->otherwise = copy_scalar_expr(src->otherwise);
 	return dst;
 }
 
@@ -10429,7 +10498,7 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool p
 				GqlParser	written = *parser;
 
 				next_token(parser);
-				expr = copy_let_scalar_expr(let_b->value);
+				expr = copy_scalar_expr(let_b->value);
 				expr->inlined_let = parser->flags != NULL;
 				if (parser->pattern_let_references != NULL && let_b->owner != NULL &&
 					expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_VARIABLE)
@@ -12312,7 +12381,7 @@ join_let_bindings(GqlParser *parser, GqlQuery *query, int first_index)
 		for (int i = first_index; i < query->npatterns; i++)
 			rename_yield_pattern(&query->patterns[i], binding->name, hidden);
 		rename_yield_predicate(query->where, binding->name, hidden);
-		value = copy_let_scalar_expr(binding->value);
+		value = copy_scalar_expr(binding->value);
 		predicate = palloc0(sizeof(GqlPredicate));
 		predicate->kind = GQL_PREDICATE_TEST;
 		test = &predicate->data.test;
@@ -14285,7 +14354,7 @@ project_binding(const GqlLetBinding *b)
 	GqlScalarExpr *copied;
 	GqlExpr    *proj;
 
-	copied = copy_let_scalar_expr(b->value);
+	copied = copy_scalar_expr(b->value);
 	proj = palloc0(sizeof(GqlExpr));
 
 	if (copied->kind == GQL_SCALAR_REFERENCE && !copied->assignment_bounds && !copied->assignment_test &&
@@ -14633,7 +14702,7 @@ prepare_table_property(GqlScalarExpr *expr)
 		expr->kind = GQL_SCALAR_CASE;
 		expr->left = cmp;
 		expr->right = absent;
-		expr->otherwise = copy_let_scalar_expr(cmp->left);
+		expr->otherwise = copy_scalar_expr(cmp->left);
 	}
 	if (expr->kind != GQL_SCALAR_CASE && expr->kind != GQL_SCALAR_SIMPLE_CASE)
 		prepare_table_property(expr->left);

@@ -4338,6 +4338,87 @@ BEGIN
     END LOOP;
 END $simple_when_directed$;
 
+-- §19.9 and §20.7 SR 2 (Cor.1). Each alternative tests a singleton
+-- variable. NULL bound by OPTIONAL MATCH has the same truth in both spellings.
+SAVEPOINT simple_when_labeled;
+DO $simple_when_labeled$
+DECLARE
+    fixture record;
+    q text;
+    actual boolean;
+    expected text[];
+    prefix constant text := 'MATCH (a:LabelCaseA)-[e:LabelCaseE]->(b:LabelCaseB) ';
+BEGIN
+    PERFORM gql.request('USE type_resolution INSERT (:LabelCaseA)-[:LabelCaseE]->(:LabelCaseB)');
+    FOR q IN VALUES
+        ('RETURN CASE NULL WHEN IS LABELED A THEN TRUE ELSE FALSE END AS v'),
+        ('RETURN CASE UNKNOWN WHEN :A THEN TRUE ELSE FALSE END AS v'),
+        ('RETURN CASE CAST(NULL AS STRING(12)) WHEN IS NOT LABELED A THEN TRUE ELSE FALSE END AS v'),
+        ('RETURN CASE NULL WHEN = (NULL), :A THEN TRUE ELSE FALSE END AS v'),
+        ('RETURN CASE NULL WHEN TRUE THEN TRUE WHEN IS NOT LABELED A THEN FALSE ELSE FALSE END AS v'),
+        ('MATCH (a) WHERE CASE a.word WHEN :A THEN TRUE ELSE FALSE END RETURN TRUE AS v'),
+        ('MATCH ()-[e]->{1,2}() RETURN CASE e WHEN IS LABELED A THEN TRUE ELSE FALSE END AS v'),
+        ('MATCH p = ()-[e]->() RETURN CASE p WHEN :A THEN TRUE ELSE FALSE END AS v')
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'a request accepted an invalid labeled predicate: %', q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+        BEGIN
+            PERFORM FROM gql.flag(q);
+            RAISE EXCEPTION 'the flagger accepted an invalid labeled predicate: %', q;
+        EXCEPTION WHEN syntax_error THEN NULL;
+        END;
+        BEGIN
+            PERFORM FROM gql.flag(q,'type_resolution');
+            RAISE EXCEPTION 'the graph-aware flagger accepted an invalid labeled predicate: %', q;
+        EXCEPTION WHEN syntax_error THEN NULL;
+        END;
+    END LOOP;
+
+    FOR fixture IN SELECT * FROM (VALUES
+        ('CASE a WHEN IS LABELED LabelCaseA THEN TRUE ELSE FALSE END', 'IS LABELED', TRUE),
+        ('CASE a WHEN :LabelCaseA THEN TRUE ELSE FALSE END', ':LabelCaseA', TRUE),
+        ('CASE e WHEN :LabelCaseE THEN TRUE ELSE FALSE END', ':LabelCaseE', TRUE),
+        ('CASE e WHEN IS NOT LABELED LabelCaseA THEN TRUE ELSE FALSE END', 'IS NOT LABELED', TRUE),
+        ('CASE a WHEN IS NOT LABELED LabelCaseA THEN TRUE ELSE FALSE END', 'IS NOT LABELED', FALSE),
+        ('CASE e WHEN IS LABELED LabelCaseA THEN TRUE ELSE FALSE END', 'IS LABELED', FALSE),
+        ('CASE a WHEN = a THEN TRUE WHEN IS LABELED LabelCaseA THEN FALSE ELSE FALSE END', 'IS LABELED', TRUE),
+        ('CASE e WHEN IS NOT LABELED LabelCaseE THEN FALSE WHEN = e THEN TRUE ELSE FALSE END', 'IS NOT LABELED', TRUE),
+        ('CASE e WHEN :LabelCaseMissing, = e THEN TRUE ELSE FALSE END', ':LabelCaseMissing', TRUE),
+        ('CASE e WHEN = (NULL) THEN FALSE WHEN :LabelCaseE THEN TRUE ELSE FALSE END', ':LabelCaseE', TRUE),
+        ('CASE a WHEN :LabelCaseMissing THEN FALSE WHEN = CASE b WHEN b THEN a ELSE b END THEN TRUE ELSE FALSE END',
+         ':LabelCaseMissing', TRUE)
+    ) fixtures(expression,suffix,want) LOOP
+        q := prefix||'RETURN '||fixture.expression||' AS v';
+        -- The colon also occurs in the MATCH. Locate it within the CASE.
+        expected := ARRAY['G111@'||(length(prefix||'RETURN ')+position(fixture.suffix IN fixture.expression))];
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'type_resolution'))=expected,q;
+        SELECT v INTO STRICT actual FROM gql.request(q) t(v boolean);
+        ASSERT actual IS NOT DISTINCT FROM fixture.want,q;
+    END LOOP;
+
+    q := prefix||'WHERE CASE e WHEN :LabelCaseMissing, = e THEN TRUE ELSE FALSE END RETURN TRUE AS v';
+    ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    q := prefix||'RETURN CASE e WHEN :LabelCaseE THEN TRUE ELSE FALSE END AS v';
+    ASSERT (SELECT v = 'true'::jsonb FROM gql.query('type_resolution',q) t(v jsonb)),q;
+    q := prefix||'RETURN CASE e WHEN IS LABELED LabelCaseE THEN TRUE WHEN a THEN FALSE ELSE FALSE END AS v';
+    expected := ARRAY['G111@'||position('IS LABELED' IN q), 'GA04@'||position('a THEN' IN q)];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position)=expected,q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'type_resolution')
+                 ORDER BY character_position)=expected,q;
+
+    q := 'MATCH (a:LabelCaseA) OPTIONAL MATCH (a)-[e:LabelCaseMissing]->(b)
+        RETURN CASE b WHEN :LabelCaseB THEN TRUE WHEN IS NOT LABELED LabelCaseB THEN FALSE END AS node_hit,
+               CASE e WHEN IS LABELED LabelCaseE THEN TRUE WHEN IS NOT LABELED LabelCaseE THEN FALSE END AS edge_hit';
+    ASSERT (SELECT node_hit IS NULL AND edge_hit IS NULL
+            FROM gql.request(q) t(node_hit boolean,edge_hit boolean)),q;
+END $simple_when_labeled$;
+ROLLBACK TO SAVEPOINT simple_when_labeled;
+RELEASE SAVEPOINT simple_when_labeled;
+
 -- §19.3 GR 2 and §20.7 SR 2 / GR 2. A known nested difference
 -- dominates Unknown. An otherwise unknown equality must not take
 -- a WHEN branch. Check each selected result and the feature profile
