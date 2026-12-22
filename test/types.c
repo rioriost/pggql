@@ -3303,6 +3303,7 @@ pg_gql_test_packed_product_positions(PG_FUNCTION_ARGS)
 {
 	char	   *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		inherited_edge = PG_GETARG_BOOL(2);
 	GqlGraphRef working;
 	GqlQuery   *query;
 	GqlQueryPlan *plan;
@@ -3318,13 +3319,36 @@ pg_gql_test_packed_product_positions(PG_FUNCTION_ARGS)
 	VERIFY(plan && query->batched_fixed_match && query->nmatch_clauses == 3);
 	VERIFY(list_length(plan->fixed_products) == 1);
 	product = linitial(plan->fixed_products);
-	path = &query->patterns[query->match_clauses[0].end];
+	path = &query->patterns[query->match_clauses[inherited_edge ? 1 : 0].end];
 	VERIFY(path->nedges > 0 && product->nsteps == path->nedges + 1);
 	first = path->nodes[0].binding;
 	prior = query->patterns[0].nodes[1].binding;
 	VERIFY(prior < first && product->input_width == first);
-	VERIFY(product->steps[0].input_node == prior + 1);
-	VERIFY(bms_is_member(prior, product->input_nodes) && !product->input_edges);
+	if (inherited_edge)
+	{
+		const GqlPattern *optional = &query->patterns[query->match_clauses[0].end];
+		int			host = query->patterns[0].nodes[0].binding;
+		int			anchor = query->patterns[0].edges[0].binding;
+		int			saved = optional->edges[0].binding;
+		bool		nullable = query->match_clauses[2].optional;
+
+		VERIFY(saved < first && saved != anchor && bms_num_members(product->input_edges) == 1);
+		VERIFY(product->steps[1].input_edge == saved + 1 && bms_is_member(saved, product->input_edges));
+		VERIFY(product->steps[0].input_node == host + 1 && product->steps[1].input_node == prior + 1);
+		VERIFY(bms_num_members(product->input_nodes) == 2 && bms_is_member(host, product->input_nodes));
+		checked_result_field(query, "host", GQL_TYPED_NODE, false, -1);
+		checked_result_field(query, "anchor", GQL_TYPED_EDGE, false, -1);
+		checked_result_field(query, "prior", GQL_TYPED_NODE, false, -1);
+		checked_result_field(query, "saved", GQL_TYPED_EDGE, nullable, -1);
+		checked_result_field(query, "step", GQL_TYPED_EDGE, nullable, -1);
+		checked_result_field(query, "tail", GQL_TYPED_NODE, nullable, -1);
+	}
+	else
+	{
+		VERIFY(product->steps[0].input_node == prior + 1);
+		VERIFY(!product->input_edges);
+	}
+	VERIFY(bms_is_member(prior, product->input_nodes));
 	VERIFY(product->steps[0].node_slot == 0);
 	for (int i = 1; i <= path->nedges; i++)
 	{

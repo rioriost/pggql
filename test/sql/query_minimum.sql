@@ -8876,7 +8876,7 @@ ROLLBACK;
 -- §5.3.4 D2. A packed path product seeks by its preceding node slot.
 -- The following match consumes that product and preserves all earlier slots.
 BEGIN;
-CREATE FUNCTION pg_temp.check_packed_product_positions(text,text) RETURNS boolean
+CREATE FUNCTION pg_temp.check_packed_product_positions(text,text,boolean DEFAULT false) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_packed_product_positions' LANGUAGE C STRICT;
 DO $packed_product_positions$
 DECLARE
@@ -8923,6 +8923,72 @@ BEGIN
     END LOOP;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $packed_product_positions$;
+
+-- §5.3.4 D2. Two parallel edges on the same endpoints need separate
+-- inherited identities. A NULL edge eliminates the required product
+-- even when both material endpoint nodes have candidate edges.
+DO $packed_predecessor_edges$
+DECLARE
+    loops integer;
+    optional boolean;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH packed_predecessor ANY');
+    PERFORM gql.request('SESSION SET GRAPH packed_predecessor');
+    PERFORM gql.request('INSERT
+        (host:P317Owner)-[:Anchor]->(prior:P317Start)-[:Enter]->(tail:P317Cycle)-[:Loop]->(tail),
+        (host)-[:Carry {ok:TRUE}]->(prior),(host)-[:Carry {ok:TRUE}]->(prior)');
+    PERFORM gql.request('INSERT
+        (host:P317Owner)-[:Anchor]->(prior:P317Start)-[:Enter]->(tail:P317Cycle)-[:Loop]->(tail),
+        (host)-[:Carry {ok:FALSE}]->(prior),(host)-[:Carry {ok:FALSE}]->(prior)');
+
+    ASSERT (SELECT count(*)=4 FROM packed_predecessor.edges WHERE label='Carry');
+    FOREACH loops IN ARRAY ARRAY[0,62] LOOP
+        FOREACH optional IN ARRAY ARRAY[false,true] LOOP
+            q := 'MATCH (host:P317Owner)-[anchor:Anchor]->(prior:P317Start)
+                OPTIONAL MATCH (host)-[saved:Carry]->(prior) WHERE saved.ok IS TRUE ' ||
+                CASE WHEN optional THEN 'OPTIONAL ' ELSE '' END ||
+                'MATCH (host)-[saved:Carry]->(prior)-[step:Enter]->(tail:P317Cycle)' ||
+                repeat('-[:Loop]->()',loops) ||
+                ' RETURN host,anchor,prior,saved,step,tail';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'packed_predecessor')),q;
+            IF loops=0 THEN
+                ASSERT NOT pg_temp.fixed_match_packing('packed_predecessor',q),q;
+            ELSE
+                ASSERT pg_temp.check_packed_product_positions('packed_predecessor',q,true),q;
+            END IF;
+            ASSERT (
+                WITH expected AS (
+                    SELECT anchor.source,anchor.id,anchor.target,saved.id,
+                           CASE WHEN saved.id IS NOT NULL THEN step.id END,
+                           CASE WHEN saved.id IS NOT NULL THEN step.target END,
+                           saved.id IS NULL,saved.id IS NULL,saved.id IS NULL
+                    FROM packed_predecessor.edges anchor
+                    LEFT JOIN packed_predecessor.edges saved ON saved.source=anchor.source
+                        AND saved.target=anchor.target AND saved.label='Carry'
+                        AND gql._property_frame_to_jsonb(gql.get_property_scalar(saved.properties,'ok'))='true'::jsonb
+                    JOIN packed_predecessor.edges step ON step.source=anchor.target AND step.label='Enter'
+                    WHERE anchor.label='Anchor' AND (optional OR saved.id IS NOT NULL)
+                ), actual AS MATERIALIZED (
+                    SELECT (host).id,(anchor).id,(prior).id,(saved).id AS saved_id,(step).id,(tail).id,
+                           saved IS NOT DISTINCT FROM NULL,step IS NOT DISTINCT FROM NULL,tail IS NOT DISTINCT FROM NULL
+                    FROM gql.request(q) AS t(host gql.typed_node_value,anchor gql.typed_edge_value,
+                        prior gql.typed_node_value,saved gql.typed_edge_value,
+                        step gql.typed_edge_value,tail gql.typed_node_value)
+                )
+                SELECT (SELECT count(*) FROM actual)=CASE WHEN optional THEN 3 ELSE 2 END
+                    AND (SELECT count(DISTINCT saved_id) FROM actual)=2
+                    AND NOT EXISTS (
+                        (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                        UNION ALL
+                        (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+                    )
+            ),q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $packed_predecessor_edges$;
 ROLLBACK;
 
 -- §§4.11.5 and 20.12 SR 11. A missing optional binding keeps
