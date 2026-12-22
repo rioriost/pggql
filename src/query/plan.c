@@ -44084,6 +44084,17 @@ exists_unit_occurrence_return(const GqlQuery *child)
 	return exists_unqualified_unit_return(child) && list_length(child->projections) == 1;
 }
 
+/* Only a standalone RETURN leaves this unit query's record untouched.
+ * CALL, LET and FOR can introduce local names without any MATCH. */
+static bool
+exists_unit_occurrence_record(const GqlQuery *child)
+{
+	return exists_unqualified_unit_return(child) && !child->composite_steps &&
+		!child->has_for_statement && !child->for_table && !child->for_ordinalities &&
+		!child->inline_call && !child->call_input && !child->call_unit_page &&
+		!child->let_names && !child->star_values && !child->next_input && !child->nested_next_result;
+}
+
 /* §14.1 SR 2. A shared unit RETURN can declare the outgoing record
  * before its separate result table and column declarations are known. */
 const GqlValueType *
@@ -44091,7 +44102,7 @@ gql_composite_output_record(const GqlQuery *query)
 {
 	if (query->sites)
 		return query->sites->composite.output.record;
-	if (exists_unit_occurrence_return(query) && gql_unit_child_input(&query->program_input))
+	if (exists_unit_occurrence_record(query) && gql_unit_child_input(&query->program_input))
 		return query->program_input.record;
 	return NULL;
 }
@@ -44440,19 +44451,27 @@ bind_exists_unit_occurrence_input(const GqlExistsRun *run, GqlQuery *child,
 								  const GqlQuery *representative)
 {
 	const GqlValueType *record;
-	const GqlExpr *item;
+	ListCell   *cell;
 
 	/* The stored scope comes from collection, before dispatch selected
 	 * the representatives. Unplanned children have no runtime scope. */
-	if (!exists_unit_occurrence_return(child) || !exists_unit_occurrence_return(representative) ||
+	if (!exists_unit_occurrence_record(child) || !exists_unit_occurrence_record(representative) ||
 		!exists_occurrence_ambient_scope(run, child, representative) ||
 		child->program_input.record)
 		return;
 	record = gql_composite_output_record(representative);
-	item = linitial(child->projections);
-	if (record == representative->program_input.record &&
-		item->alias && !gql_closed_field_type(record, item->alias))
-		child->program_input = representative->program_input;
+	if (record != representative->program_input.record)
+		return;
+	/* The parser checks duplicate output aliases. Every alias must
+	 * also be disjoint from the fixed incoming record. */
+	foreach(cell, child->projections)
+	{
+		const GqlExpr *item = lfirst(cell);
+
+		if (!item->alias || gql_closed_field_type(record, item->alias))
+			return;
+	}
+	child->program_input = representative->program_input;
 }
 
 static void

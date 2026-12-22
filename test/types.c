@@ -7404,6 +7404,7 @@ pg_gql_test_shared_exists_mixed_projection(PG_FUNCTION_ARGS)
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	bool		literal = PG_GETARG_BOOL(2);
+	bool		record_only = PG_GETARG_BOOL(3);
 	GqlGraphRef working;
 	GqlQuery   *query;
 	List	   *occurrences;
@@ -7428,19 +7429,31 @@ pg_gql_test_shared_exists_mixed_projection(PG_FUNCTION_ARGS)
 		const GqlQuery *child = probe->exists_match;
 		const GqlQuerySites *sites = child->sites;
 		const GqlQuerySites *expected = control->exists_match->sites;
+		const GqlValueType *record = gql_composite_output_record(child);
+		const GqlValueType *wanted_record = gql_composite_output_record(control->exists_match);
 		ListCell   *column;
 		ListCell   *independent_column;
 
-		VERIFY(expected && !control->exists_run && list_length(child->projections) == 2);
+		VERIFY(expected && wanted_record && !control->exists_run && list_length(child->projections) == 2);
 		if (index)
 			VERIFY(((const GqlExpr *) linitial(child->projections))->kind == GQL_EXPR_VARIABLE ||
 				   ((const GqlExpr *) lsecond(child->projections))->kind == GQL_EXPR_VARIABLE);
 		if (!sites)
+		{
+			if (record_only)
+			{
+				VERIFY(record == child->program_input.record);
+				VERIFY(gql_unit_child_input(&child->program_input));
+				VERIFY(!gql_type_precedence(record, wanted_record));
+			}
+			else
+				VERIFY(!record && !child->program_input.record);
 			continue;
+		}
 		present++;
 		VERIFY(!sites->match_count && gql_linear_sites_match(sites));
 		VERIFY(gql_returns_working_table(&sites->composite));
-		VERIFY(!gql_type_precedence(gql_composite_output_record(child), gql_composite_output_record(control->exists_match)));
+		VERIFY(!gql_type_precedence(record, wanted_record));
 		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
 		VERIFY(list_length(sites->projection.output.preferred) == 2 && list_length(expected->projection.output.preferred) == 2);
 		forboth(column, sites->projection.output.preferred, independent_column, expected->projection.output.preferred)

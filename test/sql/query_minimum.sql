@@ -2851,7 +2851,9 @@ ROLLBACK;
 
 -- §14.11 SR 11. Shared unit projections preserve the fixed
 -- reference and literal declarations at their own ordinals.
-CREATE FUNCTION pg_temp.check_shared_exists_mixed_projection(text,text,boolean) RETURNS boolean
+-- §§14.1 SR 2 and 14.11 SR 13 restore the record even when
+-- the mixed property's result declaration is unavailable.
+CREATE FUNCTION pg_temp.check_shared_exists_mixed_projection(text,text,boolean,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_mixed_projection' LANGUAGE C STRICT;
 BEGIN;
 DO $shared_exists_mixed_projection$
@@ -2861,6 +2863,7 @@ DECLARE
     arms text;
     q text;
     control text;
+    detail text;
 BEGIN
     PERFORM gql.request('INSERT (:Q299Source{word:''ant''})-[:Q299Link{word:''bee''}]->(:Q299Target)');
     FOR p IN SELECT * FROM (VALUES
@@ -2878,17 +2881,40 @@ BEGIN
             ('FALSE AS z,host AS a','TRUE AS y,host AS b',true),
             ('host AS z,''ant'' AS a','host AS y,''bee'' AS b',true),
             ('UNKNOWN AS z,host AS a','UNKNOWN AS y,host AS b',true),
-            ('host AS z,host.word AS a','host AS y,host.word AS b',false)
+            ('host AS z,host.word AS a','host AS y,host.word AS b',false),
+            ('host AS z,host.word AS a','host AS y,host.missing AS b',false)
         ) AS projections(first_items,second_items,literal) LOOP
             arms := format('WHEN EXISTS { RETURN %s } THEN FALSE WHEN EXISTS { RETURN %s } THEN TRUE ',
                            form.first_items,form.second_items);
             q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
             control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
-            ASSERT pg_temp.check_shared_exists_mixed_projection(q,control,form.literal),control;
+            ASSERT pg_temp.check_shared_exists_mixed_projection(q,control,form.literal,true),control;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
                     FROM gql.request(q) t(v boolean)),control;
         END LOOP;
+    END LOOP;
+    arms := 'WHEN EXISTS { USE CURRENT_GRAPH RETURN host AS z,host.word AS a } THEN FALSE ' ||
+            'WHEN EXISTS { USE CURRENT_GRAPH RETURN host AS y,host.word AS b } THEN TRUE ';
+    q := 'MATCH (host:Q299Source) RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+    control := 'MATCH (host:Q299Source) RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+    ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q) ORDER BY feature_id)=ARRAY['GQ01'],control;
+    ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q,'ctx25') ORDER BY feature_id)=ARRAY['GQ01'],control;
+    ASSERT pg_temp.check_shared_exists_mixed_projection(q,control,false,false),control;
+    ASSERT (SELECT count(*)=1 AND bool_and(v IS FALSE) FROM gql.request(q) t(v boolean)),control;
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (host:Q299Source) RETURN EXISTS { RETURN host.word AS host,host AS a } AS v',
+        'MATCH (host:Q299Source) RETURN EXISTS { RETURN host AS a,host.word AS host } AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'duplicate fixed/iterated name accepted in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLERRM LIKE 'GQL RETURN name % conflicts with a fixed outer binding'
+                   AND detail='Status: error: syntax error or access rule violation',q;
+        END;
     END LOOP;
 END $shared_exists_mixed_projection$;
 ROLLBACK;
