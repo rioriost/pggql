@@ -5287,6 +5287,47 @@ BEGIN
         END LOOP;
     END LOOP;
 
+    -- §§20.9 and 21.2 SR 67. A reduction can supply the type even
+    -- when there is no row or no material value to reduce.
+    PERFORM gql.request('SESSION SET GRAPH comparison_null_open');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('','COUNT(1)','INT64',1),
+        ('','SUM(17)','DECIMAL(131072,0)',1),
+        ('','SUM(1e0)','FLOAT64',1),
+        ('','AVG(17)','DECIMAL(131091,19)',1),
+        ('','MIN(TRUE)','BOOLEAN',1),
+        ('MATCH (n:Probe) ','COUNT(*)','INT64',1),
+        ('MATCH (n:Probe) ','COUNT(n.amount)','INT64',1),
+        ('MATCH (n:Probe) ','+COUNT(n.amount)','INT64',1),
+        ('MATCH (n:Probe) ',$q$MAX('ant')$q$,'STRING',1),
+        ('MATCH (n:AbsentProbe) ','COUNT(NULL)','INT64',0),
+        ('MATCH (n:AbsentProbe) ','MIN(17)','DECIMAL(131072,0)',0),
+        ('OPTIONAL MATCH (n:AbsentProbe) ','COUNT(n.amount)','INT64',1),
+        ('OPTIONAL MATCH (n:AbsentProbe) ',$q$MIN('ant')$q$,'STRING',1),
+        ('','MIN(NULL)','',1)
+    ) cases(prefix,peer,declared,cardinality) LOOP
+        q := fixture.prefix || 'RETURN (NULL) = ' || fixture.peer || ' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+        ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,
+            CASE WHEN fixture.declared='' THEN 0 ELSE 1 END),q;
+        SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
+            FROM gql.request(q) t(v boolean);
+        ASSERT nrows=nnull AND nrows=fixture.cardinality,q;
+    END LOOP;
+    q := 'RETURN CASE NULL WHEN = COUNT(NULL) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'INT64',2),q;
+    ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
+    -- Optional CAST control. The extremum's string length is part of
+    -- the contextual declaration even when its SQL carrier has no bound.
+    q := $q$RETURN (NULL) = MIN(CAST('ant' AS STRING(12))) AS v$q$;
+    ASSERT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open') WHERE feature_id='GA05'),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING(12)',1),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+    PERFORM gql.request('SESSION SET GRAPH minimum');
+
     FOR fixture IN SELECT * FROM (VALUES
         ('comparison_null_open','CASE n.word WHEN NULL THEN TRUE ELSE FALSE END','IV011',1),
         ('comparison_null_closed','CASE n.word WHEN = (NULL) THEN TRUE ELSE FALSE END','STRING(12)',1),
@@ -6741,7 +6782,7 @@ ROLLBACK;
 -- §§16.17 SR 5, 20.9 SR 8 c) and 21.2 SR 67. The input sort has a
 -- declared key over a working table, even if every key value is NULL.
 BEGIN;
-CREATE FUNCTION pg_temp.check_input_sort_key(text,text,text,boolean) RETURNS boolean
+CREATE FUNCTION pg_temp.check_input_sort_key(text,text,text,boolean,text DEFAULT 'STRING') RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_input_sort_key' LANGUAGE C STRICT;
 DO $input_sort_null_sites$
 DECLARE
@@ -6805,6 +6846,17 @@ BEGIN
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
             ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,key.base,key.nullable),q;
+            ASSERT (SELECT count(*) = fixture.rows AND coalesce(bool_and(v),true)
+                    FROM gql.request(q) AS t(v boolean)),q;
+        END LOOP;
+        FOR key IN SELECT * FROM (VALUES
+            ('COUNT(1)','INT64'),('+COUNT(NULL)','INT64'),
+            ('SUM(17)','DECIMAL(131072,0)'),($q$MIN('ant')$q$,'STRING'),('MIN(NULL)','')
+        ) peers(expression,declared) LOOP
+            q := format(fixture.source,'(NULL) = ' || key.expression);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,'BOOLEAN DATA',true,key.declared),q;
             ASSERT (SELECT count(*) = fixture.rows AND coalesce(bool_and(v),true)
                     FROM gql.request(q) AS t(v boolean)),q;
         END LOOP;

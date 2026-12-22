@@ -3628,7 +3628,8 @@ check_parameter_sites(void)
 		static const char *const computed[] = {
 			"RETURN (NULL) = 2 * $p AS v",
 			"RETURN (NULL) = CASE WHEN TRUE THEN $p ELSE 3 END AS v",
-			"RETURN (NULL) = -(CASE WHEN TRUE THEN $p ELSE 3 END) AS v"
+			"RETURN (NULL) = -(CASE WHEN TRUE THEN $p ELSE 3 END) AS v",
+			"RETURN (NULL) = MIN($p) AS v"
 		};
 
 		for (int i = 0; i < lengthof(exact_inputs); i++)
@@ -7887,6 +7888,7 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 	char	   *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	char	   *base = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	char	   *comparison_context = text_to_cstring(PG_GETARG_TEXT_PP(4));
 	GqlGraphRef working;
 	GqlQuery   *query;
 	const GqlPageClause *page;
@@ -7928,7 +7930,8 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 		VERIFY(gql_type_precedence(operand, type) == 0);
 	}
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_COMPARE)
-		VERIFY(check_comparison_null_operand(expr->compound->left, NULL, "STRING"));
+		VERIFY(check_comparison_null_operand(expr->compound->left, NULL, comparison_context) ==
+			   (*comparison_context != '\0'));
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_NULLIF &&
 		untyped_null_literal(expr->compound->left))
 	{

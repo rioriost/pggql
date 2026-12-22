@@ -6475,6 +6475,43 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		numeric_only = true;
 		expr = expr->left;
 	}
+	if (expr->kind == GQL_SCALAR_REFERENCE)
+	{
+		const GqlExpr *aggregate = expr->reference;
+		const GqlExpr *operand;
+		bool		extremum;
+
+		if (!gql_is_vertical_aggregate(aggregate) || !OidIsValid(aggregate->type) ||
+			scalar_is_open_value(expr) || aggregate->element_graph || aggregate->element_id_result)
+			return NULL;
+		/* §20.9 SR 7 b. COUNT declares its result independently of
+		 * its operand. Other set functions need a proven operand type. */
+		if (aggregate->aggregate == GQL_AGG_COUNT)
+			return supported_numeric_type(aggregate->type) ? expr : NULL;
+		extremum = aggregate->aggregate == GQL_AGG_MIN || aggregate->aggregate == GQL_AGG_MAX;
+		if (!extremum &&
+			((aggregate->aggregate != GQL_AGG_SUM && aggregate->aggregate != GQL_AGG_AVG) ||
+			 !supported_numeric_type(aggregate->type)))
+			return NULL;
+		operand = aggregate->operand;
+		if (!operand || operand->kind != GQL_EXPR_COMPOUND ||
+			!comparison_declared_scalar(operand->compound, numeric_only || !extremum))
+			return NULL;
+		if (aggregate->aggregate == GQL_AGG_AVG && aggregate->type == NUMERICOID)
+		{
+			/* Prove the input scale before applying the result scale cap. */
+			GqlExactScale scale = scalar_declared_scale(operand->compound);
+
+			if (scale.sql)
+			{
+				pfree(scale.sql);
+				return NULL;
+			}
+			if (scale.value < 0 || scale.value == GQL_UNKNOWN_EXACT_SCALE)
+				return NULL;
+		}
+		return expr;
+	}
 	if (scalar_is_arithmetic(expr) && expr->right && !expr->arithmetic_steps && !expr->arithmetic_op_sql)
 	{
 		if (!scalar_is_open_value(expr) && comparison_declared_scalar(expr->left, true) &&
@@ -6531,7 +6568,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	const GqlScalarExpr *declared;
 	GqlValueType *type;
 
-	if (expr->kind == GQL_SCALAR_REFERENCE)
+	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_PROPERTY)
 		return bindings ? comparison_property_type(bindings, expr->reference) : NULL;
 	if (expr->kind == GQL_SCALAR_PROPERTY && bindings && expr->property_graph != NULL)
 		return expr->property_graph->typed_properties ? gql_scalar_property_type() :
@@ -6540,7 +6577,10 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	declared = comparison_declared_scalar(expr, false);
 	if (!declared)
 		return NULL;
-	type = expression_descriptor(declared);
+	if (declared->kind == GQL_SCALAR_REFERENCE)
+		type = gql_projection_site_type(declared->reference, NULL, declared->reference->unit_extremum);
+	else
+		type = expression_descriptor(declared);
 	/* A numeric peer supplies its declaration only when the scale
 	 * and bounds are already known, independently of its value. */
 	if (type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING ||
