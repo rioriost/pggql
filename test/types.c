@@ -7755,6 +7755,30 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 	}
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_COMPARE)
 		VERIFY(check_comparison_null_operand(expr->compound->left, NULL, "STRING"));
+	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_NULLIF &&
+		untyped_null_literal(expr->compound->left))
+	{
+		const GqlScalarExpr *right = expr->compound->right;
+		const char *context = "STRING";
+
+		if (right->kind == GQL_SCALAR_CAST)
+			context = "STRING(12)";
+		else if (right->kind == GQL_SCALAR_REFERENCE && right->reference->kind == GQL_EXPR_PROPERTY)
+			context = "IV011";
+		else if (untyped_null_literal(right))
+			context = "BOOLEAN";
+		VERIFY(type->family == GQL_TYPED_BOOL && expr->compound->default_null_type);
+		VERIFY(!expr->compound->left->default_null_type);
+		VERIFY(check_comparison_null_operand(expr->compound->left, NULL, context));
+	}
+	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_CASE &&
+		expr->compound->left->kind == GQL_SCALAR_COMPARE)
+	{
+		const GqlScalarExpr *test = expr->compound->left;
+		const char *context = test->right->kind == GQL_SCALAR_CAST ? "STRING(12)" : "STRING";
+
+		VERIFY(check_comparison_null_operand(test->left, NULL, context));
+	}
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_CAST)
 		VERIFY(type->bounds.kind == GQL_BOUND_LENGTH && type->bounds.upper == 12);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);

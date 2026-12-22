@@ -6584,7 +6584,7 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH sort_null_sites ANY');
     PERFORM gql.request('SESSION SET GRAPH sort_null_sites');
-    PERFORM gql.request('INSERT (:SortRow),(:SortRow),(:Anchor)');
+    PERFORM gql.request('INSERT (:SortRow {word:''ant''}),(:SortRow),(:Anchor)');
     FOR fixture IN SELECT * FROM (VALUES
         ('ORDER BY %s RETURN TRUE AS v',1),
         ('MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS v',2),
@@ -6604,6 +6604,15 @@ BEGIN
             ('CASE WHEN FALSE THEN (NULL) END','BOOLEAN DATA',true),
             ('CASE TRUE WHEN FALSE THEN (NULL) ELSE (NULL) END','BOOLEAN DATA',true),
             ('NULLIF((NULL),(NULL))','BOOLEAN DATA',true),
+            ('NULLIF(COALESCE(NULL,(NULL)),COALESCE((NULL),NULL))','BOOLEAN DATA',true),
+            ('NULLIF(NULL,''ant'')','BOOLEAN DATA',true),
+            ('NULLIF((NULL),''ant'')','BOOLEAN DATA',true),
+            ('CASE WHEN (NULL)=''ant'' THEN NULL ELSE (NULL) END','BOOLEAN DATA',true),
+            ('COALESCE(NULLIF((NULL),''ant''),NULL)','BOOLEAN DATA',true),
+            ('CASE WHEN TRUE THEN NULLIF((NULL),''ant'') END','BOOLEAN DATA',true),
+            ('MIN(NULLIF((NULL),''ant''))','BOOLEAN DATA',true),
+            ('COALESCE(NULLIF((NULL),''ant''),''beet'')','STRING DATA',true),
+            ('NULLIF(''ant'',(NULL))','STRING DATA',true),
             ('MIN(CASE WHEN FALSE THEN (NULL) ELSE (NULL) END)','BOOLEAN DATA',true),
             ('MIN((NULL))','BOOLEAN DATA',true),
             ('MAX(NULL)','BOOLEAN DATA',true),
@@ -6626,12 +6635,25 @@ BEGIN
                     FROM gql.request(q) AS t(v boolean)),q;
         END LOOP;
     END LOOP;
-    q := 'MATCH (n:SortRow) ORDER BY CAST(NULL AS STRING(12)) RETURN TRUE AS v';
-    ASSERT (SELECT array_agg(feature_id ORDER BY feature_id) = ARRAY['GA05','GV31']
-            FROM gql.flag(q)),q;
-    ASSERT (SELECT array_agg(feature_id ORDER BY feature_id) = ARRAY['GA05','GV31']
-            FROM gql.flag(q,'sort_null_sites')),q;
-    ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,'STRING DATA',true),q;
+    FOR key IN SELECT * FROM (VALUES
+        ('CAST(NULL AS STRING(12))','STRING DATA'),
+        ('NULLIF(CAST(NULL AS STRING(12)),''ant'')','STRING DATA'),
+        ('NULLIF((NULL),CAST(NULL AS STRING(12)))','BOOLEAN DATA'),
+        ('CASE WHEN (NULL)=CAST(NULL AS STRING(12)) THEN NULL ELSE (NULL) END','BOOLEAN DATA')
+    ) AS t(expr,base)
+    LOOP
+        q := format('MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS v',key.expr);
+        ASSERT (SELECT array_agg(feature_id ORDER BY feature_id) = ARRAY['GA05','GV31']
+                FROM gql.flag(q)),q;
+        ASSERT (SELECT array_agg(feature_id ORDER BY feature_id) = ARRAY['GA05','GV31']
+                FROM gql.flag(q,'sort_null_sites')),q;
+        ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,key.base,true),q;
+        ASSERT (SELECT count(*) = 2 AND bool_and(v) FROM gql.request(q) AS t(v boolean)),q;
+    END LOOP;
+    q := 'MATCH (n:SortRow) ORDER BY NULLIF((NULL),n.word) RETURN TRUE AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+    ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,'BOOLEAN DATA',true),q;
     ASSERT (SELECT count(*) = 2 AND bool_and(v) FROM gql.request(q) AS t(v boolean)),q;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $input_sort_null_sites$;

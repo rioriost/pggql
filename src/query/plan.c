@@ -5762,7 +5762,11 @@ expression_descriptor(const GqlScalarExpr *expr)
 	}
 	if (expr->kind == GQL_SCALAR_NULLIF)
 	{
-		GqlValueType *type = expression_descriptor(expr->left);
+		const GqlScalarExpr *left = expr->left;
+		/* A declaration from the implicit comparison does not apply
+		 * to the separate ELSE occurrence of V1 (§20.7 SR 1 b). */
+		GqlValueType *type = left->kind == GQL_SCALAR_LITERAL && left->value.comparison_null_type ?
+			gql_value_type(GQL_TYPED_NULL, true) : expression_descriptor(left);
 
 		if (expr->default_null_type && type->family == GQL_TYPED_NULL)
 			return gql_null_static_type();
@@ -6588,7 +6592,7 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 		}
 		return;
 	}
-	if (expr->kind != GQL_SCALAR_COMPARE)
+	if (expr->kind != GQL_SCALAR_COMPARE && expr->kind != GQL_SCALAR_NULLIF)
 		return;
 	left = scalar_comparison_null(expr->left);
 	right = scalar_comparison_null(expr->right);
@@ -14283,11 +14287,16 @@ default_contextless_sort_nulls(GqlScalarExpr *expr, bool apply)
 	if (expr->declared_type || expr->object_family || expr->assignment_bounds)
 		return false;
 	check_stack_depth();
-	/* NULLIF compares its two arguments. Apply the fallback only when
-	 * neither argument can supply the declaration of the other. */
 	if (expr->kind == GQL_SCALAR_NULLIF)
-		return default_contextless_sort_nulls(expr->left, apply) &&
-			default_contextless_sort_nulls(expr->right, apply);
+	{
+		/* §20.7 SR 1 b). The comparison and the ELSE arm use
+		 * different occurrences of the first argument. */
+		if (!default_contextless_sort_nulls(expr->left, false))
+			return false;
+		if (apply)
+			expr->default_null_type = true;
+		return true;
+	}
 	if (!is_choice(expr))
 		return false;
 	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
