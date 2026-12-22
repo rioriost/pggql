@@ -4734,6 +4734,57 @@ check_implicit_property_order(void)
 	VERIFY(((GqlValueType *) list_nth(scalar->members, 1))->scale == GQL_MAX_EXACT_SCALE);
 }
 
+/* §4.13.3 D2. Check one unit RETURN's logical heading and its
+ * delivered row without using a narrowing SQL type modifier. */
+static void
+check_unit_scalar_row(void)
+{
+	static const char *const names[] = {"z_flag", "a_text", "m_num", "n_text"};
+	static const char source[] =
+		"RETURN CASE WHEN FALSE THEN TRUE END AS z_flag, TRIM('   ') AS a_text,"
+		" CASE WHEN TRUE THEN 99 ELSE 1/8 END AS m_num,"
+		" CASE WHEN FALSE THEN 'x' END AS n_text";
+	static const char sql[] =
+		"SELECT z_flag IS NULL AND a_text = '' AND m_num = 99"
+		" AND pg_catalog.scale(m_num) = 1000 AND n_text IS NULL"
+		" FROM gql.request($1) r(z_flag boolean, a_text text, m_num numeric, n_text text)";
+	GqlQuery   *query = working_query(source);
+	const GqlStatementTypes *statement = &query->sites->composite;
+	const GqlValueType *number;
+	GqlNumericDescriptor descriptor;
+	List	   *columns;
+	ListCell   *cell;
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(source);
+	Datum		result;
+	bool		isnull;
+
+	VERIFY(gql_returns_working_table(statement));
+	VERIFY(list_length(statement->result->element->fields) == lengthof(names));
+	VERIFY(statement->output.has_preference);
+	columns = gql_effective_columns(&statement->output);
+	VERIFY(list_length(columns) == lengthof(names));
+	foreach(cell, columns)
+	{
+		const GqlTypeField *field = lfirst(cell);
+
+		VERIFY(!strcmp(field->name, names[foreach_current_index(cell)]));
+	}
+	checked_result_field(query, "z_flag", GQL_TYPED_BOOL, true, -1);
+	checked_result_field(query, "a_text", GQL_TYPED_STRING, false, -1);
+	number = checked_result_field(query, "m_num", GQL_TYPED_DEC, true, 1000);
+	VERIFY(gql_numeric_descriptor(number, &descriptor));
+	VERIFY(descriptor.radix == 10 && !strcmp(descriptor.preferred, "DECIMAL(132072,1000)"));
+	checked_result_field(query, "n_text", GQL_TYPED_STRING, true, -1);
+
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1)", 1, &argtype, &argument,
+								 NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_result_sites);
 
 Datum
@@ -4749,6 +4800,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	static const char *const strings[] = {"'ab'", "'a\\u0000b'", "NULLIF('x','x')"};
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	check_unit_scalar_row();
 	check_parameter_sites();
 	check_replayed_arithmetic_context();
 	check_exact_scale_boundary();
