@@ -1915,6 +1915,35 @@ BEGIN
     END LOOP;
 END $shared_literal_context$;
 
+-- §§20.21 SR 1 and 21.2 SR 67. Compare ordinary, empty and padded
+-- inputs with a typed FLOAT NULL as one of the arithmetic operands.
+DO $open_float_context$
+DECLARE
+    graph_input record;
+    peer record;
+    q text;
+    rows bigint;
+    valid boolean;
+    input constant gql.parameter[] :=
+        ARRAY[ROW('p',gql.pack_null_parameter('float8'))::gql.parameter];
+BEGIN
+    FOR graph_input IN VALUES ('MATCH (n:N)',2),('MATCH (n:Missing)',0),
+                              ('OPTIONAL MATCH (n:Missing)',1) LOOP
+        FOR peer IN VALUES ('n.v+1e0',false),('1e0-n.v',false),('1e0/n.v',false),
+                           ('n.v*$p',true) LOOP
+            q := format('%1$s RETURN %2$s AS f, NULL=(%2$s) AS l, (%2$s)=(NULL) AS r, ' ||
+                        'CASE NULL WHEN = (%2$s) THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END AS c',
+                        graph_input.column1,peer.column1);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            SELECT count(*), coalesce(bool_and(l IS NULL AND r IS NULL AND c IS FALSE AND
+                   (f IS NULL) = (peer.column2 OR graph_input.column2<>2)),true)
+            INTO rows,valid FROM gql.request(q,input) t(f float8,l boolean,r boolean,c boolean);
+            ASSERT rows=graph_input.column2 AND valid,q;
+        END LOOP;
+    END LOOP;
+END $open_float_context$;
+
 -- §§20.21 SR 1 and 21.2 SR 67. check_result_sites inspects the
 -- captured and replayed comparison inputs. Check public execution and flags.
 DO $captured_comparison_context$

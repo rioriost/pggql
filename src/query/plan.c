@@ -6614,6 +6614,29 @@ static int captured_arithmetic_primaries(const GqlScalarExpr *expr, const GqlSca
 										StringInfo term_ops);
 static const GqlScalarExpr *comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only);
 
+static bool
+comparison_open_binary64(const GqlScalarExpr *expr)
+{
+	const GqlScalarExpr *declared;
+	bool		left_open = scalar_is_open_value(expr->left);
+	bool		right_open = scalar_is_open_value(expr->right);
+
+	if (left_open == right_open)
+		return false;
+	/* A single captured step still represents one dyadic operation.
+	 * Leave a replayed sequence or shared program to its own proof. */
+	if (expr->arithmetic_steps &&
+		(expr->captured_rhs_count != 1 || expr->arithmetic_program_sql ||
+		 VARSIZE_ANY_EXHDR(expr->arithmetic_steps) != GQL_CAPTURED_ARITHMETIC_BYTES))
+		return false;
+	/* §20.21 SR 1 a and ID063. Every numeric alternative of the
+	 * cured open operand gives binary64 beside a declared FLOAT64. */
+	declared = left_open ? expr->right : expr->left;
+	return scalar_natural_type(declared) == FLOAT8OID &&
+		scalar_operator_type(expr) == FLOAT8OID &&
+		comparison_declared_scalar(declared, true);
+}
+
 /* Keep the roster out of the recursive walk for ordinary expressions. */
 static pg_noinline bool
 comparison_replayed_arithmetic_declared(const GqlScalarExpr *expr)
@@ -6751,6 +6774,8 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 	{
 		if (scalar_is_open_value(expr))
 			return NULL;
+		if (comparison_open_binary64(expr))
+			return expr;
 		if (expr->arithmetic_steps)
 			return comparison_replayed_arithmetic_declared(expr) ? expr : NULL;
 		return comparison_declared_scalar(expr->left, true) &&

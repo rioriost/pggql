@@ -3481,6 +3481,53 @@ pg_gql_test_optional_next_heading(PG_FUNCTION_ARGS)
 
 static GqlQuery *checked_exists_child(const GqlQuery *parent);
 
+/* Numeric curing still leaves a fixed result beside a declared FLOAT64.
+ * Inspect the literal before SQL lowers all null comparisons to UNKNOWN. */
+static void
+check_open_float_context(void)
+{
+	static const char *const scopes[] = {
+		"MATCH (n:N)", "MATCH (n:Missing)", "OPTIONAL MATCH (n:Missing)"
+	};
+	static const char *const fixed[] = {
+		"n.v+1e0", "1e0-n.v", "n.v*CAST(NULL AS FLOAT64)", "1e0/n.v",
+		"1e0*(n.v+1)", "n.v*(CASE TRUE WHEN TRUE THEN 2e0 ELSE 1 END)"
+	};
+	static const char *const unresolved[] = {"n.v+1", "n.v+n.v"};
+	const GqlValueType *expected = gql_numeric_type(FLOAT8OID, (GqlTypeBounds) {0}, 0, true);
+
+	for (int scope = 0; scope < lengthof(scopes); scope++)
+		for (int i = 0; i < lengthof(fixed); i++)
+		{
+			const GqlQuery *q = fixed_result_query("ctx25", psprintf(
+				"%s RETURN %s AS f, (NULL)=(%s) AS l, (%s)=NULL AS r, "
+				"CASE NULL WHEN = (%s) THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END AS c",
+				scopes[scope], fixed[i], fixed[i], fixed[i], fixed[i]));
+			const GqlValueType *result = checked_result_field(q, "f", expected->family, true, expected->scale);
+			const GqlScalarExpr *l = ((const GqlExpr *) list_nth(q->projections, 1))->compound;
+			const GqlScalarExpr *r = ((const GqlExpr *) list_nth(q->projections, 2))->compound;
+			const GqlScalarExpr *c = ((const GqlExpr *) list_nth(q->projections, 3))->compound;
+			const GqlValueType *sites[] = {
+				l->left->value.comparison_null_type,
+				r->right->value.comparison_null_type,
+				c->left->value.comparison_null_type,
+				c->right->otherwise->left->right->value.comparison_null_type
+			};
+
+			VERIFY(!gql_type_precedence(result, expected));
+			for (int site = 0; site < lengthof(sites); site++)
+				VERIFY(sites[site] && !gql_type_precedence(sites[site], expected));
+		}
+	for (int i = 0; i < lengthof(unresolved); i++)
+	{
+		const GqlQuery *q = fixed_result_query("ctx25", psprintf(
+			"MATCH (n:N) RETURN (%s)=(NULL) AS v", unresolved[i]));
+		const GqlExpr *v = linitial(q->projections);
+
+		VERIFY(!v->compound->right->value.comparison_null_type);
+	}
+}
+
 /* An occurrence input can vary in value while its declaration remains
  * fixed across every arm using the shared probe. */
 static void
@@ -4274,6 +4321,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_replayed_arithmetic_context();
 	check_reference_parameter_choices();
 	check_shared_literal_null_sites();
+	check_open_float_context();
 	check_implicit_property_order();
 	q = working_query("RETURN SESSION_USER AS u,TRUE AS b,(UNKNOWN) AS z,NULL AS d,"
 					  "(TRUE AND FALSE) AS x,NOT (FALSE IS TRUE) AS y,'a''b' AS s");
