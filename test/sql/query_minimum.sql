@@ -5117,7 +5117,13 @@ BEGIN
         ('comparison_null_closed','CASE n.word WHEN = (NULL) THEN TRUE ELSE FALSE END','STRING(12)',1),
         ('comparison_null_open','CASE UNKNOWN WHEN NULL THEN TRUE ELSE FALSE END','BOOLEAN',2),
         ('comparison_null_open','CASE CAST(NULL AS STRING(12)) WHEN = (NULL) THEN TRUE ELSE FALSE END','STRING(12)',2),
-        ('comparison_null_open','CASE NULL WHEN n.word THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END','',0)
+        ('comparison_null_open','CASE NULL WHEN n.word THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END','',0),
+        ('comparison_null_closed',
+         $q$CASE NULL WHEN n.word THEN TRUE WHEN CAST('bat' AS STRING(12)) THEN TRUE ELSE FALSE END$q$,
+         'STRING(12)',1),
+        ('comparison_null_closed',
+         $q$CASE NULL WHEN CAST('bat' AS STRING(12)) THEN TRUE WHEN n.other THEN TRUE ELSE FALSE END$q$,
+         '',0)
     ) cases(graph,comparison,declared,checked) LOOP
         q := 'MATCH (n:Probe) RETURN '||fixture.comparison||' AS v';
         ASSERT pg_temp.check_comparison_null_sites(fixture.graph,q,fixture.declared,fixture.checked),q;
@@ -5125,6 +5131,46 @@ BEGIN
         q := 'MATCH (n:Probe) WHERE '||fixture.comparison||' RETURN TRUE AS v';
         ASSERT pg_temp.check_comparison_null_sites(fixture.graph,q,fixture.declared,fixture.checked),q;
         ASSERT NOT EXISTS (SELECT FROM gql.request('USE '||fixture.graph||' '||q) t(v boolean)),q;
+    END LOOP;
+
+    -- §20.7 SR 2 and §21.2 SR 67. A comma list shares the selector
+    -- just like successive WHEN clauses. Compare declarations before using ID085.
+    FOR fixture IN SELECT * FROM (VALUES
+        ('CASE NULL WHEN TRUE, FALSE THEN TRUE WHEN UNKNOWN THEN TRUE WHEN NULL THEN TRUE ELSE FALSE END',
+         'BOOLEAN',3),
+        ($q$CASE NULL WHEN 'ant' THEN TRUE WHEN = 'bat' THEN TRUE ELSE FALSE END$q$,
+         'STRING',1),
+        ($q$CASE NULL WHEN CAST(NULL AS STRING(12)), CAST('bat' AS STRING(12)) THEN TRUE
+                  WHEN = (NULL) THEN TRUE ELSE FALSE END$q$,
+         'STRING(12)',3),
+        ('CASE NULL WHEN NULL, = (NULL) THEN TRUE WHEN NULL THEN TRUE ELSE FALSE END',
+         'BOOLEAN',4),
+        ($q$CASE NULL WHEN TRUE THEN TRUE WHEN 'ant' THEN TRUE ELSE FALSE END$q$,
+         '',0),
+        ($q$CASE NULL WHEN NULL, 'ant' THEN TRUE WHEN TRUE THEN TRUE ELSE FALSE END$q$,
+         '',0),
+        ($q$CASE NULL WHEN TRUE, 'ant' THEN TRUE WHEN FALSE THEN TRUE ELSE FALSE END$q$,
+         '',0),
+        ($q$CASE NULL WHEN CAST('ant' AS STRING(12)) THEN TRUE WHEN CAST('bat' AS STRING(8)) THEN TRUE
+                  WHEN = (NULL) THEN TRUE ELSE FALSE END$q$,
+         '',0),
+        ('CASE UNKNOWN WHEN TRUE THEN TRUE WHEN NULL THEN TRUE ELSE FALSE END',
+         'BOOLEAN',2),
+        ($q$CASE CAST(NULL AS STRING(12)) WHEN CAST('bat' AS STRING(8)) THEN TRUE
+                  WHEN = (NULL) THEN TRUE ELSE FALSE END$q$,
+         'STRING(12)',2)
+    ) cases(comparison,declared,checked) LOOP
+        FOREACH pattern IN ARRAY ARRAY['RETURN %s AS v',
+                                        'MATCH (n:Probe) RETURN %s AS v',
+                                        'MATCH (n:Probe) WHERE %s RETURN TRUE AS v'] LOOP
+            q := format(pattern,fixture.comparison);
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,fixture.checked),q;
+            IF pattern LIKE '% WHERE %' THEN
+                ASSERT NOT EXISTS (SELECT FROM gql.request('USE comparison_null_open '||q) t(v boolean)),q;
+            ELSE
+                ASSERT (SELECT v IS FALSE FROM gql.request('USE comparison_null_open '||q) t(v boolean)),q;
+            END IF;
+        END LOOP;
     END LOOP;
 
     q := 'RETURN (NULL) = CAST(NULL AS STRING(12)) AS v';

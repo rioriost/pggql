@@ -6470,6 +6470,32 @@ resolve_test_property_null(GqlBindings *bindings, GqlTest *test, const GqlValue 
 	}
 }
 
+/* §20.7 SR 2 expands each WHEN operand into a predicate against the
+ * selector. Collect a single proven context before annotating any NULL. */
+static bool
+collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
+						  GqlValueType **type)
+{
+	GqlValueType *peer;
+
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+		return collect_when_null_context(bindings, test->left, type) &&
+			collect_when_null_context(bindings, test->right, type);
+	if (test->kind != GQL_SCALAR_COMPARE || test->left->kind != GQL_SCALAR_CASE_OPERAND)
+		return false;
+	if (scalar_comparison_null(test->right))
+		return true;
+	peer = comparison_context_type(bindings, test->right);
+	if (!peer || (peer->family != GQL_TYPED_BOOL && peer->family != GQL_TYPED_STRING))
+		return false;
+	peer = gql_type_variant(peer, true);
+	if (*type)
+		return gql_type_precedence(*type, peer) == 0;
+	*type = peer;
+	return true;
+}
+
 static void
 resolve_when_null(GqlScalarExpr *test, GqlValueType *type)
 {
@@ -6500,9 +6526,23 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 		return;
 	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
 	{
-		/* Use the original selector. The WHEN placeholder is a runtime
-		 * slot, and one arm cannot type a shared NULL selector. */
-		type = comparison_context_type(bindings, expr->left);
+		/* Attach the declaration to the original selector. The WHEN
+		 * placeholder remains a runtime slot. */
+		literal = scalar_comparison_null(expr->left);
+		if (literal)
+		{
+			type = NULL;
+			for (const GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
+				 arm = arm->continues_conditional ? arm->otherwise : NULL)
+				if (!collect_when_null_context(bindings, arm->left, &type))
+					return;
+			/* If all peers are bare NULL, there is no context (ID085). */
+			if (!type)
+				type = gql_null_static_type();
+			literal->comparison_null_type = type;
+		}
+		else
+			type = comparison_context_type(bindings, expr->left);
 		if (type)
 		{
 			type = gql_type_variant(type, true);

@@ -7496,6 +7496,17 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 	return true;
 }
 
+static int
+check_when_comparison_nulls(const GqlScalarExpr *test, const char *expected)
+{
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+		return check_when_comparison_nulls(test->left, expected) +
+			check_when_comparison_nulls(test->right, expected);
+	VERIFY(test->kind == GQL_SCALAR_COMPARE && test->left->kind == GQL_SCALAR_CASE_OPERAND);
+	return check_comparison_null_operand(test->right, NULL, expected);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_comparison_null_sites);
 
 Datum
@@ -7542,8 +7553,7 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 		for (;;)
 		{
 			VERIFY(arm && arm->kind == GQL_SCALAR_CASE);
-			VERIFY(arm->left->kind == GQL_SCALAR_COMPARE);
-			checked += check_comparison_null_operand(arm->left->right, NULL, expected);
+			checked += check_when_comparison_nulls(arm->left, expected);
 			if (!arm->continues_conditional)
 				break;
 			arm = arm->otherwise;
