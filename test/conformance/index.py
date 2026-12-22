@@ -203,16 +203,39 @@ def replay_derivation(rules, symbol, derivation):
 
 
 def derives(rules, source):
-    """Recognize the input and replay one accepted expansion from the chart."""
-    words = re.findall(r"[A-Za-z_][A-Za-z_0-9]*|[(){},]", source)
+    """Check the lexical productions before deriving a complete program."""
+    words = re.findall(r"""[A-Za-z_0-9]+|''|""|[(){},]""", source)
     if "".join(words) != re.sub(r"[ \t\n\r]", "", source):
         raise ValueError("unexpected test terminal")
     terminals = {symbol[1] for alternatives in rules.values() for rhs in alternatives
                  for symbol in rhs if isinstance(symbol, tuple)}
-    tokens = [("token", word.upper() if word in "(){}," or word.upper() in terminals else "id")
-              for word in words]
+    lexical = defaultdict(set)
+    tokens = []
+    for word in words:
+        if word[0].isdigit():
+            symbol = "unsigned decimal integer"
+        elif word in ("''", '""'):
+            symbol = "character string literal"
+        else:
+            tokens.append(("token", word.upper() if word.upper() in terminals else "id"))
+            continue
+        if word not in lexical[symbol]:
+            if not derives_tokens(rules, symbol, [("token", c) for c in word]):
+                return False
+            lexical[symbol].add(word)
+        tokens.append(("lexeme", word))
+    # Keep each recognized lexeme atomic in the program chart. Two
+    # integers separated by whitespace cannot become a single integer.
+    program = dict(rules)
+    for symbol, spellings in lexical.items():
+        program[symbol] = [(("lexeme", spelling),) for spelling in sorted(spellings)]
+    return derives_tokens(program, "GQL-program", tokens)
+
+
+def derives_tokens(rules, start_symbol, tokens):
+    """Recognize the tokens and replay one accepted expansion from the chart."""
     chart = [{} for _ in range(len(tokens) + 1)]
-    entry = ("GQL-program",)
+    entry = (start_symbol,)
     chart[0][(None, entry, 0)] = (entry, ())
     for end, states in enumerate(chart):
         pending = list(states)
@@ -246,7 +269,7 @@ def derives(rules, source):
     if accepted is None:
         return False
     _, (root,) = accepted
-    if list(replay_derivation(rules, "GQL-program", root)) != tokens:
+    if list(replay_derivation(rules, start_symbol, root)) != tokens:
         raise ValueError("leftmost derivation did not reproduce the source tokens")
     return True
 
@@ -285,9 +308,13 @@ def check_derivations(grammar):
     cases = re.findall(r"^\s*\('([^']+)', (true|false), [0-3]\)", block, re.M)
     if len({src for src, _ in cases}) != 43 or len(cases) != 43:
         raise ValueError("unexpected §5.2 witness count")
+    literals = sql.split("DO $literal_derivation$", 1)[1].split("END $literal_derivation$;", 1)[0]
+    literal_cases = re.findall(r"^\s*\(\$q\$(.+?)\$q\$, (true|false), ", literals, re.M)
+    if len({src for src, _ in literal_cases}) != 8 or len(literal_cases) != 8:
+        raise ValueError("unexpected §5.2 literal witness count")
     rules = productions(grammar)
     check_corrections(rules)
-    for source, valid in cases:
+    for source, valid in cases + literal_cases:
         if derives(rules, source) != (valid == "true"):
             raise ValueError(f"unexpected XML derivation for {source!r}")
 

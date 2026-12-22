@@ -3800,6 +3800,43 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH bag');
 END $grammar_derivation$;
 
+-- §5.2. The XML recognizer checks each literal before combining the
+-- complete lexemes in the program derivation.
+DO $literal_derivation$
+DECLARE
+    item record;
+    ok boolean;
+    value text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN 7 AS v$q$, true, 7::numeric, NULL::text),
+        ($q$RETURN 1_2_3 AS v$q$, true, 123, NULL),
+        ($q$RETURN 123 AS v$q$, true, 123, NULL),
+        ($q$RETURN '' AS v$q$, true, NULL, ''),
+        ($q$RETURN "" AS v$q$, true, NULL, ''),
+        ($q$RETURN 1__2 AS v$q$, false, NULL, NULL),
+        ($q$RETURN 12AS v$q$, false, NULL, NULL),
+        ($q$RETURN 1 2 AS v$q$, false, NULL, NULL)
+    ) AS cases(src, valid, number, string)
+    LOOP
+        ok := true;
+        BEGIN
+            IF item.string IS NULL THEN
+                SELECT v::text INTO STRICT value FROM gql.request(item.src) t(v numeric);
+            ELSE
+                SELECT v INTO STRICT value FROM gql.request(item.src) t(v text);
+            END IF;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ok := false;
+        END;
+        ASSERT ok = item.valid, item.src;
+        IF ok THEN
+            ASSERT value IS NOT DISTINCT FROM coalesce(item.number::text, item.string), item.src;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
+        END IF;
+    END LOOP;
+END $literal_derivation$;
+
 -- §14.10 SR 4 c). RETURN aliases in compound sort keys have the same
 -- scope as bare aliases. Hidden bindings stay available without DISTINCT.
 DO $compound_return_order$
