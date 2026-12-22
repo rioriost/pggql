@@ -6623,11 +6623,11 @@ comparison_open_binary64(const GqlScalarExpr *expr)
 
 	if (left_open == right_open)
 		return false;
-	/* A single captured step still represents one dyadic operation.
-	 * Leave a replayed sequence or shared program to its own proof. */
+	/* The first operation of a fixed replay with one right-hand term
+	 * includes the declared approximate operand. Later operations keep
+	 * the FLOAT64 accumulator. */
 	if (expr->arithmetic_steps &&
-		(expr->captured_rhs_count != 1 || expr->arithmetic_program_sql ||
-		 VARSIZE_ANY_EXHDR(expr->arithmetic_steps) != GQL_CAPTURED_ARITHMETIC_BYTES))
+		(expr->captured_rhs_count != 1 || expr->arithmetic_program_sql))
 		return false;
 	/* §20.21 SR 1 a and ID063. Every numeric alternative of the
 	 * cured open operand gives binary64 beside a declared FLOAT64. */
