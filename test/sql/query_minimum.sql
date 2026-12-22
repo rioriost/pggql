@@ -2978,6 +2978,48 @@ BEGIN
 END $shared_exists_inherited_shorthand_sites$;
 ROLLBACK;
 
+-- §14.11 SR 11. Shared stars expose the lexical local NODE and EDGE
+-- in canonical order. The imported endpoint stays fixed.
+CREATE FUNCTION pg_temp.check_shared_exists_star_sites(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_star_sites' LANGUAGE C STRICT;
+BEGIN;
+DO $shared_exists_star_sites$
+DECLARE
+    form record;
+    p record;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    PERFORM gql.request('INSERT (:Q298Root)-[:Q298Link]->(:Q298Leaf)');
+    FOR form IN SELECT * FROM (VALUES
+        ('(host)-[seed_edge:Q298Link]->(leaf_node:Q298Leaf)',
+         '(host)-[leaf_node:Q298Link]->(seed_edge:Q298Leaf)',true),
+        ('(leaf_node:Q298Leaf)<-[seed_edge:Q298Link]-(host)',
+         '(seed_edge:Q298Leaf)<-[leaf_node:Q298Link]-(host)',true),
+        ('(new_root:Q298Root)-[seed_edge:Q298Link]->(leaf_node:Q298Leaf)',
+         '(new_root:Q298Root)-[leaf_node:Q298Link]->(seed_edge:Q298Leaf)',false)
+    ) AS forms(first_match,second_match,correlated) LOOP
+        arms := format('WHEN EXISTS { MATCH %s RETURN * } THEN FALSE WHEN EXISTS { MATCH %s RETURN * } THEN TRUE ',
+                       form.first_match,form.second_match);
+        FOR p IN SELECT * FROM (VALUES
+            ('MATCH (host:Q298Root) ',1,false),
+            ('OPTIONAL MATCH (host:Q298Root) ',1,false),
+            ('OPTIONAL MATCH (host:Missing) ',1,true),
+            ('MATCH (host:Missing) ',0,false)
+        ) AS prefixes(prefix,rows,padded) LOOP
+            q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+            control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.check_shared_exists_star_sites(q,control,form.correlated),control;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (
+                        WHERE v=(form.correlated AND p.padded))=count(*)
+                    FROM gql.request(q) t(v boolean)),control;
+        END LOOP;
+    END LOOP;
+END $shared_exists_star_sites$;
+ROLLBACK;
+
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_boolean_sites' LANGUAGE C;
 DO $boolean_sites$
