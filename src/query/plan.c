@@ -6517,6 +6517,10 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 	 * domain. A length or trim argument may make the result nullable. */
 	if (!numeric_only && character_result(expr) && !scalar_is_open_value(expr))
 		return comparison_unbounded_string(expr->left) ? expr : NULL;
+	/* §20.22 SR 1. Length has the ID068 declaration even when the
+	 * operand is a dynamic property or evaluates to null. */
+	if (expr->kind == GQL_SCALAR_CHAR_LENGTH || expr->kind == GQL_SCALAR_BYTE_LENGTH)
+		return expr;
 	if (expr->kind == GQL_SCALAR_REFERENCE)
 	{
 		const GqlExpr *aggregate = expr->reference;

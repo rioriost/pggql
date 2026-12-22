@@ -5424,6 +5424,38 @@ BEGIN
         RAISE EXCEPTION 'negative character length accepted';
     EXCEPTION WHEN SQLSTATE '22011' THEN NULL;
     END;
+
+    -- §20.22 SR 1. The declared length type does not depend on the
+    -- runtime type or presence of the source character string.
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',$q$CHAR_LENGTH('café')$q$,'INT32',1),
+        ('','CHARACTER_LENGTH((NULL))','INT32',1),
+        ('',$q$-CHAR_LENGTH(NULLIF('a','a'))$q$,'INT32',1),
+        ('',$q$CHAR_LENGTH('ant') + 1$q$,'DECIMAL(131072,0)',1),
+        ('MATCH (n:Probe) ','CHAR_LENGTH(n.word)','INT32',1),
+        ('MATCH (n:AbsentProbe) ','CHAR_LENGTH(n.word)','INT32',0),
+        ('OPTIONAL MATCH (n:AbsentProbe) ','CHAR_LENGTH(n.word)','INT32',1)
+    ) cases(prefix,peer,declared,cardinality) LOOP
+        FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
+            q := fixture.prefix || format(pattern,fixture.peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,1),q;
+            SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
+                FROM gql.request(q) t(v boolean);
+            ASSERT nrows=nnull AND nrows=fixture.cardinality,q;
+        END LOOP;
+    END LOOP;
+    q := $q$RETURN CASE NULL WHEN = CHAR_LENGTH('ant') THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v$q$;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'INT32',2),q;
+    ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
+    q := $q$RETURN (NULL) = BYTE_LENGTH(X'6162') AS v$q$;
+    ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GV35'),q;
+    ASSERT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open') WHERE feature_id='GV35'),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'INT32',1),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
     PERFORM gql.request('SESSION SET GRAPH minimum');
 
     FOR fixture IN SELECT * FROM (VALUES
@@ -6953,7 +6985,8 @@ BEGIN
             ('COUNT(1)','INT64'),('+COUNT(NULL)','INT64'),
             ('SUM(17)','DECIMAL(131072,0)'),($q$MIN('ant')$q$,'STRING'),('MIN(NULL)',''),
             ('(EXISTS { (a:SortRow) })','BOOLEAN'),('((NULL) IS NULL)','BOOLEAN'),
-            ($q$'ant'||'bird'$q$,'STRING'),($q$UPPER('ant')$q$,'STRING')
+            ($q$'ant'||'bird'$q$,'STRING'),($q$UPPER('ant')$q$,'STRING'),
+            ('CHAR_LENGTH(NULL)','INT32'),($q$CHARACTER_LENGTH('ant')$q$,'INT32')
         ) peers(expression,declared) LOOP
             q := format(fixture.source,'(NULL) = ' || key.expression);
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
