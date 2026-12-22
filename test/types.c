@@ -4165,30 +4165,38 @@ check_replayed_arithmetic_context(void)
 		GqlValue	value;
 		int			scale;
 		int			captured_terms;
+		int			repetitions;
 	} cases[] = {
-		{"", "$q", "*$p", {.literal = exact}, 1001, 1},
-		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1001, 1},
-		{"", "$q", "+$p", {.literal = exact}, 481, 1},
-		{"", "$q", "+$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481, 1},
-		{"", "$p", "+$q", {0}, -1, 1},
-		{"", "$q", "+$p", {0}, -1, 1},
+		{"", "$q", "*$p", {.literal = exact}, 1001, 1, 520},
+		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1001, 1, 520},
+		{"", "$q", "+$p", {.literal = exact}, 481, 1, 520},
+		{"", "$q", "+$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481, 1, 520},
+		{"", "$p", "+$q", {0}, -1, 1, 520},
+		{"", "$q", "+$p", {0}, -1, 1, 520},
 		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = GQL_MAX_EXACT_SCALE - 519,
-			.bound_isnull = true}, -1, 1},
-		{"USE ctx25 MATCH (n:N) ", "n.v", "+$p", {0}, -1, 1},
-		{"", "$q", "+ -2", {.literal = exact}, 481, 0},
-		{"", "$q", "+ -2", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481, 0},
-		{"", "$q", "+8/-2", {.literal = exact}, 1000, 0},
-		{"", "$q", "+8/-2", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1000, 0},
-		{"", "$q", "+8/-2", {0}, -1, 0},
-		{"", "$q", "+ -2", {.approximate = true, .float_value = 1.0}, 10, 0},
-		{"", "$q", "+8/-2", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 0},
-		{"", "$p", "*$p*$q", {.approximate = true, .float_value = 1.0}, 10, 2},
-		{"", "$p", "*$p*$q", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 2},
-		{"", "$q", "+$p", {.approximate = true, .float_value = 1.0}, 10, 1},
-		{"", "$q", "/$p", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 1},
-		{"", "$f", "+$q", {0}, -1, 1},
-		{"USE ctx25 MATCH (n:N) ", "$f", "+n.v", {0}, -1, 1},
-		{"USE ctx25 MATCH (n:N) ", "n.v", "+8/-2", {0}, -1, 0}
+			.bound_isnull = true}, -1, 1, 520},
+		{"USE ctx25 MATCH (n:N) ", "n.v", "+$p", {0}, -1, 1, 520},
+		{"", "$q", "+ -2", {.literal = exact}, 481, 0, 520},
+		{"", "$q", "+ -2", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481, 0, 520},
+		{"", "$q", "+8/-2", {.literal = exact}, 1000, 0, 520},
+		{"", "$q", "+8/-2", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1000, 0, 520},
+		{"", "$q", "+8/-2", {0}, -1, 0, 520},
+		{"", "$q", "+ -2", {.approximate = true, .float_value = 1.0}, 10, 0, 520},
+		{"", "$q", "+8/-2", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 0, 520},
+		{"", "$p", "*$p*$q", {.approximate = true, .float_value = 1.0}, 10, 2, 520},
+		{"", "$p", "*$p*$q", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 2, 520},
+		{"", "$q", "+$p", {.approximate = true, .float_value = 1.0}, 10, 1, 520},
+		{"", "$q", "/$p", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 1, 520},
+		{"", "$f", "+$q", {0}, -1, 1, 520},
+		{"USE ctx25 MATCH (n:N) ", "$f", "+n.v", {0}, 10, 1, 2},
+		{"USE ctx25 MATCH (n:N) ", "$f", "+n.v", {0}, 10, 1, 520},
+		{"USE ctx25 MATCH (n:N) ", "$q", "+n.v", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 1, 2},
+		{"USE ctx25 MATCH (n:N) ", "n.v", "*$q", {.approximate = true, .float_value = 1.0}, 10, 1, 520},
+		{"USE ctx25 MATCH (n:N) ", "n.v", "*$q", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 1, 520},
+		{"USE ctx25 MATCH (n:N) ", "$q", "+n.v", {.literal = exact}, -1, 1, 2},
+		{"USE ctx25 MATCH (n:N) ", "$q", "+n.v", {0}, -1, 1, 2},
+		{"USE ctx25 MATCH (n:N) ", "$f", "+n.v+n.missing", {0}, -1, 2, 520},
+		{"USE ctx25 MATCH (n:N) ", "n.v", "+8/-2", {0}, -1, 0, 520}
 	};
 	static const char *const forms[] = {
 		"%sRETURN (NULL) = (%s) AS v",
@@ -4211,19 +4219,20 @@ check_replayed_arithmetic_context(void)
 	initStringInfo(&peer);
 	for (int i = 0; i < lengthof(cases); i++)
 	{
-		Oid			carrier = cases[i].value.approximate || cases[i].value.bound_type == FLOAT8OID ?
-			FLOAT8OID : NUMERICOID;
+		bool		approximate = strcmp(cases[i].seed, "$f") == 0 ||
+			cases[i].value.approximate || cases[i].value.bound_type == FLOAT8OID;
+		Oid			carrier = approximate ? FLOAT8OID : NUMERICOID;
 		const GqlValueType *expected = cases[i].scale < 0 ? NULL :
 			gql_numeric_type(carrier, (GqlTypeBounds) {0}, cases[i].scale, true);
 
 		q->value = cases[i].value;
 		resetStringInfo(&peer);
 		appendStringInfoString(&peer, cases[i].seed);
-		for (int step = 0; step < 520; step++)
+		for (int step = 0; step < cases[i].repetitions; step++)
 			appendStringInfoString(&peer, cases[i].term);
 		if (expected)
 		{
-			const char *source = psprintf("RETURN %s AS v", peer.data);
+			const char *source = psprintf("%sRETURN %s AS v", cases[i].prefix, peer.data);
 			GqlQuery   *query = gql_parse_query(source, NULL, parameters, &root);
 			const GqlValueType *heading;
 
@@ -4260,6 +4269,8 @@ check_replayed_arithmetic_context(void)
 				VERIFY(next->kind == GQL_SCALAR_LITERAL && next->value.comparison_null_type == context);
 			}
 			VERIFY(arithmetic->arithmetic_steps && arithmetic->captured_rhs_count == cases[i].captured_terms);
+			if (cases[i].repetitions == 2)
+				VERIFY(VARSIZE_ANY_EXHDR(arithmetic->arithmetic_steps) == 2 * GQL_CAPTURED_ARITHMETIC_BYTES);
 			if (expected)
 				VERIFY(context && context->nullable && !gql_type_precedence(context, expected));
 			else

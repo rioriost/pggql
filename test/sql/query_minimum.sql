@@ -1944,6 +1944,44 @@ BEGIN
     END LOOP;
 END $open_float_context$;
 
+-- One repeated captured term keeps the FLOAT64 result of the first
+-- operation, including when the declared FLOAT operand is NULL.
+DO $replayed_open_float_context$
+DECLARE
+    operation record;
+    seed record;
+    args gql.parameter[];
+    q text;
+    values_seen float8[];
+BEGIN
+    FOR operation IN SELECT * FROM (VALUES
+        ('$q+n.v+n.v',ARRAY[3::float8,5::float8]),
+        ('$q' || repeat('*n.v',520),ARRAY[1::float8,power(2::float8,520)]),
+        ('n.v' || repeat('*$q',520),ARRAY[1::float8,2::float8])
+    ) AS cases(peer,expected) LOOP
+        FOR seed IN SELECT * FROM (VALUES
+            (gql.pack_property_scalar(1::float8),false),
+            (gql.pack_null_parameter('float8'),true)
+        ) AS seeds(parameter,is_null) LOOP
+            args := ARRAY[ROW('q',seed.parameter)::gql.parameter];
+            q := format('MATCH (n:N) RETURN %s AS v',operation.peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            SELECT array_agg(v ORDER BY v) INTO values_seen FROM gql.request(q,args) t(v float8);
+            ASSERT values_seen = CASE WHEN seed.is_null THEN ARRAY[NULL::float8,NULL::float8]
+                                      ELSE operation.expected END,q;
+
+            q := format('MATCH (n:N) RETURN (NULL) = (%1$s) AS l, (%1$s) = NULL AS r, ' ||
+                        'CASE NULL WHEN = (%1$s) THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END AS c',
+                        operation.peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT (SELECT count(*) = 2 AND bool_and(l IS NULL AND r IS NULL AND c IS FALSE)
+                    FROM gql.request(q,args) t(l boolean,r boolean,c boolean)),q;
+        END LOOP;
+    END LOOP;
+END $replayed_open_float_context$;
+
 -- §§20.21 SR 1 and 21.2 SR 67. check_result_sites inspects the
 -- captured and replayed comparison inputs. Check public execution and flags.
 DO $captured_comparison_context$
