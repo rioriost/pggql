@@ -461,9 +461,10 @@ gql_types_compatible(const GqlValueType *a, const GqlValueType *b)
 	check_stack_depth();
 	if (a->nullable != b->nullable || gql_type_base(a->family) != gql_type_base(b->family))
 		return false;
-	/* §4.12.8. The common exact base does not make different
-	 * declared integer names, or an integer and a decimal, compatible. */
-	if (a->family == GQL_TYPED_DEC && b->family == GQL_TYPED_DEC)
+	/* §4.12.8. Compare specific names for approximate and binary
+	 * exact types even when they share a base and a SQL carrier. */
+	if (a->family == b->family &&
+		(a->family == GQL_TYPED_DEC || a->family == GQL_TYPED_FLOAT))
 	{
 		GqlNumericDescriptor left;
 		GqlNumericDescriptor right;

@@ -4890,23 +4890,30 @@ static void
 check_numeric_result_type_names(void)
 {
 	GqlQuery   *query = working_query("RETURN CHAR_LENGTH('x') AS i, COUNT(*) AS c,"
-									   " CASE WHEN TRUE THEN 99 ELSE 1/8 END AS d");
+								   " CASE WHEN TRUE THEN 99 ELSE 1/8 END AS d");
 	const GqlValueType *integer = checked_result_field(query, "i", GQL_TYPED_DEC, true, 0);
 	const GqlValueType *count = checked_result_field(query, "c", GQL_TYPED_DEC, false, 0);
 	const GqlValueType *decimal = checked_result_field(query, "d", GQL_TYPED_DEC, true, 1000);
+	const GqlValueType *whole = parsed_scalar_field("DECIMAL(9,0)", true);
 	GqlValueType nullable_count = *count;
 	GqlNumericDescriptor i;
 	GqlNumericDescriptor c;
 	GqlNumericDescriptor d;
+	GqlNumericDescriptor w;
 
 	VERIFY(gql_numeric_descriptor(integer, &i) && !strcmp(i.preferred, "INT32"));
 	VERIFY(gql_numeric_descriptor(count, &c) && !strcmp(c.preferred, "INT64"));
 	VERIFY(gql_numeric_descriptor(decimal, &d) && !strcmp(d.preferred, "DECIMAL(132072,1000)"));
+	VERIFY(gql_numeric_descriptor(whole, &w) && !strcmp(w.preferred, "DECIMAL(9,0)"));
 	VERIFY(!strcmp(i.base, c.base) && !strcmp(i.base, d.base));
 	nullable_count.nullable = true;
 	VERIFY(gql_types_compatible(integer, parsed_scalar_field("INTEGER", true)));
 	VERIFY(gql_types_compatible(&nullable_count, parsed_scalar_field("BIGINT", true)));
 	VERIFY(gql_types_compatible(decimal, gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 1000, true)));
+	/* §4.12.4 names are keyword sequences. Precision and scale are
+	 * metadata of the type, even in its preferred source spelling. */
+	VERIFY(gql_types_compatible(decimal, whole) && gql_types_compatible(whole, decimal));
+	VERIFY(!gql_types_compatible(decimal, parsed_scalar_field("DECIMAL(9,0)", false)));
 	VERIFY(gql_store_candidate(integer, decimal) && gql_store_candidate(decimal, integer));
 	VERIFY(gql_store_candidate(integer, &nullable_count) && gql_store_candidate(&nullable_count, integer));
 	VERIFY(!gql_types_compatible(integer, decimal) && !gql_types_compatible(decimal, integer));
@@ -4979,6 +4986,34 @@ check_exact_choice_product_scales(void)
 	}
 }
 
+/* §4.12.8 D3. Both FLOAT widths have the same base and admit
+ * numeric assignment. Their specific type names still differ. */
+static void
+check_approximate_type_names(void)
+{
+	GqlQuery   *query = working_query("RETURN CAST(NULL AS FLOAT32) AS narrow,"
+								   " CAST(NULL AS FLOAT) AS regular");
+	const GqlValueType *narrow = checked_result_field(query, "narrow", GQL_TYPED_FLOAT, true, 7);
+	const GqlValueType *regular = checked_result_field(query, "regular", GQL_TYPED_FLOAT, true, 10);
+	GqlNumericDescriptor n;
+	GqlNumericDescriptor r;
+
+	VERIFY(gql_numeric_descriptor(narrow, &n) && !strcmp(n.preferred, "FLOAT32"));
+	VERIFY(gql_numeric_descriptor(regular, &r) && !strcmp(r.preferred, "FLOAT64"));
+	VERIFY(!strcmp(n.base, r.base));
+	for (int nullable = 0; nullable <= 1; nullable++)
+	{
+		GqlValueType single = *narrow;
+		GqlValueType wide = *regular;
+
+		single.nullable = wide.nullable = nullable;
+		VERIFY(gql_types_compatible(&single, parsed_scalar_field("REAL", nullable)));
+		VERIFY(gql_types_compatible(&wide, parsed_scalar_field("FLOAT64", nullable)));
+		VERIFY(!gql_types_compatible(&single, &wide) && !gql_types_compatible(&wide, &single));
+		VERIFY(gql_store_candidate(&single, &wide) && gql_store_candidate(&wide, &single));
+	}
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_result_sites);
 
 Datum
@@ -4996,6 +5031,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	check_unit_scalar_row();
 	check_numeric_result_type_names();
+	check_approximate_type_names();
 	check_exact_choice_product_scales();
 	check_parameter_sites();
 	check_replayed_arithmetic_context();
