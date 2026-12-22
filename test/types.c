@@ -8609,6 +8609,16 @@ pg_gql_test_count_operand_site(PG_FUNCTION_ARGS)
 				VERIFY(type->family == GQL_TYPED_STRING && scalar->kind == GQL_SCALAR_CAST);
 				VERIFY(!scalar->default_null_type && !scalar->left->default_null_type);
 			}
+			else if (strcmp(expected, "choice") == 0)
+			{
+				VERIFY(is_choice(scalar) && scalar->default_null_type && type->family == GQL_TYPED_BOOL);
+				VERIFY(operand->type == JSONBOID);
+			}
+			else if (strcmp(expected, "numeric_choice") == 0)
+			{
+				VERIFY(is_choice(scalar) && !scalar->default_null_type && type->family == GQL_TYPED_DEC);
+				VERIFY(type->scale == 0);
+			}
 			else
 			{
 				bool		defaulted = strcmp(expected, "default") == 0;

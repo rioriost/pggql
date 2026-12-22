@@ -6505,6 +6505,7 @@ DO $count_null_operand$
 DECLARE
     graph constant text := 'count_null_operand';
     input record;
+    fixture record;
     arg text;
     q text;
 BEGIN
@@ -6518,6 +6519,20 @@ BEGIN
             q := input.prefix||'RETURN COUNT('||arg||') AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,graph)),q;
             ASSERT pg_temp.check_count_operand_site(graph,q,'default'),q;
+            ASSERT (SELECT count(*)=input.rows AND count(*) FILTER (WHERE v=0)=count(*)
+                    FROM gql.request(q) t(v bigint)),q;
+        END LOOP;
+        FOR fixture IN SELECT * FROM (VALUES
+            ('CASE WHEN TRUE THEN (NULL) ELSE NULL END','choice'),
+            ('ALL CASE WHEN TRUE THEN (NULL) END','choice'),
+            ('DISTINCT CASE TRUE WHEN FALSE THEN (NULL) ELSE NULL END','choice'),
+            ('DISTINCT COALESCE(NULL,(NULL))','choice'),
+            ('COALESCE(CASE WHEN FALSE THEN (NULL) END,(NULL))','choice'),
+            ('DISTINCT CASE WHEN TRUE THEN NULL ELSE 17 END','numeric_choice')
+        ) cases(expression, site) LOOP
+            q := input.prefix||'RETURN COUNT('||fixture.expression||') AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,graph)),q;
+            ASSERT pg_temp.check_count_operand_site(graph,q,fixture.site),q;
             ASSERT (SELECT count(*)=input.rows AND count(*) FILTER (WHERE v=0)=count(*)
                     FROM gql.request(q) t(v bigint)),q;
         END LOOP;

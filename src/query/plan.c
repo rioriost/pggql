@@ -3703,6 +3703,7 @@ resolve_string_family(GqlScalarExpr *scalar)
 
 static void resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr);
 static bool scalar_has_comparison_null_literal(const GqlScalarExpr *expr);
+static bool default_contextless_result_nulls(GqlScalarExpr *expr, bool apply);
 
 static void
 collect_compound_members(const GqlQuery *query, const GqlBindings *bindings, GqlScalarExpr *scalar,
@@ -9814,10 +9815,15 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 		/* §20.9 SR 5 a supplies no type for a value operand. Apply
 		 * §21.2 SR 67 b (ID085) without changing its SQL carrier. */
 		if (plan->request_semantics && !expr->horizontal &&
-			operand->kind == GQL_EXPR_COMPOUND && operand->compound->request_semantics &&
-			scalar_has_comparison_null_literal(operand->compound) &&
-			!operand->compound->value.comparison_null_type)
-			operand->compound->default_null_type = true;
+			operand->kind == GQL_EXPR_COMPOUND && operand->compound->request_semantics)
+		{
+			GqlScalarExpr *argument = operand->compound;
+
+			if ((scalar_has_comparison_null_literal(argument) &&
+				 !argument->value.comparison_null_type) ||
+				(is_choice(argument) && default_contextless_result_nulls(argument, false)))
+				argument->default_null_type = true;
+		}
 		if (!expr->horizontal && !operand->horizontal &&
 			operand->kind != GQL_EXPR_COMPOUND)
 		{
@@ -14677,7 +14683,7 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 /* §20.7 and §21.2 SR 67 b). Follow result arms only. A typed arm
  * can supply the context for a NULL anywhere in the choice. */
 static bool
-default_contextless_sort_nulls(GqlScalarExpr *expr, bool apply)
+default_contextless_result_nulls(GqlScalarExpr *expr, bool apply)
 {
 	bool		searched;
 
@@ -14696,7 +14702,7 @@ default_contextless_sort_nulls(GqlScalarExpr *expr, bool apply)
 	{
 		/* §20.7 SR 1 b). The comparison and the ELSE arm use
 		 * different occurrences of the first argument. */
-		if (!default_contextless_sort_nulls(expr->left, false))
+		if (!default_contextless_result_nulls(expr->left, false))
 			return false;
 		if (apply)
 			expr->default_null_type = true;
@@ -14709,13 +14715,13 @@ default_contextless_sort_nulls(GqlScalarExpr *expr, bool apply)
 	searched = expr->kind == GQL_SCALAR_CASE;
 	for (;;)
 	{
-		if (!default_contextless_sort_nulls(searched ? expr->right : expr->left, apply))
+		if (!default_contextless_result_nulls(searched ? expr->right : expr->left, apply))
 			return false;
 		if (!expr->continues_conditional)
 			break;
 		expr = searched ? expr->otherwise : expr->right;
 	}
-	return default_contextless_sort_nulls(searched ? expr->otherwise : expr->right, apply);
+	return default_contextless_result_nulls(searched ? expr->otherwise : expr->right, apply);
 }
 
 static void
@@ -14723,8 +14729,8 @@ default_input_sort_null(GqlExpr *expr)
 {
 	/* Check the entire result before introducing a default. */
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->request_semantics &&
-		default_contextless_sort_nulls(expr->compound, false))
-		(void) default_contextless_sort_nulls(expr->compound, true);
+		default_contextless_result_nulls(expr->compound, false))
+		(void) default_contextless_result_nulls(expr->compound, true);
 }
 
 static void
