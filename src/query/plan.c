@@ -14793,6 +14793,24 @@ check_choice_result_null_signs(const GqlScalarExpr *expr)
 		check_contextless_null_sign(signed_result);
 }
 
+/* §20.7 SR 1 b) and SR 5. The ELSE occurrence of V1 does not
+ * take a type from equality. Check its primary without annotating the
+ * shared syntax node used by the comparison. */
+static void
+check_projected_nullif_null_signs(GqlScalarExpr *expr)
+{
+	const GqlScalarExpr *first = expr->left;
+	GqlScalarExpr primary;
+
+	check_comparison_null_signs(GQL_COMPARE_EQ, expr->left, expr->right, NULL);
+	if (!comparison_inference_source(expr) || !comparison_inference_source(first) ||
+		!monadic_sign(first) || !untyped_null_factor(first))
+		return;
+	primary = *first->left;
+	if (default_contextless_result_nulls(&primary, true))
+		check_arithmetic_operand(&primary);
+}
+
 static void
 resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 					  Oid graphid, TupleDesc request_result)
@@ -14852,8 +14870,7 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 					check_choice_result_null_signs(scalar);
 				}
 				else if (scalar->kind == GQL_SCALAR_NULLIF)
-					/* §20.7 SR 1 b). Check the implicit equality. */
-					check_comparison_null_signs(GQL_COMPARE_EQ, scalar->left, scalar->right, NULL);
+					check_projected_nullif_null_signs(scalar);
 				else if (scalar_is_arithmetic(scalar) && scalar->right && !scalar->arithmetic_steps &&
 						 !scalar->arithmetic_op_sql && !scalar->arithmetic_program_sql)
 				{

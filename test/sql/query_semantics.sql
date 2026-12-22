@@ -2571,6 +2571,74 @@ BEGIN
 END $nested_choice_predicate_signed_null$;
 ROLLBACK;
 
+-- §20.7 SR 1 b) and SR 5. A typed equality operand does not give
+-- the separate NULLIF result occurrence a numeric declaration.
+BEGIN;
+CREATE FUNCTION pg_temp.check_nullif_result_site(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_null_site' LANGUAGE C STRICT;
+DO $nullif_result_signed_null$
+DECLARE
+    fixture record;
+    pair record;
+    expression text;
+    detail text;
+    q text;
+    agrees boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH nullif_result_null_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH nullif_result_null_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (p:Probe) ',1),('MATCH (p:Absent) ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOR pair IN SELECT * FROM (VALUES
+            ('NULLIF(-NULL,1)','CASE WHEN (-NULL)=1 THEN NULL ELSE -NULL END'),
+            ('NULLIF(+(NULL),1e0)','CASE WHEN (+(NULL))=1e0 THEN NULL ELSE +(NULL) END')
+        ) AS cases(abbreviation,expanded) LOOP
+            FOREACH expression IN ARRAY ARRAY[pair.abbreviation,pair.expanded] LOOP
+                q := fixture.prefix || 'RETURN ' || expression || ' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                    AND NOT EXISTS (SELECT FROM gql.flag(q,'nullif_result_null_probe')),q;
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v numeric);
+                    RAISE EXCEPTION 'accepted a contextless signed NULLIF result in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                        AND detail = 'Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+        END LOOP;
+        FOR pair IN SELECT * FROM (VALUES
+            ('NULLIF(-CAST(NULL AS INTEGER),1)',
+             'CASE WHEN (-CAST(NULL AS INTEGER))=1 THEN NULL ELSE -CAST(NULL AS INTEGER) END',
+             'integer','EXACT NUMERIC DATA',NULL),
+            ('NULLIF(1,+CAST(NULL AS INTEGER))',
+             'CASE WHEN 1=(+CAST(NULL AS INTEGER)) THEN NULL ELSE 1 END',
+             'numeric','EXACT NUMERIC DATA','1'),
+            ('NULLIF(NULL,NULL)','CASE WHEN (NULL)=(NULL) THEN NULL ELSE (NULL) END',
+             'boolean','BOOLEAN DATA',NULL)
+        ) AS controls(abbreviation,expanded,carrier,base,value) LOOP
+            FOREACH expression IN ARRAY ARRAY[pair.abbreviation,pair.expanded] LOOP
+                q := fixture.prefix || 'RETURN ' || expression || ' AS v';
+                EXECUTE format('SELECT count(*)=$2 AND min(v::text) IS NOT DISTINCT FROM $3
+                    FROM gql.request($1) t(v %s)',pair.carrier)
+                    INTO STRICT agrees USING q,fixture.row_count,
+                        CASE WHEN fixture.row_count=0 THEN NULL ELSE pair.value END;
+                ASSERT agrees,q;
+                IF fixture.prefix = '' THEN
+                    ASSERT pg_temp.check_nullif_result_site(q,pair.base,true),q;
+                END IF;
+            END LOOP;
+        END LOOP;
+        q := fixture.prefix || 'RETURN COALESCE(NULLIF(-NULL,1),2) AS v';
+        ASSERT (SELECT count(*)=fixture.row_count AND coalesce(bool_and(v=2),TRUE)
+            FROM gql.request(q) t(v numeric)),q;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $nullif_result_signed_null$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;
