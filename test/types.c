@@ -2751,6 +2751,20 @@ pg_gql_test_site_types(PG_FUNCTION_ARGS pg_attribute_unused())
 	PG_RETURN_BOOL(true);
 }
 
+/* §4.13.3 D1. A table object has a closed material record type,
+ * including when its fields are nullable or its population is empty. */
+static const GqlValueType *
+checked_binding_table_row(const GqlValueType *table)
+{
+	const GqlTypeBase *base;
+
+	VERIFY(table && table->family == GQL_TYPED_TABLE && !table->open && !table->nullable);
+	base = gql_type_base(table->family);
+	VERIFY(base->object_base && strcmp(base->object_base, "BINDING TABLE DATA") == 0);
+	VERIFY(gql_material_row(table->element));
+	return table->element;
+}
+
 /* Check root, materialized and correlated inputs independently of
  * output cardinality, including one MATCH containing many patterns. */
 static void
@@ -2767,6 +2781,15 @@ check_linear_sites(const GqlQuery *query)
 	}
 
 	VERIFY(sites && gql_linear_sites_match(sites));
+	checked_binding_table_row(sites->composite.input.table);
+	checked_binding_table_row(sites->projection.input.table);
+	checked_binding_table_row(sites->projection.output.table);
+	checked_binding_table_row(sites->composite.result);
+	if (count)
+	{
+		checked_binding_table_row(sites->match.input.table);
+		checked_binding_table_row(sites->match.output.table);
+	}
 	/* §4.8.1. The two implicit inputs lead to an explicitly
 	 * declared linear input. Only the primary is unary here. */
 	VERIFY(gql_same_working_sites(&sites->expression.input, &sites->composite.input));
@@ -2812,6 +2835,7 @@ check_linear_sites(const GqlQuery *query)
 	}
 	if (query->result_page.statements)
 	{
+		checked_binding_table_row(sites->terminal.output.table);
 		VERIFY(gql_omitted_type(sites->terminal.result));
 		VERIFY(!sites->terminal.input.ordered && sites->terminal.output.ordered);
 		VERIFY(sites->terminal.input.table == sites->projection.output.table);
@@ -2894,13 +2918,19 @@ pg_gql_test_fixed_return_heading(PG_FUNCTION_ARGS)
 	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
 	check_linear_sites(query);
 	VERIFY(gql_returns_working_table(&query->sites->composite));
-	output = &query->sites->projection.output;
+	output = &query->sites->composite.output;
 	VERIFY(output->table == query->sites->composite.result);
 	input = query->sites->return_row.record;
 	VERIFY(gql_material_row(input));
-	row = output->table->element;
+	row = checked_binding_table_row(output->table);
+	if (query->result_page.statements)
+	{
+		const GqlValueType *sorted = checked_binding_table_row(query->sites->terminal.output.table);
+
+		VERIFY(gql_closed_field_type(sorted, "m") == gql_closed_field_type(input, "m"));
+		VERIFY(gql_closed_field_type(sorted, "m") && !gql_closed_field_type(row, "m"));
+	}
 	table_base = gql_type_base(output->table->family);
-	VERIFY(table_base->object_base && strcmp(table_base->object_base, "BINDING TABLE DATA") == 0);
 	VERIFY(strcmp(table_base->name, "BINDING TABLE REFERENCE") == 0);
 	VERIFY(strcmp(gql_type_base(row->family)->name, "RECORD DATA") == 0);
 	VERIFY(list_length(row->fields) == lengthof(names));
@@ -5487,6 +5517,7 @@ pg_gql_test_child_return_heading(PG_FUNCTION_ARGS)
 	working = gql_validate_query_graph(graph, false, GetSessionUserId());
 	parent = parse_test_request(source);
 	VERIFY(gql_plan_query(parent, &working, NULL, false, false, false, false, false, false, NULL));
+	check_linear_sites(parent);
 	child = checked_exists_child(parent);
 	input = &child->sites->projection.input;
 	output = &child->sites->projection.output;

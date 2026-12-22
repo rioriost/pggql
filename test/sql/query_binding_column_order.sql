@@ -33,6 +33,7 @@ DO $fixed_return_heading$
 DECLARE
     populated text := 'MATCH (n:N)-[e:E]->(m:N) RETURN n AS z_node,e AS a_edge,TRUE AS m_flag';
     empty_result text := replace(populated,'[e:E]','[e:Absent]');
+    page constant text := ' ORDER BY m_flag';
     actual record;
 BEGIN
     PERFORM gql.request('CREATE GRAPH fixed_heading ANY');
@@ -42,6 +43,10 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(empty_result));
     ASSERT pg_temp.check_fixed_return_heading('fixed_heading',populated);
     ASSERT pg_temp.check_fixed_return_heading('fixed_heading',empty_result);
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(populated||page));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(empty_result||page));
+    ASSERT pg_temp.check_fixed_return_heading('fixed_heading',populated||page);
+    ASSERT pg_temp.check_fixed_return_heading('fixed_heading',empty_result||page);
     SELECT * INTO STRICT actual FROM gql.request(populated)
         r(z_node gql.typed_node_value,a_edge gql.typed_edge_value,m_flag boolean);
     ASSERT (actual.z_node).id OPERATOR(gql.=) (actual.a_edge).source

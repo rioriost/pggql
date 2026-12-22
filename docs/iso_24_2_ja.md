@@ -265,11 +265,20 @@ GA04 を報告する。同じ作業グラフを継承する固定 EXISTS のソ�
 `CHAR_LENGTH` に渡した BOOLEAN の型付き NULL は型検査で拒否し、文字列の型付き NULL は
 NULL を返す。通常の SQL NULL は従来の文脈型付けを使用する。この経路は部分確認に含める。
 
+§4.13.3 D1 の束縛表記述子は、`BINDING TABLE DATA` を主基底型名とし、閉じた非 NULL の
+行型を持つ。単位表、MATCH と RETURN の表の構築、ソート後の補助列の除去は同じ
+コンストラクターを使う。相関した子もこの経路で単位表と結果表を構築する。ページ処理と
+単一の子から型を継承する構文は、既存の記述子を引き継ぐ。回帰では固定 MATCH と相関した
+OPTIONAL MATCH の作業表と結果表を調べ、終端 ORDER BY の直後と補助列除去後に、
+行数にかかわらず主基底型が `BINDING TABLE DATA`、行型が閉じた非 NULL のレコードである
+ことを確認する。
+[列の回帰](../test/sql/query_binding_column_order.sql)
+
 §4.13.3 D3 では、閉じた束縛表型の列名と値型を、行型の同じフィールドから取得する。
 固定 MATCH のノード・辺を別名で返す回帰では、通常結果と0行の結果で、評価レコードと
 公開見出しが同じ型記述子を参照することを検査した。相関した `OPTIONAL MATCH` の子は、
-`RETURN *` と逆順の明示列で名前・型・NULL 許容性を検査した。中間表の型構築は D1、
-実行時の各行の型所属は D2 で部分確認を続ける。[列の回帰](../test/sql/query_binding_column_order.sql)
+`RETURN *` と逆順の明示列で名前・型・NULL 許容性を検査した。実行時の各行の型所属は
+D2 で部分確認を続ける。[列の回帰](../test/sql/query_binding_column_order.sql)
 
 §4.12.3 D2 の主基底型名は型族辞書から得る。固定 MATCH の実プランを使い、結果の
 束縛表の `BINDING TABLE DATA` と参照値の `BINDING TABLE REFERENCE`、閉じた行の
