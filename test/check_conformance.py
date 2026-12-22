@@ -357,7 +357,7 @@ class InventoryTests(unittest.TestCase):
             "24.2:model": ("open_model_probe", "path_orientations", "mixed_graph_model"),
             "24.2:semantics": (
                 "syntax_semantics_probe", "path_orientations", "scalar_comparison_matrix",
-                "fixed_match_natural_join",
+                "fixed_match_natural_join", "mixed_graph_model",
                 "pattern_record_headings", "parameter_domain_bindings", "parameter_null_nested",
             ),
         }

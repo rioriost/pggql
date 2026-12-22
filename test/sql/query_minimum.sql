@@ -474,7 +474,7 @@ END $correlated_shared_edge$;
 
 -- §24.2 and §4.3.5.1. Two mandatory MATCH clauses can traverse the
 -- same mixed-graph edge independently without changing its identity.
-CREATE FUNCTION pg_temp.mixed_graph_heading(text,text) RETURNS boolean
+CREATE FUNCTION pg_temp.mixed_graph_heading(text,text,boolean DEFAULT false) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_mixed_graph_heading' LANGUAGE C STRICT;
 DO $mixed_graph_model$
 DECLARE
@@ -537,6 +537,53 @@ BEGIN
                            AND (y).graph='opening65' AND (e).graph='opening65' AND (e).label='Mixed'
                     FROM gql.request(q) t(u gql.typed_node_value,e gql.typed_edge_value,v gql.typed_node_value,
                         x gql.typed_node_value,y gql.typed_node_value)
+            )
+            (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+            UNION ALL
+            (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+        ),q;
+    END LOOP;
+
+    -- Compare all three shared identities while independent anonymous
+    -- witnesses multiply the incoming rows and the local candidates.
+    FOR c IN SELECT * FROM (VALUES
+        (' MATCH ',']->',false,true),
+        (' OPTIONAL MATCH ',']->',true,true),
+        (' MATCH ',']-',false,false),
+        (' OPTIONAL MATCH ',']-',true,false)
+    ) cases(clause,after_edge,is_optional,directed_only) LOOP
+        q := 'MATCH (:Repeat),(u)-[e:Mixed]-(v)' || c.clause
+             || '(v)-[e' || c.after_edge || '(u),(:Repeat) RETURN u,e,v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'opening65')),q;
+        ASSERT pg_temp.mixed_graph_heading('opening65',q,true),q;
+        ASSERT NOT EXISTS (
+            WITH edges AS (
+                SELECT id,source,target,directed,label,gql.property_map_send(properties) AS payload
+                    FROM opening65.edges WHERE label='Mixed'
+            ), orientations AS (
+                SELECT *,source AS u,target AS v,true AS forward FROM edges
+                UNION ALL
+                SELECT *,target,source,false FROM edges WHERE source<>target
+            ), repetitions AS (
+                SELECT id FROM opening65.nodes WHERE labels @> ARRAY['Repeat']
+            ), expected AS (
+                SELECT incoming.u,incoming.id,incoming.v,incoming.directed,incoming.label,incoming.payload,
+                       CASE WHEN incoming.directed THEN incoming.source ELSE least(incoming.source,incoming.target) END,
+                       CASE WHEN incoming.directed THEN incoming.target ELSE greatest(incoming.source,incoming.target) END,true
+                    FROM orientations incoming CROSS JOIN repetitions outer_witness
+                    LEFT JOIN LATERAL (
+                        SELECT candidate.id FROM orientations candidate CROSS JOIN repetitions inner_witness
+                            WHERE candidate.id=incoming.id AND candidate.u=incoming.v AND candidate.v=incoming.u
+                              AND (NOT c.directed_only OR candidate.directed AND candidate.forward)
+                    ) matched ON true
+                    WHERE c.is_optional OR matched.id IS NOT NULL
+            ), actual AS (
+                SELECT (u).id,(e).id,(v).id,(e).directed,(e).label,gql.property_map_send((e).properties),
+                       CASE WHEN (e).directed THEN (e).source ELSE least((e).source,(e).target) END,
+                       CASE WHEN (e).directed THEN (e).target ELSE greatest((e).source,(e).target) END,
+                       (u).graph='opening65' AND (e).graph='opening65' AND (v).graph='opening65'
+                    FROM gql.request(q) t(u gql.typed_node_value,e gql.typed_edge_value,v gql.typed_node_value)
             )
             (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
             UNION ALL

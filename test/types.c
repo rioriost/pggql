@@ -3361,17 +3361,32 @@ PG_FUNCTION_INFO_V1(pg_gql_test_mixed_graph_heading);
 Datum
 pg_gql_test_mixed_graph_heading(PG_FUNCTION_ARGS)
 {
+	bool		shared_endpoints = PG_GETARG_BOOL(2);
 	GqlQuery   *query;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
 								text_to_cstring(PG_GETARG_TEXT_PP(1)));
-	VERIFY(list_length(query->sites->composite.result->element->fields) == 5);
+	VERIFY(list_length(query->sites->composite.result->element->fields) == (shared_endpoints ? 3 : 5));
 	checked_result_field(query, "u", GQL_TYPED_NODE, false, -1);
 	checked_result_field(query, "e", GQL_TYPED_EDGE, false, -1);
 	checked_result_field(query, "v", GQL_TYPED_NODE, false, -1);
-	checked_result_field(query, "x", GQL_TYPED_NODE, false, -1);
-	checked_result_field(query, "y", GQL_TYPED_NODE, false, -1);
+	if (shared_endpoints)
+	{
+		GqlPatternSites sites;
+
+		VERIFY(query->nmatch_clauses == 2);
+		sites = gql_pattern_sites(query, &query->sites->linear.input, query->match_clauses[1].end, NULL);
+		VERIFY(sites.comparable && !sites.sanitized->fields);
+		VERIFY(list_length(sites.combined->fields) == 3 && !gql_type_precedence(sites.combined, sites.inner));
+		VERIFY(gql_closed_field_type(sites.inner, "u") && gql_closed_field_type(sites.inner, "e") &&
+			   gql_closed_field_type(sites.inner, "v"));
+	}
+	else
+	{
+		checked_result_field(query, "x", GQL_TYPED_NODE, false, -1);
+		checked_result_field(query, "y", GQL_TYPED_NODE, false, -1);
+	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
