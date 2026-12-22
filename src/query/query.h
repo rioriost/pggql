@@ -1254,6 +1254,7 @@ typedef struct GqlScalarExpr
 	bool		single_char_trim;
 	bool		byte_string_trim;
 	GqlValueType *declared_type;	/* Common result of recursive type combination. */
+	uint32		comparison_reference_family; /* Declared reference family before ID lowering. */
 	int			collection_tag;	/* 1-based index in the consuming COLLECT_LIST. */
 	GqlTypeTest *assignment_test;	/* Consuming site of an inlined LET. */
 	List	   *assignment_candidates;	/* §22.10 destinations for a runtime scalar. */

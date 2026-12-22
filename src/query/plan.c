@@ -4829,9 +4829,20 @@ lower_fixed_reference_list(List *refs)
 	}
 }
 
+/* Preserve the declaration of a fixed open-graph reference across ID lowering. */
+static void
+remember_open_match_reference(const GqlBinding *domain, GqlScalarExpr *expr)
+{
+	if (domain == NULL || domain->patterns == NULL || domain->ambient_column != NULL ||
+		domain->ambient_index != 0 || domain->graph == NULL || !domain->graph->typed_properties ||
+		!expr->request_semantics)
+		return;
+	expr->comparison_reference_family = domain->node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+}
+
 static bool
 lower_fixed_conditional_element_ids(const GqlQuery *query, const GqlBindings *bindings,
-								   const GqlScalarExpr *left, const GqlScalarExpr *right, bool unit)
+								   GqlScalarExpr *left, GqlScalarExpr *right, bool unit)
 {
 	const GqlBinding *left_domain = NULL;
 	const GqlBinding *right_domain = NULL;
@@ -4842,7 +4853,11 @@ lower_fixed_conditional_element_ids(const GqlQuery *query, const GqlBindings *bi
 	lowered = collect_fixed_element_comparison(query, bindings, left, right, unit,
 											   &left_domain, &right_domain, &refs);
 	if (lowered)
+	{
+		remember_open_match_reference(left_domain, left);
+		remember_open_match_reference(right_domain, right);
 		lower_fixed_reference_list(refs);
+	}
 	list_free(refs);
 	return lowered && left_domain != NULL;
 }
@@ -5200,7 +5215,10 @@ lower_fixed_element_case(const GqlQuery *query, const GqlBindings *bindings,
 				break;
 		}
 		if (domain != NULL)
+		{
+			remember_open_match_reference(domain, scalar->left);
 			lower_fixed_reference_list(refs);
+		}
 	}
 	list_free(refs);
 }
@@ -5398,7 +5416,8 @@ lower_fixed_scalar_element_tests(const GqlQuery *query, const GqlBindings *bindi
 			const GqlBinding *domain = NULL;
 
 			/* A projected NULLIF still needs the element images, not just IDs. */
-			(void) collect_fixed_element_results(query, bindings, scalar, unit, &domain, NULL);
+			if (collect_fixed_element_results(query, bindings, scalar, unit, &domain, NULL))
+				remember_open_match_reference(domain, scalar->left);
 		}
 		return;
 	}
@@ -6615,6 +6634,8 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	const GqlScalarExpr *declared;
 	GqlValueType *type;
 
+	if (expr->comparison_reference_family)
+		return gql_value_type(expr->comparison_reference_family, true);
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_PROPERTY)
 		return bindings ? comparison_property_type(bindings, expr->reference) : NULL;
 	if (expr->kind == GQL_SCALAR_PROPERTY && bindings && expr->property_graph != NULL)
@@ -6682,6 +6703,7 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 		return true;
 	peer = comparison_context_type(bindings, test->right);
 	if (!peer || (peer->family != GQL_TYPED_BOOL && peer->family != GQL_TYPED_STRING &&
+				  peer->family != GQL_TYPED_NODE && peer->family != GQL_TYPED_EDGE &&
 				  !(gql_is_numeric_family(peer->family) && peer->scale >= 0)))
 		return false;
 	peer = gql_type_variant(peer, true);

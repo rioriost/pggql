@@ -5663,6 +5663,56 @@ BEGIN
 END $comparison_null_sites$;
 ROLLBACK;
 
+-- §21.2 SR 67. A local singleton retains its reference declaration in
+-- comparison contexts even when the evaluator uses a graph-local ID.
+BEGIN;
+DO $reference_null_sites$
+DECLARE
+    fixture record;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH reference_null_open ANY');
+    PERFORM gql.request('SESSION SET GRAPH reference_null_open');
+    PERFORM gql.request('INSERT (:Head)-[:Link]->(:Tail)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('(NULL) = n','NODE',1,NULL::boolean),
+        ('n = (NULL)','NODE',1,NULL),
+        ('e < NULL','EDGE',1,NULL),
+        ('(NULL) = COALESCE(n,m)','NODE',1,NULL),
+        ('(CASE WHEN FALSE THEN e END) = (NULL)','EDGE',1,NULL),
+        ('NULLIF((NULL),n)','NODE',1,NULL),
+        ('CASE NULL WHEN = n, = m THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END','NODE',2,FALSE),
+        ('CASE NULL WHEN IS NULL THEN TRUE WHEN = e THEN FALSE WHEN NULL THEN FALSE ELSE FALSE END','EDGE',2,TRUE),
+        ('CASE e WHEN = (NULL) THEN TRUE ELSE FALSE END','EDGE',1,FALSE),
+        ('CASE NULL WHEN e THEN TRUE WHEN n THEN TRUE WHEN NULL THEN TRUE ELSE FALSE END','',0,FALSE),
+        ('CASE NULL WHEN n THEN TRUE WHEN 17 THEN TRUE WHEN NULL THEN TRUE ELSE FALSE END','',0,FALSE)
+    ) AS cases(comparison,declared,checked,result) LOOP
+        q := 'MATCH (n:Head)-[e:Link]->(m:Tail) RETURN '||fixture.comparison||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+        ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,fixture.declared,fixture.checked),q;
+        ASSERT (SELECT v IS NOT DISTINCT FROM fixture.result FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+
+    FOR fixture IN VALUES ('WHERE (NULL) = n','NODE'),('WHERE e = (NULL)','EDGE') LOOP
+        q := 'MATCH (n:Head)-[e:Link]->(m:Tail) '||fixture.column1||' RETURN TRUE AS v';
+        ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,fixture.column2,1),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    q := 'OPTIONAL MATCH (n:Absent)-[e:Link]->(m:Tail) RETURN (NULL) = e AS v';
+    ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'EDGE',1),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL) FROM gql.request(q) t(v boolean)),q;
+    q := 'MATCH (n:Absent)-[e:Link]->(m:Tail) RETURN n = (NULL) AS v';
+    ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'NODE',1),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
+
+    q := 'MATCH (n:Head) RETURN (NULL) = GRAPH_ID(n) AS v';
+    ASSERT EXISTS (SELECT FROM gql.flag(q,'reference_null_open') WHERE feature_id='PGGQL_GRAPH_ID'),q;
+    ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'',0),q;
+    PERFORM gql.request('SESSION SET GRAPH minimum');
+END $reference_null_sites$;
+ROLLBACK;
+
 -- §21.2 SR 67 and §4.17.4.3. A SQL NULL alone cannot distinguish an
 -- inferred material type from a nullable type or identify a reference.
 CREATE FUNCTION pg_temp.null_site(text,text,boolean) RETURNS boolean
@@ -6957,6 +7007,13 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH sort_null_sites ANY');
     PERFORM gql.request('SESSION SET GRAPH sort_null_sites');
     PERFORM gql.request('INSERT (:SortRow {word:''ant''}),(:SortRow),(:Anchor)');
+    PERFORM gql.request('INSERT (:SortStart)-[:SortEdge]->(:SortEnd)');
+    FOR key IN VALUES ('(NULL) = n','NODE'),('(NULL) < e','EDGE') LOOP
+        q := 'MATCH (n:SortStart)-[e:SortEdge]->() ORDER BY '||key.column1||' RETURN TRUE AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+        ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,'BOOLEAN DATA',true,key.column2),q;
+        ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
     FOR fixture IN SELECT * FROM (VALUES
         ('ORDER BY %s RETURN TRUE AS v',1),
         ('MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS v',2),

@@ -7801,6 +7801,12 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 	}
 	else if (strcmp(expected, "BOOLEAN") == 0)
 		VERIFY(type->family == GQL_TYPED_BOOL);
+	else if (strcmp(expected, "NODE") == 0 || strcmp(expected, "EDGE") == 0)
+	{
+		uint32		family = strcmp(expected, "NODE") == 0 ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+
+		VERIFY(gql_type_precedence(type, gql_value_type(family, true)) == 0);
+	}
 	else
 	{
 		GqlNumericDescriptor numeric;
@@ -7895,7 +7901,7 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 	{
 		if (comparison)
 		{
-			VERIFY(comparison->kind == GQL_SCALAR_COMPARE);
+			VERIFY(comparison->kind == GQL_SCALAR_COMPARE || comparison->kind == GQL_SCALAR_NULLIF);
 			left = comparison->left;
 			right = comparison->right;
 		}
