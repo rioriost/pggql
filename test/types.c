@@ -7520,17 +7520,18 @@ pg_gql_test_shared_exists_projection_sites(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
-/* §14.11 SR 11. Shared items keep their declared types at the
- * lexical RETURN ordinals. */
-PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_mixed_projection);
+/* §§14.11 SR 11 and 20.7 SR 5. Shared items keep their declared
+ * types at the lexical RETURN ordinals. */
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_return_sites);
 
 Datum
-pg_gql_test_shared_exists_mixed_projection(PG_FUNCTION_ARGS)
+pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 {
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	bool		headings = PG_GETARG_BOOL(2);
 	bool		records = PG_GETARG_BOOL(3);
+	bool		mixed = PG_GETARG_BOOL(4);
 	GqlGraphRef working;
 	GqlQuery   *query;
 	List	   *occurrences;
@@ -7562,7 +7563,7 @@ pg_gql_test_shared_exists_mixed_projection(PG_FUNCTION_ARGS)
 
 		VERIFY(expected && wanted_record && !control->exists_run);
 		VERIFY(list_length(child->projections) == list_length(control->exists_match->projections));
-		if (index)
+		if (index && mixed)
 			VERIFY(((const GqlExpr *) linitial(child->projections))->kind == GQL_EXPR_VARIABLE ||
 				   ((const GqlExpr *) lsecond(child->projections))->kind == GQL_EXPR_VARIABLE);
 		if (!sites)

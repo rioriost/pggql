@@ -2898,8 +2898,8 @@ ROLLBACK;
 
 -- §14.11 SR 11. A shared unit keeps its own aliases and declared
 -- types for fixed references, properties and literals.
-CREATE FUNCTION pg_temp.check_shared_exists_mixed_projection(text,text,boolean,boolean) RETURNS boolean
-AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_mixed_projection' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.check_shared_exists_return_sites(text,text,boolean,boolean,boolean DEFAULT true) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_return_sites' LANGUAGE C STRICT;
 BEGIN;
 DO $shared_exists_mixed_projection$
 DECLARE
@@ -2938,7 +2938,7 @@ BEGIN
             q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
             control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
-            ASSERT pg_temp.check_shared_exists_mixed_projection(q,control,form.headings,true),control;
+            ASSERT pg_temp.check_shared_exists_return_sites(q,control,form.headings,true),control;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
                     FROM gql.request(q) t(v boolean)),control;
         END LOOP;
@@ -2949,7 +2949,7 @@ BEGIN
     control := 'MATCH (host:Q299Source) RETURN CASE ' || arms || 'ELSE TRUE END AS v';
     ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q) ORDER BY feature_id)=ARRAY['GQ01'],control;
     ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q,'ctx25') ORDER BY feature_id)=ARRAY['GQ01'],control;
-    ASSERT pg_temp.check_shared_exists_mixed_projection(q,control,false,false),control;
+    ASSERT pg_temp.check_shared_exists_return_sites(q,control,false,false),control;
     ASSERT (SELECT count(*)=1 AND bool_and(v IS FALSE) FROM gql.request(q) t(v boolean)),control;
     FOREACH q IN ARRAY ARRAY[
         'MATCH (host:Q299Source) RETURN EXISTS { RETURN host.word AS host,host AS a } AS v',
@@ -2967,6 +2967,50 @@ BEGIN
     END LOOP;
 END $shared_exists_mixed_projection$;
 ROLLBACK;
+
+-- §§14.11 SR 11 and 20.7. The skipped result also contributes its
+-- declaration when a shared EXISTS only needs to know that a row exists.
+DO $shared_exists_conditional_headings$
+DECLARE
+    form record;
+    route record;
+    arms text;
+    rewrite_arms text;
+    q text;
+    control text;
+BEGIN
+    FOR form IN SELECT * FROM (VALUES
+        ('CASE 1 WHEN 1 THEN 1 ELSE 1/3 END',
+         'CASE WHEN 1=1 THEN 1 ELSE 1/3 END'),
+        ('CASE WHEN 1=1 THEN 1 ELSE 1/3 END',
+         'CASE WHEN TRUE THEN 1 ELSE 1/3 END'),
+        ($q$CASE 'ant' WHEN 'bee','ant' THEN 1 ELSE 1/3 END$q$,
+         $q$CASE WHEN 'ant'='bee' OR 'ant'='ant' THEN 1 ELSE 1/3 END$q$),
+        ('CASE NULL WHEN IS NULL THEN 1 ELSE 1/3 END',
+         'CASE WHEN NULL IS NULL THEN 1 ELSE 1/3 END'),
+        ('NULLIF(1/3,2)',
+         'CASE WHEN 1/3=2 THEN NULL ELSE 1/3 END'),
+        ($q$NULLIF('ant','ant')$q$,
+         $q$CASE WHEN 'ant'='ant' THEN NULL ELSE 'ant' END$q$)
+    ) f(expression,rewritten) LOOP
+        arms := format('WHEN EXISTS { RETURN %1$s AS a } THEN FALSE ' ||
+                       'WHEN EXISTS { RETURN %1$s AS z } THEN TRUE ',form.expression);
+        rewrite_arms := format('WHEN EXISTS { RETURN %1$s AS a } THEN FALSE ' ||
+                               'WHEN EXISTS { RETURN %1$s AS z } THEN TRUE ',form.rewritten);
+        FOR route IN SELECT * FROM (VALUES
+            ('',1),('MATCH (host:N) ',2),
+            ('OPTIONAL MATCH (host:Missing) ',1),('MATCH (host:Missing) ',0)
+        ) r(prefix,rows) LOOP
+            q := route.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+            control := route.prefix || 'RETURN CASE ' || rewrite_arms || 'ELSE TRUE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(control)) AND NOT EXISTS (SELECT FROM gql.flag(control,'ctx25')),control;
+            ASSERT pg_temp.check_shared_exists_return_sites(q,control,true,true,false),form.expression;
+            ASSERT (SELECT count(*)=route.rows AND count(*) FILTER (WHERE v IS FALSE)=route.rows
+                    FROM gql.request(q) t(v boolean)),form.expression;
+        END LOOP;
+    END LOOP;
+END $shared_exists_conditional_headings$;
 
 -- §§4.8.1 and 20.11 SR 3 b). Each shared raw property projection
 -- declares IV011 under its own alias, including on a padded row.

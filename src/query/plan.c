@@ -43978,6 +43978,54 @@ exists_heading_input(const GqlScalarExpr *scalar)
 	return true;
 }
 
+static bool exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families);
+
+/* Equality and ordering of closed scalar expressions require the same
+ * family, with exact and approximate numbers sharing a numeric domain. */
+static uint32
+exists_heading_comparand(const GqlScalarExpr *scalar)
+{
+	Oid			carrier;
+	uint32		family;
+
+	if (!exists_heading_input(scalar))
+		return 0;
+	carrier = scalar_builtin_family(scalar);
+	if (carrier == BOOLOID)
+		family = GQL_TYPED_BOOL;
+	else if (carrier == TEXTOID)
+		family = GQL_TYPED_STRING;
+	else if (supported_numeric_type(carrier))
+		family = GQL_TYPED_DEC | GQL_TYPED_FLOAT;
+	else
+		family = GQL_TYPED_NULL;
+	return exists_heading_scalar(scalar, family) ? family : 0;
+}
+
+static bool
+exists_heading_comparable(uint32 left, uint32 right)
+{
+	return left && right && (left == right || left == GQL_TYPED_NULL || right == GQL_TYPED_NULL);
+}
+
+/* A simple CASE's comparison operands refer to its one lexical selector.
+ * Preserve that link when verifying each alternative of a WHEN clause. */
+static bool
+exists_heading_when(const GqlScalarExpr *test, uint32 selector)
+{
+	if (!exists_heading_input(test))
+		return false;
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+		return exists_heading_when(test->left, selector) && exists_heading_when(test->right, selector);
+	if (!test->left || test->left->kind != GQL_SCALAR_CASE_OPERAND)
+		return false;
+	if (test->kind == GQL_SCALAR_COMPARE)
+		return exists_heading_comparable(selector, exists_heading_comparand(test->right));
+	return test->kind == GQL_SCALAR_IS_TEST &&
+		(test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL);
+}
+
 /* A closed scalar expression can use ordinary resolution without
  * binding any row names or evaluating the value. */
 static bool
@@ -43990,26 +44038,48 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families)
 	if (!exists_heading_input(scalar))
 		return false;
 	check_stack_depth();
-	if (scalar->kind == GQL_SCALAR_CASE || scalar->kind == GQL_SCALAR_COALESCE)
+	if (is_choice(scalar))
 	{
-		bool		searched = scalar->kind == GQL_SCALAR_CASE;
 		const GqlScalarExpr *arm = scalar;
+		uint32		selector = 0;
+		bool		searched;
+
+		if (scalar->kind == GQL_SCALAR_SIMPLE_CASE)
+		{
+			selector = exists_heading_comparand(scalar->left);
+			arm = scalar->right;
+			if (!selector || !arm || arm->kind != GQL_SCALAR_CASE)
+				return false;
+		}
+		searched = arm->kind == GQL_SCALAR_CASE;
 
 		for (;;)
 		{
 			const GqlScalarExpr *result = searched ? arm->right : arm->left;
 			const GqlScalarExpr *tail = gql_scalar_tail(arm);
 
-			if ((searched && !exists_heading_scalar(arm->left, GQL_TYPED_BOOL)) ||
-				(result && !exists_heading_scalar(result, families | GQL_TYPED_NULL)))
+			if (searched && !(selector ? exists_heading_when(arm->left, selector) :
+							  exists_heading_scalar(arm->left, GQL_TYPED_BOOL)))
+				return false;
+			if (result && !exists_heading_scalar(result, families | GQL_TYPED_NULL))
 				return false;
 			if (!arm->continues_conditional)
 				return !tail || exists_heading_scalar(tail, families | GQL_TYPED_NULL);
-			if (!tail || tail->kind != scalar->kind)
+			if (!tail || tail->kind != arm->kind)
 				return false;
 			arm = tail;
 		}
 	}
+	if (scalar->kind == GQL_SCALAR_COMPARE || scalar->kind == GQL_SCALAR_NULLIF)
+	{
+		uint32		left = exists_heading_comparand(scalar->left);
+		uint32		result = scalar->kind == GQL_SCALAR_COMPARE ? GQL_TYPED_BOOL : left;
+
+		return (families & result) && exists_heading_comparable(left, exists_heading_comparand(scalar->right));
+	}
+	if (scalar->kind == GQL_SCALAR_IS_TEST &&
+		(scalar->comparison == GQL_COMPARE_IS_NULL || scalar->comparison == GQL_COMPARE_IS_NOT_NULL))
+		return (families & GQL_TYPED_BOOL) && exists_heading_comparand(scalar->left);
 	if (scalar_is_arithmetic(scalar))
 		return (families & numeric) && exists_heading_scalar(scalar->left, numeric) &&
 			(monadic_sign(scalar) || exists_heading_scalar(scalar->right, numeric));
