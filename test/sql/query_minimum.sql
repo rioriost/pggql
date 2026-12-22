@@ -5154,7 +5154,7 @@ BEGIN
         (:Probe {word STRING(12), flag BOOL}),
         (:OtherProbe {word STRING(12), flag BOOL, other BOOL})
     }$gql$);
-    PERFORM gql.request($gql$USE comparison_null_open INSERT (:Probe {word:'ant',flag:TRUE})$gql$);
+    PERFORM gql.request($gql$USE comparison_null_open INSERT (:Probe {word:'ant',flag:TRUE,amount:3})$gql$);
     PERFORM gql.request($gql$USE comparison_null_closed INSERT (:Probe {word:'ant',flag:TRUE})$gql$);
     FOR fixture IN SELECT * FROM (VALUES
         ('comparison_null_open','n.word = NULL','IV011',1),
@@ -5180,7 +5180,15 @@ BEGIN
         ('comparison_null_open','(NULL) = -(1e0)','FLOAT64',1),
         ('comparison_null_open','+(CAST(NULL AS INT8)) = (NULL)','INT8',1),
         ('comparison_null_open','(NULL) = -(CAST(NULL AS DECIMAL(9,4)))','DECIMAL(9,4)',1),
-        ('comparison_null_open','(NULL) = -(1 + 1)','',0),
+        ('comparison_null_open','(NULL) = -(1 + 1)','DECIMAL(131072,0)',1),
+        ('comparison_null_open','(NULL) = 3 - 2','DECIMAL(131072,0)',1),
+        ('comparison_null_open','(NULL) = (3 * 2e0)','FLOAT64',1),
+        ('comparison_null_open','(NULL) = 1 / 4','DECIMAL(132072,1000)',1),
+        ('comparison_null_open','(NULL) = -((8 / 4) + 3)','DECIMAL(132072,1000)',1),
+        ('comparison_null_open','(NULL) = CAST(NULL AS DECIMAL(9,4)) * CAST(1 AS DECIMAL(5,2))',
+         'DECIMAL(131078,6)',1),
+        ('comparison_null_open','(NULL) = n.amount * 1','',0),
+        ('comparison_null_open','(NULL) = n.amount / 2','',0),
         ('comparison_null_open','CAST(NULL AS INT8) = (NULL)','INT8',2),
         ('comparison_null_open','(NULL) = CAST(NULL AS DECIMAL(9,4))','DECIMAL(9,4)',2),
         ('comparison_null_open','CAST(NULL AS STRING(12)) = (NULL)','STRING(12)',2),
@@ -5233,6 +5241,10 @@ BEGIN
         ('CASE NULL WHEN = -(17), = +(18) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END',
          'DECIMAL(131072,0)',2,FALSE),
         ('CASE NULL WHEN = -(1e0) THEN TRUE WHEN = +(18) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END',
+         '',0,FALSE),
+        ('CASE NULL WHEN = 1 + 1, = 2 * 4 THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END',
+         'DECIMAL(131072,0)',2,FALSE),
+        ('CASE NULL WHEN = 1 + 1, = 1 / 4 THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END',
          '',0,FALSE),
         ('CASE NULL WHEN CAST(NULL AS DECIMAL(9,4)) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END',
          'DECIMAL(9,4)',3,FALSE),
@@ -6661,6 +6673,7 @@ BEGIN
             ('NULLIF((NULL),''ant'')','BOOLEAN DATA',true),
             ('NULLIF((NULL),17)','BOOLEAN DATA',true),
             ('NULLIF((NULL),1e0)','BOOLEAN DATA',true),
+            ('NULLIF((NULL),1 / 4)','BOOLEAN DATA',true),
             ('CASE WHEN (NULL)=''ant'' THEN NULL ELSE (NULL) END','BOOLEAN DATA',true),
             ('COALESCE(NULLIF((NULL),''ant''),NULL)','BOOLEAN DATA',true),
             ('CASE WHEN TRUE THEN NULLIF((NULL),''ant'') END','BOOLEAN DATA',true),

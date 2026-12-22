@@ -6442,19 +6442,15 @@ comparison_property_type(GqlBindings *bindings, const GqlExpr *expr)
 	return NULL;
 }
 
-static GqlValueType *
-comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
+/* Find a scalar declaration fixed in the expression. The dyadic result
+ * depends on both operands' declarations (§20.21 SR 1), even when one
+ * has a NULL value. Do not use the runtime carrier of an open input. */
+static const GqlScalarExpr *
+comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 {
 	Oid			family;
-	GqlValueType *type;
-	bool		signed_numeric = false;
 
-	if (expr->kind == GQL_SCALAR_REFERENCE)
-		return bindings ? comparison_property_type(bindings, expr->reference) : NULL;
-	if (expr->kind == GQL_SCALAR_PROPERTY && bindings && expr->property_graph != NULL)
-		return expr->property_graph->typed_properties ? gql_scalar_property_type() :
-			closed_comparison_property(bindings, expr->property_graph,
-									   expr->property_name, expr->property_node);
+	check_stack_depth();
 	/* A literal or explicit CAST can supply a declaration. A bound scalar
 	 * parameter supplies its PVT from the request's declared carrier. */
 	for (;;)
@@ -6466,8 +6462,15 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 		 * declaration, including the bounds and scale of a known peer. */
 		if (!monadic_sign(expr))
 			break;
-		signed_numeric = true;
+		numeric_only = true;
 		expr = expr->left;
+	}
+	if (scalar_is_arithmetic(expr) && expr->right && !expr->arithmetic_steps && !expr->arithmetic_op_sql)
+	{
+		if (!scalar_is_open_value(expr) && comparison_declared_scalar(expr->left, true) &&
+			comparison_declared_scalar(expr->right, true))
+			return expr;
+		return NULL;
 	}
 	if (expr->kind == GQL_SCALAR_LITERAL)
 	{
@@ -6481,9 +6484,26 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	else if (expr->kind != GQL_SCALAR_CAST || !expr->explicit_cast)
 		return NULL;
 	family = scalar_builtin_family(expr);
-	if (!supported_numeric_type(family) && (signed_numeric || (family != BOOLOID && family != TEXTOID)))
+	return supported_numeric_type(family) || (!numeric_only && (family == BOOLOID || family == TEXTOID)) ?
+		expr : NULL;
+}
+
+static GqlValueType *
+comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
+{
+	const GqlScalarExpr *declared;
+	GqlValueType *type;
+
+	if (expr->kind == GQL_SCALAR_REFERENCE)
+		return bindings ? comparison_property_type(bindings, expr->reference) : NULL;
+	if (expr->kind == GQL_SCALAR_PROPERTY && bindings && expr->property_graph != NULL)
+		return expr->property_graph->typed_properties ? gql_scalar_property_type() :
+			closed_comparison_property(bindings, expr->property_graph,
+									   expr->property_name, expr->property_node);
+	declared = comparison_declared_scalar(expr, false);
+	if (!declared)
 		return NULL;
-	type = expression_descriptor(expr);
+	type = expression_descriptor(declared);
 	/* A numeric peer supplies its declaration only when the scale
 	 * and bounds are already known, independently of its value. */
 	return gql_is_numeric_family(type->family) && type->scale < 0 ? NULL : type;

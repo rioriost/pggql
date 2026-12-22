@@ -3474,6 +3474,11 @@ check_parameter_sites(void)
 		"CASE WHEN n.v=1 THEN $p WHEN n.v=2 THEN $plain ELSE $missing END",
 		"CASE n.v WHEN 1 THEN $p WHEN 2 THEN $plain ELSE $missing END"
 	};
+	const GqlValue product_inputs[] = {
+		{.literal = exact},
+		{.bound_type = NUMERICOID, .bound_exact_scale = 4, .bound_isnull = true},
+		{0}
+	};
 	static const struct
 	{
 		const char *query;
@@ -3600,6 +3605,26 @@ check_parameter_sites(void)
 				VERIFY(parameter->value.bound_parameter && !parameter->value.comparison_null_type);
 			}
 		}
+	}
+	/* §20.21 SR 1. A computed peer carries the exact parameter's scale,
+	 * while a host NULL without a declared type supplies no context. */
+	for (int i = 0; i < lengthof(product_inputs); i++)
+	{
+		GqlQuery   *query;
+		const GqlExpr *expr;
+		const GqlValueType *context;
+
+		entry->value = product_inputs[i];
+		query = gql_parse_query("RETURN (NULL) = 2 * $p AS v", NULL, parameters, &root);
+		VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+		expr = linitial(query->projections);
+		VERIFY(expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_COMPARE);
+		VERIFY(expr->compound->left->kind == GQL_SCALAR_LITERAL);
+		context = expr->compound->left->value.comparison_null_type;
+		if (!OidIsValid(product_inputs[i].bound_type) && !product_inputs[i].literal)
+			VERIFY(!context);
+		else
+			VERIFY(context && context->family == GQL_TYPED_DEC && context->scale == 4 && context->nullable);
 	}
 	/* §20.24 SR 1 and GR 1 c. The current heading becomes
 	 * nullable when the length is a typed NULL and the source is material. */
@@ -7872,6 +7897,8 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 			context = "IV011";
 		else if (untyped_null_literal(right))
 			context = "BOOLEAN";
+		else if (right->kind == GQL_SCALAR_DIVIDE)
+			context = "DECIMAL(132072,1000)";
 		else if (right->kind == GQL_SCALAR_LITERAL)
 		{
 			JsonbValue value;
