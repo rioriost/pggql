@@ -6956,6 +6956,71 @@ pg_gql_test_reference_sort_keys(PG_FUNCTION_ARGS pg_attribute_unused())
 	PG_RETURN_BOOL(true);
 }
 
+/* The packed input sort stores only the reference declaration. Use
+ * the independently reconstructed clause prefix as the expected site. */
+PG_FUNCTION_INFO_V1(pg_gql_test_packed_reference_sort_keys);
+
+Datum
+pg_gql_test_packed_reference_sort_keys(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		packed = PG_GETARG_BOOL(1);
+	bool		nullable = PG_GETARG_BOOL(2);
+	bool		explicit_id = PG_GETARG_BOOL(3);
+	int			expected_keys = PG_GETARG_INT32(4);
+	GqlQuery   *query;
+	int			keys = 0;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query("ctx25", source);
+	VERIFY(query->batched_fixed_match == packed);
+	for (int i = 0; i < query->nmatch_clauses; i++)
+	{
+		const GqlMatchClause *clause = &query->match_clauses[i];
+		const GqlValueType *row = NULL;
+
+		for (const GqlPageClause *page = &clause->page_after; page; page = page->next)
+		{
+			ListCell   *cell;
+
+			foreach(cell, page->order_by)
+			{
+				const GqlOrderKey *key = lfirst(cell);
+				const GqlValueType *type;
+				const GqlValueType *bound;
+				uint32		family;
+
+				if (!row)
+				{
+					GqlWorkingTypes prefix = gql_linear_prefix(query, &query->sites->linear.input, clause->end);
+
+					row = gql_amend_record_type(prefix.record, prefix.table->element);
+					VERIFY(!gql_closed_field_type(row, "m14"));
+				}
+				VERIFY(clause->end < query->npatterns);
+				VERIFY((key->sites == NULL) == packed);
+				VERIFY(key->expr->kind == GQL_EXPR_GRAPH_ID && key->expr->type == gql_type_oid("graphid"));
+				type = gql_projection_site_type(key->expr, NULL, false);
+				if (keys++ == 0 && explicit_id)
+				{
+					VERIFY(!key->expr->sort_reference_type && type->family == GQL_TYPED_ANY);
+					continue;
+				}
+				VERIFY(!strcmp(key->expr->variable, "n") || !strcmp(key->expr->variable, "e"));
+				family = !strcmp(key->expr->variable, "n") ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+				bound = gql_closed_field_type(row, key->expr->variable);
+				VERIFY(bound && bound->family == family && bound->nullable == nullable);
+				VERIFY(type == key->expr->sort_reference_type && !gql_type_precedence(type, bound));
+			}
+		}
+	}
+	VERIFY(keys == expected_keys);
+	VERIFY(list_length(query->sites->composite.result->element->fields) == 1);
+	VERIFY(gql_closed_field_type(query->sites->composite.result->element, "v")->family == GQL_TYPED_BOOL);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §14.3 SR 3–6. Test the nested statement itself, before PostgreSQL
  * can erase projection names or discard an empty row set. */
 /* §§4.8.1 and 14.3. In a fixed read the planner fuses the simple

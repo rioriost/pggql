@@ -14906,6 +14906,14 @@ bind_terminal_page(const GqlWorkingTypes *input, const GqlPageClause *page, List
 	bind_page_sites(*input, &terminal, NULL, NULL, 0);
 }
 
+static GqlWorkingTypes
+read_page_input(const GqlQuery *query)
+{
+	if (query->mutation != GQL_MUTATION_NONE || (query->select_input && !query->select_input->sites))
+		return (GqlWorkingTypes) {0};
+	return query->select_input ? select_source_types(query->select_input) : query->program_input;
+}
+
 /* A MATCH page stops at the end of its own clause. Its keys cannot
  * refer to a later MATCH or to the eventual grouping record. */
 static void
@@ -14913,16 +14921,16 @@ bind_read_pages(const GqlQuery *query, const GqlPageClause *first, int end, GqlB
 {
 	GqlWorkingTypes input;
 
-	if (!first->statements || query->mutation != GQL_MUTATION_NONE ||
-		(query->select_input && !query->select_input->sites))
+	if (!first->statements)
 		return;
 	/* Do not materialize and retain every prefix of an unbounded
 	 * chain. The clause boundary already identifies its heading.
 	 * init_exists_types reconstructs that prefix on demand when a
-	 * nested key needs it. The final input remains materialized. */
+	 * nested key needs it. Bare bindings retain just their key type.
+	 * The final input remains materialized. */
 	if (query->batched_fixed_match && end < query->npatterns)
 		return;
-	input = query->select_input ? select_source_types(query->select_input) : query->program_input;
+	input = read_page_input(query);
 	if (!input.record)
 		return;
 	input = end ? match_working_types(query, &input, end) : gql_linear_prefix(query, &input, 0);
@@ -16936,6 +16944,65 @@ mark_fixed_stage_labels(const GqlQuery *query, GqlBindings *bindings)
 	}
 }
 
+/* §16.17 SR 5. Packed MATCH pages do not retain an amended record.
+ * Reconstruct it once for the bare singleton keys of this clause,
+ * before lowering their written references to graph-local IDs. */
+static void
+bind_packed_sort_reference_types(const GqlQuery *query, const GqlMatchClause *clause,
+								 const GqlBindings *bindings)
+{
+	const GqlPageClause *first = &clause->page_after;
+	MemoryContext scratch = NULL;
+	const GqlValueType *row = NULL;
+
+	if (!query->batched_fixed_match || clause->end >= query->npatterns ||
+		!first->statements || !can_stage_fixed_predicates(query))
+		return;
+	for (const GqlPageClause *page = first; page != NULL; page = page->next)
+	{
+		ListCell   *cell;
+
+		foreach(cell, page->order_by)
+		{
+			const GqlOrderKey *key = lfirst(cell);
+			GqlExpr    *expr = key->expr;
+			GqlValueType *type;
+			int			binding;
+
+			if (expr->kind != GQL_EXPR_VARIABLE)
+				continue;
+			binding = find_entity(bindings, expr->variable);
+			if (binding < 0 || bindings->entities[binding].scope != GQL_BIND_SINGLETON)
+				continue;
+			if (!row)
+			{
+				GqlWorkingTypes input = read_page_input(query);
+				GqlWorkingTypes visible;
+				MemoryContext prior;
+
+				if (!input.record)
+					return;
+				scratch = AllocSetContextCreate(CurrentMemoryContext, "GQL sort prefix",
+											ALLOCSET_SMALL_SIZES);
+				prior = MemoryContextSwitchTo(scratch);
+				visible = gql_linear_prefix(query, &input, clause->end);
+				row = gql_amend_record_type(visible.record, visible.table->element);
+				MemoryContextSwitchTo(prior);
+			}
+			type = gql_closed_field_type(row, expr->variable);
+			if (type && type->family == (bindings->entities[binding].node ? GQL_TYPED_NODE : GQL_TYPED_EDGE))
+			{
+				/* New bindings are unconstrained descriptors. For an
+				 * inherited type, all constraints belong to the input. */
+				expr->sort_reference_type = palloc_object(GqlValueType);
+				*expr->sort_reference_type = *type;
+			}
+		}
+	}
+	if (scratch)
+		MemoryContextDelete(scratch);
+}
+
 static void
 resolve_chained_match_pages(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan, Oid graphid)
 {
@@ -16949,6 +17016,7 @@ resolve_chained_match_pages(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan
 
 		bind_read_pages(query, &clause->page_after, clause->end, bindings);
 		bindings->visible_pattern_end = clause->end;
+		bind_packed_sort_reference_types(query, clause, bindings);
 		for (const GqlPageClause *page = &clause->page_after; page != NULL; page = page->next)
 		{
 			ListCell   *cell;
