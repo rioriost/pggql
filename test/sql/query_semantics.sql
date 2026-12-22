@@ -2081,6 +2081,70 @@ BEGIN
 END $case_signed_null$;
 ROLLBACK;
 
+-- §§19.5, 20.7, 20.20, 20.21 SR 3 and 21.2 SR 67. A null test
+-- below a Boolean operator still checks the signed primary statically.
+BEGIN;
+DO $boolean_scalar_signed_null$
+DECLARE
+    fixture record;
+    layout record;
+    form record;
+    control record;
+    condition text;
+    detail text;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH boolean_scalar_null_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH boolean_scalar_null_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (p:Probe) ',1),('MATCH (p:Absent) ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOR layout IN SELECT * FROM (VALUES
+            ('RETURN %s AS v',false),
+            ('RETURN CASE WHEN %s THEN TRUE ELSE FALSE END AS v',false),
+            ('RETURN CASE WHEN TRUE THEN TRUE WHEN %s THEN FALSE ELSE FALSE END AS v',true)
+        ) AS projections(template,earlier_true) LOOP
+            FOR form IN SELECT * FROM (VALUES
+                ('FALSE AND (%s)',false),('TRUE OR (%s)',true),('NOT (%s)',false)
+            ) AS predicates(template,is_true) LOOP
+                FOREACH condition IN ARRAY ARRAY[
+                    '(-NULL) IS NULL','(+(NULL)) IS NOT NULL','(-NULLIF(NULL,NULL)) IS NULL',
+                    '(-UNKNOWN) IS NULL'
+                ] LOOP
+                    q := fixture.prefix || format(layout.template,format(form.template,condition));
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                        AND NOT EXISTS (SELECT FROM gql.flag(q,'boolean_scalar_null_probe')),q;
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(v boolean);
+                        RAISE EXCEPTION 'accepted a contextless signed NULL under a Boolean operator in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                            AND detail = 'Status: error: syntax error or access rule violation',q;
+                    END;
+                END LOOP;
+                FOR control IN SELECT * FROM (VALUES
+                    ('(-CAST(NULL AS INTEGER)) IS NULL',ARRAY['GA05']),
+                    ('(+CAST(NULL AS FLOAT)) IS NULL',ARRAY['GA05']),
+                    ('((-NULL) + 1e0) IS NULL',ARRAY[]::text[])
+                ) AS contexts(body,flags) LOOP
+                    q := fixture.prefix || format(layout.template,format(form.template,control.body));
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
+                        AND ARRAY(SELECT feature_id FROM gql.flag(q,'boolean_scalar_null_probe')
+                                  ORDER BY feature_id) = control.flags,q;
+                    ASSERT (SELECT count(*)=fixture.row_count AND count(v)=fixture.row_count
+                            AND count(*) FILTER (WHERE v) =
+                                CASE WHEN layout.earlier_true OR form.is_true THEN fixture.row_count ELSE 0 END
+                        FROM gql.request(q) t(v boolean)),q;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $boolean_scalar_signed_null$;
+ROLLBACK;
+
 -- §§19.3, 20.21 SR 3 and 21.2 SR 67. Equality between untyped
 -- NULL primaries supplies no numeric declaration for a sign.
 BEGIN;

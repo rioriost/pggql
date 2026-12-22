@@ -14667,14 +14667,29 @@ check_boolean_where_null_signs(const GqlPredicate *predicate)
 		check_where_null_sign(tests[i]);
 }
 
+/* Boolean operators leave each null test's numeric primary unchanged.
+ * Check both operands before evaluation can short-circuit. */
+static void
+check_boolean_scalar_null_signs(GqlScalarExpr *test)
+{
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_IS_TEST)
+		check_contextless_null_sign(test);
+	else if (test->kind == GQL_SCALAR_AND || test->kind == GQL_SCALAR_OR || test->kind == GQL_SCALAR_NOT)
+	{
+		check_boolean_scalar_null_signs(test->left);
+		if (test->right)
+			check_boolean_scalar_null_signs(test->right);
+	}
+}
+
 /* Validate every search condition before deciding which WHEN runs.
  * A direct null test does not supply a type to the signed primary. */
 static void
 check_case_null_signs(GqlScalarExpr *expr)
 {
 	for (GqlScalarExpr *arm = expr; arm != NULL; arm = arm->continues_conditional ? arm->otherwise : NULL)
-		if (arm->left->kind == GQL_SCALAR_IS_TEST)
-			check_contextless_null_sign(arm->left);
+		check_boolean_scalar_null_signs(arm->left);
 }
 
 /* A sign is transparent to the primary's type. Only literal NULL
@@ -14746,6 +14761,8 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 					check_contextless_null_sign(scalar->left);
 					check_contextless_null_sign(scalar->right);
 				}
+				else if (scalar->kind != GQL_SCALAR_IS_TEST)
+					check_boolean_scalar_null_signs(scalar);
 			}
 		}
 		if (!query->is_select && expr->unit_scalar &&
