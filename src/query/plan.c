@@ -6452,6 +6452,30 @@ comparison_property_type(GqlBindings *bindings, const GqlExpr *expr)
 	return NULL;
 }
 
+static const GqlScalarExpr *comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only);
+
+static GqlValueType *
+comparison_scalar_descriptor(const GqlScalarExpr *expr)
+{
+	if (expr->kind == GQL_SCALAR_REFERENCE)
+		return gql_projection_site_type(expr->reference, NULL, expr->reference->unit_extremum);
+	return expression_descriptor(expr);
+}
+
+static bool
+comparison_unbounded_string(const GqlScalarExpr *expr)
+{
+	const GqlScalarExpr *declared = comparison_declared_scalar(expr, false);
+	GqlValueType *type;
+
+	if (!declared)
+		return false;
+	if (declared->kind == GQL_SCALAR_CONCAT)
+		return true;
+	type = comparison_scalar_descriptor(declared);
+	return type->family == GQL_TYPED_STRING && type->bounds.kind == GQL_BOUND_NONE;
+}
+
 /* Find a scalar declaration fixed in the expression. The dyadic result
  * depends on both operands' declarations (§20.21 SR 1), even when one
  * has a NULL value. Do not use the runtime carrier of an open input. */
@@ -6482,6 +6506,13 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		 expr->kind == GQL_SCALAR_IS_TEST || expr->kind == GQL_SCALAR_NOT ||
 		 expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR || expr->kind == GQL_SCALAR_XOR))
 		return expr;
+	/* §20.23 SR 1 a. Unbounded character operands have the general
+	 * string result after the IL013 cap. A captured roster needs each
+	 * distinct operand checked once regardless of its occurrences. */
+	if (expr->kind == GQL_SCALAR_CONCAT)
+		return !numeric_only && !scalar_is_open_value(expr) &&
+			comparison_unbounded_string(expr->left) && comparison_unbounded_string(expr->right) ?
+			expr : NULL;
 	if (expr->kind == GQL_SCALAR_REFERENCE)
 	{
 		const GqlExpr *aggregate = expr->reference;
@@ -6584,10 +6615,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	declared = comparison_declared_scalar(expr, false);
 	if (!declared)
 		return NULL;
-	if (declared->kind == GQL_SCALAR_REFERENCE)
-		type = gql_projection_site_type(declared->reference, NULL, declared->reference->unit_extremum);
-	else
-		type = expression_descriptor(declared);
+	type = comparison_scalar_descriptor(declared);
 	/* A numeric peer supplies its declaration only when the scale
 	 * and bounds are already known, independently of its value. */
 	if (type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING ||
