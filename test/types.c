@@ -7084,8 +7084,10 @@ pg_gql_test_shared_exists_occurrence_sites(PG_FUNCTION_ARGS)
 {
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *mode = text_to_cstring(PG_GETARG_TEXT_PP(1));
-	bool		stable = strcmp(mode, "stable") == 0 || strcmp(mode, "nulls") == 0;
 	bool		nulls = strcmp(mode, "nulls") == 0;
+	bool		computed = strcmp(mode, "computed") == 0;
+	bool		computed_text = strcmp(mode, "computed_text") == 0;
+	bool		stable = strcmp(mode, "stable") == 0 || nulls || computed || computed_text;
 	bool		rollback = strcmp(mode, "rollback") == 0;
 	bool		scale = strcmp(mode, "scale") == 0;
 	GqlGraphRef working;
@@ -7126,12 +7128,15 @@ pg_gql_test_shared_exists_occurrence_sites(PG_FUNCTION_ARGS)
 		second = lsecond(columns);
 		VERIFY(!strcmp(first->name, odd && !nulls ? "a" : "z"));
 		VERIFY(!strcmp(second->name, odd && !nulls ? "z" : "a"));
-		VERIFY(second->type->family == GQL_TYPED_BOOL && second->type->nullable == nulls);
-		if (nulls)
+		VERIFY(second->type->family == (computed_text ? GQL_TYPED_STRING : GQL_TYPED_BOOL) &&
+			   second->type->nullable == (nulls || computed));
+		if (computed_text)
+			VERIFY(first->type->family == GQL_TYPED_STRING && !first->type->nullable);
+		else if (nulls)
 			VERIFY(first->type->family == GQL_TYPED_BOOL && first->type->nullable);
 		else
 		{
-			VERIFY(gql_numeric_descriptor(first->type, &numeric) && !numeric.nullable);
+			VERIFY(gql_numeric_descriptor(first->type, &numeric) && numeric.nullable == computed);
 			VERIFY(numeric.scale == (scale && odd ? 1 : 0));
 		}
 		if (rollback && index == 90)

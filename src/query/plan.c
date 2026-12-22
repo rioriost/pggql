@@ -43782,8 +43782,56 @@ exists_occurrence_return(const GqlQuery *child)
 		!gql_has_page(&child->result_page) && child->projections != NIL;
 }
 
+/* A closed scalar expression can use ordinary resolution without
+ * binding any row names or evaluating the value. */
 static bool
-exists_literal_heading(const GqlQuery *child, const GqlWorkingTypes *input)
+exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families)
+{
+	const uint32 numeric = GQL_TYPED_DEC | GQL_TYPED_FLOAT;
+	const GqlValue *literal;
+	GqlExistsLiteralKind kind;
+
+	if (!scalar || !scalar->request_semantics || scalar->declared_type || scalar->object_family ||
+		scalar->inlined_let || scalar->assignment_test || scalar->assignment_bounds ||
+		scalar->value_subquery || scalar->continues_conditional ||
+		scalar->arithmetic_steps || scalar->concat_steps)
+		return false;
+	check_stack_depth();
+	if (scalar_is_arithmetic(scalar))
+		return (families & numeric) && exists_heading_scalar(scalar->left, numeric) &&
+			(monadic_sign(scalar) || exists_heading_scalar(scalar->right, numeric));
+	if (scalar->kind == GQL_SCALAR_NOT || scalar->kind == GQL_SCALAR_AND ||
+		scalar->kind == GQL_SCALAR_OR || scalar->kind == GQL_SCALAR_XOR)
+		return (families & GQL_TYPED_BOOL) && exists_heading_scalar(scalar->left, GQL_TYPED_BOOL) &&
+			(scalar->kind == GQL_SCALAR_NOT || exists_heading_scalar(scalar->right, GQL_TYPED_BOOL));
+	if (character_result(scalar))
+	{
+		if (!(families & GQL_TYPED_STRING) || !exists_heading_scalar(scalar->left, GQL_TYPED_STRING))
+			return false;
+		if (scalar->kind == GQL_SCALAR_LEFT || scalar->kind == GQL_SCALAR_RIGHT)
+			return exists_heading_scalar(scalar->right, numeric) && scalar_exact_scale(scalar->right) == 0;
+		return !scalar->right || exists_heading_scalar(scalar->right, GQL_TYPED_STRING);
+	}
+	if (scalar->kind != GQL_SCALAR_LITERAL)
+		return false;
+	literal = &scalar->value;
+	if (literal->parameter || literal->bound_parameter || OidIsValid(literal->bound_type) ||
+		literal->bound_isnull || literal->occurrence_sql || literal->comparison_null_type ||
+		literal->graph_value || literal->byte_string)
+		return false;
+	kind = exists_literal_kind(literal);
+	if (kind == GQL_EXISTS_LITERAL_BOOL || literal->boolean_null)
+		return (families & GQL_TYPED_BOOL) != 0;
+	if (kind == GQL_EXISTS_LITERAL_EXACT || kind == GQL_EXISTS_LITERAL_FLOAT)
+		return (families & numeric) != 0;
+	if (kind == GQL_EXISTS_LITERAL_FRAMED_STRING || kind == GQL_EXISTS_LITERAL_STRING)
+		return (families & GQL_TYPED_STRING) != 0;
+	return (families & GQL_TYPED_NULL) && scalar_has_comparison_null_literal(scalar);
+}
+
+/* §4.8.1. Shared probes can differ in their result names and types. */
+static bool
+exists_unit_heading(const GqlQuery *child, const GqlWorkingTypes *input)
 {
 	ListCell   *cell;
 
@@ -43792,24 +43840,10 @@ exists_literal_heading(const GqlQuery *child, const GqlWorkingTypes *input)
 	foreach(cell, child->projections)
 	{
 		const GqlExpr *item = lfirst(cell);
-		const GqlScalarExpr *scalar;
-		const GqlValue *literal;
 
-		if (item->kind != GQL_EXPR_COMPOUND || !item->alias || !item->compound)
-			return false;
-		scalar = item->compound;
-		if (scalar->kind != GQL_SCALAR_LITERAL || !scalar->request_semantics ||
-			scalar->declared_type || scalar->object_family || scalar->inlined_let ||
-			scalar->assignment_test || scalar->assignment_bounds || scalar->value_subquery ||
-			gql_closed_field_type(input->record, item->alias))
-			return false;
-		literal = &scalar->value;
-		if (literal->parameter || literal->bound_parameter || OidIsValid(literal->bound_type) ||
-			literal->bound_isnull || literal->occurrence_sql || literal->comparison_null_type ||
-			literal->graph_value || literal->byte_string)
-			return false;
-		if (!literal->boolean_null && exists_literal_kind(literal) == GQL_EXISTS_LITERAL_UNSUPPORTED &&
-			!scalar_has_comparison_null_literal(scalar))
+		if (item->kind != GQL_EXPR_COMPOUND || !item->alias ||
+			gql_closed_field_type(input->record, item->alias) ||
+			!exists_heading_scalar(item->compound, GQL_TYPED_PROPERTY_MASK | GQL_TYPED_NULL))
 			return false;
 	}
 	return true;
@@ -43885,16 +43919,22 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 			child->program_input = representative->program_input;
 			resolve_working_types(child, &unit, &binding);
 		}
-		else if (exists_literal_heading(child, &representative->program_input))
+		else if (exists_unit_heading(child, &representative->program_input))
 		{
 			ListCell   *cell;
 
 			child->program_input = representative->program_input;
 			foreach(cell, child->projections)
 			{
-				const GqlExpr *item = lfirst(cell);
+				GqlExpr    *item = lfirst(cell);
 
 				item->compound->default_null_type = true;
+				if (item->compound->kind != GQL_SCALAR_LITERAL)
+				{
+					GqlBindings bindings = {0};
+
+					resolve_unit_scalar(child, &bindings, item);
+				}
 			}
 			resolve_working_types(child, &unit, NULL);
 		}
