@@ -3576,8 +3576,6 @@ check_parameter_sites(void)
 	{
 		bool		untagged = i == lengthof(inputs);
 
-		if (!untagged && inputs[i].value.bound_reference)
-			continue;
 		entry->value = untagged ? (GqlValue) {0} : inputs[i].value;
 		for (int j = 0; j < lengthof(comparisons); j++)
 		{

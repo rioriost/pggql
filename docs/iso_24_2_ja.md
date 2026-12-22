@@ -238,6 +238,8 @@ RETURN・WHERE・入力ソートと、NULL 補完行・空入力における宣�
 入れ子の `NULLIF`、検索・単純 CASE、COALESCE を含む比較と NULL 述語で、各比較の宣言型を確認した。
 相関 EXISTS では、外側の固定 MATCH が確定した参照型を内側の比較にも引き継ぐ。
 子の WHERE と RETURN、2階層の相関、NULL 補完行と空入力を照合した。
+NODE・EDGE 型が宣言された要求パラメーターは、値が NULL でも比較相手の裸の NULL に型を与える。
+型情報を持たない SQL NULL は比較の文脈型を確定しない。
 [参照の比較回帰](../test/sql/query_minimum.sql)
 
 §19.3 GR2 の比較述語について、最低適合の型で実体値同士を比較する場合と、片方または両方が

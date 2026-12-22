@@ -5757,6 +5757,8 @@ DO $reference_null_sites$
 DECLARE
     fixture record;
     q text;
+    args gql.parameter[];
+    result record;
 BEGIN
     PERFORM gql.request('CREATE GRAPH reference_null_open ANY');
     PERFORM gql.request('SESSION SET GRAPH reference_null_open');
@@ -5840,6 +5842,31 @@ BEGIN
     q := 'MATCH (n:Head) RETURN EXISTS { MATCH (a:Tail) WHERE (NULL) = GRAPH_ID(n) RETURN TRUE AS v } AS v';
     ASSERT EXISTS (SELECT FROM gql.flag(q,'reference_null_open') WHERE feature_id='PGGQL_GRAPH_ID'),q;
     ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'',0),q;
+
+    FOR fixture IN SELECT * FROM (VALUES
+        (gql.pack_node_reference('reference_null_open',
+             (SELECT id FROM reference_null_open.nodes WHERE 'Head'=ANY(labels)))::gql.property_scalar,FALSE),
+        (gql.pack_edge_reference('reference_null_open',
+             (SELECT id FROM reference_null_open.edges WHERE label='Link'))::gql.property_scalar,FALSE),
+        (gql.pack_null_parameter('gql.node_reference'),TRUE),
+        (gql.pack_null_parameter('gql.edge_reference'),TRUE),
+        (NULL::gql.property_scalar,TRUE)
+    ) AS cases(value,is_null) LOOP
+        args := ARRAY[ROW('p',fixture.value)::gql.parameter];
+        q := 'RETURN (NULL) = $p AS a, $p = NULL AS b, '||
+             'CASE NULL WHEN = $p THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END AS c, '||
+             'NULLIF($p,(NULL)) IS NULL AS d';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+        SELECT * INTO STRICT result FROM gql.request(q,args) t(a boolean,b boolean,c boolean,d boolean);
+        ASSERT result.a IS NULL AND result.b IS NULL AND result.c IS FALSE AND
+            result.d IS NOT DISTINCT FROM fixture.is_null,q;
+        q := 'MATCH (n:Head) RETURN EXISTS { MATCH (a:Tail) '||
+             'WHERE CASE NULL WHEN = $p THEN TRUE ELSE FALSE END RETURN TRUE AS v } AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+        ASSERT (SELECT v IS FALSE FROM gql.request(q,args) t(v boolean)),q;
+    END LOOP;
     PERFORM gql.request('SESSION SET GRAPH minimum');
 END $reference_null_sites$;
 ROLLBACK;

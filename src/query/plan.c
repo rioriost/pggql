@@ -6649,6 +6649,8 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 
 	if (expr->comparison_reference_family)
 		return gql_value_type(expr->comparison_reference_family, true);
+	if (expr->kind == GQL_SCALAR_LITERAL && expr->value.bound_parameter && expr->value.bound_reference)
+		return expression_descriptor(expr);
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_PROPERTY)
 		return bindings ? comparison_property_type(bindings, expr->reference) : NULL;
 	if (expr->kind == GQL_SCALAR_PROPERTY && bindings && expr->property_graph != NULL)
