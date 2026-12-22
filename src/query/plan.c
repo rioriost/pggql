@@ -6619,9 +6619,12 @@ static pg_noinline bool
 comparison_replayed_arithmetic_declared(const GqlScalarExpr *expr)
 {
 	const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
+	Oid			carrier = scalar_operator_type(expr);
 	int			count;
 
-	if (scalar_operator_type(expr) != NUMERICOID)
+	/* §20.21 SR 1 a and ID063 select binary64 for dyadic arithmetic
+	 * with an independently declared approximate operand. */
+	if (carrier != NUMERICOID && carrier != FLOAT8OID)
 		return false;
 	/* A literal addition replay keeps an exact numeric surrogate for
 	 * the suffix. Its scale records whether any term was a quotient. */

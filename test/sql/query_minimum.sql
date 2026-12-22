@@ -1985,6 +1985,78 @@ BEGIN
     END LOOP;
 END $literal_suffix_context$;
 
+-- §20.21 SR 1 a. Binary64 is selected whether the declared FLOAT
+-- operand is the seed or one of the repeated operands.
+DO $replayed_float_context$
+DECLARE
+    operation record;
+    seed record;
+    diagnostic record;
+    args gql.parameter[];
+    q text;
+    comparison boolean;
+    value float8;
+    detail text;
+BEGIN
+    PERFORM set_config('client_min_messages','warning',true);
+    FOR operation IN SELECT * FROM (VALUES
+        ('$q' || repeat('+ -2',520),-1039::float8),
+        ('$p' || repeat('*$p*$q',520),1::float8),
+        ('-(CASE WHEN TRUE THEN ($q' || repeat('+$p',520) || ') ELSE 7 END)',-521::float8)
+    ) AS cases(peer,expected) LOOP
+        FOR seed IN SELECT * FROM (VALUES
+            (gql.pack_property_scalar(1::float8),false),
+            (gql.pack_null_parameter('double precision'),true)
+        ) AS seeds(parameter,is_null) LOOP
+            args := ARRAY[ROW('p',gql.pack_exact_scalar(1.0))::gql.parameter,
+                          ROW('q',seed.parameter)::gql.parameter];
+            q := format('RETURN %s AS v',operation.peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            SELECT v INTO STRICT value FROM gql.request(q,args) t(v float8);
+            ASSERT value IS NOT DISTINCT FROM CASE WHEN NOT seed.is_null THEN operation.expected END,q;
+            FOREACH q IN ARRAY ARRAY[
+                format('RETURN (%s) = NULL AS v',operation.peer),
+                format('RETURN (NULL) = (%s) AS v',operation.peer)
+            ] LOOP
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                SELECT v INTO STRICT comparison FROM gql.request(q,args) t(v boolean);
+                ASSERT comparison IS NULL,q;
+            END LOOP;
+            q := format('RETURN CASE NULL WHEN = (%s) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v',
+                        operation.peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            SELECT v INTO STRICT comparison FROM gql.request(q,args) t(v boolean);
+            ASSERT comparison IS FALSE,q;
+        END LOOP;
+    END LOOP;
+
+    q := 'RETURN $q' || repeat('+$p',520) || ' AS v';
+    args := ARRAY[ROW('q',gql.pack_property_scalar(9007199254740992::float8))::gql.parameter,
+                  ROW('p',gql.pack_exact_scalar(1))::gql.parameter];
+    ASSERT (SELECT v = 9007199254740992::float8 FROM gql.request(q,args) t(v float8)),q;
+    FOR diagnostic IN SELECT * FROM (VALUES
+        ('$q' || repeat('*$p',520),1e308::float8,2,'22003'),
+        ('$q' || repeat('*$p',520) || '/0',1::float8,1,'22012')
+    ) AS cases(peer,seed,factor,status) LOOP
+        args := ARRAY[ROW('q',gql.pack_property_scalar(diagnostic.seed))::gql.parameter,
+                      ROW('p',gql.pack_exact_scalar(diagnostic.factor))::gql.parameter];
+        q := format('RETURN (NULL) = (%s) AS v',diagnostic.peer);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        BEGIN
+            PERFORM FROM gql.request(q,args) t(v boolean);
+            RAISE EXCEPTION 'replayed FLOAT arithmetic did not report %',diagnostic.status;
+        EXCEPTION WHEN division_by_zero OR numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLSTATE = diagnostic.status AND detail = 'Status: error: data exception - ' ||
+                CASE diagnostic.status WHEN '22003' THEN 'numeric value out of range' ELSE 'division by zero' END,q;
+        END;
+    END LOOP;
+END $replayed_float_context$;
+
 -- §20.21 SR 2. The signs retain the material declaration of COUNT
 -- while a null operand or padded element supplies the value zero.
 DO $signed_counts$

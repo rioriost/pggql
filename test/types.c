@@ -4047,24 +4047,31 @@ check_replayed_arithmetic_context(void)
 		const char *term;
 		GqlValue	value;
 		int			scale;
-		bool		literal_suffix;
+		int			captured_terms;
 	} cases[] = {
-		{"", "$q", "*$p", {.literal = exact}, 1001, false},
-		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1001, false},
-		{"", "$q", "+$p", {.literal = exact}, 481, false},
-		{"", "$q", "+$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481, false},
-		{"", "$p", "+$q", {0}, -1, false},
-		{"", "$q", "+$p", {0}, -1, false},
+		{"", "$q", "*$p", {.literal = exact}, 1001, 1},
+		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1001, 1},
+		{"", "$q", "+$p", {.literal = exact}, 481, 1},
+		{"", "$q", "+$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481, 1},
+		{"", "$p", "+$q", {0}, -1, 1},
+		{"", "$q", "+$p", {0}, -1, 1},
 		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = GQL_MAX_EXACT_SCALE - 519,
-			.bound_isnull = true}, -1, false},
-		{"USE ctx25 MATCH (n:N) ", "n.v", "+$p", {0}, -1, false},
-		{"", "$q", "+ -2", {.literal = exact}, 481, true},
-		{"", "$q", "+ -2", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481, true},
-		{"", "$q", "+8/-2", {.literal = exact}, 1000, true},
-		{"", "$q", "+8/-2", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1000, true},
-		{"", "$q", "+8/-2", {0}, -1, true},
-		{"", "$q", "+ -2", {.approximate = true, .float_value = 1.0}, -1, true},
-		{"USE ctx25 MATCH (n:N) ", "n.v", "+8/-2", {0}, -1, true}
+			.bound_isnull = true}, -1, 1},
+		{"USE ctx25 MATCH (n:N) ", "n.v", "+$p", {0}, -1, 1},
+		{"", "$q", "+ -2", {.literal = exact}, 481, 0},
+		{"", "$q", "+ -2", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481, 0},
+		{"", "$q", "+8/-2", {.literal = exact}, 1000, 0},
+		{"", "$q", "+8/-2", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1000, 0},
+		{"", "$q", "+8/-2", {0}, -1, 0},
+		{"", "$q", "+ -2", {.approximate = true, .float_value = 1.0}, 10, 0},
+		{"", "$q", "+8/-2", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 0},
+		{"", "$p", "*$p*$q", {.approximate = true, .float_value = 1.0}, 10, 2},
+		{"", "$p", "*$p*$q", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 2},
+		{"", "$q", "+$p", {.approximate = true, .float_value = 1.0}, 10, 1},
+		{"", "$q", "/$p", {.bound_type = FLOAT8OID, .bound_isnull = true}, 10, 1},
+		{"", "$f", "+$q", {0}, -1, 1},
+		{"USE ctx25 MATCH (n:N) ", "$f", "+n.v", {0}, -1, 1},
+		{"USE ctx25 MATCH (n:N) ", "n.v", "+8/-2", {0}, -1, 0}
 	};
 	static const char *const forms[] = {
 		"%sRETURN (NULL) = (%s) AS v",
@@ -4073,34 +4080,38 @@ check_replayed_arithmetic_context(void)
 	};
 	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE, .entrysize = sizeof(GqlBoundParameter),
 		.hcxt = CurrentMemoryContext};
-	HTAB	   *parameters = hash_create("captured arithmetic parameters", 2, &ctl,
+	HTAB	   *parameters = hash_create("captured arithmetic parameters", 3, &ctl,
 										 HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
 	GqlBoundParameter *p = hash_search(parameters, "p", HASH_ENTER, NULL);
 	GqlBoundParameter *q = hash_search(parameters, "q", HASH_ENTER, NULL);
+	GqlBoundParameter *f = hash_search(parameters, "f", HASH_ENTER, NULL);
 	GqlGraphRef working = {.auth_role = GetSessionUserId()};
 	GqlRootInput root = gql_root_input();
 	StringInfoData peer;
 
 	p->value = (GqlValue) {.literal = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum("1.0")))};
+	f->value = (GqlValue) {.approximate = true, .float_value = 1.0};
 	initStringInfo(&peer);
 	for (int i = 0; i < lengthof(cases); i++)
 	{
+		Oid			carrier = cases[i].value.approximate || cases[i].value.bound_type == FLOAT8OID ?
+			FLOAT8OID : NUMERICOID;
 		const GqlValueType *expected = cases[i].scale < 0 ? NULL :
-			gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, cases[i].scale, true);
+			gql_numeric_type(carrier, (GqlTypeBounds) {0}, cases[i].scale, true);
 
 		q->value = cases[i].value;
 		resetStringInfo(&peer);
 		appendStringInfoString(&peer, cases[i].seed);
 		for (int step = 0; step < 520; step++)
 			appendStringInfoString(&peer, cases[i].term);
-		if (cases[i].literal_suffix && expected)
+		if (expected)
 		{
 			const char *source = psprintf("RETURN %s AS v", peer.data);
 			GqlQuery   *query = gql_parse_query(source, NULL, parameters, &root);
 			const GqlValueType *heading;
 
 			VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
-			heading = checked_result_field(query, "v", GQL_TYPED_DEC, true, cases[i].scale);
+			heading = checked_result_field(query, "v", expected->family, true, cases[i].scale);
 			VERIFY(!gql_type_precedence(heading, expected));
 		}
 		for (int form = 0; form < lengthof(forms); form++)
@@ -4131,7 +4142,7 @@ check_replayed_arithmetic_context(void)
 				next = arm->otherwise->left->right;
 				VERIFY(next->kind == GQL_SCALAR_LITERAL && next->value.comparison_null_type == context);
 			}
-			VERIFY(arithmetic->arithmetic_steps && arithmetic->captured_rhs_count == (cases[i].literal_suffix ? 0 : 1));
+			VERIFY(arithmetic->arithmetic_steps && arithmetic->captured_rhs_count == cases[i].captured_terms);
 			if (expected)
 				VERIFY(context && context->nullable && !gql_type_precedence(context, expected));
 			else
