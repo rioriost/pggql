@@ -3979,6 +3979,95 @@ check_parameter_sites(void)
 	hash_destroy(parameters);
 }
 
+/* Compare the declarations at actual comparison inputs after capture. */
+static void
+check_captured_arithmetic_context(void)
+{
+	Jsonb	   *exact = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(psprintf("1.%0481d", 0))));
+	const struct
+	{
+		const char *prefix;
+		const char *seed;
+		const char *term;
+		GqlValue	value;
+		int			scale;
+	} cases[] = {
+		{"", "$q", "*$p", {.literal = exact}, 1001},
+		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 1001},
+		{"", "$q", "+$p", {.literal = exact}, 481},
+		{"", "$q", "+$p", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481},
+		{"", "$p", "+$q", {0}, -1},
+		{"", "$q", "+$p", {0}, -1},
+		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = GQL_MAX_EXACT_SCALE - 519,
+			.bound_isnull = true}, -1},
+		{"USE ctx25 MATCH (n:N) ", "n.v", "+$p", {0}, -1}
+	};
+	static const char *const forms[] = {
+		"%sRETURN (NULL) = (%s) AS v",
+		"%sRETURN (%s) = NULL AS v",
+		"%sRETURN CASE NULL WHEN = (%s) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v"
+	};
+	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE, .entrysize = sizeof(GqlBoundParameter),
+		.hcxt = CurrentMemoryContext};
+	HTAB	   *parameters = hash_create("captured arithmetic parameters", 2, &ctl,
+										 HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+	GqlBoundParameter *p = hash_search(parameters, "p", HASH_ENTER, NULL);
+	GqlBoundParameter *q = hash_search(parameters, "q", HASH_ENTER, NULL);
+	GqlGraphRef working = {.auth_role = GetSessionUserId()};
+	GqlRootInput root = gql_root_input();
+	StringInfoData peer;
+
+	p->value = (GqlValue) {.literal = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum("1.0")))};
+	initStringInfo(&peer);
+	for (int i = 0; i < lengthof(cases); i++)
+	{
+		const GqlValueType *expected = cases[i].scale < 0 ? NULL :
+			gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, cases[i].scale, true);
+
+		q->value = cases[i].value;
+		resetStringInfo(&peer);
+		appendStringInfoString(&peer, cases[i].seed);
+		for (int step = 0; step < 520; step++)
+			appendStringInfoString(&peer, cases[i].term);
+		for (int form = 0; form < lengthof(forms); form++)
+		{
+			const char *source = psprintf(forms[form], cases[i].prefix, peer.data);
+			GqlQuery   *query = gql_parse_query(source, NULL, parameters, &root);
+			const GqlExpr *result;
+			const GqlScalarExpr *scalar;
+			const GqlScalarExpr *arithmetic;
+			const GqlScalarExpr *literal;
+			const GqlValueType *context;
+
+			VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+			result = linitial(query->projections);
+			VERIFY(result->kind == GQL_EXPR_COMPOUND);
+			scalar = result->compound;
+			literal = form == 1 ? scalar->right : scalar->left;
+			arithmetic = form == 1 ? scalar->left : scalar->right;
+			VERIFY(literal->kind == GQL_SCALAR_LITERAL);
+			context = literal->value.comparison_null_type;
+			if (form == 2)
+			{
+				const GqlScalarExpr *arm = scalar->right;
+				const GqlScalarExpr *next;
+
+				VERIFY(scalar->kind == GQL_SCALAR_SIMPLE_CASE && arm->continues_conditional);
+				arithmetic = arm->left->right;
+				next = arm->otherwise->left->right;
+				VERIFY(next->kind == GQL_SCALAR_LITERAL && next->value.comparison_null_type == context);
+			}
+			VERIFY(arithmetic->arithmetic_steps && arithmetic->captured_rhs_count == 1);
+			if (expected)
+				VERIFY(context && context->nullable && !gql_type_precedence(context, expected));
+			else
+				VERIFY(!context);
+		}
+	}
+	pfree(peer.data);
+	hash_destroy(parameters);
+}
+
 /* IV011 and §22.20. The implicit GG01 property descriptor has one
  * uniformly nullable leaf for each primitive family. The numeric
  * result site keeps exactly the two corresponding leaves, in order. */
@@ -4027,6 +4116,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	check_parameter_sites();
+	check_captured_arithmetic_context();
 	check_reference_parameter_choices();
 	check_implicit_property_order();
 	q = working_query("RETURN SESSION_USER AS u,TRUE AS b,(UNKNOWN) AS z,NULL AS d,"

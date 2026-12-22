@@ -1886,6 +1886,51 @@ BEGIN
         t(src gql.property_scalar,cut gql.property_scalar,tail gql.property_scalar));
 END $result_sites$;
 
+-- §§20.21 SR 1 and 21.2 SR 67. check_result_sites inspects the
+-- captured comparison inputs. Check public execution and feature flags.
+DO $captured_comparison_context$
+DECLARE
+    op record;
+    seed record;
+    args gql.parameter[];
+    peer text;
+    q text;
+    value numeric;
+    comparison boolean;
+BEGIN
+    FOR op IN SELECT * FROM (VALUES ('*',1001,1),('+',481,521)) AS ops(token,result_scale,result_value) LOOP
+        peer := '$q' || repeat(op.token || '$p',520);
+        FOR seed IN SELECT * FROM (VALUES
+            (gql.pack_exact_scalar(('1.' || repeat('0',481))::numeric),false),
+            (gql.pack_null_parameter('numeric',481),true),
+            (NULL::gql.property_scalar,true)
+        ) AS seeds(parameter,is_null) LOOP
+            args := ARRAY[ROW('p',gql.pack_exact_scalar(1.0))::gql.parameter,
+                          ROW('q',seed.parameter)::gql.parameter];
+            q := format('RETURN %s AS v',peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            SELECT v INTO STRICT value FROM gql.request(q,args) t(v numeric);
+            ASSERT CASE WHEN seed.is_null THEN value IS NULL
+                        ELSE value = op.result_value AND scale(value) = op.result_scale END,q;
+            FOREACH q IN ARRAY ARRAY[
+                format('RETURN (NULL) = (%s) AS v',peer),
+                format('RETURN (%s) = NULL AS v',peer)
+            ] LOOP
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                SELECT v INTO STRICT comparison FROM gql.request(q,args) t(v boolean);
+                ASSERT comparison IS NULL,q;
+            END LOOP;
+            q := format('RETURN CASE NULL WHEN = (%s) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v',peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            SELECT v INTO STRICT comparison FROM gql.request(q,args) t(v boolean);
+            ASSERT comparison IS FALSE,q;
+        END LOOP;
+    END LOOP;
+END $captured_comparison_context$;
+
 -- §20.21 SR 2. The signs retain the material declaration of COUNT
 -- while a null operand or padded element supplies the value zero.
 DO $signed_counts$
