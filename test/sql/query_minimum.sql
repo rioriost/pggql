@@ -2643,6 +2643,47 @@ BEGIN
     END LOOP;
 END $shared_exists_match_sites$;
 
+-- §§4.8.1, 14.4 and 14.11. A directed hop keeps its lexical EDGE
+-- declaration in a shared EXISTS, including on a null-complemented row.
+BEGIN;
+DO $shared_exists_edge_sites$
+DECLARE
+    form record;
+    p record;
+    arms text;
+    body text;
+    control text;
+    q text;
+BEGIN
+    PERFORM gql.request('INSERT (:Q280Source)-[:Q280Link]->(:Q280Target)');
+    FOR form IN SELECT * FROM (VALUES
+        ('MATCH (n:Q280Source)-[e:Q280Link]->(m:Q280Target) RETURN e AS a',
+         'MATCH (n:Q280Source)-[e:Q280Link]->(m:Q280Target) RETURN e AS b',false,false),
+        ('MATCH (n:Q280Source)-[e:Q280Link]->(m:Q280Target) RETURN e AS a',
+         'MATCH (x:Q280Source)-[f:Q280Link]->(y:Q280Target) RETURN f AS b',false,false),
+        ('MATCH ()<-[e:Q280Link]-() RETURN e AS a',
+         'MATCH ()<-[f:Q280Link]-() RETURN f AS b',false,false),
+        ('MATCH ()-[e:Missing]->() RETURN e AS a',
+         'MATCH ()-[f:Missing]->() RETURN f AS b',false,true),
+        ('OPTIONAL MATCH (n:Q280Source)-[e:Missing]->() RETURN e AS a',
+         'OPTIONAL MATCH (m:Q280Source)-[f:Missing]->() RETURN f AS b',true,false)
+    ) AS f(first_body,second_body,nullable,expected) LOOP
+        arms := format('WHEN EXISTS { %s } THEN FALSE WHEN EXISTS { %s } THEN TRUE ',
+                       form.first_body,form.second_body);
+        body := 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+        FOR p IN SELECT * FROM (VALUES ('',1),('MATCH (host:N) ',2),('MATCH (host:Missing) ',0),
+                        ('OPTIONAL MATCH (host:Missing) ',1)) AS i(prefix,rows) LOOP
+            q := p.prefix || body;
+            control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.check_shared_exists_match_sites(q,control,form.nullable),form.second_body || ' ' || p.prefix;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=form.expected)=count(*)
+                    FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
+        END LOOP;
+    END LOOP;
+END $shared_exists_edge_sites$;
+ROLLBACK;
+
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_boolean_sites' LANGUAGE C;
 DO $boolean_sites$

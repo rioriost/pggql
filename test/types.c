@@ -7181,7 +7181,9 @@ pg_gql_test_shared_exists_match_sites(PG_FUNCTION_ARGS)
 		const GqlExpr *control = list_nth(controls, foreach_current_index(cell) % 2);
 		const GqlQuerySites *sites = probe->exists_match->sites;
 		const GqlQuerySites *expected = control->exists_match->sites;
-		const char *name = probe->exists_match->patterns[0].nodes[0].name;
+		const GqlPattern *pattern = &probe->exists_match->patterns[0];
+		const char *name = pattern->nedges == 0 ? pattern->nodes[0].name : pattern->edges[0].name;
+		uint32		family = pattern->nedges == 0 ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
 		const GqlValueType *binding;
 
 		VERIFY(sites && expected && !control->exists_run);
@@ -7192,7 +7194,7 @@ pg_gql_test_shared_exists_match_sites(PG_FUNCTION_ARGS)
 		VERIFY(!gql_type_precedence(sites->match.output.record, expected->match.output.record));
 		VERIFY(!gql_type_precedence(sites->match.output.table, expected->match.output.table));
 		binding = gql_closed_field_type(sites->match.output.table->element, name);
-		VERIFY(binding && binding->family == GQL_TYPED_NODE && binding->nullable == nullable);
+		VERIFY(binding && binding->family == family && binding->nullable == nullable);
 		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);

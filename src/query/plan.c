@@ -43849,43 +43849,73 @@ exists_unit_heading(const GqlQuery *child, const GqlWorkingTypes *input)
 	return true;
 }
 
-static bool
-exists_single_node_match(const GqlQuery *child)
+static const GqlPattern *
+exists_local_match_pattern(const GqlQuery *child, const GqlValueType *record)
 {
 	const GqlPattern *pattern;
+	const GqlEdgePattern *edge;
+	const char *left;
+	const char *right;
 
 	if (child->npatterns != 1 || child->nmatch_clauses != 0 || child->where ||
 		child->use_graph || child->use_home_graph || child->use_current_position ||
 		child->match_mode != GQL_MATCH_UNSPECIFIED || !can_stage_fixed_predicates(child))
-		return false;
+		return NULL;
 	pattern = child->patterns;
-	return pattern->nedges == 0 && !pattern->name &&
-		!pattern->alternatives && !pattern->yield_names && !pattern->subpaths &&
-		!pattern->local_modes && pattern->path_mode == GQL_PATH_UNSPECIFIED &&
-		pattern->nodes[0].name && !pattern->nodes[0].aliases &&
-		!pattern->nodes[0].predicate && !pattern->scalar_filters;
+	if (pattern->nedges > 1 || pattern->name || pattern->alternatives ||
+		pattern->yield_names || pattern->subpaths || pattern->local_modes ||
+		pattern->repeat_scopes || pattern->path_mode != GQL_PATH_UNSPECIFIED || pattern->scalar_filters)
+		return NULL;
+	for (int i = 0; i <= pattern->nedges; i++)
+	{
+		const GqlNodePattern *node = &pattern->nodes[i];
+
+		if (node->aliases || node->predicate ||
+			(node->name && gql_closed_field_type(record, node->name)))
+			return NULL;
+	}
+	if (pattern->nedges == 0)
+		return pattern->nodes[0].name ? pattern : NULL;
+	edge = &pattern->edges[0];
+	left = pattern->nodes[0].name;
+	right = pattern->nodes[1].name;
+	if ((pattern->repeats && pattern->repeats[0]) ||
+		edge->quantified || edge->min_hops != 1 || edge->max_hops != 1 ||
+		edge->direction == GQL_EDGE_EITHER || edge->predicate || edge->deferred_predicate ||
+		!edge->name || gql_closed_field_type(record, edge->name) ||
+		same_name(left, right) || same_name(left, edge->name) || same_name(right, edge->name))
+		return NULL;
+	return pattern;
 }
 
 /* §§14.4 SR 5 and 14.11. The local binding is determined by this
  * occurrence's MATCH heading, including its nullability. */
 static char *
-exists_occurrence_node(const GqlQuery *child, const GqlQuery *representative)
+exists_occurrence_element(const GqlQuery *child, const GqlQuery *representative)
 {
 	const GqlExpr *item;
 	const GqlWorkingTypes *input = &representative->program_input;
+	const GqlPattern *pattern;
+	const GqlPattern *model;
 	char	   *name;
 
 	if (!exists_occurrence_return(child) || list_length(child->projections) != 1 ||
-		!exists_single_node_match(child) || !exists_single_node_match(representative) ||
-		child->patterns[0].graph ||
-		representative->patterns[0].graph != &representative->working_graph ||
 		child->optional_match != representative->optional_match)
 		return NULL;
+	pattern = exists_local_match_pattern(child, input->record);
+	model = exists_local_match_pattern(representative, input->record);
+	if (!pattern || !model || pattern->graph || model->graph != &representative->working_graph ||
+		pattern->nedges != model->nedges)
+		return NULL;
+	if (pattern->nedges == 1 &&
+		(pattern->edges[0].direction != model->edges[0].direction ||
+		 (pattern->nodes[0].name == NULL) != (model->nodes[0].name == NULL) ||
+		 (pattern->nodes[1].name == NULL) != (model->nodes[1].name == NULL)))
+		return NULL;
 	item = linitial(child->projections);
-	name = child->patterns[0].nodes[0].name;
+	name = pattern->nedges == 0 ? pattern->nodes[0].name : pattern->edges[0].name;
 	if (item->kind != GQL_EXPR_VARIABLE || !item->alias || !same_name(item->variable, name) ||
-		gql_closed_field_type(input->record, name) || gql_closed_field_type(input->record, item->alias) ||
-		gql_closed_field_type(input->record, representative->patterns[0].nodes[0].name))
+		gql_closed_field_type(input->record, item->alias))
 		return NULL;
 	return name;
 }
@@ -43904,17 +43934,17 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 		GqlQuery   *child = expr->exists_match;
 		const GqlExistsProbe *probe = list_nth(run->probes, lfirst_int(order) - 1);
 		const GqlQuery *representative = probe->expr->exists_match;
-		char	   *node;
+		char	   *element;
 
 		if (child->sites || !representative->sites ||
 			!gql_unit_child_input(&representative->program_input))
 			continue;
 		/* Build the child's result from its own projection and the
 		 * immutable declaration of the common incoming scope. */
-		node = exists_occurrence_node(child, representative);
-		if (node)
+		element = exists_occurrence_element(child, representative);
+		if (element)
 		{
-			GqlExpr		binding = {.kind = GQL_EXPR_ELEMENT_REFERENCE, .variable = node};
+			GqlExpr		binding = {.kind = GQL_EXPR_ELEMENT_REFERENCE, .variable = element};
 
 			child->program_input = representative->program_input;
 			resolve_working_types(child, &unit, &binding);
@@ -48638,8 +48668,10 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *
 			}
 			if (lexical_binding)
 			{
+				uint32		family = query->patterns[0].nedges == 0 ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+
 				type = direct_projection_binding_type(lexical_binding, row);
-				if (!type || type->family != GQL_TYPED_NODE)
+				if (!type || type->family != family)
 					elog(ERROR, "inconsistent GQL shared MATCH binding declaration");
 			}
 			else if (!type)
