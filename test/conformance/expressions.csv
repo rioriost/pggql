@@ -95,7 +95,8 @@ rules,scope,tests,reason
 21.1:BNF608 21.1:BNF609 21.1:GR4 21.1:GR5,required,query_graph_ddl/catalog_open query_minimum/name_scope query_graph_ddl/directory_boundary query_graph_ddl/root_components,Directory and schema components in absolute and relative references fail under the root-only profile
 21.1:BNF611 21.1:GR7,required,query_minimum/catalog_names query_minimum/catalog,Delimited graph names
 21.1:BNF610 21.1:GR6,required,query_graph_ddl/catalog_open query_minimum/catalog_names query_minimum/catalog,Graph names in open catalog operations
-21.1:BNF612 21.1:SR3,required,query_graph_ddl/type_name_image query_graph_ddl/private_type_targets query_minimum/private_names,Implicit graph type name under 12.4 GR3 even for an open graph
+21.1:BNF612,required,query_graph_ddl/type_name_image query_graph_ddl/private_type_targets query_minimum/private_names,Implicit graph type name under 12.4 GR3 even for an open graph
+21.1:SR3,required,query_graph_ddl/private_type_targets query_minimum/private_names,Canonical form for the mandatory synthetic graph type and anonymous element and shorthand result and dynamic operand names
 21.1:GR8,required,query_graph_ddl/catalog_open query_graph_ddl/private_type_targets,Graph type referent kind for the unused synthetic type target in GG01
 21.1:BNF613 21.1:BNF614 21.1:GR9 21.1:GR10,excluded,,Named element type declarations for closed graphs
 21.1:BNF615 21.1:BNF616 21.1:BNF617 21.1:GR11 21.1:GR12 21.1:GR13,excluded,,Binding table and procedure names require additional features

@@ -5897,6 +5897,7 @@ DECLARE
     session_name text := prefix || 'aba';
     supplied text := prefix || 'abb';
     arg gql.parameter[] := ARRAY[ROW(supplied,gql.pack_property_scalar(2))::gql.parameter];
+    bound gql.parameter[];
     name text;
     q text;
     values_seen integer[];
@@ -5918,6 +5919,23 @@ BEGIN
         ASSERT (SELECT count(*)=4 AND count(*) FILTER (WHERE hit)=1
                        AND bool_and(hit IS NOT DISTINCT FROM expected)
                 FROM gql.request(q,arg) AS t(hit boolean,expected boolean)),q;
+    END LOOP;
+    -- §21.1 SR 3. Both shorthands, anonymous property owners, and the
+    -- numeric operands keep their identities beside the same public
+    -- spelling used as an element binding and a parameter name.
+    FOREACH name IN ARRAY ARRAY[site, 'z'||repeat('b',62)] LOOP
+        bound := ARRAY[ROW(name,gql.pack_property_scalar(1))::gql.parameter];
+        q := format('MATCH (%1$s:N)-[:R {k:$%1$s}]->(:N {k:2}) ' ||
+            'RETURN -(%1$s.k - 2) = 1 AS %1$s, ' ||
+            'EXISTS { (%1$s)-[:R {`k`:$%1$s}]->(:N {k:2}) } AS braces, ' ||
+            'EXISTS ((%1$s)-[:R {k:$%1$s}]->(:Missing {`k`:2})) AS parens',name);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,site)),q;
+        ASSERT (SELECT count(*)=1 AND bool_and(calc AND braces AND NOT parens)
+                FROM gql.request(q,bound) AS t(calc boolean,braces boolean,parens boolean)),q;
+        q := format('MATCH (%1$s:N)-[:R {k:$%1$s}]->(:N {k:2}) RETURN *',name);
+        ASSERT (SELECT count(*)=1 AND bool_and(n IS NOT NULL)
+                FROM gql.request(q,bound) AS t(n gql.node_reference)),q;
     END LOOP;
     -- The candidate is already a session parameter. Unprefixed use
     -- may not resolve to either a parameter or an implicit output slot.
