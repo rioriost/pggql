@@ -6288,11 +6288,11 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH comparison_null_open ANY');
     PERFORM gql.request($gql$CREATE GRAPH comparison_null_closed {
-        (:Probe {word STRING(12), flag BOOL}),
-        (:OtherProbe {word STRING(12), flag BOOL, other BOOL})
+        (:Probe {word STRING(12), flag BOOL, amount INT32}),
+        (:OtherProbe {word STRING(12), flag BOOL, amount INT32, other BOOL})
     }$gql$);
     PERFORM gql.request($gql$USE comparison_null_open INSERT (:Probe {word:'ant',flag:TRUE,amount:3})$gql$);
-    PERFORM gql.request($gql$USE comparison_null_closed INSERT (:Probe {word:'ant',flag:TRUE})$gql$);
+    PERFORM gql.request($gql$USE comparison_null_closed INSERT (:Probe {word:'ant',flag:TRUE,amount:3})$gql$);
     FOR fixture IN SELECT * FROM (VALUES
         ('comparison_null_open','n.word = NULL','IV011',1),
         ('comparison_null_open','(NULL) < n.word','IV011',1),
@@ -6627,6 +6627,37 @@ BEGIN
             END IF;
         END LOOP;
     END LOOP;
+
+    -- The closed declaration can determine the comparison type even
+    -- when JSONB carries the value and no operand row is present.
+    FOR fixture IN
+        SELECT * FROM (VALUES
+            ('MATCH (n:Probe) ',1),
+            ('MATCH (n:OtherProbe) ',0),
+            ('OPTIONAL MATCH (n:OtherProbe) ',1)
+        ) branches(prefix,cardinality) CROSS JOIN (VALUES
+            ('MIN(n.word)','STRING(12)'),
+            ('MAX((n).word)','STRING(12)'),
+            ('MAX(n.flag)','BOOLEAN'),
+            ('MIN(n.amount)','INT32')
+        ) expressions(peer,declared)
+    LOOP
+        FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
+            q := fixture.prefix || format(pattern,fixture.peer);
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_closed',q,fixture.declared,1),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_closed')),q;
+            SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
+                FROM gql.request('USE comparison_null_closed '||q) t(v boolean);
+            ASSERT nrows=nnull AND nrows=fixture.cardinality,q;
+        END LOOP;
+    END LOOP;
+    q := 'MATCH (n:Probe) RETURN CASE NULL WHEN = MIN(n.word) THEN TRUE ELSE FALSE END AS v';
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_closed',q,'STRING(12)',1),q;
+    ASSERT (SELECT v IS FALSE FROM gql.request('USE comparison_null_closed '||q) t(v boolean)),q;
+    q := 'MATCH (n:Probe) RETURN MAX((n).word) = CAST(NULL AS STRING(12)) AS v';
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_closed',q,'CAST STRING(12)',1),q;
+    ASSERT (SELECT v IS NULL FROM gql.request('USE comparison_null_closed '||q) t(v boolean)),q;
 
     -- §20.22 SR 1. The declared length type does not depend on the
     -- runtime type or presence of the source character string.
