@@ -3474,6 +3474,16 @@ check_parameter_sites(void)
 		"CASE WHEN n.v=1 THEN $p WHEN n.v=2 THEN $plain ELSE $missing END",
 		"CASE n.v WHEN 1 THEN $p WHEN 2 THEN $plain ELSE $missing END"
 	};
+	static const struct
+	{
+		const char *query;
+		bool		input_sort;
+	} comparisons[] = {
+		{"RETURN (NULL)=$p AS v,$p AS pvt", false},
+		{"RETURN CASE NULL WHEN $p THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v,$p AS pvt", false},
+		{"USE ctx25 MATCH (n:N) ORDER BY (NULL)=$p RETURN TRUE AS v,$p AS pvt", true},
+		{"USE ctx25 MATCH (n:N) ORDER BY NULLIF((NULL),$p) RETURN TRUE AS v,$p AS pvt", true}
+	};
 	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE, .entrysize = sizeof(GqlBoundParameter),
 		.hcxt = CurrentMemoryContext};
 	HTAB	   *parameters = hash_create("result site parameters", 3, &ctl,
@@ -3507,6 +3517,74 @@ check_parameter_sites(void)
 			field = checked_result_field(query, "v", inputs[i].family, nullable, inputs[i].scale);
 			if (inputs[i].signed_width)
 				VERIFY(field->bounds.kind == GQL_BOUND_SIGNED && field->bounds.upper == inputs[i].signed_width);
+		}
+	}
+	/* §21.2 SR 67. A typed peer supplies its PVT even when its payload
+	 * is NULL. A host NULL without a type tag supplies no declaration. */
+	for (int i = 0; i <= lengthof(inputs); i++)
+	{
+		bool		untagged = i == lengthof(inputs);
+
+		if (!untagged && inputs[i].value.bound_reference)
+			continue;
+		entry->value = untagged ? (GqlValue) {0} : inputs[i].value;
+		for (int j = 0; j < lengthof(comparisons); j++)
+		{
+			GqlQuery   *query = gql_parse_query(comparisons[j].query, NULL, parameters, &root);
+			const GqlExpr *expr;
+			const GqlScalarExpr *scalar;
+			const GqlValueType *context;
+
+			VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+			expr = linitial(query->projections);
+			if (comparisons[j].input_sort)
+			{
+				const List *order = query->input_page.order_by;
+				const GqlOrderKey *key;
+
+				if (order == NIL && query->nmatch_clauses)
+					order = query->match_clauses[0].page_after.order_by;
+				VERIFY(list_length(order) == 1);
+				key = linitial(order);
+				expr = key->expr;
+				VERIFY(expr && expr->kind == GQL_EXPR_COMPOUND);
+				if (expr->compound->kind == GQL_SCALAR_NULLIF)
+				{
+					const GqlValueType *result;
+
+					VERIFY(key->sites);
+					result = gql_projection_site_type(expr, key->sites->key.record, true);
+					VERIFY(result && result->family == GQL_TYPED_BOOL && result->nullable);
+				}
+			}
+			VERIFY(expr->kind == GQL_EXPR_COMPOUND);
+			scalar = expr->compound;
+			VERIFY(scalar->left && scalar->left->kind == GQL_SCALAR_LITERAL && scalar->right);
+			context = scalar->left->value.comparison_null_type;
+			if (untagged)
+				VERIFY(!context);
+			else
+			{
+				const GqlValueType *peer = checked_result_field(query, "pvt", inputs[i].family,
+																 inputs[i].value.bound_isnull, inputs[i].scale);
+
+				VERIFY(context && context->nullable &&
+					   gql_type_precedence(context, gql_type_variant(unconstify(GqlValueType *, peer), true)) == 0);
+			}
+			if (scalar->kind == GQL_SCALAR_SIMPLE_CASE)
+			{
+				const GqlScalarExpr *arm = scalar->right;
+				const GqlScalarExpr *test;
+
+				VERIFY(arm && arm->left && arm->left->right && arm->continues_conditional);
+				test = arm->otherwise->left;
+				VERIFY(arm->left->right->value.bound_parameter &&
+					   !arm->left->right->value.comparison_null_type);
+				VERIFY(test->kind == GQL_SCALAR_COMPARE && test->right->kind == GQL_SCALAR_LITERAL);
+				VERIFY(test->right->value.comparison_null_type == context);
+			}
+			else
+				VERIFY(scalar->right->value.bound_parameter && !scalar->right->value.comparison_null_type);
 		}
 	}
 	/* §20.24 SR 1 and GR 1 c. The current heading becomes

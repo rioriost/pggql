@@ -6454,8 +6454,8 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 		return expr->property_graph->typed_properties ? gql_scalar_property_type() :
 			closed_comparison_property(bindings, expr->property_graph,
 									   expr->property_name, expr->property_node);
-	/* The literal or CAST supplies a declaration at this comparison site.
-	 * Do not infer a declaration from a bound or folded runtime value. */
+	/* A literal or explicit CAST can supply a declaration. A bound scalar
+	 * parameter supplies its PVT from the request's declared carrier. */
 	if (expr->default_null_type || expr->inlined_let || expr->value_subquery || expr->declared_type ||
 		expr->object_family || expr->assignment_test || expr->assignment_bounds)
 		return NULL;
@@ -6463,9 +6463,9 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	{
 		const GqlValue *value = &expr->value;
 
-		if (value->parameter || value->bound_parameter || OidIsValid(value->bound_type) ||
-			value->occurrence_sql || value->session_user || value->comparison_literal_has_context ||
-			untyped_null_literal(expr))
+		if (value->parameter || (!value->bound_parameter && OidIsValid(value->bound_type)) ||
+			value->occurrence_sql || value->session_user ||
+			value->comparison_literal_has_context || untyped_null_literal(expr))
 			return NULL;
 	}
 	else if (expr->kind != GQL_SCALAR_CAST || !expr->explicit_cast)

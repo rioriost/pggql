@@ -1918,6 +1918,32 @@ BEGIN
     END;
 END $parameter_null_type_boundary$;
 
+-- §21.2 SR 67. The wire type applies to a comparison with a NULL
+-- literal, including comparison WHENs and the equality inside NULLIF.
+DO $parameter_comparison_nulls$
+DECLARE
+    frame gql.property_scalar;
+    args gql.parameter[];
+    q text;
+BEGIN
+    FOREACH frame IN ARRAY ARRAY[
+        gql.pack_property_scalar(0.2500::numeric),gql.pack_null_parameter('numeric',4),
+        gql.pack_property_scalar(convert_to('ant','UTF8')),gql.pack_null_parameter('text'),
+        NULL::gql.property_scalar
+    ] LOOP
+        args := ARRAY[ROW('p',frame)::gql.parameter];
+        q := 'RETURN (NULL)=$p AS cmp,CASE NULL WHEN $p THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS hit';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25'));
+        ASSERT (SELECT count(*)=1 AND bool_and(cmp IS NULL AND hit IS FALSE)
+            FROM gql.request(q,args) t(cmp boolean,hit boolean));
+        q := 'MATCH (n:N) ORDER BY NULLIF((NULL),$p) RETURN TRUE AS ok';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25'));
+        ASSERT (SELECT count(*)=2 AND bool_and(ok) FROM gql.request(q,args) t(ok boolean));
+    END LOOP;
+END $parameter_comparison_nulls$;
+
 -- §§20.4 SR 3, 5.3.2.3 and 5.3.2.4. The supplied parameter type
 -- applies to a string operand before the CASE branch is selected.
 DO $parameter_annotation_branch$
