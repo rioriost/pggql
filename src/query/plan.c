@@ -208,7 +208,8 @@ static bool matched_json_choice(const GqlScalarExpr *value);
 static bool json_scalar_choice(const GqlScalarExpr *value);
 static bool checked_distinct_record(const GqlQuery *query, const GqlQueryPlan *plan);
 static bool check_order_domains(const GqlQuery *query, const List *keys, const GqlQueryPlan *plan);
-static void resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *lexical_projection);
+static void resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan,
+								  const GqlExpr *lexical_projection, bool lexical_star);
 static void publish_projected_aggregate_types(GqlQuery *query, List *keys);
 static void init_exists_types(GqlQuery *query, GqlBindings *bindings);
 static GqlWorkingTypes select_source_types(const GqlQuery *source);
@@ -42729,7 +42730,7 @@ plan_nested_fixed(GqlQuery *match, GqlBindings *bindings, GqlQueryPlan *parent,
 	if (exists && !explicit_result)
 		match->implicit_exists_result = true;
 	if ((exists || match->ambient_query) && plan->request_semantics && match->program_input.record)
-		resolve_working_types(match, plan, NULL);
+		resolve_working_types(match, plan, NULL, false);
 	for (int i = 0; i < first_local; i++)
 	{
 		bindings->entities[i].properties |= inner->entities[i].properties;
@@ -43932,7 +43933,7 @@ exists_occurrence_scope(const GqlQuery *child)
 {
 	return child->mutation == GQL_MUTATION_NONE && !child->is_select && !child->select_input &&
 		!child->select_where && child->grouping == GQL_GROUP_NONE && !child->yield_projection &&
-		!child->omitted_result && child->return_star_position == 0 &&
+		!child->omitted_result &&
 		!gql_has_page(&child->initial_page) && !gql_has_page(&child->input_page) &&
 		!gql_has_page(&child->result_page);
 }
@@ -43940,7 +43941,8 @@ exists_occurrence_scope(const GqlQuery *child)
 static bool
 exists_occurrence_return(const GqlQuery *child)
 {
-	return exists_occurrence_scope(child) && !child->implicit_exists_result && child->projections != NIL;
+	return exists_occurrence_scope(child) && child->return_star_position == 0 &&
+		!child->implicit_exists_result && child->projections != NIL;
 }
 
 static bool
@@ -44130,7 +44132,8 @@ exists_inherited_property_projection(const GqlQuery *child, const GqlQuery *repr
 }
 
 static const GqlPattern *
-exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *record)
+exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *record,
+								bool allow_inherited_endpoint)
 {
 	const GqlPattern *pattern;
 	const GqlEdgePattern *edge;
@@ -44150,7 +44153,8 @@ exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *recor
 		const GqlNodePattern *node = &pattern->nodes[i];
 
 		if (node->aliases || node->predicate ||
-			(pattern->nedges != 0 && node->name && gql_closed_field_type(record, node->name)))
+			(pattern->nedges != 0 && !allow_inherited_endpoint &&
+			 node->name && gql_closed_field_type(record, node->name)))
 			return NULL;
 	}
 	if (pattern->nedges == 0)
@@ -44222,8 +44226,8 @@ exists_occurrence_element_family(const GqlQuery *child, const GqlQuery *represen
 		exists_unit_occurrence_return(child) && exists_unit_occurrence_return(representative))
 		return exists_inherited_occurrence_family(item, representative,
 												   gql_closed_field_type(input->record, item->variable));
-	pattern = exists_occurrence_match_pattern(child, input->record);
-	model = exists_occurrence_match_pattern(representative, input->record);
+	pattern = exists_occurrence_match_pattern(child, input->record, false);
+	model = exists_occurrence_match_pattern(representative, input->record, false);
 	if (!pattern || !model || pattern->graph || model->graph != &representative->working_graph ||
 		!exists_same_match_shape(pattern, model))
 		return 0;
@@ -44270,10 +44274,10 @@ exists_occurrence_shorthand(const GqlQuery *child, const GqlQuery *representativ
 	if (!child->exists_graph_pattern || !representative->exists_graph_pattern ||
 		!representative->implicit_exists_result || child->implicit_exists_result ||
 		child->projections || child->optional_match || representative->optional_match ||
-		!exists_occurrence_scope(child))
+		child->return_star_position != 0 || !exists_occurrence_scope(child))
 		return false;
-	pattern = exists_occurrence_match_pattern(child, record);
-	model = exists_occurrence_match_pattern(representative, record);
+	pattern = exists_occurrence_match_pattern(child, record, false);
+	model = exists_occurrence_match_pattern(representative, record, false);
 	if (!pattern || !model || pattern->graph || model->graph != &representative->working_graph ||
 		!exists_same_match_shape(pattern, model))
 		return false;
@@ -44288,6 +44292,72 @@ exists_occurrence_shorthand(const GqlQuery *child, const GqlQuery *representativ
 		!gql_closed_field_type(record, model_name);
 }
 
+static bool
+exists_occurrence_ambient_scope(const GqlExistsRun *run, const GqlQuery *child,
+								const GqlQuery *representative)
+{
+	return representative->ambient_query == run->ambient_query &&
+		representative->ambient_pattern_end == run->ambient_pattern_end &&
+		(!child->ambient_query || (child->ambient_query == run->ambient_query &&
+								  child->ambient_pattern_end == run->ambient_pattern_end));
+}
+
+static bool
+exists_occurrence_star_return(const GqlQuery *child)
+{
+	return exists_occurrence_scope(child) && child->return_star_position != 0 &&
+		!child->star_values && !child->optional_match && !child->optional_chain &&
+		!child->exists_graph_pattern && !child->implicit_exists_result && !child->distinct &&
+		!child->composite_steps && !child->inline_call && !child->has_for_statement;
+}
+
+/* §14.11 SR 6 and 11. A required hop past one fixed NODE exposes
+ * its fresh EDGE and NODE, with the names of this occurrence. */
+static bool
+exists_occurrence_star(const GqlExistsRun *run, const GqlQuery *child,
+					   const GqlQuery *representative)
+{
+	const GqlValueType *record = representative->program_input.record;
+	const GqlQuerySites *sites = representative->sites;
+	const GqlPattern *pattern;
+	const GqlPattern *model;
+	const GqlValueType *left;
+	const GqlValueType *right;
+	const GqlValueType *node;
+	const GqlValueType *edge;
+	int			inherited;
+
+	if (child->projections || !exists_occurrence_star_return(child) ||
+		!exists_occurrence_star_return(representative) ||
+		!exists_occurrence_ambient_scope(run, child, representative) ||
+		!representative->working_graph.typed_properties)
+		return false;
+	pattern = exists_occurrence_match_pattern(child, record, true);
+	model = exists_occurrence_match_pattern(representative, record, true);
+	if (!pattern || !model || pattern->nedges != 1 || pattern->graph ||
+		model->graph != &representative->working_graph || !exists_same_match_shape(pattern, model) ||
+		!gql_visible_binding_name(pattern->nodes[0].name) || !gql_visible_binding_name(pattern->nodes[1].name) ||
+		!gql_visible_binding_name(pattern->edges[0].name))
+		return false;
+	left = gql_closed_field_type(record, pattern->nodes[0].name);
+	right = gql_closed_field_type(record, pattern->nodes[1].name);
+	if ((!left && !right) || (left && right))
+		return false;
+	node = left ? left : right;
+	inherited = left ? 0 : 1;
+	if (node->family != GQL_TYPED_NODE || !node->open ||
+		!same_name(pattern->nodes[inherited].name, model->nodes[inherited].name) ||
+		gql_closed_field_type(record, model->nodes[1 - inherited].name) ||
+		!gql_returns_working_table(&sites->composite) ||
+		sites->composite.result != sites->projection.input.table ||
+		list_length(sites->composite.result->element->fields) != 2)
+		return false;
+	node = gql_closed_field_type(sites->composite.result->element, model->nodes[1 - inherited].name);
+	edge = gql_closed_field_type(sites->composite.result->element, model->edges[0].name);
+	return node && node->family == GQL_TYPED_NODE && !node->nullable &&
+		edge && edge->family == GQL_TYPED_EDGE && !edge->nullable;
+}
+
 static void
 bind_exists_unit_occurrence_input(const GqlExistsRun *run, GqlQuery *child,
 								  const GqlQuery *representative)
@@ -44298,10 +44368,7 @@ bind_exists_unit_occurrence_input(const GqlExistsRun *run, GqlQuery *child,
 	/* The stored scope comes from collection, before dispatch selected
 	 * the representatives. Unplanned children have no runtime scope. */
 	if (!exists_unit_occurrence_return(child) || !exists_unit_occurrence_return(representative) ||
-		representative->ambient_query != run->ambient_query ||
-		representative->ambient_pattern_end != run->ambient_pattern_end ||
-		(child->ambient_query && (child->ambient_query != run->ambient_query ||
-								  child->ambient_pattern_end != run->ambient_pattern_end)) ||
+		!exists_occurrence_ambient_scope(run, child, representative) ||
 		child->program_input.record)
 		return;
 	record = gql_composite_output_record(representative);
@@ -44329,6 +44396,7 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 		GqlExpr		projection;
 		const GqlExpr *lexical_projection = NULL;
 		bool		scalar_heading = false;
+		bool		lexical_star = false;
 
 		if (child->sites || !representative->sites ||
 			!gql_unit_child_input(&representative->program_input))
@@ -44349,6 +44417,8 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 			lexical_projection = &projection;
 		else if (exists_unit_heading(child, &representative->program_input))
 			scalar_heading = true;
+		else if (exists_occurrence_star(run, child, representative))
+			lexical_star = true;
 		else if (!exists_occurrence_shorthand(child, representative))
 			continue;
 
@@ -44370,7 +44440,7 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 				}
 			}
 		}
-		resolve_working_types(child, &unit, lexical_projection);
+		resolve_working_types(child, &unit, lexical_projection, lexical_star);
 	}
 }
 
@@ -48973,7 +49043,7 @@ gql_linear_prefix(const GqlQuery *query, const GqlWorkingTypes *input, int end_p
  * when MATCH, filtering or pagination produces no records. SELECT
  * publishes its final RETURN heading, independent of its SQL layout. */
 static void
-resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *lexical_projection)
+resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *lexical_projection, bool lexical_star)
 {
 	const List *visible_groups = plan->visible_group_results;
 	List	   *physical = query->projections;
@@ -49033,7 +49103,7 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *
 	projection->input = primitive->input;
 	if (query->grouping == GQL_GROUP_NONE && !query->yield_projection)
 		sites->return_row = amended_row_types(&projection->input);
-	star = returns_input_heading(query, &projection->input);
+	star = lexical_star || returns_input_heading(query, &projection->input);
 	/* §19.4 SR 2. Both the witness shortcut and the materialized
 	 * shorthand have one system-named Boolean result. */
 	if (query->exists_graph_pattern || (query->ambient_query && query->implicit_exists_result))
@@ -49479,7 +49549,7 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 		}
 	}
 	if (plan->request_semantics)
-		resolve_working_types(query, plan, NULL);
+		resolve_working_types(query, plan, NULL, false);
 	if (query->nmatch_clauses != 0)
 		resolve_chained_match_where(query, &bindings, plan, graphid, parameters);
 	else if (query->where != NULL)
