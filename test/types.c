@@ -8792,10 +8792,16 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 	if (!type)
 		return false;
 	VERIFY(type->nullable);
-	if (strcmp(expected, "IV011") == 0)
+	if (strcmp(expected, "IV011") == 0 || strcmp(expected, "IV011 | DECIMAL(131072,0)") == 0)
 	{
-		VERIFY(type->family == GQL_TYPED_ANY && !type->open && list_length(type->members) == 4);
-		VERIFY(gql_type_precedence(type, gql_scalar_property_type()) == 0);
+		GqlValueType *domain = gql_scalar_property_type();
+
+		if (strcmp(expected, "IV011") != 0)
+			domain = gql_union_type(list_make2(domain,
+											 gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 0, true)));
+		VERIFY(type->family == GQL_TYPED_ANY && !type->open &&
+			   list_length(type->members) == list_length(domain->members));
+		VERIFY(gql_type_precedence(type, domain) == 0);
 	}
 	else if (strcmp(expected, "STRING(12)") == 0)
 	{

@@ -6227,7 +6227,14 @@ BEGIN
         ('comparison_null_open','(NULL) = CASE WHEN FALSE THEN (NULL) END','',0),
         ('comparison_null_open','(NULL) = COALESCE((NULL),NULL)','',0),
         ('comparison_null_open',$q$(NULL) = NULLIF((NULL),'ant')$q$,'',0),
-        ('comparison_null_open','(NULL) = CASE WHEN TRUE THEN n.amount ELSE 17 END','',0),
+        ('comparison_null_open','(NULL) = CASE WHEN TRUE THEN n.amount ELSE 17 END','IV011 | DECIMAL(131072,0)',1),
+        ('comparison_null_open',$q$COALESCE(n.word,'fallback') = (NULL)$q$,'IV011',1),
+        ('comparison_null_open',$q$(NULL) < CASE WHEN FALSE THEN 'fallback' ELSE (n.word) END$q$,'IV011',1),
+        ('comparison_null_open','(NULL) = CASE WHEN TRUE THEN n.word END','IV011',1),
+        ('comparison_null_open',$q$NULL = CASE TRUE WHEN FALSE THEN n.word ELSE 'fallback' END$q$,'IV011',1),
+        ('comparison_null_open','(NULL) = NULLIF(n.word,(NULL))','IV011',1),
+        ('comparison_null_closed','(NULL) = NULLIF(n.word,(NULL))','STRING(12)',1),
+        ('comparison_null_closed','(NULL) = COALESCE(n.word,CAST(NULL AS STRING(12)))','STRING(12)',1),
         ('comparison_null_open','CAST(NULL AS INT8) = (NULL)','INT8',2),
         ('comparison_null_open','(NULL) = CAST(NULL AS DECIMAL(9,4))','DECIMAL(9,4)',2),
         ('comparison_null_open','CAST(NULL AS STRING(12)) = (NULL)','STRING(12)',2),
@@ -6246,6 +6253,27 @@ BEGIN
             ASSERT NOT EXISTS (SELECT FROM gql.request('USE '||fixture.graph||' '||q) t(v boolean)),q;
         END LOOP;
     END LOOP;
+
+    -- §20.7 SR 2 g). The same declaration passes through a result
+    -- choice when it is the selector or a comparison WHEN operand.
+    FOR fixture IN SELECT * FROM (VALUES
+        ($q$CASE NULL WHEN COALESCE(n.word,'fallback') THEN TRUE ELSE FALSE END$q$,1),
+        ($q$CASE COALESCE(n.word,'fallback') WHEN = (NULL) THEN TRUE ELSE FALSE END$q$,1),
+        ($q$CASE NULL WHEN COALESCE(n.word,'fallback') THEN TRUE WHEN n.word THEN TRUE ELSE FALSE END$q$,1),
+        ($q$CASE NULL WHEN COALESCE(n.word,'fallback') THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END$q$,2)
+    ) cases(expression,checked) LOOP
+        FOREACH pattern IN ARRAY ARRAY['Probe','AbsentProbe'] LOOP
+            q := format('MATCH (n:%s) RETURN %s AS v',pattern,fixture.expression);
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'IV011',fixture.checked),q;
+            ASSERT (SELECT count(*) = CASE WHEN pattern='Probe' THEN 1 ELSE 0 END
+                           AND count(*) FILTER (WHERE v IS FALSE) = count(*)
+                    FROM gql.request('USE comparison_null_open '||q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    q := $q$MATCH (n:Probe) RETURN
+            CASE NULL WHEN COALESCE(n.word,'fallback') THEN TRUE WHEN 'ant' THEN TRUE ELSE FALSE END AS v$q$;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'',0),q;
+    ASSERT (SELECT v IS FALSE FROM gql.request('USE comparison_null_open '||q) t(v boolean)),q;
 
     -- §§20.9 and 21.2 SR 67. A reduction can supply the type even
     -- when there is no row or no material value to reduce.

@@ -14104,17 +14104,11 @@ flag_field_family(GqlSortScope scope, const GqlExpr *ref)
 	return shape.family;
 }
 
-/* §21.2 SR 67. Parentheses preserve the literal. Whether NULL takes
- * the nullable IV011 context or defaults to nullable Boolean (ID085),
- * its declared type has pairs that are incomparable with IV011.
- * Use this fact only for an operand proven to be an open property. */
 static bool
-flag_contextual_property_null(const GqlScalarExpr *property, const GqlScalarExpr *literal,
-							  GqlSortScope scope)
+flag_contextual_null(const GqlScalarExpr *literal)
 {
 	return case_literal_family(literal) == GQL_TYPED_NULL &&
-		scalar_direct_property_source(literal) &&
-		flag_ambient_property_operand(property, scope);
+		scalar_direct_property_source(literal);
 }
 
 static bool
@@ -14128,14 +14122,19 @@ incompatible_comparison_types(const GqlParser *parser, const GqlScalarExpr *a,
 	GqlComparisonShape left = {0};
 	GqlComparisonShape right = {0};
 
-	if (ambient_open && (flag_contextual_property_null(a, b, scope) ||
-						 flag_contextual_property_null(b, a, scope)))
+	if ((flag_contextual_null(b) && flag_ambient_property_operand(a, scope)) ||
+		(flag_contextual_null(a) && flag_ambient_property_operand(b, scope)))
 		return true;
 	/* Compare declared alternatives even when all selected values
 	 * happen to agree. An unresolved operand supplies no type evidence. */
 	flag_shape_add(&left, a, scope, NULL);
 	flag_shape_add(&right, b, scope, NULL);
-	incompatible = flag_merge_shapes(scope, &left, &right);
+	/* §21.2 SR 67. A bare NULL against known heterogeneous results
+	 * also has incomparable declared pairs. This holds for the
+	 * contextual domain and for the nullable Boolean default. */
+	incompatible = (left.family == GQL_TYPED_ANY && flag_contextual_null(b)) ||
+		(right.family == GQL_TYPED_ANY && flag_contextual_null(a)) ||
+		flag_merge_shapes(scope, &left, &right);
 	if (shapes)
 		hash_destroy(shapes);
 	if (cache)

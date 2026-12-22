@@ -5769,6 +5769,57 @@ factor_bounds(const GqlScalarExpr *expr)
 
 #include "projected_field_type.h"
 
+/* §§20.7, 22.18 and 22.19. Use the same combination for the result
+ * heading and for a comparison whose other operand is a NULL literal. */
+static GqlValueType *
+choice_result_descriptor(const GqlScalarExpr *expr, List *types)
+{
+	ListCell   *cell;
+	bool		all_nullable = true;
+	bool		any_nullable = expr->coalesce_removed_null;
+	GqlValueType *type;
+
+	foreach(cell, types)
+	{
+		const GqlValueType *arm = lfirst(cell);
+
+		all_nullable &= arm->nullable;
+		any_nullable |= arm->nullable;
+	}
+	if (expr->kind == GQL_SCALAR_COALESCE && expr->request_semantics && expr->continues_conditional)
+	{
+		int			prefix;
+		GqlValueType *target;
+
+		type = gql_coalesce_type(types, &prefix, &target);
+	}
+	else
+		type = gql_combine_types(types, GQL_COMBINE_CLOSED);
+	if (expr->default_null_type && type->family == GQL_TYPED_NULL)
+		return gql_null_static_type();
+	if (expr->kind != GQL_SCALAR_COALESCE)
+		return type;
+	/* Even a bare NULL contributes to the nullability of the CASE
+	 * result expressions in a statically combined COALESCE. */
+	if (expr->request_semantics &&
+		(type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING ||
+		 gql_is_numeric_family(type->family)))
+		return gql_type_variant(type, any_nullable);
+	return gql_type_variant(type, all_nullable);
+}
+
+static GqlValueType *
+nullif_result_descriptor(const GqlScalarExpr *expr, GqlValueType *type)
+{
+	if (expr->default_null_type && type->family == GQL_TYPED_NULL)
+		return gql_null_static_type();
+	/* §20.7 SR 1b, 5. The one material result still combines at
+	 * general exact precision (§22.19 SR 4d, IL011). */
+	if (expr->request_semantics && type->family == GQL_TYPED_DEC)
+		return gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, type->scale, true);
+	return gql_type_variant(type, true);
+}
+
 static GqlValueType *
 expression_descriptor(const GqlScalarExpr *expr)
 {
@@ -5883,41 +5934,14 @@ expression_descriptor(const GqlScalarExpr *expr)
 		List	   *types = NIL;
 		List	   *arms = choice_results(expr);
 		ListCell   *lc;
-		bool		all_nullable = true;
-		bool		any_nullable = expr->coalesce_removed_null;
 		GqlValueType *type;
 
 		foreach(lc, arms)
-		{
-			GqlValueType *arm = expression_descriptor(lfirst(lc));
-
-			all_nullable &= arm->nullable;
-			any_nullable |= arm->nullable;
-			types = lappend(types, arm);
-		}
-		if (expr->kind == GQL_SCALAR_COALESCE && expr->request_semantics &&
-			expr->continues_conditional)
-		{
-			int			prefix;
-			GqlValueType *target;
-
-			type = gql_coalesce_type(types, &prefix, &target);
-		}
-		else
-			type = gql_combine_types(types, GQL_COMBINE_CLOSED);
-		if (expr->default_null_type && type->family == GQL_TYPED_NULL)
-			return gql_null_static_type();
-		if (expr->kind != GQL_SCALAR_COALESCE)
-			return type;
-		/* §§20.7 SR 1 c/d and SR 5, 22.19 SR 5. Statically combined
-		 * Boolean, character and numeric choices take their nullability
-		 * from the CASE result expressions. Even a bare NULL argument
-		 * is a value expression with a nullable type (§21.2 SR 67). */
-		if (expr->request_semantics &&
-			(type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING ||
-			 gql_is_numeric_family(type->family)))
-			return gql_type_variant(type, any_nullable);
-		return gql_type_variant(type, all_nullable);
+			types = lappend(types, expression_descriptor(lfirst(lc)));
+		type = choice_result_descriptor(expr, types);
+		list_free(types);
+		list_free(arms);
+		return type;
 	}
 	if (expr->kind == GQL_SCALAR_NULLIF)
 	{
@@ -5927,13 +5951,7 @@ expression_descriptor(const GqlScalarExpr *expr)
 		GqlValueType *type = left->kind == GQL_SCALAR_LITERAL && left->value.comparison_null_type ?
 			gql_value_type(GQL_TYPED_NULL, true) : expression_descriptor(left);
 
-		if (expr->default_null_type && type->family == GQL_TYPED_NULL)
-			return gql_null_static_type();
-		/* §20.7 SR 1b, 5. Even the one material arm combines
-		 * at general exact precision (§22.19 SR 4d, IL011). */
-		if (expr->request_semantics && type->family == GQL_TYPED_DEC)
-			return gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, type->scale, true);
-		return gql_type_variant(type, true);
+		return nullif_result_descriptor(expr, type);
 	}
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->map_property)
 		return gql_scalar_property_type();
@@ -6705,6 +6723,15 @@ comparison_general_string_input(const GqlScalarExpr *expr)
 	return type->family == GQL_TYPED_STRING && type->bounds.kind == GQL_BOUND_NONE;
 }
 
+static bool
+comparison_inference_source(const GqlScalarExpr *expr)
+{
+	/* Removing a NULL-valued argument cannot establish its declaration. */
+	return !expr->default_null_type && !expr->inlined_let && !expr->value_subquery &&
+		!expr->declared_type && !expr->object_family && !expr->assignment_test &&
+		!expr->assignment_bounds && !expr->coalesce_removed_unresolved_null;
+}
+
 /* Find a scalar declaration fixed in the expression. The dyadic result
  * depends on both operands' declarations (§20.21 SR 1), even when one
  * has a NULL value. Do not use the runtime carrier of an open input. */
@@ -6718,8 +6745,7 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 	 * parameter supplies its PVT from the request's declared carrier. */
 	for (;;)
 	{
-		if (expr->default_null_type || expr->inlined_let || expr->value_subquery || expr->declared_type ||
-			expr->object_family || expr->assignment_test || expr->assignment_bounds)
+		if (!comparison_inference_source(expr))
 			return NULL;
 		/* §20.21 SR 2. A monadic sign preserves the primary's numeric
 		 * declaration, including the bounds and scale of a known peer. */
@@ -6844,12 +6870,37 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		expr : NULL;
 }
 
+static bool
+comparison_known_scalar_type(const GqlValueType *type)
+{
+	if (!type)
+		return false;
+	if (type->family == GQL_TYPED_ANY && !type->open && type->members)
+	{
+		ListCell   *cell;
+
+		/* Normalized closed unions contain static members. */
+		foreach(cell, type->members)
+		{
+			const GqlValueType *member = lfirst(cell);
+
+			if (member->family != GQL_TYPED_BOOL && member->family != GQL_TYPED_STRING &&
+				!(gql_is_numeric_family(member->family) && member->scale >= 0))
+				return false;
+		}
+		return true;
+	}
+	return type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING ||
+		(gql_is_numeric_family(type->family) && type->scale >= 0);
+}
+
 static GqlValueType *
 comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 {
 	const GqlScalarExpr *declared;
 	GqlValueType *type;
 
+	check_stack_depth();
 	if (expr->comparison_reference_family)
 		return gql_value_type(expr->comparison_reference_family, true);
 	if (expr->kind == GQL_SCALAR_LITERAL && expr->value.bound_parameter && expr->value.bound_reference)
@@ -6864,14 +6915,49 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 			closed_comparison_property(bindings, expr->property_graph,
 									   expr->property_name, expr->property_node);
 	declared = comparison_declared_scalar(expr, false);
-	if (!declared)
+	if (declared)
+	{
+		type = comparison_scalar_descriptor(declared);
+		if (comparison_known_scalar_type(type))
+			return type;
+	}
+	if (!comparison_inference_source(expr))
 		return NULL;
-	type = comparison_scalar_descriptor(declared);
-	/* A numeric peer supplies its declaration only when the scale
-	 * and bounds are already known, independently of its value. */
-	if (type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING ||
-		(gql_is_numeric_family(type->family) && type->scale >= 0))
+	if (expr->kind == GQL_SCALAR_NULLIF && !scalar_has_comparison_null_literal(expr->left))
+	{
+		type = comparison_context_type(bindings, expr->left);
+		return comparison_known_scalar_type(type) ? nullif_result_descriptor(expr, type) : NULL;
+	}
+	/* IV011 is a known closed scalar domain even while its carrier is
+	 * dynamic. A choice can propagate it when each result arm has a
+	 * proven declaration. Unresolved operands contribute no context. */
+	if (is_choice(expr))
+	{
+		List	   *results = choice_results(expr);
+		List	   *types = NIL;
+		ListCell   *cell;
+		bool		has_context = false;
+
+		foreach(cell, results)
+		{
+			const GqlScalarExpr *arm = lfirst(cell);
+
+			if (!arm || (scalar_has_comparison_null_literal(arm) && !arm->value.comparison_null_type))
+				type = gql_value_type(GQL_TYPED_NULL, true);
+			else
+			{
+				type = comparison_context_type(bindings, arm);
+				if (!comparison_known_scalar_type(type))
+					break;
+				has_context = true;
+			}
+			types = lappend(types, type);
+		}
+		type = !cell && has_context ? choice_result_descriptor(expr, types) : NULL;
+		list_free(types);
+		list_free(results);
 		return type;
+	}
 	return NULL;
 }
 
@@ -6923,9 +7009,8 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 	if (scalar_comparison_null(test->right))
 		return true;
 	peer = comparison_context_type(bindings, test->right);
-	if (!peer || (peer->family != GQL_TYPED_BOOL && peer->family != GQL_TYPED_STRING &&
-				  peer->family != GQL_TYPED_NODE && peer->family != GQL_TYPED_EDGE &&
-				  !(gql_is_numeric_family(peer->family) && peer->scale >= 0)))
+	if (!peer || (peer->family != GQL_TYPED_NODE && peer->family != GQL_TYPED_EDGE &&
+				  !comparison_known_scalar_type(peer)))
 		return false;
 	peer = gql_type_variant(peer, true);
 	if (*type)

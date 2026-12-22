@@ -1062,6 +1062,14 @@ BEGIN
         ('MATCH ()-[e:FlagArc]->() RETURN NULL = (COALESCE(e,e)).word AS v','= ',ARRAY[NULL::boolean]),
         (source||'RETURN n.word = UNKNOWN AS v','= ',ARRAY[NULL::boolean]),
         (source||'RETURN n.word = CAST(NULL AS STRING) AS v','= ',ARRAY[NULL::boolean]),
+        (source||$q$RETURN COALESCE(n.word,'ant') = NULL AS v$q$,'= ',ARRAY[NULL::boolean]),
+        (source||$q$RETURN (NULL) < CASE WHEN TRUE THEN n.word ELSE 'ant' END AS v$q$,'< ',ARRAY[NULL::boolean]),
+        (source||'RETURN NULLIF(n.word,(NULL)) <> (NULL) AS v','<> ',ARRAY[NULL::boolean]),
+        (source||$q$RETURN CASE NULL WHEN COALESCE(n.word,'ant') THEN TRUE ELSE FALSE END AS v$q$,
+         'COALESCE',ARRAY[false]),
+        (source||$q$RETURN CASE COALESCE(n.word,'ant') WHEN = (NULL) THEN TRUE ELSE FALSE END AS v$q$,
+         '= ',ARRAY[false]),
+        ($q$MATCH (n:AbsentFlagProbe) RETURN COALESCE(n.word,'ant') = (NULL) AS v$q$,'= ',ARRAY[]::boolean[]),
         ('MATCH (n:FlagBool) RETURN n.word = FALSE AS v','= ',ARRAY[false])
     ) AS cases(statement,marker,result) LOOP
         q := fixture.statement;
@@ -1086,8 +1094,9 @@ BEGIN
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
     END LOOP;
     q := source||'RETURN (CASE WHEN TRUE THEN 1 ELSE ''ant'' END) = NULL AS v';
-    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04') =
-           ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'),q;
+    expected := ARRAY[strpos(q,'= ')];
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04') = expected,q;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') = expected,q;
 
     -- §24.3. NULL in implicit comparisons adds no GA04 flag.
     q := source||'RETURN NULLIF(n.word,(NULL)) IS NOT NULL AS v';
