@@ -7883,7 +7883,16 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 	}
 	else
 		comparison = ((const GqlExpr *) linitial(query->projections))->compound;
-	if (comparison && comparison->kind == GQL_SCALAR_SIMPLE_CASE)
+	if (comparison && comparison->kind == GQL_SCALAR_IS_TEST &&
+		comparison->left->kind == GQL_SCALAR_NULLIF)
+	{
+		checked = 0;
+		for (comparison = comparison->left; comparison->kind == GQL_SCALAR_NULLIF;
+			 comparison = comparison->left)
+			checked += check_comparison_null_operand(comparison->right, NULL, expected);
+		checked += check_comparison_null_operand(comparison, NULL, expected);
+	}
+	else if (comparison && comparison->kind == GQL_SCALAR_SIMPLE_CASE)
 	{
 		const GqlScalarExpr *arm = comparison->right;
 
