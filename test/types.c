@@ -3445,7 +3445,28 @@ check_parameter_sites(void)
 				VERIFY(field->bounds.kind == GQL_BOUND_SIGNED && field->bounds.upper == inputs[i].signed_width);
 		}
 	}
+	/* §20.24 SR 1 and GR 1 c. The current heading becomes
+	 * nullable when the length is a typed NULL and the source is material. */
 	entry->value = (GqlValue) {.string_scalar = string};
+	{
+		GqlBoundParameter *length = hash_search(parameters, "len", HASH_ENTER, NULL);
+		const char *gql = "RETURN $p AS src,LEFT($p,$len) AS cut,RIGHT($p,$len) AS tail";
+
+		for (int i = 0; i < 2; i++)
+		{
+			bool		null_length = i != 0;
+			GqlQuery   *query;
+
+			length->value = (GqlValue) {.bound_type = INT4OID, .bound_value = Int32GetDatum(1),
+									   .bound_isnull = null_length};
+			query = gql_parse_query(gql, NULL, parameters, &root);
+			VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+			check_linear_sites(query);
+			checked_result_field(query, "src", GQL_TYPED_STRING, false, -1);
+			checked_result_field(query, "cut", GQL_TYPED_STRING, null_length, -1);
+			checked_result_field(query, "tail", GQL_TYPED_STRING, null_length, -1);
+		}
+	}
 	entry = hash_search(parameters, "plain", HASH_ENTER, NULL);
 	entry->value = (GqlValue) {.string_scalar = gql_pack_property_scalar(&plain)};
 	entry = hash_search(parameters, "missing", HASH_ENTER, NULL);
