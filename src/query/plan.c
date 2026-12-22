@@ -9142,6 +9142,8 @@ compact_exists_scalar_runs(GqlScalarExpr *expr, GqlExistsDispatch mode, const Gq
 				GqlExistsRun *run = palloc_object(GqlExistsRun);
 
 				*run = probes;
+				run->ambient_query = ambient->query;
+				run->ambient_pattern_end = ambient->pattern_end;
 				run->selects_arm = !same_result;
 				first_probe->reference->exists_run = run;
 				runs |= same_result ? GQL_EXISTS_RUN_STABLE : GQL_EXISTS_RUN_INDEXED;
@@ -43986,6 +43988,18 @@ exists_unit_occurrence_return(const GqlQuery *child)
 		list_length(child->projections) == 1;
 }
 
+/* §14.1 SR 2. A shared unit RETURN can declare the outgoing record
+ * before its separate result table and column declarations are known. */
+const GqlValueType *
+gql_composite_output_record(const GqlQuery *query)
+{
+	if (query->sites)
+		return query->sites->composite.output.record;
+	if (exists_unit_occurrence_return(query) && gql_unit_child_input(&query->program_input))
+		return query->program_input.record;
+	return NULL;
+}
+
 static bool
 exists_raw_return_property(const GqlExpr *expr)
 {
@@ -44000,7 +44014,7 @@ static bool
 exists_inherited_property_projection(const GqlQuery *child, const GqlQuery *representative,
 									 GqlExpr *projection)
 {
-	const GqlValueType *record = representative->program_input.record;
+	const GqlValueType *record;
 	const GqlValueType *owner;
 	const GqlExpr *item;
 	const GqlExpr *resolved;
@@ -44008,6 +44022,9 @@ exists_inherited_property_projection(const GqlQuery *child, const GqlQuery *repr
 	if (!exists_unit_occurrence_return(child) || !exists_unit_occurrence_return(representative) ||
 		!representative->working_graph.typed_properties)
 		return false;
+	record = gql_composite_output_record(child);
+	if (!record)
+		record = gql_composite_output_record(representative);
 	item = linitial(child->projections);
 	if (!exists_raw_return_property(item) || OidIsValid(item->type) ||
 		!item->alias || !item->variable || !item->property || gql_closed_field_type(record, item->alias))
@@ -44187,6 +44204,29 @@ exists_occurrence_shorthand(const GqlQuery *child, const GqlQuery *representativ
 }
 
 static void
+bind_exists_unit_occurrence_input(const GqlExistsRun *run, GqlQuery *child,
+								  const GqlQuery *representative)
+{
+	const GqlValueType *record;
+	const GqlExpr *item;
+
+	/* The stored scope comes from collection, before dispatch selected
+	 * the representatives. Unplanned children have no runtime scope. */
+	if (!exists_unit_occurrence_return(child) || !exists_unit_occurrence_return(representative) ||
+		representative->ambient_query != run->ambient_query ||
+		representative->ambient_pattern_end != run->ambient_pattern_end ||
+		(child->ambient_query && (child->ambient_query != run->ambient_query ||
+								  child->ambient_pattern_end != run->ambient_pattern_end)) ||
+		child->program_input.record)
+		return;
+	record = gql_composite_output_record(representative);
+	item = linitial(child->projections);
+	if (record == representative->program_input.record &&
+		item->alias && !gql_closed_field_type(record, item->alias))
+		child->program_input = representative->program_input;
+}
+
+static void
 bind_exists_occurrence_sites(const GqlExistsRun *run)
 {
 	const GqlQueryPlan unit = {.request_semantics = true};
@@ -44202,32 +44242,36 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 		const GqlQuery *representative = probe->expr->exists_match;
 		uint32		family;
 		GqlExpr		projection;
+		const GqlExpr *lexical_projection = NULL;
+		bool		scalar_heading = false;
 
 		if (child->sites || !representative->sites ||
 			!gql_unit_child_input(&representative->program_input))
 			continue;
+		bind_exists_unit_occurrence_input(run, child, representative);
 		/* Build the child's result from its own projection and the
 		 * immutable declaration of the common incoming scope. */
 		family = exists_occurrence_element_family(child, representative);
 		if (family)
 		{
 			const GqlExpr *item = linitial(child->projections);
-			GqlExpr		binding = {.kind = GQL_EXPR_ELEMENT_REFERENCE, .variable = item->variable,
-				.element_node = family == GQL_TYPED_NODE};
 
-			child->program_input = representative->program_input;
-			resolve_working_types(child, &unit, &binding);
+			projection = (GqlExpr) {.kind = GQL_EXPR_ELEMENT_REFERENCE, .variable = item->variable,
+				.element_node = family == GQL_TYPED_NODE};
+			lexical_projection = &projection;
 		}
 		else if (exists_inherited_property_projection(child, representative, &projection))
-		{
-			child->program_input = representative->program_input;
-			resolve_working_types(child, &unit, &projection);
-		}
+			lexical_projection = &projection;
 		else if (exists_unit_heading(child, &representative->program_input))
+			scalar_heading = true;
+		else if (!exists_occurrence_shorthand(child, representative))
+			continue;
+
+		child->program_input = representative->program_input;
+		if (scalar_heading)
 		{
 			ListCell   *cell;
 
-			child->program_input = representative->program_input;
 			foreach(cell, child->projections)
 			{
 				GqlExpr    *item = lfirst(cell);
@@ -44240,13 +44284,8 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 					resolve_unit_scalar(child, &bindings, item);
 				}
 			}
-			resolve_working_types(child, &unit, NULL);
 		}
-		else if (exists_occurrence_shorthand(child, representative))
-		{
-			child->program_input = representative->program_input;
-			resolve_working_types(child, &unit, NULL);
-		}
+		resolve_working_types(child, &unit, lexical_projection);
 	}
 }
 

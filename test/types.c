@@ -7300,6 +7300,7 @@ pg_gql_test_shared_exists_projection_sites(PG_FUNCTION_ARGS)
 	bool		nullable = PG_GETARG_BOOL(2);
 	int			matches = PG_GETARG_INT32(3);
 	int			expected_sites = PG_GETARG_INT32(4);
+	bool		shared_record = PG_GETARG_BOOL(5);
 	GqlGraphRef working;
 	GqlQuery   *query;
 	GqlExpr    *result;
@@ -7322,16 +7323,27 @@ pg_gql_test_shared_exists_projection_sites(PG_FUNCTION_ARGS)
 	{
 		const GqlExpr *probe = lfirst(cell);
 		const GqlExpr *control = list_nth(controls, foreach_current_index(cell) % 2);
-		const GqlQuerySites *sites = probe->exists_match->sites;
+		const GqlQuery *child = probe->exists_match;
+		const GqlQuerySites *sites = child->sites;
 		const GqlQuerySites *expected = control->exists_match->sites;
-		const GqlExpr *projection = linitial(probe->exists_match->projections);
+		const GqlExpr *projection = linitial(child->projections);
+		const GqlValueType *record = gql_composite_output_record(child);
+		const GqlValueType *expected_record = gql_composite_output_record(control->exists_match);
 		const GqlValueType *expected_type;
 		const GqlValueType *binding;
 
-		VERIFY(expected && !control->exists_run);
+		VERIFY(expected && expected_record && !control->exists_run);
 		if (!sites)
 		{
 			VERIFY(projection->kind == GQL_EXPR_PROPERTY);
+			if (shared_record)
+			{
+				VERIFY(record && record == child->program_input.record);
+				VERIFY(gql_unit_child_input(&child->program_input));
+				VERIFY(!gql_type_precedence(record, expected_record));
+			}
+			else
+				VERIFY(!record && !child->program_input.record);
 			continue;
 		}
 		present++;
@@ -7358,7 +7370,7 @@ pg_gql_test_shared_exists_projection_sites(PG_FUNCTION_ARGS)
 		else
 			VERIFY(!gql_type_precedence(binding, expected_type));
 		VERIFY(sites->composite.output.record == sites->composite.input.record);
-		VERIFY(!gql_type_precedence(sites->composite.output.record, expected->composite.output.record));
+		VERIFY(record == sites->composite.output.record && !gql_type_precedence(record, expected_record));
 		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
 	}
 	VERIFY(present == expected_sites);
