@@ -183,4 +183,135 @@ pggql_client_status(const PGconn *conn, PGresult *result, bool commit)
 	return status;
 }
 
+#ifndef __FRAMAC__
+/* One caller-owned status slot for the current session on a synchronous
+ * connection. Keep the slot alongside the connection and start each
+ * operation with pggql_client_session_begin before sending it. */
+typedef struct PggqlClientSession
+{
+	char		code[6];
+	char		description[128];	/* English descriptions in the shipped wire profile. */
+	bool		pending;
+} PggqlClientSession;
+
+static inline void
+pggql_client_session_reset(PggqlClientSession *session)
+{
+	session->code[0] = '\0';
+	session->description[0] = '\0';
+	session->pending = false;
+}
+
+static inline void
+pggql_client_session_begin(PggqlClientSession *session)
+{
+	pggql_client_session_reset(session);
+	session->pending = true;
+}
+
+static inline void
+pggql_client_session_store(PggqlClientSession *session, const char *code, const char *description)
+{
+	size_t		length = strlen(description);
+
+	if (strlen(code) == sizeof(session->code) - 1 &&
+		strspn(code, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") == sizeof(session->code) - 1 &&
+		length > 0 && length < sizeof(session->description))
+	{
+		memcpy(session->code, code, sizeof(session->code));
+		memcpy(session->description, description, length + 1);
+	}
+}
+
+/* Forward notices from the caller's receiver before it returns. Only the
+ * terminal completion notice can supply a successful request status. */
+static inline void
+pggql_client_session_notice(PggqlClientSession *session, const PGresult *notice)
+{
+	static const char table[] = "Result: binding table\n";
+	static const char empty_table[] = "Result: empty binding table\n";
+	static const char omitted[] = "Result: omitted\n";
+	static const char status_prefix[] = "\nStatus: ";
+	const char *severity;
+	const char *message;
+	const char *code;
+	const char *detail;
+	const char *status;
+
+	if (!session->pending || PQresultStatus(notice) != PGRES_NONFATAL_ERROR)
+		return;
+	severity = PQresultErrorField(notice, PG_DIAG_SEVERITY_NONLOCALIZED);
+	message = PQresultErrorField(notice, PG_DIAG_MESSAGE_PRIMARY);
+	if (!severity || strcmp(severity, "NOTICE") != 0 ||
+		!message || strcmp(message, "GQL request completion") != 0)
+		return;
+	code = PQresultErrorField(notice, PG_DIAG_SQLSTATE);
+	detail = PQresultErrorField(notice, PG_DIAG_MESSAGE_DETAIL);
+	if (!code || strlen(code) != sizeof(session->code) - 1 ||
+		code[0] != '0' || code[1] < '0' || code[1] > '2' ||
+		!detail ||
+		(strncmp(detail, table, sizeof(table) - 1) != 0 &&
+		 strncmp(detail, empty_table, sizeof(empty_table) - 1) != 0 &&
+		 strncmp(detail, omitted, sizeof(omitted) - 1) != 0))
+		return;
+	status = strchr(detail, '\n');
+	if (!status || strncmp(status, status_prefix, sizeof(status_prefix) - 1) != 0)
+		return;
+	status += sizeof(status_prefix) - 1;
+	if (strncmp(status, code[1] == '1' ? "warn: " : "note: ", sizeof("note: ") - 1) == 0)
+		pggql_client_session_store(session, code, status);
+}
+
+/* Finish after draining the same operation, before clearing its PGresult.
+ * A failed SQL operation discards a completion notice from an earlier
+ * result. Keep the raw host result available to its existing owner. */
+static inline void
+pggql_client_session_finish(PggqlClientSession *session, const PGconn *conn, PGresult *result, bool commit)
+{
+	static const char prefix[] = "Status: ";
+	PggqlClientStatus mapped;
+	ExecStatusType kind;
+	const char *severity;
+	const char *code;
+	const char *detail;
+
+	if (!session->pending)
+		return;
+	session->pending = false;
+	mapped = pggql_client_status(conn, result, commit);
+	kind = result ? PQresultStatus(result) : PGRES_FATAL_ERROR;
+	if (!commit && (kind == PGRES_COMMAND_OK || kind == PGRES_TUPLES_OK))
+		return;
+
+	pggql_client_session_reset(session);
+	if (mapped.code)
+	{
+		pggql_client_session_store(session, mapped.code, mapped.description);
+		return;
+	}
+	if (commit || !result || kind != PGRES_FATAL_ERROR)
+		return;
+	severity = PQresultErrorField(result, PG_DIAG_SEVERITY_NONLOCALIZED);
+	code = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+	detail = PQresultErrorField(result, PG_DIAG_MESSAGE_DETAIL);
+	if (severity && strcmp(severity, "ERROR") == 0 && code &&
+		detail && strncmp(detail, "Status: error: ", sizeof("Status: error: ") - 1) == 0)
+		pggql_client_session_store(session, code, detail + sizeof(prefix) - 1);
+}
+
+/* The view remains valid until the caller begins or resets this slot. */
+static inline PggqlClientStatus
+pggql_client_session_status(const PggqlClientSession *session)
+{
+	PggqlClientStatus status = {NULL, NULL};
+
+	if (!session->pending && session->code[0] != '\0')
+	{
+		status.code = session->code;
+		status.description = session->description;
+	}
+	return status;
+}
+#endif
+
 #endif
