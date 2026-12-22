@@ -547,6 +547,78 @@ BEGIN
     PERFORM gql.request(format('DROP GRAPH `%s` DROP GRAPH `%s` SESSION CLOSE',mapped,peer));
 END $graph_primary_identity$;
 
+-- §5.3.3 D2. Independent graphs can reuse local identifiers, labels
+-- and property names. Each element retains its own metadata and owner.
+DO $contained_element_descriptors$
+DECLARE
+    mapped constant text := repeat('descriptor_owner_',5);
+    peer constant text := 'descriptor_peer';
+    target text;
+    storage name;
+    source_map gql.property_map;
+    edge_map gql.property_map;
+    target_map gql.property_map;
+    path text;
+    q text;
+    actual record;
+BEGIN
+    FOREACH target IN ARRAY ARRAY[mapped,peer] LOOP
+        q := format('CREATE GRAPH `%s` ANY',target);
+        ASSERT (SELECT array_agg(feature_id ORDER BY feature_id)=ARRAY['GC04','GG01'] FROM gql.flag(q)),q;
+        PERFORM gql.request(q);
+        SELECT storage_schema INTO STRICT storage FROM gql.graphs WHERE graph_name=target;
+        source_map := gql.pack_property_map(ARRAY['mark'],ARRAY[gql.pack_property_scalar(convert_to(target,'UTF8'))]);
+        edge_map := gql.pack_property_map(ARRAY['mark'],ARRAY[gql.pack_property_scalar(7)]);
+        target_map := gql.pack_property_map(ARRAY['mark'],ARRAY[gql.pack_property_scalar(FALSE)]);
+        EXECUTE format('INSERT INTO %I._ids (id,kind) VALUES (''1'',''n''),(''2'',''n''),(''3'',''e'')',storage);
+        EXECUTE format('INSERT INTO %I.nodes (id,labels,properties)
+                            VALUES (''1'',ARRAY[''mark''],$1),(''2'',ARRAY[''mark''],$2)',storage)
+            USING source_map,target_map;
+        EXECUTE format('INSERT INTO %I.edges (id,source,target,label,properties,directed)
+                            VALUES (''3'',''1'',''2'',''mark'',$1,TRUE)',storage)
+            USING edge_map;
+    END LOOP;
+
+    SELECT storage_schema INTO STRICT storage FROM gql.graphs WHERE graph_name=mapped;
+    source_map := gql.pack_property_map(ARRAY['mark'],ARRAY[gql.pack_property_scalar(convert_to('updated','UTF8'))]);
+    edge_map := gql.pack_property_map(ARRAY['mark'],ARRAY[gql.pack_property_scalar(TRUE)]);
+    target_map := gql.pack_property_map(ARRAY[]::text[],ARRAY[]::gql.property_scalar[]);
+    EXECUTE format('UPDATE %I.nodes SET properties=$1 WHERE id=''1''',storage) USING source_map;
+    EXECUTE format('UPDATE %I.edges SET properties=$1 WHERE id=''3''',storage) USING edge_map;
+    EXECUTE format('UPDATE %I.nodes SET properties=$1 WHERE id=''2''',storage) USING target_map;
+
+    FOREACH target IN ARRAY ARRAY[mapped,peer] LOOP
+        PERFORM gql.request(format('SESSION SET GRAPH `%s`',target));
+        FOREACH path IN ARRAY ARRAY['(a:mark)-[e:mark]->(b:mark)','(b:mark)<-[e:mark]-(a:mark)'] LOOP
+            q := 'MATCH '||path||' RETURN a,e,b,a.mark AS av,e.mark AS ev,b.mark AS bv';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,target)),q;
+            SELECT * INTO STRICT actual FROM gql.request(q)
+                t(a gql.typed_node_value,e gql.typed_edge_value,b gql.typed_node_value,
+                  av gql.property_scalar,ev gql.property_scalar,bv gql.property_scalar);
+            ASSERT (actual.a).graph=target AND (actual.e).graph=target AND (actual.b).graph=target
+                AND (actual.a).id='1' AND (actual.e).id='3' AND (actual.b).id='2'
+                AND (actual.e).directed AND (actual.e).source=(actual.a).id AND (actual.e).target=(actual.b).id
+                AND (actual.a).labels=ARRAY['mark'] AND (actual.b).labels=ARRAY['mark'] AND (actual.e).label='mark';
+            ASSERT (gql.unpack_property_scalar(actual.av)).utf8 =
+                (gql.unpack_property_scalar(gql.get_property_scalar((actual.a).properties,'mark'))).utf8;
+            IF target=mapped THEN
+                ASSERT (gql.unpack_property_scalar(actual.av)).utf8=convert_to('updated','UTF8')
+                    AND (gql.unpack_property_scalar(actual.ev)).truth
+                    AND (gql.unpack_property_scalar(gql.get_property_scalar((actual.e).properties,'mark'))).truth
+                    AND actual.bv IS NULL AND gql.get_property_scalar((actual.b).properties,'mark') IS NULL;
+            ELSE
+                ASSERT (gql.unpack_property_scalar(actual.av)).utf8=convert_to(peer,'UTF8')
+                    AND (gql.unpack_property_scalar(actual.ev)).whole=7
+                    AND (gql.unpack_property_scalar(gql.get_property_scalar((actual.e).properties,'mark'))).whole=7
+                    AND (gql.unpack_property_scalar(actual.bv)).truth IS FALSE
+                    AND (gql.unpack_property_scalar(gql.get_property_scalar((actual.b).properties,'mark'))).truth IS FALSE;
+            END IF;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request(format('DROP GRAPH `%s` DROP GRAPH `%s` SESSION CLOSE',mapped,peer));
+END $contained_element_descriptors$;
+
 -- §4.17.2. A reentrant SQL trigger runs in the same transaction and
 -- therefore holds the same advisory locks as its enclosing request.
 BEGIN;
