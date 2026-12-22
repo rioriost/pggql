@@ -8964,6 +8964,50 @@ BEGIN
     ASSERT (SELECT count(*) = 2 AND bool_and(v) FROM gql.request(q) AS t(v boolean)),q;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $input_sort_null_sites$;
+
+-- §§16.17 SR 5 e), 20.21 SR 3 and 21.2 SR 67. Each input sort key
+-- must admit its signed primary before sorting any rows.
+DO $input_sort_signed_null$
+DECLARE
+    fixture record;
+    control record;
+    key text;
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH sort_null_sites');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('SortRow',2),('Absent',0)
+    ) AS inputs(label,row_count) LOOP
+        FOREACH key IN ARRAY ARRAY[
+            '-NULL','+(NULL)','-NULLIF(NULL,NULL)','1, -NULL','-UNKNOWN'
+        ] LOOP
+            q := format('MATCH (n:%s) ORDER BY %s RETURN TRUE AS v',fixture.label,key);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted a nonnumeric input sort key in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                    AND detail = 'Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+        FOR control IN SELECT * FROM (VALUES
+            ('NULL',ARRAY[]::text[]),('(-NULL) + 1e0',ARRAY[]::text[]),
+            ('-NULLIF(1,1)',ARRAY[]::text[]),
+            ('-CAST(NULL AS INTEGER)',ARRAY['GA05']),('+CAST(NULL AS FLOAT)',ARRAY['GA05'])
+        ) AS controls(expr,flags) LOOP
+            q := format('MATCH (n:%s) ORDER BY %s RETURN TRUE AS v',fixture.label,control.expr);
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
+                AND ARRAY(SELECT feature_id FROM gql.flag(q,'sort_null_sites') ORDER BY feature_id) = control.flags,q;
+            ASSERT (SELECT count(*)=fixture.row_count AND coalesce(bool_and(v),true)
+                FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $input_sort_signed_null$;
 ROLLBACK;
 
 -- §4.15.4 D16. Read the same material and null-extended parent
