@@ -6771,12 +6771,16 @@ comparison_general_string_input(const GqlScalarExpr *expr)
 }
 
 static bool
-comparison_general_string_choice(const GqlValueType *type)
+comparison_general_string_domain(const GqlValueType *type)
 {
 	ListCell   *cell;
 	bool		has_string = false;
 
-	if (!type || type->family != GQL_TYPED_ANY || !known_scalar_result(type))
+	if (!type)
+		return false;
+	if (type->family == GQL_TYPED_STRING)
+		return type->bounds.kind == GQL_BOUND_NONE;
+	if (type->family != GQL_TYPED_ANY || !known_scalar_result(type))
 		return false;
 	foreach(cell, type->members)
 	{
@@ -6967,16 +6971,16 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	}
 	if (!comparison_inference_source(expr))
 		return NULL;
-	if (character_result(expr) && conditional_operand(expr->left) &&
+	if (character_result(expr) && (conditional_operand(expr->left) || character_result(expr->left)) &&
 		expr->kind != GQL_SCALAR_CONCAT &&
 		(expr->kind != GQL_SCALAR_TRIM || expr->right == NULL))
 	{
-		/* §§4.14.4 and 20.24. A framed choice can have
-		 * a single character type even when other families remain
-		 * in its declaration. For a slice, keep the proof to
-		 * sources that already admit a null result. */
+		/* §§4.14.4 and 20.24. A framed choice can have a single
+		 * character type even with other families in its declaration.
+		 * Use that declaration through nested character functions.
+		 * A slice's source must already admit a null result. */
 		type = comparison_context_type(bindings, expr->left);
-		if (comparison_general_string_choice(type) &&
+		if (comparison_general_string_domain(type) &&
 			(expr->right == NULL || type->nullable))
 			return comparison_scalar_descriptor(expr);
 	}

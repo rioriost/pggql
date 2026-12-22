@@ -6843,7 +6843,10 @@ BEGIN
         ($q$UPPER(NULLIF(n.word,'other'))$q$,'ANT',NULL::text),
         ($q$LOWER(COALESCE(n.word,'BIRD'))$q$,'ant','bird'),
         ($q$TRIM(COALESCE(n.word,' fallback '))$q$,'ant','fallback'),
-        ($q$NORMALIZE(COALESCE(n.word,'é'),NFD)$q$,'ant',U&'e\0301')
+        ($q$NORMALIZE(COALESCE(n.word,'é'),NFD)$q$,'ant',U&'e\0301'),
+        ($q$UPPER(LEFT(COALESCE(n.word,'fallback'),2))$q$,'AN','FA'),
+        ($q$LEFT(UPPER(COALESCE(n.word,'fallback')),2)$q$,'AN','FA'),
+        ($q$TRIM(NORMALIZE(COALESCE(n.word,' é '),NFD))$q$,'ant',U&'e\0301')
     ) cases(peer,material,padded) LOOP
         FOREACH pattern IN ARRAY ARRAY['MATCH (n:Probe)','MATCH (n:AbsentProbe)',
                                        'OPTIONAL MATCH (n:AbsentProbe)'] LOOP
