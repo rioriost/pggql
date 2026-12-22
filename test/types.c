@@ -3873,6 +3873,24 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	checked_result_field(q, "s", GQL_TYPED_DEC, true, 1);
 	checked_result_field(q, "d", GQL_TYPED_DEC, true, 21);
 	checked_result_field(q, "f", GQL_TYPED_FLOAT, true, 10);
+	{
+		static const char *const counts[] = {
+			"RETURN COUNT(1) AS c,+COUNT(1) AS p,-COUNT(1) AS m",
+			"RETURN COUNT(NULL) AS c,+COUNT(NULL) AS p,-COUNT(NULL) AS m",
+			"MATCH (n:N) RETURN COUNT(n) AS c,+COUNT(n) AS p,-COUNT(n) AS m",
+			"OPTIONAL MATCH (n:Missing) RETURN COUNT(n) AS c,+COUNT(n) AS p,-COUNT(n) AS m",
+			"MATCH (n:Missing) RETURN COUNT(1) AS c,+COUNT(1) AS p,-COUNT(1) AS m"
+		};
+
+		for (int i = 0; i < lengthof(counts); i++)
+		{
+			q = fixed_result_query("ctx25", counts[i]);
+			t = checked_result_field(q, "c", GQL_TYPED_DEC, false, 0);
+			VERIFY(t->bounds.kind == GQL_BOUND_SIGNED && t->bounds.upper == 64);
+			VERIFY(!gql_type_precedence(t, checked_result_field(q, "p", GQL_TYPED_DEC, false, 0)));
+			VERIFY(!gql_type_precedence(t, checked_result_field(q, "m", GQL_TYPED_DEC, false, 0)));
+		}
+	}
 
 	/* §§20.22–20.24. Project the same expression through both string
 	 * carriers and a nullable source, then read an open property. */

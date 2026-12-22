@@ -5778,6 +5778,13 @@ expression_descriptor(const GqlScalarExpr *expr)
 	}
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->map_property)
 		return gql_scalar_property_type();
+	if (expr->kind == GQL_SCALAR_REFERENCE && gql_is_vertical_aggregate(expr->reference) &&
+		expr->reference->aggregate == GQL_AGG_COUNT && supported_numeric_type(expr->reference->type))
+	{
+		/* §20.9 SR 7 b and §20.21 SR 2. COUNT keeps its material
+		 * declaration when it becomes the primary of a numeric factor. */
+		return gql_projection_site_type(expr->reference, NULL, false);
+	}
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->unit_extremum &&
 		supported_numeric_type(expr->reference->type) &&
 		expr->reference->operand->kind == GQL_EXPR_COMPOUND)

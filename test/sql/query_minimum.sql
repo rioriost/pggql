@@ -1886,6 +1886,28 @@ BEGIN
         t(src gql.property_scalar,cut gql.property_scalar,tail gql.property_scalar));
 END $result_sites$;
 
+-- §20.21 SR 2. The signs retain the material declaration of COUNT
+-- while a null operand or padded element supplies the value zero.
+DO $signed_counts$
+DECLARE
+    sample record;
+    q text;
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        (''::text,'1',1,1),('', 'NULL',1,0),
+        ('MATCH (n:N) ','n',2,1),('OPTIONAL MATCH (n:Missing) ','n',1,0),
+        ('MATCH (n:Missing) ','1',0,0)
+    ) forms(prefix,operand,cardinality,expected) LOOP
+        q := sample.prefix || format('RETURN COUNT(%1$s) AS c,+COUNT(%1$s) AS p,-COUNT(%1$s) AS m',
+                                     sample.operand);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        ASSERT (SELECT count(*)=sample.cardinality AND (sample.cardinality=0 OR
+                       bool_and(c=sample.expected AND p=c AND m=-c))
+                FROM gql.request(q) t(c bigint,p bigint,m bigint)),q;
+    END LOOP;
+END $signed_counts$;
+
 -- §20.4 SR 3. A typed NULL keeps its parameter value type in a
 -- string operand. A plain SQL NULL uses the legacy host convention.
 DO $parameter_null_type_boundary$
@@ -6755,6 +6777,7 @@ BEGIN
             ('MIN(CASE WHEN FALSE THEN (NULL) ELSE (NULL) END)','BOOLEAN DATA',true),
             ('MIN((NULL))','BOOLEAN DATA',true),
             ('MAX(NULL)','BOOLEAN DATA',true),
+            ('+COUNT(1)','EXACT NUMERIC DATA',false),
             ('UNKNOWN','BOOLEAN DATA',true),
             ('MIN(UNKNOWN)','BOOLEAN DATA',true),
             ('CASE WHEN FALSE THEN TRUE END','BOOLEAN DATA',true),
