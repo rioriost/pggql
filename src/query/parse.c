@@ -7933,34 +7933,40 @@ prepare_constructor(GqlParser *parser, GqlScalarExpr *expr, GqlScalarContext con
 
 static bool flag_sort_pattern(const GqlPattern *p, const char *name, uint32 *family);
 
-/* §20.7 SR 2g (Cor.1) applies §19.8 and §19.9 to the original
- * selector. A completed local MATCH can prove singleton degree. */
+/* §20.7 SR 2g (Cor.1) applies the element predicate requirements
+ * after expansion. A completed local MATCH can prove singleton degree. */
 static bool
-check_simple_element_selector(GqlParser *parser, const GqlScalarExpr *selector, bool edge_only)
+check_simple_element_binding(GqlParser *parser, const char *name, uint32 allowed)
 {
 	const GqlQuotedMatchScope *scope = parser->quoted_match_scope;
 	const GqlQuery *query = parser->flag_scope.query;
 
-	if (!element_predicate_operand(selector))
-		parse_error(parser, ERRCODE_SYNTAX_ERROR,
-					edge_only ? "GQL IS DIRECTED requires an element variable reference" :
-					"a GQL labeled predicate requires an element variable reference");
 	if (!query || !scope || scope->query != query)
 		return false;
 	for (int i = 0; i < query->npatterns; i++)
 	{
 		uint32		family;
 
-		if (flag_sort_pattern(&query->patterns[i], selector->reference->variable, &family))
+		if (flag_sort_pattern(&query->patterns[i], name, &family))
 		{
-			if (family != GQL_TYPED_EDGE && (edge_only || family != GQL_TYPED_NODE))
+			if (!(family & allowed))
 				parse_error(parser, ERRCODE_SYNTAX_ERROR,
-							edge_only ? "GQL IS DIRECTED requires a singleton edge variable" :
-							"a GQL labeled predicate requires a singleton element variable");
+							allowed == GQL_TYPED_EDGE ? "expected a singleton GQL edge variable" :
+							allowed == GQL_TYPED_NODE ? "expected a singleton GQL node variable" :
+							"expected a singleton GQL element variable");
 			return true;
 		}
 	}
 	return false;
+}
+
+static bool
+check_simple_element_selector(GqlParser *parser, const GqlScalarExpr *selector, uint32 allowed)
+{
+	if (!element_predicate_operand(selector))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR,
+					"a GQL element predicate requires an element variable reference");
+	return check_simple_element_binding(parser, selector->reference->variable, allowed);
 }
 
 static GqlScalarExpr *
@@ -8009,7 +8015,7 @@ parse_normalized_suffix(GqlParser *parser, GqlScalarExpr *input, GqlScalarContex
 		}
 	}
 	else if (form == GQL_NORMAL_UNSPECIFIED && case_selector && keyword(&next, "DIRECTED"))
-		(void) check_simple_element_selector(parser, case_selector, true);
+		(void) check_simple_element_selector(parser, case_selector, GQL_TYPED_EDGE);
 	else if (form == GQL_NORMAL_UNSPECIFIED && input->kind != GQL_SCALAR_CASE_OPERAND &&
 			 keyword(&next, "DIRECTED"))
 	{
@@ -8069,24 +8075,41 @@ parse_normalized_suffix(GqlParser *parser, GqlScalarExpr *input, GqlScalarContex
 			expr = wrapper;
 		}
 	}
-	else if (form == GQL_NORMAL_UNSPECIFIED && input->kind != GQL_SCALAR_CASE_OPERAND &&
-			 (keyword(&next, "SOURCE") || keyword(&next, "DESTINATION")))
+	else if (form == GQL_NORMAL_UNSPECIFIED && (keyword(&next, "SOURCE") || keyword(&next, "DESTINATION")))
 	{
 		bool		is_source = keyword(&next, "SOURCE");
+		GqlParser	suffix = *parser;
+		GqlParser	edge_site;
 		const char *edge_start;
 		GqlNameSpan edge_span = {0};
 		char	   *edge_var;
 		GqlScalarExpr *right;
 
-		if (!element_predicate_operand(input))
+		if (case_selector)
+			(void) check_simple_element_selector(parser, case_selector, GQL_TYPED_NODE);
+		else if (!element_predicate_operand(input))
 			parse_error(parser, ERRCODE_SYNTAX_ERROR,
 						"GQL SOURCE/DESTINATION predicate requires a node variable reference");
 		flag_feature(parser, "G112", is_start);
 		*parser = next;
 		next_token(parser);
 		expect_keyword(parser, "OF");
+		edge_site = *parser;
 		edge_start = parser->start;
 		edge_var = variable_identifier(parser, &edge_span);
+		if (case_selector)
+		{
+			/* §19.10 SR 3 also applies to the operand after OF. */
+			(void) check_simple_element_binding(&edge_site, edge_var, GQL_TYPED_EDGE);
+			if (parser->token != ',' && !keyword(parser, "THEN"))
+				parse_error(parser, ERRCODE_SYNTAX_ERROR,
+							"expected ',' or THEN after the GQL edge variable");
+			if (!parser->flags)
+				parse_error(&suffix, ERRCODE_FEATURE_NOT_SUPPORTED, "unsupported GQL simple CASE predicate");
+			input = make_scalar_expr(parser, GQL_SCALAR_REFERENCE, context);
+			input->reference = palloc_object(GqlExpr);
+			*input->reference = *case_selector->reference;
+		}
 		input->reference->kind = GQL_EXPR_GRAPH_ID;
 		input->reference->require_node = true;
 		right = make_scalar_expr(parser, GQL_SCALAR_REFERENCE, context);
@@ -8205,7 +8228,7 @@ parse_simple_labeled_when(GqlParser *parser, GqlScalarContext context,
 			return NULL;
 		}
 	}
-	if (!check_simple_element_selector(parser, selector, false) && !parser->flags)
+	if (!check_simple_element_selector(parser, selector, GQL_TYPED_NODE | GQL_TYPED_EDGE) && !parser->flags)
 		parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
 					"GQL simple CASE label predicates require a local singleton MATCH binding");
 	*parser = next;

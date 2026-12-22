@@ -4419,6 +4419,69 @@ END $simple_when_labeled$;
 ROLLBACK TO SAVEPOINT simple_when_labeled;
 RELEASE SAVEPOINT simple_when_labeled;
 
+-- §19.10 SR 2–3 and §20.7 SR 2g (Cor.1). Validate the two
+-- singleton variables independently of the other WHEN predicates.
+DO $simple_when_endpoint$
+DECLARE
+    fixture record;
+    q text;
+    expected text[];
+    prefix constant text := 'MATCH (a)-[e]->(b) ';
+BEGIN
+    FOR q IN VALUES
+        ('RETURN CASE NULL WHEN IS SOURCE OF e THEN TRUE ELSE FALSE END AS v'),
+        ('RETURN CASE UNKNOWN WHEN IS NOT DESTINATION OF e THEN TRUE ELSE FALSE END AS v'),
+        ('RETURN CASE CAST(NULL AS STRING(12)) WHEN IS DESTINATION OF e THEN TRUE ELSE FALSE END AS v'),
+        (prefix||'RETURN CASE NULL WHEN TRUE, IS NOT SOURCE OF e THEN TRUE ELSE FALSE END AS v'),
+        (prefix||'RETURN CASE e WHEN IS SOURCE OF e THEN TRUE ELSE FALSE END AS v'),
+        (prefix||'RETURN CASE a.word WHEN IS NOT SOURCE OF e THEN TRUE ELSE FALSE END AS v'),
+        (prefix||'WHERE CASE a WHEN IS NOT DESTINATION OF b THEN TRUE ELSE FALSE END RETURN TRUE AS v'),
+        (prefix||'RETURN CASE a WHEN IS SOURCE OF e.word THEN TRUE ELSE FALSE END AS v'),
+        (prefix||'RETURN CASE a WHEN IS NOT SOURCE OF NULL THEN TRUE ELSE FALSE END AS v'),
+        (prefix||'RETURN CASE a WHEN IS DESTINATION OF CAST(NULL AS STRING(12)) THEN TRUE ELSE FALSE END AS v'),
+        ('MATCH (a)-[e]->{1,2}(b) RETURN CASE a WHEN IS DESTINATION OF e THEN TRUE ELSE FALSE END AS v'),
+        ('MATCH p = (a)-[e]->(b) RETURN CASE p WHEN IS NOT SOURCE OF e THEN TRUE ELSE FALSE END AS v'),
+        ('MATCH p = (a)-[e]->(b) RETURN CASE a WHEN IS NOT DESTINATION OF p THEN TRUE ELSE FALSE END AS v')
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'a request accepted an invalid endpoint predicate: %', q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+        BEGIN
+            PERFORM FROM gql.flag(q);
+            RAISE EXCEPTION 'the flagger accepted an invalid endpoint predicate: %', q;
+        EXCEPTION WHEN syntax_error THEN NULL;
+        END;
+        BEGIN
+            PERFORM FROM gql.flag(q,'type_resolution');
+            RAISE EXCEPTION 'the graph-aware flagger accepted an invalid endpoint predicate: %', q;
+        EXCEPTION WHEN syntax_error THEN NULL;
+        END;
+    END LOOP;
+
+    FOR fixture IN SELECT * FROM (VALUES
+        ('RETURN CASE a WHEN = a THEN TRUE WHEN IS SOURCE OF e THEN FALSE ELSE FALSE END AS v',
+         'IS SOURCE OF',NULL),
+        ('WHERE CASE b WHEN IS NOT SOURCE OF e, = b THEN TRUE ELSE FALSE END RETURN TRUE AS v',
+         'IS NOT SOURCE OF',NULL),
+        ('WHERE CASE b WHEN = b, IS DESTINATION OF e THEN TRUE ELSE FALSE END RETURN TRUE AS v',
+         'IS DESTINATION OF',NULL),
+        ('RETURN CASE a WHEN IS NOT DESTINATION OF e THEN TRUE WHEN e THEN FALSE ELSE FALSE END AS v',
+         'IS NOT DESTINATION OF','e THEN FALSE')
+    ) fixtures(body,suffix,comparand) LOOP
+        q := prefix||fixture.body;
+        expected := ARRAY['G112@'||position(fixture.suffix IN q)];
+        IF fixture.comparand IS NOT NULL THEN
+            expected := expected || ('GA04@'||position(fixture.comparand IN q));
+        END IF;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'type_resolution')
+                     ORDER BY character_position)=expected,q;
+    END LOOP;
+END $simple_when_endpoint$;
+
 -- §19.3 GR 2 and §20.7 SR 2 / GR 2. A known nested difference
 -- dominates Unknown. An otherwise unknown equality must not take
 -- a WHEN branch. Check each selected result and the feature profile
