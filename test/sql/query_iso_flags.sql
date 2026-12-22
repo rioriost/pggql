@@ -1201,6 +1201,35 @@ BEGIN
 END $order_declared_flow$;
 ROLLBACK;
 
+-- §§14.10 SR4(c) and 19.3 SR2. A terminal comparison must use the
+-- current RETURN column, even when NEXT supplied a same-named field.
+DO $terminal_sort_next_alias$
+DECLARE
+    fixture record;
+    expected integer[];
+BEGIN
+    FOR fixture IN SELECT * FROM (VALUES
+        ($q$RETURN FALSE AS x NEXT RETURN 's' AS x ORDER BY x = 's'$q$, ' = ', false),
+        ($q$RETURN 's' AS x NEXT RETURN FALSE AS x ORDER BY x = 's'$q$, ' = ', true),
+        ($q$RETURN FALSE AS a NEXT RETURN a AS b NEXT RETURN b AS x ORDER BY x = 's'$q$, ' = ', true),
+        ($q$RETURN FALSE AS x NEXT RETURN CASE WHEN x IS FALSE THEN 's' ELSE 't' END AS x ORDER BY x = 's'$q$,
+         ' = ', false),
+        ($q$RETURN FALSE AS x NEXT RETURN RECORD {word:'s'} AS x ORDER BY x.word = TRUE$q$, ' = ', true),
+        ($q$RETURN RECORD {word:FALSE} AS x NEXT RETURN RECORD {word:'s'} AS x ORDER BY x.word < 't'$q$,
+         ' < ', false),
+        ($q$RETURN FALSE AS x NEXT RETURN 's' AS x ORDER BY MIN(x = 's')$q$, ' = ', true),
+        ($q$RETURN FALSE AS x NEXT RETURN DISTINCT 's' AS v ORDER BY x = 's'$q$, ' = ', false)
+    ) AS cases(statement, token, needs_ga04) LOOP
+        expected := CASE WHEN fixture.needs_ga04 THEN ARRAY[strpos(fixture.statement,fixture.token) + 1]
+                         ELSE ARRAY[]::integer[] END;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(fixture.statement) WHERE feature_id = 'GA04')
+            = expected,fixture.statement;
+    END LOOP;
+
+    ASSERT (SELECT count(*)=1 AND bool_and(x='s') FROM gql.request(
+        $q$RETURN FALSE AS x NEXT RETURN 's' AS x ORDER BY x = 's'$q$) t(x text));
+END $terminal_sort_next_alias$;
+
 RESET pg_gql.allow_double_minus_comments;
 RESET pg_gql.allow_long_identifiers;
 DROP EXTENSION pg_gql;

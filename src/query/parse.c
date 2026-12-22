@@ -13507,6 +13507,12 @@ flag_sort_pattern(const GqlPattern *p, const char *name, uint32 *family)
 	return false;
 }
 
+static bool
+flag_ungrouped_distinct_return(const GqlQuery *query)
+{
+	return !query->is_select && query->distinct && query->grouping == GQL_GROUP_NONE;
+}
+
 /* §14.10 SR 4 c). A projected name takes precedence in a terminal
  * key. An aggregate argument starts one step earlier. Across NEXT,
  * each producer exposes only its own aliases or its star expansion. */
@@ -13538,10 +13544,10 @@ flag_sort_binding(GqlSortScope scope, const char *name, const GqlPattern **sourc
 					break;
 				}
 			}
-			/* A terminal DISTINCT property key can only use a published
-			 * owner. Do not recover a hidden input when tracing provenance. */
+			/* Ungrouped terminal DISTINCT keys see published columns.
+			 * Explicit grouping can also supply its grouping names. */
 			if (scope.projected && !q->return_star_position &&
-				(!local || (q->distinct && source)))
+				(!local || flag_ungrouped_distinct_return(q)))
 				return 0;
 			if (scope.projected && local)
 			{
@@ -13625,6 +13631,7 @@ typedef struct GqlShapeKey
 	const char *field;
 	const List *store_fields;
 	uintptr_t	ambient_open;
+	uintptr_t	projected;
 } GqlShapeKey;
 
 typedef struct GqlShapeEntry
@@ -13639,6 +13646,7 @@ static GqlShapeEntry *
 flag_shape_entry(GqlSortScope scope, GqlShapeKey key, bool *found)
 {
 	key.ambient_open = scope.ambient_open;
+	key.projected = scope.projected;
 	if (!*scope.shapes)
 	{
 		HASHCTL		ctl = {.keysize = sizeof(key), .entrysize = sizeof(GqlShapeEntry),
@@ -13797,27 +13805,34 @@ flag_shape_field(GqlSortScope scope, GqlComparisonShape shape, const char *field
 	return (GqlComparisonShape) {0};
 }
 
-/* Follow plain NEXT renames iteratively. Stop at the first producer
- * and summarize its result arms once. Repeated references in that
- * expression must not recursively expand the entire input chain. */
+/* A terminal key resolves the current RETURN alias before walking
+ * NEXT inputs. Evaluate each alias initializer in its own input scope.
+ * Follow plain renames iteratively to avoid expanding a shared chain. */
 static const GqlExpr *
 flag_shape_source(const GqlExpr *ref, GqlSortScope *scope, const char **field)
 {
 	const GqlQuery *q = scope->query;
+	bool		projected = scope->projected;
 
-	while (q && ref && ref->variable && q->select_input && !q->select_input->composite_steps)
+	while (q && ref && ref->variable)
 	{
 		ListCell   *cell;
-		uint32		family;
 
 		if (ref->kind == GQL_EXPR_PROPERTY && !*field && !ref->operand)
 			*field = ref->property;
 		else if (ref->kind != GQL_EXPR_VARIABLE)
 			break;
-		for (int i = 0; i < q->npatterns; i++)
-			if (flag_sort_pattern(&q->patterns[i], ref->variable, &family))
-				return NULL;
-		q = q->select_input;
+		if (!projected)
+		{
+			uint32		family;
+
+			if (!q->select_input || q->select_input->composite_steps)
+				break;
+			for (int i = 0; i < q->npatterns; i++)
+				if (flag_sort_pattern(&q->patterns[i], ref->variable, &family))
+					return NULL;
+			q = q->select_input;
+		}
 		foreach(cell, q->projections)
 		{
 			const GqlExpr *item = lfirst(cell);
@@ -13828,14 +13843,17 @@ flag_shape_source(const GqlExpr *ref, GqlSortScope *scope, const char **field)
 				if (item->kind == GQL_EXPR_COMPOUND || (*field && item->kind == GQL_EXPR_PROPERTY))
 				{
 					scope->query = q;
+					scope->projected = false;
 					return item;
 				}
 				ref = item;
 				break;
 			}
 		}
-		if (!cell && !q->return_star_position)
+		if (!cell && !q->return_star_position &&
+			(!projected || flag_ungrouped_distinct_return(q)))
 			break;
+		projected = false;
 	}
 	return NULL;
 }
@@ -13922,7 +13940,7 @@ flag_shape_reference(GqlSortScope scope, const GqlExpr *ref)
 	bool		found;
 
 	check_stack_depth();
-	if (!scope.query || !scope.query->select_input || !ref || !ref->variable)
+	if (!scope.query || (!scope.projected && !scope.query->select_input) || !ref || !ref->variable)
 		return (GqlComparisonShape) {.family = flag_sort_family(ref, scope)};
 	entry = flag_shape_entry(scope, key, &found);
 	if (found)
@@ -14110,10 +14128,9 @@ flag_comparison_domain(GqlParser *parser, const GqlScalarExpr *a,
 {
 	const GqlQuery *query = parser->flag_scope.query;
 	/* §14.10 SR 4 c). Terminal keys use the RETURN aliases. An
-	 * aggregate operand still sees the input heading. The shape
-	 * walk through NEXT resolves only producer columns. */
+	 * aggregate operand still sees the input heading. */
 	bool		projected = context == GQL_SCALAR_RETURN_ORDER && !parser->inside_aggregate &&
-		query && !query->select_input;
+		query;
 
 	if (incompatible_comparison_types(parser, a, b, projected, false))
 		flag_feature(parser, "GA04", start);
