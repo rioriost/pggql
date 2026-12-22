@@ -6486,6 +6486,12 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 	if (test->kind == GQL_SCALAR_IS_TEST)
 		return test->left->kind == GQL_SCALAR_CASE_OPERAND &&
 			(test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL);
+	/* §19.6 tests membership in the target type independently of the
+	 * selector's declaration. IS NOT TYPED negates that same test. */
+	if (test->kind == GQL_SCALAR_NOT && test->left->kind == GQL_SCALAR_TYPED_TEST)
+		test = test->left;
+	if (test->kind == GQL_SCALAR_TYPED_TEST)
+		return test->left->kind == GQL_SCALAR_CASE_OPERAND && !test->right;
 	if (test->kind != GQL_SCALAR_COMPARE || test->left->kind != GQL_SCALAR_CASE_OPERAND)
 		return false;
 	if (scalar_comparison_null(test->right))
