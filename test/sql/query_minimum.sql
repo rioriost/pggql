@@ -5391,6 +5391,39 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
     ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
+
+    -- §20.24. The length affects the value while the string source
+    -- determines the comparison domain.
+    FOR fixture IN SELECT * FROM (VALUES
+        ($q$LEFT('bird',2)$q$),($q$LEFT('bird',NULL)$q$),($q$RIGHT('bird',NULLIF(2,2))$q$),
+        ($q$UPPER(LEFT('bird',2))$q$),($q$LOWER('ANT')$q$),($q$TRIM(' ant ')$q$),
+        ($q$NORMALIZE('café',NFD)$q$)
+    ) cases(peer) LOOP
+        FOREACH pattern IN ARRAY ARRAY['RETURN (NULL) = %s AS v','RETURN %s = NULL AS v'] LOOP
+            q := format(pattern,fixture.peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
+            ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    q := $q$RETURN CASE NULL WHEN = TRIM(' ant ') THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v$q$;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
+    ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
+    q := 'MATCH (n:Probe) RETURN (NULL) = UPPER(n.word) AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'',0),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+    q := $q$RETURN (NULL) = LEFT('bird',-1) AS v$q$;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'negative character length accepted';
+    EXCEPTION WHEN SQLSTATE '22011' THEN NULL;
+    END;
     PERFORM gql.request('SESSION SET GRAPH minimum');
 
     FOR fixture IN SELECT * FROM (VALUES
@@ -6881,6 +6914,7 @@ BEGIN
             ('NULLIF(NULL,''ant'')','BOOLEAN DATA',true),
             ('NULLIF((NULL),''ant'')','BOOLEAN DATA',true),
             ('NULLIF((NULL),''ant''||''bird'')','BOOLEAN DATA',true),
+            ('NULLIF((NULL),TRIM('' ant ''))','BOOLEAN DATA',true),
             ('NULLIF((NULL),17)','BOOLEAN DATA',true),
             ('NULLIF((NULL),1e0)','BOOLEAN DATA',true),
             ('NULLIF((NULL),1 / 4)','BOOLEAN DATA',true),
@@ -6919,7 +6953,7 @@ BEGIN
             ('COUNT(1)','INT64'),('+COUNT(NULL)','INT64'),
             ('SUM(17)','DECIMAL(131072,0)'),($q$MIN('ant')$q$,'STRING'),('MIN(NULL)',''),
             ('(EXISTS { (a:SortRow) })','BOOLEAN'),('((NULL) IS NULL)','BOOLEAN'),
-            ($q$'ant'||'bird'$q$,'STRING')
+            ($q$'ant'||'bird'$q$,'STRING'),($q$UPPER('ant')$q$,'STRING')
         ) peers(expression,declared) LOOP
             q := format(fixture.source,'(NULL) = ' || key.expression);
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;

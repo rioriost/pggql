@@ -6470,7 +6470,7 @@ comparison_unbounded_string(const GqlScalarExpr *expr)
 
 	if (!declared)
 		return false;
-	if (declared->kind == GQL_SCALAR_CONCAT)
+	if (character_result(declared))
 		return true;
 	type = comparison_scalar_descriptor(declared);
 	return type->family == GQL_TYPED_STRING && type->bounds.kind == GQL_BOUND_NONE;
@@ -6513,6 +6513,10 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		return !numeric_only && !scalar_is_open_value(expr) &&
 			comparison_unbounded_string(expr->left) && comparison_unbounded_string(expr->right) ?
 			expr : NULL;
+	/* §20.24 SR 1–3 and 5. The source determines the character
+	 * domain. A length or trim argument may make the result nullable. */
+	if (!numeric_only && character_result(expr) && !scalar_is_open_value(expr))
+		return comparison_unbounded_string(expr->left) ? expr : NULL;
 	if (expr->kind == GQL_SCALAR_REFERENCE)
 	{
 		const GqlExpr *aggregate = expr->reference;
