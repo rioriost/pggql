@@ -4656,6 +4656,93 @@ BEGIN
     END LOOP;
 END $comparison_status$;
 
+-- §19.3 GR 2. Observe typed NULL separately from a false comparison.
+BEGIN;
+DO $essential_comparison$
+DECLARE
+    q text;
+    probe record;
+    modes record;
+    comparison record;
+    args gql.parameter[];
+    result record;
+    reference_value gql.property_scalar;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH gr2_essential_a ANY');
+    PERFORM gql.request('CREATE GRAPH gr2_essential_b ANY');
+    FOREACH q IN ARRAY ARRAY['gr2_essential_a','gr2_essential_b'] LOOP
+        PERFORM gql.request('SESSION SET GRAPH '||q);
+        PERFORM gql.request('INSERT (:Gr2Start {k:1})-[:Gr2Link]->(:Gr2End)');
+    END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH gr2_essential_a');
+
+    FOR probe IN SELECT * FROM (VALUES
+        (gql.pack_property_scalar(FALSE),gql.pack_property_scalar(TRUE),
+         gql.pack_null_parameter('bool'),gql.pack_null_parameter('bool'),-1),
+        (gql.pack_property_scalar(-1),gql.pack_property_scalar(1),
+         gql.pack_null_parameter('int4'),gql.pack_null_parameter('int4'),-1),
+        (gql.pack_exact_scalar(9007199254740993.0000),gql.pack_property_scalar(9007199254740992::float8),
+         gql.pack_null_parameter('numeric',4),gql.pack_null_parameter('float8'),1),
+        (gql.pack_property_scalar('-0'::float8),gql.pack_property_scalar('0'::float8),
+         gql.pack_null_parameter('float8'),gql.pack_null_parameter('float8'),0),
+        (gql.pack_property_scalar(decode('610062','hex')),gql.pack_property_scalar(decode('610063','hex')),
+         gql.pack_null_parameter('text'),gql.pack_null_parameter('text'),-1)
+    ) AS scalar_pairs(lhs,rhs,lhs_null,rhs_null,sign)
+        UNION ALL
+        SELECT value,value,typed_null,typed_null,0 FROM (
+            SELECT gql.pack_node_reference('gr2_essential_a',id)::gql.property_scalar,
+                   gql.pack_null_parameter('gql.node_reference')
+            FROM gr2_essential_a.nodes WHERE 'Gr2Start'=ANY(labels)
+            UNION ALL
+            SELECT gql.pack_edge_reference('gr2_essential_a',id)::gql.property_scalar,
+                   gql.pack_null_parameter('gql.edge_reference')
+            FROM gr2_essential_a.edges WHERE label='Gr2Link'
+        ) AS references_by_kind(value,typed_null)
+    LOOP
+        FOR modes IN VALUES
+            (probe.lhs,probe.rhs,probe.sign),
+            (probe.rhs,probe.lhs,-probe.sign),
+            (probe.lhs,probe.rhs_null,NULL),
+            (probe.lhs_null,probe.rhs,NULL),
+            (probe.lhs_null,probe.rhs_null,NULL)
+        LOOP
+            args := ARRAY[ROW('x',modes.column1)::gql.parameter,ROW('y',modes.column2)::gql.parameter];
+            FOR comparison IN VALUES
+                ('=', '$x = $y', modes.column3=0),
+                ('<>','NOT ($x = $y)',modes.column3<>0),
+                ('<', '$x < $y',modes.column3<0),
+                ('>', '$y < $x',modes.column3>0),
+                ('<=','($x < $y OR $x = $y)',modes.column3<=0),
+                ('>=','($y < $x OR $y = $x)',modes.column3>=0)
+            LOOP
+                q := 'RETURN $x '||comparison.column1||' $y AS v,'||comparison.column2||' AS w';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                    NOT EXISTS (SELECT FROM gql.flag(q,'gr2_essential_a')),q;
+                SELECT * INTO STRICT result FROM gql.request(q,args) t(v boolean,w boolean);
+                ASSERT result.v IS NOT DISTINCT FROM comparison.column3 AND
+                    result.w IS NOT DISTINCT FROM comparison.column3,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+
+    FOR probe IN VALUES
+        ('n',gql.pack_node_reference('gr2_essential_b',
+                (SELECT id FROM gr2_essential_b.nodes WHERE 'Gr2Start'=ANY(labels)))::gql.property_scalar),
+        ('e',gql.pack_edge_reference('gr2_essential_b',
+                (SELECT id FROM gr2_essential_b.edges WHERE label='Gr2Link'))::gql.property_scalar)
+    LOOP
+        reference_value := probe.column2;
+        q := 'MATCH (n:Gr2Start)-[e:Gr2Link]->() WHERE '||repeat('n.k IS NOT NULL AND ',300)||
+             '('||probe.column1||' = $x) IS FALSE RETURN TRUE AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'gr2_essential_a')),q;
+        ASSERT (SELECT v FROM gql.request(q,ARRAY[ROW('x',reference_value)::gql.parameter]) t(v boolean)),q;
+    END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH minimum');
+END $essential_comparison$;
+ROLLBACK;
+
+
 
 -- A single wide child takes the buffered read route, unlike repeated
 -- sibling probes. Preserve the outer identity across the page boundary.

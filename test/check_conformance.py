@@ -528,8 +528,10 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/null_sites", rules[key].tests.split())
             self.assertIn("query_binding_tables/working_types", rules[key].tests.split())
         for key in ("4.3.6:D1", "14.11:SR11", "14.10:SR4", "19.3:SR2",
-                    "19.3:GR2", "23.1:22G04", "19.4:GR1"):
+                    "23.1:22G04", "19.4:GR1"):
             self.assertEqual(rules[key].verdict, "partial", key)
+        self.assertEqual(rules["19.3:GR2"].verdict, "pass")
+        self.assertIn("query_minimum/essential_comparison", rules["19.3:GR2"].tests.split())
         for key in ("4.8.1:D2", "4.8.2:L2.1", "4.8.2:L2.2", "4.8.2:L2.3",
                     "4.8.2:D4", "4.8.2:D5", "14.1:SR2", "16.17:SR5"):
             self.assertIn("query_binding_tables/sort_children", rules[key].tests.split(), key)
