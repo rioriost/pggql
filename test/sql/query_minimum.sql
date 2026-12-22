@@ -2575,18 +2575,20 @@ DECLARE
 BEGIN
     FOR form IN SELECT * FROM (VALUES ('stable',false),('scheduled',true),('rollback',false),
                                      ('nulls',false),('scale',true),('computed',false),
-                                     ('computed_text',false)) AS f(mode,expected) LOOP
+                                     ('computed_text',false),('choices',false)) AS f(mode,expected) LOOP
         SELECT string_agg('WHEN EXISTS { RETURN ' ||
                    CASE WHEN form.mode='nulls' THEN 'NULL AS z, UNKNOWN AS a'
                         WHEN form.mode='computed' AND n%2=1 THEN '1+2 AS z, TRUE OR FALSE AS a'
                         WHEN form.mode='computed' THEN '1+2 AS a, TRUE OR FALSE AS z'
                         WHEN form.mode='computed_text' AND n%2=1 THEN $q$LEFT('fox',2) AS z, UPPER('ant') AS a$q$
                         WHEN form.mode='computed_text' THEN $q$LEFT('fox',2) AS a, UPPER('ant') AS z$q$
+                        WHEN form.mode='choices' AND n%2=1 THEN 'CASE WHEN TRUE THEN 1 END AS z, COALESCE((NULL),FALSE) AS a'
+                        WHEN form.mode='choices' THEN 'CASE WHEN TRUE THEN 1 END AS a, COALESCE((NULL),FALSE) AS z'
                         WHEN n%2=1 THEN '1 AS z, TRUE AS a'
                         WHEN form.mode='scale' THEN '2.0 AS a, FALSE AS z'
                         ELSE '2 AS a, FALSE AS z' END ||
                    ' }' ||
-                   CASE WHEN form.mode IN ('stable','nulls','computed','computed_text') THEN ''
+                   CASE WHEN form.mode IN ('stable','nulls','computed','computed_text','choices') THEN ''
                         WHEN form.mode='rollback' AND n=91 THEN
                             ' AND (CASE WHEN EXISTS { RETURN TRUE AS checkpoint } THEN TRUE ELSE FALSE END)'
                         ELSE ' AND FALSE' END ||
