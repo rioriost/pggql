@@ -204,6 +204,48 @@ BEGIN
 END $optional_element_row$;
 SELECT 'optional MATCH row membership checked';
 
+CREATE FUNCTION pg_temp.check_reference_choice_nullability(text,text) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_reference_choice_nullability' LANGUAGE C STRICT;
+
+DO $reference_choice_nullability$
+DECLARE
+    populated constant text := $gql$MATCH (n:Src)-[b:Base]->(m:Dst)
+        OPTIONAL MATCH (n)-[e:Extra]->(s:ExtraDst)
+        RETURN COALESCE(s,n) AS node_choice,
+               CASE WHEN s IS NOT NULL THEN s ELSE n END AS node_expanded,
+               COALESCE(n,s) AS node_reversed,
+               COALESCE(n,m) AS node_material,
+               COALESCE(e,b,e) AS edge_choice,
+               CASE WHEN e IS NOT NULL THEN e ELSE
+                   CASE WHEN b IS NOT NULL THEN b ELSE e END END AS edge_expanded,
+               COALESCE(b,e) AS edge_reversed$gql$;
+    empty_result constant text := replace(populated,':Src)',':AbsentSrc)');
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH fixed_reference_choice ANY');
+    PERFORM gql.request('SESSION SET GRAPH fixed_reference_choice');
+    PERFORM gql.request('INSERT (n:Src)-[:Base]->(:Dst),(n)-[:Extra]->(:ExtraDst),(:Src)-[:Base]->(:Dst)');
+    FOREACH q IN ARRAY ARRAY[populated,empty_result] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+            AND NOT EXISTS (SELECT FROM gql.flag(q,'fixed_reference_choice')),q;
+        ASSERT pg_temp.check_reference_choice_nullability('fixed_reference_choice',q),q;
+        ASSERT (SELECT count(*)=CASE WHEN q=populated THEN 2 ELSE 0 END
+            AND count(*) FILTER (WHERE (node_choice).id OPERATOR(gql.=) (node_expanded).id
+                AND (node_reversed).id OPERATOR(gql.=) (node_material).id
+                AND (edge_choice).id OPERATOR(gql.=) (edge_expanded).id
+                AND (edge_reversed).label='Base') = count(*)
+            AND count(*) FILTER (WHERE (edge_choice).label='Extra') =
+                CASE WHEN q=populated THEN 1 ELSE 0 END
+            FROM gql.request(q) t(
+                node_choice gql.typed_node_value,node_expanded gql.typed_node_value,
+                node_reversed gql.typed_node_value,node_material gql.typed_node_value,
+                edge_choice gql.typed_edge_value,edge_expanded gql.typed_edge_value,
+                edge_reversed gql.typed_edge_value)),q;
+    END LOOP;
+    PERFORM gql.request('DROP GRAPH fixed_reference_choice SESSION CLOSE');
+END $reference_choice_nullability$;
+SELECT 'fixed reference nullability checked';
+
 CREATE FUNCTION pg_temp.check_child_return_heading(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_child_return_heading' LANGUAGE C STRICT;
 CREATE FUNCTION pg_temp.check_count_sibling_heading(text,text) RETURNS boolean

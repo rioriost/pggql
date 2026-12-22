@@ -5917,15 +5917,21 @@ BEGIN
         ('CASE WHEN TRUE THEN n ELSE n END','NODE REFERENCE',false,false),
         ('CASE WHEN FALSE THEN n ELSE m END','NODE REFERENCE',false,true),
         ('CASE 1 WHEN 1 THEN e ELSE e END','EDGE REFERENCE',false,true),
-        ('COALESCE(NULL,n)','NODE REFERENCE',false,false),
-        ('COALESCE(NULL,m)','NODE REFERENCE',false,true),
-        ('COALESCE(NULL,e)','EDGE REFERENCE',false,true),
-        ('COALESCE(m,n)','NODE REFERENCE',false,false),
-        ('COALESCE(n,m)','NODE REFERENCE',false,false),
-        ('COALESCE(CASE WHEN FALSE THEN n END,m)','NODE REFERENCE',false,true),
+        ('COALESCE(NULL,n)','NODE REFERENCE',true,true),
+        ('COALESCE((NULL),n)','NODE REFERENCE',true,true),
+        ('CASE WHEN (NULL) IS NOT NULL THEN (NULL) ELSE n END','NODE REFERENCE',true,true),
+        ('COALESCE(n,NULL)','NODE REFERENCE',true,true),
+        ('COALESCE(n,(NULL))','NODE REFERENCE',true,true),
+        ('CASE WHEN n IS NOT NULL THEN n ELSE (NULL) END','NODE REFERENCE',true,true),
+        ('COALESCE(NULL,m)','NODE REFERENCE',true,true),
+        ('COALESCE(NULL,e)','EDGE REFERENCE',true,true),
+        ('COALESCE(e,(NULL))','EDGE REFERENCE',true,true),
+        ('COALESCE(m,n)','NODE REFERENCE',false,true),
+        ('COALESCE(n,m)','NODE REFERENCE',false,true),
+        ('COALESCE(CASE WHEN FALSE THEN n END,m)','NODE REFERENCE',true,true),
         ('MAX(CASE WHEN TRUE THEN n ELSE n END)','NODE REFERENCE',false,false),
         ('MIN(CASE WHEN TRUE THEN e END)','EDGE REFERENCE',true,true),
-        ('MIN(COALESCE(NULL,e))','EDGE REFERENCE',false,true)
+        ('MIN(COALESCE(NULL,e))','EDGE REFERENCE',true,true)
     ) a(expr,base,mandatory,outer_match) LOOP
         q := 'MATCH (n)-[e]->(m) RETURN '||item.expr||' AS v';
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
@@ -5934,6 +5940,10 @@ BEGIN
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
         ASSERT pg_temp.null_site('USE minimum '||q,item.base,item.outer_match),q;
     END LOOP;
+    q := 'MATCH (n)-[e]->(m) RETURN COALESCE('||repeat('NULL,',520)||'n,m) AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'minimum')),q;
+    ASSERT pg_temp.null_site('USE minimum '||q,'NODE REFERENCE',true),q;
 END $null_sites$;
 
 -- §§20.7 SR 1, 3–5, 21.2 SR 67 and 22.19 SR 5. Inspect the GQL

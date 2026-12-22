@@ -3350,6 +3350,29 @@ pg_gql_test_optional_string_nullability(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §§20.7 and 22.19. Reference results retain the nullability of all
+ * declarations in the equivalent CASE. */
+PG_FUNCTION_INFO_V1(pg_gql_test_reference_choice_nullability);
+
+Datum
+pg_gql_test_reference_choice_nullability(PG_FUNCTION_ARGS)
+{
+	GqlQuery   *query;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
+							   text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	checked_result_field(query, "node_choice", GQL_TYPED_NODE, true, -1);
+	checked_result_field(query, "node_expanded", GQL_TYPED_NODE, true, -1);
+	checked_result_field(query, "node_reversed", GQL_TYPED_NODE, true, -1);
+	checked_result_field(query, "node_material", GQL_TYPED_NODE, false, -1);
+	checked_result_field(query, "edge_choice", GQL_TYPED_EDGE, true, -1);
+	checked_result_field(query, "edge_expanded", GQL_TYPED_EDGE, true, -1);
+	checked_result_field(query, "edge_reversed", GQL_TYPED_EDGE, true, -1);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §4.13.3 D2. Check the closed RETURN row before and after a
  * mandatory rebind of the optional edge and destination. */
 PG_FUNCTION_INFO_V1(pg_gql_test_optional_element_row);

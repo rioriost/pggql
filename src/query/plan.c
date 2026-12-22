@@ -47256,7 +47256,7 @@ emit_select_input_from(StringInfo sql, const GqlQuery *query)
 static bool
 material_element_result(const GqlScalarExpr *expr, const GqlValueType *row, uint32 family)
 {
-	if (!expr)
+	if (!expr || (expr->request_semantics && expr->coalesce_removed_null))
 		return false;
 	check_stack_depth();
 	if (expr->kind == GQL_SCALAR_REFERENCE)
@@ -47275,16 +47275,18 @@ material_element_result(const GqlScalarExpr *expr, const GqlValueType *row, uint
 	}
 	else if (is_choice(expr))
 	{
-		bool		coalesce = expr->kind == GQL_SCALAR_COALESCE;
+		/* §20.7 SR 1 and §22.19 SR 5 combine the declarations
+		 * of all result arms of a request COALESCE. */
+		bool		require_all = expr->request_semantics || expr->kind != GQL_SCALAR_COALESCE;
 		List	   *arms = choice_results(expr);
 		ListCell   *cell;
-		bool		material = !coalesce;
+		bool		material = require_all;
 
 		foreach(cell, arms)
 		{
 			material = material_element_result(lfirst(cell), row, family);
-			if (material == coalesce)
-				break;			/* Any for COALESCE, all for CASE. */
+			if (material != require_all)
+				break;
 		}
 		list_free(arms);
 		return material;
