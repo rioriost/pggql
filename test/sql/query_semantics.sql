@@ -1972,6 +1972,59 @@ BEGIN
 END $where_signed_null$;
 ROLLBACK;
 
+-- §§19.5, 20.20, 20.21 SR 3 and 21.2 SR 67. The Boolean
+-- operators in a fixed MATCH WHERE leave the null test's primary untyped.
+BEGIN;
+DO $boolean_where_signed_null$
+DECLARE
+    fixture record;
+    form record;
+    condition text;
+    detail text;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH boolean_where_null_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH boolean_where_null_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('MATCH (p:Probe) WHERE ',1),('MATCH (p:Absent) WHERE ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOR form IN SELECT * FROM (VALUES
+            ('TRUE AND (%s)',true),('FALSE AND (%s)',false),
+            ('TRUE OR (%s)',true),('FALSE OR (%s)',true),
+            ('(%s) AND TRUE',true),('(%s) OR TRUE',true),
+            ('NOT (%s)',false),('NOT (FALSE OR (%s))',false)
+        ) AS predicates(template,is_true) LOOP
+            FOREACH condition IN ARRAY ARRAY[
+                '(-NULL) IS NULL','(+(NULL)) IS NOT NULL','(-NULLIF(NULL,NULL)) IS NULL',
+                '(-UNKNOWN) IS NULL'
+            ] LOOP
+                q := fixture.prefix || format(form.template,condition) || ' RETURN TRUE AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                    AND NOT EXISTS (SELECT FROM gql.flag(q,'boolean_where_null_probe')),q;
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v boolean);
+                    RAISE EXCEPTION 'accepted an untyped signed NULL in Boolean WHERE: %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                        AND detail = 'Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+            FOREACH condition IN ARRAY ARRAY[
+                '(-CAST(NULL AS INTEGER)) IS NULL','(+CAST(NULL AS FLOAT)) IS NULL',
+                '((-NULL) + 1e0) IS NULL'
+            ] LOOP
+                q := fixture.prefix || format(form.template,condition) || ' RETURN TRUE AS v';
+                ASSERT (SELECT count(*) = CASE WHEN form.is_true THEN fixture.row_count ELSE 0 END
+                    FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $boolean_where_signed_null$;
+ROLLBACK;
+
 -- §§19.5, 20.7, 20.21 SR 3 and 21.2 SR 67. A searched WHEN
 -- null test supplies no type to the primary of a signed NULL.
 BEGIN;

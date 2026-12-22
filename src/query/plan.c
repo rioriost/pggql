@@ -14634,6 +14634,39 @@ check_where_null_sign(const GqlPredicate *predicate)
 		check_contextless_null_sign(scalar);
 }
 
+/* Collect ordinary Boolean tests before checking any operand. The
+ * same traversal bounds keep this check on the SQL predicate path. */
+static bool
+collect_where_tests(const GqlPredicate *predicate, const GqlPredicate **tests, int *count)
+{
+	check_stack_depth();
+	if (predicate->kind == GQL_PREDICATE_TEST)
+	{
+		if (*count >= GQL_BOOLEAN_SQL_MAX_TERMS || predicate->folded_terms ||
+			predicate->scalar_terms > GQL_QUERY_MAX_WRITE_TERMS)
+			return false;
+		tests[(*count)++] = predicate;
+		return true;
+	}
+	if (predicate->kind != GQL_PREDICATE_AND && predicate->kind != GQL_PREDICATE_OR &&
+		predicate->kind != GQL_PREDICATE_NOT)
+		return false;
+	return collect_where_tests(predicate->data.operands.left, tests, count) &&
+		(!predicate->data.operands.right || collect_where_tests(predicate->data.operands.right, tests, count));
+}
+
+static void
+check_boolean_where_null_signs(const GqlPredicate *predicate)
+{
+	const GqlPredicate *tests[GQL_BOOLEAN_SQL_MAX_TERMS];
+	int			count = 0;
+
+	if (!collect_where_tests(predicate, tests, &count))
+		return;
+	for (int i = 0; i < count; i++)
+		check_where_null_sign(tests[i]);
+}
+
 /* Validate every search condition before deciding which WHEN runs.
  * A direct null test does not supply a type to the signed primary. */
 static void
@@ -49952,7 +49985,12 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 	else if (query->where != NULL)
 	{
 		if (flat_fixed_read(query, plan) && !query->batched_fixed_match)
-			check_where_null_sign(query->where);
+		{
+			if (query->where->kind == GQL_PREDICATE_TEST)
+				check_where_null_sign(query->where);
+			else if (!query->exists_bodies && !query->table_expressions)
+				check_boolean_where_null_signs(query->where);
+		}
 		resolve_predicate(query, &bindings, plan, query->where, graphid, parameters, -1, NULL);
 	}
 	if (query->select_where != NULL)
