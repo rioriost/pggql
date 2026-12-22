@@ -6571,5 +6571,62 @@ BEGIN
 END $string_null_choice$;
 ROLLBACK;
 
+-- §§16.17 SR 5, 20.9 SR 8 c) and 21.2 SR 67. The input sort has a
+-- declared key over a working table, even if every key value is NULL.
+BEGIN;
+CREATE FUNCTION pg_temp.check_input_sort_key(text,text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_input_sort_key' LANGUAGE C STRICT;
+DO $input_sort_null_sites$
+DECLARE
+    fixture record;
+    key record;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH sort_null_sites ANY');
+    PERFORM gql.request('SESSION SET GRAPH sort_null_sites');
+    PERFORM gql.request('INSERT (:SortRow),(:SortRow),(:Anchor)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('ORDER BY %s RETURN TRUE AS v',1),
+        ('MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS v',2),
+        ('MATCH (n:Absent) ORDER BY %s RETURN TRUE AS v',0),
+        ('OPTIONAL MATCH (n:Absent) ORDER BY %s RETURN TRUE AS v',1),
+        ('MATCH (n:SortRow) ORDER BY %s MATCH (a:Anchor) RETURN TRUE AS v',2),
+        ('MATCH (a:Anchor) RETURN EXISTS { MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS hit } AS v',1)
+    ) AS t(source,rows)
+    LOOP
+        FOR key IN SELECT * FROM (VALUES
+            ('NULL','BOOLEAN DATA',true),
+            ('(NULL)','BOOLEAN DATA',true),
+            ('COALESCE(NULL,(NULL),NULL)','BOOLEAN DATA',true),
+            ('MIN((NULL))','BOOLEAN DATA',true),
+            ('MAX(NULL)','BOOLEAN DATA',true),
+            ('UNKNOWN','BOOLEAN DATA',true),
+            ('MIN(UNKNOWN)','BOOLEAN DATA',true),
+            ('CASE WHEN FALSE THEN TRUE END','BOOLEAN DATA',true),
+            ('NULLIF(TRUE,TRUE)','BOOLEAN DATA',true),
+            ('((NULL) = ''ant'')','BOOLEAN DATA',true),
+            ('COALESCE(NULL,''ant'')','STRING DATA',true),
+            ('TRUE','BOOLEAN DATA',false)
+        ) AS t(expr,base,nullable)
+        LOOP
+            q := format(fixture.source,key.expr);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,key.base,key.nullable),q;
+            ASSERT (SELECT count(*) = fixture.rows AND coalesce(bool_and(v),true)
+                    FROM gql.request(q) AS t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    q := 'MATCH (n:SortRow) ORDER BY CAST(NULL AS STRING(12)) RETURN TRUE AS v';
+    ASSERT (SELECT array_agg(feature_id ORDER BY feature_id) = ARRAY['GA05','GV31']
+            FROM gql.flag(q)),q;
+    ASSERT (SELECT array_agg(feature_id ORDER BY feature_id) = ARRAY['GA05','GV31']
+            FROM gql.flag(q,'sort_null_sites')),q;
+    ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,'STRING DATA',true),q;
+    ASSERT (SELECT count(*) = 2 AND bool_and(v) FROM gql.request(q) AS t(v boolean)),q;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $input_sort_null_sites$;
+ROLLBACK;
+
 DROP EXTENSION pg_gql;
 SELECT 'minimum profile checked';

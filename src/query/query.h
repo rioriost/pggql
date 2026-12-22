@@ -2350,6 +2350,7 @@ extern GqlQueryPlan *gql_plan_initial_page(const GqlQuery *query, const GqlGraph
 										  Jsonb *parameters, bool *empty);
 extern void gql_check_page_counts(const GqlQueryPlan *plan);
 extern Oid gql_compatible_request_projection_type(const GqlExpr *expr);
+extern GqlValueType *gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit);
 extern List *gql_match_preference(const GqlQuery *query, const GqlWorkingTypes *input, int end_pattern);
 extern GqlStatementTypes gql_page_site(const GqlWorkingTypes *input, const GqlPageClause *page, int index);
 extern GqlWorkingTypes gql_linear_prefix(const GqlQuery *query, const GqlWorkingTypes *input, int end_pattern);

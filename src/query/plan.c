@@ -14253,12 +14253,52 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 	plan->nresult_inputs = list_length(plan->result_inputs);
 }
 
+/* §16.17 SR 5 and §21.2 SR 67 b). The sort supplies no type
+ * to a standalone NULL or to a COALESCE of only untyped NULLs. */
+static void
+default_input_sort_null(GqlExpr *expr)
+{
+	GqlScalarExpr *scalar;
+	GqlScalarExpr *arm;
+
+	if (expr->kind != GQL_EXPR_COMPOUND || !expr->compound->request_semantics)
+		return;
+	scalar = expr->compound;
+	if (scalar_comparison_null(scalar) && !scalar->value.comparison_null_type)
+	{
+		scalar->default_null_type = true;
+		return;
+	}
+	if (scalar->kind != GQL_SCALAR_COALESCE || scalar->declared_type)
+		return;
+	for (arm = scalar; ; arm = arm->right)
+	{
+		if (!scalar_comparison_null(arm->left) || arm->left->value.comparison_null_type)
+			return;
+		if (!arm->continues_conditional)
+			break;
+	}
+	if (!scalar_comparison_null(arm->right) || arm->right->value.comparison_null_type)
+		return;
+	/* Establish that no argument supplies a context before typing any
+	 * literal. A mixed COALESCE must infer its type from its arguments. */
+	arm->right->default_null_type = true;
+	for (arm = scalar; ; arm = arm->right)
+	{
+		arm->left->default_null_type = true;
+		if (!arm->continues_conditional)
+			break;
+	}
+}
+
 static void
 lower_fixed_sort_key(const GqlQuery *query, const GqlBindings *bindings, GqlExpr *expr)
 {
 	int			binding;
 
 	expr->order_key = true;
+	if (request_reference_diagnostics(query))
+		default_input_sort_null(expr);
 	if (!can_stage_fixed_predicates(query))
 		return;
 	if (expr->kind == GQL_EXPR_COMPOUND && request_reference_diagnostics(query))
@@ -14287,6 +14327,11 @@ resolve_deferred_sort_key(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *
 	GqlScalarExpr *scalar;
 
 	expr->order_key = expr->deferred_sort_key = true;
+	/* §20.9 SR 8 c). A direct extremum takes the type of its operand. */
+	if (gql_is_vertical_aggregate(expr) && (expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX))
+		default_input_sort_null(expr->operand);
+	else
+		default_input_sort_null(expr);
 	if (expr->kind == GQL_EXPR_AGGREGATE && expr->operand != NULL &&
 		expr->operand->kind == GQL_EXPR_COMPOUND &&
 		expr->operand->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
@@ -47019,8 +47064,8 @@ material_element_result(const GqlScalarExpr *expr, const GqlValueType *row, uint
 
 #include "direct_projection_binding_type.h"
 
-static GqlValueType *
-projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit)
+GqlValueType *
+gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit)
 {
 	uint32		family;
 	const GqlExpr *ref = expr;
@@ -47139,7 +47184,7 @@ projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit)
 			family = expr->element_node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
 			return gql_value_type(family, !material_element_result(expr->operand->compound, row, family));
 		}
-		input = projection_site_type(expr->operand, row, false);
+		input = gql_projection_site_type(expr->operand, row, false);
 		if ((!expr->element_graph ||
 			 input->family == (expr->element_node ? GQL_TYPED_NODE : GQL_TYPED_EDGE)) &&
 			input->family != GQL_TYPED_NULL &&
@@ -47157,7 +47202,7 @@ projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit)
 		(expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX) &&
 		(family = element_image_family(expr->type)) != 0)
 	{
-		GqlValueType *input = projection_site_type(expr->operand, row, false);
+		GqlValueType *input = gql_projection_site_type(expr->operand, row, false);
 
 		return input->family == family ? gql_type_variant(input, true) : gql_value_type(family, true);
 	}
@@ -47168,7 +47213,7 @@ projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit)
 		(supported_numeric_type(expr->type) || expr->type == JSONBOID ||
 		 expr->type == TEXTOID || expr->type == gql_type_oid("property_scalar")))
 	{
-		GqlValueType *operand = projection_site_type(expr->operand, row, false);
+		GqlValueType *operand = gql_projection_site_type(expr->operand, row, false);
 
 		if (gql_is_numeric_family(operand->family) || operand->family == GQL_TYPED_STRING)
 			return gql_type_variant(operand, true);
@@ -47428,7 +47473,7 @@ publish_projected_aggregate_types(GqlQuery *query, List *keys)
 		if (key->column || !key->contains_aggregate)
 			continue;
 		name = next_order_column_name(output->table->element, output->record, &id);
-		type = projection_site_type(key->expr, output->table->element, query->grouping == GQL_GROUP_NONE);
+		type = gql_projection_site_type(key->expr, output->table->element, query->grouping == GQL_GROUP_NONE);
 		fields = lappend(fields, gql_type_field(name, type));
 	}
 	sites->return_table = gql_working_table(output->record, fields, false);
@@ -47462,7 +47507,7 @@ order_columns(const GqlQuery *query, const GqlWorkingTypes *input, List *visible
 		name = next_order_column_name(names, available, &id);
 		expr = key->column > 0 && key->column <= list_length(query->projections) ?
 			list_nth(query->projections, key->column - 1) : key->expr;
-		hidden = lappend(hidden, gql_type_field(name, projection_site_type(expr, available, query->grouping == GQL_GROUP_NONE)));
+		hidden = lappend(hidden, gql_type_field(name, gql_projection_site_type(expr, available, query->grouping == GQL_GROUP_NONE)));
 	}
 	if (query->grouping == GQL_GROUP_EXPLICIT)
 	{
@@ -47846,7 +47891,7 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan)
 
 			if (item.operand && !item.operand->table)
 				sites->aggregate_row = amended_row_types(item.row);
-			type = projection_site_type(expr, item.operand ? item.operand->record : row,
+			type = gql_projection_site_type(expr, item.operand ? item.operand->record : row,
 										item.row != NULL);
 
 			/* EXISTS consumes a SELECT by position. Its local aliases

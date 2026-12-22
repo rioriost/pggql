@@ -7685,6 +7685,64 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(checked == PG_GETARG_INT32(3));
 }
 
+/* §§16.17 SR 5 and 21.2 SR 67. Read the sort expression and its
+ * working sites after the production planner, before the SQL adapter. */
+PG_FUNCTION_INFO_V1(pg_gql_test_input_sort_key);
+
+Datum
+pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
+{
+	char	   *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	char	   *base = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	GqlGraphRef working;
+	GqlQuery   *query;
+	const GqlPageClause *page;
+	const GqlOrderKey *key;
+	const GqlValueType *type;
+	const GqlExpr *expr;
+	bool		empty = false;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph(graph, false, GetSessionUserId());
+	query = parse_test_request(source);
+	if (gql_has_page(&query->initial_page))
+		VERIFY(gql_plan_initial_page(query, &working, NULL, &empty));
+	VERIFY(gql_plan_query(query, &working, NULL, empty, false, false, false, false, false, NULL));
+	check_linear_sites(query);
+	expr = linitial(query->projections);
+	if (expr->kind == GQL_EXPR_EXISTS ||
+		(expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_REFERENCE &&
+		 expr->compound->reference->kind == GQL_EXPR_EXISTS))
+		query = projected_exists_child(expr);
+	page = gql_has_page(&query->initial_page) ? &query->initial_page : &query->input_page;
+	if (page->order_by == NIL && query->nmatch_clauses)
+		page = &query->match_clauses[0].page_after;
+	VERIFY(list_length(page->order_by) == 1 && gql_omitted_type(page->result));
+	key = linitial(page->order_by);
+	VERIFY(key->sites && gql_unit_child_input(&key->sites->key));
+	VERIFY(key->sites->order_result == key->sites->input.table);
+	VERIFY(!gql_omitted_type(key->sites->order_result));
+	expr = key->expr;
+	type = gql_projection_site_type(expr, key->sites->key.record, true);
+	VERIFY(type && !gql_omitted_type(type));
+	VERIFY(strcmp(gql_type_base(type->family)->name, base) == 0);
+	VERIFY(type->nullable == PG_GETARG_BOOL(3));
+	if (gql_is_vertical_aggregate(expr))
+	{
+		const GqlValueType *operand = gql_projection_site_type(expr->operand, key->sites->key.record, false);
+
+		VERIFY(key->contains_aggregate && !gql_omitted_type(operand));
+		VERIFY(gql_type_precedence(operand, type) == 0);
+	}
+	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_COMPARE)
+		VERIFY(check_comparison_null_operand(expr->compound->left, NULL, "STRING"));
+	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_CAST)
+		VERIFY(type->bounds.kind == GQL_BOUND_LENGTH && type->bounds.upper == 12);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §20.9. Inspect the projected GQL type before any SQL result coercion. */
 PG_FUNCTION_INFO_V1(pg_gql_test_aggregate_site);
 
