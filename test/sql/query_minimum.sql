@@ -5875,11 +5875,11 @@ BEGIN
     FOR fixture IN SELECT * FROM (VALUES
         (gql.pack_node_reference('reference_null_open',
              (SELECT id FROM reference_null_open.nodes WHERE 'Head'=ANY(labels)))::gql.property_scalar,
-         'gql.node_reference'::regtype),
+         'gql.node_reference'::regtype,'n'),
         (gql.pack_edge_reference('reference_null_open',
              (SELECT id FROM reference_null_open.edges WHERE label='Link'))::gql.property_scalar,
-         'gql.edge_reference'::regtype)
-    ) AS cases(value,carrier) LOOP
+         'gql.edge_reference'::regtype,'e')
+    ) AS cases(value,carrier,variable) LOOP
         args := ARRAY[ROW('p',fixture.value)::gql.parameter,
                       ROW('q',gql.pack_null_parameter(fixture.carrier))::gql.parameter];
         FOR choice IN VALUES
@@ -5906,6 +5906,20 @@ BEGIN
                 INTO STRICT result USING q,args;
             ASSERT result.l IS NULL AND result.r IS NULL AND result.v IS NOT DISTINCT FROM
                 CASE WHEN choice.column2 THEN gql.property_scalar_send(fixture.value) END,q;
+        END LOOP;
+        FOR choice IN VALUES
+            ('MATCH (n:Head)-[e:Link]->(m:Tail)',1),
+            ('OPTIONAL MATCH (n:Absent)-[e:Link]->(m:Tail)',1),
+            ('MATCH (n:Absent)-[e:Link]->(m:Tail)',0)
+        LOOP
+            q := format('%s RETURN COALESCE(%s,$p) AS v',choice.column1,fixture.variable);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+            EXECUTE format('SELECT count(*) AS n,
+                    count(*) FILTER (WHERE gql.property_scalar_send(v)=gql.property_scalar_send($3)) AS matched
+                    FROM gql.request($1,$2) t(v %s)',fixture.carrier)
+                INTO STRICT result USING q,args,fixture.value;
+            ASSERT result.n=choice.column2 AND result.matched=result.n,q;
         END LOOP;
     END LOOP;
     PERFORM gql.request('SESSION SET GRAPH minimum');

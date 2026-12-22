@@ -5534,10 +5534,11 @@ choice_results(const GqlScalarExpr *expr)
 	return lappend(results, (void *) expr);
 }
 
-/* §§20.4 and 20.7. Combine the declarations supplied by reference
- * parameters in the result arms, including arms which will not run. */
+/* §§20.4 and 20.7. Combine the declarations of the result arms,
+ * including arms which will not run. */
 static Oid
-bound_reference_result_carrier(const GqlScalarExpr *expr, bool *nullable)
+reference_result_carrier(const GqlScalarExpr *expr, const GqlValueType *row,
+						 bool comparison, bool *nullable)
 {
 	check_stack_depth();
 	if (expr->inlined_let || expr->value_subquery || expr->declared_type ||
@@ -5553,10 +5554,35 @@ bound_reference_result_carrier(const GqlScalarExpr *expr, bool *nullable)
 		*nullable |= value->bound_isnull;
 		return element_reference_type(value->bound_type);
 	}
+	if (expr->kind == GQL_SCALAR_REFERENCE)
+	{
+		const GqlExpr *ref = expr->reference;
+		const GqlValueType *field;
+		Oid			type;
+
+		if ((!comparison && row == NULL) ||
+			ref->kind != GQL_EXPR_ELEMENT_REFERENCE || ref->variable == NULL ||
+			ref->element_graph == NULL || !ref->element_graph->typed_properties ||
+			!OidIsValid(ref->element_graph->reference_graph))
+			return InvalidOid;
+		type = element_reference_type(ref->type);
+		/* The MATCH declaration gives the comparison literal its family.
+		 * Only the actual evaluation row gives a RETURN arm nullability. */
+		if (comparison)
+		{
+			*nullable = true;
+			return type;
+		}
+		field = gql_closed_field_type(row, ref->variable);
+		if (field == NULL || field->family != (ref->element_node ? GQL_TYPED_NODE : GQL_TYPED_EDGE))
+			return InvalidOid;
+		*nullable |= field->nullable;
+		return type;
+	}
 	if (expr->kind == GQL_SCALAR_NULLIF)
 	{
 		*nullable = true;
-		return bound_reference_result_carrier(expr->left, nullable);
+		return reference_result_carrier(expr->left, row, comparison, nullable);
 	}
 	if (is_choice(expr))
 	{
@@ -5577,7 +5603,7 @@ bound_reference_result_carrier(const GqlScalarExpr *expr, bool *nullable)
 				*nullable = true;
 				continue;
 			}
-			type = bound_reference_result_carrier(arm, nullable);
+			type = reference_result_carrier(arm, row, comparison, nullable);
 			if (!OidIsValid(type) || (OidIsValid(carrier) && carrier != type))
 				break;
 			carrier = type;
@@ -5591,14 +5617,14 @@ bound_reference_result_carrier(const GqlScalarExpr *expr, bool *nullable)
 }
 
 static GqlValueType *
-bound_reference_choice_type(const GqlScalarExpr *expr)
+reference_choice_type(const GqlScalarExpr *expr, const GqlValueType *row, bool comparison)
 {
 	Oid			carrier;
 	bool		nullable = false;
 
 	if (!conditional_operand(expr) || !expr->request_semantics)
 		return NULL;
-	carrier = bound_reference_result_carrier(expr, &nullable);
+	carrier = reference_result_carrier(expr, row, comparison, &nullable);
 	if (!OidIsValid(carrier))
 		return NULL;
 	return gql_value_type(carrier == gql_type_oid("node_reference") ? GQL_TYPED_NODE : GQL_TYPED_EDGE,
@@ -5734,7 +5760,7 @@ expression_descriptor(const GqlScalarExpr *expr)
 		return expr->value.comparison_null_type;
 	if (conditional_operand(expr))
 	{
-		GqlValueType *reference = bound_reference_choice_type(expr);
+		GqlValueType *reference = reference_choice_type(expr, NULL, false);
 
 		if (reference)
 			return reference;
@@ -6729,7 +6755,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 		return gql_value_type(expr->comparison_reference_family, true);
 	if (expr->kind == GQL_SCALAR_LITERAL && expr->value.bound_parameter && expr->value.bound_reference)
 		return expression_descriptor(expr);
-	type = bound_reference_choice_type(expr);
+	type = reference_choice_type(expr, NULL, true);
 	if (type)
 		return type;
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_PROPERTY)
@@ -47486,7 +47512,7 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 			return gql_binding_table_type(expr->compound->declared_type, false);
 		if (expr->compound->declared_type)
 			return expr->compound->declared_type;
-		reference = bound_reference_choice_type(expr->compound);
+		reference = reference_choice_type(expr->compound, NULL, false);
 		if (reference)
 			return reference;
 		if (expr->compound->request_semantics && character_result(expr->compound))
@@ -48269,12 +48295,15 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan)
 			GqlReturnItemSites item = gql_ungrouped_item(sites, expr);
 			const GqlWorkingTypes *declared = item.declared ? item.declared : &projection->input;
 			const char *name = expr->alias;
-			GqlValueType *type;
+			GqlValueType *type = NULL;
 
 			if (item.operand && !item.operand->table)
 				sites->aggregate_row = amended_row_types(item.row);
-			type = gql_projection_site_type(expr, item.operand ? item.operand->record : row,
-										item.row != NULL);
+			if (item.row && item.operand == item.row && expr->kind == GQL_EXPR_COMPOUND && !query->is_select)
+				type = reference_choice_type(expr->compound, item.row->record, false);
+			if (!type)
+				type = gql_projection_site_type(expr, item.operand ? item.operand->record : row,
+												item.row != NULL);
 
 			/* EXISTS consumes a SELECT by position. Its local aliases
 			 * may shadow fixed names. Keep the internal heading disjoint

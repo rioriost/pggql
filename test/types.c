@@ -3508,6 +3508,18 @@ check_reference_parameter_choices(void)
 		{"NULLIF($p,(NULL))", true},
 		{"COALESCE(NULLIF($q,$p),CASE WHEN TRUE THEN $p END)", true}
 	};
+	static const struct
+	{
+		const char *match;
+		const char *child_match;
+		bool		nullable;
+	} scopes[] = {
+		{"MATCH (n:N)-[e:Arc]->()", NULL, false},
+		{"MATCH (n:Missing)-[e:Arc]->()", NULL, false},
+		{"OPTIONAL MATCH (n:N)-[e:Arc]->()", NULL, true},
+		{"MATCH (n:N)-[e:Arc]->()", "MATCH (:N) ", false},
+		{"OPTIONAL MATCH (n:N)-[e:Arc]->()", "MATCH (:Missing) ", true}
+	};
 	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE, .entrysize = sizeof(GqlBoundParameter),
 		.hcxt = CurrentMemoryContext};
 	HTAB	   *parameters = hash_create("reference choice parameters", 3, &ctl,
@@ -3516,6 +3528,7 @@ check_reference_parameter_choices(void)
 	GqlBoundParameter *typed = hash_search(parameters, "q", HASH_ENTER, NULL);
 	GqlBoundParameter *untagged = hash_search(parameters, "untagged", HASH_ENTER, NULL);
 	GqlGraphRef working = {.auth_role = GetSessionUserId()};
+	GqlGraphRef graph = gql_validate_query_graph("ctx25", false, GetSessionUserId());
 	GqlRootInput root = gql_root_input();
 
 	untagged->value = (GqlValue) {0};
@@ -3601,6 +3614,27 @@ check_reference_parameter_choices(void)
 				checked_result_field(query, "v", family, true, -1);
 				VERIFY(context && context->family == family && context->nullable);
 			}
+		}
+		for (int i = 0; i < lengthof(scopes); i++)
+		{
+			const char *name = node ? "n" : "e";
+			const char *body = psprintf(
+				"RETURN COALESCE(%s,$p) AS v, CASE WHEN TRUE THEN $p ELSE %s END AS w,"
+				" (NULL) = COALESCE(%s,$p) AS c", name, name, name);
+			const char *source = scopes[i].child_match ?
+				psprintf("%s RETURN EXISTS { %s%s } AS hit", scopes[i].match, scopes[i].child_match, body) :
+				psprintf("%s %s", scopes[i].match, body);
+			GqlQuery   *query = gql_parse_query(source, NULL, parameters, &root);
+			const GqlValueType *context;
+
+			VERIFY(gql_plan_query(query, &graph, NULL, false, false, false, false, false, false, NULL));
+			if (scopes[i].child_match)
+				query = checked_exists_child(query);
+			checked_result_field(query, "v", family, scopes[i].nullable, -1);
+			checked_result_field(query, "w", family, scopes[i].nullable, -1);
+			comparison = llast(query->projections);
+			context = comparison->compound->left->value.comparison_null_type;
+			VERIFY(context && context->family == family && context->nullable);
 		}
 	}
 }
