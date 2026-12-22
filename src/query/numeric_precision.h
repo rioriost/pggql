@@ -8,13 +8,15 @@
 
 #include "../record_layout.h"
 
-/* Unconstrained numeric has a fixed budget of integer digits at each
- * supported scale. Count both parts for its decimal precision. */
+#define GQL_MAX_DECLARED_EXACT_SCALE (INT32_MAX - GQL_MAX_EXACT_INTEGER_DIGITS)
+
+/* The general exact declaration retains the integral digit budget of
+ * the carrier and adds its declared scale to form the precision. */
 // codeql[cpp/commented-out-code]
-/*@ requires 0 <= scale <= 16383; // @{
+/*@ requires 0 <= scale <= GQL_MAX_DECLARED_EXACT_SCALE; // @{
     assigns \nothing; // @{
     ensures \result == 131072 + scale; // @{
-    ensures scale <= \result <= 147455; // @{
+    ensures scale <= \result <= 2147483647; // @{
 */
 static int32_t
 general_decimal_precision(int32_t scale)

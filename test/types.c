@@ -4366,7 +4366,9 @@ check_replayed_arithmetic_context(void)
 		{"", "$p", "+$q", {0}, -1, 1, 520},
 		{"", "$q", "+$p", {0}, -1, 1, 520},
 		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = GQL_MAX_EXACT_SCALE - 519,
-			.bound_isnull = true}, -1, 1, 520},
+			.bound_isnull = true}, GQL_MAX_EXACT_SCALE + 1, 1, 520},
+		{"", "$q", "*$p", {.bound_type = NUMERICOID, .bound_exact_scale = GQL_MAX_EXACT_SCALE - 518,
+			.bound_isnull = true}, GQL_MAX_EXACT_SCALE + 2, 1, 520},
 		{"USE ctx25 MATCH (n:N) ", "n.v", "+$p", {0}, -1, 1, 520},
 		{"", "$q", "+ -2", {.literal = exact}, 481, 0, 520},
 		{"", "$q", "+ -2", {.bound_type = NUMERICOID, .bound_exact_scale = 481, .bound_isnull = true}, 481, 0, 520},
@@ -4488,12 +4490,12 @@ check_exact_scale_boundary(void)
 	static const struct
 	{
 		const char *result;
-		int			within_range;
-		int			above_range;
+		bool		quotient;
 	} cases[] = {
-		{"%s", GQL_MAX_EXACT_SCALE, GQL_EXACT_SCALE_OUT_OF_RANGE},
-		{"CASE WHEN TRUE THEN 1 ELSE (%s) END", GQL_MAX_EXACT_SCALE, GQL_EXACT_SCALE_OUT_OF_RANGE},
-		{"%s/$p", GQL_EXACT_QUOTIENT_SCALE, GQL_EXACT_QUOTIENT_SCALE}
+		{"%s", false},
+		{"CASE WHEN TRUE THEN 1 ELSE (%s) END", false},
+		{"COALESCE((%s),1)", false},
+		{"%s/$p", true}
 	};
 	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE, .entrysize = sizeof(GqlBoundParameter),
 		.hcxt = CurrentMemoryContext};
@@ -4516,7 +4518,7 @@ check_exact_scale_boundary(void)
 		appendStringInfoString(&product, "$q");
 		for (int step = 0; step < widths[i]; step++)
 			appendStringInfoString(&product, "*$p");
-		for (int excess = 0; excess <= 1; excess++)
+		for (int excess = 0; excess <= Min(widths[i], 2); excess++)
 		{
 			q->value = (GqlValue) {.bound_type = NUMERICOID, .bound_isnull = true,
 				.bound_exact_scale = GQL_MAX_EXACT_SCALE - widths[i] + excess};
@@ -4524,15 +4526,18 @@ check_exact_scale_boundary(void)
 			{
 				char	   *source = psprintf("RETURN %s AS v", fixture_value(cases[j].result, product.data));
 				GqlQuery   *query = gql_parse_query(source, NULL, parameters, &root);
-				int			expected = excess ? cases[j].above_range : cases[j].within_range;
+				int			expected = cases[j].quotient ? GQL_EXACT_QUOTIENT_SCALE : GQL_MAX_EXACT_SCALE + excess;
+				const GqlValueType *field;
+				GqlNumericDescriptor descriptor;
 
 				VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
 				projection = linitial(query->projections);
 				VERIFY(projection->kind == GQL_EXPR_COMPOUND);
 				scale = gql_scalar_declared_scale(projection->compound);
 				VERIFY(!scale.sql && scale.value == expected);
-				checked_result_field(query, "v", GQL_TYPED_DEC, true,
-									 expected <= GQL_MAX_EXACT_SCALE ? expected : -1);
+				field = checked_result_field(query, "v", GQL_TYPED_DEC, true, expected);
+				VERIFY(gql_numeric_descriptor(field, &descriptor) && descriptor.radix == 10 && descriptor.nullable);
+				VERIFY(descriptor.scale == expected && descriptor.precision == GQL_MAX_EXACT_INTEGER_DIGITS + expected);
 			}
 		}
 		pfree(product.data);

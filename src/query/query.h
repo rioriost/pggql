@@ -172,10 +172,10 @@ gql_visible_binding_name(const char *name)
 #define GQL_QUERY_MAX_INPUT_COLUMNS (4 * GQL_QUERY_MAX_COLUMNS)
 #define GQL_EXACT_QUOTIENT_SCALE 1000
 
-/* Supported exact scales are zero through GQL_MAX_EXACT_SCALE.
- * The first marker records a proven out-of-range declaration. */
+/* SQL execution uses one marker for scales it cannot apply. Keep the
+ * actual scale, when known, in the GQL declaration. */
 #define GQL_EXACT_SCALE_OUT_OF_RANGE (GQL_MAX_EXACT_SCALE + 1)
-#define GQL_UNKNOWN_EXACT_SCALE (GQL_EXACT_SCALE_OUT_OF_RANGE + 1)
+#define GQL_UNKNOWN_EXACT_SCALE PG_INT32_MAX
 
 typedef struct GqlExactScale
 {
