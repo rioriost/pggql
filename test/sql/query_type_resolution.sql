@@ -6739,16 +6739,12 @@ END $chain_count_limit$;
 RESET statement_timeout;
 
 -- A fixed star must publish the last in-range count and then reject one more.
-SET statement_timeout = '15s';
-DO $fixed_count_publication$
-DECLARE
-    count_sql text := 'MATCH ' ||
-        (SELECT string_agg(format('(a)-[:S%s]->(:L)', s), ', ' ORDER BY s)
-         FROM generate_series(0, 7) AS t(s)) || ' RETURN COUNT(*) AS n GROUP BY ()';
-    overflow_detail text;
+-- Bulk inserts maintain adjacency and need their own budget on CI runners.
+BEGIN;
+SET LOCAL statement_timeout = '60s';
+DO $fixed_count_setup$
 BEGIN
     PERFORM gql.create_graph('fixed_count_publication');
-    PERFORM gql.request('SESSION SET GRAPH fixed_count_publication');
 
     -- One hub contributes 2^k for each k between 0 and 62.
     WITH ids AS (
@@ -6776,7 +6772,17 @@ BEGIN
         FROM ids JOIN numbered ON id::bigint = ordinal + 128;
     ANALYZE fixed_count_publication.nodes;
     ANALYZE fixed_count_publication.edges;
+END $fixed_count_setup$;
 
+SET LOCAL statement_timeout = '15s';
+DO $fixed_count_publication$
+DECLARE
+    count_sql text := 'MATCH ' ||
+        (SELECT string_agg(format('(a)-[:S%s]->(:L)', s), ', ' ORDER BY s)
+         FROM generate_series(0, 7) AS t(s)) || ' RETURN COUNT(*) AS n GROUP BY ()';
+    overflow_detail text;
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH fixed_count_publication');
     ASSERT (SELECT n = 0 FROM gql.request(replace(count_sql, ':S7', ':Missing')) t(n bigint));
     ASSERT (SELECT n = 9223372036854775807 FROM gql.request(count_sql) t(n bigint)),
         'optimized COUNT failed to publish INT64_MAX';
@@ -6808,7 +6814,7 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH type_resolution');
     PERFORM gql.drop_graph('fixed_count_publication');
 END $fixed_count_publication$;
-RESET statement_timeout;
+COMMIT;
 
 -- §20.9 minimum RETURN uses one unit table per input row.
 DO $reference_units$
