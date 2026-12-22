@@ -808,6 +808,54 @@ BEGIN
 END $flag_graph_order_types$;
 ROLLBACK;
 
+-- §22.14 SR 1–2. Comparisons, sort keys and extrema have separate
+-- operand sites even in one query. COUNT does not order its operand.
+BEGIN;
+DO $ordering_sites$
+DECLARE
+    fixture record;
+    observed integer[];
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH ordering_sites ANY');
+    PERFORM gql.request('SESSION SET GRAPH ordering_sites');
+    PERFORM gql.request($gql$INSERT (:Probe {word:'a'}),(:Probe {word:'bb'}),(:Probe {word:'ccc'})$gql$);
+
+    FOR fixture IN VALUES
+        ('<',ARRAY[false,false,true]),('<=',ARRAY[false,true,true]),
+        ('>',ARRAY[true,false,false]),('>=',ARRAY[true,true,false]),
+        ('=',ARRAY[false,true,false]),('<>',ARRAY[true,false,true])
+    LOOP
+        q := format('MATCH (n:Probe) ORDER BY CHAR_LENGTH(n.word),n.word IS NULL
+            RETURN MIN(CHAR_LENGTH(n.word)) AS lo,MAX(CHAR_LENGTH(n.word)) AS hi,
+                COUNT(n.word) AS copies,CHAR_LENGTH(n.word) %s 2 AS hit
+            ORDER BY lo DESC,hi',fixture.column1);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ordering_sites')),q;
+        ASSERT (SELECT array_agg(lo ORDER BY ord)=ARRAY[3,2,1]
+                AND bool_and(hi=lo AND copies=1)
+                AND array_agg(hit ORDER BY ord)=fixture.column2
+                FROM ROWS FROM (gql.request(q) AS (lo integer,hi integer,copies bigint,hit boolean))
+                WITH ORDINALITY t(lo,hi,copies,hit,ord)),q;
+    END LOOP;
+
+    -- Open property controls locate the checks for each ordering
+    -- operand, without treating the Boolean RETURN key as open.
+    FOR fixture IN VALUES
+        (' MIN(n.min_input) AS lo,MAX(n.max_input) AS hi,COUNT(n.count_input) AS copies,n.cut <= 2 AS hit'),
+        (' n.cut <= 2 AS hit,MIN(n.min_input) AS lo,MAX(n.max_input) AS hi,COUNT(n.count_input) AS copies')
+    LOOP
+        q := 'MATCH (n:Probe) ORDER BY n.sort_first,n.sort_last DESC RETURN'||fixture.column1||' ORDER BY hit';
+        SELECT array_agg(character_position ORDER BY character_position) INTO observed
+        FROM gql.flag(q,'ordering_sites') WHERE feature_id='GA04';
+        ASSERT observed = (SELECT array_agg(pos ORDER BY pos) FROM unnest(ARRAY[
+            strpos(q,'n.sort_first'),strpos(q,'n.sort_last'),strpos(q,'n.min_input'),
+            strpos(q,'n.max_input'),strpos(q,' <= ')+1]) t(pos)),format('%s emitted %s',q,observed);
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $ordering_sites$;
+ROLLBACK;
+
 -- §§22.13 and 22.14 CR1. Written comparisons use the native open
 -- property's declared domain even when the reached value is a string.
 BEGIN;

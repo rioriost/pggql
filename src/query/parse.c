@@ -13217,12 +13217,12 @@ static uint32 flag_sort_family(const GqlExpr *expr, GqlSortScope scope);
 static uint32 flag_field_family(GqlSortScope scope, const GqlExpr *ref);
 
 static bool
-flag_has_initial_graph(const GqlParser *parser, const GqlQuery *query, bool aggregate_input)
+flag_has_initial_graph(const GqlParser *parser, const GqlQuery *query, bool input_scope)
 {
 	return query && query == parser->graph_flag_query &&
 		!query->select_input && !query->is_select && !query->quantified &&
 		!query->let_names && !query->composite_steps &&
-		query->mutation == GQL_MUTATION_NONE && (aggregate_input || query->grouping == GQL_GROUP_NONE);
+		query->mutation == GQL_MUTATION_NONE && (input_scope || query->grouping == GQL_GROUP_NONE);
 }
 
 /* IV011 includes BOOL and STRING for an ambient open element.
@@ -14134,7 +14134,9 @@ flag_comparison_domain(GqlParser *parser, const GqlScalarExpr *a,
 
 	if (incompatible_comparison_types(parser, a, b, projected, false))
 		flag_feature(parser, "GA04", start);
-	else if (flag_has_initial_graph(parser, query, false) &&
+	/* A preceding aggregate can mark the statement as implicitly
+	 * grouped while a written RETURN operand still reads its input. */
+	else if (flag_has_initial_graph(parser, query, !projected) &&
 			 incompatible_comparison_types(parser, a, b, projected, true))
 		flag_feature_at(parser, "GA04", source_position(parser, start))->requires_open_graph = true;
 }

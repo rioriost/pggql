@@ -543,6 +543,9 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("query_binding_tables/amended_sort", rules["16.17:SR5"].tests.split())
         for key in ("16.17:SR1", "22.14:SR1", "22.14:SR2"):
             self.assertIn("query_type_resolution/sort_domains", rules[key].tests.split(), key)
+        for key in ("22.14:SR1", "22.14:SR2"):
+            self.assertEqual(rules[key].verdict, "pass", key)
+            self.assertIn("query_iso_flags/ordering_sites", rules[key].tests.split(), key)
         self.assertIn("query_binding_tables/sort_references", rules["16.17:GR1"].tests.split())
         for key in ("5.3.2.6:D1", "5.3.2.6:D2"):
             self.assertIn("query_semantics/implicit_syntax", rules[key].tests.split())
