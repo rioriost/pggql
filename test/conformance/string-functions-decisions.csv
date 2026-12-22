@@ -2,7 +2,7 @@ rules,verdict,basis
 20.22:BNF527 20.22:BNF528 20.22:BNF531,pass,parse_character_function accepts both character length spellings. A byte string is not a character primary
 20.22:SR1 20.22:GR1,pass,scalar_operator_type returns INT4OID under ID068. SQL and framed paths count code points including combining marks and embedded zero and propagate NULL
 20.23:BNF552 20.23:BNF553 20.23:BNF554 20.23:BNF555,pass,parse_scalar_expr recognizes character primaries and chained or parenthesized concatenation. Mixed static byte and character operands are rejected
-20.23:SR1,pass,In the selected profile the literal and open string carriers have bounds zero to IL013. Concatenation retains that range by IL009 and the IL013 cap. Declaring fixed strings for operands requires additional features such as GA05 or GQ09
+20.23:SR1,pass,In the selected profile the literal and open string carriers have bounds zero to IL013. Concatenation retains that range by IL009 and the IL013 cap. Declaring fixed strings for operands requires additional features such as GA05 or GQ09. Either operand can be an IV011 property using its general STRING alternative. The declared bounds reach a bare comparison NULL in either position and in simple CASE
 20.23:SR2,pass,check_string_operand and resolve_string_family reject incompatible known types before scanning. Dynamic property inputs require a character value when reached
 20.23:GR1,pass,SQL and framed concatenation propagate null for missing operands at either end and inside chains
 20.23:GR2,pass,NFC inputs recompose across boundaries including Hangul and embedded-zero segments. IW017 preserves other sequences. At IL013 excess spaces are discarded but a nonspace raises 22001

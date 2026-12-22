@@ -5692,7 +5692,12 @@ BEGIN
         ('MATCH (n:Probe) ',$q$'ant'||('bo'||'ok')$q$,'STRING',1),
         ('MATCH (n:AbsentProbe) ',$q$'ant'||'bird'$q$,'STRING',0),
         ('OPTIONAL MATCH (n:AbsentProbe) ',$q$'ant'||'bird'$q$,'STRING',1),
-        ('MATCH (n:Probe) ',$q$n.word||'bird'$q$,'',1)
+        ('MATCH (n:Probe) ',$q$n.word||'bird'$q$,'STRING',1),
+        ('MATCH (n:Probe) ',$q$'bird'||(n).word$q$,'STRING',1),
+        ('MATCH (n:Probe) ',$q$(n.word)||n.word$q$,'STRING',1),
+        ('MATCH (n:Probe) ',$q$n.word||n.missing$q$,'STRING',1),
+        ('MATCH (n:AbsentProbe) ',$q$n.word||'bird'$q$,'STRING',0),
+        ('OPTIONAL MATCH (n:AbsentProbe) ',$q$n.word||'bird'$q$,'STRING',1)
     ) cases(prefix,peer,declared,cardinality) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN (%s) = (NULL) AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
@@ -5710,6 +5715,19 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
     ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
+    q := $q$MATCH (n:Probe) RETURN CASE NULL WHEN = UPPER(n.word||'bird')
+        THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v$q$;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
+    ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
+    q := 'MATCH (n:Probe) RETURN NULL=(n.amount||n.word) AS v';
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'numeric property accepted as a character operand';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+    END;
 
     -- §20.24. The length affects the value while the string source
     -- determines the comparison domain.
