@@ -4895,6 +4895,7 @@ check_numeric_result_type_names(void)
 	const GqlValueType *count = checked_result_field(query, "c", GQL_TYPED_DEC, false, 0);
 	const GqlValueType *decimal = checked_result_field(query, "d", GQL_TYPED_DEC, true, 1000);
 	const GqlValueType *whole = parsed_scalar_field("DECIMAL(9,0)", true);
+	const GqlValueType *deferred = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, -1, true);
 	GqlValueType nullable_count = *count;
 	GqlNumericDescriptor i;
 	GqlNumericDescriptor c;
@@ -4918,6 +4919,51 @@ check_numeric_result_type_names(void)
 	VERIFY(gql_store_candidate(integer, &nullable_count) && gql_store_candidate(&nullable_count, integer));
 	VERIFY(!gql_types_compatible(integer, decimal) && !gql_types_compatible(decimal, integer));
 	VERIFY(!gql_types_compatible(integer, &nullable_count) && !gql_types_compatible(&nullable_count, integer));
+	/* A deferred scale prevents a complete DECIMAL descriptor, but
+	 * does not change its declared name to the binary integer name. */
+	VERIFY(!gql_numeric_descriptor(deferred, &w));
+	VERIFY(gql_types_compatible(deferred, decimal) && gql_types_compatible(decimal, deferred));
+	VERIFY(!gql_types_compatible(deferred, integer) && !gql_types_compatible(integer, deferred));
+	VERIFY(!gql_types_compatible(deferred, &nullable_count) && !gql_types_compatible(&nullable_count, deferred));
+	VERIFY(gql_store_candidate(deferred, integer) && gql_store_candidate(integer, deferred));
+}
+
+static void
+check_unit_result_type_names(void)
+{
+	static const char source[] =
+		"RETURN CASE WHEN TRUE THEN 1/8 END AS q,"
+		" CASE WHEN TRUE THEN (1/8)*(1/1) END AS p,"
+		" CASE WHEN FALSE THEN TRUE END AS b, CASE WHEN FALSE THEN 'x' END AS s";
+	static const char sql[] =
+		"SELECT q = 0.125 AND p = q AND pg_catalog.scale(q) = 1000"
+		" AND pg_catalog.scale(p) = 2000 AND b IS NULL AND s IS NULL"
+		" FROM gql.request($1) r(q numeric, p numeric, b boolean, s text)";
+	GqlQuery   *query = working_query(source);
+	const GqlValueType *quotient = checked_result_field(query, "q", GQL_TYPED_DEC, true, 1000);
+	const GqlValueType *product = checked_result_field(query, "p", GQL_TYPED_DEC, true, 2000);
+	const GqlValueType *boolean = checked_result_field(query, "b", GQL_TYPED_BOOL, true, -1);
+	const GqlValueType *string = checked_result_field(query, "s", GQL_TYPED_STRING, true, -1);
+	GqlNumericDescriptor q;
+	GqlNumericDescriptor p;
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(source);
+	Datum		result;
+	bool		isnull;
+
+	VERIFY(gql_numeric_descriptor(quotient, &q) && !strcmp(q.preferred, "DECIMAL(132072,1000)"));
+	VERIFY(gql_numeric_descriptor(product, &p) && !strcmp(p.preferred, "DECIMAL(133072,2000)"));
+	VERIFY(gql_types_compatible(quotient, product) && gql_types_compatible(product, quotient));
+	VERIFY(gql_types_compatible(boolean, parsed_scalar_field("BOOL", true)));
+	VERIFY(gql_types_compatible(boolean, parsed_scalar_field("BOOLEAN", true)));
+	VERIFY(gql_types_compatible(string, parsed_scalar_field("STRING", true)));
+	VERIFY(!gql_types_compatible(boolean, string) && !gql_types_compatible(string, boolean));
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1)", 1, &argtype, &argument,
+							 NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
 }
 
 /* §§4.16.5.1 and 22.19. The declared scale of a product belongs to
@@ -5031,6 +5077,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	check_unit_scalar_row();
 	check_numeric_result_type_names();
+	check_unit_result_type_names();
 	check_approximate_type_names();
 	check_exact_choice_product_scales();
 	check_parameter_sites();

@@ -461,18 +461,22 @@ gql_types_compatible(const GqlValueType *a, const GqlValueType *b)
 	check_stack_depth();
 	if (a->nullable != b->nullable || gql_type_base(a->family) != gql_type_base(b->family))
 		return false;
-	/* §4.12.8. Compare specific names for approximate and binary
-	 * exact types even when they share a base and a SQL carrier. */
-	if (a->family == b->family &&
-		(a->family == GQL_TYPED_DEC || a->family == GQL_TYPED_FLOAT))
+	/* §4.12.8. The numeric name can be known before the precision
+	 * and scale have been resolved. Binary exact names follow the
+	 * normalized signedness and width. */
+	if (a->family == GQL_TYPED_DEC && b->family == GQL_TYPED_DEC)
 	{
-		GqlNumericDescriptor left;
-		GqlNumericDescriptor right;
+		GqlTypeBounds left = a->bounds;
+		GqlTypeBounds right = b->bounds;
+		bool		left_binary = left.kind == GQL_BOUND_SIGNED || left.kind == GQL_BOUND_UNSIGNED;
+		bool		right_binary = right.kind == GQL_BOUND_SIGNED || right.kind == GQL_BOUND_UNSIGNED;
 
-		if (gql_numeric_descriptor(a, &left) && gql_numeric_descriptor(b, &right) &&
-			(left.radix == 2 || right.radix == 2) && strcmp(left.preferred, right.preferred))
+		if ((left_binary || right_binary) && (left.kind != right.kind || left.upper != right.upper))
 			return false;
 	}
+	if (a->family == GQL_TYPED_FLOAT && b->family == GQL_TYPED_FLOAT &&
+		(a->bounds.kind == GQL_BOUND_FLOAT32) != (b->bounds.kind == GQL_BOUND_FLOAT32))
+		return false;
 	if (gql_type_base(a->family)->object_base)
 		return gql_reference_compatible(a->open, b->open,
 									   !a->open && !b->open && type_key(a, b, false) == 0);
