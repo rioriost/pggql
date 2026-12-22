@@ -2725,6 +2725,43 @@ BEGIN
 END $shared_exists_inherited_sites$;
 ROLLBACK;
 
+-- §§4.8.1 and 19.4 SR 2. A shared graph-pattern shortcut still
+-- declares the system-named TRUE result at every source occurrence.
+CREATE FUNCTION pg_temp.check_shared_exists_shorthand_sites(text,text,boolean,boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_shorthand_sites' LANGUAGE C STRICT;
+DO $shared_exists_shorthand_sites$
+DECLARE
+    form record;
+    p record;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    FOR form IN SELECT * FROM (VALUES
+        ('EXISTS { (n:N) }','EXISTS { (m:N) }',true,true,false,ARRAY[]::text[]),
+        ('EXISTS { (:Missing) }','EXISTS { (:Missing) }',true,false,true,ARRAY[]::text[]),
+        ('EXISTS ((n:N))','EXISTS ((m:N))',true,false,false,ARRAY[]::text[]),
+        ('EXISTS { OPTIONAL MATCH (n:Missing) }','EXISTS { OPTIONAL MATCH (m:Missing) }',
+         false,false,false,ARRAY['GQ22']),
+        ('EXISTS { MATCH (n:Missing) RETURN TRUE AS a }','EXISTS { MATCH (m:Missing) RETURN TRUE AS b }',
+         false,false,true,ARRAY[]::text[])
+    ) AS f(first_test,second_test,shorthand,stable,expected,flags) LOOP
+        arms := format('WHEN %s THEN FALSE WHEN %s THEN %s ',form.first_test,form.second_test,
+                       CASE WHEN form.stable THEN 'FALSE' ELSE 'TRUE' END);
+        FOR p IN SELECT * FROM (VALUES ('',1),('MATCH (host:N) ',2),('MATCH (host:Missing) ',0),
+                        ('OPTIONAL MATCH (host:Missing) ',1)) AS i(prefix,rows) LOOP
+            q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+            control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+            ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q) ORDER BY feature_id)=form.flags,q;
+            ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q,'ctx25') ORDER BY feature_id)=form.flags,q;
+            ASSERT pg_temp.check_shared_exists_shorthand_sites(q,control,form.shorthand,form.stable),
+                form.second_test || ' ' || p.prefix;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=form.expected)=count(*)
+                    FROM gql.request(q) t(v boolean)),form.second_test || ' ' || p.prefix;
+        END LOOP;
+    END LOOP;
+END $shared_exists_shorthand_sites$;
+
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_boolean_sites' LANGUAGE C;
 DO $boolean_sites$

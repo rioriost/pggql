@@ -7267,6 +7267,65 @@ pg_gql_test_shared_exists_match_sites(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §19.4 SR 2. The witness shortcut and each lexical occurrence
+ * declare the same private Boolean result as an independently planned child. */
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_shorthand_sites);
+
+Datum
+pg_gql_test_shared_exists_shorthand_sites(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		shorthand = PG_GETARG_BOOL(2);
+	bool		stable = PG_GETARG_BOOL(3);
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlExpr    *result;
+	List	   *occurrences;
+	List	   *controls;
+	ListCell   *cell;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+	query = parse_test_request(source);
+	result = linitial(query->projections);
+	occurrences = case_exists_occurrences(result);
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	controls = case_exists_occurrences(linitial(fixed_result_query("ctx25", independent)->projections));
+	VERIFY(list_length(occurrences) == 180 && list_length(controls) == 2);
+	VERIFY(((const GqlExpr *) linitial(occurrences))->exists_run);
+	VERIFY(result->compound->continues_conditional != stable);
+	foreach(cell, occurrences)
+	{
+		int			index = foreach_current_index(cell);
+		const GqlExpr *probe = lfirst(cell);
+		const GqlExpr *control = list_nth(controls, index % 2);
+		const GqlQuery *child = probe->exists_match;
+		const GqlQuerySites *sites = child->sites;
+		const GqlQuerySites *expected = control->exists_match->sites;
+		const GqlTypeField *field;
+
+		VERIFY(child->exists_graph_pattern == shorthand && expected && !control->exists_run);
+		if (shorthand && index != 0)
+			VERIFY(!child->implicit_exists_result && !child->projections);
+		if (!shorthand && !sites)
+			continue;
+		VERIFY(sites && gql_unit_child_input(&sites->match.input));
+		VERIFY(sites->match_count == 1 && gql_omitted_type(sites->match.result));
+		VERIFY(gql_linear_sites_match(sites) && gql_returns_working_table(&sites->composite));
+		VERIFY(!gql_type_precedence(sites->match.output.record, expected->match.output.record));
+		VERIFY(!gql_type_precedence(sites->match.output.table, expected->match.output.table));
+		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
+		VERIFY(list_length(sites->composite.result->element->fields) == 1);
+		field = linitial(sites->composite.result->element->fields);
+		VERIFY(field->type->family == GQL_TYPED_BOOL && !field->type->nullable);
+		if (shorthand)
+			VERIFY(!gql_visible_binding_name(field->name));
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 
 /* §20.1 SR 1. Null values and zero-element constructors have
  * declared value types alongside the omitted statement result. */

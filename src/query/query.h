@@ -1704,6 +1704,7 @@ typedef struct GqlQuery
 	const char *procedure_start;	/* Source span of an EXISTS operand. */
 	int			procedure_bytes;
 	int			exists_bodies;	/* Includes this body and all nested EXISTS. */
+	bool		exists_graph_pattern; /* A bare graph pattern is the source EXISTS operand. */
 	bool		implicit_exists_result;
 	bool		omitted_result;
 	bool		session_command_only;

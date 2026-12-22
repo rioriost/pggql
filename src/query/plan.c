@@ -43841,13 +43841,19 @@ emit_exists_probe_dispatch(StringInfo sql, GqlQuery *query, GqlBindings *binding
 
 /* §4.8.1. Shared probes retain their own RETURN declarations. */
 static bool
-exists_occurrence_return(const GqlQuery *child)
+exists_occurrence_scope(const GqlQuery *child)
 {
 	return child->mutation == GQL_MUTATION_NONE && !child->is_select && !child->select_input &&
 		!child->select_where && child->grouping == GQL_GROUP_NONE && !child->yield_projection &&
-		!child->omitted_result && !child->implicit_exists_result && child->return_star_position == 0 &&
+		!child->omitted_result && child->return_star_position == 0 &&
 		!gql_has_page(&child->initial_page) && !gql_has_page(&child->input_page) &&
-		!gql_has_page(&child->result_page) && child->projections != NIL;
+		!gql_has_page(&child->result_page);
+}
+
+static bool
+exists_occurrence_return(const GqlQuery *child)
+{
+	return exists_occurrence_scope(child) && !child->implicit_exists_result && child->projections != NIL;
 }
 
 /* A closed scalar expression can use ordinary resolution without
@@ -43962,7 +43968,7 @@ exists_local_match_pattern(const GqlQuery *child, const GqlValueType *record)
 			return NULL;
 	}
 	if (pattern->nedges == 0)
-		return pattern->nodes[0].name ? pattern : NULL;
+		return pattern;
 	edge = &pattern->edges[0];
 	left = pattern->nodes[0].name;
 	right = pattern->nodes[1].name;
@@ -44014,6 +44020,8 @@ exists_occurrence_element_family(const GqlQuery *child, const GqlQuery *represen
 	if (!pattern || !model || pattern->graph || model->graph != &representative->working_graph ||
 		pattern->nedges != model->nedges)
 		return 0;
+	if (pattern->nedges == 0 && (!pattern->nodes[0].name || !model->nodes[0].name))
+		return 0;
 	if (pattern->nedges == 1 &&
 		(pattern->edges[0].direction != model->edges[0].direction ||
 		 (pattern->nodes[0].name == NULL) != (model->nodes[0].name == NULL) ||
@@ -44027,6 +44035,27 @@ exists_occurrence_element_family(const GqlQuery *child, const GqlQuery *represen
 	if (same_name(item->variable, name))
 		return pattern->nedges == 0 ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
 	return exists_inherited_occurrence_family(item, representative);
+}
+
+/* §19.4 SR 2. A graph-pattern shorthand has a logical TRUE column
+ * even when its execution only tests for a witness. */
+static bool
+exists_occurrence_shorthand(const GqlQuery *child, const GqlQuery *representative)
+{
+	const GqlValueType *record = representative->program_input.record;
+	const GqlPattern *pattern;
+	const GqlPattern *model;
+
+	if (!child->exists_graph_pattern || !representative->exists_graph_pattern ||
+		!representative->implicit_exists_result || child->implicit_exists_result ||
+		child->projections || child->optional_match || representative->optional_match ||
+		!exists_occurrence_scope(child))
+		return false;
+	pattern = exists_local_match_pattern(child, record);
+	model = exists_local_match_pattern(representative, record);
+	return pattern && model && pattern->nedges == 0 && model->nedges == 0 &&
+		!pattern->graph && model->graph == &representative->working_graph &&
+		(pattern->nodes[0].name == NULL) == (model->nodes[0].name == NULL);
 }
 
 static void
@@ -44077,6 +44106,11 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 					resolve_unit_scalar(child, &bindings, item);
 				}
 			}
+			resolve_working_types(child, &unit, NULL);
+		}
+		else if (exists_occurrence_shorthand(child, representative))
+		{
+			child->program_input = representative->program_input;
 			resolve_working_types(child, &unit, NULL);
 		}
 	}
@@ -48744,7 +48778,7 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *
 	star = returns_input_heading(query, &projection->input);
 	/* §19.4 SR 2. Both the witness shortcut and the materialized
 	 * shorthand have one system-named Boolean result. */
-	if (query->ambient_query && query->implicit_exists_result)
+	if (query->exists_graph_pattern || (query->ambient_query && query->implicit_exists_result))
 	{
 		star = false;
 		fields = list_make1(gql_type_field(GQL_PRIVATE_PREFIX "exists", gql_value_type(GQL_TYPED_BOOL, false)));

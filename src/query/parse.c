@@ -6221,6 +6221,7 @@ parse_exists_match(GqlParser *parser, bool terminal_order)
 			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
 						"GQL EXISTS with USE requires braces");
 		parse_graph_pattern(parser, match, &written_edges, operand_start);
+		match->exists_graph_pattern = true;
 		join_let_bindings(parser, match, 0);
 	}
 	if (keyword(parser, "RETURN"))
