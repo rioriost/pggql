@@ -793,6 +793,7 @@ typedef struct GqlValue
 	int			literal_bytes;
 	Oid			bound_type;		/* Native typed parameter, including a declared NULL. */
 	int			bound_exact_scale;
+	bool		session_parameter;	/* Scalar resolved from the session dictionary. */
 	Datum		bound_value;
 	bool		bound_isnull;
 	bool		bound_reference;

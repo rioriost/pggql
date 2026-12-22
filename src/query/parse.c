@@ -3145,6 +3145,7 @@ value(GqlParser *parser)
 		{
 			result.parameter = NULL;
 			missing = !gql_session_value(parser->text, &result);
+			result.session_parameter = !missing;
 		}
 		if (missing)
 			parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,

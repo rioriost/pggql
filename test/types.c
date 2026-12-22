@@ -9392,8 +9392,20 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 	int			checked;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
-	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
-							   text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	if (PG_NARGS() == 5)
+	{
+		GqlGraphRef working = gql_validate_query_graph(text_to_cstring(PG_GETARG_TEXT_PP(0)), false,
+													   GetSessionUserId());
+		GqlRootInput root = gql_root_input();
+		HTAB	   *parameters = gql_read_bound_parameters(PG_GETARG_ARRAYTYPE_P(4), true);
+
+		query = gql_parse_query(text_to_cstring(PG_GETARG_TEXT_PP(1)), NULL, parameters, &root);
+		VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+		check_linear_sites(query);
+	}
+	else
+		query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
+								   text_to_cstring(PG_GETARG_TEXT_PP(1)));
 	/* Explicit EXISTS projections expose the same comparison sites in their
 	 * nested predicates and RETURN expressions as the outer query does. */
 	while (query->projections != NIL)

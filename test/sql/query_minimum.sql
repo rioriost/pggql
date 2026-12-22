@@ -7211,6 +7211,84 @@ BEGIN
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'',0),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request('USE comparison_null_open '||q) t(v boolean)),q;
 END $comparison_null_sites$;
+
+CREATE FUNCTION pg_temp.check_parameter_comparison_null_site(text,text,text,integer,gql.parameter[]) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
+DO $parameter_nullif_factors$
+DECLARE
+    sample record;
+    body text;
+    args gql.parameter[];
+    q text;
+    detail text;
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        (gql.pack_property_scalar('-2147483648'::integer),2147483648::numeric,true),
+        (gql.pack_property_scalar(0::integer),NULL::numeric,false),
+        (gql.pack_null_parameter('integer'),NULL::numeric,false)
+    ) cases(parameter,expected,minimum) LOOP
+        args := ARRAY[ROW('int_arg',sample.parameter)::gql.parameter];
+        FOREACH body IN ARRAY ARRAY['-NULLIF($int_arg,0)',
+            '-(CASE WHEN $int_arg=0 THEN NULL ELSE $int_arg END)'] LOOP
+            q := format('RETURN %s AS v',body);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT (SELECT v IS NOT DISTINCT FROM sample.expected AND (v IS NULL OR scale(v)=0)
+                    FROM gql.request(q,args) t(v numeric)),q;
+            q := format('RETURN (NULL) = (%s) AS v',body);
+            ASSERT pg_temp.check_parameter_comparison_null_site('comparison_null_open',q,
+                'DECIMAL(131072,0)',1,args),q;
+        END LOOP;
+        IF sample.minimum THEN
+            BEGIN
+                PERFORM FROM gql.request('RETURN -$int_arg AS v',args) t(v integer);
+                RAISE EXCEPTION 'direct sign did not preserve INT32 range';
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT detail = 'Status: error: data exception - numeric value out of range',detail;
+            END;
+        END IF;
+    END LOOP;
+END $parameter_nullif_factors$;
+
+-- The parameter reference retains its PVT whether it supplies an
+-- operand directly or the comparison of a simple CASE selector.
+DO $saved_parameter_null_sites$
+DECLARE
+    sample record;
+    args gql.parameter[];
+    form text;
+    q text;
+    expected_checks integer;
+    empty_args gql.parameter[] := ARRAY[]::gql.parameter[];
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        ('saved_int',gql.pack_property_scalar(17::integer),'INT32'),
+        ('saved_int_null',gql.pack_null_parameter('integer'),'INT32'),
+        ('saved_exact',gql.pack_exact_scalar(1.2500),'DECIMAL(131076,4)'),
+        ('saved_exact_null',gql.pack_null_parameter('numeric',4),'DECIMAL(131076,4)'),
+        ('saved_text_null',gql.pack_null_parameter('text'),'STRING'),
+        ('saved_bool',gql.pack_property_scalar(false),'BOOLEAN')
+    ) cases(parameter_name,parameter,declared) LOOP
+        args := ARRAY[ROW(sample.parameter_name,sample.parameter)::gql.parameter];
+        PERFORM gql.request(format('SESSION SET VALUE $%s = $%s',sample.parameter_name,sample.parameter_name),args);
+        FOREACH form IN ARRAY ARRAY['RETURN NULL = $%s AS v','RETURN $%s = (NULL) AS v',
+            'RETURN CASE NULL WHEN = $%s THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v']
+        LOOP
+            q := format(form,sample.parameter_name);
+            expected_checks := CASE WHEN form LIKE '%CASE%' THEN 2 ELSE 1 END;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_parameter_comparison_null_site('comparison_null_open',q,
+                sample.declared,expected_checks,args),q;
+            ASSERT pg_temp.check_parameter_comparison_null_site('comparison_null_open',q,
+                sample.declared,expected_checks,empty_args),q;
+            ASSERT (SELECT v IS NOT DISTINCT FROM CASE WHEN expected_checks = 2 THEN FALSE END
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+        PERFORM gql.request(format('SESSION RESET PARAMETER $%s',sample.parameter_name));
+    END LOOP;
+END $saved_parameter_null_sites$;
 ROLLBACK;
 
 -- §21.2 SR 67. A local singleton retains its reference declaration in

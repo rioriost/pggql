@@ -5747,8 +5747,9 @@ gql_session_has_parameter(const char *name)
 }
 
 /* §22.1 SR 5 d) ii). Check a referenced parameter before evaluating
- * any expression, including dead CASE arms. An untyped SQL NULL denotes
- * the null type. A typed NULL must satisfy the declared family and scale. */
+ * any expression, including dead CASE arms. A typed NULL must satisfy
+ * the declared family and scale. The unframed SQL NULL is accepted
+ * under the legacy host convention. */
 bool
 gql_session_accepts_binding(const char *name, const GqlValue *value)
 {

@@ -1661,10 +1661,11 @@ an explicit declared type. Pass a SQL `regtype`: `boolean`, `integer`,
 or `gql.edge_reference`. The optional exact
 scale defaults to 0; only `numeric` allows a nonzero scale, up to 16,383.
 For example, `ROW('amount', gql.pack_null_parameter('numeric', 4))::gql.parameter`
-binds a NULL exact number with scale 4. The declaration participates in
-static typing even when the value is NULL. A plain SQL NULL in the
-parameter pair still supplies no explicit type. These typed NULL carriers
-are accepted only as request parameters, not as stored properties.
+binds a NULL exact number with scale 4. The declaration applies to every
+reference to that parameter. With the legacy host convention, a plain SQL
+NULL field supplies no type and each use can take a contextual type.
+Use a typed NULL frame to supply one declared type per parameter.
+These frames are available for request parameters.
 
 For an element in a `native-typed-v3` graph, bind
 `gql.pack_node_reference(graph_name, id)` or `gql.pack_edge_reference(graph_name, id)`
