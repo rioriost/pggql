@@ -2954,7 +2954,8 @@ ROLLBACK;
 
 -- §14.11 SR 11. A shared unit keeps its own aliases and declared
 -- types for fixed references, properties and literals.
-CREATE FUNCTION pg_temp.check_shared_exists_return_sites(text,text,boolean,boolean,boolean DEFAULT true) RETURNS boolean
+CREATE FUNCTION pg_temp.check_shared_exists_return_sites(text,text,integer,boolean,boolean DEFAULT true,
+    gql.parameter[] DEFAULT ARRAY[]::gql.parameter[],integer DEFAULT -1) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_return_sites' LANGUAGE C STRICT;
 BEGIN;
 DO $shared_exists_mixed_projection$
@@ -2994,7 +2995,7 @@ BEGIN
             q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
             control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
-            ASSERT pg_temp.check_shared_exists_return_sites(q,control,form.headings,true),control;
+            ASSERT pg_temp.check_shared_exists_return_sites(q,control,CASE WHEN form.headings THEN 180 ELSE 1 END,true),control;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
                     FROM gql.request(q) t(v boolean)),control;
         END LOOP;
@@ -3005,7 +3006,7 @@ BEGIN
     control := 'MATCH (host:Q299Source) RETURN CASE ' || arms || 'ELSE TRUE END AS v';
     ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q) ORDER BY feature_id)=ARRAY['GQ01'],control;
     ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q,'ctx25') ORDER BY feature_id)=ARRAY['GQ01'],control;
-    ASSERT pg_temp.check_shared_exists_return_sites(q,control,false,false),control;
+    ASSERT pg_temp.check_shared_exists_return_sites(q,control,1,false),control;
     ASSERT (SELECT count(*)=1 AND bool_and(v IS FALSE) FROM gql.request(q) t(v boolean)),control;
     FOREACH q IN ARRAY ARRAY[
         'MATCH (host:Q299Source) RETURN EXISTS { RETURN host.word AS host,host AS a } AS v',
@@ -3061,7 +3062,7 @@ BEGIN
             control := route.prefix || 'RETURN CASE ' || rewrite_arms || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
             ASSERT NOT EXISTS (SELECT FROM gql.flag(control)) AND NOT EXISTS (SELECT FROM gql.flag(control,'ctx25')),control;
-            ASSERT pg_temp.check_shared_exists_return_sites(q,control,true,true,false),form.expression;
+            ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,false),form.expression;
             ASSERT (SELECT count(*)=route.rows AND count(*) FILTER (WHERE v IS FALSE)=route.rows
                     FROM gql.request(q) t(v boolean)),form.expression;
         END LOOP;
@@ -3104,13 +3105,62 @@ BEGIN
             q := route.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
             control := route.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
-            ASSERT pg_temp.check_shared_exists_return_sites(q,control,true,true,false),control;
+            ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,false),control;
             ASSERT (SELECT count(*)=route.rows AND count(*) FILTER (WHERE v IS FALSE)=route.rows
                     FROM gql.request(q) t(v boolean)),control;
         END LOOP;
     END LOOP;
 END $shared_exists_mixed_scalar_headings$;
 ROLLBACK;
+
+-- §§4.8.1 and 20.4. A bound scalar keeps its PVT inside a shared
+-- conditional expression, including a typed NULL with its own scale.
+BEGIN;
+DO $shared_exists_bound_conditional_headings$
+DECLARE
+    kind record;
+    route record;
+    form record;
+    arguments gql.parameter[];
+    arms text;
+    q text;
+    control text;
+BEGIN
+    PERFORM gql.request($gql$INSERT (:Q313Host {word:'ant',code:7})$gql$);
+    FOR kind IN SELECT * FROM (VALUES
+        (gql.pack_exact_scalar(7.00),gql.pack_exact_scalar(7.0000),180),
+        (gql.pack_null_parameter('numeric',2),gql.pack_null_parameter('numeric',4),180),
+        (NULL::gql.property_scalar,gql.pack_exact_scalar(7.0000),91)
+    ) pairs(p,q,sites) LOOP
+        arguments := ARRAY[ROW('p',kind.p)::gql.parameter,ROW('q',kind.q)::gql.parameter];
+        FOR form IN SELECT * FROM (VALUES
+            ('host AS z,$p AS a','host AS y,$q AS b'),
+            ('host AS z,NULLIF($p,99) AS a','host AS y,NULLIF($q,99) AS b'),
+            ('NULLIF($p,99) AS a','NULLIF($q,99) AS b'),
+            ('CASE WHEN TRUE THEN $p ELSE 9 END AS z,host.word AS a',
+             'CASE WHEN TRUE THEN $q ELSE 9 END AS y,host.code AS b'),
+            ('CASE $p WHEN 7 THEN $p ELSE 9 END AS z,host.word AS a',
+             'CASE $q WHEN 7 THEN $q ELSE 9 END AS y,host.code AS b')
+        ) forms(items,paired_items) LOOP
+            arms := format('WHEN EXISTS { RETURN %s } THEN FALSE WHEN EXISTS { RETURN %s } THEN TRUE ',
+                           form.items,form.paired_items);
+            FOR route IN SELECT * FROM (VALUES
+                ('MATCH (host:Q313Host) ',1),
+                ('OPTIONAL MATCH (host:Missing) ',1),
+                ('MATCH (host:Missing) ',0)
+            ) routes(prefix,rows) LOOP
+                q := route.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+                control := route.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
+                ASSERT pg_temp.check_shared_exists_return_sites(q,control,kind.sites,true,false,arguments,90),control;
+                ASSERT (SELECT count(*)=route.rows AND count(*) FILTER (WHERE v IS FALSE)=route.rows
+                        FROM gql.request(q,arguments) t(v boolean)),control;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $shared_exists_bound_conditional_headings$;
+ROLLBACK;
+DROP FUNCTION pg_temp.check_shared_exists_return_sites(text,text,integer,boolean,boolean,gql.parameter[],integer);
 
 -- §§4.8.1 and 20.11 SR 3 b). Each shared raw property projection
 -- declares IV011 under its own alias, including on a padded row.

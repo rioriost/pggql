@@ -797,10 +797,10 @@ pg_gql_test_request_context(PG_FUNCTION_ARGS pg_attribute_unused())
 }
 
 static GqlQuery *
-parse_test_request(const char *source)
+parse_test_request_with_parameters(const char *source, HTAB *parameters)
 {
 	GqlRootInput root = gql_root_input();
-	GqlQuery   *query = gql_parse_query(source, NULL, NULL, &root);
+	GqlQuery   *query = gql_parse_query(source, NULL, parameters, &root);
 	const GqlQuery *first = query;
 
 	while (first->select_input && !first->program_input.record)
@@ -809,6 +809,12 @@ parse_test_request(const char *source)
 	VERIFY(first->program_input.record == root.types.record);
 	VERIFY(first->program_input.table == root.types.table);
 	return query;
+}
+
+static GqlQuery *
+parse_test_request(const char *source)
+{
+	return parse_test_request_with_parameters(source, NULL);
 }
 
 /* §14.9. A single physical sort can represent many empty statements.
@@ -7573,22 +7579,32 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 {
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
-	bool		headings = PG_GETARG_BOOL(2);
+	int			expected_sites = PG_GETARG_INT32(2);
 	bool		records = PG_GETARG_BOOL(3);
 	bool		mixed = PG_GETARG_BOOL(4);
+	ArrayType  *arguments = PG_GETARG_ARRAYTYPE_P(5);
+	int			expected_second_sites = PG_GETARG_INT32(6);
 	GqlGraphRef working;
 	GqlQuery   *query;
+	GqlQuery   *reference;
+	HTAB	   *parameters;
 	List	   *occurrences;
 	List	   *controls;
 	ListCell   *cell;
 	int			present = 0;
+	int			second_sites = 0;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
-	query = parse_test_request(source);
+	parameters = gql_read_bound_parameters(arguments, true);
+	query = parse_test_request_with_parameters(source, parameters);
 	occurrences = case_exists_occurrences(linitial(query->projections));
 	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
-	controls = case_exists_occurrences(linitial(fixed_result_query("ctx25", independent)->projections));
+	reference = parse_test_request_with_parameters(independent, parameters);
+	VERIFY(gql_plan_query(reference, &working, NULL, false, false, false, false, false, false, NULL));
+	check_linear_sites(reference);
+	VERIFY(gql_returns_working_table(&reference->sites->composite));
+	controls = case_exists_occurrences(linitial(reference->projections));
 	VERIFY(list_length(occurrences) == 180 && list_length(controls) == 2);
 	VERIFY(((const GqlExpr *) linitial(occurrences))->exists_run);
 	VERIFY(((const GqlExpr *) lsecond(occurrences))->exists_run_member);
@@ -7623,6 +7639,7 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 			continue;
 		}
 		present++;
+		second_sites += index % 2;
 		VERIFY(!sites->match_count && gql_linear_sites_match(sites));
 		VERIFY(gql_returns_working_table(&sites->composite));
 		VERIFY(!gql_type_precedence(record, wanted_record));
@@ -7636,7 +7653,8 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 			VERIFY(!strcmp(actual->name, wanted->name) && !gql_type_precedence(actual->type, wanted->type));
 		}
 	}
-	VERIFY(present == (headings ? 180 : 1));
+	VERIFY(present == expected_sites);
+	VERIFY(expected_second_sites < 0 || second_sites == expected_second_sites);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
