@@ -2832,7 +2832,8 @@ use_result_list_identity(const GqlQuery *query, GqlExpr *expr)
 
 static Oid scalar_operator_type(const GqlScalarExpr *expr);
 static int scalar_exact_scale(const GqlScalarExpr *expr);
-static GqlExactScale exact_avg_scale(const GqlExpr *operand);
+static GqlExactScale exact_operand_scale(const GqlExpr *operand);
+static GqlExactScale exact_avg_execution_scale(GqlExactScale scale);
 static bool scalar_is_framed_string(const GqlScalarExpr *expr);
 static void check_conditional_result_types(const GqlScalarExpr *expr);
 static void check_arithmetic_operand(const GqlScalarExpr *operand);
@@ -6854,7 +6855,7 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 				pfree(scale.sql);
 				return NULL;
 			}
-			if (static_exact_scale(scale) < 0)
+			if (scale.value == GQL_UNKNOWN_EXACT_SCALE)
 				return NULL;
 		}
 		return expr;
@@ -18143,7 +18144,7 @@ compile_boolean_unit_set(GqlBooleanProgram *program, const GqlExpr *set)
 	pq_sendbyte(&program->code, GQL_BOOL_INPUT_UNIT_SET);
 	pq_sendbyte(&program->code, kind);
 	if (kind == GQL_UNIT_SET_AVG_EXACT)
-		pq_sendint32(&program->code, static_exact_scale(exact_avg_scale(input)));
+	pq_sendint32(&program->code, static_exact_scale(exact_avg_execution_scale(exact_operand_scale(input))));
 	if (input->kind == GQL_EXPR_COMPOUND)
 		compile_boolean_scalar(program, input->compound);
 	else if (boolean_program_identity(input))
@@ -22571,7 +22572,15 @@ exact_operand_scale(const GqlExpr *operand)
 	if (operand->kind == GQL_EXPR_AGGREGATE && operand->operand)
 	{
 		if (operand->aggregate == GQL_AGG_AVG)
-			return exact_avg_scale(operand->operand);
+		{
+			GqlExactScale scale = exact_operand_scale(operand->operand);
+
+			/* §20.9 SR 8 d) iii). The declaration cannot narrow
+			 * the operand's known scale, including on an empty input. */
+			if (!scale.sql && scale.value != GQL_UNKNOWN_EXACT_SCALE && scale.value > GQL_MAX_EXACT_SCALE)
+				return scale;
+			return exact_avg_execution_scale(scale);
+		}
 		if (operand->aggregate == GQL_AGG_SUM || operand->aggregate == GQL_AGG_MIN ||
 			operand->aggregate == GQL_AGG_MAX)
 			return exact_operand_scale(operand->operand);
@@ -22588,11 +22597,10 @@ exact_operand_scale(const GqlExpr *operand)
 }
 
 static GqlExactScale
-exact_avg_scale(const GqlExpr *operand)
+exact_avg_execution_scale(GqlExactScale scale)
 {
-	GqlExactScale scale = exact_operand_scale(operand);
-
-	/* Allow up to 19 extra places for division by a positive int64 count. */
+	/* Give division by a positive int64 count up to 19 extra places
+	 * within the scale that the PostgreSQL carrier supports. */
 	if (scale.sql != NULL)
 	{
 		char	   *sql = psprintf("LEAST(%d, %s + 19)", GQL_MAX_EXACT_SCALE, scale.sql);
@@ -22723,7 +22731,7 @@ emit_aggregate_close(StringInfo sql, const GqlExpr *expr, bool request)
 	if (request_exact_avg(expr, request))
 	{
 		appendStringInfoString(sql, ", ");
-		append_exact_scale_sql(sql, exact_avg_scale(expr->operand));
+		append_exact_scale_sql(sql, exact_avg_execution_scale(exact_operand_scale(expr->operand)));
 	}
 	if (expr->aggregate == GQL_AGG_SUM && expr->operand->type == FLOAT8OID)
 	{
@@ -23794,7 +23802,7 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 		if (plan->request_semantics)
 		{
 			appendStringInfoString(sql, ", ");
-			append_exact_scale_sql(sql, exact_avg_scale(source));
+			append_exact_scale_sql(sql, exact_avg_execution_scale(exact_operand_scale(source)));
 		}
 		appendStringInfoChar(sql, ')');
 		return;
