@@ -208,7 +208,7 @@ static bool matched_json_choice(const GqlScalarExpr *value);
 static bool json_scalar_choice(const GqlScalarExpr *value);
 static bool checked_distinct_record(const GqlQuery *query, const GqlQueryPlan *plan);
 static bool check_order_domains(const GqlQuery *query, const List *keys, const GqlQueryPlan *plan);
-static void resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan);
+static void resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *lexical_binding);
 static void publish_projected_aggregate_types(GqlQuery *query, List *keys);
 static void init_exists_types(GqlQuery *query, GqlBindings *bindings);
 static GqlWorkingTypes select_source_types(const GqlQuery *source);
@@ -42574,7 +42574,7 @@ plan_nested_fixed(GqlQuery *match, GqlBindings *bindings, GqlQueryPlan *parent,
 	if (exists && !explicit_result)
 		match->implicit_exists_result = true;
 	if ((exists || match->ambient_query) && plan->request_semantics && match->program_input.record)
-		resolve_working_types(match, plan);
+		resolve_working_types(match, plan, NULL);
 	for (int i = 0; i < first_local; i++)
 	{
 		bindings->entities[i].properties |= inner->entities[i].properties;
@@ -43771,18 +43771,23 @@ emit_exists_probe_dispatch(StringInfo sql, GqlQuery *query, GqlBindings *binding
 		appendStringInfoString(sql, " END");
 }
 
-/* §4.8.1. Shared probes can differ in their result names and exact
- * types. A direct literal can be typed from the lexical occurrence. */
+/* §4.8.1. Shared probes retain their own RETURN declarations. */
+static bool
+exists_occurrence_return(const GqlQuery *child)
+{
+	return child->mutation == GQL_MUTATION_NONE && !child->is_select && !child->select_input &&
+		!child->select_where && child->grouping == GQL_GROUP_NONE && !child->yield_projection &&
+		!child->omitted_result && !child->implicit_exists_result && child->return_star_position == 0 &&
+		!gql_has_page(&child->initial_page) && !gql_has_page(&child->input_page) &&
+		!gql_has_page(&child->result_page) && child->projections != NIL;
+}
+
 static bool
 exists_literal_heading(const GqlQuery *child, const GqlWorkingTypes *input)
 {
 	ListCell   *cell;
 
-	if (!is_standalone_return(child) || child->is_select || child->select_where ||
-		child->grouping != GQL_GROUP_NONE || child->yield_projection || child->omitted_result ||
-		child->implicit_exists_result || child->return_star_position != 0 ||
-		gql_has_page(&child->initial_page) || gql_has_page(&child->input_page) ||
-		gql_has_page(&child->result_page) || child->projections == NIL)
+	if (child->npatterns != 0 || !exists_occurrence_return(child))
 		return false;
 	foreach(cell, child->projections)
 	{
@@ -43810,6 +43815,47 @@ exists_literal_heading(const GqlQuery *child, const GqlWorkingTypes *input)
 	return true;
 }
 
+static bool
+exists_single_node_match(const GqlQuery *child)
+{
+	const GqlPattern *pattern;
+
+	if (child->npatterns != 1 || child->nmatch_clauses != 0 || child->where ||
+		child->use_graph || child->use_home_graph || child->use_current_position ||
+		child->match_mode != GQL_MATCH_UNSPECIFIED || !can_stage_fixed_predicates(child))
+		return false;
+	pattern = child->patterns;
+	return pattern->nedges == 0 && !pattern->name &&
+		!pattern->alternatives && !pattern->yield_names && !pattern->subpaths &&
+		!pattern->local_modes && pattern->path_mode == GQL_PATH_UNSPECIFIED &&
+		pattern->nodes[0].name && !pattern->nodes[0].aliases &&
+		!pattern->nodes[0].predicate && !pattern->scalar_filters;
+}
+
+/* §§14.4 SR 5 and 14.11. The local binding is determined by this
+ * occurrence's MATCH heading, including its nullability. */
+static char *
+exists_occurrence_node(const GqlQuery *child, const GqlQuery *representative)
+{
+	const GqlExpr *item;
+	const GqlWorkingTypes *input = &representative->program_input;
+	char	   *name;
+
+	if (!exists_occurrence_return(child) || list_length(child->projections) != 1 ||
+		!exists_single_node_match(child) || !exists_single_node_match(representative) ||
+		child->patterns[0].graph ||
+		representative->patterns[0].graph != &representative->working_graph ||
+		child->optional_match != representative->optional_match)
+		return NULL;
+	item = linitial(child->projections);
+	name = child->patterns[0].nodes[0].name;
+	if (item->kind != GQL_EXPR_VARIABLE || !item->alias || !same_name(item->variable, name) ||
+		gql_closed_field_type(input->record, name) || gql_closed_field_type(input->record, item->alias) ||
+		gql_closed_field_type(input->record, representative->patterns[0].nodes[0].name))
+		return NULL;
+	return name;
+}
+
 static void
 bind_exists_occurrence_sites(const GqlExistsRun *run)
 {
@@ -43824,22 +43870,34 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 		GqlQuery   *child = expr->exists_match;
 		const GqlExistsProbe *probe = list_nth(run->probes, lfirst_int(order) - 1);
 		const GqlQuery *representative = probe->expr->exists_match;
-		ListCell   *cell;
+		char	   *node;
 
 		if (child->sites || !representative->sites ||
-			!gql_unit_child_input(&representative->program_input) ||
-			!exists_literal_heading(child, &representative->program_input))
+			!gql_unit_child_input(&representative->program_input))
 			continue;
 		/* Build the child's result from its own projection and the
 		 * immutable declaration of the common incoming scope. */
-		child->program_input = representative->program_input;
-		foreach(cell, child->projections)
+		node = exists_occurrence_node(child, representative);
+		if (node)
 		{
-			const GqlExpr *item = lfirst(cell);
+			GqlExpr		binding = {.kind = GQL_EXPR_ELEMENT_REFERENCE, .variable = node};
 
-			item->compound->default_null_type = true;
+			child->program_input = representative->program_input;
+			resolve_working_types(child, &unit, &binding);
 		}
-		resolve_working_types(child, &unit);
+		else if (exists_literal_heading(child, &representative->program_input))
+		{
+			ListCell   *cell;
+
+			child->program_input = representative->program_input;
+			foreach(cell, child->projections)
+			{
+				const GqlExpr *item = lfirst(cell);
+
+				item->compound->default_null_type = true;
+			}
+			resolve_working_types(child, &unit, NULL);
+		}
 	}
 }
 
@@ -48442,7 +48500,7 @@ gql_linear_prefix(const GqlQuery *query, const GqlWorkingTypes *input, int end_p
  * when MATCH, filtering or pagination produces no records. SELECT
  * publishes its final RETURN heading, independent of its SQL layout. */
 static void
-resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan)
+resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *lexical_binding)
 {
 	const List *visible_groups = plan->visible_group_results;
 	List	   *physical = query->projections;
@@ -48538,7 +48596,13 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan)
 					type = gql_value_type(carrier == gql_type_oid("node_reference") ? GQL_TYPED_NODE : GQL_TYPED_EDGE,
 										  nullable);
 			}
-			if (!type)
+			if (lexical_binding)
+			{
+				type = direct_projection_binding_type(lexical_binding, row);
+				if (!type || type->family != GQL_TYPED_NODE)
+					elog(ERROR, "inconsistent GQL shared MATCH binding declaration");
+			}
+			else if (!type)
 				type = gql_projection_site_type(expr, item.operand ? item.operand->record : row,
 												item.row != NULL);
 
@@ -48939,7 +49003,7 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 		}
 	}
 	if (plan->request_semantics)
-		resolve_working_types(query, plan);
+		resolve_working_types(query, plan, NULL);
 	if (query->nmatch_clauses != 0)
 		resolve_chained_match_where(query, &bindings, plan, graphid, parameters);
 	else if (query->where != NULL)

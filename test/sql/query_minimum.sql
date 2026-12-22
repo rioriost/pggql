@@ -2603,6 +2603,41 @@ BEGIN
     END LOOP;
 END $shared_exists_occurrence_sites$;
 
+-- §§4.8.1, 14.4 and 14.11. Each shared MATCH keeps its own local
+-- variable and RETURN alias even if the child table has no rows.
+CREATE FUNCTION pg_temp.check_shared_exists_match_sites(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_match_sites' LANGUAGE C STRICT;
+DO $shared_exists_match_sites$
+DECLARE
+    form record;
+    p record;
+    arm text;
+    sibling text;
+    body text;
+    control text;
+    q text;
+BEGIN
+    FOR form IN SELECT * FROM (VALUES
+        ('MATCH (n:N) RETURN n AS a','MATCH (n:N) RETURN n AS b',false,false),
+        ('MATCH (n:N) RETURN n AS a','MATCH (m:N) RETURN m AS b',false,false),
+        ('MATCH (n:Missing) RETURN n AS a','MATCH (m:Missing) RETURN m AS b',false,true),
+        ('OPTIONAL MATCH (n:Missing) RETURN n AS a','OPTIONAL MATCH (m:Missing) RETURN m AS b',true,false)
+    ) AS f(first_body,second_body,nullable,expected) LOOP
+        arm := format('WHEN EXISTS { %s } THEN FALSE ',form.first_body);
+        sibling := format('WHEN EXISTS { %s } THEN TRUE ',form.second_body);
+        body := 'RETURN CASE ' || repeat(arm || sibling,90) || 'ELSE TRUE END AS v';
+        FOR p IN SELECT * FROM (VALUES ('',1),('MATCH (host:N) ',2),('MATCH (host:Missing) ',0),
+                        ('OPTIONAL MATCH (host:Missing) ',1)) AS i(prefix,rows) LOOP
+            q := p.prefix || body;
+            control := p.prefix || 'RETURN CASE ' || arm || sibling || 'ELSE TRUE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.check_shared_exists_match_sites(q,control,form.nullable),form.second_body || ' ' || p.prefix;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=form.expected)=count(*)
+                    FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
+        END LOOP;
+    END LOOP;
+END $shared_exists_match_sites$;
+
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_boolean_sites' LANGUAGE C;
 DO $boolean_sites$
