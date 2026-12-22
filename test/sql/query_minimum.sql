@@ -2686,6 +2686,45 @@ BEGIN
 END $shared_exists_edge_sites$;
 ROLLBACK;
 
+-- §§4.8.1 and 14.11. An all-local MATCH preserves a fixed incoming
+-- reference and its declared nullability in each shared EXISTS child.
+BEGIN;
+DO $shared_exists_inherited_sites$
+DECLARE
+    form record;
+    p record;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    PERFORM gql.request('INSERT (:Q283Source)-[:Q283Link]->(:Q283Target)');
+    FOR form IN SELECT * FROM (VALUES
+        ('MATCH (n:N) RETURN host AS a','MATCH (m:N) RETURN host AS b',false),
+        ('MATCH (n:Missing) RETURN host AS a','MATCH (m:Missing) RETURN host AS b',true),
+        ('OPTIONAL MATCH (n:Missing) RETURN host AS a','OPTIONAL MATCH (m:Missing) RETURN host AS b',false),
+        ('MATCH ()-[e:Q283Link]->() RETURN host AS a','MATCH ()-[f:Q283Link]->() RETURN host AS b',false)
+    ) AS f(first_body,second_body,expected) LOOP
+        arms := format('WHEN EXISTS { %s } THEN FALSE WHEN EXISTS { %s } THEN TRUE ',
+                       form.first_body,form.second_body);
+        FOR p IN SELECT * FROM (VALUES
+            ('MATCH (host:N) ',2,false),
+            ('MATCH (host:Missing) ',0,false),
+            ('OPTIONAL MATCH (host:Missing) ',1,true),
+            ('MATCH ()-[host:Q283Link]->() ',1,false),
+            ('MATCH ()-[host:Missing]->() ',0,false),
+            ('OPTIONAL MATCH ()-[host:Missing]->() ',1,true)
+        ) AS i(prefix,rows,nullable) LOOP
+            q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+            control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.check_shared_exists_match_sites(q,control,p.nullable),form.second_body || ' ' || p.prefix;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=form.expected)=count(*)
+                    FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
+        END LOOP;
+    END LOOP;
+END $shared_exists_inherited_sites$;
+ROLLBACK;
+
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_boolean_sites' LANGUAGE C;
 DO $boolean_sites$

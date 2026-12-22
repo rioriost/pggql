@@ -7181,9 +7181,8 @@ pg_gql_test_shared_exists_match_sites(PG_FUNCTION_ARGS)
 		const GqlExpr *control = list_nth(controls, foreach_current_index(cell) % 2);
 		const GqlQuerySites *sites = probe->exists_match->sites;
 		const GqlQuerySites *expected = control->exists_match->sites;
-		const GqlPattern *pattern = &probe->exists_match->patterns[0];
-		const char *name = pattern->nedges == 0 ? pattern->nodes[0].name : pattern->edges[0].name;
-		uint32		family = pattern->nedges == 0 ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+		const GqlExpr *projection = linitial(probe->exists_match->projections);
+		const GqlValueType *expected_type;
 		const GqlValueType *binding;
 
 		VERIFY(sites && expected && !control->exists_run);
@@ -7193,8 +7192,10 @@ pg_gql_test_shared_exists_match_sites(PG_FUNCTION_ARGS)
 		VERIFY(!gql_type_precedence(sites->match.input.record, expected->match.input.record));
 		VERIFY(!gql_type_precedence(sites->match.output.record, expected->match.output.record));
 		VERIFY(!gql_type_precedence(sites->match.output.table, expected->match.output.table));
-		binding = gql_closed_field_type(sites->match.output.table->element, name);
-		VERIFY(binding && binding->family == family && binding->nullable == nullable);
+		expected_type = gql_closed_field_type(expected->composite.result->element, projection->alias);
+		binding = gql_closed_field_type(sites->return_row.record, projection->variable);
+		VERIFY(expected_type && (expected_type->family == GQL_TYPED_NODE || expected_type->family == GQL_TYPED_EDGE));
+		VERIFY(binding && binding->nullable == nullable && !gql_type_precedence(binding, expected_type));
 		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
