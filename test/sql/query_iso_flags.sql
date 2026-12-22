@@ -667,6 +667,7 @@ DECLARE
     query text;
     key_position integer;
     without_graph record;
+    comparison record;
 BEGIN
     PERFORM gql.request('CREATE GRAPH flag_order_open ANY');
     PERFORM gql.request('CREATE GRAPH flag_order_closed { (:FlagProbe {word STRING}) }');
@@ -756,6 +757,48 @@ BEGIN
     ] LOOP
         ASSERT NOT EXISTS (SELECT FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04'),query;
     END LOOP;
+
+    -- The sort compares Boolean keys. A comparison inside the key
+    -- applies its own declared operand checks at the operator.
+    FOR comparison IN SELECT * FROM (VALUES
+        ('x.word < ''m''', ' < '),
+        ('(x).word = ''m''', ' = '),
+        ('(x.word) <> ''m''', ' <> '),
+        ('(COALESCE(x,x)).word < ''m''', ' < '),
+        ('(x.word) = (NULL)', ' = ')
+    ) AS cases(key, token) LOOP
+        query := 'MATCH (n:FlagProbe) RETURN n AS x ORDER BY ' || comparison.key;
+        key_position := strpos(query,comparison.token) + 1;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04')
+            = ARRAY[key_position],query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_legacy') WHERE feature_id = 'GA04')
+            = ARRAY[key_position],query;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(query,'flag_order_closed') WHERE feature_id = 'GA04'),query;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(query) WHERE feature_id = 'GA04'),query;
+    END LOOP;
+
+    FOREACH query IN ARRAY ARRAY[
+        'MATCH (n:FlagProbe) RETURN n AS x ORDER BY CAST((x).word AS STRING) < ''m''',
+        'MATCH (n:FlagProbe) RETURN DISTINCT n AS x ORDER BY n.word < ''m''',
+        'MATCH (n:FlagProbe) RETURN RECORD {word:''ant''} AS n ORDER BY (n).word < ''m''',
+        'MATCH (n:FlagProbe) RETURN TRUE AS n ORDER BY n = TRUE'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04'),query;
+    END LOOP;
+
+    query := 'MATCH (n:FlagProbe) RETURN DISTINCT n AS x ORDER BY (x).word < ''m''';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04')
+        = ARRAY[strpos(query,' < ') + 1],query;
+
+    query := 'RETURN 1 AS x ORDER BY x = TRUE';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(query) WHERE feature_id = 'GA04')
+        = ARRAY[strpos(query,' = ') + 1],query;
+
+    -- MIN sees the input n, which is shadowed by a string in RETURN.
+    query := 'MATCH (n:FlagProbe) RETURN ''ant'' AS n ORDER BY MIN(n.word < ''m'')';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04')
+        = ARRAY[strpos(query,' < ') + 1],query;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(query,'flag_order_closed') WHERE feature_id = 'GA04'),query;
 
     BEGIN
         PERFORM FROM gql.flag(direct,'');

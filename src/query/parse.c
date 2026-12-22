@@ -3273,7 +3273,7 @@ value_expression(GqlParser *parser)
 
 static GqlScalarExpr *make_scalar_expr(GqlParser *parser, GqlScalarKind kind, GqlScalarContext context);
 static void flag_comparison_domain(GqlParser *parser, const GqlScalarExpr *a,
-								   const GqlScalarExpr *b, const char *start);
+								   const GqlScalarExpr *b, GqlScalarContext context, const char *start);
 static void lower_object_comparison(GqlParser *parser, GqlScalarExpr *expr, const GqlScalarExpr *lhs,
 									GqlScalarContext context, const char *op);
 static GqlExpr *parse_where_value(GqlParser *parser, GqlValue *literal, bool clause_where, GqlScalarExpr **operand);
@@ -3549,7 +3549,7 @@ parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
 		/* §19.3. WHERE keeps operands separate instead of building
 		 * a scalar comparison. Use the same static check here. */
 		else if (parser->flags)
-			flag_comparison_domain(parser, left_scalar, right_scalar, op);
+			flag_comparison_domain(parser, left_scalar, right_scalar, GQL_SCALAR_WHERE_OPERAND, op);
 		if (wide && test->right_expr == NULL &&
 			test->left->kind == GQL_EXPR_PROPERTY && !OidIsValid(test->left->type))
 		{
@@ -11994,7 +11994,7 @@ lower_object_comparison(GqlParser *parser, GqlScalarExpr *expr, const GqlScalarE
 		if (left != right)
 			flag_feature(parser, "GA04", op);
 		else
-			flag_comparison_domain(parser, lhs, expr->right, op);
+			flag_comparison_domain(parser, lhs, expr->right, context, op);
 		return;
 	}
 	if (left == right)
@@ -14077,11 +14077,11 @@ flag_contextual_property_null(const GqlScalarExpr *property, const GqlScalarExpr
 
 static bool
 incompatible_comparison_types(const GqlParser *parser, const GqlScalarExpr *a,
-							  const GqlScalarExpr *b, bool ambient_open)
+							  const GqlScalarExpr *b, bool projected, bool ambient_open)
 {
 	HTAB	   *cache = NULL;
 	HTAB	   *shapes = NULL;
-	GqlSortScope scope = {parser, parser->flag_scope.query, false, &cache, &shapes, NULL, ambient_open};
+	GqlSortScope scope = {parser, parser->flag_scope.query, projected, &cache, &shapes, NULL, ambient_open};
 	bool		incompatible;
 	GqlComparisonShape left = {0};
 	GqlComparisonShape right = {0};
@@ -14106,12 +14106,19 @@ incompatible_comparison_types(const GqlParser *parser, const GqlScalarExpr *a,
  * (§20.7 SR 2 g). Resolve the initial graph after parsing switches. */
 static void
 flag_comparison_domain(GqlParser *parser, const GqlScalarExpr *a,
-					   const GqlScalarExpr *b, const char *start)
+					   const GqlScalarExpr *b, GqlScalarContext context, const char *start)
 {
-	if (incompatible_comparison_types(parser, a, b, false))
+	const GqlQuery *query = parser->flag_scope.query;
+	/* §14.10 SR 4 c). Terminal keys use the RETURN aliases. An
+	 * aggregate operand still sees the input heading. The shape
+	 * walk through NEXT resolves only producer columns. */
+	bool		projected = context == GQL_SCALAR_RETURN_ORDER && !parser->inside_aggregate &&
+		query && !query->select_input;
+
+	if (incompatible_comparison_types(parser, a, b, projected, false))
 		flag_feature(parser, "GA04", start);
-	else if (flag_has_initial_graph(parser, parser->flag_scope.query, false) &&
-			 incompatible_comparison_types(parser, a, b, true))
+	else if (flag_has_initial_graph(parser, query, false) &&
+			 incompatible_comparison_types(parser, a, b, projected, true))
 		flag_feature_at(parser, "GA04", source_position(parser, start))->requires_open_graph = true;
 }
 
