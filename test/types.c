@@ -4821,6 +4821,35 @@ check_unit_scalar_row(void)
 	check_inferred_exact_membership(gql_closed_field_type(query->sites->composite.result->element, "v"));
 }
 
+/* §4.12.8 D3. The exact base is common to these result columns.
+ * Compatibility also compares the names of the specific types. */
+static void
+check_numeric_result_type_names(void)
+{
+	GqlQuery   *query = working_query("RETURN CHAR_LENGTH('x') AS i, COUNT(*) AS c,"
+									   " CASE WHEN TRUE THEN 99 ELSE 1/8 END AS d");
+	const GqlValueType *integer = checked_result_field(query, "i", GQL_TYPED_DEC, true, 0);
+	const GqlValueType *count = checked_result_field(query, "c", GQL_TYPED_DEC, false, 0);
+	const GqlValueType *decimal = checked_result_field(query, "d", GQL_TYPED_DEC, true, 1000);
+	GqlValueType nullable_count = *count;
+	GqlNumericDescriptor i;
+	GqlNumericDescriptor c;
+	GqlNumericDescriptor d;
+
+	VERIFY(gql_numeric_descriptor(integer, &i) && !strcmp(i.preferred, "INT32"));
+	VERIFY(gql_numeric_descriptor(count, &c) && !strcmp(c.preferred, "INT64"));
+	VERIFY(gql_numeric_descriptor(decimal, &d) && !strcmp(d.preferred, "DECIMAL(132072,1000)"));
+	VERIFY(!strcmp(i.base, c.base) && !strcmp(i.base, d.base));
+	nullable_count.nullable = true;
+	VERIFY(gql_types_compatible(integer, parsed_scalar_field("INTEGER", true)));
+	VERIFY(gql_types_compatible(&nullable_count, parsed_scalar_field("BIGINT", true)));
+	VERIFY(gql_types_compatible(decimal, gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 1000, true)));
+	VERIFY(gql_store_candidate(integer, decimal) && gql_store_candidate(decimal, integer));
+	VERIFY(gql_store_candidate(integer, &nullable_count) && gql_store_candidate(&nullable_count, integer));
+	VERIFY(!gql_types_compatible(integer, decimal) && !gql_types_compatible(decimal, integer));
+	VERIFY(!gql_types_compatible(integer, &nullable_count) && !gql_types_compatible(&nullable_count, integer));
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_result_sites);
 
 Datum
@@ -4837,6 +4866,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	check_unit_scalar_row();
+	check_numeric_result_type_names();
 	check_parameter_sites();
 	check_replayed_arithmetic_context();
 	check_exact_scale_boundary();

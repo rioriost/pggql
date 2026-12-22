@@ -461,6 +461,17 @@ gql_types_compatible(const GqlValueType *a, const GqlValueType *b)
 	check_stack_depth();
 	if (a->nullable != b->nullable || gql_type_base(a->family) != gql_type_base(b->family))
 		return false;
+	/* §4.12.8. The common exact base does not make different
+	 * declared integer names, or an integer and a decimal, compatible. */
+	if (a->family == GQL_TYPED_DEC && b->family == GQL_TYPED_DEC)
+	{
+		GqlNumericDescriptor left;
+		GqlNumericDescriptor right;
+
+		if (gql_numeric_descriptor(a, &left) && gql_numeric_descriptor(b, &right) &&
+			(left.radix == 2 || right.radix == 2) && strcmp(left.preferred, right.preferred))
+			return false;
+	}
 	if (gql_type_base(a->family)->object_base)
 		return gql_reference_compatible(a->open, b->open,
 									   !a->open && !b->open && type_key(a, b, false) == 0);
