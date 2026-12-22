@@ -1751,6 +1751,75 @@ check_combination_routes(void)
 	VERIFY(result && result->element == row && gql_closed_field_type(result->element, "v") == property);
 }
 
+/* §§22.18 SR 1 and 22.19 SR 1. Bind the whole input collection and
+ * return the combined descriptor without modifying the caller's list.
+ * FLOAT must participate even when it is neither the first nor last type. */
+static void
+check_combination_input(void)
+{
+	GqlValueType *exact = gql_numeric_type(INT4OID, (GqlTypeBounds) {0}, 0, false);
+	GqlValueType *duplicate = gql_numeric_type(INT4OID, (GqlTypeBounds) {0}, 0, false);
+	GqlValueType *approx = gql_value_type(GQL_TYPED_FLOAT, false);
+	GqlValueType *string = gql_value_type(GQL_TYPED_STRING, false);
+	GqlValueType *null = gql_value_type(GQL_TYPED_NULL, true);
+	GqlValueType *nothing = gql_value_type(GQL_TYPED_NULL, false);
+	GqlValueType *types[] = {exact, approx, string, null};
+	GqlValueType originals[] = {*exact, *approx, *string, *null};
+	const GqlCombinationMode modes[] = {GQL_COMBINE_STATIC, GQL_COMBINE_CLOSED, GQL_COMBINE_OPEN};
+
+	VERIFY(exact != duplicate && !gql_type_precedence(exact, duplicate));
+	for (size_t i = 0; i < lengthof(modes); i++)
+	{
+		VERIFY(!gql_type_precedence(gql_combine_types(NIL, modes[i]), nothing));
+		VERIFY(!gql_type_precedence(gql_combine_types(list_make2(nothing, string), modes[i]), string));
+	}
+	for (int first = 0; first < 4; first++)
+		for (int second = 0; second < 4; second++)
+			for (int third = 0; third < 4; third++)
+			{
+				List	   *input;
+				List	   *numbers = NIL;
+				ListCell   *cell;
+				GqlValueType *closed;
+				GqlValueType *open;
+				GqlValueType *combined;
+				int			last;
+
+				if (first == second || first == third || second == third)
+					continue;
+				last = 0 + 1 + 2 + 3 - first - second - third;
+				input = list_make4(types[first], types[second], types[third], types[last]);
+				input = lappend(input, exact);
+				input = lappend(input, duplicate);
+				closed = gql_combine_types(input, GQL_COMBINE_CLOSED);
+				VERIFY(closed && closed->family == GQL_TYPED_ANY && !closed->open && closed->nullable);
+				VERIFY(list_length(closed->members) == 2);
+				VERIFY(gql_type_component(closed, GQL_TYPED_FLOAT));
+				VERIFY(gql_type_component(closed, GQL_TYPED_STRING));
+				open = gql_combine_types(input, GQL_COMBINE_OPEN);
+				VERIFY(open && open->family == GQL_TYPED_ANY && open->open && open->nullable);
+				VERIFY(!gql_combine_types(input, GQL_COMBINE_STATIC));
+				foreach(cell, input)
+					if (lfirst(cell) != string)
+						numbers = lappend(numbers, lfirst(cell));
+				combined = gql_combine_types(numbers, GQL_COMBINE_STATIC);
+				VERIFY(combined && combined->family == GQL_TYPED_FLOAT && combined->nullable);
+				VERIFY(list_length(input) == 6);
+				VERIFY(list_nth(input, 0) == types[first] && list_nth(input, 1) == types[second]);
+				VERIFY(list_nth(input, 2) == types[third] && list_nth(input, 3) == types[last]);
+				VERIFY(list_nth(input, 4) == exact && list_nth(input, 5) == duplicate);
+				list_free(input);
+				list_free(numbers);
+			}
+	for (size_t i = 0; i < lengthof(types); i++)
+	{
+		VERIFY(!gql_type_precedence(types[i], &originals[i]));
+		VERIFY(types[i]->nullable == originals[i].nullable);
+	}
+	VERIFY(!gql_type_precedence(duplicate, &originals[0]));
+	VERIFY(!duplicate->nullable);
+}
+
 /* §22.20 SR 5. Compare every pair of nonempty subsets of a profile
  * vocabulary, in both nullability variants. Positions 1..4 are the
  * ordered numeric alternatives. All other material classes in each
@@ -2057,6 +2126,7 @@ pg_gql_test_type_resolution(PG_FUNCTION_ARGS)
 	check_descriptor_constructors();
 	check_static_combinations();
 	check_combination_routes();
+	check_combination_input();
 	check_order(scalars, lengthof(scalars));
 	check_order(dates, lengthof(dates));
 	check_order(lists, lengthof(lists));
