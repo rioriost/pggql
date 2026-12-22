@@ -11,6 +11,7 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from string import ascii_letters
 
 
 def corrected_grammar(grammar):
@@ -122,6 +123,7 @@ def productions(grammar):
     rules = defaultdict(list)
     names = {definition.attrib["name"] for definition in grammar}
     synthetic = 0
+    doubled_quotes = {"double single quote": "quote", "double double quote": "double quote"}
 
     def group(node, lhs):
         nonlocal synthetic
@@ -148,6 +150,10 @@ def productions(grammar):
                 # The scientific witness is a single ASCII lexeme. Its
                 # chart folds E/e under §21.2 SR9 before replaying this RHS.
                 if lhs == "unsigned decimal in scientific notation" and part is node[-1]:
+                    continue
+                # The quoted lexeme chart uses the source characters
+                # without skipping separators between a doubled pair.
+                if lhs in doubled_quotes and part is node[-1] and seq == [doubled_quotes[lhs]] * 2:
                     continue
                 # Opaque lexical predicates have no transitions in this corpus.
                 return
@@ -210,9 +216,21 @@ def derive_corpus_program(rules, source):
     """Return a program derivation and the spans of its recognized lexemes."""
     scientific_type = "unsigned decimal in scientific notation"
     scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
-    words = list(re.finditer(rf"""{scientific}|[A-Za-z_0-9]+|''|""|[()+,{{}}-]""", source))
-    if "".join(word.group() for word in words) != re.sub(r"[ \t\n\r]", "", source):
+    single_quoted = r"'(?:''|\\[A-Za-z]|[A-Za-z ])*'"
+    double_quoted = r'"(?:""|\\[A-Za-z]|[A-Za-z ])*"'
+    words = list(re.finditer(rf"{scientific}|[A-Za-z_0-9]+|{single_quoted}|{double_quoted}|[()+,{{}}-]", source))
+    cursor = 0
+    for word in words:
+        if source[cursor:word.start()].strip(" \t\n\r"):
+            raise ValueError("unexpected test terminal")
+        cursor = word.end()
+    if source[cursor:].strip(" \t\n\r"):
         raise ValueError("unexpected test terminal")
+    # §21.2 SR31–32 and SR40–41. The two opaque productions
+    # are instantiated for the witnessed ASCII repertoire only.
+    quoted_rules = dict(rules)
+    quoted_rules["character representation"] = [("string literal character",), ("escaped newline",)]
+    quoted_rules["string literal character"] = [(("token", c),) for c in ascii_letters + " "]
     terminals = {symbol[1] for alternatives in rules.values() for rhs in alternatives
                  for symbol in rhs if isinstance(symbol, tuple)}
     lexical = defaultdict(set)
@@ -229,7 +247,7 @@ def derive_corpus_program(rules, source):
         elif word[0].isdigit():
             symbol = "unsigned decimal integer"
             kind = "extended-integer" if "_" in word or (len(word) > 1 and word[0] == "0") else "integer"
-        elif word in ("''", '""'):
+        elif word[0] in ("'", '"'):
             symbol = "character string literal"
             kind = "single-quoted" if word[0] == "'" else "double-quoted"
         else:
@@ -239,7 +257,12 @@ def derive_corpus_program(rules, source):
             tokens.append(("token", word.upper() if word.upper() in terminals else "id"))
         else:
             if word not in lexical[symbol]:
-                if token_derivation(rules, symbol, [("token", c) for c in word.upper()]) is None:
+                if symbol == "character string literal":
+                    start = f"unbroken {kind.replace('-', ' ')} character sequence"
+                    derivation = token_derivation(quoted_rules, start, [("token", c) for c in word])
+                else:
+                    derivation = token_derivation(rules, symbol, [("token", c) for c in word.upper()])
+                if derivation is None:
                     return None, None
                 lexical[symbol].add(word)
             tokens.append(("lexeme", word))
@@ -342,10 +365,11 @@ def check_derivations(grammar):
         raise ValueError("unexpected §5.2 witness count")
     literals = sql.split("DO $literal_derivation$", 1)[1].split("END $literal_derivation$;", 1)[0]
     literal_cases = re.findall(
-        r"^\s*\(\$q\$(.+?)\$q\$, (true|false), '[a-z]+', (?:'[^']*'|NULL), ('[^']*'|NULL)\),?$",
+        r"^\s*\(\$q\$(.+?)\$q\$, (true|false), '[a-z]+', "
+        r"(?:'[^']*'|NULL|\$value\$.*?\$value\$|E'[^']*'), ('[^']*'|NULL)\),?$",
         literals, re.M,
     )
-    if len({src for src, _, _ in literal_cases}) != 17 or len(literal_cases) != 17:
+    if len({src for src, _, _ in literal_cases}) != 26 or len(literal_cases) != 26:
         raise ValueError("unexpected §5.2 literal witness count")
     rules = productions(grammar)
     check_corrections(rules)

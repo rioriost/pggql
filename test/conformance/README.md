@@ -153,9 +153,10 @@ under the same identifier. The ledger contains no ISO text.
 
 The index check also compiles the XML productions into a recognition grammar
 and runs an Earley chart over the 43 programs in `grammar_derivation` and the
-17 programs in `literal_derivation`. The literal corpus derives decimal integers,
-scientific literals and both empty string spellings from XML before deriving
-the complete program. Its ASCII cases also compare lexer categories and
+26 programs in `literal_derivation`. The literal corpus derives decimal integers,
+scientific literals and both quote styles from XML before deriving
+the complete program. Quoted cases exercise letters, space, doubled quotes
+and a newline escape. Its ASCII cases also compare lexer categories and
 half-open byte ranges with the C tokenizer against one shared fixture.
 The fixture distinguishes lexical failure from grammatical rejection of
 valid tokens.
