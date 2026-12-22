@@ -4904,5 +4904,74 @@ BEGIN
     END LOOP;
 END $zoned_time_table_keys$;
 
+-- §4.4.1 D1. A retained result must keep its values when another
+-- request rebinds the arguments and selects a different graph.
+DO $value_copy$
+DECLARE
+    q constant text :=
+        'MATCH (n)-[e:CopyLink]->() ' ||
+        'ORDER BY CASE WHEN EXISTS { (n:CopyFirst) } THEN 1 ELSE 2 END ' ||
+        'RETURN CASE WHEN TRUE THEN n END AS nr,COALESCE(NULL,e) AS er,' ||
+        '$qword AS w,$qnumber AS d,$qfloat AS f,$qgate AND EXISTS { (n) } AS b,$qnull AS v';
+    sql constant text :=
+        'SELECT * FROM gql.request($1,$2) ' ||
+        't(nr gql.node_reference,er gql.edge_reference,w gql.property_scalar,d numeric,f float8,b boolean,v numeric)';
+    first_args gql.parameter[] := ARRAY[
+        ROW('qword',gql.pack_property_scalar(decode('610062','hex')))::gql.parameter,
+        ROW('qnumber',gql.pack_exact_scalar(9007199254740993.4500))::gql.parameter,
+        ROW('qfloat',gql.pack_property_scalar('-0'::float8))::gql.parameter,
+        ROW('qgate',gql.pack_property_scalar(TRUE))::gql.parameter,
+        ROW('qnull',gql.pack_null_parameter('numeric',4))::gql.parameter
+    ];
+    second_args constant gql.parameter[] := ARRAY[
+        ROW('qword',gql.pack_property_scalar(decode('630064','hex')))::gql.parameter,
+        ROW('qnumber',gql.pack_exact_scalar(-17.070))::gql.parameter,
+        ROW('qfloat',gql.pack_property_scalar('0'::float8))::gql.parameter,
+        ROW('qgate',gql.pack_property_scalar(FALSE))::gql.parameter,
+        ROW('qnull',gql.pack_exact_scalar(12.3400))::gql.parameter
+    ];
+    graph_name text;
+    original refcursor;
+    replacement refcursor;
+    old_row record;
+    new_row record;
+BEGIN
+    FOREACH graph_name IN ARRAY ARRAY['copy_value_a','copy_value_b'] LOOP
+        PERFORM gql.request('CREATE GRAPH '||graph_name||' ANY');
+        PERFORM gql.request('SESSION SET GRAPH '||graph_name);
+        PERFORM gql.request(format('INSERT (:CopyFirst {owner:%1$L})-[:CopyLink {owner:%1$L}]->(:Target),' ||
+            '(:CopySecond {owner:%1$L})-[:CopyLink {owner:%1$L}]->(:Target)',graph_name));
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,graph_name)),q;
+    END LOOP;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    PERFORM gql.request('SESSION SET GRAPH copy_value_a');
+    OPEN original FOR EXECUTE sql USING q,first_args;
+    FETCH NEXT FROM original INTO old_row;
+    ASSERT FOUND AND old_row.b IS TRUE;
+
+    first_args := second_args;
+    PERFORM gql.request('SESSION SET GRAPH copy_value_b');
+    OPEN replacement FOR EXECUTE sql USING q,second_args;
+    FETCH NEXT FROM replacement INTO new_row;
+    ASSERT FOUND;
+    FETCH NEXT FROM original INTO old_row;
+    ASSERT FOUND;
+    ASSERT (gql.unpack_property_scalar(old_row.w)).utf8=decode('610062','hex') AND
+        old_row.d=9007199254740993.4500 AND scale(old_row.d)=4 AND
+        encode(float8send(old_row.f),'hex')='8000000000000000' AND old_row.b IS TRUE AND old_row.v IS NULL;
+    ASSERT (gql.unpack_property_scalar(new_row.w)).utf8=decode('630064','hex') AND
+        new_row.d=-17.070 AND scale(new_row.d)=3 AND
+        encode(float8send(new_row.f),'hex')='0000000000000000' AND new_row.b IS FALSE AND new_row.v=12.3400;
+    ASSERT (gql.unpack_property_scalar(gql._reference_property(old_row.nr,'owner'))).utf8=convert_to('copy_value_a','UTF8') AND
+        (gql.unpack_property_scalar(gql._reference_property(old_row.er,'owner'))).utf8=convert_to('copy_value_a','UTF8') AND
+        (gql.unpack_property_scalar(gql._reference_property(new_row.nr,'owner'))).utf8=convert_to('copy_value_b','UTF8') AND
+        (gql.unpack_property_scalar(gql._reference_property(new_row.er,'owner'))).utf8=convert_to('copy_value_b','UTF8');
+    CLOSE original;
+    CLOSE replacement;
+    PERFORM gql.request('SESSION RESET GRAPH');
+    PERFORM gql.request('DROP GRAPH copy_value_a');
+    PERFORM gql.request('DROP GRAPH copy_value_b');
+END $value_copy$;
+
 DROP EXTENSION pg_gql;
 SELECT 'binding tables checked';
