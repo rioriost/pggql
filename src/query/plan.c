@@ -6610,7 +6610,29 @@ comparison_property_type(GqlBindings *bindings, const GqlExpr *expr)
 	return NULL;
 }
 
+static int captured_arithmetic_primaries(const GqlScalarExpr *expr, const GqlScalarExpr **primaries,
+										StringInfo term_ops);
 static const GqlScalarExpr *comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only);
+
+/* Keep the roster out of the recursive walk for ordinary expressions. */
+static pg_noinline bool
+comparison_captured_arithmetic_declared(const GqlScalarExpr *expr)
+{
+	const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
+	int			count;
+
+	if (expr->captured_rhs_count == 0 || scalar_operator_type(expr) != NUMERICOID)
+		return false;
+	/* A captured addition keeps its seed outside the roster. A
+	 * captured product includes its seed as the first primary. */
+	if (!captured_product(expr) && !comparison_declared_scalar(expr->left, true))
+		return false;
+	count = captured_arithmetic_primaries(expr, primaries, NULL);
+	for (int i = 0; i < count; i++)
+		if (!comparison_declared_scalar(primaries[i], true))
+			return false;
+	return true;
+}
 
 static GqlValueType *
 comparison_scalar_descriptor(const GqlScalarExpr *expr)
@@ -6717,12 +6739,14 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		}
 		return expr;
 	}
-	if (scalar_is_arithmetic(expr) && expr->right && !expr->arithmetic_steps && !expr->arithmetic_op_sql)
+	if (scalar_is_arithmetic(expr) && expr->right && !expr->arithmetic_op_sql)
 	{
-		if (!scalar_is_open_value(expr) && comparison_declared_scalar(expr->left, true) &&
-			comparison_declared_scalar(expr->right, true))
-			return expr;
-		return NULL;
+		if (scalar_is_open_value(expr))
+			return NULL;
+		if (expr->arithmetic_steps)
+			return comparison_captured_arithmetic_declared(expr) ? expr : NULL;
+		return comparison_declared_scalar(expr->left, true) &&
+			comparison_declared_scalar(expr->right, true) ? expr : NULL;
 	}
 	/* Only the declared result arms supply a comparison type (§20.7).
 	 * Require their declarations before combining them. An unresolved
@@ -16032,8 +16056,6 @@ boolean_program_family(const GqlScalarExpr *expr, bool identities)
 }
 
 static bool can_compile_raw_json(const GqlScalarExpr *value, const GqlQueryPlan *literals, int *last_binding);
-static int captured_arithmetic_primaries(const GqlScalarExpr *expr, const GqlScalarExpr **primaries,
-										StringInfo term_ops);
 
 static bool
 arithmetic_raw_json(const GqlScalarExpr *expr)
