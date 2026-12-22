@@ -798,8 +798,25 @@ DECLARE
     stmt text;
 BEGIN
     ASSERT stamp IS NOT NULL;
-    PERFORM gql.request('CREATE GRAPH /' || occupied || ' ANY');
+    stmt := 'CREATE GRAPH /' || occupied || ' ANY';
+    ASSERT (SELECT array_agg(feature_id ORDER BY character_position) = ARRAY['GC04','GG01']
+            FROM gql.flag(stmt));
+    PERFORM gql.request(stmt);
     original := to_regclass(occupied || '._graph')::oid;
+    ASSERT original IS NOT NULL;
+    ASSERT (SELECT array_agg(feature_id ORDER BY character_position) = ARRAY['GC04','GG01']
+            FROM gql.flag(stmt,occupied));
+    ASSERT NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = original
+        AND attname IN ('graph_type', '_type_declaration') AND NOT attisdropped);
+    -- §21.1 GR8. The existing graph type is a separate referent from
+    -- the nearby graph name and still occupies its exact public name.
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH /' || typename || ' ANY');
+        RAISE EXCEPTION 'created a graph under a graph type name';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM = format('GQL catalog name "%s" already identifies a graph type',typename),SQLERRM;
+    END;
+    ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = typename);
     PERFORM gql.request('SESSION SET VALUE $' || saved || ' = 7');
     -- Equally spelled graph names and parameters occupy distinct namespaces.
     -- Later graph targets and repeated targets must also stay available.

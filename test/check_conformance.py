@@ -485,9 +485,14 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_binding_tables/offset_keys", rules[key].tests.split())
         for key in ("14.11:GR3", "4.8.1:D12"):
             self.assertIn("query_path_pages/quantified_results", rules[key].tests.split())
-        for key in ("21.1:BNF612", "21.1:SR3", "21.1:GR8"):
+        for key in ("21.1:BNF612", "21.1:SR3"):
             self.assertIn("query_graph_ddl/type_name_image", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, "pass" if key == "21.1:BNF612" else "partial")
+        graph_type_name = rules["21.1:GR8"]
+        self.assertEqual(graph_type_name.scope, "required")
+        self.assertEqual(graph_type_name.verdict, "pass")
+        self.assertEqual(set(graph_type_name.tests.split()),
+                         {"query_graph_ddl/catalog_open", "query_graph_ddl/private_type_targets"})
         for key in ("4.8.2:D9", "20.9:GR5"):
             for probe in ("sort_distinct_alias", "sort_distinct_alias_page"):
                 self.assertIn("query_minimum/" + probe, rules[key].tests.split())
