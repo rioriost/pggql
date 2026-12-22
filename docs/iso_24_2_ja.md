@@ -97,6 +97,18 @@ PostgreSQL 18.7 と 19.0 の Bookworm 構成、[Unicode 同期構成](unicode_pr
 NULL を返す一方で COUNT(*) は補完行を数える。空入力は0行になり、非 NULL の参照元では `22011` になる。
 [打切りの回帰](../test/sql/query_minimum.sql)
 
+§20.24 SR1 は、LEFT と RIGHT の結果に文字列オペランドの宣言型を使う。
+非 NULL の文字列・整数パラメーターでは、文字列と両結果の型は非 NULL だった。
+長さを型付きの整数 NULL にすると、文字列の型は非 NULL のまま、両結果は NULL 許容になり、
+GR1 c に従って NULL を返した。§4.17.3 D6 と §4.17.4.3 を含む宣言型の扱いは部分判定とした。
+[宣言型の検査](../test/types.c) [実行値の回帰](../test/sql/query_minimum.sql)
+
+§20.4 SR3 と §22.1 SR5 は、要求のパラメーターごとに値型を決める。
+`gql.parameter` に SQL NULL を直接渡すと、同じ `$p` を BOOL の真理値判定と
+`CHAR_LENGTH` の両方で使えた。固定 MATCH の相関 EXISTS とセッションに保存した
+BOOL・STRING の上書きでも再現した。型付き NULL は対応する型のオペランドとして検査される。
+SQL NULL の引き渡しと最低適合の境界は部分判定とした。
+
 §5.3.1 D6 では、§24.3 の適合規則を記述された構文に適用する原則と、単純 CASE の例外を照合した。
 NULLIF の暗黙の BOOL／STRING 比較は、到達した場合に評価する。比較可能でない値は `22G04` になり、
 未選択の枝は外側の CASE の値を変えない。単純 CASE と明示比較の静的検査も回帰で比較した。

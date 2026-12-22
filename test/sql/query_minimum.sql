@@ -1853,6 +1853,9 @@ AS '$libdir/pg_gql', 'pg_gql_test_result_sites' LANGUAGE C;
 DO $result_sites$
 DECLARE
     q text;
+    slice constant text := 'RETURN $p AS src,LEFT($p,$len) AS cut,RIGHT($p,$len) AS tail';
+    input constant gql.parameter[] :=
+        ARRAY[ROW('p',gql.pack_property_scalar(decode('610062','hex')))::gql.parameter];
 BEGIN
     ASSERT pg_temp.check_result_sites();
     ASSERT (SELECT b AND d IS NULL FROM gql.request(
@@ -1872,6 +1875,15 @@ BEGIN
     ] LOOP
         ASSERT (SELECT ok FROM gql.request(q) t(ok boolean)),q;
     END LOOP;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(slice));
+    ASSERT (SELECT count(*)=1 AND bool_and((gql.unpack_property_scalar(src)).utf8=decode('610062','hex')
+        AND (gql.unpack_property_scalar(cut)).utf8=convert_to('a','UTF8')
+        AND (gql.unpack_property_scalar(tail)).utf8=convert_to('b','UTF8'))
+        FROM gql.request(slice,input || ROW('len',gql.pack_property_scalar(1))::gql.parameter)
+        t(src gql.property_scalar,cut gql.property_scalar,tail gql.property_scalar));
+    ASSERT (SELECT count(*)=1 AND bool_and(src IS NOT NULL AND cut IS NULL AND tail IS NULL)
+        FROM gql.request(slice,input || ROW('len',gql.pack_null_parameter('integer'))::gql.parameter)
+        t(src gql.property_scalar,cut gql.property_scalar,tail gql.property_scalar));
 END $result_sites$;
 
 -- §20.4 SR 3. A typed NULL keeps its parameter value type in a
