@@ -43975,10 +43975,30 @@ exists_local_match_pattern(const GqlQuery *child, const GqlValueType *record)
 	return pattern;
 }
 
-/* §§14.4 SR 5 and 14.11. The local binding is determined by this
- * occurrence's MATCH heading, including its nullability. */
-static char *
-exists_occurrence_element(const GqlQuery *child, const GqlQuery *representative)
+/* §§14.4 SR 5 and 14.11. All pattern names are local. A fixed
+ * reference projected by both occurrences keeps its incoming type. */
+static uint32
+exists_inherited_occurrence_family(const GqlExpr *item, const GqlQuery *representative)
+{
+	const GqlValueType *incoming = gql_closed_field_type(representative->program_input.record, item->variable);
+	const GqlQuerySites *sites = representative->sites;
+	const GqlExpr *resolved;
+	const GqlValueType *published;
+
+	if (!incoming || (incoming->family != GQL_TYPED_NODE && incoming->family != GQL_TYPED_EDGE) ||
+		list_length(representative->projections) != 1 || !gql_returns_working_table(&sites->composite))
+		return 0;
+	resolved = linitial(representative->projections);
+	if (!same_name(item->variable, resolved->variable) || !resolved->alias ||
+		(resolved->kind != GQL_EXPR_ELEMENT && resolved->kind != GQL_EXPR_ELEMENT_REFERENCE &&
+		 resolved->kind != GQL_EXPR_SOURCE_COLUMN))
+		return 0;
+	published = gql_closed_field_type(sites->composite.result->element, resolved->alias);
+	return published && !gql_type_precedence(incoming, published) ? incoming->family : 0;
+}
+
+static uint32
+exists_occurrence_element_family(const GqlQuery *child, const GqlQuery *representative)
 {
 	const GqlExpr *item;
 	const GqlWorkingTypes *input = &representative->program_input;
@@ -43988,23 +44008,25 @@ exists_occurrence_element(const GqlQuery *child, const GqlQuery *representative)
 
 	if (!exists_occurrence_return(child) || list_length(child->projections) != 1 ||
 		child->optional_match != representative->optional_match)
-		return NULL;
+		return 0;
 	pattern = exists_local_match_pattern(child, input->record);
 	model = exists_local_match_pattern(representative, input->record);
 	if (!pattern || !model || pattern->graph || model->graph != &representative->working_graph ||
 		pattern->nedges != model->nedges)
-		return NULL;
+		return 0;
 	if (pattern->nedges == 1 &&
 		(pattern->edges[0].direction != model->edges[0].direction ||
 		 (pattern->nodes[0].name == NULL) != (model->nodes[0].name == NULL) ||
 		 (pattern->nodes[1].name == NULL) != (model->nodes[1].name == NULL)))
-		return NULL;
+		return 0;
 	item = linitial(child->projections);
-	name = pattern->nedges == 0 ? pattern->nodes[0].name : pattern->edges[0].name;
-	if (item->kind != GQL_EXPR_VARIABLE || !item->alias || !same_name(item->variable, name) ||
+	if (item->kind != GQL_EXPR_VARIABLE || !item->variable || !item->alias ||
 		gql_closed_field_type(input->record, item->alias))
-		return NULL;
-	return name;
+		return 0;
+	name = pattern->nedges == 0 ? pattern->nodes[0].name : pattern->edges[0].name;
+	if (same_name(item->variable, name))
+		return pattern->nedges == 0 ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+	return exists_inherited_occurrence_family(item, representative);
 }
 
 static void
@@ -44021,17 +44043,19 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 		GqlQuery   *child = expr->exists_match;
 		const GqlExistsProbe *probe = list_nth(run->probes, lfirst_int(order) - 1);
 		const GqlQuery *representative = probe->expr->exists_match;
-		char	   *element;
+		uint32		family;
 
 		if (child->sites || !representative->sites ||
 			!gql_unit_child_input(&representative->program_input))
 			continue;
 		/* Build the child's result from its own projection and the
 		 * immutable declaration of the common incoming scope. */
-		element = exists_occurrence_element(child, representative);
-		if (element)
+		family = exists_occurrence_element_family(child, representative);
+		if (family)
 		{
-			GqlExpr		binding = {.kind = GQL_EXPR_ELEMENT_REFERENCE, .variable = element};
+			const GqlExpr *item = linitial(child->projections);
+			GqlExpr		binding = {.kind = GQL_EXPR_ELEMENT_REFERENCE, .variable = item->variable,
+				.element_node = family == GQL_TYPED_NODE};
 
 			child->program_input = representative->program_input;
 			resolve_working_types(child, &unit, &binding);
@@ -48755,7 +48779,7 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *
 			}
 			if (lexical_binding)
 			{
-				uint32		family = query->patterns[0].nedges == 0 ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+				uint32		family = lexical_binding->element_node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
 
 				type = direct_projection_binding_type(lexical_binding, row);
 				if (!type || type->family != family)
