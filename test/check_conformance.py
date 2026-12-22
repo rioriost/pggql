@@ -470,10 +470,12 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(rules["4.12.3:D1"].verdict, "partial")
         self.assertEqual(rules["4.12.3:D2"].verdict, "pass")
         self.assertIn("query_binding_column_order/fixed_return_heading", rules["4.12.3:D2"].tests.split())
-        for key, verdict in (("18.8:SR2", "pass"), ("4.13.3:D1", "partial"),
+        for key, verdict in (("18.8:SR2", "pass"), ("4.13.3:D1", "pass"),
                              ("4.13.3:D2", "partial"), ("4.13.3:D3", "pass")):
             self.assertIn("query_binding_tables/table_normal_form", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, verdict, key)
+        for probe in ("fixed_return_heading", "child_return_heading", "optional_element_row"):
+            self.assertIn("query_binding_column_order/" + probe, rules["4.13.3:D1"].tests.split())
         self.assertIn("query_binding_column_order/child_return_heading", rules["4.13.3:D3"].tests.split())
         for key in ("4.13.3:D1", "4.13.3:D2", "4.13.3:D3", "4.13.3:D6", "4.8.1:D12"):
             self.assertIn("query_binding_tables/next_headings", rules[key].tests.split())
