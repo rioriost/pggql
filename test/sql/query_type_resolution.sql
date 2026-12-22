@@ -4282,6 +4282,62 @@ BEGIN
     END LOOP;
 END $simple_when_flags$;
 
+-- §19.8 SR 2–3 and §20.7 SR 2g (Cor.1). The selector in the
+-- expanded predicate must be a singleton edge variable before typing NULL.
+DO $simple_when_directed$
+DECLARE
+    fixture record;
+    q text;
+    expected text[];
+BEGIN
+    FOR q IN VALUES
+        ('RETURN CASE NULL WHEN IS DIRECTED THEN TRUE ELSE FALSE END AS v'),
+        ('RETURN CASE UNKNOWN WHEN IS NOT DIRECTED THEN TRUE ELSE FALSE END AS v'),
+        ('RETURN CASE CAST(NULL AS STRING(12)) WHEN IS DIRECTED THEN TRUE ELSE FALSE END AS v'),
+        ('RETURN CASE NULL WHEN TRUE THEN TRUE WHEN IS NOT DIRECTED THEN FALSE ELSE FALSE END AS v'),
+        ('MATCH ()-[e]->() WHERE CASE NULL WHEN = (NULL), IS DIRECTED THEN TRUE ELSE FALSE END RETURN TRUE AS v'),
+        ('MATCH ()-[e]->() RETURN CASE e.word WHEN IS DIRECTED THEN TRUE ELSE FALSE END AS v'),
+        ('MATCH (a)-[e]->() RETURN CASE a WHEN = a THEN TRUE WHEN IS DIRECTED THEN FALSE ELSE FALSE END AS v'),
+        ('MATCH (a)-[e]->() WHERE CASE a WHEN IS NOT DIRECTED THEN TRUE ELSE FALSE END RETURN TRUE AS v'),
+        ('MATCH ()-[e]->{1,2}() RETURN CASE e WHEN IS DIRECTED THEN TRUE ELSE FALSE END AS v')
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'a request accepted an invalid directed predicate: %', q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+        BEGIN
+            PERFORM FROM gql.flag(q);
+            RAISE EXCEPTION 'the flagger accepted an invalid directed predicate: %', q;
+        EXCEPTION WHEN syntax_error THEN NULL;
+        END;
+        BEGIN
+            PERFORM FROM gql.flag(q,'type_resolution');
+            RAISE EXCEPTION 'the graph-aware flagger accepted an invalid directed predicate: %', q;
+        EXCEPTION WHEN syntax_error THEN NULL;
+        END;
+    END LOOP;
+
+    FOR fixture IN SELECT * FROM (VALUES
+        ('RETURN CASE e WHEN e THEN TRUE WHEN IS DIRECTED THEN FALSE ELSE FALSE END AS v',
+         'IS DIRECTED',NULL),
+        ('WHERE CASE e WHEN IS NOT DIRECTED, = e THEN TRUE ELSE FALSE END RETURN TRUE AS v',
+         'IS NOT DIRECTED',NULL),
+        ('RETURN CASE e WHEN IS DIRECTED THEN TRUE WHEN a THEN FALSE ELSE FALSE END AS v',
+         'IS DIRECTED','a THEN')
+    ) fixtures(body,suffix,comparand) LOOP
+        q := 'MATCH (a)-[e]->(b) '||fixture.body;
+        expected := ARRAY['G110@'||position(fixture.suffix IN q)];
+        IF fixture.comparand IS NOT NULL THEN
+            expected := expected || ('GA04@'||position(fixture.comparand IN q));
+        END IF;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'type_resolution')
+                     ORDER BY character_position)=expected,q;
+    END LOOP;
+END $simple_when_directed$;
+
 -- §19.3 GR 2 and §20.7 SR 2 / GR 2. A known nested difference
 -- dominates Unknown. An otherwise unknown equality must not take
 -- a WHEN branch. Check each selected result and the feature profile

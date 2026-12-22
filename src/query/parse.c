@@ -7925,8 +7925,38 @@ prepare_constructor(GqlParser *parser, GqlScalarExpr *expr, GqlScalarContext con
 	list_free(tests);
 }
 
+static bool flag_sort_pattern(const GqlPattern *p, const char *name, uint32 *family);
+
+/* §20.7 SR 2g (Cor.1) applies §19.8 to the original selector.
+ * Only check binding kinds visible in the completed local MATCH. */
+static void
+check_simple_directed_selector(GqlParser *parser, const GqlScalarExpr *selector)
+{
+	const GqlQuotedMatchScope *scope = parser->quoted_match_scope;
+	const GqlQuery *query = parser->flag_scope.query;
+
+	if (!element_predicate_operand(selector))
+		parse_error(parser, ERRCODE_SYNTAX_ERROR,
+					"GQL IS DIRECTED requires an element variable reference");
+	if (!query || !scope || scope->query != query)
+		return;
+	for (int i = 0; i < query->npatterns; i++)
+	{
+		uint32		family;
+
+		if (flag_sort_pattern(&query->patterns[i], selector->reference->variable, &family))
+		{
+			if (family != GQL_TYPED_EDGE)
+				parse_error(parser, ERRCODE_SYNTAX_ERROR,
+							"GQL IS DIRECTED requires a singleton edge variable");
+			return;
+		}
+	}
+}
+
 static GqlScalarExpr *
-parse_normalized_suffix(GqlParser *parser, GqlScalarExpr *input, GqlScalarContext context)
+parse_normalized_suffix(GqlParser *parser, GqlScalarExpr *input, GqlScalarContext context,
+						const GqlScalarExpr *case_selector)
 {
 	/*
 	 * Parse an optional IS [NOT] [form] NORMALIZED suffix or relational
@@ -7969,6 +7999,8 @@ parse_normalized_suffix(GqlParser *parser, GqlScalarExpr *input, GqlScalarContex
 			expr = not;
 		}
 	}
+	else if (form == GQL_NORMAL_UNSPECIFIED && case_selector && keyword(&next, "DIRECTED"))
+		check_simple_directed_selector(parser, case_selector);
 	else if (form == GQL_NORMAL_UNSPECIFIED && input->kind != GQL_SCALAR_CASE_OPERAND &&
 			 keyword(&next, "DIRECTED"))
 	{
@@ -8161,7 +8193,7 @@ flag_simple_element_predicate(GqlParser *parser, GqlScalarContext context,
 	*input->reference = *selector->reference;
 	if (parse_labeled_suffix(parser, input->reference))
 		return input;
-	return parse_normalized_suffix(parser, input, context);
+	return parse_normalized_suffix(parser, input, context, NULL);
 }
 
 static GqlScalarExpr *
@@ -8186,7 +8218,7 @@ parse_simple_when(GqlParser *parser, int depth, GqlScalarContext context, const 
 		else
 			operand = make_scalar_expr(parser, GQL_SCALAR_CASE_OPERAND, context);
 		operand->object_family = selector->object_family;
-		test = parse_normalized_suffix(parser, operand, context);
+		test = parse_normalized_suffix(parser, operand, context, selector);
 		if (test == NULL && parser->flags &&
 			(parser->token == ':' || (keyword(parser, "IS") &&
 									  is_test_suffix(parser, false, false) == GQL_COMPARE_BOOLEAN)))
@@ -10441,7 +10473,7 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool p
 			return expr;
 		if (expr->reference->kind == GQL_EXPR_VARIABLE)
 		{
-			GqlScalarExpr *suffix = parse_normalized_suffix(parser, expr, context);
+			GqlScalarExpr *suffix = parse_normalized_suffix(parser, expr, context, NULL);
 
 			if (suffix != NULL)
 				return suffix;
@@ -12056,7 +12088,7 @@ parse_scalar_expr(GqlParser *parser, int depth, int min_precedence, GqlScalarCon
 				continue;
 		}
 		if (kind == GQL_SCALAR_IS_TEST &&
-			(expr = parse_normalized_suffix(parser, left, context)) != NULL)
+			(expr = parse_normalized_suffix(parser, left, context, NULL)) != NULL)
 		{
 			left = expr;
 			continue;
@@ -12328,7 +12360,7 @@ parse_where_value(GqlParser *parser, GqlValue *literal, bool clause_where, GqlSc
 	}
 	if (literal == NULL)
 	{
-		GqlScalarExpr *test = parse_normalized_suffix(parser, scalar, context);
+	GqlScalarExpr *test = parse_normalized_suffix(parser, scalar, context, NULL);
 
 		if (test != NULL)
 			scalar = test;
