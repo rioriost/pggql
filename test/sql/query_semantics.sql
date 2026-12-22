@@ -2192,6 +2192,60 @@ BEGIN
 END $signed_null_equality$;
 ROLLBACK;
 
+-- §§19.3, 20.7, 20.21 SR 3 and 21.2 SR 67. A direct equality
+-- supplies no declaration when both operands are untyped NULL literals.
+BEGIN;
+DO $predicate_signed_null_equality$
+DECLARE
+    fixture record;
+    condition text;
+    detail text;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH predicate_signed_equality_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH predicate_signed_equality_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('MATCH (p:Probe) WHERE %s RETURN TRUE AS v',0,0),
+        ('MATCH (p:Absent) WHERE %s RETURN TRUE AS v',0,0),
+        ('RETURN CASE WHEN %s THEN TRUE ELSE FALSE END AS v',1,0),
+        ('MATCH (p:Probe) RETURN CASE WHEN %s THEN TRUE ELSE FALSE END AS v',1,0),
+        ('MATCH (p:Absent) RETURN CASE WHEN %s THEN TRUE ELSE FALSE END AS v',0,0),
+        ('RETURN CASE WHEN TRUE THEN TRUE WHEN %s THEN FALSE ELSE FALSE END AS v',1,1),
+        ('MATCH (p:Probe) RETURN CASE WHEN TRUE THEN TRUE WHEN %s THEN FALSE ELSE FALSE END AS v',1,1),
+        ('MATCH (p:Absent) RETURN CASE WHEN TRUE THEN TRUE WHEN %s THEN FALSE ELSE FALSE END AS v',0,0)
+    ) AS forms(template,row_count,true_count) LOOP
+        FOREACH condition IN ARRAY ARRAY[
+            '(-NULL)=(+NULL)','(+NULL)=(-NULL)',
+            '(-NULL)=(NULL)','(NULL)=(-NULL)','(+NULL)=(NULL)','(NULL)=(+NULL)',
+            '(-UNKNOWN)=(NULL)'
+        ] LOOP
+            q := format(fixture.template,condition);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                AND NOT EXISTS (SELECT FROM gql.flag(q,'predicate_signed_equality_probe')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted a signed NULL without a typed comparison operand in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                    AND detail = 'Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+        FOREACH condition IN ARRAY ARRAY[
+            'NULL=NULL','(-NULL)=1','1e0=(+NULL)',
+            '(-NULL)=CAST(NULL AS INTEGER)','CAST(NULL AS FLOAT)=(+NULL)',
+            '(-CAST(NULL AS INTEGER))=(NULL)','(NULL)=(+CAST(NULL AS FLOAT))'
+        ] LOOP
+            q := format(fixture.template,condition);
+            ASSERT (SELECT count(*)=fixture.row_count AND count(*) FILTER (WHERE v)=fixture.true_count
+                FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $predicate_signed_null_equality$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;

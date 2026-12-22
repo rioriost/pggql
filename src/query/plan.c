@@ -14617,6 +14617,44 @@ flat_fixed_read(const GqlQuery *query, const GqlQueryPlan *plan)
 		query->grouping == GQL_GROUP_NONE && can_stage_fixed_predicates(query);
 }
 
+/* A sign is transparent to the primary's type. Only literal NULL
+ * operands without a declaration can prove the absence of a peer type. */
+static bool
+untyped_equality_null(const GqlScalarExpr *expr)
+{
+	if (monadic_sign(expr) && !expr->declared_type && !expr->inlined_let &&
+		!expr->assignment_test && !expr->assignment_bounds)
+		expr = expr->left;
+	return scalar_has_comparison_null_literal(expr) && !expr->value.comparison_null_type;
+}
+
+/* §19.3 and §22.13. With two untyped NULL operands equality
+ * provides no independent numeric declaration for either sign. */
+static void
+check_equality_null_signs(GqlScalarExpr *left, GqlScalarExpr *right, const GqlValue *literal)
+{
+	bool		untyped_right = right != NULL ? untyped_equality_null(right) :
+		comparison_null_literal(literal) && !literal->comparison_null_type;
+
+	if (!untyped_right || !untyped_equality_null(left))
+		return;
+	check_contextless_null_sign(left);
+	if (right != NULL)
+		check_contextless_null_sign(right);
+}
+
+static void
+check_where_equality_null_signs(const GqlTest *test)
+{
+	if (test->inline_condition || test->comparison != GQL_COMPARE_EQ ||
+		test->left->kind != GQL_EXPR_COMPOUND)
+		return;
+	if (test->right_expr == NULL)
+		check_equality_null_signs(test->left->compound, NULL, &test->right);
+	else if (test->right_expr->kind == GQL_EXPR_COMPOUND)
+		check_equality_null_signs(test->left->compound, test->right_expr->compound, NULL);
+}
+
 static void
 check_where_null_sign(const GqlPredicate *predicate)
 {
@@ -14689,18 +14727,14 @@ static void
 check_case_null_signs(GqlScalarExpr *expr)
 {
 	for (GqlScalarExpr *arm = expr; arm != NULL; arm = arm->continues_conditional ? arm->otherwise : NULL)
-		check_boolean_scalar_null_signs(arm->left);
-}
+	{
+		GqlScalarExpr *condition = arm->left;
 
-/* A sign is transparent to the primary's type. Only literal NULL
- * operands without a declaration can prove the absence of a peer type. */
-static bool
-untyped_equality_null(const GqlScalarExpr *expr)
-{
-	if (monadic_sign(expr) && !expr->declared_type && !expr->inlined_let &&
-		!expr->assignment_test && !expr->assignment_bounds)
-		expr = expr->left;
-	return scalar_has_comparison_null_literal(expr) && !expr->value.comparison_null_type;
+		if (condition->kind == GQL_SCALAR_COMPARE && condition->comparison == GQL_COMPARE_EQ)
+			check_equality_null_signs(condition->left, condition->right, NULL);
+		else
+			check_boolean_scalar_null_signs(condition);
+	}
 }
 
 static void
@@ -14755,12 +14789,8 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 			{
 				if (scalar->kind == GQL_SCALAR_CASE)
 					check_case_null_signs(scalar);
-				else if (scalar->kind == GQL_SCALAR_COMPARE && scalar->comparison == GQL_COMPARE_EQ &&
-						 untyped_equality_null(scalar->left) && untyped_equality_null(scalar->right))
-				{
-					check_contextless_null_sign(scalar->left);
-					check_contextless_null_sign(scalar->right);
-				}
+				else if (scalar->kind == GQL_SCALAR_COMPARE && scalar->comparison == GQL_COMPARE_EQ)
+					check_equality_null_signs(scalar->left, scalar->right, NULL);
 				else if (scalar->kind != GQL_SCALAR_IS_TEST)
 					check_boolean_scalar_null_signs(scalar);
 			}
@@ -50004,7 +50034,12 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 		if (flat_fixed_read(query, plan) && !query->batched_fixed_match)
 		{
 			if (query->where->kind == GQL_PREDICATE_TEST)
+			{
 				check_where_null_sign(query->where);
+				if (!query->exists_bodies && !query->table_expressions && !query->where->folded_terms &&
+					query->where->scalar_terms <= GQL_QUERY_MAX_WRITE_TERMS)
+					check_where_equality_null_signs(&query->where->data.test);
+			}
 			else if (!query->exists_bodies && !query->table_expressions)
 				check_boolean_where_null_signs(query->where);
 		}
