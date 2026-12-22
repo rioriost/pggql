@@ -14740,6 +14740,16 @@ check_case_null_signs(GqlScalarExpr *expr)
 	}
 }
 
+/* §20.7 SR 1 c–d). Each nonfinal argument supplies a null test.
+ * Check its sign there, even when an earlier argument supplies a value. */
+static void
+check_coalesce_null_signs(GqlScalarExpr *expr)
+{
+	for (GqlScalarExpr *arm = expr; arm != NULL; arm = arm->continues_conditional ? arm->right : NULL)
+		if (monadic_sign(arm->left))
+			check_contextless_null_sign(arm->left);
+}
+
 static void
 resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 					  Oid graphid, TupleDesc request_result)
@@ -14792,6 +14802,11 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 			{
 				if (scalar->kind == GQL_SCALAR_CASE)
 					check_case_null_signs(scalar);
+				else if (scalar->kind == GQL_SCALAR_COALESCE)
+					check_coalesce_null_signs(scalar);
+				else if (scalar->kind == GQL_SCALAR_NULLIF)
+					/* §20.7 SR 1 b). Check the implicit equality. */
+					check_comparison_null_signs(GQL_COMPARE_EQ, scalar->left, scalar->right, NULL);
 				else if (scalar->kind == GQL_SCALAR_COMPARE)
 					check_comparison_null_signs(scalar->comparison, scalar->left, scalar->right, NULL);
 				else if (scalar->kind != GQL_SCALAR_IS_TEST)

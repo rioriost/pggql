@@ -2301,6 +2301,77 @@ BEGIN
 END $signed_null_comparison_operators$;
 ROLLBACK;
 
+-- §20.7 SR 1 b–d). The implicit COALESCE null tests and NULLIF
+-- equality impose the same numeric primary checks as the written CASE.
+BEGIN;
+DO $signed_null_case_abbreviations$
+DECLARE
+    fixture record;
+    pair record;
+    expression text;
+    projection record;
+    detail text;
+    q text;
+    agrees boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH signed_case_abbreviation_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH signed_case_abbreviation_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (p:Probe) ',1),('MATCH (p:Absent) ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOR pair IN SELECT * FROM (VALUES
+            ('COALESCE(-NULL,1)','CASE WHEN (-NULL) IS NOT NULL THEN -NULL ELSE 1 END','numeric'),
+            ('COALESCE(1,+(NULL),2)',
+             'CASE WHEN 1 IS NOT NULL THEN 1 WHEN (+(NULL)) IS NOT NULL THEN +(NULL) ELSE 2 END','numeric'),
+            ('NULLIF(-NULL,NULL)','CASE WHEN (-NULL)=(NULL) THEN NULL ELSE -NULL END','numeric'),
+            ('NULLIF(NULL,+(NULL))','CASE WHEN (NULL)=(+NULL) THEN NULL ELSE (NULL) END','boolean'),
+            ('NULLIF(-NULL,+(NULL))','CASE WHEN (-NULL)=(+NULL) THEN NULL ELSE -NULL END','numeric')
+        ) AS cases(abbreviation,expanded,carrier) LOOP
+            FOREACH expression IN ARRAY ARRAY[pair.abbreviation,pair.expanded] LOOP
+                q := fixture.prefix || 'RETURN ' || expression || ' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                    AND NOT EXISTS (SELECT FROM gql.flag(q,'signed_case_abbreviation_probe')),q;
+                BEGIN
+                    EXECUTE format('SELECT v FROM gql.request($1) t(v %s)',pair.carrier) USING q;
+                    RAISE EXCEPTION 'accepted a contextless signed NULL in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                        AND detail = 'Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+        END LOOP;
+        FOR pair IN SELECT * FROM (VALUES
+            ('COALESCE(-CAST(NULL AS INTEGER),1)',
+             'CASE WHEN (-CAST(NULL AS INTEGER)) IS NOT NULL THEN -CAST(NULL AS INTEGER) ELSE 1 END',
+             'numeric','numeric','1'),
+            ('COALESCE(1,+CAST(NULL AS INTEGER),2)',
+             'CASE WHEN 1 IS NOT NULL THEN 1 WHEN (+CAST(NULL AS INTEGER)) IS NOT NULL THEN +CAST(NULL AS INTEGER) ELSE 2 END',
+             'numeric','numeric','1'),
+            ('NULLIF(-CAST(NULL AS INTEGER),NULL)',
+             'CASE WHEN (-CAST(NULL AS INTEGER))=(NULL) THEN NULL ELSE -CAST(NULL AS INTEGER) END',
+             'integer','integer',NULL),
+            ('NULLIF(NULL,+CAST(NULL AS FLOAT))',
+             'CASE WHEN (NULL)=(+CAST(NULL AS FLOAT)) THEN NULL ELSE (NULL) END',
+             'boolean','boolean',NULL)
+        ) AS controls(abbreviation,expanded,abbreviation_carrier,expanded_carrier,value) LOOP
+            FOR projection IN SELECT * FROM (VALUES
+                (pair.abbreviation,pair.abbreviation_carrier),(pair.expanded,pair.expanded_carrier)
+            ) AS results(body,carrier) LOOP
+                q := fixture.prefix || 'RETURN ' || projection.body || ' AS v';
+                EXECUTE format('SELECT count(*)=$2 AND min(v::text) IS NOT DISTINCT FROM $3
+                    FROM gql.request($1) t(v %s)',projection.carrier)
+                    INTO STRICT agrees USING q,fixture.row_count,
+                        CASE WHEN fixture.row_count = 0 THEN NULL ELSE pair.value END;
+                ASSERT agrees,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $signed_null_case_abbreviations$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;
