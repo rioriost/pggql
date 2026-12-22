@@ -8571,6 +8571,58 @@ BEGIN
 END $packed_child_amendment$;
 ROLLBACK;
 
+-- §5.3.4 D2. A packed path product seeks by its preceding node slot.
+-- The following match consumes that product and preserves all earlier slots.
+BEGIN;
+CREATE FUNCTION pg_temp.check_packed_product_positions(text,text) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_packed_product_positions' LANGUAGE C STRICT;
+DO $packed_product_positions$
+DECLARE
+    optional boolean;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH packed_producer ANY');
+    PERFORM gql.request('SESSION SET GRAPH packed_producer');
+    PERFORM gql.request('INSERT (:P305Owner)-[:Carry]->(:P305Start)-[:Enter]->(a:P305Cycle)-[:Loop]->(a),
+        (:P305Owner)-[:Carry]->(:P305Start)-[:Enter]->(b:P305Cycle)-[:Loop]->(b),
+        (a)-[:Offer]->(:P305Addon)');
+
+    FOREACH optional IN ARRAY ARRAY[false,true] LOOP
+        q := 'MATCH (host:P305Owner)-[saved:Carry]->(prior:P305Start)
+            MATCH (prior:P305Start)-[step:Enter]->(tail:P305Cycle)' ||
+            repeat('-[:Loop]->()',63) || CASE WHEN optional THEN ' OPTIONAL' ELSE '' END ||
+            ' MATCH (tail)-[added:Offer]->(addon:P305Addon)
+            RETURN host,saved,prior,step,tail,added,addon';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'packed_producer')),q;
+        ASSERT pg_temp.check_packed_product_positions('packed_producer',q),q;
+        ASSERT (
+            WITH expected AS (
+                SELECT saved.source,saved.id,saved.target,step.id,step.target,added.id,added.target,
+                       added.id IS NULL,added.target IS NULL
+                FROM packed_producer.edges saved
+                JOIN packed_producer.edges step ON step.source=saved.target AND step.label='Enter'
+                LEFT JOIN packed_producer.edges added ON added.source=step.target AND added.label='Offer'
+                WHERE saved.label='Carry' AND (optional OR added.id IS NOT NULL)
+            ), actual AS (
+                SELECT (host).id,(saved).id,(prior).id,(step).id,(tail).id,(added).id,(addon).id,
+                       added IS NOT DISTINCT FROM NULL,addon IS NOT DISTINCT FROM NULL
+                FROM gql.request(q) AS t(host gql.typed_node_value,saved gql.typed_edge_value,
+                    prior gql.typed_node_value,step gql.typed_edge_value,tail gql.typed_node_value,
+                    added gql.typed_edge_value,addon gql.typed_node_value)
+            )
+            SELECT (SELECT count(*) FROM actual) = CASE WHEN optional THEN 2 ELSE 1 END
+                AND NOT EXISTS (
+                    (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                    UNION ALL
+                    (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+                )
+        ),q;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $packed_product_positions$;
+ROLLBACK;
+
 -- §§4.11.5 and 20.12 SR 11. A missing optional binding keeps
 -- singleton degree. Fixed and packed patterns preserve both kinds of
 -- element reference when a later predicate or nested pattern uses it.
