@@ -618,6 +618,44 @@ float_arithmetic(float8 left, float8 right, int32 operation, bool request)
 }
 
 static Numeric
+numeric_fractional_suffix(Numeric value, int digits)
+{
+	char	   *decimal = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(value)));
+	Numeric		suffix;
+
+	/* The caller bounds digits by the finite operand's display scale. */
+	suffix = DatumGetNumeric(DirectFunctionCall3(numeric_in,
+											   CStringGetDatum(decimal + strlen(decimal) - digits),
+											   ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1)));
+	pfree(decimal);
+	return suffix;
+}
+
+static bool
+exact_product_fits_scale(Numeric left, Numeric right, int excess)
+{
+	Numeric		left_suffix = numeric_fractional_suffix(left, excess);
+	Numeric		right_suffix = numeric_fractional_suffix(right, excess);
+	Numeric		product = numeric_mul_opt_error(left_suffix, right_suffix, NULL);
+	char	   *digits = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(product)));
+	size_t		length = strlen(digits);
+	bool		fits;
+
+	/*
+	 * Only the last excess digits of the product's integer coefficient
+	 * can be lost. Terms from earlier operand digits are multiples of
+	 * 10^excess. The integer suffix product fits in at most 32766 digits.
+	 */
+	fits = strcmp(digits, "0") == 0 ||
+		(length > (size_t) excess && strspn(digits + length - excess, "0") == (size_t) excess);
+	pfree(digits);
+	pfree(product);
+	pfree(right_suffix);
+	pfree(left_suffix);
+	return fits;
+}
+
+static Numeric
 exact_arithmetic(Numeric left, Numeric right, int32 operation, bool request)
 {
 	Numeric		result;
@@ -639,8 +677,9 @@ exact_arithmetic(Numeric left, Numeric right, int32 operation, bool request)
 		case GQL_SCALAR_MULTIPLY:
 			scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(left))) +
 				DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(right)));
-			/* Reject the declared scale before PG computes a rounded product. */
-			if (scale > GQL_MAX_EXACT_SCALE)
+			/* Each operand fits the carrier, so the excess fits either suffix. */
+			if (scale > GQL_MAX_EXACT_SCALE &&
+				(!request || !exact_product_fits_scale(left, right, scale - GQL_MAX_EXACT_SCALE)))
 				ereport(ERROR,
 						(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 						 errmsg("GQL exact multiplication exceeds the supported result scale"),

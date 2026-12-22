@@ -67,9 +67,11 @@ For `gql.request` scalar arithmetic, a nonzero result smaller in magnitude
 than `2^-1074` raises `22003` even if it would round to the least subnormal
 (§20.21, `IL023`). In-range subnormals, signed zero, direct SQL rounding,
 and set-function results are unchanged.
-Binary arithmetic with only exact operands uses `numeric`. Exact multiplication preserves the sum
-of operand scales up to 16,383 fractional digits. If that scale is too large,
-it raises `22003` rather than silently rounding. A request exact quotient has
+Binary arithmetic with only exact operands uses `numeric`. In `gql.request`, an exact
+product's declared scale is the sum of the operand scales (§20.21 SR 1).
+The SQL carrier holds up to 16,383 fractional digits. It delivers the exact product
+if all digits beyond that limit are zero, and raises `22003` if any are nonzero.
+A request exact quotient has
 precision 132,072 and scale 1,000 (`ID067`), independent of the operand values.
 It rounds once to nearest, with ties away from zero (`IA011`). A quotient
 that overflows or rounds from nonzero to zero raises `22003`. A statically

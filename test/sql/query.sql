@@ -2130,14 +2130,16 @@ BEGIN
             FROM gql.query(NULL, 'RETURN 2 / 3 AS quotient') AS q(quotient numeric)),
         'direct SQL retains PostgreSQL quotient scale';
     FOR source IN VALUES
-        ('RETURN (%1$s * 1) IS NULL AS hit ORDER BY (%1$s * 1.0) IS NULL'),
-        ('RETURN TRUE AS hit ORDER BY (%1$s * 1) IS NULL, (%1$s * 1.0) IS NULL'),
+        ('RETURN (%1$s * 1) IS NULL AS hit ORDER BY (%1$s * %2$s) IS NULL'),
+        ('RETURN TRUE AS hit ORDER BY (%1$s * 1) IS NULL, (%1$s * %2$s) IS NULL'),
         ('RETURN EXISTS { RETURN (%1$s * 1) IS NULL AS unused
-          ORDER BY (%1$s * 1.0) IS NULL LIMIT 0 } AS hit')
+          ORDER BY (%1$s * %2$s) IS NULL LIMIT 0 } AS hit')
     LOOP
+        -- The extra scale from 1.0 contributes only a trailing zero.
+        PERFORM FROM gql.request(format(source, smallest, '1.0')) AS q(hit boolean);
         BEGIN
-            PERFORM FROM gql.request(format(source, smallest)) AS q(hit boolean);
-            RAISE EXCEPTION 'a sort key reused a value with a different exact scale: %', source;
+            PERFORM FROM gql.request(format(source, smallest, '0.1')) AS q(hit boolean);
+            RAISE EXCEPTION 'a sort expression failed to report a lost fractional digit: %', source;
         EXCEPTION WHEN numeric_value_out_of_range THEN
             GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
             ASSERT detail = 'Status: error: data exception - numeric value out of range',

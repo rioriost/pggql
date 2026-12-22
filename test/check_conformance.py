@@ -423,8 +423,7 @@ class InventoryTests(unittest.TestCase):
                              ("20.21:GR4", "query_type_resolution/shared_arithmetic"),
                              ("20.21:GR6", "query_type_resolution/shared_float_bounds"),
                              ("20.21:GR1", "query_type_resolution/null_predicates"),
-                             ("20.21:GR3", "query_type_resolution/float_extrema_signs"),
-                             ("20.21:GR5", "query_type_resolution/signed_extrema")):
+                             ("20.21:GR3", "query_type_resolution/float_extrema_signs")):
             self.assertEqual(rules[key].verdict, "pass", key)
             self.assertIn(witness, rules[key].tests.split())
         for key in ("22.12:GR2", "14.11:GR4", "23.1:22G04"):
@@ -432,7 +431,9 @@ class InventoryTests(unittest.TestCase):
                 self.assertIn("query_binding_tables/" + probe, rules[key].tests.split(), key)
         for key in ("20.21:GR5", "20.21:GR6"):
             self.assertIn("query_type_resolution/captured_range", rules[key].tests.split())
-        self.assertIn("query_type_resolution/projected_exact_bounds", rules["20.21:GR5"].tests.split())
+        self.assertEqual(rules["20.21:GR5"].verdict, "partial")
+        for probe in ("signed_extrema", "projected_exact_bounds", "material_product_scale"):
+            self.assertIn("query_type_resolution/" + probe, rules["20.21:GR5"].tests.split())
         self.assertEqual(rules["4.8.2:D5"].verdict, "pass")
         for witness in ("query_binding_tables/child_tables", "query_minimum/child_predicate_unit",
                         "query_minimum/child_sort_unit", "query_minimum/pattern_sites",

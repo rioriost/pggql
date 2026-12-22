@@ -2335,7 +2335,7 @@ DECLARE
     prefix constant text := 'MATCH (n:Numbers) RETURN ';
     choice constant text := 'CASE '||repeat('WHEN FALSE THEN 0 ',520)||'WHEN n.b THEN ';
     units constant text := '(n.i/n.i)'||repeat('*(n.i/n.i)',15);
-    overflowed constant text := units||'*(n.i/n.i)';
+    inexact constant text := '(n.i/3)'||repeat('*(n.i/3)',16);
 BEGIN
     WITH ids AS (INSERT INTO type_resolution._ids(kind) VALUES ('n') RETURNING id)
     INSERT INTO type_resolution.nodes(id,labels,properties)
@@ -2370,7 +2370,8 @@ BEGIN
             ('-(-n.p)',2147483648,0),('-(+(-n.w))',9223372036854775808,3),
             ('-n.w*1',-9223372036854775808,3),('-(n.x+0)',2147483648,0),
             ('-(n.y-0)',9223372036854775808,0),('n.d*(n.i/n.i)',7.25,1003),
-            ('(n.i/n.i)*n.d',7.25,1003),('-(n.d*4)',-29,3),(units,1,16000)
+            ('(n.i/n.i)*n.d',7.25,1003),('-(n.d*4)',-29,3),(units,1,16000),
+            (units||'*(n.i/n.i)',1,16383)
         ) t(expr,want,digits) LOOP
             body := CASE WHEN wrapped THEN choice||item.expr||' ELSE 0 END' ELSE item.expr END;
             q := prefix||body||' AS v';
@@ -2381,8 +2382,8 @@ BEGIN
         END LOOP;
         FOR item IN SELECT * FROM (VALUES
             ('-n.x','22003'),('-(+n.y)','22003'),('n.m*(-n.x)','22003'),
-            ('n.hi*n.hi','22003'),('n.m+n.lo/2','22003'),(overflowed,'22003'),
-            ('-n.x*n.m',NULL),('n.hi*n.hi+n.m',NULL),('n.lo/2*n.m',NULL),(overflowed||'*n.m',NULL),
+            ('n.hi*n.hi','22003'),('n.m+n.lo/2','22003'),(inexact,'22003'),
+            ('-n.x*n.m',NULL),('n.hi*n.hi+n.m',NULL),('n.lo/2*n.m',NULL),(inexact||'*n.m',NULL),
             ('n.b*n.m',NULL),('n.b*n.i','22G03'),('n.i/n.i+n.b','22G03'),('n.m+n.i/n.z','22012')
         ) t(expr,state) LOOP
             body := CASE WHEN wrapped THEN choice||item.expr||' ELSE 0 END' ELSE item.expr END;
@@ -5936,8 +5937,7 @@ BEGIN
     END LOOP;
 END $conditional_arithmetic_domains$;
 
--- Scale is observable in an EXISTS predicate even without a type
--- predicate. Sixteen quotients fit, the seventeenth exceeds 16383.
+-- Integral products keep their value across the carrier scale boundary.
 DO $shared_scale$
 DECLARE
     prefix constant text := 'RETURN CASE '||repeat(
@@ -5945,20 +5945,14 @@ DECLARE
     item text := '(CASE WHEN n.b THEN n.i/n.i ELSE n.i/n.z END)';
     q text;
     got numeric;
-    details text;
     count_terms int;
 BEGIN
     FOREACH count_terms IN ARRAY ARRAY[16,17] LOOP
         q := prefix||'WHEN EXISTS { MATCH (n:Numbers) WHERE '||
             item||repeat('*'||item,count_terms-1)||'=1 RETURN n } THEN 1 ELSE 0 END AS v';
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),count_terms;
-        BEGIN
-            SELECT v INTO STRICT got FROM gql.request(q) z(v numeric);
-            ASSERT count_terms=16 AND got=1,count_terms;
-        EXCEPTION WHEN SQLSTATE '22003' THEN
-            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
-            ASSERT count_terms=17 AND details='Status: error: data exception - numeric value out of range',count_terms;
-        END;
+        SELECT v INTO STRICT got FROM gql.request(q) z(v numeric);
+        ASSERT got=1,count_terms;
     END LOOP;
 END $shared_scale$;
 
@@ -6244,6 +6238,7 @@ DO $arithmetic_replay$
 DECLARE
     args gql.parameter[] := ARRAY[
         ROW('s',gql.pack_exact_scalar(1.000))::gql.parameter,
+        ROW('tenth',gql.pack_exact_scalar(0.1))::gql.parameter,
         ROW('tiny',gql.pack_exact_scalar(('0.'||repeat('0',16382)||'1')::numeric))::gql.parameter,
         ROW('i',gql.pack_property_scalar(1))::gql.parameter,
         ROW('m',gql.pack_property_scalar((-2147483648)::integer))::gql.parameter,
@@ -6279,7 +6274,7 @@ BEGIN
             ASSERT (SELECT v IS NULL FROM gql.request(format(template,'1'||repeat('*$o*$n',n)),args)
                 AS t(v float8));
             FOR item IN SELECT * FROM (VALUES
-                ('+$tiny*$s','22003',false),('+$tiny/$i','22003',false),
+                ('+$tiny*$tenth','22003',false),('+$tiny/$i','22003',false),
                 ('+$i/$z','22012',false),('+$n+$i/$z','22012',false),('/$z','22012',false),
                 ('+ -$m','22003',false),('+$n+ -$m','22003',false),('*$d/$z','22012',true),
                 ('*$o*$o','22003',true),('/$o/$o','22003',true)
@@ -6510,7 +6505,9 @@ BEGIN
     ASSERT r.a=largest AND r.b=-largest AND scale(r.a)=16383 AND scale(r.b)=16383;
     ASSERT r.c=0 AND scale(r.c)=16383 AND r.d=tiny AND scale(r.d)=16383;
     ASSERT r.e=1 AND scale(r.e)=1000 AND r.f=0 AND r.g=0;
-    FOREACH q IN ARRAY ARRAY['$x+1','-$x-1','$x*2','$x*1.0','$y*0.0','$x/1','1/$x','-$y/1',
+    ASSERT (SELECT a=largest AND scale(a)=16383 AND b=0 AND scale(b)=16383
+            FROM gql.request('RETURN $x*1.0 AS a, $y*0.0 AS b',args) AS t(a numeric,b numeric));
+    FOREACH q IN ARRAY ARRAY['$x+1','-$x-1','$x*2','$y*0.1','$x/1','1/$x','-$y/1',
                              '1e0-$x','-$x+0e0','$y-0e0','0e0-$y','1e0/$x','$x*1e-300'] LOOP
         BEGIN
             IF position('e' IN q)>0 THEN
@@ -7279,11 +7276,10 @@ AS '$libdir/pg_gql', 'pg_gql_test_aggregate_site' LANGUAGE C STRICT;
 -- even when the sum exceeds the material carrier's scale limit.
 DO $declared_product_scale$
 DECLARE
-    product constant text := '(1/3)'||repeat('*(1/3)',16);
+    product constant text := '(1/1)'||repeat('*(1/1)',16);
     nullable_product constant text := 'NULLIF(1/3,1/3)'||repeat('*(1/3)',16);
     form record;
     q text;
-    details text;
 BEGIN
     FOR form IN SELECT * FROM (VALUES
         (nullable_product,NULL::numeric),
@@ -7302,23 +7298,59 @@ BEGIN
 
     FOREACH q IN ARRAY ARRAY[
         'RETURN (NULL) = ('||nullable_product||') AS v',
-        'RETURN ('||nullable_product||') = NULL AS v'
+        'RETURN ('||nullable_product||') = NULL AS v',
+        'RETURN NULL = ('||product||') AS v'
     ] LOOP
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
             NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
         ASSERT (SELECT v IS NULL FROM gql.request(q) AS t(v boolean)),q;
     END LOOP;
-    q := 'RETURN NULL = ('||product||') AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
-        NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
-    BEGIN
-        PERFORM FROM gql.request(q) AS t(v boolean);
-        RAISE EXCEPTION 'material product did not report numeric value out of range';
-    EXCEPTION WHEN numeric_value_out_of_range THEN
-        GET STACKED DIAGNOSTICS details = PG_EXCEPTION_DETAIL;
-        ASSERT details='Status: error: data exception - numeric value out of range',details;
-    END;
 END $declared_product_scale$;
+
+CREATE FUNCTION pg_temp.check_product_null_site(text,text,text,integer,gql.parameter[]) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
+
+-- The GQL declaration keeps the sum of scales. The SQL carrier can
+-- deliver the exact value when the discarded positions contain only zeros.
+DO $material_product_scale$
+DECLARE
+    q constant text := 'RETURN $a * $b AS v';
+    boundary constant numeric := 1e-16383;
+    form record;
+    args gql.parameter[];
+    declared text;
+    details text;
+BEGIN
+    FOR form IN SELECT * FROM (VALUES
+        (gql.pack_exact_scalar(('1.' || repeat('0',16383))::numeric), 1.0, 16384, 1::numeric, false),
+        (gql.pack_exact_scalar(-2 * boundary), 0.5, 16384, -boundary, false),
+        (gql.pack_exact_scalar(4 * boundary), 0.25, 16385, boundary, false),
+        (gql.pack_exact_scalar(0 * boundary), 0.25, 16385, 0, false),
+        (gql.pack_exact_scalar(boundary), 0.5, 16384, NULL, true),
+        (gql.pack_exact_scalar(4 * boundary), 0.24, 16385, NULL, true),
+        (gql.pack_null_parameter('numeric',16383), 1.0, 16384, NULL, false)
+    ) AS cases(left_arg,right_value,result_scale,expected,raises) LOOP
+        args := ARRAY[ROW('a',form.left_arg)::gql.parameter,
+            ROW('b',gql.pack_exact_scalar(form.right_value))::gql.parameter];
+        declared := format('DECIMAL(%s,%s)',131072+form.result_scale,form.result_scale);
+        ASSERT pg_temp.check_product_null_site('type_resolution',
+            'RETURN NULL = ($a * $b) AS v',declared,1,args),declared;
+        IF form.raises THEN
+            BEGIN
+                PERFORM FROM gql.request(q,args) AS t(v numeric);
+                RAISE EXCEPTION 'exact product lost a nonzero fractional digit';
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS details = PG_EXCEPTION_DETAIL;
+                ASSERT details='Status: error: data exception - numeric value out of range',details;
+            END;
+        ELSE
+            ASSERT (SELECT v IS NOT DISTINCT FROM form.expected AND
+                    scale(v) IS NOT DISTINCT FROM CASE WHEN form.expected IS NOT NULL THEN 16383 END
+                    FROM gql.request(q,args) AS t(v numeric)),declared;
+        END IF;
+    END LOOP;
+END $material_product_scale$;
+DROP FUNCTION pg_temp.check_product_null_site(text,text,text,integer,gql.parameter[]);
 
 -- §20.9 SR 8 d) iii). Exact AVG keeps at least the operand's declared
 -- precision and scale, even when all input values are NULL.
@@ -7330,7 +7362,6 @@ DECLARE
     operand text;
     q text;
     prefix text;
-    details text;
 BEGIN
     FOR form IN SELECT * FROM (VALUES
         (16,'DECIMAL(147091,16019)'),
@@ -7372,13 +7403,8 @@ BEGIN
         ASSERT (SELECT v=1 AND scale(v)=16383 FROM gql.request(q) AS t(v numeric)),q;
     END LOOP;
     q := prefix||'(CASE WHEN TRUE THEN 1 ELSE a END)*(1/3) AS v';
-    BEGIN
-        PERFORM FROM gql.request(q) AS t(v numeric);
-        RAISE EXCEPTION 'material product did not report numeric value out of range';
-    EXCEPTION WHEN numeric_value_out_of_range THEN
-        GET STACKED DIAGNOSTICS details = PG_EXCEPTION_DETAIL;
-        ASSERT details='Status: error: data exception - numeric value out of range',details;
-    END;
+    ASSERT (SELECT v = (SELECT w FROM gql.request('RETURN 1/3 AS w') AS r(w numeric))
+            AND scale(v)=16383 FROM gql.request(q) AS t(v numeric)),q;
 END $declared_average_scale$;
 DROP FUNCTION pg_temp.check_average_null_site(text,text,text,integer);
 
@@ -7407,13 +7433,13 @@ BEGIN
             ROW('large_arg',gql.pack_exact_scalar(numeric_input))::gql.parameter,
             ROW('nil_arg',gql.pack_null_parameter('numeric',least(input_scale,16383)))::gql.parameter,
             ROW('short_arg',gql.pack_exact_scalar(3.1))::gql.parameter,
-            ROW('unit_arg',gql.pack_exact_scalar(1.0))::gql.parameter];
+            ROW('tenth_arg',gql.pack_exact_scalar(0.1))::gql.parameter];
         FOR item IN SELECT * FROM (VALUES
             ('CASE WHEN TRUE THEN $large_arg ELSE $short_arg END',numeric_input,false),
             ('CASE WHEN TRUE THEN $short_arg ELSE $large_arg END',3.1,false),
             ('CASE WHEN FALSE THEN $short_arg ELSE $nil_arg END',NULL::numeric,false),
-            ('$nil_arg*$unit_arg',NULL,true),
-            ('CASE WHEN TRUE THEN $short_arg ELSE $large_arg*$unit_arg END',3.1,true)
+            ('$nil_arg*$tenth_arg',NULL,true),
+            ('CASE WHEN TRUE THEN $short_arg ELSE $large_arg*$tenth_arg END',3.1,true)
         ) AS cases(operand,expected,over_limit)
         WHERE over_limit = (input_scale > 16383) LOOP
             q := format('RETURN AVG(%s) AS v',item.operand);
@@ -7433,7 +7459,7 @@ BEGIN
         END LOOP;
     END LOOP;
 
-    q := 'RETURN AVG($large_arg*$unit_arg) AS v';
+    q := 'RETURN AVG($large_arg*$tenth_arg) AS v';
     ASSERT pg_temp.bound_average_site(q,args,16384,16384),q;
     BEGIN
         PERFORM FROM gql.request(q,args) AS t(v numeric);
@@ -7443,7 +7469,7 @@ BEGIN
         ASSERT details='Status: error: data exception - numeric value out of range',details;
     END;
     PERFORM set_config('client_min_messages','warning',true);
-    ASSERT (SELECT v IS NULL FROM gql.request('RETURN AVG($nil_arg*$unit_arg) AS v',args) AS t(v numeric));
+    ASSERT (SELECT v IS NULL FROM gql.request('RETURN AVG($nil_arg*$tenth_arg) AS v',args) AS t(v numeric));
 END $bound_average_scale$;
 \set VERBOSITY default
 DROP FUNCTION pg_temp.bound_average_site(text,gql.parameter[],integer,integer);

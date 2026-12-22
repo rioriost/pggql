@@ -4355,22 +4355,13 @@ BEGIN
         statement := 'MATCH (n:Reading) RETURN CASE ' ||
             repeat(format(scale_probe, 'Absent', format(skipped, 'q.val * 1 + 0')), 520) ||
             format(scale_probe, 'Reading', format(skipped, 'q.val / 0')) || 'ELSE 0 END AS total';
-        BEGIN
-            PERFORM FROM gql.request(statement, factor) AS q(total numeric);
-            RAISE EXCEPTION 'a shared conditional result lost the declared scale of a skipped quotient: %', skipped;
-        EXCEPTION WHEN numeric_value_out_of_range THEN
-            ASSERT SQLERRM = 'GQL exact multiplication exceeds the supported result scale', SQLERRM;
-        END;
+        ASSERT (SELECT total = 8 FROM gql.request(statement, factor) AS q(total numeric)), skipped;
     END LOOP;
     statement := 'MATCH (n:Reading) RETURN CASE ' ||
         repeat(format(scale_probe, 'Absent', 'COALESCE(1, 1 * 0 + 0)'), 520) ||
         format(scale_probe, 'Reading', 'COALESCE(1, 1 / 0 + 0)') || 'ELSE 0 END AS total';
-    BEGIN
-        PERFORM FROM gql.request(statement, factor) AS q(total numeric);
-        RAISE EXCEPTION 'a shared literal-only conditional result lost its declared quotient scale';
-    EXCEPTION WHEN numeric_value_out_of_range THEN
-        ASSERT SQLERRM = 'GQL exact multiplication exceeds the supported result scale', SQLERRM;
-    END;
+    ASSERT (SELECT total = 8 FROM gql.request(statement, factor) AS q(total numeric)),
+        'a skipped quotient can supply extra scale without making the product inexact';
     FOR shape IN SELECT * FROM (VALUES
         ('MATCH (r:Reading) WHERE EXISTS { MATCH (%1$s:%2$s) ' ||
          'RETURN AVG(r.val + (%3$s)) AS %5$s } RETURN r', ARRAY['(2 - 1)']),
@@ -5777,13 +5768,9 @@ BEGIN
             'MATCH (n:Reading) RETURN COALESCE(n.missing, 7.000) * 0.1 AS v')
             AS q(v gql.property_scalar), LATERAL gql.unpack_numeric_scalar(v) s),
             'direct SQL does not cure dynamic exact dyadic operands';
-        BEGIN
-            PERFORM FROM gql.request('RETURN $max_scale * $tenth AS v', exact_args) AS q(v numeric);
-            RAISE EXCEPTION 'a request cured the scale of a statically exact operand';
-        EXCEPTION WHEN numeric_value_out_of_range THEN
-            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
-            ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
-        END;
+        ASSERT (SELECT v = 0.7 AND scale(v) = 16383
+                FROM gql.request('RETURN $max_scale * $tenth AS v', exact_args) AS q(v numeric)),
+            'a statically exact request operand keeps all its scale that fits the carrier';
         ASSERT ARRAY(SELECT v FROM gql.request('MATCH (n:Reading) RETURN (' ||
             compiled_factor || ' / n.zero * n.missing) IS NULL AS v', exact_args) AS q(v boolean)) = ARRAY[true],
             'the compiled term checks for NULL before curing or dividing';
@@ -7560,12 +7547,8 @@ BEGIN
         'q.Val = 42 RETURN COALESCE(2, 1 / 0)', 'q.Val = 42 RETURN COALESCE(2, 1 * 0)'),
         'q.Val = 0 RETURN COALESCE(2, 1 * 0)', 'q.Val = 0 RETURN COALESCE(2, 1 / 0)')) AS q(total numeric)),
         'the first probe does not impose its skipped quotient scale on a later product';
-    BEGIN
-        PERFORM FROM gql.request(statement) AS q(total numeric);
-        RAISE EXCEPTION 'a shared probe lost the declared scale of an unselected quotient';
-    EXCEPTION WHEN numeric_value_out_of_range THEN
-        ASSERT SQLERRM = 'GQL exact multiplication exceeds the supported result scale', SQLERRM;
-    END;
+    ASSERT (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
+        'the selected product fits when the extra scale only contributes trailing zeros';
     ASSERT (SELECT hit IS NULL FROM gql.request('MATCH (n:Reading) RETURN CASE ' ||
         repeat('WHEN SUM(2) = 1 THEN FALSE WHEN SUM(3) = 2 THEN TRUE ', 512) ||
         'WHEN SUM(2) = 2 THEN UNKNOWN ELSE EXISTS { RETURN 1/(n.Val-42) AS bad } END AS hit')
