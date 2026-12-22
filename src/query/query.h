@@ -171,6 +171,18 @@ gql_visible_binding_name(const char *name)
 #define GQL_QUERY_MAX_INPUT_STAGES 64
 #define GQL_QUERY_MAX_INPUT_COLUMNS (4 * GQL_QUERY_MAX_COLUMNS)
 #define GQL_EXACT_QUOTIENT_SCALE 1000
+
+/* Supported exact scales are zero through GQL_MAX_EXACT_SCALE.
+ * The first marker records a proven out-of-range declaration. */
+#define GQL_EXACT_SCALE_OUT_OF_RANGE (GQL_MAX_EXACT_SCALE + 1)
+#define GQL_UNKNOWN_EXACT_SCALE (GQL_EXACT_SCALE_OUT_OF_RANGE + 1)
+
+typedef struct GqlExactScale
+{
+	int			value;
+	char	   *sql;		/* If set, a per-occurrence scale instead of value. */
+} GqlExactScale;
+
 #define GQL_RESULT_INPUT "pg_gql_result_input"
 #define GQL_READ_INPUT "pg_gql_read_input"
 #define GQL_WRITE_INPUT "pg_gql_write_input"
@@ -2357,6 +2369,7 @@ extern GqlQueryPlan *gql_plan_initial_page(const GqlQuery *query, const GqlGraph
 extern void gql_check_page_counts(const GqlQueryPlan *plan);
 extern Oid gql_compatible_request_projection_type(const GqlExpr *expr);
 extern GqlValueType *gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit);
+extern GqlExactScale gql_scalar_declared_scale(const GqlScalarExpr *expr);
 extern List *gql_match_preference(const GqlQuery *query, const GqlWorkingTypes *input, int end_pattern);
 extern GqlStatementTypes gql_page_site(const GqlWorkingTypes *input, const GqlPageClause *page, int index);
 extern GqlWorkingTypes gql_linear_prefix(const GqlQuery *query, const GqlWorkingTypes *input, int end_pattern);

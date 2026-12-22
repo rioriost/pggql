@@ -77,25 +77,17 @@ aggregate_result_type(const GqlExpr *expr, Oid type)
 	return levels == 0 ? type : get_array_type(levels == 1 ? type : JSONBOID);
 }
 
-#define GQL_UNKNOWN_EXACT_SCALE (GQL_MAX_EXACT_SCALE + 1)
-
-typedef struct GqlExactScale
-{
-	int			value;
-	char	   *sql;		/* If set, a per-occurrence scale instead of value. */
-} GqlExactScale;
-
 // codeql[cpp/commented-out-code]
 /*@ assigns \nothing; // @{
     ensures scale.sql == \null; // @{
-    ensures \result == (scale.value == GQL_UNKNOWN_EXACT_SCALE ? -1 : scale.value); // @{
+    ensures \result == (scale.value >= GQL_EXACT_SCALE_OUT_OF_RANGE ? -1 : scale.value); // @{
 */
 static int
 static_exact_scale(GqlExactScale scale)
 {
 	if (scale.sql != NULL)
 		elog(ERROR, "GQL occurrence-dependent exact scale requires SQL evaluation");
-	return scale.value == GQL_UNKNOWN_EXACT_SCALE ? -1 : scale.value;
+	return scale.value >= GQL_EXACT_SCALE_OUT_OF_RANGE ? -1 : scale.value;
 }
 
 // codeql[cpp/commented-out-code]

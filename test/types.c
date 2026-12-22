@@ -4287,6 +4287,72 @@ check_replayed_arithmetic_context(void)
 	hash_destroy(parameters);
 }
 
+/* A product can have a known scale outside the exact numeric domain
+ * before any input is evaluated. An exact quotient has its own scale. */
+static void
+check_exact_scale_boundary(void)
+{
+	static const int widths[] = {1, 520};
+	static const struct
+	{
+		const char *result;
+		int			within_range;
+		int			above_range;
+	} cases[] = {
+		{"%s", GQL_MAX_EXACT_SCALE, GQL_EXACT_SCALE_OUT_OF_RANGE},
+		{"CASE WHEN TRUE THEN 1 ELSE (%s) END", GQL_MAX_EXACT_SCALE, GQL_EXACT_SCALE_OUT_OF_RANGE},
+		{"%s/$p", GQL_EXACT_QUOTIENT_SCALE, GQL_EXACT_QUOTIENT_SCALE}
+	};
+	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE, .entrysize = sizeof(GqlBoundParameter),
+		.hcxt = CurrentMemoryContext};
+	HTAB	   *parameters = hash_create("exact scale boundary parameters", 2, &ctl,
+									 HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
+	GqlBoundParameter *p = hash_search(parameters, "p", HASH_ENTER, NULL);
+	GqlBoundParameter *q = hash_search(parameters, "q", HASH_ENTER, NULL);
+	GqlGraphRef working = {.auth_role = GetSessionUserId()};
+	GqlRootInput root = gql_root_input();
+	const GqlQuery *open;
+	const GqlExpr *projection;
+	GqlExactScale scale;
+
+	p->value = (GqlValue) {.literal = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum("1.0")))};
+	for (int i = 0; i < lengthof(widths); i++)
+	{
+		StringInfoData product;
+
+		initStringInfo(&product);
+		appendStringInfoString(&product, "$q");
+		for (int step = 0; step < widths[i]; step++)
+			appendStringInfoString(&product, "*$p");
+		for (int excess = 0; excess <= 1; excess++)
+		{
+			q->value = (GqlValue) {.bound_type = NUMERICOID, .bound_isnull = true,
+				.bound_exact_scale = GQL_MAX_EXACT_SCALE - widths[i] + excess};
+			for (int j = 0; j < lengthof(cases); j++)
+			{
+				char	   *source = psprintf("RETURN %s AS v", fixture_value(cases[j].result, product.data));
+				GqlQuery   *query = gql_parse_query(source, NULL, parameters, &root);
+				int			expected = excess ? cases[j].above_range : cases[j].within_range;
+
+				VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+				projection = linitial(query->projections);
+				VERIFY(projection->kind == GQL_EXPR_COMPOUND);
+				scale = gql_scalar_declared_scale(projection->compound);
+				VERIFY(!scale.sql && scale.value == expected);
+				checked_result_field(query, "v", GQL_TYPED_DEC, true,
+									 expected <= GQL_MAX_EXACT_SCALE ? expected : -1);
+			}
+		}
+		pfree(product.data);
+	}
+	open = fixed_result_query("ctx25", "MATCH (n:N) RETURN n.v*n.v AS v");
+	projection = linitial(open->projections);
+	VERIFY(projection->kind == GQL_EXPR_COMPOUND);
+	scale = gql_scalar_declared_scale(projection->compound);
+	VERIFY(!scale.sql && scale.value == GQL_UNKNOWN_EXACT_SCALE);
+	hash_destroy(parameters);
+}
+
 /* IV011 and §22.20. The implicit GG01 property descriptor has one
  * uniformly nullable leaf for each primitive family. The numeric
  * result site keeps exactly the two corresponding leaves, in order. */
@@ -4336,6 +4402,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	check_parameter_sites();
 	check_replayed_arithmetic_context();
+	check_exact_scale_boundary();
 	check_reference_parameter_choices();
 	check_shared_literal_null_sites();
 	check_open_float_context();

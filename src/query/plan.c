@@ -2831,7 +2831,6 @@ use_result_list_identity(const GqlQuery *query, GqlExpr *expr)
 
 static Oid scalar_operator_type(const GqlScalarExpr *expr);
 static int scalar_exact_scale(const GqlScalarExpr *expr);
-static GqlExactScale scalar_declared_scale(const GqlScalarExpr *expr);
 static GqlExactScale exact_avg_scale(const GqlExpr *operand);
 static bool scalar_is_framed_string(const GqlScalarExpr *expr);
 static void check_conditional_result_types(const GqlScalarExpr *expr);
@@ -2846,7 +2845,8 @@ append_exact_scale_sql(StringInfo sql, GqlExactScale scale)
 		pfree(scale.sql);
 	}
 	else
-		appendStringInfo(sql, "%d", scale.value);
+		/* The execution marker disables padding for either reason. */
+		appendStringInfo(sql, "%d", Min(scale.value, GQL_EXACT_SCALE_OUT_OF_RANGE));
 }
 
 static const GqlConstructorItem *assigned_frame_field(const GqlScalarExpr *expr,
@@ -5965,8 +5965,8 @@ expression_descriptor(const GqlScalarExpr *expr)
 	nullable = expr->kind != GQL_SCALAR_LITERAL || expr->value.boolean_null || expr->value.bound_isnull;
 	if (supported_numeric_type(carrier))
 	{
-		GqlExactScale scale = carrier == FLOAT8OID ? (GqlExactScale) {0} : scalar_declared_scale(expr);
-		int			digits = scale.sql || scale.value == GQL_UNKNOWN_EXACT_SCALE ? -1 : scale.value;
+		GqlExactScale scale = carrier == FLOAT8OID ? (GqlExactScale) {0} : gql_scalar_declared_scale(expr);
+		int			digits = scale.sql ? -1 : static_exact_scale(scale);
 
 		if (scale.sql)
 			pfree(scale.sql);
@@ -6776,14 +6776,14 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		if (aggregate->aggregate == GQL_AGG_AVG && aggregate->type == NUMERICOID)
 		{
 			/* Prove the input scale before applying the result scale cap. */
-			GqlExactScale scale = scalar_declared_scale(operand->compound);
+			GqlExactScale scale = gql_scalar_declared_scale(operand->compound);
 
 			if (scale.sql)
 			{
 				pfree(scale.sql);
 				return NULL;
 			}
-			if (scale.value < 0 || scale.value == GQL_UNKNOWN_EXACT_SCALE)
+			if (static_exact_scale(scale) < 0)
 				return NULL;
 		}
 		return expr;
@@ -22362,7 +22362,7 @@ exact_operand_scale(const GqlExpr *operand)
 	if (operand->type == INT4OID || operand->type == INT8OID)
 		return (GqlExactScale) {0};
 	if (operand->kind == GQL_EXPR_COMPOUND)
-		return scalar_declared_scale(operand->compound);
+		return gql_scalar_declared_scale(operand->compound);
 	if (operand->kind == GQL_EXPR_AGGREGATE && operand->operand)
 	{
 		if (operand->aggregate == GQL_AGG_AVG)
@@ -29696,9 +29696,9 @@ check_mod_operand(const GqlScalarExpr *expr) // lgtm[cpp/unused-static-function]
 	bool		bad;
 
 	check_arithmetic_operand(expr);
-	scale = scalar_declared_scale(expr);
+	scale = gql_scalar_declared_scale(expr);
 	bad = scalar_is_float(expr, NULL) ||
-		(scale.sql == NULL && scale.value > 0 && scale.value != GQL_UNKNOWN_EXACT_SCALE);
+		(scale.sql == NULL && static_exact_scale(scale) > 0);
 	if (scale.sql != NULL)
 		pfree(scale.sql);
 	if (bad)
@@ -31238,6 +31238,15 @@ check_conditional_result_types(const GqlScalarExpr *expr)
 	}
 }
 
+/* Keep unknown separate from an out-of-range sum of known scales. */
+static int
+add_declared_exact_scales(int left, int right)
+{
+	if (left == GQL_UNKNOWN_EXACT_SCALE || right == GQL_UNKNOWN_EXACT_SCALE)
+		return GQL_UNKNOWN_EXACT_SCALE;
+	return Min(left + right, GQL_EXACT_SCALE_OUT_OF_RANGE);
+}
+
 static GqlExactScale
 captured_product_scale(const GqlScalarExpr *expr)
 {
@@ -31255,22 +31264,25 @@ captured_product_scale(const GqlScalarExpr *expr)
 	if (count < 2 || size <= 0 || size % GQL_CAPTURED_ARITHMETIC_BYTES != 0)
 		elog(ERROR, "invalid GQL captured product");
 	for (int i = 0; i < count; i++)
-		scales[i] = static_exact_scale(scalar_declared_scale(primaries[i]));
+	{
+		GqlExactScale primary = gql_scalar_declared_scale(primaries[i]);
+
+		if (primary.sql != NULL)
+			elog(ERROR, "GQL occurrence-dependent exact scale requires SQL evaluation");
+		scales[i] = primary.value;
+	}
 	for (int i = size - GQL_CAPTURED_ARITHMETIC_BYTES; i >= 0; i -= GQL_CAPTURED_ARITHMETIC_BYTES)
 	{
 		int			slot = steps[i + 1] + 1;
-		int			right;
-
 		if (slot >= count)
 			elog(ERROR, "invalid GQL captured product factor %d", slot);
 		if (steps[i] == GQL_SCALAR_DIVIDE)
-			return (GqlExactScale) {.value = Min(scale + GQL_EXACT_QUOTIENT_SCALE, GQL_UNKNOWN_EXACT_SCALE)};
-		right = scales[slot];
-		if (right < 0 || (scale += right) >= GQL_UNKNOWN_EXACT_SCALE)
+			return (GqlExactScale) {.value = add_declared_exact_scales(scale, GQL_EXACT_QUOTIENT_SCALE)};
+		scale = add_declared_exact_scales(scale, scales[slot]);
+		if (scale == GQL_UNKNOWN_EXACT_SCALE)
 			return (GqlExactScale) {.value = GQL_UNKNOWN_EXACT_SCALE};
 	}
-	return (GqlExactScale) {.value = scales[0] < 0 ? GQL_UNKNOWN_EXACT_SCALE :
-		Min(scale + scales[0], GQL_UNKNOWN_EXACT_SCALE)};
+	return (GqlExactScale) {.value = add_declared_exact_scales(scale, scales[0])};
 }
 
 static GqlExactScale
@@ -31291,28 +31303,28 @@ arithmetic_declared_scale(const GqlScalarExpr *expr)
 		return captured_product_scale(expr);
 	if (divide && op == NULL)
 		return quotient;
-	left = scalar_declared_scale(expr->left);
-	right = scalar_declared_scale(expr->right);
+	left = gql_scalar_declared_scale(expr->left);
+	right = gql_scalar_declared_scale(expr->right);
 	if (left.sql == NULL && right.sql == NULL)
 		result = (GqlExactScale) {.value = product ?
-			Min(left.value + right.value, GQL_UNKNOWN_EXACT_SCALE) : Max(left.value, right.value)};
-	else if ((left.sql == NULL && left.value == GQL_UNKNOWN_EXACT_SCALE) ||
-			 (right.sql == NULL && right.value == GQL_UNKNOWN_EXACT_SCALE))
+			add_declared_exact_scales(left.value, right.value) : Max(left.value, right.value)};
+	else if ((left.sql == NULL && left.value >= GQL_EXACT_SCALE_OUT_OF_RANGE) ||
+			 (right.sql == NULL && right.value >= GQL_EXACT_SCALE_OUT_OF_RANGE))
 	{
 		if (left.sql != NULL)
 			pfree(left.sql);
 		if (right.sql != NULL)
 			pfree(right.sql);
-		result = (GqlExactScale) {.value = GQL_UNKNOWN_EXACT_SCALE};
+		result = (GqlExactScale) {.value = Max(left.value, right.value)};
 	}
 	else
 	{
 		StringInfoData sql;
 
-		/* Treat unknown as one past the maximum so both sum and max propagate it. */
+		/* SQL uses one sentinel for either unavailable scale. */
 		initStringInfo(&sql);
 		if (product)
-			appendStringInfo(&sql, "LEAST(%d, ", GQL_UNKNOWN_EXACT_SCALE);
+			appendStringInfo(&sql, "LEAST(%d, ", GQL_EXACT_SCALE_OUT_OF_RANGE);
 		else
 			appendStringInfoString(&sql, "GREATEST(");
 		append_exact_scale_sql(&sql, left);
@@ -31326,7 +31338,9 @@ arithmetic_declared_scale(const GqlScalarExpr *expr)
 		StringInfoData sql;
 
 		initStringInfo(&sql);
-		appendStringInfo(&sql, "(CASE WHEN %s = %d THEN %d ELSE ", op, GQL_SCALAR_DIVIDE, quotient.value);
+		appendStringInfo(&sql, "(CASE WHEN %s = %d THEN ", op, GQL_SCALAR_DIVIDE);
+		append_exact_scale_sql(&sql, quotient);
+		appendStringInfoString(&sql, " ELSE ");
 		append_exact_scale_sql(&sql, result);
 		appendStringInfoString(&sql, " END)");
 		result = (GqlExactScale) {.sql = sql.data};
@@ -31344,7 +31358,7 @@ conditional_declared_scale(const GqlScalarExpr *expr)
 
 	for (;;)
 	{
-		GqlExactScale scale = scalar_declared_scale(arm ? (searched ? expr->right : expr->left) : expr);
+		GqlExactScale scale = gql_scalar_declared_scale(arm ? (searched ? expr->right : expr->left) : expr);
 
 		if (scale.sql != NULL)
 		{
@@ -31369,13 +31383,18 @@ conditional_declared_scale(const GqlScalarExpr *expr)
 		arm = expr->continues_conditional;
 		expr = searched ? expr->otherwise : expr->right;
 	}
+	if (sql.data != NULL && maximum >= GQL_EXACT_SCALE_OUT_OF_RANGE)
+	{
+		pfree(sql.data);
+		sql.data = NULL;
+	}
 	if (sql.data != NULL)
 		appendStringInfo(&sql, "%d)", maximum);
 	return (GqlExactScale) {.value = maximum, .sql = sql.data};
 }
 
-static GqlExactScale
-scalar_declared_scale(const GqlScalarExpr *expr)
+GqlExactScale
+gql_scalar_declared_scale(const GqlScalarExpr *expr)
 {
 	/*
 	 * Compute the declared decimal scale of an exact numeric scalar
@@ -31437,9 +31456,9 @@ scalar_declared_scale(const GqlScalarExpr *expr)
 			return exact_operand_scale(ref);
 		}
 		case GQL_SCALAR_SIMPLE_CASE:
-			return scalar_declared_scale(expr->right);
+			return gql_scalar_declared_scale(expr->right);
 		case GQL_SCALAR_NULLIF:
-			return scalar_declared_scale(expr->left);
+			return gql_scalar_declared_scale(expr->left);
 		case GQL_SCALAR_DIVIDE:
 		case GQL_SCALAR_ADD:
 		case GQL_SCALAR_SUBTRACT:
@@ -31451,7 +31470,7 @@ scalar_declared_scale(const GqlScalarExpr *expr)
 				expr->numeric_func == GQL_NUM_FUNC_CEIL)
 				return (GqlExactScale) {0};
 			if (expr->numeric_func == GQL_NUM_FUNC_ABS)
-				return scalar_declared_scale(expr->left);
+				return gql_scalar_declared_scale(expr->left);
 			break;
 		case GQL_SCALAR_CASE:
 		case GQL_SCALAR_COALESCE:
@@ -31465,7 +31484,7 @@ scalar_declared_scale(const GqlScalarExpr *expr)
 static int
 scalar_exact_scale(const GqlScalarExpr *expr)
 {
-	return static_exact_scale(scalar_declared_scale(expr));
+	return static_exact_scale(gql_scalar_declared_scale(expr));
 }
 
 static void
@@ -35596,8 +35615,8 @@ emit_scalar_conditional(StringInfo sql, const GqlScalarExpr *expr,
 	}
 	if (expr->request_semantics && !expr->union_result && (jsonb || type == NUMERICOID) &&
 		(expr->kind == GQL_SCALAR_CASE || expr->kind == GQL_SCALAR_COALESCE))
-		scale = scalar_declared_scale(expr);
-	pad = scale.value > 0 && scale.value < GQL_UNKNOWN_EXACT_SCALE;
+		scale = gql_scalar_declared_scale(expr);
+	pad = scale.value > 0 && scale.value <= GQL_MAX_EXACT_SCALE;
 	if (scale.sql != NULL)
 		emit_occurrence_scaled_result_open(sql, type);
 	else if (pad)
@@ -36586,8 +36605,8 @@ emit_hybrid_conditional(StringInfo sql, GqlHybridResult *hybrid, GqlScalarExpr *
 	bool		framed_selector = simple && selector == hybrid->projection->case_selector;
 	Oid			family = scalar_builtin_family(selector);
 	Oid			natural = scalar_natural_type(value);
-	GqlExactScale scale = natural == NUMERICOID ? scalar_declared_scale(value) : (GqlExactScale) {0};
-	bool		pad = scale.value > 0 && scale.value < GQL_UNKNOWN_EXACT_SCALE;
+	GqlExactScale scale = natural == NUMERICOID ? gql_scalar_declared_scale(value) : (GqlExactScale) {0};
+	bool		pad = scale.value > 0 && scale.value <= GQL_MAX_EXACT_SCALE;
 	GqlScalarExpr *first = NULL;
 	const GqlScalarExpr *last = NULL;
 	int			last_binding = -1;
@@ -47822,7 +47841,7 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 		int			digits;
 
 		scale = exact_operand_scale(expr);
-		digits = scale.sql || scale.value == GQL_UNKNOWN_EXACT_SCALE ? -1 : scale.value;
+		digits = scale.sql ? -1 : static_exact_scale(scale);
 
 		if (scale.sql)
 			pfree(scale.sql);
