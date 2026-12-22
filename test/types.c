@@ -3288,6 +3288,47 @@ pg_gql_test_fixed_match_packing(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(packed);
 }
 
+/* §5.3.4 D2. Check a path product's predecessor and result positions
+ * independently of the SQL tuple descriptor used by its consumer. */
+PG_FUNCTION_INFO_V1(pg_gql_test_packed_product_positions);
+
+Datum
+pg_gql_test_packed_product_positions(PG_FUNCTION_ARGS)
+{
+	char	   *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlQueryPlan *plan;
+	const GqlFixedProduct *product;
+	const GqlPattern *path;
+	int			first;
+	int			prior;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph(graph, false, GetSessionUserId());
+	query = parse_test_request(source);
+	plan = gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL);
+	VERIFY(plan && query->batched_fixed_match && query->nmatch_clauses == 3);
+	VERIFY(list_length(plan->fixed_products) == 1);
+	product = linitial(plan->fixed_products);
+	path = &query->patterns[query->match_clauses[0].end];
+	VERIFY(path->nedges > 0 && product->nsteps == path->nedges + 1);
+	first = path->nodes[0].binding;
+	prior = query->patterns[0].nodes[1].binding;
+	VERIFY(prior < first && product->input_width == first);
+	VERIFY(product->steps[0].input_node == prior + 1);
+	VERIFY(bms_is_member(prior, product->input_nodes) && !product->input_edges);
+	VERIFY(product->steps[0].node_slot == 0);
+	for (int i = 1; i <= path->nedges; i++)
+	{
+		VERIFY(product->steps[i].node_slot == path->nodes[i].binding - first);
+		VERIFY(product->steps[i].edge_slot == path->edges[i - 1].match_binding - first);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §4.8.4. Check that a selected NULL and a missed prefix exercise
  * the compiled CASE and its separate EXISTS fallback. */
 PG_FUNCTION_INFO_V1(pg_gql_test_scalar_outcome_fallback);
