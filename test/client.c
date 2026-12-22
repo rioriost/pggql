@@ -47,6 +47,7 @@ expect(PGconn *conn, PGresult *res, bool commit, const char *code, const char *d
 
 typedef struct Notices
 {
+	PggqlClientSession *session;
 	int			warnings;
 	int			truncations;
 	int			eliminations;
@@ -64,6 +65,8 @@ receive_notice(void *arg, const PGresult *notice)
 	const char *code = PQresultErrorField(notice, PG_DIAG_SQLSTATE);
 	const char *detail = PQresultErrorField(notice, PG_DIAG_MESSAGE_DETAIL);
 
+	if (seen->session)
+		pggql_client_session_notice(seen->session, notice);
 	if (severity && strcmp(severity, "WARNING") == 0)
 	{
 		if (code && strcmp(code, "01004") == 0)
@@ -96,6 +99,124 @@ receive_notice(void *arg, const PGresult *notice)
 		memcpy(seen->detail, detail, length + 1);
 		seen->completions++;
 	}
+}
+
+static void
+expect_session_status(const PggqlClientSession *session, const char *code, const char *description)
+{
+	PggqlClientStatus status = pggql_client_session_status(session);
+
+	if (code)
+		check(status.code && status.description && strcmp(status.code, code) == 0 &&
+			  strcmp(status.description, description) == 0, code);
+	else
+		check(!status.code && !status.description, "expected an empty current status");
+}
+
+static PGresult *
+session_request(PGconn *conn, PggqlClientSession *session, const char *sql)
+{
+	PGresult   *result;
+
+	pggql_client_session_begin(session);
+	expect_session_status(session, NULL, NULL);
+	result = PQexec(conn, sql);
+	pggql_client_session_finish(session, conn, result, false);
+	return result;
+}
+
+/* §§4.2.3.2 and 4.9.2. An application can keep each connection's
+ * current GQL status after releasing the libpq results. */
+static void
+client_session_status(const char *conninfo)
+{
+	PGconn	   *first = PQconnectdb(conninfo);
+	PGconn	   *second = PQconnectdb(conninfo);
+	PggqlClientSession session = {0};
+	PggqlClientSession peer = {0};
+	Notices		seen = {.session = &session};
+	Notices		other = {.session = &peer};
+	PGresult   *result;
+	const char *raw;
+
+	check(PQstatus(first) == CONNECTION_OK, PQerrorMessage(first));
+	check(PQstatus(second) == CONNECTION_OK, PQerrorMessage(second));
+	PQclear(execute(first, "SET client_min_messages = notice"));
+	PQclear(execute(second, "SET client_min_messages = notice"));
+	PQsetNoticeReceiver(first, receive_notice, &seen);
+	PQsetNoticeReceiver(second, receive_notice, &other);
+	expect_session_status(&session, NULL, NULL);
+
+	result = session_request(first, &session, "SELECT gql.request('CREATE GRAPH client_status_lifetime ANY')");
+	check(PQresultStatus(result) == PGRES_TUPLES_OK && PQntuples(result) == 0, PQerrorMessage(first));
+	PQclear(result);
+	expect_session_status(&session, "00001", "note: successful completion - omitted result");
+	expect_session_status(&peer, NULL, NULL);
+
+	result = session_request(second, &peer, "SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean)");
+	check(PQresultStatus(result) == PGRES_TUPLES_OK && PQntuples(result) == 1, PQerrorMessage(second));
+	PQclear(result);
+	expect_session_status(&peer, "00000", "note: successful completion");
+	expect_session_status(&session, "00001", "note: successful completion - omitted result");
+
+	result = session_request(first, &session,
+							 "SELECT v FROM gql.request('USE client_status_lifetime MATCH (:Missing) "
+							 "RETURN TRUE AS v') t(v boolean)");
+	check(PQresultStatus(result) == PGRES_TUPLES_OK && PQntuples(result) == 0 && PQnfields(result) == 1,
+		  PQerrorMessage(first));
+	PQclear(result);
+	expect_session_status(&session, "02000", "note: no data");
+
+	result = session_request(first, &session,
+							 "SELECT v FROM gql.request('RETURN COUNT(NULL) AS v') t(v bigint)");
+	check(PQresultStatus(result) == PGRES_TUPLES_OK && PQntuples(result) == 1 && seen.eliminations == 1,
+		  "expected the caller's set-function warning");
+	PQclear(result);
+	expect_session_status(&session, "01G11", "warn: null value eliminated in set function");
+
+	result = session_request(first, &session,
+							 "SELECT v FROM gql.request('RETURN CASE "
+							 "WHEN EXISTS { RETURN COUNT(NULL) AS w } THEN EXISTS { RETURN 1/0 AS x } "
+							 "ELSE FALSE END AS v') t(v boolean)");
+	raw = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+	check(PQresultStatus(result) == PGRES_FATAL_ERROR && raw && strcmp(raw, "22012") == 0 &&
+		  seen.eliminations == 2 && seen.completions == 3, "expected a warning followed by a GQL error");
+	PQclear(result);
+	expect_session_status(&session, "22012", "error: data exception - division by zero");
+
+	result = session_request(first, &session,
+							 "SELECT v/0 FROM gql.request('RETURN 1 AS v') t(v numeric)");
+	raw = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+	check(PQresultStatus(result) == PGRES_FATAL_ERROR && raw && strcmp(raw, "22012") == 0 &&
+		  seen.completions == 4, "expected a host error after the completion notice");
+	PQclear(result);
+	expect_session_status(&session, NULL, NULL);
+
+	result = session_request(first, &session, "DO $$ BEGIN RAISE NOTICE 'ordinary SQL notice'; END $$");
+	check(PQresultStatus(result) == PGRES_COMMAND_OK && seen.completions == 4, PQerrorMessage(first));
+	PQclear(result);
+	expect_session_status(&session, NULL, NULL);
+
+	result = session_request(first, &session, "SELECT gql.request('DROP GRAPH client_status_lifetime SESSION CLOSE')");
+	check(PQresultStatus(result) == PGRES_TUPLES_OK, PQerrorMessage(first));
+	PQclear(result);
+	expect_session_status(&session, "00001", "note: successful completion - omitted result");
+	pggql_client_session_reset(&session);
+	expect_session_status(&session, NULL, NULL);
+	expect_session_status(&peer, "00000", "note: successful completion");
+
+	result = session_request(first, &session, "SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean)");
+	check(PQresultStatus(result) == PGRES_TUPLES_OK && PQntuples(result) == 1, PQerrorMessage(first));
+	PQclear(result);
+	expect_session_status(&session, "00000", "note: successful completion");
+	PQclear(execute(first, "SET client_min_messages = warning"));
+	result = session_request(first, &session, "SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean)");
+	check(PQresultStatus(result) == PGRES_TUPLES_OK && PQntuples(result) == 1 && seen.completions == 6,
+		  "expected suppression of the completion notice");
+	PQclear(result);
+	expect_session_status(&session, NULL, NULL);
+	PQfinish(second);
+	PQfinish(first);
 }
 
 /* §§4.7.3 and 4.9.3. This profile retains the first exception raised.
@@ -205,7 +326,8 @@ request_child_outcomes(PGconn *conn, Notices *seen)
 static void
 warning_then_error(PGconn *conn)
 {
-	Notices		seen = {0};
+	PggqlClientSession session = {0};
+	Notices		seen = {.session = &session};
 	PGresult   *res;
 	const char *state;
 	const char *message;
@@ -215,9 +337,9 @@ warning_then_error(PGconn *conn)
 					"SELECT gql.request('USE warning_saved INSERT (:Keep {n:42})');"
 					"CREATE TEMP TABLE saved AS SELECT 'warning_saved._graph'::regclass::oid AS id"));
 	PQsetNoticeReceiver(conn, receive_notice, &seen);
-	res = PQexec(conn, "SELECT gql.request('DROP GRAPH IF EXISTS warning_missing "
-				 "DROP GRAPH warning_saved CREATE GRAPH warning_first ANY "
-				 "CREATE GRAPH warning_victim ANY CREATE GRAPH warning_after ANY')");
+	res = session_request(conn, &session, "SELECT gql.request('DROP GRAPH IF EXISTS warning_missing "
+						  "DROP GRAPH warning_saved CREATE GRAPH warning_first ANY "
+						  "CREATE GRAPH warning_victim ANY CREATE GRAPH warning_after ANY')");
 	check(seen.warnings == 1 && seen.completions == 0, "expected just the earlier 01G03");
 	check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQtransactionStatus(conn) == PQTRANS_IDLE,
 		  "expected failed request and automatic rollback");
@@ -226,6 +348,7 @@ warning_then_error(PGconn *conn)
 	check(state && strcmp(state, "42501") == 0 && message &&
 		  strcmp(message, "denied after graph warning") == 0, PQerrorMessage(conn));
 	expect(conn, res, false, "42000", "error: syntax error or access rule violation");
+	expect_session_status(&session, "42000", "error: syntax error or access rule violation");
 	res = execute(conn, "SELECT is_called AND last_value = 2 AND "
 				  "id = 'warning_saved._graph'::regclass::oid AND NOT EXISTS "
 				  "(SELECT FROM gql.graphs WHERE graph_name IN "
@@ -603,6 +726,7 @@ main(int argc, char **argv)
 {
 	PGconn	   *conn;
 	PGresult   *res;
+	PggqlClientSession session = {0};
 	const char *failed = "error: transaction rollback - commit failed";
 
 	check(argc == 2 || (argc == 3 && strcmp(argv[2], "--warning") == 0), "expected a connection string");
@@ -610,22 +734,30 @@ main(int argc, char **argv)
 	check(PQstatus(conn) == CONNECTION_OK, PQerrorMessage(conn));
 	if (argc == 3)
 	{
+		client_session_status(argv[1]);
 		warning_then_error(conn);
 		return 0;
 	}
 	PQclear(execute(conn, "BEGIN; SELECT gql.request('CREATE GRAPH original ANY')"));
-	expect(conn, execute(conn, "COMMIT"), true, NULL, NULL);
+	pggql_client_session_begin(&session);
+	res = execute(conn, "COMMIT");
+	pggql_client_session_finish(&session, conn, res, true);
+	expect(conn, res, true, NULL, NULL);
+	expect_session_status(&session, NULL, NULL);
 	PQclear(execute(conn, "CREATE TEMP TABLE saved AS SELECT 'original._graph'::regclass::oid AS id;"
 					"CREATE TEMP TABLE parent(id integer PRIMARY KEY);"
 					"CREATE TEMP TABLE child(id integer REFERENCES parent DEFERRABLE INITIALLY DEFERRED)"));
 	PQclear(execute(conn, "BEGIN; INSERT INTO child VALUES (1);"
 					"SELECT gql.request('CREATE OR REPLACE GRAPH original ANY')"));
+	pggql_client_session_begin(&session);
 	res = PQexec(conn, "COMMIT");
 	check(PQtransactionStatus(conn) == PQTRANS_IDLE && PQresultStatus(res) == PGRES_FATAL_ERROR,
 		  "expected deferred failure");
 	check(PQresultErrorField(res, PG_DIAG_SQLSTATE) &&
 		  strcmp(PQresultErrorField(res, PG_DIAG_SQLSTATE), "23503") == 0, "raw SQLSTATE");
+	pggql_client_session_finish(&session, conn, res, true);
 	expect(conn, res, true, "40PGA", failed);
+	expect_session_status(&session, "40PGA", failed);
 	res = execute(conn, "SELECT id = 'original._graph'::regclass::oid AND NOT EXISTS (SELECT FROM child) FROM saved");
 	check(strcmp(PQgetvalue(res, 0, 0), "t") == 0, "identity not restored");
 	PQclear(res);
