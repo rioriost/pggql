@@ -2663,8 +2663,8 @@ DROP FUNCTION pg_temp.check_shared_bound_parameter_sites(text,text,text,gql.para
 
 -- §§4.8.1, 14.4 and 14.11. Each shared MATCH keeps its own local
 -- variable and RETURN alias even if the child table has no rows.
-CREATE FUNCTION pg_temp.check_shared_exists_reference_sites(text,text,boolean,integer DEFAULT 1) RETURNS boolean
-AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_reference_sites' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.check_shared_exists_projection_sites(text,text,boolean,integer DEFAULT 1,integer DEFAULT 180) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_projection_sites' LANGUAGE C STRICT;
 DO $shared_exists_match_sites$
 DECLARE
     form record;
@@ -2689,7 +2689,7 @@ BEGIN
             q := p.prefix || body;
             control := p.prefix || 'RETURN CASE ' || arm || sibling || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
-            ASSERT pg_temp.check_shared_exists_reference_sites(q,control,form.nullable),form.second_body || ' ' || p.prefix;
+            ASSERT pg_temp.check_shared_exists_projection_sites(q,control,form.nullable),form.second_body || ' ' || p.prefix;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=form.expected)=count(*)
                     FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
         END LOOP;
@@ -2729,7 +2729,7 @@ BEGIN
             q := p.prefix || body;
             control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
-            ASSERT pg_temp.check_shared_exists_reference_sites(q,control,form.nullable),form.second_body || ' ' || p.prefix;
+            ASSERT pg_temp.check_shared_exists_projection_sites(q,control,form.nullable),form.second_body || ' ' || p.prefix;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=form.expected)=count(*)
                     FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
         END LOOP;
@@ -2768,7 +2768,7 @@ BEGIN
             q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
             control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
-            ASSERT pg_temp.check_shared_exists_reference_sites(q,control,p.nullable),form.second_body || ' ' || p.prefix;
+            ASSERT pg_temp.check_shared_exists_projection_sites(q,control,p.nullable),form.second_body || ' ' || p.prefix;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=form.expected)=count(*)
                     FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
         END LOOP;
@@ -2807,7 +2807,7 @@ BEGIN
             q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE FALSE END AS v';
             control := p.prefix || 'RETURN CASE ' || arms || 'ELSE FALSE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
-            ASSERT pg_temp.check_shared_exists_reference_sites(q,control,p.nullable AND form.optional),
+            ASSERT pg_temp.check_shared_exists_projection_sites(q,control,p.nullable AND form.optional),
                    form.second_body || ' ' || p.prefix;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=(p.padded AND form.fresh))=count(*)
                     FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
@@ -2841,11 +2841,54 @@ BEGIN
         q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
         control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
-        ASSERT pg_temp.check_shared_exists_reference_sites(q,control,p.nullable,0),p.prefix;
+        ASSERT pg_temp.check_shared_exists_projection_sites(q,control,p.nullable,0),p.prefix;
         ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
                 FROM gql.request(q) t(v boolean)),p.prefix;
     END LOOP;
 END $shared_exists_unit_reference_sites$;
+ROLLBACK;
+
+-- §§4.8.1 and 20.11 SR 3 b). Each shared raw property projection
+-- declares IV011 under its own alias, including on a padded row.
+BEGIN;
+DO $shared_exists_unit_property_sites$
+DECLARE
+    form record;
+    p record;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    PERFORM gql.request('INSERT (:Q292Source{word:''ant''})-[:Q292Link{word:''bee''}]->(:Q292Target)');
+    FOR p IN SELECT * FROM (VALUES
+        ('MATCH (host:Q292Source) ',1,false,'ant'),
+        ('OPTIONAL MATCH (host:Q292Source) ',1,true,'ant'),
+        ('OPTIONAL MATCH (host:Missing) ',1,true,NULL),
+        ('MATCH (host:Missing) ',0,false,NULL),
+        ('MATCH ()-[host:Q292Link]->() ',1,false,'bee'),
+        ('OPTIONAL MATCH ()-[host:Q292Link]->() ',1,true,'bee'),
+        ('OPTIONAL MATCH ()-[host:Missing]->() ',1,true,NULL),
+        ('MATCH ()-[host:Missing]->() ',0,false,NULL)
+    ) AS prefixes(prefix,rows,nullable,word) LOOP
+        ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (
+                    WHERE gql._property_frame_to_jsonb(v) IS NOT DISTINCT FROM to_jsonb(p.word))=count(*)
+                FROM gql.request(p.prefix || 'RETURN host.word AS v') t(v gql.property_scalar)),p.prefix;
+        FOR form IN SELECT * FROM (VALUES
+            ('word','word','b',180),('word','word','a',180),
+            ('missing','missing','b',180),('word','missing','b',1)
+        ) AS properties(first_key,second_key,second_alias,sites) LOOP
+            arms := format('WHEN EXISTS { RETURN host.%s AS a } THEN FALSE WHEN EXISTS { RETURN host.%s AS %s } THEN TRUE ',
+                           form.first_key,form.second_key,form.second_alias);
+            q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+            control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.check_shared_exists_projection_sites(q,control,p.nullable,0,form.sites),
+                   p.prefix || form.first_key || ' ' || form.second_key;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
+                    FROM gql.request(q) t(v boolean)),p.prefix;
+        END LOOP;
+    END LOOP;
+END $shared_exists_unit_property_sites$;
 ROLLBACK;
 
 -- §§4.8.1 and 19.4 SR 2. A shared graph-pattern shortcut still

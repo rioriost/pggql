@@ -7290,21 +7290,23 @@ pg_gql_test_shared_bound_parameter_sites(PG_FUNCTION_ARGS)
 
 /* §§4.8.1, 14.4 and 14.11. Compare the lexical input and result
  * of each shared occurrence with its independently planned body. */
-PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_reference_sites);
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_projection_sites);
 
 Datum
-pg_gql_test_shared_exists_reference_sites(PG_FUNCTION_ARGS)
+pg_gql_test_shared_exists_projection_sites(PG_FUNCTION_ARGS)
 {
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	bool		nullable = PG_GETARG_BOOL(2);
 	int			matches = PG_GETARG_INT32(3);
+	int			expected_sites = PG_GETARG_INT32(4);
 	GqlGraphRef working;
 	GqlQuery   *query;
 	GqlExpr    *result;
 	List	   *occurrences;
 	List	   *controls;
 	ListCell   *cell;
+	int			present = 0;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
@@ -7326,7 +7328,13 @@ pg_gql_test_shared_exists_reference_sites(PG_FUNCTION_ARGS)
 		const GqlValueType *expected_type;
 		const GqlValueType *binding;
 
-		VERIFY(sites && expected && !control->exists_run);
+		VERIFY(expected && !control->exists_run);
+		if (!sites)
+		{
+			VERIFY(projection->kind == GQL_EXPR_PROPERTY);
+			continue;
+		}
+		present++;
 		VERIFY(gql_linear_sites_match(sites) && gql_linear_sites_match(expected));
 		VERIFY(gql_returns_working_table(&sites->composite) && gql_returns_working_table(&expected->composite));
 		VERIFY(sites->match_count == matches && expected->match_count == matches);
@@ -7343,12 +7351,17 @@ pg_gql_test_shared_exists_reference_sites(PG_FUNCTION_ARGS)
 		VERIFY(!gql_type_precedence(sites->projection.input.table, expected->projection.input.table));
 		expected_type = gql_closed_field_type(expected->composite.result->element, projection->alias);
 		binding = gql_closed_field_type(sites->return_row.record, projection->variable);
-		VERIFY(expected_type && (expected_type->family == GQL_TYPED_NODE || expected_type->family == GQL_TYPED_EDGE));
-		VERIFY(binding && binding->nullable == nullable && !gql_type_precedence(binding, expected_type));
+		VERIFY(binding && binding->nullable == nullable && expected_type);
+		VERIFY(binding->family == GQL_TYPED_NODE || binding->family == GQL_TYPED_EDGE);
+		if (projection->kind == GQL_EXPR_PROPERTY)
+			VERIFY(matches == 0 && !gql_type_precedence(expected_type, gql_scalar_property_type()));
+		else
+			VERIFY(!gql_type_precedence(binding, expected_type));
 		VERIFY(sites->composite.output.record == sites->composite.input.record);
 		VERIFY(!gql_type_precedence(sites->composite.output.record, expected->composite.output.record));
 		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
 	}
+	VERIFY(present == expected_sites);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
