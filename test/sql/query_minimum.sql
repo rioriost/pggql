@@ -6833,8 +6833,8 @@ BEGIN
         RAISE EXCEPTION 'numeric property accepted as a character source';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
-    -- A closed result choice can also supply the STRING alternative
-    -- before slicing or folding. Observe the NULL's type on every input.
+    -- A closed result choice can supply a general STRING operand
+    -- to character functions and concatenation. Observe NULL's type.
     FOR fixture IN SELECT * FROM (VALUES
         ($q$LEFT(CASE WHEN TRUE THEN n.word ELSE 'fallback' END,2)$q$,'an',NULL::text),
         ($q$RIGHT(COALESCE(n.word,'fallback'),2)$q$,'nt','ck'),
@@ -6846,7 +6846,11 @@ BEGIN
         ($q$NORMALIZE(COALESCE(n.word,'é'),NFD)$q$,'ant',U&'e\0301'),
         ($q$UPPER(LEFT(COALESCE(n.word,'fallback'),2))$q$,'AN','FA'),
         ($q$LEFT(UPPER(COALESCE(n.word,'fallback')),2)$q$,'AN','FA'),
-        ($q$TRIM(NORMALIZE(COALESCE(n.word,' é '),NFD))$q$,'ant',U&'e\0301')
+        ($q$TRIM(NORMALIZE(COALESCE(n.word,' é '),NFD))$q$,'ant',U&'e\0301'),
+        ($q$COALESCE(n.word,'fallback')||'!'$q$,'ant!','fallback!'),
+        ($q$'!'||(CASE WHEN TRUE THEN n.word ELSE 'fallback' END)$q$,'!ant',NULL),
+        ($q$COALESCE(n.word,'left')||COALESCE(n.word,'right')$q$,'antant','leftright'),
+        ($q$LEFT(COALESCE(n.word,'fallback'),2)||LOWER(COALESCE(n.word,'SECOND'))$q$,'anant','fasecond')
     ) cases(peer,material,padded) LOOP
         FOREACH pattern IN ARRAY ARRAY['MATCH (n:Probe)','MATCH (n:AbsentProbe)',
                                        'OPTIONAL MATCH (n:AbsentProbe)'] LOOP
@@ -6884,6 +6888,26 @@ BEGIN
         RAISE EXCEPTION 'numeric choice accepted as a character source';
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
+    q := $q$MATCH (n:Probe) RETURN (NULL) = COALESCE(n.amount,'other')||'!' AS v$q$;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'numeric choice accepted as a concatenation operand';
+    EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
+    END;
+    q := $q$MATCH (n:Probe) RETURN COALESCE(n.word,'other')||'!' < (NULL) AS v$q$;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+    q := $q$MATCH (n:Probe) RETURN COALESCE(n.word,'other')||'!' = CAST(NULL AS STRING(12)) AS v$q$;
+    ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA05'),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open') WHERE feature_id='GA04'),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'CAST STRING(12)',1),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+    q := $q$MATCH (n:Probe) RETURN COALESCE(n.word,'other')||'!' = UNKNOWN AS v$q$;
+    ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+    ASSERT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open') WHERE feature_id='GA04'),q;
     q := $q$RETURN (NULL) = LEFT('bird',-1) AS v$q$;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
     BEGIN

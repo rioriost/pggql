@@ -6971,6 +6971,14 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	}
 	if (!comparison_inference_source(expr))
 		return NULL;
+	/* §20.23 SR 1–2. For two general STRING operands the IL013
+	 * cap gives general STRING again. Resolve each operand's
+	 * declaration, including a closed choice cured to STRING. */
+	if (expr->kind == GQL_SCALAR_CONCAT && expr->concat_steps == NULL &&
+		character_result(expr) && !scalar_is_open_value(expr) &&
+		comparison_general_string_domain(comparison_context_type(bindings, expr->left)) &&
+		comparison_general_string_domain(comparison_context_type(bindings, expr->right)))
+		return comparison_scalar_descriptor(expr);
 	if (character_result(expr) && (conditional_operand(expr->left) || character_result(expr->left)) &&
 		expr->kind != GQL_SCALAR_CONCAT &&
 		(expr->kind != GQL_SCALAR_TRIM || expr->right == NULL))
