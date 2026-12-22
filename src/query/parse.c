@@ -8474,6 +8474,23 @@ case_result_family(const GqlScalarExpr *expr)
 			if (left != GQL_TYPED_STRING && left != GQL_TYPED_NULL)
 				return 0;
 			break;
+		case GQL_SCALAR_CHAR_LENGTH:
+			if (case_literal_family(expr->left) != GQL_TYPED_STRING)
+				return 0;
+			break;
+		case GQL_SCALAR_LEFT:
+		case GQL_SCALAR_RIGHT:
+			if (expr->byte_string_trim || case_literal_family(expr->left) != GQL_TYPED_STRING ||
+				!expr->right || expr->right->kind != GQL_SCALAR_LITERAL ||
+				!expr->right->value.decimal_integer_literal || case_literal_family(expr->right) != GQL_TYPED_DEC)
+				return 0;
+			return GQL_TYPED_STRING;
+		case GQL_SCALAR_CONCAT:
+			if (expr->concat_steps || expr->concat_rhs_count ||
+				case_literal_family(expr->left) != GQL_TYPED_STRING ||
+				case_literal_family(expr->right) != GQL_TYPED_STRING)
+				return 0;
+			return GQL_TYPED_STRING;
 		default:
 			return 0;
 	}

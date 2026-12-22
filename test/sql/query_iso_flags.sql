@@ -402,6 +402,50 @@ BEGIN
             AS t(v double precision));
 END $case_type_flags$;
 
+-- §§20.7 SR 5, 22.18 SR 2 and 22.19 SR 4. A fixed character
+-- or length function can distinguish the result arms of a choice.
+BEGIN;
+DO $computed_choice_type_flags$
+DECLARE
+    item record;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH choice_flags ANY');
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN CASE WHEN TRUE THEN TRUE ELSE LEFT('abc',1) END AS v$q$, 'true'::jsonb),
+        ($q$RETURN CASE WHEN FALSE THEN FALSE ELSE RIGHT('abc',1) END AS v$q$, '"c"'::jsonb),
+        ($q$RETURN CASE WHEN FALSE THEN TRUE ELSE 'a' || 'b' END AS v$q$, '"ab"'::jsonb),
+        ($q$RETURN CASE WHEN FALSE THEN TRUE ELSE CHAR_LENGTH('é') END AS v$q$, '1'::jsonb),
+        ($q$RETURN CASE 0 WHEN 0 THEN RIGHT('abc',2) ELSE 1 END AS v$q$, '"bc"'::jsonb),
+        ($q$RETURN COALESCE(LEFT('abc',2),FALSE) AS v$q$, '"ab"'::jsonb),
+        ($q$RETURN COALESCE('a' || 'b',FALSE) AS v$q$, '"ab"'::jsonb),
+        ($q$RETURN COALESCE(CHAR_LENGTH('abc'),FALSE) AS v$q$, '3'::jsonb)
+    ) AS cases(statement,expected) LOOP
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position
+                     FROM gql.flag(item.statement) ORDER BY feature_id)=ARRAY['GV65@8','GV67@8'],item.statement;
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position
+                     FROM gql.flag(item.statement,'choice_flags') ORDER BY feature_id)
+               =ARRAY['GV65@8','GV67@8'],item.statement;
+        ASSERT (SELECT v IS NOT DISTINCT FROM item.expected FROM gql.request(item.statement) t(v jsonb)),
+            item.statement;
+    END LOOP;
+    q := 'RETURN COALESCE(LEFT(''abc'',1),''z'') AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'choice_flags')),q;
+    ASSERT (SELECT v='a' FROM gql.request(q) t(v text)),q;
+    q := 'RETURN CASE WHEN TRUE THEN CHAR_LENGTH(''éx'') ELSE 3 END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'choice_flags')),q;
+    ASSERT (SELECT v=2 FROM gql.request(q) t(v numeric)),q;
+    q := 'RETURN CASE WHEN FALSE THEN RIGHT(''abc'',1) ELSE CAST(NULL AS STRING) END AS v';
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA05'] AND
+           ARRAY(SELECT feature_id FROM gql.flag(q,'choice_flags'))=ARRAY['GA05'],q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v text)),q;
+    q := 'RETURN CASE WHEN FALSE THEN CHAR_LENGTH(''abc'') ELSE CAST(NULL AS INT) END AS v';
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA05'] AND
+           ARRAY(SELECT feature_id FROM gql.flag(q,'choice_flags'))=ARRAY['GA05'],q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v int4)),q;
+END $computed_choice_type_flags$;
+ROLLBACK;
+
 -- §5.3.7. Pin each public vendor ID independently of the implementation
 -- table. A multibyte prefix distinguishes character positions from bytes.
 DO $vendor_ids$
