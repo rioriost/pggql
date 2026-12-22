@@ -14811,6 +14811,21 @@ check_projected_nullif_null_signs(GqlScalarExpr *expr)
 		check_arithmetic_operand(&primary);
 }
 
+/* §20.9 SR 6–8 use the operand's declaration. Neither a
+ * numeric requirement nor ordering supplies a type under a sign. */
+static void
+check_direct_aggregate_null_signs(GqlExpr *expr)
+{
+	GqlExpr    *operand = expr->operand;
+
+	if (gql_is_vertical_aggregate(expr) && expr->aggregate <= GQL_AGG_MAX &&
+		!expr->order_key && !expr->compiled_unit_set && operand != NULL &&
+		operand->kind == GQL_EXPR_COMPOUND && !operand->unit_scalar &&
+		!operand->has_horizontal_aggregate && operand->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
+		monadic_sign(operand->compound))
+		check_contextless_null_sign(operand->compound);
+}
+
 static void
 resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 					  Oid graphid, TupleDesc request_result)
@@ -14828,6 +14843,7 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 	Bitmapset  *grouped_elements = NULL;
 	bool		fixed;
 	bool		flat_return = flat_fixed_read(query, plan);
+	bool		check_aggregate_arguments;
 
 	/* Both terminal and nested requests use the extended RETURN. */
 	expand_return_order_items(query, plan);
@@ -14999,6 +15015,8 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 	list_free(group_keys);
 	bms_free(grouped_elements);
 	apply_unit_return_grouping(query, plan);
+	check_aggregate_arguments = plan->unit_return_aggregates && flat_fixed_read(query, plan) &&
+		!query->batched_fixed_match && !query->exists_bodies && !query->table_expressions;
 	fixed = query->grouping == GQL_GROUP_NONE && can_stage_fixed_predicates(query) &&
 		use_unit_return_aggregates(query);
 	if (!fixed || (request_result != NULL && request_result->natts !=
@@ -15014,6 +15032,8 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 		GqlExpr    *target = unit_extremum_operand(expr, unit);
 		Oid			reference_type = InvalidOid;
 
+		if (projected && check_aggregate_arguments)
+			check_direct_aggregate_null_signs(expr);
 		if (target == NULL && gql_is_vertical_aggregate(expr) &&
 			expr->operand != NULL && expr->operand->has_horizontal_aggregate)
 			target = expr->operand;

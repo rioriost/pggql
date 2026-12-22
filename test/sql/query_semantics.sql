@@ -2639,6 +2639,86 @@ BEGIN
 END $nullif_result_signed_null$;
 ROLLBACK;
 
+-- §§20.9 SR 6–8, 20.21 SR 3 and 21.2 SR 67. The projected
+-- set function takes its argument's declaration before evaluating rows.
+BEGIN;
+CREATE FUNCTION pg_temp.check_direct_aggregate_numeric(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_aggregate_site' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.check_direct_aggregate_base(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
+DO $aggregate_signed_null_argument$
+DECLARE
+    fixture record;
+    aggr record;
+    control record;
+    arg text;
+    q text;
+    detail text;
+    agrees boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH signed_aggregate_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH signed_aggregate_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (p:Probe) ',1),('MATCH (p:Absent) ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOR aggr IN SELECT * FROM (VALUES
+            ('COUNT','bigint','bigint','INT64','bigint','INT64','INT64'),
+            ('MIN','boolean','integer','INT32','numeric','DECIMAL(131072,0)','BOOLEAN DATA'),
+            ('MAX','boolean','integer','INT32','numeric','DECIMAL(131072,0)','BOOLEAN DATA'),
+            ('SUM',NULL,'bigint','INT64','numeric','DECIMAL(131072,0)',NULL),
+            ('AVG',NULL,'numeric','DECIMAL(131091,19)','numeric','DECIMAL(131091,19)',NULL)
+        ) AS aggregates(name,bare_carrier,typed_carrier,typed_decl,dyadic_carrier,dyadic_decl,bare_decl) LOOP
+            FOREACH arg IN ARRAY ARRAY['-NULL','+(NULL)','-NULLIF(NULL,NULL)','-UNKNOWN'] LOOP
+                q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,arg);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                    AND NOT EXISTS (SELECT FROM gql.flag(q,'signed_aggregate_probe')),q;
+                BEGIN
+                    EXECUTE format('SELECT v FROM gql.request($1) t(v %s)',aggr.dyadic_carrier) USING q;
+                    RAISE EXCEPTION 'accepted a nonnumeric signed aggregate argument in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                        AND detail = 'Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+            FOR control IN SELECT * FROM (VALUES
+                ('NULL',aggr.bare_carrier,aggr.bare_decl,ARRAY[]::text[]),
+                ('-CAST(NULL AS INTEGER)',aggr.typed_carrier,aggr.typed_decl,ARRAY['GA05']),
+                ('1 + (-NULL)',aggr.dyadic_carrier,aggr.dyadic_decl,ARRAY[]::text[])
+            ) AS controls(operand,carrier,declared,flags) LOOP
+                q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,control.operand);
+                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
+                    AND ARRAY(SELECT feature_id FROM gql.flag(q,'signed_aggregate_probe')
+                              ORDER BY feature_id) = control.flags,q;
+                IF control.carrier IS NULL THEN
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(v numeric);
+                        RAISE EXCEPTION 'accepted an untyped NULL in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT detail = 'Status: error: syntax error or access rule violation',q;
+                    END;
+                    CONTINUE;
+                END IF;
+                IF fixture.prefix = '' THEN
+                    IF control.declared = 'BOOLEAN DATA' THEN
+                        ASSERT pg_temp.check_direct_aggregate_base(q,control.declared,true),q;
+                    ELSE
+                        ASSERT pg_temp.check_direct_aggregate_numeric(q,control.declared,aggr.name <> 'COUNT'),q;
+                    END IF;
+                END IF;
+                EXECUTE format('SELECT count(*)=$2 AND min(v::text) IS NOT DISTINCT FROM $3
+                    FROM gql.request($1) t(v %s)',control.carrier) INTO STRICT agrees
+                    USING q,fixture.row_count,CASE WHEN fixture.row_count > 0 AND aggr.name = 'COUNT' THEN '0' END;
+                ASSERT agrees,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $aggregate_signed_null_argument$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;
