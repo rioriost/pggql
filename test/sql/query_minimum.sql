@@ -5456,6 +5456,40 @@ BEGIN
     ASSERT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open') WHERE feature_id='GV35'),q;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'INT32',1),q;
     ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+
+    -- The predicate result is BOOL for both polarities. The session
+    -- authorization name has the ID061 string declaration.
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',$q$('é' IS NORMALIZED)$q$,'BOOLEAN',1),
+        ('',$q$('é' IS NOT NFC NORMALIZED)$q$,'BOOLEAN',1),
+        ('',$q$('e\u0301' IS NFD NORMALIZED)$q$,'BOOLEAN',1),
+        ('MATCH (n:Probe) ','(n.word IS NORMALIZED)','BOOLEAN',1),
+        ('MATCH (n:AbsentProbe) ','(n.word IS NFC NORMALIZED)','BOOLEAN',0),
+        ('OPTIONAL MATCH (n:AbsentProbe) ','(n.word IS NORMALIZED)','BOOLEAN',1),
+        ('','SESSION_USER','STRING',1),
+        ('','UPPER(SESSION_USER)','STRING',1),
+        ('',$q$SESSION_USER||'!'$q$,'STRING',1)
+    ) cases(prefix,peer,declared,cardinality) LOOP
+        FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
+            q := fixture.prefix || format(pattern,fixture.peer);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,1),q;
+            SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
+                FROM gql.request(q) t(v boolean);
+            ASSERT nrows=nnull AND nrows=fixture.cardinality,q;
+        END LOOP;
+    END LOOP;
+    q := 'RETURN CASE NULL WHEN = SESSION_USER THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
+    ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
+    q := $q$RETURN (NULL) = ('ant' IS TYPED STRING) AS v$q$;
+    ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA06'),q;
+    ASSERT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open') WHERE feature_id='GA06'),q;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'BOOLEAN',1),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
     PERFORM gql.request('SESSION SET GRAPH minimum');
 
     FOR fixture IN SELECT * FROM (VALUES
@@ -6986,7 +7020,8 @@ BEGIN
             ('SUM(17)','DECIMAL(131072,0)'),($q$MIN('ant')$q$,'STRING'),('MIN(NULL)',''),
             ('(EXISTS { (a:SortRow) })','BOOLEAN'),('((NULL) IS NULL)','BOOLEAN'),
             ($q$'ant'||'bird'$q$,'STRING'),($q$UPPER('ant')$q$,'STRING'),
-            ('CHAR_LENGTH(NULL)','INT32'),($q$CHARACTER_LENGTH('ant')$q$,'INT32')
+            ('CHAR_LENGTH(NULL)','INT32'),($q$CHARACTER_LENGTH('ant')$q$,'INT32'),
+            ($q$('ant' IS NORMALIZED)$q$,'BOOLEAN'),('SESSION_USER','STRING')
         ) peers(expression,declared) LOOP
             q := format(fixture.source,'(NULL) = ' || key.expression);
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;

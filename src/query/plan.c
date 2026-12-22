@@ -6503,7 +6503,8 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 	 * regardless of its operands or the outcome of evaluation. */
 	if (!numeric_only &&
 		(bare_exists_test(expr) || expr->kind == GQL_SCALAR_COMPARE ||
-		 expr->kind == GQL_SCALAR_IS_TEST || expr->kind == GQL_SCALAR_NOT ||
+		 expr->kind == GQL_SCALAR_IS_TEST || expr->kind == GQL_SCALAR_TYPED_TEST ||
+		 expr->kind == GQL_SCALAR_NORMALIZED || expr->kind == GQL_SCALAR_NOT ||
 		 expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR || expr->kind == GQL_SCALAR_XOR))
 		return expr;
 	/* §20.23 SR 1 a. Unbounded character operands have the general
@@ -6597,7 +6598,7 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		const GqlValue *value = &expr->value;
 
 		if (value->parameter || (!value->bound_parameter && OidIsValid(value->bound_type)) ||
-			value->occurrence_sql || value->session_user ||
+			value->occurrence_sql ||
 			value->comparison_literal_has_context || untyped_null_literal(expr))
 			return NULL;
 	}
