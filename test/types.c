@@ -3359,6 +3359,76 @@ pg_gql_test_packed_product_positions(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §5.3.4 D2. Captured slots follow the child's one-column input.
+ * The enclosing packed lane includes the unnamed gap in the path. */
+PG_FUNCTION_INFO_V1(pg_gql_test_packed_enclosing_capture);
+
+Datum
+pg_gql_test_packed_enclosing_capture(PG_FUNCTION_ARGS)
+{
+	char	   *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		full = PG_GETARG_BOOL(2);
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlQueryPlan *plan;
+	const GqlPattern *outer;
+	const GqlFixedProduct *captured = NULL;
+	ListCell   *cell;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph(graph, false, GetSessionUserId());
+	query = parse_test_request(source);
+	plan = gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL);
+	VERIFY(plan && query->batched_fixed_match && query->nmatch_clauses == 2);
+	outer = &query->patterns[query->match_clauses[0].end];
+	VERIFY(outer->nedges == 64 && list_length(plan->fixed_products) == (full ? 2 : 1));
+	foreach(cell, plan->fixed_products)
+	{
+		const GqlFixedProduct *product = lfirst(cell);
+
+		VERIFY(product->nsteps == outer->nedges + 1);
+		if (product->input_edges)
+		{
+			VERIFY(!captured);
+			captured = product;
+		}
+		else
+			VERIFY(product->input_width == 1 && !product->input_nodes);
+	}
+	VERIFY(full == (captured != NULL));
+	if (captured)
+	{
+		/* One Pad slot plus the enclosing prefix through the final node. */
+		const int	predecessor = 1;
+		const int	host = query->patterns[0].nodes[0].binding;
+		const int	last = outer->nedges;
+
+		VERIFY(captured->input_width == predecessor + outer->nodes[last].binding + 1);
+		VERIFY(captured->steps[0].input_node == predecessor + host + 1);
+		VERIFY(bms_is_member(predecessor + host, captured->input_nodes));
+		VERIFY(bms_num_members(captured->input_nodes) == 34 && bms_num_members(captured->input_edges) == 33);
+		VERIFY(!bms_overlap(captured->input_nodes, captured->input_edges));
+		for (int i = 1; i <= last; i++)
+		{
+			const GqlFixedProductStep *step = &captured->steps[i];
+
+			if (i <= 32 || i == last)
+			{
+				int			node = predecessor + outer->nodes[i].binding;
+				int			edge = predecessor + outer->edges[i - 1].binding;
+
+				VERIFY(step->input_node == node + 1 && bms_is_member(node, captured->input_nodes));
+				VERIFY(step->input_edge == edge + 1 && bms_is_member(edge, captured->input_edges));
+			}
+			else
+				VERIFY(step->input_node == 0 && step->input_edge == 0);
+		}
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §4.8.4. Check that a selected NULL and a missed prefix exercise
  * the compiled CASE and its separate EXISTS fallback. */
 PG_FUNCTION_INFO_V1(pg_gql_test_scalar_outcome_fallback);
