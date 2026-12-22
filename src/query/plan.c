@@ -14705,17 +14705,22 @@ check_boolean_where_null_signs(const GqlPredicate *predicate)
 	if (!collect_where_tests(predicate, tests, &count))
 		return;
 	for (int i = 0; i < count; i++)
+	{
 		check_where_null_sign(tests[i]);
+		check_where_comparison_null_signs(&tests[i]->data.test);
+	}
 }
 
-/* Boolean operators leave each null test's numeric primary unchanged.
- * Check both operands before evaluation can short-circuit. */
+/* Boolean operators do not supply a type inside a null test or
+ * comparison. Check every leaf before evaluation can short-circuit. */
 static void
 check_boolean_scalar_null_signs(GqlScalarExpr *test)
 {
 	check_stack_depth();
 	if (test->kind == GQL_SCALAR_IS_TEST)
 		check_contextless_null_sign(test);
+	else if (test->kind == GQL_SCALAR_COMPARE)
+		check_comparison_null_signs(test->comparison, test->left, test->right, NULL);
 	else if (test->kind == GQL_SCALAR_AND || test->kind == GQL_SCALAR_OR || test->kind == GQL_SCALAR_NOT)
 	{
 		check_boolean_scalar_null_signs(test->left);
@@ -14724,20 +14729,12 @@ check_boolean_scalar_null_signs(GqlScalarExpr *test)
 	}
 }
 
-/* Validate every search condition before deciding which WHEN runs.
- * A direct null test does not supply a type to the signed primary. */
+/* Validate every search condition before deciding which WHEN runs. */
 static void
 check_case_null_signs(GqlScalarExpr *expr)
 {
 	for (GqlScalarExpr *arm = expr; arm != NULL; arm = arm->continues_conditional ? arm->otherwise : NULL)
-	{
-		GqlScalarExpr *condition = arm->left;
-
-		if (condition->kind == GQL_SCALAR_COMPARE)
-			check_comparison_null_signs(condition->comparison, condition->left, condition->right, NULL);
-		else
-			check_boolean_scalar_null_signs(condition);
-	}
+		check_boolean_scalar_null_signs(arm->left);
 }
 
 /* §20.7 SR 1 c–d). Each nonfinal argument supplies a null test.
@@ -14842,8 +14839,6 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 				else if (scalar->kind == GQL_SCALAR_NULLIF)
 					/* §20.7 SR 1 b). Check the implicit equality. */
 					check_comparison_null_signs(GQL_COMPARE_EQ, scalar->left, scalar->right, NULL);
-				else if (scalar->kind == GQL_SCALAR_COMPARE)
-					check_comparison_null_signs(scalar->comparison, scalar->left, scalar->right, NULL);
 				else if (scalar->kind != GQL_SCALAR_IS_TEST)
 					check_boolean_scalar_null_signs(scalar);
 			}

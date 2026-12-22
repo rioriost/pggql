@@ -2439,6 +2439,77 @@ BEGIN
 END $choice_result_signed_null$;
 ROLLBACK;
 
+-- §§19.3, 20.20, 20.21 SR 3 and 21.2 SR 67. The Boolean
+-- operators provide no numeric declaration to either comparison operand.
+BEGIN;
+DO $boolean_signed_null_comparisons$
+DECLARE
+    fixture record;
+    form record;
+    operands record;
+    observed record;
+    detail text;
+    q text;
+    expected boolean;
+    expected_rows integer;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH boolean_signed_comparison_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH boolean_signed_comparison_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('RETURN %s AS v','projection',1),
+        ('MATCH (p:Probe) RETURN %s AS v','projection',1),
+        ('MATCH (p:Absent) RETURN %s AS v','projection',0),
+        ('MATCH (p:Probe) WHERE %s RETURN TRUE AS v','where',1),
+        ('MATCH (p:Absent) WHERE %s RETURN TRUE AS v','where',0),
+        ('RETURN CASE WHEN %s THEN TRUE ELSE FALSE END AS v','case',1),
+        ('MATCH (p:Probe) RETURN CASE WHEN %s THEN TRUE ELSE FALSE END AS v','case',1),
+        ('MATCH (p:Absent) RETURN CASE WHEN %s THEN TRUE ELSE FALSE END AS v','case',0)
+    ) AS inputs(template,site,row_count) LOOP
+        FOR form IN SELECT * FROM (VALUES
+            ('TRUE AND (%s = %s)',NULL::boolean),
+            ('FALSE AND (%s <> %s)',false),
+            ('TRUE OR (%s < %s)',true),
+            ('NOT (%s >= %s)',NULL),
+            ('(%s > %s) AND TRUE',NULL),
+            ('(%s <= %s) OR TRUE',true)
+        ) AS conditions(template,value) LOOP
+            FOR operands IN SELECT * FROM (VALUES
+                ('(-NULL)','(+NULL)'),('(-NULL)','(NULL)'),('(NULL)','(+NULL)'),
+                ('(-UNKNOWN)','(NULL)')
+            ) AS bad(l,r) LOOP
+                q := format(fixture.template,format(form.template,operands.l,operands.r));
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                    AND NOT EXISTS (SELECT FROM gql.flag(q,'boolean_signed_comparison_probe')),q;
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v boolean);
+                    RAISE EXCEPTION 'accepted an untyped signed NULL in a Boolean comparison: %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                        AND detail = 'Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+            FOR operands IN SELECT * FROM (VALUES
+                ('NULL','NULL'),('(-NULL)','1e0'),('17','(+NULL)'),
+                ('(-CAST(NULL AS INTEGER))','(NULL)'),('(NULL)','(+CAST(NULL AS FLOAT))')
+            ) AS controls(l,r) LOOP
+                q := format(fixture.template,format(form.template,operands.l,operands.r));
+                expected := CASE fixture.site WHEN 'projection' THEN form.value ELSE form.value IS TRUE END;
+                expected_rows := CASE WHEN fixture.site = 'where' AND form.value IS NOT TRUE
+                    THEN 0 ELSE fixture.row_count END;
+                SELECT count(*) AS total,count(v) AS material,count(*) FILTER (WHERE v) AS hits
+                    INTO STRICT observed FROM gql.request(q) t(v boolean);
+                ASSERT observed.total=expected_rows
+                    AND observed.material=CASE WHEN expected IS NULL THEN 0 ELSE expected_rows END
+                    AND observed.hits=CASE WHEN expected IS TRUE THEN expected_rows ELSE 0 END,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $boolean_signed_null_comparisons$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;
