@@ -43975,10 +43975,22 @@ exists_local_match_pattern(const GqlQuery *child, const GqlValueType *record)
 	if ((pattern->repeats && pattern->repeats[0]) ||
 		edge->quantified || edge->min_hops != 1 || edge->max_hops != 1 ||
 		edge->direction == GQL_EDGE_EITHER || edge->predicate || edge->deferred_predicate ||
-		!edge->name || gql_closed_field_type(record, edge->name) ||
+		(edge->name && gql_closed_field_type(record, edge->name)) ||
 		same_name(left, right) || same_name(left, edge->name) || same_name(right, edge->name))
 		return NULL;
 	return pattern;
+}
+
+static bool
+exists_same_local_match_shape(const GqlPattern *pattern, const GqlPattern *model)
+{
+	if (pattern->nedges != model->nedges ||
+		(pattern->nodes[0].name == NULL) != (model->nodes[0].name == NULL))
+		return false;
+	return pattern->nedges == 0 ||
+		(pattern->edges[0].direction == model->edges[0].direction &&
+		 (pattern->edges[0].name == NULL) == (model->edges[0].name == NULL) &&
+		 (pattern->nodes[1].name == NULL) == (model->nodes[1].name == NULL));
 }
 
 /* §§14.4 SR 5 and 14.11. All pattern names are local. A fixed
@@ -44018,20 +44030,15 @@ exists_occurrence_element_family(const GqlQuery *child, const GqlQuery *represen
 	pattern = exists_local_match_pattern(child, input->record);
 	model = exists_local_match_pattern(representative, input->record);
 	if (!pattern || !model || pattern->graph || model->graph != &representative->working_graph ||
-		pattern->nedges != model->nedges)
-		return 0;
-	if (pattern->nedges == 0 && (!pattern->nodes[0].name || !model->nodes[0].name))
-		return 0;
-	if (pattern->nedges == 1 &&
-		(pattern->edges[0].direction != model->edges[0].direction ||
-		 (pattern->nodes[0].name == NULL) != (model->nodes[0].name == NULL) ||
-		 (pattern->nodes[1].name == NULL) != (model->nodes[1].name == NULL)))
+		!exists_same_local_match_shape(pattern, model))
 		return 0;
 	item = linitial(child->projections);
 	if (item->kind != GQL_EXPR_VARIABLE || !item->variable || !item->alias ||
 		gql_closed_field_type(input->record, item->alias))
 		return 0;
 	name = pattern->nedges == 0 ? pattern->nodes[0].name : pattern->edges[0].name;
+	if (!name)
+		return 0;
 	if (same_name(item->variable, name))
 		return pattern->nedges == 0 ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
 	return exists_inherited_occurrence_family(item, representative);
@@ -44053,9 +44060,8 @@ exists_occurrence_shorthand(const GqlQuery *child, const GqlQuery *representativ
 		return false;
 	pattern = exists_local_match_pattern(child, record);
 	model = exists_local_match_pattern(representative, record);
-	return pattern && model && pattern->nedges == 0 && model->nedges == 0 &&
-		!pattern->graph && model->graph == &representative->working_graph &&
-		(pattern->nodes[0].name == NULL) == (model->nodes[0].name == NULL);
+	return pattern && model && !pattern->graph && model->graph == &representative->working_graph &&
+		exists_same_local_match_shape(pattern, model);
 }
 
 static void

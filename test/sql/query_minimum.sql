@@ -2729,6 +2729,7 @@ ROLLBACK;
 -- declares the system-named TRUE result at every source occurrence.
 CREATE FUNCTION pg_temp.check_shared_exists_shorthand_sites(text,text,boolean,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_shorthand_sites' LANGUAGE C STRICT;
+BEGIN;
 DO $shared_exists_shorthand_sites$
 DECLARE
     form record;
@@ -2737,10 +2738,19 @@ DECLARE
     q text;
     control text;
 BEGIN
+    PERFORM gql.request('INSERT (:Q286Source)-[:Q286Link]->(:Q286Target)');
     FOR form IN SELECT * FROM (VALUES
         ('EXISTS { (n:N) }','EXISTS { (m:N) }',true,true,false,ARRAY[]::text[]),
         ('EXISTS { (:Missing) }','EXISTS { (:Missing) }',true,false,true,ARRAY[]::text[]),
         ('EXISTS ((n:N))','EXISTS ((m:N))',true,false,false,ARRAY[]::text[]),
+        ('EXISTS { (n:Q286Source)-[e:Q286Link]->(m:Q286Target) }',
+         'EXISTS { (x:Q286Source)-[f:Q286Link]->(y:Q286Target) }',true,false,false,ARRAY[]::text[]),
+        ('EXISTS { ()-[:Q286Link]->() }','EXISTS { ()-[:Q286Link]->() }',
+         true,false,false,ARRAY[]::text[]),
+        ('EXISTS (()<-[e:Q286Link]-())','EXISTS (()<-[f:Q286Link]-())',
+         true,false,false,ARRAY[]::text[]),
+        ('EXISTS { (n:Q286Source)-[:Missing]->() }','EXISTS { (x:Q286Source)-[:Missing]->() }',
+         true,false,true,ARRAY[]::text[]),
         ('EXISTS { OPTIONAL MATCH (n:Missing) }','EXISTS { OPTIONAL MATCH (m:Missing) }',
          false,false,false,ARRAY['GQ22']),
         ('EXISTS { MATCH (n:Missing) RETURN TRUE AS a }','EXISTS { MATCH (m:Missing) RETURN TRUE AS b }',
@@ -2761,6 +2771,7 @@ BEGIN
         END LOOP;
     END LOOP;
 END $shared_exists_shorthand_sites$;
+ROLLBACK;
 
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_boolean_sites' LANGUAGE C;
