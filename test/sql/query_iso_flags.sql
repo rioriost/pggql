@@ -419,7 +419,14 @@ BEGIN
         ($q$RETURN CASE 0 WHEN 0 THEN RIGHT('abc',2) ELSE 1 END AS v$q$, '"bc"'::jsonb),
         ($q$RETURN COALESCE(LEFT('abc',2),FALSE) AS v$q$, '"ab"'::jsonb),
         ($q$RETURN COALESCE('a' || 'b',FALSE) AS v$q$, '"ab"'::jsonb),
-        ($q$RETURN COALESCE(CHAR_LENGTH('abc'),FALSE) AS v$q$, '3'::jsonb)
+        ($q$RETURN COALESCE(CHAR_LENGTH('abc'),FALSE) AS v$q$, '3'::jsonb),
+        ($q$RETURN CASE WHEN FALSE THEN TRUE ELSE CHAR_LENGTH(UPPER('é')) END AS v$q$, '1'::jsonb),
+        ($q$RETURN CASE WHEN FALSE THEN TRUE ELSE LEFT(UPPER('abc'),1) END AS v$q$, '"A"'::jsonb),
+        ($q$RETURN CASE WHEN FALSE THEN TRUE ELSE (UPPER('a') || 'b') END AS v$q$, '"Ab"'::jsonb),
+        ($q$RETURN CASE WHEN FALSE THEN TRUE ELSE UPPER(LEFT('abc',1)) END AS v$q$, '"A"'::jsonb),
+        ($q$RETURN CASE WHEN FALSE THEN TRUE ELSE ('a' || 'b' || 'c') END AS v$q$, '"abc"'::jsonb),
+        ($q$RETURN CASE 0 WHEN 0 THEN RIGHT(LOWER('ABC'),1) ELSE 1 END AS v$q$, '"c"'::jsonb),
+        ($q$RETURN COALESCE(UPPER(LEFT('abc',1)),FALSE) AS v$q$, '"A"'::jsonb)
     ) AS cases(statement,expected) LOOP
         ASSERT ARRAY(SELECT feature_id || '@' || character_position
                      FROM gql.flag(item.statement) ORDER BY feature_id)=ARRAY['GV65@8','GV67@8'],item.statement;
@@ -443,6 +450,14 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA05'] AND
            ARRAY(SELECT feature_id FROM gql.flag(q,'choice_flags'))=ARRAY['GA05'],q;
     ASSERT (SELECT v IS NULL FROM gql.request(q) t(v int4)),q;
+    q := 'RETURN CASE WHEN FALSE THEN ''z'' ELSE UPPER(LEFT(''abc'',1)) END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'choice_flags')),q;
+    ASSERT (SELECT v='A' FROM gql.request(q) t(v text)),q;
+    q := 'RETURN CASE WHEN FALSE THEN 4 ELSE CHAR_LENGTH(UPPER(''é'')) END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'choice_flags')),q;
+    ASSERT (SELECT v=1 FROM gql.request(q) t(v numeric)),q;
+    q := 'MATCH (n:Choice) RETURN CASE WHEN FALSE THEN TRUE ELSE UPPER(LEFT(n.word,1)) END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'choice_flags')),q;
 END $computed_choice_type_flags$;
 ROLLBACK;
 

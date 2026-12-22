@@ -8437,8 +8437,8 @@ case_literal_family(const GqlScalarExpr *expr)
 }
 
 /* §20.7 SR 5 and §22.18 SR 2, 9. Infer a fixed result from a
- * primitive literal or an operator over primitive literals. Each
- * arm is examined independently of CASE width and its syntax budget. */
+ * primitive literal or an operator with proven operands. Character
+ * operators can supply a fixed STRING to an enclosing operator. */
 static uint32
 case_result_family(const GqlScalarExpr *expr)
 {
@@ -8446,8 +8446,9 @@ case_result_family(const GqlScalarExpr *expr)
 	uint32		left;
 	uint32		right;
 
-	if (family || expr->inlined_let || expr->declared_type || expr->assignment_test)
+	if (family || !expr || expr->inlined_let || expr->declared_type || expr->assignment_test)
 		return family;
+	check_stack_depth();
 	switch (expr->kind)
 	{
 		case GQL_SCALAR_ADD:
@@ -8470,25 +8471,25 @@ case_result_family(const GqlScalarExpr *expr)
 		case GQL_SCALAR_NORMALIZE:
 		case GQL_SCALAR_UPPER:
 		case GQL_SCALAR_LOWER:
-			left = case_literal_family(expr->left);
+			left = case_result_family(expr->left);
 			if (left != GQL_TYPED_STRING && left != GQL_TYPED_NULL)
 				return 0;
 			break;
 		case GQL_SCALAR_CHAR_LENGTH:
-			if (case_literal_family(expr->left) != GQL_TYPED_STRING)
+			if (case_result_family(expr->left) != GQL_TYPED_STRING)
 				return 0;
 			break;
 		case GQL_SCALAR_LEFT:
 		case GQL_SCALAR_RIGHT:
-			if (expr->byte_string_trim || case_literal_family(expr->left) != GQL_TYPED_STRING ||
-				!expr->right || expr->right->kind != GQL_SCALAR_LITERAL ||
-				!expr->right->value.decimal_integer_literal || case_literal_family(expr->right) != GQL_TYPED_DEC)
+			if (expr->byte_string_trim || !expr->right || expr->right->kind != GQL_SCALAR_LITERAL ||
+				!expr->right->value.decimal_integer_literal || case_literal_family(expr->right) != GQL_TYPED_DEC ||
+				case_result_family(expr->left) != GQL_TYPED_STRING)
 				return 0;
 			return GQL_TYPED_STRING;
 		case GQL_SCALAR_CONCAT:
-			if (expr->concat_steps || expr->concat_rhs_count ||
-				case_literal_family(expr->left) != GQL_TYPED_STRING ||
-				case_literal_family(expr->right) != GQL_TYPED_STRING)
+			if (expr->concat_steps || expr->concat_rhs_count || expr->byte_string_trim ||
+				case_result_family(expr->left) != GQL_TYPED_STRING ||
+				case_result_family(expr->right) != GQL_TYPED_STRING)
 				return 0;
 			return GQL_TYPED_STRING;
 		default:
