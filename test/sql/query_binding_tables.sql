@@ -3758,6 +3758,10 @@ BEGIN
         ('return exists { return true as inner_value } as outer_value', true, 1),
         ('RETURN TRUE AS node', true, 1),
         ('RETURN FALSE AS x NEXT RETURN TRUE AS x NEXT RETURN ALL FALSE AS x', true, 1),
+        ('RETURN CASE WHEN FALSE THEN TRUE WHEN TRUE THEN UNKNOWN ELSE FALSE END AS hit', true, 1),
+        ('RETURN CASE WHEN FALSE THEN TRUE WHEN TRUE THEN UNKNOWN END AS hit', true, 1),
+        ('RETURN (UNKNOWN) AS low, ((NULL)) AS later', true, 2),
+        ('RETURN COALESCE((NULL), (UNKNOWN), TRUE) AS hit', true, 1),
         ('SESSION', false, 0),
         ('SESSION RESET ALL', false, 0),
         ('SESSION RESET PROPERTY', false, 0),
@@ -3769,6 +3773,8 @@ BEGIN
         ('RETURN(TRUE)ASx', false, 1),
         ('RETURN TRUE AS x,', false, 1),
         ('RETURN TRUE AS x,, FALSE AS y', false, 2),
+        ('RETURN CASE WHEN TRUE THEN UNKNOWN ELSE END AS hit', false, 1),
+        ('RETURN COALESCE(NULL,UNKNOWN,) AS hit', false, 1),
         ('RETURN TRUE AS x NEXT', false, 1)
     ) AS c(src, valid, width)
     LOOP
@@ -3789,6 +3795,8 @@ BEGIN
             ASSERT NOT FOUND OR item.src NOT LIKE 'MATCH (%',item.src;
         END IF;
     END LOOP;
+    ASSERT (SELECT array_agg(ARRAY[x,y]) = ARRAY[[NULL::boolean,NULL::boolean]]
+            FROM gql.request('RETURN (UNKNOWN) AS low, ((NULL)) AS later') t(x boolean,y boolean));
     PERFORM gql.request('SESSION SET GRAPH bag');
 END $grammar_derivation$;
 

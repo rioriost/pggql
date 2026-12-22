@@ -283,7 +283,7 @@ def check_derivations(grammar):
     sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
     block = sql.split("DO $grammar_derivation$", 1)[1].split("END $grammar_derivation$;", 1)[0]
     cases = re.findall(r"^\s*\('([^']+)', (true|false), [0-3]\)", block, re.M)
-    if len({src for src, _ in cases}) != 37 or len(cases) != 37:
+    if len({src for src, _ in cases}) != 43 or len(cases) != 43:
         raise ValueError("unexpected §5.2 witness count")
     rules = productions(grammar)
     check_corrections(rules)
