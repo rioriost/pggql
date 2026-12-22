@@ -6390,15 +6390,18 @@ comparison_null_literal(const GqlValue *literal)
 		!literal->comparison_literal_has_context && !literal->byte_string && !literal->graph_value;
 }
 
+static bool
+scalar_has_comparison_null_literal(const GqlScalarExpr *expr)
+{
+	return expr->kind == GQL_SCALAR_LITERAL && !expr->declared_type && !expr->object_family &&
+		!expr->default_null_type && !expr->inlined_let && !expr->value_subquery &&
+		!expr->assignment_test && !expr->assignment_bounds && comparison_null_literal(&expr->value);
+}
+
 static GqlValue *
 scalar_comparison_null(GqlScalarExpr *expr)
 {
-	if (expr->kind != GQL_SCALAR_LITERAL || expr->declared_type || expr->object_family ||
-		expr->default_null_type || expr->inlined_let || expr->value_subquery ||
-		expr->assignment_test || expr->assignment_bounds ||
-		!comparison_null_literal(&expr->value))
-		return NULL;
-	return &expr->value;
+	return scalar_has_comparison_null_literal(expr) ? &expr->value : NULL;
 }
 
 /* §20.11 SR 3 a. A closed declaration gives a key one scalar domain
@@ -6472,6 +6475,31 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 			return expr;
 		return NULL;
 	}
+	/* Only the declared result arms supply a comparison type (§20.7).
+	 * Require their declarations before combining them. An unresolved
+	 * reference can look immaterial before the working row is bound. */
+	if (!numeric_only && is_choice(expr) && !scalar_is_open_value(expr))
+	{
+		List	   *arms = choice_results(expr);
+		ListCell   *cell;
+		bool		declared = true;
+
+		foreach(cell, arms)
+		{
+			const GqlScalarExpr *arm = lfirst(cell);
+
+			if (arm && !comparison_declared_scalar(arm, false) &&
+				!(scalar_has_comparison_null_literal(arm) && !arm->value.comparison_null_type))
+			{
+				declared = false;
+				break;
+			}
+		}
+		list_free(arms);
+		return declared ? expr : NULL;
+	}
+	if (!numeric_only && expr->kind == GQL_SCALAR_NULLIF && !scalar_is_open_value(expr))
+		return comparison_declared_scalar(expr->left, false) ? expr : NULL;
 	if (expr->kind == GQL_SCALAR_LITERAL)
 	{
 		const GqlValue *value = &expr->value;
@@ -6506,7 +6534,10 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	type = expression_descriptor(declared);
 	/* A numeric peer supplies its declaration only when the scale
 	 * and bounds are already known, independently of its value. */
-	return gql_is_numeric_family(type->family) && type->scale < 0 ? NULL : type;
+	if (type->family == GQL_TYPED_BOOL || type->family == GQL_TYPED_STRING ||
+		(gql_is_numeric_family(type->family) && type->scale >= 0))
+		return type;
+	return NULL;
 }
 
 static void

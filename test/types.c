@@ -3490,7 +3490,7 @@ check_parameter_sites(void)
 		"CASE WHEN n.v=1 THEN $p WHEN n.v=2 THEN $plain ELSE $missing END",
 		"CASE n.v WHEN 1 THEN $p WHEN 2 THEN $plain ELSE $missing END"
 	};
-	const GqlValue product_inputs[] = {
+	const GqlValue exact_inputs[] = {
 		{.literal = exact},
 		{.bound_type = NUMERICOID, .bound_exact_scale = 4, .bound_isnull = true},
 		{0}
@@ -3622,25 +3622,34 @@ check_parameter_sites(void)
 			}
 		}
 	}
-	/* §20.21 SR 1. A computed peer carries the exact parameter's scale,
+	/* §§20.7 and 20.21. A computed peer carries the exact parameter's scale,
 	 * while a host NULL without a declared type supplies no context. */
-	for (int i = 0; i < lengthof(product_inputs); i++)
 	{
-		GqlQuery   *query;
-		const GqlExpr *expr;
-		const GqlValueType *context;
+		static const char *const computed[] = {
+			"RETURN (NULL) = 2 * $p AS v",
+			"RETURN (NULL) = CASE WHEN TRUE THEN $p ELSE 3 END AS v"
+		};
 
-		entry->value = product_inputs[i];
-		query = gql_parse_query("RETURN (NULL) = 2 * $p AS v", NULL, parameters, &root);
-		VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
-		expr = linitial(query->projections);
-		VERIFY(expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_COMPARE);
-		VERIFY(expr->compound->left->kind == GQL_SCALAR_LITERAL);
-		context = expr->compound->left->value.comparison_null_type;
-		if (!OidIsValid(product_inputs[i].bound_type) && !product_inputs[i].literal)
-			VERIFY(!context);
-		else
-			VERIFY(context && context->family == GQL_TYPED_DEC && context->scale == 4 && context->nullable);
+		for (int i = 0; i < lengthof(exact_inputs); i++)
+		{
+			entry->value = exact_inputs[i];
+			for (int j = 0; j < lengthof(computed); j++)
+			{
+				GqlQuery   *query = gql_parse_query(computed[j], NULL, parameters, &root);
+				const GqlExpr *expr;
+				const GqlValueType *context;
+
+				VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+				expr = linitial(query->projections);
+				VERIFY(expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_COMPARE);
+				VERIFY(expr->compound->left->kind == GQL_SCALAR_LITERAL);
+				context = expr->compound->left->value.comparison_null_type;
+				if (!OidIsValid(entry->value.bound_type) && !entry->value.literal)
+					VERIFY(!context);
+				else
+					VERIFY(context && context->family == GQL_TYPED_DEC && context->scale == 4 && context->nullable);
+			}
+		}
 	}
 	/* §20.24 SR 1 and GR 1 c. The current heading becomes
 	 * nullable when the length is a typed NULL and the source is material. */
