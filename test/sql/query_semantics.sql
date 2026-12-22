@@ -2372,6 +2372,73 @@ BEGIN
 END $signed_null_case_abbreviations$;
 ROLLBACK;
 
+-- §§20.7 SR 5, 20.21 SR 3 and 21.2 SR 67. An entirely untyped
+-- set of result arms cannot declare a numeric primary under a sign.
+BEGIN;
+CREATE FUNCTION pg_temp.check_signed_choice_result_type(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
+DO $choice_result_signed_null$
+DECLARE
+    fixture record;
+    control record;
+    body text;
+    q text;
+    detail text;
+    agrees boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH signed_choice_result_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH signed_choice_result_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (p:Probe) ',1),('MATCH (p:Absent) ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOREACH body IN ARRAY ARRAY[
+            'CASE WHEN 1=1 THEN -NULL ELSE NULL END',
+            'CASE WHEN TRUE THEN (NULL) ELSE +(NULL) END',
+            'CASE WHEN TRUE THEN -NULL ELSE +(NULL) END',
+            'CASE 1 WHEN 1 THEN +(NULL) ELSE NULL END',
+            'CASE 1 WHEN 1 THEN (NULL) WHEN 2 THEN -NULL END',
+            'CASE WHEN FALSE THEN -NULL END',
+            'COALESCE(NULL,+(NULL))','COALESCE(NULL,NULL,-NULL)',
+            'CASE WHEN TRUE THEN -UNKNOWN ELSE NULL END'
+        ] LOOP
+            q := fixture.prefix || 'RETURN ' || body || ' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                AND NOT EXISTS (SELECT FROM gql.flag(q,'signed_choice_result_probe')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v numeric);
+                RAISE EXCEPTION 'accepted a signed NULL without a typed result arm in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                    AND detail = 'Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+        FOR control IN SELECT * FROM (VALUES
+            ('COALESCE(1,+(NULL))','numeric','1','EXACT NUMERIC DATA',ARRAY[]::text[]),
+            ('CASE WHEN TRUE THEN -NULL ELSE 1e0 END','float8',NULL,'FLOAT NUMERIC DATA',ARRAY[]::text[]),
+            ('CASE WHEN TRUE THEN -CAST(NULL AS INTEGER) ELSE NULL END','integer',NULL,'EXACT NUMERIC DATA',ARRAY['GA05']),
+            ('CASE WHEN TRUE THEN (NULL) ELSE NULL END','boolean',NULL,'BOOLEAN DATA',ARRAY[]::text[]),
+            ('CASE 1 WHEN 1 THEN (NULL) ELSE NULL END','boolean',NULL,'BOOLEAN DATA',ARRAY[]::text[]),
+            ('COALESCE(NULL,NULL)','boolean',NULL,'BOOLEAN DATA',ARRAY[]::text[])
+        ) AS controls(expression,carrier,value,family,flags) LOOP
+            q := fixture.prefix || 'RETURN ' || control.expression || ' AS v';
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
+                AND ARRAY(SELECT feature_id FROM gql.flag(q,'signed_choice_result_probe')
+                          ORDER BY feature_id) = control.flags,q;
+            IF fixture.prefix = '' THEN
+                ASSERT pg_temp.check_signed_choice_result_type(q,control.family,true),q;
+            END IF;
+            EXECUTE format('SELECT count(*)=$2 AND min(v::text) IS NOT DISTINCT FROM $3
+                FROM gql.request($1) t(v %s)',control.carrier) INTO STRICT agrees
+                USING q,fixture.row_count,CASE WHEN fixture.row_count = 0 THEN NULL ELSE control.value END;
+            ASSERT agrees,q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $choice_result_signed_null$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;

@@ -14620,7 +14620,7 @@ flat_fixed_read(const GqlQuery *query, const GqlQueryPlan *plan)
 /* A sign is transparent to the primary's type. Only literal NULL
  * operands without a declaration can prove the absence of a peer type. */
 static bool
-untyped_comparison_null(const GqlScalarExpr *expr)
+untyped_null_factor(const GqlScalarExpr *expr)
 {
 	if (monadic_sign(expr) && !expr->declared_type && !expr->inlined_let &&
 		!expr->assignment_test && !expr->assignment_bounds)
@@ -14638,9 +14638,9 @@ check_comparison_null_signs(GqlComparison comparison, GqlScalarExpr *left, GqlSc
 
 	if (comparison < GQL_COMPARE_EQ || comparison > GQL_COMPARE_GE)
 		return;
-	untyped_right = right != NULL ? untyped_comparison_null(right) :
+	untyped_right = right != NULL ? untyped_null_factor(right) :
 		comparison_null_literal(literal) && !literal->comparison_null_type;
-	if (!untyped_right || !untyped_comparison_null(left))
+	if (!untyped_right || !untyped_null_factor(left))
 		return;
 	check_contextless_null_sign(left);
 	if (right != NULL)
@@ -14750,6 +14750,37 @@ check_coalesce_null_signs(GqlScalarExpr *expr)
 			check_contextless_null_sign(arm->left);
 }
 
+/* §20.7 SR 5 combines the declared result expressions. None of
+ * these result arms can establish a numeric declaration for a sign. */
+static void
+check_choice_result_null_signs(const GqlScalarExpr *expr)
+{
+	GqlScalarExpr *signed_result = NULL;
+	List	   *results;
+	ListCell   *cell;
+
+	if (!comparison_inference_source(expr) || expr->coalesce_removed_null)
+		return;
+	results = choice_results(expr);
+	foreach(cell, results)
+	{
+		GqlScalarExpr *result = lfirst(cell);
+
+		if (result == NULL)
+			continue;			/* Implicit ELSE NULL. */
+		if (!comparison_inference_source(result) || !untyped_null_factor(result))
+		{
+			signed_result = NULL;
+			break;
+		}
+		if (signed_result == NULL && monadic_sign(result))
+			signed_result = result;
+	}
+	list_free(results);
+	if (signed_result != NULL)
+		check_contextless_null_sign(signed_result);
+}
+
 static void
 resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 					  Oid graphid, TupleDesc request_result)
@@ -14800,10 +14831,14 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 			if (!expr->unit_scalar && expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
 				!query->batched_fixed_match && !query->exists_bodies && !query->table_expressions)
 			{
-				if (scalar->kind == GQL_SCALAR_CASE)
-					check_case_null_signs(scalar);
-				else if (scalar->kind == GQL_SCALAR_COALESCE)
-					check_coalesce_null_signs(scalar);
+				if (is_choice(scalar))
+				{
+					if (scalar->kind == GQL_SCALAR_CASE)
+						check_case_null_signs(scalar);
+					else if (scalar->kind == GQL_SCALAR_COALESCE)
+						check_coalesce_null_signs(scalar);
+					check_choice_result_null_signs(scalar);
+				}
 				else if (scalar->kind == GQL_SCALAR_NULLIF)
 					/* §20.7 SR 1 b). Check the implicit equality. */
 					check_comparison_null_signs(GQL_COMPARE_EQ, scalar->left, scalar->right, NULL);
