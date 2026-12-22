@@ -14747,6 +14747,19 @@ check_coalesce_null_signs(GqlScalarExpr *expr)
 			check_contextless_null_sign(arm->left);
 }
 
+/* A direct scalar child keeps its own predicate declarations.
+ * Its result still participates in the enclosing expression's typing. */
+static void
+check_nested_choice_null_signs(GqlScalarExpr *expr)
+{
+	if (expr == NULL || expr->inlined_let || expr->value_subquery || expr->coalesce_removed_null)
+		return;
+	if (expr->kind == GQL_SCALAR_CASE)
+		check_case_null_signs(expr);
+	else if (expr->kind == GQL_SCALAR_COALESCE)
+		check_coalesce_null_signs(expr);
+}
+
 /* §20.7 SR 5 combines the declared result expressions. None of
  * these result arms can establish a numeric declaration for a sign. */
 static void
@@ -14759,6 +14772,8 @@ check_choice_result_null_signs(const GqlScalarExpr *expr)
 	if (!comparison_inference_source(expr) || expr->coalesce_removed_null)
 		return;
 	results = choice_results(expr);
+	foreach(cell, results)
+		check_nested_choice_null_signs(lfirst(cell));
 	foreach(cell, results)
 	{
 		GqlScalarExpr *result = lfirst(cell);
@@ -14839,6 +14854,12 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 				else if (scalar->kind == GQL_SCALAR_NULLIF)
 					/* §20.7 SR 1 b). Check the implicit equality. */
 					check_comparison_null_signs(GQL_COMPARE_EQ, scalar->left, scalar->right, NULL);
+				else if (scalar_is_arithmetic(scalar) && scalar->right && !scalar->arithmetic_steps &&
+						 !scalar->arithmetic_op_sql && !scalar->arithmetic_program_sql)
+				{
+					check_nested_choice_null_signs(scalar->left);
+					check_nested_choice_null_signs(scalar->right);
+				}
 				else if (scalar->kind != GQL_SCALAR_IS_TEST)
 					check_boolean_scalar_null_signs(scalar);
 			}

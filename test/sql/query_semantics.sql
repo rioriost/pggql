@@ -2510,6 +2510,67 @@ BEGIN
 END $boolean_signed_null_comparisons$;
 ROLLBACK;
 
+-- §§20.7 SR 1, 20.21 SR 3 and 21.2 SR 67. A direct scalar choice
+-- child keeps its predicate type requirements under arithmetic or a result arm.
+BEGIN;
+DO $nested_choice_predicate_signed_null$
+DECLARE
+    fixture record;
+    control record;
+    body text;
+    q text;
+    detail text;
+    agrees boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH nested_choice_sign_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH nested_choice_sign_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (p:Probe) ',1),('MATCH (p:Absent) ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOREACH body IN ARRAY ARRAY[
+            '1 + COALESCE(-NULL,1)',
+            'COALESCE(+(NULL),1) + 1',
+            '1 + (CASE WHEN (-NULL) IS NULL THEN 1 ELSE 2 END)',
+            '1 + (CASE WHEN (-NULL)=(+NULL) THEN 1 ELSE 2 END)',
+            'CASE WHEN TRUE THEN 1 ELSE COALESCE(-NULL,1) END',
+            'COALESCE(1,COALESCE(-NULL,1))',
+            '1 + COALESCE(-UNKNOWN,1)'
+        ] LOOP
+            q := fixture.prefix || 'RETURN ' || body || ' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                AND NOT EXISTS (SELECT FROM gql.flag(q,'nested_choice_sign_probe')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v numeric);
+                RAISE EXCEPTION 'accepted a signed NULL in a nested choice predicate in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                    AND detail = 'Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+        FOR control IN SELECT * FROM (VALUES
+            ('1 + COALESCE(-CAST(NULL AS INTEGER),1)','numeric','2',ARRAY['GA05']),
+            ('1 + (CASE WHEN (-CAST(NULL AS INTEGER)) IS NULL THEN 1 ELSE 2 END)','numeric','2',ARRAY['GA05']),
+            ('1 + (CASE WHEN (-NULL)=1e0 THEN 1 ELSE 2 END)','numeric','3',ARRAY[]::text[]),
+            ('CASE WHEN TRUE THEN 1 ELSE COALESCE(-CAST(NULL AS INTEGER),1) END','numeric','1',ARRAY['GA05']),
+            ('COALESCE(1,COALESCE(-CAST(NULL AS INTEGER),1))','numeric','1',ARRAY['GA05']),
+            ('1e0 + (CASE WHEN TRUE THEN -NULL ELSE NULL END)','float8',NULL,ARRAY[]::text[])
+        ) AS controls(expression,carrier,value,flags) LOOP
+            q := fixture.prefix || 'RETURN ' || control.expression || ' AS v';
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
+                AND ARRAY(SELECT feature_id FROM gql.flag(q,'nested_choice_sign_probe')
+                          ORDER BY feature_id) = control.flags,q;
+            EXECUTE format('SELECT count(*)=$2 AND min(v::text) IS NOT DISTINCT FROM $3
+                FROM gql.request($1) t(v %s)',control.carrier) INTO STRICT agrees
+                USING q,fixture.row_count,CASE WHEN fixture.row_count = 0 THEN NULL ELSE control.value END;
+            ASSERT agrees,q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $nested_choice_predicate_signed_null$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;
