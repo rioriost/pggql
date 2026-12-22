@@ -2028,6 +2028,53 @@ BEGIN
 END $case_signed_null$;
 ROLLBACK;
 
+-- §§19.3, 20.21 SR 3 and 21.2 SR 67. Equality between untyped
+-- NULL primaries supplies no numeric declaration for a sign.
+BEGIN;
+CREATE FUNCTION pg_temp.check_signed_comparison_null_sites(text,text,text,integer) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
+DO $signed_null_equality$
+DECLARE
+    fixture record;
+    expression text;
+    detail text;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH signed_equality_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH signed_equality_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (p:Probe) ',1),('MATCH (p:Absent) ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOREACH expression IN ARRAY ARRAY['(-NULL)=(+NULL)','(-NULL)=(NULL)','(NULL)=(+NULL)'] LOOP
+            q := fixture.prefix || 'RETURN ' || expression || ' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                AND NOT EXISTS (SELECT FROM gql.flag(q,'signed_equality_probe')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted a signed NULL without a typed comparison operand in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                    AND detail = 'Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+        q := fixture.prefix || 'RETURN NULL=NULL AS v';
+        ASSERT pg_temp.check_signed_comparison_null_sites('signed_equality_probe',q,'BOOLEAN',2),q;
+        ASSERT (SELECT count(*)=fixture.row_count AND count(v)=0 FROM gql.request(q) t(v boolean)),q;
+        FOREACH expression IN ARRAY ARRAY[
+            '(-NULL)=1e0','17=(+NULL)',
+            '(-NULL)=CAST(NULL AS INTEGER)','CAST(NULL AS FLOAT)=(+NULL)',
+            '(-CAST(NULL AS INTEGER))=(NULL)','(NULL)=(+CAST(NULL AS FLOAT))'
+        ] LOOP
+            q := fixture.prefix || 'RETURN ' || expression || ' AS v';
+            ASSERT (SELECT count(*)=fixture.row_count AND count(v)=0 FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $signed_null_equality$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;

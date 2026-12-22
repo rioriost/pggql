@@ -14644,6 +14644,17 @@ check_case_null_signs(GqlScalarExpr *expr)
 			check_contextless_null_sign(arm->left);
 }
 
+/* A sign is transparent to the primary's type. Only literal NULL
+ * operands without a declaration can prove the absence of a peer type. */
+static bool
+untyped_equality_null(const GqlScalarExpr *expr)
+{
+	if (monadic_sign(expr) && !expr->declared_type && !expr->inlined_let &&
+		!expr->assignment_test && !expr->assignment_bounds)
+		expr = expr->left;
+	return scalar_has_comparison_null_literal(expr) && !expr->value.comparison_null_type;
+}
+
 static void
 resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 					  Oid graphid, TupleDesc request_result)
@@ -14688,11 +14699,21 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 
 		if (flat_return && expr->kind == GQL_EXPR_COMPOUND && !expr->order_key)
 		{
-			check_contextless_null_sign(expr->compound);
-			if (expr->compound->kind == GQL_SCALAR_CASE && !expr->unit_scalar &&
-				expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
+			GqlScalarExpr *scalar = expr->compound;
+
+			check_contextless_null_sign(scalar);
+			if (!expr->unit_scalar && expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
 				!query->batched_fixed_match && !query->exists_bodies && !query->table_expressions)
-				check_case_null_signs(expr->compound);
+			{
+				if (scalar->kind == GQL_SCALAR_CASE)
+					check_case_null_signs(scalar);
+				else if (scalar->kind == GQL_SCALAR_COMPARE && scalar->comparison == GQL_COMPARE_EQ &&
+						 untyped_equality_null(scalar->left) && untyped_equality_null(scalar->right))
+				{
+					check_contextless_null_sign(scalar->left);
+					check_contextless_null_sign(scalar->right);
+				}
+			}
 		}
 		if (!query->is_select && expr->unit_scalar &&
 			(!use_unit_return_aggregates(query) ||
