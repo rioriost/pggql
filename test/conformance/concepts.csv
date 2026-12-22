@@ -32,7 +32,7 @@ rules,scope,tests,reason
 4.9.3:P1,required,query_minimum/completion,Informational subclass is never the primary result
 4.10.2.3:P1,excluded,,Named procedure calls require GP04
 4.11.4:P1,required,query_semantics/pattern_namespace query_semantics/pattern_elements query_semantics/pattern_machinery,One graph variable per regular identifier within a pattern binding table
-4.11.5:P1,required,query_minimum/values query_semantics/predicates query_semantics/pattern_join query_binding_tables/call_first_exists,Correlated outer singleton references
+4.11.5:P1,required,query_minimum/values query_semantics/predicates query_semantics/pattern_join query_binding_tables/call_first_exists query_minimum/nonlocal_singleton,Non-local singleton reference degree in fixed patterns and correlated child queries
 4.11.5:P2,excluded,,Multiple group references require a quantified path
 4.11.5:P3,excluded,,Selective search prefixes are outside the profile
 4.12.6:P1,required,query_binding_tables/working_types query_type_resolution/type_bases query_binding_tables/site_types,Static base type remains defined for all material values

@@ -6842,5 +6842,49 @@ BEGIN
 END $packed_child_amendment$;
 ROLLBACK;
 
+-- §§4.11.5 and 20.12 SR 11. A missing optional binding keeps
+-- singleton degree. Fixed and packed patterns preserve both kinds of
+-- element reference when a later predicate or nested pattern uses it.
+BEGIN;
+DO $nonlocal_singleton$
+DECLARE
+    route record;
+    probe record;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH nonlocal_singleton ANY');
+    PERFORM gql.request('SESSION SET GRAPH nonlocal_singleton');
+    PERFORM gql.request('INSERT (:Origin {k:1})-[:Link {k:1}]->(:Target {k:1}),(:Origin),
+        (:Other)-[:OtherLink]->(:Target),(:Pad)');
+
+    FOR route IN SELECT * FROM (VALUES
+        (''::text,false),(repeat('MATCH (:Pad) ',129),true)
+    ) inputs(prefix,packed) LOOP
+        FOR probe IN SELECT * FROM (VALUES
+            ('EXISTS { (a)-[r:Link]->(b) }',true),
+            ('EXISTS { MATCH (x)-[t:Link]->(y) WHERE t=r AND y=b RETURN TRUE AS yes }',true),
+            ('EXISTS { MATCH (:Other)-[t:OtherLink]->(y) WHERE t=r OR y=b RETURN TRUE AS yes }',false)
+        ) probes(body,match_present) LOOP
+            q := route.prefix || 'MATCH (a:Origin) OPTIONAL MATCH (a)-[r:Link]->(b:Target) ' ||
+                'RETURN b IS NOT NULL AS present,' || probe.body || ' AS hit';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'nonlocal_singleton')),q;
+            ASSERT pg_temp.fixed_match_packing('nonlocal_singleton',q)=route.packed,q;
+            ASSERT (SELECT count(*)=2 AND count(*) FILTER (WHERE present)=1
+                           AND bool_and(hit IS NOT DISTINCT FROM (present AND probe.match_present))
+                    FROM gql.request(q) t(present boolean,hit boolean)),q;
+        END LOOP;
+
+        q := route.prefix || 'MATCH (a:Origin)-[r:Link {k:a.k}]->' ||
+            '(:Target {k:r.k}) RETURN TRUE AS hit';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'nonlocal_singleton')),q;
+        ASSERT (SELECT count(*)=1 AND bool_and(hit) FROM gql.request(q) t(hit boolean)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.request(replace(q,'{k:r.k}','{k:r.k+1}')) t(hit boolean)),q;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $nonlocal_singleton$;
+ROLLBACK;
+
 DROP EXTENSION pg_gql;
 SELECT 'minimum profile checked';

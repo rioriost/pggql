@@ -389,6 +389,7 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_binding_tables/predicate_order", rules[key].tests.split())
             self.assertIn("query_semantics/match_labels", rules[key].tests.split())
         for key, witness in (("4.15.4:P1", "query_binding_tables/record_width"),
+                             ("4.11.5:P1", "query_minimum/nonlocal_singleton"),
                              ("4.15.4:D14", "query_semantics/pattern_join"),
                              ("4.14.4.2:L1.5", "query_type_resolution/strict_candidates"),
                              ("4.14.4.3:L1.2", "query_type_resolution/strict_candidates"),
