@@ -557,7 +557,9 @@ class InventoryTests(unittest.TestCase):
         for key in ("5.3.2.6:D1", "5.3.2.6:D2"):
             self.assertIn("query_semantics/implicit_syntax", rules[key].tests.split())
             self.assertIn("query_semantics/implicit_names", rules[key].tests.split())
-            self.assertEqual(rules[key].verdict, "partial")
+        self.assertEqual(rules["5.3.2.6:D1"].verdict, "partial")
+        self.assertEqual(rules["5.3.2.6:D2"].verdict, "pass")
+        self.assertIn("query_semantics/implicit_endpoints", rules["5.3.2.6:D2"].tests.split())
         self.assertEqual(rules["20.7:SR2"].verdict, "pass")
         self.assertEqual(rules["16.17:GR1"].verdict, "pass")
         self.assertEqual(rules["19.4:GR1"].verdict, "pass")

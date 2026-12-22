@@ -602,6 +602,7 @@ DECLARE
     b numeric[];
 BEGIN
     FOR pair IN SELECT * FROM (VALUES
+        ('MATCH (n) RETURN 1 AS v','MATCH DIFFERENT EDGES (n) RETURN 1 AS v','G002'),
         ('MATCH (n) RETURN 1 AS v','MATCH REPEATABLE ELEMENTS (n) RETURN 1 AS v','G003'),
         ('MATCH (n) RETURN 1 AS v','MATCH (n) YIELD n RETURN 1 AS v','GQ19'),
         ('MATCH (n) RETURN 1 AS v','MATCH (n) RETURN ALL 1 AS v',NULL),
@@ -640,6 +641,7 @@ DECLARE
     changed text := 'CAST(n.k AS INT)+0 AS k';
     mixed text := 'MATCH (n) LET k=CASE WHEN n.k=2 THEN 1 ELSE TRUE END RETURN ';
     names text[];
+    key_position integer;
 BEGIN
     FOREACH spelling IN ARRAY ARRAY['k','k AS k','ALL k AS k',changed,'DISTINCT '||changed] LOOP
         q := prefix || spelling || ' ORDER BY k';
@@ -670,6 +672,23 @@ BEGIN
     LOOP
         q := mixed || spelling;
         ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) WHERE feature_id IN ('GA04','GA07','GQ14')
+                     ORDER BY feature_id)=names,q;
+    END LOOP;
+
+    -- The nested key sees the aliases supplied by its own RETURN.
+    -- An inherited binding still has its scope even when RETURN * omits it.
+    FOREACH spelling IN ARRAY ARRAY['m','m AS m','*'] LOOP
+        q := 'MATCH (n:P) RETURN EXISTS { MATCH (m:Q) RETURN ' || spelling ||
+             ' ORDER BY m } AS hit';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'patt')),q;
+        ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean)),q;
+
+        q := replace(q,'ORDER BY m','ORDER BY n');
+        key_position := strpos(q,'ORDER BY ') + length('ORDER BY ');
+        names := ARRAY['GA07@' || key_position,'GQ16@' || key_position];
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q)
+                     ORDER BY feature_id)=names,q;
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q,'patt')
                      ORDER BY feature_id)=names,q;
     END LOOP;
 END $implicit_names$;
