@@ -3860,6 +3860,43 @@ BEGIN
     END LOOP;
 END $literal_derivation$;
 
+CREATE FUNCTION pg_temp.case_syntax(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_case_syntax' LANGUAGE C STRICT;
+
+-- §5.2 and §20.7. Compare the parsed branch structure with the XML
+-- derivation and confirm the selected value through the public request.
+DO $case_derivation$
+DECLARE
+    item record;
+    shape text;
+    value boolean;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN CASE WHEN FALSE THEN FALSE WHEN TRUE THEN TRUE ELSE UNKNOWN END AS v$q$, 'CASE WHEN FALSE THEN FALSE WHEN TRUE THEN TRUE ELSE UNKNOWN END', true),
+        ($q$RETURN CASE WHEN FALSE THEN TRUE WHEN UNKNOWN THEN TRUE END AS v$q$, 'CASE WHEN FALSE THEN TRUE WHEN UNKNOWN THEN TRUE END', NULL),
+        ($q$RETURN CASE WHEN FALSE THEN TRUE ELSE NULL END AS v$q$, 'CASE WHEN FALSE THEN TRUE ELSE NULL END', NULL),
+        ($q$RETURN COALESCE(UNKNOWN,FALSE) AS v$q$, 'COALESCE ( UNKNOWN , FALSE )', false),
+        ($q$RETURN COALESCE(NULL,UNKNOWN,TRUE,FALSE) AS v$q$, 'COALESCE ( NULL , UNKNOWN , TRUE , FALSE )', true),
+        ($q$RETURN CASE WHEN TRUE THEN TRUE ELSE END AS v$q$, NULL, NULL),
+        ($q$RETURN COALESCE() AS v$q$, NULL, NULL),
+        ($q$RETURN COALESCE(TRUE) AS v$q$, NULL, NULL),
+        ($q$RETURN COALESCE(TRUE,FALSE,) AS v$q$, NULL, NULL)
+    ) AS cases(src, ast, expected)
+    LOOP
+        BEGIN
+            shape := pg_temp.case_syntax(item.src);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            shape := NULL;
+        END;
+        ASSERT shape IS NOT DISTINCT FROM item.ast, item.src;
+        IF shape IS NOT NULL THEN
+            SELECT v INTO STRICT value FROM gql.request(item.src) t(v boolean);
+            ASSERT value IS NOT DISTINCT FROM item.expected, item.src;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
+        END IF;
+    END LOOP;
+END $case_derivation$;
+
 -- §14.10 SR 4 c). RETURN aliases in compound sort keys have the same
 -- scope as bare aliases. Hidden bindings stay available without DISTINCT.
 DO $compound_return_order$

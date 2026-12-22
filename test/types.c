@@ -817,6 +817,69 @@ parse_test_request(const char *source)
 	return parse_test_request_with_parameters(source, NULL);
 }
 
+static const char *
+case_syntax_literal(const GqlScalarExpr *expr)
+{
+	JsonbValue	value;
+
+	VERIFY(expr && expr->kind == GQL_SCALAR_LITERAL);
+	if (expr->value.boolean_null)
+		return "UNKNOWN";
+	if (untyped_null_literal(expr))
+		return "NULL";
+	VERIFY(expr->value.literal && JsonbExtractScalar(&expr->value.literal->root, &value));
+	VERIFY(value.type == jbvBool);
+	return value.val.boolean ? "TRUE" : "FALSE";
+}
+
+/* Inspect the parsed branches before type resolution or constant folding. */
+PG_FUNCTION_INFO_V1(pg_gql_test_case_syntax);
+
+Datum
+pg_gql_test_case_syntax(PG_FUNCTION_ARGS)
+{
+	const GqlQuery *query = parse_test_request(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	const GqlExpr *projection;
+	const GqlScalarExpr *node;
+	StringInfoData shape;
+
+	VERIFY(list_length(query->projections) == 1);
+	projection = linitial(query->projections);
+	VERIFY(projection->kind == GQL_EXPR_COMPOUND && projection->compound);
+	node = projection->compound;
+	initStringInfo(&shape);
+	if (node->kind == GQL_SCALAR_CASE)
+	{
+		appendStringInfoString(&shape, "CASE");
+		for (;;)
+		{
+			VERIFY(node && node->kind == GQL_SCALAR_CASE);
+			appendStringInfo(&shape, " WHEN %s THEN %s",
+							 case_syntax_literal(node->left), case_syntax_literal(node->right));
+			if (!node->continues_conditional)
+				break;
+			node = node->otherwise;
+		}
+		if (node->otherwise)
+			appendStringInfo(&shape, " ELSE %s", case_syntax_literal(node->otherwise));
+		appendStringInfoString(&shape, " END");
+	}
+	else
+	{
+		appendStringInfoString(&shape, "COALESCE ( ");
+		for (;;)
+		{
+			VERIFY(node && node->kind == GQL_SCALAR_COALESCE);
+			appendStringInfo(&shape, "%s , ", case_syntax_literal(node->left));
+			if (!node->continues_conditional)
+				break;
+			node = node->right;
+		}
+		appendStringInfo(&shape, "%s )", case_syntax_literal(node->right));
+	}
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
+}
+
 /* §14.9. A single physical sort can represent many empty statements.
  * Count their declared result sites, never their output rows. */
 static void

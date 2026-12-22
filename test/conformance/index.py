@@ -207,7 +207,7 @@ def replay_derivation(rules, symbol, derivation):
 
 
 def derive_corpus_program(rules, source):
-    """Return the program decision and the spans of its recognized lexemes."""
+    """Return a program derivation and the spans of its recognized lexemes."""
     scientific_type = "unsigned decimal in scientific notation"
     scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
     words = list(re.finditer(rf"""{scientific}|[A-Za-z_0-9]+|''|""|[()+,{{}}-]""", source))
@@ -239,8 +239,8 @@ def derive_corpus_program(rules, source):
             tokens.append(("token", word.upper() if word.upper() in terminals else "id"))
         else:
             if word not in lexical[symbol]:
-                if not derives_tokens(rules, symbol, [("token", c) for c in word.upper()]):
-                    return False, None
+                if token_derivation(rules, symbol, [("token", c) for c in word.upper()]) is None:
+                    return None, None
                 lexical[symbol].add(word)
             tokens.append(("lexeme", word))
         trace.append(f"{kind}:{match.start()}-{match.end()}")
@@ -249,15 +249,15 @@ def derive_corpus_program(rules, source):
     program = dict(rules)
     for symbol, spellings in lexical.items():
         program[symbol] = [(("lexeme", spelling),) for spelling in sorted(spellings)]
-    return derives_tokens(program, "GQL-program", tokens), " ".join(trace)
+    return token_derivation(program, "GQL-program", tokens), " ".join(trace)
 
 
 def derives(rules, source):
     """Check the lexical productions before deriving a complete program."""
-    return derive_corpus_program(rules, source)[0]
+    return derive_corpus_program(rules, source)[0] is not None
 
 
-def derives_tokens(rules, start_symbol, tokens):
+def token_derivation(rules, start_symbol, tokens):
     """Recognize the tokens and replay one accepted expansion from the chart."""
     chart = [{} for _ in range(len(tokens) + 1)]
     entry = (start_symbol,)
@@ -292,11 +292,18 @@ def derives_tokens(rules, start_symbol, tokens):
                     pending.append(state)
     accepted = chart[-1].get((None, (), 0))
     if accepted is None:
-        return False
+        return None
     _, (root,) = accepted
     if list(replay_derivation(rules, start_symbol, root)) != tokens:
         raise ValueError("leftmost derivation did not reproduce the source tokens")
-    return True
+    return root
+
+
+def case_derivations(node):
+    if node.symbol in {"searched case", "case abbreviation"}:
+        yield node
+    for child in node.children:
+        yield from case_derivations(child)
 
 
 def check_corrections(rules):
@@ -347,8 +354,21 @@ def check_derivations(grammar):
             raise ValueError(f"unexpected XML derivation for {source!r}")
     for source, valid, expected in literal_cases:
         accepted, trace = derive_corpus_program(rules, source)
-        if accepted != (valid == "true") or trace != (None if expected == "NULL" else expected[1:-1]):
+        if (accepted is not None) != (valid == "true") or trace != (None if expected == "NULL" else expected[1:-1]):
             raise ValueError(f"unexpected XML literal derivation or token spans for {source!r}")
+    cases_block = sql.split("DO $case_derivation$", 1)[1].split("END $case_derivation$;", 1)[0]
+    case_cases = re.findall(r"^\s*\(\$q\$(.+?)\$q\$, ('[^']+'|NULL), (?:true|false|NULL)\),?$",
+                            cases_block, re.M)
+    if len({source for source, _ in case_cases}) != 9 or len(case_cases) != 9:
+        raise ValueError("unexpected §5.2 CASE witness count")
+    for source, expected in case_cases:
+        program, _ = derive_corpus_program(rules, source)
+        shape = None
+        if program is not None:
+            (case,) = case_derivations(program)
+            shape = " ".join(word for _, word in replay_derivation(rules, case.symbol, case))
+        if shape != (None if expected == "NULL" else expected[1:-1]):
+            raise ValueError(f"unexpected XML CASE production for {source!r}")
 
 
 def check_descriptions(conditions):
