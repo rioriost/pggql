@@ -153,8 +153,9 @@ under the same identifier. The ledger contains no ISO text.
 
 The index check also compiles the XML productions into a recognition grammar
 and runs an Earley chart over the 43 programs in `grammar_derivation` and the
-8 programs in `literal_derivation`. The second corpus derives decimal integers
-and both empty string spellings from XML before deriving the complete program.
+17 programs in `literal_derivation`. The second corpus derives decimal integers,
+scientific literals and both empty string spellings from XML before deriving
+the complete program.
 Each accepted program supplies an expansion tree. The checker replays its
 leftmost expansions and verifies that their terminal sequence is the source.
 The SQL request tests independently check the same acceptance decisions.

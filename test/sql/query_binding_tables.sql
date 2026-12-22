@@ -3809,29 +3809,41 @@ DECLARE
     value text;
 BEGIN
     FOR item IN SELECT * FROM (VALUES
-        ($q$RETURN 7 AS v$q$, true, 7::numeric, NULL::text),
-        ($q$RETURN 1_2_3 AS v$q$, true, 123, NULL),
-        ($q$RETURN 123 AS v$q$, true, 123, NULL),
-        ($q$RETURN '' AS v$q$, true, NULL, ''),
-        ($q$RETURN "" AS v$q$, true, NULL, ''),
-        ($q$RETURN 1__2 AS v$q$, false, NULL, NULL),
-        ($q$RETURN 12AS v$q$, false, NULL, NULL),
-        ($q$RETURN 1 2 AS v$q$, false, NULL, NULL)
-    ) AS cases(src, valid, number, string)
+        ($q$RETURN 7 AS v$q$, true, 'numeric', '7'),
+        ($q$RETURN 1_2_3 AS v$q$, true, 'numeric', '123'),
+        ($q$RETURN 123 AS v$q$, true, 'numeric', '123'),
+        ($q$RETURN '' AS v$q$, true, 'text', ''),
+        ($q$RETURN "" AS v$q$, true, 'text', ''),
+        ($q$RETURN 7E0 AS v$q$, true, 'float', '7'),
+        ($q$RETURN 1.e-1 AS v$q$, true, 'float', '0.1'),
+        ($q$RETURN .5E+1 AS v$q$, true, 'float', '5'),
+        ($q$RETURN -1_2.5e1 AS v$q$, true, 'float', '-125'),
+        ($q$RETURN 1__2 AS v$q$, false, 'numeric', NULL),
+        ($q$RETURN 12AS v$q$, false, 'numeric', NULL),
+        ($q$RETURN 1 2 AS v$q$, false, 'numeric', NULL),
+        ($q$RETURN 1e AS v$q$, false, 'float', NULL),
+        ($q$RETURN 1e+ AS v$q$, false, 'float', NULL),
+        ($q$RETURN 1 e0 AS v$q$, false, 'float', NULL),
+        ($q$RETURN 1 E 0 AS v$q$, false, 'float', NULL),
+        ($q$RETURN 1 E -1 AS v$q$, false, 'float', NULL)
+    ) AS cases(src, valid, carrier, expected)
     LOOP
         ok := true;
         BEGIN
-            IF item.string IS NULL THEN
-                SELECT v::text INTO STRICT value FROM gql.request(item.src) t(v numeric);
-            ELSE
-                SELECT v INTO STRICT value FROM gql.request(item.src) t(v text);
-            END IF;
+            CASE item.carrier
+                WHEN 'numeric' THEN
+                    SELECT v::text INTO STRICT value FROM gql.request(item.src) t(v numeric);
+                WHEN 'text' THEN
+                    SELECT v INTO STRICT value FROM gql.request(item.src) t(v text);
+                WHEN 'float' THEN
+                    SELECT v::text INTO STRICT value FROM gql.request(item.src) t(v float8);
+            END CASE;
         EXCEPTION WHEN SQLSTATE '42000' THEN
             ok := false;
         END;
         ASSERT ok = item.valid, item.src;
         IF ok THEN
-            ASSERT value IS NOT DISTINCT FROM coalesce(item.number::text, item.string), item.src;
+            ASSERT value IS NOT DISTINCT FROM item.expected, item.src;
             ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
         END IF;
     END LOOP;

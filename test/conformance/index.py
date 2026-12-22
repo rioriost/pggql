@@ -145,6 +145,10 @@ def productions(grammar):
             elif part.tag in ("kw", "terminalsymbol"):
                 seq.append(("token", part.text))
             elif part.tag == "seeTheRules":
+                # The scientific witness is a single ASCII lexeme. Its
+                # chart folds E/e under §21.2 SR9 before replaying this RHS.
+                if lhs == "unsigned decimal in scientific notation" and part is node[-1]:
+                    continue
                 # Opaque lexical predicates have no transitions in this corpus.
                 return
             elif part.tag in ("opt", "group"):
@@ -204,15 +208,22 @@ def replay_derivation(rules, symbol, derivation):
 
 def derives(rules, source):
     """Check the lexical productions before deriving a complete program."""
-    words = re.findall(r"""[A-Za-z_0-9]+|''|""|[(){},]""", source)
+    scientific_type = "unsigned decimal in scientific notation"
+    scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
+    words = re.findall(rf"""{scientific}|[A-Za-z_0-9]+|''|""|[()+,{{}}-]""", source)
     if "".join(words) != re.sub(r"[ \t\n\r]", "", source):
         raise ValueError("unexpected test terminal")
     terminals = {symbol[1] for alternatives in rules.values() for rhs in alternatives
                  for symbol in rhs if isinstance(symbol, tuple)}
     lexical = defaultdict(set)
+    # The program chart must never construct a scientific literal from
+    # separate source lexemes, even when it sees no complete one.
+    lexical[scientific_type] = set()
     tokens = []
     for word in words:
-        if word[0].isdigit():
+        if re.fullmatch(scientific, word):
+            symbol = scientific_type
+        elif word[0].isdigit():
             symbol = "unsigned decimal integer"
         elif word in ("''", '""'):
             symbol = "character string literal"
@@ -220,7 +231,7 @@ def derives(rules, source):
             tokens.append(("token", word.upper() if word.upper() in terminals else "id"))
             continue
         if word not in lexical[symbol]:
-            if not derives_tokens(rules, symbol, [("token", c) for c in word]):
+            if not derives_tokens(rules, symbol, [("token", c) for c in word.upper()]):
                 return False
             lexical[symbol].add(word)
         tokens.append(("lexeme", word))
@@ -310,7 +321,7 @@ def check_derivations(grammar):
         raise ValueError("unexpected §5.2 witness count")
     literals = sql.split("DO $literal_derivation$", 1)[1].split("END $literal_derivation$;", 1)[0]
     literal_cases = re.findall(r"^\s*\(\$q\$(.+?)\$q\$, (true|false), ", literals, re.M)
-    if len({src for src, _ in literal_cases}) != 8 or len(literal_cases) != 8:
+    if len({src for src, _ in literal_cases}) != 17 or len(literal_cases) != 17:
         raise ValueError("unexpected §5.2 literal witness count")
     rules = productions(grammar)
     check_corrections(rules)
