@@ -7394,6 +7394,68 @@ pg_gql_test_shared_exists_projection_sites(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §14.11 SR 11. A fixed reference and a scalar literal keep their
+ * declarations at their lexical RETURN ordinals. */
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_mixed_projection);
+
+Datum
+pg_gql_test_shared_exists_mixed_projection(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		literal = PG_GETARG_BOOL(2);
+	GqlGraphRef working;
+	GqlQuery   *query;
+	List	   *occurrences;
+	List	   *controls;
+	ListCell   *cell;
+	int			present = 0;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+	query = parse_test_request(source);
+	occurrences = case_exists_occurrences(linitial(query->projections));
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	controls = case_exists_occurrences(linitial(fixed_result_query("ctx25", independent)->projections));
+	VERIFY(list_length(occurrences) == 180 && list_length(controls) == 2);
+	VERIFY(((const GqlExpr *) linitial(occurrences))->exists_run);
+	VERIFY(((const GqlExpr *) lsecond(occurrences))->exists_run_member);
+	foreach(cell, occurrences)
+	{
+		int			index = foreach_current_index(cell);
+		const GqlExpr *probe = lfirst(cell);
+		const GqlExpr *control = list_nth(controls, index % 2);
+		const GqlQuery *child = probe->exists_match;
+		const GqlQuerySites *sites = child->sites;
+		const GqlQuerySites *expected = control->exists_match->sites;
+		ListCell   *column;
+		ListCell   *independent_column;
+
+		VERIFY(expected && !control->exists_run && list_length(child->projections) == 2);
+		if (index)
+			VERIFY(((const GqlExpr *) linitial(child->projections))->kind == GQL_EXPR_VARIABLE ||
+				   ((const GqlExpr *) lsecond(child->projections))->kind == GQL_EXPR_VARIABLE);
+		if (!sites)
+			continue;
+		present++;
+		VERIFY(!sites->match_count && gql_linear_sites_match(sites));
+		VERIFY(gql_returns_working_table(&sites->composite));
+		VERIFY(!gql_type_precedence(gql_composite_output_record(child), gql_composite_output_record(control->exists_match)));
+		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
+		VERIFY(list_length(sites->projection.output.preferred) == 2 && list_length(expected->projection.output.preferred) == 2);
+		forboth(column, sites->projection.output.preferred, independent_column, expected->projection.output.preferred)
+		{
+			const GqlTypeField *actual = lfirst(column);
+			const GqlTypeField *wanted = lfirst(independent_column);
+
+			VERIFY(!strcmp(actual->name, wanted->name) && !gql_type_precedence(actual->type, wanted->type));
+		}
+	}
+	VERIFY(present == (literal ? 180 : 1));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §19.4 SR 2. The witness shortcut and each lexical occurrence
  * declare the same private Boolean result as an independently planned child. */
 PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_shorthand_sites);
