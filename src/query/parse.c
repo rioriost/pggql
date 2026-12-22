@@ -12340,6 +12340,8 @@ parse_where_value(GqlParser *parser, GqlValue *literal, bool clause_where, GqlSc
 	if (scalar->kind == GQL_SCALAR_LITERAL && scalar->value.graph_value == NULL && literal != NULL)
 	{
 		*literal = scalar->value;
+		literal->comparison_literal_has_context = scalar->default_null_type || scalar->inlined_let ||
+			scalar->value_subquery || scalar->declared_type || scalar->assignment_test || scalar->assignment_bounds;
 		/* The caller records simple comparison slots only for open properties. */
 		literal->literal_start = NULL;
 		literal->literal_bytes = 0;

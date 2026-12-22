@@ -780,6 +780,7 @@ typedef struct GqlValue
 	bool		bound_isnull;
 	bool		bound_reference;
 	bool		bound_parameter;
+	bool		comparison_literal_has_context;	/* A flattened operand already has its own typing context. */
 	bool		decimal_integer_literal;	/* Parsed as a decimal integer, without a point or exponent. */
 	bool		approximate;
 	bool		boolean_null;

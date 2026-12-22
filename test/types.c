@@ -7455,7 +7455,7 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 	if (scalar && scalar->kind == GQL_SCALAR_CAST && scalar->explicit_cast &&
 		untyped_null_literal(scalar->left))
 	{
-		VERIFY(strcmp(expected, "CAST STRING(12)") == 0);
+		VERIFY(strcmp(expected, "CAST STRING(12)") == 0 || strcmp(expected, "STRING(12)") == 0);
 		VERIFY(scalar->type == TEXTOID && scalar->bounds.kind == GQL_BOUND_LENGTH);
 		VERIFY(scalar->bounds.lower == 0 && scalar->bounds.upper == 12);
 		VERIFY(!scalar->left->value.comparison_null_type);
@@ -7468,7 +7468,7 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 	type = literal->comparison_null_type;
 	if (literal->boolean_null)
 	{
-		VERIFY(strcmp(expected, "UNKNOWN") == 0 && !type);
+		VERIFY((strcmp(expected, "UNKNOWN") == 0 || strcmp(expected, "BOOLEAN") == 0) && !type);
 		return true;
 	}
 	if (!type)
@@ -7483,6 +7483,10 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 	{
 		VERIFY(type->family == GQL_TYPED_STRING && type->bounds.kind == GQL_BOUND_LENGTH);
 		VERIFY(type->bounds.lower == 0 && type->bounds.upper == 12);
+	}
+	else if (strcmp(expected, "STRING") == 0)
+	{
+		VERIFY(type->family == GQL_TYPED_STRING && type->bounds.kind == GQL_BOUND_NONE);
 	}
 	else
 	{

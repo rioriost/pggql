@@ -3701,6 +3701,8 @@ resolve_string_family(GqlScalarExpr *scalar)
 				 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION)));
 }
 
+static void resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr);
+
 static void
 collect_compound_members(const GqlQuery *query, const GqlBindings *bindings, GqlScalarExpr *scalar,
 						 GqlExpr *mapping)
@@ -3777,7 +3779,10 @@ collect_compound_members(const GqlQuery *query, const GqlBindings *bindings, Gql
 	if (scalar->otherwise != NULL)
 		collect_compound_members(query, bindings, scalar->otherwise, mapping);
 	if (bindings->count == 0)
+	{
 		resolve_string_family(scalar);
+		resolve_scalar_comparison_nulls(NULL, scalar);
+	}
 }
 
 static void check_fixed_scalar_operands(const GqlQuery *query, const GqlBindings *bindings,
@@ -6367,14 +6372,15 @@ comparison_null_literal(const GqlValue *literal)
 
 	return untyped_null_literal(&expr) && !literal->bound_parameter &&
 		!literal->bound_isnull && !literal->occurrence_sql &&
-		!literal->byte_string && !literal->graph_value;
+		!literal->comparison_literal_has_context && !literal->byte_string && !literal->graph_value;
 }
 
 static GqlValue *
 scalar_comparison_null(GqlScalarExpr *expr)
 {
 	if (expr->kind != GQL_SCALAR_LITERAL || expr->declared_type || expr->object_family ||
-		expr->inlined_let || expr->value_subquery || expr->assignment_test || expr->assignment_bounds ||
+		expr->default_null_type || expr->inlined_let || expr->value_subquery ||
+		expr->assignment_test || expr->assignment_bounds ||
 		!comparison_null_literal(&expr->value))
 		return NULL;
 	return &expr->value;
@@ -6422,15 +6428,34 @@ comparison_property_type(GqlBindings *bindings, const GqlExpr *expr)
 }
 
 static GqlValueType *
-comparison_scalar_property_type(GqlBindings *bindings, const GqlScalarExpr *expr)
+comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 {
+	Oid			family;
+
 	if (expr->kind == GQL_SCALAR_REFERENCE)
-		return comparison_property_type(bindings, expr->reference);
-	if (expr->kind == GQL_SCALAR_PROPERTY && expr->property_graph != NULL)
+		return bindings ? comparison_property_type(bindings, expr->reference) : NULL;
+	if (expr->kind == GQL_SCALAR_PROPERTY && bindings && expr->property_graph != NULL)
 		return expr->property_graph->typed_properties ? gql_scalar_property_type() :
 			closed_comparison_property(bindings, expr->property_graph,
 									   expr->property_name, expr->property_node);
-	return NULL;
+	/* The literal or CAST supplies a declaration at this comparison site.
+	 * Do not infer a declaration from a bound or folded runtime value. */
+	if (expr->default_null_type || expr->inlined_let || expr->value_subquery || expr->declared_type ||
+		expr->object_family || expr->assignment_test || expr->assignment_bounds)
+		return NULL;
+	if (expr->kind == GQL_SCALAR_LITERAL)
+	{
+		const GqlValue *value = &expr->value;
+
+		if (value->parameter || value->bound_parameter || OidIsValid(value->bound_type) ||
+			value->occurrence_sql || value->session_user || value->comparison_literal_has_context ||
+			untyped_null_literal(expr))
+			return NULL;
+	}
+	else if (expr->kind != GQL_SCALAR_CAST || !expr->explicit_cast)
+		return NULL;
+	family = scalar_builtin_family(expr);
+	return family == BOOLOID || family == TEXTOID ? expression_descriptor(expr) : NULL;
 }
 
 static void
@@ -6477,7 +6502,7 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	{
 		/* Use the original selector. The WHEN placeholder is a runtime
 		 * slot, and one arm cannot type a shared NULL selector. */
-		type = comparison_scalar_property_type(bindings, expr->left);
+		type = comparison_context_type(bindings, expr->left);
 		if (type)
 		{
 			type = gql_type_variant(type, true);
@@ -6500,7 +6525,7 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	literal = left ? left : right;
 	if (!literal)
 		return;
-	type = comparison_scalar_property_type(bindings, left ? expr->right : expr->left);
+	type = comparison_context_type(bindings, left ? expr->right : expr->left);
 	if (type)
 		literal->comparison_null_type = gql_type_variant(type, true);
 }

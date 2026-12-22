@@ -5090,6 +5090,13 @@ BEGIN
         ('comparison_null_open','NULL = (NULL)','BOOLEAN',2),
         ('comparison_null_open','n.word = UNKNOWN','UNKNOWN',1),
         ('comparison_null_open','n.word = CAST(NULL AS STRING(12))','CAST STRING(12)',1),
+        ('comparison_null_open','TRUE = (NULL)','BOOLEAN',1),
+        ('comparison_null_open','NULL <> FALSE','BOOLEAN',1),
+        ('comparison_null_open','(NULL) = UNKNOWN','BOOLEAN',2),
+        ('comparison_null_open',$q$'ant' = NULL$q$,'STRING',1),
+        ('comparison_null_open',$q$(NULL) < 'ant'$q$,'STRING',1),
+        ('comparison_null_open','CAST(NULL AS STRING(12)) = (NULL)','STRING(12)',2),
+        ('comparison_null_open','(NULL) <> (CAST(NULL AS STRING(12)))','STRING(12)',2),
         ('comparison_null_closed','n.other = NULL','',0),
         ('comparison_null_closed','n.missing = NULL','',0)
     ) cases(graph,comparison,declared,checked) LOOP
@@ -5108,6 +5115,8 @@ BEGIN
     FOR fixture IN SELECT * FROM (VALUES
         ('comparison_null_open','CASE n.word WHEN NULL THEN TRUE ELSE FALSE END','IV011',1),
         ('comparison_null_closed','CASE n.word WHEN = (NULL) THEN TRUE ELSE FALSE END','STRING(12)',1),
+        ('comparison_null_open','CASE UNKNOWN WHEN NULL THEN TRUE ELSE FALSE END','BOOLEAN',2),
+        ('comparison_null_open','CASE CAST(NULL AS STRING(12)) WHEN = (NULL) THEN TRUE ELSE FALSE END','STRING(12)',2),
         ('comparison_null_open','CASE NULL WHEN n.word THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END','',0)
     ) cases(graph,comparison,declared,checked) LOOP
         q := 'MATCH (n:Probe) RETURN '||fixture.comparison||' AS v';
@@ -5117,6 +5126,19 @@ BEGIN
         ASSERT pg_temp.check_comparison_null_sites(fixture.graph,q,fixture.declared,fixture.checked),q;
         ASSERT NOT EXISTS (SELECT FROM gql.request('USE '||fixture.graph||' '||q) t(v boolean)),q;
     END LOOP;
+
+    q := 'RETURN (NULL) = CAST(NULL AS STRING(12)) AS v';
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING(12)',2),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+    q := 'RETURN NULL = (NULL) AS v';
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'BOOLEAN',2),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+    q := $q$RETURN LET word = 'ant' IN word = (NULL) END AS v$q$;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'',0),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+    q := $q$MATCH (n:Probe) WHERE (NULL) = (LET word = 'ant' IN word END) RETURN TRUE AS v$q$;
+    ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'',0),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request('USE comparison_null_open '||q) t(v boolean)),q;
 END $comparison_null_sites$;
 ROLLBACK;
 
