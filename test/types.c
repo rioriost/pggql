@@ -7395,6 +7395,10 @@ pg_gql_test_shared_exists_shorthand_sites(PG_FUNCTION_ARGS)
 		VERIFY(gql_linear_sites_match(sites) && gql_returns_working_table(&sites->composite));
 		VERIFY(!gql_type_precedence(sites->match.output.record, expected->match.output.record));
 		VERIFY(!gql_type_precedence(sites->match.output.table, expected->match.output.table));
+		VERIFY(!gql_type_precedence(sites->projection.input.record, expected->projection.input.record));
+		VERIFY(!gql_type_precedence(sites->projection.input.table, expected->projection.input.table));
+		VERIFY(sites->composite.output.record == sites->composite.input.record);
+		VERIFY(!gql_type_precedence(sites->composite.output.record, expected->composite.output.record));
 		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
 		VERIFY(list_length(sites->composite.result->element->fields) == 1);
 		field = linitial(sites->composite.result->element->fields);

@@ -2864,6 +2864,34 @@ BEGIN
         END LOOP;
     END LOOP;
 END $shared_exists_shorthand_sites$;
+
+-- §§14.1 SR 2, 14.4 SR 5 and 19.4 SR 2. Each required shorthand
+-- refines the inherited NODE and declares its own Boolean result.
+DO $shared_exists_inherited_shorthand_sites$
+DECLARE
+    form text;
+    p record;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    FOREACH form IN ARRAY ARRAY['EXISTS { (host:N) }','EXISTS ((host))'] LOOP
+        arms := format('WHEN %s THEN FALSE WHEN %s THEN TRUE ',form,form);
+        FOR p IN SELECT * FROM (VALUES
+            ('MATCH (host:N) ',2,false),
+            ('OPTIONAL MATCH (host:N) ',2,false),
+            ('OPTIONAL MATCH (host:Missing) ',1,true),
+            ('MATCH (host:Missing) ',0,false)
+        ) AS i(prefix,rows,expected) LOOP
+            q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+            control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.check_shared_exists_shorthand_sites(q,control,true,false),form || ' ' || p.prefix;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=p.expected)=count(*)
+                    FROM gql.request(q) t(v boolean)),form || ' ' || p.prefix;
+        END LOOP;
+    END LOOP;
+END $shared_exists_inherited_shorthand_sites$;
 ROLLBACK;
 
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean

@@ -43972,8 +43972,7 @@ exists_unit_heading(const GqlQuery *child, const GqlWorkingTypes *input)
 }
 
 static const GqlPattern *
-exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *record,
-								bool allow_inherited_node)
+exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *record)
 {
 	const GqlPattern *pattern;
 	const GqlEdgePattern *edge;
@@ -43994,8 +43993,7 @@ exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *recor
 		const GqlNodePattern *node = &pattern->nodes[i];
 
 		if (node->aliases || node->predicate ||
-			((pattern->nedges != 0 || !allow_inherited_node) &&
-			 node->name && gql_closed_field_type(record, node->name)))
+			(pattern->nedges != 0 && node->name && gql_closed_field_type(record, node->name)))
 			return NULL;
 	}
 	if (pattern->nedges == 0)
@@ -44013,7 +44011,7 @@ exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *recor
 }
 
 static bool
-exists_same_local_match_shape(const GqlPattern *pattern, const GqlPattern *model)
+exists_same_match_shape(const GqlPattern *pattern, const GqlPattern *model)
 {
 	if (pattern->nedges != model->nedges ||
 		(pattern->nodes[0].name == NULL) != (model->nodes[0].name == NULL))
@@ -44058,10 +44056,10 @@ exists_occurrence_element_family(const GqlQuery *child, const GqlQuery *represen
 	if (!exists_occurrence_return(child) || list_length(child->projections) != 1 ||
 		child->optional_match != representative->optional_match)
 		return 0;
-	pattern = exists_occurrence_match_pattern(child, input->record, true);
-	model = exists_occurrence_match_pattern(representative, input->record, true);
+	pattern = exists_occurrence_match_pattern(child, input->record);
+	model = exists_occurrence_match_pattern(representative, input->record);
 	if (!pattern || !model || pattern->graph || model->graph != &representative->working_graph ||
-		!exists_same_local_match_shape(pattern, model))
+		!exists_same_match_shape(pattern, model))
 		return 0;
 	item = linitial(child->projections);
 	if (item->kind != GQL_EXPR_VARIABLE || !item->variable || !item->alias ||
@@ -44103,16 +44101,29 @@ exists_occurrence_shorthand(const GqlQuery *child, const GqlQuery *representativ
 	const GqlValueType *record = representative->program_input.record;
 	const GqlPattern *pattern;
 	const GqlPattern *model;
+	const GqlValueType *fixed;
+	const char *name;
+	const char *model_name;
 
 	if (!child->exists_graph_pattern || !representative->exists_graph_pattern ||
 		!representative->implicit_exists_result || child->implicit_exists_result ||
 		child->projections || child->optional_match || representative->optional_match ||
 		!exists_occurrence_scope(child))
 		return false;
-	pattern = exists_occurrence_match_pattern(child, record, false);
-	model = exists_occurrence_match_pattern(representative, record, false);
-	return pattern && model && !pattern->graph && model->graph == &representative->working_graph &&
-		exists_same_local_match_shape(pattern, model);
+	pattern = exists_occurrence_match_pattern(child, record);
+	model = exists_occurrence_match_pattern(representative, record);
+	if (!pattern || !model || pattern->graph || model->graph != &representative->working_graph ||
+		!exists_same_match_shape(pattern, model))
+		return false;
+	name = pattern->nodes[0].name;
+	if (pattern->nedges != 0 || !name)
+		return true;
+	/* §14.4 SR 5. An inherited singleton is fixed in both bodies
+	 * and gets its refined declaration from its own MATCH. */
+	model_name = model->nodes[0].name;
+	fixed = gql_closed_field_type(record, name);
+	return fixed ? fixed->family == GQL_TYPED_NODE && same_name(name, model_name) :
+		!gql_closed_field_type(record, model_name);
 }
 
 static void
