@@ -2787,6 +2787,93 @@ BEGIN
 END $aggregate_choice_predicate$;
 ROLLBACK;
 
+-- §§20.7 SR 1 and SR 5, 20.21 SR 3 and 21.2 SR 67. An ordinary
+-- set function takes the choice result declaration before evaluating rows.
+BEGIN;
+CREATE FUNCTION pg_temp.check_aggregate_choice_heading(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
+DO $aggregate_choice_result_null$
+DECLARE
+    fixture record;
+    aggr record;
+    control record;
+    arg text;
+    q text;
+    detail text;
+    agrees boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH aggregate_choice_result_probe ANY');
+    PERFORM gql.request('SESSION SET GRAPH aggregate_choice_result_probe');
+    PERFORM gql.request('INSERT (:Probe)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (p:Probe) ',1),('MATCH (p:Absent) ',0)
+    ) AS inputs(prefix,row_count) LOOP
+        FOR aggr IN SELECT * FROM (VALUES
+            ('COUNT','bigint','bigint'),('MIN','numeric','boolean'),('MAX','numeric','boolean'),
+            ('SUM','numeric',NULL),('AVG','numeric',NULL)
+        ) AS aggregates(name,carrier,bare_carrier) LOOP
+            FOREACH arg IN ARRAY ARRAY[
+                'CASE WHEN TRUE THEN -NULL ELSE NULL END',
+                'CASE TRUE WHEN TRUE THEN +(NULL) ELSE NULL END',
+                'CASE WHEN TRUE THEN (NULL) WHEN TRUE THEN -NULL END',
+                'COALESCE(NULL,+(NULL))','COALESCE(NULL,NULL,-NULL)',
+                'NULLIF(-NULL,1)','NULLIF(+(NULL),1e0)',
+                'CASE WHEN (-NULL)=1 THEN NULL ELSE -NULL END',
+                'CASE WHEN TRUE THEN -UNKNOWN ELSE NULL END'
+            ] LOOP
+                q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,arg);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                    AND NOT EXISTS (SELECT FROM gql.flag(q,'aggregate_choice_result_probe')),q;
+                BEGIN
+                    EXECUTE format('SELECT v FROM gql.request($1) t(v %s)',aggr.carrier) USING q;
+                    RAISE EXCEPTION 'accepted an untyped signed aggregate choice result in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                        AND detail = 'Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+            FOR control IN SELECT * FROM (VALUES
+                ('CASE WHEN TRUE THEN -NULL ELSE 1 END',aggr.carrier,'EXACT NUMERIC DATA',NULL,ARRAY[]::text[]),
+                ('CASE WHEN TRUE THEN -CAST(NULL AS INTEGER) ELSE NULL END',aggr.carrier,'EXACT NUMERIC DATA',NULL,ARRAY['GA05']),
+                ('COALESCE(NULL,NULL)',aggr.bare_carrier,'BOOLEAN DATA',NULL,ARRAY[]::text[]),
+                ('COALESCE(1,+(NULL))',aggr.carrier,'EXACT NUMERIC DATA','1',ARRAY[]::text[]),
+                ('NULLIF(1,+CAST(NULL AS INTEGER))',aggr.carrier,'EXACT NUMERIC DATA','1',ARRAY['GA05']),
+                ('COALESCE(NULLIF(-NULL,1),2)',aggr.carrier,'EXACT NUMERIC DATA','2',ARRAY[]::text[])
+            ) AS controls(operand,carrier,base,result,flags) LOOP
+                q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,control.operand);
+                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
+                    AND ARRAY(SELECT feature_id FROM gql.flag(q,'aggregate_choice_result_probe')
+                              ORDER BY feature_id) = control.flags,q;
+                IF control.carrier IS NULL THEN
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(v numeric);
+                        RAISE EXCEPTION 'accepted an untyped aggregate choice result in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT detail = 'Status: error: syntax error or access rule violation',q;
+                    END;
+                    CONTINUE;
+                END IF;
+                IF fixture.prefix='' THEN
+                    ASSERT pg_temp.check_aggregate_choice_heading(q,
+                        CASE WHEN aggr.name='COUNT' THEN 'EXACT NUMERIC DATA' ELSE control.base END,
+                        aggr.name<>'COUNT'),q;
+                END IF;
+                EXECUTE format('SELECT count(*)=$2 AND min(v::text)::numeric IS NOT DISTINCT FROM $3
+                    FROM gql.request($1) t(v %s)',control.carrier) INTO STRICT agrees
+                    USING q,fixture.row_count,CASE
+                        WHEN fixture.row_count=0 THEN NULL
+                        WHEN aggr.name='COUNT' THEN (control.result IS NOT NULL)::integer::numeric
+                        ELSE control.result::numeric END;
+                ASSERT agrees,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+END $aggregate_choice_result_null$;
+ROLLBACK;
+
 -- §§19.5 and 19.7. Test predicate suffixes in projections, abbreviated
 -- simple CASE operands and WHERE including three-valued negation.
 BEGIN;

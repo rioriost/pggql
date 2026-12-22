@@ -14763,7 +14763,7 @@ check_nested_choice_null_signs(GqlScalarExpr *expr)
 /* §20.7 SR 5 combines the declared result expressions. None of
  * these result arms can establish a numeric declaration for a sign. */
 static void
-check_choice_result_null_signs(const GqlScalarExpr *expr)
+check_choice_result_null_signs(const GqlScalarExpr *expr, bool check_child_predicates)
 {
 	GqlScalarExpr *signed_result = NULL;
 	List	   *results;
@@ -14772,8 +14772,11 @@ check_choice_result_null_signs(const GqlScalarExpr *expr)
 	if (!comparison_inference_source(expr) || expr->coalesce_removed_null)
 		return;
 	results = choice_results(expr);
-	foreach(cell, results)
-		check_nested_choice_null_signs(lfirst(cell));
+	if (check_child_predicates)
+	{
+		foreach(cell, results)
+			check_nested_choice_null_signs(lfirst(cell));
+	}
 	foreach(cell, results)
 	{
 		GqlScalarExpr *result = lfirst(cell);
@@ -14797,7 +14800,7 @@ check_choice_result_null_signs(const GqlScalarExpr *expr)
  * take a type from equality. Check its primary without annotating the
  * shared syntax node used by the comparison. */
 static void
-check_projected_nullif_null_signs(GqlScalarExpr *expr)
+check_contextless_nullif_null_signs(GqlScalarExpr *expr)
 {
 	const GqlScalarExpr *first = expr->left;
 	GqlScalarExpr primary;
@@ -14811,17 +14814,20 @@ check_projected_nullif_null_signs(GqlScalarExpr *expr)
 		check_arithmetic_operand(&primary);
 }
 
-/* An operand retains the local predicate contexts of its choices. */
+/* Neither fixed input ordering nor a direct unit aggregate supplies
+ * a type to otherwise untyped choice result arms. */
 static void
 check_scalar_operand_null_signs(GqlScalarExpr *operand)
 {
 	if (monadic_sign(operand))
 		check_contextless_null_sign(operand);
-	/* NULLIF's implicit equality keeps its own operand context. */
 	else if (operand->kind == GQL_SCALAR_NULLIF && !operand->inlined_let && !operand->value_subquery)
-		check_comparison_null_signs(GQL_COMPARE_EQ, operand->left, operand->right, NULL);
-	else
+		check_contextless_nullif_null_signs(operand);
+	else if (is_choice(operand))
+	{
 		check_nested_choice_null_signs(operand);
+		check_choice_result_null_signs(operand, false);
+	}
 }
 
 /* §20.9 SR 6–8 use the operand's declaration. Neither a
@@ -14895,10 +14901,10 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 						check_case_null_signs(scalar);
 					else if (scalar->kind == GQL_SCALAR_COALESCE)
 						check_coalesce_null_signs(scalar);
-					check_choice_result_null_signs(scalar);
+					check_choice_result_null_signs(scalar, true);
 				}
 				else if (scalar->kind == GQL_SCALAR_NULLIF)
-					check_projected_nullif_null_signs(scalar);
+					check_contextless_nullif_null_signs(scalar);
 				else if (scalar_is_arithmetic(scalar) && scalar->right && !scalar->arithmetic_steps &&
 						 !scalar->arithmetic_op_sql && !scalar->arithmetic_program_sql)
 				{
