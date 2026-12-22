@@ -5881,8 +5881,13 @@ BEGIN
                       ROW('q',gql.pack_null_parameter(fixture.carrier))::gql.parameter];
         FOR choice IN VALUES
             ('COALESCE($p,$q)',TRUE),
+            ('COALESCE(NULL,$p)',TRUE),
+            ('COALESCE($p,(NULL))',TRUE),
+            ('COALESCE('||repeat('(NULL),',520)||'$p,$p)',TRUE),
             ('CASE WHEN $p IS NOT NULL THEN $p ELSE $q END',TRUE),
             ('CASE FALSE WHEN TRUE THEN $q ELSE $p END',TRUE),
+            ('CASE WHEN TRUE THEN NULL ELSE $p END',FALSE),
+            ('CASE WHEN (NULL) IS NOT NULL THEN (NULL) ELSE $p END',TRUE),
             ('CASE WHEN FALSE THEN $p END',FALSE),
             ('NULLIF($p,$p)',FALSE),
             ('NULLIF($p,$q)',TRUE),

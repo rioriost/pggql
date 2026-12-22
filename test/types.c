@@ -3495,8 +3495,13 @@ check_reference_parameter_choices(void)
 		{"COALESCE($p,$q)", true},
 		{"COALESCE($q,$p)", true},
 		{"COALESCE($q,$q)", true},
+		{"COALESCE(NULL,$p)", true},
+		{"COALESCE($p,(NULL),$p)", true},
+		{"COALESCE($p,NULL)", true},
 		{"CASE WHEN TRUE THEN $p ELSE $p END", false},
 		{"CASE FALSE WHEN TRUE THEN $q ELSE $p END", true},
+		{"CASE FALSE WHEN TRUE THEN NULL ELSE $p END", true},
+		{"CASE WHEN TRUE THEN $p ELSE (NULL) END", true},
 		{"CASE WHEN FALSE THEN $p END", true},
 		{"NULLIF($p,$q)", true},
 		{"NULLIF($p,$p)", true},
@@ -3566,6 +3571,36 @@ check_reference_parameter_choices(void)
 			const GqlValueType *inner = comparison->compound->right->left->value.comparison_null_type;
 
 			VERIFY(inner && inner->family == family && inner->nullable);
+		}
+		/* Both expressions compact away a NULL. Only the first has a
+		 * written literal at every removed position. */
+		for (int tagless = 0; tagless < 2; tagless++)
+		{
+			StringInfoData peer;
+			GqlQuery   *query;
+			const GqlExpr *output;
+			const GqlValueType *context;
+
+			initStringInfo(&peer);
+			appendStringInfo(&peer, "COALESCE(%s,", tagless ? "$untagged" : "(NULL)");
+			for (int i = 0; i < 520; i++)
+				appendStringInfoString(&peer, "NULL,");
+			appendStringInfoString(&peer, "$p,$p)");
+			query = gql_parse_query(psprintf("RETURN %1$s AS v, (NULL) = (%1$s) AS c", peer.data),
+									NULL, parameters, &root);
+			VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+			output = linitial(query->projections);
+			VERIFY(output->compound->coalesce_removed_null);
+			VERIFY(output->compound->coalesce_removed_unresolved_null == (tagless != 0));
+			comparison = lsecond(query->projections);
+			context = comparison->compound->left->value.comparison_null_type;
+			if (tagless)
+				VERIFY(!context);
+			else
+			{
+				checked_result_field(query, "v", family, true, -1);
+				VERIFY(context && context->family == family && context->nullable);
+			}
 		}
 	}
 }

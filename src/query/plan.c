@@ -5536,63 +5536,70 @@ choice_results(const GqlScalarExpr *expr)
 
 /* §§20.4 and 20.7. Combine the declarations supplied by reference
  * parameters in the result arms, including arms which will not run. */
-static bool
-collect_bound_reference_result(const GqlScalarExpr *expr, Oid *carrier, bool *nullable)
+static Oid
+bound_reference_result_carrier(const GqlScalarExpr *expr, bool *nullable)
 {
-	if (expr == NULL)
-	{
-		*nullable = true;		/* Implicit ELSE. */
-		return true;
-	}
 	check_stack_depth();
 	if (expr->inlined_let || expr->value_subquery || expr->declared_type ||
-		expr->assignment_test || expr->assignment_bounds || expr->coalesce_removed_null)
-		return false;
+		expr->assignment_test || expr->assignment_bounds ||
+		expr->coalesce_removed_unresolved_null)
+		return InvalidOid;
 	if (expr->kind == GQL_SCALAR_LITERAL)
 	{
 		const GqlValue *value = &expr->value;
-		Oid			type;
 
 		if (!value->bound_parameter || !value->bound_reference || value->occurrence_sql != NULL)
-			return false;
-		type = element_reference_type(value->bound_type);
-		if (!OidIsValid(type) || (OidIsValid(*carrier) && *carrier != type))
-			return false;
-		*carrier = type;
+			return InvalidOid;
 		*nullable |= value->bound_isnull;
-		return true;
+		return element_reference_type(value->bound_type);
 	}
 	if (expr->kind == GQL_SCALAR_NULLIF)
 	{
 		*nullable = true;
-		return collect_bound_reference_result(expr->left, carrier, nullable);
+		return bound_reference_result_carrier(expr->left, nullable);
 	}
 	if (is_choice(expr))
 	{
 		List	   *arms = choice_results(expr);
 		ListCell   *cell;
-		bool		known;
+		Oid			carrier = InvalidOid;
 
+		*nullable |= expr->coalesce_removed_null;
 		foreach(cell, arms)
 		{
-			if (!collect_bound_reference_result(lfirst(cell), carrier, nullable))
+			const GqlScalarExpr *arm = lfirst(cell);
+			Oid			type;
+
+			/* A result NULL can take the declaration from sibling arms.
+			 * A tagless parameter has no PVT from which to derive one. */
+			if (arm == NULL || scalar_has_comparison_null_literal(arm))
+			{
+				*nullable = true;
+				continue;
+			}
+			type = bound_reference_result_carrier(arm, nullable);
+			if (!OidIsValid(type) || (OidIsValid(carrier) && carrier != type))
 				break;
+			carrier = type;
 		}
-		known = cell == NULL;
+		if (cell != NULL)
+			carrier = InvalidOid;
 		list_free(arms);
-		return known;
+		return carrier;
 	}
-	return false;
+	return InvalidOid;
 }
 
 static GqlValueType *
 bound_reference_choice_type(const GqlScalarExpr *expr)
 {
-	Oid			carrier = InvalidOid;
+	Oid			carrier;
 	bool		nullable = false;
 
-	if (!conditional_operand(expr) || !expr->request_semantics ||
-		!collect_bound_reference_result(expr, &carrier, &nullable) || !OidIsValid(carrier))
+	if (!conditional_operand(expr) || !expr->request_semantics)
+		return NULL;
+	carrier = bound_reference_result_carrier(expr, &nullable);
+	if (!OidIsValid(carrier))
 		return NULL;
 	return gql_value_type(carrier == gql_type_oid("node_reference") ? GQL_TYPED_NODE : GQL_TYPED_EDGE,
 						  nullable);
@@ -12285,6 +12292,7 @@ equivalent_scalar_expr(const GqlScalarExpr *left, const GqlScalarExpr *right)
 		left->concat_rhs_count != right->concat_rhs_count ||
 		left->captured_lazy_rhs != right->captured_lazy_rhs ||
 		left->coalesce_removed_null != right->coalesce_removed_null ||
+		left->coalesce_removed_unresolved_null != right->coalesce_removed_unresolved_null ||
 		left->continues_conditional != right->continues_conditional)
 		return false;
 	if (!same_scalar_steps(left->arithmetic_steps, right->arithmetic_steps) ||
@@ -12331,7 +12339,9 @@ equivalent_scalar_expr(const GqlScalarExpr *left, const GqlScalarExpr *right)
 				memcmp(VARDATA(a), VARDATA(b), VARSIZE(a) - VARHDRSZ) == 0;
 		}
 		if (left->value.literal == NULL || right->value.literal == NULL)
-			return left->value.literal == right->value.literal;
+			return left->value.literal == right->value.literal &&
+				(!left->request_semantics ||
+				 scalar_has_comparison_null_literal(left) == scalar_has_comparison_null_literal(right));
 		/* JSONB equality ignores an exact number's declared scale. */
 		return compareJsonbContainers(&left->value.literal->root, &right->value.literal->root) == 0 &&
 			(!left->request_semantics || scalar_exact_scale(left) == scalar_exact_scale(right));
@@ -13725,11 +13735,14 @@ compact_coalesce_args(GqlScalarExpr *root)
 	for (GqlScalarExpr *arm = root; ; arm = arm->right)
 	{
 		GqlScalarExpr *arg = arm->left;
+		bool		is_null;
 
 		arg_terms += compact_return_conditionals(arg);
-		if (untyped_null_literal(arg) || same_stable_scalar(last != NULL ? last->left : NULL, arg))
+		is_null = untyped_null_literal(arg);
+		if (is_null || same_stable_scalar(last != NULL ? last->left : NULL, arg))
 		{
-			root->coalesce_removed_null |= untyped_null_literal(arg);
+			root->coalesce_removed_null |= is_null;
+			root->coalesce_removed_unresolved_null |= is_null && !scalar_has_comparison_null_literal(arg);
 			removed += 2;		/* An argument and its COALESCE link. */
 		}
 		else if (last == NULL)

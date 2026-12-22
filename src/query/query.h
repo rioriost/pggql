@@ -1279,6 +1279,7 @@ typedef struct GqlScalarExpr
 	GqlValueType *union_targets;	/* §22.18 SR 6, before adding dynamic arms. */
 	int			coalesce_prefix;	/* Arguments outside the final static combination. */
 	bool		coalesce_removed_null;	/* A compacted argument still contributes to typing. */
+	bool		coalesce_removed_unresolved_null; /* A removed NULL lacked a source declaration. */
 	bool		property_node;
 	uint8		choice_carriers;	/* JSONB and result arms requiring a scalar frame. */
 	bool		captured_lazy_rhs;
