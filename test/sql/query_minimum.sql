@@ -5137,38 +5137,57 @@ BEGIN
     -- just like successive WHEN clauses. Compare declarations before using ID085.
     FOR fixture IN SELECT * FROM (VALUES
         ('CASE NULL WHEN TRUE, FALSE THEN TRUE WHEN UNKNOWN THEN TRUE WHEN NULL THEN TRUE ELSE FALSE END',
-         'BOOLEAN',3),
+         'BOOLEAN',3,FALSE),
         ($q$CASE NULL WHEN 'ant' THEN TRUE WHEN = 'bat' THEN TRUE ELSE FALSE END$q$,
-         'STRING',1),
+         'STRING',1,FALSE),
         ($q$CASE NULL WHEN CAST(NULL AS STRING(12)), CAST('bat' AS STRING(12)) THEN TRUE
                   WHEN = (NULL) THEN TRUE ELSE FALSE END$q$,
-         'STRING(12)',3),
+         'STRING(12)',3,FALSE),
         ('CASE NULL WHEN NULL, = (NULL) THEN TRUE WHEN NULL THEN TRUE ELSE FALSE END',
-         'BOOLEAN',4),
+         'BOOLEAN',4,FALSE),
         ($q$CASE NULL WHEN TRUE THEN TRUE WHEN 'ant' THEN TRUE ELSE FALSE END$q$,
-         '',0),
+         '',0,FALSE),
         ($q$CASE NULL WHEN NULL, 'ant' THEN TRUE WHEN TRUE THEN TRUE ELSE FALSE END$q$,
-         '',0),
+         '',0,FALSE),
         ($q$CASE NULL WHEN TRUE, 'ant' THEN TRUE WHEN FALSE THEN TRUE ELSE FALSE END$q$,
-         '',0),
+         '',0,FALSE),
         ($q$CASE NULL WHEN CAST('ant' AS STRING(12)) THEN TRUE WHEN CAST('bat' AS STRING(8)) THEN TRUE
                   WHEN = (NULL) THEN TRUE ELSE FALSE END$q$,
-         '',0),
+         '',0,FALSE),
         ('CASE UNKNOWN WHEN TRUE THEN TRUE WHEN NULL THEN TRUE ELSE FALSE END',
-         'BOOLEAN',2),
+         'BOOLEAN',2,FALSE),
         ($q$CASE CAST(NULL AS STRING(12)) WHEN CAST('bat' AS STRING(8)) THEN TRUE
                   WHEN = (NULL) THEN TRUE ELSE FALSE END$q$,
-         'STRING(12)',2)
-    ) cases(comparison,declared,checked) LOOP
+         'STRING(12)',2,FALSE),
+        -- §19.5 supplies no type constraint. A later comparison still supplies context.
+        ('CASE NULL WHEN IS NULL THEN TRUE ELSE FALSE END',
+         'BOOLEAN',1,TRUE),
+        ('CASE NULL WHEN IS NOT NULL THEN TRUE ELSE FALSE END',
+         'BOOLEAN',1,FALSE),
+        ('CASE NULL WHEN IS NOT NULL, = (NULL) THEN FALSE WHEN IS NULL THEN TRUE ELSE FALSE END',
+         'BOOLEAN',2,TRUE),
+        ('CASE NULL WHEN TRUE, IS NULL THEN TRUE WHEN UNKNOWN THEN FALSE ELSE FALSE END',
+         'BOOLEAN',2,TRUE),
+        ($q$CASE NULL WHEN IS NULL THEN TRUE WHEN CAST('bat' AS STRING(12)) THEN FALSE
+                  WHEN = (NULL) THEN FALSE ELSE FALSE END$q$,
+         'STRING(12)',2,TRUE),
+        ($q$CASE NULL WHEN IS NULL THEN TRUE WHEN TRUE THEN FALSE WHEN 'ant' THEN FALSE ELSE FALSE END$q$,
+         '',0,TRUE),
+        ('CASE UNKNOWN WHEN IS NOT NULL THEN FALSE WHEN IS NULL THEN TRUE ELSE FALSE END',
+         'BOOLEAN',1,TRUE),
+        ('CASE CAST(NULL AS STRING(12)) WHEN IS NULL THEN TRUE WHEN = (NULL) THEN FALSE ELSE FALSE END',
+         'STRING(12)',2,TRUE)
+    ) cases(comparison,declared,checked,result) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN %s AS v',
                                         'MATCH (n:Probe) RETURN %s AS v',
                                         'MATCH (n:Probe) WHERE %s RETURN TRUE AS v'] LOOP
             q := format(pattern,fixture.comparison);
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,fixture.checked),q;
             IF pattern LIKE '% WHERE %' THEN
-                ASSERT NOT EXISTS (SELECT FROM gql.request('USE comparison_null_open '||q) t(v boolean)),q;
+                ASSERT (SELECT count(*) = CASE WHEN fixture.result THEN 1 ELSE 0 END
+                        FROM gql.request('USE comparison_null_open '||q) t(v boolean)),q;
             ELSE
-                ASSERT (SELECT v IS FALSE FROM gql.request('USE comparison_null_open '||q) t(v boolean)),q;
+                ASSERT (SELECT v = fixture.result FROM gql.request('USE comparison_null_open '||q) t(v boolean)),q;
             END IF;
         END LOOP;
     END LOOP;

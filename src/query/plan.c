@@ -6482,6 +6482,10 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 	if (test->kind == GQL_SCALAR_OR)
 		return collect_when_null_context(bindings, test->left, type) &&
 			collect_when_null_context(bindings, test->right, type);
+	/* §19.5 tests the value without constraining the selector's type. */
+	if (test->kind == GQL_SCALAR_IS_TEST)
+		return test->left->kind == GQL_SCALAR_CASE_OPERAND &&
+			(test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL);
 	if (test->kind != GQL_SCALAR_COMPARE || test->left->kind != GQL_SCALAR_CASE_OPERAND)
 		return false;
 	if (scalar_comparison_null(test->right))
@@ -6536,7 +6540,7 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 				 arm = arm->continues_conditional ? arm->otherwise : NULL)
 				if (!collect_when_null_context(bindings, arm->left, &type))
 					return;
-			/* If all peers are bare NULL, there is no context (ID085). */
+			/* No comparison supplies a declaration. Use ID085. */
 			if (!type)
 				type = gql_null_static_type();
 			literal->comparison_null_type = type;
