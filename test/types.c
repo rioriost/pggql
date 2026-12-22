@@ -4913,6 +4913,72 @@ check_numeric_result_type_names(void)
 	VERIFY(!gql_types_compatible(integer, &nullable_count) && !gql_types_compatible(&nullable_count, integer));
 }
 
+/* §§4.16.5.1 and 22.19. The declared scale of a product belongs to
+ * each choice even when the selected value comes from an integer arm. */
+static void
+check_exact_choice_product_scales(void)
+{
+	static const char *const names[] = {"z", "c", "s", "p"};
+	static const struct
+	{
+		int			factors;
+		const char *product;
+	} inputs[] = {
+		{2, "0.0625"},
+		{17, "0.0000019073486328125"}
+	};
+	static const char sql[] =
+		"SELECT z = 0 AND c = 7 AND s = 7 AND p = $2::numeric"
+		" AND pg_catalog.scale(z) = $3 AND pg_catalog.scale(p) = $3"
+		" AND ($4 > $3 OR (pg_catalog.scale(c) = $3 AND pg_catalog.scale(s) = $3))"
+		" FROM gql.request($1) r(z numeric, c numeric, s numeric, p numeric)";
+	Oid			types[] = {TEXTOID, TEXTOID, INT4OID, INT4OID};
+
+	for (int i = 0; i < lengthof(inputs); i++)
+	{
+		StringInfoData suffix;
+		const char *source;
+		const GqlQuery *query;
+		const GqlValueType *row;
+		int			scale = inputs[i].factors * GQL_EXACT_QUOTIENT_SCALE;
+		int			precision = GQL_MAX_EXACT_INTEGER_DIGITS + scale;
+		const char *preferred = psprintf("DECIMAL(%d,%d)", precision, scale);
+		Datum		args[lengthof(types)];
+		Datum		result;
+		bool		isnull;
+
+		initStringInfo(&suffix);
+		for (int factor = 1; factor < inputs[i].factors; factor++)
+			appendStringInfoString(&suffix, "*(1/2)");
+		source = psprintf("RETURN (1/8-1/8)%s AS z,"
+						  " COALESCE(7,NULLIF(1/8,1/8)%s) AS c,"
+						  " CASE 1 WHEN 1 THEN 7 ELSE (1/8)%s END AS s, (1/8)%s AS p",
+						  suffix.data, suffix.data, suffix.data, suffix.data);
+		query = working_query(source);
+		row = query->sites->composite.result->element;
+		VERIFY(list_length(row->fields) == lengthof(names));
+		for (int j = 0; j < lengthof(names); j++)
+		{
+			const GqlValueType *field = gql_closed_field_type(row, names[j]);
+			GqlNumericDescriptor descriptor;
+
+			VERIFY(field && field->family == GQL_TYPED_DEC && gql_numeric_descriptor(field, &descriptor));
+			VERIFY(descriptor.radix == 10 && descriptor.precision == precision && descriptor.scale == scale);
+			VERIFY(!strcmp(descriptor.base, "EXACT NUMERIC DATA") && !strcmp(descriptor.preferred, preferred));
+		}
+		args[0] = CStringGetTextDatum(source);
+		args[1] = CStringGetTextDatum(inputs[i].product);
+		args[2] = Int32GetDatum(Min(scale, GQL_MAX_EXACT_SCALE));
+		args[3] = Int32GetDatum(scale);
+		VERIFY(SPI_execute_with_args("SELECT 1 FROM gql.flag($1) UNION ALL SELECT 1 FROM gql.flag($1,'ctx25')",
+									 1, types, args, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+		VERIFY(SPI_execute_with_args(sql, lengthof(types), types, args, NULL, false, 0) == SPI_OK_SELECT);
+		VERIFY(SPI_processed == 1);
+		result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+		VERIFY(!isnull && DatumGetBool(result));
+	}
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_result_sites);
 
 Datum
@@ -4930,6 +4996,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	check_unit_scalar_row();
 	check_numeric_result_type_names();
+	check_exact_choice_product_scales();
 	check_parameter_sites();
 	check_replayed_arithmetic_context();
 	check_exact_scale_boundary();
