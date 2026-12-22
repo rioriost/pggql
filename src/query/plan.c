@@ -43971,6 +43971,13 @@ exists_unit_heading(const GqlQuery *child, const GqlWorkingTypes *input)
 	return true;
 }
 
+static bool
+exists_unqualified_occurrence(const GqlQuery *child)
+{
+	return child->nmatch_clauses == 0 && !child->where &&
+		!child->use_graph && !child->use_home_graph && !child->use_current_position;
+}
+
 static const GqlPattern *
 exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *record,
 								bool allow_inherited_node)
@@ -43980,8 +43987,7 @@ exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *recor
 	const char *left;
 	const char *right;
 
-	if (child->npatterns != 1 || child->nmatch_clauses != 0 || child->where ||
-		child->use_graph || child->use_home_graph || child->use_current_position ||
+	if (child->npatterns != 1 || !exists_unqualified_occurrence(child) ||
 		child->match_mode != GQL_MATCH_UNSPECIFIED || !can_stage_fixed_predicates(child))
 		return NULL;
 	pattern = child->patterns;
@@ -44058,14 +44064,21 @@ exists_occurrence_element_family(const GqlQuery *child, const GqlQuery *represen
 	if (!exists_occurrence_return(child) || list_length(child->projections) != 1 ||
 		child->optional_match != representative->optional_match)
 		return 0;
+	item = linitial(child->projections);
+	if (item->kind != GQL_EXPR_VARIABLE || !item->variable || !item->alias ||
+		gql_closed_field_type(input->record, item->alias))
+		return 0;
+	/* Without MATCH the incoming fixed record is also the RETURN row. */
+	if (child->npatterns == 0 && representative->npatterns == 0 &&
+		!child->optional_match && !child->distinct && !representative->distinct &&
+		!item->nested_value_expression && exists_occurrence_return(representative) &&
+		exists_unqualified_occurrence(child) && exists_unqualified_occurrence(representative))
+		return exists_inherited_occurrence_family(item, representative,
+												   gql_closed_field_type(input->record, item->variable));
 	pattern = exists_occurrence_match_pattern(child, input->record, true);
 	model = exists_occurrence_match_pattern(representative, input->record, true);
 	if (!pattern || !model || pattern->graph || model->graph != &representative->working_graph ||
 		!exists_same_local_match_shape(pattern, model))
-		return 0;
-	item = linitial(child->projections);
-	if (item->kind != GQL_EXPR_VARIABLE || !item->variable || !item->alias ||
-		gql_closed_field_type(input->record, item->alias))
 		return 0;
 	name = pattern->nedges == 0 ? pattern->nodes[0].name : pattern->edges[0].name;
 	if (!name)
@@ -48874,7 +48887,7 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan, const GqlExpr *
 
 				type = direct_projection_binding_type(lexical_binding, row);
 				if (!type || type->family != family)
-					elog(ERROR, "inconsistent GQL shared MATCH binding declaration");
+					elog(ERROR, "inconsistent GQL shared projection binding declaration");
 			}
 			else if (!type)
 				type = gql_projection_site_type(expr, item.operand ? item.operand->record : row,

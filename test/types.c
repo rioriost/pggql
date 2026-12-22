@@ -7288,16 +7288,17 @@ pg_gql_test_shared_bound_parameter_sites(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
-/* §§4.8.1, 14.4 and 14.11. Compare the lexical MATCH and result
+/* §§4.8.1, 14.4 and 14.11. Compare the lexical input and result
  * of each shared occurrence with its independently planned body. */
-PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_match_sites);
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_reference_sites);
 
 Datum
-pg_gql_test_shared_exists_match_sites(PG_FUNCTION_ARGS)
+pg_gql_test_shared_exists_reference_sites(PG_FUNCTION_ARGS)
 {
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	bool		nullable = PG_GETARG_BOOL(2);
+	int			matches = PG_GETARG_INT32(3);
 	GqlGraphRef working;
 	GqlQuery   *query;
 	GqlExpr    *result;
@@ -7328,11 +7329,16 @@ pg_gql_test_shared_exists_match_sites(PG_FUNCTION_ARGS)
 		VERIFY(sites && expected && !control->exists_run);
 		VERIFY(gql_linear_sites_match(sites) && gql_linear_sites_match(expected));
 		VERIFY(gql_returns_working_table(&sites->composite) && gql_returns_working_table(&expected->composite));
-		VERIFY(sites->match_count == 1 && gql_omitted_type(sites->match.result));
-		VERIFY(gql_unit_child_input(&sites->match.input));
-		VERIFY(!gql_type_precedence(sites->match.input.record, expected->match.input.record));
-		VERIFY(!gql_type_precedence(sites->match.output.record, expected->match.output.record));
-		VERIFY(!gql_type_precedence(sites->match.output.table, expected->match.output.table));
+		VERIFY(sites->match_count == matches && expected->match_count == matches);
+		VERIFY(gql_unit_child_input(&sites->composite.input));
+		VERIFY(!gql_type_precedence(sites->composite.input.record, expected->composite.input.record));
+		if (matches)
+		{
+			VERIFY(gql_omitted_type(sites->match.result) && gql_unit_child_input(&sites->match.input));
+			VERIFY(!gql_type_precedence(sites->match.input.record, expected->match.input.record));
+			VERIFY(!gql_type_precedence(sites->match.output.record, expected->match.output.record));
+			VERIFY(!gql_type_precedence(sites->match.output.table, expected->match.output.table));
+		}
 		VERIFY(!gql_type_precedence(sites->projection.input.record, expected->projection.input.record));
 		VERIFY(!gql_type_precedence(sites->projection.input.table, expected->projection.input.table));
 		expected_type = gql_closed_field_type(expected->composite.result->element, projection->alias);

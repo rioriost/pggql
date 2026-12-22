@@ -2663,8 +2663,8 @@ DROP FUNCTION pg_temp.check_shared_bound_parameter_sites(text,text,text,gql.para
 
 -- §§4.8.1, 14.4 and 14.11. Each shared MATCH keeps its own local
 -- variable and RETURN alias even if the child table has no rows.
-CREATE FUNCTION pg_temp.check_shared_exists_match_sites(text,text,boolean) RETURNS boolean
-AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_match_sites' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.check_shared_exists_reference_sites(text,text,boolean,integer DEFAULT 1) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_reference_sites' LANGUAGE C STRICT;
 DO $shared_exists_match_sites$
 DECLARE
     form record;
@@ -2689,7 +2689,7 @@ BEGIN
             q := p.prefix || body;
             control := p.prefix || 'RETURN CASE ' || arm || sibling || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
-            ASSERT pg_temp.check_shared_exists_match_sites(q,control,form.nullable),form.second_body || ' ' || p.prefix;
+            ASSERT pg_temp.check_shared_exists_reference_sites(q,control,form.nullable),form.second_body || ' ' || p.prefix;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=form.expected)=count(*)
                     FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
         END LOOP;
@@ -2729,7 +2729,7 @@ BEGIN
             q := p.prefix || body;
             control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
-            ASSERT pg_temp.check_shared_exists_match_sites(q,control,form.nullable),form.second_body || ' ' || p.prefix;
+            ASSERT pg_temp.check_shared_exists_reference_sites(q,control,form.nullable),form.second_body || ' ' || p.prefix;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=form.expected)=count(*)
                     FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
         END LOOP;
@@ -2768,7 +2768,7 @@ BEGIN
             q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
             control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
-            ASSERT pg_temp.check_shared_exists_match_sites(q,control,p.nullable),form.second_body || ' ' || p.prefix;
+            ASSERT pg_temp.check_shared_exists_reference_sites(q,control,p.nullable),form.second_body || ' ' || p.prefix;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=form.expected)=count(*)
                     FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
         END LOOP;
@@ -2807,7 +2807,7 @@ BEGIN
             q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE FALSE END AS v';
             control := p.prefix || 'RETURN CASE ' || arms || 'ELSE FALSE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
-            ASSERT pg_temp.check_shared_exists_match_sites(q,control,p.nullable AND form.optional),
+            ASSERT pg_temp.check_shared_exists_reference_sites(q,control,p.nullable AND form.optional),
                    form.second_body || ' ' || p.prefix;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=(p.padded AND form.fresh))=count(*)
                     FROM gql.request(q) t(v boolean)),form.second_body || ' ' || p.prefix;
@@ -2817,6 +2817,36 @@ BEGIN
         END LOOP;
     END LOOP;
 END $shared_exists_inherited_match_sites$;
+
+-- §§4.8.1 and 14.11. Without MATCH the child projects its fixed
+-- input declaration with its own RETURN alias.
+BEGIN;
+DO $shared_exists_unit_reference_sites$
+DECLARE
+    p record;
+    arms constant text := 'WHEN EXISTS { RETURN host AS a } THEN FALSE ' ||
+                          'WHEN EXISTS { RETURN host AS b } THEN TRUE ';
+    q text;
+    control text;
+BEGIN
+    PERFORM gql.request('INSERT (:Q289Source)-[:Q289Link]->(:Q289Target)');
+    FOR p IN SELECT * FROM (VALUES
+        ('MATCH (host:N) ',2,false),
+        ('MATCH (host:Missing) ',0,false),
+        ('OPTIONAL MATCH (host:Missing) ',1,true),
+        ('MATCH ()-[host:Q289Link]->() ',1,false),
+        ('MATCH ()-[host:Missing]->() ',0,false),
+        ('OPTIONAL MATCH ()-[host:Missing]->() ',1,true)
+    ) AS prefixes(prefix,rows,nullable) LOOP
+        q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+        control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        ASSERT pg_temp.check_shared_exists_reference_sites(q,control,p.nullable,0),p.prefix;
+        ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
+                FROM gql.request(q) t(v boolean)),p.prefix;
+    END LOOP;
+END $shared_exists_unit_reference_sites$;
+ROLLBACK;
 
 -- §§4.8.1 and 19.4 SR 2. A shared graph-pattern shortcut still
 -- declares the system-named TRUE result at every source occurrence.
