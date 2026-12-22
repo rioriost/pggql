@@ -2250,9 +2250,17 @@ gql_compile_type_test(GqlValueType *type)
 	{
 		GqlValueType *t = lfirst(lc);
 		bool		constrained = !t->open && gql_type_base(t->family)->object_base != NULL;
+		GqlTypeBounds bounds = t->bounds;
 		GqlTypedLimit *member;
 
-		if (!constrained && t->bounds.kind == GQL_BOUND_NONE &&
+		/* An inferred exact type can constrain the fractional digits
+		 * even without written bounds. At the carrier limit the family
+		 * check already admits exactly the representable values. */
+		if (t->family == GQL_TYPED_DEC && bounds.kind == GQL_BOUND_NONE &&
+			t->scale >= 0 && t->scale < GQL_MAX_EXACT_SCALE)
+			bounds = (GqlTypeBounds) {GQL_BOUND_DECIMAL, t->scale,
+				GQL_MAX_EXACT_INTEGER_DIGITS + t->scale};
+		if (!constrained && bounds.kind == GQL_BOUND_NONE &&
 			!(t->family == GQL_TYPED_LIST && (t->element || t->max_items >= 0)) &&
 			!(t->family == GQL_TYPED_RECORD && !t->open))
 		{
@@ -2261,7 +2269,7 @@ gql_compile_type_test(GqlValueType *type)
 			continue;
 		}
 		member = palloc0_object(GqlTypedLimit);
-		member->bounds = t->bounds;
+		member->bounds = bounds;
 		if (constrained)
 		{
 			member->reference = t;

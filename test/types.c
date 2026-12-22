@@ -4734,6 +4734,37 @@ check_implicit_property_order(void)
 	VERIFY(((GqlValueType *) list_nth(scalar->members, 1))->scale == GQL_MAX_EXACT_SCALE);
 }
 
+/* §4.12.3 D1. A membership test compiled from an inferred exact
+ * descriptor must retain the scale even without written DECIMAL bounds. */
+static void
+check_inferred_exact_membership(GqlValueType *type)
+{
+	static const char sql[] =
+		"SELECT gql._scalar_is_typed(gql.pack_property_scalar(1), $1, $2)"
+		" AND gql._scalar_is_typed(gql.pack_exact_scalar(1.000::numeric), $1, $2)"
+		" AND gql._scalar_is_typed(gql.pack_exact_scalar(-edge), $1, $2)"
+		" AND NOT gql._scalar_is_typed(gql.pack_exact_scalar(beyond), $1, $2)"
+		" AND NOT gql._scalar_is_typed(gql.pack_exact_scalar(-beyond), $1, $2)"
+		" AND NOT gql._scalar_is_typed(gql.pack_property_scalar(1::float8), $1, $2)"
+		" FROM (SELECT CASE WHEN $3 = 0 THEN 1::numeric"
+		" ELSE ('0.' || pg_catalog.repeat('0', $3 - 1) || '1')::numeric END AS edge,"
+		" ('0.' || pg_catalog.repeat('0', $3) || '1')::numeric AS beyond) r";
+	const GqlTypeTest *test = gql_compile_type_test(type);
+	Oid			types[] = {INT4OID, INT4ARRAYOID, INT4OID};
+	Datum		args[] = {
+		Int32GetDatum(test->mask),
+		PointerGetDatum(scalar_type_test_limits(test)),
+		Int32GetDatum(type->scale)
+	};
+	Datum		result;
+	bool		isnull;
+
+	VERIFY(SPI_execute_with_args(sql, lengthof(types), types, args, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 /* §4.13.3 D2. Check one unit RETURN's logical heading and its
  * delivered row without using a narrowing SQL type modifier. */
 static void
@@ -4783,6 +4814,11 @@ check_unit_scalar_row(void)
 	VERIFY(SPI_processed == 1);
 	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
 	VERIFY(!isnull && DatumGetBool(result));
+	check_inferred_exact_membership(gql_closed_field_type(statement->result->element, "m_num"));
+
+	query = working_query("RETURN CASE WHEN TRUE THEN 99 ELSE 98 END AS v");
+	checked_result_field(query, "v", GQL_TYPED_DEC, false, 0);
+	check_inferred_exact_membership(gql_closed_field_type(query->sites->composite.result->element, "v"));
 }
 
 PG_FUNCTION_INFO_V1(pg_gql_test_result_sites);
