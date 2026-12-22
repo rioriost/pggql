@@ -9814,6 +9814,13 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 	if (expr->aggregate == GQL_AGG_COUNT)
 	{
 		expr->type = aggregate_result_type(expr, INT8OID);
+		/* §20.9 SR 5 a supplies no type for a value operand. Apply
+		 * §21.2 SR 67 b (ID085) without changing its SQL carrier. */
+		if (plan->request_semantics && !expr->horizontal &&
+			operand->kind == GQL_EXPR_COMPOUND && operand->compound->request_semantics &&
+			scalar_has_comparison_null_literal(operand->compound) &&
+			!operand->compound->value.comparison_null_type)
+			operand->compound->default_null_type = true;
 		if (!expr->horizontal && !operand->horizontal &&
 			operand->kind != GQL_EXPR_COMPOUND)
 		{

@@ -8551,6 +8551,70 @@ pg_gql_test_aggregate_site(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(match);
 }
 
+/* §21.2 SR 67 b. Observe the COUNT operand before SQL erases the
+ * distinction between a typed NULL and a NULL without a declaration. */
+PG_FUNCTION_INFO_V1(pg_gql_test_count_operand_site);
+
+Datum
+pg_gql_test_count_operand_site(PG_FUNCTION_ARGS)
+{
+	char	   *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	char	   *expected = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	const GqlQuery *query;
+	const GqlExpr *count;
+	const GqlExpr *operand;
+	const GqlValueType *type;
+	GqlNumericDescriptor result;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query(graph, source);
+	count = linitial(query->projections);
+	VERIFY(gql_is_vertical_aggregate(count) && count->aggregate == GQL_AGG_COUNT);
+	type = gql_closed_field_type(query->sites->composite.result->element, "v");
+	VERIFY(type && gql_numeric_descriptor(type, &result));
+	VERIFY(!strcmp(result.preferred, "INT64") && result.scale == 0 && !result.nullable);
+	operand = count->operand;
+	if (strcmp(expected, "star") == 0)
+		VERIFY(!operand);
+	else
+	{
+		VERIFY(operand);
+		type = gql_projection_site_type(operand, query->sites->return_row.record, false);
+		VERIFY(type && type->nullable);
+		if (strcmp(expected, "property") == 0)
+		{
+			VERIFY(operand->map_property);
+			VERIFY(gql_type_precedence(type, gql_scalar_property_type()) == 0);
+		}
+		else
+		{
+			const GqlScalarExpr *scalar;
+
+			VERIFY(operand->kind == GQL_EXPR_COMPOUND && operand->compound);
+			scalar = operand->compound;
+			if (strcmp(expected, "cast") == 0)
+			{
+				VERIFY(type->family == GQL_TYPED_STRING && scalar->kind == GQL_SCALAR_CAST);
+				VERIFY(!scalar->default_null_type && !scalar->left->default_null_type);
+			}
+			else
+			{
+				bool		defaulted = strcmp(expected, "default") == 0;
+
+				VERIFY(type->family == GQL_TYPED_BOOL && scalar->kind == GQL_SCALAR_LITERAL);
+				VERIFY(scalar->default_null_type == defaulted && !scalar->value.comparison_null_type);
+				if (defaulted)
+					VERIFY(untyped_null_literal(scalar) && operand->type == JSONBOID);
+				else
+					VERIFY(scalar->value.boolean_null);
+			}
+		}
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §4.12.1 D5. The same compatible nested field names can contain
  * two lists whose bounds vary in opposite directions. */
 PG_FUNCTION_INFO_V1(pg_gql_test_site_type_relationships);
