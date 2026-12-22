@@ -5770,6 +5770,11 @@ BEGIN
         ('NULLIF((NULL),n)','NODE',1,NULL),
         ('NULLIF(e,(NULL)) IS NULL','EDGE',1,FALSE),
         ('NULLIF(NULLIF(n,NULL),(NULL)) IS NULL','NODE',2,FALSE),
+        ('(CASE WHEN FALSE THEN NULLIF(e,(NULL)) ELSE e END) IS NULL','EDGE',1,FALSE),
+        ('COALESCE(NULLIF(e,(NULL)),e) IS NULL','EDGE',1,FALSE),
+        ('(CASE n WHEN n THEN NULLIF(e,NULL) ELSE e END) IS NULL','EDGE',1,FALSE),
+        ('NULLIF(COALESCE(NULLIF(e,(NULL)),e),(NULL)) = NULL','EDGE',3,NULL),
+        ('COALESCE((NULL),e) IS NULL','',0,FALSE),
         ('CASE NULL WHEN = n, = m THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END','NODE',2,FALSE),
         ('CASE NULL WHEN IS NULL THEN TRUE WHEN = e THEN FALSE WHEN NULL THEN FALSE ELSE FALSE END','EDGE',2,TRUE),
         ('CASE e WHEN = (NULL) THEN TRUE ELSE FALSE END','EDGE',1,FALSE),
@@ -5791,6 +5796,10 @@ BEGIN
     q := 'OPTIONAL MATCH (n:Absent)-[e:Link]->(m:Tail) RETURN (NULL) = e AS v';
     ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'EDGE',1),q;
     ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL) FROM gql.request(q) t(v boolean)),q;
+    q := 'OPTIONAL MATCH (n:Absent)-[e:Link]->(m:Tail) RETURN COALESCE(NULLIF(e,(NULL)),e) IS NULL AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+    ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'EDGE',1),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(v) FROM gql.request(q) t(v boolean)),q;
     q := 'MATCH (n:Absent)-[e:Link]->(m:Tail) RETURN n = (NULL) AS v';
     ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'NODE',1),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;

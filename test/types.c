@@ -7845,6 +7845,31 @@ check_when_comparison_nulls(const GqlScalarExpr *test, const char *expected)
 	return check_comparison_null_operand(test->right, NULL, expected);
 }
 
+/* Inspect NULLIF's comparison inputs without treating a CASE or COALESCE
+ * result arm as a comparison operand. */
+static int
+check_nested_nullifs(const GqlScalarExpr *expr, const char *expected)
+{
+	if (expr == NULL)
+		return 0;
+	check_stack_depth();
+	switch (expr->kind)
+	{
+		case GQL_SCALAR_NULLIF:
+			return check_comparison_null_operand(expr->left, NULL, expected) +
+				check_comparison_null_operand(expr->right, NULL, expected) +
+				check_nested_nullifs(expr->left, expected) + check_nested_nullifs(expr->right, expected);
+		case GQL_SCALAR_SIMPLE_CASE:
+			return check_nested_nullifs(expr->right, expected);
+		case GQL_SCALAR_CASE:
+			return check_nested_nullifs(expr->right, expected) + check_nested_nullifs(expr->otherwise, expected);
+		case GQL_SCALAR_COALESCE:
+			return check_nested_nullifs(expr->left, expected) + check_nested_nullifs(expr->right, expected);
+		default:
+			return 0;
+	}
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_comparison_null_sites);
 
 Datum
@@ -7883,15 +7908,8 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 	}
 	else
 		comparison = ((const GqlExpr *) linitial(query->projections))->compound;
-	if (comparison && comparison->kind == GQL_SCALAR_IS_TEST &&
-		comparison->left->kind == GQL_SCALAR_NULLIF)
-	{
-		checked = 0;
-		for (comparison = comparison->left; comparison->kind == GQL_SCALAR_NULLIF;
-			 comparison = comparison->left)
-			checked += check_comparison_null_operand(comparison->right, NULL, expected);
-		checked += check_comparison_null_operand(comparison, NULL, expected);
-	}
+	if (comparison && comparison->kind == GQL_SCALAR_IS_TEST)
+		checked = check_nested_nullifs(comparison->left, expected);
 	else if (comparison && comparison->kind == GQL_SCALAR_SIMPLE_CASE)
 	{
 		const GqlScalarExpr *arm = comparison->right;
@@ -7916,6 +7934,8 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 		}
 		checked = check_comparison_null_operand(left, NULL, expected);
 		checked += check_comparison_null_operand(right, literal, expected);
+		if (strcmp(expected, "NODE") == 0 || strcmp(expected, "EDGE") == 0)
+			checked += check_nested_nullifs(left, expected) + check_nested_nullifs(right, expected);
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(checked == PG_GETARG_INT32(3));

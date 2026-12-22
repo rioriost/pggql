@@ -4733,6 +4733,17 @@ collect_fixed_reference_element_results(const GqlQuery *query, const GqlBindings
 	return false;
 }
 
+/* Preserve the declaration of a fixed open-graph reference across ID lowering. */
+static void
+remember_open_match_reference(const GqlBinding *domain, GqlScalarExpr *expr)
+{
+	if (domain == NULL || domain->patterns == NULL || domain->ambient_column != NULL ||
+		domain->ambient_index != 0 || domain->graph == NULL || !domain->graph->typed_properties ||
+		!expr->request_semantics)
+		return;
+	expr->comparison_reference_family = domain->node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+}
+
 static bool
 collect_fixed_element_results(const GqlQuery *query, const GqlBindings *bindings,
 							  const GqlScalarExpr *scalar, bool unit,
@@ -4781,6 +4792,10 @@ collect_fixed_element_results(const GqlQuery *query, const GqlBindings *bindings
 				return false;
 			if (result != NULL)
 				*domain = result;
+			/* Record this comparison's own peer before any enclosing predicate
+			 * or conditional arm can replace it with an ID. */
+			if (refs != NULL && scalar_has_comparison_null_literal(scalar->right))
+				remember_open_match_reference(left, scalar->left);
 			return true;
 		}
 		case GQL_SCALAR_REFERENCE:
@@ -4827,28 +4842,6 @@ lower_fixed_reference_list(List *refs)
 			ref->element_id_result = true;
 		else
 			ref->kind = GQL_EXPR_GRAPH_ID;
-	}
-}
-
-/* Preserve the declaration of a fixed open-graph reference across ID lowering. */
-static void
-remember_open_match_reference(const GqlBinding *domain, GqlScalarExpr *expr)
-{
-	uint32		family;
-
-	if (domain == NULL || domain->patterns == NULL || domain->ambient_column != NULL ||
-		domain->ambient_index != 0 || domain->graph == NULL || !domain->graph->typed_properties ||
-		!expr->request_semantics)
-		return;
-	family = domain->node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
-	expr->comparison_reference_family = family;
-	/* A bare second NULLIF argument supplies no reference domain.
-	 * The proven result domain is also the first argument's domain,
-	 * even if a surrounding predicate lowers that argument first. */
-	while (expr->kind == GQL_SCALAR_NULLIF && scalar_has_comparison_null_literal(expr->right))
-	{
-		expr = expr->left;
-		expr->comparison_reference_family = family;
 	}
 }
 
