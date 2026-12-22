@@ -85,7 +85,7 @@ jobs:
           python3 formal/check_sql.py "$RUNNER_TEMP/lean.sql" --log "$RUNNER_TEMP/lean.log"
           docker run --rm "pggql-ci:pg${{ matrix.pg_major }}" \
             sh tools/test-container.sh sh formal/type_checks/probe.sh > "$RUNNER_TEMP/probe.log"
-          grep -E '^(client|cmp|union|nested|variant|edge|node|num|text)\|' "$RUNNER_TEMP/probe.log" > "$RUNNER_TEMP/c-types.txt"
+          grep -E '^(client|base|closed-shape|cmp|union|nested|variant|edge|node|num|text)\|' "$RUNNER_TEMP/probe.log" > "$RUNNER_TEMP/c-types.txt"
           cmp "$RUNNER_TEMP/lean-types.txt" "$RUNNER_TEMP/c-types.txt"
 
   memory-safety-verification:

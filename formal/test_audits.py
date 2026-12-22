@@ -883,16 +883,39 @@ class AuditTests(unittest.TestCase):
         self.assertIn("+00:00", find("clock timestamptz to timestamptz 0 (some 0)", 59))
 
     def test_terminal_scalars(self):
-        xml = Path(__file__).resolve().parents[1] / "docs/iso39075/ISO_IEC_39075(en).bnf.xml"
-        tree = ET.parse(xml).getroot()
-        self.assertIn("gqlSpecial", terminal_guard(tree))
+        # Use small synthetic alphabets at the ordinals that terminal_guard
+        # reads. The licensed grammar is checked separately by check_sites.py.
+        tree = ET.Element("grammar")
+        tree.extend(ET.Element("def", name=f"p{i}") for i in range(1, 815))
+        alternatives = {
+            772: (773, 814), 773: (774, 778, 783), 774: (775, 776),
+            775: "ab", 776: "AB", 777: (779, 776, 775),
+            778: (779, 782), 779: "01", 783: (784, 785),
+        }
+        for ordinal, atoms in alternatives.items():
+            rhs = ET.SubElement(tree[ordinal - 1], "rhs")
+            for atom in atoms:
+                alt = ET.SubElement(rhs, "alt")
+                if isinstance(atom, int):
+                    ET.SubElement(alt, "BNF", name=f"p{atom}")
+                else:
+                    ET.SubElement(alt, "terminalsymbol").text = atom
+        for ordinal in (782, 814):
+            rhs = ET.SubElement(tree[ordinal - 1], "rhs")
+            ET.SubElement(rhs, "seeTheRules")
+        for ordinal, scalar, displayed in ((784, "0020", "\u00a0"), (785, "0021", "!")):
+            rhs = ET.SubElement(tree[ordinal - 1], "rhs")
+            ET.SubElement(rhs, "terminalsymbol", unicode=scalar).text = displayed
+
+        self.assertIn("#guard ([32, 33] : List Nat) == (List.range 128).filter gqlSpecial",
+                      terminal_guard(tree))
         # Misinterpreting the displayed NBSP as the actual space.
         atom = tree[783].find("rhs/terminalsymbol")
         atom.set("unicode", "00A0")
         with self.assertRaises(ValueError):
             terminal_guard(tree)
         atom.set("unicode", "0020")
-        tree[772].find("rhs/alt/BNF").set("name", "GQL language character")
+        tree[772].find("rhs/alt/BNF").set("name", "p772")
         with self.assertRaises(ValueError):
             terminal_guard(tree)
 
