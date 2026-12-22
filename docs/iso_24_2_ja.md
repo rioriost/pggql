@@ -371,6 +371,12 @@ RETURN 前の ORDER BY のキーは、§16.17 SR5 により補正済み作業レ
 部分判定とする。
 [入力ソートの回帰](../test/sql/query_minimum.sql)
 
+§20.9 SR5 a の `COUNT([ALL | DISTINCT] <value expression>)` は引数の文脈型を指定しない。
+直接の `NULL` と `(NULL)` には §21.2 SR67 b と ID085 に従って NULL 許容 BOOL を適用する。
+引数の宣言型と、SR7 b による結果列の非 NULL 許容 INT64 を別々に確認した。
+GR5 b ii の NULL 除去警告 `01G11` も確認した。
+[COUNT の引数と警告の回帰](../test/sql/query_minimum.sql)
+
 §21.2 SR67 a の文脈型付けを、宣言が確定する正確数・近似数リテラルと、型を明示した数値
 CAST に適用した。比較の NULL は相手の NULL 許容型を受け、精度・位取りも保持する。
 単純 CASE で裸のセレクターを共有するときは、比較 WHEN の宣言がすべて一致する場合に

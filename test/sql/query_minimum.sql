@@ -6379,6 +6379,70 @@ BEGIN
                   FROM gql.request(q) t(v boolean)),q;
     END LOOP;
 END $aggregate_nulls$;
+
+-- §§20.9 SR 5 a and 21.2 SR 67 b. COUNT declares an integer result.
+-- Its value operand has an independent type even when it returns NULL.
+CREATE FUNCTION pg_temp.check_count_operand_site(text,text,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_count_operand_site' LANGUAGE C STRICT;
+BEGIN;
+DO $count_null_operand$
+DECLARE
+    graph constant text := 'count_null_operand';
+    input record;
+    arg text;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH count_null_operand ANY');
+    PERFORM gql.request('SESSION SET GRAPH count_null_operand');
+    PERFORM gql.request('INSERT (:Counter {word: ''same''}),(:Counter {word: ''same''}),(:Counter)');
+    FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:Counter) ',3),
+            ('MATCH (:Missing) ',0),('OPTIONAL MATCH (:Missing) ',1)) AS i(prefix, rows) LOOP
+        FOREACH arg IN ARRAY ARRAY['NULL','(NULL)','ALL NULL','ALL (NULL)',
+                                   'DISTINCT NULL','DISTINCT (NULL)'] LOOP
+            q := input.prefix||'RETURN COUNT('||arg||') AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,graph)),q;
+            ASSERT pg_temp.check_count_operand_site(graph,q,'default'),q;
+            ASSERT (SELECT count(*)=input.rows AND count(*) FILTER (WHERE v=0)=count(*)
+                    FROM gql.request(q) t(v bigint)),q;
+        END LOOP;
+    END LOOP;
+    q := 'RETURN COUNT(*) AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,graph)),q;
+    ASSERT pg_temp.check_count_operand_site(graph,q,'star'),q;
+    ASSERT (SELECT v=1 FROM gql.request(q) t(v bigint)),q;
+    FOREACH arg IN ARRAY ARRAY['ALL ','DISTINCT '] LOOP
+        q := 'RETURN COUNT('||arg||'UNKNOWN) AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,graph)),q;
+        ASSERT pg_temp.check_count_operand_site(graph,q,'unknown'),q;
+        ASSERT (SELECT v=0 FROM gql.request(q) t(v bigint)),q;
+        q := 'RETURN COUNT('||arg||'CAST(NULL AS STRING)) AS v';
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA05'] AND
+               ARRAY(SELECT feature_id FROM gql.flag(q,graph))=ARRAY['GA05'],q;
+        ASSERT pg_temp.check_count_operand_site(graph,q,'cast'),q;
+        ASSERT (SELECT v=0 FROM gql.request(q) t(v bigint)),q;
+        q := 'MATCH (n:Counter) RETURN COUNT('||arg||'n.word) AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,graph)),q;
+        ASSERT pg_temp.check_count_operand_site(graph,q,'property'),q;
+        ASSERT (SELECT array_agg(v ORDER BY v)=ARRAY[0,1,1]::bigint[]
+                FROM gql.request(q) t(v bigint)),q;
+    END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH minimum');
+END $count_null_operand$;
+ROLLBACK;
+DROP FUNCTION pg_temp.check_count_operand_site(text,text,text);
+
+SET client_min_messages = warning;
+\set VERBOSITY sqlstate
+\echo COUNT eliminates NULL with ALL and DISTINCT
+DO $count_null_warnings$
+BEGIN
+    ASSERT (SELECT v=0 FROM gql.request('RETURN COUNT(ALL NULL) AS v') t(v bigint));
+    ASSERT (SELECT v=0 FROM gql.request('RETURN COUNT(DISTINCT (NULL)) AS v') t(v bigint));
+    ASSERT (SELECT v=1 FROM gql.request('RETURN COUNT(*) AS v') t(v bigint));
+END $count_null_warnings$;
+\set VERBOSITY default
+SET client_min_messages = error;
+
 -- §§5.3, 20.9 GR 5, 20.21 GR 1 and 21.2 SR 67. An additive
 -- prefix is a separate numeric expression. All factors of the
 -- current term are still primaries of the enclosing expression.
