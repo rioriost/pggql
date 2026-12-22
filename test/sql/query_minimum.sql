@@ -8991,6 +8991,50 @@ BEGIN
 END $packed_predecessor_edges$;
 ROLLBACK;
 
+-- §5.3.4 D2. The child's earlier MATCH contributes one slot.
+-- The enclosing prefix still contains the anonymous gap between names.
+BEGIN;
+CREATE FUNCTION pg_temp.check_packed_enclosing_capture(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_packed_enclosing_capture' LANGUAGE C STRICT;
+DO $packed_enclosing_capture$
+DECLARE
+    path text := '(host)-[e1:Enter]->(n1:P318Cycle)';
+    short_path text := path;
+    full_width boolean;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH packed_enclosing_edge ANY');
+    PERFORM gql.request('SESSION SET GRAPH packed_enclosing_edge');
+    PERFORM gql.request('INSERT
+        (:P318Owner {ok:TRUE})-[:Enter {ok:TRUE}]->(a:P318Cycle)-[:Loop]->(a),
+        (a)-[:Finish]->(:P318End),(:P318Pad)');
+    PERFORM gql.request('INSERT
+        (:P318Owner {ok:FALSE})-[:Enter {ok:FALSE}]->(b:P318Cycle)-[:Loop]->(b),
+        (b)-[:Finish]->(:P318End)');
+
+    FOR i IN 2..32 LOOP
+        path := path || format('-[e%s:Loop]->(n%s)',i,i);
+    END LOOP;
+    path := path || repeat('-[:Loop]->()',31) || '-[e64:Finish]->(n64:P318End)';
+    FOREACH full_width IN ARRAY ARRAY[false,true] LOOP
+        q := 'MATCH (host:P318Owner) OPTIONAL MATCH ' || path || ' WHERE e1.ok IS TRUE ' ||
+            'RETURN host.ok IS TRUE AS owner_ok,EXISTS { MATCH (:P318Pad) MATCH ' ||
+            CASE WHEN full_width THEN path ELSE short_path END || ' RETURN TRUE AS witness } AS hit';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'packed_enclosing_edge')),q;
+        ASSERT pg_temp.check_packed_enclosing_capture('packed_enclosing_edge',q,full_width),q;
+        ASSERT NOT EXISTS (
+            WITH expected AS (VALUES (TRUE,TRUE),(FALSE,FALSE)),
+            actual AS MATERIALIZED (SELECT * FROM gql.request(q) AS t(owner_ok boolean,hit boolean))
+            (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+            UNION ALL
+            (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+        ),q;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $packed_enclosing_capture$;
+ROLLBACK;
+
 -- §§4.11.5 and 20.12 SR 11. A missing optional binding keeps
 -- singleton degree. Fixed and packed patterns preserve both kinds of
 -- element reference when a later predicate or nested pattern uses it.
