@@ -2682,6 +2682,34 @@ pg_gql_test_site_types(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(!gql_types_compatible(n, f) && gql_store_candidate(n, f) && gql_store_candidate(f, n));
 	VERIFY(gql_types_compatible(u, v) && gql_types_compatible(v, u));
 	VERIFY(!gql_types_compatible(u, w) && !gql_types_compatible(w, u));
+	/* Check the implicit unions of open properties and dynamic
+	 * arithmetic alongside an open union with the same nullability. */
+	{
+		GqlValueType *property = gql_scalar_property_type();
+		GqlValueType *arithmetic = gql_union_type(list_make2(
+			gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, GQL_MAX_EXACT_SCALE, true), f));
+		GqlValueType *without_exact = gql_union_type(list_make3(b, f, s));
+		const GqlValueType *unit_row = gql_root_input().types.record;
+
+		for (int nullable = 0; nullable < 2; nullable++)
+		{
+			GqlValueType *property_type = gql_type_variant(property, nullable);
+			GqlValueType *arithmetic_type = gql_type_variant(arithmetic, nullable);
+			GqlValueType *open = gql_type_variant(any, nullable);
+			GqlValueType *float_property_type = gql_type_variant(without_exact, nullable);
+
+			VERIFY(gql_types_compatible(property_type, float_property_type));
+			VERIFY(gql_types_compatible(float_property_type, property_type));
+			VERIFY(!gql_types_compatible(property_type, arithmetic_type));
+			VERIFY(!gql_types_compatible(arithmetic_type, property_type));
+			VERIFY(gql_types_compatible(open, open));
+			VERIFY(!gql_types_compatible(open, property_type) && !gql_types_compatible(property_type, open));
+			VERIFY(!gql_types_compatible(open, arithmetic_type) && !gql_types_compatible(arithmetic_type, open));
+			VERIFY(gql_store_candidate(unit_row, open));
+			VERIFY(!gql_store_candidate(unit_row, property_type));
+			VERIFY(!gql_store_candidate(unit_row, arithmetic_type));
+		}
+	}
 	/* §4.12.8 item 4. For every nonempty subset of these seven
 	 * alternatives, add STRING to keep a dynamic union. Only INT and
 	 * FLOAT are mutually assignable across distinct entries. The two

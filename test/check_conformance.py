@@ -468,7 +468,7 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_binding_tables/primary_sites", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, "partial")
         self.assertIn("query_binding_tables/site_types", rules["4.12.8:L1.4"].tests.split())
-        self.assertEqual(rules["4.12.8:L1.4"].verdict, "partial")
+        self.assertEqual(rules["4.12.8:L1.4"].verdict, "pass")
         self.assertEqual(rules["4.12.3:D1"].verdict, "partial")
         self.assertEqual(rules["4.12.3:D2"].verdict, "pass")
         self.assertIn("query_binding_column_order/fixed_return_heading", rules["4.12.3:D2"].tests.split())
