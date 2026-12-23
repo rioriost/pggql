@@ -5876,12 +5876,14 @@ substring_length_nullable(const GqlScalarExpr *length)
 	 * yields a material value on successful evaluation (§20.21). */
 	if (length->kind == GQL_SCALAR_CHAR_LENGTH)
 		return expression_descriptor(length->left)->nullable;
-	if (length->kind == GQL_SCALAR_REFERENCE && length->reference->unit_extremum &&
+	if (length->kind == GQL_SCALAR_REFERENCE &&
+		(length->reference->unit_extremum || length->reference->unit_numeric_reduction) &&
 		supported_numeric_type(length->reference->type) &&
 		length->reference->operand->kind == GQL_EXPR_COMPOUND)
 	{
-		/* §20.9 GR 5 and 7. A unit MIN/MAX yields NULL only
-		 * when its sole operand yields NULL. */
+		/* §20.9 GR 5 and 7. Eliminating the sole operand leaves
+		 * an empty reduction. A retained operand gives a number
+		 * on successful evaluation, including pggql's unit AVG. */
 		return substring_length_nullable(length->reference->operand->compound);
 	}
 	if (scalar_is_arithmetic(length) &&
@@ -9869,6 +9871,8 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 	}
 	extremum = expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX;
 	expr->unit_extremum = unit && extremum && !expr->horizontal && request_reference_diagnostics(query);
+	expr->unit_numeric_reduction = unit && !expr->horizontal && request_reference_diagnostics(query) &&
+		(expr->aggregate == GQL_AGG_SUM || expr->aggregate == GQL_AGG_AVG);
 	/*
 	 * §14.10 SR 4 c) i) 2) A) VII. An aggregate key without a
 	 * projected counterpart is a hidden RETURN item. Reduce its

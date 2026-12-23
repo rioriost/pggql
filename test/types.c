@@ -5387,6 +5387,41 @@ check_case_substring_length_nullability(void)
 	VERIFY(!isnull && DatumGetBool(result));
 }
 
+/* The declarations of SUM and AVG admit NULL. On a unit input only
+ * elimination of the sole value can leave the reduction empty. */
+static void
+check_unit_reduction_substring_lengths(void)
+{
+	static const char source[] =
+		"RETURN LEFT('abc',SUM(CHAR_LENGTH('xy'))) AS s,"
+		" RIGHT('abc',AVG(2e0)) AS a,"
+		" LEFT('abc',SUM(NULLIF(1,1))) AS sn,"
+		" RIGHT('abc',AVG(NULLIF(1,1))) AS an,"
+		" SUM(2) AS ns,AVG(2) AS na";
+	static const char sql[] =
+		"SELECT s = 'ab' AND a = 'bc' AND sn IS NULL AND an IS NULL"
+		" AND ns = 2 AND na = ns"
+		" FROM gql.request($1) r(s text,a text,sn text,an text,ns numeric,na numeric)";
+	GqlQuery   *query = working_query(source);
+	const GqlValueType *source_type = checked_result_field(query, "s", GQL_TYPED_STRING, false, -1);
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(source);
+	bool		isnull;
+	Datum		result;
+
+	VERIFY(!gql_type_precedence(source_type, checked_result_field(query, "a", GQL_TYPED_STRING, false, -1)));
+	checked_result_field(query, "sn", GQL_TYPED_STRING, true, -1);
+	checked_result_field(query, "an", GQL_TYPED_STRING, true, -1);
+	checked_result_field(query, "ns", GQL_TYPED_DEC, true, 0);
+	checked_result_field(query, "na", GQL_TYPED_DEC, true, 19);
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1)", 1, &argtype, &argument,
+							 NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 /* A scalar function on a unit MIN or MAX sees the same declaration
  * as a direct projection of that extremum (§§20.9 SR8, 20.24 SR2–3). */
 static void
@@ -5473,6 +5508,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_approximate_type_names();
 	check_substring_length_nullability();
 	check_case_substring_length_nullability();
+	check_unit_reduction_substring_lengths();
 	check_string_unit_extrema();
 	check_framed_string_unit_extrema();
 	check_exact_choice_product_scales();

@@ -501,6 +501,7 @@ typedef struct GqlExpr
 	bool		compiled_unit_set;	/* A set function used by a wide unit scalar program. */
 	bool		unit_sort_aggregate;	/* An input set function over a unit table. */
 	bool		unit_extremum;	/* MIN or MAX over a unit table. */
+	bool		unit_numeric_reduction;	/* SUM or AVG over a unit table. */
 	bool		deferred_sort_key;	/* Evaluate this key after input qualification. */
 	bool		staged_scalar_input;	/* Private input resolved by its scalar result. */
 	bool		group_node;
