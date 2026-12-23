@@ -1,6 +1,68 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：数値リテラル診断（2026-12-23）
+## 現在の再開点：構文証拠と graph scope（2026-12-23）
+
+構文候補 `0c2b8d2753be71ffe975249d4ae0f22938758a1f` を
+`b03cd7b276231f5196bb26c8a296100ae9ca01dc` に採用した。差分は
+`test/types.c`、`test/sql/query_binding_tables.sql`、`test/conformance/index.py`、
+同 README、`test/check_conformance.py` のみで、production C と規則判定は変更なし。
+先行する membership 修正、数値診断回帰、匿名 path 文書は保持した。
+
+補正 XML の必須 §20.7 production `466 468 471 472 473` を simple CASE の
+pre-planning C AST と公開実行に接続した。永続コーパスは162→166入力、
+121受理・45拒否（追加4入力は受理3・拒否1）。同一監査定義で旧162入力の
+XML 導出あり137 production、新166入力では142で、増分は上記5件だけ。
+旧来の unrestricted derivation 118とは別の集計である。
+report 全1,399行は327 production 行と1,072 XML site 行からなり、後者の状態は
+sampled 281、partial 65、unverified 708、external 18。これらは規則 verdict や
+適合率ではない。runtime 照合済み C AST subtree 内に名前が現れる production は
+65、未接続262であり、全 C 分岐の coverage を意味しない。必須親にも任意の枝を
+含む。471 の choice 2、473 の choice 2–9 はこのコーパスでは未観測。
+
+XML 導出自体が未訪問の必須 production 185件の ordinal 集合は次のとおり
+（範囲の両端を含む）。未訪問は実装欠落を意味しない。
+`54-56, 59-60, 64, 195, 204-213, 215, 219, 224-230, 232, 234, 289-290,
+292-296, 298, 301, 306, 359-363, 368-371, 373, 377, 419-422, 428-429,
+445, 448-449, 459-460, 479-480, 482, 488-489, 519, 527-528, 531, 554,
+560, 605-606, 608-612, 618-619, 621-622, 628, 633-635, 639, 642, 646-660,
+662, 704-705, 707-708, 710-713, 715-725, 728-753, 755-759, 763-767,
+772-777, 782-785, 787, 789-790, 792-795, 797, 799, 801, 804, 806, 808,
+811, 813-814`。
+
+上記 `b03cd7b` の clean tree `2a5fba04ab0a0f55fd70aba79929da0a7685d3fb`
+から PG18.7/19.0 Bookworm で `query_binding_tables query_minimum query_semantics`
+各3/3、`test/t/005_client.pl` 各10/10 が成功し、同候補から166行の実 CSV を
+両版で export した。CSV の SHA-256 は両版とも
+`b3a49c9c1f97659bd433c188576512b4cb4e8a0a180d8de984b2dca88a37e181`。
+`test/check_conformance.py` は21/21。補正 index と required-site report は
+両 CSV を渡して照合し、index は `test/conformance/2024.csv` と一致。
+本 worktree に PDF 本体がないため、許可された既存 `p0/iso.txt` を PDF の既抽出本文として
+index に供給したため、今回 PDF からの再抽出はしていない。本文 SHA-256 は
+`092c30bf91a959dd59aa4377f732828f41bb6711ced4113df2d40b840b07d90f`、
+BNF XML は `24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f`、
+conditions XML は `5ca8c593068eff9f727fa7a977ecae047790ff78c8ad2c3c7f385a070d2b6d8e`、
+implementation-defined XML は `d559259526edd28b53ecd5b3aa8372fc571ce98c28fd35ebfaae9d2558ff5a85`、
+implementation-dependent XML は `def82a2305b5740b08bbc132ecba1d5e4e097a6665fe97341cb12723a3eff87d`、
+report は `1fba31767255204cefe793026e22b5298a324c04bc524e9c0095f0fccb5ae905`。
+実 CSV の一つの AST を一時破損すると検証は拒否し、未訪問185行が
+`unverified` かつ XML witness 空であることも確認した。
+§5.2 の L1.1–L1.5 はすべて partial のまま。
+実 XML と C 全分岐・親 site の対応、未選択枝と lexical external 条件は未完。
+新たな4構成の空再実行は行っておらず、従来の結果は引き続き
+`7b302c81202702849acd035b47e092f3b3eadaa7` にのみ帰属する。
+
+C18 の独立調査では必須経路の誤受理/誤拒否は再現されなかった。
+§6 SR7(a)/(b) の session graph 未設定時の IG site と WGS omitted/site 占有の
+字義の整合は、§4.7.5、§16.2、§16.3 SR23–24、§22.1 および確認した Cor.1
+でも未解決であり、規格解釈と経路根拠不足を分けて残す。
+`execute.c` の home→session identity、`plan.c` の未指定 pattern→working graph/
+不在時 `42000`、EXISTS の active/parent graph 継承、および保存 identity の
+削除/置換時 `22G11` を局所追跡した。別担当の PG18/19 各
+`query_semantics`/`query_minimum` は成功、TAP004 generation assertion は読取のみ。
+全必須構文出現点・child caller・最適化/outlining/batching の全経路は未証明で、
+SR7 は partial、既存 open decision を維持する。
+
+## 前回の再開点：数値リテラル診断（2026-12-23）
 
 テスト基準は `75e7651de5d35d87b70f314eb2573bbb523e5b02`、匿名 path の
 文書候補 `14b9b1ee0932f034b609fb4d1354a5bdd9e58abd` は
@@ -68,9 +130,9 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 | C13 正確数記述子 | `4.16.5.1:D8` `4.16.5.1:D9` `4.16.5.2:D15` `4.16.5.2:D19` | 根拠不足。`descriptor_inspection.h:gql_numeric_descriptor`、`plan.c:resolve_strict_choice`、`property.c:exact_numeric_candidate`。既知/遅延入力→型/site→尺度・精度・radix・NULL・値/拒否→公開を対応付ける。異尺度規則は C30 の解釈待ち。 | C8、C9 |
 | C14 動的site | `4.17.2:D2` `4.17.2:D8` | 根拠不足。`plan.c` の中間 operator/site 生成と frame。固定/動的の分類・判定時点を全必須 site に割り当て、未知の constructor を残す。 | C8 |
 | C15 NULL性 | `4.17.4.3:L1.1` `4.17.4.3:L1.2` `4.17.4.3:D1` | 根拠不足。`plan.c` の式/frame と公開 site。入力 NULL 性、NULL 生成/除去、総述語/UNKNOWN と推論型を対応付ける。長さ NULL の規範判断は C26。 | C8、C14 |
-| C16 構文導出 | `5.2:L1.1` `5.2:L1.2` `5.2:L1.3` `5.2:L1.4` `5.2:L1.5` | 根拠不足。`parse.c:next_token`/`expression`/`value_expression`/`parse_predicate` と補正 XML。必須 production×親 site×選択・反復・省略を列挙し C の受理/拒否・AST と照合。既存162入力は全導出の証明ではない。 | なし |
+| C16 構文導出 | `5.2:L1.1` `5.2:L1.2` `5.2:L1.3` `5.2:L1.4` `5.2:L1.5` | 根拠不足。`parse.c:next_token`/`expression`/`value_expression`/`parse_predicate` と補正 XML。必須 production×親 site×選択・反復・省略を列挙し C の受理/拒否・AST と照合。上記166入力と5 production の接続は全導出の証明ではなく、未訪問の親/site と実 C の分岐を引き続き対応付ける。 | なし |
 | C17 規則適用 | `5.3.1:D6` `5.3.2.3:D4` `5.3.2.4:D4` `5.3.2.6:D1` `5.3.4:D2` | 根拠不足。`parse.c` → `plan.c:resolve_working_types`/`resolve_exists_match` → `execute.c`。それぞれ制限の先行、request 依存条件、包含する親子条件、暗黙構文の効果、subclause 必須入力を条文から別々に特定し段階と結果を照合。具体的な全適用領域は未確定。 | C5、C6、C16 |
-| C18 graph scope | `6:SR7` | 根拠不足。`plan.c:check_select_graph_scope`/`require_working_graph`/`resolve_graph_ref`/`resolve_match_graphs`。request/session の選択 graph→各必須 MATCH/子 scope への参照と欠落時拒否を照合。 | C1 |
+| C18 graph scope | `6:SR7` | 規格解釈と根拠不足。上記の session graph 未設定時の IG/WGS site の整合を判断し、`plan.c:check_select_graph_scope`/`require_working_graph`/`resolve_graph_ref`/`resolve_match_graphs` の全必須 caller と child/optimized path を照合する。 | C1 |
 | C19 出力とページ | `14.10:SR4` `14.11:SR11` `14.11:GR3` `14.11:GR4` `16.17:SR1` `16.17:SR5` | 根拠不足。`plan.c:resolve_working_types`/`emit_staged_result_scalar`/`checked_distinct_record`/`check_order_domains`、`execute.c:form_projected_tuple` と sort/page。heading・各 occurrence 評価→DISTINCT→sort/page の必須経路を照合。Cor.1 の FINISH、GA03 の明示 NULL 配置は対象外。 | C5、C8、C21 |
 | C20 MATCH | `16.3:SR20` `16.3:GR4` `16.3:GR6` | 根拠不足と規格解釈。`plan.c:resolve_bindings`/`emit_fixed_match_chain` と `execute.c:fixed_product_scan`。空入力の静的拒否・field 順・候補比較・identity join を別々に照合。最初の名前付き MATCH の単位行と §22.13 の整合は C30 の判断待ち。 | C2、C3、C6、C18、C21、C30 |
 | C21 比較 | `19.3:SR2` | 根拠不足。`parse.c:comparison`/`lower_object_comparison`、`types.c:gql_types_compatible`/`gql_order_types`、reference/JSON 比較。必須 family×方向/反転/否定×静的適格性×実値比較を分離して照合。 | C2、C9、C30 |
@@ -101,8 +163,8 @@ P1 判定には C32 の両包括主張と対象構成の C33 を含む全必須�
 
 **着手順:** 規格判断待ちなしに着手できるのは C16 の必須 production/親 site の未訪問接続、
 C8/C14 の必須 constructor→site→consumer 対応、C31 の必須到達診断の発生点→配送接続。
-ただし C16 の次の未訪問 production と親 site の**具体的IDは未特定**であり、
-先に補正 XML・台帳・既存 parser 接続を対応付けて選定する。未特定のまま実装修正に着手しない。
+C16 の今回の接続対象は上記5 production であり、次の対象は未訪問集合から
+補正 XML・台帳・既存 parser 接続を対応付けて選定する。未特定のまま実装修正に着手しない。
 表作成時に候補とした C31 の `numeric_literal` 範囲外分岐は、上記のとおり
 非適合 source に対する実装選択と判明し、発生点から client までの回帰を追加した。
 他の必須到達診断は引き続き未完。C8/C14 でも具体的な
