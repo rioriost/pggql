@@ -15,6 +15,7 @@
 
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_from_numeric);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_multiply);
+PG_FUNCTION_INFO_V1(pg_gql_wide_exact_add);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_to_numeric);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_compare);
 
@@ -80,6 +81,8 @@ write_wide_exact(const char *digits, Size length, uint32 scale, bool negative)
 
 	while (length > 1 && *digits == '0')
 	{
+		if ((length & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
 		digits++;
 		length--;
 	}
@@ -103,6 +106,32 @@ write_wide_exact(const char *digits, Size length, uint32 scale, bool negative)
 	data[7] = scale;
 	memcpy(data + 8, digits, length);
 	return result;
+}
+
+static int
+wide_exact_magnitude_compare(WideExact left, WideExact right)
+{
+	bool		left_zero = left.length == 1 && left.digits[0] == '0';
+	bool		right_zero = right.length == 1 && right.digits[0] == '0';
+	int64		left_exponent = (int64) left.length - left.scale;
+	int64		right_exponent = (int64) right.length - right.scale;
+	Size		length = Max(left.length, right.length);
+
+	if (left_zero || right_zero)
+		return left_zero ? (right_zero ? 0 : -1) : 1;
+	if (left_exponent != right_exponent)
+		return left_exponent < right_exponent ? -1 : 1;
+	for (Size i = 0; i < length; i++)
+	{
+		char		a = i < left.length ? left.digits[i] : '0';
+		char		b = i < right.length ? right.digits[i] : '0';
+
+		if ((i & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
+		if (a != b)
+			return a < b ? -1 : 1;
+	}
+	return 0;
 }
 
 Datum
@@ -224,6 +253,82 @@ pg_gql_wide_exact_multiply(PG_FUNCTION_ARGS)
 }
 
 Datum
+pg_gql_wide_exact_add(PG_FUNCTION_ARGS)
+{
+	bytea	   *left_arg = PG_GETARG_BYTEA_PP(0);
+	bytea	   *right_arg = PG_GETARG_BYTEA_PP(1);
+	WideExact	left = read_wide_exact(left_arg);
+	WideExact	right = read_wide_exact(right_arg);
+	uint32		scale = Max(left.scale, right.scale);
+	bool		add;
+	Size		left_padding;
+	Size		right_padding;
+	Size		length;
+	char	   *digits;
+	int			carry = 0;
+	bytea	   *result;
+
+	if (PG_GETARG_BOOL(2))
+		right.negative = !right.negative;
+	add = left.negative == right.negative;
+	if (!add)
+	{
+		int			comparison = wide_exact_magnitude_compare(left, right);
+
+		if (comparison == 0)
+		{
+			result = write_wide_exact("0", 1, scale, false);
+			PG_FREE_IF_COPY(right_arg, 1);
+			PG_FREE_IF_COPY(left_arg, 0);
+			PG_RETURN_BYTEA_P(result);
+		}
+		if (comparison < 0)
+		{
+			WideExact	swap = left;
+
+			left = right;
+			right = swap;
+		}
+	}
+	left_padding = scale - left.scale;
+	right_padding = scale - right.scale;
+	length = Max(left.length == 1 && left.digits[0] == '0' ? 0 : left.length + left_padding,
+				 right.length == 1 && right.digits[0] == '0' ? 0 : right.length + right_padding);
+	if (length > MaxAllocSize - VARHDRSZ - 9)
+		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						errmsg("GQL exact addition exceeds the allocation limit")));
+	digits = palloc(length + 1);
+	/* Align with virtual trailing zeros; each output position is visited once. */
+	for (Size i = 0; i < length; i++)
+	{
+		int			a = i >= left_padding && i - left_padding < left.length ?
+			left.digits[left.length - 1 - (i - left_padding)] - '0' : 0;
+		int			b = i >= right_padding && i - right_padding < right.length ?
+			right.digits[right.length - 1 - (i - right_padding)] - '0' : 0;
+		int			value = add ? a + b + carry : a - b - carry;
+
+		if ((i & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
+		if (add)
+		{
+			digits[length - i] = '0' + value % 10;
+			carry = value / 10;
+		}
+		else
+		{
+			carry = value < 0;
+			digits[length - i] = '0' + (value < 0 ? value + 10 : value);
+		}
+	}
+	digits[0] = '0' + carry;
+	result = write_wide_exact(digits, length + 1, scale, left.negative);
+	pfree(digits);
+	PG_FREE_IF_COPY(right_arg, 1);
+	PG_FREE_IF_COPY(left_arg, 0);
+	PG_RETURN_BYTEA_P(result);
+}
+
+Datum
 pg_gql_wide_exact_to_numeric(PG_FUNCTION_ARGS)
 {
 	bytea	   *arg = PG_GETARG_BYTEA_PP(0);
@@ -276,8 +381,6 @@ pg_gql_wide_exact_compare(PG_FUNCTION_ARGS)
 	bytea	   *right_arg = PG_ARGISNULL(1) ? NULL : PG_GETARG_BYTEA_PP(1);
 	WideExact	left = {0};
 	WideExact	right = {0};
-	bool		left_zero;
-	bool		right_zero;
 	int			result = 0;
 
 	if (left_arg)
@@ -292,42 +395,11 @@ pg_gql_wide_exact_compare(PG_FUNCTION_ARGS)
 			PG_FREE_IF_COPY(right_arg, 1);
 		PG_RETURN_NULL();
 	}
-	left_zero = left.length == 1 && left.digits[0] == '0';
-	right_zero = right.length == 1 && right.digits[0] == '0';
-	if (left_zero || right_zero)
-	{
-		if (!left_zero)
-			result = left.negative ? -1 : 1;
-		else if (!right_zero)
-			result = right.negative ? 1 : -1;
-	}
-	else if (left.negative != right.negative)
+	if (left.negative != right.negative)
 		result = left.negative ? -1 : 1;
 	else
 	{
-		int64		left_exponent = (int64) left.length - left.scale;
-		int64		right_exponent = (int64) right.length - right.scale;
-
-		if (left_exponent != right_exponent)
-			result = left_exponent < right_exponent ? -1 : 1;
-		else
-		{
-			Size		length = Max(left.length, right.length);
-
-			for (Size i = 0; i < length; i++)
-			{
-				char		a = i < left.length ? left.digits[i] : '0';
-				char		b = i < right.length ? right.digits[i] : '0';
-
-				if ((i & 4095) == 0)
-					CHECK_FOR_INTERRUPTS();
-				if (a != b)
-				{
-					result = a < b ? -1 : 1;
-					break;
-				}
-			}
-		}
+		result = wide_exact_magnitude_compare(left, right);
 		if (left.negative)
 			result = -result;
 	}

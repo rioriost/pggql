@@ -57,6 +57,11 @@ my $wide_requests = q{
         details text;
     BEGIN
         ASSERT (SELECT v FROM gql.request('RETURN '||product||'>0 AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request('RETURN ('||product||'+0)>0 AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request(
+            'RETURN (0-'||product||')=(-1*'||product||') AS v') AS t(v boolean));
+        ASSERT (SELECT v=0 AND scale(v)=16383 FROM gql.request(
+            'RETURN ('||product||'-'||product||') AS v') AS t(v numeric));
         ASSERT (SELECT v FROM gql.request(
             'RETURN (1/0*'||factor||repeat('*'||factor,16)||'*NULL) IS NULL AS v') AS t(v boolean));
         FOR i IN 1..17 LOOP
@@ -66,6 +71,8 @@ my $wide_requests = q{
         expected := (left(digits,length(digits)-16383)||'.'||right(digits,16383))::numeric;
         ASSERT (SELECT v=expected FROM gql.request(
             'RETURN ('||product||'*'||scale_factor||') AS v') AS t(v numeric));
+        ASSERT (SELECT v=expected FROM gql.request(
+            'RETURN (('||product||'+0)*'||scale_factor||') AS v') AS t(v numeric));
         BEGIN
             PERFORM FROM gql.request('RETURN '||product||' AS v') AS t(v numeric);
             RAISE EXCEPTION 'expected SQL numeric output range error';
@@ -78,28 +85,36 @@ my $wide_requests = q{
     SELECT 'wide exact requests checked';
 };
 is($node->safe_psql('postgres', $wide_requests), 'wide exact requests checked',
-    'fresh catalog executes wide exact comparisons, NULL guards and late numeric output');
+    'fresh catalog executes wide exact comparisons, addition, NULL guards and late numeric output');
 
 # An already-created catalog of this development version may predate the
 # private exact helpers. Its ordinary requests must retain the old behavior.
-$node->safe_psql('postgres', q{
-    ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
-    DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
-});
 is($node->safe_psql('postgres', q{
     SELECT gql.request('CREATE GRAPH upgrade_exact ANY');
     SELECT gql.request('SESSION SET GRAPH upgrade_exact');
-    CREATE FUNCTION pg_temp.old_wide_status(is_comparison boolean DEFAULT false)
+    CREATE FUNCTION pg_temp.old_wide_status(is_comparison boolean DEFAULT false,
+        is_addition boolean DEFAULT false)
         RETURNS text LANGUAGE plpgsql AS $$
     DECLARE
         product text := '(1/3)' || repeat('*(1/3)',16);
     BEGIN
-        PERFORM FROM gql.request('RETURN ('||product||') '||
+        PERFORM FROM gql.request('RETURN ('||product||
+            CASE WHEN is_addition THEN '+0' ELSE '' END||') '||
             CASE WHEN is_comparison THEN '>0' ELSE 'IS NOT NULL' END||' AS v') AS t(v boolean);
         RETURN '00000';
     EXCEPTION WHEN OTHERS THEN
         RETURN SQLSTATE;
     END $$;
+    ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
+    DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
+    SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(true),
+           pg_temp.old_wide_status(true,true);
+    CREATE FUNCTION gql._wide_exact_add(bytea,bytea,boolean) RETURNS bytea
+        LANGUAGE sql AS 'SELECT NULL::bytea';
+    SELECT pg_temp.old_wide_status(true,true);
+    DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
+    ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
+    DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(true);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_from_numeric(numeric);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
@@ -120,7 +135,7 @@ is($node->safe_psql('postgres', q{
     DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     DROP FUNCTION gql._wide_exact_to_numeric(bytea);
     SELECT gql.request('DROP GRAPH upgrade_exact');
-}), "00000|22003\n22003|42\n22003",
+}), "00000|00000|22003\n22003\n00000|22003\n22003|42\n22003",
     'development catalog without owned exact helpers keeps the original execution path');
 $node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
 

@@ -69,15 +69,19 @@ than `2^-1074` raises `22003` even if it would round to the least subnormal
 and set-function results are unchanged.
 Binary arithmetic with only exact operands normally uses `numeric`. In `gql.request`,
 an exact product's declared scale is the sum of the operand scales (§20.21 SR 1).
-Supported direct, statically typed product trees retain wider intermediate products
+Addition and subtraction declare the larger operand scale. Supported direct, statically
+typed trees of multiplication and binary addition/subtraction retain wider intermediate values
 without rounding, including for `IS NULL` tests, closed exact equality/ordering
-comparisons, and later multiplication. The SQL
+comparisons, and later operations in the same tree. Addition/subtraction align decimal
+coefficients with virtual trailing zeros and visit each result position once. The SQL
 carrier holds up to 16,383 fractional digits: when a numeric result is required,
-it delivers the exact product if all digits beyond that limit are zero, and raises
-`22003` if any are nonzero. Captured replay, open operands, other arithmetic operators
-and values crossing a projected/stored boundary do not generally use this intermediate
+it delivers the exact value if all digits beyond that limit are zero, and raises
+`22003` if any are nonzero. Division or unary signs consuming wider values, captured replay,
+open operands and values crossing a projected/stored boundary do not generally use this intermediate
 representation. Each parenthesized arithmetic scope retains its own primary NULL gate;
-an unparenthesized division in a product is not moved outside that gate. Comparisons
+an unparenthesized division in a product is not moved outside that gate. The left numeric
+expression of binary addition/subtraction remains independent and runs only after the
+right term's primary NULL gate permits the operation. Comparisons
 evaluate both predicands, including a NULL-producing one. An existing `1.0.2-alpha1`
 catalog retains the previous execution path for any private helpers it lacks; no
 same-version catalog migration is performed.

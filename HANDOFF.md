@@ -1,5 +1,56 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C25 wide exact 加減算（2026-12-24）
+
+出発点は clean `1f1458e805ae8b9ab95d1e5affa7b3cf589390b4`。
+候補 `61d508b51479bb2a6f7ad6480d73b066f48126ad` の直接親
+`d3be761e506ce4b53a98c406723569ffc0d4a5e9` からの9ファイル差分のみを採用。
+候補 patch SHA-256 は
+`316d5e943dfc2d416599b6accda387cb61bdff0210e6ddebc286431396ef507f`。
+中央に候補を適用した tree と、候補に中央差分を逆順適用した tree は
+`528d894b69098a9b6159b10ad9a7767b141a3dd8` で完全一致した。
+9ファイル中8ファイルは候補の blob と一致し、`plan.c` は中央の C19 を保持するため
+blob が異なるが、この順序交換によって候補差分がそのまま反映されたことを確認した。
+中央の `query.sql` sort/range 対照、C16 理由訂正、台帳と C33 refs は変更していない。
+
+閉じた exact の直接乗算・二項加減算木を private carrier で処理し、
+加減算は最大尺度に揃えた係数を扱う。NULL test・closed exact 比較・同じ木内の
+後続演算では numeric 境界より広い中間値を保持し、SQL numeric として公開する際に
+非ゼロ桁が失われる場合は引き続き `22003`。同版 alpha catalog に加算 helper が
+存在しない、または extension の所有でない場合は旧経路へ fallback し、同版を
+暗黙に移行しない。division や単項符号で wide 値を消費する経路、open operand、
+captured replay、projection/storage 越しの一般化は今回の対象ではない。
+
+候補の `query_type_resolution` は、前項で未解決だった `(P+0)>0`
+（`P` は `(1/3)` 17個の積）の成功、`P-P=0` と numeric 公開尺度、
+独立係数を用いた late scaling、`P+0` の numeric 公開 `22003` を検査する。
+左右それぞれの到達 division-by-zero `22012`、NULL guard、未到達 CASE、
+不適合型 `42000` と DETAIL も分ける。scale 1000000 の carrier、
+符号/尺度が異なる独立 numeric 254組、整数桁 overflow・allocation limit・不正
+carrier の対照も含む。単独 FILTER の成功例は optional GQ08 と明示しており、
+必須の根拠には数えない。
+
+中央の統合 tree に対し、stock Bookworm PG18.7/19.0 でそれぞれ
+`make -s -f Makefile.pgxs installcheck` を実行し、両方とも SQL 48/48・
+isolation 23/23・TAP 5ファイル222/222に成功した。`query_type_resolution`
+と `003_upgrade.pl` 内の assertion は、fresh・正式 1.0.1 からの upgrade、
+旧 alpha の helper 欠落/無所有を含む。完全ログを既存
+`tools/iso_coverage.py:check_log` に渡し、各76 named cases の suite 順序・
+件数と skip のない TAP を照合した。ログ SHA-256 は PG18
+`233b5da08da7104bdd009dd424051ebdc885c92b5a45db5027bfec775f7c1172`、
+PG19 `94559d857b095a21263184d5c36c85eafbe64e76eec00f071930bab7abfa879c`。
+同じ入力で `python3 -B test/check_conformance.py` も41/41成功。
+初回から両版全 suite が成功し、既存期待の追加変更は不要だった。
+
+product/test fingerprint は
+`2cfa92faaea0716d77146004c6661f776c2beea4df1bc792455e82063c107413`、
+review fingerprint は親と同じ
+`1809c1dee4afb3bcbe9925ace7ca651e273d922f5e357e5c755cbe49e97cf7c1`。
+検証結果は上記の通常 Bookworm 2構成と明示した木だけに帰属する。
+同期を含む4構成 matrix・Unicode corpus は未実行で、旧 snapshot の証拠を
+新 fingerprint に転用しない。台帳・verdict・P2/P3 は変更せず、
+通常 Bookworm の4件 unverified と P1 未完を維持する。
+
 ## 再開点追記：C16 feature-arm の理由訂正（2026-12-24）
 
 出発点は clean `1f13092a5f5a429c22236305261bd9364bdf0015`。

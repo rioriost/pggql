@@ -7547,6 +7547,104 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) AS t(v boolean)),q;
 END $wide_exact_comparison$;
 
+DO $wide_exact_addition$
+DECLARE
+    factor constant text := '(1/3)';
+    factors constant text := factor||repeat('*'||factor,16);
+    product constant text := '('||factors||')';
+    scale_factor constant text := '('||repeat('100000000*',77)||'10)';
+    coefficient numeric := 1;
+    digits text;
+    expected numeric;
+    item record;
+    q text;
+    state text;
+    details text;
+    args gql.parameter[];
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('('||product||'+0)>0',true),
+        ('('||product||'+0)='||product,true),
+        ('('||product||'+'||product||')=(2*'||product||')',true),
+        ('(0-'||product||')=(-1*'||product||')',true),
+        ('(0-'||product||')<0',true),
+        ('('||product||'-'||product||')=0',true),
+        ('(('||product||'-'||product||')+('||product||'-'||product||'))=0',true),
+        ('('||product||'-0)='||product,true),
+        ('(('||product||'+'||product||')-'||product||')='||product,true),
+        ('(('||product||'+1)-1)='||product,true),
+        ('('||product||'+(0-'||product||'))=0',true),
+        ('((0-'||product||')-'||product||')=(-2*'||product||')',true),
+        ('('||product||'+NULLIF(1/3,1/3))>0',NULL),
+        ('(NULLIF(1/3,1/3)+'||product||')>0',NULL),
+        ('(1/0*'||factors||'+NULL) IS NULL',true),
+        ('((1/0)*'||factors||'+NULL) IS NULL',true),
+        ('(0+1/0*'||factors||'*NULL) IS NULL',true),
+        ('((1/0)+'||factors||'*NULL) IS NULL',true),
+        ('(('||product||'+(1/0))+NULL) IS NULL',true),
+        ('CASE WHEN TRUE THEN ('||product||'+0)>0 ELSE FALSE END',true),
+        ('CASE WHEN FALSE THEN ('||product||'+(1/0))>0 ELSE TRUE END',true)
+    ) AS cases(expression,expected) LOOP
+        q := 'RETURN '||item.expression||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        ASSERT (SELECT v IS NOT DISTINCT FROM item.expected FROM gql.request(q) AS t(v boolean)),q;
+    END LOOP;
+    FOR i IN 1..17 LOOP
+        coefficient := coefficient*repeat('3',1000)::numeric;
+    END LOOP;
+    digits := coefficient::text;
+    expected := (left(digits,length(digits)-16383)||'.'||right(digits,16383))::numeric;
+    q := 'RETURN (('||product||'+0)*'||scale_factor||') AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+        NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+    ASSERT pg_temp.aggregate_site(q,'DECIMAL(148072,17000)',true),q;
+    ASSERT (SELECT v=expected FROM gql.request(q) AS t(v numeric)),q;
+    q := 'RETURN ('||product||'-'||product||') AS v';
+    ASSERT pg_temp.aggregate_site(q,'DECIMAL(148072,17000)',true),q;
+    ASSERT (SELECT v=0 AND scale(v)=16383 FROM gql.request(q) AS t(v numeric)),q;
+    FOR item IN SELECT * FROM (VALUES
+        (gql.pack_exact_scalar(0::numeric),true),
+        (gql.pack_null_parameter('numeric',0),NULL)
+    ) AS parameters(value,expected) LOOP
+        args := ARRAY[ROW('x',item.value)::gql.parameter];
+        q := 'RETURN ('||product||'+$x)>0 AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT (SELECT v IS NOT DISTINCT FROM item.expected FROM gql.request(q,args) AS t(v boolean)),q;
+    END LOOP;
+    FOR item IN SELECT * FROM (VALUES
+        ('RETURN ('||product||'+0) AS v','22003'),
+        ('RETURN (0-'||product||') AS v','22003'),
+        ('RETURN ('||product||'+(1/0))>0 AS v','22012'),
+        ('RETURN ((1/0)+'||product||')>0 AS v','22012'),
+        ('RETURN (0+(1/0)*'||factors||'*NULL) IS NULL AS v','22012'),
+        ('RETURN ('||product||'+(1/0)*NULL) IS NULL AS v','22012'),
+        ('RETURN CASE WHEN TRUE THEN TRUE ELSE ('||product||'+TRUE*NULL)>0 END AS v','42000')
+    ) AS cases(query,expected) LOOP
+        q := item.query;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        BEGIN
+            IF item.expected='22003' THEN
+                ASSERT pg_temp.aggregate_site(q,'DECIMAL(148072,17000)',true),q;
+                PERFORM FROM gql.request(q) AS t(v numeric);
+            ELSE
+                PERFORM FROM gql.request(q) AS t(v boolean);
+            END IF;
+            RAISE EXCEPTION 'expected % in %',item.expected,q;
+        EXCEPTION WHEN numeric_value_out_of_range OR division_by_zero OR SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,details=PG_EXCEPTION_DETAIL;
+            ASSERT state=item.expected AND details='Status: error: '||CASE state
+                WHEN '22003' THEN 'data exception - numeric value out of range'
+                WHEN '22012' THEN 'data exception - division by zero'
+                ELSE 'syntax error or access rule violation' END,q||' '||details;
+        END;
+    END LOOP;
+    -- Standalone FILTER remains optional GQ08, not a mandatory success witness.
+    q := 'FILTER WHERE ('||product||'+0)>0 RETURN TRUE AS v';
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GQ08'];
+    ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)),q;
+END $wide_exact_addition$;
+
 DO $wide_exact_carrier$
 DECLARE
     a numeric;
@@ -7561,6 +7659,13 @@ BEGIN
         value := gql._wide_exact_multiply(gql._wide_exact_from_numeric(a),gql._wide_exact_from_numeric(b));
         ASSERT gql._wide_exact_to_numeric(value)=a*b;
         ASSERT scale(gql._wide_exact_to_numeric(value))=scale(a)+scale(b);
+        ASSERT gql._wide_exact_compare(value,gql._wide_exact_from_numeric(a*b))=0;
+        value := gql._wide_exact_add(gql._wide_exact_from_numeric(a),gql._wide_exact_from_numeric(b),false);
+        ASSERT gql._wide_exact_to_numeric(value)=a+b;
+        ASSERT scale(gql._wide_exact_to_numeric(value))=greatest(scale(a),scale(b));
+        value := gql._wide_exact_add(gql._wide_exact_from_numeric(a),gql._wide_exact_from_numeric(b),true);
+        ASSERT gql._wide_exact_to_numeric(value)=a-b;
+        ASSERT scale(gql._wide_exact_to_numeric(value))=greatest(scale(a),scale(b));
         ASSERT gql._wide_exact_compare(gql._wide_exact_from_numeric(a),gql._wide_exact_from_numeric(b))=
             (a>b)::integer-(a<b)::integer;
     END LOOP;
@@ -7570,9 +7675,16 @@ BEGIN
         value := gql._wide_exact_multiply(gql._wide_exact_from_numeric(a),gql._wide_exact_from_numeric(b));
         ASSERT gql._wide_exact_to_numeric(value)=a*b;
         ASSERT scale(gql._wide_exact_to_numeric(value))=scale(a)+scale(b);
+        ASSERT gql._wide_exact_compare(value,gql._wide_exact_from_numeric(a*b))=0;
+        value := gql._wide_exact_add(gql._wide_exact_from_numeric(a),gql._wide_exact_from_numeric(b),false);
+        ASSERT gql._wide_exact_to_numeric(value)=a+b;
+        ASSERT scale(gql._wide_exact_to_numeric(value))=greatest(scale(a),scale(b));
+        value := gql._wide_exact_add(gql._wide_exact_from_numeric(a),gql._wide_exact_from_numeric(b),true);
+        ASSERT gql._wide_exact_to_numeric(value)=a-b;
+        ASSERT scale(gql._wide_exact_to_numeric(value))=greatest(scale(a),scale(b));
         ASSERT gql._wide_exact_compare(gql._wide_exact_from_numeric(a),gql._wide_exact_from_numeric(b))=
             (a>b)::integer-(a<b)::integer;
-        ASSERT gql._wide_exact_compare(value,gql._wide_exact_from_numeric(a*b))=0;
+        ASSERT gql._wide_exact_compare(value,gql._wide_exact_from_numeric(a-b))=0;
     END LOOP;
     value := gql._wide_exact_multiply(gql._wide_exact_from_numeric(long_value),
                                       gql._wide_exact_from_numeric(0.1));
@@ -7599,6 +7711,45 @@ BEGIN
     EXCEPTION WHEN invalid_parameter_value THEN NULL;
     END;
 END $wide_exact_carrier$;
+
+DO $wide_exact_add_carrier$
+DECLARE
+    tiny constant bytea := decode('47570100','hex')||int4send(1000000)||convert_to('1','UTF8');
+    one constant bytea := gql._wide_exact_from_numeric(1);
+    combined bytea;
+    value bytea;
+    details text;
+BEGIN
+    combined := gql._wide_exact_add(one,tiny,false);
+    ASSERT octet_length(combined)=1000009;
+    ASSERT gql._wide_exact_compare(combined,one)>0;
+    value := gql._wide_exact_add(combined,one,true);
+    ASSERT gql._wide_exact_compare(value,tiny)=0;
+    ASSERT octet_length(value)=9;
+    value := gql._wide_exact_add(combined,tiny,true);
+    ASSERT gql._wide_exact_compare(value,one)=0;
+    value := gql._wide_exact_add(tiny,tiny,true);
+    ASSERT octet_length(value)=9 AND
+        gql._wide_exact_to_numeric(value)=0 AND scale(gql._wide_exact_to_numeric(value))=16383;
+    BEGIN
+        PERFORM gql._wide_exact_add(gql._wide_exact_from_numeric(repeat('9',131072)::numeric),one,false);
+        RAISE EXCEPTION 'expected exact addition integral overflow';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+        ASSERT details='Status: error: data exception - numeric value out of range',details;
+    END;
+    BEGIN
+        PERFORM gql._wide_exact_add(one,
+            decode('47570100','hex')||int4send(2147352575)||convert_to('1','UTF8'),false);
+        RAISE EXCEPTION 'expected aligned coefficient allocation limit';
+    EXCEPTION WHEN program_limit_exceeded THEN NULL;
+    END;
+    BEGIN
+        PERFORM gql._wide_exact_add(one,decode('47570100000000023030','hex'),false);
+        RAISE EXCEPTION 'expected invalid addition carrier';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+END $wide_exact_add_carrier$;
 
 -- §20.9 SR 8 d) iii). Exact AVG keeps at least the operand's declared
 -- precision and scale, even when all input values are NULL.
