@@ -4085,6 +4085,48 @@ check_open_float_context(void)
 	}
 }
 
+/* §20.21 SR 1(b) and ID067. Operand repair can select either numeric
+ * family. The exact result still has the request's fixed quotient scale. */
+static void
+check_open_quotient_descriptor(void)
+{
+	static const char source[] = "MATCH (n:N) RETURN n.v/2 AS q";
+	static const char sql[] =
+		"SELECT array_agg(value.exact ORDER BY value.exact) = ARRAY[0.5,1]::numeric[]"
+		" AND bool_and(scale(value.exact) = 1000 AND value.approximate IS NULL)"
+		" FROM gql.request($1) AS r(q gql.property_scalar),"
+		" LATERAL gql.unpack_numeric_scalar(r.q) AS value";
+	static const char *const scopes[] = {"MATCH (n:N)", "MATCH (n:Missing)"};
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(source);
+	bool		isnull;
+	Datum		result;
+
+	for (int i = 0; i < lengthof(scopes); i++)
+	{
+		const GqlQuery *query = fixed_result_query("ctx25", psprintf(
+			"%s RETURN n.v/2 AS q,n.v+1 AS s,1/2 AS c", scopes[i]));
+		const GqlValueType *row = query->sites->composite.result->element;
+		const GqlValueType *quotient = checked_result_field(query, "q", GQL_TYPED_ANY, true, -1);
+		const GqlValueType *sum = checked_result_field(query, "s", GQL_TYPED_ANY, true, -1);
+		const GqlValueType *control = checked_result_field(query, "c", GQL_TYPED_DEC, true, 1000);
+		const GqlValueType *exact = gql_type_component(gql_closed_field_type(row, "q"), GQL_TYPED_DEC);
+		const GqlValueType *sum_exact = gql_type_component(gql_closed_field_type(row, "s"), GQL_TYPED_DEC);
+
+		VERIFY(!quotient->open && list_length(quotient->members) == 2);
+		VERIFY(!sum->open && list_length(sum->members) == 2);
+		VERIFY(gql_type_component(gql_closed_field_type(row, "q"), GQL_TYPED_FLOAT));
+		VERIFY(exact && !gql_type_precedence(control, exact));
+		VERIFY(sum_exact && sum_exact->scale == GQL_MAX_EXACT_SCALE);
+	}
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) UNION ALL SELECT FROM gql.flag($1,'ctx25')",
+							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 /* An occurrence input can vary in value while its declaration remains
  * fixed across every arm using the shared probe. */
 static void
@@ -5099,7 +5141,7 @@ check_unit_result_type_names(void)
 	const GqlValueType *product = checked_result_field(query, "p", GQL_TYPED_DEC, true, 2000);
 	const GqlValueType *boolean = checked_result_field(query, "b", GQL_TYPED_BOOL, true, -1);
 	const GqlValueType *string = checked_result_field(query, "s", GQL_TYPED_STRING, true, -1);
-	const GqlValueType *types[] = {integer, count, approximate, quotient, product, boolean, string};
+	GqlValueType types[] = {*integer, *count, *approximate, *quotient, *product, *boolean, *string};
 	const GqlValueType *variants[lengthof(types)][2];
 	GqlNumericDescriptor numeric;
 	GqlSimpleDescriptor simple;
@@ -5119,7 +5161,7 @@ check_unit_result_type_names(void)
 	 * such as the precision and scale in a DECIMAL specification. */
 	for (int i = 0; i < lengthof(types); i++)
 		for (int nullable = 0; nullable < 2; nullable++)
-			variants[i][nullable] = gql_type_variant(types[i], nullable);
+			variants[i][nullable] = gql_type_variant(&types[i], nullable);
 	for (int i = 0; i < lengthof(types); i++)
 		for (int j = 0; j < lengthof(types); j++)
 			for (int left = 0; left < 2; left++)
@@ -5543,6 +5585,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_reference_parameter_choices();
 	check_shared_literal_null_sites();
 	check_open_float_context();
+	check_open_quotient_descriptor();
 	check_implicit_property_order();
 	q = working_query("RETURN SESSION_USER AS u,TRUE AS b,(UNKNOWN) AS z,NULL AS d,"
 					  "(TRUE AND FALSE) AS x,NOT (FALSE IS TRUE) AS y,'a''b' AS s");

@@ -49119,14 +49119,26 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 	}
 	if (expr->map_property)
 	{
+		const GqlScalarExpr *scalar = expr->kind == GQL_EXPR_COMPOUND ? expr->compound : NULL;
+
 		/* §20.21 SR 1–3. Open arithmetic can produce only numbers or
 		 * NULL. A raw property's Boolean and string alternatives would
 		 * make even two arithmetic columns fail declared comparability. */
-		if (resolved_numeric_projection(expr) ||
-			(expr->kind == GQL_EXPR_COMPOUND && scalar_is_arithmetic(expr->compound)))
+		if (resolved_numeric_projection(expr) || (scalar && scalar_is_arithmetic(scalar)))
+		{
+			int			scale = GQL_MAX_EXACT_SCALE;
+
+			/* ID067 fixes the scale whenever ordinary request division
+			 * selects the exact domain, even if it may also select FLOAT. */
+			if (scalar && scalar->request_semantics && scalar->kind == GQL_SCALAR_DIVIDE &&
+				!scalar->arithmetic_steps && !scalar->arithmetic_op_sql &&
+				!scalar->arithmetic_program_sql && !scalar->arithmetic_leaf_inputs &&
+				scalar->captured_rhs_count == 0)
+				scale = GQL_EXACT_QUOTIENT_SCALE;
 			return gql_union_type(list_make2(
-				gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, GQL_MAX_EXACT_SCALE, true),
+				gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, true),
 				gql_value_type(GQL_TYPED_FLOAT, true)));
+		}
 		return gql_scalar_property_type();
 	}
 	family = gql_carrier_family(expr->type);
