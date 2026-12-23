@@ -410,6 +410,87 @@ def check_arithmetic_derivations(rules, sql):
             raise ValueError(f"rejected XML arithmetic cannot have a value for {source!r}")
 
 
+def character_function_roots(node):
+    if node.symbol == "character string function":
+        yield node
+        return
+    for child in node.children:
+        yield from character_function_roots(child)
+
+
+def character_shape_and_value(rules, node):
+    """Evaluate the ASCII inputs of the short character-function corpus."""
+    if node.symbol == "character string literal":
+        ((kind, spelling),) = node.rhs
+        if kind != "lexeme":
+            raise ValueError("character function argument must have a complete lexeme")
+        return spelling, spelling[1:-1]
+    if node.symbol == "numeric value expression":
+        shape, value = arithmetic_shape_and_value(node)
+        if value.denominator != 1 or value < 0:
+            raise ValueError("character function corpus uses nonnegative integer lengths")
+        return shape, int(value)
+    if node.symbol == "substring function":
+        operator, _, source, _, length, _ = node.children
+        ((_, name),) = replay_derivation(rules, operator.symbol, operator)
+        arg, value = character_shape_and_value(rules, source)
+        width, count = character_shape_and_value(rules, length)
+        value = value[:count] if name == "LEFT" else value[max(0, len(value) - count):]
+        return f"{name}({arg},{width})", value
+    if node.symbol == "fold":
+        operator, _, source, _ = node.children
+        ((_, name),) = replay_derivation(rules, operator.symbol, operator)
+        arg, value = character_shape_and_value(rules, source)
+        return f"{name}({arg})", value.upper() if name == "UPPER" else value.lower()
+    if node.symbol == "single-character trim function":
+        _, operands, _ = node.children
+        options, source = operands.children
+        if options.children:
+            raise ValueError("character function corpus uses the short TRIM form")
+        arg, value = character_shape_and_value(rules, source)
+        return f"TRIM({arg})", value.strip(" ")
+    if node.symbol == "normalize function":
+        _, source, options, _ = node.children
+        arg, value = character_shape_and_value(rules, source)
+        form = "NFC"
+        if options.children:
+            (_, _), (_, form) = replay_derivation(rules, options.symbol, options)
+        return f"NORMALIZE({arg},{form})", value
+    (child,) = node.children
+    return character_shape_and_value(rules, child)
+
+
+def check_character_derivations(rules, sql):
+    block = sql.split("DO $character_derivation$", 1)[1].split("END $character_derivation$;", 1)[0]
+    cases = re.findall(
+        r"^\s*\(\$q\$(.*?)\$q\$, (\$q\$.*?\$q\$|NULL), ('[^']*'|NULL), '([^']+)'\),?$", block, re.M,
+    )
+    if len({src for src, _, _, _ in cases}) != 19 or len(cases) != 19:
+        raise ValueError("unexpected §5.2 character function witness count")
+    selected = dict(rules)
+    for lhs, rhs in (("value expression", ("common value expression",)),
+                     ("common value expression", ("string value expression",)),
+                     ("string value expression", ("character string value expression",))):
+        if rhs not in rules[lhs]:
+            raise ValueError(f"missing character function alternative of {lhs}")
+        selected[lhs] = [rhs]
+    for source, expected_shape, expected_value, expected_trace in cases:
+        valid = expected_shape != "NULL"
+        program, trace = derive_corpus_program(rules, source)
+        if (program is not None) != valid or trace != expected_trace:
+            raise ValueError(f"unexpected XML character function derivation or token spans for {source!r}")
+        tree, _ = derive_corpus_program(selected, source)
+        if (tree is not None) != valid:
+            raise ValueError(f"unexpected XML character function production for {source!r}")
+        if tree is not None:
+            (root,) = character_function_roots(tree)
+            shape, value = character_shape_and_value(selected, root)
+            if shape != expected_shape[3:-3] or value != expected_value[1:-1]:
+                raise ValueError(f"unexpected XML character function tree or value for {source!r}")
+        elif expected_value != "NULL":
+            raise ValueError(f"rejected XML character function cannot have a value for {source!r}")
+
+
 def check_corrections(rules):
     """Exercise the changed branches independently of the program examples."""
     # Replace each immediate child by a distinct terminal. This leaves the
@@ -475,6 +556,7 @@ def check_derivations(grammar):
         if shape != (None if expected == "NULL" else expected[1:-1]):
             raise ValueError(f"unexpected XML CASE production for {source!r}")
     check_arithmetic_derivations(rules, sql)
+    check_character_derivations(rules, sql)
 
 
 def check_descriptions(conditions):

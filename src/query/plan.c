@@ -5899,7 +5899,17 @@ expression_descriptor(const GqlScalarExpr *expr)
 		{
 			concat |= source->kind == GQL_SCALAR_CONCAT;
 			if (source->right && !optional)
-				optional = expression_descriptor(source->right)->nullable;
+			{
+				const GqlScalarExpr *argument = source->right;
+
+				/* §20.22 explicitly declares a nullable length type.
+				 * GR 1 still yields a material length from a material
+				 * argument, so SR 1 can retain the slice source type. */
+				if ((source->kind == GQL_SCALAR_LEFT || source->kind == GQL_SCALAR_RIGHT) &&
+					argument->kind == GQL_SCALAR_CHAR_LENGTH)
+					argument = argument->left;
+				optional = expression_descriptor(argument)->nullable;
+			}
 			source = source->left;
 		}
 		type = expression_descriptor(source);

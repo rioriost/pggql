@@ -166,6 +166,10 @@ The arithmetic corpus checks 50 accepted and five rejected integer programs.
 For each accepted program a numeric derivation of the XML yields an operator
 tree and an exact rational result. The SQL fixture checks the C tree before
 planning, the result of the public request and the feature flags.
+The character function corpus checks 13 accepted and six rejected ASCII
+programs. It compares written token ranges and parsed operands, including
+the comma and the explicit form in NORMALIZE. The AST and the public
+result also confirm NFC as the effective default.
 Each accepted program supplies an expansion tree. The checker replays its
 leftmost expansions and verifies that their terminal sequence is the source.
 The SQL request tests independently check the same acceptance decisions.

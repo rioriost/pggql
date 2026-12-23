@@ -957,6 +957,79 @@ pg_gql_test_arithmetic_syntax(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
 }
 
+static void
+append_character_syntax(StringInfo shape, const GqlScalarExpr *expr)
+{
+	const char *name;
+
+	check_stack_depth();
+	VERIFY(expr && !expr->byte_string_trim);
+	switch (expr->kind)
+	{
+		case GQL_SCALAR_LITERAL:
+			{
+				JsonbValue	value;
+
+				VERIFY(expr->value.literal && JsonbExtractScalar(&expr->value.literal->root, &value));
+				if (value.type == jbvString)
+					appendStringInfo(shape, "'%.*s'", value.val.string.len, value.val.string.val);
+				else
+					append_arithmetic_syntax(shape, expr);
+				return;
+			}
+		case GQL_SCALAR_LEFT:
+			name = "LEFT";
+			break;
+		case GQL_SCALAR_RIGHT:
+			name = "RIGHT";
+			break;
+		case GQL_SCALAR_UPPER:
+			name = "UPPER";
+			break;
+		case GQL_SCALAR_LOWER:
+			name = "LOWER";
+			break;
+		case GQL_SCALAR_TRIM:
+			VERIFY(expr->trim_mode == GQL_TRIM_BOTH && !expr->single_char_trim);
+			name = "TRIM";
+			break;
+		case GQL_SCALAR_NORMALIZE:
+			name = "NORMALIZE";
+			break;
+		default:
+			elog(ERROR, "unexpected expression in GQL character function syntax test");
+			pg_unreachable();
+	}
+	VERIFY((expr->right != NULL) == (expr->kind == GQL_SCALAR_LEFT || expr->kind == GQL_SCALAR_RIGHT));
+	appendStringInfo(shape, "%s(", name);
+	append_character_syntax(shape, expr->left);
+	if (expr->right)
+	{
+		appendStringInfoChar(shape, ',');
+		append_character_syntax(shape, expr->right);
+	}
+	if (expr->kind == GQL_SCALAR_NORMALIZE)
+		appendStringInfo(shape, ",%s", gql_normal_form_name(expr->normal_form));
+	appendStringInfoChar(shape, ')');
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_character_syntax);
+
+Datum
+pg_gql_test_character_syntax(PG_FUNCTION_ARGS)
+{
+	const GqlQuery *query = parse_test_request(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	const GqlExpr *projection;
+	StringInfoData shape;
+
+	VERIFY(list_length(query->projections) == 1);
+	projection = linitial(query->projections);
+	VERIFY(projection->kind == GQL_EXPR_COMPOUND && projection->compound);
+	initStringInfo(&shape);
+	append_character_syntax(&shape, projection->compound);
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
+}
+
 /* §14.9. A single physical sort can represent many empty statements.
  * Count their declared result sites, never their output rows. */
 static void
@@ -5215,6 +5288,47 @@ check_approximate_type_names(void)
 	}
 }
 
+/* §20.24 SR 1 and GR 1. An expressly nullable length declaration
+ * can still provide a material length from a material operand. */
+static void
+check_substring_length_nullability(void)
+{
+	static const char source[] =
+		"RETURN LEFT('ab',1) AS p, LEFT('ab',CHAR_LENGTH('x')) AS l,"
+		" RIGHT('ab',CHARACTER_LENGTH(UPPER('x'))) AS r,"
+		" UPPER(LEFT('ab',CHAR_LENGTH('x'))) AS f,"
+		" NORMALIZE(RIGHT('ab',CHAR_LENGTH('x'))) AS n,"
+		" LEFT('ab',CHAR_LENGTH('')) AS z, CHAR_LENGTH('x') AS k,"
+		" RIGHT('ab',CHAR_LENGTH(NULLIF('x','x'))) AS m,"
+		" LEFT(CASE WHEN FALSE THEN 'ab' END,CHAR_LENGTH('x')) AS s";
+	static const char sql[] =
+		"SELECT p = 'a' AND l = p AND r = 'b' AND f = 'A' AND n = r"
+		" AND z = '' AND k = 1 AND m IS NULL AND s IS NULL"
+		" FROM gql.request($1) r(p text,l text,r text,f text,n text,z text,k integer,m text,s text)";
+	static const char *const material[] = {"p", "l", "r", "f", "n", "z"};
+	GqlQuery   *query = working_query(source);
+	const GqlValueType *row = query->sites->composite.result->element;
+	const GqlValueType *computed = gql_closed_field_type(row, "l");
+	const GqlValueType *plain = checked_result_field(query, "p", GQL_TYPED_STRING, false, -1);
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(source);
+	bool		isnull;
+	Datum		result;
+
+	VERIFY(computed && !computed->nullable);
+	for (int i = 0; i < lengthof(material); i++)
+		VERIFY(!gql_type_precedence(plain, checked_result_field(query, material[i], GQL_TYPED_STRING, false, -1)));
+	checked_result_field(query, "k", GQL_TYPED_DEC, true, 0);
+	checked_result_field(query, "m", GQL_TYPED_STRING, true, -1);
+	checked_result_field(query, "s", GQL_TYPED_STRING, true, -1);
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1)", 1, &argtype, &argument,
+							 NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_result_sites);
 
 Datum
@@ -5235,6 +5349,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_unit_result_type_names();
 	check_unit_numeric_membership();
 	check_approximate_type_names();
+	check_substring_length_nullability();
 	check_exact_choice_product_scales();
 	check_parameter_sites();
 	check_replayed_arithmetic_context();

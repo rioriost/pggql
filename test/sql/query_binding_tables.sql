@@ -3996,6 +3996,58 @@ BEGIN
     END LOOP;
 END $arithmetic_derivation$;
 
+CREATE FUNCTION pg_temp.character_syntax(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_character_syntax' LANGUAGE C STRICT;
+
+-- §5.2 and §20.24. Check the written tokens as well as the effective
+-- function, including the implicit NFC and short TRIM defaults.
+DO $character_derivation$
+DECLARE
+    item record;
+    shape text;
+    value text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN LEFT('Ab c',2) AS v$q$, $q$LEFT('Ab c',2)$q$, 'Ab', 'word:0-6 word:7-11 punctuation:11-12 single-quoted:12-18 punctuation:18-19 integer:19-20 punctuation:20-21 word:22-24 word:25-26'),
+        ($q$RETURN RIGHT('Ab c',2) AS v$q$, $q$RIGHT('Ab c',2)$q$, ' c', 'word:0-6 word:7-12 punctuation:12-13 single-quoted:13-19 punctuation:19-20 integer:20-21 punctuation:21-22 word:23-25 word:26-27'),
+        ($q$RETURN UPPER('Ab c') AS v$q$, $q$UPPER('Ab c')$q$, 'AB C', 'word:0-6 word:7-12 punctuation:12-13 single-quoted:13-19 punctuation:19-20 word:21-23 word:24-25'),
+        ($q$RETURN UPPER('aB c') AS v$q$, $q$UPPER('aB c')$q$, 'AB C', 'word:0-6 word:7-12 punctuation:12-13 single-quoted:13-19 punctuation:19-20 word:21-23 word:24-25'),
+        ($q$RETURN LOWER('Ab c') AS v$q$, $q$LOWER('Ab c')$q$, 'ab c', 'word:0-6 word:7-12 punctuation:12-13 single-quoted:13-19 punctuation:19-20 word:21-23 word:24-25'),
+        ($q$RETURN TRIM(' Ab ') AS v$q$, $q$TRIM(' Ab ')$q$, 'Ab', 'word:0-6 word:7-11 punctuation:11-12 single-quoted:12-18 punctuation:18-19 word:20-22 word:23-24'),
+        ($q$RETURN NORMALIZE('Ab c') AS v$q$, $q$NORMALIZE('Ab c',NFC)$q$, 'Ab c', 'word:0-6 word:7-16 punctuation:16-17 single-quoted:17-23 punctuation:23-24 word:25-27 word:28-29'),
+        ($q$RETURN NORMALIZE('Ab c',NFC) AS v$q$, $q$NORMALIZE('Ab c',NFC)$q$, 'Ab c', 'word:0-6 word:7-16 punctuation:16-17 single-quoted:17-23 punctuation:23-24 word:24-27 punctuation:27-28 word:29-31 word:32-33'),
+        ($q$RETURN NORMALIZE('Ab c',NFD) AS v$q$, $q$NORMALIZE('Ab c',NFD)$q$, 'Ab c', 'word:0-6 word:7-16 punctuation:16-17 single-quoted:17-23 punctuation:23-24 word:24-27 punctuation:27-28 word:29-31 word:32-33'),
+        ($q$RETURN NORMALIZE('Ab c',NFKC) AS v$q$, $q$NORMALIZE('Ab c',NFKC)$q$, 'Ab c', 'word:0-6 word:7-16 punctuation:16-17 single-quoted:17-23 punctuation:23-24 word:24-28 punctuation:28-29 word:30-32 word:33-34'),
+        ($q$RETURN NORMALIZE('Ab c',NFKD) AS v$q$, $q$NORMALIZE('Ab c',NFKD)$q$, 'Ab c', 'word:0-6 word:7-16 punctuation:16-17 single-quoted:17-23 punctuation:23-24 word:24-28 punctuation:28-29 word:30-32 word:33-34'),
+        ($q$RETURN UPPER(TRIM(' ab ')) AS v$q$, $q$UPPER(TRIM(' ab '))$q$, 'AB', 'word:0-6 word:7-12 punctuation:12-13 word:13-17 punctuation:17-18 single-quoted:18-24 punctuation:24-25 punctuation:25-26 word:27-29 word:30-31'),
+        ($q$RETURN TRIM(UPPER(' ab ')) AS v$q$, $q$TRIM(UPPER(' ab '))$q$, 'AB', 'word:0-6 word:7-11 punctuation:11-12 word:12-17 punctuation:17-18 single-quoted:18-24 punctuation:24-25 punctuation:25-26 word:27-29 word:30-31'),
+        ($q$RETURN LEFT('Ab c') AS v$q$, NULL, NULL, 'word:0-6 word:7-11 punctuation:11-12 single-quoted:12-18 punctuation:18-19 word:20-22 word:23-24'),
+        ($q$RETURN RIGHT('Ab c',) AS v$q$, NULL, NULL, 'word:0-6 word:7-12 punctuation:12-13 single-quoted:13-19 punctuation:19-20 punctuation:20-21 word:22-24 word:25-26'),
+        ($q$RETURN LOWER('x','y') AS v$q$, NULL, NULL, 'word:0-6 word:7-12 punctuation:12-13 single-quoted:13-16 punctuation:16-17 single-quoted:17-20 punctuation:20-21 word:22-24 word:25-26'),
+        ($q$RETURN TRIM() AS v$q$, NULL, NULL, 'word:0-6 word:7-11 punctuation:11-12 punctuation:12-13 word:14-16 word:17-18'),
+        ($q$RETURN NORMALIZE('a',) AS v$q$, NULL, NULL, 'word:0-6 word:7-16 punctuation:16-17 single-quoted:17-20 punctuation:20-21 punctuation:21-22 word:23-25 word:26-27'),
+        ($q$RETURN NORMALIZE('a',NFX) AS v$q$, NULL, NULL, 'word:0-6 word:7-16 punctuation:16-17 single-quoted:17-20 punctuation:20-21 word:21-24 punctuation:24-25 word:26-28 word:29-30')
+    ) AS cases(src, ast, expected, lexemes)
+    LOOP
+        ASSERT pg_temp.literal_token_spans(item.src) = item.lexemes, item.src;
+        BEGIN
+            shape := pg_temp.character_syntax(item.src);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            shape := NULL;
+        END;
+        ASSERT shape IS NOT DISTINCT FROM item.ast, item.src || ' AST: ' || coalesce(shape, 'rejected');
+        BEGIN
+            SELECT v INTO STRICT value FROM gql.request(item.src) t(v text);
+            ASSERT item.expected IS NOT NULL AND value IS NOT DISTINCT FROM item.expected, item.src;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT item.ast IS NULL, item.src;
+        END;
+        IF item.ast IS NOT NULL THEN
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
+        END IF;
+    END LOOP;
+END $character_derivation$;
+
 -- §14.10 SR 4 c). RETURN aliases in compound sort keys have the same
 -- scope as bare aliases. Hidden bindings stay available without DISTINCT.
 DO $compound_return_order$

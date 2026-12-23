@@ -1064,6 +1064,11 @@ pg_gql_test_literal_tokens(PG_FUNCTION_ARGS)
 			case '-':
 				kind = "minus";
 				break;
+			case '(':
+			case ')':
+			case ',':
+				kind = "punctuation";
+				break;
 			default:
 				elog(ERROR, "unexpected token in GQL literal test corpus");
 		}
