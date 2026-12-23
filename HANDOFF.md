@@ -1,6 +1,53 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C2 identity producer（2026-12-23）
+## 現在の再開点：C2 中間表の観測境界（2026-12-23）
+
+基準 `2cef4e5f02e1cb45fc5c98a827993caace6ae910` の実装を変更せず、
+§4.3.6 と必須 ambient query の論理 site を SQL 生成・結果 consumer に接続した。
+§4.3.1 は object の内部識別と copy の新 identity を規範的に定義する一方、
+global identifier は定義上の用途である。**物理 UUID や中間表ごとの格納 ID が
+存在しないことだけでは不適合としない**。下記は必須経路の観測に関する
+実装関係であり、規範上の identity の存在を消去する主張ではない。
+
+列挙範囲の根拠は、補正済み `test/conformance/query.csv` の §14.3 ambient
+sequence と §14.4/14.9/14.10/14.11、§16.3/16.4/16.16/16.17、および
+`predicate-decisions.csv` の §19.4 である。必須の statement 軸は MATCH、
+ORDER BY、RETURN とその nested EXISTS に分解できる。§16.4 の pattern 条件は
+必須だが、独立 FILTER と §16.13 WHERE は GQ08、SELECT 内 WHERE は GQ01、
+明示 GROUP BY は GQ15、OFFSET/LIMIT は GQ12/GQ13 に属する。
+`RETURN DISTINCT` と各行の暗黙の aggregate は除外しない。任意機能を使う内部
+書換えと、利用者が任意構文を書くことも区別する。
+
+| 論理操作と identity の分類 | 実装での表現・次の consumer |
+| --- | --- |
+| root/child unit | §4.8.2 の root は新 unit table、child は unit と record copy（明示 override は別）。`execute.c:pg_gql_request`→`descriptor_defaults.h:gql_root_input` は request ごとの単一 unit row と型を作り、`parse.c:gql_parse_query`→`parse_query` は型を `program_input` に渡す。`plan.c:plan_query` と `emit_fixed_match_chain` は unit seed を SQL `VALUES` 等として使う。`init_exists_types` と `plan_nested_fixed` は child の amended record と local unit scope を扱う。descriptor の再利用は表 object の identity 再利用を意味しない。 |
+| wrapper 間 transfer | §14.3/14.2/14.1 の継承と結果割当は同一の論理表を引き渡す操作。`working_types.h:gql_start_linear`/`gql_finish_linear` は input/output/result **型**を転送し、`resolve_working_types` の projection→primitive→composite、`finish_fixed_read_plan` の SQL と executor が行を次へ渡す。型ポインタの一致自体は runtime object identity の証拠ではない。 |
+| MATCH とその条件 | §16.3 の候補・結合表と §14.4 GR1 の列除去 copy は新表で、working table site はその結果へ置換される。`gql_linear_prefix`/`match_working_types` は heading、`gql_pattern_sites` は相関 record の可視範囲を構成。`plan_query`→`emit_fixed_selected_match`/`emit_fixed_match`、または `emit_fixed_match_stages`→`emit_fixed_match_chain` は graph 行の結合、条件、必要な CTE 境界を生成する。続く MATCH/RETURN がその行を消費する。複数論理表は一つの SQL join に融合でき、列除去や row copy も必ずしも独立した物理表を作らない。OPTIONAL の内部 CALL 相当と NULL 延長は必須経路として別に保持する。 |
+| ORDER BY | §16.17 の sort は新しい ordered table、§14.9 の不在 OFFSET/LIMIT は入力をそのまま継承する。`gql_page_site` は型と preference を保ち ordered を設定し、`emit_fixed_match_stages` の page CTE または `finish_read_plan` の SQL ORDER、必要時 `execute.c:finish_result_sort` が行順を consumer へ渡す。terminal ORDER 後の §14.10 GR1(b)(ii) の列除去は新 copy であり、空の除去集合でも論理上は copy；`gql_without_columns` は型を表す。 |
+| RETURN / DISTINCT / aggregate | §14.11 GR2–6 は新 RETURN_TABLE、各入力 occurrence の record 構築、任意の DISTINCT copy、さらに新 FINAL_TABLE を指定する。`resolve_working_types` の `return_row`/`projection.output` は型と preference、`finish_read_plan` が呼ぶ `emit_result_select`/`emit_result_expr` と `emit_result_source` は行ごとの値、`emit_result_select_prefix` 等は DISTINCT を処理する。`item_sites.h:gql_ungrouped_item` と `emit_result_expr` の unit operand は各行の子 context に対応する。明示 GROUP BY/PART は任意であり、必須の per-row aggregate と混同しない。`RETURN *` で同じ row **型**が共有されても同じ表への transfer とは判定しない。 |
+| nested EXISTS / client | §19.4 の子 query は結果表の非空性を消費し、表 reference 同士の等価性は求めない。`resolve_exists_probe`→`plan_nested_fixed`→`finish_nested_fixed_result` は相関と完了結果を扱う。通常の公開 `gql.request` は `execute_query` で `ReturnSetInfo` の descriptor/tuplestore を初期化し、`stream_result_rows`/`result_receiver_receive` または cursor の `fetch_result_rows` で行を格納し completion を報告する。§4.8.4 の regular outcome は表そのものであり、表 reference 値とは別。ここで行・型・順序・status は観測可能だが、公開 SQL 結果に中間表 identity を比較する handle があるとは確認されていない。 |
+
+上記の列挙は**論理 statement 種別の範囲**であり、planner 全 dispatch の完備証明ではない。
+この最低構文では中間 working table を値として捕捉・比較する consumer は特定できず、
+`types.csv` は表値式を GS02/GP08/GV61、明示 NEXT を GQ20 に分離する。
+任意 `plan_scalar_tables`、`emit_table_row_identity`、`expose_table_rows` の
+参照表現を必須中間表の物理 ID と混同しない。ただし外部 parameter/client
+interface からの全 reference 持込み・再取得が不可能という一般証明ではない。
+
+従って、必須範囲で候補となる抽象化は、論理 event ごとに fresh な抽象 object を
+割り当て、転送は同じ object、copy は新 object に対応付け、融合した SQL operator
+は区別可能な行の多重度・型・順序・評価/診断と参照**列の referent**を保存する
+というもの。これは妥当性を検討するための simulation obligation であり、
+SQL/descriptor がそれを全経路で満たす証明ではない。残る具体条件は
+`plan_query` の固定・packed・staged・optimized count と nested/outlined EXISTS
+の各 dispatch で同じ論理 event/consumer に対応すること、順序と多重度・警告・
+空入力・参照列を保つこと、公開 API および必須 parameter 経路に表自身の
+identity 比較を可能にする別 consumer がないことを確認すること。
+規範上の observable interface の解釈と、C1/C20/C21/C29 の graph/element・
+値比較・評価順序の証拠も残る。今回新規実行・production・台帳の変更はなく、
+C2 四規則は partial、従来の4構成の検証 SHA も変更しない。
+
+## 前回の再開点：C2 identity producer（2026-12-23）
 
 `b19b35a26432b816bc524375f7272e1c279f9cea` の実装を変更せず、
 §4.3.1 D1/D2、§4.3.3 D1、§4.4.2 L1.1 と §4.4.4 の適用先を
