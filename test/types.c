@@ -1030,6 +1030,31 @@ pg_gql_test_character_syntax(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
 }
 
+PG_FUNCTION_INFO_V1(pg_gql_test_sort_syntax);
+
+Datum
+pg_gql_test_sort_syntax(PG_FUNCTION_ARGS)
+{
+	const GqlQuery *query = parse_test_request(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	const GqlPageClause *page = &query->result_page;
+	ListCell   *cell;
+	StringInfoData shape;
+
+	VERIFY(page->order_by && !page->next && !page->offset && !page->limit);
+	initStringInfo(&shape);
+	foreach(cell, page->order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		VERIFY(key->expr && key->expr->kind == GQL_EXPR_VARIABLE && key->expr->variable);
+		if (cell != list_head(page->order_by))
+			appendStringInfoChar(&shape, ',');
+		appendStringInfo(&shape, "%s:%s", key->expr->variable,
+						 key->descending ? "DESC" : "ASC");
+	}
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
+}
+
 /* §14.9. A single physical sort can represent many empty statements.
  * Count their declared result sites, never their output rows. */
 static void

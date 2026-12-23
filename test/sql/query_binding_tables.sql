@@ -3906,6 +3906,49 @@ BEGIN
     END LOOP;
 END $case_derivation$;
 
+CREATE FUNCTION pg_temp.sort_syntax(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_sort_syntax' LANGUAGE C STRICT;
+
+-- §16.16–17. Compare the XML sort list with the C tree before planning.
+DO $sort_derivation$
+DECLARE
+    item record;
+    shape text;
+    actual numeric[];
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN 1 AS x, 2 AS y ORDER BY x$q$, 'x:ASC'),
+        ($q$RETURN 1 AS x, 2 AS y ORDER BY x ASC$q$, 'x:ASC'),
+        ($q$RETURN 1 AS x, 2 AS y ORDER BY x ASCENDING$q$, 'x:ASC'),
+        ($q$RETURN 1 AS x, 2 AS y ORDER BY x DESC$q$, 'x:DESC'),
+        ($q$RETURN 1 AS x, 2 AS y ORDER BY x DESCENDING$q$, 'x:DESC'),
+        ($q$RETURN 1 AS x, 2 AS y ORDER BY y DESC, x ASC$q$, 'y:DESC,x:ASC'),
+        ($q$RETURN 1 AS x, 2 AS y ORDER BY x, y DESCENDING$q$, 'x:ASC,y:DESC'),
+        ($q$RETURN 1 AS x, 2 AS y ORDER BY$q$, NULL),
+        ($q$RETURN 1 AS x, 2 AS y ORDER BY x,$q$, NULL),
+        ($q$RETURN 1 AS x, 2 AS y ORDER BY x DESC ASC$q$, NULL)
+    ) AS cases(src, ast)
+    LOOP
+        BEGIN
+            shape := pg_temp.sort_syntax(item.src);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            shape := NULL;
+        END;
+        ASSERT shape IS NOT DISTINCT FROM item.ast, item.src;
+        IF shape IS NOT NULL THEN
+            SELECT ARRAY[x, y] INTO STRICT actual FROM gql.request(item.src) t(x numeric, y numeric);
+            ASSERT actual = ARRAY[1, 2]::numeric[], item.src;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
+        ELSE
+            BEGIN
+                PERFORM FROM gql.request(item.src) t(x numeric, y numeric);
+                RAISE EXCEPTION 'public request accepted invalid sort: %', item.src;
+            EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+            END;
+        END IF;
+    END LOOP;
+END $sort_derivation$;
+
 CREATE FUNCTION pg_temp.arithmetic_syntax(text) RETURNS text
 AS '$libdir/pg_gql', 'pg_gql_test_arithmetic_syntax' LANGUAGE C STRICT;
 

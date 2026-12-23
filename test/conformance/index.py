@@ -491,6 +491,33 @@ def check_character_derivations(rules, sql):
             raise ValueError(f"rejected XML character function cannot have a value for {source!r}")
 
 
+def check_sort_derivations(rules, sql):
+    block = sql.split("DO $sort_derivation$", 1)[1].split("END $sort_derivation$;", 1)[0]
+    cases = re.findall(r"^\s*\(\$q\$(.*?)\$q\$, ('[^']+'|NULL)\),?$", block, re.M)
+    if len(cases) != 10 or len({source for source, _ in cases}) != 10:
+        raise ValueError("unexpected §5.2 sort witness count")
+
+    def sort_specs(node):
+        if node.symbol == "sort specification":
+            yield node
+        for child in node.children:
+            yield from sort_specs(child)
+
+    for source, expected in cases:
+        tree, _ = derive_corpus_program(rules, source)
+        if (tree is not None) != (expected != "NULL"):
+            raise ValueError(f"unexpected XML sort derivation for {source!r}")
+        if tree is not None:
+            actual = []
+            for spec in sort_specs(tree):
+                words = [value for _, value in replay_derivation(rules, spec.symbol, spec)]
+                direction = "DESC" if words[-1] in ("DESC", "DESCENDING") else "ASC"
+                actual.append(direction)
+            expected_directions = [item.split(":")[1] for item in expected[1:-1].split(",")]
+            if actual != expected_directions:
+                raise ValueError(f"unexpected XML sort directions for {source!r}")
+
+
 def check_corrections(rules):
     """Exercise the changed branches independently of the program examples."""
     # Replace each immediate child by a distinct terminal. This leaves the
@@ -557,6 +584,7 @@ def check_derivations(grammar):
             raise ValueError(f"unexpected XML CASE production for {source!r}")
     check_arithmetic_derivations(rules, sql)
     check_character_derivations(rules, sql)
+    check_sort_derivations(rules, sql)
 
 
 def check_descriptions(conditions):

@@ -170,6 +170,17 @@ The character function corpus checks 13 accepted and six rejected ASCII
 programs. It compares written token ranges and parsed operands, including
 the comma and the explicit form in NORMALIZE. The AST and the public
 result also confirm NFC as the effective default.
+The sort corpus compares seven accepted and three rejected programs with
+the corrected XML and the C parse tree. It checks ordered keys and all four
+direction spellings, omitted direction, and the public single-row result.
+The XML recognizer folds ordinary identifiers to a generic token, so the C
+tree and SQL fixture independently check the specific key names.
+Relative to the five earlier corpora, one unrestricted XML derivation per
+positive program adds required productions 126 and 280–284: 118 of 327
+required named productions appear, versus 112 before this corpus. This is
+an occurrence inventory, not production coverage or a conformance score.
+The examples use no aggregate sort key, so the Cor.1 §14.10 restriction
+concerning aggregate keys is not exercised by these examples.
 Each accepted program supplies an expansion tree. The checker replays its
 leftmost expansions and verifies that their terminal sequence is the source.
 The SQL request tests independently check the same acceptance decisions.
