@@ -9,6 +9,7 @@ import re
 import runpy
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -48,7 +49,7 @@ class InventoryTests(unittest.TestCase):
         extract = indexer["corpus_cases"]
         sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()
         cases = list(extract(sql))
-        self.assertEqual(len(cases), 166)
+        self.assertEqual(len(cases), 184)
         simple = [case for case in cases if case.corpus == "simple_case"]
         self.assertEqual(len(simple), 4)
         self.assertEqual([case.valid for case in simple], [True, True, True, False])
@@ -58,9 +59,14 @@ class InventoryTests(unittest.TestCase):
                          "'CASE TRUE WHEN FALSE, TRUE THEN TRUE ELSE FALSE END'")
         self.assertEqual(simple[2].fields[1],
                          "'CASE FALSE WHEN TRUE THEN TRUE WHEN FALSE THEN FALSE END'")
+        patterns = [case for case in cases if case.corpus == "pattern"]
+        self.assertEqual(len(patterns), 18)
+        self.assertTrue(all(case.valid for case in patterns[:-3]))
+        self.assertFalse(any(case.valid for case in patterns[-3:]))
         for damaged in (sql.replace("'MATCH (n) RETURN n IS NULL AS x', true, 1",
                                     "'MATCH (n) RETURN n IS NULL AS x', TRUE, 1", 1),
-                        sql.replace("END $sort_derivation$;", "", 1)):
+                        sql.replace("END $sort_derivation$;", "", 1),
+                        sql.replace("END $pattern_derivation$;", "", 1)):
             with self.subTest(), self.assertRaises(ValueError):
                 list(extract(damaged))
         case = next(c for c in cases if c.corpus == "sort" and c.valid)
@@ -109,6 +115,56 @@ class InventoryTests(unittest.TestCase):
                         node("GQL-program", ("extra",), (prefix, suffix))):
             with self.subTest(derivation=altered), self.assertRaises(ValueError):
                 list(replay(rules, "GQL-program", altered))
+
+    def test_pattern_tree_preserves_label_precedence(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        token = lambda text: ("token", text)
+        rules = {
+            "GQL-program": [("path pattern expression",)],
+            "path pattern expression": [("node pattern",)],
+            "node pattern": [(token("("), "element pattern filler", token(")"))],
+            "element pattern filler": [("element variable declaration", "is label expression")],
+            "element variable declaration": [("element variable",)],
+            "element variable": [(token("id"),)],
+            "is label expression": [(token(":"), "label expression")],
+            "label expression": [("label term",), ("label disjunction",)],
+            "label disjunction": [("label expression", token("|"), "label term")],
+            "label term": [("label factor",), ("label conjunction",)],
+            "label conjunction": [("label term", token("&"), "label factor")],
+            "label factor": [("label primary",)],
+            "label primary": [("label name",)],
+            "label name": [(token("id"),)],
+        }
+        source = "(a:P|B&C)"
+        tokens = [token(word if word in "():|&" else "id")
+                  for word in ("(", "a", ":", "P", "|", "B", "&", "C", ")")]
+        tree = indexer["token_derivation"](rules, "GQL-program", tokens)
+        shape, _ = indexer["pattern_shape"](tree, source)
+        self.assertEqual(shape, "N(a,|[P,&[B,C]],_)")
+
+    def test_site_ast_witness_requires_matching_runtime_case(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        write = indexer["write_required_site_report"]
+        namespace = write.__globals__
+        previous = namespace["production_site_rows"]
+        namespace["production_site_rows"] = lambda audit: iter([
+            (195, "rhs/1", "reference", "expanded", "expanded",
+             "pattern:1:valid", "pattern:2:valid", "sampled"),
+            (195, "rhs/2", "reference", "expanded", "expanded",
+             "pattern:2:valid", "pattern:2:valid", "sampled"),
+        ])
+        try:
+            with tempfile.TemporaryDirectory(prefix="pggql-pattern-sites-") as directory:
+                path = Path(directory) / "sites.csv"
+                for verified in (False, True):
+                    write(path, SimpleNamespace(definitions={"path": (195, None)}), verified)
+                    with path.open() as stream:
+                        rows = list(csv.DictReader(stream))
+                    self.assertEqual(rows[0]["site_c_ast_witnesses"], "")
+                    self.assertEqual(rows[1]["site_c_ast_witnesses"],
+                                     "pattern:2:valid" if verified else "")
+        finally:
+            namespace["production_site_rows"] = previous
 
     def test_immediate_children(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))

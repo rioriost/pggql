@@ -23,6 +23,7 @@ CORPORA = {
                r"('[^']*'|NULL|\$value\$.*?\$value\$|E'[^']*'), ('[^']*'|NULL)"),
     "case": (9, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (true|false|NULL)"),
     "simple_case": (4, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (true|false|NULL)"),
+    "pattern": (18, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (ARRAY\[[0-9, ]*\]|NULL)"),
     "arithmetic": (55, r"'([0-9()+*/ -]+)', ('[^']+'|NULL), (-?[0-9]+(?:\.[0-9]+)?|NULL)"),
     "character": (19, r"\$q\$(.*?)\$q\$, (\$q\$.*?\$q\$|NULL), ('[^']*'|NULL), '([^']+)'"),
     "sort": (10, r"\$q\$(.*?)\$q\$, ('[^']+'|NULL)"),
@@ -38,7 +39,7 @@ class CorpusCase:
 
 
 def corpus_cases(sql):
-    """Extract every row of the six shared SQL fixtures, never a matching subset."""
+    """Extract every row of the shared SQL fixtures, never a matching subset."""
     for corpus, (count, pattern) in CORPORA.items():
         label = f"{corpus}_derivation"
         opening, closing = f"DO ${label}$", f"END ${label}$;"
@@ -421,10 +422,13 @@ def write_required_site_report(path, audit, runtime_verified):
     with Path(path).open("w") as stream:
         out = csv.writer(stream, lineterminator="\n")
         out.writerow(("production", "name", "xml_path", "operation", "expected",
-                      "observed", "xml_witnesses", "c_ast_witnesses", "status"))
+                      "observed", "xml_witnesses", "c_ast_witnesses",
+                      "site_c_ast_witnesses", "status"))
         for ordinal, route, operation, expected, observed, witnesses, c_ast, status in production_site_rows(audit):
+            site_c_ast = " ".join(sorted(set(witnesses.split()) & set(c_ast.split())))
             out.writerow((ordinal, names[ordinal], route, operation, expected, observed,
-                          witnesses, c_ast if runtime_verified else "", status))
+                          witnesses, c_ast if runtime_verified else "",
+                          site_c_ast if runtime_verified else "", status))
 
 
 def write_derivation_report(path, audit):
@@ -468,20 +472,27 @@ def check_runtime_evidence(path, cases, traces):
             raise ValueError(f"runtime acceptance disagrees for {key!r}")
         if row["lexemes"] != (traces[key] or ""):
             raise ValueError(f"C token spans disagree with XML lexemes for {key!r}")
-        if case.corpus in ("case", "simple_case", "arithmetic", "character", "sort"):
+        if case.corpus in ("case", "simple_case", "pattern", "arithmetic", "character", "sort"):
             shape = case.fields[1]
             expected_shape = "" if shape == "NULL" else shape[3:-3] if shape.startswith("$q$") else shape[1:-1]
             if row["ast"] != expected_shape:
                 raise ValueError(f"C AST disagrees with the XML-checked fixture for {key!r}")
 
 
+def corpus_words(source):
+    scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
+    single_quoted = r"'(?:''|\\[A-Za-z]|[A-Za-z ])*'"
+    double_quoted = r'"(?:""|\\[A-Za-z]|[A-Za-z ])*"'
+    return list(re.finditer(
+        rf"{scientific}|[A-Za-z_0-9]+|{single_quoted}|{double_quoted}"
+        r"|<-\[|\]->|-\[|\]-|[\[\]()+*/,{}:.=&|!-]", source))
+
+
 def derive_corpus_program(rules, source, audit=None):
     """Return a program derivation and the spans of its recognized lexemes."""
     scientific_type = "unsigned decimal in scientific notation"
     scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
-    single_quoted = r"'(?:''|\\[A-Za-z]|[A-Za-z ])*'"
-    double_quoted = r'"(?:""|\\[A-Za-z]|[A-Za-z ])*"'
-    words = list(re.finditer(rf"{scientific}|[A-Za-z_0-9]+|{single_quoted}|{double_quoted}|[()+*/,{{}}-]", source))
+    words = corpus_words(source)
     cursor = 0
     for word in words:
         if source[cursor:word.start()].strip(" \t\n\r"):
@@ -606,6 +617,116 @@ def simple_case_derivations(node):
         yield node
     for child in node.children:
         yield from simple_case_derivations(child)
+
+
+def pattern_shape(program, source):
+    """Interpret selected XML pattern, label and filler nodes as a C-tree shape."""
+    words = [match.group() for match in corpus_words(source)]
+    spans = {}
+    cursor = 0
+
+    def locate(node):
+        nonlocal cursor
+        start = cursor
+        children = iter(node.children)
+        for part in node.rhs:
+            if isinstance(part, tuple):
+                cursor += 1
+            else:
+                locate(next(children))
+        spans[id(node)] = words[start:cursor]
+
+    locate(program)
+    if cursor != len(words):
+        raise ValueError("pattern derivation does not span the source")
+
+    def descendants(node, name):
+        if node.symbol == name:
+            yield node
+        else:
+            for child in node.children:
+                yield from descendants(child, name)
+
+    def optional(node, name):
+        found = list(descendants(node, name))
+        if len(found) > 1:
+            raise ValueError(f"multiple {name} nodes in restricted pattern")
+        return found[0] if found else None
+
+    def named_children(node):
+        for child in node.children:
+            if isinstance(child.symbol, int):
+                yield from named_children(child)
+            else:
+                yield child
+
+    def label(node):
+        children = list(named_children(node))
+        if node.symbol == "label name":
+            (word,) = spans[id(node)]
+            return word
+        if node.symbol in ("label disjunction", "label conjunction"):
+            operands = [child for child in children if child.symbol in
+                        ("label expression", "label term", "label factor")]
+            if len(operands) != 2:
+                raise ValueError("unexpected label operator operands")
+            op = "|" if node.symbol == "label disjunction" else "&"
+            return f"{op}[{label(operands[0])},{label(operands[1])}]"
+        if node.symbol == "label negation":
+            (primary,) = (child for child in children if child.symbol == "label primary")
+            return f"![{label(primary)}]"
+        operands = [child for child in children if child.symbol.startswith("label ") or
+                    child.symbol == "parenthesized label expression"]
+        if len(operands) != 1:
+            raise ValueError(f"unexpected label alternative in {node.symbol}")
+        return label(operands[0])
+
+    def filler(node):
+        declaration = optional(node, "element variable declaration")
+        names = spans[id(declaration)] if declaration else []
+        if len(names) > 1:
+            raise ValueError("unexpected element declaration")
+        name = names[0] if names else "_"
+        label_node = optional(node, "is label expression")
+        label_value = label(optional(label_node, "label expression")) if label_node else "_"
+        properties = optional(node, "element property specification")
+        where = optional(node, "element pattern where clause")
+        if properties and where:
+            raise ValueError("unexpected combined element predicates")
+        if properties:
+            pairs = []
+            for pair in descendants(properties, "property key value pair"):
+                key = optional(pair, "property name")
+                value = optional(pair, "value expression")
+                pairs.append("".join(spans[id(key)]) + "=" + "".join(spans[id(value)]))
+            condition = f"map[{','.join(pairs)}]"
+        elif where:
+            condition = f"where[{''.join(spans[id(where)][1:])}]"
+        else:
+            condition = "_"
+        return name, label_value, condition
+
+    (path,) = descendants(program, "path pattern expression")
+    parts = []
+
+    def collect(node):
+        if node.symbol == "node pattern":
+            parts.append("N(" + ",".join(filler(optional(node, "element pattern filler"))) + ")")
+        elif node.symbol == "full edge pattern":
+            children = list(named_children(node))
+            (edge,) = children
+            directions = {"full edge pointing right": ">", "full edge pointing left": "<",
+                          "full edge any direction": "-"}
+            if edge.symbol not in directions:
+                raise ValueError("excluded edge alternative in pattern fixture")
+            parts.append("E(" + directions[edge.symbol] + "," +
+                         ",".join(filler(optional(edge, "element pattern filler"))) + ")")
+        else:
+            for child in node.children:
+                collect(child)
+
+    collect(path)
+    return " ".join(parts), path
 
 
 def arithmetic_roots(node):
@@ -858,6 +979,17 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
         if shape != (None if expected == "NULL" else expected[1:-1]):
             raise ValueError(f"unexpected XML simple CASE production for {source!r}")
     check_c16_simple_case_sites(audit, groups["simple_case"])
+    for index, case in enumerate(groups["pattern"], 1):
+        source, expected, _ = case.fields
+        program, _ = derive_corpus_program(rules, source)
+        shape = None
+        if program is not None:
+            shape, path = pattern_shape(program, source)
+            audit.witness = f"pattern:{index}:valid"
+            record_c_ast_subtree(audit, path)
+        if shape != (None if expected == "NULL" else expected[1:-1]):
+            raise ValueError(f"unexpected XML pattern structure for {source!r}")
+    check_c16_pattern_sites(audit, groups["pattern"])
     check_arithmetic_derivations(rules, groups["arithmetic"], audit)
     check_character_derivations(rules, groups["character"], audit)
     check_sort_derivations(rules, groups["sort"], audit)
@@ -918,6 +1050,62 @@ def check_c16_simple_case_sites(audit, cases):
             raise ValueError(f"simple CASE XML site is unvisited: {number}:{path} {expected - observed}")
     if any(not audit.c_ast_witnesses.get(ordinal, set()) & witnesses for ordinal in required):
         raise ValueError("simple CASE XML production is outside the checked C AST subtree")
+
+
+def check_c16_pattern_sites(audit, cases):
+    """Keep the selected minimum pattern sites tied to observed XML and C trees."""
+    required = {
+        195: "path concatenation", 202: "element pattern filler",
+        204: "is label expression", 205: "is or colon",
+        206: "element pattern predicate", 207: "element pattern where clause",
+        208: "element property specification", 209: "property key value pair list",
+        210: "property key value pair", 211: "edge pattern", 212: "full edge pattern",
+        213: "full edge pointing left", 215: "full edge pointing right",
+        219: "full edge any direction", 224: "label expression",
+        225: "label disjunction", 226: "label term", 227: "label conjunction",
+        228: "label factor", 229: "label negation", 230: "label primary",
+        232: "parenthesized label expression",
+    }
+    definitions = {ordinal: name for name, (ordinal, _) in audit.definitions.items()}
+    if any(definitions.get(ordinal) != name for ordinal, name in required.items()):
+        raise ValueError("corrected XML pattern production ordinals changed")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools import iso_coverage as coverage
+    classified = coverage.index()
+    coverage.evidence(classified)
+    mandatory = {int(key.split(":BNF")[1]) for key, rule in classified.items()
+                 if ":BNF" in key and rule.scope == "required"}
+    if not required.keys() <= mandatory:
+        raise ValueError("pattern site link includes a non-required production")
+    witnesses = {f"pattern:{i}:valid" for i, case in enumerate(cases, 1) if case.valid}
+    for ordinal in required:
+        if not audit.hits.get((ordinal, "rhs", "production", "derived"), set()) & witnesses:
+            raise ValueError(f"pattern fixture omits required production {ordinal}")
+        if not audit.c_ast_witnesses.get(ordinal, set()) & witnesses:
+            raise ValueError(f"pattern production {ordinal} is outside the checked C AST subtree")
+    sites = {
+        (195, "rhs/1", "reference"): {"expanded"},
+        (195, "rhs/2", "reference"): {"expanded"},
+        (202, "rhs/1", "option"): {"absent", "present"},
+        (202, "rhs/2", "option"): {"absent", "present"},
+        (202, "rhs/3", "option"): {"absent", "present"},
+        (205, "rhs", "choice"): {"1", "2"},
+        (206, "rhs", "choice"): {"1", "2"},
+        (209, "rhs/2", "option"): {"absent", "present"},
+        (209, "rhs/2/1", "group"): {"entered"},
+        (209, "rhs/2/2", "repeat"): {"one", "many"},
+        (212, "rhs", "choice"): {"1", "3", "7"},
+        (224, "rhs", "choice"): {"1", "2"},
+        (226, "rhs", "choice"): {"1", "2"},
+        (228, "rhs", "choice"): {"1", "2"},
+        (230, "rhs", "choice"): {"1", "3"},
+    }
+    for site, expected in sites.items():
+        number, path, operation = site
+        observed = {outcome for (prod, xml_path, op, outcome), found in audit.hits.items()
+                    if (prod, xml_path, op) == site and found & witnesses}
+        if not expected <= observed:
+            raise ValueError(f"pattern XML site is unvisited: {number}:{path} {expected - observed}")
 
 
 def check_descriptions(conditions):

@@ -3996,6 +3996,71 @@ BEGIN
     END LOOP;
 END $simple_case_derivation$;
 
+CREATE FUNCTION pg_temp.pattern_syntax(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_pattern_syntax' LANGUAGE C STRICT;
+
+-- §§16.7–8. Distinct endpoint and label sets expose direction and precedence.
+DO $pattern_derivation$
+DECLARE
+    item record;
+    shape text;
+    actual int[];
+    ok boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH pattern_evidence ANY');
+    PERFORM gql.request('SESSION SET GRAPH pattern_evidence');
+    PERFORM gql.request('INSERT (:P&A {k:1,z:1,w:3}),(:P&B&C {k:2,z:1,w:3}),
+                                (:P&B {k:3,z:2,w:3}),(:P&C {k:4,z:2,w:3})');
+    PERFORM gql.request('MATCH (a:P),(b:P) WHERE a.k=1 AND b.k=2 INSERT (a)-[:R {k:7,z:9}]->(b)');
+    PERFORM gql.request('MATCH (a:P),(b:P) WHERE a.k=2 AND b.k=3 INSERT (a)-[:R {k:8,z:9}]->(b)');
+    PERFORM gql.request('MATCH (a:P),(b:P) WHERE a.k=4 AND b.k=1 INSERT (a)-[:R {k:9,z:8}]->(b)');
+    FOR item IN SELECT * FROM (VALUES
+        ($q$MATCH (a) RETURN a.k AS v$q$, 'N(a,_,_)', ARRAY[1,2,3,4]),
+        ($q$MATCH (a:P) RETURN a.k AS v$q$, 'N(a,P,_)', ARRAY[1,2,3,4]),
+        ($q$MATCH (a IS P&A) RETURN a.k AS v$q$, 'N(a,&[P,A],_)', ARRAY[1]),
+        ($q$MATCH (a:P&A|B&C) RETURN a.k AS v$q$, 'N(a,|[&[P,A],&[B,C]],_)', ARRAY[1,2]),
+        ($q$MATCH (a:(P&A|B)&C) RETURN a.k AS v$q$, 'N(a,&[|[&[P,A],B],C],_)', ARRAY[2]),
+        ($q$MATCH (a:P&!C) RETURN a.k AS v$q$, 'N(a,&[P,![C]],_)', ARRAY[1,3]),
+        ($q$MATCH (a:P {k:2}) RETURN a.k AS v$q$, 'N(a,P,map[k=2])', ARRAY[2]),
+        ($q$MATCH (a:P {k:2,z:1}) RETURN a.k AS v$q$, 'N(a,P,map[k=2,z=1])', ARRAY[2]),
+        ($q$MATCH (a:P {k:2,z:1,w:3}) RETURN a.k AS v$q$, 'N(a,P,map[k=2,z=1,w=3])', ARRAY[2]),
+        ($q$MATCH (a:P WHERE a.k=3) RETURN a.k AS v$q$, 'N(a,P,where[a.k=3])', ARRAY[3]),
+        ($q$MATCH (a:P)-[e:R {k:7,z:9}]->(b:P) RETURN a.k AS v$q$, 'N(a,P,_) E(>,e,R,map[k=7,z=9]) N(b,P,_)', ARRAY[1]),
+        ($q$MATCH (a:P)<-[e:R]-(b:P) RETURN a.k AS v$q$, 'N(a,P,_) E(<,e,R,_) N(b,P,_)', ARRAY[1,2,3]),
+        ($q$MATCH (a:P)-[e:R]-(b:P) RETURN a.k AS v$q$, 'N(a,P,_) E(-,e,R,_) N(b,P,_)', ARRAY[1,1,2,2,3,4]),
+        ($q$MATCH (a:P)-[:R]->(b:P)-[:R]->(c:P) RETURN a.k AS v$q$, 'N(a,P,_) E(>,_,R,_) N(b,P,_) E(>,_,R,_) N(c,P,_)', ARRAY[1,4]),
+        ($q$MATCH (a:P)-[e:R WHERE e.k=7]->(b:P) RETURN a.k AS v$q$, 'N(a,P,_) E(>,e,R,where[e.k=7]) N(b,P,_)', ARRAY[1]),
+        ($q$MATCH (a:P {k:}) RETURN a.k AS v$q$, NULL, NULL),
+        ($q$MATCH (a:P&) RETURN a.k AS v$q$, NULL, NULL),
+        ($q$MATCH (a:P)-[e:R](b:P) RETURN a.k AS v$q$, NULL, NULL)
+    ) AS cases(src, ast, expected)
+    LOOP
+        BEGIN
+            shape := pg_temp.pattern_syntax(item.src);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            shape := NULL;
+        END;
+        ASSERT shape IS NOT DISTINCT FROM item.ast, item.src || ': ' || coalesce(shape, 'rejected');
+        ok := true;
+        BEGIN
+            SELECT array_agg((gql.unpack_numeric_scalar(v)).exact::int
+                             ORDER BY (gql.unpack_numeric_scalar(v)).exact)
+                INTO actual FROM gql.request(item.src) t(v gql.property_scalar);
+            ASSERT item.ast IS NOT NULL AND actual IS NOT DISTINCT FROM item.expected, item.src;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ok := false;
+            ASSERT item.ast IS NULL, item.src;
+        END;
+        IF item.ast IS NOT NULL THEN
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
+        END IF;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, ast)
+            VALUES ('pattern', item.src, item.ast IS NOT NULL, ok, shape);
+    END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH bag');
+    PERFORM gql.request('DROP GRAPH pattern_evidence');
+END $pattern_derivation$;
+
 CREATE FUNCTION pg_temp.sort_syntax(text) RETURNS text
 AS '$libdir/pg_gql', 'pg_gql_test_sort_syntax' LANGUAGE C STRICT;
 
@@ -4210,7 +4275,7 @@ BEGIN
         UPDATE derivation_evidence SET lexemes = spans
             WHERE corpus = item.corpus AND source = item.source;
     END LOOP;
-    ASSERT (SELECT count(*) = 166 FROM derivation_evidence);
+    ASSERT (SELECT count(*) = 184 FROM derivation_evidence);
 END $derivation_tokens$;
 
 \if :{?derivation_evidence}

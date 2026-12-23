@@ -817,6 +817,145 @@ parse_test_request(const char *source)
 	return parse_test_request_with_parameters(source, NULL);
 }
 
+static void
+append_pattern_label(StringInfo shape, const GqlLabelExpr *expr, const List *names)
+{
+	check_stack_depth();
+	VERIFY(expr);
+	if (expr->kind == GQL_LABEL_NAME)
+	{
+		VERIFY(expr->index > 0 && expr->index <= list_length(names));
+		appendStringInfoString(shape, list_nth(names, expr->index - 1));
+		return;
+	}
+	VERIFY(expr->kind == GQL_LABEL_NOT || expr->kind == GQL_LABEL_AND ||
+		   expr->kind == GQL_LABEL_OR);
+	appendStringInfo(shape, "%c[", expr->kind == GQL_LABEL_NOT ? '!' :
+					 expr->kind == GQL_LABEL_AND ? '&' : '|');
+	append_pattern_label(shape, expr->left, names);
+	if (expr->kind != GQL_LABEL_NOT)
+	{
+		appendStringInfoChar(shape, ',');
+		append_pattern_label(shape, expr->right, names);
+	}
+	appendStringInfoChar(shape, ']');
+}
+
+static void
+append_pattern_labels(StringInfo shape, const GqlLabelFilter *labels)
+{
+	if (labels->expr)
+		append_pattern_label(shape, labels->expr, labels->names);
+	else if (labels->names == NIL)
+		appendStringInfoChar(shape, '_');
+	else
+	{
+		int			count = list_length(labels->names);
+
+		for (int i = 1; i < count; i++)
+			appendStringInfoString(shape, "&[");
+		appendStringInfoString(shape, linitial(labels->names));
+		for (int i = 1; i < count; i++)
+			appendStringInfo(shape, ",%s]", (char *) list_nth(labels->names, i));
+	}
+}
+
+static void
+append_pattern_condition_terms(StringInfo shape, const GqlPredicate *predicate)
+{
+	const GqlTest *test;
+	const GqlValue *value;
+	JsonbValue	numeric;
+
+	check_stack_depth();
+	VERIFY(predicate);
+	if (predicate->kind == GQL_PREDICATE_AND)
+	{
+		append_pattern_condition_terms(shape, predicate->data.operands.left);
+		appendStringInfoChar(shape, ',');
+		append_pattern_condition_terms(shape, predicate->data.operands.right);
+		return;
+	}
+	VERIFY(predicate->kind == GQL_PREDICATE_TEST);
+	test = &predicate->data.test;
+	VERIFY(test->comparison == GQL_COMPARE_EQ && test->left &&
+		   test->left->kind == GQL_EXPR_PROPERTY);
+	if (!test->left->pattern_property)
+		appendStringInfo(shape, "%s.", test->left->variable);
+	appendStringInfo(shape, "%s=", test->left->property);
+	if (test->right_expr)
+	{
+		VERIFY(test->right_expr->kind == GQL_EXPR_COMPOUND &&
+			   test->right_expr->compound->kind == GQL_SCALAR_LITERAL);
+		value = &test->right_expr->compound->value;
+	}
+	else
+		value = &test->right;
+	VERIFY(value->literal && JsonbExtractScalar(&value->literal->root, &numeric) &&
+		   numeric.type == jbvNumeric);
+	appendStringInfoString(shape, DatumGetCString(
+							   DirectFunctionCall1(numeric_out, NumericGetDatum(numeric.val.numeric))));
+}
+
+static void
+append_pattern_condition(StringInfo shape, const GqlPredicate *predicate)
+{
+	const GqlPredicate *first = predicate;
+
+	if (!predicate)
+	{
+		appendStringInfoChar(shape, '_');
+		return;
+	}
+	while (first->kind == GQL_PREDICATE_AND)
+		first = first->data.operands.left;
+	VERIFY(first->kind == GQL_PREDICATE_TEST && first->data.test.left);
+	appendStringInfoString(shape, first->data.test.left->pattern_property ? "map[" : "where[");
+	append_pattern_condition_terms(shape, predicate);
+	appendStringInfoChar(shape, ']');
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_pattern_syntax);
+
+Datum
+pg_gql_test_pattern_syntax(PG_FUNCTION_ARGS)
+{
+	const GqlQuery *query = parse_test_request(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	const GqlPattern *pattern;
+	StringInfoData shape;
+
+	VERIFY(query->npatterns == 1);
+	pattern = &query->patterns[0];
+	VERIFY(pattern->has_outer_node && pattern->alternatives == NIL);
+	initStringInfo(&shape);
+	for (int i = 0; i <= pattern->nedges; i++)
+	{
+		const GqlNodePattern *node = &pattern->nodes[i];
+
+		if (i > 0)
+			appendStringInfoChar(&shape, ' ');
+		appendStringInfo(&shape, "N(%s,", node->name ? node->name : "_");
+		append_pattern_labels(&shape, &node->labels);
+		appendStringInfoChar(&shape, ',');
+		append_pattern_condition(&shape, node->predicate);
+		appendStringInfoChar(&shape, ')');
+		if (i < pattern->nedges)
+		{
+			const GqlEdgePattern *edge = &pattern->edges[i];
+			const char *direction = edge->direction == GQL_EDGE_OUTGOING ? ">" :
+				edge->direction == GQL_EDGE_INCOMING ? "<" : "-";
+
+			VERIFY(!edge->quantified && !edge->directed_only);
+			appendStringInfo(&shape, " E(%s,%s,", direction, edge->name ? edge->name : "_");
+			append_pattern_labels(&shape, &edge->labels);
+			appendStringInfoChar(&shape, ',');
+			append_pattern_condition(&shape, edge->predicate);
+			appendStringInfoChar(&shape, ')');
+		}
+	}
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
+}
+
 static const char *
 case_syntax_literal(const GqlScalarExpr *expr)
 {

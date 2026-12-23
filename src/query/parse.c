@@ -1071,6 +1071,18 @@ pg_gql_test_literal_tokens(PG_FUNCTION_ARGS)
 			case '/':
 			case '{':
 			case '}':
+			case '[':
+			case ']':
+			case ':':
+			case '.':
+			case '=':
+			case '&':
+			case '|':
+			case '!':
+			case TOKEN_LEFT_ARROW_BRACKET:
+			case TOKEN_BRACKET_RIGHT_ARROW:
+			case TOKEN_MINUS_BRACKET:
+			case TOKEN_BRACKET_MINUS:
 				kind = "punctuation";
 				break;
 			default:
