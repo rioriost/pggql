@@ -1,6 +1,72 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C28 parser anchor と共有境界 copy（2026-12-23）
+## 現在の再開点：C16 root-only directory 拒否の限定接続（2026-12-23）
+
+候補 `c90197f2c5b1acbb958dd7fcf4b8925e2f61c8d0` の6ファイル差分を
+C28 後の `fae43170b8477a72c6d41737dd82f331175bdb69` 上へ
+`e3827378f1a71405c0b481e8ec8f648b237b8669` として単独採用した。候補の直接親
+`385c8c71444a53ff9ce9d75cc492a76fb2ec6eb0` と基準 `9eb80c8` は tree
+`0e201cb52ea6e66a1fda5e941059c6a15d334145` で一致し、merge履歴は再適用しない。
+対象は `src/query/parse.c` のテスト用 `TOKEN_DOUBLE_PERIOD` 分類、
+`test/check_conformance.py`、`test/conformance/{README.md,index.py,syntax-groups.csv}`、
+`test/sql/query_graph_ddl.sql` のみ。製品 parser 挙動と verdict は不変で、
+C28 formal 3ファイル・C9/C1 を保持した。
+
+directory の7 ID `294 295 296 606 608 609 728` は未実装数ではない。
+既存の `catalog_open` 拒否14件、`directory_boundary` 拒否6件と root control
+2件を再利用し、新しいGQL例や298-input program corpus は追加していない。
+
+| ID | 必須親と限定条件 |
+| --- | --- |
+| 294 | 290 required、291はGC01でexcluded。非空schemaはdirectoryゼロでもIL020=0の下で §17.1 SR5により不可 |
+| 295 | 292 required。既存Cor.1補正後の最初の `..` はrootからの最初のascendで §17.1 SR6違反 |
+| 296 / 608 | 296←294/295、608←296はいずれもrequired。BNF上repeatが導出されても利用可能なdirectory dictionaryはない |
+| 606 | 306 required。object chainの拒否はIL020ではなくGC04 CREATE/DROPのschema-kind条件（§12.4 SR3、§12.5 SR2、§17.6） |
+| 609 | 290/292 required、291 excluded。非空identifierは唯一の空名root schemaを指せない |
+| 728 | 295/721 required。実Cの `TOKEN_DOUBLE_PERIOD` は2-byteであり、721の所属だけで任意range/path機能を必須化しない |
+
+22行のうち19はXML全source導出あり：SR5拒否7、SR6拒否3、object-parent拒否3、
+separator/prose拒否4、root control受理2。残り3拒否は全program導出なし。
+拒否行にC ASTはなく、parserは途中で短絡するため、XMLとtoken全体の照合は拒否
+suffixをCが全てparse/resolveした証明ではない。object-chain 3件は最初のobjectが
+欠落する場合。controlの `00000` はPostgreSQL関数の無例外completionであり、
+GQL omitted-result completionの証拠ではない。§22.9 の開始directory取得はこの
+構成では到達不要/excluded。Unicode identifier、任意長・他構文は別途未証明。
+本文の規範条件は既存台帳に基づき、今回公開BNFだけでprose全文を再監査していない。
+
+中央は確定 `e3827378f1a71405c0b481e8ec8f648b237b8669` を専用一時copyから
+PG18.7/19.0 Bookwormでbuild/installし、各
+`make -s -f Makefile.pgxs installcheck REGRESS="query_graph_ddl query_binding_tables" ISOLATION= TAP_TESTS=`
+は2/2成功。独立databaseで両SQLを再実行し directory 22行、旧program 298行、
+token 301行を両PGで取得。各両版CSVはbyte一致し、SHA-256は順に
+`ae8c4455c949179a0010c30e63a08f3360ec28b01f33be4d318d637538aff5ef`、
+`8113f528ab37a132aeb8d6727d7103d53730242b9ac15bc7358e0701fd1ed0c0`、
+`329694db7464fb6cf83a279170e369697f5f83861e522259dbb1a772c77b40ce`。
+PG19 build/install時に生成 `test/types.bc` が0.18秒先というclock-skew警告が
+あったが対象回帰と実CSV出力は成功。
+`python3 -B test/check_conformance.py` は最終採用版で32/32成功。
+
+公式公開BNFを専用TMPDIRへ直接取得しSHA-256
+`24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f` を確認。
+既存 `index.corrected_grammar()` の補正と両PG実CSVを使う限定監査で、
+directory report SHA-256は
+`190bf8e2eae4706c9e5ec0a033ef7d821e8676ed94f663cfdafdf6fb240320ee`、
+旧指標の required-sites と token-occurrences はそれぞれ
+`00a4e3f672a593105c473582e8a8dbf82ef6ddb48832baa29688ff3d8de67fa7`、
+`62fb71b8298ffd497febf007ea37e047c1bc34c5803c40dfcb7cc26ecc159c1a`
+で前回記録と一致。directory条件とparser欄を更新したgroup reportは
+`d9190c57e3ca5e4edd927517425565caab150153dcbfd261c4229be9572fc372` で
+旧hashとは比較せず、13群119 IDの重複なしを確認。実CSVのpublic/parser状態、
+拒否行AST、両message、token、行欠落・重複の各変異は全7件拒否。
+拒否行のAST偽装であり、root成功ASTの別変異とはしない。
+13群の各ID集合も採用前の `fae4317` と一致。今回の一時source/build/BNF/CSV/
+ログは削除し、独自コンテナは残っていない。既存の他コンテナは非操作。
+
+旧298/249 XML witness/327・残78、1,072 siteおよびtoken occurrence別指標は不変。
+7 IDを78 missing-successから差し引かず、§5.2/C16/P1は partial。
+製品挙動不変につき全4構成matrixは再実行していない。
+
+## 前回の再開点：C28 parser anchor と共有境界 copy（2026-12-23）
 
 候補 `1f50cb088169cf943ef5e1903f239186bc9b5376` の formal 3ファイル差分を
 `9eb80c8ac5e3bc7c27b9637cdcf9ece244f468cc` の上へ
@@ -1065,7 +1131,7 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 | C13 正確数記述子 | `4.16.5.1:D8` `4.16.5.1:D9` `4.16.5.2:D15` `4.16.5.2:D19` | 根拠不足。`descriptor_inspection.h:gql_numeric_descriptor`、`plan.c:resolve_strict_choice`、`property.c:exact_numeric_candidate`。既知/遅延入力→型/site→尺度・精度・radix・NULL・値/拒否→公開を対応付ける。異尺度規則は C30 の解釈待ち。 | C8、C9 |
 | C14 動的site | `4.17.2:D2` `4.17.2:D8` | 根拠不足。parameter/value specification の static 元 site と RETURN field/property/amended record の dynamic site を冒頭で分離。型が計画時に既知でも occupant の実行時判定とは別。既知の必須 scalar dispatch から全中間 operator の生成/consumer への対応と、共有 EXISTS child の guard 別の必要 site を閉じる。 | C8 |
 | C15 NULL性 | `4.17.4.3:L1.1` `4.17.4.3:L1.2` `4.17.4.3:D1` | 根拠不足。`plan.c` の式/frame と公開 site。入力 NULL 性、NULL 生成/除去、総述語/UNKNOWN と推論型を対応付ける。長さ NULL の規範判断は C26。 | C8、C14 |
-| C16 構文導出 | `5.2:L1.1` `5.2:L1.2` `5.2:L1.3` `5.2:L1.4` `5.2:L1.5` | 根拠不足。298 program入力・XML witness 249/327・残78と1,072 site は不変、旧119/13群 baseline は固定。別指標として旧298＋3境界の実C token byte/kind/綴り/値/EOF を7 IDの選択XML routeへ接続（2,581 tokens等は候補担当報告）。統合側は旧新BNF限定report一致を確認。全字句枝・separator/prose・Unicode・token内全反復は未証明、AST subtree 候補161も全導出/実C coverageではない。 | なし |
+| C16 構文導出 | `5.2:L1.1` `5.2:L1.2` `5.2:L1.3` `5.2:L1.4` `5.2:L1.5` | 298 program入力・XML witness 249/327・残78と1,072 siteは不変、旧119/13群 baselineは固定。別指標の実C token occurrenceに加え、上記directory 7 IDについてIL020=0とGC04 schema-kindの拒否・root controlを22入力で接続。拒否suffixのC parseや成功導出を証明せず78から差し引かない。全字句枝・separator/prose・Unicode・token内全反復は未証明、AST subtree候補161も全導出/実C coverageではない。§5.2はpartial。 | なし |
 | C17 規則適用 | `5.3.1:D6` `5.3.2.3:D4` `5.3.2.4:D4` `5.3.2.6:D1` `5.3.4:D2` | 根拠不足。`parse.c` → `plan.c:resolve_working_types`/`resolve_exists_match` → `execute.c`。それぞれ制限の先行、request 依存条件、包含する親子条件、暗黙構文の効果、subclause 必須入力を条文から別々に特定し段階と結果を照合。具体的な全適用領域は未確定。 | C5、C6、C16 |
 | C18 graph scope | `6:SR7` | 規格解釈と根拠不足。上記の session graph 未設定時の IG/WGS site の整合を判断し、`plan.c:check_select_graph_scope`/`require_working_graph`/`resolve_graph_ref`/`resolve_match_graphs` の全必須 caller と child/optimized path を照合する。 | C1 |
 | C19 出力とページ | `14.10:SR4` `14.11:SR11` `14.11:GR3` `14.11:GR4` `16.17:SR1` `16.17:SR5` | 根拠不足。`plan.c:resolve_working_types`/`emit_staged_result_scalar`/`checked_distinct_record`/`check_order_domains`、`execute.c:form_projected_tuple` と sort/page。heading・各 occurrence 評価→DISTINCT→sort/page の必須経路を照合。Cor.1 の FINISH、GA03 の明示 NULL 配置は対象外。 | C5、C8、C21 |
