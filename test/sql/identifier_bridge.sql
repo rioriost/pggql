@@ -32,7 +32,8 @@ BEGIN
     FOR name,reference IN SELECT * FROM (VALUES
         ('a','a'),(U&'\03B1\0308',U&'\03B1\0308'),
         (U&'\+010940\0308',U&'\+010940\0308'),(U&'\0308a',U&'\0308a'),
-        (U&'\03B1\0308','a'),(U&'\+010940\0308','a')) AS cases(alias,reference)
+        (U&'\03B1\0308','a'),(U&'\+010940\0308','a'),
+        ('ABSTRACT','ABSTRACT'),('ABSTRACTx','ABSTRACTx')) AS cases(alias,reference)
     LOOP
         q := format('RETURN TRUE AS %s ORDER BY %s',name,reference);
         tokens := NULL; syntax := NULL; values := NULL; features := NULL;

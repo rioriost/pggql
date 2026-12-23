@@ -462,6 +462,12 @@ class InventoryTests(unittest.TestCase):
             "\U00010940\u0308": prefix +
                  "word:14:15:21:f090a580cc88:f090a580cc88 word:21:22:27:4f52444552:4f52444552 "
                  "word:27:28:30:4259:4259 word:30:31:37:f090a580cc88:f090a580cc88 end:37:37:37::-",
+            "ABSTRACT": prefix +
+                 "word:14:15:23:4142535452414354:4142535452414354 word:23:24:29:4f52444552:4f52444552 "
+                 "word:29:30:32:4259:4259 word:32:33:41:4142535452414354:4142535452414354 end:41:41:41::-",
+            "ABSTRACTx": prefix +
+                 "word:14:15:24:414253545241435478:414253545241435478 word:24:25:30:4f52444552:4f52444552 "
+                 "word:30:31:33:4259:4259 word:33:34:43:414253545241435478:414253545241435478 end:43:43:43::-",
         }
         fields = ("source", "tokens", "syntax", "public_values", "token_state", "syntax_state",
                   "public_state", "feature_count", "server_version_num", "unicode_version")
@@ -470,9 +476,11 @@ class InventoryTests(unittest.TestCase):
             result = []
             cases = [(name, name) for name in ("a", "\u03b1\u0308", "\U00010940\u0308", "\u0308a")]
             cases += [("\u03b1\u0308", "a"), ("\U00010940\u0308", "a")]
+            cases += [("ABSTRACT", "ABSTRACT"), ("ABSTRACTx", "ABSTRACTx")]
             for name, reference in cases:
                 lexical = name in traces and (major == 19 or name != "\U00010940\u0308")
-                accepted = lexical and name == reference
+                parsed = lexical and name != "ABSTRACT"
+                accepted = parsed and name == reference
                 trace = traces.get(name, "")
                 if reference != name and name == "\u03b1\u0308":
                     trace = trace.replace("word:28:29:33:ceb1cc88:ceb1cc88 end:33:33:33::-",
@@ -482,8 +490,9 @@ class InventoryTests(unittest.TestCase):
                                           "word:30:31:32:61:61 end:32:32:32::-")
                 result.append([f"RETURN TRUE AS {name} ORDER BY {reference}",
                                trace if lexical else "",
-                               f"TRUE AS {name} ORDER {reference}:ASC" if lexical else "",
-                               "{t}" if accepted else "", *["00000" if lexical else "42000"] * 2,
+                               f"TRUE AS {name} ORDER {reference}:ASC" if parsed else "",
+                               "{t}" if accepted else "", "00000" if lexical else "42000",
+                               "00000" if parsed else "42000",
                                "00000" if accepted else "42000",
                                "0" if accepted else "", f"{major}0000", f"{major - 2}.0"])
             return result
@@ -537,6 +546,16 @@ class InventoryTests(unittest.TestCase):
             write(p19, altered)
             with self.assertRaises(ValueError):
                 check([p18, p19])  # A constant result must not bypass undefined-name rejection.
+            altered = rows(19)
+            altered[6][2:8] = ["TRUE AS ABSTRACT ORDER ABSTRACT:ASC", "{t}", "00000", "00000", "00000", "0"]
+            write(p19, altered)
+            with self.assertRaises(ValueError):
+                check([p18, p19])  # A pre-reserved token must not become a bare alias.
+            altered = rows(19)
+            altered[7][2:8] = ["", "", "00000", "42000", "42000", ""]
+            write(p19, altered)
+            with self.assertRaises(ValueError):
+                check([p18, p19])  # A keyword prefix alone must not reserve the longer name.
             write(p19, rows(19))
             for paths in ([p18], [p18, p18], [p19, p19], []):
                 with self.assertRaises(ValueError):

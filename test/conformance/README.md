@@ -720,6 +720,27 @@ identifier spellings; it does not prove all identifier/prose conditions or
 collect prefixes for rejected scans. The 298 inputs, 249/327, 78 missing,
 1,072 sites, other occurrence metrics and §5.2 partial verdict are unchanged.
 
+The same observer also carries two separate, ASCII-only probes for the
+previously unconnected **pre-reserved word** alternative 718: `ABSTRACT`
+and the longer regular identifier `ABSTRACTx`, each in both alias positions
+of `RETURN TRUE AS <name> ORDER BY <name>`. The first is a valid lexical token
+but not a valid bare alias; its real scanner succeeds while its C parser and
+public request reject. The second must remain one complete identifier and
+return true. The independent token audit expands 704 → 705 → 716 → 717 →
+718 for each `ABSTRACT` occurrence and the competing 705 → 709 route for
+`ABSTRACTx`, checking both complete spellings and byte intervals. The
+accepted longer-name query also has its complete mandatory Boolean/alias
+XML derivation checked. No accepted program derivation through 718 is claimed:
+pre-reserved words are excluded from required bare-name positions.
+
+The existing keyword regression already checked public rejection; this adds
+the missing individual lexical-branch, C token and parser correspondence,
+not a product fix or a new pass verdict. The fixed 78-ID program inventory
+still includes 718. Earlier parameter710, Nd782, XID712/713 and catalog
+bridges likewise remain separately scoped evidence rather than changes to
+that fixed denominator. Separator and other token bridges do not establish
+this pre-reserved alternative.
+
 ### Fixed missing-set inventory
 
 | Fixed baseline group | IDs | Still without an XML derivation |

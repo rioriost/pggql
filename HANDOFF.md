@@ -1,5 +1,35 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C16 pre-reserved token と長い regular identifier（2026-12-23）
+
+出発点は clean `7993b3a434554eb3846501da658dd55c640b9889`、同じ C33 非混入の統合 branch。
+追従候補 `9435dd7651fedcce1d6b994987eebe0fa433cf1e` の直接親
+`31cb04a68969d00d67ff976c76100b01432d40ea` からの4 testファイル差分だけを採用し、
+以前の2候補/net は再適用しない。採用 patch は候補と byte 一致し、SHA-256 は
+`46ec435b16c3c3259a068e1a90de5f4ee3b61f335f210bbb628d495952265beb`。
+
+graph-free の同じ alias 宣言/参照で `ABSTRACT` は有効な C token だが、
+bare alias の parser/公開要求は42000。`ABSTRACTx` は語全体が regular identifier となり、
+両位置で同じ名前を参照して true 1行。公式補正 XML の token 枝
+704→705→716→717→718 と、長い名前の競合709枝を各2 occurrence の spelling/span で照合する。
+718を経由する受理済み必須 program が新たに増えたとは主張しない。
+
+前回の専用 guest は自動清掃済みだったため、新規の PG18.7/Unicode16、
+PG19.0/Unicode17 Bookworm guest で拡張後の SQL を各1回実行した。各8行には
+前回の6行がすべて同じ観測値で含まれ、新旧を一緒に検証した。
+実 CSV SHA-256 は順に
+`4c86f1329588d62f0e0dedb2eb331b3f3fba5a9b7c020960ae681775e3508244`、
+`dea3de6231898fb7d0f95a85020d2066840ff0dbd2de609f36d906a55e1e9353`。
+固定公式 XML/UCD/DCP と実 CSV checker、欠落/重複した版の拒否、
+XML718 の `ABSTRACT` 枝だけを壊した lexical audit の拒否が成功。
+keyword 受理への誤変異と長い名前の誤拒否を含む focused Python3件も成功した。
+
+新 product/test fingerprint は
+`772c6485ed8b082e6cf52e1945e755c5b77617ac2278686674f39f85b932e375`。
+既存 C33 候補・各 Unicode snapshot の結果は再実行も再帰属もしていない。
+製品 C・台帳・verdict は不変。固定298、249/327、残78（718を含む）、1,072 site、
+§5.2 partial、通常 Bookworm の4件 unverified と P1 未完を維持する。
+
 ## 再開点追記：C16 graph-free identifier 接続と独立担当の限定結果（2026-12-23）
 
 出発点は clean `3afc1f1bb8e9ee1a1d50bdf05d29e1b8d7bc7c4b`。

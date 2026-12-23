@@ -1044,7 +1044,7 @@ def identifier_bridge_ucd(ucd_paths, property_paths):
                "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08")
     if len(ucd_paths) != 2 or len(property_paths) != 2:
         raise ValueError("identifier bridge requires Unicode 16 and 17 data")
-    characters = set("".join(IDENTIFIER_BRIDGE_NAMES))
+    characters = set("".join(IDENTIFIER_BRIDGE_NAMES) + "ABSTRACTx")
     result = []
     for version, ucd, properties, ucd_hash, property_hash in zip(
             (16, 17), ucd_paths, property_paths, OTHER_DIGIT_UCD_SHA256, digests):
@@ -1075,7 +1075,8 @@ def identifier_bridge_ucd(ucd_paths, property_paths):
 
 def identifier_bridge_cases():
     return [(name, name) for name in IDENTIFIER_BRIDGE_NAMES] + [
-        ("\u03b1\u0308", "a"), ("\U00010940\u0308", "a")]
+        ("\u03b1\u0308", "a"), ("\U00010940\u0308", "a"),
+        ("ABSTRACT", "ABSTRACT"), ("ABSTRACTx", "ABSTRACTx")]
 
 
 def identifier_bridge_source(name, reference=None):
@@ -1102,7 +1103,7 @@ def identifier_bridge_trace(name, reference=None):
 
 def check_identifier_derivation(grammar, name, allowed, reference=None):
     reference = name if reference is None else reference
-    if name not in IDENTIFIER_BRIDGE_NAMES:
+    if name not in (*IDENTIFIER_BRIDGE_NAMES, "ABSTRACTx"):
         raise ValueError("identifier is outside the bounded fixture")
     if name[0] not in allowed["XID_Start"] or any(
             c not in allowed["XID_Continue"] for c in name[1:]):
@@ -1180,14 +1181,15 @@ def check_identifier_evidence(paths):
         expected = {}
         for name, reference in identifier_bridge_cases():
             lexical = name != "\u0308a" and (name != "\U00010940\u0308" or identity[0] == 19)
-            accepted = lexical and name == reference
+            parsed = lexical and name != "ABSTRACT"
+            accepted = parsed and name == reference
             expected[identifier_bridge_source(name, reference)] = dict(
                 source=identifier_bridge_source(name, reference),
                 tokens=identifier_bridge_trace(name, reference) if lexical else "",
-                syntax=f"TRUE AS {name} ORDER {reference}:ASC" if lexical else "",
+                syntax=f"TRUE AS {name} ORDER {reference}:ASC" if parsed else "",
                 public_values="{t}" if accepted else "",
                 token_state="00000" if lexical else "42000",
-                syntax_state="00000" if lexical else "42000",
+                syntax_state="00000" if parsed else "42000",
                 public_state="00000" if accepted else "42000",
                 feature_count="0" if accepted else "",
                 server_version_num=server, unicode_version=unicode)
@@ -1202,11 +1204,34 @@ def check_identifier_bridge(xml_path, ucd_paths, property_paths, evidence_paths)
     if hashlib.sha256(data).hexdigest() != "24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f":
         raise ValueError("unexpected official original BNF contents")
     grammar = ET.fromstring(data)
+    check_pre_reserved_tokens(grammar, evidence_paths)
     for version, allowed in zip((16, 17), identifier_bridge_ucd(ucd_paths, property_paths)):
         for name, reference in identifier_bridge_cases():
+            if name == "ABSTRACT":
+                continue  # Valid pre-reserved token, not a valid written regular identifier.
             expected = name != "\u0308a" and (name != "\U00010940\u0308" or version == 17)
             if check_identifier_derivation(grammar, name, allowed, reference) != expected:
                 raise ValueError("bounded identifier admissibility changed")
+
+
+def check_pre_reserved_tokens(grammar, paths):
+    audit = TokenOccurrenceAudit(grammar)
+    for path in paths:
+        with Path(path).open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        for name in ("ABSTRACT", "ABSTRACTx"):
+            matches = [row for row in rows if row["source"] == identifier_bridge_source(name)]
+            if len(matches) != 1:
+                raise ValueError("missing or duplicate pre-reserved branch evidence")
+            _, occurrences = audit.check(matches[0]["source"], matches[0]["tokens"])
+            selected = [row for row in occurrences if row[3] == name.encode().hex()]
+            if len(selected) != 2:
+                raise ValueError("pre-reserved alias/reference occurrence count changed")
+            for occurrence in selected:
+                sites = occurrence[6].split()
+                if (("718:rhs:production:derived" in sites) != (name == "ABSTRACT") or
+                        ("709:rhs:production:instantiated" in sites) != (name == "ABSTRACTx")):
+                    raise ValueError("pre-reserved keyword/regular identifier XML branch changed")
 
 
 def separator_cases(sql):
