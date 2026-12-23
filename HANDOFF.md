@@ -1,6 +1,61 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C33 公開比較と同期 corpus（2026-12-23）
+## 現在の再開点：C16 型記述子の記述経路と暗黙型（2026-12-23）
+
+候補 `cadaf6a7af8e62963bdd8848bebc629971835d86` の直接親
+`c6b929ff802f334c6ec4c2de28aa75e9f96d396e` と共通基準
+`b6631c459e688f0bd0fe77ab34709eb9685b11d4` は tree
+`61b3d377ba2cc7f46af89d78b595fd0219d3c04e` で一致。
+C33 記録 `af30472473802e34cf603661b169e1f6a20e97df` の上へ
+`920e5ae914659fc0dfc33eb3b106b8191091b34a` として候補 commit のみを採用し、
+先行 merge や旧候補は再適用しなかった。
+対象は `test/check_conformance.py`、`test/conformance/{README.md,index.py}`、
+`test/sql/query_minimum.sql`、`test/types.c` の5ファイルのみ（+128）。
+候補の binary diff SHA-256 は
+`7b61375e87f1fde944939cd765868aac72bc6b6d365a56dfa4ed2bf718d51d70` で、
+採用後の5ファイル内容と binary diff は候補に完全一致。
+製品コード・formal・既存 verdict・separator/C9/C28/C1/C33 は保持した。
+
+現在の corrected XML と既存 scope 台帳の組合せでは、10 IDの直接親は
+359←47/357/403/414/416/427/478、361←359、362/363/368←361、
+369/377←368、370←369、371←370、373←371/372。
+359 の7つの記述親と372は全て excluded。359自体が required に分類されていても、
+10 IDに至る必須の written-type 入口がある証拠にはならない。
+required 473から参照される427の GA06 分岐、GA05 CAST、GQ09 typed LET、
+必須の暗黙型の意味義務は混同しない。
+`check_descriptor_scope` は10 IDの ordinal/name・直接親と excluded scope を守り、
+親追加や required 化を拒否する。XML単独で prose/feature 判定を再認定していない。
+
+永続回帰は型を書かない `RETURN TRUE AS b, 'hi' AS s, 1e0 AS f` について、
+unit・2行 MATCH・空 MATCH の planned family/nullability/scale を比較する。
+2行/空 MATCH の `gql.request` 公開値/行数と `gql.flag` が空であることも検査する。
+これは暗黙型の有限 witness であり、written-type 導出や一般的な型記述子・意味論全体の
+証明ではない。
+
+候補担当の報告では PG18.7/19.0 Bookworm の `query_minimum` は候補前後とも各1/1、
+`python3 -B test/check_conformance.py` は36/36。公式 BNF 固定SHA
+`24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f` と実298/301 CSVを用いた
+XML監査で旧 runtime/token/site/group/token-occurrence の hash は不変。
+separator 入力とコードは不変だが、別 separator report は再生成していない。
+
+中央では採用 commit について、両 Bookworm guest で各
+`make -s -f Makefile.pgxs installcheck REGRESS=query_minimum ISOLATION= TAP_TESTS=`
+を再実行しそれぞれ `# All 1 tests passed.`。
+`python3 -B test/check_conformance.py InventoryTests.test_descriptor_scope_rejects_written_required_parent`
+も成功した。公式BNFを独立取得して上記SHAを照合し、
+`descriptor_profile` を実行して10 ID・直接親・scopeの限定監査が成功。
+中央は候補担当の全36テストや実CSV付き全XML監査を再実行していない。
+
+旧 program 298、XML必須production 249/327・残78、非production site 1,072 と
+旧 token 指標は変更しない。§5.2/C16/P1 は partial。
+製品・verdict は変更せず、4構成matrixは実行していない。
+採用後の source fingerprint は
+`88a419d5105a91725cebb50e9cde7fef1019e1aaf567a08d629585ac82a943e6`。
+下記 C33 corpus は test file 変更前の fingerprint に対する結果であり、
+この新 fingerprint の完全同期 corpus を今回再実行したと主張しない。
+中央の独自 guest・一時入力・生ログは削除済み。
+
+## 前回の再開点：C33 公開比較と同期 corpus（2026-12-23）
 
 検証した clean source は `b6631c459e688f0bd0fe77ab34709eb9685b11d4`、
 現 `tools.iso_coverage.fingerprint()` は
