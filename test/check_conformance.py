@@ -340,6 +340,31 @@ class InventoryTests(unittest.TestCase):
                             SeparatorOccurrenceAudit=FakeAudit):
                 check(None, [path])
 
+    def test_extended_parameter_evidence_rejects_mutations(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        check = indexer["check_extended_parameter_evidence"]
+        row = ["RETURN $\u0301 AS v", "P[\u0301]",
+               "word:0:0:6:52455455524e:52455455524e "
+               "parameter:6:7:10:24cc81:cc81 word:10:11:13:4153:4153 "
+               "word:13:14:15:76:76 end:15:15:15::-", "t"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "parameter.csv"
+            for column in range(-1, len(row)):
+                altered = row.copy()
+                if column >= 0:
+                    altered[column] += "x"
+                with path.open("w", newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(("source", "syntax", "tokens", "public_value"))
+                    writer.writerow(altered)
+                if column < 0:
+                    check([path])
+                else:
+                    with self.subTest(column=column), self.assertRaises(ValueError):
+                        check([path])
+            with self.assertRaises(ValueError):
+                check([])
+
     def test_token_boundary_fixture_is_strict(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
         sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()

@@ -6295,6 +6295,13 @@ BEGIN
 END $keywords$;
 
 -- §21.1, §21.3. Canonical names preserve case and the exact scalar sequence.
+CREATE FUNCTION pg_temp.parameter_syntax(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_expression_syntax' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.parameter_tokens(text, boolean) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_literal_tokens' LANGUAGE C STRICT;
+CREATE TEMP TABLE extended_parameter_evidence (
+    source text, syntax text, tokens text, public_value boolean
+);
 BEGIN;
 DO $canonical_names$
 DECLARE
@@ -6315,6 +6322,23 @@ BEGIN
     LOOP
         ASSERT (SELECT v FROM gql.request(q,params) AS t(v boolean)),q;
     END LOOP;
+    q := U&'RETURN $\0301 AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+    ASSERT pg_temp.parameter_syntax(q) = 'P[' || U&'\0301' || ']', q;
+    ASSERT (SELECT v=5 FROM gql.request(q,params) AS t(v integer)), q;
+    INSERT INTO extended_parameter_evidence
+        SELECT q, pg_temp.parameter_syntax(q), pg_temp.parameter_tokens(q,true), v=5
+        FROM gql.request(q,params) AS t(v integer);
+    BEGIN
+        PERFORM pg_temp.parameter_tokens(U&'RETURN $\0378 AS v',true);
+        RAISE EXCEPTION 'tokenized unassigned character in bare parameter';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    BEGIN
+        PERFORM FROM gql.request(U&'RETURN $\0378 AS v') AS t(v integer);
+        RAISE EXCEPTION 'accepted unassigned character in bare parameter';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
     INSERT INTO minimum._ids(kind) VALUES ('n') RETURNING id INTO a;
     INSERT INTO minimum.nodes(id,labels,properties)
         VALUES (a,ARRAY['É'],gql.pack_property_map(
@@ -6329,7 +6353,14 @@ BEGIN
     END LOOP;
     ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (n:é) RETURN TRUE AS v') AS t(v boolean));
 END $canonical_names$;
+\if :{?parameter_evidence}
+COPY (SELECT * FROM extended_parameter_evidence)
+    TO :'parameter_evidence' WITH CSV HEADER;
+\endif
 ROLLBACK;
+DROP TABLE extended_parameter_evidence;
+DROP FUNCTION pg_temp.parameter_syntax(text);
+DROP FUNCTION pg_temp.parameter_tokens(text,boolean);
 
 DO $token_separation$
 DECLARE

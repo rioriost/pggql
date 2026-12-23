@@ -558,6 +558,38 @@ Use the official BNF download/hash check below. A full local index invocation
 also accepts repeated `--directory-evidence` options and a `--directory-report`.
 These limited commands need no PDF and do not claim a fresh prose/index audit.
 
+The separate `query_minimum` parameter evidence uses the same source
+`U&'RETURN $\0301 AS v'` for the C token's UTF-8 byte span and decoded name,
+the pre-plan expression tree and the bound public value. It also checks
+rejection of U+0378 without claiming a mandated diagnostic for invalid input. The
+corrected XML checker connects the required dynamic parameter path to
+715 → 621 → 707 → 710 → 713 and instantiates only U+0301 for the external
+`identifier extend` rule. Both Unicode 16.0 and 17.0 list U+0301 in
+XID_Continue as Mn; the versioned generated tables are checked separately
+against the published DerivedCoreProperties files. Neither this single
+instantiation nor the rejection establishes all XID/prose conditions.
+
+To collect the evidence, run `query_minimum.sql` in a fresh test database with
+`psql -X -v ON_ERROR_STOP=1 -v parameter_evidence=/tmp/parameter.csv -f
+test/sql/query_minimum.sql`; the path is on the database server. For each
+server, save that CSV separately, then use the official BNF with the existing
+bounded checker (no PDF needed):
+
+```python
+import sys, xml.etree.ElementTree as ET
+from pathlib import Path
+sys.path.insert(0, "test/conformance")
+import index
+index.check_extended_parameter(
+    ET.parse("original.bnf.xml").getroot(),
+    [Path("parameter18.csv"), Path("parameter19.csv")])
+```
+
+This bridge is outside the fixed 298-program corpus and does not change
+249/327, the 78 missing IDs, the 1,072 site denominator, or the token and
+separator reports. The full index also accepts repeated `--parameter-evidence`
+options. No §5.2 verdict follows from this bounded example.
+
 | Fixed baseline group | IDs | Still without an XML derivation |
 | --- | --- | --- |
 | Open catalog | 11 | None |

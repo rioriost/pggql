@@ -866,6 +866,53 @@ def check_token_occurrences(grammar, paths, report=None):
                     out.writerow((corpus, source, occurrence, *row))
 
 
+def check_extended_parameter(grammar, paths):
+    """Check one written mandatory parameter with a bounded XID_Continue atom."""
+    name = "\u0301"
+    rules = productions(grammar)
+    rules["identifier extend"] = [(("token", name),)]
+    parameter = token_derivation(rules, "general parameter reference",
+                                 [("token", "$"), ("token", name)])
+    if parameter is None:
+        raise ValueError("extended parameter has no XML derivation")
+    audit = XmlDerivationAudit(corrected_grammar(grammar), terminal_events=True)
+    audit.check(parameter, {"identifier extend": rules["identifier extend"]})
+    for ordinal in (621, 707, 710, 713, 715, 790):
+        if (ordinal, "rhs", "production", "instantiated" if ordinal == 713 else "derived") not in audit.hits:
+            raise ValueError(f"extended parameter XML path omitted {ordinal}")
+    selected = dict(rules)
+    selected["general parameter reference"] = [(("lexeme", f"${name}"),)]
+    # The public SQL carrier is integer; avoid an unrelated optional expression family.
+    selected["value expression"] = [("common value expression",)]
+    selected["common value expression"] = [("numeric value expression",)]
+    program = token_derivation(selected, "GQL-program", [
+        ("token", "RETURN"), ("lexeme", f"${name}"), ("token", "AS"), ("token", "id")])
+    if program is None:
+        raise ValueError("extended parameter RETURN has no program derivation")
+    audit.check(program, {"general parameter reference": selected["general parameter reference"],
+                          "regular identifier": selected["regular identifier"]})
+    if not {(459, "rhs", "production", "derived"), (460, "rhs", "production", "derived")} <= audit.hits.keys():
+        raise ValueError("mandatory dynamic parameter expression path was not selected")
+    check_extended_parameter_evidence(paths)
+
+
+def check_extended_parameter_evidence(paths):
+    # These are independently fixed source-byte expectations, not C-derived.
+    name = "\u0301"
+    source = f"RETURN ${name} AS v"
+    trace = ("word:0:0:6:52455455524e:52455455524e "
+             "parameter:6:7:10:24cc81:cc81 word:10:11:13:4153:4153 "
+             "word:13:14:15:76:76 end:15:15:15::-")
+    if not paths:
+        raise ValueError("extended parameter audit requires actual C and public evidence")
+    for path in paths:
+        with Path(path).open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        if len(rows) != 1 or rows[0] != {
+                "source": source, "syntax": f"P[{name}]", "tokens": trace, "public_value": "t"}:
+            raise ValueError("extended parameter C/public evidence disagrees")
+
+
 def separator_cases(sql):
     opening, closing = "DO $separator_occurrences$", "END $separator_occurrences$;"
     if sql.count(opening) != 1 or sql.count(closing) != 1:
@@ -1731,7 +1778,8 @@ def check_corrections(rules):
 
 def check_derivations(grammar, report=None, runtime=(), required_site_report=None,
                       syntax_group_report=None, cases=None, token_runtime=(), token_occurrence_report=None,
-                      directory_runtime=(), directory_report=None, separator_runtime=(), separator_report=None):
+                      directory_runtime=(), directory_report=None, separator_runtime=(), separator_report=None,
+                      parameter_runtime=()):
     """Check the expected decisions in the actual SQL corpus against the XML."""
     descriptor_profile(grammar)
     sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
@@ -1850,6 +1898,8 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
         check_directory_evidence(grammar, directory_runtime, directory_report)
     if separator_runtime or separator_report is not None:
         check_separator_occurrences(grammar, separator_runtime, separator_report)
+    if parameter_runtime:
+        check_extended_parameter(grammar, parameter_runtime)
 
 
 def check_c16_expression_catalog_sites(audit, groups):
@@ -2156,7 +2206,7 @@ def check_descriptions(conditions):
 
 def inventory(pdf, annex, report=None, runtime=(), required_site_report=None, syntax_group_report=None,
               token_runtime=(), token_occurrence_report=None, directory_runtime=(), directory_report=None,
-              separator_runtime=(), separator_report=None):
+              separator_runtime=(), separator_report=None, parameter_runtime=()):
     text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], text=True)
     toc = text.split("Annex A (informative)", 1)[0]
     toc = toc[re.search(r"^1\s+Scope\.", toc, re.M).start():]
@@ -2211,7 +2261,8 @@ def inventory(pdf, annex, report=None, runtime=(), required_site_report=None, sy
     check_derivations(grammar, report, runtime, required_site_report, syntax_group_report,
                       token_runtime=token_runtime, token_occurrence_report=token_occurrence_report,
                       directory_runtime=directory_runtime, directory_report=directory_report,
-                      separator_runtime=separator_runtime, separator_report=separator_report)
+                      separator_runtime=separator_runtime, separator_report=separator_report,
+                      parameter_runtime=parameter_runtime)
     conditions = ET.parse(annex / "ISO_IEC_39075(en)-conditions.xml").getroot()
     check_descriptions(conditions)
     codes = [node.attrib["code"] + code for node in conditions
@@ -2291,6 +2342,8 @@ if __name__ == '__main__':
                         help="check actual bounded C separator and public evidence (repeat per server)")
     parser.add_argument("--separator-report", type=Path,
                         help="write bounded gap derivations separately from token occurrence coverage")
+    parser.add_argument("--parameter-evidence", type=Path, action="append", default=[],
+                        help="check the bounded extended parameter XML/C/public bridge")
     args = parser.parse_args()
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["section", "productions", "lists", "syntax", "general", "restrictions", "conditions", "choices"])
@@ -2298,4 +2351,4 @@ if __name__ == '__main__':
                             args.required_site_report, args.syntax_group_report,
                             args.token_evidence, args.token_occurrence_report,
                             args.directory_evidence, args.directory_report,
-                            args.separator_evidence, args.separator_report))
+                            args.separator_evidence, args.separator_report, args.parameter_evidence))
