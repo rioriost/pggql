@@ -1,6 +1,32 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 最新の再開基準（2026-12-23、遅延入力型と repair の限定調査）
+## 最新の再開基準（2026-12-23、session parameter テスト helper 修正）
+
+テスト helper と回帰の基準は `9096b28c1bfcc4e0b0440b2f0783411daac9e112`。
+実行コアと台帳の判定は変更していない。従来の4構成の検証結果は
+`7b302c81202702849acd035b47e092f3b3eadaa7` にのみ帰属する。
+
+次節に記した `pg_gql_test_scalar_table_membership` の停止を、PG18.7/19.0 Bookworm の
+`query_binding_tables` で再現した。一時 LOG は `lookup_json_parameter` に
+`parameters=NULL`、名前 `membership_value` で入った直後の signal 11 を示した。
+関数は非 NULL を前提に `parameters->root` を参照する。これはテスト helper の経路であり、
+通常の `gql.request` のクラッシュを示すものではない。一時計測は撤去済み。
+
+helper の計画側も通常要求と同様に空の bound parameter dictionary を渡し、保存済み
+session 値を parse 時に解決するようにした。実行側は引き続き同じ session の `gql.request`
+を使う。未設定名は明示的な missing parameter エラーとなる。永続回帰は scale 4 の実値
+`1.2300` と typed NULL を検査し、公開型の decimal family、nullable、base、preferred、
+radix、precision、scale と実際の値の membership・行数を照合する。実値 `2.4600` の尺度と
+NULL、未設定時のエラー、parameter なしの既存経路も検査する。
+PG18.7/19.0 Bookworm は修正前に signal 11、上記コミットでは対象 SQL 各1/1 成功。
+台帳検査は21/21成功。test helper のみの変更のため今回4構成の全回帰は未実施。
+
+§4.16.5.1 D8/D9 と §20.4 SR3 を含む部分125件の判定は変えていない。
+全型・全入力・後着更新についての証明は未完了であり、P1・1.0.2 は未完。
+次は次節の遅延入力 sites の未証明条件を必須到達性と分けて検討する。
+main への取り込み、push、PR、タグ、リリースは行っていない。
+
+## 前回の再開基準（2026-12-23、遅延入力型と repair の限定調査）
 
 実装・台帳の基準は `0992041757d26afdd29db8fa7d48462ee716277a`
 （実行検証コミット `7b302c81202702849acd035b47e092f3b3eadaa7`）。
