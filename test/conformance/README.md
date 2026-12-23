@@ -305,6 +305,92 @@ intersections from 94 to 99. These remain subtree/input intersections, not
 occurrence-level C traces. The old-input runtime subset is rechecked on the
 candidate; it is not an unverified transfer of a prior binary's evidence.
 
+### Bounded token-occurrence bridge
+
+The separate `TokenOccurrenceAudit` now checks individual lexical occurrences,
+not the older same-input intersections. The original 298 inputs, fixed 13-group
+baseline and 327/1,072 inventories are unchanged. The old atomic program chart
+folds ordinary names to `id`, inserts recognized literals as indivisible
+lexemes, drops separators, and reports a shared `punctuation` category. Those
+steps lose the lexical-wrapper choice, original spelling/decoded value,
+individual punctuation kind and skipped byte intervals.
+
+The regression-only C token helper's detailed form records, for every
+`next_token` call, the preceding cursor, returned token start and end, actual
+token kind, source bytes and decoded `parser.text` bytes. Quoted values use
+the actual decoded length; numeric `parser.text` is scanner spelling, not
+an evaluated number. Distinct multi-character tokens retain separate
+kinds; single-character punctuation records the actual ASCII token code.
+An EOF record checks trailing skipped input. No production lexer behavior
+is changed. The new CSV contains the old 298 sources and three **separate**
+boundary probes: leading/trailing whitespace, a UTF-8 string/comment, tab
+and newline separators, and an unterminated bracketed comment. These probes
+do not increase the old grammar corpus or its coverage counts.
+
+Expected token boundaries/kinds/values come from fixture source spelling,
+not C token categories. A source-selected literal/name expansion is inserted
+into a separately derived `token` wrapper, and the existing independent XML
+interpreter checks the expanded tree against Cor.1-corrected XML. Keyword
+spelling chooses the keyword route even when a non-reserved keyword could
+also be an identifier. A report row identifies the exact token byte span,
+spelling, decoded value and selected numeric production/site outcomes.
+Only this opt-in audit also emits exact matched XML terminal paths; the
+older production/site audit keeps its existing event model and counts.
+Choices within a token are associated with that token occurrence; individual
+repeated characters inside it are not a complete sub-token occurrence trace.
+Names and the bounded literal-character predicates remain explicit external
+substitutions, not proofs of XID or the general character repertoire.
+
+Paired PG18.7/19.0 evidence checks 2,581 token occurrences, 1,361 skipped
+intervals and 293 EOF records. Eight sources reject lexically; their partial
+prefixes are not exported or counted as observed tokens. The source scanner
+is deliberately bounded to the witnessed ASCII repertoire and U+00E9; it
+fails explicitly outside that scope rather than predicting a C rejection.
+The byte-offset regression distinguishes a multibyte character from one
+character position and rejects wrong spans, previous cursors, spelling,
+decoded values, token kinds and missing EOF.
+
+Of the old token-repertoire21, this connects selected occurrence routes in
+704–705, 716–717, 719, 721 and 783 (token/non-delimiter, keyword classes,
+delimiter and special-character routes). It does not prove all their arms,
+nor make optional-feature tokens mandatory. IDs 718, 755–756, 759, 763–767,
+773–776 and 784 still have no such XML occurrence connection. In particular,
+the gap rows observe real lexer skipping using before/after cursors and
+source bytes, but carry `unexpanded-separator`: whitespace/comment contents,
+nesting, newline and general separator grammar/prose are **not** derived.
+All 78 missing IDs in the old program audit remain missing there; the
+separate seven-ID lexical bridge is not a reduction of that denominator.
+§5.2 remains partial.
+
+Export both kinds of evidence from the same disposable server:
+
+```sh
+psql -Xq -v ON_ERROR_STOP=1 \
+    -v derivation_evidence="$work/pg18.csv" \
+    -v token_evidence="$work/tokens18.csv" \
+    -f test/sql/query_binding_tables.sql
+# Repeat against PG19, writing pg19.csv and tokens19.csv.
+python3 -B - "$work" <<'PY'
+import sys
+from pathlib import Path
+import xml.etree.ElementTree as ET
+sys.path.insert(0, "test/conformance")
+import index
+work = Path(sys.argv[1])
+index.check_token_occurrences(
+    ET.parse(work / "original.bnf.xml").getroot(),
+    [work / "tokens18.csv", work / "tokens19.csv"],
+    work / "token-occurrences.csv")
+PY
+```
+
+The original BNF download/hash check is documented below. For a full local
+index invocation, add `--token-evidence "$work/tokens18.csv"` and the PG19
+equivalent plus `--token-occurrence-report "$work/token-occurrences.csv"`.
+Neither a missing export nor a duplicated/foreign source is accepted.
+Token evidence does not establish profile admissibility of its enclosing
+program; syntactically rejected inputs can still contain valid tokens.
+
 | Fixed baseline group | IDs | Still without an XML derivation |
 | --- | --- | --- |
 | Open catalog | 11 | None |

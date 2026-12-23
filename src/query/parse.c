@@ -1022,8 +1022,8 @@ next_token(GqlParser *parser)
 		parse_error(parser, ERRCODE_SYNTAX_ERROR, "expected a separator between GQL tokens");
 }
 
-/* Registered only by the regression suite. Report the token categories
- * and half-open byte ranges used by the independent ASCII XML corpus. */
+/* Registered only by the regression suite. The two-argument form also
+ * exposes actual lexer cursor gaps, individual kinds and decoded bytes. */
 PG_FUNCTION_INFO_V1(pg_gql_test_literal_tokens);
 
 Datum
@@ -1032,14 +1032,22 @@ pg_gql_test_literal_tokens(PG_FUNCTION_ARGS)
 	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	GqlParser	parser = {.source = source, .cursor = source, .request_syntax = true};
 	StringInfoData trace;
+	bool		detailed = PG_NARGS() > 1 && PG_GETARG_BOOL(1);
 
 	initStringInfo(&trace);
-	for (next_token(&parser); parser.token != TOKEN_END; next_token(&parser))
+	for (;;)
 	{
+		const char *before = parser.cursor;
 		const char *kind;
 
+		next_token(&parser);
+		if (!detailed && parser.token == TOKEN_END)
+			break;
 		switch (parser.token)
 		{
+			case TOKEN_END:
+				kind = "end";
+				break;
 			case TOKEN_IDENTIFIER:
 				kind = "word";
 				break;
@@ -1101,8 +1109,52 @@ pg_gql_test_literal_tokens(PG_FUNCTION_ARGS)
 			default:
 				elog(ERROR, "unexpected token in GQL literal test corpus");
 		}
-		appendStringInfo(&trace, "%s%s:%d-%d", trace.len ? " " : "", kind,
-						 (int) (parser.start - source), (int) (parser.cursor - source));
+		if (!detailed)
+			appendStringInfo(&trace, "%s%s:%d-%d", trace.len ? " " : "", kind,
+							 (int) (parser.start - source), (int) (parser.cursor - source));
+		else
+		{
+			int			length = parser.text ? strlen(parser.text) : 0;
+			char		punctuation[16];
+
+			if (strcmp(kind, "punctuation") == 0)
+			{
+				switch (parser.token)
+				{
+					case TOKEN_NOT_EQUAL: kind = "not-equal"; break;
+					case TOKEN_LESS_EQUAL: kind = "less-equal"; break;
+					case TOKEN_GREATER_EQUAL: kind = "greater-equal"; break;
+					case TOKEN_CONCAT: kind = "concat"; break;
+					case TOKEN_TYPED: kind = "typed"; break;
+					case TOKEN_LEFT_ARROW_BRACKET: kind = "left-arrow-bracket"; break;
+					case TOKEN_BRACKET_RIGHT_ARROW: kind = "bracket-right-arrow"; break;
+					case TOKEN_MINUS_BRACKET: kind = "minus-bracket"; break;
+					case TOKEN_BRACKET_MINUS: kind = "bracket-minus"; break;
+					default:
+						snprintf(punctuation, sizeof(punctuation), "ascii-%02x", parser.token);
+						kind = punctuation;
+						break;
+				}
+			}
+			if (parser.token == TOKEN_STRING || parser.token == TOKEN_DOUBLE_QUOTED ||
+				parser.token == TOKEN_DELIMITED_IDENTIFIER ||
+				(parser.token == TOKEN_PARAMETER &&
+				 (parser.start[1] == '`' || parser.start[1] == '"')))
+				length = parser.quoted_length;
+			appendStringInfo(&trace, "%s%s:%d:%d:%d:", trace.len ? " " : "", kind,
+							 (int) (before - source), (int) (parser.start - source),
+							 (int) (parser.cursor - source));
+			for (const char *p = parser.start; p < parser.cursor; p++)
+				appendStringInfo(&trace, "%02x", (unsigned char) *p);
+			appendStringInfoChar(&trace, ':');
+			if (!parser.text)
+				appendStringInfoChar(&trace, '-');
+			else
+				for (int i = 0; i < length; i++)
+					appendStringInfo(&trace, "%02x", (unsigned char) parser.text[i]);
+		}
+		if (parser.token == TOKEN_END)
+			break;
 	}
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(trace.data, trace.len));
 }

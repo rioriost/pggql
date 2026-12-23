@@ -268,14 +268,16 @@ def replay_derivation(rules, symbol, derivation):
         raise ValueError(f"extra child in derivation of {symbol!r}")
 
 
-def xml_matches(node, atoms, start=0, path="rhs"):
+def xml_matches(node, atoms, start=0, path="rhs", terminal_events=False):
     """Interpret EBNF on immediate atoms, independently of CFG lowering."""
     event = lambda kind, outcome: (path, kind, outcome)
     if node.tag in ("BNF", "kw", "terminalsymbol"):
         atom = ("BNF", node.attrib["name"]) if node.tag == "BNF" else ("token", node.text)
         if start >= len(atoms) or atoms[start] != atom:
             return {}
-        return {start + 1: (event("reference", "expanded"),) if node.tag == "BNF" else ()}
+        events = ((event("reference", "expanded"),) if node.tag == "BNF" else
+                  (event("terminal", "matched"),) if terminal_events else ())
+        return {start + 1: events}
     if node.tag == "seeTheRules":
         return {start: (event("constraint", "external"),)}
     if node.tag not in ("rhs", "alt", "opt", "group"):
@@ -289,7 +291,7 @@ def xml_matches(node, atoms, start=0, path="rhs"):
                 continue
             if child.tag != "alt":
                 raise ValueError("mixed XML alternative and sequence")
-            for end, events in xml_matches(child, atoms, start, f"{path}/{i}").items():
+            for end, events in xml_matches(child, atoms, start, f"{path}/{i}", terminal_events).items():
                 found.setdefault(end, (event("choice", str(i)),) + events + constraints)
     else:
         found = {start: ()}
@@ -302,7 +304,7 @@ def xml_matches(node, atoms, start=0, path="rhs"):
             repeated = i + 1 < len(children) and children[i + 1].tag == "repeat"
             following = {}
             for begin, prefix in found.items():
-                matches = xml_matches(child, atoms, begin, child_path)
+                matches = xml_matches(child, atoms, begin, child_path, terminal_events)
                 if repeated:
                     pending = [(end, events, 1) for end, events in matches.items()]
                     matches = {}
@@ -312,7 +314,7 @@ def xml_matches(node, atoms, start=0, path="rhs"):
                             continue
                         outcome = "one" if count == 1 else "many"
                         matches[end] = events + ((f"{path}/{i + 2}", "repeat", outcome),)
-                        for after, extra in xml_matches(child, atoms, end, child_path).items():
+                        for after, extra in xml_matches(child, atoms, end, child_path, terminal_events).items():
                             if after > end:
                                 pending.append((after, events + extra, count + 1))
                 for end, events in matches.items():
@@ -341,13 +343,14 @@ def xml_sites(node, path="rhs"):
 
 class XmlDerivationAudit:
     """Check selected named expansions directly against the corrected XML."""
-    def __init__(self, corrected):
+    def __init__(self, corrected, terminal_events=False):
         self.definitions = {d.attrib["name"]: (i, d.find("rhs"))
                             for i, d in enumerate(corrected, 1)}
         self.hits = defaultdict(set)
         self.c_ast_witnesses = defaultdict(set)
         self.token_witnesses = defaultdict(set)
         self.witness = ""
+        self.terminal_events = terminal_events
 
     def check(self, tree, substitutions):
         ordinal, rhs = self.definitions[tree.symbol]
@@ -380,7 +383,7 @@ class XmlDerivationAudit:
         flatten(tree)
         if len(rhs) == 1 and rhs[0].tag == "seeTheRules":
             raise ValueError(f"opaque XML production requires an explicit fixture: {tree.symbol!r}")
-        match = xml_matches(rhs, atoms).get(len(atoms))
+        match = xml_matches(rhs, atoms, terminal_events=self.terminal_events).get(len(atoms))
         if match is None:
             raise ValueError(f"CFG expansion disagrees with XML for {tree.symbol!r}")
         self.hits[ordinal, "rhs", "production", "derived"].add(self.witness)
@@ -570,16 +573,16 @@ def corpus_words(source):
         r"|<-\[|\]->|-\[|\]-|<=|>=|<>|\|\||::|[\[\]()+*/,{}:.=&|!<>-]", source))
 
 
-def quoted_lexical_rules(rules):
+def quoted_lexical_rules(rules, characters=ascii_letters + " _0123456789"):
     quoted = dict(rules)
     quoted["character representation"] = [("string literal character",), ("escaped character",)]
-    quoted["string literal character"] = [(("token", c),) for c in ascii_letters + " _0123456789"]
+    quoted["string literal character"] = [(("token", c),) for c in characters]
     return quoted
 
 
-def quoted_xml_value(rules, word):
+def quoted_xml_value(rules, word, characters=ascii_letters + " _0123456789"):
     """Decode the bounded ASCII spelling through its selected XML representation nodes."""
-    quoted = quoted_lexical_rules(rules)
+    quoted = quoted_lexical_rules(rules, characters)
     symbol = "delimited identifier" if word[0] == "`" else "character string literal"
     tree = token_derivation(quoted, symbol, [("token", c) for c in word])
     if tree is None:
@@ -691,6 +694,176 @@ def derive_corpus_program(rules, source, audit=None):
 def derives(rules, source):
     """Check the lexical productions before deriving a complete program."""
     return derive_corpus_program(rules, source)[0] is not None
+
+
+def token_boundary_cases(sql):
+    block = re.search(r"DO \$token_boundaries\$(.*?)END \$token_boundaries\$;", sql, re.S)
+    if block is None:
+        raise ValueError("missing token boundary fixture")
+    values = block[1].split("FROM (VALUES\n", 1)[1].split(") AS cases", 1)[0]
+    matches = list(re.finditer(r"\(\$q\$(.*?)\$q\$, ('[0-9a-f]*'|NULL)\)", values, re.S))
+    if len(matches) != 3 or re.sub(r"[\s,]", "", re.sub(
+            r"\(\$q\$.*?\$q\$, ('[0-9a-f]*'|NULL)\)", "", values, flags=re.S)):
+        raise ValueError("invalid token boundary fixture")
+    return [("boundary", match[1]) for match in matches]
+
+
+class TokenOccurrenceAudit:
+    """Derive lexical wrappers from source spelling, never from C token output."""
+    characters = ascii_letters + " _0123456789\u00e9"
+    scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
+    quoted = r"""'(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"|`(?:``|\\.|[^`\\])*`"""
+    word = re.compile(rf"\$(?:{quoted})|{scientific}|[A-Za-z_0-9]+|{quoted}"
+                      r"|<-\[|\]->|-\[|\]-|<=|>=|<>|\|\||::|[\[\]()+*/,{}:.=&|!<>-]", re.S)
+    gap = re.compile(r"(?:[ \t\r\n]+|/\*.*?\*/)*", re.S)
+
+    def __init__(self, grammar):
+        self.grammar = corrected_grammar(grammar)
+        self.rules = productions(grammar)
+        self.keywords = {part.text for definition in self.grammar
+                         if definition.attrib["name"] in ("reserved word", "pre-reserved word",
+                                                         "non-reserved word")
+                         for part in definition.iter("kw")}
+
+    def check(self, source, trace):
+        expected, rows = self.source(source)
+        if trace != (expected or ""):
+            raise ValueError(f"C token occurrence disagrees for {source!r}")
+        return expected, rows
+
+    def source(self, source):
+        if any(ord(character) >= 128 and character != "\u00e9" for character in source):
+            raise ValueError("source is outside the bounded occurrence repertoire")
+        offsets = [0]
+        for character in source:
+            offsets.append(offsets[-1] + len(character.encode("utf-8")))
+        cursor, trace, rows = 0, [], []
+        previous = None
+        while True:
+            before = cursor
+            cursor = self.gap.match(source, cursor).end()
+            if source.startswith("/*", cursor):
+                return None, []  # Explicitly malformed bounded bracketed comment.
+            if cursor == len(source):
+                trace.append(f"end:{offsets[before]}:{offsets[cursor]}:{offsets[cursor]}::-")
+                if cursor != before:
+                    rows.append(("gap", offsets[before], offsets[cursor],
+                                 source[before:cursor].encode("utf-8").hex(), "-", "unexpanded-separator", ""))
+                return " ".join(trace), rows
+            match = self.word.match(source, cursor)
+            if match is None:
+                raise ValueError(f"source is outside the bounded occurrence scanner: {source!r}")
+            word = match[0]
+            cursor = match.end()
+            upper = word.upper()
+            symbol, value = None, "-"
+            if re.fullmatch(self.scientific, word):
+                symbol, kind = "unsigned decimal in scientific notation", "scientific"
+            elif word[0].isdigit():
+                symbol = "unsigned decimal integer"
+                kind = "extended-integer" if "_" in word or (len(word) > 1 and word[0] == "0") else "integer"
+            elif word[0] in ("'", '"', '`', '$'):
+                quoted = word[1:] if word[0] == "$" else word
+                raw = re.sub(r"\\.", "", quoted[1:-1], flags=re.S).replace(quoted[0] * 2, "")
+                if any(character not in self.characters for character in raw):
+                    raise ValueError("quoted source is outside the bounded occurrence repertoire")
+                symbol = ("general parameter reference" if word[0] == "$" else
+                          "delimited identifier" if word[0] == "`" or
+                          (word[0] == '"' and previous in (":", ".")) else "character string literal")
+                kind = {"'": "single-quoted", '"': "double-quoted", "`": "delimited-identifier",
+                        "$": "parameter"}[word[0]]
+            elif re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", word):
+                kind = "word"
+                if upper not in self.keywords:
+                    symbol = "regular identifier"
+            else:
+                kind = {"+": "plus", "-": "minus"}.get(word, "punctuation")
+            rules = quoted_lexical_rules(self.rules, self.characters)
+            substitutions = {name: rules[name] for name in
+                             ("character representation", "string literal character")}
+            child = None
+            if symbol == "regular identifier":
+                # Spelling is checked, but XID membership stays an external obligation.
+                rules[symbol] = [(("token", word),)]
+                substitutions[symbol] = rules[symbol]
+                child = token_derivation(rules, symbol, [("token", word)])
+            elif symbol is not None:
+                spelling = word.upper() if kind in ("scientific", "integer", "extended-integer") else word
+                child = token_derivation(rules, symbol, [("token", c) for c in spelling])
+                if child is None:
+                    return None, []
+            if kind in ("single-quoted", "double-quoted", "delimited-identifier", "parameter"):
+                try:
+                    value = quoted_xml_value(rules, word[1:] if kind == "parameter" else word,
+                                             self.characters)
+                except ValueError:
+                    return None, []
+            elif kind in ("word", "scientific", "integer", "extended-integer"):
+                value = word.encode("utf-8").hex()
+            wrapper = dict(rules)
+            if kind == "word" and symbol is None:
+                wrapper["regular identifier"] = []
+            if child is not None:
+                wrapper[symbol] = [(("lexeme", word),)]
+            atoms = [("lexeme", word)] if child is not None else [("token", upper)]
+            tree = token_derivation(wrapper, "token", atoms)
+            if tree is None:
+                raise ValueError(f"no lexical XML wrapper for {word!r}")
+
+            def expand(node):
+                if child is not None and node.symbol == symbol:
+                    return child
+                return Derivation(node.symbol, node.rhs, tuple(expand(c) for c in node.children))
+
+            audit = XmlDerivationAudit(self.grammar, terminal_events=True)
+            audit.check(expand(tree), substitutions)
+            sites = " ".join(f"{n}:{path}:{op}:{outcome}" for n, path, op, outcome in sorted(audit.hits))
+            constraints = " ".join(str(n) for n, path, op, outcome in sorted(audit.hits)
+                                   if outcome == "instantiated" or op == "constraint")
+            start, end = offsets[match.start()], offsets[match.end()]
+            if kind == "punctuation":
+                named = {"<>": "not-equal", "<=": "less-equal", ">=": "greater-equal",
+                         "||": "concat", "::": "typed", "<-[": "left-arrow-bracket",
+                         "]->": "bracket-right-arrow", "-[": "minus-bracket", "]-": "bracket-minus"}
+                kind = named[word] if word in named else f"ascii-{ord(word):02x}"
+            if match.start() != before:
+                rows.append(("gap", offsets[before], start,
+                             source[before:match.start()].encode("utf-8").hex(), "-", "unexpanded-separator", ""))
+            rows.append((kind, start, end, word.encode("utf-8").hex(), value, constraints, sites))
+            trace.append(f"{kind}:{offsets[before]}:{start}:{end}:{word.encode('utf-8').hex()}:{value}")
+            previous = word
+
+
+def check_token_occurrences(grammar, paths, report=None):
+    sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
+    expected = {(case.corpus, case.source) for case in corpus_cases(sql)}
+    expected.update(token_boundary_cases(sql))
+    audit = TokenOccurrenceAudit(grammar)
+    checked = {}
+    for path in paths:
+        with Path(path).open() as stream:
+            rows = list(csv.DictReader(stream))
+        keyed = {(row["corpus"], row["source"]): row for row in rows}
+        if len(rows) != len(keyed) or keyed.keys() != expected:
+            raise ValueError("incomplete, duplicate or foreign token-occurrence evidence")
+        for key, row in keyed.items():
+            if key not in checked:
+                checked[key] = audit.check(key[1], row["tokens"])
+            trace, _ = checked[key]
+            if row["tokens"] != (trace or ""):
+                raise ValueError(f"C token occurrence disagrees for {key!r}")
+    if not paths:
+        raise ValueError("token-occurrence audit requires actual C evidence")
+    if report is not None:
+        with Path(report).open("w") as stream:
+            out = csv.writer(stream, lineterminator="\n")
+            out.writerow(("corpus", "source", "occurrence", "kind", "start_byte", "end_byte",
+                          "spelling_hex", "value_hex", "external", "xml_sites"))
+            for (corpus, source), (trace, rows) in sorted(checked.items()):
+                if trace is None:
+                    out.writerow((corpus, source, "", "rejected-unobserved", "", "", "", "", "", ""))
+                for occurrence, row in enumerate(rows, 1):
+                    out.writerow((corpus, source, occurrence, *row))
 
 
 def token_derivation(rules, start_symbol, tokens):
@@ -1251,7 +1424,7 @@ def check_corrections(rules):
 
 
 def check_derivations(grammar, report=None, runtime=(), required_site_report=None,
-                      syntax_group_report=None, cases=None):
+                      syntax_group_report=None, cases=None, token_runtime=(), token_occurrence_report=None):
     """Check the expected decisions in the actual SQL corpus against the XML."""
     sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
     cases = list(corpus_cases(sql)) if cases is None else list(cases)
@@ -1363,6 +1536,8 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
         write_required_site_report(required_site_report, audit, bool(runtime))
     if syntax_group_report is not None:
         write_syntax_group_report(syntax_group_report, audit, bool(runtime))
+    if token_runtime or token_occurrence_report is not None:
+        check_token_occurrences(grammar, token_runtime, token_occurrence_report)
 
 
 def check_c16_expression_catalog_sites(audit, groups):
@@ -1667,7 +1842,8 @@ def check_descriptions(conditions):
             raise ValueError(f"unexpected client description for {code}")
 
 
-def inventory(pdf, annex, report=None, runtime=(), required_site_report=None, syntax_group_report=None):
+def inventory(pdf, annex, report=None, runtime=(), required_site_report=None, syntax_group_report=None,
+              token_runtime=(), token_occurrence_report=None):
     text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], text=True)
     toc = text.split("Annex A (informative)", 1)[0]
     toc = toc[re.search(r"^1\s+Scope\.", toc, re.M).start():]
@@ -1719,7 +1895,8 @@ def inventory(pdf, annex, report=None, runtime=(), required_site_report=None, sy
         raise ValueError("grammar ordinals disagree with the supplied XML")
     check_keywords(grammar)
     check_arities(grammar)
-    check_derivations(grammar, report, runtime, required_site_report, syntax_group_report)
+    check_derivations(grammar, report, runtime, required_site_report, syntax_group_report,
+                      token_runtime=token_runtime, token_occurrence_report=token_occurrence_report)
     conditions = ET.parse(annex / "ISO_IEC_39075(en)-conditions.xml").getroot()
     check_descriptions(conditions)
     codes = [node.attrib["code"] + code for node in conditions
@@ -1787,8 +1964,13 @@ if __name__ == '__main__':
                         help="write required XML production sites and checked AST witnesses")
     parser.add_argument("--syntax-group-report", type=Path,
                         help="classify the fixed 230-input baseline's 119 missing required productions")
+    parser.add_argument("--token-evidence", type=Path, action="append", default=[],
+                        help="check actual per-occurrence C token evidence (repeat per server)")
+    parser.add_argument("--token-occurrence-report", type=Path,
+                        help="write separately checked token occurrences, not production coverage")
     args = parser.parse_args()
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["section", "productions", "lists", "syntax", "general", "restrictions", "conditions", "choices"])
     out.writerows(inventory(args.pdf, args.annex, args.derivation_report, args.runtime_evidence,
-                            args.required_site_report, args.syntax_group_report))
+                            args.required_site_report, args.syntax_group_report,
+                            args.token_evidence, args.token_occurrence_report))

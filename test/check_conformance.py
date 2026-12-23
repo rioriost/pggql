@@ -11,6 +11,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -176,6 +177,65 @@ class InventoryTests(unittest.TestCase):
         shape, _ = indexer["expression_shape"](rules, tree, source)
         self.assertEqual(shape, "OR[TRUE,AND[FALSE,FALSE]]")
         self.assertNotEqual(shape, "AND[OR[TRUE,FALSE],FALSE]")
+
+    def test_token_occurrences_preserve_bytes_values_and_gaps(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        grammar = ET.fromstring(
+            '<grammar><BNFdef name="token"><rhs><alt><BNF name="non-delimiter token"/></alt>'
+            '<alt><BNF name="delimiter token"/></alt></rhs></BNFdef>'
+            '<BNFdef name="non-delimiter token"><rhs><alt><BNF name="keyword"/></alt>'
+            '<alt><BNF name="regular identifier"/></alt></rhs></BNFdef>'
+            '<BNFdef name="keyword"><rhs><BNF name="reserved word"/></rhs></BNFdef>'
+            '<BNFdef name="reserved word"><rhs><alt><kw>RETURN</kw></alt><alt><kw>AS</kw></alt></rhs></BNFdef>'
+            '<BNFdef name="regular identifier"><rhs><seeTheRules/></rhs></BNFdef>'
+            '<BNFdef name="delimiter token"><rhs><alt><BNF name="character string literal"/></alt>'
+            '<alt><terminalsymbol>&lt;=</terminalsymbol></alt></rhs></BNFdef>'
+            '<BNFdef name="character string literal"><rhs><BNF name="quote"/>'
+            '<opt><BNF name="character representation"/><repeat/></opt><BNF name="quote"/></rhs></BNFdef>'
+            '<BNFdef name="quote"><rhs><terminalsymbol>\'</terminalsymbol></rhs></BNFdef>'
+            '<BNFdef name="character representation"><rhs><seeTheRules/></rhs></BNFdef>'
+            '<BNFdef name="string literal character"><rhs><seeTheRules/></rhs></BNFdef></grammar>')
+        with patch.dict(indexer["TokenOccurrenceAudit"].__init__.__globals__,
+                        corrected_grammar=lambda tree: tree):
+            audit = indexer["TokenOccurrenceAudit"](grammar)
+        source = "RETURN '\u00e9' AS x"
+        trace = ("word:0:0:6:52455455524e:52455455524e "
+                 "single-quoted:6:7:11:27c3a927:c3a9 word:11:12:14:4153:4153 "
+                 "word:14:15:16:78:78 end:16:16:16::-")
+        _, rows = audit.check(source, trace)
+        self.assertEqual([(r[1], r[2]) for r in rows if r[0] == "gap"], [(6, 7), (11, 12), (14, 15)])
+        self.assertTrue(all(r[-1] for r in rows if r[0] != "gap"))
+        self.assertIn("4:rhs/1/1:terminal:matched", rows[0][-1])
+        for damaged in (trace.replace(":7:11:", ":7:10:"),
+                        trace.replace(":c3a9 ", ":65 "),
+                        trace.replace("27c3a927", "276527"),
+                        trace.replace("word:11:12:", "word:10:12:"),
+                        trace.replace("single-quoted:", "word:"),
+                        trace.rsplit(" ", 1)[0]):
+            with self.subTest(damaged=damaged), self.assertRaisesRegex(ValueError, "occurrence disagrees"):
+                audit.check(source, damaged)
+        commented = "/*\u00e9*/" + source + " "
+        observed, comment_rows = audit.source(commented)
+        self.assertIn("word:0:6:12:", observed)
+        self.assertEqual(comment_rows[0][:3], ("gap", 0, 6))
+        self.assertEqual(comment_rows[-1][:3], ("gap", 22, 23))
+        self.assertEqual(audit.check("RETURN x /*unterminated", ""), (None, []))
+        with self.assertRaisesRegex(ValueError, "occurrence disagrees"):
+            audit.check("RETURN x /*unterminated", "end:0:0:0::-")
+        comparison = ("word:0:0:6:52455455524e:52455455524e word:6:7:8:78:78 "
+                      "less-equal:8:8:10:3c3d:- word:10:10:11:78:78 end:11:11:11::-")
+        audit.check("RETURN x<=x", comparison)
+        with self.assertRaisesRegex(ValueError, "occurrence disagrees"):
+            audit.check("RETURN x<=x", comparison.replace("less-equal:", "greater-equal:"))
+        with self.assertRaisesRegex(ValueError, "outside the bounded"):
+            audit.source("RETURN '\u03a9' AS x")
+
+    def test_token_boundary_fixture_is_strict(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()
+        self.assertEqual(len(indexer["token_boundary_cases"](sql)), 3)
+        with self.assertRaises(ValueError):
+            indexer["token_boundary_cases"](sql.replace("END $token_boundaries$;", "", 1))
 
     def test_expression_runtime_rejects_changed_normal_form(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))

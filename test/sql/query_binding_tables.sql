@@ -4582,6 +4582,57 @@ BEGIN
     ASSERT (SELECT count(*) = 298 FROM derivation_evidence);
 END $derivation_tokens$;
 
+CREATE FUNCTION pg_temp.token_occurrences(text, boolean) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_literal_tokens' LANGUAGE C STRICT;
+
+CREATE TEMP TABLE token_occurrence_evidence AS
+    SELECT corpus, source, NULL::text AS tokens FROM derivation_evidence;
+
+DO $token_boundaries$
+DECLARE
+    item record;
+    actual text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ($q$  RETURN /*é*/ 'é' AS x  $q$, 'c3a9'),
+        ($q$	RETURN 'a' AS x
+  $q$, '61'),
+        ($q$RETURN 'é' AS x /*unterminated$q$, NULL)
+    ) AS cases(src, expected)
+    LOOP
+        BEGIN
+            SELECT encode(convert_to(x,'UTF8'),'hex') INTO STRICT actual
+                FROM gql.request(item.src) t(x text);
+            ASSERT item.expected IS NOT NULL AND actual=item.expected, item.src;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT item.expected IS NULL, item.src;
+        END;
+        INSERT INTO token_occurrence_evidence (corpus,source) VALUES ('boundary',item.src);
+    END LOOP;
+END $token_boundaries$;
+
+DO $token_occurrences$
+DECLARE
+    item record;
+    trace text;
+BEGIN
+    FOR item IN SELECT corpus, source FROM token_occurrence_evidence LOOP
+        BEGIN
+            trace := pg_temp.token_occurrences(item.source,true);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            trace := NULL;
+        END;
+        UPDATE token_occurrence_evidence SET tokens=trace
+            WHERE corpus=item.corpus AND source=item.source;
+    END LOOP;
+END $token_occurrences$;
+
+\if :{?token_evidence}
+COPY (SELECT * FROM token_occurrence_evidence ORDER BY corpus,source)
+    TO :'token_evidence' WITH CSV HEADER;
+\endif
+DROP TABLE token_occurrence_evidence;
+
 \if :{?derivation_evidence}
 COPY (SELECT * FROM derivation_evidence ORDER BY corpus, source)
     TO :'derivation_evidence' WITH CSV HEADER;
