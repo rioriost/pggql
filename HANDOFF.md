@@ -1,6 +1,37 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：共有 EXISTS の型サイト guard（2026-12-23）
+## 現在の再開点：aggregate 構文証拠の統合（2026-12-23）
+
+候補 `49a598cab4d7167f3c423cb0441763df3fa4e583` の新規差分だけを、
+guard 記録 `d0d4a77d1964953a0d55f73bbcd14c120a94a441` の上へ
+`1a9b669dd4cc4a09f682ba5cb6d549975e65560a` として採用した。候補の親
+`59a1935f9b08490c11e8bcbc4af6955668ce9a2a` の先行履歴は再適用せず、
+5ファイルの内容が候補と一致することを統合側で確認。production C と
+台帳 verdict は変更なし。
+
+aggregate fixture は22入力（受理16、拒否6）を追加し、全体は184入力
+（受理136、拒否48）から206入力（受理152、拒否54）になった。統合側で
+現行 SQL から `corpus_cases` を使い件数を再集計した。補正 XML の必須
+production/親 site `479, 480, 482, 483` の選択例を導出、計画前 C AST、
+公開値へ接続する。候補担当の同一監査定義による集計は327必須 production の
+XML 導出181→184（増加は479・480・482、483は既出）、C AST subtree 候補
+119→123、1,072 site 行 sampled 362→373、partial 66→68、
+unverified 626→613、external 18→18。別々の母数であり、未接続数は
+実装欠陥数でも適合率でもない。site occurrence の完全な C 実行 trace、
+全反復、全 operand と prose 規則の証明ではない。
+
+`COUNT(2)` と `COUNT(ALL 2)` は C AST の `distinct == false` が同じで、
+記述上の違いは XML と token span で確認する。unit 入力の値検証を複数行での
+DISTINCT や grouping の証明としない。候補担当は PG18.7/19.0 の
+`query_binding_tables` と各206行 runtime CSV、補正 XML/index 照合、
+static 25件を検証し、両 CSV の SHA-256 は
+`91e39701e600c4adccc0e48b207226c5cedfcec3910cec1a6606c615c2748b1f`
+と報告した。これらの runtime/index 実行は候補担当に帰属し、統合側では
+再実行していない。統合側の `python3 -B test/check_conformance.py` は
+25/25 成功。§5.2 L1.1–L1.5 はすべて partial のまま。
+production 変更がないため新しい4構成の空再実行はしない。
+
+## 前回の再開点：共有 EXISTS の型サイト guard（2026-12-23）
 
 実装・調査基準は `98bea384ea6a44dd499258468c53a833db96a15b`。
 production、回帰、台帳の変更はない。§19.4 SR5 は子の宣言型に表を要求し、
@@ -422,7 +453,7 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 | C13 正確数記述子 | `4.16.5.1:D8` `4.16.5.1:D9` `4.16.5.2:D15` `4.16.5.2:D19` | 根拠不足。`descriptor_inspection.h:gql_numeric_descriptor`、`plan.c:resolve_strict_choice`、`property.c:exact_numeric_candidate`。既知/遅延入力→型/site→尺度・精度・radix・NULL・値/拒否→公開を対応付ける。異尺度規則は C30 の解釈待ち。 | C8、C9 |
 | C14 動的site | `4.17.2:D2` `4.17.2:D8` | 根拠不足。parameter/value specification の static 元 site と RETURN field/property/amended record の dynamic site を冒頭で分離。型が計画時に既知でも occupant の実行時判定とは別。既知の必須 scalar dispatch から全中間 operator の生成/consumer への対応と、共有 EXISTS child の guard 別の必要 site を閉じる。 | C8 |
 | C15 NULL性 | `4.17.4.3:L1.1` `4.17.4.3:L1.2` `4.17.4.3:D1` | 根拠不足。`plan.c` の式/frame と公開 site。入力 NULL 性、NULL 生成/除去、総述語/UNKNOWN と推論型を対応付ける。長さ NULL の規範判断は C26。 | C8、C14 |
-| C16 構文導出 | `5.2:L1.1` `5.2:L1.2` `5.2:L1.3` `5.2:L1.4` `5.2:L1.5` | 根拠不足。`parse.c:next_token`/`expression`/`value_expression`/`parse_predicate` と補正 XML。現在184入力、327必須 production の XML 導出181、AST subtree の構造候補119。1,072 site 行の未訪問/部分と C の選択・反復・省略を接続する。これらは全導出/実 C 分岐 coverage でなく、必須親内の任意枝と occurrence の区別を保つ。aggregate family の接続は別担当の候補待ち。 | なし |
+| C16 構文導出 | `5.2:L1.1` `5.2:L1.2` `5.2:L1.3` `5.2:L1.4` `5.2:L1.5` | 根拠不足。`parse.c:next_token`/`expression`/`value_expression`/`parse_predicate` と補正 XML。現在206入力、327必須 production の XML 導出184、AST subtree の構造候補123。1,072 site 行の未訪問/部分と C の選択・反復・省略を接続する。これらは全導出/実 C 分岐 coverage でなく、必須親内の任意枝と occurrence の区別を保つ。aggregate family の限定証拠は上記のとおり採用済み。 | なし |
 | C17 規則適用 | `5.3.1:D6` `5.3.2.3:D4` `5.3.2.4:D4` `5.3.2.6:D1` `5.3.4:D2` | 根拠不足。`parse.c` → `plan.c:resolve_working_types`/`resolve_exists_match` → `execute.c`。それぞれ制限の先行、request 依存条件、包含する親子条件、暗黙構文の効果、subclause 必須入力を条文から別々に特定し段階と結果を照合。具体的な全適用領域は未確定。 | C5、C6、C16 |
 | C18 graph scope | `6:SR7` | 規格解釈と根拠不足。上記の session graph 未設定時の IG/WGS site の整合を判断し、`plan.c:check_select_graph_scope`/`require_working_graph`/`resolve_graph_ref`/`resolve_match_graphs` の全必須 caller と child/optimized path を照合する。 | C1 |
 | C19 出力とページ | `14.10:SR4` `14.11:SR11` `14.11:GR3` `14.11:GR4` `16.17:SR1` `16.17:SR5` | 根拠不足。`plan.c:resolve_working_types`/`emit_staged_result_scalar`/`checked_distinct_record`/`check_order_domains`、`execute.c:form_projected_tuple` と sort/page。heading・各 occurrence 評価→DISTINCT→sort/page の必須経路を照合。Cor.1 の FINISH、GA03 の明示 NULL 配置は対象外。 | C5、C8、C21 |
@@ -455,9 +486,9 @@ P1 判定には C32 の両包括主張と対象構成の C33 を含む全必須�
 
 **着手順:** 規格判断待ちなしに着手できるのは C16 の必須 production/親 site の未訪問接続、
 C8/C14 の必須 constructor→site→consumer 対応、C31 の必須到達診断の発生点→配送接続。
-C16 の保存済み基準は184入力/181 XML 導出/119 structural candidate であり、
-次の対象は同一定義の未訪問集合から選ぶ。aggregate family は別担当が接続中で、
-未採用候補を現在の母数へ混ぜない。未特定のまま実装修正に着手しない。
+C16 の保存済み基準は206入力/184 XML 導出/123 structural candidate であり、
+次の対象は同一定義の未訪問集合から選ぶ。未採用候補を現在の母数へ混ぜない。
+未特定のまま実装修正に着手しない。
 表作成時に候補とした C31 の `numeric_literal` 範囲外分岐は、上記のとおり
 非適合 source に対する実装選択と判明し、発生点から client までの回帰を追加した。
 他の必須到達診断は引き続き未完。C8/C14 の必須 scalar→公開 site/consumer の
