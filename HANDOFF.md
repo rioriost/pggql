@@ -1,6 +1,133 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 最新の再開基準（2026-12-23、型・診断・検証器統合）
+## 最新の再開基準（2026-12-23、型記述子・生成スロット検証）
+
+検証したコミットは `fd538238e175a214d285d29a03053124465db0df`、
+ツリーは `2848ec997bf8164a13749ee469d1f226336f03d7`。共通基準
+`a693a55bb647c916c6e349eab28f8640d83af138` の上に、型修正
+`24a8d28ec8a9243242c164b8c9426a0998158222`、生成名候補
+`1d199ccde39cc19ac5938af360328490a6b28917` の差分取り込み
+`6e47ac0c01ee86b5159ad409b7444b50361bf8ba`、判定を変えない根拠更新を載せた。
+既採用の `d3e218b` / `361034e` は重複適用していない。
+この後の引き継ぎ更新は文書のみ。このブランチは `main` に未取り込みであり、
+push・PR・タグ・公開は行っていない。以下の以前の記録は履歴であり、最新基準ではない。
+
+同一コミットの PostgreSQL 18.7・19.0 を通常 Bookworm と Unicode 同期の4構成で検証。
+各構成で対象 SQL 7/7、全 SQL 48/48、隔離22/22、TAP 219/219 と構成別 Unicode
+試験が成功。台帳21件、補正 ISO 索引照合、Lean build、形式監査72件、
+`formal/check_sites.py` 全体、2,508定理と5個の名前付きテスト定理の追加公理検査も成功。
+check_sites は791構文・814境界・93キーに加え、実 C の ORDER 選択3,072件と
+匿名パス配列の容量遷移192件を Lean と照合し、末尾の111規則経路・91サイトマスクまで完走。
+
+| 構成 | 必須規則の合格 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+| Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+
+両構成の model・semantics は部分、`conformance_percent=null`。Q382 から判定・適用範囲は
+全行不変。前回から変更したのは §20.1 SR1 と §21.3 SR22/SR23 の根拠だけである。
+§4.12.3 D1、§4.16.5.1 D8/D9、§14.11 SR11、§4.9.2 D5 も部分を維持する。
+Q382 との差分は既存の §5.2 の5行と D5、および今回の3行の証拠欄のみと照合した。
+
+実際のコミットから展開した679個の Git blob を全照合した。アーカイブ一覧 SHA-256 は
+`8a12bae6583fae82867fa27e5ddac5b8acf674ca86d227cdad033da2b142d253`。
+PG19 アーカイブ、Unicode 入力、イメージ一覧は Q382 と同一。
+実行入力 SHA-256 は `d450eef9e806d48d0ea945df940e7dc1eccca25a3d4e982a4a0f6dfee353c0a0`、
+台帳入力は `9da07da87631c8a9bfc6bd82f07cd81c0aa0182ff45aae43e3d971db7871e833`。
+規則表 SHA-256 は Bookworm が
+`bb8cbf56ecc662e4e2847e5ecaa7ebb28154c48978aa3a5287c60f47ca873676`、
+Unicode 同期が `a86d6d58d0049757db41e42c2d92b00cf3c31b0ff102150da8691ebc6579eb60`。
+
+| 構成 | 対象 SQL ログ SHA-256 | 全回帰・Unicode ログ SHA-256 |
+| --- | --- | --- |
+| Bookworm 18.7 | `efcd7668a32073de502ffd6d32bdc81fe2fa6bdf2b3dfc4bf79c876f2acdbed6` | `c63eed9bb280f6620971f5068ad4a9f90e9f9438e7be120a7273ec87756d4487` |
+| Bookworm 19.0 | `c4be34dcb828109949b78fe52730b4529aa489a3930e468b3348b8eddb955668` | `d617b666a128f05ce00cdac13c81628261e7552fae91b944a397f19da1eb8119` |
+| Unicode 同期 18.7 | `9a2da6692b4be00b4af2847b6d743aff64cdfc8770423077a60355b3dcc0b330` | `0a1ec0d71911c5d29b4f61dde79ff5bab4ca4aafa46cb2e067af9737c5b92d18` |
+| Unicode 同期 19.0 | `c3633f772335f64e00bc190bc2e91ceb6cfba5a35983f9d4b630f41e935c1219` | `d9db4e88758037ffc9070fe58bd7ad51cd9afa484c4796c2448386526f07f934` |
+
+形式検証ログ SHA-256 は `131ae40f6b08502c59229bbb7ace4fca1c7dc8033afa0908981843a0e2c42eba`、
+4構成の来歴・判定照合記録は `4324efe340f80e4ec0234b9db73164e0243b0b8e6861ec9474e960863eff6652`。
+再開に必要な集計・指紋をここに残し、生ログ・ビルド・展開物は作業用一時ディレクトリの
+清掃対象とする。既存の他セッションのコンテナは対象にしない。
+
+### 今回修正した欠落と採用範囲
+
+`expression_descriptor` は SOURCE_COLUMN の既存論理宣言を family の許可リストで
+捨てない。TABLE の RECORD 行宣言と既存 TABLE 宣言を区別し、TABLE の条件式を
+開放 TABLE の早期 return に落とさず結果枝で結合する。`gql_projection_site_type` の
+残りの COMPOUND は、物理 carrier の直前で共通の式記述子へ戻す。
+既存の map_property 算術専用分岐は優先順位を保持した。
+
+計算した要素のプロパティも、開放値なら raw property と同じ `gql_scalar_property_type`
+（IV011）を返す。`MATCH (n:N) RETURN CASE WHEN TRUE THEN
+(CASE WHEN TRUE THEN n ELSE n END).v ELSE 1 END AS v` と raw `n.v` の型不一致は、
+この PROPERTY 修正だけを外した PG18 対照でも再現した。整数だけの公開回帰は
+`gql.flag` が空で実値も一致する。根拠は計算した要素にも適用される §20.11 SR3(b) の
+property domain であり、flag が空という理由だけで全条件の証明にはしない。
+
+17種の値について検索 CASE・単純 CASE・COALESCE の直接式と2段 NEXT 継承を比較し、
+先頭5種の standalone MIN/MAX を加えた61比較、計算した所有者の property、
+nullable TABLE の CASE/NULLIF と内部数値フィールド尺度も確認した。
+TABLE・record・NEXT 等の例には任意機能を含む。これらを P1 必須不適合の解消数には
+数えず、共通の論理記述子経路を修正した隣接回帰として区別する。
+
+生成名は `producerSlots` / `resolvedSlots` により任意の供給済み producer 行から
+scope 下限・address の Nodup・role 順を導出する。ORDER は成功時の strict progress /
+nonmembership と数値 fuel による停止を証明した。実 C から全 rows と g.jobs を作る
+trace と permutation は未接続。全 lifetime、SQL namespace、C int/rendering、
+catalog/OID/session/dynamic/Unicode の競合集合完全性も未証明のため SR22/SR23 は部分。
+
+診断 `e69109860ee449db8f0eb7b354402465c5087f5d` は未適用・保留。再現した長い結果 ORDER
+と混合 FLOAT の NaN 算術には任意機能があり、必須経路の同一欠落は未確認。
+防御的 ERROR の存在や到達性不明を欠陥数へ置き換えない。
+
+### 型 dispatch の有限棚卸しと残件
+
+`src/query/query.h` の33 scalar kind と25 projection kind は次の一覧へ重複・漏れなく
+対応付けた。接頭辞 `GQL_SCALAR_` / `GQL_EXPR_` は省略。
+一覧 SHA-256 は `11628083ff8541b05cb17e3694d833583b60958f76aaafd7323bd3b8fff9c047`。
+これは enum の全列挙であり、全 field 組合せ・再帰 AST・到達経路の証明ではない。
+
+| Scalar kind | 記述子の入口・境界 |
+| --- | --- |
+| LITERAL | 文脈付き NULL、object/declared_type、自然型。bare NULL の結果既定値を区別 |
+| REFERENCE | reference type、SOURCE_COLUMN の公開行、record property、集約特例。select_input_owner 等の前提が必要 |
+| PROPERTY | 宣言された要素の property。open_value は IV011、所有者解決が先行 |
+| CAST FIELD CONSTRUCTOR | 宣言・構築型・フィールド型。親の NULL 許容性と物理 frame の対応が必要 |
+| NORMALIZE TRIM UPPER LOWER LEFT RIGHT CONCAT | 文字 source の型と補助引数の NULL 許容性。byte-string TRIM は別分岐 |
+| NORMALIZED COMPARE IS_TEST TYPED_TEST NOT AND OR XOR | two-valued 判定を優先し、残りは自然型。比較中の文脈型と結果型を区別 |
+| CASE SIMPLE_CASE COALESCE NULLIF | 結果枝の型結合、NULLIF の比較用型と独立した ELSE 宣言 |
+| CASE_OPERAND | 単純 CASE selector の内部 placeholder。独立公開値としての全到達性は未証明 |
+| CHAR_LENGTH BYTE_LENGTH ADD SUBTRACT MULTIPLY DIVIDE NUMERIC_FUNC | 符号・ABS の保存、算術の尺度・bounds、自然 carrier。未解決尺度は concrete descriptor ではない |
+
+| Projection kind | 型の入口・残る条件 |
+| --- | --- |
+| VARIABLE ELEMENT ELEMENT_REFERENCE SOURCE_COLUMN | binding/公開行から取得。未解決 VARIABLE の残存と program_input/ambient 全経路は未証明 |
+| PROPERTY | row/入力列、静的数値境界、map_property の順。計算所有者は scalar 側も参照 |
+| GRAPH_ID ELEMENT_ID LABEL LABELED PATH_LENGTH | sort_reference_type と ID/image 特例を優先。残りは carrier。全 hidden 書換えの対応は未証明 |
+| LABELS NODE_IDS EDGE_IDS PATH_VALUE PATH_ELEMENTS PATH_NODES PATH_EDGES PATH_IDENTITY GROUP_ELEMENTS GROUP_IDENTITY GROUP_PATHS PATH_GROUP_IDENTITY | PATH_VALUE/GROUP_ELEMENTS/GROUP_PATHS は binding 行も参照。array/ID の物理表現だけでは論理型を確定できない |
+| AGGREGATE | unit MIN/MAX の operand、grouped reference、framed string、numeric scale/COUNT を分岐。全空入力・遅延入力の型伝播は未証明 |
+| EXISTS | 参照なら非 NULL Boolean。共有・outline・lexical heading との全接続は別途必要 |
+| COMPOUND | assignment_bounds/declared_type と reference/character/choice/numeric を優先。map_property の後も式記述子へ戻す |
+
+公開までの順序は、`plan_scalar_tables` の子計画、select_input 計画、binding、
+result layout、`resolve_result_expr_internal`、`resolve_result_expr` の frame/union 書換え、
+request の `resolve_working_types`。最後の公開は lexical_heading、lexical singleton、
+reference 特例を優先し、残りで `gql_projection_site_type` を呼ぶ。
+select_input の sites が未準備等なら公開を行わない条件もあり、公開後の SQL 生成まで
+含む全 alias/rewrite 不変性は未証明。
+
+次は共通原因ごとに、(1) wide/compiled/hybrid/staged result と lexical snapshot の全境界、
+(2) select_input/program_input/ambient の遅延型と exact scale の解決、
+(3) array/ID carrier と論理 PATH/GROUP 宣言の必須到達条件を閉じる。
+自然型が無効なら NULL、open value や曖昧 carrier なら ANY になる現在の分岐を、
+一律に欠陥や不適合とは数えない。個別再現または全経路根拠で分類する。
+生成名は実 C producer/counter の trace、構文は必須 CASE/比較/一般構文の実 C 接続、
+集約は入力行ごとの評価・警告の実装差分を次の独立候補として調査中。
+異尺度・実際に NULL となる長さ・MATCH GA04 は新根拠がないため判定を変えていない。
+P1 は未完であり、この候補の通過を1.0.2実装完了とは扱わない。
+
+## 前回の再開基準（2026-12-23、型・診断・検証器統合）
 
 検証したコミットは `93109de9522ac465ecf8bf558755ba9e387ad462`、
 ツリーは `64380c006e1a4db892aa944eee69f1712a193e40`。この作業ブランチは
