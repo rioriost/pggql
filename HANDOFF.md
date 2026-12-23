@@ -1,6 +1,49 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C8/C14 RETURN scalar の公開境界（2026-12-23）
+## 現在の再開点：共有 EXISTS の型サイト guard（2026-12-23）
+
+実装・調査基準は `98bea384ea6a44dd499258468c53a833db96a15b`。
+production、回帰、台帳の変更はない。§19.4 SR5 は子の宣言型に表を要求し、
+GR1 は子の実行結果の非空性を Boolean に変換する。非空性だけで SR5 を
+証明したことにはしない。以下は限定された guard の接続と実測であり、
+全共有 occurrence の宣言型保存を閉じたという判定ではない。
+
+| guard / 前提 | 今回確認した責任境界と残条件 |
+| --- | --- |
+| child に site あり | 共有代表は `resolve_exists_match_internal` の inline または outlined dispatch が先に `resolve_exists_representative`→`resolve_exists_probe`→`plan_nested_fixed` で計画する。その site を再構成しない。観測した共有180件は代表1件が既存 site。 |
+| 代表 site 不在 | nested caller は `request_semantics && program_input.record` でのみ `resolve_working_types` を呼ぶ。`init_exists_types` が親 mutation、親 select 入力の site 不在、group_record 不在、親入力 record 不在を返す可能性は残る。観測では0件。必須の全親/caller でこれらが排除されるとは未証明。 |
+| 代表 input が非 unit | `init_exists_types` の group record、cache、pattern predicate、一般 prefix の成功枝は各々 `bind_child_record(gql_unit_working_types(), …)`、`bind_cached_child_input`、`gql_pattern_sites().expression`、`amended_row_types` を通り、検査を通った unit table と material record を作る。相関 record に field があることは非 unit を意味しない。観測では0件。既存 input の別経路まで排除する一般証明ではない。 |
+| heading/star/shorthand を構成できない | `bind_exists_unit_occurrence_input` は条件を満たす standalone RETURN に限り代表と同じ入力 record を設定し、`gql_composite_output_record` は unit 条件でその record を返す。これは**入力 record の代替**であって不足した子の result table heading そのものではない。実行は代表 SQL と occurrence の source/parameter/label slot で値・評価を選び、親へは EXISTS の Boolean 非空性を返す。各 lexical 子の §19.4 SR5 宣言型を代表と slot から導ける一般条件は残る。 |
+| `resolve_working_types` の mutation / omitted result | root 等を含む caller にある実 guard で、mutation の観測もある。共有 read 代表だけについて一律必須到達・未到達を結論せず、構文と caller ごとの残前提にする。 |
+| ambient record / select_input sites 不在 | nested caller 自体が record 不在では `resolve_working_types` を呼ばない。select/NEXT は任意経路だが、親 group_record など必須側の未初期化可能性と代表 site 不在との関係は上記のとおり残る。 |
+| alias 不在 | request parser は RETURN 式の別名を補えない場合、型解決前に 42000 で拒否する。bare variable は名前を使い、implicit EXISTS shorthand は別の private Boolean 列を構築する。flag 専用構文や他 caller にこの観測を拡張しない。 |
+
+PG18.7/PG19.0 Bookworm の専用 guest で `98bea38` の一時 source copy に
+**ログ計測のみ**を加えて同じ focused SQL を実行し、各 exit 0。
+元の C/テストには計測を保存していない。1代表を共有する180 occurrence で、
+固定 node と `IS NULL` 式の heading 不成立は既存 site 1・heading 不成立179、
+全179で input record を保持。親一行は Boolean 非 nullable `TRUE`、
+OPTIONAL MATCH の NULL 拡張でも一行 `TRUE`、flags なし。
+固定 node と property の対応例、pattern shorthand、相関 star は各々
+既存1・再構成179。対応 helper は独立計画2例との限定比較であり、
+不成立179件の result heading の構造比較ではない。tagless NULL と exact
+scale 4 の bound parameter を含む例でも既存1・不成立179、親は一行
+非 nullable Boolean `FALSE`。これは入力 record/親 Boolean の観測であり、
+各値の inferred type membership の証明ではない。到達する `1/0` は 22012、
+detail `Status: error: data exception - division by zero`、別名のない RETURN は
+42000。最初の観測では後者を誤って 42601 と予想して suite が止まり、
+実際の 42000 に訂正後、両版全 focused case が成功した。
+計測 SQL SHA-256 `f91ee4f92ae07ce4994ef647398979ddcc6075ab35f69b064e0c6a304015aa51`、
+計測済み一時 `plan.c` は `8a2d63c5a35afe6929fea477e12a58f782a9a9f77a9f7819a0acaf7fc694a045`、
+`execute.c` は `da86fe19b41c635786489854bde3c549be04ba8b5df17cb948fab719f26d6471`。
+ログとコピーは中間物として削除する。無関係な4構成の空再実行は行わない。
+
+今回、実際の公開値の誤り・誤拒否・診断不一致は再現していない。
+上の代表不在/子宣言型の残条件と、後述の一般的な
+`emit_scalar_cast`/`emit_scalar_frame_result`/`form_projected_tuple` の値保存は別。
+125 partial と通常 Bookworm の4未検証、P1/1.0.2 未完は不変。
+
+## 前回の再開点：C8/C14 RETURN scalar の公開境界（2026-12-23）
 
 実装基準は clean `be19b4bf88859edbf963e194779fd1b13c2c9e74`。今回の変更は
 本書だけで、production・helper・回帰・台帳の変更や新たな runtime 実行はない。
@@ -93,7 +136,7 @@ inferred scale を含む bounds を生成し、`property.c:pg_gql_scalar_is_type
   `decode(公開値, carrier) が当該 field 型に所属する` という関係を、leaf から
   composition へ保存すること。`emit_scalar_cast`、`emit_scalar_frame_result`、
   `form_projected_tuple` の境界を別々に閉じる必要があり、型ポインタの転送では足りない。
-- L=`bind_exists_occurrence_sites:45061` は既存 child site、代表 site 不在、
+- 調査前の残件 L=`bind_exists_occurrence_sites:45061` は既存 child site、代表 site 不在、
   非 unit 入力、heading/star/shorthand を構成できない場合を明示して分岐する。
   `resolve_working_types` も未解決 ambient record/select_input site/無名 projection では
   早期 return する。局所残件はこれらの guard に入る**必須 child occurrence**の集合と、
