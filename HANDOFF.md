@@ -1,5 +1,64 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C33 private ICU・C1/C2 rollback・C17/C4 simple CASE（2026-12-23）
+
+出発点は clean `e6679a28bbd7077ed04cdd1a41b4b45b28b76e6c`、製品/test fingerprint は
+`b7982d7a708aa32f8ab9f85448c03c82d304b4fe3873fce174c61700cfb7381f`。
+以下はいずれも同基準の有限観測で製品差分はない。C33 はこの担当の実測、
+C1/C2 と C17/C4 は coordinator 経由の担当報告であり、この中央での再実行ではない。
+
+### C33：PG19 stock postmaster と拡張 private ICU
+
+PG19.0 Bookworm の stock postmaster（Unicode17、host ICU72/Unicode15）を置換せず、
+無改変 `pg_gql` だけを一時 ICU78.3（Unicode/UCA17、CLDR48）へリンクする
+専用 guest の限定試行。初回の `-L` 指定は PGXS の先行 system library 検索により
+ICU72 を選択し、`ucol_open_78` 未解決で拡張 load に失敗した。
+準備を private shared library の絶対引数と RUNPATH に修正すると、
+拡張 ELF は ICU78 を参照し、stock postmaster は ICU72 のまま。
+stock `gql.uca_compare` の `0A000` に対し、無計測 private build は `00000`。
+三段階の比較、NUL suffix、NFD 正準等価、NULL 伝播、異型 `22G03` の有限対照が成功。
+固定 CLDR48 隣接例 `U+1F6D8 b` 対 `U+1F6DC !` は host ICU72 直接比較が +1、
+private ICU78 直接比較と無計測公開 GQL 比較が -1（前者は Unicode17 新規）。
+別の一時診断 build が実 collator の ICU78.3/Unicode17/UCA17/CLDR48 と、
+同一 backend の host72/private78 共存を確認した。無計測公開結果とは区別する。
+
+server の `unicode_version()`/`icu_unicode_version()` は17/15のままで同期 predicate は
+false。現 `test/unicode/collation.py` は server ICU を参照し、この仮構成は既存 gate
+合格ではない。全 corpus/PG18/全4構成 matrix は今回未実行、stock Bookworm の4件と
+verdict は変更しない。採用前には `concat_nfc_boundaries` の一致時 fastpath を含む
+host 委譲・生成 SQL 経路の監査、packaging/CI と両 PG の追加検証が必要。
+再現一式は成果物として保存済み、SHA-256
+`44baf72f0a648c0ce3b4dcfab71347eee4d168c19feaee3a63ee91bce3b919e8`。
+専用 guest・scratch・生ログは清掃済み。これは stock 構成の合格ではない。
+
+### C1/C2：同一 backend の graph 置換 rollback
+
+担当は PG18.7/19.0 Bookworm で、古い active と保存 `$old` から SAVEPOINT 後に同名
+graph を置換し新 active/`$new` を設定、ROLLBACK TO した。
+PID・外側 XID・旧 OID/marker・Original 行が復元し、明示名と `$old` は回復する一方、
+新しい pin/`$new` は `22G11`、COMMIT 後も無効。明示名の再選択で active のみ回復。
+置換中は旧 pin が `22G11`。担当の専用 fixture/checker の観測で、
+OID 再利用は強制していない。SQL savepoint は host 契約の観測であり ISO 全域の証明ではない。
+C1/C2 は partial を維持する。
+
+### C17/C4：単純 CASE 比較と未選択枝
+
+担当は Cor.1 §20.7 SR2(g) について無改変製品と別計測 build を用い、両 PG Bookworm
+各30観測を実施。`$p = 'fox'`、simple CASE、`NULLIF($p,'fox') IS NULL` と
+各々を外側 CASE の未選択枝に置く例を、TEXT fox/cat/typed NULL と BOOL/typed BOOL NULL
+で照合した。TEXT の直接値は順に written true/false/NULL、
+simple true/false/false、NULLIF true/false/true、未選択はいずれも true。
+BOOL の written/simple は非適合比較対照（GA04 未選択）で、未選択枝でも `42000`。
+NULLIF は到達した material BOOL で `22G04`、typed BOOL NULL と未選択は true。
+`gql.flag(q, graph)` は後付け型を受け取らず、別経路診断は全優先順を示さない。
+scratch SHA-256 は
+`a47e3827ca2278b952b8908e20d71e9dabe65e5c12e4d588f866a88649ebb192`。
+旧 `e691098` 候補は無関係で採用せず、C17/C4 は partial のまま。
+
+今回の変更は HANDOFF のみで、既存本文は履歴として保持。再run・構成設計は行わず、
+製品/台帳/verdict/P2/P3 は不変。次は C33 の構成採用条件、graph rollback の残境界、
+simple CASE の一般比較と診断優先順を分けて検討する。P1 は未完。
+
 ## 再開点追記：C30/C23 static exact CASE と C5 site default（2026-12-23）
 
 出発点は clean `cbeed2f89d874583956a6c715c8218e28c3316e1`。
