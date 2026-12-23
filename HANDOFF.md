@@ -1,5 +1,43 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C16 other digit と C26 NULL descriptor（2026-12-23）
+
+出発点は clean `9f4a11504d6429dfe962ef508bb8f474cf2f1f92`。
+C16 の `5c54fba6b885321a88c07743e4b16f8643cbc4f3` の直接親から
+`2ac6453e696f48b2c3b351b79a28693d32a8e7ea` までの補正後 net のみを採用し、
+候補の枝や merge は取り込まない。対象は `test/check_conformance.py`、
+`test/conformance/{README.md,index.py}`、`test/sql/other_digit_bridge.sql` の4ファイル。
+candidate net と中央の binary patch SHA-256 はともに
+`32ccdf1a7bca33ba66e51e06ad4f89605b3c21db7f930ba26a534556f95dfecf`。
+
+公式 BNF と補正の必須 RETURN 経路 629→664→665→671→673→778/782 と、
+固定 UnicodeData16/17 の Nd 属性を結び、ASCII `5`、U+0665、U+104A5 の
+実 lexer kind/byte span・pre-plan AST・公開値5を比較する有限証拠。
+U+00B2 は非 Nd の別対照で、必須診断の証明ではない。
+候補担当の実行報告とは別に、中央でも統合 snapshot の
+PG18.7/Unicode16、PG19.0/Unicode17 Bookworm で対象 SQL を各1回実行し、
+公式 XML、両 UCD と実 CSV に対する checker、および focused Python 2件を実行した。
+実 CSV は各3行で SHA-256 は順に
+`cdbf1a736a0dcd5153311d77509e2ffa0207985deff41be52c0786729e38603d`、
+`ddcf4bc6c210f3e35753525cd0d22a143e2cd3a735ddd864449a32985fa30ede`。
+欠落・重複した版の実 CSV は checker が拒否し、各行の server version と
+Unicode version はそれぞれ `180007`/`16.0`、`190000`/`17.0` と一致。
+これは旧 ID の補足と外部条件の小標本であり、全 Nd・他の数値位置・一般 prose は未証明。
+固定298、249/327、残78、1,072 site と §5.2 partial は維持する。
+
+C26 は別担当の原本/実装の限定調査に帰属し、新たな再現・製品修正はない。
+§20.24 SR1 の元型コピー、GR1(c) の実 NULL、§4.17.3 の NULL membership 制約を区別。
+NULL 性は descriptor の一部であり、§4.17.4.3 IW022 を結果 site にも独立再適用するか、
+元側で保守的に特殊化しないかを決める規範の橋は未確定。SR1 partial を維持する。
+
+この統合の product/test fingerprint は
+`ca9585adcd24bcff1a07fc73a4cdb5ee89ec6dfa1f8fadda76c4a67f056c0291`。
+旧同期 corpus は従前の
+`b7982d7a708aa32f8ab9f85448c03c82d304b4fe3873fce174c61700cfb7381f`
+snapshot に帰属し、新 fingerprint の同期合格には転用しない。
+製品 C・共通台帳・verdict・P2/P3 は変更せず、全4構成 matrix は今回未実行。
+P1 は未完。
+
 ## 再開点追記：C33 private ICU・C1/C2 rollback・C17/C4 simple CASE（2026-12-23）
 
 出発点は clean `e6679a28bbd7077ed04cdd1a41b4b45b28b76e6c`、製品/test fingerprint は

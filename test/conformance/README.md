@@ -598,6 +598,70 @@ This bridge is outside the fixed 298-program corpus and does not change
 separator reports. The full index also accepts repeated `--parameter-evidence`
 options. No §5.2 verdict follows from this bounded example.
 
+### Bounded non-ASCII decimal digit bridge
+
+The separate `other_digit_bridge.sql` checks `RETURN 5 AS v`, the same source
+with U+0665, and the same source with U+104A5. The corrected original XML
+derives a query specification and the required RETURN/numeric path through
+629 → 664 → 665 → 671 → 673 → 778; the two non-ASCII occurrences instantiate
+external production 782. The ASCII control selects standard digit instead.
+This is a written unsigned decimal integer, without optional numeric suffix,
+scientific notation or optional expression parents. The checker verifies the
+official XML hash and the Unicode 16 and 17 UnicodeData hashes, then checks
+the selected code points are `Nd` with decimal value 5. U+00B2 is `No`,
+and its separate public rejection does not establish a prescribed diagnostic.
+
+The same source is collected from the real C scanner, pre-plan C expression
+tree and public `gql.request`; the integer carrier here is JSONB. Expected
+byte spans, scanner kind, original spelling, normalized scanner text and
+integer value are fixed independently of those observations. The two
+non-ASCII numeric spans are `[7,9)` and `[7,11)`, respectively, and their
+scanner text, AST numeric and public value are all 5. The fixture checks
+`gql.flag` is empty, but that alone does not establish mandatory status; its
+graph context uses an independently created ANY graph. This is not a
+Unicode-version-wide test, nor does it test Unicode synchronization.
+
+Every CSV row also records the observed `server_version_num` and
+`unicode_version()`. The public checker requires exactly two files, one
+consistent PG18/Unicode16.0 observation and one PG19/Unicode17.0 observation,
+in either order; patch versions are not fixed. Missing files, duplicated
+observations and inconsistent or mismatched versions are rejected regardless
+of file names. The three sources and their byte/value expectations remain
+identical across these two independently collected observations.
+
+From the repository root, with the two existing test images available:
+
+```sh
+work=$(mktemp -d "${TMPDIR:-/tmp}/pggql-other-digit.XXXXXXXX")
+curl -fsSL 'https://standards.iso.org/iso-iec/39075/ed-1/en/ISO_IEC_39075(en).bnf.xml' -o "$work/original.bnf.xml"
+curl -fsSL https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt -o "$work/UnicodeData16.txt"
+curl -fsSL https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt -o "$work/UnicodeData17.txt"
+for pg in 18 19; do
+  TMPDIR="$work" ISOLATION= TAP_TESTS= TEST_BASE_IMAGE="pggql-q196-resume:$pg-bookworm" \
+    sh tools/run-container-test.sh psql -Xq -v ON_ERROR_STOP=1 \
+    -f test/sql/other_digit_bridge.sql > "$work/pg$pg.log" 2>&1 || exit 1
+  sed -n '/^OTHER_DIGIT_EVIDENCE_BEGIN$/,/^OTHER_DIGIT_EVIDENCE_END$/p' "$work/pg$pg.log" |
+    sed '1d;$d' > "$work/pg$pg.csv"
+done
+python3 -B - "$work" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "test/conformance")
+import index
+work = Path(sys.argv[1])
+index.check_other_digit(work / "original.bnf.xml",
+                        [work / "UnicodeData16.txt", work / "UnicodeData17.txt"],
+                        [work / "pg18.csv", work / "pg19.csv"])
+PY
+```
+
+Remove this dedicated directory after checking it. The bridge adds no entries
+to the existing 298-input, 249/327, 78-missing, 1,072-site or token/separator
+metrics. It does not cover the remaining Nd repertoire, other numeric
+positions, full prose conditions or §5.2; its verdict stays partial.
+
+### Fixed missing-set inventory
+
 | Fixed baseline group | IDs | Still without an XML derivation |
 | --- | --- | --- |
 | Open catalog | 11 | None |

@@ -913,6 +913,128 @@ def check_extended_parameter_evidence(paths):
             raise ValueError("extended parameter C/public evidence disagrees")
 
 
+OTHER_DIGIT_UCD_SHA256 = (
+    "ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f",
+    "2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c",
+)
+
+
+def check_other_digit_ucd(paths):
+    """Verify the bounded external §21.4 SR2 witnesses against both UCDs."""
+    if len(paths) != 2:
+        raise ValueError("other digit audit requires Unicode 16 and 17 UnicodeData")
+    expected = {"0035": ("Nd", "5"), "0665": ("Nd", "5"),
+                "104A5": ("Nd", "5"), "00B2": ("No", "")}
+    for path, digest in zip(paths, OTHER_DIGIT_UCD_SHA256):
+        data = Path(path).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("unexpected UnicodeData version or contents")
+        records = [line.split(";") for line in data.decode("utf-8").splitlines()]
+        selected = [row for row in records if row[0] in expected]
+        if len(selected) != len(expected) or {
+                row[0]: (row[2], row[6]) for row in selected} != expected:
+            raise ValueError("unexpected decimal-digit UCD properties")
+
+
+def check_other_digit_derivation(grammar, digit):
+    """Expand a complete mandatory RETURN down to one independently chosen digit."""
+    if digit not in ("5", "\u0665", "\U000104a5"):
+        raise ValueError("digit is outside the bounded fixture")
+    corrected = corrected_grammar(grammar)
+    if (corrected[781].attrib["name"] != "other digit" or
+            [part.tag for part in corrected[781].find("rhs")] != ["seeTheRules"]):
+        raise ValueError("other digit is not the expected external XML production")
+    rules = productions(grammar)
+    rules["regular identifier"] = [(("token", "v"),)]
+    substitutions = {"regular identifier": rules["regular identifier"]}
+    if digit != "5":
+        rules["other digit"] = [(("token", digit),)]
+        substitutions["other digit"] = rules["other digit"]
+    integer = token_derivation(rules, "unsigned decimal integer", [("token", digit)])
+    if integer is None:
+        raise ValueError("digit has no unsigned decimal integer derivation")
+    selected = dict(rules)
+    selected["unsigned decimal integer"] = [(("lexeme", digit),)]
+    selected["procedure specification"] = [("query specification",)]
+    selected["value expression"] = [("common value expression",)]
+    selected["common value expression"] = [("numeric value expression",)]
+    tree = token_derivation(selected, "GQL-program", [
+        ("token", "RETURN"), ("lexeme", digit), ("token", "AS"), ("token", "v")])
+    if tree is None:
+        raise ValueError("mandatory numeric RETURN has no XML derivation")
+
+    def expand(node):
+        if node.symbol == "unsigned decimal integer":
+            return integer
+        return Derivation(node.symbol, node.rhs, tuple(expand(child) for child in node.children))
+
+    audit = XmlDerivationAudit(corrected, terminal_events=True)
+    audit.check(expand(tree), substitutions)
+    required = (1, 2, 4, 28, 33, 34, 37, 38, 96, 97, 100, 101, 107, 127,
+                128, 129, 130, 131, 451, 443, 444, 523, 524, 525, 526,
+                452, 454, 455, 457, 629, 664, 665, 671, 673, 778)
+    if any((ordinal, "rhs", "production", "derived") not in audit.hits for ordinal in required):
+        raise ValueError("mandatory numeric RETURN XML path changed")
+    external = (782, "rhs", "production", "instantiated") in audit.hits
+    if external != (digit != "5"):
+        raise ValueError("wrong standard/other digit alternative")
+
+
+def check_other_digit_evidence(paths):
+    # These spellings, spans, scanner values and AST values are fixture expectations,
+    # independent of the C output. Offsets count UTF-8 bytes, not characters.
+    expected = {
+        "RETURN 5 AS v": ("integer:6:7:8:35:35", 8),
+        "RETURN \u0665 AS v": ("integer:6:7:9:d9a5:35", 9),
+        "RETURN \U000104a5 AS v": ("integer:6:7:11:f09092a5:35", 11),
+    }
+    if len(paths) != 2:
+        raise ValueError("other digit audit requires one PG18 and one PG19 evidence file")
+    rows_expected = {}
+    for source, (number, end) in expected.items():
+        trace = (f"word:0:0:6:52455455524e:52455455524e {number} "
+                 f"word:{end}:{end + 1}:{end + 3}:4153:4153 "
+                 f"word:{end + 3}:{end + 4}:{end + 5}:76:76 "
+                 f"end:{end + 5}:{end + 5}:{end + 5}::-")
+        rows_expected[source] = {"source": source, "syntax": "5", "tokens": trace,
+                                 "public_value": "5", "feature_count": "0"}
+    versions = set()
+    for path in paths:
+        with Path(path).open(newline="") as stream:
+            reader = csv.DictReader(stream)
+            fields = (*next(iter(rows_expected.values())), "server_version_num", "unicode_version")
+            if (reader.fieldnames is None or len(reader.fieldnames) != len(fields) or
+                    set(reader.fieldnames) != set(fields)):
+                raise ValueError("other digit evidence has missing or unexpected columns")
+            rows = list(reader)
+        identities = {(row["server_version_num"], row["unicode_version"]) for row in rows}
+        if len(identities) != 1:
+            raise ValueError("inconsistent server/Unicode identity within evidence file")
+        server, unicode = identities.pop()
+        if not re.fullmatch(r"[0-9]{6}", server):
+            raise ValueError("invalid observed server_version_num")
+        identity = (int(server) // 10000, unicode)
+        if identity not in {(18, "16.0"), (19, "17.0")} or identity in versions:
+            raise ValueError("other digit evidence requires distinct PG18/16 and PG19/17 observations")
+        versions.add(identity)
+        rows = [{key: value for key, value in row.items()
+                 if key not in ("server_version_num", "unicode_version")} for row in rows]
+        keyed = {row["source"]: row for row in rows}
+        if len(rows) != len(keyed) or keyed != rows_expected:
+            raise ValueError("other digit C/public evidence disagrees")
+
+
+def check_other_digit(xml_path, ucd_paths, evidence_paths):
+    check_other_digit_evidence(evidence_paths)
+    data = Path(xml_path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != "24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f":
+        raise ValueError("unexpected official original BNF contents")
+    grammar = ET.fromstring(data)
+    check_other_digit_ucd(ucd_paths)
+    for digit in ("5", "\u0665", "\U000104a5"):
+        check_other_digit_derivation(grammar, digit)
+
+
 def separator_cases(sql):
     opening, closing = "DO $separator_occurrences$", "END $separator_occurrences$;"
     if sql.count(opening) != 1 or sql.count(closing) != 1:

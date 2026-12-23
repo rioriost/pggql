@@ -365,6 +365,89 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check([])
 
+    def test_other_digit_evidence_rejects_mutations(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        check = indexer["check_other_digit_evidence"]
+        rows = [
+            ["RETURN 5 AS v", "5",
+             "word:0:0:6:52455455524e:52455455524e integer:6:7:8:35:35 "
+             "word:8:9:11:4153:4153 word:11:12:13:76:76 end:13:13:13::-", "5", "0"],
+            ["RETURN \u0665 AS v", "5",
+             "word:0:0:6:52455455524e:52455455524e integer:6:7:9:d9a5:35 "
+             "word:9:10:12:4153:4153 word:12:13:14:76:76 end:14:14:14::-", "5", "0"],
+            ["RETURN \U000104a5 AS v", "5",
+             "word:0:0:6:52455455524e:52455455524e integer:6:7:11:f09092a5:35 "
+             "word:11:12:14:4153:4153 word:14:15:16:76:76 end:16:16:16::-", "5", "0"],
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "digits.csv"
+            other = Path(directory) / "other.csv"
+
+            def write(target, entries, server="180007", unicode="16.0"):
+                with target.open("w", newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(("source", "syntax", "tokens", "public_value", "feature_count",
+                                     "server_version_num", "unicode_version"))
+                    writer.writerows([*row, server, unicode] for row in entries)
+
+            write(other, rows, "190000", "17.0")
+            for column in range(-1, len(rows[0])):
+                altered = [row.copy() for row in rows]
+                if column >= 0:
+                    altered[2][column] += "x"
+                write(path, altered)
+                if column < 0:
+                    check([path, other])
+                else:
+                    with self.subTest(column=column), self.assertRaises(ValueError):
+                        check([path, other])
+            for old, new in (("integer:6:7:11:", "integer:6:7:10:"),
+                             ("f09092a5:35", "f09092a5:36"),
+                             ("integer:6:7:11:", "word:6:7:11:"),
+                             ("f09092a5:35", "f09092a4:35")):
+                altered = [row.copy() for row in rows]
+                altered[2][2] = altered[2][2].replace(old, new)
+                write(path, altered)
+                with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                    check([path, other])
+            for entries in (rows + rows[:1], rows[:2]):
+                write(path, entries)
+                with self.assertRaises(ValueError):
+                    check([path, other])
+            write(path, rows)
+            for paths in ([], [path], [other], [path, path], [other, other],
+                          [path, other, other]):
+                with self.subTest(paths=paths), self.assertRaises(ValueError):
+                    indexer["check_other_digit"](None, [], paths)
+            for server, unicode in (("180008", "16.0"), ("180007", "17.0"),
+                                    ("190000", "16.0"), ("190000", "17.0.0"),
+                                    ("200000", "17.0"), ("invalid", "16.0")):
+                write(other, rows, server, unicode)
+                with self.subTest(server=server, unicode=unicode), self.assertRaises(ValueError):
+                    indexer["check_other_digit"](None, [], [path, other])
+            write(other, rows, "190042", "17.0")
+            write(path, rows, "180099")
+            check([other, path])  # Input order and patch versions are not fixed.
+            path.write_text(path.read_text().replace("180099,16.0", "180098,16.0", 1))
+            with self.assertRaisesRegex(ValueError, "inconsistent"):
+                indexer["check_other_digit"](None, [], [path, other])
+            write(path, rows)
+            path.write_text(path.read_text().replace("180007,16.0", "180007,17.0", 1))
+            with self.assertRaisesRegex(ValueError, "inconsistent"):
+                indexer["check_other_digit"](None, [], [path, other])
+
+    def test_other_digit_requires_official_sources(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "modified"
+            path.write_text("<grammar/>")
+            check = indexer["check_other_digit"]
+            with patch.dict(check.__globals__, check_other_digit_evidence=lambda _: None):
+                with self.assertRaisesRegex(ValueError, "official original BNF"):
+                    check(path, [], [])
+            with self.assertRaisesRegex(ValueError, "UnicodeData version"):
+                indexer["check_other_digit_ucd"]([path, path])
+
     def test_token_boundary_fixture_is_strict(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
         sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()
