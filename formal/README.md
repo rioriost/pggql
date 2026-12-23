@@ -399,15 +399,24 @@ proof that SR22/SR23 pass.
 is a narrower executable adapter for nonquantified, anonymous, fixed linear
 MATCH paths. It builds a temporary instrumented copy of the actual parser and
 planner on the existing PG18 and PG19 Bookworm images, starts disposable
-clusters, and executes three nonempty-graph queries. Probes record each
+clusters, and executes three nonempty-graph cases through both `gql.query`
+and the mandatory `gql.request` API. Probes record each
 `bind_entity` allocation or reuse, the node/edge positions receiving those
 bindings in `resolve_bindings`, and each selected source in
-`emit_fixed_match`. The anonymous-only cases require a one-to-one, contiguous
-match between those three observations; the named either-direction reuse
-case separately requires and classifies its auxiliary `match_binding` and
-does not add it to an anonymous role row. Unsupported or unclassified observed
+`emit_fixed_match`. They capture the emitted SQL source fragments and
+connection predicates, not alias names regenerated from binding indices.
+For each path position, the checker compares the observed binding with its
+actual emitted relation alias and with the aliases in its endpoint joins;
+the either-direction case also checks the actual identity join for its
+auxiliary orientation source. The named either-direction reuse case is
+classified separately and does not add that source to an anonymous role
+row. The anonymous-only cases require a one-to-one, contiguous match between
+the allocation, path positions and selected sources. For these fixtures
+both APIs visit the same instrumented emitter and produce identical binding,
+position, source and alias observations. Unsupported or unclassified observed
 events fail the adapter. `python3 -B formal/test_path_collector.py` checks
-that missing and unexpected trace events are rejected.
+that missing, duplicate, unexpected, misdirected and misclassified events are
+rejected.
 
 The adapter passes each observed anonymous source-index list as a virtual
 joined-producer row to `resolvedSlots`, and Lean compares its addresses and
@@ -416,11 +425,24 @@ synthetic sequential offsets and one `.anonymous` job per observed position;
 it demonstrates that this finite adapter fits the existing definitions, not
 that the offsets are actual source positions or that this is the complete
 program schedule. The joined-producer row abstracts several emitted SQL
-relation sources; this comparison does not establish a physical SQL projection
-layout. Named, quantified/repeated, flattened nested and alternative paths,
-other producer strategies, and all other generation roles remain outside
-this collector's scope. The general producer-row completeness and
+relation sources: the observed aliases are SQL relation names, not generated
+GQL identifiers, and this comparison does not establish a physical SQL
+projection layout. Named paths are covered only by the reuse classification;
+quantified/repeated, flattened nested and alternative paths, other producer
+strategies, and all other generation roles remain outside this collector's
+scope. The general producer-row completeness and
 `rows.flatten.Perm g.jobs` obligations therefore remain open.
+
+The sequential model offsets are not measured byte offsets. `GqlPattern`
+retains a pattern-level position; anonymous node/edge slots do not retain
+individual source spans (`parse_element_name` returns before filling a
+name span when the name is absent), and omitted nodes need not have their own
+token. A source-site construction still needs parser events relating each
+actual explicit or omitted slot to source-byte anchors, including shared
+boundaries and copies, plus a proof that the chosen anchors and any
+per-anchor multiplicity meet `GenerationInput.limits`. In particular,
+`source_position` is a character position and cannot simply be treated as
+a source-byte offset.
 
 `slot_scopes.c` compiles the actual ORDER cursor and path-array allocator.
 It checks 3,072 cursor results (both heading masks, repeated calls and
