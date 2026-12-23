@@ -1,5 +1,98 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C33 private ICU 完全 corpus と C8/C14–C9 混在結果（2026-12-23）
+
+今回の文書更新の出発点は clean `7985d3a479e499b2fbd7e1e8ba50f37304d100fe`。
+以下の C33 はこの担当自身の実行、C8/C14–C9 は coordinator 経由の別担当報告。
+今回は再build・再実行・bundle 再公開をせず、既存本文と各 snapshot の帰属を保持する。
+
+### C33：PG18 private ICU の有限経路確認
+
+初期実験元は `9f4a11504d6429dfe962ef508bb8f474cf2f1f92`、product/test fingerprint は
+`b7982d7a708aa32f8ab9f85448c03c82d304b4fe3873fce174c61700cfb7381f`。
+stock PG18.7 Bookworm postmaster/host ICU72（PG UCD16、ICU Unicode15）を保持し、
+拡張のみ private ICU76.1（Unicode/UCA16、CLDR46）へ絶対 library 引数と RUNPATH でリンク。
+stock 公開 UCA は `0A000`、無計測 private build は有限対照に成功した。
+固定 CLDR46 隣接例 `1CCEF 0062` / `1D419 0062` は同じ weight で、
+host ICU72 直接比較が +1、private 直接比較と無計測公開 UCA が0。
+
+別計測 build の実 `replay_property_concat` では U+1E0A の境界に対し
+stock は ICU 利用不可で PG decomposition fallback が false、
+private は ICU 境界 fastpath が true。U+0323 はどちらも境界ではない。
+無計測の stock/private は、520個の非畳込み `LEFT(n.s,0)` を含む seam で
+UTF-8 hex `e1b88ccc8741`、NUL 分割対照で `e1b88a00e1b88ccc87` と一致し、
+固定 UCD16 の NFC 期待を満たした。初回の SQL carrier 指定誤りと、その後の
+空 literal 520個が畳み込まれた経路は準備/別対照であり、fastpath 証拠には数えない。
+ICU `und` の host SQL は `'a' < 'Z'`、無計測 GQL の
+`RETURN 'Z' < 'a' AS v` は graph-aware flag 空で boolean true。
+別計測の生成 SQL は `_compare_ordered_scalars` を使った。
+`ORDER BY n.s` / `ORDER BY s` は GA04 のため最低適合の証拠から除外する。
+PG Unicode normalization/case 委譲と一般生成 SQL の網羅監査ではない。
+既存再現 bundle `private-icu18-repro.tar.gz` の SHA-256 は
+`8757857980b56796dbe622b02d35ab9c2d6a9bdd72ca5bb976f49887f8cd261a`。
+
+### C33：新 snapshot の private-ICU 別 lane
+
+完全 corpus の実行元は `7985d3a479e499b2fbd7e1e8ba50f37304d100fe`、fingerprint は
+`ca9585adcd24bcff1a07fc73a4cdb5ee89ec6dfa1f8fadda76c4a67f056c0291`。
+PG18.7/private ICU76.1（16/46）と PG19.0/private ICU78.3（17/48）を専用 offline guest
+で実行。stock postmaster/system ICU72 の byte hash は前後不変で、host Unicode15 と
+server 同期 predicate false をそのまま記録した。通常 Bookworm や既存同期 lane とは別構成。
+無計測製品の保存 binary と実 installed binary は前後で byte 比較した。
+同一 backend にロードした別診断 module は実 collator の版を報告し、製品と同じ private
+library/data path・hash への resolve を確認したが、同一 binary/同一 collator object ではない。
+初回は診断 module の二重 `_PG_init` による GUC 重複で corpus 前に失敗し、
+診断側だけ entry 名を変更して再実行した。製品 binary は変更していない。
+
+固定 corpus digest、PG major/UCD、実 host 版、診断の ICU/UCA/CLDR を照合してから
+試験用 wrapper の NFD tie 判定を有効化し、同じ実測情報に不一致な期待版の負対照も拒否した。
+無計測公開 UCA の版固有 witness も0/-1を確認。過去の host +1 は別実行の帰属のまま。
+変更していない `unicode.sh --server-only` の両版全出力は、
+既存 `check_unicode(..., server_only=True)` にこの新 fingerprint で受理された。
+UCA は元の corpus 生成/SQL 対照を再利用し、試験用 wrapper だけで別の版照合を行った。
+
+| 実行件数 | PG18 / Unicode16 / CLDR46 | PG19 / Unicode17 / CLDR48 |
+|---|---:|---:|
+| normalization corpus 行 | 19,965 | 20,034 |
+| normalization 比較/path | 399,300 | 400,680 |
+| assigned scalar identity | 275,446 | 280,248 |
+| full upper/lower 対象点 | 2,981 | 3,037 |
+| Nd 対象点（4数値位置） | 760 | 770 |
+| XID lexer case | 2,224,126 | 2,224,126 |
+| UCA adjacent 比較 | 204,518 | 206,267 |
+| 全 NFD tie 比較 | 25,199 | 25,432 |
+| NFD 差分 | 20,876 | 21,109 |
+| canonical equality 比較 | 59,895 | 60,102 |
+
+両版とも実 SQL の UCS_BASIC 対照が成功。既存 full gate を通したとは主張せず、
+通常 Bookworm の4件 unverified・verdict は変更しない。
+製品 routing 全域、host 委譲全域、packaging、全回帰、全4構成 matrix は未確認。
+既存再現 bundle `private-unicode-lane-repro.tar.gz` の SHA-256 は
+`7d2c8add20306da95dc7fe645fc17fe89a8aaac62bb75342854e483bb7647ca1`。
+両 C33 作業の専用 guest・scratch・生ログは清掃済み。
+
+### C8/C14–C9：native 混在3列（担当報告）
+
+担当 `bef73bf6…` の証拠に帰属する。基準は
+`9f4a11504d6429dfe962ef508bb8f474cf2f1f92` で、上記 full lane と製品同 tree だが
+別テスト snapshot。入力は
+`MATCH (n:N),(:Dupe) RETURN n AS z,$measure*1 AS a,CASE WHEN n.flag IS NULL THEN $label END AS m`
+と `:Absent` 対照。両 PG Bookworm で SQL storage 由来の独立 bag と公開結果を照合し、
+各 NODE の重複2、1.2300 scale4、left の STRING payload hex410042 が2行、
+right の NULL が2行、空入力0行を確認したとの報告。
+計画は canonical `a,m,z` と preferred/positional `z,a,m` を分け、
+material open NODE/nullable DEC(131076,4)/nullable framed STRING。
+別計測では C14 native `result_receiver`、receiver projection NULL、4→4/0→0、
+`form_projected_tuple` 0回。前後の無計測公開照合と区別し、
+交換 SQL 型の `42804` は host 側の対照である。
+bundle `mixed-return-boundary-9f4a115.tar.gz` の担当報告 SHA-256 は
+`ca9c92940d8995b20140a3c4c6a65e682eff300dd66a4eb447707174a1c94b46`。
+全 compiled/hybrid、全 membership/identity、名前付き MATCH whole-heading は推定せず、
+GS03 の session NUL 拒否も今回の対象外。C8/C14–C9 は partial を維持する。
+
+製品・台帳・既存4構成の版帰属・P1 partial は不変。
+C16 候補 `4f63e523` は任意 GA04 の疑いで採用保留とし、今回統合しない。
+
 ## 再開点追記：C16 other digit と C26 NULL descriptor（2026-12-23）
 
 出発点は clean `9f4a11504d6429dfe962ef508bb8f474cf2f1f92`。
