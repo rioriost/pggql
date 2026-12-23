@@ -1,6 +1,49 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：構文証拠と graph scope（2026-12-23）
+## 現在の再開点：C2 identity producer（2026-12-23）
+
+`b19b35a26432b816bc524375f7272e1c279f9cea` の実装を変更せず、
+§4.3.1 D1/D2、§4.3.3 D1、§4.4.2 L1.1 と §4.4.4 の適用先を
+補正済み台帳・既抽出 ISO 本文で分類した。原本からの抽出と本文の byte 一致は
+前回 coordinator が独立確認済み。**最低必須で実際に到達する集合**は、
+GC04/GG01 の catalog graph 作成・置換、MATCH で扱う graph 内の node/edge、
+初期単位表から MATCH/RETURN 等の各必須 site で生じる中間 binding table。
+node/edge は graph に従属する二次 object であり、local graphid だけを
+global identity としない。§4.3.3 D1 の graph type と named procedure は
+primary object の規範集合に含まれるが、選択した最低構文では GG02/GP08 等を
+要する生成・参照が未到達。GG05 の `AS COPY OF`、GS02/GP08/GV61 の
+値としての TABLE、GQ20 の NEXT、GQ08 の LET 等も別の任意経路。
+ただし中間 binding table 自体は必須であり、§11.2 の TABLE 式が任意だから
+§4.3.1 D1/D2 の中間表の責務まで除外しない。
+
+| object / producer と寿命 | 割当→転送→比較の実 C 接続と残る境界 |
+| --- | --- |
+| catalog graph | `ddl.c:mark_new_graph_instance` は新設 `_graph.generation` に random marker を一度だけ刻む。`gql_graph_identity` は metadata OID と marker（既存 graph なら namespace/node/edge relation の legacy key）を組にし、mapped site を分離する。`execute.c:init_request_session`/`apply_session_edits` は graph handle を session に保持し、`gql_resolve_session_graph` は再利用された OID/名前にも instance を照合し削除時 `22G11`。任意の graph 値式では `plan.c` の graph reference 解決→名前 literal も通るため、live name と pin された session handle を混同しない。CREATE/REPLACE の全 catalog/transaction 履歴は C1/C18 に依存する。 |
+| node / edge | `sql/pg_gql--1.0.0.sql` の graph 別 `_ids` は `id_seq` から局所 ID を予約し、node/edge insert trigger は native storage の `_incarnation` に UUID を新規発行する。`plan.c:emit_matched_reference`/`emit_packed_matched_reference` と `execute.c:pg_gql_matched_element_reference` は既存 MATCH 行の graph OID・ID・incarnation・node/edge 種別を frame に転送する。`pack_element_reference` は外部 bound reference を実際の graph/element に照合してから同じ frame を作る。`record.c:gql_compare_element_references` は system/database/graph/kind/id/incarnation の frame 全体を比較し、`plan.c:lower_fixed_element_comparison` は同 graph・同 kind のときのみ ID 比較へ縮約、越境時は frame 比較へ送る。`property.c:compare_open_property` も同種の frame を比較する。名前・ラベル・property/同じ局所IDだけでは identity としない。物理 row lifetime と全 optimized/packed caller の証明は C1/C20/C21 と共有する。 |
+| 必須の中間 binding table | `descriptor_defaults.h:gql_root_input` が unit table、`working_records.h:gql_working_table`/`gql_without_columns` と `working_types.h:gql_start_linear`/`gql_default_input`/`gql_default_output`/`gql_declare_matches` が type/order/heading と各 site の受渡しを生成する。`plan.c:publish_projected_aggregate_types`、`plan_query` の projection/terminal/primitive site などで新しい論理表と継承 site を作るが、これらは**型記述子と行の組立て**で、runtime の global object ID の割当証拠ではない。必須 site ごとの「新表／同じ表の転送／record のコピー」を、`GqlQuerySites`→SQL materialization→consumer の全経路に対応付け、ID が必要となる観測点の有無と §4.3.6 の copy/new-table 条件を確定する必要がある。任意の TABLE 値の UUID をこの未接続の代用としない。 |
+| 任意の値としての TABLE / graph copy | `parse.c:table_token` は session literal/LET の private token、`plan.c:emit_scalar_parameter` は直接 literal に評価ごとの UUID、`emit_table_row_identity` は LET の行 ordinal、`plan_scalar_tables` は queried TABLE の結果行と UUID を組み立てる。`execute.c:expose_table_rows` は公開 JSON から private marker を外す。`equality_operand.h` は TABLE 比較の最後の ID slot を抽出し、`property.c:pg_gql_equal_scalars` は value/payload 比較と区別する。別 graph への optional GG05 copy は `ddl.c` が行を転送するとき destination trigger に fresh incarnation を発行させる。これらは任意機能の回帰根拠であり必須 D1/D2 の完了証拠には算入しない。 |
+
+§4.4.2 L1.1 の必要な comparable reference pair は同じ static base の
+node/edge/graph/table 参照と、別枠の概念上の構築値比較。レコード・リスト・パスは
+参照値ではなく、値の各成分の比較は `property.c:equal_jsonb_containers` 等と
+§19.3/§22.12 の条件で C21/C29 と突き合わせる。GA04 による異なる base 間の
+universal comparison は必須に算入しない。通常の `gql.graphid` の比較は同一
+graph 内に限り、跨る場合は graph OID/incarnation を運ぶ frame を使う。
+
+既存 `query_graph_ddl/open_identity` は同じ graph の属性変更前後・異 graph の
+同じ局所 ID・削除/再生成後の incarnation、任意 graph copy の鮮度を検査する。
+`query_minimum/table_identity` は同じ参照の forwarding と同値 payload の
+独立 TABLE の差、行ごとの LET/CASE/COALESCE/DISTINCT を検査するが後者は
+任意経路の例示である。現 tree の PG18.7/19.0 Bookworm で
+`query_graph_ddl query_minimum` 各2/2 成功。必須 identity の collapse/reuse や
+誤比較の再現はなく、新規 production/test/台帳変更なし。
+**未完条件:** 中間表の全必須 producer と descriptor-only site の区別、
+§4.3.6 の各 copy/new-table から実 materialization/identity の対応、
+constructed 値の comparable relation の全必須 family、graph/element の
+全 caller と寿命を閉じること。現行の C2 四規則は partial を維持し、
+この局所追跡を全 producer の証明や合格数の増加と扱わない。
+
+## 前回の再開点：構文証拠と graph scope（2026-12-23）
 
 構文候補 `0c2b8d2753be71ffe975249d4ae0f22938758a1f` を
 `b03cd7b276231f5196bb26c8a296100ae9ca01dc` に採用した。差分は
@@ -124,7 +167,7 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 | 群 | 規則ID（各IDは一度だけ） | 必須到達の責任境界・残分類・閉鎖作業 | 依存 |
 | --- | --- | --- | --- |
 | C1 取引 | `4.2.1:D2` `4.6.2:P1` `4.6.3:D1` `4.6.4:D1` | 根拠不足。`ddl.c:lock_ddl_name`/`pg_gql_execute_ddl`、`execute.c:pg_gql_execute` と PG transaction/MVCC の境界。DDL/読取×並行履歴・snapshot・savepoint/例外・prepare/commit/rollback を列挙し可視性と結果を照合。 | なし |
-| C2 同一性 | `4.4.2:L1.1` `4.3.1:D1` `4.3.1:D2` `4.3.3:D1` | 根拠不足。`record.c:pg_gql_compare_references`、`types.c:gql_type_precedence`、producer 計画。constructed 値の比較可能性と producer ごとの identity/freshness を分離し、生成→受渡し→比較を照合。全 producer の割当点は未特定。 | なし |
+| C2 同一性 | `4.4.2:L1.1` `4.3.1:D1` `4.3.1:D2` `4.3.3:D1` | 根拠不足。graph marker、graph 別 `_ids` と node/edge incarnation、任意 TABLE 値の token/UUID の割当点と主な転送・比較 caller は上記で分類済み。必須中間表の各生成/コピー site の runtime ID と constructed 値の全比較可能性は未接続。型記述子だけを object ID とみなさず、C1/C20/C21 と照合する。 | C1、C20、C21 |
 | C3 table/join | `4.3.6:D1` `4.3.6:D16` `4.3.6:D20` `4.3.6:D21` `4.3.6:D24` | 根拠不足と規格解釈。`plan.c:resolve_working_types`/`emit_fixed_match_chain`/`plan_nested_initial_batches`。入力 heading・共通 field・値・順序・出現回数から各候補と join を追う。D21 は §4.3.6 と §16.3 GR6(e)/(g) の operand 方向・段階の整合、D24 の異なる heading の適用を確定してから判定。 | C2、C8 |
 | C4 規則の前後関係 | `4.7.3:L1.4` | 根拠不足。`parse.c:parse_error` から宣言・参照・LIKE・権限/read-only 検査までの接続は未完。適用段階・先行エラー・dead/live arm を規範と照合。 | C16、C17 |
 | C5 site 継承 | `4.8.1:D3` `4.8.1:D4` `4.8.1:D5` `4.8.1:D6` `4.8.1:D7` `4.8.1:D8` `4.8.1:D9` `4.8.1:D10` `4.8.1:D12` | 根拠不足。`working_types.h:gql_default_input`/`gql_default_output`/`gql_finish_linear` → `plan.c:resolve_working_types`。構文 site×明示/未宣言×unary/その他×empty/regular の入出力/result 型と継承条件を全対応付け。 | C16 |
