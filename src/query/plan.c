@@ -30520,11 +30520,11 @@ wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
 		return wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
 	return (unit_extremum_plain_arithmetic(value) ||
 			(!plan->nullable_match &&
-			 (value->kind == GQL_SCALAR_ADD || value->kind == GQL_SCALAR_SUBTRACT) &&
-			 value->right &&
+			 (value->kind == GQL_SCALAR_ADD || value->kind == GQL_SCALAR_SUBTRACT ||
+			  value->kind == GQL_SCALAR_MULTIPLY) &&
 			 ((unit_extremum_plain_arithmetic(value->right) &&
 			   unit_extremum_choice_primary(value->left, &input)) ||
-			  (unit_extremum_plain_arithmetic(value->left) &&
+			  (value->right && unit_extremum_plain_arithmetic(value->left) &&
 			   unit_extremum_choice_primary(value->right, &input))))) &&
 		wide_exact_arithmetic(value, &input);
 }

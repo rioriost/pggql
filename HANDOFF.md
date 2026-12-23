@@ -1,5 +1,54 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：単位 extrema の片側choice乗算・単項符号（2026-12-24）
+
+中央親 `7eea92c9d58fa9ddbdb8dfba52bf0bf915657ad5` に、候補
+`212139bb3084c3e71a79b9c7e045d62d78ea217c`（直接親
+`2f93cfd386b0e3b96ad795b9e050d53980d9f2dc`、候補tree
+`045ae8ad89cf56cb91944fff622797affabd010a`）の4-file netのみを採用した。
+保護ref `refs/copilot/candidates/unit-extrema-choice-factors-bef73` は維持、
+binary diff SHA-256は
+`e7d46404921db66469464f300eea6487de6aa12f4b4114dcb74c17a58f2b7389`。
+plan.cの資格とquery_type_resolution/003/004は候補blobそのまま。
+product/test `1309abba685948965a1668d4644329d1a84b37996cb757fc38d6af86d2717c69`、
+review `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+
+候補担当 session `bef73bf6-7cca-433f-b0a8-aaaecd372b26` の
+`files/unit-extrema-choice-factors-receipt.txt` をSHA-256
+`783b78d20cad0c02f1862750315480d9818336a99e2f65dfe93125b5f8ec34f8`
+で照合した。以下は候補担当の独立実測で、中央の全回帰とは区別する。
+PG18.7/19.0通常Bookwormで各216観測（16/17因子、COALESCE/searched CASE/
+同尺度NULLIF、左右乗算・単項plus/minus・代表除算、1/2/0件）の親各48件が
+早期22003、候補は全216期待どおり。代表除算は親でも候補でも成功する対照で、
+除算製品変更ではない。両flagは空。型72観測/版はnullable
+DECIMAL(147072,16000)/DECIMAL(148072,17000)を保持した。
+
+独立instrumentationは各96観測。17因子の選択COALESCE/CASEは内側乗算16、
+NULLIF(P,P-P)は48（左は一度）、NULLIF(P,P)は32。
+非NULLの外側乗算と単項minusは乗算+1、単項plusは+0、
+NULLにはstrict外側乗算を実行しない。件数は1/2/0件に従い、公開実測と混ぜない。
+候補は各版で対象SQL5/5・全TAP231/231、static41/41を確認。
+NULL警告とDETAILは各396、要求別1/2/0件を保持し、
+必要helper欠落/無所有のfallbackと不要add/divideへの非依存も維持。
+PG18ではSQL/TAP/公開行列の成功後、snapshotにscratch final_trace.sqlが未配置で
+最後のpsqlが1となり、配置済みscratch traceだけを別guestで再実行して成功した。
+これは通常fixtureや製品の失敗ではなく、PG19は候補列全体を初回完走した。
+
+候補raw SHA-256は親PG18
+`52e1300acaf7b4c48e21cade4bf8f1b8e98d7514307dff07145a7519e27556ad`、
+親PG19 `5edcaf0fc01ab9204d9ff6d19cc7016fb54f63811389a177c3e0f3c4a1ace5cd`、
+候補PG18 `39e480c2c81341cec57531cda52e08d7cf0e283328bbdfce2ac899bbce8a1545`、
+候補PG19 `ec7eb231f8d97c048c6c42a08489ef099d4d0682b44d662c0bc4a4525a0840ff`、
+PG18 trace再実行 `47a4a61ff8f01a547fb1b845e544c4cf0acdcec00f3af17ce4bfcfe48898afe4`、
+static `b3b1b6002d4b1266411faa52dc6fbdc6871fadc92909571a09c06e72066bb1ca`。
+候補担当はscratch SQL/生ログを清掃済みで、receiptを実行corpusの保存とはしない。
+
+対象は非optional・非grouped unit extremaの即時exact比較で片側1個のclosed choice。
+private carrier・真のSQL numeric公開限界・所有条件・遅延評価を保持する。
+COUNT/直接choice emitterや除算の変更はなく、一般GROUP等へ拡張しない。
+旧2f93cfdの4構成実績をこの新入力へ転記せず、中央の新検証は別途記録する。
+coverage/scope/verdict/C33/P2/P3、main/push/PR/tagは変更していない。
+
 ## 再開点追記：2f93cfd の新4構成検証（2026-12-24）
 
 片側choice加減算を採用した固定 `2f93cfd386b0e3b96ad795b9e050d53980d9f2dc`、

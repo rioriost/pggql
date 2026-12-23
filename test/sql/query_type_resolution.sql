@@ -8421,6 +8421,69 @@ BEGIN
     END LOOP;
 END $wide_exact_unit_extremum_choice_sides$;
 
+DO $wide_exact_unit_extremum_choice_factors$
+DECLARE
+    p text;
+    bad text;
+    form record;
+    op text;
+    value text;
+    fn text;
+    label text;
+    wanted int;
+    actual int;
+    correct boolean;
+    q text;
+    details text;
+BEGIN
+    FOR n IN 16..17 LOOP
+        p := '((1/3)'||repeat('*(1/3)',n-1)||')';
+        bad := '((1/0)'||repeat('*(1/3)',n-1)||')';
+        FOR form IN SELECT * FROM (VALUES
+            ('coalesce','COALESCE('||p||','||bad||')'),
+            ('case','CASE WHEN n IS NULL THEN '||bad||' ELSE '||p||' END'),
+            ('nullif','NULLIF('||p||',('||p||'-'||p||'))')
+        ) AS forms(kind,choice) LOOP
+            FOREACH op IN ARRAY ARRAY['mul_left','mul_right','plus','minus'] LOOP
+                value := CASE op WHEN 'mul_left' THEN '(('||form.choice||')*1)'
+                    WHEN 'mul_right' THEN '(1*('||form.choice||'))'
+                    WHEN 'plus' THEN '(+('||form.choice||'))'
+                    ELSE '(-('||form.choice||'))' END;
+                FOREACH label IN ARRAY ARRAY['WideCountOne','WideCountMany','WideCountEmpty'] LOOP
+                    wanted := CASE label WHEN 'WideCountOne' THEN 1 WHEN 'WideCountMany' THEN 2 ELSE 0 END;
+                    FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+                        q := 'MATCH (n:'||label||') RETURN '||fn||'('||value||')'||
+                            CASE WHEN op='minus' THEN '=('||p||'*-1)' ELSE '='||p END||' AS v';
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                            NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+                        SELECT count(*),coalesce(bool_and(v IS TRUE),true) INTO actual,correct
+                            FROM gql.request(q) AS t(v boolean);
+                        ASSERT actual=wanted AND correct,q;
+                        q := 'MATCH (n:'||label||') RETURN '||fn||'('||
+                            replace(value,form.choice,'COALESCE('||bad||','||p||')')||')>0 AS v';
+                        BEGIN
+                            PERFORM FROM gql.request(q) AS t(v boolean);
+                            ASSERT wanted=0,q;
+                        EXCEPTION WHEN division_by_zero THEN
+                            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                            ASSERT wanted>0 AND details='Status: error: data exception - division by zero',q;
+                        END;
+                    END LOOP;
+                END LOOP;
+                q := 'MATCH (n:WideCountOne) RETURN MIN('||value||') AS v';
+                BEGIN
+                    SELECT count(*),coalesce(bool_and(v IS NOT NULL AND scale(v)=16000),false)
+                        INTO actual,correct FROM gql.request(q) AS t(v numeric);
+                    ASSERT n=16 AND actual=1 AND correct,q;
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                    ASSERT n=17 AND details='Status: error: data exception - numeric value out of range',q;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $wide_exact_unit_extremum_choice_factors$;
+
 DO $wide_exact_carrier$
 DECLARE
     a numeric;
