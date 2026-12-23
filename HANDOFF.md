@@ -1,6 +1,76 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C16 separator skip interval の限定接続（2026-12-23）
+## 現在の再開点：C33 公開比較と同期 corpus（2026-12-23）
+
+検証した clean source は `b6631c459e688f0bd0fe77ab34709eb9685b11d4`、
+現 `tools.iso_coverage.fingerprint()` は
+`76eee65e65a0f7048d333e49e5a8d39eea2fe1d59b20a334d4a0b1bf822d1acd`。
+`git archive` の一時 copy と実行前後の現 worktree でも同じ fingerprint を確認した。
+以前の別 commit の結果の転記ではない。製品・構成・判定は変更していない。
+
+通常 Bookworm の PG18.7/19.0 に現 extension を独立 guest で build/install。
+各新規 UTF8 database で `gql.uca_compare` に `gql.pack_property_scalar(convert_to(...,'UTF8'))`
+を渡す3対 `('a','b')`、`(U&'\00E9',U&'e\0301')`、`('a','A')` は、
+全6回が SQLSTATE `0A000` と
+`GQL UCA comparison requires Unicode 16.0 with CLDR 46 or Unicode 17.0 with CLDR 48 root data`
+を返した。どちらも server/ICU Unicode はそれぞれ16/15、17/15で同期 false。
+実装 `uca_root_collator` の ICU Unicode/CLDR 条件に到達した公開 SQL 関数の観測で、
+すべての UCA 入力の検査でも、これだけで最低適合違反を断定するものでもない。
+別に `gql.request` の
+`RETURN 'Z' < 'a' AND '\u00e9' <> 'e\u0301' AS hit` は両版で true。
+これは既定 UCS_BASIC の限定比較例であり、UCA 比較成功の代用ではない。
+最初の probe は guest で `/dev/stdin` を再openできず権限エラーとなり、`psql -f -`
+のstdin継承に変更して実行した。使用SQLの SHA-256 は
+`efa7681f243c1ffc2c9fa1f87591c5f35ef716e7b66680d3d57d000b878e7f0f`。
+
+同期版では上記と同じ source fingerprint で
+`sh test/conformance/unicode.sh /ucd` の完全 mode を別 guest で実行し、
+各ログの suite 部分を現行 `check_unicode(text, major, fingerprint())` で照合した。
+版・固定入力 digest・全出力件数・同期を含む両検査が成功。server-only ではない。
+
+| 構成 | normalization rows / identity scalars / full-case points / decimal digits / XID lexer cases | CLDR root 隣接 / tertiary ties・NFD差 / canonical equivalence |
+| --- | --- | --- |
+| PG18.7 Trixie、Unicode16、ICU76.1、CLDR46 | 19,965 / 275,446 / 2,981 / 760 / 2,224,126 | 204,518 / 25,199・20,876 / 59,895 |
+| PG19.0、Unicode17、ICU78.3、CLDR48 | 20,034 / 280,248 / 3,037 / 770 / 2,224,126 | 206,267 / 25,432・21,109 / 60,102 |
+
+両方とも `Server Unicode ..., ICU Unicode ..., synchronized: t`、
+`UCS_BASIC vs ICU host: passed`、`Unicode suite complete`。
+PG18 は既存 `pggql-test-base:pg18-trixie` image ID
+`c0652258aaf97aee46d57ee378641bde990fe2b1c2abe39da7768839e6ca8b15`。
+PG19 同期 image は手元になく、Bookworm の隔離 guest 内に ICU78.3 と PG19.0 を
+source build した新しい試験構成で、旧同期 binary の再利用ではない。
+PG は `--with-icu --without-readline --without-zlib`、LLVM/TAPなし。
+`ldd` でpostgresの i18n/uc/data が一時 build の `libicu*.so.78` を指すことを確認。
+公開 PG source SHA-256 は `a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d`
+（PostgreSQL公式 `.sha256` と一致）、ICU source は
+`3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0`
+（Debian掲載 `.dsc` の SHA-256 と一致；署名を独立検証したとの主張ではない）。
+PG19 source build時に bison/flex/m4 不足と bison の固定m4パスを解決するため、
+Bookworm の bison 3.8.2、flex 2.6.4、m4 1.4.19 を guest 内の一時場所に展開し、
+`BISON_PKGDATADIR` と `M4` を指定した。共有 package は交換していない。
+
+公開 Unicode UCD と CLDR の固定入力 SHA-256 は以下の通り。
+
+| 入力 | 16.0 / CLDR46 | 17.0 / CLDR48 |
+| --- | --- | --- |
+| DerivedCoreProperties | `39d35161f2954497f69e08bdb9e701493f476a3d30222de20028feda36c1dabd` | `24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08` |
+| NormalizationTest | `d811971453e7075e1ad56fb1b301eece5aa80757b81f6156e74a1bfb3ae5ceb1` | `5019ffd530751a741900c849c0e010332f142a3612234639bd200b82138a87db` |
+| SpecialCasing | `8d5de354eef79f2395a54c9c7dcebbaf3d30fc962d0f85611ea97aa973a0c451` | `efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588` |
+| UnicodeData | `ff58e5823bd095166564a006e47d111130813dcf8bf234ef79fa51a870edb48f` | `2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c` |
+| CLDR collation | `f1c8db88e40e6500bfe543dc6c7397be08479905aa79187afb760b9d56284849` | `a409a9253563c2062cf7df0834b8afe18e4c1d68ee30990ce30fc3723b7a8b43` |
+
+同期 suite ログ SHA-256 は PG18
+`8703a14c8073d3b2355d924b21d2319d6847b2a143d88428a58bd81f6f822964`、
+PG19 `3ceec6a6fe75858d1463eed746c81f0b0f23443ff5065fecb899965ef9d6fb1f`。
+一時 guest と source・入力・生ログは削除済み。
+この結果は同期構成で `24.2:2.version`, `24.2:2.UTS10`, `24.2:2.UAX15`,
+`24.2:2.UAX31` に必要な現行の Unicode suite gate を満たす証拠であり、通常 Bookworm の
+4件を pass にしない。完全台帳/全製品4構成matrix は今回実行していない。
+2024本文が求める単一主張版と同期仕様を、内部libraryが同版でなければ自動違反と
+同一視しない。Cor.1 Unicode 本文は未確認。Bookwormでの主張版と同構成を維持する
+方針、同一主張版での実動作の網羅的実証は引き続き必要。P1は未完。
+
+## 前回の再開点：C16 separator skip interval の限定接続（2026-12-23）
 
 中央の clean `accfdf6d64b3687139af48d24a6d0b4c1a0f3fd2` から、その直接の子である
 `bc389e764017279e920ca4943abefc55701a199b` へ fast-forward した。
