@@ -1,6 +1,73 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：aggregate 構文証拠の統合（2026-12-23）
+## 現在の再開点：C31 動的数値 operand の 22G03（2026-12-23）
+
+実装・検証基準は `905990585f01c7d111c6b5a521e38ac24b95dc54`。
+今回、公開上の診断欠落・誤配送は再現せず、production・回帰・台帳の
+変更はない。この節の一時計測は対象の発生点と配送を接続する証拠であり、
+`23.1:22G03` 全体の pass や P1 完了ではない。
+
+§20.21 SR3 は numeric primary の宣言型を数値型に制約する。
+§4.14.4.1 の動的な型制約修復は任意だが、本実装の open property の
+算術は候補選択を採用する。その候補に適合する型がない場合は
+§4.14.4.2 L7 / §4.14.4.3 L5 の対象であり、Cor.1 はそこでの
+`22G12` を `22G03` に訂正する。§20.21 GR1 の NULL 伝播、
+静的に不適合な式の拒否、未選択枝はこれと分ける。
+`gql.flag` が空であることだけを最低必須の根拠にはしない。
+
+必須の `CREATE GRAPH c31 ANY`、`SESSION SET GRAPH c31`、
+`INSERT (:Probe {bad:TRUE,good:7})` を前提に
+`MATCH (n:Probe) RETURN n.bad + 1 AS v` を実行した。対応する
+`gql.flag(source,'c31')` は空。通常式は
+`emit_scalar_arithmetic` → `emit_scalar_arithmetic_body` →
+`gql._property_scalar_arithmetic` → `pg_gql_property_scalar_arithmetic` →
+`property_scalar_arithmetic` → `require_numeric_operand` へ到達し、
+数値でない property について request 診断付きで 22G03 を出す。
+同じ式に `+0` を520個加えた例は、一時ログで
+`emit_arithmetic_replay` → `gql._eval_scalar_properties` →
+`eval_property_program`（scalar output）→ `eval_boolean_arithmetic` →
+同じ `property_scalar_arithmetic` の非数値検査を通った。
+これは captured arithmetic replay の compiled evaluator についての観測で、
+`plan_scalar_program` や hybrid planner を通ったという主張ではない。
+`gql_status_detail` が `status.c` の説明を SQL detail に付け、
+`pg_gql_request` の ERROR は completion notice を飛ばして context を解放する。
+libpq adapter は warning を completion とせず、ERROR の SQLSTATE/detail を
+session slot に保存する。
+
+PG18.7/PG19.0 の Debian 12 Bookworm 専用 guest で上記基準の source copy に
+**ログ計測のみ**を加え、同一の focused client 15例が各 exit 0。
+各 source の flag は空。通常・replay 共に不適合は `PGRES_FATAL_ERROR`、
+SQLSTATE `22G03`、detail `Status: error: data exception - invalid value type`、
+message `GQL numeric expression requires a numeric operand`、completion 0、
+session `22G03`。数値 property の `+1` は値 8、NULL property を含む加算は
+NULL、未選択 CASE は 7 で、各 completion 1/session `00000`。
+`EXISTS { RETURN COUNT(NULL) AS w }` の警告を先に発生させる CASE は
+通常・replay とも `01G11` 一件の後 `22G03`、completion 0/session `22G03`。
+`(n.bad + 1) + 1/0` は `22G03`、`n.bad + 1/0` は `22012` となり、
+両式に `+0` を520個加えた対照も同じ。後者の長い式が数値型違反の
+compiled failure を通ったと解釈しない。静的 `RETURN FALSE + 1 AS v` は
+計画時 `42000`。各操作の開始時 session slot は空、終了後の状態は
+`PQclear` 後も保持され、接続の transaction は idle だった。
+これらは選んだ入力と評価順の観測であり、全式や全警告順の証明ではない。
+
+計測なしの同じ基準を使った既存回帰は PG18/19 とも
+`query_minimum query_type_resolution` 2/2、`test/t/005_client.pl` 10/10。
+`query_minimum.sql` の `p.b + 1` と `query_type_resolution.sql` の動的算術は
+SQL の code/detail を検査するが、`test/client.c` の session status 回帰には
+この 22G03 発生点を明示する assertion はない。今回はその client call-site を
+一時測定で確認したもので、永続回帰追加や一般的な client 状態配送の証明ではない。
+最終計測の一時 client SHA-256
+`7e314dec3b26fc1aca5b856b5f7ba46b608b8e3ff6eff4081893c2f9aba2386d`、
+実行 script `27bb4d7ff6b9da1d23a9141b681a8ed5940a59483844fc495097bd513100c231`、
+計測済み `plan.c` `969d178de4c2dc8203310c06da368270c2dda82dfb33f9862fce177c77a84692`、
+`property.c` `2f8744ad2513a98990ad2b331df71917cf37719854646cfcd63bfc670f5d9e5d`。
+計測 copy とログは中間物として削除済み。無関係な4構成の空再実行はしていない。
+
+残る C31 は変換・比較・代入・join・host 委譲など他の必須発生条件と
+優先順、C7 の一般的な warning/completion 配送との接続である。
+125 partial と通常 Bookworm の4未検証、P1/1.0.2 未完は不変。
+
+## 前回の再開点：aggregate 構文証拠の統合（2026-12-23）
 
 候補 `49a598cab4d7167f3c423cb0441763df3fa4e583` の新規差分だけを、
 guard 記録 `d0d4a77d1964953a0d55f73bbcd14c120a94a441` の上へ
@@ -468,7 +535,7 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 | C28 生成名 | `21.3:SR22` `21.3:SR23` | 根拠不足。生成候補/正準化・予約語と公開名の占有、producer slot→`resolvedSlots`→role schedule→scope/collision の実 C 接続。採用済み文書 `formal/README.md` は path 位置 trace と、`bind_edge` が既存 named edge の either-direction で orientation 不在時に追加する**位置 ordinal ではない**匿名 binding を区別する。実 collector→`GenerationInput.jobs`/`resolvedSlots`、NULL 名 binding と `InternalRole.anonymous` の1対1、alternative コピーの producer 対応、scope/namespace/寿命、整数/rendering、collision list 完全性は未証明。既存 Lean 定理は任意 rows が前提。匿名 path slot event の接続は別担当の範囲で重複しない。 | C16。別担当のイベント接続、残る独立した名前/衝突条件 |
 | C29 値の同一性 | `22.11:GR2` `22.12:GR2` | 根拠不足。`plan.c` の投影・値 transfer と比較/DISTINCT。GR2(22.11) は composite transfer・projected JSON の numeric family の identity 保持、GR2(22.12) は一般 dynamic layout/constructed comparison の適格性・例外順・同値代表を別々に閉じる。 | C2、C8、C19、C21 |
 | C30 型関係 | `22.13:SR2` `22.18:SR2` `22.19:SR4` `22.20:SR5` `22.20:SR6` | 規格解釈と根拠不足。`types.c`、`static_type_summary.h:summarize_static_types`、`plan.c` の型解決。§22.13 と最初の MATCH、動的枝の異なる正確数宣言尺度と §20.7/§18.9 の適用を先に確定し、共通型/代入可能性・component・cycle・冪等性と全必須 caller を照合。任意機能側の規則を無条件に必須扱いしない。 | C8、C9、C13 |
-| C31 診断 | `23.1:22003` `23.1:22G03` `23.1:22G04` `23.1:42000` | 根拠不足。`plan.c`/`property.c` の失敗点→`status.c`/request context→SQL/client。必須の変換・比較・代入・join・host 委譲ごとに到達条件、code/detail、優先順位を対応付ける。optional の scalar-term ORDER BY や NaN だけの再現は必須不適合に数えない。 | C4、C9、C10、C20、C21、C25 |
+| C31 診断 | `23.1:22003` `23.1:22G03` `23.1:22G04` `23.1:42000` | 根拠不足。上記の動的数値 operand 不適合の通常/replay 発生点→SQL/client は限定的に接続済み。必須の変換・比較・代入・join・host 委譲ごとの残る到達条件、code/detail、優先順位を対応付ける。optional の scalar-term ORDER BY や NaN だけの再現は必須不適合に数えない。 | C4、C9、C10、C20、C21、C25 |
 | C32 全体主張 | `24.2:model` `24.2:semantics` | 根拠不足。単一 C 関数ではなく model/semantics の全必須入口→実行/公開。前提規則の閉鎖後も各主張自体を独立にレビューし両 server の証拠と結ぶ。 | C1–C31。互いの前提は重複する |
 | C33 Unicode環境 | `24.2:2.version` `24.2:2.UTS10` `24.2:2.UAX15` `24.2:2.UAX31` | **Bookworm 未検証**。server/ICU version と同期 corpus、`property.c` の UCA、`test/unicode/normalization.py`、`parse.c` lexer/`unicode_xid*.h` を別々に検証。通常 Bookworm で対応版を揃えて証跡を得るか、対象構成の方針を判断する必要がある。後者が許されるかは未確定で、要件や分母を変更しない。同期環境の成功を通常 Bookworm の成功へ転記しない。任意 UCA search は混ぜない。 | 構成選択と一致した入力・両 server の corpus |
 
