@@ -22,6 +22,8 @@ CORPORA = {
     "literal": (26, r"\$q\$(.+?)\$q\$, (true|false), '([a-z]+)', "
                r"('[^']*'|NULL|\$value\$.*?\$value\$|E'[^']*'), ('[^']*'|NULL)"),
     "lexical": (24, r"\$q\$(.+?)\$q\$, ('[0-9a-f:]*'|NULL), '(text|name)'"),
+    "expression": (50, r"\$q\$(.+?)\$q\$, ('[^']*'|NULL), ('[^']*'|NULL), '(boolean|integer|numeric|text|node|edge|property)'"),
+    "catalog": (18, r"\$q\$(.+?)\$q\$, ('[^']*'|NULL), (true|false)"),
     "case": (9, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (true|false|NULL)"),
     "simple_case": (4, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (true|false|NULL)"),
     "pattern": (18, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (ARRAY\[[0-9, ]*\]|NULL)"),
@@ -475,6 +477,63 @@ def write_derivation_report(path, audit):
                               " ".join(sorted(observed)), " ".join(witnesses), status))
 
 
+def syntax_groups():
+    """Partition the fixed 230-input baseline's 119 missing IDs, not all grammar."""
+    groups = {}
+    with Path(__file__).with_name("syntax-groups.csv").open() as stream:
+        for row in csv.DictReader(stream):
+            for number in row["productions"].split():
+                ordinal = int(number)
+                if ordinal in groups:
+                    raise ValueError(f"duplicate syntax classification for {ordinal}")
+                groups[ordinal] = row
+    if len(groups) != 119:
+        raise ValueError("incomplete 230-input baseline syntax classification")
+    return groups
+
+
+def write_syntax_group_report(path, audit, runtime_verified):
+    """Keep lexical/prose/optional-parent limits alongside each fixed baseline ID."""
+    groups = syntax_groups()
+    from tools import iso_coverage as coverage
+    classified = coverage.index()
+    coverage.evidence(classified)
+    rules = {int(key.split(":BNF")[1]): rule for key, rule in classified.items() if ":BNF" in key}
+    required = {row[0] for row in production_site_rows(audit)}
+    baseline = {number for (number, _, op, _), witnesses in audit.hits.items()
+                if op == "production" and any(w.split(":")[0] not in ("expression", "catalog")
+                                              for w in witnesses)}
+    if groups.keys() != required - baseline:
+        raise ValueError("syntax classification differs from fixed 230-input missing set")
+    parents = defaultdict(list)
+    parent_conditions = defaultdict(set)
+
+    def references(number, node, route="rhs"):
+        if node.tag == "BNF":
+            child, _ = audit.definitions[node.attrib["name"]]
+            parents[child].append(f"{number}:{route}")
+            rule = rules[number]
+            parent_conditions[child].add(f"{number}:{rule.scope}:{rule.reason}")
+        for i, child in enumerate(node, 1):
+            references(number, child, f"{route}/{i}")
+
+    for ordinal, rhs in audit.definitions.values():
+        references(ordinal, rhs)
+    names = {ordinal: name for name, (ordinal, _) in audit.definitions.items()}
+    with Path(path).open("w") as stream:
+        out = csv.writer(stream, lineterminator="\n")
+        out.writerow(("production", "name", "group", "parents", "parent_conditions", "parser", "condition",
+                      "xml_witnesses", "c_ast_witnesses", "token_witnesses"))
+        for ordinal, group in sorted(groups.items()):
+            witnesses = set().union(*(found for (number, _, op, _), found in audit.hits.items()
+                                      if number == ordinal and op == "production"))
+            out.writerow((ordinal, names[ordinal], group["group"], " ".join(parents[ordinal]),
+                          " ; ".join(sorted(parent_conditions[ordinal])),
+                          group["parser"], group["condition"], " ".join(sorted(witnesses)),
+                          " ".join(sorted(audit.c_ast_witnesses[ordinal])) if runtime_verified else "",
+                          " ".join(sorted(audit.token_witnesses[ordinal])) if runtime_verified else ""))
+
+
 def check_runtime_evidence(path, cases, traces):
     with Path(path).open() as stream:
         rows = list(csv.DictReader(stream))
@@ -492,7 +551,8 @@ def check_runtime_evidence(path, cases, traces):
         if case.corpus == "lexical" and row["token_value"] != (
                 "" if case.fields[1] == "NULL" else case.fields[1][1:-1]):
             raise ValueError(f"C decoded token value disagrees for {key!r}")
-        if case.corpus in ("case", "simple_case", "pattern", "aggregate", "arithmetic", "character", "sort"):
+        if case.corpus in ("case", "simple_case", "pattern", "aggregate", "arithmetic", "character", "sort",
+                           "expression", "catalog"):
             shape = case.fields[1]
             expected_shape = "" if shape == "NULL" else shape[3:-3] if shape.startswith("$q$") else shape[1:-1]
             if row["ast"] != expected_shape:
@@ -501,18 +561,19 @@ def check_runtime_evidence(path, cases, traces):
 
 def corpus_words(source):
     scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
-    single_quoted = r"'(?:''|\\.|[A-Za-z0-9 ])*'"
-    double_quoted = r'"(?:""|\\.|[A-Za-z0-9 ])*"'
-    accent_quoted = r"`(?:``|\\.|[A-Za-z0-9 ])*`"
+    single_quoted = r"'(?:''|\\.|[A-Za-z0-9_ ])*'"
+    double_quoted = r'"(?:""|\\.|[A-Za-z0-9_ ])*"'
+    accent_quoted = r"`(?:``|\\.|[A-Za-z0-9_ ])*`"
+    parameter = rf'\$(?:{double_quoted}|{accent_quoted})'
     return list(re.finditer(
-        rf"{scientific}|[A-Za-z_0-9]+|{single_quoted}|{double_quoted}|{accent_quoted}"
-        r"|<-\[|\]->|-\[|\]-|[\[\]()+*/,{}:.=&|!-]", source))
+        rf"{parameter}|{scientific}|[A-Za-z_0-9]+|{single_quoted}|{double_quoted}|{accent_quoted}"
+        r"|<-\[|\]->|-\[|\]-|<=|>=|<>|\|\||::|[\[\]()+*/,{}:.=&|!<>-]", source))
 
 
 def quoted_lexical_rules(rules):
     quoted = dict(rules)
     quoted["character representation"] = [("string literal character",), ("escaped character",)]
-    quoted["string literal character"] = [(("token", c),) for c in ascii_letters + " 0123456789"]
+    quoted["string literal character"] = [(("token", c),) for c in ascii_letters + " _0123456789"]
     return quoted
 
 
@@ -587,6 +648,9 @@ def derive_corpus_program(rules, source, audit=None):
         elif word[0] == "`":
             symbol = "delimited identifier"
             kind = "delimited-identifier"
+        elif word[0] == "$":
+            symbol = "general parameter reference"
+            kind = "parameter"
         else:
             symbol = None
             kind = {"+": "plus", "-": "minus"}.get(word, "word" if word[0].isalnum() or word[0] == "_" else "punctuation")
@@ -594,7 +658,7 @@ def derive_corpus_program(rules, source, audit=None):
             tokens.append(("token", word.upper() if word.upper() in terminals else "id"))
         else:
             if word not in lexical[symbol]:
-                if symbol in ("character string literal", "delimited identifier"):
+                if symbol in ("character string literal", "delimited identifier", "general parameter reference"):
                     derivation = token_derivation(quoted_rules, symbol, [("token", c) for c in word])
                 else:
                     derivation = token_derivation(rules, symbol, [("token", c) for c in word.upper()])
@@ -604,9 +668,10 @@ def derive_corpus_program(rules, source, audit=None):
                     audit.check(derivation, {
                         name: quoted_rules[name] for name in
                         ("character representation", "string literal character")
-                    } if symbol in ("character string literal", "delimited identifier") else {})
-                    if audit.witness.startswith("lexical:") and symbol in (
-                            "character string literal", "delimited identifier"):
+                    } if symbol in ("character string literal", "delimited identifier",
+                                    "general parameter reference") else {})
+                    if audit.witness.startswith(("lexical:", "expression:")) and symbol in (
+                            "character string literal", "delimited identifier", "general parameter reference"):
                         record_token_subtree(audit, derivation)
                 lexical[symbol].add(word)
             tokens.append(("lexeme", word))
@@ -684,8 +749,8 @@ def simple_case_derivations(node):
         yield from simple_case_derivations(child)
 
 
-def pattern_shape(program, source):
-    """Interpret selected XML pattern, label and filler nodes as a C-tree shape."""
+def derivation_spans(program, source):
+    """Associate selected expansion nodes with the actual written lexemes."""
     words = [match.group() for match in corpus_words(source)]
     spans = {}
     cursor = 0
@@ -703,8 +768,13 @@ def pattern_shape(program, source):
 
     locate(program)
     if cursor != len(words):
-        raise ValueError("pattern derivation does not span the source")
+        raise ValueError("derivation does not span the source")
+    return spans
 
+
+def pattern_shape(program, source):
+    """Interpret selected XML pattern, label and filler nodes as a C-tree shape."""
+    spans = derivation_spans(program, source)
     def descendants(node, name):
         if node.symbol == name:
             yield node
@@ -808,6 +878,147 @@ ARITHMETIC_OPERATORS = {
     "asterisk": ("*", operator.mul),
     "solidus": ("/", operator.truediv),
 }
+
+
+def expression_shape(rules, program, source):
+    """Interpret the bounded expression fixture from named XML boundaries."""
+    spans = derivation_spans(program, source)
+
+    def shape(node):
+        name, children = node.symbol, node.children
+        words = spans[id(node)]
+        if name == "return item":
+            return shape(children[0])
+        if name == "unsigned decimal integer":
+            return words[0]
+        if name == "character string literal":
+            return f"S[{quoted_xml_value(rules, words[0])}]"
+        if name == "boolean literal":
+            return words[0].upper()
+        if name == "general parameter reference":
+            decoded = bytes.fromhex(quoted_xml_value(rules, words[0][1:])).decode("utf-8")
+            return f"P[{decoded}]"
+        if name == "general value specification" and words == ["SESSION_USER"]:
+            return "USER"
+        if name == "binding variable reference":
+            return f"VAR[{words[0]}]"
+        if name == "element variable reference":
+            return f"VAR[{words[0]}]"
+        if name == "property reference":
+            return f"PROPERTY[{words[0]},{words[-1]}]"
+        if name in ("parenthesized value expression", "parenthesized boolean value expression"):
+            return f"({shape(children[1])})"
+        if name in ("numeric value expression", "term", "character string concatenation") and len(children) == 3:
+            left, op, right = children
+            return f"{spans[id(op)][0]}[{shape(left)},{shape(right)}]"
+        if name == "factor":
+            option, operand = children
+            inner = shape(operand)
+            return f"u{spans[id(option)][0]}[{inner}]" if spans[id(option)] else inner
+        if name in ("boolean value expression", "boolean term") and len(children) == 2:
+            left, right = children
+            op = words[len(spans[id(left)])].upper()
+            return f"{op}[{shape(left)},{shape(right)}]"
+        if name == "boolean factor":
+            option, operand = children
+            inner = shape(operand)
+            return f"NOT[{inner}]" if spans[id(option)] else inner
+        if name == "boolean test":
+            operand, option = children
+            inner = shape(operand)
+            suffix = spans[id(option)]
+            return f"{'_'.join(suffix)}[{inner}]" if suffix else inner
+        if name == "comparison predicate":
+            left, suffix = children
+            op, right = suffix.children
+            return f"{spans[id(op)][0]}[{shape(left)},{shape(right)}]"
+        if name == "normalized predicate":
+            left, suffix = children
+            tail = spans[id(suffix)]
+            form = next((w for w in tail if w in ("NFC", "NFD", "NFKC", "NFKD")), "NFC")
+            inner = f"NORMALIZED[{form},{shape(left)}]"
+            return f"NOT[{inner}]" if "NOT" in tail else inner
+        if name == "char length expression":
+            return f"LEN[{shape(children[2])}]"
+        if name == "substring function":
+            op, _, arg, _, count, _ = children
+            return f"{spans[id(op)][0]}[{shape(arg)},{shape(count)}]"
+        if name == "simple case":
+            def named(current):
+                for child in current.children:
+                    if isinstance(child.symbol, int):
+                        yield from named(child)
+                    else:
+                        yield child
+            operand, when, otherwise = named(node)
+            operands, result = when.children
+            (argument,) = named(operands)
+            return (f"SIMPLE[{shape(operand)},CASE[=[OPERAND,{shape(argument)}],"
+                    f"{shape(result)},{shape(otherwise)}]]")
+        if len(children) == 1:
+            return shape(children[0])
+        raise ValueError(f"unhandled bounded expression production {name!r}")
+
+    def items(node):
+        if node.symbol == "return item":
+            yield node
+        else:
+            for child in node.children:
+                yield from items(child)
+
+    (item,) = items(program)
+    return shape(item), item.children[0]
+
+
+def expression_rules(rules, case):
+    """Select the grammar family independently checked by the SQL result carrier."""
+    selected = dict(rules)
+    carrier = case.fields[-1]
+    family = {"numeric": "numeric value expression", "integer": "numeric value expression", "text": "string value expression",
+              "node": "reference value expression", "edge": "reference value expression"}
+    if "RETURN CASE n " in case.source:
+        selected["case operand"] = [("element variable reference",)]
+        selected["when operand"] = [("non-parenthesized value expression primary",)]
+    elif carrier == "boolean":
+        selected["value expression"] = [("boolean value expression",)]
+    elif carrier in family:
+        selected["value expression"] = [("common value expression",)]
+        selected["common value expression"] = [(family[carrier],)]
+        if carrier == "text":
+            selected["string value expression"] = [("character string value expression",)]
+        if carrier in ("node", "edge"):
+            selected["reference value expression"] = [(f"{carrier} reference value expression",)]
+    if case.fields[1] == "'PROPERTY[e,k]'":
+        selected["property source"] = [("edge reference value expression",)]
+    return selected
+
+
+def catalog_shape(rules, program, source):
+    spans = derivation_spans(program, source)
+
+    def statements(node):
+        if node.symbol in ("create graph statement", "drop graph statement"):
+            yield node
+        else:
+            for child in node.children:
+                yield from statements(child)
+
+    def names(node):
+        if node.symbol == "graph name":
+            yield node
+        else:
+            for child in node.children:
+                yield from names(child)
+
+    shapes, roots = [], list(statements(program))
+    for node in roots:
+        words = spans[id(node)]
+        (name,) = names(node)
+        (spelling,) = spans[id(name)]
+        if spelling.startswith(('"', '`')):
+            spelling = bytes.fromhex(quoted_xml_value(rules, spelling)).decode("utf-8")
+        shapes.append(f"{words[0]}[{spelling},{int('IF' in words)},{int('REPLACE' in words)}]")
+    return " ".join(shapes), roots
 
 
 def arithmetic_shape_and_value(node):
@@ -1039,10 +1250,11 @@ def check_corrections(rules):
                 raise ValueError(f"incorrect Cor.1 derivation for {parent}: {source!r}")
 
 
-def check_derivations(grammar, report=None, runtime=(), required_site_report=None):
+def check_derivations(grammar, report=None, runtime=(), required_site_report=None,
+                      syntax_group_report=None, cases=None):
     """Check the expected decisions in the actual SQL corpus against the XML."""
     sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
-    cases = list(corpus_cases(sql))
+    cases = list(corpus_cases(sql)) if cases is None else list(cases)
     groups = {name: [case for case in cases if case.corpus == name] for name in CORPORA}
     rules = productions(grammar)
     check_corrections(rules)
@@ -1050,7 +1262,8 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
     traces = {}
     for case in cases:
         audit.witness = f"{case.corpus}:{groups[case.corpus].index(case) + 1}:{'valid' if case.valid else 'invalid'}"
-        accepted, trace = derive_corpus_program(rules, case.source, audit)
+        selected = expression_rules(rules, case) if case.corpus == "expression" else rules
+        accepted, trace = derive_corpus_program(selected, case.source, audit)
         if (accepted is not None) != case.valid:
             raise ValueError(f"unexpected XML derivation for {case.source!r}")
         traces[case.corpus, case.source] = trace
@@ -1121,12 +1334,63 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
     check_arithmetic_derivations(rules, groups["arithmetic"], audit)
     check_character_derivations(rules, groups["character"], audit)
     check_sort_derivations(rules, groups["sort"], audit)
+    for corpus in ("expression", "catalog"):
+        for index, case in enumerate(groups[corpus], 1):
+            selected = expression_rules(rules, case) if corpus == "expression" else rules
+            audit.witness = f"{corpus}:{index}:{'valid' if case.valid else 'invalid'}"
+            program, _ = derive_corpus_program(selected, case.source, audit)
+            if (program is not None) != case.valid:
+                raise ValueError(f"unexpected focused {corpus} derivation for {case.source!r}")
+            shape = None
+            if program is not None:
+                if corpus == "expression":
+                    shape, root = expression_shape(selected, program, case.source)
+                    roots = [root]
+                else:
+                    shape, roots = catalog_shape(selected, program, case.source)
+                for root in roots:
+                    record_c_ast_subtree(audit, root)
+            expected = case.fields[1]
+            if shape != (None if expected == "NULL" else expected[1:-1]):
+                raise ValueError(f"unexpected XML {corpus} shape for {case.source!r}: {shape!r}")
+    if groups["expression"] or groups["catalog"]:
+        check_c16_expression_catalog_sites(audit, groups)
     for path in runtime:
         check_runtime_evidence(path, cases, traces)
     if report is not None:
         write_derivation_report(report, audit)
     if required_site_report is not None:
         write_required_site_report(required_site_report, audit, bool(runtime))
+    if syntax_group_report is not None:
+        write_syntax_group_report(syntax_group_report, audit, bool(runtime))
+
+
+def check_c16_expression_catalog_sites(audit, groups):
+    """Guard the selected mandatory parent sites, not merely production visits."""
+    expected = {
+        (421, "rhs", "choice"): {"1", "2", "3", "4", "5", "6"},
+        (429, "rhs/2", "option"): {"absent", "present"},
+        (429, "rhs/3", "option"): {"absent", "present"},
+        (519, "rhs", "choice"): {"1", "2", "3"},
+        (471, "rhs", "choice"): {"2"},
+        (531, "rhs/1", "choice"): {"1", "2"},
+        (560, "rhs/1", "choice"): {"1", "2"},
+        (707, "rhs", "choice"): {"2"},
+        (60, "rhs/1", "option"): {"absent", "present"},
+        (60, "rhs/3", "option"): {"absent", "present"},
+        (60, "rhs/3/1", "option"): {"absent", "present"},
+        (360, "rhs", "choice"): {"1", "2"},
+        (298, "rhs/1", "option"): {"absent", "present"},
+        (293, "rhs", "choice"): {"1", "2", "3"},
+        (54, "rhs/2", "repeat"): {"one", "many"},
+    }
+    witnesses = {f"{corpus}:{i}:valid" for corpus in ("expression", "catalog")
+                 for i, case in enumerate(groups[corpus], 1) if case.valid}
+    for (number, route, op), required in expected.items():
+        observed = {outcome for (n, path, operation, outcome), found in audit.hits.items()
+                    if (n, path, operation) == (number, route, op) and found & witnesses}
+        if not required <= observed:
+            raise ValueError(f"expression/catalog site is unvisited: {number}:{route} {required - observed}")
 
 
 def check_c16_lexical_sites(audit, cases):
@@ -1403,7 +1667,7 @@ def check_descriptions(conditions):
             raise ValueError(f"unexpected client description for {code}")
 
 
-def inventory(pdf, annex, report=None, runtime=(), required_site_report=None):
+def inventory(pdf, annex, report=None, runtime=(), required_site_report=None, syntax_group_report=None):
     text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], text=True)
     toc = text.split("Annex A (informative)", 1)[0]
     toc = toc[re.search(r"^1\s+Scope\.", toc, re.M).start():]
@@ -1455,7 +1719,7 @@ def inventory(pdf, annex, report=None, runtime=(), required_site_report=None):
         raise ValueError("grammar ordinals disagree with the supplied XML")
     check_keywords(grammar)
     check_arities(grammar)
-    check_derivations(grammar, report, runtime, required_site_report)
+    check_derivations(grammar, report, runtime, required_site_report, syntax_group_report)
     conditions = ET.parse(annex / "ISO_IEC_39075(en)-conditions.xml").getroot()
     check_descriptions(conditions)
     codes = [node.attrib["code"] + code for node in conditions
@@ -1521,8 +1785,10 @@ if __name__ == '__main__':
                         help="check a query_binding_tables derivation evidence CSV (repeat per server)")
     parser.add_argument("--required-site-report", type=Path,
                         help="write required XML production sites and checked AST witnesses")
+    parser.add_argument("--syntax-group-report", type=Path,
+                        help="classify the fixed 230-input baseline's 119 missing required productions")
     args = parser.parse_args()
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["section", "productions", "lists", "syntax", "general", "restrictions", "conditions", "choices"])
     out.writerows(inventory(args.pdf, args.annex, args.derivation_report, args.runtime_evidence,
-                            args.required_site_report))
+                            args.required_site_report, args.syntax_group_report))

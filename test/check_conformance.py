@@ -49,7 +49,11 @@ class InventoryTests(unittest.TestCase):
         extract = indexer["corpus_cases"]
         sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()
         cases = list(extract(sql))
-        self.assertEqual(len(cases), 230)
+        self.assertEqual(len(cases), 298)
+        expression = [case for case in cases if case.corpus == "expression"]
+        catalog = [case for case in cases if case.corpus == "catalog"]
+        self.assertEqual(sum(case.valid for case in expression), 42)
+        self.assertEqual(sum(case.valid for case in catalog), 13)
         lexical = [case for case in cases if case.corpus == "lexical"]
         self.assertEqual(len(lexical), 24)
         self.assertTrue(all(case.valid for case in lexical[:22]))
@@ -76,7 +80,9 @@ class InventoryTests(unittest.TestCase):
                         sql.replace("END $sort_derivation$;", "", 1),
                         sql.replace("END $pattern_derivation$;", "", 1),
                         sql.replace("END $aggregate_derivation$;", "", 1),
-                        sql.replace("END $lexical_derivation$;", "", 1)):
+                        sql.replace("END $lexical_derivation$;", "", 1),
+                        sql.replace("END $expression_derivation$;", "", 1),
+                        sql.replace("END $catalog_derivation$;", "", 1)):
             with self.subTest(), self.assertRaises(ValueError):
                 list(extract(damaged))
         case = next(c for c in cases if c.corpus == "sort" and c.valid)
@@ -153,6 +159,43 @@ class InventoryTests(unittest.TestCase):
         audit.witness = "lexical:1:valid"
         audit.check(tree, {"character representation": [("escaped character",)]})
         self.assertIn("lexical:1:valid", audit.hits[3, "rhs", "production", "derived"])
+
+    def test_expression_shape_preserves_boolean_precedence(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        token = lambda text: ("token", text)
+        rules = {
+            "GQL-program": [("return item",)],
+            "return item": [("boolean value expression",)],
+            "boolean value expression": [("boolean term",),
+                                         ("boolean value expression", token("OR"), "boolean term")],
+            "boolean term": [("boolean literal",), ("boolean term", token("AND"), "boolean literal")],
+            "boolean literal": [(token("TRUE"),), (token("FALSE"),)],
+        }
+        source = "TRUE OR FALSE AND FALSE"
+        tree = indexer["token_derivation"](rules, "GQL-program", [token(w) for w in source.split()])
+        shape, _ = indexer["expression_shape"](rules, tree, source)
+        self.assertEqual(shape, "OR[TRUE,AND[FALSE,FALSE]]")
+        self.assertNotEqual(shape, "AND[OR[TRUE,FALSE],FALSE]")
+
+    def test_expression_runtime_rejects_changed_normal_form(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        cases = list(indexer["corpus_cases"]((iso.ROOT / "test/sql/query_binding_tables.sql").read_text()))
+        case = next(c for c in cases if c.corpus == "expression" and "IS NFC NORMALIZED" in c.source)
+        trace = "fixture-token-trace"
+        row = dict(corpus=case.corpus, source=case.source, valid="t", public_accepted="t",
+                   ast=case.fields[1][1:-1], lexemes=trace)
+        with tempfile.TemporaryDirectory(prefix="pggql-expression-evidence-") as directory:
+            path = Path(directory) / "runtime.csv"
+            for damaged in (False, True):
+                with path.open("w") as stream:
+                    out = csv.DictWriter(stream, fieldnames=row)
+                    out.writeheader()
+                    out.writerow(dict(row, ast=row["ast"].replace("NFC", "NFD") if damaged else row["ast"]))
+                if damaged:
+                    with self.assertRaisesRegex(ValueError, "C AST disagrees"):
+                        indexer["check_runtime_evidence"](path, [case], {(case.corpus, case.source): trace})
+                else:
+                    indexer["check_runtime_evidence"](path, [case], {(case.corpus, case.source): trace})
 
     def test_lexical_sites_require_same_token_witness(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))

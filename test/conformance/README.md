@@ -227,8 +227,9 @@ verdicts. The aggregate corpus changes those states to 373 sampled, 68 partial,
 613 unverified and 18 external. The 327 production rows are counted separately.
 Site-level `expected`, `observed` and `status` columns expose unvisited XML
 alternatives and repetitions separately from production derivations.
-In particular, production 471 only samples choice 1 of 2, and production
-473 only samples choice 1 of 9; their remaining alternatives are not proven.
+In these earlier fixtures, production 471 only samples choice 1 of 2, and
+production 473 only samples choice 1 of 9. The expression fixture below also
+samples 471's element-reference alternative; 473's other alternatives remain open.
 
 The lexical audit now also descends into the selected children of bounded
 external substitutions. Reinterpreting the earlier 206 inputs this way changes
@@ -256,6 +257,76 @@ Unicode identifier classes, numeric suffixes, other delimiters and lexical prose
 conditions remain open. The two rejected escape examples do not establish a
 required diagnostic for all nonconforming literals.
 
+The fixed 230-input baseline's 119 missing required IDs are partitioned by
+[syntax-groups.csv](syntax-groups.csv), not reclassified as implementation
+defects. `--syntax-group-report` emits each ID, every direct parent XML-site
+path, the existing ledger's parent scope/reason, parser entry, limits, and
+separate XML/AST/token witnesses. The checker rejects a partition that differs
+from the missing set derived from the original 230 inputs. A required parent
+does not make all its optional-feature alternatives mandatory.
+
+The expression fixture adds 50 inputs (42 accepted, eight rejected). It
+connects all six comparisons, Boolean precedence/grouping and truth suffixes,
+normalized predicates and forms, character length, LEFT/RIGHT, concatenation,
+quoted parameters, SESSION_USER, node/edge/property references, and a node
+CASE operand. The node/edge graph has distinct endpoints and values; the
+two element-CASE queries have opposite results. XML expression-family
+selection uses the independently checked SQL carrier, rather than allowing
+the ambiguous unrestricted grammar to select an optional list expression.
+The C AST retains operators, decoded literals/parameter names, reference
+kind, normal form and operands. Token spans distinguish written syntax from
+effective AST defaults. ASCII and one escaped character do not prove the
+Unicode repertoire, and quoted parameters do not prove external XID classes.
+
+An 18-input catalog fixture (13 accepted, five rejected) connects open graph
+creation/drop, replacement, PROPERTY and TYPED/`::` spellings, selected root
+paths, and statement repetition. Its real pre-planning C statement list
+checks order/kind/name/replacement; public execution checks graph presence.
+The fixture does not prove replacement of an existing graph's contents.
+Written type markers/root spellings are token/XML evidence, not preserved
+AST fields. CREATE/DROP feature flags are limited to the selected GC04/GG01
+profile. Conditional IF [NOT] EXISTS needs excluded GC05 and is deliberately
+not used to claim a mandatory optionality branch. No non-root schema,
+explicit named graph type, CAST, type predicate or optional string/list
+function is needed by these new fixtures.
+
+The resulting corpus has 298 inputs (229 accepted, 69 rejected). Under the
+unchanged audit, XML-derived required IDs increase from 208 to 249, leaving
+78. Replaying only the old 230 inputs yields a byte-identical required-site
+report; these 41 additions are input evidence, not an audit reinterpretation
+or newly implemented syntax. The 1,072 non-production site states change
+from 435/70/549/18 to 536/76/442/18
+(sampled/partial/unverified/external); the separate 327 production rows do
+not enter that total. The five §5.2 verdicts remain partial.
+On the paired candidate runs, checked AST production rows increase from
+123 to 161 (166 remain unconnected), and token production rows from 37 to 41.
+Same-input AST/site intersections increase from 277 to 384, and token/site
+intersections from 94 to 99. These remain subtree/input intersections, not
+occurrence-level C traces. The old-input runtime subset is rechecked on the
+candidate; it is not an unverified transfer of a prior binary's evidence.
+
+| Fixed baseline group | IDs | Still without an XML derivation |
+| --- | --- | --- |
+| Open catalog | 11 | None |
+| Root catalog paths | 5 | None |
+| Reference contexts | 3 | None; 234 is reached by mandatory CASE operand 471 choice 2 |
+| Predicates | 10 | None |
+| String functions | 6 | None |
+| Parameters | 7 | 710: unquoted extended identifier/XID condition |
+| Non-root catalog paths | 7 | 294–296, 606, 608–609, 728: directory/schema facilities and IL020=0 |
+| Generated catalog names | 2 | 301, 612: implicit open type construction is not an explicit named-type input |
+| Type descriptors | 10 | 359, 361–363, 368–371, 373, 377: required type semantics do not make excluded written type contexts mandatory |
+| External/prose roots | 8 | 605, 622, 628, 662, 708, 757–758, 772: no required written-parent derivation established |
+| Token repertoire | 21 | 704–705, 716–719, 721, 755–756, 759, 763–767, 773–776, 783–784: atomic program tokens do not expand the full token grammar |
+| Unicode external | 4 | 712–713, 782, 814: versioned XID/Nd/language-character conditions |
+| Feature-token arms | 25 | 720, 723, 731–732, 734–737, 741, 743, 745–748, 749–753, 789, 797, 801, 804, 808, 811: inspect each reported written-parent scope; lexical union membership alone does not establish a minimum program |
+
+This is a fixed missing-set inventory, not a new coverage denominator.
+Unconnected IDs include both external proof obligations and optional-parent
+contexts; absence is not evidence of a parser defect. The new fixtures exposed
+no mandatory parser defect, so production parser/lexer behavior is unchanged.
+Only regression-only token/AST collectors were extended.
+
 The MATCH fixture derives the written nodes, full-edge directions, label
 operator tree and property pairs from XML and compares them with the C
 tree before planning. For WHERE it compares the XML-derived condition's
@@ -269,7 +340,8 @@ no feature, but an empty flag list is not proof of minimum-profile status.
 The tested required productions include 195, 202,
 204–213, 215, 219, 224–230 and 232. The single derivation chosen by the
 recognizer does not visit required 234 (element variable reference); it
-remains unconnected by this fixture. The mandatory implicit YIELD use of 234
+remains unconnected by this fixture, but is connected by the element-CASE
+expression fixture. The mandatory implicit YIELD use of 234
 is a semantic construction, not a written reference. Explicit labeled,
 directed, same-element, element-ID and related predicate routes are
 classified outside the minimum profile (G100 and G110–G115).
@@ -313,7 +385,7 @@ the corresponding prose rules.
 | L1.2: repetition | Independent XML repetition-unit checks; ordered CASE branches and COALESCE arguments, sort lists and decimal lexemes | Every reachable repetition, unbounded sizes and nullable repeated portions |
 | L1.3: optionality | Omitted/present XML-site observations; CASE ELSE, numeric signs, direction and NORMALIZE defaults in the C fixtures | Every optional arm and its interactions; no inference from an unvisited arm |
 | L1.4: groups | Direct interpretation of nested XML groups; ordered operands, grouping and nested character-function C trees | All mandatory nested groups and their C boundaries |
-| L1.5: re-expansion | Named XML child boundaries and leftmost CFG replay; C token categories/byte spans on all 230 inputs, public acceptance and existing value assertions | Complete source repertoire/tokenization, original identifier spelling outside the selected fixtures, complete C production trace and all derivations |
+| L1.5: re-expansion | Named XML child boundaries and leftmost CFG replay; C token categories/byte spans on all 298 inputs, public acceptance and existing value assertions | Complete source repertoire/tokenization, original identifier spelling outside the selected fixtures, complete C production trace and all derivations |
 
 All five verdicts remain **partial**. The initial grammar fixture supplies
 public acceptance decisions, not a complete C AST or a value oracle for every
@@ -371,9 +443,47 @@ python3 -B test/conformance/index.py "$ISO_PDF" "$ANNEX" \
 cmp "$work/index.csv" test/conformance/2024.csv
 ```
 
+For the bounded grammar audit alone, the PDF and other annexes are unnecessary.
+Download the unchanged public BNF directly into the dedicated temporary
+directory, not from another checkout:
+
+```sh
+curl --fail --location \
+    'https://standards.iso.org/iso-iec/39075/ed-1/en/ISO_IEC_39075(en).bnf.xml' \
+    -o "$work/original.bnf.xml"
+printf '%s  %s\n' \
+    24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f \
+    "$work/original.bnf.xml" | shasum -a 256 -c -
+python3 -B - "$work" <<'PY'
+import sys
+from pathlib import Path
+import xml.etree.ElementTree as ET
+sys.path.insert(0, "test/conformance")
+import index
+work = Path(sys.argv[1])
+grammar = ET.parse(work / "original.bnf.xml").getroot()
+cases = list(index.corpus_cases(Path("test/sql/query_binding_tables.sql").read_text()))
+old = [case for case in cases if case.corpus not in ("expression", "catalog")]
+index.check_derivations(grammar, cases=old,
+                        required_site_report=work / "old230.csv")
+index.check_derivations(grammar,
+                        runtime=[work / "pg18.csv", work / "pg19.csv"],
+                        required_site_report=work / "required-sites.csv",
+                        syntax_group_report=work / "syntax-groups.csv")
+PY
+```
+
+This uses the preceding actual PG18/19 exports. For a static-only audit,
+explicitly omit `runtime`; AST/token witness columns then remain blank.
+The existing correction interpreter still applies Cor.1 to its in-memory
+copy. This limited command does not claim a fresh PDF/prose/ledger-index audit.
+`old230.csv` can be compared byte-for-byte with a saved report from the
+230-input baseline; do not compare static and runtime-populated columns.
+Remove the dedicated temporary directory after inspecting the reports.
+
 The export uses server-side `COPY`, so its absolute path must be writable by
 the disposable server. SQL assertions compare public values with the existing
-fixture oracles. The indexer requires all 230 runtime rows exactly once, checks
+fixture oracles. The indexer requires all 298 runtime rows exactly once, checks
 both public acceptance and rejection, compares all C lexeme ranges with the
 independently recognized source, checks decoded bytes for the lexical fixture,
 and compares available C shapes with the

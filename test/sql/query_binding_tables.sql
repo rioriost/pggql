@@ -4197,6 +4197,174 @@ BEGIN
     END LOOP;
 END $aggregate_derivation$;
 
+CREATE FUNCTION pg_temp.expression_syntax(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_expression_syntax' LANGUAGE C STRICT;
+
+DO $expression_derivation$
+DECLARE
+    item record;
+    shape text;
+    actual text;
+    wanted text;
+    ok boolean;
+    args gql.parameter[] := ARRAY[ROW('p',gql.pack_exact_scalar(7))::gql.parameter,
+                                  ROW('ab',gql.pack_exact_scalar(11))::gql.parameter];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH syntax_evidence ANY');
+    PERFORM gql.request('SESSION SET GRAPH syntax_evidence');
+    PERFORM gql.request('INSERT (:S {k:7})-[:R {k:11}]->(:T {k:9})');
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN 1=2 AS v$q$, '=[1,2]', 'false', 'boolean'),
+        ($q$RETURN 1<>2 AS v$q$, '<>[1,2]', 'true', 'boolean'),
+        ($q$RETURN 1<2 AS v$q$, '<[1,2]', 'true', 'boolean'),
+        ($q$RETURN 2>1 AS v$q$, '>[2,1]', 'true', 'boolean'),
+        ($q$RETURN 1<=1 AS v$q$, '<=[1,1]', 'true', 'boolean'),
+        ($q$RETURN 1>=2 AS v$q$, '>=[1,2]', 'false', 'boolean'),
+        ($q$RETURN TRUE IS TRUE AS v$q$, 'IS_TRUE[TRUE]', 'true', 'boolean'),
+        ($q$RETURN TRUE IS NOT TRUE AS v$q$, 'IS_NOT_TRUE[TRUE]', 'false', 'boolean'),
+        ($q$RETURN FALSE IS FALSE AS v$q$, 'IS_FALSE[FALSE]', 'true', 'boolean'),
+        ($q$RETURN FALSE IS NOT FALSE AS v$q$, 'IS_NOT_FALSE[FALSE]', 'false', 'boolean'),
+        ($q$RETURN UNKNOWN IS UNKNOWN AS v$q$, 'IS_UNKNOWN[UNKNOWN]', 'true', 'boolean'),
+        ($q$RETURN UNKNOWN IS NOT UNKNOWN AS v$q$, 'IS_NOT_UNKNOWN[UNKNOWN]', 'false', 'boolean'),
+        ($q$RETURN 'a' IS NORMALIZED AS v$q$, 'NORMALIZED[NFC,S[61]]', 'true', 'boolean'),
+        ($q$RETURN '\u00e9' IS NFC NORMALIZED AS v$q$, 'NORMALIZED[NFC,S[c3a9]]', 'true', 'boolean'),
+        ($q$RETURN '\u00e9' IS NFD NORMALIZED AS v$q$, 'NORMALIZED[NFD,S[c3a9]]', 'false', 'boolean'),
+        ($q$RETURN '\u00e9' IS NFKC NORMALIZED AS v$q$, 'NORMALIZED[NFKC,S[c3a9]]', 'true', 'boolean'),
+        ($q$RETURN '\u00e9' IS NFKD NORMALIZED AS v$q$, 'NORMALIZED[NFKD,S[c3a9]]', 'false', 'boolean'),
+        ($q$RETURN 'a' IS NOT NORMALIZED AS v$q$, 'NOT[NORMALIZED[NFC,S[61]]]', 'false', 'boolean'),
+        ($q$RETURN '\u00e9' IS NOT NFC NORMALIZED AS v$q$, 'NOT[NORMALIZED[NFC,S[c3a9]]]', 'false', 'boolean'),
+        ($q$RETURN '\u00e9' IS NOT NFD NORMALIZED AS v$q$, 'NOT[NORMALIZED[NFD,S[c3a9]]]', 'true', 'boolean'),
+        ($q$RETURN '\u00e9' IS NOT NFKC NORMALIZED AS v$q$, 'NOT[NORMALIZED[NFKC,S[c3a9]]]', 'false', 'boolean'),
+        ($q$RETURN '\u00e9' IS NOT NFKD NORMALIZED AS v$q$, 'NOT[NORMALIZED[NFKD,S[c3a9]]]', 'true', 'boolean'),
+        ($q$RETURN TRUE OR FALSE AND FALSE AS v$q$, 'OR[TRUE,AND[FALSE,FALSE]]', 'true', 'boolean'),
+        ($q$RETURN (TRUE OR FALSE) AND FALSE AS v$q$, 'AND[(OR[TRUE,FALSE]),FALSE]', 'false', 'boolean'),
+        ($q$RETURN NOT TRUE AND FALSE OR TRUE AS v$q$, 'OR[AND[NOT[TRUE],FALSE],TRUE]', 'true', 'boolean'),
+        ($q$RETURN CHAR_LENGTH('abc') AS v$q$, 'LEN[S[616263]]', '3', 'integer'),
+        ($q$RETURN CHARACTER_LENGTH('') AS v$q$, 'LEN[S[]]', '0', 'integer'),
+        ($q$RETURN 'a'||'b'||'c' AS v$q$, '||[||[S[61],S[62]],S[63]]', 'abc', 'text'),
+        ($q$RETURN 'a'||('b'||'c') AS v$q$, '||[S[61],(||[S[62],S[63]])]', 'abc', 'text'),
+        ($q$RETURN 'a'||'' AS v$q$, '||[S[61],S[]]', 'a', 'text'),
+        ($q$RETURN LEFT('abcd',2) AS v$q$, 'LEFT[S[61626364],2]', 'ab', 'text'),
+        ($q$RETURN RIGHT('abcd',2) AS v$q$, 'RIGHT[S[61626364],2]', 'cd', 'text'),
+        ($q$MATCH (n:S)-[e:R]->(m:T) RETURN n AS v$q$, 'VAR[n]', 'NODE_ID', 'node'),
+        ($q$MATCH (n:S)-[e:R]->(m:T) RETURN e AS v$q$, 'VAR[e]', 'EDGE_ID', 'edge'),
+        ($q$MATCH (n:S)-[e:R]->(m:T) RETURN e.k AS v$q$, 'PROPERTY[e,k]', '11', 'property'),
+        ($q$MATCH (n:S)-[e:R]->(m:T) RETURN CASE n WHEN n THEN TRUE ELSE FALSE END AS v$q$, 'SIMPLE[VAR[n],CASE[=[OPERAND,VAR[n]],TRUE,FALSE]]', 'true', 'boolean'),
+        ($q$MATCH (n:S)-[e:R]->(m:T) RETURN CASE n WHEN m THEN TRUE ELSE FALSE END AS v$q$, 'SIMPLE[VAR[n],CASE[=[OPERAND,VAR[m]],TRUE,FALSE]]', 'false', 'boolean'),
+        ($q$RETURN $`p` AS v$q$, 'P[p]', '7', 'numeric'),
+        ($q$RETURN $"p" AS v$q$, 'P[p]', '7', 'numeric'),
+        ($q$RETURN $`a\u0062` AS v$q$, 'P[ab]', '11', 'numeric'),
+        ($q$RETURN $`p`+$`ab` AS v$q$, '+[P[p],P[ab]]', '18', 'numeric'),
+        ($q$RETURN SESSION_USER AS v$q$, 'USER', 'SESSION_USER', 'text'),
+        ($q$RETURN 1< AS v$q$, NULL, NULL, 'boolean'),
+        ($q$RETURN 1< =2 AS v$q$, NULL, NULL, 'boolean'),
+        ($q$RETURN TRUE IS NOT AS v$q$, NULL, NULL, 'boolean'),
+        ($q$RETURN 'a' IS NFC AS v$q$, NULL, NULL, 'boolean'),
+        ($q$RETURN CHAR_LENGTH() AS v$q$, NULL, NULL, 'numeric'),
+        ($q$RETURN LEFT('abc') AS v$q$, NULL, NULL, 'text'),
+        ($q$RETURN 'a'|| AS v$q$, NULL, NULL, 'text'),
+        ($q$RETURN CHAR_LENGTH('a',1) AS v$q$, NULL, NULL, 'numeric')
+    ) AS cases(src, ast, expected, carrier)
+    LOOP
+        BEGIN
+            shape := pg_temp.expression_syntax(item.src);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            shape := NULL;
+        END;
+        ASSERT shape IS NOT DISTINCT FROM item.ast, item.src || ': ' || coalesce(shape,'rejected');
+        ok := true;
+        BEGIN
+            CASE item.carrier
+                WHEN 'boolean' THEN SELECT v::text INTO STRICT actual FROM gql.request(item.src,args) t(v boolean);
+                WHEN 'integer' THEN SELECT v::text INTO STRICT actual FROM gql.request(item.src,args) t(v integer);
+                WHEN 'numeric' THEN SELECT v::text INTO STRICT actual FROM gql.request(item.src,args) t(v numeric);
+                WHEN 'text' THEN SELECT v INTO STRICT actual FROM gql.request(item.src,args) t(v text);
+                WHEN 'node' THEN SELECT (v).id::text INTO STRICT actual FROM gql.request(item.src,args) t(v gql.typed_node_value);
+                WHEN 'edge' THEN SELECT (v).id::text INTO STRICT actual FROM gql.request(item.src,args) t(v gql.typed_edge_value);
+                WHEN 'property' THEN SELECT (gql.unpack_numeric_scalar(v)).exact::text INTO STRICT actual
+                    FROM gql.request(item.src,args) t(v gql.property_scalar);
+            END CASE;
+            CASE item.expected
+                WHEN 'NODE_ID' THEN SELECT id::text INTO STRICT wanted FROM syntax_evidence.nodes WHERE 'S'=ANY(labels);
+                WHEN 'EDGE_ID' THEN SELECT id::text INTO STRICT wanted FROM syntax_evidence.edges;
+                WHEN 'SESSION_USER' THEN wanted := SESSION_USER::text;
+                ELSE wanted := item.expected;
+            END CASE;
+            ASSERT item.ast IS NOT NULL AND actual IS NOT DISTINCT FROM wanted,
+                item.src || ': public=' || coalesce(actual,'NULL') || ', expected=' || coalesce(wanted,'NULL');
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ok := false;
+            ASSERT item.ast IS NULL, item.src || ': unexpected public rejection: ' || SQLERRM;
+        END;
+        IF ok THEN
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
+        END IF;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, ast)
+            VALUES ('expression',item.src,item.ast IS NOT NULL,ok,shape);
+    END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH bag');
+    PERFORM gql.request('DROP GRAPH syntax_evidence');
+END $expression_derivation$;
+
+CREATE FUNCTION pg_temp.catalog_syntax(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_catalog_syntax' LANGUAGE C STRICT;
+
+DO $catalog_derivation$
+DECLARE
+    item record;
+    shape text;
+    ok boolean;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ($q$CREATE GRAPH syntax_target ANY$q$, 'CREATE[syntax_target,0,0]', true),
+        ($q$CREATE PROPERTY GRAPH syntax_target ANY GRAPH$q$, 'CREATE[syntax_target,0,0]', true),
+        ($q$CREATE GRAPH syntax_target TYPED ANY PROPERTY GRAPH$q$, 'CREATE[syntax_target,0,0]', true),
+        ($q$CREATE GRAPH syntax_target :: ANY$q$, 'CREATE[syntax_target,0,0]', true),
+        ($q$CREATE OR REPLACE GRAPH syntax_target ANY$q$, 'CREATE[syntax_target,0,1]', true),
+        ($q$CREATE OR REPLACE PROPERTY GRAPH syntax_target TYPED ANY GRAPH$q$, 'CREATE[syntax_target,0,1]', true),
+        ($q$CREATE GRAPH CURRENT_SCHEMA/syntax_target ANY$q$, 'CREATE[syntax_target,0,0]', true),
+        ($q$CREATE GRAPH HOME_SCHEMA/syntax_target ANY$q$, 'CREATE[syntax_target,0,0]', true),
+        ($q$CREATE GRAPH ./syntax_target ANY$q$, 'CREATE[syntax_target,0,0]', true),
+        ($q$CREATE GRAPH `syntax_target` ANY$q$, 'CREATE[syntax_target,0,0]', true),
+        ($q$DROP GRAPH syntax_target$q$, 'DROP[syntax_target,0,0]', false),
+        ($q$DROP PROPERTY GRAPH /syntax_target$q$, 'DROP[syntax_target,0,0]', false),
+        ($q$CREATE GRAPH syntax_target ANY DROP GRAPH syntax_target CREATE GRAPH syntax_target :: ANY$q$, 'CREATE[syntax_target,0,0] DROP[syntax_target,0,0] CREATE[syntax_target,0,0]', true),
+        ($q$CREATE GRAPH syntax_target$q$, NULL, false),
+        ($q$CREATE PROPERTY syntax_target ANY$q$, NULL, false),
+        ($q$CREATE GRAPH syntax_target ANY GRAPH GRAPH$q$, NULL, false),
+        ($q$DROP GRAPH syntax_target ANY$q$, NULL, false),
+        ($q$CREATE GRAPH syntax_target ANY DROP GRAPH$q$, NULL, false)
+    ) AS cases(src, ast, present)
+    LOOP
+        IF item.src LIKE 'DROP %' THEN
+            PERFORM gql.request('CREATE GRAPH syntax_target ANY');
+        END IF;
+        BEGIN
+            shape := pg_temp.catalog_syntax(item.src);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            shape := NULL;
+        END;
+        ASSERT shape IS NOT DISTINCT FROM item.ast, item.src || ': ' || coalesce(shape,'rejected');
+        ok := true;
+        BEGIN
+            PERFORM gql.request(item.src);
+            ASSERT item.ast IS NOT NULL, item.src;
+            ASSERT (to_regnamespace('syntax_target') IS NOT NULL)=item.present, item.src;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ok := false;
+            ASSERT item.ast IS NULL, item.src;
+        END;
+        IF ok THEN
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src) WHERE feature_id NOT IN ('GC04','GG01')), item.src;
+        END IF;
+        IF to_regnamespace('syntax_target') IS NOT NULL THEN
+            PERFORM gql.request('DROP GRAPH syntax_target');
+        END IF;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, ast)
+            VALUES ('catalog',item.src,item.ast IS NOT NULL,ok,shape);
+    END LOOP;
+END $catalog_derivation$;
+
 CREATE FUNCTION pg_temp.sort_syntax(text) RETURNS text
 AS '$libdir/pg_gql', 'pg_gql_test_sort_syntax' LANGUAGE C STRICT;
 
@@ -4411,7 +4579,7 @@ BEGIN
         UPDATE derivation_evidence SET lexemes = spans
             WHERE corpus = item.corpus AND source = item.source;
     END LOOP;
-    ASSERT (SELECT count(*) = 230 FROM derivation_evidence);
+    ASSERT (SELECT count(*) = 298 FROM derivation_evidence);
 END $derivation_tokens$;
 
 \if :{?derivation_evidence}

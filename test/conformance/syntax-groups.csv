@@ -1,0 +1,14 @@
+group,productions,parser,condition
+catalog-open,54 55 56 59 60 64 298 360 610 611 725,parse_graph_ddls/parse_create_graph/parse_graph_name,Written open-graph create/drop and type-marker choices; no graph source or named constraint type
+catalog-root,289 290 292 293 306,parse_root_catalog_parent,Only root and predefined-root spellings are available with IL020=0; other alternatives remain constrained
+catalog-directory,294 295 296 606 608 609 728,parse_root_catalog_parent,Directory steps and non-root schema/object chains cannot identify an available parent with IL020=0; grammar derivability is not catalog validity
+catalog-generated,301 612,parse_graph_type_name,Required for the implicit open-graph type name; explicit named graph types require excluded features and the implicit construction is not written syntax
+type-descriptors,359 361 362 363 368 369 370 371 373 377,parse_bounded_type,Required property-type semantics do not make explicit CAST/declaration/type-predicate parents mandatory; GA05/GA06 and other optional parent contexts stay separate
+reference-context,234 445 449,parse_scalar_expr,CASE element operand and typed node/edge results establish selected reference contexts; other predicates and implicit YIELD are separate consumers
+parameter,459 460 621 707 710 715 790,lex_parameter/parse_value,Delimited scalar parameters are witnessed; unquoted extended identifiers still require external XID_Continue conditions
+predicate,428 429 519 729 730 738 739 742 794 799,parse_scalar_expr/parse_normalized_suffix,Comparison/truth/normalization spellings and selected Boolean precedence; not all operands or Unicode normalization conditions
+string-function,527 528 531 554 560 724,parse_scalar_expr,Minimum character length and LEFT/RIGHT/concatenation; other numeric-function and length alternatives require excluded features
+external-root,605 622 628 662 708 757 758 772,lex_parameter/lex_number/skip_separators,No required written parent or only a lexical/prose entry; an unrelated expression must not stand in for the missing root derivation
+token-repertoire,704 705 716 717 718 719 721 755 756 759 763 764 765 766 767 773 774 775 776 783 784,next_token/skip_separators,Program-chart atomic tokens do not derive the full token/separator/repertoire grammar; keyword classes and comment/whitespace prose remain separate obligations
+unicode-external,712 713 782 814,identifier_width/number_digit_width,External Unicode/XID/Nd/language-character predicates require version-matched data and prose; bounded ASCII observations are not complete proofs
+feature-token-arms,720 723 731 732 734 735 736 737 741 743 745 746 747 748 749 750 751 752 753 789 797 801 804 808 811,next_token,Required lexical parents include these arms; inspect the reported excluded written parent contexts for path/set/list/no-escape/wildcard/implication conditions rather than inferring mandatory statements from token recognition

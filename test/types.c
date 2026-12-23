@@ -1252,6 +1252,140 @@ pg_gql_test_character_syntax(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
 }
 
+static void append_expression_syntax(StringInfo shape, const GqlScalarExpr *expr);
+
+static void
+append_expression_reference(StringInfo shape, const GqlExpr *expr)
+{
+	VERIFY(expr);
+	if (expr->kind == GQL_EXPR_COMPOUND)
+		append_expression_syntax(shape, expr->compound);
+	else if (expr->kind == GQL_EXPR_VARIABLE)
+		appendStringInfo(shape, "VAR[%s]", expr->variable);
+	else
+	{
+		VERIFY(expr->kind == GQL_EXPR_PROPERTY);
+		appendStringInfo(shape, "PROPERTY[%s,%s]", expr->variable, expr->property);
+	}
+}
+
+static void
+append_expression_syntax(StringInfo shape, const GqlScalarExpr *expr)
+{
+	const char *op = NULL;
+	static const char *comparisons[] = {
+		"=", "<>", "<", "<=", ">", ">=", "IS_NULL", "IS_NOT_NULL",
+		"IS_TRUE", "IS_NOT_TRUE", "IS_FALSE", "IS_NOT_FALSE",
+		"IS_UNKNOWN", "IS_NOT_UNKNOWN", "BOOLEAN"
+	};
+
+	check_stack_depth();
+	VERIFY(expr);
+	if (expr->nested_value_expression)
+		appendStringInfoChar(shape, '(');
+	switch (expr->kind)
+	{
+		case GQL_SCALAR_LITERAL:
+			if (expr->value.parameter)
+				appendStringInfo(shape, "P[%s]", expr->value.parameter);
+			else if (expr->value.session_user)
+				appendStringInfoString(shape, "USER");
+			else if (expr->value.boolean_null)
+				appendStringInfoString(shape, "UNKNOWN");
+			else
+			{
+				JsonbValue	value;
+
+				VERIFY(expr->value.literal && JsonbExtractScalar(&expr->value.literal->root, &value));
+				if (value.type == jbvString)
+				{
+					appendStringInfoString(shape, "S[");
+					for (int i = 0; i < value.val.string.len; i++)
+						appendStringInfo(shape, "%02x", (unsigned char) value.val.string.val[i]);
+					appendStringInfoChar(shape, ']');
+				}
+				else if (value.type == jbvBool)
+					appendStringInfoString(shape, value.val.boolean ? "TRUE" : "FALSE");
+				else
+				{
+					VERIFY(value.type == jbvNumeric);
+					appendStringInfoString(shape, DatumGetCString(
+										   DirectFunctionCall1(numeric_out, NumericGetDatum(value.val.numeric))));
+				}
+			}
+			break;
+		case GQL_SCALAR_REFERENCE:
+			append_expression_reference(shape, expr->reference);
+			break;
+		case GQL_SCALAR_NORMALIZED:
+			appendStringInfo(shape, "NORMALIZED[%s,", gql_normal_form_name(expr->normal_form));
+			append_expression_syntax(shape, expr->left);
+			appendStringInfoChar(shape, ']');
+			break;
+		case GQL_SCALAR_CASE_OPERAND:
+			appendStringInfoString(shape, "OPERAND");
+			break;
+		case GQL_SCALAR_SIMPLE_CASE:
+			op = "SIMPLE";
+			break;
+		case GQL_SCALAR_CASE:
+			VERIFY(!expr->continues_conditional && expr->otherwise);
+			appendStringInfoString(shape, "CASE[");
+			append_expression_syntax(shape, expr->left);
+			appendStringInfoChar(shape, ',');
+			append_expression_syntax(shape, expr->right);
+			appendStringInfoChar(shape, ',');
+			append_expression_syntax(shape, expr->otherwise);
+			appendStringInfoChar(shape, ']');
+			break;
+		case GQL_SCALAR_CHAR_LENGTH: op = "LEN"; break;
+		case GQL_SCALAR_LEFT: op = "LEFT"; break;
+		case GQL_SCALAR_RIGHT: op = "RIGHT"; break;
+		case GQL_SCALAR_CONCAT: op = "||"; break;
+		case GQL_SCALAR_NOT: op = "NOT"; break;
+		case GQL_SCALAR_AND: op = "AND"; break;
+		case GQL_SCALAR_OR: op = "OR"; break;
+		case GQL_SCALAR_ADD: op = expr->left ? "+" : "u+"; break;
+		case GQL_SCALAR_SUBTRACT: op = expr->left ? "-" : "u-"; break;
+		case GQL_SCALAR_COMPARE:
+		case GQL_SCALAR_IS_TEST:
+			VERIFY(expr->comparison >= GQL_COMPARE_EQ && expr->comparison <= GQL_COMPARE_BOOLEAN);
+			op = comparisons[expr->comparison];
+			break;
+		default:
+			elog(ERROR, "unexpected expression in bounded GQL syntax test");
+	}
+	if (op)
+	{
+		const GqlScalarExpr *first = expr->left ? expr->left : expr->right;
+
+		appendStringInfo(shape, "%s[", op);
+		append_expression_syntax(shape, first);
+		if (expr->left && expr->right)
+		{
+			appendStringInfoChar(shape, ',');
+			append_expression_syntax(shape, expr->right);
+		}
+		appendStringInfoChar(shape, ']');
+	}
+	if (expr->nested_value_expression)
+		appendStringInfoChar(shape, ')');
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_expression_syntax);
+
+Datum
+pg_gql_test_expression_syntax(PG_FUNCTION_ARGS)
+{
+	const GqlQuery *query = parse_test_request(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	StringInfoData shape;
+
+	VERIFY(list_length(query->projections) == 1);
+	initStringInfo(&shape);
+	append_expression_reference(&shape, linitial(query->projections));
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_sort_syntax);
 
 Datum

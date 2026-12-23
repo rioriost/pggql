@@ -1061,6 +1061,9 @@ pg_gql_test_literal_tokens(PG_FUNCTION_ARGS)
 			case TOKEN_DELIMITED_IDENTIFIER:
 				kind = "delimited-identifier";
 				break;
+			case TOKEN_PARAMETER:
+				kind = "parameter";
+				break;
 			case '+':
 				kind = "plus";
 				break;
@@ -1082,6 +1085,13 @@ pg_gql_test_literal_tokens(PG_FUNCTION_ARGS)
 			case '&':
 			case '|':
 			case '!':
+			case '<':
+			case '>':
+			case TOKEN_NOT_EQUAL:
+			case TOKEN_LESS_EQUAL:
+			case TOKEN_GREATER_EQUAL:
+			case TOKEN_CONCAT:
+			case TOKEN_TYPED:
 			case TOKEN_LEFT_ARROW_BRACKET:
 			case TOKEN_BRACKET_RIGHT_ARROW:
 			case TOKEN_MINUS_BRACKET:
@@ -18396,6 +18406,30 @@ List *
 gql_parse_graph_ddl_sequence(const char *source)
 {
 	return parse_graph_ddls(source, true, NULL, false, NULL);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_catalog_syntax);
+
+Datum
+pg_gql_test_catalog_syntax(PG_FUNCTION_ARGS)
+{
+	List	   *statements = parse_graph_ddls(text_to_cstring(PG_GETARG_TEXT_PP(0)),
+											 true, NULL, true, NULL);
+	ListCell   *cell;
+	StringInfoData shape;
+
+	initStringInfo(&shape);
+	foreach(cell, statements)
+	{
+		const GqlGraphDdl *ddl = lfirst(cell);
+
+		if (ddl->kind != GQL_CREATE_OPEN_GRAPH && ddl->kind != GQL_DROP_GRAPH)
+			elog(ERROR, "unexpected statement in bounded GQL catalog syntax test");
+		appendStringInfo(&shape, "%s%s[%s,%d,%d]", shape.len ? " " : "",
+						 ddl->kind == GQL_CREATE_OPEN_GRAPH ? "CREATE" : "DROP",
+						 ddl->name, ddl->conditional, ddl->replace);
+	}
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
 }
 
 static void
