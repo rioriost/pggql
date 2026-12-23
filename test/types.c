@@ -4966,6 +4966,84 @@ check_unit_result_type_names(void)
 	VERIFY(!isnull && DatumGetBool(result));
 }
 
+/* §§4.12.1 and 4.12.3. The product can carry nonzero fractional
+ * digits beyond the quotient's declared scale. */
+static void
+check_unit_numeric_membership(void)
+{
+	static const char sql[] =
+		"WITH r AS MATERIALIZED ("
+		" SELECT * FROM gql.request($1) AS x(q numeric, p numeric, w numeric, f float8)"
+		"), frames AS ("
+		" SELECT frame, expected FROM r CROSS JOIN LATERAL (VALUES"
+		" (gql.pack_exact_scalar(q), ARRAY[false,false,true,true,false]),"
+		" (gql.pack_exact_scalar(pg_catalog.round(q, 2000)), ARRAY[false,false,true,true,false]),"
+		" (gql.pack_exact_scalar(p), ARRAY[false,false,false,true,false]),"
+		" (gql.pack_exact_scalar(-p), ARRAY[false,false,false,true,false]),"
+		" (gql.pack_exact_scalar(w), ARRAY[false,false,false,true,false]),"
+		" (gql.pack_exact_scalar(('0.' || pg_catalog.repeat('0',2000) || '1')::numeric),"
+		"  ARRAY[false,false,false,false,false]),"
+		" (gql.pack_exact_scalar(-2147483648::numeric), ARRAY[true,true,true,true,false]),"
+		" (gql.pack_exact_scalar(2147483647::numeric), ARRAY[true,true,true,true,false]),"
+		" (gql.pack_exact_scalar(-2147483649::numeric), ARRAY[false,true,true,true,false]),"
+		" (gql.pack_exact_scalar(2147483648::numeric), ARRAY[false,true,true,true,false]),"
+		" (gql.pack_exact_scalar(-9223372036854775809::numeric), ARRAY[false,false,true,true,false]),"
+		" (gql.pack_exact_scalar(9223372036854775808::numeric), ARRAY[false,false,true,true,false]),"
+		" (gql.pack_exact_scalar(1::numeric), ARRAY[true,true,true,true,false]),"
+		" (gql.pack_property_scalar(f), ARRAY[false,false,false,false,true])"
+		" ) AS samples(frame, expected)"
+		") SELECT q = ('0.' || pg_catalog.repeat('0',999) || '1')::numeric"
+		" AND p = ('0.' || pg_catalog.repeat('0',1000) || '5')::numeric"
+		" AND w = ('0.' || pg_catalog.repeat('0',1999) || '1')::numeric AND f = 1::float8"
+		" AND (SELECT bool_and(ARRAY[gql._scalar_is_typed(frame,$2,$3),"
+		" gql._scalar_is_typed(frame,$4,$5), gql._scalar_is_typed(frame,$6,$7),"
+		" gql._scalar_is_typed(frame,$8,$9), gql._scalar_is_typed(frame,$10,$11)] = expected)"
+		" FROM frames) FROM r";
+	const char *denominator = psprintf("1%0*d", GQL_EXACT_QUOTIENT_SCALE, 0);
+	const char *source = psprintf(
+		"RETURN CASE WHEN TRUE THEN 1/%s END AS q,"
+		" CASE WHEN TRUE THEN (1/%s)*(1/2) END AS p,"
+		" CASE WHEN TRUE THEN (1/%s)*(1/%s) END AS w, 1e0 AS f",
+		denominator, denominator, denominator, denominator);
+	GqlQuery   *query = working_query(source);
+	GqlQuery   *integers = working_query("RETURN CHAR_LENGTH('x') AS i, COUNT(*) AS c");
+	const GqlValueType *integer = checked_result_field(integers, "i", GQL_TYPED_DEC, true, 0);
+	const GqlValueType *count = checked_result_field(integers, "c", GQL_TYPED_DEC, false, 0);
+	const GqlValueType *narrow = checked_result_field(query, "q", GQL_TYPED_DEC, true, 1000);
+	const GqlValueType *wide = checked_result_field(query, "p", GQL_TYPED_DEC, true, 2000);
+	const GqlValueType *boundary = checked_result_field(query, "w", GQL_TYPED_DEC, true, 2000);
+	const GqlValueType *approx = checked_result_field(query, "f", GQL_TYPED_FLOAT, false, 10);
+	GqlValueType membership_types[] = {*integer, *count, *narrow, *wide, *approx};
+	GqlNumericDescriptor q;
+	GqlNumericDescriptor p;
+	Oid			types[] = {TEXTOID, INT4OID, INT4ARRAYOID, INT4OID, INT4ARRAYOID, INT4OID,
+		INT4ARRAYOID, INT4OID, INT4ARRAYOID, INT4OID, INT4ARRAYOID};
+	Datum		args[lengthof(types)] = {CStringGetTextDatum(source)};
+	Datum		result;
+	bool		isnull;
+
+	VERIFY(gql_numeric_descriptor(narrow, &q) && q.radix == 10 && q.precision == 132072);
+	VERIFY(gql_numeric_descriptor(wide, &p) && p.radix == 10 && p.precision == 133072);
+	VERIFY(!gql_type_precedence(wide, boundary));
+	VERIFY(gql_store_candidate(narrow, wide) && gql_store_candidate(wide, narrow));
+	VERIFY(gql_store_candidate(narrow, approx) && gql_store_candidate(approx, narrow));
+	VERIFY(gql_types_compatible(narrow, wide) && !gql_types_compatible(narrow, approx));
+	for (int i = 0; i < lengthof(membership_types); i++)
+	{
+		const GqlTypeTest *test = gql_compile_type_test(&membership_types[i]);
+
+		VERIFY(test->not_null == !membership_types[i].nullable);
+		args[1 + 2 * i] = Int32GetDatum(test->mask);
+		args[2 + 2 * i] = PointerGetDatum(scalar_type_test_limits(test));
+	}
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1)", 1, types, args,
+							 NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, lengthof(types), types, args, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 /* §§4.16.5.1 and 22.19. The declared scale of a product belongs to
  * each choice even when the selected value comes from an integer arm. */
 static void
@@ -5078,6 +5156,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_unit_scalar_row();
 	check_numeric_result_type_names();
 	check_unit_result_type_names();
+	check_unit_numeric_membership();
 	check_approximate_type_names();
 	check_exact_choice_product_scales();
 	check_parameter_sites();
