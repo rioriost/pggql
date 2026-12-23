@@ -504,5 +504,204 @@ is(scalar @count_warnings, 18, 'each NULL operand emits one warning per binding'
 is(scalar @count_details, 18, 'each NULL warning retains its request detail')
     or diag($count_err);
 
+is($node->safe_psql('postgres', $owner . q{
+    SELECT gql.request('CREATE GRAPH wide_extrema_status ANY');
+    SELECT gql.request('SESSION SET GRAPH wide_extrema_status');
+    SELECT gql.request('INSERT (:One),(:Many),(:Many)');
+    SET plpgsql.check_asserts = on;
+    DO $$
+    DECLARE
+        p text;
+        q text;
+        label text;
+        fn text;
+        quant text;
+        n integer;
+        actual integer;
+        nonnull integer;
+        expected integer;
+        expected_value boolean;
+        all_expected boolean;
+        details text;
+    BEGIN
+        FOR n IN 16..17 LOOP
+            p := '((1/3)'||repeat('*(1/3)',n-1)||')';
+            FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+                FOREACH label IN ARRAY ARRAY['One','Many','Empty'] LOOP
+                    expected := CASE label WHEN 'One' THEN 1 WHEN 'Many' THEN 2 ELSE 0 END;
+                    FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                        FOR q,expected_value IN SELECT * FROM (VALUES
+                            ('MATCH (:'||label||') RETURN '||fn||'('||quant||p||')='||p||' AS v',true),
+                            ('MATCH (:'||label||') RETURN '||p||'='||fn||'('||quant||p||') AS v',true),
+                            ('MATCH (:'||label||') RETURN '||fn||'('||quant||p||')=MAX('||p||') AS v',true),
+                            ('MATCH (:'||label||') RETURN '||fn||'('||quant||p||')>0 AS v',true),
+                            ('MATCH (:'||label||') RETURN 0<'||fn||'('||quant||p||') AS v',true),
+                            ('MATCH (:'||label||') RETURN '||fn||'('||quant||p||')<0 AS v',false)
+                        ) AS forms(source,value) LOOP
+                            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                                NOT EXISTS (SELECT FROM gql.flag(q,'wide_extrema_status')),q;
+                            SELECT count(*),count(v),
+                                coalesce(bool_and(v IS NOT DISTINCT FROM expected_value),true)
+                                INTO actual,nonnull,all_expected FROM gql.request(q) AS t(v boolean);
+                            ASSERT actual=expected AND nonnull=expected AND all_expected,q;
+                        END LOOP;
+                        q := 'MATCH (:'||label||') RETURN '||fn||'('||quant||p||'/('||p||'-'||p||'))>0 AS v';
+                        BEGIN
+                            PERFORM FROM gql.request(q) AS t(v boolean);
+                            ASSERT expected=0,q;
+                        EXCEPTION WHEN division_by_zero THEN
+                            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                            ASSERT expected>0 AND
+                                details='Status: error: data exception - division by zero',q;
+                        END;
+                        q := 'MATCH (:'||label||') RETURN '||fn||'('||quant||p||'/('||p||'-'||p||')*NULL)=0 AS v';
+                        SELECT count(*),coalesce(bool_and(v IS NULL),true) INTO actual,all_expected
+                            FROM gql.request(q) AS t(v boolean);
+                        ASSERT actual=expected AND all_expected,q;
+                        q := 'MATCH (:'||label||') RETURN '||fn||'('||quant||'('||p||'/('||p||'-'||p||'))*NULL)=0 AS v';
+                        BEGIN
+                            PERFORM FROM gql.request(q) AS t(v boolean);
+                            ASSERT expected=0,q;
+                        EXCEPTION WHEN division_by_zero THEN
+                            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                            ASSERT expected>0 AND
+                                details='Status: error: data exception - division by zero',q;
+                        END;
+                    END LOOP;
+                END LOOP;
+                FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                    q := 'MATCH (:One) RETURN '||fn||'('||quant||p||') AS v';
+                    BEGIN
+                        SELECT count(*),count(v),coalesce(bool_and(v>0 AND scale(v)=1000*n),true)
+                            INTO actual,nonnull,all_expected FROM gql.request(q) AS t(v numeric);
+                        ASSERT n=16 AND actual=1 AND nonnull=1 AND all_expected,q;
+                    EXCEPTION WHEN numeric_value_out_of_range THEN
+                        GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                        ASSERT n=17 AND
+                            details='Status: error: data exception - numeric value out of range',q;
+                    END;
+                END LOOP;
+                q := 'MATCH (:One) RETURN '||fn||'(DISTINCT '||p||')>0 AS v';
+                SELECT count(*),count(v),coalesce(bool_and(v IS TRUE),true)
+                    INTO actual,nonnull,all_expected FROM gql.request(q) AS t(v boolean);
+                ASSERT actual=1 AND nonnull=1 AND all_expected,q;
+            END LOOP;
+        END LOOP;
+        FOREACH label IN ARRAY ARRAY['One','Many','Empty'] LOOP
+            expected := CASE label WHEN 'One' THEN 1 WHEN 'Many' THEN 2 ELSE 0 END;
+            q := 'MATCH (:'||label||') RETURN COUNT(DISTINCT COALESCE('||p||','||p||
+                ')) AS c, MIN(DISTINCT '||p||')='||p||' AS lo, MAX('||p||')>0 AS hi';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'wide_extrema_status')),q;
+            SELECT count(*),coalesce(bool_and(c=1 AND lo IS TRUE AND hi IS TRUE),true)
+                INTO actual,all_expected FROM gql.request(q) AS t(c bigint,lo boolean,hi boolean);
+            ASSERT actual=expected AND all_expected,q;
+            q := 'MATCH (:'||label||') RETURN MAX('||p||')>0 AS hi, MIN(DISTINCT '||
+                p||')='||p||' AS lo, COUNT(DISTINCT COALESCE('||p||','||p||')) AS c';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'wide_extrema_status')),q;
+            SELECT count(*),coalesce(bool_and(c=1 AND lo IS TRUE AND hi IS TRUE),true)
+                INTO actual,all_expected FROM gql.request(q) AS t(hi boolean,lo boolean,c bigint);
+            ASSERT actual=expected AND all_expected,q;
+        END LOOP;
+    END $$;
+    SELECT 'unit extrema checked';
+}), 'unit extrema checked', 'unit MIN and MAX compare closed exact values without early numeric output');
+
+my ($extrema_rc, $extrema_out, $extrema_err) = $node->psql('postgres', $owner . q{
+    SELECT gql.request('SESSION SET GRAPH wide_extrema_status');
+    SET client_min_messages = warning;
+    SET plpgsql.check_asserts = on;
+    \set VERBOSITY verbose
+    DO $$
+    DECLARE
+        p text := '((1/3)'||repeat('*(1/3)',16)||')';
+        q text;
+        label text;
+        fn text;
+        quant text;
+        lhs boolean;
+        expected integer;
+        actual integer;
+        all_null boolean;
+    BEGIN
+        FOREACH label IN ARRAY ARRAY['One','Many','Empty'] LOOP
+            expected := CASE label WHEN 'One' THEN 1 WHEN 'Many' THEN 2 ELSE 0 END;
+            FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+                FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                    FOREACH lhs IN ARRAY ARRAY[true,false] LOOP
+                        q := 'MATCH (:'||label||') RETURN '||
+                            CASE WHEN lhs THEN fn||'('||quant||'('||p||'*NULL))=0'
+                                 ELSE '0='||fn||'('||quant||'('||p||'*NULL))' END||' AS v';
+                        RAISE INFO 'unit extrema NULL expected=%',expected;
+                        SELECT count(*),coalesce(bool_and(v IS NULL),true) INTO actual,all_null
+                            FROM gql.request(q) AS t(v boolean);
+                        ASSERT actual=expected AND all_null,q;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END $$;
+});
+my @extrema_warnings = ($extrema_err =~ /WARNING:\s+01G11: null value eliminated in GQL set function/g);
+my @extrema_details = ($extrema_err =~ /DETAIL:\s+Status: warn: null value eliminated in set function/g);
+my @extrema_case_counts;
+while ($extrema_err =~ /INFO:\s+00000: unit extrema NULL expected=(\d+)\n(.*?)(?=INFO:\s+00000: unit extrema NULL expected=|\z)/sg)
+{
+    my ($expected, $messages) = ($1, $2);
+    my @warnings = ($messages =~ /WARNING:\s+01G11: null value eliminated in GQL set function/g);
+    my @details = ($messages =~ /DETAIL:\s+Status: warn: null value eliminated in set function/g);
+    push @extrema_case_counts, [$expected, scalar @warnings, scalar @details];
+}
+my @expected_extrema_counts = map { [$_,$_,$_] } ((1) x 12, (2) x 12, (0) x 12);
+is_deeply([$extrema_rc, scalar @extrema_warnings, scalar @extrema_details, \@extrema_case_counts],
+    [0,36,36,\@expected_extrema_counts],
+    'each unit extrema NULL emits one warning and detail per binding') or diag($extrema_err);
+
+is($node->safe_psql('postgres', q{
+    SELECT gql.request('SESSION SET GRAPH wide_extrema_status');
+    BEGIN;
+    CREATE TEMP TABLE exact_calls (v integer);
+    CREATE FUNCTION pg_temp.orig_multiply(bytea,bytea) RETURNS bytea
+        AS '$libdir/pg_gql','pg_gql_wide_exact_multiply'
+        LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+    CREATE OR REPLACE FUNCTION gql._wide_exact_multiply(bytea,bytea) RETURNS bytea
+        LANGUAGE plpgsql VOLATILE STRICT AS $$
+        BEGIN
+            INSERT INTO pg_temp.exact_calls VALUES (1);
+            RETURN pg_temp.orig_multiply($1,$2);
+        END $$;
+    SET plpgsql.check_asserts = on;
+    DO $$
+    DECLARE
+        p text := '((1/3)'||repeat('*(1/3)',16)||')';
+        q text;
+        label text;
+        fn text;
+        quant text;
+        actual integer;
+        nonnull integer;
+        expected integer;
+        calls integer;
+        all_true boolean;
+    BEGIN
+        FOREACH label IN ARRAY ARRAY['One','Many','Empty'] LOOP
+            expected := CASE label WHEN 'One' THEN 1 WHEN 'Many' THEN 2 ELSE 0 END;
+            FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+                FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                    DELETE FROM pg_temp.exact_calls;
+                    q := 'MATCH (:'||label||') RETURN '||fn||'('||quant||p||')>0 AS v';
+                    SELECT count(*),count(v),coalesce(bool_and(v IS TRUE),true) INTO actual,nonnull,all_true
+                        FROM gql.request(q) AS t(v boolean);
+                    SELECT count(*) INTO calls FROM pg_temp.exact_calls;
+                    ASSERT actual=expected AND nonnull=expected AND all_true AND calls=16*expected,q;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END $$;
+    ROLLBACK;
+    SELECT 'evaluations checked';
+}), 'evaluations checked', 'each unit extrema operand is evaluated once per binding');
+
 $node->stop;
 done_testing();

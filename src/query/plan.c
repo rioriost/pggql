@@ -30354,7 +30354,10 @@ emit_wide_exact_arithmetic(StringInfo sql, const GqlScalarExpr *expr,
 
 	/* Preserve each parenthesized arithmetic scope's primary/null guard. */
 	initStringInfo(&inputs.sql);
-	appendStringInfoString(sql, "(SELECT CASE WHEN numeric_guard.ready THEN ");
+	appendStringInfoString(sql, "(SELECT CASE WHEN numeric_guard.ready");
+	if (source && source->exact_row_guard)
+		appendStringInfo(sql, " AND %s", source->exact_row_guard);
+	appendStringInfoString(sql, " THEN ");
 	emit_wide_exact_body(sql, expr, source, conditional, &inputs);
 	emit_arithmetic_guard_end(sql, &inputs, true);
 	pfree(inputs.sql.data);
@@ -30435,6 +30438,71 @@ emit_wide_exact_comparison_operand(StringInfo sql, const GqlScalarExpr *expr,
 		emit_scalar_cast(sql, expr, source, conditional, NUMERICOID);
 		appendStringInfoChar(sql, ')');
 	}
+}
+
+static bool
+unit_extremum_plain_arithmetic(const GqlScalarExpr *expr)
+{
+	if (!expr)
+		return true;
+	check_stack_depth();
+	if (is_choice(expr) || expr->kind == GQL_SCALAR_NULLIF ||
+		expr->kind == GQL_SCALAR_NUMERIC_FUNC)
+		return false;
+	return unit_extremum_plain_arithmetic(expr->left) &&
+		unit_extremum_plain_arithmetic(expr->right) &&
+		unit_extremum_plain_arithmetic(expr->otherwise);
+}
+
+static bool
+wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	const GqlQueryPlan *plan;
+	const GqlExpr *ref;
+	const GqlExpr *operand;
+	GqlScalarSource input;
+
+	if (!expr || expr->kind != GQL_SCALAR_REFERENCE || !source ||
+		!(plan = source->staged_result_plan) || !plan->request_semantics ||
+		!plan->unit_return_aggregates || plan->grouped_result ||
+		plan->insert || plan->mutation_limit_arg || plan->table_binding_rows)
+		return false;
+	ref = expr->reference;
+	if (!ref || !gql_is_vertical_aggregate(ref) || !ref->unit_extremum ||
+		(ref->aggregate != GQL_AGG_MIN && ref->aggregate != GQL_AGG_MAX) ||
+		!ref->staged_scalar_input ||
+		ref->staged_input_sql || ref->unit_sort_aggregate || ref->order_key ||
+		ref->sort_repeats || ref->checked_distinct ||
+		!(operand = ref->operand) || operand->kind != GQL_EXPR_COMPOUND ||
+		!operand->row_scalar || !operand->compound || operand->type != NUMERICOID ||
+		operand->scalar_program || operand->wide_result_sql || operand->constructor_row_sensitive ||
+		!unit_extremum_plain_arithmetic(operand->compound))
+		return false;
+	/* DISTINCT cannot remove a duplicate from this admitted unit-table operand. */
+	input = (GqlScalarSource) {.row_inputs = "i.c1", .has_framed_inputs = operand->has_framed_inputs};
+	return wide_exact_arithmetic(operand->compound, &input);
+}
+
+static void
+emit_wide_unit_extremum(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	const GqlExpr *ref = expr->reference;
+	const GqlExpr *operand = ref->operand;
+	GqlScalarSource input = {.row_inputs = psprintf("i.c%d", expr->argument),
+		.has_framed_inputs = operand->has_framed_inputs};
+	bool		warn = set_function_can_eliminate_null(source->staged_result_plan, ref);
+
+	/* Correlate the arithmetic subquery itself, not just its warning wrapper. */
+	input.exact_row_guard = psprintf("pg_catalog.num_nulls(i.c%d) OPERATOR(pg_catalog.>=) 0",
+									expr->argument);
+	appendStringInfo(sql, "(SELECT CASE WHEN pg_catalog.num_nulls(i.c%d) OPERATOR(pg_catalog.>=) 0 THEN ",
+					 expr->argument);
+	if (warn)
+		appendStringInfoString(sql, "gql._set_function_operand(");
+	emit_wide_exact_arithmetic(sql, operand->compound, &input, true);
+	if (warn)
+		appendStringInfoString(sql, ", true)");
+	appendStringInfoString(sql, " END OFFSET 0)");
 }
 
 static void
@@ -31981,14 +32049,22 @@ emit_scalar_comparison(StringInfo sql, const GqlScalarExpr *expr,
 
 	check_expression_comparison_types(expr, left_family, right_family);
 	if (expr->request_semantics &&
-		(wide_exact_value(left, source) || wide_exact_value(right, source)) &&
+		(wide_exact_value(left, source) || wide_exact_value(right, source) ||
+		 (source && source->unit_extremum_compare == expr &&
+		  (wide_unit_extremum(left, source) || wide_unit_extremum(right, source)))) &&
 		closed_exact_comparison_operand(left, source) &&
 		closed_exact_comparison_operand(right, source) && wide_exact_comparison_available())
 	{
 		appendStringInfoString(sql, "gql._wide_exact_compare(");
-		emit_wide_exact_comparison_operand(sql, left, source, conditional);
+		if (source && source->unit_extremum_compare == expr && wide_unit_extremum(left, source))
+			emit_wide_unit_extremum(sql, left, source);
+		else
+			emit_wide_exact_comparison_operand(sql, left, source, conditional);
 		appendStringInfoString(sql, ", ");
-		emit_wide_exact_comparison_operand(sql, right, source, conditional);
+		if (source && source->unit_extremum_compare == expr && wide_unit_extremum(right, source))
+			emit_wide_unit_extremum(sql, right, source);
+		else
+			emit_wide_exact_comparison_operand(sql, right, source, conditional);
 		appendStringInfo(sql, ") OPERATOR(pg_catalog.%s) 0", op);
 		return;
 	}
@@ -39315,6 +39391,8 @@ emit_staged_result_scalar(StringInfo sql, const GqlQueryPlan *plan, const GqlExp
 {
 	GqlScalarSource source = {.staged_result_plan = plan, .result_raw = raw,
 		.grouped_unit_scalar = expr->unit_scalar && plan->grouped_result,
+		.unit_extremum_compare = expr->unit_scalar && expr->compound &&
+			expr->compound->kind == GQL_SCALAR_COMPARE ? expr->compound : NULL,
 		.element_result_type = expr->element_graph != NULL ? expr->type : InvalidOid};
 
 	if (expr->scalar_program != NULL)

@@ -1,5 +1,79 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：単位 MIN/MAX の即時 exact 比較（2026-12-24）
+
+出発点は直接 choice COUNT 採用済み clean
+`16c7853fb11f74e8b9b92745737c034a6f03758d`。
+共通基準 `c0776668eae42d7ffb8f28690defee4042152b95` から
+`92a54ceefad13b5214f6e912458ade1f7256f241`、
+最終 `85997b70b29061fccfa5d33c0a734142fd9bf8d3` までの6ファイル net を
+独立採用した。両保護 ref `refs/pggql/unit-extrema-exact-92a54ce` /
+`refs/pggql/unit-extrema-distinct-85997b7` は変更しない。
+合算 binary diff SHA-256 は
+`4517788fdde98591979080193536b95423cae79f8ac053d75229a9a0670ba99e`、
+DISTINCT 追従は
+`eaeb93a415a8ce0695ed7bbd49b347730cc9fe58f601c9070ef2aae7961975d3`。
+HANDOFF 追記前の同一凍結検証 tree は
+`7f77f244e7aaf76c92b665eb3320de1187f9d1de`。
+中央固有の追加は004の既存 fixture 内、無計測の出力順交換対照17行のみで、
+candidate の製品変更・scalar_source.h・厳密231 gate はそのまま保持する。
+
+候補担当の親 `c0776668…` の失敗、初段 `92a54ce…` の17因子 DISTINCT が
+`22003` だった中間状態は候補側の別証拠で、中央の再実行結果ではない。
+初段単独は採用せず最終 follow-up を含めた。
+候補の無計測結果と、別の helper wrapper 実験での乗算16/32/0回は別帰属とする。
+中央では下記全回帰に含む無計測の公開比較・値・警告と、
+004内で helper を一時 wrapper に置き換えて ROLLBACK する独立 transaction を
+区別して再実行した。後者は通常/ALL/DISTINCT の MIN/MAX に対し、
+17因子を1/2/0件の各 binding で評価し乗算16/32/0回を検査する限定観測であり、
+全 route の単回評価を示すものではない。
+
+製品は非 grouped unit RETURN の直接比較で資格を満たす arithmetic MIN/MAX を
+private exact 値で比較する。算術 subquery 自体に row guard を渡し、
+warning wrapper だけに相関を任せない。
+choice COUNT の caller/`OFFSET 0` と両emitterは親と byte 一致、
+003の既存 choice COUNT の欠落/無所有対照も親と byte 一致する。
+004の従来 COUNT warning/DETAIL 各18の区間を保持し、
+extrema の NULL warning は通常/ALL/DISTINCT・左右・1/2/0件の各caseを照合する
+（計36 warning/36 DETAIL）。候補の後半 warning/instrumentation 区間は byte 一致。
+真の SQL numeric 公開は17因子で `22003`、16因子はscale16000、
+到達したゼロ除数は `22012`、空入力では0行、NULL guard と括弧別診断も維持する。
+fresh と正式 GA upgrade、必要 helper の欠落/無所有 fallback を同じ TAP で確認。
+一般 GROUP/複数行 DISTINCT、choice extrema/open、sort/replay、mutation へは広げない。
+
+採用前に固定した同一 product/test 入力で、専用6GiB/2CPUの guest を
+PG18 → PG19 の順に起動し、両版とも初回から SQL 48/48・isolation 23/23・
+TAP 5ファイル231/231成功（親226から純増5）。
+実版は通常 Bookworm PostgreSQL 18.7 `Debian 18.7-1.pgdg12+5` と
+19.0 `Debian 19.0-2.pgdg12+1`。実行コマンドは以下
+（`major` は18,19を順に指定、`W` は今回専用 `$TMPDIR` 内 mktemp directory）。
+
+```sh
+TMPDIR="$W" TEST_BASE_IMAGE="pggql-q196-resume:$major-bookworm" MEMORY=6g CPUS=2 \
+  sh tools/run-container-test.sh sh -ec \
+  'pg_config --version; make -s -f Makefile.pgxs installcheck' > "$W/pg$major-full.log" 2>&1
+TMPDIR="$W" python3 -B test/check_conformance.py > "$W/static.log" 2>&1
+```
+
+static は41/41成功。完全ログを `tools/iso_coverage.py:check_log` で各76 named
+cases の名前・順序・件数と skip なしを照合し、実231を1〜230へ個別に変えた
+対照は全て拒否。完全ログ SHA-256 は PG18
+`40898a7aeb5c0d48c9d5a41fdf0f5656a1163d1211b5ac3791d9e9667331dcd8`、
+PG19 `b8621079aa5382dac72c32bf2c59ad06db5fead7b6168c687a806383b3abfdca`。
+中央の無計測組合せ対照は17因子 P で同じ合法unit RETURNに
+`COUNT(DISTINCT COALESCE(P,P)) AS c, MIN(DISTINCT P)=P AS lo, MAX(P)>0 AS hi`
+を並べ、逆順 `hi,lo,c` も各1/2/0件で実行した。
+両形式の flag は空、非空各rowの値は1/true/true、空は0行であり、
+列順・出力slotの干渉はこの2形で認めなかった。
+
+product/test fingerprint は
+`ffd2d44a5ebed3fd900ec51d3d2d86d67ca29e1a8b44958e3f290373ee4037a9`、
+review fingerprint は
+`62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+HANDOFF 追記で product/test 入力は変えず、この凍結入力を後続検証へ渡す。
+同期2構成・Unicode corpus は今回未実行で、別 snapshot/profile の証拠を転用しない。
+台帳/P1 verdict/C33/P2/P3 は変更せず、通常 Bookworm の4件 unverified と P1 未完を維持。
+
 ## 再開点追記：直接 closed choice の unit COUNT（2026-12-24）
 
 出発点は clean `c0776668eae42d7ffb8f28690defee4042152b95`。

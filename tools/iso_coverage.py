@@ -315,7 +315,7 @@ def check_log(text, major):
         raise ValueError("unexpected results outside a suite")
     tap = re.findall(r"^test/t/([a-z0-9_]+)\.pl +\.+ ok\s*$", text, re.M)
     totals = re.findall(r"^Files=(\d+), Tests=([1-9]\d*),", text, re.M)
-    if (totals != [(str(len(tap)), "226")] or
+    if (totals != [(str(len(tap)), "231")] or
             sorted(tap) != sorted(p.stem for p in (ROOT / "test/t").glob("*.pl"))):
         raise ValueError("missing or skipped TAP suites")
     return cases | {"tap/" + name for name in tap}

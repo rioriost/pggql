@@ -17,6 +17,8 @@ typedef struct GqlScalarSource
 	const GqlQueryPlan *staged_result_plan;
 	GqlScalarPrimaries *arithmetic_inputs;
 	const GqlScalarExpr *projected_sort;
+	const GqlScalarExpr *unit_extremum_compare;
+	const char *exact_row_guard;
 	const List *hybrid_inputs;
 	bool		result_raw;
 	bool		grouped_unit_scalar;

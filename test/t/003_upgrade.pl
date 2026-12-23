@@ -46,6 +46,7 @@ my $wide_requests = q{
     SET plpgsql.check_asserts = on;
     SELECT gql.request('CREATE GRAPH upgrade_wide ANY');
     SELECT gql.request('SESSION SET GRAPH upgrade_wide');
+    SELECT gql.request('INSERT (:UpgradeUnit)');
     DO $$
     DECLARE
         factor constant text := '(1/3)';
@@ -56,6 +57,10 @@ my $wide_requests = q{
         expected numeric;
         details text;
     BEGIN
+        ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MIN('||product||')>0 AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MAX('||product||')='||product||' AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MIN(DISTINCT '||product||')>0 AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MAX(DISTINCT '||product||')='||product||' AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request('RETURN '||product||'>0 AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request('RETURN -'||product||'<0 AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request('RETURN +'||product||'='||product||' AS v') AS t(v boolean));
@@ -122,6 +127,62 @@ my $wide_requests = q{
 };
 is($node->safe_psql('postgres', $wide_requests), 'wide exact requests checked',
     'fresh catalog executes wide exact arithmetic, division, choices, guards and numeric output');
+
+is($node->safe_psql('postgres', q{
+    BEGIN;
+    SELECT gql.request('CREATE GRAPH upgrade_extrema ANY');
+    SELECT gql.request('SESSION SET GRAPH upgrade_extrema');
+    SELECT gql.request('INSERT (:One)');
+    CREATE FUNCTION pg_temp.old_extrema_status() RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        product text := '((1/3)'||repeat('*(1/3)',16)||')';
+        fn text;
+        quant text;
+        q text;
+        actual integer;
+        nonnull integer;
+        all_true boolean;
+        state text;
+        previous_state text;
+    BEGIN
+        FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+            FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                q := 'MATCH (:One) RETURN '||fn||'('||quant||product||')>0 AS v';
+                BEGIN
+                    SELECT count(*),count(v),coalesce(bool_and(v IS TRUE),true)
+                        INTO actual,nonnull,all_true FROM gql.request(q) AS t(v boolean);
+                    ASSERT actual=1 AND nonnull=1 AND all_true,q;
+                    state := '00000';
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    state := SQLSTATE;
+                END;
+                ASSERT previous_state IS NULL OR previous_state=state,q;
+                previous_state := state;
+            END LOOP;
+        END LOOP;
+        RETURN state;
+    END $$;
+    SELECT pg_temp.old_extrema_status();
+    ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
+    DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
+    SELECT pg_temp.old_extrema_status();
+    CREATE FUNCTION gql._wide_exact_compare(bytea,bytea) RETURNS integer
+        LANGUAGE sql AS 'SELECT 0';
+    SELECT pg_temp.old_extrema_status();
+    DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
+    CREATE FUNCTION gql._wide_exact_compare(bytea,bytea) RETURNS integer
+        AS '$libdir/pg_gql','pg_gql_wide_exact_compare'
+        LANGUAGE C IMMUTABLE PARALLEL SAFE;
+    ALTER EXTENSION pg_gql ADD FUNCTION gql._wide_exact_compare(bytea,bytea);
+    ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
+    DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
+    SELECT pg_temp.old_extrema_status();
+    CREATE FUNCTION gql._wide_exact_multiply(bytea,bytea) RETURNS bytea
+        LANGUAGE sql AS 'SELECT NULL::bytea';
+    SELECT pg_temp.old_extrema_status();
+    ROLLBACK;
+}), "00000\n22003\n22003\n22003\n22003",
+    'unit extrema retain the old path without owned exact helpers');
 
 is($node->safe_psql('postgres', q{
     BEGIN;
@@ -353,6 +414,8 @@ is($node->safe_psql('postgres', q{
     FROM pg_extension, public.ga_view CROSS JOIN LATERAL gql.unpack_numeric_scalar(n)
     WHERE extname = 'pg_gql';
 }), "$target|9007199254740993|t", 'GA view still uses the original exact overload');
+is($node->safe_psql('postgres', $wide_requests), 'wide exact requests checked',
+    'GA upgrade executes unit extrema and wide exact requests');
 $node->safe_psql('postgres', 'DROP VIEW public.ga_view');
 $node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
 
