@@ -5866,6 +5866,15 @@ nullif_result_descriptor(const GqlScalarExpr *expr, GqlValueType *type)
 }
 
 static bool
+ordinary_scalar_arithmetic(const GqlScalarExpr *expr)
+{
+	return scalar_is_arithmetic(expr) &&
+		!expr->arithmetic_steps && !expr->arithmetic_op_sql &&
+		!expr->arithmetic_program_sql && !expr->arithmetic_leaf_inputs &&
+		expr->captured_rhs_count == 0;
+}
+
+static bool
 substring_length_nullable(const GqlScalarExpr *length)
 {
 	check_stack_depth();
@@ -5886,10 +5895,7 @@ substring_length_nullable(const GqlScalarExpr *length)
 		 * on successful evaluation, including pggql's unit AVG. */
 		return substring_length_nullable(length->reference->operand->compound);
 	}
-	if (scalar_is_arithmetic(length) &&
-		!length->arithmetic_steps && !length->arithmetic_op_sql &&
-		!length->arithmetic_program_sql && !length->arithmetic_leaf_inputs &&
-		length->captured_rhs_count == 0)
+	if (ordinary_scalar_arithmetic(length))
 		return substring_length_nullable(length->left) ||
 			(length->right && substring_length_nullable(length->right));
 	if (length->kind == GQL_SCALAR_CASE || length->kind == GQL_SCALAR_SIMPLE_CASE)
@@ -48933,6 +48939,25 @@ material_element_result(const GqlScalarExpr *expr, const GqlValueType *row, uint
 
 #include "direct_projection_binding_type.h"
 
+/* ID067 fixes an exact quotient's scale for a request. When the
+ * exact alternative is selected, monadic signs keep that declaration
+ * and a product of known-scale operands adds their scales (§20.21). */
+static int
+quotient_arithmetic_scale(const GqlScalarExpr *expr)
+{
+	check_stack_depth();
+	if (!ordinary_scalar_arithmetic(expr) || !expr->request_semantics)
+		return GQL_UNKNOWN_EXACT_SCALE;
+	if (expr->kind == GQL_SCALAR_DIVIDE)
+		return GQL_EXACT_QUOTIENT_SCALE;
+	if (monadic_sign(expr))
+		return quotient_arithmetic_scale(expr->left);
+	if (expr->kind == GQL_SCALAR_MULTIPLY)
+		return add_declared_exact_scales(quotient_arithmetic_scale(expr->left),
+										 quotient_arithmetic_scale(expr->right));
+	return GQL_UNKNOWN_EXACT_SCALE;
+}
+
 GqlValueType *
 gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit)
 {
@@ -49126,15 +49151,10 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 		 * make even two arithmetic columns fail declared comparability. */
 		if (resolved_numeric_projection(expr) || (scalar && scalar_is_arithmetic(scalar)))
 		{
-			int			scale = GQL_MAX_EXACT_SCALE;
+			int			scale = quotient_arithmetic_scale(scalar);
 
-			/* ID067 fixes the scale whenever ordinary request division
-			 * selects the exact domain, even if it may also select FLOAT. */
-			if (scalar && scalar->request_semantics && scalar->kind == GQL_SCALAR_DIVIDE &&
-				!scalar->arithmetic_steps && !scalar->arithmetic_op_sql &&
-				!scalar->arithmetic_program_sql && !scalar->arithmetic_leaf_inputs &&
-				scalar->captured_rhs_count == 0)
-				scale = GQL_EXACT_QUOTIENT_SCALE;
+			if (scale == GQL_UNKNOWN_EXACT_SCALE)
+				scale = GQL_MAX_EXACT_SCALE;
 			return gql_union_type(list_make2(
 				gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, true),
 				gql_value_type(GQL_TYPED_FLOAT, true)));
