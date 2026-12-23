@@ -1,6 +1,46 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C16 引用字句の限定証拠統合（2026-12-23）
+## 現在の再開点：C28 固定 path の限定 collector 統合（2026-12-23）
+
+候補 `6fc01259213813bb03bd8d83e719c123f11117a1` の単独差分を、
+`55dbb40ebdb96df608691d2393d61550c10f2927` の上へ
+`90c92cfe9af85441a81f002b4847ec9effeb3d9c` として採用した。
+`formal/check_path_collector.py`、その test、README の3ファイルのみで、
+製品処理・既存回帰・台帳の変更はない。C16/C31 の記録を保持した。
+
+collector は専用一時 copy の planner に計測を加え、`bind_entity` の
+割当/再利用、`resolve_bindings` の node/edge 位置への binding 割当、
+`emit_fixed_match` が選んだ source を採取する。実行入口は既存
+`gql.query('collector_graph', source)` であり、全 request caller の
+generation を観測した意味ではない。候補担当は
+`CONTAINER=/opt/homebrew/bin/container python3 -B formal/check_path_collector.py`
+を PG18.7/19.0 Bookworm の両 image で実行し、既存 Lean モデルとの
+限定比較まで成功したと報告した。実測は匿名2 edge path が5位置/5 sources、
+独立2 path が6位置/6 sources、named either-edge reuse が6位置/4 sources と
+独立 orientation binding 1件。最後の補助 binding は path ordinal や
+anonymous model row に入れない。これらの runtime/Lean 実行は候補担当に帰属し、
+統合側では再実行していない。
+
+**実測からモデルへの接続には synthetic な段階が残る。** 観測した匿名 source
+index 列を仮想 joined-producer row とし、`resolvedSlots` に渡す。
+`lean_guard` が作る `GenerationPoint.offset` は0からの連番で、
+各観測位置を `implicitElement := true`、1件の `.anonymous` job に対応させる
+sample adapter である。実 source byte offset、物理 projection layout、
+真の program schedule や全 `GenerationInput.jobs` の導出ではない。
+named control を除く named path、quantified/repeated、nested/alternative、
+他 producer/role、全 producer→jobs/resolvedSlots、collision と lifetime の
+保存は未証明。SR22/SR23 は partial のままで、P2 新定理/P3 には進まない。
+
+統合側は採用3ファイルの候補との一致、
+`python3 -B formal/test_path_collector.py` 3/3成功、現 planner への
+計測 anchor 6箇所の各一意一致、メモリ内での5 probe 挿入を確認した。
+静的 test は欠落/予期しない event と orientation の誤分類を拒否するが、
+実 C trace の独立再採取ではない。実行手順は `TMPDIR`、既存の両 image、
+container、Lean/lake を必要とし、build/計測は一時 copy に限定する。
+統合側は一時ファイル・guest を作成しておらず、4構成の空再実行もしていない。
+125 partial と通常 Bookworm の4未検証、P1/1.0.2 未完は不変。
+
+## 前回の再開点：C16 引用字句の限定証拠統合（2026-12-23）
 
 候補 `6ba1892b74c13a983e0109cd23825a19a9ab35c2` の単独差分を、
 C31 記録 `6494ea7d24a53f8fe4ecfaa35433f0934b7870f1` の上へ
@@ -586,7 +626,7 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 | C25 算術 | `20.21:SR1` `20.21:SR2` `20.21:SR3` `20.21:GR5` | 根拠不足。`plan.c` の型解決と `property.c` の算術評価。必須演算子×型×尺度/丸め×有効範囲×到達/未到達を対応付け、値・宣言型・診断を独立照合。任意非有限値経路は分離。 | C9、C13、C23 |
 | C26 NULL長 | `20.24:SR1` | 規格解釈と根拠不足。`plan.c` の LEFT/RIGHT 型解決・実行。実際の長さ NULL における宣言型について §4.17.3 D6・§4.17.4.3・§20.24 SR1/GR1(c) を整合させてから期待 descriptor と値を照合。 | C12、C15 |
 | C27 COUNT型 | `21.2:SR67` | 適用範囲と根拠不足。`plan.c` の operand/context 型解決。ID085 と SR67 の適用範囲を裸/括弧付き NULL・typed NULL・ALL/DISTINCT・位置別に確定して照合。 | C15、C24 |
-| C28 生成名 | `21.3:SR22` `21.3:SR23` | 根拠不足。生成候補/正準化・予約語と公開名の占有、producer slot→`resolvedSlots`→role schedule→scope/collision の実 C 接続。採用済み文書 `formal/README.md` は path 位置 trace と、`bind_edge` が既存 named edge の either-direction で orientation 不在時に追加する**位置 ordinal ではない**匿名 binding を区別する。実 collector→`GenerationInput.jobs`/`resolvedSlots`、NULL 名 binding と `InternalRole.anonymous` の1対1、alternative コピーの producer 対応、scope/namespace/寿命、整数/rendering、collision list 完全性は未証明。既存 Lean 定理は任意 rows が前提。匿名 path slot event の接続は別担当の範囲で重複しない。 | C16。別担当のイベント接続、残る独立した名前/衝突条件 |
+| C28 生成名 | `21.3:SR22` `21.3:SR23` | 根拠不足。固定匿名 path の実 C 割当/再利用→位置→selected source を採取する限定 collector を採用。named either-edge の補助 orientation は path ordinal/匿名 row と分離。観測 source から仮想 row、連番 offset、1位置1 anonymous job を作る段階は synthetic であり、真の全 program schedule/物理 layout ではない。全 producer/role→jobs/resolvedSlots、named/repeated/nested/alternative、scope/namespace/寿命、整数/rendering、予約語・公開名の占有と collision list 完全性は未証明。 | C16。残る producer/schedule 接続と名前/衝突条件 |
 | C29 値の同一性 | `22.11:GR2` `22.12:GR2` | 根拠不足。`plan.c` の投影・値 transfer と比較/DISTINCT。GR2(22.11) は composite transfer・projected JSON の numeric family の identity 保持、GR2(22.12) は一般 dynamic layout/constructed comparison の適格性・例外順・同値代表を別々に閉じる。 | C2、C8、C19、C21 |
 | C30 型関係 | `22.13:SR2` `22.18:SR2` `22.19:SR4` `22.20:SR5` `22.20:SR6` | 規格解釈と根拠不足。`types.c`、`static_type_summary.h:summarize_static_types`、`plan.c` の型解決。§22.13 と最初の MATCH、動的枝の異なる正確数宣言尺度と §20.7/§18.9 の適用を先に確定し、共通型/代入可能性・component・cycle・冪等性と全必須 caller を照合。任意機能側の規則を無条件に必須扱いしない。 | C8、C9、C13 |
 | C31 診断 | `23.1:22003` `23.1:22G03` `23.1:22G04` `23.1:42000` | 根拠不足。上記の動的数値 operand 不適合の通常/replay 発生点→SQL/client は限定的に接続済み。必須の変換・比較・代入・join・host 委譲ごとの残る到達条件、code/detail、優先順位を対応付ける。optional の scalar-term ORDER BY や NaN だけの再現は必須不適合に数えない。 | C4、C9、C10、C20、C21、C25 |
@@ -601,7 +641,8 @@ semantics のみ66、どちらにも入らない2（C32 の主張そのもの）
 特に producer の全 dispatch と抽象 identity の保存関係（`4.3.1:D1` `4.3.1:D2` `4.3.3:D1`）、
 検査間の全 caller（`4.7.3:L1.4`）、適用条件の完全な一覧
 （`5.3.1:D6` `5.3.2.3:D4` `5.3.2.4:D4` `5.3.2.6:D1` `5.3.4:D2`）、
-生成名の実 collector（`21.3:SR22` `21.3:SR23`）は具体的な接続が未特定。
+生成名の全 producer/schedule 接続（`21.3:SR22` `21.3:SR23`）は未特定であり、
+固定匿名 path の限定実測と synthetic adapter から一般化しない。
 依存欄は証拠を共有する先行・照合関係であり、条文間の形式的含意を断定するものではない。
 P1 判定には C32 の両包括主張と対象構成の C33 を含む全必須規則の閉鎖が必要。
 
@@ -617,7 +658,7 @@ C16 の採用済み基準は230入力、新方式で208 XML 導出/123 structura
 共通対応は冒頭に固定した。次は SQL/frame/公開 adapter の値 membership 保存、
 共有 EXISTS child の guard 別 site 要否など、既知の関数境界で残る具体条件を閉じる。
 切断 caller や実装欠陥が既に再現したとは扱わない。
-各群は不明な caller・規則条件を明記して完了判定まで追う。C28 の匿名 path slot は別担当へ委譲済み。
+各群は不明な caller・規則条件を明記して完了判定まで追う。C28 の限定 collector は採用済みで、全 schedule 接続や他 producer の完了とはしない。
 C3/C20/C30 の MATCH 比較・異尺度、C26 の NULL 長、C27 の ID085 適用範囲、
 C33 の通常 Bookworm を対応対象とするかは未解決の仕様/構成判断であり、観測だけで前提を決めない。
 依存は反復計算が必要な相互照合も含み、循環する仕様を仮定しない。まず C8 の共通台帳を固定し、
