@@ -5882,6 +5882,23 @@ substring_length_nullable(const GqlScalarExpr *length)
 		length->captured_rhs_count == 0)
 		return substring_length_nullable(length->left) ||
 			(length->right && substring_length_nullable(length->right));
+	if (length->kind == GQL_SCALAR_CASE || length->kind == GQL_SCALAR_SIMPLE_CASE)
+	{
+		List	   *results = choice_results(length);
+		ListCell   *cell;
+		bool		nullable = false;
+
+		/* Any reachable result, including an omitted ELSE, can
+		 * supply NULL. The conditions do not supply the length. */
+		foreach(cell, results)
+		{
+			nullable = substring_length_nullable(lfirst(cell));
+			if (nullable)
+				break;
+		}
+		list_free(results);
+		return nullable;
+	}
 	return expression_descriptor(length)->nullable;
 }
 

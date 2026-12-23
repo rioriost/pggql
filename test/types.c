@@ -5340,6 +5340,44 @@ check_substring_length_nullability(void)
 	VERIFY(!isnull && DatumGetBool(result));
 }
 
+/* The numeric CASE declaration combines all branches. A substring can
+ * still prove that every evaluation of its length produces a number. */
+static void
+check_case_substring_length_nullability(void)
+{
+	static const char source[] =
+		"RETURN LEFT('abc',CASE WHEN TRUE THEN CHAR_LENGTH('xy') ELSE 1 END) AS s,"
+		" RIGHT('abc',CASE 0 WHEN 1 THEN 1 ELSE CHAR_LENGTH('xy') END) AS c,"
+		" LEFT('abc',CASE WHEN TRUE THEN CHAR_LENGTH('x')+1 ELSE 1 END) AS a,"
+		" CASE WHEN TRUE THEN CHAR_LENGTH('xy') ELSE 1 END AS k,"
+		" LEFT('abc',CASE WHEN FALSE THEN CHAR_LENGTH('xy') END) AS m,"
+		" RIGHT('abc',CASE 0 WHEN 1 THEN CHAR_LENGTH('xy') ELSE NULL END) AS e,"
+		" LEFT('abc',CASE WHEN TRUE THEN CHAR_LENGTH(NULLIF('x','x')) ELSE 1 END) AS n";
+	static const char sql[] =
+		"SELECT s = 'ab' AND c = 'bc' AND a = 'ab' AND k = 2"
+		" AND m IS NULL AND e IS NULL AND n IS NULL"
+		" FROM gql.request($1) r(s text,c text,a text,k numeric,m text,e text,n text)";
+	GqlQuery   *query = working_query(source);
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(source);
+	bool		isnull;
+	Datum		result;
+
+	checked_result_field(query, "s", GQL_TYPED_STRING, false, -1);
+	checked_result_field(query, "c", GQL_TYPED_STRING, false, -1);
+	checked_result_field(query, "a", GQL_TYPED_STRING, false, -1);
+	checked_result_field(query, "k", GQL_TYPED_DEC, true, 0);
+	checked_result_field(query, "m", GQL_TYPED_STRING, true, -1);
+	checked_result_field(query, "e", GQL_TYPED_STRING, true, -1);
+	checked_result_field(query, "n", GQL_TYPED_STRING, true, -1);
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1)", 1, &argtype, &argument,
+							 NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_result_sites);
 
 Datum
@@ -5361,6 +5399,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_unit_numeric_membership();
 	check_approximate_type_names();
 	check_substring_length_nullability();
+	check_case_substring_length_nullability();
 	check_exact_choice_product_scales();
 	check_parameter_sites();
 	check_replayed_arithmetic_context();
