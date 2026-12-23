@@ -73,10 +73,13 @@ Addition and subtraction declare the larger operand scale. Supported direct, sta
 typed trees of multiplication and binary addition/subtraction retain wider intermediate values
 without rounding, including for `IS NULL` tests, closed exact equality/ordering
 comparisons, and later operations in the same tree. Addition/subtraction align decimal
-coefficients with virtual trailing zeros and visit each result position once. The SQL
+coefficients with virtual trailing zeros and visit each result position once. Monadic
+`+` and `-` on supported wider exact expressions retain the primary's declared type
+and scale. Ordinary-width signs and bounded unsigned negation keep their existing
+range checks. The SQL
 carrier holds up to 16,383 fractional digits: when a numeric result is required,
 it delivers the exact value if all digits beyond that limit are zero, and raises
-`22003` if any are nonzero. Division or unary signs consuming wider values, captured replay,
+`22003` if any are nonzero. Division consuming wider values, captured replay,
 open operands and values crossing a projected/stored boundary do not generally use this intermediate
 representation. Each parenthesized arithmetic scope retains its own primary NULL gate;
 an unparenthesized division in a product is not moved outside that gate. The left numeric

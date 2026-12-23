@@ -1,5 +1,60 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C25 wide exact 単項符号（2026-12-24）
+
+出発点は clean `2a9fee3b5be862ca3b9c8a2c91cfab40f5db7765`。
+候補 `2c8f9012aa823d90f0608a6d32ccfe79ce6254ed` の直接親
+`61d508b51479bb2a6f7ad6480d73b066f48126ad` からの7ファイル net のみを採用し、
+候補 patch SHA-256 は
+`47e3b0e51db6c60bb91720679768c37b1c21cc5e1ec957bbba59db25674620a1`。
+候補を中央に適用した tree と、中央差分を候補へ逆順適用した tree は
+`6134ebd978a757cffa6745ab6cf2911ec0feba8b` で完全一致。
+7ファイル中6ファイルは候補 blob と一致し、`plan.c` は中央 C19 を保持するため
+blob が異なる。C16/C19、`query.sql` sort/range 対照、TAP222 検査、台帳と
+C33 refs を保持し、候補外の製品修正や既存期待の調整はない。
+
+対応する閉じた exact wide 式の単項 `+`/`-` は宣言型と尺度を保ち、
+private carrier を numeric に戻す前に符号を適用する。既存の乗算 helper を使い、
+SQL function や version を追加しない。通常幅と unsigned 符号反転の range check は
+従来経路を維持する。candidate regression は `-(P)<0`、`+(P)=P`、符号付き
+late scaling の独立期待、NULL と括弧別の到達 `22012`、numeric 公開時に非ゼロ桁を
+失う `22003` を確認する。狭い signed/unsigned CAST は optional feature の
+負対照として `22003` と flag を検査し、必須成功例には数えない。
+fresh と正式 1.0.1 からの upgrade は同じ値を検査し、既設 alpha で必要 helper が
+欠落/無所有の場合の fallback も別に確認する。
+
+中央の統合 tree に対し、stock Bookworm PG18.7/19.0 でそれぞれ
+`make -s -f Makefile.pgxs installcheck` を実行。両方とも初回から SQL 48/48・
+isolation 23/23・TAP 5ファイル222/222に成功した。完全ログを既存
+`tools/iso_coverage.py:check_log` に渡し、各76 named cases の suite 順序・
+件数と skip のない TAP を照合した。ログ SHA-256 は PG18
+`3321867b9a126de4b26b47ebc287d54625ebfa7585b3f85de111219546e81429`、
+PG19 `ec880c80f77cd7415f2f14c4631966f0c647bca0da0b073b2ded82c839ff6651`。
+同じ入力で `python3 -B test/check_conformance.py` も41/41成功。
+
+product/test fingerprint は
+`8e1065ba0737c946fbb4a1a828cec18cd1a0cbb455b9c8710220db67fd53cc7d`、
+review fingerprint は親と同じ
+`1809c1dee4afb3bcbe9925ace7ca651e273d922f5e357e5c755cbe49e97cf7c1`。
+結果は通常 Bookworm の2構成と明示した式に限る。同期を含む4構成 matrix・
+Unicode corpus は未実行で、旧 snapshot の証拠を新 fingerprint に転用しない。
+verdict・P2/P3 は変更せず、通常 Bookworm の4件 unverified と P1 未完を維持する。
+
+### 別実測：wide exact 除算は未解決
+
+単項候補とは別に、親 `2a9fee3b5be862ca3b9c8a2c91cfab40f5db7765` の無改変
+PG18.7/19.0 Bookworm での限定 probe に帰属する。`P=(1/3)` の17因子積は
+nullable `DECIMAL(148072,17000)`、商の計画結果は
+nullable `DECIMAL(132072,1000)`。`(P/P)=1`、`(0/P)=0`、
+`(P/(P-P)) IS NULL` はいずれも `22003`。16因子対照は順に true、true、
+`22012` だった。`0/(P-P)` は17因子でも `22012`、未到達 CASE は true。
+両形式の flag は空だが、それだけを必須判定の根拠にしない。
+両版の同一 CSV SHA-256 は
+`fe0d0eda3cc704248e85f573386fef3cc512f3002d0f04130b310c4afe01745c`。
+除算自体は今回修正せず、この親 snapshot の実測を単項候補の実行に再帰属させない。
+静的 trace では除算の operand が先に numeric 化され、wide product の非ゼロ下位桁が
+`_wide_exact_to_numeric` で拒否される。生成 SQL 全体や全診断優先順位の証明ではない。
+
 ## 再開点追記：C25 wide exact 加減算（2026-12-24）
 
 出発点は clean `1f1458e805ae8b9ab95d1e5affa7b3cf589390b4`。

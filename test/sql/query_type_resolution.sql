@@ -7645,6 +7645,117 @@ BEGIN
     ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)),q;
 END $wide_exact_addition$;
 
+DO $wide_exact_sign$
+DECLARE
+    factor constant text := '(1/3)';
+    factors constant text := factor||repeat('*'||factor,16);
+    product constant text := '('||factors||')';
+    scale_factor constant text := '('||repeat('100000000*',77)||'10)';
+    coefficient numeric := 1;
+    digits text;
+    expected numeric;
+    item record;
+    q text;
+    state text;
+    details text;
+    args gql.parameter[];
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('-'||product||'<0',true),
+        ('+'||product||'='||product,true),
+        ('-'||product||'=(0-'||product||')',true),
+        ('-(-'||product||')='||product,true),
+        ('+(+'||product||')='||product,true),
+        ('-('||product||'+0)<0',true),
+        ('-(('||product||'+'||product||')-'||product||')=(0-'||product||')',true),
+        ('-('||product||'-'||product||')=0',true),
+        ('(-'||product||'*-1)='||product,true),
+        ('(-('||product||'*NULLIF(1/3,1/3))) IS NULL',true),
+        ('(+(NULLIF(1/3,1/3)*'||product||')) IS NULL',true),
+        ('(-(1/0*'||factors||'*NULLIF(1/3,1/3))) IS NULL',true),
+        ('(-(1/0*'||factors||')+NULL) IS NULL',true),
+        ('CASE WHEN TRUE THEN -'||product||'<0 ELSE FALSE END',true),
+        ('CASE WHEN FALSE THEN -('||product||'+(1/0))<0 ELSE TRUE END',true)
+    ) AS cases(expression,expected) LOOP
+        q := 'RETURN '||item.expression||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        ASSERT (SELECT v IS NOT DISTINCT FROM item.expected FROM gql.request(q) AS t(v boolean)),q;
+    END LOOP;
+    FOR i IN 1..17 LOOP
+        coefficient := coefficient*repeat('3',1000)::numeric;
+    END LOOP;
+    digits := coefficient::text;
+    expected := (left(digits,length(digits)-16383)||'.'||right(digits,16383))::numeric;
+    FOR item IN SELECT * FROM (VALUES
+        ('(-'||product||'*'||scale_factor||')',-expected),
+        ('-('||product||'*'||scale_factor||')',-expected),
+        ('+('||product||'*'||scale_factor||')',expected),
+        ('(-('||product||'+0)*'||scale_factor||')',-expected),
+        ('-('||product||'-'||product||')',0::numeric)
+    ) AS cases(expression,expected) LOOP
+        q := 'RETURN '||item.expression||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        ASSERT pg_temp.aggregate_site(q,'DECIMAL(148072,17000)',true),q;
+        ASSERT (SELECT v=item.expected AND scale(v)=16383
+            FROM gql.request(q) AS t(v numeric)),q;
+    END LOOP;
+    FOR item IN SELECT * FROM (VALUES
+        (gql.pack_exact_scalar(2::numeric),false),
+        (gql.pack_null_parameter('numeric',0),true)
+    ) AS parameters(value,is_null) LOOP
+        args := ARRAY[ROW('x',item.value)::gql.parameter];
+        q := 'RETURN (-('||product||'*$x)) IS NULL AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        ASSERT (SELECT v=item.is_null FROM gql.request(q,args) AS t(v boolean)),q;
+    END LOOP;
+    FOR item IN SELECT * FROM (VALUES
+        ('RETURN -'||product||' AS v','22003'),
+        ('RETURN +'||product||' AS v','22003'),
+        ('RETURN -('||product||'+0) AS v','22003'),
+        ('RETURN -('||product||'+(1/0))<0 AS v','22012'),
+        ('RETURN (-((1/0)*'||factors||'*NULLIF(1/3,1/3))) IS NULL AS v','22012'),
+        ('RETURN CASE WHEN FALSE THEN -('||product||'*TRUE)<0 ELSE TRUE END AS v','42000')
+    ) AS cases(query,expected) LOOP
+        q := item.query;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        BEGIN
+            IF item.expected='22003' THEN
+                ASSERT pg_temp.aggregate_site(q,'DECIMAL(148072,17000)',true),q;
+                PERFORM FROM gql.request(q) AS t(v numeric);
+            ELSE
+                PERFORM FROM gql.request(q) AS t(v boolean);
+            END IF;
+            RAISE EXCEPTION 'expected % in %',item.expected,q;
+        EXCEPTION WHEN numeric_value_out_of_range OR division_by_zero OR SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,details=PG_EXCEPTION_DETAIL;
+            ASSERT state=item.expected AND details='Status: error: '||CASE state
+                WHEN '22003' THEN 'data exception - numeric value out of range'
+                WHEN '22012' THEN 'data exception - division by zero'
+                ELSE 'syntax error or access rule violation' END,q||' '||details;
+        END;
+    END LOOP;
+    -- Narrow-domain CAST controls are optional and retain their original range check.
+    FOR item IN SELECT * FROM (VALUES
+        ('RETURN (-CAST(-128 AS INT8)*'||product||') IS NOT NULL AS v',ARRAY['GA05','GV02']),
+        ('RETURN (-CAST(1 AS UINT64)*'||product||') IS NOT NULL AS v',ARRAY['GA05','GV11'])
+    ) AS cases(query,flags) LOOP
+        q := item.query;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=item.flags AND
+            ARRAY(SELECT feature_id FROM gql.flag(q,'type_resolution'))=item.flags,q;
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'expected the narrow unary domain range error';
+        EXCEPTION WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+            ASSERT details='Status: error: data exception - numeric value out of range',details;
+        END;
+    END LOOP;
+END $wide_exact_sign$;
+
 DO $wide_exact_carrier$
 DECLARE
     a numeric;
