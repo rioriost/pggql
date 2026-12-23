@@ -3960,6 +3960,42 @@ BEGIN
     END LOOP;
 END $case_derivation$;
 
+-- §20.7. Connect the required simple-CASE productions and their repeat/
+-- option sites to the pre-planning C tree and the public result.
+DO $simple_case_derivation$
+DECLARE
+    item record;
+    shape text;
+    value boolean;
+    ok boolean;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN CASE TRUE WHEN FALSE, UNKNOWN, TRUE THEN FALSE ELSE UNKNOWN END AS v$q$, 'CASE TRUE WHEN FALSE, UNKNOWN, TRUE THEN FALSE ELSE UNKNOWN END', false),
+        ($q$RETURN CASE TRUE WHEN FALSE, TRUE THEN TRUE ELSE FALSE END AS v$q$, 'CASE TRUE WHEN FALSE, TRUE THEN TRUE ELSE FALSE END', true),
+        ($q$RETURN CASE FALSE WHEN TRUE THEN TRUE WHEN FALSE THEN FALSE END AS v$q$, 'CASE FALSE WHEN TRUE THEN TRUE WHEN FALSE THEN FALSE END', false),
+        ($q$RETURN CASE TRUE WHEN THEN TRUE END AS v$q$, NULL, NULL)
+    ) AS cases(src, ast, expected)
+    LOOP
+        BEGIN
+            shape := pg_temp.case_syntax(item.src);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            shape := NULL;
+        END;
+        ASSERT shape IS NOT DISTINCT FROM item.ast, item.src;
+        ok := true;
+        BEGIN
+            SELECT v INTO STRICT value FROM gql.request(item.src) t(v boolean);
+            ASSERT item.ast IS NOT NULL, item.src;
+            ASSERT value IS NOT DISTINCT FROM item.expected, item.src;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ok := false;
+            ASSERT item.ast IS NULL, item.src;
+        END;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, ast)
+            VALUES ('simple_case', item.src, item.ast IS NOT NULL, ok, shape);
+    END LOOP;
+END $simple_case_derivation$;
+
 CREATE FUNCTION pg_temp.sort_syntax(text) RETURNS text
 AS '$libdir/pg_gql', 'pg_gql_test_sort_syntax' LANGUAGE C STRICT;
 
@@ -4174,7 +4210,7 @@ BEGIN
         UPDATE derivation_evidence SET lexemes = spans
             WHERE corpus = item.corpus AND source = item.source;
     END LOOP;
-    ASSERT (SELECT count(*) = 162 FROM derivation_evidence);
+    ASSERT (SELECT count(*) = 166 FROM derivation_evidence);
 END $derivation_tokens$;
 
 \if :{?derivation_evidence}

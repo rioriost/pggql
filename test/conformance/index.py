@@ -22,6 +22,7 @@ CORPORA = {
     "literal": (26, r"\$q\$(.+?)\$q\$, (true|false), '([a-z]+)', "
                r"('[^']*'|NULL|\$value\$.*?\$value\$|E'[^']*'), ('[^']*'|NULL)"),
     "case": (9, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (true|false|NULL)"),
+    "simple_case": (4, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (true|false|NULL)"),
     "arithmetic": (55, r"'([0-9()+*/ -]+)', ('[^']+'|NULL), (-?[0-9]+(?:\.[0-9]+)?|NULL)"),
     "character": (19, r"\$q\$(.*?)\$q\$, (\$q\$.*?\$q\$|NULL), ('[^']*'|NULL), '([^']+)'"),
     "sort": (10, r"\$q\$(.*?)\$q\$, ('[^']+'|NULL)"),
@@ -338,6 +339,7 @@ class XmlDerivationAudit:
         self.definitions = {d.attrib["name"]: (i, d.find("rhs"))
                             for i, d in enumerate(corrected, 1)}
         self.hits = defaultdict(set)
+        self.c_ast_witnesses = defaultdict(set)
         self.witness = ""
 
     def check(self, tree, substitutions):
@@ -375,6 +377,54 @@ class XmlDerivationAudit:
         self.hits[ordinal, "rhs", "production", "derived"].add(self.witness)
         for path, operation, outcome in match:
             self.hits[ordinal, path, operation, outcome].add(self.witness)
+
+
+def record_c_ast_subtree(audit, node):
+    """Associate named XML productions inside an explicitly checked C AST subtree."""
+    ordinal = audit.definitions.get(node.symbol)
+    if ordinal is not None:
+        audit.c_ast_witnesses[ordinal[0]].add(audit.witness)
+    for child in node.children:
+        record_c_ast_subtree(audit, child)
+
+
+def production_site_rows(audit):
+    """Yield every XML site of each required production, including unvisited sites."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools import iso_coverage as coverage
+    classified = coverage.index()
+    coverage.evidence(classified)
+    scopes = {int(key.split(":BNF")[1]): rule.scope for key, rule in classified.items()
+              if ":BNF" in key}
+    for ordinal, rhs in audit.definitions.values():
+        if scopes[ordinal] != "required":
+            continue
+        sites = [("rhs", "production", ("derived",)), *xml_sites(rhs)]
+        for route, operation, expected in sites:
+            observed = {outcome: witnesses for (number, path, op, outcome), witnesses in audit.hits.items()
+                        if (number, path, op) == (ordinal, route, operation)}
+            status = "sampled" if set(expected) <= observed.keys() else "unverified"
+            if observed and status == "unverified":
+                status = "partial"
+            if operation == "constraint" or "instantiated" in observed:
+                status = "external"
+            witnesses = sorted(set().union(*observed.values())) if observed else []
+            c_ast = sorted(audit.c_ast_witnesses.get(ordinal, ()))
+            yield (ordinal, f"{route}", operation, " ".join(expected),
+                   " ".join(sorted(observed)), " ".join(witnesses),
+                   " ".join(c_ast), status)
+
+
+def write_required_site_report(path, audit, runtime_verified):
+    """Write the reproducible required-production/site and AST-witness inventory."""
+    names = {ordinal: name for name, (ordinal, _) in audit.definitions.items()}
+    with Path(path).open("w") as stream:
+        out = csv.writer(stream, lineterminator="\n")
+        out.writerow(("production", "name", "xml_path", "operation", "expected",
+                      "observed", "xml_witnesses", "c_ast_witnesses", "status"))
+        for ordinal, route, operation, expected, observed, witnesses, c_ast, status in production_site_rows(audit):
+            out.writerow((ordinal, names[ordinal], route, operation, expected, observed,
+                          witnesses, c_ast if runtime_verified else "", status))
 
 
 def write_derivation_report(path, audit):
@@ -418,7 +468,7 @@ def check_runtime_evidence(path, cases, traces):
             raise ValueError(f"runtime acceptance disagrees for {key!r}")
         if row["lexemes"] != (traces[key] or ""):
             raise ValueError(f"C token spans disagree with XML lexemes for {key!r}")
-        if case.corpus in ("case", "arithmetic", "character", "sort"):
+        if case.corpus in ("case", "simple_case", "arithmetic", "character", "sort"):
             shape = case.fields[1]
             expected_shape = "" if shape == "NULL" else shape[3:-3] if shape.startswith("$q$") else shape[1:-1]
             if row["ast"] != expected_shape:
@@ -551,6 +601,13 @@ def case_derivations(node):
         yield from case_derivations(child)
 
 
+def simple_case_derivations(node):
+    if node.symbol == "simple case":
+        yield node
+    for child in node.children:
+        yield from simple_case_derivations(child)
+
+
 def arithmetic_roots(node):
     if node.symbol == "numeric value expression":
         yield node
@@ -597,7 +654,7 @@ def arithmetic_shape_and_value(node):
     return arithmetic_shape_and_value(child)
 
 
-def check_arithmetic_derivations(rules, cases):
+def check_arithmetic_derivations(rules, cases, audit=None):
     # Select existing numeric productions for the shape witness.
     # Whole-program recognition still uses the unrestricted grammar.
     numeric = dict(rules)
@@ -606,7 +663,7 @@ def check_arithmetic_derivations(rules, cases):
         if rhs not in rules[lhs]:
             raise ValueError(f"missing numeric alternative of {lhs}")
         numeric[lhs] = [rhs]
-    for case in cases:
+    for index, case in enumerate(cases, 1):
         _, expected_shape, expected_value = case.fields
         source, valid = case.source, case.valid
         if derives(rules, source) != valid:
@@ -619,6 +676,9 @@ def check_arithmetic_derivations(rules, cases):
             shape, value = arithmetic_shape_and_value(root)
             if shape != expected_shape[1:-1] or value != Fraction(expected_value):
                 raise ValueError(f"unexpected XML arithmetic tree or value for {source!r}")
+            if audit is not None:
+                audit.witness = f"arithmetic:{index}:valid"
+                record_c_ast_subtree(audit, root)
         elif expected_value != "NULL":
             raise ValueError(f"rejected XML arithmetic cannot have a value for {source!r}")
 
@@ -673,7 +733,7 @@ def character_shape_and_value(rules, node):
     return character_shape_and_value(rules, child)
 
 
-def check_character_derivations(rules, cases):
+def check_character_derivations(rules, cases, audit=None):
     selected = dict(rules)
     for lhs, rhs in (("value expression", ("common value expression",)),
                      ("common value expression", ("string value expression",)),
@@ -681,7 +741,7 @@ def check_character_derivations(rules, cases):
         if rhs not in rules[lhs]:
             raise ValueError(f"missing character function alternative of {lhs}")
         selected[lhs] = [rhs]
-    for case in cases:
+    for index, case in enumerate(cases, 1):
         source, expected_shape, expected_value, expected_trace = case.fields
         valid = case.valid
         program, trace = derive_corpus_program(rules, source)
@@ -695,18 +755,21 @@ def check_character_derivations(rules, cases):
             shape, value = character_shape_and_value(selected, root)
             if shape != expected_shape[3:-3] or value != expected_value[1:-1]:
                 raise ValueError(f"unexpected XML character function tree or value for {source!r}")
+            if audit is not None:
+                audit.witness = f"character:{index}:valid"
+                record_c_ast_subtree(audit, root)
         elif expected_value != "NULL":
             raise ValueError(f"rejected XML character function cannot have a value for {source!r}")
 
 
-def check_sort_derivations(rules, cases):
+def check_sort_derivations(rules, cases, audit=None):
     def sort_specs(node):
         if node.symbol == "sort specification":
             yield node
         for child in node.children:
             yield from sort_specs(child)
 
-    for case in cases:
+    for index, case in enumerate(cases, 1):
         source, expected = case.fields
         tree, _ = derive_corpus_program(rules, source)
         if (tree is not None) != (expected != "NULL"):
@@ -717,6 +780,9 @@ def check_sort_derivations(rules, cases):
                 words = [value for _, value in replay_derivation(rules, spec.symbol, spec)]
                 direction = "DESC" if words[-1] in ("DESC", "DESCENDING") else "ASC"
                 actual.append(direction)
+                if audit is not None:
+                    audit.witness = f"sort:{index}:valid"
+                    record_c_ast_subtree(audit, spec)
             expected_directions = [item.split(":")[1] for item in expected[1:-1].split(",")]
             if actual != expected_directions:
                 raise ValueError(f"unexpected XML sort directions for {source!r}")
@@ -749,7 +815,7 @@ def check_corrections(rules):
                 raise ValueError(f"incorrect Cor.1 derivation for {parent}: {source!r}")
 
 
-def check_derivations(grammar, report=None, runtime=()):
+def check_derivations(grammar, report=None, runtime=(), required_site_report=None):
     """Check the expected decisions in the actual SQL corpus against the XML."""
     sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
     cases = list(corpus_cases(sql))
@@ -768,22 +834,90 @@ def check_derivations(grammar, report=None, runtime=()):
             expected = case.fields[-1]
             if trace != (None if expected == "NULL" else expected[1:-1]):
                 raise ValueError(f"unexpected XML token spans for {case.source!r}")
-    for case in groups["case"]:
-        source, expected, _ = case.fields
+    for index, fixture in enumerate(groups["case"], 1):
+        source, expected, _ = fixture.fields
         program, _ = derive_corpus_program(rules, source)
         shape = None
         if program is not None:
             (case,) = case_derivations(program)
             shape = " ".join(word for _, word in replay_derivation(rules, case.symbol, case))
+            audit.witness = f"case:{index}:valid"
+            record_c_ast_subtree(audit, case)
         if shape != (None if expected == "NULL" else expected[1:-1]):
             raise ValueError(f"unexpected XML CASE production for {source!r}")
-    check_arithmetic_derivations(rules, groups["arithmetic"])
-    check_character_derivations(rules, groups["character"])
-    check_sort_derivations(rules, groups["sort"])
+    for index, case in enumerate(groups["simple_case"], 1):
+        source, expected, _ = case.fields
+        program, _ = derive_corpus_program(rules, source)
+        shape = None
+        if program is not None:
+            (simple_case,) = simple_case_derivations(program)
+            words = [word for _, word in replay_derivation(rules, simple_case.symbol, simple_case)]
+            shape = " ".join(words).replace(" ,", ",")
+            audit.witness = f"simple_case:{index}:valid"
+            record_c_ast_subtree(audit, simple_case)
+        if shape != (None if expected == "NULL" else expected[1:-1]):
+            raise ValueError(f"unexpected XML simple CASE production for {source!r}")
+    check_c16_simple_case_sites(audit, groups["simple_case"])
+    check_arithmetic_derivations(rules, groups["arithmetic"], audit)
+    check_character_derivations(rules, groups["character"], audit)
+    check_sort_derivations(rules, groups["sort"], audit)
     for path in runtime:
         check_runtime_evidence(path, cases, traces)
     if report is not None:
         write_derivation_report(report, audit)
+    if required_site_report is not None:
+        write_required_site_report(required_site_report, audit, bool(runtime))
+
+
+def check_c16_simple_case_sites(audit, cases):
+    """Bind the unvisited §20.7 simple CASE sites to XML and pre-planning AST witnesses."""
+    required = {
+        466: "simple case",
+        468: "simple when clause",
+        471: "case operand",
+        472: "when operand list",
+        473: "when operand",
+    }
+    definitions = {ordinal: name for name, (ordinal, _) in audit.definitions.items()}
+    if any(definitions.get(ordinal) != name for ordinal, name in required.items()):
+        raise ValueError("corrected XML CASE production ordinals changed")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools import iso_coverage as coverage
+    classified = coverage.index()
+    coverage.evidence(classified)
+    mandatory = {int(key.split(":BNF")[1]) for key, rule in classified.items()
+                 if ":BNF" in key and rule.scope == "required"}
+    if not required.keys() <= mandatory:
+        raise ValueError("simple CASE site link includes a non-required production")
+    witnesses = {f"simple_case:{i}:valid" for i, case in enumerate(cases, 1) if case.valid}
+    production_witnesses = {
+        ordinal: audit.hits.get((ordinal, "rhs", "production", "derived"), set()) & witnesses
+        for ordinal in required
+    }
+    if any(not found for found in production_witnesses.values()):
+        raise ValueError("simple CASE witness omits a required production")
+    expected_sites = {
+        (466, "rhs/4", "repeat"): {"one", "many"},
+        (466, "rhs/5", "option"): {"absent", "present"},
+        (468, "rhs/2", "reference"): {"expanded"},
+        (468, "rhs/4", "reference"): {"expanded"},
+        (471, "rhs", "choice"): {"1"},
+        (471, "rhs/1/1", "reference"): {"expanded"},
+        (472, "rhs/2", "option"): {"absent", "present"},
+        (472, "rhs/2/1", "group"): {"entered"},
+        (472, "rhs/2/2", "repeat"): {"one", "many"},
+        (472, "rhs/2/1/2", "reference"): {"expanded"},
+        (473, "rhs", "choice"): {"1"},
+        (473, "rhs/1/1", "reference"): {"expanded"},
+    }
+    for site, expected in expected_sites.items():
+        number, path, operation = site
+        observed = {outcome for (prod, xml_path, op, outcome), found in audit.hits.items()
+                    if (prod, xml_path, op) == site and found & witnesses}
+        if not expected <= observed:
+            raise ValueError(f"simple CASE XML site is unvisited: {number}:{path} {expected - observed}")
+    if any(not audit.c_ast_witnesses.get(ordinal, set()) & witnesses for ordinal in required):
+        raise ValueError("simple CASE XML production is outside the checked C AST subtree")
 
 
 def check_descriptions(conditions):
@@ -823,7 +957,7 @@ def check_descriptions(conditions):
             raise ValueError(f"unexpected client description for {code}")
 
 
-def inventory(pdf, annex, report=None, runtime=()):
+def inventory(pdf, annex, report=None, runtime=(), required_site_report=None):
     text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], text=True)
     toc = text.split("Annex A (informative)", 1)[0]
     toc = toc[re.search(r"^1\s+Scope\.", toc, re.M).start():]
@@ -875,7 +1009,7 @@ def inventory(pdf, annex, report=None, runtime=()):
         raise ValueError("grammar ordinals disagree with the supplied XML")
     check_keywords(grammar)
     check_arities(grammar)
-    check_derivations(grammar, report, runtime)
+    check_derivations(grammar, report, runtime, required_site_report)
     conditions = ET.parse(annex / "ISO_IEC_39075(en)-conditions.xml").getroot()
     check_descriptions(conditions)
     codes = [node.attrib["code"] + code for node in conditions
@@ -939,7 +1073,10 @@ if __name__ == '__main__':
                         help="write all corrected XML operator sites, including unobserved sites")
     parser.add_argument("--runtime-evidence", type=Path, action="append", default=[],
                         help="check a query_binding_tables derivation evidence CSV (repeat per server)")
+    parser.add_argument("--required-site-report", type=Path,
+                        help="write required XML production sites and checked AST witnesses")
     args = parser.parse_args()
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["section", "productions", "lists", "syntax", "general", "restrictions", "conditions", "choices"])
-    out.writerows(inventory(args.pdf, args.annex, args.derivation_report, args.runtime_evidence))
+    out.writerows(inventory(args.pdf, args.annex, args.derivation_report, args.runtime_evidence,
+                            args.required_site_report))

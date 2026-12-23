@@ -48,7 +48,16 @@ class InventoryTests(unittest.TestCase):
         extract = indexer["corpus_cases"]
         sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()
         cases = list(extract(sql))
-        self.assertEqual(len(cases), 162)
+        self.assertEqual(len(cases), 166)
+        simple = [case for case in cases if case.corpus == "simple_case"]
+        self.assertEqual(len(simple), 4)
+        self.assertEqual([case.valid for case in simple], [True, True, True, False])
+        self.assertEqual(simple[0].fields[1],
+                         "'CASE TRUE WHEN FALSE, UNKNOWN, TRUE THEN FALSE ELSE UNKNOWN END'")
+        self.assertEqual(simple[1].fields[1],
+                         "'CASE TRUE WHEN FALSE, TRUE THEN TRUE ELSE FALSE END'")
+        self.assertEqual(simple[2].fields[1],
+                         "'CASE FALSE WHEN TRUE THEN TRUE WHEN FALSE THEN FALSE END'")
         for damaged in (sql.replace("'MATCH (n) RETURN n IS NULL AS x', true, 1",
                                     "'MATCH (n) RETURN n IS NULL AS x', TRUE, 1", 1),
                         sql.replace("END $sort_derivation$;", "", 1)):

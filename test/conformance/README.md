@@ -175,10 +175,12 @@ the corrected XML and the C parse tree. It checks ordered keys and all four
 direction spellings, omitted direction, and the public single-row result.
 The XML recognizer folds ordinary identifiers to a generic token, so the C
 tree and SQL fixture independently check the specific key names.
-Relative to the five earlier corpora, one unrestricted XML derivation per
-positive program adds required productions 126 and 280–284: 118 of 327
-required named productions appear, versus 112 before this corpus. This is
-an occurrence inventory, not production coverage or a conformance score.
+Across the six original corpora, unrestricted program derivations plus the
+focused arithmetic, character and sort derivations reach 137 of the 327
+required production IDs. The simple-CASE fixture adds the five previously
+unvisited IDs 466, 468, 471, 472 and 473, for 142 of 327 in the current
+seven-corpus report. This counts distinct required IDs appearing in at least
+one derivation; it is not production coverage or a conformance score.
 The examples use no aggregate sort key, so the Cor.1 §14.10 restriction
 concerning aggregate keys is not exercised by these examples.
 Each accepted program supplies an expansion tree. The checker replays its
@@ -195,7 +197,24 @@ parser decisions and leftmost derivations remains open.
 
 ### Derivation audit and remaining §5.2 obligations
 
-The six fixtures contain 162 inputs (118 positive, 44 negative).
+The six original fixtures retain their 162 inputs (118 accepted, 44 rejected).
+A focused four-input simple-CASE fixture adds the previously unvisited
+§20.7 required productions 466, 468, 471, 472 and 473. It checks the
+simple-CASE production's repeated clauses and optional ELSE, the operand-list
+group and repetition, and the selected mandatory value-expression alternatives
+against the corrected XML and a pre-planning C AST serializer. It includes
+one rejected missing-operand input. The combined runtime evidence therefore
+contains 166 rows (121 accepted, 45 rejected). The required-site report
+contains 1,072 XML-site rows across all 327 required productions: 142
+production rows have XML derivations, and 65 have explicit pre-planning C AST
+witnesses validated against PG18 and PG19 runtime CSVs. A missing
+`xml_witnesses` value means the corpus has no derivation for that production;
+a missing `c_ast_witnesses` value means no checked AST subtree links it to
+the corpus. Neither absence establishes that the parser lacks the syntax.
+Site-level `expected`, `observed` and `status` columns expose unvisited XML
+alternatives and repetitions separately from production derivations.
+In particular, production 471 only samples choice 1 of 2, and production
+473 only samples choice 1 of 9; their remaining alternatives are not proven.
 One strict extractor supplies recognition, AST/value checks and runtime
 evidence checks. A malformed, duplicated or unrecognized fixture row fails
 the extraction instead of disappearing from a regular-expression subset.
@@ -218,7 +237,7 @@ the corresponding prose rules.
 | L1.2: repetition | Independent XML repetition-unit checks; ordered CASE branches and COALESCE arguments, sort lists and decimal lexemes | Every reachable repetition, unbounded sizes and nullable repeated portions |
 | L1.3: optionality | Omitted/present XML-site observations; CASE ELSE, numeric signs, direction and NORMALIZE defaults in the C fixtures | Every optional arm and its interactions; no inference from an unvisited arm |
 | L1.4: groups | Direct interpretation of nested XML groups; ordered operands, grouping and nested character-function C trees | All mandatory nested groups and their C boundaries |
-| L1.5: re-expansion | Named XML child boundaries and leftmost CFG replay; C token categories/byte spans on all 162 inputs, public acceptance and existing value assertions | Complete source repertoire/tokenization, original identifier spelling in XML, complete C production trace and all derivations |
+| L1.5: re-expansion | Named XML child boundaries and leftmost CFG replay; C token categories/byte spans on all 166 inputs, public acceptance and existing value assertions | Complete source repertoire/tokenization, original identifier spelling in XML, complete C production trace and all derivations |
 
 All five verdicts remain **partial**. The initial grammar fixture supplies
 public acceptance decisions, not a complete C AST or a value oracle for every
@@ -240,6 +259,19 @@ identify the corpus, one-based row and expected validity; lexical observations
 from rejected programs can also appear. Neither this inventory nor its counts
 establish exhaustive branch coverage.
 
+Add `--required-site-report "$work/required-sites.csv"` to emit one row per
+XML site of each required production, including the corrected production
+ordinal, XML child path, expected/observed branch outcomes and the fixture
+witnesses. `c_ast_witnesses` is populated only when the supplied runtime CSVs
+have passed validation, and means the production occurs inside a subtree
+checked by an explicit pre-planning C AST fixture. A blank cell means this
+corpus does not connect that production to such an AST witness; it does not
+mean the parser lacks the production. Conversely, an XML `sampled` site is
+not proof that every alternative is implemented. The simple-CASE fixture
+connects productions 466, 468, 471, 472 and 473 and samples the listed
+selection, repetition, grouping and ELSE-option sites; unselected optional
+predicate alternatives remain visible as unverified.
+
 In a disposable database with the candidate installed, export the actual C
 token traces and existing pre-planning AST results from the same SQL loops:
 
@@ -249,6 +281,7 @@ psql -Xq -v ON_ERROR_STOP=1 -v derivation_evidence="$work/pg18.csv" \
 # Repeat against PG19, writing "$work/pg19.csv".
 python3 -B test/conformance/index.py "$ISO_PDF" "$ANNEX" \
     --derivation-report "$work/operators.csv" \
+    --required-site-report "$work/required-sites.csv" \
     --runtime-evidence "$work/pg18.csv" --runtime-evidence "$work/pg19.csv" \
     > "$work/index.csv"
 cmp "$work/index.csv" test/conformance/2024.csv
@@ -256,7 +289,7 @@ cmp "$work/index.csv" test/conformance/2024.csv
 
 The export uses server-side `COPY`, so its absolute path must be writable by
 the disposable server. SQL assertions compare public values with the existing
-fixture oracles. The indexer requires all 162 runtime rows exactly once, checks
+fixture oracles. The indexer requires all 166 runtime rows exactly once, checks
 both public acceptance and rejection, compares all C lexeme ranges with the
 independently recognized source, and compares available C shapes with the
 XML-checked fixtures. Evidence CSVs do not attest the installed library or the

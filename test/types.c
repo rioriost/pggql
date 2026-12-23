@@ -832,6 +832,25 @@ case_syntax_literal(const GqlScalarExpr *expr)
 	return value.val.boolean ? "TRUE" : "FALSE";
 }
 
+static void
+append_simple_case_operands(StringInfo shape, const GqlScalarExpr *condition,
+						   bool *first)
+{
+	if (condition->kind == GQL_SCALAR_OR)
+	{
+		append_simple_case_operands(shape, condition->left, first);
+		append_simple_case_operands(shape, condition->right, first);
+		return;
+	}
+	VERIFY(condition->kind == GQL_SCALAR_COMPARE &&
+		   condition->comparison == GQL_COMPARE_EQ &&
+		   condition->left && condition->left->kind == GQL_SCALAR_CASE_OPERAND &&
+		   condition->right);
+	appendStringInfo(shape, "%s%s", *first ? "" : ", ",
+					 case_syntax_literal(condition->right));
+	*first = false;
+}
+
 /* Inspect the parsed branches before type resolution or constant folding. */
 PG_FUNCTION_INFO_V1(pg_gql_test_case_syntax);
 
@@ -848,7 +867,28 @@ pg_gql_test_case_syntax(PG_FUNCTION_ARGS)
 	VERIFY(projection->kind == GQL_EXPR_COMPOUND && projection->compound);
 	node = projection->compound;
 	initStringInfo(&shape);
-	if (node->kind == GQL_SCALAR_CASE)
+	if (node->kind == GQL_SCALAR_SIMPLE_CASE)
+	{
+		const GqlScalarExpr *branch = node->right;
+
+		appendStringInfo(&shape, "CASE %s", case_syntax_literal(node->left));
+		for (;;)
+		{
+			bool first = true;
+
+			VERIFY(branch && branch->kind == GQL_SCALAR_CASE && branch->left && branch->right);
+			appendStringInfoString(&shape, " WHEN ");
+			append_simple_case_operands(&shape, branch->left, &first);
+			appendStringInfo(&shape, " THEN %s", case_syntax_literal(branch->right));
+			if (!branch->continues_conditional)
+				break;
+			branch = branch->otherwise;
+		}
+		if (branch->otherwise)
+			appendStringInfo(&shape, " ELSE %s", case_syntax_literal(branch->otherwise));
+		appendStringInfoString(&shape, " END");
+	}
+	else if (node->kind == GQL_SCALAR_CASE)
 	{
 		appendStringInfoString(&shape, "CASE");
 		for (;;)
