@@ -1,6 +1,57 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C16 root-only directory 拒否の限定接続（2026-12-23）
+## 現在の再開点：C33 Bookworm Unicode 版境界（2026-12-23）
+
+調査基準は clean `d5cf1d785c74f7ca57101d53ddf2a7794001f6bc`。
+製品・構成・台帳の判定は変更していない。
+独立したネットワークなしの一時 guest と一時 PostgreSQL instance で、通常 image の
+`unicode_version()`、`icu_unicode_version()`、ICU 実 API および package を照会した。
+ICU の UCA は `ucol_open("root")` / `ucol_getUCAVersion` による値。
+
+| image | PostgreSQL | server Unicode | ICU package / ICU Unicode / CLDR / UCA | server と ICU Unicode |
+| --- | --- | --- | --- | --- |
+| `pggql-q196-resume:18-bookworm` | 18.7 | 16.0 | 72.1-3+deb12u1 / 15.0 / 42.0 / 15.0 | 不一致 |
+| `pggql-q196-resume:19-bookworm` | 19.0 | 17.0 | 72.1-3+deb12u1 / 15.0 / 42.0 / 15.0 | 不一致 |
+
+image ID は順に `8cff7193561607aea7c9567d92868fc0cafad654d063aa5c36b707b07edcab16`、
+`27e3056f9f86a31dfb809daab5531fbc36f2b35674f23e34fb9d029e0d00f074`。
+両 postgres の `ldd` は ICU 72 の i18n/uc/data を示した。照会 SQL は
+`SELECT current_setting('server_version'),getdatabaseencoding(),unicode_version(),icu_unicode_version(),unicode_version()=icu_unicode_version()`。
+各 instance は UTF8、localhost 無効・専用 socket、検査後に停止・削除した。
+同 image の ICU API から ICU 72.1、Unicode 15.0、CLDR 42.0、UCA 15.0 を取得した。
+
+PG18 は `unicode_xid.h`、PG19 は `unicode_xid_17.h` を選ぶ。公開 UCD の
+`DerivedCoreProperties.txt` 16.0 と17.0を取得し、
+`python3 -B tools/gen-unicode-xid.py --check < "$file"` で対応する tracked header の
+byte 一致を確認した。入力 SHA-256 は順に
+`39d35161f2954497f69e08bdb9e701493f476a3d30222de20028feda36c1dabd`、
+`24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08`。
+これは生成元の一致であり、実 lexer の全 XID 動作や他の Unicode 義務の再検証ではない。
+
+中央 coordinator による ISO/IEC 39075:2024 §24.2(2) 本文の直接確認では、
+13.0.0 以上の特定 Unicode version と、その版に同期する UTS #10・UAX #15・
+UAX #31 への適合を主張する必要がある。各 library の内部版が異なるだけで直ちに
+規格違反と断定できず、単一の主張版に対する各機能の実動作の検証が必要。
+Cor.1 の §24.2 Unicode 段落を今回直接照合できておらず、変更の有無は未確認。
+どちらの library 版も13.0以上だが、それだけでは4義務の適合証明にならない。
+
+現 `uca_root_collator` は ICU Unicode 16.0/CLDR 46 または17.0/CLDR 48 のみ
+受け入れ、UCA と ICU Unicode の一致も要求する。上記 Bookworm 値はこの実装条件に
+合わないが、今回 `gql.uca_compare` 自体は実行していない。
+`test/conformance/unicode.sh --server-only` は server 側 corpus を検査して照合検査前に
+終了する。`tools/iso_coverage.py` は版・入力・件数と同期を含む完全結果がなければ
+`24.2:2.version`, `24.2:2.UTS10`, `24.2:2.UAX15`, `24.2:2.UAX31`
+を一括 unverified にする。このゲートは現行の証拠要件であり、規範の文言そのものではない。
+
+再開時は Cor.1 原文を照合し、どの単一版を主張するかと通常 Bookworm を維持する
+方針を確定した上で、その版の固定入力に対する正規化・case・数字・XID および照合の
+必要範囲を各 PG で実証し、実装の ICU 制限と判定器の分離可能性を評価すること。
+現行の完全ゲートを通すには PG18 は Unicode 16/CLDR 46、PG19 は Unicode 17/CLDR 48 の
+同期環境と対応する完全 corpus が必要だが、それは別構成であり通常 Bookworm の合格に
+転用できない。今回 corpus 全件、4構成 matrix、製品の UCA 関数は再実行していない。
+4 ID は unverified、P1 は未完のまま。専用一時 guest と入力は削除済み。
+
+## 前回の再開点：C16 root-only directory 拒否の限定接続（2026-12-23）
 
 候補 `c90197f2c5b1acbb958dd7fcf4b8925e2f61c8d0` の6ファイル差分を
 C28 後の `fae43170b8477a72c6d41737dd82f331175bdb69` 上へ
