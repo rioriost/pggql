@@ -212,8 +212,9 @@ one rejected missing-operand input. The combined runtime evidence therefore
 contains 166 rows (121 accepted, 45 rejected). A further 18-input MATCH
 pattern fixture contains 15 accepted and three rejected programs, for 184
 rows. A 22-input aggregate fixture adds 16 accepted and six rejected programs,
-for 206 total rows. The required-site report contains 1,072 XML-site rows across all
-327 required productions: 184 production rows have XML derivations, and
+for 206 total rows. A 24-input lexical fixture adds 22 accepted and two rejected
+programs, for 230 rows. The required-site report contains 1,072 XML-site rows across all
+327 required productions: 208 production rows have XML derivations, and
 123 have explicit pre-planning C AST subtree witnesses validated against
 PG18 and PG19 runtime CSVs. A missing
 `xml_witnesses` value means the corpus has no derivation for that production;
@@ -228,6 +229,32 @@ Site-level `expected`, `observed` and `status` columns expose unvisited XML
 alternatives and repetitions separately from production derivations.
 In particular, production 471 only samples choice 1 of 2, and production
 473 only samples choice 1 of 9; their remaining alternatives are not proven.
+
+The lexical audit now also descends into the selected children of bounded
+external substitutions. Reinterpreting the earlier 206 inputs this way changes
+the derived production count from 184 to 190; the 24 new inputs increase it
+to 208. The corresponding site states are 373/68/613/18, 380/71/603/18 and
+435/70/549/18 (sampled/partial/unverified/external), respectively. These are
+not comparable as fixture-only gains across the audit-method change. Under the
+new method 119 production IDs lack an XML derivation and 204 lack a checked
+C AST subtree. Token witnesses are separate: 37 production rows and 94
+non-production site rows have a same-input XML/token intersection.
+
+The lexical fixture connects corrected XML quoted-string and delimited-name
+derivations with the real C lexer token spelling, byte span and decoded bytes,
+and with public values. It samples the nine short escapes, four- and six-digit
+Unicode escapes, doubled delimiters, and the empty, single and repeated
+representation cases applicable to each quoted form. It uses required label
+and property names, rather than a delimited binding variable. The optional
+`no escape` specification is not exercised. The opaque character-representation
+and string-literal-character productions are instantiated only for this bounded
+ASCII repertoire and the selected escape route; their external conditions and
+Unicode repertoire are not proven. The double-quoted-name recognition after
+`.` or `:` is specific to these fixtures, not a general lexer specification.
+Existing numeric fixtures cover selected sign and scientific-token boundaries;
+Unicode identifier classes, numeric suffixes, other delimiters and lexical prose
+conditions remain open. The two rejected escape examples do not establish a
+required diagnostic for all nonconforming literals.
 
 The MATCH fixture derives the written nodes, full-edge directions, label
 operator tree and property pairs from XML and compares them with the C
@@ -286,7 +313,7 @@ the corresponding prose rules.
 | L1.2: repetition | Independent XML repetition-unit checks; ordered CASE branches and COALESCE arguments, sort lists and decimal lexemes | Every reachable repetition, unbounded sizes and nullable repeated portions |
 | L1.3: optionality | Omitted/present XML-site observations; CASE ELSE, numeric signs, direction and NORMALIZE defaults in the C fixtures | Every optional arm and its interactions; no inference from an unvisited arm |
 | L1.4: groups | Direct interpretation of nested XML groups; ordered operands, grouping and nested character-function C trees | All mandatory nested groups and their C boundaries |
-| L1.5: re-expansion | Named XML child boundaries and leftmost CFG replay; C token categories/byte spans on all 206 inputs, public acceptance and existing value assertions | Complete source repertoire/tokenization, original identifier spelling outside the pattern fixture, complete C production trace and all derivations |
+| L1.5: re-expansion | Named XML child boundaries and leftmost CFG replay; C token categories/byte spans on all 230 inputs, public acceptance and existing value assertions | Complete source repertoire/tokenization, original identifier spelling outside the selected fixtures, complete C production trace and all derivations |
 
 All five verdicts remain **partial**. The initial grammar fixture supplies
 public acceptance decisions, not a complete C AST or a value oracle for every
@@ -324,6 +351,10 @@ predicate alternatives remain visible as unverified.
 site's witnesses. It requires the same fixture input on both sides, but does
 not identify a particular occurrence when a production appears more than
 once; a nonempty value is not a full C trace of that site.
+`token_witnesses` and `site_token_witnesses` similarly record the bounded
+quoted-token fixture and its same-input intersection with XML site witnesses.
+They are lexer evidence, not AST witnesses, and do not trace an individual
+occurrence when a production appears repeatedly.
 
 In a disposable database with the candidate installed, export the actual C
 token traces and existing pre-planning AST results from the same SQL loops:
@@ -342,9 +373,10 @@ cmp "$work/index.csv" test/conformance/2024.csv
 
 The export uses server-side `COPY`, so its absolute path must be writable by
 the disposable server. SQL assertions compare public values with the existing
-fixture oracles. The indexer requires all 206 runtime rows exactly once, checks
+fixture oracles. The indexer requires all 230 runtime rows exactly once, checks
 both public acceptance and rejection, compares all C lexeme ranges with the
-independently recognized source, and compares available C shapes with the
+independently recognized source, checks decoded bytes for the lexical fixture,
+and compares available C shapes with the
 XML-checked fixtures. Evidence CSVs do not attest the installed library or the
 server version: record the candidate fingerprint, version and successful
 targeted regression separately. Delete the temporary directory after review.

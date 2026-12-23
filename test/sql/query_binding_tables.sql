@@ -3763,6 +3763,7 @@ END $group_alias_error$;
 -- independently checks these whole programs, including the negatives.
 CREATE TEMP TABLE derivation_evidence (
     corpus text, source text, valid boolean, public_accepted boolean, ast text, lexemes text,
+    token_value text,
     PRIMARY KEY (corpus, source)
 );
 
@@ -3912,6 +3913,79 @@ BEGIN
             VALUES ('literal', item.src, item.valid, ok);
     END LOOP;
 END $literal_derivation$;
+
+CREATE FUNCTION pg_temp.quoted_tokens(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_quoted_tokens' LANGUAGE C STRICT;
+
+-- §21.2 SR 40–52. The lexer bytes and public result must agree independently.
+DO $lexical_derivation$
+DECLARE
+    item record;
+    decoded text;
+    actual text;
+    ok boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH lexical_evidence ANY');
+    PERFORM gql.request('SESSION SET GRAPH lexical_evidence');
+    PERFORM gql.request('INSERT (:`a``b` {`a``b`:7}),(:ab {ab:7}),(:a {a:7})');
+    ASSERT pg_temp.quoted_tokens($q$RETURN '' AS v NEXT RETURN 'A' AS v$q$) = ':41';
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN '\\' AS v$q$, '5c', 'text'),
+        ($q$RETURN '\'' AS v$q$, '27', 'text'),
+        ($q$RETURN '\"' AS v$q$, '22', 'text'),
+        ($q$RETURN '\`' AS v$q$, '60', 'text'),
+        ($q$RETURN '\t' AS v$q$, '09', 'text'),
+        ($q$RETURN '\b' AS v$q$, '08', 'text'),
+        ($q$RETURN '\n' AS v$q$, '0a', 'text'),
+        ($q$RETURN '\r' AS v$q$, '0d', 'text'),
+        ($q$RETURN '\f' AS v$q$, '0c', 'text'),
+        ($q$RETURN '\u0041' AS v$q$, '41', 'text'),
+        ($q$RETURN '\U01F600' AS v$q$, 'f09f9880', 'text'),
+        ($q$RETURN "\u0061\n" AS v$q$, '610a', 'text'),
+        ($q$RETURN 'Ab''c' AS v$q$, '41622763', 'text'),
+        ($q$RETURN '' AS v$q$, '', 'text'),
+        ($q$RETURN "" AS v$q$, '', 'text'),
+        ($q$RETURN "a" AS v$q$, '61', 'text'),
+        ($q$RETURN "A""b" AS v$q$, '412262', 'text'),
+        ($q$MATCH (n:`a``b`) RETURN n.`a``b` AS v$q$, '616062:616062', 'name'),
+        ($q$MATCH (n:`a\u0062`) RETURN n.`ab` AS v$q$, '6162:6162', 'name'),
+        ($q$MATCH (n:`a\`b`) RETURN n.`a``b` AS v$q$, '616062:616062', 'name'),
+        ($q$MATCH (n:`a`) RETURN n.`a` AS v$q$, '61:61', 'name'),
+        ($q$MATCH (n:"ab") RETURN n."ab" AS v$q$, '6162:6162', 'name'),
+        ($q$RETURN '\u12' AS v$q$, NULL, 'text'),
+        ($q$RETURN '\x' AS v$q$, NULL, 'text')
+    ) AS cases(src, expected, carrier)
+    LOOP
+        BEGIN
+            decoded := pg_temp.quoted_tokens(item.src);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            decoded := NULL;
+        END;
+        ASSERT decoded IS NOT DISTINCT FROM item.expected, item.src;
+        ok := true;
+        BEGIN
+            IF item.carrier = 'text' THEN
+                SELECT encode(convert_to(v, 'UTF8'), 'hex') INTO STRICT actual
+                    FROM gql.request(item.src) t(v text);
+                ASSERT actual = item.expected, item.src;
+            ELSE
+                SELECT (gql.unpack_numeric_scalar(v)).exact::text INTO STRICT actual
+                    FROM gql.request(item.src) t(v gql.property_scalar);
+                ASSERT actual = '7', item.src;
+            END IF;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ok := false;
+        END;
+        ASSERT ok = (item.expected IS NOT NULL), item.src;
+        IF ok THEN
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
+        END IF;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, token_value)
+            VALUES ('lexical', item.src, item.expected IS NOT NULL, ok, decoded);
+    END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH bag');
+    PERFORM gql.request('DROP GRAPH lexical_evidence');
+END $lexical_derivation$;
 
 CREATE FUNCTION pg_temp.case_syntax(text) RETURNS text
 AS '$libdir/pg_gql', 'pg_gql_test_case_syntax' LANGUAGE C STRICT;
@@ -4337,7 +4411,7 @@ BEGIN
         UPDATE derivation_evidence SET lexemes = spans
             WHERE corpus = item.corpus AND source = item.source;
     END LOOP;
-    ASSERT (SELECT count(*) = 206 FROM derivation_evidence);
+    ASSERT (SELECT count(*) = 230 FROM derivation_evidence);
 END $derivation_tokens$;
 
 \if :{?derivation_evidence}

@@ -49,7 +49,11 @@ class InventoryTests(unittest.TestCase):
         extract = indexer["corpus_cases"]
         sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()
         cases = list(extract(sql))
-        self.assertEqual(len(cases), 206)
+        self.assertEqual(len(cases), 230)
+        lexical = [case for case in cases if case.corpus == "lexical"]
+        self.assertEqual(len(lexical), 24)
+        self.assertTrue(all(case.valid for case in lexical[:22]))
+        self.assertFalse(any(case.valid for case in lexical[22:]))
         simple = [case for case in cases if case.corpus == "simple_case"]
         self.assertEqual(len(simple), 4)
         self.assertEqual([case.valid for case in simple], [True, True, True, False])
@@ -71,7 +75,8 @@ class InventoryTests(unittest.TestCase):
                                     "'MATCH (n) RETURN n IS NULL AS x', TRUE, 1", 1),
                         sql.replace("END $sort_derivation$;", "", 1),
                         sql.replace("END $pattern_derivation$;", "", 1),
-                        sql.replace("END $aggregate_derivation$;", "", 1)):
+                        sql.replace("END $aggregate_derivation$;", "", 1),
+                        sql.replace("END $lexical_derivation$;", "", 1)):
             with self.subTest(), self.assertRaises(ValueError):
                 list(extract(damaged))
         case = next(c for c in cases if c.corpus == "sort" and c.valid)
@@ -104,6 +109,85 @@ class InventoryTests(unittest.TestCase):
             write([dict(row, ast=row["ast"].replace("DISTINCT", "ALL"))])
             with self.assertRaises(ValueError):
                 check(path, [aggregate], {(aggregate.corpus, aggregate.source): trace})
+        with tempfile.TemporaryDirectory(prefix="pggql-token-evidence-") as directory:
+            path = Path(directory) / "runtime.csv"
+            case = lexical[0]
+            row = dict(corpus=case.corpus, source=case.source, valid="t", public_accepted="t",
+                       ast="", lexemes=trace, token_value=case.fields[1][1:-1])
+            def write_token(value):
+                with path.open("w") as stream:
+                    out = csv.DictWriter(stream, fieldnames=row)
+                    out.writeheader()
+                    out.writerow(dict(row, token_value=value))
+            write_token(row["token_value"])
+            check(path, [case], {(case.corpus, case.source): trace})
+            write_token("00")
+            with self.assertRaisesRegex(ValueError, "decoded token value"):
+                check(path, [case], {(case.corpus, case.source): trace})
+
+    def test_quoted_xml_decoding_and_external_recursion(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        token = lambda text: ("token", text)
+        rules = {
+            "character string literal": [("unbroken single quoted character sequence",)],
+            "unbroken single quoted character sequence": [(token("'"), "single quoted character representation", token("'"))],
+            "single quoted character representation": [("character representation",), ("double single quote",)],
+            "double single quote": [(token("'"), token("'"))],
+            "escaped character": [("escaped newline",), ("escaped reverse solidus",)],
+            "escaped newline": [(token("\\"), token("n"))],
+            "escaped reverse solidus": [(token("\\"), token("\\"))],
+        }
+        for spelling, expected in [(r"'\n'", "0a"), (r"'\\'", "5c"), ("''''", "27"), ("'A'", "41")]:
+            self.assertEqual(indexer["quoted_xml_value"](rules, spelling), expected)
+        with self.assertRaisesRegex(ValueError, "invalid quoted"):
+            indexer["quoted_xml_value"](rules, r"'\x'")
+        grammar = ET.fromstring(
+            '<grammar><BNFdef name="character representation"><rhs><seeTheRules/></rhs></BNFdef>'
+            '<BNFdef name="escaped character"><rhs><BNF name="escaped newline"/></rhs></BNFdef>'
+            '<BNFdef name="escaped newline"><rhs><terminalsymbol>x</terminalsymbol></rhs></BNFdef></grammar>')
+        node = indexer["Derivation"]
+        leaf = node("escaped newline", (token("x"),), ())
+        child = node("escaped character", ("escaped newline",), (leaf,))
+        tree = node("character representation", ("escaped character",), (child,))
+        audit = indexer["XmlDerivationAudit"](grammar)
+        audit.witness = "lexical:1:valid"
+        audit.check(tree, {"character representation": [("escaped character",)]})
+        self.assertIn("lexical:1:valid", audit.hits[3, "rhs", "production", "derived"])
+
+    def test_lexical_sites_require_same_token_witness(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        required = {
+            633: "single quoted character sequence", 634: "double quoted character sequence",
+            635: "accent quoted character sequence", 637: "unbroken single quoted character sequence",
+            638: "unbroken double quoted character sequence", 639: "unbroken accent quoted character sequence",
+            640: "single quoted character representation", 641: "double quoted character representation",
+            642: "accent quoted character representation", 646: "double grave accent",
+            648: "escaped character", 649: "escaped reverse solidus", 650: "escaped quote",
+            651: "escaped double quote", 652: "escaped grave accent", 653: "escaped tab",
+            654: "escaped backspace", 655: "escaped newline", 656: "escaped carriage return",
+            657: "escaped form feed", 658: "unicode escape value", 659: "unicode 4 digit escape value",
+            660: "unicode 6 digit escape value", 711: "delimited identifier",
+        }
+        witness = "lexical:1:valid"
+        audit = SimpleNamespace(definitions={name: (number, None) for number, name in required.items()},
+                                hits=defaultdict(set),
+                                token_witnesses={number: {witness} for number in required})
+        sites = {
+            **{(n, "rhs/1", "option"): ("absent",) for n in (633, 634, 635)},
+            **{(n, "rhs/2", "option"): ("absent", "present") for n in (637, 638)},
+            (639, "rhs/2", "option"): ("present",),
+            **{(n, "rhs/2/2", "repeat"): ("one", "many") for n in (637, 638, 639)},
+            **{(n, "rhs", "choice"): ("1", "2") for n in (640, 641, 642, 658, 711)},
+            (648, "rhs", "choice"): tuple(str(i) for i in range(1, 11)),
+        }
+        for (number, route, op), outcomes in sites.items():
+            for outcome in outcomes:
+                audit.hits[number, route, op, outcome].add(witness)
+        cases = [SimpleNamespace(valid=True)]
+        indexer["check_c16_lexical_sites"](audit, cases)
+        audit.token_witnesses[648].clear()
+        with self.assertRaisesRegex(ValueError, "lacks a checked C token"):
+            indexer["check_c16_lexical_sites"](audit, cases)
 
     def test_aggregate_xml_shape_preserves_function_quantifier_and_operand(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
@@ -233,11 +317,15 @@ class InventoryTests(unittest.TestCase):
             with tempfile.TemporaryDirectory(prefix="pggql-pattern-sites-") as directory:
                 path = Path(directory) / "sites.csv"
                 for verified in (False, True):
-                    write(path, SimpleNamespace(definitions={"path": (195, None)}), verified)
+                    write(path, SimpleNamespace(definitions={"path": (195, None)},
+                                                token_witnesses={195: {"pattern:2:valid"}}), verified)
                     with path.open() as stream:
                         rows = list(csv.DictReader(stream))
                     self.assertEqual(rows[0]["site_c_ast_witnesses"], "")
                     self.assertEqual(rows[1]["site_c_ast_witnesses"],
+                                     "pattern:2:valid" if verified else "")
+                    self.assertEqual(rows[0]["site_token_witnesses"], "")
+                    self.assertEqual(rows[1]["site_token_witnesses"],
                                      "pattern:2:valid" if verified else "")
         finally:
             namespace["production_site_rows"] = previous

@@ -21,6 +21,7 @@ CORPORA = {
     "grammar": (43, r"'([^']+)', (true|false), ([0-3])"),
     "literal": (26, r"\$q\$(.+?)\$q\$, (true|false), '([a-z]+)', "
                r"('[^']*'|NULL|\$value\$.*?\$value\$|E'[^']*'), ('[^']*'|NULL)"),
+    "lexical": (24, r"\$q\$(.+?)\$q\$, ('[0-9a-f:]*'|NULL), '(text|name)'"),
     "case": (9, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (true|false|NULL)"),
     "simple_case": (4, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (true|false|NULL)"),
     "pattern": (18, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (ARRAY\[[0-9, ]*\]|NULL)"),
@@ -175,7 +176,8 @@ def productions(grammar):
     rules = defaultdict(list)
     names = {definition.attrib["name"] for definition in grammar}
     synthetic = 0
-    doubled_quotes = {"double single quote": "quote", "double double quote": "double quote"}
+    doubled_quotes = {"double single quote": "quote", "double double quote": "double quote",
+                      "double grave accent": "grave accent"}
 
     def group(node, lhs):
         nonlocal synthetic
@@ -342,6 +344,7 @@ class XmlDerivationAudit:
                             for i, d in enumerate(corrected, 1)}
         self.hits = defaultdict(set)
         self.c_ast_witnesses = defaultdict(set)
+        self.token_witnesses = defaultdict(set)
         self.witness = ""
 
     def check(self, tree, substitutions):
@@ -350,6 +353,8 @@ class XmlDerivationAudit:
             if tree.rhs not in substitutions[tree.symbol]:
                 raise ValueError(f"unapproved lexical substitution in {tree.symbol!r}")
             self.hits[ordinal, "rhs", "production", "instantiated"].add(self.witness)
+            for child in tree.children:
+                self.check(child, substitutions)
             return
         atoms = []
 
@@ -390,6 +395,14 @@ def record_c_ast_subtree(audit, node):
         record_c_ast_subtree(audit, child)
 
 
+def record_token_subtree(audit, node):
+    ordinal = audit.definitions.get(node.symbol)
+    if ordinal is not None:
+        audit.token_witnesses[ordinal[0]].add(audit.witness)
+    for child in node.children:
+        record_token_subtree(audit, child)
+
+
 def production_site_rows(audit):
     """Yield every XML site of each required production, including unvisited sites."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -424,12 +437,15 @@ def write_required_site_report(path, audit, runtime_verified):
         out = csv.writer(stream, lineterminator="\n")
         out.writerow(("production", "name", "xml_path", "operation", "expected",
                       "observed", "xml_witnesses", "c_ast_witnesses",
-                      "site_c_ast_witnesses", "status"))
+                      "site_c_ast_witnesses", "token_witnesses", "site_token_witnesses", "status"))
         for ordinal, route, operation, expected, observed, witnesses, c_ast, status in production_site_rows(audit):
             site_c_ast = " ".join(sorted(set(witnesses.split()) & set(c_ast.split())))
+            tokens = sorted(audit.token_witnesses.get(ordinal, ()))
+            site_tokens = " ".join(sorted(set(witnesses.split()) & set(tokens)))
             out.writerow((ordinal, names[ordinal], route, operation, expected, observed,
-                          witnesses, c_ast if runtime_verified else "",
-                          site_c_ast if runtime_verified else "", status))
+                          witnesses, c_ast if runtime_verified else "", site_c_ast if runtime_verified else "",
+                          " ".join(tokens) if runtime_verified else "",
+                          site_tokens if runtime_verified else "", status))
 
 
 def write_derivation_report(path, audit):
@@ -473,6 +489,9 @@ def check_runtime_evidence(path, cases, traces):
             raise ValueError(f"runtime acceptance disagrees for {key!r}")
         if row["lexemes"] != (traces[key] or ""):
             raise ValueError(f"C token spans disagree with XML lexemes for {key!r}")
+        if case.corpus == "lexical" and row["token_value"] != (
+                "" if case.fields[1] == "NULL" else case.fields[1][1:-1]):
+            raise ValueError(f"C decoded token value disagrees for {key!r}")
         if case.corpus in ("case", "simple_case", "pattern", "aggregate", "arithmetic", "character", "sort"):
             shape = case.fields[1]
             expected_shape = "" if shape == "NULL" else shape[3:-3] if shape.startswith("$q$") else shape[1:-1]
@@ -482,11 +501,51 @@ def check_runtime_evidence(path, cases, traces):
 
 def corpus_words(source):
     scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
-    single_quoted = r"'(?:''|\\[A-Za-z]|[A-Za-z ])*'"
-    double_quoted = r'"(?:""|\\[A-Za-z]|[A-Za-z ])*"'
+    single_quoted = r"'(?:''|\\.|[A-Za-z0-9 ])*'"
+    double_quoted = r'"(?:""|\\.|[A-Za-z0-9 ])*"'
+    accent_quoted = r"`(?:``|\\.|[A-Za-z0-9 ])*`"
     return list(re.finditer(
-        rf"{scientific}|[A-Za-z_0-9]+|{single_quoted}|{double_quoted}"
+        rf"{scientific}|[A-Za-z_0-9]+|{single_quoted}|{double_quoted}|{accent_quoted}"
         r"|<-\[|\]->|-\[|\]-|[\[\]()+*/,{}:.=&|!-]", source))
+
+
+def quoted_lexical_rules(rules):
+    quoted = dict(rules)
+    quoted["character representation"] = [("string literal character",), ("escaped character",)]
+    quoted["string literal character"] = [(("token", c),) for c in ascii_letters + " 0123456789"]
+    return quoted
+
+
+def quoted_xml_value(rules, word):
+    """Decode the bounded ASCII spelling through its selected XML representation nodes."""
+    quoted = quoted_lexical_rules(rules)
+    symbol = "delimited identifier" if word[0] == "`" else "character string literal"
+    tree = token_derivation(quoted, symbol, [("token", c) for c in word])
+    if tree is None:
+        raise ValueError("invalid quoted lexical witness")
+    mappings = {"escaped reverse solidus": "\\", "escaped quote": "'",
+                "escaped double quote": '"', "escaped grave accent": "`",
+                "escaped tab": "\t", "escaped backspace": "\b",
+                "escaped newline": "\n", "escaped carriage return": "\r",
+                "escaped form feed": "\f", "double single quote": "'",
+                "double double quote": '"', "double grave accent": "`"}
+
+    def decode(node):
+        if node.symbol in mappings:
+            return mappings[node.symbol]
+        if node.symbol in ("unicode 4 digit escape value", "unicode 6 digit escape value"):
+            spelling = "".join(part for _, part in replay_derivation(quoted, node.symbol, node))
+            codepoint = int(spelling[2:], 16)
+            if codepoint > 0x10ffff or 0xd800 <= codepoint <= 0xdfff:
+                raise ValueError("Unicode escape is not a scalar")
+            return chr(codepoint)
+        if node.symbol == "string literal character":
+            return "".join(part for _, part in replay_derivation(quoted, node.symbol, node))
+        if node.symbol in ("quote", "double quote", "grave accent"):
+            return ""
+        return "".join(decode(child) for child in node.children)
+
+    return decode(tree).encode("utf-8").hex()
 
 
 def derive_corpus_program(rules, source, audit=None):
@@ -503,9 +562,7 @@ def derive_corpus_program(rules, source, audit=None):
         raise ValueError("unexpected test terminal")
     # §21.2 SR31–32 and SR40–41. The two opaque productions
     # are instantiated for the witnessed ASCII repertoire only.
-    quoted_rules = dict(rules)
-    quoted_rules["character representation"] = [("string literal character",), ("escaped newline",)]
-    quoted_rules["string literal character"] = [(("token", c),) for c in ascii_letters + " "]
+    quoted_rules = quoted_lexical_rules(rules)
     terminals = {symbol[1] for alternatives in rules.values() for rhs in alternatives
                  for symbol in rhs if isinstance(symbol, tuple)}
     lexical = defaultdict(set)
@@ -523,8 +580,13 @@ def derive_corpus_program(rules, source, audit=None):
             symbol = "unsigned decimal integer"
             kind = "extended-integer" if "_" in word or (len(word) > 1 and word[0] == "0") else "integer"
         elif word[0] in ("'", '"'):
-            symbol = "character string literal"
+            # The bounded corpus uses double-quoted names only after ':' or '.'.
+            symbol = ("delimited identifier" if word[0] == '"' and tokens and
+                      tokens[-1] in (("token", "."), ("token", ":")) else "character string literal")
             kind = "single-quoted" if word[0] == "'" else "double-quoted"
+        elif word[0] == "`":
+            symbol = "delimited identifier"
+            kind = "delimited-identifier"
         else:
             symbol = None
             kind = {"+": "plus", "-": "minus"}.get(word, "word" if word[0].isalnum() or word[0] == "_" else "punctuation")
@@ -532,9 +594,8 @@ def derive_corpus_program(rules, source, audit=None):
             tokens.append(("token", word.upper() if word.upper() in terminals else "id"))
         else:
             if word not in lexical[symbol]:
-                if symbol == "character string literal":
-                    start = f"unbroken {kind.replace('-', ' ')} character sequence"
-                    derivation = token_derivation(quoted_rules, start, [("token", c) for c in word])
+                if symbol in ("character string literal", "delimited identifier"):
+                    derivation = token_derivation(quoted_rules, symbol, [("token", c) for c in word])
                 else:
                     derivation = token_derivation(rules, symbol, [("token", c) for c in word.upper()])
                 if derivation is None:
@@ -543,7 +604,10 @@ def derive_corpus_program(rules, source, audit=None):
                     audit.check(derivation, {
                         name: quoted_rules[name] for name in
                         ("character representation", "string literal character")
-                    } if symbol == "character string literal" else {})
+                    } if symbol in ("character string literal", "delimited identifier") else {})
+                    if audit.witness.startswith("lexical:") and symbol in (
+                            "character string literal", "delimited identifier"):
+                        record_token_subtree(audit, derivation)
                 lexical[symbol].add(word)
             tokens.append(("lexeme", word))
         trace.append(f"{kind}:{match.start()}-{match.end()}")
@@ -990,6 +1054,11 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
         if (accepted is not None) != case.valid:
             raise ValueError(f"unexpected XML derivation for {case.source!r}")
         traces[case.corpus, case.source] = trace
+        if case.corpus == "lexical" and case.valid:
+            values = [quoted_xml_value(rules, word.group()) for word in corpus_words(case.source)
+                      if word.group()[0] in ("'", '"', "`")]
+            if ":".join(values) != case.fields[1][1:-1]:
+                raise ValueError(f"XML decoded value disagrees for {case.source!r}")
         if case.corpus == "literal":
             expected = case.fields[-1]
             if trace != (None if expected == "NULL" else expected[1:-1]):
@@ -1029,6 +1098,7 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
         if shape != (None if expected == "NULL" else expected[1:-1]):
             raise ValueError(f"unexpected XML pattern structure for {source!r}")
     check_c16_pattern_sites(audit, groups["pattern"])
+    check_c16_lexical_sites(audit, groups["lexical"])
     numeric = numeric_rules(rules)
     for index, case in enumerate(groups["aggregate"], 1):
         source, expected, _ = case.fields
@@ -1057,6 +1127,60 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
         write_derivation_report(report, audit)
     if required_site_report is not None:
         write_required_site_report(required_site_report, audit, bool(runtime))
+
+
+def check_c16_lexical_sites(audit, cases):
+    """Keep the selected quoted XML alternatives tied to actual decoded tokens."""
+    required = {
+        633: "single quoted character sequence", 634: "double quoted character sequence",
+        635: "accent quoted character sequence", 637: "unbroken single quoted character sequence",
+        638: "unbroken double quoted character sequence", 639: "unbroken accent quoted character sequence",
+        640: "single quoted character representation", 641: "double quoted character representation",
+        642: "accent quoted character representation", 646: "double grave accent",
+        648: "escaped character", 649: "escaped reverse solidus", 650: "escaped quote",
+        651: "escaped double quote", 652: "escaped grave accent", 653: "escaped tab",
+        654: "escaped backspace", 655: "escaped newline", 656: "escaped carriage return",
+        657: "escaped form feed", 658: "unicode escape value", 659: "unicode 4 digit escape value",
+        660: "unicode 6 digit escape value", 711: "delimited identifier",
+    }
+    definitions = {ordinal: name for name, (ordinal, _) in audit.definitions.items()}
+    if any(definitions.get(ordinal) != name for ordinal, name in required.items()):
+        raise ValueError("corrected XML lexical production ordinals changed")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools import iso_coverage as coverage
+    classified = coverage.index()
+    coverage.evidence(classified)
+    mandatory = {int(key.split(":BNF")[1]) for key, rule in classified.items()
+                 if ":BNF" in key and rule.scope == "required"}
+    if not required.keys() <= mandatory:
+        raise ValueError("lexical site link includes a non-required production")
+    witnesses = {f"lexical:{i}:valid" for i, case in enumerate(cases, 1) if case.valid}
+    for ordinal in required:
+        if not audit.token_witnesses.get(ordinal, set()) & witnesses:
+            raise ValueError(f"lexical production {ordinal} lacks a checked C token")
+    sites = {
+        (633, "rhs/1", "option"): {"absent"},
+        (634, "rhs/1", "option"): {"absent"},
+        (635, "rhs/1", "option"): {"absent"},
+        (637, "rhs/2", "option"): {"absent", "present"},
+        (637, "rhs/2/2", "repeat"): {"one", "many"},
+        (638, "rhs/2", "option"): {"absent", "present"},
+        (638, "rhs/2/2", "repeat"): {"one", "many"},
+        (639, "rhs/2", "option"): {"present"},
+        (639, "rhs/2/2", "repeat"): {"one", "many"},
+        (640, "rhs", "choice"): {"1", "2"},
+        (641, "rhs", "choice"): {"1", "2"},
+        (642, "rhs", "choice"): {"1", "2"},
+        (648, "rhs", "choice"): {str(i) for i in range(1, 11)},
+        (658, "rhs", "choice"): {"1", "2"},
+        (711, "rhs", "choice"): {"1", "2"},
+    }
+    for (number, path, operation), expected in sites.items():
+        observed = {outcome for (prod, route, op, outcome), found in audit.hits.items()
+                    if (prod, route, op) == (number, path, operation) and
+                    found & witnesses & audit.token_witnesses.get(number, set())}
+        if not expected <= observed:
+            raise ValueError(f"lexical XML/C site is unvisited: {number}:{path} {expected - observed}")
 
 
 def check_c16_aggregate_sites(audit, cases):

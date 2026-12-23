@@ -1058,6 +1058,9 @@ pg_gql_test_literal_tokens(PG_FUNCTION_ARGS)
 			case TOKEN_DOUBLE_QUOTED:
 				kind = "double-quoted";
 				break;
+			case TOKEN_DELIMITED_IDENTIFIER:
+				kind = "delimited-identifier";
+				break;
 			case '+':
 				kind = "plus";
 				break;
@@ -1092,6 +1095,31 @@ pg_gql_test_literal_tokens(PG_FUNCTION_ARGS)
 						 (int) (parser.start - source), (int) (parser.cursor - source));
 	}
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(trace.data, trace.len));
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_quoted_tokens);
+
+Datum
+pg_gql_test_quoted_tokens(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	GqlParser	parser = {.source = source, .cursor = source, .request_syntax = true};
+	StringInfoData decoded;
+	bool		first = true;
+
+	initStringInfo(&decoded);
+	for (next_token(&parser); parser.token != TOKEN_END; next_token(&parser))
+	{
+		if (parser.token != TOKEN_STRING && parser.token != TOKEN_DOUBLE_QUOTED &&
+			parser.token != TOKEN_DELIMITED_IDENTIFIER)
+			continue;
+		if (!first)
+			appendStringInfoChar(&decoded, ':');
+		first = false;
+		for (int i = 0; i < parser.quoted_length; i++)
+			appendStringInfo(&decoded, "%02x", (unsigned char) parser.text[i]);
+	}
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(decoded.data, decoded.len));
 }
 
 #define GQL_TOKEN_WORD(name) #name
