@@ -660,6 +660,66 @@ to the existing 298-input, 249/327, 78-missing, 1,072-site or token/separator
 metrics. It does not cover the remaining Nd repertoire, other numeric
 positions, full prose conditions or §5.2; its verdict stays partial.
 
+### Bounded regular-identifier bridge
+
+`identifier_bridge.sql` uses one graph-independent mandatory query family:
+`RETURN TRUE AS <name> ORDER BY <name>`. Its material Boolean result is
+exactly one true row. A terminal bare-alias sort needs neither GQ14 nor
+GQ16 here, and there is no MATCH, open property, graph setup or GA04 domain.
+The corrected XML selects query/ambient-query parents and expands both the
+written RETURN alias (132) and sort key (283) through identifier 706 and
+regular identifier 709 into external start 712 and extend 713. The bounded
+external substitutions come from hash-pinned UnicodeData and
+DerivedCoreProperties, not Python's identifier rules or C token kinds.
+
+The four names are ASCII `a`, U+03B1 U+0308, U+10940 U+0308, and
+continuation-only U+0308 followed by `a`. Greek alpha is XID_Start and
+combining diaeresis is XID_Continue but not XID_Start in both versions.
+Sidetic U+10940 is unassigned in Unicode16 but Lo/XID_Start in Unicode17.
+Thus the same Sidetic source must reject on PG18/Unicode16 and accept on
+PG19/Unicode17; the leading combining mark rejects on both. Two additional
+controls define each non-ASCII alias but reference the different valid name
+`a`. Where that alias is supported, the real scanner and C parser accept
+the whole source, but public planning rejects the undefined reference.
+This distinguishes actual alias resolution from merely returning a constant
+or accepting any sort name on a one-row input. Rejection codes are recorded
+as observations, not prescribed diagnostics for invalid input.
+
+Detailed real C tokens retain both alias occurrences. The Greek name spans
+bytes `[15,19)` and `[29,33)`; the Sidetic name spans `[15,21)` and `[31,37)`.
+The optional detailed form of the existing regression-only sort helper
+records the actual projection expression/alias and sort reference before
+planning. Its old one-argument form is unchanged. The checker compares all
+spelling, byte spans, AST names, public Boolean values and separate
+scanner/parser/public states, and requires one internally consistent
+observed PG18/16.0 CSV and one PG19/17.0 CSV regardless of filenames.
+The public SQL carrier is Boolean. The corrected mandatory Boolean and
+alias-reference derivations, not an empty feature list alone, establish the
+bounded syntax scope.
+
+Collect with the same two-image runner and dedicated `mktemp` pattern above,
+replacing the SQL filename with `test/sql/identifier_bridge.sql` and the
+CSV markers with `IDENTIFIER_EVIDENCE_BEGIN`/`IDENTIFIER_EVIDENCE_END`. Also
+download the official
+`https://www.unicode.org/Public/16.0.0/ucd/DerivedCoreProperties.txt` and
+`https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt` as
+`DerivedCoreProperties16.txt` and `DerivedCoreProperties17.txt` inside that
+directory. Then run:
+
+```python
+index.check_identifier_bridge(
+    work / "original.bnf.xml",
+    [work / "UnicodeData16.txt", work / "UnicodeData17.txt"],
+    [work / "DerivedCoreProperties16.txt", work / "DerivedCoreProperties17.txt"],
+    [work / "pg18.csv", work / "pg19.csv"])
+```
+
+This is neither the existing parameter-710 witness nor an XID repertoire
+sweep. It checks finite external-condition instantiations and exact regular
+identifier spellings; it does not prove all identifier/prose conditions or
+collect prefixes for rejected scans. The 298 inputs, 249/327, 78 missing,
+1,072 sites, other occurrence metrics and §5.2 partial verdict are unchanged.
+
 ### Fixed missing-set inventory
 
 | Fixed baseline group | IDs | Still without an XML derivation |

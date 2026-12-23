@@ -1398,6 +1398,16 @@ pg_gql_test_sort_syntax(PG_FUNCTION_ARGS)
 
 	VERIFY(page->order_by && !page->next && !page->offset && !page->limit);
 	initStringInfo(&shape);
+	if (PG_NARGS() > 1 && PG_GETARG_BOOL(1))
+	{
+		const GqlExpr *projection;
+
+		VERIFY(list_length(query->projections) == 1);
+		projection = linitial(query->projections);
+		VERIFY(projection->alias);
+		append_expression_reference(&shape, projection);
+		appendStringInfo(&shape, " AS %s ORDER ", projection->alias);
+	}
 	foreach(cell, page->order_by)
 	{
 		const GqlOrderKey *key = lfirst(cell);

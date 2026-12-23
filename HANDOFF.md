@@ -1,5 +1,87 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C16 graph-free identifier 接続と独立担当の限定結果（2026-12-23）
+
+出発点は clean `3afc1f1bb8e9ee1a1d50bdf05d29e1b8d7bc7c4b`。
+別のローカル統合 branch `rioriost-p1-gql-conformance-c16-integration` で、
+`4f63e523a5e7abe2eb71c1f02d4837bc3e673f90` の直接親
+`bbb1fa4938b75f74a75465d47db0bae799204209` から補正後
+`31cb04a68969d00d67ff976c76100b01432d40ea` までの net のみを採用した。
+元の親 tree は `7985d3a…` と一致し、統合基準との差は既存 HANDOFF のみ。
+候補の枝・merge・途中の旧 MATCH fixture は取り込まない。
+対象5ファイルは `test/check_conformance.py`、`test/conformance/{README.md,index.py}`、
+`test/sql/identifier_bridge.sql`、`test/types.c`。補正後 net と採用 patch は byte 一致し、
+SHA-256 は `74d0e8941defd0344d32c23dccd66d7ad710943f47adb8dbec7cae39a7b6b09a`。
+元 MATCH の graph-free flag だけでは graph-aware GA04 を見落とした点は、
+旧 fixture の撤回理由であり、今回の必須経路の証拠には使わない。
+
+### C16：同じ alias の宣言・参照と Unicode 版差
+
+新しい DB で graph を作らない `RETURN TRUE AS <name> ORDER BY <same name>` を使用。
+補正 XML の必須 Boolean RETURN と bare alias sort を、宣言132・参照283から
+706→709→外部条件712/713へ接続する。固定公式 XML の SHA-256 は
+`24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f`。
+両版の固定 UnicodeData/DCP と実 C scanner の kind・両 occurrence の byte span、
+pre-plan AST の alias/sort 名、公開 Boolean 値を照合した有限の接続である。
+ASCII `a`、U+03B1 U+0308 は両版で true 1行、U+10940 U+0308 は
+PG18/Unicode16 で scan から42000、PG19/Unicode17 で true 1行。
+先頭 U+0308 は両版 scan から拒否。合法な非ASCII alias を宣言して
+別の未束縛名 `a` を参照する対照は、対応版の scanner/parser は成功し、
+公開 planning は42000となる。これらの拒否コードは観測であり必須診断とは主張しない。
+
+候補担当の実行とは別に、中央で統合 snapshot の PG18.7/Unicode16、
+PG19.0/Unicode17 Bookworm の対象 SQL を各1回実行した。実 CSV は各6行、
+`server_version_num` は180007/190000。CSV SHA-256 は順に
+`e9aeef4f0f0ad273b3dc9f20b60447d2aae39487285625018d7a77bc4424a420`、
+`580ed97658bfba264e3fcbe8255a23431292289b72eb14b76b8e5e4fd06e4c77`。
+公式 XML・両 UCD/DCP・両実 CSV の checker が成功し、順序交換は受理、
+欠落/同じ版の重複 CSV、欠落/重複した Unicode profile は拒否した。
+focused Python は identifier bridge、XML EBNF、token boundary の3件が成功。
+初回の unittest package 指定は import に失敗し、既存 script の selector 指定で実行した。
+固定298、249/327、残78、1,072 site、既存 token/separator 指標、§5.2 partial は維持する。
+
+この統合の product/test fingerprint は
+`56f570c25bb2abb1e46b46e16ddac4fe8959a047aaa4ead830d026438d1c9156`。
+別 C33 候補 `a31489d48b3a14200141bdb3b5088ab896d93b2a` は元 branch に保存したまま
+今回未採用。その同一 module probe と private corpus の実行元は別 fingerprint
+`d19c2ccedf1a1d5e7b868c89f366a82b416ba9195c95fd76dee22baa07b8c393` であり、
+旧 `ca9585ad…`/`b7982d7a…` の Unicode 結果とともに、この新 snapshot へ転用しない。
+
+### C8/C14–C9：compiled 混在3列（担当報告）
+
+担当 `bef73bf6…` の `7985d3a…`/`ca9585ad…` での独立証拠に帰属し、中央再実行はない。
+PG18/19 の compiled 混在3列で scalar program は非空4回/空0回。
+native JSONB または `form_projected_tuple` の JSONB→numeric は `a` 列だけを適応し、
+同じく4回/0回。scale4 exact wide、NODE、NUL STRING の有限対照であり、
+hybrid、一般 tag 復元や全 membership を証明しない。
+担当 bundle SHA-256 は
+`46fd7793ec32cce2b8596b0441e92140b0ec06b88839b6b8d3b18bfab372025b`。
+
+### C25/C31：exact intermediate の必須欠陥（担当報告・修正未採用）
+
+担当 `de26d2c3…` は同じ `7985d3a…`/`ca9585ad…` の両 PG で、
+整数だけの `(1/3)` を17個掛ける P の非ゼロ末尾係数を
+`C^17`（`C=(10^1000-1)/3`）と独立に照合したと報告。
+値は宣言 DEC(148072,17000) に収まるが、`P IS NOT NULL` や、
+後から `10^617` 相当を掛けて `C^17/10^16383` に戻す形でも22003となる必須欠陥。
+補正因子 R を先に掛けた対照は同宣言・独立期待に完全一致し、
+16個/末尾ゼロ/未到達は成功。最終公開 adapter だけの問題ではない。
+任意 GL04 の長 literal は根拠から除外し、両版の既存 observer と公開結果を区別した報告。
+中央での再現・製品修正は今回なく、C25 修正は別 lane で未採用。P1 は未完。
+
+### C33：stock host dispatch の有限分類（担当報告）
+
+担当 `bef73bf6…` の clean `3afc1f1…`、PG18.7/19.0 Bookworm の実測に帰属する。
+DB 既定 ICU `und` の SQL `Z<a` は false、明示 C は true だが、
+必須候補の CASE alias sort は `Z,a`、発行 SQL は JSONB C comparator。
+unit text MIN/MAX は明示 C で各行1値であり、複数行集約を証明しない。
+U+1C89/1C8A は host ICU72/UCD15 の SQL lower に差がなく、
+GQL case/NFC は PG 内蔵表を使う通常/埋込みNUL frame の独立対照に成功したとの報告。
+拡張 ICU の `gql.uca_compare`、版一致による concat fastpath は別経路。
+private corpus、同一 binary、gate、packaging の証明はこの実測に含めない。
+製品 C・共通台帳・verdict・P2/P3 は変更せず、通常 Bookworm の4件 unverified、
+各担当の partial と P1 未完を維持する。
+
 ## 再開点追記：C33 private ICU 完全 corpus と C8/C14–C9 混在結果（2026-12-23）
 
 今回の文書更新の出発点は clean `7985d3a479e499b2fbd7e1e8ba50f37304d100fe`。

@@ -1035,6 +1035,180 @@ def check_other_digit(xml_path, ucd_paths, evidence_paths):
         check_other_digit_derivation(grammar, digit)
 
 
+IDENTIFIER_BRIDGE_NAMES = ("a", "\u03b1\u0308", "\U00010940\u0308", "\u0308a")
+
+
+def identifier_bridge_ucd(ucd_paths, property_paths):
+    """Resolve only this slice's code points, never a Python XID approximation."""
+    digests = ("39d35161f2954497f69e08bdb9e701493f476a3d30222de20028feda36c1dabd",
+               "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08")
+    if len(ucd_paths) != 2 or len(property_paths) != 2:
+        raise ValueError("identifier bridge requires Unicode 16 and 17 data")
+    characters = set("".join(IDENTIFIER_BRIDGE_NAMES))
+    result = []
+    for version, ucd, properties, ucd_hash, property_hash in zip(
+            (16, 17), ucd_paths, property_paths, OTHER_DIGIT_UCD_SHA256, digests):
+        data, props = Path(ucd).read_bytes(), Path(properties).read_bytes()
+        if (hashlib.sha256(data).hexdigest() != ucd_hash or
+                hashlib.sha256(props).hexdigest() != property_hash):
+            raise ValueError("unexpected identifier Unicode data version or contents")
+        records = {int(row[0], 16): row[2] for line in data.decode().splitlines()
+                   if (row := line.split(";"))}
+        if (records[0x03b1] != "Ll" or records[0x0308] != "Mn" or
+                records.get(0x10940) != ("Lo" if version == 17 else None)):
+            raise ValueError("unexpected identifier code-point categories")
+        allowed = {"XID_Start": set(), "XID_Continue": set()}
+        for line in props.decode().splitlines():
+            parts = line.split("#")[0].strip().split(";")
+            if len(parts) != 2 or parts[1].strip() not in allowed:
+                continue
+            bounds = parts[0].strip().split("..")
+            lo, hi = int(bounds[0], 16), int(bounds[-1], 16)
+            allowed[parts[1].strip()].update(c for c in characters if lo <= ord(c) <= hi)
+        if ("\u03b1" not in allowed["XID_Start"] or "\u0308" in allowed["XID_Start"] or
+                "\u0308" not in allowed["XID_Continue"] or
+                ("\U00010940" in allowed["XID_Start"]) != (version == 17)):
+            raise ValueError("unexpected bounded XID properties")
+        result.append(allowed)
+    return result
+
+
+def identifier_bridge_cases():
+    return [(name, name) for name in IDENTIFIER_BRIDGE_NAMES] + [
+        ("\u03b1\u0308", "a"), ("\U00010940\u0308", "a")]
+
+
+def identifier_bridge_source(name, reference=None):
+    return f"RETURN TRUE AS {name} ORDER BY {name if reference is None else reference}"
+
+
+def identifier_bridge_trace(name, reference=None):
+    reference = name if reference is None else reference
+    source = identifier_bridge_source(name, reference)
+    # This fixture schedule is independent of observed token kinds/boundaries.
+    words = ("RETURN", "TRUE", "AS", name, "ORDER", "BY", reference)
+    cursor, trace = 0, []
+    for word in words:
+        start = source.index(word, cursor)
+        end = start + len(word)
+        before, begin, after = (len(source[:p].encode("utf-8")) for p in (cursor, start, end))
+        spelling = word.encode("utf-8").hex()
+        trace.append(f"word:{before}:{begin}:{after}:{spelling}:{spelling}")
+        cursor = end
+    end = len(source.encode("utf-8"))
+    trace.append(f"end:{end}:{end}:{end}::-")
+    return " ".join(trace)
+
+
+def check_identifier_derivation(grammar, name, allowed, reference=None):
+    reference = name if reference is None else reference
+    if name not in IDENTIFIER_BRIDGE_NAMES:
+        raise ValueError("identifier is outside the bounded fixture")
+    if name[0] not in allowed["XID_Start"] or any(
+            c not in allowed["XID_Continue"] for c in name[1:]):
+        return False
+    corrected = corrected_grammar(grammar)
+    for ordinal, symbol in ((712, "identifier start"), (713, "identifier extend")):
+        definition = corrected[ordinal - 1]
+        if (definition.attrib["name"] != symbol or
+                [part.tag for part in definition.find("rhs")] != ["seeTheRules"]):
+            raise ValueError("unexpected external identifier XML production")
+    rules = productions(grammar)
+    substitutions = {}
+    for symbol, property in (("identifier start", "XID_Start"), ("identifier extend", "XID_Continue")):
+        rules[symbol] = [(("token", c),) for c in sorted(allowed[property])]
+        substitutions[symbol] = rules[symbol]
+    # The older program compiler folds names to atomic "id"; restore this
+    # bounded expansion and check it independently against XML below.
+    repeated = max(key for key in rules if isinstance(key, int)) + 1
+    rules[repeated] = [("identifier extend",), ("identifier extend", repeated)]
+    rules["regular identifier"] = [("identifier start",), ("identifier start", repeated)]
+    trees = {word: token_derivation(rules, "regular identifier", [("token", c) for c in word])
+             for word in (name, reference)}
+    if any(tree is None for tree in trees.values()):
+        raise ValueError("regular identifier has no XML derivation")
+    selected = dict(rules)
+    selected["regular identifier"] = [(("lexeme", word),) for word in trees]
+    selected["procedure specification"] = [("query specification",)]
+    selected["statement"] = [("composite query statement",)]
+    selected["linear query statement"] = [("ambient linear query statement",)]
+    selected["value expression"] = [("boolean value expression",)]
+    tokens = [("lexeme", word) if word in trees else ("token", word)
+              for word in ("RETURN", "TRUE", "AS", name, "ORDER", "BY", reference)]
+    tree = token_derivation(selected, "GQL-program", tokens)
+    if tree is None:
+        raise ValueError("identifier alias/reference query has no XML derivation")
+
+    def expand(node):
+        if node.symbol == "regular identifier":
+            return trees[node.rhs[0][1]]
+        return Derivation(node.symbol, node.rhs, tuple(expand(child) for child in node.children))
+
+    audit = XmlDerivationAudit(corrected, terminal_events=True)
+    audit.check(expand(tree), substitutions)
+    for ordinal in (33, 38, 101, 107, 128, 132, 280, 283, 706, 709):
+        if (ordinal, "rhs", "production", "derived") not in audit.hits:
+            raise ValueError(f"mandatory alias/reference path omitted {ordinal}")
+    for ordinal, expected in ((712, True), (713, len(name) > 1 or len(reference) > 1)):
+        if ((ordinal, "rhs", "production", "instantiated") in audit.hits) != expected:
+            raise ValueError("wrong bounded start/extend instantiation")
+    return True
+
+
+def check_identifier_evidence(paths):
+    if len(paths) != 2:
+        raise ValueError("identifier bridge requires one PG18 and one PG19 file")
+    versions = set()
+    for path in paths:
+        with Path(path).open(newline="") as stream:
+            reader = csv.DictReader(stream)
+            fields = ("source", "tokens", "syntax", "public_values", "token_state", "syntax_state",
+                      "public_state", "feature_count", "server_version_num", "unicode_version")
+            if reader.fieldnames != list(fields):
+                raise ValueError("unexpected identifier evidence columns")
+            rows = list(reader)
+        identities = {(row["server_version_num"], row["unicode_version"]) for row in rows}
+        if len(identities) != 1:
+            raise ValueError("inconsistent identifier evidence version")
+        server, unicode = identities.pop()
+        if not re.fullmatch(r"[0-9]{6}", server):
+            raise ValueError("invalid identifier evidence server version")
+        identity = (int(server) // 10000, unicode)
+        if identity not in {(18, "16.0"), (19, "17.0")} or identity in versions:
+            raise ValueError("identifier evidence requires distinct PG18/16 and PG19/17")
+        versions.add(identity)
+        expected = {}
+        for name, reference in identifier_bridge_cases():
+            lexical = name != "\u0308a" and (name != "\U00010940\u0308" or identity[0] == 19)
+            accepted = lexical and name == reference
+            expected[identifier_bridge_source(name, reference)] = dict(
+                source=identifier_bridge_source(name, reference),
+                tokens=identifier_bridge_trace(name, reference) if lexical else "",
+                syntax=f"TRUE AS {name} ORDER {reference}:ASC" if lexical else "",
+                public_values="{t}" if accepted else "",
+                token_state="00000" if lexical else "42000",
+                syntax_state="00000" if lexical else "42000",
+                public_state="00000" if accepted else "42000",
+                feature_count="0" if accepted else "",
+                server_version_num=server, unicode_version=unicode)
+        keyed = {row["source"]: row for row in rows}
+        if len(rows) != len(keyed) or keyed != expected:
+            raise ValueError("identifier token/AST/public evidence disagrees")
+
+
+def check_identifier_bridge(xml_path, ucd_paths, property_paths, evidence_paths):
+    check_identifier_evidence(evidence_paths)
+    data = Path(xml_path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != "24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f":
+        raise ValueError("unexpected official original BNF contents")
+    grammar = ET.fromstring(data)
+    for version, allowed in zip((16, 17), identifier_bridge_ucd(ucd_paths, property_paths)):
+        for name, reference in identifier_bridge_cases():
+            expected = name != "\u0308a" and (name != "\U00010940\u0308" or version == 17)
+            if check_identifier_derivation(grammar, name, allowed, reference) != expected:
+                raise ValueError("bounded identifier admissibility changed")
+
+
 def separator_cases(sql):
     opening, closing = "DO $separator_occurrences$", "END $separator_occurrences$;"
     if sql.count(opening) != 1 or sql.count(closing) != 1:

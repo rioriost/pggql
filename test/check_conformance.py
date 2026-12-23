@@ -448,6 +448,100 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "UnicodeData version"):
                 indexer["check_other_digit_ucd"]([path, path])
 
+    def test_identifier_bridge_occurrences_and_versions(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        check = indexer["check_identifier_evidence"]
+        prefix = ("word:0:0:6:52455455524e:52455455524e "
+                  "word:6:7:11:54525545:54525545 word:11:12:14:4153:4153 ")
+        traces = {
+            "a": prefix + "word:14:15:16:61:61 word:16:17:22:4f52444552:4f52444552 "
+                 "word:22:23:25:4259:4259 word:25:26:27:61:61 end:27:27:27::-",
+            "\u03b1\u0308": prefix +
+                 "word:14:15:19:ceb1cc88:ceb1cc88 word:19:20:25:4f52444552:4f52444552 "
+                 "word:25:26:28:4259:4259 word:28:29:33:ceb1cc88:ceb1cc88 end:33:33:33::-",
+            "\U00010940\u0308": prefix +
+                 "word:14:15:21:f090a580cc88:f090a580cc88 word:21:22:27:4f52444552:4f52444552 "
+                 "word:27:28:30:4259:4259 word:30:31:37:f090a580cc88:f090a580cc88 end:37:37:37::-",
+        }
+        fields = ("source", "tokens", "syntax", "public_values", "token_state", "syntax_state",
+                  "public_state", "feature_count", "server_version_num", "unicode_version")
+
+        def rows(major):
+            result = []
+            cases = [(name, name) for name in ("a", "\u03b1\u0308", "\U00010940\u0308", "\u0308a")]
+            cases += [("\u03b1\u0308", "a"), ("\U00010940\u0308", "a")]
+            for name, reference in cases:
+                lexical = name in traces and (major == 19 or name != "\U00010940\u0308")
+                accepted = lexical and name == reference
+                trace = traces.get(name, "")
+                if reference != name and name == "\u03b1\u0308":
+                    trace = trace.replace("word:28:29:33:ceb1cc88:ceb1cc88 end:33:33:33::-",
+                                          "word:28:29:30:61:61 end:30:30:30::-")
+                if reference != name and name == "\U00010940\u0308":
+                    trace = trace.replace("word:30:31:37:f090a580cc88:f090a580cc88 end:37:37:37::-",
+                                          "word:30:31:32:61:61 end:32:32:32::-")
+                result.append([f"RETURN TRUE AS {name} ORDER BY {reference}",
+                               trace if lexical else "",
+                               f"TRUE AS {name} ORDER {reference}:ASC" if lexical else "",
+                               "{t}" if accepted else "", *["00000" if lexical else "42000"] * 2,
+                               "00000" if accepted else "42000",
+                               "0" if accepted else "", f"{major}0000", f"{major - 2}.0"])
+            return result
+
+        with tempfile.TemporaryDirectory() as directory:
+            p18, p19 = (Path(directory) / f"pg{v}.csv" for v in (18, 19))
+
+            def write(path, data):
+                with path.open("w", newline="") as stream:
+                    out = csv.writer(stream)
+                    out.writerow(fields)
+                    out.writerows(data)
+
+            write(p18, rows(18))
+            write(p19, rows(19))
+            check([p19, p18])
+            for column in range(len(fields)):
+                altered = rows(19)
+                altered[1][column] += "x"
+                write(p19, altered)
+                with self.subTest(column=column), self.assertRaises(ValueError):
+                    check([p18, p19])
+            for old, new in (("word:14:15:19:", "word:14:15:17:"),
+                             ("word:28:29:33:", "word:28:29:31:"),
+                             ("ceb1cc88:ceb1cc88", "ceb1cc88:ceb1"),
+                             ("word:14:15:19:", "parameter:14:15:19:")):
+                altered = rows(19)
+                altered[1][1] = altered[1][1].replace(old, new)
+                write(p19, altered)
+                with self.subTest(old=old), self.assertRaises(ValueError):
+                    check([p18, p19])
+            altered = rows(19)
+            altered[2] = rows(18)[2][:-2] + altered[2][-2:]
+            write(p19, altered)
+            with self.assertRaises(ValueError):
+                check([p18, p19])  # New Unicode17 spelling must not reject on PG19.
+            for column, value in ((2, "TRUE AS \u03b1\u0308 ORDER a:ASC"),
+                                  (3, "{f}"), (7, "1")):
+                altered = rows(19)
+                altered[1][column] = value
+                write(p19, altered)
+                with self.subTest(column=column, value=value), self.assertRaises(ValueError):
+                    check([p18, p19])
+            altered = rows(19)
+            altered[4][4:7] = ["42000", "42000", "42000"]
+            write(p19, altered)
+            with self.assertRaises(ValueError):
+                check([p18, p19])  # Undefined reference must pass the scanner and C parser.
+            altered = rows(19)
+            altered[4][3], altered[4][6], altered[4][7] = "{t}", "00000", "0"
+            write(p19, altered)
+            with self.assertRaises(ValueError):
+                check([p18, p19])  # A constant result must not bypass undefined-name rejection.
+            write(p19, rows(19))
+            for paths in ([p18], [p18, p18], [p19, p19], []):
+                with self.assertRaises(ValueError):
+                    indexer["check_identifier_bridge"](None, [], [], paths)
+
     def test_token_boundary_fixture_is_strict(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
         sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()
