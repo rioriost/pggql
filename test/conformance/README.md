@@ -765,6 +765,40 @@ contexts; absence is not evidence of a parser defect. The new fixtures exposed
 no mandatory parser defect, so production parser/lexer behavior is unchanged.
 Only regression-only token/AST collectors were extended.
 
+For the 25 feature-token arms, `feature_arm_profile` checks all 76 direct
+references in the corrected official XML against the fixed parent names,
+occurrence paths and existing scope/reason decisions under the selected
+GC04/GG01 profile. Each ID has one reference in required lexical union 721
+or character repertoire 783; the other 51 references are in parents the
+existing ledger excludes. This is a direct-parent inventory, not an
+independent proof of every scope decision: for example, the ledger's graph
+type/constrained-reference classification does not identify a specific
+feature for each of 338, 346, 348 and 349. Parent 771 also encompasses
+multiple optional contexts. These need further scope/prose analysis.
+Membership in 721 or 783 alone does not establish a written minimum-program
+witness. Conversely, these checks do not exclude indirect occurrences through
+opaque character predicates, such as quoted text. Those routes remain open.
+
+The normal XML derivation check runs this audit; to inspect its complete
+per-ID partition independently, with the original official XML as `BNF_XML`:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 BNF_XML=/path/to/official.bnf.xml python3 - <<'PY'
+import os
+import sys
+import xml.etree.ElementTree as ET
+sys.path.insert(0, "test/conformance")
+import index
+for ordinal, (name, lexical, excluded) in index.feature_arm_profile(
+        ET.parse(os.environ["BNF_XML"]).getroot()).items():
+    print(ordinal, name, "lexical:", *lexical, "excluded:", *excluded)
+PY
+```
+
+This static audit is not a new runtime or XML derivation witness and does not
+change the 298-input, 249/327, 78-missing or 1,072-site baseline. No conclusion
+is drawn about §5.2 as a whole.
+
 The MATCH fixture derives the written nodes, full-edge directions, label
 operator tree and property pairs from XML and compares them with the C
 tree before planning. For WHERE it compares the XML-derived condition's

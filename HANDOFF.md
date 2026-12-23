@@ -1,5 +1,30 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C16 feature-token 親 occurrence（2026-12-23）
+
+出発点は clean `18211f4f855d5d6599407fdd53c461fde510e9bf`。
+候補 `21b1ce6c2f80d6af4b383232654a869ff98921cc` の直接親
+`8c374aacf779bbec931067362a40dc3828fb14a5` は同 tree であり、
+その net のみを採用。対象は `test/check_conformance.py`、
+`test/conformance/{README.md,index.py}` の3 testファイル。
+候補と採用 patch は byte 一致し、SHA-256 は
+`17f1d7fede94ec3cfc5af1ffbf735eea723b4c065d26506779100d02bf8aed5c`。
+
+公式固定 BNF XML と Cor.1 補正後の直接参照について、feature-token arm 25 ID の
+全76親 occurrence を照合する。各IDに required lexical union/repertoire
+721または783の1箇所（計25）、既存台帳で excluded とした親51箇所を区別。
+親 ID/name/path、既存 scope/reason、GC04/GG01 profile の逸脱を拒否する。
+これは既存 scope 判断の再現であり、その正しさを独立に証明しない。
+特に graph type/constrained reference の338/346/348/349、複数の任意文脈を
+含む771、および quoted text 等の opaque な間接経路は未確定。
+lexical への到達は必須 written program の witness ではない。
+
+中央で固定公式 XML の SHA-256 を確認し、298 source の静的導出監査、
+25/25/51 の親分割、破損対照を含む Python inventory を実行。
+runtime 証拠を渡しておらず、新規 PostgreSQL 実行・製品修正はない。
+固定298、249/327、残78、1,072 site および §5.2 partial は維持する。
+製品 C・共通台帳・verdict・P2/P3 は変更せず、C25/C33は未採用。
+
 ## 再開点追記：C16 pre-reserved token と長い regular identifier（2026-12-23）
 
 出発点は clean `7993b3a434554eb3846501da658dd55c640b9889`、同じ C33 非混入の統合 branch。

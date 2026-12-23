@@ -1411,6 +1411,142 @@ DESCRIPTOR_PARENTS = {
 }
 
 
+# Exact direct references, including distinct repeated references in one parent.
+# Lexical union/repertoire parents are not written-program witnesses.
+FEATURE_ARM_PARENTS = {
+    720: ("multiset alternation operator", "192:rhs/2 192:rhs/4/1/1 250:rhs/2 250:rhs/4/1/1 721:rhs/38/1"),
+    723: ("bracket tilde right arrow", "217:rhs/3 721:rhs/3/1"),
+    731: ("left arrow", "220:rhs/1/1 346:rhs/3 721:rhs/14/1"),
+    732: ("left arrow tilde", "220:rhs/4/1 263:rhs/1 721:rhs/16/1"),
+    734: ("left arrow tilde bracket", "216:rhs/1 721:rhs/17/1"),
+    735: ("left minus right", "220:rhs/6/1 721:rhs/18/1"),
+    736: ("left minus slash", "241:rhs/1 246:rhs/1 721:rhs/19/1"),
+    737: ("left tilde slash", "244:rhs/1 721:rhs/20/1"),
+    741: ("minus slash", "243:rhs/1 247:rhs/1 721:rhs/24/1"),
+    743: ("right arrow", "220:rhs/3/1 348:rhs/2/1 721:rhs/26/1"),
+    745: ("right bracket tilde", "174:rhs/3 214:rhs/3 216:rhs/3 338:rhs/3 721:rhs/28/1"),
+    746: ("right double arrow", "721:rhs/29/1 771:rhs/1/1"),
+    747: ("slash minus", "241:rhs/3 247:rhs/3 721:rhs/30/1"),
+    748: ("slash minus right", "243:rhs/3 246:rhs/3 721:rhs/31/1"),
+    749: ("slash tilde", "242:rhs/3 244:rhs/3 721:rhs/32/1"),
+    750: ("slash tilde right", "245:rhs/3 721:rhs/33/1"),
+    751: ("tilde left bracket", "174:rhs/1 214:rhs/1 217:rhs/1 338:rhs/1 721:rhs/34/1"),
+    752: ("tilde right arrow", "220:rhs/5/1 721:rhs/35/1"),
+    753: ("tilde slash", "242:rhs/1 245:rhs/1 721:rhs/36/1"),
+    789: ("commercial at", "636:rhs/1 783:rhs/7/1"),
+    797: ("left bracket", "403:rhs/2/1 496:rhs/2 508:rhs/2 783:rhs/14/1"),
+    801: ("percent", "231:rhs/1 783:rhs/29/1"),
+    804: ("question mark", "198:rhs/2 257:rhs/2 783:rhs/20/1"),
+    808: ("right bracket", "403:rhs/2/3 496:rhs/4 508:rhs/4 783:rhs/24/1"),
+    811: ("tilde", "220:rhs/2/1 261:rhs/1 264:rhs/1 349:rhs/2/1 783:rhs/30/1"),
+}
+FEATURE_ARM_PARENT_REASONS = {
+    **dict.fromkeys((192, 198, 214, 216, 217, 220),
+                    "Exclude alternation union quantified parenthesized and extended edge forms G030 to G038 and G043 to G045"),
+    **dict.fromkeys((241, 242, 243, 244, 245, 246, 247, 250, 257, 261, 263, 264),
+                    "G080 through G082"),
+    **dict.fromkeys((338, 346, 348, 349),
+                    "Edge definitions and endpoint declarations belong to graph types or constrained references"),
+    174: "GD01",
+    231: "Exclude explicit wildcard G074",
+    403: "List types and constructors need GV50 including the internal group list characteristic",
+    496: "GE06 path construction",
+    508: "GV50 list constructors",
+    636: "GL11 escape disabling",
+    771: "Synonyms and type-key arrows occur in optional match modes or GG02 and explicit reference syntax. Inferred GG01 bindings consume no type keywords",
+}
+FEATURE_ARM_PARENT_NAMES = {
+    174: "insert edge undirected",
+    192: "path multiset alternation",
+    198: "questioned path primary",
+    214: "full edge undirected",
+    216: "full edge left or undirected",
+    217: "full edge undirected or right",
+    220: "abbreviated edge pattern",
+    231: "wildcard label",
+    241: "simplified defaulting left",
+    242: "simplified defaulting undirected",
+    243: "simplified defaulting right",
+    244: "simplified defaulting left or undirected",
+    245: "simplified defaulting undirected or right",
+    246: "simplified defaulting left or right",
+    247: "simplified defaulting any direction",
+    250: "simplified multiset alternation",
+    257: "simplified questioned",
+    261: "simplified override undirected",
+    263: "simplified override left or undirected",
+    264: "simplified override undirected or right",
+    338: "arc type undirected",
+    346: "endpoint pair pointing left",
+    348: "connector pointing right",
+    349: "connector undirected",
+    403: "list value type",
+    496: "path value constructor by enumeration",
+    508: "list value constructor by enumeration",
+    636: "no escape",
+    721: "delimiter token",
+    771: "implies",
+    783: "GQL special character",
+}
+
+
+def check_feature_arm_scope(grammar, rules, selected_features):
+    """Audit direct written parents; opaque character contexts remain unresolved."""
+    if set(selected_features) != {"GC04", "GG01"}:
+        raise ValueError("feature-arm selected profile changed")
+    definitions = list(corrected_grammar(grammar))
+    names = {definition.attrib["name"]: ordinal for ordinal, definition in enumerate(definitions, 1)}
+    occurrences = defaultdict(set)
+
+    def references(parent, node, path="rhs"):
+        if node.tag == "BNF" and node.attrib["name"] in names:
+            occurrences[names[node.attrib["name"]]].add(f"{parent}:{path}")
+        for i, child in enumerate(node, 1):
+            references(parent, child, f"{path}/{i}")
+
+    for parent, definition in enumerate(definitions, 1):
+        references(parent, definition.find("rhs"))
+    result = {}
+    for ordinal, (name, expected) in FEATURE_ARM_PARENTS.items():
+        if names.get(name) != ordinal or rules[ordinal].scope != "required":
+            raise ValueError(f"feature-arm production changed: {ordinal}")
+        if occurrences[ordinal] != set(expected.split()):
+            raise ValueError(f"feature-arm direct parent occurrences changed: {ordinal}")
+        lexical, excluded = [], []
+        for occurrence in sorted(occurrences[ordinal]):
+            parent = int(occurrence.split(":", 1)[0])
+            if names.get(FEATURE_ARM_PARENT_NAMES.get(parent)) != parent:
+                raise ValueError(f"feature-arm parent production changed: {parent}")
+            if parent in (721, 783):
+                if rules[parent].scope != "required":
+                    raise ValueError(f"feature-arm lexical parent scope changed: {parent}")
+                lexical.append(occurrence)
+            else:
+                reason = FEATURE_ARM_PARENT_REASONS.get(parent)
+                if reason is None or rules[parent].scope != "excluded" or rules[parent].reason != reason:
+                    raise ValueError(f"feature-arm written parent classification changed: {parent}")
+                excluded.append(occurrence)
+        if len(lexical) != 1 or not excluded:
+            raise ValueError(f"feature-arm parent partition changed: {ordinal}")
+        result[ordinal] = (name, tuple(lexical), tuple(excluded))
+    return result
+
+
+def feature_arm_profile(grammar):
+    """Use existing feature decisions, without promoting any token arm to a program."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools import iso_coverage as coverage
+    classified = coverage.index()
+    coverage.evidence(classified)
+    rules = {int(key.split(":BNF")[1]): rule
+             for key, rule in classified.items() if ":BNF" in key}
+    actual = {ordinal for ordinal, row in syntax_groups().items()
+              if row["group"] == "feature-token-arms"}
+    if actual != FEATURE_ARM_PARENTS.keys():
+        raise ValueError("feature-arm fixed baseline partition changed")
+    return check_feature_arm_scope(grammar, rules, coverage.PROFILE)
+
+
 def check_descriptor_scope(grammar, scopes):
     """Keep written type syntax separate from required implicit descriptors."""
     definitions = list(corrected_grammar(grammar))
@@ -2103,6 +2239,7 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
                       parameter_runtime=()):
     """Check the expected decisions in the actual SQL corpus against the XML."""
     descriptor_profile(grammar)
+    feature_arm_profile(grammar)
     sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
     cases = list(corpus_cases(sql)) if cases is None else list(cases)
     groups = {name: [case for case in cases if case.corpus == name] for name in CORPORA}

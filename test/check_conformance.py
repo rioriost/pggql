@@ -3,6 +3,7 @@
 """Check the ISO ledger without requiring the licensed ISO documents or a database."""
 
 from collections import Counter, defaultdict
+from copy import deepcopy
 import csv
 from pathlib import Path
 import re
@@ -274,6 +275,50 @@ class InventoryTests(unittest.TestCase):
             ET.SubElement(grammar[1][0], "BNF", name="value type")
             with self.assertRaisesRegex(ValueError, "written parents changed"):
                 check(grammar, scopes)
+
+    def test_feature_arm_scope_requires_exact_sites_and_feature_decisions(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        check = indexer["check_feature_arm_scope"]
+        grammar = ET.Element("grammar")
+        for ordinal in range(1, 722):
+            definition = ET.SubElement(grammar, "BNFdef", name=f"synthetic {ordinal}")
+            ET.SubElement(definition, "rhs")
+        grammar[4].set("name", "arm")
+        ET.SubElement(grammar[2][0], "BNF", name="arm")
+        ET.SubElement(grammar[720][0], "BNF", name="arm")
+        rules = {
+            3: SimpleNamespace(scope="excluded", reason="optional G001"),
+            5: SimpleNamespace(scope="required", reason=""),
+            721: SimpleNamespace(scope="required", reason=""),
+        }
+        selected = {"GC04", "GG01"}
+        with patch.dict(check.__globals__, FEATURE_ARM_PARENTS={5: ("arm", "3:rhs/1 721:rhs/1")},
+                        FEATURE_ARM_PARENT_REASONS={3: "optional G001"},
+                        FEATURE_ARM_PARENT_NAMES={3: "synthetic 3", 721: "synthetic 721"},
+                        corrected_grammar=lambda root: root):
+            self.assertEqual(check(grammar, rules, selected)[5],
+                             ("arm", ("721:rhs/1",), ("3:rhs/1",)))
+            extra = deepcopy(grammar)
+            ET.SubElement(extra[1][0], "BNF", name="arm")
+            moved = deepcopy(grammar)
+            moved[2][0].insert(0, ET.Element("kw"))
+            renamed = deepcopy(grammar)
+            renamed[4].set("name", "other")
+            renamed_parent = deepcopy(grammar)
+            renamed_parent[2].set("name", "other parent")
+            for modified in (extra, moved, renamed, renamed_parent):
+                with self.subTest(modified=modified), self.assertRaises(ValueError):
+                    check(modified, rules, selected)
+            for modified in (
+                {**rules, 3: SimpleNamespace(scope="required", reason="optional G001")},
+                {**rules, 3: SimpleNamespace(scope="excluded", reason="optional G002")},
+                {**rules, 5: SimpleNamespace(scope="excluded", reason="")},
+                {**rules, 721: SimpleNamespace(scope="excluded", reason="")},
+            ):
+                with self.subTest(modified=modified), self.assertRaises(ValueError):
+                    check(grammar, modified, selected)
+            with self.assertRaisesRegex(ValueError, "profile changed"):
+                check(grammar, rules, {"GC04", "GG02"})
 
     def test_separator_gap_uses_corrected_xml_and_bounded_prose(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
