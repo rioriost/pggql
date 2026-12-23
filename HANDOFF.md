@@ -1,6 +1,56 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 最新の再開基準（2026-12-23、公開型境界の限定調査）
+## 最新の再開基準（2026-12-23、遅延入力型と repair の限定調査）
+
+実装・台帳の基準は `0992041757d26afdd29db8fa7d48462ee716277a`
+（実行検証コミット `7b302c81202702849acd035b47e092f3b3eadaa7`）。
+今回、新しい必須不適合や実装修正候補は確認できず、追加コード・台帳判定の変更はない。
+この後の更新は本ファイルのみ。main 未取り込み、push・PR・タグ・公開なし。
+以前の4構成の検証結果は上記の実行検証コミットにのみ帰属する。
+
+遅延入力の型解決と公開の分岐（有限なコード経路の分類であり全入力の証明ではない）:
+
+| 入力・境界 | 呼出しと残る条件 |
+| --- | --- |
+| request/session parameter | `value` は bound dictionary の型付き値を採用し、辞書にない場合は session 値へ fallback。スカラー literal として解決し、NULL 正確数の尺度は `bound_exact_scale`、実数値は literal の尺度を使う。辞書や session の全 wire tag・文脈は未証明。 |
+| select_input | `plan_query` / `plan_nested_fixed` は `plan_select_input` で producer を先に計画。`resolve_expression` は `resolve_select_input_column` で名前・carrier・owner を設定し、`source_column_row` / `source_column_descriptor` は producer の公開済み sites から論理型を読む。sites 不在、変換済み列、composite と frame の全経路で後から回復されることは未証明。明示 NEXT は GQ20 の任意機能。 |
+| ambient / program_input | EXISTS は `resolve_exists_match` → `init_exists_types` で親の既知の入力・可視 MATCH prefix または group record を固定してから子を計画し、子の `resolve_working_types` に渡す。親 select_input sites 不在等では早期 return。相関 scalar、初期 page、group、共有 occurrence の全組合せにおける公開順序は未証明。 |
+| expression → publication | `resolve_row_scalar_inputs` は参照を先に束縛してから比較 NULL と open 結果を解決。`scalar_type_for_context` は既知の source descriptor を JSONB carrier より優先し、`exact_operand_scale` / `scalar_request_exact_scale` は元の数値尺度を参照。`resolve_working_types` → `gql_projection_site_type` が公開記述子を作る。未知入力や unsupported 型は unresolved/ANY のまま残り得て、すべての後着更新を保証するものではない。 |
+| 任意構成 | LET は GQ09、明示 NEXT は GQ20。TABLE/record、CALL/FOR と composite の入力にも別分岐があり、今回の最低必須証拠と混同しない。 |
+
+PG18.7/19.0 Bookworm の一時計測では、同一の exact scale 4 の material parameter と typed NULL
+について、直接 `$p * 2` と MATCH 中の EXISTS 子、および任意の LET/NEXT 対照を計画。
+各公開フィールドが decimal family、nullable、base `EXACT NUMERIC DATA`、
+`DECIMAL(131076,4)`、radix 10、precision 131076、scale 4 であることを個別に照合した。
+直接式と MATCH/EXISTS 式の `gql.flag` は空。保存済み parameter の公開値 2.4600 と NULL を検査し、
+追加の型検査式では値の `IS TYPED DECIMAL(131076,4)` も確認したが、その型検査式自体を
+最低必須の証拠とはしない。全値・全書換え・後着入力の構造同一性や membership の証明ではない。
+一時計測を撤去したため永続回帰件数は増えていない。
+
+既存のテスト専用 `pg_gql_test_scalar_table_membership` に保存済み session parameter を含む
+`RETURN $late * 1.00 AS v` を渡した試行は PG18/19 とも backend が signal 11 で停止した。
+PG18 の一時計測では `working_query` の parse 後、`gql_plan_query` 内で停止した。
+この helper は `parse_test_request` に parameter dictionary/JSON を渡さず、
+`value` は parameter 名を未解決のまま残す一方、`lookup_json_parameter` は JSON 非 NULL を
+前提とする。停止箇所の直接証明ではないが、この呼び方では helper の前提を満たさない。
+通常の `gql.request` では同じ session 値の計算が両版で成功しており、
+この観測を公開要求のクラッシュと断定しない。helper での当該 membership 検証は未成立。
+
+並列の repair 調査は追加候補なし。§4.14.4.2 L1.8 は operand のない動的/開放 VE の
+非空候補を `LET VAR=VE` で一度束縛し判定・cast に再利用、候補ゼロは ERROR。
+複数 operand の個別束縛は隣接 §4.14.4.3 L2/L6 であり Cor.1 の修正後は 22G03。
+required_scalar/cure_property、numeric frame、property scalar unary/binary、
+numeric_primaries の pN と OFFSET 0、captured/wide replay、program、open conditional を分類した。
+PG18/19 各36一時ケース（GA04 対照1を必須証拠から除外）で相関 COUNT の 01G11 を観測し、
+operand 1出現4警告・別2出現8、選択1/3、空/未選択0、到達失敗の 22G03/22012 と先行警告を照合。
+全候補・空候補・全 frame/dispatch と descriptor は未証明、partial 維持。
+
+新しい実装差分がないため今回4構成を再実行していない。
+§4.16.5.1 D8/D9 と §20.4 SR3 は部分のまま、P1・1.0.2完了を表明しない。
+次は実際に後から sites が成立する未証明条件を必須到達性と分けて検討する。
+array/ID 全般、異尺度・NULL長・MATCH GA04 の判定は変更していない。
+
+## 前回の再開基準（2026-12-23、公開型境界の限定調査）
 
 実装・台帳の基準は `77d94a6e7026db3e74bc024ba111307e5a3afccf`
 （実行検証コミット `7b302c81202702849acd035b47e092f3b3eadaa7`）。
