@@ -668,6 +668,60 @@ end CheckedStorage
         "WIDTHS", str(widths))
 
 
+def slot_sources(query):
+    parts = []
+    for file, result, name in (("parse.c", "void", "reserve_path_terms"),
+                               ("plan.c", r"char \*", "next_order_column_name")):
+        source = (query / file).read_text()
+        matches = re.findall(rf"^static {result}\n{name}\([^;{{}}]*\)\n\{{\n.*?^\}}$",
+                             source, re.MULTILINE | re.DOTALL)
+        if len(matches) != 1:
+            raise ValueError(f"review slot allocator {name}")
+        parts.append(matches[0])
+    return "\n".join(parts) + "\n"
+
+
+def compiled_slots(query):
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        (work / "slot_functions.h").write_text(slot_sources(query))
+        exe = work / "slots"
+        subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11",
+                        "-Wall", "-Wextra", "-Werror", "-I", str(work),
+                        str(HERE / "slot_scopes.c"), "-o", str(exe)], check=True)
+        orders, capacities = subprocess.check_output([str(exe)], text=True).splitlines()
+    return slot_guard(orders, capacities)
+
+
+def slot_guard(orders, capacities):
+    if (not re.fullmatch(r"(?:[1-7],){3072}", orders)
+            or not re.fullmatch(r"(?:[1-9][0-9]*,){192}", capacities)):
+        raise ValueError("invalid slot allocator observations")
+    return """
+namespace CheckedSlotScopes
+def blocked (mask : Nat) : List Nat :=
+  (List.range 4).filterMap fun i => if mask / 2^i % 2 == 1 then some (i+1) else none
+def orderCalls (excluded : List Nat) : Nat → Nat → List Nat
+  | _,0 => []
+  | after,n+1 =>
+    match orderNameScan excluded after 5 with
+    | none => []
+    | some next => next :: orderCalls excluded next n
+#guard ((List.range 16).flatMap fun left => (List.range 16).flatMap fun right =>
+  (List.range 4).flatMap fun start => orderCalls (blocked left ++ blocked right) start 3) ==
+  (ORDERS : List Nat)
+def capacities (step : Nat) : Nat → Nat → List Nat
+  | _,0 => []
+  | current,n+1 =>
+    let remaining := 64-n
+    let next := if remaining*step ≤ current then current else max (remaining*step) (2*current)
+    next :: capacities step next n
+#guard ([1,4,7].flatMap fun step => capacities step 0 64) == (CAPACITIES : List Nat)
+end CheckedSlotScopes
+""".replace("ORDERS", str([int(n) for n in orders[:-1].split(",")])).replace(
+        "CAPACITIES", str([int(n) for n in capacities[:-1].split(",")]))
+
+
 def source_probe(query):
     """Extract the production inner loops and their numeric helpers."""
     parser = (query / "parse.c").read_text()
@@ -2804,6 +2858,7 @@ def main():
     extra += refinement_guards(grammar, entries)
     extra += required_external_guards(grammar, iso["site_candidates"](catalog))
     walk = compiled_walks(HERE.parent / "src/query")
+    walk += compiled_slots(HERE.parent / "src/query")
     walk += terminal_guard(grammar)
     walk += compiled_case(HERE.parent / "src/query")
     walk += compiled_select(HERE.parent / "src/query")
@@ -2875,6 +2930,7 @@ def checkAnnotation (g : SiteForm) (ir it outR outT res : Bool) : Bool :=
     print("Checked graph ID boundaries, two SQL ELEMENTS bodies and 512 packed projections.")
     print("Checked 40200 numeric offsets, 16 scalar gates and 11 RESET spellings.")
     print("Lean compared ASCII admission and visibility, 93 private keys and reserved word lengths.")
+    print("Lean compared 3072 ORDER cursor results and 192 anonymous path-array capacities against C.")
     print("Lean compared UTF-8 flag positions and 1030 flag reports against C.")
     print("Lean compared 30 type aliases, 85 field and 340 property specifications against C.")
     print("Lean compared 504 probe widths, 70 argument arrays, 162 child returns and 128 page scripts against C.")

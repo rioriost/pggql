@@ -17,7 +17,8 @@ from check_sites import (alias_branch, alias_guard, case_guard, case_sources, ce
                          descriptor_guard, distinct_guard, distinct_tail,
                          exists_guard, exists_projection, frame_guard, guards, mandatory_guards,
                          path_guard, path_probe, private_guard, private_sources, recursive_forms, recursive_guards,
-                         repeated_routes, session_guard, session_probe, site_form, source_guard, source_probe, terminal_guard,
+                         repeated_routes, session_guard, session_probe, site_form, slot_guard, slot_sources,
+                         source_guard, source_probe, terminal_guard,
                          substitution_guard, syntax_parts, temporal_guard, temporal_probe, written_part)
 from check_sql import average_expectations, clock_expectations, exact_expectations, expected_result
 
@@ -941,6 +942,25 @@ class AuditTests(unittest.TestCase):
             for bad in ("", column[1:], '"' + column[1:]):
                 with self.assertRaises(ValueError):
                     private_guard(*items[:i], bad, *items[i+1:])
+
+    def test_slot_sources(self):
+        query = Path(__file__).resolve().parents[1] / "src/query"
+        source = slot_sources(query)
+        self.assertIn("gql_closed_field_type(available, name)", source)
+        self.assertIn("repalloc0_array", source)
+        read = Path.read_text
+        for needle in ("reserve_path_terms(", "next_order_column_name("):
+            with patch.object(Path, "read_text", lambda p: read(p).replace(needle, "missing(")):
+                with self.assertRaises(ValueError):
+                    slot_sources(query)
+
+    def test_slot_observations(self):
+        columns = ("1," * 3072, "1," * 192)
+        self.assertIn("orderNameScan", slot_guard(*columns))
+        for i, column in enumerate(columns):
+            for bad in (column[:-1], column + "1,", '"' + column[1:]):
+                with self.assertRaises(ValueError):
+                    slot_guard(*columns[:i], bad, *columns[i+1:])
 
     def test_private_sites(self):
         query = Path(__file__).resolve().parents[1] / "src/query"

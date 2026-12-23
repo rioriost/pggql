@@ -31586,6 +31586,155 @@ theorem work_table_reused_slot (left right : Nat) (different : left ≠ right)
   · simp
   · simp [List.lookup_cons,differentKey]
 
+/-- Number the resolved columns of one producer, not their printed aliases.
+Reusing or copying an expression at an existing column creates no entry. -/
+def producerSlots (scope first : Nat) : List InternalRole → List (WorkTableAddress × InternalRole)
+  | [] => []
+  | role :: rest => (⟨scope,.inl first⟩,role) :: producerSlots scope (first+1) rest
+
+theorem producer_slots_scope (scope first : Nat) (roles : List InternalRole)
+    (entry : WorkTableAddress × InternalRole) (seen : entry ∈ producerSlots scope first roles) :
+    entry.1.scope = scope ∧ ∃ column, entry.1.slot = .inl column ∧ first ≤ column := by
+  induction roles generalizing first with
+  | nil => simp [producerSlots] at seen
+  | cons role rest ih =>
+    rcases List.mem_cons.mp seen with rfl | later
+    · exact ⟨rfl,first,rfl,Nat.le_refl _⟩
+    · obtain ⟨same,column,slot,lower⟩ := ih (first+1) later
+      exact ⟨same,column,slot,by omega⟩
+
+theorem producer_slots_unique (scope first : Nat) (roles : List InternalRole) :
+    ((producerSlots scope first roles).map Prod.fst).Nodup := by
+  induction roles generalizing first with
+  | nil => simp [producerSlots]
+  | cons role rest ih =>
+    simp only [producerSlots,List.map_cons,List.nodup_cons]
+    refine ⟨?_,ih _⟩
+    intro seen
+    obtain ⟨entry,mem,same⟩ := List.mem_map.mp seen
+    obtain ⟨_,column,slot,lower⟩ := producer_slots_scope scope (first+1) rest entry mem
+    have eq : column = first := Sum.inl.inj (slot.symm.trans (congrArg WorkTableAddress.slot same))
+    omega
+
+theorem producer_slots_roles (scope first : Nat) (roles : List InternalRole) :
+    (producerSlots scope first roles).map Prod.snd = roles := by
+  induction roles generalizing first with
+  | nil => rfl
+  | cons role rest ih => simp [producerSlots,ih]
+
+/-- Number each resolved producer, including nested producers with repeated
+local spellings. The caller still has to supply every actual producer. -/
+def resolvedSlots (scope : Nat) : List (List InternalRole) → List (WorkTableAddress × InternalRole)
+  | [] => []
+  | row :: rest => producerSlots scope 0 row ++ resolvedSlots (scope+1) rest
+
+theorem resolved_slots_scope (scope : Nat) (rows : List (List InternalRole))
+    (entry : WorkTableAddress × InternalRole) (seen : entry ∈ resolvedSlots scope rows) :
+    scope ≤ entry.1.scope := by
+  induction rows generalizing scope with
+  | nil => simp [resolvedSlots] at seen
+  | cons row rest ih =>
+    rcases List.mem_append.mp seen with here | later
+    · exact Nat.le_of_eq (producer_slots_scope scope 0 row entry here).1.symm
+    · have := ih (scope+1) later
+      omega
+
+theorem resolved_slots_unique (scope : Nat) (rows : List (List InternalRole)) :
+    ((resolvedSlots scope rows).map Prod.fst).Nodup := by
+  induction rows generalizing scope with
+  | nil => simp [resolvedSlots]
+  | cons row rest ih =>
+    simp only [resolvedSlots,List.map_append,List.nodup_append]
+    refine ⟨producer_slots_unique _ _ _,ih _,?_⟩
+    intro a here b later eq
+    obtain ⟨left,hl,rfl⟩ := List.mem_map.mp here
+    obtain ⟨right,hr,rfl⟩ := List.mem_map.mp later
+    have hs := (producer_slots_scope scope 0 row left hl).1
+    have lower := resolved_slots_scope (scope+1) rest right hr
+    have same := congrArg WorkTableAddress.scope eq
+    omega
+
+theorem resolved_slots_roles (scope : Nat) (rows : List (List InternalRole)) :
+    (resolvedSlots scope rows).map Prod.snd = rows.flatten := by
+  induction rows generalizing scope with
+  | nil => rfl
+  | cons row rest ih => simp [resolvedSlots,producer_slots_roles,ih]
+
+/-- No supplied address-uniqueness or role-correspondence assumption:
+both follow from resolved producer/column numbering. Completeness and
+the program-wide population bound remain obligations of the C caller. -/
+theorem resolved_slot_schedule {g : GenerationInput} (ok : g.limits)
+    (rows : List (List InternalRole)) (order : rows.flatten.Perm g.jobs)
+    {slots : NameBatch} (run : g.context.allocate rows.flatten = some slots)
+    {p : IdentifierProfile} (ascii : GeneratorAlphabet p)
+    (values : List α) (arity : values.length = rows.flatten.length)
+    (outer : FieldRow α) (i : Nat) (address : WorkTableAddress)
+    (generated : String) (value : α)
+    (physical : ((resolvedSlots 0 rows).map Prod.fst)[i]? = some address)
+    (semantic : slots.keys[i]? = some generated) (present : values[i]? = some value) :
+    ((resolvedSlots 0 rows).map Prod.snd = rows.flatten) ∧
+      (((resolvedSlots 0 rows).map Prod.fst).zip values).lookup address = some value ∧
+      (slots.keys.zip values ++ outer).lookup generated = some value := by
+  have size : (resolvedSlots 0 rows).length = rows.flatten.length := by
+    simpa using congrArg List.length (resolved_slots_roles 0 rows)
+  obtain ⟨xs,allocated,roles,_,_⟩ := generation_total ok order
+  have same := Option.some.inj (allocated.symm.trans run)
+  subst xs
+  have semanticSize : slots.keys.length = values.length := by
+    simpa [NameBatch.keys,arity] using congrArg List.length roles
+  exact ⟨resolved_slots_roles 0 rows,work_table_semantic_lookup ok order ascii run _ values outer
+    (resolved_slots_unique 0 rows) (by simpa [arity] using size) semanticSize
+    i address generated value physical semantic present⟩
+
+/-- The ORDER allocator increments before testing both current headings.
+The finite fuel represents the observed loop, not a C fallback path. -/
+def orderNameScan (blocked : List Nat) : Nat → Nat → Option Nat
+  | _, 0 => none
+  | after, fuel+1 =>
+    if blocked.contains (after+1) then orderNameScan blocked (after+1) fuel
+    else some (after+1)
+
+def orderNameTop : List Nat → Nat
+  | [] => 0
+  | n :: rest => max n (orderNameTop rest)
+
+theorem order_name_top (blocked : List Nat) (n : Nat) (seen : n ∈ blocked) :
+    n ≤ orderNameTop blocked := by
+  induction blocked with
+  | nil => simp at seen
+  | cons head rest ih =>
+    rcases List.mem_cons.mp seen with rfl | later
+    · exact Nat.le_max_left _ _
+    · exact Nat.le_trans (ih later) (Nat.le_max_right _ _)
+
+theorem order_name_scan_result (blocked : List Nat) (after fuel n : Nat)
+    (run : orderNameScan blocked after fuel = some n) :
+    after < n ∧ n ∉ blocked := by
+  induction fuel generalizing after with
+  | zero => simp [orderNameScan] at run
+  | succ fuel ih =>
+    simp only [orderNameScan] at run
+    split at run
+    · obtain ⟨later,fresh⟩ := ih (after+1) run
+      exact ⟨by omega,fresh⟩
+    · cases run
+      exact ⟨by omega,by simpa using ‹¬blocked.contains (after+1) = true›⟩
+
+theorem order_name_scan_total (blocked : List Nat) (after fuel : Nat)
+    (positive : 0 < fuel) (room : orderNameTop blocked < after + fuel) :
+    ∃ n, orderNameScan blocked after fuel = some n := by
+  induction fuel generalizing after with
+  | zero => omega
+  | succ fuel ih =>
+    simp only [orderNameScan]
+    split
+    · by_cases zero : fuel = 0
+      · subst fuel
+        have upper := order_name_top blocked (after+1) (by simpa using ‹blocked.contains (after+1) = true›)
+        omega
+      · exact ih (after+1) (by omega) (by omega)
+    · exact ⟨after+1,rfl⟩
+
 def publicWorkTableFields (fields : List (Option String × α)) : FieldRow α :=
   publicFields (fields.filterMap fun (name,value) => name.map fun key => (key,value))
 

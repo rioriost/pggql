@@ -637,6 +637,9 @@ GROUPS = {
     "publicFields": ("21.1 21.3 16.3 14.10", "Projection and lookup preserve public keys when private slots are local"),
     "readScopedKeys": ("21.1 21.3 19.4", "Reused physical keys simulate a fresh batch only at separate occurrences. Complete schedule and exclusions supplied"),
     "WorkTableAddress": ("21.3", "Resolved work-table and ordinal or marked name. Pointwise generated-name lookup and public projection of completed rows"),
+    "producerSlots": ("21.3", "Producer/column enumeration derives address uniqueness and role correspondence. The complete resolved producer list and its correspondence to C remain supplied"),
+    "orderNameScan": ("21.3 14.10", "Increment-first ORDER search over both supplied blocked ordinal sets. Successful results are strictly later and absent; finite search termination under its explicit numeric fuel bound. C integer bounds and complete heading construction remain separate"),
+    "publicWorkTableFields": ("21.3", "Resolved work-table and ordinal or marked name. Pointwise generated-name lookup and public projection of completed rows"),
     "open_type_slot": ("21.1 21.3 12.4", "Canonical name and lookup before and after open graph creation. No private catalog type installed"),
     "scalarRange": ("4.7.1 21.4", "UTF8 source scalars exclude zero. PostgreSQL text well-formedness supplied"),
     "gqlSpecial": ("4.7.1 21.4 21.3", "ASCII alphabet, Latin ordinal pairing and other characters. Non-ASCII Nd classification supplied"),
@@ -823,7 +826,7 @@ def declarations(out):
         for clause in clauses.split():
             links.setdefault(clause, []).append(name)
     examples = len(re.findall(r"^example\b", tests, re.M))
-    if set(GROUPS) != seen or (len(rows), len(theorems), examples) != (4394, 2498, 1574):
+    if set(GROUPS) != seen or (len(rows), len(theorems), examples) != (4408, 2508, 1576):
         raise ValueError("Lean inventory changed, review the declaration boundaries")
     write_table(out / "declarations.csv", ["line", "kind", "name", "clauses", "scope"], rows)
     commands = "\n".join("#print axioms " + name for name in theorems)

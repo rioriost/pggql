@@ -4528,6 +4528,11 @@ example : (amendFields (callFixedNames [("n",1),("m",2)] (· == "n"))
     [("n",3),("x",4)]).lookup "n" = some 3 := by decide
 
 example : publicFields [(InternalKey.witness.render,1),("exists",2)] = [("exists",2)] := by decide
+
+example : ((resolvedSlots 0 [[.operand,.operand],[],[.witness]]).map Prod.fst) =
+    [⟨0,.inl 0⟩,⟨0,.inl 1⟩,⟨2,.inl 0⟩] := rfl
+example : orderNameScan [1,3,2,2] 0 5 = some 4 ∧
+    orderNameScan [1,3,2,2] 4 5 = some 5 := by decide
 example : publicFields [("sort1",3),((InternalKey.sort 1 0).render,4),("sort1",5)] =
     [("sort1",3),("sort1",5)] := by decide
 

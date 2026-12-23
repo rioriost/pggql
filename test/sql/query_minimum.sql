@@ -8225,9 +8225,10 @@ DECLARE
 BEGIN
     PERFORM gql.request('CREATE GRAPH private_slots ANY');
     PERFORM gql.request('SESSION SET GRAPH private_slots');
-    PERFORM gql.request('INSERT (:M {k:1}),(:M {k:2}),(:M {k:3})');
+    PERFORM gql.request('INSERT (a:M {k:1})-[:R]->(b:M {k:2})-[:R]->(:M {k:3})');
     FOREACH suffix IN ARRAY ARRAY['sort0','sort1','exists','yield_1_z','let_1_a',
-                                  'for_table','select0','call_capture1','call_reference1'] LOOP
+                                  'for_table','select0','call_capture1','call_reference1',
+                                  'c1','s0','si0','exists_probe_1'] LOOP
         bad := chr(1)||suffix;
         dynamic_arg := ARRAY[ROW(bad,gql.pack_property_scalar(3))::gql.parameter];
         BEGIN
@@ -8255,6 +8256,51 @@ BEGIN
         q := format('MATCH (n) RETURN CAST(n.k AS INT) AS %1$s GROUP BY %1$s ORDER BY COUNT(*) DESC,%1$s NEXT RETURN *',suffix);
         ASSERT ARRAY(SELECT v FROM gql.request(q) t(v integer))=ARRAY[1,2,3],q;
     END LOOP;
+    -- Repeated local ordinals must remain separate across producers,
+    -- nested CALLs and EXISTS, while shared sort operands retain one value.
+    ASSERT (SELECT count(*)=3 AND bool_and(ok) FROM gql.request(
+        'MATCH (n:M),(m:M) WHERE n.k<m.k
+         CALL (n) { RETURN n AS a }
+         CALL (m) { CALL (m) { RETURN m AS picked } RETURN picked AS b }
+         RETURN a=n AND b=m AND a<>b AS ok') t(ok boolean));
+    ASSERT (SELECT count(*)=4 AND sum(a)=6 AND sum(b)=14 FROM gql.request(
+        'CALL () { FOR a IN TABLE { RETURN 1 AS v UNION ALL RETURN 2 AS v }
+                   RETURN CAST(a.v AS INT) AS a }
+         CALL () { FOR b IN TABLE { RETURN 3 AS v UNION ALL RETURN 4 AS v }
+                   RETURN CAST(b.v AS INT) AS b }
+         RETURN a,b') t(a int,b int));
+    ASSERT (SELECT count(*)=9 AND bool_and(ok) FROM gql.request(
+        'MATCH (n:M) LET a=n MATCH (a) MATCH (x:M) YIELD x
+         LET b=x MATCH (b) RETURN n=a AND x=b AS ok') t(ok boolean));
+    ASSERT ARRAY(SELECT v FROM gql.request(
+        'CALL () { MATCH (n:M) RETURN CAST(n.k AS INT) AS k GROUP BY k
+                   ORDER BY COUNT(*)+k DESC,COUNT(*) DESC,k }
+         RETURN k ORDER BY k DESC NEXT RETURN *') t(v integer))=ARRAY[3,2,1];
+    ASSERT (SELECT n=2 FROM gql.request('MATCH -[:R]-> RETURN COUNT(*) AS n GROUP BY ()') t(n bigint));
+    ASSERT (SELECT n=1 FROM gql.request(
+        'MATCH -[:R]->-[:R]-> RETURN COUNT(*) AS n GROUP BY ()') t(n bigint));
+    ASSERT (SELECT n=1 FROM gql.request(
+        'MATCH ((:M)-[:R]->(:M))-[:R]->(:M) RETURN COUNT(*) AS n GROUP BY ()') t(n bigint));
+    ASSERT (SELECT n=1 FROM gql.request(
+        'MATCH (:M)-[:R]->{2}(:M) RETURN COUNT(*) AS n GROUP BY ()') t(n bigint));
+    ASSERT (SELECT count(*)=3 AND count(*) FILTER (WHERE a)=1
+                   AND count(*) FILTER (WHERE b)=1 AND bool_and(b=c)
+            FROM gql.request(
+                'MATCH (n:M) RETURN
+                 EXISTS { MATCH (n)-[:R]->(:M {k:2}) } AS a,
+                 EXISTS { MATCH (n)-[:R]->(:M {k:3}) } AS b,
+                 EXISTS { MATCH (m:M) WHERE m.k=n.k AND
+                          EXISTS { MATCH (m)-[:R]->(:M {k:3}) } } AS c')
+                t(a boolean,b boolean,c boolean));
+    ASSERT (SELECT count(*)=3 AND count(*) FILTER (WHERE a)=1
+                   AND count(*) FILTER (WHERE b)=1 AND bool_and(NOT (a AND b))
+            FROM gql.request(
+                'MATCH (n:M) RETURN EXISTS {
+                     SELECT n.k AS n FROM { SELECT TRUE AS gate1 } WHERE n.k=1 } AS a,
+                 EXISTS { SELECT n.k AS n FROM { SELECT TRUE AS gate2 } WHERE
+                          EXISTS { SELECT n.k AS n FROM { SELECT TRUE AS gate3 }
+                                   WHERE n.k=2 } } AS b')
+                t(a boolean,b boolean));
     PERFORM gql.request('SESSION CLOSE');
     PERFORM gql.request('DROP GRAPH private_slots');
 END $private_slots$;

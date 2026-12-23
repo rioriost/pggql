@@ -319,6 +319,49 @@ distinctness or isolation of live physical slots at every call site are
 not established by the samples. Non-ASCII canonicalization at these
 boundaries remains a separate obligation.
 
+The resolved-producer model now constructs addresses rather than assuming
+they are distinct. `producerSlots` numbers columns in one producer;
+`resolvedSlots` numbers successive producers, including empty ones;
+nested producers must be supplied as separate rows.
+`resolved_slots_unique` and `resolved_slots_roles` hold for arbitrary
+supplied rows. `resolved_slot_schedule` uses those results in the existing
+semantic lookup theorem, without a separate address-uniqueness or
+role-correspondence premise. This does **not** construct the rows from C,
+prove that a copied expression was classified as reuse, or connect the
+complete runtime event count to the source-byte population bound.
+
+The finite event classes reviewed here are:
+
+| Class | Construction and reuse boundary | Scope obligation |
+| --- | --- | --- |
+| Anonymous graph positions | `reserve_path_terms` zero-initializes node/edge arrays; `parse_pattern_branch` inserts omitted endpoints by array position. `append_path_body` copies a body into its owner's offset and merges a shared boundary. | The identity is owner plus node/edge ordinal, not a missing or repeated name. A flattened body shares its boundary; nested/repeated bodies need distinct ownership. |
+| YIELD / LET | Parser serials plus the original binding name; rename visitors transport that identity. | Counter propagation through parser copies and uniqueness of every live renamed binding still need a complete trace. |
+| ORDER | Physical projected keys have local serials; equivalent operands can reuse an existing `order_inputs` entry. Logical headings use an increment-first cursor checking both `names` and `available`. | Separate physical/logical producers may reuse spellings. Their correspondence and the lifetime of every input heading remain caller obligations. |
+| CALL | Capture and reference fields use projection ordinals. Copied field expressions retain their source identity until installed in a new producer. | Independent calls can restart numbering; capture/image/reference lanes must remain in their corresponding producers. |
+| EXISTS / FOR TABLE | A child result or queried-table producer has one fixed private field. | Repeated spellings are safe only at separate producer boundaries; they are not globally fresh strings. |
+| Correlated SELECT | A shadowed output uses its projection position; the original alias remains available for expression resolution. | Child output and fixed record namespaces must be separated before publishing the child by position. |
+| SQL-only aliases | Result columns are remapped to `cN` at derived-table/CTE boundaries; relation aliases and probe names use local indices, depth or source positions. | They are not additional GQL generated identifiers or additional jobs in the six-role schedule. Quoting prevents syntax injection, not same-scope capture; each SQL scope still needs its own namespace argument. |
+| Open graph type | The logical fresh name is erased and no private type is installed. | Catalog/name exclusions remain a semantic witness obligation. |
+
+`slot_scopes.c` compiles the actual ORDER cursor and path-array allocator.
+It checks 3,072 cursor results (both heading masks, repeated calls and
+nonzero initial cursors), plus 192 capacity transitions with existing
+entries preserved and new entries zeroed. Lean compares the observations
+with `orderNameScan` and the capacity recurrence. `order_name_scan_result`
+proves strict cursor progress and exclusion for every successful modeled
+scan; `order_name_scan_total` gives a finite numeric fuel bound. These
+results are not a proof of C signed-integer bounds, decimal-rendering
+injectivity or complete construction of either heading. Disabling either
+actual C heading-exclusion predicate makes the Lean comparison fail.
+
+The `private_slots` SQL block combines independent/nested CALLs, repeated
+queried-table producers, YIELD/LET renaming, child and parent ORDER,
+anonymous endpoints and adjacent/grouped/repeated paths, nested witnesses
+and SELECT shadowing. Printable
+SQL-looking names (`c1`, `s0`, `si0`, `exists_probe_1`) remain ordinary
+public names in the same suffix matrix. This is focused runtime evidence,
+not an enumeration of every nest depth or statement rewrite.
+
 ### UTF8 source repertoire (§4.7.1 IV001, §§21.2–21.4)
 
 For valid PostgreSQL UTF8 text, `sourceScalar` admits U+0001..D7FF and
