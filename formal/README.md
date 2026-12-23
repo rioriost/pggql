@@ -395,6 +395,33 @@ connect the C binding/owner identities and the actual producer collection
 loop to the formal role jobs; parser position arithmetic alone is not a
 proof that SR22/SR23 pass.
 
+`CONTAINER=/opt/homebrew/bin/container python3 -B formal/check_path_collector.py`
+is a narrower executable adapter for nonquantified, anonymous, fixed linear
+MATCH paths. It builds a temporary instrumented copy of the actual parser and
+planner on the existing PG18 and PG19 Bookworm images, starts disposable
+clusters, and executes three nonempty-graph queries. Probes record each
+`bind_entity` allocation or reuse, the node/edge positions receiving those
+bindings in `resolve_bindings`, and each selected source in
+`emit_fixed_match`. The anonymous-only cases require a one-to-one, contiguous
+match between those three observations; the named either-direction reuse
+case separately requires and classifies its auxiliary `match_binding` and
+does not add it to an anonymous role row. Unsupported or unclassified observed
+events fail the adapter. `python3 -B formal/test_path_collector.py` checks
+that missing and unexpected trace events are rejected.
+
+The adapter passes each observed anonymous source-index list as a virtual
+joined-producer row to `resolvedSlots`, and Lean compares its addresses and
+roles against those C observations. The constructed `GenerationInput` uses
+synthetic sequential offsets and one `.anonymous` job per observed position;
+it demonstrates that this finite adapter fits the existing definitions, not
+that the offsets are actual source positions or that this is the complete
+program schedule. The joined-producer row abstracts several emitted SQL
+relation sources; this comparison does not establish a physical SQL projection
+layout. Named, quantified/repeated, flattened nested and alternative paths,
+other producer strategies, and all other generation roles remain outside
+this collector's scope. The general producer-row completeness and
+`rows.flatten.Perm g.jobs` obligations therefore remain open.
+
 `slot_scopes.c` compiles the actual ORDER cursor and path-array allocator.
 It checks 3,072 cursor results (both heading masks, repeated calls and
 nonzero initial cursors), plus 192 capacity transitions with existing
