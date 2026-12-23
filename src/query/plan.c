@@ -48971,6 +48971,36 @@ known_exact_arithmetic_scale(const GqlScalarExpr *expr)
 	return Max(left, right);
 }
 
+/* §20.7 SR 5 and §22.18 SR 7–9. A choice with one result
+ * expression and NULL alternatives keeps that dynamic declaration. */
+static int
+known_projection_exact_scale(const GqlScalarExpr *expr)
+{
+	if (expr && expr->request_semantics && is_choice(expr))
+	{
+		List	   *results = choice_results(expr);
+		ListCell   *cell;
+		const GqlScalarExpr *value = NULL;
+
+		foreach(cell, results)
+		{
+			const GqlScalarExpr *arm = lfirst(cell);
+
+			if (!arm || untyped_null_literal(arm))
+				continue;
+			if (value)
+			{
+				list_free(results);
+				return GQL_UNKNOWN_EXACT_SCALE;
+			}
+			value = arm;
+		}
+		list_free(results);
+		expr = value;
+	}
+	return known_exact_arithmetic_scale(expr);
+}
+
 GqlValueType *
 gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit)
 {
@@ -49164,7 +49194,7 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 		 * make even two arithmetic columns fail declared comparability. */
 		if (resolved_numeric_projection(expr) || (scalar && scalar_is_arithmetic(scalar)))
 		{
-			int			scale = known_exact_arithmetic_scale(scalar);
+			int			scale = known_projection_exact_scale(scalar);
 
 			if (scale == GQL_UNKNOWN_EXACT_SCALE)
 				scale = GQL_MAX_EXACT_SCALE;
