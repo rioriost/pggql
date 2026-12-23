@@ -3506,6 +3506,101 @@ checked_result_field(const GqlQuery *query, const char *name, uint32 family, boo
 static GqlQuery *fixed_result_query(const char *graph, const char *source);
 
 static void
+check_source_expression_descriptors(void)
+{
+	static const char *const values[] = {
+		"TRUE", "'x'", "1.230", "1e0", "UNKNOWN",
+		"DATE '2024-01-02'", "LOCAL TIME '12:34:56'",
+		"ZONED TIME '12:34:56+01:00'", "LOCAL DATETIME '2024-01-02T12:34:56'",
+		"ZONED DATETIME '2024-01-02T12:34:56+01:00'",
+		"DURATION 'P1M'", "DURATION 'PT1S'", "X'4142'",
+		"RECORD {a:1.230}", "[1.230]", "TABLE { RETURN 1.230 AS a }",
+		"CASE WHEN TRUE THEN TRUE ELSE 'x' END"
+	};
+	static const char *const operations[] = {
+		"CASE WHEN TRUE THEN %s ELSE %s END",
+		"CASE 1 WHEN 1 THEN %s ELSE %s END",
+		"COALESCE(%s,%s)", "MIN(%s)", "MAX(%s)"
+	};
+
+	for (int i = 0; i < lengthof(values); i++)
+		for (int j = 0; j < lengthof(operations); j++)
+		{
+			GqlQuery   *direct;
+			GqlQuery   *inherited;
+			const GqlValueType *expected;
+			const GqlValueType *actual;
+			const char *expression;
+
+			/* The reduction implementation accepts Boolean, text and numeric inputs. */
+			if (j >= 3 && i >= 5)
+				continue;
+			expression = psprintf(operations[j], values[i], values[i]);
+			direct = working_query(psprintf("RETURN %s AS v", expression));
+			expression = psprintf(operations[j], "source", "source");
+			inherited = working_query(psprintf("RETURN %s AS source "
+											  "NEXT RETURN source AS source "
+											  "NEXT RETURN %s AS v", values[i], expression));
+			expected = gql_closed_field_type(direct->sites->composite.result->element, "v");
+			actual = gql_closed_field_type(inherited->sites->composite.result->element, "v");
+			if (!expected || !actual || gql_type_precedence(expected, actual))
+				elog(ERROR, "inherited descriptor differs for %s in %s", values[i], operations[j]);
+			if (expected->family == GQL_TYPED_TABLE)
+			{
+				const GqlValueType *field;
+
+				VERIFY(actual->family == GQL_TYPED_TABLE && !actual->nullable && !actual->open);
+				VERIFY(gql_material_row(actual->element));
+				field = gql_closed_field_type(actual->element, "a");
+				VERIFY(field && field->family == GQL_TYPED_DEC && field->scale == 3 && !field->nullable);
+			}
+		}
+	{
+		static const char *const properties[] = {
+			"n.v", "(CASE WHEN TRUE THEN n ELSE n END).v", "(COALESCE(n,n)).v"
+		};
+
+		for (int i = 0; i < lengthof(properties); i++)
+		{
+			GqlQuery   *direct = fixed_result_query("ctx25",
+												  "MATCH (n:N) RETURN CASE WHEN TRUE THEN n.v ELSE 1 END AS v");
+			GqlQuery   *query = fixed_result_query("ctx25",
+												 psprintf("MATCH (n:N) RETURN CASE WHEN TRUE THEN %s ELSE 1 END AS v", properties[i]));
+			const GqlValueType *expected = gql_closed_field_type(direct->sites->composite.result->element, "v");
+			const GqlValueType *actual = gql_closed_field_type(query->sites->composite.result->element, "v");
+			const GqlValueType *record;
+			const GqlValueType *property;
+
+			if (!expected || !actual || gql_type_precedence(expected, actual))
+				elog(ERROR, "conditional property descriptor differs for %s", properties[i]);
+			query = fixed_result_query("ctx25",
+									   psprintf("MATCH (n:N) RETURN {a:%s} AS v", properties[i]));
+			record = gql_closed_field_type(query->sites->composite.result->element, "v");
+			property = gql_closed_field_type(record, "a");
+
+			if (!property || gql_type_precedence(property, gql_scalar_property_type()))
+				elog(ERROR, "computed property descriptor differs for %s", properties[i]);
+		}
+	}
+	{
+		static const char *const choices[] = {
+			"CASE WHEN FALSE THEN source ELSE NULL END", "NULLIF(source,source)"
+		};
+
+		for (int i = 0; i < lengthof(choices); i++)
+		{
+			GqlQuery   *query = working_query(psprintf("RETURN TABLE { RETURN 1.230 AS a } AS source "
+													  "NEXT RETURN %s AS v", choices[i]));
+			const GqlValueType *table = checked_result_field(query, "v", GQL_TYPED_TABLE, true, -1);
+			const GqlValueType *field = gql_closed_field_type(table->element, "a");
+
+			VERIFY(!table->open && gql_material_row(table->element));
+			VERIFY(field && field->family == GQL_TYPED_DEC && field->scale == 3 && !field->nullable);
+		}
+	}
+}
+
+static void
 check_inherited_expression_descriptors(void)
 {
 	GqlQuery   *query;
@@ -9185,6 +9280,7 @@ pg_gql_test_value_expression_types(PG_FUNCTION_ARGS pg_attribute_unused())
 	checked_result_field(child, "c", GQL_TYPED_BOOL, true, -1);
 	checked_result_field(query, "hit", GQL_TYPED_BOOL, false, -1);
 	check_inherited_expression_descriptors();
+	check_source_expression_descriptors();
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

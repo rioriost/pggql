@@ -3401,6 +3401,20 @@ BEGIN
         NEXT RETURN choice AS inherited';
     ASSERT (SELECT count(*)=1 AND bool_and(inherited=1.230)
         FROM gql.request(q) t(inherited numeric)),q;
+    q := 'RETURN TABLE { RETURN 1.230 AS a } AS source
+        NEXT RETURN source AS copied
+        NEXT RETURN CASE WHEN TRUE THEN copied ELSE copied END AS selected
+        NEXT RETURN selected AS inherited';
+    ASSERT (SELECT count(*)=1 AND bool_and(inherited='[{"a":1.230}]'::jsonb)
+        FROM gql.request(q) t(inherited jsonb)),q;
+    q := 'MATCH (n:N) RETURN {a:(CASE WHEN TRUE THEN n ELSE n END).v} AS rec';
+    ASSERT (SELECT count(*)=2 AND bool_and(rec='{"a":1}'::jsonb OR rec='{"a":2}'::jsonb)
+        FROM gql.request(q) t(rec jsonb)),q;
+    q := 'MATCH (n:N) RETURN CASE WHEN TRUE THEN (CASE WHEN TRUE THEN n ELSE n END).v
+        ELSE 1 END AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and((gql.unpack_numeric_scalar(v)).exact IN (1,2))
+        FROM gql.request(q) t(v gql.property_scalar)),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(
         'MATCH (n:N) WHERE FALSE RETURN NULL AS absent,
          CASE WHEN FALSE THEN NULL WHEN TRUE THEN FALSE END AS branch') t(absent boolean,branch boolean));

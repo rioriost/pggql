@@ -6015,9 +6015,7 @@ expression_descriptor(const GqlScalarExpr *expr)
 	{
 		GqlValueType *field = source_column_descriptor(expr->reference);
 
-		if (field && (field->family == GQL_TYPED_RECORD || field->family == GQL_TYPED_LIST ||
-					  field->family == GQL_TYPED_BOOL || field->family == GQL_TYPED_STRING ||
-					  gql_is_numeric_family(field->family)))
+		if (field)
 			return field;
 	}
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_PROPERTY)
@@ -6034,7 +6032,15 @@ expression_descriptor(const GqlScalarExpr *expr)
 		if (field)
 			return field;
 	}
-	if (expr->object_family)
+	if (expr->object_family == GQL_TYPED_TABLE && expr->declared_type)
+	{
+		if (expr->declared_type->family == GQL_TYPED_RECORD)
+			return gql_binding_table_type(expr->declared_type, expr->kind != GQL_SCALAR_LITERAL);
+		if (expr->declared_type->family == GQL_TYPED_TABLE)
+			return expr->declared_type;
+	}
+	if (expr->object_family &&
+		!(expr->object_family == GQL_TYPED_TABLE && conditional_operand(expr)))
 		return gql_value_type(expr->object_family, expr->kind != GQL_SCALAR_LITERAL);
 	if (expr->kind == GQL_SCALAR_FIELD)
 	{
@@ -6081,7 +6087,8 @@ expression_descriptor(const GqlScalarExpr *expr)
 
 		return nullif_result_descriptor(expr, type);
 	}
-	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->map_property)
+	if ((expr->kind == GQL_SCALAR_PROPERTY && expr->open_value) ||
+		(expr->kind == GQL_SCALAR_REFERENCE && expr->reference->map_property))
 		return gql_scalar_property_type();
 	if (expr->kind == GQL_SCALAR_REFERENCE && gql_is_vertical_aggregate(expr->reference) &&
 		expr->reference->aggregate == GQL_AGG_COUNT && supported_numeric_type(expr->reference->type))
@@ -49236,6 +49243,8 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 		}
 		return gql_scalar_property_type();
 	}
+	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound)
+		return expression_descriptor(expr->compound);
 	family = gql_carrier_family(expr->type);
 	return gql_value_type(family ? family : GQL_TYPED_ANY, true);
 }
