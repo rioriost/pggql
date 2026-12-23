@@ -5898,6 +5898,21 @@ substring_length_nullable(const GqlScalarExpr *length)
 	if (ordinary_scalar_arithmetic(length))
 		return substring_length_nullable(length->left) ||
 			(length->right && substring_length_nullable(length->right));
+	if (length->kind == GQL_SCALAR_COALESCE && length->request_semantics)
+	{
+		List	   *results = choice_results(length);
+		ListCell   *cell;
+		bool		nullable = true;
+
+		foreach(cell, results)
+		{
+			nullable = substring_length_nullable(lfirst(cell));
+			if (!nullable)
+				break;
+		}
+		list_free(results);
+		return nullable;
+	}
 	if (length->kind == GQL_SCALAR_CASE || length->kind == GQL_SCALAR_SIMPLE_CASE)
 	{
 		List	   *results = choice_results(length);

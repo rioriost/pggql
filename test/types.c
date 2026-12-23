@@ -5535,6 +5535,41 @@ check_case_substring_length_nullability(void)
 	VERIFY(!isnull && DatumGetBool(result));
 }
 
+/* COALESCE can supply a material length even when its declared type
+ * admits NULL, just like its searched CASE expansion. */
+static void
+check_coalesce_substring_length_nullability(void)
+{
+	static const char source[] =
+		"RETURN LEFT('abc',COALESCE(CHAR_LENGTH('xy'),1)) AS a,"
+		" RIGHT('abc',COALESCE(NULLIF(1,1),CHAR_LENGTH('xy'))) AS b,"
+		" LEFT('abc',COALESCE(NULLIF(1,1),CHAR_LENGTH('xy'),NULLIF(2,2))) AS d,"
+		" LEFT('abc',COALESCE(NULLIF(1,1),NULLIF(2,2))) AS n,"
+		" COALESCE(CHAR_LENGTH('xy'),1) AS k,"
+		" LEFT('abc',CASE WHEN TRUE THEN CHAR_LENGTH('xy') ELSE 1 END) AS c";
+	static const char sql[] =
+		"SELECT a = 'ab' AND b = 'bc' AND d = a AND n IS NULL AND k = 2 AND c = a"
+		" FROM gql.request($1) r(a text,b text,d text,n text,k numeric,c text)";
+	GqlQuery   *query = working_query(source);
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(source);
+	bool		isnull;
+	Datum		result;
+
+	checked_result_field(query, "a", GQL_TYPED_STRING, false, -1);
+	checked_result_field(query, "b", GQL_TYPED_STRING, false, -1);
+	checked_result_field(query, "d", GQL_TYPED_STRING, false, -1);
+	checked_result_field(query, "n", GQL_TYPED_STRING, true, -1);
+	checked_result_field(query, "k", GQL_TYPED_DEC, true, 0);
+	checked_result_field(query, "c", GQL_TYPED_STRING, false, -1);
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1)", 1, &argtype, &argument,
+							 NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 /* The declarations of SUM and AVG admit NULL. On a unit input only
  * elimination of the sole value can leave the reduction empty. */
 static void
@@ -5692,6 +5727,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_approximate_type_names();
 	check_substring_length_nullability();
 	check_case_substring_length_nullability();
+	check_coalesce_substring_length_nullability();
 	check_unit_reduction_substring_lengths();
 	check_string_unit_extrema();
 	check_framed_string_unit_extrema();
