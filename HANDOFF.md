@@ -1,5 +1,151 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：9704659 の4構成検証と未解決境界（2026-12-24）
+
+検証対象はテストの NULL 厳密化を含む固定 commit
+`9704659e9a829494f3a03c665551bf458fa7425f`、
+tree `58828c292e7c46c21b3997654cffc8ec6b8bce59`。
+各担当は独立 `git archive` を専用 TMPDIR に展開し、実行前後の
+product/test `98ba846cf275bfb32ac619832f26f9a7a1b7052f8587e601eb5d5d91ae3133af`、
+review `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`
+を照合した。以下はこの入力の新しい実測であり、旧 `9641bddd` のログ、
+別の `7b302c` 台帳、C33 私有 ICU の検証ではない。この追記は HANDOFF のみ。
+
+各構成は SQL 48/48・isolation 23/23・TAP 5ファイル231/231成功。
+PG18担当は PG18 の2構成、中央は PG19 の2構成を実行し、自分の guest は逐次、
+各6GiB/2CPUとした。同 snapshot の static は41/41成功。
+変更していない `check_log` は各76 named cases の名前・順序・件数を受理し、
+総数226/230の対照を全構成で拒否（PG19は1〜230を個別に全拒否）。
+各担当の完全ログに skip はなく、件数の引下げや既存 fixture の変更はない。
+
+| profile | 実 PostgreSQL / image | ICU / ICU Unicode・UCA / corpus |
+| --- | --- | --- |
+| PG18 通常 Bookworm | 18.7 `Debian 18.7-1.pgdg12+5` / `pggql-q196-resume:18-bookworm` | 72.1 / 15.0 / server Unicode16、server-only |
+| PG19 通常 Bookworm | 19.0 `Debian 19.0-2.pgdg12+1` / `pggql-q196-resume:19-bookworm` | 72.1 / 15.0 / server Unicode17、server-only |
+| PG18 同期 Trixie | 18.7 `Debian 18.7-1.pgdg13+5` / `pggql-test-base:pg18-trixie` | 76.1 / 16.0 / Unicode16・CLDR46、完全 mode |
+| PG19 同期 Bookworm | 固定 source 19.0 / 同 PG19 Bookworm image 内 scratch build | 78.3 / 17.0 / Unicode17・CLDR48、完全 mode |
+
+image ID は PG18通常
+`8cff7193561607aea7c9567d92868fc0cafad654d063aa5c36b707b07edcab16`、
+PG18同期 `c0652258aaf97aee46d57ee378641bde990fe2b1c2abe39da7768839e6ca8b15`、
+PG19両構成 `27e3056f9f86a31dfb809daab5531fbc36f2b35674f23e34fb9d029e0d00f074`。
+PG18は実 server の `version()` / `unicode_version()` / `icu_unicode_version()` と
+ICU runtime を検査。通常の公開 root 比較は予期した `0A000`、
+同期は非特権 reader の a/b=-1・正準等価=0を観測した。
+PG19は server と実 build した extension の `ldd` が通常は `.so.72`、
+同期は専用 `icu-install/lib` の `.so.78` を指すことと、
+リンク先 ICU/Unicode/UCA の実版を検査した。
+
+PG18 guest の実 suite command は次の2つ（第2引数は通常のみ `--server-only`）。
+固定 source のコピーを root で build/install し、postgres ユーザーで実行した。
+
+```sh
+runuser -u postgres -- sh tools/test-container.sh make -s -f Makefile.pgxs installcheck
+runuser -u postgres -- sh test/conformance/unicode.sh /ucd "$1"
+```
+
+PG19は両構成とも次の共通 scratch wrapper 内 command を実行した。
+通常の `mode` は `--server-only`、同期は空文字で、stock PGへ戻す操作はない。
+
+```sh
+runuser -u postgres -- sh tools/test-container.sh sh -ec \
+  'pg_config --version; make -s -f Makefile.pgxs installcheck'
+runuser -u postgres -- sh test/conformance/unicode.sh /ucd "$mode"
+```
+
+同期PG19は既存 `tools/test-unicode-sync19{,-guest}.sh` の固定 archives を使用。
+Unicode専用 runner のままでは full suite の JIT 要件を満たさないため、
+scratch wrapper だけで source PG の configure に `--enable-tap-tests` と
+`--with-llvm LLVM_CONFIG=/usr/bin/llvm-config-19 CLANG=/usr/bin/clang-19` を追加した
+（既存 LLVM/clang19.1.7を使用）。初回 JITなしは `storage_native` の
+`ASSERT (plan->0) ? 'JIT'` で失敗し、extension 残存による連鎖を含め8成功/40失敗、
+isolation/TAP/Unicode は未到達。失敗ログ SHA-256 は
+`4609aaef812c6738e0943aa797bf6c4de7a92d1f202dbc6d418ced503378354b`。
+追跡入力を変えず fresh guest で上記環境を揃え直し、全 suite に成功した。
+PG18も初回 metadata probe が通常 ICU15 の予期した `0A000` で停止したため、
+外部 probe に限定した期待拒否の処理を追加し fresh guest で実行した。
+この初回は suite 実行前で、成功証拠に含めない（SHA-256
+`f32c024da7130e6cce34730172713ecaabfc5b291a172befab431b37d52c1fac`）。
+
+PG19 source/build archive の固定 SHA-256 は
+PostgreSQL `a89fd70efbad6a08c7dbed8d4872e3af30170d9e5ca9dc7906523be95b4e692d`、
+ICU `3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0`、
+bison `00301cacacd98f2bece7cfc1d2eaf133596bfba4c5fd89d6bf5f8c3d51d62755`、
+flex `e457c7052b77de6526b417387d676b63e1b51d4be36be255cf868b2a3c8f23ed`、
+m4 `54238d48d2b7b90c9146d156cfa0d80254c4892730c5b57fce8dee0747127228`。
+UCD16/17の NormalizationTest・UnicodeData・DerivedCoreProperties・SpecialCasing と
+CLDR46/48の CollationTest は既存の固定 digest に照合し、両 receipt に計10値を保存した。
+
+| Unicode suite | normalization / identity / case / digits / XID | CLDR root 隣接 / ties / NFD差 / 正準 |
+| --- | --- | --- |
+| PG18両構成、Unicode16 | 19965 / 275446 / 2981 / 760 / 2224126 | 同期のみ204518 / 25199 / 20876 / 59895 |
+| PG19両構成、Unicode17 | 20034 / 280248 / 3037 / 770 / 2224126 | 同期のみ206267 / 25432 / 21109 / 60102 |
+
+各実 suite は既存 `check_unicode` に同じ product/test fingerprint とmajorを渡し、
+通常は `server_only=True`、同期は False で受理された。
+通常の server normalization/XID 成功を同期 UCA 成功に読み替えない。
+
+次は各担当の receipt に記録された今回の SHA-256。
+SQL suite はSQL/isolation/TAPを含む `check_log` の入力部分、
+Unicode は `check_unicode` の入力部分であり、raw全体とは別 digest である。
+
+| profile | raw 完全ログ | SQL suite | Unicode suite |
+| --- | --- | --- | --- |
+| PG18通常 | `2afaaf033260754eba6784c7ddd1cd734ec5b1fd04af5e5c4659d342d2280118` | `95eaea736e2fb16c49a4aa458ee2085f16279d22e45d5d339fcd7a6f676dfa1d` | `ce375df00027dbd0e4461cf6af7ec8f272d317579cfaa6fb5b38721993ff5fce` |
+| PG19通常 | `f11f0e9b1e566114cef6894a62ea475862f8068eba6f975f2e08f192808bbb69` | `2935ec167ca6e15a52fcc7ac48ba2676c56b1c499eb6954281e189b30fae383e` | `13c0196f2b7a7f08024978e46c9e29c386428c7adccf64f91bb22b72623af1d9` |
+| PG18同期 | `947b6d9e197bbd97ce98a2f5775d33528e7ad0b2d1f17754446424fe98068353` | `d6d0290004ec88c6dd0ee0b05d666594f34c38a815fd0d72449e798ea5f438b1` | `3235e07127aaea4244852d17d15cbca193521df50c6d216bc379e5ed957f7015` |
+| PG19同期 | `d2ab9b4b39cec97d126fe4135ce22476c15b56ae9ca0d9553344215983f0521b` | `ee29b39c80bf71be7f42d585df4d5bf9e7c3628d8d591e24f1a499270dd5e43f` | `688a91da00db1f43061bc9cb245aff06b29831bdc67c1a1683840f52a434ed2e` |
+
+PG18 receipt のSQL regression単独blockは通常
+`d96b1ec1a268aa83b958c32ddbd7e0cff51b430e63db0d588b0fbd7e132ba4d2`、
+同期 `1b7ce10cfdfbcb40aa16fa7076c0a1363832dd29f47a8acb2e1e316d9ec26e75`。
+上表のSQL/isolation/TAP合算部分とは混同しない。
+
+小さい再開 receipt は各担当 session の `files/matrix-pg18.json` /
+`files/matrix-pg19.json`、SHA-256はそれぞれ
+`71dd38c1aa273897f96fbbc6f85113fc64c162b6907476543c1674611a0471c0` /
+`2287c45594ec492fe588c2822ab099204ff6a375529f6fc88190d60a932ba31b`。
+PG18担当 session は `03057e52-71b2-4d8d-8fd4-28c11a905dae`、
+PG19担当は `19f85598-9f92-4701-a80c-43b9e59366b2`。
+実 container argv、runner/probe、入力digest、全case名と検査結果を保存し、
+生ログ等の中間物・専用guestは清掃済み。receiptを上書きしていない。
+
+中央は両 receipt の SHA・固定入力と4実case listsを照合し、
+通常ペアと同期ペアの intersection を別々に算出した。各76名で固定
+Makefileの48+23とTAP5の集合に一致し、各 sorted newline-terminated list の
+SHA-256 は `fe974546728d71444cab7d0b445ac8cf99c480f3c175bca2757740ca1801b07c`。
+その各集合を変更していない `tools.iso_coverage.index()` → `evidence(rules)` →
+`evaluate(rules, passed, unicode_ok, server_unicode_ok=True)` に渡して再算定した。
+`unicode_ok` は同期ペアだけ True。`iso_coverage.py --bases` の raw再実行ではない。
+全規則3651、scopeは required1325/excluded1735/restriction270/relaxed3/reference318、
+review保留0。判定・scope・分母は変更していない。
+
+| 再集計 | pass / required | partial / unverified | observed_required | classified_pass_percent / conformance_percent |
+| --- | --- | --- | --- | --- |
+| 通常ペア | 1196 / 1325 | 125 / 4 | 1321（99.6981%） | 90.2642 / null |
+| 同期ペア | 1200 / 1325 | 125 / 0 | 1325（100%） | 90.566 / null |
+
+`pending=0` のため `progress_percent` も通常90.2642・同期90.566である。
+残る result counts は両ペアとも excluded1735/restriction270/relaxed3/reference318、
+fail/witnessedは0。§24.2は通常6pass/2partial/4unverified、
+同期10pass/2partial/0unverified（各12項目）。
+両方の `model` / `semantics` は partial、
+`24.2:1` と `3.all/string/boolean/integer/float` は pass。
+`2.version/UTS10/UAX15/UAX31` は通常 unverified、同期 pass。
+prerequisitesは両ペアとも model=299pass/57partial、
+semantics=1190pass/123partial。observed100%は適合100%ではなく、P1は未完のまま。
+通常の4件 unverified を同期以外のprofileの証拠で埋めていない。
+
+別の新規再現として、MATCH担当は同一 `9704659` の通常両majorで17因子Pの
+`MIN(COALESCE(P,P))=P` / `MAX(DISTINCT CASE WHEN TRUE THEN P ELSE P END)>0`
+が非空で `22003`、空は0行、16因子・直接算術extrema・choice単体比較は成功と報告した
+（独立receipt SHA-256
+`2faf4c4f41ae3ac618ee97fd74578dff5fdad3059f34058d2d96822a54c74476`、
+コーディネーターからの共有）。これは上記matrix suiteに追加されたcaseではない。
+graph-free descriptorを実MATCH operandの計測とはせず、修正は別担当の未統合候補。
+全回帰成功とこの未解決境界を併記し、一般choice extremaを閉じたとはしない。
+製品/テスト/台帳/verdict/C33/P2/P3、main/push/PR/tag/releaseは変更していない。
+
 ## 再開点追記：単位 MIN/MAX の即時 exact 比較（2026-12-24）
 
 出発点は直接 choice COUNT 採用済み clean
