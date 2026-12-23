@@ -16,6 +16,8 @@ CASES = (
     ("one", "MATCH ()-[]->()-[]->() RETURN TRUE AS v"),
     ("two", "MATCH ()-[]->(), ()-[]->() RETURN TRUE AS v"),
     ("reuse", "MATCH (a)-[e]-(b), (a)-[e]-(b) RETURN TRUE AS v"),
+    ("utf8", "/*é界🙂*/ MATCH ()-[]->() RETURN TRUE AS v"),
+    ("copy", "/*é界🙂*/ MATCH (()-[]->())(()-[]->()) RETURN TRUE AS v"),
 )
 SHAPES = {
     "one": [("node", 0, 0), ("edge", 0, 0), ("node", 0, 1),
@@ -24,13 +26,81 @@ SHAPES = {
             ("node", 1, 0), ("edge", 1, 0), ("node", 1, 1)],
     "reuse": [("node", 0, 0), ("edge", 0, 0), ("node", 0, 1),
               ("node", 1, 0), ("edge", 1, 0), ("node", 1, 1)],
+    "utf8": [("node", 0, 0), ("edge", 0, 0), ("node", 0, 1)],
+    "copy": [("node", 0, 0), ("edge", 0, 0), ("node", 0, 1),
+             ("edge", 0, 1), ("node", 0, 2)],
 }
+PARSER_EVENTS = {"token", "snapshot", "anchor", "snapshot_end", "copy", "owner", "resolved_anchor"}
 
 
 def replace_once(text, old, new):
     if text.count(old) != 1:
         raise ValueError(f"instrumentation anchor occurs {text.count(old)} times: {old!r}")
     return text.replace(old, new)
+
+
+def instrument_header(source):
+    fields = "\n\tint trace_byte;\n\tint trace_character;\n"
+    source = replace_once(source, "\n} GqlNodePattern;", fields + "} GqlNodePattern;")
+    source = replace_once(source, "\n} GqlEdgePattern;", fields + "} GqlEdgePattern;")
+    return replace_once(source, "\n} GqlPattern;", "\n\tint trace_owner;\n} GqlPattern;")
+
+
+def instrument_parser(source):
+    source = replace_once(
+        source, "node_pattern(GqlParser *parser)\n{\n\tGqlNodePattern node;\n",
+        "node_pattern(GqlParser *parser)\n{\n\tGqlNodePattern node;\n"
+        "\tconst char *trace_start = parser->start;\n")
+    source = replace_once(
+        source, "\tnode.predicate = parse_element_condition(parser, node.name, GQL_TYPED_NODE);\n"
+        "\texpect_token(parser, ')');\n\treturn node;",
+        "\tnode.predicate = parse_element_condition(parser, node.name, GQL_TYPED_NODE);\n"
+        "\texpect_token(parser, ')');\n"
+        "\tnode.trace_byte = trace_start - parser->source + 1;\n"
+        "\tnode.trace_character = source_position(parser, trace_start);\n"
+        '\telog(NOTICE, "PTRACE token 1 %d %d", node.trace_byte, node.trace_character);\n'
+        "\treturn node;")
+    source = replace_once(
+        source, "\t*edge = match_edge(parser);\n\tif (parser->token == '?')",
+        "\t*edge = match_edge(parser);\n"
+        "\tedge->trace_byte = start - parser->source + 1;\n"
+        "\tedge->trace_character = source_position(parser, start);\n"
+        '\telog(NOTICE, "PTRACE token 0 %d %d", edge->trace_byte, edge->trace_character);\n'
+        "\tif (parser->token == '?')")
+    source = replace_once(source, "static void\nreserve_path_terms(",
+                          "static int trace_owner_serial;\n\nstatic void\nreserve_path_terms(")
+    source = replace_once(
+        source, "\tif (old == 0)\n\t{\n\t\tpattern->nodes = palloc0_array",
+        "\tif (old == 0)\n\t{\n\t\tpattern->trace_owner = ++trace_owner_serial;\n"
+        "\t\tpattern->nodes = palloc0_array")
+    snapshot = """
+static void
+trace_path_snapshot(const GqlPattern *path, int stage)
+{
+    elog(NOTICE, "PTRACE snapshot %d %d %d", stage, path->trace_owner, path->nedges);
+    for (int i = 0; i <= path->nedges; i++)
+    {
+        elog(NOTICE, "PTRACE anchor %d 1 %d %d %d", path->trace_owner, i,
+             path->nodes[i].trace_byte, path->nodes[i].trace_character);
+        if (i < path->nedges)
+            elog(NOTICE, "PTRACE anchor %d 0 %d %d %d", path->trace_owner, i,
+                 path->edges[i].trace_byte, path->edges[i].trace_character);
+    }
+    elog(NOTICE, "PTRACE snapshot_end %d", path->trace_owner);
+}
+
+"""
+    source = replace_once(source, "static void\nappend_path_body(",
+                          snapshot + "static void\nappend_path_body(")
+    source = replace_once(
+        source, "\treserve_path_terms(path, term + body->nedges);\n",
+        "\ttrace_path_snapshot(path, 0);\n\ttrace_path_snapshot(body, 1);\n"
+        '\telog(NOTICE, "PTRACE copy %d %d %d %d %d", path->trace_owner, body->trace_owner, '
+        "term, body->nedges, has_boundary);\n"
+        "\treserve_path_terms(path, term + body->nedges);\n")
+    return replace_once(
+        source, "\tpath->has_outer_node |= body->has_outer_node;\n",
+        "\tpath->has_outer_node |= body->has_outer_node;\n\ttrace_path_snapshot(path, 2);\n")
 
 
 def instrument(source):
@@ -47,12 +117,20 @@ def instrument(source):
         source,
         "\t\t\tnode->binding = bind_entity(query, bindings, node->name, true, i, GQL_BIND_SINGLETON, NULL);\n",
         "\t\t\tnode->binding = bind_entity(query, bindings, node->name, true, i, GQL_BIND_SINGLETON, NULL);\n"
-        '\t\t\telog(NOTICE, "PTRACE node %d %d %d %d", i, j, node->binding, node->name == NULL);\n')
+        '\t\t\telog(NOTICE, "PTRACE node %d %d %d %d", i, j, node->binding, node->name == NULL);\n'
+        '\t\t\telog(NOTICE, "PTRACE resolved_anchor %d 1 %d %d %d", pattern->trace_owner, j, '
+        'node->trace_byte, node->trace_character);\n')
     source = replace_once(
         source, "\t\t\t\t\tbind_edge(query, bindings, i, j, &orientations);\n",
         "\t\t\t\t\tbind_edge(query, bindings, i, j, &orientations);\n"
         '\t\t\t\telog(NOTICE, "PTRACE edge %d %d %d %d %d %d", i, j, edge->binding, '
-        'edge->match_binding, edge->name == NULL, edge->direction);\n')
+        'edge->match_binding, edge->name == NULL, edge->direction);\n'
+        '\t\t\t\telog(NOTICE, "PTRACE resolved_anchor %d 0 %d %d %d", pattern->trace_owner, j, '
+        'edge->trace_byte, edge->trace_character);\n')
+    source = replace_once(
+        source, "\t\tHTAB\t   *orientations = NULL;\n",
+        "\t\tHTAB\t   *orientations = NULL;\n\n"
+        '\t\telog(NOTICE, "PTRACE owner %d %d", i, pattern->trace_owner);\n')
     source = replace_once(source, "\tbindings->witness_clause = 0;\n}\n\n#include \"binding_column_order.h\"",
                           '\telog(NOTICE, "PTRACE end %d %d", bindings->first_local, bindings->count);\n'
                           "\tbindings->witness_clause = 0;\n}\n\n#include \"binding_column_order.h\"")
@@ -110,7 +188,7 @@ def instrument(source):
     return source
 
 
-def parse_trace(text, name):
+def parse_trace(text, name, query=None):
     events = []
     relations = []
     rendered = []
@@ -131,7 +209,7 @@ def parse_trace(text, name):
         if not match:
             raise ValueError(f"{name}: malformed trace line: {line}")
         kind, values = match.groups()
-        if kind not in {"bind", "node", "edge", "end", "source"}:
+        if kind not in {"bind", "node", "edge", "end", "source"} | PARSER_EVENTS:
             raise ValueError(f"{name}: unsupported event {kind}")
         events.append((kind, tuple(map(int, values.split()))))
     ends = [e for k, e in events if k == "end"]
@@ -185,6 +263,12 @@ def parse_trace(text, name):
                for kind, e in zip(kinds, positions, strict=True)]
     signature = (tuple(binds), tuple(claimed), tuple(auxiliary), tuple(sources), tuple(mapping),
                  tuple(relations), tuple(rendered), tuple(connections), tuple(positions))
+    parser_events = [(kind, values) for kind, values in events if kind in PARSER_EVENTS]
+    if query is not None:
+        anchors = validate_parser_trace(parser_events, query, kinds, positions, name)
+        signature += (anchors,)
+    elif parser_events:
+        raise ValueError(f"{name}: parser observations require the actual query source")
     if name == "reuse":
         if not auxiliary or not any(index < before for _, index, before, _, _ in binds):
             raise ValueError("reuse: expected reuse and an auxiliary orientation binding")
@@ -202,6 +286,120 @@ def parse_trace(text, name):
     if sources != [(index, 1, 0) for index in allocated]:
         raise ValueError(f"{name}: fixed producer sources do not match anonymous slots: {sources}")
     return [index for index, _, _ in sources], (len(claimed), len(auxiliary), len(sources)), aliases, signature
+
+
+def validate_parser_trace(events, query, kinds, positions, name):
+    source = query.encode("utf-8")
+    tokens = set()
+    snapshots = {}
+    copies = []
+    merged = set()
+    owners = {}
+    resolved = {}
+
+    def checked_anchor(node, byte, character):
+        if node not in (0, 1) or byte < 1 or byte > len(source):
+            raise ValueError(f"{name}: invalid byte anchor")
+        try:
+            prefix = source[:byte - 1].decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"{name}: byte anchor splits a UTF8 code point") from error
+        if character != len(prefix) + 1 or source[byte - 1:byte] not in (
+                (b"(",) if node else (b"-", b"<", b"~")):
+            raise ValueError(f"{name}: byte/character/token mismatch")
+        return node, byte, character
+
+    def snapshot(at, stage):
+        if at >= len(events) or events[at][0] != "snapshot":
+            raise ValueError(f"{name}: missing copy snapshot")
+        actual_stage, owner, count = events[at][1]
+        if actual_stage != stage or owner < 1:
+            raise ValueError(f"{name}: wrong copy snapshot")
+        slots = {}
+        at += 1
+        for i in range(count + 1):
+            for node in ([1, 0] if i < count else [1]):
+                if at >= len(events) or events[at][0] != "anchor":
+                    raise ValueError(f"{name}: missing snapshot slot")
+                actual_owner, actual_node, ordinal, byte, character = events[at][1]
+                if (actual_owner, actual_node, ordinal) != (owner, node, i):
+                    raise ValueError(f"{name}: wrong snapshot slot owner/ordinal")
+                if (byte, character) != (0, 0):
+                    if checked_anchor(node, byte, character) not in tokens:
+                        raise ValueError(f"{name}: unobserved snapshot token")
+                slots[node, i] = byte, character
+                at += 1
+        if at >= len(events) or events[at] != ("snapshot_end", (owner,)):
+            raise ValueError(f"{name}: incomplete copy snapshot")
+        observed = {(node, *anchor) for (node, _), anchor in slots.items() if anchor != (0, 0)}
+        if len(observed) != sum(anchor != (0, 0) for anchor in slots.values()):
+            raise ValueError(f"{name}: duplicate anchor within a path snapshot")
+        return at + 1, owner, count, slots
+
+    at = 0
+    while at < len(events):
+        kind, values = events[at]
+        if kind == "token":
+            anchor = checked_anchor(*values)
+            if anchor in tokens:
+                raise ValueError(f"{name}: duplicate token event")
+            tokens.add(anchor)
+        elif kind == "snapshot":
+            at, parent, n, before = snapshot(at, 0)
+            at, body, m, inner = snapshot(at, 1)
+            if at >= len(events) or events[at][0] != "copy":
+                raise ValueError(f"{name}: missing copy event")
+            p, b, offset, width, boundary = events[at][1]
+            if (p, b, offset, width) != (parent, body, n, m) or p == b or boundary not in (0, 1):
+                raise ValueError(f"{name}: invalid copy owners or offset")
+            if parent in snapshots and snapshots[parent] != before:
+                raise ValueError(f"{name}: earlier copy state was not preserved")
+            at, after_owner, after_count, after = snapshot(at + 1, 2)
+            expected = dict(before)
+            for (node, i), anchor in inner.items():
+                if not (boundary and node == 1 and i == 0):
+                    expected[node, n + i] = anchor
+            if (after_owner, after_count, after) != (parent, n + m, expected):
+                raise ValueError(f"{name}: copy changed a slot or failed to preserve the shared boundary")
+            if boundary:
+                merged.add((1, *inner[1, 0]))
+            snapshots[parent] = after
+            copies.append((n, m, boundary, inner[1, 0], after[1, n]))
+            continue
+        elif kind == "owner":
+            pattern, owner = values
+            if owner < 1 or pattern in owners or owner in owners.values():
+                raise ValueError(f"{name}: duplicate or invalid resolved owner")
+            owners[pattern] = owner
+        elif kind == "resolved_anchor":
+            owner, node, ordinal, byte, character = values
+            key = owner, node, ordinal
+            anchor = checked_anchor(node, byte, character)
+            if owner not in owners.values() or key in resolved or anchor not in tokens:
+                raise ValueError(f"{name}: missing, duplicate or unobserved resolved anchor")
+            resolved[key] = byte, character
+        else:
+            raise ValueError(f"{name}: unsupported parser event {kind}")
+        at += 1
+    expected_keys = [(owners.get(e[0]), int(kind == "node"), e[1])
+                     for kind, e in zip(kinds, positions, strict=True)]
+    if set(expected_keys) != set(resolved) or set(owners) != {e[0] for e in positions}:
+        raise ValueError(f"{name}: parser/binder slot correspondence is incomplete")
+    for owner, after in snapshots.items():
+        if owner in owners.values() and after != {
+                (node, ordinal): anchor for (p, node, ordinal), anchor in resolved.items() if p == owner}:
+            raise ValueError(f"{name}: flattened anchors were not transferred to the resolver")
+    live = {(node, *anchor) for (_, node, _), anchor in resolved.items()}
+    if tokens != live | merged or len(live) != len(resolved):
+        raise ValueError(f"{name}: tokens were dropped or invented during copy/binding")
+    if name == "copy" and (len(copies) != 2 or [c[2] for c in copies] != [0, 1]):
+        raise ValueError("copy: expected two flatten operations and one shared boundary")
+    if name != "copy" and copies:
+        raise ValueError(f"{name}: unexpected flatten operation")
+    if name in {"utf8", "copy"} and not any(byte != character for _, byte, character in tokens):
+        raise ValueError(f"{name}: UTF8 byte/character divergence was not observed")
+    return tuple((e[0], node, ordinal, *resolved[owner, node, ordinal])
+                 for e, (owner, node, ordinal) in zip(positions, expected_keys, strict=True)), tuple(copies)
 
 
 def validate_rendered(name, binds, positions, kinds, sources, relations, rendered, connections):
@@ -297,6 +495,10 @@ def main():
             shutil.copy2(ROOT / filename, repo / filename)
         planner = repo / "src/query/plan.c"
         planner.write_text(instrument(planner.read_text()))
+        parser = repo / "src/query/parse.c"
+        parser.write_text(instrument_parser(parser.read_text()))
+        header = repo / "src/query/query.h"
+        header.write_text(instrument_header(header.read_text()))
         drive = work / "drive.sh"
         lines = ["#!/bin/sh", "set -eu",
                  "psql -X -v ON_ERROR_STOP=1 -c 'CREATE EXTENSION pg_gql'",
@@ -318,6 +520,7 @@ def main():
                              f" || {{ cat {output} >&2; exit 1; }}")
         drive.write_text("\n".join(lines) + "\n")
         rows_by_version = []
+        observations_by_version = []
         container = os.environ.get("CONTAINER", "container")
         for image, version in zip(IMAGES, ("18.7", "19.0"), strict=True):
             command = [container, "run", "--rm", "--cpus", "2", "--memory", "4g",
@@ -335,11 +538,13 @@ def main():
             observed_callers = {}
             for caller in ("query", "request"):
                 observations = []
-                for name, _ in CASES:
-                    row, counts, aliases, signature = parse_trace((work / f"{caller}_{name}.out").read_text(), name)
+                for name, query in CASES:
+                    row, counts, aliases, signature = parse_trace(
+                        (work / f"{caller}_{name}.out").read_text(), name, query)
                     print(f"{image} {caller} {name}: positions={counts[0]} orientation={counts[1]} "
                           f"sources={counts[2]} aliases={aliases}", flush=True)
                     print(f"  observed positions: {signature[4]}", flush=True)
+                    print(f"  observed anchors/copies: {signature[-1]}", flush=True)
                     observations.append((row, counts, aliases, signature))
                     if row is not None:
                         rows.append(row)
@@ -347,7 +552,8 @@ def main():
             if observed_callers["query"] != observed_callers["request"]:
                 raise ValueError(f"{image}: query/request producer observations differ")
             rows_by_version.append(rows)
-        if rows_by_version[0] != rows_by_version[1]:
+            observations_by_version.append(observed_callers)
+        if observations_by_version[0] != observations_by_version[1]:
             raise ValueError("PG18 and PG19 observations differ")
         env = os.environ.copy()
         # Build the model in the same disposable directory rather than the worktree.

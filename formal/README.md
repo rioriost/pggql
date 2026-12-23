@@ -399,7 +399,7 @@ proof that SR22/SR23 pass.
 is a narrower executable adapter for nonquantified, anonymous, fixed linear
 MATCH paths. It builds a temporary instrumented copy of the actual parser and
 planner on the existing PG18 and PG19 Bookworm images, starts disposable
-clusters, and executes three nonempty-graph cases through both `gql.query`
+clusters, and executes five nonempty-graph cases through both `gql.query`
 and the mandatory `gql.request` API. Probes record each
 `bind_entity` allocation or reuse, the node/edge positions receiving those
 bindings in `resolve_bindings`, and each selected source in
@@ -413,7 +413,7 @@ classified separately and does not add that source to an anonymous role
 row. The anonymous-only cases require a one-to-one, contiguous match between
 the allocation, path positions and selected sources. For these fixtures
 both APIs visit the same instrumented emitter and produce identical binding,
-position, source and alias observations. Unsupported or unclassified observed
+position, source, alias and parser-anchor observations. Unsupported or unclassified observed
 events fail the adapter. `python3 -B formal/test_path_collector.py` checks
 that missing, duplicate, unexpected, misdirected and misclassified events are
 rejected.
@@ -428,21 +428,48 @@ program schedule. The joined-producer row abstracts several emitted SQL
 relation sources: the observed aliases are SQL relation names, not generated
 GQL identifiers, and this comparison does not establish a physical SQL
 projection layout. Named paths are covered only by the reuse classification;
-quantified/repeated, flattened nested and alternative paths, other producer
+quantified/repeated and alternative paths, general nesting, other producer
 strategies, and all other generation roles remain outside this collector's
 scope. The general producer-row completeness and
 `rows.flatten.Perm g.jobs` obligations therefore remain open.
 
-The sequential model offsets are not measured byte offsets. `GqlPattern`
-retains a pattern-level position; anonymous node/edge slots do not retain
-individual source spans (`parse_element_name` returns before filling a
-name span when the name is absent), and omitted nodes need not have their own
-token. A source-site construction still needs parser events relating each
-actual explicit or omitted slot to source-byte anchors, including shared
-boundaries and copies, plus a proof that the chosen anchors and any
-per-anchor multiplicity meet `GenerationInput.limits`. In particular,
-`source_position` is a character position and cannot simply be treated as
-a source-byte offset.
+The parser probes independently measure **one-based** byte anchors using
+`parser->start - parser->source + 1`, and character positions using the
+production `source_position`. `node_pattern` and `parse_edge_term` capture
+these before consuming their opening tokens. Instrumentation-only members
+in temporary copies of `GqlNodePattern`/`GqlEdgePattern` transport these
+measurements through the actual assignments and `memcpy`; `GqlPattern` also
+gets a temporary allocation-owner serial. None of these members are
+production source spans or formal producer scopes. Python validates UTF-8
+prefix decoding and the original source token at every captured byte.
+For `/*` followed by U+00E9, U+754C, U+1F642 and `*/ MATCH ()-[]->()`,
+the first node's byte anchor is 21 and its character position is 15, on both
+APIs and PostgreSQL versions.
+
+The fixed `copy` case appends two adjacent parenthesized one-edge bodies.
+Snapshots bracket each actual `append_path_body`, checking every copied
+node/edge anchor against the observed offset and preserving the parent's
+earlier slots. The shared boundary's later source token at byte 33
+(character 27) joins the existing node whose retained anchor is byte 29
+(character 23). Six parsed node/edge occurrences resolve to five slots and
+five emitted sources. The checker accounts for the joined token explicitly;
+it must not create another slot/job or silently discard that occurrence.
+Both roots and copied bodies are matched by the measured owner serial, then
+the root's surviving anchors are checked at its actual binding ordinals.
+The focused tests reject byte/character confusion, code-point splitting,
+missing/duplicate anchors, wrong copy offsets/owners and changed boundaries.
+
+The Lean adapter's sequential offsets remain synthetic and are separate
+from these parser observations; this change adds no theorem or complete
+`GenerationInput` construction. Production `GqlPattern` retains only a
+pattern-level position, and anonymous name spans are absent
+(`parse_element_name` returns before filling one when the name is absent).
+Omitted nodes have no independent opening token and are not covered by this
+explicit-token collector. A general source-site construction still needs
+an anchor policy and multiplicity bound for omitted slots, shared/copy
+events beyond the two measured appends, orientation auxiliaries and all
+other generated events, plus a proof of `GenerationInput.limits`.
+`source_position` is a character position, not a byte offset.
 
 `slot_scopes.c` compiles the actual ORDER cursor and path-array allocator.
 It checks 3,072 cursor results (both heading masks, repeated calls and
