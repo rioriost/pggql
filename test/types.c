@@ -5572,6 +5572,42 @@ check_framed_string_unit_extrema(void)
 	VERIFY(!isnull && DatumGetBool(result));
 }
 
+/* §4.17.4.2. Unqualified input requirements admit either nullability.
+ * Check the declared types of the same inputs beside their use. */
+static void
+check_required_operand_nullability(void)
+{
+	static const char source[] =
+		"RETURN TRUE AS b, UNKNOWN AS bn, 'x' AS s, CASE WHEN FALSE THEN 'x' END AS sn,"
+		" 1 AS n, CASE WHEN FALSE THEN 1 END AS nn,"
+		" TRUE AND TRUE AS mb, UNKNOWN AND TRUE AS xb,"
+		" UPPER('x') AS ms, UPPER(CASE WHEN FALSE THEN 'x' END) AS xs,"
+		" 1+1 AS mn, 1+(CASE WHEN FALSE THEN 1 END) AS xn";
+	static const char sql[] =
+		"SELECT b AND bn IS NULL AND s = 'x' AND sn IS NULL AND n = 1 AND nn IS NULL"
+		" AND mb AND xb IS NULL AND ms = 'X' AND xs IS NULL AND mn = 2 AND xn IS NULL"
+		" FROM gql.request($1) r(b boolean,bn boolean,s text,sn text,n numeric,nn numeric,"
+		" mb boolean,xb boolean,ms text,xs text,mn numeric,xn numeric)";
+	const GqlQuery *query = working_query(source);
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(source);
+	Datum		result;
+	bool		isnull;
+
+	checked_result_field(query, "b", GQL_TYPED_BOOL, false, -1);
+	checked_result_field(query, "bn", GQL_TYPED_BOOL, true, -1);
+	checked_result_field(query, "s", GQL_TYPED_STRING, false, -1);
+	checked_result_field(query, "sn", GQL_TYPED_STRING, true, -1);
+	checked_result_field(query, "n", GQL_TYPED_DEC, false, 0);
+	checked_result_field(query, "nn", GQL_TYPED_DEC, true, 0);
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) UNION ALL SELECT FROM gql.flag($1,'ctx25')",
+							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_result_sites);
 
 Datum
@@ -5597,6 +5633,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_unit_reduction_substring_lengths();
 	check_string_unit_extrema();
 	check_framed_string_unit_extrema();
+	check_required_operand_nullability();
 	check_exact_choice_product_scales();
 	check_parameter_sites();
 	check_replayed_arithmetic_context();
