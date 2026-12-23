@@ -1,6 +1,50 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 最新の再開基準（2026-12-23、単位 AVG の行ごとの評価）
+## 最新の再開基準（2026-12-23、公開型境界の限定調査）
+
+実装・台帳の基準は `77d94a6e7026db3e74bc024ba111307e5a3afccf`
+（実行検証コミット `7b302c81202702849acd035b47e092f3b3eadaa7`）。
+今回、新しい必須不適合や実装修正候補は確認できず、追加コード・台帳判定の変更はない。
+この後の更新は本ファイルのみ。main 未取り込み、push・PR・タグ・公開なし。
+前節以下の4構成の検証結果は上記の実行検証コミットにのみ帰属する。
+
+型記述子の公開境界の分類（コードの分岐と限定観測であり、全入力の証明ではない）:
+
+| 境界 | 保存・拒否・未証明の条件 |
+| --- | --- |
+| wide identity | 512項超は row scalar 解決後、graphid の場合 `plan_compiled_matched_scalar` を使い、失敗なら拒否。carrier の ID を論理要素型と同一視しない。画像と参照全種類の公開型は未証明。 |
+| wide compiled/hybrid | 同じ row scalar と必要な choice frame 解決の後、scalar program または hybrid SQL を選ぶ。通常 projection adapter は通さない。closed union 変換済みで hybrid が必要な場合や非対応条件は拒否。個別型の論理記述子は後段で AST から得るが全 choice/frame・carrier 組合せの保存は未証明。 |
+| staged | unit/horizontal の512項以下、要素 image、または program の element results で staged input を解決。非 image では operator carrier と open property flag を再設定し、image は既存 carrier を保持。全集約・要素分岐での記述子保存は未証明。 |
+| lexical occurrence | shared EXISTS は代表 sites と unit input がある場合、要素 family、closed scalar heading、mixed lexical heading、star/shorthand の順に判定して各出現の sites を作る。該当しなければこの shortcut は `continue` し、sites の生成を保証しない。全 occurrence 形状と別経路の公開境界は未証明。 |
+| publication | `resolve_working_types` は lexical heading を優先し、次に lexical binding、参照、`gql_projection_site_type` を利用。未確定の ambient record、select input sites、無名 projection 等では sites を作らない。物理 carrier は論理型の証明ではない。 |
+| fallback | open property は property scalar、open arithmetic は正確数と浮動小数点の union、既定 NULL は default 型を使う。compound は `expression_descriptor`、それ以外の未対応 carrier は nullable ANY。未知値を狭い型に推測しないための fallback だが、実際に既知の型がこの経路に落ちないことは全 dispatch で未証明。 |
+
+一時 C 計測を重ねた `query_minimum` は PG18.7/19.0 Bookworm で各成功。
+180枝の row-dependent CASE について compiled 経路の真偽・文字・整数・同尺度正確数・
+open property の5件、hybrid 経路の1件、staged unit MIN 算術1件を短い対照と比較し、
+実際の経路フラグと公開型の `gql_type_precedence` が一致した。
+同値 precedence は完全な構造同一性の証明ではなく、7例を全経路へ一般化しない。
+計測は一時差分であり、永続回帰の件数は増えていない。
+
+並列の名前調査は基準と同一ツリー `4914e85cd6b79df1b36b6f614aee94af6834a6cf`、
+必須 capture 再現なし。`exists_probe` の2局所 WITH、sN/siN/cN の caller・lateral・修飾列、
+`exists_depth` の copy/commit/reset を分類したが全経路は未証明。
+特に `find_exists_capture` は siN を収集せず、`can_outline_exists` は ambient の is_select のみ
+排除するため、NEXT 後の非 SELECT select_input と outlined EXISTS の接続が未決。
+NEXT は任意経路であり必須不適合と断定しない。PG18/19 対象4 SQL 成功、SR22/SR23 は部分のまま。
+
+並列の集約調査も新候補なし。`emit_result_expr` の COUNT(*)・staged scalar・要素/ID/image の
+unit MIN/MAX・その他 unit-table COUNT/SUM/MIN/MAX を分類し、PG18/19 各103件の一時計測
+（実行95、aggregate 内 procedure body の期待42000拒否8）を実施。
+値・NULL除去警告・例外到達を照合したが、全型・中間範囲・nested 経路を証明しない。
+GROUP BY・終端 ORDER・NaN は必須証拠に使用せず、永続回帰や合格数を増やさない。
+新しい実装差分がないため今回4構成を再実行していない。
+
+次は上記未証明分岐について、必須到達性と実際の公開型の完全な構造・規格条件を照合する。
+遅延入力/array-ID 全般、異尺度・NULL長・MATCH GA04 は本調査で判定を変えていない。
+部分規則を欠陥数へ換算せず、P1・1.0.2完了を表明しない。
+
+## 前回の再開基準（2026-12-23、単位 AVG の行ごとの評価）
 
 検証したコミットは `7b302c81202702849acd035b47e092f3b3eadaa7`、
 ツリーは `0d7076976d5c41870a7555feb14d655b3cd1220c`。検証済み共通基準
