@@ -1,5 +1,24 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## C33 根拠追記：Cor.1 原本の確認（2026-12-23）
+
+Project coordinator の読み取り専用確認報告に帰属する（この中央での独立再確認ではない）。
+ローカル素材 `cor.pdf` は ISO/IEC 39075:2024/Cor.1:2026 の全26 PDF頁
+（本文末21頁と裏表紙を含み、公開 preview ではない）。SHA-256 は
+`c0cf666ab42fee6fc6c5d386f889a16777eb2acfd681c2d456bf6db307124c0a`。
+`pdftotext -layout` の出力は既存 `cor.txt` と同じ SHA-256
+`f86360917616fd0ec9d658d95701745b977a0700f49bd51692dd1f3b99d9c90a`。
+本文 pp.15–16 の Minimum conformance 訂正は項目1の GC00/GC04 選択だけで、
+次は implied feature relationships。全文に Unicode/UTS/UAX の変更はないとの確認により、
+下記の旧時点の「Cor.1 Unicode 本文未確認」は今回解消した。
+
+2024本体 §24.2(2), p.513 の要旨は、Unicode 13.0.0以上の特定版と、
+同期する UTS #10・UAX #15/#31 を同じ適合主張に含めること。
+製品の当該版との一致と内部 library の version 文字列の全一致は同一視しない。
+異なるデータ版で要件を満たす証拠は新たに得ておらず、同期ゲート/対象プロファイルと
+通常 Bookworm の4件 unverified は不変。同期成功は既存 snapshot/fingerprint に帰属し、
+今回の変更は本文要旨の記録のみ。製品/台帳/verdict は変更せず、再build/再実行はない。
+
 ## 現在の再開点：C28 相関 EXISTS の補正後接続と C8/C14 hybrid 報告（2026-12-23）
 
 出発点は clean `3072d84eec22a773ce5a1da39a76260e85a5927b`。
