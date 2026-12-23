@@ -1,5 +1,38 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：単位 extrema の左choice加算（2026-12-24）
+
+中央 `30792a8ec95c669bcddb85d6eb87b77ca0bae48d` に、直接親
+`97f462ea036b4e62b8026e1a7fd515a3114f49f6` の独立候補
+`2bdd1e7c98b75e6de1438b5d8b849fde8b23d1f0` の4ファイル net を採用した。
+保護ref `refs/copilot/candidates/unit-extrema-choice-add-bef73` は変更せず、
+候補tree `9739ac6847949242c37a11bf6c23e82b88579f20`、
+binary diff SHA-256
+`3a651f6c2d2613d4f4c6134a5fafe4e05a8fb06788456e1e2c64a6afa1a2167a`。
+product/test fingerprint は
+`0094442f576d80c6fded44cc1ceabf9fb1d4a2f3578f77ffb4c156e3fd3b8509`、
+review fingerprint は
+`62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+下節の97f462eで得た4構成の結果をこの新入力へ流用しない。
+
+候補担当の別実測では、両通常Bookworm PG18/19で16/17因子、
+COALESCE/searched CASE/同尺度NULLIF、1/2/0件を組み合わせた
+無計測の親108条件中、各12件が `22003`。候補の108条件は各版で期待どおり、
+型観測は各版18件、真の公開numericの `22003` を含む。
+別instrumentation trace は各版24件、1/2/0 bindingで16/32/0、
+48/96/0、32/64/0の各観測を区別した。PG18 trace harnessのSQLSTATE訂正後に
+再実行した結果であり、通常fixtureの成功や製品の失敗として混同しない。
+候補担当は両通常版でSQL5件とTAP5ファイル231/231、static41/41を確認。
+未保存の候補ログSHAは推定しない。
+
+対象は §20.7、§20.21 のexact加算、§20.9/22.15 と §14.11 に関係する
+非optional MATCH・非grouped unit extremaの直接比較に限り、外側の二項ADDの
+左primaryに資格を満たすclosed choiceを認める。右primary、別operator、
+一般GROUP/複数行DISTINCT、open、mixed scale、sort/replay/mutation等は
+閉じていない。既存COUNT・直接choice・算術のみの経路、helperの所有条件、
+遅延評価と警告を保つ。P1・台帳/verdict・C33は未変更で、
+新fingerprintの4構成検証は別途実行する。
+
 ## 再開点追記：97f462e の新4構成検証（2026-12-24）
 
 直接closed choice extremaを採用した固定

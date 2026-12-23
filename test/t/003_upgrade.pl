@@ -168,7 +168,8 @@ is($node->safe_psql('postgres', q{
         END LOOP;
         RETURN state;
     END $$;
-    CREATE FUNCTION pg_temp.check_extrema_choices(states text[]) RETURNS void LANGUAGE plpgsql AS $$
+    CREATE FUNCTION pg_temp.check_extrema_choices(states text[], add_states text[] DEFAULT NULL)
+        RETURNS void LANGUAGE plpgsql AS $$
     DECLARE
         p text := '((1/3)'||repeat('*(1/3)',16)||')';
         divided text := '(('||p||'/'||p||')*'||p||')';
@@ -182,6 +183,8 @@ is($node->safe_psql('postgres', q{
         nonnull integer;
         all_true boolean;
         slot integer := 0;
+        with_add boolean;
+        wanted text;
     BEGIN
         FOREACH operand IN ARRAY ARRAY[
             'COALESCE('||p||','||p||')',
@@ -191,18 +194,24 @@ is($node->safe_psql('postgres', q{
             slot := slot+1;
             FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
                 FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
-                    q := 'MATCH (:One) RETURN '||fn||'('||quant||operand||')>0 AS v';
-                    state := '00000';
-                    BEGIN
-                        SELECT count(*),count(v),coalesce(bool_and(v IS TRUE),true)
-                            INTO actual,nonnull,all_true FROM gql.request(q) AS t(v boolean);
-                        ASSERT actual=1 AND nonnull=1 AND all_true,q;
-                    EXCEPTION WHEN numeric_value_out_of_range THEN
-                        state := SQLSTATE;
-                        GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
-                        ASSERT details='Status: error: data exception - numeric value out of range',q;
-                    END;
-                    ASSERT state=states[slot],q||': '||state||' expected '||states[slot];
+                    FOREACH with_add IN ARRAY ARRAY[false,true] LOOP
+                        IF with_add AND slot=4 THEN CONTINUE; END IF;
+                        q := 'MATCH (:One) RETURN '||fn||'('||quant||
+                            CASE WHEN with_add THEN '('||operand||'+0)' ELSE operand END||')>0 AS v';
+                        wanted := CASE WHEN with_add THEN coalesce(add_states[slot],states[slot])
+                            ELSE states[slot] END;
+                        state := '00000';
+                        BEGIN
+                            SELECT count(*),count(v),coalesce(bool_and(v IS TRUE),true)
+                                INTO actual,nonnull,all_true FROM gql.request(q) AS t(v boolean);
+                            ASSERT actual=1 AND nonnull=1 AND all_true,q;
+                        EXCEPTION WHEN numeric_value_out_of_range THEN
+                            state := SQLSTATE;
+                            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                            ASSERT details='Status: error: data exception - numeric value out of range',q;
+                        END;
+                        ASSERT state=wanted,q||': '||state||' expected '||wanted;
+                    END LOOP;
                 END LOOP;
             END LOOP;
         END LOOP;
@@ -251,6 +260,7 @@ is($node->safe_psql('postgres', q{
         definition text;
         header text;
         states text[];
+        add_states text[];
     BEGIN
         FOREACH signature IN ARRAY ARRAY[
             'gql._wide_exact_from_numeric(numeric)','gql._wide_exact_to_numeric(bytea)',
@@ -264,11 +274,12 @@ is($node->safe_psql('postgres', q{
                 WHEN signature LIKE '%_add(%' THEN ARRAY['00000','00000','22003','00000']
                 WHEN signature LIKE '%_divide(%' THEN ARRAY['00000','00000','00000','22003']
                 ELSE ARRAY['22003','22003','22003','22003'] END;
+            add_states := CASE WHEN signature LIKE '%_add(%' THEN ARRAY['22003','22003','22003'] END;
             EXECUTE 'ALTER EXTENSION pg_gql DROP FUNCTION '||signature;
             EXECUTE 'DROP FUNCTION '||signature;
-            PERFORM pg_temp.check_extrema_choices(states);
+            PERFORM pg_temp.check_extrema_choices(states,add_states);
             EXECUTE header;
-            PERFORM pg_temp.check_extrema_choices(states);
+            PERFORM pg_temp.check_extrema_choices(states,add_states);
             EXECUTE 'DROP FUNCTION '||signature;
             EXECUTE definition;
             EXECUTE 'ALTER EXTENSION pg_gql ADD FUNCTION '||signature;

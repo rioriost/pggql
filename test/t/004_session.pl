@@ -628,8 +628,9 @@ is($node->safe_psql('postgres', $owner . q{
                     INTO actual,nonnull,all_expected FROM gql.request(q) AS t(v boolean);
                 ASSERT actual=1 AND nonnull=1 AND all_expected,q;
                 IF n=17 THEN
+                    q := 'MATCH (:One) RETURN '||fn||'((COALESCE('||p||','||p||')+0))>0 AS v';
+                    ASSERT (SELECT v IS TRUE FROM gql.request(q) AS t(v boolean)),q;
                     FOREACH operand IN ARRAY ARRAY[
-                        '(COALESCE('||p||','||p||')+0)',
                         'COALESCE('||p||',('||p||'*1.0))',
                         'NULLIF('||p||',(('||p||'-'||p||')*1.0))'] LOOP
                         q := 'MATCH (:One) RETURN '||fn||'('||operand||')>0 AS v';
@@ -689,7 +690,8 @@ my ($extrema_rc, $extrema_out, $extrema_err) = $node->psql('postgres', $owner . 
                 FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
                     FOREACH lhs IN ARRAY ARRAY[true,false] LOOP
                         FOREACH operand IN ARRAY ARRAY['('||p||'*NULL)',
-                            'NULLIF('||p||','||p||')','CASE WHEN FALSE THEN '||p||' END'] LOOP
+                            'NULLIF('||p||','||p||')','CASE WHEN FALSE THEN '||p||' END',
+                            '(NULLIF('||p||','||p||')+0)'] LOOP
                             q := 'MATCH (:'||label||') RETURN '||
                                 CASE WHEN lhs THEN fn||'('||quant||operand||')=0'
                                      ELSE '0='||fn||'('||quant||operand||')' END||' AS v';
@@ -714,9 +716,9 @@ while ($extrema_err =~ /INFO:\s+00000: unit extrema NULL expected=(\d+)\n(.*?)(?
     my @details = ($messages =~ /DETAIL:\s+Status: warn: null value eliminated in set function/g);
     push @extrema_case_counts, [$expected, scalar @warnings, scalar @details];
 }
-my @expected_extrema_counts = map { [$_,$_,$_] } ((1) x 36, (2) x 36, (0) x 36);
+my @expected_extrema_counts = map { [$_,$_,$_] } ((1) x 48, (2) x 48, (0) x 48);
 is_deeply([$extrema_rc, scalar @extrema_warnings, scalar @extrema_details, \@extrema_case_counts],
-    [0,108,108,\@expected_extrema_counts],
+    [0,144,144,\@expected_extrema_counts],
     'each unit extrema NULL emits one warning and detail per binding') or diag($extrema_err);
 
 is($node->safe_psql('postgres', q{

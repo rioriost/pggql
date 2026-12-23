@@ -8299,6 +8299,61 @@ BEGIN
     END LOOP;
 END $wide_exact_unit_count_composition$;
 
+-- A closed choice can be a private exact primary of a unit extremum operand.
+DO $wide_exact_unit_extremum_choice_add$
+DECLARE
+    p text;
+    bad text;
+    operand text;
+    q text;
+    fn text;
+    label text;
+    wanted int;
+    actual int;
+    matches boolean;
+    details text;
+BEGIN
+    FOR n IN 16..17 LOOP
+        p := '((1/3)'||repeat('*(1/3)',n-1)||')';
+        bad := '((1/0)'||repeat('*(1/3)',n-1)||')';
+        FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+            FOREACH label IN ARRAY ARRAY['WideCountOne','WideCountMany','WideCountEmpty'] LOOP
+                wanted := CASE label WHEN 'WideCountOne' THEN 1 WHEN 'WideCountMany' THEN 2 ELSE 0 END;
+                FOREACH operand IN ARRAY ARRAY[
+                    'COALESCE('||p||','||bad||')',
+                    'CASE WHEN n IS NULL THEN '||bad||' ELSE '||p||' END',
+                    'NULLIF('||p||',('||p||'-'||p||'))'
+                ] LOOP
+                    q := 'MATCH (n:'||label||') RETURN '||fn||'(('||operand||'+0))='||p||' AS v';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                        NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+                    SELECT count(*),coalesce(bool_and(v IS TRUE),true) INTO actual,matches
+                        FROM gql.request(q) AS t(v boolean);
+                    ASSERT actual=wanted AND matches,q;
+                END LOOP;
+                q := 'MATCH (n:'||label||') RETURN '||fn||'((CASE WHEN n IS NOT NULL THEN '||
+                    bad||' ELSE '||p||' END+0))>0 AS v';
+                BEGIN
+                    PERFORM FROM gql.request(q) AS t(v boolean);
+                    ASSERT wanted=0,q;
+                EXCEPTION WHEN division_by_zero THEN
+                    GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                    ASSERT wanted>0 AND details='Status: error: data exception - division by zero',q;
+                END;
+            END LOOP;
+            q := 'MATCH (:WideCountOne) RETURN '||fn||'((COALESCE('||p||','||p||')+0)) AS v';
+            BEGIN
+                SELECT count(*),coalesce(bool_and((v>0 AND scale(v)=16000) IS TRUE),false)
+                    INTO actual,matches FROM gql.request(q) AS t(v numeric);
+                ASSERT n=16 AND actual=1 AND matches,q;
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                ASSERT n=17 AND details='Status: error: data exception - numeric value out of range',q;
+            END;
+        END LOOP;
+    END LOOP;
+END $wide_exact_unit_extremum_choice_add$;
+
 DO $wide_exact_carrier$
 DECLARE
     a numeric;

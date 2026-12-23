@@ -30472,11 +30472,30 @@ unit_extremum_plain_arithmetic(const GqlScalarExpr *expr)
 }
 
 static bool
+unit_extremum_choice_primary(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	if (!unit_wide_exact_choice(expr, source))
+		return false;
+	/* Admit one choice primary, not a second choice buried in its arms. */
+	while (expr->continues_conditional)
+	{
+		if (!unit_extremum_plain_arithmetic(expr->left) ||
+			(expr->kind == GQL_SCALAR_CASE && !unit_extremum_plain_arithmetic(expr->right)))
+			return false;
+		expr = conditional_result_child(expr, true);
+	}
+	return unit_extremum_plain_arithmetic(expr->left) &&
+		unit_extremum_plain_arithmetic(expr->right) &&
+		unit_extremum_plain_arithmetic(expr->otherwise);
+}
+
+static bool
 wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
 	const GqlQueryPlan *plan;
 	const GqlExpr *ref;
 	const GqlExpr *operand;
+	const GqlScalarExpr *value;
 	GqlScalarSource input;
 
 	if (!expr || expr->kind != GQL_SCALAR_REFERENCE || !source ||
@@ -30496,10 +30515,14 @@ wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
 		return false;
 	/* DISTINCT cannot remove a duplicate from this admitted unit-table operand. */
 	input = (GqlScalarSource) {.row_inputs = "i.c1", .has_framed_inputs = operand->has_framed_inputs};
-	if (is_choice(operand->compound) || operand->compound->kind == GQL_SCALAR_NULLIF)
-		return wide_exact_helpers_available() && unit_wide_exact_choice(operand->compound, &input);
-	return unit_extremum_plain_arithmetic(operand->compound) &&
-		wide_exact_arithmetic(operand->compound, &input);
+	value = operand->compound;
+	if (is_choice(value) || value->kind == GQL_SCALAR_NULLIF)
+		return wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
+	return (unit_extremum_plain_arithmetic(value) ||
+			(!plan->nullable_match && value->kind == GQL_SCALAR_ADD && value->right &&
+			 unit_extremum_plain_arithmetic(value->right) &&
+			 unit_extremum_choice_primary(value->left, &input))) &&
+		wide_exact_arithmetic(value, &input);
 }
 
 static void
