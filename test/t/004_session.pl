@@ -593,14 +593,14 @@ is($node->safe_psql('postgres', $owner . q{
                 ')) AS c, MIN(DISTINCT '||p||')='||p||' AS lo, MAX('||p||')>0 AS hi';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
                 NOT EXISTS (SELECT FROM gql.flag(q,'wide_extrema_status')),q;
-            SELECT count(*),coalesce(bool_and(c=1 AND lo IS TRUE AND hi IS TRUE),true)
+            SELECT count(*),coalesce(bool_and(c IS NOT DISTINCT FROM 1 AND lo IS TRUE AND hi IS TRUE),true)
                 INTO actual,all_expected FROM gql.request(q) AS t(c bigint,lo boolean,hi boolean);
             ASSERT actual=expected AND all_expected,q;
             q := 'MATCH (:'||label||') RETURN MAX('||p||')>0 AS hi, MIN(DISTINCT '||
                 p||')='||p||' AS lo, COUNT(DISTINCT COALESCE('||p||','||p||')) AS c';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
                 NOT EXISTS (SELECT FROM gql.flag(q,'wide_extrema_status')),q;
-            SELECT count(*),coalesce(bool_and(c=1 AND lo IS TRUE AND hi IS TRUE),true)
+            SELECT count(*),coalesce(bool_and(c IS NOT DISTINCT FROM 1 AND lo IS TRUE AND hi IS TRUE),true)
                 INTO actual,all_expected FROM gql.request(q) AS t(hi boolean,lo boolean,c bigint);
             ASSERT actual=expected AND all_expected,q;
         END LOOP;
