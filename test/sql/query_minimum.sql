@@ -3381,6 +3381,13 @@ BEGIN
                AND obj='[{"item":null}]'::jsonb)
         FROM gql.request('RETURN RECORD {} AS rec, [] AS xs, TABLE { RETURN NULL AS item } AS obj')
         t(rec jsonb,xs jsonb,obj jsonb));
+    q := 'RETURN {d:1.230,f:1e0,n:NULL} AS source
+        NEXT RETURN source AS copied
+        NEXT RETURN copied.d AS d,copied.f AS f,copied.n AS n';
+    ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q))
+        = ARRAY['GV45','GL04','GQ20','GQ20'],q;
+    ASSERT (SELECT d='1.230'::jsonb AND f='1'::jsonb AND n IS NULL
+        FROM gql.request(q) t(d jsonb,f jsonb,n jsonb)),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(
         'MATCH (n:N) WHERE FALSE RETURN NULL AS absent,
          CASE WHEN FALSE THEN NULL WHEN TRUE THEN FALSE END AS branch') t(absent boolean,branch boolean));

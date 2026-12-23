@@ -3503,6 +3503,84 @@ checked_result_field(const GqlQuery *query, const char *name, uint32 family, boo
 	return type;
 }
 
+static GqlQuery *fixed_result_query(const char *graph, const char *source);
+
+static void
+check_inherited_expression_descriptors(void)
+{
+	GqlQuery   *query;
+	const GqlValueType *decimal;
+	const GqlValueType *floating;
+	const GqlValueType *nullable;
+	GqlNumericDescriptor descriptor;
+
+	query = working_query("RETURN {d:1.230,f:1e0,n:NULL} AS source "
+						  "NEXT RETURN source AS copied "
+						  "NEXT RETURN copied.d AS d,copied.f AS f,copied.n AS n");
+	decimal = checked_result_field(query, "d", GQL_TYPED_DEC, false, 3);
+	floating = checked_result_field(query, "f", GQL_TYPED_FLOAT, false, 10);
+	nullable = checked_result_field(query, "n", GQL_TYPED_NULL, true, -1);
+	VERIFY(gql_numeric_descriptor(decimal, &descriptor));
+	VERIFY(descriptor.radix == 10 && descriptor.scale == 3 && descriptor.precision == 131075);
+	VERIFY(gql_numeric_descriptor(floating, &descriptor));
+	VERIFY(descriptor.radix == 2 && descriptor.scale == 10 && descriptor.precision == 52);
+	VERIFY(nullable->nullable && !gql_omitted_type(nullable));
+
+	query = working_query("RETURN CASE WHEN TRUE THEN 1.230 ELSE 1.20 END AS simple_case");
+	decimal = checked_result_field(query, "simple_case", GQL_TYPED_DEC, false, 3);
+
+	query = working_query("RETURN TABLE { RETURN 1.230 AS d } AS t "
+						  "NEXT RETURN t AS inherited");
+	{
+		const GqlValueType *table = checked_result_field(query, "inherited", GQL_TYPED_TABLE, false, -1);
+		const GqlValueType *field = gql_closed_field_type(table->element, "d");
+
+		VERIFY(field && field->family == GQL_TYPED_DEC && !field->nullable && field->scale == 3);
+		VERIFY(gql_numeric_descriptor(field, &descriptor));
+		VERIFY(descriptor.radix == 10 && descriptor.scale == 3 && descriptor.precision == 131075);
+	}
+
+	query = working_query("RETURN {d:1.230} AS source NEXT RETURN source.d AS d");
+	decimal = checked_result_field(query, "d", GQL_TYPED_DEC, false, 3);
+
+	query = working_query("RETURN {d:1.230} AS source "
+						  "NEXT RETURN CASE WHEN TRUE THEN source.d ELSE 1.20 END AS choice");
+	decimal = checked_result_field(query, "choice", GQL_TYPED_DEC, false, 3);
+	VERIFY(gql_numeric_descriptor(decimal, &descriptor));
+	VERIFY(descriptor.radix == 10 && descriptor.scale == 3 && descriptor.precision == 131075);
+
+	query = working_query("RETURN CASE WHEN TRUE THEN {d:1.230} ELSE NULL END AS source "
+						  "NEXT RETURN CASE WHEN TRUE THEN source.d ELSE 1.20 END AS choice");
+	decimal = checked_result_field(query, "choice", GQL_TYPED_DEC, true, 3);
+
+	query = working_query("RETURN {d:1.230} AS source "
+						  "NEXT RETURN CASE WHEN TRUE THEN source.d ELSE 1.20 END AS choice "
+						  "NEXT RETURN choice AS inherited");
+	decimal = checked_result_field(query, "inherited", GQL_TYPED_DEC, false, 3);
+	VERIFY(gql_numeric_descriptor(decimal, &descriptor));
+	VERIFY(descriptor.radix == 10 && descriptor.scale == 3 && descriptor.precision == 131075);
+
+	query = fixed_result_query("ctx25", "MATCH (n:N) RETURN n AS source "
+							   "NEXT RETURN source.v+1 AS derived "
+							   "NEXT RETURN derived AS inherited");
+	{
+		const GqlValueType *result = checked_result_field(query, "inherited", GQL_TYPED_ANY, true, -1);
+		const GqlValueType *exact;
+		const GqlValueType *approximate;
+
+		VERIFY(list_length(result->members) == 2);
+		exact = linitial(result->members);
+		approximate = lsecond(result->members);
+		VERIFY(exact->family == GQL_TYPED_DEC && exact->nullable && exact->scale == GQL_MAX_EXACT_SCALE);
+		VERIFY(approximate->family == GQL_TYPED_FLOAT && approximate->nullable);
+		VERIFY(gql_numeric_descriptor(exact, &descriptor));
+		VERIFY(descriptor.radix == 10 && descriptor.scale == GQL_MAX_EXACT_SCALE &&
+			   descriptor.precision == GQL_MAX_EXACT_INTEGER_DIGITS + GQL_MAX_EXACT_SCALE);
+		VERIFY(gql_numeric_descriptor(approximate, &descriptor));
+		VERIFY(descriptor.radix == 2 && descriptor.scale == 10 && descriptor.precision == 52);
+	}
+}
+
 /* Inspect the planned heading before the declaration of SQL result columns. */
 static GqlQuery *
 fixed_result_query(const char *graph, const char *source)
@@ -9067,6 +9145,7 @@ pg_gql_test_value_expression_types(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(minimum->operand->compound->default_null_type);
 	checked_result_field(child, "c", GQL_TYPED_BOOL, true, -1);
 	checked_result_field(query, "hit", GQL_TYPED_BOOL, false, -1);
+	check_inherited_expression_descriptors();
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

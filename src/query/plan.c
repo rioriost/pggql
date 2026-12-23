@@ -6017,9 +6017,20 @@ expression_descriptor(const GqlScalarExpr *expr)
 					  field->family == GQL_TYPED_BOOL || field->family == GQL_TYPED_STRING))
 			return field;
 	}
-	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_PROPERTY &&
-		expr->declared_type)
-		return expr->declared_type;
+	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_PROPERTY)
+	{
+		const GqlValueType *row;
+		const GqlValueType *owner;
+		GqlValueType *field;
+
+		if (expr->declared_type)
+			return expr->declared_type;
+		row = source_column_row(expr->reference);
+		owner = row ? gql_closed_field_type(row, expr->reference->variable) : NULL;
+		field = gql_projected_field_type(owner, expr->reference->property);
+		if (field)
+			return field;
+	}
 	if (expr->object_family)
 		return gql_value_type(expr->object_family, expr->kind != GQL_SCALAR_LITERAL);
 	if (expr->kind == GQL_SCALAR_FIELD)
