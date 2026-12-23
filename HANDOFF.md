@@ -1,6 +1,69 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C9 公開 JSONB adapter の限定回帰（2026-12-23）
+## 現在の再開点：C28 parser anchor と共有境界 copy（2026-12-23）
+
+候補 `1f50cb088169cf943ef5e1903f239186bc9b5376` の formal 3ファイル差分を
+`9eb80c8ac5e3bc7c27b9637cdcf9ece244f468cc` の上へ
+`912de520253375d0011241566f99ee2f16d31cfa` として単独採用した。直接親
+`f8d4aaaa85a41cc1903e0c80b0d9288792de3582` は `9eb80c8` 取込 merge で、
+両 tree は `0e201cb52ea6e66a1fda5e941059c6a15d334145` と一致。その親履歴は
+再適用していない。採用対象は `formal/check_path_collector.py`、
+`formal/test_path_collector.py`、`formal/README.md` のみで、候補と一致。
+C16 の新候補はこの時点で未着・未採用。既存 C16、C1 と C9 の STRING 訂正を
+保持し、製品 C・verdict は変更していない。
+
+collector は専用一時 copy の node/edge struct に sidecar metadata を加え、
+実 `node_pattern`/`parse_edge_term` の開始 pointer から
+`parser->start - parser->source + 1` の1-based byte と実 `source_position` の
+character 位置を採取する。実 struct 代入/`memcpy` を通し、
+`append_path_body` 前の parent/body、copy offset/length/共有境界、後の全slotを
+照合する。さらに実 owner/ordinal/binding と resolver 転送から、既存の
+emitted relation/alias/connection まで接続する。owner serial は計測用であり
+正式 producer scope ではなく、製品 IR に恒久 span/hook を追加したものでもない。
+
+中央は採用 commit `912de520253375d0011241566f99ee2f16d31cfa` で
+`python3 -B formal/test_path_collector.py` を再実行し5/5成功。
+現 `query.h`/`parse.c`/`plan.c` に対する全置換 anchor の一意一致もメモリ内で
+確認した（追加 PTRACE 出力箇所は parser 7、planner 11）。
+続いて `CONTAINER=/opt/homebrew/bin/container python3 -B formal/check_path_collector.py`
+を専用 TMPDIR 内で再実行し exit 0。既存
+`pggql-q196-resume:18-bookworm` / `pggql-q196-resume:19-bookworm` の実
+PG18.7/19.0で、次の5ケース×`gql.query`/`gql.request` の20組が成功し、
+binding/位置/source/alias/connection/parser anchor/copy の正規化観測が一致した。
+担当による同じ実行報告とは別の中央再実行結果である。
+
+| case | 各API・PGでの positions / orientation / sources |
+| --- | --- |
+| one | 5 / 0 / 5 |
+| two | 6 / 0 / 6 |
+| reuse | 6 / 1 / 4 |
+| utf8 | 3 / 0 / 3 |
+| copy | 5 / 0 / 5 |
+
+正確な5 source は collector の `CASES` に保存される。
+`/*é界🙂*/ MATCH ()-[]->()` の最初のnodeは byte21/character15。
+`copy` の実2 appendでは右bodyのnode0 byte33/character27が既存の共有境界
+byte29/character23へ合流し、6明示node/edge token→5最終slot→5実sourceとなる。
+tokenを単純にjobへ1対1対応させない。copy前後の全slot、既存parent状態保存と
+live/merged tokenの過不足を検査する。`reuse` の第2edgeは binding1を保ち、
+独立の orientation match_binding3（実alias `g3`）を用いるため匿名roleに混ぜない。
+static test は byte/character 混同、UTF8途中byte、欠落/重複anchor、
+copy owner/offset不正、境界変更とparser観測欠落を拒否する。
+既存 Lean 照合も成功し、最終出力は
+`Lean compared observed anonymous binding rows with resolvedSlots and sampled jobs.`。
+
+**実 byte 計測を完全な `GenerationInput`/全schedule の導出としない。**
+Lean の joined row・連番offset・anonymous jobs は従来の synthetic sample のまま。
+SQL relation alias は生成GQL identifierではない。省略nodeは独立tokenを持たず
+anchor policy が未確定で、repeat/alternative/一般nested/他producer/全roleの
+copy、多重度/limits、全schedule・scope/lifetime/collisionは未接続。
+新定理やP2/P3への進行はなく、`21.3:SR22/SR23` とC28/P1は partial。
+製品挙動欠陥は今回再現せず、4構成の全回帰は実行していない。
+中央の今回専用 TMPDIR の source/build/計測C/header/Lean生成物は collector が
+終了時に削除し、残ったログと外側一時ディレクトリも削除した。
+今回の mount を使うコンテナは残っておらず、既存の他コンテナは非操作。
+
+## 前回の再開点：C9 公開 JSONB adapter の限定回帰（2026-12-23）
 
 候補 `153e40ab99db1bc3e2568a398e59645c8f635dc0`（親 `26cb5cd`）の
 回帰2ファイル差分だけを `e5833c8` の上へ
@@ -1014,7 +1077,7 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 | C25 算術 | `20.21:SR1` `20.21:SR2` `20.21:SR3` `20.21:GR5` | 根拠不足。`plan.c` の型解決と `property.c` の算術評価。必須演算子×型×尺度/丸め×有効範囲×到達/未到達を対応付け、値・宣言型・診断を独立照合。任意非有限値経路は分離。 | C9、C13、C23 |
 | C26 NULL長 | `20.24:SR1` | 規格解釈と根拠不足。`plan.c` の LEFT/RIGHT 型解決・実行。実際の長さ NULL における宣言型について §4.17.3 D6・§4.17.4.3・§20.24 SR1/GR1(c) を整合させてから期待 descriptor と値を照合。 | C12、C15 |
 | C27 COUNT型 | `21.2:SR67` | 適用範囲と根拠不足。`plan.c` の operand/context 型解決。ID085 と SR67 の適用範囲を裸/括弧付き NULL・typed NULL・ALL/DISTINCT・位置別に確定して照合。 | C15、C24 |
-| C28 生成名 | `21.3:SR22` `21.3:SR23` | 根拠不足。固定 linear 3標本の実 C 割当/再利用→位置→実 emitted SQL source/alias/endpoint/identity を `gql.query`・`gql.request` で照合する限定 collector を採用。SQL alias は生成 GQL 名ではなく、補助 orientation は path ordinal/匿名 row と分離。仮想 row/連番 offset/1位置1 anonymous job は synthetic であり、実 byte anchor と共有境界 copy・多重度/上限、真の全 program schedule/物理 layout ではない。全 producer/role→jobs/resolvedSlots、named/repeated/nested/alternative、scope/namespace/寿命、整数/rendering、予約語・公開名の占有と collision list 完全性は未証明。 | C16。残る parser byte anchor・producer/schedule 接続と名前/衝突条件 |
+| C28 生成名 | `21.3:SR22` `21.3:SR23` | 固定5標本の実 parser byte/character anchor→共有境界copy→割当/再利用・位置→実 emitted SQL source/alias/endpoint/identity を両API/PGで照合。6明示tokenが共有境界で5slot/sourceとなる有限copyを接続した。SQL alias は生成GQL名ではなく、orientation補助は匿名rowと分離。仮想row/連番offset/jobsは依然syntheticで、実byteから完全GenerationInputを導出していない。省略nodeのanchor policy、全producer/role・repeat/alternative/一般nestedのcopy、多重度/limits、全schedule/物理layout、scope/namespace/寿命、整数/rendering、予約語・公開名の占有とcollision list完全性は未証明。SR22/SR23はpartial。 | C16。省略slot/一般copyのanchor・producer/schedule接続と名前/衝突条件 |
 | C29 値の同一性 | `22.11:GR2` `22.12:GR2` | 根拠不足。`plan.c` の投影・値 transfer と比較/DISTINCT。GR2(22.11) は composite transfer・projected JSON の numeric family の identity 保持、GR2(22.12) は一般 dynamic layout/constructed comparison の適格性・例外順・同値代表を別々に閉じる。 | C2、C8、C19、C21 |
 | C30 型関係 | `22.13:SR2` `22.18:SR2` `22.19:SR4` `22.20:SR5` `22.20:SR6` | 規格解釈と根拠不足。`types.c`、`static_type_summary.h:summarize_static_types`、`plan.c` の型解決。§22.13 と最初の MATCH、動的枝の異なる正確数宣言尺度と §20.7/§18.9 の適用を先に確定し、共通型/代入可能性・component・cycle・冪等性と全必須 caller を照合。任意機能側の規則を無条件に必須扱いしない。 | C8、C9、C13 |
 | C31 診断 | `23.1:22003` `23.1:22G03` `23.1:22G04` `23.1:42000` | 根拠不足。上記の動的数値 operand 不適合の通常/replay 発生点→SQL/client は限定的に接続済み。必須の変換・比較・代入・join・host 委譲ごとの残る到達条件、code/detail、優先順位を対応付ける。optional の scalar-term ORDER BY や NaN だけの再現は必須不適合に数えない。 | C4、C9、C10、C20、C21、C25 |
