@@ -1,6 +1,41 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C9 動的 scalar 候補の限定観測（2026-12-23）
+## 現在の再開点：C9 公開 JSONB adapter の限定回帰（2026-12-23）
+
+候補 `153e40ab99db1bc3e2568a398e59645c8f635dc0`（親 `26cb5cd`）の
+回帰2ファイル差分だけを `e5833c8` の上へ
+`9741d1e3d962c94c41ea424d820c6dfe467cdaac` として採用した。候補の branch
+履歴を merge せず、C1 と下記81件の履歴を保持。製品 C・共通 verdict は不変。
+`test/sql/query_binding_tables.sql` の `$json_scalar_projection$` と
+`test/types.c::pg_gql_test_json_scalar_projection` が、legacy graph の
+MATCH/RETURN CASE open property→`property_scalar`→JSONB 公開 adapter の
+一種類を接続した。直接の異型定数 CASE は GV65/GV67 として対象外にし、
+open property の必須経路と区別する。fixture の空 `gql.flag` だけを適用根拠にしない。
+
+解決済み field は nullable BOOL|DEC|FLOAT|STRING。C helper が実行前に独立して
+計画した descriptor と native frame/公開 JSONB の membership・値の多重集合を
+照合する。重複する FLOAT `1.5e0` 2行、STRING 1行、SQL NULL 1行、および
+同じ heading の空入力0行を永続 fixture として確認する。native/adapted は
+同一の決定的 source を別々に実行し、同一実行の各行を直結する計測ではない。
+**JSONB 数値から元の GQL tag は一般に復元できず、唯一の数値が既知の
+FLOAT `1.5e0` であることを仮定して再構成する限定 witness。**
+
+担当の scratch 計測では PG18/19 とも `form_projected_tuple` の `frame_cast=1`
+を非空4行（非NULL 3、NULL 1）・空0行で確認した。計測は担当実行に帰属し撤去済み。
+中央は無計測の採用 commit `9741d1e3d962c94c41ea424d820c6dfe467cdaac` を専用
+一時コピーから rebuild し、PG18.7/19.0 Bookworm の両方で
+`runuser -u postgres -- sh tools/test-container.sh make -s -f Makefile.pgxs installcheck REGRESS=query_binding_tables ISOLATION= TAP_TESTS=`
+を実行し各1/1成功。image は既存 `pggql-q196-resume:18-bookworm` と
+`pggql-q196-resume:19-bookworm` を使用。PG18 の build/install には生成 `test/types.bc` が
+0.077秒先という clock-skew 警告があったが、追加 C helper を含む対象回帰は成功した。
+製品挙動不変のため全4構成は再実行していない。今回専用の一時 source/build/log
+ディレクトリは削除し、独自コンテナが残っていないことを確認した。
+
+この有限境界に製品不一致は再現しなかった。一般 JSONB の型保存、他 carrier、
+全候補集合・全中間行は未証明。下記5 ID と C9/P1 は partial のままで、
+81件の scratch 観測全体を永続化・無計測で再実行したものではない。
+
+## 前回の再開点：C9 動的 scalar 候補の限定観測（2026-12-23）
 
 C9 担当は共通基準・最終とも `859712657357774a10d3d1403f128dbd137a629b`、
 clean、新規 commit・製品差分なしと報告した。中央の C1 後続
@@ -10,9 +45,12 @@ C1/C9 とも製品挙動・共通 verdict は不変。以下の runtime は C9 �
 
 ambient MATCH/RETURN の open property を使う81 scalar witnesses のうち、
 PG18.7/19.0 Bookworm とも69成功（返却値が resolved heading の宣言型に
-membership=true）、12は選択 BOOL/BYTESTRING operand の期待 `22G03`。
-初報の STRING は、詳細照会で `convert_to('7','UTF8')` の BYTESTRING と判明した。
-数値演算と query 構文の必須経路の観測であり、任意型 BYTESTRING の入力や
+membership=true）、12は選択 BOOL/STRING operand の期待 `22G03`。
+`e5833c8` の BYTESTRING という記述は SQL carrier との混同だった。
+`src/record.c::pg_gql_pack_property_scalar` の BYTEAOID 分岐は
+`GQL_PROPERTY_STRING` を生成するため、
+`pack_property_scalar(convert_to('7','UTF8'))` は GQL STRING。
+新回帰の JSON string 再構成もこの既存経路を用いる。
 `gql.flag` が空であることだけを最低必須機能の根拠にはしない。
 両版の `(value, scale, state, membership)` は一致。別に population/membership
 5対照、整数端点 consumer 4、predicate consumer 4が成功。CASE 重複枝・
@@ -40,9 +78,8 @@ reference 候補の一般 minimality/ambiguity consumer、program-sign、legacy 
 `gql_order_types` 順序・`gql_types_compatible`・`gql_store_candidate` を
 値 membership や包含そのものと同一視しない。
 `4.12.6:D1/D2` `4.13.3:D2` `4.14.1:D3` `4.14.3:D8` と C9 は partial。
-次の限定対象は `form_projected_tuple` 公開境界で必須 carrier 一種類の値と
-descriptor の membership 保存。coordinator が C9 担当へ継続依頼済みで、
-その結果は未着。重複調査せず結果を統合する。
+このうち `form_projected_tuple` 公開境界の一種類については上記の新回帰を追加した。
+JSONB 一般や残る carrier の membership 保存まで閉じたものではない。
 
 ### C9 81 witness の入力構成と実行履歴
 
