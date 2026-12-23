@@ -16,6 +16,7 @@
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_from_numeric);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_multiply);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_add);
+PG_FUNCTION_INFO_V1(pg_gql_wide_exact_divide);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_to_numeric);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_compare);
 
@@ -183,6 +184,8 @@ wide_exact_chunks(WideExact value, Size count)
 		Size		start = end > 4 ? end - 4 : 0;
 		uint32		chunk = 0;
 
+		if ((i & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
 		for (Size j = start; j < end; j++)
 			chunk = chunk * 10 + value.digits[j] - '0';
 		chunks[i] = chunk;
@@ -323,6 +326,186 @@ pg_gql_wide_exact_add(PG_FUNCTION_ARGS)
 	digits[0] = '0' + carry;
 	result = write_wide_exact(digits, length + 1, scale, left.negative);
 	pfree(digits);
+	PG_FREE_IF_COPY(right_arg, 1);
+	PG_FREE_IF_COPY(left_arg, 0);
+	PG_RETURN_BYTEA_P(result);
+}
+
+Datum
+pg_gql_wide_exact_divide(PG_FUNCTION_ARGS)
+{
+	bytea	   *left_arg = PG_GETARG_BYTEA_PP(0);
+	bytea	   *right_arg = PG_GETARG_BYTEA_PP(1);
+	WideExact	left = read_wide_exact(left_arg);
+	WideExact	right = read_wide_exact(right_arg);
+	int64		shift = (int64) right.scale - left.scale + GQL_EXACT_QUOTIENT_SCALE + 1;
+	int64		length = (int64) left.length + shift;
+	Size		na;
+	Size		nb = (right.length + 3) / 4;
+	Size		nq;
+	uint32	   *a;
+	uint32	   *b;
+	uint32	   *q;
+	uint32		normalizer;
+	uint64		carry = 0;
+	StringInfoData digits;
+	bytea	   *result;
+
+	if (right.length == 1 && right.digits[0] == '0')
+		ereport(ERROR,
+				(errcode(ERRCODE_DIVISION_BY_ZERO),
+				 errmsg("division by zero"),
+				 gql_status_detail(ERRCODE_DIVISION_BY_ZERO)));
+	if (left.length == 1 && left.digits[0] == '0')
+	{
+		result = write_wide_exact("0", 1, GQL_EXACT_QUOTIENT_SCALE, false);
+		PG_FREE_IF_COPY(right_arg, 1);
+		PG_FREE_IF_COPY(left_arg, 0);
+		PG_RETURN_BYTEA_P(result);
+	}
+	/* Compute one guard digit. A negative shift truncates the coefficient:
+	 * floor(floor(A / 10^k) / B) = floor(A / (B * 10^k)). Neither
+	 * extreme scales nor discarded fractional zeros need an aligned string. */
+	if (length < (int64) right.length)
+		wide_exact_range();
+	if (length - right.length > GQL_MAX_EXACT_INTEGER_DIGITS + GQL_EXACT_QUOTIENT_SCALE + 1)
+		wide_exact_range();
+	na = (length + 3) / 4;
+	nq = na - nb + 1;
+	if (na >= MaxAllocSize / sizeof(uint32) || nb > MaxAllocSize / sizeof(uint32) ||
+		nq >= MaxAllocSize / sizeof(uint32))
+		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						errmsg("GQL exact division exceeds the allocation limit")));
+	a = palloc0((na + 1) * sizeof(uint32));
+	b = wide_exact_chunks(right, nb);
+	q = palloc0((nq + 1) * sizeof(uint32));
+	for (Size i = 0, end = length; end > 0; i++)
+	{
+		Size		start = end > 4 ? end - 4 : 0;
+
+		if ((i & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
+		for (Size j = start; j < end; j++)
+			a[i] = a[i] * 10 + (j < left.length ? left.digits[j] - '0' : 0);
+		end = start;
+	}
+	/* Normalized base-10000 long division. The leading divisor limb
+	 * bounds the quotient estimate to at most two downward corrections. */
+	normalizer = 10000 / (b[nb - 1] + 1);
+	for (Size i = 0; i < nb; i++)
+	{
+		uint64		value = (uint64) b[i] * normalizer + carry;
+
+		if ((i & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
+		b[i] = value % 10000;
+		carry = value / 10000;
+	}
+	Assert(carry == 0);
+	for (Size i = 0; i < na; i++)
+	{
+		uint64		value = (uint64) a[i] * normalizer + carry;
+
+		if ((i & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
+		a[i] = value % 10000;
+		carry = value / 10000;
+	}
+	a[na] = carry;
+	for (Size j = nq; j-- > 0;)
+	{
+		uint64		leading = (uint64) a[j + nb] * 10000 + a[j + nb - 1];
+		uint64		estimate = leading / b[nb - 1];
+		uint64		remainder = leading % b[nb - 1];
+		uint64		borrow = 0;
+		int32		last;
+
+		CHECK_FOR_INTERRUPTS();
+		while (estimate >= 10000 ||
+			   (nb > 1 && estimate * b[nb - 2] > remainder * 10000 + a[j + nb - 2]))
+		{
+			estimate--;
+			remainder += b[nb - 1];
+			if (remainder >= 10000)
+				break;
+		}
+		for (Size i = 0; i < nb; i++)
+		{
+			uint64		value = estimate * b[i] + borrow;
+			uint32		low = value % 10000;
+			uint32		prior = a[j + i];
+
+			if ((i & 4095) == 0)
+				CHECK_FOR_INTERRUPTS();
+			a[j + i] = prior < low ? prior + 10000 - low : prior - low;
+			borrow = value / 10000 + (prior < low);
+		}
+		last = (int32) a[j + nb] - (int32) borrow;
+		a[j + nb] = last < 0 ? last + 10000 : last;
+		if (last < 0)
+		{
+			carry = 0;
+			estimate--;
+			for (Size i = 0; i < nb; i++)
+			{
+				uint32		value = a[j + i] + b[i] + carry;
+
+				if ((i & 4095) == 0)
+					CHECK_FOR_INTERRUPTS();
+				a[j + i] = value % 10000;
+				carry = value / 10000;
+			}
+			a[j + nb] = (a[j + nb] + carry) % 10000;
+		}
+		q[j] = estimate;
+	}
+	/* Numeric's tie rule is half away from zero. The guard digit is
+	 * sufficient even when further coefficient digits were discarded. */
+	carry = 0;
+	for (Size i = nq; i-- > 0;)
+	{
+		uint64		value = carry * 10000 + q[i];
+
+		if ((i & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
+		q[i] = value / 10;
+		carry = value % 10;
+	}
+	if (carry >= 5)
+	{
+		Size		i = 0;
+
+		while (i < nq && q[i] == 9999)
+		{
+			if ((i & 4095) == 0)
+				CHECK_FOR_INTERRUPTS();
+			q[i++] = 0;
+		}
+		q[i]++;
+		if (i == nq)
+			nq++;
+	}
+	while (nq > 1 && q[nq - 1] == 0)
+		nq--;
+	if (nq == 1 && q[0] == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("nonzero GQL exact quotient rounded to zero"),
+				 gql_status_detail(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)));
+	initStringInfo(&digits);
+	appendStringInfo(&digits, "%u", q[nq - 1]);
+	while (--nq > 0)
+	{
+		if ((nq & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
+		appendStringInfo(&digits, "%04u", q[nq - 1]);
+	}
+	result = write_wide_exact(digits.data, digits.len, GQL_EXACT_QUOTIENT_SCALE,
+							  left.negative != right.negative);
+	pfree(digits.data);
+	pfree(q);
+	pfree(b);
+	pfree(a);
 	PG_FREE_IF_COPY(right_arg, 1);
 	PG_FREE_IF_COPY(left_arg, 0);
 	PG_RETURN_BYTEA_P(result);

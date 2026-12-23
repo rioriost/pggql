@@ -653,6 +653,15 @@ Arithmetic rejects statically Boolean or string operands (`42804`), even in
 unselected `CASE` arms. Value errors such as division by zero still occur
 only when the arithmetic is evaluated.
 
+Supported, directly lowered, statically exact request arithmetic can retain
+wide fractional intermediates through multiplication, addition, subtraction,
+and division without first converting each intermediate to SQL `numeric`.
+Division keeps the declared scale of 1000 (ID067), rounding ties away from
+zero (IA011). A nonzero quotient rounded to zero or an integer precision
+overflow raises `22003`; a reached zero divisor raises `22012`.
+This does not extend wide arithmetic across projection or storage boundaries,
+open operands, or captured/replayed arithmetic paths.
+
 Untyped literals and parameters return `jsonb`. Unsuffixed scientific
 literals and arithmetic with a typed `FLOAT` operand return `double precision`;
 other arithmetic returns `numeric`. Apart from the lossless carrier case

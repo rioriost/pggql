@@ -7861,6 +7861,98 @@ BEGIN
 END $wide_exact_choices$;
 DROP FUNCTION pg_temp.wide_choice_type(text,text,boolean);
 
+DO $wide_exact_division$
+DECLARE
+    three constant numeric := repeat('3',1000)::numeric;
+    seven constant numeric := replace((round(1::numeric,1000)/7)::text,'0.','')::numeric;
+    largest constant text := repeat('9',131072);
+    a numeric := 1;
+    b numeric := 1;
+    p text;
+    r text;
+    q text;
+    expected numeric;
+    item record;
+    state text;
+    details text;
+BEGIN
+    FOR factors IN 1..17 LOOP
+        a := a*three;
+        b := b*seven;
+        CONTINUE WHEN factors<16;
+        p := '((1/3)'||repeat('*(1/3)',factors-1)||')';
+        r := '((1/7)'||repeat('*(1/7)',factors-1)||')';
+        FOR item IN SELECT * FROM (VALUES
+            (p||'/'||p,a,a,0),('0/'||p,0,a,0),
+            ('(2*'||p||')/(7*'||r||')',2*a,7*b,0),
+            ('(0-2*'||p||')/(7*'||r||')',-2*a,7*b,0),
+            ('(2*'||p||')/(0-7*'||r||')',2*a,-7*b,0),
+            ('(0-2*'||p||')/(0-7*'||r||')',-2*a,-7*b,0),
+            (p||'/('||r||'*(1/7))',a,b*seven,1000),
+            ('('||p||'*(1/3))/'||r,a*three,b,-1000)
+        ) AS cases(expression,numerator,denominator,exponent) LOOP
+            expected := round((item.numerator::text||'e'||item.exponent)::numeric,1000)/item.denominator;
+            q := 'RETURN ('||item.expression||') AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+            ASSERT pg_temp.aggregate_site(q,'DECIMAL(132072,1000)',true),q;
+            ASSERT (SELECT v=expected AND scale(v)=1000 FROM gql.request(q) AS t(v numeric)),q;
+        END LOOP;
+        FOR item IN SELECT * FROM (VALUES
+            ('('||p||'/'||p||')=1',true),
+            ('(0/'||p||')=0',true),
+            ('('||p||'/('||p||'-'||p||')*NULL) IS NULL',true),
+            ('('||p||'/'||p||'*NULL) IS NULL',true),
+            ('(NULL/'||p||') IS NULL',true),
+            ('('||p||'/NULL) IS NULL',true),
+            ('CASE WHEN FALSE THEN ('||p||'/('||p||'-'||p||')) IS NULL ELSE TRUE END',true)
+        ) AS cases(expression,expected) LOOP
+            q := 'RETURN '||item.expression||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+            ASSERT (SELECT v IS NOT DISTINCT FROM item.expected FROM gql.request(q) AS t(v boolean)),q;
+        END LOOP;
+        FOR item IN SELECT * FROM (VALUES
+            ('('||p||'/('||p||'-'||p||')) IS NULL','22012'),
+            ('(0/('||p||'-'||p||')) IS NULL','22012'),
+            ('(('||p||'/('||p||'-'||p||'))*NULL) IS NULL','22012'),
+            ('(('||p||'/'||p||')+(1/0))>0','22012'),
+            ('((1/0)+('||p||'/'||p||'))>0','22012'),
+            ('CASE WHEN TRUE THEN TRUE ELSE ('||p||'/TRUE*NULL) IS NULL END','42000')
+        ) AS cases(expression,expected) LOOP
+            q := 'RETURN '||item.expression||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            BEGIN
+                PERFORM FROM gql.request(q) AS t(v boolean);
+                RAISE EXCEPTION 'expected % in %',item.expected,q;
+            EXCEPTION WHEN division_by_zero OR SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,details=PG_EXCEPTION_DETAIL;
+                ASSERT state=item.expected AND details='Status: error: '||CASE state
+                    WHEN '22012' THEN 'data exception - division by zero'
+                    ELSE 'syntax error or access rule violation' END,q||' '||details;
+            END;
+        END LOOP;
+    END LOOP;
+    q := 'RETURN (('||largest||'*'||p||')/'||p||') AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+        NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution'));
+    ASSERT (SELECT v=largest::numeric AND scale(v)=1000 FROM gql.request(q) AS t(v numeric));
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN (('||largest||'*'||p||')/('||p||'*(1/10))) AS v',
+        'RETURN ('||p||'/('||p||'*1'||repeat('0',1001)||')) AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution'));
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v numeric);
+            RAISE EXCEPTION 'expected quotient precision or rounded-zero error';
+        EXCEPTION WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+            ASSERT details='Status: error: data exception - numeric value out of range',details;
+        END;
+    END LOOP;
+END $wide_exact_division$;
+
 DO $wide_exact_carrier$
 DECLARE
     a numeric;
@@ -7966,6 +8058,87 @@ BEGIN
     EXCEPTION WHEN invalid_parameter_value THEN NULL;
     END;
 END $wide_exact_add_carrier$;
+
+DO $wide_exact_divide_carrier$
+DECLARE
+    a numeric;
+    b numeric;
+    value numeric;
+    expected numeric;
+    sign integer;
+    tiny constant bytea := decode('47570100','hex')||int4send(2147352575)||convert_to('1','UTF8');
+    one constant bytea := gql._wide_exact_from_numeric(1);
+    details text;
+BEGIN
+    FOR i IN 1..250 LOOP
+        a := ((i::numeric-120)*734575983827::numeric)/1000000;
+        b := ((i::numeric-80)*309411273789::numeric)/100000;
+        CONTINUE WHEN b=0;
+        expected := round(a,1000)/b;
+        value := gql._wide_exact_to_numeric(gql._wide_exact_divide(
+            gql._wide_exact_from_numeric(a),gql._wide_exact_from_numeric(b)));
+        ASSERT value=expected AND scale(value)=1000,format('%s/%s',a,b);
+    END LOOP;
+    FOREACH sign IN ARRAY ARRAY[-1,1] LOOP
+        FOR a,b IN SELECT * FROM (VALUES
+            (4.999::numeric,1e1001::numeric),(5,1e1001),(5.001,1e1001),
+            (14.999,1e1001),(15,1e1001),(15.001,1e1001),
+            (('1'||repeat('0',1001)||'5')::numeric,10),
+            (('9.'||repeat('9',999)||'94')::numeric,1),
+            (('9.'||repeat('9',999)||'95')::numeric,1),
+            (('9.'||repeat('9',999)||'96')::numeric,1)
+        ) AS cases(numerator,denominator) LOOP
+            expected := round(a*sign,greatest(scale(a),1000))/b;
+            BEGIN
+                value := gql._wide_exact_to_numeric(gql._wide_exact_divide(
+                    gql._wide_exact_from_numeric(a*sign),gql._wide_exact_from_numeric(b)));
+                ASSERT value=expected AND scale(value)=1000,format('%s/%s',a*sign,b);
+                ASSERT expected<>0;
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                ASSERT expected=0 AND details='Status: error: data exception - numeric value out of range';
+            END;
+        END LOOP;
+    END LOOP;
+    ASSERT gql._wide_exact_to_numeric(gql._wide_exact_divide(tiny,tiny))=1;
+    ASSERT gql._wide_exact_to_numeric(gql._wide_exact_divide(
+        gql._wide_exact_from_numeric(0),tiny))=0;
+    ASSERT gql._wide_exact_divide(NULL,one) IS NULL;
+    BEGIN
+        PERFORM gql._wide_exact_divide(one,tiny);
+        RAISE EXCEPTION 'expected virtual-scale integral overflow';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+        ASSERT details='Status: error: data exception - numeric value out of range';
+    END;
+    BEGIN
+        PERFORM gql._wide_exact_divide(tiny,one);
+        RAISE EXCEPTION 'expected nonzero quotient rounded to zero';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+        ASSERT details='Status: error: data exception - numeric value out of range';
+    END;
+    BEGIN
+        PERFORM gql._wide_exact_divide(gql._wide_exact_from_numeric(repeat('9',131072)::numeric),
+                                      gql._wide_exact_from_numeric(0.1));
+        RAISE EXCEPTION 'expected exact division integral overflow';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+        ASSERT details='Status: error: data exception - numeric value out of range';
+    END;
+    BEGIN
+        PERFORM gql._wide_exact_divide(one,gql._wide_exact_from_numeric(0));
+        RAISE EXCEPTION 'expected division by zero';
+    EXCEPTION WHEN division_by_zero THEN
+        GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+        ASSERT details='Status: error: data exception - division by zero';
+    END;
+    BEGIN
+        PERFORM gql._wide_exact_divide(one,decode('47570100000000023030','hex'));
+        RAISE EXCEPTION 'expected invalid division carrier';
+    EXCEPTION WHEN invalid_parameter_value THEN NULL;
+    END;
+END $wide_exact_divide_carrier$;
 
 -- §20.9 SR 8 d) iii). Exact AVG keeps at least the operand's declared
 -- precision and scale, even when all input values are NULL.

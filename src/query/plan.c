@@ -30151,6 +30151,15 @@ wide_exact_addition_available(void)
 }
 
 static bool
+wide_exact_division_available(void)
+{
+	Oid			args[] = {BYTEAOID, BYTEAOID};
+
+	return owned_wide_exact_helper("_wide_exact_divide", 2, args, BYTEAOID,
+								   get_extension_oid("pg_gql", true));
+}
+
+static bool
 wide_exact_arithmetic_node(const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
 	GqlExactScale scale;
@@ -30158,8 +30167,8 @@ wide_exact_arithmetic_node(const GqlScalarExpr *expr, const GqlScalarSource *sou
 	bool		wide;
 
 	if (!expr || !expr->request_semantics ||
-		!(expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_ADD ||
-		  expr->kind == GQL_SCALAR_SUBTRACT) ||
+		!(expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE ||
+		  expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT) ||
 		!ordinary_scalar_arithmetic(expr) ||
 		scalar_operator_type(expr) != NUMERICOID || scalar_operand_is_open(expr, source))
 		return false;
@@ -30181,52 +30190,63 @@ wide_exact_arithmetic_node(const GqlScalarExpr *expr, const GqlScalarSource *sou
 
 static bool
 wide_exact_unsupported_descendant(const GqlScalarExpr *expr, const GqlScalarSource *source,
-								  bool outside_arithmetic, bool *needs_addition)
+								  bool outside_arithmetic, bool *has_wide,
+								  bool *needs_addition, bool *needs_division)
 {
 	GqlExactScale scale;
-	bool		wide;
+	bool		wide = false;
 	bool		arithmetic;
+	bool		child_wide = false;
+	bool		addition = false;
+	bool		division = false;
 
 	if (!expr)
 		return false;
 	check_stack_depth();
 	arithmetic = wide_exact_arithmetic_node(expr, source);
-	if ((expr->kind == GQL_SCALAR_MULTIPLY || arithmetic_has_recursive_left(expr)) &&
-		(!arithmetic || outside_arithmetic ||
-		 (!*needs_addition && arithmetic_has_recursive_left(expr))))
+	if (expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE ||
+		arithmetic_has_recursive_left(expr))
 	{
 		scale = scalar_request_exact_scale(expr, false);
 		wide = scale.sql != NULL || scale.value > GQL_MAX_EXACT_SCALE;
 		if (scale.sql != NULL)
+		{
 			pfree(scale.sql);
-		if (wide && (!arithmetic || outside_arithmetic))
 			return true;
-		if (wide && arithmetic_has_recursive_left(expr))
-			*needs_addition = true;
+		}
+		if (wide && (!arithmetic || outside_arithmetic || scale.value > GQL_MAX_DECLARED_EXACT_SCALE))
+			return true;
 	}
-	return wide_exact_unsupported_descendant(expr->left, source, outside_arithmetic || !arithmetic,
-											 needs_addition) ||
+	if (wide_exact_unsupported_descendant(expr->left, source, outside_arithmetic || !arithmetic,
+										  &child_wide, &addition, &division) ||
 		wide_exact_unsupported_descendant(expr->right, source, outside_arithmetic || !arithmetic,
-										 needs_addition) ||
-		wide_exact_unsupported_descendant(expr->otherwise, source, true, needs_addition);
+										 &child_wide, &addition, &division) ||
+		wide_exact_unsupported_descendant(expr->otherwise, source, true,
+										 &child_wide, &addition, &division))
+		return true;
+	wide |= child_wide;
+	if (arithmetic && !outside_arithmetic && (wide || !expr->nested_value_expression))
+	{
+		*has_wide |= wide;
+		*needs_addition |= addition || arithmetic_has_recursive_left(expr);
+		*needs_division |= division || (wide && expr->kind == GQL_SCALAR_DIVIDE);
+	}
+	return false;
 }
 
 static bool
 wide_exact_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
-	GqlExactScale scale;
-	bool		wide;
+	bool		wide = false;
 	bool		needs_addition = false;
+	bool		needs_division = false;
 
 	if (!wide_exact_arithmetic_node(expr, source))
 		return false;
-	scale = scalar_request_exact_scale(expr, false);
-	wide = scale.sql == NULL && scale.value > GQL_MAX_EXACT_SCALE &&
-		scale.value <= GQL_MAX_DECLARED_EXACT_SCALE;
-	if (scale.sql != NULL)
-		pfree(scale.sql);
-	return wide && !wide_exact_unsupported_descendant(expr, source, false, &needs_addition) &&
-		(!needs_addition || wide_exact_addition_available());
+	if (wide_exact_unsupported_descendant(expr, source, false, &wide, &needs_addition, &needs_division))
+		return false;
+	return wide && (!needs_addition || wide_exact_addition_available()) &&
+		(!needs_division || wide_exact_division_available());
 }
 
 static void emit_wide_exact_arithmetic(StringInfo sql, const GqlScalarExpr *expr,
@@ -30248,7 +30268,8 @@ emit_wide_exact_body(StringInfo sql, const GqlScalarExpr *expr,
 	scoped.arithmetic_inputs = inputs;
 	if (wrapped)
 		appendStringInfoString(sql, expr->kind == GQL_SCALAR_MULTIPLY || negate ?
-							   "gql._wide_exact_multiply(" : "gql._wide_exact_add(");
+							   "gql._wide_exact_multiply(" : expr->kind == GQL_SCALAR_DIVIDE ?
+							   "gql._wide_exact_divide(" : "gql._wide_exact_add(");
 	for (int i = 0; i < (expr->right ? lengthof(operands) : 1); i++)
 	{
 		const GqlScalarExpr *operand = operands[i];
@@ -30257,7 +30278,8 @@ emit_wide_exact_body(StringInfo sql, const GqlScalarExpr *expr,
 		if (i)
 			appendStringInfoString(sql, ", ");
 		if (!recursive_left && wide_exact_arithmetic_node(operand, source) &&
-			!operand->nested_value_expression)
+			!operand->nested_value_expression &&
+			(operand->kind != GQL_SCALAR_DIVIDE || wide_exact_arithmetic(operand, source)))
 			emit_wide_exact_body(sql, operand, source, conditional, inputs);
 		else
 		{
@@ -30290,7 +30312,7 @@ emit_wide_exact_body(StringInfo sql, const GqlScalarExpr *expr,
 	}
 	if (negate)
 		appendStringInfoString(sql, ", gql._wide_exact_from_numeric('-1'::pg_catalog.numeric)");
-	else if (expr->right && expr->kind != GQL_SCALAR_MULTIPLY)
+	else if (arithmetic_has_recursive_left(expr))
 		appendStringInfo(sql, ", %s", expr->kind == GQL_SCALAR_SUBTRACT ? "true" : "false");
 	if (wrapped)
 		appendStringInfoChar(sql, ')');

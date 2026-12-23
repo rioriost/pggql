@@ -80,6 +80,14 @@ my $wide_requests = q{
             'RETURN (0-'||product||')=(-1*'||product||') AS v') AS t(v boolean));
         ASSERT (SELECT v=0 AND scale(v)=16383 FROM gql.request(
             'RETURN ('||product||'-'||product||') AS v') AS t(v numeric));
+        ASSERT (SELECT v=1 AND scale(v)=1000 FROM gql.request(
+            'RETURN ('||product||'/'||product||') AS v') AS t(v numeric));
+        ASSERT (SELECT v=0 AND scale(v)=1000 FROM gql.request(
+            'RETURN (0/'||product||') AS v') AS t(v numeric));
+        ASSERT (SELECT v=2 AND scale(v)=1000 FROM gql.request(
+            'RETURN ((2*'||product||')/'||product||') AS v') AS t(v numeric));
+        ASSERT (SELECT v FROM gql.request(
+            'RETURN ((('||product||'/'||product||')*'||product||')/'||product||')=1 AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request(
             'RETURN (1/0*'||factor||repeat('*'||factor,16)||'*NULL) IS NULL AS v') AS t(v boolean));
         FOR i IN 1..17 LOOP
@@ -105,7 +113,65 @@ my $wide_requests = q{
     SELECT 'wide exact requests checked';
 };
 is($node->safe_psql('postgres', $wide_requests), 'wide exact requests checked',
-    'fresh catalog executes wide exact arithmetic, choices, NULL guards and late numeric output');
+    'fresh catalog executes wide exact arithmetic, division, choices, guards and numeric output');
+
+is($node->safe_psql('postgres', q{
+    BEGIN;
+    SELECT gql.request('CREATE GRAPH upgrade_divide ANY');
+    SELECT gql.request('SESSION SET GRAPH upgrade_divide');
+    CREATE FUNCTION pg_temp.old_divide_status(nested boolean DEFAULT false) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        product text := '((1/3)'||repeat('*(1/3)',16)||')';
+        expression text;
+    BEGIN
+        expression := CASE WHEN nested THEN
+            '(('||product||'/'||product||')*'||product||')/'||product
+            ELSE product||'/'||product END;
+        PERFORM FROM gql.request('RETURN ('||expression||') AS v') AS t(v numeric);
+        RETURN '00000';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        RETURN SQLSTATE;
+    END $$;
+    CREATE FUNCTION pg_temp.narrow_divide_guards() RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        product text := '((1/3)'||repeat('*(1/3)',16)||')';
+        expression text;
+        q text;
+        details text;
+    BEGIN
+        FOREACH expression IN ARRAY ARRAY[
+            '(1/3'||repeat('*(1/3)',16)||')>0',
+            product||'>0',
+            '(1/0'||repeat('*(1/3)',16)||'*NULL) IS NULL'
+        ] LOOP
+            q := 'RETURN '||expression||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'upgrade_divide')),q;
+            ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)),q;
+        END LOOP;
+        BEGIN
+            PERFORM FROM gql.request('RETURN ((1/0)'||repeat('*(1/3)',16)||
+                '*NULL) IS NULL AS v') AS t(v boolean);
+            RAISE EXCEPTION 'expected reached parenthesized division by zero';
+        EXCEPTION WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+            ASSERT details='Status: error: data exception - division by zero',details;
+        END;
+        RETURN 'narrow guards checked';
+    END $$;
+    SELECT pg_temp.narrow_divide_guards();
+    ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_divide(bytea,bytea);
+    DROP FUNCTION gql._wide_exact_divide(bytea,bytea);
+    SELECT pg_temp.old_divide_status(),pg_temp.old_divide_status(true),
+        pg_temp.narrow_divide_guards(),
+        (SELECT v=2 AND scale(v)=1000 FROM gql.request('RETURN 6/3 AS v') AS t(v numeric));
+    CREATE FUNCTION gql._wide_exact_divide(bytea,bytea) RETURNS bytea
+        LANGUAGE sql AS 'SELECT NULL::bytea';
+    SELECT pg_temp.old_divide_status(),pg_temp.old_divide_status(true),pg_temp.narrow_divide_guards();
+    ROLLBACK;
+    SELECT gql.request('SESSION CLOSE');
+}), "narrow guards checked\n22003|22003|narrow guards checked|t\n22003|22003|narrow guards checked",
+    'development catalog without owned division helper retains the prior paths');
 
 # An already-created catalog of this development version may predate the
 # private exact helpers. Its ordinary requests must retain the old behavior.

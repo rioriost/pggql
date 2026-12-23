@@ -16,6 +16,11 @@ RETURNS pg_catalog.bytea
 AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_add'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
+CREATE FUNCTION gql._wide_exact_divide(pg_catalog.bytea, pg_catalog.bytea)
+RETURNS pg_catalog.bytea
+AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_divide'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
 CREATE FUNCTION gql._wide_exact_to_numeric(pg_catalog.bytea)
 RETURNS pg_catalog.numeric
 AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_to_numeric'

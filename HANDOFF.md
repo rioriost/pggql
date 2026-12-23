@@ -1,5 +1,68 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C25 wide exact 除算の合算採用（2026-12-24）
+
+出発点は C23 採用済み clean `cfec9d30d04ff8b7fda28a4b226eab45b29369b2`。
+`2a9fee3b5be862ca3b9c8a2c91cfab40f5db7765` から
+`de71c85a92bc1e2f8c83430025f6e45c3892cfd8` までの8ファイル net
+（`b70efc4…` と alpha 互換追従の合算）だけを適用した。
+patch SHA-256 は
+`b2d2d2a8f14e71ce318722c6b17d285cd0931f3aa5403edb708ba4211163956a`、
+HANDOFF 追記前の確定検証 tree は
+`5f4fa874aa18db3c1e2aec54407b627139d69e03`。
+変更した8ファイル中5ファイルは候補 blob と完全一致する。
+`plan.c` の競合は既存 monadic sign と DIVIDE の node/body を合成し、
+DIVIDE に加減算用の第3引数を渡さず、実際に wide operand を使う除算だけが
+所有済み division helper を必要とする de71 の条件を保持した。
+他の競合2ファイルは sign/choice/division の各 DO と fresh/正式 GA/旧 alpha の
+対照を併存させた。sign/choice の DO と C23 の choice/value/comparison operand
+関数、旧 alpha から GA upgrade までの既存 TAP 後半は親と byte 一致する。
+C16/C19、`query.sql` range 対照、台帳、C33 refs は変更していない。
+
+閉じた exact の直接 lower 対象は、wide 中間値を SQL numeric に早期変換せず
+除算まで保持する。商の宣言尺度は1000（ID067）、
+丸めは half away from zero（IA011）。到達したゼロ除数は `22012`、
+非ゼロ商のゼロ丸め・整数桁 overflow・非ゼロ桁を失う numeric 公開は `22003`。
+候補回帰は16/17因子・符号・独立係数の商・丸め境界・仮想極端尺度・
+NULL/括弧別到達診断を確認し、fresh と正式 1.0.1 upgrade も同じ要求を実行する。
+旧 alpha の helper 欠落/無所有は fallback する。元 b70 ではこの場合に狭い
+無括弧 `1/3` まで新 helper を要求して `22003` になり、de71 で従来経路へ戻した
+という比較は候補担当の独立実測に帰属する。中央では de71 合算後の欠落/無所有・
+狭い除算成功・wide 除算 fallback の TAP を実行し、元 b70 自体は再実行していない。
+
+中央の同じ無計測入力で stock Bookworm PG18.7/19.0 に各1回
+`make -s -f Makefile.pgxs installcheck` を実行し、初回からそれぞれ SQL 48/48・
+isolation 23/23・TAP 5ファイル223/223に成功した。完全ログを
+`tools/iso_coverage.py:check_log` で各76 named cases、suite 順序・件数・skip なしと
+照合し、ログの実223を旧222/219へ変えた対照は両版とも拒否した。
+完全ログ SHA-256 は PG18
+`3ef210ba6c18ea214e83ee1fa415c4e64560791186ffe8c043f4023581040559`、
+PG19 `2b0157e42b5aa258e85097f0be1fdf569d6c7d7c4e9971aa3e44f376bce01962`。
+同じ入力で `python3 -B test/check_conformance.py` も41/41成功した。
+
+各 full suite 後の同じ guest/無計測 module で追加14観測を実行した。
+P を `((1/3)` に `*(1/3)` を16回続けて閉じた17因子式とすると、
+`(P/(-P))=-1`、`(-(P/P))=-1`、`(NULLIF((P/P),1)) IS NULL`、
+`(CASE WHEN (P/P)=1 THEN P ELSE (P-P) END)>0` は true。
+両形式の flag は全14件で空であり、空であることだけを必須性の根拠にはしない。
+符号付き商の数値公開は nullable DECIMAL(132072,1000)、値 -1/scale1000、
+NULLIF の数値公開は同宣言の NULL。CASE 結果は nullable DECIMAL(148072,17000)
+のまま、正値の numeric 公開は `22003`、相殺ゼロは値0/scale16383だった。
+到達した division/CASE/NULLIF の `22012` と DETAIL、未選択枝・NULL guard も確認。
+同一 SQL script SHA-256 は
+`90dc781f13864a823b8de5a8438bfca9a8241b8b206d3f6ba3921374050af8dc`、
+両版一致 CSV SHA-256 は
+`6fb78e2bfd7dedfcd279c6e2c28084b02a7a683627ada5ff0b4fd1792fe2c37c`。
+
+product/test fingerprint は
+`091a2fc2f098ca1629c023655374d2f2686b2fea802e019aec7b21716fa91fc3`、
+review fingerprint は
+`5a2e57312d8fb30ae786e479fa376b70ec1018437e2862b864ca95c3bc6f2a47`。
+下記旧 snapshot の除算未解決実測は歴史的証拠として保全する。
+一般 open/union/replay・projection/storage 越しや全診断優先順位は未閉鎖。
+同期を含む4構成 matrix・Unicode corpus は未実行で、別 profile の結果を転用しない。
+C33/P2/P3/verdict は変更せず、通常 Bookworm の4件 unverified と P1 未完を維持する。
+
 ## 再開点追記：C23 closed exact 条件式（2026-12-24）
 
 出発点は clean `9787e56e0bed7b29028c87dadc95cec0e6aba01b`。
