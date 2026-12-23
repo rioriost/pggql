@@ -1,6 +1,83 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 最新の再開基準（2026-12-23、session parameter テスト helper 修正）
+## P1 完了に必要な閉鎖依存表（2026-12-23）
+
+現基準は `6e6005bc74cfe9bc4a800c88a9593c7cdca46197`。実行・台帳の4構成結果は
+`7b302c81202702849acd035b47e092f3b3eadaa7` に帰属し、下表は新たな実行結果ではない。
+Q382 の Bookworm/同期 `rules.csv` と現行の静的台帳を照合すると、必須1,325件の部分125件の
+キー集合は3者で一致する。Bookworm は別に未検証4件、同期環境は未検証0件。
+現行台帳では Q382 から basis/tests が10件更新されたが scope/verdict は不変。
+Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検証のまま扱う。
+部分125件は欠陥125件ではなく、次表は各キーを**主担当の1群にのみ**割り当てる。
+同じ不変条件を他群が参照する場合は依存として記し、再加算しない。
+
+**共通の閉鎖条件:** Cor.1 適用後の条文・適用条件を実装と独立に特定し、
+`必須/任意 → 入口・型/値/NULL・順序 → 到達 site/分岐 → consumer → 公開型/値/診断
+→ 規範期待値 → 証拠/未到達理由` の有限対応を作る。必須経路の各分岐について
+コードの到達・保存・拒否を示し、境界・反例・構成差を検証する。有限表の完全性自体も
+構文・dispatch・caller から示す。例の成功や物理 carrier の一致だけでは十分でない。
+表の作業は判定に必要な閉鎖目標であり、現時点で全条文の必要十分性が確定したと主張しない。
+未列挙の必要条件や規格解釈が見つかれば部分を維持する。次表の「根拠不足」は実装の
+全経路根拠不足を意味し、既知の実装欠落を意味しない。未確認の C 接続もそう記す。
+
+| 群 | 規則ID（各IDは一度だけ） | 必須到達の責任境界・残分類・閉鎖作業 | 依存 |
+| --- | --- | --- | --- |
+| C1 取引 | `4.2.1:D2` `4.6.2:P1` `4.6.3:D1` `4.6.4:D1` | 根拠不足。`ddl.c:lock_ddl_name`/`pg_gql_execute_ddl`、`execute.c:pg_gql_execute` と PG transaction/MVCC の境界。DDL/読取×並行履歴・snapshot・savepoint/例外・prepare/commit/rollback を列挙し可視性と結果を照合。 | なし |
+| C2 同一性 | `4.4.2:L1.1` `4.3.1:D1` `4.3.1:D2` `4.3.3:D1` | 根拠不足。`record.c:pg_gql_compare_references`、`types.c:gql_type_precedence`、producer 計画。constructed 値の比較可能性と producer ごとの identity/freshness を分離し、生成→受渡し→比較を照合。全 producer の割当点は未特定。 | なし |
+| C3 table/join | `4.3.6:D1` `4.3.6:D16` `4.3.6:D20` `4.3.6:D21` `4.3.6:D24` | 根拠不足と規格解釈。`plan.c:resolve_working_types`/`emit_fixed_match_chain`/`plan_nested_initial_batches`。入力 heading・共通 field・値・順序・出現回数から各候補と join を追う。D21 は §4.3.6 と §16.3 GR6(e)/(g) の operand 方向・段階の整合、D24 の異なる heading の適用を確定してから判定。 | C2、C8 |
+| C4 規則の前後関係 | `4.7.3:L1.4` | 根拠不足。`parse.c:parse_error` から宣言・参照・LIKE・権限/read-only 検査までの接続は未完。適用段階・先行エラー・dead/live arm を規範と照合。 | C16、C17 |
+| C5 site 継承 | `4.8.1:D3` `4.8.1:D4` `4.8.1:D5` `4.8.1:D6` `4.8.1:D7` `4.8.1:D8` `4.8.1:D9` `4.8.1:D10` `4.8.1:D12` | 根拠不足。`working_types.h:gql_default_input`/`gql_default_output`/`gql_finish_linear` → `plan.c:resolve_working_types`。構文 site×明示/未宣言×unary/その他×empty/regular の入出力/result 型と継承条件を全対応付け。 | C16 |
+| C6 context | `4.8.1:D2` `4.8.2:L2.1` `4.8.2:L2.2` `4.8.2:L2.3` `4.8.2:D4` `4.8.2:D9` `4.8.2:D10` | 根拠不足。`plan.c:plan_nested_initial_batches`/`emit_fixed_match_chain` と `request_context.h:gql_push_evaluation`/`gql_pop_frame`。親→子→復帰で record/table、名前、型、値、warning を inlined/outlined/custom scan 別に照合。全 occurrence の対応は未証明。 | C2、C5、C8 |
+| C7 状態配送 | `4.9.2:D5` | 根拠不足。`status.c:gql_status_description`、`request_context.h:gql_keep_first_warning`/`gql_complete_request`、`request_dispatch.h`、`execute.c:report_request_completion`、client adapter。nested request・host error・warning と completion の配送順/内容を接続。 | C31 |
+| C8 site/候補共通基盤 | `4.12.1:D1` `4.12.1:D3` `4.12.1:D4` `4.12.1:D5` `4.12.3:D1` | 根拠不足。`plan.c` の site と `descriptor_inspection.h:gql_numeric_descriptor`。必須 reachable constructor→宣言型/値→consumer→公開 site を列挙し、所属・等価・包含・descriptor 構造と値 membership を照合。未解決 site を明示し、他群に共通台帳を供給。 | C5 |
+| C9 membership/選択 | `4.12.6:D1` `4.12.6:D2` `4.13.3:D2` `4.14.1:D3` `4.14.3:D8` | 根拠不足。`types.c:gql_type_precedence`、`property.c:exact_numeric_candidate` と `plan.c` の型/tag 解決。全必須候補源・型/tag・包含/重複・順位・選択・中間行 membership を対応付ける。 | C8 |
+| C10 repair | `4.14.4.1:D1` `4.14.4.1:D2` `4.14.4.2:D1` `4.14.4.2:L1.1` `4.14.4.2:L1.2` `4.14.4.2:L1.3` `4.14.4.2:L1.4` `4.14.4.2:L1.6` `4.14.4.2:L1.8` `4.14.4.3:D1` `4.14.4.3:L1.1` `4.14.4.3:L1.3` `4.14.4.3:L1.4` `4.14.4.3:L1.6` | 根拠不足。`plan.c:resolve_strict_choice`、`property.c:exact_numeric_candidate` と operand/frame の各 consumer。候補生成・静的拒否・動的選択・単回評価・NULL/未選択・ゼロ候補・到達失敗と診断を分けて追う。§4.14.4.2 と .3 の束縛範囲を混同しない。 | C8、C9、C13 |
+| C11 record変換 | `4.15.4:D13` `4.15.4:D16` `4.15.4:D23` `4.15.4:D24` | 根拠不足。`plan.c:gql_combined_fields` と layout/rename/sort の consumer。field 名・順序・再帰型・変更前後の比較/代入を各変換に対応付ける。NEXT は任意として別記。 | C8、C9 |
+| C12 assignment | `4.17.3:D3` `4.17.3:D4` `4.17.3:D5` `4.17.3:D6` `4.17.3:D7` | 根拠不足。`plan.c` の tag/型と `types.c:gql_type_precedence`、`property.c:exact_numeric_candidate`。source×destination×NULL×candidate 順位について保存/変換/拒否と理由を全必須 assignment site に接続。 | C8、C9、C13 |
+| C13 正確数記述子 | `4.16.5.1:D8` `4.16.5.1:D9` `4.16.5.2:D15` `4.16.5.2:D19` | 根拠不足。`descriptor_inspection.h:gql_numeric_descriptor`、`plan.c:resolve_strict_choice`、`property.c:exact_numeric_candidate`。既知/遅延入力→型/site→尺度・精度・radix・NULL・値/拒否→公開を対応付ける。異尺度規則は C30 の解釈待ち。 | C8、C9 |
+| C14 動的site | `4.17.2:D2` `4.17.2:D8` | 根拠不足。`plan.c` の中間 operator/site 生成と frame。固定/動的の分類・判定時点を全必須 site に割り当て、未知の constructor を残す。 | C8 |
+| C15 NULL性 | `4.17.4.3:L1.1` `4.17.4.3:L1.2` `4.17.4.3:D1` | 根拠不足。`plan.c` の式/frame と公開 site。入力 NULL 性、NULL 生成/除去、総述語/UNKNOWN と推論型を対応付ける。長さ NULL の規範判断は C26。 | C8、C14 |
+| C16 構文導出 | `5.2:L1.1` `5.2:L1.2` `5.2:L1.3` `5.2:L1.4` `5.2:L1.5` | 根拠不足。`parse.c:next_token`/`expression`/`value_expression`/`parse_predicate` と補正 XML。必須 production×親 site×選択・反復・省略を列挙し C の受理/拒否・AST と照合。既存162入力は全導出の証明ではない。 | なし |
+| C17 規則適用 | `5.3.1:D6` `5.3.2.3:D4` `5.3.2.4:D4` `5.3.2.6:D1` `5.3.4:D2` | 根拠不足。`parse.c` → `plan.c:resolve_working_types`/`resolve_exists_match` → `execute.c`。それぞれ制限の先行、request 依存条件、包含する親子条件、暗黙構文の効果、subclause 必須入力を条文から別々に特定し段階と結果を照合。具体的な全適用領域は未確定。 | C5、C6、C16 |
+| C18 graph scope | `6:SR7` | 根拠不足。`plan.c:check_select_graph_scope`/`require_working_graph`/`resolve_graph_ref`/`resolve_match_graphs`。request/session の選択 graph→各必須 MATCH/子 scope への参照と欠落時拒否を照合。 | C1 |
+| C19 出力とページ | `14.10:SR4` `14.11:SR11` `14.11:GR3` `14.11:GR4` `16.17:SR1` `16.17:SR5` | 根拠不足。`plan.c:resolve_working_types`/`emit_staged_result_scalar`/`checked_distinct_record`/`check_order_domains`、`execute.c:form_projected_tuple` と sort/page。heading・各 occurrence 評価→DISTINCT→sort/page の必須経路を照合。Cor.1 の FINISH、GA03 の明示 NULL 配置は対象外。 | C5、C8、C21 |
+| C20 MATCH | `16.3:SR20` `16.3:GR4` `16.3:GR6` | 根拠不足と規格解釈。`plan.c:resolve_bindings`/`emit_fixed_match_chain` と `execute.c:fixed_product_scan`。空入力の静的拒否・field 順・候補比較・identity join を別々に照合。最初の名前付き MATCH の単位行と §22.13 の整合は C30 の判断待ち。 | C2、C3、C6、C18、C21、C30 |
+| C21 比較 | `19.3:SR2` | 根拠不足。`parse.c:comparison`/`lower_object_comparison`、`types.c:gql_types_compatible`/`gql_order_types`、reference/JSON 比較。必須 family×方向/反転/否定×静的適格性×実値比較を分離して照合。 | C2、C9、C30 |
+| C22 式/parameter 公開 | `20.1:SR1` `20.4:SR3` `22.1:SR5` | 根拠不足。`parse.c:value`、`execute.c:gql_read_bound_parameters`/`gql_session_value`、`plan.c:resolve_result_expr`/`resolve_working_types`。入力値・NULL・要求/SET の優先→参照/書換え→全公開 descriptor/値を追う。任意構造型を必須に混ぜない。 | C5、C8、C13、C15 |
+| C23 条件式 | `20.7:SR1` `20.7:SR5` `20.7:GR2` | 根拠不足。`plan.c:resolve_result_expr`/`resolve_strict_choice` と式評価。必須 CASE/COALESCE/NULLIF の候補・選択/未選択・NULL・nested・型/値/診断を照合。異尺度の期待型は C30 待ち。 | C8–C10、C13、C15、C30 |
+| C24 集約 | `20.9:SR6` `20.9:SR8` `20.9:GR3` `20.9:GR5` | 根拠不足。`plan.c:resolve_result_expr`/`emit_result_operand` と `property.c:eval_program_unit_set`。必須 aggregate×引数型×行 occurrence×NULL/ALL/DISTINCT×中間範囲/子経路で型・値・warning 回数/順序・例外を対応付ける。任意 GROUP/終端 sort は分離。 | C8、C13、C15、C19 |
+| C25 算術 | `20.21:SR1` `20.21:SR2` `20.21:SR3` `20.21:GR5` | 根拠不足。`plan.c` の型解決と `property.c` の算術評価。必須演算子×型×尺度/丸め×有効範囲×到達/未到達を対応付け、値・宣言型・診断を独立照合。任意非有限値経路は分離。 | C9、C13、C23 |
+| C26 NULL長 | `20.24:SR1` | 規格解釈と根拠不足。`plan.c` の LEFT/RIGHT 型解決・実行。実際の長さ NULL における宣言型について §4.17.3 D6・§4.17.4.3・§20.24 SR1/GR1(c) を整合させてから期待 descriptor と値を照合。 | C12、C15 |
+| C27 COUNT型 | `21.2:SR67` | 適用範囲と根拠不足。`plan.c` の operand/context 型解決。ID085 と SR67 の適用範囲を裸/括弧付き NULL・typed NULL・ALL/DISTINCT・位置別に確定して照合。 | C15、C24 |
+| C28 生成名 | `21.3:SR22` `21.3:SR23` | 根拠不足。生成候補/正準化・予約語と公開名の占有、producer slot→`resolvedSlots`→role schedule→scope/collision の実 C 接続。別担当の文書候補 `14b9b1ee0932f034b609fb4d1354a5bdd9e58abd` は path 位置 trace と、`bind_edge` が既存 named edge の either-direction で orientation 不在時に追加する**位置 ordinal ではない**匿名 binding を区別する。当該候補は本ブランチ未統合。実 collector→`GenerationInput.jobs`/`resolvedSlots`、NULL 名 binding と `InternalRole.anonymous` の1対1、alternative コピーの producer 対応、scope/namespace/寿命、整数/rendering、collision list 完全性は未証明。既存 Lean 定理は任意 rows が前提。匿名 path slot event の接続は別担当の範囲で重複しない。 | C16。別担当のイベント接続、残る独立した名前/衝突条件 |
+| C29 値の同一性 | `22.11:GR2` `22.12:GR2` | 根拠不足。`plan.c` の投影・値 transfer と比較/DISTINCT。GR2(22.11) は composite transfer・projected JSON の numeric family の identity 保持、GR2(22.12) は一般 dynamic layout/constructed comparison の適格性・例外順・同値代表を別々に閉じる。 | C2、C8、C19、C21 |
+| C30 型関係 | `22.13:SR2` `22.18:SR2` `22.19:SR4` `22.20:SR5` `22.20:SR6` | 規格解釈と根拠不足。`types.c`、`static_type_summary.h:summarize_static_types`、`plan.c` の型解決。§22.13 と最初の MATCH、動的枝の異なる正確数宣言尺度と §20.7/§18.9 の適用を先に確定し、共通型/代入可能性・component・cycle・冪等性と全必須 caller を照合。任意機能側の規則を無条件に必須扱いしない。 | C8、C9、C13 |
+| C31 診断 | `23.1:22003` `23.1:22G03` `23.1:22G04` `23.1:42000` | 根拠不足。`plan.c`/`property.c` の失敗点→`status.c`/request context→SQL/client。必須の変換・比較・代入・join・host 委譲ごとに到達条件、code/detail、優先順位を対応付ける。optional の scalar-term ORDER BY や NaN だけの再現は必須不適合に数えない。 | C4、C9、C10、C20、C21、C25 |
+| C32 全体主張 | `24.2:model` `24.2:semantics` | 根拠不足。単一 C 関数ではなく model/semantics の全必須入口→実行/公開。前提規則の閉鎖後も各主張自体を独立にレビューし両 server の証拠と結ぶ。 | C1–C31。互いの前提は重複する |
+| C33 Unicode環境 | `24.2:2.version` `24.2:2.UTS10` `24.2:2.UAX15` `24.2:2.UAX31` | **Bookworm 未検証**。server/ICU version と同期 corpus、`property.c` の UCA、`test/unicode/normalization.py`、`parse.c` lexer/`unicode_xid*.h` を別々に検証。通常 Bookworm で対応版を揃えて証跡を得るか、対象構成の方針を判断する必要がある。後者が許されるかは未確定で、要件や分母を変更しない。同期環境の成功を通常 Bookworm の成功へ転記しない。任意 UCA search は混ぜない。 | 構成選択と一致した入力・両 server の corpus |
+
+**集計と重複:** `prerequisites.csv` の部分は model 57、semantics 123、共通57、
+semantics のみ66、どちらにも入らない2（C32 の主張そのもの）。57+123 を足さず
+123+2=125。C33 の4件は部分とは別。§24.2 は前提がすべて閉じても主張自体の
+独立レビューが必要で、`conformance_percent` は未確定のまま。
+表の未割当IDはなし。ただし、**上記129 IDすべて**の必要分岐・証拠が網羅済みではない。
+特に producer の identity 割当点（`4.3.1:D1` `4.3.1:D2` `4.3.3:D1`）、
+検査間の全 caller（`4.7.3:L1.4`）、適用条件の完全な一覧
+（`5.3.1:D6` `5.3.2.3:D4` `5.3.2.4:D4` `5.3.2.6:D1` `5.3.4:D2`）、
+生成名の実 collector（`21.3:SR22` `21.3:SR23`）は具体的な接続が未特定。
+依存欄は証拠を共有する先行・照合関係であり、条文間の形式的含意を断定するものではない。
+P1 判定には C32 の両包括主張と対象構成の C33 を含む全必須規則の閉鎖が必要。
+
+**着手順:** 規格判断待ちなしに着手できるのは C16 の必須 production/親 site の未訪問接続、
+C8/C14 の必須 constructor→site→consumer 対応、C31 の必須到達診断の発生点→配送接続。
+各群は不明な caller・規則条件を明記して完了判定まで追う。C28 の匿名 path slot は別担当へ委譲済み。
+C3/C20/C30 の MATCH 比較・異尺度、C26 の NULL 長、C27 の ID085 適用範囲、
+C33 の通常 Bookworm を対応対象とするかは未解決の仕様/構成判断であり、観測だけで前提を決めない。
+依存は反復計算が必要な相互照合も含み、循環する仕様を仮定しない。まず C8 の共通台帳を固定し、
+C9/C10/C12/C13/C14/C15 の各判定を独立に埋めて突き合わせる。
+本表はコード変更・判定昇格・新しい4構成検証を伴わず、P1・1.0.2 は未完。
+
+## 前回の再開基準（2026-12-23、session parameter テスト helper 修正）
 
 テスト helper と回帰の基準は `9096b28c1bfcc4e0b0440b2f0783411daac9e112`。
 実行コアと台帳の判定は変更していない。従来の4構成の検証結果は
