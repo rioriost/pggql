@@ -1,6 +1,44 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C1 host transaction class と pin（2026-12-23）
+## 現在の再開点：C9 動的 scalar 候補の限定観測（2026-12-23）
+
+C9 担当は共通基準・最終とも `859712657357774a10d3d1403f128dbd137a629b`、
+clean、新規 commit・製品差分なしと報告した。中央の C1 後続
+`26cb5cd4bb48d4d4f891a5fb5a9370cb0d906c09` を保持し、履歴の再適用はしない。
+C1/C9 とも製品挙動・共通 verdict は不変。以下の runtime は C9 担当の実行に
+帰属し、中央では再実行していない。
+
+必須 ambient MATCH/RETURN の open property を使う81 scalar witnesses のうち、
+PG18.7/19.0 Bookworm とも69成功（返却値が resolved heading の宣言型に
+membership=true）、12は選択 BOOL/STRING operand の期待 `22G03`。
+両版の `(value, scale, state, membership)` は一致。別に population/membership
+5対照、整数端点 consumer 4、predicate consumer 4が成功。CASE 重複枝・
+2行・空入力・欠落 property も調査した。観測した例は `7.000→INT32`、
+`2147483648.000` と INT64 最大→INT64、`7.250`/`0.0001` と範囲外→
+general numeric、`7e0→FLOAT`。raw EXACT の program replay では
+`cure=1/scale=3→選択→cure=0` を観測したが、program-sign の実到達は
+未確認で SQL 側と分ける。
+
+観測用の scratch ambient graph 付き membership helper と NOTICE 計測は撤去済み。
+各 PG の撤去後 regression
+`make -s -f Makefile.pgxs installcheck REGRESS="query_type_resolution query_binding_tables" ISOLATION= TAP_TESTS=`
+は2/2成功。81入力個別の完全 fixture と観測実験コマンドはまだ報告されておらず、
+これらの観測が永続 fixture として再実行可能とは主張しない。Cor.1 原文の
+直接確認は C1/C9 とも今回未実施。担当による §22.10 の list truncation
+`2202F` に関する限定判断を scalar 候補修正の証拠としない。
+
+未接続は全 supported precision/scale/長さ/参照制約を生成し membership で
+絞る一般 CANDTSET source、INT32/64 外の包含型・境界同順位、必須複数 overlap/
+reference 候補の一般 minimality/ambiguity consumer、program-sign、legacy JSONB・
+多列/参照/全中間 table 行、dynamic source/target union 双方向 assignability。
+`gql_order_types` 順序・`gql_types_compatible`・`gql_store_candidate` を
+値 membership や包含そのものと同一視しない。
+`4.12.6:D1/D2` `4.13.3:D2` `4.14.1:D3` `4.14.3:D8` と C9 は partial。
+次の限定対象は `form_projected_tuple` 公開境界で必須 carrier 一種類の値と
+descriptor の membership 保存。coordinator が C9 担当へ継続依頼済みで、
+その結果と81 witness の詳細照会は未着。重複調査せず結果を統合する。
+
+## 前回の再開点：C1 host transaction class と pin（2026-12-23）
 
 基準 `859712657357774a10d3d1403f128dbd137a629b` から、既存の
 `test/client.c` と `test/t/005_client.pl` に固定 snapshot と prepared decision の
@@ -844,7 +882,7 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 | C6 context | `4.8.1:D2` `4.8.2:L2.1` `4.8.2:L2.2` `4.8.2:L2.3` `4.8.2:D4` `4.8.2:D9` `4.8.2:D10` | 根拠不足。`plan.c:plan_nested_initial_batches`/`emit_fixed_match_chain` と `request_context.h:gql_push_evaluation`/`gql_pop_frame`。親→子→復帰で record/table、名前、型、値、warning を inlined/outlined/custom scan 別に照合。全 occurrence の対応は未証明。 | C2、C5、C8 |
 | C7 状態配送 | `4.9.2:D5` | 根拠不足。`status.c:gql_status_description`、`request_context.h:gql_keep_first_warning`/`gql_complete_request`、`request_dispatch.h`、`execute.c:report_request_completion`、client adapter。nested request・host error・warning と completion の配送順/内容を接続。 | C31 |
 | C8 site/候補共通基盤 | `4.12.1:D1` `4.12.1:D3` `4.12.1:D4` `4.12.1:D5` `4.12.3:D1` | 根拠不足。冒頭の26必須 scalar kind/部品→解決→`projection.output`/`composite.result`→SQL/compiled/hybrid/staged consumer を固定。残件は `emit_scalar_cast`/`emit_scalar_frame_result`/`form_projected_tuple` の descriptor と値の保存関係、共有 EXISTS の guard 別 child site、既存 membership helper の対象外 carrier。型の順序/互換/変換候補を外延等価・包含と混同せず、他群の規範条件と照合する。 | C5 |
-| C9 membership/選択 | `4.12.6:D1` `4.12.6:D2` `4.13.3:D2` `4.14.1:D3` `4.14.3:D8` | 根拠不足。`types.c:gql_type_precedence`、`property.c:exact_numeric_candidate` と `plan.c` の型/tag 解決。全必須候補源・型/tag・包含/重複・順位・選択・中間行 membership を対応付ける。 | C8 |
+| C9 membership/選択 | `4.12.6:D1` `4.12.6:D2` `4.13.3:D2` `4.14.1:D3` `4.14.3:D8` | 上記の81 open-property scalar witnessと consumer 対照は担当の限定観測。一般 CANDTSET・全候補重複と minimality/ambiguity・program-sign・多列/参照/中間行・union 双方向 assignment は未接続。順序/互換/格納候補と値 membership/包含は別。5 IDは partial。 | C8 |
 | C10 repair | `4.14.4.1:D1` `4.14.4.1:D2` `4.14.4.2:D1` `4.14.4.2:L1.1` `4.14.4.2:L1.2` `4.14.4.2:L1.3` `4.14.4.2:L1.4` `4.14.4.2:L1.6` `4.14.4.2:L1.8` `4.14.4.3:D1` `4.14.4.3:L1.1` `4.14.4.3:L1.3` `4.14.4.3:L1.4` `4.14.4.3:L1.6` | 根拠不足。`plan.c:resolve_strict_choice`、`property.c:exact_numeric_candidate` と operand/frame の各 consumer。候補生成・静的拒否・動的選択・単回評価・NULL/未選択・ゼロ候補・到達失敗と診断を分けて追う。§4.14.4.2 と .3 の束縛範囲を混同しない。 | C8、C9、C13 |
 | C11 record変換 | `4.15.4:D13` `4.15.4:D16` `4.15.4:D23` `4.15.4:D24` | 根拠不足。`plan.c:gql_combined_fields` と layout/rename/sort の consumer。field 名・順序・再帰型・変更前後の比較/代入を各変換に対応付ける。NEXT は任意として別記。 | C8、C9 |
 | C12 assignment | `4.17.3:D3` `4.17.3:D4` `4.17.3:D5` `4.17.3:D6` `4.17.3:D7` | 根拠不足。`plan.c` の tag/型と `types.c:gql_type_precedence`、`property.c:exact_numeric_candidate`。source×destination×NULL×candidate 順位について保存/変換/拒否と理由を全必須 assignment site に接続。 | C8、C9、C13 |
