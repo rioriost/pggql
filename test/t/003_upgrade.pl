@@ -238,29 +238,55 @@ is($node->safe_psql('postgres', q{
     EXCEPTION WHEN OTHERS THEN
         RETURN SQLSTATE;
     END $$;
-    CREATE FUNCTION pg_temp.old_count_status() RETURNS text LANGUAGE plpgsql AS $$
+    CREATE FUNCTION pg_temp.old_count_status(choice_kind text DEFAULT NULL) RETURNS text LANGUAGE plpgsql AS $$
     DECLARE
         product text := '((1/3)' || repeat('*(1/3)',16) || ')';
         result bigint;
     BEGIN
+        product := CASE choice_kind
+            WHEN 'coalesce' THEN 'COALESCE('||product||','||product||')'
+            WHEN 'case' THEN '(CASE WHEN TRUE THEN '||product||' ELSE '||product||' END)'
+            WHEN 'nullif' THEN 'NULLIF('||product||','||product||')'
+            WHEN 'nullif_keep' THEN 'NULLIF('||product||',('||product||'-'||product||'))'
+            ELSE product END;
         SELECT v INTO result FROM gql.request(
             'MATCH (:CountRow) RETURN COUNT(DISTINCT '||product||') AS v') AS t(v bigint);
         RETURN result::text;
     EXCEPTION WHEN numeric_value_out_of_range THEN
         RETURN SQLSTATE;
     END $$;
+    CREATE FUNCTION pg_temp.check_choice_counts(expected text[]) RETURNS void LANGUAGE plpgsql AS $$
+    BEGIN
+        ASSERT ARRAY[pg_temp.old_count_status('coalesce'),pg_temp.old_count_status('case'),
+            pg_temp.old_count_status('nullif'),pg_temp.old_count_status('nullif_keep')]=expected;
+    END $$;
+    BEGIN;
+    ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_divide(bytea,bytea);
+    DROP FUNCTION gql._wide_exact_divide(bytea,bytea);
+    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','0','1']); END $$;
+    CREATE FUNCTION gql._wide_exact_divide(bytea,bytea) RETURNS bytea
+        LANGUAGE sql AS 'SELECT NULL::bytea';
+    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','0','1']); END $$;
+    ROLLBACK;
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
     DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
+    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','0','22003']); END $$;
     SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(true),
            pg_temp.old_wide_status(true,true),pg_temp.old_wide_status(true,false,true),
            pg_temp.old_wide_status(false,false,false,true),pg_temp.old_wide_status(false,false,false,false,true),
            pg_temp.old_wide_status(false,false,false,false,false,true);
     CREATE FUNCTION gql._wide_exact_add(bytea,bytea,boolean) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
+    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','0','22003']); END $$;
     SELECT pg_temp.old_wide_status(true,true),pg_temp.old_wide_status(false,false,false,true),
            pg_temp.old_wide_status(false,false,false,false,true),pg_temp.old_wide_status(false,false,false,false,false,true);
     DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
+    DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
+    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','22003','22003']); END $$;
+    CREATE FUNCTION gql._wide_exact_compare(bytea,bytea) RETURNS integer
+        LANGUAGE sql AS 'SELECT 0';
+    DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','22003','22003']); END $$;
     DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(true),
            pg_temp.old_wide_status(false,false,true),pg_temp.old_wide_status(false,false,false,true),
@@ -271,6 +297,9 @@ is($node->safe_psql('postgres', q{
     DROP FUNCTION gql._wide_exact_from_numeric(numeric);
     DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     DROP FUNCTION gql._wide_exact_to_numeric(bytea);
+    DO $$ BEGIN
+        PERFORM pg_temp.check_choice_counts(ARRAY['22003','22003','22003','22003']);
+    END $$;
     SELECT pg_temp.old_wide_status(),
            (SELECT v FROM gql.request('RETURN 6*7 AS v') AS t(v numeric)),
            pg_temp.old_wide_status(false,false,true),pg_temp.old_wide_status(false,false,false,true),
@@ -282,6 +311,9 @@ is($node->safe_psql('postgres', q{
         LANGUAGE sql AS 'SELECT NULL::bytea';
     CREATE FUNCTION gql._wide_exact_to_numeric(bytea) RETURNS numeric
         LANGUAGE sql AS 'SELECT 0::numeric';
+    DO $$ BEGIN
+        PERFORM pg_temp.check_choice_counts(ARRAY['22003','22003','22003','22003']);
+    END $$;
     SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(false,false,true),
            pg_temp.old_wide_status(false,false,false,true),pg_temp.old_wide_status(false,false,false,false,true),
            pg_temp.old_wide_status(false,false,false,false,false,true),pg_temp.old_count_status();

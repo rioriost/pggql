@@ -8180,6 +8180,96 @@ BEGIN
     END;
 END $wide_exact_unit_count$;
 
+DO $wide_exact_choice_count$
+DECLARE
+    p text;
+    bad text;
+    choice text;
+    q text;
+    details text;
+    actual bigint[];
+    item record;
+    quantifier text;
+BEGIN
+    FOR factors IN 16..17 LOOP
+        p := '((1/3)'||repeat('*(1/3)',factors-1)||')';
+        bad := '((1/0)'||repeat('*(1/3)',factors-1)||')';
+        FOR item IN SELECT * FROM (VALUES
+            ('WideCountOne',ARRAY[1]::bigint[]),
+            ('WideCountMany',ARRAY[1,1]::bigint[]),
+            ('WideCountEmpty',ARRAY[]::bigint[])
+        ) AS cases(label,expected) LOOP
+            FOREACH choice IN ARRAY ARRAY[
+                'COALESCE('||p||','||p||')',
+                '(CASE WHEN TRUE THEN '||p||' ELSE '||p||' END)',
+                '(CASE WHEN FALSE THEN '||p||' ELSE '||p||' END)',
+                'NULLIF('||p||',('||p||'-'||p||'))',
+                'COALESCE('||p||','||bad||')',
+                '(CASE WHEN n IS NULL THEN '||bad||' ELSE '||p||' END)',
+                '(CASE WHEN n IS NOT NULL THEN '||p||' ELSE '||bad||' END)'
+            ] LOOP
+                FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                    q := 'MATCH (n:'||item.label||') RETURN COUNT('||quantifier||choice||') AS v';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                        NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+                    ASSERT pg_temp.aggregate_site('USE type_resolution '||q,'INT64',false),q;
+                    SELECT coalesce(array_agg(v ORDER BY v),ARRAY[]::bigint[]) INTO actual
+                        FROM gql.request(q) AS t(v bigint);
+                    ASSERT actual=item.expected,q;
+                END LOOP;
+            END LOOP;
+            FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                q := 'MATCH (:'||item.label||') RETURN COUNT('||quantifier||
+                    'NULLIF('||p||','||p||')) AS v';
+                SELECT coalesce(array_agg(v ORDER BY v),ARRAY[]::bigint[]) INTO actual
+                    FROM gql.request(q) AS t(v bigint);
+                ASSERT actual=array_fill(0::bigint,ARRAY[cardinality(item.expected)]),q;
+                q := 'MATCH (n:'||item.label||') RETURN COUNT('||quantifier||
+                    '(CASE WHEN n IS NOT NULL THEN '||bad||' ELSE '||p||' END)) AS v';
+                BEGIN
+                    PERFORM FROM gql.request(q) AS t(v bigint);
+                    ASSERT cardinality(item.expected)=0,q;
+                EXCEPTION WHEN division_by_zero THEN
+                    GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                    ASSERT cardinality(item.expected)>0 AND
+                        details='Status: error: data exception - division by zero',q;
+                END;
+            END LOOP;
+        END LOOP;
+        choice := 'COALESCE('||p||','||p||')';
+        q := 'MATCH (:WideCountOne) RETURN ('||choice||')>0 AS v';
+        ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)),q;
+        q := 'MATCH (:WideCountOne) RETURN '||choice||' AS v';
+        IF factors=16 THEN
+            ASSERT (SELECT v>0 AND scale(v)=16000 FROM gql.request(q) AS t(v numeric)),q;
+        ELSE
+            BEGIN
+                PERFORM FROM gql.request(q) AS t(v numeric);
+                RAISE EXCEPTION 'expected SQL numeric choice output range error';
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                ASSERT details='Status: error: data exception - numeric value out of range',details;
+            END;
+        END IF;
+    END LOOP;
+    BEGIN
+        PERFORM FROM gql.request('MATCH (:WideCountEmpty) RETURN COUNT(CASE WHEN 1 THEN '||
+            p||' ELSE '||p||' END) AS v') AS t(v bigint);
+        RAISE EXCEPTION 'expected static CASE condition error on empty input';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM='GQL Boolean expressions require Boolean operands';
+    END;
+    choice := '(('||p||'/('||p||'*1'||repeat('0',1001)||'))*'||p||')';
+    BEGIN
+        PERFORM FROM gql.request('MATCH (:WideCountOne) RETURN COUNT(COALESCE('||
+            choice||','||choice||')) AS v') AS t(v bigint);
+        RAISE EXCEPTION 'expected choice operand range error';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+        ASSERT details='Status: error: data exception - numeric value out of range',details;
+    END;
+END $wide_exact_choice_count$;
+
 DO $wide_exact_unit_count_composition$
 DECLARE
     p constant text := '((1/3)'||repeat('*(1/3)',16)||')';

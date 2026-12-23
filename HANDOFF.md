@@ -1,5 +1,63 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：直接 closed choice の unit COUNT（2026-12-24）
+
+出発点は clean `c0776668eae42d7ffb8f28690defee4042152b95`。
+その直接子、保護 ref `refs/copilot/candidates/unit-wide-choice-count-bef73` の
+`02e22254e9d07bea9545236151b63179f27bb291` の4ファイル net をそのまま採用した。
+binary diff SHA-256 は
+`1f5e7d670c87a6fa4baf570862b606397cb62b36dda08e1c773445488deea5b1`。
+HANDOFF 追記前の中央検証 tree は候補 tree と完全一致する
+`2db670a873374be6067c225c82b50d8e3f32d656`。
+候補作者による基準側の失敗と対象 SQL/TAP 実測は候補側の別証拠であり、
+ここでは新たに中央で実行した次の stock 全回帰と区別する。
+
+既存 unit COUNT の直接 operand として、資格を満たす closed choice の NULL 判定を
+private 表現で行う。NULLIF は両側 exact decimal の尺度一致も要求する。
+既存 arithmetic の gate、choice+0/division、COUNT(*)、一般 GROUP/複数行 DISTINCT、
+異尺度/open、sort/replay/mutation を拡張しない。既存
+`emit_result_expr`/`emit_result_operand` は親と byte 一致し、unit DISTINCT の
+`unit_distinct_sublink`・`OFFSET 0`・argument と ORDER BY の同じ
+`set_unit.val` 参照を保持する。これを全 route の動的な単回評価の証明とはしない。
+
+同じ凍結入力を専用 guest 各6GiB/2CPU、PG18 → PG19 の順で実行し、初回から
+両版とも SQL 48/48・isolation 23/23・TAP 5ファイル226/226成功。
+実版は PostgreSQL 18.7 `Debian 18.7-1.pgdg12+5` と19.0
+`Debian 19.0-2.pgdg12+1`、通常 Bookworm。実行コマンドは以下（`major` は
+18,19を順に指定、`W` は今回専用 `$TMPDIR` 内 mktemp directory、終了後削除）。
+
+```sh
+TMPDIR="$W" TEST_BASE_IMAGE="pggql-q196-resume:$major-bookworm" MEMORY=6g CPUS=2 \
+  sh tools/run-container-test.sh sh -ec \
+  'pg_config --version; make -s -f Makefile.pgxs installcheck' > "$W/pg$major-full.log" 2>&1
+TMPDIR="$W" python3 -B test/check_conformance.py > "$W/static.log" 2>&1
+```
+
+static は41/41成功。完全ログを `tools/iso_coverage.py:check_log` で各76 named
+cases の名前・順序・件数と skip なしを照合し、実226を1〜225の各総数へ変えた
+対照を全て拒否。完全ログ SHA-256 は PG18
+`b46cca8cab086862e708030b65345f96ebb4df378f51e08002b04c16d9263572`、
+PG19 `4311ad8ee0249ff0e9b5038123420d88756355d362c44b5ad9f28f4610c34a9c`。
+
+採用候補の SQL 回帰は16/17因子・通常/ALL/DISTINCT の直接 COALESCE、
+searched CASE、NULLIF、one/many/empty、非選択枝と到達 `22012`、静的 `42000`、
+非ゼロ numeric 公開と operand の `22003` を確認する。004 は NULL warning 01G11
+と対応 DETAIL を各18件厳密に照合し、003 は helper 欠落/無所有の対照を保持する。
+既存 unit COUNT・choice+0・division 回帰は同じ全 suite に含まれる。
+product/test fingerprint は
+`bd5991739ff636430128bb13384949badc83d6e9c51a486310664b1c7468234e`、
+review fingerprint は親と同じ
+`18864a8481b7ec8cdbea16855f9e06f508cf64416ddb88faed2ceb4f01897582`。
+
+別帰属の C16 境界：固定10 ID 359/361/362/363/368/369/370/371/373/377 について、
+コーディネーターの許諾済2024+Cor.1照合と、syntax 担当の補正XML逆親/C parser
+照合では、選択 profile に非再帰の mandatory written 入口はない。
+§19.6 CR1 は simple CASE 内も GA06、373 の signed/unsigned は別根拠で、
+暗黙の型意味論は別問題。中央の新規 runtime witness や scope/verdict の変更はない。
+固定298/249/327/78/1072・§5.2 partial を動かさない。
+同期2構成・Unicode corpus・別件 MIN/MAX は未実行/未採用。C33/P2/P3 は変更せず、
+通常 Bookworm の4件 unverified と P1 未完を維持する。
+
 ## 再開点追記：単位 RETURN の wide exact COUNT（2026-12-24）
 
 出発点は clean `18d097676757159378ccaafc03ebae9bfde07886`。

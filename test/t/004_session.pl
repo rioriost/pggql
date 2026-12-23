@@ -487,9 +487,9 @@ my ($count_rc, $count_out, $count_err) = $node->psql('postgres', $owner . q{
         q text;
     BEGIN
         FOREACH label IN ARRAY ARRAY['One','Many','Empty'] LOOP
-            q := 'MATCH (:'||label||') RETURN COUNT(NULLIF('||p||','||p||')) AS v';
-            PERFORM FROM gql.request(q) AS t(v bigint);
             FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                q := 'MATCH (:'||label||') RETURN COUNT('||quantifier||'NULLIF('||p||','||p||')) AS v';
+                PERFORM FROM gql.request(q) AS t(v bigint);
                 q := 'MATCH (:'||label||') RETURN COUNT('||quantifier||'('||p||'*NULL)) AS v';
                 PERFORM FROM gql.request(q) AS t(v bigint);
             END LOOP;
@@ -499,9 +499,9 @@ my ($count_rc, $count_out, $count_err) = $node->psql('postgres', $owner . q{
 is($count_rc, 0, 'wide unit COUNT null elimination succeeds') or diag($count_err);
 my @count_warnings = ($count_err =~ /WARNING:\s+01G11: null value eliminated in GQL set function/g);
 my @count_details = ($count_err =~ /DETAIL:\s+Status: warn: null value eliminated in set function/g);
-is(scalar @count_warnings, 12, 'each NULL operand emits one warning per binding')
+is(scalar @count_warnings, 18, 'each NULL operand emits one warning per binding')
     or diag($count_err);
-is(scalar @count_details, 12, 'each NULL warning retains its request detail')
+is(scalar @count_details, 18, 'each NULL warning retains its request detail')
     or diag($count_err);
 
 $node->stop;

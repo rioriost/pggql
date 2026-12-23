@@ -39217,10 +39217,24 @@ can_emit_unit_wide_count(const GqlExpr *expr, const char *table_row)
 	GqlScalarSource source = {.row_inputs = "i.c1", .table_row = table_row,
 		.has_framed_inputs = expr->has_framed_inputs};
 
-	return expr->row_scalar && expr->kind == GQL_EXPR_COMPOUND && expr->compound &&
-		expr->type == NUMERICOID && expr->wide_result_sql == NULL &&
-		expr->scalar_program == NULL && !expr->constructor_row_sensitive &&
-		wide_exact_helpers_available() && wide_exact_arithmetic(expr->compound, &source);
+	if (!expr->row_scalar || expr->kind != GQL_EXPR_COMPOUND || !expr->compound ||
+		expr->wide_result_sql != NULL || expr->scalar_program != NULL ||
+		expr->constructor_row_sensitive || !wide_exact_helpers_available())
+		return false;
+	if (expr->type == NUMERICOID)
+		return wide_exact_arithmetic(expr->compound, &source);
+	if (expr->type != JSONBOID || !wide_exact_choice(expr->compound, &source))
+		return false;
+	if (expr->compound->kind == GQL_SCALAR_NULLIF)
+	{
+		GqlNumericDescriptor left;
+		GqlNumericDescriptor right;
+
+		return gql_numeric_descriptor(expression_descriptor(expr->compound->left), &left) &&
+			gql_numeric_descriptor(expression_descriptor(expr->compound->right), &right) &&
+			left.radix == 10 && right.radix == 10 && left.scale == right.scale;
+	}
+	return true;
 }
 
 static void
@@ -39233,7 +39247,7 @@ emit_unit_wide_count(StringInfo sql, const GqlExpr *expr, const char *input,
 	/* A unit table has one value, so DISTINCT needs only its NULLness.
 	 * Evaluate the wide value before mapping it to a JSONB presence marker. */
 	appendStringInfoString(sql, "(CASE WHEN ");
-	emit_wide_exact_arithmetic(sql, expr->compound, &source, true);
+	emit_wide_exact_comparison_operand(sql, expr->compound, &source, true);
 	appendStringInfoString(sql, " IS NULL THEN NULL::pg_catalog.jsonb ELSE 'true'::pg_catalog.jsonb END)");
 }
 
