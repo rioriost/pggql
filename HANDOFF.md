@@ -1,5 +1,54 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C23 choice を算術 primary に保持（2026-12-24）
+
+出発点は除算採用済み clean `2c184a6d2e31a3d1df78aafabfdf035fff5acc7e`。
+候補 `7f2c1091f17e2dbbe8759a27d83572d29061d276` の直接親
+`cfec9d30d04ff8b7fda28a4b226eab45b29369b2` からの5ファイル net を統合した。
+候補 patch SHA-256 は
+`f4a74eb648aff2db7e1f45f56094c8e24ded3052a2ae7da80f03e9507c52969f`。
+候補の実行結果を中央に転記せず、以下は中央統合入力の新たな実測。
+HANDOFF 追記前の検証 tree は
+`07db0a1d7f5e4c8073798e9eb163d4fb3fcaf97b`。
+
+既存資格を満たした closed choice を独立 primary として選択・guard の処理に委ね、
+外側へ `has_wide` を伝播し、内部 operator の依存は無条件に伝播させない。
+除算の `needs_division`、狭い無括弧 `1/3` の旧 alpha 互換、加減算の第3引数、
+単項符号、C19 と C23 を保持する。既存 sign/choice/division の各 DO と候補の
+choice-primary DO は各出典と byte 一致し、従来の division TAP を置き換えていない。
+英日 documentation 2ファイルは候補と一致。統合固有の cross-feature 回帰を
+既存 SQL と TAP に追加し、TAP assertion 数は223のまま。
+
+同一統合入力の stock Bookworm PG18.7/19.0 でそれぞれ
+`make -s -f Makefile.pgxs installcheck` を実行し、初回から両版とも SQL 48/48・
+isolation 23/23・TAP 5ファイル223/223に成功。完全ログを
+`tools/iso_coverage.py:check_log` で各76 named cases の名前・順序・件数と
+skip なしで照合し、実223を旧222/219へ変えた対照は拒否。
+完全ログ SHA-256 は PG18
+`3edbaa9d738a08a473dfefafbb5f688582424243a95d8340f66ea1540e3d4fba`、
+PG19 `c456b67c9a8445a0f72368fb5d6a5ca350b7579eac9a571c544ad222bcc47b9c`。
+同じ入力の `python3 -B test/check_conformance.py` も41/41成功。
+
+17因子 P について、両形式の flag が空の
+`COALESCE(P,P)/P` と `P/COALESCE(P,P)` は nullable
+`DECIMAL(132072,1000)` の値1/scale1000、
+`NULLIF(P,P)/0` は同宣言の NULL、
+choice が出す真のゼロ除数は `22012` と対応 DETAIL を確認。
+候補 regression は16/17因子、COALESCE(P,P)×R の独立係数・scale16383、
+非ゼロ numeric 公開 `22003`、未選択/到達の診断を検査する。
+旧 alpha の division helper だけを欠落または無所有にした TAP 対照でも、
+括弧付き・狭い無括弧 `1/3` 起点の wide choice `+0` と late scaling は成功し、
+独立係数の値・scale16383に一致、choice→除算は従来経路の `22003` へ戻る。
+fresh と正式 GA upgrade の対照も維持する。flag 空のみで必須性を判断しない。
+
+product/test fingerprint は
+`72821cc9ba29a8640d78772a7089059ee94c42ddd1e1eb78293e05385cb44151`、
+review fingerprint は
+`5a2e57312d8fb30ae786e479fa376b70ec1018437e2862b864ca95c3bc6f2a47`。
+同期を含む4構成 matrix・Unicode corpus は未実行で、別 snapshot/profile の
+証拠を転用しない。C33/P2/P3/verdict は変更せず、
+通常 Bookworm の4件 unverified と P1 未完を維持する。
+
 ## 再開点追記：C25 wide exact 除算の合算採用（2026-12-24）
 
 出発点は C23 採用済み clean `cfec9d30d04ff8b7fda28a4b226eab45b29369b2`。

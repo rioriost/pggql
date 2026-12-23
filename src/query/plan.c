@@ -30188,6 +30188,10 @@ wide_exact_arithmetic_node(const GqlScalarExpr *expr, const GqlScalarSource *sou
 	return wide;
 }
 
+static bool wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source);
+static void emit_wide_exact_comparison_operand(StringInfo sql, const GqlScalarExpr *expr,
+											   const GqlScalarSource *source, bool conditional);
+
 static bool
 wide_exact_unsupported_descendant(const GqlScalarExpr *expr, const GqlScalarSource *source,
 								  bool outside_arithmetic, bool *has_wide,
@@ -30203,6 +30207,13 @@ wide_exact_unsupported_descendant(const GqlScalarExpr *expr, const GqlScalarSour
 	if (!expr)
 		return false;
 	check_stack_depth();
+	/* A qualified choice is one primary with its own selection and guards. */
+	if (!outside_arithmetic && (is_choice(expr) || expr->kind == GQL_SCALAR_NULLIF) &&
+		wide_exact_choice(expr, source))
+	{
+		*has_wide = true;
+		return false;
+	}
 	arithmetic = wide_exact_arithmetic_node(expr, source);
 	if (expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE ||
 		arithmetic_has_recursive_left(expr))
@@ -30283,7 +30294,9 @@ emit_wide_exact_body(StringInfo sql, const GqlScalarExpr *expr,
 			emit_wide_exact_body(sql, operand, source, conditional, inputs);
 		else
 		{
-			bool		nested_wide = wide_exact_arithmetic(operand, source);
+			bool		nested_wide = wide_exact_arithmetic(operand, source) ||
+				((is_choice(operand) || operand->kind == GQL_SCALAR_NULLIF) &&
+				 wide_exact_choice(operand, source));
 
 			if (nested_wide)
 			{
@@ -30291,12 +30304,12 @@ emit_wide_exact_body(StringInfo sql, const GqlScalarExpr *expr,
 
 				independent.arithmetic_inputs = NULL;
 				if (recursive_left)
-					emit_wide_exact_arithmetic(sql, operand, &independent, true);
+					emit_wide_exact_comparison_operand(sql, operand, &independent, true);
 				else
 				{
 					if (inputs->count++ != 0)
 						appendStringInfoString(&inputs->sql, ", ");
-					emit_wide_exact_arithmetic(&inputs->sql, operand, &independent, conditional);
+					emit_wide_exact_comparison_operand(&inputs->sql, operand, &independent, conditional);
 					appendStringInfo(&inputs->sql, " AS p%d", inputs->count);
 					appendStringInfo(sql, "numeric_primaries.p%d", inputs->count);
 				}
@@ -30342,8 +30355,6 @@ closed_exact_comparison_operand(const GqlScalarExpr *expr, const GqlScalarSource
 	return (supported_numeric_type(type) && type != FLOAT8OID) ||
 		(!OidIsValid(type) && expr->kind == GQL_SCALAR_LITERAL && !expr->value.boolean_null);
 }
-
-static bool wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source);
 
 static bool
 wide_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source)

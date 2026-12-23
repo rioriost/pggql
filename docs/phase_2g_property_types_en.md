@@ -78,7 +78,8 @@ coefficients with virtual trailing zeros and visit each result position once. Mo
 and scale. Ordinary-width signs and bounded unsigned negation keep their existing
 range checks. Closed searched `CASE` and `COALESCE` results with identical static
 exact types and scales, and the operands and result of closed exact `NULLIF`,
-retain supported wider values through selection, NULL tests, and comparison.
+retain supported wider values through selection, NULL tests, comparison, and
+as primaries of supported wider exact multiplication or binary addition/subtraction.
 `NULLIF` binds its left value once; the existing lazy selection of result arms is
 unchanged. Unequal-scale choices and general unions are not covered by this path. The SQL
 carrier holds up to 16,383 fractional digits: when a numeric result is required,
