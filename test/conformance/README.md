@@ -193,6 +193,76 @@ predicates in the same corpus.
 External lexical predicates are opaque. The correspondence between SQL
 parser decisions and leftmost derivations remains open.
 
+### Derivation audit and remaining §5.2 obligations
+
+The six fixtures contain 162 inputs (118 positive, 44 negative).
+One strict extractor supplies recognition, AST/value checks and runtime
+evidence checks. A malformed, duplicated or unrecognized fixture row fails
+the extraction instead of disappearing from a regular-expression subset.
+
+The expansion replay alone checks a compiled CFG against itself. A separate
+interpreter now checks each selected named expansion directly against the
+corrected XML: it flattens only synthetic CFG nodes, preserves named child
+boundaries and interprets XML choices, one-or-more repetition of the preceding
+atom, optional portions and nested groups without calling the CFG compiler.
+A regression supplies a self-consistent corrupted CFG to ensure the XML
+audit rejects the missing required group. Lexemes are audited before their
+atomic insertion into the program chart. Identifier folding and the bounded
+ASCII character predicates remain explicit external substitutions; scientific
+case equivalence and doubled-quote adjacency constraints are not new proofs of
+the corresponding prose rules.
+
+| Rule | Evidence now available | Remaining condition |
+| --- | --- | --- |
+| L1.1: selection | Every accepted fixture's selected XML alternatives; CASE, arithmetic, character and sort AST checks before planning | Every reachable mandatory alternative, including ambiguity and its concrete C parser branch |
+| L1.2: repetition | Independent XML repetition-unit checks; ordered CASE branches and COALESCE arguments, sort lists and decimal lexemes | Every reachable repetition, unbounded sizes and nullable repeated portions |
+| L1.3: optionality | Omitted/present XML-site observations; CASE ELSE, numeric signs, direction and NORMALIZE defaults in the C fixtures | Every optional arm and its interactions; no inference from an unvisited arm |
+| L1.4: groups | Direct interpretation of nested XML groups; ordered operands, grouping and nested character-function C trees | All mandatory nested groups and their C boundaries |
+| L1.5: re-expansion | Named XML child boundaries and leftmost CFG replay; C token categories/byte spans on all 162 inputs, public acceptance and existing value assertions | Complete source repertoire/tokenization, original identifier spelling in XML, complete C production trace and all derivations |
+
+All five verdicts remain **partial**. The initial grammar fixture supplies
+public acceptance decisions, not a complete C AST or a value oracle for every
+program. Literal examples compare lexical boundaries and public values but
+not the complete program AST. AST probes cover selected expression subtrees,
+not every enclosing production. Negative fixtures are individual counterexamples
+and do not establish rejection completeness. Empty feature flags do not
+discharge any of these missing conditions.
+
+To inspect every operator site, including unobserved ones, run the usual index
+command with `--derivation-report "$work/operators.csv"`, where `work` is a
+fresh `mktemp -d` directory below `$TMPDIR`. The CSV contains numeric production
+ordinals and XML child-index paths, not standard text. `parent_scope` comes from
+the current ledger; a required parent may still contain optional-feature arms.
+`sampled` means only that the expected local outcomes occurred in selected
+expansions. `partial`, `unverified` and `external` retain the missing outcomes
+or opaque constraints. These are audit states, never rule verdicts. Witness IDs
+identify the corpus, one-based row and expected validity; lexical observations
+from rejected programs can also appear. Neither this inventory nor its counts
+establish exhaustive branch coverage.
+
+In a disposable database with the candidate installed, export the actual C
+token traces and existing pre-planning AST results from the same SQL loops:
+
+```sh
+psql -Xq -v ON_ERROR_STOP=1 -v derivation_evidence="$work/pg18.csv" \
+    -f test/sql/query_binding_tables.sql
+# Repeat against PG19, writing "$work/pg19.csv".
+python3 -B test/conformance/index.py "$ISO_PDF" "$ANNEX" \
+    --derivation-report "$work/operators.csv" \
+    --runtime-evidence "$work/pg18.csv" --runtime-evidence "$work/pg19.csv" \
+    > "$work/index.csv"
+cmp "$work/index.csv" test/conformance/2024.csv
+```
+
+The export uses server-side `COPY`, so its absolute path must be writable by
+the disposable server. SQL assertions compare public values with the existing
+fixture oracles. The indexer requires all 162 runtime rows exactly once, checks
+both public acceptance and rejection, compares all C lexeme ranges with the
+independently recognized source, and compares available C shapes with the
+XML-checked fixtures. Evidence CSVs do not attest the installed library or the
+server version: record the candidate fingerprint, version and successful
+targeted regression separately. Delete the temporary directory after review.
+
 The same index check derives the English descriptions of the server
 conditions from the condition XML. Its digest is compared with the one
 used by `query_minimum/status_descriptions` on the actual C lookup. Client

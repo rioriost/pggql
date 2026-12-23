@@ -31025,18 +31025,38 @@ def visibleBindingName : Option String → Bool
   | some name => name.toList.head? != some privateMarker
 
 inductive InternalKey where
+  | table
   | yielded (serial : Nat) (original : String)
   | bound (serial : Nat) (original : String)
   | sort (index padding : Nat)
+  | select (index : Nat)
+  | capture (index : Nat)
+  | reference (index : Nat)
   | witness
 
 def InternalKey.suffix : InternalKey → String
+  | .table => "for_table"
   | .yielded n x => "yield_" ++ toString n ++ "_" ++ x
   | .bound n x => "let_" ++ toString n ++ "_" ++ x
   | .sort n p => "sort" ++ toString n ++ String.ofList (List.replicate p '_')
+  | .select n => "select" ++ toString n
+  | .capture n => "call_capture" ++ toString n
+  | .reference n => "call_reference" ++ toString n
   | .witness => "exists"
 
 def InternalKey.render (k : InternalKey) := String.ofList (privateMarker :: k.suffix.toList)
+
+def InternalKey.role : InternalKey → InternalRole
+  | .table => .leaf
+  | .yielded _ _ | .bound _ _ => .anonymous
+  | .sort _ _ => .orderKey
+  | .select _ | .capture _ | .reference _ => .operand
+  | .witness => .witness
+
+theorem internal_role_complete (k : InternalKey) :
+    k.role = .leaf ∨ k.role = .operand ∨ k.role = .graphType ∨
+      k.role = .orderKey ∨ k.role = .anonymous ∨ k.role = .witness := by
+  cases k <;> simp [InternalKey.role]
 
 theorem internal_hidden (k : InternalKey) :
     visibleBindingName (some k.render) = false := by
@@ -31448,7 +31468,7 @@ theorem scheduled_storage {g : GenerationInput} (ok : g.limits)
     {jobs : List InternalRole} (order : jobs.Perm g.jobs)
     {p : IdentifierProfile} (ascii : GeneratorAlphabet p)
     (keys : List InternalKey) (values : List α) (outer : FieldRow α)
-    (sites : keys.length = jobs.length) (arity : values.length = jobs.length) :
+    (sites : keys.map InternalKey.role = jobs) (arity : values.length = jobs.length) :
     ∃ slots : NameBatch, g.context.allocate jobs = some slots ∧ slots.map Prod.fst = jobs ∧
       slots.keys.Nodup ∧ (∀ x ∈ g.context.forbidden, String.ofList x ∉ slots.keys) ∧
       (∀ x ∈ slots.map Prod.snd, p.canonical .regular x = some x ∧
@@ -31465,7 +31485,9 @@ theorem scheduled_storage {g : GenerationInput} (ok : g.limits)
     exact ⟨candidate_regular ascii i,generated_visible i⟩
   · have len : slots.keys.length = values.length := by
       simpa [NameBatch.keys,arity] using congrArg List.length roles
-    rw [scoped_values keys values outer (sites.trans arity.symm),private_read_slots _ _ _ scope.1 len]
+    have sized : keys.length = jobs.length := by
+      rw [← sites,List.length_map]
+    rw [scoped_values keys values outer (sized.trans arity.symm),private_read_slots _ _ _ scope.1 len]
 
 /-- Erase C storage keys by their marker and semantic binders by
 their exact generated names. The two projections agree on every

@@ -8166,7 +8166,8 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH private_slots ANY');
     PERFORM gql.request('SESSION SET GRAPH private_slots');
     PERFORM gql.request('INSERT (:M {k:1}),(:M {k:2}),(:M {k:3})');
-    FOREACH suffix IN ARRAY ARRAY['sort0','sort1','exists','yield_1_z','let_1_a'] LOOP
+    FOREACH suffix IN ARRAY ARRAY['sort0','sort1','exists','yield_1_z','let_1_a',
+                                  'for_table','select0','call_capture1','call_reference1'] LOOP
         bad := chr(1)||suffix;
         dynamic_arg := ARRAY[ROW(bad,gql.pack_property_scalar(3))::gql.parameter];
         BEGIN

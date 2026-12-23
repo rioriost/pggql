@@ -321,6 +321,83 @@ request_child_outcomes(PGconn *conn, Notices *seen)
 	}
 }
 
+/* Check the first warning across sequential frames and the empty-result
+ * priority without relying on the order of independent expressions. */
+static void
+request_warning_priority(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	PGresult   *res;
+	int			eliminations = seen->eliminations;
+	int			truncations = seen->truncations;
+	int			completions = seen->completions;
+
+	res = session_request(conn, session,
+						  "SELECT n, s FROM gql.request('RETURN COUNT(NULL) AS n "
+						  "NEXT RETURN n, CAST(''test'' AS STRING(2)) AS s') AS t(n bigint, s text)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  strcmp(PQgetvalue(res, 0, 0), "0") == 0 && strcmp(PQgetvalue(res, 0, 1), "te") == 0 &&
+		  seen->eliminations == eliminations + 1 && seen->truncations == truncations + 1 &&
+		  seen->completions == completions + 1, "warning sequence lost a result or condition");
+	PQclear(res);
+	expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+
+	res = session_request(conn, session,
+						  "SELECT n FROM gql.request('RETURN CAST(''test'' AS STRING(2)) AS s "
+						  "NEXT RETURN COUNT(NULL) AS n') AS t(n bigint)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  strcmp(PQgetvalue(res, 0, 0), "0") == 0 &&
+		  seen->eliminations == eliminations + 2 && seen->truncations == truncations + 2 &&
+		  seen->completions == completions + 2, "reverse warning sequence lost a condition");
+	PQclear(res);
+	expect_session_status(session, "01004", "warn: string data, right truncation");
+
+	res = session_request(conn, session,
+						  "SELECT s FROM gql.request('ORDER BY EXISTS { RETURN COUNT(NULL) AS n } "
+						  "RETURN CAST(''test'' AS STRING(2)) AS s') AS t(s text)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  strcmp(PQgetvalue(res, 0, 0), "te") == 0 &&
+		  seen->eliminations == eliminations + 3 && seen->truncations == truncations + 3 &&
+		  seen->completions == completions + 3, "child warning did not survive its frame");
+	PQclear(res);
+	expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('ORDER BY CAST(''test'' AS STRING(2)) "
+						  "RETURN EXISTS { RETURN COUNT(NULL) AS n } AS v') AS t(v boolean)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 &&
+		  seen->eliminations == eliminations + 4 && seen->truncations == truncations + 4 &&
+		  seen->completions == completions + 4, "child warning replaced an inherited warning");
+	PQclear(res);
+	expect_session_status(session, "01004", "warn: string data, right truncation");
+
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('ORDER BY COUNT(NULL) "
+						  "RETURN TRUE AS v LIMIT 0') AS t(v boolean)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 0 &&
+		  seen->eliminations == eliminations + 5 && seen->truncations == truncations + 4 &&
+		  seen->completions == completions + 5, "empty result lost its prior warning");
+	PQclear(res);
+	expect_session_status(session, "02000", "note: no data");
+
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('ORDER BY COUNT(NULL) "
+						  "RETURN EXISTS { RETURN 1/0 AS n } AS v') AS t(v boolean)");
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
+		  PQresultErrorField(res, PG_DIAG_SQLSTATE) &&
+		  strcmp(PQresultErrorField(res, PG_DIAG_SQLSTATE), "22012") == 0 &&
+		  seen->eliminations == eliminations + 6 && seen->completions == completions + 5,
+		  "child exception did not override the prior warning");
+	PQclear(res);
+	expect_session_status(session, "22012", "error: data exception - division by zero");
+
+	res = session_request(conn, session, "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  seen->completions == completions + 6, "request after warning sequence failed");
+	PQclear(res);
+	expect_session_status(session, "00000", "note: successful completion");
+}
+
 /* §4.9.3. Test the wire order after catalog preflight has succeeded.
  * Keep the notice receiver alive for this connection's entire lifetime. */
 static void
@@ -378,6 +455,7 @@ warning_then_error(PGconn *conn)
 		  "wrong truncated value or warning completion");
 	PQclear(res);
 	request_child_outcomes(conn, &seen);
+	request_warning_priority(conn, &session, &seen);
 	PQfinish(conn);
 }
 

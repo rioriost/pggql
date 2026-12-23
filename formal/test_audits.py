@@ -943,13 +943,17 @@ class AuditTests(unittest.TestCase):
 
     def test_private_sites(self):
         query = Path(__file__).resolve().parents[1] / "src/query"
-        self.assertIn("#define ORDER_NAME", private_sources(query))
-        self.assertIn("#define CALL_REFERENCE_NAME", private_sources(query))
-        self.assertIn('#define FOR_TABLE_NAME GQL_PRIVATE_PREFIX "for_table"', private_sources(query))
+        inventory = private_sources(query)
+        self.assertIn("#define ORDER_NAME", inventory)
+        self.assertIn("#define CALL_REFERENCE_NAME", inventory)
+        self.assertIn('#define FOR_TABLE_NAME GQL_PRIVATE_PREFIX "for_table"', inventory)
+        self.assertIn("graphType:ERASED_OPEN_GRAPH_TYPE", inventory)
+        self.assertIn("operand:CALL_REFERENCE:2", inventory)
         read = Path.read_text
         for needle in ("++parser->nyield_hidden", "++id)", "gql_visible_binding_name(",
                        "list_length(plan->order_inputs)", "while (select_output_alias", "foreach_current_index(cell)",
-                       "list_length(capture->projections) + 1", '"call_reference%d"', '"for_table"'):
+                       "list_length(capture->projections) + 1", '"call_reference%d"', '"for_table"',
+                       "Leave this private name unmaterialized"):
             with patch.object(Path, "read_text", lambda p: read(p).replace(needle, "missing")):
                 with self.assertRaises(ValueError):
                     private_sources(query)

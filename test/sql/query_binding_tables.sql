@@ -3726,6 +3726,11 @@ END $group_alias_error$;
 
 -- §5.2. The licensed XML recognizer in test/conformance/index.py
 -- independently checks these whole programs, including the negatives.
+CREATE TEMP TABLE derivation_evidence (
+    corpus text, source text, valid boolean, public_accepted boolean, ast text, lexemes text,
+    PRIMARY KEY (corpus, source)
+);
+
 DO $grammar_derivation$
 DECLARE
     item record;
@@ -3794,6 +3799,8 @@ BEGIN
             PERFORM FROM gql.flag(item.src);
             ASSERT NOT FOUND OR item.src NOT LIKE 'MATCH (%',item.src;
         END IF;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted)
+            VALUES ('grammar', item.src, item.valid, ok);
     END LOOP;
     ASSERT (SELECT array_agg(ARRAY[x,y]) = ARRAY[[NULL::boolean,NULL::boolean]]
             FROM gql.request('RETURN (UNKNOWN) AS low, ((NULL)) AS later') t(x boolean,y boolean));
@@ -3866,6 +3873,8 @@ BEGIN
             ASSERT value IS NOT DISTINCT FROM item.expected, item.src;
             ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
         END IF;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted)
+            VALUES ('literal', item.src, item.valid, ok);
     END LOOP;
 END $literal_derivation$;
 
@@ -3879,6 +3888,7 @@ DECLARE
     item record;
     shape text;
     value boolean;
+    ok boolean;
 BEGIN
     FOR item IN SELECT * FROM (VALUES
         ($q$RETURN CASE WHEN FALSE THEN FALSE WHEN TRUE THEN TRUE ELSE UNKNOWN END AS v$q$, 'CASE WHEN FALSE THEN FALSE WHEN TRUE THEN TRUE ELSE UNKNOWN END', true),
@@ -3898,11 +3908,20 @@ BEGIN
             shape := NULL;
         END;
         ASSERT shape IS NOT DISTINCT FROM item.ast, item.src;
-        IF shape IS NOT NULL THEN
+        ok := true;
+        BEGIN
             SELECT v INTO STRICT value FROM gql.request(item.src) t(v boolean);
+            ASSERT item.ast IS NOT NULL, item.src;
             ASSERT value IS NOT DISTINCT FROM item.expected, item.src;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ok := false;
+            ASSERT item.ast IS NULL, item.src;
+        END;
+        IF shape IS NOT NULL THEN
             ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
         END IF;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, ast)
+            VALUES ('case', item.src, item.ast IS NOT NULL, ok, shape);
     END LOOP;
 END $case_derivation$;
 
@@ -3915,6 +3934,7 @@ DECLARE
     item record;
     shape text;
     actual numeric[];
+    ok boolean;
 BEGIN
     FOR item IN SELECT * FROM (VALUES
         ($q$RETURN 1 AS x, 2 AS y ORDER BY x$q$, 'x:ASC'),
@@ -3935,6 +3955,7 @@ BEGIN
             shape := NULL;
         END;
         ASSERT shape IS NOT DISTINCT FROM item.ast, item.src;
+        ok := true;
         IF shape IS NOT NULL THEN
             SELECT ARRAY[x, y] INTO STRICT actual FROM gql.request(item.src) t(x numeric, y numeric);
             ASSERT actual = ARRAY[1, 2]::numeric[], item.src;
@@ -3945,7 +3966,10 @@ BEGIN
                 RAISE EXCEPTION 'public request accepted invalid sort: %', item.src;
             EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
             END;
+            ok := false;
         END IF;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, ast)
+            VALUES ('sort', item.src, item.ast IS NOT NULL, ok, shape);
     END LOOP;
 END $sort_derivation$;
 
@@ -3961,6 +3985,7 @@ DECLARE
     source text;
     shape text;
     value numeric;
+    ok boolean;
 BEGIN
     FOR item IN SELECT * FROM (VALUES
         ('12+3+2', '+[+[12,3],2]', 17),
@@ -4027,15 +4052,19 @@ BEGIN
             shape := NULL;
         END;
         ASSERT shape IS NOT DISTINCT FROM item.ast, source || ' AST: ' || coalesce(shape, 'rejected');
+        ok := true;
         BEGIN
             SELECT v INTO STRICT value FROM gql.request(source) t(v numeric);
             ASSERT item.expected IS NOT NULL AND value IS NOT DISTINCT FROM item.expected, source;
         EXCEPTION WHEN SQLSTATE '42000' THEN
+            ok := false;
             ASSERT item.ast IS NULL, source;
         END;
         IF item.ast IS NOT NULL THEN
             ASSERT NOT EXISTS (SELECT FROM gql.flag(source)), source;
         END IF;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, ast)
+            VALUES ('arithmetic', source, item.ast IS NOT NULL, ok, shape);
     END LOOP;
 END $arithmetic_derivation$;
 
@@ -4049,6 +4078,7 @@ DECLARE
     item record;
     shape text;
     value text;
+    ok boolean;
 BEGIN
     FOR item IN SELECT * FROM (VALUES
         ($q$RETURN LEFT('Ab c',2) AS v$q$, $q$LEFT('Ab c',2)$q$, 'Ab', 'word:0-6 word:7-11 punctuation:11-12 single-quoted:12-18 punctuation:18-19 integer:19-20 punctuation:20-21 word:22-24 word:25-26'),
@@ -4079,17 +4109,44 @@ BEGIN
             shape := NULL;
         END;
         ASSERT shape IS NOT DISTINCT FROM item.ast, item.src || ' AST: ' || coalesce(shape, 'rejected');
+        ok := true;
         BEGIN
             SELECT v INTO STRICT value FROM gql.request(item.src) t(v text);
             ASSERT item.expected IS NOT NULL AND value IS NOT DISTINCT FROM item.expected, item.src;
         EXCEPTION WHEN SQLSTATE '42000' THEN
+            ok := false;
             ASSERT item.ast IS NULL, item.src;
         END;
         IF item.ast IS NOT NULL THEN
             ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
         END IF;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, ast)
+            VALUES ('character', item.src, item.ast IS NOT NULL, ok, shape);
     END LOOP;
 END $character_derivation$;
+
+DO $derivation_tokens$
+DECLARE
+    item record;
+    spans text;
+BEGIN
+    FOR item IN SELECT corpus, source FROM derivation_evidence LOOP
+        BEGIN
+            spans := pg_temp.literal_token_spans(item.source);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            spans := NULL;
+        END;
+        UPDATE derivation_evidence SET lexemes = spans
+            WHERE corpus = item.corpus AND source = item.source;
+    END LOOP;
+    ASSERT (SELECT count(*) = 162 FROM derivation_evidence);
+END $derivation_tokens$;
+
+\if :{?derivation_evidence}
+COPY (SELECT * FROM derivation_evidence ORDER BY corpus, source)
+    TO :'derivation_evidence' WITH CSV HEADER;
+\endif
+DROP TABLE derivation_evidence;
 
 -- §14.10 SR 4 c). RETURN aliases in compound sort keys have the same
 -- scope as bare aliases. Hidden bindings stay available without DISTINCT.

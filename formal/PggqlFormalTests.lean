@@ -4509,6 +4509,14 @@ example : visibleBindingName (some "exists") := by decide
 example : visibleBindingName (some (InternalKey.sort 7 3).render) = false := internal_hidden _
 example : visibleBindingName (some (InternalKey.yielded 1 "x").render) = false := internal_hidden _
 example : visibleBindingName (some (InternalKey.bound 1 "x").render) = false := internal_hidden _
+example : visibleBindingName (some InternalKey.table.render) = false := internal_hidden _
+example : InternalKey.table.role = .leaf := by rfl
+example : visibleBindingName (some (InternalKey.select 2).render) = false := internal_hidden _
+example : (InternalKey.select 2).role = .operand := by rfl
+example : visibleBindingName (some (InternalKey.capture 3).render) = false := internal_hidden _
+example : (InternalKey.capture 3).role = .operand := by rfl
+example : visibleBindingName (some (InternalKey.reference 3).render) = false := internal_hidden _
+example : (InternalKey.reference 3).role = .operand := by rfl
 example : visibleBindingName (some InternalKey.witness.render) = false := internal_hidden _
 example : readScopedKeys [.witness,.witness] [1,2] [] = some [1,2] :=
   scoped_values _ _ _ rfl

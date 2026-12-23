@@ -550,11 +550,12 @@ end CheckedCase
 
 
 def private_sources(query):
-    """Retain the format strings for all private names and verify their inputs."""
+    """Inventory every private-name construction and retain the tested formats."""
     header = (query / "query.h").read_text()
     labels = (query.parent / "labels.h").read_text()
     parser = (query / "parse.c").read_text()
     plan = (query / "plan.c").read_text()
+    ddl = (query / "ddl.c").read_text()
 
     def one(text, pattern):
         matches = re.findall(pattern, text, re.MULTILINE)
@@ -567,9 +568,11 @@ def private_sources(query):
         one(header, r"^static inline bool\ngql_visible_binding_name\(const char \*name\)\n\{[^{}]+\}$"),
         one(labels, r"^static inline bool\ngql_identifier_has_forbidden_chars\([^;{}]+\n\{\n[\s\S]+?^\}$"),
     ]
+    if ddl.count("fresh graph type target") != 1 or ddl.count("Leave this private name unmaterialized") != 1:
+        raise ValueError("review erased graph type generation site")
     implicit_inputs = (query / "implicit_call_inputs.h").read_text()
     if (parser.count("GQL_PRIVATE_PREFIX") != 3 or plan.count("GQL_PRIVATE_PREFIX") != 9
-            or plan.count("gql_visible_binding_name(") != 6
+            or plan.count("gql_visible_binding_name(") != 9
             or implicit_inputs.count("gql_visible_binding_name(") != 1):
         raise ValueError("review private name sites")
     # The type trace and both aggregate projection branches generate
@@ -594,6 +597,20 @@ def private_sources(query):
             ("ORDER", plan, r'name = ' + order_pattern),
             ("EXISTS", plan, r'gql_type_field\((GQL_PRIVATE_PREFIX "[a-z_]+"), gql_value_type\(GQL_TYPED_BOOL, false\)')):
         definitions.append(f"#define {tag}_NAME {one(source, pattern)}")
+    inventory = [
+        "leaf:FOR_TABLE",
+        "anonymous:YIELD",
+        "anonymous:LET",
+        "orderKey:SELECT_ORDER",
+        "operand:SELECT_SHADOW",
+        "orderKey:PROJECTED_ORDER:2",
+        "operand:CALL_CAPTURE",
+        "operand:CALL_REFERENCE:2",
+        "orderKey:TYPE_ORDER",
+        "witness:EXISTS",
+        "graphType:ERASED_OPEN_GRAPH_TYPE",
+    ]
+    definitions.append(f"/* GENERATION_INVENTORY {','.join(inventory)} */")
     return "\n".join(definitions) + "\n"
 
 
@@ -617,14 +634,18 @@ def sample (n : Nat) : List Char :=
 def keys (i : Nat) : List String :=
   let internal : List InternalKey :=
     (["exists","sort1","x_y"].flatMap fun k => [.yielded i k,.bound i k]) ++
-    [.sort i 0,.sort (i-1) 0,.sort (i-1) 1,.sort (i-1) 2]
-  let marker := String.ofList [Char.ofNat 1]
-  internal.map InternalKey.render ++ [marker ++ "select" ++ toString (i-1),
-    marker ++ "call_capture" ++ toString i, marker ++ "call_reference" ++ toString i]
-def forTableName := String.ofList [Char.ofNat 1] ++ "for_table"
-#guard (InternalKey.witness.render :: forTableName :: [1,2,9,10,127,512,8192].flatMap keys) ==
+    [.sort i 0,.sort (i-1) 0,.sort (i-1) 1,.sort (i-1) 2,.select (i-1),
+      .capture i,.reference i]
+  internal.map InternalKey.render
+#guard ([InternalKey.witness,.table].map InternalKey.render ++
+    [1,2,9,10,127,512,8192].flatMap keys) ==
   ((LABELS : List String).map fun s => String.ofList (Char.ofNat 1 :: s.toList))
 #guard (WIDTHS : List Nat).all (· < 63)
+#guard ([InternalKey.table.role,InternalKey.yielded 1 "x"|>.role,
+    InternalKey.bound 1 "x"|>.role,InternalKey.sort 1 0|>.role,
+    InternalKey.select 1|>.role,InternalKey.capture 1|>.role,
+    InternalKey.reference 1|>.role,InternalKey.witness.role]).all
+      (fun role => [InternalRole.leaf, .operand, .orderKey, .anonymous, .witness].contains role)
 end CheckedStorage
 """.replace("ASCII_CODES", ascii_codes).replace("LABELS", json.dumps(labels)).replace(
         "WIDTHS", str(widths))

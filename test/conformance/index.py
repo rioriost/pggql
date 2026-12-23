@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """Reproduce the numeric index from a licensed 2024 PDF. No standard text is exported."""
+import argparse
 import csv
 import hashlib
 import operator
@@ -14,6 +15,52 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from string import ascii_letters
+
+
+CORPORA = {
+    "grammar": (43, r"'([^']+)', (true|false), ([0-3])"),
+    "literal": (26, r"\$q\$(.+?)\$q\$, (true|false), '([a-z]+)', "
+               r"('[^']*'|NULL|\$value\$.*?\$value\$|E'[^']*'), ('[^']*'|NULL)"),
+    "case": (9, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (true|false|NULL)"),
+    "arithmetic": (55, r"'([0-9()+*/ -]+)', ('[^']+'|NULL), (-?[0-9]+(?:\.[0-9]+)?|NULL)"),
+    "character": (19, r"\$q\$(.*?)\$q\$, (\$q\$.*?\$q\$|NULL), ('[^']*'|NULL), '([^']+)'"),
+    "sort": (10, r"\$q\$(.*?)\$q\$, ('[^']+'|NULL)"),
+}
+
+
+@dataclass(frozen=True)
+class CorpusCase:
+    corpus: str
+    source: str
+    valid: bool
+    fields: tuple
+
+
+def corpus_cases(sql):
+    """Extract every row of the six shared SQL fixtures, never a matching subset."""
+    for corpus, (count, pattern) in CORPORA.items():
+        label = f"{corpus}_derivation"
+        opening, closing = f"DO ${label}$", f"END ${label}$;"
+        if sql.count(opening) != 1 or sql.count(closing) != 1:
+            raise ValueError(f"missing or duplicate {label} block")
+        block = sql.split(opening)[1].split(closing)[0]
+        values = re.search(r"FOR item IN SELECT \* FROM \(VALUES\s*\n(.*?)^\s*\) AS (?:cases|c)\(",
+                           block, re.M | re.S)
+        if values is None:
+            raise ValueError(f"unrecognized {label} VALUES fixture")
+        rows = values[1]
+        found = []
+        for line in rows.strip().splitlines():
+            match = re.fullmatch(r"\s*\(" + pattern + r"\),?\s*", line)
+            if match is None:
+                raise ValueError(f"unrecognized {label} fixture row: {line!r}")
+            fields = match.groups()
+            source = f"RETURN {fields[0]} AS v" if corpus == "arithmetic" else fields[0]
+            valid = fields[1] == "true" if corpus in ("grammar", "literal") else fields[1] != "NULL"
+            found.append(CorpusCase(corpus, source, valid, fields))
+        if len(found) != count or len({case.source for case in found}) != count:
+            raise ValueError(f"unexpected {label} witness count or duplicate source")
+        yield from found
 
 
 def corrected_grammar(grammar):
@@ -214,7 +261,171 @@ def replay_derivation(rules, symbol, derivation):
         raise ValueError(f"extra child in derivation of {symbol!r}")
 
 
-def derive_corpus_program(rules, source):
+def xml_matches(node, atoms, start=0, path="rhs"):
+    """Interpret EBNF on immediate atoms, independently of CFG lowering."""
+    event = lambda kind, outcome: (path, kind, outcome)
+    if node.tag in ("BNF", "kw", "terminalsymbol"):
+        atom = ("BNF", node.attrib["name"]) if node.tag == "BNF" else ("token", node.text)
+        if start >= len(atoms) or atoms[start] != atom:
+            return {}
+        return {start + 1: (event("reference", "expanded"),) if node.tag == "BNF" else ()}
+    if node.tag == "seeTheRules":
+        return {start: (event("constraint", "external"),)}
+    if node.tag not in ("rhs", "alt", "opt", "group"):
+        raise ValueError(f"unexpected XML audit construct {node.tag}")
+    if node.find("alt") is not None:
+        found = {}
+        constraints = tuple((f"{path}/{i}", "constraint", "external")
+                            for i, child in enumerate(node, 1) if child.tag == "seeTheRules")
+        for i, child in enumerate(node, 1):
+            if child.tag == "seeTheRules":
+                continue
+            if child.tag != "alt":
+                raise ValueError("mixed XML alternative and sequence")
+            for end, events in xml_matches(child, atoms, start, f"{path}/{i}").items():
+                found.setdefault(end, (event("choice", str(i)),) + events + constraints)
+    else:
+        found = {start: ()}
+        children = list(node)
+        i = 0
+        while i < len(children):
+            child, child_path = children[i], f"{path}/{i + 1}"
+            if child.tag == "repeat":
+                raise ValueError("XML repeat has no preceding atom")
+            repeated = i + 1 < len(children) and children[i + 1].tag == "repeat"
+            following = {}
+            for begin, prefix in found.items():
+                matches = xml_matches(child, atoms, begin, child_path)
+                if repeated:
+                    pending = [(end, events, 1) for end, events in matches.items()]
+                    matches = {}
+                    while pending:
+                        end, events, count = pending.pop()
+                        if end in matches:
+                            continue
+                        outcome = "one" if count == 1 else "many"
+                        matches[end] = events + ((f"{path}/{i + 2}", "repeat", outcome),)
+                        for after, extra in xml_matches(child, atoms, end, child_path).items():
+                            if after > end:
+                                pending.append((after, events + extra, count + 1))
+                for end, events in matches.items():
+                    following.setdefault(end, prefix + events)
+            found = following
+            i += 2 if repeated else 1
+    if node.tag == "group":
+        found = {end: (event("group", "entered"),) + events for end, events in found.items()}
+    if node.tag == "opt":
+        found = {end: (event("option", "present"),) + events for end, events in found.items()}
+        found[start] = (event("option", "absent"),)
+    return found
+
+
+def xml_sites(node, path="rhs"):
+    if node.find("alt") is not None:
+        yield path, "choice", tuple(str(i) for i, child in enumerate(node, 1) if child.tag == "alt")
+    kinds = {"opt": ("option", ("absent", "present")), "group": ("group", ("entered",)),
+             "repeat": ("repeat", ("one", "many")), "BNF": ("reference", ("expanded",)),
+             "seeTheRules": ("constraint", ("external",))}
+    if node.tag in kinds:
+        yield path, *kinds[node.tag]
+    for i, child in enumerate(node, 1):
+        yield from xml_sites(child, f"{path}/{i}")
+
+
+class XmlDerivationAudit:
+    """Check selected named expansions directly against the corrected XML."""
+    def __init__(self, corrected):
+        self.definitions = {d.attrib["name"]: (i, d.find("rhs"))
+                            for i, d in enumerate(corrected, 1)}
+        self.hits = defaultdict(set)
+        self.witness = ""
+
+    def check(self, tree, substitutions):
+        ordinal, rhs = self.definitions[tree.symbol]
+        if tree.symbol in substitutions:
+            if tree.rhs not in substitutions[tree.symbol]:
+                raise ValueError(f"unapproved lexical substitution in {tree.symbol!r}")
+            self.hits[ordinal, "rhs", "production", "instantiated"].add(self.witness)
+            return
+        atoms = []
+
+        def flatten(node):
+            children = iter(node.children)
+            for symbol in node.rhs:
+                if isinstance(symbol, tuple):
+                    atoms.append(symbol)
+                else:
+                    child = next(children, None)
+                    if child is None or child.symbol != symbol:
+                        raise ValueError("wrong or missing XML derivation child")
+                    if isinstance(symbol, int):
+                        flatten(child)
+                    else:
+                        atoms.append(("BNF", symbol))
+                        self.check(child, substitutions)
+            if next(children, None) is not None:
+                raise ValueError("extra XML derivation child")
+
+        flatten(tree)
+        if len(rhs) == 1 and rhs[0].tag == "seeTheRules":
+            raise ValueError(f"opaque XML production requires an explicit fixture: {tree.symbol!r}")
+        match = xml_matches(rhs, atoms).get(len(atoms))
+        if match is None:
+            raise ValueError(f"CFG expansion disagrees with XML for {tree.symbol!r}")
+        self.hits[ordinal, "rhs", "production", "derived"].add(self.witness)
+        for path, operation, outcome in match:
+            self.hits[ordinal, path, operation, outcome].add(self.witness)
+
+
+def write_derivation_report(path, audit):
+    """Report unvisited sites too; required parents can contain optional features."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools import iso_coverage as coverage
+    classified = coverage.index()
+    coverage.evidence(classified)
+    scopes = {int(key.split(":BNF")[1]): rule.scope for key, rule in classified.items()
+              if ":BNF" in key}
+    with Path(path).open("w") as stream:
+        out = csv.writer(stream, lineterminator="\n")
+        out.writerow(("production", "parent_scope", "xml_path", "operation", "expected",
+                      "observed", "witnesses", "status"))
+        for ordinal, rhs in audit.definitions.values():
+            sites = [("rhs", "production", ("derived",)), *xml_sites(rhs)]
+            for route, operation, expected in sites:
+                observed = {outcome: witnesses for (number, p, op, outcome), witnesses in audit.hits.items()
+                            if (number, p, op) == (ordinal, route, operation)}
+                status = "sampled" if set(expected) <= observed.keys() else "unverified"
+                if observed and status == "unverified":
+                    status = "partial"
+                if operation == "constraint" or "instantiated" in observed:
+                    status = "external"
+                witnesses = sorted(set().union(*observed.values())) if observed else []
+                out.writerow((ordinal, scopes[ordinal], route, operation, " ".join(expected),
+                              " ".join(sorted(observed)), " ".join(witnesses), status))
+
+
+def check_runtime_evidence(path, cases, traces):
+    with Path(path).open() as stream:
+        rows = list(csv.DictReader(stream))
+    keyed = {(row["corpus"], row["source"]): row for row in rows}
+    expected = {(case.corpus, case.source): case for case in cases}
+    if len(keyed) != len(rows) or keyed.keys() != expected.keys():
+        raise ValueError(f"incomplete, duplicate or foreign runtime corpus in {path}")
+    for key, row in keyed.items():
+        case = expected[key]
+        valid = "t" if case.valid else "f"
+        if row["valid"] != valid or row["public_accepted"] != valid:
+            raise ValueError(f"runtime acceptance disagrees for {key!r}")
+        if row["lexemes"] != (traces[key] or ""):
+            raise ValueError(f"C token spans disagree with XML lexemes for {key!r}")
+        if case.corpus in ("case", "arithmetic", "character", "sort"):
+            shape = case.fields[1]
+            expected_shape = "" if shape == "NULL" else shape[3:-3] if shape.startswith("$q$") else shape[1:-1]
+            if row["ast"] != expected_shape:
+                raise ValueError(f"C AST disagrees with the XML-checked fixture for {key!r}")
+
+
+def derive_corpus_program(rules, source, audit=None):
     """Return a program derivation and the spans of its recognized lexemes."""
     scientific_type = "unsigned decimal in scientific notation"
     scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
@@ -266,6 +477,11 @@ def derive_corpus_program(rules, source):
                     derivation = token_derivation(rules, symbol, [("token", c) for c in word.upper()])
                 if derivation is None:
                     return None, None
+                if audit is not None:
+                    audit.check(derivation, {
+                        name: quoted_rules[name] for name in
+                        ("character representation", "string literal character")
+                    } if symbol == "character string literal" else {})
                 lexical[symbol].add(word)
             tokens.append(("lexeme", word))
         trace.append(f"{kind}:{match.start()}-{match.end()}")
@@ -274,7 +490,11 @@ def derive_corpus_program(rules, source):
     program = dict(rules)
     for symbol, spellings in lexical.items():
         program[symbol] = [(("lexeme", spelling),) for spelling in sorted(spellings)]
-    return token_derivation(program, "GQL-program", tokens), " ".join(trace)
+    tree = token_derivation(program, "GQL-program", tokens)
+    if tree is not None and audit is not None:
+        audit.check(tree, {name: program[name] for name in
+                          (*lexical, "regular identifier") if name in program})
+    return tree, " ".join(trace)
 
 
 def derives(rules, source):
@@ -377,14 +597,7 @@ def arithmetic_shape_and_value(node):
     return arithmetic_shape_and_value(child)
 
 
-def check_arithmetic_derivations(rules, sql):
-    block = sql.split("DO $arithmetic_derivation$", 1)[1].split("END $arithmetic_derivation$;", 1)[0]
-    cases = re.findall(
-        r"^\s*\('([0-9()+*/ -]+)', ('[^']+'|NULL), (-?[0-9]+(?:\.[0-9]+)?|NULL)\),?$",
-        block, re.M,
-    )
-    if len({expr for expr, _, _ in cases}) != 55 or len(cases) != 55:
-        raise ValueError("unexpected §5.2 arithmetic witness count")
+def check_arithmetic_derivations(rules, cases):
     # Select existing numeric productions for the shape witness.
     # Whole-program recognition still uses the unrestricted grammar.
     numeric = dict(rules)
@@ -393,9 +606,9 @@ def check_arithmetic_derivations(rules, sql):
         if rhs not in rules[lhs]:
             raise ValueError(f"missing numeric alternative of {lhs}")
         numeric[lhs] = [rhs]
-    for expression, expected_shape, expected_value in cases:
-        source = f"RETURN {expression} AS v"
-        valid = expected_shape != "NULL"
+    for case in cases:
+        _, expected_shape, expected_value = case.fields
+        source, valid = case.source, case.valid
         if derives(rules, source) != valid:
             raise ValueError(f"unexpected XML arithmetic derivation for {source!r}")
         program, _ = derive_corpus_program(numeric, source)
@@ -460,13 +673,7 @@ def character_shape_and_value(rules, node):
     return character_shape_and_value(rules, child)
 
 
-def check_character_derivations(rules, sql):
-    block = sql.split("DO $character_derivation$", 1)[1].split("END $character_derivation$;", 1)[0]
-    cases = re.findall(
-        r"^\s*\(\$q\$(.*?)\$q\$, (\$q\$.*?\$q\$|NULL), ('[^']*'|NULL), '([^']+)'\),?$", block, re.M,
-    )
-    if len({src for src, _, _, _ in cases}) != 19 or len(cases) != 19:
-        raise ValueError("unexpected §5.2 character function witness count")
+def check_character_derivations(rules, cases):
     selected = dict(rules)
     for lhs, rhs in (("value expression", ("common value expression",)),
                      ("common value expression", ("string value expression",)),
@@ -474,8 +681,9 @@ def check_character_derivations(rules, sql):
         if rhs not in rules[lhs]:
             raise ValueError(f"missing character function alternative of {lhs}")
         selected[lhs] = [rhs]
-    for source, expected_shape, expected_value, expected_trace in cases:
-        valid = expected_shape != "NULL"
+    for case in cases:
+        source, expected_shape, expected_value, expected_trace = case.fields
+        valid = case.valid
         program, trace = derive_corpus_program(rules, source)
         if (program is not None) != valid or trace != expected_trace:
             raise ValueError(f"unexpected XML character function derivation or token spans for {source!r}")
@@ -491,19 +699,15 @@ def check_character_derivations(rules, sql):
             raise ValueError(f"rejected XML character function cannot have a value for {source!r}")
 
 
-def check_sort_derivations(rules, sql):
-    block = sql.split("DO $sort_derivation$", 1)[1].split("END $sort_derivation$;", 1)[0]
-    cases = re.findall(r"^\s*\(\$q\$(.*?)\$q\$, ('[^']+'|NULL)\),?$", block, re.M)
-    if len(cases) != 10 or len({source for source, _ in cases}) != 10:
-        raise ValueError("unexpected §5.2 sort witness count")
-
+def check_sort_derivations(rules, cases):
     def sort_specs(node):
         if node.symbol == "sort specification":
             yield node
         for child in node.children:
             yield from sort_specs(child)
 
-    for source, expected in cases:
+    for case in cases:
+        source, expected = case.fields
         tree, _ = derive_corpus_program(rules, source)
         if (tree is not None) != (expected != "NULL"):
             raise ValueError(f"unexpected XML sort derivation for {source!r}")
@@ -545,36 +749,27 @@ def check_corrections(rules):
                 raise ValueError(f"incorrect Cor.1 derivation for {parent}: {source!r}")
 
 
-def check_derivations(grammar):
+def check_derivations(grammar, report=None, runtime=()):
     """Check the expected decisions in the actual SQL corpus against the XML."""
     sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
-    block = sql.split("DO $grammar_derivation$", 1)[1].split("END $grammar_derivation$;", 1)[0]
-    cases = re.findall(r"^\s*\('([^']+)', (true|false), [0-3]\)", block, re.M)
-    if len({src for src, _ in cases}) != 43 or len(cases) != 43:
-        raise ValueError("unexpected §5.2 witness count")
-    literals = sql.split("DO $literal_derivation$", 1)[1].split("END $literal_derivation$;", 1)[0]
-    literal_cases = re.findall(
-        r"^\s*\(\$q\$(.+?)\$q\$, (true|false), '[a-z]+', "
-        r"(?:'[^']*'|NULL|\$value\$.*?\$value\$|E'[^']*'), ('[^']*'|NULL)\),?$",
-        literals, re.M,
-    )
-    if len({src for src, _, _ in literal_cases}) != 26 or len(literal_cases) != 26:
-        raise ValueError("unexpected §5.2 literal witness count")
+    cases = list(corpus_cases(sql))
+    groups = {name: [case for case in cases if case.corpus == name] for name in CORPORA}
     rules = productions(grammar)
     check_corrections(rules)
-    for source, valid in cases:
-        if derives(rules, source) != (valid == "true"):
-            raise ValueError(f"unexpected XML derivation for {source!r}")
-    for source, valid, expected in literal_cases:
-        accepted, trace = derive_corpus_program(rules, source)
-        if (accepted is not None) != (valid == "true") or trace != (None if expected == "NULL" else expected[1:-1]):
-            raise ValueError(f"unexpected XML literal derivation or token spans for {source!r}")
-    cases_block = sql.split("DO $case_derivation$", 1)[1].split("END $case_derivation$;", 1)[0]
-    case_cases = re.findall(r"^\s*\(\$q\$(.+?)\$q\$, ('[^']+'|NULL), (?:true|false|NULL)\),?$",
-                            cases_block, re.M)
-    if len({source for source, _ in case_cases}) != 9 or len(case_cases) != 9:
-        raise ValueError("unexpected §5.2 CASE witness count")
-    for source, expected in case_cases:
+    audit = XmlDerivationAudit(corrected_grammar(grammar))
+    traces = {}
+    for case in cases:
+        audit.witness = f"{case.corpus}:{groups[case.corpus].index(case) + 1}:{'valid' if case.valid else 'invalid'}"
+        accepted, trace = derive_corpus_program(rules, case.source, audit)
+        if (accepted is not None) != case.valid:
+            raise ValueError(f"unexpected XML derivation for {case.source!r}")
+        traces[case.corpus, case.source] = trace
+        if case.corpus == "literal":
+            expected = case.fields[-1]
+            if trace != (None if expected == "NULL" else expected[1:-1]):
+                raise ValueError(f"unexpected XML token spans for {case.source!r}")
+    for case in groups["case"]:
+        source, expected, _ = case.fields
         program, _ = derive_corpus_program(rules, source)
         shape = None
         if program is not None:
@@ -582,9 +777,13 @@ def check_derivations(grammar):
             shape = " ".join(word for _, word in replay_derivation(rules, case.symbol, case))
         if shape != (None if expected == "NULL" else expected[1:-1]):
             raise ValueError(f"unexpected XML CASE production for {source!r}")
-    check_arithmetic_derivations(rules, sql)
-    check_character_derivations(rules, sql)
-    check_sort_derivations(rules, sql)
+    check_arithmetic_derivations(rules, groups["arithmetic"])
+    check_character_derivations(rules, groups["character"])
+    check_sort_derivations(rules, groups["sort"])
+    for path in runtime:
+        check_runtime_evidence(path, cases, traces)
+    if report is not None:
+        write_derivation_report(report, audit)
 
 
 def check_descriptions(conditions):
@@ -624,7 +823,7 @@ def check_descriptions(conditions):
             raise ValueError(f"unexpected client description for {code}")
 
 
-def inventory(pdf, annex):
+def inventory(pdf, annex, report=None, runtime=()):
     text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], text=True)
     toc = text.split("Annex A (informative)", 1)[0]
     toc = toc[re.search(r"^1\s+Scope\.", toc, re.M).start():]
@@ -676,7 +875,7 @@ def inventory(pdf, annex):
         raise ValueError("grammar ordinals disagree with the supplied XML")
     check_keywords(grammar)
     check_arities(grammar)
-    check_derivations(grammar)
+    check_derivations(grammar, report, runtime)
     conditions = ET.parse(annex / "ISO_IEC_39075(en)-conditions.xml").getroot()
     check_descriptions(conditions)
     codes = [node.attrib["code"] + code for node in conditions
@@ -733,6 +932,14 @@ def inventory(pdf, annex):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pdf", type=Path)
+    parser.add_argument("annex", type=Path)
+    parser.add_argument("--derivation-report", type=Path,
+                        help="write all corrected XML operator sites, including unobserved sites")
+    parser.add_argument("--runtime-evidence", type=Path, action="append", default=[],
+                        help="check a query_binding_tables derivation evidence CSV (repeat per server)")
+    args = parser.parse_args()
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["section", "productions", "lists", "syntax", "general", "restrictions", "conditions", "choices"])
-    out.writerows(inventory(Path(sys.argv[1]), Path(sys.argv[2])))
+    out.writerows(inventory(args.pdf, args.annex, args.derivation_report, args.runtime_evidence))

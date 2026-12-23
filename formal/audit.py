@@ -430,6 +430,8 @@ GROUPS = {
     "HostPhase": ("4.6.1 4.6.2", "Confirmed single-session host commit or rollback with ordered changes, failure rollback and preserved session state. No concurrency or transport proof"),
     "GeneratorAlphabet": ("21.3 21.1", "SR22 and SR3. Regular candidates and canonical spelling under the ASCII profile and complete sorted keyword table with words shorter than 63"),
     "InternalRole": ("21.3", "SR23 sequential allocation for a supplied schedule, complete forbidden lists and total size bound"),
+    "InternalKey.role": ("21.3", "SR23 role assignment for every C private storage key family, including table, SELECT, CALL and repeated scoped spellings"),
+    "internal_role_complete": ("21.3", "Every inventoried C storage key maps to one of the six semantic generation roles"),
     "batch_canonical": ("21.1 21.3", "Canonical generated names avoid equivalence with every forbidden spelling, including quoted and separated names after decoding"),
     "privateRead": ("21.3", "Ordered vector of hidden lexical bindings represented by a uniquely keyed private dictionary"),
     "NameBatch.keys": ("21.3 21.1", "Canonical keys are still distinct after conversion to strings and do not capture visible slots"),
@@ -821,7 +823,7 @@ def declarations(out):
         for clause in clauses.split():
             links.setdefault(clause, []).append(name)
     examples = len(re.findall(r"^example\b", tests, re.M))
-    if set(GROUPS) != seen or (len(rows), len(theorems), examples) != (4392, 2497, 1566):
+    if set(GROUPS) != seen or (len(rows), len(theorems), examples) != (4394, 2498, 1574):
         raise ValueError("Lean inventory changed, review the declaration boundaries")
     write_table(out / "declarations.csv", ["line", "kind", "name", "clauses", "scope"], rows)
     commands = "\n".join("#print axioms " + name for name in theorems)

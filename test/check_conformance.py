@@ -3,10 +3,12 @@
 """Check the ISO ledger without requiring the licensed ISO documents or a database."""
 
 from collections import Counter
+import csv
 from pathlib import Path
 import re
 import runpy
 import sys
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -15,6 +17,66 @@ from tools import iso_coverage as iso
 
 
 class InventoryTests(unittest.TestCase):
+    def test_xml_ebnf_interpretation(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        match = indexer["xml_matches"]
+        rhs = ET.fromstring(
+            "<rhs><kw>A</kw><group><kw>B</kw><kw>C</kw></group><repeat/>"
+            "<opt><kw>D</kw><kw>E</kw></opt><group><alt><kw>F</kw></alt>"
+            "<alt><kw>G</kw><group><kw>H</kw></group></alt></group></rhs>")
+        for source, accepted in (("ABCF", True), ("ABCBCDEGH", True),
+                                 ("AF", False), ("ABCCF", False), ("ABCDF", False),
+                                 ("ABCDE", False), ("ABCFG", False)):
+            atoms = [("token", word) for word in source]
+            with self.subTest(source=source):
+                self.assertEqual(len(atoms) in match(rhs, atoms), accepted)
+        events = match(rhs, [("token", c) for c in "ABCBCDEGH"])[9]
+        self.assertIn(("rhs/3", "repeat", "many"), events)
+        self.assertIn(("rhs/4", "option", "present"), events)
+        # A self-consistent corrupted CFG must not satisfy the XML audit.
+        grammar = ET.Element("grammar")
+        definition = ET.SubElement(grammar, "BNFdef", name="GQL-program")
+        definition.append(rhs)
+        a, f = ("token", "A"), ("token", "F")
+        tree = indexer["token_derivation"]({"GQL-program": [(a, f)]}, "GQL-program", [a, f])
+        self.assertIsNotNone(tree)
+        with self.assertRaisesRegex(ValueError, "disagrees with XML"):
+            indexer["XmlDerivationAudit"](grammar).check(tree, {})
+
+    def test_derivation_corpus_and_runtime(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        extract = indexer["corpus_cases"]
+        sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()
+        cases = list(extract(sql))
+        self.assertEqual(len(cases), 162)
+        for damaged in (sql.replace("'MATCH (n) RETURN n IS NULL AS x', true, 1",
+                                    "'MATCH (n) RETURN n IS NULL AS x', TRUE, 1", 1),
+                        sql.replace("END $sort_derivation$;", "", 1)):
+            with self.subTest(), self.assertRaises(ValueError):
+                list(extract(damaged))
+        case = next(c for c in cases if c.corpus == "sort" and c.valid)
+        trace = "word:0-6"
+        row = dict(corpus=case.corpus, source=case.source, valid="t", public_accepted="t",
+                   ast=case.fields[1][1:-1], lexemes=trace)
+        with tempfile.TemporaryDirectory(prefix="pggql-runtime-evidence-") as directory:
+            path = Path(directory) / "runtime.csv"
+
+            def write(rows):
+                with path.open("w") as stream:
+                    out = csv.DictWriter(stream, fieldnames=row)
+                    out.writeheader()
+                    out.writerows(rows)
+
+            check = indexer["check_runtime_evidence"]
+            traces = {(case.corpus, case.source): trace}
+            write([row])
+            check(path, [case], traces)
+            for rows in ([], [row, row], [dict(row, public_accepted="f")],
+                         [dict(row, lexemes="word:0-5")], [dict(row, ast="x:DESC")]):
+                write(rows)
+                with self.subTest(rows=rows), self.assertRaises(ValueError):
+                    check(path, [case], traces)
+
     def test_leftmost_replay(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
         derives = indexer["derives"]
