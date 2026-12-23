@@ -1,6 +1,69 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C33 Bookworm Unicode 版境界（2026-12-23）
+## 現在の再開点：C16 separator skip interval の限定接続（2026-12-23）
+
+中央の clean `accfdf6d64b3687139af48d24a6d0b4c1a0f3fd2` から、その直接の子である
+`bc389e764017279e920ca4943abefc55701a199b` へ fast-forward した。
+採用は `test/check_conformance.py`、`test/conformance/{README.md,index.py}`、
+`test/sql/query_binding_tables.sql` の4ファイルのみ（+319/-4）。
+元候補 `1dbe2441e020d7339f930f0c6fc90b7c71a77f81` の直接親は
+`df387c53412dc6ff743413dabb64242a9625a055` で、共通基準 `d5cf1d7` と tree
+`2566db71e3dc913f2d30f52452766d85d2fdf1c0` が一致する。
+中央でも候補の4ファイル内容と binary diff の完全一致を確認した。
+候補側の旧 revert 履歴や `ac0184951bfe5ddb211cbf5dd5df66cb7d7d9268` は再適用せず、
+C1/C9/C28/directory/C33 の記録、製品コード、formal、verdict と構成方針を保持した。
+
+永続 fixture `$separator_occurrences$` は12入力で、空白・隣接/複数行/UTF-8
+bracketed comment の必須成功5、LF終端 `//` の GB03 成功1、CRLF終端 `--` の
+GB02 成功1、EOF終端 `//` extension 成功1、parse拒否1、lex拒否3を分ける。
+GB02 は transaction 内だけ有効化し、成功例の実 feature flag を照合する。
+lex成功9入力の実 token 前後 cursor に由来する非空 gap は30行で、
+29行を補正XMLの separator/comment/whitespace 導出へ接続し、
+残る1行は任意の EOF extension として未証明のまま区別した。
+EOF終端 `//` を規範の newline witness に含めず、空 gap と lex拒否 prefix も数えない。
+有限の whitespace/comment body/newline を外部 prose atom として実体化した
+限定接続であり、一般 Unicode・prose・任意長コメントや完全tokenization、
+C parser全体との対応を証明したものではない。
+
+検証セッション `d9b84517-4ccb-438e-a652-b4c68714c6b1` の保存報告
+`files/separator-integration-verification.md` による再現結果は以下。
+この中央で PG・実CSV・XML監査を重複実行した結果ではない。
+採用 commit を build/install した PG18.7/19.0 Bookworm の両方で
+`"$(pg_config --pkglibdir)/pgxs/src/test/regress/pg_regress" --inputdir=test --outputdir=/work/regress query_binding_tables`
+が各1/1成功（`# All 1 tests passed.`）。
+`python3 -B test/check_conformance.py` は35/35成功。
+別の fresh database で保存済み基準 SQL と採用 SQL を実行し、旧 runtime/token CSV の
+基準・採用間の byte 一致と、両 PG 間の runtime/token/separator CSV 一致を確認した。
+公式 BNF（SHA-256 `24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f`）
+と両 PG の証拠による `index.check_derivations` は基準・採用の両方で成功。
+
+| 証拠/報告 | SHA-256（検証担当の記録） |
+| --- | --- |
+| runtime CSV、基準/採用・両PG同一 | `8113f528ab37a132aeb8d6727d7103d53730242b9ac15bc7358e0701fd1ed0c0` |
+| token CSV、基準/採用・両PG同一 | `329694db7464fb6cf83a279170e369697f5f83861e522259dbb1a772c77b40ce` |
+| separator CSV、両PG同一 | `5d96509bd1b718240dca1decb3dbbe088414bc9be76b2be00653c450bd8db7f8` |
+| separator report | `8c07d5fe9abe350e35096ecb1950767b80ba5d0bd2a9b32649c2e9120abe0c80` |
+| 旧 operator report、不変 | `51a28bef39abd5747c0171403ca72a4559c4509e0867eb77068364d170379f6c` |
+| 旧 required-site report、不変 | `00a4e3f672a593105c473582e8a8dbf82ef6ddb48832baa29688ff3d8de67fa7` |
+| 旧 syntax-group report、不変 | `d9190c57e3ca5e4edd927517425565caab150153dcbfd261c4229be9572fc372` |
+| 旧 token-occurrence report、不変 | `62fb71b8298ffd497febf007ea37e047c1bc34c5803c40dfcb7cc26ecc159c1a` |
+
+担当は実CSVの欠落・重複・未知source、public state、feature、token state、
+trace破損、lex拒否prefixへのtrace偽装の8変異を全て拒否した。
+中央での限定再実行は
+`python3 -B test/check_conformance.py InventoryTests.test_separator_gap_uses_corrected_xml_and_bounded_prose InventoryTests.test_separator_fixture_extraction_is_strict InventoryTests.test_separator_csv_preserves_crlf_source`
+の追加3テストで、3/3成功。実CSV変異の中央再実行ではない。
+
+旧 program は298入力（受理229/拒否69）、XML必須production は249/327・残78、
+非production site は1,072（別にproduction 327行）のまま。
+旧 token 指標も301 source・2,581 occurrence・1,361 skip interval・293 EOF・
+lex拒否8のままで、新しい gap 29/30 を既存の分子/分母に加算しない。
+§5.2/C16/P1 は partial。C33の版不一致と4件unverifiedも不変。
+一般 Unicode/prose、PDF/台帳索引、Cor.1 Unicode 本文、4構成matrix は今回未検証。
+検証担当は独自 guest/instance と専用TMPDIRを削除済みと報告した。
+中央の追加テスト用TMPDIRも削除済み。既存環境の変更、main/push/PR/tag は行わない。
+
+## 前回の再開点：C33 Bookworm Unicode 版境界（2026-12-23）
 
 調査基準は clean `d5cf1d785c74f7ca57101d53ddf2a7794001f6bc`。
 製品・構成・台帳の判定は変更していない。
