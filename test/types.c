@@ -3239,15 +3239,21 @@ check_linear_sites(const GqlQuery *query)
 /* Exercise the same fused plans as gql.request, including child plans
  * whose SQL plan shells are released before the outer RETURN is bound. */
 static GqlQuery *
-working_query(const char *source)
+working_query_with_parameters(const char *source, HTAB *parameters)
 {
 	GqlGraphRef working = {.auth_role = GetSessionUserId()};
-	GqlQuery   *query = parse_test_request(source);
+	GqlQuery   *query = parse_test_request_with_parameters(source, parameters);
 
 	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
 	VERIFY(query->sites);
 	check_linear_sites(query);
 	return query;
+}
+
+static GqlQuery *
+working_query(const char *source)
+{
+	return working_query_with_parameters(source, NULL);
 }
 
 /* §§4.13.3 and 14.11. Check the declared heading before producing rows. */
@@ -3339,6 +3345,7 @@ pg_gql_test_scalar_table_membership(PG_FUNCTION_ARGS)
 	Oid			types[] = {TEXTOID, INT8OID, BOOLOID, INT4OID, INT4ARRAYOID};
 	Datum		args[lengthof(types)];
 	GqlQuery   *query;
+	HTAB	   *parameters;
 	const GqlValueType *row;
 	GqlExpr    *expr;
 	GqlTypeTest *test;
@@ -3349,11 +3356,26 @@ pg_gql_test_scalar_table_membership(PG_FUNCTION_ARGS)
 	bool		matches;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
-	query = working_query(source);
+	/* An empty bound dictionary enables the same session fallback as gql.request. */
+	parameters = gql_read_bound_parameters(construct_empty_array(gql_type_oid("parameter")), true);
+	query = working_query_with_parameters(source, parameters);
 	VERIFY(list_length(query->projections) == 1);
 	expr = linitial(query->projections);
 	row = query->sites->composite.result->element;
 	VERIFY(gql_closed_record(row) && !row->nullable && list_length(row->fields) == 1);
+	if (PG_NARGS() == 3)
+	{
+		const GqlValueType *field = ((GqlTypeField *) linitial(row->fields))->type;
+		GqlNumericDescriptor descriptor;
+		int			scale = PG_GETARG_INT32(2);
+		int			precision = GQL_MAX_EXACT_INTEGER_DIGITS + scale;
+
+		VERIFY(field->family == GQL_TYPED_DEC && field->nullable);
+		VERIFY(gql_numeric_descriptor(field, &descriptor) && descriptor.nullable);
+		VERIFY(descriptor.radix == 10 && descriptor.precision == precision && descriptor.scale == scale);
+		VERIFY(!strcmp(descriptor.base, "EXACT NUMERIC DATA") &&
+			   !strcmp(descriptor.preferred, psprintf("DECIMAL(%d,%d)", precision, scale)));
+	}
 	test = gql_compile_type_test(((GqlTypeField *) linitial(row->fields))->type);
 	frame = gql_type_oid("property_scalar");
 	if (expr->type == frame)

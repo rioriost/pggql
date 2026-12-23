@@ -2682,6 +2682,41 @@ END $distinct_owners$;
 CREATE FUNCTION pg_temp.scalar_table_membership(text,bigint) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_scalar_table_membership' LANGUAGE C STRICT;
 
+CREATE FUNCTION pg_temp.scalar_table_membership(text,bigint,integer) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_scalar_table_membership' LANGUAGE C STRICT;
+
+DO $session_parameter_membership$
+DECLARE
+    item gql.property_scalar;
+    actual numeric;
+    material boolean;
+    missing_message text;
+BEGIN
+    FOREACH material IN ARRAY ARRAY[true,false]
+    LOOP
+        item := CASE WHEN material THEN gql.pack_exact_scalar(1.2300)
+                     ELSE gql.pack_null_parameter('numeric',4) END;
+        PERFORM gql.request('SESSION SET VALUE $membership_value = $membership_value',
+            ARRAY[ROW('membership_value',item)::gql.parameter]);
+        ASSERT pg_temp.scalar_table_membership('RETURN $membership_value * 2 AS v',1,4);
+        SELECT v INTO actual FROM gql.request('RETURN $membership_value * 2 AS v') t(v numeric);
+        IF material THEN
+            ASSERT actual = 2.4600 AND scale(actual) = 4;
+        ELSE
+            ASSERT actual IS NULL;
+        END IF;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET PARAMETER $membership_value');
+    BEGIN
+        PERFORM pg_temp.scalar_table_membership('RETURN $membership_value * 2 AS v',1,4);
+        RAISE EXCEPTION 'missing session parameter was accepted';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        GET STACKED DIAGNOSTICS missing_message = MESSAGE_TEXT;
+        ASSERT missing_message = 'missing GQL parameter "membership_value"';
+    END;
+    ASSERT pg_temp.scalar_table_membership('RETURN 1.2300 * 2 AS v',1);
+END $session_parameter_membership$;
+
 DO $table_joins$
 DECLARE
     prefix text;
