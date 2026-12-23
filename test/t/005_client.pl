@@ -53,6 +53,7 @@ ok(run([$exe, $node->connstr('postgres')], '>', \$out, '2>', \$err), 'client pro
     or diag($err);
 is_deeply([split /\n/, $out], ['deferred failure', 'aborted and recovered', 'access denied',
           'transaction integrity rollback', 'commit priority', 'catalog snapshot',
+          'snapshot graph pin', 'prepared graph pin',
           'request interrupted', 'commit interrupted'], 'all transaction diagnostics reached');
 # §4.6.4. An external PostgreSQL transaction manager can terminate an
 # encompassing transaction in a different session. The same decision

@@ -1,6 +1,52 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C16 個別 token occurrence の限定接続（2026-12-23）
+## 現在の再開点：C1 host transaction class と pin（2026-12-23）
+
+基準 `859712657357774a10d3d1403f128dbd137a629b` から、既存の
+`test/client.c` と `test/t/005_client.pl` に固定 snapshot と prepared decision の
+session pin 履歴を追加した。製品 C・verdict は変更していない。
+規範適用条件は coordinator が ISO/IEC 39075:2024 本文を直接確認した要約と、
+tracked `prose-session.csv` / `concepts.csv`、`status-decisions.csv`・実装文書を
+照合した。**Cor.1 本文は今回未確認で、訂正の有無は未確定。**
+§4.2.1 D2/UA001 は複数環境の相互作用を実装依存としつつ GQL 取引意味論の
+制約内に置き、共有 catalog の一形態に限定しない。§4.6.2 P1/IW004 では
+代替手段による開始・終了も同じ取引動作が必要で、成功 rollback は catalog/data
+への影響を残さず、成功 commit は全体が成功し、失敗 procedure は現取引の
+rollback を試みる。GT01 の明示 GQL transaction syntax は任意で、
+host による境界・分離・終了通知を別に扱う。
+
+§4.6.1 の基礎は serializable、緩和は実装定義の IE004、catalog 変更の
+取引制御範囲は IW025。§4.6.3 D1/IE002 はそれ以外の分離水準・相互作用・
+適用粒度・選択方法を実装定義とし、未commit変更の可視性を全水準で一律禁止
+とはしない。実装文書は PG の transaction 特性を継承し、基準既定値を
+READ COMMITTED と記載する。選択された host policy に対して検査し、PG の
+全4水準や任意の全 schedule 自体を規格必須と推定しない。
+§4.6.4 D1 は外部 agent が包含取引を制御する場合に §8.3/§8.4 の一般規則を
+対応させ、commit は複数段階でもよく、内包 GQL 取引の暗黙 rollback には
+包含取引の終了に向けた外部 agent との連携を要求する。具体的 interface は
+規格範囲外。prepared transaction は PG で有効化した場合の有限観測であり、
+PREPARE 構文や prepared 対応全般を一律必須と断定しない。
+
+| 境界 class | 実証済み範囲 | 残条件 |
+| --- | --- | --- |
+| host commit/abort と graph catalog | `query_semantics` の host transaction、`004_session` の失敗・disconnect、先行C1の未commit CREATE/同名再作成 | 全DDL列と他 agent の全組合せではない |
+| subtransaction/失敗 | `query_minimum` の exception rethrow、`004_session` と先行C1の savepoint・REPLACE/DROP rollback | 回復可能な host subtransaction と規範の暗黙 rollback/外側 termination の同値性は未決 |
+| 選択された host isolation | `004_session` の4 PG水準での predicate 読取・stale writer、`005_client` の RR/Serializable での named read/DROP/REPLACE と `40001`→GQL `40000` | これらは実装する host policy の標本であり全 schedule の証明ではない |
+| 固定 snapshot × session pin | 今回 RR/Serializable で先に pin と snapshot を確立し、peer REPLACE rollback 後は active/保存 pin から元の1 node、commit 後は active pin `22G11` と transaction abort、rollback 後も保存 pin `22G11`、明示名は新 graph の0 node | この具体的な pin の診断と全参照寿命条件の規範上の関係は別途照合する |
+| prepared decision × session pin | `max_prepared_transactions=2` の private PG で peer が graph REPLACE と SQL書込みを PREPARE 後に切断。別 session に旧 OID/marker と SQL未公開を確認し、`pg_blocking_pids` の0で reader の prepared transaction 待ちを確認。coordinator ROLLBACK 後は両pinと旧 node、COMMIT 後は両pin `22G11` と新graph、SQL行・新OID/markerを確認 | 単一 prepared REPLACE、READ COMMITTED、正常 coordinator 決定のみ。障害時の全 recovery/複数prepared順序は未証明 |
+
+今回の `storage_conditional_ddl` と `storage_graph_session_visibility` は
+PG18.7/19.0 Bookworm 各2/2、`005_client.pl` は各10/10成功。追加 C probe は
+その1 TAP test 内で両選択肢・両固定 snapshot を検証する。prepared 待ちは
+短い polling interval そのものを根拠とせず `pg_blocking_pids` が prepared
+holder を示すまで待機し、10秒 lock timeout を設定した。既存の named fixed
+snapshot `40001` と pinned referent `22G11` は別の経路として記録し、
+同一 code とみなさない。SESSION SET/parameter は pin の観測手段であり、
+その任意構文を最低必須 transaction syntax の証拠としない。
+実装欠陥は今回再現せず、C1 全体は partial。
+製品挙動不変につき全4構成の空再実行はしていない。
+
+## 前回の再開点：C16 個別 token occurrence の限定接続（2026-12-23）
 
 候補 `585006d224a517ff51463bc8bf72f22ef2e68cef` の新規5ファイル差分だけを
 C1 基準 `7ef60f45742f6d057d2b28b22ecbadae157d45bd` の上へ
@@ -790,7 +836,7 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 
 | 群 | 規則ID（各IDは一度だけ） | 必須到達の責任境界・残分類・閉鎖作業 | 依存 |
 | --- | --- | --- | --- |
-| C1 取引 | `4.2.1:D2` `4.6.2:P1` `4.6.3:D1` `4.6.4:D1` | 上記5履歴で未commit CREATE、REPLACE/DROP の savepoint rollback と commit 後再生成、pin と限定 cache hit を接続。全 schedule・isolation×DDL、prepare×pin、規範上の全寿命条件は未証明。既存分類の適用条件を本文と再照合し partial 維持。 | なし |
+| C1 取引 | `4.2.1:D2` `4.6.2:P1` `4.6.3:D1` `4.6.4:D1` | 上記に host transaction class を分類。先行RC5履歴に加え、RR/Serializable の固定snapshot×pin と、PGで有効化した場合の prepared REPLACE×pin の commit/rollback を接続。coordinatorの2024本文要約と照合、Cor.1訂正の有無は未確認。全DDL・schedule、複数prepared/障害時、全参照寿命、savepointと外側terminationの規範関係は未証明、partial維持。 | なし |
 | C2 同一性 | `4.4.2:L1.1` `4.3.1:D1` `4.3.1:D2` `4.3.3:D1` | 根拠不足。graph marker、graph 別 `_ids` と node/edge incarnation、任意 TABLE 値の token/UUID の割当点と主な転送・比較 caller は上記で分類済み。必須中間表は新表/transfer/copy の抽象イベントと SQL consumer の対応を保存し、物理 runtime ID の追加を一律要求しない。全 dispatch の freshness/copy simulation と外部 parameter/client の観測契約、constructed 値の比較可能性は未閉鎖。型記述子を object ID とみなさず C1/C20/C21/C29 と照合する。 | C1、C20、C21、C29 |
 | C3 table/join | `4.3.6:D1` `4.3.6:D16` `4.3.6:D20` `4.3.6:D21` `4.3.6:D24` | 根拠不足と規格解釈。`plan.c:resolve_working_types`/`emit_fixed_match_chain`/`plan_nested_initial_batches`。入力 heading・共通 field・値・順序・出現回数から各候補と join を追う。D21 は §4.3.6 と §16.3 GR6(e)/(g) の operand 方向・段階の整合、D24 の異なる heading の適用を確定してから判定。 | C2、C8 |
 | C4 規則の前後関係 | `4.7.3:L1.4` | 根拠不足。`parse.c:parse_error` から宣言・参照・LIKE・権限/read-only 検査までの接続は未完。適用段階・先行エラー・dead/live arm を規範と照合。 | C16、C17 |

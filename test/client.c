@@ -701,6 +701,175 @@ stale_graph(const char *dsn, PGconn *conn)
 	puts("catalog snapshot");
 }
 
+/* A host coordinator can resolve a prepared graph replacement after the
+ * producing backend has gone away. Keep both session graph handles alive. */
+static void
+prepared_graph_pin(const char *dsn, PGconn *control)
+{
+	PGconn	   *reader = PQconnectdb(dsn);
+	PGresult   *res;
+	const char *read = "SELECT count(*) FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value)";
+	const char *saved = "SELECT count(*) FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value)";
+	const char *named = "SELECT count(*) FROM gql.request('USE prepared_pin MATCH (n) RETURN n') AS r(n gql.typed_node_value)";
+
+	check(PQstatus(reader) == CONNECTION_OK, PQerrorMessage(reader));
+	PQclear(execute(control, "CREATE TABLE prepared_pin_log(id integer)"));
+	PQclear(execute(reader, "SET client_min_messages = warning; SET lock_timeout = '10s'"));
+	for (int commit = 0; commit < 2; commit++)
+	{
+		PGconn	   *writer = PQconnectdb(dsn);
+		char		sql[512];
+		int			i;
+
+		check(PQstatus(writer) == CONNECTION_OK, PQerrorMessage(writer));
+		PQclear(execute(control, "SELECT gql.request('CREATE GRAPH prepared_pin ANY');"
+						"SELECT gql.request('USE prepared_pin INSERT (:Original)');"
+						"CREATE TEMP TABLE prepared_pin_saved AS "
+						"SELECT 'prepared_pin._graph'::regclass::oid AS id, "
+						"col_description('prepared_pin._graph'::regclass,2) AS marker"));
+		PQclear(execute(reader, "SELECT gql.request('SESSION SET GRAPH prepared_pin "
+						"SESSION SET GRAPH $saved = CURRENT_GRAPH')"));
+		res = execute(reader, read);
+		check(strcmp(PQgetvalue(res, 0, 0), "1") == 0, "original active pin");
+		PQclear(res);
+		res = execute(reader, saved);
+		check(strcmp(PQgetvalue(res, 0, 0), "1") == 0, "original saved pin");
+		PQclear(res);
+		PQclear(execute(writer, "BEGIN; INSERT INTO prepared_pin_log VALUES (1);"
+						"SELECT gql.request('CREATE OR REPLACE GRAPH prepared_pin ANY');"
+						"PREPARE TRANSACTION 'prepared_pin_tx'"));
+		PQfinish(writer);
+
+		res = execute(control, "SELECT EXISTS (SELECT FROM pg_prepared_xacts WHERE gid='prepared_pin_tx') "
+					  "AND (SELECT id='prepared_pin._graph'::regclass::oid "
+					  "AND marker=col_description(id,2) FROM prepared_pin_saved) "
+					  "AND NOT EXISTS (SELECT FROM prepared_pin_log)");
+		check(strcmp(PQgetvalue(res, 0, 0), "t") == 0, "prepared writes leaked");
+		PQclear(res);
+		check(PQsendQuery(reader, read) == 1, PQerrorMessage(reader));
+		snprintf(sql, sizeof(sql), "SELECT 0 = ANY(pg_blocking_pids(%d))", PQbackendPID(reader));
+		for (i = 0; i < 500; i++)
+		{
+			bool		blocked;
+
+			res = execute(control, sql);
+			blocked = strcmp(PQgetvalue(res, 0, 0), "t") == 0;
+			PQclear(res);
+			if (blocked)
+				break;
+			usleep(10000);
+		}
+		check(i < 500, "reader did not wait for the prepared transaction");
+		PQclear(execute(control, commit ? "COMMIT PREPARED 'prepared_pin_tx'" :
+						"ROLLBACK PREPARED 'prepared_pin_tx'"));
+		res = PQgetResult(reader);
+		check(res != NULL, "missing prepared graph result");
+		if (commit)
+		{
+			const char *state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && state &&
+				  strcmp(state, "22G11") == 0, "committed replacement retained the active pin");
+			PQclear(res);
+			check(PQgetResult(reader) == NULL, "unexpected second prepared graph result");
+			res = PQexec(reader, saved);
+			state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && state &&
+				  strcmp(state, "22G11") == 0, "committed replacement retained the saved pin");
+			PQclear(res);
+			res = execute(reader, named);
+			check(strcmp(PQgetvalue(res, 0, 0), "0") == 0, "replacement graph is not empty");
+		}
+		else
+		{
+			check(PQresultStatus(res) == PGRES_TUPLES_OK &&
+				  strcmp(PQgetvalue(res, 0, 0), "1") == 0, "rollback lost the active pin");
+			PQclear(res);
+			check(PQgetResult(reader) == NULL, "unexpected second prepared graph result");
+			res = execute(reader, saved);
+			check(strcmp(PQgetvalue(res, 0, 0), "1") == 0, "rollback lost the saved pin");
+		}
+		PQclear(res);
+		res = execute(control, commit ?
+					  "SELECT NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE gid='prepared_pin_tx') "
+					  "AND (SELECT count(*)=1 FROM prepared_pin_log) "
+					  "AND (SELECT id<>'prepared_pin._graph'::regclass::oid "
+					  "AND marker<>col_description('prepared_pin._graph'::regclass,2) FROM prepared_pin_saved)" :
+					  "SELECT NOT EXISTS (SELECT FROM pg_prepared_xacts WHERE gid='prepared_pin_tx') "
+					  "AND NOT EXISTS (SELECT FROM prepared_pin_log) "
+					  "AND (SELECT id='prepared_pin._graph'::regclass::oid "
+					  "AND marker=col_description(id,2) FROM prepared_pin_saved)");
+		check(strcmp(PQgetvalue(res, 0, 0), "t") == 0, "prepared decision was not atomic");
+		PQclear(res);
+		PQclear(execute(reader, "SELECT gql.request('SESSION CLOSE')"));
+		PQclear(execute(control, "SELECT gql.request('DROP GRAPH prepared_pin');"
+						"DROP TABLE prepared_pin_saved; TRUNCATE prepared_pin_log"));
+	}
+	PQclear(execute(control, "DROP TABLE prepared_pin_log"));
+	PQfinish(reader);
+	puts("prepared graph pin");
+}
+
+/* A fixed host snapshot need not retain relation locks merely because the
+ * session previously selected a graph. Distinguish an aborted replacement
+ * from a committed replacement of that selected object. */
+static void
+snapshot_graph_pin(const char *dsn, PGconn *control)
+{
+	const char *begin[] = {"BEGIN ISOLATION LEVEL REPEATABLE READ",
+						   "BEGIN ISOLATION LEVEL SERIALIZABLE"};
+	const char *read = "SELECT count(*) FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value)";
+	const char *saved = "SELECT count(*) FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value)";
+	PGconn	   *reader = PQconnectdb(dsn);
+	PGresult   *res;
+
+	check(PQstatus(reader) == CONNECTION_OK, PQerrorMessage(reader));
+	PQclear(execute(reader, "SET client_min_messages = warning"));
+	for (size_t i = 0; i < sizeof(begin) / sizeof(begin[0]); i++)
+	{
+		const char *state;
+
+		PQclear(execute(control, "SELECT gql.request('CREATE GRAPH snapshot_pin ANY');"
+						"SELECT gql.request('USE snapshot_pin INSERT (:Original)')"));
+		PQclear(execute(reader, "SELECT gql.request('SESSION SET GRAPH snapshot_pin "
+						"SESSION SET GRAPH $saved = CURRENT_GRAPH')"));
+		PQclear(execute(reader, begin[i]));
+		PQclear(execute(reader, "SELECT pg_current_snapshot()"));
+		PQclear(execute(control, "BEGIN; SELECT gql.request('CREATE OR REPLACE GRAPH snapshot_pin ANY'); ROLLBACK"));
+		res = execute(reader, read);
+		check(strcmp(PQgetvalue(res, 0, 0), "1") == 0, "aborted replacement lost snapshot pin");
+		PQclear(res);
+		res = execute(reader, saved);
+		check(strcmp(PQgetvalue(res, 0, 0), "1") == 0, "aborted replacement lost saved snapshot pin");
+		PQclear(res);
+		PQclear(execute(reader, "COMMIT"));
+
+		PQclear(execute(reader, begin[i]));
+		PQclear(execute(reader, "SELECT pg_current_snapshot()"));
+		PQclear(execute(control, "SELECT gql.request('CREATE OR REPLACE GRAPH snapshot_pin ANY')"));
+		res = PQexec(reader, read);
+		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+		check(PQresultStatus(res) == PGRES_FATAL_ERROR && state &&
+			  strcmp(state, "22G11") == 0 && PQtransactionStatus(reader) == PQTRANS_INERROR,
+			  "committed replacement retained the fixed-snapshot pin");
+		PQclear(res);
+		PQclear(execute(reader, "ROLLBACK"));
+		res = PQexec(reader, saved);
+		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+		check(PQresultStatus(res) == PGRES_FATAL_ERROR && state &&
+			  strcmp(state, "22G11") == 0, "committed replacement retained saved snapshot pin");
+		PQclear(res);
+		res = execute(reader, "SELECT count(*) FROM gql.request('USE snapshot_pin MATCH (n) RETURN n') "
+					  "AS r(n gql.typed_node_value)");
+		check(strcmp(PQgetvalue(res, 0, 0), "0") == 0, "snapshot replacement graph is not empty");
+		PQclear(res);
+		PQclear(execute(reader, "SELECT gql.request('SESSION CLOSE')"));
+		PQclear(execute(control, "SELECT gql.request('DROP GRAPH snapshot_pin')"));
+	}
+	PQfinish(reader);
+	puts("snapshot graph pin");
+}
+
 /* §§4.9.3 and 23.1. Retain the host SQLSTATE and supply the generic
  * rollback condition for a known generic or integrity rollback. */
 static void
@@ -1021,6 +1190,8 @@ main(int argc, char **argv)
 	transaction_integrity_rollback(conn);
 	commit_priority(conn);
 	stale_graph(argv[1], conn);
+	snapshot_graph_pin(argv[1], conn);
+	prepared_graph_pin(argv[1], conn);
 	deadlock_rollback(argv[1], conn);
 	interrupted(argv[1], conn, false);
 	interrupted(argv[1], conn, true);
