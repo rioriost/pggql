@@ -68,6 +68,23 @@ The PG19 Trixie image uses ICU 76.1, so its explicit comparison test covers
 Unicode 16.0 while the server uses 17.0. Check the reported versions.
 Bookworm's ICU data is too old for these profiles.
 
+For an opt-in PG19 synchronized run on ARM64, reuse a Bookworm test-base
+image and build PostgreSQL 19.0 and ICU 78.3 from checksum-pinned public
+sources inside a disposable guest. This does not change the host or image
+and is not a stock Bookworm result. Put the five Unicode 17.0/CLDR 48 files
+above in `DATA_DIR`; the run needs `curl`, Python 3 and 5 GiB guest memory.
+
+```sh
+make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg19-bookworm \
+  PG_IMAGE=docker.io/library/postgres:19.0-bookworm
+CONTAINER=container TEST_BASE_IMAGE=pggql-test-base:pg19-bookworm \
+  sh tools/test-unicode-sync19.sh "$DATA_DIR"
+```
+
+The runner executes `test/conformance/unicode.sh`, including all XID cases,
+and validates its output with `check_unicode` and the source fingerprint.
+It does not establish conformance for stock Bookworm or the whole standard.
+
 ```sh
 make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-trixie \
   PG_IMAGE=docker.io/library/postgres:18.7-trixie

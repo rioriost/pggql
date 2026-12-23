@@ -65,6 +65,23 @@ Unicode 17.0 には [CLDR 48](https://raw.githubusercontent.com/unicode-org/cldr
 PG19 の Trixie イメージでは ICU が16.0、サーバーが17.0を使うため、試験が出力する
 版の組合せを確認する。Bookworm の ICU データは対象外。
 
+PG19 の同期構成は ARM64 の独立 guest で再現できる。次の opt-in 検証は既存の
+Bookworm test-base を利用するが、その guest 内に PostgreSQL 19.0 と ICU 78.3 を
+固定 SHA-256 の公開ソースから別途ビルドする。ホストや指定イメージを変更せず、
+stock Bookworm の検証ではない。`DATA_DIR` には上記の Unicode 17.0 と CLDR 48 の
+5ファイルを置く。`curl`、Python 3、約5 GiBの guest メモリが必要。
+
+```sh
+make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg19-bookworm \
+  PG_IMAGE=docker.io/library/postgres:19.0-bookworm
+CONTAINER=container TEST_BASE_IMAGE=pggql-test-base:pg19-bookworm \
+  sh tools/test-unicode-sync19.sh "$DATA_DIR"
+```
+
+このコマンドは全 XID を含む `test/conformance/unicode.sh` と現行の
+`check_unicode` を実行し、前後のソース fingerprint を照合する。同期 guest と
+通常 Bookworm の判定を混同せず、Unicode 試験の成功を最低適合全体の証明としない。
+
 ```sh
 make test-base-image TEST_BASE_IMAGE=pggql-test-base:pg18-trixie \
   PG_IMAGE=docker.io/library/postgres:18.7-trixie
