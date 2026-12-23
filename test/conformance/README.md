@@ -182,6 +182,8 @@ unvisited IDs 466, 468, 471, 472 and 473, for 142 of 327 in the earlier
 seven-corpus report. This counts distinct required IDs appearing in at least
 one derivation; it is not production coverage or a conformance score.
 The pattern corpus below increases that count to 181 using the same audit.
+The increase is 39 derived production IDs; it is not a count of newly
+implemented productions. Production 202 already had a derivation.
 The examples use no aggregate sort key, so the Cor.1 §14.10 restriction
 concerning aggregate keys is not exercised by these examples.
 Each accepted program supplies an expansion tree. The checker replays its
@@ -214,6 +216,10 @@ PG18 and PG19 runtime CSVs. A missing
 `xml_witnesses` value means the corpus has no derivation for that production;
 a missing `c_ast_witnesses` value means no checked AST subtree links it to
 the corpus. Neither absence establishes that the parser lacks the syntax.
+Using the same audit, the 1,072 site rows change from 281 sampled, 65 partial,
+708 unverified and 18 external to 362 sampled, 66 partial, 626 unverified
+and 18 external. These site statuses describe corpus observations, not rule
+verdicts. The 327 production rows are counted separately.
 Site-level `expected`, `observed` and `status` columns expose unvisited XML
 alternatives and repetitions separately from production derivations.
 In particular, production 471 only samples choice 1 of 2, and production

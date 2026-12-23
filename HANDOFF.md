@@ -1,6 +1,42 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C2 中間表の観測境界（2026-12-23）
+## 現在の再開点：MATCH 構文証拠の統合（2026-12-23）
+
+構文担当の候補 `1b85fb161e82a620cbf8916d15ed3eb8c4650da0` 単独を、
+`47b456623634486b7ad9be5bbcac98fafb34d6d5` の上に
+`546e4fb7c7a53a5f8d4ea7b873873ec2b9a2c18a` として採用した。候補の祖先には
+旧 simple CASE の別コミットが含まれるため、祖先全体を再適用していない。
+差分は `src/query/parse.c`、`test/types.c`、`test/sql/query_binding_tables.sql`、
+`test/conformance/index.py`、同 README、`test/check_conformance.py` の6ファイル。
+`parse.c` の変更は regression 専用 `pg_gql_test_literal_tokens` の token 分類だけで、
+字句解析・production 実行の挙動変更ではない。台帳 verdict は変更なし。
+
+MATCH の pattern fixture は18入力（受理15・拒否3）を追加し、全体は166→184
+（受理121→136、拒否45→48）。補正 XML の必須 production
+`195, 202, 204–213, 215, 219, 224–230, 232` について、選択した XML 導出を
+計画前 C AST と公開値に接続する。方向、label の演算子優先順位、property pair、
+限定された WHERE を区別するが、すべての構文枝・prose 条件を証明しない。
+実際の監査では `202` は旧 corpus でも導出済み、`234` は今回未訪問。
+`gql.flag` が空であること単独を最低必須の証拠とはしない。
+
+統合側で同じ BNF XML（SHA-256
+`24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f`）と
+同一監査定義を使い、旧 `47b4566` と統合 `546e4fb` を独立に静的照合した。
+327必須 production の導出ありは142→181（+39）、C AST 対象 subtree の
+構造上の候補は65→119。1,072 site 行は sampled 281→362、partial 65→66、
+unverified 708→626、external 18→18。327 production 行は site 行とは別。
+site ごとの XML/C witness 同一入力の交差も出力可能だが、同一 production の
+複数 occurrence を個別に識別せず、完全な C 分岐 trace ではない。数値はいずれも
+実装欠陥数や適合率ではない。
+
+別担当の報告では、候補 `1b85fb1` を PG18.7/19.0 で実行し、各184行の実 CSV
+を corrected XML と照合、index は `2024.csv` と一致し、静的テスト23件が成功。
+統合側でも `python3 -B test/check_conformance.py` は23/23成功したが、
+runtime CSV・index・4構成は再実行していないため、その実行結果は候補側の
+報告として区別する。§5.2 L1.1–L1.5 は partial を維持する。
+旧7b302c8の4構成集計は引き続き当該 SHA にのみ帰属する。
+
+## 前回の再開点：C2 中間表の観測境界（2026-12-23）
 
 基準 `2cef4e5f02e1cb45fc5c98a827993caace6ae910` の実装を変更せず、
 §4.3.6 と必須 ambient query の論理 site を SQL 生成・結果 consumer に接続した。
