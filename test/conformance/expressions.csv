@@ -151,7 +151,8 @@ rules,scope,tests,reason
 21.3:BNF755 21.3:BNF756 21.3:BNF758 21.3:BNF759 21.3:BNF763 21.3:BNF764 21.3:BNF765 21.3:BNF766 21.3:BNF767,required,query_minimum/values query_minimum/token_separation query_minimum/line_separators,Bracketed comments and whitespace including line breaks
 21.3:BNF757 21.3:SR7,required,query_type_resolution/string_sites,Whitespace truncation policy
 21.3:BNF727 21.3:BNF754 21.3:BNF760 21.3:BNF761 21.3:BNF762 21.3:SR9,excluded,,Both line comment introducers require GB02 or GB03
-21.3:BNF768 21.3:BNF769 21.3:BNF770 21.3:BNF771,excluded,,Synonyms and type-key arrows occur in optional match modes or GG02 and explicit reference syntax. Inferred GG01 bindings consume no type keywords
+21.3:BNF768 21.3:BNF769 21.3:BNF770,excluded,,Synonyms and type-key arrows occur in optional match modes or GG02 and explicit reference syntax. Inferred GG01 bindings consume no type keywords
+21.3:BNF771,excluded,,Written node or edge type key label sets containing implies require GG21 under 18.2 CR2 and 18.3 CR3. Inferred GG01 bindings do not write this production
 21.4:BNF772 21.4:BNF773 21.4:BNF774 21.4:BNF775 21.4:BNF776 21.4:BNF777 21.4:BNF778 21.4:BNF779 21.4:BNF782,required,query_iso_flags/terminals,Character repertoire including escape digits and punctuation
 21.4:BNF783 21.4:BNF784 21.4:BNF785 21.4:BNF786 21.4:BNF787 21.4:BNF788 21.4:BNF789 21.4:BNF790 21.4:BNF791,required,query_iso_flags/terminals query_iso_flags/delimiters,Character repertoire including escape digits and punctuation
 21.4:BNF792 21.4:BNF793 21.4:BNF794 21.4:BNF795 21.4:BNF796 21.4:BNF797 21.4:BNF798 21.4:BNF799 21.4:BNF800,required,query_iso_flags/terminals query_iso_flags/delimiters,Character repertoire including escape digits and punctuation

@@ -1453,7 +1453,7 @@ FEATURE_ARM_PARENT_REASONS = {
     496: "GE06 path construction",
     508: "GV50 list constructors",
     636: "GL11 escape disabling",
-    771: "Synonyms and type-key arrows occur in optional match modes or GG02 and explicit reference syntax. Inferred GG01 bindings consume no type keywords",
+    771: "Written node or edge type key label sets containing implies require GG21 under 18.2 CR2 and 18.3 CR3. Inferred GG01 bindings do not write this production",
 }
 FEATURE_ARM_PARENT_NAMES = {
     174: "insert edge undirected",

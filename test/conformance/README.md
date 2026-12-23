@@ -771,10 +771,8 @@ occurrence paths and existing scope/reason decisions under the selected
 GC04/GG01 profile. Each ID has one reference in required lexical union 721
 or character repertoire 783; the other 51 references are in parents the
 existing ledger excludes. This is a direct-parent inventory, not an
-independent proof of every scope decision: for example, the ledger's graph
-type/constrained-reference classification does not identify a specific
-feature for each of 338, 346, 348 and 349. Parent 771 also encompasses
-multiple optional contexts. These need further scope/prose analysis.
+independent proof of every scope decision. The separate scope analysis below
+addresses parents 338, 346, 348, 349 and 771.
 Membership in 721 or 783 alone does not establish a written minimum-program
 witness. Conversely, these checks do not exclude indirect occurrences through
 opaque character predicates, such as quoted text. Those routes remain open.
@@ -798,6 +796,40 @@ PY
 This static audit is not a new runtime or XML derivation witness and does not
 change the 298-input, 249/327, 78-missing or 1,072-site baseline. No conclusion
 is drawn about §5.2 as a whole.
+
+#### Edge and key-label parent scope
+
+The corrected XML routes 338 through undirected edge pattern 335, and 349
+through undirected endpoint pair 347. Section 18.3 CR1 requires GH02 for
+both. Directed endpoint pair 346, and the arrow alternative of connector
+348, occur through the edge type phrase 325. Its two endpoint references
+are aliases; section 18.3 SR2(b) prohibits those aliases in an edge type
+specification directly inside a closed edge reference type. This does not
+exclude the separate directed edge *pattern* with inline node references.
+
+Both edge forms can occur in an explicit nested graph type 309: CREATE
+GRAPH's `of graph type` route needs GG02 and the inline route additionally
+needs GG03 under section 12.4 CR4–5; CREATE GRAPH TYPE needs GG02 under
+section 12.6 CR1. A nested type inside an explicit closed graph reference
+type needs GV60 under section 18.9 CR45. Other closed edge reference routes
+must be considered separately; no blanket GG02 or GV60 gate is asserted
+for written closed node or edge reference types.
+
+Production 771 `implies` has exactly two direct XML parents: node key label
+set 320 and edge key label set 329. Written key label sets require GG21
+under sections 18.2 CR2 and 18.3 CR3, even when the optional label phrase
+is absent. In addition, sections 18.2 SR2 and 18.3 SR2(a,c,d) restrict
+key label sets in the directly enclosing closed node or edge reference
+contexts. Neither optional MATCH modes nor a separate inference feature
+are direct parents of 771. The arrow's separate presence in lexical union
+721 does not establish a written key-label-set witness.
+
+Cor.1 section 24.7 requires GC04 to imply at least one of GG01/GG02, and
+GG02 to imply at least one of GG20–GG23; it does not make GG02, GG21 or
+GH02 follow from this selected GC04/GG01 profile. Cor.1 also changes nearby
+alias and type-label rules but does not change the cited restrictions.
+The scope reasoning does not cover opaque character predicates or prove
+every possible lexical occurrence, and adds no program or runtime witness.
 
 The MATCH fixture derives the written nodes, full-edge directions, label
 operator tree and property pairs from XML and compares them with the C

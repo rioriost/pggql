@@ -1,5 +1,43 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C16 feature-arm の理由訂正（2026-12-24）
+
+出発点は clean `1f13092a5f5a429c22236305261bd9364bdf0015`。
+候補 `efb6b6b8de3ca9010a7c1fe972e881e50e665666` の親
+`b915093efe4296e5a7c169c86b5da2ab740a0b73` は `561b528…` と同 tree。
+候補の `test/conformance/{expressions.csv,index.py,README.md}` の3ファイル net
+だけを byte 一致で採用し、patch SHA-256 は
+`ee4c5c378b9791715561c878ea077e1b7c0c1b2733698765c8aaf692f4ef94bb`。
+説明文を重複固定する追加 Python test は取り込まず、既存の TAP222 検査を保持した。
+
+規範の判断はコーディネーターの原本・Cor.1 照合に帰属する。
+338/349 は §18.3 CR1 の GH02、346/348 は明示 endpoint alias と
+§18.3 SR2(b) の直接 closed EDGE reference 内の制限で区別する。
+inline nested graph route は GG02（inline では加えて GG03）または GV60 の
+個別経路として扱い、すべての closed NODE/EDGE 型を一括除外しない。
+771 の二つの親は §18.2 CR2/§18.3 CR3 の GG21 を要する key label set である。
+GC04/GG01 から GG02/GG21/GH02 を導出せず、他 ID の台帳分割・判定は変更しない。
+台帳の実質差分は771の説明だけで、全 ID の scope/tests は不変と独立照合した。
+
+担当の逆親情報とは別に、中央で公式 BNF を専用 TMP へ再取得し、
+固定 SHA-256 `24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f`
+を照合して既存 Cor.1 interpreter と feature-arm validator を実行した。
+25 ID・76直接 occurrence（lexical 25/excluded 51）を確認し、
+338→335、346→344、348→345、349→347、771→320/329 の直接親を観測した。
+旧771理由、および GC04/GG02・GC04/GG01/GG21 の想定外 profile は
+実 XML でも fail closed。既存の追加/移動/改名・scope/reason/profile 破損対照を含む
+`python3 -B test/check_conformance.py` は実測41/41成功した。
+これは規範本文を XML だけから証明するものではない。
+
+product/test fingerprint は算術親と同じ
+`463ec191b5e5ff36bac5dcc62469f151a9523f783f5bf9a45d2638b1daf21cfd`。
+review fingerprint は `ae296b258c50340c14a84710c3d0ea5c73b5733083705012f6e4e78a6a7d569d`
+から `1809c1dee4afb3bcbe9925ace7ca651e273d922f5e357e5c755cbe49e97cf7c1` へ変わった。
+PG の再実行はなく、直前の算術実績は `1f13092…` の実行のまま保持する。
+既存の Unicode/private lane の実績を新 review 入力へ再帰属させない。
+固定298入力・249/327・残78・1,072 site と §5.2 partial を保持し、
+opaque 経路は unknown、P1 未完・C33 未採用・P2/P3 は不変である。
+
 ## 再開点追記：C25 wide exact 乗算・比較の合算採用（2026-12-24）
 
 出発点は clean `561b528bf90d132a32e680f92b685e24e88093db`。
