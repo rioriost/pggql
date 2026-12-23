@@ -48939,23 +48939,36 @@ material_element_result(const GqlScalarExpr *expr, const GqlValueType *row, uint
 
 #include "direct_projection_binding_type.h"
 
-/* ID067 fixes an exact quotient's scale for a request. When the
- * exact alternative is selected, monadic signs keep that declaration
- * and a product of known-scale operands adds their scales (§20.21). */
+/* §20.21 SR 1 and 2. An exact literal or ID067 quotient fixes its
+ * scale in the exact branch. Use the enclosing operators' rules
+ * only when their input scales are known. */
 static int
-quotient_arithmetic_scale(const GqlScalarExpr *expr)
+known_exact_arithmetic_scale(const GqlScalarExpr *expr)
 {
+	int			left;
+	int			right;
+
 	check_stack_depth();
-	if (!ordinary_scalar_arithmetic(expr) || !expr->request_semantics)
+	if (!expr || !expr->request_semantics)
+		return GQL_UNKNOWN_EXACT_SCALE;
+	if (expr->kind == GQL_SCALAR_LITERAL && !expr->value.parameter)
+	{
+		Oid			type = scalar_natural_type(expr);
+
+		if (supported_numeric_type(type) && type != FLOAT8OID)
+			return gql_scalar_declared_scale(expr).value;
+	}
+	if (!ordinary_scalar_arithmetic(expr))
 		return GQL_UNKNOWN_EXACT_SCALE;
 	if (expr->kind == GQL_SCALAR_DIVIDE)
 		return GQL_EXACT_QUOTIENT_SCALE;
+	left = known_exact_arithmetic_scale(expr->left);
 	if (monadic_sign(expr))
-		return quotient_arithmetic_scale(expr->left);
+		return left;
+	right = known_exact_arithmetic_scale(expr->right);
 	if (expr->kind == GQL_SCALAR_MULTIPLY)
-		return add_declared_exact_scales(quotient_arithmetic_scale(expr->left),
-										 quotient_arithmetic_scale(expr->right));
-	return GQL_UNKNOWN_EXACT_SCALE;
+		return add_declared_exact_scales(left, right);
+	return Max(left, right);
 }
 
 GqlValueType *
@@ -49151,7 +49164,7 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 		 * make even two arithmetic columns fail declared comparability. */
 		if (resolved_numeric_projection(expr) || (scalar && scalar_is_arithmetic(scalar)))
 		{
-			int			scale = quotient_arithmetic_scale(scalar);
+			int			scale = known_exact_arithmetic_scale(scalar);
 
 			if (scale == GQL_UNKNOWN_EXACT_SCALE)
 				scale = GQL_MAX_EXACT_SCALE;

@@ -4092,19 +4092,23 @@ check_open_quotient_descriptor(void)
 {
 	static const char source[] =
 		"MATCH (n:N) RETURN n.v/2 AS q, +(n.v/2) AS pos, -(+(n.v/2)) AS neg,"
-		" (n.v/2)*(1/2) AS p";
+		" (n.v/2)*(1/2) AS p, n.v/2+1 AS a, (n.v/2)*(1/2)-(1/2) AS d";
 	static const char sql[] =
 		"SELECT array_agg(value.exact ORDER BY value.exact) = ARRAY[0.5,1]::numeric[]"
 		" AND bool_and(scale(value.exact) = 1000 AND value.approximate IS NULL)"
 		" AND bool_and(pos.exact = value.exact AND neg.exact = -value.exact AND"
 		" scale(pos.exact) = 1000 AND scale(neg.exact) = 1000)"
 		" AND bool_and(product.exact = value.exact/2 AND scale(product.exact) = 2000)"
+		" AND bool_and(added.exact = value.exact+1 AND scale(added.exact) = 1000)"
+		" AND bool_and(delta.exact = product.exact-0.5 AND scale(delta.exact) = 2000)"
 		" FROM gql.request($1) AS r(q gql.property_scalar, pos gql.property_scalar,"
-		" neg gql.property_scalar, p gql.property_scalar),"
+		" neg gql.property_scalar, p gql.property_scalar, a gql.property_scalar, d gql.property_scalar),"
 		" LATERAL gql.unpack_numeric_scalar(r.q) AS value,"
 		" LATERAL gql.unpack_numeric_scalar(r.pos) AS pos,"
 		" LATERAL gql.unpack_numeric_scalar(r.neg) AS neg,"
-		" LATERAL gql.unpack_numeric_scalar(r.p) AS product";
+		" LATERAL gql.unpack_numeric_scalar(r.p) AS product,"
+		" LATERAL gql.unpack_numeric_scalar(r.a) AS added,"
+		" LATERAL gql.unpack_numeric_scalar(r.d) AS delta";
 	static const char *const scopes[] = {"MATCH (n:N)", "MATCH (n:Missing)"};
 	Oid			argtype = TEXTOID;
 	Datum		argument = CStringGetTextDatum(source);
@@ -4115,7 +4119,8 @@ check_open_quotient_descriptor(void)
 	{
 		const GqlQuery *query = fixed_result_query("ctx25", psprintf(
 			"%s RETURN n.v/2 AS q,n.v+1 AS s,1/2 AS c,"
-			" +(n.v/2) AS pos,-(+(n.v/2)) AS neg,(n.v/2)*(1/2) AS p,(1/2)*(1/2) AS cp",
+			" +(n.v/2) AS pos,-(+(n.v/2)) AS neg,(n.v/2)*(1/2) AS p,(1/2)*(1/2) AS cp,"
+			" n.v/2+1 AS a,(n.v/2)*(1/2)-(1/2) AS d",
 			scopes[i]));
 		const GqlValueType *row = query->sites->composite.result->element;
 		const GqlValueType *quotient = checked_result_field(query, "q", GQL_TYPED_ANY, true, -1);
@@ -4137,6 +4142,8 @@ check_open_quotient_descriptor(void)
 		VERIFY(!product->open && list_length(product->members) == 2);
 		VERIFY(gql_type_component(gql_closed_field_type(row, "p"), GQL_TYPED_FLOAT));
 		VERIFY(product_exact && !gql_type_precedence(product_control, product_exact));
+		VERIFY(!gql_type_precedence(quotient, checked_result_field(query, "a", GQL_TYPED_ANY, true, -1)));
+		VERIFY(!gql_type_precedence(product, checked_result_field(query, "d", GQL_TYPED_ANY, true, -1)));
 	}
 	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) UNION ALL SELECT FROM gql.flag($1,'ctx25')",
 							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
