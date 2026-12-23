@@ -1,5 +1,48 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C19 input ORDER BY の型 admission（2026-12-23）
+
+出発点は clean `ab3932887aad5bd44a8b09bb7b388df1bf589b05`。
+直接の候補 `8212c67a87f81a91e463dce60d815776773b072b` の
+`src/query/plan.c`、`test/sql/query_minimum.sql`、`docs/phase_2a_query_en.md` の
+net のみを採用。候補と採用 patch は byte 一致し、SHA-256 は
+`e04aa53f0833af11cbf768d3cc4c5cce85c74bab60977d185a35c81cc66e5c31`。
+HANDOFF 追記前の staged tree は候補 tree
+`bae0c50ae7b2d563c800c0aadf6154ca0c276336` と完全一致。
+
+旧 flat `resolve_read_input_order` 限定の数値 operand 検査を、共通の
+`lower_fixed_sort_key` で input sort NULL を default する前に移動。
+通常・初期・packed MATCH 間の input sort で、数値 context がない符号付き NULL を
+行数に依存せず検査する。算術 emitter や出力型は変更しない。
+24/25 MATCH stage の pack 閾値と material 2行/empty 0行を分け、
+`-NULL`、第2 key、CASE、COALESCE は `42000` と
+`Status: error: syntax error or access rule violation` DETAIL を確認。
+裸 `NULL`、数値 context の `(-NULL) + 1e0` と CASE は受理し、
+両形式の `gql.flag` が空であることと実際の pack 状態も assertion で検査する。
+graph-free 初期 sort の負/正対照も含む。flag 空だけを必須判定の根拠にはしない。
+
+担当 `03057e52…` の同一 candidate tree で、基準 PG18 は新規回帰に失敗、
+候補 PG18/19 は focused SQL 5件と34 case観測に成功したとの報告に帰属する。
+それとは別に中央で統合 snapshot の PG18.7/19.0 Bookworm に対し、
+`make -s -f Makefile.pgxs installcheck 'REGRESS=query_minimum query_semantics' ISOLATION= TAP_TESTS=`
+を各1回実行し、それぞれ2/2成功。上記の material/empty、両 flag、診断と数値 context は
+`query_minimum` 内の assertion による確認である。通常 GQ14 SORT/optional page の
+既存対照を保持し、この有限回帰から C19 全体の閉鎖は主張しない。
+
+この product/test fingerprint は
+`3dfc84cd1dbac3451c49afb9e8c1e867ecefe18ecf093e6badb6a70a67793c57`。
+共通台帳・verdict・P2/P3 は変更せず、今回 full matrix は未実行。P1 は未完。
+
+### C33 別候補の帰属
+
+別ローカル branch `rioriost-p1-private-icu-verification` の
+`e620b82bcfce96d79c2a4c9628e1053c8490057a` は今回取り込んでいない。
+担当報告による正常配置/relocated の両 PG wrapper と最終 ELF 検査失敗時 rollback は
+別候補の検証であり、元 probe の source fingerprint
+`d19c2ccedf1a1d5e7b868c89f366a82b416ba9195c95fd76dee22baa07b8c393` に帰属。
+別 snapshot の Unicode corpus や profile を今回の中央・通常 Bookworm の成功へ転用せず、
+通常 Bookworm の4件 unverified を維持する。
+
 ## 再開点追記：C28 sibling 相関と C27 DISTINCT NULLIF（2026-12-23）
 
 出発点は C16 feature-arm 統合 commit `2818e2a8b6562affba50fcade54260b39e5ccd0f`。

@@ -15332,7 +15332,14 @@ lower_fixed_sort_key(const GqlQuery *query, const GqlBindings *bindings, GqlOrde
 
 	expr->order_key = true;
 	if (request_reference_diagnostics(query))
+	{
+		/* §16.17 SR 5 e). Every fixed input key keeps its operand
+		 * context, including initial and packed intermediate sorts. */
+		if (can_stage_fixed_predicates(query) && expr->kind == GQL_EXPR_COMPOUND &&
+			expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
+			check_scalar_operand_null_signs(expr->compound);
 		default_input_sort_null(expr);
+	}
 	if (!can_stage_fixed_predicates(query))
 		return;
 	if (expr->kind == GQL_EXPR_COMPOUND && request_reference_diagnostics(query))
@@ -15497,7 +15504,6 @@ static void
 resolve_read_input_order(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan, Oid graphid)
 {
 	bool		saved = bindings->before_group;
-	bool		check_null_signs;
 
 	bind_read_pages(query, &query->input_page, query->npatterns, bindings);
 	bindings->before_group = true;
@@ -15528,9 +15534,6 @@ resolve_read_input_order(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 			}
 		}
 	}
-	check_null_signs = flat_fixed_read(query, plan) && query->npatterns != 0 &&
-		!query->batched_fixed_match && !query->batched_input_order &&
-		!query->has_match_pages && !query->exists_bodies && !query->table_expressions;
 	for (const GqlPageClause *page = &query->input_page; page != NULL; page = page->next)
 	{
 		ListCell   *cell;
@@ -15557,12 +15560,6 @@ resolve_read_input_order(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 						 errmsg("GQL ORDER BY before RETURN does not support vertical aggregates"),
 						 internalerrquery(query->source),
 						 internalerrposition(key->expr->position)));
-			/* §16.17 SR 5 e). The key takes the expression's type.
-			 * A local choice predicate keeps its operand context. */
-			if (check_null_signs && page->statements &&
-				key->expr->kind == GQL_EXPR_COMPOUND &&
-				key->expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
-				check_scalar_operand_null_signs(key->expr->compound);
 			lower_fixed_sort_key(query, bindings, key);
 			if (query->batched_input_order)
 				resolve_result_expr(query, bindings, plan, key->expr, graphid, GQL_USE_OPEN_SCALAR);

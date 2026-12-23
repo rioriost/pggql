@@ -1792,6 +1792,13 @@ or a `CASE` result arm, remains subject to the ordinary-expression rules,
 as it is in `RETURN`. Supported horizontal aggregates and the direct SQL
 behavior are unchanged.
 
+Input sort keys also retain their numeric operand requirements before any
+rows are read, including leading sorts and sorts between packed MATCH stages.
+For example, `ORDER BY -NULL` and `ORDER BY 1, -NULL` report `42000`, even on
+empty input; ordering supplies no numeric type to the signed NULL. Bare
+`ORDER BY NULL` and numeric-context keys such as `ORDER BY (-NULL) + 1e0`
+remain valid. The same check applies to local CASE and COALESCE operands.
+
 Requests also reject an `EXISTS` in an aggregate operand or in a terminal
 sort key with `42000`, including graph-pattern and direct `MATCH`-block shorthand:
 both rewrite to a nested query (§14.10, §19.4, §20.9). `EXISTS` in an input sort

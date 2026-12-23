@@ -9286,6 +9286,81 @@ BEGIN
 END $input_sort_choice_result_null$;
 ROLLBACK;
 
+-- §§16.17 SR 5 e), 20.21 SR 3 and 21.2 SR 67. Intermediate
+-- sort admission is independent of packing and input cardinality.
+BEGIN;
+DO $packed_sort_null_admission$
+DECLARE
+    stages integer;
+    fixture record;
+    key text;
+    prefix text;
+    suffix text;
+    source text;
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH packed_sort_null_sites ANY');
+    PERFORM gql.request('SESSION SET GRAPH packed_sort_null_sites');
+    PERFORM gql.request('INSERT (p:Pad)-[:Forward]->(:Middle)-[:Back]->(p)');
+    PERFORM gql.request('INSERT (:Source)-[:Link]->(:Leaf)');
+    PERFORM gql.request('INSERT (:Source)-[:Link]->(:Leaf)');
+    FOR stages IN 24..25 LOOP
+        SELECT string_agg(format(' MATCH (p)-[:Forward]->(m%s:Middle)-[:Back]->(p)',i),
+                          '' ORDER BY i) FILTER (WHERE i<=13),
+               string_agg(format(' MATCH (p)-[:Forward]->(m%s:Middle)-[:Back]->(p)',i),
+                          '' ORDER BY i) FILTER (WHERE i>13)
+            INTO prefix,suffix FROM generate_series(1,stages) AS s(i);
+        FOR fixture IN SELECT * FROM (VALUES ('Source',2),('Absent',0)) AS inputs(label,row_count) LOOP
+            source := format('MATCH (p:Pad) MATCH (n:%s)-[:Link]->(:Leaf)',fixture.label)||prefix;
+            q := source||' ORDER BY n'||suffix||' RETURN TRUE AS v';
+            ASSERT pg_temp.fixed_match_packing('packed_sort_null_sites',q)=(stages=25),q;
+            FOREACH key IN ARRAY ARRAY[
+                '-NULL','1, -NULL','CASE WHEN TRUE THEN -NULL ELSE NULL END','COALESCE(-NULL,1)'
+            ] LOOP
+                q := source||' ORDER BY '||key||suffix||' RETURN TRUE AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                    AND NOT EXISTS (SELECT FROM gql.flag(q,'packed_sort_null_sites')),q;
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v boolean);
+                    RAISE EXCEPTION 'accepted a nonnumeric intermediate sort key in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                        AND detail = 'Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+            FOREACH key IN ARRAY ARRAY[
+                'NULL','(-NULL) + 1e0','CASE WHEN TRUE THEN -NULL ELSE 1 END'
+            ] LOOP
+                q := source||' ORDER BY '||key||suffix||' RETURN TRUE AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                    AND NOT EXISTS (SELECT FROM gql.flag(q,'packed_sort_null_sites')),q;
+                ASSERT pg_temp.fixed_match_packing('packed_sort_null_sites',q)=(stages=25),q;
+                ASSERT (SELECT count(*)=fixture.row_count AND coalesce(bool_and(v),true)
+                    FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+    q := 'ORDER BY -NULL RETURN TRUE AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+        AND NOT EXISTS (SELECT FROM gql.flag(q,'packed_sort_null_sites')),q;
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'accepted a nonnumeric initial sort key in %',q;
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+            AND detail = 'Status: error: syntax error or access rule violation',q;
+    END;
+    q := 'ORDER BY NULL RETURN TRUE AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+        AND NOT EXISTS (SELECT FROM gql.flag(q,'packed_sort_null_sites')),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(v) FROM gql.request(q) t(v boolean)),q;
+END $packed_sort_null_admission$;
+ROLLBACK;
+
 -- §4.15.4 D16. Read the same material and null-extended parent
 -- fields from an inner candidate on both sides of the pack threshold.
 BEGIN;
