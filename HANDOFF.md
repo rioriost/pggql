@@ -1,33 +1,62 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-2026-12-21 JST、利用者の指示で開発・検証を中断した。ローカルの `main` に引き継ぐ実装は **Q195**。最後まで検証したソース一式をコミット `5c05612fb3f9f6303b276247282f372e001d9870` に保存した。その Git ツリー `87dbcc119ad096e45046d763e6f12a05b420577b` は Q195 の検証記録と一致する。この文書はその後に追加した。
+2026-12-23 JST に利用者の指示で作業を一時停止した。作業ディレクトリは `~/Git_Managed/pggql`、現在のブランチはローカルの `main`。再開の基準は Q382 の検証済み実装 `e3244f047d4bd1e352f750d7460d91c156a84670`。
 
-## ゴールと判定基準
+## 全体の目標と現在の目標
 
-優先順は **P1 ISO GQL 最低適合 → P2 Lean → P3 Frama-C**。3項目すべてが検証済みの100%に達した時点で正式版を **1.0.2** とする。現在の開発版は `1.0.2-alpha1`、直近の正式版は `1.0.1`。部分対応、未検証、別ツリーの結果は合格件数に加えない。リリース日設定・タグ・公開は別作業。
+優先順は **P1 ISO GQL 最低適合 → P2 Lean → P3 Frama-C**。3項目すべてで検証済みの100%に達した時点を正式版 **1.0.2** とする。現在の開発版は `1.0.2-alpha1`、直近の正式版は `1.0.1`。リリース日設定、タグ作成、公開は別作業。
 
-| 項目 | 最後に確認した範囲 | 残作業 |
-| --- | --- | --- |
-| ISO/IEC 39075:2024 と Cor.1 の必須規則 | Q195。Unicode データを同期した PG18・19 の組で **1,183/1,325（89.28%）**、残り142件は部分対応。通常の Bookworm の組では **1,174/1,325（88.60%）**、部分対応142件、未検証9件 | 必須規則すべての合格まで全体の `conformance_percent` は `null`。§24.2 は同期環境で10/12、Bookwormで6/12。同期環境で残るのは `24.2:model` と `24.2:semantics` |
-| Lean | 360見出し中266に部分的な直接対応、うち261に名前付き定理。完全な意味保存を確認できた節は未計上 | 見出し対応と、実行可能な C 実装との意味保存の証明を区別する。[Lean 監査](docs/lean_audit_ja.md)・[pdd-kit の使い方と制約](docs/pdd_kit_ja.md) |
-| Frama-C | 全体の WP 実行を最後に確認した Q182 で、選択した659関数の局所証明義務は13,931/13,931。全定義に対する関数カバー率は PG18 が659/2,941（22.41%）、PG19 が659/2,947（22.36%） | Q195 と Q182 では WP 入力の指紋が異なる。新しいツリーで全 WP と両バージョンの関数棚卸しを再実行してから数値を更新する |
+現在は **P1**。ISO/IEC 39075:2024 と Cor.1 の必須規則 **1,325件すべて**の合格を目指す。部分判定、未検証、別のソースツリーでの結果は合格件数から除外する。新しい候補ごとに、同一コミットを PostgreSQL 18.7・19.0 の通常 Bookworm と Unicode 同期の4構成で検証する。
 
-## 完了している検証
+| Q382 の環境 | 検証済み合格 | 部分判定 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| 通常 Bookworm | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+| Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
 
-Q195 は PostgreSQL 18.7・19.0 の Bookworm と Unicode 同期の計4構成で、各構成 SQL 48、隔離22、TAP 219が成功。対象3スイートも両バージョンで成功。規則集計19、配布検査9、形式監査70件が成功し、ISO 2024 の索引を照合した。GCC・Clang の警告ゲートを通過し、scan-build の4レポートで診断0件。開発版アーカイブ709エントリを検査済み。
+両環境で `24.2:model` と `24.2:semantics` は部分判定。台帳上のモデルの前提規則は合格299・部分57、意味論の前提規則は合格1,190・部分123。これらの前提集合は重複する。Bookworm の未検証4件は `24.2:2.version`、`24.2:2.UTS10`、`24.2:2.UAX15`、`24.2:2.UAX31`。P1 全体の `conformance_percent` は `null`。
 
-直近では、`NULLIF` が比較を実行する条件と返す診断、条件評価・射影・重複排除の順序、プランの NULL チェック順を修正・検証した。`5.3.1:D3` は合格。`5.3.1:D6`、`4.8.2:D4`、`16.17:SR1` は追加証拠があっても部分対応のまま。
+## 完了した作業
 
-## 再開する場所
+- Q195 の実装 `5c05612` と、Q196 の当初の保存地点 `ab46ffe` を Git 履歴に保持。Q196 を再開して、COALESCE と等価な検索 CASE の宣言型、NULL 許容性、比較 NULL の文脈型を検証した。裸の NULL、括弧付き NULL、型付き NULL の区別を回帰に残した。
+- `de20558` から着手した §19.10 の単純 CASE を Q211 `873e8c32d34ef641ede41b3ddbeb65b525184b96` で検証した。SOURCE／DESTINATION の両束縛と NULL の対照を含む。[Q211 照合記録](.local-work/p0/paused-handoff/evidence/current/q211-simple-case-endpoint-predicate-final/integrity.log)
+- PR #9 の PG18.7 回帰修正 `7178667` と PR #10 の Release Gate 型比較修正 `4bcbe6a` は現行履歴に含まれる。
+- Q375〜Q378 では単位集約を使う部分文字列の宣言型と、開放グラフの商・単項符号・積が持つ正確数の宣言尺度を確認した。Q376 で §4.12.8 D3 の型名一致を合格に更新した。
+- Q379 `e54d542` で §4.17.4.2 D1 の入力宣言型の NULL 許容性整合を合格に更新した。Q380 `5716fb3` で加減算の確定尺度を保持し、Q381 `5e0e32f` と Q382 `e3244f0` で CASE・COALESCE が裸の NULL または共通の尺度を持つ算術結果枝を選ぶ場合の宣言型を修正した。
+- Q382 の4構成で、各構成の対象 SQL 7/7、全 SQL 48/48、分離テスト22/22、TAP 219/219 が成功した。台帳テスト19件、補正済み ISO 索引、ソースアーカイブ678パス、検証入力・規則台帳・Unicode データ・PG19 アーカイブの指紋を照合した。[Q382 照合記録](.local-work/p0/paused-handoff/evidence/current/q382-equal-open-conditional-scales-final/integrity.log)
 
-1. `~/Git_Managed/pggql` の `main` を起点に、新しい作業ブランチを作る。`git status --short --branch`、`git show -s --format=%T 5c05612` と下記の `round195/tree-id` を照合する。引き継ぎ文書を含むマージ後のツリー ID はソース検証時と異なる。
-2. **途中の Q196 はローカルブランチ `codex/wip-coalesce-q196`（`ab46ffe55448188c5d9a1ca4c6e9f3425d35a563`）に保存した。** `git diff 5c05612..codex/wip-coalesce-q196` で実装・回帰・台帳の6ファイルを確認する。型付きの NULL 許容 BOOL/STRING を含む `COALESCE` の宣言型を扱う候補で、未統合。裸の NULL を含む結果の宣言型は要再検討。§20.7 SR1・SR3〜SR5、§21.2、§22.18〜22.19 を照合し、先頭・末尾の裸 NULL、括弧付き NULL、型付き NULL の各形で、等価な検索 CASE と値・結果列の型・NULL 許容性を比較する。Q199 の独立した観察では、末尾の裸 NULL に対して両者の値が一致しても宣言型が異なることを PG18.7・19.0 で確認した。観察用の合格は規格適合の証明に加えない。
-3. Q196 では通常の Bookworm 用ローカルイメージの取得が失敗し、Unicode 同期の全回帰の再試行は中断した。両環境で同一候補の全回帰を取り直す。専用イメージの再構築は `tools/build-test-base-image.sh` と `Makefile` のバージョン指定を参照する。この Mac では `.local-work/p0/base/pg19.tar.gz` を既存の PG18 Trixie 一時コンテナに展開して PG19.0 の同期環境を再現できる。手順は `.local-work/p0/q199-coalesce-trailing-null/check-existing-pg19.sh`。通常の Bookworm の計測は別途必要。
-4. `tools/iso_coverage.py --help` と [§24.2 の台帳](docs/iso_24_2_ja.md) に従い、`test/conformance/` の個別規則と実際の SQL 経路を対応させる。両バージョンの実行ログ・結果の指紋・必須分母を照合し、残る2項目と142件の部分対応を更新する。Q149・Q150・Q158 は以前に隔離または調査停止した経路。中断時の個別記録を参照し、通常の自動回帰に組み込まない。
-5. 次に Lean の節別証明と C との対応、Frama-C の全体 WP と関数分母を更新する。現行のリリースゲートを維持する。
+P2 の履歴値は360見出し中266に部分的な直接対応、うち261に名前付き定理。Lean と実行可能な C の意味保存を全体で検証する作業が残る。[Lean 監査](docs/lean_audit_ja.md)・[pdd-kit の制約](docs/pdd_kit_ja.md)
 
-## この Mac の証拠と一時ファイル
+P3 の履歴値は Q182 の局所 WP 証明義務13,931/13,931、選択659関数。関数分母は PG18 が2,941、PG19 が2,947。P2・P3 の履歴値は当時の入力に対応するため、Q382 を基準に全体の棚卸しと実行を改めて行う。[Q182 記録](.local-work/p0/paused-handoff/evidence/historical/round182/README.md)・[Frama-C の手順](formal/frama-c/README.md)
 
-- リポジトリ外の検証記録は `~/.codex/visualizations/2026/12/17/01a283e5-e3fd-7bf3-a1a7-bb1def45eda0/pggql-p0-iso/`。Q195 の確定値は `round195/integrity.log`、`bookworm/result.json`、`paired/result.json` と各構成の `rules.csv`、PGログ、`scan/`。形式検証の前回全体結果は `round182/README.md` と `wp.log`。途中の `round196/` には中断ログも含まれる。
-- リポジトリ内の Git 管理外の作業領域は `.local-work/p0/`。`buildpath` は最後に統合した `proof195/candidate` を指す。`proof145/ACTIVE.md` は経緯、`proof196/{base,pre,candidate}` は作業途中、`q199-coalesce-trailing-null/` は独立観察用。規格資料、Unicode データ、ローカル証拠は別マシンに Git だけで引き継がれない。
-- 容量整理では、ハッシュが一致した終了済みの Lean ビルドの複製を削除し、同一内容の検証成果物は APFS で領域共有した。内訳は `.local-work/p0/session-cleanup-dec21/` の `README.md`、`compiled/generated.log`、`remaining/generated.log`。会話履歴と検証記録は保持した。
+## 作業中の内容と未確定点
+
+- Q382 の後続候補は読み取り調査の段階。正確数の宣言尺度が異なる動的な結果枝について、§22.18 の型結合と §18.9 SR89(d)・(h) の正規化を照合した。GV65・GV67 を使う閉じた共用体では、現在の正規化方針に沿う候補として尺度1,000と2,000の DECIMAL 成分と FLOAT64 成分がある。最低適合台帳での SR2 と任意機能側の規則の関係が残るため、機能フラグが空という事実だけでこの型を最低適合の必須結果とは判定しない。実装変更と四構成の検証は未着手。
+- §20.1 SR1 は、普通のスカラー式と文の省略結果の型を区別できるところまで確認した。継承フィールドと書き換え後の全値式へ適用できる証拠が残るため部分判定。§4.12.3 D1 と §4.16.5.1 D8・D9 も、公開記述子の完全性を引き続き確認する。
+- §16.3 GR6(f) の単位行からの最初の名前付き MATCH と §22.13 の整合、実際に長さが NULL になる場合の §20.24 SR1 と GR1(c) の整合は未確定。§24.2 の他の必須残件は各環境の `rules.csv` と `prerequisites.csv` を起点にする。
+- 過去の隔離・中断調査には各記録に記載した切り分けを適用する。今回の引き継ぎ時点では実行中の検証コンテナはない。
+
+## ローカル main と作業履歴
+
+- 統合前のローカル `main` は `aacc129`。Q382 へ進めた後、旧試行・比較用の31ブランチの履歴を `248a52104a875d4629ece54e8ccfef2470620dd1` でマージした。作業ブランチ166本すべての統合前の先端が `main` の祖先にある。旧試行の親コミットを保持し、使用する実装は検証済みの採用版とした。[統合前のブランチ一覧](.local-work/p0/paused-handoff/local-branches-before.tsv)・[旧試行と採用コミットの対応](.local-work/p0/paused-handoff/archived-branch-correspondence.tsv)
+- Q382 と履歴統合コミットのツリー ID はともに `8deedef16dac0f6b0f2dc5159e399e19e4add46b`。この引き継ぎ文書のコミットは文書差分を加える。検証済みソースの基準コミットは `e3244f0`。
+- 追加 worktree はすべて `.local-work/p0/` 以下にある。Q197 のローカル観察用 `test/types.c` 差分と SQL・ログ、Q310 の Python キャッシュは元の作業ツリーに保持した。[worktree 一覧](.local-work/p0/paused-handoff/worktrees-before.txt)・[Q197 の観察用差分](.local-work/p0/paused-handoff/q197-local-probe.patch)
+
+## 再開手順
+
+1. `~/Git_Managed/pggql` で `git status --short --branch` を確認し、`git diff --name-only e3244f0..main` が引き継ぎ文書だけであることを照合する。リモートを取り込む場合は、新しい変更を確認してから検証対象のソースを確定する。
+2. [ローカルの検証記録](.local-work/p0/paused-handoff/P1-Q303-Q382.md) と [§24.2 の台帳](docs/iso_24_2_ja.md) を読み、残件の規則と通常の実行経路を選ぶ。実装候補は検証済み基準から `git switch -c codex/p1-<topic> e3244f0` で分岐できる。これにより、旧検証手順が要求する候補の直接の親コミットと、基準の検証記録を一致させられる。
+3. `.local-work/p0/q382-verify/` に使用した検証手順がある。新候補用に複製し、親コミット、基準ツリー、意図した台帳の差分を設定する。対象回帰、全回帰、規則集計を PostgreSQL 18.7・19.0 × 通常 Bookworm・Unicode 同期で通す。成功した候補のコミットとツリーを固定してから `main` へ取り込み、取り込み後の実行・台帳入力の指紋も比較する。
+4. 必要なローカル素材は `.local-work/p0/base/pg19.tar.gz`、`.local-work/p0/sync/`、`.local-work/p0/iso.txt`、`.local-work/p0/cor.txt`、`.local-work/p0/cor.pdf` と `docs/ISO_IEC_39075_2024.pdf`・`docs/iso39075/`。コンテナが必要なら `tools/build-test-base-image.sh` と検証手順にあるバージョン指定を確認する。
+
+Q382 の照合用指紋
+
+| 種別 | SHA-256 |
+| --- | --- |
+| 実行入力 | `de3b3d2b186622940da3f71d0eb99aef9421b03dc483a9cc491b99cf7198537b` |
+| 台帳入力 | `8eac6ffabebf0400f1469e47b5e90a049b3a27d1babc6bae95bf85b33e8317a6` |
+
+## 証拠の保管場所
+
+プロジェクトの検証記録を `.local-work/p0/paused-handoff/evidence/` に複製した。現在の作業の記録は [current](.local-work/p0/paused-handoff/evidence/current/)、Q195 までの検証と形式監査の既存記録は [historical](.local-work/p0/paused-handoff/evidence/historical/)。[コピーの照合ログ](.local-work/p0/paused-handoff/evidence-copy-check.log) にある **49,381ファイル**と124リンクを元の記録と比較した。Q195 の確定値は [round195 の照合ログ](.local-work/p0/paused-handoff/evidence/historical/round195/integrity.log) にある。Q382 の規則台帳は [Bookworm](.local-work/p0/paused-handoff/evidence/current/q382-equal-open-conditional-scales-final/bookworm/rules.csv) と [Unicode 同期](.local-work/p0/paused-handoff/evidence/current/q382-equal-open-conditional-scales-final/paired/rules.csv) の各ファイルを参照する。
+
+`.local-work/` とローカルの規格資料は Git 管理外にある。この Mac の `~/Git_Managed/pggql` を移す場合は、Git 履歴と作業ディレクトリ全体を一緒に引き継ぐ。
