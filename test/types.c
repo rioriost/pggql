@@ -5082,33 +5082,58 @@ static void
 check_unit_result_type_names(void)
 {
 	static const char source[] =
-		"RETURN CASE WHEN TRUE THEN 1/8 END AS q,"
+		"RETURN CHAR_LENGTH('x') AS i, COUNT(*) AS c, 1e0 AS f,"
+		" CASE WHEN TRUE THEN 1/8 END AS q,"
 		" CASE WHEN TRUE THEN (1/8)*(1/1) END AS p,"
 		" CASE WHEN FALSE THEN TRUE END AS b, CASE WHEN FALSE THEN 'x' END AS s";
 	static const char sql[] =
 		"SELECT q = 0.125 AND p = q AND pg_catalog.scale(q) = 1000"
-		" AND pg_catalog.scale(p) = 2000 AND b IS NULL AND s IS NULL"
-		" FROM gql.request($1) r(q numeric, p numeric, b boolean, s text)";
+		" AND pg_catalog.scale(p) = 2000 AND b IS NULL AND s IS NULL AND i = 1 AND c = 1 AND f = 1"
+		" FROM gql.request($1) r(i integer, c bigint, f float8, q numeric, p numeric, b boolean, s text)";
+	static const char *const names[] = {"INT32", "INT64", "FLOAT64", "DECIMAL", "DECIMAL", "BOOLEAN", "STRING"};
 	GqlQuery   *query = working_query(source);
+	const GqlValueType *integer = checked_result_field(query, "i", GQL_TYPED_DEC, true, 0);
+	const GqlValueType *count = checked_result_field(query, "c", GQL_TYPED_DEC, false, 0);
+	const GqlValueType *approximate = checked_result_field(query, "f", GQL_TYPED_FLOAT, false, 10);
 	const GqlValueType *quotient = checked_result_field(query, "q", GQL_TYPED_DEC, true, 1000);
 	const GqlValueType *product = checked_result_field(query, "p", GQL_TYPED_DEC, true, 2000);
 	const GqlValueType *boolean = checked_result_field(query, "b", GQL_TYPED_BOOL, true, -1);
 	const GqlValueType *string = checked_result_field(query, "s", GQL_TYPED_STRING, true, -1);
-	GqlNumericDescriptor q;
-	GqlNumericDescriptor p;
+	const GqlValueType *types[] = {integer, count, approximate, quotient, product, boolean, string};
+	const GqlValueType *variants[lengthof(types)][2];
+	GqlNumericDescriptor numeric;
+	GqlSimpleDescriptor simple;
 	Oid			argtype = TEXTOID;
 	Datum		argument = CStringGetTextDatum(source);
 	Datum		result;
 	bool		isnull;
 
-	VERIFY(gql_numeric_descriptor(quotient, &q) && !strcmp(q.preferred, "DECIMAL(132072,1000)"));
-	VERIFY(gql_numeric_descriptor(product, &p) && !strcmp(p.preferred, "DECIMAL(133072,2000)"));
-	VERIFY(gql_types_compatible(quotient, product) && gql_types_compatible(product, quotient));
+	VERIFY(gql_numeric_descriptor(integer, &numeric) && !strcmp(numeric.preferred, "INT32"));
+	VERIFY(gql_numeric_descriptor(count, &numeric) && !strcmp(numeric.preferred, "INT64"));
+	VERIFY(gql_numeric_descriptor(approximate, &numeric) && !strcmp(numeric.preferred, "FLOAT64"));
+	VERIFY(gql_numeric_descriptor(quotient, &numeric) && !strcmp(numeric.preferred, "DECIMAL(132072,1000)"));
+	VERIFY(gql_numeric_descriptor(product, &numeric) && !strcmp(numeric.preferred, "DECIMAL(133072,2000)"));
+	VERIFY(gql_simple_descriptor(boolean, &simple) && !strcmp(simple.preferred, "BOOLEAN"));
+	VERIFY(gql_simple_descriptor(string, &simple) && !strcmp(simple.preferred, "STRING"));
+	/* §4.12.8. Compare names independently of additional metadata
+	 * such as the precision and scale in a DECIMAL specification. */
+	for (int i = 0; i < lengthof(types); i++)
+		for (int nullable = 0; nullable < 2; nullable++)
+			variants[i][nullable] = gql_type_variant(types[i], nullable);
+	for (int i = 0; i < lengthof(types); i++)
+		for (int j = 0; j < lengthof(types); j++)
+			for (int left = 0; left < 2; left++)
+				for (int right = 0; right < 2; right++)
+				{
+					bool		compatible = left == right && !strcmp(names[i], names[j]);
+
+					VERIFY(gql_types_compatible(variants[i][left], variants[j][right]) == compatible);
+				}
 	VERIFY(gql_types_compatible(boolean, parsed_scalar_field("BOOL", true)));
 	VERIFY(gql_types_compatible(boolean, parsed_scalar_field("BOOLEAN", true)));
 	VERIFY(gql_types_compatible(string, parsed_scalar_field("STRING", true)));
-	VERIFY(!gql_types_compatible(boolean, string) && !gql_types_compatible(string, boolean));
-	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1)", 1, &argtype, &argument,
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) UNION ALL SELECT FROM gql.flag($1,'ctx25')",
+							 1, &argtype, &argument,
 							 NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
 	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
 	VERIFY(SPI_processed == 1);
