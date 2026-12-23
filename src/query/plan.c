@@ -30424,6 +30424,23 @@ wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source)
 	return supported;
 }
 
+static bool
+unit_wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	if (!wide_exact_choice(expr, source))
+		return false;
+	if (expr->kind == GQL_SCALAR_NULLIF)
+	{
+		GqlNumericDescriptor left;
+		GqlNumericDescriptor right;
+
+		return gql_numeric_descriptor(expression_descriptor(expr->left), &left) &&
+			gql_numeric_descriptor(expression_descriptor(expr->right), &right) &&
+			left.radix == 10 && right.radix == 10 && left.scale == right.scale;
+	}
+	return true;
+}
+
 static void
 emit_wide_exact_comparison_operand(StringInfo sql, const GqlScalarExpr *expr,
 								   const GqlScalarSource *source, bool conditional)
@@ -30475,12 +30492,14 @@ wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
 		ref->sort_repeats || ref->checked_distinct ||
 		!(operand = ref->operand) || operand->kind != GQL_EXPR_COMPOUND ||
 		!operand->row_scalar || !operand->compound || operand->type != NUMERICOID ||
-		operand->scalar_program || operand->wide_result_sql || operand->constructor_row_sensitive ||
-		!unit_extremum_plain_arithmetic(operand->compound))
+		operand->scalar_program || operand->wide_result_sql || operand->constructor_row_sensitive)
 		return false;
 	/* DISTINCT cannot remove a duplicate from this admitted unit-table operand. */
 	input = (GqlScalarSource) {.row_inputs = "i.c1", .has_framed_inputs = operand->has_framed_inputs};
-	return wide_exact_arithmetic(operand->compound, &input);
+	if (is_choice(operand->compound) || operand->compound->kind == GQL_SCALAR_NULLIF)
+		return wide_exact_helpers_available() && unit_wide_exact_choice(operand->compound, &input);
+	return unit_extremum_plain_arithmetic(operand->compound) &&
+		wide_exact_arithmetic(operand->compound, &input);
 }
 
 static void
@@ -30492,14 +30511,14 @@ emit_wide_unit_extremum(StringInfo sql, const GqlScalarExpr *expr, const GqlScal
 		.has_framed_inputs = operand->has_framed_inputs};
 	bool		warn = set_function_can_eliminate_null(source->staged_result_plan, ref);
 
-	/* Correlate the arithmetic subquery itself, not just its warning wrapper. */
+	/* Correlate each selected arithmetic subquery, not just its warning wrapper. */
 	input.exact_row_guard = psprintf("pg_catalog.num_nulls(i.c%d) OPERATOR(pg_catalog.>=) 0",
 									expr->argument);
 	appendStringInfo(sql, "(SELECT CASE WHEN pg_catalog.num_nulls(i.c%d) OPERATOR(pg_catalog.>=) 0 THEN ",
 					 expr->argument);
 	if (warn)
 		appendStringInfoString(sql, "gql._set_function_operand(");
-	emit_wide_exact_arithmetic(sql, operand->compound, &input, true);
+	emit_wide_exact_comparison_operand(sql, operand->compound, &input, true);
 	if (warn)
 		appendStringInfoString(sql, ", true)");
 	appendStringInfoString(sql, " END OFFSET 0)");
@@ -39299,18 +39318,7 @@ can_emit_unit_wide_count(const GqlExpr *expr, const char *table_row)
 		return false;
 	if (expr->type == NUMERICOID)
 		return wide_exact_arithmetic(expr->compound, &source);
-	if (expr->type != JSONBOID || !wide_exact_choice(expr->compound, &source))
-		return false;
-	if (expr->compound->kind == GQL_SCALAR_NULLIF)
-	{
-		GqlNumericDescriptor left;
-		GqlNumericDescriptor right;
-
-		return gql_numeric_descriptor(expression_descriptor(expr->compound->left), &left) &&
-			gql_numeric_descriptor(expression_descriptor(expr->compound->right), &right) &&
-			left.radix == 10 && right.radix == 10 && left.scale == right.scale;
-	}
-	return true;
+	return expr->type == JSONBOID && unit_wide_exact_choice(expr->compound, &source);
 }
 
 static void

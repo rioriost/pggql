@@ -1,5 +1,55 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：単位 extrema の直接 closed choice（2026-12-24）
+
+固定4構成検証済み `9704659e9a829494f3a03c665551bf458fa7425f` を直接親とする
+候補 `42f6ed79b9457e404f7b35faf0daa5dcba8f53ff` の3ファイル net を
+中央 `0bde759db29aa3a1fb5e35f26e2e346486f8ae4d` に採用した。
+保護ref `refs/pggql/unit-extrema-choice-42f6ed7` は変更せず、
+binary diff SHA-256 は
+`fdccfca9fed2939187bd732823be400d4a1ae30b9df81d00e4fc0a4a3b36f030`。
+製品/test fingerprint は
+`d28a9d74c8125cb628d8b6eda19d2e3b8958c3704047240d06a7f852311c92fa`、
+review fingerprint は
+`62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+以下の実測は候補担当の独立結果であり、下節の9704659に対する4構成結果を
+この新しい入力へ流用したものではない。
+
+候補担当は両通常Bookworm PG18.7/19.0で親の144条件を各実行し、
+17因子・非空の直接choice extremaに36件の `22003`、残108件の成功を確認。
+修正後は両版でSQL4件と全TAP 5ファイル231/231、static41/41を確認した。
+両flag空、16因子の通常値と真のnumeric公開の `22003`、
+未選択/到達 `22012`、空入力、NULLと警告/DETAIL、fresh・正式GA upgradeと
+helper欠落/無所有のfallbackを候補回帰で区別した。
+候補担当の parent probe log SHA-256 は PG18
+`04e680bb3c47a850a5c4a3fd3cf95f356f62d5ebdf864827b8eb0126136d0848`、
+PG19 `f47845d2cf28bb9d98bd288d17adc8a7f51c572826e6256b0b20919c1df2dc98`。
+修正後 SQL4+TAP log は PG18
+`d557423f7d8c4d840fddb38dc447b44cab3ea839c560bf5cc78e81616fbc4ba1`、
+PG19 `8a1e0cb1db37289669c962acbfb7259350b7cf60dee05e001923259707e3c056`。
+候補担当のreceipt `unit-extrema-choice-fix.json` は session
+`03057e52-71b2-4d8d-8fd4-28c11a905dae` の `files/` にあり、SHA-256
+`3497371dbcca6c673d47cfdd052d4c67b6f26c78945c780c379cecd00ee363d1`。
+候補担当の同期Unicodeとisolationは未実施。
+
+実装修正はCOUNTと共有する closed choice の資格判定を抽出し、直接比較の
+非grouped unit MIN/MAX に資格を満たす choice を許す。NULLIFは両辺の
+radix10・同宣言尺度を要求し、既存exact比較emitterとrow guardを使う。
+候補担当の別scratch計測では該当extrema operandの型は NUMERICOID=1700、
+COUNTのchoice carrierは JSONBOID であり、一般JSONBを許可する変更ではない。
+当初COUNTのcarrier依存判定をそのまま再利用した中間案では `22003` が残り、
+最終案は型に依存しない資格部分だけを共有した。
+
+候補担当の独立transactionでは乗算helperを一時wrapper化してROLLBACKし、
+MIN/MAX・通常/ALL/DISTINCT・1/2/0 bindingで
+直接P、COALESCE(P,P)、真枝CASEはいずれも16/32/0回、
+NULLIF(P,(P-P))は左Pと右P-Pを合わせ48/96/0回を確認した。
+これは列挙した経路のみの測定で、全routeの単回評価は主張しない。
+COUNTの警告/DETAIL各18、extremaの各108をcaseごとに確認。
+一般GROUP/複数行DISTINCT、open、異尺度、choice内部算術、
+sort/replay/mutationやoptional構文を拡張せず、既存fallbackを保つ。
+P1・台帳/verdict・C33は未変更で、後続4構成は別途新fingerprintで検証する。
+
 ## 再開点追記：9704659 の4構成検証と未解決境界（2026-12-24）
 
 検証対象はテストの NULL 厳密化を含む固定 commit

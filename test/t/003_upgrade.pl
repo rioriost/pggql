@@ -61,6 +61,12 @@ my $wide_requests = q{
         ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MAX('||product||')='||product||' AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MIN(DISTINCT '||product||')>0 AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MAX(DISTINCT '||product||')='||product||' AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MIN(COALESCE('||
+            product||','||product||'))='||product||' AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MAX(DISTINCT CASE WHEN TRUE THEN '||
+            product||' ELSE '||product||' END)>0 AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MIN(ALL NULLIF('||
+            product||',('||product||'-'||product||')))>0 AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request('RETURN '||product||'>0 AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request('RETURN -'||product||'<0 AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request('RETURN +'||product||'='||product||' AS v') AS t(v boolean));
@@ -162,12 +168,60 @@ is($node->safe_psql('postgres', q{
         END LOOP;
         RETURN state;
     END $$;
+    CREATE FUNCTION pg_temp.check_extrema_choices(states text[]) RETURNS void LANGUAGE plpgsql AS $$
+    DECLARE
+        p text := '((1/3)'||repeat('*(1/3)',16)||')';
+        divided text := '(('||p||'/'||p||')*'||p||')';
+        operand text;
+        fn text;
+        quant text;
+        q text;
+        state text;
+        details text;
+        actual integer;
+        nonnull integer;
+        all_true boolean;
+        slot integer := 0;
+    BEGIN
+        FOREACH operand IN ARRAY ARRAY[
+            'COALESCE('||p||','||p||')',
+            'CASE WHEN TRUE THEN '||p||' ELSE '||p||' END',
+            'NULLIF('||p||',('||p||'-'||p||'))',
+            'COALESCE('||divided||','||divided||')'] LOOP
+            slot := slot+1;
+            FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+                FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                    q := 'MATCH (:One) RETURN '||fn||'('||quant||operand||')>0 AS v';
+                    state := '00000';
+                    BEGIN
+                        SELECT count(*),count(v),coalesce(bool_and(v IS TRUE),true)
+                            INTO actual,nonnull,all_true FROM gql.request(q) AS t(v boolean);
+                        ASSERT actual=1 AND nonnull=1 AND all_true,q;
+                    EXCEPTION WHEN numeric_value_out_of_range THEN
+                        state := SQLSTATE;
+                        GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                        ASSERT details='Status: error: data exception - numeric value out of range',q;
+                    END;
+                    ASSERT state=states[slot],q||': '||state||' expected '||states[slot];
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END $$;
+    DO $$ BEGIN
+        PERFORM pg_temp.check_extrema_choices(ARRAY['00000','00000','00000','00000']);
+    END $$;
     SELECT pg_temp.old_extrema_status();
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
+    DO $$ BEGIN
+        PERFORM pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
+    END $$;
     SELECT pg_temp.old_extrema_status();
     CREATE FUNCTION gql._wide_exact_compare(bytea,bytea) RETURNS integer
         LANGUAGE sql AS 'SELECT 0';
+    DO $$ BEGIN
+        PERFORM pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
+    END $$;
     SELECT pg_temp.old_extrema_status();
     DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     CREATE FUNCTION gql._wide_exact_compare(bytea,bytea) RETURNS integer
@@ -176,10 +230,51 @@ is($node->safe_psql('postgres', q{
     ALTER EXTENSION pg_gql ADD FUNCTION gql._wide_exact_compare(bytea,bytea);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
+    DO $$ BEGIN
+        PERFORM pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
+    END $$;
     SELECT pg_temp.old_extrema_status();
     CREATE FUNCTION gql._wide_exact_multiply(bytea,bytea) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
+    DO $$ BEGIN
+        PERFORM pg_temp.check_extrema_choices(ARRAY['22003','22003','22003','22003']);
+    END $$;
     SELECT pg_temp.old_extrema_status();
+    DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
+    CREATE FUNCTION gql._wide_exact_multiply(bytea,bytea) RETURNS bytea
+        AS '$libdir/pg_gql','pg_gql_wide_exact_multiply'
+        LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+    ALTER EXTENSION pg_gql ADD FUNCTION gql._wide_exact_multiply(bytea,bytea);
+    DO $$
+    DECLARE
+        signature text;
+        definition text;
+        header text;
+        states text[];
+    BEGIN
+        FOREACH signature IN ARRAY ARRAY[
+            'gql._wide_exact_from_numeric(numeric)','gql._wide_exact_to_numeric(bytea)',
+            'gql._wide_exact_add(bytea,bytea,boolean)','gql._wide_exact_divide(bytea,bytea)'] LOOP
+            definition := pg_get_functiondef(signature::regprocedure);
+            header := CASE signature
+                WHEN 'gql._wide_exact_to_numeric(bytea)' THEN
+                    'CREATE FUNCTION '||signature||' RETURNS numeric LANGUAGE sql AS ''SELECT NULL::numeric'''
+                ELSE 'CREATE FUNCTION '||signature||' RETURNS bytea LANGUAGE sql AS ''SELECT NULL::bytea''' END;
+            states := CASE
+                WHEN signature LIKE '%_add(%' THEN ARRAY['00000','00000','22003','00000']
+                WHEN signature LIKE '%_divide(%' THEN ARRAY['00000','00000','00000','22003']
+                ELSE ARRAY['22003','22003','22003','22003'] END;
+            EXECUTE 'ALTER EXTENSION pg_gql DROP FUNCTION '||signature;
+            EXECUTE 'DROP FUNCTION '||signature;
+            PERFORM pg_temp.check_extrema_choices(states);
+            EXECUTE header;
+            PERFORM pg_temp.check_extrema_choices(states);
+            EXECUTE 'DROP FUNCTION '||signature;
+            EXECUTE definition;
+            EXECUTE 'ALTER EXTENSION pg_gql ADD FUNCTION '||signature;
+            PERFORM pg_temp.check_extrema_choices(ARRAY['00000','00000','00000','00000']);
+        END LOOP;
+    END $$;
     ROLLBACK;
 }), "00000\n22003\n22003\n22003\n22003",
     'unit extrema retain the old path without owned exact helpers');
