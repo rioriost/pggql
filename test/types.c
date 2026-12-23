@@ -880,6 +880,83 @@ pg_gql_test_case_syntax(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
 }
 
+static void
+append_arithmetic_syntax(StringInfo shape, const GqlScalarExpr *expr)
+{
+	const char *op;
+
+	check_stack_depth();
+	VERIFY(expr);
+	VERIFY(!expr->arithmetic_steps && expr->captured_rhs_count == 0);
+	if (expr->nested_value_expression)
+		appendStringInfoChar(shape, '(');
+	switch (expr->kind)
+	{
+		case GQL_SCALAR_LITERAL:
+			{
+				JsonbValue	value;
+
+				VERIFY(expr->value.literal && JsonbExtractScalar(&expr->value.literal->root, &value));
+				VERIFY(value.type == jbvNumeric);
+				appendStringInfoString(shape, DatumGetCString(
+										   DirectFunctionCall1(numeric_out, NumericGetDatum(value.val.numeric))));
+				op = NULL;
+				break;
+			}
+		case GQL_SCALAR_ADD:
+			op = "+";
+			break;
+		case GQL_SCALAR_SUBTRACT:
+			op = "-";
+			break;
+		case GQL_SCALAR_MULTIPLY:
+			op = "*";
+			break;
+		case GQL_SCALAR_DIVIDE:
+			op = "/";
+			break;
+		default:
+			elog(ERROR, "unexpected expression in GQL arithmetic syntax test");
+			pg_unreachable();
+	}
+	if (op)
+	{
+		if (!expr->right)
+		{
+			VERIFY(expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT);
+			appendStringInfoChar(shape, 'u');
+		}
+		appendStringInfo(shape, "%s[", op);
+		append_arithmetic_syntax(shape, expr->left);
+		if (expr->right)
+		{
+			appendStringInfoChar(shape, ',');
+			append_arithmetic_syntax(shape, expr->right);
+		}
+		appendStringInfoChar(shape, ']');
+	}
+	if (expr->nested_value_expression)
+		appendStringInfoChar(shape, ')');
+}
+
+/* Inspect the operator tree of the regression corpus before planning. */
+PG_FUNCTION_INFO_V1(pg_gql_test_arithmetic_syntax);
+
+Datum
+pg_gql_test_arithmetic_syntax(PG_FUNCTION_ARGS)
+{
+	const GqlQuery *query = parse_test_request(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	const GqlExpr *projection;
+	StringInfoData shape;
+
+	VERIFY(list_length(query->projections) == 1);
+	projection = linitial(query->projections);
+	VERIFY(projection->kind == GQL_EXPR_COMPOUND && projection->compound);
+	initStringInfo(&shape);
+	append_arithmetic_syntax(&shape, projection->compound);
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
+}
+
 /* §14.9. A single physical sort can represent many empty statements.
  * Count their declared result sites, never their output rows. */
 static void

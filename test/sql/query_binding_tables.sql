@@ -3906,6 +3906,96 @@ BEGIN
     END LOOP;
 END $case_derivation$;
 
+CREATE FUNCTION pg_temp.arithmetic_syntax(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_arithmetic_syntax' LANGUAGE C STRICT;
+
+-- §5.2 and §20.21. Check each pair of dyadic operators with both
+-- explicit groupings and with no parentheses. Two equal-value unary
+-- cases put the sign on different nodes.
+DO $arithmetic_derivation$
+DECLARE
+    item record;
+    source text;
+    shape text;
+    value numeric;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('12+3+2', '+[+[12,3],2]', 17),
+        ('(12+3)+2', '+[(+[12,3]),2]', 17),
+        ('12+(3+2)', '+[12,(+[3,2])]', 17),
+        ('12+3-2', '-[+[12,3],2]', 13),
+        ('(12+3)-2', '-[(+[12,3]),2]', 13),
+        ('12+(3-2)', '+[12,(-[3,2])]', 13),
+        ('12+3*2', '+[12,*[3,2]]', 18),
+        ('(12+3)*2', '*[(+[12,3]),2]', 30),
+        ('12+(3*2)', '+[12,(*[3,2])]', 18),
+        ('12+3/2', '+[12,/[3,2]]', 13.5),
+        ('(12+3)/2', '/[(+[12,3]),2]', 7.5),
+        ('12+(3/2)', '+[12,(/[3,2])]', 13.5),
+        ('12-3+2', '+[-[12,3],2]', 11),
+        ('(12-3)+2', '+[(-[12,3]),2]', 11),
+        ('12-(3+2)', '-[12,(+[3,2])]', 7),
+        ('12-3-2', '-[-[12,3],2]', 7),
+        ('(12-3)-2', '-[(-[12,3]),2]', 7),
+        ('12-(3-2)', '-[12,(-[3,2])]', 11),
+        ('12-3*2', '-[12,*[3,2]]', 6),
+        ('(12-3)*2', '*[(-[12,3]),2]', 18),
+        ('12-(3*2)', '-[12,(*[3,2])]', 6),
+        ('12-3/2', '-[12,/[3,2]]', 10.5),
+        ('(12-3)/2', '/[(-[12,3]),2]', 4.5),
+        ('12-(3/2)', '-[12,(/[3,2])]', 10.5),
+        ('12*3+2', '+[*[12,3],2]', 38),
+        ('(12*3)+2', '+[(*[12,3]),2]', 38),
+        ('12*(3+2)', '*[12,(+[3,2])]', 60),
+        ('12*3-2', '-[*[12,3],2]', 34),
+        ('(12*3)-2', '-[(*[12,3]),2]', 34),
+        ('12*(3-2)', '*[12,(-[3,2])]', 12),
+        ('12*3*2', '*[*[12,3],2]', 72),
+        ('(12*3)*2', '*[(*[12,3]),2]', 72),
+        ('12*(3*2)', '*[12,(*[3,2])]', 72),
+        ('12*3/2', '/[*[12,3],2]', 18),
+        ('(12*3)/2', '/[(*[12,3]),2]', 18),
+        ('12*(3/2)', '*[12,(/[3,2])]', 18),
+        ('12/3+2', '+[/[12,3],2]', 6),
+        ('(12/3)+2', '+[(/[12,3]),2]', 6),
+        ('12/(3+2)', '/[12,(+[3,2])]', 2.4),
+        ('12/3-2', '-[/[12,3],2]', 2),
+        ('(12/3)-2', '-[(/[12,3]),2]', 2),
+        ('12/(3-2)', '/[12,(-[3,2])]', 12),
+        ('12/3*2', '*[/[12,3],2]', 8),
+        ('(12/3)*2', '*[(/[12,3]),2]', 8),
+        ('12/(3*2)', '/[12,(*[3,2])]', 2),
+        ('12/3/2', '/[/[12,3],2]', 2),
+        ('(12/3)/2', '/[(/[12,3]),2]', 2),
+        ('12/(3/2)', '/[12,(/[3,2])]', 8),
+        ('-2*+3', '*[u-[2],u+[3]]', -6),
+        ('-(2*3)', 'u-[(*[2,3])]', -6),
+        ('++2', NULL, NULL),
+        ('2+*3', NULL, NULL),
+        ('2/', NULL, NULL),
+        ('(1+2', NULL, NULL),
+        ('1 2', NULL, NULL)
+    ) AS cases(expr, ast, expected)
+    LOOP
+        source := 'RETURN ' || item.expr || ' AS v';
+        BEGIN
+            shape := pg_temp.arithmetic_syntax(source);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            shape := NULL;
+        END;
+        ASSERT shape IS NOT DISTINCT FROM item.ast, source || ' AST: ' || coalesce(shape, 'rejected');
+        BEGIN
+            SELECT v INTO STRICT value FROM gql.request(source) t(v numeric);
+            ASSERT item.expected IS NOT NULL AND value IS NOT DISTINCT FROM item.expected, source;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT item.ast IS NULL, source;
+        END;
+        IF item.ast IS NOT NULL THEN
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(source)), source;
+        END IF;
+    END LOOP;
+END $arithmetic_derivation$;
+
 -- §14.10 SR 4 c). RETURN aliases in compound sort keys have the same
 -- scope as bare aliases. Hidden bindings stay available without DISTINCT.
 DO $compound_return_order$

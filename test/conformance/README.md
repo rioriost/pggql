@@ -162,6 +162,10 @@ The fixture distinguishes lexical failure from grammatical rejection of
 valid tokens.
 The nine programs in `case_derivation` compare named XML CASE productions
 with the C parser's branch order and explicit ELSE before planning.
+The arithmetic corpus checks 50 accepted and five rejected integer programs.
+For each accepted program a numeric derivation of the XML yields an operator
+tree and an exact rational result. The SQL fixture checks the C tree before
+planning, the result of the public request and the feature flags.
 Each accepted program supplies an expansion tree. The checker replays its
 leftmost expansions and verifies that their terminal sequence is the source.
 The SQL request tests independently check the same acceptance decisions.

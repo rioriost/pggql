@@ -3,6 +3,7 @@
 """Reproduce the numeric index from a licensed 2024 PDF. No standard text is exported."""
 import csv
 import hashlib
+import operator
 import re
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from string import ascii_letters
 
@@ -218,7 +220,7 @@ def derive_corpus_program(rules, source):
     scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
     single_quoted = r"'(?:''|\\[A-Za-z]|[A-Za-z ])*'"
     double_quoted = r'"(?:""|\\[A-Za-z]|[A-Za-z ])*"'
-    words = list(re.finditer(rf"{scientific}|[A-Za-z_0-9]+|{single_quoted}|{double_quoted}|[()+,{{}}-]", source))
+    words = list(re.finditer(rf"{scientific}|[A-Za-z_0-9]+|{single_quoted}|{double_quoted}|[()+*/,{{}}-]", source))
     cursor = 0
     for word in words:
         if source[cursor:word.start()].strip(" \t\n\r"):
@@ -329,6 +331,85 @@ def case_derivations(node):
         yield from case_derivations(child)
 
 
+def arithmetic_roots(node):
+    if node.symbol == "numeric value expression":
+        yield node
+        return
+    for child in node.children:
+        yield from arithmetic_roots(child)
+
+
+ARITHMETIC_OPERATORS = {
+    "plus sign": ("+", operator.add),
+    "minus sign": ("-", operator.sub),
+    "asterisk": ("*", operator.mul),
+    "solidus": ("/", operator.truediv),
+}
+
+
+def arithmetic_shape_and_value(node):
+    """Read the restricted integer corpus from the selected XML productions."""
+    if node.symbol == "unsigned decimal integer":
+        ((kind, text),) = node.rhs
+        if kind != "lexeme":
+            raise ValueError("arithmetic integer must be a complete lexeme")
+        return text, Fraction(text)
+    if node.symbol == "parenthesized value expression":
+        _, expression, _ = node.children
+        shape, value = arithmetic_shape_and_value(expression)
+        return f"({shape})", value
+    if node.symbol in {"numeric value expression", "term"} and len(node.children) == 3:
+        left, binary, right = node.children
+        op, apply = ARITHMETIC_OPERATORS[binary.symbol]
+        lhs, first = arithmetic_shape_and_value(left)
+        rhs, second = arithmetic_shape_and_value(right)
+        return f"{op}[{lhs},{rhs}]", apply(first, second)
+    if node.symbol == "factor":
+        option, primary = node.children
+        shape, value = arithmetic_shape_and_value(primary)
+        if not option.children:
+            return shape, value
+        (sign,) = option.children
+        (unary,) = sign.children
+        op, apply = ARITHMETIC_OPERATORS[unary.symbol]
+        return f"u{op}[{shape}]", apply(Fraction(0), value)
+    (child,) = node.children
+    return arithmetic_shape_and_value(child)
+
+
+def check_arithmetic_derivations(rules, sql):
+    block = sql.split("DO $arithmetic_derivation$", 1)[1].split("END $arithmetic_derivation$;", 1)[0]
+    cases = re.findall(
+        r"^\s*\('([0-9()+*/ -]+)', ('[^']+'|NULL), (-?[0-9]+(?:\.[0-9]+)?|NULL)\),?$",
+        block, re.M,
+    )
+    if len({expr for expr, _, _ in cases}) != 55 or len(cases) != 55:
+        raise ValueError("unexpected §5.2 arithmetic witness count")
+    # Select existing numeric productions for the shape witness.
+    # Whole-program recognition still uses the unrestricted grammar.
+    numeric = dict(rules)
+    for lhs, rhs in (("value expression", ("common value expression",)),
+                     ("common value expression", ("numeric value expression",))):
+        if rhs not in rules[lhs]:
+            raise ValueError(f"missing numeric alternative of {lhs}")
+        numeric[lhs] = [rhs]
+    for expression, expected_shape, expected_value in cases:
+        source = f"RETURN {expression} AS v"
+        valid = expected_shape != "NULL"
+        if derives(rules, source) != valid:
+            raise ValueError(f"unexpected XML arithmetic derivation for {source!r}")
+        program, _ = derive_corpus_program(numeric, source)
+        if (program is not None) != valid:
+            raise ValueError(f"unexpected XML numeric production for {source!r}")
+        if program is not None:
+            (root,) = arithmetic_roots(program)
+            shape, value = arithmetic_shape_and_value(root)
+            if shape != expected_shape[1:-1] or value != Fraction(expected_value):
+                raise ValueError(f"unexpected XML arithmetic tree or value for {source!r}")
+        elif expected_value != "NULL":
+            raise ValueError(f"rejected XML arithmetic cannot have a value for {source!r}")
+
+
 def check_corrections(rules):
     """Exercise the changed branches independently of the program examples."""
     # Replace each immediate child by a distinct terminal. This leaves the
@@ -393,6 +474,7 @@ def check_derivations(grammar):
             shape = " ".join(word for _, word in replay_derivation(rules, case.symbol, case))
         if shape != (None if expected == "NULL" else expected[1:-1]):
             raise ValueError(f"unexpected XML CASE production for {source!r}")
+    check_arithmetic_derivations(rules, sql)
 
 
 def check_descriptions(conditions):
