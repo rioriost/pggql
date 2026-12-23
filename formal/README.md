@@ -471,6 +471,58 @@ events beyond the two measured appends, orientation auxiliaries and all
 other generated events, plus a proof of `GenerationInput.limits`.
 `source_position` is a character position, not a byte offset.
 
+`CONTAINER=/opt/homebrew/bin/container python3 -B formal/check_exists_scope.py`
+observes one separate correlated fixed-pattern case, again using only a
+temporary instrumented build:
+
+```
+MATCH (a:Root)-[:Outer]->(), ()-[:Inner]->()
+RETURN a AS root, EXISTS { (a)-[:Inner]->() } AS hit
+```
+
+Both `gql.query` and `gql.request` return two named-node/Boolean pairs on
+PG18.7 and PG19.0 Bookworm. The graph-aware
+`gql.flag(source, 'scope_graph')` reports no feature flags for this source.
+The graph has two `Root` nodes with `i=1` and `i=2`, an `Outer` edge from
+each, and a single `Inner` edge from the first. Their allocated IDs are
+stored as `first`/`second` in a separate SQL seed table. Each API publishes
+`root` as `gql.node_value`, the carrier of this SQL-created JSONB graph;
+SQL matches `(root).id` to the stored IDs with a LEFT JOIN. The resulting
+bag must be exactly `(first,true),(second,false)`, with no NULL/unknown ID,
+NULL Boolean, duplicate or missing row. The independent outer anonymous
+`Inner` pattern sees the very same edge as the inner pattern. Thus an
+uncorrelated inner EXISTS would return true for both rows.
+
+The earlier `a.i=1 AS first` marker had no graph-free flags, but its
+graph-aware check reports `GA04|56` for this open graph (observed on PG18.7).
+It is not the mandatory-only source used here. Publishing the node instead
+moves this marker comparison to SQL; graph-aware nonempty flags, including
+GA04, are rejected by the checker.
+The pattern uses the graph-pattern form of EXISTS, not the optional direct
+MATCH block flagged GQ22 (`test/conformance/types.csv`, 19.4 SR3).
+
+On these runs the outer patterns have observed owner serials 1/2 for
+`gql.query`, and the inner pattern has owner 3; request setup advances the
+serials by one. The outer named node `a` is binding 0. The inner resolver
+allocates a separate local candidate for `a` at binding 6, plus the inner
+anonymous edge and node at bindings 7/8, term/node ordinal 0/1 of that inner
+owner. `find_visible_entity` maps local 6 to outer 0, while both anonymous
+bindings map to -1. This is a local candidate joined on identity, not a claim
+that `bind_entity` returned the outer index directly. The observed emitter
+uses distinct SQL relation aliases for all these sources and explicitly
+joins `witnesses.g6_id` to `g0.id`; the inner edge connects `g6` to `g8`.
+The outer same-label edge is separately emitted as `g4`. The checker reads
+the actual source fragments, endpoints, correlation map, nested SQL and
+public rows, and rejects missing or inconsistent observations. Its unit
+fixture is synthetic and only tests the checker; it is not the C evidence.
+
+These are temporary owner serials and physical SQL aliases, not generated GQL
+identifiers, formal producer scopes, or proof of the complete schedule. The
+case does not establish other scopes, all correlation forms, general nested
+paths, or the unresolved whole-heading comparability requirements. It adds
+no Lean jobs or production source spans and does not change SR22/SR23 from
+partial.
+
 `slot_scopes.c` compiles the actual ORDER cursor and path-array allocator.
 It checks 3,072 cursor results (both heading masks, repeated calls and
 nonzero initial cursors), plus 192 capacity transitions with existing

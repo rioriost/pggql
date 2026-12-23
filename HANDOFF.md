@@ -1,6 +1,88 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C16 parameter の限定接続と C8/C14 報告、C33 同期追試（2026-12-23）
+## 現在の再開点：C28 相関 EXISTS の補正後接続と C8/C14 hybrid 報告（2026-12-23）
+
+出発点は clean `3072d84eec22a773ce5a1da39a76260e85a5927b`。
+C28 候補 `a932d01685fbad3241807f59369a5ed4271ec3de` の直接親
+`b805cd0cd8cd0acce021b5da9f0e945b781cc134` は中央基準と同じ tree
+`788024db2e441a938cfaac81fabb86751b31aec0`。
+補正 `860d81d70aa9071b8b4808ab4c368a2d79c4b410` までの net 差分だけを
+`cherry-pick --no-commit` で採用し、この記録と一つの新しい local commit にまとめた。
+旧 fixture だけの途中 commit、旧 merge、他候補の履歴は中央へ再適用しない。
+候補 net は `formal/check_exists_scope.py`、`formal/test_exists_scope.py`、
+`formal/README.md` の3ファイル +378。中央でも3ファイル内容と binary diff の
+完全一致を確認し、diff SHA-256 は
+`2f88e297a13b3e3f93da3a4e9e6c8e8bd2a9eb646ff021b2b1bebbfade1a8565`。
+
+### C28：graph-aware flag と実 ID で相関を接続
+
+旧 `a.i=1 AS first` は graph-free flag では見落とされたが、担当の PG18.7 による
+`gql.flag(q,'scope_graph')` では `GA04|56`。旧 source の PG19 は再検証しておらず、
+この旧 fixture を必須経路の証拠として採用しない。中央で旧 source を再実行した
+という意味でもない。補正後は GQL 内の比較を除いた次の source を使う。
+
+```gql
+MATCH (a:Root)-[:Outer]->(), ()-[:Inner]->()
+RETURN a AS root, EXISTS { (a)-[:Inner]->() } AS hit
+```
+
+SQL-created JSONB graph の公開 carrier は両 API とも `gql.node_value`。
+2つの Root に Outer 辺、最初の Root だけに Inner 辺を作り、実 seed ID を
+別 SQL table に保存して公開 `(root).id` と LEFT JOIN する。
+外側の匿名 Inner pattern も同じ辺を見るため、非相関なら両行 true となる対照。
+正しい結果袋は `(first,true),(second,false)` だけで、未知/NULL ID、
+NULL Boolean、重複、欠落を拒否する。
+
+担当報告の PG18.7/19.0 Bookworm × 両 API 全4組成功とは別に、
+中央でも今回の補正後 net に対して以下を実行した。
+`PYTHONPATH=formal python3 -B -m unittest test_exists_scope test_path_collector` は
+6 tests/OK。`CONTAINER=/opt/homebrew/bin/container python3 -B formal/check_exists_scope.py`
+は専用 TMPDIR の一時 instrumented copy と独立 guest で一度だけ実行し exit 0。
+実版は PG18.7 `Debian 18.7-1.pgdg12+5`、PG19.0 `Debian 19.0-2.pgdg12+1`。
+各版の同じ source の graph-aware flag は空、両 API の全4組で期待する結果袋と
+map `(6,0,1,0),(7,-1,0,1),(8,-1,1,1)` を確認し、全正規化観測が一致した。
+named `a` は別の local candidate 6 から外側0へ identity join、
+匿名 edge/node 7/8 は外側 map を持たない。実 emitter の物理 alias と
+`witnesses.g6_id OPERATOR(gql.=) g0.id` までを限定的に照合した。
+一時 owner serial/物理 alias は論理 GQL 識別子や正式 producer scope ではない。
+synthetic unit fixture は検証器の拒否試験であり C の実行証拠ではない。
+
+PG19 build で `test/types.bc` の時刻が0.24秒先という make warning と
+`Clock skew detected. Your build may be incomplete.` が出た。
+clean/build/install の command と実 extension の対象観測は成功したが、
+警告がなかったとは記録しない。追加の重複 build/対象実行はしていない。
+runtime log SHA-256 は
+`fccecbb0620de4adce30160bfd74f6becd3182881eeda30cd67f74085c834de6`、
+unit log は `65378dcad145da2497120819bebfc3c46534dce9714ce064b3d809a56654aca2`。
+C28/C2/SR22/SR23 の一般 scope、全 producer、全相関、whole-heading 比較可能性は
+未証明。Lean jobs/恒久 source span や P2/P3 の達成を追加したものではない。
+
+### C8/C14：同尺度 session DEC の hybrid 経路（担当報告）
+
+基準 `3072d84` 上の並行担当報告であり、中央再実行/パッチはない。
+`Reading` 3行、session parameter exact `1.2300`、CASE の到達しない520条件と
+EXISTS を含む同尺度 `*1` の例で、terms=3135、`scalar_program=NULL`、
+`wide_result_sql!=NULL`。前回の compiled program の例とは区別する。
+scratch marker は非空で6回（4 material/2 NULL、独立要求2回）、空入力0回。
+復元後の無marker実行も両 PG で成功したとの報告。
+planned 型は nullable DEC(131076,4)、SQL 公開値は2×1.2300/1×NULL と空対照。
+公開 numeric を再frameした membership は別実行の照合で、同時捕捉ではない。
+未選択 EXISTS は未達、単独到達対照は `22012`。両 PG の graph-aware flag は空
+という担当観測であり、それだけで必須性を証明しない。
+規格本文/Cor.1 の直接再確認はなく、他 hybrid、異尺度、一般 JSONB、
+C8/C14 全体の閉鎖を意味しない。partial を維持する。
+
+製品/台帳/verdict/P2/P3 は変更せず、今回の変更は上記 formal3ファイルと
+HANDOFF だけ。Unicode product/test fingerprint は実行前後とも
+`b7982d7a708aa32f8ab9f85448c03c82d304b4fe3873fce174c61700cfb7381f` で不変。
+同期 suite 成功の実行元は下記の clean `50b8351` snapshot のままであり、
+今回新たに実行したとはしない。Unicode suite/全4構成matrix は再実行していない。
+通常 Bookworm の C33 4件 unverified、Cor.1 Unicode 本文未確認、P1 未完を維持。
+次の再開ではこの有限の相関接続と一般 scope/名前生成の残件を分ける。
+専用 guest・一時 instrumented copy・build・生ログ・今回の専用 TMPDIR は清掃済み。
+既存 buildkit/他 guest/image は非操作。main/push/PR/tag の操作はない。
+
+## 前回の再開点：C16 parameter の限定接続と C8/C14 報告、C33 同期追試（2026-12-23）
 
 出発点は clean `f11e9d63a8245e4edca0300ef6ebbfd49b6315ca`。
 C16 候補 `91b658ec2166fa6d1ee33684b3d1cd99b90864bc` の直接親
