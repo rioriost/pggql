@@ -9709,6 +9709,25 @@ pg_gql_test_value_expression_types(PG_FUNCTION_ARGS pg_attribute_unused())
 	checked_result_field(query, "both_material", GQL_TYPED_BOOL, false, -1);
 	checked_result_field(query, "contextual_null", GQL_TYPED_BOOL, true, -1);
 
+	{
+		const char *projection = "RETURN TRUE AS b, 'hi' AS s, 1e0 AS f";
+		GqlQuery   *unit = working_query(projection);
+		GqlQuery   *empty = fixed_result_query("ctx25", psprintf("MATCH (:Missing) %s", projection));
+		GqlQuery   *populated = fixed_result_query("ctx25", psprintf("MATCH (n:N) %s", projection));
+		const char *names[] = {"b", "s", "f"};
+		uint32		families[] = {GQL_TYPED_BOOL, GQL_TYPED_STRING, GQL_TYPED_FLOAT};
+		int			scales[] = {-1, -1, 10};
+
+		for (int i = 0; i < lengthof(names); i++)
+		{
+			const GqlValueType *base = checked_result_field(unit, names[i], families[i], false, scales[i]);
+			const GqlValueType *zero = checked_result_field(empty, names[i], families[i], false, scales[i]);
+			const GqlValueType *many = checked_result_field(populated, names[i], families[i], false, scales[i]);
+
+			VERIFY(!gql_type_precedence(base, zero) && !gql_type_precedence(base, many));
+		}
+	}
+
 	/* §§4.8.1 and 20.9. The defaulted aggregate operand and the
 	 * nullable child column survive a null-complemented MATCH. */
 	query = fixed_result_query("ctx25", "MATCH (n:N) RETURN EXISTS { "

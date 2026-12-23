@@ -1029,6 +1029,46 @@ def directory_cases(sql):
     return cases
 
 
+DESCRIPTOR_PARENTS = {
+    359: ("value type", {47, 357, 403, 414, 416, 427, 478}),
+    361: ("predefined type", {359}),
+    362: ("boolean type", {361}),
+    363: ("character string type", {361}),
+    368: ("numeric type", {361}),
+    369: ("exact numeric type", {368}),
+    370: ("binary exact numeric type", {369}),
+    371: ("signed binary exact numeric type", {370}),
+    373: ("verbose binary exact numeric type", {371, 372}),
+    377: ("approximate numeric type", {368}),
+}
+
+
+def check_descriptor_scope(grammar, scopes):
+    """Keep written type syntax separate from required implicit descriptors."""
+    definitions = list(corrected_grammar(grammar))
+    names = {definition.attrib["name"]: ordinal for ordinal, definition in enumerate(definitions, 1)}
+    for ordinal, (name, expected) in DESCRIPTOR_PARENTS.items():
+        if names.get(name) != ordinal or scopes.get(ordinal) != "required":
+            raise ValueError(f"type descriptor production changed: {ordinal}")
+        actual = {parent for parent, definition in enumerate(definitions, 1)
+                  if any(ref.attrib.get("name") == name for ref in definition.iter("BNF"))}
+        if actual != expected:
+            raise ValueError(f"type descriptor written parents changed: {ordinal}")
+    excluded = DESCRIPTOR_PARENTS[359][1] | {372}
+    if any(scopes.get(ordinal) != "excluded" for ordinal in excluded):
+        raise ValueError("written type descriptor parent scope changed")
+
+
+def descriptor_profile(grammar):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools import iso_coverage as coverage
+    classified = coverage.index()
+    coverage.evidence(classified)
+    scopes = {int(key.split(":BNF")[1]): rule.scope
+              for key, rule in classified.items() if ":BNF" in key}
+    check_descriptor_scope(grammar, scopes)
+
+
 DIRECTORY_IDS = {294, 295, 296, 606, 608, 609, 728}
 
 
@@ -1693,6 +1733,7 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
                       syntax_group_report=None, cases=None, token_runtime=(), token_occurrence_report=None,
                       directory_runtime=(), directory_report=None, separator_runtime=(), separator_report=None):
     """Check the expected decisions in the actual SQL corpus against the XML."""
+    descriptor_profile(grammar)
     sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
     cases = list(corpus_cases(sql)) if cases is None else list(cases)
     groups = {name: [case for case in cases if case.corpus == name] for name in CORPORA}

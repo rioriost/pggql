@@ -254,6 +254,27 @@ class InventoryTests(unittest.TestCase):
             with self.subTest(damaged=damaged != sql), self.assertRaises(ValueError):
                 extract(damaged)
 
+    def test_descriptor_scope_rejects_written_required_parent(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        check = indexer["check_descriptor_scope"]
+        grammar = ET.Element("grammar")
+        for ordinal in range(1, 362):
+            definition = ET.SubElement(grammar, "BNFdef", name=f"synthetic {ordinal}")
+            ET.SubElement(definition, "rhs")
+        grammar[358].set("name", "value type")
+        grammar[360].set("name", "predefined type")
+        ET.SubElement(grammar[0][0], "BNF", name="value type")
+        ET.SubElement(grammar[358][0], "BNF", name="predefined type")
+        parents = {359: ("value type", {1}), 361: ("predefined type", {359})}
+        scopes = {1: "excluded", 359: "required", 361: "required", 372: "excluded"}
+        with patch.dict(check.__globals__, DESCRIPTOR_PARENTS=parents, corrected_grammar=lambda root: root):
+            check(grammar, scopes)
+            with self.assertRaisesRegex(ValueError, "parent scope changed"):
+                check(grammar, {**scopes, 1: "required"})
+            ET.SubElement(grammar[1][0], "BNF", name="value type")
+            with self.assertRaisesRegex(ValueError, "written parents changed"):
+                check(grammar, scopes)
+
     def test_separator_gap_uses_corrected_xml_and_bounded_prose(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
         grammar = ET.fromstring(

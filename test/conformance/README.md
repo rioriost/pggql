@@ -391,6 +391,45 @@ Neither a missing export nor a duplicated/foreign source is accepted.
 Token evidence does not establish profile admissibility of its enclosing
 program; syntactically rejected inputs can still contain valid tokens.
 
+### Written type descriptors and implicit result types
+
+The ten type-descriptor productions in `syntax-groups.csv` describe type
+families needed semantically; their required classification does not make
+every enclosing written grammar branch required. `descriptor_profile`
+checks their corrected-XML ordinals, direct parent references and existing
+required/excluded scope decisions. In particular every direct written parent
+of `value type` 359 is excluded: 47 (typed initializer), 357 (property type),
+403 (list), 414 (union component), 416 (record field), 427 (type predicate)
+and 478 (cast). Parent 427 is also referenced from required `when operand`
+473, but that particular type-predicate branch remains excluded. Written
+CAST and type predicates use optional GA05 and GA06. Explicit typed graph
+declarations, constructed types, type bounds and nullability have their own
+feature gates; an optional feature cannot be promoted merely because its
+child type family is required.
+
+The remaining parents are 361←359, 362/363/368←361, 369/377←368,
+370←369, 371←370 and 373←371/372; parent 372 is excluded unsigned syntax.
+These are grammar links, not evidence that every alternative is mandatory.
+See `types.csv` and the feature-specific scope decisions for the applicable
+minimum domain, widths, bounds and external rules. The official BNF does not
+itself establish those prose/feature decisions. In particular this guard does
+not claim a written mandatory witness, parser rejection, or a full proof of
+§18.9 or §5.2.
+
+The existing required implicit boundary is independent of written type names:
+`query_minimum` invokes `pg_gql_test_result_sites`, whose
+`check_unit_result_type_names` inspects planned result descriptors before SQL
+coercion and executes the same source through `gql.flag` and `gql.request`.
+It checks Boolean, string, integer and floating families and numeric metadata.
+Its additional decimal/aggregate cases have their own conditions. This is
+semantic descriptor evidence, not an XML occurrence of 359 or its children.
+The same suite also compares material Boolean, string and floating literal
+descriptors across unit, populated MATCH and empty MATCH inputs, and checks
+the public values or zero rows with no optional feature flags.
+The scope guard fails if a parent or its recorded classification changes,
+prompting a fresh reachability and prose review; it does not change any
+coverage numerator or verdict.
+
 ### Bounded separator skip intervals
 
 The separate `separator_occurrences` fixture tests 12 sources without changing

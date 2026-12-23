@@ -3419,6 +3419,14 @@ BEGIN
         'MATCH (n:N) WHERE FALSE RETURN NULL AS absent,
          CASE WHEN FALSE THEN NULL WHEN TRUE THEN FALSE END AS branch') t(absent boolean,branch boolean));
 
+    q := 'MATCH (n:N) RETURN TRUE AS b, ''hi'' AS s, 1e0 AS f';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(b AND s='hi' AND f=1)
+        FROM gql.request(q) t(b boolean,s text,f float8)),q;
+    q := replace(q, '(n:N)', '(:Missing)');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(b boolean,s text,f float8)),q;
+
     FOR child_case IN SELECT * FROM (VALUES
         ('MATCH (n) ', true),
         ('MATCH (n)-[:Missing]->(m:N) ', false),
