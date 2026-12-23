@@ -398,6 +398,74 @@ request_warning_priority(PGconn *conn, PggqlClientSession *session, Notices *see
 	expect_session_status(session, "00000", "note: successful completion");
 }
 
+static void
+request_source_limit(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	PGresult   *res;
+	const char *state;
+	const char *detail;
+	int			completions = seen->completions;
+
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('RETURN TRUE AS v' || repeat(' ',2097153)) AS t(v boolean)");
+	state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+	detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, "54000") == 0 &&
+		  detail && strcmp(detail, "Status: error: program limit exceeded") == 0 &&
+		  seen->completions == completions, "missing request source-limit status");
+	PQclear(res);
+	expect_session_status(session, "54000", "error: program limit exceeded");
+
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.query(NULL,'RETURN TRUE AS v' || repeat(' ',2097153)) AS t(v boolean)");
+	state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, "54000") == 0 &&
+		  !PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL) &&
+		  seen->completions == completions, "direct SQL acquired a GQL source-limit status");
+	PQclear(res);
+	expect_session_status(session, NULL, NULL);
+
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('RETURN TRUE AS v',ARRAY[NULL::gql.parameter]) AS t(v boolean)");
+	state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, "22004") == 0 &&
+		  !PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL) &&
+		  seen->completions == completions, "malformed SQL parameter array acquired a GQL status");
+	PQclear(res);
+	expect_session_status(session, NULL, NULL);
+
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('RETURN TRUE AS v',"
+						  "(SELECT array_agg(ROW('p'||i,"
+						  "gql.pack_property_scalar(convert_to(repeat('x',131072),'UTF8')))::gql.parameter)"
+						  " FROM generate_series(1,9) n(i))) AS t(v boolean)");
+	state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, "54000") == 0,
+		  PQresultErrorMessage(res));
+	check(!PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL) &&
+		  seen->completions == completions, "SQL parameter transport limit acquired a GQL status");
+	PQclear(res);
+	expect_session_status(session, NULL, NULL);
+
+	PQclear(execute(conn,
+					"CREATE FUNCTION pg_temp.host_limit(boolean) RETURNS boolean LANGUAGE plpgsql AS $$"
+					"BEGIN RAISE SQLSTATE '54000' USING MESSAGE = 'host limit after request'; END $$"));
+	res = session_request(conn, session,
+						  "SELECT pg_temp.host_limit(v) FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+	state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, "54000") == 0 &&
+		  !PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL) &&
+		  seen->completions == completions + 1, "expected a host limit after GQL completion");
+	PQclear(res);
+	expect_session_status(session, NULL, NULL);
+
+	res = session_request(conn, session, "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  seen->completions == completions + 2, "request after source-limit failure did not recover");
+	PQclear(res);
+	expect_session_status(session, "00000", "note: successful completion");
+}
+
 /* §4.9.3. Test the wire order after catalog preflight has succeeded.
  * Keep the notice receiver alive for this connection's entire lifetime. */
 static void
@@ -456,6 +524,7 @@ warning_then_error(PGconn *conn)
 	PQclear(res);
 	request_child_outcomes(conn, &seen);
 	request_warning_priority(conn, &session, &seen);
+	request_source_limit(conn, &session, &seen);
 	PQfinish(conn);
 }
 

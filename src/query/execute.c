@@ -6600,7 +6600,8 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, GqlRequestCont
 	if (toast_raw_datum_size(PG_GETARG_DATUM(query_arg)) - VARHDRSZ > GQL_QUERY_MAX_BYTES)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("GQL query exceeds %d bytes", GQL_QUERY_MAX_BYTES)));
+				 errmsg("GQL query exceeds %d bytes", GQL_QUERY_MAX_BYTES),
+				 session_request ? errdetail_internal("Status: error: program limit exceeded") : 0));
 	if (toast_raw_datum_size(PG_GETARG_DATUM(parameters_arg)) - VARHDRSZ > GQL_QUERY_MAX_PARAMETER_BYTES)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),

@@ -4971,7 +4971,7 @@ CREATE FUNCTION pg_temp.status_description(text) RETURNS text
 AS '$libdir/pg_gql', 'pg_gql_test_status_description' LANGUAGE C STRICT;
 
 -- §4.9.2. Rebuild the expected digest independently with index.py.
--- This covers all server mappings without publishing a copy of Table 8.
+-- This covers all standard server mappings without publishing a copy of Table 8.
 DO $status_descriptions$
 DECLARE
     code text;
@@ -5001,6 +5001,39 @@ BEGIN
     ASSERT encode(sha256(convert_to(descriptions, 'UTF8')), 'hex') =
         'e474a28ebab59fe5dea4824f573f20ec9e5095acf59cb7dcc6cde7418e035ee5';
 END $status_descriptions$;
+
+-- The source budget is a request exception, not a syntax error or a
+-- mapping for unrelated PostgreSQL program-limit failures.
+DO $request_source_limit$
+DECLARE
+    source text := 'RETURN TRUE AS v';
+    detail text;
+BEGIN
+    source := source || repeat(' ',2097152-octet_length(source));
+    ASSERT (SELECT v FROM gql.request(source) t(v boolean));
+    BEGIN
+        PERFORM FROM gql.request(source || ' ') t(v boolean);
+        RAISE EXCEPTION 'accepted a request over the source byte limit';
+    EXCEPTION WHEN program_limit_exceeded THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT SQLSTATE='54000' AND detail='Status: error: program limit exceeded',detail;
+    END;
+    BEGIN
+        PERFORM FROM gql.request(source || ' ',ARRAY[NULL::gql.parameter]) t(v boolean);
+        RAISE EXCEPTION 'accepted an oversized source with malformed parameters';
+    EXCEPTION WHEN program_limit_exceeded THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT SQLSTATE='54000' AND detail='Status: error: program limit exceeded',detail;
+    END;
+    BEGIN
+        PERFORM FROM gql.query(NULL,source || ' ') t(v boolean);
+        RAISE EXCEPTION 'accepted a direct query over the source byte limit';
+    EXCEPTION WHEN program_limit_exceeded THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT SQLSTATE='54000' AND detail='',detail;
+    END;
+    ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean));
+END $request_source_limit$;
 
 -- §4.7.3 step 4. Language errors use one status even when the SQL
 -- entry points historically distinguish several parser conditions.
