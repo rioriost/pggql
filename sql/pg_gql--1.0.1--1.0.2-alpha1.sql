@@ -1,6 +1,26 @@
 -- SPDX-License-Identifier: MIT
 \echo Use "ALTER EXTENSION pg_gql UPDATE TO '1.0.2-alpha1'" to load this file. \quit
 
+CREATE FUNCTION gql._wide_exact_from_numeric(pg_catalog.numeric)
+RETURNS pg_catalog.bytea
+AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_from_numeric'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._wide_exact_multiply(pg_catalog.bytea, pg_catalog.bytea)
+RETURNS pg_catalog.bytea
+AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_multiply'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._wide_exact_to_numeric(pg_catalog.bytea)
+RETURNS pg_catalog.numeric
+AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_to_numeric'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._wide_exact_compare(pg_catalog.bytea, pg_catalog.bytea)
+RETURNS pg_catalog.int4
+AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_compare'
+LANGUAGE C IMMUTABLE PARALLEL SAFE;
+
 CREATE FUNCTION gql.flag(p_statement pg_catalog.text, p_working_graph pg_catalog.text)
 RETURNS TABLE (feature_id pg_catalog.text, character_position pg_catalog.int4)
 AS 'MODULE_PATHNAME', 'pg_gql_flag'

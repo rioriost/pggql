@@ -3,7 +3,7 @@
 EXTENSION = pg_gql
 MODULE_big = pg_gql
 OBJS = src/pg_gql.o src/graphid.o src/storage.o src/adjacency.o src/record.o \
-	src/query/parse.o src/query/plan.o src/query/execute.o src/query/shortest.o src/query/property.o \
+	src/query/parse.o src/query/plan.o src/query/execute.o src/query/shortest.o src/query/property.o src/query/wide_exact.o \
 	src/query/ddl.o src/query/types.o src/query/status.o \
 	src/native/tuple.o src/native/slot.o src/native/ddl.o src/native/pg/heapam.o \
 	src/native/pg/heapam_handler.o src/native/pg/rewriteheap.o \

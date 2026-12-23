@@ -2129,11 +2129,24 @@ BEGIN
     ASSERT (SELECT quotient = 2::numeric / 3 AND scale(quotient) = scale(2::numeric / 3)
             FROM gql.query(NULL, 'RETURN 2 / 3 AS quotient') AS q(quotient numeric)),
         'direct SQL retains PostgreSQL quotient scale';
-    FOR source IN VALUES
-        ('RETURN (%1$s * 1) IS NULL AS hit ORDER BY (%1$s * %2$s) IS NULL'),
-        ('RETURN TRUE AS hit ORDER BY (%1$s * 1) IS NULL, (%1$s * %2$s) IS NULL'),
+    FOR sample IN VALUES
+        ('RETURN (%1$s * 1) IS NULL AS hit ORDER BY (%1$s * %2$s) IS NULL', false),
+        ('RETURN TRUE AS hit ORDER BY (%1$s * 1) IS NULL, (%1$s * %2$s) IS NULL', true),
         ('RETURN EXISTS { RETURN (%1$s * 1) IS NULL AS unused
-          ORDER BY (%1$s * %2$s) IS NULL LIMIT 0 } AS hit')
+          ORDER BY (%1$s * %2$s) IS NULL LIMIT 0 } AS hit', false)
+    LOOP
+        ASSERT (SELECT hit IS NOT DISTINCT FROM sample.column2
+                FROM gql.request(format(sample.column1, smallest, '1.0')) AS q(hit boolean)),
+            sample.column1;
+        ASSERT (SELECT hit IS NOT DISTINCT FROM sample.column2
+                FROM gql.request(format(sample.column1, smallest, '0.1')) AS q(hit boolean)),
+            sample.column1;
+    END LOOP;
+    FOR source IN VALUES
+        ('RETURN (%1$s * 1) IS NULL AS hit ORDER BY (%1$s * %2$s)'),
+        ('RETURN TRUE AS hit ORDER BY (%1$s * 1) IS NULL, (%1$s * %2$s)'),
+        ('RETURN EXISTS { RETURN (%1$s * 1) IS NULL AS unused
+          ORDER BY (%1$s * %2$s) LIMIT 0 } AS hit')
     LOOP
         -- The extra scale from 1.0 contributes only a trailing zero.
         PERFORM FROM gql.request(format(source, smallest, '1.0')) AS q(hit boolean);

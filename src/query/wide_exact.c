@@ -1,0 +1,337 @@
+/* SPDX-License-Identifier: MIT */
+
+#include "postgres.h"
+
+#include "fmgr.h"
+#include "lib/stringinfo.h"
+#include "miscadmin.h"
+#include "nodes/bitmapset.h"
+#include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
+#include "utils/memutils.h"
+#include "utils/numeric.h"
+
+#include "query.h"
+
+PG_FUNCTION_INFO_V1(pg_gql_wide_exact_from_numeric);
+PG_FUNCTION_INFO_V1(pg_gql_wide_exact_multiply);
+PG_FUNCTION_INFO_V1(pg_gql_wide_exact_to_numeric);
+PG_FUNCTION_INFO_V1(pg_gql_wide_exact_compare);
+
+/* Private transient value: versioned header, sign, big-endian scale, decimal coefficient. */
+typedef struct WideExact
+{
+	const char *digits;
+	Size		length;
+	uint32		scale;
+	bool		negative;
+} WideExact;
+
+static void
+invalid_wide_exact(void)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("invalid private GQL exact value")));
+}
+
+static void
+wide_exact_range(void)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+			 errmsg("GQL exact arithmetic exceeds the supported result precision"),
+			 gql_status_detail(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)));
+}
+
+static WideExact
+read_wide_exact(bytea *value)
+{
+	const unsigned char *data = (const unsigned char *) VARDATA_ANY(value);
+	Size		size = VARSIZE_ANY_EXHDR(value);
+	WideExact	result;
+
+	if (size < 9 || data[0] != 'G' || data[1] != 'W' || data[2] != 1 || data[3] > 1)
+		invalid_wide_exact();
+	result.scale = ((uint32) data[4] << 24) | ((uint32) data[5] << 16) |
+		((uint32) data[6] << 8) | data[7];
+	result.negative = data[3] != 0;
+	result.digits = (const char *) data + 8;
+	result.length = size - 8;
+	if (result.scale > GQL_MAX_DECLARED_EXACT_SCALE ||
+		result.length > (uint64) GQL_MAX_EXACT_INTEGER_DIGITS + result.scale ||
+		(result.digits[0] == '0' && (result.length != 1 || result.negative)))
+		invalid_wide_exact();
+	for (Size i = 0; i < result.length; i++)
+	{
+		if ((i & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
+		if (result.digits[i] < '0' || result.digits[i] > '9')
+			invalid_wide_exact();
+	}
+	return result;
+}
+
+static bytea *
+write_wide_exact(const char *digits, Size length, uint32 scale, bool negative)
+{
+	bytea	   *result;
+	unsigned char *data;
+
+	while (length > 1 && *digits == '0')
+	{
+		digits++;
+		length--;
+	}
+	if (length == 1 && *digits == '0')
+		negative = false;
+	if (length > (uint64) GQL_MAX_EXACT_INTEGER_DIGITS + scale)
+		wide_exact_range();
+	if (!AllocSizeIsValid(length + VARHDRSZ + 8))
+		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						errmsg("GQL exact value exceeds the allocation limit")));
+	result = palloc(length + VARHDRSZ + 8);
+	SET_VARSIZE(result, length + VARHDRSZ + 8);
+	data = (unsigned char *) VARDATA(result);
+	data[0] = 'G';
+	data[1] = 'W';
+	data[2] = 1;
+	data[3] = negative;
+	data[4] = scale >> 24;
+	data[5] = scale >> 16;
+	data[6] = scale >> 8;
+	data[7] = scale;
+	memcpy(data + 8, digits, length);
+	return result;
+}
+
+Datum
+pg_gql_wide_exact_from_numeric(PG_FUNCTION_ARGS)
+{
+	Numeric		value = PG_GETARG_NUMERIC(0);
+	char	   *text;
+	char	   *digits;
+	char	   *at;
+	Size		length = 0;
+	uint32		scale = 0;
+	bool		negative;
+	bytea	   *result;
+
+	if (numeric_is_nan(value) || numeric_is_inf(value))
+		wide_exact_range();
+	text = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(value)));
+	digits = palloc(strlen(text) + 1);
+	at = text;
+	negative = *at == '-';
+	if (negative)
+		at++;
+	while (*at && *at != '.')
+		digits[length++] = *at++;
+	if (*at == '.')
+	{
+		at++;
+		while (*at)
+		{
+			digits[length++] = *at++;
+			scale++;
+		}
+	}
+	result = write_wide_exact(digits, length, scale, negative);
+	pfree(digits);
+	pfree(text);
+	PG_FREE_IF_COPY(value, 0);
+	PG_RETURN_BYTEA_P(result);
+}
+
+static uint32 *
+wide_exact_chunks(WideExact value, Size count)
+{
+	uint32	   *chunks = palloc0(count * sizeof(uint32));
+	Size		end = value.length;
+
+	for (Size i = 0; end > 0; i++)
+	{
+		Size		start = end > 4 ? end - 4 : 0;
+		uint32		chunk = 0;
+
+		for (Size j = start; j < end; j++)
+			chunk = chunk * 10 + value.digits[j] - '0';
+		chunks[i] = chunk;
+		end = start;
+	}
+	return chunks;
+}
+
+Datum
+pg_gql_wide_exact_multiply(PG_FUNCTION_ARGS)
+{
+	bytea	   *left_arg = PG_GETARG_BYTEA_PP(0);
+	bytea	   *right_arg = PG_GETARG_BYTEA_PP(1);
+	WideExact	left = read_wide_exact(left_arg);
+	WideExact	right = read_wide_exact(right_arg);
+	uint64		scale = (uint64) left.scale + right.scale;
+	Size		nleft = (left.length + 3) / 4;
+	Size		nright = (right.length + 3) / 4;
+	Size		count = nleft + nright;
+	uint32	   *a;
+	uint32	   *b;
+	uint32	   *product;
+	StringInfoData digits;
+	bytea	   *result;
+
+	if (scale > GQL_MAX_DECLARED_EXACT_SCALE)
+		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						errmsg("GQL exact result scale exceeds the descriptor limit")));
+	if (count > MaxAllocSize / sizeof(uint32) ||
+		left.length > MaxAllocSize - right.length - VARHDRSZ - 8)
+		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						errmsg("GQL exact multiplication exceeds the allocation limit")));
+	a = wide_exact_chunks(left, nleft);
+	b = wide_exact_chunks(right, nright);
+	product = palloc0(count * sizeof(uint32));
+	for (Size i = 0; i < nleft; i++)
+	{
+		uint64		carry = 0;
+
+		CHECK_FOR_INTERRUPTS();
+		if (a[i] == 0)
+			continue;
+		for (Size j = 0; j < nright; j++)
+		{
+			uint64		value = product[i + j] + (uint64) a[i] * b[j] + carry;
+
+			if ((j & 4095) == 0)
+				CHECK_FOR_INTERRUPTS();
+			product[i + j] = value % 10000;
+			carry = value / 10000;
+		}
+		product[i + nright] = carry;
+	}
+	while (count > 1 && product[count - 1] == 0)
+		count--;
+	initStringInfo(&digits);
+	appendStringInfo(&digits, "%u", product[count - 1]);
+	while (--count > 0)
+		appendStringInfo(&digits, "%04u", product[count - 1]);
+	result = write_wide_exact(digits.data, digits.len, scale, left.negative != right.negative);
+	pfree(digits.data);
+	pfree(product);
+	pfree(b);
+	pfree(a);
+	PG_FREE_IF_COPY(right_arg, 1);
+	PG_FREE_IF_COPY(left_arg, 0);
+	PG_RETURN_BYTEA_P(result);
+}
+
+Datum
+pg_gql_wide_exact_to_numeric(PG_FUNCTION_ARGS)
+{
+	bytea	   *arg = PG_GETARG_BYTEA_PP(0);
+	WideExact	value = read_wide_exact(arg);
+	Size		length = value.length;
+	uint32		scale = Min(value.scale, GQL_MAX_EXACT_SCALE);
+	uint32		discard = value.scale - scale;
+	StringInfoData text;
+	Datum		result;
+
+	if (!(length == 1 && value.digits[0] == '0'))
+	{
+		if (discard >= length)
+			wide_exact_range();
+		for (Size i = length - discard; i < length; i++)
+			if (value.digits[i] != '0')
+				wide_exact_range();
+		length -= discard;
+	}
+	initStringInfo(&text);
+	if (value.negative)
+		appendStringInfoChar(&text, '-');
+	if (length <= scale)
+	{
+		appendStringInfoString(&text, "0.");
+		for (Size i = length; i < scale; i++)
+			appendStringInfoChar(&text, '0');
+		appendBinaryStringInfo(&text, value.digits, length);
+	}
+	else
+	{
+		appendBinaryStringInfo(&text, value.digits, length - scale);
+		if (scale)
+		{
+			appendStringInfoChar(&text, '.');
+			appendBinaryStringInfo(&text, value.digits + length - scale, scale);
+		}
+	}
+	result = DirectFunctionCall3(numeric_in, CStringGetDatum(text.data),
+								 ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
+	pfree(text.data);
+	PG_FREE_IF_COPY(arg, 0);
+	PG_RETURN_DATUM(result);
+}
+
+Datum
+pg_gql_wide_exact_compare(PG_FUNCTION_ARGS)
+{
+	bytea	   *left_arg = PG_ARGISNULL(0) ? NULL : PG_GETARG_BYTEA_PP(0);
+	bytea	   *right_arg = PG_ARGISNULL(1) ? NULL : PG_GETARG_BYTEA_PP(1);
+	WideExact	left = {0};
+	WideExact	right = {0};
+	bool		left_zero;
+	bool		right_zero;
+	int			result = 0;
+
+	if (left_arg)
+		left = read_wide_exact(left_arg);
+	if (right_arg)
+		right = read_wide_exact(right_arg);
+	if (!left_arg || !right_arg)
+	{
+		if (left_arg)
+			PG_FREE_IF_COPY(left_arg, 0);
+		if (right_arg)
+			PG_FREE_IF_COPY(right_arg, 1);
+		PG_RETURN_NULL();
+	}
+	left_zero = left.length == 1 && left.digits[0] == '0';
+	right_zero = right.length == 1 && right.digits[0] == '0';
+	if (left_zero || right_zero)
+	{
+		if (!left_zero)
+			result = left.negative ? -1 : 1;
+		else if (!right_zero)
+			result = right.negative ? 1 : -1;
+	}
+	else if (left.negative != right.negative)
+		result = left.negative ? -1 : 1;
+	else
+	{
+		int64		left_exponent = (int64) left.length - left.scale;
+		int64		right_exponent = (int64) right.length - right.scale;
+
+		if (left_exponent != right_exponent)
+			result = left_exponent < right_exponent ? -1 : 1;
+		else
+		{
+			Size		length = Max(left.length, right.length);
+
+			for (Size i = 0; i < length; i++)
+			{
+				char		a = i < left.length ? left.digits[i] : '0';
+				char		b = i < right.length ? right.digits[i] : '0';
+
+				if ((i & 4095) == 0)
+					CHECK_FOR_INTERRUPTS();
+				if (a != b)
+				{
+					result = a < b ? -1 : 1;
+					break;
+				}
+			}
+		}
+		if (left.negative)
+			result = -result;
+	}
+	PG_FREE_IF_COPY(right_arg, 1);
+	PG_FREE_IF_COPY(left_arg, 0);
+	PG_RETURN_INT32(result);
+}

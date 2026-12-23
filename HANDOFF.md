@@ -1,5 +1,68 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C25 wide exact 乗算・比較の合算採用（2026-12-24）
+
+出発点は clean `561b528bf90d132a32e680f92b685e24e88093db`。
+候補は `3afc1f1bb8e9ee1a1d50bdf05d29e1b8d7bc7c4b` から
+`d3be761e506ce4b53a98c406723569ffc0d4a5e9` への合算 net
+（`20e2529…` とその比較追従、12ファイル +931/-18）を一単位で採用し、
+中間候補単独や別 branch 履歴は採用しない。候補 net の SHA-256 は
+`52c0f03cbbebbb241d6a122a421b6806c4e93d92bc3c904f5c67c72da0a509b8`。
+中央に候補を適用した tree と、候補最終 tree に中央差分を逆順で適用した tree は
+`10da3f0f1a5fea0e4b50fc7a432b418e524bc007` で一致した。
+C19 の `plan.c` 別領域と最新 C16 の静的検証を保持している。
+以下の中央補足以外はこの合算 net を変更していない。
+
+閉じた exact 乗算木の中間値を private な版付き bytea で保持し、
+後続乗算・NULL test・closed exact 比較で SQL numeric の尺度上限を
+途中適用しない。比較 helper は非 STRICT であり、片側 NULL でも他側の到達 error を
+抑止しない。公開 numeric 境界で非ゼロ桁を失う値は引き続き `22003`。
+既存の SQL ファイル生成方式・extension version を保持し、既設同版 alpha の
+helper 欠落や無所有 helper では旧経路へ fallback する。利用者 DB の同版更新を
+暗黙に行わない。
+
+### 中央で発見した密結合回帰の補足
+
+初回の通常 PG18/19 全 SQL 実行はともに `query` の旧期待で停止した。
+`smallest * 0.1` を `IS NULL` だけで消費する sort にも `22003` を要求していたためで、
+後続の `extension already exists` はその中断による cascade である。
+`test/sql/query.sql` だけを追加適応し、元の3形について Boolean 結果を
+`false/true/false` と照合する成功対照に変更した。`1.0` と `0.1` の両入力を検査する。
+別途その3形の sort key 自体を numeric にする対照を残し、
+`1.0` の末尾ゼロは成功、`0.1` の非ゼロ桁落ちは `22003` と規定 DETAIL を要求する。
+失敗 assertion の単なる削除ではない。PG18 の `query query_type_resolution` 2/2を
+先に確認後、下記の全回帰を再実行した。製品 C の追加変更はない。
+
+### 検証の帰属と限界
+
+担当 `de26d2c3…` の候補実測とは別に、中央の合算採用と上記補足を含む同一入力で、
+stock Bookworm の PG18.7/19.0 に各1回
+`make -s -f Makefile.pgxs installcheck` を実行し、両方とも
+SQL 48/48・isolation 23/23・TAP 5ファイル222/222に成功した。
+完全ログに既存 `tools/iso_coverage.py:check_log` を各 major で適用し、
+suite ごとの全名前・順序・件数と skip のない TAP を照合した（各76 named cases）。
+ログ SHA-256 は PG18
+`d72fd3f74baf88051e412c4a51b56ef118ee7706e1edf9115d742fd1c5703b04`、
+PG19 `b540971c053c1fa42646a26b2a4544212ced989e1f212ada06c157eb123c1859`。
+strict checker の TAP 期待は実測222へ更新し、旧219等を弾く対照を保持する。
+最終入力でも `python3 -B test/check_conformance.py` の全41件に成功し、
+C16 の固定コーパスと strict log checker の破損/旧件数拒否対照を確認した。
+
+独立係数 `C^17`（`C = (10^1000-1)/3`）を用いた late scaling と終端 `22003`、
+fresh/GA からの upgrade・旧 alpha fallback、typed NULL/parameter・live/dead を
+回帰で確認する。primary NULL guard では括弧なし `1/0*…*NULL` の `00000` と
+括弧付き `(1/0)*…*NULL` の `22012` を区別する。
+なお有効な `(P+0)>0`（`P` は `(1/3)` 17個の積）にもなお `22003` が残るという
+担当の実測は未解決であり、加減算候補は今回取り込んでいない。
+captured replay/open operand・他演算・投影保存境界全般の証明へ拡張しない。
+
+product/test fingerprint は旧中央の `3dfc84cd…` から
+`463ec191b5e5ff36bac5dcc62469f151a9523f783f5bf9a45d2638b1daf21cfd` へ変わった。
+今回の成功は通常 Bookworm の2構成だけに帰属し、同期を含む4構成 matrix や
+Unicode corpus は未実行。過去の同期/private profile の結果を本入力へ流用しない。
+C33 の二つの既存 ref は不変・未採用。共通台帳・verdict・P2/P3 は変更せず、
+通常 Bookworm の4件 unverified と P1 未完を維持する。
+
 ## 再開点追記：C19 input ORDER BY の型 admission（2026-12-23）
 
 出発点は clean `ab3932887aad5bd44a8b09bb7b388df1bf589b05`。

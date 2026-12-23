@@ -42,6 +42,86 @@ my $versions = q{
 is($node->safe_psql('postgres', $versions),
     "$target|$target|Version of the loaded pg_gql shared library",
     'fresh default install has the correct library, catalog and description');
+my $wide_requests = q{
+    SET plpgsql.check_asserts = on;
+    SELECT gql.request('CREATE GRAPH upgrade_wide ANY');
+    SELECT gql.request('SESSION SET GRAPH upgrade_wide');
+    DO $$
+    DECLARE
+        factor constant text := '(1/3)';
+        product constant text := '('||factor||repeat('*'||factor,16)||')';
+        scale_factor constant text := '('||repeat('100000000*',77)||'10)';
+        coefficient numeric := 1;
+        digits text;
+        expected numeric;
+        details text;
+    BEGIN
+        ASSERT (SELECT v FROM gql.request('RETURN '||product||'>0 AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request(
+            'RETURN (1/0*'||factor||repeat('*'||factor,16)||'*NULL) IS NULL AS v') AS t(v boolean));
+        FOR i IN 1..17 LOOP
+            coefficient := coefficient*repeat('3',1000)::numeric;
+        END LOOP;
+        digits := coefficient::text;
+        expected := (left(digits,length(digits)-16383)||'.'||right(digits,16383))::numeric;
+        ASSERT (SELECT v=expected FROM gql.request(
+            'RETURN ('||product||'*'||scale_factor||') AS v') AS t(v numeric));
+        BEGIN
+            PERFORM FROM gql.request('RETURN '||product||' AS v') AS t(v numeric);
+            RAISE EXCEPTION 'expected SQL numeric output range error';
+        EXCEPTION WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+            ASSERT details='Status: error: data exception - numeric value out of range',details;
+        END;
+    END $$;
+    SELECT gql.request('DROP GRAPH upgrade_wide');
+    SELECT 'wide exact requests checked';
+};
+is($node->safe_psql('postgres', $wide_requests), 'wide exact requests checked',
+    'fresh catalog executes wide exact comparisons, NULL guards and late numeric output');
+
+# An already-created catalog of this development version may predate the
+# private exact helpers. Its ordinary requests must retain the old behavior.
+$node->safe_psql('postgres', q{
+    ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
+    DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
+});
+is($node->safe_psql('postgres', q{
+    SELECT gql.request('CREATE GRAPH upgrade_exact ANY');
+    SELECT gql.request('SESSION SET GRAPH upgrade_exact');
+    CREATE FUNCTION pg_temp.old_wide_status(is_comparison boolean DEFAULT false)
+        RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        product text := '(1/3)' || repeat('*(1/3)',16);
+    BEGIN
+        PERFORM FROM gql.request('RETURN ('||product||') '||
+            CASE WHEN is_comparison THEN '>0' ELSE 'IS NOT NULL' END||' AS v') AS t(v boolean);
+        RETURN '00000';
+    EXCEPTION WHEN OTHERS THEN
+        RETURN SQLSTATE;
+    END $$;
+    SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(true);
+    ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_from_numeric(numeric);
+    ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
+    ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_to_numeric(bytea);
+    DROP FUNCTION gql._wide_exact_from_numeric(numeric);
+    DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
+    DROP FUNCTION gql._wide_exact_to_numeric(bytea);
+    SELECT pg_temp.old_wide_status(),
+           (SELECT v FROM gql.request('RETURN 6*7 AS v') AS t(v numeric));
+    CREATE FUNCTION gql._wide_exact_from_numeric(numeric) RETURNS bytea
+        LANGUAGE sql AS 'SELECT NULL::bytea';
+    CREATE FUNCTION gql._wide_exact_multiply(bytea,bytea) RETURNS bytea
+        LANGUAGE sql AS 'SELECT NULL::bytea';
+    CREATE FUNCTION gql._wide_exact_to_numeric(bytea) RETURNS numeric
+        LANGUAGE sql AS 'SELECT 0::numeric';
+    SELECT pg_temp.old_wide_status();
+    DROP FUNCTION gql._wide_exact_from_numeric(numeric);
+    DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
+    DROP FUNCTION gql._wide_exact_to_numeric(bytea);
+    SELECT gql.request('DROP GRAPH upgrade_exact');
+}), "00000|22003\n22003|42\n22003",
+    'development catalog without owned exact helpers keeps the original execution path');
 $node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
 
 # Exercise the real GA install script before enabling the historical
@@ -93,6 +173,8 @@ is($node->safe_psql('postgres', $versions),
     '1.0.1 upgrade uses the new library and SQL version');
 is($node->safe_psql('postgres', $catalog), $fresh_catalog,
     '1.0.1 upgrade matches all fresh extension routines');
+is($node->safe_psql('postgres', $wide_requests), 'wide exact requests checked',
+    'released 1.0.1 upgrade executes wide exact comparisons, NULL guards and late numeric output');
 is($node->safe_psql('postgres', q{SELECT 'gql.flag(text)'::regprocedure::oid}), $old_flag,
     'existing flagger keeps its OID');
 is($node->safe_psql('postgres', q{

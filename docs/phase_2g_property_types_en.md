@@ -67,10 +67,20 @@ For `gql.request` scalar arithmetic, a nonzero result smaller in magnitude
 than `2^-1074` raises `22003` even if it would round to the least subnormal
 (§20.21, `IL023`). In-range subnormals, signed zero, direct SQL rounding,
 and set-function results are unchanged.
-Binary arithmetic with only exact operands uses `numeric`. In `gql.request`, an exact
-product's declared scale is the sum of the operand scales (§20.21 SR 1).
-The SQL carrier holds up to 16,383 fractional digits. It delivers the exact product
-if all digits beyond that limit are zero, and raises `22003` if any are nonzero.
+Binary arithmetic with only exact operands normally uses `numeric`. In `gql.request`,
+an exact product's declared scale is the sum of the operand scales (§20.21 SR 1).
+Supported direct, statically typed product trees retain wider intermediate products
+without rounding, including for `IS NULL` tests, closed exact equality/ordering
+comparisons, and later multiplication. The SQL
+carrier holds up to 16,383 fractional digits: when a numeric result is required,
+it delivers the exact product if all digits beyond that limit are zero, and raises
+`22003` if any are nonzero. Captured replay, open operands, other arithmetic operators
+and values crossing a projected/stored boundary do not generally use this intermediate
+representation. Each parenthesized arithmetic scope retains its own primary NULL gate;
+an unparenthesized division in a product is not moved outside that gate. Comparisons
+evaluate both predicands, including a NULL-producing one. An existing `1.0.2-alpha1`
+catalog retains the previous execution path for any private helpers it lacks; no
+same-version catalog migration is performed.
 A request exact quotient has
 precision 132,072 and scale 1,000 (`ID067`), independent of the operand values.
 It rounds once to nearest, with ties away from zero (`IA011`). A quotient

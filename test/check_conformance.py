@@ -1457,12 +1457,12 @@ class InventoryTests(unittest.TestCase):
             log += f"# All {len(names)} tests passed.\n"
         taps = list((iso.ROOT / "test/t").glob("*.pl"))
         log += "".join(f"test/t/{t.name} .. ok\n" for t in taps)
-        log += f"Files={len(taps)}, Tests=219,  3 wallclock secs\nResult: PASS\n"
+        log += f"Files={len(taps)}, Tests=222,  3 wallclock secs\nResult: PASS\n"
         self.assertIn("tap/004_session", iso.check_log(log, 18))
-        for invalid in (log.replace("18.7", "19.0"), log + log, log.replace("219,", "209,"),
-                        log.replace("219,", "191,"), log.replace("219,", "196,"),
-                        log.replace("219,", "197,"), log.replace("219,", "206,"), log.replace("219,", "205,"),
-                        log.replace("219,", "185,"), log.replace("219,", "162,"), log + "not ok 1\n",
+        for invalid in (log.replace("18.7", "19.0"), log + log, log.replace("222,", "219,"),
+                        log.replace("222,", "209,"), log.replace("222,", "191,"), log.replace("222,", "196,"),
+                        log.replace("222,", "197,"), log.replace("222,", "206,"), log.replace("222,", "205,"),
+                        log.replace("222,", "185,"), log.replace("222,", "162,"), log + "not ok 1\n",
                         log.replace("ok 2 - ", "ok 1 - ", 1), log + "ok 1 - bootstrap 20 ms\n",
                         log.replace("bootstrap", "swap_suite").replace("reference_integrity", "bootstrap")
                         .replace("swap_suite", "reference_integrity"),
