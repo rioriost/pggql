@@ -1,6 +1,121 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：MATCH 構文証拠の統合（2026-12-23）
+## 現在の再開点：C8/C14 RETURN scalar の公開境界（2026-12-23）
+
+実装基準は clean `be19b4bf88859edbf963e194779fd1b13c2c9e74`。今回の変更は
+本書だけで、production・helper・回帰・台帳の変更や新たな runtime 実行はない。
+既存 proxy の再実行や4構成の空再実行はしていない。以下は補正済み分類と実 C の
+接続の読取結果であり、全入力の membership 証明や C8/C14 の pass ではない。
+新たな型/値の不一致・descriptor 脱落の再現は得ておらず、修正候補はない。
+
+**有限な入口の範囲:** `expressions.csv` の §§20.1–4、20.7、20.9、20.11–12、
+20.20–24 と `types.csv` 等の predicate 分類を `query.h:1135–1170` の33 scalar
+kind に対応付けた。下表の26 kind は必須 scalar の入口またはその内部部品で、
+`REFERENCE` の先の aggregate/EXISTS/element を別に展開する。
+残る7 kind の利用者構文は `CAST`=GA05、`XOR`=GE07、
+`NUMERIC_FUNC`=GF01–03、`BYTE_LENGTH`=GV35、
+`CONSTRUCTOR`=GV45/GV50、`FIELD`=GV45、`TYPED_TEST`=GA06。
+これは内部変換を一律除外する意味ではない。例えば `let_conversion` が作る
+CAST は明示 CAST と別で、その caller は今回の必須 RETURN 入力には含めない。
+文字列長の2綴りは同じ CHAR_LENGTH、符号は ADD/SUBTRACT の単項枝に入る。
+TABLE/LET/NEXT/SELECT、list/record/path constructor、任意の numeric function と
+byte/temporal 演算を必須の欠落数へ加えない。open property の各種値を演算に
+渡す必須経路と、任意の型/constructor を直接記述することも区別する。
+
+**共通の型公開先 P:** `plan_query:50208` の `resolve_result_layout:14941` は先に
+RETURN/aggregate/ORDER を整理し、SQL 呼出元が要求した element reference carrier と
+matched image の選択、staged 入力の収集を行う。続く `plan_query:50284` の
+全 projection に対する `resolve_result_expr` の後、`resolve_working_types:49793` が
+`projection.input` と `return_row`、`gql_ungrouped_item` の宣言/評価/operand
+context を選ぶ。field 型は reference の特例→lexical heading/代表 element→
+`gql_projection_site_type:49033` の順で確定し、`return_table`/
+`projection.output`→terminal の列除去→`primitive.result`→
+`working_types.h:gql_finish_linear` の `composite.result` に到達する。
+この順序は値の実行より前であり、同じ field 型が各行の occupant を表す。
+
+| 必須 scalar の入口・内部 kind | 宣言型/NULL・後着入力を確定する実 C | 値を公開する経路（いずれも型公開先は P） |
+| --- | --- | --- |
+| LITERAL：exact/approximate、Boolean/UNKNOWN、文字列、NULL、principal、parameter | `scalar_type_for_context:2919` が bound type、literal、default NULL を区別。`expression_descriptor:5937` は literal の NULL 状態と family、`gql_scalar_declared_scale` は尺度を読む。parameter の優先/復元は下記。 | `bind_scalar_literal:15685`→`bind_unshared_scalar_literal` は Datum/NULL と carrier を plan 引数に保持。unit は `emit_unit_scalar`→`emit_projected_scalar:36729`→`emit_scalar_cast:31020`、行入力は下記 R。 |
+| REFERENCE、PROPERTY：element/property と scalar 内の参照 | 直接参照は `resolve_expression` の ELEMENT/PROPERTY/GRAPH_ID/ELEMENT_REFERENCE 枝、scalar 内は `resolve_row_scalar_inputs:7406` が束縛する。後者は子を解決後に `resolve_scalar_comparison_nulls`/`resolve_open_scalar_result:7277` を呼ぶ。`resolve_scalar_property:4901`/`resolve_reference_property:4946` は element source を確認。P は row binding、既知 source descriptor、IV011 の nullable scalar union を区別する。 | 直接 field は `emit_result_operand:24060`→`emit_result_input_ref`、element image が必要なら `emit_result_expr` の hydration 枝。scalar 内は row 引数または staged/packed binding として R へ。element reference/image/内部 graph-local ID は scalar payload と別契約。 |
+| ADD、SUBTRACT、MULTIPLY、DIVIDE（単項符号を含む） | `scalar_operator_type:3536` と `scalar_request_exact_scale:32058`、`factor_bounds`。単項は primary の descriptor、二項は演算の型/尺度。open 数値の P は exact/float の union、未知の尺度は明示した最大 domain。異尺度の規範判断は C30 のまま。 | `emit_scalar_cast`/numeric emitters または R の frame evaluator。SQL numeric に収まることだけでは inferred exact scale への membership を証明しない。 |
+| NORMALIZE、CHAR_LENGTH、TRIM、UPPER、LOWER、LEFT、RIGHT、CONCAT | `resolve_string_family`/strict input 解決後、`expression_descriptor` は文字列元と追加 operand の NULL 性を分ける。CHAR_LENGTH は ID068/尺度0。framed string は family を STRING として保つ。LEFT/RIGHT の長さ NULL は C26 の判断を変更しない。 | `emit_projected_scalar`/`emit_scalar_cast` または R。SQL text と lossless property frame の相互変換は公開 adapter まで区別する。 |
+| NORMALIZED、COMPARE、IS_TEST、NOT、AND、OR | `scalar_operator_type` は Boolean carrier、`two_valued_predicate` は総述語の material Boolean、それ以外は descriptor の nullable Boolean を区別。比較の operand 宣言と NULL 文脈は result の宣言とは別。 | `emit_required_scalar`/`emit_scalar_boolean:29768` または R の `eval_boolean_program`。UNKNOWN と SQL NULL を carrier 一致だけで推定しない。 |
+| CASE、SIMPLE_CASE、CASE_OPERAND、COALESCE、NULLIF | `choice_results`→`choice_result_descriptor`/`resolve_union_operand` が結果枝を結合し、selector/WHEN operand と区別。`reference_expression_type:5663` と P の row は参照結果の NULL 性を決める。`resolve_result_expr:10532` の通常 adapter と wide 内の事前解決を別扱いにする。 | `emit_scalar_conditional`/`emit_scalar_cast` または R。未選択枝も宣言型へ寄与するが値を評価する意味ではない。NULLIF の比較と ELSE の別 occurrence も保持する。 |
+| REFERENCE の aggregate：COUNT/SUM/AVG/MIN/MAX、ALL/DISTINCT | `resolve_result_expr_internal:9624`、P の unit operand と `gql_projection_site_type` の aggregate 枝。COUNT は material ID069、unit MIN/MAX は operand、SUM/AVG は exact scale 等を読む。明示 GROUP BY/horizontal/追加 aggregate は別。 | `emit_result_expr:24208` は operand なし COUNT、staged、unit reference extrema、残る unit aggregate を分離し `emit_result_operand` を呼ぶ。NULL 除去と warning は C24/C31 の独立条件。 |
+| REFERENCE の EXISTS（scalar に埋め込む場合を含む） | `resolve_exists_match_internal` と child の型解決。P は material Boolean。共有 occurrence の再構成は下記 L。 | 通常/outlined SQL または R の probe。child の表は非空性で消費され、child の結果 scalar をそのまま外へ公開する経路ではない。 |
+
+**parameter と後着更新:** `execute.c:gql_read_bound_parameters:6255` は
+Boolean/int/float/string/exact と typed NULL の情報を `GqlValue` へ復号する。
+`parse.c:value:3199–3228` は request dictionary を先に検索し、見つからない場合だけ
+`gql_session_value:5804` で session 値を復元する。material exact の literal scale と
+typed NULL の `bound_exact_scale` は `scalar_request_exact_scale` で別に読む。
+`resolve_row_scalar_inputs` の子→親更新、staged の `resolve_staged_scalar_inputs`、
+最後の P までが宣言の経路で、Datum/frame の binding と SQL 実行は別の値経路である。
+既知 descriptor は `scalar_type_for_context` が JSONB carrier より優先する。
+既往の select_input producer→`source_column_descriptor` 接続は任意境界として
+保存し、今回新たな必須 constructor として数えない。
+
+**値経路 R と最後の consumer:** 通常 row は `emit_result_operand`→
+`emit_numbered_row_scalar:38804`→`emit_projected_scalar`。
+wide は `resolve_result_expr_internal` の `>GQL_QUERY_MAX_RESULT_TERMS` 枝で
+row 解決/choice を確定した後、`plan_scalar_program:20021` または
+`plan_hybrid_scalar:38785` が `scalar_program`/`wide_result_sql` を作る。
+前者は `emit_compiled_scalar_value:36836`→`property.c:eval_property_program:4341`
+（`eval_boolean_program` 等）→`emit_scalar_frame_result`、後者は保存 SQL を使用する。
+staged は `resolve_staged_scalar_inputs` 後の `emit_staged_result_scalar:38863` で
+通常 scalar または program の element arm を出力する。wide の早期 return は
+通常 projection adapter を通らないが、後続 P を省く意味ではない。
+
+`execute.c:6725–6750` は GQL result の表/field 数/順を確認し、`6785–6830` は
+呼出元 SQL descriptor と carrier を照合する。許された互換変換だけを
+`gql_compatible_request_projection_type:3166`→`form_projected_tuple:847` へ渡す。
+stream の `result_receiver_receive:2006`、cursor の `fetch_result_rows:4254` は
+変換の有無を分けて tuplestore に格納する。ここは任意の GQL descriptor に対する
+値 membership の一律検査ではなく、SQL OID 一致だけをその証明としない。
+逆に全行へ新しい動的検査を追加しなければ不適合、という結論にもしていない。
+
+**型比較と membership は別:** `types.c:gql_type_precedence:206` は順序用
+`type_key(...,true)`、`gql_types_compatible:456` は precision/length の一般的等価判定
+ではなく、`gql_store_candidate:446` は変換候補の関係である。どれも単独では
+§4.12.1 D3/D4/D5 の外延的等価・包含・at-least を証明しない。
+構造の確認には family/nullable、numeric の base/preferred/radix/precision/scale、
+該当すれば field/item descriptor を別に見る。値は `gql_compile_type_test:2313` が
+inferred scale を含む bounds を生成し、`property.c:pg_gql_scalar_is_typed:6723` が
+元 frame の family と数値範囲/最小尺度等を検査する。丸める cast の成功で代用しない。
+既存 `test/types.c:check_unit_numeric_membership` と
+`pg_gql_test_scalar_table_membership` はこの接続の局所証拠で、今回実行し直していない。
+
+**今回閉じた対応と、残る具体的な接続条件:**
+
+- 必須 scalar kind→解決関数→P→R→SQL consumer の分類を上記で固定した。
+  未知の constructor 名を理由に探索を繰り返す段階ではない。残る中心条件は、
+  同じ AST の declared descriptor と SQL/bytecode/hybrid の各値について
+  `decode(公開値, carrier) が当該 field 型に所属する` という関係を、leaf から
+  composition へ保存すること。`emit_scalar_cast`、`emit_scalar_frame_result`、
+  `form_projected_tuple` の境界を別々に閉じる必要があり、型ポインタの転送では足りない。
+- L=`bind_exists_occurrence_sites:45061` は既存 child site、代表 site 不在、
+  非 unit 入力、heading/star/shorthand を構成できない場合を明示して分岐する。
+  `resolve_working_types` も未解決 ambient record/select_input site/無名 projection では
+  早期 return する。局所残件はこれらの guard に入る**必須 child occurrence**の集合と、
+  その consumer が Boolean の非空性だけか、別の宣言 site を必要とするかの照合。
+  全 root 公開型の脱落が再現したという意味ではない。代表との precedence 一致だけを
+  occurrence ごとの構造/membership 証拠へ昇格させない。
+- `pg_gql_test_scalar_table_membership:3521` は単一 scalar 列/行数を検査する。
+  空 bound dictionary を使うため session fallback は覆うが、任意の request-bound
+  dictionary を渡す API ではない。JSONB 入力の再 frame 化は文字列だけで、
+  全 JSONB 数値/構造/参照の汎用 consumer ではない。既存の material/typed NULL scale4
+  と parameter なしの回帰は保存し、この helper で全 constructor を検査済みとはしない。
+  node/edge、複数列、各 optional/null-extension 行は各専用 consumer の契約と照合する。
+
+§4.17.2 の分類では parameter/value specification の元 site は static、一方 RETURN
+の各行 field、property の row occupant と amended evaluation record は dynamic。
+計画時に descriptor が既知、SQL 引数が `PARAM_FLAG_CONST`、最適化で定数になったことは
+dynamic site を static に変更しない。C14 全般の中間 operator まで今回閉じていない。
+C8/C14 と C5/C9/C13/C15/C19/C23–26/C29–30 の依存、125 partial、Bookworm の
+4未検証、P1/1.0.2 未完は不変。次は上の既知の境界の保存条件を選び、
+新たな具体的反例がある場合だけ最小修正・回帰へ進む。
+
+## 前回の再開点：MATCH 構文証拠の統合（2026-12-23）
 
 構文担当の候補 `1b85fb161e82a620cbf8916d15ed3eb8c4650da0` 単独を、
 `47b456623634486b7ad9be5bbcac98fafb34d6d5` の上に
@@ -250,21 +365,21 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 | 群 | 規則ID（各IDは一度だけ） | 必須到達の責任境界・残分類・閉鎖作業 | 依存 |
 | --- | --- | --- | --- |
 | C1 取引 | `4.2.1:D2` `4.6.2:P1` `4.6.3:D1` `4.6.4:D1` | 根拠不足。`ddl.c:lock_ddl_name`/`pg_gql_execute_ddl`、`execute.c:pg_gql_execute` と PG transaction/MVCC の境界。DDL/読取×並行履歴・snapshot・savepoint/例外・prepare/commit/rollback を列挙し可視性と結果を照合。 | なし |
-| C2 同一性 | `4.4.2:L1.1` `4.3.1:D1` `4.3.1:D2` `4.3.3:D1` | 根拠不足。graph marker、graph 別 `_ids` と node/edge incarnation、任意 TABLE 値の token/UUID の割当点と主な転送・比較 caller は上記で分類済み。必須中間表の各生成/コピー site の runtime ID と constructed 値の全比較可能性は未接続。型記述子だけを object ID とみなさず、C1/C20/C21 と照合する。 | C1、C20、C21 |
+| C2 同一性 | `4.4.2:L1.1` `4.3.1:D1` `4.3.1:D2` `4.3.3:D1` | 根拠不足。graph marker、graph 別 `_ids` と node/edge incarnation、任意 TABLE 値の token/UUID の割当点と主な転送・比較 caller は上記で分類済み。必須中間表は新表/transfer/copy の抽象イベントと SQL consumer の対応を保存し、物理 runtime ID の追加を一律要求しない。全 dispatch の freshness/copy simulation と外部 parameter/client の観測契約、constructed 値の比較可能性は未閉鎖。型記述子を object ID とみなさず C1/C20/C21/C29 と照合する。 | C1、C20、C21、C29 |
 | C3 table/join | `4.3.6:D1` `4.3.6:D16` `4.3.6:D20` `4.3.6:D21` `4.3.6:D24` | 根拠不足と規格解釈。`plan.c:resolve_working_types`/`emit_fixed_match_chain`/`plan_nested_initial_batches`。入力 heading・共通 field・値・順序・出現回数から各候補と join を追う。D21 は §4.3.6 と §16.3 GR6(e)/(g) の operand 方向・段階の整合、D24 の異なる heading の適用を確定してから判定。 | C2、C8 |
 | C4 規則の前後関係 | `4.7.3:L1.4` | 根拠不足。`parse.c:parse_error` から宣言・参照・LIKE・権限/read-only 検査までの接続は未完。適用段階・先行エラー・dead/live arm を規範と照合。 | C16、C17 |
 | C5 site 継承 | `4.8.1:D3` `4.8.1:D4` `4.8.1:D5` `4.8.1:D6` `4.8.1:D7` `4.8.1:D8` `4.8.1:D9` `4.8.1:D10` `4.8.1:D12` | 根拠不足。`working_types.h:gql_default_input`/`gql_default_output`/`gql_finish_linear` → `plan.c:resolve_working_types`。構文 site×明示/未宣言×unary/その他×empty/regular の入出力/result 型と継承条件を全対応付け。 | C16 |
 | C6 context | `4.8.1:D2` `4.8.2:L2.1` `4.8.2:L2.2` `4.8.2:L2.3` `4.8.2:D4` `4.8.2:D9` `4.8.2:D10` | 根拠不足。`plan.c:plan_nested_initial_batches`/`emit_fixed_match_chain` と `request_context.h:gql_push_evaluation`/`gql_pop_frame`。親→子→復帰で record/table、名前、型、値、warning を inlined/outlined/custom scan 別に照合。全 occurrence の対応は未証明。 | C2、C5、C8 |
 | C7 状態配送 | `4.9.2:D5` | 根拠不足。`status.c:gql_status_description`、`request_context.h:gql_keep_first_warning`/`gql_complete_request`、`request_dispatch.h`、`execute.c:report_request_completion`、client adapter。nested request・host error・warning と completion の配送順/内容を接続。 | C31 |
-| C8 site/候補共通基盤 | `4.12.1:D1` `4.12.1:D3` `4.12.1:D4` `4.12.1:D5` `4.12.3:D1` | 根拠不足。`plan.c` の site と `descriptor_inspection.h:gql_numeric_descriptor`。必須 reachable constructor→宣言型/値→consumer→公開 site を列挙し、所属・等価・包含・descriptor 構造と値 membership を照合。未解決 site を明示し、他群に共通台帳を供給。 | C5 |
+| C8 site/候補共通基盤 | `4.12.1:D1` `4.12.1:D3` `4.12.1:D4` `4.12.1:D5` `4.12.3:D1` | 根拠不足。冒頭の26必須 scalar kind/部品→解決→`projection.output`/`composite.result`→SQL/compiled/hybrid/staged consumer を固定。残件は `emit_scalar_cast`/`emit_scalar_frame_result`/`form_projected_tuple` の descriptor と値の保存関係、共有 EXISTS の guard 別 child site、既存 membership helper の対象外 carrier。型の順序/互換/変換候補を外延等価・包含と混同せず、他群の規範条件と照合する。 | C5 |
 | C9 membership/選択 | `4.12.6:D1` `4.12.6:D2` `4.13.3:D2` `4.14.1:D3` `4.14.3:D8` | 根拠不足。`types.c:gql_type_precedence`、`property.c:exact_numeric_candidate` と `plan.c` の型/tag 解決。全必須候補源・型/tag・包含/重複・順位・選択・中間行 membership を対応付ける。 | C8 |
 | C10 repair | `4.14.4.1:D1` `4.14.4.1:D2` `4.14.4.2:D1` `4.14.4.2:L1.1` `4.14.4.2:L1.2` `4.14.4.2:L1.3` `4.14.4.2:L1.4` `4.14.4.2:L1.6` `4.14.4.2:L1.8` `4.14.4.3:D1` `4.14.4.3:L1.1` `4.14.4.3:L1.3` `4.14.4.3:L1.4` `4.14.4.3:L1.6` | 根拠不足。`plan.c:resolve_strict_choice`、`property.c:exact_numeric_candidate` と operand/frame の各 consumer。候補生成・静的拒否・動的選択・単回評価・NULL/未選択・ゼロ候補・到達失敗と診断を分けて追う。§4.14.4.2 と .3 の束縛範囲を混同しない。 | C8、C9、C13 |
 | C11 record変換 | `4.15.4:D13` `4.15.4:D16` `4.15.4:D23` `4.15.4:D24` | 根拠不足。`plan.c:gql_combined_fields` と layout/rename/sort の consumer。field 名・順序・再帰型・変更前後の比較/代入を各変換に対応付ける。NEXT は任意として別記。 | C8、C9 |
 | C12 assignment | `4.17.3:D3` `4.17.3:D4` `4.17.3:D5` `4.17.3:D6` `4.17.3:D7` | 根拠不足。`plan.c` の tag/型と `types.c:gql_type_precedence`、`property.c:exact_numeric_candidate`。source×destination×NULL×candidate 順位について保存/変換/拒否と理由を全必須 assignment site に接続。 | C8、C9、C13 |
 | C13 正確数記述子 | `4.16.5.1:D8` `4.16.5.1:D9` `4.16.5.2:D15` `4.16.5.2:D19` | 根拠不足。`descriptor_inspection.h:gql_numeric_descriptor`、`plan.c:resolve_strict_choice`、`property.c:exact_numeric_candidate`。既知/遅延入力→型/site→尺度・精度・radix・NULL・値/拒否→公開を対応付ける。異尺度規則は C30 の解釈待ち。 | C8、C9 |
-| C14 動的site | `4.17.2:D2` `4.17.2:D8` | 根拠不足。`plan.c` の中間 operator/site 生成と frame。固定/動的の分類・判定時点を全必須 site に割り当て、未知の constructor を残す。 | C8 |
+| C14 動的site | `4.17.2:D2` `4.17.2:D8` | 根拠不足。parameter/value specification の static 元 site と RETURN field/property/amended record の dynamic site を冒頭で分離。型が計画時に既知でも occupant の実行時判定とは別。既知の必須 scalar dispatch から全中間 operator の生成/consumer への対応と、共有 EXISTS child の guard 別の必要 site を閉じる。 | C8 |
 | C15 NULL性 | `4.17.4.3:L1.1` `4.17.4.3:L1.2` `4.17.4.3:D1` | 根拠不足。`plan.c` の式/frame と公開 site。入力 NULL 性、NULL 生成/除去、総述語/UNKNOWN と推論型を対応付ける。長さ NULL の規範判断は C26。 | C8、C14 |
-| C16 構文導出 | `5.2:L1.1` `5.2:L1.2` `5.2:L1.3` `5.2:L1.4` `5.2:L1.5` | 根拠不足。`parse.c:next_token`/`expression`/`value_expression`/`parse_predicate` と補正 XML。必須 production×親 site×選択・反復・省略を列挙し C の受理/拒否・AST と照合。上記166入力と5 production の接続は全導出の証明ではなく、未訪問の親/site と実 C の分岐を引き続き対応付ける。 | なし |
+| C16 構文導出 | `5.2:L1.1` `5.2:L1.2` `5.2:L1.3` `5.2:L1.4` `5.2:L1.5` | 根拠不足。`parse.c:next_token`/`expression`/`value_expression`/`parse_predicate` と補正 XML。現在184入力、327必須 production の XML 導出181、AST subtree の構造候補119。1,072 site 行の未訪問/部分と C の選択・反復・省略を接続する。これらは全導出/実 C 分岐 coverage でなく、必須親内の任意枝と occurrence の区別を保つ。aggregate family の接続は別担当の候補待ち。 | なし |
 | C17 規則適用 | `5.3.1:D6` `5.3.2.3:D4` `5.3.2.4:D4` `5.3.2.6:D1` `5.3.4:D2` | 根拠不足。`parse.c` → `plan.c:resolve_working_types`/`resolve_exists_match` → `execute.c`。それぞれ制限の先行、request 依存条件、包含する親子条件、暗黙構文の効果、subclause 必須入力を条文から別々に特定し段階と結果を照合。具体的な全適用領域は未確定。 | C5、C6、C16 |
 | C18 graph scope | `6:SR7` | 規格解釈と根拠不足。上記の session graph 未設定時の IG/WGS site の整合を判断し、`plan.c:check_select_graph_scope`/`require_working_graph`/`resolve_graph_ref`/`resolve_match_graphs` の全必須 caller と child/optimized path を照合する。 | C1 |
 | C19 出力とページ | `14.10:SR4` `14.11:SR11` `14.11:GR3` `14.11:GR4` `16.17:SR1` `16.17:SR5` | 根拠不足。`plan.c:resolve_working_types`/`emit_staged_result_scalar`/`checked_distinct_record`/`check_order_domains`、`execute.c:form_projected_tuple` と sort/page。heading・各 occurrence 評価→DISTINCT→sort/page の必須経路を照合。Cor.1 の FINISH、GA03 の明示 NULL 配置は対象外。 | C5、C8、C21 |
@@ -288,7 +403,7 @@ semantics のみ66、どちらにも入らない2（C32 の主張そのもの）
 123+2=125。C33 の4件は部分とは別。§24.2 は前提がすべて閉じても主張自体の
 独立レビューが必要で、`conformance_percent` は未確定のまま。
 表の未割当IDはなし。ただし、**上記129 IDすべて**の必要分岐・証拠が網羅済みではない。
-特に producer の identity 割当点（`4.3.1:D1` `4.3.1:D2` `4.3.3:D1`）、
+特に producer の全 dispatch と抽象 identity の保存関係（`4.3.1:D1` `4.3.1:D2` `4.3.3:D1`）、
 検査間の全 caller（`4.7.3:L1.4`）、適用条件の完全な一覧
 （`5.3.1:D6` `5.3.2.3:D4` `5.3.2.4:D4` `5.3.2.6:D1` `5.3.4:D2`）、
 生成名の実 collector（`21.3:SR22` `21.3:SR23`）は具体的な接続が未特定。
@@ -297,12 +412,15 @@ P1 判定には C32 の両包括主張と対象構成の C33 を含む全必須�
 
 **着手順:** 規格判断待ちなしに着手できるのは C16 の必須 production/親 site の未訪問接続、
 C8/C14 の必須 constructor→site→consumer 対応、C31 の必須到達診断の発生点→配送接続。
-C16 の今回の接続対象は上記5 production であり、次の対象は未訪問集合から
-補正 XML・台帳・既存 parser 接続を対応付けて選定する。未特定のまま実装修正に着手しない。
+C16 の保存済み基準は184入力/181 XML 導出/119 structural candidate であり、
+次の対象は同一定義の未訪問集合から選ぶ。aggregate family は別担当が接続中で、
+未採用候補を現在の母数へ混ぜない。未特定のまま実装修正に着手しない。
 表作成時に候補とした C31 の `numeric_literal` 範囲外分岐は、上記のとおり
 非適合 source に対する実装選択と判明し、発生点から client までの回帰を追加した。
-他の必須到達診断は引き続き未完。C8/C14 でも具体的な
-切断 caller と公開 site の組は未特定であり、先に共通対応表を埋める。
+他の必須到達診断は引き続き未完。C8/C14 の必須 scalar→公開 site/consumer の
+共通対応は冒頭に固定した。次は SQL/frame/公開 adapter の値 membership 保存、
+共有 EXISTS child の guard 別 site 要否など、既知の関数境界で残る具体条件を閉じる。
+切断 caller や実装欠陥が既に再現したとは扱わない。
 各群は不明な caller・規則条件を明記して完了判定まで追う。C28 の匿名 path slot は別担当へ委譲済み。
 C3/C20/C30 の MATCH 比較・異尺度、C26 の NULL 長、C27 の ID085 適用範囲、
 C33 の通常 Bookworm を対応対象とするかは未解決の仕様/構成判断であり、観測だけで前提を決めない。
