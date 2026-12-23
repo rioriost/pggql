@@ -6046,7 +6046,8 @@ expression_descriptor(const GqlScalarExpr *expr)
 		return gql_projection_site_type(expr->reference, NULL, false);
 	}
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->unit_extremum &&
-		(supported_numeric_type(expr->reference->type) || expr->reference->type == TEXTOID) &&
+		(supported_numeric_type(expr->reference->type) ||
+		 expr->reference->type == TEXTOID || scalar_is_framed_string(expr)) &&
 		expr->reference->operand->kind == GQL_EXPR_COMPOUND)
 	{
 		/* §20.9 SR 8 c). A unit MIN/MAX selects its only operand.

@@ -5410,6 +5410,38 @@ check_string_unit_extrema(void)
 	VERIFY(!isnull && DatumGetBool(result));
 }
 
+/* The carrier for strings with U+0000 keeps the same GQL declaration
+ * and all the character bytes when a unit extremum becomes an operand. */
+static void
+check_framed_string_unit_extrema(void)
+{
+	static const char source[] =
+		"RETURN MIN('a\\u0000b') AS d, UPPER(MIN('a\\u0000b')) AS f,"
+		" TRIM(MAX(' a\\u0000b ')) AS t";
+	static const char sql[] =
+		"SELECT d.utf8 = decode('610062','hex') AND f.utf8 = decode('410042','hex')"
+		" AND t.utf8 = d.utf8"
+		" FROM gql.request($1) r(d gql.property_scalar,f gql.property_scalar,t gql.property_scalar),"
+		" LATERAL gql.unpack_property_scalar(r.d) d,"
+		" LATERAL gql.unpack_property_scalar(r.f) f,"
+		" LATERAL gql.unpack_property_scalar(r.t) t";
+	GqlQuery   *query = working_query(source);
+	const GqlValueType *direct = checked_result_field(query, "d", GQL_TYPED_STRING, false, -1);
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(source);
+	bool		isnull;
+	Datum		result;
+
+	VERIFY(!gql_type_precedence(direct, checked_result_field(query, "f", GQL_TYPED_STRING, false, -1)));
+	VERIFY(!gql_type_precedence(direct, checked_result_field(query, "t", GQL_TYPED_STRING, false, -1)));
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1)", 1, &argtype, &argument,
+							 NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_result_sites);
 
 Datum
@@ -5433,6 +5465,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_substring_length_nullability();
 	check_case_substring_length_nullability();
 	check_string_unit_extrema();
+	check_framed_string_unit_extrema();
 	check_exact_choice_product_scales();
 	check_parameter_sites();
 	check_replayed_arithmetic_context();
