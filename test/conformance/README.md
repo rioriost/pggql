@@ -269,6 +269,26 @@ used by `query_minimum/status_descriptions` on the actual C lookup. Client
 overrides are checked separately. The private commit subclass 40PGA is
 outside the standard dictionary.
 
+## Unit aggregate execution
+
+Under §14.11 GR3b and §4.8.2, an ungrouped RETURN evaluates its items in
+a child context for each incoming binding occurrence. The aggregate sees
+a unit table; multiple MATCH rows do not form one implicit group. Explicit
+GROUP BY requires GQ15. §20.9 GR5b eliminates each reached NULL operand
+with 01G11 before RETURN DISTINCT (§14.11 GR4); ordering by a projected
+alias does not reevaluate the aggregate. Terminal aggregate sort keys
+require GF20 and are not minimum-profile evidence.
+
+The libpq `request_unit_averages` check in `test/client.c`, run by
+`test/t/005_client.pl`, verifies values and per-occurrence warnings for
+constant exact AVG operands inside arithmetic, implicit ALL, explicit ALL
+and DISTINCT, an empty input, a skipped CASE condition, RETURN DISTINCT
+with alias ordering, and a completed EXISTS child. Exact unit AVG uses
+the same local-table reduction as other aggregates rather than an
+uncorrelated scalar shortcut. These checks do not establish exhaustive
+operand descriptors, intermediate ranges or all nested diagnostic paths;
+§20.9 SR6, SR8, GR3 and GR5 remain partial.
+
 ## Counting
 
 - `BNF` is a production in document order. `SR`, `GR` and `CR` identify

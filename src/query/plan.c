@@ -24251,19 +24251,6 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 		emit_hydrated_value(sql, plan, source, column);
 		return;
 	}
-	if (unit && expr->aggregate == GQL_AGG_AVG &&
-		(source->type == NUMERICOID || request_exact_avg(expr, plan->request_semantics)))
-	{
-		appendStringInfoString(sql, "gql._unit_avg_exact(");
-		emit_result_operand(sql, plan, column, expr, raw, false, warn_null);
-		if (plan->request_semantics)
-		{
-			appendStringInfoString(sql, ", ");
-			append_exact_scale_sql(sql, exact_avg_execution_scale(exact_operand_scale(source, true)));
-		}
-		appendStringInfoChar(sql, ')');
-		return;
-	}
 	if (!unit && aggregate && expr->element_id_result)
 	{
 		emit_group_extremum_id(sql, plan, column, expr, raw);
@@ -24288,6 +24275,8 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 		}
 		aggregate = unit = false;
 	}
+	/* Even a constant operand can warn. Keep unit reductions, including
+	 * exact AVG, on the local table of the current binding occurrence. */
 	if (aggregate)
 	{
 		bool		keyed_distinct = expr->checked_distinct &&

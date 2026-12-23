@@ -398,6 +398,81 @@ request_warning_priority(PGconn *conn, PggqlClientSession *session, Notices *see
 	expect_session_status(session, "00000", "note: successful completion");
 }
 
+/* §§14.11 GR3b and 20.9 GR5b. Constant AVG operands still belong to
+ * each binding occurrence, before RETURN DISTINCT removes duplicates. */
+static void
+request_unit_averages(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	const char *expressions[] = {
+		"AVG(NULLIF(1,1))",
+		"AVG(NULLIF(1,1))+1",
+		"1+AVG(NULLIF(1,1))",
+		"AVG(ALL NULLIF(1,1))*1",
+		"AVG(DISTINCT NULLIF(1,1))+1"
+	};
+	PGresult   *res;
+	char		sql[512];
+	int			eliminations;
+	int			completions;
+
+	PQclear(execute(conn, "SELECT gql.request('CREATE GRAPH client_unit_averages ANY')"));
+	PQclear(execute(conn, "SELECT gql.request('USE client_unit_averages INSERT (:L),(:L),(:L),(:L)')"));
+	for (size_t i = 0; i < sizeof(expressions) / sizeof(expressions[0]); i++)
+	{
+		eliminations = seen->eliminations;
+		completions = seen->completions;
+		snprintf(sql, sizeof(sql),
+				 "SELECT v FROM gql.request('USE client_unit_averages MATCH (:L) "
+				 "RETURN %s AS v') AS t(v numeric)", expressions[i]);
+		res = session_request(conn, session, sql);
+		check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 4 &&
+			  seen->eliminations == eliminations + 4 && seen->completions == completions + 1,
+			  "unit AVG was not evaluated once per binding occurrence");
+		for (int row = 0; row < PQntuples(res); row++)
+			check(PQgetisnull(res, row, 0), "unit AVG of NULL returned a material value");
+		PQclear(res);
+		expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+	}
+
+	eliminations = seen->eliminations;
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('USE client_unit_averages MATCH (:Missing) "
+						  "RETURN AVG(NULLIF(1,1))+1 AS v') AS t(v numeric)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 0 &&
+		  seen->eliminations == eliminations, "unit AVG ran on an empty input");
+	PQclear(res);
+	expect_session_status(session, "02000", "note: no data");
+
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('USE client_unit_averages MATCH (:L) "
+						  "RETURN CASE WHEN TRUE THEN TRUE WHEN AVG(NULLIF(1,1))+1=1 "
+						  "THEN FALSE ELSE FALSE END AS v') AS t(v boolean)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 4 &&
+		  seen->eliminations == eliminations, "unit AVG ran in an unselected CASE condition");
+	for (int row = 0; row < PQntuples(res); row++)
+		check(strcmp(PQgetvalue(res, row, 0), "t") == 0, "wrong selected CASE result");
+	PQclear(res);
+	expect_session_status(session, "00000", "note: successful completion");
+
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('USE client_unit_averages MATCH (:L) "
+						  "RETURN DISTINCT AVG(NULLIF(1,1))+1 AS v ORDER BY v') AS t(v numeric)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 && PQgetisnull(res, 0, 0) &&
+		  seen->eliminations == eliminations + 4, "DISTINCT discarded unit AVG evaluations");
+	PQclear(res);
+	expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('USE client_unit_averages RETURN EXISTS { "
+						  "MATCH (:L) RETURN AVG(NULLIF(1,1))+1 AS x } AS v') AS t(v boolean)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 && seen->eliminations == eliminations + 8,
+		  "child RETURN shared unit AVG evaluations");
+	PQclear(res);
+	expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH client_unit_averages')"));
+}
+
 static void
 request_source_limit(PGconn *conn, PggqlClientSession *session, Notices *seen)
 {
@@ -525,6 +600,7 @@ warning_then_error(PGconn *conn)
 	request_child_outcomes(conn, &seen);
 	request_warning_priority(conn, &session, &seen);
 	request_source_limit(conn, &session, &seen);
+	request_unit_averages(conn, &session, &seen);
 	PQfinish(conn);
 }
 
