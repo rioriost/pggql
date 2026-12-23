@@ -1,5 +1,64 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C30/C23 static exact CASE と C5 site default（2026-12-23）
+
+出発点は clean `cbeed2f89d874583956a6c715c8218e28c3316e1`。
+以下は coordinator 経由の担当実行報告と規範要約で、中央の再実行/原本再確認ではない。
+両担当の製品検証元は `ba65b7493d66afaf8ebf0fda00fe9008ca650610`。
+中央では C5 branch merge `43d49252392aaeec194d81de321f9ec705aa08ac` と同基準の
+tree が `fa1891992bb6795b265a677a0e94314c4f9b9f4d` で完全一致すると git 照合した。
+merge は採用せず、両件とも製品不一致/候補パッチはない。
+
+### C30/C23：既知 exact session parameter の CASE
+
+入力は `RETURN CASE WHEN $pick THEN $a ELSE $b END AS v`。
+既知 exact session parameter `1.2`（scale1）/`1.2300`（scale4）の then/else は、
+両 PG Bookworm で nonnullable DEC(131076,4)、公開値1.2000/1.2300（scale4）。
+同尺度、および片枝を scale4 typed NULL にした nullable 型/NULL の対照も成功。
+graph-aware flag 0 は補助で、必須性の根拠そのものではない。
+担当の規範整理は §20.7 SR5/GR2→§22.18 SR2→非GV65 profile の
+§22.19 SR4(d)(ii)(2) による static exact の最大尺度。
+実 `choice_result_descriptor` は CLOSED mode だが、この例の全 static input は
+static combination に一括到達し STATIC/CLOSED 双方が一致した。
+mode と製品の GV65 サポート主張を同一視しない。
+一時 observer で個別枝 site・planned result と JSONB→既知 exact frame の membership、
+無改変製品で公開値を確認したとの報告。比較は別実行で、JSONB 汎用 tag 復元ではない。
+担当試験は両 PG の SQL 指定2件が成功し、既定が動いたため isolation23/23、
+TAP219/219 も実行済み。同期構成は実行していない。
+row/MATCH/open dynamic arm、全尺度/精度、wide/hybrid は対象外、C30/C23 は partial。
+
+### C5：有限 site/default 観測
+
+担当の一時静的台帳（公式 XML の既知 SHA と既存 Cor.1 補正）は必須327 productions を
+unary124/other185/opaque18 に分類。direct pair×方向807（入力535/出力272）は
+optional arm 込みの構造候補で、全 runtime unverified。
+規範整理では96→97は入力 default 可、97は常に単子ではなく明示 result、
+100→101は単子の3出力継承（101入力は§14.2で explicit）、
+101→107は§14.3 SR6の明示結果により joint default が抑止される。
+実測した3 source は次の通り（Seed は2 node、Missing は0 node）。
+
+```gql
+ORDER BY TRUE RETURN TRUE AS z,FALSE AS a ORDER BY z DESC
+ORDER BY TRUE MATCH (:Seed) RETURN TRUE AS z,FALSE AS a ORDER BY z DESC
+ORDER BY TRUE MATCH (:Missing) RETURN TRUE AS z,FALSE AS a ORDER BY z DESC
+```
+
+両 PG18.7/19.0 Bookworm で graph-aware flag 0、公開1/2/0行との報告。
+別の一時 plan dump は8 site×2時点×3=48行/PG の record/table/result/ordered/preference を比較。
+匿名 MATCH 以降は空 heading でも明示の空 preference があり、root の preference なしと異なる。
+終端は column preference z,a と ordered を含む material 型で、0行でも同じ型、
+completion は empty binding table／no data。MATCH 等の省略結果の empty 型と
+式の未指定 output も区別した。論理 SHA-256 は
+`78dd4944d24865fc72eb620f66a7b1b61eab547719b648f42a0a8745c1a5e12c`。
+実 dump は scratch のみ。一般 mixed input/explicit output mask、opaque/任意親、
+全 site/実順序の閉鎖や新たな327/1,072 site の実行ではなく、C5 は partial。
+
+今回の変更は HANDOFF のみ。中央では製品/test fingerprint が既存の
+`b7982d7a708aa32f8ab9f85448c03c82d304b4fe3873fce174c61700cfb7381f` と不変なことを確認し、
+再build/再実行/全4構成matrix は行わない。製品/台帳/verdict/P2/P3 は不変。
+次の再開では static exact の有限 CASE と open dynamic arm、有限 site dump と
+一般 default 閉鎖を分ける。下記の Cor.1 原本確認を保持し、P1 未完を維持する。
+
 ## C33 根拠追記：Cor.1 原本の確認（2026-12-23）
 
 Project coordinator の読み取り専用確認報告に帰属する（この中央での独立再確認ではない）。
