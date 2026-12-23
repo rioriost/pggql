@@ -36,9 +36,17 @@ XML 導出自体が未訪問の必須 production 185件の ordinal 集合は次�
 `b3a49c9c1f97659bd433c188576512b4cb4e8a0a180d8de984b2dca88a37e181`。
 `test/check_conformance.py` は21/21。補正 index と required-site report は
 両 CSV を渡して照合し、index は `test/conformance/2024.csv` と一致。
-本 worktree に PDF 本体がないため、許可された既存 `p0/iso.txt` を PDF の既抽出本文として
-index に供給したため、今回 PDF からの再抽出はしていない。本文 SHA-256 は
-`092c30bf91a959dd59aa4377f732828f41bb6711ced4113df2d40b840b07d90f`、
+index/実 CSV 照合は、この子セッションが許可された既存 `p0/iso.txt` を既抽出本文として
+供給して実行した。別途 coordinator が、読取を許可された原本 PDF から
+`pdftotext -layout` で新規抽出し、既抽出本文との `cmp -s` が exit 0、
+byte-identical であることを独立確認した。原本 PDF の SHA-256 は
+`c0627ae0ccf3c466415676c0221cba7d5a7f82c28d751fdc38f3e319984b415d`、
+新規抽出本文と既抽出本文の SHA-256 はともに
+`092c30bf91a959dd59aa4377f732828f41bb6711ced4113df2d40b840b07d90f`。
+原本抽出の専用一時ディレクトリは coordinator が削除済みと報告した。
+子セッションが原本 PDF を直接開いて index を実行したとは扱わず、抽出同一性の
+独立確認と上記 index/実 CSV 検証を区別する。今回の追補は文書のみで、
+index・CSV・ビルドを再実行していない。
 BNF XML は `24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f`、
 conditions XML は `5ca8c593068eff9f727fa7a977ecae047790ff78c8ad2c3c7f385a070d2b6d8e`、
 implementation-defined XML は `d559259526edd28b53ecd5b3aa8372fc571ce98c28fd35ebfaae9d2558ff5a85`、
