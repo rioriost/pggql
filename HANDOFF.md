@@ -1,5 +1,53 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C23 closed exact 条件式（2026-12-24）
+
+出発点は clean `9787e56e0bed7b29028c87dadc95cec0e6aba01b`。
+その直接子の候補 `d743c009d4662a27047eee13f8ac3350867b68b9` の5ファイル net
+のみを適用し、HANDOFF 追記前の tree は候補の
+`63d562f65756dbae6fe0176c86f09c30ba62eca5` と完全一致した。
+候補 patch SHA-256 は
+`42da5ab6b6e6b3402e7e15de1dafceb2f1d66528c649ad68663ba68ebffcd18e`。
+C16/C19、乗算・二項加減算・単項、`query.sql` range 対照、TAP222 検査、
+台帳と C33 refs は保持し、候補外の変更や既存期待の調整はない。
+
+閉じた exact NULLIF の比較対象と結果、同一の静的な正確数宣言型・尺度を持つ
+searched CASE/COALESCE の結果枝を private carrier で選択・NULL 判定・比較まで
+保持する。NULLIF の左値は一度だけ束縛し、値の比較は既存 wide comparator を使う。
+CASE/COALESCE は既存の静的型検査と選択枝だけの評価を維持する。
+SQL numeric として公開する非ゼロ桁の carrier 超過は引き続き `22003`。
+一般 union・open/replay・異尺度の結果枝や simple CASE 全般は対象外である。
+
+中央の無計測統合入力で、stock Bookworm PG18.7/19.0 に各1回
+`make -s -f Makefile.pgxs installcheck` を実行し、初回から両版とも
+SQL 48/48・isolation 23/23・TAP 5ファイル222/222に成功した。
+完全ログを既存 `tools/iso_coverage.py:check_log` に渡し、
+各76 named cases の suite 順序・件数と skip のない TAP を照合した。
+ログ SHA-256 は PG18
+`289e64996839a0465e50ca622e91892b9b78886d294ec5019f6f444e60d74885`、
+PG19 `88ead0d944a19647d62642ea5fc1c2068d246425c0c567318e08a8e6775efd8f`。
+同じ入力で `python3 -B test/check_conformance.py` も41/41成功した。
+
+候補の既存回帰は16/17因子を別々に、NULLIF の NULL・unknown・数値 NULL、
+通常幅の0と wide の左右の組、COALESCE/searched CASE 結果からの比較、
+到達 `22012`・未選択枝も受ける静的 `42000` と DETAIL を検査する。
+16因子の正値は独立係数による numeric 値と scale16000 に一致し、
+17因子の同じ公開は `22003`、NULL/相殺ゼロの公開は成功する。
+fresh と正式 1.0.1 からの upgrade、旧 alpha の helper 欠落/無所有の対照も
+同じ全回帰に含む。小さい左値 `NULLIF(0,P)` の結果比較と小さい既存型の回帰を
+保持するが、一般の型結合を閉鎖したとはしない。
+コーディネーターから共有された無改変 `9787e56…` の前回34観測は別証拠であり、
+今回の中央実行や新 fingerprint に再帰属させない。無効な括弧付き simple CASE を
+成功 witness として使っていない。
+
+product/test fingerprint は
+`3030679e88f85313b145f8857d16181063d6de2605170d025db3c0fc534d7891`、
+review fingerprint は親と同じ
+`1809c1dee4afb3bcbe9925ace7ca651e273d922f5e357e5c755cbe49e97cf7c1`。
+除算候補はこの commit に含めず、同期4構成 matrix・Unicode corpus は未実行。
+旧入力の証拠を転用せず、verdict・P2/P3 は変更しない。
+通常 Bookworm の4件 unverified と P1 未完を維持する。
+
 ## 再開点追記：C25 wide exact 単項符号（2026-12-24）
 
 出発点は clean `2a9fee3b5be862ca3b9c8a2c91cfab40f5db7765`。

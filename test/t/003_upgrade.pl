@@ -61,6 +61,20 @@ my $wide_requests = q{
         ASSERT (SELECT v FROM gql.request('RETURN +'||product||'='||product||' AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request(
             'RETURN -'||product||'=(0-'||product||') AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request(
+            'RETURN (NULLIF('||product||','||product||')) IS NULL AS v') AS t(v boolean));
+        ASSERT (SELECT v IS NULL FROM gql.request(
+            'RETURN NULLIF('||product||','||product||') AS v') AS t(v numeric));
+        ASSERT (SELECT v IS NULL FROM gql.request(
+            'RETURN NULLIF('||product||','||product||')>0 AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request(
+            'RETURN NULLIF('||product||',('||product||'-'||product||'))>0 AS v') AS t(v boolean));
+        ASSERT (SELECT NOT v FROM gql.request(
+            'RETURN NULLIF(0,'||product||')>0 AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request(
+            'RETURN COALESCE('||product||','||product||')>0 AS v') AS t(v boolean));
+        ASSERT (SELECT v FROM gql.request(
+            'RETURN (CASE WHEN TRUE THEN '||product||' ELSE '||product||' END)>0 AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request('RETURN ('||product||'+0)>0 AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request(
             'RETURN (0-'||product||')=(-1*'||product||') AS v') AS t(v boolean));
@@ -91,7 +105,7 @@ my $wide_requests = q{
     SELECT 'wide exact requests checked';
 };
 is($node->safe_psql('postgres', $wide_requests), 'wide exact requests checked',
-    'fresh catalog executes wide exact comparisons, addition, NULL guards and late numeric output');
+    'fresh catalog executes wide exact arithmetic, choices, NULL guards and late numeric output');
 
 # An already-created catalog of this development version may predate the
 # private exact helpers. Its ordinary requests must retain the old behavior.
@@ -99,11 +113,15 @@ is($node->safe_psql('postgres', q{
     SELECT gql.request('CREATE GRAPH upgrade_exact ANY');
     SELECT gql.request('SESSION SET GRAPH upgrade_exact');
     CREATE FUNCTION pg_temp.old_wide_status(is_comparison boolean DEFAULT false,
-        is_addition boolean DEFAULT false,is_signed boolean DEFAULT false)
+        is_addition boolean DEFAULT false,is_signed boolean DEFAULT false,is_choice boolean DEFAULT false)
         RETURNS text LANGUAGE plpgsql AS $$
     DECLARE
         product text := '(1/3)' || repeat('*(1/3)',16);
     BEGIN
+        IF is_choice THEN
+            PERFORM FROM gql.request('RETURN (NULLIF(('||product||'),('||product||'))) IS NULL AS v') AS t(v boolean);
+            RETURN '00000';
+        END IF;
         PERFORM FROM gql.request('RETURN '||CASE WHEN is_signed THEN '-' ELSE '' END||'('||product||
             CASE WHEN is_addition THEN '+0' ELSE '' END||') '||
             CASE WHEN is_comparison THEN '>0' ELSE 'IS NOT NULL' END||' AS v') AS t(v boolean);
@@ -114,15 +132,16 @@ is($node->safe_psql('postgres', q{
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
     DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
     SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(true),
-           pg_temp.old_wide_status(true,true),pg_temp.old_wide_status(true,false,true);
+           pg_temp.old_wide_status(true,true),pg_temp.old_wide_status(true,false,true),
+           pg_temp.old_wide_status(false,false,false,true);
     CREATE FUNCTION gql._wide_exact_add(bytea,bytea,boolean) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
-    SELECT pg_temp.old_wide_status(true,true);
+    SELECT pg_temp.old_wide_status(true,true),pg_temp.old_wide_status(false,false,false,true);
     DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(true),
-           pg_temp.old_wide_status(false,false,true);
+           pg_temp.old_wide_status(false,false,true),pg_temp.old_wide_status(false,false,false,true);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_from_numeric(numeric);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_to_numeric(bytea);
@@ -131,19 +150,20 @@ is($node->safe_psql('postgres', q{
     DROP FUNCTION gql._wide_exact_to_numeric(bytea);
     SELECT pg_temp.old_wide_status(),
            (SELECT v FROM gql.request('RETURN 6*7 AS v') AS t(v numeric)),
-           pg_temp.old_wide_status(false,false,true);
+           pg_temp.old_wide_status(false,false,true),pg_temp.old_wide_status(false,false,false,true);
     CREATE FUNCTION gql._wide_exact_from_numeric(numeric) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
     CREATE FUNCTION gql._wide_exact_multiply(bytea,bytea) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
     CREATE FUNCTION gql._wide_exact_to_numeric(bytea) RETURNS numeric
         LANGUAGE sql AS 'SELECT 0::numeric';
-    SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(false,false,true);
+    SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(false,false,true),
+           pg_temp.old_wide_status(false,false,false,true);
     DROP FUNCTION gql._wide_exact_from_numeric(numeric);
     DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     DROP FUNCTION gql._wide_exact_to_numeric(bytea);
     SELECT gql.request('DROP GRAPH upgrade_exact');
-}), "00000|00000|22003|00000\n22003\n00000|22003|00000\n22003|42|22003\n22003|22003",
+}), "00000|00000|22003|00000|00000\n22003|00000\n00000|22003|00000|22003\n22003|42|22003|22003\n22003|22003|22003",
     'development catalog without owned exact helpers keeps the original execution path');
 $node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
 

@@ -7756,6 +7756,111 @@ BEGIN
     END LOOP;
 END $wide_exact_sign$;
 
+CREATE FUNCTION pg_temp.wide_choice_type(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_null_site' LANGUAGE C STRICT;
+DO $wide_exact_choices$
+DECLARE
+    product text;
+    zero_product text;
+    declared text;
+    q text;
+    item record;
+    details text;
+    state text;
+    coefficient numeric := 1;
+    expected16 numeric;
+BEGIN
+    FOR i IN 1..16 LOOP
+        coefficient := coefficient*repeat('3',1000)::numeric;
+    END LOOP;
+    expected16 := ('0.'||lpad(coefficient::text,16000,'0'))::numeric;
+    FOR n IN 16..17 LOOP
+        product := '((1/3)'||repeat('*(1/3)',n-1)||')';
+        zero_product := '('||product||'-'||product||')';
+        declared := format('DECIMAL(%s,%s)',131072+1000*n,1000*n);
+        FOR item IN SELECT * FROM (VALUES
+            ('CASE WHEN '||product||'='||product||' THEN TRUE ELSE FALSE END',true,false),
+            ('(NULLIF('||product||','||product||')) IS NULL',true,false),
+            ('NULLIF('||product||','||product||')>0',NULL,true),
+            ('NULLIF('||product||','||zero_product||')>0',true,true),
+            ('NULLIF(0,'||product||')>0',false,true),
+            ('NULLIF('||product||',0)>0',true,true),
+            ('NULLIF('||zero_product||','||product||')>0',false,true),
+            ('NULLIF(NULLIF('||product||','||product||'),'||product||')>0',NULL,true),
+            ('NULLIF('||product||',NULLIF('||product||','||product||'))>0',true,true),
+            ('COALESCE('||product||','||product||')>0',true,true),
+            ('COALESCE(NULLIF('||product||','||product||'),'||product||')>0',true,true),
+            ('COALESCE(NULLIF('||product||','||product||'),NULLIF('||product||','||product||'))>0',NULL,true),
+            ('COALESCE('||product||',('||product||'+(1/0)))>0',true,true),
+            ('(CASE WHEN TRUE THEN '||product||' ELSE '||product||' END)>0',true,true),
+            ('(CASE WHEN TRUE THEN '||product||' ELSE ('||product||'+(1/0)) END)>0',true,true),
+            ('(CASE WHEN FALSE THEN ('||product||'+(1/0)) ELSE '||zero_product||' END)=0',true,true)
+        ) AS cases(expression,expected,nullable) LOOP
+            q := 'RETURN '||item.expression||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+            ASSERT pg_temp.wide_choice_type(q,'BOOLEAN DATA',item.nullable),q;
+            ASSERT (SELECT v IS NOT DISTINCT FROM item.expected FROM gql.request(q) AS t(v boolean)),q;
+        END LOOP;
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN NULLIF('||product||','||product||') AS v',
+            'RETURN CASE WHEN FALSE THEN '||product||' ELSE NULLIF('||product||','||product||') END AS v'
+        ] LOOP
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+            ASSERT pg_temp.aggregate_site(q,declared,true),q;
+            ASSERT (SELECT v IS NULL FROM gql.request(q) AS t(v numeric)),q;
+        END LOOP;
+        q := 'RETURN CASE WHEN FALSE THEN ('||product||'+(1/0)) ELSE '||zero_product||' END AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        ASSERT pg_temp.aggregate_site(q,declared,true),q;
+        ASSERT (SELECT v=0 AND scale(v)=least(1000*n,16383) FROM gql.request(q) AS t(v numeric)),q;
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN NULLIF('||product||','||zero_product||') AS v',
+            'RETURN COALESCE('||product||','||product||') AS v',
+            'RETURN CASE WHEN TRUE THEN '||product||' ELSE '||product||' END AS v'
+        ] LOOP
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+            ASSERT pg_temp.aggregate_site(q,declared,true),q;
+            IF n=16 THEN
+                ASSERT (SELECT v=expected16 AND scale(v)=16000 FROM gql.request(q) AS t(v numeric)),q;
+            ELSE
+                BEGIN
+                    PERFORM FROM gql.request(q) AS t(v numeric);
+                    RAISE EXCEPTION 'expected SQL numeric publication range error';
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                    ASSERT details='Status: error: data exception - numeric value out of range',details;
+                END;
+            END IF;
+        END LOOP;
+        FOR item IN SELECT * FROM (VALUES
+            ('(CASE WHEN TRUE THEN ('||product||'+(1/0)) ELSE '||product||' END)>0','22012'),
+            ('COALESCE(NULLIF('||product||','||product||'),('||product||'+(1/0)))>0','22012'),
+            ('NULLIF(NULLIF('||product||','||product||'),(1/0))>0','22012'),
+            ('NULLIF((1/0),'||product||')>0','22012'),
+            ('NULLIF('||product||',(1/0))>0','22012'),
+            ('(CASE WHEN FALSE THEN ('||product||'*TRUE) ELSE '||zero_product||' END)=0','42000')
+        ) AS cases(expression,expected) LOOP
+            q := 'RETURN '||item.expression||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) AS t(v boolean);
+                RAISE EXCEPTION 'expected % in %',item.expected,q;
+            EXCEPTION WHEN division_by_zero OR SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE,details=PG_EXCEPTION_DETAIL;
+                ASSERT state=item.expected AND details='Status: error: '||CASE state
+                    WHEN '22012' THEN 'data exception - division by zero'
+                    ELSE 'syntax error or access rule violation' END,q||' '||details;
+            END;
+        END LOOP;
+    END LOOP;
+END $wide_exact_choices$;
+DROP FUNCTION pg_temp.wide_choice_type(text,text,boolean);
+
 DO $wide_exact_carrier$
 DECLARE
     a numeric;
