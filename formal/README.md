@@ -343,6 +343,58 @@ The finite event classes reviewed here are:
 | SQL-only aliases | Result columns are remapped to `cN` at derived-table/CTE boundaries; relation aliases and probe names use local indices, depth or source positions. | They are not additional GQL generated identifiers or additional jobs in the six-role schedule. Quoting prevents syntax injection, not same-scope capture; each SQL scope still needs its own namespace argument. |
 | Open graph type | The logical fresh name is erased and no private type is installed. | Catalog/name exclusions remain a semantic witness obligation. |
 
+#### Anonymous path slot trace from C
+
+The parser and binding resolver give a finite positional trace for ordinary
+paths and repeated bodies. `parse_pattern_branch` starts with capacity for one
+term; each direct edge branch reserves `nedges + 1` and increments `nedges`
+once. A nonrepeated nested body instead advances the parent by its body term
+count through `append_path_body`. The leading, trailing, and adjacent omitted
+nodes therefore remain the zero-initialized node positions at the current
+ordinal; capacity growth does not increment `nedges` or create an additional
+logical position.
+For a path with `n` terms, the live array domains are nodes `0..n` and terms
+`0..n-1`.
+
+For `append_path_body`, let the parent and body have `n` and `m` terms before
+the append. Its `term = n` is the shared boundary ordinal: it merges
+`body.nodes[0]` into `path.nodes[n]` when `has_boundary`, copies body nodes
+`1..m` to parent positions `n+1..n+m`, and copies all `m` body terms and
+repeat pointers to `n..n+m-1`. The final `nedges` is `n+m`; local-mode and
+subpath node ranges are shifted by the same `n`. This adds no second identity
+for the joined boundary. In contrast, `append_repeated_path` shallow-copies
+the body into its own `GqlRepeatedPath`, then adds one repeat term to the
+parent. Nested repeat `parent` links are assigned there; `number_repeat_scopes`
+later counts a repeat as one outer term and recursively numbers its body.
+Alternatives are separately copied `GqlPattern` branches; the supported
+alternative restrictions reject repeated terms and interior named bindings,
+while the enclosing pattern keeps their common endpoint names.
+
+`resolve_bindings` visits each root node ordinal from `0` through `nedges`,
+then its term at that ordinal, recursing into a repeat body instead of binding
+the parent repeat as an edge. `bind_repeated_body` follows the same node/term
+order. `find_local_entity` does not search for a `NULL` name, so
+`bind_entity` allocates each anonymous node or edge as a distinct binding
+index; named bindings may intentionally reuse an earlier index. This supports
+the C-side invariant that an anonymous slot is identified by its pattern or
+repeat-body owner and its node/term ordinal, while a shared flatten boundary
+is represented once. One additional non-positional event exists in `bind_edge`:
+for an already-bound named edge with either-direction matching, the helper
+allocates a separate unnamed `match_binding` unless an identical ordered
+orientation was already found. It is an auxiliary orientation binding, not a
+new path term, and must not be silently counted as a path ordinal.
+
+This trace does **not** yet construct the formal `GenerationInput.jobs` (or
+`resolvedSlots` producer rows) from those C bindings. In particular, the
+`InternalRole.anonymous` schedule has no proved one-to-one mapping here to
+each `NULL`-named node/edge binding, and the alternative branch copies are
+not shown to enter a particular producer row. Therefore the parser trace
+cannot discharge `rows.flatten.Perm g.jobs`, producer-row completeness, or
+complete live-address uniqueness for these events. A remaining proof must
+connect the C binding/owner identities and the actual producer collection
+loop to the formal role jobs; parser position arithmetic alone is not a
+proof that SR22/SR23 pass.
+
 `slot_scopes.c` compiles the actual ORDER cursor and path-array allocator.
 It checks 3,072 cursor results (both heading masks, repeated calls and
 nonzero initial cursors), plus 192 capacity transitions with existing
