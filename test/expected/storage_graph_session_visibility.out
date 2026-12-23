@@ -1,0 +1,62 @@
+Parsed test spec with 3 sessions
+
+starting permutation: o_absent w_begin w_create o_absent w_abort o_absent w_create o_present
+step o_absent: DO $$ BEGIN ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'pin_new'); END $$;
+step w_begin: BEGIN;
+step w_create: DO $$ BEGIN PERFORM gql.request('CREATE GRAPH pin_new ANY'); END $$;
+step o_absent: DO $$ BEGIN ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'pin_new'); END $$;
+step w_abort: ROLLBACK;
+step o_absent: DO $$ BEGIN ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'pin_new'); END $$;
+step w_create: DO $$ BEGIN PERFORM gql.request('CREATE GRAPH pin_new ANY'); END $$;
+step o_present: DO $$ BEGIN ASSERT (SELECT count(*) = 1 FROM gql.graphs WHERE graph_name = 'pin_new'); END $$;
+
+starting permutation: r_pin r_original w_begin w_save w_replace o_original r_original w_revert w_commit r_original o_original
+step r_pin: DO $$ BEGIN PERFORM gql.request('SESSION SET GRAPH pin_graph SESSION SET GRAPH $saved = CURRENT_GRAPH'); END $$;
+step r_original: DO $$ BEGIN ASSERT (SELECT count(*) = 1 FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value)); ASSERT (SELECT count(*) = 1 FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$;
+step w_begin: BEGIN;
+step w_save: SAVEPOINT graph_change;
+step w_replace: DO $$ BEGIN PERFORM gql.request('CREATE OR REPLACE GRAPH pin_graph ANY'); END $$;
+step o_original: DO $$ BEGIN ASSERT (SELECT c.oid = p.oid AND col_description(c.oid, 2) = p.marker FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN pin_original p WHERE n.nspname = 'pin_graph' AND c.relname = '_graph'); END $$;
+step r_original: DO $$ BEGIN ASSERT (SELECT count(*) = 1 FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value)); ASSERT (SELECT count(*) = 1 FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$; <waiting ...>
+step w_revert: ROLLBACK TO SAVEPOINT graph_change;
+step r_original: <... completed>
+step w_commit: COMMIT;
+step r_original: DO $$ BEGIN ASSERT (SELECT count(*) = 1 FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value)); ASSERT (SELECT count(*) = 1 FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$;
+step o_original: DO $$ BEGIN ASSERT (SELECT c.oid = p.oid AND col_description(c.oid, 2) = p.marker FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN pin_original p WHERE n.nspname = 'pin_graph' AND c.relname = '_graph'); END $$;
+
+starting permutation: r_pin r_original w_begin w_save w_drop o_original r_original w_revert w_commit r_original o_original
+step r_pin: DO $$ BEGIN PERFORM gql.request('SESSION SET GRAPH pin_graph SESSION SET GRAPH $saved = CURRENT_GRAPH'); END $$;
+step r_original: DO $$ BEGIN ASSERT (SELECT count(*) = 1 FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value)); ASSERT (SELECT count(*) = 1 FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$;
+step w_begin: BEGIN;
+step w_save: SAVEPOINT graph_change;
+step w_drop: DO $$ BEGIN PERFORM gql.request('DROP GRAPH pin_graph'); END $$;
+step o_original: DO $$ BEGIN ASSERT (SELECT c.oid = p.oid AND col_description(c.oid, 2) = p.marker FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN pin_original p WHERE n.nspname = 'pin_graph' AND c.relname = '_graph'); END $$;
+step r_original: DO $$ BEGIN ASSERT (SELECT count(*) = 1 FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value)); ASSERT (SELECT count(*) = 1 FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$; <waiting ...>
+step w_revert: ROLLBACK TO SAVEPOINT graph_change;
+step r_original: <... completed>
+step w_commit: COMMIT;
+step r_original: DO $$ BEGIN ASSERT (SELECT count(*) = 1 FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value)); ASSERT (SELECT count(*) = 1 FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$;
+step o_original: DO $$ BEGIN ASSERT (SELECT c.oid = p.oid AND col_description(c.oid, 2) = p.marker FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN pin_original p WHERE n.nspname = 'pin_graph' AND c.relname = '_graph'); END $$;
+
+starting permutation: r_pin r_original w_begin w_replace o_original r_stale w_commit o_replaced r_stale
+step r_pin: DO $$ BEGIN PERFORM gql.request('SESSION SET GRAPH pin_graph SESSION SET GRAPH $saved = CURRENT_GRAPH'); END $$;
+step r_original: DO $$ BEGIN ASSERT (SELECT count(*) = 1 FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value)); ASSERT (SELECT count(*) = 1 FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$;
+step w_begin: BEGIN;
+step w_replace: DO $$ BEGIN PERFORM gql.request('CREATE OR REPLACE GRAPH pin_graph ANY'); END $$;
+step o_original: DO $$ BEGIN ASSERT (SELECT c.oid = p.oid AND col_description(c.oid, 2) = p.marker FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN pin_original p WHERE n.nspname = 'pin_graph' AND c.relname = '_graph'); END $$;
+step r_stale: DO $$ DECLARE q text; deleted boolean; BEGIN FOREACH q IN ARRAY ARRAY['MATCH (n) RETURN n', 'USE $saved MATCH (n) RETURN n'] LOOP deleted := false; BEGIN PERFORM FROM gql.request(q) AS r(n gql.typed_node_value); EXCEPTION WHEN SQLSTATE '22G11' THEN deleted := true; END; ASSERT deleted; END LOOP; ASSERT (SELECT count(*) = 0 FROM gql.request('USE pin_graph MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$; <waiting ...>
+step w_commit: COMMIT;
+step r_stale: <... completed>
+step o_replaced: DO $$ BEGIN ASSERT (SELECT c.oid <> p.oid AND col_description(c.oid, 2) <> p.marker FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN pin_original p WHERE n.nspname = 'pin_graph' AND c.relname = '_graph'); END $$;
+step r_stale: DO $$ DECLARE q text; deleted boolean; BEGIN FOREACH q IN ARRAY ARRAY['MATCH (n) RETURN n', 'USE $saved MATCH (n) RETURN n'] LOOP deleted := false; BEGIN PERFORM FROM gql.request(q) AS r(n gql.typed_node_value); EXCEPTION WHEN SQLSTATE '22G11' THEN deleted := true; END; ASSERT deleted; END LOOP; ASSERT (SELECT count(*) = 0 FROM gql.request('USE pin_graph MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$;
+
+starting permutation: r_pin r_original w_begin w_drop o_original w_commit w_recreate o_replaced r_stale
+step r_pin: DO $$ BEGIN PERFORM gql.request('SESSION SET GRAPH pin_graph SESSION SET GRAPH $saved = CURRENT_GRAPH'); END $$;
+step r_original: DO $$ BEGIN ASSERT (SELECT count(*) = 1 FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value)); ASSERT (SELECT count(*) = 1 FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$;
+step w_begin: BEGIN;
+step w_drop: DO $$ BEGIN PERFORM gql.request('DROP GRAPH pin_graph'); END $$;
+step o_original: DO $$ BEGIN ASSERT (SELECT c.oid = p.oid AND col_description(c.oid, 2) = p.marker FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN pin_original p WHERE n.nspname = 'pin_graph' AND c.relname = '_graph'); END $$;
+step w_commit: COMMIT;
+step w_recreate: DO $$ BEGIN PERFORM gql.request('CREATE GRAPH pin_graph ANY'); END $$;
+step o_replaced: DO $$ BEGIN ASSERT (SELECT c.oid <> p.oid AND col_description(c.oid, 2) <> p.marker FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN pin_original p WHERE n.nspname = 'pin_graph' AND c.relname = '_graph'); END $$;
+step r_stale: DO $$ DECLARE q text; deleted boolean; BEGIN FOREACH q IN ARRAY ARRAY['MATCH (n) RETURN n', 'USE $saved MATCH (n) RETURN n'] LOOP deleted := false; BEGIN PERFORM FROM gql.request(q) AS r(n gql.typed_node_value); EXCEPTION WHEN SQLSTATE '22G11' THEN deleted := true; END; ASSERT deleted; END LOOP; ASSERT (SELECT count(*) = 0 FROM gql.request('USE pin_graph MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$;

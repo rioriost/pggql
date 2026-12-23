@@ -1,6 +1,58 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C16 旧119 ID分類と式・catalog証拠（2026-12-23）
+## 現在の再開点：C1 graph catalog の有限並行履歴（2026-12-23）
+
+既存分類 `prose-session.csv` / `concepts.csv` と実装文書に基づく範囲では、
+§4.2.1 D2 は共有 catalog の agent 間 transaction、§4.6.2 P1 と §4.6.4 D1 は
+host agent の境界と graph 更新の協調、§4.6.3 D1 は選択した IE002 分離水準の
+可視性を扱う。明示 GQL transaction syntax は GT01 で任意、ここでは証拠にしない。
+PG の BEGIN/COMMIT/ROLLBACK、snapshot、lock、savepoint が host 境界であり、
+特定の PG isolation level を規格上の一律必須条件としない。今回、規格本文を
+別途再抽出・直接照合しておらず、適用条件は既存分類に依拠する。
+
+`ddl.c:lock_ddl_name` は transaction advisory lock 後に invalidation を受け、
+`pg_gql_execute_ddl` は caller の transaction 内で SPI と command counter を使う。
+`execute.c:init_request_session` / `apply_session_edits` は metadata OID と
+generation marker を保持し、`gql_resolve_session_graph` は namespace lock の後に
+双方を検査する。`storage.c:gql_graph_storage_version` の SnapshotSelf は
+active snapshot より新しい metadata の検出用で、そのまま読取を許可しない。
+SPI plan cache は SQL・引数型・planner flags でキーを作り、PG の plan を保持する。
+SQL alias や同名を同一 identity とみなさない。
+
+新しい `storage_graph_session_visibility` は isolation tester の待機検出を使い、
+READ COMMITTED の3接続・5履歴で以下を検査する。未 commit CREATE は別接続の
+`gql.graphs` に現れず、rollback 後に同名を再作成して commit すると見える。
+別接続の REPLACE/DROP 中、catalog snapshot の旧 OID/marker が保たれ、
+既存 active graph と `$saved` の読取は待機する。savepoint rollback 後は
+旧 pin・元の1 node と繰返し読取が復帰し、外側 commit 後も維持される。
+REPLACE commit 後、および DROP commit→同名 CREATE 後は OID と marker が
+新しく、旧 active/保存 pin は `22G11`、明示名の読取は新 graph の0 node。
+session SET / 保存 parameter は pin の観測手段であり、その任意構文の成功を
+最低必須 transaction syntax の証拠にしない。
+
+PG18.7/19.0 Bookworm の双方で `storage_conditional_ddl` と新 isolation が
+各2/2、既存 `004_session.pl` / `005_client.pl` が各81/81成功。既存試験は
+各 isolation level の host snapshot、peer marker rollback/commit、固定 snapshot
+下の stale graph `40001` / client `40000`、host prepare 決定等を別途扱う。
+最後に assert を明示的に有効化して新 isolation を両 PG で再実行した際、
+`TAP_TESTS=0` は PGXS で TAP を無効にせず、予定外に全 TAP も走り、
+両 PG とも219/219成功した。
+一時 source copy の `get_cached_spi_plan` に hit/miss 警告だけを加えた独立 probe
+では、両 PG で最初の miss 後に同じ履歴の読取で hit し、savepoint rollback 後、
+commit 後の明示名読取でも hit した。これは観測した SQL と履歴に限り、
+PG 内部 plan invalidation の全分岐や全 cache key の証明ではない。
+計測は一時 copy のみで、製品 C の永続変更なし。
+
+新 spec SHA-256 `441bfd8d0e053f5a00ebe2a90a534c8c2ef0711fb9982420e675ebd7ae4d697e`、
+期待出力 `e8ef1577d5a76b60c038d374e821139d022b1a0ed4316a19d6e2c5f8db325a7e`。
+初回生成時は既存共通 fixture `gql_native` の cleanup がなく次 permutation の
+setup が失敗し、cleanup を追加してから期待出力を生成・両 PG で照合した。
+実装欠陥は今回再現せず、共通 verdict は変更しない。全並行 schedule・
+isolation×DDL 組合せ、prepared transaction と session pin の組合せ、
+savepoint と規範上の全 transaction 寿命条件は未証明。C1 全体は partial。
+製品挙動の変更がないため全4構成の空再実行はしていない。
+
+## 前回の再開点：C16 旧119 ID分類と式・catalog証拠（2026-12-23）
 
 候補 `4d64959e9382c8810e3eed70de1efeacf662d8ee` の単独差分を、
 `2fb5516f6a28a22ee857b5f596269a0f45beb294` の上へ
@@ -690,7 +742,7 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 
 | 群 | 規則ID（各IDは一度だけ） | 必須到達の責任境界・残分類・閉鎖作業 | 依存 |
 | --- | --- | --- | --- |
-| C1 取引 | `4.2.1:D2` `4.6.2:P1` `4.6.3:D1` `4.6.4:D1` | 根拠不足。`ddl.c:lock_ddl_name`/`pg_gql_execute_ddl`、`execute.c:pg_gql_execute` と PG transaction/MVCC の境界。DDL/読取×並行履歴・snapshot・savepoint/例外・prepare/commit/rollback を列挙し可視性と結果を照合。 | なし |
+| C1 取引 | `4.2.1:D2` `4.6.2:P1` `4.6.3:D1` `4.6.4:D1` | 上記5履歴で未commit CREATE、REPLACE/DROP の savepoint rollback と commit 後再生成、pin と限定 cache hit を接続。全 schedule・isolation×DDL、prepare×pin、規範上の全寿命条件は未証明。既存分類の適用条件を本文と再照合し partial 維持。 | なし |
 | C2 同一性 | `4.4.2:L1.1` `4.3.1:D1` `4.3.1:D2` `4.3.3:D1` | 根拠不足。graph marker、graph 別 `_ids` と node/edge incarnation、任意 TABLE 値の token/UUID の割当点と主な転送・比較 caller は上記で分類済み。必須中間表は新表/transfer/copy の抽象イベントと SQL consumer の対応を保存し、物理 runtime ID の追加を一律要求しない。全 dispatch の freshness/copy simulation と外部 parameter/client の観測契約、constructed 値の比較可能性は未閉鎖。型記述子を object ID とみなさず C1/C20/C21/C29 と照合する。 | C1、C20、C21、C29 |
 | C3 table/join | `4.3.6:D1` `4.3.6:D16` `4.3.6:D20` `4.3.6:D21` `4.3.6:D24` | 根拠不足と規格解釈。`plan.c:resolve_working_types`/`emit_fixed_match_chain`/`plan_nested_initial_batches`。入力 heading・共通 field・値・順序・出現回数から各候補と join を追う。D21 は §4.3.6 と §16.3 GR6(e)/(g) の operand 方向・段階の整合、D24 の異なる heading の適用を確定してから判定。 | C2、C8 |
 | C4 規則の前後関係 | `4.7.3:L1.4` | 根拠不足。`parse.c:parse_error` から宣言・参照・LIKE・権限/read-only 検査までの接続は未完。適用段階・先行エラー・dead/live arm を規範と照合。 | C16、C17 |

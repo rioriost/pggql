@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: MIT
+
+setup
+{
+  SELECT gql.request('CREATE GRAPH pin_graph ANY');
+  SELECT gql.request('USE pin_graph INSERT (:Original)');
+  CREATE TABLE pin_original AS
+    SELECT c.oid, col_description(c.oid, 2) AS marker
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'pin_graph' AND c.relname = '_graph';
+}
+
+teardown
+{
+  SET client_min_messages = warning;
+  DROP SCHEMA IF EXISTS pin_graph, pin_new, gql_native CASCADE;
+  DROP TABLE pin_original;
+}
+
+session "writer"
+setup { SET client_min_messages = warning; }
+step "w_begin" { BEGIN; }
+step "w_save" { SAVEPOINT graph_change; }
+step "w_create" { DO $$ BEGIN PERFORM gql.request('CREATE GRAPH pin_new ANY'); END $$; }
+step "w_recreate" { DO $$ BEGIN PERFORM gql.request('CREATE GRAPH pin_graph ANY'); END $$; }
+step "w_replace" { DO $$ BEGIN PERFORM gql.request('CREATE OR REPLACE GRAPH pin_graph ANY'); END $$; }
+step "w_drop" { DO $$ BEGIN PERFORM gql.request('DROP GRAPH pin_graph'); END $$; }
+step "w_revert" { ROLLBACK TO SAVEPOINT graph_change; }
+step "w_abort" { ROLLBACK; }
+step "w_commit" { COMMIT; }
+
+session "reader"
+setup { SET client_min_messages = warning; SET plpgsql.check_asserts = on; }
+step "r_pin" { DO $$ BEGIN PERFORM gql.request('SESSION SET GRAPH pin_graph SESSION SET GRAPH $saved = CURRENT_GRAPH'); END $$; }
+step "r_original" { DO $$ BEGIN ASSERT (SELECT count(*) = 1 FROM gql.request('MATCH (n) RETURN n') AS r(n gql.typed_node_value)); ASSERT (SELECT count(*) = 1 FROM gql.request('USE $saved MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$; }
+step "r_stale" { DO $$ DECLARE q text; deleted boolean; BEGIN FOREACH q IN ARRAY ARRAY['MATCH (n) RETURN n', 'USE $saved MATCH (n) RETURN n'] LOOP deleted := false; BEGIN PERFORM FROM gql.request(q) AS r(n gql.typed_node_value); EXCEPTION WHEN SQLSTATE '22G11' THEN deleted := true; END; ASSERT deleted; END LOOP; ASSERT (SELECT count(*) = 0 FROM gql.request('USE pin_graph MATCH (n) RETURN n') AS r(n gql.typed_node_value)); END $$; }
+
+session "observer"
+setup { SET plpgsql.check_asserts = on; }
+step "o_absent" { DO $$ BEGIN ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'pin_new'); END $$; }
+step "o_present" { DO $$ BEGIN ASSERT (SELECT count(*) = 1 FROM gql.graphs WHERE graph_name = 'pin_new'); END $$; }
+step "o_original" { DO $$ BEGIN ASSERT (SELECT c.oid = p.oid AND col_description(c.oid, 2) = p.marker FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN pin_original p WHERE n.nspname = 'pin_graph' AND c.relname = '_graph'); END $$; }
+step "o_replaced" { DO $$ BEGIN ASSERT (SELECT c.oid <> p.oid AND col_description(c.oid, 2) <> p.marker FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace CROSS JOIN pin_original p WHERE n.nspname = 'pin_graph' AND c.relname = '_graph'); END $$; }
+
+permutation "o_absent" "w_begin" "w_create" "o_absent" "w_abort" "o_absent" "w_create" "o_present"
+permutation "r_pin" "r_original" "w_begin" "w_save" "w_replace" "o_original" "r_original" "w_revert" "w_commit" "r_original" "o_original"
+permutation "r_pin" "r_original" "w_begin" "w_save" "w_drop" "o_original" "r_original" "w_revert" "w_commit" "r_original" "o_original"
+permutation "r_pin" "r_original" "w_begin" "w_replace" "o_original" "r_stale" "w_commit" "o_replaced" "r_stale"
+permutation "r_pin" "r_original" "w_begin" "w_drop" "o_original" "w_commit" "w_recreate" "o_replaced" "r_stale"

@@ -28,7 +28,7 @@ ISOLATION = reference_integrity reference_visibility reference_serializable \
 	storage_query_paths_visibility storage_query_shortest_visibility storage_query_mutations \
 	storage_query_insert storage_property_validation storage_query_fixed_paths_visibility \
 	storage_query_autoplan_visibility storage_endpoint_types storage_graph_types \
-	storage_conditional_ddl storage_graph_like
+	storage_conditional_ddl storage_graph_like storage_graph_session_visibility
 ISOLATION_OPTS = --inputdir=test --load-extension=pg_gql
 REGRESS_PREP = $(addprefix test/specs/,$(addsuffix .spec,$(ISOLATION)))
 EXTRA_CLEAN = $(REGRESS_PREP) $(addsuffix .tmp,$(REGRESS_PREP))
