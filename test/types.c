@@ -3529,6 +3529,27 @@ check_inherited_expression_descriptors(void)
 	query = working_query("RETURN CASE WHEN TRUE THEN 1.230 ELSE 1.20 END AS simple_case");
 	decimal = checked_result_field(query, "simple_case", GQL_TYPED_DEC, false, 3);
 
+	query = working_query("RETURN 1.230 AS source "
+						  "NEXT RETURN CASE WHEN TRUE THEN source ELSE 1.20 END AS choice "
+						  "NEXT RETURN choice AS inherited");
+	decimal = checked_result_field(query, "inherited", GQL_TYPED_DEC, false, 3);
+	VERIFY(gql_numeric_descriptor(decimal, &descriptor));
+	VERIFY(descriptor.radix == 10 && descriptor.scale == 3 && descriptor.precision == 131075);
+
+	query = working_query("RETURN CASE WHEN FALSE THEN 1.230 ELSE NULL END AS source "
+						  "NEXT RETURN CASE WHEN TRUE THEN source ELSE 1.20 END AS choice");
+	decimal = checked_result_field(query, "choice", GQL_TYPED_DEC, true, 3);
+
+	query = working_query("RETURN 1.230 AS source "
+						  "NEXT RETURN CASE 1 WHEN 1 THEN source ELSE 1.20 END AS choice");
+	decimal = checked_result_field(query, "choice", GQL_TYPED_DEC, false, 3);
+
+	query = working_query("RETURN 1e0 AS source "
+						  "NEXT RETURN CASE WHEN TRUE THEN source ELSE 2e0 END AS choice");
+	floating = checked_result_field(query, "choice", GQL_TYPED_FLOAT, false, 10);
+	VERIFY(gql_numeric_descriptor(floating, &descriptor));
+	VERIFY(descriptor.radix == 2 && descriptor.precision == 52);
+
 	query = working_query("RETURN TABLE { RETURN 1.230 AS d } AS t "
 						  "NEXT RETURN t AS inherited");
 	{
@@ -3552,6 +3573,24 @@ check_inherited_expression_descriptors(void)
 	query = working_query("RETURN CASE WHEN TRUE THEN {d:1.230} ELSE NULL END AS source "
 						  "NEXT RETURN CASE WHEN TRUE THEN source.d ELSE 1.20 END AS choice");
 	decimal = checked_result_field(query, "choice", GQL_TYPED_DEC, true, 3);
+
+	query = working_query("RETURN CASE WHEN TRUE THEN {d:1.230} ELSE NULL END AS source "
+						  "NEXT RETURN CASE WHEN TRUE THEN -source.d ELSE 1.20 END AS choice");
+	decimal = checked_result_field(query, "choice", GQL_TYPED_DEC, true, 3);
+
+	query = working_query("RETURN CASE WHEN TRUE THEN {d:1.230} ELSE NULL END AS source "
+						  "NEXT RETURN CASE WHEN TRUE THEN ABS(source.d) ELSE 1.20 END AS choice");
+	decimal = checked_result_field(query, "choice", GQL_TYPED_DEC, true, 3);
+
+	query = working_query("RETURN {d:1.230} AS source "
+						  "NEXT RETURN CASE WHEN TRUE THEN -ABS(source.d) ELSE 1.20 END AS choice "
+						  "NEXT RETURN choice AS inherited");
+	decimal = checked_result_field(query, "inherited", GQL_TYPED_DEC, false, 3);
+
+	query = working_query("RETURN CASE WHEN FALSE THEN {d:1.230} ELSE NULL END AS source "
+						  "NEXT RETURN CASE WHEN TRUE THEN -ABS(source.d) ELSE 1.20 END AS choice "
+						  "NEXT RETURN choice AS inherited");
+	decimal = checked_result_field(query, "inherited", GQL_TYPED_DEC, true, 3);
 
 	query = working_query("RETURN {d:1.230} AS source "
 						  "NEXT RETURN CASE WHEN TRUE THEN source.d ELSE 1.20 END AS choice "

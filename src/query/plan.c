@@ -5992,7 +5992,9 @@ expression_descriptor(const GqlScalarExpr *expr)
 			   (primary->kind == GQL_SCALAR_NUMERIC_FUNC && primary->numeric_func == GQL_NUM_FUNC_ABS));
 		if (primary->kind == GQL_SCALAR_REFERENCE)
 		{
-			GqlValueType *column = source_column_descriptor(primary->reference);
+			/* A projected field also inherits the record's nullability. */
+			GqlValueType *column = primary->reference->kind == GQL_EXPR_PROPERTY ?
+				expression_descriptor(primary) : source_column_descriptor(primary->reference);
 
 			if (column && gql_is_numeric_family(column->family))
 				return column;
@@ -6014,7 +6016,8 @@ expression_descriptor(const GqlScalarExpr *expr)
 		GqlValueType *field = source_column_descriptor(expr->reference);
 
 		if (field && (field->family == GQL_TYPED_RECORD || field->family == GQL_TYPED_LIST ||
-					  field->family == GQL_TYPED_BOOL || field->family == GQL_TYPED_STRING))
+					  field->family == GQL_TYPED_BOOL || field->family == GQL_TYPED_STRING ||
+					  gql_is_numeric_family(field->family)))
 			return field;
 	}
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_PROPERTY)

@@ -3388,6 +3388,19 @@ BEGIN
         = ARRAY['GV45','GL04','GQ20','GQ20'],q;
     ASSERT (SELECT d='1.230'::jsonb AND f='1'::jsonb AND n IS NULL
         FROM gql.request(q) t(d jsonb,f jsonb,n jsonb)),q;
+    q := 'RETURN CASE WHEN FALSE THEN {d:1.230} ELSE NULL END AS source
+        NEXT RETURN CASE WHEN TRUE THEN -ABS(source.d) ELSE 1.20 END AS choice
+        NEXT RETURN choice AS inherited';
+    ASSERT (SELECT count(*)=1 AND bool_and(inherited IS NULL)
+        FROM gql.request(q) t(inherited numeric)),q;
+    q := replace(q, 'WHEN FALSE THEN {d:1.230}', 'WHEN TRUE THEN {d:1.230}');
+    ASSERT (SELECT count(*)=1 AND bool_and(inherited=-1.230)
+        FROM gql.request(q) t(inherited numeric)),q;
+    q := 'RETURN 1.230 AS source
+        NEXT RETURN CASE 1 WHEN 1 THEN source ELSE 1.20 END AS choice
+        NEXT RETURN choice AS inherited';
+    ASSERT (SELECT count(*)=1 AND bool_and(inherited=1.230)
+        FROM gql.request(q) t(inherited numeric)),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(
         'MATCH (n:N) WHERE FALSE RETURN NULL AS absent,
          CASE WHEN FALSE THEN NULL WHEN TRUE THEN FALSE END AS branch') t(absent boolean,branch boolean));
