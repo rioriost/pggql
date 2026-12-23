@@ -1,5 +1,56 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C28 sibling 相関と C27 DISTINCT NULLIF（2026-12-23）
+
+出発点は C16 feature-arm 統合 commit `2818e2a8b6562affba50fcade54260b39e5ccd0f`。
+C28 候補 `1f70adf2b1214613e90e7f72ce8ab72b1045d34d` の直接親
+`d59634564ca7a9b5b6195f46965ec03e235aea2c` から補正後
+`446e0015b23a41238783c70757024703d8b0523a` への合算 net だけを採用。
+その親 tree は `3afc1f1…` と一致し、その後の中央差分は本 formal 対象と非重複。
+`formal/{README.md,check_exists_scope.py,check_sibling_exists.py,test_sibling_exists.py}` の
+4ファイルで、旧 branch 履歴や先行 collector は再適用しない。
+候補と採用 patch は byte 一致し、SHA-256 は
+`2fbdac5ae9ba029dc86cdb2b5fdd7f7e02bd05071f2678b4112260f5b7757892`。
+
+### C28：同一 user name と別 sibling の物理 alias（担当報告）
+
+担当による PG18.7/19.0 Bookworm の無計測/別 scratch 計測の報告に帰属し、
+中央での runtime 再実行ではない。graph-aware flag 0 の固定 graph-pattern
+`MATCH (g1:Root)-[:Outer]->() RETURN g1 AS root,
+EXISTS { (g1)-[:Alpha]->() } AS lhs, EXISTS { (g1)-[:Beta]->() } AS rhs`
+で、独立 SQL の seed/edge 由来 bag と両公開 API を比較。
+original は `(first,true,false),(second,false,true)`、edge label 入替後は
+`(first,false,true),(second,true,false)` であり、余分/重複行、NULL・unknown
+identity/Boolean を拒否する。
+
+計測では外側 user binding `g1` と外側匿名 edge の実 SQL alias `g1` が同じで、
+二つの child は異なる owner/scope で index 3/4/5 と alias `g3/g4/g5` を再利用。
+各 child の明示名は outer 0 に相関し、匿名 edge/node は outer に map されない。
+outer edge または片側 child edge の alias を宣言・端点 join・子 SQL 全体で
+一貫して改名した負対照は、配線を壊す変異ではない。担当報告では旧 checker が
+受理したが、補正後はそれぞれ user-name 一致または sibling 間再利用の witness 不一致
+として拒否する。他の source/connection 破損も別に拒否する。
+二つの child plan の異なる allocation は観測されたが、C 配列の同時生存は主張しない。
+
+中央では採用 snapshot の `plan.c`/`parse.c`/`query.h` に対し全 scratch 計測 anchor が
+各々一意に一致することと、sibling・既存 EXISTS・path collector の focused Python
+10件の成功を確認した。全 PG 再実行はしていない。
+これは物理 SQL alias と GQL の生成名を同一視するものではなく、全 name schedule、
+scope、producer、whole-heading 比較可能性の証明ではない。C28/SR22–23 は partial。
+
+### C27：COUNT DISTINCT NULLIF の到達行（担当報告）
+
+担当 `bef73bf6…` の `3afc1f1…`、PG18.7/19.0 Bookworm での
+`COUNT(DISTINCT NULLIF((NULL),'ant'))` の独立観測に帰属し、中央再実行はない。
+比較側 NULL occurrence は nullable STRING、独立した結果 NULL は nullable BOOLEAN
+（JSONB carrier）。COUNT は material INT64・値0で、`01G11` は到達行だけに現れる。
+担当は原規則と Cor.1 の該当直接改訂がないことを確認したとの報告。
+SR67 の全 caller・一般 NULL 型を閉鎖せず partial を維持する。
+
+製品 C・共通台帳・verdict・P2/P3 は変更せず、C25/C33は未採用。P1 は未完。
+この formal/文書追加は product/test fingerprint
+`772c6485ed8b082e6cf52e1945e755c5b77617ac2278686674f39f85b932e375` を変えない。
+
 ## 再開点追記：C16 feature-token 親 occurrence（2026-12-23）
 
 出発点は clean `18211f4f855d5d6599407fdd53c461fde510e9bf`。

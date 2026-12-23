@@ -523,6 +523,61 @@ paths, or the unresolved whole-heading comparability requirements. It adds
 no Lean jobs or production source spans and does not change SR22/SR23 from
 partial.
 
+`CONTAINER=/opt/homebrew/bin/container python3 -B formal/check_sibling_exists.py`
+checks a different, two-sibling graph-pattern case:
+
+```
+MATCH (g1:Root)-[:Outer]->() RETURN g1 AS root,
+  EXISTS { (g1)-[:Alpha]->() } AS lhs,
+  EXISTS { (g1)-[:Beta]->() } AS rhs
+```
+
+Each child has an explicit anonymous edge and node. Two same-content root
+nodes each have an `Outer` edge and exactly one of `Alpha` or `Beta`. An
+independent SQL scan of the seed identities and edge endpoints expects
+`(first,true,false),(second,false,true)`; swapping the edge labels changes
+that to `(first,false,true),(second,true,false)`. Both APIs, both phases,
+and PG18.7/19.0 Bookworm agree, with exactly two rows and no NULL/unknown
+identity or Boolean. `gql.flag(source, 'scope_graph')` returns no flags for
+each phase. The graph-pattern form is the required 19.4 alternative, not a
+direct MATCH block requiring GQ22; written `()`/`[]` do not omit an endpoint.
+
+The checker first builds and runs uninstrumented source, then separately
+builds the temporary probe version in a fresh cluster. The actual probe logs
+the binding name, parser token and transferred ordinal, candidate allocation,
+outer-name map, source fragments, endpoint joins and child SQL for both
+siblings. In each, the named `g1` candidate is local index 3 mapping to outer
+index 0; anonymous edge/node are local indices 4/5, mapping to no outer name.
+The child pattern owner serials are distinct, though both children reuse
+indices 3/4/5 and SQL aliases g3/g4/g5 in their separate SQL scopes. The
+outer named `g1` is index 0 and SQL alias g0, while the outer anonymous edge
+uses the SQL alias g1. Each child SQL joins its candidate back to g0 and
+contains its own Alpha or Beta label filter. This observes why the legal
+user name is not captured by that physical alias in this case; these aliases
+and temporary owner serials are not normative generated identifiers. The
+checker also rejects mutations of actual recorded names, scope maps,
+correlation joins and labels. It explicitly compares the observed outer
+anonymous edge alias with the actual user binding name, and both children's
+binding-to-alias maps with each other. Consistent renaming of just the outer
+edge, or just one child's edge (including declarations, endpoint joins and
+child SQL), must pass the source-wiring checks but fail these witness checks.
+The single- and sibling-scope verifiers share trace decoding and guest startup;
+the sibling verifier retains separate plain and instrumented builds.
+`python3 -B formal/test_sibling_exists.py` tests the scoped rename helper using
+the existing single-scope fixture, as well as rejection of wrong, missing,
+duplicate and NULL public rows and flags.
+
+The two child plans are observed during one request and their SQL bodies
+remain in the outer expression. In `plan_nested_fixed`, each invocation
+allocates its own `GqlBindings` and entity array, starting local indices at
+the outer count; after emitting the child SQL it frees the inner bindings
+and array and returns the SQL string. The probe observes the separate
+allocations and emitted SQL, not overlapping lifetimes of the two C binding
+arrays. This is not a proof of all caller schedules,
+all live scopes or generated-name exclusion lists. No omitted node, repeat,
+general nesting, or whole-heading comparability conclusion is inferred.
+SR22/SR23 remain partial.
+
 `slot_scopes.c` compiles the actual ORDER cursor and path-array allocator.
 It checks 3,072 cursor results (both heading masks, repeated calls and
 nonzero initial cursors), plus 192 capacity transitions with existing

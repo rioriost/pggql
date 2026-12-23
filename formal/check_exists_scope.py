@@ -37,10 +37,11 @@ def instrument_scope(source):
         "\tif (plan->read_batches != NIL)")
 
 
-def validate_observation(text, flag):
+def decode_scope_trace(text, *, binding_names=False):
     events = []
     emissions = []
     maps = []
+    names = []
     nested = []
     rows = []
     for line in text.splitlines():
@@ -71,10 +72,28 @@ def validate_observation(text, flag):
             data = line.split("CTRACE ", 1)[1]
             if data.startswith("map "):
                 maps.append(tuple(map(int, data[4:].split())))
+            elif binding_names and data.startswith("name "):
+                index, name = data[5:].split(" ", 1)
+                names.append((int(index), name))
             elif data.startswith("nested_sql "):
                 nested.append(data[11:])
             else:
                 raise ValueError(f"unclassified scope event {data}")
+    return events, emissions, maps, names, nested, rows
+
+
+def run_scope_guest(work, image, version, script):
+    command = [os.environ.get("CONTAINER", "container"), "run", "--rm",
+               "--cpus", "2", "--memory", "4g", "-v", f"{work}:/work",
+               "--entrypoint", "/bin/sh", image, "-ec",
+               f"pg_config --version | grep -E '^PostgreSQL {version.replace('.', '[.]')}( |$)' && "
+               ". /etc/os-release && test \"$VERSION_CODENAME\" = bookworm && "
+               "cd /work/repo && " + script]
+    subprocess.run(command, check=True)
+
+
+def validate_observation(text, flag):
+    events, emissions, maps, _, nested, rows = decode_scope_trace(text)
     if rows != ["ROW|first|true", "ROW|second|false"]:
         raise ValueError(f"unexpected public rows: {rows}")
     flag_lines = [line for line in flag.splitlines() if not line.startswith("NOTICE:  PTRACE ")]
@@ -208,19 +227,14 @@ END $$"""
         lines.append(f"psql -X -A -t -v ON_ERROR_STOP=1 -c {shlex.quote(flag_sql)} "
                      "> /tmp/scope/flag.out 2>&1 || { cat /tmp/scope/flag.out >&2; exit 1; }")
         drive.write_text("\n".join(lines) + "\n")
-        container = os.environ.get("CONTAINER", "container")
         observations = []
         for image, version in zip(IMAGES, ("18.7", "19.0"), strict=True):
-            command = [container, "run", "--rm", "--cpus", "2", "--memory", "4g",
-                       "-v", f"{work}:/work", "--entrypoint", "/bin/sh", image, "-ec",
-                       f"pg_config --version | grep -E '^PostgreSQL {version.replace('.', '[.]')}( |$)' && "
-                       ". /etc/os-release && test \"$VERSION_CODENAME\" = bookworm && "
-                       "cd /work/repo && make -s -f Makefile.pgxs clean && "
-                       "make -s -j2 -f Makefile.pgxs && make -s -f Makefile.pgxs install && "
-                       "mkdir -m 777 /tmp/scope && "
-                       "runuser -u postgres -- sh tools/test-container.sh sh /work/drive.sh && "
-                       "cp /tmp/scope/*.out /work/"]
-            subprocess.run(command, check=True)
+            run_scope_guest(work, image, version,
+                            "make -s -f Makefile.pgxs clean && "
+                            "make -s -j2 -f Makefile.pgxs && make -s -f Makefile.pgxs install && "
+                            "mkdir -m 777 /tmp/scope && "
+                            "runuser -u postgres -- sh tools/test-container.sh sh /work/drive.sh && "
+                            "cp /tmp/scope/*.out /work/")
             flag = (work / "flag.out").read_text()
             version_observations = []
             for caller in ("query", "request"):
