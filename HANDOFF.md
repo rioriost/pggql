@@ -1,6 +1,45 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C28 固定 path の限定 collector 統合（2026-12-23）
+## 現在の再開点：C28 request と実 SQL source の限定接続（2026-12-23）
+
+候補 `72839394984ada640e987ee06832b61462658b86` の単独差分を、
+`908000922f34b9cef71036f53ec84755b9adeec8` の上へ
+`1e33740ed1315b37c2b1d70ffcd085f972039819` として採用した。候補の親
+`003ae746d6032a407fed0258bccde4491bc409a3` は中央基準を含む merge だが、
+その履歴と先行 collector を再適用していない。`formal/check_path_collector.py`、
+その test、README の3ファイルのみで、製品処理・台帳の変更はない。
+
+拡張 collector は一時 source copy 上の実 `emit_fixed_match` /
+`emit_fixed_connections` が追加した SQL 断片から relation、alias、endpoint・
+identity 結合を取得し、観測した binding、pattern owner/位置、方向、
+source 種別と照合する。候補担当は PG18.7/19.0 Bookworm で固定 linear
+`one`/`two`/`reuse` の3標本を `gql.query` と `gql.request` の両入口で
+実行し、同じ emitter 経由の binding/source/alias/connection 観測が一致、
+既存 Lean モデルとの限定比較も成功したと報告した。`reuse` は binding 1 の
+実 SQL alias `g1` と独立 orientation `match_binding` 3 の alias `g3` を
+区別し、実際の identity join も検査する。これは候補担当による runtime/Lean
+結果で、統合側では重い再実行をしていない。
+
+統合側は採用3ファイルの候補との一致、
+`python3 -B formal/test_path_collector.py` 3/3成功、現 `plan.c` への
+計測 anchor 13箇所の各一意一致とメモリ内8 event probe を確認した。
+静的 test は欠落/重複/不明 event、誤 relation/alias/endpoint/owner/
+orientation と identity join 欠落を拒否するが、実 C trace の独立再採取ではない。
+一時ファイル・guest は統合側では作成していない。製品処理は不変につき
+4構成の空再実行はしていない。
+
+これは fixed linear の3標本に限り、SQL relation alias は生成 GQL identifier
+ではない。匿名 source の仮想 joined row と連番 offset/1位置1 anonymous job
+という synthetic sample model は引き続き同じで、物理 projection や真の
+全 schedule の証明ではない。匿名 slot は名前 span を保持せず、省略 node には
+固有 token がない場合もあるため、parser source-byte anchor、共有境界 copy、
+anchor 多重度・上限と `GenerationInput.limits` の接続が残る。
+`source_position` は文字位置であり byte offset と同一視しない。
+named/repeated/nested/alternative、他 producer/role、全 jobs と collision/
+lifetime の保存も未証明。SR22/SR23 は partial、P1/1.0.2 は未完のまま。
+P2 新定理/P3 に進まない。
+
+## 前回の再開点：C28 固定 path の限定 collector 統合（2026-12-23）
 
 候補 `6fc01259213813bb03bd8d83e719c123f11117a1` の単独差分を、
 `55dbb40ebdb96df608691d2393d61550c10f2927` の上へ
@@ -626,7 +665,7 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 | C25 算術 | `20.21:SR1` `20.21:SR2` `20.21:SR3` `20.21:GR5` | 根拠不足。`plan.c` の型解決と `property.c` の算術評価。必須演算子×型×尺度/丸め×有効範囲×到達/未到達を対応付け、値・宣言型・診断を独立照合。任意非有限値経路は分離。 | C9、C13、C23 |
 | C26 NULL長 | `20.24:SR1` | 規格解釈と根拠不足。`plan.c` の LEFT/RIGHT 型解決・実行。実際の長さ NULL における宣言型について §4.17.3 D6・§4.17.4.3・§20.24 SR1/GR1(c) を整合させてから期待 descriptor と値を照合。 | C12、C15 |
 | C27 COUNT型 | `21.2:SR67` | 適用範囲と根拠不足。`plan.c` の operand/context 型解決。ID085 と SR67 の適用範囲を裸/括弧付き NULL・typed NULL・ALL/DISTINCT・位置別に確定して照合。 | C15、C24 |
-| C28 生成名 | `21.3:SR22` `21.3:SR23` | 根拠不足。固定匿名 path の実 C 割当/再利用→位置→selected source を採取する限定 collector を採用。named either-edge の補助 orientation は path ordinal/匿名 row と分離。観測 source から仮想 row、連番 offset、1位置1 anonymous job を作る段階は synthetic であり、真の全 program schedule/物理 layout ではない。全 producer/role→jobs/resolvedSlots、named/repeated/nested/alternative、scope/namespace/寿命、整数/rendering、予約語・公開名の占有と collision list 完全性は未証明。 | C16。残る producer/schedule 接続と名前/衝突条件 |
+| C28 生成名 | `21.3:SR22` `21.3:SR23` | 根拠不足。固定 linear 3標本の実 C 割当/再利用→位置→実 emitted SQL source/alias/endpoint/identity を `gql.query`・`gql.request` で照合する限定 collector を採用。SQL alias は生成 GQL 名ではなく、補助 orientation は path ordinal/匿名 row と分離。仮想 row/連番 offset/1位置1 anonymous job は synthetic であり、実 byte anchor と共有境界 copy・多重度/上限、真の全 program schedule/物理 layout ではない。全 producer/role→jobs/resolvedSlots、named/repeated/nested/alternative、scope/namespace/寿命、整数/rendering、予約語・公開名の占有と collision list 完全性は未証明。 | C16。残る parser byte anchor・producer/schedule 接続と名前/衝突条件 |
 | C29 値の同一性 | `22.11:GR2` `22.12:GR2` | 根拠不足。`plan.c` の投影・値 transfer と比較/DISTINCT。GR2(22.11) は composite transfer・projected JSON の numeric family の identity 保持、GR2(22.12) は一般 dynamic layout/constructed comparison の適格性・例外順・同値代表を別々に閉じる。 | C2、C8、C19、C21 |
 | C30 型関係 | `22.13:SR2` `22.18:SR2` `22.19:SR4` `22.20:SR5` `22.20:SR6` | 規格解釈と根拠不足。`types.c`、`static_type_summary.h:summarize_static_types`、`plan.c` の型解決。§22.13 と最初の MATCH、動的枝の異なる正確数宣言尺度と §20.7/§18.9 の適用を先に確定し、共通型/代入可能性・component・cycle・冪等性と全必須 caller を照合。任意機能側の規則を無条件に必須扱いしない。 | C8、C9、C13 |
 | C31 診断 | `23.1:22003` `23.1:22G03` `23.1:22G04` `23.1:42000` | 根拠不足。上記の動的数値 operand 不適合の通常/replay 発生点→SQL/client は限定的に接続済み。必須の変換・比較・代入・join・host 委譲ごとの残る到達条件、code/detail、優先順位を対応付ける。optional の scalar-term ORDER BY や NaN だけの再現は必須不適合に数えない。 | C4、C9、C10、C20、C21、C25 |
