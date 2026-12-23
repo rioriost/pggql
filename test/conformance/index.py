@@ -24,6 +24,7 @@ CORPORA = {
     "case": (9, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (true|false|NULL)"),
     "simple_case": (4, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (true|false|NULL)"),
     "pattern": (18, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), (ARRAY\[[0-9, ]*\]|NULL)"),
+    "aggregate": (22, r"\$q\$(.+?)\$q\$, ('[^']+'|NULL), ([0-9]+|NULL)"),
     "arithmetic": (55, r"'([0-9()+*/ -]+)', ('[^']+'|NULL), (-?[0-9]+(?:\.[0-9]+)?|NULL)"),
     "character": (19, r"\$q\$(.*?)\$q\$, (\$q\$.*?\$q\$|NULL), ('[^']*'|NULL), '([^']+)'"),
     "sort": (10, r"\$q\$(.*?)\$q\$, ('[^']+'|NULL)"),
@@ -472,7 +473,7 @@ def check_runtime_evidence(path, cases, traces):
             raise ValueError(f"runtime acceptance disagrees for {key!r}")
         if row["lexemes"] != (traces[key] or ""):
             raise ValueError(f"C token spans disagree with XML lexemes for {key!r}")
-        if case.corpus in ("case", "simple_case", "pattern", "arithmetic", "character", "sort"):
+        if case.corpus in ("case", "simple_case", "pattern", "aggregate", "arithmetic", "character", "sort"):
             shape = case.fields[1]
             expected_shape = "" if shape == "NULL" else shape[3:-3] if shape.startswith("$q$") else shape[1:-1]
             if row["ast"] != expected_shape:
@@ -775,15 +776,53 @@ def arithmetic_shape_and_value(node):
     return arithmetic_shape_and_value(child)
 
 
-def check_arithmetic_derivations(rules, cases, audit=None):
-    # Select existing numeric productions for the shape witness.
-    # Whole-program recognition still uses the unrestricted grammar.
+def aggregate_shape(rules, node):
+    """Interpret one XML aggregate subtree independently of the C serializer."""
+    def descendants(current, name):
+        if current.symbol == name:
+            yield current
+        else:
+            for child in current.children:
+                yield from descendants(child, name)
+
+    def words(tree):
+        return [word for _, word in replay_derivation(rules, tree.symbol, tree)]
+
+    general = list(descendants(node, "general set function"))
+    if not general:
+        if words(node) != ["COUNT", "(", "*", ")"]:
+            raise ValueError("unexpected non-general aggregate")
+        return "COUNT[STAR]"
+    (general,) = general
+    (kind,) = descendants(general, "general set function type")
+    (name,) = words(kind)
+    if name not in ("COUNT", "SUM", "AVG", "MIN", "MAX"):
+        raise ValueError("excluded aggregate in minimum fixture")
+    quantifiers = list(descendants(general, "set quantifier"))
+    if len(quantifiers) > 1:
+        raise ValueError("multiple aggregate quantifiers")
+    quantifier = words(quantifiers[0])[0] if quantifiers else "ALL"
+    if quantifier not in ("ALL", "DISTINCT"):
+        raise ValueError("unexpected aggregate quantifier")
+    (operand,) = descendants(general, "value expression")
+    (numeric,) = arithmetic_roots(operand)
+    shape, _ = arithmetic_shape_and_value(numeric)
+    return f"{name}[{quantifier},{shape}]"
+
+
+def numeric_rules(rules):
     numeric = dict(rules)
     for lhs, rhs in (("value expression", ("common value expression",)),
                      ("common value expression", ("numeric value expression",))):
         if rhs not in rules[lhs]:
             raise ValueError(f"missing numeric alternative of {lhs}")
         numeric[lhs] = [rhs]
+    return numeric
+
+
+def check_arithmetic_derivations(rules, cases, audit=None):
+    # Whole-program recognition still uses the unrestricted grammar.
+    numeric = numeric_rules(rules)
     for index, case in enumerate(cases, 1):
         _, expected_shape, expected_value = case.fields
         source, valid = case.source, case.valid
@@ -990,6 +1029,25 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
         if shape != (None if expected == "NULL" else expected[1:-1]):
             raise ValueError(f"unexpected XML pattern structure for {source!r}")
     check_c16_pattern_sites(audit, groups["pattern"])
+    numeric = numeric_rules(rules)
+    for index, case in enumerate(groups["aggregate"], 1):
+        source, expected, _ = case.fields
+        audit.witness = f"aggregate:{index}:{'valid' if case.valid else 'invalid'}"
+        program, _ = derive_corpus_program(numeric, source, audit)
+        shape = None
+        if program is not None:
+            def aggregates(node):
+                if node.symbol == "aggregate function":
+                    yield node
+                else:
+                    for child in node.children:
+                        yield from aggregates(child)
+            (aggregate,) = aggregates(program)
+            shape = aggregate_shape(numeric, aggregate)
+            record_c_ast_subtree(audit, aggregate)
+        if shape != (None if expected == "NULL" else expected[1:-1]):
+            raise ValueError(f"unexpected XML aggregate structure for {source!r}")
+    check_c16_aggregate_sites(audit, groups["aggregate"])
     check_arithmetic_derivations(rules, groups["arithmetic"], audit)
     check_character_derivations(rules, groups["character"], audit)
     check_sort_derivations(rules, groups["sort"], audit)
@@ -999,6 +1057,82 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
         write_derivation_report(report, audit)
     if required_site_report is not None:
         write_required_site_report(required_site_report, audit, bool(runtime))
+
+
+def check_c16_aggregate_sites(audit, cases):
+    """Bind the required aggregate choices and delimiters to C AST witnesses."""
+    required = {479: "aggregate function", 480: "general set function",
+                482: "general set function type", 483: "set quantifier"}
+    definitions = {ordinal: name for name, (ordinal, _) in audit.definitions.items()}
+    if any(definitions.get(ordinal) != name for ordinal, name in required.items()):
+        raise ValueError("corrected XML aggregate production ordinals changed")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools import iso_coverage as coverage
+    classified = coverage.index()
+    coverage.evidence(classified)
+    mandatory = {int(key.split(":BNF")[1]) for key, rule in classified.items()
+                 if ":BNF" in key and rule.scope == "required"}
+    if not required.keys() <= mandatory:
+        raise ValueError("aggregate site link includes a non-required production")
+    witnesses = {f"aggregate:{i}:valid" for i, case in enumerate(cases, 1) if case.valid}
+    for ordinal in required:
+        if not audit.hits.get((ordinal, "rhs", "production", "derived"), set()) & witnesses:
+            raise ValueError(f"aggregate fixture omits required production {ordinal}")
+        if not audit.c_ast_witnesses.get(ordinal, set()) & witnesses:
+            raise ValueError(f"aggregate production {ordinal} is outside the checked C AST subtree")
+    sites = {
+        (479, "rhs", "choice"): {"1", "2"},
+        (479, "rhs/1/2", "reference"): {"expanded"},
+        (479, "rhs/1/3", "reference"): {"expanded"},
+        (479, "rhs/1/4", "reference"): {"expanded"},
+        (479, "rhs/2/1", "reference"): {"expanded"},
+        (480, "rhs/1", "reference"): {"expanded"},
+        (480, "rhs/2", "reference"): {"expanded"},
+        (480, "rhs/3", "option"): {"absent", "present"},
+        (480, "rhs/3/1", "reference"): {"expanded"},
+        (480, "rhs/4", "reference"): {"expanded"},
+        (480, "rhs/5", "reference"): {"expanded"},
+        (482, "rhs", "choice"): {"1", "2", "3", "4", "5"},
+        (483, "rhs", "choice"): {"1", "2"},
+    }
+    for site, expected in sites.items():
+        number, path, operation = site
+        observed = {outcome for (prod, route, op, outcome), found in audit.hits.items()
+                    if (prod, route, op) == site and found & witnesses &
+                    audit.c_ast_witnesses.get(number, set())}
+        if not expected <= observed:
+            raise ValueError(f"aggregate XML/C site is unvisited: {number}:{path} {expected - observed}")
+    functions = {"AVG": "1", "COUNT": "2", "MAX": "3", "MIN": "4", "SUM": "5"}
+    combinations = set()
+    star = False
+    for i, case in enumerate(cases, 1):
+        if not case.valid:
+            continue
+        witness = f"aggregate:{i}:valid"
+        words = [match.group().upper() for match in corpus_words(case.source)]
+        if len(words) < 5 or words[0] != "RETURN" or words[2] != "(":
+            raise ValueError("unexpected aggregate fixture source")
+        name, written = words[1], words[3]
+        if written == "*":
+            star = name == "COUNT" and witness in audit.hits[479, "rhs", "choice", "1"]
+            continue
+        if name not in functions:
+            raise ValueError("non-minimum aggregate fixture")
+        quantifier = written if written in ("ALL", "DISTINCT") else "omitted"
+        if (witness not in audit.hits[482, "rhs", "choice", functions[name]] or
+                witness not in audit.c_ast_witnesses[482] or
+                witness not in audit.hits[480, "rhs/3", "option",
+                                          "absent" if quantifier == "omitted" else "present"]):
+            raise ValueError("aggregate function or quantifier lacks its same-input XML/C witness")
+        if quantifier != "omitted":
+            choice = "1" if quantifier == "DISTINCT" else "2"
+            if (witness not in audit.hits[483, "rhs", "choice", choice] or
+                    witness not in audit.c_ast_witnesses[483]):
+                raise ValueError("aggregate quantifier lacks its same-input XML/C witness")
+        combinations.add((name, quantifier))
+    if not star or combinations != {(name, quantifier) for name in functions
+                                    for quantifier in ("omitted", "ALL", "DISTINCT")}:
+        raise ValueError("aggregate fixture omits a required function/quantifier combination")
 
 
 def check_c16_simple_case_sites(audit, cases):

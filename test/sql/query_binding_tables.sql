@@ -4061,6 +4061,68 @@ BEGIN
     PERFORM gql.request('DROP GRAPH pattern_evidence');
 END $pattern_derivation$;
 
+CREATE FUNCTION pg_temp.aggregate_syntax(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_aggregate_syntax' LANGUAGE C STRICT;
+
+-- §20.9. The ungrouped input is a unit table; no explicit GROUP is used.
+DO $aggregate_derivation$
+DECLARE
+    item record;
+    shape text;
+    value numeric;
+    ok boolean;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN COUNT(*) AS v$q$, 'COUNT[STAR]', 1),
+        ($q$RETURN COUNT(2) AS v$q$, 'COUNT[ALL,2]', 1),
+        ($q$RETURN COUNT(ALL 2) AS v$q$, 'COUNT[ALL,2]', 1),
+        ($q$RETURN COUNT(DISTINCT 2) AS v$q$, 'COUNT[DISTINCT,2]', 1),
+        ($q$RETURN SUM(2+3) AS v$q$, 'SUM[ALL,+[2,3]]', 5),
+        ($q$RETURN SUM(ALL 2) AS v$q$, 'SUM[ALL,2]', 2),
+        ($q$RETURN SUM(DISTINCT 2) AS v$q$, 'SUM[DISTINCT,2]', 2),
+        ($q$RETURN AVG(2) AS v$q$, 'AVG[ALL,2]', 2),
+        ($q$RETURN AVG(ALL 2) AS v$q$, 'AVG[ALL,2]', 2),
+        ($q$RETURN AVG(DISTINCT 2) AS v$q$, 'AVG[DISTINCT,2]', 2),
+        ($q$RETURN MIN(2) AS v$q$, 'MIN[ALL,2]', 2),
+        ($q$RETURN MIN(ALL 2) AS v$q$, 'MIN[ALL,2]', 2),
+        ($q$RETURN MIN(DISTINCT 2) AS v$q$, 'MIN[DISTINCT,2]', 2),
+        ($q$RETURN MAX(2) AS v$q$, 'MAX[ALL,2]', 2),
+        ($q$RETURN MAX(ALL 2) AS v$q$, 'MAX[ALL,2]', 2),
+        ($q$RETURN MAX(DISTINCT 2) AS v$q$, 'MAX[DISTINCT,2]', 2),
+        ($q$RETURN SUM() AS v$q$, NULL, NULL),
+        ($q$RETURN SUM(2 AS v$q$, NULL, NULL),
+        ($q$RETURN SUM(2,) AS v$q$, NULL, NULL),
+        ($q$RETURN SUM(*) AS v$q$, NULL, NULL),
+        ($q$RETURN COUNT(DISTINCT *) AS v$q$, NULL, NULL),
+        ($q$RETURN COUNT(ALL DISTINCT 2) AS v$q$, NULL, NULL)
+    ) AS cases(src, ast, expected)
+    LOOP
+        BEGIN
+            shape := pg_temp.aggregate_syntax(item.src);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            shape := NULL;
+        END;
+        ASSERT shape IS NOT DISTINCT FROM item.ast, item.src || ': ' || coalesce(shape, 'rejected');
+        ok := true;
+        BEGIN
+            IF item.ast LIKE 'COUNT[%' THEN
+                SELECT v INTO STRICT value FROM gql.request(item.src) t(v bigint);
+            ELSE
+                SELECT v INTO STRICT value FROM gql.request(item.src) t(v numeric);
+            END IF;
+            ASSERT item.ast IS NOT NULL AND value IS NOT DISTINCT FROM item.expected, item.src;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ok := false;
+            ASSERT item.ast IS NULL, item.src;
+        END;
+        IF item.ast IS NOT NULL THEN
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
+        END IF;
+        INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, ast)
+            VALUES ('aggregate', item.src, item.ast IS NOT NULL, ok, shape);
+    END LOOP;
+END $aggregate_derivation$;
+
 CREATE FUNCTION pg_temp.sort_syntax(text) RETURNS text
 AS '$libdir/pg_gql', 'pg_gql_test_sort_syntax' LANGUAGE C STRICT;
 
@@ -4275,7 +4337,7 @@ BEGIN
         UPDATE derivation_evidence SET lexemes = spans
             WHERE corpus = item.corpus AND source = item.source;
     END LOOP;
-    ASSERT (SELECT count(*) = 184 FROM derivation_evidence);
+    ASSERT (SELECT count(*) = 206 FROM derivation_evidence);
 END $derivation_tokens$;
 
 \if :{?derivation_evidence}

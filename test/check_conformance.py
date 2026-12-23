@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Check the ISO ledger without requiring the licensed ISO documents or a database."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 import csv
 from pathlib import Path
 import re
@@ -49,7 +49,7 @@ class InventoryTests(unittest.TestCase):
         extract = indexer["corpus_cases"]
         sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()
         cases = list(extract(sql))
-        self.assertEqual(len(cases), 184)
+        self.assertEqual(len(cases), 206)
         simple = [case for case in cases if case.corpus == "simple_case"]
         self.assertEqual(len(simple), 4)
         self.assertEqual([case.valid for case in simple], [True, True, True, False])
@@ -63,10 +63,15 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(len(patterns), 18)
         self.assertTrue(all(case.valid for case in patterns[:-3]))
         self.assertFalse(any(case.valid for case in patterns[-3:]))
+        aggregates = [case for case in cases if case.corpus == "aggregate"]
+        self.assertEqual(len(aggregates), 22)
+        self.assertTrue(all(case.valid for case in aggregates[:16]))
+        self.assertFalse(any(case.valid for case in aggregates[16:]))
         for damaged in (sql.replace("'MATCH (n) RETURN n IS NULL AS x', true, 1",
                                     "'MATCH (n) RETURN n IS NULL AS x', TRUE, 1", 1),
                         sql.replace("END $sort_derivation$;", "", 1),
-                        sql.replace("END $pattern_derivation$;", "", 1)):
+                        sql.replace("END $pattern_derivation$;", "", 1),
+                        sql.replace("END $aggregate_derivation$;", "", 1)):
             with self.subTest(), self.assertRaises(ValueError):
                 list(extract(damaged))
         case = next(c for c in cases if c.corpus == "sort" and c.valid)
@@ -91,6 +96,77 @@ class InventoryTests(unittest.TestCase):
                 write(rows)
                 with self.subTest(rows=rows), self.assertRaises(ValueError):
                     check(path, [case], traces)
+            aggregate = next(c for c in aggregates if "DISTINCT" in c.source and c.valid)
+            row = dict(corpus=aggregate.corpus, source=aggregate.source, valid="t",
+                       public_accepted="t", ast=aggregate.fields[1][1:-1], lexemes=trace)
+            write([row])
+            check(path, [aggregate], {(aggregate.corpus, aggregate.source): trace})
+            write([dict(row, ast=row["ast"].replace("DISTINCT", "ALL"))])
+            with self.assertRaises(ValueError):
+                check(path, [aggregate], {(aggregate.corpus, aggregate.source): trace})
+
+    def test_aggregate_xml_shape_preserves_function_quantifier_and_operand(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        token = lambda text: ("token", text)
+        number = ("lexeme", "2")
+        rules = {
+            "aggregate function": [(token("COUNT"), token("("), token("*"), token(")")),
+                                   ("general set function",)],
+            "general set function": [("general set function type", token("("),
+                                      "value expression", token(")")),
+                                     ("general set function type", token("("),
+                                      "set quantifier", "value expression", token(")"))],
+            "general set function type": [(token("SUM"),), (token("AVG"),)],
+            "set quantifier": [(token("ALL"),), (token("DISTINCT"),)],
+            "value expression": [("numeric value expression",)],
+            "numeric value expression": [("unsigned decimal integer",)],
+            "unsigned decimal integer": [(number,)],
+        }
+        for source, expected in [
+                (["COUNT", "(", "*", ")"], "COUNT[STAR]"),
+                (["SUM", "(", "2", ")"], "SUM[ALL,2]"),
+                (["SUM", "(", "ALL", "2", ")"], "SUM[ALL,2]"),
+                (["AVG", "(", "DISTINCT", "2", ")"], "AVG[DISTINCT,2]")]:
+            atoms = [number if word == "2" else token(word) for word in source]
+            tree = indexer["token_derivation"](rules, "aggregate function", atoms)
+            self.assertIsNotNone(tree)
+            self.assertEqual(indexer["aggregate_shape"](rules, tree), expected)
+
+    def test_aggregate_sites_require_each_same_input_combination(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        check = indexer["check_c16_aggregate_sites"]
+        required = {479: "aggregate function", 480: "general set function",
+                    482: "general set function type", 483: "set quantifier"}
+        cases = [SimpleNamespace(valid=True, source="RETURN COUNT(*) AS v")]
+        for name in ("AVG", "COUNT", "MAX", "MIN", "SUM"):
+            for quantifier in ("", "ALL ", "DISTINCT "):
+                cases.append(SimpleNamespace(valid=True, source=f"RETURN {name}({quantifier}2) AS v"))
+        witnesses = {f"aggregate:{i}:valid" for i in range(1, len(cases) + 1)}
+        audit = SimpleNamespace(definitions={name: (number, None) for number, name in required.items()},
+                                hits=defaultdict(set),
+                                c_ast_witnesses=defaultdict(set))
+        for number in required:
+            audit.hits[number, "rhs", "production", "derived"] = set(witnesses)
+            audit.c_ast_witnesses[number] = set(witnesses)
+        sites = {
+            (479, "rhs", "choice"): ("1", "2"),
+            **{(479, f"rhs/1/{i}", "reference"): ("expanded",) for i in (2, 3, 4)},
+            (479, "rhs/2/1", "reference"): ("expanded",),
+            **{(480, f"rhs/{i}", "reference"): ("expanded",) for i in (1, 2, 4, 5)},
+            (480, "rhs/3", "option"): ("absent", "present"),
+            (480, "rhs/3/1", "reference"): ("expanded",),
+            (482, "rhs", "choice"): ("1", "2", "3", "4", "5"),
+            (483, "rhs", "choice"): ("1", "2"),
+        }
+        for (number, path, operation), outcomes in sites.items():
+            for outcome in outcomes:
+                audit.hits[number, path, operation, outcome] = set(witnesses)
+        check(audit, cases)
+        witness = next(f"aggregate:{i}:valid" for i, case in enumerate(cases, 1)
+                       if case.source == "RETURN MAX(ALL 2) AS v")
+        audit.hits[482, "rhs", "choice", "3"].remove(witness)
+        with self.assertRaisesRegex(ValueError, "same-input XML/C witness"):
+            check(audit, cases)
 
     def test_leftmost_replay(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))

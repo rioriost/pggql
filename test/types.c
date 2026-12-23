@@ -1118,6 +1118,49 @@ append_arithmetic_syntax(StringInfo shape, const GqlScalarExpr *expr)
 		appendStringInfoChar(shape, ')');
 }
 
+PG_FUNCTION_INFO_V1(pg_gql_test_aggregate_syntax);
+
+Datum
+pg_gql_test_aggregate_syntax(PG_FUNCTION_ARGS)
+{
+	const GqlQuery *query = parse_test_request(text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	const GqlExpr *aggregate;
+	const char *name;
+	StringInfoData shape;
+
+	VERIFY(list_length(query->projections) == 1);
+	aggregate = linitial(query->projections);
+	if (aggregate->kind == GQL_EXPR_COMPOUND)
+	{
+		VERIFY(aggregate->compound && aggregate->compound->kind == GQL_SCALAR_REFERENCE);
+		aggregate = aggregate->compound->reference;
+	}
+	VERIFY(aggregate && aggregate->kind == GQL_EXPR_AGGREGATE);
+	switch (aggregate->aggregate)
+	{
+		case GQL_AGG_COUNT: name = "COUNT"; break;
+		case GQL_AGG_SUM: name = "SUM"; break;
+		case GQL_AGG_AVG: name = "AVG"; break;
+		case GQL_AGG_MIN: name = "MIN"; break;
+		case GQL_AGG_MAX: name = "MAX"; break;
+		default: elog(ERROR, "unexpected GQL aggregate syntax test"); pg_unreachable();
+	}
+	initStringInfo(&shape);
+	if (!aggregate->operand)
+	{
+		VERIFY(aggregate->aggregate == GQL_AGG_COUNT && !aggregate->distinct);
+		appendStringInfo(&shape, "%s[STAR]", name);
+	}
+	else
+	{
+		VERIFY(aggregate->operand->kind == GQL_EXPR_COMPOUND && aggregate->operand->compound);
+		appendStringInfo(&shape, "%s[%s,", name, aggregate->distinct ? "DISTINCT" : "ALL");
+		append_arithmetic_syntax(&shape, aggregate->operand->compound);
+		appendStringInfoChar(&shape, ']');
+	}
+	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
+}
+
 /* Inspect the operator tree of the regression corpus before planning. */
 PG_FUNCTION_INFO_V1(pg_gql_test_arithmetic_syntax);
 

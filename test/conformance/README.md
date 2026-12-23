@@ -184,6 +184,8 @@ one derivation; it is not production coverage or a conformance score.
 The pattern corpus below increases that count to 181 using the same audit.
 The increase is 39 derived production IDs; it is not a count of newly
 implemented productions. Production 202 already had a derivation.
+The aggregate corpus increases it to 184, adding 479, 480 and 482;
+483 was already derived. These counts do not measure implementation coverage.
 The examples use no aggregate sort key, so the Cor.1 §14.10 restriction
 concerning aggregate keys is not exercised by these examples.
 Each accepted program supplies an expansion tree. The checker replays its
@@ -209,9 +211,10 @@ against the corrected XML and a pre-planning C AST serializer. It includes
 one rejected missing-operand input. The combined runtime evidence therefore
 contains 166 rows (121 accepted, 45 rejected). A further 18-input MATCH
 pattern fixture contains 15 accepted and three rejected programs, for 184
-total rows. The required-site report contains 1,072 XML-site rows across all
-327 required productions: 181 production rows have XML derivations, and
-119 have explicit pre-planning C AST subtree witnesses validated against
+rows. A 22-input aggregate fixture adds 16 accepted and six rejected programs,
+for 206 total rows. The required-site report contains 1,072 XML-site rows across all
+327 required productions: 184 production rows have XML derivations, and
+123 have explicit pre-planning C AST subtree witnesses validated against
 PG18 and PG19 runtime CSVs. A missing
 `xml_witnesses` value means the corpus has no derivation for that production;
 a missing `c_ast_witnesses` value means no checked AST subtree links it to
@@ -219,7 +222,8 @@ the corpus. Neither absence establishes that the parser lacks the syntax.
 Using the same audit, the 1,072 site rows change from 281 sampled, 65 partial,
 708 unverified and 18 external to 362 sampled, 66 partial, 626 unverified
 and 18 external. These site statuses describe corpus observations, not rule
-verdicts. The 327 production rows are counted separately.
+verdicts. The aggregate corpus changes those states to 373 sampled, 68 partial,
+613 unverified and 18 external. The 327 production rows are counted separately.
 Site-level `expected`, `observed` and `status` columns expose unvisited XML
 alternatives and repetitions separately from production derivations.
 In particular, production 471 only samples choice 1 of 2, and production
@@ -246,6 +250,20 @@ Production 212's tested alternatives are left, right and any direction;
 undirected, mixed-direction and abbreviated forms require excluded features
 G043–G045. Production 230's wildcard is excluded by G074. Unvisited syntax,
 other combinations and prose constraints remain open.
+
+The aggregate fixture connects required productions 479, 480, 482 and 483:
+COUNT star, the five minimum general functions, both quantifiers and omission,
+their delimiters and the numeric operand. It checks six malformed forms.
+The XML-selected numeric subtree and the C AST agree on function, operand
+tree and effective quantifier, and SQL checks each public value. Both omitted
+and explicit ALL have `distinct == false` in C; their written distinction is
+checked by XML and C token spans, not preserved in the AST. Each aggregate
+receives a unit input, so these results do not prove duplicate elimination
+over a multirow group. No bare NULL, CAST or explicit GROUP is used; ID085
+and grouped behavior remain separate. Binary set functions are excluded by
+GF11; COLLECT_LIST and STDDEV alternatives are outside the minimum profile
+(GF10/GV50 and GF11). There is no repetition in the four aggregate
+productions themselves; expression repetitions and other operands remain open.
 One strict extractor supplies recognition, AST/value checks and runtime
 evidence checks. A malformed, duplicated or unrecognized fixture row fails
 the extraction instead of disappearing from a regular-expression subset.
@@ -268,7 +286,7 @@ the corresponding prose rules.
 | L1.2: repetition | Independent XML repetition-unit checks; ordered CASE branches and COALESCE arguments, sort lists and decimal lexemes | Every reachable repetition, unbounded sizes and nullable repeated portions |
 | L1.3: optionality | Omitted/present XML-site observations; CASE ELSE, numeric signs, direction and NORMALIZE defaults in the C fixtures | Every optional arm and its interactions; no inference from an unvisited arm |
 | L1.4: groups | Direct interpretation of nested XML groups; ordered operands, grouping and nested character-function C trees | All mandatory nested groups and their C boundaries |
-| L1.5: re-expansion | Named XML child boundaries and leftmost CFG replay; C token categories/byte spans on all 184 inputs, public acceptance and existing value assertions | Complete source repertoire/tokenization, original identifier spelling outside the pattern fixture, complete C production trace and all derivations |
+| L1.5: re-expansion | Named XML child boundaries and leftmost CFG replay; C token categories/byte spans on all 206 inputs, public acceptance and existing value assertions | Complete source repertoire/tokenization, original identifier spelling outside the pattern fixture, complete C production trace and all derivations |
 
 All five verdicts remain **partial**. The initial grammar fixture supplies
 public acceptance decisions, not a complete C AST or a value oracle for every
@@ -324,7 +342,7 @@ cmp "$work/index.csv" test/conformance/2024.csv
 
 The export uses server-side `COPY`, so its absolute path must be writable by
 the disposable server. SQL assertions compare public values with the existing
-fixture oracles. The indexer requires all 184 runtime rows exactly once, checks
+fixture oracles. The indexer requires all 206 runtime rows exactly once, checks
 both public acceptance and rejection, compares all C lexeme ranges with the
 independently recognized source, and compares available C shapes with the
 XML-checked fixtures. Evidence CSVs do not attest the installed library or the
