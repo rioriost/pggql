@@ -1138,7 +1138,8 @@ BEGIN
         LEFT('\u0000猫🙂',2)='\u0000猫' AND RIGHT('🙂猫\u0000',2)='猫\u0000'
         AND LEFT('',2)='' AND RIGHT('',0)='' AND LEFT(NULL,-1) IS NULL
         AND RIGHT('a',NULL) IS NULL AND RIGHT('\u0000',NULL) IS NULL AS ok$q$) AS t(ok boolean));
-    FOR stmt IN VALUES ($q$LEFT('',-0.01)$q$),($q$RIGHT('猫',-1)$q$),($q$RIGHT('\u0000猫',-1e-8)$q$)
+    FOR stmt IN VALUES ($q$LEFT('',-0.01)$q$),($q$RIGHT('猫',-1)$q$),
+        ($q$RIGHT('\u0000猫',-1e-8)$q$),($q$RIGHT('ab',0-1)$q$)
     LOOP
         BEGIN
             PERFORM FROM gql.request('RETURN CHAR_LENGTH('||stmt||') AS n') AS t(n int);
@@ -1148,6 +1149,13 @@ BEGIN
             ASSERT detail = 'Status: error: data exception - substring error',stmt;
         END;
     END LOOP;
+    BEGIN
+        PERFORM FROM gql.request($q$RETURN LEFT('ab',1/0) AS v$q$) AS t(v text);
+        RAISE EXCEPTION 'accepted a zero divisor in a substring length';
+    EXCEPTION WHEN SQLSTATE '22012' THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT detail = 'Status: error: data exception - division by zero';
+    END;
 END $string_lengths$;
 
 -- IW017 preserves non-NFC operands. Folding uses full character

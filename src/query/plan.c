@@ -5865,6 +5865,26 @@ nullif_result_descriptor(const GqlScalarExpr *expr, GqlValueType *type)
 	return gql_type_variant(type, true);
 }
 
+static bool
+substring_length_nullable(const GqlScalarExpr *length)
+{
+	check_stack_depth();
+	if (!length)
+		return true;
+	/* §20.22 declares CHAR_LENGTH nullable even when GR 1 yields a
+	 * material count. Ordinary arithmetic on material operands also
+	 * yields a material value on successful evaluation (§20.21). */
+	if (length->kind == GQL_SCALAR_CHAR_LENGTH)
+		return expression_descriptor(length->left)->nullable;
+	if (scalar_is_arithmetic(length) &&
+		!length->arithmetic_steps && !length->arithmetic_op_sql &&
+		!length->arithmetic_program_sql && !length->arithmetic_leaf_inputs &&
+		length->captured_rhs_count == 0)
+		return substring_length_nullable(length->left) ||
+			(length->right && substring_length_nullable(length->right));
+	return expression_descriptor(length)->nullable;
+}
+
 static GqlValueType *
 expression_descriptor(const GqlScalarExpr *expr)
 {
@@ -5899,17 +5919,8 @@ expression_descriptor(const GqlScalarExpr *expr)
 		{
 			concat |= source->kind == GQL_SCALAR_CONCAT;
 			if (source->right && !optional)
-			{
-				const GqlScalarExpr *argument = source->right;
-
-				/* §20.22 explicitly declares a nullable length type.
-				 * GR 1 still yields a material length from a material
-				 * argument, so SR 1 can retain the slice source type. */
-				if ((source->kind == GQL_SCALAR_LEFT || source->kind == GQL_SCALAR_RIGHT) &&
-					argument->kind == GQL_SCALAR_CHAR_LENGTH)
-					argument = argument->left;
-				optional = expression_descriptor(argument)->nullable;
-			}
+				optional = (source->kind == GQL_SCALAR_LEFT || source->kind == GQL_SCALAR_RIGHT) ?
+					substring_length_nullable(source->right) : expression_descriptor(source->right)->nullable;
 			source = source->left;
 		}
 		type = expression_descriptor(source);

@@ -5300,15 +5300,24 @@ check_substring_length_nullability(void)
 		" NORMALIZE(RIGHT('ab',CHAR_LENGTH('x'))) AS n,"
 		" LEFT('ab',CHAR_LENGTH('')) AS z, CHAR_LENGTH('x') AS k,"
 		" RIGHT('ab',CHAR_LENGTH(NULLIF('x','x'))) AS m,"
-		" LEFT(CASE WHEN FALSE THEN 'ab' END,CHAR_LENGTH('x')) AS s";
+		" LEFT(CASE WHEN FALSE THEN 'ab' END,CHAR_LENGTH('x')) AS s,"
+		" LEFT('ab',1+0) AS a1, RIGHT('ab',3-2) AS a2,"
+		" LEFT('ab',1*1) AS a3, RIGHT('ab',2/2) AS a4,"
+		" LEFT('ab',+CHAR_LENGTH('x')) AS a5, RIGHT('ab',2e0/2e0) AS a6,"
+		" RIGHT('ab',-(-1)) AS a7, LEFT('ab',0*NULLIF(1,1)) AS t";
 	static const char sql[] =
 		"SELECT p = 'a' AND l = p AND r = 'b' AND f = 'A' AND n = r"
 		" AND z = '' AND k = 1 AND m IS NULL AND s IS NULL"
-		" FROM gql.request($1) r(p text,l text,r text,f text,n text,z text,k integer,m text,s text)";
-	static const char *const material[] = {"p", "l", "r", "f", "n", "z"};
+		" AND a1 = p AND a2 = r AND a3 = p AND a4 = r"
+		" AND a5 = p AND a6 = r AND a7 = r AND t IS NULL"
+		" FROM gql.request($1) r(p text,l text,r text,f text,n text,z text,k integer,m text,s text,"
+		" a1 text,a2 text,a3 text,a4 text,a5 text,a6 text,a7 text,t text)";
+	static const char *const material[] = {"p", "l", "r", "f", "n", "z",
+		"a1", "a2", "a3", "a4", "a5", "a6", "a7"};
 	GqlQuery   *query = working_query(source);
 	const GqlValueType *row = query->sites->composite.result->element;
 	const GqlValueType *computed = gql_closed_field_type(row, "l");
+	const GqlValueType *arithmetic = gql_closed_field_type(row, "a1");
 	const GqlValueType *plain = checked_result_field(query, "p", GQL_TYPED_STRING, false, -1);
 	Oid			argtype = TEXTOID;
 	Datum		argument = CStringGetTextDatum(source);
@@ -5316,11 +5325,13 @@ check_substring_length_nullability(void)
 	Datum		result;
 
 	VERIFY(computed && !computed->nullable);
+	VERIFY(arithmetic && !arithmetic->nullable);
 	for (int i = 0; i < lengthof(material); i++)
 		VERIFY(!gql_type_precedence(plain, checked_result_field(query, material[i], GQL_TYPED_STRING, false, -1)));
 	checked_result_field(query, "k", GQL_TYPED_DEC, true, 0);
 	checked_result_field(query, "m", GQL_TYPED_STRING, true, -1);
 	checked_result_field(query, "s", GQL_TYPED_STRING, true, -1);
+	checked_result_field(query, "t", GQL_TYPED_STRING, true, -1);
 	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1)", 1, &argtype, &argument,
 							 NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
 	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
