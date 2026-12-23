@@ -78,6 +78,41 @@ leaf(GqlParser *p, int depth, GqlScalarContext ctx)
 	return e;
 }
 
+static GqlScalarExpr copies[16];
+static int ncopies;
+
+static GqlScalarExpr *
+copy_scalar_expr(const GqlScalarExpr *e)
+{
+	if (ncopies >= 16)
+		exit(10);
+	copies[ncopies] = *e;
+	return &copies[ncopies++];
+}
+
+/* Preserve the parser contract: ordinary WHENs use the selector placeholder;
+ * a label test requests expansion and already contains its bound selector. */
+static GqlScalarExpr *
+simple_when(GqlParser *p, int depth, GqlScalarContext ctx,
+			const GqlScalarExpr *selector, bool *expand_case)
+{
+	GqlScalarExpr *test;
+
+	if (!selector || !expand_case)
+		exit(11);
+	if (p->tokens[p->next] == '!')
+	{
+		p->next++;
+		*expand_case = true;
+		return make_scalar_expr(p, GQL_SCALAR_REFERENCE, ctx);
+	}
+	test = make_scalar_expr(p, GQL_SCALAR_COMPARE, ctx);
+	test->left = make_scalar_expr(p, GQL_SCALAR_CASE_OPERAND, ctx);
+	test->right = leaf(p, depth, ctx);
+	test->token = test->right->token;
+	return test;
+}
+
 /* This probe runs the request parser. The feature scanner is exercised
  * by the engine flagging regressions with its own parser state. */
 static bool
@@ -99,13 +134,14 @@ flag_case_result_union(GqlParser *p, const char *start, uint32 family)
 
 #define next_token(p) ((p)->next++)
 #define parse_case_primary(p,d,c) leaf(p,d,c)
-#define parse_simple_when(p,d,c,x) leaf(p,d,c)
+#define parse_simple_when(p,d,c,x,e) simple_when(p,d,c,x,e)
 #define parse_scalar_expr(p,d,n,c) leaf(p,d,c)
 #define parse_error(p,...) ((p)->rejected = true)
 #define wide_scalar_arm_syntax(p,c) true
 #define scalar_result_context(c) true
 #define merge_object_family(p,f,s,x) ((void) (s))
 #define Max(a,b) ((a) > (b) ? (a) : (b))
+#define check_stack_depth() ((void) 0)
 
 typedef struct Code
 {
@@ -196,6 +232,34 @@ eval_boolean_program(StringInfo code, GqlBooleanInputs *inputs)
 #define invalid_boolean_program() exit(6)
 #include "case_functions.h"
 
+static void
+check_expansion(void)
+{
+	GqlParser p = {.tokens = {'C','S','W','!','T','A','W',1,'T','B','D'}};
+	GqlScalarExpr *expr, *second;
+	GqlScalarExpr selector = {.kind = GQL_SCALAR_LITERAL, .token = 'S'};
+	GqlScalarExpr left = {.kind = GQL_SCALAR_CASE_OPERAND};
+	GqlScalarExpr right = {.kind = GQL_SCALAR_CASE_OPERAND};
+	GqlScalarExpr compare = {.kind = GQL_SCALAR_COMPARE, .left = &left, .right = &right};
+	GqlScalarExpr either = {.kind = GQL_SCALAR_OR, .left = &compare, .right = &left};
+	GqlScalarExpr *root = &either;
+
+	ncopies = 0;
+	expr = parse_case(&p, 0, 0);
+	second = expr->otherwise;
+	if (p.rejected || p.next != 11 || expr->left->kind != GQL_SCALAR_REFERENCE ||
+		!expr->continues_conditional || !second ||
+		second->left->kind != GQL_SCALAR_COMPARE ||
+		second->left->left->kind != GQL_SCALAR_LITERAL ||
+		second->left->left->token != 'S' || ncopies != 1)
+		exit(12);
+	expand_simple_case_condition(&root, &selector);
+	if (compare.left == &left || compare.left->token != 'S' ||
+		compare.right != &right || either.right == &left ||
+		either.right->token != 'S' || ncopies != 3)
+		exit(13);
+}
+
 static char
 observe(GqlScalarExpr *expr, bool simple, bool prefix)
 {
@@ -262,6 +326,7 @@ main(void)
 {
 	const GqlBooleanTruth tests[] = {GQL_BOOL_FALSE, GQL_BOOL_UNKNOWN, GQL_BOOL_TRUE};
 
+	check_expansion();
 	for (int simple = 0; simple < 2; simple++)
 		for (int i = 0; i < 3; i++)
 			for (int j = 0; j < 3; j++)

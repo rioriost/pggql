@@ -796,6 +796,7 @@ class AuditTests(unittest.TestCase):
         self.assertIn("GQL_SCALAR_CASE", enums)
         self.assertIn("compile_boolean_simple_case", bodies)
         self.assertIn("eval_boolean_simple_case", bodies)
+        self.assertIn("expand_simple_case_condition", bodies)
         parser = (query / "parse.c").read_text()
         self.assertIn("find_let_binding", alias_branch(parser))
         for bad in (parser + parser, parser.replace("find_let_binding", "other")):
@@ -953,7 +954,13 @@ class AuditTests(unittest.TestCase):
         for needle in ("++parser->nyield_hidden", "++id)", "gql_visible_binding_name(",
                        "list_length(plan->order_inputs)", "while (select_output_alias", "foreach_current_index(cell)",
                        "list_length(capture->projections) + 1", '"call_reference%d"', '"for_table"',
-                       "Leave this private name unmaterialized"):
+                       "Leave this private name unmaterialized",
+                       "binding_name_in_list(bound, prior_names)",
+                       "binding_name_in_list(binding->name, parser->pattern_let_names)",
+                       "producer->projections = list_make1(field)",
+                       "gql_closed_field_type(available, name)",
+                       "query->is_select && query->ambient_query",
+                       'fields = list_make1(gql_type_field(GQL_PRIVATE_PREFIX "exists"'):
             with patch.object(Path, "read_text", lambda p: read(p).replace(needle, "missing")):
                 with self.assertRaises(ValueError):
                     private_sources(query)

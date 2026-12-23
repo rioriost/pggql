@@ -269,8 +269,11 @@ searched two-arm inputs with Lean, including unknown conditions,
 rejected all-NULL lists and prefix continuations. It checks span endpoints,
 the number of operand reads and restoration of the outer selector.
 The host supplies resolved condition truth values, mock scalar tokens
-and leaf codecs. An error sentinel identifies selection of a failing
-leaf. These checks do not exercise the actual diagnostic or type conversion.
+and leaf codecs. It also checks the extracted selector-expansion function
+on a label-triggered CASE and a nested OR, including the comparison
+right-hand side that must not be rewritten. An error sentinel identifies
+selection of a failing leaf. These checks do not exercise the actual
+simple WHEN parser, diagnostic or type conversion.
 
 `return_reference_expansion` and `return_reference_image` preserve
 the original canonical name across LET substitution and alias expansion
@@ -291,16 +294,30 @@ repeated storage key cannot generally stand for distinct live names in
 one dictionary. `open_type_slot` checks that the generated graph type
 name remains free across open graph creation without a source.
 
-`check_sites.py` checks eight C generation sites and counts six visibility
-calls. It compiles the visibility and forbidden-character predicates,
-checks ASCII and absent or empty names, and compares 78 key samples
-with Lean using the extracted YIELD, LET, ORDER, SELECT and EXISTS
-formats including SELECT collision suffixes and private aliases for
-correlated SELECT columns. It also checks the order
-and lengths of reserved words. These probes use synthetic serial numbers
-and ASCII suffixes. Full exclusion sets, runtime slot lifetimes, counter
-bounds, completeness of the site inventory and non-ASCII handling remain
-separate obligations.
+`check_sites.py` inventories three parser and nine planner occurrences of
+the private prefix, checks the unmaterialized open-graph type path and
+counts ten visibility calls. It compiles the visibility and forbidden-character
+predicates and compares 93 key samples with Lean, including YIELD, LET,
+FOR TABLE, ORDER, SELECT, CALL capture/reference and EXISTS formats.
+It also checks ASCII and absent or empty names and the order and lengths
+of reserved words. The samples use synthetic serial numbers and ASCII
+suffixes; the occurrence count is not a proof of semantic site completeness.
+The inventory also checks local YIELD and LET exclusion conditions, the
+single-column FOR TABLE producer, ORDER heading checks, SELECT shadow
+condition and single-column EXISTS witness construction. These source
+anchors detect changes to those conditions; they do not prove their
+inputs or lifetimes complete.
+
+`generation_room` bounds an annotated schedule and its supplied name
+lists, while `generation_at_site` and `generation_canonical` establish
+freshness and canonicality for each allocated semantic name.
+`scheduled_storage` requires the physical key roles to equal that schedule;
+`work_table_semantic_lookup` additionally requires distinct live addresses.
+The C-to-model construction of complete catalog, parameter and program
+name lists, the per-occurrence schedule and its byte-offset bound, and
+distinctness or isolation of live physical slots at every call site are
+not established by the samples. Non-ASCII canonicalization at these
+boundaries remains a separate obligation.
 
 ### UTF8 source repertoire (§4.7.1 IV001, §§21.2–21.4)
 

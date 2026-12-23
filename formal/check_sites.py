@@ -490,7 +490,7 @@ def case_sources(query):
             if len(matches) != 1:
                 raise ValueError(f"unexpected CASE enum {name}")
             enums.append(matches[0])
-    for file, names in (("parse.c", ("parse_case_result", "parse_case")),
+    for file, names in (("parse.c", ("parse_case_result", "expand_simple_case_condition", "parse_case")),
                         ("plan.c", ("finish_boolean_span", "compile_boolean_conditional",
                                     "compile_boolean_simple_case")),
                         ("property_program.h", ("read_boolean_end",)),
@@ -575,6 +575,23 @@ def private_sources(query):
             or plan.count("gql_visible_binding_name(") != 9
             or implicit_inputs.count("gql_visible_binding_name(") != 1):
         raise ValueError("review private name sites")
+    # These are local collision decisions, not proofs that the model's
+    # program-wide exclusion lists or physical slot lifetimes are complete.
+    for source, pattern in (
+            (parser, r'if \(!binding_name_in_list\(bound, yielded_names\) &&\s*'
+                     r'!binding_name_in_list\(bound, prior_names\)\)\s*\{\s*'
+                     r'char\s+\*hidden = psprintf\(GQL_PRIVATE_PREFIX "yield_%d_%s"'),
+            (parser, r'if \(binding->owner == NULL \|\| !binding_name_in_list\(binding->name, declared\) \|\|\s*'
+                     r'binding_name_in_list\(binding->name, parser->pattern_let_names\)\)\s*continue;\s*'
+                     r'hidden = psprintf\(GQL_PRIVATE_PREFIX "let_%d_%s"'),
+            (parser, r'\.alias = GQL_PRIVATE_PREFIX "for_table",[^;]+;\s*'
+                     r'producer->projections = list_make1\(field\)'),
+            (plan, r'while \(gql_closed_field_type\(names, name\) \|\| '
+                   r'gql_closed_field_type\(available, name\)\);'),
+            (plan, r'if \(query->is_select && query->ambient_query\)\s*'
+                   r'name = psprintf\(GQL_PRIVATE_PREFIX "select%d"'),
+            (plan, r'fields = list_make1\(gql_type_field\(GQL_PRIVATE_PREFIX "exists"')):
+        one(source, pattern)
     # The type trace and both aggregate projection branches generate
     # hidden aggregate keys. Compare their formats before sharing a probe.
     order_pattern = r'psprintf\((GQL_PRIVATE_PREFIX "[a-z_]+%d"), \+\+id\)'
@@ -2857,7 +2874,7 @@ def checkAnnotation (g : SiteForm) (ir it outR outT res : Bool) : Bool :=
     print("Lean compared seven temporal tags, 512 operator dispatches and 256 duration paths.")
     print("Checked graph ID boundaries, two SQL ELEMENTS bodies and 512 packed projections.")
     print("Checked 40200 numeric offsets, 16 scalar gates and 11 RESET spellings.")
-    print("Lean compared ASCII admission and visibility, 92 private keys and reserved word lengths.")
+    print("Lean compared ASCII admission and visibility, 93 private keys and reserved word lengths.")
     print("Lean compared UTF-8 flag positions and 1030 flag reports against C.")
     print("Lean compared 30 type aliases, 85 field and 340 property specifications against C.")
     print("Lean compared 504 probe widths, 70 argument arrays, 162 child returns and 128 page scripts against C.")
