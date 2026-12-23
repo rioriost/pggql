@@ -1,8 +1,39 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 現在の再開点：数値リテラル診断（2026-12-23）
+
+テスト基準は `75e7651de5d35d87b70f314eb2573bbb523e5b02`、匿名 path の
+文書候補 `14b9b1ee0932f034b609fb4d1354a5bdd9e58abd` は
+`318ece7d1590a91ebee6f6521359ed449bf7e3eb` として採用済み。今回の production C・
+台帳判定の変更はない。4構成の結果は引き続き検証時の
+`7b302c81202702849acd035b47e092f3b3eadaa7` にのみ帰属する。
+
+C31 の `numeric_literal` 範囲外分岐を追跡した。接尾辞なし科学表記自体は任意の
+接尾辞機能を要しないが、`1e309` は字句として有効でも binary64 範囲を超え、
+§21.2 SR20 を満たさない。§5.3.2.3 IE005 の非適合 source の扱いと §4.7.3 の
+適用条件を区別し、この例の `22003` を最低必須の診断と断定しない。本実装の
+IA004–IA006 は範囲外リテラルの `22003` を文書化している。
+`numeric_literal` の `strtod` 後の非有限/最大値超過検査が `parse_error` に
+`22003` を渡し、request context のとき status detail を付ける。
+`pg_gql_request` は実行前に parse し、エラーでは completion を報告せず
+`PG_FINALLY` で context を復帰する。`gql.flag` は feature 検出であり適合性の
+証明ではなく、同入力は parse で失敗し request detail を付けない。
+
+既存 `query_semantics/numeric_literals` は `1e309` 等の request の code/detail
+を覆っていたが、libpq でこの発生点から session status までを直接検査していなかった。
+追加した回帰は `gql.flag` の `22003`/detail 不在と、未選択 CASE の `1e309` が
+到達し得る `1/0` より parse 時に先に拒否される実装順、libpq の SQLSTATE・
+message・detail・completion 不在、結果解放後の session status を照合する。
+複数不適合時の規範的な優先順を意味しない。PG18.7/19.0 Bookworm の
+`query_semantics` 各1/1 と `test/t/005_client.pl` 各10/10 が成功。
+一時 mutation で数値範囲外の request detail を除くと PG18 の client 回帰が失敗し、
+元に戻した。production 修正を要する欠落はこの分岐では確認していない。
+`23.1:22003` 全体の他の発生点・委譲・評価順序は未完で partial のまま。
+台帳全体の合格数を更新していない。
+
 ## P1 完了に必要な閉鎖依存表（2026-12-23）
 
-現基準は `6e6005bc74cfe9bc4a800c88a9593c7cdca46197`。実行・台帳の4構成結果は
+表の作成時基準は `6e6005bc74cfe9bc4a800c88a9593c7cdca46197`。実行・台帳の4構成結果は
 `7b302c81202702849acd035b47e092f3b3eadaa7` に帰属し、下表は新たな実行結果ではない。
 Q382 の Bookworm/同期 `rules.csv` と現行の静的台帳を照合すると、必須1,325件の部分125件の
 キー集合は3者で一致する。Bookworm は別に未検証4件、同期環境は未検証0件。
@@ -49,7 +80,7 @@ Bookworm の4件は `verdict=pass` でも `result=unverified` であり、未検
 | C25 算術 | `20.21:SR1` `20.21:SR2` `20.21:SR3` `20.21:GR5` | 根拠不足。`plan.c` の型解決と `property.c` の算術評価。必須演算子×型×尺度/丸め×有効範囲×到達/未到達を対応付け、値・宣言型・診断を独立照合。任意非有限値経路は分離。 | C9、C13、C23 |
 | C26 NULL長 | `20.24:SR1` | 規格解釈と根拠不足。`plan.c` の LEFT/RIGHT 型解決・実行。実際の長さ NULL における宣言型について §4.17.3 D6・§4.17.4.3・§20.24 SR1/GR1(c) を整合させてから期待 descriptor と値を照合。 | C12、C15 |
 | C27 COUNT型 | `21.2:SR67` | 適用範囲と根拠不足。`plan.c` の operand/context 型解決。ID085 と SR67 の適用範囲を裸/括弧付き NULL・typed NULL・ALL/DISTINCT・位置別に確定して照合。 | C15、C24 |
-| C28 生成名 | `21.3:SR22` `21.3:SR23` | 根拠不足。生成候補/正準化・予約語と公開名の占有、producer slot→`resolvedSlots`→role schedule→scope/collision の実 C 接続。別担当の文書候補 `14b9b1ee0932f034b609fb4d1354a5bdd9e58abd` は path 位置 trace と、`bind_edge` が既存 named edge の either-direction で orientation 不在時に追加する**位置 ordinal ではない**匿名 binding を区別する。当該候補は本ブランチ未統合。実 collector→`GenerationInput.jobs`/`resolvedSlots`、NULL 名 binding と `InternalRole.anonymous` の1対1、alternative コピーの producer 対応、scope/namespace/寿命、整数/rendering、collision list 完全性は未証明。既存 Lean 定理は任意 rows が前提。匿名 path slot event の接続は別担当の範囲で重複しない。 | C16。別担当のイベント接続、残る独立した名前/衝突条件 |
+| C28 生成名 | `21.3:SR22` `21.3:SR23` | 根拠不足。生成候補/正準化・予約語と公開名の占有、producer slot→`resolvedSlots`→role schedule→scope/collision の実 C 接続。採用済み文書 `formal/README.md` は path 位置 trace と、`bind_edge` が既存 named edge の either-direction で orientation 不在時に追加する**位置 ordinal ではない**匿名 binding を区別する。実 collector→`GenerationInput.jobs`/`resolvedSlots`、NULL 名 binding と `InternalRole.anonymous` の1対1、alternative コピーの producer 対応、scope/namespace/寿命、整数/rendering、collision list 完全性は未証明。既存 Lean 定理は任意 rows が前提。匿名 path slot event の接続は別担当の範囲で重複しない。 | C16。別担当のイベント接続、残る独立した名前/衝突条件 |
 | C29 値の同一性 | `22.11:GR2` `22.12:GR2` | 根拠不足。`plan.c` の投影・値 transfer と比較/DISTINCT。GR2(22.11) は composite transfer・projected JSON の numeric family の identity 保持、GR2(22.12) は一般 dynamic layout/constructed comparison の適格性・例外順・同値代表を別々に閉じる。 | C2、C8、C19、C21 |
 | C30 型関係 | `22.13:SR2` `22.18:SR2` `22.19:SR4` `22.20:SR5` `22.20:SR6` | 規格解釈と根拠不足。`types.c`、`static_type_summary.h:summarize_static_types`、`plan.c` の型解決。§22.13 と最初の MATCH、動的枝の異なる正確数宣言尺度と §20.7/§18.9 の適用を先に確定し、共通型/代入可能性・component・cycle・冪等性と全必須 caller を照合。任意機能側の規則を無条件に必須扱いしない。 | C8、C9、C13 |
 | C31 診断 | `23.1:22003` `23.1:22G03` `23.1:22G04` `23.1:42000` | 根拠不足。`plan.c`/`property.c` の失敗点→`status.c`/request context→SQL/client。必須の変換・比較・代入・join・host 委譲ごとに到達条件、code/detail、優先順位を対応付ける。optional の scalar-term ORDER BY や NaN だけの再現は必須不適合に数えない。 | C4、C9、C10、C20、C21、C25 |
@@ -72,10 +103,9 @@ P1 判定には C32 の両包括主張と対象構成の C33 を含む全必須�
 C8/C14 の必須 constructor→site→consumer 対応、C31 の必須到達診断の発生点→配送接続。
 ただし C16 の次の未訪問 production と親 site の**具体的IDは未特定**であり、
 先に補正 XML・台帳・既存 parser 接続を対応付けて選定する。未特定のまま実装修正に着手しない。
-具体的な次の接続候補は C31 の `23.1:22003` で、`parse.c:numeric_literal`
-の範囲外分岐 → `parse_error` の SQLSTATE/detail → client assertion を既存証拠と対応付ける。
-この分岐を既存の client assertion が直接覆うか、必須プロファイルで到達するかは未確認。
-必要情報が揃った必須不適合や修正箇所としてはまだ選べない。C8/C14 でも具体的な
+表作成時に候補とした C31 の `numeric_literal` 範囲外分岐は、上記のとおり
+非適合 source に対する実装選択と判明し、発生点から client までの回帰を追加した。
+他の必須到達診断は引き続き未完。C8/C14 でも具体的な
 切断 caller と公開 site の組は未特定であり、先に共通対応表を埋める。
 各群は不明な caller・規則条件を明記して完了判定まで追う。C28 の匿名 path slot は別担当へ委譲済み。
 C3/C20/C30 の MATCH 比較・異尺度、C26 の NULL 長、C27 の ID085 適用範囲、
