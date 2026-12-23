@@ -70,6 +70,31 @@ ROLLBACK;
 CREATE FUNCTION pg_temp.check_catalog_types(text) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_catalog_types' LANGUAGE C STRICT;
 
+CREATE FUNCTION pg_temp.directory_syntax(text) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_catalog_syntax' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.directory_tokens(text, boolean) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_literal_tokens' LANGUAGE C STRICT;
+CREATE TEMP TABLE directory_evidence (
+    source text PRIMARY KEY, parser_state text, parser_message text, parser_ast text,
+    public_state text, public_message text, tokens text
+);
+CREATE FUNCTION pg_temp.record_directory_evidence(source text, public_state text, public_message text)
+RETURNS void LANGUAGE plpgsql AS $record_directory$
+DECLARE
+    shape text;
+    state text := '00000';
+    message text := '';
+BEGIN
+    BEGIN
+        shape := pg_temp.directory_syntax(source);
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE, message=MESSAGE_TEXT;
+    END;
+    ASSERT state=public_state AND message=public_message, source;
+    INSERT INTO directory_evidence VALUES
+        (source,state,message,shape,public_state,public_message,pg_temp.directory_tokens(source,true));
+END $record_directory$;
+
 -- §12.4 SR 1–6, GR 2, 8, 9a, 11b, 12 and §12.5 SR 1–5, GR 2–4.
 -- Exercise each open graph spelling with every parent of a single root.
 DO $catalog_open$
@@ -159,13 +184,16 @@ BEGIN
             RAISE EXCEPTION 'accepted a non-schema parent in %', definition;
         EXCEPTION WHEN SQLSTATE '42000' THEN
             ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_open_probe');
+            PERFORM pg_temp.record_directory_evidence('CREATE GRAPH ' || definition || ' ANY',SQLSTATE,SQLERRM);
         END;
     END LOOP;
     -- The root is already a slash. Predefined names take one extra slash.
     PERFORM gql.request('CREATE GRAPH / /* gap */ ddl_open_probe ANY');
     ASSERT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_open_probe');
+    PERFORM pg_temp.record_directory_evidence('CREATE GRAPH / /* gap */ ddl_open_probe ANY','00000','');
     PERFORM gql.request('DROP GRAPH . /* gap */ / ddl_open_probe');
     ASSERT NOT EXISTS (SELECT FROM gql.graphs WHERE graph_name = 'ddl_open_probe');
+    PERFORM pg_temp.record_directory_evidence('DROP GRAPH . /* gap */ / ddl_open_probe','00000','');
     PERFORM gql.request('SESSION CLOSE');
 END $catalog_open$;
 DROP FUNCTION pg_temp.check_catalog_types(text);
@@ -314,6 +342,7 @@ BEGIN
             RAISE EXCEPTION 'used SQL storage as a directory in %',stmt;
         EXCEPTION WHEN SQLSTATE '42000' THEN
             ASSERT SQLERRM = 'GQL graph parent must identify the catalog root schema', SQLERRM;
+            PERFORM pg_temp.record_directory_evidence(stmt,SQLSTATE,SQLERRM);
         END;
     END LOOP;
     FOR stmt IN VALUES ('CREATE GRAPH ../dir_host/s/dir_child ANY'), ('DROP GRAPH ../../dir_host/s/dir_graph')
@@ -323,6 +352,7 @@ BEGIN
             RAISE EXCEPTION 'ascended from the root in %',stmt;
         EXCEPTION WHEN SQLSTATE '42000' THEN
             ASSERT SQLERRM = 'GQL directory path climbs above the catalog root',SQLERRM;
+            PERFORM pg_temp.record_directory_evidence(stmt,SQLSTATE,SQLERRM);
         END;
     END LOOP;
     ASSERT 'dir_graph._graph'::regclass::oid = original AND to_regnamespace('dir_child') IS NULL;
@@ -375,7 +405,15 @@ BEGIN
     ASSERT to_regnamespace('dir_graph') IS NULL AND to_regnamespace('dir_host') IS NOT NULL;
     PERFORM gql.request('SESSION CLOSE');
 END $close_directory$;
+\if :{?directory_evidence}
+COPY (SELECT * FROM directory_evidence ORDER BY source)
+    TO :'directory_evidence' WITH CSV HEADER;
+\endif
 ROLLBACK;
+DROP FUNCTION pg_temp.record_directory_evidence(text,text,text);
+DROP FUNCTION pg_temp.directory_syntax(text);
+DROP FUNCTION pg_temp.directory_tokens(text,boolean);
+DROP TABLE directory_evidence;
 
 -- §4.3.1, §4.3.5 and §4.4.4. Reservations and endpoints belong to one
 -- graph. Neither graph names nor local element numbers are identities.

@@ -189,7 +189,9 @@ class InventoryTests(unittest.TestCase):
             '<BNFdef name="reserved word"><rhs><alt><kw>RETURN</kw></alt><alt><kw>AS</kw></alt></rhs></BNFdef>'
             '<BNFdef name="regular identifier"><rhs><seeTheRules/></rhs></BNFdef>'
             '<BNFdef name="delimiter token"><rhs><alt><BNF name="character string literal"/></alt>'
-            '<alt><terminalsymbol>&lt;=</terminalsymbol></alt></rhs></BNFdef>'
+            '<alt><terminalsymbol>&lt;=</terminalsymbol></alt>'
+            '<alt><terminalsymbol>..</terminalsymbol></alt>'
+            '<alt><terminalsymbol>.</terminalsymbol></alt></rhs></BNFdef>'
             '<BNFdef name="character string literal"><rhs><BNF name="quote"/>'
             '<opt><BNF name="character representation"/><repeat/></opt><BNF name="quote"/></rhs></BNFdef>'
             '<BNFdef name="quote"><rhs><terminalsymbol>\'</terminalsymbol></rhs></BNFdef>'
@@ -229,6 +231,28 @@ class InventoryTests(unittest.TestCase):
             audit.check("RETURN x<=x", comparison.replace("less-equal:", "greater-equal:"))
         with self.assertRaisesRegex(ValueError, "outside the bounded"):
             audit.source("RETURN '\u03a9' AS x")
+        parent = ("word:0:0:6:52455455524e:52455455524e "
+                  "double-period:6:7:9:2e2e:- word:9:10:11:78:78 end:11:11:11::-")
+        audit.check("RETURN .. x", parent)
+        with self.assertRaisesRegex(ValueError, "occurrence disagrees"):
+            audit.check("RETURN .. x", parent.replace("double-period:6:7:9:2e2e:-",
+                                                     "ascii-2e:6:7:8:2e:- ascii-2e:8:8:9:2e:-"))
+
+    def test_directory_fixture_extraction_is_strict(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        extract = indexer["directory_cases"]
+        sql = (iso.ROOT / "test/sql/query_graph_ddl.sql").read_text()
+        cases = extract(sql)
+        self.assertEqual(len(cases), 22)
+        self.assertEqual(sum(accepted for _, accepted in cases), 2)
+        self.assertTrue(all(source.startswith(("CREATE GRAPH ", "DROP GRAPH ")) for source, _ in cases))
+        for damaged in (sql.replace("END $directory_boundary$;", "", 1),
+                        sql.replace("('CREATE GRAPH /dir_host/s/dir_child ANY')",
+                                    "('CREATE GRAPH /dir_host/s/dir_child ANY'), junk", 1),
+                        sql.replace("gql.request('DROP GRAPH . /* gap */ / ddl_open_probe')",
+                                    "gql.request('DROP GRAPH ./other')", 1)):
+            with self.subTest(damaged=damaged != sql), self.assertRaises(ValueError):
+                extract(damaged)
 
     def test_token_boundary_fixture_is_strict(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))

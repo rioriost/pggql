@@ -391,6 +391,87 @@ Neither a missing export nor a duplicated/foreign source is accepted.
 Token evidence does not establish profile admissibility of its enclosing
 program; syntactically rejected inputs can still contain valid tokens.
 
+### Root-only directory and object-parent evidence
+
+The directory group is not seven unimplemented parser productions. Its
+existing required classification includes rejection obligations under
+IL020=0 and GC04. `check_directory_evidence` separately reuses 22 existing
+`query_graph_ddl` inputs: the 14 rejected catalog-parent spellings, six
+`directory_boundary` requests and two root controls. No program is added to
+the 298-input corpus, and the 78 missing IDs there remain 78.
+
+| ID | Direct parent and applicability | Observed boundary and limit |
+| --- | --- | --- |
+| 294 | 290 is required; 291 is excluded GC01 schema management | Named absolute schemas fail §17.1 SR5 at IL020=0, including zero/one/multiple directory steps |
+| 295 | Required 292, with the Cor.1 parent-step correction | One/repeated ascents fail §17.1 SR6 before any §22.9 start directory exists |
+| 296 | Required 294/295 | Selected written directory repetitions derive from XML; rejection does not supply a successful traversal |
+| 606 | Required 306 | Object-name chains cannot provide the schema parent required by GC04 CREATE/DROP; this schema-kind condition is not merely IL020 |
+| 608 | Required 296 | Directory identifier syntax can derive, but the root has no directory dictionaries |
+| 609 | Required 290/292; excluded 291 is also a parent | A nonempty identifier cannot name the sole empty-named root schema |
+| 728 | Required 295 and lexical 721 | Real C `double-period` tokens have two-byte spans; this does not make other range/path features mandatory |
+
+The BNF/program derivation, profile rejection and actual C behavior stay
+separate. Nineteen sources derive with open CREATE/DROP selected and optional
+graph-type/source routes disabled. They comprise seven absolute-path rejects,
+three corrected relative-path rejects, three object-chain rejects, four
+§17.6 SR1 separator/prose rejects and two accepted root controls. The other
+three rejected sources have no complete program derivation and are not
+counted as directory-production witnesses. In particular, a BNF option can
+permit a missing or doubled slash even though §17.6 SR1 disallows it.
+Existing tracked scope/decision records supply these prose conditions; the
+public BNF alone does not reproduce or prove the prose.
+
+The real request supplies the public exception and message. A regression-only
+call to `parse_graph_ddls(..., request_syntax=true)` independently records
+parser success/AST or exception; the existing detailed token collector
+checks each source spelling, decoded value and byte span, including `..`
+and comment-separated controls. `00000` in this CSV denotes successful
+PostgreSQL function completion, **not** the GQL omitted-result completion
+diagnostic. Public controls also assert graph presence/absence. For required
+absolute/relative/object-parent failures, the checker verifies the expected
+diagnostic; the fixture also asserts unchanged public graph/storage state.
+
+Rejected requests have no C AST: the parser deliberately stops at an
+impossible parent. The full-source XML/token derivation does not establish
+that C traverses or resolves every rejected suffix. The selected object-chain
+witnesses have missing first objects; existing `private_type_targets` tests
+existing graph/type parents separately. Optional USE inputs in
+`root_components` are not borrowed as mandatory GC04 evidence. §22.9's
+directory traversal remains unreachable/excluded under this configuration,
+and Unicode identifier classes, arbitrary path combinations and a nonzero
+directory-depth implementation remain outside this bridge.
+
+The report emits the exact source, complete-derivation decision, selected
+seven-ID XML sites, direct parent scopes, profile condition, parser/public
+states and messages. Duplicate/missing/foreign sources, altered token
+boundaries, wrong states or graph ASTs and wrong profile diagnostics fail
+the check. The fixed 230/119 classification still has the same ID partition;
+its directory condition and parser anchors now distinguish IL020 from object kind.
+Neither it nor the separate token-occurrence metric is rescored, and §5.2
+remains partial.
+
+```sh
+psql -Xq -v ON_ERROR_STOP=1 -v directory_evidence="$work/directory18.csv" \
+    -f test/sql/query_graph_ddl.sql
+# Repeat in another disposable PG19 database, writing directory19.csv.
+python3 -B - "$work" <<'PY'
+import sys
+from pathlib import Path
+import xml.etree.ElementTree as ET
+sys.path.insert(0, "test/conformance")
+import index
+work = Path(sys.argv[1])
+index.check_directory_evidence(
+    ET.parse(work / "original.bnf.xml").getroot(),
+    [work / "directory18.csv", work / "directory19.csv"],
+    work / "directory-report.csv")
+PY
+```
+
+Use the official BNF download/hash check below. A full local index invocation
+also accepts repeated `--directory-evidence` options and a `--directory-report`.
+These limited commands need no PDF and do not claim a fresh prose/index audit.
+
 | Fixed baseline group | IDs | Still without an XML derivation |
 | --- | --- | --- |
 | Open catalog | 11 | None |

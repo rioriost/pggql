@@ -570,7 +570,7 @@ def corpus_words(source):
     parameter = rf'\$(?:{double_quoted}|{accent_quoted})'
     return list(re.finditer(
         rf"{parameter}|{scientific}|[A-Za-z_0-9]+|{single_quoted}|{double_quoted}|{accent_quoted}"
-        r"|<-\[|\]->|-\[|\]-|<=|>=|<>|\|\||::|[\[\]()+*/,{}:.=&|!<>-]", source))
+        r"|<-\[|\]->|-\[|\]-|<=|>=|<>|\|\||::|\.\.|[\[\]()+*/,{}:.=&|!<>-]", source))
 
 
 def quoted_lexical_rules(rules, characters=ascii_letters + " _0123456789"):
@@ -714,7 +714,7 @@ class TokenOccurrenceAudit:
     scientific = r"(?:[0-9][0-9_]*(?:\.[0-9_]*)?|\.[0-9_]*)[Ee][+-]?[A-Za-z_0-9]*"
     quoted = r"""'(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"|`(?:``|\\.|[^`\\])*`"""
     word = re.compile(rf"\$(?:{quoted})|{scientific}|[A-Za-z_0-9]+|{quoted}"
-                      r"|<-\[|\]->|-\[|\]-|<=|>=|<>|\|\||::|[\[\]()+*/,{}:.=&|!<>-]", re.S)
+                      r"|<-\[|\]->|-\[|\]-|<=|>=|<>|\|\||::|\.\.|[\[\]()+*/,{}:.=&|!<>-]", re.S)
     gap = re.compile(r"(?:[ \t\r\n]+|/\*.*?\*/)*", re.S)
 
     def __init__(self, grammar):
@@ -823,7 +823,7 @@ class TokenOccurrenceAudit:
             start, end = offsets[match.start()], offsets[match.end()]
             if kind == "punctuation":
                 named = {"<>": "not-equal", "<=": "less-equal", ">=": "greater-equal",
-                         "||": "concat", "::": "typed", "<-[": "left-arrow-bracket",
+                         "||": "concat", "::": "typed", "..": "double-period", "<-[": "left-arrow-bracket",
                          "]->": "bracket-right-arrow", "-[": "minus-bracket", "]-": "bracket-minus"}
                 kind = named[word] if word in named else f"ascii-{ord(word):02x}"
             if match.start() != before:
@@ -864,6 +864,143 @@ def check_token_occurrences(grammar, paths, report=None):
                     out.writerow((corpus, source, "", "rejected-unobserved", "", "", "", "", "", ""))
                 for occurrence, row in enumerate(rows, 1):
                     out.writerow((corpus, source, occurrence, *row))
+
+
+def directory_cases(sql):
+    """Reuse the existing GC04 rejects and root controls, not optional USE inputs."""
+    def block(label):
+        opening, closing = f"DO ${label}$", f"END ${label}$;"
+        if sql.count(opening) != 1 or sql.count(closing) != 1:
+            raise ValueError(f"missing or duplicate {label} block")
+        return sql.split(opening)[1].split(closing)[0]
+
+    def strings(values, count):
+        pattern = r"\('((?:''|[^'])*)'\)"
+        found = re.findall(pattern, values)
+        if len(found) != count or re.sub(r"[\s,]", "", re.sub(pattern, "", values)):
+            raise ValueError("unrecognized directory VALUES fixture")
+        return [value.replace("''", "'") for value in found]
+
+    catalog = block("catalog_open")
+    values = re.findall(r"FOR definition IN VALUES\s+(.*?)\s+LOOP", catalog, re.S)
+    if len(values) != 1:
+        raise ValueError("missing or duplicate catalog directory fixture")
+    cases = [(f"CREATE GRAPH {path} ANY", False) for path in strings(values[0], 14)]
+    values = re.findall(r"FOR stmt IN VALUES\s+(.*?)\s+LOOP", block("directory_boundary"), re.S)
+    if len(values) != 2:
+        raise ValueError("missing or duplicate directory boundary fixture")
+    for rows, count in zip(values, (4, 2)):
+        cases.extend((source, False) for source in strings(rows, count))
+    controls = re.findall(r"PERFORM pg_temp.record_directory_evidence\('([^']+)','00000',''\);", catalog)
+    if len(controls) != 2 or any(catalog.count(f"gql.request('{source}')") != 1 for source in controls):
+        raise ValueError("missing or unexecuted directory root control")
+    cases.extend((source, True) for source in controls)
+    if len({source for source, _ in cases}) != 22:
+        raise ValueError("duplicate directory source")
+    return cases
+
+
+DIRECTORY_IDS = {294, 295, 296, 606, 608, 609, 728}
+
+
+def directory_profile(grammar):
+    """Retain required/excluded parent scopes, without inferring branch admissibility."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools import iso_coverage as coverage
+    classified = coverage.index()
+    coverage.evidence(classified)
+    rules = {int(key.split(":BNF")[1]): rule for key, rule in classified.items() if ":BNF" in key}
+    corrected = corrected_grammar(grammar)
+    definitions = {d.attrib["name"]: i for i, d in enumerate(corrected, 1)}
+    if {n for n in DIRECTORY_IDS if rules[n].scope == "required"} != DIRECTORY_IDS:
+        raise ValueError("directory required profile changed")
+    parents = defaultdict(set)
+    for definition in corrected:
+        parent = definitions[definition.attrib["name"]]
+        for reference in definition.iter("BNF"):
+            child = definitions[reference.attrib["name"]]
+            if child in DIRECTORY_IDS:
+                parents[child].add(f"{parent}:{rules[parent].scope}")
+    return parents
+
+
+def check_directory_evidence(grammar, paths, report=None):
+    """Separate whole-source grammar from root-profile rejection and actual parsing."""
+    sql = (Path(__file__).resolve().parents[1] / "sql/query_graph_ddl.sql").read_text()
+    cases = dict(directory_cases(sql))
+    parents = directory_profile(grammar)
+    tokens = TokenOccurrenceAudit(grammar)
+    rules = productions(grammar)
+    rules["of graph type"] = []
+    rules["graph source"] = []
+    checked = {}
+    if not paths:
+        raise ValueError("directory audit requires actual C and public evidence")
+    for path in paths:
+        with Path(path).open() as stream:
+            rows = list(csv.DictReader(stream))
+        keyed = {row["source"]: row for row in rows}
+        if len(rows) != len(keyed) or keyed.keys() != cases.keys():
+            raise ValueError("incomplete, duplicate or foreign directory evidence")
+        for source, row in keyed.items():
+            if source not in checked:
+                _, lexical = tokens.check(source, row["tokens"])
+                normalized = " ".join(bytes.fromhex(r[3]).decode("utf-8") for r in lexical if r[-1])
+                selected = dict(rules)
+                selected["primitive catalog-modifying statement"] = [
+                    ("create graph statement" if source.startswith("CREATE") else "drop graph statement",)]
+                audit = XmlDerivationAudit(corrected_grammar(grammar))
+                audit.witness = "directory"
+                tree, _ = derive_corpus_program(selected, normalized, audit)
+                if cases[source] and tree is None:
+                    raise ValueError(f"directory root control has no XML derivation: {source!r}")
+                visits = {n for n, _, op, _ in audit.hits if op == "production"} if tree else set()
+                target = visits & DIRECTORY_IDS
+                spans = derivation_spans(tree, normalized) if tree else {}
+
+                def invalid_separator(node):
+                    if node.symbol == "catalog object parent reference" and tuple(spans[id(node)]) in (
+                            (".",), ("HOME_SCHEMA",), ("CURRENT_SCHEMA",), ("/", "/")):
+                        return True
+                    return any(invalid_separator(child) for child in node.children)
+
+                separator_error = tree is not None and invalid_separator(tree)
+                if cases[source] and (target or separator_error):
+                    raise ValueError("directory root control has a non-root or malformed parent")
+                condition = ("root-control" if cases[source] else
+                             "malformed-program" if tree is None else
+                             "17.1:SR6/IL020=0" if 295 in target else
+                             "17.1:SR5/IL020=0" if target & {294, 609} else
+                             "12.4:SR3/12.5:SR2/17.6" if 606 in target else
+                             "17.6:SR1/separator-prose" if separator_error else "")
+                if not condition:
+                    raise ValueError(f"directory source lacks a classified rejection condition: {source!r}")
+                shape = catalog_shape(selected, tree, normalized)[0] if cases[source] else ""
+                checked[source] = (tree is not None, target, condition, shape, audit, row["tokens"])
+            derived, target, condition, shape, audit, trace = checked[source]
+            state = "00000" if cases[source] else "42000"
+            if (row["tokens"] != trace or row["parser_state"] != state or row["public_state"] != state or
+                    row["parser_message"] != row["public_message"] or row["parser_ast"] != shape):
+                raise ValueError(f"directory parser/public/token evidence disagrees for {source!r}")
+            message = {"17.1:SR6/IL020=0": "GQL directory path climbs above the catalog root",
+                       "17.1:SR5/IL020=0": "GQL graph parent must identify the catalog root schema",
+                       "12.4:SR3/12.5:SR2/17.6": "GQL graph parent must identify the catalog root schema"}
+            if condition in message and row["public_message"] != message[condition]:
+                raise ValueError(f"directory profile diagnostic disagrees for {source!r}")
+    if set().union(*(row[1] for row in checked.values())) != DIRECTORY_IDS:
+        raise ValueError("existing directory witnesses omit a selected production")
+    if report is not None:
+        with Path(report).open("w") as stream:
+            out = csv.writer(stream, lineterminator="\n")
+            out.writerow(("source", "xml_derived", "required_ids", "parent_scopes", "condition",
+                          "parser_state", "public_state", "message", "xml_sites"))
+            for source, (derived, target, condition, _, audit, _) in sorted(checked.items()):
+                row = keyed[source]
+                sites = " ".join(f"{n}:{route}:{op}:{outcome}" for n, route, op, outcome in sorted(audit.hits)
+                                 if derived and n in DIRECTORY_IDS)
+                out.writerow((source, derived, " ".join(map(str, sorted(target))),
+                              " ".join(f"{n}<-{p}" for n in sorted(target) for p in sorted(parents[n])),
+                              condition, row["parser_state"], row["public_state"], row["public_message"], sites))
 
 
 def token_derivation(rules, start_symbol, tokens):
@@ -1424,7 +1561,8 @@ def check_corrections(rules):
 
 
 def check_derivations(grammar, report=None, runtime=(), required_site_report=None,
-                      syntax_group_report=None, cases=None, token_runtime=(), token_occurrence_report=None):
+                      syntax_group_report=None, cases=None, token_runtime=(), token_occurrence_report=None,
+                      directory_runtime=(), directory_report=None):
     """Check the expected decisions in the actual SQL corpus against the XML."""
     sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
     cases = list(corpus_cases(sql)) if cases is None else list(cases)
@@ -1538,6 +1676,8 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
         write_syntax_group_report(syntax_group_report, audit, bool(runtime))
     if token_runtime or token_occurrence_report is not None:
         check_token_occurrences(grammar, token_runtime, token_occurrence_report)
+    if directory_runtime or directory_report is not None:
+        check_directory_evidence(grammar, directory_runtime, directory_report)
 
 
 def check_c16_expression_catalog_sites(audit, groups):
@@ -1843,7 +1983,7 @@ def check_descriptions(conditions):
 
 
 def inventory(pdf, annex, report=None, runtime=(), required_site_report=None, syntax_group_report=None,
-              token_runtime=(), token_occurrence_report=None):
+              token_runtime=(), token_occurrence_report=None, directory_runtime=(), directory_report=None):
     text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], text=True)
     toc = text.split("Annex A (informative)", 1)[0]
     toc = toc[re.search(r"^1\s+Scope\.", toc, re.M).start():]
@@ -1896,7 +2036,8 @@ def inventory(pdf, annex, report=None, runtime=(), required_site_report=None, sy
     check_keywords(grammar)
     check_arities(grammar)
     check_derivations(grammar, report, runtime, required_site_report, syntax_group_report,
-                      token_runtime=token_runtime, token_occurrence_report=token_occurrence_report)
+                      token_runtime=token_runtime, token_occurrence_report=token_occurrence_report,
+                      directory_runtime=directory_runtime, directory_report=directory_report)
     conditions = ET.parse(annex / "ISO_IEC_39075(en)-conditions.xml").getroot()
     check_descriptions(conditions)
     codes = [node.attrib["code"] + code for node in conditions
@@ -1968,9 +2109,14 @@ if __name__ == '__main__':
                         help="check actual per-occurrence C token evidence (repeat per server)")
     parser.add_argument("--token-occurrence-report", type=Path,
                         help="write separately checked token occurrences, not production coverage")
+    parser.add_argument("--directory-evidence", type=Path, action="append", default=[],
+                        help="check actual root-profile parser/public/token evidence (repeat per server)")
+    parser.add_argument("--directory-report", type=Path,
+                        help="write constrained directory evidence without changing the program corpus")
     args = parser.parse_args()
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["section", "productions", "lists", "syntax", "general", "restrictions", "conditions", "choices"])
     out.writerows(inventory(args.pdf, args.annex, args.derivation_report, args.runtime_evidence,
                             args.required_site_report, args.syntax_group_report,
-                            args.token_evidence, args.token_occurrence_report))
+                            args.token_evidence, args.token_occurrence_report,
+                            args.directory_evidence, args.directory_report))

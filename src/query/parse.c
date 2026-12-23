@@ -1100,6 +1100,7 @@ pg_gql_test_literal_tokens(PG_FUNCTION_ARGS)
 			case TOKEN_GREATER_EQUAL:
 			case TOKEN_CONCAT:
 			case TOKEN_TYPED:
+			case TOKEN_DOUBLE_PERIOD:
 			case TOKEN_LEFT_ARROW_BRACKET:
 			case TOKEN_BRACKET_RIGHT_ARROW:
 			case TOKEN_MINUS_BRACKET:
@@ -1126,6 +1127,7 @@ pg_gql_test_literal_tokens(PG_FUNCTION_ARGS)
 					case TOKEN_GREATER_EQUAL: kind = "greater-equal"; break;
 					case TOKEN_CONCAT: kind = "concat"; break;
 					case TOKEN_TYPED: kind = "typed"; break;
+					case TOKEN_DOUBLE_PERIOD: kind = "double-period"; break;
 					case TOKEN_LEFT_ARROW_BRACKET: kind = "left-arrow-bracket"; break;
 					case TOKEN_BRACKET_RIGHT_ARROW: kind = "bracket-right-arrow"; break;
 					case TOKEN_MINUS_BRACKET: kind = "minus-bracket"; break;

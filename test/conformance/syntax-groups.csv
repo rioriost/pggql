@@ -1,7 +1,7 @@
 group,productions,parser,condition
 catalog-open,54 55 56 59 60 64 298 360 610 611 725,parse_graph_ddls/parse_create_graph/parse_graph_name,Written open-graph create/drop and type-marker choices; no graph source or named constraint type
 catalog-root,289 290 292 293 306,parse_root_catalog_parent,Only root and predefined-root spellings are available with IL020=0; other alternatives remain constrained
-catalog-directory,294 295 296 606 608 609 728,parse_root_catalog_parent,Directory steps and non-root schema/object chains cannot identify an available parent with IL020=0; grammar derivability is not catalog validity
+catalog-directory,294 295 296 606 608 609 728,parse_root_catalog_parent/parse_graph_name,Non-root schema/directory paths fail under IL020=0; object parents fail GC04 schema-kind requirements; required rejection evidence is separate from accepted program derivations
 catalog-generated,301 612,parse_graph_type_name,Required for the implicit open-graph type name; explicit named graph types require excluded features and the implicit construction is not written syntax
 type-descriptors,359 361 362 363 368 369 370 371 373 377,parse_bounded_type,Required property-type semantics do not make explicit CAST/declaration/type-predicate parents mandatory; GA05/GA06 and other optional parent contexts stay separate
 reference-context,234 445 449,parse_scalar_expr,CASE element operand and typed node/edge results establish selected reference contexts; other predicates and implicit YIELD are separate consumers
