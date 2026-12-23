@@ -5378,6 +5378,38 @@ check_case_substring_length_nullability(void)
 	VERIFY(!isnull && DatumGetBool(result));
 }
 
+/* A scalar function on a unit MIN or MAX sees the same declaration
+ * as a direct projection of that extremum (§§20.9 SR8, 20.24 SR2–3). */
+static void
+check_string_unit_extrema(void)
+{
+	static const char source[] =
+		"RETURN MIN('ab') AS d, UPPER(MIN('ab')) AS f, UPPER('ab') AS p,"
+		" TRIM(MAX(' ab ')) AS t, MAX(NULLIF('x','x')) AS n,"
+		" NORMALIZE(MAX(NULLIF('x','x'))) AS z";
+	static const char sql[] =
+		"SELECT d = 'ab' AND f = 'AB' AND f = p AND t = d AND n IS NULL AND z IS NULL"
+		" FROM gql.request($1) r(d text,f text,p text,t text,n text,z text)";
+	GqlQuery   *query = working_query(source);
+	const GqlValueType *plain = checked_result_field(query, "p", GQL_TYPED_STRING, false, -1);
+	const GqlValueType *nullable = checked_result_field(query, "n", GQL_TYPED_STRING, true, -1);
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(source);
+	bool		isnull;
+	Datum		result;
+
+	VERIFY(!gql_type_precedence(plain, checked_result_field(query, "d", GQL_TYPED_STRING, false, -1)));
+	VERIFY(!gql_type_precedence(plain, checked_result_field(query, "f", GQL_TYPED_STRING, false, -1)));
+	VERIFY(!gql_type_precedence(plain, checked_result_field(query, "t", GQL_TYPED_STRING, false, -1)));
+	VERIFY(!gql_type_precedence(nullable, checked_result_field(query, "z", GQL_TYPED_STRING, true, -1)));
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1)", 1, &argtype, &argument,
+							 NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_result_sites);
 
 Datum
@@ -5400,6 +5432,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_approximate_type_names();
 	check_substring_length_nullability();
 	check_case_substring_length_nullability();
+	check_string_unit_extrema();
 	check_exact_choice_product_scales();
 	check_parameter_sites();
 	check_replayed_arithmetic_context();

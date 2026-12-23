@@ -6046,14 +6046,14 @@ expression_descriptor(const GqlScalarExpr *expr)
 		return gql_projection_site_type(expr->reference, NULL, false);
 	}
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->unit_extremum &&
-		supported_numeric_type(expr->reference->type) &&
+		(supported_numeric_type(expr->reference->type) || expr->reference->type == TEXTOID) &&
 		expr->reference->operand->kind == GQL_EXPR_COMPOUND)
 	{
 		/* §20.9 SR 8 c). A unit MIN/MAX selects its only operand.
-		 * Preserve this declaration inside a numeric factor too. */
+		 * Preserve its numeric or string declaration inside a scalar expression. */
 		GqlValueType *type = gql_projection_site_type(expr->reference->operand, NULL, false);
 
-		if (gql_is_numeric_family(type->family))
+		if (gql_is_numeric_family(type->family) || type->family == GQL_TYPED_STRING)
 			return type;
 	}
 	if (scalar_is_open_value(expr))
