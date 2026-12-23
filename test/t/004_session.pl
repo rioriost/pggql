@@ -473,5 +473,36 @@ my @key_warnings = ($keys_err =~ /\bWARNING:\s+01G11\b/g);
 is(scalar @key_warnings, 3400, 'each of 1700 key occurrences eliminates one NULL per row')
     or diag(substr($keys_err, 0, 200));
 
+my ($count_rc, $count_out, $count_err) = $node->psql('postgres', $owner . q{
+    SELECT gql.request('CREATE GRAPH wide_count_status ANY');
+    SELECT gql.request('SESSION SET GRAPH wide_count_status');
+    SELECT gql.request('INSERT (:One),(:Many),(:Many)');
+    SET client_min_messages = warning;
+    \set VERBOSITY verbose
+    DO $$
+    DECLARE
+        p text := '((1/3)'||repeat('*(1/3)',16)||')';
+        label text;
+        quantifier text;
+        q text;
+    BEGIN
+        FOREACH label IN ARRAY ARRAY['One','Many','Empty'] LOOP
+            q := 'MATCH (:'||label||') RETURN COUNT(NULLIF('||p||','||p||')) AS v';
+            PERFORM FROM gql.request(q) AS t(v bigint);
+            FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                q := 'MATCH (:'||label||') RETURN COUNT('||quantifier||'('||p||'*NULL)) AS v';
+                PERFORM FROM gql.request(q) AS t(v bigint);
+            END LOOP;
+        END LOOP;
+    END $$;
+});
+is($count_rc, 0, 'wide unit COUNT null elimination succeeds') or diag($count_err);
+my @count_warnings = ($count_err =~ /WARNING:\s+01G11: null value eliminated in GQL set function/g);
+my @count_details = ($count_err =~ /DETAIL:\s+Status: warn: null value eliminated in set function/g);
+is(scalar @count_warnings, 12, 'each NULL operand emits one warning per binding')
+    or diag($count_err);
+is(scalar @count_details, 12, 'each NULL warning retains its request detail')
+    or diag($count_err);
+
 $node->stop;
 done_testing();

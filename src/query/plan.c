@@ -191,6 +191,9 @@ static void emit_select_input_scalar(StringInfo sql, GqlQuery *query, GqlQueryPl
 static void emit_row_scalar(StringInfo sql, const GqlExpr *expr, const char *input);
 static void emit_numbered_row_scalar(StringInfo sql, const GqlExpr *expr, const char *input,
 									 const char *table_row);
+static bool can_emit_unit_wide_count(const GqlExpr *expr, const char *table_row);
+static void emit_unit_wide_count(StringInfo sql, const GqlExpr *expr, const char *input,
+								 const char *table_row);
 static void emit_bound_boolean_predicate(StringInfo sql, GqlQuery *query,
 										GqlQueryPlan *plan, const GqlScalarExpr *scalar,
 										const GqlPackedProgramSource *packed);
@@ -24059,7 +24062,8 @@ emit_image_group_key(StringInfo sql, const GqlExpr *expr, const char *value)
 
 static void
 emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
-					const GqlExpr *expr, bool raw, bool unit, bool warn_null)
+					const GqlExpr *expr, bool raw, bool unit, bool warn_null,
+					bool wide_unit_count)
 {
 	const GqlExpr *source = gql_projection_input(expr);
 	const GqlValueType *field = NULL;
@@ -24113,8 +24117,12 @@ emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
 		 * arithmetic or CASE introduces its own scalar subquery. */
 		if (anchor)
 			appendStringInfo(sql, "CASE WHEN pg_catalog.num_nulls(%s) OPERATOR(pg_catalog.>=) 0 THEN ", input);
-		emit_numbered_row_scalar(sql, source, input,
+		if (wide_unit_count)
+			emit_unit_wide_count(sql, source, input,
 								 plan->table_binding_rows ? "i.gql_row" : NULL);
+		else
+			emit_numbered_row_scalar(sql, source, input,
+									 plan->table_binding_rows ? "i.gql_row" : NULL);
 		if (anchor)
 			appendStringInfoString(sql, " END");
 	}
@@ -24146,7 +24154,8 @@ emit_group_extremum_id(StringInfo sql, const GqlQueryPlan *plan, int column,
 					   const GqlExpr *expr, bool raw)
 {
 	appendStringInfo(sql, "pg_catalog.%s((", expr->aggregate == GQL_AGG_MIN ? "min" : "max");
-	emit_result_operand(sql, plan, column, expr, raw, false, set_function_can_eliminate_null(plan, expr));
+	emit_result_operand(sql, plan, column, expr, raw, false,
+						set_function_can_eliminate_null(plan, expr), false);
 	appendStringInfoString(sql, ")::pg_catalog.int8)");
 }
 
@@ -24165,7 +24174,7 @@ emit_extremum_image(StringInfo sql, const GqlQueryPlan *plan, int column,
 					 element_value_type(graph, node), table);
 	pfree(name);
 	if (unit)
-		emit_result_operand(sql, plan, column, expr, raw, false, warn_null);
+		emit_result_operand(sql, plan, column, expr, raw, false, warn_null, false);
 	else
 		emit_group_extremum_id(sql, plan, column, expr, raw);
 	appendStringInfoString(sql, " AS id OFFSET 0) AS extremum)");
@@ -24280,10 +24289,16 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 	 * exact AVG, on the local table of the current binding occurrence. */
 	if (aggregate)
 	{
+		bool		wide_unit_count = unit && plan->request_semantics &&
+			plan->unit_return_aggregates && !plan->grouped_result &&
+			!expr->unit_sort_aggregate && !expr->order_key && !expr->sort_repeats &&
+			expr->aggregate == GQL_AGG_COUNT && plan->insert == NULL &&
+			plan->mutation_limit_arg == 0 &&
+			can_emit_unit_wide_count(source, plan->table_binding_rows ? "i.gql_row" : NULL);
 		bool		keyed_distinct = expr->checked_distinct &&
 			keyed_result_input(plan, expr, column, 0);
 		bool		unit_distinct_sublink = unit && expr->checked_distinct &&
-			result_source_has_sublink(plan, source);
+			(wide_unit_count || result_source_has_sublink(plan, source));
 
 		if (unit)
 			appendStringInfoString(sql, "(SELECT ");
@@ -24299,7 +24314,7 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 				appendStringInfoString(sql, plan->request_semantics ? ", true)" : ")");
 		}
 		else
-			emit_result_operand(sql, plan, column, expr, raw, unit, warn_null);
+			emit_result_operand(sql, plan, column, expr, raw, unit, warn_null, wide_unit_count);
 		if (expr->checked_distinct)
 		{
 			/* PostgreSQL uses this ordering and its equality for DISTINCT,
@@ -24316,14 +24331,14 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 					appendStringInfoString(sql, plan->request_semantics ? ", true)" : ")");
 			}
 			else
-				emit_result_operand(sql, plan, column, expr, raw, unit, warn_null);
+				emit_result_operand(sql, plan, column, expr, raw, unit, warn_null, wide_unit_count);
 			emit_scalar_sort_operator(sql, false, plan->request_semantics);
 		}
 		emit_aggregate_close(sql, expr, plan->request_semantics);
 		if (unit_distinct_sublink)
 		{
 			appendStringInfoString(sql, " FROM (SELECT ");
-			emit_result_operand(sql, plan, column, expr, raw, false, warn_null);
+			emit_result_operand(sql, plan, column, expr, raw, false, warn_null, wide_unit_count);
 			if (source->row_scalar)
 				appendStringInfo(sql, " AS val, pg_catalog.num_nulls(i.c%d) OPERATOR(pg_catalog.>=) 0 AS marker OFFSET 0) AS set_unit(val, marker))",
 								 column);
@@ -24337,7 +24352,7 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 			appendStringInfoString(sql, " FROM (VALUES (true)) AS set_unit(marker))");
 	}
 	else
-		emit_result_operand(sql, plan, column, expr, raw, unit, warn_null);
+		emit_result_operand(sql, plan, column, expr, raw, unit, warn_null, false);
 }
 
 static void
@@ -26037,7 +26052,7 @@ emit_keyed_deferred_images(StringInfo sql, const GqlQuery *query, const GqlQuery
 			continue;
 		appendStringInfoString(sql, " CROSS JOIN LATERAL (SELECT ");
 		if (gql_is_vertical_aggregate(expr))
-			emit_result_operand(sql, plan, column, expr, raw, false, false);
+			emit_result_operand(sql, plan, column, expr, raw, false, false, false);
 		else
 			emit_result_expr(sql, plan, column, expr, raw);
 		appendStringInfo(sql, " AS key OFFSET 0) AS result_key%d", column);
@@ -39194,6 +39209,32 @@ plan_hybrid_scalar(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
 		pfree(frame);
 		expr->wide_result_sql = sql.data;
 	}
+}
+
+static bool
+can_emit_unit_wide_count(const GqlExpr *expr, const char *table_row)
+{
+	GqlScalarSource source = {.row_inputs = "i.c1", .table_row = table_row,
+		.has_framed_inputs = expr->has_framed_inputs};
+
+	return expr->row_scalar && expr->kind == GQL_EXPR_COMPOUND && expr->compound &&
+		expr->type == NUMERICOID && expr->wide_result_sql == NULL &&
+		expr->scalar_program == NULL && !expr->constructor_row_sensitive &&
+		wide_exact_helpers_available() && wide_exact_arithmetic(expr->compound, &source);
+}
+
+static void
+emit_unit_wide_count(StringInfo sql, const GqlExpr *expr, const char *input,
+					 const char *table_row)
+{
+	GqlScalarSource source = {.row_inputs = input, .table_row = table_row,
+		.has_framed_inputs = expr->has_framed_inputs};
+
+	/* A unit table has one value, so DISTINCT needs only its NULLness.
+	 * Evaluate the wide value before mapping it to a JSONB presence marker. */
+	appendStringInfoString(sql, "(CASE WHEN ");
+	emit_wide_exact_arithmetic(sql, expr->compound, &source, true);
+	appendStringInfoString(sql, " IS NULL THEN NULL::pg_catalog.jsonb ELSE 'true'::pg_catalog.jsonb END)");
 }
 
 static void

@@ -210,6 +210,7 @@ is($node->safe_psql('postgres', q{
 is($node->safe_psql('postgres', q{
     SELECT gql.request('CREATE GRAPH upgrade_exact ANY');
     SELECT gql.request('SESSION SET GRAPH upgrade_exact');
+    SELECT gql.request('INSERT (:CountRow)');
     CREATE FUNCTION pg_temp.old_wide_status(is_comparison boolean DEFAULT false,
         is_addition boolean DEFAULT false,is_signed boolean DEFAULT false,is_choice boolean DEFAULT false,
         is_choice_primary boolean DEFAULT false,is_choice_product boolean DEFAULT false)
@@ -237,6 +238,17 @@ is($node->safe_psql('postgres', q{
     EXCEPTION WHEN OTHERS THEN
         RETURN SQLSTATE;
     END $$;
+    CREATE FUNCTION pg_temp.old_count_status() RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE
+        product text := '((1/3)' || repeat('*(1/3)',16) || ')';
+        result bigint;
+    BEGIN
+        SELECT v INTO result FROM gql.request(
+            'MATCH (:CountRow) RETURN COUNT(DISTINCT '||product||') AS v') AS t(v bigint);
+        RETURN result::text;
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        RETURN SQLSTATE;
+    END $$;
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
     DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
     SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(true),
@@ -262,7 +274,8 @@ is($node->safe_psql('postgres', q{
     SELECT pg_temp.old_wide_status(),
            (SELECT v FROM gql.request('RETURN 6*7 AS v') AS t(v numeric)),
            pg_temp.old_wide_status(false,false,true),pg_temp.old_wide_status(false,false,false,true),
-           pg_temp.old_wide_status(false,false,false,false,true),pg_temp.old_wide_status(false,false,false,false,false,true);
+           pg_temp.old_wide_status(false,false,false,false,true),pg_temp.old_wide_status(false,false,false,false,false,true),
+           pg_temp.old_count_status();
     CREATE FUNCTION gql._wide_exact_from_numeric(numeric) RETURNS bytea
         LANGUAGE sql AS 'SELECT NULL::bytea';
     CREATE FUNCTION gql._wide_exact_multiply(bytea,bytea) RETURNS bytea
@@ -271,12 +284,12 @@ is($node->safe_psql('postgres', q{
         LANGUAGE sql AS 'SELECT 0::numeric';
     SELECT pg_temp.old_wide_status(),pg_temp.old_wide_status(false,false,true),
            pg_temp.old_wide_status(false,false,false,true),pg_temp.old_wide_status(false,false,false,false,true),
-           pg_temp.old_wide_status(false,false,false,false,false,true);
+           pg_temp.old_wide_status(false,false,false,false,false,true),pg_temp.old_count_status();
     DROP FUNCTION gql._wide_exact_from_numeric(numeric);
     DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     DROP FUNCTION gql._wide_exact_to_numeric(bytea);
     SELECT gql.request('DROP GRAPH upgrade_exact');
-}), "00000|00000|22003|00000|00000|22003|00000\n22003|00000|22003|00000\n00000|22003|00000|22003|22003|00000\n22003|42|22003|22003|22003|22003\n22003|22003|22003|22003|22003",
+}), "00000|00000|22003|00000|00000|22003|00000\n22003|00000|22003|00000\n00000|22003|00000|22003|22003|00000\n22003|42|22003|22003|22003|22003|22003\n22003|22003|22003|22003|22003|22003",
     'development catalog without owned exact helpers keeps the original execution path');
 $node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
 

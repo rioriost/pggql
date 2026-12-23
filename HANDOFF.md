@@ -1,5 +1,72 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：単位 RETURN の wide exact COUNT（2026-12-24）
+
+出発点は clean `18d097676757159378ccaafc03ebae9bfde07886`。
+候補 `2c184a6d2e31a3d1df78aafabfdf035fff5acc7e` →
+`1d6100c1fab25f2918c3224558fcb4f137151af9`
+（保護 ref `refs/copilot/candidates/unit-wide-count-bef73`）の6ファイル net を
+独立採用した。候補 patch SHA-256 は
+`cfa2b063a59baeddaf1a8f2aade7ca14446b47ada84475ba1b7a2ab9b3afa1b7`。
+HANDOFF 追記前の同一凍結検証 tree は
+`1e38b40be8d771511b2c06449ac02c08a4c5d046`。
+中央固有の追加は同じ SQL ファイル内の choice/division 組合せ DO 29行と、
+003 upgrade の競合で旧 choice と新 COUNT の観測列・期待を併存した点。
+004 session、strict gate とその静的対照は候補 blob と一致する。
+既存 sign/choice/choice-primary/division の各 DO と、003 の fresh・division・
+choice の前半は親と byte 一致し、wide arithmetic scanner/gate も親と同一。
+
+presence marker は、request semantics の非 grouped unit RETURN COUNT で、
+直接 numeric row-scalar compound と既存 wide arithmetic の資格を満たすときだけ
+値を評価してから NULL/非 NULL を写す。コード照合では sole emission call の
+前に `unit_return_aggregates && !grouped_result`、
+`!unit_sort_aggregate && !order_key && !sort_repeats` を要求し、
+COUNT(*) は operand がない早期 return、open は既存 arithmetic 資格で除外する。
+したがって多行をまとめる DISTINCT や ORDER replay の値を presence に縮約しない。
+これは当該 gate/caller の照合であり、全 plan route の動的計測を行った主張ではない。
+算術を介さない choice 直接 COUNT の別境界は今回拡張していない。
+
+同一凍結入力を専用 guest 各6GiB/2CPU、PG18 → PG19 の順で実行した。
+候補担当の低メモリ guest における query_minimum SIGKILL は別実測に帰属し、
+中央では再発せず、両版とも初回から全 SQL 48/48・isolation 23/23・
+TAP 5ファイル226/226成功。実版は PostgreSQL 18.7
+`Debian 18.7-1.pgdg12+5` と19.0 `Debian 19.0-2.pgdg12+1`、通常 Bookworm。
+実行した検証コマンドは以下（`major` は18,19を順に指定、
+`W` は今回専用の `$TMPDIR` 内 mktemp directory、終了後削除）。
+
+```sh
+TMPDIR="$W" TEST_BASE_IMAGE="pggql-q196-resume:$major-bookworm" MEMORY=6g CPUS=2 \
+  sh tools/run-container-test.sh sh -ec \
+  'pg_config --version; make -s -f Makefile.pgxs installcheck' > "$W/pg$major-full.log" 2>&1
+TMPDIR="$W" python3 -B test/check_conformance.py > "$W/static.log" 2>&1
+```
+
+static は41/41成功。両完全ログを `tools/iso_coverage.py:check_log` で各76
+named cases の名前・順序・件数と skip なしで照合し、実226を1〜225の各総数へ
+変えた対照をすべて拒否（旧223・225も含む）。
+完全ログ SHA-256 は PG18
+`b86380a25b809efdb3cb4971eb2d5952ec4e1bab5b3504ff474824bebbb23ae5`、
+PG19 `58fa137887146b2eaccd0135ae1514a646acfe0df8c391470759086f3b0dbb54`。
+
+中央の組合せ9件は17因子 P に対する合法な単位 RETURN の
+`COUNT((COALESCE(P,P)+0))`、`COUNT(DISTINCT (COALESCE(P,P)+0))`、
+`COUNT((P/P))` を各 one/many/empty MATCH で検査し、
+非空は binding ごとに1（many は2行とも1）、空は0行、両形式の flag は空、
+material INT64/non-null に一致した。flag 空のみを必須性の根拠にはしない。
+候補 DO は16/17因子・ALL/DISTINCT・NULL・未選択評価・到達22012・真の22003を維持。
+004 の追加3 assert は NULL binding ごとに01G11 warningと
+`Status: warn: null value eliminated in set function` DETAILを各12件照合する。
+既存 warning 回数・DETAIL 対照も削除せず、003 の旧 helper 欠落/無所有 COUNT
+fallback は旧 choice 観測とともに22003を維持する。
+
+product/test fingerprint は
+`630429b2b3861cdf3a7e83514952fc85578d0ccd928e01b8190839513a3164a9`、
+review fingerprint は
+`18864a8481b7ec8cdbea16855f9e06f508cf64416ddb88faed2ceb4f01897582`。
+新 review hash は strict TAP226 gate の変更を含むが台帳/verdict は変更しない。
+同期2構成・Unicode corpus は未実行で、別 snapshot/profile の証拠を転用しない。
+C33/P2/P3 は未採用・未変更、通常 Bookworm の4件 unverified と P1 未完を維持する。
+
 ## 再開点追記：C23 choice を算術 primary に保持（2026-12-24）
 
 出発点は除算採用済み clean `2c184a6d2e31a3d1df78aafabfdf035fff5acc7e`。
