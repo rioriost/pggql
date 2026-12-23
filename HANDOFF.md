@@ -63,7 +63,7 @@ hybrid ではない。担当は実 `emit_scalar_frame_result` と evaluator を 
 規格本文/Cor.1 の直接照合はなく、一般 constructor/consumer 接続を証明しない。
 C8/C14 は partial のまま。
 
-### C33：新 fingerprint の同期追試へ
+### C33：新 fingerprint の同期追試
 
 `f11e9d63` の opt-in `tools/test-unicode-sync19{,-guest}.sh` は
 Bookworm test-base の隔離 guest 内に固定 checksum の PG19.0/ICU78.3 を構築する。
@@ -74,10 +74,54 @@ host/image/stock Bookworm を変更せず、既存 `TEST_BASE_IMAGE` 経路と
 PG18.7 Trixie/ICU76.1 と PG19.0/ICU78.3 の完全 suite が成功したが、
 新 SQL を含む今回の fingerprint は
 `b7982d7a708aa32f8ab9f85448c03c82d304b4fe3873fce174c61700cfb7381f`。
-旧結果を転用せず、この fingerprint で各同期 suite を一度ずつ追試する段階。
+旧結果を転用せず、clean `50b835165aaa4d43035f7d7f97e344cd717c15c0`、
+tree `7f461d8f6e865c27fe80c89deb3ddd4a6a828aaf` の独立 `git archive` snapshot を用い、
+この fingerprint で各同期 suite を一度ずつ並行実行した。両方 exit 0。
+実行前後の現 worktree と snapshot の fingerprint も照合した。
+今回の追試結果追記は HANDOFF のみで、実行入力の fingerprint を変えない。
+
+PG18 は既存 `pggql-test-base:pg18-trixie`、image ID
+`c0652258aaf97aee46d57ee378641bde990fe2b1c2abe39da7768839e6ca8b15` の
+専用 guest（2 CPU/4 GiB）で extension を build/install し、
+`runuser -u postgres -- sh test/conformance/unicode.sh /ucd` を実行。
+実版は `PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5)`。
+PG19 は既存 `pggql-q196-resume:19-bookworm`、image ID
+`27e3056f9f86a31dfb809daab5531fbc36f2b35674f23e34fb9d029e0d00f074` を再利用し、
+同 snapshot から
+`CONTAINER=/opt/homebrew/bin/container TEST_BASE_IMAGE=pggql-q196-resume:19-bookworm
+sh tools/test-unicode-sync19.sh "$DATA17"` を実行した（4 CPU/5 GiB）。
+runner の固定 PG19.0/ICU78.3 source を専用 guest に構築し、`ldd` でも
+postgres が一時 install 先の `libicui18n.so.78`、`libicuuc.so.78`、
+`libicudata.so.78` を使うことを確認。
+host/image/通常 Bookworm の package は変更していない。
+
+UCD16/17・CLDR46/48 の5入力ずつを公開元から今回の専用 TMPDIR に取得し、
+下記既存表の各固定 SHA-256 と一致。生成 XID header の照合、公開 UCA の
+重み・NULL・U+0000・正準等価対照を含む完全 mode で、server-only ではない。
+
+| 今回の同期構成 | normalization rows / identity scalars / full-case points / decimal digits / XID lexer cases | CLDR root 隣接 / tertiary ties・NFD差 / canonical equivalence |
+| --- | --- | --- |
+| PG18.7 Trixie、Unicode16、ICU76.1、CLDR46 | 19,965 / 275,446 / 2,981 / 760 / 2,224,126 | 204,518 / 25,199・20,876 / 59,895 |
+| PG19.0、Unicode17、ICU78.3、CLDR48 | 20,034 / 280,248 / 3,037 / 770 / 2,224,126 | 206,267 / 25,432・21,109 / 60,102 |
+
+両方の suite 部分を変更していない
+`check_unicode(suite, major, "b7982d7a708aa32f8ab9f85448c03c82d304b4fe3873fce174c61700cfb7381f")`
+へ渡して受理された。PG19 は runner 自身の受理に加え、出力から suite を独立抽出して
+同じ既存判定器でも再確認した。suite SHA-256（`PostgreSQL` 行から
+`Unicode suite complete` の末尾改行まで）は PG18
+`b3a1daf2666c18fb8844db5f25d9bc25e026e38cd36022edba590f64807ea418`、
+PG19 `078ab1188ffe20adf8ae280ddef7908690f74681be84d4a4892179d89ce37045`。
+build/runner 出力込みの log SHA-256 はそれぞれ
+`70143c88ac2fca1fba8de93c8fc286fbed65c97a7cdd7c7290b67eec93d53e2b`、
+`6e7db20f620d873600e7ac4404f052f988c8103052fcf2a8eeefa52c0b9e69e7`。
+専用 guest は終了・削除され、今回の source copy・build・固定入力・CSV・生ログと
+専用 TMPDIR も清掃済み。既存 buildkit/他 guest/image は非操作。
+
 通常 Bookworm の `24.2:2.version`、`24.2:2.UTS10`、`24.2:2.UAX15`、
 `24.2:2.UAX31` は unverified、Cor.1 Unicode 本文は未確認のまま。
 全製品4構成matrix/完全台帳は繰り返さず、P1 完了・1.0.2 完了とはしない。
+次の再開では、この同期構成での suite gate 成功と、通常 Bookworm の主張版・構成方針、
+残る規範本文・P1 全規則の証明を分ける。製品不一致を新たに再現した作業ではない。
 
 ## 前回の再開点：C27 COUNT NULL と C31 文字列 operand の限定報告（2026-12-23）
 
