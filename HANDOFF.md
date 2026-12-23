@@ -1,6 +1,60 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C16 型記述子の記述経路と暗黙型（2026-12-23）
+## 現在の再開点：C27 COUNT NULL と C31 文字列 operand の限定報告（2026-12-23）
+
+記録の出発点は clean `d7b82886c49139c67806fba8dc8359a8af88725c`。
+以下は並行調査担当から coordinator 経由で受領した報告であり、この中央での
+再実行・原本の直接確認ではない。両調査とも製品/テストの候補 commit はなく、
+旧候補は取り込んでいない。今回の変更はこの引き継ぎ記録だけ。
+
+### C27：COUNT の NULL operand
+
+担当（session `bef73bf6…`）は PG18.7/19.0 Bookworm で、既存
+`pg_gql_test_count_operand_site` に scratch 限定 NOTICE を加え、
+`NULL`、`(NULL)`、`ALL NULL`、`ALL (NULL)`、`DISTINCT NULL`、
+`DISTINCT (NULL)` の COUNT operand を直接観測した。
+6形とも nullable BOOLEAN DATA、root `default_null_type=1`、
+`comparison_null_type=NULL`。COUNT 結果の INT64（ID059）や値0からの推測ではない。
+担当は SR67(b) の IA014 受理から ID085 へ至る実装経路として整理した。
+
+`COUNT(ALL NULLIF((NULL),'ant'))` と DISTINCT 版では、比較 occurrence は
+SR67(a) による nullable STRING、NULLIF の独立した結果 occurrence は既定 BOOLEAN。
+CASE の観測例は結果が nullable EXACT NUMERIC で、NULL 原子一般の証明ではない。
+既存 `test/sql/query_minimum.sql` の `count_null_operand` と `test/types.c` helper が
+既に当該形を含むため追加回帰はない。両版とも scratch 11観測/版、無計測
+`query_minimum` は初回・最終に各1/1成功したとの報告。
+2024本体の SR67 整理は coordinator による直接確認に帰属し、担当による原本の
+独立確認と Cor.1 の該当変更は未確認。既存 IA014/ID085 の記述を COUNT 一般へ
+拡張せず、C27 は partial を維持する。
+
+### C31：比較前の文字列 operand 拒否
+
+担当（session `de26d2c3…`）は同じ基準の隔離 worktree・PG18.7/19.0 Bookworm で、
+open graph の BOOL property に
+`MATCH (n:Probe) RETURN UPPER(n.bad) = 'FOX' AS v` を実行した。
+必須 fold を含む例で flag は空。担当は、実装が選んだ任意の型修復経路で文字列 operand の
+候補が成立せず比較前に拒否されたものとして整理しており、flag 空だけを根拠にしない。
+無計測の最終 libpq probe は両版 exit 0、当該要求は `PGRES_FATAL_ERROR`・0行、
+SQLSTATE `22G03`、Status detail/current 一致、completion notice なし。
+対照の `UPPER(n.good) = 'FOX'` は true、欠損値は NULL で、
+いずれも `00000`・completion notice ありとの報告。
+
+追跡経路は `plan.c` → `gql._property_string_case` → `check_property_string` →
+`gql_status_detail` → `pggql_client.h`。別の scratch 計測では BOOL/STRING が
+`request=1`、NULL は当該関数に到達しなかった。最終無計測 probe と区別する。
+直の `n.bad = 'fox'` の `22G04` は GA04 のため必須経路の証拠から除外した。
+§20.23 の operand 静的条件、§4.14.4 の実装修復、§19.3 の比較値対は分け、
+Cor.1 のコード整理は担当の分類に帰属する。新たな本文確認を主張しない。
+probe SHA-256 は
+`8442fb76a709bdfb87e7665d035467429975c0b93c542ed5b4056216ce39314b`、
+生ファイルは清掃済み。全比較・他の必須 `22G04` 発生点・同期環境の証明ではなく、
+§4.9.2 D5/C31 は partial を維持する。
+
+製品・試験・構成・verdict は変更せず、P1 は未完。中央では PG 再build・再実行も
+全matrixも行っていない。既存 C33 の実行元 source/fingerprint と、その後の
+test file 変更による fingerprint 差の帰属は下記のままで、今回の合格へ転用しない。
+
+## 前回の再開点：C16 型記述子の記述経路と暗黙型（2026-12-23）
 
 候補 `cadaf6a7af8e62963bdd8848bebc629971835d86` の直接親
 `c6b929ff802f334c6ec4c2de28aa75e9f96d396e` と共通基準
