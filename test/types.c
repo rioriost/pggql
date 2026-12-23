@@ -3759,6 +3759,70 @@ pg_gql_test_scalar_table_membership(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(matches);
 }
 
+/* Check the JSONB adapter of a dynamic scalar against its independently
+ * planned GQL result field and the unadapted property frame. The fixture's
+ * only JSON number is known to originate as FLOAT; JSONB does not retain
+ * enough information to infer that tag in general. */
+PG_FUNCTION_INFO_V1(pg_gql_test_json_scalar_projection);
+
+Datum
+pg_gql_test_json_scalar_projection(PG_FUNCTION_ARGS)
+{
+	char	   *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlExpr    *expr;
+	const GqlValueType *row;
+	GqlTypeTest *test;
+	Oid			types[] = {TEXTOID, INT8OID, BOOLOID, INT4OID, INT4ARRAYOID};
+	Datum		args[lengthof(types)];
+	bool		isnull;
+	bool		matches;
+	static const char sql[] =
+		"WITH native AS MATERIALIZED (SELECT v FROM gql.request($1) t(v gql.property_scalar)),"
+		" adapted AS MATERIALIZED (SELECT v FROM gql.request($1) t(v pg_catalog.jsonb))"
+		" SELECT (SELECT count(*) = $2 AND COALESCE(bool_and(CASE WHEN v IS NULL THEN $3 ELSE"
+		" gql._scalar_is_typed(v,$4,$5) END),true) FROM native)"
+		" AND (SELECT count(*) = $2 AND COALESCE(bool_and(CASE WHEN v IS NULL THEN $3 ELSE"
+		" CASE pg_catalog.jsonb_typeof(v)"
+		" WHEN 'number' THEN gql._scalar_is_typed(gql.pack_property_scalar("
+		" (v OPERATOR(pg_catalog.#>>) '{}')::pg_catalog.float8),$4,$5)"
+		" WHEN 'string' THEN gql._scalar_is_typed(gql.pack_property_scalar("
+		" pg_catalog.convert_to(v OPERATOR(pg_catalog.#>>) '{}','UTF8')),$4,$5)"
+		" ELSE false END END),true) FROM adapted)"
+		" AND NOT EXISTS ((SELECT gql._property_frame_to_jsonb(v) FROM native"
+		" EXCEPT ALL SELECT v FROM adapted) UNION ALL"
+		" (SELECT v FROM adapted EXCEPT ALL SELECT gql._property_frame_to_jsonb(v) FROM native))";
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph(graph, false, GetSessionUserId());
+	query = parse_test_request(source);
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	check_linear_sites(query);
+	VERIFY(list_length(query->projections) == 1);
+	expr = linitial(query->projections);
+	VERIFY(expr->type == gql_type_oid("property_scalar"));
+	VERIFY(gql_compatible_request_projection_type(expr) == JSONBOID);
+	row = query->sites->composite.result->element;
+	VERIFY(gql_closed_record(row) && !row->nullable && list_length(row->fields) == 1);
+	test = gql_compile_type_test(((GqlTypeField *) linitial(row->fields))->type);
+	VERIFY(!test->not_null &&
+		   test->mask == (GQL_TYPED_BOOL | GQL_TYPED_DEC | GQL_TYPED_FLOAT | GQL_TYPED_STRING) &&
+		   !test->limits);
+	args[0] = PG_GETARG_DATUM(1);
+	args[1] = PG_GETARG_DATUM(2);
+	args[2] = BoolGetDatum(!test->not_null);
+	args[3] = Int32GetDatum(test->mask);
+	args[4] = PointerGetDatum(scalar_type_test_limits(test));
+	VERIFY(SPI_execute_with_args(sql, lengthof(types), types, args, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	matches = DatumGetBool(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+	VERIFY(!isnull);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(matches);
+}
+
 /* §4.13.3 D2. Check each row against the closed heading of the same request. */
 PG_FUNCTION_INFO_V1(pg_gql_test_fixed_row_membership);
 

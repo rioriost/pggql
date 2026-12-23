@@ -2717,6 +2717,30 @@ BEGIN
     ASSERT pg_temp.scalar_table_membership('RETURN 1.2300 * 2 AS v',1);
 END $session_parameter_membership$;
 
+CREATE FUNCTION pg_temp.json_scalar_projection(text,text,bigint) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_json_scalar_projection' LANGUAGE C STRICT;
+
+-- Compare native and adapted output against the planned dynamic field.
+DO $json_scalar_projection$
+DECLARE
+    q constant text := 'MATCH (n:Adapter) RETURN CASE WHEN n.k=1 THEN 1.5e0 ELSE n.v END AS v';
+    missing constant text := 'MATCH (n:AdapterMissing) RETURN CASE WHEN n.k=1 THEN 1.5e0 ELSE n.v END AS v';
+BEGIN
+    PERFORM gql.create_graph('projection_adapter');
+    PERFORM gql.request('SESSION SET GRAPH projection_adapter');
+    PERFORM gql.request('INSERT (:Adapter {k:1}),(:Adapter {k:1}),
+        (:Adapter {k:2,v:''a''}),(:Adapter {k:3})');
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(missing));
+    ASSERT pg_temp.json_scalar_projection('projection_adapter',q,4);
+    ASSERT pg_temp.json_scalar_projection('projection_adapter',missing,0);
+    ASSERT (SELECT count(*)=4 AND count(*) FILTER (WHERE v='1.5'::jsonb)=2
+        AND count(*) FILTER (WHERE v='"a"'::jsonb)=1 AND count(*) FILTER (WHERE v IS NULL)=1
+        FROM gql.request(q) t(v jsonb));
+    PERFORM gql.request('SESSION SET GRAPH bag');
+    PERFORM gql.drop_graph('projection_adapter');
+END $json_scalar_projection$;
+
 DO $table_joins$
 DECLARE
     prefix text;
