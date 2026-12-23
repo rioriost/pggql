@@ -55,6 +55,15 @@ BEGIN
             ASSERT detail = 'Status: error: data exception - numeric value out of range', detail;
         END;
     END LOOP;
+    -- IE005: the Flagger also rejects this nonconforming literal, but it
+    -- does not create a request context or attach a GQL status detail.
+    BEGIN
+        PERFORM FROM gql.flag('RETURN 1e309 AS v');
+        RAISE EXCEPTION 'the Flagger accepted an out-of-range literal';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT detail = '', detail;
+    END;
     FOREACH literal IN ARRAY ARRAY['1_', '1__2', '1_.0', '0._1', '1e', '1E+', '1e-_2', '1e1_'] LOOP
         BEGIN
             PERFORM FROM gql.request('RETURN ' || literal || ' AS v') AS t(v jsonb);
