@@ -391,6 +391,53 @@ Neither a missing export nor a duplicated/foreign source is accepted.
 Token evidence does not establish profile admissibility of its enclosing
 program; syntactically rejected inputs can still contain valid tokens.
 
+### Bounded separator skip intervals
+
+The separate `separator_occurrences` fixture tests 12 sources without changing
+the 298-program corpus or the existing 301-source token-occurrence metric.
+It checks whitespace, adjacent bracketed comments, a UTF-8 comment, a
+multiline bracketed comment, LF and CRLF, and token adjacency or rejection.
+The nine lexically accepted sources yield 30 nonempty skip intervals: 29
+bounded XML derivations and one optional EOF extension.
+The successful `//` and `--` examples are optional GB03 and GB02 respectively;
+the fixture enables GB02 only within its transaction and checks the actual
+feature flags. A final unterminated `//` comment is an accepted implementation
+extension, not a derivation of the standard's required newline.
+
+`check_separator_occurrences` independently determines each expected token
+boundary from its source and matches the actual test collector's pre-skip
+cursor and post-skip token start in bytes. For each nonempty gap it instantiates
+only the finite whitespace, comment-body and newline atoms in these fixtures,
+then verifies a `separator` derivation against corrected XML productions
+755, 756, 759–767 and their terminal sites. These atoms stand for `seeTheRules`
+and are explicitly reported as external prose assumptions, not as proof of
+all whitespace, comment content or Unicode classes. Rejected lexer inputs
+have no complete trace; a parser rejection with a valid token stream remains
+separate. Skipping and XML derivation are not a full prose conformance proof.
+
+In disposable PG18 and PG19 databases, export the focused fixture with
+`psql -Xq -v ON_ERROR_STOP=1 -v separator_evidence="$work/separator18.csv" -f test/sql/query_binding_tables.sql`
+and repeat for `separator19.csv`. With the official BNF downloaded and
+hash-checked as below, run:
+
+```sh
+python3 -B - "$work" <<'PY'
+import sys, xml.etree.ElementTree as ET
+from pathlib import Path
+sys.path.insert(0, "test/conformance")
+import index
+work = Path(sys.argv[1])
+index.check_separator_occurrences(
+    ET.parse(work / "original.bnf.xml").getroot(),
+    [work / "separator18.csv", work / "separator19.csv"],
+    work / "separator-report.csv")
+PY
+```
+
+The full index also accepts repeated `--separator-evidence` options and one
+`--separator-report`. Their report and counters are independent of program
+coverage and the original token-occurrence report; §5.2 remains partial.
+
 ### Root-only directory and object-parent evidence
 
 The directory group is not seven unimplemented parser productions. Its

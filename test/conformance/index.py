@@ -866,6 +866,135 @@ def check_token_occurrences(grammar, paths, report=None):
                     out.writerow((corpus, source, occurrence, *row))
 
 
+def separator_cases(sql):
+    opening, closing = "DO $separator_occurrences$", "END $separator_occurrences$;"
+    if sql.count(opening) != 1 or sql.count(closing) != 1:
+        raise ValueError("missing or duplicate separator fixture")
+    block = sql.split(opening)[1].split(closing)[0]
+    match = re.search(r"FOR item IN SELECT \* FROM \(VALUES\s*(.*?)\s*\) AS cases", block, re.S)
+    if match is None:
+        raise ValueError("missing separator fixture rows")
+    pattern = r"\(\$q\$(.*?)\$q\$, '(ok|parse-error|lex-error)', '(mandatory|GB02|GB03|GB03-eof)'\)"
+    rows = re.findall(pattern, match[1], re.S)
+    if len(rows) != 12 or re.sub(r"[\s,]", "", re.sub(pattern, "", match[1], flags=re.S)):
+        raise ValueError("invalid separator fixture rows")
+    result = [(source.replace("<TAB>", "\t").replace("<CR>", "\r").replace("<LF>", "\n"), outcome, feature)
+              for source, outcome, feature in rows]
+    if len({source for source, _, _ in result}) != len(result):
+        raise ValueError("duplicate separator fixture")
+    return result
+
+
+class SeparatorOccurrenceAudit(TokenOccurrenceAudit):
+    """Keep optional simple comments separate from the original occurrence metric."""
+    gap = re.compile(r"(?:[ \t\r\n]+|/\*.*?\*/|//[^\r\n]*(?:\r\n|\r|\n|$)"
+                     r"|--[^\r\n]*(?:\r\n|\r|\n|$))*", re.S)
+
+    def separator(self, text):
+        """Check written gap pieces against XML, with explicit bounded prose atoms."""
+        atoms, whitespace, contents, simple, newlines = [], set(), set(), set(), set()
+        cursor = 0
+        while cursor < len(text):
+            c = text[cursor]
+            if c in " \t\r\n":
+                atoms.append(("white", c))
+                whitespace.add(c)
+                cursor += 1
+            elif text.startswith("/*", cursor):
+                end = text.find("*/", cursor + 2)
+                if end < 0:
+                    raise ValueError("unterminated bracketed separator")
+                body = text[cursor + 2:end]
+                if any(c not in " abcdefilmnorstw\u00e9\n" for c in body):
+                    raise ValueError("bracketed separator outside bounded prose")
+                contents.add(body)
+                atoms.extend((("token", "/*"), ("content", body), ("token", "*/")))
+                cursor = end + 2
+            elif text.startswith(("//", "--"), cursor):
+                end = cursor + 2
+                while end < len(text) and text[end] not in "\r\n":
+                    end += 1
+                if end == len(text):
+                    return "optional-eof-extension", ""
+                body = text[cursor + 2:end]
+                if any(c not in " acdenotil" for c in body):
+                    raise ValueError("simple comment outside bounded prose")
+                newline = "\r\n" if text.startswith("\r\n", end) else text[end]
+                atoms.append(("token", text[cursor:cursor + 2]))
+                atoms.extend(("simple", char) for char in body)
+                simple.update(body)
+                atoms.append(("newline", newline))
+                newlines.add(newline)
+                cursor = end + len(newline)
+            else:
+                raise ValueError("separator outside bounded repertoire")
+        rules = dict(self.rules)
+        substitutions = {
+            "whitespace": [(("white", c),) for c in sorted(whitespace)],
+            "bracketed comment contents": [(("content", c),) for c in sorted(contents)],
+            "simple comment character": [(("simple", c),) for c in sorted(simple)],
+            "newline": [(("newline", c),) for c in sorted(newlines)],
+        }
+        rules.update(substitutions)
+        tree = token_derivation(rules, "separator", atoms)
+        if tree is None:
+            raise ValueError(f"gap has no bounded separator XML derivation: {text!r}")
+        audit = XmlDerivationAudit(self.grammar, terminal_events=True)
+        audit.check(tree, substitutions)
+        sites = " ".join(f"{n}:{path}:{op}:{outcome}" for n, path, op, outcome in sorted(audit.hits))
+        return "bounded-prose-atoms", sites
+
+
+def check_separator_occurrences(grammar, paths, report=None):
+    sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
+    cases = {source: (outcome, feature) for source, outcome, feature in separator_cases(sql)}
+    audit = SeparatorOccurrenceAudit(grammar)
+    checked = {}
+    if not paths:
+        raise ValueError("separator audit requires actual C and public evidence")
+    for path in paths:
+        with Path(path).open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        keyed = {row["source"]: row for row in rows}
+        if len(rows) != len(keyed) or keyed.keys() != cases.keys():
+            raise ValueError("incomplete, duplicate or foreign separator evidence")
+        for source, row in keyed.items():
+            outcome, feature = cases[source]
+            expected = ("00000", "t", feature.removesuffix("-eof") if feature != "mandatory" else "",
+                        "00000") if outcome == "ok" else (
+                            "42000", "", "", "42000" if outcome == "lex-error" else "00000")
+            actual = tuple(row[name] for name in ("public_state", "public_value", "feature", "token_state"))
+            if actual != expected:
+                raise ValueError(f"separator public/flag/token state disagrees for {source!r}")
+            if outcome == "lex-error":
+                if row["tokens"]:
+                    raise ValueError(f"rejected separator has a token trace: {source!r}")
+                continue
+            _, occurrences = audit.check(source, row["tokens"])
+            gaps = []
+            raw = source.encode("utf-8")
+            for kind, start, end, spelling, _, _, _ in occurrences:
+                if kind == "gap":
+                    text = raw[start:end].decode("utf-8")
+                    if text.encode("utf-8").hex() != spelling:
+                        raise ValueError("separator byte span disagrees")
+                    status, sites = audit.separator(text)
+                    if status == "optional-eof-extension" and feature != "GB03-eof":
+                        raise ValueError("unapproved simple comment EOF extension")
+                    gaps.append((start, end, spelling, status, sites))
+            if source in checked and checked[source] != gaps:
+                raise ValueError(f"separator evidence disagrees between servers: {source!r}")
+            checked[source] = gaps
+    if report is not None:
+        with Path(report).open("w") as stream:
+            out = csv.writer(stream, lineterminator="\n")
+            out.writerow(("source", "outcome", "feature", "start_byte", "end_byte",
+                          "spelling_hex", "scope", "xml_sites"))
+            for source, gaps in sorted(checked.items()):
+                for start, end, spelling, scope, sites in gaps:
+                    out.writerow((source, *cases[source], start, end, spelling, scope, sites))
+
+
 def directory_cases(sql):
     """Reuse the existing GC04 rejects and root controls, not optional USE inputs."""
     def block(label):
@@ -1562,7 +1691,7 @@ def check_corrections(rules):
 
 def check_derivations(grammar, report=None, runtime=(), required_site_report=None,
                       syntax_group_report=None, cases=None, token_runtime=(), token_occurrence_report=None,
-                      directory_runtime=(), directory_report=None):
+                      directory_runtime=(), directory_report=None, separator_runtime=(), separator_report=None):
     """Check the expected decisions in the actual SQL corpus against the XML."""
     sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
     cases = list(corpus_cases(sql)) if cases is None else list(cases)
@@ -1678,6 +1807,8 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
         check_token_occurrences(grammar, token_runtime, token_occurrence_report)
     if directory_runtime or directory_report is not None:
         check_directory_evidence(grammar, directory_runtime, directory_report)
+    if separator_runtime or separator_report is not None:
+        check_separator_occurrences(grammar, separator_runtime, separator_report)
 
 
 def check_c16_expression_catalog_sites(audit, groups):
@@ -1983,7 +2114,8 @@ def check_descriptions(conditions):
 
 
 def inventory(pdf, annex, report=None, runtime=(), required_site_report=None, syntax_group_report=None,
-              token_runtime=(), token_occurrence_report=None, directory_runtime=(), directory_report=None):
+              token_runtime=(), token_occurrence_report=None, directory_runtime=(), directory_report=None,
+              separator_runtime=(), separator_report=None):
     text = subprocess.check_output(["pdftotext", "-layout", pdf, "-"], text=True)
     toc = text.split("Annex A (informative)", 1)[0]
     toc = toc[re.search(r"^1\s+Scope\.", toc, re.M).start():]
@@ -2037,7 +2169,8 @@ def inventory(pdf, annex, report=None, runtime=(), required_site_report=None, sy
     check_arities(grammar)
     check_derivations(grammar, report, runtime, required_site_report, syntax_group_report,
                       token_runtime=token_runtime, token_occurrence_report=token_occurrence_report,
-                      directory_runtime=directory_runtime, directory_report=directory_report)
+                      directory_runtime=directory_runtime, directory_report=directory_report,
+                      separator_runtime=separator_runtime, separator_report=separator_report)
     conditions = ET.parse(annex / "ISO_IEC_39075(en)-conditions.xml").getroot()
     check_descriptions(conditions)
     codes = [node.attrib["code"] + code for node in conditions
@@ -2113,10 +2246,15 @@ if __name__ == '__main__':
                         help="check actual root-profile parser/public/token evidence (repeat per server)")
     parser.add_argument("--directory-report", type=Path,
                         help="write constrained directory evidence without changing the program corpus")
+    parser.add_argument("--separator-evidence", type=Path, action="append", default=[],
+                        help="check actual bounded C separator and public evidence (repeat per server)")
+    parser.add_argument("--separator-report", type=Path,
+                        help="write bounded gap derivations separately from token occurrence coverage")
     args = parser.parse_args()
     out = csv.writer(sys.stdout, lineterminator="\n")
     out.writerow(["section", "productions", "lists", "syntax", "general", "restrictions", "conditions", "choices"])
     out.writerows(inventory(args.pdf, args.annex, args.derivation_report, args.runtime_evidence,
                             args.required_site_report, args.syntax_group_report,
                             args.token_evidence, args.token_occurrence_report,
-                            args.directory_evidence, args.directory_report))
+                            args.directory_evidence, args.directory_report,
+                            args.separator_evidence, args.separator_report))

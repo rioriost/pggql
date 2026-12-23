@@ -254,6 +254,71 @@ class InventoryTests(unittest.TestCase):
             with self.subTest(damaged=damaged != sql), self.assertRaises(ValueError):
                 extract(damaged)
 
+    def test_separator_gap_uses_corrected_xml_and_bounded_prose(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        grammar = ET.fromstring(
+            '<grammar><BNFdef name="separator"><rhs><group><alt><BNF name="comment"/></alt>'
+            '<alt><BNF name="whitespace"/></alt></group><repeat/></rhs></BNFdef>'
+            '<BNFdef name="whitespace"><rhs><seeTheRules/></rhs></BNFdef>'
+            '<BNFdef name="comment"><rhs><alt><BNF name="simple comment"/></alt>'
+            '<alt><BNF name="bracketed comment"/></alt></rhs></BNFdef>'
+            '<BNFdef name="simple comment"><rhs><terminalsymbol>//</terminalsymbol>'
+            '<opt><BNF name="simple comment character"/><repeat/></opt><BNF name="newline"/></rhs></BNFdef>'
+            '<BNFdef name="simple comment character"><rhs><seeTheRules/></rhs></BNFdef>'
+            '<BNFdef name="newline"><rhs><seeTheRules/></rhs></BNFdef>'
+            '<BNFdef name="bracketed comment"><rhs><terminalsymbol>/*</terminalsymbol>'
+            '<BNF name="bracketed comment contents"/><terminalsymbol>*/</terminalsymbol></rhs></BNFdef>'
+            '<BNFdef name="bracketed comment contents"><rhs><seeTheRules/></rhs></BNFdef></grammar>')
+        with patch.dict(indexer["SeparatorOccurrenceAudit"].__init__.__globals__,
+                        corrected_grammar=lambda tree: tree):
+            audit = indexer["SeparatorOccurrenceAudit"](grammar)
+        scope, sites = audit.separator(" /*é*/\t//note\r\n")
+        self.assertEqual(scope, "bounded-prose-atoms")
+        self.assertIn("1:rhs:production:derived", sites)
+        self.assertIn("2:rhs:production:instantiated", sites)
+        self.assertIn("8:rhs:production:instantiated", sites)
+        self.assertEqual(audit.separator("//note"), ("optional-eof-extension", ""))
+        for invalid in ("/*unterminated", "@", "/*界*/"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                audit.separator(invalid)
+
+    def test_separator_fixture_extraction_is_strict(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        extract = indexer["separator_cases"]
+        sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()
+        cases = extract(sql)
+        self.assertEqual(len(cases), 12)
+        self.assertIn(("RETURN--note\r\nTRUE AS v", "ok", "GB02"), cases)
+        for damaged in (sql.replace("END $separator_occurrences$;", "", 1),
+                        sql.replace("'GB03-eof'", "'unknown'", 1)):
+            with self.subTest(damaged=damaged != sql), self.assertRaises(ValueError):
+                extract(damaged)
+
+    def test_separator_csv_preserves_crlf_source(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        check = indexer["check_separator_occurrences"]
+        source = "RETURN\r\nTRUE"
+
+        class FakeAudit:
+            def __init__(self, grammar):
+                pass
+
+            def check(self, actual, trace):
+                if actual != source or trace != "trace":
+                    raise ValueError("wrong source or trace")
+                return trace, []
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "evidence.csv"
+            with path.open("w", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(("source", "public_state", "public_value", "feature", "token_state", "tokens"))
+                writer.writerow((source, "00000", "t", "", "00000", "trace"))
+            with patch.dict(check.__globals__,
+                            separator_cases=lambda _: [(source, "ok", "mandatory")],
+                            SeparatorOccurrenceAudit=FakeAudit):
+                check(None, [path])
+
     def test_token_boundary_fixture_is_strict(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
         sql = (iso.ROOT / "test/sql/query_binding_tables.sql").read_text()

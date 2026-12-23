@@ -4663,6 +4663,71 @@ COPY (SELECT * FROM derivation_evidence ORDER BY corpus, source)
 \endif
 DROP TABLE derivation_evidence;
 
+CREATE TEMP TABLE separator_evidence (
+    source text PRIMARY KEY, public_state text, public_value boolean,
+    feature text, token_state text, tokens text
+);
+
+DO $separator_occurrences$
+DECLARE
+    item record;
+    source text;
+    public_state text;
+    public_value boolean;
+    token_state text;
+    trace text;
+    feature text;
+BEGIN
+    PERFORM set_config('pg_gql.allow_double_minus_comments', 'on', true);
+    FOR item IN SELECT * FROM (VALUES
+        ($q$RETURN/**/TRUE AS v$q$, 'ok', 'mandatory'),
+        ($q$/*é*/ RETURN<LF>TRUE AS v /*end*/$q$, 'ok', 'mandatory'),
+        ($q$RETURN/*one*//*two*/TRUE AS v$q$, 'ok', 'mandatory'),
+        ($q$RETURN/*first<LF>line*/TRUE AS v$q$, 'ok', 'mandatory'),
+        ($q$RETURN<TAB>TRUE AS v<CR><LF>$q$, 'ok', 'mandatory'),
+        ($q$RETURN//note<LF>TRUE AS v$q$, 'ok', 'GB03'),
+        ($q$RETURN--note<CR><LF>TRUE AS v$q$, 'ok', 'GB02'),
+        ($q$RETURN TRUE AS v//tail$q$, 'ok', 'GB03-eof'),
+        ($q$RETURNTRUE AS v$q$, 'parse-error', 'mandatory'),
+        ($q$RETURN 1AS v$q$, 'lex-error', 'mandatory'),
+        ($q$RETURN TRUE AS v /*open$q$, 'lex-error', 'mandatory'),
+        ($q$RETURN/*a*/TRUE AS v/*/$q$, 'lex-error', 'mandatory')
+    ) AS cases(src, outcome, expected_feature)
+    LOOP
+        source := replace(replace(replace(item.src, '<TAB>', chr(9)), '<CR>', chr(13)), '<LF>', chr(10));
+        public_state := '00000';
+        public_value := NULL;
+        feature := '';
+        BEGIN
+            SELECT v INTO STRICT public_value FROM gql.request(source) AS t(v boolean);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            public_state := SQLSTATE;
+        END;
+        ASSERT (item.outcome = 'ok' AND public_state = '00000' AND public_value)
+            OR (item.outcome <> 'ok' AND public_state = '42000'), source;
+        IF item.outcome = 'ok' THEN
+            SELECT coalesce(string_agg(DISTINCT feature_id, ',' ORDER BY feature_id), '')
+                INTO feature FROM gql.flag(source) WHERE feature_id IN ('GB02', 'GB03');
+            ASSERT feature = replace(item.expected_feature, '-eof', '')
+                OR (item.expected_feature = 'mandatory' AND feature = ''), source;
+        END IF;
+        token_state := '00000';
+        trace := NULL;
+        BEGIN
+            trace := pg_temp.token_occurrences(source,true);
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            token_state := SQLSTATE;
+        END;
+        ASSERT (item.outcome = 'lex-error') = (token_state = '42000'), source;
+        INSERT INTO separator_evidence VALUES (source,public_state,public_value,feature,token_state,trace);
+    END LOOP;
+END $separator_occurrences$;
+\if :{?separator_evidence}
+COPY (SELECT * FROM separator_evidence ORDER BY source)
+    TO :'separator_evidence' WITH CSV HEADER;
+\endif
+DROP TABLE separator_evidence;
+
 -- §14.10 SR 4 c). RETURN aliases in compound sort keys have the same
 -- scope as bare aliases. Hidden bindings stay available without DISTINCT.
 DO $compound_return_order$
