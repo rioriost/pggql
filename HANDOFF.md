@@ -8,9 +8,12 @@ clean、新規 commit・製品差分なしと報告した。中央の C1 後続
 C1/C9 とも製品挙動・共通 verdict は不変。以下の runtime は C9 担当の実行に
 帰属し、中央では再実行していない。
 
-必須 ambient MATCH/RETURN の open property を使う81 scalar witnesses のうち、
+ambient MATCH/RETURN の open property を使う81 scalar witnesses のうち、
 PG18.7/19.0 Bookworm とも69成功（返却値が resolved heading の宣言型に
-membership=true）、12は選択 BOOL/STRING operand の期待 `22G03`。
+membership=true）、12は選択 BOOL/BYTESTRING operand の期待 `22G03`。
+初報の STRING は、詳細照会で `convert_to('7','UTF8')` の BYTESTRING と判明した。
+数値演算と query 構文の必須経路の観測であり、任意型 BYTESTRING の入力や
+`gql.flag` が空であることだけを最低必須機能の根拠にはしない。
 両版の `(value, scale, state, membership)` は一致。別に population/membership
 5対照、整数端点 consumer 4、predicate consumer 4が成功。CASE 重複枝・
 2行・空入力・欠落 property も調査した。観測した例は `7.000→INT32`、
@@ -22,8 +25,11 @@ general numeric、`7e0→FLOAT`。raw EXACT の program replay では
 観測用の scratch ambient graph 付き membership helper と NOTICE 計測は撤去済み。
 各 PG の撤去後 regression
 `make -s -f Makefile.pgxs installcheck REGRESS="query_type_resolution query_binding_tables" ISOLATION= TAP_TESTS=`
-は2/2成功。81入力個別の完全 fixture と観測実験コマンドはまだ報告されておらず、
-これらの観測が永続 fixture として再実行可能とは主張しない。Cor.1 原文の
+は2/2成功。以下の入力構成と実行方法は、削除済み作業履歴から担当が転記した
+歴史的 provenance。実験 SQL、観測差分、ログ、コンテナは現存せず、
+これらの観測が永続 fixture として再実行可能とは主張しない。
+**未計測の基準版で前段66件と対照を実行した後、計測入り版で最終81件を実行した。
+最終81件全体は未計測バイナリで独立再実行されていない。** Cor.1 原文の
 直接確認は C1/C9 とも今回未実施。担当による §22.10 の list truncation
 `2202F` に関する限定判断を scalar 候補修正の証拠としない。
 
@@ -36,7 +42,77 @@ reference 候補の一般 minimality/ambiguity consumer、program-sign、legacy 
 `4.12.6:D1/D2` `4.13.3:D2` `4.14.1:D3` `4.14.3:D8` と C9 は partial。
 次の限定対象は `form_projected_tuple` 公開境界で必須 carrier 一種類の値と
 descriptor の membership 保存。coordinator が C9 担当へ継続依頼済みで、
-その結果と81 witness の詳細照会は未着。重複調査せず結果を統合する。
+その結果は未着。重複調査せず結果を統合する。
+
+### C9 81 witness の入力構成と実行履歴
+
+open graph `c9` の `:N` に整数 `k` と `v` を持つ11行を
+`gql.pack_property_map` で作成した。表の membership は assignment 前の元 frame
+について、順に `gql._scalar_is_typed(frame,0,ARRAY[1,0,32])`、
+同 `ARRAY[1,0,64]`、`gql._scalar_is_typed(frame,4,ARRAY[]::integer[])` の結果。
+値の表記と宣言尺度は別に比較した。
+
+| k | v の作成 | 演算結果 / scale | 元 frame の INT32 / INT64 / 全 exact membership |
+| --- | --- | --- | --- |
+| 1 | `pack_exact_scalar(7.000)` | `7 / 0` | true / true / true |
+| 2 | `pack_exact_scalar(2147483648.000)` | 同値 / 0 | false / true / true |
+| 3 | `pack_exact_scalar(9223372036854775807.000)` | 同値 / 0 | false / true / true |
+| 4 | `pack_exact_scalar(9223372036854775808.000)` | 同値 / 3 | false / false / true |
+| 5 | `pack_exact_scalar(7.250)` | `7.25 / 3` | false / false / true |
+| 6 | `pack_exact_scalar(0.0001)` | `0.0001 / 4` | false / false / true |
+| 7 | `pack_property_scalar(7::float8)` | approximate 7 / exact scale NULL | false / false / false |
+| 8 | `pack_property_scalar(7)` | `7 / 0` | true / true / true |
+| 9 | `pack_property_scalar(true)` | `22G03` | false / false / false |
+| 10 | `pack_property_scalar(convert_to('7','UTF8'))` | `22G03` | false / false / false |
+| 11 | SQL NULL frame | NULL / NULL | 対象外 |
+
+基本 source は `MATCH (n:N) WHERE n.k=<k> RETURN <expr> AS v`。
+各11入力について次の6式を用いた66件。
+
+- `+n.v` と `n.v*1`。
+- `CASE ` に `WHEN FALSE THEN 0 ` を520回続け、
+  `WHEN n.k=<k> THEN +n.v ELSE 0 END`。同じ構成で選択枝を `n.v*1` とした式。
+- `CASE WHEN EXISTS { RETURN n.k AS witness } THEN +n.v ELSE 0 END`。
+  同じ構成で選択枝を `n.v*1` とした式。
+
+さらに `k=1,4,5,7,11` の各入力で、`(+n.v)`、`(n.v*1)`、`(n.v)` の末尾に
+`+0` を520回続けた3式、計15件を追加し合計81件。
+各要求で `gql.flag` が空、`gql.request` の値/尺度または期待 `22G03` を確認。
+成功69件は scratch 拡張した `test/types.c::pg_gql_test_scalar_table_membership`
+の `pg_temp.member_on_graph(source,1,NULL,'c9')` で実行時 heading に対する
+返却値 membership を検査した。失敗12件は `k=9,10` の各6式で、追加 replay
+は上記の成功5入力のみ。PG18/19 の `(value, scale, state, membership)` を完全比較。
+program-arithmetic の実観測は replay のみで、CASE/EXISTS という構文名だけでは
+program dispatch を立証しない。
+
+別枠の13対照も担当の観測に帰属する。
+
+- population/membership 5件。同じ `7.000` を持つ `:Duplicate` 2行について
+  `RETURN +n.v` と `RETURN CASE WHEN n.v IS NOT NULL THEN n.v ELSE n.v END` は
+  各2行の membership 成立、`:Absent` は0行、`k=11` は NULL 1行、
+  全11行の `RETURN n.v` は membership 成立。
+- 整数端点4件。`:Duplicate` の2行を `-2147483648.000`、
+  `-9223372036854775808.000` に順に更新し、各 `-n.v` は `22003`、
+  各 `-(n.v+0)` は正の絶対値と2行の membership 成立。
+- predicate 4件。別 graph `c9single` の1行を `7.000`、`2147483648.000`、
+  `7.250` に順に設定し、`MATCH (n) WHERE ` に `n.v=n.v AND ` を80回続け
+  `+n.v=n.v RETURN n.v AS v` とした source は元値/scale 3と heading membership
+  を保持。`-2147483648.000` では末尾を
+  `-n.v=2147483648 RETURN n.v AS v` とすると `22003`。
+
+担当が転記した主実行コマンド（参照する SQL とコンテナは削除済み）:
+
+```sh
+container exec pggql-c9-bef73-18 sh -c 'cd /work/pg18 && runuser -u postgres -- sh tools/test-container.sh psql -X -v ON_ERROR_STOP=1 -f /work/c9.sql'
+container exec pggql-c9-bef73-19 sh -c 'cd /work/pg19 && runuser -u postgres -- sh tools/test-container.sh psql -X -v ON_ERROR_STOP=1 -f /work/c9.sql'
+```
+
+helper の scratch 拡張は第4引数 graph を `gql_validate_query_graph`→
+`gql_plan_query` に渡すもの（元 helper には ambient graph がない）。
+`property.c` にも候補と dispatch を観測する scratch NOTICE を挿入した。
+この計測差分は保存・採用せず撤去し、復元後の2 regression の成功と、
+最終81件の計測入り観測を区別する。今回この記述から合成 fixture や replay を
+新規作成しておらず、永続回帰へ昇格させていない。
 
 ## 前回の再開点：C1 host transaction class と pin（2026-12-23）
 
