@@ -4166,6 +4166,48 @@ check_open_quotient_descriptor(void)
 	VERIFY(!isnull && DatumGetBool(result));
 }
 
+/* §22.18 SR 7–9. Identical dynamic result types contribute once,
+ * irrespective of which numeric arm supplies the result. */
+static void
+check_open_quotient_choices(void)
+{
+	static const char projection[] =
+		"RETURN n.v/2 AS q,CASE WHEN TRUE THEN n.v/2 ELSE n.v/4 END AS c_first,"
+		" CASE WHEN FALSE THEN n.v/2 ELSE n.v/4 END AS c_last,"
+		" COALESCE(n.v/2,n.v/4) AS chosen";
+	static const char sql[] =
+		"SELECT array_agg(q.exact ORDER BY q.exact) = ARRAY[0.5,1]::numeric[]"
+		" AND bool_and(f.exact = q.exact AND l.exact = q.exact/2 AND c.exact = q.exact)"
+		" AND bool_and(scale(f.exact) = 1000 AND scale(l.exact) = 1000 AND scale(c.exact) = 1000)"
+		" FROM gql.request($1) AS r(q gql.property_scalar, c_first gql.property_scalar,"
+		" c_last gql.property_scalar, chosen gql.property_scalar),"
+		" LATERAL gql.unpack_numeric_scalar(r.q) q,"
+		" LATERAL gql.unpack_numeric_scalar(r.c_first) f,"
+		" LATERAL gql.unpack_numeric_scalar(r.c_last) l,"
+		" LATERAL gql.unpack_numeric_scalar(r.chosen) c";
+	static const char *const scopes[] = {"MATCH (n:N)", "MATCH (n:Missing)"};
+	static const char *const names[] = {"c_first", "c_last", "chosen"};
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(psprintf("%s %s", scopes[0], projection));
+	Datum		result;
+	bool		isnull;
+
+	for (int i = 0; i < lengthof(scopes); i++)
+	{
+		const GqlQuery *query = fixed_result_query("ctx25", psprintf("%s %s", scopes[i], projection));
+		const GqlValueType *quotient = checked_result_field(query, "q", GQL_TYPED_ANY, true, -1);
+
+		for (int j = 0; j < lengthof(names); j++)
+			VERIFY(!gql_type_precedence(quotient, checked_result_field(query, names[j], GQL_TYPED_ANY, true, -1)));
+	}
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) UNION ALL SELECT FROM gql.flag($1,'ctx25')",
+							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull && DatumGetBool(result));
+}
+
 /* An occurrence input can vary in value while its declaration remains
  * fixed across every arm using the shared probe. */
 static void
@@ -5662,6 +5704,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_shared_literal_null_sites();
 	check_open_float_context();
 	check_open_quotient_descriptor();
+	check_open_quotient_choices();
 	check_implicit_property_order();
 	q = working_query("RETURN SESSION_USER AS u,TRUE AS b,(UNKNOWN) AS z,NULL AS d,"
 					  "(TRUE AND FALSE) AS x,NOT (FALSE IS TRUE) AS y,'a''b' AS s");

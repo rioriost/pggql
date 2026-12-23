@@ -48971,8 +48971,8 @@ known_exact_arithmetic_scale(const GqlScalarExpr *expr)
 	return Max(left, right);
 }
 
-/* §20.7 SR 5 and §22.18 SR 7–9. A choice with one result
- * expression and NULL alternatives keeps that dynamic declaration. */
+/* §20.7 SR 5 and §22.18 SR 7–9. NULL alternatives add no scale.
+ * Preserve the scale when every value-producing arm agrees. */
 static int
 known_projection_exact_scale(const GqlScalarExpr *expr)
 {
@@ -48980,23 +48980,26 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 	{
 		List	   *results = choice_results(expr);
 		ListCell   *cell;
-		const GqlScalarExpr *value = NULL;
+		int			scale = GQL_UNKNOWN_EXACT_SCALE;
 
 		foreach(cell, results)
 		{
 			const GqlScalarExpr *arm = lfirst(cell);
+			int			arm_scale;
 
 			if (!arm || untyped_null_literal(arm))
 				continue;
-			if (value)
+			arm_scale = known_exact_arithmetic_scale(arm);
+			if (arm_scale == GQL_UNKNOWN_EXACT_SCALE ||
+				(scale != GQL_UNKNOWN_EXACT_SCALE && scale != arm_scale))
 			{
-				list_free(results);
-				return GQL_UNKNOWN_EXACT_SCALE;
+				scale = GQL_UNKNOWN_EXACT_SCALE;
+				break;
 			}
-			value = arm;
+			scale = arm_scale;
 		}
 		list_free(results);
-		expr = value;
+		return scale;
 	}
 	return known_exact_arithmetic_scale(expr);
 }
