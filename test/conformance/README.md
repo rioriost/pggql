@@ -569,11 +569,19 @@ XID_Continue as Mn; the versioned generated tables are checked separately
 against the published DerivedCoreProperties files. Neither this single
 instantiation nor the rejection establishes all XID/prose conditions.
 
-To collect the evidence, run `query_minimum.sql` in a fresh test database with
-`psql -X -v ON_ERROR_STOP=1 -v parameter_evidence=/tmp/parameter.csv -f
-test/sql/query_minimum.sql`; the path is on the database server. For each
-server, save that CSV separately, then use the official BNF with the existing
-bounded checker (no PDF needed):
+To collect the evidence, run the following on the database server as the OS
+user running a fresh isolated test cluster, with a fresh test database selected:
+
+```sh
+work=$(mktemp -d "${TMPDIR:-/tmp}/pggql-parameter.XXXXXXXX")
+psql -X -v ON_ERROR_STOP=1 -v parameter_evidence="$work/parameter.csv" \
+  -f test/sql/query_minimum.sql
+```
+
+The path must be writable by the database server. For each server, keep that
+CSV separately until the audit below completes, then remove `"$work/parameter.csv"`
+and its dedicated directory. Use the official BNF with the existing bounded
+checker (no PDF needed), substituting the two actual evidence paths:
 
 ```python
 import sys, xml.etree.ElementTree as ET

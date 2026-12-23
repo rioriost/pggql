@@ -1,6 +1,85 @@
 # pggql 1.0.2 開発の引き継ぎ
 
-## 現在の再開点：C27 COUNT NULL と C31 文字列 operand の限定報告（2026-12-23）
+## 現在の再開点：C16 parameter の限定接続と C8/C14 報告、C33 同期追試（2026-12-23）
+
+出発点は clean `f11e9d63a8245e4edca0300ef6ebbfd49b6315ca`。
+C16 候補 `91b658ec2166fa6d1ee33684b3d1cd99b90864bc` の直接親
+`263942599995a4f1abefbaf5169411048b52778f` と共通基準 `ac0187b` は tree
+`ccca8b90127e98c42a4db620885e23c16be75b32` で一致することを中央でも確認した。
+候補 commit だけを `8214b2611abafc94fcfa093d9311b7b752d14a09` として採用し、
+先行 merge や旧候補は再適用していない。
+対象は `test/check_conformance.py`、`test/conformance/{README.md,index.py}`、
+`test/sql/query_minimum.sql` の4ファイル（+145/-4）。採用時の4ファイル内容と
+binary diff は候補に完全一致し、diff SHA-256 は
+`0b545441c57c075f247738523d4c37790fe2f3b382420a4662b12ff04caf95d6`。
+その後 README の再現例だけを、サーバの OS user が専用 `mktemp -d` に作る
+CSV と監査後の清掃を示す例へ調整した。これは候補パッチの採用と区別する。
+C33 runner/docs、C9/C28/C1、製品、既存 verdict は保持した。
+
+### C16：U+0301 parameter の XML・C token・公開値
+
+補正 XML の必須整数 RETURN の経路は 459→460→715→621→707→710→713。
+713 の外部 `identifier extend` atom に U+0301 だけを与え、
+同じ `RETURN $́ AS v` の実 token
+`parameter:6:7:10:24cc81:cc81`、pre-plan AST `P[́]`、
+整数パラメータの公開値5を接続する。CSV の `public_value=t` は値5との比較結果。
+U+0378 は lexer/公開要求とも `42000` を確認するが、不適合入力にこの診断が
+規範的に必須という主張ではない。両公式 UCD では U+0301 は
+Continue=true/Start=false、U+0378 は両方 false。
+単一の外部 atom を与えた有限導出で、一般 XID/prose 条件を証明しない。
+
+候補担当の報告は Bookworm PG18.7/19.0 の `query_minimum` 各1/1、
+Python37件、公式 BNF 監査・変異拒否・両生成 header の UCD 照合成功。
+中央では採用 commit の独立 snapshot を各 Bookworm guest に build/install し、
+fresh database の `psql -Xq -v ON_ERROR_STOP=1
+-v parameter_evidence=/evidence/parameter{18,19}.csv -f test/sql/query_minimum.sql`、
+続いて `make -s -f Makefile.pgxs installcheck REGRESS=query_minimum ISOLATION= TAP_TESTS=`
+を実行した。両方 `# All 1 tests passed.`。
+実 CSV は両方とも候補報告と同じ SHA-256
+`4085d599fe3addfeefd79b924f2b4c00c0fa1f8011e3e5f18f3d2c466781a90f`。
+公式 BNF を独立取得し、SHA-256
+`24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f` を照合して
+`index.check_extended_parameter(grammar, [parameter18, parameter19])` が成功した。
+中央でも固定 UCD16/17 の上記2文字の分類を直接確認した。
+中央の `python3 -B test/check_conformance.py` も37/37成功した。
+
+固定 corpus 298、XML 249/327・残78、非production site 1,072、
+既存 token/separator 指標は更新しない。旧 corpus/report の全再生成は今回の中央では
+行っていない。§5.2/C16/P1 は partial。
+
+### C8/C14：session 束縛 DEC の通常/compiled 経路（担当報告）
+
+coordinator 経由の並行調査報告であり、中央再実行ではない。製品/テストの候補はない。
+`Reading` 3行の `CASE WHEN n.k IS NULL THEN NULL ELSE $measure END` に `*1`、
+session 束縛 exact `1.2300` を与えた。wide 形は到達しない
+`WHEN n.k IS NOT NULL AND FALSE THEN $measure` を520個加えたもの。
+planner terms は通常7/wide3,127、通常は非program、wide は compiled program で
+hybrid ではない。担当は実 `emit_scalar_frame_result` と evaluator を scratch 計測し、
+両 PG で nullable DEC・radix10・precision131076・scale4、
+1.2300 の2行と NULL の1行、空入力0行を確認した。
+元 numeric を再frameして型 membership を照合した有限証拠で、別実行の照合であり
+型と公開値の同時捕捉ではない。通常の unit fixture や JSONB のタグ復元と混ぜない。
+計測復元後の既存 `query_binding_tables` は両版各1/1との報告。
+規格本文/Cor.1 の直接照合はなく、一般 constructor/consumer 接続を証明しない。
+C8/C14 は partial のまま。
+
+### C33：新 fingerprint の同期追試へ
+
+`f11e9d63` の opt-in `tools/test-unicode-sync19{,-guest}.sh` は
+Bookworm test-base の隔離 guest 内に固定 checksum の PG19.0/ICU78.3 を構築する。
+host/image/stock Bookworm を変更せず、既存 `TEST_BASE_IMAGE` 経路と
+`unicode.sh`/`check_unicode` を使う構成のみの追加。
+旧 source fingerprint
+`88a419d5105a91725cebb50e9cde7fef1019e1aaf567a08d629585ac82a943e6` では
+PG18.7 Trixie/ICU76.1 と PG19.0/ICU78.3 の完全 suite が成功したが、
+新 SQL を含む今回の fingerprint は
+`b7982d7a708aa32f8ab9f85448c03c82d304b4fe3873fce174c61700cfb7381f`。
+旧結果を転用せず、この fingerprint で各同期 suite を一度ずつ追試する段階。
+通常 Bookworm の `24.2:2.version`、`24.2:2.UTS10`、`24.2:2.UAX15`、
+`24.2:2.UAX31` は unverified、Cor.1 Unicode 本文は未確認のまま。
+全製品4構成matrix/完全台帳は繰り返さず、P1 完了・1.0.2 完了とはしない。
+
+## 前回の再開点：C27 COUNT NULL と C31 文字列 operand の限定報告（2026-12-23）
 
 記録の出発点は clean `d7b82886c49139c67806fba8dc8359a8af88725c`。
 以下は並行調査担当から coordinator 経由で受領した報告であり、この中央での
