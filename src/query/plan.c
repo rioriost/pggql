@@ -5876,6 +5876,14 @@ substring_length_nullable(const GqlScalarExpr *length)
 	 * yields a material value on successful evaluation (§20.21). */
 	if (length->kind == GQL_SCALAR_CHAR_LENGTH)
 		return expression_descriptor(length->left)->nullable;
+	if (length->kind == GQL_SCALAR_REFERENCE && length->reference->unit_extremum &&
+		supported_numeric_type(length->reference->type) &&
+		length->reference->operand->kind == GQL_EXPR_COMPOUND)
+	{
+		/* §20.9 GR 5 and 7. A unit MIN/MAX yields NULL only
+		 * when its sole operand yields NULL. */
+		return substring_length_nullable(length->reference->operand->compound);
+	}
 	if (scalar_is_arithmetic(length) &&
 		!length->arithmetic_steps && !length->arithmetic_op_sql &&
 		!length->arithmetic_program_sql && !length->arithmetic_leaf_inputs &&
