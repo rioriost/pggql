@@ -1,5 +1,54 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：単位 extrema の片側choice加減算（2026-12-24）
+
+中央 `1af9cb29cc269c0caa1fce884023cd686cdcc815` に、直接親
+`442d530468e3186ba9b6ad952bf1f6c9047e4b0f` の候補
+`613532b554e207a7e4f5650b3cd91bc41cbfb51a` の4ファイル net のみを採用した。
+保護ref `refs/copilot/candidates/unit-extrema-choice-sides-bef73` は変更せず、
+候補tree `f4b647a74ead5b28db9a7bbd9ea91d2cce91e5fd`、
+binary diff SHA-256
+`fc67ccdeee26cb28a124a45eddc0fbfe056fc306781834f8da3c1d0e6d12ae3f`。
+製品/test fingerprint は
+`4e3230d564f0ce9bda31808ced5d6a430ae2cccb93d17393be34411c41e6c79b`、
+review fingerprint は
+`62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+旧左加算を再適用せず、plan.cと追跡回帰3ファイルのblobを候補と一致させる。
+下節の442d530の4構成実績を新入力への成功に転記しない。
+
+候補担当の別実測は、通常Bookworm PG18.7/19.0で各144条件
+（16/17因子、COALESCE/searched CASE/同尺度NULLIF、X+0/0+X/X-0/0-X、
+1/2/0件、MIN/MAXの即時比較）。親は新しい3形の17因子・非空で各36件の
+`22003`、候補は各144件が期待どおりだった。両flag空だけで必須性を判断しない。
+別instrumentationは各版72件のoperand/MIN/MAX型観測と96件の評価観測で、
+1/2/0件のCOALESCE/CASEは16/32/0回、
+NULLIF(P,P-P)は48/96/0回、NULLIF(P,P)は32/64/0回の乗算を区別した。
+通常のSQL5/5・全TAP5ファイル231/231・static41/41も両版で成功。
+必要helperの条件、NULL警告、真のnumeric公開の `22003`、
+未選択/到達の診断と遅延評価を回帰で区別する。
+
+PG18はSQL/TAPと無計測probe成功後、別scratch traceの予約語aliasが構文エラーと
+なったため、そのaliasだけを訂正したtrace単独を再実行した。製品の失敗や
+通常fixtureの再試行と混同しない。候補担当receiptはsession
+`bef73bf6-7cca-433f-b0a8-aaaecd372b26` の
+`files/unit-extrema-choice-sides-receipt.txt`、SHA-256
+`805db027bb1bd3a7e356060436de96de2a6397300e058f3c96e5d709923a21cd`。
+候補担当のparent18/19 log SHAは
+`76a308ec32f1aa191a97170449355833fe4a9c773c14cad640c7cd476cbb4ae6` /
+`c22e13b5193f9e9611d2ebda20d1df469daff5d066a726a035d32e9957298dd1`、
+candidate18/19は
+`604e53615dc242764caf2a4c6954e9ec44d02ac962634d8ad9ec265db27988ff` /
+`eeb7cb2057909295456c87ff0e02eac6aac1017af747a5ac52c22a82991e0958`、
+PG18訂正traceは
+`172c2c6dfac9d9a836b1b4f1dd25092227071de9dd61f8f5f6000b0c3213dc5b`。
+
+範囲は非optional MATCH・非grouped unit extremaの直接比較で、
+一方だけclosed choiceの二項ADD/SUBTRACTに限る。
+両choice/乗除算/単項/一般GROUP等は未対応で、全routeの証明ではない。
+既存COUNT・直接choice・算術のみ、所有条件・遅延・警告を保持する。
+候補担当は全SQL/isolationや同期profileを実行しておらず、
+新入力の4構成検証は別途実行する。coverage/scope/verdict/C33/P2/P3は不変。
+
 ## 再開点追記：442d530 の新4構成検証（2026-12-24）
 
 左choice加算を採用した固定 `442d530468e3186ba9b6ad952bf1f6c9047e4b0f`、

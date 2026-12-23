@@ -30519,9 +30519,13 @@ wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
 	if (is_choice(value) || value->kind == GQL_SCALAR_NULLIF)
 		return wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
 	return (unit_extremum_plain_arithmetic(value) ||
-			(!plan->nullable_match && value->kind == GQL_SCALAR_ADD && value->right &&
-			 unit_extremum_plain_arithmetic(value->right) &&
-			 unit_extremum_choice_primary(value->left, &input))) &&
+			(!plan->nullable_match &&
+			 (value->kind == GQL_SCALAR_ADD || value->kind == GQL_SCALAR_SUBTRACT) &&
+			 value->right &&
+			 ((unit_extremum_plain_arithmetic(value->right) &&
+			   unit_extremum_choice_primary(value->left, &input)) ||
+			  (unit_extremum_plain_arithmetic(value->left) &&
+			   unit_extremum_choice_primary(value->right, &input))))) &&
 		wide_exact_arithmetic(value, &input);
 }
 

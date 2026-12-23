@@ -183,7 +183,7 @@ is($node->safe_psql('postgres', q{
         nonnull integer;
         all_true boolean;
         slot integer := 0;
-        with_add boolean;
+        form text;
         wanted text;
     BEGIN
         FOREACH operand IN ARRAY ARRAY[
@@ -194,11 +194,16 @@ is($node->safe_psql('postgres', q{
             slot := slot+1;
             FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
                 FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
-                    FOREACH with_add IN ARRAY ARRAY[false,true] LOOP
-                        IF with_add AND slot=4 THEN CONTINUE; END IF;
+                    FOREACH form IN ARRAY ARRAY['direct','left_add','right_add','left_sub','right_sub'] LOOP
+                        IF form<>'direct' AND slot=4 THEN CONTINUE; END IF;
                         q := 'MATCH (:One) RETURN '||fn||'('||quant||
-                            CASE WHEN with_add THEN '('||operand||'+0)' ELSE operand END||')>0 AS v';
-                        wanted := CASE WHEN with_add THEN coalesce(add_states[slot],states[slot])
+                            CASE form WHEN 'left_add' THEN '('||operand||'+0)'
+                                WHEN 'right_add' THEN '(0+('||operand||'))'
+                                WHEN 'left_sub' THEN '('||operand||'-0)'
+                                WHEN 'right_sub' THEN '(0-('||operand||'))'
+                                ELSE operand END||
+                            CASE WHEN form='right_sub' THEN ')<0 AS v' ELSE ')>0 AS v' END;
+                        wanted := CASE WHEN form<>'direct' THEN coalesce(add_states[slot],states[slot])
                             ELSE states[slot] END;
                         state := '00000';
                         BEGIN
