@@ -30273,7 +30273,8 @@ wide_exact_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *source)
 
 	if (!wide_exact_arithmetic_node(expr, source))
 		return false;
-	if (wide_unit_sum_arithmetic(expr, source))
+	/* Multiplication still needs the general product scale and helper checks. */
+	if (expr->kind != GQL_SCALAR_MULTIPLY && wide_unit_sum_arithmetic(expr, source))
 		return expr->kind == GQL_SCALAR_DIVIDE ? wide_exact_division_available() :
 			wide_exact_addition_available();
 	if (wide_exact_unsupported_descendant(expr, source, false, &wide, &needs_addition, &needs_division))
@@ -30641,7 +30642,8 @@ wide_unit_sum_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *sourc
 		const GqlScalarExpr *peer;
 
 		/* Only a final comparison may consume the arithmetic without publishing it. */
-		if ((expr->kind != GQL_SCALAR_SUBTRACT && expr->kind != GQL_SCALAR_ADD) || !compare ||
+		if ((expr->kind != GQL_SCALAR_SUBTRACT && expr->kind != GQL_SCALAR_ADD &&
+			 expr->kind != GQL_SCALAR_MULTIPLY) || !compare ||
 			(compare->left != expr && compare->right != expr))
 			return false;
 		peer = compare->left == expr ? compare->right : compare->left;

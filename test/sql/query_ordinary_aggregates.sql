@@ -401,5 +401,94 @@ BEGIN
     PERFORM gql.request('DROP GRAPH unit_sum_addition');
 END $wide_unit_sum_addition$;
 
+DO $wide_unit_sum_multiplication$
+DECLARE
+    p text;
+    s text;
+    form text;
+    heading record;
+    expected record;
+    factors integer;
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH unit_sum_multiplication ANY');
+    PERFORM gql.request('USE unit_sum_multiplication INSERT (:One),(:Many),(:Many),(:Many)');
+    PERFORM gql.request('SESSION SET GRAPH unit_sum_multiplication');
+    FOR factors IN 16..17 LOOP
+        p := '((1/3)' || repeat('*(1/3)',factors-1) || ')';
+        s := 'SUM(' || p || ')';
+        FOR heading IN SELECT * FROM (VALUES ('One',1),('Many',3),('Missing',0)) AS rows(label,n)
+        LOOP
+            FOREACH form IN ARRAY ARRAY[s||'*0','0*'||s]
+            LOOP
+                FOR expected IN SELECT * FROM (VALUES ('=0',true),('<>0',false)) AS tests(comparison,v)
+                LOOP
+                    q := format('MATCH (:%s) RETURN %s%s AS v',
+                                heading.label,form,expected.comparison);
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                        NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_multiplication')),q;
+                    ASSERT (SELECT count(*)=heading.n AND count(v)=heading.n AND
+                            coalesce(bool_and(v IS NOT DISTINCT FROM expected.v),true)
+                            FROM gql.request(q) AS t(v boolean)),q;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    FOR heading IN SELECT * FROM (VALUES ('One',1),('Many',3),('Missing',0)) AS rows(label,n)
+    LOOP
+        FOREACH form IN ARRAY ARRAY['SUM('||p||'*NULL)*0','0*SUM('||p||'*NULL)']
+        LOOP
+            q := format('MATCH (:%s) RETURN %s=0 AS v',heading.label,form);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_multiplication')),q;
+            ASSERT (SELECT count(*)=heading.n AND count(v)=0
+                    FROM gql.request(q) AS t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    FOREACH form IN ARRAY ARRAY['SUM('||p||'*(1/0))*0','0*SUM('||p||'*(1/0))']
+    LOOP
+        q := 'MATCH (:One) RETURN '||form||'=0 AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_multiplication')),q;
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'zero multiplication suppressed its SUM operand error';
+        EXCEPTION WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - division by zero',q;
+        END;
+        q := 'MATCH (:Missing) RETURN '||form||'=0 AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_multiplication')),q;
+        ASSERT (SELECT count(*)=0 FROM gql.request(q) AS t(v boolean)),q;
+    END LOOP;
+    ALTER FUNCTION gql._wide_exact_add(bytea,bytea,boolean) RENAME TO _wide_exact_add_saved;
+    FOREACH form IN ARRAY ARRAY[s||'*0','0*'||s]
+    LOOP
+        q := 'MATCH (:One) RETURN '||form||'=0 AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_multiplication')),q;
+        ASSERT (SELECT count(*)=1 AND count(v)=1 AND bool_and(v IS TRUE)
+                FROM gql.request(q) AS t(v boolean)),q;
+    END LOOP;
+    ALTER FUNCTION gql._wide_exact_add_saved(bytea,bytea,boolean) RENAME TO _wide_exact_add;
+    FOREACH form IN ARRAY ARRAY[s||'*1','1*'||s]
+    LOOP
+        q := 'MATCH (:One) RETURN '||form||' AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_multiplication')),q;
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v numeric);
+            RAISE EXCEPTION 'published unrepresentable nonzero product';
+        EXCEPTION WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - numeric value out of range',q;
+        END;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+    PERFORM gql.request('DROP GRAPH unit_sum_multiplication');
+END $wide_unit_sum_multiplication$;
+
 DROP EXTENSION pg_gql;
 SELECT 'ordinary aggregate scope, horizontal groups and legacy subexpressions checked';
