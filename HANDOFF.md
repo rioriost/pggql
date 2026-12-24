@@ -1,3 +1,53 @@
+## 再開点追記：C16 White_Space bridge と C1 有限観測（2026-12-24）
+
+中央親 `c59cb19542ce6de62191f8622f880433c45ab798` に、別基底
+`f3597e788add0388377f5e339a060ba7d06582af` からruntime候補
+`0e00e28f23fcaf57fb1ced173ab01d51f44c6584`、CSV修正
+`cd3f97140268d55050944b735be098c98bf29358` の順に適用した。
+それぞれ保護ref `refs/copilot/candidates/whitespace-repertoire-IBaE4y55` /
+`refs/copilot/candidates/whitespace-csv-0tlvnlGS`。中央の適用commitは
+`f289c479173fefc496d62e6190bc3e0e9e9d27cb` /
+`d713a46b0018ae8c1d174c30a8d89ae92961304d`。
+対象は `test/check_conformance.py`、`test/conformance/README.md`、
+`test/conformance/whitespace_bridge.py`、`test/sql/query_minimum.sql` のみ。
+4 blobとも最終候補に一致し、中央親→適用後のbinary diff SHA-256
+`f7aa8b4b0291b7c1c3bd34517969da304e6375f06a96531738fe8d9d451e72da`
+は候補基底→最終候補と同一。CSV follow-up差分のSHA-256は
+`ac6c1fd93db67337a51cc37eb767ad69022529819c7d4ef627a48a8106af7073`。
+製品C、共通台帳、scope/verdictへの変更はない。
+
+**runtime候補担当の実測**は `0e00e28` に帰属し、receipt
+`1840b238-923c-4da7-9c0d-b00ba2a2d896/files/whitespace-repertoire-receipt.txt`
+SHA-256 `6b9cbbb7f12974d87fa9f653b62ded17b10dd5e80d397b98ddd87d9b2d77e135`。
+通常Bookworm PG18.7/Unicode16、PG19.0/Unicode17で、既存25 sourceと拒否3の実例、
+各100 UTF-8 skip spans（末尾25を含む）を観測。25点はpinned PropListの
+White_Space全集合と一致。XML 755のwhitespace choice/repeatと外部756の有限述語を接続し、
+756を直接XML terminalとしない。両版 `query_minimum` 各1/1、paired checker成功、
+static 45/45。先頭whitespace、comment/newline規則全体、§5.2全体は未閉鎖。
+固定298/249/327/残78/1,072 siteの集計は変更・再集計していない。
+
+**CSV follow-up担当の実測**は `cd3f971` に別帰属。receipt
+`1840b238-923c-4da7-9c0d-b00ba2a2d896/files/whitespace-csv-receipt.txt`
+SHA-256 `586f428576003321bb69398b83527a963e6a38fbcc64a3032779574119355f41`。
+正確なCSVヘッダー順と不足・余剰列/行を検証し、読書きにUTF-8を指定。
+focused 2件は成功、PG・実CSV・公式XML/UCDはfollow-upで再実行していない。
+中央統合後のquoted 1件とwhitespace 2件の直接静的テストは3/3成功。
+新たなPG実行・4構成matrixは行わず、旧matrixを新指紋に帰属させない。
+
+**C1別レーンの有限観測**は基底 `ab1fad4`、PG18.7のみ、製品修正なし。
+flag空の通常 `RETURN 1/0 AS v` はGQL DETAIL付き `22012`、続いてSQLSTATE
+`25P02`/INERROR、COMMIT tag `ROLLBACK`/adapter `40PGA` となり、
+先行SQL行と補助GQL書込みはいずれも消えた。明示SAVEPOINTでは
+ROLLBACK TO後に外側書込み/XIDを保持してCOMMIT。先行GQL書込みはGD01/GQ01の補助で、
+named MATCHの読み戻しも全programの最低適合証拠に含めない。
+既存TAP/clientと重複する基本引当であり、§24.5.3のsource optionと
+§4.6.4のhost boundaryを同一視せず、SAVEPOINT/handlerのstrict境界は保留。
+PG19未実施。probe/output SHA-256
+`8ea630f1137321ce04a338c66e0d0bebdfa6b39a4e8da503f7f47ddd36c71451` /
+`5aab3989d10e20b89289c08ee7121d93a5a8da8fdb1c70152ed84058dc64e6a0`。
+MATCH GA04試作とC33 private ICUは未採用。P1最低適合は未完であり、
+共通台帳/verdict/P2/P3、main/push/PR/tag、既存候補refsは変更していない。
+
 ## 再開点追記：C16 bounded quoted repertoire と別レーン証拠（2026-12-24）
 
 中央の前HEAD `ab1fad469322434a4e37824144ecd11c36f921a8` から、候補
