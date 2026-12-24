@@ -1,3 +1,69 @@
+## 再開点追記：C28/C5 shared EXISTS と C16外部root監査（2026-12-24）
+
+中央親 `14c42efdae55d58f6d4a149b48ed1a61ef6f514e` の上に、独立候補のnetのみを
+採用した。統合後の凍結 `e86b5b54a72be0650c646baebb568568e018c7c4`、
+tree `dcb5a011c161092ecb559c944482d64f2368b327`、product/test
+`12ea04b9fbff5d68da3fc5d3237aa05e8ac532fa926ea985714842810040e6fe`、
+review `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+前記87e462bの4構成matrixはこの新指紋に帰属させない。
+
+**C28通常匿名shorthand対照**：基底 `f3597e7` →候補
+`6a20fb9f7720652a239457394786c952b84b87e4` の `query_minimum.sql` のみ14行、
+full-index binary diff SHA-256
+`382d10de39e6cb02fb7768e76301063b7bef3d1fe092ead04653efa9365bfc57`。
+中央では変更済みWhite_Space hunkのためindex headerは異なるが、その他のパッチ本文は一致。
+候補担当の最終入力でPG18/19通常の `query_minimum` 各1/1。匿名bare witnessと
+implicit TRUE projectionの真偽が `(true,false)` / `(false,true)` と切替わり、
+両 `gql.flag` は空、公開引用alias `exists` と内部keyは別。
+合法な生成GQL名やshared alpha-equivalence全般の証明ではない。
+
+**C5 explicit shared test-only**：親 `da1eba3` →候補
+`291daa709bf8abad51d2eb9475a9c6b68cdd33e3` は `test/types.c` 214行追加、
+binary diff SHA-256 `f1699b824374fb8caf77e4895155ff97564c219e2c7d0cfe0f403e367447c7e5`。
+担当receipt `bef73bf6-7cca-433f-b0a8-aaaecd372b26/files/shared-empty-exists-receipt.md`
+SHA-256 `7a4032a914823a77ece761cded137400681911dcb41f5614305646e71c260848`。
+候補PG18/19通常の `query_minimum` は各1/1。PG18親の別instrumentationでは
+unitの180件にsites、匿名MATCHの非代表178件には物理sitesがなかったが、
+公開結果の不一致とはせず、回帰は将来のsite構築も許容する。
+
+**C5 filtered implicit sites限定修正**：親 `87e462b` →候補
+`eb2a56ea0106c9b6dc67f4e744e2c5a25662e03b` の `plan.c`/`test/types.c`/
+`query_minimum.sql`、通常diff SHA-256
+`57ece25333ca98fd5b92f393c732204bf95b32effe1646f9dc02244f01e53d8b`。
+担当報告では両stock PGでfail-firstと候補4 suite、formal 72を確認。
+rootの1/2/0行・正負の順各180 distinct site、predicate未評価と非代表pointer保持、
+公開値・両flagを検査した。代表との対応、unit空heading・固定匿名node/mapのguardに限る。
+全生成合法性/alpha-equivalence/§4.8.1全体は未閉鎖。
+中央統合時はC28とfiltered blockが要求する `Q286Materialized` の同一seedを、
+先に実行されるfiltered blockに一度だけ残した。その他の追加・削除行は候補どおり、
+C28の両公開値/flag対照も保持。元の候補実行は統合後の実測とは別帰属。
+
+**C16 external-root静的監査**：親 `87e462b` → `31c2fb9` →
+`82120c531b52b26d767f7c258ad1d8aa590c4742` の3ファイルnet、
+binary SHA-256 `a1b322ca191e3ed37b202496cd9918b904624317bc0019018fe3da6e0e8d8b2d`。
+最終3 blobは候補と一致。担当receipt
+`1840b238-923c-4da7-9c0d-b00ba2a2d896/files/external-root-inventory-receipt.txt`
+SHA-256 `ded2f81affc211ba4037e9bf3d1502e724b34ef0758ec604e1cfed210dd183e4`。
+公式補正XMLの固定8 rootは605/622/628/662/708/757/758/772。
+628/662の唯一の親chainは除外済456で停止、他は直接親なし。
+757/758は明示 `seeTheRules`。別routeの必須child使用はそのwrapperの導出ではない。
+25 feature arms/76直接参照（lexical 25、excluded 51）は別分類。
+この監査は外部proseの再監査でも構文導出証拠でもなく、固定298/249/327/残78/
+1,072 site・§5.2部分を維持する。
+
+**中央統合版の実測**：凍結commitの新規archiveを使い、network-none・2 CPU/6 GiBの
+専用guestでPG18.7→PG19.0通常を逐次build/installして
+`make -s -f Makefile.pgxs installcheck 'REGRESS=query_minimum query_type_flow query_type_propagation query_static_review' ISOLATION= TAP_TESTS=`
+は各4/4、対象以外のsuiteは未実施。PG18/19 raw SHA-256は
+`29ae572fbdc428a859b783beddc38a3f075395e8f4f32bba518c286e2530c400` /
+`2f39a33eec6a2006b1ea6fe8f3fe77c9f725a75a7ba2673f91eb8d3e8b90ebbc`。
+公式XML SHA-256 `24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f`
+をコピーして両分類を直接照合し、8 roots、757/758のopaque RHS、25 arms/76参照が一致。
+synthetic focused 2/2、全static 46/46も成功。全static raw SHA-256は
+`3f688aaaa72f9cc4533c071b27fe91606357189c8a2767267ac8230287ce3be1`。
+4構成matrix・同期Unicodeはこの統合版では未実施。
+P1最低適合は未完、共通台帳/verdict/C33 opt-in/P2/P3、main/push/PR/tag・既存refsは不変。
+
 ## 再開点追記：87e462b の新4構成検証（2026-12-24）
 
 凍結 `87e462b18a556376e9793599b50d52d60681b47c`（親
