@@ -1,3 +1,49 @@
+## 再開点追記：C25 unit SUM乗算候補の受入（2026-12-24）
+
+中央 `e785d44b1b416216a46ae2a719c1c95f1fc0f1a9` から保護refの直接子
+`baa946fc1ef826ae8b207421c566cf7808ab0dfa` へff-only採用。
+tree `f2d0cf22242b6fc5ffa4d70fb2171dcaa0d6f822`、差分は
+`src/query/plan.c` と `test/sql/query_ordinary_aggregates.sql` の2 files。
+比較直下のunit SUM乗算に限定し、公開数値の範囲外拒否は維持する。
+archive SHA-256（無prefix）
+`81bd73112f84dcee5233dd1e6bf621bc30c014f91bf95851acb458185ae0b33e`、
+matrix用prefix付きarchive
+`126f00da4a8a6cc9aa525da7a0d5fb30d930c33b434ade2039ee41139984820b`、
+binary net `8c261c695bcae7e5409108cfa11aa5122044660f2c29c90918cefa91cf8a2894`、
+product/test `d358fac03ca23dc68f4e75a28a16f4bd83346c436e6ad0ce9a5f599750fa44a3`、
+review `1ed36e620fbd8b729ceae67e70c0103669caacca68ce4041a56a9d16e8e615c2`。
+
+同じ凍結のstatic 48/48は先行実測を保持し再走していない。18:48の最初の
+stock PG18 resource gate拒否はguest未作成で、後の別途許可した4構成実行と区別する。
+後者はPG18.7/19.0×通常/同期の各構成でSQL48・isolation23・TAP実6 files/248
+（8/84/52/77/10/17、skip/TODOなし）、実77名とsuite順序、各stage指紋を確認。
+通常Bookworm ICU72はserver-only、同期PG18 ICU76/Unicode16/CLDR46と
+同期PG19 ICU78/Unicode17/CLDR48はfull。同期PG19のICU buildには警告がある。
+4構成の大きな生ログは未保全で、hash・詳細解析・実metadataを保持した。
+
+原本はsession-state相対 `19f85598-9f92-4701-a80c-43b9e59366b2/files/` の
+`c25-multiply-baa946f-four-profile-receipt.json`（SHA-256
+`ba149468bcb05de3b3b0452a39627216623600f5eec8b65b0441904e58b45a13`）と
+`c25-multiply-baa946f-four-profile-evidence.tar.gz`（SHA-256
+`47d7c21a056112c8f8d277227a18c37a01e9b584af47447029b3f12e1b512688`）。
+先行停止とstaticの原本は `c25-multiply-baa946f-static-gate-stop.json`。
+修正前baselineとfocused修正は別の実測であり、session-state相対
+`bef73bf6-7cca-433f-b0a8-aaaecd372b26/files/` の
+`c25-unit-sum-multiply-stock-receipt.txt`（SHA-256
+`e0d3d3e2ceb511a9c3ea605ed3561e72d50986131180ee05e179f5d7ad480656`）と
+`c25-unit-sum-multiply-fix-receipt.txt`（SHA-256
+`d28051511dd17e15153c28f1ab822820b1d518cae9a729588ded51485a370203`）を参照。
+matrix後の証拠packagingでshell変数未設定による停止があり、packagingのみ修正した。
+guest・static・probe・厳密解析は再走していない。
+
+各profileの実ケースから候補と旧中央のfresh catalogを独立評価し、全ruleの
+result/scope変更IDは0。必須1,325、通常pass 1,196 / partial 125 / unverified 4、
+同期pass 1,200 / partial 125 / unverified 0。partialは個別123と集約2
+（`24.2:model`、`24.2:semantics`）。fresh ledger SHA-256
+`fe9b1bacc5ab94943292626b29bf57281332301ec294e3b9491c40299a736f3c`。
+通常Unicodeの4未検証（version/UAX31/UAX15/UTS10）は別追跡し、
+conformance_percentはnull、P1は未完。台帳判定の昇格やリリースではない。
+
 ## 再開点追記：C7/C11/C25結合版の受入（2026-12-24）
 
 中央 `575190219ff5ff3e79042e1d9118ced5da913d02` から保護refの
