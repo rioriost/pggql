@@ -1,5 +1,42 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C7/C31 CASE複数警告のwire証拠（2026-12-24）
+
+中央親 `019655211000034c0d1ee809e4fda5f8a95e9569` から、
+独立test-only候補 `e3de13f447b8d44fff9c8013efe30ae70744b294`（tree
+`c1b53d9682d24137b4a1dfa96cf30bd00c3b68f7`、保持ref
+`refs/pggql/p1-case-warning-20261224`）へfast-forwardした。
+唯一の差分は `test/client.c`、blob `392c0ada95cf6a11b4781d0a39654583b8de027c` →
+`9e40ac231ea6167bd914cc6603ea32b4690a86f6`。`git diff --binary` SHA-256は
+`f63abbbce494bd86fad139840b25d88e383e0408d863a768ede79048e4b3d269`。
+製品は不変、product/test指紋は
+`9db87d6a692413cc0a46c00d80ffb36a6cc192c35f8e886a65b8f26cb9527bb9`、
+review指紋は `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+
+以下は診断担当による候補 `e3de13f` の別帰属実測：
+PG18.7/19.0通常Bookwormで各
+`make -s -f Makefile.pgxs installcheck REGRESS= ISOLATION= PROVE_TESTS=test/t/005_client.pl`
+10/10、libpqコードは `-Wall -Wextra -Werror` でbuild。
+必須searched CASEのWHENと選択THENでそれぞれ
+`EXISTS { RETURN COUNT(NULL) AS ... }` を評価し、結果true、両 `gql.flag` は空。
+wire上でDETAIL付き `01G11` 2件の後にcompletion `01G11` 1件、
+adapter最終状態も `01G11`。未選択ELSE対照では警告1件。
+2件の後に到達する除算例外はDETAIL付き `22012` となり成功completionなし、
+adapterも `22012`、次の新要求では `00000` に戻る。
+2件は同一コードなので発生源順や異種warning優先は観測しておらず、
+物理フレームの分離も未確認。既存の必須1件→例外、2件→空のSQL-only、
+任意CAST/GC05/NEXTとは別のwire証拠。TAP総assert数は不変。
+中央ではPGや新4構成matrixを再実行しておらず、旧b49f435の結果を新指紋に転記しない。
+
+規範の帰属は別：コーディネーターの原本/Cor.1照合によれば、§19.4 CR1のGQ22は
+直接のMATCH blockに限られ、RETURNを持つnested query代替とは別。
+§20.7 searched CASE評価、§20.9 GR5によるNULL除外、§4.9.2 D5/IA002の
+現在条件と追加状態の区別、§4.9.3 D13の例外優先を確認。
+Cor.1 §20.7修正は今回のsearched CASE選択順を変更しない。
+first-warning選択は実装方針であり、今回の同一コード2件からその優先を証明しない。
+C7/D5の全経路・C31全体は未閉鎖。台帳/scope/verdict/C26/C33、
+main/push/PR/tag・既存保護refは変更していない。
+
 ## 再開点追記：b49f435 の新4構成検証（2026-12-24）
 
 凍結 `b49f435cbb9c57e83455270470e9c1a75911cad2`（tree
