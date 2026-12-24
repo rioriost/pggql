@@ -1,3 +1,60 @@
+## 再開点追記：C23/C24 unit SUM選択式候補の受入（2026-12-25）
+
+中央 `dedb9fd5a3034bb8c2fa79d1eda3f4125e91294b` から保護refの直接子
+`55a6c293f605707b4133c71c772f59c6b1aaf585` へff-only採用。候補tree
+`6432ae31a22846931f3ad2c845565fce08304214`、差分は
+`src/query/plan.c` 10追加/2削除と `test/sql/query_ordinary_aggregates.sql`
+85追加。比較直下の同一正確数宣言記述子を持つCASE/COALESCEのunit SUMに
+限定し、既存のhelper・閉じた正確数などの条件と公開numericの範囲外拒否を維持。
+named/open/異なる尺度、GROUP/NEXTや他の未検証経路の完了を意味しない。
+binary net SHA-256
+`3968e1691d673e78b95abbed1cd8b54e98acfb38df3b35b1583e22363f1ed249`、
+matrix用 `pggql/` prefix archive
+`50a0fcad1059e032275e94f3365f14e0485659650cdc4a68f4d6c8fac91cd5ec`、
+product/test `b4e6c1d79ba401c9b049cd1647f5ce9fa2dd85e656d2f33be37709e300bd09e2`、
+review `1ed36e620fbd8b729ceae67e70c0103669caacca68ce4041a56a9d16e8e615c2`。
+
+別途のfocused実測ではstock PG18.7/19.0それぞれ40成功・到達した正当な
+`22012` 8件を確認し、公開numericの `22003` を維持。未選択枝と空入力を
+含むが、対象外経路全般の証明ではない。原本はsession-state相対
+`bef73bf6-7cca-433f-b0a8-aaaecd372b26/files/c23-choice-unit-sum-fix-receipt.txt`
+（SHA-256 `8db964c783efa923055807b4ab06329b701d2393060f3e2a18d5b392cb279d07`）。
+
+同一候補のstatic 48/48とstock PG18は先行実測を照合し再走していない。
+先行するstock18とstock19のresource gate拒否はguest未作成で、それぞれ
+後の成功実行と別帰属。新たな許可後にstock PG19、同期PG18、同期PG19を
+各1回実行した。各構成はSQL48・isolation23・TAP実6 files/248
+（8/84/52/77/10/17、skip/TODOなし）、実77名と親のsuite順、各stageの
+archive/product/test/review指紋、Unicode mode・root・反対mode拒否を確認。
+通常PG18/19 BookwormはICU72.1/CLDR42のserver-only、同期PG18 Trixieは
+ICU76.1/Unicode・UCA16/CLDR46、同期PG19 Bookwormは公式sourceと
+ICU78.3/Unicode・UCA17/CLDR48のfull。同期PG19の依存ICU buildに
+5件のcompiler warningがあり、warning-freeとはしない。
+stock18/stock19/sync18/sync19の実raw SHA-256は順に
+`52fdc3d65d2495f01fdd588b885c115ece59e9f65ed78d5029ab86f9bf1807c1`、
+`d4a047561af3e588a37ecf1f0bf96084830d4ddc6a0fe48e3de9cfc8d6ecf57a`、
+`53afd041f8003f985537b63152b02e8ecc86a2cd79664608f7f708db9fed91a1`、
+`16e3ff0dbab313c8865e1cad934c3d69e538c06b112043da9585ffe9cda1c817`。
+
+原本はsession-state相対 `19f85598-9f92-4701-a80c-43b9e59366b2/files/` の
+`c23-choice-55a6c29-four-profile-receipt.json`（SHA-256
+`3bf03ab38c393a63f8f161723d68ae86ec2d6ba4f70996811c2e3d7f920c3c88`）と
+`c23-choice-55a6c29-four-profile-evidence.tar.gz`（SHA-256
+`df500729add28753baf47b54c2e26f496315f7aea6b7ad0b0b740f59921248e7`）。
+4構成のraw、解析、metadata、固定24入力のpin、runner/analyzerとfresh台帳
+全行を保全。旧停止とその再開証拠は
+`c23-choice-55a6c29-stock18-complete-stock19-gate-stop.json` 等に別保存。
+
+実ケース・各modeで候補と旧中央のfresh catalogを独立評価し、全ruleの
+result/scope変更IDは0。fresh ledger SHA-256
+`b4b283763293e8326e63a0cc26a42737ebb0c9325d57ae33d47cd1f621738ad0`。
+必須1,325、通常pass 1,196 / partial 125 / unverified 4、同期pass 1,200 /
+partial 125 / unverified 0。partialは個別123と集約2（`24.2:model`、
+`24.2:semantics`）。通常Unicodeの4未検証（version/UAX31/UAX15/UTS10）は
+同期の成功と混同しない。conformance_percentはnull、P1は未完であり、
+台帳判定の昇格やリリースではない。C28/C21/C17/C8/C4等の未完の検証・判断を
+この受入から先取りしない。
+
 ## 再開点追記：C25 unit SUM乗算候補の受入（2026-12-24）
 
 中央 `e785d44b1b416216a46ae2a719c1c95f1fc0f1a9` から保護refの直接子
