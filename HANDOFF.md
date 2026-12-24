@@ -1,3 +1,55 @@
+## 再開点追記：416420a製品候補の受入・台帳再集計（2026-12-24）
+
+cleanな中央 `6d12b6835d4ac411c7bb78f320bbb2f2bcbe7c2f` から保護refの
+`416420abb7e260593818d0ba634e64e42cf36c03` へff-only採用。
+tree `1c61a02422715f6cbcabe1f2ff595a3132363650`、12 files +383/-61、
+binary net SHA-256 `cae815e86527fd32a53ac1a0d71d71d6aa15e1e3d7a553f00b1f050e8339fbb2`。
+archive SHA-256 `f0c36d00bbf5826f20ac37dab7b48af03d3f812029c6f508f9c682440b1cd7ea`、
+product/test `c8dd0c83690ef68eeaaf0992c905092d0c5db7257e12e0749ff324623d73b2cd`、
+review `1ed36e620fbd8b729ceae67e70c0103669caacca68ce4041a56a9d16e8e615c2`。
+追加範囲は匿名SUM減算からBoolean比較、compiled Boolean回帰、限定ordinary OPTIONAL
+MATCH heading診断、D1子EXISTSのstatement snapshot回帰。12最終blobと差分範囲を
+凍結receiptおよびGit objectsに照合。C7 `4dd6c02`、C28 `38d25d9` は含めない。
+
+| 原本receipt（session-state相対） | SHA-256 |
+| --- | --- |
+| `19f85598-9f92-4701-a80c-43b9e59366b2/files/next-product-matrix-416420a-freeze.json` | `9e289ef4b523734dbcbe3f9bc3fe51655825d01ed84e674497ffb72a62707055` |
+| `19f85598-9f92-4701-a80c-43b9e59366b2/files/next-product-matrix-416420a-static.json` | `4b94a37c729fb6e40cb5644000c273412fb723ceb242016aaab906400598412c` |
+| `1840b238-923c-4da7-9c0d-b00ba2a2d896/files/next-product-stock-416420a-receipt.txt` | `28bbafb86ec3b5b18a3f0279b2f0f4b846711e3c2eb3a11d60f7e70e27331cd2` |
+| `03057e52-71b2-4d8d-8fd4-28c11a905dae/files/matrix-sync-416420a-first.json` | `d5bda6e62f2cc18dea1f79c657e7071db8d809e7343980af27866a6ff1f2ca18` |
+| `03057e52-71b2-4d8d-8fd4-28c11a905dae/files/matrix-sync18-416420a-explicit.json` | `73b27287b5ceb27e54a14ce2d724331a46adf765b31106d8561cd54ebdccf4f5` |
+
+これらは署名のない担当実測receiptの指紋照合であり、生ログの再検証ではない。
+同一凍結の静的48/48、および次の4構成でSQL48/48、isolation23/23、TAP実6 files /
+248 assertions（順に8/84/52/77/10/17）を記録。skip/TODOなし。実測77名と各suite順序は
+一致し、sorted newline SHA-256は
+`17ceafca60873b995c85a5949748e4f6f6082a6c685ce28d150efd255eb1234b`。
+各receiptの終了status、実行前後stampと、同期のguest-entry stampも照合した。
+
+| profile | 実構成・Unicode検証 |
+| --- | --- |
+| PG18通常 | 18.7 Bookworm、ICU72.1、Unicode16 server-only |
+| PG19通常 | 19.0 Bookworm、ICU72.1、Unicode17 server-only |
+| PG18同期 | 18.7 Trixie、ICU76.1、Unicode16/CLDR46 full |
+| PG19同期 | 固定source 19.0、Bookworm内ICU78.3、Unicode17/CLDR48 full |
+
+同期PG18の最初の試行はrunner mountに到達できずexit 2、製品未実行だった。
+別途明示した実行でmount設計を変更して成功したが、初回失敗の原因は個別に特定されていない。
+同期PG19は初回成功。通常はserver-onlyであり、同期fullとは扱わない。
+006の子EXISTSは両flagが同一sourceを受理し、readerの実wait、writer XIDと未commit非可視、
+commit後同一文 `0|f|f|f|t`、次READ COMMITTED文 `t|t|t` を確認。これは有限の
+SQLホストsnapshot境界であって、D1全体やSAVEPOINTの証明ではない。
+
+exact archiveの変更しない `index()` / `evidence()` / `evaluate()` で構成ごとに
+新catalogを作り、実77名と通常server-only・同期fullの各modeから再集計した。
+必須1325、review待ち0。通常はpass 1196 / partial 125 / unverified 4、
+同期はpass 1200 / partial 125 / unverified 0。どちらもfail・witnessed 0、
+partialは個別123と集約2（`24.2:model`、`24.2:semantics`）、適合率はnull。
+通常の未検証は `24.2:2.version`、`24.2:2.UAX31`、`24.2:2.UAX15`、
+`24.2:2.UTS10`。旧製品 `fa79472c` もその原本receiptとexact archiveから別途
+再評価し、全ruleのresultおよびscope変更IDはいずれも0件。
+規則やverdictの昇格はなく、P1全体適合、P2/P3完了、リリースは未主張。
+
 ## 再開点追記：fa79472結合版の受入・4構成実測（2026-12-24）
 
 中央 `6fb66d52ea8e68f528ea623d5812780a10ac8632` がcleanであることと祖先関係、
