@@ -660,6 +660,58 @@ to the existing 298-input, 249/327, 78-missing, 1,072-site or token/separator
 metrics. It does not cover the remaining Nd repertoire, other numeric
 positions, full prose conditions or §5.2; its verdict stays partial.
 
+### Bounded implicit RETURN alias bridge
+
+`return_alias_bridge.sql` connects `MATCH (n:N) RETURN n` and its explicit
+`AS n` counterpart to the corrected XML branch 131 `rhs/2` (absent/present),
+the real pre-plan C expression and alias, and the same public node values.
+The existing public implicit-name regression does not expose that C alias.
+The expression observer's optional second argument reports it without adding
+ORDER BY, NEXT, LET or a new observer. Its original one-argument form is unchanged.
+
+The checker pins the original official BNF hash and replays both complete
+query derivations through 33/38/101/107 and 128/129/130/131. In both cases the
+C observation is `VAR[n] AS n`, corresponding to the §14.11 SR8(a) rewrite.
+`MATCH (n:N) RETURN TRUE` also derives in BNF, but must be rejected under
+SR8(b), not by pretending its optional alias is syntactically mandatory.
+The normative classification is based on the coordinator's separate 2024
+and complete Cor.1 review; Cor.1 does not change SR8–9.
+
+The fixture creates two N nodes with values 7 and 11 and an unrelated node.
+It compares projected identities to the stored N identities and checks the
+public property values, as well as both graph-free and graph-aware flags.
+The checker requires independently collected, internally consistent PG18
+and PG19 server versions, all three cases and their exact observations.
+This tests the RETURN syntax boundary only, not the unresolved interpretation
+of the initial named MATCH heading in §§16.3/22.13.
+
+From the repository root, collect each ordinary Bookworm image sequentially:
+
+```sh
+work=$(mktemp -d "${TMPDIR:-/tmp}/pggql-return-alias.XXXXXXXX")
+curl -fsSL 'https://standards.iso.org/iso-iec/39075/ed-1/en/ISO_IEC_39075(en).bnf.xml' -o "$work/original.bnf.xml"
+for pg in 18 19; do
+  TMPDIR="$work" ISOLATION= TAP_TESTS= TEST_BASE_IMAGE="pggql-q196-resume:$pg-bookworm" \
+    sh tools/run-container-test.sh psql -Xq -v ON_ERROR_STOP=1 \
+    -f test/sql/return_alias_bridge.sql > "$work/pg$pg.log" 2>&1 || exit 1
+  sed -n '/^RETURN_ALIAS_EVIDENCE_BEGIN$/,/^RETURN_ALIAS_EVIDENCE_END$/p' "$work/pg$pg.log" |
+    sed '1d;$d' > "$work/pg$pg.csv"
+done
+python3 -B - "$work" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "test/conformance")
+import index
+work = Path(sys.argv[1])
+index.check_return_alias(work / "original.bnf.xml",
+                         [work / "pg18.csv", work / "pg19.csv"])
+PY
+```
+
+Remove this dedicated directory after checking it. The bridge is separate
+from the fixed 298 inputs, 249/327 production IDs, 78 missing IDs, 1,072
+sites and the token/separator metrics. It changes no scope or verdict.
+
 ### Bounded regular-identifier bridge
 
 `identifier_bridge.sql` uses one graph-independent mandatory query family:

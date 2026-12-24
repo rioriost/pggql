@@ -1035,6 +1035,75 @@ def check_other_digit(xml_path, ucd_paths, evidence_paths):
         check_other_digit_derivation(grammar, digit)
 
 
+def check_return_alias_evidence(paths):
+    if len(paths) != 2:
+        raise ValueError("return alias bridge requires one PG18 and one PG19 file")
+    versions = set()
+    for path in paths:
+        with Path(path).open(newline="") as stream:
+            reader = csv.DictReader(stream)
+            fields = ("source", "syntax", "syntax_state", "public_values", "public_state",
+                      "feature_count", "graph_feature_count", "identity_ok", "server_version_num")
+            if reader.fieldnames != list(fields):
+                raise ValueError("unexpected return alias evidence columns")
+            rows = list(reader)
+        servers = {row["server_version_num"] for row in rows}
+        if len(servers) != 1:
+            raise ValueError("inconsistent return alias server version")
+        server = servers.pop()
+        if not re.fullmatch(r"[0-9]{6}", server):
+            raise ValueError("invalid return alias server version")
+        major = int(server) // 10000
+        if major not in (18, 19) or major in versions:
+            raise ValueError("return alias evidence requires distinct PG18 and PG19")
+        versions.add(major)
+        expected = {}
+        for suffix in ("n", "n AS n", "TRUE"):
+            accepted = suffix != "TRUE"
+            source = f"MATCH (n:N) RETURN {suffix}"
+            expected[source] = dict(zip(fields, (
+                source, "VAR[n] AS n" if accepted else "",
+                "00000" if accepted else "42000", "{7,11}" if accepted else "",
+                "00000" if accepted else "42000", "0" if accepted else "",
+                "0" if accepted else "", "t" if accepted else "", server)))
+        keyed = {row["source"]: row for row in rows}
+        if len(rows) != len(keyed) or keyed != expected:
+            raise ValueError("return alias AST/public evidence disagrees")
+
+
+def check_return_alias_derivations(grammar):
+    corrected = corrected_grammar(grammar)
+    rules = productions(grammar)
+    for parent, child in (("procedure specification", "query specification"),
+                          ("statement", "composite query statement"),
+                          ("linear query statement", "ambient linear query statement")):
+        rules[parent] = [(child,)]
+    for suffix in ("n", "n AS n", "TRUE"):
+        audit = XmlDerivationAudit(corrected)
+        audit.witness = source = f"MATCH (n:N) RETURN {suffix}"
+        tree, _ = derive_corpus_program(rules, source, audit)
+        if tree is None:
+            raise ValueError("return alias program has no corrected XML derivation")
+        for ordinal in (33, 38, 101, 107, 128, 129, 130, 131):
+            if (ordinal, "rhs", "production", "derived") not in audit.hits:
+                raise ValueError(f"mandatory return alias path omitted {ordinal}")
+        outcomes = {key[3] for key in audit.hits if key[:3] == (131, "rhs/2", "option")}
+        explicit = suffix == "n AS n"
+        if outcomes != ({"present"} if explicit else {"absent"}):
+            raise ValueError("wrong return item alias XML option branch")
+        if ((132, "rhs", "production", "derived") in audit.hits) != explicit:
+            raise ValueError("wrong return item alias XML child")
+        # TRUE derives in BNF, but is rejected by the separate SR8(b) condition.
+
+
+def check_return_alias(xml_path, evidence_paths):
+    check_return_alias_evidence(evidence_paths)
+    data = Path(xml_path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != "24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f":
+        raise ValueError("unexpected official original BNF contents")
+    check_return_alias_derivations(ET.fromstring(data))
+
+
 IDENTIFIER_BRIDGE_NAMES = ("a", "\u03b1\u0308", "\U00010940\u0308", "\u0308a")
 
 

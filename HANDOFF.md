@@ -1,5 +1,57 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C16 RETURN別名省略の限定証拠（2026-12-24）
+
+中央親 `80bbd121f1c32cb1f720fdabd765d39ab2a019e2` に候補
+`e05a21b3a876b8a1d334640a06d031aa889f4d39`（直接親は同じ中央親、tree
+`dff593c67ef64541d2f5b5888366cef8dc97f404`、保護ref
+`refs/copilot/candidates/return-alias-131-IgB6bTRp`）の5-file evidence差分のみを採用。
+`git -c color.ui=false diff --binary --no-renames --no-ext-diff <parent> <candidate>`
+のSHA-256は
+`20c6a36d2cee52c154a939a01e9e24136ec16b9d890830b2d52929d655795420`、
+中央のstaged差分も同一。候補の5 blobを完全照合した。変更は
+`test/types.c`の既存test observerへの任意引数、専用SQL fixture、
+`test/conformance/index.py`、`test/check_conformance.py`、同READMEであり、製品は不変。
+新product/test指紋
+`444773507b323b729ef293efde9571896d59cf8849049c97b66fc204ca6394df`、
+review指紋 `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+
+候補担当 session `1840b238-923c-4da7-9c0d-b00ba2a2d896` の
+`files/return-alias-131-receipt.txt` をSHA-256
+`2b9cf80636a026e7796deb0bbd5a7b4b2aa325eb6bcfae9ea255de3d947db2fc`
+で照合。担当者が候補 `e05a21b3` でPG18.7/19.0通常Bookworm各々、
+対象SQL2/2と新fixtureの3例を実行した。`MATCH (n:N) RETURN n` と明示
+`RETURN n AS n` は双方pre-plan `VAR[n] AS n`、parser/public `00000`、
+値 `{7,11}`、graph-free/graph-awareのflag各0、保存したN nodeのidentityと一致。
+`RETURN TRUE` はBNF導出されるがpre-plan/publicとも `42000`。
+入力fixtureには2つのN nodeと別nodeがあり、値のhost側並べ替えはGQL順序の証拠ではない。
+PG18/19 raw log SHAはそれぞれ
+`61ca5e403a57243d2ad80bbe3e9e739b0293458b0830dcf582c8be3460e0166f` /
+`a099c9c7249f3ececfbeed9f6dea46b28cc72dc37802a6f16a5cb7e8d2c19deb`、
+実CSV SHAは
+`d7eda576ab2b76a15c530712f755ee898b8e000257eda80db5046a2b185ed9c1` /
+`2f7627a45ea83df69c5b47ad04ae23fd3deed17a4c0f17ed9ea3477710f86e21`。
+担当者の原ログは清掃済み。中央ではPGを再実行しておらず、旧4構成の結果を新指紋に帰属させない。
+
+中央でofficial original BNFを取得しSHA-256
+`24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f`
+を照合。receiptの3行を各版CSVとして再構成し上記実CSV SHAとの一致を確認後、
+`check_return_alias` と `check_derivations(..., required_site_report=...)` を実行した。
+修正済みXML経路33/38/101/107・128/129/130/131について、131 `rhs/2` は
+暗黙nとTRUEでabsent、明示n AS nでpresent・子132ありと確認。TRUEの除外は
+構文枝ではなく別の意味条件。固定サイト報告は327 production行＋1072非production行、
+後者はsampled536/partial76/unverified442/external18。131 `rhs/2` は固定側で
+present-only/partialのまま、今回の有限absent証拠を別に保持する。固定298入力・
+249/327 production ID・残78・1072 siteや§5.2部分判定は変更しない。
+中央 `TMPDIR="$W" python3 -B test/check_conformance.py` は42/42成功、
+ログSHA `820e9a7ea48c232f64ad7d9674ceff31aaec8ea64ba6f26aab5a6c1ed011e90a`。
+
+規範の帰属は別：コーディネーターの2024原本と完全Cor.1照合によれば
+§14.11 SR8–9は単純変数を同名別名に書き換え、他の式には別名を要求。
+§9.2 CR6のGQ20/NEXTは実fixtureに含めない。Cor.1の該当節の変更はGROUP側
+SR10(a)(ii)であり別名規定は不変。§16.3/22.13の初回heading、
+§5.2全体とP1適合は未完のまま。scope/verdict/C33、main/push/PR/tagは変更しない。
+
 ## 再開点追記：80e308e の新4構成検証（2026-12-24）
 
 最終検証入力 `80e308e560617c35cf00a93676a89f31f4aafbe0`（tree

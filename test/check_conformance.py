@@ -493,6 +493,58 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "UnicodeData version"):
                 indexer["check_other_digit_ucd"]([path, path])
 
+    def test_return_alias_evidence_rejects_mutations(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        check = indexer["check_return_alias_evidence"]
+        fields = ("source", "syntax", "syntax_state", "public_values", "public_state",
+                  "feature_count", "graph_feature_count", "identity_ok", "server_version_num")
+        rows = [
+            ["MATCH (n:N) RETURN n", "VAR[n] AS n", "00000", "{7,11}", "00000", "0", "0", "t"],
+            ["MATCH (n:N) RETURN n AS n", "VAR[n] AS n", "00000", "{7,11}", "00000", "0", "0", "t"],
+            ["MATCH (n:N) RETURN TRUE", "", "42000", "", "42000", "", "", ""],
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            path, other = (Path(directory) / name for name in ("18.csv", "19.csv"))
+
+            def write(target, entries, server):
+                with target.open("w", newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(fields)
+                    writer.writerows([*row, server] for row in entries)
+
+            write(other, rows, "190000")
+            write(path, rows, "180007")
+            check([other, path])
+            for row in range(len(rows)):
+                for column in range(len(rows[row])):
+                    altered = deepcopy(rows)
+                    altered[row][column] += "x"
+                    write(path, altered, "180007")
+                    with self.subTest(row=row, column=column), self.assertRaises(ValueError):
+                        check([path, other])
+            for entries in ([], rows[:2], rows + rows[:1]):
+                write(path, entries, "180007")
+                with self.assertRaises(ValueError):
+                    check([path, other])
+            write(path, rows, "180099")
+            for paths in ([], [path], [path, path], [other, other], [path, other, other]):
+                with self.subTest(paths=paths), self.assertRaises(ValueError):
+                    indexer["check_return_alias"](None, paths)
+            for server in ("180008", "200000", "invalid"):
+                write(other, rows, server)
+                with self.subTest(server=server), self.assertRaises(ValueError):
+                    check([path, other])
+            write(other, rows, "190042")
+            check([other, path])
+            path.write_text(path.read_text().replace("180099", "180098", 1))
+            with self.assertRaisesRegex(ValueError, "inconsistent"):
+                check([path, other])
+            write(path, rows, "180007")
+            forged = Path(directory) / "forged.xml"
+            forged.write_text("<grammar/>")
+            with self.assertRaisesRegex(ValueError, "official original BNF"):
+                indexer["check_return_alias"](forged, [path, other])
+
     def test_identifier_bridge_occurrences_and_versions(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
         check = indexer["check_identifier_evidence"]

@@ -1383,6 +1383,13 @@ pg_gql_test_expression_syntax(PG_FUNCTION_ARGS)
 	VERIFY(list_length(query->projections) == 1);
 	initStringInfo(&shape);
 	append_expression_reference(&shape, linitial(query->projections));
+	if (PG_NARGS() > 1 && PG_GETARG_BOOL(1))
+	{
+		const GqlExpr *projection = linitial(query->projections);
+
+		VERIFY(projection->alias);
+		appendStringInfo(&shape, " AS %s", projection->alias);
+	}
 	PG_RETURN_TEXT_P(cstring_to_text_with_len(shape.data, shape.len));
 }
 
