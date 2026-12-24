@@ -1,3 +1,54 @@
+## 再開点追記：C20 terminal OPTIONALのGA04診断候補の受入（2026-12-25）
+
+中央 `03f0ac725dc72ec813acdc37b8da17c48ad914ea` から保護refの直接子
+`36107abba1d4a582fed02956ef0d923005e35d6a` へff-only採用。候補tree
+`8fc19fcde73ed63aa3529ec7ac8c25f7c76e6711`、差分は `src/query/parse.c`
+55追加/1削除と `test/sql/query_iso_flags.sql` 72追加。匿名必須MATCH列の後の
+単一terminal OPTIONAL MATCHに限定したGA04の静的診断修正であり、実行拒否、
+C20全域の対応、規則の閉鎖を意味しない。幅やページ、名前付き先行句などの
+対象外条件を維持する。binary net SHA-256
+`c5fa03fd9834822c625280181307b83a8c18b6e0ce63248ed3f2cedcad4988f5`、
+matrix用 `pggql/` prefix archive
+`6988a1ad8a78ccb14a1a4d31cd09248307cb1c2eb3f1ad143e83a0b12c2a1c50`、
+product/test `de0e7ad794edee1554a5b7489609fa1b84a83feaa95b94358725a846589d2ba1`、
+review `1ed36e620fbd8b729ceae67e70c0103669caacca68ce4041a56a9d16e8e615c2`。
+
+別途のfocused stock PG18.7/19.0実測では同一SQLを用い修正前に期待した
+最初のGA04 assertion失敗を確認し、修正後は両構成の `query_iso_flags` が
+成功した。このfocused試験は4構成matrixとは別帰属で、原本はsession-state相対
+`03057e52-71b2-4d8d-8fd4-28c11a905dae/files/c20-v2-stock-regression-receipt.md`
+（SHA-256 `e8081f03e46da26b0a6d551df4060bfab80c5c42a51aee67675a7b0201fc8996`）。
+
+確定候補の新規static 48/48とPG18.7/19.0×通常/同期4構成を実測。
+各構成のSQL48・isolation23・TAP実6 files/248（8/84/52/77/10/17、
+skip/TODOなし）、実77名とsuite順、4段階stamp、Unicode mode・root・
+反対mode拒否を確認。通常Bookworm ICU72.1/CLDR42はserver-only、
+同期PG18 ICU76.1/Unicode・UCA16/CLDR46と同期PG19 ICU78.3/
+Unicode・UCA17/CLDR48はfull。同期PG19の依存ICU buildには警告があり、
+rawでは6行（同じ行の再出現1回）、analyzerの重複除去後は5種類。
+warning-freeとはしない。stock18/stock19/sync18/sync19の実raw SHA-256は順に
+`0c7f003684b140f69156ca5838e3a139bb1aa65dbd039aaec8a3e1f64057375c`、
+`8223ad5bc144052610a3d236cb1ffc8bfdff6f9d2f6f1afbee9568cf155f4b37`、
+`d6f5e8d1a03db9fa1f9e4e75732e4b1824f93cf447cfa313900db5aa3c81a5a1`、
+`ff08366c608a224e5b2dba1157c3c121aaf82012e194d9bb52aa34b449d298c2`。
+
+原本はsession-state相対 `19f85598-9f92-4701-a80c-43b9e59366b2/files/` の
+`c20-ga04-v2-36107ab-four-profile-receipt.json`（SHA-256
+`6fbe5af7050068a07b796c90df9fa5af13ef9442d477afd5dbcaa62bb0c1fab8`）と
+`c20-ga04-v2-36107ab-four-profile-evidence.tar.gz`（SHA-256
+`d264fcc056ec3037d75c0831293656423ac59280fc7b319b523fc968e6ee8937`）。
+新規4構成のraw・解析・metadata・固定pin、source manifestと台帳全行を保全。
+受理親 `03f0ac7` は先行実測 `55a6c29` のHANDOFF-only子であり、親の
+実profile分析は先行証拠を別帰属で使用し、新たな親のruntime測定は行っていない。
+
+各profileの実ケースで候補と受理親のfresh catalogを独立評価し、全ruleの
+result/scope変更IDは0。fresh ledger SHA-256
+`a22eada8d7bf3882f1f1344605480271e0a437b891c3883668550e9ce14eb22d`。
+必須1,325、通常pass 1,196 / partial 125 / unverified 4、同期pass 1,200 /
+partial 125 / unverified 0。partialは個別123と集約2（`24.2:model`、
+`24.2:semantics`）。通常Unicodeの4未検証を同期の成功と混同しない。
+conformance_percentはnull、P1は未完であり、台帳判定の昇格やリリースではない。
+
 ## 再開点追記：C23/C24 unit SUM選択式候補の受入（2026-12-25）
 
 中央 `dedb9fd5a3034bb8c2fa79d1eda3f4125e91294b` から保護refの直接子
