@@ -904,6 +904,60 @@ bridges likewise remain separately scoped evidence rather than changes to
 that fixed denominator. Separator and other token bridges do not establish
 this pre-reserved alternative.
 
+### ASCII non-reserved keyword family
+
+`keyword_bridge.py` reuses the non-reserved binding-name list in
+`query_minimum.sql` and the existing `identifier_bridge.sql` observer template,
+without introducing a second positive list or changing either SQL fixture.
+It selects one existing ASCII spelling of each of the 47 words in corrected
+BNF719. The extra NaN and non-ASCII names in that fixture are outside this
+family. Each word supplies a graph-free `RETURN TRUE AS name ORDER BY name`.
+Thus named MATCH, graph property domains and Unicode-version-specific
+identifier predicates do not supply the acceptance oracle.
+
+The checker derives both alias/reference token occurrences through
+704 → 705 → 716 → 719 and checks the exact keyword terminal choice for all
+47 alternatives (94 occurrences). It separately derives each whole program,
+including the explicit alias in 131/132, the ORDER BY option, single sort
+key and omitted direction/null ordering in 281/282. The program chart's
+regular-identifier substitution remains bounded ASCII evidence, not an XID
+proof. There is no repetition inside a BNF719 keyword alternative.
+The existing detailed scanner and pre-planning sort-AST observer compare
+source spans/spelling with the alias and variable-reference names; public
+execution must produce exactly one true Boolean and no optional flags.
+This connects `next_token`, `reserved_identifier`, `parse_result_items`
+and `parse_sort_key` without changing those implementations.
+
+Two controls distinguish lexical classification from name admissibility
+and resolution: Cor.1's reserved `TYPE` is a valid token but fails parsing
+as a bare alias; a valid non-reserved alias followed by a different valid
+reference passes tokenization and the syntax observer but fails public
+planning. The latter diagnostic is a local observation, not a normative
+diagnostic-code assignment. Existing same-input token evidence covered only
+some BNF719 alternatives, while `check_keywords` checked set membership
+against the broader named-MATCH regression, not this occurrence/AST bridge.
+
+With the pinned official BNF downloaded as above, generate into a dedicated
+temporary directory and run in fresh normal PG18 and PG19 databases:
+
+```sh
+python3 -B test/conformance/keyword_bridge.py "$work/original.bnf.xml" --write-sql "$work/keywords.sql"
+psql -Xq -v ON_ERROR_STOP=1 -f "$work/keywords.sql" > "$work/keywords18.log"
+# Repeat against PG19, writing keywords19.log.
+for pg in 18 19; do
+  sed -n '/^IDENTIFIER_EVIDENCE_BEGIN$/,/^IDENTIFIER_EVIDENCE_END$/{ /^IDENTIFIER_EVIDENCE_/d; p; }' \
+    "$work/keywords$pg.log" > "$work/keywords$pg.csv"
+done
+python3 -B test/conformance/keyword_bridge.py "$work/original.bnf.xml" "$work/keywords18.csv" "$work/keywords19.csv"
+```
+
+Each export has 49 rows: 47 positive names and two controls. The schema and
+observer are unchanged from the identifier bridge. Unicode version is
+informational metadata, not a pass/fail gate in this ASCII-only check.
+This finite family does not cover all keyword casings, all identifier
+contexts, source derivations or §5.2. It neither recounts nor reduces the
+fixed 298/249/327/78/1,072 baseline, and §5.2 remains partial.
+
 ### Fixed missing-set inventory
 
 | Fixed baseline group | IDs | Still without an XML derivation |

@@ -2818,6 +2818,59 @@ BEGIN
     ASSERT pg_temp.scalar_table_membership('RETURN 1.2300 * 2 AS v',1);
 END $session_parameter_membership$;
 
+CREATE FUNCTION pg_temp.string_projection_membership(text,text,integer,bigint) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_string_projection_membership' LANGUAGE C STRICT;
+
+-- A nullable STRING is preserved through native SQL, a scalar program and
+-- hybrid SQL before the request adapter publishes it as SQL text.
+DO $string_projection_membership$
+DECLARE
+    arms text;
+    exprs text[];
+    prefix text;
+    q text;
+    expected_rows bigint;
+    expected text;
+    mode integer;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH string_membership ANY');
+    PERFORM gql.request('SESSION SET GRAPH string_membership');
+    PERFORM gql.request('INSERT (:N),(:N),(:One)');
+    SELECT string_agg(format('WHEN $m = ''x%s'' THEN ''x'' ',i),'')
+        INTO arms FROM generate_series(1,520) AS i;
+    exprs := ARRAY[
+        'CASE WHEN $m = ''abc'' THEN UPPER(''ab'') ELSE NULL END',
+        'CASE '||arms||' WHEN $m = ''abc'' THEN UPPER(''ab'') ELSE NULL END',
+        'CASE '||arms||' WHEN EXISTS { MATCH (:One) WHERE $m = ''abc'' RETURN TRUE AS v } '||
+        'THEN UPPER(''ab'') WHEN EXISTS { MATCH (:Absent) RETURN FALSE AS v } '||
+        'THEN ''x'' ELSE NULL END'];
+    FOREACH expected IN ARRAY ARRAY['AB',NULL::text] LOOP
+        PERFORM gql.request(CASE WHEN expected IS NULL THEN 'SESSION SET VALUE $m = ''zzz'''
+                                 ELSE 'SESSION SET VALUE $m = ''abc''' END);
+        FOR mode IN 0..2 LOOP
+            FOREACH prefix IN ARRAY ARRAY['MATCH (:N)','MATCH (:One)','MATCH (:Absent)'] LOOP
+                expected_rows := CASE prefix WHEN 'MATCH (:N)' THEN 2 WHEN 'MATCH (:One)' THEN 1 ELSE 0 END;
+                q := prefix||' RETURN '||exprs[mode+1]||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'string_membership'));
+                ASSERT pg_temp.string_projection_membership('string_membership',q,mode,expected_rows);
+                ASSERT (SELECT count(*)=expected_rows AND
+                    COALESCE(bool_and(v IS NOT DISTINCT FROM expected),true)
+                    FROM gql.request(q) t(v text));
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v boolean);
+                    RAISE EXCEPTION 'STRING result accepted a BOOLEAN SQL column';
+                EXCEPTION WHEN datatype_mismatch THEN
+                    NULL;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET PARAMETER $m');
+    PERFORM gql.request('SESSION SET GRAPH bag');
+    PERFORM gql.drop_graph('string_membership');
+END $string_projection_membership$;
+
 CREATE FUNCTION pg_temp.json_scalar_projection(text,text,bigint) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_json_scalar_projection' LANGUAGE C STRICT;
 

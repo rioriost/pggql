@@ -172,5 +172,58 @@ BEGIN
     END LOOP;
     PERFORM gql.request('DROP GRAPH gr');
 END $$;
+
+-- A mandatory ungrouped SUM acts on each input row's unit table.
+-- Its exact comparison need not materialize the wide operand as SQL numeric.
+DO $wide_unit_sum$
+DECLARE
+    product constant text := '((1/3)' || repeat('*(1/3)',16) || ')';
+    item record;
+    comparison text;
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH unit_sum ANY');
+    PERFORM gql.request('USE unit_sum INSERT (:One),(:Many),(:Many),(:Many)');
+    ASSERT current_setting('pg_gql.legacy_return_grouping') = 'off';
+    FOR item IN SELECT * FROM (VALUES ('One',1),('Many',3),('Missing',0)) AS rows(label,n)
+    LOOP
+        FOREACH comparison IN ARRAY ARRAY[
+            'SUM('||product||')='||product,
+            product||'=SUM('||product||')',
+            'SUM(ALL '||product||')='||product,
+            'SUM('||product||')=SUM('||product||')',
+            'SUM('||product||')>0',
+            'SUM(-'||product||')=-'||product
+        ]
+        LOOP
+            q := format('MATCH (:%s) RETURN %s AS v',item.label,comparison);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum')),q;
+            ASSERT (SELECT count(*)=item.n AND coalesce(bool_and(v IS TRUE),true)
+                    FROM gql.request('USE unit_sum '||q) AS t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN SUM('||product||')=1/0 AS v',
+        'RETURN SUM('||product||'*(1/0))='||product||' AS v'
+    ]
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v boolean);
+            RAISE EXCEPTION 'lost division by zero in %',q;
+        EXCEPTION WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - division by zero',q;
+        END;
+    END LOOP;
+    BEGIN
+        PERFORM FROM gql.request('RETURN SUM('||product||') AS v') AS t(v numeric);
+        RAISE EXCEPTION 'material wide SUM was rounded';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        ASSERT detail='Status: error: data exception - numeric value out of range';
+    END;
+    PERFORM gql.request('DROP GRAPH unit_sum');
+END $wide_unit_sum$;
 DROP EXTENSION pg_gql;
 SELECT 'ordinary aggregate scope, horizontal groups and legacy subexpressions checked';

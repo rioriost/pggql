@@ -30535,7 +30535,7 @@ unit_extremum_pair_primary(const GqlScalarExpr *expr, const GqlScalarSource *sou
 }
 
 static bool
-wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
+wide_unit_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
 	const GqlQueryPlan *plan;
 	const GqlExpr *ref;
@@ -30551,8 +30551,10 @@ wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
 		plan->insert || plan->mutation_limit_arg || plan->table_binding_rows)
 		return false;
 	ref = expr->reference;
-	if (!ref || !gql_is_vertical_aggregate(ref) || !ref->unit_extremum ||
-		(ref->aggregate != GQL_AGG_MIN && ref->aggregate != GQL_AGG_MAX) ||
+	if (!ref || !gql_is_vertical_aggregate(ref) ||
+		!((ref->unit_extremum &&
+		   (ref->aggregate == GQL_AGG_MIN || ref->aggregate == GQL_AGG_MAX)) ||
+		  (ref->unit_numeric_reduction && ref->aggregate == GQL_AGG_SUM)) ||
 		!ref->staged_scalar_input ||
 		ref->staged_input_sql || ref->unit_sort_aggregate || ref->order_key ||
 		ref->sort_repeats || ref->checked_distinct ||
@@ -30563,6 +30565,9 @@ wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
 	/* DISTINCT cannot remove a duplicate from this admitted unit-table operand. */
 	input = (GqlScalarSource) {.row_inputs = "i.c1", .has_framed_inputs = operand->has_framed_inputs};
 	value = operand->compound;
+	/* A unit SUM is its operand too; keep its new path to plain exact arithmetic. */
+	if (ref->aggregate == GQL_AGG_SUM)
+		return unit_extremum_plain_arithmetic(value) && wide_exact_arithmetic(value, &input);
 	if (is_choice(value) || value->kind == GQL_SCALAR_NULLIF)
 		return wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
 	return (unit_extremum_plain_arithmetic(value) ||
@@ -30585,7 +30590,7 @@ wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
 }
 
 static void
-emit_wide_unit_extremum(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source)
+emit_wide_unit_exact_value(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
 	const GqlExpr *ref = expr->reference;
 	const GqlExpr *operand = ref->operand;
@@ -32152,18 +32157,18 @@ emit_scalar_comparison(StringInfo sql, const GqlScalarExpr *expr,
 	if (expr->request_semantics &&
 		(wide_exact_value(left, source) || wide_exact_value(right, source) ||
 		 (source && source->unit_extremum_compare == expr &&
-		  (wide_unit_extremum(left, source) || wide_unit_extremum(right, source)))) &&
+		  (wide_unit_exact_value(left, source) || wide_unit_exact_value(right, source)))) &&
 		closed_exact_comparison_operand(left, source) &&
 		closed_exact_comparison_operand(right, source) && wide_exact_comparison_available())
 	{
 		appendStringInfoString(sql, "gql._wide_exact_compare(");
-		if (source && source->unit_extremum_compare == expr && wide_unit_extremum(left, source))
-			emit_wide_unit_extremum(sql, left, source);
+		if (source && source->unit_extremum_compare == expr && wide_unit_exact_value(left, source))
+			emit_wide_unit_exact_value(sql, left, source);
 		else
 			emit_wide_exact_comparison_operand(sql, left, source, conditional);
 		appendStringInfoString(sql, ", ");
-		if (source && source->unit_extremum_compare == expr && wide_unit_extremum(right, source))
-			emit_wide_unit_extremum(sql, right, source);
+		if (source && source->unit_extremum_compare == expr && wide_unit_exact_value(right, source))
+			emit_wide_unit_exact_value(sql, right, source);
 		else
 			emit_wide_exact_comparison_operand(sql, right, source, conditional);
 		appendStringInfo(sql, ") OPERATOR(pg_catalog.%s) 0", op);

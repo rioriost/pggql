@@ -767,6 +767,91 @@ class InventoryTests(unittest.TestCase):
                 with self.subTest(modified=modified), self.assertRaises(ValueError):
                     bridge["check_xml"](modified, {32})
 
+    def test_keyword_bridge_requires_complete_corrected_family(self):
+        sys.path.insert(0, str(iso.DATA))
+        try:
+            bridge = runpy.run_path(str(iso.DATA / "keyword_bridge.py"))
+        finally:
+            sys.path.pop(0)
+        names = bridge["fixture_names"](bridge["SQL"].read_text(encoding="utf-8"))
+        self.assertEqual(len(names), 47)
+        with patch.dict(bridge["export_sql"].__globals__, check_family=lambda *_: None):
+            generated = bridge["export_sql"](None)
+        self.assertTrue(generated.isascii())
+        self.assertEqual(len(re.findall(r"\('[A-Za-z_]+','[A-Za-z_]+'\)", generated)), 49)
+        self.assertNotIn("MATCH", generated)
+
+        grammar = ET.Element("grammar")
+        for i in range(719):
+            definition = ET.SubElement(grammar, "BNFdef", name=f"unused{i}")
+            ET.SubElement(definition, "rhs")
+        grammar[718].set("name", "non-reserved word")
+        for name in sorted(names):
+            ET.SubElement(ET.SubElement(grammar[718][0], "alt"), "kw").text = name
+        check = bridge["check_family"]
+        with patch.object(bridge["index"], "corrected_grammar", lambda root: root):
+            self.assertEqual(len(check(grammar, names)), 47)
+            for kind in ("missing", "literal", "TYPE", "duplicate"):
+                damaged = deepcopy(grammar)
+                rhs = damaged[718][0]
+                if kind == "missing":
+                    rhs.remove(rhs[0])
+                elif kind == "literal":
+                    rhs[0][0].tag = "terminalsymbol"
+                elif kind == "TYPE":
+                    rhs[0][0].text = "TYPE"
+                else:
+                    rhs[0][0].text = rhs[1][0].text
+                with self.subTest(kind=kind), self.assertRaises(ValueError):
+                    check(damaged, names)
+
+    def test_keyword_bridge_checks_alias_reference_and_reserved_control(self):
+        sys.path.insert(0, str(iso.DATA))
+        try:
+            bridge = runpy.run_path(str(iso.DATA / "keyword_bridge.py"))
+        finally:
+            sys.path.pop(0)
+        names = {"GRAPH": "graph"}
+        fields = bridge["FIELDS"]
+        rows = []
+        for name, reference in bridge["cases"](names):
+            source = f"RETURN TRUE AS {name} ORDER BY {reference}"
+            rows.append([source, bridge["index"].identifier_bridge_trace(name, reference),
+                         f"TRUE AS {name} ORDER {reference}:ASC" if name != "TYPE" else "",
+                         "{t}" if name == reference and name != "TYPE" else "", "00000",
+                         "42000" if name == "TYPE" else "00000",
+                         "00000" if name == reference and name != "TYPE" else "42000",
+                         "0" if name == reference and name != "TYPE" else "", "", ""])
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / f"{major}.csv" for major in (18, 19)]
+
+            def write(path, data, major, header=fields):
+                with path.open("w", encoding="utf-8", newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(header)
+                    writer.writerows([*row[:8], f"{major}0000",
+                                      "17.0" if major == 18 else "16.0"] for row in data)
+
+            for path, major in zip(paths, (18, 19)):
+                write(path, rows, major)
+            bridge["check_evidence"](paths, names)  # Unicode version is metadata, not a gate.
+            for row, column, value in ((0, 1, "wrong-byte-span"), (0, 2, "TRUE AS other ORDER graph:ASC"),
+                                       (0, 3, "{f}"), (1, 5, "00000"), (2, 6, "00000")):
+                damaged = deepcopy(rows)
+                damaged[row][column] = value
+                write(paths[0], damaged, 18)
+                with self.subTest(row=row, column=column), self.assertRaisesRegex(ValueError, "evidence disagrees"):
+                    bridge["check_evidence"](paths, names)
+            write(paths[0], rows + rows[:1], 18)
+            with self.assertRaises(ValueError):
+                bridge["check_evidence"](paths, names)
+            write(paths[0], rows, 18, (*fields, "source"))
+            with self.assertRaisesRegex(ValueError, "columns"):
+                bridge["check_evidence"](paths, names)
+            write(paths[0], rows, 18)
+            with self.assertRaises(ValueError):
+                bridge["check_evidence"]([paths[0], paths[0]], names)
+
     def test_return_alias_evidence_rejects_mutations(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
         check = indexer["check_return_alias_evidence"]
@@ -1783,14 +1868,16 @@ class InventoryTests(unittest.TestCase):
             log += f"# All {len(names)} tests passed.\n"
         taps = list((iso.ROOT / "test/t").glob("*.pl"))
         log += "".join(f"test/t/{t.name} .. ok\n" for t in taps)
-        log += f"Files={len(taps)}, Tests=231,  3 wallclock secs\nResult: PASS\n"
+        log += f"Files={len(taps)}, Tests=239,  3 wallclock secs\nResult: PASS\n"
         self.assertIn("tap/004_session", iso.check_log(log, 18))
-        for invalid in (log.replace("18.7", "19.0"), log + log, log.replace("231,", "230,"),
-                        log.replace("231,", "226,"), log.replace("231,", "225,"),
-                        log.replace("231,", "223,"), log.replace("231,", "222,"), log.replace("231,", "219,"),
-                        log.replace("231,", "209,"), log.replace("231,", "191,"), log.replace("231,", "196,"),
-                        log.replace("231,", "197,"), log.replace("231,", "206,"), log.replace("231,", "205,"),
-                        log.replace("231,", "185,"), log.replace("231,", "162,"),
+        self.assertIn("tap/006_isolation", iso.check_log(log, 18))
+        for invalid in (log.replace("18.7", "19.0"), log + log, log.replace("239,", "238,"),
+                        log.replace("239,", "231,"), log.replace("239,", "230,"),
+                        log.replace("239,", "226,"), log.replace("239,", "225,"),
+                        log.replace("239,", "223,"), log.replace("239,", "222,"), log.replace("239,", "219,"),
+                        log.replace("239,", "209,"), log.replace("239,", "191,"), log.replace("239,", "196,"),
+                        log.replace("239,", "197,"), log.replace("239,", "206,"), log.replace("239,", "205,"),
+                        log.replace("239,", "185,"), log.replace("239,", "162,"),
                         log + "not ok 1\n",
                         log.replace("ok 2 - ", "ok 1 - ", 1), log + "ok 1 - bootstrap 20 ms\n",
                         log.replace("bootstrap", "swap_suite").replace("reference_integrity", "bootstrap")

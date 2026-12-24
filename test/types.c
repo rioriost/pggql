@@ -3964,6 +3964,70 @@ checked_result_field(const GqlQuery *query, const char *name, uint32 family, boo
 
 static GqlQuery *fixed_result_query(const char *graph, const char *source);
 
+/* Check the same nullable STRING field at the planned sites and after
+ * the JSONB-to-text public projection, including the selected dispatch. */
+PG_FUNCTION_INFO_V1(pg_gql_test_string_projection_membership);
+
+Datum
+pg_gql_test_string_projection_membership(PG_FUNCTION_ARGS)
+{
+	static const char sql[] =
+		"SELECT count(*) = $2 AND COALESCE(bool_and(CASE WHEN v IS NULL THEN $3 ELSE "
+		" gql._scalar_is_typed(gql.pack_property_scalar(pg_catalog.convert_to(v,'UTF8')),$4,$5)"
+		" END),true) AND NOT gql._scalar_is_typed(gql.pack_property_scalar(true),$4,$5)"
+		" FROM gql.request($1) t(v text)";
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlExpr    *expr;
+	GqlValueType *field;
+	GqlValueType *output;
+	const GqlTypeTest *test;
+	HTAB	   *parameters;
+	Oid			types[] = {TEXTOID, INT8OID, BOOLOID, INT4OID, INT4ARRAYOID};
+	Datum		args[lengthof(types)];
+	Datum		result;
+	bool		isnull;
+	bool		matches;
+	int			mode = PG_GETARG_INT32(2);
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph(text_to_cstring(PG_GETARG_TEXT_PP(0)), false, GetSessionUserId());
+	parameters = gql_read_bound_parameters(construct_empty_array(gql_type_oid("parameter")), true);
+	query = parse_test_request_with_parameters(text_to_cstring(PG_GETARG_TEXT_PP(1)), parameters);
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	check_linear_sites(query);
+	VERIFY(list_length(query->projections) == 1);
+	expr = linitial(query->projections);
+	VERIFY(expr->type == JSONBOID);
+	VERIFY((mode == 0 && !expr->scalar_program && !expr->wide_result_sql) ||
+		   (mode == 1 && expr->scalar_program && !expr->wide_result_sql) ||
+		   (mode == 2 && !expr->scalar_program && expr->wide_result_sql));
+	field = gql_closed_field_type(query->sites->composite.result->element, "v");
+	VERIFY(field && field->family == GQL_TYPED_STRING && field->nullable);
+	output = gql_closed_field_type(query->sites->projection.output.table->element, "v");
+	VERIFY(output && output->family == GQL_TYPED_STRING && output->nullable);
+	VERIFY(!gql_type_precedence(field, output));
+	test = gql_compile_type_test(field);
+	VERIFY(!test->not_null && test->mask == GQL_TYPED_STRING && !test->limits);
+	{
+		const GqlTypeTest *output_test = gql_compile_type_test(output);
+
+		VERIFY(!output_test->not_null && output_test->mask == GQL_TYPED_STRING && !output_test->limits);
+	}
+	args[0] = PG_GETARG_DATUM(1);
+	args[1] = PG_GETARG_DATUM(3);
+	args[2] = BoolGetDatum(!test->not_null);
+	args[3] = Int32GetDatum(test->mask);
+	args[4] = PointerGetDatum(scalar_type_test_limits(test));
+	VERIFY(SPI_execute_with_args(sql, lengthof(types), types, args, NULL, false, 0) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull);
+	matches = DatumGetBool(result);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(matches);
+}
+
 static void
 check_source_expression_descriptors(void)
 {
