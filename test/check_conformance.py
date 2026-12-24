@@ -320,6 +320,88 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "profile changed"):
                 check(grammar, rules, {"GC04", "GG02"})
 
+    def test_external_root_scope_requires_exact_direct_parent_paths(self):
+        indexer = runpy.run_path(str(iso.DATA / "index.py"))
+        check = indexer["check_external_root_scope"]
+        grammar = ET.Element("grammar")
+        for ordinal in range(1, 815):
+            definition = ET.SubElement(grammar, "BNFdef", name=f"synthetic {ordinal}")
+            ET.SubElement(definition, "rhs")
+
+        names = {
+            203: "element variable declaration", 456: "value specification",
+            605: "authorization identifier", 622: "graph pattern variable",
+            623: "path or subpath variable", 624: "element variable", 628: "literal",
+            630: "general literal", 662: "signed numeric literal", 663: "sign",
+            664: "unsigned numeric literal", 706: "identifier",
+            707: "general parameter reference",
+            708: "non-delimited identifier", 709: "regular identifier",
+            710: "extended identifier", 757: "truncating whitespace",
+            758: "bidirectional control character", 772: "GQL terminal character",
+            773: "GQL language character", 814: "other language character",
+        }
+        for ordinal, name in names.items():
+            grammar[ordinal - 1].set("name", name)
+
+        def add_ref(owner, path, target):
+            current = grammar[owner - 1].find("rhs")
+            indexes = [int(part) for part in path.split("/")[1:]]
+            for position, index in enumerate(indexes):
+                while len(current) < index:
+                    current.append(ET.Element("alt"))
+                child = current[index - 1]
+                if position == len(indexes) - 1:
+                    child.tag = "BNF"
+                    child.set("name", target)
+                else:
+                    current = child
+
+        references = {
+            605: (("rhs/1", "identifier"),),
+            622: (("rhs/1/1", "element variable"), ("rhs/2/1", "path or subpath variable")),
+            628: (("rhs/1/1", "signed numeric literal"), ("rhs/2/1", "general literal")),
+            662: (("rhs/1/1", "sign"), ("rhs/2", "unsigned numeric literal")),
+            708: (("rhs/1/1", "regular identifier"), ("rhs/2/1", "extended identifier")),
+            757: (), 758: (),
+            772: (("rhs/1/1", "GQL language character"), ("rhs/2/1", "other language character")),
+        }
+        for owner, refs in references.items():
+            for path, target in refs:
+                add_ref(owner, path, target)
+        add_ref(456, "rhs/1/1", "literal")
+        add_ref(628, "rhs/1/1", "signed numeric literal")
+        add_ref(203, "rhs/2", "element variable")
+        for parent_path in indexer["EXTERNAL_ROOT_BRANCH_PARENTS"][709]:
+            parent, path = parent_path.split(":", 1)
+            add_ref(int(parent), path, "regular identifier")
+        for parent_path in indexer["EXTERNAL_ROOT_BRANCH_PARENTS"][710]:
+            parent, path = parent_path.split(":", 1)
+            add_ref(int(parent), path, "extended identifier")
+
+        reason = "No direct production references. Value conformance tests occur in optional session and procedure bindings"
+        branch_reason = "G004 G048 path or subpath variables"
+        rules = {ordinal: SimpleNamespace(scope="required", reason="")
+                 for ordinal in set(indexer["EXTERNAL_ROOT_EXPECTATIONS"]) |
+                 {203, 622, 624, 628, 630, 662, 706, 707, 709, 710, 773, 814}}
+        rules[456] = SimpleNamespace(scope="excluded", reason=reason)
+        rules[623] = SimpleNamespace(scope="excluded", reason=branch_reason)
+        for ordinal, (_, branch_reason) in indexer["EXTERNAL_ROOT_BRANCH_SCOPES"].items():
+            rules[ordinal] = SimpleNamespace(scope="required" if ordinal != 623 else "excluded",
+                                             reason=branch_reason)
+        groups = set(indexer["EXTERNAL_ROOT_EXPECTATIONS"])
+        with patch.dict(check.__globals__, corrected_grammar=lambda root: root):
+            result = check(grammar, rules, groups, {"GC04", "GG01"})
+            self.assertEqual(result[628][1], ("456:rhs/1/1",))
+            self.assertEqual(result[662][1], ("628:rhs/1/1",))
+            self.assertEqual(result[605][1], ())
+            self.assertEqual(result[758][1], ())
+
+            corrupted = deepcopy(grammar)
+            ET.SubElement(ET.SubElement(corrupted[1][0], "group"),
+                          "BNF", name="authorization identifier")
+            with self.assertRaisesRegex(ValueError, "direct parents changed: 605"):
+                check(corrupted, rules, groups, {"GC04", "GG01"})
+
     def test_separator_gap_uses_corrected_xml_and_bounded_prose(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
         grammar = ET.fromstring(

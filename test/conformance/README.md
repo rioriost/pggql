@@ -922,6 +922,35 @@ contexts; absence is not evidence of a parser defect. The new fixtures exposed
 no mandatory parser defect, so production parser/lexer behavior is unchanged.
 Only regression-only token/AST collectors were extended.
 
+#### External/prose root parent inventory
+
+`external_root_profile` runs with the fixed GC04/GG01 profile. It verifies
+the corrected official XML's exact incoming BNF paths, each root's direct
+choice paths, the fixed eight-ID group, and the two relevant scope gates.
+It distinguishes a required branch used elsewhere from a derivation of the
+unparented wrapper itself:
+
+| ID | Corrected XML route and selected-profile stop |
+| --- | --- |
+| 605 | `authorization identifier -> identifier`; no incoming BNF parent. IV015 and 4.2.4.2 D1 use the SQL session principal; `authorization_name` tests that environment, not written GQL authorization-name syntax. |
+| 622 | No incoming parent. Its choice is `element variable` or `path or subpath variable`; the element variable is also used by required 203, while 623 is excluded by G004/G048. That separate use does not derive wrapper 622. |
+| 628 | `value specification (456) -> literal (choice 1 or 2)` is its only incoming route. 456 is excluded because its value-specification contexts are optional session/procedure bindings under ID061/ID062. Mandatory numeric and general literal inputs elsewhere do not derive 628. |
+| 662 | `456 -> 628 (choice 1) -> signed numeric literal`; 628 is required in isolation but its only incoming path is the excluded 456. Mandatory numeric-expression routes use other productions, so they do not witness 662. |
+| 708 | No incoming parent. Its alternatives are regular or extended identifier. Those children also enter required 706 (`identifier`) and 707 (`general parameter reference`) respectively; the paths bypass wrapper 708, and token observations alone do not derive it. |
+| 757 | Opaque RHS and no incoming parent. IV023 with §21.3 SR7 selects U+0020 truncation in the fixed-width string carrier; existing `query_type_resolution/string_sites` evidence exercises the value rule, not GQL syntax for 757. |
+| 758 | Opaque RHS and no incoming parent. §21.3 SR10 constrains bidi controls in comment content on the required 755 → 759 → 763 → 766 route. Existing token/line-separator evidence checks first-closer behavior and all nine forbidden controls as prose constraints; it does not derive 758. |
+| 772 | No incoming parent. Its choice is GQL language character or other language character. §21.4 SR1 and the existing terminal/repertoire probes exercise the external scalar predicate through lexical input, not a program production that references 772. |
+
+Thus 628 and 662 have an XML parent chain, but it stops at excluded 456;
+622's element-variable child and 708's identifier branches have required uses
+outside their wrappers. The other four are external/prose constraints with no
+incoming BNF parent. Existing `identifier-decisions.csv`,
+`literal-decisions.csv`, `quoted-decisions.csv`, `delimiter-decisions.csv`
+and `prose-session.csv` retain their separate runtime/prose evidence. This
+inventory neither reruns those probes nor promotes their evidence into a
+program derivation. No root in this group was shown to have a new mandatory
+written entry; the eight IDs remain in the fixed missing set.
+
 For the 25 feature-token arms, `feature_arm_profile` checks all 76 direct
 references in the corrected official XML against the fixed parent names,
 occurrence paths and existing scope/reason decisions under the selected

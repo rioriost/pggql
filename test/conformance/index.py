@@ -1479,6 +1479,41 @@ DESCRIPTOR_PARENTS = {
     377: ("approximate numeric type", {368}),
 }
 
+EXTERNAL_ROOT_EXPECTATIONS = {
+    605: ("authorization identifier", {"rhs/1": "identifier"}, ()),
+    622: ("graph pattern variable",
+         {"rhs/1/1": "element variable", "rhs/2/1": "path or subpath variable"}, ()),
+    628: ("literal", {"rhs/1/1": "signed numeric literal", "rhs/2/1": "general literal"},
+          ("456:rhs/1/1",)),
+    662: ("signed numeric literal", {"rhs/1/1": "sign", "rhs/2": "unsigned numeric literal"},
+          ("628:rhs/1/1",)),
+    708: ("non-delimited identifier",
+          {"rhs/1/1": "regular identifier", "rhs/2/1": "extended identifier"}, ()),
+    757: ("truncating whitespace", {}, ()),
+    758: ("bidirectional control character", {}, ()),
+    772: ("GQL terminal character",
+          {"rhs/1/1": "GQL language character", "rhs/2/1": "other language character"}, ()),
+}
+EXTERNAL_ROOT_BRANCH_SCOPES = {
+    623: ("excluded", "G004 G048 path or subpath variables"),
+    624: ("required", "Names of labels properties parameters and element bindings"),
+    630: ("required", "Quoted literals and identifier escapes with embedded zero"),
+    706: ("required", "Regular and delimited identifiers"),
+    707: ("required", "Token boundaries and equivalence of identifiers including parameters"),
+    709: ("required", "Regular and delimited identifiers"),
+    710: ("required", "Token boundaries and equivalence of identifiers including parameters"),
+    773: ("required", "Character repertoire including escape digits and punctuation"),
+    814: ("required", "Character repertoire including escape digits and punctuation"),
+}
+EXTERNAL_ROOT_BRANCH_PARENTS = {
+    623: ("622:rhs/2/1",),
+    624: ("203:rhs/2", "622:rhs/1/1"),
+    709: ("318:rhs/1", "350:rhs/1", "351:rhs/1", "607:rhs/1",
+          "610:rhs/1/1", "615:rhs/1/1", "626:rhs/1", "627:rhs/1",
+          "705:rhs/1/1", "706:rhs/1/1", "708:rhs/1/1"),
+    710: ("707:rhs/1/1", "708:rhs/2/1"),
+}
+
 
 # Exact direct references, including distinct repeated references in one parent.
 # Lexical union/repertoire parents are not written-program witnesses.
@@ -1614,6 +1649,75 @@ def feature_arm_profile(grammar):
     if actual != FEATURE_ARM_PARENTS.keys():
         raise ValueError("feature-arm fixed baseline partition changed")
     return check_feature_arm_scope(grammar, rules, coverage.PROFILE)
+
+
+def check_external_root_scope(grammar, rules, group_ids, selected_features):
+    """Keep lexical/prose roots distinct from their required written consumers."""
+    expected_ids = set(EXTERNAL_ROOT_EXPECTATIONS)
+    if set(group_ids) != expected_ids:
+        raise ValueError("external-root fixed inventory changed")
+    if set(selected_features) != {"GC04", "GG01"}:
+        raise ValueError("external-root selected profile changed")
+    definitions = list(corrected_grammar(grammar))
+    names = {definition.attrib["name"]: ordinal for ordinal, definition in enumerate(definitions, 1)}
+    by_name = {definition.attrib["name"]: definition for definition in definitions}
+
+    def bnf_paths(node, path="rhs"):
+        found = {}
+        if node.tag == "BNF":
+            found[path] = node.attrib["name"]
+        for i, child in enumerate(node, 1):
+            found.update(bnf_paths(child, f"{path}/{i}"))
+        return found
+
+    incoming = defaultdict(set)
+    for parent, definition in enumerate(definitions, 1):
+        for path, target in bnf_paths(definition.find("rhs")).items():
+            if target in names:
+                incoming[names[target]].add(f"{parent}:{path}")
+
+    for ordinal, (name, rhs_expected, incoming_expected) in EXTERNAL_ROOT_EXPECTATIONS.items():
+        if names.get(name) != ordinal or ordinal not in rules or rules[ordinal].scope != "required":
+            raise ValueError(f"external-root production or scope changed: {ordinal}")
+        if bnf_paths(by_name[name].find("rhs")) != rhs_expected:
+            raise ValueError(f"external-root RHS branches changed: {ordinal}")
+        if tuple(sorted(incoming[ordinal])) != tuple(sorted(incoming_expected)):
+            raise ValueError(f"external-root direct parents changed: {ordinal}")
+
+    for ordinal, (scope, reason) in EXTERNAL_ROOT_BRANCH_SCOPES.items():
+        rule = rules.get(ordinal)
+        if rule is None or rule.scope != scope or rule.reason != reason:
+            raise ValueError(f"external-root branch classification changed: {ordinal}")
+    for ordinal, expected in EXTERNAL_ROOT_BRANCH_PARENTS.items():
+        if tuple(sorted(incoming[ordinal])) != tuple(sorted(expected)):
+            raise ValueError(f"external-root branch parents changed: {ordinal}")
+
+    # These are the only incoming written parents in the eight-root set.
+    # The value-specification chain is excluded; numeric expressions use other
+    # productions, and cannot be substituted as derivations of these roots.
+    value_spec = rules.get(456)
+    if (names.get("value specification") != 456 or value_spec is None or
+            value_spec.scope != "excluded" or
+            value_spec.reason != "No direct production references. Value conformance tests occur in optional session and procedure bindings" or
+            incoming[456]):
+        raise ValueError("external-root value-specification exclusion changed")
+    return {
+        ordinal: (name, tuple(sorted(incoming[ordinal])), tuple(sorted(rhs_expected.items())))
+        for ordinal, (name, rhs_expected, _) in EXTERNAL_ROOT_EXPECTATIONS.items()
+    }
+
+
+def external_root_profile(grammar):
+    """Use the fixed coverage decisions without treating root membership as derivation."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from tools import iso_coverage as coverage
+    classified = coverage.index()
+    coverage.evidence(classified)
+    rules = {int(key.split(":BNF")[1]): rule
+             for key, rule in classified.items() if ":BNF" in key}
+    groups = {ordinal for ordinal, row in syntax_groups().items()
+              if row["group"] == "external-root"}
+    return check_external_root_scope(grammar, rules, groups, coverage.PROFILE)
 
 
 def check_descriptor_scope(grammar, scopes):
@@ -2309,6 +2413,7 @@ def check_derivations(grammar, report=None, runtime=(), required_site_report=Non
     """Check the expected decisions in the actual SQL corpus against the XML."""
     descriptor_profile(grammar)
     feature_arm_profile(grammar)
+    external_root_profile(grammar)
     sql = (Path(__file__).resolve().parents[1] / "sql/query_binding_tables.sql").read_text()
     cases = list(corpus_cases(sql)) if cases is None else list(cases)
     groups = {name: [case for case in cases if case.corpus == name] for name in CORPORA}
