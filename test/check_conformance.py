@@ -566,7 +566,7 @@ class InventoryTests(unittest.TestCase):
         finally:
             sys.path.pop(0)
         check = bridge["check"]
-        sql = bridge["SQL"].read_text()
+        sql = bridge["SQL"].read_text(encoding="utf-8")
         self.assertEqual(len(bridge["fixture_points"](sql)), 25)
         with self.assertRaises(ValueError):
             bridge["fixture_points"](sql.replace("8193,8194", "8193,8193", 1))
@@ -584,10 +584,10 @@ class InventoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             pg18, pg19 = (Path(directory) / name for name in ("18.csv", "19.csv"))
 
-            def write(path, rows):
-                with path.open("w", newline="") as stream:
+            def write(path, rows, header=fields):
+                with path.open("w", newline="", encoding="utf-8") as stream:
                     writer = csv.writer(stream)
-                    writer.writerow(fields)
+                    writer.writerow(header)
                     writer.writerows(rows)
 
             rows18 = [row(cp, 18) for cp in (32, 28, 8203, 65279)]
@@ -606,6 +606,15 @@ class InventoryTests(unittest.TestCase):
                 for altered in (rows18[:-1], rows18 + rows18[:1]):
                     write(pg18, altered)
                     with self.assertRaises(ValueError):
+                        check(None, ["16", "17"], [pg18, pg19])
+                for error, header, altered in (
+                        ("columns", (*fields, "source"), [entry + [entry[1]] for entry in rows18]),
+                        ("columns", (*fields, "extra"), [entry + ["extra"] for entry in rows18]),
+                        ("columns", tuple(reversed(fields)), [list(reversed(entry)) for entry in rows18]),
+                        ("row width", fields, [rows18[0] + ["extra"], *rows18[1:]]),
+                        ("row width", fields, [rows18[0][:-1], *rows18[1:]])):
+                    write(pg18, altered, header)
+                    with self.subTest(header=header, width=len(altered[0])), self.assertRaisesRegex(ValueError, error):
                         check(None, ["16", "17"], [pg18, pg19])
                 write(pg18, rows18)
                 for paths in ([], [pg18], [pg18, pg18], [pg18, pg19, pg19]):

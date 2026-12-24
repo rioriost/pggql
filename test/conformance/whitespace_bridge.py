@@ -11,6 +11,8 @@ from pathlib import Path
 
 import index
 
+FIELDS = ("codepoint", "source", "public_outcome", "flag_count", "token_state",
+          "tokens", "server_version_num", "unicode_version")
 UCD_HASHES = (
     "53d614508e2a0b2305a8aa21cd60d993de9326cdf65993660dfcce4503548583",
     "130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd",
@@ -101,14 +103,19 @@ def check(grammar, ucd_paths, evidence_paths):
     if len(ucd_paths) != 2 or len(evidence_paths) != 2:
         raise ValueError("require two UCDs and two actual server observations")
     sets = [unicode_points(path, digest) for path, digest in zip(ucd_paths, UCD_HASHES)]
-    points = fixture_points(SQL.read_text())
+    points = fixture_points(SQL.read_text(encoding="utf-8"))
     if sets != [points, points]:
         raise ValueError("SQL fixture and Unicode White_Space differ")
     check_xml(grammar, points)
     versions = set()
     for path in evidence_paths:
-        with Path(path).open(newline="") as stream:
-            rows = list(csv.DictReader(stream))
+        with Path(path).open(newline="", encoding="utf-8") as stream:
+            reader = csv.DictReader(stream)
+            if reader.fieldnames != list(FIELDS):
+                raise ValueError("unexpected whitespace evidence columns")
+            rows = list(reader)
+        if any(None in row or any(value is None for value in row.values()) for row in rows):
+            raise ValueError("unexpected whitespace evidence row width")
         try:
             keyed = {int(row["codepoint"]): row for row in rows}
         except (KeyError, ValueError) as error:
