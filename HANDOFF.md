@@ -1,3 +1,55 @@
+## 再開点追記：fa79472結合版の受入・4構成実測（2026-12-24）
+
+中央 `6fb66d52ea8e68f528ea623d5812780a10ac8632` がcleanであることと祖先関係、
+保護ref `refs/copilot/candidates/p1-combined-division-20261224` を照合し、
+`fa79472c2a52c85f3040b867fb60498a82e1ec5c` へff-only採用。
+その直接親は `51621b6115149b2f7d71b53add48786b23bb43f0`、
+tree `702894cff550e36c2a18342aad786a6ef9fa6f38`。
+`git archive --format=tar --prefix=pggql/ fa79472c2a52c85f3040b867fb60498a82e1ec5c`
+のSHA-256を再計算し、
+`14fc16e443e007f544671623f35bf6320e1fd0bddbe2e472179ab1d492270826` と一致。
+採用範囲はD1既存statement-snapshot回帰、C16非予約語、nullable STRING、
+匿名unit SUMの比較・除算の計9ファイル（+692/-19）。以下は同一凍結の各担当実測を
+原本receiptから照合した受入記録であり、新しいbuild/guest/static再実行ではない。
+
+| 原本receipt（session-state相対） | SHA-256 |
+| --- | --- |
+| `1840b238-923c-4da7-9c0d-b00ba2a2d896/files/combined-stock-fa79472-receipt.txt` | `50e7dcc07216d256b8e1a83af2e3eadfc48bc95d09e4136798410e7537a25171` |
+| `03057e52-71b2-4d8d-8fd4-28c11a905dae/files/matrix-sync-fa79472.json` | `0b6ca61ce3953909144e991b95bad6e0ff2cfc51740a879b7943d8bfdf30308c` |
+| `19f85598-9f92-4701-a80c-43b9e59366b2/files/p1-division-fa79472-receipt.json` | `749923d426380bd7ea11b1ef779281ca44e58030c1ca3d41f9495427380a3ef2` |
+
+product/test `2f6e3e111a00031454fc7bf3fd928634d72bf2a3e83ff8052f0eeee3fa7745ce`、
+review `797446885e65c8ff3a1477bf7ced8cd1338878915edb6d7452101eededa3a24a`
+はreceipt内の実行前後と採用後中央で一致。同期PG19は今回は独立guest-entry stampも
+同じ両値を記録し、旧2d0684eで欠けていた取得点と区別する。
+
+全4構成で初回SQL48/48・isolation23/23・TAP実6 files/239 assertions成功。
+実77ケースはMakefileのSQL/isolation名と6 TAP名に一致し、sorted newline SHA-256は
+通常・同期とも `17ceafca60873b995c85a5949748e4f6f6082a6c685ce28d150efd255eb1234b`。
+通常receiptは001..006の実assertionsを順に8/84/52/77/10/8と記録し、
+同期も実6 files/239、006の実1..8 planと全8 assertion順序を記録。受入確認上も
+skip/TODOなし。静的は同じfa79472で48/48、raw SHA-256
+`c2e5b9a8d5897627fb16ecbf91ae28f2ced48a4cc994f18cbef22c1c6c3fd17f`。
+
+| profile | 実構成・Unicode検証 |
+| --- | --- |
+| 通常PG18 | PG18.7 Bookworm、ICU72.1、Unicode16 server-only |
+| 通常PG19 | PG19.0 Bookworm、ICU72.1、Unicode17 server-only |
+| 同期PG18 | PG18.7 Trixie、ICU76.1、Unicode16/CLDR46 full |
+| 同期PG19 | 固定source PG19.0、Bookworm内ICU78.3、Unicode17/CLDR48 full |
+
+各modeは凍結checkerで受理し反対modeでは拒否。通常を同期full合格とは扱わない。
+006は実wait→writerの`1|t`→別readerの未commit行数0→peer COMMIT→同一SQL文の
+`0|0|f|t`→次READ COMMITTED文の`1|t|t`を確認。通常18/19のwriter pid/XID・reader pidは
+1782/754・1784、1770/664・1772。同期18/19は1907/754・1909、21600/664・21602。
+これは二つのtop-level requestのSQLホストsnapshot契約の有限実測であり、
+子EXISTS境界やD1全体、SAVEPOINT解釈の閉鎖ではない。
+担当のtimestamp付きTAPログ解析の調整は後処理だけで、製品suite再実行はない。
+
+未採用b390fed、未実行082c040、formal候補や次の修正は含めない。既存の保護refと
+過去の実測帰属を保持し、共通ルール/適合度を再判定・自動昇格しない。
+通常Unicode未検証4件は維持。P1全体適合・P2/P3完了・リリースを主張しない。
+
 ## 再開点追記：限定MATCH heading診断の採用と4構成（2026-12-24）
 
 cleanな中央 `5c38b84e7d4c8b9c43eec27deb805a8712efaf40` から、検証済み
