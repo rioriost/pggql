@@ -1,3 +1,55 @@
+## 再開点追記：限定MATCH heading診断の採用と4構成（2026-12-24）
+
+cleanな中央 `5c38b84e7d4c8b9c43eec27deb805a8712efaf40` から、検証済み
+`2d0684eb7a0f518c3a53b4d5ad397ebbbb69758a` へFFした。直接親は同中央、
+tree `89087207dd0e40a7ffdb203289bbbe8cb5860a27`。15-file binary net SHA-256は
+`fad929b57f0ccdd91c2d38cc03510e82d08228cd7534b2fa68e2aca0c8551b89`。
+product/test `9b7c4dbe84d9e47749d9e85d4d66dc995dc7e719d3f51fd5cf5b720b126234f5`、
+review `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`
+は新archiveとFF後中央で一致。以下は担当の実測をreceipt原本から照合した記録であり、
+中央でのPG再実行ではない。
+
+通常receiptは `de26d2c3-2221-41e6-ba27-a77fab569616/files/match-stock-2d0684e-receipt.json`、
+SHA-256 `81006061559829dc8e68619267ffb47f957c87b9cf86663adf3d9fcdaf9e9173`。
+同期receiptは `03057e52-71b2-4d8d-8fd4-28c11a905dae/files/matrix-sync-2d0684.json`、
+SHA-256 `0f71baca6b0ed3679546b6a8f1a955dcbc4acf749e3f7bc4701819eb4d66aa7c`。
+両原本のrevision/親/tree/net/stampと15 blobをGit objectsへ照合。
+通常・同期とも実76名、同期の全実名はMakefileの48 SQL・23 isolation・5 TAPと一致し、
+sorted newline SHA-256は通常receiptの実集合digestとも一致：
+`fe974546728d71444cab7d0b445ac8cf99c480f3c175bca2757740ca1801b07c`。
+各4構成はSQL48/48・isolation23/23・TAP5 files/231 assertions成功。
+担当のstaticは46/46、raw SHA-256
+`2d078edaebc0d11553882485886bee0612619c6a5454cfbf173a9126ab78afd2`。
+
+| profile | 実PG・Unicode照合 |
+| --- | --- |
+| PG18通常 | 18.7 Debian 18.7-1.pgdg12+5、Bookworm/ICU72、Unicode16 server-only |
+| PG19通常 | 19.0 Debian 19.0-2.pgdg12+1、Bookworm/ICU72、Unicode17 server-only |
+| PG18同期 | 18.7 Debian 18.7-1.pgdg13+5、Trixie/ICU76.1、Unicode16/CLDR46 full |
+| PG19同期 | 固定source PG19.0、Bookworm内scratch ICU78.3、Unicode17/CLDR48 full |
+
+担当の実commandは `runuser -u postgres -- sh tools/test-container.sh make -s -f Makefile.pgxs installcheck`。
+Unicodeは `test/conformance/unicode.sh /ucd`（通常のみ `--server-only`）。
+同期PG19はLLVM19/TAP有効の固定build。各modeは正modeでchecker受理・反対modeで拒否。
+同期の非特権root helperは両版でa/b=-1・正準等価=0。
+PG19同期guestは開始直後の独立stamp取得がなく、同一source manifest、
+SQL後probe前後およびUnicode開始時までの証拠に限定する。
+「全guestの開始直後stampを取得した」とは記録しない。
+
+| profile | raw guest SHA-256 | SQL/isolation/TAP SHA-256 | Unicode SHA-256 |
+| --- | --- | --- | --- |
+| PG18通常 | `a6075087f040b6d97897023433f26e5dce0044939d9665e75ed2b2b8b414682c` | `d8ade6f734f64ef3bd29b3974682370c0fa73948dff19abc9f6317e8e50c83f2` | `fd3d00f320f08dfca97b3fed04884438984982e5079756d2cc58bde733b93654` |
+| PG19通常 | `5af78860089f0716835d5cf8462db57bf9ea779bddd0ad18b47f3173a6612d6a` | `a55a8f82add1b1a1a553c9a0a46380034396f07dbbed781331a3d0de1aebdc7b` | `10883a021f630de2d213ce1382f4cc260e8e44981991eeaa9436cd1b029b603f` |
+| PG18同期 | `32fff31c862eb943bea7e5e6abf5a88d785ba8f9b56218a0dc3294d0fc12fa1f` | `c60c7b73a83f86b0c321e53df7fe0691b624d28b069887b2b39a6e7e8cfaea36` | `35c73cff6bf4088bc0e0bfc78f02125ced1df096e99b180455787bb955c9e6f6` |
+| PG19同期 | `81ec1afd713400a1c8d982d1cd800567b17b0c6919d63def2945a0fc826bf6d2` | `661952522d4f16d920c67568fca9a5cce29b0ae42fcf4c274a411e46d002328a` | `8ba7d72a29936e49cb0ebe8c09d593e8bbe3d05165f4368ea998f681564df177` |
+
+変更は限定されたroot MATCHのheading差をGA04として診断するもので、実行意味論を変更しない。
+匿名{}間、既存featureの位置・個数、対象外scopeの条件と公開値assertを保持する。
+31c951eの初回storage失敗と後続SQL/upgrade診断調整は各旧入力の履歴として残す。
+C20の必須形・初回heading問題、通常Unicode4件、共通scope/verdictは未閉鎖・不変。
+ここで台帳評価を再実行・昇格せず、P1全体適合を主張しない。D1等の後続候補の
+6 TAP/239や他の新規検証をこの5 TAP/231実測へ混ぜない。
+
 ## 再開点追記：C16 先頭White_Space有限証拠の採用（2026-12-24）
 
 中央親 `60f3a17b4ded07ba947672342dd1ac5558b601f4` に候補
