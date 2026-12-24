@@ -225,5 +225,58 @@ BEGIN
     END;
     PERFORM gql.request('DROP GRAPH unit_sum');
 END $wide_unit_sum$;
+
+DO $wide_unit_sum_division$
+DECLARE
+    product constant text := '((1/3)' || repeat('*(1/3)',16) || ')';
+    item record;
+    form record;
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH unit_sum_division ANY');
+    PERFORM gql.request('USE unit_sum_division INSERT (:One),(:Many),(:Many),(:Many)');
+    FOR item IN SELECT * FROM (VALUES ('One',1),('Many',3),('Missing',0)) AS rows(label,n)
+    LOOP
+        FOR form IN SELECT * FROM (VALUES
+            ('SUM('||product||')/'||product,1::numeric),
+            (product||'/SUM('||product||')',1),
+            ('SUM('||product||')/SUM('||product||')',1),
+            ('SUM(ALL '||product||')/'||product,1),
+            ('SUM(-'||product||')/'||product,-1),
+            ('SUM('||product||')/('||product||'*3)',('0.'||repeat('3',1000))::numeric)
+        ) AS forms(expr,expected)
+        LOOP
+            q := format('MATCH (:%s) RETURN %s AS v',item.label,form.expr);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_division')),q;
+            ASSERT (SELECT count(*)=item.n AND
+                    coalesce(bool_and(v=form.expected AND scale(v)=1000),true)
+                    FROM gql.request('USE unit_sum_division '||q) AS t(v numeric)),q;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN SUM('||product||')/0 AS v',
+        'RETURN '||product||'/SUM('||product||'*0) AS v'
+    ]
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v numeric);
+            RAISE EXCEPTION 'lost division by zero in %',q;
+        EXCEPTION WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - division by zero',q;
+        END;
+    END LOOP;
+    BEGIN
+        q := 'RETURN SUM('||product||')/('||product||'*1'||repeat('0',1001)||') AS v';
+        PERFORM FROM gql.request(q) AS t(v numeric);
+        RAISE EXCEPTION 'nonzero wide quotient was rounded to zero';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        ASSERT SQLERRM='nonzero GQL exact quotient rounded to zero' AND
+            detail='Status: error: data exception - numeric value out of range';
+    END;
+    PERFORM gql.request('DROP GRAPH unit_sum_division');
+END $wide_unit_sum_division$;
 DROP EXTENSION pg_gql;
 SELECT 'ordinary aggregate scope, horizontal groups and legacy subexpressions checked';
