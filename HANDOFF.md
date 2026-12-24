@@ -1,5 +1,55 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：単位 extrema の両closed choice即時比較候補（2026-12-24）
+
+中央親 `4fe430d40b650cb87641bbfe954547028b8aa864` に候補
+`5ec25aa43a001e651d5a2556e79efdfeaab6109a`（直接親
+`80bbd121f1c32cb1f720fdabd765d39ab2a019e2`、tree
+`ffabe77d85d01823878e7188a636d79cb6d5719c`）の4-file netのみを採用。
+保護ref `refs/copilot/candidates/unit-extrema-two-choice-bef73` は維持。
+指定 `git -c color.ui=false diff --binary --no-renames --no-ext-diff` のSHA-256は
+`2dc0d5eacd3b5c1a39ab77adf9a99a91444e7f6b33ee608f00667d210fd58f0b`。
+plan.cと既存query_type_resolution/003/004を候補blobそのまま照合し、
+C16の5 blobと旧HANDOFFを保持。候補自身のproduct/test指紋は
+`65fb336a3154b247f67cc6d79312a33aee871ac97c0d56f9eec3d47b7f5db9bc`、
+C16採用後の中央入力は
+`a6d962bea8acc86a86cc110290113afce125b396b1f86176df89ff2c9da6d6f0`、
+reviewは双方 `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+
+候補担当 session `bef73bf6-7cca-433f-b0a8-aaaecd372b26` の
+`files/unit-extrema-two-choice-receipt.txt` をSHA-256
+`8e1e2db1f8faa340c02d8244ba66ea302e053a50503ed2a7153a98fa2aa5af88`
+で照合。以下は候補担当の独立実測であり中央の新回帰とは区別する。
+PG18.7/19.0通常Bookwormの親では、両choiceの加算（入力DECIMAL(148072,17000)）、
+乗算（入力DECIMAL(140072,9000)、結果DECIMAL(149072,18000)）の非空
+単位MIN/MAX即時比較が早期22003。尺度16000の対照は成功、空は0行。
+候補の無計測公開24件/版はすべて期待どおり。直接の非集約比較は親でも成功し、
+真のSQL numeric公開での22003は正しい越境として維持した。
+両flagは空だが、それだけを必須適用の根拠にはしていない。
+型・到達/未到達22012・NULLとerror順序・警告01G11/DETAILを確認、
+既存TAPの要求別1/2/0件は各540。必要helper欠落/無所有時のfallbackと
+乗算の不要add/divideへの非依存を保持し、SQL関数/catalog/ABIの追加はない。
+
+独立traceでは単位行ごとのwide加算が右choice16乗算→左16、
+乗算が左16→右16→外側1。2行は倍、0行は評価なし。
+尺度9000のfrom_numeric変換は左右各1回/行、観測列37/3737/空。
+別の非集約Many経路ではinstrumentation下で定数hoistを観測しており、
+単位行の回数をその経路へ一般化しない。最初の複合実験はprobeとtraceが
+同じDBでextensionを作成して失敗したため、別DBに分けて両版完走。
+clean候補検証にはscratch SQLを含めていない。
+候補担当の対象SQL5/5・全TAP231/231・static41/41は中央C16採用前の指紋に帰属する。
+clean PG18/19 log SHA-256は
+`b45098bf5b42f01dab73f93b58dd4b3f88c76e86f109e6b24e9fc3b542447fff` /
+`03ac6d21870469e2f648a06c78207fbcd489161ad09e5f65bae1a888072efc2a`、
+staticは `9aff49438799cc0203d6f92d22df8440213842bfd023e57c3abb33531e333b86`。
+
+適用は非optional・非grouped単位MIN/MAXの即時exact比較で、
+同宣言・非再帰CASE/COALESCEの両primaryに対する二項ADD/MULTIPLYだけ。
+規範の§20.21とCor.1等はコーディネーターの別照合に帰属し、原文を転載しない。
+除算・一般GROUP・複数行集約・open/replay・nested choice・異宣言・C26等は未確認。
+旧4構成の実績を新入力へ転記せず、中央の凍結後検証は別途記録する。
+台帳/scope/verdict/C33、main/push/PR/tag/既存refsは変更していない。
+
 ## 再開点追記：C16 RETURN別名省略の限定証拠（2026-12-24）
 
 中央親 `80bbd121f1c32cb1f720fdabd765d39ab2a019e2` に候補

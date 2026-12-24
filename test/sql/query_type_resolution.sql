@@ -8484,6 +8484,103 @@ BEGIN
     END LOOP;
 END $wide_exact_unit_extremum_choice_factors$;
 
+DO $wide_exact_unit_extremum_choice_pair$
+DECLARE
+    n integer;
+    p text;
+    bad text;
+    x text;
+    y text;
+    value text;
+    fn text;
+    op text;
+    label text;
+    side text;
+    q text;
+    expected integer;
+    actual integer;
+    correct boolean;
+    declared text;
+    details text;
+BEGIN
+    FOREACH op IN ARRAY ARRAY['+','*'] LOOP
+        FOR n IN SELECT unnest(CASE op WHEN '+' THEN ARRAY[16,17] ELSE ARRAY[8,9] END) LOOP
+            p := '((1/3)'||repeat('*(1/3)',n-1)||')';
+            bad := '((1/0)'||repeat('*(1/3)',n-1)||')';
+            x := 'COALESCE('||p||','||bad||')';
+            y := 'CASE WHEN n IS NULL THEN '||bad||' ELSE '||p||' END';
+            value := '(('||x||')'||op||'('||y||'))';
+            declared := format('DECIMAL(%s,%s)',131072+1000*n,1000*n);
+            ASSERT pg_temp.aggregate_site('USE type_resolution MATCH (n:WideCountOne) RETURN '||x||' AS v',
+                declared,true);
+            ASSERT pg_temp.aggregate_site('USE type_resolution MATCH (n:WideCountOne) RETURN '||y||' AS v',
+                declared,true);
+            declared := format('DECIMAL(%s,%s)',131072+1000*n*CASE op WHEN '*' THEN 2 ELSE 1 END,
+                1000*n*CASE op WHEN '*' THEN 2 ELSE 1 END);
+            FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+                ASSERT pg_temp.aggregate_site('USE type_resolution MATCH (n:WideCountOne) RETURN '||
+                    fn||'('||value||') AS v',declared,true);
+                FOREACH label IN ARRAY ARRAY['WideCountOne','WideCountMany','WideCountEmpty'] LOOP
+                    expected := CASE label WHEN 'WideCountOne' THEN 1 WHEN 'WideCountMany' THEN 2 ELSE 0 END;
+                    q := 'MATCH (n:'||label||') RETURN '||fn||'('||value||')=('||p||op||p||') AS v';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                        NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+                    SELECT count(*),coalesce(bool_and(v IS TRUE),true) INTO actual,correct
+                        FROM gql.request(q) AS t(v boolean);
+                    ASSERT actual=expected AND correct,q;
+                    FOREACH side IN ARRAY ARRAY['left','right'] LOOP
+                        q := 'MATCH (n:'||label||') RETURN '||fn||'(('||
+                            CASE side WHEN 'left' THEN 'COALESCE('||bad||','||p||')' ELSE x END||
+                            ')'||op||'('||CASE side WHEN 'right' THEN
+                            'CASE WHEN n IS NOT NULL THEN '||bad||' ELSE '||p||' END'
+                            ELSE y END||'))>0 AS v';
+                        BEGIN
+                            PERFORM FROM gql.request(q) AS t(v boolean);
+                            ASSERT expected=0,q;
+                        EXCEPTION WHEN division_by_zero THEN
+                            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                            ASSERT expected>0 AND
+                                details='Status: error: data exception - division by zero',q;
+                        END;
+                    END LOOP;
+                END LOOP;
+                q := 'MATCH (n:WideCountOne) RETURN '||fn||'('||value||') AS v';
+                BEGIN
+                    SELECT count(*),bool_and(v IS NOT NULL AND scale(v)=
+                        1000*n*CASE op WHEN '*' THEN 2 ELSE 1 END)
+                        INTO actual,correct FROM gql.request(q) AS t(v numeric);
+                    ASSERT n=CASE op WHEN '+' THEN 16 ELSE 8 END AND actual=1 AND correct,q;
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                    ASSERT n=CASE op WHEN '+' THEN 17 ELSE 9 END AND
+                        details='Status: error: data exception - numeric value out of range',q;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    p := '((1/3)'||repeat('*(1/3)',16)||')';
+    bad := '((1/0)'||repeat('*(1/3)',16)||')';
+    FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+        FOREACH label IN ARRAY ARRAY['WideCountOne','WideCountMany','WideCountEmpty'] LOOP
+            expected := CASE label WHEN 'WideCountOne' THEN 1 WHEN 'WideCountMany' THEN 2 ELSE 0 END;
+            q := 'MATCH (n:'||label||') RETURN '||fn||'((COALESCE('||bad||','||p||
+                ')+(CASE WHEN FALSE THEN '||p||' END)))>0 AS v';
+            SELECT count(*),coalesce(bool_and(v IS NULL),true) INTO actual,correct
+                FROM gql.request(q) AS t(v boolean);
+            ASSERT actual=expected AND correct,q;
+            q := 'MATCH (n:'||label||') RETURN '||fn||'(((CASE WHEN FALSE THEN '||p||
+                ' END)+(CASE WHEN TRUE THEN '||bad||' ELSE '||p||' END)))>0 AS v';
+            BEGIN
+                PERFORM FROM gql.request(q) AS t(v boolean);
+                ASSERT expected=0,q;
+            EXCEPTION WHEN division_by_zero THEN
+                GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+                ASSERT expected>0 AND details='Status: error: data exception - division by zero',q;
+            END;
+        END LOOP;
+    END LOOP;
+END $wide_exact_unit_extremum_choice_pair$;
+
 DO $wide_exact_carrier$
 DECLARE
     a numeric;

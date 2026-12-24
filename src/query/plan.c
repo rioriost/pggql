@@ -30490,6 +30490,51 @@ unit_extremum_choice_primary(const GqlScalarExpr *expr, const GqlScalarSource *s
 }
 
 static bool
+unit_extremum_pair_primary(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	GqlNumericDescriptor result;
+	const GqlScalarExpr *part;
+	List	   *arms;
+	ListCell   *cell;
+	bool		supported = true;
+
+	if (!expr || (expr->kind != GQL_SCALAR_CASE && expr->kind != GQL_SCALAR_COALESCE) ||
+		!expr->request_semantics || expr->union_result || expr->assignment_candidates ||
+		scalar_operand_is_open(expr, source))
+		return false;
+	if (unit_extremum_choice_primary(expr, source))
+		return true;
+	if (!gql_numeric_descriptor(expression_descriptor(expr), &result) ||
+		result.radix != 10 || result.scale < 0 || result.scale > GQL_MAX_EXACT_SCALE)
+		return false;
+	for (part = expr; part->continues_conditional; part = conditional_result_child(part, true))
+		if (!unit_extremum_plain_arithmetic(part->left) ||
+			(part->kind == GQL_SCALAR_CASE && !unit_extremum_plain_arithmetic(part->right)))
+			return false;
+	if (!unit_extremum_plain_arithmetic(part->left) ||
+		!unit_extremum_plain_arithmetic(part->right) ||
+		!unit_extremum_plain_arithmetic(part->otherwise))
+		return false;
+	arms = choice_results(expr);
+	foreach(cell, arms)
+	{
+		const GqlScalarExpr *arm = lfirst(cell);
+		GqlNumericDescriptor input;
+
+		if (!arm || untyped_null_literal(arm))
+			continue;
+		if (!gql_numeric_descriptor(expression_descriptor(arm), &input) ||
+			strcmp(input.preferred, result.preferred) != 0)
+		{
+			supported = false;
+			break;
+		}
+	}
+	list_free(arms);
+	return supported;
+}
+
+static bool
 wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
 	const GqlQueryPlan *plan;
@@ -30497,6 +30542,8 @@ wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
 	const GqlExpr *operand;
 	const GqlScalarExpr *value;
 	GqlScalarSource input;
+	GqlNumericDescriptor left;
+	GqlNumericDescriptor right;
 
 	if (!expr || expr->kind != GQL_SCALAR_REFERENCE || !source ||
 		!(plan = source->staged_result_plan) || !plan->request_semantics ||
@@ -30519,6 +30566,13 @@ wide_unit_extremum(const GqlScalarExpr *expr, const GqlScalarSource *source)
 	if (is_choice(value) || value->kind == GQL_SCALAR_NULLIF)
 		return wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
 	return (unit_extremum_plain_arithmetic(value) ||
+			(!plan->nullable_match && value->right &&
+			 (value->kind == GQL_SCALAR_ADD || value->kind == GQL_SCALAR_MULTIPLY) &&
+			 unit_extremum_pair_primary(value->left, &input) &&
+			 unit_extremum_pair_primary(value->right, &input) &&
+			 gql_numeric_descriptor(expression_descriptor(value->left), &left) &&
+			 gql_numeric_descriptor(expression_descriptor(value->right), &right) &&
+			 strcmp(left.preferred, right.preferred) == 0) ||
 			(!plan->nullable_match &&
 			 (value->kind == GQL_SCALAR_ADD || value->kind == GQL_SCALAR_SUBTRACT ||
 			  value->kind == GQL_SCALAR_MULTIPLY) &&
