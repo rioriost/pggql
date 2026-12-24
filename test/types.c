@@ -4854,8 +4854,13 @@ check_open_quotient_descriptor(void)
 		VERIFY(!gql_type_precedence(quotient, checked_result_field(query, "qk", GQL_TYPED_ANY, true, -1)));
 		VERIFY(!gql_type_precedence(quotient, checked_result_field(query, "qs", GQL_TYPED_ANY, true, -1)));
 	}
-	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) UNION ALL SELECT FROM gql.flag($1,'ctx25')",
-							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	/* The named root MATCH is an extended-heading fixture, not a minimum program. */
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) HAVING count(*)=1"
+							 " AND bool_and(feature_id='GA04' AND character_position=1)",
+							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 1);
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1,'ctx25') HAVING count(*)=1"
+							 " AND bool_and(feature_id='GA04' AND character_position=1)",
+							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 1);
 	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
 	VERIFY(SPI_processed == 1);
 	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
@@ -4896,8 +4901,13 @@ check_open_quotient_choices(void)
 		for (int j = 0; j < lengthof(names); j++)
 			VERIFY(!gql_type_precedence(quotient, checked_result_field(query, names[j], GQL_TYPED_ANY, true, -1)));
 	}
-	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) UNION ALL SELECT FROM gql.flag($1,'ctx25')",
-							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	/* Check each flagging entry point independently for this named fixture. */
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) HAVING count(*)=1"
+							 " AND bool_and(feature_id='GA04' AND character_position=1)",
+							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 1);
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1,'ctx25') HAVING count(*)=1"
+							 " AND bool_and(feature_id='GA04' AND character_position=1)",
+							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 1);
 	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
 	VERIFY(SPI_processed == 1);
 	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);

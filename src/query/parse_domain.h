@@ -143,6 +143,8 @@ typedef struct GqlParser
 	HTAB	   *bound_parameters;
 	List	  **flags;
 	const GqlQuery *graph_flag_query;	/* Ambient root or EXISTS for conditional GA04. */
+	const GqlQuery *match_flag_query;
+	List	   *flag_match_headings;
 	List	   *ordinary_aggregates;
 	List	   *flag_path_conditions;
 	GqlFlagQueryScope flag_scope;

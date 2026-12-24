@@ -9,6 +9,47 @@ SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
 
+-- Named root MATCH fixtures below retain their local value/type obligations,
+-- but unequal incoming and pattern headings require GA04 (§16.3 SR20).
+-- Every caller supplies the expected positions from its own source template.
+-- Compare the complete diagnostics, including any independently expected
+-- optional features; do not discard GA04 or infer expectations from gql.flag.
+CREATE FUNCTION pg_temp.check_heading_flags(
+    source text, positions integer[], graph text DEFAULT NULL, other jsonb DEFAULT '[]')
+RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+    expected jsonb;
+    actual jsonb;
+BEGIN
+    SELECT coalesce(jsonb_agg(jsonb_build_array('GA04',p)),'[]') || other
+        INTO expected FROM unnest(positions) AS t(p);
+    SELECT coalesce(jsonb_agg(v ORDER BY (v->>1)::integer,v->>0),'[]')
+        INTO expected FROM jsonb_array_elements(expected) AS t(v);
+    IF graph IS NULL THEN
+        SELECT coalesce(jsonb_agg(jsonb_build_array(feature_id,character_position)
+                                 ORDER BY character_position,feature_id),'[]')
+            INTO actual FROM gql.flag(source);
+    ELSE
+        SELECT coalesce(jsonb_agg(jsonb_build_array(feature_id,character_position)
+                                 ORDER BY character_position,feature_id),'[]')
+            INTO actual FROM gql.flag(source,graph);
+    END IF;
+    RETURN actual = expected;
+END $$;
+
+DO $heading_flag_contract$
+DECLARE
+    q constant text := 'MATCH (n) RETURN CAST(1 AS INTEGER) AS v';
+BEGIN
+    ASSERT pg_temp.check_heading_flags('MATCH () RETURN TRUE AS v',ARRAY[]::integer[]);
+    ASSERT NOT pg_temp.check_heading_flags('MATCH (n) RETURN TRUE AS v',ARRAY[]::integer[]);
+    ASSERT NOT pg_temp.check_heading_flags('MATCH (n) RETURN TRUE AS v',ARRAY[2]);
+    ASSERT NOT pg_temp.check_heading_flags('MATCH (n) RETURN TRUE AS v',ARRAY[1,1]);
+    ASSERT NOT pg_temp.check_heading_flags(q,ARRAY[1]);
+    ASSERT pg_temp.check_heading_flags(q,ARRAY[1],NULL,
+        jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST'))));
+END $heading_flag_contract$;
+
 -- §24.2. Independent cross-checks of the opening obligations.
 BEGIN;
 DO $open_model_probe$
@@ -41,7 +82,7 @@ BEGIN
             VALUES (edge_id,CASE WHEN i<3 THEN a_id ELSE b_id END,b_id,'Arc',payload);
     END LOOP;
     source := 'MATCH (u:Seed)-[e:Arc]->(v:Seed) RETURN u,e,v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(source)),source;
+    ASSERT pg_temp.check_heading_flags(source, ARRAY[1]),source;
     ASSERT (SELECT count(*)=3 AND count(DISTINCT (e).id)=3
             AND count(*) FILTER (WHERE (u).id=a_id)=2
             AND count(*) FILTER (WHERE (u).id=b_id)=1
@@ -50,6 +91,13 @@ BEGIN
                 AND (e).source=(u).id AND (e).target=(v).id
                 AND (e).directed AND (e).label='Arc')
             FROM gql.request(source) t(u gql.typed_node_value,e gql.typed_edge_value,v gql.typed_node_value)),source;
+    -- The empty-heading minimum control checks the independent bag size;
+    -- the named extension above additionally checks stored identities.
+    source := 'MATCH (:Seed)-[:Arc]->(:Seed) RETURN TRUE AS hit';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(source)),source;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(source,'opening65')),source;
+    ASSERT (SELECT count(*)=3 AND bool_and(hit)
+            FROM gql.request(source) t(hit boolean)),source;
 END $open_model_probe$;
 
 -- §§4.8.2 and 16.3. Retain incoming occurrences and compare the endpoint
@@ -64,7 +112,7 @@ BEGIN
         INSERT INTO opening65._ids(kind) VALUES ('n') RETURNING id INTO node_id;
         INSERT INTO opening65.nodes(id,labels) VALUES (node_id,ARRAY['Repeat']);
     END LOOP;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(source)),source;
+    ASSERT pg_temp.check_heading_flags(source, ARRAY[1,strpos(source,'MATCH (x)')]),source;
     ASSERT NOT EXISTS (
         WITH orientation AS (
             SELECT id, e.source AS u, e.target AS v, e.source AS stored_source, e.target AS stored_target
@@ -180,7 +228,7 @@ BEGIN
                 CASE WHEN join_kind='LEFT JOIN' THEN ' OPTIONAL MATCH ' ELSE ' MATCH ' END||
                 '(x:Seed)-[e:Choice]->(a:Seed) WHERE '||c.gql_condition||
                 ' RETURN a,x,e,a.b IS NULL AS an,x.b IS NULL AS xn,e.keep IS NULL AS en';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+            ASSERT pg_temp.check_heading_flags(stmt, CASE WHEN join_kind='JOIN' THEN ARRAY[1,strpos(stmt,' MATCH ')+1] ELSE ARRAY[]::integer[] END),stmt;
             EXECUTE format($sql$
                 WITH nodes AS (
                     SELECT id, CASE WHEN id<>($2)[3] THEN true END AS b
@@ -237,14 +285,14 @@ BEGIN
     -- the failing candidate, while an earlier UNKNOWN leaves no input.
     stmt := 'MATCH (a:Seed) WHERE a.b IS NULL
              MATCH (a:Seed) WHERE CASE WHEN a.b IS TRUE THEN 1/0=0 ELSE TRUE END RETURN TRUE AS ok';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+    ASSERT pg_temp.check_heading_flags(stmt, ARRAY[1]),stmt;
     BEGIN
         PERFORM FROM gql.request(stmt) t(ok boolean);
         RAISE EXCEPTION 'the unjoinable candidate did not evaluate its condition';
     EXCEPTION WHEN SQLSTATE '22012' THEN NULL;
     END;
     stmt := replace(stmt,'a.b IS NULL','UNKNOWN');
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+    ASSERT pg_temp.check_heading_flags(stmt, ARRAY[1]),stmt;
     ASSERT NOT EXISTS (SELECT FROM gql.request(stmt) t(ok boolean)),stmt;
 END $fixed_match_natural_join$;
 
@@ -257,7 +305,7 @@ DECLARE
     complete_query constant text := 'MATCH (a:Seed)-[:Choice]->(b:Seed) RETURN a,b';
 BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(optional_query)),optional_query;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(complete_query)),complete_query;
+    ASSERT pg_temp.check_heading_flags(complete_query, ARRAY[1]),complete_query;
     ASSERT (
         WITH seed AS (
             SELECT (n).id FROM gql.request('MATCH (n:Seed) RETURN n') t(n gql.typed_node_value)
@@ -292,38 +340,38 @@ DECLARE
 BEGIN
     FOR c IN SELECT * FROM (VALUES
         ('MATCH (a:Seed) RETURN a,a AS b',
-            'SELECT a.id,a.id FROM seed a'),
+            'SELECT a.id,a.id FROM seed a',ARRAY[1]),
         ('MATCH (a:Missing) RETURN a,a AS b',
-            'SELECT a.id,a.id FROM seed a WHERE false'),
+            'SELECT a.id,a.id FROM seed a WHERE false',ARRAY[1]),
         ('MATCH (:Repeat) MATCH (a:Seed) RETURN a,a AS b',
-            'SELECT a.id,a.id FROM seed a CROSS JOIN repetitions'),
+            'SELECT a.id,a.id FROM seed a CROSS JOIN repetitions',ARRAY[17]),
         ('MATCH (:Repeat),(a:Seed),(b:Seed) MATCH (b:Seed),(a:Seed)
             WHERE b.i IS NULL OR a.i IS NULL RETURN a,b',
             'SELECT a.id,b.id FROM seed a CROSS JOIN seed b CROSS JOIN repetitions
-                WHERE a.missing_i OR b.missing_i'),
+                WHERE a.missing_i OR b.missing_i',ARRAY[1]),
         ('MATCH (:Repeat),(a:Seed),(b:Seed) WHERE b.i IS NULL
             MATCH (b:Seed),(a:Seed) WHERE b.i=1 RETURN a,b',
-            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b WHERE false'),
+            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b WHERE false',ARRAY[1]),
         ('MATCH (:Repeat),(a:Seed),(b:Seed) MATCH (a:Seed) RETURN a,b',
-            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b CROSS JOIN repetitions'),
+            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b CROSS JOIN repetitions',ARRAY[1,35]),
         ('MATCH (:Repeat),(a:Seed) MATCH (a:Seed),(b:Seed) RETURN a,b',
-            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b CROSS JOIN repetitions'),
+            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b CROSS JOIN repetitions',ARRAY[1,26]),
         ('MATCH (:Repeat),(a:Seed),(b:Seed) WHERE b.i IS NULL
             MATCH (b:Seed),(c:Seed) WHERE c.i=1 RETURN a,c AS b',
             'SELECT a.id,c.id FROM seed a CROSS JOIN seed b CROSS JOIN seed c CROSS JOIN repetitions
-                WHERE b.missing_i AND NOT c.missing_i'),
+                WHERE b.missing_i AND NOT c.missing_i',ARRAY[1,65]),
         ('MATCH (:Repeat),(a:Seed) MATCH (b:Seed) RETURN a,b',
-            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b CROSS JOIN repetitions'),
+            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b CROSS JOIN repetitions',ARRAY[1,26]),
         ('MATCH (:Repeat),(a:Seed) OPTIONAL MATCH (a:Missing),(b:Seed) RETURN a,b',
-            'SELECT a.id,NULL::gql.graphid FROM seed a CROSS JOIN repetitions'),
+            'SELECT a.id,NULL::gql.graphid FROM seed a CROSS JOIN repetitions',ARRAY[]::integer[]),
         ('OPTIONAL MATCH (a:Missing) MATCH (:Repeat),(b:Seed) RETURN a,b',
-            'SELECT NULL::gql.graphid,b.id FROM seed b CROSS JOIN repetitions'),
+            'SELECT NULL::gql.graphid,b.id FROM seed b CROSS JOIN repetitions',ARRAY[]::integer[]),
         ('MATCH (a:Missing) MATCH (:Repeat),(b:Seed) RETURN a,b',
-            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b WHERE false'),
+            'SELECT a.id,b.id FROM seed a CROSS JOIN seed b WHERE false',ARRAY[1,19]),
         ('OPTIONAL MATCH (a:Missing) MATCH (a:Seed) RETURN a,a AS b',
-            'SELECT a.id,a.id FROM seed a WHERE false')
-    ) t(gql_query, sql_bag) LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(c.gql_query)),c.gql_query;
+            'SELECT a.id,a.id FROM seed a WHERE false',ARRAY[]::integer[])
+    ) t(gql_query, sql_bag, heading_positions) LOOP
+        ASSERT pg_temp.check_heading_flags(c.gql_query, c.heading_positions),c.gql_query;
         EXECUTE format($sql$
             WITH seed AS (
                 SELECT id,gql.get_property_scalar(properties,'i') IS NULL AS missing_i
@@ -472,7 +520,7 @@ BEGIN
     ),q;
 END $correlated_shared_edge$;
 
--- §24.2 and §4.3.5.1. Two mandatory MATCH clauses can traverse the
+-- §24.2 and §4.3.5.1. Two non-OPTIONAL MATCH clauses can traverse the
 -- same mixed-graph edge independently without changing its identity.
 CREATE FUNCTION pg_temp.mixed_graph_heading(text,text,boolean DEFAULT false) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_mixed_graph_heading' LANGUAGE C STRICT;
@@ -506,7 +554,7 @@ BEGIN
     LOOP
         q := c.source;
         empty_q := replace(q,':Repeat',':Missing');
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1,strpos(q,' MATCH ')+1]),q;
         ASSERT pg_temp.mixed_graph_heading('opening65',q),q;
         ASSERT pg_temp.mixed_graph_heading('opening65',empty_q),empty_q;
         ASSERT NOT EXISTS (SELECT FROM gql.request(empty_q)
@@ -554,8 +602,8 @@ BEGIN
     ) cases(clause,after_edge,is_optional,directed_only) LOOP
         q := 'MATCH (:Repeat),(u)-[e:Mixed]-(v)' || c.clause
              || '(v)-[e' || c.after_edge || '(u),(:Repeat) RETURN u,e,v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'opening65')),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN c.is_optional THEN ARRAY[]::integer[] ELSE ARRAY[1] END),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN c.is_optional THEN ARRAY[]::integer[] ELSE ARRAY[1] END,'opening65'),q;
         ASSERT pg_temp.mixed_graph_heading('opening65',q,true),q;
         ASSERT NOT EXISTS (
             WITH edges AS (
@@ -832,7 +880,7 @@ BEGIN
     PERFORM gql.request(q);
     saved := 'scope_graph._graph'::regclass::oid;
     q := 'MATCH (scope_graph) RETURN scope_graph';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]);
     q := '/* 語 */ uSe scope_graph RETURN 1 AS k NEXT USE minimum RETURN k';
     ASSERT (SELECT array_agg(character_position ORDER BY character_position) =
                    ARRAY[strpos(q,'uSe'), strpos(q,'USE')] FROM gql.flag(q) WHERE feature_id='GQ01');
@@ -2037,8 +2085,8 @@ BEGIN
             q := format('%1$s RETURN %2$s AS f, NULL=(%2$s) AS l, (%2$s)=(NULL) AS r, ' ||
                         'CASE NULL WHEN = (%2$s) THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END AS c',
                         graph_input.column1,peer.column1);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN graph_input.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN graph_input.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'ctx25'),q;
             SELECT count(*), coalesce(bool_and(l IS NULL AND r IS NULL AND c IS FALSE AND
                    (f IS NULL) = (peer.column2 OR graph_input.column2<>2)),true)
             INTO rows,valid FROM gql.request(q,input) t(f float8,l boolean,r boolean,c boolean);
@@ -2070,8 +2118,8 @@ BEGIN
         ) AS seeds(parameter,is_null) LOOP
             args := ARRAY[ROW('q',seed.parameter)::gql.parameter];
             q := format('MATCH (n:N) RETURN %s AS v',operation.peer);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'ctx25'),q;
             SELECT array_agg(v ORDER BY v) INTO values_seen FROM gql.request(q,args) t(v float8);
             ASSERT values_seen = CASE WHEN seed.is_null THEN ARRAY[NULL::float8,NULL::float8]
                                       ELSE operation.expected END,q;
@@ -2079,8 +2127,8 @@ BEGIN
             q := format('MATCH (n:N) RETURN (NULL) = (%1$s) AS l, (%1$s) = NULL AS r, ' ||
                         'CASE NULL WHEN = (%1$s) THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END AS c',
                         operation.peer);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'ctx25'),q;
             ASSERT (SELECT count(*) = 2 AND bool_and(l IS NULL AND r IS NULL AND c IS FALSE)
                     FROM gql.request(q,args) t(l boolean,r boolean,c boolean)),q;
         END LOOP;
@@ -2147,8 +2195,8 @@ DECLARE
     detail text;
 BEGIN
     q := 'MATCH (n:N) RETURN (NULL) = (n.v' || repeat('+8/-2',520) || ') AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'ctx25'),q;
     ASSERT (SELECT count(*) = 2 AND bool_and(v IS NULL) FROM gql.request(q) t(v boolean)),q;
     args := ARRAY[ROW('q',gql.pack_property_scalar(1::float8))::gql.parameter];
     q := 'RETURN $q' || repeat('+ -2',520) || ' AS v';
@@ -2272,8 +2320,8 @@ BEGIN
     ) forms(prefix,operand,cardinality,expected) LOOP
         q := sample.prefix || format('RETURN COUNT(%1$s) AS c,+COUNT(%1$s) AS p,-COUNT(%1$s) AS m',
                                      sample.operand);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN sample.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN sample.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'ctx25'),q;
         ASSERT (SELECT count(*)=sample.cardinality AND (sample.cardinality=0 OR
                        bool_and(c=sample.expected AND p=c AND m=-c))
                 FROM gql.request(q) t(c bigint,p bigint,m bigint)),q;
@@ -2332,8 +2380,8 @@ BEGIN
         ASSERT (SELECT count(*)=1 AND bool_and(cmp IS NULL AND hit IS FALSE)
             FROM gql.request(q,args) t(cmp boolean,hit boolean));
         q := 'MATCH (n:N) ORDER BY NULLIF((NULL),$p) RETURN TRUE AS ok';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25'));
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]);
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'ctx25');
         ASSERT (SELECT count(*)=2 AND bool_and(ok) FROM gql.request(q,args) t(ok boolean));
     END LOOP;
 END $parameter_comparison_nulls$;
@@ -3384,7 +3432,7 @@ DECLARE
     q text := 'MATCH (n:N) RETURN n IS NULL OR UNKNOWN AS x, UNKNOWN AND n IS NOT NULL AS y';
 BEGIN
     ASSERT pg_temp.check_boolean_sites();
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]);
     ASSERT (SELECT count(*)=2 AND count(x)=0 AND count(y)=0
             FROM gql.request(q) t(x boolean,y boolean));
 END $boolean_sites$;
@@ -3419,7 +3467,7 @@ BEGIN
         WHERE (CASE WHEN n.v=1 THEN NULL ELSE FALSE END) IS UNKNOWN
             AND (NULL = TRUE) IS UNKNOWN
         RETURN TRUE AS hit';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     ASSERT (SELECT count(*)=1 AND bool_and(hit) FROM gql.request(q) t(hit boolean)),q;
     ASSERT (SELECT count(*)=1 AND bool_and(rec='{}'::jsonb AND xs='[]'::jsonb
                AND obj='[{"item":null}]'::jsonb)
@@ -3456,7 +3504,7 @@ BEGIN
         FROM gql.request(q) t(rec jsonb)),q;
     q := 'MATCH (n:N) RETURN CASE WHEN TRUE THEN (CASE WHEN TRUE THEN n ELSE n END).v
         ELSE 1 END AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     ASSERT (SELECT count(*)=2 AND bool_and((gql.unpack_numeric_scalar(v)).exact IN (1,2))
         FROM gql.request(q) t(v gql.property_scalar)),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(
@@ -3464,7 +3512,7 @@ BEGIN
          CASE WHEN FALSE THEN NULL WHEN TRUE THEN FALSE END AS branch') t(absent boolean,branch boolean));
 
     q := 'MATCH (n:N) RETURN TRUE AS b, ''hi'' AS s, 1e0 AS f';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     ASSERT (SELECT count(*)=2 AND bool_and(b AND s='hi' AND f=1)
         FROM gql.request(q) t(b boolean,s text,f float8)),q;
     q := replace(q, '(n:N)', '(:Missing)');
@@ -3499,7 +3547,7 @@ BEGIN
     q := replace(q,'NOT (m IS NULL)','(m IS NULL)');
     ASSERT (SELECT hit IS FALSE FROM gql.request(q) t(hit boolean)),q;
     q := 'MATCH (n:N) WHERE UNKNOWN RETURN n AS r';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(r gql.typed_node_value)),q;
 END $predicate_inheritance$;
 
@@ -3540,18 +3588,18 @@ BEGIN
     PERFORM gql.request('INSERT (:SortRefPass)');
     ASSERT pg_temp.check_reference_sort_keys();
     FOR trial IN SELECT * FROM (VALUES
-        ('MATCH (n:SortRefStart) ORDER BY n RETURN n.mark IS TRUE AS v',ARRAY[true,false]),
-        ('MATCH (n:SortRefStart) ORDER BY n ORDER BY n DESC RETURN n.mark IS TRUE AS v',ARRAY[false,true]),
-        ('MATCH ()-[e:SortRefLink]->() ORDER BY e DESC RETURN e.mark IS TRUE AS v',ARRAY[false,true]),
-        ('OPTIONAL MATCH (n:SortRefMissing) ORDER BY n RETURN n IS NULL AS v',ARRAY[true]),
-        ('OPTIONAL MATCH ()-[e:SortRefMissing]->() ORDER BY e RETURN e IS NULL AS v',ARRAY[true]),
-        ('MATCH (n:SortRefMissing) ORDER BY n RETURN n IS NULL AS v',ARRAY[]::boolean[]),
-        ('MATCH ()-[e:SortRefMissing]->() ORDER BY e RETURN e IS NULL AS v',ARRAY[]::boolean[]),
-        ('OPTIONAL MATCH (n:SortRefStart) ORDER BY n MATCH (n:SortRefStart) RETURN n IS NULL AS v',ARRAY[false,false]),
-        ('MATCH ()-[e:SortRefLink]->() ORDER BY e MATCH (:SortRefPass) RETURN e IS NULL AS v',ARRAY[false,false])
-    ) AS cases(q, expected) LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(trial.q)),trial.q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(trial.q,'ctx25')),trial.q;
+        ('MATCH (n:SortRefStart) ORDER BY n RETURN n.mark IS TRUE AS v',ARRAY[true,false],ARRAY[1]),
+        ('MATCH (n:SortRefStart) ORDER BY n ORDER BY n DESC RETURN n.mark IS TRUE AS v',ARRAY[false,true],ARRAY[1]),
+        ('MATCH ()-[e:SortRefLink]->() ORDER BY e DESC RETURN e.mark IS TRUE AS v',ARRAY[false,true],ARRAY[1]),
+        ('OPTIONAL MATCH (n:SortRefMissing) ORDER BY n RETURN n IS NULL AS v',ARRAY[true],ARRAY[]::integer[]),
+        ('OPTIONAL MATCH ()-[e:SortRefMissing]->() ORDER BY e RETURN e IS NULL AS v',ARRAY[true],ARRAY[]::integer[]),
+        ('MATCH (n:SortRefMissing) ORDER BY n RETURN n IS NULL AS v',ARRAY[]::boolean[],ARRAY[1]),
+        ('MATCH ()-[e:SortRefMissing]->() ORDER BY e RETURN e IS NULL AS v',ARRAY[]::boolean[],ARRAY[1]),
+        ('OPTIONAL MATCH (n:SortRefStart) ORDER BY n MATCH (n:SortRefStart) RETURN n IS NULL AS v',ARRAY[false,false],ARRAY[]::integer[]),
+        ('MATCH ()-[e:SortRefLink]->() ORDER BY e MATCH (:SortRefPass) RETURN e IS NULL AS v',ARRAY[false,false],ARRAY[1,41])
+    ) AS cases(q, expected, heading_positions) LOOP
+        ASSERT pg_temp.check_heading_flags(trial.q, trial.heading_positions),trial.q;
+        ASSERT pg_temp.check_heading_flags(trial.q, trial.heading_positions,'ctx25'),trial.q;
         SELECT coalesce(array_agg(v ORDER BY pos),ARRAY[]::boolean[]) INTO actual
         FROM ROWS FROM (gql.request(trial.q) AS (v boolean)) WITH ORDINALITY t(v,pos);
         ASSERT actual IS NOT DISTINCT FROM trial.expected,trial.q;
@@ -3596,10 +3644,8 @@ BEGIN
         ) AS cases(matches,keys,after_sort,nullable,explicit_id,key_count,value_expr,expected) LOOP
             q := start_from||trial.matches||prefix||' ORDER BY '||trial.keys||' '||trial.after_sort||
                 suffix||' RETURN '||trial.value_expr||' AS v';
-            ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q))
-                = CASE WHEN trial.explicit_id THEN ARRAY['PGGQL_GRAPH_ID'] ELSE ARRAY[]::text[] END,q;
-            ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q,'ctx25'))
-                = CASE WHEN trial.explicit_id THEN ARRAY['PGGQL_GRAPH_ID'] ELSE ARRAY[]::text[] END,q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN trial.matches LIKE '%OPTIONAL%' THEN ARRAY[]::integer[] ELSE ARRAY(SELECT regexp_instr(q,'\mMATCH\M',1,i) FROM generate_series(1,stages+2) AS t(i)) END,NULL,CASE WHEN trial.explicit_id THEN jsonb_build_array(jsonb_build_array('PGGQL_GRAPH_ID',strpos(q,'GRAPH_ID'))) ELSE '[]'::jsonb END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN trial.matches LIKE '%OPTIONAL%' THEN ARRAY[]::integer[] ELSE ARRAY(SELECT regexp_instr(q,'\mMATCH\M',1,i) FROM generate_series(1,stages+2) AS t(i)) END,'ctx25',CASE WHEN trial.explicit_id THEN jsonb_build_array(jsonb_build_array('PGGQL_GRAPH_ID',strpos(q,'GRAPH_ID'))) ELSE '[]'::jsonb END),q;
             ASSERT pg_temp.check_packed_reference_sort_keys(q,stages=25,trial.nullable,trial.explicit_id,trial.key_count),q;
             SELECT coalesce(array_agg(v ORDER BY v),ARRAY[]::boolean[]) INTO actual
             FROM gql.request(q) AS t(v boolean);
@@ -3611,8 +3657,8 @@ BEGIN
             start_from||reference_match||prefix||' ORDER BY n,e DESC LIMIT 1'||suffix||' RETURN n.mark IS TRUE AS v',
             start_from||reference_match||prefix||' ORDER BY e DESC,n LIMIT 1'||suffix||' RETURN n.mark IS FALSE AS v'
         ] LOOP
-            ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q))=ARRAY['GQ13'],q;
-            ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q,'ctx25'))=ARRAY['GQ13'],q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY(SELECT regexp_instr(q,'\mMATCH\M',1,i) FROM generate_series(1,stages+2) AS t(i)),NULL,jsonb_build_array(jsonb_build_array('GQ13',strpos(q,'LIMIT')))),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY(SELECT regexp_instr(q,'\mMATCH\M',1,i) FROM generate_series(1,stages+2) AS t(i)),'ctx25',jsonb_build_array(jsonb_build_array('GQ13',strpos(q,'LIMIT')))),q;
             ASSERT pg_temp.check_packed_reference_sort_keys(q,stages=25,false,false,2),q;
             ASSERT (SELECT array_agg(v)=ARRAY[true] FROM gql.request(q) AS t(v boolean)),q;
         END LOOP;
@@ -3645,7 +3691,7 @@ BEGIN
             'CASE WHEN n.mark IS NULL THEN NULL WHEN n.mark IS TRUE THEN TRUE ELSE FALSE END AS flag,
              CASE WHEN n.word IS NULL THEN NULL WHEN n.word=''owl'' THEN ''OWL'' ELSE ''FOX'' END AS label_word
              ORDER BY flag,label_word DESC';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
         SELECT array_agg(flag ORDER BY pos),array_agg(label_word ORDER BY pos)
           INTO flags,labels
           FROM ROWS FROM (gql.request(q) AS (flag boolean,label_word text))
@@ -3653,7 +3699,7 @@ BEGIN
         ASSERT flags IS NOT DISTINCT FROM ARRAY[false,false,true,NULL]
             AND labels IS NOT DISTINCT FROM ARRAY['OWL','FOX','FOX',NULL],q;
         q := replace(q,':BoolStringSort184)',':NoBoolStringSort184)');
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
         ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(flag boolean,label_word text)),q;
     END LOOP;
 END $nullable_sort_keys$;
@@ -4078,7 +4124,7 @@ DECLARE
     q text := 'MATCH (n:N) ORDER BY n.v, COUNT(n.x), COUNT(n.x)
                MATCH (m:Missing) RETURN TRUE AS hit';
 BEGIN
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1,strpos(q,'MATCH (m:Missing)')]),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(hit boolean));
 END $sort_occurrences$;
 \echo two keys on two rows before a second sort
@@ -4087,7 +4133,7 @@ DECLARE
     q text := 'MATCH (n:N) ORDER BY COUNT(n.x), COUNT(n.x) DESC
                ORDER BY n.v DESC RETURN n.v=1 AS hit';
 BEGIN
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     ASSERT (SELECT array_agg(hit ORDER BY pos)=ARRAY[FALSE,TRUE] FROM ROWS FROM
         (gql.request(q) AS (hit boolean)) WITH ORDINALITY t(hit,pos));
 END $sort_repeated$;
@@ -4109,7 +4155,7 @@ DECLARE
         (SELECT string_agg('n.blank'||i,',' ORDER BY i) FROM generate_series(1,835) t(i)) ||
         ',COUNT(NULLIF(n.v,1)) RETURN TRUE AS hit';
 BEGIN
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean));
 END $sort_key_batch$;
 \echo two byte casts on two rows in the same ranked page
@@ -4126,7 +4172,8 @@ DO $sort_hidden_warnings$
 DECLARE
     q text := 'MATCH (n:N) RETURN COUNT(n.x) AS z ORDER BY z,COUNT(n.x),COUNT(n.x) DESC';
 BEGIN
-    ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GF20'),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,'[["GF20",47],["GQ14",47],["GA07",53],
+                 ["GF20",58],["GQ14",58],["GA07",64]]'),q;
     ASSERT (SELECT count(*)=2 AND bool_and(z=0) FROM gql.request(q) t(z bigint));
 END $sort_hidden_warnings$;
 \echo one grouped result with two nulls in each hidden occurrence
@@ -4356,7 +4403,7 @@ BEGIN
 
     FOREACH projection IN ARRAY ARRAY['TRUE','n.mark IS TRUE'] LOOP
         q := 'MATCH (n:D23ProbeMixed) RETURN DISTINCT '||projection||' AS mark,'||value_expr;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
         ASSERT pg_temp.check_distinct_field_domains('ctx25',q,projection = 'TRUE');
         BEGIN
             PERFORM FROM gql.request(q) t(mark boolean,val gql.property_scalar);
@@ -4373,7 +4420,7 @@ BEGIN
                                '[false,null,null,true]']::jsonb[])
     LOOP
         q := format('MATCH (n:%s) RETURN DISTINCT n.mark IS TRUE AS mark,%s',item.column1,value_expr);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
         ASSERT pg_temp.check_distinct_field_domains('ctx25',q,false);
         ASSERT (
             WITH expected AS (
@@ -4476,7 +4523,7 @@ DECLARE
 BEGIN
     q := 'MATCH (n:ExistsProjection182) WHERE UPPER(n.s) = ''FOX''
           MATCH (:SiblingOrderMissing) RETURN TRUE AS hit';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1,strpos(q,'MATCH (:SiblingOrderMissing)')]),q;
     BEGIN
         PERFORM FROM gql.request(q) t(hit boolean);
         RAISE EXCEPTION 'later empty MATCH suppressed a prior diagnostic';
@@ -4486,7 +4533,7 @@ BEGIN
     END;
     q := 'MATCH (:SiblingOrderMissing)
           MATCH (n:ExistsProjection182) WHERE UPPER(n.s) = ''FOX'' RETURN TRUE AS hit';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[strpos(q,'MATCH (n:ExistsProjection182)')]),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(hit boolean)),q;
 END $sibling_match_order$;
 
@@ -4613,12 +4660,12 @@ BEGIN
         (:GeneralRuleOrder {word:'fox',enabled:TRUE}),
         (:GeneralRuleOrder {word:FALSE,enabled:FALSE})$gql$);
     q := query_prefix||'TRUE'||projection;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     SELECT t.ok INTO STRICT observed FROM gql.request(q) t(ok boolean);
     ASSERT observed IS TRUE,q;
 
     q := query_prefix||'FALSE'||projection;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     BEGIN
         SELECT t.ok INTO STRICT observed FROM gql.request(q) t(ok boolean);
         RAISE EXCEPTION 'invalid projected value survived %',q;
@@ -5383,7 +5430,7 @@ BEGIN
     -- and numerically equal values of different GQL types.
     FOR pos IN 1..cardinality(keys) LOOP
         stmt := format('MATCH (x:L)-[y:E]->() RETURN x.%1$s AS nx, y.%1$s AS ey', keys[pos]);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)), stmt;
+        ASSERT pg_temp.check_heading_flags(stmt, ARRAY[1]), stmt;
         SELECT * INTO STRICT item FROM gql.request(stmt) AS t(nx gql.property_scalar, ey gql.property_scalar);
         ASSERT gql.property_scalar_send(item.nx) IS NOT DISTINCT FROM gql.property_scalar_send(frames[pos])
            AND gql.property_scalar_send(item.ey) IS NOT DISTINCT FROM gql.property_scalar_send(frames[pos]), stmt;
@@ -5426,7 +5473,7 @@ BEGIN
             ('MATCH (p:L) RETURN EXISTS { (%1$s) WHERE p=%1$s } AS ok'),
             ('MATCH (p:L) RETURN EXISTS { (%1$s WHERE %1$s.b) } AS ok')
         ) AS examples(template) LOOP
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.q)), item.q;
+            ASSERT pg_temp.check_heading_flags(item.q, CASE WHEN item.q LIKE '%EXISTS {%' THEN ARRAY[]::integer[] ELSE ARRAY[1] END), item.q;
             SELECT v INTO STRICT hit FROM gql.request(item.q) AS t(v boolean);
             ASSERT hit, item.q;
         END LOOP;
@@ -5578,7 +5625,7 @@ BEGIN
         ('RETURN 1_0 + 2 * 3 = 16 AND 2e0 / 4 = 5e-1 AS ok'),
         ('{ RETURN DISTINCT TRUE AS ok ORDER BY ok }')
     LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)), stmt;
+        ASSERT pg_temp.check_heading_flags(stmt, CASE WHEN stmt LIKE 'MATCH %' AND stmt NOT LIKE '%OPTIONAL MATCH%' AND stmt NOT LIKE '%EXISTS%' THEN ARRAY[1] ELSE ARRAY[]::integer[] END), stmt;
         SELECT v INTO STRICT hit FROM gql.request(stmt) AS t(v boolean);
         ASSERT hit, stmt;
     END LOOP;
@@ -5681,7 +5728,9 @@ BEGIN
     LOOP
         q := format('MATCH (n:TrimDefaults181) WHERE TRIM(%s) = ''fox'' RETURN n.kind AS kind',
                     item.column1);
-        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q)) = item.column2,q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,CASE WHEN cardinality(item.column2)=0 THEN '[]'::jsonb
+                ELSE jsonb_build_array(jsonb_build_array('GF06',strpos(q,'TRIM')+
+                    CASE WHEN item.column1 ~ '^(BOTH|LEADING|TRAILING)' THEN 5 ELSE 0 END)) END),q;
         SELECT array_agg(name ORDER BY name) INTO observed
         FROM (SELECT convert_from((gql.unpack_property_scalar(kind)).utf8,'UTF8') AS name
               FROM gql.request(q) t(kind gql.property_scalar)) AS names;
@@ -5689,7 +5738,7 @@ BEGIN
     END LOOP;
 
     q := 'MATCH (n:TrimDefaults181) WHERE n.kind = ''missing'' RETURN (TRIM(n.s)) IS NULL AS ok';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     ASSERT ARRAY(SELECT ok FROM gql.request(q) t(ok boolean))
         IS NOT DISTINCT FROM ARRAY[true],q;
 
@@ -5706,7 +5755,7 @@ BEGIN
     END;
 
     q := 'MATCH (n:TrimCharacter181) WHERE TRIM(n.c FROM n.s) = ''fox'' RETURN TRUE AS ok';
-    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q)) = ARRAY['GF06'],q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,jsonb_build_array(jsonb_build_array('GF06',strpos(q,'TRIM')))),q;
     BEGIN
         PERFORM FROM gql.request(q) t(ok boolean);
         RAISE EXCEPTION 'accepted a two-character trim string in %',q;
@@ -5829,11 +5878,11 @@ BEGIN
             term := item.expr||suffix;
             expected := item.missing=(suffix=' IS NULL');
             q := prefix||'RETURN '||term||' AS hit';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN item.expr LIKE '%EXISTS%' THEN ARRAY[]::integer[] ELSE ARRAY[1] END),q;
             ASSERT (SELECT hit=expected FROM gql.request(q,args) t(hit boolean)),q;
             IF item.expr !~ '^(COUNT|MIN|MAX|AVG|SUM)' THEN
                 q := prefix||'WHERE '||term||' RETURN TRUE AS hit';
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT pg_temp.check_heading_flags(q, CASE WHEN item.expr LIKE '%EXISTS%' THEN ARRAY[]::integer[] ELSE ARRAY[1] END),q;
                 ASSERT (SELECT count(*)=expected::int FROM gql.request(q,args) t(hit boolean)),q;
             END IF;
         END LOOP;
@@ -5845,9 +5894,7 @@ BEGIN
             prefix||'RETURN '||term||' IS NULL AS hit',
             prefix||'WHERE '||term||' IS NOT NULL RETURN TRUE AS hit'
         ] LOOP
-            ASSERT EXISTS (SELECT FROM gql.flag(q)
-                           WHERE feature_id='PGGQL_NULL_TEST_EXPRESSION'
-                             AND character_position=strpos(q,' IS ')+1),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN term LIKE 'EXISTS%' THEN ARRAY[]::integer[] ELSE ARRAY[1] END,NULL,jsonb_build_array(jsonb_build_array('PGGQL_NULL_TEST_EXPRESSION',strpos(q,' IS ')+1))),q;
         END LOOP;
     END LOOP;
 END $null_primaries$;
@@ -5921,7 +5968,7 @@ BEGIN
                 NOT (%1$s=%2$s) AS neq,%2$s<%1$s AS rev,
                 (%1$s<%2$s OR %1$s=%2$s) AS lo,(%2$s<%1$s OR %2$s=%1$s) AS hi',
                 item.l,item.r);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
         SELECT * INTO STRICT observed FROM gql.request(q) t(eq boolean,ne boolean,
           lt boolean,gt boolean,le boolean,ge boolean,neq boolean,rev boolean,lo boolean,hi boolean);
         ASSERT ARRAY[observed.eq,observed.ne,observed.lt,observed.gt,observed.le,observed.ge]
@@ -6081,8 +6128,8 @@ BEGIN
         reference_value := probe.column2;
         q := 'MATCH (n:Gr2Start)-[e:Gr2Link]->() WHERE '||repeat('n.k IS NOT NULL AND ',300)||
              '('||probe.column1||' = $x) IS FALSE RETURN TRUE AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
-            NOT EXISTS (SELECT FROM gql.flag(q,'gr2_essential_a')),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]) AND
+            pg_temp.check_heading_flags(q, ARRAY[1],'gr2_essential_a'),q;
         ASSERT (SELECT v FROM gql.request(q,ARRAY[ROW('x',reference_value)::gql.parameter]) t(v boolean)),q;
     END LOOP;
     PERFORM gql.request('SESSION SET GRAPH minimum');
@@ -6130,7 +6177,7 @@ BEGIN
         'DISTINCT n.b IS TRUE AS x,q.b IS TRUE AS y',
         'DISTINCT n'
     ] LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(prefix||q)),q;
+        ASSERT pg_temp.check_heading_flags(prefix||q, ARRAY[1]),q;
     END LOOP;
     ASSERT (SELECT count(*)=4 AND bool_and(c=1)
             FROM gql.request(prefix||'COUNT(DISTINCT n) AS c') AS t(c bigint));
@@ -6143,7 +6190,7 @@ BEGIN
     ASSERT (SELECT count(*)=2 AND count(DISTINCT (n).id)=2 AND bool_and((n).graph='minimum')
             FROM gql.request(prefix||'DISTINCT n') AS t(n gql.typed_node_value));
     q := 'MATCH (a)-[e:E]->(b),(q:M) RETURN DISTINCT a,e,b';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     SELECT * INTO STRICT r FROM gql.request(q)
         AS t(a gql.typed_node_value,e gql.typed_edge_value,b gql.typed_node_value);
     ASSERT (r.a).graph='minimum' AND (r.e).graph='minimum' AND (r.b).graph='minimum';
@@ -6692,7 +6739,7 @@ BEGIN
     ASSERT r.a=0 AND ROW(r.b,r.c,r.d,r.e,r.f,r.g) IS NULL;
     q := 'MATCH (n) RETURN CASE WHEN TRUE THEN NULL ELSE n END AS a,
              COALESCE(NULL,n)=n AS b, n=NULL AS c, NULL=n AS d';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     ASSERT (SELECT count(*)>0 AND bool_and(a IS NULL AND b AND c IS NULL AND d IS NULL)
             FROM gql.request(q) t(a gql.typed_node_value,b boolean,c boolean,d boolean));
 END $contextual_nulls$;
@@ -6860,8 +6907,8 @@ BEGIN
         ('','MIN(NULL)','',1)
     ) cases(prefix,peer,declared,cardinality) LOOP
         q := fixture.prefix || 'RETURN (NULL) = ' || fixture.peer || ' AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
         ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,
             CASE WHEN fixture.declared='' THEN 0 ELSE 1 END),q;
         SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
@@ -6899,8 +6946,8 @@ BEGIN
     ) cases(prefix,peer,cardinality) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' AND fixture.peer NOT LIKE '%EXISTS%' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' AND fixture.peer NOT LIKE '%EXISTS%' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'BOOLEAN',1),q;
             SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
                 FROM gql.request(q) t(v boolean);
@@ -6935,8 +6982,8 @@ BEGIN
     ) cases(prefix,peer,declared,cardinality) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN (%s) = (NULL) AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,
                 CASE WHEN fixture.declared='' THEN 0 ELSE 1 END),q;
             SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
@@ -6951,8 +6998,8 @@ BEGIN
     ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
     q := $q$MATCH (n:Probe) RETURN CASE NULL WHEN = UPPER(n.word||'bird')
         THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v$q$;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open'),q;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
     ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
     q := 'MATCH (n:Probe) RETURN NULL=(n.amount||n.word) AS v';
@@ -6999,8 +7046,8 @@ BEGIN
     ) cases(prefix,peer,cardinality) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN (NULL) = %s AS v','RETURN %s = NULL AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
             SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
             FROM gql.request(q) t(v boolean);
@@ -7008,8 +7055,8 @@ BEGIN
         END LOOP;
     END LOOP;
     q := 'MATCH (n:Probe) RETURN CASE NULL WHEN = UPPER(n.word) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open'),q;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
     ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
     q := 'MATCH (n:Probe) RETURN NULL=UPPER(n.amount) AS v';
@@ -7048,8 +7095,8 @@ BEGIN
                                    THEN fixture.material ELSE fixture.padded END,'UTF8')) = count(*)
                     FROM gql.request(q) t(v gql.property_scalar)),q;
             q := format('%s RETURN (NULL) = %s AS l,%s = NULL AS r',pattern,fixture.peer,fixture.peer);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',
                 format('%s RETURN (NULL) = %s AS v',pattern,fixture.peer),'STRING',1),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',
@@ -7059,8 +7106,8 @@ BEGIN
                     FROM gql.request(q) t(l boolean,r boolean)),q;
             q := format('%s RETURN CASE NULL WHEN = %s THEN TRUE
                          WHEN = (NULL) THEN TRUE ELSE FALSE END AS v',pattern,fixture.peer);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
             ASSERT (SELECT count(*) = CASE WHEN pattern='MATCH (n:AbsentProbe)' THEN 0 ELSE 1 END
                            AND count(*) FILTER (WHERE v IS FALSE) = count(*)
@@ -7082,18 +7129,18 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22G03' THEN NULL;
     END;
     q := $q$MATCH (n:Probe) RETURN COALESCE(n.word,'other')||'!' < (NULL) AS v$q$;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open'),q;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
     ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
     q := $q$MATCH (n:Probe) RETURN COALESCE(n.word,'other')||'!' = CAST(NULL AS STRING(12)) AS v$q$;
-    ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA05'),q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open') WHERE feature_id='GA04'),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST')),jsonb_build_array('GV31',strpos(q,'STRING')))),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open',jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST')),jsonb_build_array('GV31',strpos(q,'STRING')))),q;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'CAST STRING(12)',1),q;
     ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
     q := $q$MATCH (n:Probe) RETURN COALESCE(n.word,'other')||'!' = UNKNOWN AS v$q$;
-    ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
-    ASSERT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open') WHERE feature_id='GA04'),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,jsonb_build_array(jsonb_build_array('GA04',strpos(q,' = ')+1))),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open',jsonb_build_array(jsonb_build_array('GA04',strpos(q,' = ')+1))),q;
     q := $q$RETURN (NULL) = LEFT('bird',-1) AS v$q$;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
     BEGIN
@@ -7147,8 +7194,8 @@ BEGIN
         FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_closed',q,fixture.declared,1),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_closed')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_closed'),q;
             SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
                 FROM gql.request('USE comparison_null_closed '||q) t(v boolean);
             ASSERT nrows=nnull AND nrows=fixture.cardinality,q;
@@ -7174,8 +7221,8 @@ BEGIN
     ) cases(prefix,peer,declared,cardinality) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,1),q;
             SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
                 FROM gql.request(q) t(v boolean);
@@ -7208,8 +7255,8 @@ BEGIN
     ) cases(prefix,peer,declared,cardinality) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,1),q;
             SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
                 FROM gql.request(q) t(v boolean);
@@ -7512,8 +7559,8 @@ BEGIN
         ('CASE NULL WHEN n THEN TRUE WHEN 17 THEN TRUE WHEN NULL THEN TRUE ELSE FALSE END','',0,FALSE)
     ) AS cases(comparison,declared,checked,result) LOOP
         q := 'MATCH (n:Head)-[e:Link]->(m:Tail) RETURN '||fixture.comparison||' AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'reference_null_open'),q;
         ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,fixture.declared,fixture.checked),q;
         ASSERT (SELECT v IS NOT DISTINCT FROM fixture.result FROM gql.request(q) t(v boolean)),q;
     END LOOP;
@@ -7535,7 +7582,7 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
 
     q := 'MATCH (n:Head) RETURN (NULL) = GRAPH_ID(n) AS v';
-    ASSERT EXISTS (SELECT FROM gql.flag(q,'reference_null_open') WHERE feature_id='PGGQL_GRAPH_ID'),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'reference_null_open',jsonb_build_array(jsonb_build_array('PGGQL_GRAPH_ID',strpos(q,'GRAPH_ID')))),q;
     ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'',0),q;
 
     -- The inner plan must retain the declaration of the original MATCH binding.
@@ -7637,8 +7684,8 @@ BEGIN
             ('MATCH (n:Absent)-[e:Link]->(m:Tail)',0)
         LOOP
             q := format('%s RETURN COALESCE(%s,$p) AS v',choice.column1,fixture.variable);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
-                NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END) AND
+                pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'reference_null_open'),q;
             EXECUTE format('SELECT count(*) AS n,
                     count(*) FILTER (WHERE gql.property_scalar_send(v)=gql.property_scalar_send($3)) AS matched
                     FROM gql.request($1,$2) t(v %s)',fixture.carrier)
@@ -7648,8 +7695,8 @@ BEGIN
                         'CASE NULL WHEN = MIN($p) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS c, ' ||
                         'CASE $q WHEN = MAX($p) THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END AS t',
                         choice.column1,fixture.variable);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
-                NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END) AND
+                pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'reference_null_open'),q;
             ASSERT (SELECT count(*)=choice.column2 AND
                            count(*) FILTER (WHERE l IS NULL AND r IS NULL AND c IS FALSE AND t IS FALSE)=count(*)
                     FROM gql.request(q,args) t(l boolean,r boolean,c boolean,t boolean)),q;
@@ -7720,15 +7767,15 @@ BEGIN
         ('MIN(COALESCE(NULL,e))','EDGE REFERENCE',true,true)
     ) a(expr,base,mandatory,outer_match) LOOP
         q := 'MATCH (n)-[e]->(m) RETURN '||item.expr||' AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
         ASSERT pg_temp.null_site('USE minimum '||q,item.base,item.mandatory),q;
         q := 'MATCH (n) OPTIONAL MATCH (n)-[e]->(m) RETURN '||item.expr||' AS v';
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
         ASSERT pg_temp.null_site('USE minimum '||q,item.base,item.outer_match),q;
     END LOOP;
     q := 'MATCH (n)-[e]->(m) RETURN COALESCE('||repeat('NULL,',520)||'n,m) AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'minimum')),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'minimum'),q;
     ASSERT pg_temp.null_site('USE minimum '||q,'NODE REFERENCE',true),q;
 END $null_sites$;
 
@@ -7895,7 +7942,7 @@ BEGIN
         ('MAX(COALESCE(NULL,NULL)) IS NOT NULL',false)
     ) a(expr,expected) LOOP
         q := 'MATCH (n) RETURN '||item.expr||' AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
         ASSERT pg_temp.null_site('USE minimum '||q,'BOOLEAN DATA',item.expected IS NULL),q;
         ASSERT (SELECT count(*)>0 AND bool_and(v IS NOT DISTINCT FROM item.expected)
                   FROM gql.request(q) t(v boolean)),q;
@@ -7965,7 +8012,7 @@ BEGIN
         ASSERT pg_temp.check_count_operand_site(graph,q,'typed_nullif'),q;
         ASSERT (SELECT v=0 FROM gql.request(q) t(v bigint)),q;
         q := 'MATCH (n:Counter) RETURN COUNT('||arg||'n.word) AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,graph)),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]) AND pg_temp.check_heading_flags(q, ARRAY[1],graph),q;
         ASSERT pg_temp.check_count_operand_site(graph,q,'property'),q;
         ASSERT (SELECT array_agg(v ORDER BY v)=ARRAY[0,1,1]::bigint[]
                 FROM gql.request(q) t(v bigint)),q;
@@ -8026,7 +8073,7 @@ BEGIN
         FOREACH term IN ARRAY ARRAY['MIN(1/0)*MIN(NULL)','MAX(NULL)*MIN(1/0)',
                                      'COUNT(NULL)+MIN(NULL)*MIN(1/0)'] LOOP
             q := pre||CASE WHEN pre LIKE '%DISTINCT %' THEN '' ELSE 'RETURN ' END||term||' AS v';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pre LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
             BEGIN
                 PERFORM FROM gql.request(q) t(v numeric);
                 RAISE EXCEPTION 'missed division by zero %',q;
@@ -8526,9 +8573,10 @@ BEGIN
 END $read_effects$;
 ROLLBACK;
 
--- §§19.3 and 24.2. Check scalar comparison on an open graph without
--- requiring an optional feature. The numeric ranks distinguish exact
--- 0.1 and 2^53+1 from the nearest binary64 values.
+-- §§19.3 and 24.2. The named open-property extension checks runtime
+-- comparability and value preservation. Independent empty-heading MATCH
+-- controls use typed parameters for the comparable minimum cases. Numeric
+-- ranks distinguish exact 0.1 and 2^53+1 from nearby binary64 values.
 BEGIN;
 DO $scalar_comparison_matrix$
 DECLARE
@@ -8539,6 +8587,8 @@ DECLARE
     comparable boolean;
     checked int := 0;
     incompatible int := 0;
+    minimum_checked int := 0;
+    args gql.parameter[];
 BEGIN
     PERFORM gql.request('CREATE GRAPH mandatory_comparison ANY');
     PERFORM gql.request('SESSION SET GRAPH mandatory_comparison');
@@ -8571,7 +8621,8 @@ BEGIN
 
     FOR probe IN
         SELECT l.key AS left_key,r.key AS right_key,l.domain AS left_domain,r.domain AS right_domain,
-               l.precedence AS left_rank,r.precedence AS right_rank,comparator,predicate
+               l.precedence AS left_rank,r.precedence AS right_rank,
+               l.image AS left_image,r.image AS right_image,comparator,predicate
         FROM sample_comparands l CROSS JOIN sample_comparands r
         CROSS JOIN (VALUES ('=',false),('<>',false),('<',false),('<=',false),
                            ('>',false),('>=',false),('<',true)) ops(comparator,predicate)
@@ -8592,7 +8643,7 @@ BEGIN
             q := format('MATCH (l:Sample%s),(r:Sample%s) RETURN l.p %s r.p AS v',
                         probe.left_key,probe.right_key,probe.comparator);
         END IF;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
         BEGIN
             IF probe.predicate THEN
                 SELECT EXISTS (SELECT FROM gql.request(q) t(v boolean)) INTO actual;
@@ -8605,9 +8656,36 @@ BEGIN
             ASSERT NOT comparable,q;
             incompatible := incompatible+1;
         END;
+        IF comparable THEN
+            args := ARRAY[
+                ROW('lhs',coalesce(probe.left_image,gql.pack_null_parameter(
+                    CASE probe.right_domain WHEN 'text' THEN 'text' WHEN 'number' THEN 'numeric'
+                        ELSE 'boolean' END::regtype)))::gql.parameter,
+                ROW('rhs',coalesce(probe.right_image,gql.pack_null_parameter(
+                    CASE probe.left_domain WHEN 'text' THEN 'text' WHEN 'number' THEN 'numeric'
+                        ELSE 'boolean' END::regtype)))::gql.parameter
+            ];
+            IF probe.predicate THEN
+                q := format('MATCH (:Sample%s),(:Sample%s) WHERE $lhs %s $rhs RETURN TRUE AS v',
+                            probe.left_key,probe.right_key,probe.comparator);
+            ELSE
+                q := format('MATCH (:Sample%s),(:Sample%s) RETURN $lhs %s $rhs AS v',
+                            probe.left_key,probe.right_key,probe.comparator);
+            END IF;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'mandatory_comparison')),q;
+            IF probe.predicate THEN
+                SELECT EXISTS (SELECT FROM gql.request(q,args) t(v boolean)) INTO actual;
+            ELSE
+                SELECT v INTO STRICT actual FROM gql.request(q,args) t(v boolean);
+            END IF;
+            ASSERT actual IS NOT DISTINCT FROM expected,q;
+            minimum_checked := minimum_checked+1;
+        END IF;
         checked := checked+1;
     END LOOP;
     ASSERT checked = 1372 AND incompatible = 560;
+    ASSERT minimum_checked = 812;
     PERFORM gql.request('SESSION CLOSE');
 END $scalar_comparison_matrix$;
 ROLLBACK;
@@ -8656,14 +8734,14 @@ BEGIN
             (format('MATCH (n:%s) RETURN n AS material_ref, EXISTS { MATCH (n:%s) WHERE $p=n.v
                               RETURN TRUE AS hit } AS b',sample.label,sample.label),node_ids[1:2],4)
         LOOP
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(statement)),statement;
+            ASSERT pg_temp.check_heading_flags(statement, CASE WHEN statement LIKE '%EXISTS%' THEN ARRAY[]::integer[] ELSE ARRAY[1] END),statement;
             ASSERT (SELECT count(*)=row_count
                     AND array_agg((material_ref).id ORDER BY (material_ref).id) FILTER (WHERE b)=expected
                     FROM gql.request(statement,params) t(material_ref gql.typed_node_value,b boolean)),statement;
             cases := cases+1;
         END LOOP;
         statement := format('MATCH (n:%s) RETURN ($p=n.v) AND ($p=n.v) AS check_eq',sample.label);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(statement)),statement;
+        ASSERT pg_temp.check_heading_flags(statement, ARRAY[1]),statement;
         ASSERT (SELECT count(*)=4 AND count(*) FILTER (WHERE check_eq)=2 AND
                 count(*) FILTER (WHERE NOT check_eq)=1 AND count(*) FILTER (WHERE check_eq IS NULL)=1
                 FROM gql.request(statement,params) t(check_eq boolean)),statement;
@@ -8701,7 +8779,7 @@ BEGIN
             FROM gql.request(q,params) t(d numeric,unknown_value boolean,present boolean)),q;
 
     q := 'MATCH (p:N) WHERE $p=p.v RETURN TRUE AS hit';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(q,params) t(hit boolean)),q;
 
     q := 'MATCH (p:N) RETURN EXISTS { MATCH (p:N) WHERE p.v IS NOT NULL AND $p IS NULL
@@ -8832,7 +8910,7 @@ BEGIN
     ] LOOP
         FOREACH direction IN ARRAY ARRAY['',' DESC'] LOOP
             q := 'MATCH (n:N) RETURN '||choice||' AS v ORDER BY v'||direction;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
             SELECT array_agg(encode(gql.property_scalar_send(v),'hex') ORDER BY pos)
             INTO payload
             FROM ROWS FROM(gql.request(q,params) AS (v gql.property_scalar))
@@ -8944,7 +9022,7 @@ BEGIN
             ASSERT (match_count,hit_count)=(3::bigint,2::bigint),q;
 
             q := 'MATCH (m:N) '||choice;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
             SELECT array_agg((chosen).id::text ORDER BY pos) INTO ordered
             FROM ROWS FROM(gql.request(q,params) AS (score numeric,chosen gql.typed_node_value))
             WITH ORDINALITY AS t(score,chosen,pos);
@@ -8989,7 +9067,15 @@ BEGIN
                 SELECT array_agg(CASE WHEN high_key THEN 2 ELSE 1 END ORDER BY high_key)
                     INTO keys FROM gql.request(q) t(high_key bool);
                 ASSERT keys=CASE WHEN limit_text='' THEN ARRAY[1,2] ELSE ARRAY[2] END,q;
-                ASSERT flags=CASE WHEN limit_text='' THEN ARRAY[]::text[] ELSE ARRAY['GQ13'] END,q;
+                ASSERT flags=CASE WHEN sort_keys LIKE 'EXISTS%' THEN
+                    CASE WHEN limit_text='' THEN ARRAY[]::text[] ELSE ARRAY['GQ13'] END
+                    ELSE CASE WHEN limit_text='' THEN ARRAY['GA04'] ELSE ARRAY['GA04','GQ13'] END END,q;
+                ASSERT pg_temp.check_heading_flags(q,
+                    CASE WHEN sort_keys LIKE 'EXISTS%' THEN ARRAY[]::integer[]
+                        ELSE ARRAY(SELECT regexp_instr(q,'\mMATCH\M',1,i)
+                                   FROM generate_series(1,stages+1) AS t(i)) END,
+                    NULL,CASE WHEN limit_text='' THEN '[]'::jsonb
+                        ELSE jsonb_build_array(jsonb_build_array('GQ13',strpos(q,'LIMIT'))) END),q;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -9060,7 +9146,7 @@ BEGIN
                 NULLIF(NORMALIZE(%1$s),NORMALIZE(%2$s)) IS NULL AS e,
                 COALESCE(NULLIF(%1$s,%2$s),$fallback)=$fallback AS f,
                 (CASE WHEN (%1$s)=(%2$s) THEN NULL ELSE %1$s END) IS NULL AS g',ctx.lhs,ctx.rhs);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN ctx.prefix='' THEN ARRAY[]::integer[] ELSE ARRAY[1] END),q;
             SELECT ARRAY[a,b,c,d,e,f,g] INTO STRICT actual
             FROM gql.request(q,inputs) t(a boolean,b boolean,c boolean,d boolean,e boolean,f boolean,g boolean);
             ASSERT actual IS NOT DISTINCT FROM expected,format('%s/%s returned %s for %s',pair.label,ctx.label,actual,q);
@@ -9097,18 +9183,18 @@ BEGIN
     PERFORM gql.request('INSERT (:SortStart)-[:SortEdge]->(:SortEnd)');
     FOR key IN VALUES ('(NULL) = n','NODE'),('(NULL) < e','EDGE') LOOP
         q := 'MATCH (n:SortStart)-[e:SortEdge]->() ORDER BY '||key.column1||' RETURN TRUE AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'sort_null_sites'),q;
         ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,'BOOLEAN DATA',true,key.column2),q;
         ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
     END LOOP;
     FOR fixture IN SELECT * FROM (VALUES
-        ('ORDER BY %s RETURN TRUE AS v',1),
-        ('MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS v',2),
-        ('MATCH (n:Absent) ORDER BY %s RETURN TRUE AS v',0),
-        ('OPTIONAL MATCH (n:Absent) ORDER BY %s RETURN TRUE AS v',1),
-        ('MATCH (n:SortRow) ORDER BY %s MATCH (a:Anchor) RETURN TRUE AS v',2),
-        ('MATCH (a:Anchor) RETURN EXISTS { MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS hit } AS v',1)
-    ) AS t(source,rows)
+        ('ORDER BY %s RETURN TRUE AS v',1,ARRAY[]::integer[]),
+        ('MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS v',2,ARRAY[1]),
+        ('MATCH (n:Absent) ORDER BY %s RETURN TRUE AS v',0,ARRAY[1]),
+        ('OPTIONAL MATCH (n:Absent) ORDER BY %s RETURN TRUE AS v',1,ARRAY[]::integer[]),
+        ('MATCH (n:SortRow) ORDER BY %s MATCH (a:Anchor) RETURN TRUE AS v',2,NULL),
+        ('MATCH (a:Anchor) RETURN EXISTS { MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS hit } AS v',1,ARRAY[]::integer[])
+    ) AS t(source,rows,heading_positions)
     LOOP
         FOR key IN SELECT * FROM (VALUES
             ('NULL','BOOLEAN DATA',true),
@@ -9153,8 +9239,8 @@ BEGIN
         ) AS t(expr,base,nullable)
         LOOP
             q := format(fixture.source,key.expr);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            ASSERT pg_temp.check_heading_flags(q, coalesce(fixture.heading_positions,ARRAY[1,strpos(q,'MATCH (a:Anchor)')])),q;
+            ASSERT pg_temp.check_heading_flags(q, coalesce(fixture.heading_positions,ARRAY[1,strpos(q,'MATCH (a:Anchor)')]),'sort_null_sites'),q;
             ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,key.base,key.nullable),q;
             ASSERT (SELECT count(*) = fixture.rows AND coalesce(bool_and(v),true)
                     FROM gql.request(q) AS t(v boolean)),q;
@@ -9168,8 +9254,8 @@ BEGIN
             ($q$('ant' IS NORMALIZED)$q$,'BOOLEAN'),('SESSION_USER','STRING')
         ) peers(expression,declared) LOOP
             q := format(fixture.source,'(NULL) = ' || key.expression);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN key.expression LIKE '%EXISTS%' THEN ARRAY[]::integer[] ELSE coalesce(fixture.heading_positions,ARRAY[1,strpos(q,'MATCH (a:Anchor)')]) END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN key.expression LIKE '%EXISTS%' THEN ARRAY[]::integer[] ELSE coalesce(fixture.heading_positions,ARRAY[1,strpos(q,'MATCH (a:Anchor)')]) END,'sort_null_sites'),q;
             ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,'BOOLEAN DATA',true,key.declared),q;
             ASSERT (SELECT count(*) = fixture.rows AND coalesce(bool_and(v),true)
                     FROM gql.request(q) AS t(v boolean)),q;
@@ -9183,16 +9269,14 @@ BEGIN
     ) AS t(expr,base)
     LOOP
         q := format('MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS v',key.expr);
-        ASSERT (SELECT array_agg(feature_id ORDER BY feature_id) = ARRAY['GA05','GV31']
-                FROM gql.flag(q)),q;
-        ASSERT (SELECT array_agg(feature_id ORDER BY feature_id) = ARRAY['GA05','GV31']
-                FROM gql.flag(q,'sort_null_sites')),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST')),jsonb_build_array('GV31',strpos(q,'STRING')))),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'sort_null_sites',jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST')),jsonb_build_array('GV31',strpos(q,'STRING')))),q;
         ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,key.base,true),q;
         ASSERT (SELECT count(*) = 2 AND bool_and(v) FROM gql.request(q) AS t(v boolean)),q;
     END LOOP;
     q := 'MATCH (n:SortRow) ORDER BY NULLIF((NULL),n.word) RETURN TRUE AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'sort_null_sites'),q;
     ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,'BOOLEAN DATA',true),q;
     ASSERT (SELECT count(*) = 2 AND bool_and(v) FROM gql.request(q) AS t(v boolean)),q;
     PERFORM gql.request('SESSION RESET GRAPH');
@@ -9216,8 +9300,8 @@ BEGIN
             '-NULL','+(NULL)','-NULLIF(NULL,NULL)','1, -NULL','-UNKNOWN'
         ] LOOP
             q := format('MATCH (n:%s) ORDER BY %s RETURN TRUE AS v',fixture.label,key);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1])
+                AND pg_temp.check_heading_flags(q, ARRAY[1],'sort_null_sites'),q;
             BEGIN
                 PERFORM FROM gql.request(q) t(v boolean);
                 RAISE EXCEPTION 'accepted a nonnumeric input sort key in %',q;
@@ -9233,8 +9317,8 @@ BEGIN
             ('-CAST(NULL AS INTEGER)',ARRAY['GA05']),('+CAST(NULL AS FLOAT)',ARRAY['GA05'])
         ) AS controls(expr,flags) LOOP
             q := format('MATCH (n:%s) ORDER BY %s RETURN TRUE AS v',fixture.label,control.expr);
-            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
-                AND ARRAY(SELECT feature_id FROM gql.flag(q,'sort_null_sites') ORDER BY feature_id) = control.flags,q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,CASE WHEN cardinality(control.flags)=0 THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST'))) END) AND
+                pg_temp.check_heading_flags(q, ARRAY[1],'sort_null_sites',CASE WHEN cardinality(control.flags)=0 THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST'))) END),q;
             ASSERT (SELECT count(*)=fixture.row_count AND coalesce(bool_and(v),true)
                 FROM gql.request(q) t(v boolean)),q;
         END LOOP;
@@ -9264,8 +9348,8 @@ BEGIN
             '1, COALESCE(-NULL,1)'
         ] LOOP
             q := format('MATCH (n:%s) ORDER BY %s RETURN TRUE AS v',fixture.label,key);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1])
+                AND pg_temp.check_heading_flags(q, ARRAY[1],'sort_null_sites'),q;
             BEGIN
                 PERFORM FROM gql.request(q) t(v boolean);
                 RAISE EXCEPTION 'accepted a signed NULL in an input sort choice predicate in %',q;
@@ -9283,8 +9367,8 @@ BEGIN
             ('COALESCE(NULL,NULL)','BOOLEAN DATA',true,ARRAY[]::text[])
         ) AS controls(expr,base,nullable,flags) LOOP
             q := format('MATCH (n:%s) ORDER BY %s RETURN TRUE AS v',fixture.label,control.expr);
-            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
-                AND ARRAY(SELECT feature_id FROM gql.flag(q,'sort_null_sites') ORDER BY feature_id) = control.flags,q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,CASE WHEN cardinality(control.flags)=0 THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST'))) END) AND
+                pg_temp.check_heading_flags(q, ARRAY[1],'sort_null_sites',CASE WHEN cardinality(control.flags)=0 THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST'))) END),q;
             IF control.base IS NOT NULL THEN
                 ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,control.base,control.nullable),q;
             END IF;
@@ -9320,8 +9404,8 @@ BEGIN
             'CASE WHEN TRUE THEN -UNKNOWN ELSE NULL END'
         ] LOOP
             q := format('MATCH (n:%s) ORDER BY %s RETURN TRUE AS v',fixture.label,key);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1])
+                AND pg_temp.check_heading_flags(q, ARRAY[1],'sort_null_sites'),q;
             BEGIN
                 PERFORM FROM gql.request(q) t(v boolean);
                 RAISE EXCEPTION 'accepted an untyped signed input sort choice result in %',q;
@@ -9341,8 +9425,8 @@ BEGIN
             ('COALESCE(NULLIF(-NULL,1),2)',NULL,true,ARRAY[]::text[])
         ) AS controls(expr,base,nullable,flags) LOOP
             q := format('MATCH (n:%s) ORDER BY %s RETURN TRUE AS v',fixture.label,control.expr);
-            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
-                AND ARRAY(SELECT feature_id FROM gql.flag(q,'sort_null_sites') ORDER BY feature_id) = control.flags,q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,CASE WHEN cardinality(control.flags)=0 THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST'))) END) AND
+                pg_temp.check_heading_flags(q, ARRAY[1],'sort_null_sites',CASE WHEN cardinality(control.flags)=0 THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST'))) END),q;
             IF control.base IS NOT NULL THEN
                 ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,control.base,control.nullable),q;
             END IF;
@@ -9355,9 +9439,8 @@ BEGIN
             'COALESCE(NULL,+(NULL))','NULLIF(-NULL,1)'
         ] LOOP
             q := format('MATCH (n:%s) RETURN TRUE AS v ORDER BY %s',fixture.label,key);
-            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = ARRAY['GQ14']
-                AND ARRAY(SELECT feature_id FROM gql.flag(q,'sort_null_sites')
-                          ORDER BY feature_id) = ARRAY['GQ14'],q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,jsonb_build_array(jsonb_build_array('GQ14',strpos(q,'ORDER BY ')+9))) AND
+                pg_temp.check_heading_flags(q, ARRAY[1],'sort_null_sites',jsonb_build_array(jsonb_build_array('GQ14',strpos(q,'ORDER BY ')+9))),q;
             ASSERT (SELECT count(*)=fixture.row_count AND count(v)=fixture.row_count AND coalesce(bool_and(v),true)
                 FROM gql.request(q) t(v boolean)),q;
         END LOOP;
@@ -9399,8 +9482,8 @@ BEGIN
                 '-NULL','1, -NULL','CASE WHEN TRUE THEN -NULL ELSE NULL END','COALESCE(-NULL,1)'
             ] LOOP
                 q := source||' ORDER BY '||key||suffix||' RETURN TRUE AS v';
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                    AND NOT EXISTS (SELECT FROM gql.flag(q,'packed_sort_null_sites')),q;
+                ASSERT pg_temp.check_heading_flags(q, ARRAY(SELECT regexp_instr(q,'\mMATCH\M',1,i) FROM generate_series(1,stages+2) AS t(i)))
+                    AND pg_temp.check_heading_flags(q, ARRAY(SELECT regexp_instr(q,'\mMATCH\M',1,i) FROM generate_series(1,stages+2) AS t(i)),'packed_sort_null_sites'),q;
                 BEGIN
                     PERFORM FROM gql.request(q) t(v boolean);
                     RAISE EXCEPTION 'accepted a nonnumeric intermediate sort key in %',q;
@@ -9414,8 +9497,8 @@ BEGIN
                 'NULL','(-NULL) + 1e0','CASE WHEN TRUE THEN -NULL ELSE 1 END'
             ] LOOP
                 q := source||' ORDER BY '||key||suffix||' RETURN TRUE AS v';
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                    AND NOT EXISTS (SELECT FROM gql.flag(q,'packed_sort_null_sites')),q;
+                ASSERT pg_temp.check_heading_flags(q, ARRAY(SELECT regexp_instr(q,'\mMATCH\M',1,i) FROM generate_series(1,stages+2) AS t(i)))
+                    AND pg_temp.check_heading_flags(q, ARRAY(SELECT regexp_instr(q,'\mMATCH\M',1,i) FROM generate_series(1,stages+2) AS t(i)),'packed_sort_null_sites'),q;
                 ASSERT pg_temp.fixed_match_packing('packed_sort_null_sites',q)=(stages=25),q;
                 ASSERT (SELECT count(*)=fixture.row_count AND coalesce(bool_and(v),true)
                     FROM gql.request(q) t(v boolean)),q;
@@ -9523,8 +9606,8 @@ BEGIN
             repeat('-[:Loop]->()',63) || CASE WHEN optional THEN ' OPTIONAL' ELSE '' END ||
             ' MATCH (tail)-[added:Offer]->(addon:P305Addon)
             RETURN host,saved,prior,step,tail,added,addon';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'packed_producer')),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN optional THEN ARRAY[]::integer[] ELSE ARRAY[1,strpos(q,'MATCH (prior:'),strpos(q,'MATCH (tail)')] END),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN optional THEN ARRAY[]::integer[] ELSE ARRAY[1,strpos(q,'MATCH (prior:'),strpos(q,'MATCH (tail)')] END,'packed_producer'),q;
         ASSERT pg_temp.check_packed_product_positions('packed_producer',q),q;
         ASSERT (
             WITH expected AS (
@@ -9698,8 +9781,8 @@ BEGIN
 
         q := route.prefix || 'MATCH (a:Origin)-[r:Link {k:a.k}]->' ||
             '(:Target {k:r.k}) RETURN TRUE AS hit';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'nonlocal_singleton')),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[length(route.prefix)+1]),q;
+        ASSERT pg_temp.check_heading_flags(q, ARRAY[length(route.prefix)+1],'nonlocal_singleton'),q;
         ASSERT (SELECT count(*)=1 AND bool_and(hit) FROM gql.request(q) t(hit boolean)),q;
         ASSERT NOT EXISTS (SELECT FROM gql.request(replace(q,'{k:r.k}','{k:r.k+1}')) t(hit boolean)),q;
     END LOOP;
@@ -9736,8 +9819,8 @@ BEGIN
         FOREACH expression IN ARRAY ARRAY['n.p','CASE WHEN TRUE THEN n.p ELSE FALSE END',
             'CASE 1 WHEN 1 THEN n.p ELSE FALSE END','COALESCE(n.p,FALSE)','NULLIF(n.p,NULL)'] LOOP
             q := format('MATCH (n:%s) RETURN %s AS v',item.label,expression);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'base_carries')),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'base_carries'),q;
             SELECT v INTO STRICT frame FROM gql.request(q) t(v gql.property_scalar);
             IF item.label IN ('ExactValue','ApproxValue') THEN
                 SELECT * INTO STRICT numeric_value FROM gql.unpack_numeric_scalar(frame);
@@ -9748,8 +9831,8 @@ BEGIN
                     ASSERT numeric_value.approximate=9007199254740992 AND numeric_value.exact IS NULL,q;
                 END IF;
                 q := format('MATCH (n:%s) RETURN (%s)+1 > 9007199254740992 AS v',item.label,expression);
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'base_carries')),q;
+                ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+                ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'base_carries'),q;
                 ASSERT (SELECT v=(item.label='ExactValue') FROM gql.request(q) t(v boolean)),q;
             ELSIF item.label='TruthValue' THEN
                 ASSERT (gql.unpack_property_scalar(frame)).truth IS TRUE,q;
@@ -9764,8 +9847,8 @@ BEGIN
     INSERT INTO base_carries._ids(kind) VALUES ('e') RETURNING id INTO value_id;
     INSERT INTO base_carries.edges(id,source,target,label) VALUES (value_id,source_id,target_id,'Link');
     q := 'MATCH (n:ExactValue)-[e:Link]->() RETURN CASE WHEN TRUE THEN n END AS x,COALESCE(NULL,e) AS y';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'base_carries')),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'base_carries'),q;
     ASSERT (SELECT gql._element_reference_kind(x)='n' AND gql._element_reference_kind(y)='e'
             FROM gql.request(q) t(x gql.node_reference,y gql.edge_reference)),q;
     PERFORM gql.request('SESSION RESET GRAPH');

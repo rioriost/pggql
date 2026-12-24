@@ -8,6 +8,9 @@ SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
 SET search_path = pg_catalog, gql;
 
+-- GA04@1 on plain named root MATCH is an extension control, not
+-- minimum-conformance evidence. RETURN-only and nested-MATCH controls
+-- retain their own expected flag sets.
 DO $$
 BEGIN
     PERFORM gql.execute_ddl('CREATE GRAPH prop_json ANY');
@@ -19,6 +22,8 @@ END $$;
 
 -- §24.2(3), IV011. SQL supplies the GG01 property map. Check the bytes
 -- after ordinary assignment through three expressions on each element.
+-- These named root MATCH cases pin the candidate heading extension
+-- separately from the property descriptor and frame assertions below.
 CREATE FUNCTION pg_temp.property_result_heading(text,text) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_property_result_heading' LANGUAGE C STRICT;
 DO $property_profile$
@@ -57,7 +62,8 @@ BEGIN
             COALESCE(n.absent,n.p%1$s) AS a, CASE WHEN TRUE THEN e.p%1$s ELSE n.absent END AS b,
             NULLIF(e.p%1$s,n.absent) AS c, COALESCE(e.p12,e.p%1$s) AS d,
             CASE WHEN FALSE THEN e.absent ELSE n.p%1$s END AS f, NULLIF(n.p%1$s,e.p12) AS g',i);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))
+            =ARRAY['GA04@1'],q;
         SELECT * INTO STRICT r FROM gql.request(q)
             AS t(a gql.property_scalar,b gql.property_scalar,c gql.property_scalar,
                  d gql.property_scalar,f gql.property_scalar,g gql.property_scalar);
@@ -79,7 +85,8 @@ BEGIN
         ] LOOP
             FOREACH pattern IN ARRAY ARRAY['(n:A)-[e:R]->()', '(n:Absent)-[e:R]->()'] LOOP
                 q := 'MATCH '||pattern||' RETURN '||format(shape,arm.property,arm.fallback)||' AS v';
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'profile_g')),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'profile_g'))
+                    =ARRAY['GA04@1'],q;
                 ASSERT pg_temp.property_result_heading('profile_g',q),q;
                 ASSERT pg_temp.property_result_heading('profile_g',q||' NEXT RETURN v AS v'),q;
             END LOOP;
@@ -116,7 +123,8 @@ BEGIN
             'COALESCE(n.m,1,1/2)=1'
         ] LOOP
             q := 'MATCH (n:S) RETURN '||pre||pred||' AS v';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))
+                =ARRAY['GA04@1'],q;
             SELECT v INTO STRICT result FROM gql.request(q) AS t(v boolean);
             ASSERT result,pred;
             q := 'MATCH (n:S) WHERE '||pre||pred||' RETURN TRUE AS v';
@@ -457,9 +465,11 @@ BEGIN
             %1$s=n.b AS eq,%1$s<>n.b AS ne,%1$s<n.b AS lt,
             %1$s<=n.b AS le,%1$s>n.b AS gt,%1$s>=n.b AS ge%2$s',expr,suffix);
         IF suffix='' THEN
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),left(q,80);
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))
+                =ARRAY['GA04@1'],left(q,80);
         ELSE
-            ASSERT (SELECT array_agg(feature_id)=ARRAY['GQ15'] FROM gql.flag(q));
+            ASSERT (SELECT array_agg(feature_id||'@'||character_position ORDER BY character_position)
+                    =ARRAY['GA04@1','GQ15@'||strpos(q,'GROUP BY')] FROM gql.flag(q)),q;
         END IF;
         seen := 0;
         checked := array_fill(false,ARRAY[width*width]);
@@ -483,7 +493,8 @@ BEGIN
     q := 'MATCH (n:A) RETURN n.i AS i,n.j AS j,
         CASE n.a WHEN n.b THEN TRUE ELSE FALSE END AS cmpeq,
         NULLIF(n.a,n.b) IS NULL AS cmpnull';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))
+        =ARRAY['GA04@1'],q;
     seen := 0;
     FOR result IN SELECT * FROM gql.request(q) t(i gql.property_scalar,j gql.property_scalar,
         same bool,missing bool) LOOP
@@ -494,7 +505,8 @@ BEGIN
     END LOOP;
     ASSERT seen=width*width;
     q := 'MATCH (n:A) RETURN DISTINCT n.a AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))
+        =ARRAY['GA04@1'],q;
     ASSERT (SELECT count(*)=16 FROM gql.request(q) t(v gql.property_scalar));
     -- Exercise both mixed JSON/typed directions as well as the
     -- property/property comparisons. No implicit arithmetic conversion.
@@ -503,7 +515,8 @@ BEGIN
         FOREACH comparison_prefix IN ARRAY ARRAY['',repeat('n.i=0 OR ',256)] LOOP
             q := format('MATCH (n:A) WHERE n.j=%s RETURN n.i AS i,
                 %s n.a<$p AS lt, $p<n.a AS gt, $p=n.a AS eq',j,comparison_prefix);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),j;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))
+                =ARRAY['GA04@1'],j;
             seen := 0;
             FOR result IN SELECT * FROM gql.request(q,args) t(i gql.property_scalar,lt bool,gt bool,eq bool) LOOP
                 lt := ranks[(gql.unpack_numeric_scalar(result.i)).exact::int];
@@ -515,7 +528,8 @@ BEGIN
         END LOOP;
     END LOOP;
     q := 'MATCH (n:A) WHERE n.j=1 RETURN n.i AS i,n.a AS a ORDER BY a';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))
+        =ARRAY['GA04@1'],q;
     SELECT array_agg(ranks[(gql.unpack_numeric_scalar(i)).exact::int] ORDER BY ord)
         INTO ordering FROM ROWS FROM (gql.request(q) AS (i gql.property_scalar,a gql.property_scalar))
         WITH ORDINALITY AS z(i,a,ord);
@@ -561,7 +575,8 @@ BEGIN
             ] LOOP
                 FOREACH agg IN ARRAY ARRAY['%s','MIN(%s)','MAX(%s)','SUM(%s)','AVG(%s)'] LOOP
                     q := 'MATCH (n:S) RETURN '||format(agg,src)||' AS x';
-                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),left(q,84);
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))
+                        =ARRAY['GA04@1'],left(q,84);
                     BEGIN
                         SELECT x INTO STRICT f FROM gql.request(q,args) r(x float8);
                         ASSERT target IS NOT NULL AND float8send(f)=float8send(target::float8),left(q,84);
@@ -611,7 +626,8 @@ BEGIN
                 FOREACH agg IN ARRAY ARRAY['%s','MIN(%s)','MAX(%s)','SUM(%s)','AVG(%s)'] LOOP
                     target_scale := CASE WHEN agg='AVG(%s)' THEN least(places+19,16383) ELSE places END;
                     q := 'MATCH (n:S) RETURN '||format(agg,src)||' AS x';
-                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),left(q,84);
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))
+                        =ARRAY['GA04@1'],left(q,84);
                     SELECT x INTO STRICT got FROM gql.request(q,args) r(x numeric);
                     ASSERT got=v AND scale(got)=target_scale,format('%s at scale %s got %s',
                         left(q,84),target_scale,scale(got));
@@ -624,6 +640,8 @@ END $exact_assignment_scales$;
 
 -- A shared EXISTS predicate must respect the operands of each
 -- occurrence. The final assignment can be selected or skipped.
+-- The outer RETURN has no named root MATCH: nested MATCH stays inside
+-- the local query scope and must not introduce the heading extension.
 DO $shared_numeric_assignment$
 DECLARE
     args gql.parameter[];

@@ -377,12 +377,15 @@ BEGIN
                 'NULLIF('||src||','||rhs||')',
                 'CASE WHEN '||src||'='||rhs||' THEN NULL ELSE '||src||' END'
             ] LOOP
-                -- §24.3. Only the explicit equality requires GA04.
+                -- The named root MATCH is an extension; only the explicit
+                -- equality adds an operand GA04.
                 q := prefix||val||'=1 AS v';
-                ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')
-                       =ARRAY[position('=1 AS v' IN q)],q;
+                ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'
+                             ORDER BY character_position)
+                       =ARRAY[1,position('=1 AS v' IN q)],q;
                 q := prefix||'NULLIF('||val||',1) IS NULL AS v';
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+                ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'
+                             ORDER BY character_position)=ARRAY[1],q;
                 BEGIN
                     PERFORM FROM gql.request(q) t(v boolean);
                     RAISE EXCEPTION 'accepted incompatible NULLIF operands in %',q;

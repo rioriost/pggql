@@ -7,6 +7,8 @@
 SET client_min_messages = error;
 SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
+-- Named MATCH cases retain local/extension evidence; an empty flag array
+-- for a guarded scope does not establish minimum conformance.
 SET search_path = pg_catalog, gql;
 SELECT gql.request('CREATE GRAPH bag ANY');
 SELECT gql.request('SESSION SET GRAPH bag');
@@ -22,7 +24,7 @@ DECLARE
     q text;
 BEGIN
     q := 'MATCH (n:N),(:N) RETURN DISTINCT n AS x,COUNT(n.missing) AS c ORDER BY x,c';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT (SELECT count(*)=3 AND count(DISTINCT (x).id)=3 AND bool_and(c=0)
             FROM gql.request(q) t(x gql.typed_node_value,c bigint));
 END $return_occurrences$;
@@ -938,8 +940,10 @@ BEGIN
                    AND bool_and(a IS NULL)
             FROM ROWS FROM (gql.request(q)
                 AS (a gql.typed_node_value,z gql.typed_node_value)) WITH ORDINALITY t(a,z,i));
-    ASSERT (SELECT array_agg(feature_id) = ARRAY['GQ14']
-            FROM gql.flag('MATCH (z:N) RETURN DISTINCT * ORDER BY z.k'));
+    q := 'MATCH (z:N) RETURN DISTINCT * ORDER BY z.k';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                 ORDER BY character_position,feature_id) =
+           ARRAY['GA04@1','GQ14@'||strpos(q,'z.k')];
     ASSERT (SELECT (x).id='2' FROM gql.request(
         'MATCH (z:N),(:N) RETURN DISTINCT z ORDER BY z.k DESC OFFSET 1 LIMIT 1')
         t(x gql.typed_node_value));
@@ -1218,7 +1222,8 @@ BEGIN
     LOOP
         FOREACH width IN ARRAY ARRAY['',repeat('ORDER BY TRUE ',66)] LOOP
             q := prefix || width || 'ORDER BY ' || spec.column1 || ' RETURN n';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=
+                CASE WHEN spec.column1 LIKE 'EXISTS %' THEN ARRAY[]::text[] ELSE ARRAY['GA04@1'] END, q;
             SELECT array_agg((n).id::text::int ORDER BY pos) INTO ids FROM ROWS FROM (
                 gql.request(q) AS (n gql.typed_node_value)) WITH ORDINALITY t(n,pos);
             ASSERT ids IS NOT DISTINCT FROM spec.column2,format('%s emitted %s',q,ids);
@@ -1230,7 +1235,7 @@ BEGIN
         ('RETURN DISTINCT n AS a,e AS b ORDER BY b,a DESC',ARRAY[2,3,1])
     LOOP
         q := prefix || spec.column1;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'], q;
         SELECT array_agg((a).id::text::int ORDER BY pos) INTO ids FROM ROWS FROM (
             gql.request(q) AS (a gql.typed_node_value,b gql.typed_edge_value)) WITH ORDINALITY t(a,b,pos);
         ASSERT ids IS NOT DISTINCT FROM spec.column2,format('%s emitted %s',q,ids);
@@ -1239,7 +1244,7 @@ BEGIN
       FROM generate_series(1,430) t(i);
     FOREACH width IN ARRAY ARRAY['',repeat(',(:One)',128)] LOOP
         q := rtrim(prefix) || width || ' ORDER BY ' || pad || 'n.k,e.j DESC,n.i RETURN n';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'], q;
         SELECT array_agg((n).id::text::int ORDER BY pos) INTO ids FROM ROWS FROM (
             gql.request(q) AS (n gql.typed_node_value)) WITH ORDINALITY t(n,pos);
         ASSERT ids IS NOT DISTINCT FROM ARRAY[1,3,2],format('wide sort emitted %s',ids);
@@ -1367,7 +1372,14 @@ BEGIN
     ) forms(source,auxiliary,expected) LOOP
         FOR route IN SELECT * FROM (VALUES ('N',3),('Missing',0)) routes(label,rows) LOOP
             q := format('MATCH (n:%s) %s ORDER BY hit',route.label,form.source);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'bag')),q;
+            IF form.source = 'RETURN TRUE AS hit' THEN
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id)=ARRAY['GA04@1']
+                   AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'bag')
+                             ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
+            ELSE
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'bag')),q;
+            END IF;
             ASSERT pg_temp.check_contained_return_order(q,form.auxiliary),q;
             ASSERT (SELECT count(*)=route.rows AND count(*) FILTER (WHERE hit=form.expected)=route.rows
                     FROM gql.request(q) t(hit boolean)),q;
@@ -1436,7 +1448,7 @@ DECLARE
     q text;
 BEGIN
     q := 'MATCH (n:N) RETURN n AS r,COUNT(*) AS c ORDER BY r DESC,c';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT (SELECT count(*)=3 AND bool_and(c=1) AND
             array_agg((r).id ORDER BY pos)=array_agg((r).id ORDER BY (r).id DESC)
             FROM ROWS FROM (gql.request(q) AS (r gql.typed_node_value,c bigint))
@@ -1644,7 +1656,18 @@ BEGIN
         'RETURN 1 AS x ORDER BY CASE WHEN TRUE THEN DURATION ''P1M'' ELSE DURATION ''P1D'' END'
     ] LOOP
         pos := strpos(q,'ORDER BY ') + length('ORDER BY ');
-        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') = ARRAY[pos], q;
+        IF q = 'MATCH (n:M) ORDER BY CASE WHEN TRUE THEN n ELSE 1 END RETURN n' THEN
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id)=ARRAY['GA04@1','GA04@22'],q;
+        ELSIF q = 'MATCH (n:M)-[e]->(m) ORDER BY CASE WHEN TRUE THEN e ELSE n END RETURN n' THEN
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id)=ARRAY['GA04@1','GA04@31'],q;
+        ELSIF q = 'MATCH (n:M) RETURN n AS v ORDER BY CASE WHEN TRUE THEN v ELSE 1 END' THEN
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id)=ARRAY['GA04@1','GA04@36','GQ14@36'],q;
+        ELSE
+            ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') = ARRAY[pos],q;
+        END IF;
     END LOOP;
     -- The aggregate orders the mixed NEXT input, and the sort key
     -- orders the aggregate result. The projected v cannot type MIN(v).
@@ -1672,7 +1695,15 @@ BEGIN
         'RETURN 1 AS x ORDER BY CASE WHEN TRUE THEN LOCAL TIME ''01:02:03'' ELSE ZONED TIME ''01:02:03+01:00'' END',
         'RETURN 1 AS x ORDER BY CASE WHEN TRUE THEN LOCAL DATETIME ''2020-01-01T01:02:03'' ELSE ZONED DATETIME ''2020-01-01T01:02:03+01:00'' END'
     ] LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+        IF q = 'MATCH (n:M),(m:M) ORDER BY CASE WHEN TRUE THEN n ELSE m END RETURN n' THEN
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
+        ELSIF q = 'MATCH (n:M) RETURN n AS v ORDER BY CASE WHEN TRUE THEN v ELSE n END' THEN
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id)=ARRAY['GA04@1','GQ14@36','GA07@63'],q;
+        ELSE
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+        END IF;
     END LOOP;
     -- Byte operators keep their domain through a projected name.
     FOREACH q IN ARRAY ARRAY['LEFT(v,1)','RIGHT(v,1)','TRIM(v)','v||v','LEFT(v||v,1)'] LOOP
@@ -1942,7 +1973,12 @@ BEGIN
         p||' NEXT RETURN * NEXT RETURN *',
         'MATCH (n:N) RETURN MAX($a) AS a,MIN($b) AS b,MIN($d) AS d,MAX($i) AS i,MAX($s) AS s']
     LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id <> 'GQ20'), (SELECT jsonb_agg(z) FROM gql.flag(q) z);
+        IF q = p OR q = 'MATCH (n:N) RETURN MAX($a) AS a,MIN($b) AS b,MIN($d) AS d,MAX($i) AS i,MAX($s) AS s' THEN
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
+        ELSE
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id <> 'GQ20'), (SELECT jsonb_agg(z) FROM gql.flag(q) z);
+        END IF;
         ASSERT (SELECT count(*)=3 AND bool_and(i=-2147483648 AND scale(d)=3 AND d=7.120
             AND encode(float8send(a),'hex')='8000000000000000' AND NOT b
             AND gql.property_scalar_send(s)=gql.property_scalar_send(gql.pack_property_scalar(decode('610062','hex'))))
@@ -1964,7 +2000,7 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
     ASSERT (SELECT i AND d AND f AND b AND s AND u FROM gql.request(q,inputs) t(i bool,d bool,f bool,b bool,s bool,u bool));
     q := $q$MATCH (n:N) RETURN $é AS a,$é AS b,$"k X" AS c,$ẋ AS d,$"b\\z" AS e$q$;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT (SELECT count(*)=3 AND bool_and(a=1 AND b=2 AND c=3 AND d=4 AND e=5)
             FROM gql.request(q,inputs) t(a int,b int,c int,d int,e int));
     FOR scenario IN VALUES
@@ -1984,9 +2020,13 @@ BEGIN
         ('RETURN COALESCE(1, '||repeat('NULL, ',520)||'$missing) AS x', NULL)
     LOOP
         q := scenario.column1;
-        ASSERT (SELECT array_agg(feature_id) IS NOT DISTINCT FROM
-            CASE WHEN scenario.column2 IS NOT NULL THEN ARRAY[scenario.column2] END
-            FROM gql.flag(q)), left(q,90);
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id) =
+            CASE WHEN q LIKE 'MATCH %' AND strpos(q,' NEXT ')=0 AND scenario.column2='GQ14'
+                    THEN ARRAY['GA04@1','GQ14@'||strpos(q,'$missing')]
+                 WHEN q LIKE 'MATCH %' AND strpos(q,' NEXT ')=0 THEN ARRAY['GA04@1']
+                 WHEN scenario.column2='GQ20' THEN ARRAY['GQ20@'||strpos(q,'NEXT')]
+                 ELSE ARRAY[]::text[] END, left(q,90);
         BEGIN
             PERFORM FROM gql.request(q,inputs) t(x text);
             RAISE EXCEPTION 'missing binding accepted in %',left(q,90);
@@ -2229,13 +2269,13 @@ BEGIN
     PERFORM gql.request('INSERT (:N {k:-2147483648,u:-127,wide:-2147483649})');
     q := 'MATCH (n:N) RETURN -MIN(n.u)=127 AS a,+MAX(n.k)=-2147483648 AS b,
         -MAX(n.wide)=2147483649 AS c';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT (SELECT a AND b AND c FROM gql.request(q) t(a boolean,b boolean,c boolean));
     FOREACH q IN ARRAY ARRAY['-MIN(n.k)','-MAX(n.k)','1 + -n.k'||repeat('+1',90),
         '1 * -n.k'||repeat('*1',540)]
     LOOP
         q := 'MATCH (n:N) RETURN '||q||' AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
         BEGIN
             PERFORM FROM gql.request(q) t(v gql.property_scalar);
             RAISE EXCEPTION 'missed property overflow in %',q;
@@ -2344,10 +2384,10 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH float_core');
     PERFORM gql.request('INSERT (:N {a:0.1e0,b:TRUE})');
     q := 'MATCH (n:N) RETURN -MIN(n.a) = -0.1e0 AS a,+MAX(n.a) = 0.1e0 AS b';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT (SELECT a AND b FROM gql.request(q) t(a boolean,b boolean));
     q := 'MATCH (n:N) RETURN (CASE WHEN n.b THEN -n.a ELSE n.a/0 END) = -0.1e0 AS c';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT (SELECT c FROM gql.request(q) t(c boolean));
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH float_core');
@@ -2415,17 +2455,17 @@ BEGIN
     FOREACH suffix IN ARRAY ARRAY['n.x AS v','ALL n.x AS v']
     LOOP
         q := 'MATCH (n:D) RETURN '||suffix;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
         ASSERT (SELECT count(*)=6 AND count(v)=4 FROM gql.request(q) t(v gql.property_scalar)),q;
     END LOOP;
     FOREACH suffix IN ARRAY ARRAY['n.x','CASE WHEN TRUE THEN n.x ELSE NULL END',
         'MIN(DISTINCT n.x)','MAX(ALL n.x)']
     LOOP
         q := 'MATCH (n:D) RETURN DISTINCT '||suffix||' AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
         ASSERT (SELECT count(*)=3 AND count(v)=2 FROM gql.request(q) t(v gql.property_scalar)),q;
         q := 'MATCH (n:M) RETURN DISTINCT n.k AS k,'||suffix||' AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
         BEGIN
             PERFORM FROM gql.request(q) t(k gql.property_scalar,v gql.property_scalar);
             RAISE EXCEPTION 'unique leading field hid incomparable values in %',q;
@@ -2435,13 +2475,13 @@ BEGIN
         END;
     END LOOP;
     q := 'MATCH (n:D) RETURN DISTINCT n.k AS k,n.x AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT (SELECT count(*)=6 AND count(v)=4 FROM gql.request(q) t(k gql.property_scalar,v gql.property_scalar));
     q := 'MATCH (n:D) RETURN DISTINCT COUNT(DISTINCT n.x) AS c';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT (SELECT array_agg(c ORDER BY c)=ARRAY[0,1]::bigint[] FROM gql.request(q) t(c bigint));
     q := 'MATCH (n:M) RETURN ALL COUNT(DISTINCT n.x) AS c';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT (SELECT count(*)=3 AND bool_and(c=1) FROM gql.request(q) t(c bigint));
 END $distinct_fields$;
 
@@ -2480,8 +2520,8 @@ BEGIN
                 q := format('MATCH (n:N) RETURN %s n.%s AS a,n.%s AS b',quantifier,
                             CASE WHEN swapped THEN 'y' ELSE 'x' END,
                             CASE WHEN swapped THEN 'x' ELSE 'y' END);
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'distinct_whole_rows')),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'distinct_whole_rows') ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
                 SELECT array_agg(k ORDER BY k) INTO observed FROM (
                     SELECT encode(gql.property_scalar_send(CASE WHEN swapped THEN b ELSE a END),'hex')||':'||
                            encode(gql.property_scalar_send(CASE WHEN swapped THEN a ELSE b END),'hex') AS k
@@ -2499,8 +2539,8 @@ BEGIN
         END LOOP;
     END LOOP;
     q := 'MATCH (n:Missing) RETURN DISTINCT n.x AS a,n.y AS b';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'distinct_whole_rows')),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'distinct_whole_rows') ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) AS t(a gql.property_scalar,b gql.property_scalar)),q;
     PERFORM gql.request('SESSION SET GRAPH distinct_rows');
     PERFORM gql.request('DROP GRAPH distinct_whole_rows');
@@ -2650,7 +2690,7 @@ DECLARE
     q text;
 BEGIN
     q := 'MATCH (n:D) RETURN DISTINCT n.x AS raw,MIN(n.x) AS lo,COUNT(n.x) AS c ORDER BY raw';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT (SELECT count(*)=3 AND count(raw)=2 AND count(lo)=2
                    AND count(*) FILTER (WHERE raw IS NULL AND lo IS NULL AND c=0)=1
                    AND count(*) FILTER (WHERE c=1 AND
@@ -2791,8 +2831,8 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH projection_adapter');
     PERFORM gql.request('INSERT (:Adapter {k:1}),(:Adapter {k:1}),
         (:Adapter {k:2,v:''a''}),(:Adapter {k:3})');
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(missing));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(missing) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT pg_temp.json_scalar_projection('projection_adapter',q,4);
     ASSERT pg_temp.json_scalar_projection('projection_adapter',missing,0);
     ASSERT (SELECT count(*)=4 AND count(*) FILTER (WHERE v='1.5'::jsonb)=2
@@ -2808,6 +2848,7 @@ DECLARE
     q text;
     suffix text;
     item record;
+    expected_flags text[];
 BEGIN
     PERFORM gql.request('CREATE GRAPH join_rows ANY');
     PERFORM gql.request('SESSION SET GRAPH join_rows');
@@ -2834,7 +2875,25 @@ BEGIN
         'MATCH (a:S) MATCH (a)-[e:E]->(b:T) WHERE EXISTS { (b)<-[e]-(a) }']
     LOOP
         q := prefix||' MATCH (:T) RETURN a,e,b,a.v AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        IF prefix LIKE '%OPTIONAL%' OR prefix LIKE '%EXISTS%' THEN
+            expected_flags := ARRAY[]::text[];
+        ELSIF prefix LIKE 'MATCH (a:S)-[e:E]%' THEN
+            expected_flags := ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (:T)')];
+        ELSIF prefix LIKE 'MATCH (b:T) MATCH %' THEN
+            expected_flags := ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (a:S)-[e:E]'),
+                                    'GA04@'||strpos(q,'MATCH (:T)')];
+        ELSIF prefix LIKE 'MATCH (a:S) MATCH (a)-[e:E]% MATCH (b)' THEN
+            expected_flags := ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (a)-[e:E]'),
+                                    'GA04@'||strpos(q,'MATCH (b)'), 'GA04@'||strpos(q,'MATCH (:T)')];
+        ELSIF prefix LIKE 'MATCH (a:S) ORDER BY %'
+              OR prefix LIKE 'MATCH (a:S) MATCH (a) MATCH (a)%' THEN
+            expected_flags := ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (a)-[e:E]'),
+                                    'GA04@'||strpos(q,'MATCH (:T)')];
+        ELSE
+            RAISE EXCEPTION 'unclassified table-join fixture: %',prefix;
+        END IF;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id)=expected_flags,q;
         ASSERT NOT EXISTS (
             WITH observed AS MATERIALIZED (
                 SELECT (a).id AS l,(e).id AS m,(b).id AS r,gql.property_scalar_send(v) AS bytes
@@ -2852,7 +2911,8 @@ BEGIN
     FOREACH suffix IN ARRAY ARRAY['MATCH (a)-[e:E]->(b:T)','MATCH (b:T)<-[e:E]-(a)']
     LOOP
         q := 'MATCH (a:S) '||suffix||' RETURN a.k=e.k AS ok,e.k AS k ORDER BY k DESC';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id)=ARRAY['GA04@1','GA04@'||strpos(q,suffix)],q;
         ASSERT (SELECT bool_and(ok) AND array_agg(k ORDER BY pos)=
                     ARRAY[gql.pack_exact_scalar(5),gql.pack_exact_scalar(4),gql.pack_exact_scalar(3),
                           gql.pack_exact_scalar(2),gql.pack_exact_scalar(1)]
@@ -2867,7 +2927,7 @@ BEGIN
     -- Project away a used sort key without changing the row whose
     -- dynamic value and two element references the consumer observes.
     q := 'MATCH (a:S)-[e:E]->(b:T) ORDER BY e.k RETURN a,b,a.v AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT (SELECT count(*)=5 AND bool_and((l).id=e.source AND (r).id=e.target AND
           gql.property_scalar_send(v) IS NOT DISTINCT FROM
           gql.property_scalar_send(gql.get_property_scalar((l).properties,'v')))
@@ -2876,7 +2936,7 @@ BEGIN
             WITH ORDINALITY t(l,r,v,pos)
         JOIN join_rows.edges e ON gql.get_property_scalar(e.properties,'k')=gql.pack_exact_scalar(pos)),q;
     q := 'MATCH (a:S) MATCH (a:T) RETURN a';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(a gql.typed_node_value));
 
     -- The advertised field accepts each original tag, including NULL,
@@ -2910,7 +2970,8 @@ BEGIN
         'MATCH (a:S)-[:E]->(b:T) MATCH (b),(a)'
     ] LOOP
         q := prefix||' RETURN CAST(a.k AS INT) AS k';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id <> 'GA05'),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id)=ARRAY['GA04@1','GA05@'||strpos(q,'CAST')],q;
         ASSERT (SELECT array_agg(k ORDER BY k)=ARRAY[1,1,2,3,4,5]
                 FROM gql.request(q) t(k int)),q;
     END LOOP;
@@ -2932,7 +2993,9 @@ BEGIN
         ('MATCH (a:S WHERE 1/(2-a.k)>0) MATCH (b:Missing) RETURN TRUE AS v', '22012'),
         ('MATCH (a:S) WHERE 1/(7-a.k)>0 MATCH (b:S) WHERE b.v=1 RETURN TRUE AS v', '22G04')
     LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(item.column1)), item.column1;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(item.column1)
+                     ORDER BY character_position,feature_id)=
+            ARRAY['GA04@1','GA04@'||strpos(item.column1,'MATCH (b:')], item.column1;
         BEGIN
             PERFORM FROM gql.request(item.column1) t(v boolean);
             RAISE EXCEPTION 'missing diagnostic in %', item.column1;
@@ -2941,7 +3004,8 @@ BEGIN
         END;
     END LOOP;
     q := 'MATCH (a:Missing) MATCH (b:S) WHERE 1/0=0 RETURN TRUE AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                 ORDER BY character_position,feature_id)=ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (b:')],q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
     PERFORM gql.request('SESSION SET GRAPH bag');
     PERFORM gql.request('DROP GRAPH join_rows');
@@ -2969,7 +3033,7 @@ BEGIN
     END LOOP;
     SELECT string_agg(format('(f%s:Absent)',i),',') INTO fields FROM generate_series(1,65) i;
     q := 'MATCH '||fields||' RETURN TRUE AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v bool));
     SELECT string_agg(format('f%s:%s',i,i),',' ORDER BY i),
            string_agg(format('f%s INT',i),',' ORDER BY i DESC)
@@ -3066,7 +3130,7 @@ DO $equality_operations$
 DECLARE
     q text := 'MATCH (x:N),(y:N) MATCH (y),(x) RETURN x=y AS eq,x<>y AS ne';
 BEGIN
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT (SELECT count(*)=9 AND count(*) FILTER (WHERE eq)=3
         AND count(*) FILTER (WHERE ne)=6 AND bool_and(eq<>ne)
         FROM gql.request(q) t(eq boolean,ne boolean));
@@ -3081,12 +3145,12 @@ DECLARE
     q text;
 BEGIN
     q := 'MATCH (x:N),(y:N) MATCH (x),(y) RETURN x AS y,y AS x,x.k AS a,y.k AS b';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT (SELECT count(*)=9 AND count(DISTINCT ((x).id,(y).id))=9 AND
              bool_and(gql.get_property_scalar((y).properties,'k')=a AND gql.get_property_scalar((x).properties,'k')=b)
             FROM gql.request(q) t(y gql.typed_node_value,x gql.typed_node_value,a gql.property_scalar,b gql.property_scalar));
     q := 'MATCH (a:Absent)-[e:E]->(b:T) MATCH (b)<-[e]-(a) RETURN TRUE AS ok';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(ok bool));
     FOREACH q IN ARRAY ARRAY[
         'MATCH (a:Absent)-[e:E]->(b:T) MATCH (a)<-[b]-(e) RETURN TRUE AS ok',
@@ -3227,7 +3291,11 @@ BEGIN
          ARRAY[true,true,true])
     ) s(stmt,want) LOOP
         q := item.stmt;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id) =
+            CASE WHEN q IN ('MATCH (n:Missing) RETURN UNKNOWN AS v',
+                            'MATCH (n:N) RETURN DISTINCT UNKNOWN AS v')
+                 THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
         SELECT coalesce(array_agg(v ORDER BY pos),ARRAY[]::boolean[]) INTO actual
         FROM ROWS FROM(gql.request(q) AS (v boolean)) WITH ORDINALITY AS t(v,pos);
         ASSERT actual IS NOT DISTINCT FROM item.want,q;
@@ -3247,17 +3315,17 @@ BEGIN
     ASSERT pg_temp.check_return_rows();
     q := 'MATCH (n:N),(m:N) RETURN MIN(n) AS lo, MAX(m) AS hi,
           COUNT(*) AS c,COUNT(DISTINCT n) AS d,COUNT(NULLIF(n,m)) AS different';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT (SELECT count(*)=9 AND count(DISTINCT ((lo).id,(hi).id))=9
             AND bool_and(c=1 AND d=1 AND different=((lo).id<>(hi).id)::int)
         FROM gql.request(q) t(lo gql.typed_node_value,hi gql.typed_node_value,
                               c bigint,d bigint,different bigint));
     q := 'MATCH (n:N),(m:N) RETURN DISTINCT MIN(n) AS item, COUNT(*) AS c';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT (SELECT count(*)=3 AND count(DISTINCT (item).id)=3 AND bool_and(c=1)
         FROM gql.request(q) t(item gql.typed_node_value,c bigint));
     q := 'MATCH (n:Missing) RETURN COUNT(*) AS c';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(c bigint));
     q := 'OPTIONAL MATCH (n:Missing) RETURN MIN(n) AS lo,COUNT(n) AS c,COUNT(*) AS d';
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
@@ -3730,7 +3798,7 @@ BEGIN
                 INTO STRICT expected,expected_values;
             term := replace(expr,'v','w.k');
             stmt := format('MATCH (w:W) RETURN w.k AS k, %s AS ok',term);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(stmt) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],stmt;
             SELECT array_agg(ok ORDER BY n) INTO actual_values
                 FROM gql.request(stmt) t(k gql.property_scalar,ok boolean)
                 LEFT JOIN generate_series(1,3) n ON k = gql.pack_exact_scalar(n);
@@ -3740,7 +3808,7 @@ BEGIN
                 'MATCH (w:W WHERE %s) RETURN w.k AS k'
             ] LOOP
                 stmt := format(form, term);
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(stmt) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],stmt;
                 SELECT array_agg(n ORDER BY n) INTO observed FROM gql.request(stmt) t(k gql.property_scalar)
                     LEFT JOIN generate_series(1,3) n ON k = gql.pack_exact_scalar(n);
                 ASSERT observed IS NOT DISTINCT FROM expected, stmt;
@@ -3771,7 +3839,7 @@ BEGIN
             IF left(expr,1) = '(' THEN goal := 2*goal; END IF;
             stmt := format('MATCH (w:W) WHERE %s = %s AND (FALSE OR TRUE) RETURN w.k AS k',
                            expr,goal);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(stmt) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],stmt;
             SELECT k INTO STRICT item FROM gql.request(stmt) t(k gql.property_scalar);
             ASSERT item = gql.pack_exact_scalar(2),left(stmt,120);
         END LOOP;
@@ -3798,11 +3866,13 @@ BEGIN
             IF form LIKE '%RETURN%ORDER BY%' THEN
                 -- Grouping nests both references. Only references at
                 -- the top level of the sort expression require GQ16.
-                ASSERT ARRAY(SELECT feature_id FROM gql.flag(stmt) ORDER BY 1) =
-                    CASE WHEN left(expr,1)='(' THEN ARRAY['GA07','GA07','GQ14']
-                         ELSE ARRAY['GA07','GA07','GQ14','GQ16','GQ16'] END,stmt;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(stmt)
+                             ORDER BY character_position,feature_id) =
+                    CASE WHEN left(expr,1)='('
+                         THEN ARRAY['GA04@1','GQ14@38','GA07@39','GA07@45']
+                         ELSE ARRAY['GA04@1','GA07@38','GQ14@38','GQ16@38','GA07@44','GQ16@44'] END,stmt;
             ELSE
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(stmt) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],stmt;
             END IF;
             SELECT array_agg(n ORDER BY pos) INTO observed
                 FROM ROWS FROM (gql.request(stmt) AS (k gql.property_scalar)) WITH ORDINALITY t(k,pos)
@@ -3917,8 +3987,14 @@ BEGIN
         END;
         ASSERT ok = item.valid, item.src;
         IF item.valid THEN
-            PERFORM FROM gql.flag(item.src);
-            ASSERT NOT FOUND OR item.src NOT LIKE 'MATCH (%',item.src;
+            IF item.src IN ('MATCH (n) RETURN n IS NULL AS x',
+                            'MATCH (n) WHERE NOT n IS NULL RETURN TRUE AS x') THEN
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(item.src)
+                             ORDER BY character_position,feature_id)=ARRAY['GA04@1'],item.src;
+            ELSE
+                PERFORM FROM gql.flag(item.src);
+                ASSERT NOT FOUND OR item.src NOT LIKE 'MATCH (%',item.src;
+            END IF;
         END IF;
         INSERT INTO derivation_evidence (corpus, source, valid, public_accepted)
             VALUES ('grammar', item.src, item.valid, ok);
@@ -4063,7 +4139,9 @@ BEGIN
         END;
         ASSERT ok = (item.expected IS NOT NULL), item.src;
         IF ok THEN
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(item.src)
+                         ORDER BY character_position,feature_id) =
+                CASE WHEN item.carrier='name' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END, item.src;
         END IF;
         INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, token_value)
             VALUES ('lexical', item.src, item.expected IS NOT NULL, ok, decoded);
@@ -4211,7 +4289,7 @@ BEGIN
             ASSERT item.ast IS NULL, item.src;
         END;
         IF item.ast IS NOT NULL THEN
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(item.src) ORDER BY character_position,feature_id)=ARRAY['GA04@1'], item.src;
         END IF;
         INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, ast)
             VALUES ('pattern', item.src, item.ast IS NOT NULL, ok, shape);
@@ -4382,7 +4460,10 @@ BEGIN
             ASSERT item.ast IS NULL, item.src || ': unexpected public rejection: ' || SQLERRM;
         END;
         IF ok THEN
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(item.src)), item.src;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(item.src)
+                         ORDER BY character_position,feature_id) =
+                CASE WHEN item.src LIKE 'MATCH (n:S)-[e:R]->(m:T) RETURN %'
+                     THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END, item.src;
         END IF;
         INSERT INTO derivation_evidence (corpus, source, valid, public_accepted, ast)
             VALUES ('expression',item.src,item.ast IS NOT NULL,ok,shape);

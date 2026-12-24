@@ -548,7 +548,9 @@ DECLARE
     mapped_params gql.parameter[];
     peer_params gql.parameter[];
 BEGIN
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(read_graph));
+    -- The root's unit record differs from the named MATCH heading.
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(read_graph))
+        = ARRAY['GA04@1'];
     ASSERT NOT EXISTS (SELECT FROM gql.flag(separate_refs));
     ASSERT NOT EXISTS (SELECT FROM gql.flag(stable_refs));
     FOREACH target IN ARRAY ARRAY[mapped,peer] LOOP
@@ -629,8 +631,10 @@ BEGIN
         PERFORM gql.request(format('SESSION SET GRAPH `%s`',target));
         FOREACH path IN ARRAY ARRAY['(a:mark)-[e:mark]->(b:mark)','(b:mark)<-[e:mark]-(a:mark)'] LOOP
             q := 'MATCH '||path||' RETURN a,e,b,a.mark AS av,e.mark AS ev,b.mark AS bv';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,target)),q;
+            ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q))
+                = ARRAY['GA04@1'],q;
+            ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q,target))
+                = ARRAY['GA04@1'],q;
             SELECT * INTO STRICT actual FROM gql.request(q)
                 t(a gql.typed_node_value,e gql.typed_edge_value,b gql.typed_node_value,
                   av gql.property_scalar,ev gql.property_scalar,bv gql.property_scalar);
@@ -1480,8 +1484,8 @@ BEGIN
         ASSERT (SELECT hits = 1 FROM gql.request(statement) AS t(hits bigint)),
             'one fixed path still works at the previous width boundary';
         ASSERT current_setting('jit') = jit_setting, 'a successful wide plan leaves the caller JIT setting unchanged';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(statement)),
-            'wide core fixed patterns do not require a quantified path feature';
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement))
+            = ARRAY['GA04@1'], 'a wide named heading requires only record-table mixing';
         ASSERT (SELECT present AND NOT absent FROM gql.request(
             'MATCH (n) RETURN EXISTS { (n)' || repeat(step, 65) || ' } AS present, ' ||
             'EXISTS { (n)' || repeat(step, 64) || '-[e:Missing]-(n) } AS absent')
@@ -1495,7 +1499,11 @@ BEGIN
         statement := statement || 'RETURN v1 IS NOT NULL AND v192 IS NOT NULL AS hit';
         ASSERT (SELECT count(*) = 1 AND bool_and(hit) FROM gql.request(statement) AS t(hit boolean)),
             'more than 128 consecutive clauses preserve distinct bindings and the bag';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(statement)), 'a long fixed chain needs no extension';
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)
+                     ORDER BY character_position)
+            = ARRAY(SELECT 'GA04@' || strpos(statement,format('MATCH (v%s)',i))
+                    FROM generate_series(1,192) AS i),
+            'each distinct MATCH heading differs from its incoming record';
         ASSERT (SELECT hit FROM gql.request('MATCH (v1) RETURN EXISTS { ' || statement || ' } AS hit')
             AS t(hit boolean)), 'a long correlated chain preserves its outer match';
         ASSERT (SELECT hit FROM gql.request('MATCH (n) OPTIONAL MATCH p = (n:Missing)' ||
@@ -1637,9 +1645,13 @@ BEGIN
         INTO fields, definitions FROM generate_series(1, 63) AS i;
         statement := 'RETURN ' || fields
             || ', CASE WHEN FALSE THEN COUNT(1 / 0) ELSE COUNT(n.p) END + 0 AS c64';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(matching || 'RETURN ' || fields));
-        ASSERT (SELECT count(*) = 2 AND bool_and(feature_id = 'PGGQL_VERTICAL_AGGREGATE_SUBEXPRESSION')
-                FROM gql.flag(matching || statement)), 'only the two CASE result arms are extensions';
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(matching || 'RETURN ' || fields))
+            = ARRAY['GA04@1'];
+        ASSERT (SELECT count(*) = 3
+                    AND count(*) FILTER (WHERE feature_id = 'GA04' AND character_position = 1) = 1
+                    AND count(*) FILTER (WHERE feature_id = 'PGGQL_VERTICAL_AGGREGATE_SUBEXPRESSION') = 2
+                FROM gql.flag(matching || statement)),
+            'the named heading and two legacy CASE result arms retain their separate diagnostics';
         EXECUTE format('SELECT count(*) FROM gql.request($1) AS t(%s, c64 numeric)
                        WHERE c1 = 4 AND c63 = 4 AND c64 = 1', definitions)
             INTO rows USING matching || statement || ' ORDER BY c64';
@@ -1735,7 +1747,8 @@ BEGIN
         SELECT 'CASE ' || string_agg(format('WHEN m.p = %s THEN $absent ', -i), '' ORDER BY i)
         INTO choice FROM generate_series(1, 520) AS terms(i);
         statement := 'MATCH (m) RETURN ' || choice || 'ELSE $n END AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(statement));
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement))
+            = ARRAY['GA04@1'];
         ASSERT (SELECT gql._compare_references(v, refs[1].value) = 0
                 FROM gql.request(statement, refs) AS t(v gql.node_reference)),
             'a wide conditional can return a reference without nested queries';
@@ -5391,7 +5404,7 @@ BEGIN
     SET LOCAL SESSION AUTHORIZATION gql_typed_reader;
     statement := 'MATCH (n:Reading) RETURN COALESCE(' || repeat('COALESCE(n, NULL).weight, ', 520) ||
         '-COALESCE(n, NULL).active) AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
         AND (SELECT approximate = 0.1::float8 FROM gql.request(statement) AS q(v gql.property_scalar),
                  LATERAL gql.unpack_numeric_scalar(v)),
         'a hidden computed property is retried at the next reached occurrence';
@@ -5491,7 +5504,9 @@ BEGIN
     statement := 'MATCH ("row item":Reading) RETURN ' || repeat('1 + (', 96)
         || '(("row item")).metric' || repeat(')', 96) || ' = 138 AS hit';
     ASSERT (SELECT hit FROM gql.request(statement) AS q(hit boolean))
-        AND (SELECT count(*) = 2 AND bool_and(feature_id = 'PGGQL_DELIMITED_VARIABLE') FROM gql.flag(statement)),
+        AND (SELECT count(*) = 3
+                    AND count(*) FILTER (WHERE feature_id = 'GA04' AND character_position = 1) = 1
+                    AND count(*) FILTER (WHERE feature_id = 'PGGQL_DELIMITED_VARIABLE') = 2 FROM gql.flag(statement)),
         'double-quoted property sources still resolve beyond the direct SQL nesting limit';
     statement := $gql$
         MATCH ("row item":Reading)
@@ -5645,7 +5660,8 @@ BEGIN
     $gql$;
     ASSERT (SELECT eq_hit AND lt_hit AND when_hit AND selector_hit FROM gql.request(statement)
             AS q(eq_hit boolean, lt_hit boolean, when_hit boolean, selector_hit boolean))
-        AND NOT EXISTS (SELECT FROM gql.flag(statement)),
+        AND ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement))
+            = ARRAY['GA04@' || strpos(statement,'MATCH')],
         'untyped extrema take their reference comparison context and still eliminate NULLs';
     ASSERT (SELECT s.exact = 14 AND scale(s.exact) = 1000 FROM gql.request(
         'MATCH (n:Reading) RETURN n.metric / 3 AS quotient')
@@ -5732,6 +5748,7 @@ BEGIN
         dynamic_factor constant text := 'COALESCE(n.missing, $int_floor)';
         compiled_factor constant text := 'COALESCE(' ||
             repeat('CASE WHEN EXISTS { (:Absent) } THEN n.metric END, ', 520) || '$int_floor)';
+        expected_flags text[];
     BEGIN
         ASSERT (SELECT s.whole = 7 AND w.exact::text = '2147483648' AND f.exact::text = '7.250'
                 FROM gql.request('MATCH (n:Reading)
@@ -5750,12 +5767,14 @@ BEGIN
             'MATCH (n:Reading) RETURN -COALESCE(n.missing, -2147483648.00) AS v')
             AS q(v gql.property_scalar), LATERAL gql.unpack_numeric_scalar(v) s),
             'direct SQL does not apply request candidate selection';
-        FOREACH statement IN ARRAY ARRAY[
-            'MATCH (n:Reading) RETURN -' || dynamic_factor || ' AS v',
-            'MATCH (n:Reading) RETURN -COALESCE(n.missing, $big_floor) AS v',
-            'MATCH (n:Reading) RETURN 1 + -' || compiled_factor || ' AS v'
-        ] LOOP
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(statement));
+        -- Entering EXISTS is outside the root-heading diagnostic guard.
+        FOR statement, expected_flags IN VALUES
+            ('MATCH (n:Reading) RETURN -' || dynamic_factor || ' AS v', ARRAY['GA04@1']),
+            ('MATCH (n:Reading) RETURN -COALESCE(n.missing, $big_floor) AS v', ARRAY['GA04@1']),
+            ('MATCH (n:Reading) RETURN 1 + -' || compiled_factor || ' AS v', ARRAY[]::text[])
+        LOOP
+            ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement))
+                = expected_flags,statement;
             BEGIN
                 PERFORM FROM gql.request(statement, exact_args) AS q(v gql.property_scalar);
                 RAISE EXCEPTION 'a request widened a cured dynamic exact factor';
@@ -5780,21 +5799,23 @@ BEGIN
         compiled_factor constant text := 'COALESCE(' ||
             repeat('CASE WHEN EXISTS { (:Absent) } THEN n.metric END, ', 520) || '$max_scale)';
         expected text;
+        expected_flags text[];
     BEGIN
-        FOR statement, expected IN VALUES
-            ('COALESCE(n.missing, $whole_number) + 1', '8'),
-            ('COALESCE(n.missing, $large_number) - 1', '2147483647'),
-            ('COALESCE(n.missing, $outside_bigint) + 1', '9223372036854775809.00'),
-            ('COALESCE(n.missing, $fraction) + 1', '2.250'),
-            ('COALESCE(n.missing, $max_scale) * $tenth', '0.7'),
-            ('$tenth * ' || compiled_factor, '0.7'),
+        FOR statement, expected, expected_flags IN VALUES
+            ('COALESCE(n.missing, $whole_number) + 1', '8', ARRAY['GA04@1']),
+            ('COALESCE(n.missing, $large_number) - 1', '2147483647', ARRAY['GA04@1']),
+            ('COALESCE(n.missing, $outside_bigint) + 1', '9223372036854775809.00', ARRAY['GA04@1']),
+            ('COALESCE(n.missing, $fraction) + 1', '2.250', ARRAY['GA04@1']),
+            ('COALESCE(n.missing, $max_scale) * $tenth', '0.7', ARRAY['GA04@1']),
+            ('$tenth * ' || compiled_factor, '0.7', ARRAY[]::text[]),
             -- Only the initial dynamic operand selects INTEGER.
             -- §20.21 SR 1 preserves each static parameter's scale.
-            (compiled_factor || ' * $unity', '7.0'),
-            (compiled_factor || ' * $unity * $tenth', '0.70')
+            (compiled_factor || ' * $unity', '7.0', ARRAY[]::text[]),
+            (compiled_factor || ' * $unity * $tenth', '0.70', ARRAY[]::text[])
         LOOP
             statement := 'MATCH (n:Reading) RETURN ' || statement || ' AS v';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(statement));
+            ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement))
+                = expected_flags,statement;
             ASSERT ARRAY(SELECT s.exact::text
                 FROM gql.request(statement, exact_args) AS q(v gql.property_scalar),
                 LATERAL gql.unpack_numeric_scalar(v) s) = ARRAY[expected], statement;
@@ -5946,8 +5967,8 @@ BEGIN
             ' } AS hit') AS q(hit boolean)),
         'a structural existence probe stops at its first complete packed candidate';
     statement := 'MATCH (n) ORDER BY COALESCE(n, n) DESC RETURN n';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement)),
-        'a compound input sort key does not require the terminal sort feature';
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1'],
+        'a named heading with a compound input key requires only record-table mixing';
     ASSERT ARRAY(SELECT (n).id FROM gql.request(statement) AS q(n gql.typed_node_value))
         = ARRAY[second_node, first_node], 'an input sort can order conditional node references';
     DECLARE
@@ -6029,7 +6050,8 @@ BEGIN
         SELECT 'MATCH (n) ORDER BY ' || string_agg(i::text, ', ' ORDER BY i)
         INTO prefix FROM generate_series(1, 5100) AS i;
         statement := prefix || ', MAX(n) DESC RETURN n';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(statement)), statement;
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement))
+            = ARRAY['GA04@1'],statement;
         ASSERT ARRAY(SELECT (n).id FROM gql.request(statement) AS q(n gql.typed_node_value))
             = ARRAY[second_node, first_node], 'the 5101st key orders a fixed MATCH beyond the legacy argument limit';
         ASSERT (SELECT (n).id = second_node FROM gql.request(prefix ||
@@ -6082,8 +6104,8 @@ BEGIN
         'MATCH (n) RETURN EXISTS { ORDER BY AVG(NULLIF(1,1)) LIMIT 0 MATCH (m) RETURN m } AS hit')
         AS q(hit boolean)), 'an initial unit sort warns per invocation even when its page is empty';
     statement := 'MATCH (n) ORDER BY MIN(n).Val RETURN n';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement)),
-        'property access on a unit reference extremum needs no optional input sort feature';
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1'],
+        'a named heading with an extremum input key requires only record-table mixing';
     ASSERT ARRAY(SELECT (n).id FROM gql.request(statement) AS q(n gql.typed_node_value))
         = ARRAY[second_node, first_node], 'an input sort orders by the selected reference property';
     ASSERT (SELECT hit FROM gql.request($gql$
@@ -6096,8 +6118,11 @@ BEGIN
     statement := $gql$
         MATCH ("local\u0020item") ORDER BY "local item" DESC, `local item` ASC RETURN "local item"
     $gql$;
-    ASSERT (SELECT count(*) = 4 AND bool_and(feature_id = 'PGGQL_DELIMITED_VARIABLE')
-            FROM gql.flag(statement)), 'a quoted input binding needs no terminal sort feature';
+    ASSERT (SELECT count(*) = 5
+                AND count(*) FILTER (WHERE feature_id = 'GA04'
+                    AND character_position = strpos(statement,'MATCH')) = 1
+                AND count(*) FILTER (WHERE feature_id = 'PGGQL_DELIMITED_VARIABLE') = 4
+            FROM gql.flag(statement)), 'a quoted named input retains heading and variable diagnostics';
     ASSERT ARRAY(SELECT (n).id FROM gql.request(statement) AS q(n gql.typed_node_value))
         = ARRAY[second_node, first_node], 'request input sort uses the decoded binding name';
     ASSERT ARRAY(SELECT (n).id FROM gql.query(g, statement) AS q(n gql.typed_node_value))
@@ -6289,8 +6314,8 @@ BEGIN
     statement := format('MATCH (n:(%s(Absent & Reading) | Absent%s | Reading) & !Absent) RETURN TRUE AS hit',
         repeat('(', 1024), repeat(')', 1024));
     ASSERT (SELECT count(*) = 1 AND bool_and(hit) FROM gql.request(statement) AS q(hit boolean))
-        AND NOT EXISTS (SELECT FROM gql.flag(statement)),
-        'redundant label parentheses preserve real outer groups and do not require a feature';
+        AND ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1'],
+        'redundant label parentheses preserve outer groups and add no diagnostic to the named heading';
     BEGIN
         PERFORM FROM gql.query(g, statement) AS q(hit boolean);
         RAISE EXCEPTION 'a direct query no longer applies its original label nesting limit';
@@ -6308,12 +6333,14 @@ BEGIN
         RETURN CASE %1$s"r"%2$s.missing WHEN IS NULL THEN TRUE ELSE FALSE END AS hit',
         repeat('(', 1024), repeat(')', 1024));
     ASSERT (SELECT hit FROM gql.request(statement) AS q(hit boolean))
-        AND (SELECT count(*) = 2 AND bool_and(feature_id = 'PGGQL_DELIMITED_VARIABLE') FROM gql.flag(statement)),
+        AND (SELECT count(*) = 3
+                    AND count(*) FILTER (WHERE feature_id = 'GA04' AND character_position = 1) = 1
+                    AND count(*) FILTER (WHERE feature_id = 'PGGQL_DELIMITED_VARIABLE') = 2 FROM gql.flag(statement)),
         'deep grouping preserves WHERE truth tests and the quoted CASE property source';
     statement := 'MATCH (n) WHERE ' || repeat('n.active AND ', 32000)
         || 'n.Val = 42 RETURN TRUE AS hit';
     ASSERT (SELECT count(*) = 1 AND bool_and(hit) FROM gql.request(statement) AS q(hit boolean))
-        AND NOT EXISTS (SELECT FROM gql.flag(statement)),
+        AND ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1'],
         'a wide dynamic conjunction reaches its final comparison';
     ASSERT NOT EXISTS (SELECT FROM gql.request(replace(statement, 'Val = 42', 'Val = 43'))
         AS q(hit boolean)), 'the final comparison can reject the candidate';
@@ -6334,8 +6361,8 @@ BEGIN
         statement := 'MATCH (n:Reading) WHERE (' || prefix || 'n.missing' || suffix
             || ') IS UNKNOWN RETURN TRUE AS hit';
         ASSERT (SELECT hit FROM gql.request(statement) AS q(hit boolean))
-            AND NOT EXISTS (SELECT FROM gql.flag(statement)),
-            'alternating nested Boolean operators preserve UNKNOWN without an extension';
+            AND ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1'],
+            'alternating Boolean operators preserve UNKNOWN with only the named-heading diagnostic';
         statement := 'RETURN EXISTS { (n:Reading WHERE ' || prefix || 'n.active OR n.Val'
             || suffix || ') } AS hit';
         ASSERT (SELECT hit FROM gql.request(statement) AS q(hit boolean)),
@@ -6353,7 +6380,7 @@ BEGIN
         || repeat('(n.active AND m.active) OR ', 64000)
         || 'NOT m.active RETURN TRUE AS hit';
     ASSERT (SELECT hit FROM gql.request(statement) AS q(hit boolean))
-        AND NOT EXISTS (SELECT FROM gql.flag(statement)),
+        AND ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1'],
         'a wide mixed predicate reads both bindings and reaches its final negated disjunct';
     ASSERT NOT EXISTS (SELECT FROM gql.request(replace(statement, 'NOT m.active', 'm.active'))
         AS q(hit boolean)), 'the wide mixed predicate can reject the candidate';
@@ -6430,7 +6457,7 @@ BEGIN
         'compiled simple CASE retains its selector across tests and treats framed strings exactly';
     statement := 'MATCH (n:Reading) WHERE COALESCE(' || repeat('n.missing,', 2048) ||
         'n.active) RETURN TRUE AS hit';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
         AND (SELECT hit FROM gql.request(statement) AS q(hit boolean)),
         'a single COALESCE reaches its last argument without a shared scalar term limit';
     BEGIN
@@ -6449,7 +6476,7 @@ BEGIN
     statement := 'MATCH (n:Reading) WHERE CASE n.val WHEN ' ||
         repeat('NULL,''wrong'',', 512) ||
         $gql$'a\u0000b', n.Val THEN n.active ELSE n.Val END RETURN TRUE AS hit$gql$;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
         AND (SELECT hit FROM gql.request(statement) AS q(hit boolean)),
         'flat simple CASE alternatives skip unknowns and stop before a later error';
     ASSERT (SELECT hit FROM gql.request('OPTIONAL MATCH (n:Reading WHERE CASE n.active WHEN ' ||
@@ -6503,7 +6530,7 @@ BEGIN
                 'COALESCE(n, NULL).weight, -COALESCE(n, NULL).active)'
         ] LOOP
             statement := 'MATCH (n:Reading) RETURN ' || expr || ' AS v ORDER BY v';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+            ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
                 AND (SELECT exact IS NULL AND approximate = 0.1::float8
                      FROM gql.request(statement) AS q(v gql.property_scalar),
                           LATERAL gql.unpack_numeric_scalar(v)),
@@ -6536,7 +6563,7 @@ BEGIN
     BEGIN
         statement := from_edges || 'RETURN COALESCE(' || args ||
             '(CASE e WHEN e THEN e END).cost, -COALESCE(n, NULL).active) AS v ORDER BY v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
             AND (SELECT float8send(approximate) = decode('8000000000000000', 'hex')
                  FROM gql.request(statement) AS q(v gql.property_scalar),
                       LATERAL gql.unpack_numeric_scalar(v)),
@@ -6858,7 +6885,7 @@ BEGIN
         'computed arguments still use the compact scalar evaluator';
     statement := 'MATCH (n:Reading) RETURN COUNT(DISTINCT CASE n.Val WHEN ' ||
         repeat('0,1,', 512) || '42 THEN TRUE ELSE NULL END) AS hits ORDER BY hits';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
         AND (SELECT hits = 1 FROM gql.request(statement) AS q(hits bigint)),
         'COUNT DISTINCT evaluates a late simple WHEN comparand before projected-name ordering';
     BEGIN
@@ -6872,17 +6899,17 @@ BEGIN
         'a wide SUM operand retains the common exact scale of unreached arms';
     statement := 'MATCH (n:Reading) RETURN SUM(CASE ' ||
         repeat('WHEN n.Val < 0 THEN 1 WHEN n.Val = 3 THEN 2 ', 512) || 'ELSE 7 END) + 1 AS total';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'the enclosing arithmetic can use an independently compiled aggregate operand';
     statement := 'MATCH (n:Reading) RETURN SUM(7) + CASE n.Val WHEN ' ||
         repeat('0,1,', 512) || '42 THEN 1 ELSE 9 END AS total ORDER BY total';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'a wide simple CASE beside a set function retains its selector and result type';
     statement := 'MATCH (n:Reading) RETURN CASE SUM(42) WHEN ' ||
         repeat('0,1,', 512) || 'n.Val, NULLIF(1/(n.Val-42),0) THEN 8 ELSE 0 END AS total ORDER BY total';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'compiled WHEN alternatives take the first match against the aggregate selector';
     BEGIN
@@ -6895,7 +6922,7 @@ BEGIN
     statement := 'MATCH (n:Reading) RETURN CASE ' ||
         repeat('WHEN SUM(2) = 1 THEN 0 WHEN n.Val = 3 THEN 4 ', 512) ||
         'WHEN SUM(2) = 2 THEN 8 WHEN COUNT(1/(n.Val-42)) = 0 THEN 9 ELSE 0 END AS total ORDER BY total';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'wide searched CASE evaluates set functions only in reached WHEN conditions';
     BEGIN
@@ -6909,7 +6936,7 @@ BEGIN
     statement := 'MATCH (n:Reading)-[e:LINK]->() RETURN CASE ' ||
         repeat('WHEN COUNT(DISTINCT n) = 0 THEN 0 WHEN n.Val = 3 THEN 4 ', 512) ||
         'WHEN COUNT(e) = 1 THEN 8 ELSE 0 END AS total ORDER BY total';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'wide searched CASE counts matched nodes and edges without hydrating them';
     statement := 'MATCH (n:Reading)-[e:LINK]->(m) RETURN CASE ' ||
@@ -6917,7 +6944,7 @@ BEGIN
             'WHEN COUNT(COALESCE(e,NULL)) = 0 THEN 4 ', 512) ||
         'WHEN COUNT(DISTINCT CASE n WHEN m THEN NULL WHEN n THEN NULLIF(n,m) END) = 1 ' ||
         'THEN 8 ELSE 0 END AS total';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'wide searched CASE counts the selected identity and compares element-valued arms';
     BEGIN
@@ -7614,7 +7641,7 @@ BEGIN
     SET LOCAL pg_gql.legacy_vertical_subexpressions = off;
     statement := 'MATCH (n:Reading) RETURN COUNT(COALESCE(' ||
         repeat('NULLIF(n.Val,n.Val),', 512) || 'n.Val,1/(n.Val-42))) AS hits';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(statement))
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
         AND (SELECT hits = 1 FROM gql.request(statement) AS q(hits bigint)),
         'a wide COUNT operand skips the division after a non-null result';
     BEGIN
@@ -8394,7 +8421,8 @@ BEGIN
                            ('(n.Val || n.missing) IS NULL'),
                            ('(n.missing || n.Val) IS NULL')) AS operands(operand)
     LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(statement)), statement;
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement))
+            = ARRAY['GA04@1'],statement;
         BEGIN
             PERFORM FROM gql.request(statement) AS q(hit boolean);
             RAISE EXCEPTION 'a request suppressed a dynamic string type error: %', statement;
@@ -8466,8 +8494,10 @@ BEGIN
     EXCEPTION WHEN program_limit_exceeded THEN NULL;
     END;
     statement := format('MATCH (n:(%s | Reading | %%)) RETURN TRUE AS hit', label_alternatives);
-    ASSERT (SELECT character_position = strpos(statement, '%') FROM gql.flag(statement)
-        WHERE feature_id = 'G074'), 'long filters preserve the wildcard feature position';
+    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)
+                 ORDER BY character_position,feature_id)
+        = ARRAY['GA04@1', 'G074@' || strpos(statement,'%')],
+        'long named filters retain both heading and wildcard feature positions';
     statement := '/*' || repeat('x', 4093) || chr(128640) || '表*/ MATCH (:'
         || repeat('%|', 8191) || '%) RETURN TRUE AS hit;';
     ASSERT (SELECT array_agg(character_position ORDER BY character_position)
@@ -11378,32 +11408,33 @@ RETURN @'a\nb''c' AS s1, // inline comment
     ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
             FROM gql.flag('MATCH (a:Person)(b:Person) RETURN a AS a, b AS b'))
            = ARRAY['G046'];
-    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id) = ARRAY['G043', 'G045', 'GA04']
+                AND array_agg(character_position) FILTER (WHERE feature_id = 'GA04') = ARRAY[1]
             FROM gql.flag(
                 'MATCH (a)~[e1]~(b)<~[e2]~(c)~[e3]~>(d), ' ||
                 '(a)~(b)<~(c)~>(d) RETURN a AS a'
-            )) = ARRAY['G043', 'G045'];
-    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
-            FROM gql.flag('MATCH (a)-[:KNOWS]->(b) |+| (a)-[:LIKES]->(b) RETURN a AS a, b AS b'))
-           = ARRAY['G030'];
-    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
-            FROM gql.flag('MATCH (a)-[:KNOWS]->(c)-[:KNOWS]->(b) |+| (a)-[:LIKES]->(b) RETURN a AS a, b AS b'))
-           = ARRAY['G030', 'G031'];
-    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
-            FROM gql.flag('MATCH (a)-[:KNOWS]->(b) | (a)-[:LIKES]->(b) RETURN a AS a, b AS b'))
-           = ARRAY['G032'];
-    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
-            FROM gql.flag('MATCH (a)-[:KNOWS]->(c)-[:KNOWS]->(b) | (a)-[:LIKES]->(b) RETURN a AS a, b AS b'))
-           = ARRAY['G032', 'G033'];
-    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
-            FROM gql.flag('MATCH (a)-/KNOWS/->(b) RETURN a AS a, b AS b'))
-           = ARRAY['G080'];
-    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
-            FROM gql.flag('MATCH (a)-/<KNOWS/-(b) RETURN a AS a, b AS b'))
-           = ARRAY['G080', 'G082'];
-    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id)
-            FROM gql.flag('MATCH (a)-/-KNOWS/->(b) RETURN a AS a, b AS b'))
-           = ARRAY['G080', 'G082'];
+            ));
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id) = ARRAY['G030', 'GA04']
+                AND array_agg(character_position) FILTER (WHERE feature_id = 'GA04') = ARRAY[1]
+            FROM gql.flag('MATCH (a)-[:KNOWS]->(b) |+| (a)-[:LIKES]->(b) RETURN a AS a, b AS b'));
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id) = ARRAY['G030', 'G031', 'GA04']
+                AND array_agg(character_position) FILTER (WHERE feature_id = 'GA04') = ARRAY[1]
+            FROM gql.flag('MATCH (a)-[:KNOWS]->(c)-[:KNOWS]->(b) |+| (a)-[:LIKES]->(b) RETURN a AS a, b AS b'));
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id) = ARRAY['G032', 'GA04']
+                AND array_agg(character_position) FILTER (WHERE feature_id = 'GA04') = ARRAY[1]
+            FROM gql.flag('MATCH (a)-[:KNOWS]->(b) | (a)-[:LIKES]->(b) RETURN a AS a, b AS b'));
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id) = ARRAY['G032', 'G033', 'GA04']
+                AND array_agg(character_position) FILTER (WHERE feature_id = 'GA04') = ARRAY[1]
+            FROM gql.flag('MATCH (a)-[:KNOWS]->(c)-[:KNOWS]->(b) | (a)-[:LIKES]->(b) RETURN a AS a, b AS b'));
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id) = ARRAY['G080', 'GA04']
+                AND array_agg(character_position) FILTER (WHERE feature_id = 'GA04') = ARRAY[1]
+            FROM gql.flag('MATCH (a)-/KNOWS/->(b) RETURN a AS a, b AS b'));
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id) = ARRAY['G080', 'G082', 'GA04']
+                AND array_agg(character_position) FILTER (WHERE feature_id = 'GA04') = ARRAY[1]
+            FROM gql.flag('MATCH (a)-/<KNOWS/-(b) RETURN a AS a, b AS b'));
+    ASSERT (SELECT array_agg(DISTINCT feature_id ORDER BY feature_id) = ARRAY['G080', 'G082', 'GA04']
+                AND array_agg(character_position) FILTER (WHERE feature_id = 'GA04') = ARRAY[1]
+            FROM gql.flag('MATCH (a)-/-KNOWS/->(b) RETURN a AS a, b AS b'));
 
     -- G046 execution: adjacent vertex patterns bind the same graph vertex
     ASSERT (SELECT a_name = '"Alice"'::jsonb AND b_name = '"Alice"'::jsonb AND same_id

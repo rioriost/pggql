@@ -11,6 +11,67 @@ SET search_path = pg_catalog, gql;
 SET pg_gql.allow_double_minus_comments = on;
 SET pg_gql.allow_long_identifiers = on;
 
+-- §§16.3 SR20 and 22.13 CR1. Root fixed MATCH compares complete
+-- implicit headings, even without a graph or a reached candidate.
+BEGIN;
+CREATE ROLE flag_match_reader;
+GRANT USAGE ON SCHEMA gql TO flag_match_reader;
+SET LOCAL ROLE flag_match_reader;
+DO $match_heading_flags$
+DECLARE
+    c record;
+    q text;
+    graph_name text;
+    observed integer[];
+BEGIN
+    FOR c IN SELECT * FROM (VALUES
+        ('MATCH (n) RETURN TRUE AS v', ARRAY[1]),
+        ('MATCH (n:Missing) RETURN TRUE AS v', ARRAY[1]),
+        ('/* 時 */ MATCH (n) RETURN TRUE AS v', ARRAY[9]),
+        ('MATCH () RETURN TRUE AS v', ARRAY[]::integer[]),
+        ('MATCH () MATCH () RETURN TRUE AS v', ARRAY[]::integer[]),
+        ('MATCH (n) MATCH (n) RETURN TRUE AS v', ARRAY[1]),
+        ('MATCH (a),(b) MATCH (b),(a) RETURN TRUE AS v', ARRAY[1]),
+        ('MATCH (n) MATCH (m) RETURN TRUE AS v', ARRAY[1,11]),
+        ('MATCH (n) MATCH () RETURN TRUE AS v', ARRAY[1,11]),
+        ('MATCH () MATCH (n) RETURN TRUE AS v', ARRAY[10]),
+        ('MATCH (n) RETURN 1=TRUE AS v', ARRAY[1,19])
+    ) t(source,expected) LOOP
+        observed := ARRAY(SELECT character_position FROM gql.flag(c.source)
+                          WHERE feature_id='GA04' ORDER BY character_position);
+        ASSERT observed=c.expected,format('%s -> %s',c.source,observed);
+        FOREACH graph_name IN ARRAY ARRAY[NULL::text,'','missing_flag_match_graph'] LOOP
+            observed := ARRAY(SELECT character_position FROM gql.flag(c.source,graph_name)
+                              WHERE feature_id='GA04' ORDER BY character_position);
+            ASSERT observed=c.expected,format('%s -> %s',c.source,observed);
+        END LOOP;
+    END LOOP;
+    -- Other input/scope constructors are not diagnosed by this bounded
+    -- check. Their existing feature flags and comparison sites remain.
+    FOREACH q IN ARRAY ARRAY[
+        'OPTIONAL MATCH (n) RETURN TRUE AS v',
+        'MATCH (n) OPTIONAL MATCH (m) RETURN TRUE AS v',
+        'MATCH (n) RETURN TRUE AS v UNION ALL MATCH (m) RETURN TRUE AS v',
+        'MATCH (n) RETURN n NEXT MATCH (n) RETURN TRUE AS v',
+        'LET x=1 MATCH (n) RETURN TRUE AS v',
+        'MATCH (n) LET x=1 RETURN TRUE AS v',
+        'FOR x IN [1] MATCH (n) RETURN TRUE AS v',
+        'MATCH (n) YIELD n RETURN TRUE AS v',
+        'USE missing_flag_match_graph MATCH (n) RETURN TRUE AS v',
+        'RETURN EXISTS { MATCH (n) RETURN TRUE AS v } AS v',
+        'MATCH (n) RETURN EXISTS { MATCH (m) RETURN TRUE AS v } AS v',
+        'MATCH (n) RETURN VALUE { RETURN TRUE AS v } AS v',
+        'MATCH (n) RETURN TABLE { RETURN TRUE AS v } AS v',
+        'MATCH (n)-[n]->() RETURN TRUE AS v',
+        'MATCH (n) MATCH ()-[n]->() RETURN TRUE AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'missing_flag_match_graph')
+                           WHERE feature_id='GA04'),q;
+    END LOOP;
+END $match_heading_flags$;
+ROLLBACK;
+
 -- Static witnesses for the 228 optional IDs in the 2024 feature catalog.
 -- A witness pins the first relevant character, not execution semantics.
 -- Other features may occur in the same statement. The controls below
@@ -297,7 +358,8 @@ END $flags$;
 
 -- §20.7 SR 5, §22.18 SR 2 and 9. Check the declared result even when a
 -- branch can never be reached. CASE operand types and NULLIF's second
--- argument are not result types. An open graph property needs no new flag.
+-- argument are not result types. Open properties add no result-type flag;
+-- named root MATCH below separately requires the heading extension.
 DO $case_type_flags$
 DECLARE
     item record;
@@ -335,14 +397,20 @@ BEGIN
         'RETURN CASE WHEN TRUE THEN NULL ELSE 1 END AS v',
         'RETURN CASE WHEN TRUE THEN 1 ELSE NULL END AS v',
         'RETURN COALESCE(NULL, 1, 2e0) AS v',
-        'RETURN NULLIF(1, 2) AS v',
+        'RETURN NULLIF(1, 2) AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+    END LOOP;
+    -- Extension controls, not minimum-conformance witnesses: {} joins
+    -- the implicit {n} heading. Keep the absence of GV65/GV67 observable.
+    FOREACH q IN ARRAY ARRAY[
         'MATCH (n:N) RETURN CASE WHEN n.b THEN n.i ELSE n.s END AS v',
         'MATCH (n:N) RETURN CASE WHEN n.b THEN 1 WHEN FALSE THEN n.i ELSE ''text'' END AS v',
         'MATCH (n:N) RETURN COALESCE(n.i, n.s) AS v',
         'MATCH (n:N) RETURN CASE WHEN n.b THEN n.i+1 ELSE UPPER(n.s) END AS v',
         'MATCH (n:N) RETURN COALESCE(n.i+1, UPPER(''str'')) AS v'
     ] LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
     END LOOP;
     -- The flagger inlines LET, without applying its declared conversion.
     -- A reference to a LET result needs its own declared-type analysis.
@@ -457,7 +525,8 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'choice_flags')),q;
     ASSERT (SELECT v=1 FROM gql.request(q) t(v numeric)),q;
     q := 'MATCH (n:Choice) RETURN CASE WHEN FALSE THEN TRUE ELSE UPPER(LEFT(n.word,1)) END AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'choice_flags')),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags'))=ARRAY['GA04@1'],q;
 END $computed_choice_type_flags$;
 ROLLBACK;
 
@@ -583,18 +652,19 @@ DECLARE
     flags text[];
 BEGIN
     FOR sample IN SELECT * FROM (VALUES
-        ('-[]-', ''), ('<-[]-', ''), ('-[]->', ''),
-        ('<-[]->', 'G043@10'), ('~[]~', 'G043@10'),
-        ('<~[]~', 'G043@10'), ('~[]~>', 'G043@10'),
-        ('-', 'G044@10'), ('<-', 'G044@10'), ('->', 'G044@10'),
-        ('<->', 'G045@10'), ('~', 'G045@10'), ('<~', 'G045@10'), ('~>', 'G045@10'),
-        ('-/L/-', 'G080@10'), ('<-/L/-', 'G080@10'), ('-/L/->', 'G080@10'),
-        ('<-/L/->', 'G039@10'), ('~/L/~', 'G039@10'), ('<~/L/~', 'G039@10'),
-        ('~/L/~>', 'G039@10'), ('-/L|+|M/->', 'G080@10'),
-        ('-/<L/-', 'G080@10 G082@12'), ('-/L>/-', 'G080@10 G082@13'),
-        ('-/-L/-', 'G080@10 G082@12'), ('-/<L>/-', 'G080@10 G081@12'),
-        ('-/~L/-', 'G080@10 G081@12'), ('-/<~L/-', 'G080@10 G081@12'),
-        ('-/~L>/-', 'G080@10 G081@12'), ('-[]->?', 'G037@15')
+        ('-[]-', 'GA04@1'), ('<-[]-', 'GA04@1'), ('-[]->', 'GA04@1'),
+        ('<-[]->', 'G043@10 GA04@1'), ('~[]~', 'G043@10 GA04@1'),
+        ('<~[]~', 'G043@10 GA04@1'), ('~[]~>', 'G043@10 GA04@1'),
+        ('-', 'G044@10 GA04@1'), ('<-', 'G044@10 GA04@1'), ('->', 'G044@10 GA04@1'),
+        ('<->', 'G045@10 GA04@1'), ('~', 'G045@10 GA04@1'),
+        ('<~', 'G045@10 GA04@1'), ('~>', 'G045@10 GA04@1'),
+        ('-/L/-', 'G080@10 GA04@1'), ('<-/L/-', 'G080@10 GA04@1'), ('-/L/->', 'G080@10 GA04@1'),
+        ('<-/L/->', 'G039@10 GA04@1'), ('~/L/~', 'G039@10 GA04@1'), ('<~/L/~', 'G039@10 GA04@1'),
+        ('~/L/~>', 'G039@10 GA04@1'), ('-/L|+|M/->', 'G080@10 GA04@1'),
+        ('-/<L/-', 'G080@10 G082@12 GA04@1'), ('-/L>/-', 'G080@10 G082@13 GA04@1'),
+        ('-/-L/-', 'G080@10 G082@12 GA04@1'), ('-/<L>/-', 'G080@10 G081@12 GA04@1'),
+        ('-/~L/-', 'G080@10 G081@12 GA04@1'), ('-/<~L/-', 'G080@10 G081@12 GA04@1'),
+        ('-/~L>/-', 'G080@10 G081@12 GA04@1'), ('-[]->?', 'G037@15')
     ) AS examples(edge, expected) LOOP
         q := 'MATCH (a)' || sample.edge || '(b) RETURN a';
         flags := ARRAY(SELECT feature_id || '@' || character_position
@@ -603,7 +673,7 @@ BEGIN
     END LOOP;
     -- Cor. 1 moves |+| into the delimiter class. A juxtaposed separator is unnecessary.
     ASSERT ARRAY(SELECT feature_id || '@' || character_position
-                 FROM gql.flag('MATCH (a)-[:L]->(b)|+|(a)-[:T]->(b) RETURN a')) = ARRAY['G030@20'];
+                 FROM gql.flag('MATCH (a)-[:L]->(b)|+|(a)-[:T]->(b) RETURN a')) = ARRAY['G030@20','GA04@1'];
     ASSERT ARRAY(SELECT feature_id FROM gql.flag('MATCH ()-/L|+|T/-() RETURN 1 AS n')) = ARRAY['G080'];
     ASSERT ARRAY(SELECT feature_id FROM gql.flag('INSERT ()~[:E]~()') ORDER BY 1) = ARRAY['GD01','GH02'];
     FOR sample IN SELECT * FROM (VALUES
@@ -705,7 +775,8 @@ BEGIN
         $q$RETURN @'\n'='\\n' AND $p+2*3=7 AS `_v`$q$, ARRAY[ROW('p',gql.pack_property_scalar(1))::gql.parameter]) AS t(ok boolean));
     ASSERT NOT EXISTS (SELECT FROM gql.flag(
         'MATCH (n:X&!Y|Z) RETURN EXISTS {(n)-[]->()} AS v'));
-    ASSERT ARRAY(SELECT feature_id FROM gql.flag('MATCH (n:%) RETURN n'))=ARRAY['G074'];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag('MATCH (n:%) RETURN n')
+                 ORDER BY feature_id)=ARRAY['G074@10','GA04@1'];
     FOREACH q IN ARRAY ARRAY['1²','1Ⅿ','0b2','0o8','0xG',$q$'\u00G0'$q$,$q$'\u０000'$q$] LOOP
         BEGIN
             PERFORM FROM gql.request('RETURN ' || q || ' AS v') AS t(v numeric);
@@ -718,6 +789,9 @@ DROP FUNCTION pg_temp.decimal_digits();
 
 -- §§16.17 SR1 and 22.14 CR1. The declared property domain depends on
 -- the initial graph, even if the query would produce no match.
+-- Plain named root MATCH controls below independently require heading
+-- GA04s; they are extension controls, not minimum witnesses. Preserve
+-- the separate comparison, ordering and extrema operand diagnostics.
 BEGIN;
 DO $flag_graph_order_types$
 DECLARE
@@ -727,33 +801,38 @@ DECLARE
     key_position integer;
     without_graph record;
     comparison record;
+    fixture record;
+    heading integer[];
 BEGIN
     PERFORM gql.request('CREATE GRAPH flag_order_open ANY');
     PERFORM gql.request('CREATE GRAPH flag_order_closed { (:FlagProbe {word STRING}) }');
     PERFORM set_config('pg_gql.typed_open_graphs','off',true);
     PERFORM gql.execute_ddl('CREATE GRAPH flag_order_legacy ANY');
 
-    FOREACH query IN ARRAY ARRAY[direct,
-        'MATCH (n:FlagProbe) ORDER BY (n.word) RETURN n',
-        'MATCH (n:FlagProbe)-[e:Arc]->(m) RETURN e.word AS sort_word ORDER BY sort_word',
-        'MATCH (n:FlagProbe) MATCH (m:FlagProbe)-[e:Arc]->(n) ORDER BY e.word RETURN m',
-        'OPTIONAL MATCH (n:FlagProbe)-[e:Arc]->(m) RETURN m.word AS sort_word ORDER BY sort_word'
-    ] LOOP
+    FOR fixture IN SELECT * FROM (VALUES
+        (direct, ARRAY[1]),
+        ('MATCH (n:FlagProbe) ORDER BY (n.word) RETURN n', ARRAY[1]),
+        ('MATCH (n:FlagProbe)-[e:Arc]->(m) RETURN e.word AS sort_word ORDER BY sort_word', ARRAY[1]),
+        ('MATCH (n:FlagProbe) MATCH (m:FlagProbe)-[e:Arc]->(n) ORDER BY e.word RETURN m', ARRAY[1,21]),
+        ('OPTIONAL MATCH (n:FlagProbe)-[e:Arc]->(m) RETURN m.word AS sort_word ORDER BY sort_word', ARRAY[]::integer[])
+    ) AS cases(statement,heading) LOOP
+        query := fixture.statement;
         key_position := strpos(query,'ORDER BY ') + length('ORDER BY ');
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(query)),query;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(query)) =
+            ARRAY(SELECT 'GA04@'||p FROM unnest(fixture.heading) AS positions(p)),query;
         ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04')
-            = ARRAY[key_position],query;
+            = ARRAY[key_position]||fixture.heading,query;
         ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_legacy') WHERE feature_id = 'GA04')
-            = ARRAY[key_position],query;
+            = ARRAY[key_position]||fixture.heading,query;
     END LOOP;
 
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(direct,'flag_order_closed'));
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(direct,NULL::text));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(direct,'flag_order_closed'))=ARRAY['GA04@1'];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(direct,NULL::text))=ARRAY['GA04@1'];
     ASSERT NOT EXISTS (SELECT FROM gql.flag(
         'USE flag_order_closed ' || direct,'flag_order_open') WHERE feature_id = 'GA04');
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(
         'MATCH (n:FlagProbe) RETURN n.word IS TRUE AS mark ORDER BY mark',
-        'flag_order_open') WHERE feature_id = 'GA04');
+        'flag_order_open') WHERE feature_id = 'GA04')=ARRAY[1];
 
     query := parent_match || 'RETURN EXISTS { MATCH (k:FlagProbe)
         ORDER BY k.word,e.word RETURN k } AS hit';
@@ -795,26 +874,32 @@ BEGIN
         key_position := strpos(query,'ORDER BY ') + length('ORDER BY ');
         SELECT array_agg(feature_id ORDER BY feature_id,character_position) AS features,
                array_agg(character_position ORDER BY feature_id,character_position) AS positions
-        INTO without_graph FROM gql.flag(query);
+        INTO without_graph FROM gql.flag(query) WHERE feature_id<>'GA04';
+        -- OPTIONAL is outside this bounded heading check; the other
+        -- fixtures introduce named root headings independently of ORDER BY.
+        heading := CASE WHEN query LIKE 'OPTIONAL %' THEN ARRAY[]::integer[] ELSE ARRAY[1] END;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query) WHERE feature_id='GA04')=heading,query;
         ASSERT EXISTS (SELECT FROM gql.flag(query) WHERE feature_id = 'GQ14'),query;
         ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04')
-            = ARRAY[key_position],query;
+            = ARRAY[key_position]||heading,query;
         ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_legacy') WHERE feature_id = 'GA04')
-            = ARRAY[key_position],query;
+            = ARRAY[key_position]||heading,query;
         ASSERT (SELECT array_agg(feature_id ORDER BY feature_id,character_position) = without_graph.features
                        AND array_agg(character_position ORDER BY feature_id,character_position) = without_graph.positions
                 FROM gql.flag(query,'flag_order_open') WHERE feature_id <> 'GA04'),query;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(query,'flag_order_closed') WHERE feature_id = 'GA04'),query;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(query,NULL::text) WHERE feature_id = 'GA04'),query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_closed') WHERE feature_id='GA04')=heading,query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,NULL::text) WHERE feature_id='GA04')=heading,query;
     END LOOP;
 
-    FOREACH query IN ARRAY ARRAY[
-        'MATCH (n:FlagProbe) RETURN n AS x ORDER BY CAST((x).word AS STRING)',
-        'MATCH (n:FlagProbe) RETURN DISTINCT n AS x ORDER BY n.word',
-        'MATCH (n:FlagProbe) RETURN RECORD {word:''ant''} AS n ORDER BY (n).word',
-        'USE flag_order_closed MATCH (n:FlagProbe) RETURN n AS x ORDER BY (x).word'
-    ] LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04'),query;
+    FOR fixture IN SELECT * FROM (VALUES
+        ('MATCH (n:FlagProbe) RETURN n AS x ORDER BY CAST((x).word AS STRING)', ARRAY[1]),
+        ('MATCH (n:FlagProbe) RETURN DISTINCT n AS x ORDER BY n.word', ARRAY[1]),
+        ('MATCH (n:FlagProbe) RETURN RECORD {word:''ant''} AS n ORDER BY (n).word', ARRAY[1]),
+        ('USE flag_order_closed MATCH (n:FlagProbe) RETURN n AS x ORDER BY (x).word', ARRAY[]::integer[])
+    ) AS cases(statement,heading) LOOP
+        query := fixture.statement;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id='GA04')
+            =fixture.heading,query;
     END LOOP;
 
     -- The sort compares Boolean keys. A comparison inside the key
@@ -829,11 +914,11 @@ BEGIN
         query := 'MATCH (n:FlagProbe) RETURN n AS x ORDER BY ' || comparison.key;
         key_position := strpos(query,comparison.token) + 1;
         ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04')
-            = ARRAY[key_position],query;
+            = ARRAY[key_position,1],query;
         ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_legacy') WHERE feature_id = 'GA04')
-            = ARRAY[key_position],query;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(query,'flag_order_closed') WHERE feature_id = 'GA04'),query;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(query) WHERE feature_id = 'GA04'),query;
+            = ARRAY[key_position,1],query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_closed') WHERE feature_id='GA04')=ARRAY[1],query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query) WHERE feature_id='GA04')=ARRAY[1],query;
     END LOOP;
 
     FOREACH query IN ARRAY ARRAY[
@@ -842,12 +927,12 @@ BEGIN
         'MATCH (n:FlagProbe) RETURN RECORD {word:''ant''} AS n ORDER BY (n).word < ''m''',
         'MATCH (n:FlagProbe) RETURN TRUE AS n ORDER BY n = TRUE'
     ] LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04'),query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id='GA04')=ARRAY[1],query;
     END LOOP;
 
     query := 'MATCH (n:FlagProbe) RETURN DISTINCT n AS x ORDER BY (x).word < ''m''';
     ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04')
-        = ARRAY[strpos(query,' < ') + 1],query;
+        = ARRAY[strpos(query,' < ') + 1,1],query;
 
     query := 'RETURN 1 AS x ORDER BY x = TRUE';
     ASSERT ARRAY(SELECT character_position FROM gql.flag(query) WHERE feature_id = 'GA04')
@@ -856,8 +941,8 @@ BEGIN
     -- MIN sees the input n, which is shadowed by a string in RETURN.
     query := 'MATCH (n:FlagProbe) RETURN ''ant'' AS n ORDER BY MIN(n.word < ''m'')';
     ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04')
-        = ARRAY[strpos(query,' < ') + 1],query;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(query,'flag_order_closed') WHERE feature_id = 'GA04'),query;
+        = ARRAY[strpos(query,' < ') + 1,1],query;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_closed') WHERE feature_id='GA04')=ARRAY[1],query;
 
     BEGIN
         PERFORM FROM gql.flag(direct,'');
@@ -889,8 +974,8 @@ BEGIN
             RETURN MIN(CHAR_LENGTH(n.word)) AS lo,MAX(CHAR_LENGTH(n.word)) AS hi,
                 COUNT(n.word) AS copies,CHAR_LENGTH(n.word) %s 2 AS hit
             ORDER BY lo DESC,hi',fixture.column1);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ordering_sites')),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'ordering_sites'))=ARRAY['GA04@1'],q;
         ASSERT (SELECT array_agg(lo ORDER BY ord)=ARRAY[3,2,1]
                 AND bool_and(hi=lo AND copies=1)
                 AND array_agg(hit ORDER BY ord)=fixture.column2
@@ -908,7 +993,7 @@ BEGIN
         SELECT array_agg(character_position ORDER BY character_position) INTO observed
         FROM gql.flag(q,'ordering_sites') WHERE feature_id='GA04';
         ASSERT observed = (SELECT array_agg(pos ORDER BY pos) FROM unnest(ARRAY[
-            strpos(q,'n.sort_first'),strpos(q,'n.sort_last'),strpos(q,'n.min_input'),
+            1,strpos(q,'n.sort_first'),strpos(q,'n.sort_last'),strpos(q,'n.min_input'),
             strpos(q,'n.max_input'),strpos(q,' <= ')+1]) t(pos)),format('%s emitted %s',q,observed);
     END LOOP;
     PERFORM gql.request('SESSION RESET GRAPH');
@@ -942,10 +1027,10 @@ BEGIN
         ] LOOP
             expected := ARRAY[strpos(q,'n.word ')+length('n.word ')];
             ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
-                WHERE feature_id='GA04') = expected,q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,NULL::text)),q;
+                WHERE feature_id='GA04') = expected||ARRAY[1],q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,closed_graph))=ARRAY['GA04@1'],q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,NULL::text))=ARRAY['GA04@1'],q;
         END LOOP;
     END LOOP;
 
@@ -953,9 +1038,9 @@ BEGIN
         q := source||'RETURN CASE n.word WHEN '||comparator||'''ant'' THEN TRUE ELSE FALSE END AS v';
         expected := ARRAY[strpos(q,'WHEN ')+length('WHEN ')];
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
-            WHERE feature_id='GA04') = expected,q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            WHERE feature_id='GA04') = expected||ARRAY[1],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,closed_graph))=ARRAY['GA04@1'],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
     END LOOP;
 
     -- One comparison is already known to be incompatible without a
@@ -965,11 +1050,11 @@ BEGIN
     expected := ARRAY[strpos(q,'= '),strpos(q,'<> ')];
     observed := ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
         WHERE feature_id='GA04' ORDER BY character_position);
-    ASSERT observed = expected,format('%s expected %s got %s',q,expected,observed);
+    ASSERT observed = ARRAY[1]||expected,format('%s expected %s got %s',q,ARRAY[1]||expected,observed);
     ASSERT ARRAY(SELECT character_position FROM gql.flag(q,closed_graph)
-        WHERE feature_id='GA04') = ARRAY[expected[2]],q;
+        WHERE feature_id='GA04') = ARRAY[expected[2],1],q;
     ASSERT ARRAY(SELECT character_position FROM gql.flag(q)
-        WHERE feature_id='GA04') = ARRAY[expected[2]],q;
+        WHERE feature_id='GA04') = ARRAY[expected[2],1],q;
 
     FOREACH q IN ARRAY ARRAY[
         'MATCH (n:FlagProbe WHERE n.word = ''ant'') RETURN TRUE AS v',
@@ -977,17 +1062,17 @@ BEGIN
     ] LOOP
         expected := ARRAY[strpos(q,'.word ')+length('.word ')];
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
-            WHERE feature_id='GA04') = expected,q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            WHERE feature_id='GA04') = expected||ARRAY[1],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,closed_graph))=ARRAY['GA04@1'],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
     END LOOP;
     q := source||$gql$RETURN CASE WHEN n.word = 'ant' THEN 'yes' ELSE 'no' END AS mark,
         n.word AS sort_word ORDER BY sort_word$gql$;
     expected := ARRAY[strpos(q,'= '),strpos(q,'ORDER BY ')+length('ORDER BY ')];
     ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
-        WHERE feature_id='GA04' ORDER BY character_position) = expected,q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        WHERE feature_id='GA04' ORDER BY character_position) = ARRAY[1]||expected,q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,closed_graph))=ARRAY['GA04@1'],q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
 
     q := 'USE flag_compare_closed '||source||'RETURN n.word = ''ant'' AS v';
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
@@ -1041,11 +1126,11 @@ BEGIN
         source||'RETURN n.word < n.word AS v'
     ] LOOP
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
-            WHERE feature_id='GA04') = ARRAY[strpos(q,'n.word ')+length('n.word ')],q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
+            WHERE feature_id='GA04') = ARRAY[strpos(q,'n.word ')+length('n.word '),1],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,closed_graph))=ARRAY['GA04@1'],q;
     END LOOP;
     q := source||'RETURN CAST(n.word AS STRING) = ''ant'' AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04')=ARRAY[1],q;
 
     -- §24.3. Comparisons introduced by the property specification or
     -- NULLIF do not acquire a flag from the equivalent written syntax.
@@ -1054,28 +1139,29 @@ BEGIN
         source||'RETURN NULLIF(n.word = ''ant'',FALSE) IS NULL AS v'
     ] LOOP
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
-            WHERE feature_id='GA04') = ARRAY[strpos(q,'= ')],q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph)),q;
+            WHERE feature_id='GA04') = ARRAY[strpos(q,'= '),1],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,closed_graph))=ARRAY['GA04@1'],q;
     END LOOP;
-    FOREACH q IN ARRAY ARRAY[
-        'MATCH (:FlagProbe {word:''ant''}) RETURN TRUE AS v',
-        'MATCH (n:FlagBool) RETURN NULLIF(n.word,TRUE) IS NULL AS v'
-    ] LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
-        ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
-    END LOOP;
-    FOREACH q IN ARRAY ARRAY[
-        'MATCH (:FlagProbe {word:TRUE}) RETURN TRUE AS v',
-        source||'RETURN NULLIF(n.word,TRUE) IS NULL AS v'
-    ] LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
+    q := 'MATCH (:FlagProbe {word:''ant''}) RETURN TRUE AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
+    ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
+    q := 'MATCH (n:FlagBool) RETURN NULLIF(n.word,TRUE) IS NULL AS v';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,open_graph))=ARRAY['GA04@1'],q;
+    ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
+    FOR q,expected IN VALUES
+        ('MATCH (:FlagProbe {word:TRUE}) RETURN TRUE AS v',ARRAY[]::integer[]),
+        (source||'RETURN NULLIF(n.word,TRUE) IS NULL AS v',ARRAY[1])
+    LOOP
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04')=expected,q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id<>'GA04'),q;
         BEGIN
             PERFORM FROM gql.request(q) t(v boolean);
             RAISE EXCEPTION 'implicit comparison accepted incompatible values: %',q;
         EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
         END;
         q := replace(q,':FlagProbe',':AbsentFlagProbe');
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04')=expected,q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id<>'GA04'),q;
         ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
     END LOOP;
 END $flag_graph_comparison_types$;
@@ -1118,32 +1204,32 @@ BEGIN
         q := fixture.statement;
         expected := ARRAY[strpos(q,fixture.marker)];
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
-            WHERE feature_id='GA04') = expected,q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph) WHERE feature_id='GA04'),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,NULL::text) WHERE feature_id='GA04'),q;
+            WHERE feature_id='GA04') = expected||ARRAY[1],q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,closed_graph) WHERE feature_id='GA04')=ARRAY[1],q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[1],q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,NULL::text) WHERE feature_id='GA04')=ARRAY[1],q;
         ASSERT ARRAY(SELECT v FROM gql.request(q) t(v boolean)) IS NOT DISTINCT FROM fixture.result,q;
     END LOOP;
 
-    FOREACH q IN ARRAY ARRAY[
-        source||'RETURN n.word = $arg AS v',
-        source||'RETURN ($arg) < n.word AS v',
-        'RETURN $arg = (NULL) AS v',
-        source||'RETURN n.word IS NULL AS v',
-        source||'RETURN CAST(n.word AS STRING) = (NULL) AS v',
-        'RETURN ''ant'' = NULL AS v',
-        'RETURN NULL = NULL AS v'
-    ] LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
+    FOR q,expected IN VALUES
+        (source||'RETURN n.word = $arg AS v',ARRAY[1]),
+        (source||'RETURN ($arg) < n.word AS v',ARRAY[1]),
+        ('RETURN $arg = (NULL) AS v',ARRAY[]::integer[]),
+        (source||'RETURN n.word IS NULL AS v',ARRAY[1]),
+        (source||'RETURN CAST(n.word AS STRING) = (NULL) AS v',ARRAY[1]),
+        ('RETURN ''ant'' = NULL AS v',ARRAY[]::integer[]),
+        ('RETURN NULL = NULL AS v',ARRAY[]::integer[])
+    LOOP
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04')=expected,q;
     END LOOP;
     q := source||'RETURN (CASE WHEN TRUE THEN 1 ELSE ''ant'' END) = NULL AS v';
     expected := ARRAY[strpos(q,'= ')];
-    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04') = expected,q;
-    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') = expected,q;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04') = expected||ARRAY[1],q;
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') = expected||ARRAY[1],q;
 
     -- §24.3. NULL in implicit comparisons adds no GA04 flag.
     q := source||'RETURN NULLIF(n.word,(NULL)) IS NOT NULL AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,open_graph))=ARRAY['GA04@1'],q;
     ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
     q := 'MATCH (:FlagProbe {word:NULL}) RETURN TRUE AS v';
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
@@ -1181,10 +1267,10 @@ BEGIN
     ) cases(query,operand) LOOP
         q := fixture.query;
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04') =
-            ARRAY[strpos(q,fixture.operand)],q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph) WHERE feature_id='GA04'),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,NULL::text) WHERE feature_id='GA04'),q;
+            ARRAY[strpos(q,fixture.operand),1],q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,closed_graph) WHERE feature_id='GA04')=ARRAY[1],q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[1],q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,NULL::text) WHERE feature_id='GA04')=ARRAY[1],q;
     END LOOP;
 
     q := source||'COUNT(*) AS c ORDER BY MAX((n.word))';
@@ -1197,14 +1283,15 @@ BEGIN
     ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04') =
         ARRAY[strpos(q,'CASE')],q;
 
-    FOREACH q IN ARRAY ARRAY[
-        source||'MIN(CAST(n.word AS STRING(12))) AS lo,MAX(''zebra'') AS hi',
-        source||'MIN(CAST((n.word) AS STRING(12))) AS lo,MAX((CAST(n.word AS STRING))) AS hi',
-        source||'MIN((LET w TYPED STRING = n.word IN w END)) AS lo',
-        source||'MAX(n.word IS TRUE) AS hi,COUNT(DISTINCT n.word) AS c',
-        'USE flag_extrema_closed '||source||'MIN((n.word)) AS lo,MAX((n.word)) AS hi'
-    ] LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id='GA04'),q;
+    FOR fixture IN SELECT * FROM (VALUES
+        (source||'MIN(CAST(n.word AS STRING(12))) AS lo,MAX(''zebra'') AS hi',ARRAY[1]),
+        (source||'MIN(CAST((n.word) AS STRING(12))) AS lo,MAX((CAST(n.word AS STRING))) AS hi',ARRAY[1]),
+        (source||'MIN((LET w TYPED STRING = n.word IN w END)) AS lo',ARRAY[1]),
+        (source||'MAX(n.word IS TRUE) AS hi,COUNT(DISTINCT n.word) AS c',ARRAY[1]),
+        ('USE flag_extrema_closed '||source||'MIN((n.word)) AS lo,MAX((n.word)) AS hi',ARRAY[]::integer[])
+    ) AS cases(statement,heading) LOOP
+        q := fixture.statement;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04')=fixture.heading,q;
     END LOOP;
 
     FOREACH label IN ARRAY ARRAY['FlagProbe','AbsentProbe'] LOOP
@@ -1214,9 +1301,9 @@ BEGIN
             q := format('MATCH (n:%1$s) RETURN MIN(ALL %2$s) AS lo,MAX(DISTINCT %2$s) AS hi GROUP BY ()',label,operand);
             ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph)
                 WHERE feature_id='GA04' ORDER BY character_position) =
-                ARRAY[strpos(q,'MIN(ALL ')+length('MIN(ALL '),strpos(q,'MAX(DISTINCT ')+length('MAX(DISTINCT ')],q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,closed_graph) WHERE feature_id='GA04'),q;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+                ARRAY[1,strpos(q,'MIN(ALL ')+length('MIN(ALL '),strpos(q,'MAX(DISTINCT ')+length('MAX(DISTINCT ')],q;
+            ASSERT ARRAY(SELECT character_position FROM gql.flag(q,closed_graph) WHERE feature_id='GA04')=ARRAY[1],q;
+            ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[1],q;
             SELECT convert_from((gql.unpack_property_scalar(v.lo)).utf8,'UTF8'),
                    convert_from((gql.unpack_property_scalar(v.hi)).utf8,'UTF8') INTO STRICT low_word,high_word
             FROM gql.request('USE '||open_graph||' '||q) v(lo gql.property_scalar,hi gql.property_scalar);
@@ -1268,12 +1355,12 @@ BEGIN
             q := source || CASE mode WHEN 'input'
                 THEN 'ORDER BY '||fixture.expr||' RETURN '||fixture.expr||' AS key_word'
                 ELSE 'RETURN '||fixture.expr||' AS key_word ORDER BY key_word' END;
-            expected := ARRAY[strpos(q,'ORDER BY ')+length('ORDER BY ')];
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+            expected := ARRAY[strpos(q,'ORDER BY ')+length('ORDER BY '),1];
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
             observed := ARRAY(SELECT character_position FROM gql.flag(q,'flag_property196')
                 WHERE feature_id='GA04');
             ASSERT observed = expected, format('%s expected %s got %s',q,expected,observed);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'flag_property_closed196')), q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_property_closed196'))=ARRAY['GA04@1'],q;
             SELECT array_agg(convert_from((gql.unpack_property_scalar(key_word)).utf8,'UTF8') ORDER BY pos)
             INTO words FROM ROWS FROM (gql.request(q) AS (key_word gql.property_scalar))
                 WITH ORDINALITY AS t(key_word,pos);
@@ -1291,31 +1378,32 @@ BEGIN
     INTO words FROM ROWS FROM (gql.request(q) AS (key_word gql.property_scalar)) WITH ORDINALITY AS t(key_word,pos);
     ASSERT words IS NOT DISTINCT FROM ARRAY['yak','zebra'],q;
 
-    FOREACH q IN ARRAY ARRAY[
-        source||'RETURN CAST((a).word AS STRING) AS key_word ORDER BY key_word',
-        source||'RETURN (COALESCE(a,$other)).word AS key_word ORDER BY key_word',
-        source||'RETURN LET x TYPED STRING = (a).word IN x END AS key_word ORDER BY key_word',
-        source||'RETURN LET x TYPED STRING = CASE WHEN TRUE THEN
-            (CASE WHEN a.choose IS TRUE THEN a ELSE b END).word END IN x END AS key_word ORDER BY key_word',
-        'USE flag_property_closed196 MATCH (a:First196) RETURN (a).word AS key_word ORDER BY key_word'
-    ] LOOP
+    FOR fixture IN SELECT * FROM (VALUES
+        (source||'RETURN CAST((a).word AS STRING) AS key_word ORDER BY key_word',ARRAY[1]),
+        (source||'RETURN (COALESCE(a,$other)).word AS key_word ORDER BY key_word',ARRAY[1]),
+        (source||'RETURN LET x TYPED STRING = (a).word IN x END AS key_word ORDER BY key_word',ARRAY[1]),
+        (source||'RETURN LET x TYPED STRING = CASE WHEN TRUE THEN
+            (CASE WHEN a.choose IS TRUE THEN a ELSE b END).word END IN x END AS key_word ORDER BY key_word',ARRAY[1]),
+        ('USE flag_property_closed196 MATCH (a:First196) RETURN (a).word AS key_word ORDER BY key_word',ARRAY[]::integer[])
+    ) AS cases(statement,heading) LOOP
+        q := fixture.statement;
         ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,'flag_property196')) =
             ARRAY(SELECT feature_id FROM gql.flag(q)),q;
-        ASSERT NOT EXISTS(SELECT FROM gql.flag(q,'flag_property196') WHERE feature_id='GA04'),q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,'flag_property196') WHERE feature_id='GA04')=fixture.heading,q;
     END LOOP;
     -- A folded LET with known heterogeneous arms has an unconditional
     -- GA04. The second key needs the open-graph argument.
     q := source||'RETURN LET v TYPED ANY<BOOL | STRING> =
         CASE WHEN TRUE THEN TRUE ELSE ''ant'' END IN v END AS mixed_key,
         (a).word AS key_word ORDER BY mixed_key,key_word';
-    expected := ARRAY[strpos(q,'ORDER BY ')+length('ORDER BY ')];
+    expected := ARRAY[strpos(q,'ORDER BY ')+length('ORDER BY '),1];
     ASSERT ARRAY(SELECT character_position FROM gql.flag(q)
         WHERE feature_id='GA04') = expected,q;
     ASSERT ARRAY(SELECT character_position FROM gql.flag(q,'flag_property_closed196')
         WHERE feature_id='GA04') = expected,q;
     ASSERT ARRAY(SELECT character_position FROM gql.flag(q,'flag_property196')
         WHERE feature_id='GA04' ORDER BY character_position) =
-        expected||ARRAY[strpos(q,',key_word')+1],q;
+        ARRAY[1,expected[1],strpos(q,',key_word')+1],q;
 
     PERFORM gql.request('SESSION RESET GRAPH');
 END $computed_property$;
@@ -1340,9 +1428,9 @@ BEGIN
         args := ARRAY[ROW('enabled',gql.pack_property_scalar(active))::gql.parameter];
         stmt := 'MATCH (n:OrderProbe197) WHERE n.keep IS TRUE AND $enabled IS TRUE
                  RETURN n.word AS word_key ORDER BY word_key';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt));
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(stmt))=ARRAY['GA04@1'],stmt;
         ASSERT ARRAY(SELECT character_position FROM gql.flag(stmt,'declared_order197')
-            WHERE feature_id='GA04') = ARRAY[strpos(stmt,'ORDER BY ')+length('ORDER BY ')],stmt;
+            WHERE feature_id='GA04') = ARRAY[strpos(stmt,'ORDER BY ')+length('ORDER BY '),1],stmt;
         SELECT array_agg(convert_from((gql.unpack_property_scalar(word_key)).utf8,'UTF8') ORDER BY pos)
         INTO words FROM ROWS FROM (gql.request(stmt,args) AS (word_key gql.property_scalar))
             WITH ORDINALITY AS t(word_key,pos);
@@ -1350,7 +1438,7 @@ BEGIN
 
         stmt := 'MATCH (n:OrderProbe197) RETURN CASE WHEN n.keep IS TRUE AND $enabled IS TRUE
                  THEN ''shown'' ELSE ''hidden'' END AS key_value ORDER BY key_value';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt,'declared_order197'));
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(stmt,'declared_order197'))=ARRAY['GA04@1'],stmt;
         SELECT array_agg(key_value ORDER BY pos) INTO words
         FROM ROWS FROM (gql.request(stmt,args) AS (key_value text)) WITH ORDINALITY AS t(key_value,pos);
         ASSERT words IS NOT DISTINCT FROM

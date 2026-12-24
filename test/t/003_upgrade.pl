@@ -541,6 +541,7 @@ $node->safe_psql('postgres', 'DROP VIEW public.ga_view');
 $node->safe_psql('postgres', 'DROP EXTENSION pg_gql');
 
 # Exercise a 1.0.1 catalog produced by the released installation scripts.
+# These SQL catalogs use the current library, not historical binaries.
 $node->safe_psql('postgres', q{
     CREATE EXTENSION pg_gql VERSION '1.0.1';
     SELECT gql.request('CREATE GRAPH flag_upgrade ANY');
@@ -563,11 +564,16 @@ is($node->safe_psql('postgres', $wide_requests), 'wide exact requests checked',
 is($node->safe_psql('postgres', q{SELECT 'gql.flag(text)'::regprocedure::oid}), $old_flag,
     'existing flagger keeps its OID');
 is($node->safe_psql('postgres', q{
-    SELECT flag.feature_id, flag.character_position,
-           (SELECT count(*) FROM public.old_flag WHERE feature_id = 'GA04')
-    FROM gql.flag('MATCH (n:Entry) ORDER BY n.word RETURN n', 'flag_upgrade') AS flag
-    WHERE flag.feature_id = 'GA04';
-}), 'GA04|26|0', 'upgraded overload uses the existing graph and legacy view keeps its behavior');
+    SELECT entry_point, feature_id, character_position
+    FROM (
+        SELECT 'graph-aware' AS entry_point, flag.feature_id, flag.character_position
+        FROM gql.flag('MATCH (n:Entry) ORDER BY n.word RETURN n', 'flag_upgrade') AS flag
+        UNION ALL
+        SELECT 'legacy-view', feature_id, character_position FROM public.old_flag
+    ) AS diagnostics
+    ORDER BY entry_point COLLATE "C", feature_id COLLATE "C", character_position;
+}), "graph-aware|GA04|1\ngraph-aware|GA04|26\nlegacy-view|GA04|1",
+    'upgraded overload and legacy view keep independent heading and operand diagnostics');
 $node->safe_psql('postgres', q{
     DROP VIEW public.old_flag;
     SELECT gql.request('DROP GRAPH flag_upgrade');

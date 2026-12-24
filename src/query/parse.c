@@ -86,6 +86,12 @@ typedef struct GqlFeatureFlag
 	bool		requires_open_graph;
 } GqlFeatureFlag;
 
+typedef struct GqlMatchHeadingFlag
+{
+	const char *start;
+	int			end;
+} GqlMatchHeadingFlag;
+
 typedef struct GqlPathConditionFlag
 {
 	const GqlFlagBindingScope *scope;
@@ -5365,6 +5371,9 @@ enter_query_scope(GqlParser *parser, GqlQuery *query)
 {
 	GqlFlagBindingScope *outer = parser->flag_scope.clause;
 
+	if (query != parser->match_flag_query)
+		parser->match_flag_query = NULL;
+
 	/* NEXT starts a new working table. A correlated subquery, in contrast,
 	 * may refer to group variables declared in an enclosing MATCH. */
 	if (parser->flag_scope.query != NULL &&
@@ -5778,6 +5787,87 @@ collect_yield_heading_names(const GqlQuery *input, List *names)
 	return names;
 }
 
+/* §§16.3 SR20 and 22.13 CR1 compare whole record headings, not
+ * just shared identities. Defer until later syntax cannot change
+ * the root scope; labels and graph contents supply no evidence here. */
+static void
+flag_match_headings(GqlParser *parser, const GqlQuery *query)
+{
+	List	   *nodes = NIL;
+	List	   *edges = NIL;
+	List	   *incoming = NIL;
+	ListCell   *cell;
+	int			first = 0;
+	bool		conflict = false;
+
+	if (parser->flags == NULL || query != parser->match_flag_query ||
+		query->select_input != NULL || query->composite_steps != NIL ||
+		query->is_select || query->mutation != GQL_MUTATION_NONE ||
+		query->optional_match || query->optional_chain || query->quantified ||
+		gql_has_path_selection(query) || query->match_mode != GQL_MATCH_UNSPECIFIED ||
+		query->let_names != NIL || parser->let_bindings != NIL ||
+		query->has_for_statement || query->inline_call != NULL ||
+		query->use_graph || query->use_home_graph || query->use_current_position ||
+		query->session_edits != NIL || parser->nexists != 0 ||
+		query->table_expressions != NIL)
+		return;
+	for (int i = 0; i < query->npatterns; i++)
+	{
+		const GqlPattern *pattern = &query->patterns[i];
+
+		if (pattern->name || pattern->yield_names != NIL || pattern->graph ||
+			pattern->subpaths != NIL || pattern->alternatives != NIL ||
+			pattern->path_mode != GQL_PATH_UNSPECIFIED)
+			return;
+		for (int j = 0; j <= pattern->nedges; j++)
+			if (pattern->nodes[j].aliases != NIL)
+				return;
+	}
+	for (int i = 0; i < query->npatterns; i++)
+	{
+		const GqlPattern *pattern = &query->patterns[i];
+
+		for (int j = 0; j <= pattern->nedges; j++)
+		{
+			if (pattern->nodes[j].name)
+				nodes = lappend(nodes, pattern->nodes[j].name);
+			if (j < pattern->nedges && pattern->edges[j].name)
+				edges = lappend(edges, pattern->edges[j].name);
+		}
+	}
+	foreach(cell, nodes)
+		if (binding_name_in_list(lfirst(cell), edges))
+		{
+			conflict = true;
+			break;
+		}
+	list_free(nodes);
+	list_free(edges);
+	if (conflict)
+		return;
+	foreach(cell, parser->flag_match_headings)
+	{
+		const GqlMatchHeadingFlag *clause = lfirst(cell);
+		List	   *candidate = NIL;
+		ListCell   *name;
+		bool		different;
+
+		for (int i = first; i < clause->end; i++)
+			candidate = collect_yield_pattern_names(&query->patterns[i], candidate, true);
+		different = list_length(incoming) != list_length(candidate);
+		foreach(name, candidate)
+			if (!binding_name_in_list(lfirst(name), incoming))
+				different = true;
+		if (different)
+			flag_unique_feature(parser, "GA04", clause->start);
+		for (int i = first; i < clause->end; i++)
+			incoming = collect_yield_pattern_names(&query->patterns[i], incoming, true);
+		list_free(candidate);
+		first = clause->end;
+	}
+	list_free(incoming);
+}
+
 static void rename_yield_predicate(GqlPredicate *predicate, const char *old_name, const char *new_name);
 static void rename_yield_scalar(GqlScalarExpr *scalar, const char *old_name, const char *new_name);
 static void rename_yield_pattern(GqlPattern *pattern, const char *old_name, const char *new_name);
@@ -6159,6 +6249,14 @@ parse_match(GqlParser *parser, GqlQuery *query, int *written_edges)
 		query->patterns[first_index].yield_names = yielded_names;
 	}
 	join_let_bindings(parser, query, first_index);
+	if (parser->flags != NULL && query == parser->match_flag_query)
+	{
+		GqlMatchHeadingFlag *clause = palloc(sizeof(GqlMatchHeadingFlag));
+
+		clause->start = start;
+		clause->end = query->npatterns;
+		parser->flag_match_headings = lappend(parser->flag_match_headings, clause);
+	}
 }
 
 static void parse_page_clause(GqlParser *parser, GqlPageClause *page, bool input, const GqlQuery *query);
@@ -16733,6 +16831,8 @@ parse_query(const char *source, List **flags, Jsonb *json_parameters, HTAB *boun
 	if (root)
 		query->program_input = root->types;
 	next_token(&parser);
+	if (flags != NULL && keyword(&parser, "MATCH"))
+		parser.match_flag_query = query;
 	while (starts_session_command(&parser))
 	{
 		had_session_or_tx = true;
@@ -17117,6 +17217,7 @@ end_program:
 	foreach(grouped, parser.flag_group_alias_queries)
 		flag_select_group_aliases(&parser, lfirst(grouped));
 	flag_group_aggregates(&parser);
+	flag_match_headings(&parser, query);
 	if (parser.source_positions != NULL)
 		pfree(parser.source_positions);
 	query->table_marker = table_marker;

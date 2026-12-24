@@ -7,6 +7,9 @@
 SET client_min_messages = error;
 SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
+-- Named MATCH cases here retain local heading, descriptor and identity
+-- evidence; this suite does not claim them as minimum-conformance witnesses.
+-- It contains no anonymous root-MATCH minimum control.
 DO $column_order$
 BEGIN
     ASSERT (SELECT middle_value = 7 AND amount = 2 AND flag
@@ -39,12 +42,16 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH fixed_heading ANY');
     PERFORM gql.request('SESSION SET GRAPH fixed_heading');
     PERFORM gql.request('INSERT (:N)-[:E]->(:N)');
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(populated));
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(empty_result));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(populated)
+                 ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(empty_result)
+                 ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT pg_temp.check_fixed_return_heading('fixed_heading',populated);
     ASSERT pg_temp.check_fixed_return_heading('fixed_heading',empty_result);
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(populated||page));
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(empty_result||page));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(populated||page)
+                 ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(empty_result||page)
+                 ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT pg_temp.check_fixed_return_heading('fixed_heading',populated||page);
     ASSERT pg_temp.check_fixed_return_heading('fixed_heading',empty_result||page);
     SELECT * INTO STRICT actual FROM gql.request(populated)
@@ -72,8 +79,10 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH fixed_nullable ANY');
     PERFORM gql.request('SESSION SET GRAPH fixed_nullable');
     PERFORM gql.request('INSERT (dest_node:N)-[:R]->(dest_node),(:N)-[:R]->(dest_node)');
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(populated));
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(empty_result));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(populated)
+                 ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(empty_result)
+                 ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT pg_temp.check_fixed_result_nullability('fixed_nullable',populated);
     ASSERT pg_temp.check_fixed_result_nullability('fixed_nullable',empty_result);
     ASSERT (SELECT count(*)=2
@@ -264,6 +273,7 @@ DECLARE
     adapter record;
     actual record;
     q text;
+    expected_flags text[];
 BEGIN
     PERFORM gql.request('CREATE GRAPH element_nullif ANY');
     PERFORM gql.request('SESSION SET GRAPH element_nullif');
@@ -271,13 +281,16 @@ BEGIN
         (b)-[:Marker]->(:Tail),(a)-[:Marker]->(:Tail)');
     PERFORM gql.request('INSERT (:Origin)');
     FOR fixture IN SELECT * FROM (VALUES
-        ('MATCH (n:Origin)-[e:Link]->(m)-[f:Marker]->(p)',2,1,2),
-        ('MATCH (n:Origin) OPTIONAL MATCH (n)-[e:Link]->(m)-[f:Marker]->(p)',3,1,2),
-        ('MATCH (n:AbsentOrigin)-[e:Link]->(m)-[f:Marker]->(p)',0,0,0)
-    ) AS cases(prefix,total,node_values,edge_values) LOOP
+        ('MATCH (n:Origin)-[e:Link]->(m)-[f:Marker]->(p)',false,2,1,2),
+        ('MATCH (n:Origin) OPTIONAL MATCH (n)-[e:Link]->(m)-[f:Marker]->(p)',true,3,1,2),
+        ('MATCH (n:AbsentOrigin)-[e:Link]->(m)-[f:Marker]->(p)',false,0,0,0)
+    ) AS cases(prefix,optional,total,node_values,edge_values) LOOP
         q := fixture.prefix || projections;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-            AND NOT EXISTS (SELECT FROM gql.flag(q,'element_nullif')),q;
+        expected_flags := CASE WHEN fixture.optional THEN ARRAY[]::text[] ELSE ARRAY['GA04@1'] END;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id)=expected_flags
+            AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'element_nullif')
+                      ORDER BY character_position,feature_id)=expected_flags,q;
         ASSERT pg_temp.check_nullable_element_heading('element_nullif',q,'inferred','NNEEEE'),q;
         FOR adapter IN SELECT * FROM (VALUES
             ('images','gql.typed_node_value','gql.typed_edge_value'),
@@ -370,8 +383,10 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH fixed_row_member');
     PERFORM gql.request('INSERT (a:N)-[:E {payload:TRUE}]->(a),(a)-[:E {payload:''blue''}]->(b:N),
         (a)-[:E {payload:NULL}]->(b),(a)-[:E]->(b)');
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(populated));
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(empty_result));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(populated)
+                 ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(empty_result)
+                 ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT pg_temp.check_fixed_row_membership('fixed_row_member',populated,4);
     ASSERT pg_temp.check_fixed_row_membership('fixed_row_member',empty_result,0);
     ASSERT (SELECT count(*)=4 AND count(DISTINCT (link_edge).id)=4 AND count(loop_node)=1
@@ -398,6 +413,7 @@ DECLARE
         MIN(CASE WHEN m IS NOT NULL THEN TRUE END) AS aggregate_value$gql$;
     fixture record;
     query text;
+    expected_flags text[];
 BEGIN
     PERFORM gql.request('CREATE GRAPH operand_sites ANY');
     PERFORM gql.request('SESSION SET GRAPH operand_sites');
@@ -408,7 +424,9 @@ BEGIN
         ('MATCH (n:Absent)-[:R]->(m:Dst)',false,0,0)
     ) AS f(pattern,optional,total,nulls) LOOP
         query := fixture.pattern || items;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(query)),query;
+        expected_flags := CASE WHEN fixture.optional THEN ARRAY[]::text[] ELSE ARRAY['GA04@1'] END;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(query)
+                     ORDER BY character_position,feature_id)=expected_flags,query;
         ASSERT pg_temp.check_fixed_operand_value_type('operand_sites',query,fixture.optional),query;
         ASSERT (SELECT count(*)=fixture.total
             AND count(*) FILTER (WHERE bound_node IS NULL AND direct_value IS NULL

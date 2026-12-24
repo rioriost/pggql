@@ -7,6 +7,8 @@
 SET client_min_messages = error;
 SET plpgsql.check_asserts = on;
 CREATE EXTENSION pg_gql;
+-- Named MATCH cases retain local/extension evidence; empty flags in guarded
+-- scopes do not establish that the whole program is minimum-conforming.
 SET search_path = pg_catalog, gql;
 
 -- §21.2 SR2, SR9, SR14–20 and GR2–6. Test the exact decimal spelling
@@ -349,7 +351,9 @@ DECLARE
 BEGIN
     FOR depth IN SELECT * FROM unnest(ARRAY[0,1,2,40]) LOOP
         stmt := repeat('{ ',depth) || 'MATCH (n:B) RETURN n' || repeat(' }',depth);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(stmt)),stmt;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(stmt)
+                     ORDER BY character_position,feature_id) =
+            CASE WHEN depth=0 THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,stmt;
         ASSERT (SELECT count(*) = 1 AND bool_and((n).graph = 'site_b')
             FROM gql.request(stmt) AS t(n gql.typed_node_value)),stmt;
         stmt := repeat('{ ',depth) || 'MATCH (n:B) WHERE FALSE RETURN n' || repeat(' }',depth);
@@ -549,7 +553,8 @@ BEGIN
     PERFORM set_config('pg_gql.allow_double_minus_comments', 'on', true);
     stmt := E'MATCH (n WHERE 1--2*3\n=1) RETURN TRUE AS ok';
     ASSERT (SELECT count(*) = 3 FROM gql.request(stmt) AS t(ok boolean)), stmt;
-    ASSERT EXISTS (SELECT FROM gql.flag(stmt) WHERE feature_id = 'GB02'), stmt;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(stmt)
+                 ORDER BY character_position,feature_id)=ARRAY['GA04@1','GB02@'||strpos(stmt,'--')],stmt;
     PERFORM set_config('pg_gql.allow_double_minus_comments', 'off', true);
 END $pattern_elements$;
 
@@ -580,7 +585,7 @@ BEGIN
                     expected := actual;
                 END IF;
                 ASSERT actual=expected,q;
-                wanted := ARRAY[]::int[];
+                wanted := ARRAY[1];
                 IF slot&3<>0 THEN
                     wanted := array_append(wanted,strpos(q,e));
                 END IF;
@@ -589,7 +594,8 @@ BEGIN
                 END IF;
                 ASSERT ARRAY(SELECT character_position FROM gql.flag(q)
                              ORDER BY character_position)=wanted,q;
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id<>'G047'),q;
+                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY character_position,feature_id) =
+                    ARRAY['GA04'] || array_fill('G047'::text,ARRAY[cardinality(wanted)-1]),q;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -599,6 +605,11 @@ BEGIN
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='G047')
                = ARRAY[strpos(q,'-[e]->')],q;
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='G046'),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id)=
+            ARRAY['GA04@1'] ||
+            CASE WHEN strpos(q,'(-[e]->)')>0 THEN ARRAY['G038@'||strpos(q,'(-[e]->)')]
+                 ELSE ARRAY[]::text[] END || ARRAY['G047@'||strpos(q,'-[e]->')],q;
     END LOOP;
 END $implicit_endpoints$;
 
@@ -626,9 +637,19 @@ BEGIN
         ('RETURN MAX(1) AS v','RETURN MAX(ALL 1) AS v',NULL),
         ('RETURN 7 AS v','RETURN 7. AS v','GL04')
     ) x(short_form,long_form,feature) LOOP
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(pair.short_form)),pair.short_form;
-        ASSERT ARRAY(SELECT feature_id FROM gql.flag(pair.long_form))=
-               array_remove(ARRAY[pair.feature],NULL),pair.long_form;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(pair.short_form)
+                     ORDER BY character_position,feature_id) =
+            CASE WHEN left(pair.short_form,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,pair.short_form;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(pair.long_form)
+                     ORDER BY character_position,feature_id) =
+            CASE pair.feature
+                WHEN 'G002' THEN ARRAY['G002@'||strpos(pair.long_form,'DIFFERENT')]
+                WHEN 'G003' THEN ARRAY['G003@'||strpos(pair.long_form,'REPEATABLE')]
+                WHEN 'GQ19' THEN ARRAY['GQ19@'||strpos(pair.long_form,'YIELD')]
+                WHEN 'GA03' THEN ARRAY['GA04@1','GA03@'||strpos(pair.long_form,'NULLS')]
+                WHEN 'GL04' THEN ARRAY['GL04@'||strpos(pair.long_form,'7.')]
+                ELSE CASE WHEN left(pair.long_form,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+            END,pair.long_form;
         SELECT ARRAY(SELECT v FROM gql.request(pair.short_form) AS r(v numeric)) INTO a;
         SELECT ARRAY(SELECT v FROM gql.request(pair.long_form) AS r(v numeric)) INTO b;
         ASSERT cardinality(a)>0 AND a=b,pair.long_form;
@@ -1702,7 +1723,7 @@ BEGIN
             NOT %1$s IS TRUE AS invt, CASE WHEN %1$s THEN TRUE ELSE FALSE END AS chosen,
             CASE %1$s WHEN TRUE THEN TRUE WHEN FALSE THEN FALSE ELSE UNKNOWN END AS choice,
             COALESCE(%1$s,FALSE) IS TRUE AS def, NULLIF(%1$s,FALSE) IS UNKNOWN AS nul',spellings[i]);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'], q;
         SELECT * INTO STRICT r FROM gql.request(q) AS t(inv boolean,it boolean,f boolean,u boolean,
             nt boolean,nf boolean,nu boolean,n boolean,nn boolean,invt boolean,chosen boolean,
             choice boolean,def boolean,nul boolean);
@@ -1719,7 +1740,7 @@ BEGIN
                 %1$s <= %2$s AS le, %1$s > %2$s AS gt, %1$s >= %2$s AS ge,
                 (%1$s AND %2$s) IS NOT FALSE AS kept, %1$s = %2$s IS UNKNOWN AS missing',
                 spellings[i],spellings[j]);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'], q;
             SELECT * INTO STRICT r FROM gql.request(q) AS t(ab boolean,either boolean,eq boolean,ne boolean,
                 lt boolean,le boolean,gt boolean,ge boolean,kept boolean,missing boolean);
             ASSERT ROW(r.ab,r.either,r.eq,r.ne,r.lt,r.le,r.gt,r.ge,r.kept,r.missing)
@@ -1731,7 +1752,7 @@ BEGIN
             ASSERT EXISTS (SELECT FROM gql.request(q) AS t(v boolean)) = ((a OR b) IS TRUE), q;
             q := format('MATCH (p:L) WHERE NOT (%1$s AND %2$s) OR %1$s IS FALSE AND %2$s IS UNKNOWN
                          RETURN TRUE AS v',spellings[i],spellings[j]);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'], q;
             SELECT EXISTS (SELECT FROM gql.request(q) AS t(v boolean)) INTO accepted;
             ASSERT accepted = ((NOT (a AND b) OR a IS FALSE AND b IS UNKNOWN) IS TRUE), q;
             q := format('MATCH (p:L) WHERE (%1$s = %2$s) IS NOT TRUE RETURN TRUE AS v',spellings[i],spellings[j]);
@@ -1802,7 +1823,7 @@ BEGIN
         AND r.lo IS FALSE AND r.hi IS TRUE;
     q := 'MATCH (p:B) RETURN COUNT(*) AS n, COUNT(p.b) AS c, COUNT(ALL p.b) AS a,
                  COUNT(DISTINCT p.b) AS d, MIN(p.b=TRUE) AS lo, MAX(p.b=TRUE) AS hi';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'], q;
     ASSERT (SELECT count(*)=5 AND sum(n)=5 AND sum(c)=3 AND sum(a)=3 AND sum(d)=3
         AND count(*) FILTER (WHERE lo IS TRUE AND hi IS TRUE)=2
         AND count(*) FILTER (WHERE lo IS FALSE AND hi IS FALSE)=1
@@ -1864,7 +1885,7 @@ BEGIN
                     (%1$s * 1) IS NULL AS g, (1 * %1$s) IS NULL AS h,
                     (%1$s / 0) IS NULL AS i, (0 / %1$s) IS NULL AS j,
                     (1 / 0 * %1$s) IS NULL AS k, (1e0 / 0 + %1$s) IS NULL AS l',arg,signs);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'], q;
         SELECT * INTO STRICT r FROM gql.request(q) AS t(a boolean,b boolean,c boolean,d boolean,
             e boolean,f boolean,g boolean,h boolean,i boolean,j boolean,k boolean,l boolean);
         ASSERT r.a AND r.b AND r.c AND r.d AND r.e AND r.f AND r.g AND r.h AND r.i AND r.j AND r.k AND r.l, q;
@@ -1911,8 +1932,10 @@ BEGIN
             ('(+NULL) IS NULL','boolean'),('(-NULLIF(NULL,(NULL))) IS NOT NULL','boolean')
         ) AS expressions(body,carrier) LOOP
             q := fixture.prefix || 'RETURN ' || test.body || ' AS v';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                AND NOT EXISTS (SELECT FROM gql.flag(q,'signed_null_probe')),q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'signed_null_probe')
+                          ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
             BEGIN
                 EXECUTE format('SELECT v FROM gql.request($1) t(v %s)',test.carrier) USING q;
                 RAISE EXCEPTION 'accepted a contextless signed NULL in %',q;
@@ -1963,8 +1986,10 @@ BEGIN
             '(-UNKNOWN) IS NULL'
         ] LOOP
             q := fixture.prefix || condition || ' RETURN TRUE AS v';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                AND NOT EXISTS (SELECT FROM gql.flag(q,'where_signed_null_probe')),q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'where_signed_null_probe')
+                          ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
             BEGIN
                 PERFORM FROM gql.request(q) t(v boolean);
                 RAISE EXCEPTION 'accepted a contextless signed NULL in %',q;
@@ -2017,8 +2042,10 @@ BEGIN
                 '(-UNKNOWN) IS NULL'
             ] LOOP
                 q := fixture.prefix || format(form.template,condition) || ' RETURN TRUE AS v';
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                    AND NOT EXISTS (SELECT FROM gql.flag(q,'boolean_where_null_probe')),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'boolean_where_null_probe')
+                              ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
                 BEGIN
                     PERFORM FROM gql.request(q) t(v boolean);
                     RAISE EXCEPTION 'accepted an untyped signed NULL in Boolean WHERE: %',q;
@@ -2068,8 +2095,10 @@ BEGIN
                 q := fixture.prefix || 'RETURN CASE ' ||
                     CASE WHEN later THEN 'WHEN TRUE THEN FALSE ' ELSE '' END ||
                     'WHEN ' || condition || ' THEN TRUE ELSE FALSE END AS v';
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                    AND NOT EXISTS (SELECT FROM gql.flag(q,'case_signed_null_probe')),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'case_signed_null_probe')
+                              ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
                 BEGIN
                     PERFORM FROM gql.request(q) t(v boolean);
                     RAISE EXCEPTION 'accepted a contextless signed NULL in %',q;
@@ -2110,6 +2139,7 @@ DECLARE
     condition text;
     detail text;
     q text;
+    expected_flags text[];
 BEGIN
     PERFORM gql.request('CREATE GRAPH boolean_scalar_null_probe ANY');
     PERFORM gql.request('SESSION SET GRAPH boolean_scalar_null_probe');
@@ -2130,8 +2160,10 @@ BEGIN
                     '(-UNKNOWN) IS NULL'
                 ] LOOP
                     q := fixture.prefix || format(layout.template,format(form.template,condition));
-                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                        AND NOT EXISTS (SELECT FROM gql.flag(q,'boolean_scalar_null_probe')),q;
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                                 ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                        AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'boolean_scalar_null_probe')
+                                  ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
                     BEGIN
                         PERFORM FROM gql.request(q) t(v boolean);
                         RAISE EXCEPTION 'accepted a contextless signed NULL under a Boolean operator in %',q;
@@ -2147,9 +2179,15 @@ BEGIN
                     ('((-NULL) + 1e0) IS NULL',ARRAY[]::text[])
                 ) AS contexts(body,flags) LOOP
                     q := fixture.prefix || format(layout.template,format(form.template,control.body));
-                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
-                        AND ARRAY(SELECT feature_id FROM gql.flag(q,'boolean_scalar_null_probe')
-                                  ORDER BY feature_id) = control.flags,q;
+                    expected_flags := CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1']
+                                           ELSE ARRAY[]::text[] END ||
+                        CASE WHEN control.flags=ARRAY[]::text[] THEN ARRAY[]::text[]
+                             WHEN control.flags=ARRAY['GA05'] THEN ARRAY['GA05@'||strpos(q,'CAST')]
+                             ELSE ARRAY['UNCLASSIFIED_CONTROL_FLAGS'] END;
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                                 ORDER BY character_position,feature_id) = expected_flags
+                        AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'boolean_scalar_null_probe')
+                                  ORDER BY character_position,feature_id) = expected_flags,q;
                     ASSERT (SELECT count(*)=fixture.row_count AND count(v)=fixture.row_count
                             AND count(*) FILTER (WHERE v) =
                                 CASE WHEN layout.earlier_true OR form.is_true THEN fixture.row_count ELSE 0 END
@@ -2182,8 +2220,10 @@ BEGIN
     ) AS inputs(prefix,row_count) LOOP
         FOREACH expression IN ARRAY ARRAY['(-NULL)=(+NULL)','(-NULL)=(NULL)','(NULL)=(+NULL)'] LOOP
             q := fixture.prefix || 'RETURN ' || expression || ' AS v';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                AND NOT EXISTS (SELECT FROM gql.flag(q,'signed_equality_probe')),q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'signed_equality_probe')
+                          ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
             BEGIN
                 PERFORM FROM gql.request(q) t(v boolean);
                 RAISE EXCEPTION 'accepted a signed NULL without a typed comparison operand in %',q;
@@ -2238,8 +2278,10 @@ BEGIN
             '(-UNKNOWN)=(NULL)'
         ] LOOP
             q := format(fixture.template,condition);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                AND NOT EXISTS (SELECT FROM gql.flag(q,'predicate_signed_equality_probe')),q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'predicate_signed_equality_probe')
+                          ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
             BEGIN
                 PERFORM FROM gql.request(q) t(v boolean);
                 RAISE EXCEPTION 'accepted a signed NULL without a typed comparison operand in %',q;
@@ -2273,6 +2315,7 @@ DECLARE
     op text;
     detail text;
     q text;
+    expected_flags text[];
 BEGIN
     PERFORM gql.request('CREATE GRAPH signed_operator_probe ANY');
     PERFORM gql.request('SESSION SET GRAPH signed_operator_probe');
@@ -2295,9 +2338,15 @@ BEGIN
                 ('(-CAST(NULL AS INTEGER))','(NULL)',false,ARRAY['GA05'])
             ) AS inputs(lhs,rhs,reject,flags) LOOP
                 q := format(fixture.template, format('%s %s %s',operands.lhs,op,operands.rhs));
-                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = operands.flags
-                    AND ARRAY(SELECT feature_id FROM gql.flag(q,'signed_operator_probe')
-                              ORDER BY feature_id) = operands.flags,q;
+                expected_flags := CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1']
+                                       ELSE ARRAY[]::text[] END ||
+                    CASE WHEN operands.flags=ARRAY[]::text[] THEN ARRAY[]::text[]
+                         WHEN operands.flags=ARRAY['GA05'] THEN ARRAY['GA05@'||strpos(q,'CAST')]
+                         ELSE ARRAY['UNCLASSIFIED_CONTROL_FLAGS'] END;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = expected_flags
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'signed_operator_probe')
+                              ORDER BY character_position,feature_id) = expected_flags,q;
                 IF operands.reject THEN
                     BEGIN
                         PERFORM FROM gql.request(q) t(v boolean);
@@ -2347,8 +2396,10 @@ BEGIN
         ) AS cases(abbreviation,expanded,carrier) LOOP
             FOREACH expression IN ARRAY ARRAY[pair.abbreviation,pair.expanded] LOOP
                 q := fixture.prefix || 'RETURN ' || expression || ' AS v';
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                    AND NOT EXISTS (SELECT FROM gql.flag(q,'signed_case_abbreviation_probe')),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'signed_case_abbreviation_probe')
+                              ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
                 BEGIN
                     EXECUTE format('SELECT v FROM gql.request($1) t(v %s)',pair.carrier) USING q;
                     RAISE EXCEPTION 'accepted a contextless signed NULL in %',q;
@@ -2400,6 +2451,7 @@ DECLARE
     control record;
     body text;
     q text;
+    expected_flags text[];
     detail text;
     agrees boolean;
 BEGIN
@@ -2420,8 +2472,10 @@ BEGIN
             'CASE WHEN TRUE THEN -UNKNOWN ELSE NULL END'
         ] LOOP
             q := fixture.prefix || 'RETURN ' || body || ' AS v';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                AND NOT EXISTS (SELECT FROM gql.flag(q,'signed_choice_result_probe')),q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'signed_choice_result_probe')
+                          ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
             BEGIN
                 PERFORM FROM gql.request(q) t(v numeric);
                 RAISE EXCEPTION 'accepted a signed NULL without a typed result arm in %',q;
@@ -2440,9 +2494,15 @@ BEGIN
             ('COALESCE(NULL,NULL)','boolean',NULL,'BOOLEAN DATA',ARRAY[]::text[])
         ) AS controls(expression,carrier,value,family,flags) LOOP
             q := fixture.prefix || 'RETURN ' || control.expression || ' AS v';
-            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
-                AND ARRAY(SELECT feature_id FROM gql.flag(q,'signed_choice_result_probe')
-                          ORDER BY feature_id) = control.flags,q;
+            expected_flags := CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1']
+                                   ELSE ARRAY[]::text[] END ||
+                CASE WHEN control.flags=ARRAY[]::text[] THEN ARRAY[]::text[]
+                     WHEN control.flags=ARRAY['GA05'] THEN ARRAY['GA05@'||strpos(q,'CAST')]
+                     ELSE ARRAY['UNCLASSIFIED_CONTROL_FLAGS'] END;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id) = expected_flags
+                AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'signed_choice_result_probe')
+                          ORDER BY character_position,feature_id) = expected_flags,q;
             IF fixture.prefix = '' THEN
                 ASSERT pg_temp.check_signed_choice_result_type(q,control.family,true),q;
             END IF;
@@ -2496,8 +2556,10 @@ BEGIN
                 ('(-UNKNOWN)','(NULL)')
             ) AS bad(l,r) LOOP
                 q := format(fixture.template,format(form.template,operands.l,operands.r));
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                    AND NOT EXISTS (SELECT FROM gql.flag(q,'boolean_signed_comparison_probe')),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'boolean_signed_comparison_probe')
+                              ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
                 BEGIN
                     PERFORM FROM gql.request(q) t(v boolean);
                     RAISE EXCEPTION 'accepted an untyped signed NULL in a Boolean comparison: %',q;
@@ -2536,6 +2598,7 @@ DECLARE
     control record;
     body text;
     q text;
+    expected_flags text[];
     detail text;
     agrees boolean;
 BEGIN
@@ -2555,8 +2618,10 @@ BEGIN
             '1 + COALESCE(-UNKNOWN,1)'
         ] LOOP
             q := fixture.prefix || 'RETURN ' || body || ' AS v';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                AND NOT EXISTS (SELECT FROM gql.flag(q,'nested_choice_sign_probe')),q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'nested_choice_sign_probe')
+                          ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
             BEGIN
                 PERFORM FROM gql.request(q) t(v numeric);
                 RAISE EXCEPTION 'accepted a signed NULL in a nested choice predicate in %',q;
@@ -2575,9 +2640,15 @@ BEGIN
             ('1e0 + (CASE WHEN TRUE THEN -NULL ELSE NULL END)','float8',NULL,ARRAY[]::text[])
         ) AS controls(expression,carrier,value,flags) LOOP
             q := fixture.prefix || 'RETURN ' || control.expression || ' AS v';
-            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
-                AND ARRAY(SELECT feature_id FROM gql.flag(q,'nested_choice_sign_probe')
-                          ORDER BY feature_id) = control.flags,q;
+            expected_flags := CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1']
+                                   ELSE ARRAY[]::text[] END ||
+                CASE WHEN control.flags=ARRAY[]::text[] THEN ARRAY[]::text[]
+                     WHEN control.flags=ARRAY['GA05'] THEN ARRAY['GA05@'||strpos(q,'CAST')]
+                     ELSE ARRAY['UNCLASSIFIED_CONTROL_FLAGS'] END;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id) = expected_flags
+                AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'nested_choice_sign_probe')
+                          ORDER BY character_position,feature_id) = expected_flags,q;
             EXECUTE format('SELECT count(*)=$2 AND min(v::text) IS NOT DISTINCT FROM $3
                 FROM gql.request($1) t(v %s)',control.carrier) INTO STRICT agrees
                 USING q,fixture.row_count,CASE WHEN fixture.row_count = 0 THEN NULL ELSE control.value END;
@@ -2614,8 +2685,10 @@ BEGIN
         ) AS cases(abbreviation,expanded) LOOP
             FOREACH expression IN ARRAY ARRAY[pair.abbreviation,pair.expanded] LOOP
                 q := fixture.prefix || 'RETURN ' || expression || ' AS v';
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                    AND NOT EXISTS (SELECT FROM gql.flag(q,'nullif_result_null_probe')),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'nullif_result_null_probe')
+                              ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
                 BEGIN
                     PERFORM FROM gql.request(q) t(v numeric);
                     RAISE EXCEPTION 'accepted a contextless signed NULLIF result in %',q;
@@ -2670,6 +2743,7 @@ DECLARE
     control record;
     arg text;
     q text;
+    expected_flags text[];
     detail text;
     agrees boolean;
 BEGIN
@@ -2688,8 +2762,10 @@ BEGIN
         ) AS aggregates(name,bare_carrier,typed_carrier,typed_decl,dyadic_carrier,dyadic_decl,bare_decl) LOOP
             FOREACH arg IN ARRAY ARRAY['-NULL','+(NULL)','-NULLIF(NULL,NULL)','-UNKNOWN'] LOOP
                 q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,arg);
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                    AND NOT EXISTS (SELECT FROM gql.flag(q,'signed_aggregate_probe')),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'signed_aggregate_probe')
+                              ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
                 BEGIN
                     EXECUTE format('SELECT v FROM gql.request($1) t(v %s)',aggr.dyadic_carrier) USING q;
                     RAISE EXCEPTION 'accepted a nonnumeric signed aggregate argument in %',q;
@@ -2705,9 +2781,15 @@ BEGIN
                 ('1 + (-NULL)',aggr.dyadic_carrier,aggr.dyadic_decl,ARRAY[]::text[])
             ) AS controls(operand,carrier,declared,flags) LOOP
                 q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,control.operand);
-                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
-                    AND ARRAY(SELECT feature_id FROM gql.flag(q,'signed_aggregate_probe')
-                              ORDER BY feature_id) = control.flags,q;
+                expected_flags := CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1']
+                                       ELSE ARRAY[]::text[] END ||
+                    CASE WHEN control.flags=ARRAY[]::text[] THEN ARRAY[]::text[]
+                         WHEN control.flags=ARRAY['GA05'] THEN ARRAY['GA05@'||strpos(q,'CAST')]
+                         ELSE ARRAY['UNCLASSIFIED_CONTROL_FLAGS'] END;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = expected_flags
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'signed_aggregate_probe')
+                              ORDER BY character_position,feature_id) = expected_flags,q;
                 IF control.carrier IS NULL THEN
                     BEGIN
                         PERFORM FROM gql.request(q) t(v numeric);
@@ -2746,6 +2828,7 @@ DECLARE
     control record;
     arg text;
     q text;
+    expected_flags text[];
     detail text;
     agrees boolean;
 BEGIN
@@ -2770,8 +2853,10 @@ BEGIN
                 'COALESCE(-UNKNOWN,1)'
             ] LOOP
                 q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,arg);
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                    AND NOT EXISTS (SELECT FROM gql.flag(q,'aggregate_choice_probe')),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'aggregate_choice_probe')
+                              ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
                 BEGIN
                     EXECUTE format('SELECT v FROM gql.request($1) t(v %s)',aggr.carrier) USING q;
                     RAISE EXCEPTION 'accepted a contextless signed NULL in an aggregate choice predicate in %',q;
@@ -2789,9 +2874,15 @@ BEGIN
                 ('COALESCE(1,-NULL)',ARRAY[]::text[])
             ) AS controls(operand,flags) LOOP
                 q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,control.operand);
-                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
-                    AND ARRAY(SELECT feature_id FROM gql.flag(q,'aggregate_choice_probe')
-                              ORDER BY feature_id) = control.flags,q;
+                expected_flags := CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1']
+                                       ELSE ARRAY[]::text[] END ||
+                    CASE WHEN control.flags=ARRAY[]::text[] THEN ARRAY[]::text[]
+                         WHEN control.flags=ARRAY['GA05'] THEN ARRAY['GA05@'||strpos(q,'CAST')]
+                         ELSE ARRAY['UNCLASSIFIED_CONTROL_FLAGS'] END;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = expected_flags
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'aggregate_choice_probe')
+                              ORDER BY character_position,feature_id) = expected_flags,q;
                 EXECUTE format('SELECT count(*)=$2 AND min(v)::numeric IS NOT DISTINCT FROM $3
                     FROM gql.request($1) t(v %s)',aggr.carrier)
                     INTO STRICT agrees USING q,fixture.row_count,
@@ -2816,6 +2907,7 @@ DECLARE
     control record;
     arg text;
     q text;
+    expected_flags text[];
     detail text;
     agrees boolean;
 BEGIN
@@ -2839,8 +2931,10 @@ BEGIN
                 'CASE WHEN TRUE THEN -UNKNOWN ELSE NULL END'
             ] LOOP
                 q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,arg);
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
-                    AND NOT EXISTS (SELECT FROM gql.flag(q,'aggregate_choice_result_probe')),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'aggregate_choice_result_probe')
+                              ORDER BY character_position,feature_id) = CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
                 BEGIN
                     EXECUTE format('SELECT v FROM gql.request($1) t(v %s)',aggr.carrier) USING q;
                     RAISE EXCEPTION 'accepted an untyped signed aggregate choice result in %',q;
@@ -2859,9 +2953,15 @@ BEGIN
                 ('COALESCE(NULLIF(-NULL,1),2)',aggr.carrier,'EXACT NUMERIC DATA','2',ARRAY[]::text[])
             ) AS controls(operand,carrier,base,result,flags) LOOP
                 q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,control.operand);
-                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = control.flags
-                    AND ARRAY(SELECT feature_id FROM gql.flag(q,'aggregate_choice_result_probe')
-                              ORDER BY feature_id) = control.flags,q;
+                expected_flags := CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1']
+                                       ELSE ARRAY[]::text[] END ||
+                    CASE WHEN control.flags=ARRAY[]::text[] THEN ARRAY[]::text[]
+                         WHEN control.flags=ARRAY['GA05'] THEN ARRAY['GA05@'||strpos(q,'CAST')]
+                         ELSE ARRAY['UNCLASSIFIED_CONTROL_FLAGS'] END;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id) = expected_flags
+                    AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'aggregate_choice_result_probe')
+                              ORDER BY character_position,feature_id) = expected_flags,q;
                 IF control.carrier IS NULL THEN
                     BEGIN
                         PERFORM FROM gql.request(q) t(v numeric);
@@ -2943,7 +3043,7 @@ BEGIN
                 %1$s IS NOT %2$sNORMALIZED AS neg, NOT (%1$s IS %2$sNORMALIZED) AS inv,
                 CASE %1$s WHEN IS %2$sNORMALIZED THEN 1 WHEN IS NOT %2$sNORMALIZED THEN 0
                            ELSE 2 END AS choice', item.operand, form);
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'], q;
             SELECT * INTO STRICT r FROM gql.request(q) AS t(pos boolean, neg boolean, inv boolean, choice numeric);
             ASSERT r.pos IS NOT DISTINCT FROM expected AND r.neg IS NOT DISTINCT FROM (NOT expected)
                AND r.neg IS NOT DISTINCT FROM r.inv AND r.choice = COALESCE(expected::integer, 2), q;

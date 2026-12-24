@@ -325,7 +325,8 @@ BEGIN
     INSERT INTO record_bounds.edges(id, source, target, label, properties) VALUES (e,a,a,'E',props);
     FOR i IN 1..cardinality(names) LOOP
         q := format('MATCH (p:L)-[e:E]->() RETURN p.%1$s AS x, e.%1$s AS y', names[i]);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q))
+            = ARRAY['GA04@1'], q;
         SELECT * INTO STRICT r FROM gql.request(q) AS t(x gql.property_scalar, y gql.property_scalar);
         ASSERT gql.property_scalar_send(r.x) IS NOT DISTINCT FROM gql.property_scalar_send(frames[i])
            AND gql.property_scalar_send(r.y) IS NOT DISTINCT FROM gql.property_scalar_send(frames[i]), q;
