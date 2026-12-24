@@ -1,5 +1,48 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：単位extremaの両closed choice減算（2026-12-24）
+
+中央親 `09951a7169147cfd2be070a3ea5df6ca55ad276c` に候補
+`e1a5bf8024cda70c9a3203d2f9f9207af192fec8`（独立直接親
+`019655211000034c0d1ee809e4fda5f8a95e9569`、tree
+`564918d21da0433104bf62f82795dac5f4909fdd`）の4-file netのみを採用。
+保護ref `refs/copilot/candidates/unit-extrema-choice-sub-bef73` は維持。
+親→候補 `git diff --binary` SHA-256
+`022eb1c73023d6914af5b3ea71b5e870a3a66cd84f25a46e79d383abca1c4444`
+を照合し、plan.c・query_type_resolution/003/004を候補blobそのまま、
+C7 `test/client.c` とC16証拠・旧HANDOFFを保持。
+候補product/test指紋 `cf8e798fd6e3eb81aca34ac9601b386b16ceceb3bec5c95fb4ef1585c69de504`、
+中央統合入力 `73c0971d0e467942a93f73b2f7220be987ab3982e49032c971c15553597bde00`、
+review双方 `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+
+候補担当 session `bef73bf6-7cca-433f-b0a8-aaaecd372b26` の
+`files/unit-extrema-choice-sub-receipt.txt` をSHA-256
+`7e4b583cfff3b8249bbc9ebf82d422c286db4a3535c3db5b7569079823dfcb55`
+で照合。以下は候補担当の別実測。PG18.7/19.0通常Bookwormの親では、
+非空unit MIN/MAXの両choice減算による正・負は尺度16000で成功、17000で早期
+`22003`、17000のゼロは成功、空は0行。候補では正・負・ゼロの比較、
+選択/未選択 `22012`・空・NULL・真のSQL numeric公開時の `22003` を確認。
+要求別01G11警告/DETAILは各1/2/0件、合計各612。必要helper欠落/無所有時の
+fallbackと不要divideへの非依存を保持。別instrumentationの減算traceは
+右choice内16乗算→左16をunit 1/2/0行で32/64/0回。公開値の測定と区別する。
+
+除算の製品変更はない。両choiceのP/P、P/(2P)、P/(3P)と到達ゼロの有限対照は
+親・候補の両版で期待どおり、直接商の宣言/公開尺度は1000。この直接形では
+広尺度結果を作れず、一般除算の適合は未検証。
+候補のclean対象SQL5/5・全TAP231/231・static42/42は独立候補の指紋に帰属。
+PG18/19 raw SHA-256は
+`a103420556ae541b81cc3350fb298c23589259ba461b980812f8547fa28b46b2` /
+`7020122d343af2621fb770e37eb361a0bfabd3b011aad2a15a3e11de5cc3f718`、
+staticは `08cda6a3174d8abbb3d40f265855b1b2b0931422940a50dc87355eccee2c382c`。
+
+規範はコーディネーターの原本/Cor.1別照合に帰属：§14.11 GR3(b)、§20.7、
+§20.9 SR6/SR8(c)/GR5/GR7(a)(iii)、§20.21 SR1(b)(ii)/(iv)・GR5。
+Cor.1は当該SR1/GR5の選択を変更しない。対象は非optional・非grouped単位
+MIN/MAXの即時exact比較で、同宣言・非再帰closed CASE/COALESCEの既存ペア
+gateへのSUBTRACT追加だけ。nested choice・NULLIF資格・mixed scale・一般GROUP・
+open/replay・C26/C33等は未確認。旧4構成の結果を新入力へ転記しない。
+台帳/scope/verdict/C26/C33、main/push/PR/tag・既存保護refは変更していない。
+
 ## 再開点追記：C7/C31 CASE複数警告のwire証拠（2026-12-24）
 
 中央親 `019655211000034c0d1ee809e4fda5f8a95e9569` から、

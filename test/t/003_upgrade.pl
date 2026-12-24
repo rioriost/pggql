@@ -195,9 +195,9 @@ is($node->safe_psql('postgres', q{
             FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
                 FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
                     FOREACH form IN ARRAY ARRAY['direct','left_add','right_add','left_sub','right_sub',
-                        'mul_left','mul_right','plus','minus','pair_add','pair_mul'] LOOP
+                        'mul_left','mul_right','plus','minus','pair_add','pair_sub','pair_mul'] LOOP
                         IF form<>'direct' AND slot=4 THEN CONTINUE; END IF;
-                        IF form IN ('pair_add','pair_mul') AND slot<>1 THEN CONTINUE; END IF;
+                        IF form IN ('pair_add','pair_sub','pair_mul') AND slot<>1 THEN CONTINUE; END IF;
                         q := 'MATCH (:One) RETURN '||fn||'('||quant||
                             CASE form WHEN 'left_add' THEN '('||operand||'+0)'
                                 WHEN 'right_add' THEN '(0+('||operand||'))'
@@ -208,10 +208,11 @@ is($node->safe_psql('postgres', q{
                                 WHEN 'plus' THEN '(+('||operand||'))'
                                 WHEN 'minus' THEN '(-('||operand||'))'
                                 WHEN 'pair_add' THEN '('||operand||'+(CASE WHEN TRUE THEN '||p||' ELSE '||p||' END))'
+                                WHEN 'pair_sub' THEN '('||operand||'-(CASE WHEN TRUE THEN ('||p||'*2) ELSE ('||p||'*2) END))'
                                 WHEN 'pair_mul' THEN '('||operand||'*(CASE WHEN TRUE THEN '||p||' ELSE '||p||' END))'
                                 ELSE operand END||
-                            CASE WHEN form IN ('right_sub','minus') THEN ')<0 AS v' ELSE ')>0 AS v' END;
-                        wanted := CASE WHEN form IN ('left_add','right_add','left_sub','right_sub','pair_add')
+                            CASE WHEN form IN ('right_sub','minus','pair_sub') THEN ')<0 AS v' ELSE ')>0 AS v' END;
+                        wanted := CASE WHEN form IN ('left_add','right_add','left_sub','right_sub','pair_add','pair_sub')
                             THEN coalesce(add_states[slot],states[slot])
                             ELSE states[slot] END;
                         state := '00000';

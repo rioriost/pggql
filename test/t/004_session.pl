@@ -702,6 +702,8 @@ my ($extrema_rc, $extrema_out, $extrema_err) = $node->psql('postgres', $owner . 
                             '(-NULLIF('||p||','||p||'))',
                             '((CASE WHEN FALSE THEN '||p||' END)+COALESCE('||p||','||p||'))',
                             '(COALESCE('||p||','||p||')+(CASE WHEN FALSE THEN '||p||' END))',
+                            '((CASE WHEN FALSE THEN '||p||' END)-COALESCE('||p||','||p||'))',
+                            '(COALESCE('||p||','||p||')-(CASE WHEN FALSE THEN '||p||' END))',
                             '((CASE WHEN FALSE THEN '||p9||' END)*COALESCE('||p9||','||p9||'))',
                             '(COALESCE('||p9||','||p9||')*(CASE WHEN FALSE THEN '||p9||' END))'] LOOP
                             q := 'MATCH (:'||label||') RETURN '||
@@ -728,9 +730,9 @@ while ($extrema_err =~ /INFO:\s+00000: unit extrema NULL expected=(\d+)\n(.*?)(?
     my @details = ($messages =~ /DETAIL:\s+Status: warn: null value eliminated in set function/g);
     push @extrema_case_counts, [$expected, scalar @warnings, scalar @details];
 }
-my @expected_extrema_counts = map { [$_,$_,$_] } ((1) x 180, (2) x 180, (0) x 180);
+my @expected_extrema_counts = map { [$_,$_,$_] } ((1) x 204, (2) x 204, (0) x 204);
 is_deeply([$extrema_rc, scalar @extrema_warnings, scalar @extrema_details, \@extrema_case_counts],
-    [0,540,540,\@expected_extrema_counts],
+    [0,612,612,\@expected_extrema_counts],
     'each unit extrema NULL emits one warning and detail per binding') or diag($extrema_err);
 
 is($node->safe_psql('postgres', q{
