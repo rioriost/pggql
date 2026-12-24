@@ -5789,7 +5789,8 @@ collect_yield_heading_names(const GqlQuery *input, List *names)
 
 /* §§16.3 SR20 and 22.13 CR1 compare whole record headings, not
  * just shared identities. Defer until later syntax cannot change
- * the root scope; labels and graph contents supply no evidence here. */
+ * the root scope; labels and graph contents supply no evidence here.
+ * §14.4 SR4(f)(i) also lowers an ordinary OPTIONAL through a simple MATCH. */
 static void
 flag_match_headings(GqlParser *parser, const GqlQuery *query)
 {
@@ -5803,7 +5804,7 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 	if (parser->flags == NULL || query != parser->match_flag_query ||
 		query->select_input != NULL || query->composite_steps != NIL ||
 		query->is_select || query->mutation != GQL_MUTATION_NONE ||
-		query->optional_match || query->optional_chain || query->quantified ||
+		query->optional_chain || query->quantified ||
 		gql_has_path_selection(query) || query->match_mode != GQL_MATCH_UNSPECIFIED ||
 		query->let_names != NIL || parser->let_bindings != NIL ||
 		query->has_for_statement || query->inline_call != NULL ||
@@ -7999,6 +8000,8 @@ start_sequence:
 
 		if (optional)
 			close_opt = parse_optional_match_prefix(parser);
+		if (close_opt != '\0' && query == parser->match_flag_query)
+			parser->match_flag_query = NULL;
 		parse_match(parser, query, &written_edges);
 		if (close_opt != '\0')
 			expect_token(parser, close_opt);
@@ -16831,7 +16834,7 @@ parse_query(const char *source, List **flags, Jsonb *json_parameters, HTAB *boun
 	if (root)
 		query->program_input = root->types;
 	next_token(&parser);
-	if (flags != NULL && keyword(&parser, "MATCH"))
+	if (flags != NULL && (keyword(&parser, "MATCH") || keyword(&parser, "OPTIONAL")))
 		parser.match_flag_query = query;
 	while (starts_session_command(&parser))
 	{

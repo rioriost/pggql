@@ -4251,6 +4251,41 @@ fixed_result_query(const char *graph, const char *source)
 	return query;
 }
 
+/* Inspect the simple MATCH inside §14.4's ordinary OPTIONAL lowering,
+ * before its nullable output can obscure the two comparison operands. */
+PG_FUNCTION_INFO_V1(pg_gql_test_optional_match_heading);
+
+Datum
+pg_gql_test_optional_match_heading(PG_FUNCTION_ARGS)
+{
+	GqlQuery   *query;
+	GqlPatternSites sites;
+	ListCell   *cell;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
+								text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	VERIFY(query->optional_match && !query->select_input && !query->nmatch_clauses);
+	VERIFY(!query->sites->match.input.record->fields);
+	VERIFY(!query->sites->match.input.table->element->fields);
+	sites = gql_pattern_sites(query, &query->sites->linear.input, query->npatterns, query->where);
+	VERIFY(!sites.combined->fields && !sites.combined->open);
+	VERIFY(!sites.inner->open && list_length(sites.inner->fields) == PG_GETARG_INT32(2));
+	VERIFY(sites.comparable == (PG_GETARG_INT32(2) == 0));
+	foreach(cell, sites.inner->fields)
+	{
+		const GqlTypeField *field = lfirst(cell);
+		const GqlValueType *output =
+			gql_closed_field_type(query->sites->match.output.table->element, field->name);
+
+		VERIFY(!field->type->nullable);
+		VERIFY(field->type->family == GQL_TYPED_NODE || field->type->family == GQL_TYPED_EDGE);
+		VERIFY(output && output->nullable && output->family == field->type->family);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_fixed_match_packing);
 
 Datum

@@ -9077,7 +9077,9 @@ BEGIN
             ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GQ15'),q;
         ELSE
             ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=
-                CASE WHEN starts_with(q,'MATCH ') THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,q;
+                CASE WHEN starts_with(q,'MATCH ') THEN ARRAY['GA04@1']
+                     WHEN starts_with(q,'OPTIONAL MATCH ') THEN ARRAY['GA04@10']
+                     ELSE ARRAY[]::text[] END,q;
         END IF;
         ASSERT pg_temp.aggregate_site('USE set_sites '||q,'INT64',false),q;
         ASSERT (SELECT count(*)=item.rows AND bool_and(v=item.want)
@@ -9260,7 +9262,7 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
     ASSERT (SELECT a AND b AND c AND d FROM gql.request(q) t(a boolean,b boolean,c boolean,d boolean)),q;
     q := 'OPTIONAL MATCH (n)-[e:Missing]->() RETURN MIN(n) IS NULL AS a,MAX(e) IS NULL AS b';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@10'],q;
     ASSERT (SELECT a AND b FROM gql.request(q) t(a boolean,b boolean)),q;
 END $unit_domains$;
 

@@ -2085,8 +2085,8 @@ BEGIN
             q := format('%1$s RETURN %2$s AS f, NULL=(%2$s) AS l, (%2$s)=(NULL) AS r, ' ||
                         'CASE NULL WHEN = (%2$s) THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END AS c',
                         graph_input.column1,peer.column1);
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN graph_input.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN graph_input.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'ctx25'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN graph_input.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN graph_input.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END,'ctx25'),q;
             SELECT count(*), coalesce(bool_and(l IS NULL AND r IS NULL AND c IS FALSE AND
                    (f IS NULL) = (peer.column2 OR graph_input.column2<>2)),true)
             INTO rows,valid FROM gql.request(q,input) t(f float8,l boolean,r boolean,c boolean);
@@ -2320,8 +2320,8 @@ BEGIN
     ) forms(prefix,operand,cardinality,expected) LOOP
         q := sample.prefix || format('RETURN COUNT(%1$s) AS c,+COUNT(%1$s) AS p,-COUNT(%1$s) AS m',
                                      sample.operand);
-        ASSERT pg_temp.check_heading_flags(q, CASE WHEN sample.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
-        ASSERT pg_temp.check_heading_flags(q, CASE WHEN sample.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'ctx25'),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN sample.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN sample.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN sample.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN sample.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END,'ctx25'),q;
         ASSERT (SELECT count(*)=sample.cardinality AND (sample.cardinality=0 OR
                        bool_and(c=sample.expected AND p=c AND m=-c))
                 FROM gql.request(q) t(c bigint,p bigint,m bigint)),q;
@@ -3591,8 +3591,8 @@ BEGIN
         ('MATCH (n:SortRefStart) ORDER BY n RETURN n.mark IS TRUE AS v',ARRAY[true,false],ARRAY[1]),
         ('MATCH (n:SortRefStart) ORDER BY n ORDER BY n DESC RETURN n.mark IS TRUE AS v',ARRAY[false,true],ARRAY[1]),
         ('MATCH ()-[e:SortRefLink]->() ORDER BY e DESC RETURN e.mark IS TRUE AS v',ARRAY[false,true],ARRAY[1]),
-        ('OPTIONAL MATCH (n:SortRefMissing) ORDER BY n RETURN n IS NULL AS v',ARRAY[true],ARRAY[]::integer[]),
-        ('OPTIONAL MATCH ()-[e:SortRefMissing]->() ORDER BY e RETURN e IS NULL AS v',ARRAY[true],ARRAY[]::integer[]),
+        ('OPTIONAL MATCH (n:SortRefMissing) ORDER BY n RETURN n IS NULL AS v',ARRAY[true],ARRAY[10]),
+        ('OPTIONAL MATCH ()-[e:SortRefMissing]->() ORDER BY e RETURN e IS NULL AS v',ARRAY[true],ARRAY[10]),
         ('MATCH (n:SortRefMissing) ORDER BY n RETURN n IS NULL AS v',ARRAY[]::boolean[],ARRAY[1]),
         ('MATCH ()-[e:SortRefMissing]->() ORDER BY e RETURN e IS NULL AS v',ARRAY[]::boolean[],ARRAY[1]),
         ('OPTIONAL MATCH (n:SortRefStart) ORDER BY n MATCH (n:SortRefStart) RETURN n IS NULL AS v',ARRAY[false,false],ARRAY[]::integer[]),
@@ -4608,7 +4608,8 @@ END $nullif_stored_operands$;
 
 -- §5.3.1 D4. A NULL reference stops the property read. LEFT and
 -- RIGHT then return NULL before checking the length. COUNT(*) still
--- counts the row supplied by OPTIONAL MATCH.
+-- counts the row supplied by OPTIONAL MATCH. The named heading is
+-- independently an extension; the operator checks remain unchanged.
 DO $rule_transfer$
 DECLARE
     unmatched constant text := 'MATCH (n:RuleTransferMissing)';
@@ -4621,15 +4622,17 @@ DECLARE
     word gql.property_scalar;
 BEGIN
     PERFORM gql.request('INSERT (:RuleTransferString {s:''fox''})');
-    SELECT ARRAY(SELECT feature_id FROM gql.flag('OPTIONAL '||unmatched||count_result)) INTO flags;
-    ASSERT cardinality(flags) = 0, 'COUNT flags: '||flags::text;
+    SELECT ARRAY(SELECT feature_id||'@'||character_position
+                 FROM gql.flag('OPTIONAL '||unmatched||count_result)) INTO flags;
+    ASSERT flags = ARRAY['GA04@10'], 'COUNT flags: '||flags::text;
     SELECT nrows INTO STRICT counted FROM gql.request('OPTIONAL '||unmatched||count_result) t(nrows bigint);
     ASSERT counted = 1, format('count on optional row: %s',counted);
     ASSERT NOT EXISTS (SELECT FROM gql.request(unmatched||count_result) t(nrows bigint)), 'count on empty input';
     FOREACH slice IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
         q := format(' RETURN %s(n.s,-1) AS word',slice);
-        SELECT ARRAY(SELECT feature_id FROM gql.flag('OPTIONAL '||unmatched||q)) INTO flags;
-        ASSERT cardinality(flags) = 0, q||' flags: '||flags::text;
+        SELECT ARRAY(SELECT feature_id||'@'||character_position
+                     FROM gql.flag('OPTIONAL '||unmatched||q)) INTO flags;
+        ASSERT flags = ARRAY['GA04@10'], q||' flags: '||flags::text;
         SELECT t.word INTO STRICT word
         FROM gql.request('OPTIONAL '||unmatched||q) t(word gql.property_scalar);
         ASSERT word IS NULL,q;
@@ -6907,8 +6910,8 @@ BEGIN
         ('','MIN(NULL)','',1)
     ) cases(prefix,peer,declared,cardinality) LOOP
         q := fixture.prefix || 'RETURN (NULL) = ' || fixture.peer || ' AS v';
-        ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
-        ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END),q;
+        ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
         ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,
             CASE WHEN fixture.declared='' THEN 0 ELSE 1 END),q;
         SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
@@ -6982,8 +6985,8 @@ BEGIN
     ) cases(prefix,peer,declared,cardinality) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN (%s) = (NULL) AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,
                 CASE WHEN fixture.declared='' THEN 0 ELSE 1 END),q;
             SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
@@ -7046,8 +7049,8 @@ BEGIN
     ) cases(prefix,peer,cardinality) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN (NULL) = %s AS v','RETURN %s = NULL AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
             SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
             FROM gql.request(q) t(v boolean);
@@ -7095,8 +7098,8 @@ BEGIN
                                    THEN fixture.material ELSE fixture.padded END,'UTF8')) = count(*)
                     FROM gql.request(q) t(v gql.property_scalar)),q;
             q := format('%s RETURN (NULL) = %s AS l,%s = NULL AS r',pattern,fixture.peer,fixture.peer);
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',
                 format('%s RETURN (NULL) = %s AS v',pattern,fixture.peer),'STRING',1),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',
@@ -7106,8 +7109,8 @@ BEGIN
                     FROM gql.request(q) t(l boolean,r boolean)),q;
             q := format('%s RETURN CASE NULL WHEN = %s THEN TRUE
                          WHEN = (NULL) THEN TRUE ELSE FALSE END AS v',pattern,fixture.peer);
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
             ASSERT (SELECT count(*) = CASE WHEN pattern='MATCH (n:AbsentProbe)' THEN 0 ELSE 1 END
                            AND count(*) FILTER (WHERE v IS FALSE) = count(*)
@@ -7194,8 +7197,8 @@ BEGIN
         FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_closed',q,fixture.declared,1),q;
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_closed'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END,'comparison_null_closed'),q;
             SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
                 FROM gql.request('USE comparison_null_closed '||q) t(v boolean);
             ASSERT nrows=nnull AND nrows=fixture.cardinality,q;
@@ -7221,8 +7224,8 @@ BEGIN
     ) cases(prefix,peer,declared,cardinality) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,1),q;
             SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
                 FROM gql.request(q) t(v boolean);
@@ -7255,8 +7258,8 @@ BEGIN
     ) cases(prefix,peer,declared,cardinality) LOOP
         FOREACH pattern IN ARRAY ARRAY['RETURN NULL = %s AS v','RETURN %s = (NULL) AS v'] LOOP
             q := fixture.prefix || format(pattern,fixture.peer);
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END),q;
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END,'comparison_null_open'),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,fixture.declared,1),q;
             SELECT count(*),count(*) FILTER (WHERE v IS NULL) INTO nrows,nnull
                 FROM gql.request(q) t(v boolean);
@@ -7574,7 +7577,7 @@ BEGIN
     ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'EDGE',1),q;
     ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL) FROM gql.request(q) t(v boolean)),q;
     q := 'OPTIONAL MATCH (n:Absent)-[e:Link]->(m:Tail) RETURN COALESCE(NULLIF(e,(NULL)),e) IS NULL AS v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[10],'reference_null_open'),q;
     ASSERT pg_temp.check_comparison_null_sites('reference_null_open',q,'EDGE',1),q;
     ASSERT (SELECT count(*)=1 AND bool_and(v) FROM gql.request(q) t(v boolean)),q;
     q := 'MATCH (n:Absent)-[e:Link]->(m:Tail) RETURN n = (NULL) AS v';
@@ -7684,8 +7687,8 @@ BEGIN
             ('MATCH (n:Absent)-[e:Link]->(m:Tail)',0)
         LOOP
             q := format('%s RETURN COALESCE(%s,$p) AS v',choice.column1,fixture.variable);
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END) AND
-                pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'reference_null_open'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END) AND
+                pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END,'reference_null_open'),q;
             EXECUTE format('SELECT count(*) AS n,
                     count(*) FILTER (WHERE gql.property_scalar_send(v)=gql.property_scalar_send($3)) AS matched
                     FROM gql.request($1,$2) t(v %s)',fixture.carrier)
@@ -7695,8 +7698,8 @@ BEGIN
                         'CASE NULL WHEN = MIN($p) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS c, ' ||
                         'CASE $q WHEN = MAX($p) THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END AS t',
                         choice.column1,fixture.variable);
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END) AND
-                pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[]::integer[] END,'reference_null_open'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END) AND
+                pg_temp.check_heading_flags(q, CASE WHEN choice.column1 LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END,'reference_null_open'),q;
             ASSERT (SELECT count(*)=choice.column2 AND
                            count(*) FILTER (WHERE l IS NULL AND r IS NULL AND c IS FALSE AND t IS FALSE)=count(*)
                     FROM gql.request(q,args) t(l boolean,r boolean,c boolean,t boolean)),q;
@@ -9191,7 +9194,7 @@ BEGIN
         ('ORDER BY %s RETURN TRUE AS v',1,ARRAY[]::integer[]),
         ('MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS v',2,ARRAY[1]),
         ('MATCH (n:Absent) ORDER BY %s RETURN TRUE AS v',0,ARRAY[1]),
-        ('OPTIONAL MATCH (n:Absent) ORDER BY %s RETURN TRUE AS v',1,ARRAY[]::integer[]),
+        ('OPTIONAL MATCH (n:Absent) ORDER BY %s RETURN TRUE AS v',1,ARRAY[10]),
         ('MATCH (n:SortRow) ORDER BY %s MATCH (a:Anchor) RETURN TRUE AS v',2,NULL),
         ('MATCH (a:Anchor) RETURN EXISTS { MATCH (n:SortRow) ORDER BY %s RETURN TRUE AS hit } AS v',1,ARRAY[]::integer[])
     ) AS t(source,rows,heading_positions)

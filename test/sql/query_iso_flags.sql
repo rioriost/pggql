@@ -35,7 +35,10 @@ BEGIN
         ('MATCH (n) MATCH (m) RETURN TRUE AS v', ARRAY[1,11]),
         ('MATCH (n) MATCH () RETURN TRUE AS v', ARRAY[1,11]),
         ('MATCH () MATCH (n) RETURN TRUE AS v', ARRAY[10]),
-        ('MATCH (n) RETURN 1=TRUE AS v', ARRAY[1,19])
+        ('MATCH (n) RETURN 1=TRUE AS v', ARRAY[1,19]),
+        ('OPTIONAL MATCH (n) RETURN TRUE AS v', ARRAY[10]),
+        ('OPTIONAL MATCH () RETURN TRUE AS v', ARRAY[]::integer[]),
+        ('/* 時 */ OPTIONAL MATCH (n) RETURN TRUE AS v', ARRAY[18])
     ) t(source,expected) LOOP
         observed := ARRAY(SELECT character_position FROM gql.flag(c.source)
                           WHERE feature_id='GA04' ORDER BY character_position);
@@ -49,8 +52,8 @@ BEGIN
     -- Other input/scope constructors are not diagnosed by this bounded
     -- check. Their existing feature flags and comparison sites remain.
     FOREACH q IN ARRAY ARRAY[
-        'OPTIONAL MATCH (n) RETURN TRUE AS v',
         'MATCH (n) OPTIONAL MATCH (m) RETURN TRUE AS v',
+        'OPTIONAL MATCH (n) MATCH (m) RETURN TRUE AS v',
         'MATCH (n) RETURN TRUE AS v UNION ALL MATCH (m) RETURN TRUE AS v',
         'MATCH (n) RETURN n NEXT MATCH (n) RETURN TRUE AS v',
         'LET x=1 MATCH (n) RETURN TRUE AS v',
@@ -70,6 +73,74 @@ BEGIN
                            WHERE feature_id='GA04'),q;
     END LOOP;
 END $match_heading_flags$;
+ROLLBACK;
+
+-- §14.4 SR4(f)(i) lowers an ordinary OPTIONAL MATCH through a simple
+-- MATCH. GQ21 belongs to explicit blocks, not to this required syntax.
+BEGIN;
+CREATE FUNCTION pg_temp.check_optional_match_heading(text,text,integer) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_optional_match_heading' LANGUAGE C STRICT;
+DO $optional_match_heading_flags$
+DECLARE
+    c record;
+    q text;
+    graph_name text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH flag_optional_heading ANY');
+    PERFORM gql.request('SESSION SET GRAPH flag_optional_heading');
+    PERFORM gql.request('INSERT (:C20One {v:7}),(:C20Many {v:11}),(:C20Many {v:13})');
+
+    FOR c IN SELECT * FROM (VALUES
+        ('C20Missing', ARRAY[NULL::integer], ARRAY[true], ARRAY[true]),
+        ('C20One', ARRAY[7], ARRAY[false], ARRAY[true]),
+        ('C20Many', ARRAY[11,13], ARRAY[false,false], ARRAY[true,true])
+    ) t(label, named_values, named_nulls, anonymous_values) LOOP
+        q := format('OPTIONAL MATCH (n:%s) RETURN n.v AS v',c.label);
+        ASSERT pg_temp.check_optional_match_heading('flag_optional_heading',q,1),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@10'],q;
+        FOREACH graph_name IN ARRAY ARRAY[NULL::text,'','missing_optional_heading','flag_optional_heading'] LOOP
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,graph_name))=ARRAY['GA04@10'],q;
+        END LOOP;
+        ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
+                     FROM gql.request(q) t(v gql.property_scalar) ORDER BY 1)
+            IS NOT DISTINCT FROM c.named_values,q;
+        q := format('OPTIONAL MATCH (n:%s) RETURN n IS NULL AS v',c.label);
+        ASSERT ARRAY(SELECT v FROM gql.request(q) t(v boolean))
+            IS NOT DISTINCT FROM c.named_nulls,q;
+
+        q := format('OPTIONAL MATCH (:%s) RETURN TRUE AS v',c.label);
+        ASSERT pg_temp.check_optional_match_heading('flag_optional_heading',q,0),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'flag_optional_heading')),q;
+        ASSERT ARRAY(SELECT v FROM gql.request(q) t(v boolean))
+            IS NOT DISTINCT FROM c.anonymous_values,q;
+    END LOOP;
+
+    q := 'OPTIONAL MATCH (n:C20One)-[e:C20Missing]->(m) RETURN n AS v';
+    ASSERT pg_temp.check_optional_match_heading('flag_optional_heading',q,3),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@10'],q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading'))=ARRAY['GA04@10'],q;
+    ASSERT ARRAY(SELECT v IS NULL FROM gql.request(q) t(v gql.typed_node_value))=ARRAY[true],q;
+
+    q := 'MATCH (:C20Missing) RETURN TRUE AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
+    q := 'MATCH (n:C20One) RETURN n.v AS v';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+    ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
+                 FROM gql.request(q) t(v gql.property_scalar))=ARRAY[7],q;
+
+    FOR c IN SELECT * FROM (VALUES
+        ('OPTIONAL { MATCH (n:C20Missing) } RETURN n AS v', ARRAY['GQ21@1']),
+        ('OPTIONAL ( MATCH (n:C20Missing) ) RETURN n AS v', ARRAY['GQ21@1']),
+        ('RETURN EXISTS { OPTIONAL MATCH (n:C20Missing) RETURN n AS v } AS v', ARRAY[]::text[]),
+        ('OPTIONAL MATCH (n:C20One) RETURN EXISTS { MATCH (m:C20Missing) RETURN m } AS v', ARRAY[]::text[])
+    ) t(source, expected) LOOP
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(c.source))=c.expected,c.source;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(c.source,'flag_optional_heading'))=c.expected,c.source;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $optional_match_heading_flags$;
 ROLLBACK;
 
 -- Static witnesses for the 228 optional IDs in the 2024 feature catalog.
@@ -814,7 +885,7 @@ BEGIN
         ('MATCH (n:FlagProbe) ORDER BY (n.word) RETURN n', ARRAY[1]),
         ('MATCH (n:FlagProbe)-[e:Arc]->(m) RETURN e.word AS sort_word ORDER BY sort_word', ARRAY[1]),
         ('MATCH (n:FlagProbe) MATCH (m:FlagProbe)-[e:Arc]->(n) ORDER BY e.word RETURN m', ARRAY[1,21]),
-        ('OPTIONAL MATCH (n:FlagProbe)-[e:Arc]->(m) RETURN m.word AS sort_word ORDER BY sort_word', ARRAY[]::integer[])
+        ('OPTIONAL MATCH (n:FlagProbe)-[e:Arc]->(m) RETURN m.word AS sort_word ORDER BY sort_word', ARRAY[10])
     ) AS cases(statement,heading) LOOP
         query := fixture.statement;
         key_position := strpos(query,'ORDER BY ') + length('ORDER BY ');
@@ -875,9 +946,9 @@ BEGIN
         SELECT array_agg(feature_id ORDER BY feature_id,character_position) AS features,
                array_agg(character_position ORDER BY feature_id,character_position) AS positions
         INTO without_graph FROM gql.flag(query) WHERE feature_id<>'GA04';
-        -- OPTIONAL is outside this bounded heading check; the other
-        -- fixtures introduce named root headings independently of ORDER BY.
-        heading := CASE WHEN query LIKE 'OPTIONAL %' THEN ARRAY[]::integer[] ELSE ARRAY[1] END;
+        -- The comparison belongs to MATCH, after an ordinary OPTIONAL
+        -- prefix when present; it is independent of the ORDER BY key.
+        heading := CASE WHEN query LIKE 'OPTIONAL %' THEN ARRAY[10] ELSE ARRAY[1] END;
         ASSERT ARRAY(SELECT character_position FROM gql.flag(query) WHERE feature_id='GA04')=heading,query;
         ASSERT EXISTS (SELECT FROM gql.flag(query) WHERE feature_id = 'GQ14'),query;
         ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_open') WHERE feature_id = 'GA04')

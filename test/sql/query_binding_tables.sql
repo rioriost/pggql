@@ -3381,7 +3381,7 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(c bigint));
     q := 'OPTIONAL MATCH (n:Missing) RETURN MIN(n) AS lo,COUNT(n) AS c,COUNT(*) AS d';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@10'];
     ASSERT (SELECT lo IS NULL AND c=0 AND d=1
         FROM gql.request(q) t(lo gql.typed_node_value,c bigint,d bigint));
     q := 'MATCH (n:N) RETURN EXISTS { MATCH (m:Missing) RETURN COUNT(n) AS c } AS a,
