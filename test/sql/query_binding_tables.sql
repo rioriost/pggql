@@ -2445,6 +2445,67 @@ BEGIN
     ASSERT (SELECT count(*)=3 AND bool_and(c=1) FROM gql.request(q) t(c bigint));
 END $distinct_fields$;
 
+-- §§14.11 GR3–4, 22.11 GR2d and 22.12 GR2. Numerically equal rows
+-- have complementary exact/FLOAT tags. Keep one complete input row,
+-- not independently chosen field representatives, in either column order.
+DO $distinct_whole_rows$
+DECLARE
+    expected text[];
+    observed text[];
+    expected_all text[];
+    swapped boolean;
+    adjacent int;
+    quantifier text;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH distinct_whole_rows ANY');
+    PERFORM gql.request('SESSION SET GRAPH distinct_whole_rows');
+    PERFORM gql.request('INSERT (:N {x:9007199254740992,y:1e0}),(:N {x:9007199254740992e0,y:1})');
+    -- SQL scalar packers form an independent, tag-preserving oracle.
+    SELECT array_agg(encode(gql.property_scalar_send(x),'hex')||':'||
+                     encode(gql.property_scalar_send(y),'hex') ORDER BY i)
+    INTO expected FROM (VALUES
+        (1,gql.pack_exact_scalar(9007199254740992),gql.pack_property_scalar(1::float8)),
+        (2,gql.pack_property_scalar(9007199254740992::float8),gql.pack_exact_scalar(1)),
+        (3,gql.pack_exact_scalar(9007199254740993),gql.pack_property_scalar(1::float8))
+    ) AS fixed(i,x,y);
+    FOR adjacent IN 0..1 LOOP
+        IF adjacent=1 THEN
+            PERFORM gql.request('INSERT (:N {x:9007199254740993,y:1e0})');
+        END IF;
+        SELECT array_agg(v ORDER BY v) INTO expected_all
+        FROM unnest(expected[1:2+adjacent]) AS fixed(v);
+        FOREACH swapped IN ARRAY ARRAY[false,true] LOOP
+            FOREACH quantifier IN ARRAY ARRAY['ALL','DISTINCT'] LOOP
+                q := format('MATCH (n:N) RETURN %s n.%s AS a,n.%s AS b',quantifier,
+                            CASE WHEN swapped THEN 'y' ELSE 'x' END,
+                            CASE WHEN swapped THEN 'x' ELSE 'y' END);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'distinct_whole_rows')),q;
+                SELECT array_agg(k ORDER BY k) INTO observed FROM (
+                    SELECT encode(gql.property_scalar_send(CASE WHEN swapped THEN b ELSE a END),'hex')||':'||
+                           encode(gql.property_scalar_send(CASE WHEN swapped THEN a ELSE b END),'hex') AS k
+                    FROM gql.request(q) AS t(a gql.property_scalar,b gql.property_scalar)
+                ) AS normalized;
+                IF quantifier='ALL' THEN
+                    ASSERT observed=expected_all,q;
+                ELSE
+                    ASSERT cardinality(observed)=1+adjacent AND
+                           (SELECT count(*)=1 FROM unnest(observed) AS representatives(k)
+                            WHERE k=ANY(expected[1:2])) AND
+                           (adjacent=0 OR expected[3]=ANY(observed)),q;
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    q := 'MATCH (n:Missing) RETURN DISTINCT n.x AS a,n.y AS b';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'distinct_whole_rows')),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) AS t(a gql.property_scalar,b gql.property_scalar)),q;
+    PERFORM gql.request('SESSION SET GRAPH distinct_rows');
+    PERFORM gql.request('DROP GRAPH distinct_whole_rows');
+END $distinct_whole_rows$;
+
 -- §22.12 GR2 f. The SQL btree order covers all tags but a GQL
 -- DISTINCT cannot silently rank incompatible dynamic values.
 DO $distinct_domains$
