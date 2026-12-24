@@ -10779,6 +10779,204 @@ pg_gql_test_grouped_children(PG_FUNCTION_ARGS pg_attribute_unused())
 	PG_RETURN_BOOL(true);
 }
 
+static void
+check_empty_heading_values(const char *source, const GqlQuery *query,
+						   int rows, bool null_only, bool parent, bool hit)
+{
+	Oid			argtype = TEXTOID;
+	Datum		argument = CStringGetTextDatum(source);
+
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) UNION ALL SELECT FROM gql.flag($1,'ctx25')",
+							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 0);
+	/* Compare the native image with the public scalar adapter. Neither
+	 * execution supplies a narrowing SQL type modifier. */
+	for (int adapted = 0; adapted < 2; adapted++)
+	{
+		StringInfoData sql;
+		ListCell   *cell;
+
+		initStringInfo(&sql);
+		appendStringInfoString(&sql, "SELECT * FROM gql.request($1) t(");
+		foreach(cell, query->projections)
+		{
+			const GqlExpr *expr = lfirst(cell);
+			int			col = foreach_current_index(cell) - parent;
+			Oid			type = expr->type;
+
+			if (adapted)
+			{
+				if (col < 0 || null_only || col == 1)
+					type = BOOLOID;
+				else
+					type = col == 0 ? NUMERICOID : TEXTOID;
+			}
+			appendStringInfo(&sql, "%s%s %s", cell == list_head(query->projections) ? "" : ",",
+							 quote_identifier(expr->alias), format_type_be_qualified(type));
+		}
+		appendStringInfoChar(&sql, ')');
+		VERIFY(SPI_execute_with_args(sql.data, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+		VERIFY(SPI_processed == rows && SPI_tuptable->tupdesc->natts == (null_only ? 1 : 4) + parent);
+		for (uint64 row = 0; row < SPI_processed; row++)
+		{
+			HeapTuple	tuple = SPI_tuptable->vals[row];
+			TupleDesc	desc = SPI_tuptable->tupdesc;
+
+			for (int index = 0; index < desc->natts; index++)
+			{
+				int			col = index - parent;
+				Oid			type = TupleDescAttr(desc, index)->atttypid;
+				bool		isnull;
+				Datum		value = SPI_getbinval(tuple, desc, index + 1, &isnull);
+				JsonbValue	scalar;
+
+				if (null_only || col == 1 || col == 3)
+				{
+					VERIFY(isnull);
+					continue;
+				}
+				VERIFY(!isnull);
+				if (type == JSONBOID)
+					VERIFY(JsonbExtractScalar(&DatumGetJsonbP(value)->root, &scalar));
+				else if (type == gql_type_oid("property_scalar"))
+				{
+					GqlPropertyScalar frame;
+
+					gql_decode_property_scalar(DatumGetByteaP(value), &frame);
+					VERIFY(col != 0 || frame.kind == GQL_PROPERTY_INT || frame.kind == GQL_PROPERTY_EXACT);
+					VERIFY(JsonbExtractScalar(&gql_property_frame_to_jsonb(value)->root, &scalar));
+				}
+				else if (type == NUMERICOID)
+				{
+					scalar.type = jbvNumeric;
+					scalar.val.numeric = DatumGetNumeric(value);
+				}
+				else if (type == TEXTOID)
+				{
+					text	   *string = DatumGetTextPP(value);
+
+					scalar.type = jbvString;
+					scalar.val.string.val = VARDATA_ANY(string);
+					scalar.val.string.len = VARSIZE_ANY_EXHDR(string);
+				}
+				else
+				{
+					VERIFY(type == BOOLOID);
+					scalar.type = jbvBool;
+					scalar.val.boolean = DatumGetBool(value);
+				}
+				if (col < 0)
+					VERIFY(scalar.type == jbvBool && scalar.val.boolean == hit);
+				else if (col == 0)
+					VERIFY(scalar.type == jbvNumeric &&
+						   !strcmp(DatumGetCString(DirectFunctionCall1(numeric_out,
+																	NumericGetDatum(scalar.val.numeric))), "7"));
+				else
+					VERIFY(scalar.type == jbvString && scalar.val.string.len == 2 &&
+						   !memcmp(scalar.val.string.val, "xy", 2));
+			}
+		}
+		pfree(sql.data);
+	}
+}
+
+/* §§4.8.1, 16.3 SR 18–20 and 19.4. Every incoming and pattern
+ * heading is empty; named MATCH cannot establish this minimum path. */
+static void
+check_empty_heading_exists(void)
+{
+	static const struct
+	{
+		const char *source;
+		int			rows;
+	} inputs[] = {{"", 1}, {"MATCH (:N) ", 2}, {"MATCH (:Missing) ", 0}};
+	static const char *const names[] = {"z", "a", "m", "b"};
+	static const uint32 families[] = {GQL_TYPED_DEC, GQL_TYPED_BOOL, GQL_TYPED_STRING, GQL_TYPED_STRING};
+	static const char mixed[] =
+		"7 AS z,UNKNOWN AS a,'xy' AS m,CASE WHEN FALSE THEN 'x' END AS b";
+
+	for (int layout = 0; layout < 2; layout++)
+		for (int c = 0; c < lengthof(inputs); c++)
+		{
+			const char *body = psprintf("%sRETURN %s", inputs[c].source, layout ? "NULL AS v" : mixed);
+			GqlQuery   *reference = fixed_result_query("ctx25", body);
+
+			check_empty_heading_values(body, reference, inputs[c].rows, layout != 0, false, false);
+			for (int r = 0; r < lengthof(inputs); r++)
+			{
+				const char *source = psprintf("%sRETURN EXISTS { %s } AS hit,%s",
+											 inputs[r].source, body, mixed);
+				GqlQuery   *query = fixed_result_query("ctx25", source);
+				GqlQuery   *child = checked_exists_child(query);
+				const GqlExpr *probe = linitial(query->projections);
+				const GqlQuery *reads[] = {query, child};
+
+				if (probe->kind == GQL_EXPR_COMPOUND)
+					probe = probe->compound->reference;
+				VERIFY(probe && probe->kind == GQL_EXPR_EXISTS && probe->exists_sql);
+				VERIFY(!probe->exists_run && !probe->exists_run_member);
+				VERIFY(!gql_type_precedence(child->sites->composite.result, reference->sites->composite.result));
+				for (int i = 0; i < lengthof(reads); i++)
+				{
+					const GqlQuerySites *sites = reads[i]->sites;
+					int			columns = i ? (layout ? 1 : 4) : 5;
+
+					VERIFY(gql_unit_child_input(&sites->composite.input));
+					VERIFY(!sites->composite.input.record->fields);
+					VERIFY(!sites->projection.input.record->fields &&
+						   !sites->projection.input.table->element->fields && !sites->return_row.record->fields);
+					VERIFY(gql_omitted_type(sites->projection.result));
+					VERIFY(gql_returns_working_table(&sites->composite));
+					VERIFY(sites->projection.output.table == sites->composite.result);
+					VERIFY(sites->projection.output.has_preference && sites->composite.output.has_preference);
+					VERIFY(list_length(sites->composite.output.preferred) == columns &&
+						   list_length(sites->composite.result->element->fields) == columns);
+					VERIFY(!sites->expression.output.record && !sites->expression.output.table);
+				}
+				for (int i = 0; i < lengthof(names); i++)
+				{
+					const GqlValueType *field = checked_result_field(query, names[i], families[i],
+																	 i == 1 || i == 3, i ? -1 : 0);
+					const GqlTypeField *column = list_nth(query->sites->composite.output.preferred, i + 1);
+
+					VERIFY(!strcmp(column->name, names[i]));
+					if (!layout)
+					{
+						VERIFY(!gql_type_precedence(field, checked_result_field(child, names[i], families[i],
+																		   i == 1 || i == 3, i ? -1 : 0)));
+						column = list_nth(child->sites->composite.output.preferred, i);
+						VERIFY(!strcmp(column->name, names[i]));
+					}
+				}
+				if (layout)
+				{
+					checked_result_field(child, "v", GQL_TYPED_BOOL, true, -1);
+					VERIFY(!strcmp(((GqlTypeField *) linitial(child->sites->composite.output.preferred))->name, "v"));
+				}
+				checked_result_field(query, "hit", GQL_TYPED_BOOL, false, -1);
+				VERIFY(!strcmp(((GqlTypeField *) linitial(query->sites->composite.output.preferred))->name, "hit"));
+				check_empty_heading_values(source, query, inputs[r].rows, false, true, inputs[c].rows > 0);
+			}
+		}
+	/* A nonempty EXISTS must complete RETURN, not merely count
+	 * pattern rows. Neither an empty child nor an empty caller reaches it. */
+	for (int c = 0; c < lengthof(inputs); c++)
+		for (int r = 0; r < lengthof(inputs); r++)
+		{
+			const char *source = psprintf("%sRETURN EXISTS { %sRETURN 1/0 AS bad } AS hit",
+										 inputs[r].source, inputs[c].source);
+			const char *reached = inputs[r].rows && inputs[c].rows ? "true" : "false";
+			char	   *sql = psprintf(
+				"DO $probe$ DECLARE detail text; BEGIN BEGIN"
+				" PERFORM FROM gql.request(%s) t(hit boolean); ASSERT NOT %s;"
+				" EXCEPTION WHEN SQLSTATE '22012' THEN"
+				" GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;"
+				" ASSERT %s AND detail='Status: error: data exception - division by zero';"
+				" END; END $probe$", quote_literal_cstr(source), reached, reached);
+
+			VERIFY(SPI_execute(sql, false, 0) == SPI_OK_UTILITY);
+		}
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_child_sites);
 
 Datum
@@ -10792,6 +10990,7 @@ pg_gql_test_child_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 
 	check_exists_page();
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	check_empty_heading_exists();
 	q = working_query("USE ctx25 MATCH (n:N) RETURN EXISTS { MATCH (n),(m) "
 					  "RETURN EXISTS { MATCH (n),(r) RETURN r } AS z } AS hit");
 	child = checked_exists_child(q);
