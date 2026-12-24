@@ -52,9 +52,23 @@ typedef struct Notices
 	int			truncations;
 	int			eliminations;
 	int			completions;
+	bool		trace_events;
+	int			event_count;
+	char		events[16];
 	char		code[6];
 	char		detail[128];
 } Notices;
+
+static void
+record_event(Notices *seen, char event)
+{
+	if (seen->trace_events)
+	{
+		check(seen->event_count < (int) sizeof(seen->events) - 1, "too many diagnostic events");
+		seen->events[seen->event_count++] = event;
+		seen->events[seen->event_count] = '\0';
+	}
+}
 
 static void
 receive_notice(void *arg, const PGresult *notice)
@@ -81,6 +95,7 @@ receive_notice(void *arg, const PGresult *notice)
 			check(detail && strcmp(detail, "Status: warn: null value eliminated in set function") == 0,
 				  "missing set-function warning detail");
 			seen->eliminations++;
+			record_event(seen, 'W');
 			return;
 		}
 		check(code && strcmp(code, "01G03") == 0, "missing graph warning code");
@@ -98,6 +113,7 @@ receive_notice(void *arg, const PGresult *notice)
 		memcpy(seen->code, code, sizeof(seen->code));
 		memcpy(seen->detail, detail, length + 1);
 		seen->completions++;
+		record_event(seen, 'C');
 	}
 }
 
@@ -414,6 +430,95 @@ request_warning_priority(PGconn *conn, PggqlClientSession *session, Notices *see
 	expect_session_status(session, "00000", "note: successful completion");
 }
 
+/* Distinct mandatory occurrences in the CASE condition and selected
+ * result are sequenced by the CASE rule, not by SQL column ordering. */
+static void
+request_case_warning_occurrences(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	const char *query =
+		"RETURN CASE WHEN EXISTS { RETURN COUNT(NULL) AS a } "
+		"THEN EXISTS { RETURN COUNT(NULL) AS b } ELSE FALSE END AS v";
+	const char *sql =
+		"SELECT v FROM gql.request('RETURN CASE WHEN EXISTS { RETURN COUNT(NULL) AS a } "
+		"THEN EXISTS { RETURN COUNT(NULL) AS b } ELSE FALSE END AS v') AS t(v boolean)";
+	PGresult   *res;
+	const char *params[] = {query};
+	const char *state;
+	const char *detail;
+	int			eliminations;
+	int			completions;
+	int			truncations;
+
+	PQclear(execute(conn, "SELECT gql.request('CREATE GRAPH warning_case ANY')"));
+	res = PQexecParams(conn, "SELECT count(*) FROM (SELECT * FROM gql.flag($1) UNION ALL "
+					   "SELECT * FROM gql.flag($1, 'warning_case')) AS f",
+					   1, NULL, params, NULL, NULL, 0);
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  strcmp(PQgetvalue(res, 0, 0), "0") == 0, "CASE warning path has an optional flag");
+	PQclear(res);
+	eliminations = seen->eliminations;
+	completions = seen->completions;
+	truncations = seen->truncations;
+	seen->trace_events = true;
+	seen->event_count = 0;
+	seen->events[0] = '\0';
+	res = session_request(conn, session, sql);
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 &&
+		  PQresultErrorField(res, PG_DIAG_SQLSTATE) == NULL &&
+		  PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL) == NULL &&
+		  seen->eliminations == eliminations + 2 && seen->truncations == truncations &&
+		  seen->completions == completions + 1 && strcmp(seen->events, "WWC") == 0 &&
+		  strcmp(seen->code, "01G11") == 0 &&
+		  strcmp(seen->detail, "Result: binding table\nStatus: warn: null value eliminated in set function") == 0,
+		  "CASE condition and selected result did not deliver two warnings before completion");
+	PQclear(res);
+	expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+
+	seen->event_count = 0;
+	seen->events[0] = '\0';
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('RETURN CASE WHEN EXISTS { RETURN COUNT(NULL) AS a } "
+						  "THEN TRUE ELSE EXISTS { RETURN COUNT(NULL) AS b } END AS v') AS t(v boolean)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 &&
+		  seen->eliminations == eliminations + 3 && seen->completions == completions + 2 &&
+		  strcmp(seen->events, "WC") == 0, "unselected CASE result emitted a warning");
+	PQclear(res);
+	expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+
+	seen->event_count = 0;
+	seen->events[0] = '\0';
+	res = session_request(conn, session,
+						  "SELECT v FROM gql.request('RETURN CASE WHEN EXISTS { RETURN COUNT(NULL) AS a } "
+						  "THEN CASE WHEN EXISTS { RETURN COUNT(NULL) AS b } THEN EXISTS { RETURN 1/0 AS c } "
+						  "ELSE FALSE END ELSE FALSE END AS v') AS t(v boolean)");
+	state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+	detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
+		  state && strcmp(state, "22012") == 0 && detail &&
+		  strcmp(detail, "Status: error: data exception - division by zero") == 0 &&
+		  seen->eliminations == eliminations + 5 && seen->completions == completions + 2 &&
+		  strcmp(seen->events, "WW") == 0 && PQtransactionStatus(conn) == PQTRANS_IDLE,
+		  "CASE exception did not override both delivered warnings");
+	PQclear(res);
+	expect_session_status(session, "22012", "error: data exception - division by zero");
+
+	seen->event_count = 0;
+	seen->events[0] = '\0';
+	res = session_request(conn, session, "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 &&
+		  seen->eliminations == eliminations + 5 && seen->completions == completions + 3 &&
+		  strcmp(seen->events, "C") == 0 && strcmp(seen->code, "00000") == 0 &&
+		  strcmp(seen->detail, "Result: binding table\nStatus: note: successful completion") == 0,
+		  "following request inherited a prior CASE status");
+	PQclear(res);
+	expect_session_status(session, "00000", "note: successful completion");
+	seen->trace_events = false;
+	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH warning_case')"));
+}
+
 /* §§14.11 GR3b and 20.9 GR5b. Constant AVG operands still belong to
  * each binding occurrence, before RETURN DISTINCT removes duplicates. */
 static void
@@ -615,6 +720,7 @@ warning_then_error(PGconn *conn)
 	PQclear(res);
 	request_child_outcomes(conn, &seen);
 	request_warning_priority(conn, &session, &seen);
+	request_case_warning_occurrences(conn, &session, &seen);
 	request_source_limit(conn, &session, &seen);
 	request_unit_averages(conn, &session, &seen);
 	PQfinish(conn);
