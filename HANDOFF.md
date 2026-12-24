@@ -1,3 +1,53 @@
+## 再開点追記：C16 bounded quoted repertoire と別レーン証拠（2026-12-24）
+
+中央の前HEAD `ab1fad469322434a4e37824144ecd11c36f921a8` から、候補
+`f3597e788add0388377f5e339a060ba7d06582af` へ指定どおりfast-forwardした。
+候補は前HEADを直接親とし、tree `f04df1f2b7abf2324255d8057e5a33b4b6403afd`、
+保護ref `refs/copilot/candidates/quoted-repertoire-sJD5tDTa`。
+4ファイル・501行追加のみ（test checker/README、quoted repertoire bridgeのSQL/Python）で、
+製品C、型/plan、台帳、HANDOFF、scope/verdict/formal model変更はない。
+binary net-diff SHA-256
+`9ec2b9c6dde12301ccacccff9116ba58cb1e23a7f6f778ba06ac7e6bec559145`。
+候補後のproduct/test fingerprint
+`a6c4be18177aafbf35f2f3f0aedb91a467260c37b748aefba26e1b5858a50cbd`、
+review fingerprint `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+
+**C16担当の有限実測**（receipt
+`1840b238-923c-4da7-9c0d-b00ba2a2d896/files/quoted-repertoire-receipt.txt`、
+SHA-256 `c6f480155b151e3bdc01012613c9c21db48ca344bd17c556f549cd7a887ad4b7`）。
+PG18.7/Unicode 16.0 と PG19.0/Unicode 17.0 の通常Bookwormで各432入力
+（406受理、26拒否、うち11はlexer通過後parser拒否）を、固定XML/UnicodeDataから
+実C token bytes/span/decoded text、pre-plan C expressionまたはalias、公開値まで照合し、
+graph-free/graph-aware flagsがともに空であることを確認した。対象は文字列、
+引用符付きalias、有限な空白・区切り・escapeの組合せであり、全字句集合ではない。
+XMLの784 space terminalは両元フィールドを保持して検証した後、監査コピーのみU+0020へ正規化。
+643/647/814はprose条件に基づく有限外部置換で、XMLの直接子だとは主張しない。
+U+0000はこのobserverの対象外で既存framed carrier回帰に委ねる。
+両版の `query_minimum`/`query_binding_tables` は2/2、paired checker成功、
+static checker 43/43。固定派生監査は298 inputs、249/327 distinct production IDs、
+78 missing、1,072 sites（sampled 536、partial 76、unverified 442、external 18）。
+同期Unicode、全4構成matrix、isolation/TAP、§5.2全体は未実施・未閉鎖。
+これは字句適合全域やP1適合を示すものではなく、既存指標を変更しない。
+
+**MATCH別レーン**は基底 `ab1fad4` のPG18のみ。12独立bagと7到達対照の有限観測で、
+匿名 `{}`↔`{}` は最低適格な限定実測、初回named `{}`↔`{x}` は空候補でも不等、
+後段の同名headingは局所確認にとどまる。診断候補は未採用で、PG19や他経路へ一般化しない。
+receipt SHA-256 `d109cc4a51733307bc72e1dd1913eb6172107d6a9236fb05e6f846570980033d`。
+
+**C5別レーン**は基底 `ab1fad4` のPG18/19でnative correlated EXISTSを有限観測。
+NODE/exact-scale-0/nullable-BOOL childについて2/1/0件とdescriptorを確認し、
+childは生成SQL→EXISTS、公開tuple adapterは親側のみ。これはnamed MATCH内の局所証拠。
+生成SQLを書き換えたinstrumentation実行を、通常実行の評価回数・順序の証拠へ転記しない。
+
+**C33は opt-in の別候補として未採用。** `7ee83c0a035bc90ccbe2dfa88d610b7a7ef5d20e` /
+receipt SHA-256 `7b850e458600d5f60d5bc47ff5f68ebca198dc85d453a6381c1182d9384289c9`。
+両版のpinned UCD/CLDR wrapperは成功したが、host ICUは不変で既定同期gateは拒否。
+よってこれは既定同期構成やhost Unicodeの適合証拠ではなく、任意候補の範囲に限る。
+以上の各laneは基準revision・実行者を分け、候補C16に別laneの実績を帰属させない。
+共通台帳/scope/verdict、C26/C33採否、P2/P3、main/push/PR/tagは変更していない。
+P1最低適合は未完。次は未解決の必須規則と根拠が明確な候補を優先し、
+全字句集合、§5.2、MATCH初回named heading等の未確認範囲を部分判定のまま扱う。
+
 # pggql 1.0.2 開発の引き継ぎ
 
 ## 再開点追記：C29行全体DISTINCTとC3/C20有限観測（2026-12-24）
