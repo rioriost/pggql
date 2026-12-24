@@ -1868,16 +1868,17 @@ class InventoryTests(unittest.TestCase):
             log += f"# All {len(names)} tests passed.\n"
         taps = list((iso.ROOT / "test/t").glob("*.pl"))
         log += "".join(f"test/t/{t.name} .. ok\n" for t in taps)
-        log += f"Files={len(taps)}, Tests=239,  3 wallclock secs\nResult: PASS\n"
+        log += f"Files={len(taps)}, Tests=248,  3 wallclock secs\nResult: PASS\n"
         self.assertIn("tap/004_session", iso.check_log(log, 18))
         self.assertIn("tap/006_isolation", iso.check_log(log, 18))
-        for invalid in (log.replace("18.7", "19.0"), log + log, log.replace("239,", "238,"),
-                        log.replace("239,", "231,"), log.replace("239,", "230,"),
-                        log.replace("239,", "226,"), log.replace("239,", "225,"),
-                        log.replace("239,", "223,"), log.replace("239,", "222,"), log.replace("239,", "219,"),
-                        log.replace("239,", "209,"), log.replace("239,", "191,"), log.replace("239,", "196,"),
-                        log.replace("239,", "197,"), log.replace("239,", "206,"), log.replace("239,", "205,"),
-                        log.replace("239,", "185,"), log.replace("239,", "162,"),
+        for invalid in (log.replace("18.7", "19.0"), log + log, log.replace("248,", "247,"),
+                        log.replace("248,", "239,"), log.replace("248,", "238,"),
+                        log.replace("248,", "231,"), log.replace("248,", "230,"),
+                        log.replace("248,", "226,"), log.replace("248,", "225,"),
+                        log.replace("248,", "223,"), log.replace("248,", "222,"), log.replace("248,", "219,"),
+                        log.replace("248,", "209,"), log.replace("248,", "191,"), log.replace("248,", "196,"),
+                        log.replace("248,", "197,"), log.replace("248,", "206,"), log.replace("248,", "205,"),
+                        log.replace("248,", "185,"), log.replace("248,", "162,"),
                         log + "not ok 1\n",
                         log.replace("ok 2 - ", "ok 1 - ", 1), log + "ok 1 - bootstrap 20 ms\n",
                         log.replace("bootstrap", "swap_suite").replace("reference_integrity", "bootstrap")
