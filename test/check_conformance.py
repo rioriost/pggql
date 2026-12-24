@@ -493,6 +493,72 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "UnicodeData version"):
                 indexer["check_other_digit_ucd"]([path, path])
 
+    def test_quoted_repertoire_bridge_rejects_mutations(self):
+        sys.path.insert(0, str(iso.DATA))
+        try:
+            bridge = runpy.run_path(str(iso.DATA / "quoted_repertoire_bridge.py"))
+        finally:
+            sys.path.pop(0)
+        expected = bridge["expected_rows"]
+        check = bridge["check_evidence"]
+        fields = bridge["FIELDS"]
+        with tempfile.TemporaryDirectory() as directory:
+            pg18, pg19 = (Path(directory) / name for name in ("18.csv", "19.csv"))
+
+            def write(path, rows):
+                with path.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=fields)
+                    writer.writeheader()
+                    writer.writerows(rows)
+
+            rows18 = list(expected("180007", "16.0").values())
+            rows19 = list(expected("190000", "17.0").values())
+            write(pg18, rows18)
+            write(pg19, rows19)
+            check([pg19, pg18])
+            self.assertEqual(len(rows18), 432)
+            for key, column in (
+                    (("string-single", "32", "raw"), "tokens"),
+                    (("string-single", "65279", "raw"), "syntax"),
+                    (("string-double", "888", "raw"), "token_state"),
+                    (("string-double", "888", "escape"), "public_value"),
+                    (("identifier-accent", "9", "raw"), "syntax_state"),
+                    (("identifier-double", "65279", "raw"), "token_state"),
+                    (("identifier-double", "47", "comment"), "graph_flags"),
+                    (("string-single", "0", "split"), "public_state")):
+                altered = deepcopy(rows18)
+                row = next(row for row in altered
+                           if (row["context"], row["codepoint"], row["form"]) == key)
+                row[column] += "x"
+                write(pg18, altered)
+                with self.subTest(key=key, column=column), self.assertRaises(ValueError):
+                    check([pg18, pg19])
+            for altered in (rows18[:-1], rows18 + rows18[:1]):
+                write(pg18, altered)
+                with self.assertRaises(ValueError):
+                    check([pg18, pg19])
+            write(pg18, rows18)
+            for paths in ([], [pg18], [pg18, pg18], [pg19, pg19], [pg18, pg19, pg19]):
+                with self.subTest(paths=paths), self.assertRaises(ValueError):
+                    check(paths)
+            write(pg19, list(expected("190000", "16.0").values()))
+            with self.assertRaises(ValueError):
+                check([pg18, pg19])
+            write(pg19, rows19)
+            altered = deepcopy(rows18)
+            altered[0]["unicode_version"] = "17.0"
+            write(pg18, altered)
+            with self.assertRaisesRegex(ValueError, "inconsistent"):
+                check([pg18, pg19])
+            write(pg18, rows18)
+            bad = Path(directory) / "modified"
+            bad.write_text("<grammar/>")
+            with self.assertRaisesRegex(ValueError, "UnicodeData"):
+                bridge["check_ucd"]([bad, bad])
+            with patch.dict(bridge["check"].__globals__, check_ucd=lambda _: None):
+                with self.assertRaisesRegex(ValueError, "official original BNF"):
+                    bridge["check"](bad, [], [pg18, pg19])
+
     def test_return_alias_evidence_rejects_mutations(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
         check = indexer["check_return_alias_evidence"]

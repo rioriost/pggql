@@ -712,6 +712,70 @@ Remove this dedicated directory after checking it. The bridge is separate
 from the fixed 298 inputs, 249/327 production IDs, 78 missing IDs, 1,072
 sites and the token/separator metrics. It changes no scope or verdict.
 
+### Bounded quoted-character repertoire bridge
+
+The separate `quoted_repertoire_bridge.sql` connects the same mandatory
+source to a corrected XML program, actual C token spelling/UTF-8 byte spans
+and decoded bytes, pre-plan C expression/alias, public value, and graph-free
+and graph-aware flags. It uses two string delimiters and two delimited-alias
+forms without a delimited-variable reference, ORDER BY or optional GL11.
+Its 432 cases comprise all 95 printable ASCII characters in each form,
+raw U+00E9 and U+1F600, raw and escaped TAB/LF/U+FEFF/U+0378, and
+comment-looking contents, separated quote pairs and a separated escape.
+Matching delimiters are doubled and reverse solidus escaped; other printable
+characters are written directly. The successful cases are 210 string and
+196 identifier inputs; 26 cases reject at the lexer or parser. In particular,
+the double-quoted identifier's lexer can accept a decoded forbidden character
+which its identifier parser then rejects. This is not a scanner rejection.
+
+The XML derivation selects query/RETURN parents and 632 or 711. Raw selected
+GQL language characters expand through 772/773 and, where applicable, 783
+to the named terminal; doubled and escaped characters follow their own branches.
+For raw spaces, 784 is checked against its U+0020 `unicode` attribute:
+the official XML spells its text using a nonbreaking display placeholder,
+which this *local derivation copy* normalizes to U+0020 after checking both.
+Other selected raw characters instantiate opaque 814; 643/647 likewise require
+bounded external substitutions. These substitutions reflect the separate
+coordinator review of 2024 §21.2 SR23–42, §21.3 SR4–8 and §21.4 SR1–3,
+with no applicable Cor.1 change, and do not purport to derive prose from XML.
+UnicodeData 16/17 hashes and categories independently check the bounded
+non-ASCII/control choices. They are not a full Unicode repertoire proof.
+
+The raw ASCII loop covers each special character as quoted content where
+allowed, not as evidence that an excluded optional production containing
+that token is mandatory. The backslash and the active quote instead follow
+the escape/doubling branch. U+FEFF is allowed here in string contents and
+rejected in decoded identifiers; raw U+0378 is rejected in both, while
+its escape is accepted only in strings. U+0000 is excluded from this
+observer because it requires a framed carrier; the existing `quoted_literals`
+test separately covers it. The comment-looking sequence stays within one
+quoted token; split tokens and whitespace within an escape are negative
+controls. This does not close the §5.2 prose or full scanner proof.
+
+With the ordinary Bookworm images, from the repository root:
+
+```sh
+work=$(mktemp -d "${TMPDIR:-/tmp}/pggql-quoted-repertoire.XXXXXXXX")
+curl -fsSL 'https://standards.iso.org/iso-iec/39075/ed-1/en/ISO_IEC_39075(en).bnf.xml' -o "$work/original.bnf.xml"
+curl -fsSL https://www.unicode.org/Public/16.0.0/ucd/UnicodeData.txt -o "$work/UnicodeData16.txt"
+curl -fsSL https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt -o "$work/UnicodeData17.txt"
+for pg in 18 19; do
+  TMPDIR="$work" ISOLATION= TAP_TESTS= TEST_BASE_IMAGE="pggql-q196-resume:$pg-bookworm" \
+    sh tools/run-container-test.sh psql -Xq -v ON_ERROR_STOP=1 \
+    -f test/sql/quoted_repertoire_bridge.sql > "$work/pg$pg.log" 2>&1 || exit 1
+  sed -n '/^QUOTED_REPERTOIRE_BEGIN$/,/^QUOTED_REPERTOIRE_END$/p' "$work/pg$pg.log" |
+    sed '1d;$d' > "$work/pg$pg.csv"
+done
+python3 -B test/conformance/quoted_repertoire_bridge.py "$work/original.bnf.xml" \
+  "$work/UnicodeData16.txt" "$work/UnicodeData17.txt" "$work/pg18.csv" "$work/pg19.csv"
+```
+
+The checker requires consistent distinct PG18/Unicode16 and PG19/Unicode17
+observations and rejects changed sources, states, token spans, decoded bytes,
+ASTs, values and flags. Remove the dedicated directory afterwards. This bridge
+is separate from the fixed 298/249/327/78/1,072 and token/separator metrics;
+no verdict or scope changes follow.
+
 ### Bounded regular-identifier bridge
 
 `identifier_bridge.sql` uses one graph-independent mandatory query family:
