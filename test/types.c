@@ -9534,6 +9534,88 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §19.4 SR 2. Each occurrence declares the private Boolean result
+ * independently, even when its predicate is shared for execution. */
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_filtered_exists_sites);
+
+Datum
+pg_gql_test_shared_filtered_exists_sites(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	GqlGraphRef working;
+	GqlQuery   *query;
+	List	   *occurrences;
+	List	   *controls;
+	List	   *children = NIL;
+	List	   *predicates = NIL;
+	List	   *site_list = NIL;
+	ListCell   *cell;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+	query = parse_test_request(source);
+	occurrences = case_exists_occurrences(linitial(query->projections));
+	VERIFY(list_length(occurrences) == 180);
+	foreach(cell, occurrences)
+	{
+		const GqlExpr *expr = lfirst(cell);
+		const GqlQuery *child = expr->exists_match;
+		const GqlExpr *item = linitial(child->projections);
+		JsonbValue	truth;
+
+		VERIFY(child->exists_graph_pattern && child->implicit_exists_result);
+		VERIFY(child->npatterns == 1 && child->patterns[0].nedges == 0 &&
+			   !child->patterns[0].nodes[0].name && child->patterns[0].nodes[0].predicate);
+		VERIFY(list_length(child->projections) == 1 && item && !item->alias &&
+			   item->kind == GQL_EXPR_COMPOUND && item->compound->kind == GQL_SCALAR_LITERAL &&
+			   JsonbExtractScalar(&item->compound->value.literal->root, &truth) &&
+			   truth.type == jbvBool && truth.val.boolean);
+		VERIFY(!list_member_ptr(children, child) &&
+			   !list_member_ptr(predicates, child->patterns[0].nodes[0].predicate));
+		children = lappend(children, (void *) child);
+		predicates = lappend(predicates, child->patterns[0].nodes[0].predicate);
+	}
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	controls = case_exists_occurrences(linitial(fixed_result_query("ctx25", independent)->projections));
+	VERIFY(list_length(controls) == 2 && ((const GqlExpr *) linitial(occurrences))->exists_run);
+	foreach(cell, occurrences)
+	{
+		int			index = foreach_current_index(cell);
+		const GqlExpr *expr = lfirst(cell);
+		const GqlExpr *control = list_nth(controls, index % 2);
+		const GqlQuery *child = expr->exists_match;
+		const GqlQuerySites *sites = child->sites;
+		const GqlQuerySites *expected = control->exists_match->sites;
+		const GqlTypeField *field;
+
+		VERIFY(expected && !control->exists_run && expr->exists_run_member == (index != 0));
+		if (index != 0)
+			VERIFY(child->patterns[0].nodes[0].predicate == list_nth(predicates, index));
+		VERIFY(sites && !list_member_ptr(site_list, sites));
+		site_list = lappend(site_list, (void *) sites);
+		VERIFY(gql_unit_child_input(&sites->composite.input) &&
+			   !sites->composite.input.record->fields && !sites->composite.input.table->element->fields);
+		VERIFY(sites->match_count == 1 && gql_omitted_type(sites->match.result));
+		VERIFY(gql_linear_sites_match(sites) && gql_returns_working_table(&sites->composite));
+		VERIFY(!gql_type_precedence(sites->match.input.record, expected->match.input.record) &&
+			   !gql_type_precedence(sites->match.input.table, expected->match.input.table) &&
+			   !gql_type_precedence(sites->match.output.record, expected->match.output.record) &&
+			   !gql_type_precedence(sites->match.output.table, expected->match.output.table));
+		VERIFY(!gql_type_precedence(sites->primitive.input.record, expected->primitive.input.record) &&
+			   !gql_type_precedence(sites->primitive.input.table, expected->primitive.input.table) &&
+			   !gql_type_precedence(sites->primitive.output.table, expected->primitive.output.table));
+		VERIFY(gql_omitted_type(sites->projection.result) &&
+			   !gql_type_precedence(sites->composite.result, expected->composite.result));
+		VERIFY(list_length(sites->composite.output.preferred) == 1);
+		field = linitial(sites->composite.output.preferred);
+		VERIFY(!gql_visible_binding_name(field->name) &&
+			   field->type->family == GQL_TYPED_BOOL && !field->type->nullable);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §19.4 SR 2. The witness shortcut and each lexical occurrence
  * declare the same private Boolean result as an independently planned child. */
 PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_shorthand_sites);

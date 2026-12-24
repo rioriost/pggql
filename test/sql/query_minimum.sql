@@ -3219,7 +3219,38 @@ ROLLBACK;
 -- declares the system-named TRUE result at every source occurrence.
 CREATE FUNCTION pg_temp.check_shared_exists_shorthand_sites(text,text,boolean,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_shorthand_sites' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.check_shared_filtered_exists_sites(text,text) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_shared_filtered_exists_sites' LANGUAGE C STRICT;
 BEGIN;
+DO $shared_exists_filtered_implicit_sites$
+DECLARE
+    r record;
+    p record;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    PERFORM gql.request('INSERT (:Q286Materialized {active:FALSE})');
+    FOR r IN SELECT * FROM (VALUES
+        ('TRUE','FALSE',true),('FALSE','TRUE',false)
+    ) AS pairs(first_value,second_value,expected) LOOP
+        arms := format('WHEN EXISTS { (:Q286Materialized {active:%s}) } THEN FALSE ' ||
+                       'WHEN EXISTS { (:Q286Materialized {active:%s}) } THEN TRUE ',
+                       r.first_value,r.second_value);
+        FOR p IN SELECT * FROM (VALUES ('',1),('MATCH (:N) ',2),('MATCH (:Missing) ',0))
+            AS roots(prefix,rows) LOOP
+            q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS `exists`';
+            control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS `exists`';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(control)) AND NOT EXISTS (SELECT FROM gql.flag(control,'ctx25')),control;
+            ASSERT pg_temp.check_shared_filtered_exists_sites(q,control),r.first_value || ' ' || p.prefix;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=r.expected)=count(*)
+                    FROM gql.request(q) t(v boolean)),q;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=r.expected)=count(*)
+                    FROM gql.request(control) t(v boolean)),control;
+        END LOOP;
+    END LOOP;
+END $shared_exists_filtered_implicit_sites$;
 DO $shared_exists_shorthand_sites$
 DECLARE
     form record;
@@ -3229,7 +3260,6 @@ DECLARE
     control text;
 BEGIN
     PERFORM gql.request('INSERT (:Q286Source)-[:Q286Link]->(:Q286Target)');
-    PERFORM gql.request('INSERT (:Q286Materialized {active:FALSE})');
     FOR form IN SELECT * FROM (VALUES
         ('EXISTS { (n:N) }','EXISTS { (m:N) }',true,true,false,ARRAY[]::text[]),
         ('EXISTS { (:Missing) }','EXISTS { (:Missing) }',true,false,true,ARRAY[]::text[]),

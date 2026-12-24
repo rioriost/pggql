@@ -45515,6 +45515,52 @@ exists_occurrence_ambient_scope(const GqlExistsRun *run, const GqlQuery *child,
 								  child->ambient_pattern_end == run->ambient_pattern_end));
 }
 
+/* A shared anonymous node with a property map has an implicit TRUE
+ * projection already parsed on each occurrence. Its empty heading can
+ * be declared without resolving or evaluating its own predicate. */
+static bool
+exists_filtered_implicit_occurrence(const GqlExistsRun *run, const GqlExistsProbe *probe,
+									const GqlQuery *child, const GqlQuery *representative)
+{
+	const GqlPattern *pattern;
+	const GqlNodePattern *node;
+	const GqlExpr *item;
+	JsonbValue	truth;
+
+	if (!child->exists_graph_pattern || !child->implicit_exists_result ||
+		!representative->exists_graph_pattern || !representative->implicit_exists_result ||
+		!exists_occurrence_scope(child) || !exists_occurrence_ambient_scope(run, child, representative) ||
+		!exists_unqualified_occurrence(child) || child->optional_match || child->optional_chain ||
+		child->distinct || child->return_star_position || child->composite_steps ||
+		child->inline_call || child->call_input || child->call_unit_page ||
+		child->has_for_statement || child->for_table || child->for_ordinalities ||
+		child->let_names || child->star_values || child->next_input || child->nested_next_result ||
+		child->npatterns != 1 || representative->npatterns != 1 ||
+		probe->pattern != &representative->patterns[0] ||
+		representative->program_input.record->fields ||
+		representative->sites->match_count != 1 ||
+		representative->sites->match.output.record->fields ||
+		representative->sites->match.output.table->element->fields ||
+		!gql_returns_working_table(&representative->sites->composite) ||
+		list_length(child->projections) != 1)
+		return false;
+	item = linitial(child->projections);
+	if (item->alias || item->kind != GQL_EXPR_COMPOUND || !item->compound ||
+		item->compound->kind != GQL_SCALAR_LITERAL || !item->compound->value.literal ||
+		!JsonbExtractScalar(&item->compound->value.literal->root, &truth) ||
+		truth.type != jbvBool || !truth.val.boolean)
+		return false;
+	pattern = &child->patterns[0];
+	if (pattern->graph || pattern->name || !pattern->nodes || pattern->nedges != 0 ||
+		pattern->selector != GQL_SELECT_ALL_PATHS || pattern->path_mode != GQL_PATH_UNSPECIFIED ||
+		pattern->alternatives || pattern->yield_names || pattern->subpaths || pattern->local_modes ||
+		pattern->repeat_scopes || pattern->scalar_filters)
+		return false;
+	node = &pattern->nodes[0];
+	return !node->name && !node->aliases && node->predicate &&
+		exists_map_shape(node->predicate, NULL, false);
+}
+
 /* §14.11 SR 11. Verify fixed bindings at their representative ordinal
  * and resolve closed scalars from the lexical occurrence itself. */
 static const List *
@@ -45717,7 +45763,8 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 		else if ((lexical_heading = exists_unit_projection_heading(run, child, representative)) == NIL)
 		{
 			lexical_star = exists_occurrence_star(run, child, representative);
-			if (!lexical_star && !exists_occurrence_shorthand(child, representative))
+			if (!lexical_star && !exists_occurrence_shorthand(child, representative) &&
+				!exists_filtered_implicit_occurrence(run, probe, child, representative))
 				continue;
 		}
 
