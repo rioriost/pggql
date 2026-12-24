@@ -1,3 +1,30 @@
+## 再開点追記：C16 先頭White_Space有限証拠の採用（2026-12-24）
+
+中央親 `60f3a17b4ded07ba947672342dd1ac5558b601f4` に候補
+`51db6a54d22e4a782ea9b93c8a320206c5062dee`（直接親 `e86b5b54a72be0650c646baebb568568e018c7c4`、
+tree `b4b7cf46e28b5ad3a9fad74bf481a641f804445c`）の4-file差分のみを採用。
+採用commit `90568c7cfadee4e61129ee40a83ccf3084ec0d72`、
+tree `1693124e101dca667b949bb04e90bad8c31e8fd5`。
+候補と中央のbinary delta SHA-256は双方
+`7466616ce3b9d8fff37ab861fdd96015cfb304de61e45516c4c884225f2e4031`。
+採用前4 blobは候補親、採用後4 blobは候補と一致し、候補との全tracked差はHANDOFFのみ。
+新product/test `b61cee3025def66344eb437f646e6c4a280ed866b684bf03ba3fb0eaef97d132`、
+review `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`
+は候補の新archiveと中央で一致。製品実装の変更なし。
+
+候補担当receipt `1840b238-923c-4da7-9c0d-b00ba2a2d896/files/leading-whitespace-receipt.txt`
+SHA-256 `56a2df6fc637f68cfe04420016781595af142ded42dc07cbbee0835ba545ddd8` を照合。
+候補の通常Bookworm PG18.7/19.0は各 `query_minimum` 1/1、実CSV各25受理+3拒否。
+各serverの125 skip intervals（先頭25・内部75・EOF25）と各版の公開true/flag空を確認した
+有限証拠であり、全位置・全separatorの証明ではない。候補の全staticは46/46。
+中央は完全同一入力のためPGを再実行せず、関連する既存2テストを実行し2/2成功：
+`python3 -B test/check_conformance.py InventoryTests.test_whitespace_bridge_rejects_mutations InventoryTests.test_whitespace_bridge_checks_xml_alternative_and_repeat`。
+中央raw SHA-256 `8c0c710a9cad36089f960746fc1afcfeb546ed537958a35e6fe4ae372d08815c`。
+旧e86b5b5の4構成matrix・working-type監査は旧入力専属で、新入力への転記はしない。
+§5.2部分、固定298/249/327/残78/1,072 site、共通scope/verdictは維持。
+C33の通常Unicode4件は§24.2の別要件でP1全体判定には必要。
+MATCH候補・C33 opt-in・P2/P3・main/push/PR/tag・既存保護refは変更していない。
+
 ## 再開点追記：e86b5b5 の既存 working-type site 監査（2026-12-24）
 
 新規 `git archive` の対象は `e86b5b54a72be0650c646baebb568568e018c7c4`
