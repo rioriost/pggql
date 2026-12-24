@@ -1,3 +1,44 @@
+## 再開点追記：C7/C11/C25結合版の受入（2026-12-24）
+
+中央 `575190219ff5ff3e79042e1d9118ced5da913d02` から保護refの
+`8c514eddedff9c0df37b39bb31f1ddc7672f8434` へff-only採用。直接親
+`5123056448008506bbb0e0862bca08b4b9296b74`、tree
+`0ee4d0bdca7cd501d2aeeddbd34efcc6e0176169`。prefixed archive SHA-256
+`f2962669af3a9b2bd6e910263e490548f1b16d3214271b9f70154fb410d5113c`、
+旧中央からの6-file binary net
+`86d182384423041d7727d89b730c9d65c5923d3e3888bdc9d5db837ec942278e`、
+product/test `da84212dc1b3a4328aa6012c1e07ffae1ef82c904d3b4a7cfb576789c46dd074`、
+review `1ed36e620fbd8b729ceae67e70c0103669caacca68ce4041a56a9d16e8e615c2`。
+C25は最終比較までのunit SUM加算修正で、公開値の範囲外 `22003` は維持。
+C7と既出C11は試験のみ。C11は空のfixed recordと一行sortまでで、
+D5/D16/D24全体は未閉鎖。新たなGA04未確定C11とC28 formalは含めない。
+
+同じ凍結のstatic 48/48とPG18.7/19.0×通常/同期4構成の各SQL48・isolation23・
+TAP実6 files/248（8/84/52/77/10/17、skip/TODOなし）、実77名とsuite順序の
+一致を確認。通常Bookworm ICU72はserver-only、同期PG18 ICU76/Unicode16/CLDR46と
+同期PG19 ICU78/Unicode17/CLDR48はfullであり、通常と区別する。
+同期PG19のICU buildにはコンパイラ警告があり、warning-freeとはしない。
+同期生buildログは未保全で、実測SHA・詳細解析を保存した署名なしreceiptである。
+
+原本はsession-state相対 `19f85598-9f92-4701-a80c-43b9e59366b2/files/` の
+`c7-c11-c25-8c514ed-four-profile-ledger-receipt.json`（SHA-256
+`80a0a74fb33d698b1d80ba626a801e6daa32854dc6659fb53375c5f6900d0a06`）と
+`c7-c11-c25-8c514ed-sync18-sync19-ledger-evidence.tar.gz`（SHA-256
+`560546d4451a31f7d1b6d473321aeee16fbadb30899468f1fe5bc8f2f701352f`）。
+先行するguest成功・host解析停止は `c7-c11-c25-8c514ed-first-stop.json` と
+`c7-c11-c25-8c514ed-second-stop.json`、解析回復とstock19 gate拒否は
+`c7-c11-c25-8c514ed-audited-partial.json`、gzip素材取り違えによるguest前停止は
+`c7-c11-c25-8c514ed-restart-pin-stop.json`、stock19成功とsync18 gate拒否は
+`c7-c11-c25-8c514ed-stock-complete-syncgate-stop.json` を参照する。
+これらを単一試行の成功にまとめない。
+
+実ケース・各modeでfresh catalogを構成ごとに評価し、旧中央も独立評価した。
+必須1,325、通常pass 1,196 / partial 125 / unverified 4、同期pass 1,200 /
+partial 125 / unverified 0。partialは個別123と集約2（`24.2:model`、
+`24.2:semantics`）、全ruleのresult/scope変更IDはいずれも0、conformance_percentは
+null。通常Unicodeの4未検証（version/UAX31/UAX15/UTS10）は別追跡し、P1は未完。
+この受入は台帳判定の昇格やリリースではない。
+
 ## 再開点追記：C7/C28独立検証の結果のみ（2026-12-24）
 
 前回受入 `be0f70ca7741890094362b4d9845b1fa639e700c` の直上に、この節だけを追記。
