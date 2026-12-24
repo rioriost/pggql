@@ -5804,7 +5804,7 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 	if (parser->flags == NULL || query != parser->match_flag_query ||
 		query->select_input != NULL || query->composite_steps != NIL ||
 		query->is_select || query->mutation != GQL_MUTATION_NONE ||
-		query->optional_chain || query->quantified ||
+		query->quantified ||
 		gql_has_path_selection(query) || query->match_mode != GQL_MATCH_UNSPECIFIED ||
 		query->let_names != NIL || parser->let_bindings != NIL ||
 		query->has_for_statement || query->inline_call != NULL ||
@@ -5812,6 +5812,26 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 		query->session_edits != NIL || parser->nexists != 0 ||
 		query->table_expressions != NIL)
 		return;
+	if (query->optional_chain)
+	{
+		/* Static flag parsing never sets batched_fixed_match. Use the
+		 * same width boundary before allocating whole-chain name lists. */
+		if (query->npatterns + 2 * query->written_edges > GQL_FIXED_PACKED_WIDTH_THRESHOLD ||
+			query->nmatch_clauses < 2 || query->has_match_pages || query->select_where ||
+			gql_has_page(&query->initial_page) || gql_has_page(&query->input_page) ||
+			gql_has_page(&query->result_page) ||
+			list_length(parser->flag_match_headings) != query->nmatch_clauses)
+			return;
+		for (int i = 0; i < query->nmatch_clauses; i++)
+		{
+			const GqlMatchClause *match = &query->match_clauses[i];
+
+			if (match->optional != (i == query->nmatch_clauses - 1) ||
+				match->mode != GQL_MATCH_UNSPECIFIED || match->where ||
+				gql_has_page(&match->page_after))
+				return;
+		}
+	}
 	for (int i = 0; i < query->npatterns; i++)
 	{
 		const GqlPattern *pattern = &query->patterns[i];
@@ -5846,6 +5866,40 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 	list_free(edges);
 	if (conflict)
 		return;
+	if (query->optional_chain)
+	{
+		int			index = 0;
+		const GqlMatchHeadingFlag *last = NULL;
+
+		/* A single terminal OPTIONAL after anonymous required clauses has
+		 * an empty incoming record and an empty incoming table heading. */
+		foreach(cell, parser->flag_match_headings)
+		{
+			const GqlMatchHeadingFlag *clause = lfirst(cell);
+			const GqlMatchClause *match = &query->match_clauses[index];
+			List	   *names = NIL;
+			bool		terminal = index == query->nmatch_clauses - 1;
+
+			if (clause->end <= first || clause->end > query->npatterns ||
+				clause->end != match->end)
+				return;
+			for (int i = first; i < clause->end; i++)
+				names = collect_yield_pattern_names(&query->patterns[i], names, true);
+			if (!terminal && names != NIL)
+			{
+				list_free(names);
+				return;
+			}
+			if (terminal && names != NIL)
+				last = clause;
+			list_free(names);
+			first = clause->end;
+			index++;
+		}
+		if (first == query->npatterns && last != NULL)
+			flag_unique_feature(parser, "GA04", last->start);
+		return;
+	}
 	foreach(cell, parser->flag_match_headings)
 	{
 		const GqlMatchHeadingFlag *clause = lfirst(cell);

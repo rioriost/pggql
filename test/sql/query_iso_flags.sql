@@ -139,6 +139,78 @@ BEGIN
         ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(c.source))=c.expected,c.source;
         ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(c.source,'flag_optional_heading'))=c.expected,c.source;
     END LOOP;
+
+    -- The terminal OPTIONAL's inner MATCH sees the anonymous prefix's
+    -- empty heading; flagging must not change its output bag.
+    FOR c IN SELECT * FROM (VALUES
+        ('MATCH (:C20One) OPTIONAL MATCH (n:C20One) RETURN n IS NULL AS v',
+         ARRAY['GA04@26'], ARRAY[false]),
+        ('MATCH (:C20One) OPTIONAL MATCH (n:C20Many) RETURN n IS NULL AS v',
+         ARRAY['GA04@26'], ARRAY[false,false]),
+        ('MATCH (:C20One) OPTIONAL MATCH (n:C20Missing) RETURN n IS NULL AS v',
+         ARRAY['GA04@26'], ARRAY[true]),
+        ('MATCH (:C20Missing) OPTIONAL MATCH (n:C20One) RETURN n IS NULL AS v',
+         ARRAY['GA04@30'], ARRAY[]::boolean[]),
+        ('MATCH (:C20One) MATCH (:C20Many) OPTIONAL MATCH (n:C20One) RETURN n IS NULL AS v',
+         ARRAY['GA04@43'], ARRAY[false,false]),
+        ('/* 時 */ MATCH (:C20One) OPTIONAL MATCH (n:C20One) RETURN n IS NULL AS v',
+         ARRAY['GA04@34'], ARRAY[false]),
+        ('MATCH (:C20One) OPTIONAL MATCH (:C20One) RETURN TRUE AS v',
+         ARRAY[]::text[], ARRAY[true]),
+        ('MATCH (:C20One) OPTIONAL MATCH (:C20Missing) RETURN TRUE AS v',
+         ARRAY[]::text[], ARRAY[true]),
+        ('MATCH (:C20Missing) OPTIONAL MATCH (:C20One) RETURN TRUE AS v',
+         ARRAY[]::text[], ARRAY[]::boolean[])
+    ) t(source, expected_flags, expected_rows) LOOP
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(c.source)
+                     ORDER BY feature_id,character_position)=c.expected_flags,c.source;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(c.source,'flag_optional_heading')
+                     ORDER BY feature_id,character_position)=c.expected_flags,c.source;
+        ASSERT ARRAY(SELECT v FROM gql.request(c.source) t(v boolean) ORDER BY v)
+                     =c.expected_rows,c.source;
+    END LOOP;
+    q := 'MATCH (:C20One) OPTIONAL MATCH (n:C20One) RETURN 1=TRUE AS v';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                 ORDER BY feature_id,character_position)=ARRAY['GA04@26','GA04@51'],q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                 ORDER BY feature_id,character_position)=ARRAY['GA04@26','GA04@51'],q;
+
+    -- The public flag parser accepts wide syntax without setting the
+    -- execution-side packed flag. Bound this slice by pattern/edge width.
+    FOR c IN SELECT * FROM (VALUES
+        ('MATCH ' || repeat('(),',126) || '() OPTIONAL MATCH (n) RETURN TRUE AS v',
+         ARRAY['GA04@397']),
+        ('MATCH ' || repeat('(),',127) || '() OPTIONAL MATCH (n) RETURN TRUE AS v',
+         ARRAY[]::text[]),
+        ('MATCH ' || repeat('()-[]->',63) || '() OPTIONAL MATCH (n) RETURN TRUE AS v',
+         ARRAY['GA04@460']),
+        ('MATCH ' || repeat('()-[]->',64) || '() OPTIONAL MATCH (n) RETURN TRUE AS v',
+         ARRAY[]::text[])
+    ) t(source, expected_flags) LOOP
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(c.source)
+                     ORDER BY feature_id,character_position)=c.expected_flags,c.source;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(c.source,'flag_optional_heading')
+                     ORDER BY feature_id,character_position)=c.expected_flags,c.source;
+    END LOOP;
+
+    -- Ineligible chains and explicitly written alternatives remain outside
+    -- this flagger slice.
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:C20One) OPTIONAL MATCH (m:C20One) RETURN TRUE AS v',
+        'OPTIONAL MATCH (:C20One) MATCH (n:C20One) RETURN TRUE AS v',
+        'MATCH (:C20One) OPTIONAL MATCH (:C20One) OPTIONAL MATCH (n:C20One) RETURN TRUE AS v',
+        'MATCH (:C20One) LIMIT 1 OPTIONAL MATCH (n:C20One) RETURN TRUE AS v',
+        'MATCH (:C20One) OPTIONAL MATCH (n:C20One) RETURN EXISTS { MATCH (m:C20One) RETURN m } AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'flag_optional_heading') WHERE feature_id='GA04'),q;
+    END LOOP;
+    q := 'MATCH (:C20One) OPTIONAL MATCH (n:C20One) YIELD n RETURN TRUE AS v';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GQ19@43'],q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading'))=ARRAY['GQ19@43'],q;
+    q := 'MATCH (:C20One) OPTIONAL { MATCH (n:C20One) } RETURN TRUE AS v';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GQ21@17'],q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading'))=ARRAY['GQ21@17'],q;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $optional_match_heading_flags$;
 ROLLBACK;
