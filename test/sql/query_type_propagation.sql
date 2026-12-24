@@ -1260,5 +1260,77 @@ BEGIN
 END $continued_numeric_descriptors$;
 DROP FUNCTION pg_temp.continued_numeric_descriptor(text,text,boolean);
 
+-- A wide, non-compacted CASE compiles its node-parameter property and
+-- Boolean consumer together. No named MATCH heading is needed.
+DO $compiled_boolean_membership$
+DECLARE
+    item record;
+    shape record;
+    args gql.parameter[];
+    frame gql.property_scalar;
+    source text;
+    expression text := 'CASE ' || repeat('WHEN 0=1 THEN FALSE ',102) ||
+        'ELSE NOT $n.p END';
+    expected boolean;
+    observed boolean[];
+    message text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH compiled_bool ANY');
+    PERFORM gql.request('SESSION SET GRAPH compiled_bool');
+    PERFORM gql.request(
+        'INSERT (:T {p:TRUE}),(:F {p:FALSE}),(:S {p:''str''}),(:I {p:7})');
+    PERFORM gql.request('INSERT (:M),(:Many),(:Many)');
+    FOR item IN SELECT * FROM (VALUES
+        ('T',true,true), ('F',true,false), ('S',false,NULL::boolean),
+        ('I',false,NULL::boolean), ('M',NULL::boolean,NULL::boolean)
+    ) t(label, boolean_member, value) LOOP
+        SELECT ARRAY[ROW('n',gql.pack_node_reference('compiled_bool',id))::gql.parameter]
+            INTO STRICT args FROM compiled_bool.nodes WHERE item.label=ANY(labels);
+        ASSERT gql._element_reference_kind((args[1]).value)='n';
+        SELECT v INTO STRICT frame
+            FROM gql.request('RETURN $n.p AS v',args) t(v gql.property_scalar);
+        ASSERT gql.property_scalar_send(frame) IS NOT DISTINCT FROM
+            gql.property_scalar_send(gql._reference_property((args[1]).value,'p'));
+        ASSERT gql._scalar_is_typed(frame,29,ARRAY[]::integer[])
+            IS NOT DISTINCT FROM CASE WHEN item.label='M' THEN NULL::boolean ELSE true END;
+        ASSERT gql._scalar_is_typed(frame,1,ARRAY[]::integer[])
+            IS NOT DISTINCT FROM item.boolean_member;
+        expected := NOT item.value;
+        FOR shape IN SELECT * FROM (VALUES
+            ('',1), ('MATCH (:Many) ',2), ('MATCH (:Absent) ',0)
+        ) t(prefix, rows) LOOP
+            source := shape.prefix || 'RETURN ' || expression || ' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(source)),source;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(source,'compiled_bool')),source;
+            IF item.boolean_member IS FALSE AND shape.rows>0 THEN
+                BEGIN
+                    PERFORM FROM gql.request(source,args) t(v boolean);
+                    RAISE EXCEPTION 'a reached compiled Boolean operand accepted %',item.label;
+                EXCEPTION WHEN SQLSTATE '22G03' THEN
+                    GET STACKED DIAGNOSTICS message=MESSAGE_TEXT, detail=PG_EXCEPTION_DETAIL;
+                    ASSERT message='GQL Boolean expression requires a Boolean operand',message;
+                    ASSERT detail='Status: error: data exception - invalid value type',detail;
+                END;
+            ELSE
+                SELECT COALESCE(array_agg(v),ARRAY[]::boolean[]) INTO observed
+                    FROM gql.request(source,args) t(v boolean);
+                ASSERT observed IS NOT DISTINCT FROM array_fill(expected,ARRAY[shape.rows]),
+                    item.label || ': ' || source;
+            END IF;
+            source := shape.prefix || 'RETURN CASE WHEN TRUE THEN TRUE ' ||
+                repeat('WHEN 0=1 THEN FALSE ',102) || 'ELSE NOT $n.p END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(source)),source;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(source,'compiled_bool')),source;
+            SELECT COALESCE(array_agg(v),ARRAY[]::boolean[]) INTO observed
+                FROM gql.request(source,args) t(v boolean);
+            ASSERT observed IS NOT DISTINCT FROM array_fill(true,ARRAY[shape.rows]),
+                item.label || ': ' || source;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.request('DROP GRAPH compiled_bool');
+END $compiled_boolean_membership$;
+
 DROP EXTENSION pg_gql;
 SELECT 'type propagation checked';

@@ -278,5 +278,49 @@ BEGIN
     END;
     PERFORM gql.request('DROP GRAPH unit_sum_division');
 END $wide_unit_sum_division$;
+
+DO $wide_unit_sum_difference$
+DECLARE
+    p constant text := '((1/3)' || repeat('*(1/3)',16) || ')';
+    s constant text := 'SUM('||p||')';
+    twice constant text := '('||p||'*2)';
+    heading record;
+    form record;
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH unit_sum_difference ANY');
+    PERFORM gql.request('USE unit_sum_difference INSERT (:One),(:Many),(:Many),(:Many)');
+    PERFORM gql.request('SESSION SET GRAPH unit_sum_difference');
+    FOR heading IN SELECT * FROM (VALUES ('One',1),('Many',3),('Missing',0)) AS rows(label,n)
+    LOOP
+        FOR form IN SELECT * FROM (VALUES
+            (s||'-'||p||'=0',true),
+            (p||'-'||s||'=0',true),
+            (twice||'-'||s||'>0',true),
+            (s||'-'||twice||'<0',true),
+            (s||'-'||twice||'=0',false),
+            (s||'-'||s||'=0',true)
+        ) AS forms(expr,expected)
+        LOOP
+            q := format('MATCH (:%s) RETURN %s AS v',heading.label,form.expr);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_difference')),q;
+            ASSERT (SELECT count(*)=heading.n AND
+                    coalesce(bool_and(v IS NOT DISTINCT FROM form.expected),true)
+                    FROM gql.request(q) AS t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    BEGIN
+        q := 'MATCH (:One) RETURN '||s||'-'||twice||' AS v';
+        PERFORM FROM gql.request(q) AS t(v numeric);
+        RAISE EXCEPTION 'published unrepresentable nonzero difference';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        ASSERT detail='Status: error: data exception - numeric value out of range';
+    END;
+    PERFORM gql.request('SESSION RESET GRAPH');
+    PERFORM gql.request('DROP GRAPH unit_sum_difference');
+END $wide_unit_sum_difference$;
 DROP EXTENSION pg_gql;
 SELECT 'ordinary aggregate scope, horizontal groups and legacy subexpressions checked';

@@ -30204,7 +30204,7 @@ wide_exact_arithmetic_node(const GqlScalarExpr *expr, const GqlScalarSource *sou
 }
 
 static bool wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source);
-static bool wide_unit_sum_division(const GqlScalarExpr *expr, const GqlScalarSource *source);
+static bool wide_unit_sum_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *source);
 static bool wide_unit_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source);
 static void emit_wide_unit_exact_value(StringInfo sql, const GqlScalarExpr *expr,
 									  const GqlScalarSource *source);
@@ -30273,8 +30273,9 @@ wide_exact_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *source)
 
 	if (!wide_exact_arithmetic_node(expr, source))
 		return false;
-	if (wide_unit_sum_division(expr, source))
-		return wide_exact_division_available();
+	if (wide_unit_sum_arithmetic(expr, source))
+		return expr->kind == GQL_SCALAR_DIVIDE ? wide_exact_division_available() :
+			wide_exact_addition_available();
 	if (wide_exact_unsupported_descendant(expr, source, false, &wide, &needs_addition, &needs_division))
 		return false;
 	return wide && (!needs_addition || wide_exact_addition_available()) &&
@@ -30315,7 +30316,7 @@ emit_wide_exact_body(StringInfo sql, const GqlScalarExpr *expr,
 			emit_wide_exact_body(sql, operand, source, conditional, inputs);
 		else
 		{
-			bool		unit_sum = wide_unit_sum_division(expr, source) &&
+			bool		unit_sum = wide_unit_sum_arithmetic(expr, source) &&
 				operand->kind == GQL_SCALAR_REFERENCE &&
 				operand->reference->aggregate == GQL_AGG_SUM &&
 				wide_unit_exact_value(operand, source);
@@ -30328,7 +30329,9 @@ emit_wide_exact_body(StringInfo sql, const GqlScalarExpr *expr,
 				GqlScalarSource independent = scoped;
 
 				independent.arithmetic_inputs = NULL;
-				if (recursive_left)
+				if (recursive_left && unit_sum)
+					emit_wide_unit_exact_value(sql, operand, &independent);
+				else if (recursive_left)
 					emit_wide_exact_comparison_operand(sql, operand, &independent, true);
 				else
 				{
@@ -30625,13 +30628,27 @@ emit_wide_unit_exact_value(StringInfo sql, const GqlScalarExpr *expr, const GqlS
 }
 
 static bool
-wide_unit_sum_division(const GqlScalarExpr *expr, const GqlScalarSource *source)
+wide_unit_sum_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
 	const GqlScalarExpr *operands[2];
 	bool		wide_sum = false;
 
-	if (!expr || expr->kind != GQL_SCALAR_DIVIDE || !expr->left || !expr->right)
+	if (!expr || !expr->left || !expr->right)
 		return false;
+	if (expr->kind != GQL_SCALAR_DIVIDE)
+	{
+		const GqlScalarExpr *compare = source ? source->unit_extremum_compare : NULL;
+		const GqlScalarExpr *peer;
+
+		/* Only a final comparison may consume the difference without publishing it. */
+		if (expr->kind != GQL_SCALAR_SUBTRACT || !compare ||
+			(compare->left != expr && compare->right != expr))
+			return false;
+		peer = compare->left == expr ? compare->right : compare->left;
+		if (!closed_exact_comparison_operand(peer, source) ||
+			!wide_exact_comparison_available())
+			return false;
+	}
 	operands[0] = expr->left;
 	operands[1] = expr->right;
 	for (int i = 0; i < lengthof(operands); i++)
