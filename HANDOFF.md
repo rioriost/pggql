@@ -1,3 +1,46 @@
+## 再開点追記：C7/C28独立検証の結果のみ（2026-12-24）
+
+前回受入 `be0f70ca7741890094362b4d9845b1fa639e700c` の直上に、この節だけを追記。
+候補は採用せず、中央製品・test/format/review/rules・既存refを変更せず、
+台帳再集計・PG/container実行・push/PRも行わない。
+
+**C7 `4dd6c027e68f60f81157d131399835fe16f1407d`** は受入製品から
+`test/client.c` と `test/t/005_client.pl` の2 test filesだけの差分。
+stock PG18.7/19.0 Bookwormでtargeted TAP005が各10/10 PASS、skip/TODOなし。
+原本 `de26d2c3-2221-41e6-ba27-a77fab569616/files/c7-target-4dd6c02-stock-receipt.json`
+(SHA-256 `35d853b70e67a11237708b40b12415de5eb08c28cbf8369c5745c0018be7a65d`)。
+両server logに固有のhost SELECT policy ERRORとPL/pgSQL CONTEXTがあり、
+実行が新policyへ到達した独立証拠。その他のwarning sequence、failure後の回復、
+sequence状態などは成功した `ok 2` 内のprogram assertionであり、個別の
+wire/PGresult出力を独立採取したものではない。数値visit値やwire traceを主張しない。
+全回帰、独立wire dump、同期Unicode、4.9.2 D5全経路の閉鎖ではない。
+
+**C28 `38d25d97cd6f52b828744667ce983ce4668d8cf7`** はproduct親が
+`416420abb7e260593818d0ba634e64e42cf36c03`、formal source tree
+`859b270b3e0c077e15de68cb212d452a4a67f3ca`。通常Git treeは別値
+`304250004ca044aff848aabfb45dd981ab264118`。canonical archive SHA-256
+`ff90b49836925f98dd8f30adfb2fbcd243b7ea12b376ae62aaf693419373045d`。
+診断session `64148fcb-f5f9-4009-b568-2fb2c1f677d2/files/` の原本receipt:
+
+| receipt | SHA-256 | 実施範囲 |
+| --- | --- | --- |
+| `c28-replay-38d25-preflight-failure.json` | `1d15b21a7d5c3e016c2adb0f6bcb815b509e7207e56c8ad9ad83331ca206be64` | preflightでPython `os` import漏れ。製品run/guestより前に停止、製品未実行 |
+| `c28-replay2-38d25-results.json` | `a27db1cd349ae1d532ed62a48c07fd51c1f390c54ccae8d92f45ea670e5bdd07` | optional/pathはPG18/19 PASS。siblingはPG18観測後、PG19 resource gate拒否で未起動 |
+| `c28-sibling3-38d25-results.json` | `5f7e7c514dfc68173ee36bb9ecf2ace9d25831d5e51d0b767921779e54872efd` | sibling checkerをPG18/19で同一実行完了。実測からLean 9 anonymous + 2 witness jobsを検査 |
+
+最終sibling実測では両majorのplain/traced buildとfixtureが通り、actual public
+bag `ROW|true|false`、両flag 0、owner/element/source anchors/EXISTS consumerと
+個別C-trace negative controlsを検査。Leanは実測adapter入力を受理した。ただし
+private U+0001 key、SQL `gN` alias、C owner ordinal、Lean scopeは合法な生成GQL名や
+全衝突候補集合ではなく、他producerや全scheduleも網羅しない。したがって
+§21.3 SR22/SR23はpartialのままである。PG19 make clock-skew警告はreceiptどおり残し、
+warning-free/full buildとは扱わない。2回目のPG19 gate refusalと最初のpreflight失敗を
+最終PASSへ混ぜず、再試行・製品修正・候補採用もしていない。
+
+これらは個別候補・限定テストの証拠であり、前回のP1 ledger値を変更しない。
+通常Unicode未検証4件も維持し、P1完了やP2/P3完了を主張しない。
+新たな正式対象検証へ進むときは、候補差分の受入可否と範囲を別途判断する。
+
 ## 再開点追記：416420a製品候補の受入・台帳再集計（2026-12-24）
 
 cleanな中央 `6d12b6835d4ac411c7bb78f320bbb2f2bcbe7c2f` から保護refの
