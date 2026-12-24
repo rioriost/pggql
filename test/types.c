@@ -8879,6 +8879,49 @@ check_bound_page(const GqlPageClause *page, const List *order, int columns, int 
 	return site;
 }
 
+PG_FUNCTION_INFO_V1(pg_gql_test_unit_sort_numeric_record);
+
+Datum
+pg_gql_test_unit_sort_numeric_record(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	GqlGraphRef working = {.auth_role = GetSessionUserId()};
+	GqlQuery   *query;
+	GqlQueryPlan *plan;
+	const List *order;
+	const GqlPageSites *site;
+	const GqlOrderKey *key;
+	const GqlValueType *exact;
+	const GqlValueType *approx;
+	const GqlValueType *key_exact;
+	const GqlValueType *key_approx;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = parse_test_request("RETURN 7 AS z,7e0 AS a ORDER BY z");
+	plan = gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL);
+	VERIFY(plan && query->sites);
+	check_linear_sites(query);
+	VERIFY(gql_unit_child_input(&query->sites->composite.input));
+	VERIFY(!query->sites->composite.input.record->fields);
+	exact = checked_result_field(query, "z", GQL_TYPED_DEC, false, 0);
+	approx = checked_result_field(query, "a", GQL_TYPED_FLOAT, false, 10);
+	VERIFY(list_length(query->sites->composite.output.preferred) == 2);
+	VERIFY(!strcmp(((GqlTypeField *) linitial(query->sites->composite.output.preferred))->name, "z"));
+	VERIFY(!strcmp(((GqlTypeField *) lsecond(query->sites->composite.output.preferred))->name, "a"));
+	order = plan->projected_order ? plan->projected_order : query->result_page.order_by;
+	VERIFY(list_length(order) == 1);
+	site = check_bound_page(&query->result_page, order, 2, 0, false);
+	key = linitial(order);
+	VERIFY(key->column == 1);
+	VERIFY(site->input.table == query->sites->projection.output.table);
+	key_exact = gql_closed_field_type(site->key.record, "z");
+	key_approx = gql_closed_field_type(site->key.record, "a");
+	VERIFY(key_exact && key_exact->family == GQL_TYPED_DEC && !key_exact->nullable && key_exact->scale == 0);
+	VERIFY(key_approx && key_approx->family == GQL_TYPED_FLOAT && !key_approx->nullable && key_approx->scale == 10);
+	VERIFY(!gql_type_precedence(key_exact, exact) && !gql_type_precedence(key_approx, approx));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_page_bindings);
 
 Datum

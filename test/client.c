@@ -251,6 +251,113 @@ client_session_status(const char *conninfo)
 	PQfinish(first);
 }
 
+/* A required CASE reaches the SQL SELECT policy only after the COUNT
+ * child warns. An unclassified host error has no GQL terminal status. */
+static void
+request_warning_host_policy(const char *conninfo)
+{
+	const char *query =
+		"RETURN CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } "
+		"THEN EXISTS { MATCH (:Probe) RETURN TRUE AS hit } ELSE FALSE END AS v";
+	const char *params[] = {query};
+	PGconn	   *conn = PQconnectdb(conninfo);
+	PggqlClientSession session = {0};
+	Notices		seen = {.session = &session, .trace_events = true};
+	PGresult   *res;
+	long long	visits = 0;
+
+	check(PQstatus(conn) == CONNECTION_OK, PQerrorMessage(conn));
+	PQclear(execute(conn, "SET client_min_messages = notice;"
+					"SET SESSION AUTHORIZATION host_policy_reader"));
+	PQsetNoticeReceiver(conn, receive_notice, &seen);
+	res = execute(conn, "SELECT current_user = 'host_policy_reader' AND session_user = current_user "
+				  "AND current_setting('row_security') = 'on' "
+				  "AND row_security_active('client_host_policy.nodes'::regclass)");
+	check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0,
+		  "host policy reader must use ordinary RLS access");
+	PQclear(res);
+	res = PQexecParams(conn, "SELECT count(*) FROM (SELECT * FROM gql.flag($1) UNION ALL "
+					   "SELECT * FROM gql.flag($1, 'client_host_policy')) AS f",
+					   1, NULL, params, NULL, NULL, 0);
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  strcmp(PQgetvalue(res, 0, 0), "0") == 0, "host policy CASE path has an optional flag");
+	PQclear(res);
+	res = execute(conn, "SELECT NOT is_called FROM client_host_policy.visits");
+	check(PQntuples(res) == 1 && strcmp(PQgetvalue(res, 0, 0), "t") == 0,
+		  "flag inspection executed the SELECT policy");
+	PQclear(res);
+
+	for (int phase = 0; phase < 3; phase++)
+	{
+		const char *severity;
+		const char *state;
+		const char *message;
+		const char *detail;
+		long long	reached;
+
+		PQclear(execute(conn, phase == 1 ? "SET pggql_test.host_policy_error = 'on'" :
+						"SET pggql_test.host_policy_error = 'off'"));
+		seen.event_count = 0;
+		seen.events[0] = '\0';
+		pggql_client_session_begin(&session);
+		expect_session_status(&session, NULL, NULL);
+		res = PQexecParams(conn, "SELECT v FROM gql.request($1) AS t(v boolean)",
+						   1, NULL, params, NULL, NULL, 0);
+		pggql_client_session_finish(&session, conn, res, false);
+		severity = PQresultErrorField(res, PG_DIAG_SEVERITY_NONLOCALIZED);
+		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+		message = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
+		detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
+		check(seen.eliminations == phase + 1 && seen.warnings == 0 && seen.truncations == 0 &&
+			  seen.completions == (phase == 2 ? 2 : 1) &&
+			  PQstatus(conn) == CONNECTION_OK && PQtransactionStatus(conn) == PQTRANS_IDLE,
+			  "wrong warning/completion count or autocommit outcome for SELECT policy");
+		if (phase == 1)
+		{
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
+				  severity && strcmp(severity, "ERROR") == 0 &&
+				  state && strcmp(state, "22012") == 0 && message &&
+				  strcmp(message, "host SELECT policy after COUNT warning") == 0 && !detail &&
+				  strcmp(seen.events, "W") == 0, "host policy error was lost, classified or completed");
+			expect(conn, res, false, NULL, NULL);
+			expect_session_status(&session, NULL, NULL);
+		}
+		else
+		{
+			check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+				  !PQgetisnull(res, 0, 0) && strcmp(PQgetvalue(res, 0, 0), "t") == 0 &&
+				  !state && !message && !detail && strcmp(seen.events, "WC") == 0 &&
+				  strcmp(seen.code, "01G11") == 0 &&
+				  strcmp(seen.detail, "Result: binding table\nStatus: warn: null value eliminated in set function") == 0,
+				  "same-source policy success did not complete with its COUNT warning");
+			PQclear(res);
+			expect_session_status(&session, "01G11", "warn: null value eliminated in set function");
+		}
+		/* nextval survives the failed statement, independently proving
+		 * that each GQL request reached the policy rather than preflight. */
+		res = execute(conn, "SELECT last_value FROM client_host_policy.visits WHERE is_called");
+		check(PQntuples(res) == 1, "missing SELECT policy visit count");
+		reached = strtoll(PQgetvalue(res, 0, 0), NULL, 10);
+		check(reached > visits, "nested MATCH did not reach the SELECT policy");
+		visits = reached;
+		PQclear(res);
+	}
+
+	seen.event_count = 0;
+	seen.events[0] = '\0';
+	res = session_request(conn, &session, "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 && seen.eliminations == 3 &&
+		  seen.warnings == 0 && seen.truncations == 0 &&
+		  seen.completions == 3 && strcmp(seen.events, "C") == 0 &&
+		  strcmp(seen.code, "00000") == 0 &&
+		  strcmp(seen.detail, "Result: binding table\nStatus: note: successful completion") == 0 &&
+		  PQtransactionStatus(conn) == PQTRANS_IDLE, "request after host policy retained an earlier status");
+	PQclear(res);
+	expect_session_status(&session, "00000", "note: successful completion");
+	PQfinish(conn);
+}
+
 /* §§4.7.3 and 4.9.3. This profile retains the first exception raised.
  * Multiple invalid operands need not all be evaluated (UA002). Failed
  * requests publish no terminal success notice and no partial rows. */
@@ -1249,6 +1356,7 @@ main(int argc, char **argv)
 	if (argc == 3)
 	{
 		client_session_status(argv[1]);
+		request_warning_host_policy(argv[1]);
 		warning_then_error(conn);
 		return 0;
 	}

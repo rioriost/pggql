@@ -2761,6 +2761,21 @@ BEGIN
     END LOOP;
 END $shared_exists_occurrence_sites$;
 
+-- §4.15.4: a terminal sort receives both numeric fields from a unit RETURN.
+CREATE FUNCTION pg_temp.check_unit_sort_numeric_record() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_unit_sort_numeric_record' LANGUAGE C;
+DO $unit_sort_numeric_record$
+DECLARE
+    q constant text := 'RETURN 7 AS z,7e0 AS a ORDER BY z';
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+    ASSERT pg_temp.check_unit_sort_numeric_record();
+    ASSERT (SELECT count(*) = 1 AND bool_and(z = 7 AND a = 7::float8)
+            FROM gql.request(q) AS t(z numeric,a float8)),q;
+END $unit_sort_numeric_record$;
+DROP FUNCTION pg_temp.check_unit_sort_numeric_record();
+
 -- §§20.4 and 22.1. Each shared unit EXISTS keeps the declaration
 -- of the scalar parameter supplied at its own RETURN site.
 CREATE FUNCTION pg_temp.check_shared_bound_parameter_sites(text,text,text,gql.parameter[],boolean) RETURNS boolean

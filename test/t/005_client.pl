@@ -17,6 +17,27 @@ $node->safe_psql('postgres', q{
     GRANT USAGE ON SCHEMA gql TO limited_client;
     GRANT CREATE ON DATABASE postgres TO limited_client;
     REVOKE EXECUTE ON FUNCTION gql._fresh_id() FROM PUBLIC;
+    CREATE ROLE host_policy_reader NOSUPERUSER NOBYPASSRLS;
+    SELECT gql.request('CREATE GRAPH client_host_policy ANY');
+    SELECT gql.request('USE client_host_policy INSERT (:Probe)');
+    GRANT USAGE ON SCHEMA gql, client_host_policy TO host_policy_reader;
+    GRANT SELECT ON client_host_policy._graph, client_host_policy.nodes,
+        client_host_policy.edges TO host_policy_reader;
+    CREATE SEQUENCE client_host_policy.visits;
+    GRANT USAGE, SELECT ON SEQUENCE client_host_policy.visits TO host_policy_reader;
+    CREATE FUNCTION client_host_policy.visible_probe() RETURNS boolean
+        LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
+    BEGIN
+        PERFORM nextval('client_host_policy.visits');
+        IF current_setting('pggql_test.host_policy_error', true) = 'on' THEN
+            RAISE SQLSTATE '22012' USING MESSAGE = 'host SELECT policy after COUNT warning';
+        END IF;
+        RETURN true;
+    END $$;
+    ALTER TABLE client_host_policy.nodes ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY visible_probe ON client_host_policy.nodes FOR SELECT TO host_policy_reader
+        USING (client_host_policy.visible_probe());
+    ALTER ROLE host_policy_reader SET pg_gql.home_graph TO 'client_host_policy';
     CREATE TABLE gated (id integer);
     CREATE FUNCTION block_commit() RETURNS trigger AS $$
     BEGIN
