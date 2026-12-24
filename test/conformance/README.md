@@ -925,10 +925,13 @@ Only regression-only token/AST collectors were extended.
 #### External/prose root parent inventory
 
 `external_root_profile` runs with the fixed GC04/GG01 profile. It verifies
-the corrected official XML's exact incoming BNF paths, each root's direct
-choice paths, the fixed eight-ID group, and the two relevant scope gates.
-It distinguishes a required branch used elsewhere from a derivation of the
-unparented wrapper itself:
+the corrected official XML's exact incoming and outgoing BNF-reference
+paths, the explicit `seeTheRules` RHS for both 757 and 758, the fixed
+eight-ID group, and the existing scope gates. The reference-path check does
+not interpret choice, option, repeat or group wrappers, prove a syntax
+derivation, or independently establish the scope decisions. It distinguishes
+a required child used elsewhere from a derivation of the unparented wrapper
+itself:
 
 | ID | Corrected XML route and selected-profile stop |
 | --- | --- |
@@ -937,8 +940,8 @@ unparented wrapper itself:
 | 628 | `value specification (456) -> literal (choice 1 or 2)` is its only incoming route. 456 is excluded because its value-specification contexts are optional session/procedure bindings under ID061/ID062. Mandatory numeric and general literal inputs elsewhere do not derive 628. |
 | 662 | `456 -> 628 (choice 1) -> signed numeric literal`; 628 is required in isolation but its only incoming path is the excluded 456. Mandatory numeric-expression routes use other productions, so they do not witness 662. |
 | 708 | No incoming parent. Its alternatives are regular or extended identifier. Those children also enter required 706 (`identifier`) and 707 (`general parameter reference`) respectively; the paths bypass wrapper 708, and token observations alone do not derive it. |
-| 757 | Opaque RHS and no incoming parent. IV023 with §21.3 SR7 selects U+0020 truncation in the fixed-width string carrier; existing `query_type_resolution/string_sites` evidence exercises the value rule, not GQL syntax for 757. |
-| 758 | Opaque RHS and no incoming parent. §21.3 SR10 constrains bidi controls in comment content on the required 755 → 759 → 763 → 766 route. Existing token/line-separator evidence checks first-closer behavior and all nine forbidden controls as prose constraints; it does not derive 758. |
+| 757 | Opaque `seeTheRules` RHS and no incoming parent. IV023 with §21.3 SR7 selects U+0020 truncation in the fixed-width string carrier; existing `query_type_resolution/string_sites` evidence exercises the value rule, not GQL syntax for 757. |
+| 758 | Opaque `seeTheRules` RHS and no incoming parent. §21.3 SR10 constrains bidi controls in comment content on the required 755 → 759 → 763 → 766 route. Existing token/line-separator evidence checks first-closer behavior and all nine forbidden controls as prose constraints; it does not derive 758. |
 | 772 | No incoming parent. Its choice is GQL language character or other language character. §21.4 SR1 and the existing terminal/repertoire probes exercise the external scalar predicate through lexical input, not a program production that references 772. |
 
 Thus 628 and 662 have an XML parent chain, but it stops at excluded 456;

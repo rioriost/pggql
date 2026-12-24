@@ -368,6 +368,8 @@ class InventoryTests(unittest.TestCase):
         for owner, refs in references.items():
             for path, target in refs:
                 add_ref(owner, path, target)
+        for ordinal in (757, 758):
+            ET.SubElement(grammar[ordinal - 1].find("rhs"), "seeTheRules")
         add_ref(456, "rhs/1/1", "literal")
         add_ref(628, "rhs/1/1", "signed numeric literal")
         add_ref(203, "rhs/2", "element variable")
@@ -401,6 +403,17 @@ class InventoryTests(unittest.TestCase):
                           "BNF", name="authorization identifier")
             with self.assertRaisesRegex(ValueError, "direct parents changed: 605"):
                 check(corrupted, rules, groups, {"GC04", "GG01"})
+
+            for ordinal in (757, 758):
+                for replacement in ("literal", "empty"):
+                    corrupted = deepcopy(grammar)
+                    rhs = corrupted[ordinal - 1].find("rhs")
+                    rhs.clear()
+                    if replacement == "literal":
+                        ET.SubElement(rhs, "terminalsymbol").text = "x"
+                    with self.subTest(ordinal=ordinal, replacement=replacement):
+                        with self.assertRaisesRegex(ValueError, f"opaque RHS changed: {ordinal}"):
+                            check(corrupted, rules, groups, {"GC04", "GG01"})
 
     def test_separator_gap_uses_corrected_xml_and_bounded_prose(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))

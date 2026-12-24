@@ -1594,6 +1594,16 @@ FEATURE_ARM_PARENT_NAMES = {
 }
 
 
+def bnf_reference_paths(node, path="rhs"):
+    """Map BNF reference locations to targets without interpreting wrappers."""
+    found = {}
+    if node.tag == "BNF":
+        found[path] = node.attrib["name"]
+    for i, child in enumerate(node, 1):
+        found.update(bnf_reference_paths(child, f"{path}/{i}"))
+    return found
+
+
 def check_feature_arm_scope(grammar, rules, selected_features):
     """Audit direct written parents; opaque character contexts remain unresolved."""
     if set(selected_features) != {"GC04", "GG01"}:
@@ -1602,14 +1612,10 @@ def check_feature_arm_scope(grammar, rules, selected_features):
     names = {definition.attrib["name"]: ordinal for ordinal, definition in enumerate(definitions, 1)}
     occurrences = defaultdict(set)
 
-    def references(parent, node, path="rhs"):
-        if node.tag == "BNF" and node.attrib["name"] in names:
-            occurrences[names[node.attrib["name"]]].add(f"{parent}:{path}")
-        for i, child in enumerate(node, 1):
-            references(parent, child, f"{path}/{i}")
-
     for parent, definition in enumerate(definitions, 1):
-        references(parent, definition.find("rhs"))
+        for path, target in bnf_reference_paths(definition.find("rhs")).items():
+            if target in names:
+                occurrences[names[target]].add(f"{parent}:{path}")
     result = {}
     for ordinal, (name, expected) in FEATURE_ARM_PARENTS.items():
         if names.get(name) != ordinal or rules[ordinal].scope != "required":
@@ -1662,25 +1668,20 @@ def check_external_root_scope(grammar, rules, group_ids, selected_features):
     names = {definition.attrib["name"]: ordinal for ordinal, definition in enumerate(definitions, 1)}
     by_name = {definition.attrib["name"]: definition for definition in definitions}
 
-    def bnf_paths(node, path="rhs"):
-        found = {}
-        if node.tag == "BNF":
-            found[path] = node.attrib["name"]
-        for i, child in enumerate(node, 1):
-            found.update(bnf_paths(child, f"{path}/{i}"))
-        return found
-
     incoming = defaultdict(set)
     for parent, definition in enumerate(definitions, 1):
-        for path, target in bnf_paths(definition.find("rhs")).items():
+        for path, target in bnf_reference_paths(definition.find("rhs")).items():
             if target in names:
                 incoming[names[target]].add(f"{parent}:{path}")
 
     for ordinal, (name, rhs_expected, incoming_expected) in EXTERNAL_ROOT_EXPECTATIONS.items():
         if names.get(name) != ordinal or ordinal not in rules or rules[ordinal].scope != "required":
             raise ValueError(f"external-root production or scope changed: {ordinal}")
-        if bnf_paths(by_name[name].find("rhs")) != rhs_expected:
-            raise ValueError(f"external-root RHS branches changed: {ordinal}")
+        rhs = by_name[name].find("rhs")
+        if ordinal in (757, 758) and [part.tag for part in rhs] != ["seeTheRules"]:
+            raise ValueError(f"external-root opaque RHS changed: {ordinal}")
+        if bnf_reference_paths(rhs) != rhs_expected:
+            raise ValueError(f"external-root RHS reference paths changed: {ordinal}")
         if tuple(sorted(incoming[ordinal])) != tuple(sorted(incoming_expected)):
             raise ValueError(f"external-root direct parents changed: {ordinal}")
 
