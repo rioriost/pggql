@@ -1,5 +1,54 @@
 # pggql 1.0.2 開発の引き継ぎ
 
+## 再開点追記：C29行全体DISTINCTとC3/C20有限観測（2026-12-24）
+
+中央親 `1511556880691aaa30db9ede3425defea98627c4` からC29 test-only候補
+`c6fc2523d82b83cd18792998a31e6a6101fa8ddc`（tree
+`2da0feb4fe4308e5c47147ae6ab32de86b8d3cf9`、保全ref
+`refs/pggql/p1-distinct-whole-rows-20261224`）へfast-forwardした。
+唯一の差分は `test/sql/query_binding_tables.sql` の61追加行、blob
+`89ed23e29e66f1a10baa56e0e4d9d994fa3be9d0` →
+`12bce11f9efaf0d357cde3a6405c37156129a551`。
+`git diff --binary` SHA-256
+`8d5760fd6f2000c012f963fbb2b81bf80b3468a39840488faf171eefc1dbc01b`。
+製品/ABI変更なし。product/test指紋
+`028f7331ee6630792ca0893774dba866c3d2bd9e6b3f0d0c28df6cede925dd28`、
+review指紋 `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+
+**C29診断担当の別実測。** 基底 `1511556` のPG18.7/19.0通常Bookwormで
+A=(exact 2^53,float 1)、B=(float 2^53,exact 1)のALLは両元タグ組、
+DISTINCTは元A/Bのいずれか1行（実観測Aだが代表を固定しない）。
+exact 2^53+1を持つCを加えるとALL3件/DISTINCT2件でCを保持。
+列交換と空入力を別に対照し、typed `property_scalar_send` の完全な組と
+unpack数値型を測った。JSONBを元タグの復元には使わない。
+候補はこの有限境界だけを回帰化し、両PGで
+`make -s -f Makefile.pgxs installcheck REGRESS=query_binding_tables ISOLATION= TAP_TESTS=`
+各1/1、static42/42。候補でTAP・全SQL・4構成matrixは未実施、中央でもPG再実行なし。
+
+**C3/C20 MATCH担当の基底実測。** 別receipt
+`03057e52-71b2-4d8d-8fd4-28c11a905dae/files/fixed-match-edge-candidate-order.json`
+SHA-256 `b4a5f8a0fa46358061037cbe755346226579c524133dd295fcb13a4bbc62f6b5`。
+基底は `1511556`、product/test
+`73c0971d0e467942a93f73b2f7220be987ab3982e49032c971c15553597bde00`。
+両PG通常の固定MATCH連鎖で同じ両端のedge 3/4と、後続の同一全heading `{a,e,b}` を使用。
+identity不一致edgeの局所CASE除算はidentity結合より先に到達し、DETAIL付き `22012`。
+選択しないCASE、安全bagの独立 `EXCEPT ALL` 両方向、ラベルなし/空入力0件、
+重複入力も対照した。局所実行で疑いは再現せず、追跡差分なし。
+PG18/19 raw SHA-256は
+`a5344f9733bf338879c69a3325c4e1fb5185b3eba90d722f93e62ece2288fea4` /
+`42ce8058f6f4e9131815daa03e356e15c352206597d48561505413247ecac0a3`。
+通常fixed経路のみで、packed/child等を一般化しない。
+
+**規範はコーディネーターの原本/Cor.1別照合。** C29は§14.11 GR3–4、
+§22.12 GR2、§22.11 GR2(d)の投影→同値判定と同一性の区別に限定。
+Note416やIV011・型は別証拠であり、一般の型変換やJSONBタグ保全は主張しない。
+Cor.1 §14.11の変更はGROUP側SR10(a)(ii)のみ。C3/C20は§16.3 SR18–20・
+GR6(c–g)、§4.3.6自然結合、§22.13 SR2(d)/CR1、§4.4.2/§4.15.4の
+全値比較を分離して確認、Cor.1は当該箇所を変えていない。
+原本のunit/初回名前付きheadingの問題はこの観測で閉じない。
+候補と基底の実測は別帰属とし、旧f877d9dの4構成結果を新指紋へ転記しない。
+P1/台帳/scope/verdict/C26/C33、main/push/PR/tag・既存保護refは不変。
+
 ## 再開点追記：f877d9d の新4構成検証（2026-12-24）
 
 凍結 `f877d9d3eabeb6eefb22c630f72f0a0e2fb7c45d`（親
