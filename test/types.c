@@ -10977,6 +10977,219 @@ check_empty_heading_exists(void)
 		}
 }
 
+/* Compare lexical RETURN headings independently of the representative
+ * witness plan, including occurrences without physical sites. */
+static void
+check_empty_heading_shared_exists(void)
+{
+	static const struct
+	{
+		const char *prefix;
+		int			rows;
+	} roots[] = {{"", 1}, {"MATCH (:N) ", 2}, {"MATCH (:Missing) ", 0}};
+	static const struct
+	{
+		const char *first;
+		const char *second;
+		bool		unit;
+	} forms[] = {
+		{"RETURN FALSE AS z,7 AS a,CASE WHEN FALSE THEN 'x' END AS m",
+		 "RETURN TRUE AS a,8 AS z,CASE WHEN TRUE THEN 'y' ELSE NULL END AS b", true},
+		{"MATCH (:Missing) RETURN FALSE AS z,7 AS a,CASE WHEN FALSE THEN 'x' END AS m",
+		 "MATCH (:N) RETURN TRUE AS a,8 AS z,CASE WHEN TRUE THEN 'y' ELSE NULL END AS b", false}
+	};
+	Oid			argtype = TEXTOID;
+
+	for (int f = 0; f < lengthof(forms); f++)
+		for (int side = 0; side < 2; side++)
+		{
+			Datum		argument = CStringGetTextDatum(side ? forms[f].second : forms[f].first);
+			const char *sql = side ?
+				"SELECT * FROM gql.request($1) t(a boolean,z numeric,b text)" :
+				"SELECT * FROM gql.request($1) t(z boolean,a numeric,m text)";
+			int			rows = forms[f].unit ? 1 : side ? 2 : 0;
+
+			VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+			VERIFY(SPI_processed == rows);
+			for (uint64 row = 0; row < SPI_processed; row++)
+			{
+				bool		isnull;
+				Datum		value = SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc, 1, &isnull);
+
+				VERIFY(!isnull && DatumGetBool(value) == (side != 0));
+				value = SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc, 2, &isnull);
+				VERIFY(!isnull && !strcmp(DatumGetCString(DirectFunctionCall1(numeric_out, value)), side ? "8" : "7"));
+				value = SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc, 3, &isnull);
+				VERIFY(isnull == (side == 0));
+				if (!isnull)
+					VERIFY(!strcmp(text_to_cstring(DatumGetTextPP(value)), "y"));
+			}
+		}
+
+	for (int f = 0; f < lengthof(forms); f++)
+		for (int r = 0; r < lengthof(roots); r++)
+		{
+			char	   *arms = psprintf("WHEN EXISTS { %s } AND FALSE THEN FALSE "
+										"WHEN EXISTS { %s } THEN TRUE ", forms[f].first, forms[f].second);
+			StringInfoData sql;
+			char	   *control;
+			GqlQuery   *query;
+			List	   *occurrences;
+			List	   *references;
+			ListCell   *cell;
+
+			initStringInfo(&sql);
+			appendStringInfo(&sql, "%sRETURN CASE ", roots[r].prefix);
+			for (int i = 0; i < 90; i++)
+				appendStringInfoString(&sql, arms);
+			appendStringInfoString(&sql, "ELSE FALSE END AS v");
+			control = psprintf("%sRETURN CASE %s ELSE FALSE END AS v", roots[r].prefix, arms);
+			/* Keep the occurrences from the actual planned tree, before compaction. */
+			{
+				GqlGraphRef working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+
+				query = parse_test_request(sql.data);
+				occurrences = case_exists_occurrences(linitial(query->projections));
+				VERIFY(list_length(occurrences) == 180);
+				VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+			}
+			check_linear_sites(query);
+			references = case_exists_occurrences(linitial(fixed_result_query("ctx25", control)->projections));
+			VERIFY(list_length(references) == 2 && ((GqlExpr *) linitial(occurrences))->exists_run);
+			{
+				const GqlQuery *first = ((GqlExpr *) linitial(references))->exists_match;
+				const GqlQuery *second = ((GqlExpr *) lsecond(references))->exists_match;
+
+				checked_result_field(first, "z", GQL_TYPED_BOOL, false, -1);
+				checked_result_field(first, "a", GQL_TYPED_DEC, false, 0);
+				checked_result_field(first, "m", GQL_TYPED_STRING, true, -1);
+				checked_result_field(second, "a", GQL_TYPED_BOOL, false, -1);
+				checked_result_field(second, "z", GQL_TYPED_DEC, false, 0);
+				checked_result_field(second, "b", GQL_TYPED_STRING, true, -1);
+			}
+			foreach(cell, occurrences)
+			{
+				int			index = foreach_current_index(cell);
+				const GqlExpr *probe = lfirst(cell);
+				const GqlQuery *child = probe->exists_match;
+				const GqlQuerySites *sites = child->sites;
+				const GqlQuerySites *expected =
+					((const GqlExpr *) list_nth(references, index % 2))->exists_match->sites;
+
+				VERIFY(expected && !child->exists_graph_pattern);
+				VERIFY(!((const GqlExpr *) list_nth(references, index % 2))->exists_run);
+				VERIFY(probe->exists_run_member == (index != 0));
+				if (!sites)
+				{
+					/* A deferred lexical MATCH has not acquired physical sites. */
+					VERIFY(!forms[f].unit && index >= 2 && !child->program_input.record);
+					continue;
+				}
+				VERIFY(gql_unit_child_input(&sites->composite.input));
+				VERIFY(!sites->composite.input.record->fields && gql_linear_sites_match(sites));
+				VERIFY(gql_omitted_type(sites->projection.result));
+				VERIFY(gql_returns_working_table(&sites->composite));
+				VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
+				{
+					ListCell   *actual;
+					ListCell   *wanted;
+
+					VERIFY(list_length(sites->composite.output.preferred) == 3);
+					forboth(actual, sites->composite.output.preferred,
+							wanted, expected->composite.output.preferred)
+					{
+						const GqlTypeField *a = lfirst(actual);
+						const GqlTypeField *b = lfirst(wanted);
+
+						VERIFY(!strcmp(a->name, b->name) && !gql_type_precedence(a->type, b->type));
+					}
+				}
+			}
+			for (int i = 0; i < 2; i++)
+			{
+				const char *source = i ? control : sql.data;
+				Datum		argument = CStringGetTextDatum(source);
+
+				VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) UNION ALL SELECT FROM gql.flag($1,'ctx25')",
+										 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT &&
+					   SPI_processed == 0);
+				VERIFY(SPI_execute_with_args("SELECT * FROM gql.request($1) t(v boolean)",
+										 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+				VERIFY(SPI_processed == roots[r].rows);
+				for (uint64 row = 0; row < SPI_processed; row++)
+				{
+					bool		isnull;
+					Datum		value = SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc, 1, &isnull);
+
+					VERIFY(!isnull && DatumGetBool(value));
+				}
+			}
+		}
+
+	for (int f = 0; f < 2; f++)
+		for (int r = 0; r < lengthof(roots); r++)
+		{
+			const char *body = f ? "MATCH (:N) " : "";
+			char	   *arms = psprintf("WHEN EXISTS { %sRETURN 1/1 AS z } AND FALSE THEN FALSE "
+										"WHEN EXISTS { %sRETURN 1/0 AS a } THEN TRUE ", body, body);
+			StringInfoData source;
+			char	   *sql;
+			const char *reached = roots[r].rows ? "true" : "false";
+
+			initStringInfo(&source);
+			appendStringInfo(&source, "%sRETURN CASE ", roots[r].prefix);
+			for (int i = 0; i < 90; i++)
+				appendStringInfoString(&source, arms);
+			appendStringInfoString(&source, "ELSE FALSE END AS v");
+			{
+				Datum		argument = CStringGetTextDatum(source.data);
+				GqlGraphRef working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+				GqlQuery   *query = parse_test_request(source.data);
+				List	   *occurrences = case_exists_occurrences(linitial(query->projections));
+				const GqlExpr *first = linitial(occurrences);
+				const GqlExpr *second = lsecond(occurrences);
+
+				VERIFY(list_length(occurrences) == 180);
+				VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+				VERIFY(first->exists_run && second->exists_run_member);
+				VERIFY(first->exists_match->sites);
+				if (!second->exists_match->sites)
+					VERIFY(f && !second->exists_match->program_input.record);
+				VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) UNION ALL SELECT FROM gql.flag($1,'ctx25')",
+										 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT &&
+					   SPI_processed == 0);
+			}
+			sql = psprintf("DO $probe$ DECLARE detail text; BEGIN BEGIN"
+						   " PERFORM FROM gql.request(%s) t(v boolean); ASSERT NOT %s;"
+						   " EXCEPTION WHEN SQLSTATE '22012' THEN"
+						   " GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;"
+						   " ASSERT %s AND detail='Status: error: data exception - division by zero';"
+						   " END; END $probe$", quote_literal_cstr(source.data), reached, reached);
+			VERIFY(SPI_execute(sql, false, 0) == SPI_OK_UTILITY);
+			arms = psprintf("WHEN EXISTS { %sRETURN 1/1 AS z } THEN TRUE "
+							"WHEN EXISTS { %sRETURN 1/0 AS a } THEN FALSE ", body, body);
+			resetStringInfo(&source);
+			appendStringInfo(&source, "%sRETURN CASE ", roots[r].prefix);
+			for (int i = 0; i < 90; i++)
+				appendStringInfoString(&source, arms);
+			appendStringInfoString(&source, "ELSE FALSE END AS v");
+			{
+				Datum		argument = CStringGetTextDatum(source.data);
+
+				VERIFY(SPI_execute_with_args("SELECT * FROM gql.request($1) t(v boolean)",
+										 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
+				VERIFY(SPI_processed == roots[r].rows);
+				for (uint64 row = 0; row < SPI_processed; row++)
+				{
+					bool		isnull;
+					Datum		value = SPI_getbinval(SPI_tuptable->vals[row], SPI_tuptable->tupdesc, 1, &isnull);
+
+					VERIFY(!isnull && DatumGetBool(value));
+				}
+			}
+		}
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_child_sites);
 
 Datum
@@ -10991,6 +11204,7 @@ pg_gql_test_child_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_exists_page();
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	check_empty_heading_exists();
+	check_empty_heading_shared_exists();
 	q = working_query("USE ctx25 MATCH (n:N) RETURN EXISTS { MATCH (n),(m) "
 					  "RETURN EXISTS { MATCH (n),(r) RETURN r } AS z } AS hit");
 	child = checked_exists_child(q);
