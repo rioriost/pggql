@@ -3229,6 +3229,7 @@ DECLARE
     control text;
 BEGIN
     PERFORM gql.request('INSERT (:Q286Source)-[:Q286Link]->(:Q286Target)');
+    PERFORM gql.request('INSERT (:Q286Materialized {active:FALSE})');
     FOR form IN SELECT * FROM (VALUES
         ('EXISTS { (n:N) }','EXISTS { (m:N) }',true,true,false,ARRAY[]::text[]),
         ('EXISTS { (:Missing) }','EXISTS { (:Missing) }',true,false,true,ARRAY[]::text[]),
@@ -3260,6 +3261,19 @@ BEGIN
                     FROM gql.request(q) t(v boolean)),form.second_test || ' ' || p.prefix;
         END LOOP;
     END LOOP;
+    -- One anonymous child uses the bare witness path; the other requires an
+    -- implicit TRUE projection. Their independent truth values stay scoped,
+    -- and public alias `exists` is not the private child result key.
+    q := 'RETURN EXISTS { ()-[:Q286Link]->() } AS `g1`, ' ||
+         'EXISTS { (:Q286Materialized {active:TRUE}) } AS `exists`';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(g1 IS TRUE AND "exists" IS FALSE)
+            FROM gql.request(q) t(g1 boolean,"exists" boolean)),q;
+    q := 'RETURN EXISTS { ()-[:Q286Absent]->() } AS `g1`, ' ||
+         'EXISTS { (:Q286Materialized {active:FALSE}) } AS `exists`';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+    ASSERT (SELECT count(*)=1 AND bool_and(g1 IS FALSE AND "exists" IS TRUE)
+            FROM gql.request(q) t(g1 boolean,"exists" boolean)),q;
 END $shared_exists_shorthand_sites$;
 
 -- §§14.1 SR 2, 14.4 SR 5 and 19.4 SR 2. Each required shorthand
