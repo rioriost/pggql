@@ -665,6 +665,11 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(len(bridge["fixture_points"](sql)), 25)
         with self.assertRaises(ValueError):
             bridge["fixture_points"](sql.replace("8193,8194", "8193,8193", 1))
+        with self.assertRaisesRegex(ValueError, "fixture source changed"):
+            bridge["fixture_points"](sql.replace(
+                "format('%1$sRETURN%1$s%1$sTRUE", "format('RETURN%1$s%1$sTRUE", 1))
+        self.assertEqual(bridge["expected_trace"](12288).split()[0],
+                         "word:0:3:9:52455455524e:52455455524e")
 
         fields = ("codepoint", "source", "public_outcome", "flag_count", "token_state",
                   "tokens", "server_version_num", "unicode_version")
@@ -672,7 +677,7 @@ class InventoryTests(unittest.TestCase):
         def row(cp, major):
             version, unicode = ("180007", "16.0") if major == 18 else ("190000", "17.0")
             if cp == 32:
-                return [str(cp), "RETURN  TRUE AS v ", "accepted", "0", "00000",
+                return [str(cp), " RETURN  TRUE AS v ", "accepted", "0", "00000",
                         bridge["expected_trace"](cp), version, unicode]
             return [str(cp), f"RETURN{chr(cp)}TRUE AS v", "rejected", "", "42000", "", version, unicode]
 
@@ -692,6 +697,22 @@ class InventoryTests(unittest.TestCase):
             with patch.dict(check.__globals__, unicode_points=lambda *_: {32},
                             fixture_points=lambda _: {32}, check_xml=lambda *_: None):
                 check(None, ["16", "17"], [pg19, pg18])
+                old_source = deepcopy(rows18)
+                old_source[0][1] = "RETURN  TRUE AS v "
+                wrong_spans = []
+                first, rest = rows18[0][5].split(" ", 1)
+                for bad_first in (
+                        first.replace("word:0:1:7:", "word:1:1:7:", 1),
+                        first.replace("word:0:1:7:", "word:0:0:7:", 1),
+                        first.replace("word:0:1:7:", "word:0:1:6:", 1)):
+                    altered = deepcopy(rows18)
+                    altered[0][5] = f"{bad_first} {rest}"
+                    wrong_spans.append(altered)
+                for altered in (old_source, *wrong_spans):
+                    write(pg18, altered)
+                    with self.subTest(altered=altered[0]), self.assertRaisesRegex(
+                            ValueError, "whitespace evidence disagrees"):
+                        check(None, ["16", "17"], [pg18, pg19])
                 for column in (1, 2, 3, 4, 5, 6, 7):
                     altered = deepcopy(rows18)
                     altered[0][column] += "x"

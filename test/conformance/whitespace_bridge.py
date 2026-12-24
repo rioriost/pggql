@@ -27,7 +27,7 @@ def fixture_points(sql):
         raise ValueError("missing or duplicate whitespace fixture")
     block = sql.split("DO $token_separation$")[1].split("END $token_separation$;")[0]
     matches = re.findall(r"FOREACH cp IN ARRAY ARRAY\[([0-9,\s]+)\] LOOP", block)
-    if len(matches) != 1 or "q := format('RETURN%1$s%1$sTRUE%1$sAS%1$sv%1$s',gap);" not in block:
+    if len(matches) != 1 or "q := format('%1$sRETURN%1$s%1$sTRUE%1$sAS%1$sv%1$s',gap);" not in block:
         raise ValueError("whitespace fixture source changed")
     points = [int(x) for x in matches[0].split(",")]
     if len(points) != len(set(points)):
@@ -58,7 +58,7 @@ def expected_trace(cp):
     gap = chr(cp).encode("utf-8")
     cursor = 0
     tokens = []
-    for preceding, word in ((b"", b"RETURN"), (gap * 2, b"TRUE"),
+    for preceding, word in ((gap, b"RETURN"), (gap * 2, b"TRUE"),
                             (gap, b"AS"), (gap, b"v")):
         start = cursor + len(preceding)
         end = start + len(word)
@@ -133,7 +133,7 @@ def check(grammar, ucd_paths, evidence_paths):
             versions.add((major, version))
             if cp in points:
                 gap = chr(cp)
-                expected = (f"RETURN{gap}{gap}TRUE{gap}AS{gap}v{gap}",
+                expected = (f"{gap}RETURN{gap}{gap}TRUE{gap}AS{gap}v{gap}",
                             "accepted", "0", "00000", expected_trace(cp))
             else:
                 expected = (f"RETURN{chr(cp)}TRUE AS v", "rejected", "", "42000", "")

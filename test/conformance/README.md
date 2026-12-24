@@ -493,9 +493,15 @@ observations; patch releases are not fixed.
 The nonempty one- and two-character gaps select corrected XML 755's
 whitespace branch and 756's external prose predicate, not comment 759.
 The predicate is instantiated only for the fixed UCD property; this does not
-make 756 a written XML terminal. The test observes internal gaps and the
-trailing EOF gap, but not a leading gap; the bounded separator fixture above
-has a separate leading-comment example. Under the coordinator's independent
+make 756 a written XML terminal. Each positive source has one leading gap,
+two characters between RETURN and TRUE, one between the remaining tokens,
+and one trailing EOF gap. The first RETURN token has cursor 0, start equal
+to the gap's UTF-8 byte length, and end six bytes later. All five skip
+intervals per source (125 per server) are checked independently, including
+25 leading and 25 EOF intervals. Old nonleading sources and incorrect
+leading cursor/start/end spans are rejected. Leading comments remain a
+separate example in the bounded separator fixture above.
+Under the coordinator's independent
 §21.3 SR1/2, SR6/7 and Cor.1 review, these characters are separators;
 the newline predicate for byte-literal continuation is narrower and remains
 separately tested by `line_separators`. This bridge does not prove all

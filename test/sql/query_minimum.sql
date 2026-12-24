@@ -6431,7 +6431,7 @@ BEGIN
     FOREACH cp IN ARRAY ARRAY[9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,
         8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288] LOOP
         gap := chr(cp);
-        q := format('RETURN%1$s%1$sTRUE%1$sAS%1$sv%1$s',gap);
+        q := format('%1$sRETURN%1$s%1$sTRUE%1$sAS%1$sv%1$s',gap);
         SELECT count(*) INTO flag_count FROM gql.flag(q);
         SELECT v INTO STRICT value FROM gql.request(q) AS t(v boolean);
         ASSERT flag_count = 0 AND value,cp;
