@@ -1,3 +1,41 @@
+## 再開点追記：e86b5b5 の既存 working-type site 監査（2026-12-24）
+
+新規 `git archive` の対象は `e86b5b54a72be0650c646baebb568568e018c7c4`
+（tree `dcb5a011c161092ecb559c944482d64f2368b327`、実親
+`cdd9e19c4c6e5713cda08ff1561c1edbec65329e`）。記録直前の作業HEADは
+`01c7cdea32ecd3f2963b28397caede90216ff489`、凍結との差はHANDOFFのみ。
+product/test `12ea04b9fbff5d68da3fc5d3237aa05e8ac532fa926ea985714842810040e6fe`、
+review `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`
+は実行前後のarchiveおよび作業HEADで一致。固定Lean 4.28.0
+（`7e01a1bf5c70fc6167d49c345d3bf80596e9a79b`、arm64 Darwin）、
+Lake 5.0.0-src+7e01a1b、Python 3.15.3、Apple clang 21.0.0を使用した。
+許可済みローカル公式BNF XMLの原本SHA-256
+`24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f`
+をコピー時と実行後に照合し、既存checker内の `corrected_grammar` で補正した。
+`site-arities.csv` SHA-256 `a88c64edc1527ba89ee7a09f9a9ad7856f4752eada6eab427321400845a2c97c`、
+`site-defaults.csv` SHA-256 `3d5cf8ce8b7f8097a94de92f02152e12edf262376c29ba6962cdf073d6f305a3`。
+XML本文は記録しない。
+
+archiveの `formal/` で `lake build --wfail`、`python3 -B test_audits.py`、
+`python3 -B check_sites.py` を変更なしで実行し、すべてexit 0。
+各raw log SHA-256は順に
+`b8e8ec61a8e3463668bbb108f072a260fa0adfe9a70646e7a740e724d3929cf4`、
+`a40139fe5b0384502fabb4a047f9089e24d6980df00b8e10cd112a05bf3a5756`、
+`a2b6445ad44445f2fd9d6f2bccfbf700e0d9e3a8c26d05082657f7f6a32ebd64`。
+buildは5 jobs完了、監査テスト72/72。site監査は最後の111 clause paths・91 site
+masksまで完走。791具体生成規則・23 opaque、814境界中722/814 productive、
+717 invariant、296 unary/448 non-unary/47 undecided・23 opaqueを報告。
+必須bodyは124 unary/185 non-unary/18 opaque、入力参照570 required・171範囲外・
+6 unresolved、25重複名を通るclause rows。33 repeated steps/66静的組合せ、
+4,096組のdescriptor walk、131,072 descriptor layouts、432 nested frame transitions、
+16 child layouts・192 correlated EXISTS traces・512 path lookups等をCと照合した。
+
+これらは既存の有限・合成site/descriptor照合と形式上の継承根拠であり、実SQL中の
+共有occurrence全展開、すべての実行時行数、全C5、Leanと製品全体の意味保存の証明ではない。
+共有filtered修正を直接カバーするのは先に同じ凍結で実行済みの結合SQL/C回帰であり、
+今回の合成照合からその全展開の正しさを推論しない。MATCH実候補は凍結に含まれない。
+製品・テスト・共通台帳・verdict・C33 opt-in・P2/P3は変更せず、P1は未完のまま。
+
 ## 再開点追記：C28/C5/C16統合版 e86b5b5 の新4構成再検証（2026-12-24）
 
 検証対象は正確に `e86b5b54a72be0650c646baebb568568e018c7c4`
