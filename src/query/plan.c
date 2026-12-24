@@ -30640,8 +30640,8 @@ wide_unit_sum_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *sourc
 		const GqlScalarExpr *compare = source ? source->unit_extremum_compare : NULL;
 		const GqlScalarExpr *peer;
 
-		/* Only a final comparison may consume the difference without publishing it. */
-		if (expr->kind != GQL_SCALAR_SUBTRACT || !compare ||
+		/* Only a final comparison may consume the arithmetic without publishing it. */
+		if ((expr->kind != GQL_SCALAR_SUBTRACT && expr->kind != GQL_SCALAR_ADD) || !compare ||
 			(compare->left != expr && compare->right != expr))
 			return false;
 		peer = compare->left == expr ? compare->right : compare->left;

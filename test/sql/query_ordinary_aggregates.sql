@@ -322,5 +322,84 @@ BEGIN
     PERFORM gql.request('SESSION RESET GRAPH');
     PERFORM gql.request('DROP GRAPH unit_sum_difference');
 END $wide_unit_sum_difference$;
+
+-- Unit SUM keeps the wide input private until the final Boolean comparison.
+DO $wide_unit_sum_addition_control$
+DECLARE
+    p text;
+    s text;
+    heading record;
+    repetitions integer;
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH unit_sum_addition ANY');
+    PERFORM gql.request('USE unit_sum_addition INSERT (:One),(:Many),(:Many),(:Many)');
+    PERFORM gql.request('SESSION SET GRAPH unit_sum_addition');
+    FOR repetitions IN 15..16 LOOP
+        p := '((1/3)' || repeat('*(1/3)',repetitions) || ')';
+        s := 'SUM(' || p || ')';
+        FOR heading IN SELECT * FROM (VALUES ('One',1),('Many',3),('Missing',0)) AS rows(label,n)
+        LOOP
+            q := format('MATCH (:%s) RETURN %s-%s=0 AS v',heading.label,s,p);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_addition')),q;
+            ASSERT (SELECT count(*)=heading.n AND count(v)=heading.n AND
+                    coalesce(bool_and(v IS TRUE),true)
+                    FROM gql.request(q) AS t(v boolean)),q;
+            q := format('MATCH (:%s) RETURN %s/%s AS v',heading.label,s,p);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_addition')),q;
+            ASSERT (SELECT count(*)=heading.n AND count(v)=heading.n AND
+                    coalesce(bool_and(v=1 AND scale(v)=1000),true)
+                    FROM gql.request(q) AS t(v numeric)),q;
+        END LOOP;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (:One) RETURN '||s||'-('||p||'*2) AS v',
+        'MATCH (:One) RETURN '||s||'+'||p||' AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_addition')),q;
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(v numeric);
+            RAISE EXCEPTION 'published unrepresentable nonzero sum or difference';
+        EXCEPTION WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - numeric value out of range',detail;
+        END;
+    END LOOP;
+END $wide_unit_sum_addition_control$;
+
+DO $wide_unit_sum_addition$
+DECLARE
+    p text;
+    s text;
+    heading record;
+    expected record;
+    repetitions integer;
+    q text;
+BEGIN
+    FOR repetitions IN 15..16 LOOP
+        p := '((1/3)' || repeat('*(1/3)',repetitions) || ')';
+        s := 'SUM(' || p || ')';
+        FOR heading IN SELECT * FROM (VALUES ('One',1),('Many',3),('Missing',0)) AS rows(label,n)
+        LOOP
+            FOR expected IN SELECT * FROM (VALUES ('=0',true),('<>0',false)) AS tests(comparison,v)
+            LOOP
+                q := format('MATCH (:%s) RETURN %s+(-%s)%s AS v',
+                            heading.label,s,p,expected.comparison);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                    NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_addition')),q;
+                ASSERT (SELECT count(*)=heading.n AND count(v)=heading.n AND
+                        coalesce(bool_and(v IS NOT DISTINCT FROM expected.v),true)
+                        FROM gql.request(q) AS t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+    PERFORM gql.request('DROP GRAPH unit_sum_addition');
+END $wide_unit_sum_addition$;
+
 DROP EXTENSION pg_gql;
 SELECT 'ordinary aggregate scope, horizontal groups and legacy subexpressions checked';
