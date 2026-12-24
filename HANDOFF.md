@@ -1,3 +1,64 @@
+## 再開点追記：C28/C5/C16統合版 e86b5b5 の新4構成再検証（2026-12-24）
+
+検証対象は正確に `e86b5b54a72be0650c646baebb568568e018c7c4`
+（tree `dcb5a011c161092ecb559c944482d64f2368b327`）、記録直前のHANDOFF-only親は
+`a163c408d48564eb15493cd2c53d0d6fb8edcc51`。新規 `git archive` を展開して使用した。
+product/test指紋 `12ea04b9fbff5d68da3fc5d3237aa05e8ac532fa926ea985714842810040e6fe`、
+review指紋 `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463` は
+archive、実行前後のPG18 snapshot、中央worktreeで一致。
+4専用guestは他の共有guestを変更せず、network none・2 CPU/6 GiBで逐次実行。
+全profileが初回完走し、各SQL48/48・isolation23/23・TAP5 files/231 assertions、
+skip/TODOなし。中央staticは46/46、raw SHA-256
+`a4f028d48031ebb34a9bf5af2b4d3d5fa14787771d3bb4a3b362e3b2f222bc87`。
+
+| profile | 実PG・image ID | 実ICU / Unicode / UCA | Unicode mode |
+| --- | --- | --- | --- |
+| PG18通常 | 18.7 Debian 18.7-1.pgdg12+5、`pggql-q196-resume:18-bookworm` / `8cff7193561607aea7c9567d92868fc0cafad654d063aa5c36b707b07edcab16` | 72.1 / 15 / 15 | Unicode16 server-only |
+| PG18同期 | 18.7 Debian 18.7-1.pgdg13+5、`pggql-test-base:pg18-trixie` / `c0652258aaf97aee46d57ee378641bde990fe2b1c2abe39da7768839e6ca8b15` | 76.1 / 16 / 16 | Unicode16・CLDR46 full |
+| PG19通常 | 19.0 Debian 19.0-2.pgdg12+1、`pggql-q196-resume:19-bookworm` / `27e3056f9f86a31dfb809daab5531fbc36f2b35674f23e34fb9d029e0d00f074` | 72.1 / 15 / 15 | Unicode17 server-only |
+| PG19同期 | scratch PG19.0をBookworm image内でbuild | 78.3 / 17 / 17 | Unicode17・CLDR48 full |
+
+PG18は前回matrix担当の固定guest runnerを使い、PG19通常/同期は前回matrix担当の固定wrapperを使った。
+PG19同期は固定PG19 source archive・ICU 78.3・bison/flex/m4の5入力をreceipt SHAと照合し、
+`--enable-tap-tests --with-llvm LLVM_CONFIG=/usr/bin/llvm-config-19 CLANG=/usr/bin/clang-19`
+（LLVM 19.1.7）でbuild。PostgreSQLとextensionの実リンク先はscratch ICU `.so.78`。
+Unicode16/17それぞれ5 corpus（NormalizationTest、UnicodeData、DerivedCoreProperties、
+SpecialCasing、CLDR CollationTest）の全10ファイルを前回固定pinと照合し、PG19同期build
+archiveの5入力もpin一致。runtime probeのPG18非特権 `matrix_reader` はhelper execute可、
+通常profileでは非対応hostとして期待 `0A000`、同期profileではa/b=-1・正準等価=0。
+
+各PG major/profileの全ケースlistを変更なし `tools.iso_coverage.check_log` で照合し、
+各76件、suite順序、SQL/isolation完全性、TAP名・合計231を受理。通常/同期の
+cross-major実case intersectionは別々に各76件、sorted newline SHA-256は双方
+`fe974546728d71444cab7d0b445ac8cf99c480f3c175bca2757740ca1801b07c`。
+checkerはTAP総数1/226/230を拒否し、skip/TODOなし。変更なし `check_unicode` は
+通常server-onlyと同期fullを受理、反対modeを拒否。Unicode counts:
+Unicode16 normalization19965/399300 comparisons per path、identity275446、
+case2981/5962、digits760、XID2224126。同期CLDR46 adjacent204518/ties25199/
+NFD differences20876/canonical59895。Unicode17 normalization20034/400680,
+identity280248, case3037/6074, digits770, XID2224126。同期CLDR48 adjacent206267/
+ties25432/NFD differences21109/canonical60102。
+
+各rawはguestの標準出力・標準エラー全体。suite digestは回帰/isolation/TAP部分、
+Unicode digestはUnicode suite部分に対するSHA-256。
+
+| profile | raw SHA-256 | SQL/isolation/TAP SHA-256 | Unicode SHA-256 |
+| --- | --- | --- | --- |
+| PG18通常 | `55807c3abb7e23289a2e53ae20b9df66fb8b9fe04b3fe4dde441346b4b27fa62` | `78a112668a8fc0947081184fbe6fac399d99a313be5edc5b663eae9b7d0ec1d4` | `d97657c4f1013e6be8765e602e3dbbaef35420cf74351eb2ef115b98f9b830ae` |
+| PG18同期 | `da1cc560674ea889207bd5b5def456282c1040497f6f3007ea088e9532eac9eb` | `b7cd14797887845d02519a29354247bc73b27a6d78092f2e26ac7a7bbaf8d5bf` | `48abdec09f1970a761f8e713b27aaef111583d11f4fdae916335662f330b0a76` |
+| PG19通常 | `ddf2bd596331701abebd3924f7259bc13284cbbf0274ad26f2845230eb223c0b` | `f511b7d99642cea65c9a31713817163d9719e1e9002aa806bb922b8294feecbe` | `f9e21942fb34e6d3f4a5289ce6da780ae2b38f1a588d384e6ee29c25917848c4` |
+| PG19同期 | `edfbcf1aff7c7a813ffcf2086f48c0a1bbbf440939b0200f15077b31542adb9d` | `77e3737716c61bafc961bbec247bf7efe29bee338819f6dcd4c3bbe882fab10a` | `055df4718e7a55058de9b52260cb421801bf9641ee13ea087ce38bfedad70349` |
+
+変更なし `index()`→`evidence()`→`evaluate()` に通常と同期の実case intersectionを別々に渡し、
+両方 `server_unicode_ok=True`、同期だけ `unicode_ok=True`。これは
+`iso_coverage.py --bases` のraw再実行ではない。両評価ともrequired1325で、
+通常1196 pass/125 partial/4 unverified、同期1200 pass/125 partial/0 unverified。
+§24.2は通常6 pass/2 partial/4 unverified、同期10 pass/2 partial。
+model/semanticsは双方partial、`conformance_percent=null`。通常Unicodeの4件を同期または
+C33から補完せず、P1全体適合とはしない。MATCH実候補もこの凍結には含まれない。
+HANDOFF追記以外に製品/テスト/coverage CSV/台帳/verdict/C33 opt-in/P2/P3、
+main/push/PR/tagを変更しない。
+
 ## 再開点追記：C28/C5 shared EXISTS と C16外部root監査（2026-12-24）
 
 中央親 `14c42efdae55d58f6d4a149b48ed1a61ef6f514e` の上に、独立候補のnetのみを
