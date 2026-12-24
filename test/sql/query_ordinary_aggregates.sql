@@ -490,5 +490,90 @@ BEGIN
     PERFORM gql.request('DROP GRAPH unit_sum_multiplication');
 END $wide_unit_sum_multiplication$;
 
+DO $wide_unit_sum_choice$
+DECLARE
+    p text;
+    z text;
+    e text;
+    s text;
+    q text;
+    detail text;
+    factors integer;
+    heading record;
+    form record;
+    comparison record;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH unit_sum_choice ANY');
+    PERFORM gql.request('USE unit_sum_choice INSERT (:One),(:Many),(:Many),(:Many)');
+    PERFORM gql.request('SESSION SET GRAPH unit_sum_choice');
+    FOR factors IN 16..17 LOOP
+        p := '((1/3)' || repeat('*(1/3)',factors-1) || ')';
+        z := 'NULLIF('||p||','||p||')';
+        e := '((1/0)' || repeat('*(1/3)',factors-1) || ')';
+        FOR form IN SELECT * FROM (VALUES
+            ('CASE WHEN TRUE THEN '||p||' ELSE '||p||' END','value'),
+            ('COALESCE('||z||','||p||')','value'),
+            ('CASE WHEN TRUE THEN '||p||' ELSE '||e||' END','value'),
+            ('COALESCE('||p||','||e||')','value'),
+            ('CASE WHEN TRUE THEN '||z||' ELSE '||p||' END','null'),
+            ('COALESCE('||z||','||z||')','null'),
+            ('CASE WHEN TRUE THEN '||e||' ELSE '||p||' END','error'),
+            ('COALESCE('||z||','||e||')','error')
+        ) AS forms(expr,outcome)
+        LOOP
+            s := 'SUM('||form.expr||')';
+            FOR heading IN SELECT * FROM (VALUES ('One',1),('Many',3),('Missing',0)) AS rows(label,n)
+            LOOP
+                FOR comparison IN SELECT * FROM (VALUES
+                    (s||'>0',true),('0<'||s,true),(s||'<=0',false)
+                ) AS comparisons(expr,v)
+                LOOP
+                    q := format('MATCH (:%s) RETURN %s AS v',heading.label,comparison.expr);
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                        NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_choice')),q;
+                    BEGIN
+                        ASSERT (SELECT count(*)=heading.n AND
+                                count(v)=CASE WHEN form.outcome='null' THEN 0 ELSE heading.n END AND
+                                count(*) FILTER (WHERE v IS NOT DISTINCT FROM
+                                    CASE WHEN form.outcome='null' THEN NULL ELSE comparison.v END)=heading.n
+                                FROM gql.request(q) AS t(v boolean)),q;
+                        ASSERT form.outcome<>'error' OR heading.n=0,q;
+                    EXCEPTION WHEN division_by_zero THEN
+                        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                        ASSERT form.outcome='error' AND heading.n>0 AND
+                            detail='Status: error: data exception - division by zero',q;
+                    END;
+                END LOOP;
+            END LOOP;
+            IF factors=17 AND form.outcome='value' THEN
+                q := 'MATCH (:One) RETURN '||s||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                    NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_choice')),q;
+                BEGIN
+                    PERFORM FROM gql.request(q) AS t(v numeric);
+                    RAISE EXCEPTION 'published unrepresentable SUM choice';
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                    ASSERT detail='Status: error: data exception - numeric value out of range',q;
+                END;
+            END IF;
+        END LOOP;
+    END LOOP;
+    ALTER FUNCTION gql._wide_exact_compare(bytea,bytea) RENAME TO _wide_exact_compare_saved;
+    q := 'MATCH (:One) RETURN SUM(COALESCE('||p||','||p||'))>0 AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+        NOT EXISTS (SELECT FROM gql.flag(q,'unit_sum_choice')),q;
+    BEGIN
+        PERFORM FROM gql.request(q) AS t(v boolean);
+        RAISE EXCEPTION 'wide SUM choice comparison bypassed its helper capability gate';
+    EXCEPTION WHEN numeric_value_out_of_range THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+        ASSERT detail='Status: error: data exception - numeric value out of range',q;
+    END;
+    ALTER FUNCTION gql._wide_exact_compare_saved(bytea,bytea) RENAME TO _wide_exact_compare;
+    PERFORM gql.request('SESSION RESET GRAPH');
+    PERFORM gql.request('DROP GRAPH unit_sum_choice');
+END $wide_unit_sum_choice$;
+
 DROP EXTENSION pg_gql;
 SELECT 'ordinary aggregate scope, horizontal groups and legacy subexpressions checked';

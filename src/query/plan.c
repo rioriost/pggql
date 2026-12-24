@@ -30582,9 +30582,17 @@ wide_unit_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source)
 	/* DISTINCT cannot remove a duplicate from this admitted unit-table operand. */
 	input = (GqlScalarSource) {.row_inputs = "i.c1", .has_framed_inputs = operand->has_framed_inputs};
 	value = operand->compound;
-	/* A unit SUM is its operand too; keep its new path to plain exact arithmetic. */
 	if (ref->aggregate == GQL_AGG_SUM)
-		return unit_extremum_plain_arithmetic(value) && wide_exact_arithmetic(value, &input);
+	{
+		const GqlScalarExpr *compare = source->unit_extremum_compare;
+
+		if (unit_extremum_plain_arithmetic(value))
+			return wide_exact_arithmetic(value, &input);
+		/* Do not admit SUM(choice) through the outer arithmetic callers. */
+		return compare && (compare->left == expr || compare->right == expr) &&
+			(value->kind == GQL_SCALAR_CASE || value->kind == GQL_SCALAR_COALESCE) &&
+			wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
+	}
 	if (is_choice(value) || value->kind == GQL_SCALAR_NULLIF)
 		return wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
 	return (unit_extremum_plain_arithmetic(value) ||
