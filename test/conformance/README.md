@@ -477,6 +477,47 @@ The full index also accepts repeated `--separator-evidence` options and one
 `--separator-report`. Their report and counters are independent of program
 coverage and the original token-occurrence report; §5.2 remains partial.
 
+### White_Space repertoire bridge
+
+The existing `query_minimum` token-separation loop now exports its actual
+source, public outcome, flags and detailed C token trace when psql variable
+`whitespace_evidence` is set. The same loop still asserts public behavior;
+there is no second list of positive SQL examples. The checker extracts the
+fixture's 25 code points, compares them with the complete `White_Space`
+property in hash-pinned Unicode 16.0 and 17.0 PropList files, and matches
+each byte cursor/start/end and spelling to the same runtime input. It also
+checks the three existing U+001C, U+200B and U+FEFF rejection controls.
+The files must be separate consistent PG18/Unicode 16 and PG19/Unicode 17
+observations; patch releases are not fixed.
+
+The nonempty one- and two-character gaps select corrected XML 755's
+whitespace branch and 756's external prose predicate, not comment 759.
+The predicate is instantiated only for the fixed UCD property; this does not
+make 756 a written XML terminal. The test observes internal gaps and the
+trailing EOF gap, but not a leading gap; the bounded separator fixture above
+has a separate leading-comment example. Under the coordinator's independent
+§21.3 SR1/2, SR6/7 and Cor.1 review, these characters are separators;
+the newline predicate for byte-literal continuation is narrower and remains
+separately tested by `line_separators`. This bridge does not prove all
+separator prose, update the fixed coverage metrics, or change §5.2's verdict.
+
+After running the instrumented SQL in disposable PG18 and PG19 databases:
+
+```sh
+psql -Xq -v ON_ERROR_STOP=1 -v whitespace_evidence="$work/whitespace18.csv" -f test/sql/query_minimum.sql
+# Repeat against PG19 with whitespace19.csv.
+curl -fsSL https://www.unicode.org/Public/16.0.0/ucd/PropList.txt -o "$work/PropList16.txt"
+curl -fsSL https://www.unicode.org/Public/17.0.0/ucd/PropList.txt -o "$work/PropList17.txt"
+python3 -B test/conformance/whitespace_bridge.py "$work/original.bnf.xml" \
+  "$work/PropList16.txt" "$work/PropList17.txt" "$work/whitespace18.csv" "$work/whitespace19.csv"
+```
+
+The checker verifies the official BNF SHA-256
+`24f9a9208f98a03cf8cede601e584b4b6725c99352fc5b5dd0aad91442fd258f`,
+and the Unicode 16/17 file hashes
+`53d614508e2a0b2305a8aa21cd60d993de9326cdf65993660dfcce4503548583` and
+`130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd`.
+
 ### Root-only directory and object-parent evidence
 
 The directory group is not seven unimplemented parser productions. Its

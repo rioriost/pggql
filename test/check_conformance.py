@@ -559,6 +559,89 @@ class InventoryTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "official original BNF"):
                     bridge["check"](bad, [], [pg18, pg19])
 
+    def test_whitespace_bridge_rejects_mutations(self):
+        sys.path.insert(0, str(iso.DATA))
+        try:
+            bridge = runpy.run_path(str(iso.DATA / "whitespace_bridge.py"))
+        finally:
+            sys.path.pop(0)
+        check = bridge["check"]
+        sql = bridge["SQL"].read_text()
+        self.assertEqual(len(bridge["fixture_points"](sql)), 25)
+        with self.assertRaises(ValueError):
+            bridge["fixture_points"](sql.replace("8193,8194", "8193,8193", 1))
+
+        fields = ("codepoint", "source", "public_outcome", "flag_count", "token_state",
+                  "tokens", "server_version_num", "unicode_version")
+
+        def row(cp, major):
+            version, unicode = ("180007", "16.0") if major == 18 else ("190000", "17.0")
+            if cp == 32:
+                return [str(cp), "RETURN  TRUE AS v ", "accepted", "0", "00000",
+                        bridge["expected_trace"](cp), version, unicode]
+            return [str(cp), f"RETURN{chr(cp)}TRUE AS v", "rejected", "", "42000", "", version, unicode]
+
+        with tempfile.TemporaryDirectory() as directory:
+            pg18, pg19 = (Path(directory) / name for name in ("18.csv", "19.csv"))
+
+            def write(path, rows):
+                with path.open("w", newline="") as stream:
+                    writer = csv.writer(stream)
+                    writer.writerow(fields)
+                    writer.writerows(rows)
+
+            rows18 = [row(cp, 18) for cp in (32, 28, 8203, 65279)]
+            rows19 = [row(cp, 19) for cp in (32, 28, 8203, 65279)]
+            write(pg18, rows18)
+            write(pg19, rows19)
+            with patch.dict(check.__globals__, unicode_points=lambda *_: {32},
+                            fixture_points=lambda _: {32}, check_xml=lambda *_: None):
+                check(None, ["16", "17"], [pg19, pg18])
+                for column in (1, 2, 3, 4, 5, 6, 7):
+                    altered = deepcopy(rows18)
+                    altered[0][column] += "x"
+                    write(pg18, altered)
+                    with self.subTest(column=column), self.assertRaises(ValueError):
+                        check(None, ["16", "17"], [pg18, pg19])
+                for altered in (rows18[:-1], rows18 + rows18[:1]):
+                    write(pg18, altered)
+                    with self.assertRaises(ValueError):
+                        check(None, ["16", "17"], [pg18, pg19])
+                write(pg18, rows18)
+                for paths in ([], [pg18], [pg18, pg18], [pg18, pg19, pg19]):
+                    with self.assertRaises(ValueError):
+                        check(None, ["16", "17"], paths)
+            with self.assertRaisesRegex(ValueError, "PropList"):
+                bridge["unicode_points"](pg18, bridge["UCD_HASHES"][0])
+
+    def test_whitespace_bridge_checks_xml_alternative_and_repeat(self):
+        sys.path.insert(0, str(iso.DATA))
+        try:
+            bridge = runpy.run_path(str(iso.DATA / "whitespace_bridge.py"))
+        finally:
+            sys.path.pop(0)
+        grammar = ET.Element("grammar")
+        for i in range(754):
+            definition = ET.SubElement(grammar, "BNFdef", name=f"unused{i}")
+            ET.SubElement(ET.SubElement(definition, "rhs"), "kw").text = "X"
+        grammar.extend(ET.fromstring(
+            '<root><BNFdef name="separator"><rhs><group><alt><BNF name="comment"/></alt>'
+            '<alt><BNF name="whitespace"/></alt></group><repeat/></rhs></BNFdef>'
+            '<BNFdef name="whitespace"><rhs><seeTheRules/></rhs></BNFdef>'
+            '<BNFdef name="comment"><rhs><kw>COMMENT</kw></rhs></BNFdef></root>'))
+        with patch.object(bridge["index"], "corrected_grammar", lambda value: value):
+            bridge["check_xml"](grammar, {32})
+            swapped = deepcopy(grammar)
+            group = swapped[754].find("rhs/group")
+            group[:] = list(reversed(group))
+            missing_repeat = deepcopy(grammar)
+            missing_repeat[754].find("rhs").remove(missing_repeat[754].find("rhs/repeat"))
+            wrong_external = deepcopy(grammar)
+            wrong_external[755].find("rhs/seeTheRules").tag = "kw"
+            for modified in (swapped, missing_repeat, wrong_external):
+                with self.subTest(modified=modified), self.assertRaises(ValueError):
+                    bridge["check_xml"](modified, {32})
+
     def test_return_alias_evidence_rejects_mutations(self):
         indexer = runpy.run_path(str(iso.DATA / "index.py"))
         check = indexer["check_return_alias_evidence"]

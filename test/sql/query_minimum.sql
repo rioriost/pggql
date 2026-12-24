@@ -6362,11 +6362,22 @@ DROP TABLE extended_parameter_evidence;
 DROP FUNCTION pg_temp.parameter_syntax(text);
 DROP FUNCTION pg_temp.parameter_tokens(text,boolean);
 
+CREATE FUNCTION pg_temp.whitespace_tokens(text, boolean) RETURNS text
+AS '$libdir/pg_gql', 'pg_gql_test_literal_tokens' LANGUAGE C STRICT;
+CREATE TEMP TABLE whitespace_evidence (
+    codepoint integer PRIMARY KEY, source text, public_outcome text, flag_count integer,
+    token_state text, tokens text, server_version_num integer, unicode_version text
+);
+
 DO $token_separation$
 DECLARE
     cp integer;
     q text;
     gap text;
+    value boolean;
+    flag_count integer;
+    trace text;
+    token_state text;
 BEGIN
     -- §21.2 SR 9 and §21.3 SR 1, 2, 10–12. Exercise the five lexical
     -- witnesses used in check_sites.py. The byte continuation requires LF.
@@ -6377,8 +6388,12 @@ BEGIN
         8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288] LOOP
         gap := chr(cp);
         q := format('RETURN%1$s%1$sTRUE%1$sAS%1$sv%1$s',gap);
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),cp;
-        ASSERT (SELECT v FROM gql.request(q) AS t(v boolean)),cp;
+        SELECT count(*) INTO flag_count FROM gql.flag(q);
+        SELECT v INTO STRICT value FROM gql.request(q) AS t(v boolean);
+        ASSERT flag_count = 0 AND value,cp;
+        INSERT INTO whitespace_evidence VALUES
+            (cp,q,'accepted',flag_count,'00000',pg_temp.whitespace_tokens(q,true),
+             current_setting('server_version_num')::integer,unicode_version());
     END LOOP;
     FOREACH gap IN ARRAY ARRAY['/**/','/*/*/','/***/','/*a*/ /**/','/*東/*''"*/'] LOOP
         q := format('RETURN%1$sTRUE%1$sAS%1$sv',gap);
@@ -6403,8 +6418,29 @@ BEGIN
             RAISE EXCEPTION 'request accepted %',q;
         EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
         END;
+        IF q IN ('RETURN' || chr(8203) || 'TRUE AS v',
+                 'RETURN' || chr(65279) || 'TRUE AS v',
+                 'RETURN' || chr(28) || 'TRUE AS v') THEN
+            token_state := '00000';
+            trace := NULL;
+            BEGIN
+                trace := pg_temp.whitespace_tokens(q,true);
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                token_state := SQLSTATE;
+            END;
+            cp := ascii(substr(q,7,1));
+            INSERT INTO whitespace_evidence VALUES
+                (cp,q,'rejected',NULL,token_state,trace,
+                 current_setting('server_version_num')::integer,unicode_version());
+        END IF;
     END LOOP;
 END $token_separation$;
+\if :{?whitespace_evidence}
+COPY (SELECT * FROM whitespace_evidence ORDER BY codepoint)
+    TO :'whitespace_evidence' WITH CSV HEADER;
+\endif
+DROP TABLE whitespace_evidence;
+DROP FUNCTION pg_temp.whitespace_tokens(text,boolean);
 
 -- §21.3 SR 8, 11–12 and 16. Distinguish ordinary whitespace from a
 -- line break using a byte literal whose continuation requires a break.
