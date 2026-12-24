@@ -1,3 +1,55 @@
+## 再開点追記：C5匿名等headingの明示EXISTSとMATCH診断評価（2026-12-24）
+
+中央親 `dfb9d2e846c7fab8beb79660726a0a25cd594561` に、別基底
+`ab1fad469322434a4e37824144ecd11c36f921a8` のtest-only候補
+`da1eba359719c69dfc1171be44aabbd5eb124de6`（tree
+`df21a0a5ba70fc41328da00c0683b62ecfb98e5f`、保護ref
+`refs/pggql/candidates/empty-heading-exists-ab1fad46`）を適用した。
+候補・中央のnetはいずれも `test/types.c` に199行追加のみ、binary diff SHA-256
+`43b4222c3f4a006f5055cff113b9172a6b384b58946c74f65060580cb55a73a4`、
+最終blob `2ffc14f894e2c07eb15ccbeb69e105c887cee96c` は候補と一致。
+中央凍結 `140074dec5692cf703c55c29d59af2ce3b6f2b54`、tree
+`82efe20fd5ef4c253cf6b79c3d8b869d29e00b0c`、product/test fingerprint
+`86b4b65280e8e31b9dbd43da11785a7932b4043823a9d4e0e01565ca3184605d`、
+review fingerprint `62c49fd7004c45041e60c7be0ee19b5a696a46f0e9714a0e3f91d7728ce57463`。
+製品C、共通台帳、scope/verdictへの変更はない。
+
+**候補担当の別実測**（receipt
+`bef73bf6-7cca-433f-b0a8-aaaecd372b26/files/empty-heading-exists-receipt.md`、
+SHA-256 `ac9e7e9d6a11708cb838cc04d083536e0a9487096cd87a2ff00775cb326b250d`）。
+親のPG18.7/19.0通常Bookwormで公開対照18件と到達/空9件、候補では同両版の
+`query_minimum query_binding_tables query_type_resolution query_type_propagation`
+各4/4、static 42/42。unit/匿名N/匿名Missingの1/2/0行をroot/child独立に組合せ、
+mixed/全NULLの2配置18件で、全NULL 1行もEXISTS true、子0行のみfalseを確認。
+空headingのprojection resultと0行のmaterial tableを区別し、exact scale 0、
+nullable BOOL、STRING bytes/NULLとordered fieldsを観測。9件は到達時の `22012` と
+既存DETAIL、および空caller/childの非到達を対照。匿名等heading・明示nested RETURNの
+有限の最低到達証拠であり、従来のnamed MATCH観測は局所のまま。
+別途PG18のinstrumentationは公開parent receiver/tupleのみを観測、
+childは生成SQL→EXISTSで消費されるため実child列の公開とはしない。
+shared/compiled/hybrid/staged/omitted等は未閉鎖。
+
+**中央の統合後実測**は上記凍結commitの新規 `git archive` を使用し、候補単独結果とは別。
+`pggql-q196-resume:18-bookworm`（PG18.7）→ `:19-bookworm`（PG19.0）の順に、
+各専用guest（network none、2 CPU、6 GiB）でbuild/install後、
+`make -s -f Makefile.pgxs installcheck REGRESS=query_minimum ISOLATION= TAP_TESTS=`
+を実行し各1/1成功、serverは正常停止。追跡入力のarchiveと実行前後の中央の両fingerprintは一致。
+PG18/19 raw log SHA-256は
+`be21953b56c7dacc5e58521a3131f45f150ac86333ce19ed226bf9237fd3263f` /
+`8f0f86981da3ef51ad264eac27f10f48e496cd36d03bd8190d150f923b35af01`。
+他3 suiteやstatic 42は候補担当の結果であり、この統合入力に転記しない。
+同期Unicode・全4構成matrixもこの入力では未実施。
+
+**未採用MATCH assessmentの別実測**：基底 `f3597e7`、候補
+`138c1af4b5a59b879c1422fd07f50ed8b9bc274b`、receipt
+`03057e52-71b2-4d8d-8fd4-28c11a905dae/files/match-ga04-adoption-inventory-138c1af.md`
+SHA-256 `16f15e6f15139b8b9ce4c89a6ff7b676ad0636411c7c516e20cdeeaf45c935ef`。
+PG18/19各9 suiteのfresh実行は親9/9成功、候補は同じ9 suiteすべてで旧flag assertionに
+初回失敗。各suiteは初回失敗で停止したため影響の下限であって全件数ではない。
+25件のfocused診断とrequest値/到達 `22012` は成功し、実行意味論の変更なし。
+期待の一括変更やGA04除外はせず未採用。named identity等は匿名対照で代替できない。
+C33 opt-in・P2/P3、main/push/PR/tag・既存refsは不変。P1最低適合は未完。
+
 ## 再開点追記：C16 White_Space bridge と C1 有限観測（2026-12-24）
 
 中央親 `c59cb19542ce6de62191f8622f880433c45ab798` に、別基底
