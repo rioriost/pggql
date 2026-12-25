@@ -1,3 +1,94 @@
+## 再開snapshot：a850e284候補と停止後の状態（2026-12-25）
+
+この節は `c5aac71e99b8a4eabd4eb3fd22a387ccdf7e7f9d` に対するHANDOFF-only追記。
+同commitは `36107ab` のHANDOFF-only子で、採用済み製品とその証拠・台帳は変わらない。
+以下の候補・fixture・scratch・receiptは採用済み製品ではない。証拠パスの
+`M`、`I`、`A`、`G`、`D`、`S` は `~/.copilot/session-state/<ID>/files/` の各IDを表す：
+M=`03057e52-71b2-4d8d-8fd4-28c11a905dae`、I=`19f85598-9f92-4701-a80c-43b9e59366b2`、
+A=`bef73bf6-7cca-433f-b0a8-aaaecd372b26`、G=`64148fcb-f5f9-4009-b568-2fb2c1f677d2`、
+D=`de26d2c3-2221-41e6-ba27-a77fab569616`、S=`1840b238-923c-4da7-9c0d-b00ba2a2d896`。
+SHAは明記した桁数のみ。旧snapshot V4 patch `61ebb5fa` の内容を更新したものであり、
+V1–V4を適用・積み重ねたものではない。
+
+**不変条件：** P1未達。採用台帳はrequired 1325、通常1196 pass/125 partial/4 unverified、
+同期1200/125/0、`conformance_percent=null`。125は個別123＋集約2、Unicodeの4は別。
+絶対終了は2026-12-25 19:37:32 JST（10:37:32 UTC）、heavyは同時1枠。再試行・download・
+別host・公開等は別途の許可なしに行わず、部分的な結果から適合や候補採用を推定しない。
+
+- **候補a850e284（未採用）：** `a850e284e2f6733c799ba55eb9159cf35c64bf82`、tree
+  `353e155d7d9a1732a819f3861733823ec148f210`、直接の親は上記 `c5aac71`。保護refは
+  `refs/copilot/candidates/c20-c4-c8-c17-union-c5aac71-20261225-rwctivpm`。5 path、+260/−7：
+  `src/query/parse.c`、`test/sql/query_binding_tables.sql`、`query_iso_flags.sql`、
+  `query_semantics.sql`、`test/types.c`。C20 V2 `fb82e5dd`、C4/C8 `b0330e43`、
+  C17 `d2592f07` の和で、HANDOFF・台帳は元親と同じ。canonical
+  `git archive --format=tar --prefix=pggql/ a850e284e2f6733c799ba55eb9159cf35c64bf82`
+  SHA256 `752e296b1d882ad911bf8dfa5b6ecc94b40fd60949c298ac7b2781f8e16b04b0`、
+  `git diff --binary --abbrev=7 c5aac71e99b8a4eabd4eb3fd22a387ccdf7e7f9d a850e284e2f6733c799ba55eb9159cf35c64bf82`
+  SHA256 `72e738b9232c4966f9278d0cbb8521d58e9288c2d3d2cbaee283a62df90fcd22`。
+  候補と証拠の親は `c5aac71` のまま、本HANDOFF子に付け替えない。
+- **別試行のstatic：** M単独のprepare→check→static48は48件OK（190.273s）、native実行なし。
+  M/files/`composite-a850e28-no-guest-static48-receipt.md` `48a52db1`、同証拠 `a47820a4`。
+  次のV3同一試行のstaticとは別帰属で、再利用可能な起動許可ではない。
+- **V3一回の実機試行：** I/files/`composite-a850e28-runtime-handoff-v3.tar.gz` `42c4f75f`。
+  2026-12-25 04:26:35 UTCに起動し、親supervisorは04:30:14 UTCにSTOP rc2。
+  prepare/check成功、static48 raw `dfeb85d7` は48件OK（suite 214.663s、worker全体214.78s）、
+  stock18 verify rc0。launch ACK後、`Kernel.info` のPID snapshotは `size != 136` かつ
+  `(size=0, errno=ESRCH)` ではないため曖昧と判定され、withdraw/STOPした。対象PID・size・errno・
+  内部phaseは記録されておらず根因不明で、PostgreSQL本体不具合の根拠ではない。
+  親終了直前のread-only observeは不在だったが、その後orphan workerが04:30:15 UTC頃にguestを起動し、
+  runner/analyzerは各rc0、raw `4b0129f4` を残して停止した。これは監督外の継続であり、
+  finalize・fresh ledger・独立した採用scope確認・3構成passを意味しない。
+  stock19/sync18は未開始、sync19は別途未実行。元report `b1ef8148`、STOP `6aafae410`、
+  I/files/`composite-a850e28-v3-live-stock18-stop-receipt.json` `23f25a94`、
+  同 `-evidence.tar.gz` `57d3f092`、別triage `e7bc1659`。非実行mutants証拠のreceipt欄に不正な
+  hash値があるが、V3 archiveのpinは一致し、元証拠は変更していない。
+- **別回収：** I/files/`composite-a850e28-v3-stock18-guest-reclaim-receipt.json` `87c313ea`、
+  同 `-raw.tar.gz` `5967c638`。最初のread-only確認は自分のcheckerのコマンド行への自己一致でSTOPし、
+  scanを修正して再読取したことは割当からの逸脱である。exact guestのdeleteは一回のみrc0。
+  04:42:48.631 UTCにcoordinatorがguest、PID 41042/41059/41064、PGID 41042、owned TMPの不在と
+  他guest不変を独立確認した。物理枠は未使用で隔離は解除済みだが、元V3報告の
+  `slot_returnable=false` は変更しない。
+- **次の実行境界：** MATCHのdispatch revocation修正は作業中・未検証である。起動制御の修正前に
+  新規許可はなく、次の試験・移行も未許可。旧packageの `check_git` はHEAD `c5aac71` に固定され、
+  このHANDOFF-only子からは直接再開できない。将来は候補のexact baseと入力を明示して手順・検証を
+  見直し、履歴や指紋を偽装しない。
+- **sync19（未実証）：** M/files/`composite-a850e28-sync19-bounded-follow-up.patch` `5baa67dd` と
+  `composite-a850e28-sync19-fixture-boundary.patch` `7bcb678c` はfixture-only。公式4入力のGET・
+  実worker adapter・guest・ledgerは未実施／未実装で、HTTP HEAD 200は取得bytesやSHAの証明ではない。
+  acquisitionとstaticを同一attempt protocolへ接続する実worker adapter等の検討が残る。
+- **先行3構成（別候補・別帰属）：** C17 `d2592f07` のV4 STOP `b063cc82` の後、別V5 bundle
+  `64c3dd7a` でstatic48成功、stock18・stock19・sync18は各SQL48/isolation23/TAP6・248 assertions、
+  21,906規則行のscope/result差0、actual delete0、28 owned PIDとTMPの不在を記録。
+  I/files/`c17-d2592f0-v5-three-profile-host-postcheck-stop-receipt.json` `39335389`、
+  同 `-evidence.tar.gz` `8fd7dc25`。別host-only postcheck STOP `1167c6b2` は追加metadataを
+  辞書完全一致で誤拒否したもので、native停止ではなく未再走。旧4構成のsync19入力はcache欠品。
+  これらをa850e284の実行結果に転記しない。
+- **C20 `fb82e5dd`／C4/C8 `b0330e43`：** C20は両stock focusedでterminal `RETURN EXISTS`の
+  root `GA04@26` を両flag APIで確認（M/files/`c20-terminal-return-exists-v2-focused-stock-receipt.md`
+  `da8100b8`、証拠 `e4af89e7`）。C4/C8は両stockの `query_binding_tables` のsuite ASSERT成功と
+  golden一致（A/files/`c4-c8-binding-v2-focused-stock-receipt.txt` `5c7466b3`）。いずれも
+  単独でstatic/full/syncや規則の閉鎖を意味しない。
+- **C27／C5 D12／C28／C12／C21：** C27は `c5aac71`＋observer `fc2d6fbf`・SQL `4f1b766b`、
+  両stockで元比較occurrenceがnullable exact numeric NULL（A/files/receipt `0029fe9e`、証拠
+  `194ccba1`）。C5 D12は実Boolean checkとemissionが各1、保存descriptor不在（S/files/receipt
+  `a0f428e3`、証拠 `1e046599`）、partial。C28は `c5aac71` のsimp-only `48906c73`→`335cf207` で
+  一つの実model＋共通two-job guard replayがrc0（G/files/receipt `8710a43c`、raw `cae79c89`）。
+  両major別の実行と一般proofは未検証であり、空exclusionはモデル仮定、SR22/SR23の証明ではない。
+  別帰属のstock partial `2b7cd741` とPG19 trace-only `c74eeaca`／raw `c357ee28` は区別する。
+  C12は独立宛先を確立できず（D/files/`c12-regular-c5aac71-evidence.md` `5315d353`）。
+  C21の旧 `dedb9fd5` 公開144件とscratch各48成功call・24行（S/files/receipt `e5589dbd`）の
+  helper明示適用はproduction呼出traceではなく閉鎖根拠にしない。
+- **残る限定候補：** C5 §4.8.1の124は必須unary productionの候補数であり規則数ではない
+  （S/files/`c5-site-inventory-receipt.md` `571f0476`）。13既存default edge、11 explicit宣言、
+  0名指しのみ、18 unary親鎖で未観測、82 reader未発見で保留、未照合0。保留はreader不存在の証明でなく、
+  D7/D8はpartial。C6 D9/D10のtest-only patch `9166f9fa` は未実行、両者partial。
+  C7の候補 `8f0a7cfb`、AVGのoffline SQL `70e86f33` も未実行。AVGの期待値はproject方針に依存し、
+  規則閉鎖や欠陥認定には使わない。
+
+**最小再開点：** V3の停止と別回収をそのまま保存し、dispatch制御と所有・撤収を修正／検証してから
+別途許可を得る。sync19の実入力・adapter、C7/C6/AVGの未実行分、および両major別のLean実行と
+一般proofは引き続き残件。既存の部分判定、採用親、候補および各証拠の帰属を維持する。
+
 ## 再開点追記：C20 terminal OPTIONALのGA04診断候補の受入（2026-12-25）
 
 中央 `03f0ac725dc72ec813acdc37b8da17c48ad914ea` から保護refの直接子
