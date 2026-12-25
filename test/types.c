@@ -9324,8 +9324,10 @@ pg_gql_test_conditional_sort_keys(PG_FUNCTION_ARGS)
 	bool		raw = PG_GETARG_BOOL(3);
 	const uint32 families[] = {GQL_TYPED_NODE, GQL_TYPED_BOOL, GQL_TYPED_EDGE,
 		GQL_TYPED_EDGE, GQL_TYPED_NODE, GQL_TYPED_BOOL, GQL_TYPED_NODE,
-		raw ? GQL_TYPED_ANY : GQL_TYPED_BOOL, GQL_TYPED_BOOL};
-	const bool	nulls[] = {nullable, false, true, nullable, true, false, true, raw, true};
+		raw ? GQL_TYPED_ANY : GQL_TYPED_BOOL, GQL_TYPED_BOOL,
+		GQL_TYPED_NODE, GQL_TYPED_EDGE, GQL_TYPED_NODE, GQL_TYPED_EDGE, GQL_TYPED_NODE};
+	const bool	nulls[] = {nullable, false, true, nullable, true, false, true, raw, true,
+		nullable, nullable, nullable, nullable, true};
 	GqlQuery   *query;
 	int			keys = 0;
 	int			pages = 0;
@@ -9344,7 +9346,7 @@ pg_gql_test_conditional_sort_keys(PG_FUNCTION_ARGS)
 			if (!page->order_by)
 				continue;
 			VERIFY(clause->end < query->npatterns && pages < 2);
-			VERIFY(list_length(page->order_by) == (pages == 0 ? 3 : 6));
+			VERIFY(list_length(page->order_by) == (pages == 0 ? 3 : 11));
 			if (!packed)
 				check_bound_page(page, page->order_by, 16, 0, pages != 0);
 			pages++;
@@ -9356,6 +9358,15 @@ pg_gql_test_conditional_sort_keys(PG_FUNCTION_ARGS)
 				VERIFY((key->sites == NULL) == packed);
 				VERIFY(key->descending == (keys == 0 || keys == 4));
 				VERIFY(type->family == families[keys] && type->nullable == nulls[keys]);
+				if (keys >= 9)
+				{
+					const GqlExpr *expr = key->expr;
+					const GqlValueType *operand;
+
+					VERIFY(key->contains_aggregate && expr->deferred_sort_key && expr->unit_extremum);
+					operand = gql_projection_site_type(expr->operand, NULL, false);
+					VERIFY(operand && !gql_type_precedence(type, operand));
+				}
 				if (keys == 7 && raw)
 					VERIFY(!gql_type_precedence(type, gql_scalar_property_type()));
 				if (keys == 1 || keys == 5)

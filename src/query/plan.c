@@ -15392,6 +15392,26 @@ lower_sort_binding_id(GqlOrderKey *key, bool node)
 	expr->kind = GQL_EXPR_GRAPH_ID;
 }
 
+/* The storage for the descriptor belongs to the key. A packed prefix
+ * can be discarded after this call. New bindings are unconstrained and
+ * constraints on inherited fields belong to the incoming declaration. */
+static void
+bind_sort_reference_row(GqlExpr *expr, const GqlValueType *row)
+{
+	GqlValueType *type = expr->sort_reference_type;
+	const GqlExpr *value = expr->kind == GQL_EXPR_AGGREGATE ? expr->operand : expr;
+
+	if (value->kind == GQL_EXPR_COMPOUND)
+		type->nullable = !material_element_result(value->compound, row, type->family);
+	else if (value->variable)
+	{
+		const GqlValueType *bound = gql_closed_field_type(row, value->variable);
+
+		if (bound && bound->family == type->family)
+			*type = *bound;
+	}
+}
+
 /* §16.17 SR 5 e). The carrier can become graphid or JSONB. Keep the
  * result domain of the original arms. Packed pages supply their row
  * after all keys of the clause have been lowered. */
@@ -15404,11 +15424,18 @@ lower_conditional_sort_key(const GqlQuery *query, const GqlBindings *bindings,
 
 	if (domain && expr->kind == GQL_EXPR_COMPOUND)
 	{
-		uint32		family = domain->node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
-		bool		material = key->sites && material_element_result(scalar, key->sites->key.record, family);
-
-		expr->sort_reference_type = gql_value_type(family, !material);
+		expr->sort_reference_type = gql_value_type(domain->node ? GQL_TYPED_NODE : GQL_TYPED_EDGE, true);
+		if (key->sites)
+			bind_sort_reference_row(expr, key->sites->key.record);
 		expr->type = graphid;
+	}
+	else if (domain && unit_extremum_operand(expr, unit))
+	{
+		/* §§16.17 SR 5 and 20.9 SR 8 c). On a unit sort input MIN
+		 * and MAX have the declaration of their single operand. Its
+		 * result arms are lowered during aggregate resolution. */
+		expr->sort_reference_type = gql_value_type(domain->node ? GQL_TYPED_NODE : GQL_TYPED_EDGE, true);
+		expr->operand->sort_reference_type = expr->sort_reference_type;
 	}
 }
 
@@ -15475,17 +15502,19 @@ resolve_deferred_sort_key(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *
 	prepare_mixed_references(query, bindings, scalar, true);
 	lower_conditional_sort_key(query, bindings, key, scalar, true, graphid);
 	if (expr->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
-	{
 		resolve_result_expr(query, bindings, plan, expr, graphid, GQL_USE_OPEN_SCALAR);
-		return;
-	}
-	resolve_staged_scalar_inputs(query, bindings, plan, scalar, graphid, GQL_USE_OPEN_SCALAR,
-								 expr->position, true, false);
-	if (expr->kind == GQL_EXPR_COMPOUND)
+	else
 	{
-		expr->type = scalar_operator_type(scalar);
-		expr->map_property = scalar_projection_is_open(scalar);
+		resolve_staged_scalar_inputs(query, bindings, plan, scalar, graphid, GQL_USE_OPEN_SCALAR,
+									 expr->position, true, false);
+		if (expr->kind == GQL_EXPR_COMPOUND)
+		{
+			expr->type = scalar_operator_type(scalar);
+			expr->map_property = scalar_projection_is_open(scalar);
+		}
 	}
+	if (expr->kind == GQL_EXPR_AGGREGATE && expr->sort_reference_type && key->sites)
+		bind_sort_reference_row(expr, key->sites->key.record);
 }
 
 /* Bind the source clauses before resolving their expressions. The
@@ -17613,7 +17642,6 @@ bind_packed_sort_reference_types(const GqlQuery *query, const GqlMatchClause *cl
 		{
 			const GqlOrderKey *key = lfirst(cell);
 			GqlExpr    *expr = key->expr;
-			GqlValueType *type;
 
 			if (!expr->sort_reference_type)
 				continue;
@@ -17632,19 +17660,7 @@ bind_packed_sort_reference_types(const GqlQuery *query, const GqlMatchClause *cl
 				row = gql_amend_record_type(visible.record, visible.table->element);
 				MemoryContextSwitchTo(prior);
 			}
-			if (expr->kind == GQL_EXPR_COMPOUND)
-			{
-				type = expr->sort_reference_type;
-				type->nullable = !material_element_result(expr->compound, row, type->family);
-				continue;
-			}
-			type = gql_closed_field_type(row, expr->variable);
-			if (type && type->family == expr->sort_reference_type->family)
-			{
-				/* New bindings are unconstrained descriptors. For an
-				 * inherited type, all constraints belong to the input. */
-				*expr->sort_reference_type = *type;
-			}
+			bind_sort_reference_row(expr, row);
 		}
 	}
 	if (scratch)
@@ -49850,7 +49866,9 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 	const GqlExpr *ref = expr;
 	GqlValueType *binding_type;
 
-	if ((expr->kind == GQL_EXPR_GRAPH_ID || expr->kind == GQL_EXPR_COMPOUND) && expr->sort_reference_type)
+	if (expr->sort_reference_type &&
+		(expr->kind == GQL_EXPR_GRAPH_ID || expr->kind == GQL_EXPR_COMPOUND ||
+		 (expr->deferred_sort_key && expr->unit_extremum)))
 		return expr->sort_reference_type;
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound &&
 		expr->compound->kind == GQL_SCALAR_REFERENCE)

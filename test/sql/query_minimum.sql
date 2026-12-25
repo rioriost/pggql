@@ -3711,7 +3711,8 @@ DECLARE
     keys constant text := 'CASE WHEN TRUE THEN n ELSE n END DESCENDING,'||probe||
         ',CASE WHEN TRUE THEN e ELSE NULL END ASCENDING ORDER BY COALESCE(e,e),
         CASE WHEN TRUE THEN n END DESC,'||probe||' ASC,NULLIF(n,n),n.mark,
-        CASE WHEN n.mark IS TRUE THEN TRUE ELSE NULL END';
+        CASE WHEN n.mark IS TRUE THEN TRUE ELSE NULL END,MIN(n),MAX(e),
+        MIN(CASE WHEN TRUE THEN n ELSE n END),MAX(COALESCE(e,e)),MIN(CASE WHEN FALSE THEN n ELSE NULL END)';
     stages int;
     pre text;
     post text;
@@ -3756,6 +3757,38 @@ BEGIN
         END LOOP;
     END LOOP;
 END $conditional_sort_keys$;
+
+-- §20.9 SR 8 c). The final input page has the same unit operand
+-- context as an intermediate sort, even without a surviving row.
+CREATE FUNCTION pg_temp.extremum_sort_key(text,text,text,boolean,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_input_sort_key' LANGUAGE C STRICT;
+DO $extremum_sort_keys$
+DECLARE
+    sample record;
+    item record;
+    q text;
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        ('MATCH (n:SortOwner)',false,3),('MATCH (n:SortEmpty)',false,0),
+        ('OPTIONAL MATCH (n:SortEmpty)',true,1)
+    ) x(root,nullable,rows) LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('MIN(n)','NODE REFERENCE',sample.nullable),
+            ('MAX(e)','EDGE REFERENCE',sample.nullable),
+            ('MIN(CASE WHEN TRUE THEN n ELSE n END)','NODE REFERENCE',sample.nullable),
+            ('MAX(COALESCE(e,e))','EDGE REFERENCE',sample.nullable),
+            ('MIN(CASE WHEN FALSE THEN n ELSE NULL END)','NODE REFERENCE',true),
+            ('MAX(CASE WHEN TRUE THEN TRUE ELSE NULL END)','BOOLEAN DATA',true)
+        ) y(expr,base,nullable) LOOP
+            q := sample.root||'-[e:SortLink]->(:SortLeaf) ORDER BY '||item.expr||' RETURN TRUE AS v';
+            ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q))=ARRAY['GA04'],q;
+            ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q,'ctx25'))=ARRAY['GA04'],q;
+            ASSERT pg_temp.extremum_sort_key('ctx25',q,item.base,item.nullable,''),q;
+            ASSERT (SELECT count(*)=sample.rows AND count(*) FILTER (WHERE v)=count(*)
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+END $extremum_sort_keys$;
 
 CREATE FUNCTION pg_temp.anonymous_sort_keys(text) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_anonymous_sort_keys' LANGUAGE C STRICT;
