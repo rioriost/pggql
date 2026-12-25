@@ -439,6 +439,7 @@ typedef struct GqlExpr
 	bool		typed_extremum;	/* Carry the winning partition to IS TYPED. */
 	bool		typed_collection;	/* Retain element tags for a consuming type test. */
 	const GqlGraphRef *element_graph;
+	struct GqlValueType *property_type; /* §20.11. Common closed element property. */
 	struct GqlValueType *sort_reference_type;	/* Bound element type retained during ID lowering. */
 	const GqlGraphRef *group_graph;	/* Graph that supplied the member IDs. */
 	const struct GqlQuery *select_input_owner;

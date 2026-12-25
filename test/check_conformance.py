@@ -1563,7 +1563,9 @@ class InventoryTests(unittest.TestCase):
             self.assertTrue({"query_iso_flags/match_heading_flags",
                              "query_iso_flags/optional_match_heading_flags",
                              "query_semantics/anonymous_patterns"} <= set(rules[key].tests.split()), key)
-        self.assertIn("query_minimum/sort_key_pair", rules["16.17:SR5"].tests.split())
+        self.assertTrue({"query_minimum/sort_key_pair", "query_binding_tables/sort_derivation",
+                         "query_minimum/anonymous_sort_keys", "query_minimum/conditional_sort_keys",
+                         "query_minimum/property_sort_keys"} <= set(rules["16.17:SR5"].tests.split()))
         for key in ("16.17:SR5", "20.9:SR6", "20.21:SR3", "21.2:SR67"):
             self.assertTrue({"query_minimum/input_sort_aggregate_signs",
                              "query_minimum/projected_count_signs"} <= set(rules[key].tests.split()), key)

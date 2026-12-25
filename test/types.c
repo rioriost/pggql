@@ -9310,6 +9310,152 @@ pg_gql_test_packed_reference_sort_keys(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §16.17 SR 5. Compare each written key with its own declaration.
+ * The two nested queries expose the actual amended row even if the
+ * packed planner discards intermediate page descriptors. */
+PG_FUNCTION_INFO_V1(pg_gql_test_conditional_sort_keys);
+
+Datum
+pg_gql_test_conditional_sort_keys(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		packed = PG_GETARG_BOOL(1);
+	bool		nullable = PG_GETARG_BOOL(2);
+	bool		raw = PG_GETARG_BOOL(3);
+	const uint32 families[] = {GQL_TYPED_NODE, GQL_TYPED_BOOL, GQL_TYPED_EDGE,
+		GQL_TYPED_EDGE, GQL_TYPED_NODE, GQL_TYPED_BOOL, GQL_TYPED_NODE,
+		raw ? GQL_TYPED_ANY : GQL_TYPED_BOOL, GQL_TYPED_BOOL};
+	const bool	nulls[] = {nullable, false, true, nullable, true, false, true, raw, true};
+	GqlQuery   *query;
+	int			keys = 0;
+	int			pages = 0;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query("ctx25", source);
+	VERIFY(query->batched_fixed_match == packed);
+	for (int i = 0; i < query->nmatch_clauses; i++)
+	{
+		const GqlMatchClause *clause = &query->match_clauses[i];
+
+		for (const GqlPageClause *page = &clause->page_after; page; page = page->next)
+		{
+			ListCell   *cell;
+
+			if (!page->order_by)
+				continue;
+			VERIFY(clause->end < query->npatterns && pages < 2);
+			VERIFY(list_length(page->order_by) == (pages == 0 ? 3 : 6));
+			if (!packed)
+				check_bound_page(page, page->order_by, 16, 0, pages != 0);
+			pages++;
+			foreach(cell, page->order_by)
+			{
+				const GqlOrderKey *key = lfirst(cell);
+				const GqlValueType *type = gql_projection_site_type(key->expr, NULL, false);
+
+				VERIFY((key->sites == NULL) == packed);
+				VERIFY(key->descending == (keys == 0 || keys == 4));
+				VERIFY(type->family == families[keys] && type->nullable == nulls[keys]);
+				if (keys == 7 && raw)
+					VERIFY(!gql_type_precedence(type, gql_scalar_property_type()));
+				if (keys == 1 || keys == 5)
+				{
+					const GqlWorkingTypes *child = checked_sort_key(key);
+					const GqlValueType *row = child->record;
+					const GqlValueType *node = gql_closed_field_type(row, "n");
+					const GqlValueType *edge = gql_closed_field_type(row, "e");
+
+					VERIFY(gql_unit_child_input(child) && list_length(row->fields) == 16);
+					VERIFY(node && node->family == GQL_TYPED_NODE && node->nullable == nullable);
+					VERIFY(edge && edge->family == GQL_TYPED_EDGE && edge->nullable == nullable);
+					VERIFY(!gql_closed_field_type(row, "m14"));
+					for (int j = 0; j <= 13; j++)
+					{
+						const GqlValueType *field = gql_closed_field_type(row, j ? psprintf("m%d", j) : "p");
+
+						VERIFY(field && field->family == GQL_TYPED_NODE && !field->nullable);
+					}
+					if (!packed)
+						VERIFY(!gql_type_precedence(row, key->sites->key.record));
+				}
+				keys++;
+			}
+		}
+	}
+	VERIFY(pages == 2 && keys == lengthof(families));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_anonymous_sort_keys);
+
+Datum
+pg_gql_test_anonymous_sort_keys(PG_FUNCTION_ARGS)
+{
+	GqlQuery   *query;
+	const GqlPageClause *page;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query("ctx25", text_to_cstring(PG_GETARG_TEXT_PP(0)));
+	VERIFY(query->nmatch_clauses >= 2);
+	page = &query->match_clauses[0].page_after;
+	for (int i = 0; i < 2; i++, page = page->next)
+	{
+		ListCell   *cell;
+
+		VERIFY(page && list_length(page->order_by) == 2);
+		check_bound_page(page, page->order_by, 0, 0, i != 0);
+		foreach(cell, page->order_by)
+		{
+			const GqlOrderKey *key = lfirst(cell);
+			const GqlValueType *type = gql_projection_site_type(key->expr, NULL, false);
+			int			pos = foreach_current_index(cell);
+
+			VERIFY(key->descending == (pos == 0));
+			VERIFY(type->family == GQL_TYPED_BOOL && type->nullable == (pos == i));
+			if (pos != i)
+				VERIFY(gql_unit_child_input(checked_sort_key(key)));
+		}
+	}
+	VERIFY(!page);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §20.11 SR 3 a). Closed property types survive the JSONB carrier
+ * both on an input page and when ordering by a projected alias. */
+PG_FUNCTION_INFO_V1(pg_gql_test_property_sort_keys);
+
+Datum
+pg_gql_test_property_sort_keys(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	GqlQuery   *query;
+	const GqlPageClause *page;
+	int			keys = 0;
+	ListCell   *cell;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query("comparison_null_closed", source);
+	page = &query->input_page;
+	VERIFY(list_length(page->order_by) == 2);
+	foreach(cell, page->order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+		const GqlValueType *type = gql_projection_site_type(key->expr, NULL, false);
+		const GqlValueType *out = checked_result_field(query, keys ? "s" : "b",
+													  keys ? GQL_TYPED_STRING : GQL_TYPED_BOOL, true, -1);
+
+		VERIFY(key->sites && gql_unit_child_input(&key->sites->key));
+		VERIFY(key->expr->type == JSONBOID && !gql_type_precedence(type, out));
+		if (keys)
+			VERIFY(type->bounds.kind == GQL_BOUND_LENGTH && type->bounds.lower == 0 && type->bounds.upper == 12);
+		keys++;
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §14.3 SR 3–6. Test the nested statement itself, before PostgreSQL
  * can erase projection names or discard an empty row set. */
 /* §§4.8.1 and 14.3. In a fixed read the planner fuses the simple

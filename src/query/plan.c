@@ -218,6 +218,7 @@ static bool check_order_domains(const GqlQuery *query, const List *keys, const G
 static void resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan,
 								  const GqlExpr *lexical_projection, const List *lexical_heading, bool lexical_star);
 static void publish_projected_aggregate_types(GqlQuery *query, List *keys);
+static bool material_element_result(const GqlScalarExpr *expr, const GqlValueType *row, uint32 family);
 static void init_exists_types(GqlQuery *query, GqlBindings *bindings);
 static GqlWorkingTypes select_source_types(const GqlQuery *source);
 static GqlWorkingTypes match_working_types(const GqlQuery *query, const GqlWorkingTypes *input, int end);
@@ -1271,14 +1272,43 @@ read_closed_declaration(GqlBindings *bindings, const GqlGraphRef *graph)
 	return bindings->property_declaration;
 }
 
+/* §20.11 SR 3 a. A closed declaration gives a key one scalar domain
+ * throughout the graph. Require the key on every type of the resolved
+ * element kind until the MATCH constraining type can be determined. */
+static GqlValueType *
+common_property_type(GqlBindings *bindings, const GqlGraphRef *graph, const char *name, bool node)
+{
+	const GqlGraphDdl *ddl = read_closed_declaration(bindings, graph);
+	GqlValueType *type = NULL;
+	ListCell   *cell;
+
+	if (!ddl || !name)
+		return NULL;
+	foreach(cell, node ? ddl->node_types : ddl->edge_types)
+	{
+		const GqlElementType *element = lfirst(cell);
+		GqlValueType *field = gql_closed_field_type(element->property_record, name);
+
+		if (!field || (type && gql_type_precedence(type, field)))
+			return NULL;
+		type = field;
+	}
+	return type;
+}
+
 static void
-bind_property_bounds(GqlBindings *bindings, const GqlGraphRef *graph, GqlExpr *expr)
+bind_property_type(GqlBindings *bindings, const GqlGraphRef *graph, bool node, GqlExpr *expr)
 {
 	const GqlValueType *field;
 
 	if (!expr->property || (OidIsValid(expr->type) && expr->type != JSONBOID))
 		return;
-	field = closed_graph_field(read_closed_declaration(bindings, graph), expr->property);
+	/* JSONB is the SQL carrier, not the property's declaration. Keep
+	 * the full type only when all candidates agree. Numeric bounds
+	 * can still be known independently of nullability. */
+	expr->property_type = common_property_type(bindings, graph, expr->property, node);
+	field = expr->property_type ? expr->property_type :
+		closed_graph_field(read_closed_declaration(bindings, graph), expr->property);
 	if (field && (field->family == GQL_TYPED_DEC || field->family == GQL_TYPED_FLOAT))
 	{
 		expr->property_float = field->family == GQL_TYPED_FLOAT;
@@ -2346,7 +2376,7 @@ resolve_select_input_column(const GqlQuery *query, GqlBindings *bindings, GqlExp
 			{
 				if ((node || edge) && image_graph(input) &&
 					single_image_domain(query->select_input, input, image_graph(input)))
-					bind_property_bounds(bindings, image_graph(input), expr);
+					bind_property_type(bindings, image_graph(input), node, expr);
 				if (!OidIsValid(expr->type))
 					expr->type = JSONBOID;
 			}
@@ -2743,7 +2773,8 @@ resolve_expression(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr, Oid gr
 				resolve_map_property(query, expr, use);
 			else
 			{
-				bind_property_bounds(bindings, bindings->entities[expr->binding].graph, expr);
+				bind_property_type(bindings, bindings->entities[expr->binding].graph,
+								   bindings->entities[expr->binding].node, expr);
 				if (!OidIsValid(expr->type))
 					expr->type = JSONBOID;
 			}
@@ -4882,7 +4913,7 @@ lower_fixed_reference_list(List *refs)
 	}
 }
 
-static bool
+static const GqlBinding *
 lower_fixed_conditional_element_ids(const GqlQuery *query, const GqlBindings *bindings,
 								   GqlScalarExpr *left, GqlScalarExpr *right, bool unit)
 {
@@ -4901,7 +4932,7 @@ lower_fixed_conditional_element_ids(const GqlQuery *query, const GqlBindings *bi
 		lower_fixed_reference_list(refs);
 	}
 	list_free(refs);
-	return lowered && left_domain != NULL;
+	return lowered ? left_domain : NULL;
 }
 
 static bool
@@ -6033,6 +6064,8 @@ expression_descriptor(const GqlScalarExpr *expr)
 
 		if (expr->declared_type)
 			return expr->declared_type;
+		if (expr->reference->property_type)
+			return expr->reference->property_type;
 		row = source_column_row(expr->reference);
 		owner = row ? gql_closed_field_type(row, expr->reference->variable) : NULL;
 		field = gql_projected_field_type(owner, expr->reference->property);
@@ -6733,30 +6766,6 @@ scalar_comparison_null(GqlScalarExpr *expr)
 	return scalar_has_comparison_null_literal(expr) ? &expr->value : NULL;
 }
 
-/* §20.11 SR 3 a. A closed declaration gives a key one scalar domain
- * throughout the graph. Require the key on every type of the resolved
- * element kind until the MATCH constraining type can be determined. */
-static GqlValueType *
-closed_comparison_property(GqlBindings *bindings, const GqlGraphRef *graph,
-						   const char *name, bool node)
-{
-	const GqlGraphDdl *ddl = read_closed_declaration(bindings, graph);
-	GqlValueType *type = NULL;
-	ListCell   *cell;
-
-	if (!ddl || !name)
-		return NULL;
-	foreach(cell, node ? ddl->node_types : ddl->edge_types)
-	{
-		const GqlElementType *element = lfirst(cell);
-
-		type = gql_closed_field_type(element->property_record, name);
-		if (!type)
-			return NULL;
-	}
-	return type;
-}
-
 static GqlValueType *
 comparison_property_type(GqlBindings *bindings, const GqlExpr *expr)
 {
@@ -6769,7 +6778,7 @@ comparison_property_type(GqlBindings *bindings, const GqlExpr *expr)
 	{
 		const GqlBinding *binding = &bindings->entities[expr->binding];
 
-		return closed_comparison_property(bindings, binding->graph, expr->property, binding->node);
+		return common_property_type(bindings, binding->graph, expr->property, binding->node);
 	}
 	return NULL;
 }
@@ -7060,7 +7069,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 		return bindings ? comparison_property_type(bindings, expr->reference) : NULL;
 	if (expr->kind == GQL_SCALAR_PROPERTY && bindings && expr->property_graph != NULL)
 		return expr->property_graph->typed_properties ? gql_scalar_property_type() :
-			closed_comparison_property(bindings, expr->property_graph,
+			common_property_type(bindings, expr->property_graph,
 									   expr->property_name, expr->property_node);
 	declared = comparison_declared_scalar(expr, false);
 	if (declared)
@@ -15367,7 +15376,7 @@ default_input_sort_null(GqlExpr *expr)
 /* §16.17 SR 5. A binding reference keeps the declared type from this
  * key's amended record when the ordering uses its graph-local ID. */
 static void
-lower_sort_binding_id(GqlOrderKey *key)
+lower_sort_binding_id(GqlOrderKey *key, bool node)
 {
 	GqlExpr    *expr = key->expr;
 
@@ -15378,11 +15387,33 @@ lower_sort_binding_id(GqlOrderKey *key)
 		if (type && (type->family == GQL_TYPED_NODE || type->family == GQL_TYPED_EDGE))
 			expr->sort_reference_type = type;
 	}
+	else
+		expr->sort_reference_type = gql_value_type(node ? GQL_TYPED_NODE : GQL_TYPED_EDGE, true);
 	expr->kind = GQL_EXPR_GRAPH_ID;
 }
 
+/* §16.17 SR 5 e). The carrier can become graphid or JSONB. Keep the
+ * result domain of the original arms. Packed pages supply their row
+ * after all keys of the clause have been lowered. */
 static void
-lower_fixed_sort_key(const GqlQuery *query, const GqlBindings *bindings, GqlOrderKey *key)
+lower_conditional_sort_key(const GqlQuery *query, const GqlBindings *bindings,
+						   GqlOrderKey *key, GqlScalarExpr *scalar, bool unit, Oid graphid)
+{
+	GqlExpr    *expr = key->expr;
+	const GqlBinding *domain = lower_fixed_conditional_element_ids(query, bindings, scalar, NULL, unit);
+
+	if (domain && expr->kind == GQL_EXPR_COMPOUND)
+	{
+		uint32		family = domain->node ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
+		bool		material = key->sites && material_element_result(scalar, key->sites->key.record, family);
+
+		expr->sort_reference_type = gql_value_type(family, !material);
+		expr->type = graphid;
+	}
+}
+
+static void
+lower_fixed_sort_key(const GqlQuery *query, const GqlBindings *bindings, GqlOrderKey *key, Oid graphid)
 {
 	GqlExpr    *expr = key->expr;
 	int			binding;
@@ -15404,21 +15435,21 @@ lower_fixed_sort_key(const GqlQuery *query, const GqlBindings *bindings, GqlOrde
 			expr->scalar_terms -= compact_return_conditionals(expr->compound);
 		prepare_mixed_references(query, bindings, expr->compound, false);
 		/* A conditional key over one element domain needs only the selected ID. */
-		if (lower_fixed_conditional_element_ids(query, bindings, expr->compound, NULL, false))
-			expr->type = gql_type_oid("graphid");
+		lower_conditional_sort_key(query, bindings, key, expr->compound, false, graphid);
 		return;
 	}
 	if (expr->kind != GQL_EXPR_VARIABLE)
 		return;
 	binding = find_entity(bindings, expr->variable);
 	if (binding >= 0 && bindings->entities[binding].scope == GQL_BIND_SINGLETON)
-		lower_sort_binding_id(key);
+		lower_sort_binding_id(key, bindings->entities[binding].node);
 }
 
 static void
 resolve_deferred_sort_key(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
-						  GqlExpr *expr, Oid graphid)
+						  GqlOrderKey *key, Oid graphid)
 {
+	GqlExpr    *expr = key->expr;
 	GqlScalarExpr ref = {.kind = GQL_SCALAR_REFERENCE, .reference = expr, .position = expr->position};
 	GqlScalarExpr *scalar;
 
@@ -15442,9 +15473,7 @@ resolve_deferred_sort_key(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *
 	}
 	scalar = expr->kind == GQL_EXPR_COMPOUND ? expr->compound : &ref;
 	prepare_mixed_references(query, bindings, scalar, true);
-	if (lower_fixed_conditional_element_ids(query, bindings, scalar, NULL, true) &&
-		expr->kind == GQL_EXPR_COMPOUND)
-		expr->type = graphid;
+	lower_conditional_sort_key(query, bindings, key, scalar, true, graphid);
 	if (expr->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
 	{
 		resolve_result_expr(query, bindings, plan, expr, graphid, GQL_USE_OPEN_SCALAR);
@@ -15601,7 +15630,7 @@ resolve_read_input_order(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 
 			if (defer_input_aggregate(query, key))
 			{
-				resolve_deferred_sort_key(query, bindings, plan, key->expr, graphid);
+				resolve_deferred_sort_key(query, bindings, plan, key, graphid);
 				query->has_deferred_sort_keys = true;
 				if (!query->batched_input_order)
 					key->column = append_result_input(query, plan, key->expr);
@@ -15617,7 +15646,7 @@ resolve_read_input_order(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 						 errmsg("GQL ORDER BY before RETURN does not support vertical aggregates"),
 						 internalerrquery(query->source),
 						 internalerrposition(key->expr->position)));
-			lower_fixed_sort_key(query, bindings, key);
+			lower_fixed_sort_key(query, bindings, key, graphid);
 			if (query->batched_input_order)
 				resolve_result_expr(query, bindings, plan, key->expr, graphid, GQL_USE_OPEN_SCALAR);
 			else
@@ -17565,11 +17594,9 @@ mark_fixed_stage_labels(const GqlQuery *query, GqlBindings *bindings)
 }
 
 /* §16.17 SR 5. Packed MATCH pages do not retain an amended record.
- * Reconstruct it once for the bare singleton keys of this clause,
- * before lowering their written references to graph-local IDs. */
+ * Reconstruct it once for all reference keys of this clause. */
 static void
-bind_packed_sort_reference_types(const GqlQuery *query, const GqlMatchClause *clause,
-								 const GqlBindings *bindings)
+bind_packed_sort_reference_types(const GqlQuery *query, const GqlMatchClause *clause)
 {
 	const GqlPageClause *first = &clause->page_after;
 	MemoryContext scratch = NULL;
@@ -17587,12 +17614,8 @@ bind_packed_sort_reference_types(const GqlQuery *query, const GqlMatchClause *cl
 			const GqlOrderKey *key = lfirst(cell);
 			GqlExpr    *expr = key->expr;
 			GqlValueType *type;
-			int			binding;
 
-			if (expr->kind != GQL_EXPR_VARIABLE)
-				continue;
-			binding = find_entity(bindings, expr->variable);
-			if (binding < 0 || bindings->entities[binding].scope != GQL_BIND_SINGLETON)
+			if (!expr->sort_reference_type)
 				continue;
 			if (!row)
 			{
@@ -17609,12 +17632,17 @@ bind_packed_sort_reference_types(const GqlQuery *query, const GqlMatchClause *cl
 				row = gql_amend_record_type(visible.record, visible.table->element);
 				MemoryContextSwitchTo(prior);
 			}
+			if (expr->kind == GQL_EXPR_COMPOUND)
+			{
+				type = expr->sort_reference_type;
+				type->nullable = !material_element_result(expr->compound, row, type->family);
+				continue;
+			}
 			type = gql_closed_field_type(row, expr->variable);
-			if (type && type->family == (bindings->entities[binding].node ? GQL_TYPED_NODE : GQL_TYPED_EDGE))
+			if (type && type->family == expr->sort_reference_type->family)
 			{
 				/* New bindings are unconstrained descriptors. For an
 				 * inherited type, all constraints belong to the input. */
-				expr->sort_reference_type = palloc_object(GqlValueType);
 				*expr->sort_reference_type = *type;
 			}
 		}
@@ -17636,7 +17664,6 @@ resolve_chained_match_pages(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan
 
 		bind_read_pages(query, &clause->page_after, clause->end, bindings);
 		bindings->visible_pattern_end = clause->end;
-		bind_packed_sort_reference_types(query, clause, bindings);
 		for (const GqlPageClause *page = &clause->page_after; page != NULL; page = page->next)
 		{
 			ListCell   *cell;
@@ -17648,7 +17675,7 @@ resolve_chained_match_pages(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan
 
 				if (defer_input_aggregate(query, key))
 				{
-					resolve_deferred_sort_key(query, bindings, plan, expr, graphid);
+					resolve_deferred_sort_key(query, bindings, plan, key, graphid);
 					check_chained_order_scope(query, bindings, clause, expr);
 					continue;
 				}
@@ -17677,11 +17704,11 @@ resolve_chained_match_pages(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan
 					int			binding = find_entity(bindings, expr->variable);
 
 					if (binding >= 0 && bindings->entities[binding].scope == GQL_BIND_SINGLETON)
-						lower_sort_binding_id(key);
+						lower_sort_binding_id(key, bindings->entities[binding].node);
 					else if (binding < 0 && find_path(query, expr->variable, NULL))
 						expr->kind = GQL_EXPR_PATH_IDENTITY;
 				}
-				lower_fixed_sort_key(query, bindings, key);
+				lower_fixed_sort_key(query, bindings, key, graphid);
 				if (expr->kind == GQL_EXPR_COMPOUND && expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
 				{
 					ListCell   *input;
@@ -17697,6 +17724,7 @@ resolve_chained_match_pages(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan
 				}
 			}
 		}
+		bind_packed_sort_reference_types(query, clause);
 	}
 	bindings->visible_pattern_end = 0;
 }
@@ -24990,7 +25018,7 @@ emit_initial_page_sequence(StringInfo sql, const GqlQuery *query, GqlQuery *scop
 				appendStringInfoString(sql, ", ");
 			if (defer_input_aggregate(scope, key))
 			{
-				resolve_deferred_sort_key(scope, bindings, plan, expr, graphid);
+				resolve_deferred_sort_key(scope, bindings, plan, key, graphid);
 				emit_deferred_sort_key(sql, scope, plan, expr, NULL, packed_source);
 			}
 			else
@@ -25002,7 +25030,7 @@ emit_initial_page_sequence(StringInfo sql, const GqlQuery *query, GqlQuery *scop
 							 errmsg("GQL ORDER BY before RETURN does not support vertical aggregates"),
 							 internalerrquery(query->source),
 							 internalerrposition(expr->position)));
-				lower_fixed_sort_key(scope, bindings, key);
+				lower_fixed_sort_key(scope, bindings, key, graphid);
 				resolve_result_expr(scope, bindings, plan, expr, graphid, GQL_USE_OPERAND);
 				if (expr->row_scalar)
 				{
@@ -49822,7 +49850,7 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 	const GqlExpr *ref = expr;
 	GqlValueType *binding_type;
 
-	if (expr->kind == GQL_EXPR_GRAPH_ID && expr->sort_reference_type)
+	if ((expr->kind == GQL_EXPR_GRAPH_ID || expr->kind == GQL_EXPR_COMPOUND) && expr->sort_reference_type)
 		return expr->sort_reference_type;
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound &&
 		expr->compound->kind == GQL_SCALAR_REFERENCE)
@@ -49833,6 +49861,8 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 	}
 	if (ref && ref->kind == GQL_EXPR_EXISTS)
 		return gql_value_type(GQL_TYPED_BOOL, false);
+	if (ref && ref->kind == GQL_EXPR_PROPERTY && ref->property_type)
+		return ref->property_type;
 	if (ref && ref->kind == GQL_EXPR_PROPERTY && ref->source_column > 0)
 	{
 		const GqlValueType *owner = gql_closed_field_type(row, ref->variable);

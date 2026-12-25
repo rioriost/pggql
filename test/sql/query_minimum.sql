@@ -3701,6 +3701,82 @@ BEGIN
         END;
     END LOOP;
 END $packed_reference_sort_keys$;
+CREATE FUNCTION pg_temp.conditional_sort_keys(text,boolean,boolean,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_conditional_sort_keys' LANGUAGE C STRICT;
+-- §16.17 SR5. Use two consecutive intermediate sorts. The following
+-- MATCH creates a new table, so check its rows as a multiset.
+DO $conditional_sort_keys$
+DECLARE
+    probe constant text := 'EXISTS { MATCH (:Watcher) WHERE m13 IS NOT NULL AND n.mark IS TRUE AND e IS NOT NULL RETURN TRUE AS v }';
+    keys constant text := 'CASE WHEN TRUE THEN n ELSE n END DESCENDING,'||probe||
+        ',CASE WHEN TRUE THEN e ELSE NULL END ASCENDING ORDER BY COALESCE(e,e),
+        CASE WHEN TRUE THEN n END DESC,'||probe||' ASC,NULLIF(n,n),n.mark,
+        CASE WHEN n.mark IS TRUE THEN TRUE ELSE NULL END';
+    stages int;
+    pre text;
+    post text;
+    sample record;
+    q text;
+    vals boolean[];
+    raw boolean;
+BEGIN
+    PERFORM gql.request('INSERT (p:SortPad)-[:SortF]->(:SortMid)-[:SortB]->(p),(:Watcher)');
+    PERFORM gql.request('INSERT (:SortOwner {mark:TRUE})-[:SortLink]->(:SortLeaf),
+        (:SortOwner {mark:TRUE})-[:SortLink]->(:SortLeaf),(:SortOwner {mark:FALSE})-[:SortLink]->(:SortLeaf)');
+    FOR stages IN 24..25 LOOP
+        SELECT string_agg(format(' MATCH (p)-[:SortF]->(m%s:SortMid)-[:SortB]->(p)',i),'' ORDER BY i)
+                   FILTER (WHERE i<=13),
+               string_agg(format(' MATCH (p)-[:SortF]->(m%s:SortMid)-[:SortB]->(p)',i),'' ORDER BY i)
+                   FILTER (WHERE i>13)
+          INTO pre,post FROM generate_series(1,stages) AS s(i);
+        FOR sample IN SELECT * FROM (VALUES
+            ('MATCH (n:SortOwner)',false,ARRAY[false,true,true]),
+            ('MATCH (n:SortEmpty)',false,ARRAY[]::boolean[]),
+            ('OPTIONAL MATCH (n:SortEmpty)',true,ARRAY[false])
+        ) x(root,nullable,wanted) LOOP
+            q := 'MATCH (p:SortPad) '||sample.root||'-[e:SortLink]->(:SortLeaf)'||pre||
+                ' ORDER BY '||keys||post||' RETURN n.mark IS TRUE AS v';
+            FOREACH raw IN ARRAY ARRAY[true,false] LOOP
+                IF NOT raw THEN
+                    q := replace(q,',n.mark,',',n.mark IS TRUE,');
+                END IF;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q,'ctx25')) =
+                    CASE WHEN raw THEN ARRAY['GA04'] ELSE ARRAY[]::text[] END,q;
+                ASSERT pg_temp.conditional_sort_keys(q,stages=25,sample.nullable,raw),q;
+                SELECT coalesce(array_agg(v ORDER BY v),ARRAY[]::boolean[]) INTO vals FROM gql.request(q) t(v boolean);
+                ASSERT vals IS NOT DISTINCT FROM sample.wanted,q;
+                BEGIN
+                    PERFORM FROM gql.request(replace(q,'m13 IS NOT NULL','m14 IS NOT NULL')) t(v boolean);
+                    RAISE EXCEPTION 'accepted later binding';
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    ASSERT SQLERRM='undefined GQL variable "m14"',SQLERRM;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $conditional_sort_keys$;
+
+CREATE FUNCTION pg_temp.anonymous_sort_keys(text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_anonymous_sort_keys' LANGUAGE C STRICT;
+-- A minimum-profile direction control independent of named MATCH
+-- comparisons. The following MATCH need not retain the input order.
+DO $anonymous_sort_keys$
+DECLARE
+    q text;
+    first_key constant text := 'CASE WHEN TRUE THEN TRUE ELSE NULL END';
+    second_key constant text := 'EXISTS { MATCH (:Watcher) RETURN TRUE AS v }';
+    label text;
+BEGIN
+    FOREACH label IN ARRAY ARRAY['SortOwner','SortEmpty'] LOOP
+        q := 'MATCH (:'||label||') ORDER BY '||first_key||' DESCENDING,'||second_key||
+             ' ORDER BY '||second_key||' DESC,'||first_key||' ASCENDING MATCH (:Watcher) RETURN TRUE AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        ASSERT pg_temp.anonymous_sort_keys(q),q;
+        ASSERT (SELECT count(*)=CASE WHEN label='SortOwner' THEN 3 ELSE 0 END AND count(*) FILTER (WHERE v)=count(*)
+                FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+END $anonymous_sort_keys$;
 ROLLBACK;
 
 -- §16.17 SR5. Project both declared keys before terminal ORDER BY.
@@ -7745,6 +7821,23 @@ BEGIN
         PERFORM gql.request(format('SESSION RESET PARAMETER $%s',sample.parameter_name));
     END LOOP;
 END $saved_parameter_null_sites$;
+-- The GG02 control keeps the same JSONB carrier for two different
+-- declared types. Empty input must not erase either declaration.
+CREATE FUNCTION pg_temp.property_sort_keys(text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_property_sort_keys' LANGUAGE C STRICT;
+DO $property_sort_keys$
+DECLARE
+    label text;
+    q text;
+BEGIN
+    FOREACH label IN ARRAY ARRAY['Probe','OtherProbe'] LOOP
+        q := 'MATCH (n:'||label||') ORDER BY n.flag,n.word DESC RETURN n.flag AS b,n.word AS s ORDER BY s,b';
+        ASSERT pg_temp.property_sort_keys(q),q;
+        ASSERT (SELECT count(*) = CASE WHEN label='Probe' THEN 1 ELSE 0 END
+                   AND count(*) FILTER (WHERE b='true'::jsonb AND s='"ant"'::jsonb)=count(*)
+                FROM gql.request('USE comparison_null_closed '||q) t(b jsonb,s jsonb)),q;
+    END LOOP;
+END $property_sort_keys$;
 ROLLBACK;
 
 -- §21.2 SR 67. A local singleton retains its reference declaration in
