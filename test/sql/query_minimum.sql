@@ -3799,6 +3799,73 @@ BEGIN
     END LOOP;
 END $aggregate_contexts$;
 
+-- §§4.8.2, 14.11 and 20.9. An operator around COUNT must preserve the
+-- current row's unit table. DISTINCT only removes duplicates afterwards.
+BEGIN;
+DO $wrapped_unit_aggregate$
+DECLARE
+    p record;
+    q text;
+    expr text;
+BEGIN
+    PERFORM gql.request('INSERT (:UnitRow),(:UnitRow),(:UnitRow)');
+    FOR p IN SELECT * FROM (VALUES
+        ('',1),('MATCH (:UnitRow) ',3),('MATCH (:N) ',2),('MATCH (:Missing) ',0)
+    ) AS roots(prefix,rows) LOOP
+        q := p.prefix||'RETURN COUNT(*) + 1 AS c';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE c=2)=p.rows
+                FROM gql.request(q) t(c numeric)),q;
+        q := p.prefix||'RETURN DISTINCT COUNT(*) + 1 AS c ORDER BY c';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        ASSERT (SELECT count(*)=least(1,p.rows) AND count(*) FILTER (WHERE c=2)=count(*)
+                FROM gql.request(q) t(c numeric)),q;
+        FOREACH expr IN ARRAY ARRAY[
+            'COUNT(*) + 1 = 2', 'COUNT(1+(-NULL)) + 1 = 1',
+            'CASE WHEN COUNT((-NULL)=1)=0 THEN TRUE ELSE FALSE END',
+            'EXISTS { RETURN COUNT(1+(-NULL)) AS c ORDER BY c }'
+        ] LOOP
+            q := p.prefix||'RETURN '||expr||' AS ok';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE ok)=p.rows
+                    FROM gql.request(q) t(ok boolean)),q;
+        END LOOP;
+    END LOOP;
+END $wrapped_unit_aggregate$;
+ROLLBACK;
+
+-- §§20.21 SR 3 and 21.2 SR 67. Neither an enclosing arithmetic
+-- expression nor an EXISTS child can type a signed NULL inside COUNT.
+DO $wrapped_count_signs$
+DECLARE
+    prefix text;
+    expr text;
+    q text;
+    detail text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:N) ','MATCH (:Missing) '] LOOP
+        FOREACH expr IN ARRAY ARRAY[
+            'COUNT(-NULL) + 1 = 1',
+            'CASE WHEN COUNT(+(NULL))=0 THEN TRUE ELSE FALSE END',
+            'EXISTS { RETURN COUNT(-NULL) AS c }',
+            'EXISTS { RETURN COUNT(-NULL) AS c ORDER BY c }',
+            'EXISTS { ORDER BY COUNT(-NULL) RETURN TRUE AS c }',
+            'EXISTS { MATCH (:Missing) RETURN COUNT(-NULL) + 1 AS c }',
+            'CASE WHEN FALSE THEN EXISTS { RETURN COUNT(-NULL) AS c } ELSE TRUE END'
+        ] LOOP
+            q := prefix||'RETURN '||expr||' AS ok';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(ok boolean);
+                RAISE EXCEPTION 'accepted a nonnumeric COUNT operand in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                    AND detail = 'Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+    END LOOP;
+END $wrapped_count_signs$;
 
 -- §14.3 SR 3-6. Nested specifications carry the same fixed record
 -- and unit table through each wrapper, including empty MATCH results.

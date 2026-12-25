@@ -1569,6 +1569,11 @@ class InventoryTests(unittest.TestCase):
                              "query_minimum/projected_count_signs"} <= set(rules[key].tests.split()), key)
         self.assertTrue({"query_minimum/empty_sort_children", "query_minimum/repeated_sort_children"}
                         <= set(rules["4.8.2:D9"].tests.split()))
+        for key in ("4.8.2:D9", "4.8.2:D10", "14.11:GR3"):
+            self.assertIn("query_minimum/wrapped_unit_aggregate", rules[key].tests.split(), key)
+        for key in ("20.9:SR6", "20.21:SR3", "21.2:SR67"):
+            self.assertTrue({"query_minimum/wrapped_count_signs", "query_minimum/wrapped_unit_aggregate"}
+                            <= set(rules[key].tests.split()), key)
         for key in ("21.1:BNF608", "21.1:BNF609", "21.1:GR4", "21.1:GR5",
                     "4.3.4:D2", "5.3.3:D4", "17.6:SR1", "4.8.2:L1.2", "4.8.2:L1.5", "18.9:CR51",
                     "24.2:1", "24.2:3.all", "24.2:3.string", "24.2:3.boolean", "24.2:3.integer", "24.2:3.float"):
