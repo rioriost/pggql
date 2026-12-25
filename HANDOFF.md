@@ -1,3 +1,54 @@
+<a id="p1-correlated-probes"></a>
+## P1 相関する EXISTS の計画再利用（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の検証対象は `ccaee5346e9abaaac518da1a39022a7859647607`
+（tree `dc6673687a773615a08644718ac8330bcad517ea`）。ローカル main は `470e17a` のまま。
+**P1 は未達**。次は[完了計画](docs/p1_plan_ja.md)の §16.17 SR5(a)～(e) を審査する。
+再開時はこのブランチの文書更新を含む先端から進める。
+
+### C6 の確認範囲
+
+- [修正前の観測](.local-work/p0/p1-c6-correlated/pilot/inspect.log)では、同じ相関 EXISTS を
+  同じ式に 2 回書き、0・67 項を前置すると両方に型が残った。520 項では同じ実行計画を参照する
+  2 回目だけ `program_input` と `sites` が欠けた。PG18.7 で [型検査の失敗](.local-work/p0/p1-c6-correlated/before/trial.log)を再現した。
+  値の誤りは観測していない。
+- [resolve_scalar_probe](src/query/plan.c) の同一スコープ・同一ソースでの再利用時に、
+  子の単位入力と文の型情報を保持する。出現ごとの構文と実行は独立。
+  子の内部の全構文を再帰的に再計画する変更は含まない。
+- [型検査](test/types.c)と[回帰](test/sql/query_minimum.sql)の `correlated_probe_sites` で
+  親 4 行を各 2 回ずつ入力し、相関した子と孫、ノード・辺の実値と NULL 拡張、後続の兄弟、
+  `22012` 後の次要求を照合。`correlated_probe_warnings` で到達 2 回と未選択・空入力を区別した。
+  [配布用両版の追加観測](.local-work/p0/p1-c6-correlated/ccaee53/trace-summary.log)でも、
+  相関した走査は到達時 2 回、未選択と空入力では 0 回。520 項を前置した場合の子実行 522 回のうち
+  最後の 2 回が対象。§4.8.2 L2.3・D4・D9・D10 は部分のまま。
+
+### 次の C19 の予備調査
+
+[真偽式](.local-work/p0/p1-c6-correlated/order.sql)と[プロパティの直接出力](.local-work/p0/p1-c6-correlated/json.sql)を
+配布用両版で各 45 例実行した。[比較結果](.local-work/p0/p1-c6-correlated/ccaee53/next.log)では
+24～26 段の MATCH の途中で m13 を参照する相関キーの既定方向と ASC が一致した。
+キー交換と再整列で順位が変わり、未定義の m14 は空入力でも `42000`。直接出力は SQL 側で
+`boolean` と `text` を指定すると `42804`。両列を `jsonb` で受けた。GQL 内部の宣言型、
+実際の計画の切り替わり、後続 MATCH の順序保証は別途確認する。この調査は合格に算入しない。
+
+### 固定候補の検証
+
+Linux arm64、UTF-8、GC04・GG01。Git の全 702 ファイル、補正索引、静的 48 件を照合。
+各構成で対象 SQL 9、単独 TAP 10、全 SQL 48、分離 23、TAP 6 ファイル 248 件、構成別 Unicode 試験が通過。
+PG 版ごとに 3,651 行の台帳を再計算し、`8ce3d35` との差は上記 4 ID の根拠と試験参照だけだった。
+
+| PG18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[残件](.local-work/p0/p1-c6-correlated/ccaee53/open.csv)は個別 123 件と包括要件 2 件。
+`conformance_percent=null`。Debian パッケージと実行用ファイルは検証済みモジュールと一致し、
+両版で起動・動作を確認。Dockerfile 全体と amd64 は未検証。統合、push、タグ作成、公開はしていない。
+[入力と結果の照合](.local-work/p0/p1-c6-correlated/ccaee53/integrity.log)と
+[証拠一覧](.local-work/p0/p1-c6-correlated/evidence.sha256)はこの Mac の Git 管理外。
+一覧の SHA-256 は `8715241d116eafc7432f64a9a66d4b42c198b3b4e99fa5ba68590add84ec229d`。
+
 <a id="p1-unit-count"></a>
 ## P1 整列キーと入れ子の集約（2026-12-26 JST）
 
