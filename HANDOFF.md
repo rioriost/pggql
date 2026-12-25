@@ -1,3 +1,58 @@
+<a id="p1-unit-count"></a>
+## P1 整列キーと入れ子の集約（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の検証済み候補は `8ce3d35cd08f3dda10fec5342c426ca26601bd22`
+（tree `4deed30a9e450bd2ea3acb1ea9faab7d0724012c`）。ローカル main は `470e17a`。**P1 は未達**。
+次は[完了計画](docs/p1_plan_ja.md)の C6。別計画で実行する EXISTS に渡る親のレコードと表、
+評価後の復帰を、相関した入力と NULL 拡張した入力で照合する。下記の無相関の辺走査だけでは確定しない。
+
+### C19 と C6 の修正
+
+§16.17 SR5 で各整列キーは補正されたレコードと実体単位表を受け、自身の式の宣言型を持つ。
+§20.9 の COUNT の結果型は引数の文脈型にならない。§21.2 SR67 と ID085 により、型を決める相手が
+ない `-NULL` の一次式は NULL 許容 BOOL。§20.21 SR3 に反するため空入力でも `42000`。
+集約を包む式も引数に型を与えない。§14.10 により終端キーに直接書く入れ子クエリは禁止。
+終端では別名を用い、GQ14 の計算式や GA05 の CAST は必須の対照と区別した。
+
+- `27dbaf4` で[旧版が受理した整列キー](.local-work/p0/p1-c19-key/before/regression.diffs)を修正。
+  5 種の集約、後続キー、条件式、比較・NULL 述語、長い CASE と COALESCE を書換え前に検査する。
+  [型観測](test/types.c)で COUNT の結果は非 NULL の INT64、引数は NULL 許容の BOOL・INT32・
+  DECIMAL(131072,0) と区別した。相関した同じ EXISTS を 2 キーに書くと、整列対象 2 行で警告 4 件、
+  空入力で 0 件。回数は実装の評価を観測する対照であり、比較順を規定するものではない。
+- `8ce3d35` で[演算子を介した誤受理](.local-work/p0/p1-c6-unit/before/regression.diffs)を修正。
+  `RETURN COUNT(-NULL) + 1`、比較、CASE、EXISTS の直接投影と別名整列を含む。
+  [第一候補](.local-work/p0/p1-c19-key/27dbaf4/next/pg18.csv)と
+  [第二候補](.local-work/p0/p1-c6-unit/8ce3d35/next/pg18.csv)の配布用各版で 52 例を比較。
+  5 形 × 4 入力だけが受理から `42000` に変化。残り 32 例は一致。旧パッチの指紋 `9166f9fa` を
+  確認し、単位表の対照を[新しい回帰](test/sql/query_minimum.sql)に組み直した。
+  `COUNT(*) + 1` は 3 行の各行で 2、DISTINCT 後は 1 行。空入力ではいずれも 0 行。
+
+[追加の実行計画](.local-work/p0/p1-c6-unit/8ce3d35/trace-summary.log)は配布用の両版のみ。
+先行する式がない場合、辺 3 本の走査を 2 回実行。520 個の式の後では 1,042 回の子実行のうち
+末尾の 2 回で各 3 本を走査。空入力と未選択の枝では辺走査 0 回。SQL 関数の統計だけでは区別できず、
+`auto_explain` の入れ子の実行計画と独立のカウンターで照合した。旧 C 用パッチ自体の合格には数えない。
+
+### 検証結果と証拠
+
+両候補を別々に 702 ファイルのアーカイブから検証した。Linux arm64、UTF-8、GC04・GG01。
+補正索引と静的検査 48 件、各構成で対象 SQL 9、単独 TAP 10、全 SQL 48、分離 23、
+TAP 6 ファイル 248 件と構成別 Unicode 試験が通過。実行前後の入力と台帳の指紋を確認し、
+各版で台帳 3,651 行を再計算。差分は順に 5 ID と 6 ID の根拠・試験参照のみで判定の変更なし。
+
+| PG18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[残件一覧](.local-work/p0/p1-c6-unit/8ce3d35/open.csv)の個別 123 件と包括要件 2 件は部分。
+`conformance_percent=null`。両版の Debian パッケージと実行用ファイルのモジュール一致・動作も確認。
+Dockerfile 全体と amd64 は未検証。main への統合、push、タグ、公開はしていない。
+
+この Mac の[第一候補の照合](.local-work/p0/p1-c19-key/27dbaf4/integrity.log)。[証拠一覧](.local-work/p0/p1-c19-key/evidence.sha256)の SHA-256 は
+`1c642a8c71a7d20fa195f7297806ca585910f38151c718abca3ecfed21940112`。
+[第二候補の照合](.local-work/p0/p1-c6-unit/8ce3d35/integrity.log)。[証拠一覧](.local-work/p0/p1-c6-unit/evidence.sha256)の SHA-256 は
+`cc7b70e34fab75c4ad778f66ecb69397cac6d8b806b918327d3f367c1eeb3271`。両方とも Git 管理外。
+
 <a id="p1-c7-client"></a>
 ## P1 要求の例外とホスト SQL の区別（2026-12-25 JST）
 
