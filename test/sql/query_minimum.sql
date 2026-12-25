@@ -3867,6 +3867,106 @@ BEGIN
     END LOOP;
 END $wrapped_count_signs$;
 
+-- §§4.8.2, 14.11 and 19.4. Each written child takes the current
+-- amended record and a unit table, even when its plan is shared.
+BEGIN;
+CREATE FUNCTION pg_temp.scalar_probe_sites(text,boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_scalar_probe_sites' LANGUAGE C STRICT;
+DO $correlated_probe_sites$
+DECLARE
+    root constant text := 'MATCH (n:Caller) OPTIONAL MATCH (n)-[e:Chosen]->(o:Leaf) MATCH (:Replica) ';
+    depth int;
+    pad text;
+    missing boolean;
+    nested boolean;
+    body text;
+    probe text;
+    q text;
+    detail text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH cx {
+        (caller:Caller {word STRING,enabled BOOL}),(leaf:Leaf {word STRING}),(:Replica),
+        (:Candidate {word STRING}),(:Witness {word STRING}),
+        (caller)-[:Chosen {enabled BOOL}]->(leaf)
+    }');
+    PERFORM gql.request('SESSION SET GRAPH cx');
+    PERFORM gql.request('INSERT
+       (:Caller {word:''yes'',enabled:TRUE})-[:Chosen {enabled:TRUE}]->(:Leaf {word:''kept''}),
+       (:Caller {word:''yes'',enabled:TRUE}),(:Caller {word:''no'',enabled:TRUE}),
+       (:Caller {word:''yes'',enabled:FALSE})');
+    PERFORM gql.request('INSERT (:Candidate {word:''yes''}),(:Candidate {word:''no''}),(:Witness {word:''yes''})');
+    PERFORM gql.request('INSERT (:Replica),(:Replica)');
+    FOREACH depth IN ARRAY ARRAY[0,520] LOOP
+        pad := repeat('NULLIF(EXISTS { RETURN COUNT(*) AS ok }, TRUE),',depth);
+        q := root || 'RETURN COALESCE('||pad||
+            'EXISTS { MATCH (:Witness) WHERE 1/(CASE WHEN e IS NULL THEN 0 ELSE 1 END)>0 RETURN TRUE AS t },FALSE) AS hit';
+        BEGIN
+            PERFORM FROM gql.request(q) t(hit boolean);
+            RAISE EXCEPTION 'missed error in a reached child';
+        EXCEPTION WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - division by zero';
+        END;
+        FOREACH nested IN ARRAY ARRAY[false,true] LOOP
+            FOREACH missing IN ARRAY ARRAY[false,true] LOOP
+                body := 'MATCH (w:Witness) WHERE ' ||
+                    CASE WHEN nested THEN 'w.word=c.word AND c.word=n.word' ELSE 'w.word=n.word' END ||
+                    ' AND n.enabled IS TRUE AND ' ||
+                    CASE WHEN missing THEN 'o IS NULL AND e IS NULL' ELSE 'o.word=''kept'' AND e.enabled IS TRUE' END ||
+                    ' RETURN TRUE AS t';
+                IF nested THEN
+                    body := 'MATCH (c:Candidate) WHERE EXISTS { '||body||' } RETURN TRUE AS t';
+                END IF;
+                probe := 'EXISTS { '||body||' }';
+                q := root||'RETURN COALESCE('||pad||'NULLIF('||probe||',FALSE),'||probe||') AS hit,
+                    n.word=''yes'' AS y,n.enabled IS TRUE AS en,o IS NULL AS absent,
+                    EXISTS { MATCH (:Witness) WHERE e IS NULL RETURN TRUE AS t } AS again';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'cx')),q;
+                ASSERT pg_temp.scalar_probe_sites(q,depth>0),q;
+                ASSERT NOT EXISTS (
+                    WITH expected AS (
+                        SELECT y AND en AND (absent=missing) AS hit,y,en,absent,absent AS again
+                        FROM (VALUES (true,true,false),(true,true,true),(false,true,true),(true,false,true))
+                            AS cases(y,en,absent) CROSS JOIN generate_series(1,2)
+                    ), actual AS (
+                        SELECT * FROM gql.request(q) t(hit boolean,y boolean,en boolean,absent boolean,again boolean)
+                    )
+                    (TABLE actual EXCEPT ALL TABLE expected) UNION ALL (TABLE expected EXCEPT ALL TABLE actual)
+                ),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $correlated_probe_sites$;
+-- The reached pair emits two warnings. The primary status is repeated
+-- as a notice. Empty input and a skipped branch report only their status.
+SET client_min_messages = notice;
+\set VERBOSITY sqlstate
+\echo two reached scalar probes on a null-extended parent
+DO $correlated_probe_warnings$
+DECLARE
+    probe constant text := 'EXISTS { RETURN COUNT(m) AS c }';
+    depth int;
+    expr text;
+    q text;
+BEGIN
+    FOREACH depth IN ARRAY ARRAY[0,520] LOOP
+        expr := 'COALESCE(' || repeat('NULLIF(EXISTS { RETURN COUNT(*) AS ok }, TRUE),',depth) ||
+                'NULLIF(' || probe || ',TRUE),' || probe || ') AS hit';
+        q := 'OPTIONAL MATCH (m:Missing) RETURN ' || expr;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'cx')),q;
+        ASSERT (SELECT count(*)=1 AND bool_and(hit) FROM gql.request(q) t(hit boolean)),q;
+        q := 'MATCH (m:Missing) RETURN ' || expr;
+        ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(hit boolean)),q;
+        q := 'OPTIONAL MATCH (m:Missing) RETURN ' || replace(expr,'COALESCE(','COALESCE(TRUE,');
+        ASSERT (SELECT count(*)=1 AND bool_and(hit) FROM gql.request(q) t(hit boolean)),q;
+    END LOOP;
+END $correlated_probe_warnings$;
+\set VERBOSITY default
+SET client_min_messages = error;
+-- SESSION SET survives transaction rollback.
+SELECT gql.request('SESSION SET GRAPH ctx25');
+ROLLBACK;
+
 -- §14.3 SR 3-6. Nested specifications carry the same fixed record
 -- and unit table through each wrapper, including empty MATCH results.
 CREATE FUNCTION pg_temp.check_linear_sites() RETURNS boolean

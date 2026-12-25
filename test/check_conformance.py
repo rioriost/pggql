@@ -1643,6 +1643,9 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_binding_tables/request_context", rules[key].tests.split())
         for witness in ("query_minimum/pattern_sites", "query_semantics/pattern_context"):
             self.assertIn(witness, rules["4.8.2:D7"].tests.split())
+        for key in ("4.8.2:L2.3", "4.8.2:D4", "4.8.2:D9", "4.8.2:D10"):
+            self.assertIn("query_minimum/correlated_probe_sites", rules[key].tests.split(), key)
+            self.assertIn("query_minimum/correlated_probe_warnings", rules[key].tests.split(), key)
         for key in ("4.8.2:D4", "4.8.2:D9", "4.8.2:D10"):
             self.assertEqual(rules[key].verdict, "partial", key)
             self.assertIn("query_minimum/child_candidate_value", rules[key].tests.split())

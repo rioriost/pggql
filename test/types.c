@@ -10789,6 +10789,81 @@ pg_gql_test_nullable_child_amendment(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §§4.8.2 and 19.4. Inspect both written children before and after
+ * identical scalar probes in one fixed scope reuse a dispatch plan. */
+PG_FUNCTION_INFO_V1(pg_gql_test_scalar_probe_sites);
+
+Datum
+pg_gql_test_scalar_probe_sites(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		outlined = PG_GETARG_BOOL(1);
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlQueryPlan *plan;
+	GqlScalarExpr *tail;
+	GqlExpr    *refs[2];
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("cx", false, GetSessionUserId());
+	query = parse_test_request(source);
+	tail = ((GqlExpr *) linitial(query->projections))->compound;
+	VERIFY(tail && tail->kind == GQL_SCALAR_COALESCE);
+	while (tail->continues_conditional)
+		tail = tail->right;
+	VERIFY(tail->left->kind == GQL_SCALAR_NULLIF);
+	refs[0] = tail->left->left->reference;
+	refs[1] = tail->right->reference;
+	VERIFY(refs[0] && refs[1] && refs[0]->exists_match && refs[1]->exists_match);
+	VERIFY(refs[0]->exists_match->procedure_start != refs[1]->exists_match->procedure_start);
+	plan = gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL);
+	VERIFY(plan);
+	check_linear_sites(query);
+	VERIFY(gql_unit_child_input(&query->sites->return_row));
+	for (int i = 0; i < lengthof(refs); i++)
+	{
+		const GqlExpr *ref = refs[i];
+		const GqlQuery *child = ref->exists_match;
+		const GqlQuerySites *sites = child->sites;
+		const GqlValueType *record = child->program_input.record;
+		const GqlValueType *field;
+		List	   *columns;
+		const GqlTypeField *result;
+
+		VERIFY(!ref->exists_run && ref->type == BOOLOID);
+		VERIFY(sites && gql_unit_child_input(&child->program_input));
+		VERIFY(gql_same_working_sites(&child->program_input, &sites->composite.input));
+		VERIFY(!gql_type_precedence(record, query->sites->return_row.record));
+		field = gql_closed_field_type(record, "n");
+		VERIFY(field && field->family == GQL_TYPED_NODE && !field->nullable);
+		field = gql_closed_field_type(record, "o");
+		VERIFY(field && field->family == GQL_TYPED_NODE && field->nullable);
+		field = gql_closed_field_type(record, "e");
+		VERIFY(field && field->family == GQL_TYPED_EDGE && field->nullable);
+		VERIFY(!gql_closed_field_type(record, "w"));
+		VERIFY(gql_linear_sites_match(sites) && gql_returns_working_table(&sites->composite));
+		columns = gql_effective_columns(&sites->composite.output);
+		VERIFY(list_length(columns) == 1);
+		result = linitial(columns);
+		VERIFY(!strcmp(result->name, "t") && result->type->family == GQL_TYPED_BOOL && !result->type->nullable);
+		if (outlined)
+		{
+			List	   *batch;
+			int			index = ref->exists_program_batch;
+
+			VERIFY(index > 0 && index <= list_length(plan->exists_batches));
+			VERIFY(index == refs[0]->exists_program_batch && ref->exists_program_columns);
+			batch = list_nth(plan->exists_batches, index - 1);
+			VERIFY(list_length(batch) == 1);
+			VERIFY(gql_capture_width(linitial(batch)) == 1 + list_length(ref->exists_program_columns));
+		}
+		else
+			VERIFY(!ref->exists_program_batch && ref->exists_sql);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §16.3 GR 4 and §14.4 GR 1. Compare the complete pattern table
  * before fixed columns are removed with the actual MATCH output. */
 static void

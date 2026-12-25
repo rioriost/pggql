@@ -7402,6 +7402,19 @@ resolve_scalar_probe(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 	}
 	else
 	{
+		const GqlQuery *model = entry->ref->exists_match;
+		GqlQuery   *child = ref->exists_match;
+
+		/* §19.4. This cache compares the complete source in one fixed
+		 * scope. Preserve each occurrence's unit input and statement
+		 * declarations without copying the planned syntax or its state. */
+		if (!child->sites && !child->program_input.record && model->sites &&
+			gql_unit_child_input(&model->program_input))
+		{
+			child->program_input = model->program_input;
+			child->sites = palloc_object(GqlQuerySites);
+			*child->sites = *model->sites;
+		}
 		ref->type = BOOLOID;
 		ref->exists_sql = entry->ref->exists_sql;
 		ref->exists_program_batch = entry->ref->exists_program_batch;

@@ -1,5 +1,16 @@
 -- SPDX-License-Identifier: MIT
 \set ECHO none
+two reached scalar probes on a null-extended parent
+WARNING:  01G11
+WARNING:  01G11
+NOTICE:  01G11
+NOTICE:  02000
+NOTICE:  00000
+WARNING:  01G11
+WARNING:  01G11
+NOTICE:  01G11
+NOTICE:  02000
+NOTICE:  00000
 two matching pairs in each of two independent operands
 WARNING:  01G11
 WARNING:  01G11
