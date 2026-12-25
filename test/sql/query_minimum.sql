@@ -3534,6 +3534,21 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(b boolean,s text,f float8)),q;
 
+    -- The anonymous input has a material record with no fields.
+    -- The aggregate runs once per binding, including duplicate rows.
+    FOR child_case IN SELECT * FROM (VALUES
+        ('(:N)',2), ('(:Missing)',0)
+    ) AS cases(pattern, nrows) LOOP
+        q := 'MATCH ' || child_case.pattern ||
+            ' RETURN CASE WHEN TRUE THEN TRUE END AS direct_value,
+                     MIN(CASE WHEN TRUE THEN TRUE END) AS aggregate_value,
+                     CASE WHEN FALSE THEN TRUE END AS absent';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        ASSERT (SELECT count(*)=child_case.nrows AND count(*) FILTER
+            (WHERE direct_value IS TRUE AND aggregate_value IS TRUE AND absent IS NULL)=child_case.nrows
+            FROM gql.request(q) t(direct_value boolean,aggregate_value boolean,absent boolean)),q;
+    END LOOP;
     FOR child_case IN SELECT * FROM (VALUES
         ('MATCH (n) ', true),
         ('MATCH (n)-[:Missing]->(m:N) ', false),
@@ -9299,6 +9314,50 @@ BEGIN
     ASSERT (SELECT count(*) = 2 AND bool_and(v) FROM gql.request(q) AS t(v boolean)),q;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $input_sort_null_sites$;
+
+-- §16.17 SR 5 b–e. Anonymous inputs keep the empty record heading.
+CREATE FUNCTION pg_temp.check_sort_key_pair(text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_sort_key_pair' LANGUAGE C STRICT;
+-- Exact division gives the other key scale 1000 without GL04 literals.
+DO $sort_key_pair$
+DECLARE
+    fixture record;
+    reversed boolean;
+    pair text;
+    q text;
+    choice constant text := 'CASE WHEN TRUE THEN 1/1 ELSE NULL END';
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH sort_null_sites');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('ORDER BY %s RETURN 1 AS z,%s AS a',false,1),
+        ('MATCH (:SortRow) ORDER BY %s RETURN 1 AS z,%s AS a',false,2),
+        ('MATCH (:Absent) ORDER BY %s RETURN 1 AS z,%s AS a',false,0),
+        ('MATCH (:SortRow) ORDER BY %s MATCH (:Anchor) RETURN 1 AS z,%s AS a',false,2),
+        ('MATCH (:Absent) ORDER BY %s MATCH (:Anchor) RETURN 1 AS z,%s AS a',false,0),
+        ('MATCH (:SortRow) RETURN 1 AS z,%2$s AS a ORDER BY %1$s',true,2),
+        ('MATCH (:Absent) RETURN 1 AS z,%2$s AS a ORDER BY %1$s',true,0),
+        ('MATCH (:SortRow) RETURN DISTINCT 1 AS z,%2$s AS a ORDER BY %1$s',true,1),
+        ('MATCH (:Absent) RETURN DISTINCT 1 AS z,%2$s AS a ORDER BY %1$s',true,0)
+    ) AS f(template,terminal,expected)
+    LOOP
+        FOREACH reversed IN ARRAY ARRAY[false,true] LOOP
+            pair := CASE WHEN fixture.terminal THEN
+                        CASE WHEN reversed THEN 'a,z ASC' ELSE 'z,a ASC' END
+                    ELSE
+                        CASE WHEN reversed THEN choice||',1 ASC' ELSE '1,'||choice||' ASC' END
+                    END;
+            q := format(fixture.template,pair,choice);
+            ASSERT pg_temp.check_heading_flags(q,ARRAY[]::integer[])
+                AND pg_temp.check_heading_flags(q,ARRAY[]::integer[],'sort_null_sites'),q;
+            ASSERT pg_temp.check_sort_key_pair(q,reversed),q;
+            ASSERT (SELECT count(*)=fixture.expected AND count(z)=fixture.expected AND count(a)=fixture.expected
+                AND coalesce(bool_and(z=1 AND a=1),true)
+                FROM gql.request(q) t(z numeric,a numeric)),q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $sort_key_pair$;
+DROP FUNCTION pg_temp.check_sort_key_pair(text,boolean);
 
 -- §§16.17 SR 5 e), 20.21 SR 3 and 21.2 SR 67. Each input sort key
 -- must admit its signed primary before sorting any rows.

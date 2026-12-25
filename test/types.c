@@ -8922,6 +8922,76 @@ pg_gql_test_unit_sort_numeric_record(PG_FUNCTION_ARGS pg_attribute_unused())
 	PG_RETURN_BOOL(true);
 }
 
+/* §16.17 SR 5. Two equal values have distinct declared scales and
+ * nullability. Check each key in both orders, following projected
+ * aliases through their bound column numbers. */
+PG_FUNCTION_INFO_V1(pg_gql_test_sort_key_pair);
+
+Datum
+pg_gql_test_sort_key_pair(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		reversed = PG_GETARG_BOOL(1);
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlQueryPlan *plan;
+	const GqlPageClause *page;
+	const List *keys;
+	const GqlPageSites *site;
+	bool		empty = false;
+	bool		terminal;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("sort_null_sites", false, GetSessionUserId());
+	query = parse_test_request(source);
+	if (gql_has_page(&query->initial_page))
+		VERIFY(gql_plan_initial_page(query, &working, NULL, &empty));
+	plan = gql_plan_query(query, &working, NULL, empty, false, false, false, false, false, NULL);
+	VERIFY(plan && query->sites);
+	check_linear_sites(query);
+	if (query->initial_page.order_by)
+		page = &query->initial_page;
+	else if (query->input_page.order_by)
+		page = &query->input_page;
+	else if (query->nmatch_clauses && query->match_clauses[0].page_after.order_by)
+		page = &query->match_clauses[0].page_after;
+	else
+		page = &query->result_page;
+	terminal = page == &query->result_page;
+	keys = terminal && plan->projected_order ? plan->projected_order : page->order_by;
+	VERIFY(list_length(keys) == 2);
+	site = check_bound_page(page, keys, terminal ? 2 : 0, 0, false);
+	for (int i = 0; i < 2; i++)
+	{
+		const GqlOrderKey *key = list_nth(keys, i);
+		bool		is_case = reversed ? i == 0 : i == 1;
+		int			scale = is_case ? 1000 : 0;
+		const GqlValueType *type;
+		GqlNumericDescriptor descriptor;
+
+		VERIFY(!key->descending);
+		if (terminal)
+		{
+			const char *name = is_case ? "a" : "z";
+			const GqlValueType *field = checked_result_field(query, name, GQL_TYPED_DEC, is_case, scale);
+
+			VERIFY(key->column == (is_case ? 2 : 1));
+			type = gql_closed_field_type(site->key.record, name);
+			VERIFY(type && !gql_type_precedence(type, field));
+		}
+		else
+		{
+			VERIFY(key->expr);
+			type = gql_projection_site_type(key->expr, site->key.record, true);
+		}
+		VERIFY(type && type->family == GQL_TYPED_DEC && type->nullable == is_case);
+		VERIFY(gql_numeric_descriptor(type, &descriptor));
+		VERIFY(descriptor.radix == 10 && descriptor.scale == scale && descriptor.precision == 131072 + scale);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_page_bindings);
 
 Datum
@@ -9977,6 +10047,36 @@ pg_gql_test_value_expression_types(PG_FUNCTION_ARGS pg_attribute_unused())
 
 			VERIFY(!gql_type_precedence(base, zero) && !gql_type_precedence(base, many));
 		}
+	}
+
+	/* The result of MATCH is omitted, even when its table contains
+	 * material empty records. Inspect both the empty and populated plan. */
+	for (int i = 0; i < 2; i++)
+	{
+		const GqlValueType *direct;
+		const GqlValueType *reduced;
+
+		query = fixed_result_query("ctx25", psprintf("MATCH (:%s) RETURN "
+									   "CASE WHEN TRUE THEN TRUE END AS direct_value, "
+									   "MIN(CASE WHEN TRUE THEN TRUE END) AS aggregate_value, "
+									   "CASE WHEN FALSE THEN TRUE END AS absent", i ? "N" : "Missing"));
+		VERIFY(query->sites && query->sites->match_count == 1);
+		VERIFY(gql_omitted_type(gql_match_result_at(query->sites, 0)));
+		VERIFY(gql_omitted_type(query->sites->projection.result));
+		VERIFY(query->sites->projection.input.table);
+		record = query->sites->projection.input.table->element;
+		VERIFY(gql_material_row(record) && record->fields == NIL);
+		VERIFY(list_length(query->projections) == 3);
+		minimum = lsecond(query->projections);
+		VERIFY(gql_is_vertical_aggregate(minimum) && minimum->aggregate == GQL_AGG_MIN);
+		VERIFY(minimum->operand && minimum->operand->kind == GQL_EXPR_COMPOUND);
+		VERIFY(minimum->operand->compound && minimum->operand->compound->kind == GQL_SCALAR_CASE);
+		VERIFY(minimum->operand->type == BOOLOID ||
+			   gql_compatible_request_projection_type(minimum->operand) == BOOLOID);
+		direct = checked_result_field(query, "direct_value", GQL_TYPED_BOOL, true, -1);
+		reduced = checked_result_field(query, "aggregate_value", GQL_TYPED_BOOL, true, -1);
+		VERIFY(!gql_type_precedence(direct, reduced));
+		checked_result_field(query, "absent", GQL_TYPED_BOOL, true, -1);
 	}
 
 	/* §§4.8.1 and 20.9. The defaulted aggregate operand and the

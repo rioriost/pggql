@@ -1547,8 +1547,10 @@ class InventoryTests(unittest.TestCase):
         for inputs in (None, passed):
             summary = iso.evaluate(rules, inputs, True)
             for key, blocks in samples.items():
-                self.assertEqual(set(rules[key].tests.split()), {
-                    f"query_minimum/{block}" for block in blocks})
+                expected = {f"query_minimum/{block}" for block in blocks}
+                if key == "24.2:model":
+                    expected.add("query_semantics/anonymous_patterns")
+                self.assertEqual(set(rules[key].tests.split()), expected)
                 self.assertEqual(rules[key].observed, inputs is not None)
                 self.assertEqual(rules[key].result, "partial")
                 self.assertGreater(summary["prerequisites"][key]["partial"], 0)
@@ -1557,6 +1559,11 @@ class InventoryTests(unittest.TestCase):
     def test_profile_evidence(self):
         rules = iso.index()
         iso.evidence(rules)
+        for key in ("16.3:SR20", "16.3:GR6", "22.13:SR2"):
+            self.assertTrue({"query_iso_flags/match_heading_flags",
+                             "query_iso_flags/optional_match_heading_flags",
+                             "query_semantics/anonymous_patterns"} <= set(rules[key].tests.split()), key)
+        self.assertIn("query_minimum/sort_key_pair", rules["16.17:SR5"].tests.split())
         for key in ("21.1:BNF608", "21.1:BNF609", "21.1:GR4", "21.1:GR5",
                     "4.3.4:D2", "5.3.3:D4", "17.6:SR1", "4.8.2:L1.2", "4.8.2:L1.5", "18.9:CR51",
                     "24.2:1", "24.2:3.all", "24.2:3.string", "24.2:3.boolean", "24.2:3.integer", "24.2:3.float"):

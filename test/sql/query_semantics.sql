@@ -408,7 +408,7 @@ DECLARE
     baseline text[];
     observed text[];
 BEGIN
-    FOR stmt IN VALUES ('(a)'), ('(a:P)'), ('()-[e IS L]->()')
+    FOR stmt IN VALUES ('()'), ('(a)'), ('(a:P)'), ('()-[e IS L]->()')
     LOOP
         BEGIN
             PERFORM FROM gql.request('MATCH '||stmt||' RETURN TRUE AS ok') AS t(ok boolean);
@@ -420,9 +420,10 @@ BEGIN
     PERFORM gql.request('CREATE GRAPH patt ANY');
     ASSERT NOT EXISTS (SELECT FROM gql.request('USE patt MATCH (z)-[e]->(a) RETURN *')
         AS t(a gql.typed_node_value, e gql.typed_edge_value, z gql.typed_node_value));
+    PERFORM gql.request('SESSION SET GRAPH patt');
+    ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH () RETURN TRUE AS ok') AS t(ok boolean));
     PERFORM gql.request('USE patt INSERT (a:P {k:1,s:1})-[:L {k:1,s:7}]->(b:P {k:2,s:1})
         -[:M {k:2}]->(c:Q {k:3}), (a)-[:L {k:1,s:7}]->(b), (c)-[:N {k:3}]->(c)');
-    PERFORM gql.request('SESSION SET GRAPH patt');
     FOR stmt, expected IN VALUES
         ('()',3), ('(:P)',2), ('(IS Q)',1), ('(a:Missing)',0),
         ('()-[]->()',4), ('()<-[]-()',4), ('()-[]-()',7),
@@ -557,6 +558,55 @@ BEGIN
                  ORDER BY character_position,feature_id)=ARRAY['GA04@1','GB02@'||strpos(stmt,'--')],stmt;
     PERFORM set_config('pg_gql.allow_double_minus_comments', 'off', true);
 END $pattern_elements$;
+
+-- §§16.3–16.7. Both record headings are empty, even with several
+-- paths. Count the matches before any DISTINCT and check every value.
+DO $anonymous_patterns$
+DECLARE
+    pattern text;
+    q text;
+    expected integer;
+BEGIN
+    FOR pattern, expected IN VALUES
+        ('()',3), ('(:Missing)',0), ('(:P)',2), ('(IS Q)',1),
+        ('(:P), (:Q)',2), ('(:P), (:Q) WHERE TRUE',2),
+        ('(:P), (:Q) WHERE FALSE',0), ('(:P), (:Q) WHERE UNKNOWN',0),
+        ('()-[]->()',4), ('()<-[]-()',4), ('()-[]-()',7),
+        ('(IS P)-[IS L]->(:P)',2), ('(:P)-[:L]->()-[:M]->(:Q)',2),
+        ('(:Q)<-[:M]-(:P)',1), ('(:Q)-[:M]->(:P)',0),
+        -- §16.3 SR21 introduces the equality for each property.
+        ('(:P {k:1,s:1})',1), ('(:P {k:1,s:2})',0), ('()-[IS L {s:7}]->()',2),
+        -- ID086 allows the same loop twice in a path and the same
+        -- edge in both paths. Edge uniqueness would give 0 and 2.
+        ('()-[:N]->()-[:N]->()',1), ('()-[:L]->(), ()-[:L]->()',4),
+        ('() WHERE 1--2*3=7',3)
+    LOOP
+        q := 'MATCH ' || pattern || ' RETURN TRUE AS ok';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)), q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'patt')), q;
+        ASSERT (SELECT count(*)=expected AND count(*) FILTER (WHERE ok IS TRUE)=expected
+                FROM gql.request(q) AS t(ok boolean)), q;
+    END LOOP;
+
+    -- §16.7 SR2–4 apply inside a path. The property map introduces a
+    -- private variable and an implicit comparison, tested separately.
+    FOR pattern IN VALUES ('({k:1- -2})'), ('({k:1-/**/-2})')
+    LOOP
+        q := 'MATCH ' || pattern || ' RETURN TRUE AS ok';
+        ASSERT (SELECT count(*)=1 AND bool_and(ok IS TRUE)
+                FROM gql.request(q) AS t(ok boolean)), q;
+    END LOOP;
+    FOR pattern IN VALUES ('({k:1--2*3})'), ('({k:1,})'), ('(:P WHERE TRUE)'),
+        ('() - []->()'), ('()<-[] - ()'), ('()-[] ->()')
+    LOOP
+        q := 'MATCH ' || pattern || ' RETURN TRUE AS ok';
+        BEGIN
+            PERFORM FROM gql.request(q) AS t(ok boolean);
+            RAISE EXCEPTION 'invalid anonymous pattern accepted: %', q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+END $anonymous_patterns$;
 
 -- §§5.3.2.6 and 16.7 SR 14. Inserted endpoints are anonymous.
 -- G047 belongs to the edge, even with both neighbours omitted.
