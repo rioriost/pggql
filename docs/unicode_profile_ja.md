@@ -15,6 +15,31 @@ PostgreSQL 19.0 の Trixie イメージではサーバーが Unicode 17.0、ICU 
 16.0 を使う。比較関数は ICU 側の Unicode・UCA・CLDR の組合せを検査するので、
 この構成でも実行できる。§24.2(2) の集計ではサーバー側との一致を追加で要求する。
 
+### Bookworm のビルドと検証
+
+配布用の [Dockerfile](../Dockerfile) とそこから作る Debian パッケージは、ホストの ICU 72 を維持し、
+拡張に上表の ICU とデータを静的リンクする。ビルド時に Debian の原本の SHA-256 を照合し、
+ライセンスを PostgreSQL の拡張文書ディレクトリに `ICU-LICENSE.txt` としてインストールする。
+ICU の更新時にはソースとハッシュを更新して再ビルドし、版の対応と全コーパスを再検証する。
+既存の接続ではロード済みのライブラリが残るため、更新後の確認は新しいバックエンドで行う。
+
+Linux の PGXS から同じ構成で構築する場合は、空いている絶対パスを指定する。
+
+```sh
+export PGGQL_ICU_PREFIX=/opt/pggql/icu
+archive=$(sh tools/build-private-icu.sh --archive-name)
+sh tools/build-private-icu.sh "/inputs/$archive" "$PGGQL_ICU_PREFIX"
+make -f Makefile.pgxs clean
+make -f Makefile.pgxs
+make -f Makefile.pgxs install
+```
+
+指定のない PGXS と開発用 Containerfile ではホストの ICU を共有する。
+Bookworm でのこの対照構成は §24.2(2) の 4 件を未検証として扱う。
+[台帳の検証手順](../test/conformance/README.md)では、`icu_unicode_version()` のホスト値と
+`gql.uca_compare` が使う照合器の実測値を別々に記録する。UCA の同順位比較には
+サーバーの NFD を使うため、拡張の Unicode・UCA 版とサーバーの Unicode 版の一致を確認する。
+
 ## UAX #31 の選択要件
 
 UAX31-C1 の対象版は上表のとおり。C2 では R1 のうち R1-2 を選択する。

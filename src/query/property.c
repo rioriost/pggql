@@ -102,6 +102,7 @@ PG_FUNCTION_INFO_V1(pg_gql_equal_scalars);
 PG_FUNCTION_INFO_V1(pg_gql_compare_property_string);
 PG_FUNCTION_INFO_V1(pg_gql_compare_open_property);
 PG_FUNCTION_INFO_V1(pg_gql_uca_compare);
+PG_FUNCTION_INFO_V1(pg_gql_test_uca_versions);
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_boolean);
 PG_FUNCTION_INFO_V1(pg_gql_eval_boolean_properties);
 PG_FUNCTION_INFO_V1(pg_gql_eval_scalar_properties);
@@ -5693,6 +5694,46 @@ require_utf8_string_operation(void)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("GQL Unicode string operations require UTF8 database encoding")));
+}
+
+/*
+ * Only registered in pg_temp by the Unicode test.  A server linked to a
+ * different ICU cannot report the UCA data used by this module.
+ */
+Datum
+pg_gql_test_uca_versions(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+#ifdef USE_ICU
+	UVersionInfo versions[4];
+	Datum		values[lengthof(versions)];
+	UErrorCode	status = U_ZERO_ERROR;
+	UCollator  *collator;
+
+	require_utf8_string_operation();
+	collator = uca_root_collator();
+	u_getVersion(versions[0]);
+	u_getUnicodeVersion(versions[1]);
+	ucol_getUCAVersion(collator, versions[2]);
+	ulocdata_getCLDRVersion(versions[3], &status);
+	if (U_FAILURE(status))
+		ereport(ERROR,
+				(errcode(ERRCODE_EXTERNAL_ROUTINE_EXCEPTION),
+				 errmsg("could not read the ICU CLDR version: %s", u_errorName(status))));
+	for (int i = 0; i < lengthof(versions); i++)
+	{
+		char		formatted[U_MAX_VERSION_STRING_LENGTH];
+
+		u_versionToString(versions[i], formatted);
+		values[i] = CStringGetTextDatum(formatted);
+	}
+	PG_RETURN_ARRAYTYPE_P(construct_array(values, lengthof(values), TEXTOID, -1,
+										 false, TYPALIGN_INT));
+#else
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("GQL UCA comparison requires a PostgreSQL build with ICU")));
+	pg_unreachable();
+#endif
 }
 
 Datum

@@ -16,18 +16,46 @@ CLDR_PROFILES = {
     "f1c8db88e40e6500bfe543dc6c7397be08479905aa79187afb760b9d56284849": ("46", "16.0"),
     "a409a9253563c2062cf7df0834b8afe18e4c1d68ee30990ce30fc3723b7a8b43": ("48", "17.0"),
 }
+SYNCHRONIZED_PROFILES = {
+    ("46", "16.0"): (18, "76.1"),
+    ("48", "17.0"): (19, "78.3"),
+}
 
 SETUP = r"""
 CREATE DATABASE gql_uca_host TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'und';
 \connect gql_uca_host
 SET client_min_messages = warning;
 CREATE EXTENSION pg_gql;
+CREATE FUNCTION pg_temp.uca_versions() RETURNS text[]
+AS '$libdir/pg_gql', 'pg_gql_test_uca_versions' LANGUAGE C STRICT;
 DO $$
 DECLARE a gql.property_scalar := gql.pack_property_scalar('\x610062'::bytea);
         b gql.property_scalar := gql.pack_property_scalar('\x610063'::bytea);
+        versions text[] := pg_temp.uca_versions();
 BEGIN
-    IF getdatabaseencoding() <> 'UTF8' OR icu_unicode_version() <> '@unicode@' THEN
-        RAISE EXCEPTION 'expected a UTF-8 database with ICU Unicode @unicode@ tables';
+    IF getdatabaseencoding() <> 'UTF8'
+       OR versions[2:4] IS DISTINCT FROM ARRAY['@unicode@', '@unicode@', '@cldr@.0'] THEN
+        RAISE EXCEPTION 'expected UTF-8, Unicode/UCA @unicode@ and CLDR @cldr@, got %', versions;
+    END IF;
+    IF @synchronized@ AND
+       (current_setting('server_version_num')::integer / 10000 = @major@
+        AND unicode_version() = '@unicode@' AND icu_unicode_version() IN ('15.0', '@unicode@')
+        AND versions[1] = '@icu@') IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'unexpected PG/Unicode/host ICU Unicode/extension versions: %/%/%/%',
+            current_setting('server_version_num'), unicode_version(), icu_unicode_version(), versions;
+    END IF;
+    -- Distinguish the new root weights from implicit weights for code
+    -- points unassigned in the preceding Unicode release.
+    IF '@cldr@' = '46' THEN
+        IF gql.uca_compare(gql.pack_property_scalar('\xf09cb3af62'::bytea),
+                           gql.pack_property_scalar('\xf09d909962'::bytea)) IS DISTINCT FROM 0 THEN
+            RAISE EXCEPTION 'CLDR 46 root mismatch for U+1CCEF';
+        END IF;
+    ELSE
+        IF gql.uca_compare(gql.pack_property_scalar('\xf09f9b9862'::bytea),
+                           gql.pack_property_scalar('\xf09f9b9c21'::bytea)) IS DISTINCT FROM -1 THEN
+            RAISE EXCEPTION 'CLDR 48 root mismatch for U+1F6D8';
+        END IF;
     END IF;
     IF gql.uca_compare(a, b) IS DISTINCT FROM -1 OR gql.uca_compare(b, a) IS DISTINCT FROM 1 THEN
         RAISE EXCEPTION 'UCA comparison did not compare the suffix following U+0000';
@@ -58,8 +86,8 @@ BEGIN
         RAISE EXCEPTION 'expected distinct UCS_BASIC strings and equal UCA strings';
     END IF;
 END $$;
-SELECT format('Server Unicode %s, ICU Unicode %s, synchronized: %s',
-              unicode_version(), icu_unicode_version(), unicode_version() = icu_unicode_version());
+SELECT format('Server Unicode %s, host ICU Unicode %s, extension ICU/Unicode/UCA/CLDR %s',
+              unicode_version(), icu_unicode_version(), array_to_string(pg_temp.uca_versions(), '/'));
 """
 
 CHECK_UCS_BASIC = r"""
@@ -145,13 +173,13 @@ SELECT format('CLDR @cldr@ root: %s adjacent comparisons at tertiary strength', 
 -- UTS #10 S3.10 and the conformance test procedure use identical strength.
 -- Only tertiary ties need the NFD code-point tie-break. UTF-8 byte order
 -- preserves scalar order and bytea retains U+0000. The server normalizes,
--- so a mixed-version installation can only report the tertiary checks.
+-- so its tables must match the verified extension UCD for this step.
 CREATE TEMP TABLE ties AS
 SELECT line, previous_line,
        (gql.unpack_property_scalar(gql._property_string_normalize(previous_framed, 'NFD', true))).utf8 AS lo,
        (gql.unpack_property_scalar(gql._property_string_normalize(framed, 'NFD', true))).utf8 AS hi
 FROM comparisons
-WHERE previous_line IS NOT NULL AND actual = 0 AND unicode_version() = icu_unicode_version();
+WHERE previous_line IS NOT NULL AND actual = 0 AND unicode_version() = '@unicode@';
 
 DO $$
 DECLARE bad record;
@@ -165,7 +193,7 @@ BEGIN
 END $$;
 SELECT format('CLDR @cldr@ identical: %s adjacent comparisons, %s tertiary ties, %s NFD differences',
               (SELECT count(previous_line) FROM comparisons), count(*), count(*) FILTER (WHERE lo < hi))
-FROM ties HAVING unicode_version() = icu_unicode_version();
+FROM ties HAVING unicode_version() = '@unicode@';
 
 CREATE TEMP TABLE canonical (line integer, source text, nfc text, nfd text, nfkc text, nfkd text);
 COPY canonical FROM STDIN;
@@ -194,19 +222,26 @@ def encode_sequence(field: str) -> str:
 
 
 def main() -> None:
-    if len(sys.argv) < 3:
-        raise SystemExit(f"usage: {sys.argv[0]} DATA_DIRECTORY PSQL_COMMAND [ARG ...]")
-    directory = Path(sys.argv[1])
+    args = sys.argv[1:]
+    synchronized = args[:1] == ["--synchronized"]
+    if synchronized:
+        args = args[1:]
+    if len(args) < 2 or args[0].startswith("-"):
+        raise SystemExit(f"usage: {sys.argv[0]} [--synchronized] DATA_DIRECTORY PSQL_COMMAND [ARG ...]")
+    directory = Path(args[0])
     source = (directory / CLDR_FILE).read_bytes()
     profile = CLDR_PROFILES.get(hashlib.sha256(source).hexdigest())
     if profile is None:
         raise SystemExit(f"expected the original CLDR 46 or 48 {CLDR_FILE}")
     cldr, unicode_version = profile
+    major, icu = SYNCHRONIZED_PROFILES[profile]
     checksum = next(key for key, value in PROFILES.items() if value[0] == unicode_version)
     canonical = read_ucd(directory, "NormalizationTest.txt", checksum)
 
     sql = io.StringIO()
-    sql.write(SETUP.replace("@unicode@", unicode_version))
+    sql.write(SETUP.replace("@unicode@", unicode_version).replace("@cldr@", cldr)
+              .replace("@major@", str(major)).replace("@icu@", icu)
+              .replace("@synchronized@", "true" if synchronized else "false"))
     sql.write(CHECK_UCS_BASIC)
     for line_no, line in enumerate(source.decode("utf-8").splitlines(), 1):
         sequence = line.partition("#")[0].strip().removesuffix(";")
@@ -220,7 +255,7 @@ def main() -> None:
         weight = " ".join(line.rsplit("[", 1)[1].removesuffix("]").split())
         sql.write(f"{line_no}\t{encoded}\t{weight}\n")
     sql.write("\\.\n")
-    sql.write(CHECK_ORDER.replace("@cldr@", cldr))
+    sql.write(CHECK_ORDER.replace("@cldr@", cldr).replace("@unicode@", unicode_version))
     canonical_count = 0
     for line_no, line in enumerate(canonical.splitlines(), 1):
         data = line.partition("#")[0].strip()
@@ -230,7 +265,7 @@ def main() -> None:
             canonical_count += 1
     sql.write("\\.\n")
     sql.write(CHECK_EQUIVALENCE.replace("@unicode@", unicode_version))
-    run_probe(sys.argv[2:], sql.getvalue(),
+    run_probe(args[1:], sql.getvalue(),
               f"UCA {unicode_version} canonical equivalence: {canonical_count * 3} comparisons")
 
 

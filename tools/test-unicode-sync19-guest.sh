@@ -42,7 +42,7 @@ cd "$root/product"
 cp -R /in/src /in/sql /in/test /in/LICENSES .
 mkdir tools
 cp /in/Makefile.pgxs /in/pg_gql.control /in/LICENSE /in/NOTICE .
-cp /in/tools/test-container.sh /in/tools/gen-unicode-xid.py /in/tools/iso_coverage.py tools/
+cp /in/tools/test-container.sh /in/tools/gen-unicode-xid.py /in/tools/iso_coverage.py /in/tools/build-private-icu.sh tools/
 make -s -f Makefile.pgxs clean
 make -s -j4 -f Makefile.pgxs
 make -s -f Makefile.pgxs install

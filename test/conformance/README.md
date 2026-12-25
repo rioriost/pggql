@@ -114,6 +114,9 @@ python3 -B tools/iso_coverage.py /tmp/pggql-index
 python3 -B tools/iso_coverage.py /tmp/pggql-paired --container container \
     --bases "$IMAGE18" "$IMAGE19" --unicode-data "$UCD16" "$UCD17"
 python3 -B tools/iso_coverage.py /tmp/pggql-bookworm --container container \
+    --bases "$BOOKWORM18" "$BOOKWORM19" --unicode-data "$UCD16" "$UCD17" \
+    --bookworm-icu /inputs/icu_76.1.orig.tar.gz /inputs/icu_78.3.orig.tar.gz
+python3 -B tools/iso_coverage.py /tmp/pggql-bookworm-host --container container \
     --bases "$BOOKWORM18" "$BOOKWORM19" --unicode-data "$UCD16" "$UCD17" --unicode-server-only
 ```
 
@@ -129,8 +132,18 @@ with version-matched PostgreSQL and ICU. Use the pinned corpora for Unicode
 16.0 with CLDR 46 and Unicode 17.0 with CLDR 48 respectively. See
 [Unicode test inputs](../../docs/development_en.md).
 
-Use `--unicode-server-only` with both corpora for builds such as Bookworm
-with older ICU data. The full normalization and lexer sweeps, together
+The Bookworm runtime image and Debian package build ICU into the extension.
+Supply the two original Debian ICU source archives from
+[the Debian pool](https://deb.debian.org/debian/pool/main/i/icu/) locally
+for `--bookworm-icu`. The [build script](../../tools/build-private-icu.sh)
+checks the SHA-256 for each PG major. This requires a C++ compiler and GNU
+binutils. The ledger records both source hashes, checks the installed license,
+library dependencies and module digest, and validates the ICU, Unicode, UCA
+and CLDR versions in the loaded extension. The host still uses Unicode 15.0
+in ICU 72. Both synchronized suites require every corpus and NFD tie check.
+
+Use `--unicode-server-only` with both corpora for the separate shared-library
+control on Bookworm with older ICU data. The full normalization and lexer sweeps, together
 with the required SQL witnesses, attest §4.16.3.1 P2 and the four §21.3 XID
 rules. The four §24.2(2) claims require the synchronized suite. In
 `result.json`, `server_unicode` records verified server evidence and

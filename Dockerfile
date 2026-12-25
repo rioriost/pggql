@@ -8,11 +8,19 @@ RUN (test "${PG_MAJOR}" = 18 || test "${PG_MAJOR}" = 19) \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
+        ca-certificates \
+        curl \
         libicu-dev \
         "postgresql-server-dev-${PG_MAJOR}" \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
+COPY tools/build-private-icu.sh tools/
+ENV PGGQL_ICU_PREFIX=/opt/pggql/icu
+RUN archive="$(sh tools/build-private-icu.sh --archive-name)" \
+    && curl --proto '=https' -fsSL --retry 3 "https://deb.debian.org/debian/pool/main/i/icu/${archive}" -o /tmp/icu.tar.gz \
+    && sh tools/build-private-icu.sh /tmp/icu.tar.gz "$PGGQL_ICU_PREFIX" \
+    && rm /tmp/icu.tar.gz
 COPY Makefile.pgxs pg_gql.control LICENSE NOTICE ./
 COPY LICENSES/ LICENSES/
 COPY src/ src/
@@ -22,6 +30,7 @@ COPY tools/docker-entrypoint-initdb.sh tools/docker-entrypoint-initdb.sh
 
 RUN make -f Makefile.pgxs \
     && make -f Makefile.pgxs install DESTDIR=/install \
+    && cmp "$PGGQL_ICU_PREFIX/LICENSE" "/install$(pg_config --docdir)/extension/ICU-LICENSE.txt" \
     && install -Dm644 LICENSE /install/usr/local/share/doc/pggql/LICENSE \
     && install -Dm644 NOTICE /install/usr/local/share/doc/pggql/NOTICE \
     && install -d /install/usr/local/share/doc/pggql/LICENSES \

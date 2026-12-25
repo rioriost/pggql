@@ -1904,7 +1904,7 @@ Unicode 16.0 identity: 275446 assigned scalars outside Part 1, all four forms
 Unicode 16.0 full case mapping: 2981 points, 5962 comparisons per path
 Unicode 16.0 decimal digits: 760 code points in four numeric positions
 Unicode 16.0 XID: 2224126 lexer cases
-Server Unicode 16.0, ICU Unicode 16.0, synchronized: t
+Server Unicode 16.0, host ICU Unicode 16.0, extension ICU/Unicode/UCA/CLDR 76.1/16.0/16.0/46.0
 UCS_BASIC vs ICU host: passed
 CLDR 46 root: 204518 adjacent comparisons at tertiary strength
 CLDR 46 identical: 204518 adjacent comparisons, 25199 tertiary ties, 20876 NFD differences
@@ -1912,11 +1912,23 @@ UCA 16.0 canonical equivalence: 59895 comparisons
 Unicode suite complete"""
         iso.check_unicode(log, 18, "digest")
         for invalid in (log.replace("digest", "old"), log.replace("2224126", "7432"),
-                        log.replace("synchronized: t", "synchronized: f"), log.replace("20876", "20875"), log[:-10]):
+                        log.replace("76.1", "72.1"), log.replace("20876", "20875"), log[:-10]):
             with self.assertRaises(ValueError):
                 iso.check_unicode(invalid, 18, "digest")
+        private = log.replace("host ICU Unicode 16.0", "host ICU Unicode 15.0")
+        iso.check_unicode(private, 18, "digest", bookworm_icu=True)
+        with self.assertRaises(ValueError):
+            iso.check_unicode(private, 18, "digest")
+        for invalid in (log, private.replace("16.0/16.0", "15.0/16.0"),
+                        private.replace("16.0/16.0", "16.0/15.0"), private.replace("46.0", "48.0"),
+                        private.replace("host ICU Unicode 15.0", "host ICU Unicode 17.0"),
+                        private.replace("CLDR 46 identical:", "skipped:")):
+            with self.assertRaises(ValueError):
+                iso.check_unicode(invalid, 18, "digest", bookworm_icu=True)
         server = log.partition("\nServer Unicode 16.0,")[0] + "\nServer Unicode suite complete"
         iso.check_unicode(server, 18, "digest", server_only=True)
+        with self.assertRaises(ValueError):
+            iso.check_unicode(server, 18, "digest", server_only=True, bookworm_icu=True)
         server19 = """PostgreSQL 19.0
 Inputs SHA-256: digest
 Unicode 17.0 normalization: 20034 corpus rows; 400680 comparisons per path

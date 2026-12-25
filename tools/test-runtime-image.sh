@@ -52,7 +52,8 @@ EOSQL
         printf "Unexpected runtime smoke output:\n%s\n" "$out" >&2
         exit 1
     fi
+    psql -U postgres -d postgres -X -v ON_ERROR_STOP=1 -qAt
     printf "Runtime image smoke check passed (PG %s, pg_gql %s)\n" \
         "$(psql -U postgres -d postgres -X -qAt -c "SHOW server_version;")" \
         "$(psql -U postgres -d postgres -X -qAt -c "SELECT gql.version();")"
-' </dev/null
+' < "$(dirname "$0")/../test/unicode/packaged.sql"

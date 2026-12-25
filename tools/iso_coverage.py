@@ -273,7 +273,8 @@ def fingerprint():
     # Match the inputs copied into Containerfile and the mounted PGXS tree.
     digest = hashlib.sha256()
     files = [ROOT / f for f in ("Makefile.pgxs", "pg_gql.control", "tools/test-container.sh",
-                               "tools/gen-unicode-xid.py", "test/conformance/unicode.sh")]
+                               "tools/gen-unicode-xid.py", "tools/build-private-icu.sh",
+                               "test/conformance/unicode.sh")]
     for folder, suffixes in (("src", (".h", ".c")), ("sql", (".sql",)),
                              ("test", (".c", ".sql", ".out", ".in", ".pl")),
                              ("test/unicode", (".py",))):
@@ -321,7 +322,9 @@ def check_log(text, major):
     return cases | {"tap/" + name for name in tap}
 
 
-def check_unicode(text, major, stamp, *, server_only=False):
+def check_unicode(text, major, stamp, *, server_only=False, bookworm_icu=False):
+    if bookworm_icu and server_only:
+        raise ValueError("the Bookworm ICU build requires the full Unicode suite")
     ucd, cldr, norm, ident, case, digits, adjacent, ties, differences, equivalent = {
         18: ("16.0", 46, 19965, 275446, 2981, 760, 204518, 25199, 20876, 59895),
         19: ("17.0", 48, 20034, 280248, 3037, 770, 206267, 25432, 21109, 60102),
@@ -338,8 +341,11 @@ def check_unicode(text, major, stamp, *, server_only=False):
     if server_only:
         expected.append("Server Unicode suite complete")
     else:
+        host = "15.0" if bookworm_icu else ucd
+        icu = {18: "76.1", 19: "78.3"}[major]
         expected += [
-            f"Server Unicode {ucd}, ICU Unicode {ucd}, synchronized: t",
+            f"Server Unicode {ucd}, host ICU Unicode {host}, "
+            f"extension ICU/Unicode/UCA/CLDR {icu}/{ucd}/{ucd}/{cldr}.0",
             "UCS_BASIC vs ICU host: passed",
             f"CLDR {cldr} root: {adjacent} adjacent comparisons at tertiary strength",
             f"CLDR {cldr} identical: {adjacent} adjacent comparisons, {ties} tertiary ties, {differences} NFD differences",
@@ -353,16 +359,18 @@ def check_unicode(text, major, stamp, *, server_only=False):
         raise ValueError(f"incomplete or mismatched PG{major} Unicode suite")
 
 
-def run(major, image, output, container, ucd=None, *, server_only=False):
+def run(major, image, output, container, ucd=None, *, server_only=False, icu_source=None):
     before = fingerprint()
     log = output / f"pg{major}.log"
     volumes = ["src", "sql", "test", "LICENSES", "Makefile.pgxs", "pg_gql.control",
                "LICENSE", "NOTICE", "tools/test-container.sh"]
     if ucd:
-        volumes += ["tools/gen-unicode-xid.py", "tools/iso_coverage.py"]
+        volumes += ["tools/gen-unicode-xid.py", "tools/iso_coverage.py", "tools/build-private-icu.sh"]
     mounts = [arg for n in volumes for arg in ("-v", f"{ROOT}/{n}:/in/{n}:ro")]
     if ucd:
         mounts += ["-v", f"{ucd.resolve(strict=True)}:/ucd:ro"]
+    if icu_source:
+        mounts += ["-v", f"{icu_source.resolve(strict=True)}:/icu.tar.gz:ro"]
     with log.open("wb") as f:
         subprocess.run([container, "run", "--rm", "--network", "none",
                         "--cpus", "4", "--memory", "4g", "--user", "root",
@@ -370,16 +378,37 @@ def run(major, image, output, container, ucd=None, *, server_only=False):
             pg_config --version
             cd "$(mktemp -d)"
             cp -R /in/. .
+            if test "$2" = bookworm; then
+                grep -qx VERSION_CODENAME=bookworm /etc/os-release
+                export PGGQL_ICU_PREFIX=/opt/pggql/icu
+                sh tools/build-private-icu.sh /icu.tar.gz "$PGGQL_ICU_PREFIX"
+            fi
             make -s -f Makefile.pgxs clean
             make -s -j4 -f Makefile.pgxs
             make -s -f Makefile.pgxs install
+            if test "$2" = bookworm; then
+                module=$(pg_config --pkglibdir)/pg_gql.so
+                cmp "$PGGQL_ICU_PREFIX/LICENSE" "$(pg_config --docdir)/extension/ICU-LICENSE.txt"
+                readelf -d "$module" > dependencies.txt
+                if grep 'NEEDED.*libicu' dependencies.txt; then exit 1; fi
+                nm -D "$module" > dynamic.txt
+                if grep -E ' (u_|ucol_|unorm2_|ulocdata_).*_[0-9]+$' dynamic.txt; then exit 1; fi
+                sha256sum "$module" > module.sha256
+                cat module.sha256
+            fi
             chown -R postgres:postgres .
+            if test "$2" = bookworm; then
+                runuser -u postgres -- sh tools/test-container.sh psql -XqAt -v ON_ERROR_STOP=1 \
+                    -c 'CREATE EXTENSION pg_gql' -f test/unicode/packaged.sql
+            fi
             runuser -u postgres -- sh tools/test-container.sh
             if test -d /ucd; then
                 echo "Unicode tests"
                 runuser -u postgres -- sh test/conformance/unicode.sh /ucd "$1"
             fi
-        """, "pggql-conformance", "--server-only" if server_only else ""],
+            if test "$2" = bookworm; then sha256sum --status -c module.sha256; fi
+        """, "pggql-conformance", "--server-only" if server_only else "",
+                        "bookworm" if icu_source else "shared"],
                        stdout=f, stderr=subprocess.STDOUT, check=True)
     if fingerprint() != before:
         raise ValueError("inputs changed while running tests")
@@ -387,7 +416,7 @@ def run(major, image, output, container, ucd=None, *, server_only=False):
     if bool(marker) != bool(ucd):
         raise ValueError("unexpected or missing Unicode suite")
     if ucd:
-        check_unicode(unicode_text, major, before, server_only=server_only)
+        check_unicode(unicode_text, major, before, server_only=server_only, bookworm_icu=bool(icu_source))
     return check_log(sql, major)
 
 
@@ -779,6 +808,8 @@ def main():
     parser.add_argument("--unicode-data", nargs=2, type=Path, metavar=("PG18", "PG19"))
     parser.add_argument("--unicode-server-only", action="store_true",
                         help="run server normalization and XID without claiming synchronized collation")
+    parser.add_argument("--bookworm-icu", nargs=2, type=Path, metavar=("ICU76", "ICU78"),
+                        help="build the Bookworm extension from pinned ICU source archives")
     parser.add_argument("--require-complete", action="store_true",
                         help="fail if any required rule or applicability review is open")
     args = parser.parse_args()
@@ -786,11 +817,15 @@ def main():
         parser.error("use --unicode-server-only with --unicode-data")
     if args.unicode_data and not args.bases:
         parser.error("use --unicode-data with --bases")
+    if args.bookworm_icu and (not args.unicode_data or args.unicode_server_only):
+        parser.error("--bookworm-icu requires the full --unicode-data suite")
     args.output.mkdir(exist_ok=True, parents=True)
     for name in ("rules.csv", "sections.csv", "prerequisites.csv", "sites.csv", "site-review.csv", "site-routes.csv", "result.json"):
         (args.output / name).unlink(missing_ok=True)
     stamp = fingerprint()
     review = review_fingerprint()
+    archives = args.bookworm_icu or []
+    archive_hashes = [hashlib.sha256(p.read_bytes()).hexdigest() for p in archives]
     catalog = index()
     evidence(catalog)
     passed = None
@@ -798,7 +833,8 @@ def main():
         with ThreadPoolExecutor(args.jobs) as pool:
             jobs = [pool.submit(run, major, image, args.output, args.container,
                                 args.unicode_data[major - 18] if args.unicode_data else None,
-                                server_only=args.unicode_server_only)
+                                server_only=args.unicode_server_only,
+                                icu_source=archives[major - 18] if archives else None)
                     for major, image in enumerate(args.bases, 18)]
             passed = set.intersection(*(job.result() for job in jobs))
         if fingerprint() != stamp:
@@ -810,6 +846,10 @@ def main():
     summary = evaluate(catalog, passed, synchronized, server_unicode_ok=server_unicode)
     summary.update(inputs=stamp, review_sha256=review, bases=args.bases,
                    unicode=synchronized, server_unicode=server_unicode)
+    if archives:
+        if archive_hashes != [hashlib.sha256(p.read_bytes()).hexdigest() for p in archives]:
+            sys.exit("ICU sources changed during collection")
+        summary["bookworm_icu_sha256"] = dict(zip(("pg18", "pg19"), archive_hashes))
     if args.bases:
         summary["log_sha256"] = {
             path.name: hashlib.sha256(path.read_bytes()).hexdigest()

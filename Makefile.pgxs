@@ -38,11 +38,38 @@ PROVE_TESTS = test/t/*.pl
 
 PG_CONFIG ?= pg_config
 HARDEN_CFLAGS ?= -fstack-protector-strong -Wformat -Wformat-security -Wshadow -Wunused -Wunused-parameter
+ifdef PGGQL_ICU_PREFIX
+# Linux build with tools/build-private-icu.sh. Use a clean tree when
+# switching profiles. Keep all ICU symbols local to the extension.
+ifeq ($(filter /%,$(PGGQL_ICU_PREFIX)),)
+$(error PGGQL_ICU_PREFIX must be an absolute path)
+endif
+PG_CPPFLAGS += -I$(PGGQL_ICU_PREFIX)/include
+PGGQL_ICU_ARCHIVES := $(addprefix $(PGGQL_ICU_PREFIX)/lib/,libicui18n.a libicuuc.a libicudata.a)
+SHLIB_LINK += $(PGGQL_ICU_ARCHIVES) -lstdc++ -lm \
+	-Wl,--exclude-libs,libicui18n.a:libicuuc.a:libicudata.a -Wl,--gc-sections
+else
+SHLIB_LINK += $(ICU_LIBS)
+endif
 PG_CPPFLAGS += -isystem $(shell $(PG_CONFIG) --includedir-server)
 PG_CFLAGS += $(HARDEN_CFLAGS)
 PGXS := $(shell $(PG_CONFIG) --pgxs)
-SHLIB_LINK += $(ICU_LIBS)
 include $(PGXS)
+
+ifdef PGGQL_ICU_PREFIX
+$(shlib): $(PGGQL_ICU_ARCHIVES)
+src/query/property.o src/query/property.bc: $(PGGQL_ICU_PREFIX)/include/unicode/uvernum.h
+
+# PGXS prefixes DOCS with srcdir. Install the external license explicitly.
+PGGQL_ICU_LICENSE := $(DESTDIR)$(docdir)/$(docmoduledir)/ICU-LICENSE.txt
+.PHONY: install-icu-license uninstall-icu-license
+install: install-icu-license
+install-icu-license: installdirs $(PGGQL_ICU_PREFIX)/LICENSE
+	$(INSTALL_DATA) '$(PGGQL_ICU_PREFIX)/LICENSE' '$(PGGQL_ICU_LICENSE)'
+uninstall: uninstall-icu-license
+uninstall-icu-license:
+	rm -f '$(PGGQL_ICU_LICENSE)'
+endif
 
 # PGXS imports the server's CPPFLAGS and CFLAGS, which may already select a
 # fortify level. Respect explicit -D/-U options and custom HARDEN_CFLAGS.

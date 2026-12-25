@@ -6,7 +6,7 @@ rules,verdict,basis
 16.7:CR1,pass,Node and edge patterns consume one variable identifier and have no production for a TEMP prefix before another name
 18.9:CR1,pass,Both session and local declarations share the recursive type parser that rejects prefix GROUP and permits only LIST or ARRAY directly as postfix constructors
 18.9:CR51,pass,The recursive type parser counts syntactic components before flattening and rejects fewer than two
-24.2:2.version,pass,Require paired Unicode corpora and equal server and ICU versions above the minimum for both builds
+24.2:2.version,pass,Require paired corpora and matching PostgreSQL Unicode and extension Unicode and UCA versions. Observe ICU and CLDR on the actual root collator path and distinguish the host ICU in both builds
 12.1:GR1,pass,Validated catalog modifications check XactReadOnly before executing any action and report 25G03
 12.4:BNF59 12.4:BNF60 12.5:BNF64,pass,GC04 with GG01 has two graph keyword forms five root parent spellings three annotation forms and three open type suffixes. All 90 combinations create replace and drop
 12.4:GR8,pass,New relations have no graph elements including after replacement of populated storage

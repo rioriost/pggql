@@ -17,5 +17,5 @@ if [ "$mode" = --server-only ]; then
     echo "Server Unicode suite complete"
     exit 0
 fi
-python3 test/unicode/collation.py "$ucd" sh tools/test-container.sh psql -XqAt -v ON_ERROR_STOP=1
+python3 test/unicode/collation.py --synchronized "$ucd" sh tools/test-container.sh psql -XqAt -v ON_ERROR_STOP=1
 echo "Unicode suite complete"
