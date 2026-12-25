@@ -14709,12 +14709,17 @@ check_contextless_null_sign(GqlScalarExpr *expr)
 }
 
 static bool
-flat_fixed_read(const GqlQuery *query, const GqlQueryPlan *plan)
+flat_fixed_request(const GqlQuery *query, const GqlQueryPlan *plan)
 {
 	return plan->request_semantics && !plan->argument_plan &&
 		!query->is_select && !query->exists_depth && !query->select_input &&
-		!query->composite_steps && !query->next_input &&
-		query->grouping == GQL_GROUP_NONE && can_stage_fixed_predicates(query);
+		!query->composite_steps && !query->next_input && can_stage_fixed_predicates(query);
+}
+
+static bool
+flat_fixed_read(const GqlQuery *query, const GqlQueryPlan *plan)
+{
+	return query->grouping == GQL_GROUP_NONE && flat_fixed_request(query, plan);
 }
 
 /* A sign is transparent to the primary's type. Only literal NULL
@@ -14928,6 +14933,8 @@ check_scalar_operand_null_signs(GqlScalarExpr *operand)
 		check_nested_choice_null_signs(operand);
 		check_choice_result_null_signs(operand, false);
 	}
+	else
+		check_boolean_scalar_null_signs(operand);
 }
 
 /* §20.9 SR 6–8 use the operand's declaration. Neither a
@@ -14940,7 +14947,7 @@ check_direct_aggregate_null_signs(GqlExpr *expr)
 	if (gql_is_vertical_aggregate(expr) && expr->aggregate <= GQL_AGG_MAX &&
 		!expr->order_key && !expr->compiled_unit_set && operand != NULL &&
 		operand->kind == GQL_EXPR_COMPOUND && !operand->unit_scalar &&
-		!operand->has_horizontal_aggregate && operand->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
+		!operand->has_horizontal_aggregate)
 		check_scalar_operand_null_signs(operand->compound);
 }
 
@@ -14981,12 +14988,19 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 		plan->unit_return_aggregates = true;
 		query->grouping = GQL_GROUP_NONE;
 	}
+	/* Check the written argument before compact_return_conditionals
+	 * removes any bare NULLs. Grouping is still implicit here. */
+	check_aggregate_arguments = query->grouping == GQL_GROUP_IMPLICIT && use_unit_return_aggregates(query) &&
+		flat_fixed_request(query, plan) && !query->batched_fixed_match &&
+		!query->exists_bodies && !query->table_expressions;
 	foreach(cell, query->projections)
 	{
 		GqlExpr    *expr = lfirst(cell);
 		bool		aggregate = expr->kind == GQL_EXPR_AGGREGATE;
 		GqlExpr    *input = aggregate ? expr->operand : expr;
 
+		if (aggregate && check_aggregate_arguments)
+			check_direct_aggregate_null_signs(expr);
 		if (flat_return && expr->kind == GQL_EXPR_COMPOUND && !expr->order_key)
 		{
 			GqlScalarExpr *scalar = expr->compound;
@@ -15133,8 +15147,6 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 	list_free(group_keys);
 	bms_free(grouped_elements);
 	apply_unit_return_grouping(query, plan);
-	check_aggregate_arguments = plan->unit_return_aggregates && flat_fixed_read(query, plan) &&
-		!query->batched_fixed_match && !query->exists_bodies && !query->table_expressions;
 	fixed = query->grouping == GQL_GROUP_NONE && can_stage_fixed_predicates(query) &&
 		use_unit_return_aggregates(query);
 	if (!fixed || (request_result != NULL && request_result->natts !=
@@ -15150,8 +15162,6 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 		GqlExpr    *target = unit_extremum_operand(expr, unit);
 		Oid			reference_type = InvalidOid;
 
-		if (projected && check_aggregate_arguments)
-			check_direct_aggregate_null_signs(expr);
 		if (target == NULL && gql_is_vertical_aggregate(expr) &&
 			expr->operand != NULL && expr->operand->has_horizontal_aggregate)
 			target = expr->operand;
@@ -15342,8 +15352,7 @@ lower_fixed_sort_key(const GqlQuery *query, const GqlBindings *bindings, GqlOrde
 	{
 		/* §16.17 SR 5 e). Every fixed input key keeps its operand
 		 * context, including initial and packed intermediate sorts. */
-		if (can_stage_fixed_predicates(query) && expr->kind == GQL_EXPR_COMPOUND &&
-			expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
+		if (can_stage_fixed_predicates(query) && expr->kind == GQL_EXPR_COMPOUND)
 			check_scalar_operand_null_signs(expr->compound);
 		default_input_sort_null(expr);
 	}
@@ -15366,6 +15375,27 @@ lower_fixed_sort_key(const GqlQuery *query, const GqlBindings *bindings, GqlOrde
 		lower_sort_binding_id(key);
 }
 
+/* §16.17 SR 5 e). A set function inside a computed key has its own
+ * operand context. Inspect it before splitting the key or removing
+ * NULL arms of a wide COALESCE. Nested queries bind their own keys. */
+static void
+check_sort_aggregate_null_signs(GqlScalarExpr *scalar)
+{
+	check_stack_depth();
+	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+	{
+		if (scalar->kind == GQL_SCALAR_REFERENCE)
+			check_direct_aggregate_null_signs(scalar->reference);
+		else
+		{
+			if (scalar->left)
+				check_sort_aggregate_null_signs(scalar->left);
+			if (scalar->otherwise && scalar->right)
+				check_sort_aggregate_null_signs(scalar->right);
+		}
+	}
+}
+
 static void
 resolve_deferred_sort_key(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 						  GqlExpr *expr, Oid graphid)
@@ -15373,6 +15403,13 @@ resolve_deferred_sort_key(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *
 	GqlScalarExpr ref = {.kind = GQL_SCALAR_REFERENCE, .reference = expr, .position = expr->position};
 	GqlScalarExpr *scalar;
 
+	if (expr->kind == GQL_EXPR_COMPOUND)
+	{
+		check_scalar_operand_null_signs(expr->compound);
+		check_sort_aggregate_null_signs(expr->compound);
+	}
+	else
+		check_direct_aggregate_null_signs(expr);
 	expr->order_key = expr->deferred_sort_key = true;
 	/* §20.9 SR 8 c). A direct extremum takes the type of its operand. */
 	if (gql_is_vertical_aggregate(expr) && (expr->aggregate == GQL_AGG_MIN || expr->aggregate == GQL_AGG_MAX))

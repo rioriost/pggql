@@ -95,6 +95,12 @@ WARNING:  01G11
 one sort key on two rows
 WARNING:  01G11
 WARNING:  01G11
+no sort child on empty input
+two correlated sort keys on two rows before an empty match
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
 one warning for each of sixteen matching amended binding combinations
 WARNING:  01G11
 WARNING:  01G11

@@ -11990,7 +11990,7 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 	char	   *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	char	   *base = text_to_cstring(PG_GETARG_TEXT_PP(2));
-	char	   *comparison_context = text_to_cstring(PG_GETARG_TEXT_PP(4));
+	char	   *operand_type = text_to_cstring(PG_GETARG_TEXT_PP(4));
 	GqlGraphRef working;
 	GqlQuery   *query;
 	const GqlPageClause *page;
@@ -12028,12 +12028,25 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 	{
 		const GqlValueType *operand = gql_projection_site_type(expr->operand, key->sites->key.record, false);
 
-		VERIFY(key->contains_aggregate && !gql_omitted_type(operand));
-		VERIFY(gql_type_precedence(operand, type) == 0);
+		VERIFY(key->contains_aggregate && operand && !gql_omitted_type(operand));
+		if (expr->aggregate == GQL_AGG_COUNT)
+		{
+			GqlNumericDescriptor descriptor;
+
+			/* COUNT's result cannot supply the missing operand type. */
+			VERIFY(gql_numeric_descriptor(type, &descriptor) && !strcmp(descriptor.preferred, "INT64"));
+			VERIFY(!type->nullable && operand->nullable);
+			if (!strcmp(operand_type, "BOOLEAN"))
+				VERIFY(operand->family == GQL_TYPED_BOOL);
+			else
+				VERIFY(gql_numeric_descriptor(operand, &descriptor) && !strcmp(descriptor.preferred, operand_type));
+		}
+		else
+			VERIFY(gql_type_precedence(operand, type) == 0);
 	}
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_COMPARE)
-		VERIFY(check_comparison_null_operand(expr->compound->left, NULL, comparison_context) ==
-			   (*comparison_context != '\0'));
+		VERIFY(check_comparison_null_operand(expr->compound->left, NULL, operand_type) ==
+			   (*operand_type != '\0'));
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_NULLIF &&
 		untyped_null_literal(expr->compound->left))
 	{

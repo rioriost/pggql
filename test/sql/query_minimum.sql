@@ -4064,6 +4064,29 @@ BEGIN
     ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean));
 END $child_sort_unit$;
 
+-- §4.8.2. The two written keys see the same current node independently.
+-- Removing every row before the sort differs from doing so after the sort.
+CREATE FUNCTION pg_temp.repeated_sort_child(before_sort text, after_sort text)
+RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+    k constant text := 'EXISTS { RETURN COUNT(CASE WHEN n IS NOT NULL THEN NULL ELSE TRUE END) AS x }';
+    q text := format('MATCH (n:%s) ORDER BY %s,%s ASC MATCH (:%s) RETURN TRUE AS v',
+                     before_sort,k,k,after_sort);
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+    RETURN NOT EXISTS (SELECT FROM gql.request(q) t(v boolean));
+END $$;
+\echo no sort child on empty input
+DO $empty_sort_children$
+BEGIN
+    ASSERT pg_temp.repeated_sort_child('Missing','N');
+END $empty_sort_children$;
+\echo two correlated sort keys on two rows before an empty match
+DO $repeated_sort_children$
+BEGIN
+    ASSERT pg_temp.repeated_sort_child('N','Missing');
+END $repeated_sort_children$;
+
 -- §§4.15.4 and 16.17 GR 1 e)–f). A key's amended value record
 -- keeps the fixed bindings and the current candidate, including NULLs.
 CREATE FUNCTION pg_temp.check_sort_value_amendment(q text, expected boolean) RETURNS boolean
@@ -9524,6 +9547,112 @@ BEGIN
     END LOOP;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $input_sort_choice_result_null$;
+
+-- §§16.17 SR 5, 20.9, 20.21 SR 3 and 21.2 SR 67. A unit aggregate
+-- supplies no numeric type to a signed NULL. Inspect each written key
+-- before compacting long conditionals or visiting any input rows.
+DO $input_sort_aggregate_signs$
+DECLARE
+    fixture record;
+    k text;
+    q text;
+    flags jsonb;
+    detail text;
+    arms constant text := repeat('WHEN FALSE THEN -NULL ',260);
+    nulls constant text := repeat('NULL,',550);
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH sort_null_sites');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('ORDER BY %s RETURN TRUE AS v',1),
+        ('MATCH (:SortRow) ORDER BY %s RETURN TRUE AS v',2),
+        ('MATCH (:Absent) ORDER BY %s RETURN TRUE AS v',0),
+        ('MATCH (:SortRow) ORDER BY %s MATCH (:Anchor) RETURN TRUE AS v',2),
+        ('MATCH (:Absent) ORDER BY %s MATCH (:Anchor) RETURN TRUE AS v',0)
+    ) AS inputs(template,rows) LOOP
+        FOREACH k IN ARRAY ARRAY[
+            'COUNT(-NULL)','COUNT(DISTINCT +(NULL))','TRUE,MIN(+(NULL))',
+            'MAX(-NULLIF(NULL,NULL))','SUM(-NULL)','AVG(-NULL)',
+            'COUNT(1)+COUNT(-NULL)','CASE WHEN COUNT(-NULL)=0 THEN TRUE END',
+            'CASE WHEN COUNT(*)=1 THEN -NULL ELSE NULL END',
+            'COUNT(COALESCE(-NULL,1))','COUNT(NULLIF(-NULL,1))',
+            '(-NULL) IS NULL','TRUE,FALSE AND ((-NULL) IS NULL)','(-NULL)=NULL',
+            'COUNT(NOT ((-NULL) IS NULL))','COUNT((-NULL)=(+NULL))',
+            'COUNT(CASE '||arms||'ELSE NULL END)','COUNT(COALESCE('||nulls||'-NULL))'
+        ] LOOP
+            q := format(fixture.template,k);
+            ASSERT pg_temp.check_heading_flags(q,ARRAY[]::integer[])
+                AND pg_temp.check_heading_flags(q,ARRAY[]::integer[],'sort_null_sites'),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted a nonnumeric signed sort operand in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                    AND detail = 'Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+        FOREACH k IN ARRAY ARRAY[
+            'COUNT(NULL)','TRUE,MIN(-NULLIF(1,1))','COUNT(-CAST(NULL AS INTEGER))','COUNT(1+(-NULL))',
+            'SUM(1+(-NULL))','AVG(1+(-NULL))','COUNT((-NULL)=1)',
+            'CASE WHEN COUNT(*)=1 THEN -NULL ELSE 1 END',
+            'COUNT(CASE '||arms||'ELSE 1 END)','COUNT(COALESCE('||nulls||'1,-NULL))'
+        ] LOOP
+            q := format(fixture.template,k);
+            flags := CASE WHEN strpos(q,'CAST')>0
+                THEN jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST'))) ELSE '[]'::jsonb END;
+            ASSERT pg_temp.check_heading_flags(q,ARRAY[]::integer[],NULL,flags)
+                AND pg_temp.check_heading_flags(q,ARRAY[]::integer[],'sort_null_sites',flags),q;
+            IF k IN ('COUNT(NULL)','COUNT(-CAST(NULL AS INTEGER))','COUNT(1+(-NULL))') THEN
+                ASSERT pg_temp.check_input_sort_key('sort_null_sites',q,'EXACT NUMERIC DATA',false,
+                    CASE k WHEN 'COUNT(NULL)' THEN 'BOOLEAN'
+                           WHEN 'COUNT(-CAST(NULL AS INTEGER))' THEN 'INT32'
+                           ELSE 'DECIMAL(131072,0)' END),q;
+            END IF;
+            ASSERT (SELECT count(*)=fixture.rows AND count(v)=fixture.rows AND coalesce(bool_and(v),true)
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $input_sort_aggregate_signs$;
+
+-- The final key is a projected name. Its INT64 declaration must not
+-- change the argument check, even when the first RETURN sees no rows.
+DO $projected_count_signs$
+DECLARE
+    fixture record;
+    arg text;
+    q text;
+    detail text;
+    arms constant text := repeat('WHEN FALSE THEN -NULL ',260);
+    nulls constant text := repeat('NULL,',550);
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH sort_null_sites');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('',1),('MATCH (:SortRow) ',2),('MATCH (:Absent) ',0)
+    ) AS f(prefix,rows) LOOP
+        FOREACH arg IN ARRAY ARRAY[
+            '(-NULL) IS NULL','(-NULL)=NULL','CASE '||arms||'ELSE NULL END','COALESCE('||nulls||'-NULL)'
+        ] LOOP
+            q := fixture.prefix||'RETURN COUNT('||arg||') AS v ORDER BY v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v bigint);
+                RAISE EXCEPTION 'accepted a nonnumeric signed projection operand in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM = 'GQL arithmetic requires numeric operands'
+                    AND detail = 'Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+        FOREACH arg IN ARRAY ARRAY['CASE '||arms||'ELSE 1 END','COALESCE('||nulls||'1,-NULL)'] LOOP
+            q := fixture.prefix||'RETURN COUNT('||arg||') AS v ORDER BY v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            ASSERT (SELECT count(*)=fixture.rows AND count(v)=fixture.rows AND coalesce(bool_and(v=1),true)
+                    FROM gql.request(q) t(v bigint)),q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $projected_count_signs$;
 ROLLBACK;
 
 -- §§16.17 SR 5 e), 20.21 SR 3 and 21.2 SR 67. Intermediate
@@ -9556,7 +9685,8 @@ BEGIN
             q := source||' ORDER BY n'||suffix||' RETURN TRUE AS v';
             ASSERT pg_temp.fixed_match_packing('packed_sort_null_sites',q)=(stages=25),q;
             FOREACH key IN ARRAY ARRAY[
-                '-NULL','1, -NULL','CASE WHEN TRUE THEN -NULL ELSE NULL END','COALESCE(-NULL,1)'
+                '-NULL','1, -NULL','CASE WHEN TRUE THEN -NULL ELSE NULL END','COALESCE(-NULL,1)',
+                '1, COUNT(-NULL)'
             ] LOOP
                 q := source||' ORDER BY '||key||suffix||' RETURN TRUE AS v';
                 ASSERT pg_temp.check_heading_flags(q, ARRAY(SELECT regexp_instr(q,'\mMATCH\M',1,i) FROM generate_series(1,stages+2) AS t(i)))
@@ -9571,7 +9701,7 @@ BEGIN
                 END;
             END LOOP;
             FOREACH key IN ARRAY ARRAY[
-                'NULL','(-NULL) + 1e0','CASE WHEN TRUE THEN -NULL ELSE 1 END'
+                'NULL','(-NULL) + 1e0','CASE WHEN TRUE THEN -NULL ELSE 1 END','1, COUNT(1+(-NULL))'
             ] LOOP
                 q := source||' ORDER BY '||key||suffix||' RETURN TRUE AS v';
                 ASSERT pg_temp.check_heading_flags(q, ARRAY(SELECT regexp_instr(q,'\mMATCH\M',1,i) FROM generate_series(1,stages+2) AS t(i)))
