@@ -262,6 +262,20 @@ pggql_client_session_notice(PggqlClientSession *session, const PGresult *notice)
 		pggql_client_session_store(session, code, status);
 }
 
+/* A callback can append SQL or PL/pgSQL contexts after the first line. */
+static inline bool
+pggql_client_request_exception(const PGresult *result, const char *code)
+{
+	const char *context = PQresultErrorField(result, PG_DIAG_CONTEXT);
+	size_t		length = sizeof(PGGQL_REQUEST_EXCEPTION_PREFIX) - 1;
+
+	if (!context || strncmp(context, PGGQL_REQUEST_EXCEPTION_PREFIX, length) != 0)
+		return false;
+	context += length;
+	return strlen(code) == 5 && strncmp(context, code, 5) == 0 &&
+		(context[5] == '\0' || context[5] == '\n');
+}
+
 /* Finish after draining the same operation, before clearing its PGresult.
  * A failed SQL operation discards a completion notice from an earlier
  * result. Keep the raw host result available to its existing owner. */
@@ -271,6 +285,7 @@ pggql_client_session_finish(PggqlClientSession *session, const PGconn *conn, PGr
 	static const char prefix[] = "Status: ";
 	PggqlClientStatus mapped;
 	ExecStatusType kind;
+	bool		completed;
 	const char *severity;
 	const char *code;
 	const char *detail;
@@ -283,18 +298,19 @@ pggql_client_session_finish(PggqlClientSession *session, const PGconn *conn, PGr
 	if (!commit && (kind == PGRES_COMMAND_OK || kind == PGRES_TUPLES_OK))
 		return;
 
+	completed = session->code[0] != '\0';
 	pggql_client_session_reset(session);
 	if (mapped.code)
 	{
 		pggql_client_session_store(session, mapped.code, mapped.description);
 		return;
 	}
-	if (commit || !result || kind != PGRES_FATAL_ERROR)
+	if (commit || completed || !result || kind != PGRES_FATAL_ERROR)
 		return;
 	severity = PQresultErrorField(result, PG_DIAG_SEVERITY_NONLOCALIZED);
 	code = PQresultErrorField(result, PG_DIAG_SQLSTATE);
 	detail = PQresultErrorField(result, PG_DIAG_MESSAGE_DETAIL);
-	if (severity && strcmp(severity, "ERROR") == 0 && code &&
+	if (severity && strcmp(severity, "ERROR") == 0 && code && pggql_client_request_exception(result, code) &&
 		detail && strncmp(detail, "Status: error: ", sizeof("Status: error: ") - 1) == 0)
 		pggql_client_session_store(session, code, detail + sizeof(prefix) - 1);
 }

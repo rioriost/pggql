@@ -31,6 +31,9 @@ $node->safe_psql('postgres', q{
         PERFORM nextval('client_host_policy.visits');
         IF current_setting('pggql_test.host_policy_error', true) = 'on' THEN
             RAISE SQLSTATE '22012' USING MESSAGE = 'host SELECT policy after COUNT warning';
+        ELSIF current_setting('pggql_test.host_policy_error', true) = 'detail' THEN
+            RAISE SQLSTATE '22012' USING MESSAGE = 'host SELECT policy after COUNT warning',
+                DETAIL = 'Status: error: data exception - division by zero';
         END IF;
         RETURN true;
     END $$;
@@ -70,6 +73,7 @@ command_ok(['cc', '-Wall', '-Wextra', '-Werror', "-I$inc", "$FindBin::RealBin/..
 my ($out, $err);
 ok(run([$exe, $node->connstr('postgres'), '--warning'], '>', \$out, '2>', \$err),
    'catalog and nested diagnostics reach the client and leave the next outcome clean') or diag($err);
+note $out;
 ok(run([$exe, $node->connstr('postgres')], '>', \$out, '2>', \$err), 'client probe succeeds')
     or diag($err);
 is_deeply([split /\n/, $out], ['deferred failure', 'aborted and recovered', 'access denied',

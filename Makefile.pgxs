@@ -139,6 +139,7 @@ src/query/execute.o src/query/execute.bc: src/query/parameter_binding.h src/quer
 src/query/execute.o src/query/execute.bc: src/query/fast_native_edge.h src/query/fast_native_node.h
 src/query/execute.o src/query/execute.bc: src/query/fixed_count_labels.h src/query/fixed_count_groups.h
 src/query/execute.o src/query/execute.bc: src/storage.h src/query/request_dispatch.h src/query/table_projection_metadata.h
+src/query/execute.o src/query/execute.bc: src/client_status.h
 src/query/shortest.o src/query/shortest.bc: src/query/shortest_budget.h src/query/shortest_qualification.h src/query/shortest_frontier.h src/query/shortest_cut.h
 src/query/ddl.o src/query/ddl.bc: src/storage.h
 test/record.o test/record.bc: src/native/native.h

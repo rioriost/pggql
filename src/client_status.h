@@ -4,6 +4,9 @@
 
 #include <stdbool.h>
 
+/* First CONTEXT line on a request exception, followed by its SQLSTATE. */
+#define PGGQL_REQUEST_EXCEPTION_PREFIX "GQL request exception "
+
 /* Additional transaction outcomes at the GQL client boundary. A known
  * server response takes precedence over a later transport failure. */
 typedef enum PggqlCondition

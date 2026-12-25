@@ -59,6 +59,7 @@
 #include "utils/typcache.h"
 
 #include "../native/native.h"
+#include "../client_status.h"
 #include "../storage.h"
 #include "query.h"
 #include "page_order.h"
@@ -130,12 +131,23 @@ gql_session_user_name(bool request)
 	return NameStr(current_request->principal);
 }
 
+/* Host expressions can supply the same SQLSTATE and DETAIL. Mark only
+ * exceptions reported by the request, before enclosing SQL contexts. */
+static int
+request_status_detail(int status, const char *description)
+{
+	if (current_request && current_request->state.executing &&
+		strncmp(description, "error: ", sizeof("error: ") - 1) == 0)
+		errcontext_msg("%s%s", PGGQL_REQUEST_EXCEPTION_PREFIX, unpack_sql_state(status));
+	return errdetail_internal("Status: %s", description);
+}
+
 int
 gql_status_detail(int status)
 {
 	const char *description = gql_status_description(status);
 
-	return description != NULL ? errdetail_internal("Status: %s", description) : 0;
+	return description != NULL ? request_status_detail(status, description) : 0;
 }
 
 static void
@@ -6601,7 +6613,8 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, GqlRequestCont
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("GQL query exceeds %d bytes", GQL_QUERY_MAX_BYTES),
-				 session_request ? errdetail_internal("Status: error: program limit exceeded") : 0));
+				 session_request ? request_status_detail(ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+														 "error: program limit exceeded") : 0));
 	if (toast_raw_datum_size(PG_GETARG_DATUM(parameters_arg)) - VARHDRSZ > GQL_QUERY_MAX_PARAMETER_BYTES)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
