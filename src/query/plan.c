@@ -24978,10 +24978,18 @@ first_order_column(Bitmapset **seen, int column)
 	return true;
 }
 
+typedef enum
+{
+	GQL_ORDER_INPUT,
+	GQL_ORDER_TERMINAL_COLUMNS,
+	GQL_ORDER_TERMINAL_EXPRESSIONS
+} GqlOrderDomainSource;
+
 static void
 emit_order_domain_check_from(StringInfo sql, const List *keys, const GqlQueryPlan *plan,
-							 const char *input, int first_key, bool projected)
+							 const char *input, int first_key, GqlOrderDomainSource source)
 {
+	bool		projected = source == GQL_ORDER_TERMINAL_EXPRESSIONS;
 	bool		first = true;
 	Bitmapset  *seen = NULL;
 	ListCell   *cell;
@@ -25011,13 +25019,23 @@ emit_order_domain_check_from(StringInfo sql, const List *keys, const GqlQueryPla
 	}
 	bms_free(seen);
 	if (!first)
-		appendStringInfo(sql, " FROM %s)", input);
+	{
+		appendStringInfo(sql, " FROM %s", input);
+		/* §§14.10 GR 1 and 14.11 GR 3. A materialized CTE can
+		 * still be read lazily. Complete RETURN before a domain
+		 * transition can fail on an earlier pair of sort keys.
+		 * Reuse the stored rows without repeating the projection. */
+		if (source != GQL_ORDER_INPUT)
+			appendStringInfo(sql, " OFFSET (SELECT pg_catalog.count(*)"
+							 " OPERATOR(pg_catalog.*) 0 FROM %s)", input);
+		appendStringInfoChar(sql, ')');
+	}
 }
 
 static void
 emit_order_domain_check(StringInfo sql, const List *keys, const GqlQueryPlan *plan, const char *input)
 {
-	emit_order_domain_check_from(sql, keys, plan, input, 1, false);
+	emit_order_domain_check_from(sql, keys, plan, input, 1, GQL_ORDER_INPUT);
 }
 
 static void
@@ -26466,7 +26484,8 @@ emit_checked_terminal_sort(StringInfo sql, const GqlQuery *query, const GqlQuery
 	emit_compared_projection(sql, query, plan);
 	appendStringInfoString(sql, " FROM sort_input AS d");
 	emit_order_domain_check_from(sql, query->result_page.order_by, plan, "sort_input",
-								 framed_constructor(resolved_order_key(linitial(query->result_page.order_by), plan)) ? 0 : 1, false);
+								 framed_constructor(resolved_order_key(linitial(query->result_page.order_by), plan)) ? 0 : 1,
+								 GQL_ORDER_TERMINAL_COLUMNS);
 	foreach(cell, query->result_page.order_by)
 	{
 		const GqlOrderKey *key = lfirst(cell);
@@ -26673,7 +26692,7 @@ emit_projected_batches(StringInfo sql, const GqlQuery *query, GqlQuery *scope,
 			appendStringInfoString(sql, ") AS group_rank");
 		}
 		appendStringInfo(sql, " FROM %s AS d", keyed);
-		emit_order_domain_check_from(sql, batch, plan, keyed, 0, true);
+		emit_order_domain_check_from(sql, batch, plan, keyed, 0, GQL_ORDER_TERMINAL_EXPRESSIONS);
 		appendStringInfoChar(sql, ')');
 		list_free(batch);
 		previous = ranked;
@@ -26779,7 +26798,8 @@ emit_projected_select_order(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan)
 		appendStringInfo(&outer, "%sd.c%d", c == 1 ? "" : ", ", c);
 	appendStringInfoString(&outer, " FROM sorted AS d");
 	if (!wide)
-		emit_order_domain_check_from(&outer, plan->projected_order, plan, "sorted", 0, true);
+		emit_order_domain_check_from(&outer, plan->projected_order, plan, "sorted", 0,
+									 GQL_ORDER_TERMINAL_EXPRESSIONS);
 	if (wide)
 		appendStringInfoString(&outer, " ORDER BY d.sort_rank");
 	else
@@ -47918,7 +47938,7 @@ emit_fixed_sort_batches(StringInfo sql, GqlQuery *query, const GqlBindings *bind
 			appendStringInfoString(sql, ", ordinal");
 		appendStringInfo(sql, ") AS ordinal FROM %s", keyed);
 		if (scalar_sort && has_checked_order_key(batch, true))
-			emit_order_domain_check_from(sql, batch, NULL, keyed, 0, false);
+			emit_order_domain_check_from(sql, batch, NULL, keyed, 0, GQL_ORDER_INPUT);
 		appendStringInfoChar(sql, ')');
 		strlcpy(prior, rank, sizeof(prior));
 		list_free(batch);

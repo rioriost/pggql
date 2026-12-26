@@ -6803,6 +6803,58 @@ BEGIN
     PERFORM gql.request('DROP GRAPH distinct_completion');
 END $distinct_projection_completion$;
 
+-- §§14.10 GR1 and 14.11 GR3. RETURN completes before a terminal
+-- key is compared. GA04 and computed GQ14 keys are diagnostic controls.
+BEGIN;
+DO $terminal_projection_completion$
+DECLARE
+    quantifier text;
+    keys text;
+    nested boolean;
+    fail boolean;
+    q text;
+    state text;
+    detail text;
+    expected text[];
+BEGIN
+    PERFORM gql.request('INSERT (:TerminalOrder {k:1,x:1}),(:TerminalOrder {k:2}),
+                                (:TerminalOrder {k:3,x:TRUE}),(:TerminalOrder {k:4,x:"x"})');
+    FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+    FOREACH keys IN ARRAY ARRAY['z','z,a','a,z','z DESC,z ASC,a','a,z DESC,z ASC',
+                                'COALESCE(z,NULL),a','COALESCE(a,NULL),z'] LOOP
+    FOREACH nested IN ARRAY ARRAY[false,true] LOOP
+    FOREACH fail IN ARRAY ARRAY[true,false] LOOP
+        q := 'MATCH (n:TerminalOrder) RETURN '||quantifier||'n.x AS z,'||
+             'CASE WHEN n.k=4 THEN 1/'||CASE WHEN fail THEN '0' ELSE '1' END||
+             ' ELSE 1 END AS a ORDER BY '||keys;
+        IF nested THEN
+            q := 'RETURN EXISTS { '||q||' } AS hit';
+        END IF;
+        expected := CASE WHEN keys LIKE 'COALESCE%' THEN ARRAY['GA04','GQ14'] ELSE ARRAY['GA04'] END;
+        ASSERT ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q,'ctx25') ORDER BY 1)=expected,q;
+        BEGIN
+            IF nested THEN
+                PERFORM FROM gql.request(q) t(hit boolean);
+            ELSE
+                PERFORM FROM gql.request(q) t(z gql.property_scalar,a numeric);
+            END IF;
+            RAISE EXCEPTION 'missing projection or comparison error in %',q;
+        EXCEPTION WHEN division_by_zero OR SQLSTATE '22G04' THEN
+            GET STACKED DIAGNOSTICS state=RETURNED_SQLSTATE, detail=PG_EXCEPTION_DETAIL;
+            IF fail THEN
+                ASSERT state='22012' AND detail='Status: error: data exception - division by zero',q;
+            ELSE
+                ASSERT state='22G04' AND detail='Status: error: data exception - values not comparable',q;
+            END IF;
+        END;
+    END LOOP;
+    END LOOP;
+    END LOOP;
+    END LOOP;
+    ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean));
+END $terminal_projection_completion$;
+ROLLBACK;
+
 -- §19.4 GR 1 a). A nonempty child still evaluates each projected value.
 BEGIN;
 DO $existential_string_projection$
