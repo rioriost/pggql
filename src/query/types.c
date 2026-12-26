@@ -716,8 +716,6 @@ GqlValueType *
 gql_coalesce_type(List *types, int *prefix, GqlValueType **target)
 {
 	uint32		family = 0;
-	bool		nullable = true;
-	GqlValueType *result;
 	List	   *parts;
 	int			count = list_length(types);
 
@@ -727,7 +725,6 @@ gql_coalesce_type(List *types, int *prefix, GqlValueType **target)
 	{
 		GqlValueType *t = list_nth(types, i);
 
-		nullable &= t->nullable;
 		if (t->family == GQL_TYPED_LIST || t->family == GQL_TYPED_RECORD)
 			return gql_combine_types(types, GQL_COMBINE_CLOSED);
 		if (*prefix || t->family == GQL_TYPED_NULL)
@@ -736,17 +733,18 @@ gql_coalesce_type(List *types, int *prefix, GqlValueType **target)
 		if (!family || family == GQL_TYPED_ANY)
 			*prefix = i + 1;
 	}
+	/* Keep the nullability of the nested CASE result (§22.18 SR 9 d
+	 * and §22.19 SR 5), even when one argument always has a value. */
 	if (!*prefix)
-		result = *target = gql_combine_types(types, GQL_COMBINE_CLOSED);
-	else
 	{
-		parts = list_copy_head(types, *prefix);
-		if (*prefix < count)
-		{
-			*target = gql_combine_types(list_copy_tail(types, *prefix), GQL_COMBINE_CLOSED);
-			parts = lappend(parts, *target);
-		}
-		result = gql_union_type(parts);
+		*target = gql_combine_types(types, GQL_COMBINE_CLOSED);
+		return *target;
 	}
-	return gql_type_variant(result, nullable);
+	parts = list_copy_head(types, *prefix);
+	if (*prefix < count)
+	{
+		*target = gql_combine_types(list_copy_tail(types, *prefix), GQL_COMBINE_CLOSED);
+		parts = lappend(parts, *target);
+	}
+	return gql_union_type(parts);
 }

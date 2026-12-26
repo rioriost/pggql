@@ -4741,6 +4741,79 @@ BEGIN
     END LOOP;
     PERFORM gql.request('DROP GRAPH ref_choice_a DROP GRAPH ref_choice_b');
 END $bound_reference_choice$;
+
+-- §20.7 SR 1, 5 and §22.19 SR 4 n, 5. The type of the parameter
+-- does not depend on the row. The other arm may be null-extended.
+-- Test the expression site and result column before checking identity.
+SAVEPOINT mixed_reference_choice;
+DO $mixed_reference_choice$
+DECLARE
+    kind text;
+    carrier regtype;
+    binding text;
+    actual gql.property_scalar;
+    fallback gql.property_scalar;
+    args gql.parameter[];
+    src record;
+    item record;
+    projection text;
+    q text;
+    observed bytea[];
+    expected bytea[];
+BEGIN
+    PERFORM gql.request('INSERT (:ChoiceH)-[:FirstRef]->(:ChoiceM)-[:NextRef]->(:ChoiceD),(:ChoiceH)');
+    FOREACH kind IN ARRAY ARRAY['NODE','EDGE'] LOOP
+        carrier := format('gql.%s_reference',lower(kind))::regtype;
+        IF kind='NODE' THEN
+            binding := 'm';
+            SELECT gql.pack_node_reference('ctx25',id) INTO STRICT actual FROM ctx25.nodes WHERE 'ChoiceM'=ANY(labels);
+            SELECT gql.pack_node_reference('ctx25',id) INTO STRICT fallback FROM ctx25.nodes WHERE 'ChoiceD'=ANY(labels);
+        ELSE
+            binding := 'e';
+            SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT actual FROM ctx25.edges WHERE label='FirstRef';
+            SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT fallback FROM ctx25.edges WHERE label='NextRef';
+        END IF;
+        ASSERT gql.property_scalar_send(actual)<>gql.property_scalar_send(fallback);
+        args := ARRAY[ROW('p',fallback)::gql.parameter,ROW('q',gql.pack_null_parameter(carrier))::gql.parameter];
+        FOR src IN SELECT * FROM (VALUES
+            ('MATCH (h:ChoiceH)-[e:FirstRef]->(m:ChoiceM) ',1),
+            ('MATCH (h:ChoiceH) OPTIONAL MATCH (h)-[e:FirstRef]->(m:ChoiceM) ',2),
+            ('MATCH (h:NoChoice)-[e:FirstRef]->(m:ChoiceM) ',0)
+        ) AS inputs(prefix,nrows) LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('COALESCE(@,$p)',src.nrows=2,actual,fallback),
+                ('CASE WHEN NOT @ IS NULL THEN @ ELSE $p END',src.nrows=2,actual,fallback),
+                ('CASE @ WHEN IS NULL THEN $p ELSE @ END',src.nrows=2,actual,fallback),
+                ('COALESCE($p,@)',src.nrows=2,fallback,fallback),
+                ('CASE WHEN TRUE THEN $p ELSE @ END',src.nrows=2,fallback,fallback),
+                ('CASE @ WHEN @ THEN $p ELSE $p END',false,fallback,fallback),
+                ('COALESCE($p,@,$q)',true,fallback,fallback),
+                ('COALESCE($q,@,$p)',true,actual,fallback),
+                ('CASE WHEN TRUE THEN @ ELSE $q END',true,actual,NULL),
+                ('COALESCE(NULLIF(@,@),$p)',true,fallback,fallback)
+            ) AS choices(expr,nullable,matched,padded) LOOP
+                SELECT array_agg(v ORDER BY v) INTO expected
+                FROM (VALUES (1,gql.property_scalar_send(item.matched)),
+                             (2,gql.property_scalar_send(item.padded))) AS wanted(i,v)
+                WHERE i<=src.nrows;
+                FOREACH projection IN ARRAY ARRAY['%s','MIN(%s)','MAX(%s)'] LOOP
+                    q := src.prefix||'RETURN '||format(projection,replace(item.expr,'@',binding))||' AS v';
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=
+                           CASE WHEN src.nrows=2 THEN ARRAY[]::text[] ELSE ARRAY['GA04'] END,q;
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=
+                           CASE WHEN src.nrows=2 THEN ARRAY[]::text[] ELSE ARRAY['GA04'] END,q;
+                    ASSERT pg_temp.bound_choice(q,args,kind,item.nullable),q;
+                    EXECUTE format('SELECT array_agg(gql.property_scalar_send(v) ORDER BY gql.property_scalar_send(v))
+                                    FROM gql.request($1,$2) t(v %s)',carrier)
+                        INTO observed USING q,args;
+                    ASSERT observed IS NOT DISTINCT FROM expected,q;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $mixed_reference_choice$;
+ROLLBACK TO mixed_reference_choice;
+RELEASE mixed_reference_choice;
 DROP FUNCTION pg_temp.bound_choice(text,gql.parameter[],text,boolean);
 
 -- §20.21 SR 1–3. Result precision and scale cannot choose an operand
@@ -9302,6 +9375,17 @@ BEGIN
         ('CASE WHEN TRUE THEN n.word ELSE 17 END','IV011 | DECIMAL(131072,0)',to_jsonb('ant'::text),NULL::jsonb),
         ('CASE TRUE WHEN TRUE THEN n.word ELSE 17 END','IV011 | DECIMAL(131072,0)',to_jsonb('ant'::text),NULL::jsonb),
         ('COALESCE(n.word,17)','IV011 | DECIMAL(131072,0)',to_jsonb('ant'::text),to_jsonb(17)),
+        ('COALESCE(n.word,n.flag)','IV011',to_jsonb('ant'::text),NULL::jsonb),
+        ('COALESCE(n.flag,n.word,FALSE)','IV011','true'::jsonb,'false'::jsonb),
+        ('CASE WHEN NOT n.flag IS NULL THEN n.flag ELSE
+                   CASE WHEN NOT n.word IS NULL THEN n.word ELSE FALSE END END',
+            'IV011','true'::jsonb,'false'::jsonb),
+        ('CASE n.flag WHEN IS NULL THEN n.word ELSE n.flag END','IV011','true'::jsonb,NULL::jsonb),
+        ('COALESCE(n.word,n.flag,17)','IV011 | DECIMAL(131072,0)',to_jsonb('ant'::text),to_jsonb(17)),
+        ('CASE WHEN NOT n.word IS NULL THEN n.word ELSE
+                   CASE WHEN NOT n.flag IS NULL THEN n.flag ELSE 17 END END',
+            'IV011 | DECIMAL(131072,0)',to_jsonb('ant'::text),to_jsonb(17)),
+        ('COALESCE(17,n.word,n.flag)','IV011 | DECIMAL(131072,0)',to_jsonb(17),to_jsonb(17)),
         ('COALESCE(17,n.word)','IV011 | DECIMAL(131072,0)',to_jsonb(17),to_jsonb(17))
     ) cases(expression,declared,material,padded) LOOP
         FOREACH pattern IN ARRAY ARRAY['MATCH (n:Probe)','MATCH (n:AbsentProbe)','OPTIONAL MATCH (n:AbsentProbe)'] LOOP

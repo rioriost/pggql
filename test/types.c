@@ -3177,6 +3177,8 @@ pg_gql_test_coalesce_types(PG_FUNCTION_ARGS pg_attribute_unused())
 		gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 2, true),
 		gql_value_type(GQL_TYPED_FLOAT, false),
 		gql_value_type(GQL_TYPED_STRING, true),
+		gql_value_type(GQL_TYPED_BOOL, true),
+		gql_value_type(GQL_TYPED_STRING, false),
 		gql_scalar_property_type()
 	};
 
@@ -3191,8 +3193,8 @@ pg_gql_test_coalesce_types(PG_FUNCTION_ARGS pg_attribute_unused())
 				GqlValueType *flat = gql_coalesce_type(list_make3(types[i], types[j], types[k]),
 														 &prefix, &suffix);
 
-				VERIFY(flat->nullable == (types[i]->nullable && types[j]->nullable && types[k]->nullable));
-				VERIFY(!gql_type_precedence(flat, gql_type_variant(nested, flat->nullable)));
+				VERIFY(flat->nullable == (types[i]->nullable || types[j]->nullable || types[k]->nullable));
+				VERIFY(!gql_type_precedence(flat, nested));
 				VERIFY(prefix >= 0 && prefix <= 3);
 				if (pair->family == GQL_TYPED_ANY)
 					VERIFY(prefix >= 2);

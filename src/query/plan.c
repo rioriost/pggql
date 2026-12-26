@@ -50891,7 +50891,9 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 			return gql_binding_table_type(expr->compound->declared_type, false);
 		if (expr->compound->declared_type)
 			return expr->compound->declared_type;
-		reference = reference_expression_type(expr->compound, NULL, false);
+		/* A choice may mix bound parameters with MATCH references.
+		 * The evaluation row supplies the latter's nullability. */
+		reference = reference_expression_type(expr->compound, row, false);
 		if (reference)
 			return reference;
 		if (expr->compound->request_semantics && character_result(expr->compound))
