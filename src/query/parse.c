@@ -14580,9 +14580,16 @@ flag_ordering_domain(GqlParser *parser, const GqlExpr *operand, const GqlQuery *
 		result != NULL, cache, &shapes, NULL, false};
 	const GqlQuery *query = scope.query;
 
+	/* §§14.11 SR 11, 16.17 SR 1 and 20.9 SR 8 c). Each written
+	 * key sees the published type, even after implicit grouping.
+	 * MIN and MAX keep the operand type. A neighbouring COUNT
+	 * also leaves the type of a projected property unchanged. */
+	bool		implicit_alias = result && result->grouping == GQL_GROUP_IMPLICIT &&
+		is_result_alias(operand, result->projections);
+
 	if (flag_sort_family(operand, scope) == GQL_TYPED_ANY)
 		flag_feature(parser, "GA04", start);
-	else if (flag_has_initial_graph(parser, query, aggregate_input))
+	else if (flag_has_initial_graph(parser, query, aggregate_input || implicit_alias))
 	{
 		/* Record the conditional diagnostic in syntax order. Resolve
 		 * the graph only after parsing the entire statement for overrides. */

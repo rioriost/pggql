@@ -1460,6 +1460,72 @@ BEGIN
 END $flag_extrema_operands$;
 ROLLBACK;
 
+-- §§14.11 SR11, 16.17 SR1 and 20.9 SR8. Implicit grouping must
+-- preserve the domain of each published alias at both written sites.
+BEGIN;
+DO $aggregate_alias_order$
+DECLARE
+    src text;
+    quantifier text;
+    expr text;
+    extra text;
+    q text;
+    heading int[];
+    sites int[];
+    actual text[];
+    expected text[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH alias_open ANY');
+    PERFORM gql.request('CREATE GRAPH alias_closed { (:FlagProbe {word STRING(12)}) }');
+    PERFORM gql.request($gql$USE alias_open INSERT (:FlagProbe {word:'x'}), (:FlagProbe {word:'y'})$gql$);
+
+    FOREACH src IN ARRAY ARRAY['MATCH (p:FlagProbe)','MATCH (p:Absent)','OPTIONAL MATCH (p:Absent)'] LOOP
+    FOREACH quantifier IN ARRAY ARRAY['','DISTINCT '] LOOP
+    FOREACH expr IN ARRAY ARRAY['p.word','MIN(p.word)','MAX((p.word))','MIN((p).word)',
+                                 'MIN(CASE WHEN TRUE THEN p.word ELSE NULL END)',
+                                 'MIN(CAST(p.word AS STRING(12)))'] LOOP
+    FOREACH extra IN ARRAY ARRAY['',',COUNT(*) AS cnt'] LOOP
+        q := src||' RETURN '||quantifier||expr||' AS v'||extra||' ORDER BY v DESC,v ASC';
+        heading := ARRAY[strpos(q,'MATCH')];
+        sites := heading;
+        IF expr NOT LIKE '%CAST%' THEN
+            sites := ARRAY[strpos(q,'ORDER BY v')+9,strpos(q,',v ASC')+1] || heading;
+            IF expr <> 'p.word' THEN
+                sites := ARRAY[strpos(q,expr)+4] || sites;
+            END IF;
+        END IF;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,'alias_open') WHERE feature_id='GA04') = sites,q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,'alias_closed') WHERE feature_id='GA04') = heading,q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') = heading,q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,NULL::text) WHERE feature_id='GA04') = heading,q;
+
+        q := 'USE alias_open '||q;
+        IF extra = '' THEN
+            IF expr LIKE '%CAST%' THEN
+                actual := ARRAY(SELECT v FROM gql.request(q) t(v text));
+            ELSE
+                actual := ARRAY(SELECT convert_from((gql.unpack_property_scalar(v)).utf8,'UTF8')
+                                FROM gql.request(q) t(v gql.property_scalar));
+            END IF;
+        ELSE
+            IF expr LIKE '%CAST%' THEN
+                actual := ARRAY(SELECT coalesce(v,'?')||cnt FROM gql.request(q) t(v text,cnt bigint));
+            ELSE
+                actual := ARRAY(SELECT coalesce(convert_from((gql.unpack_property_scalar(v)).utf8,'UTF8'),'?')||cnt
+                                FROM gql.request(q) t(v gql.property_scalar,cnt bigint));
+            END IF;
+        END IF;
+        expected := CASE WHEN src = 'MATCH (p:Absent)' THEN ARRAY[]::text[]
+                         WHEN src LIKE 'OPTIONAL%' THEN ARRAY[CASE WHEN extra <> '' THEN '?1' END]
+                         WHEN extra = '' THEN ARRAY['y','x'] ELSE ARRAY['y1','x1'] END;
+        ASSERT actual IS NOT DISTINCT FROM expected,q;
+    END LOOP;
+    END LOOP;
+    END LOOP;
+    END LOOP;
+END $aggregate_alias_order$;
+ROLLBACK;
+
 -- §§16.17 SR1 and 20.11 SR3. Parentheses and same-kind fixed
 -- reference choices keep the open property comparison domain.
 BEGIN;

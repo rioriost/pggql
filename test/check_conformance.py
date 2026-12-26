@@ -1657,6 +1657,8 @@ class InventoryTests(unittest.TestCase):
                          "query_minimum/anonymous_sort_keys", "query_minimum/conditional_sort_keys",
                          "query_minimum/prefix_sort_keys",
                          "query_minimum/property_sort_keys"} <= set(rules["16.17:SR5"].tests.split()))
+        for key in ("16.17:SR1", "20.9:SR8"):
+            self.assertIn("query_iso_flags/aggregate_alias_order", rules[key].tests.split(), key)
         for key in ("16.17:SR5", "20.9:SR8"):
             self.assertTrue({"query_minimum/extremum_sort_keys", "query_minimum/conditional_sort_keys"}
                             <= set(rules[key].tests.split()), key)
