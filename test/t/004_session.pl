@@ -634,12 +634,17 @@ is($node->safe_psql('postgres', $owner . q{
                         'COALESCE('||p||',('||p||'*1.0))',
                         'NULLIF('||p||',(('||p||'-'||p||')*1.0))'] LOOP
                         q := 'MATCH (:One) RETURN '||fn||'('||operand||')>0 AS v';
+                        -- Both choices retain the exact selected value for comparison.
+                        ASSERT (SELECT v IS TRUE FROM gql.request(q) AS t(v boolean)),q;
+                        -- Publishing the same material value still exceeds the SQL scale limit.
+                        q := 'MATCH (:One) RETURN '||fn||'('||operand||') AS v';
                         BEGIN
-                            PERFORM FROM gql.request(q) AS t(v boolean);
-                            RAISE EXCEPTION 'expected the original numeric output path: %',q;
+                            PERFORM FROM gql.request(q) AS t(v numeric);
+                            RAISE EXCEPTION 'expected an exact output range error: %',q;
                         EXCEPTION WHEN numeric_value_out_of_range THEN
                             GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
-                            ASSERT details='Status: error: data exception - numeric value out of range',q;
+                            ASSERT SQLERRM='GQL exact arithmetic exceeds the supported result precision'
+                                AND details='Status: error: data exception - numeric value out of range',q;
                         END;
                     END LOOP;
                 END IF;

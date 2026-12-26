@@ -4287,6 +4287,67 @@ BEGIN
     END LOOP;
 END $wide_choice_conversion$;
 
+-- §19.3 GR 3 a). Compare the numerical values before rounding either
+-- one. At 1 the two exact neighbours below would both round to 1e0.
+DO $wide_comparison_peers$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter,
+        ROW('z',gql.pack_property_scalar('-0'::float8))::gql.parameter,
+        ROW('u',gql.pack_null_parameter('float8'))::gql.parameter];
+    prefix text;
+    wanted int;
+    p text;
+    item record;
+    q text;
+    detail text;
+    expr text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOREACH p IN ARRAY ARRAY['((1/3)'||repeat('*(1/3)',16)||')','($x*(1/2))'] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('(1+%1$s)<>1e0',true), ('1e0=(1-%1$s)',false),
+                ('(1+%1$s)<=1e0',false), ('1e0<=(1+%1$s)',true),
+                ('(1-%1$s)>=1e0',false), ('1e0>=(1-%1$s)',true),
+                ('(-%1$s)<$z',true), ('(%1$s-%1$s)=$z',true),
+                ('(CASE 1 WHEN 1 THEN %1$s ELSE 0 END)>$z',true),
+                ('0e0<COALESCE(%1$s,1)',true),
+                ('(CASE WHEN FALSE THEN %1$s END)>0e0',NULL),
+                ('$u=%1$s',NULL), ('%1$s<$u',NULL),
+                ('NULLIF((1+%1$s),1e0)>1e0',true),
+                ('NULLIF(1e0,(1+%1$s)) IS NULL',false),
+                ('NULLIF((%1$s-%1$s),$z) IS NULL',true),
+                ('CASE 1e0 WHEN < (1+%1$s) THEN TRUE ELSE FALSE END',true),
+                ('CASE 0 WHEN = %1$s THEN FALSE ELSE TRUE END',true),
+                ('CASE COALESCE(%1$s,0) WHEN IS NULL THEN FALSE WHEN $z, > 0 THEN TRUE ELSE FALSE END',true),
+                ('CASE NULLIF(%1$s,%1$s) WHEN IS NULL THEN TRUE WHEN 0e0 THEN FALSE ELSE FALSE END',true),
+                ('CASE NULLIF(%1$s,0) WHEN = %1$s THEN %1$s ELSE 0 END>0e0',true),
+                ('CASE NULLIF(%1$s,0) WHEN $u THEN FALSE WHEN = %1$s THEN TRUE END',true),
+                ('MIN(CASE 1 WHEN 1 THEN %1$s ELSE 0 END)>0e0',true),
+                ('MAX(%1$s)<1e0',true), ('SUM(%1$s)>$z',true)
+            ) AS t(pattern,result) LOOP
+                q := prefix||'RETURN '||format(item.pattern,p)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM item.result)=wanted
+                        FROM gql.request(q,args) t(v boolean)),q;
+            END LOOP;
+            FOREACH expr IN ARRAY ARRAY['$u>(%1$s+1/0)','NULLIF(%1$s,1e0/0e0)>0e0',
+                                        '(CASE WHEN FALSE THEN %1$s END)=(1e0/0e0)'] LOOP
+                q := prefix||'RETURN '||format(expr,p)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                BEGIN
+                    PERFORM FROM gql.request(q,args) t(v boolean);
+                    ASSERT wanted=0,q;
+                EXCEPTION WHEN division_by_zero THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                    ASSERT wanted>0 AND detail='Status: error: data exception - division by zero',q;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $wide_comparison_peers$;
+
 -- §20.7 GR 2. Equal local IDs do not make references to two graphs
 -- interchangeable. Check the declared family even when no row survives.
 DO $bound_reference_choice$

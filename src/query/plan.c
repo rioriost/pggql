@@ -30746,6 +30746,23 @@ closed_exact_comparison_operand(const GqlScalarExpr *expr, const GqlScalarSource
 		(!OidIsValid(type) && expr->kind == GQL_SCALAR_LITERAL && !expr->value.boolean_null);
 }
 
+/* §19.3 GR 3 a). Every finite binary64 value has an exact decimal
+ * expansion. Use that expansion for comparison, without rounding the
+ * other operand to binary64 or limiting its scale to SQL numeric. */
+static bool
+wide_comparison_peer(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	Oid			arg = FLOAT8OID;
+
+	return closed_exact_comparison_operand(expr, source) ||
+		(expr->kind == GQL_SCALAR_CASE_OPERAND && source &&
+		 (source->case_operand_type == BYTEAOID ||
+		  (source->case_operand_type == JSONBOID && source->case_operand_family == NUMERICOID))) ||
+		(!scalar_operand_is_open(expr, source) && scalar_is_float(expr, source) &&
+		 owned_wide_exact_helper("_float_to_exact_numeric", 1, &arg, NUMERICOID,
+								 get_extension_oid("pg_gql", false)));
+}
+
 static bool
 wide_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
@@ -30767,7 +30784,7 @@ wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source)
 	if (expr->kind == GQL_SCALAR_NULLIF)
 		return gql_numeric_descriptor(expression_descriptor(expr), &result) &&
 			closed_exact_comparison_operand(expr->left, source) &&
-			closed_exact_comparison_operand(expr->right, source) &&
+			wide_comparison_peer(expr->right, source) &&
 			wide_exact_comparison_available() &&
 			(wide_exact_value(expr->left, source) || wide_exact_value(expr->right, source));
 	/* §20.7 SR 2 and GR 2. The selector is bound separately. Only
@@ -30814,9 +30831,13 @@ unit_wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source)
 		GqlNumericDescriptor left;
 		GqlNumericDescriptor right;
 
-		return gql_numeric_descriptor(expression_descriptor(expr->left), &left) &&
-			gql_numeric_descriptor(expression_descriptor(expr->right), &right) &&
-			left.radix == 10 && right.radix == 10 && left.scale == right.scale;
+		/* §20.7 SR 1 b). A wide first operand needs no scale
+		 * agreement with the comparison-only second operand. */
+		if (!gql_numeric_descriptor(expression_descriptor(expr->left), &left) || left.radix != 10)
+			return false;
+		return left.scale > GQL_MAX_EXACT_SCALE ||
+			(gql_numeric_descriptor(expression_descriptor(expr->right), &right) &&
+			 right.radix == 10 && left.scale == right.scale);
 	}
 	return true;
 }
@@ -30825,10 +30846,18 @@ static void
 emit_wide_exact_comparison_operand(StringInfo sql, const GqlScalarExpr *expr,
 								   const GqlScalarSource *source, bool conditional)
 {
-	if (wide_exact_arithmetic(expr, source))
+	if (expr->kind == GQL_SCALAR_CASE_OPERAND && source && source->case_operand_type == BYTEAOID)
+		appendStringInfoString(sql, "simple_case.operand");
+	else if (wide_exact_arithmetic(expr, source))
 		emit_wide_exact_arithmetic(sql, expr, source, conditional);
 	else if (wide_exact_choice(expr, source))
 		emit_scalar_conditional_body(sql, expr, source, conditional, BYTEAOID, true);
+	else if (scalar_is_float(expr, source))
+	{
+		appendStringInfoString(sql, "gql._wide_exact_from_numeric(gql._float_to_exact_numeric(");
+		emit_scalar_cast(sql, expr, source, conditional, FLOAT8OID);
+		appendStringInfoString(sql, "))");
+	}
 	else
 	{
 		appendStringInfoString(sql, "gql._wide_exact_from_numeric(");
@@ -32609,10 +32638,11 @@ emit_scalar_comparison(StringInfo sql, const GqlScalarExpr *expr,
 	check_expression_comparison_types(expr, left_family, right_family);
 	if (expr->request_semantics &&
 		(wide_exact_value(left, source) || wide_exact_value(right, source) ||
+		 (left->kind == GQL_SCALAR_CASE_OPERAND && source && source->case_operand_type == BYTEAOID) ||
 		 (source && source->unit_extremum_compare == expr &&
 		  (wide_unit_exact_value(left, source) || wide_unit_exact_value(right, source)))) &&
-		closed_exact_comparison_operand(left, source) &&
-		closed_exact_comparison_operand(right, source) && wide_exact_comparison_available())
+		wide_comparison_peer(left, source) &&
+		wide_comparison_peer(right, source) && wide_exact_comparison_available())
 	{
 		appendStringInfoString(sql, "gql._wide_exact_compare(");
 		if (source && source->unit_extremum_compare == expr && wide_unit_exact_value(left, source))
@@ -33436,6 +33466,39 @@ constructor_outputs(const GqlScalarExpr *expr, bool columns)
 	return NIL;
 }
 
+/* A wide selector is private to this CASE. Every use must accept
+ * its carrier, including later WHENs and comma-separated operands. */
+static bool
+wide_selector_predicate(const GqlScalarExpr *test, const GqlScalarSource *source)
+{
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+		return wide_selector_predicate(test->left, source) &&
+			wide_selector_predicate(test->right, source);
+	if (!test->left || test->left->kind != GQL_SCALAR_CASE_OPERAND)
+		return false;
+	if (test->kind == GQL_SCALAR_IS_TEST)
+		return test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL;
+	return test->kind == GQL_SCALAR_COMPARE && wide_comparison_peer(test->right, source);
+}
+
+static bool
+wide_case_selector(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	const GqlScalarExpr *arm = expr->right;
+
+	if (!wide_exact_value(expr->left, source) || !wide_exact_comparison_available())
+		return false;
+	for (;;)
+	{
+		if (!arm || arm->kind != GQL_SCALAR_CASE || !wide_selector_predicate(arm->left, source))
+			return false;
+		if (!arm->continues_conditional)
+			return true;
+		arm = arm->otherwise;
+	}
+}
+
 static __attribute__((unused)) void
 emit_scalar_simple_case(StringInfo sql, const GqlScalarExpr *expr,
 						const GqlScalarSource *source, bool conditional, Oid type,
@@ -33474,7 +33537,10 @@ emit_scalar_simple_case(StringInfo sql, const GqlScalarExpr *expr,
 	selected.case_operand_untyped = !OidIsValid(scalar_natural_type(expr->left));
 	selected.case_operand_table = expr->request_semantics &&
 		scalar_operand_is_table(expr->left, source);
-	selected.case_operand_type = case_operand_type(expr->left, source);
+	/* BYTEAOID is reserved here for the private exact representation.
+	 * A GQL byte string selector uses the ordinary JSONB binding. */
+	selected.case_operand_type = wide_case_selector(expr, source) ?
+		BYTEAOID : case_operand_type(expr->left, source);
 	selected.case_operand_family = comparison_operand_family(expr->left, source);
 	selected.case_operand_duration = duration_family(expr->left);
 	appendStringInfoString(sql, "(SELECT ");
@@ -33482,7 +33548,13 @@ emit_scalar_simple_case(StringInfo sql, const GqlScalarExpr *expr,
 		emit_scalar_conditional_body(sql, expr->right, &selected, conditional, type, true);
 	else
 		emit_scalar_cast(sql, expr->right, &selected, conditional, type);
-	if (expr->request_semantics && selected.case_operand_type == JSONBOID)
+	if (selected.case_operand_type == BYTEAOID)
+	{
+		appendStringInfoString(sql, " FROM (SELECT ");
+		emit_wide_exact_comparison_operand(sql, expr->left, source, conditional);
+		appendStringInfoString(sql, " AS operand OFFSET 0) AS simple_case)");
+	}
+	else if (expr->request_semantics && selected.case_operand_type == JSONBOID)
 	{
 		GqlScalarSource compared = source != NULL ? *source : (GqlScalarSource) {0};
 
