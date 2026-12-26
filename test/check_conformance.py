@@ -1785,7 +1785,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(rules["4.13.3:D6"].verdict, "pass")
         self.assertIn("query_binding_tables/working_types", rules["4.13.3:D6"].tests.split())
         self.assertIn("query_minimum/shared_distinct_headings", rules["14.11:SR11"].tests.split())
-        self.assertEqual(rules["14.11:GR4"].verdict, "pass")
+        self.assertEqual(rules["22.12:GR2"].verdict, "partial")
         for key in ("14.11:GR4", "22.12:GR2"):
             for probe in ("distinct_anonymous_rows", "distinct_dynamic_rows", "distinct_reference_rows"):
                 self.assertIn("query_binding_tables/" + probe, rules[key].tests.split(), key)
@@ -1889,11 +1889,12 @@ class InventoryTests(unittest.TestCase):
         for key in ("21.2:SR67", "4.17.4.3:L1.1", "4.17.4.3:L1.2"):
             self.assertIn("query_minimum/predicate_nulls", rules[key].tests.split())
             self.assertIn("query_minimum/aggregate_nulls", rules[key].tests.split())
-        for key in ("14.10:SR4", "14.11:GR3", "14.11:GR4"):
+        for key, verdict in (("14.10:SR4", "partial"), ("14.11:GR3", "partial"),
+                             ("14.11:GR4", "pass")):
             self.assertIn("query_binding_tables/group_order_fields", rules[key].tests.split())
             self.assertIn("query_binding_tables/distinct_terminal_aggregate", rules[key].tests.split())
             self.assertIn("query_binding_tables/compound_terminal_aggregate", rules[key].tests.split())
-            self.assertEqual(rules[key].verdict, "partial")
+            self.assertEqual(rules[key].verdict, verdict, key)
         self.assertEqual(rules["4.7.1:P1"].verdict, "pass")
         for site in ("query_semantics/source_repertoire", "query_semantics/string_lengths"):
             self.assertIn(site, rules["4.7.1:P1"].tests.split())
