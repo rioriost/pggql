@@ -6891,6 +6891,7 @@ typedef struct
 	bool		has_approximate;
 	bool		needs_context;
 	bool		has_exact;
+	bool		has_open;
 } ComparisonNumericInputs;
 
 static bool
@@ -6902,8 +6903,12 @@ comparison_numeric_input(const GqlScalarExpr *expr, ComparisonNumericInputs *inp
 		 comparison_inference_source(expr)) ||
 		((is_choice(expr) || expr->kind == GQL_SCALAR_NULLIF) && only_untyped_null_inputs(expr)))
 	{
-		if (inputs->use == NUMERIC_CHOICE_FLAG && scalar_is_open_value(expr))
-			return false;
+		if (scalar_is_open_value(expr))
+		{
+			if (inputs->use == NUMERIC_CHOICE_FLAG)
+				return false;
+			inputs->has_open = true;
+		}
 		inputs->needs_context = true;
 		return true;
 	}
@@ -6922,10 +6927,10 @@ comparison_numeric_input(const GqlScalarExpr *expr, ComparisonNumericInputs *inp
 	return true;
 }
 
-/* §20.21 SR 1. A comparison requires an independent witness for
- * an approximate result when a primary is unresolved. For a choice
- * flag we can also inspect the accepted exact result with NULL-only
- * operands. This does not establish a context for those operands. */
+/* §§20.21 SR 1 and 21.2 SR 67. A fixed arithmetic result supplies
+ * the outer comparison or choice with its own declaration. An exact
+ * witness suffices when the only unresolved inputs are NULLs. An open
+ * input could still be approximate. Never infer an input scale here. */
 static bool
 numeric_inputs_sufficient(const GqlScalarExpr *expr, const ComparisonNumericInputs *inputs)
 {
@@ -6935,7 +6940,7 @@ numeric_inputs_sufficient(const GqlScalarExpr *expr, const ComparisonNumericInpu
 		return false;
 	if (inputs->has_approximate)
 		return scalar_operator_type(expr) == FLOAT8OID;
-	return inputs->use == NUMERIC_CHOICE_FLAG && inputs->has_exact &&
+	return !inputs->has_open && inputs->has_exact &&
 		scalar_operator_type(expr) == NUMERICOID;
 }
 

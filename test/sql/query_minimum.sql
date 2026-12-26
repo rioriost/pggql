@@ -5414,7 +5414,7 @@ BEGIN
     -- The implicit equality in NULLIF cannot supply an approximate
     -- result. Only an independently typed arithmetic input can.
     q := 'RETURN NULL=(NULLIF(NULL,1e0)+1) AS v';
-    ASSERT pg_temp.numeric_comparison('ctx25',q,'',0),q;
+    ASSERT pg_temp.numeric_comparison('ctx25',q,'DECIMAL(131072,0)',1),q;
     ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
     FOREACH n IN ARRAY ARRAY[254,255,256] LOOP
         FOREACH suffix IN ARRAY ARRAY[repeat('+NULL',n),repeat('*NULL',n)] LOOP
@@ -5429,6 +5429,86 @@ BEGIN
         END LOOP;
     END LOOP;
 END $approximate_context$;
+
+-- §§20.21 SR 1 and 21.2 SR 67. Check the arithmetic heading separately
+-- from the NULL on the other side of the outer comparison.
+CREATE FUNCTION pg_temp.arithmetic_heading(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_aggregate_site' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.numeric_comparison(text,text,text,integer,gql.parameter[],text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
+DO $exact_arithmetic_context$
+DECLARE
+    prefix text;
+    expr text;
+    decl text;
+    inner_decl text;
+    template text;
+    q text;
+    wanted int;
+    n int;
+    suffix text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOR expr,decl IN VALUES
+            ('1+NULL','DECIMAL(131072,0)'), ('(NULL)-1','DECIMAL(131072,0)'),
+            ('(-NULL)*1','DECIMAL(131072,0)'), ('1/(+(NULL))','DECIMAL(132072,1000)'),
+            ('-(1+NULL)','DECIMAL(131072,0)'), ('1+COALESCE(NULL,NULL)','DECIMAL(131072,0)'),
+            ('(CASE WHEN TRUE THEN (NULL) END)/1','DECIMAL(132072,1000)'),
+            ('(1/NULL)*1.0','DECIMAL(132073,1001)'), ('(1.00*NULL)/1','DECIMAL(132072,1000)'),
+            ('CAST(NULL AS INT32)+1','DECIMAL(131072,0)'), ('1e0+NULL','FLOAT64')
+        LOOP
+            q := prefix||format('RETURN (%s) AS v',expr);
+            ASSERT pg_temp.arithmetic_heading('USE ctx25 '||q,decl,true),q;
+            FOREACH template IN ARRAY ARRAY['NULL=(%s)','(%s)=(NULL)',
+                'CASE NULL WHEN = (%s) THEN TRUE ELSE FALSE END',
+                'NULLIF(NULL,(%s)) IS NULL','NULLIF((%s),NULL) IS NULL'] LOOP
+                q := prefix||format('RETURN '||template||' AS v',expr);
+                ASSERT pg_temp.numeric_comparison('ctx25',q,decl,1),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04')
+                   AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25') WHERE feature_id='GA04'),q;
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM
+                    CASE WHEN template LIKE 'CASE%' THEN false WHEN template LIKE 'NULLIF%' THEN true END)=wanted
+                    FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+        FOR expr,decl,inner_decl IN VALUES
+            ('NULLIF(NULL,1e0)+1','DECIMAL(131072,0)','FLOAT64'),
+            ('1.00*NULLIF(NULL,1.000)','DECIMAL(131074,2)','DECIMAL(131075,3)'),
+            ('1e0+NULLIF(NULL,CAST(1 AS INT32))','FLOAT64','INT32')
+        LOOP
+            q := prefix||format('RETURN (%s) AS v',expr);
+            ASSERT pg_temp.arithmetic_heading('USE ctx25 '||q,decl,true),q;
+            FOREACH template IN ARRAY ARRAY['NULL=(%s)','(%s)=(NULL)'] LOOP
+                q := prefix||format('RETURN '||template||' AS v',expr);
+                ASSERT pg_temp.numeric_comparison('ctx25',q,decl,1,'{}',inner_decl),q;
+                ASSERT (SELECT count(*)=wanted AND count(v)=0 FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+        q := prefix||'RETURN CASE NULL WHEN = (NULL+1) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v';
+        ASSERT pg_temp.numeric_comparison('ctx25',q,'DECIMAL(131072,0)',2),q;
+        q := prefix||'RETURN CASE NULL WHEN = (NULL+1) THEN TRUE WHEN = (1/NULL) THEN TRUE ELSE FALSE END AS v';
+        ASSERT pg_temp.numeric_comparison('ctx25',q,'',0),q;
+    END LOOP;
+    -- An open operand can still be approximate.
+    FOREACH expr IN ARRAY ARRAY['n.x+(1+NULL)','(n.x+1)+NULL','n.x+(1/NULL)'] LOOP
+        q := format('MATCH (n:SliceRow) RETURN NULL=(%s) AS v',expr);
+        ASSERT pg_temp.numeric_comparison('ctx25',q,'',0),q;
+    END LOOP;
+    FOREACH n IN ARRAY ARRAY[254,255,256] LOOP
+        FOREACH suffix IN ARRAY ARRAY[repeat('+NULL',n),repeat('*NULL',n)] LOOP
+            FOREACH expr IN ARRAY ARRAY['1'||suffix,'NULL'||left(suffix,-4)||'1'] LOOP
+                q := format('MATCH (:SliceRow) ORDER BY %s RETURN %s AS v',expr,expr);
+                ASSERT pg_temp.dyadic_replay(q,n>=255,'DECIMAL(131072,0)'),q;
+                q := format('RETURN (NULL)=(%s) AS v',expr);
+                ASSERT pg_temp.numeric_comparison('ctx25',q,'DECIMAL(131072,0)',1),q;
+                ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $exact_arithmetic_context$;
+DROP FUNCTION pg_temp.numeric_comparison(text,text,text,integer,gql.parameter[],text);
+DROP FUNCTION pg_temp.arithmetic_heading(text,text,boolean);
 
 -- §§5.3.2.4 and 19.4. A child must be well typed even if its
 -- projected value is discarded, no row survives or evaluation skips it.
@@ -9984,7 +10064,7 @@ BEGIN
         ('comparison_null_open','(NULL) = 3 * COALESCE(NULL,17)','DECIMAL(131072,0)',1),
         ('comparison_null_open','(NULL) = -NULLIF(17,18)','DECIMAL(131072,0)',1),
         ('comparison_null_open','(NULL) = -NULLIF(17,17)','DECIMAL(131072,0)',1),
-        ('comparison_null_open','(NULL) = (CASE WHEN TRUE THEN (NULL) END) + 1','',0),
+        ('comparison_null_open','(NULL) = (CASE WHEN TRUE THEN (NULL) END) + 1','DECIMAL(131072,0)',1),
         ('comparison_null_open',$q$COALESCE((NULL),'ant','bat') = NULL$q$,'STRING',1),
         ('comparison_null_open',$q$(NULL) = NULLIF('ant','bat')$q$,'STRING',1),
         ('comparison_null_open',$q$(NULL) = CASE WHEN TRUE THEN CAST(NULL AS STRING(12))

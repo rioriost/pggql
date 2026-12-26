@@ -13548,6 +13548,16 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 		checked += check_comparison_null_operand(right, literal, expected);
 		if (strcmp(expected, "NODE") == 0 || strcmp(expected, "EDGE") == 0)
 			checked += check_nested_nullifs(left, nested) + check_nested_nullifs(right, nested);
+		else if (PG_NARGS() == 6)
+		{
+			/* The NULLIF comparison within a dyadic operand has its own
+			 * context, independent of the outer comparison's scale. */
+			const GqlScalarExpr *arithmetic = scalar_is_arithmetic(left) ? left : right;
+
+			VERIFY(scalar_is_arithmetic(arithmetic) && arithmetic->right);
+			VERIFY(check_nested_nullifs(arithmetic->left, nested) +
+				   check_nested_nullifs(arithmetic->right, nested) == 1);
+		}
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(checked == PG_GETARG_INT32(3));
