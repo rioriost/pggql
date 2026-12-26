@@ -13211,15 +13211,34 @@ pg_gql_test_child_next_rows(PG_FUNCTION_ARGS pg_attribute_unused())
 static GqlValueType *
 test_scalar_property_domain(const char *name)
 {
+	static const struct
+	{
+		const char *name;
+		int			first;
+		int			second;
+	} domains[] = {
+		{"IV011 | DECIMAL(131072,0)", 0, -1},
+		{"IV011 | DECIMAL(131072,0) | DECIMAL(131073,1)", 0, 1},
+		{"IV011 | DECIMAL(132072,1000)", 1000, -1},
+		{"IV011 | DECIMAL(132072,1000) | DECIMAL(132073,1001)", 1000, 1001},
+		{"IV011 | DECIMAL(147454,16382)", 16382, -1},
+		{"IV011 | DECIMAL(147456,16384)", 16384, -1}
+	};
+
 	if (!strcmp(name, "IV011"))
 		return gql_scalar_property_type();
-	if (!strcmp(name, "IV011 | DECIMAL(131072,0)"))
-		return gql_union_type(list_make2(gql_scalar_property_type(),
-										 gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 0, true)));
-	if (!strcmp(name, "IV011 | DECIMAL(131072,0) | DECIMAL(131073,1)"))
-		return gql_union_type(list_make3(gql_scalar_property_type(),
-										 gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 0, true),
-										 gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 1, true)));
+	for (int i = 0; i < (int) lengthof(domains); i++)
+	{
+		List	   *members;
+
+		if (strcmp(name, domains[i].name))
+			continue;
+		members = list_make2(gql_scalar_property_type(),
+							 gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, domains[i].first, true));
+		if (domains[i].second >= 0)
+			members = lappend(members, gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, domains[i].second, true));
+		return gql_union_type(members);
+	}
 	return NULL;
 }
 

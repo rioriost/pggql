@@ -13831,29 +13831,19 @@ flag_ambient_property_operand(const GqlScalarExpr *expr, GqlSortScope scope)
 		flag_ambient_element_arms(expr->left, scope, &element) && element != 0;
 }
 
-/* A sort family cannot establish an exact scale, or even distinguish
- * a mixed numeric expression from an exact one. Keep only declarations
- * we can reconstruct without planning or evaluating the input. */
+/* A numeric sort family proves neither the scale nor whether a
+ * mixed expression has an approximate result. Use the declaration
+ * of the written expression, even in a branch that is never taken. */
 static GqlValueType *
-flag_choice_literal_type(const GqlScalarExpr *arm)
+flag_choice_static_type(const GqlScalarExpr *arm, uint32 family)
 {
-	uint32		family = case_literal_family(arm);
-
-	if (!family)
-		return NULL;
-	if (family == GQL_TYPED_DEC)
-	{
-		JsonbValue	value;
-		int			scale;
-
-		if (arm->kind != GQL_SCALAR_LITERAL)
-			arm = arm->left;
-		if (!JsonbExtractScalar(&arm->value.literal->root, &value) || value.type != jbvNumeric)
-			return NULL;
-		scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(value.val.numeric)));
-		return gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, false);
-	}
-	return gql_value_type(family, family == GQL_TYPED_NULL || arm->value.boolean_null);
+	if (gql_is_numeric_family(family))
+		return gql_flag_numeric_type(arm);
+	/* IV011 already contributes nullable BOOL and general STRING.
+	 * A known result in either family cannot enlarge that union. */
+	if (family == GQL_TYPED_BOOL || family == GQL_TYPED_STRING || family == GQL_TYPED_NULL)
+		return gql_value_type(family, true);
+	return case_literal_family(arm) ? gql_value_type(family, false) : NULL;
 }
 
 /* §20.7 SR 1,5 and §22.18 SR 2,7–9. IV011 alone already rules out
@@ -13896,7 +13886,7 @@ flag_property_choice(GqlParser *parser, GqlScalarExpr *expr,
 		{
 			has_static |= family != GQL_TYPED_NULL;
 			if (complete)
-				type = flag_choice_literal_type(arm);
+				type = flag_choice_static_type(arm, family);
 		}
 		else if ((arm->flag_property_result && scalar_direct_property_source(arm)) ||
 				 flag_ambient_property_operand(arm, scope))

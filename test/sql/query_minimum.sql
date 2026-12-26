@@ -9454,6 +9454,126 @@ BEGIN
     END LOOP;
 END $nested_property_choices$;
 
+-- §§20.7, 20.21 and 22.18–19. A computed fallback can contribute
+-- a new exact scale to IV011, or be absorbed as FLOAT64. Compare
+-- the outer diagnostics with the actual heading even on empty input.
+DO $computed_property_choices$
+DECLARE
+    src text;
+    form text;
+    sample record;
+    paired boolean;
+    q text;
+    pos int;
+    n int;
+    child int;
+    expected text[];
+    observed text[];
+    got bytea[];
+    one constant bytea := gql.property_scalar_send(gql.pack_exact_scalar(1));
+    approx constant bytea := gql.property_scalar_send(gql.pack_property_scalar(1::float8));
+    seven constant bytea := gql.property_scalar_send(gql.pack_exact_scalar(7));
+BEGIN
+    FOREACH src IN ARRAY ARRAY[
+        'MATCH (h:H) OPTIONAL MATCH (h)-[:R]->(n:N) RETURN ',
+        'MATCH (h:H) OPTIONAL MATCH (h)-[:S]->(n:N) RETURN ',
+        'MATCH (h:Absent) OPTIONAL MATCH (h)-[:R]->(n:N) RETURN '
+    ] LOOP
+        pos := length(src)+1;
+        FOREACH form IN ARRAY ARRAY[
+            'CASE WHEN TRUE THEN n.x ELSE @ END','CASE 1 WHEN 0 THEN @ ELSE n.x END',
+            'COALESCE(n.x,@)','COALESCE(@,n.x)',
+            'CASE WHEN TRUE THEN COALESCE(n.x,1) ELSE @ END'
+        ] LOOP
+            paired := strpos(form,'COALESCE(n.x,1)')>0;
+            child := pos+strpos(form,'@')-1;
+            -- Compare with IV011 in the first four forms and with
+            -- IV011 plus scale zero in the last. The last form never
+            -- executes NULLIF's comparator or the scale-one expressions.
+            FOR sample IN SELECT * FROM (VALUES
+                ('1',0),('(1)',0),('+1',0),('-(-1)',0),('1+0',0),('1*1',0),
+                ('COALESCE(1,1)',0),('NULLIF(1,2)',0),('CASE WHEN TRUE THEN 1 ELSE 2 END',0),
+                ('1e0',NULL),('1+0e0',NULL),('0e0+1',NULL),('1*1e0',NULL),
+                ('COALESCE(1,1e0)',NULL),('CASE WHEN TRUE THEN 1 ELSE 2e0 END',NULL),
+                ('1+0.0',1),('1.0*1',1),('NULLIF(1,1/0)',0),
+                ('UPPER("z")',NULL),('"z"||""',NULL),('1=1',NULL)
+            ) AS t(arg,scale) WHERE paired OR
+                (scale IS DISTINCT FROM 1 AND arg NOT IN ('NULLIF(1,1/0)','UPPER("z")','"z"||""','1=1')) LOOP
+                q := src||replace(form,'@','COALESCE(n.x,'||sample.arg||')')||' AS v';
+                expected := ARRAY['GV65@'||pos];
+                IF sample.scale IS DISTINCT FROM (CASE WHEN paired THEN 0 END) THEN
+                    expected := expected||ARRAY['GV67@'||pos];
+                END IF;
+                IF paired THEN
+                    expected := expected||ARRAY['GV65@'||strpos(q,'COALESCE'),'GV67@'||strpos(q,'COALESCE')];
+                END IF;
+                expected := expected||ARRAY['GV65@'||child,'GV67@'||child];
+                IF sample.scale=1 THEN
+                    expected := expected||ARRAY['GL04@'||(strpos(q,'.0')-1)];
+                END IF;
+                observed := ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'nested_props')
+                                  ORDER BY character_position,feature_id);
+                ASSERT observed=expected,format('%s expected %s got %s',q,expected,observed);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'nested_legacy')
+                                   WHERE feature_id='GV67' AND character_position=pos),q;
+                q := 'USE nested_props '||q;
+                ASSERT pg_temp.null_site(q,CASE
+                    WHEN sample.scale=1 THEN 'IV011 | DECIMAL(131072,0) | DECIMAL(131073,1)'
+                    WHEN paired OR sample.scale=0 THEN 'IV011 | DECIMAL(131072,0)'
+                    ELSE 'IV011' END,true),q;
+                SELECT ARRAY(SELECT gql.property_scalar_send(v) FROM gql.request(q) t(v gql.property_scalar)) INTO got;
+                ASSERT got=CASE WHEN src LIKE 'MATCH (h:Absent)%' THEN ARRAY[]::bytea[]
+                                WHEN src LIKE '%[:R]%' THEN ARRAY[seven]
+                                WHEN paired THEN ARRAY[one]
+                                WHEN form LIKE 'CASE%' THEN ARRAY[NULL::bytea]
+                                WHEN sample.scale=0 THEN ARRAY[one]
+                                ELSE ARRAY[approx] END,q;
+                IF sample.arg='NULLIF(1,1/0)' AND src LIKE '%[:S]%' THEN
+                    q := replace(q,'WHEN TRUE','WHEN FALSE');
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(v gql.property_scalar);
+                        RAISE EXCEPTION 'did not evaluate selected comparator in %',q;
+                    EXCEPTION WHEN division_by_zero THEN NULL;
+                    END;
+                END IF;
+            END LOOP;
+        END LOOP;
+        -- Replayed products keep the last quotient's scale. A later
+        -- multiplication can increase it. The order family is identical.
+        FOREACH n IN ARRAY ARRAY[0,520] LOOP
+            FOR sample IN SELECT * FROM (VALUES
+                ('1'||repeat('*1',n)||'/1',false),
+                ('1'||repeat('+1',n)||'+1/1',false),
+                ('1'||repeat('*1',n)||'/1*1.0',true)
+            ) AS t(body,extra) LOOP
+                q := src||'CASE WHEN TRUE THEN COALESCE(n.x,1/1) ELSE COALESCE(n.x,'||sample.body||') END AS v';
+                observed := ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'nested_props')
+                                  WHERE feature_id IN ('GV65','GV67') ORDER BY character_position,feature_id);
+                child := strpos(q,'COALESCE');
+                expected := ARRAY['GV65@'||pos];
+                IF sample.extra THEN expected := expected||ARRAY['GV67@'||pos]; END IF;
+                expected := expected||ARRAY['GV65@'||child,'GV67@'||child];
+                child := strpos(q,' ELSE ')+6;
+                expected := expected||ARRAY['GV65@'||child,'GV67@'||child];
+                ASSERT observed=expected,format('%s expected %s got %s',q,expected,observed);
+                ASSERT pg_temp.null_site('USE nested_props '||q,CASE WHEN sample.extra
+                    THEN 'IV011 | DECIMAL(132072,1000) | DECIMAL(132073,1001)'
+                    ELSE 'IV011 | DECIMAL(132072,1000)' END,true),q;
+            END LOOP;
+        END LOOP;
+        -- Only the middle product has the same exact declaration as
+        -- the existing member of IV011. Never materialize the product.
+        FOREACH n IN ARRAY ARRAY[16382,16383,16384] LOOP
+            q := src||'CASE WHEN TRUE THEN n.x ELSE COALESCE(n.x,1.'||repeat('0',9000)||
+                 '*1.'||repeat('0',n-9000)||') END AS v';
+            ASSERT EXISTS (SELECT FROM gql.flag(q,'nested_props')
+                           WHERE feature_id='GV67' AND character_position=pos)=(n<>16383),n;
+            ASSERT pg_temp.null_site('USE nested_props '||q,CASE WHEN n=16383 THEN 'IV011'
+                ELSE format('IV011 | DECIMAL(%s,%s)',131072+n,n) END,true),n;
+        END LOOP;
+    END LOOP;
+END $computed_property_choices$;
+
 -- In the character fixtures only these written subexpressions combine
 -- n.word. NULLIF has no static result arm. NULLIF(2,2) is unrelated.
 CREATE FUNCTION pg_temp.word_choice_flags(q text) RETURNS jsonb LANGUAGE sql AS $$

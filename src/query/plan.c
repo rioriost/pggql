@@ -7138,6 +7138,27 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		expr : NULL;
 }
 
+/* §20.7 SR 5. The flag parser has established a numeric result
+ * family, but has no bound working row. Require the same independent
+ * declaration as for a comparison peer, including captured arithmetic.
+ * Signs preserve the primary. A NULLIF result uses the request's
+ * general exact precision even though gql.flag parses without a root. */
+GqlValueType *
+gql_flag_numeric_type(const GqlScalarExpr *expr)
+{
+	const GqlScalarExpr *declared = comparison_declared_scalar(expr, true);
+	GqlValueType *type;
+
+	if (!declared)
+		return NULL;
+	type = comparison_scalar_descriptor(declared);
+	if (!type || !gql_is_numeric_family(type->family) || type->scale < 0)
+		return NULL;
+	if (declared->kind == GQL_SCALAR_NULLIF && type->family == GQL_TYPED_DEC)
+		return gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, type->scale, true);
+	return type;
+}
+
 static GqlValueType *
 comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 {
