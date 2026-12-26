@@ -3710,7 +3710,14 @@ set_group_source(GqlExpr *expr, const GqlBindings *bindings, int binding)
 static void check_fixed_property_source(const GqlQuery *query, const GqlBindings *bindings,
 										const GqlScalarExpr *scalar, bool unit);
 
-static bool only_untyped_null_inputs(const GqlScalarExpr *expr);
+static bool collect_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic);
+
+static bool
+only_untyped_null_inputs(const GqlScalarExpr *expr)
+{
+	return collect_untyped_null_inputs(expr, NULL);
+}
+
 static void check_nested_choice_null_signs(GqlScalarExpr *expr);
 static void check_scalar_operand_null_signs(GqlScalarExpr *operand);
 
@@ -7219,6 +7226,7 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 						  const GqlScalarExpr **untyped_arithmetic)
 {
 	const GqlScalarExpr *normalized;
+	const GqlScalarExpr *witness = NULL;
 	GqlValueType *peer;
 
 	check_stack_depth();
@@ -7245,13 +7253,12 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 		return test->left->kind == GQL_SCALAR_CASE_OPERAND && !test->right;
 	if (test->kind != GQL_SCALAR_COMPARE || test->left->kind != GQL_SCALAR_CASE_OPERAND)
 		return false;
-	if (scalar_comparison_null(test->right))
-		return true;
-	/* In a simple CASE the comparison's left operand is a slot.
-	 * A later WHEN may still supply the selector's declaration. */
-	if (scalar_is_arithmetic(test->right) && only_untyped_null_inputs(test->right))
+	/* A later WHEN may still supply the selector's declaration.
+	 * Discard any provisional witness from a partly typed choice. */
+	if (collect_untyped_null_inputs(test->right, &witness))
 	{
-		*untyped_arithmetic = test->right;
+		if (witness)
+			*untyped_arithmetic = witness;
 		return true;
 	}
 	peer = comparison_context_type(bindings, test->right);
@@ -7263,6 +7270,23 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 		return gql_type_precedence(*type, peer) == 0;
 	*type = peer;
 	return true;
+}
+
+/* §§20.21 SR 2 and 21.2 SR 67. Extend the direct comparison
+ * context through signs only. Neither a dyadic result nor a CAST
+ * determines the declaration of an input this way. */
+static GqlValue *
+signed_comparison_null(GqlScalarExpr *expr)
+{
+	if (!monadic_sign(expr))
+		return NULL;
+	do
+	{
+		if (!comparison_inference_source(expr))
+			return NULL;
+		expr = expr->left;
+	} while (monadic_sign(expr));
+	return scalar_comparison_null(expr);
 }
 
 static void
@@ -7278,6 +7302,8 @@ resolve_when_null(GqlScalarExpr *test, GqlValueType *type)
 	{
 		GqlValue   *literal = scalar_comparison_null(test->right);
 
+		if (!literal && gql_is_numeric_family(type->family))
+			literal = signed_comparison_null(test->right);
 		if (literal)
 			literal->comparison_null_type = type;
 	}
@@ -7310,14 +7336,15 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	}
 	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
 	{
+		const GqlScalarExpr *untyped_arithmetic = NULL;
+
 		check_nested_choice_null_signs(expr->left);
 		/* Attach the declaration to the original selector. The WHEN
 		 * placeholder remains a runtime slot. */
 		literal = scalar_comparison_null(expr->left);
-		if (literal)
+		if (collect_untyped_null_inputs(expr->left, &untyped_arithmetic))
 		{
 			bool		requires_string = false;
-			const GqlScalarExpr *untyped_arithmetic = NULL;
 
 			type = NULL;
 			for (const GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
@@ -7334,6 +7361,9 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 					check_contextless_arithmetic(untyped_arithmetic);
 				return;
 			}
+			/* An untyped choice has separate result occurrences. */
+			if (!literal)
+				return;
 			/* A string family constraint alone cannot establish a
 			 * declaration, and the ID085 BOOL would violate it. */
 			if (requires_string && (!type || type->family != GQL_TYPED_STRING))
@@ -7367,15 +7397,32 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	/* This comparison has its own context even inside a Boolean
 	 * result arm or next to an unrelated EXISTS. */
 	if (is_choice(expr->left) || is_choice(expr->right) ||
+		expr->left->kind == GQL_SCALAR_NULLIF || expr->right->kind == GQL_SCALAR_NULLIF ||
 		(scalar_is_arithmetic(expr->left) && (right || scalar_is_arithmetic(expr->right))) ||
 		(left && scalar_is_arithmetic(expr->right)))
 		check_comparison_null_signs(expr->kind == GQL_SCALAR_NULLIF ? GQL_COMPARE_EQ : expr->comparison,
 									expr->left, expr->right, NULL);
 	literal = left ? left : right;
-	if (!literal)
+	if (literal)
+	{
+		type = comparison_context_type(bindings, left ? expr->right : expr->left);
+		if (type)
+			literal->comparison_null_type = gql_type_variant(type, true);
+		return;
+	}
+	/* NULLIF's first argument also represents a distinct ELSE
+	 * occurrence. Never attach the comparison type under its sign.
+	 * A simple CASE supplies the selector only after all WHENs. */
+	if (expr->left->kind == GQL_SCALAR_CASE_OPERAND)
+		return;
+	if (expr->kind == GQL_SCALAR_COMPARE)
+		left = signed_comparison_null(expr->left);
+	right = signed_comparison_null(expr->right);
+	literal = left ? left : right;
+	if (!literal || (left && right))
 		return;
 	type = comparison_context_type(bindings, left ? expr->right : expr->left);
-	if (type)
+	if (type && gql_is_numeric_family(type->family))
 		literal->comparison_null_type = gql_type_variant(type, true);
 }
 
@@ -14869,9 +14916,11 @@ append_call_match_references(GqlQuery *query, const GqlBindings *bindings)
  * typed operand anywhere in the arithmetic tree prevents this proof.
  * A replay retains the seed and the distinct inputs (or a numeric
  * suffix). Operator order is immaterial here. A shared program can
- * substitute another expression and needs separate analysis. */
+ * substitute another expression and needs separate analysis.
+ * The optional arithmetic witness is meaningful only on success.
+ * A later typed branch invalidates any provisional witness. */
 static bool
-only_untyped_null_inputs(const GqlScalarExpr *expr)
+collect_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic)
 {
 	check_stack_depth();
 	/* §20.7 SR 1 b). Only the implicit ELSE occurrence of the first
@@ -14879,13 +14928,21 @@ only_untyped_null_inputs(const GqlScalarExpr *expr)
 	 * annotation, even inside another choice. */
 	while (expr && comparison_inference_source(expr) &&
 		   (monadic_sign(expr) || expr->kind == GQL_SCALAR_NULLIF))
+	{
+		if (arithmetic && monadic_sign(expr))
+			*arithmetic = expr;
 		expr = expr->left;
+	}
 	if (!expr)				/* Implicit ELSE NULL. */
 		return true;
 	if (!comparison_inference_source(expr))
 		return false;
 	if (scalar_is_arithmetic(expr) && expr->right && !expr->arithmetic_program_sql)
+	{
+		if (arithmetic)
+			*arithmetic = expr;
 		return only_untyped_null_inputs(expr->left) && only_untyped_null_inputs(expr->right);
+	}
 	if (is_choice(expr))
 	{
 		List	   *arms = choice_results(expr);
@@ -14893,7 +14950,7 @@ only_untyped_null_inputs(const GqlScalarExpr *expr)
 		bool		untyped = true;
 
 		foreach(cell, arms)
-			if (!only_untyped_null_inputs(lfirst(cell)))
+			if (!collect_untyped_null_inputs(lfirst(cell), arithmetic))
 			{
 				untyped = false;
 				break;
@@ -14936,23 +14993,13 @@ fixed_return_read(const GqlQuery *query, const GqlQueryPlan *plan)
 		can_stage_fixed_predicates(query);
 }
 
-/* Only an unannotated literal or a wholly untyped arithmetic tree
- * can prove that a comparison or choice has no numeric peer here. */
-static bool
-untyped_null_factor(const GqlScalarExpr *expr)
-{
-	if (scalar_is_arithmetic(expr))
-		return only_untyped_null_inputs(expr);
-	return scalar_has_comparison_null_literal(expr) && !expr->value.comparison_null_type;
-}
-
 /* §§19.3 and 22.13–22.14. Neither comparison operand supplies a
  * numeric declaration when both are untyped NULLs. */
 static void
 check_comparison_null_signs(GqlComparison comparison, GqlScalarExpr *left, GqlScalarExpr *right,
 							const GqlValue *literal)
 {
-	bool		untyped_right;
+	const GqlScalarExpr *arithmetic = NULL;
 
 	if (comparison < GQL_COMPARE_EQ || comparison > GQL_COMPARE_GE)
 		return;
@@ -14960,13 +15007,17 @@ check_comparison_null_signs(GqlComparison comparison, GqlScalarExpr *left, GqlSc
 	 * independent WHEN or implicit COALESCE null tests. */
 	check_nested_choice_null_signs(left);
 	check_nested_choice_null_signs(right);
-	untyped_right = right != NULL ? untyped_null_factor(right) :
-		comparison_null_literal(literal) && !literal->comparison_null_type;
-	if (!untyped_right || !untyped_null_factor(left))
+	/* Collect a witness through result arms on either side. A
+	 * declaration anywhere in the two results defeats this proof. */
+	if (right)
+	{
+		if (!collect_untyped_null_inputs(right, &arithmetic))
+			return;
+	}
+	else if (!comparison_null_literal(literal) || literal->comparison_null_type)
 		return;
-	check_contextless_arithmetic(left);
-	if (right != NULL)
-		check_contextless_arithmetic(right);
+	if (collect_untyped_null_inputs(left, &arithmetic) && arithmetic)
+		check_contextless_arithmetic(arithmetic);
 }
 
 static void
@@ -15101,45 +15152,14 @@ check_nested_choice_null_signs(GqlScalarExpr *expr)
 	list_free(results);
 }
 
-/* §20.7 SR 5. A nested choice can still have a typed sibling in
- * an enclosing choice. Collect a witness but defer the diagnostic
- * until all result arms have been checked, excluding predicates. */
-static bool
-untyped_choice_results(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic)
-{
-	List	   *results;
-	ListCell   *cell;
-	bool		untyped = true;
-
-	check_stack_depth();
-	if (!comparison_inference_source(expr) || expr->coalesce_removed_null)
-		return false;
-	results = choice_results(expr);
-	foreach(cell, results)
-	{
-		const GqlScalarExpr *result = lfirst(cell);
-
-		if (result == NULL)
-			continue;			/* Implicit ELSE NULL. */
-		if (is_choice(result))
-			untyped = untyped_choice_results(result, arithmetic);
-		else
-			untyped = comparison_inference_source(result) && untyped_null_factor(result);
-		if (!untyped)
-			break;
-		if (*arithmetic == NULL && scalar_is_arithmetic(result))
-			*arithmetic = result;
-	}
-	list_free(results);
-	return untyped;
-}
-
+/* §20.7 SR 5. Only diagnose the arithmetic witness when no
+ * result arm, including a sibling in an outer choice, supplies a type. */
 static void
 check_choice_result_null_signs(const GqlScalarExpr *expr)
 {
 	const GqlScalarExpr *arithmetic = NULL;
 
-	if (untyped_choice_results(expr, &arithmetic) && arithmetic != NULL)
+	if (collect_untyped_null_inputs(expr, &arithmetic) && arithmetic)
 		check_contextless_arithmetic(arithmetic);
 }
 
@@ -15150,8 +15170,7 @@ static void
 check_contextless_nullif_null_signs(GqlScalarExpr *expr)
 {
 	check_comparison_null_signs(GQL_COMPARE_EQ, expr->left, expr->right, NULL);
-	if (comparison_inference_source(expr) && scalar_is_arithmetic(expr->left))
-		check_contextless_arithmetic(expr->left);
+	check_choice_result_null_signs(expr);
 }
 
 /* Neither fixed input ordering nor a direct unit aggregate supplies

@@ -3968,6 +3968,72 @@ BEGIN
     END LOOP;
 END $slice_context$;
 
+-- A direct numeric comparison can supply a declaration through signs.
+-- It does not change a CAST or a parameter's own declared type.
+CREATE FUNCTION pg_temp.signed_comparison(text,text,boolean,integer) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_signed_comparison' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.signed_comparison(text,text,boolean,integer,gql.parameter[]) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_signed_comparison' LANGUAGE C STRICT;
+DO $signed_comparisons$
+DECLARE
+    prefix text;
+    item record;
+    arg record;
+    args gql.parameter[];
+    q text;
+    wanted int;
+    features text[];
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOR item IN SELECT * FROM (VALUES
+            ('(-NULL)=1e0','FLOAT64',true,1),
+            ('CHAR_LENGTH(''x'') < -((NULL))','INT32',false,1),
+            ('+(-(NULL)) = 1.2300','DECIMAL(131076,4)',true,2),
+            ('(1/2) >= +NULL','DECIMAL(132072,1000)',false,1),
+            ('-NULL = NULLIF(1e0,1e0)','FLOAT64',true,1),
+            ('COALESCE(NULL,1/2) = -(+NULL)','DECIMAL(132072,1000)',false,2),
+            ('1e0 = -CAST(NULL AS INT32)','INT32',false,1),
+            ('-CAST(NULL AS DECIMAL(9,4)) = 1e0','DECIMAL(9,4)',true,1),
+            ('NULLIF(1e0,-NULL)','FLOAT64',false,1),
+            ('CASE 1e0 WHEN = -(+NULL) THEN TRUE ELSE FALSE END','FLOAT64',false,2)
+        ) cases(e,decl,lhs,signs) LOOP
+            q := prefix||'RETURN '||item.e||' AS v';
+            features := CASE WHEN item.e LIKE '%1.2300%' THEN ARRAY['GL04']
+                             WHEN item.e LIKE '%INT32%' THEN ARRAY['GA05','GV07']
+                             WHEN item.e LIKE '%CAST%' THEN ARRAY['GA05','GV17','GV09']
+                             ELSE ARRAY[]::text[] END;
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=features
+                AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=features,q;
+            ASSERT pg_temp.signed_comparison(q,item.decl,item.lhs,item.signs),q;
+            IF item.e LIKE 'NULLIF%' THEN
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v=1)=wanted
+                        FROM gql.request(q) t(v float8)),q;
+            ELSIF item.e LIKE 'CASE%' THEN
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS FALSE)=wanted
+                        FROM gql.request(q) t(v boolean)),q;
+            ELSE
+                ASSERT (SELECT count(*)=wanted AND count(v)=0 FROM gql.request(q) t(v boolean)),q;
+            END IF;
+        END LOOP;
+        FOR arg IN SELECT * FROM (VALUES
+            (gql.pack_null_parameter('int4'),'INT32'),
+            (gql.pack_null_parameter('numeric',4),'DECIMAL(131076,4)'),
+            (gql.pack_null_parameter('float8'),'FLOAT64')
+        ) params(p,decl) LOOP
+            args := ARRAY[ROW('p',arg.p)::gql.parameter];
+            FOREACH q IN ARRAY ARRAY[prefix||'RETURN -NULL = $p AS v',
+                                     prefix||'RETURN -$p = 1e0 AS v'] LOOP
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.signed_comparison(q,arg.decl,true,1,args),q;
+                ASSERT (SELECT count(*)=wanted AND count(v)=0 FROM gql.request(q,args) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $signed_comparisons$;
+DROP FUNCTION pg_temp.signed_comparison(text,text,boolean,integer);
+DROP FUNCTION pg_temp.signed_comparison(text,text,boolean,integer,gql.parameter[]);
+
 -- §20.21 SR 1–3. Result precision and scale cannot choose an operand
 -- type for a pair of NULLs. Inspect the whole expression at each site.
 CREATE FUNCTION pg_temp.dyadic_replay(text,boolean) RETURNS boolean
@@ -4101,6 +4167,76 @@ CREATE FUNCTION pg_temp.numeric_comparison(text,text,text,integer) RETURNS boole
 AS '$libdir/pg_gql','pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
 CREATE FUNCTION pg_temp.dyadic_replay(text,boolean,text) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_dyadic_replay' LANGUAGE C STRICT;
+
+-- The comparison and ELSE occurrences of NULLIF have separate
+-- contexts. Inspect all result arms, including compacted choices,
+-- before deciding that the arithmetic has no numeric input.
+DO $untyped_comparisons$
+DECLARE
+    prefix text;
+    e text;
+    q text;
+    detail text;
+    wanted int;
+    many text := repeat('NULL,',520);
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOREACH e IN ARRAY ARRAY[
+            '(-NULL) = NULLIF(NULL,1)',
+            'COALESCE(NULL,NULL) < +(-(NULL))',
+            'NULLIF(COALESCE(NULL,NULL),1) <> (NULL+NULL)',
+            'CASE WHEN TRUE THEN (NULL) END = -(NULLIF(NULL,1))',
+            'NULL = CASE WHEN TRUE THEN -NULL ELSE NULL END',
+            'COALESCE(NULL,-NULL) = NULL',
+            'CASE WHEN TRUE THEN TRUE ELSE (-NULL) = NULLIF(NULL,1) END',
+            'CASE WHEN COALESCE(NULL,NULL) = -NULL THEN TRUE ELSE FALSE END',
+            'TRUE OR (COALESCE(NULL,-NULL) = NULLIF(NULL,1))',
+            'NULLIF(CASE WHEN TRUE THEN -NULL ELSE NULL END,1e0) IS NULL',
+            'NULLIF(COALESCE(NULL,-NULL),1) IS NULL',
+            'NULLIF(NULLIF(NULL,1),-NULL) IS NULL',
+            'CASE NULLIF(NULL,1) WHEN = -NULL THEN TRUE ELSE FALSE END',
+            'CASE NULL WHEN = COALESCE(NULL,-NULL) THEN TRUE WHEN = NULLIF(NULL,1) THEN FALSE END',
+            'CASE NULL WHEN = NULLIF(NULL,1) THEN TRUE WHEN = -(NULL) THEN FALSE END',
+            'COALESCE('||many||'NULL) = (+NULL)',
+            'COALESCE('||many||'-NULL) IS NULL',
+            'COALESCE('||many||'-NULL,1) IS NULL'
+        ] LOOP
+            q := prefix||'RETURN '||e||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted untyped comparison arithmetic in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM='GQL arithmetic requires numeric operands'
+                    AND detail='Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+        FOREACH e IN ARRAY ARRAY[
+            '(-NULL) = NULLIF(1,1)',
+            'CASE WHEN TRUE THEN NULLIF(NULL,1) ELSE 1 END = -NULL',
+            'COALESCE(NULL,-NULL) = 1',
+            '(1/2) = CASE WHEN TRUE THEN -NULL ELSE NULL END',
+            'NULLIF(1,COALESCE(NULL,-NULL)) IS NULL',
+            'COALESCE(1,'||many||'-NULL) IS NULL',
+            'CASE NULL WHEN = -NULL THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END'
+        ] LOOP
+            q := prefix||'RETURN '||e||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE
+                    CASE WHEN e LIKE '%IS NULL' OR e LIKE 'CASE NULL WHEN%' THEN v IS FALSE ELSE v IS NULL END)=wanted
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+        FOREACH e IN ARRAY ARRAY['COALESCE(NULL,NULL)','NULLIF(NULL,1)'] LOOP
+            q := prefix||'RETURN CASE NULL WHEN = '||e||' THEN TRUE ELSE FALSE END AS v';
+            ASSERT pg_temp.numeric_comparison('ctx25',q,'BOOLEAN',1),q;
+            q := prefix||'RETURN CASE NULL WHEN = '||e||' THEN TRUE WHEN 1e0 THEN TRUE ELSE FALSE END AS v';
+            ASSERT pg_temp.numeric_comparison('ctx25',q,'FLOAT64',1),q;
+        END LOOP;
+    END LOOP;
+END $untyped_comparisons$;
+
 DO $approximate_context$
 DECLARE
     prefix text;

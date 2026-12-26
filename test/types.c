@@ -10939,6 +10939,74 @@ pg_gql_test_signed_factor(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+static GqlQuery *
+comparison_site_query(const char *graph, const char *source, ArrayType *arguments)
+{
+	GqlGraphRef working;
+	GqlRootInput root = gql_root_input();
+	HTAB	   *parameters;
+	GqlQuery   *query;
+
+	if (!arguments)
+		return fixed_result_query(graph, source);
+	working = gql_validate_query_graph(graph, false, GetSessionUserId());
+	parameters = gql_read_bound_parameters(arguments, true);
+	query = gql_parse_query(source, NULL, parameters, &root);
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	check_linear_sites(query);
+	return query;
+}
+
+/* Observe the signed operand and its actual primary. A comparison
+ * result alone cannot distinguish a NULL of the wrong numeric type. */
+PG_FUNCTION_INFO_V1(pg_gql_test_signed_comparison);
+
+Datum
+pg_gql_test_signed_comparison(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *expected = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		left = PG_GETARG_BOOL(2);
+	int			signs = PG_GETARG_INT32(3);
+	GqlQuery   *query;
+	GqlScalarExpr *test;
+	GqlScalarExpr *operand;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, PG_NARGS() == 5 ? PG_GETARG_ARRAYTYPE_P(4) : NULL);
+	VERIFY(list_length(query->projections) == 1);
+	test = ((GqlExpr *) linitial(query->projections))->compound;
+	VERIFY(test);
+	if (test->kind == GQL_SCALAR_SIMPLE_CASE)
+	{
+		VERIFY(test->right && test->right->kind == GQL_SCALAR_CASE);
+		test = test->right->left;
+		VERIFY(test && test->left && test->left->kind == GQL_SCALAR_CASE_OPERAND);
+	}
+	VERIFY(test->kind == GQL_SCALAR_COMPARE || test->kind == GQL_SCALAR_NULLIF);
+	operand = left ? test->left : test->right;
+	VERIFY(signs > 0);
+	for (int i = 0; i < signs; i++)
+	{
+		VERIFY(operand && operand->left && !operand->right && !operand->arithmetic_steps);
+		VERIFY(operand->kind == GQL_SCALAR_ADD || operand->kind == GQL_SCALAR_SUBTRACT);
+		numeric_site_type(operand, expected, true);
+		operand = operand->left;
+	}
+	numeric_site_type(operand, expected, true);
+	if (operand->kind == GQL_SCALAR_CAST)
+	{
+		VERIFY(operand->explicit_cast && untyped_null_literal(operand->left));
+		VERIFY(!operand->left->value.comparison_null_type);
+	}
+	else if (operand->value.bound_parameter)
+		VERIFY(operand->value.bound_isnull && !operand->value.comparison_null_type);
+	else
+		VERIFY(untyped_null_literal(operand) && operand->value.comparison_null_type);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_numeric_sites);
 
 Datum
@@ -12973,20 +13041,9 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 	int			checked;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
-	if (PG_NARGS() == 5)
-	{
-		GqlGraphRef working = gql_validate_query_graph(text_to_cstring(PG_GETARG_TEXT_PP(0)), false,
-													   GetSessionUserId());
-		GqlRootInput root = gql_root_input();
-		HTAB	   *parameters = gql_read_bound_parameters(PG_GETARG_ARRAYTYPE_P(4), true);
-
-		query = gql_parse_query(text_to_cstring(PG_GETARG_TEXT_PP(1)), NULL, parameters, &root);
-		VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
-		check_linear_sites(query);
-	}
-	else
-		query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
-								   text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	query = comparison_site_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
+								  text_to_cstring(PG_GETARG_TEXT_PP(1)),
+								  PG_NARGS() == 5 ? PG_GETARG_ARRAYTYPE_P(4) : NULL);
 	/* Explicit EXISTS projections expose the same comparison sites in their
 	 * nested predicates and RETURN expressions as the outer query does. */
 	while (query->projections != NIL)
