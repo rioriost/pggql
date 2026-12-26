@@ -2021,7 +2021,7 @@ BEGIN
         $q$RETURN TRIM('x' FROM 'xa\u0000bx') AS s NEXT RETURN CHAR_LENGTH(s)=3 AS ok$q$,
         $q$RETURN RIGHT('a\u0000b',2) AS s NEXT RETURN CHAR_LENGTH(s)=2 AS ok$q$,
         $q$RETURN 'a'||'\u0000b' AS s NEXT RETURN CHAR_LENGTH(s)=3 AS ok$q$,
-        $q$RETURN LEFT('xy',NULL) IS NULL AND TRIM(NULL FROM 'ab') IS NULL AS ok$q$,
+        $q$RETURN LEFT('xy',NULLIF(1,1)) IS NULL AND TRIM(NULL FROM 'ab') IS NULL AS ok$q$,
         $q$RETURN NORMALIZE(NULL,NFC) IS NULL AND LOWER(NULL) IS NULL AS ok$q$
     ] LOOP
         ASSERT (SELECT ok FROM gql.request(q) t(ok boolean)),q;
@@ -3709,6 +3709,79 @@ BEGIN
         END LOOP;
     END LOOP;
 END $slice_lengths$;
+
+-- §§20.21, 20.24 and 21.2 SR 67. A length requires a number but
+-- does not choose a concrete numeric type for a NULL literal.
+CREATE FUNCTION pg_temp.check_slice_context() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_slice_context' LANGUAGE C;
+DO $slice_context$
+DECLARE
+    label text;
+    op text;
+    len text;
+    expr text;
+    q text;
+    detail text;
+    flags text[];
+    wanted int;
+BEGIN
+    ASSERT pg_temp.check_slice_context();
+    FOREACH label IN ARRAY ARRAY['SliceRow','SliceEmpty'] LOOP
+        wanted := CASE WHEN label='SliceRow' THEN 2 ELSE 0 END;
+        FOREACH op IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
+            FOREACH len IN ARRAY ARRAY[
+                'NULLIF(1,1)','CHAR_LENGTH(NULL)','+NULL+1','1 + -NULL','+CAST(NULL AS INT32)',
+                'CASE WHEN TRUE THEN NULL ELSE 1 END','CASE WHEN TRUE THEN NULLIF(NULL,1) ELSE 1 END'
+            ] LOOP
+                expr := format('%s(NULLIF(''ab'',''cd''),%s)',op,len);
+                q := format('MATCH (:%s) ORDER BY %s RETURN %s AS v',label,expr,expr);
+                flags := CASE WHEN len LIKE '+CAST%' THEN ARRAY['GA05','GV07','GA05','GV07']
+                              ELSE ARRAY[]::text[] END;
+                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags
+                    AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+                ASSERT (SELECT count(*)=wanted AND count(v)=0 FROM gql.request(q) t(v text)),q;
+            END LOOP;
+            FOREACH len IN ARRAY ARRAY['NULL','(NULL)','+NULL','-(NULL)','+((NULL))','-(-NULL)',
+                                       'COALESCE(NULL,NULL)','NULLIF(NULL,1)','CAST(NULL AS BOOL)',
+                                       'CASE WHEN TRUE THEN +NULL ELSE NULL END','COALESCE(+NULL,NULL)',
+                                       'CASE WHEN TRUE THEN NULLIF(NULL,1) ELSE NULL END',
+                                       'COALESCE(NULLIF(NULL,1),NULL)','NULLIF(+NULL,1)'] LOOP
+                expr := format('%s(''ab'',%s)',op,len);
+                flags := CASE WHEN len LIKE 'CAST%' THEN ARRAY['GA05'] ELSE ARRAY[]::text[] END;
+                FOREACH q IN ARRAY ARRAY[
+                    format('MATCH (:%s) ORDER BY %s RETURN ''ok'' AS v',label,expr),
+                    format('MATCH (:%s) RETURN %s AS v',label,expr)
+                ] LOOP
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags
+                        AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(v text);
+                        RAISE EXCEPTION 'accepted a nonnumeric length in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT SQLERRM = 'GQL LEFT and RIGHT require a numeric length'
+                            AND detail = 'Status: error: syntax error or access rule violation',q;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    -- Unreached results and the optional byte-string form share the length grammar.
+    FOREACH q IN ARRAY ARRAY[
+        $q$RETURN CASE WHEN FALSE THEN LEFT('ab',NULL) ELSE 'ok' END AS v$q$,
+        $q$RETURN CASE WHEN RIGHT('xy',-(NULL)) IS NULL THEN 'y' ELSE 'n' END AS v$q$,
+        $q$RETURN CASE WHEN LEFT(X'AA',NULL) IS NULL THEN 'y' ELSE 'n' END AS v$q$
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v text);
+            RAISE EXCEPTION 'accepted a nonnumeric length in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLERRM = 'GQL LEFT and RIGHT require a numeric length'
+                AND detail = 'Status: error: syntax error or access rule violation',q;
+        END;
+    END LOOP;
+END $slice_context$;
 ROLLBACK;
 
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
@@ -7670,7 +7743,7 @@ BEGIN
     -- §20.24. The length affects the value while the string source
     -- determines the comparison domain.
     FOR fixture IN SELECT * FROM (VALUES
-        ($q$LEFT('bird',2)$q$),($q$LEFT('bird',NULL)$q$),($q$RIGHT('bird',NULLIF(2,2))$q$),
+        ($q$LEFT('bird',2)$q$),($q$LEFT('bird',NULLIF(1,1))$q$),($q$RIGHT('bird',NULLIF(2,2))$q$),
         ($q$UPPER(LEFT('bird',2))$q$),($q$LOWER('ANT')$q$),($q$TRIM(' ant ')$q$),
         ($q$NORMALIZE('café',NFD)$q$)
     ) cases(peer) LOOP
@@ -7693,7 +7766,7 @@ BEGIN
         ('MATCH (n:Probe) ',            'UPPER(n.word)',1),
         ('MATCH (n:Probe) ',            'LOWER((n).word)',1),
         ('MATCH (n:Probe) ',            'LEFT((n.word),2)',1),
-        ('MATCH (n:Probe) ',            'RIGHT(n.word,NULL)',1),
+        ('MATCH (n:Probe) ',            'RIGHT(n.word,NULLIF(1,1))',1),
         ('MATCH (n:Probe) ',            'TRIM(n.word)',1),
         ('MATCH (n:Probe) ',            'NORMALIZE(n.word,NFD)',1),
         ('MATCH (n:Probe) ',            'LEFT(UPPER(n.word),2)',1),

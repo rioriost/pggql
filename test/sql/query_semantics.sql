@@ -1217,7 +1217,7 @@ BEGIN
     ASSERT (SELECT ok FROM gql.request($q$RETURN
         LEFT('\u0000猫🙂',2)='\u0000猫' AND RIGHT('🙂猫\u0000',2)='猫\u0000'
         AND LEFT('',2)='' AND RIGHT('',0)='' AND LEFT(NULL,-1) IS NULL
-        AND RIGHT('a',NULL) IS NULL AND RIGHT('\u0000',NULL) IS NULL AS ok$q$) AS t(ok boolean));
+        AND RIGHT('a',NULLIF(1,1)) IS NULL AND RIGHT('\u0000',NULLIF(1,1)) IS NULL AS ok$q$) AS t(ok boolean));
     FOR stmt IN VALUES ($q$LEFT('',-0.01)$q$),($q$RIGHT('猫',-1)$q$),
         ($q$RIGHT('\u0000猫',-1e-8)$q$),($q$RIGHT('ab',0-1)$q$)
     LOOP
@@ -1432,8 +1432,8 @@ BEGIN
             FROM gql.request(stmt) AS t(l bytea, r bytea)), stmt;
     END LOOP;
     ASSERT (SELECT a IS NULL AND b IS NULL AND c IS NULL AND d = ''::bytea
-        FROM gql.request($q$RETURN LEFT(X'AA',NULL) AS a, RIGHT(CAST(NULL AS BINARY),-1) AS b,
-            LEFT(CAST(NULL AS BYTES(3)),NULL) AS c, RIGHT(X'',2) AS d$q$)
+        FROM gql.request($q$RETURN LEFT(X'AA',NULLIF(1,1)) AS a, RIGHT(CAST(NULL AS BINARY),-1) AS b,
+            LEFT(CAST(NULL AS BYTES(3)),NULLIF(1,1)) AS c, RIGHT(X'',2) AS d$q$)
         AS t(a bytea,b bytea,c bytea,d bytea));
     ASSERT (SELECT ok FROM gql.request($q$RETURN
         LEFT(X'00FF',1) = X'00' AND RIGHT(X'00FF',1) IS TYPED BINARY

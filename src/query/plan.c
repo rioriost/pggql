@@ -3438,10 +3438,8 @@ check_arithmetic_operand(const GqlScalarExpr *operand)
 }
 
 static void
-check_string_slice_length(const GqlScalarExpr *operand)
+check_string_slice_length(const GqlScalarExpr *operand, Oid family)
 {
-	Oid			family = scalar_builtin_family(operand);
-
 	if (OidIsValid(family) && family != NUMERICOID)
 		ereport(ERROR,
 				(errcode(scalar_type_sqlstate(operand)),
@@ -3708,6 +3706,8 @@ set_group_source(GqlExpr *expr, const GqlBindings *bindings, int binding)
 static void check_fixed_property_source(const GqlQuery *query, const GqlBindings *bindings,
 										const GqlScalarExpr *scalar, bool unit);
 
+static bool contextless_length_null(const GqlScalarExpr *length);
+
 static void
 resolve_string_family(GqlScalarExpr *scalar)
 {
@@ -3745,6 +3745,11 @@ resolve_string_family(GqlScalarExpr *scalar)
 	else if (scalar->kind == GQL_SCALAR_BYTE_LENGTH ||
 			 ((scalar->kind == GQL_SCALAR_LEFT || scalar->kind == GQL_SCALAR_RIGHT) && left == BYTEAOID))
 		bytes = true;
+	/* Character and byte slices share <string length>. Resolve a
+	 * contextless NULL even in an unreached arm or an empty input. */
+	if ((scalar->kind == GQL_SCALAR_LEFT || scalar->kind == GQL_SCALAR_RIGHT) &&
+		contextless_length_null(scalar->right))
+		check_string_slice_length(scalar->right, GQL_DEFAULT_NULL_OID);
 	if (bytes)
 	{
 		if ((OidIsValid(left) && left != BYTEAOID) || (OidIsValid(right) && right != BYTEAOID))
@@ -15446,6 +15451,41 @@ default_contextless_result_nulls(GqlScalarExpr *expr, bool apply)
 	return default_contextless_result_nulls(searched ? expr->otherwise : expr->right, apply);
 }
 
+/* §§20.21, 20.24 and 21.2 SR 67. Neither the numeric requirement
+ * nor a sign fixes a particular numeric type. Stop at a typed boundary
+ * or a dyadic operator, which can supply its own context. */
+static bool
+contextless_length_null(const GqlScalarExpr *length)
+{
+	check_stack_depth();
+	/* §20.7 SR 1 b). Only the implicit ELSE occurrence of the first
+	 * argument contributes to a NULLIF result. Ignore its comparison
+	 * annotation, even inside another choice. */
+	while (length && comparison_inference_source(length) &&
+		   (monadic_sign(length) || length->kind == GQL_SCALAR_NULLIF))
+		length = length->left;
+	if (!length)				/* Implicit ELSE NULL. */
+		return true;
+	if (!comparison_inference_source(length))
+		return false;
+	if (is_choice(length))
+	{
+		List	   *arms = choice_results(length);
+		ListCell   *cell;
+		bool		untyped = true;
+
+		foreach(cell, arms)
+			if (!contextless_length_null(lfirst(cell)))
+			{
+				untyped = false;
+				break;
+			}
+		list_free(arms);
+		return untyped;
+	}
+	return scalar_has_comparison_null_literal(length);
+}
+
 static void
 default_input_sort_null(GqlExpr *expr)
 {
@@ -17289,7 +17329,7 @@ boolean_program_value(const GqlScalarExpr *expr, const GqlQueryPlan *plan,
 	if (boolean_program_string_slice(expr))
 	{
 		check_string_operand(expr->left, scalar_builtin_family(expr->left));
-		check_string_slice_length(expr->right);
+		check_string_slice_length(expr->right, scalar_builtin_family(expr->right));
 		return boolean_program_operator_input(expr->left, plan, last_binding, TEXTOID) &&
 			boolean_program_operator_input(expr->right, plan, last_binding, NUMERICOID);
 	}
@@ -31425,7 +31465,7 @@ static void
 emit_string_slice_length(StringInfo sql, const GqlScalarExpr *expr,
 						 const GqlScalarSource *source, bool conditional)
 {
-	check_string_slice_length(expr);
+	check_string_slice_length(expr, scalar_builtin_family(expr));
 	emit_required_scalar(sql, expr, source, conditional, NUMERICOID);
 }
 

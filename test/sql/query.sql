@@ -6591,12 +6591,12 @@ BEGIN
             CASE WHEN FALSE THEN RIGHT('x', -1) ELSE 'ok' END AS skipped$gql$)
         AS t(missing text, skipped text)), 'NULL propagation and skipped branches keep their existing results';
     FOR source IN VALUES
-        ($gql$RETURN CHAR_LENGTH(LEFT(CASE WHEN 1 / 0 = 0 THEN 'a' ELSE 'b' END, NULL)) AS n$gql$),
-        ($gql$RETURN CHAR_LENGTH(RIGHT(CASE WHEN 1 / 0 = 0 THEN '\u0000a' ELSE '\u0000b' END, NULL)) AS n$gql$),
+        ($gql$RETURN CHAR_LENGTH(LEFT(CASE WHEN 1 / 0 = 0 THEN 'a' ELSE 'b' END, NULLIF(1,1))) AS n$gql$),
+        ($gql$RETURN CHAR_LENGTH(RIGHT(CASE WHEN 1 / 0 = 0 THEN '\u0000a' ELSE '\u0000b' END, NULLIF(1,1))) AS n$gql$),
         ($gql$RETURN CHAR_LENGTH(LEFT(NULL, CASE WHEN 1 / 0 = 0 THEN 1 ELSE 2 END)) AS n$gql$),
         ($gql$
             RETURN CHAR_LENGTH(CASE
-                WHEN EXISTS { RETURN RIGHT(CASE WHEN 1 / 0 = 0 THEN 'a' ELSE 'b' END, NULL) AS t LIMIT 0 }
+                WHEN EXISTS { RETURN RIGHT(CASE WHEN 1 / 0 = 0 THEN 'a' ELSE 'b' END, NULLIF(1,1)) AS t LIMIT 0 }
                 THEN 'yes' ELSE 'no' END) AS n
         $gql$)
     LOOP

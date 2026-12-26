@@ -56,6 +56,12 @@ outer,inner,direction,absent,block,review
 559,561,input,-,query_minimum/string_sites,The fold inherits the sort unit or the ordered RETURN input
 559,561,output,or ot,query_minimum/string_sites,The fold supplies the STRING declaration and neither working output
 561,553,input,-,query_minimum/string_sites,The fold argument inherits the sort unit or the ordered RETURN input
+559,560,input,-,query_minimum/slice_context,The substring receives the sort unit or ordered RETURN input
+559,560,output,or ot,query_minimum/slice_context,The character function inherits the substring declaration and neither working output
+560,553,input,-,query_minimum/slice_context,The character source receives the substring input
+560,571,input,-,query_minimum/slice_context,The length receives the same input as the character source
+571,523,input,-,query_minimum/slice_context,The numeric expression receives the length input
+571,523,output,or ot,query_minimum/slice_context,The length inherits the numeric declaration and neither working output
 29,34,output,or ot,query_minimum/statement_sites,Only the omitted result type of the catalog body reaches the catalog specification
 28,29,output,or ot,query_minimum/statement_sites,The procedure retains the empty type without exposing statement working sites
 33,34,output,or ot,query_minimum/statement_sites,An empty ordered query still passes its table type to the query specification

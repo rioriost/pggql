@@ -6636,7 +6636,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 		q = working_query(psprintf("USE ctx25 MATCH (n:N) RETURN %s AS v", fixture_value(transforms[i], "n.s")));
 		checked_result_field(q, "v", GQL_TYPED_STRING, true, -1);
 	}
-	q = working_query("RETURN LEFT('ab',NULL) AS a,TRIM(NULL FROM 'a') AS b,'a'||NULL AS c");
+	q = working_query("RETURN LEFT('ab',NULLIF(1,1)) AS a,TRIM(NULL FROM 'a') AS b,'a'||NULL AS c");
 	checked_result_field(q, "a", GQL_TYPED_STRING, true, -1);
 	checked_result_field(q, "b", GQL_TYPED_STRING, true, -1);
 	checked_result_field(q, "c", GQL_TYPED_STRING, true, -1);
@@ -10676,6 +10676,100 @@ checked_string_operand(GqlScalarExpr *scalar, bool nullable)
 	VERIFY(type && type->family == GQL_TYPED_STRING && type->nullable == nullable);
 	VERIFY(gql_simple_descriptor(type, &bounds) && bounds.minimum == 0 && bounds.maximum == 131072);
 	return type;
+}
+
+/* §§4.8.1 and 20.24. Check the two children independently. A NULL
+ * string result alone cannot distinguish INT32 from an untyped length. */
+static void
+check_slice_sites(const char *source, const char *expected, bool named)
+{
+	GqlQuery   *q;
+	const GqlPageSites *site;
+	GqlReturnItemSites projection;
+	const GqlExpr *item;
+	const GqlValueType *field;
+
+	q = fixed_result_query("ctx25", source);
+	VERIFY(list_length(q->input_page.order_by) == 1 && list_length(q->projections) == 1);
+	site = check_bound_page(&q->input_page, q->input_page.order_by, named, 0, false);
+	item = linitial(q->projections);
+	projection = gql_ungrouped_item(q->sites, item);
+	field = gql_closed_field_type(checked_return_row(q), "v");
+	VERIFY(field && projection.declared->ordered && projection.declared->table == site->input.table);
+	VERIFY(gql_unit_child_input(&site->key));
+	for (int i = 0; i < 2; i++)
+	{
+		const GqlExpr *expr = i ? item : ((GqlOrderKey *) linitial(q->input_page.order_by))->expr;
+		const GqlScalarExpr *slice = expr->compound;
+		const GqlWorkingTypes *row = i ? projection.row : &site->key;
+		const GqlValueType *actual = gql_projection_site_type(expr, row->record, true);
+		GqlStatementTypes function = {.input = i ? *projection.declared : site->key};
+		GqlStatementTypes substring = {0};
+		GqlStatementTypes string = {0};
+		GqlStatementTypes length = {0};
+		GqlStatementTypes number = {0};
+		GqlExpr		child = {.kind = GQL_EXPR_COMPOUND};
+		GqlNumericDescriptor numeric;
+
+		VERIFY(slice && (slice->kind == GQL_SCALAR_LEFT || slice->kind == GQL_SCALAR_RIGHT));
+		VERIFY(slice->left && slice->right);
+		gql_default_input(&function, &substring);
+		gql_default_input(&substring, &string);
+		gql_default_input(&substring, &length);
+		gql_default_input(&length, &number);
+		VERIFY(gql_same_working_sites(&function.input, &substring.input));
+		VERIFY(gql_same_working_sites(&function.input, &string.input));
+		VERIFY(gql_same_working_sites(&function.input, &length.input));
+		VERIFY(gql_same_working_sites(&function.input, &number.input));
+		child.compound = slice->right;
+		number.result = gql_projection_site_type(&child, NULL, false);
+		VERIFY(number.result && gql_numeric_descriptor(number.result, &numeric));
+		VERIFY(numeric.nullable && !strcmp(numeric.preferred, expected));
+		gql_default_output(&length, &number, true);
+		VERIFY(length.result == number.result && !length.output.record && !length.output.table);
+		/* SR 1 explicitly determines the substring result. Use a
+		 * nullable source so GR 1 c cannot obscure the comparison. */
+		string.result = checked_string_operand(slice->left, true);
+		substring.result = checked_string_operand(expr->compound, true);
+		VERIFY(!gql_type_precedence(string.result, substring.result));
+		gql_default_output(&function, &substring, true);
+		VERIFY(function.result == substring.result && !function.output.record && !function.output.table);
+		VERIFY(actual && !gql_type_precedence(actual, function.result));
+		VERIFY(!gql_type_precedence(actual, field));
+	}
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_slice_context);
+
+Datum
+pg_gql_test_slice_context(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	static const char *const roots[] = {":SliceRow", ":SliceEmpty", "n:SliceRow", "n:SliceEmpty"};
+	static const struct
+	{
+		const char *length;
+		const char *expected;
+	} cases[] = {
+		{"NULLIF(1,1)", "DECIMAL(131072,0)"},
+		{"CHAR_LENGTH(NULL)", "INT32"},
+		{"+NULL+1", "DECIMAL(131072,0)"},
+		{"1 + -NULL", "DECIMAL(131072,0)"},
+		{"CASE WHEN TRUE THEN NULL ELSE 1 END", "DECIMAL(131072,0)"},
+		{"+CAST(NULL AS INT32)", "INT32"}
+	};
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	for (int i = 0; i < lengthof(roots); i++)
+		for (int j = 0; j < lengthof(cases); j++)
+			for (int k = 0; k < 2; k++)
+			{
+				char	   *expr = psprintf("%s(NULLIF('ab','cd'),%s)", k ? "RIGHT" : "LEFT", cases[j].length);
+				char	   *source = psprintf("MATCH (%s) ORDER BY %s RETURN %s AS v", roots[i], expr, expr);
+
+				check_slice_sites(source, cases[j].expected, roots[i][0] == 'n');
+			}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
 }
 
 static void
