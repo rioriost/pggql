@@ -4034,6 +4034,117 @@ END $signed_comparisons$;
 DROP FUNCTION pg_temp.signed_comparison(text,text,boolean,integer);
 DROP FUNCTION pg_temp.signed_comparison(text,text,boolean,integer,gql.parameter[]);
 
+-- Inspect one shared selector and every signed WHEN operand before
+-- SQL coercion, including comma alternatives and unreachable arms.
+CREATE FUNCTION pg_temp.shared_when(text,text,integer,integer) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_shared_when_signs' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.shared_when(text,text,integer,integer,gql.parameter[]) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_shared_when_signs' LANGUAGE C STRICT;
+DO $shared_when_signs$
+DECLARE
+    prefix text;
+    peer record;
+    item record;
+    arg record;
+    args gql.parameter[];
+    q text;
+    wanted int;
+    detail text;
+    body text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOR peer IN SELECT * FROM (VALUES
+            ('1e0','FLOAT64'),
+            ('1/2','DECIMAL(132072,1000)'),
+            ('CHAR_LENGTH(NULL)','INT32'),
+            ('NULLIF(1,1)','DECIMAL(131072,0)')
+        ) cases(e,decl) LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('= (-NULL) THEN TRUE WHEN = (%1$s)',1,1,false),
+                ('= (%1$s) THEN TRUE WHEN = +(-(NULL))',1,2,false),
+                ('= (-NULL), = (%1$s)',1,1,false),
+                ('= (%1$s), = +(-(NULL))',1,2,false),
+                ('= (NULL+NULL), = (%1$s)',0,0,false),
+                ('= (NULL+NULL), = -NULL THEN TRUE WHEN = (%1$s)',1,1,false),
+                ('= -NULL, = (NULL+NULL) THEN TRUE WHEN = (%1$s)',1,1,false),
+                ('IS NULL THEN TRUE WHEN = -NULL, = (NULL) THEN FALSE WHEN = (%1$s)',1,1,true),
+                ('= (%1$s), = -NULL THEN TRUE WHEN = (%1$s), = +(-(NULL)), = (NULL)',2,3,false)
+            ) forms(pattern,operands,signs,hit) LOOP
+                q := prefix||'RETURN CASE NULL WHEN '||format(item.pattern,peer.e)||' THEN TRUE ELSE FALSE END AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.shared_when(q,peer.decl,item.operands,item.signs),q;
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v=item.hit)=wanted
+                        FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+        -- Current controls for unresolved mixed declarations. No
+        -- shared annotation is justified by the first or last peer.
+        FOREACH body IN ARRAY ARRAY[
+            '1, = -NULL, 1e0', '1e0, = -NULL, 1', '1, = (1/2), = -NULL',
+            'TRUE, ''x'', = -NULL, 1', '1, = -NULL, ''x'', TRUE'
+        ] LOOP
+            q := prefix||'RETURN CASE NULL WHEN '||body||' THEN TRUE ELSE FALSE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.shared_when(q,'',1,1),q;
+            ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS FALSE)=wanted
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+        -- A typed NULL supplies or preserves its own declaration.
+        FOREACH body IN ARRAY ARRAY[
+            'NULL WHEN = -NULL THEN TRUE WHEN CAST(NULL AS INT32)',
+            'NULL WHEN = -CAST(NULL AS INT32) THEN TRUE WHEN = (NULL)',
+            'CAST(NULL AS INT32) WHEN = -NULL THEN TRUE WHEN = (NULL)'
+        ] LOOP
+            q := prefix||'RETURN CASE '||body||' THEN TRUE ELSE FALSE END AS v';
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA05','GV07']
+                AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=ARRAY['GA05','GV07'],q;
+            ASSERT pg_temp.shared_when(q,'INT32',1,1),q;
+            ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS FALSE)=wanted
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+        FOR arg IN SELECT * FROM (VALUES
+            (gql.pack_null_parameter('int4'),'INT32'),
+            (gql.pack_null_parameter('numeric',4),'DECIMAL(131076,4)'),
+            (gql.pack_null_parameter('float8'),'FLOAT64')
+        ) cases(p,decl) LOOP
+            args := ARRAY[ROW('p',arg.p)::gql.parameter];
+            FOR item IN SELECT * FROM (VALUES
+                ('NULL WHEN = -NULL THEN TRUE WHEN $p',1),
+                ('NULL WHEN $p, = +(-(NULL))',2),
+                ('NULL WHEN = -$p, = (NULL)',1),
+                ('$p WHEN = -NULL, = (NULL)',1)
+            ) forms(pattern,signs) LOOP
+                q := prefix||'RETURN CASE '||item.pattern||' THEN TRUE ELSE FALSE END AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.shared_when(q,arg.decl,1,item.signs,args),q;
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS FALSE)=wanted
+                        FROM gql.request(q,args) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+        FOREACH body IN ARRAY ARRAY[
+            '= -NULL THEN TRUE WHEN TRUE', '''x'', = +(-(NULL))',
+            'IS NULL THEN TRUE WHEN = (-NULL) THEN FALSE WHEN ''x''',
+            'TRUE, ''x'', = -NULL', '= -NULL, ''x'', TRUE',
+            'TRUE THEN TRUE WHEN = (NULL+NULL)',
+            'TRUE THEN TRUE WHEN = NULLIF(NULL,1e0) THEN TRUE WHEN = -NULL'
+        ] LOOP
+            q := prefix||'RETURN CASE NULL WHEN '||body||' THEN TRUE ELSE FALSE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted arithmetic with only nonnumeric peers in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM='GQL arithmetic requires numeric operands'
+                    AND detail='Status: error: syntax error or access rule violation',q;
+            END;
+        END LOOP;
+    END LOOP;
+END $shared_when_signs$;
+DROP FUNCTION pg_temp.shared_when(text,text,integer,integer);
+DROP FUNCTION pg_temp.shared_when(text,text,integer,integer,gql.parameter[]);
+
 -- §20.21 SR 1–3. Result precision and scale cannot choose an operand
 -- type for a pair of NULLs. Inspect the whole expression at each site.
 CREATE FUNCTION pg_temp.dyadic_replay(text,boolean) RETURNS boolean

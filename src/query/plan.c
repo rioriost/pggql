@@ -3354,6 +3354,26 @@ check_boolean_operand(const GqlScalarExpr *operand)
 				 gql_status_detail(scalar_type_sqlstate(operand))));
 }
 
+/* A union can supply a numeric input if any member can. */
+static bool
+excludes_numeric_type(const GqlValueType *type)
+{
+	ListCell   *cell;
+
+	if (type->family != GQL_TYPED_ANY)
+		return type->family != GQL_TYPED_NULL && !gql_is_numeric_family(type->family);
+	if (type->open || !type->members)
+		return false;
+	foreach(cell, type->members)
+	{
+		const GqlValueType *member = lfirst(cell);
+
+		if (gql_is_numeric_family(member->family))
+			return false;
+	}
+	return true;
+}
+
 /* §20.21 SR 3. A JSONB or property_scalar carrier need not mean the
  * primary is dynamically typed. Reject a statically impossible numeric
  * use before the null guard or an unreached CASE branch hides it. Keep
@@ -3362,7 +3382,6 @@ static bool
 non_numeric_primary(const GqlScalarExpr *expr)
 {
 	const GqlValueType *type;
-	ListCell   *cell;
 
 	for (;;)
 	{
@@ -3374,6 +3393,7 @@ non_numeric_primary(const GqlScalarExpr *expr)
 		if (is_choice(expr))
 		{
 			List	   *arms;
+			ListCell   *cell;
 			bool		impossible = false;
 
 			/* A heterogeneous choice may have no common SQL family or
@@ -3410,18 +3430,7 @@ non_numeric_primary(const GqlScalarExpr *expr)
 			break;
 		}
 	}
-	if (type->family != GQL_TYPED_ANY)
-		return type->family != GQL_TYPED_NULL && !gql_is_numeric_family(type->family);
-	if (type->open || !type->members)
-		return false;
-	foreach(cell, type->members)
-	{
-		const GqlValueType *member = lfirst(cell);
-
-		if (gql_is_numeric_family(member->family))
-			return false;
-	}
-	return true;
+	return excludes_numeric_type(type);
 }
 
 static void
@@ -7220,10 +7229,17 @@ static void check_comparison_null_signs(GqlComparison comparison, GqlScalarExpr 
 
 /* §20.7 SR 2 expands each WHEN operand into a predicate against the
  * selector. Collect a single proven context before annotating any NULL. */
+typedef struct
+{
+	GqlValueType *type;
+	const GqlScalarExpr *arithmetic;
+	bool		requires_string;
+	bool		conflicting;
+	bool		may_be_numeric;
+} WhenNullContext;
+
 static bool
-collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
-						  GqlValueType **type, bool *requires_string,
-						  const GqlScalarExpr **untyped_arithmetic)
+collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test, WhenNullContext *context)
 {
 	const GqlScalarExpr *normalized;
 	const GqlScalarExpr *witness = NULL;
@@ -7231,14 +7247,14 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 
 	check_stack_depth();
 	if (test->kind == GQL_SCALAR_OR)
-		return collect_when_null_context(bindings, test->left, type, requires_string, untyped_arithmetic) &&
-			collect_when_null_context(bindings, test->right, type, requires_string, untyped_arithmetic);
+		return collect_when_null_context(bindings, test->left, context) &&
+			collect_when_null_context(bindings, test->right, context);
 	/* §19.7 requires a character string of any length. A comparison
 	 * can supply its declaration, including any length constraint. */
 	normalized = boolean_program_normalized(test);
 	if (normalized)
 	{
-		*requires_string = true;
+		context->requires_string = true;
 		return normalized->left->kind == GQL_SCALAR_CASE_OPERAND;
 	}
 	/* §19.5 tests the value without constraining the selector's type. */
@@ -7258,7 +7274,7 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 	if (collect_untyped_null_inputs(test->right, &witness))
 	{
 		if (witness)
-			*untyped_arithmetic = witness;
+			context->arithmetic = witness;
 		return true;
 	}
 	peer = comparison_context_type(bindings, test->right);
@@ -7266,9 +7282,14 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 				  !known_scalar_result(peer)))
 		return false;
 	peer = gql_type_variant(peer, true);
-	if (*type)
-		return gql_type_precedence(*type, peer) == 0;
-	*type = peer;
+	/* Different declarations prevent a shared annotation. Continue
+	 * collecting: a later peer can still supply a numeric context. */
+	if (!excludes_numeric_type(peer))
+		context->may_be_numeric = true;
+	if (!context->type)
+		context->type = peer;
+	else if (gql_type_precedence(context->type, peer) != 0)
+		context->conflicting = true;
 	return true;
 }
 
@@ -7336,37 +7357,38 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	}
 	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
 	{
-		const GqlScalarExpr *untyped_arithmetic = NULL;
+		WhenNullContext context = {0};
 
 		check_nested_choice_null_signs(expr->left);
 		/* Attach the declaration to the original selector. The WHEN
 		 * placeholder remains a runtime slot. */
 		literal = scalar_comparison_null(expr->left);
-		if (collect_untyped_null_inputs(expr->left, &untyped_arithmetic))
+		if (collect_untyped_null_inputs(expr->left, &context.arithmetic))
 		{
-			bool		requires_string = false;
-
-			type = NULL;
 			for (const GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
 				 arm = arm->continues_conditional ? arm->otherwise : NULL)
-				if (!collect_when_null_context(bindings, arm->left, &type, &requires_string,
-											   &untyped_arithmetic))
+				if (!collect_when_null_context(bindings, arm->left, &context))
 					return;
-			if (untyped_arithmetic)
+			type = context.type;
+			/* §20.7 SR 2 (Cor.1), §20.21 SR 2–3. Neither ID085 nor
+			 * exclusively nonnumeric peers can type the arithmetic.
+			 * A concrete numeric declaration types the selector and
+			 * direct signs, never the inputs of a dyadic operation. */
+			if (context.arithmetic)
 			{
-				/* §20.7 SR 2 g (Cor.1). With no other type provider
-				 * the expanded comparison is NULL against untyped
-				 * arithmetic. Leave mixed contexts unresolved. */
-				if (!type && !requires_string)
-					check_contextless_arithmetic(untyped_arithmetic);
-				return;
+				if (!context.may_be_numeric && (type || !context.requires_string))
+					check_contextless_arithmetic(context.arithmetic);
+				if (!type || !gql_is_numeric_family(type->family))
+					return;
 			}
+			if (context.conflicting)
+				return;
 			/* An untyped choice has separate result occurrences. */
 			if (!literal)
 				return;
 			/* A string family constraint alone cannot establish a
 			 * declaration, and the ID085 BOOL would violate it. */
-			if (requires_string && (!type || type->family != GQL_TYPED_STRING))
+			if (context.requires_string && (!type || type->family != GQL_TYPED_STRING))
 				return;
 			/* No comparison supplies a declaration. Use ID085. */
 			if (!type)

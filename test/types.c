@@ -10957,6 +10957,46 @@ comparison_site_query(const char *graph, const char *source, ArrayType *argument
 	return query;
 }
 
+/* An empty expectation means that the comparison peers disagree.
+ * No concrete type should have been attached to a bare NULL. */
+static void
+check_null_primary(GqlScalarExpr *operand, const char *expected)
+{
+	VERIFY(operand);
+	if (*expected)
+		numeric_site_type(operand, expected, true);
+	if (operand->kind == GQL_SCALAR_CAST)
+	{
+		VERIFY(operand->explicit_cast && untyped_null_literal(operand->left));
+		VERIFY(!operand->left->value.comparison_null_type);
+	}
+	else if (operand->value.bound_parameter)
+		VERIFY(operand->value.bound_isnull && !operand->value.comparison_null_type);
+	else
+	{
+		VERIFY(untyped_null_literal(operand));
+		VERIFY((operand->value.comparison_null_type != NULL) == (*expected != '\0'));
+	}
+}
+
+static int
+check_signed_null_operand(GqlScalarExpr *operand, const char *expected)
+{
+	int			signs = 0;
+
+	while (operand && (operand->kind == GQL_SCALAR_ADD || operand->kind == GQL_SCALAR_SUBTRACT))
+	{
+		VERIFY(operand->left && !operand->right && !operand->arithmetic_steps);
+		if (*expected)
+			numeric_site_type(operand, expected, true);
+		operand = operand->left;
+		signs++;
+	}
+	VERIFY(signs > 0);
+	check_null_primary(operand, expected);
+	return signs;
+}
+
 /* Observe the signed operand and its actual primary. A comparison
  * result alone cannot distinguish a NULL of the wrong numeric type. */
 PG_FUNCTION_INFO_V1(pg_gql_test_signed_comparison);
@@ -10985,24 +11025,72 @@ pg_gql_test_signed_comparison(PG_FUNCTION_ARGS)
 	}
 	VERIFY(test->kind == GQL_SCALAR_COMPARE || test->kind == GQL_SCALAR_NULLIF);
 	operand = left ? test->left : test->right;
-	VERIFY(signs > 0);
-	for (int i = 0; i < signs; i++)
+	VERIFY(check_signed_null_operand(operand, expected) == signs);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §20.7 SR 2. Each WHEN may contain several comparisons, including
+ * ones after a true condition. Inspect the actual signed primaries,
+ * not just the selector, and leave dyadic inputs independent. */
+static void
+check_shared_when(GqlScalarExpr *test, const char *expected, int *operands, int *signs)
+{
+	GqlScalarExpr *rhs;
+
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
 	{
-		VERIFY(operand && operand->left && !operand->right && !operand->arithmetic_steps);
-		VERIFY(operand->kind == GQL_SCALAR_ADD || operand->kind == GQL_SCALAR_SUBTRACT);
-		numeric_site_type(operand, expected, true);
-		operand = operand->left;
+		check_shared_when(test->left, expected, operands, signs);
+		check_shared_when(test->right, expected, operands, signs);
+		return;
 	}
-	numeric_site_type(operand, expected, true);
-	if (operand->kind == GQL_SCALAR_CAST)
+	VERIFY(test->left && test->left->kind == GQL_SCALAR_CASE_OPERAND);
+	if (test->kind == GQL_SCALAR_IS_TEST || test->kind == GQL_SCALAR_TYPED_TEST)
+		return;
+	VERIFY(test->kind == GQL_SCALAR_COMPARE && test->right);
+	rhs = test->right;
+	if ((rhs->kind == GQL_SCALAR_ADD || rhs->kind == GQL_SCALAR_SUBTRACT) && !rhs->right)
 	{
-		VERIFY(operand->explicit_cast && untyped_null_literal(operand->left));
-		VERIFY(!operand->left->value.comparison_null_type);
+		(*operands)++;
+		*signs += check_signed_null_operand(rhs, expected);
 	}
-	else if (operand->value.bound_parameter)
-		VERIFY(operand->value.bound_isnull && !operand->value.comparison_null_type);
-	else
-		VERIFY(untyped_null_literal(operand) && operand->value.comparison_null_type);
+	else if (untyped_null_literal(rhs) && !rhs->value.bound_parameter)
+		check_null_primary(rhs, expected);
+	else if (rhs->kind == GQL_SCALAR_ADD && rhs->left && rhs->right &&
+			 untyped_null_literal(rhs->left) && untyped_null_literal(rhs->right))
+	{
+		VERIFY(!rhs->left->value.comparison_null_type);
+		VERIFY(!rhs->right->value.comparison_null_type);
+	}
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_when_signs);
+
+Datum
+pg_gql_test_shared_when_signs(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *expected = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	GqlQuery   *query;
+	GqlScalarExpr *choice;
+	int			operands = 0;
+	int			signs = 0;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, PG_NARGS() == 5 ? PG_GETARG_ARRAYTYPE_P(4) : NULL);
+	VERIFY(list_length(query->projections) == 1);
+	choice = ((GqlExpr *) linitial(query->projections))->compound;
+	VERIFY(choice && choice->kind == GQL_SCALAR_SIMPLE_CASE && choice->left);
+	check_null_primary(choice->left, expected);
+	for (GqlScalarExpr *arm = choice->right; ; arm = arm->otherwise)
+	{
+		VERIFY(arm && arm->kind == GQL_SCALAR_CASE && arm->left);
+		check_shared_when(arm->left, expected, &operands, &signs);
+		if (!arm->continues_conditional)
+			break;
+	}
+	VERIFY(operands == PG_GETARG_INT32(2) && signs == PG_GETARG_INT32(3));
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

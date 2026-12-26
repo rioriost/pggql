@@ -1615,6 +1615,8 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/approximate_context", rules[key].tests.split())
         for key in ("20.7:SR1", "20.7:SR5", "20.21:SR1", "20.21:SR2"):
             self.assertIn("query_minimum/signed_open_choices", rules[key].tests.split(), key)
+        for key in ("20.7:SR2", "20.21:SR2", "20.21:SR3", "21.2:SR67"):
+            self.assertIn("query_minimum/shared_when_signs", rules[key].tests.split(), key)
         for key in ("20.7:SR2", "20.21:SR2", "21.2:SR67"):
             self.assertIn("query_minimum/signed_comparisons", rules[key].tests.split(), key)
         for key in ("20.7:SR1", "20.7:SR2", "20.7:SR5", "20.21:SR3", "21.2:SR67"):
