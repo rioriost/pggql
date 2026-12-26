@@ -1,3 +1,69 @@
+<a id="p1-signed-factors"></a>
+## P1 符号付き数値式の宣言型と結果枝の位取り（2026-12-26 JST）
+
+`672213d` から `codex/p1-plan-470e17a` で継続。ローカル main は `470e17a` のまま。
+検証対象は `ca9e4c6fa56a1c28525779316f70c52764ce0023`（tree `3da242dacff099a82f83d32a3d4c05a967e7623b`）。
+**P1 は未達**。再開時は文書を含む作業ブランチ先端から [完了計画](docs/p1_plan_ja.md) に従う。
+
+### §20.21 SR2、§20.7 SR1(b)・SR5
+
+- [プランナ](src/query/plan.c)で正確数成分の位取りの推論を統一した。単項符号・積・入れ子の選択式でも、
+  単純 CASE のセレクターや条件を除き、値を供給する枝の位取りが揃う場合はそれを引き継ぐ。
+  型なし NULL の枝は位取りを決めない。NULLIF の第2引数は比較にのみ使う。未知・不一致の枝は未確定。
+- [回帰](test/sql/query_minimum.sql)と[型検査](test/types.c)で、`signed_numeric_results` は無フラグの
+  29 式 × 3 形式 × 3 入力の公開型を照合。`signed_factors` はキー、射影、各符号の実際の子、
+  無符号の別列を独立した期待値で検査した。254～256 回の加算も含む。`signed_parameter_sites` は
+  各問合せの共有 EXISTS 180 箇所で、型付き NULL を含む 2 列の参照順を入れ替えた。
+- `signed_open_choices` は GA04 の追加対照。商の位取り 1000 と商同士の積の 2000 を区別し、
+  比較相手だけ位取りが異なる NULLIF、近似数との共用型、空入力も確認した。
+  [配布物の追試](.local-work/p0/p1-c25-signed/ca9e4c6/signed.log)は各版 192 例。
+  [前回の観測](HANDOFF.md#p1-choice-grouping)と共通の 80 例では、符号を付けた 36 例と
+  無符号も含む NULLIF 8 例で過大な位取りを解消した。各版で誤った位取り 192 例を全件検出した。
+  値は 4 倍してから比べ、0.25 と 0.5 の区別を保った。
+- [算術・宣言型・EXISTS の対照](.local-work/p0/p1-c25-signed/ca9e4c6/extra.log)は各版 5,712 例で差なし。
+  同一候補の全回帰には[終端 ORDER BY](HANDOFF.md#p1-terminal-aliases)の通常・DISTINCT、行あり・空入力の回帰を含む。
+  [追加対照](.local-work/p0/p1-c25-signed/ca9e4c6/terminal.log)は別に各版で行順 48 例と計算式 4 例を確認し、
+  誤った方向・列番号 3 例を検出した。外側の固定名の可視性や省略前の全キーの型検査が残り、
+  §14.10 SR4・§16.17 SR5 は部分のまま。
+
+### 次の確認点は §20.21 SR2・SR3 と §21.2 SR67
+
+同じ入力アーカイブに[観測関数](.local-work/p0/p1-c25-signed/tree.c)を加えた別ビルドの
+[PG18.7](.local-work/p0/p1-c25-signed/ca9e4c6/tree18.txt) と
+[PG19.0](.local-work/p0/p1-c25-signed/ca9e4c6/tree19.txt) は 184 例で一致。合格根拠から除外した。
+集約・型付きパラメーター等の 162 例で親子の型が一致し、20 例は子の単独照会が NULL 型、
+開放プロパティ 2 例は参照と符号の型の範囲が異なる。実際の入力位置での補正を確認する。
+
+`1e0 + -NULL` の和は FLOAT64、符号は DECIMAL(131072,0)、直下は NULL 型。SR1 の結果型から
+入力型を逆算できない。`+NULL+1` と `+(NULLIF(NULL,1))+1` も、符号だけでは具体的な型を決められない。
+後者の内側の 1 は比較用であり、展開後の結果の NULL への型供給元とは限らない。
+SR67 と注 343 の一意な文脈、IA014 と ID085 の既定の NULL 許容 BOOL、SR3 の数値要件を分け、
+型付き NULL・左右入替え・括弧・共有・反復を対照にする。受理時の符号と一次式の型一致は別に検査する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-c25-signed/ca9e4c6/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git 702 ファイルの内容とモード、補正済み ISO 索引、静的検査 48 件を確認。
+各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と構成別 Unicode 試験が通過。
+skip・TODO なし。各版で台帳 3,651 行を再計算し、[前候補との変更](.local-work/p0/p1-c25-signed/ca9e4c6/bookworm/delta.json)は
+§20.7 SR1・SR5 と §20.21 SR1・SR2 の根拠と試験参照に限定。適用範囲・判定は不変。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分判定](.local-work/p0/p1-c25-signed/ca9e4c6/open.csv)は個別 123 件と包括要件 2 件。
+§24.2 の前提はモデルで合格 299・部分 57、意味論で合格 1,190・部分 123。`conformance_percent=null`。
+[入出力の 807 方向](.local-work/p0/p1-c25-signed/ca9e4c6/routes.log)は標本 95、明示指定 27、要審査 685。
+両版の Debian パッケージと実行用モジュールの一致と起動を確認。amd64、Dockerfile ビルド、Lean、Frama-C は今回未検証。
+タグ作成・公開なし。証拠はこの Mac の Git 管理外。
+
+- アーカイブ `ae9b3658cd3ff4cedc036bbe2b9c0e47a8dad252f46db214fca77a965ed5681e`
+- [実行入力](.local-work/p0/p1-c25-signed/ca9e4c6/fingerprints) `dba88cb5df8247805182defd9b6c0b9fe94fc532e948d2444c1472b12bb1e13f`
+- 審査入力 `2f807607522e0dac9bb96744f1d937a475b98907b0668ee819e09254ea2ccee0`
+- [証拠一覧](.local-work/p0/p1-c25-signed/evidence.sha256) `929a2e33f1afd4c410b9e98b243a7f74edb9757b724e9e06610e930d61b742a3`
+
 <a id="p1-choice-grouping"></a>
 ## P1 単純 CASE の内部条件、集約列と並ぶ RETURN と EXISTS（2026-12-26 JST）
 
