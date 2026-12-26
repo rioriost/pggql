@@ -527,6 +527,12 @@ report_float_range_error(bool overflow, bool request)
 			float_overflow_error();
 		float_underflow_error();
 	}
+	gql_request_float_range_error(overflow);
+}
+
+void
+gql_request_float_range_error(bool overflow)
+{
 	ereport(ERROR,
 			(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 			 overflow ? errmsg("value out of range: overflow") : errmsg("value out of range: underflow"),
@@ -1034,8 +1040,8 @@ pg_gql_avg_exact_final(PG_FUNCTION_ARGS)
 	PG_RETURN_DATUM(average_final_result(state));
 }
 
-static Numeric
-exact_float_numeric(float8 value)
+Numeric
+gql_exact_float_numeric(float8 value)
 {
 	int			exponent;
 	float8		fraction = frexp(value, &exponent);
@@ -1097,7 +1103,7 @@ gql_float_literal_exceeds_max(const char *decimal, float8 rounded)
 		integer_digits++;		/* Do not count the decimal point. */
 
 	/* Compare the decimal exactly, without imposing numeric's scale limit. */
-	maximum = exact_float_numeric(DBL_MAX);
+	maximum = gql_exact_float_numeric(DBL_MAX);
 	digits = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(maximum)));
 	required_exponent = (int) strlen(digits) - integer_digits;
 	if (exponent != required_exponent)
@@ -1252,7 +1258,7 @@ round_float_ratio(Datum numerator, Datum denominator, float8 estimate, GqlFloatR
 static float8
 mixed_float_product(float8 floating, Numeric exact, bool divide, bool float_first, bool request)
 {
-	Numeric		float_value = exact_float_numeric(floating);
+	Numeric		float_value = gql_exact_float_numeric(floating);
 	GqlDecimalMagnitude f = decimal_magnitude(float_value);
 	GqlDecimalMagnitude n = decimal_magnitude(exact);
 	GqlDecimalMagnitude left = float_first ? f : n;
@@ -1305,8 +1311,8 @@ mixed_float_product(float8 floating, Numeric exact, bool divide, bool float_firs
 	return negative ? -result : result;
 }
 
-static float8
-float_from_exact_result(Datum value, bool request)
+float8
+gql_float_from_exact_result(Datum value, bool request)
 {
 	float8		result;
 
@@ -1340,7 +1346,7 @@ float_exact_arithmetic(float8 floating, Numeric exact, int32 operation, bool flo
 	else if (floating == 0.0)
 	{
 		/* Adding zero does not round twice; native arithmetic keeps its sign. */
-		float8		other = float_from_exact_result(NumericGetDatum(exact), request);
+		float8		other = gql_float_from_exact_result(NumericGetDatum(exact), request);
 		float8		left = float_first ? floating : other;
 		float8		right = float_first ? other : floating;
 
@@ -1348,7 +1354,7 @@ float_exact_arithmetic(float8 floating, Numeric exact, int32 operation, bool flo
 	}
 	else
 	{
-		Numeric		converted = exact_float_numeric(floating);
+		Numeric		converted = gql_exact_float_numeric(floating);
 		Numeric		left = float_first ? converted : exact;
 		Numeric		right = float_first ? exact : converted;
 		bool		overflow = false;
@@ -1359,7 +1365,7 @@ float_exact_arithmetic(float8 floating, Numeric exact, int32 operation, bool flo
 
 		if (overflow)
 			report_float_range_error(true, request);
-		result = float_from_exact_result(NumericGetDatum(total), request);
+		result = gql_float_from_exact_result(NumericGetDatum(total), request);
 		pfree(total);
 		pfree(converted);
 	}
@@ -1385,7 +1391,7 @@ aggregate_float_numeric(float8 value)
 		ereport(ERROR,
 				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 				 errmsg("GQL FLOAT aggregate requires finite operands")));
-	return exact_float_numeric(value);
+	return gql_exact_float_numeric(value);
 }
 
 Datum
@@ -1398,7 +1404,7 @@ Datum
 pg_gql_float_sum_result(PG_FUNCTION_ARGS)
 {
 	Numeric		sum = PG_GETARG_NUMERIC(0);
-	Numeric		maximum = exact_float_numeric(DBL_MAX);
+	Numeric		maximum = gql_exact_float_numeric(DBL_MAX);
 	Datum		magnitude = DirectFunctionCall1(numeric_abs, NumericGetDatum(sum));
 	Datum		result;
 
@@ -1534,7 +1540,7 @@ pg_gql_compare_float_scalar(PG_FUNCTION_ARGS)
 		PG_FREE_IF_COPY(right, 1);
 		PG_RETURN_NULL();
 	}
-	result = DatumGetInt32(DirectFunctionCall2(numeric_cmp, NumericGetDatum(exact_float_numeric(left)),
+	result = DatumGetInt32(DirectFunctionCall2(numeric_cmp, NumericGetDatum(gql_exact_float_numeric(left)),
 											   NumericGetDatum(scalar.val.numeric)));
 	PG_FREE_IF_COPY(right, 1);
 	PG_RETURN_INT32(result);
@@ -1718,7 +1724,7 @@ property_as_numeric(const GqlPropertyScalar *scalar)
 		case GQL_PROPERTY_INT:
 			return int64_to_numeric(scalar->value.integer);
 		case GQL_PROPERTY_FLOAT:
-			return exact_float_numeric(scalar->value.floating);
+			return gql_exact_float_numeric(scalar->value.floating);
 		case GQL_PROPERTY_EXACT:
 			return gql_exact_scalar_numeric(scalar);
 		default:
@@ -4648,7 +4654,7 @@ numeric_cast_value(FunctionCallInfo fcinfo, bool signed_literal)
 		Numeric		rounded;
 
 		if (literal.approximate)
-			number = exact_float_numeric(literal.float_value);
+			number = gql_exact_float_numeric(literal.float_value);
 		else
 		{
 			JsonbValue	numeric;
@@ -6859,7 +6865,7 @@ assignment_float_in_range(Numeric exact, float8 f, bool single)
 		return false;
 	if (f != 0 && fabs(f) != minimum && fabs(f) != maximum)
 		return true;
-	limit = exact_float_numeric(f);
+	limit = gql_exact_float_numeric(f);
 	order = DatumGetInt32(DirectFunctionCall2(numeric_cmp, NumericGetDatum(exact), NumericGetDatum(limit)));
 	pfree(limit);
 	if (f == 0)

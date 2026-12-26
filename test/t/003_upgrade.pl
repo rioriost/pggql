@@ -265,6 +265,32 @@ is($node->safe_psql('postgres', q{
         EXECUTE 'ALTER EXTENSION pg_gql ADD FUNCTION '||signature;
         ASSERT (SELECT v=1::float8/129140163 FROM gql.request(q) t(v float8));
     END $$;
+    DO $$
+    DECLARE
+        signature constant text := 'gql._wide_float_arithmetic(bytea,float8,int4,bool)';
+        definition text := pg_get_functiondef(signature::regprocedure);
+        p constant text := '((1/3)'||repeat('*(1/3)',16)||')';
+        q constant text := 'RETURN '||p||'*1e0 AS v';
+    BEGIN
+        ASSERT (SELECT v=1::float8/129140163 FROM gql.request(q) t(v float8));
+        EXECUTE 'ALTER EXTENSION pg_gql DROP FUNCTION '||signature;
+        EXECUTE 'DROP FUNCTION '||signature;
+        FOR i IN 1..2 LOOP
+            IF i=2 THEN
+                EXECUTE 'CREATE FUNCTION '||signature||' RETURNS float8 LANGUAGE sql AS ''SELECT 1::float8''';
+            END IF;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v float8);
+                RAISE EXCEPTION 'used an unavailable mixed arithmetic helper';
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                ASSERT SQLERRM='GQL exact arithmetic exceeds the supported result precision';
+            END;
+        END LOOP;
+        EXECUTE 'DROP FUNCTION '||signature;
+        EXECUTE definition;
+        EXECUTE 'ALTER EXTENSION pg_gql ADD FUNCTION '||signature;
+        ASSERT (SELECT v=1::float8/129140163 FROM gql.request(q) t(v float8));
+    END $$;
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     DO $$ BEGIN

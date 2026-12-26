@@ -2,6 +2,7 @@
 
 #include "postgres.h"
 
+#include <float.h>
 #include <math.h>
 
 #include "fmgr.h"
@@ -24,6 +25,7 @@ PG_FUNCTION_INFO_V1(pg_gql_wide_exact_divide);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_to_numeric);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_to_float8);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_compare);
+PG_FUNCTION_INFO_V1(pg_gql_wide_float_arithmetic);
 
 /* Private transient value: versioned header, sign, big-endian scale, decimal coefficient. */
 typedef struct WideExact
@@ -336,15 +338,19 @@ pg_gql_wide_exact_add(PG_FUNCTION_ARGS)
 	PG_RETURN_BYTEA_P(result);
 }
 
-Datum
-pg_gql_wide_exact_divide(PG_FUNCTION_ARGS)
+/* Every finite binary64 endpoint and every rounding midpoint is an
+ * integer multiple of 2^-1075. Preserve 1075 decimal places and whether
+ * any lower digit is nonzero. This also distinguishes strict overflow
+ * and underflow from results that round back to an endpoint. */
+#define FLOAT_MIDPOINT_SCALE (DBL_MANT_DIG - DBL_MIN_EXP + 1)
+
+static bytea *
+wide_exact_quotient(WideExact left, WideExact right, bool mixed)
 {
-	bytea	   *left_arg = PG_GETARG_BYTEA_PP(0);
-	bytea	   *right_arg = PG_GETARG_BYTEA_PP(1);
-	WideExact	left = read_wide_exact(left_arg);
-	WideExact	right = read_wide_exact(right_arg);
-	int64		shift = (int64) right.scale - left.scale + GQL_EXACT_QUOTIENT_SCALE + 1;
+	int64		shift = (int64) right.scale - left.scale +
+		(mixed ? FLOAT_MIDPOINT_SCALE : GQL_EXACT_QUOTIENT_SCALE + 1);
 	int64		length = (int64) left.length + shift;
+	bool		sticky = false;
 	Size		na;
 	Size		nb = (right.length + 3) / 4;
 	Size		nq;
@@ -362,11 +368,13 @@ pg_gql_wide_exact_divide(PG_FUNCTION_ARGS)
 				 errmsg("division by zero"),
 				 gql_status_detail(ERRCODE_DIVISION_BY_ZERO)));
 	if (left.length == 1 && left.digits[0] == '0')
+		return write_wide_exact("0", 1, GQL_EXACT_QUOTIENT_SCALE, false);
+	if (mixed)
 	{
-		result = write_wide_exact("0", 1, GQL_EXACT_QUOTIENT_SCALE, false);
-		PG_FREE_IF_COPY(right_arg, 1);
-		PG_FREE_IF_COPY(left_arg, 0);
-		PG_RETURN_BYTEA_P(result);
+		if (length < (int64) right.length)
+			gql_request_float_range_error(false);
+		if (length - right.length > FLOAT_MIDPOINT_SCALE + DBL_MAX_10_EXP + 1)
+			gql_request_float_range_error(true);
 	}
 	/* Compute one guard digit. A negative shift truncates the coefficient:
 	 * floor(floor(A / 10^k) / B) = floor(A / (B * 10^k)). Neither
@@ -464,34 +472,56 @@ pg_gql_wide_exact_divide(PG_FUNCTION_ARGS)
 		}
 		q[j] = estimate;
 	}
-	/* Numeric's tie rule is half away from zero. The guard digit is
-	 * sufficient even when further coefficient digits were discarded. */
-	carry = 0;
-	for (Size i = nq; i-- > 0;)
+	if (mixed)
 	{
-		uint64		value = carry * 10000 + q[i];
-
-		if ((i & 4095) == 0)
-			CHECK_FOR_INTERRUPTS();
-		q[i] = value / 10;
-		carry = value % 10;
-	}
-	if (carry >= 5)
-	{
-		Size		i = 0;
-
-		while (i < nq && q[i] == 9999)
+		/* Include both the normalized remainder and any discarded
+		 * numerator digits when the decimal shift was negative. */
+		for (Size i = 0; i < nb && !sticky; i++)
 		{
 			if ((i & 4095) == 0)
 				CHECK_FOR_INTERRUPTS();
-			q[i++] = 0;
+			sticky = a[i] != 0;
 		}
-		q[i]++;
-		if (i == nq)
-			nq++;
+		for (Size i = length; i < left.length && !sticky; i++)
+		{
+			if ((i & 4095) == 0)
+				CHECK_FOR_INTERRUPTS();
+			sticky = left.digits[i] != '0';
+		}
+	}
+	else
+	{
+		/* Numeric's tie rule is half away from zero. The guard digit is
+		 * sufficient even when further coefficient digits were discarded. */
+		carry = 0;
+		for (Size i = nq; i-- > 0;)
+		{
+			uint64		value = carry * 10000 + q[i];
+
+			if ((i & 4095) == 0)
+				CHECK_FOR_INTERRUPTS();
+			q[i] = value / 10;
+			carry = value % 10;
+		}
+		if (carry >= 5)
+		{
+			Size		i = 0;
+
+			while (i < nq && q[i] == 9999)
+			{
+				if ((i & 4095) == 0)
+					CHECK_FOR_INTERRUPTS();
+				q[i++] = 0;
+			}
+			q[i]++;
+			if (i == nq)
+				nq++;
+		}
 	}
 	while (nq > 1 && q[nq - 1] == 0)
 		nq--;
+	if (mixed && nq == 1 && q[0] == 0)
+		gql_request_float_range_error(false);
 	if (nq == 1 && q[0] == 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
@@ -505,12 +535,25 @@ pg_gql_wide_exact_divide(PG_FUNCTION_ARGS)
 			CHECK_FOR_INTERRUPTS();
 		appendStringInfo(&digits, "%04u", q[nq - 1]);
 	}
-	result = write_wide_exact(digits.data, digits.len, GQL_EXACT_QUOTIENT_SCALE,
+	if (sticky)
+		appendStringInfoChar(&digits, '1');
+	result = write_wide_exact(digits.data, digits.len,
+							  mixed ? FLOAT_MIDPOINT_SCALE + sticky : GQL_EXACT_QUOTIENT_SCALE,
 							  left.negative != right.negative);
 	pfree(digits.data);
 	pfree(q);
 	pfree(b);
 	pfree(a);
+	return result;
+}
+
+Datum
+pg_gql_wide_exact_divide(PG_FUNCTION_ARGS)
+{
+	bytea	   *left_arg = PG_GETARG_BYTEA_PP(0);
+	bytea	   *right_arg = PG_GETARG_BYTEA_PP(1);
+	bytea	   *result = wide_exact_quotient(read_wide_exact(left_arg), read_wide_exact(right_arg), false);
+
 	PG_FREE_IF_COPY(right_arg, 1);
 	PG_FREE_IF_COPY(left_arg, 0);
 	PG_RETURN_BYTEA_P(result);
@@ -623,4 +666,134 @@ pg_gql_wide_exact_compare(PG_FUNCTION_ARGS)
 	PG_FREE_IF_COPY(right_arg, 1);
 	PG_FREE_IF_COPY(left_arg, 0);
 	PG_RETURN_INT32(result);
+}
+
+/* Reduce only the result, after cancellation and carry propagation.
+ * A trailing sticky digit preserves the side of every binary64 midpoint
+ * without requiring a SQL numeric capable of holding the full product. */
+static float8
+wide_float_result(WideExact value)
+{
+	int64		exponent = (int64) value.length - value.scale;
+	Size		count;
+	StringInfoData text;
+	Datum		exact;
+	float8		result;
+
+	if (value.digits[0] == '0')
+		return 0.0;
+	if (exponent > DBL_MAX_10_EXP + 1)
+		gql_request_float_range_error(true);
+	if (exponent < -323)
+		gql_request_float_range_error(false);
+	count = Min(value.length, (Size) (exponent + FLOAT_MIDPOINT_SCALE));
+	initStringInfo(&text);
+	if (value.negative)
+		appendStringInfoChar(&text, '-');
+	appendBinaryStringInfo(&text, value.digits, count);
+	for (Size i = count; i < value.length; i++)
+	{
+		if ((i & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
+		if (value.digits[i] != '0')
+		{
+			appendStringInfoChar(&text, '1');
+			count++;
+			break;
+		}
+	}
+	appendStringInfo(&text, "e%d", (int) exponent - (int) count);
+	exact = DirectFunctionCall3(numeric_in, CStringGetDatum(text.data),
+								ObjectIdGetDatum(InvalidOid), Int32GetDatum(-1));
+	pfree(text.data);
+	result = gql_float_from_exact_result(exact, true);
+	pfree(DatumGetPointer(exact));
+	return result;
+}
+
+/* §20.21. Keep the exact operand private until the operation with the
+ * full binary64 expansion. The final conversion checks the unrounded
+ * magnitude, unlike the implicit result conversion of a CASE. */
+Datum
+pg_gql_wide_float_arithmetic(PG_FUNCTION_ARGS)
+{
+	bytea	   *arg = PG_GETARG_BYTEA_PP(0);
+	WideExact	exact = read_wide_exact(arg);
+	float8		f = PG_GETARG_FLOAT8(1);
+	int32		op = PG_GETARG_INT32(2);
+	bool		first = PG_GETARG_BOOL(3);
+	bool		zero = exact.digits[0] == '0';
+	bool		divide = op == GQL_SCALAR_DIVIDE;
+	bool		product = divide || op == GQL_SCALAR_MULTIPLY;
+	int64		exponent = (int64) exact.length - exact.scale;
+	Numeric		converted;
+	Datum		floating;
+	Datum		left;
+	Datum		right;
+	bytea	   *total;
+	float8		result;
+
+	if (!isfinite(f))
+		ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+						errmsg("GQL mixed arithmetic requires finite operands")));
+	if (!product && op != GQL_SCALAR_ADD && op != GQL_SCALAR_SUBTRACT)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid GQL mixed arithmetic operator")));
+	if (divide && (first ? zero : f == 0))
+		ereport(ERROR, (errcode(ERRCODE_DIVISION_BY_ZERO),
+						errmsg("division by zero"),
+						gql_status_detail(ERRCODE_DIVISION_BY_ZERO)));
+	if (product && (zero || f == 0))
+	{
+		bool		negative = (signbit(f) != 0) != exact.negative;
+
+		PG_FREE_IF_COPY(arg, 0);
+		PG_RETURN_FLOAT8(negative ? -0.0 : 0.0);
+	}
+	/* A tiny addend below 10^-324 is less than half the smallest
+	 * binary64 spacing. Only its direction matters for the strict
+	 * endpoint checks. Do not pad the peer to an arbitrary scale. */
+	if (!product && (zero || exponent < -323))
+	{
+		bool		subtract = op == GQL_SCALAR_SUBTRACT;
+		bool		negative = exact.negative != (first && subtract);
+
+		result = !first && subtract ? -f : f;
+		if (zero && f == 0)
+			result = first && subtract ? f : 0.0;
+		else if (!zero)
+		{
+			bool		increases = (signbit(result) != 0) == negative;
+
+			if (f == 0 || (!increases && fabs(f) == DBL_TRUE_MIN))
+				gql_request_float_range_error(false);
+			if (increases && fabs(f) == DBL_MAX)
+				gql_request_float_range_error(true);
+		}
+		PG_FREE_IF_COPY(arg, 0);
+		PG_RETURN_FLOAT8(result);
+	}
+	/* Beyond twice the binary64 decimal span no finite nonzero peer
+	 * can bring a product or quotient back into range. Avoid building
+	 * an out-of-range exact intermediate, including for a huge scale. */
+	if (exponent > 650 || (product && exponent < -650))
+		gql_request_float_range_error((exponent > 0) != (divide && first));
+	converted = gql_exact_float_numeric(f);
+	floating = DirectFunctionCall1(pg_gql_wide_exact_from_numeric, NumericGetDatum(converted));
+	pfree(converted);
+	left = first ? floating : PointerGetDatum(arg);
+	right = first ? PointerGetDatum(arg) : floating;
+	if (divide)
+		total = wide_exact_quotient(read_wide_exact(DatumGetByteaPP(left)),
+									read_wide_exact(DatumGetByteaPP(right)), true);
+	else if (product)
+		total = DatumGetByteaP(DirectFunctionCall2(pg_gql_wide_exact_multiply, left, right));
+	else
+		total = DatumGetByteaP(DirectFunctionCall3(pg_gql_wide_exact_add, left, right,
+												   BoolGetDatum(op == GQL_SCALAR_SUBTRACT)));
+	result = wide_float_result(read_wide_exact(total));
+	pfree(total);
+	pfree(DatumGetPointer(floating));
+	PG_FREE_IF_COPY(arg, 0);
+	PG_RETURN_FLOAT8(result);
 }

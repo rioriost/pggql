@@ -30260,6 +30260,10 @@ emit_arithmetic_operator(StringInfo sql, const GqlScalarExpr *expr)
 		appendStringInfo(sql, ", %d", expr->kind);
 }
 
+static bool
+emit_wide_mixed_arithmetic(StringInfo sql, const GqlScalarExpr *expr,
+						   const GqlScalarSource *source, bool conditional);
+
 static void
 emit_scalar_arithmetic_body(StringInfo sql, const GqlScalarExpr *expr,
 							const GqlScalarSource *source, bool conditional, Oid type)
@@ -30314,6 +30318,9 @@ emit_scalar_arithmetic_body(StringInfo sql, const GqlScalarExpr *expr,
 		appendStringInfoChar(sql, ')');
 		return;
 	}
+	if (expr->request_semantics && expr->right && type == FLOAT8OID &&
+		!left_open && !right_open && emit_wide_mixed_arithmetic(sql, expr, source, conditional))
+		return;
 	/* A right FLOAT term must not run ahead of the independent additive left side. */
 	if (expr->right != NULL && (left_cure || right_cure || left_first))
 	{
@@ -30944,7 +30951,7 @@ unit_extremum_pair_primary(const GqlScalarExpr *expr, const GqlScalarSource *sou
 }
 
 static bool
-wide_unit_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source)
+wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, bool mixed)
 {
 	const GqlQueryPlan *plan;
 	const GqlExpr *ref;
@@ -30980,9 +30987,11 @@ wide_unit_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source)
 
 		if (unit_extremum_plain_arithmetic(value))
 			return wide_exact_arithmetic(value, &input);
-		/* Do not admit SUM(choice) through the outer arithmetic callers. */
-		return compare && (compare->left == expr || compare->right == expr) &&
-			is_choice(value) && wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
+		/* A comparison or direct mixed operator can consume a wide
+		 * choice without publishing SUM as a SQL numeric. */
+		return (mixed || (compare && (compare->left == expr || compare->right == expr))) &&
+			(is_choice(value) || (mixed && value->kind == GQL_SCALAR_NULLIF)) &&
+			wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
 	}
 	if (is_choice(value) || value->kind == GQL_SCALAR_NULLIF)
 		return wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
@@ -31003,6 +31012,12 @@ wide_unit_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source)
 			  (value->right && unit_extremum_plain_arithmetic(value->left) &&
 			   unit_extremum_choice_primary(value->right, &input))))) &&
 		wide_exact_arithmetic(value, &input);
+}
+
+static bool
+wide_unit_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	return wide_unit_exact_input(expr, source, false);
 }
 
 static void
@@ -31065,6 +31080,61 @@ wide_unit_sum_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *sourc
 			return false;
 	}
 	return wide_sum;
+}
+
+/* Preserve the primary scope of the original expression. A parenthesized
+ * exact value must run even if another primary is NULL, while a product
+ * in the same term shares the outer guard. The left side of an additive
+ * expression has its own guard and runs only when the right side is ready. */
+static bool
+emit_wide_mixed_arithmetic(StringInfo sql, const GqlScalarExpr *expr,
+						   const GqlScalarSource *source, bool conditional)
+{
+	bool		first = scalar_is_float(expr->left, source);
+	const GqlScalarExpr *exact = first ? expr->right : expr->left;
+	const GqlScalarExpr *floating = first ? expr->left : expr->right;
+	bool		recursive = arithmetic_has_recursive_left(expr);
+	GqlScalarPrimaries *inputs = source ? source->arithmetic_inputs : NULL;
+	GqlScalarSource independent = source ? *source : (GqlScalarSource) {0};
+	Oid			args[] = {BYTEAOID, FLOAT8OID, INT4OID, BOOLOID};
+	bool		unit;
+
+	if (first == scalar_is_float(expr->right, source))
+		return false;
+	unit = wide_unit_exact_input(exact, source, true);
+	if ((!unit && !wide_exact_value(exact, source)) ||
+		!wide_exact_helpers_available() ||
+		!owned_wide_exact_helper("_wide_float_arithmetic", lengthof(args), args, FLOAT8OID,
+								 get_extension_oid("pg_gql", false)))
+		return false;
+	independent.arithmetic_inputs = NULL;
+	appendStringInfoString(sql, "gql._wide_float_arithmetic(");
+	if (inputs && (first || !recursive) && unparenthesized_arithmetic(exact) &&
+		wide_exact_arithmetic(exact, source))
+		emit_wide_exact_body(sql, exact, source, conditional, inputs);
+	else
+	{
+		bool		primary = inputs && (first || !recursive);
+		StringInfo	dest = primary ? &inputs->sql : sql;
+
+		if (primary && inputs->count++ != 0)
+			appendStringInfoString(dest, ", ");
+		if (unit)
+			emit_wide_unit_exact_value(dest, exact, &independent);
+		else
+			emit_wide_exact_comparison_operand(dest, exact, &independent, conditional);
+		if (primary)
+		{
+			appendStringInfo(dest, " AS p%d", inputs->count);
+			appendStringInfo(sql, "numeric_primaries.p%d", inputs->count);
+		}
+	}
+	appendStringInfoString(sql, ", ");
+	emit_arithmetic_operand(sql, floating, source, conditional, FLOAT8OID, GQL_ARITHMETIC_CAST,
+							recursive && first);
+	emit_arithmetic_operator(sql, expr);
+	appendStringInfo(sql, ", %s)", first ? "true" : "false");
+	return true;
 }
 
 static void

@@ -4348,6 +4348,74 @@ BEGIN
     END LOOP;
 END $wide_comparison_peers$;
 
+-- §20.21 GR 1, 4 and 6. Arithmetic checks the exact magnitude before
+-- rounding. A digit beyond the SQL scale can decide a binary64 tie.
+DO $wide_mixed_arithmetic$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter,
+        ROW('d',gql.pack_exact_scalar(power(5::numeric,53)*1e-53::numeric))::gql.parameter,
+        ROW('m',gql.pack_property_scalar('5e-324'::float8))::gql.parameter,
+        ROW('h',gql.pack_property_scalar('1.5e-323'::float8))::gql.parameter,
+        ROW('top',gql.pack_property_scalar('1.7976931348623157e308'::float8))::gql.parameter,
+        ROW('z',gql.pack_property_scalar('-0'::float8))::gql.parameter,
+        ROW('u',gql.pack_null_parameter('float8'))::gql.parameter];
+    p constant text := '((1/3)'||repeat('*(1/3)',16)||')';
+    tiny constant text := '($x*(1/2))';
+    prefix text;
+    wanted int;
+    item record;
+    q text;
+    detail text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOR item IN SELECT * FROM (VALUES
+            ('%1$s+1e0','3ff0000002142185'), ('1e0+%1$s','3ff0000002142185'),
+            ('(1+%1$s)-1e0','3e40a10c2bec5da9'), ('(%1$s+1e0)-1e0','3e40a10c28000000'),
+            ('1e0/%1$s','419eca170c000000'), ('%1$s*1e0','3e40a10c2bec5da9'),
+            ('%1$s*$u',NULL), ('$u/%1$s',NULL), ('%1$s/0e0*$u',NULL), ('(%1$s/0)+$u',NULL),
+            ('%1$s*$z','8000000000000000'), ('$z/(0-%1$s)','0000000000000000'),
+            ('$z-(%1$s-%1$s)','8000000000000000'),
+            ('(CASE WHEN FALSE THEN %1$s END)/0e0',NULL),
+            ('CASE WHEN FALSE THEN %1$s/0e0 ELSE 1e0 END','3ff0000000000000'),
+            ('SUM(COALESCE(%1$s,1))+1e0','3ff0000002142185'),
+            ('MAX(CASE 1 WHEN 1 THEN %1$s ELSE 1 END)+1e0','3ff0000002142185'),
+            ('1e0-MIN(%1$s)','3feffffffbd7bcf5'),
+            ('NULLIF(%1$s,0)*1e0','3e40a10c2bec5da9'),
+            ('($d+%2$s)+1e0','3ff0000000000001'), ('(1+$d-%2$s)*1e0','3ff0000000000000'),
+            ('(1+$d+%2$s)/1e0','3ff0000000000001'), ('(1+$d+%2$s-%2$s)/1e0','3ff0000000000000'),
+            ('$h/(2+%2$s)','0000000000000001'), ('$h/(2-%2$s)','0000000000000002'),
+            ('$h/(2+%2$s-%2$s)','0000000000000002'),
+            ('$m/(1-%2$s)','0000000000000001'), ('$top/(1+%2$s)','7fefffffffffffff'),
+            ('%1$s/$z','division'), ('0e0/(%1$s-%1$s)','division'),
+            ('(%1$s/0)*$u','division'), ('$u*(%1$s/0e0)','division'),
+            ('(1/0)*%1$s*$u','division'), ('$u+(%1$s/0)','division'),
+            ('(1+%2$s)-1e0','underflow'), ('1e0-(1-%2$s)','underflow'),
+            ('$m/(1+%2$s)','underflow'), ('$m*(1-%2$s)','underflow'),
+            ('$top+%2$s','overflow'), ('$top/(1-%2$s)','overflow'),
+            ('%2$s*1e0','underflow'), ('1e0/%2$s','overflow')
+        ) AS t(pattern,result) LOOP
+            q := prefix||'RETURN '||format(item.pattern,p,tiny)||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER
+                        (WHERE encode(float8send(v),'hex') IS NOT DISTINCT FROM item.result)=wanted
+                        FROM gql.request(q,args) t(v float8)),q;
+            EXCEPTION WHEN division_by_zero THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT wanted>0 AND item.result='division' AND SQLERRM='division by zero'
+                    AND detail='Status: error: data exception - division by zero',q;
+            WHEN numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT wanted>0 AND item.result IN ('underflow','overflow')
+                    AND SQLERRM='value out of range: '||item.result
+                    AND detail='Status: error: data exception - numeric value out of range',q;
+            END;
+        END LOOP;
+    END LOOP;
+END $wide_mixed_arithmetic$;
+
 -- §20.7 GR 2. Equal local IDs do not make references to two graphs
 -- interchangeable. Check the declared family even when no row survives.
 DO $bound_reference_choice$
