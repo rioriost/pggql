@@ -9486,6 +9486,92 @@ pg_gql_test_conditional_sort_keys(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* A new MATCH starts an unordered table. Even the same EXISTS text
+ * must see the amended record at its own clause boundary. */
+static void
+check_prefix_sort(const GqlPageClause *page, bool packed, bool second, bool correlated,
+				  bool first_optional, bool second_optional)
+{
+	const GqlWorkingTypes *child;
+	const GqlValueType *row;
+	static const char *const names[] = {"p", "n", "e", "b", "f"};
+	bool		node_nullable = first_optional && (!second || second_optional);
+	bool		nullable[] = {false, node_nullable, first_optional, second_optional, second_optional};
+	int			columns = second ? 5 : 3;
+	ListCell   *cell;
+
+	VERIFY(list_length(page->order_by) == (second ? 9 : 7));
+	child = checked_sort_child(page);
+	VERIFY(gql_unit_child_input(child));
+	row = child->record;
+	VERIFY(list_length(row->fields) == columns);
+	for (int i = 0; i < columns; i++)
+	{
+		const GqlValueType *type = gql_closed_field_type(row, names[i]);
+
+		VERIFY(type && type->family == (i == 2 || i == 4 ? GQL_TYPED_EDGE : GQL_TYPED_NODE));
+		VERIFY(type->nullable == nullable[i]);
+	}
+	if (!second)
+		VERIFY(!gql_closed_field_type(row, "b") && !gql_closed_field_type(row, "f"));
+	if (!packed)
+	{
+		int			fixed = correlated ? 1 : 0;
+		const GqlPageSites *site = check_bound_page(page, page->order_by, columns - fixed, fixed, false);
+
+		VERIFY((gql_closed_field_type(site->input.record, "p") != NULL) == correlated);
+		VERIFY(!gql_type_precedence(row, site->key.record));
+	}
+	foreach(cell, page->order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+		int			i = foreach_current_index(cell);
+		const GqlValueType *type;
+
+		VERIFY((key->sites == NULL) == packed);
+		VERIFY(key->descending == (i == 1 || i == 8));
+		/* Packed intermediate sorts retain the key declarations
+		 * independently of the scratch record used to resolve them. */
+		type = gql_projection_site_type(key->expr, NULL, false);
+		if (i == 0)
+			VERIFY(type && type->family == GQL_TYPED_BOOL && !type->nullable);
+		else
+		{
+			/* Direct, extremum and conditional pairs all refer to n,e. */
+			static const char *const bindings[] = {"n", "e", "n", "e", "n", "e", "b", "f"};
+			const char *binding = bindings[i - 1];
+			const GqlValueType *field = gql_closed_field_type(row, binding);
+
+			VERIFY(type && field && !gql_type_precedence(type, field));
+		}
+	}
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_prefix_sort_keys);
+
+Datum
+pg_gql_test_prefix_sort_keys(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		packed = PG_GETARG_BOOL(1);
+	bool		first_optional = PG_GETARG_BOOL(2);
+	bool		second_optional = PG_GETARG_BOOL(3);
+	bool		correlated = PG_GETARG_BOOL(4);
+	GqlQuery   *query;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query("ctx25", source);
+	if (correlated)
+		query = checked_exists_child(query);
+	VERIFY(query->batched_fixed_match == packed && query->nmatch_clauses >= 3);
+	check_prefix_sort(&query->match_clauses[1].page_after, packed, false, correlated,
+					  first_optional, second_optional);
+	check_prefix_sort(query->input_page.order_by ? &query->input_page : &query->match_clauses[2].page_after,
+					  packed, true, correlated, first_optional, second_optional);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_anonymous_sort_keys);
 
 Datum
@@ -9493,17 +9579,24 @@ pg_gql_test_anonymous_sort_keys(PG_FUNCTION_ARGS)
 {
 	GqlQuery   *query;
 	const GqlPageClause *page;
+	bool		separate;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	query = fixed_result_query("ctx25", text_to_cstring(PG_GETARG_TEXT_PP(0)));
-	VERIFY(query->nmatch_clauses >= 2);
+	VERIFY(query->nmatch_clauses == 2 || query->nmatch_clauses == 3);
+	separate = query->nmatch_clauses == 3;
 	page = &query->match_clauses[0].page_after;
 	for (int i = 0; i < 2; i++, page = page->next)
 	{
 		ListCell   *cell;
 
+		if (i && separate)
+		{
+			VERIFY(!page);
+			page = &query->match_clauses[1].page_after;
+		}
 		VERIFY(page && list_length(page->order_by) == 2);
-		check_bound_page(page, page->order_by, 0, 0, i != 0);
+		check_bound_page(page, page->order_by, 0, 0, i != 0 && !separate);
 		foreach(cell, page->order_by)
 		{
 			const GqlOrderKey *key = lfirst(cell);

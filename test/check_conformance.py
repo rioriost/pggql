@@ -1567,6 +1567,7 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/terminal_aliases", rules[key].tests.split(), key)
         self.assertTrue({"query_minimum/sort_key_pair", "query_binding_tables/sort_derivation",
                          "query_minimum/anonymous_sort_keys", "query_minimum/conditional_sort_keys",
+                         "query_minimum/prefix_sort_keys",
                          "query_minimum/property_sort_keys"} <= set(rules["16.17:SR5"].tests.split()))
         for key in ("16.17:SR5", "20.9:SR8"):
             self.assertTrue({"query_minimum/extremum_sort_keys", "query_minimum/conditional_sort_keys"}

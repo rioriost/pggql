@@ -3758,6 +3758,56 @@ BEGIN
     END LOOP;
 END $conditional_sort_keys$;
 
+-- §16.17 SR 5 c–e. The intervening MATCH reuses only n. If required,
+-- it makes n material without changing the earlier edge e.
+CREATE FUNCTION pg_temp.prefix_sort_keys(text,boolean,boolean,boolean,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_prefix_sort_keys' LANGUAGE C STRICT;
+DO $prefix_sort_keys$
+DECLARE
+    keys constant text := ' ORDER BY EXISTS { MATCH (:Watcher) WHERE n IS NOT NULL AND e IS NOT NULL
+        RETURN TRUE AS v },n DESC,e,MIN(n),MAX(e),CASE WHEN TRUE THEN n ELSE n END,COALESCE(e,e)';
+    stages int;
+    sample record;
+    q text;
+BEGIN
+    -- Final input page, then two intermediate pages at widths 127 and 132.
+    FOREACH stages IN ARRAY ARRAY[0,24,25] LOOP
+        FOR sample IN SELECT * FROM (VALUES
+            ('MATCH (n:SortOwner)',false,'MATCH',false,'SortLink',3,true,true),
+            ('MATCH (n:SortEmpty)',false,'OPTIONAL MATCH',true,'SortLink',0,false,false),
+            ('MATCH (n:SortOwner)',false,'OPTIONAL MATCH',true,'MissingLink',3,true,false),
+            ('OPTIONAL MATCH (n:SortOwner)',true,'MATCH',false,'SortLink',3,true,true),
+            ('OPTIONAL MATCH (n:SortOwner)',true,'OPTIONAL MATCH',true,'SortLink',3,true,true),
+            ('OPTIONAL MATCH (n:SortEmpty)',true,'MATCH',false,'SortLink',0,false,false),
+            ('OPTIONAL MATCH (n:SortEmpty)',true,'OPTIONAL MATCH',true,'SortLink',1,false,false)
+        ) s(root,first_optional,follow,second_optional,label,rows,first_hit,second_hit) LOOP
+            q := 'MATCH (p:SortPad) '||sample.root||'-[e:SortLink]->(:SortLeaf)'||keys||
+                 ' '||sample.follow||' (n)-[f:'||sample.label||']->(b:SortLeaf)'||keys||',b,f DESC'||
+                 repeat(' MATCH (p)-[:SortF]->(:SortMid)-[:SortB]->(p)',stages)||
+                 ' RETURN n IS NOT NULL AS v,e IS NOT NULL AS w,b IS NOT NULL AS x,f IS NOT NULL AS y';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.prefix_sort_keys(q,stages=25,sample.first_optional,sample.second_optional,false),q;
+            ASSERT (SELECT count(*)=sample.rows AND count(*) FILTER (
+                        WHERE v=sample.first_hit AND w=sample.first_hit
+                        AND x=sample.second_hit AND y=sample.second_hit)=sample.rows
+                    FROM gql.request(q) t(v boolean,w boolean,x boolean,y boolean)),q;
+            BEGIN
+                PERFORM FROM gql.request(regexp_replace(q,'n IS NOT NULL','b IS NOT NULL'))
+                    t(v boolean,w boolean,x boolean,y boolean);
+                RAISE EXCEPTION 'accepted a later MATCH name';
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM='undefined GQL variable "b"',SQLERRM;
+            END;
+
+            -- p now belongs to the fixed outer record, not the local table.
+            q := 'MATCH (p:SortPad) RETURN EXISTS { '||q||' } AS hit';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.prefix_sort_keys(q,stages=25,sample.first_optional,sample.second_optional,true),q;
+            ASSERT (SELECT array_agg(hit)=ARRAY[sample.rows>0] FROM gql.request(q) t(hit boolean)),q;
+        END LOOP;
+    END LOOP;
+END $prefix_sort_keys$;
+
 -- §20.9 SR 8 c). The final input page has the same unit operand
 -- context as an intermediate sort, even without a surviving row.
 CREATE FUNCTION pg_temp.extremum_sort_key(text,text,text,boolean,text) RETURNS boolean
@@ -3800,14 +3850,18 @@ DECLARE
     first_key constant text := 'CASE WHEN TRUE THEN TRUE ELSE NULL END';
     second_key constant text := 'EXISTS { MATCH (:Watcher) RETURN TRUE AS v }';
     label text;
+    between_sort text;
 BEGIN
     FOREACH label IN ARRAY ARRAY['SortOwner','SortEmpty'] LOOP
-        q := 'MATCH (:'||label||') ORDER BY '||first_key||' DESCENDING,'||second_key||
-             ' ORDER BY '||second_key||' DESC,'||first_key||' ASCENDING MATCH (:Watcher) RETURN TRUE AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
-        ASSERT pg_temp.anonymous_sort_keys(q),q;
-        ASSERT (SELECT count(*)=CASE WHEN label='SortOwner' THEN 3 ELSE 0 END AND count(*) FILTER (WHERE v)=count(*)
-                FROM gql.request(q) t(v boolean)),q;
+        -- A fresh MATCH resets the ordering even with the same empty heading.
+        FOREACH between_sort IN ARRAY ARRAY['',' MATCH (:SortPad)'] LOOP
+            q := 'MATCH (:'||label||') ORDER BY '||first_key||' DESCENDING,'||second_key||between_sort||
+                 ' ORDER BY '||second_key||' DESC,'||first_key||' ASCENDING MATCH (:Watcher) RETURN TRUE AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.anonymous_sort_keys(q),q;
+            ASSERT (SELECT count(*)=CASE WHEN label='SortOwner' THEN 3 ELSE 0 END AND count(*) FILTER (WHERE v)=count(*)
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
     END LOOP;
 END $anonymous_sort_keys$;
 ROLLBACK;
