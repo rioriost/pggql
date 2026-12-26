@@ -5632,6 +5632,18 @@ choice_results(const GqlScalarExpr *expr)
 	return lappend(results, (void *) expr);
 }
 
+/* §§20.7 and 21.2 SR 67. A nested choice with only untyped
+ * NULL results can take its declaration from a sibling. A comparison
+ * inside NULLIF does not type its implicit ELSE. Arithmetic requires
+ * its own numeric inputs and cannot serve as a bare NULL arm. */
+static bool
+untyped_nested_choice(const GqlScalarExpr *arm)
+{
+	const GqlScalarExpr *arithmetic = NULL;
+
+	return conditional_operand(arm) && collect_untyped_null_inputs(arm, &arithmetic) && !arithmetic;
+}
+
 static Oid reference_result_carrier(const GqlScalarExpr *expr, const GqlValueType *row,
 									bool comparison, bool *nullable);
 
@@ -5724,13 +5736,7 @@ reference_result_carrier(const GqlScalarExpr *expr, const GqlValueType *row,
 			type = reference_result_carrier(arm, row, comparison, nullable);
 			if (!OidIsValid(type))
 			{
-				const GqlScalarExpr *arithmetic = NULL;
-
-				/* A nested choice can have only untyped NULL results.
-				 * Its comparison operands do not supply a result type.
-				 * Signs and arithmetic still require numeric inputs. */
-				if (!conditional_operand(arm) ||
-					!collect_untyped_null_inputs(arm, &arithmetic) || arithmetic)
+				if (!untyped_nested_choice(arm))
 					break;
 				*nullable = true;
 				continue;
@@ -7105,7 +7111,8 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		{
 			const GqlScalarExpr *arm = lfirst(cell);
 
-			if (!arm || (scalar_has_comparison_null_literal(arm) && !arm->value.comparison_null_type))
+			if (!arm || (scalar_has_comparison_null_literal(arm) && !arm->value.comparison_null_type) ||
+				untyped_nested_choice(arm))
 				continue;
 			if (!comparison_declared_scalar(arm, numeric_only))
 				break;
@@ -7240,7 +7247,8 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 		{
 			const GqlScalarExpr *arm = lfirst(cell);
 
-			if (!arm || (scalar_has_comparison_null_literal(arm) && !arm->value.comparison_null_type))
+			if (!arm || (scalar_has_comparison_null_literal(arm) && !arm->value.comparison_null_type) ||
+				untyped_nested_choice(arm))
 				type = gql_value_type(GQL_TYPED_NULL, true);
 			else
 			{

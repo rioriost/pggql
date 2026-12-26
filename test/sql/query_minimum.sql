@@ -5149,6 +5149,113 @@ BEGIN
     END LOOP;
 END $untyped_comparisons$;
 
+-- §§20.7, 20.21 and 21.2 SR 67. A NULL-only result arm does
+-- not erase the declaration supplied by the other arm. Test that
+-- declaration separately from the value and the SQL result carrier.
+DO $outer_numeric_choices$
+DECLARE
+    prefix text;
+    arm text;
+    form text;
+    op text;
+    expr text;
+    cmp text;
+    q text;
+    decl text;
+    wanted int;
+    answer int;
+    detail text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOREACH arm IN ARRAY ARRAY[
+            'NULL','(NULL)','NULLIF(NULL,1)','COALESCE(NULL,NULL)',
+            'CASE WHEN TRUE THEN (NULL) END','CASE 0 WHEN 1 THEN (NULL) ELSE NULL END','NULLIF(1,1)'
+        ] LOOP
+            FOREACH form IN ARRAY ARRAY['COALESCE(@,1)','CASE WHEN FALSE THEN @ ELSE 1 END','COALESCE(@,1e0)'] LOOP
+                decl := CASE WHEN form='COALESCE(@,1e0)' THEN 'FLOAT64' ELSE 'DECIMAL(131072,0)' END;
+                FOREACH op IN ARRAY ARRAY['%s','(%s)+1','1*(%s)'] LOOP
+                    expr := format(op,replace(form,'@',arm));
+                    answer := CASE WHEN op='(%s)+1' THEN 2 ELSE 1 END;
+                    q := prefix||'RETURN '||expr||' AS v';
+                    IF decl='FLOAT64' THEN
+                        ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v=answer)=wanted
+                                FROM gql.request(q) t(v float8)),q;
+                    ELSE
+                        ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v=answer AND scale(v)=0)=wanted
+                                FROM gql.request(q) t(v numeric)),q;
+                    END IF;
+                    FOREACH cmp IN ARRAY ARRAY['NULL = (%s)','(%s) = NULL',
+                        'CASE NULL WHEN = (%s) THEN TRUE ELSE FALSE END','NULLIF(NULL,(%s))'] LOOP
+                        -- A top-level NULLIF exposes only its own comparison.
+                        -- Wrapping it in IS NULL would also count inner NULLIFs.
+                        q := prefix||'RETURN '||format(cmp,expr)||' AS v';
+                        ASSERT pg_temp.numeric_comparison('ctx25',q,decl,1),q;
+                        IF cmp LIKE 'NULLIF%' THEN
+                            q := prefix||'RETURN '||format(cmp,expr)||' IS NULL AS v';
+                        END IF;
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                        ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM
+                                CASE WHEN cmp LIKE 'CASE%' THEN false WHEN cmp LIKE 'NULLIF%' THEN true END)=wanted
+                                FROM gql.request(q) t(v boolean)),q;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+        -- With no material input ID085 supplies BOOLEAN for direct
+        -- comparisons. An explicit cast supplies its own declaration.
+        q := prefix||'RETURN NULL = (NULL) AS v';
+        ASSERT pg_temp.numeric_comparison('ctx25',q,'BOOLEAN',2),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        ASSERT (SELECT count(*)=wanted AND count(v)=0 FROM gql.request(q) t(v boolean)),q;
+        q := prefix||'RETURN (NULL) = CAST(NULL AS INT32) AS v';
+        ASSERT pg_temp.numeric_comparison('ctx25',q,'INT32',2),q;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA05','GV07']
+           AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=ARRAY['GA05','GV07'],q;
+        ASSERT (SELECT count(*)=wanted AND count(v)=0 FROM gql.request(q) t(v boolean)),q;
+        -- The default cannot establish a numeric input even on empty rows.
+        q := prefix||'RETURN NULL = (NULL+NULL) AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'accepted untyped arithmetic in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLERRM='GQL arithmetic requires numeric operands'
+                AND detail='Status: error: syntax error or access rule violation',q;
+        END;
+    END LOOP;
+END $outer_numeric_choices$;
+
+-- The comparator inside NULLIF supplies no type to the implicit
+-- ELSE. Check the other result's declaration in both positions.
+DO $outer_choice_domains$
+DECLARE
+    prefix text;
+    arm text;
+    form text;
+    sample record;
+    q text;
+    wanted int;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['MATCH (n:SliceRow) ','MATCH (n:SliceEmpty) '] LOOP
+        wanted := CASE WHEN prefix='MATCH (n:SliceRow) ' THEN 2 ELSE 0 END;
+        FOREACH arm IN ARRAY ARRAY['NULLIF(NULL,1e0)','NULLIF(NULL,TRUE)','COALESCE(NULL,NULL)'] LOOP
+            FOREACH form IN ARRAY ARRAY['COALESCE(@,%)','CASE 1 WHEN 0 THEN % ELSE @ END'] LOOP
+                FOR sample IN SELECT * FROM (VALUES
+                    ('1','DECIMAL(131072,0)'),('1/1','DECIMAL(132072,1000)'),('1e0','FLOAT64'),
+                    ('TRUE','BOOLEAN'),('"z"','STRING'),('n.x','IV011'),
+                    ('COALESCE(n.x,1)','IV011 | DECIMAL(131072,0)')
+                ) AS t(body,decl) LOOP
+                    q := prefix||'RETURN NULL = ('||replace(replace(form,'@',arm),'%',sample.body)||') AS v';
+                    ASSERT pg_temp.numeric_comparison('ctx25',q,sample.decl,1),q;
+                    ASSERT (SELECT count(*)=wanted AND count(v)=0 FROM gql.request(q) t(v boolean)),q;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $outer_choice_domains$;
+
 DO $approximate_context$
 DECLARE
     prefix text;
