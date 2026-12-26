@@ -11640,6 +11640,36 @@ BEGIN
     END LOOP;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $terminal_aliases$;
+
+-- A repeated non-leading alias can disappear from the physical key.
+-- Correct rows cannot reveal a wrong direction on that last occurrence.
+DO $terminal_tail$
+DECLARE
+    fixture record;
+    q text;
+    direction text;
+BEGIN
+    FOR fixture IN VALUES
+        ('MATCH (:Absent) RETURN 1 AS z,CASE WHEN TRUE THEN 1/1 ELSE NULL END AS a','decimal'),
+        ('MATCH (z)-[a]->() RETURN DISTINCT *','star'),
+        ('MATCH (z)-[a]->() RETURN z AS a,a AS z','swapped')
+    LOOP
+        FOREACH direction IN ARRAY ARRAY['',' ASC',' DESC',' DESCENDING'] LOOP
+            q := fixture.column1||' ORDER BY a,z DESC,z'||direction;
+            IF direction LIKE ' DESC%' THEN
+                ASSERT pg_temp.check_terminal_aliases(q,fixture.column2,'aZZ'),q;
+                BEGIN
+                    PERFORM pg_temp.check_terminal_aliases(q,fixture.column2,'aZz');
+                    RAISE EXCEPTION 'missed reversed direction in %',q;
+                EXCEPTION WHEN internal_error THEN
+                    ASSERT SQLERRM LIKE 'GQL type resolution failed at line %: key->descending == %',SQLERRM;
+                END;
+            ELSE
+                ASSERT pg_temp.check_terminal_aliases(q,fixture.column2,'aZz'),q;
+            END IF;
+        END LOOP;
+    END LOOP;
+END $terminal_tail$;
 ROLLBACK TO terminal_aliases;
 RELEASE terminal_aliases;
 

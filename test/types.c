@@ -9013,6 +9013,7 @@ pg_gql_test_terminal_aliases(PG_FUNCTION_ARGS)
 	GqlQuery   *query;
 	GqlQueryPlan *plan;
 	const List *keys;
+	const List *written;
 	const List *fields;
 	const GqlPageSites *site;
 	const GqlValueType *z;
@@ -9021,14 +9022,22 @@ pg_gql_test_terminal_aliases(PG_FUNCTION_ARGS)
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	working = gql_validate_query_graph("sort_null_sites", false, GetSessionUserId());
 	query = parse_test_request(source);
+	/* Retain the occurrences themselves so resolution can fill in their
+	 * columns before redundant physical keys are removed. */
+	written = list_copy(query->result_page.order_by);
 	plan = gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL);
 	VERIFY(plan && query->sites);
 	check_linear_sites(query);
 	keys = plan->projected_order ? plan->projected_order : query->result_page.order_by;
 	/* Uppercase means DESC. Only a repeated non-leading column
 	 * in the last fixture can be compacted away. */
-	VERIFY(strlen(order) == 3);
-	VERIFY(list_length(keys) == 3 || (!strcmp(order, "aZz") && list_length(keys) == 2));
+	VERIFY(strlen(order) == 3 && list_length(written) == 3);
+	if (list_length(keys) != 3)
+	{
+		VERIFY(list_length(keys) == 2 && !strncmp(order, "aZ", 2));
+		VERIFY(linitial(keys) == linitial(written) && lsecond(keys) == lsecond(written));
+		VERIFY(((GqlOrderKey *) lthird(written))->column == ((GqlOrderKey *) lsecond(keys))->column);
+	}
 	if (order[2] == '+')
 		VERIFY(plan->projected_order && !strcmp(layout, "decimal"));
 	fields = query->sites->composite.output.preferred;
@@ -9053,9 +9062,11 @@ pg_gql_test_terminal_aliases(PG_FUNCTION_ARGS)
 		z = checked_result_field(query, "z", swapped ? GQL_TYPED_EDGE : GQL_TYPED_NODE, false, -1);
 		a = checked_result_field(query, "a", swapped ? GQL_TYPED_NODE : GQL_TYPED_EDGE, false, -1);
 	}
-	for (int i = 0; i < list_length(keys); i++)
+	/* Check the dropped occurrence against the same amended row as
+	 * the retained alias. Only physical keys have their own site link. */
+	for (int i = 0; i < list_length(written); i++)
 	{
-		const GqlOrderKey *key = list_nth(keys, i);
+		const GqlOrderKey *key = i < list_length(keys) ? list_nth(keys, i) : lthird(written);
 		bool		is_z = order[i] == 'z' || order[i] == 'Z';
 		const char *name = is_z ? "z" : "a";
 		const GqlValueType *field = is_z ? z : a;
