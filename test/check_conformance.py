@@ -1357,9 +1357,9 @@ class InventoryTests(unittest.TestCase):
         iso.evidence(rules)
         declarations = iso.site_overrides(rules)
         defaults = list(iso.site_defaults(rules, declarations))
-        self.assertEqual(len(defaults), 100)
+        self.assertEqual(len(defaults), 102)
         for block, edges in (("sort_inheritance", {"280/281", "281/282", "281/788", "282/284", "283/451"}),
-                             ("return_inheritance", {"129/483", "129/786", "130/788"})):
+                             ("return_inheritance", {"129/483", "129/786", "130/788", "131/132", "132/706"})):
             self.assertEqual({(target, direction, link.partition("=")[0])
                               for target, direction, link, _ in defaults
                               if link.endswith("=query_minimum/" + block)},
@@ -1410,6 +1410,7 @@ class InventoryTests(unittest.TestCase):
         sites = {s["key"]: s for s in iso.site_review(rules)}
         self.assertEqual({k for k, r in sites.items() if r["inheritance_runtime"] == "sampled"},
                          {"16.17:BNF281", "16.17:BNF282", "16.17:BNF284",
+                          "14.11:BNF132", "21.3:BNF706",
                           "20.9:BNF483", "21.4:BNF786", "21.4:BNF788",
                           "9.1:BNF28", "9.1:BNF29", "9.1:BNF33", "14.4:BNF112", "14.4:BNF113",
                           "16.3:BNF152", "16.4:BNF156",

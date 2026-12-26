@@ -12993,7 +12993,8 @@ DECLARE
 BEGIN
     ASSERT pg_temp.check_return_inheritance();
     FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
-        FOREACH items IN ARRAY ARRAY['*','z /* , */ , a'] LOOP
+        FOREACH items IN ARRAY ARRAY['*','z /* , */ , a','z AS z, a AS a','z AS a, a AS z',
+                                            'p AS z, z AS a','z AS "v,1", a AS `e``2`'] LOOP
             q := 'MATCH (p:OuterRow) RETURN EXISTS { MATCH (p)-[a:TailEdge]->(z:InnerRow) RETURN '||
                  quantifier||items||' } AS hit';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;

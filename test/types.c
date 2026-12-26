@@ -14018,33 +14018,96 @@ check_return_list_inputs(const GqlQuery *child, bool star)
 	}
 }
 
+/* §§14.11 SR 6, 8–10 and 4.8.1. The alias and its identifier
+ * inherit from this item, even if its public name hides the source
+ * of the following expression. An implicit AS has no written token. */
+static void
+check_return_alias(const GqlQuery *child, int index, const char *variable,
+				   const char *name, const char *token, bool optional)
+{
+	const GqlExpr *expr = list_nth(child->projections, index);
+	const GqlTypeField *field = list_nth(child->sites->composite.output.preferred, index);
+	GqlReturnItemSites item = gql_ungrouped_item(child->sites, expr);
+	GqlStatementTypes alias = {0};
+	GqlStatementTypes identifier = {0};
+	bool		fixed = !strcmp(variable, "p");
+	const GqlValueType *source;
+	const GqlValueType *result;
+
+	VERIFY(expr->variable && !strcmp(expr->variable, variable));
+	VERIFY(expr->alias && !strcmp(expr->alias, name) && !strcmp(field->name, name));
+	if (token)
+	{
+		VERIFY(expr->alias_span.start && expr->alias_span.bytes == strlen(token));
+		VERIFY(!strncmp(expr->alias_span.start, token, expr->alias_span.bytes));
+	}
+	else
+		VERIFY(!expr->alias_span.start && !expr->alias_span.bytes && !strcmp(variable, name));
+	if (child->return_star_position)
+		VERIFY(!expr->variable_span.start && expr->position == child->return_star_position);
+	else
+		VERIFY(expr->variable_span.start && expr->variable_span.bytes == 1 &&
+			   *expr->variable_span.start == *variable);
+
+	VERIFY(item.declared && item.row && gql_unit_child_input(item.row));
+	gql_default_input(&(GqlStatementTypes) {.input = *item.declared}, &alias);
+	gql_default_input(&alias, &identifier);
+	VERIFY(gql_same_working_sites(&alias.input, &child->sites->match.output));
+	VERIFY(gql_same_working_sites(&identifier.input, &alias.input));
+	VERIFY(!gql_same_working_sites(&identifier.input, item.row));
+	source = gql_closed_field_type(fixed ? identifier.input.record : identifier.input.table->element, variable);
+	VERIFY(source && !gql_closed_field_type(fixed ? identifier.input.table->element : identifier.input.record, variable));
+	result = checked_result_field(child, name, !strcmp(variable, "a") ? GQL_TYPED_EDGE : GQL_TYPED_NODE,
+								  optional && !fixed, -1);
+	VERIFY(!gql_type_precedence(result, source));
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_return_inheritance);
 
 Datum
 pg_gql_test_return_inheritance(PG_FUNCTION_ARGS pg_attribute_unused())
 {
 	static const char *const quantifiers[] = {"", "ALL ", "DISTINCT "};
+	static const struct
+	{
+		const char *items;
+		const char *variables[2];
+		const char *names[2];
+		const char *tokens[2];
+	} cases[] = {
+		{"*", {"a", "z"}, {"a", "z"}, {NULL, NULL}},
+		{"z /* , */ , a", {"z", "a"}, {"z", "a"}, {NULL, NULL}},
+		{"z AS z, a AS a", {"z", "a"}, {"z", "a"}, {"z", "a"}},
+		{"z AS a, a AS z", {"z", "a"}, {"a", "z"}, {"a", "z"}},
+		{"p AS z, z AS a", {"p", "z"}, {"z", "a"}, {"z", "a"}},
+		{"z AS \"v,1\", a AS `e``2`", {"z", "a"}, {"v,1", "e`2"}, {"\"v,1\"", "`e``2`"}}
+	};
+	GqlGraphRef working;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("sort_null_sites", false, GetSessionUserId());
 	for (int i = 0; i < lengthof(quantifiers); i++)
-	{
-		for (int star = 0; star <= 1; star++)
-		{
-			const char *source = psprintf("USE sort_null_sites MATCH (p:OuterRow) RETURN EXISTS { "
-										  "MATCH (p)-[a:TailEdge]->(z:InnerRow) RETURN %s%s } AS hit",
-										  quantifiers[i], star ? "*" : "z /* , */ , a");
-			GqlQuery   *parent = working_query(source);
-			GqlQuery   *child = checked_exists_child(parent);
-			const List *fields = child->sites->composite.output.preferred;
+		for (int j = 0; j < lengthof(cases); j++)
+			for (int optional = 0; optional <= 1; optional++)
+			{
+				const char *source = psprintf("USE sort_null_sites MATCH (p:OuterRow) RETURN EXISTS { "
+											  "%sMATCH (p)-[a:TailEdge]->(z:InnerRow) RETURN %s%s } AS hit",
+											  optional ? "OPTIONAL " : "", quantifiers[i], cases[j].items);
+				GqlQuery   *parent = parse_test_request(source);
+				GqlQuery   *child = first_exists_child(parent);
+				bool		star = !strcmp(cases[j].items, "*");
 
-			VERIFY(child->distinct == (i == 2));
-			VERIFY(gql_closed_field_type(child->sites->projection.input.record, "p"));
-			check_return_list_inputs(child, star);
-			VERIFY(list_length(fields) == 2);
-			VERIFY(!strcmp(((GqlTypeField *) linitial(fields))->name, star ? "a" : "z"));
-			VERIFY(!strcmp(((GqlTypeField *) lsecond(fields))->name, star ? "z" : "a"));
-		}
-	}
+				VERIFY((child->return_star_position != 0) == star);
+				VERIFY(list_length(child->projections) == (star ? 0 : 2));
+				VERIFY(gql_plan_query(parent, &working, NULL, false, false, false, false, false, false, NULL));
+				check_linear_sites(parent);
+				VERIFY(child == checked_exists_child(parent) && child->distinct == (i == 2));
+				VERIFY(gql_closed_field_type(child->sites->projection.input.record, "p"));
+				check_return_list_inputs(child, star);
+				VERIFY(list_length(child->sites->composite.output.preferred) == 2);
+				for (int k = 0; k < 2; k++)
+					check_return_alias(child, k, cases[j].variables[k], cases[j].names[k], cases[j].tokens[k], optional);
+			}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
