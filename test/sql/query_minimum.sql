@@ -12647,7 +12647,9 @@ BEGIN
     FOR fixture IN SELECT * FROM (VALUES
         ('z DESC,z ASC,a','Zza','?B,1A,0A,0B,0B'),
         ('z,a DESC,z DESC','zAZ','0B,0B,0A,1A,?B'),
-        ('a,z DESC,z ASC','aZz','1A,0A,?B,0B,0B')
+        ('a,z DESC,z ASC','aZz','1A,0A,?B,0B,0B'),
+        ('z DESC,a,a DESC','ZaA','?B,1A,0A,0B,0B'),
+        ('a DESC,z,z DESC','AzZ','0B,0B,?B,0A,1A')
     ) AS f(keys,directions,rows_text)
     LOOP
         FOREACH quant IN ARRAY ARRAY['','DISTINCT '] LOOP

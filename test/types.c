@@ -9065,12 +9065,13 @@ pg_gql_test_terminal_aliases(PG_FUNCTION_ARGS)
 	VERIFY(plan && query->sites);
 	check_linear_sites(query);
 	keys = plan->projected_order ? plan->projected_order : query->result_page.order_by;
-	/* Uppercase means DESC. Only a repeated non-leading column
-	 * in the last fixture can be compacted away. */
+	/* Uppercase means DESC. Compaction starts after the leading key.
+	 * Either alias can repeat in the last two positions. Inspect the
+	 * resolved column here and each written direction below. */
 	VERIFY(strlen(order) == 3 && list_length(written) == 3);
 	if (list_length(keys) != 3)
 	{
-		VERIFY(list_length(keys) == 2 && !strncmp(order, "aZ", 2));
+		VERIFY(list_length(keys) == 2);
 		VERIFY(linitial(keys) == linitial(written) && lsecond(keys) == lsecond(written));
 		VERIFY(((GqlOrderKey *) lthird(written))->column == ((GqlOrderKey *) lsecond(keys))->column);
 	}
