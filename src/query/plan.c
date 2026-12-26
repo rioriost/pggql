@@ -3711,6 +3711,8 @@ static void check_fixed_property_source(const GqlQuery *query, const GqlBindings
 										const GqlScalarExpr *scalar, bool unit);
 
 static bool only_untyped_null_inputs(const GqlScalarExpr *expr);
+static void check_nested_choice_null_signs(GqlScalarExpr *expr);
+static void check_scalar_operand_null_signs(GqlScalarExpr *operand);
 
 static void
 resolve_string_family(GqlScalarExpr *scalar)
@@ -3751,9 +3753,13 @@ resolve_string_family(GqlScalarExpr *scalar)
 		bytes = true;
 	/* Character and byte slices share <string length>. Resolve a
 	 * contextless NULL even in an unreached arm or an empty input. */
-	if ((scalar->kind == GQL_SCALAR_LEFT || scalar->kind == GQL_SCALAR_RIGHT) &&
-		only_untyped_null_inputs(scalar->right))
-		check_string_slice_length(scalar->right, GQL_DEFAULT_NULL_OID);
+	if (scalar->kind == GQL_SCALAR_LEFT || scalar->kind == GQL_SCALAR_RIGHT)
+	{
+		if (only_untyped_null_inputs(scalar->right))
+			check_string_slice_length(scalar->right, GQL_DEFAULT_NULL_OID);
+		/* The length context does not reach a choice's predicates. */
+		check_nested_choice_null_signs(scalar->right);
+	}
 	if (bytes)
 	{
 		if ((OidIsValid(left) && left != BYTEAOID) || (OidIsValid(right) && right != BYTEAOID))
@@ -14845,7 +14851,14 @@ check_contextless_arithmetic(const GqlScalarExpr *expr)
 {
 	if (expr->kind == GQL_SCALAR_IS_TEST &&
 		(expr->comparison == GQL_COMPARE_IS_NULL || expr->comparison == GQL_COMPARE_IS_NOT_NULL))
+	{
+		if (is_choice(expr->left) || expr->left->kind == GQL_SCALAR_NULLIF)
+		{
+			check_scalar_operand_null_signs(expr->left);
+			return;
+		}
 		expr = expr->left;
+	}
 	if (scalar_is_arithmetic(expr) && only_untyped_null_inputs(expr))
 		check_arithmetic_family(expr, GQL_DEFAULT_NULL_OID);
 }
@@ -14978,33 +14991,44 @@ check_case_null_signs(GqlScalarExpr *expr)
 		check_boolean_scalar_null_signs(arm->left);
 }
 
-/* §20.7 SR 1 c–d). Each nonfinal argument supplies a null test.
- * Check its arithmetic there, even when an earlier argument supplies a value. */
-static void
-check_coalesce_null_signs(GqlScalarExpr *expr)
-{
-	for (GqlScalarExpr *arm = expr; arm != NULL; arm = arm->continues_conditional ? arm->right : NULL)
-		if (scalar_is_arithmetic(arm->left))
-			check_contextless_arithmetic(arm->left);
-}
-
-/* A direct scalar child keeps its own predicate declarations.
- * Its result still participates in the enclosing expression's typing. */
+/* §20.7 SR 1 d). An n-argument COALESCE expands recursively in
+ * ELSE. Inspect the predicates of nested choices even in unreached
+ * results. Their values still share the enclosing result context. */
 static void
 check_nested_choice_null_signs(GqlScalarExpr *expr)
 {
-	if (expr == NULL || expr->inlined_let || expr->value_subquery || expr->coalesce_removed_null)
+	List	   *results;
+	ListCell   *cell;
+
+	if (!expr || !is_choice(expr) || expr->inlined_let || expr->value_subquery || expr->coalesce_removed_null)
 		return;
+	check_stack_depth();
 	if (expr->kind == GQL_SCALAR_CASE)
 		check_case_null_signs(expr);
 	else if (expr->kind == GQL_SCALAR_COALESCE)
-		check_coalesce_null_signs(expr);
+	{
+		/* Each nonfinal argument also occurs in an independent
+		 * IS NULL test. Only the final ELSE lacks that occurrence. */
+		for (;;)
+		{
+			check_scalar_operand_null_signs(expr->left);
+			if (!expr->continues_conditional)
+				break;
+			expr = expr->right;
+		}
+		check_nested_choice_null_signs(expr->right);
+		return;
+	}
+	results = choice_results(expr);
+	foreach(cell, results)
+		check_nested_choice_null_signs(lfirst(cell));
+	list_free(results);
 }
 
 /* §20.7 SR 5 combines the declared result expressions. None of
  * these result arms can establish a numeric declaration for arithmetic. */
 static void
-check_choice_result_null_signs(const GqlScalarExpr *expr, bool check_child_predicates)
+check_choice_result_null_signs(const GqlScalarExpr *expr)
 {
 	GqlScalarExpr *arithmetic_result = NULL;
 	List	   *results;
@@ -15013,11 +15037,6 @@ check_choice_result_null_signs(const GqlScalarExpr *expr, bool check_child_predi
 	if (!comparison_inference_source(expr) || expr->coalesce_removed_null)
 		return;
 	results = choice_results(expr);
-	if (check_child_predicates)
-	{
-		foreach(cell, results)
-			check_nested_choice_null_signs(lfirst(cell));
-	}
 	foreach(cell, results)
 	{
 		GqlScalarExpr *result = lfirst(cell);
@@ -15053,6 +15072,7 @@ check_contextless_nullif_null_signs(GqlScalarExpr *expr)
 static void
 check_scalar_operand_null_signs(GqlScalarExpr *operand)
 {
+	check_stack_depth();
 	if (scalar_is_arithmetic(operand))
 		check_contextless_arithmetic(operand);
 	else if (operand->kind == GQL_SCALAR_NULLIF && !operand->inlined_let && !operand->value_subquery)
@@ -15060,7 +15080,7 @@ check_scalar_operand_null_signs(GqlScalarExpr *operand)
 	else if (is_choice(operand))
 	{
 		check_nested_choice_null_signs(operand);
-		check_choice_result_null_signs(operand, false);
+		check_choice_result_null_signs(operand);
 	}
 	else
 		check_boolean_scalar_null_signs(operand);
@@ -15172,11 +15192,8 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 			{
 				if (is_choice(scalar))
 				{
-					if (scalar->kind == GQL_SCALAR_CASE)
-						check_case_null_signs(scalar);
-					else if (scalar->kind == GQL_SCALAR_COALESCE)
-						check_coalesce_null_signs(scalar);
-					check_choice_result_null_signs(scalar, true);
+					check_nested_choice_null_signs(scalar);
+					check_choice_result_null_signs(scalar);
 				}
 				else if (scalar->kind == GQL_SCALAR_NULLIF)
 					check_contextless_nullif_null_signs(scalar);

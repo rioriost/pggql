@@ -2771,7 +2771,7 @@ BEGIN
                 END IF;
             END LOOP;
         END LOOP;
-        q := fixture.prefix || 'RETURN COALESCE(NULLIF(-NULL,1),2) AS v';
+        q := fixture.prefix || 'RETURN COALESCE(NULLIF(-(NULL+1),1),2) AS v';
         ASSERT (SELECT count(*)=fixture.row_count AND coalesce(bool_and(v=2),TRUE)
             FROM gql.request(q) t(v numeric)),q;
     END LOOP;
@@ -3000,7 +3000,7 @@ BEGIN
                 ('COALESCE(NULL,NULL)',aggr.bare_carrier,'BOOLEAN DATA',NULL,ARRAY[]::text[]),
                 ('COALESCE(1,+(NULL))',aggr.carrier,'EXACT NUMERIC DATA','1',ARRAY[]::text[]),
                 ('NULLIF(1,+CAST(NULL AS INTEGER))',aggr.carrier,'EXACT NUMERIC DATA','1',ARRAY['GA05']),
-                ('COALESCE(NULLIF(-NULL,1),2)',aggr.carrier,'EXACT NUMERIC DATA','2',ARRAY[]::text[])
+                ('COALESCE(NULLIF(-(NULL+1),1),2)',aggr.carrier,'EXACT NUMERIC DATA','2',ARRAY[]::text[])
             ) AS controls(operand,carrier,base,result,flags) LOOP
                 q := fixture.prefix || format('RETURN %s(%s) AS v',aggr.name,control.operand);
                 expected_flags := CASE WHEN left(q,6)='MATCH ' THEN ARRAY['GA04@1']

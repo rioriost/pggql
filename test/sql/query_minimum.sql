@@ -3879,6 +3879,86 @@ BEGIN
         END LOOP;
     END LOOP;
 END $dyadic_nulls$;
+
+-- §§19.5 and 20.7 SR 1. Test the recursive expansion as written,
+-- including independent null tests hidden in a skipped ELSE arm.
+DO $recursive_choice_inputs$
+DECLARE
+    prefix text;
+    pair record;
+    site record;
+    arg text;
+    q text;
+    detail text;
+    n int;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        FOR pair IN SELECT * FROM (VALUES
+            ('COALESCE(1,NULL+NULL,2)',
+             'CASE WHEN NOT 1 IS NULL THEN 1 ELSE CASE WHEN NOT (NULL+NULL) IS NULL THEN NULL+NULL ELSE 2 END END'),
+            ('COALESCE(1,2,-NULL,3)',
+             'CASE WHEN NOT 1 IS NULL THEN 1 ELSE CASE WHEN NOT 2 IS NULL THEN 2 ELSE CASE WHEN NOT (-NULL) IS NULL THEN -NULL ELSE 3 END END END'),
+            ('COALESCE(NULL+NULL,1)',
+             'CASE WHEN NOT (NULL+NULL) IS NULL THEN NULL+NULL ELSE 1 END'),
+            ('COALESCE(-NULL,1)',
+             'CASE WHEN NOT (-NULL) IS NULL THEN -NULL ELSE 1 END'),
+            ('COALESCE(NULLIF(-NULL,1),2)',
+             'CASE WHEN NOT (NULLIF(-NULL,1)) IS NULL THEN NULLIF(-NULL,1) ELSE 2 END'),
+            ('COALESCE(NULLIF(-NULL,1),2)',
+             'CASE WHEN NOT (CASE WHEN (-NULL)=1 THEN NULL ELSE -NULL END) IS NULL
+                   THEN CASE WHEN (-NULL)=1 THEN NULL ELSE -NULL END ELSE 2 END'),
+            ('COALESCE(CASE WHEN TRUE THEN NULL+NULL ELSE NULL END,2)',
+             'CASE WHEN NOT (CASE WHEN TRUE THEN NULL+NULL ELSE NULL END) IS NULL
+                   THEN CASE WHEN TRUE THEN NULL+NULL ELSE NULL END ELSE 2 END'),
+            ('NULLIF(NULL+NULL,1)',
+             'CASE WHEN (NULL+NULL)=1 THEN NULL ELSE NULL+NULL END')
+        ) f(short,expanded) LOOP
+            FOREACH arg IN ARRAY ARRAY[pair.short,pair.expanded] LOOP
+                FOR site IN SELECT * FROM (VALUES
+                    ('ORDER BY %s RETURN TRUE AS v','boolean'),
+                    ('RETURN %s AS v','numeric'),
+                    ('RETURN COUNT(%s) AS v','bigint'),
+                    ('RETURN SUM(%s) AS v','numeric'),
+                    ('RETURN LEFT(''ab'',%s) AS v','text'),
+                    ('RETURN RIGHT(''ab'',%s) AS v','text'),
+                    ('RETURN (%s) IS NULL AS v','boolean'),
+                    ('RETURN (%s) IS NOT NULL AS v','boolean')
+                ) g(pattern,carrier) LOOP
+                    q := prefix||format(site.pattern,arg);
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    BEGIN
+                        EXECUTE format('SELECT count(*) FROM gql.request($1) t(v %s)',site.carrier) INTO n USING q;
+                        RAISE EXCEPTION 'accepted a choice with untyped arithmetic in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT detail='Status: error: syntax error or access rule violation'
+                            AND SQLERRM=CASE WHEN site.carrier='text' AND pair.short='NULLIF(NULL+NULL,1)'
+                                           THEN 'GQL LEFT and RIGHT require a numeric length'
+                                           ELSE 'GQL arithmetic requires numeric operands' END,q;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+        -- With numeric inputs the later division is valid but must
+        -- never run. The implicit null tests supply no result type.
+        FOR pair IN SELECT * FROM (VALUES
+            ('COALESCE(1,NULL+1,1/0)',
+             'CASE WHEN NOT 1 IS NULL THEN 1 ELSE CASE WHEN NOT (NULL+1) IS NULL THEN NULL+1 ELSE 1/0 END END'),
+            ('COALESCE(NULL+1,1)',
+             'CASE WHEN NOT (NULL+1) IS NULL THEN NULL+1 ELSE 1 END'),
+            ('COALESCE(1,NULLIF(-NULL,1))',
+             'CASE WHEN NOT 1 IS NULL THEN 1 ELSE NULLIF(-NULL,1) END')
+        ) f(short,expanded) LOOP
+            FOREACH arg IN ARRAY ARRAY[pair.short,pair.expanded] LOOP
+                q := prefix||format('ORDER BY %1$s RETURN %1$s AS v, LEFT(''ab'',%1$s) AS s, (%1$s) IS NOT NULL AS b',arg);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END
+                            AND count(*) FILTER (WHERE v=1 AND s='a' AND b)=count(*)
+                        FROM gql.request(q) t(v numeric,s text,b boolean)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $recursive_choice_inputs$;
 ROLLBACK;
 
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
@@ -10411,7 +10491,7 @@ BEGIN
             ('NULLIF(1,+CAST(NULL AS INTEGER))','EXACT NUMERIC DATA',true,ARRAY['GA05']),
             ('COALESCE(NULL,NULL)','BOOLEAN DATA',true,ARRAY[]::text[]),
             ('COALESCE(1,+(NULL))','EXACT NUMERIC DATA',true,ARRAY[]::text[]),
-            ('COALESCE(NULLIF(-NULL,1),2)',NULL,true,ARRAY[]::text[])
+            ('COALESCE(NULLIF(-(NULL+1),1),2)',NULL,true,ARRAY[]::text[])
         ) AS controls(expr,base,nullable,flags) LOOP
             q := format('MATCH (n:%s) ORDER BY %s RETURN TRUE AS v',fixture.label,control.expr);
             ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,CASE WHEN cardinality(control.flags)=0 THEN '[]'::jsonb ELSE jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST'))) END) AND
