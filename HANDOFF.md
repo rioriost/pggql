@@ -1,3 +1,93 @@
+<a id="p1-terminal-key-orders"></a>
+## P1 終端の両別名と正確数の比較（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `e7149b1` から継続。ローカル main は `470e17a`。
+最終候補は `9519cbc8077a8b3051a04fcd0dd712f15e8f0dda`（tree `a217f6c9d591677cd4376cf14b765728c48ee16e`）。
+**P1 は未達**。再開時は文書更新を含む作業ブランチの先端から [完了計画](docs/p1_plan_ja.md)を参照。
+[`048ec7e` 時点の候補との比較](.local-work/p0/p1-terminal-key-orders/9519cbc/compare.log)では
+必須規則の判定変更は既に `870acb1` で確認した §14.11 GR4 のみ。今回の新規合格は 0 件。
+例数は各版ごと。異なる試験には同じ式が含まれるため合算しない。
+
+### C19　§14.10 SR4・§16.17 SR5
+
+- [公開別名の解決](HANDOFF.md#p1-terminal-aliases)は `048ec7e` 後の `f0ef264` と `32c1ca6` で修正済み。
+  SR4(c) と §14.11 SR6 では、通常の非集約 RETURN が入力の補助名を参照でき、GROUP BY のない DISTINCT では公開名だけになる。
+  SR5(b–e) と GR1 では、公開列で補正したレコードと実体単位表の上で各キーの宣言を調べる。
+  省略時はそのキーだけ ASC。同じ値を逆向きに再指定しても先の指定は変わらない。
+- `ORDER BY z DESC,z ASC,a` のとき、`RETURN *` は a,z の順で、列番号は 2,2,1、NODE・NODE・EDGE。
+  `RETURN z,a` なら 1,1,2。`RETURN z AS a,a AS z` では 2,2,1、EDGE・EDGE・NODE。
+  列番号は内部の検査。先頭を除く重複を省く [実装](src/query/plan.c)では、
+  `z DESC,a,a DESC` で末尾を省いても、書かれた a の宣言型と個々の方向を確認する必要がある。
+- [検査関数](test/types.c)が末尾の省略を `a,z DESC` で始まる場合だけ許していた。
+  [両版の比較](.local-work/p0/p1-terminal-key-orders/9519cbc/layout.log)で、旧候補の各 576 例は
+  行順が正しくても 168 例で型の検査まで到達しなかった。保持した第 2 キーと末尾の列番号を照合し、
+  検査対象を両別名の全方向へ拡張。省かれたキーは保持した構文木と補正済みレコードで照合し、
+  そのキー固有の処理位置については未判定。製品側の整列処理は変更していない。
+- [回帰](test/sql/query_minimum.sql)には `z DESC,a,a DESC` と `a DESC,z,z DESC` を追加。
+  [通常・DISTINCT・空入力 104 例、末尾 12 例、方向違い 6 例](.local-work/p0/p1-terminal-key-orders/9519cbc/check-tail.log)を確認。
+  別に [名前付き MATCH](.local-work/p0/p1-terminal-key-orders/layout59.sql)は、
+  2 名を両方使う 3 キーの 48 通り × 3 射影 × 通常・DISTINCT × 実体・空入力。
+  576 例で宣言、列番号、方向、ID、行順、GA04 が一致。これは任意機能を使う対照。
+  [匿名 MATCH](.local-work/p0/p1-terminal-key-orders/anon60.sql)の `RETURN 1 AS z,1/NULL AS a` は
+  192 例で機能フラグなし。誤った方向と列名を各 576 例検出。初回の検査 SQL の変数名衝突は集計から除外。
+  非 DISTINCT 相関の外側の固定名などが残るため両規則は部分判定。
+
+### C25・C27　§20.21 SR1–3、§21.2 SR67 と §22.13
+
+- `1186d28` の [プランナ](src/query/plan.c)では、独立した正確数の入力があり、
+  未確定の入力が NULL だけの算術に対して、受理済みの結果宣言を外側の比較に使う。
+  開放値だけでは正確数に絞らず、比較から算術入力の型を逆算しない。
+  `NULL=(NULLIF(NULL,1e0)+1)` は外が尺度 0、内が FLOAT64。
+  `NULL=(1.00*NULLIF(NULL,1.000))` は外が尺度 2、内が 3。比較にだけ現れる型は積に加えない。
+- [旧版からの変化](.local-work/p0/p1-terminal-key-orders/9519cbc/extra-check.log)では
+  `10e2645` の両版で失敗する新旧 3 本を確認。初回の全体試験で検出した
+  [CASE 加算の旧期待](.local-work/p0/p1-exact-null-peer/trial59/focus.log)も更新した。
+  [型照合](.local-work/p0/p1-terminal-key-orders/9519cbc/minimal.log)で単位表・匿名 MATCH・空入力の
+  336 例と、比較の両順、単純 CASE、NULLIF の両順の 1,680 例を再確認。
+  各版で欠けていた 720 例に正確数の宣言が付き、値と両 API の診断は同一。
+  `exact_arithmetic_context` は圧縮境界 254～256、宣言が異なる複数の WHEN、型付き NULL も検査。
+  内側の裸の入力の型、実行時に演算が変わる場合などは未確定。
+
+### 次は C23・C30　開放値の算術と GV67
+
+- [追加調査](.local-work/p0/p1-terminal-key-orders/9519cbc/space.log)の [768 例](.local-work/p0/p1-terminal-key-orders/space60.sql)では、
+  `n.x` と裸、括弧、符号、NULLIF、COALESCE、単純・検索 CASE の未型付け NULL を演算した場合に
+  内側の GV67 が 432 例で欠け、外側の型と診断に 270 例の差がある。両者は重複する。
+  型付き CAST と独立した数値を含む 336 例は一致。空白なしの `n.x--NULL` の構文エラー 6 例は別扱い。
+- [構文解析](src/query/parse.c)の `flag_arithmetic_inputs` が型のない入力で止まる箇所を、
+  `gql_open_arithmetic_type`、§20.7 SR5、§20.21、§22.18 SR2・7–9 と照合する。
+  `n.x/NULL` と `n.x/(1+NULL)` の単独宣言、COALESCE 内、外側の CASE で、
+  IV011 と尺度 1000 を区別する。動的な共用型の対照を必須規則の合格に加算しない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-terminal-key-orders/9519cbc/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`1186d28` との差](.local-work/p0/p1-terminal-key-orders/9519cbc/bookworm/delta.json)は
+§14.10 SR4・§16.17 SR5 の根拠のみ。
+[中間候補の照合](.local-work/p0/p1-exact-null-peer/1186d28/integrity.log)でも
+[4 規則の根拠と試験参照](.local-work/p0/p1-exact-null-peer/1186d28/bookworm/delta.json)だけが変わった。
+[追加試験 46 本](.local-work/p0/p1-terminal-key-orders/9519cbc/verify-aux.log)のログと配布物の指紋も照合。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-terminal-key-orders/9519cbc/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-terminal-key-orders/9519cbc/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-terminal-key-orders/9519cbc/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `2ac620d097b6ba57e025cf8ca7a7099f7ababd095a124477d99e0b9e130acaed`
+- 実行入力 `395f098d8af3683f60097e724dbaa1664084ffe70c1f01ebf00e0963c3ada2dd`
+- 台帳入力 `f4d77c5fb36e079471872ce9ea68d5716ece8c5ffb0e558b5b6f8e46b78015fd`
+- [証拠一覧](.local-work/p0/p1-terminal-key-orders/evidence.sha256) `32b2f14299f3c8eb8302b600dbd515e9472c9c00b795fd288ae728afa87b4d0f`
+
+
 <a id="p1-nested-arithmetic"></a>
 ## P1 算術を含む CASE の宣言型と GV67（2026-12-26 JST）
 
