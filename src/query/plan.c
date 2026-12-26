@@ -7293,8 +7293,24 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 
 	if (!expr->request_semantics)
 		return;
+	/* §20.7 SR 1–2. A result context does not reach the independent
+	 * predicates of an operand, including the implicit IS NULL tests
+	 * of COALESCE. Check them as each operand is bound, before any
+	 * early exit from shared selector inference. */
+	if (scalar_is_arithmetic(expr))
+	{
+		check_nested_choice_null_signs(expr->left);
+		check_nested_choice_null_signs(expr->right);
+		return;
+	}
+	if (expr->kind == GQL_SCALAR_IS_TEST)
+	{
+		check_contextless_arithmetic(expr);
+		return;
+	}
 	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
 	{
+		check_nested_choice_null_signs(expr->left);
 		/* Attach the declaration to the original selector. The WHEN
 		 * placeholder remains a runtime slot. */
 		literal = scalar_comparison_null(expr->left);
@@ -7350,7 +7366,8 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	}
 	/* This comparison has its own context even inside a Boolean
 	 * result arm or next to an unrelated EXISTS. */
-	if ((scalar_is_arithmetic(expr->left) && (right || scalar_is_arithmetic(expr->right))) ||
+	if (is_choice(expr->left) || is_choice(expr->right) ||
+		(scalar_is_arithmetic(expr->left) && (right || scalar_is_arithmetic(expr->right))) ||
 		(left && scalar_is_arithmetic(expr->right)))
 		check_comparison_null_signs(expr->kind == GQL_SCALAR_NULLIF ? GQL_COMPARE_EQ : expr->comparison,
 									expr->left, expr->right, NULL);
@@ -15054,7 +15071,9 @@ check_nested_choice_null_signs(GqlScalarExpr *expr)
 	List	   *results;
 	ListCell   *cell;
 
-	if (!expr || !is_choice(expr) || expr->inlined_let || expr->value_subquery || expr->coalesce_removed_null)
+	/* Compaction retains the final argument and every nontrivial
+	 * predicate. Removed NULLs can affect result inference only. */
+	if (!expr || !is_choice(expr) || expr->inlined_let || expr->value_subquery)
 		return;
 	check_stack_depth();
 	if (expr->kind == GQL_SCALAR_CASE)

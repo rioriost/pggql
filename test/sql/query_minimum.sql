@@ -4085,6 +4085,87 @@ BEGIN
     END LOOP;
 END $when_arithmetic$;
 
+-- §§19.5 and 20.7 SR 1–2. Each nonfinal COALESCE argument appears
+-- in a null test independent of the selector, WHEN and result types.
+DO $selector_choices$
+DECLARE
+    arg text;
+    choice text;
+    predicate text;
+    site text;
+    q text;
+    detail text;
+    prefix text;
+    wanted int;
+BEGIN
+    FOREACH arg IN ARRAY ARRAY['NULL+NULL','-NULL'] LOOP
+        FOREACH choice IN ARRAY ARRAY[
+            format('COALESCE(%s,1)',arg),
+            format('CASE WHEN NOT (%1$s) IS NULL THEN %1$s ELSE 1 END',arg),
+            format('COALESCE(1,%s,1e0)',arg),
+            format('NULLIF(COALESCE(%s,1),1)',arg),
+            format('COALESCE(1+COALESCE(%s,1),1)',arg),
+            format('CASE WHEN TRUE THEN 1 ELSE COALESCE(%s,1) END',arg)
+        ] LOOP
+            FOREACH predicate IN ARRAY ARRAY[
+                'CASE %s WHEN = (NULL) THEN TRUE ELSE FALSE END',
+                'CASE %s WHEN IS NULL THEN TRUE ELSE FALSE END',
+                'CASE NULL WHEN %s THEN TRUE ELSE FALSE END',
+                'CASE 1 WHEN 1 THEN TRUE WHEN = (%s) THEN TRUE ELSE FALSE END',
+                'CASE 1 WHEN 1, %s THEN TRUE ELSE FALSE END',
+                'CASE NULL WHEN IS NULL THEN TRUE WHEN = (1+(%s)) THEN TRUE ELSE FALSE END',
+                'CASE WHEN (%s)=(NULL) THEN TRUE ELSE FALSE END',
+                '(%s) IS NULL'
+            ] LOOP
+                FOREACH site IN ARRAY ARRAY[
+                    'RETURN %s AS v',
+                    'MATCH (:SliceEmpty) RETURN DISTINCT %s AS v',
+                    'MATCH (:SliceRow) WHERE %s RETURN TRUE AS v',
+                    'MATCH (:SliceEmpty) ORDER BY %s RETURN TRUE AS v',
+                    'RETURN COUNT(%s) IS NULL AS v',
+                    'RETURN EXISTS { RETURN %s AS h } AS v',
+                    'RETURN %s OR EXISTS { RETURN FALSE AS h } AS v'
+                ] LOOP
+                    q := format(site,format(predicate,choice));
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(v boolean);
+                        RAISE EXCEPTION 'accepted invalid choice predicate in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT SQLERRM='GQL arithmetic requires numeric operands'
+                            AND detail='Status: error: syntax error or access rule violation',q;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    -- Removing redundant arguments must retain the nonfinal test.
+    FOREACH predicate IN ARRAY ARRAY['CASE %s WHEN IS NULL THEN TRUE ELSE FALSE END',
+                                     'CASE 1 WHEN 1, %s THEN TRUE ELSE FALSE END'] LOOP
+        choice := 'COALESCE(' || repeat('NULL,',520) || 'NULL+NULL,1)';
+        q := 'MATCH (:SliceEmpty) RETURN ' || format(predicate,choice) || ' AS v';
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'lost the nonfinal test in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM='GQL arithmetic requires numeric operands',q;
+        END;
+    END LOOP;
+    -- The last ELSE has no independent null test. Check values and
+    -- skipped evaluation separately from the type of that last arm.
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceEmpty) ','MATCH (:SliceRow) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceEmpty) ' THEN 0 ELSE 2 END;
+        FOREACH choice IN ARRAY ARRAY['COALESCE(1,NULL+NULL)','COALESCE(1,-NULL)',
+            'COALESCE(NULL,1)','COALESCE(NULL+1,1)','COALESCE(CAST(NULL AS INT32)+NULL,1)',
+            'COALESCE(1,1/0,2)','COALESCE('||repeat('1,',520)||'NULL+NULL)'] LOOP
+            q := prefix || format('RETURN CASE %1$s WHEN 1 THEN TRUE ELSE FALSE END AS v,
+                                          CASE 1 WHEN %1$s THEN TRUE ELSE FALSE END AS w',choice);
+            ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v AND w)=wanted
+                    FROM gql.request(q) t(v boolean,w boolean)),q;
+        END LOOP;
+    END LOOP;
+END $selector_choices$;
+
 -- §§19.5 and 20.7 SR 1. Test the recursive expansion as written,
 -- including independent null tests hidden in a skipped ELSE arm.
 DO $recursive_choice_inputs$
