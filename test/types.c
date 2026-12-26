@@ -5201,11 +5201,14 @@ check_reference_parameter_choices(void)
 		comparison = linitial(control->projections);
 		VERIFY(!comparison->compound->left->value.comparison_null_type);
 		comparison = lsecond(control->projections);
-		VERIFY(!comparison->compound->left->value.comparison_null_type);
 		VERIFY(comparison->compound->right->kind == GQL_SCALAR_NULLIF);
 		{
+			/* Only NULLIF's equality sees the reference parameter.
+			 * Its ELSE leaves the outer comparison without a peer type. */
+			const GqlValueType *outer = comparison->compound->left->value.comparison_null_type;
 			const GqlValueType *inner = comparison->compound->right->left->value.comparison_null_type;
 
+			VERIFY(outer && outer->family == GQL_TYPED_BOOL && outer->nullable);
 			VERIFY(inner && inner->family == family && inner->nullable);
 		}
 		/* Both expressions compact away a NULL. Only the first has a
