@@ -11826,6 +11826,33 @@ BEGIN
 END $private_names$;
 ROLLBACK;
 
+-- §§14.10 SR4 and 21.3 SR22–23. Inspect each generated name before
+-- NEXT removes the auxiliary columns, including shared aggregate keys.
+BEGIN;
+CREATE FUNCTION pg_temp.check_generated_sort() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_generated_sort' LANGUAGE C;
+DO $generated_sort$
+DECLARE
+    spelling text;
+    quantifier text;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH generated_sort ANY');
+    PERFORM gql.request('SESSION SET GRAPH generated_sort');
+    PERFORM gql.request('INSERT (:M {k:1}),(:M {k:2}),(:M {k:2})');
+    ASSERT pg_temp.check_generated_sort();
+    FOREACH spelling IN ARRAY ARRAY['sort1','"sort1"','`\u0073ort1`'] LOOP
+        FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+            q := 'MATCH (sort0:M) RETURN '||quantifier||'CAST(sort0.k AS INT) AS '||spelling||
+                 ' GROUP BY sort1 ORDER BY COUNT(*)+sort1 DESC, COUNT(*), COUNT(*) DESC, sort1 NEXT RETURN *';
+            ASSERT ARRAY(SELECT v FROM gql.request(q) t(v integer))=ARRAY[2,1],q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.request('DROP GRAPH generated_sort');
+END $generated_sort$;
+ROLLBACK;
+
 -- §21.3 SR 23. Reject the internal prefix on public names even when
 -- escaped. Its printable suffix has no special meaning to the planner.
 BEGIN;

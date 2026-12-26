@@ -14291,3 +14291,81 @@ pg_gql_test_counted_reference(PG_FUNCTION_ARGS)
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* §§14.10 SR 4 c VII–XII and 21.3 SR 22–23. Do not count physical
+ * aggregate operands as logical columns. The printable sort1 is public,
+ * and even an aggregate sharing its value needs its own private key. */
+static void
+check_generated_sort(const char *source, int count, bool mixed, bool grouped)
+{
+	GqlQuery   *q = working_query(source);
+	const GqlWorkingTypes *heading = &q->sites->terminal.input;
+	const GqlWorkingTypes *result = &q->sites->composite.output;
+	int			width = 1 + count + grouped;
+	const GqlPageSites *site = check_bound_page(&q->result_page, q->terminal_keys, width, 0, false);
+	const GqlTypeField *first = linitial(heading->preferred);
+
+	VERIFY(list_length(q->terminal_keys) == count + mixed);
+	VERIFY(site->input.table == heading->table && heading->table == q->sites->projection.output.table);
+	VERIFY(list_length(heading->preferred) == width && list_length(q->sites->terminal.output.preferred) == width);
+	VERIFY(!strcmp(first->name, "sort1") && first->type->family == GQL_TYPED_DEC && !first->type->nullable);
+	VERIFY(list_length(result->preferred) == 1 && list_length(result->table->element->fields) == 1);
+	VERIFY(gql_closed_field_type(result->table->element, "sort1") == first->type);
+	for (int i = 1; i <= count; i++)
+	{
+		const GqlTypeField *field = list_nth(heading->preferred, i);
+		uint32		family = !mixed || i == 3 ? GQL_TYPED_DEC : i == 1 ? GQL_TYPED_BOOL : GQL_TYPED_NODE;
+		char		expected[32];
+
+		snprintf(expected, sizeof(expected), GQL_PRIVATE_PREFIX "sort%d", i);
+		VERIFY(!strcmp(field->name, expected) && !gql_visible_binding_name(field->name));
+		VERIFY(field->type->family == family);
+		VERIFY(gql_closed_field_type(site->key.record, expected) == field->type);
+		VERIFY(!gql_closed_field_type(result->table->element, expected));
+	}
+	if (grouped)
+	{
+		const GqlTypeField *group = llast(heading->preferred);
+
+		VERIFY(!strcmp(group->name, "sort0") && group->type->family == GQL_TYPED_NODE);
+	}
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_generated_sort);
+
+Datum
+pg_gql_test_generated_sort(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	static const char *const aliases[] = {"sort1", "\"sort1\"", "`\\u0073ort1`"};
+	static const int widths[] = {63, 64, 65, 129};
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	for (int distinct = 0; distinct <= 1; distinct++)
+	{
+		const char *prefix = distinct ? "DISTINCT " : "";
+
+		for (int i = 0; i < lengthof(aliases); i++)
+			for (int grouped = 0; grouped <= 1; grouped++)
+			{
+				const char *base = psprintf("USE generated_sort MATCH (sort0:M) RETURN %sCOUNT(*) AS %s%s ORDER BY ",
+											prefix, aliases[i], grouped ? " GROUP BY sort0" : "");
+
+				check_generated_sort(psprintf("%sCOUNT(sort0),COUNT(sort0) DESC,COUNT(*)", base), 3, false, grouped);
+				check_generated_sort(psprintf("%sCOUNT(sort0)>sort1,MIN(sort0),COUNT(*),MIN(sort0) DESC,sort1", base),
+									 4, true, grouped);
+			}
+		for (int i = 0; i < lengthof(widths); i++)
+		{
+			StringInfoData source;
+
+			initStringInfo(&source);
+			appendStringInfo(&source, "USE generated_sort MATCH (sort0:Absent) RETURN %sCOUNT(*) AS sort1 ORDER BY ",
+							 prefix);
+			for (int j = 0; j < widths[i]; j++)
+				appendStringInfoString(&source, j == 0 ? "COUNT(sort0)+1" : ",COUNT(*)");
+			check_generated_sort(source.data, widths[i], false, false);
+		}
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}

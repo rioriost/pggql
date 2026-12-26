@@ -979,6 +979,7 @@ class AuditTests(unittest.TestCase):
                        "binding_name_in_list(binding->name, parser->pattern_let_names)",
                        "producer->projections = list_make1(field)",
                        "gql_closed_field_type(available, name)",
+                       "if (gql_visible_binding_name(field->name))",
                        "query->is_select && query->ambient_query",
                        'fields = list_make1(gql_type_field(GQL_PRIVATE_PREFIX "exists"'):
             with patch.object(Path, "read_text", lambda p: read(p).replace(needle, "missing")):

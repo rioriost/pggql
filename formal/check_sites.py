@@ -572,7 +572,7 @@ def private_sources(query):
         raise ValueError("review erased graph type generation site")
     implicit_inputs = (query / "implicit_call_inputs.h").read_text()
     if (parser.count("GQL_PRIVATE_PREFIX") != 3 or plan.count("GQL_PRIVATE_PREFIX") != 9
-            or plan.count("gql_visible_binding_name(") != 9
+            or plan.count("gql_visible_binding_name(") != 10
             or implicit_inputs.count("gql_visible_binding_name(") != 1):
         raise ValueError("review private name sites")
     # These are local collision decisions, not proofs that the model's
@@ -586,6 +586,8 @@ def private_sources(query):
                      r'hidden = psprintf\(GQL_PRIVATE_PREFIX "let_%d_%s"'),
             (parser, r'\.alias = GQL_PRIVATE_PREFIX "for_table",[^;]+;\s*'
                      r'producer->projections = list_make1\(field\)'),
+            (plan, r'if \(gql_visible_binding_name\(field->name\)\)\s*'
+                   r'fields = lappend\(fields, lfirst\(cell\)\);'),
             (plan, r'while \(gql_closed_field_type\(names, name\) \|\| '
                    r'gql_closed_field_type\(available, name\)\);'),
             (plan, r'if \(query->is_select && query->ambient_query\)\s*'

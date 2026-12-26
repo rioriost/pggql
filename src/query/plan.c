@@ -217,7 +217,7 @@ static bool checked_distinct_record(const GqlQuery *query, const GqlQueryPlan *p
 static bool check_order_domains(const GqlQuery *query, const List *keys, const GqlQueryPlan *plan);
 static void resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan,
 								  const GqlExpr *lexical_projection, const List *lexical_heading, bool lexical_star);
-static void publish_projected_aggregate_types(GqlQuery *query, List *keys);
+static void publish_projected_aggregate_types(GqlQuery *query);
 static bool material_element_result(const GqlScalarExpr *expr, const GqlValueType *row, uint32 family);
 static void init_exists_types(GqlQuery *query, GqlBindings *bindings);
 static GqlWorkingTypes select_source_types(const GqlQuery *source);
@@ -27052,8 +27052,8 @@ emit_projected_select_order(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan)
 		emit_distinct_domains(&outer, query, plan);
 		appendStringInfoChar(&outer, ')');
 	}
-	if (query->sites && projected_aggregate_keys(query, plan))
-		publish_projected_aggregate_types(query, plan->projected_order);
+	if (query->sites && !query->is_select)
+		publish_projected_aggregate_types(query);
 	appendStringInfoString(&outer, " SELECT ");
 	if (plan->visible_group_results != NIL)
 	{
@@ -51536,6 +51536,10 @@ gql_match_preference(const GqlQuery *query, const GqlWorkingTypes *input, int en
 	return columns;
 }
 
+/* Local storage keys, not the regular identifiers of §21.3 SR 22–23.
+ * Start at zero for each heading. With immutable exclusions every
+ * collision advances past a different occupied ordinal, so k calls
+ * examine at most k + |names| + |available| candidates in total. */
 static char *
 next_order_column_name(const GqlValueType *names, const GqlValueType *available, int *sequence)
 {
@@ -51550,30 +51554,56 @@ next_order_column_name(const GqlValueType *names, const GqlValueType *available,
 	return name;
 }
 
-/* The sort scope resolves private aggregate inputs and public aliases
- * together. Only now is the type of the entire key available. Add it
- * to the logical RETURN and page, leaving the already stripped result
- * of the primitive statement unchanged. */
+/* §14.10 SR 4 c VII–XII. Physical slots can share an aggregate,
+ * including one already in RETURN. The logical heading needs one
+ * fresh column per written aggregate key, in occurrence order, before
+ * the extra grouping names. Deferred expressions are typed only after
+ * resolving the sort scope. Keep physical ordinals and the stripped
+ * primitive result unchanged. */
 static void
-publish_projected_aggregate_types(GqlQuery *query, List *keys)
+publish_projected_aggregate_types(GqlQuery *query)
 {
 	GqlQuerySites *sites = query->sites;
 	GqlWorkingTypes *output = &sites->projection.output;
-	List	   *fields = list_copy(output->preferred);
+	const GqlWorkingTypes *input = &sites->projection.input;
+	const GqlWorkingTypes *visible = &sites->primitive.output;
+	const GqlValueType *available = NULL;
+	List	   *fields = NIL;
 	ListCell   *cell;
 	int			id = 0;
 
-	foreach(cell, keys)
+	foreach(cell, query->terminal_keys)
 	{
 		const GqlOrderKey *key = lfirst(cell);
 		GqlValueType *type;
 		char	   *name;
 
-		if (key->column || !key->contains_aggregate)
+		if (!key->contains_aggregate)
 			continue;
-		name = next_order_column_name(output->table->element, output->record, &id);
-		type = gql_projection_site_type(key->expr, output->table->element, query->grouping == GQL_GROUP_NONE);
+		if (!available)
+		{
+			available = gql_amend_record_type(input->record, input->table->element);
+			fields = list_copy(visible->preferred);
+		}
+		name = next_order_column_name(visible->table->element, available, &id);
+		if (key->column > 0 && key->column <= list_length(query->projections))
+		{
+			const GqlTypeField *field = list_nth(output->preferred, key->column - 1);
+
+			type = field->type;
+		}
+		else
+			type = gql_projection_site_type(key->expr, output->table->element, query->grouping == GQL_GROUP_NONE);
 		fields = lappend(fields, gql_type_field(name, type));
+	}
+	if (!available)
+		return;
+	for_each_from(cell, output->preferred, list_length(visible->preferred))
+	{
+		const GqlTypeField *field = lfirst(cell);
+
+		if (gql_visible_binding_name(field->name))
+			fields = lappend(fields, lfirst(cell));
 	}
 	sites->return_table = gql_working_table(output->record, fields, false);
 	*output = sites->return_table;
@@ -52043,10 +52073,15 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan,
 			fields = lappend(fields, gql_type_field(name, type));
 		}
 	}
-	/* The physical DISTINCT extension already supplied these fields.
-	 * Keep them in the page input, never in the final heading. */
+	/* DISTINCT physically projects the additional grouping names.
+	 * An ordinary projected sort can have private aggregates but
+	 * still needs the grouping names in its logical heading. */
 	if (visible_groups != NIL)
+	{
+		if (!query->distinct && query->grouping == GQL_GROUP_EXPLICIT)
+			fields = list_concat(fields, order_columns(query, &projection->input, fields));
 		removed = gql_record_type(list_copy_tail(fields, list_length(visible_groups)), false);
+	}
 	/* Moving a projected expression to a late SQL sort does not
 	 * remove the corresponding logical ORDER BY. §14.10 SR 4 c)
 	 * still extends RETURN with the names available to that key. */

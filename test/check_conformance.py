@@ -1925,6 +1925,8 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(rules["4.7.1:P1"].verdict, "pass")
         for site in ("query_semantics/source_repertoire", "query_semantics/string_lengths"):
             self.assertIn(site, rules["4.7.1:P1"].tests.split())
+        for key in ("14.10:SR4", "21.3:SR22", "21.3:SR23"):
+            self.assertIn("query_minimum/generated_sort", rules[key].tests.split())
         for key in ("21.3:SR22", "21.3:SR23"):
             self.assertIn("query_minimum/private_slots", rules[key].tests.split())
         for key in ("21.3:SR22", "21.3:SR23", "6:SR7", "20.21:SR1", "20.21:SR2", "20.21:SR3",
