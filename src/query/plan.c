@@ -45920,12 +45920,17 @@ emit_exists_probe_dispatch(StringInfo sql, GqlQuery *query, GqlBindings *binding
 
 /* §4.8.1. Shared probes retain their own RETURN declarations. */
 static bool
-exists_occurrence_scope(const GqlQuery *child)
+exists_occurrence_body(const GqlQuery *child)
 {
 	return child->mutation == GQL_MUTATION_NONE && !child->is_select && !child->select_input &&
-		!child->select_where && child->grouping == GQL_GROUP_NONE && !child->yield_projection &&
-		!child->omitted_result &&
-		!gql_has_page(&child->initial_page) && !gql_has_page(&child->input_page) &&
+		!child->select_where && !child->yield_projection && !child->omitted_result &&
+		!gql_has_page(&child->initial_page) && !gql_has_page(&child->input_page);
+}
+
+static bool
+exists_occurrence_scope(const GqlQuery *child)
+{
+	return exists_occurrence_body(child) && child->grouping == GQL_GROUP_NONE &&
 		!gql_has_page(&child->result_page);
 }
 
@@ -46165,12 +46170,18 @@ exists_unit_occurrence_return(const GqlQuery *child)
 /* Only a standalone RETURN leaves this unit query's record untouched.
  * CALL, LET and FOR can introduce local names without any MATCH. */
 static bool
-exists_unit_occurrence_record(const GqlQuery *child)
+exists_standalone_body(const GqlQuery *child)
 {
-	return exists_unqualified_unit_return(child) && !child->composite_steps &&
-		!child->has_for_statement && !child->for_table && !child->for_ordinalities &&
+	return child->npatterns == 0 && !child->optional_match && exists_unqualified_occurrence(child) &&
+		!child->composite_steps && !child->has_for_statement && !child->for_table && !child->for_ordinalities &&
 		!child->inline_call && !child->call_input && !child->call_unit_page &&
 		!child->let_names && !child->star_values && !child->next_input && !child->nested_next_result;
+}
+
+static bool
+exists_unit_occurrence_record(const GqlQuery *child)
+{
+	return !child->distinct && exists_occurrence_return(child) && exists_standalone_body(child);
 }
 
 /* §14.1 SR 2. A shared unit RETURN can declare the outgoing record
@@ -46600,6 +46611,79 @@ bind_exists_unit_occurrence_input(const GqlExistsRun *run, GqlQuery *child,
 	child->program_input = representative->program_input;
 }
 
+/* §§14.11 GR 3 b), 16.17 SR 5. A shared EXISTS plan only
+ * decides nonemptiness. Resolve the written unit items and their
+ * public sort aliases in each occurrence, without running them. */
+static bool
+exists_closed_unit_items(const GqlExistsRun *run, const GqlQuery *child,
+						 const GqlQuery *representative)
+{
+	const GqlWorkingTypes *input = &representative->program_input;
+	ListCell   *cell;
+
+	if ((child->grouping != GQL_GROUP_IMPLICIT &&
+		 (child->grouping != GQL_GROUP_NONE || !child->result_page.order_by)) ||
+		child->return_star_position || child->implicit_exists_result || !child->projections ||
+		!exists_occurrence_body(child) || !exists_standalone_body(child) ||
+		child->result_page.limit || child->result_page.offset ||
+		!exists_occurrence_ambient_scope(run, child, representative) ||
+		!exists_standalone_body(representative) || !request_reference_diagnostics(representative) ||
+		representative->grouping != GQL_GROUP_NONE ||
+		gql_composite_output_record(representative) != input->record)
+		return false;
+
+	/* Check the whole scope before changing any item. An aggregate
+	 * with no operand is COUNT(*). No local or ambient names are
+	 * needed to resolve a closed scalar on the unit table. */
+	foreach(cell, child->projections)
+	{
+		const GqlExpr *item = lfirst(cell);
+		const GqlExpr *value = item;
+
+		if (!item->alias || gql_closed_field_type(input->record, item->alias))
+			return false;
+		if (item->kind == GQL_EXPR_AGGREGATE)
+		{
+			if (item->aggregate != GQL_AGG_COUNT && item->aggregate != GQL_AGG_MIN &&
+				item->aggregate != GQL_AGG_MAX && item->aggregate != GQL_AGG_SUM &&
+				item->aggregate != GQL_AGG_AVG)
+				return false;
+			value = item->operand;
+			if (!value && item->aggregate == GQL_AGG_COUNT)
+				continue;
+		}
+		if (!value || value->kind != GQL_EXPR_COMPOUND ||
+			!exists_heading_projection(value->compound))
+			return false;
+	}
+	foreach(cell, child->result_page.order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		if (key->expr->kind != GQL_EXPR_VARIABLE || !key->expr->variable ||
+			!select_output_alias(child, key->expr->variable))
+			return false;
+	}
+
+	return true;
+}
+
+static void
+bind_exists_unit_items(GqlQuery *child, const GqlQuery *representative)
+{
+	GqlBindings bindings = {.query = child};
+	GqlQueryPlan plan = {.request_semantics = true};
+	Oid			graphid = gql_type_oid("graphid");
+	ListCell   *cell;
+
+	child->program_input = representative->program_input;
+	child->working_graph = representative->working_graph;
+	resolve_result_layout(child, &bindings, &plan, graphid, NULL);
+	foreach(cell, child->projections)
+		resolve_result_expr(child, &bindings, &plan, lfirst(cell), graphid, GQL_USE_PROJECTION);
+	resolve_working_types(child, &plan, NULL, NIL, false);
+}
+
 static void
 bind_exists_occurrence_sites(const GqlExistsRun *run)
 {
@@ -46624,6 +46708,11 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 		if (child->sites || !representative->sites ||
 			!gql_unit_child_input(&representative->program_input))
 			continue;
+		if (exists_closed_unit_items(run, child, representative))
+		{
+			bind_exists_unit_items(child, representative);
+			continue;
+		}
 		bind_exists_unit_occurrence_input(run, child, representative);
 		/* Build the child's result from its own projection and the
 		 * immutable declaration of the common incoming scope. */

@@ -637,6 +637,72 @@ request_case_warning_occurrences(PGconn *conn, PggqlClientSession *session, Noti
 	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH warning_case')"));
 }
 
+/* §14.11 GR 3 b), GR 4 and §20.9 GR 5 b). pggql reports a
+ * warning for each eliminated NULL, before RETURN DISTINCT.
+ * Reading an alias again must not evaluate its aggregate again. */
+static void
+request_unit_pairs(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	char		sql[768];
+	PGresult   *res;
+
+	for (int distinct = 0; distinct < 2; distinct++)
+		for (int twice = 0; twice < 2; twice++)
+		{
+			int			start = seen->eliminations;
+			int			done = seen->completions;
+
+			snprintf(sql, sizeof(sql),
+					 "SELECT z,a FROM gql.request('USE client_unit_averages MATCH (:L) "
+					 "RETURN %sMIN(DISTINCT NULLIF(1,1)) AS z,%s AS a "
+					 "ORDER BY a,z DESC,z ASC') t(z numeric,a numeric)",
+					 distinct ? "DISTINCT " : "", twice ? "MIN(DISTINCT NULLIF(1,1))" : "NULLIF(1,1)");
+			res = session_request(conn, session, sql);
+			check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == (distinct ? 1 : 4) &&
+				  seen->eliminations == start + (twice ? 8 : 4) && seen->completions == done + 1,
+				  "unit projection warnings did not follow written aggregate occurrences");
+			for (int i = 0; i < PQntuples(res); i++)
+				check(PQgetisnull(res, i, 0) && PQgetisnull(res, i, 1), "expected two NULL columns");
+			PQclear(res);
+			expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+		}
+
+	/* Compare independent and shared probes. The second child fails
+	 * only if reached. Check recovery on the same connection. */
+	for (int shared = 0; shared < 2; shared++)
+		for (int reach = 1; reach >= 0; reach--)
+		{
+			int			start = seen->eliminations;
+			int			done = seen->completions;
+
+			snprintf(sql, sizeof(sql),
+					 "SELECT v FROM gql.request('USE client_unit_averages RETURN CASE '||repeat("
+					 "'WHEN EXISTS { RETURN DISTINCT COUNT(NULL) AS z,MIN(NULLIF(1/1,1)) AS a "
+					 "ORDER BY a,z DESC,z ASC }%s THEN FALSE "
+					 "WHEN EXISTS { RETURN DISTINCT COUNT(NULL) AS y,MIN(NULLIF(1/0,1)) AS b "
+					 "ORDER BY b,y DESC,y ASC } THEN TRUE ',%d)||'ELSE FALSE END AS v') t(v boolean)",
+					 reach ? " AND FALSE" : "", shared ? 90 : 1);
+			res = session_request(conn, session, sql);
+			if (reach)
+			{
+				const char *state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+
+				check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && !strcmp(state, "22012") &&
+					  seen->eliminations == start + 3 && seen->completions == done &&
+					  PQtransactionStatus(conn) == PQTRANS_IDLE, "unit pair exception after NULL warnings");
+				expect_session_status(session, "22012", "error: data exception - division by zero");
+			}
+			else
+			{
+				check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+					  !strcmp(PQgetvalue(res, 0, 0), "f") && seen->eliminations == start + 2 &&
+					  seen->completions == done + 1, "unselected unit pair ran or inherited a failure");
+				expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+			}
+			PQclear(res);
+		}
+}
+
 /* §§14.11 GR3b and 20.9 GR5b. Constant AVG operands still belong to
  * each binding occurrence, before RETURN DISTINCT removes duplicates. */
 static void
@@ -709,6 +775,7 @@ request_unit_averages(PGconn *conn, PggqlClientSession *session, Notices *seen)
 		  "child RETURN shared unit AVG evaluations");
 	PQclear(res);
 	expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+	request_unit_pairs(conn, session, seen);
 	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH client_unit_averages')"));
 }
 

@@ -3205,6 +3205,54 @@ ROLLBACK;
 CREATE FUNCTION pg_temp.check_shared_exists_return_sites(text,text,integer,boolean,boolean DEFAULT true,
     gql.parameter[] DEFAULT ARRAY[]::gql.parameter[],integer DEFAULT -1) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_return_sites' LANGUAGE C STRICT;
+-- §§14.11 GR3-4 and 16.17 SR5. The second lexical RETURN is
+-- unselected, but its columns and keys still need declarations.
+BEGIN;
+DO $shared_unit_pairs$
+DECLARE
+    src record;
+    form record;
+    quantifier text;
+    keys text;
+    first_item text;
+    second_item text;
+    arms text;
+    control text;
+    q text;
+BEGIN
+    FOR src IN SELECT * FROM (VALUES
+        ('',1),('OPTIONAL MATCH (p:PairMissing) ',1),('MATCH (:PairMissing) ',0)
+    ) AS sources(prefix,nrows) LOOP
+    FOR form IN SELECT * FROM (VALUES
+        ('1 AS z,2 AS a','1 AS y,2 AS b'),
+        ('MIN(1) AS z,MIN(1) AS a','MIN(1) AS y,MIN(1) AS b'),
+        ('MAX(1/1) AS z,MIN(1) AS a','MAX(2/2) AS y,MIN(2) AS b'),
+        ('MIN(1) AS z,MAX(NULLIF(1,1)) AS a','MIN(2) AS y,MAX(NULLIF(2,2)) AS b'),
+        ('MIN(1) AS z,1 AS a','MIN(1) AS y,1 AS b'),
+        ('COUNT(*) AS z,COUNT(*) AS a','COUNT(*) AS y,COUNT(*) AS b'),
+        ('COUNT(NULL) AS z,COUNT(NULL) AS a','COUNT(NULL) AS y,COUNT(NULL) AS b'),
+        ('SUM(1) AS z,AVG(1) AS a','SUM(1) AS y,AVG(1) AS b')
+    ) AS expressions(left_items,right_items) LOOP
+    FOREACH quantifier IN ARRAY ARRAY['','DISTINCT '] LOOP
+    FOREACH keys IN ARRAY ARRAY['',' ORDER BY z DESC,z ASC,a',' ORDER BY a,z DESC,z ASC'] LOOP
+        first_item := quantifier||form.left_items||keys;
+        second_item := quantifier||form.right_items||translate(keys,'za','yb');
+        arms := 'WHEN EXISTS { RETURN '||first_item||' } THEN FALSE '||
+                'WHEN EXISTS { RETURN '||second_item||' } THEN TRUE ';
+        q := src.prefix||'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+        control := src.prefix||'RETURN CASE '||arms||'ELSE TRUE END AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+           AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
+        ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,false),control;
+        ASSERT (SELECT count(*)=src.nrows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
+                FROM gql.request(q) t(v boolean)),control;
+    END LOOP;
+    END LOOP;
+    END LOOP;
+    END LOOP;
+END $shared_unit_pairs$;
+ROLLBACK;
+
 BEGIN;
 DO $shared_exists_mixed_projection$
 DECLARE

@@ -8594,9 +8594,15 @@ checked_return_row(const GqlQuery *q)
 		VERIFY(item.declared && item.declared->record == sites->primitive.input.record);
 		VERIFY(item.declared->table == sites->primitive.input.table);
 		VERIFY(item.row == child && item.row->table != item.declared->table);
-		VERIFY(item.operand && item.operand->record == item.row->record);
+		VERIFY(item.operand);
 		if (expr->unit_scalar || (expr->operand && gql_is_vertical_aggregate(expr)))
-			VERIFY(item.operand->table && item.operand->table != item.row->table);
+		{
+			/* return_record takes the table element when the outer
+			 * record is empty, even with two empty headings. */
+			VERIFY(item.operand->record == (item.row->record->fields ?
+											item.row->record : item.row->table->element));
+			VERIFY(gql_unit_child_input(item.operand) && item.operand->table != item.row->table);
+		}
 		else
 			VERIFY(item.operand == item.row);
 	}
@@ -10109,6 +10115,62 @@ pg_gql_test_shared_exists_projection_sites(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §§14.11 GR 3 b), 16.17 SR 5. Check the unit inputs and the
+ * original keys, including a tail removed by physical compaction. */
+static void
+check_shared_unit_order(const GqlQuery *child, const GqlQuery *control, const List *written)
+{
+	const GqlQuerySites *sites = child->sites;
+	const GqlValueType *row = checked_return_row(child);
+	const GqlPageClause *page = &child->result_page;
+	const GqlPageSites *order;
+	ListCell   *cell;
+	ListCell   *other;
+
+	VERIFY(child->distinct == control->distinct && list_length(child->projections) == 2);
+	VERIFY(gql_unit_child_input(&sites->return_row));
+	VERIFY(gql_same_working_sites(&sites->projection.input, &child->program_input));
+	forboth(cell, child->projections, other, control->projections)
+	{
+		const GqlExpr *expr = lfirst(cell);
+		const GqlExpr *independent = lfirst(other);
+		GqlReturnItemSites item = gql_ungrouped_item(sites, expr);
+		const GqlValueType *field = gql_closed_field_type(row, expr->alias);
+		const GqlValueType *type = gql_projection_site_type(expr, item.operand->record, true);
+
+		VERIFY(field && type && !gql_type_precedence(field, type));
+		VERIFY(expr->kind == independent->kind);
+		if (expr->kind == GQL_EXPR_AGGREGATE && expr->operand)
+		{
+			GqlReturnItemSites ref = gql_ungrouped_item(control->sites, independent);
+			const GqlValueType *expected;
+
+			VERIFY(independent->operand && ref.operand);
+			VERIFY(item.operand == &sites->aggregate_row && gql_unit_child_input(item.operand));
+			expected = gql_projection_site_type(independent->operand, ref.operand->record, false);
+			type = gql_projection_site_type(expr->operand, item.operand->record, false);
+			VERIFY(type && expected && !gql_type_precedence(type, expected));
+		}
+	}
+	VERIFY(list_length(written) == 3 && page->order_by);
+	order = check_bound_page(page, page->order_by, 2, list_length(child->program_input.record->fields), false);
+	foreach(cell, written)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+		const GqlExpr *first = linitial(child->projections);
+		int			index = foreach_current_index(cell);
+		bool		leading = !strcmp(first->alias, ((GqlOrderKey *) linitial(written))->expr->variable);
+		int			column = (leading ? index < 2 : index > 0) ? 1 : 2;
+		const GqlTypeField *field = list_nth(sites->projection.output.preferred, column - 1);
+		const GqlValueType *type;
+
+		VERIFY(key->column == column && !strcmp(key->expr->variable, field->name));
+		VERIFY(key->descending == (index == (leading ? 0 : 1)));
+		type = gql_projection_site_type(key->expr, order->key.record, true);
+		VERIFY(type && !gql_type_precedence(type, field->type));
+	}
+}
+
 /* §§14.11 SR 11 and 20.7 SR 5. Shared items keep their declared
  * types at the lexical RETURN ordinals. */
 PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_return_sites);
@@ -10129,6 +10191,7 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 	HTAB	   *parameters;
 	List	   *occurrences;
 	List	   *controls;
+	List	   *written = NIL;
 	ListCell   *cell;
 	int			present = 0;
 	int			second_sites = 0;
@@ -10138,6 +10201,12 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 	parameters = gql_read_bound_parameters(arguments, true);
 	query = parse_test_request_with_parameters(source, parameters);
 	occurrences = case_exists_occurrences(linitial(query->projections));
+	foreach(cell, occurrences)
+	{
+		const GqlExpr *probe = lfirst(cell);
+
+		written = lappend(written, list_copy(probe->exists_match->result_page.order_by));
+	}
 	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
 	reference = parse_test_request_with_parameters(independent, parameters);
 	VERIFY(gql_plan_query(reference, &working, NULL, false, false, false, false, false, false, NULL));
@@ -10177,6 +10246,8 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 				VERIFY(!record && !child->program_input.record);
 			continue;
 		}
+		if (list_nth(written, index))
+			check_shared_unit_order(child, control->exists_match, list_nth(written, index));
 		present++;
 		second_sites += index % 2;
 		VERIFY(!sites->match_count && gql_linear_sites_match(sites));
