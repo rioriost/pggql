@@ -1,3 +1,82 @@
+<a id="p1-sort-inheritance-rebuild"></a>
+## P1　ORDER BY・RETURN の入力継承と中断後の再検証（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `83750d4` から継続。ローカル main は `470e17a`。
+検証候補は `7f66872e7f8d3f369f02a5fe177a623c99f944fe`（tree `48db2e99ffc7599ab2b91faa2c555ef165222099`）。
+[前回の整理](.local-work/cleanup-7f66872/README.md)で中断した実行を合否に含めず、新規の検証先に
+Git から展開し直した。[入力照合](.local-work/p0/p1-sort-inheritance-rebuild/prepare.log)で
+中断時のアーカイブ、実行入力、台帳入力の指紋と一致。全構成を再ビルドした。
+**P1 は未達**。今回の新規合格は 0 件。[完了計画](docs/p1_plan_ja.md)を参照。
+
+### C5・C19　§4.8.1 D3・D4、§14.11 SR3～10、§16.17 SR5
+
+- カンマはリスト、方向指定は各指定から入力を継承する。方向省略時は実効 ASC。
+  §16.17 SR5(c–d) で補正したレコードと実体単位表を受け取るのはキー。
+  [型検査](test/types.c)は方向と区切りを独立に評価するとは仮定せず、
+  構文に現れた順序と、短縮前の各指定の入力、区切りの両側、子の EXISTS の入力を照合した。
+- [回帰](test/sql/query_minimum.sql)の `return_inheritance` は量指定子の省略、ALL、DISTINCT と
+  星印、明示列を組み合わせた 6 例。外側の p は固定名であり、星印は a,z の順、明示列は z,a の順。
+  展開時の区切りを明示のカンマの標本に含めない。`correlated_order` は 1,152 例で
+  [短縮前の 136,320 指定](.local-work/p0/p1-sort-inheritance-rebuild/7f66872/terminal.log)の型、列番号と方向を確認した。
+- [両版での追加照合](.local-work/p0/p1-sort-inheritance-rebuild/7f66872/directions.log)は各版で
+  相関した 3 指定 768 例、LIMIT 後の選択 1,000 例、3 列と先頭列の逆方向再指定 2,000 例。
+  [構文の対照](.local-work/p0/p1-sort-inheritance-rebuild/7f66872/syntax.log)は有効 32 例と
+  拒否 64 例。拒否のうち 40 例で gql.flag の両形式が 42601、gql.request は 42000。
+  診断の違いは要審査。GB03、GQ13 等の任意機能を最低適合の合格数に加えていない。
+- [継承の標本](test/conformance/site-defaults.csv)に 281→788、282→284、129→483、129→786、
+  130→788 を追加した。§4.8.1 D3・D4 は他の構文が残り部分判定。
+  §14.10 SR4(c) の非 DISTINCT 相関時の固定名と §16.17 SR5 の書換え経路も保留。
+  次は RETURN 項目の別名と識別子の関係を §14.11 SR8～10 と照合する。
+
+### 検証後の整理
+
+- 検証先は `.local-work/p0/p1-sort-inheritance-rebuild`。PG19 の追加試験で前回の停止済み
+  コンテナと名前が重複した。マウント元を確認して古いコンテナを削除し、
+  [未実行分](.local-work/p0/p1-sort-inheritance-rebuild/continue19.sh)は名前を自動生成して実行した。
+  初回の起動失敗は試験結果に算入しない。旧版の比較には
+  [当時の検証記録にあるモジュールの指紋](.local-work/p0/p1-sort-inheritance-rebuild/historical.log)を用いた。
+- 以降も候補ごとに、全試験終了後に[終了処理](.local-work/p0/p1-sort-inheritance-rebuild/finish.sh)で
+  照合、[整理](.local-work/p0/p1-sort-inheritance-rebuild/retain.py)、[再照合](.local-work/p0/p1-sort-inheritance-rebuild/audit-retained.py)
+  を順番に行う。次回は新しい検証先に手順を複製し、候補と比較元、判定の想定差分を更新する。
+  ログと規則台帳、検証スクリプト、入力と生成物の指紋は残す。
+- [削除記録](.local-work/p0/p1-sort-inheritance-rebuild/7f66872/cleanup.json)は
+  Git と一致した展開先 702 ファイル、アーカイブとパッケージ 9 点、計 398.3 MiB。
+  `bash .local-work/p0/p1-sort-inheritance-rebuild/finish.sh` の再実行は保存済みの資料だけを照合する。
+  削除前の指紋一覧は再構成できるが、バイナリを再検査する場合は再ビルドが必要。
+- [中断時の展開先](.local-work/p0/p1-sort-inheritance/7f66872/interrupted-cleanup.json)も Git と照合して整理した。
+  試行時の 2 つのアーカイブでは候補と異なる各 5 ファイルを `draft-files.tar.gz` に保存し、
+  復元できることを全ファイルで確認した。中断時のログは残している。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-sort-inheritance-rebuild/7f66872/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+前回の[検証用コンテナの設定](.local-work/p0/p1-open-null-arithmetic/ee781df/tmpfs.diff)を継続し、
+`/tmp` に tmpfs を使い、メモリ上限を 12g にした。製品の設定に変更はない。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`18d6d5c` との差](.local-work/p0/p1-sort-inheritance-rebuild/7f66872/bookworm/delta.json)は
+§4.8.1 D3・D4 の試験参照と判定根拠のみ。
+[配布物での追加試験 各 85 本](.local-work/p0/p1-sort-inheritance-rebuild/7f66872/verify-aux.log)のログと配布物の指紋も照合。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-sort-inheritance-rebuild/7f66872/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-sort-inheritance-rebuild/7f66872/routes.log)は
+標本 100、明示指定 27、要審査 680。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-sort-inheritance-rebuild/7f66872/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `37a4446cca4de21ff1e0a63e76315248e0b79ed568e996f484ac11f71f86e5d5`
+- 実行入力 `898ce7ac6caf0135577d7a669c88da3532518c171fff052600b0a266dad5c281`
+- 台帳入力 `2d46d20e4a2a492e58aeb96353f8d0857e859bf24d21e04accee2c57004a9738`
+- 4 構成共通の規則台帳 `93cdb4d392cfaa8608dd6ca813b1347da7d1e259dd0d53af8fd2d6b672e14eea`
+- [証拠一覧](.local-work/p0/p1-sort-inheritance-rebuild/evidence.sha256) `c5597cd6452751f939149340eb28c53489c4d8dca6d9945c0426606084f3ae0e`
+
+
 <a id="p1-packed-order-input"></a>
 ## P1　連続する ORDER BY と次の MATCH の入力（2026-12-26 JST）
 
