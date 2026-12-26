@@ -1098,6 +1098,7 @@ def compiled_walks(query):
 
 def alias_branch(parser):
     pattern = (r'^\t+if \(keyword\(parser, "AS"\)\)\n\t+\{\n\t+next_token\(parser\);\n'
+               r'(?:\t+/\*(?:(?!\*/).)*\*/\n)?\t+start\.start = parser->start;\n'
                r'\t+record_name_span\(parser, &expr->alias_span\);.*?(?=^\t+if \(expr->alias != NULL\))')
     branches = re.findall(pattern, parser, re.MULTILINE | re.DOTALL)
     if len(branches) != 1 or "find_let_binding" not in branches[0]:

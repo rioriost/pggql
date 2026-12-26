@@ -482,7 +482,7 @@ alias_of(unsigned shape, const char *alias)
 #undef name_token
 #undef identifier
 #undef record_name_span
-	if (parser->id || !expr->alias || expr->alias[1])
+	if (parser->id || !expr->alias || expr->alias[1] || (alias && start.start != parser->start))
 		exit(22);
 	return expr->alias[0];
 }

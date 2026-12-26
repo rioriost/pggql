@@ -800,7 +800,8 @@ class AuditTests(unittest.TestCase):
         self.assertIn("expand_simple_case_condition", bodies)
         parser = (query / "parse.c").read_text()
         self.assertIn("find_let_binding", alias_branch(parser))
-        for bad in (parser + parser, parser.replace("find_let_binding", "other")):
+        for bad in (parser + parser, parser.replace("find_let_binding", "other"),
+                    parser.replace("start.start = parser->start;", "start.start = parser->cursor;")):
             with self.assertRaises(ValueError):
                 alias_branch(bad)
 
