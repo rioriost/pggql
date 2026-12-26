@@ -14924,13 +14924,16 @@ check_contextless_arithmetic(const GqlScalarExpr *expr)
 		check_arithmetic_family(expr, GQL_DEFAULT_NULL_OID);
 }
 
+/* §14.11 SR 10–11. Grouping does not supply a type to a WHERE
+ * predicate or to the expression defining a nonaggregate column.
+ * In particular COUNT(*) has a declaration only for its own column. */
 static bool
-flat_fixed_read(const GqlQuery *query, const GqlQueryPlan *plan)
+fixed_return_read(const GqlQuery *query, const GqlQueryPlan *plan)
 {
 	return plan->request_semantics && !plan->argument_plan &&
 		!query->is_select && !query->exists_depth && !query->select_input &&
 		!query->composite_steps && !query->next_input &&
-		query->grouping == GQL_GROUP_NONE && can_stage_fixed_predicates(query);
+		can_stage_fixed_predicates(query);
 }
 
 /* Only an unannotated literal or a wholly untyped arithmetic tree
@@ -15098,35 +15101,46 @@ check_nested_choice_null_signs(GqlScalarExpr *expr)
 	list_free(results);
 }
 
-/* §20.7 SR 5 combines the declared result expressions. None of
- * these result arms can establish a numeric declaration for arithmetic. */
-static void
-check_choice_result_null_signs(const GqlScalarExpr *expr)
+/* §20.7 SR 5. A nested choice can still have a typed sibling in
+ * an enclosing choice. Collect a witness but defer the diagnostic
+ * until all result arms have been checked, excluding predicates. */
+static bool
+untyped_choice_results(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic)
 {
-	GqlScalarExpr *arithmetic_result = NULL;
 	List	   *results;
 	ListCell   *cell;
+	bool		untyped = true;
 
+	check_stack_depth();
 	if (!comparison_inference_source(expr) || expr->coalesce_removed_null)
-		return;
+		return false;
 	results = choice_results(expr);
 	foreach(cell, results)
 	{
-		GqlScalarExpr *result = lfirst(cell);
+		const GqlScalarExpr *result = lfirst(cell);
 
 		if (result == NULL)
 			continue;			/* Implicit ELSE NULL. */
-		if (!comparison_inference_source(result) || !untyped_null_factor(result))
-		{
-			arithmetic_result = NULL;
+		if (is_choice(result))
+			untyped = untyped_choice_results(result, arithmetic);
+		else
+			untyped = comparison_inference_source(result) && untyped_null_factor(result);
+		if (!untyped)
 			break;
-		}
-		if (arithmetic_result == NULL && scalar_is_arithmetic(result))
-			arithmetic_result = result;
+		if (*arithmetic == NULL && scalar_is_arithmetic(result))
+			*arithmetic = result;
 	}
 	list_free(results);
-	if (arithmetic_result != NULL)
-		check_contextless_arithmetic(arithmetic_result);
+	return untyped;
+}
+
+static void
+check_choice_result_null_signs(const GqlScalarExpr *expr)
+{
+	const GqlScalarExpr *arithmetic = NULL;
+
+	if (untyped_choice_results(expr, &arithmetic) && arithmetic != NULL)
+		check_contextless_arithmetic(arithmetic);
 }
 
 /* §20.7 SR 1 b) and SR 5. The ELSE occurrence of V1 does not
@@ -15222,7 +15236,7 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 	List	   *group_keys = NIL;
 	Bitmapset  *grouped_elements = NULL;
 	bool		fixed;
-	bool		flat_return = flat_fixed_read(query, plan);
+	bool		fixed_return = fixed_return_read(query, plan);
 	bool		check_aggregate_arguments;
 
 	/* Both terminal and nested requests use the extended RETURN. */
@@ -15243,9 +15257,9 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 		plan->unit_return_aggregates = true;
 		query->grouping = GQL_GROUP_NONE;
 	}
-	/* Check the written argument before compact_return_conditionals
-	 * removes any bare NULLs. Grouping is still implicit here. */
-	check_aggregate_arguments = query->grouping == GQL_GROUP_IMPLICIT &&
+	/* Check the written arguments before compact_return_conditionals
+	 * removes any bare NULLs or unit grouping is applied. */
+	check_aggregate_arguments = query->grouping != GQL_GROUP_NONE &&
 		request_reference_diagnostics(query) && can_stage_fixed_predicates(query);
 	foreach(cell, query->projections)
 	{
@@ -15255,12 +15269,12 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 
 		if (check_aggregate_arguments && (aggregate || expr->unit_scalar))
 			check_unit_expression_null_signs(expr);
-		if (flat_return && expr->kind == GQL_EXPR_COMPOUND && !expr->order_key)
+		if (fixed_return && expr->kind == GQL_EXPR_COMPOUND && !expr->order_key)
 		{
 			GqlScalarExpr *scalar = expr->compound;
 
 			check_contextless_arithmetic(scalar);
-			if (!expr->unit_scalar && expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS &&
+			if (!expr->unit_scalar && (is_choice(scalar) || expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS) &&
 				!query->batched_fixed_match && !query->exists_bodies && !query->table_expressions)
 			{
 				if (is_choice(scalar))
@@ -15319,6 +15333,8 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 					 errmsg("GQL GROUP BY cannot use a vertical aggregate"),
 					 internalerrquery(query->source),
 					 internalerrposition(key->position)));
+		if (check_aggregate_arguments && key->kind == GQL_EXPR_COMPOUND)
+			check_scalar_operand_null_signs(key->compound);
 		if (plan->request_semantics && can_stage_fixed_predicates(query) &&
 			!query->is_select && key->kind == GQL_EXPR_COMPOUND &&
 			key->scalar_terms > GQL_QUERY_MAX_RESULT_TERMS)
@@ -17743,7 +17759,7 @@ resolve_chained_match_where(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("GQL chained MATCH WHERE supports only singleton predicates")));
 		}
-		if (flat_fixed_read(query, plan))
+		if (fixed_return_read(query, plan))
 			check_boolean_where_null_signs(clause->where);
 		query->clause_predicate = true;
 		resolve_predicate(query, bindings, plan, clause->where, graphid, parameters, -1, NULL);
@@ -46167,14 +46183,14 @@ check_exists_null_inputs(const GqlQuery *match)
 			check_boolean_where_null_signs(match->match_clauses[i].where);
 	if (match->select_where)
 		check_boolean_where_null_signs(match->select_where);
-	if (match->grouping != GQL_GROUP_NONE)
-		return;
+	/* A sibling aggregate does not type this projection. Inspect each
+	 * written occurrence before sharing the child plan. */
 	foreach(cell, match->projections)
 	{
 		const GqlExpr *item = lfirst(cell);
 
 		if (item->kind == GQL_EXPR_COMPOUND && !item->order_key && !item->unit_scalar &&
-			item->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
+			(is_choice(item->compound) || item->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS))
 			check_scalar_operand_null_signs(item->compound);
 	}
 }
@@ -51400,7 +51416,7 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 		resolve_chained_match_where(query, &bindings, plan, graphid, parameters);
 	else if (query->where != NULL)
 	{
-		if (flat_fixed_read(query, plan) && !query->batched_fixed_match)
+		if (fixed_return_read(query, plan) && !query->batched_fixed_match)
 		{
 			if (query->where->kind == GQL_PREDICATE_TEST)
 			{

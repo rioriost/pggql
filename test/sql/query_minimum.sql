@@ -4166,6 +4166,86 @@ BEGIN
     END LOOP;
 END $selector_choices$;
 
+-- §14.11 SR 10–11. COUNT(*) cannot supply a declaration to a
+-- neighbouring expression, even if EXISTS discards both columns.
+DO $grouped_null_inputs$
+DECLARE
+    arg text;
+    item text;
+    src text;
+    body text;
+    q text;
+    detail text;
+    flags text[];
+    wanted int;
+BEGIN
+    FOREACH arg IN ARRAY ARRAY['NULL+NULL','-NULL'] LOOP
+        FOREACH item IN ARRAY ARRAY[
+            arg,format('COALESCE(%s,1)',arg),format('CASE WHEN TRUE THEN %s ELSE NULL END',arg),
+            format('COALESCE(NULL,CASE WHEN FALSE THEN %s ELSE NULL END)',arg),
+            format('CASE WHEN FALSE THEN COALESCE(NULL,%s) ELSE NULL END',arg)
+        ] LOOP
+            FOREACH src IN ARRAY ARRAY['','MATCH (:SliceEmpty) ','MATCH (:SliceRow) '] LOOP
+                FOREACH body IN ARRAY ARRAY[
+                    'RETURN %s AS v, COUNT(*) AS c',
+                    'RETURN DISTINCT %s AS v, COUNT(*) AS c ORDER BY v',
+                    'RETURN %s AS v, COUNT(*) AS c GROUP BY v',
+                    'RETURN %s AS v, COUNT(*) AS c GROUP BY ()'
+                ] LOOP
+                    q := src || format(body,item);
+                    flags := CASE WHEN body LIKE '%GROUP BY%' THEN ARRAY['GQ15'] ELSE ARRAY[]::text[] END;
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags
+                        AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(v numeric,c bigint);
+                        RAISE EXCEPTION 'accepted untyped result next to COUNT in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                        ASSERT SQLERRM='GQL arithmetic requires numeric operands'
+                            AND detail='Status: error: syntax error or access rule violation',q;
+                    END;
+                    q := 'RETURN FALSE AND EXISTS { ' || q || ' } AS hit';
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(hit boolean);
+                        RAISE EXCEPTION 'accepted invalid result inside EXISTS in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        ASSERT SQLERRM='GQL arithmetic requires numeric operands',q;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+        FOREACH body IN ARRAY ARRAY[
+            'MATCH (:SliceRow) RETURN COUNT(%s) AS c GROUP BY ()',
+            'MATCH (:SliceEmpty) RETURN SUM(%s) AS c GROUP BY ()',
+            'MATCH (:SliceRow) RETURN COUNT(*) AS c GROUP BY %s',
+            'MATCH (:SliceEmpty) WHERE (%s) IS NULL RETURN COUNT(*) AS c',
+            'MATCH (:SliceRow) WHERE TRUE MATCH (:SliceEmpty) WHERE (%s) IS NULL RETURN COUNT(*) AS c',
+            'MATCH (:SliceRow) RETURN COALESCE('||repeat('NULL,',520)||'%s,1) AS v, COUNT(*) AS c'
+        ] LOOP
+            q := 'RETURN EXISTS { ' || format(body,arg) || ' } AS hit';
+            BEGIN
+                PERFORM FROM gql.request(q) t(hit boolean);
+                RAISE EXCEPTION 'accepted untyped arithmetic in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM='GQL arithmetic requires numeric operands',q;
+            END;
+        END LOOP;
+    END LOOP;
+    FOREACH src IN ARRAY ARRAY['','MATCH (:SliceEmpty) ','MATCH (:SliceRow) '] LOOP
+        wanted := CASE src WHEN '' THEN 1 WHEN 'MATCH (:SliceEmpty) ' THEN 0 ELSE 2 END;
+        FOREACH item IN ARRAY ARRAY['NULL+1','CAST(NULL AS INT32)+NULL',
+            'CASE WHEN TRUE THEN COALESCE(NULL,-NULL) ELSE 1 END',
+            'COALESCE(NULL,CASE WHEN TRUE THEN NULL+1 ELSE NULL END)'] LOOP
+            q := src||format('RETURN %s AS v, COUNT(*) AS c',item);
+            ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NULL AND c=1)=wanted
+                    FROM gql.request(q) t(v numeric,c bigint)),q;
+        END LOOP;
+        q := src||'RETURN COALESCE(1,CASE WHEN TRUE THEN -NULL ELSE NULL END) AS v, COUNT(*) AS c';
+        ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v=1 AND c=1)=wanted
+                FROM gql.request(q) t(v numeric,c bigint)),q;
+    END LOOP;
+END $grouped_null_inputs$;
+
 -- §§19.5 and 20.7 SR 1. Test the recursive expansion as written,
 -- including independent null tests hidden in a skipped ELSE arm.
 DO $recursive_choice_inputs$
