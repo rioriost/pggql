@@ -11843,7 +11843,10 @@ scan_captured_primary(GqlParser *parser, GqlCapturedPrimaryKey *key,
 		if (parser->token != ')')
 			return false;
 		next_capture_token(parser);
-		key->requires_lazy |= key->extra_terms != 0 && !decimal;
+		/* A sign inside parentheses belongs to a separate primary.
+		 * It can raise a type or range error even without a dyadic
+		 * operator. A later NULL term may skip this entire prefix. */
+		key->requires_lazy |= !decimal && (key->grouped_sign != 0 || key->extra_terms != 0);
 	}
 	(*terms)++;
 	return parser->token != '.';
@@ -12151,6 +12154,9 @@ compact_captured_arithmetic(GqlParser *parser, GqlScalarExpr *left, int depth,
 	expr->arithmetic_steps = pq_endtypsend(&steps);
 	expr->captured_rhs_count = count;
 	expr->captured_lazy_rhs = lazy_rhs;
+	/* A seed outside the replay language stays under its SQL NULL guard.
+	 * In this case the scanner accepts only simple right inputs and signs. */
+	expr->captured_sql_seed = lazy_rhs && !computed;
 	return expr;
 }
 

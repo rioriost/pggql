@@ -4765,7 +4765,8 @@ eval_wide_replay(FunctionCallInfo fcinfo, bool floating)
 		if (pq_getmsgint(&code, 4) != GQL_BOOL_TERM_CAPTURED)
 			invalid_boolean_program();
 	}
-	else if (kind != GQL_BOOL_INPUT_CAPTURED_ADDITIONS && kind != GQL_BOOL_INPUT_INTEGER_ADDITIONS)
+	else if (kind != GQL_BOOL_INPUT_CAPTURED_ADDITIONS && kind != GQL_BOOL_INPUT_INTEGER_ADDITIONS &&
+			 kind != GQL_BOOL_INPUT_LAZY_ADDITIONS)
 		invalid_boolean_program();
 	for (int i = 0; i < 2; i++)
 	{
@@ -4781,7 +4782,7 @@ eval_wide_replay(FunctionCallInfo fcinfo, bool floating)
 	if (kind == GQL_BOOL_INPUT_INTEGER_ADDITIONS)
 		value = eval_integer_additions(&code, &inputs);
 	else
-		value = eval_captured_arithmetic(&code, &inputs, product, false, NULL, 0);
+		value = eval_captured_arithmetic(&code, &inputs, product, kind == GQL_BOOL_INPUT_LAZY_ADDITIONS, NULL, 0);
 	pq_getmsgend(&code);
 	if (!value.value)
 		PG_RETURN_NULL();

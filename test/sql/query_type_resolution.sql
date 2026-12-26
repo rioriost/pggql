@@ -2407,6 +2407,72 @@ BEGIN
     END LOOP;
 END $arithmetic_candidates$;
 
+-- §5.3.2.1 and §20.21 GR 1, 3, 5. A NULL right term skips
+-- the entire additive prefix, including a parenthesized sign.
+-- Within a product, (-n.y) is itself a primary and must be evaluated.
+DO $grouped_sign_prefix$
+DECLARE
+    item record;
+    sample record;
+    suffix text;
+    prefix constant text := 'MATCH (h:H) OPTIONAL MATCH (h)-[:R]->(n:N) RETURN ';
+    q text;
+    detail text;
+    v gql.property_scalar;
+    key text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH sign_prefix ANY');
+    PERFORM gql.request('USE sign_prefix INSERT (:H)-[:R]->(:N)');
+    FOREACH key IN ARRAY ARRAY['x','missing'] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            (gql.pack_property_scalar('-2147483648'::integer),'22003'),
+            (gql.pack_exact_scalar(-2147483648.000),'22003'),
+            (gql.pack_exact_scalar(-9223372036854775808.000),'22003'),
+            (gql.pack_property_scalar(true),'22G03')
+        ) AS t(y,state) LOOP
+            UPDATE sign_prefix.nodes SET properties=gql.pack_property_map(
+                ARRAY[key,'y'],ARRAY[NULL,item.y]) WHERE 'N'=ANY(labels);
+            FOREACH suffix IN ARRAY ARRAY['',repeat(' + 0',260),repeat(' + 0',520)] LOOP
+                FOR sample IN SELECT * FROM (VALUES
+                    ('1 + (-n.y) + n.x',false),('1 + (+n.y) + n.x',false),
+                    ('1 + -n.y + n.x',false),('1 + (-n.y+0) + n.x',false),
+                    ('1 + (-n.y) * 1 + n.x',false),('1 - (-n.y) - n.x',false),
+                    ('n.x * -(n.y)',false),('(-n.y) + n.x',false),
+                    ('n.x + -n.y',true),('1 + (-n.y) * n.x',true),
+                    ('n.x + (-n.y)',true),('(-n.y) * n.x',true)
+                ) AS f(body,reached) LOOP
+                    q := prefix||sample.body||suffix||' AS v';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),left(q,100);
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'sign_prefix')),left(q,100);
+                    BEGIN
+                        SELECT z INTO STRICT v FROM gql.request('USE sign_prefix '||q) t(z gql.property_scalar);
+                        ASSERT NOT sample.reached AND v IS NULL,left(q,100);
+                    EXCEPTION WHEN SQLSTATE '22G03' OR numeric_value_out_of_range THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT sample.reached AND SQLSTATE=item.state AND
+                            detail='Status: error: data exception - '||
+                            CASE item.state WHEN '22003' THEN 'numeric value out of range'
+                                 ELSE 'invalid value type' END,left(q,100)||' '||SQLSTATE;
+                    END;
+                END LOOP;
+            END LOOP;
+            -- CHAR_LENGTH is outside the arithmetic replay language.
+            -- Its result must stay under the same guard for long sums.
+            q := prefix||'CHAR_LENGTH("a")'||repeat(' + (-n.y)',520)||' + n.x AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'sign_prefix')),left(q,100);
+            SELECT z INTO STRICT v FROM gql.request('USE sign_prefix '||q) t(z gql.property_scalar);
+            ASSERT v IS NULL,left(q,100);
+        END LOOP;
+    END LOOP;
+    UPDATE sign_prefix.nodes SET properties=gql.pack_property_map(
+        ARRAY['x','y'],ARRAY[gql.pack_exact_scalar(1.2500),gql.pack_exact_scalar(7.000)]) WHERE 'N'=ANY(labels);
+    FOREACH suffix IN ARRAY ARRAY['1','CHAR_LENGTH("a")'] LOOP
+        q := prefix||suffix||repeat(' + (-n.y)',520)||' + n.x AS v';
+        SELECT z INTO STRICT v FROM gql.request('USE sign_prefix '||q) t(z gql.property_scalar);
+        ASSERT gql.property_scalar_send(v)=gql.property_scalar_send(gql.pack_exact_scalar(-3637.7500)),left(q,100);
+    END LOOP;
+END $grouped_sign_prefix$;
+
 -- §4.17.3 and §22.10 GR 4 b i. A dynamic source can rule out
 -- a whole destination even after an earlier field has overflowed.
 -- Check both the scalar frame and the tree with a temporal sibling.

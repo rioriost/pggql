@@ -12982,6 +12982,7 @@ equivalent_scalar_expr(const GqlScalarExpr *left, const GqlScalarExpr *right)
 		left->arithmetic_program_sql != right->arithmetic_program_sql ||
 		left->captured_rhs_count != right->captured_rhs_count ||
 		left->captured_lazy_rhs != right->captured_lazy_rhs ||
+		left->captured_sql_seed != right->captured_sql_seed ||
 		left->coalesce_removed_null != right->coalesce_removed_null ||
 		left->coalesce_removed_unresolved_null != right->coalesce_removed_unresolved_null ||
 		left->continues_conditional != right->continues_conditional)
@@ -19441,6 +19442,16 @@ compile_boolean_chain_primary(GqlBooleanProgram *program, const GqlScalarExpr *e
 		compile_boolean_arithmetic_input(program, expr);
 }
 
+/* For a SQL seed, the right slots still supply leaves. Defer the
+ * parenthesized sign to the primary's own instruction span. */
+static const GqlScalarExpr *
+replay_slot_input(const GqlScalarExpr *expr, const GqlScalarExpr *primary)
+{
+	const GqlScalarExpr *input = captured_primary_input(primary);
+
+	return expr->captured_sql_seed && monadic_sign(input) ? input->left : input;
+}
+
 static void
 compile_captured_arithmetic(GqlBooleanProgram *program, const GqlScalarExpr *expr)
 {
@@ -23794,7 +23805,8 @@ bind_compound_args(GqlQueryPlan *plan, GqlScalarExpr *expr, bool mapped)
 				expr->argument = bind_value(plan, BYTEAOID, PointerGetDatum(pq_endtypsend(&code)), false) -
 					plan->result_args;
 			}
-			else if (!plan->program_literals && expr->argument == 0 && expr->captured_lazy_rhs)
+			else if (!plan->program_literals && expr->argument == 0 &&
+					 expr->captured_lazy_rhs && !expr->captured_sql_seed)
 			{
 				GqlBooleanProgram program = {.arguments = plan};
 
@@ -23824,10 +23836,13 @@ bind_compound_args(GqlQueryPlan *plan, GqlScalarExpr *expr, bool mapped)
 
 					for (int i = 0; i < count; i++)
 					{
-						const GqlScalarExpr *operand = captured_primary_input(primaries[i]);
+						const GqlScalarExpr *operand = replay_slot_input(expr, primaries[i]);
+						int			start = expr->captured_sql_seed ? begin_arithmetic_span(&code) : -1;
 
 						if (captured_primary_has_sign(primaries[i]))
 							compile_boolean_sign(&code, primaries[i], GQL_BOOL_INPUT_TERM_SIGN);
+						if (operand != captured_primary_input(primaries[i]))
+							compile_boolean_sign(&code, captured_primary_input(primaries[i]), GQL_BOOL_INPUT_SIGN);
 						if (arithmetic_raw_json(operand))
 						{
 							pq_sendbyte(&code, GQL_BOOL_INPUT_RAW_JSON);
@@ -23840,6 +23855,8 @@ bind_compound_args(GqlQueryPlan *plan, GqlScalarExpr *expr, bool mapped)
 							pq_sendbyte(&code, GQL_BOOL_INPUT_FRAME);
 							pq_sendint32(&code, ++framed);
 						}
+						if (start >= 0)
+							finish_boolean_span(&code, start);
 					}
 					if (!product)
 						span = begin_arithmetic_span(&code);
@@ -31319,7 +31336,7 @@ wide_replay_required(const GqlScalarExpr *expr, const GqlScalarSource *source, O
 	Oid			args[] = {BYTEAOID, BYTEAARRAYOID, BYTEAARRAYOID};
 
 	check_stack_depth();
-	if (expr->captured_lazy_rhs)
+	if (expr->captured_lazy_rhs && !expr->captured_sql_seed)
 	{
 		const GqlArithmeticProgramInputs *inputs = expr->arithmetic_leaf_inputs;
 		Oid			deferred[] = {BYTEAOID, RECORDOID, JSONBARRAYOID, BYTEAARRAYOID};
@@ -31349,7 +31366,7 @@ wide_replay_required(const GqlScalarExpr *expr, const GqlScalarSource *source, O
 		count += captured_arithmetic_primaries(expr, slots + count, NULL);
 	for (int i = 0; i < count; i++)
 	{
-		const GqlScalarExpr *input = !product && i == 0 ? slots[i] : captured_primary_input(slots[i]);
+		const GqlScalarExpr *input = !product && i == 0 ? slots[i] : replay_slot_input(expr, slots[i]);
 		GqlExactScale scale;
 
 		if (arithmetic_raw_json(input) || scalar_operand_is_open(input, source))
@@ -31467,7 +31484,7 @@ emit_wide_replay(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSourc
 	independent.arithmetic_inputs = NULL;
 	if (row_guard)
 		appendStringInfo(sql, "CASE WHEN %s THEN ", source->exact_row_guard);
-	if (expr->captured_lazy_rhs)
+	if (expr->captured_lazy_rhs && !expr->captured_sql_seed)
 	{
 		emit_lazy_additive_replay(sql, expr, source, floating ? FLOAT8OID : NUMERICOID, true);
 		if (row_guard)
@@ -31483,7 +31500,7 @@ emit_wide_replay(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSourc
 		initStringInfo(&guard->sql);
 		if (!product)
 		{
-			guard_seed = count - offset > expr->captured_rhs_count;
+			guard_seed = expr->captured_sql_seed || count - offset > expr->captured_rhs_count;
 			for (int i = offset; i < count && !guard_seed; i++)
 				guard_seed = captured_primary_has_sign(slots[i]);
 		}
@@ -31492,7 +31509,7 @@ emit_wide_replay(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSourc
 	start = guard ? guard->count + 1 : 0;
 	for (int i = 0; i < count; i++)
 	{
-		const GqlScalarExpr *input = i < offset ? slots[i] : captured_primary_input(slots[i]);
+		const GqlScalarExpr *input = i < offset ? slots[i] : replay_slot_input(expr, slots[i]);
 
 		wide[i] = !scalar_is_float(input, source) &&
 			(wide_exact_value(input, &independent) || wide_unit_exact_input(input, &independent, true));
@@ -31558,7 +31575,7 @@ emit_arithmetic_replay(StringInfo sql, const GqlScalarExpr *expr,
 	bool		guard_seed_only = false;
 
 	Assert(open || type == NUMERICOID || type == FLOAT8OID);
-	if (expr->captured_lazy_rhs)
+	if (expr->captured_lazy_rhs && !expr->captured_sql_seed)
 	{
 		emit_lazy_additive_replay(sql, expr, source, type, false);
 		return;
@@ -31569,7 +31586,7 @@ emit_arithmetic_replay(StringInfo sql, const GqlScalarExpr *expr,
 		count = captured_arithmetic_primaries(expr, primaries, NULL);
 		if (!product)
 		{
-			guard_seed_only = count > expr->captured_rhs_count;
+			guard_seed_only = expr->captured_sql_seed || count > expr->captured_rhs_count;
 			for (int i = 0; i < count && !guard_seed_only; i++)
 				guard_seed_only = captured_primary_has_sign(primaries[i]);
 		}
@@ -31583,7 +31600,7 @@ emit_arithmetic_replay(StringInfo sql, const GqlScalarExpr *expr,
 		first_index = guard->count + 1;
 		for (int i = 0; i < count; i++)
 		{
-			const GqlScalarExpr *operand = captured_primary_input(primaries[i]);
+			const GqlScalarExpr *operand = replay_slot_input(expr, primaries[i]);
 
 			check_arithmetic_operand(operand);
 			raw[i] = arithmetic_raw_json(operand);

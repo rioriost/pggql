@@ -1306,6 +1306,7 @@ typedef struct GqlScalarExpr
 	bool		property_node;
 	uint8		choice_carriers;	/* JSONB and result arms requiring a scalar frame. */
 	bool		captured_lazy_rhs;
+	bool		captured_sql_seed;
 	bool		continues_conditional;	/* Next WHEN or COALESCE argument in this expression. */
 	bool		assignment_leaf;	/* A constructor leaf with a typed destination. */
 	bool		constructed_collection;
