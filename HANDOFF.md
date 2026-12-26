@@ -1,3 +1,57 @@
+<a id="p1-sort-prefixes"></a>
+## P1 MATCH を挟む ORDER BY（2026-12-26 JST）
+
+`f538c68` から `codex/p1-plan-470e17a` で再開。検証対象は `8e5a7d257a3df3f314ad2da6b9986ff870bd17c1`
+（tree `2a29d7f42d05647bcdb3f9f71faa782cd4a58e58`）。ローカル main は `470e17a`。
+**P1 は未達**。次は作業ブランチの文書更新を含む先端から、[完了計画](docs/p1_plan_ja.md)の
+§4.8.1 と §20.1 の宣言型の継承を調べる。C5 と C19 の共通部分で、整列キーと RETURN が
+同じ誤った型を返した場合も検出できる期待値を用意する。
+
+### §16.17 SR5(c)～(e)
+
+- §14.4、§15.1、§16.3 と照合。2 回目の整列は新しい MATCH の出力を受ける。
+  直前が OPTIONAL なら新しい列は一致行でも NULL 許容。必須 MATCH に再登場する n は
+  NULL 不可になり、再登場しない先行の e は元の宣言を保つ。不一致で NULL を補った行と
+  入力自体が空のときを区別した。この範囲では実装の誤りは再現せず、製品コードの変更はない。
+- [回帰](test/sql/query_minimum.sql) `prefix_sort_keys` は 7 条件 × 3 構成 × 通常・相関の 42 例と
+  非相関の後続名拒否 21 例。2 回目が入力末尾の場合と、さらに MATCH が続く幅 127・132 の場合を比較。
+  同じ EXISTS が受け取る補正済みレコードは 1 回目が p,n,e、2 回目は b,f も含む。相関時の p は固定名。
+  [型検査](test/types.c)は各回の実体単位表を EXISTS の子で確認し、直接参照、MIN・MAX、CASE、
+  COALESCE を含む 7 キーと 9 キーを照合。`anonymous_sort_keys` にも間に MATCH を挟む対照 2 例を追加。
+- まとめた計画では中間の全キーに完全なレコードを保持しない。子の入力とキーの宣言型は検査したが、
+  子がないキーの一時的な入力をすべて直接確認できたわけではない。書換え前の全出現も未確認。
+  [台帳](test/conformance/order-decisions.csv)の §16.17 SR5 は部分判定を維持した。
+  別の隔離ビルドで 2 回目のキーを 1 回目のレコードで束縛すると [型照合が失敗](.local-work/p0/p1-c19-prefix/mutation/regression.diffs)した。
+  意図的な変更は候補に含めていない。
+
+### 検証と次の確認点
+
+`8e5a7d2` の [検証記録](.local-work/p0/p1-c19-prefix/8e5a7d2/integrity.log)。Git の 702 ファイルを
+照合した同一アーカイブを使用。Linux arm64、UTF-8、GC04・GG01。補正索引一致、静的検査 48 件。
+各構成で対象 SQL 9、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、構成別 Unicode 試験が通過。
+skip・TODO なし。[入力指紋](.local-work/p0/p1-c19-prefix/8e5a7d2/fingerprints)を照合し、
+各版のログから台帳 3,651 行を再計算。前回の `32c1ca6` との差は §16.17 SR5 の根拠と試験参照だけ。
+
+| PG18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[残件](.local-work/p0/p1-c19-prefix/8e5a7d2/open.csv)は個別 123 件と包括要件 2 件。
+`conformance_percent=null`。両版で Debian パッケージと実行用ファイルのモジュールと動作も照合。
+Dockerfile 全体と amd64 は未検証。統合、push、タグ作成、公開なし。
+
+- 両版の配布用モジュールで [後続名の参照](.local-work/p0/p1-c19-prefix/8e5a7d2/extras.log) 68 例は
+  `42000` と該当の変数名を確認。同じ式を導入後だけに置いた 68 例は受理。
+  [配置の追加対照](.local-work/p0/p1-c19-prefix/8e5a7d2/placement.log)では、匿名の中間 MATCH による行数の違いと、
+  2 回の LIMIT で選択する ID およびその後の行の重複を照合した。LIMIT は GQ13、名前付きの対照は GA04 を伴う。
+- [別ビルドの調査](.local-work/p0/p1-c19-prefix/compare.sql)では両版で各 262 例の非集約キーと
+  RETURN の宣言型が一致。共通の型推論を独立に証明するものではない。追加対照と別ビルドは
+  4 構成の合格数に加えていない。[式への経路](.local-work/p0/p1-c19-prefix/8e5a7d2/sort-routes.txt)は
+  補正済み BNF の一部を抽出したもの。各分岐の適用条件を再確認する。
+- この Mac の Git 管理外の [証拠一覧](.local-work/p0/p1-c19-prefix/evidence.sha256) の SHA-256 は
+  `90fe95a62fc7d0a7e28c616ff5ddcf8d898c97e3b02431516d5f49fa37133982`。
+
 <a id="p1-terminal-aliases"></a>
 ## P1 終端 ORDER BY の公開別名（2026-12-26 JST）
 
