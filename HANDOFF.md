@@ -1,3 +1,100 @@
+<a id="p1-choice-flag"></a>
+## P1 CASE・COALESCE の宣言型と共用型の診断（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `f85179d` から継続。ローカル main は `470e17a`。
+最終候補は `1909b44f0909d3e84a5860616976838358daa0fc`（tree `163a35f402975a316133d04b1e368375ca8ab2e8`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)の C23・C30 を継続する。以下の例数は各版ごと。
+
+### §20.7 SR1・SR5 と §22.18～22.19
+
+- `f0d39dd` で[射影の型解決](src/query/plan.c)にその出現の束縛表を渡した。
+  同種のノード・辺参照と非 NULL のパラメータ `$p` を結合すると、通常の MATCH の
+  `CASE WHEN m IS NOT NULL THEN m ELSE $p END` と OPTIONAL MATCH の
+  `COALESCE(m,$p)` で、式と公開列の NULL 許容性が逆方向に食い違っていた。
+  [修正前後の比較](.local-work/p0/p1-choice-flag/1909b44/check-combine.log)で
+  `870acb1` の 5,148 例中 2,046 例、型付き NULL を含む 4,752 例中 72 例の不一致は
+  いずれも 0。件数・比較の注釈・フラグに変化なし。[回帰](test/sql/query_minimum.sql)の
+  `mixed_reference_choice` は通常・OPTIONAL・空入力で選択した参照の送信形式まで 180 例で確認。
+  開放属性同士と BOOL・整数を含む 21 例でも IV011 と整数成分の保持を区別した。
+- [型の結合](src/query/types.c)では §20.7 SR1(c)～(d) の右からの展開に従い、
+  結果式のどれかが NULL 許容なら、必ず値を返す引数があっても結合後の宣言を狭めない。
+  [内部試験](test/types.c)は 9 種類の全 729 組で入れ子の結合と照合する。
+  [修正前の PG18 での失敗](.local-work/p0/p1-combine-property/unpatched/algebra.log)を確認した。
+  [中間候補の検証](.local-work/p0/p1-combine-property/f0d39dd/integrity.log)は別に保存した。
+  `870acb1` からの差は下記 4 規則と §20.7 GR2 の根拠・試験参照のみ。
+- `1909b44` で[フラグ用の解析](src/query/parse.c)を修正。NULLIF の第 2 引数は比較だけに使う。
+  `RETURN COALESCE(NULLIF(1,1),1,TRUE) AS v` は 1 を返すが、後尾の整数と BOOL の
+  静的結合が成立しない。GV65・GV67 を文字位置 8 で報告する。先行する型が未確定でも
+  独立に決まる後尾を調べる。既に動的な子を理由に親にも二重報告しない。
+  [回帰](test/sql/query_iso_flags.sql)の `nested_choice_flags` と
+  [4,032 例の照合](.local-work/p0/p1-choice-flag/1909b44/check-flags.log)で、
+  両形式の `gql.flag` の ID・位置を確認した。受理 486 例で診断を追加し、値・エラーは不変。
+  エラーになる 516 例の診断差は §24.6 により合格の根拠に含めない。
+
+### §14.10 SR4 と §16.17 SR5
+
+SR4(c) の公開名は通常・DISTINCT の両方で参照できる。通常の非集約で入力側の名前を
+補う際は、公開済みの同名列を重ねない。整列後に追加した列だけを外す。SR5(b)～(e) は
+各キーに個別に適用し、省略時は昇順、入力レコードには表の列を反映し、入力表は実体単位表、
+キーの宣言型はその式から取る。列番号は実装がどの列を解決したかを検査するために用いた。
+
+[通常・DISTINCT、行あり・空入力](.local-work/p0/p1-choice-flag/1909b44/check-tail.log)の
+終端 64 例と末尾 12 例を再検査。`MATCH (z)-[a]->() … ORDER BY a,z DESC,z ASC` で
+方向は全て昇順・降順・昇順。物理キーが短縮されても各出現の式の宣言型を照合した。
+
+| 射影 | 列番号 | キーの型 |
+| --- | --- | --- |
+| `RETURN *` | 1, 2, 2 | EDGE, NODE, NODE |
+| `RETURN z,a` | 2, 1, 1 | EDGE, NODE, NODE |
+| `RETURN z AS a,a AS z` | 1, 2, 2 | NODE, EDGE, EDGE |
+
+末尾の方向を意図的に誤らせた 6 例をすべて検出した。
+[行順の対照](.local-work/p0/p1-choice-flag/1909b44/terminal.log)と
+[同順位の 576 例](.local-work/p0/p1-choice-flag/1909b44/peers40.log)も再実行。
+SR4(c) の非 DISTINCT 相関で外側の固定名を加える条件と §4.8.1 の関係は未確定で両規則とも部分。
+
+### 次の調査
+
+[追加の観測 2,010 例](.local-work/p0/p1-choice-flag/1909b44/expr42.log)で、
+`RETURN COALESCE(1+1,TRUE) AS v` は GV65・GV67 を報告し、
+`RETURN COALESCE(1+2+3,TRUE) AS v` は 6 を返して両方とも欠けた。
+[2～512 項の 280 例](.local-work/p0/p1-choice-flag/1909b44/width42.log)と
+[境界の 552 例](.local-work/p0/p1-choice-flag/1909b44/edge42.log)を追加した。
+`1+1+…` と TRUE の組合せで 230～275 項を調べると、検索 CASE と単純 CASE は
+256 項から、COALESCE は 257 項から診断が復活した。空白・コメントの有無には依存しない。
+§20.21 SR1～3 により、正確数だけの和は項数で型の種類が変わらない。
+`compact_literal_additions` が残り項数に応じて式を畳む条件と、
+`case_result_family` が直接のリテラルを要求する条件を照合する。
+符号、日時、未解決の引数、同種の計算結果を対照にする。
+TRIM と LEFT・RIGHT の例は文字列とバイト列を区別して別途調べる。
+観測中のエラーや動的型で診断がないものを一括して欠陥に数えない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-choice-flag/1909b44/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`f0d39dd` との差](.local-work/p0/p1-choice-flag/1909b44/bookworm/delta.json)は
+§20.7 SR1・SR5、§22.18 SR2・§22.19 SR4 の根拠と試験参照のみ。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-choice-flag/1909b44/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-choice-flag/1909b44/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-choice-flag/1909b44/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `d9d1e6fd24510cd5776aabbb7579523ac17be19bca026f580b92fccfb45cafe3`
+- 実行入力 `936f9c3f4e3f1d240127be9dd99f17f78e8032cdf0c4f26573741dd6e3fa0062`
+- 台帳入力 `9c536b987c790c8710f523c5ac84a7ffda2dcb6217f802412c39fc8d874d09d6`
+- [証拠一覧](.local-work/p0/p1-choice-flag/evidence.sha256) `4f7850b8e41b55828e2cd2c3e9a27cf58d6299931b1d1c28f01ea54837137707`
+
+
 <a id="p1-gr4-scalars"></a>
 ## P1 RETURN DISTINCT と整列しない単位表の宣言（2026-12-26 JST）
 
