@@ -1,3 +1,59 @@
+<a id="p1-terminal-aliases"></a>
+## P1 終端 ORDER BY の公開別名（2026-12-26 JST）
+
+`048ec7e` から `codex/p1-plan-470e17a` で再開。製品候補は `32c1ca6f1f1f8d9202107c3bc1f322944a59975a`
+（tree `57219752fade704fd3bd0d95abc4c5524d135ef5`）。ローカル main は `470e17a` のまま。
+**P1 は未達**。再開時は文書更新を含む作業ブランチ先端から [完了計画](docs/p1_plan_ja.md)の C19 を進める。
+次は §16.17 SR5(c)～(e) で、間に MATCH を挟む 2 回の整列の入力レコード、実体単位表、宣言型を確認する。
+
+### 宣言型の修正
+
+- §14.10 SR4(c) と §14.11 SR6 に従い、公開列を展開してから名前を解決する。通常の非集約では
+  入力の補助列が見え、GROUP BY のない DISTINCT では公開別名に限る。補助列は結果には出ない。
+  §16.17 SR5 と GR1 では方向の省略はそのキーだけ ASC。同じ別名を逆方向で再指定しても最初の
+  指定が優先され、その値が等しいときは次の異なるキーで決まる。
+- `MATCH (z)-[a]->() RETURN * ORDER BY z DESC,z ASC,a` の公開列は `a,z`。計画上の列番号は
+  2,2,1 で順に NODE、NODE、EDGE。明示の `RETURN z,a` は 1,1,2。`RETURN z AS a,a AS z` は
+  2,2,1 で EDGE、EDGE、NODE。列番号は実装上の検査。末尾の重複指定を物理的に省く場合は、
+  残ったキーと実際の行順を照合し、省かれた式の型確認は未判定とした。
+- [修正前の計画](.local-work/p0/p1-c19-terminal/trial1/inspect.log)では公開列とキーのレコードに
+  宣言型があっても式の型照会だけが NULL 許容の ANY を返した。
+  [空の明示列](.local-work/p0/p1-c19-terminal/before/numeric.log)と
+  [空の DISTINCT の星印](.local-work/p0/p1-c19-terminal/before/star.log)で新しい型検査が失敗。
+  `f0ef264` で SQL 型が未設定の別名を修正したが、
+  [計算式を含む場合](.local-work/p0/p1-c19-terminal/probe2/mixed.log)は SQL 型が設定されるため、
+  `z DESC,z ASC,a+1` の z が両版で ANY のままだった。
+  `32c1ca6` の [プランナ](src/query/plan.c)は、変数が補正後のレコードにあればその宣言型を使う。
+  公開行の並びや物理キーの短縮処理は変更していない。
+- [回帰](test/sql/query_minimum.sql) `terminal_aliases` と [型観測](test/types.c)で通常・DISTINCT、
+  行あり・空入力の 64 例を検査。匿名の正確数型は値が同じでも尺度 0 と 1000、NULL 不可と可を区別。
+  名前付き MATCH は GA04、計算式は GQ14 の追加対照。§14.10 SR4 は外側の固定名と §4.8.1 との関係、
+  §16.17 SR5 は未確認の式の書換えが残り、[両規則](test/conformance/order-decisions.csv)とも部分判定。
+
+### 最終候補の検証
+
+`32c1ca6` の [検証記録](.local-work/p0/p1-c19-terminal/32c1ca6/integrity.log)。
+Git の 702 ファイルと照合したアーカイブから各構成を作成。Linux arm64、UTF-8、GC04・GG01。
+補正索引が一致し、静的検査 48 件が通過。各構成で対象 SQL 9、単独 TAP 10、全 SQL 48、分離 23、
+全 TAP 6 ファイル 248 件と構成別の Unicode 試験が通過。skip・TODO なし。
+[実行・台帳の入力指紋](.local-work/p0/p1-c19-terminal/32c1ca6/fingerprints)を照合し、
+各版のログから 3,651 行を再計算。`1521dbf` との差は上記 2 規則の根拠と試験参照。適用範囲・判定の変更なし。
+
+| PG18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[残件](.local-work/p0/p1-c19-terminal/32c1ca6/open.csv)は個別 123 件と包括要件 2 件。
+`conformance_percent=null`。両版で Debian パッケージと実行用ファイルのモジュールと動作を照合。
+[追加実測](.local-work/p0/p1-c19-terminal/32c1ca6/extras.log)では各版で同じ始点の複数辺、重複、空入力を含む
+[48 例](.local-work/p0/p1-c19-terminal/rows.sql)の列型と ID 順が一致。列番号または方向の期待を誤らせた 3 例は検出し、
+GQ14 の 4 例も再確認した。これらの追加実測や [途中の候補](.local-work/p0/p1-c19-terminal/f0ef264/integrity.log)の
+結果は最終候補の 4 構成に加算していない。Dockerfile 全体と amd64 は未検証。統合、push、タグ作成、公開なし。
+
+この Mac の Git 管理外の [証拠一覧](.local-work/p0/p1-c19-terminal/evidence.sha256) の SHA-256 は
+`db624c6eb31325bef76e40af5df5bd58d071bd9b71bc05986eb09aeb398bcfdc`。
+
 <a id="p1-sort-declarations"></a>
 ## P1 整列キーの宣言型（2026-12-26 JST）
 

@@ -16,7 +16,9 @@ ISO/IEC 39075:2024 と Cor.1:2026、UTF-8、GC04 と GG01 が対象。
 [相関した子の検証記録](../HANDOFF.md#p1-correlated-probes)の `ccaee53` で、同じ EXISTS の計画を再利用すると
 2 回目の入力型が欠ける問題を修正した。
 [整列キーの検証記録](../HANDOFF.md#p1-sort-declarations)の `7962e61` と `1521dbf` で参照型の消失を修正した。
-合格数に変更はない。次は §14.10 SR4 と §16.17 SR5 の終端の列解決を調べる。
+[終端の公開別名](../HANDOFF.md#p1-terminal-aliases)の `32c1ca6` で、同じ列を逆方向で再指定した場合も
+キー式から展開後の宣言型を取得できるようにした。§14.10 SR4 と §16.17 SR5 は部分を維持する。
+次は異なる MATCH の直後に置いた 2 つの ORDER BY について、各キーの入力を照合する。
 
 ## 再開時に確認したこと
 
@@ -116,15 +118,21 @@ D2 の実入力、C17 の CASE/CHAR_LENGTH、AVG の期待値は個別に再評�
 
 | SR5 | 確認した条件 | 残る確認 |
 | --- | --- | --- |
-| (a)(b) キーと方向 | [構文検査](../test/sql/query_binding_tables.sql)の `sort_derivation` と [中間の整列](../test/sql/query_minimum.sql)の `anonymous_sort_keys`。省略、ASC、ASCENDING、DESC、DESCENDING とキーの交換を検査。2 回目の ORDER BY で指定が独立することを確認。 | 書換えで複数のキーが同じ物理列を使う場合にも指定が独立して残るか確認する。 |
+| (a)(b) キーと方向 | [構文検査](../test/sql/query_binding_tables.sql)の `sort_derivation` と [中間の整列](../test/sql/query_minimum.sql)の `anonymous_sort_keys`。省略、ASC、ASCENDING、DESC、DESCENDING とキーの交換を検査。2 回目の ORDER BY で指定が独立することを確認。 | `terminal_aliases` は先頭と同名のキーの逆方向指定を確認した。物理的に短縮する前の各出現について、式ごとの検査が行われるかを確認する。 |
 | (c)(d) 入力 | [型検査](../test/types.c)の `conditional_sort_keys` で両ページの子から p、n、e、m1～m13 の全 16 フィールドと実体単位表を観測。後続の m14 は未定義。空入力と NULL 拡張を区別した。 | 異なる接頭部に置いた 2 つの整列で、前のキーの入力型を再利用していないか確認する。 |
-| (e) 各式の型 | [プランナ](../src/query/plan.c)で ID に変換する CASE・COALESCE・NULLIF と MIN・MAX の参照型、NULL 許容性を検査。閉鎖グラフの GG02 は JSONB と宣言型の区別を調べる追加対照。 | 先頭、途中、入力末尾、終端の各経路で未確認の式が残る。特に、公開別名と RETURN * 展開の後で、キーの型が入力側の同名フィールドに戻らないか調べる。 |
+| (e) 各式の型 | [プランナ](../src/query/plan.c)で ID に変換する CASE・COALESCE・NULLIF と MIN・MAX の参照型、NULL 許容性を検査。閉鎖グラフの GG02 は JSONB と宣言型の区別を調べる追加対照。 | 終端の明示列、別名の交換、星印の展開、GQ14 の計算式と同居する別名を確認。整列前の書換えで、未確認の式の種類と適用条件を列挙する。 |
 
-**次は §14.10 SR4 と §16.17 SR5 の終端の列解決を照合する。** まず `bind_terminal_page` と
-`plan->projected_order` の選択を追う。異なる型の公開列を用意し、同じ別名を逆方向で再指定した場合と
-2 列を入れ替えた場合の列番号、宣言型、方向を各出現で観測する。通常と DISTINCT、空入力、
-RETURN * の展開、使用可能な範囲で入力と同名になる別名を比較する。名前の重複や隠れた列の参照は
-先に有効な構文・意味を確認し、必須例と拒否例を分ける。異順位と同順位の入力で公開順序を確かめる。
+§14.10 SR4 と §16.17 SR5 の [終端の回帰](../test/sql/query_minimum.sql) `terminal_aliases` では、
+公開結果の列順、各キーの列番号・方向、補正したレコード内の型と式自体の型を別々に確認した。
+`MATCH (z)-[a]->() RETURN *` は §14.11 SR6 により `a,z` の順。明示の `RETURN z AS a,a AS z` と
+名前順が同じでもノードと辺の型が逆になる。公開列の型だけを見る試験ではキーの型消失を検出できない。
+§14.10 SR4(c) の非 DISTINCT 相関で外側の固定名を表に加える解釈は §4.8.1 と照合を続ける。
+
+**次は §16.17 SR5(c)～(e) の入力を、別の MATCH を挟む 2 つの ORDER BY で確認する。**
+同じ接頭部で連続する整列には `conditional_sort_keys` の観測がある。新しい変数が 2 回目だけで見えるか、
+OPTIONAL MATCH が追加する列の NULL 許容性と先行列の宣言型、各キーの実体単位表を個別に調べる。
+空入力と NULL 拡張を分け、前の整列で後続名を参照する拒否例を対照にする。通常の計画と MATCH をまとめる
+計画で到達経路を特定し、同じキーや入力を流用した場合に検出できることを確認する。
 
 §9.2 の NEXT は GQ20。NEXT 経由の再射影を最低適合の合格条件に加えない。
 §14.10 の終端キーに必要な GQ14・GQ16・GF20・GA07、明示 NULLS の GA03、直接の開放プロパティの
