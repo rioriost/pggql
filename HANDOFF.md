@@ -1,3 +1,92 @@
+<a id="p1-wide-replay"></a>
+## P1 長い算術式と遅延評価（2026-12-26 JST）
+
+`f667427` から `codex/p1-plan-470e17a` で継続。ローカル main は `470e17a`。
+対象は `dba909bf24a85011cf4f62e0390d0627da7be736`（tree `5ced2a1353ca285ca747207074190aae039874be`）。
+**P1 は未達**。必須 1,325 件のうち 125 件は部分。文書更新を含む作業ブランチ先端から
+[完了計画](docs/p1_plan_ja.md)の §20.21 SR1～3・GR5 と §21.2 SR67 を続ける。
+
+### 判定の根拠
+
+- [§20.21 の整理](docs/iso_24_2_ja.md)。[構文解析](src/query/parse.c)では、
+  長い積の前半だけを畳む前に後半を含めた演算の記録を試みる。
+  [計画](src/query/plan.c)と[実行](src/query/property.c)では、閉じた数値入力について
+  正確数の中間値と通常の値を分け、各積の位取り、商の位取りの再設定、FLOAT へ移る位置を追う。
+  [内部表現](src/query/wide_exact.c)のまま演算し、近似数になる段階から演算ごとに一度丸める。
+- `84d18c0` は[対象回帰で失敗](.local-work/p0/p1-replay/84d18c0/paired/target-pg18.log)。
+  `1 + 600 × 10^-16384` の小数部は SQL に正確に格納できる。
+  [境界の回帰](test/sql/query_type_resolution.sql)で 599・601 回は精度エラー、
+  600 回は正しい値と位取りを要求する。加減算と CASE の内外を対にした。
+- `af54a5b` は[回帰を通過](.local-work/p0/p1-replay-final/af54a5b/integrity.log)したが、
+  [追加試験](.local-work/p0/p1-replay-final/af54a5b/new.log)と
+  [短い式との比較](.local-work/p0/p1-replay-final/af54a5b/front.log)で、右側に選択式等があると
+  途中の積で精度エラーになった。最終候補では右から NULL を調べる前に広い中間値を有効にする。
+  これにより括弧内の積と、NULL が左側を抑止しても必要な右側の演算を扱う。
+  開放入力の型決定は従来の経路に残す。
+- [回帰](test/sql/query_minimum.sql)の `mixed_replay` は単位行・2 行・空入力、
+  反復 219・220・221・520 回、各 40 式。両形式の gql.flag、件数と binary64 の全ビット、
+  NULL、SQLSTATE、メッセージと状態説明を照合。
+  [更新 SQL](sql/pg_gql--1.0.1--1.0.2-alpha1.sql)と[更新試験](test/t/003_upgrade.pl)は
+  補助関数 4 件の欠落、拡張外、復元後を確認。新規導入と 1.0.1 からの更新が対象。
+  以前の alpha1 のカタログに関数がないときは従来経路を使う。
+
+### 最終候補の配布物での照合（各版）
+
+- [検査結果](.local-work/p0/p1-deferred-verify/dba909b/contrast.log)。
+  [前回](HANDOFF.md#p1-mixed-arithmetic)の長さ別 6,480 例、係数別 1,152 例が一致。
+  以前の不一致 1,358 例と 212 例だけが変わった。格納限界の加減算 60 例も一致。
+- [遅延評価](.local-work/p0/p1-deferred-verify/dba909b/deferred.log)は 540・378・675・270 例。
+  `af54a5b` との相違は各版 268 例で、数値 148、NULL 40、ゼロ除算 60、指数下限 20 に修正。
+  [単位集約 324 例、入れ子 837 例、切替点 25 例](.local-work/p0/p1-deferred-verify/dba909b/new.log)も一致。
+- [直接評価 2,592 例](.local-work/p0/p1-deferred-verify/dba909b/arithmetic.log)、
+  [境界 6,552 例](.local-work/p0/p1-deferred-verify/dba909b/mixed-extra.log)、
+  [長い積 576 例](.local-work/p0/p1-deferred-verify/dba909b/replay-extra.log)、
+  [評価順 264 例](.local-work/p0/p1-deferred-verify/dba909b/guard.log)、
+  [比較 4,752 例と選択式 387 例](.local-work/p0/p1-deferred-verify/dba909b/peers.log)も一致。
+- [終端 ORDER BY](.local-work/p0/p1-deferred-verify/dba909b/terminal.log)も
+  行順 48 例、意図的に誤った観測 3 例、計算式 4 例を再確認。
+  [公開別名と星印展開](HANDOFF.md#p1-terminal-aliases)の通常・DISTINCT と空入力の 64 例を含め、
+  §14.10 SR4 と §16.17 SR5 は引き続き部分。
+
+### 同一入力の検証
+
+[照合記録](.local-work/p0/p1-deferred-verify/dba909b/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git 702 ファイルの内容と実行権限、規格索引、Unicode データ、PG19 入力を照合。静的検査 48 件通過。
+各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、構成別 Unicode 試験が通過。
+skip・TODO なし。両版の台帳を 3,651 行ずつ再計算し、
+[直前候補との差](.local-work/p0/p1-deferred-verify/dba909b/bookworm/delta.json)は §20.21 GR1・GR4～6 の根拠のみ。
+今回の反例群が解消し、同じ候補で確認できたため GR1・GR4・GR6 の保留を解除。GR5 は部分を維持。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分 125 件](.local-work/p0/p1-deferred-verify/dba909b/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,190・部分 123。適合率は未確定。
+[入力と出力の 807 方向](.local-work/p0/p1-deferred-verify/dba909b/routes.log)は標本 95、明示指定 27、要審査 685。
+Debian パッケージと実行用モジュールの一致と起動を確認。Frama-C ハーネスは C 構文検査のみ。
+Lean・Frama-C 証明、amd64、Dockerfile ビルドは未検証。タグ作成・公開なし。証拠はこの Mac の Git 管理外。
+
+### 次の調査
+
+- [格納限界 144 例](.local-work/p0/p1-deferred-verify/dba909b/limits.log)では、整数部の上限を超える和を
+  後から相殺しても 22003。小数部の相殺で SQL に格納できる場合と区別した。
+  [比較の宣言型 216 例](.local-work/p0/p1-deferred-verify/dba909b/declarations.log)では
+  `NULL=(1+$x*$y+…)` の左側は NULL 許容 DECIMAL(147456,16384)。
+  位取り 16,383・0 を与える 432 件の対照は型検査で拒否された。
+- [整列キーと公開列 120 例](.local-work/p0/p1-deferred-verify/dba909b/null-sort.log)。
+  [SQL](.local-work/p0/p1-deferred-verify/null-sort.sql)は因子の左右、反復 0・260・520 回、
+  COALESCE の有無、2 行・空入力を対照にした。`(1/1)` に裸または括弧付き NULL を掛けた結果の位取りは
+  1,000。`NULLIF(1/1,1/1)` では 2,000、`CAST(NULL AS DECIMAL(6,3))` では 1,003。
+  CAST の 24 例は GA05・GV17・GV09 を伴う対照。これは結果の観測であり、因子への文脈型付与の証拠にはならない。
+  次は因子自体の宣言・NULL 許容性と ID085 の適用条件を計画段階で検査する。
+
+- ソースアーカイブ `25d62e02e3cbf178ba66925bbea4ab3e9a3a9bc8396eaa280f9b594dc590de91`
+- 実行入力 `abe5a9750051d115f42c76331bc897eb86be22dbfd63da7270d9864e6b1c7e3b`
+- 台帳入力 `1fe88a991fa6a11746b33659c5bd2bece3e8c6ecec65e001ed010f7769a003c9`
+- [証拠一覧](.local-work/p0/p1-deferred-verify/evidence.sha256) `f566c8bd57a174d5bb089a29ca13ac1383e3f9b4413d8be9514b1b7c3fab48d4`
+
 <a id="p1-mixed-arithmetic"></a>
 ## P1 正確数と近似数の混合算術（2026-12-26 JST）
 
