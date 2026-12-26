@@ -1,3 +1,85 @@
+<a id="p1-gr4-scalars"></a>
+## P1 RETURN DISTINCT と整列しない単位表の宣言（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `e2741a3` から継続。ローカル main は `470e17a`。
+候補は `870acb119a433de1de74715503be15693ae53a7c`（tree `484933b3de0a6e0c1b43fab53ce1bdc0b29a8200`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)の C19 で §14.11 GR4 を合格とした。
+次は C23・C30 の結果型の結合を調べる。以下は PG18.7・19.0 の各版の件数。
+
+### §14.11 SR11・GR3・GR4 と §22.12 GR2
+
+- `e754f91` で[共有した EXISTS のプランナ](src/query/plan.c)を修正した。子に MATCH や
+  整列がなく、単純な名前から出力列を組み立てられない場合にも、その出現で参照できる
+  外側の変数から射影項を解決する。射影の異なる子に代表の宣言を流用しない。
+  [回帰](test/sql/query_minimum.sql)で通常・OPTIONAL・NULL 補完・空入力と
+  暗黙 ALL・明示 ALL・DISTINCT、18 種類の射影を比較した。
+  [各出現の照合](.local-work/p0/p1-gr4-scalars/870acb1/gr4.log)で、`9fd5872` では
+  216 例中 156 例が 180 出現のうち代表の 1 個しか解決できなかった。修正後は全例で 180 個を
+  確認し、結果の件数とフラグは変わらない。長い式と外側の長い経路を含む追加 18 例も通過。
+- [GR4 の根拠](docs/iso_24_2_ja.md)は GR3 が作った行の重複除去に限る。
+  [行全体の回帰](test/sql/query_binding_tables.sql)で、匿名 MATCH、異なる数値表現、
+  NULL の位置、3 列の全順列、ノード・辺と `RETURN *` を照合した。9 行から残る 6 行は
+  全列の送信形式がそれぞれ元のいずれかの行と一致する。参照とスカラーを混在させた追加 864 例は
+  子の 432 例と直接の GA04 対照 432 例。先頭列が一意でも後続列の比較不能を検出する。
+  型結合を介さない[直接の属性](.local-work/p0/p1-gr4-scalars/870acb1/raw41.log)でも
+  3 列の試験 84 例と参照を含む 108 例を照合した。
+  [同順位の整列 576 例](.local-work/p0/p1-gr4-scalars/870acb1/peers40.log)も GA04 の対照。
+  SR11・GR3 と §22.12 GR2 は他の式や呼出し箇所に未確認部分があり部分判定を維持した。
+- `e754f91` の[静的検査](.local-work/p0/p1-gr4-scalars/e754f91/static.log)で GR4 に
+  部分判定を要求していた別の検査が失敗した。`870acb1` で規則別の期待判定を明示し、
+  §22.12 GR2 も部分判定であることを検査する。以下は修正後に全構成を再実行した結果。
+
+### §14.10 SR4 と §16.17 SR5 の再検査
+
+[終端の 64 例と末尾の 12 例](.local-work/p0/p1-gr4-scalars/870acb1/check-tail.log)は、
+通常・DISTINCT、行あり・空入力を含む。`ORDER BY a,z DESC,z ASC` で `RETURN *` は
+列番号 1,2,2、明示の `RETURN z,a` は 2,1,1。別名を交換すると 1,2,2 でノードと辺の型が
+逆になる。意図的に末尾の方向を誤らせた 6 例をすべて検出した。
+[行順の対照](.local-work/p0/p1-gr4-scalars/870acb1/terminal.log)も再実行した。
+非 DISTINCT の子の固定名と §4.8.1 の関係が未確定で、両規則は部分判定を維持する。
+
+### 次の調査
+
+[追加観測](.local-work/p0/p1-gr4-scalars/870acb1/case41.log)は各版 432 例。
+検索 CASE、単純 CASE、COALESCE で、両方の `gql.flag` の位置と機能 ID が一致した。
+結果枝が NODE と EDGE、NODE と整数、NODE と開放属性の場合はフラグなしで 42000。
+BOOL と整数の組合せは GV65・GV67 が出て同じく 42000。§24.6 により既にエラーとなる
+要求での違いだけを不適合とはしない。受理される `COALESCE(n.y,7)` と
+`COALESCE(n.x,TRUE)` では、実際の値が比較不能なときだけ DISTINCT で 22G04 を観測した。
+[直接の射影 240 例](.local-work/p0/p1-gr4-scalars/870acb1/case42.log)では両フラグ関数が
+GA04 のみを返した。COALESCE、等価な検索 CASE と単純 CASE の 80 組は送信値と例外が一致。
+空入力 120 例、値あり 114 例、22G04 が 6 例。異なる型の実値を保持することと、
+宣言型に新たな共用型が必要なことを区別する。
+§4.14.4、§20.7 SR5、§22.18～19 に照らした判定は保留。これらの観測による合格の追加はない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-gr4-scalars/870acb1/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+[補助試験 55 本](.local-work/p0/p1-gr4-scalars/870acb1/aux-inputs.log)は各版の配布物の指紋と照合した。
+同順位の整列では当初、旧配布物のログを照合時に検出したため、新配布物で再実行した。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`9fd5872` との差](.local-work/p0/p1-gr4-scalars/870acb1/bookworm/delta.json)は
+§14.11 SR11・GR4、§22.12 GR2 の根拠と試験参照、GR4 の部分から合格への変更のみ。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-gr4-scalars/870acb1/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-gr4-scalars/870acb1/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-gr4-scalars/870acb1/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `c35ed2905ded91299d9680d212234f3734990ed5a45bdd5e00ed0eb722207150`
+- 実行入力 `043b2b5e8815e6d1257c122616af7ce5d0d92922a70914b052932dcaa12cd8db`
+- 台帳入力 `9d42de1892e379aab0e47aa2320a5ee2b526c4e34d3e79bde3d4a1a8820e951c`
+- [証拠一覧](.local-work/p0/p1-gr4-scalars/evidence.sha256) `b3947e255fefc6a333c7d3138a473eb303c4b3d80e7be6dde24e9878b4924688`
+
+
 <a id="p1-fixed-aggregate-order"></a>
 ## P1 固定変数を読む単位集約と終端 ORDER BY の例外順（2026-12-26 JST）
 
