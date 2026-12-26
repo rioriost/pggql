@@ -4459,7 +4459,19 @@ BEGIN
                 ('(%1$s%7$s)+9007199254740992e0-9007199254740992e0',
                     encode(float8send((n+n%2)::float8),'hex')),
                 ('$u+%1$s%2$s/0e0','division'), ('%1$s%2$s/0e0+$u',NULL),
-                ('-%1$s%2$s*1e0','be40a10c2bec5da9')
+                ('-%1$s%2$s*1e0','be40a10c2bec5da9'),
+                ('%1$s%3$s+COALESCE(0,1)+1e0','3ff0000002142185'),
+                ('%1$s%3$s+CASE WHEN TRUE THEN 0 ELSE 1 END+1e0','3ff0000002142185'),
+                ('%1$s%3$s+1e0+NULLIF(0,1)','3ff0000002142185'),
+                ('(%1$s%3$s+COALESCE(0,1))*$m','underflow'),
+                ('(%1$s%3$s+NULLIF(0,1))/0e0','division'),
+                ('%1$s%3$s+COALESCE(0,1)+1/0+$u',NULL),
+                ('%1$s%3$s+NULL+$x*$y/0e0','division'),
+                ('%1$s%3$s+NULL+$x*$y*0e0',NULL),
+                ('1+$x*$y/0e0%3$s+COALESCE(0,1)','division'),
+                ('%1$s*1e0%3$s+COALESCE(0,1)','3e40a10c2bec5da9'),
+                ('%1$s%3$s+($x*$y)*0e0','3e40a10c2bec5da9'),
+                ('%1$s%3$s+($x*$y)+NULL+1e0',NULL)
             ) AS t(pattern,result) LOOP
                 q := prefix||'RETURN '||format(item.pattern,p,repeat('*1',n),repeat('+0',n),
                     repeat('*2',n),repeat('+2-1',n/2)||repeat('+2',n%2),

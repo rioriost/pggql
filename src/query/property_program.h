@@ -214,6 +214,7 @@ typedef struct GqlBooleanInputs
 	bytea	  **maps;
 	Jsonb	  **json_maps;
 	bool	   *json_map_slots;
+	bool		wide_deferred;	/* Lazy choices use the ordinary frame reader. */
 	bool		wide_replay;	/* Separate exact and property slots in a closed arithmetic chain. */
 	int			nconstants[2];
 	Datum	   *constants[2];

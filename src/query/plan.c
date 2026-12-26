@@ -31219,7 +31219,7 @@ emit_lazy_arithmetic_json_leaf(StringInfo sql, const GqlScalarExpr *expr,
 
 static void
 emit_lazy_additive_replay(StringInfo sql, const GqlScalarExpr *expr,
-						  const GqlScalarSource *source, Oid type)
+						  const GqlScalarSource *source, Oid type, bool wide)
 {
 	const GqlArithmeticProgramInputs *inputs = expr->arithmetic_leaf_inputs;
 	GqlScalarSource independent = source != NULL ? *source : (GqlScalarSource) {0};
@@ -31228,11 +31228,13 @@ emit_lazy_additive_replay(StringInfo sql, const GqlScalarExpr *expr,
 	ListCell   *cell;
 
 	independent.arithmetic_inputs = NULL;
-	if (!open)
+	if (!open && !wide)
 		appendStringInfoString(sql, type == FLOAT8OID ?
 							   "gql._property_scalar_float(" : "gql._property_scalar_numeric(");
 	/* Only leaf values travel through SQL; choice and arithmetic evaluation are deferred. */
-	appendStringInfo(sql, "gql._eval_scalar_properties($%d, ROW(), ARRAY[", expr->argument);
+	appendStringInfo(sql, "gql.%s($%d, ROW(), ARRAY[",
+					 wide ? (type == FLOAT8OID ? "_deferred_float" : "_deferred_exact") :
+					 "_eval_scalar_properties", expr->argument);
 	foreach(cell, inputs->raw_json)
 	{
 		if (foreach_current_index(cell) != 0)
@@ -31249,7 +31251,7 @@ emit_lazy_additive_replay(StringInfo sql, const GqlScalarExpr *expr,
 		appendStringInfoChar(sql, ')');
 	}
 	appendStringInfoString(sql, "]::pg_catalog.bytea[])");
-	if (!open)
+	if (!open && !wide)
 		emit_request_diagnostics_end(sql, true);
 }
 
@@ -31267,7 +31269,27 @@ wide_replay_required(const GqlScalarExpr *expr, const GqlScalarSource *source, O
 	Oid			args[] = {BYTEAOID, BYTEAARRAYOID, BYTEAARRAYOID};
 
 	check_stack_depth();
-	if (!expr->request_semantics || expr->captured_lazy_rhs || expr->arithmetic_program_sql ||
+	if (expr->captured_lazy_rhs)
+	{
+		const GqlArithmeticProgramInputs *inputs = expr->arithmetic_leaf_inputs;
+		Oid			deferred[] = {BYTEAOID, RECORDOID, JSONBARRAYOID, BYTEAARRAYOID};
+		ListCell   *cell;
+
+		if (!expr->request_semantics || expr->arithmetic_program_sql || expr->argument <= 0 ||
+			!inputs || inputs->raw_json != NIL || (type != NUMERICOID && type != FLOAT8OID) ||
+			scalar_operator_type(expr) != type || scalar_operand_is_open(expr, source))
+			return false;
+		/* The deferred VM can retain exact intermediates only for
+		 * closed leaves. Open numeric operands need dynamic resolution. */
+		foreach(cell, inputs->frames)
+			if (scalar_operand_is_open(lfirst(cell), source))
+				return false;
+		return wide_exact_helpers_available() &&
+			owned_wide_exact_helper(type == FLOAT8OID ? "_deferred_float" : "_deferred_exact",
+									 lengthof(deferred), deferred, type == FLOAT8OID ? FLOAT8OID : BYTEAOID,
+									 get_extension_oid("pg_gql", false));
+	}
+	if (!expr->request_semantics || expr->arithmetic_program_sql ||
 		expr->arithmetic_leaf_inputs || expr->argument <= 0 ||
 		(type != NUMERICOID && type != FLOAT8OID) || scalar_operator_type(expr) != type ||
 		scalar_operand_is_open(expr, source))
@@ -31395,6 +31417,13 @@ emit_wide_replay(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSourc
 	independent.arithmetic_inputs = NULL;
 	if (row_guard)
 		appendStringInfo(sql, "CASE WHEN %s THEN ", source->exact_row_guard);
+	if (expr->captured_lazy_rhs)
+	{
+		emit_lazy_additive_replay(sql, expr, source, floating ? FLOAT8OID : NUMERICOID, true);
+		if (row_guard)
+			appendStringInfoString(sql, " END");
+		return;
+	}
 	slots[0] = expr->left;
 	if (expr->captured_rhs_count)
 		count += captured_arithmetic_primaries(expr, slots + offset, NULL);
@@ -31481,7 +31510,7 @@ emit_arithmetic_replay(StringInfo sql, const GqlScalarExpr *expr,
 	Assert(open || type == NUMERICOID || type == FLOAT8OID);
 	if (expr->captured_lazy_rhs)
 	{
-		emit_lazy_additive_replay(sql, expr, source, type);
+		emit_lazy_additive_replay(sql, expr, source, type, false);
 		return;
 	}
 	independent.arithmetic_inputs = NULL;

@@ -107,6 +107,8 @@ PG_FUNCTION_INFO_V1(pg_gql_property_scalar_boolean);
 PG_FUNCTION_INFO_V1(pg_gql_eval_boolean_properties);
 PG_FUNCTION_INFO_V1(pg_gql_eval_scalar_properties);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_replay);
+PG_FUNCTION_INFO_V1(pg_gql_deferred_exact);
+PG_FUNCTION_INFO_V1(pg_gql_deferred_float);
 PG_FUNCTION_INFO_V1(pg_gql_wide_float_replay);
 PG_FUNCTION_INFO_V1(pg_gql_eval_unit_scalar_properties);
 PG_FUNCTION_INFO_V1(pg_gql_eval_unit_identity);
@@ -2447,7 +2449,7 @@ eval_boolean_arithmetic(GqlBooleanInputs *inputs, GqlBooleanValue left, GqlBoole
 
 	if (left.value != (Datum) 0 && right.value != (Datum) 0)
 	{
-		if (inputs->wide_replay)
+		if (inputs->wide_replay || inputs->wide_deferred)
 			return wide_replay_step(inputs, left, right, op);
 		if (left.kind == GQL_BOOL_INPUT_RAW_JSON)
 			left = eval_json_operator_input(left, NUMERICOID);
@@ -4185,6 +4187,8 @@ invalid:
 typedef enum GqlPropertyProgramResult
 {
 	GQL_PROGRAM_BOOLEAN,
+	GQL_PROGRAM_DEFERRED_EXACT,
+	GQL_PROGRAM_DEFERRED_FLOAT,
 	GQL_PROGRAM_SCALAR,
 	GQL_PROGRAM_UNIT_SCALAR,
 	GQL_PROGRAM_UNIT_IDENTITY,
@@ -4480,6 +4484,8 @@ eval_property_program(FunctionCallInfo fcinfo, GqlPropertyProgramResult output) 
 	Datum		identity = (Datum) 0;
 	Jsonb	   *matched_json = NULL;
 	bool		matched = false;
+	bool		have_approximate = false;
+	float8		approximate = 0;
 	bool		prefix = output == GQL_PROGRAM_PREFIX || output == GQL_PROGRAM_UNIT_PREFIX;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3))
@@ -4575,9 +4581,37 @@ eval_property_program(FunctionCallInfo fcinfo, GqlPropertyProgramResult output) 
 				invalid_boolean_program();
 			value = eval_indexed_case(&code, &inputs, &matched);
 		}
+		else if (output == GQL_PROGRAM_DEFERRED_EXACT || output == GQL_PROGRAM_DEFERRED_FLOAT)
+		{
+			if (pq_getmsgbyte(&code) != GQL_BOOL_INPUT_LAZY_ADDITIONS)
+				invalid_boolean_program();
+			/* A grouped right primary can itself contain arithmetic.
+			 * Enable private results before the reverse NULL scan. */
+			inputs.wide_deferred = true;
+			value = eval_captured_arithmetic(&code, &inputs, false, true, NULL, 0);
+		}
 		else
 			value = read_boolean_operand(&code, &inputs);
-		if (output == GQL_PROGRAM_UNIT_IDENTITY)
+		if (output == GQL_PROGRAM_DEFERRED_EXACT)
+		{
+			if (value.value)
+			{
+				if (!value.wide_exact)
+					invalid_boolean_program();
+				frame = DatumGetByteaPCopy(value.value);
+			}
+		}
+		else if (output == GQL_PROGRAM_DEFERRED_FLOAT)
+		{
+			if (read_boolean_frame(&inputs, value, &selected))
+			{
+				if (selected.kind != GQL_PROPERTY_FLOAT)
+					invalid_boolean_program();
+				approximate = selected.value.floating;
+				have_approximate = true;
+			}
+		}
+		else if (output == GQL_PROGRAM_UNIT_IDENTITY)
 		{
 			if (value.value != (Datum) 0 && value.kind != GQL_BOOL_INPUT_IDENTITY)
 				invalid_boolean_program();
@@ -4682,6 +4716,8 @@ eval_property_program(FunctionCallInfo fcinfo, GqlPropertyProgramResult output) 
 			pfree(frame);
 		PG_RETURN_ARRAYTYPE_P(array);
 	}
+	if (have_approximate)
+		PG_RETURN_FLOAT8(approximate);
 	if (frame != NULL)
 		PG_RETURN_BYTEA_P(frame);
 	if (identity != (Datum) 0)
@@ -4691,6 +4727,18 @@ eval_property_program(FunctionCallInfo fcinfo, GqlPropertyProgramResult output) 
 	if (result == GQL_BOOL_UNKNOWN)
 		PG_RETURN_NULL();
 	PG_RETURN_BOOL(result == GQL_BOOL_TRUE);
+}
+
+Datum
+pg_gql_deferred_exact(PG_FUNCTION_ARGS)
+{
+	return eval_property_program(fcinfo, GQL_PROGRAM_DEFERRED_EXACT);
+}
+
+Datum
+pg_gql_deferred_float(PG_FUNCTION_ARGS)
+{
+	return eval_property_program(fcinfo, GQL_PROGRAM_DEFERRED_FLOAT);
 }
 
 Datum
