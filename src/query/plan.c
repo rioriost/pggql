@@ -14171,6 +14171,10 @@ resolve_result_order(GqlQuery *query, const GqlBindings *bindings, GqlQueryPlan 
 	bool		require_return_aggregate = use_unit_return_aggregates(query) &&
 		query->grouping != GQL_GROUP_EXPLICIT && !has_return_aggregate(query);
 
+	/* §16.17 SR 5 applies to every written key. Compaction builds a
+	 * separate list, so keep the original references for site binding
+	 * while column resolution updates each occurrence in place. */
+	query->terminal_keys = query->result_page.order_by;
 	resolve_result_order_columns(query, bindings, plan, require_return_aggregate);
 	if (!query->is_select && query->distinct && plan->projected_order &&
 		!projected_aggregate_keys(query, plan))
@@ -16046,16 +16050,15 @@ bind_page_sites(GqlWorkingTypes input, const GqlPageClause *first, const GqlPage
 	}
 }
 
-/* Projected keys move to a separate SQL stage after the result
- * layout is resolved. The page still contains the original ORDER BY,
- * even when its list of physical input keys is now empty. */
+/* The logical page keeps all occurrences, including keys moved to a
+ * later SQL stage or omitted because they cannot break any more ties. */
 static void
-bind_terminal_page(const GqlWorkingTypes *input, const GqlPageClause *page, List *projected)
+bind_terminal_page(const GqlWorkingTypes *input, const GqlQuery *query)
 {
-	GqlPageClause terminal = *page;
+	GqlPageClause terminal = query->result_page;
 
-	if (projected)
-		terminal.order_by = projected;
+	if (query->terminal_keys)
+		terminal.order_by = query->terminal_keys;
 	bind_page_sites(*input, &terminal, NULL, NULL, 0);
 }
 
@@ -51536,7 +51539,7 @@ publish_projected_aggregate_types(GqlQuery *query, List *keys)
 	output->has_preference = true;
 	output->preferred = fields;
 	sites->terminal = gql_page_site(output, &query->result_page, 0);
-	bind_terminal_page(output, &query->result_page, keys);
+	bind_terminal_page(output, query);
 }
 
 /* §14.10 SR 4. Compute the logical names of the extended RETURN before
@@ -52048,7 +52051,7 @@ resolve_working_types(GqlQuery *query, const GqlQueryPlan *plan,
 	if (query->result_page.statements)
 	{
 		sites->terminal = gql_page_site(&projection->output, &query->result_page, 0);
-		bind_terminal_page(&projection->output, &query->result_page, plan->projected_order);
+		bind_terminal_page(&projection->output, query);
 		if (!gql_omitted_type(sites->terminal.result))
 			elog(ERROR, "inconsistent GQL page result type");
 		primitive->output = sites->terminal.output;

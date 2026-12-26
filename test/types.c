@@ -9082,7 +9082,7 @@ pg_gql_test_terminal_aliases(PG_FUNCTION_ARGS)
 	VERIFY(!strcmp(((GqlTypeField *) linitial(fields))->name, star || swapped ? "a" : "z"));
 	VERIFY(!strcmp(((GqlTypeField *) lsecond(fields))->name, star || swapped ? "z" : "a"));
 	/* Ordinary RETURN retains n for sorting but never publishes it. */
-	site = check_bound_page(&query->result_page, keys, scalars && !query->distinct ? 3 : 2, 0, false);
+	site = check_bound_page(&query->result_page, written, scalars && !query->distinct ? 3 : 2, 0, false);
 	if (scalars)
 	{
 		z = checked_result_field(query, "z", GQL_TYPED_BOOL, true, -1);
@@ -9099,11 +9099,11 @@ pg_gql_test_terminal_aliases(PG_FUNCTION_ARGS)
 		z = checked_result_field(query, "z", swapped ? GQL_TYPED_EDGE : GQL_TYPED_NODE, false, -1);
 		a = checked_result_field(query, "a", swapped ? GQL_TYPED_NODE : GQL_TYPED_EDGE, false, -1);
 	}
-	/* Check the dropped occurrence against the same amended row as
-	 * the retained alias. Only physical keys have their own site link. */
+	/* Even a key omitted from the physical sort has its own link
+	 * to the amended record and material unit table (§16.17 SR 5). */
 	for (int i = 0; i < list_length(written); i++)
 	{
-		const GqlOrderKey *key = i < list_length(keys) ? list_nth(keys, i) : lthird(written);
+		const GqlOrderKey *key = list_nth(written, i);
 		bool		is_z = order[i] == 'z' || order[i] == 'Z';
 		const char *name = is_z ? "z" : "a";
 		const GqlValueType *field = is_z ? z : a;
@@ -10217,7 +10217,7 @@ check_shared_unit_order(const GqlQuery *child, const GqlQuery *control, const Li
 	if (!written)
 		return;
 	VERIFY(list_length(written) == 3 && page->order_by);
-	order = check_bound_page(page, page->order_by, 2, list_length(child->program_input.record->fields), false);
+	order = check_bound_page(page, written, 2, list_length(child->program_input.record->fields), false);
 	foreach(cell, written)
 	{
 		const GqlOrderKey *key = lfirst(cell);
@@ -13916,7 +13916,9 @@ pg_gql_test_correlated_order(PG_FUNCTION_ARGS)
 	bool		local_nullable = PG_GETARG_BOOL(4);
 	bool		distinct = PG_GETARG_BOOL(5);
 	int			count = PG_GETARG_INT32(6);
-	bool		swapped = !strcmp(layout, "swapped");
+	bool		reversed = PG_GETARG_BOOL(7);
+	bool		fixed_first = !strcmp(layout, "fixed_first");
+	bool		swapped = fixed_first || !strcmp(layout, "swapped");
 	bool		both = !strcmp(layout, "both");
 	bool		renamed = both || !strcmp(layout, "renamed");
 	bool		outer = renamed || !strcmp(layout, "outer");
@@ -13963,15 +13965,16 @@ pg_gql_test_correlated_order(PG_FUNCTION_ARGS)
 	VERIFY(list_length(fields) == 2 && list_length(child->sites->composite.result->element->fields) == 2);
 	VERIFY(!strcmp(((GqlTypeField *) linitial(fields))->name, a_first ? first : other));
 	VERIFY(!strcmp(((GqlTypeField *) lsecond(fields))->name, a_first ? other : first));
-	a = checked_result_field(child, first, swapped ? GQL_TYPED_NODE : GQL_TYPED_EDGE, local_nullable, -1);
+	a = checked_result_field(child, first, swapped ? GQL_TYPED_NODE : GQL_TYPED_EDGE,
+							 fixed_first ? fixed_nullable : local_nullable, -1);
 	z = checked_result_field(child, other, swapped ? GQL_TYPED_EDGE : GQL_TYPED_NODE,
 							 outer ? fixed_nullable : local_nullable, -1);
-	VERIFY(!gql_type_precedence(a, swapped ? node : edge));
+	VERIFY(!gql_type_precedence(a, fixed_first ? fixed : swapped ? node : edge));
 	VERIFY(!gql_type_precedence(z, outer ? fixed : swapped ? edge : node));
 
 	/* Only the ordinary extended RETURN retains discarded locals.
 	 * Fixed p stays in the record and never enters the public row. */
-	site = check_bound_page(&child->result_page, child->result_page.order_by,
+	site = check_bound_page(&child->result_page, written,
 							hidden ? (both ? 4 : 3) : 2, 1, false);
 	VERIFY(site->input.table == child->sites->terminal.input.table);
 	VERIFY(gql_closed_field_type(site->key.record, "p") == fixed);
@@ -13994,13 +13997,14 @@ pg_gql_test_correlated_order(PG_FUNCTION_ARGS)
 	{
 		const GqlOrderKey *key = lfirst(cell);
 		int			i = foreach_current_index(cell);
+		bool		is_other = reversed ? i == 0 : i != 0;
 		int			column = a_first ? 1 : 2;
-		const GqlValueType *expected = i ? z : a;
+		const GqlValueType *expected = is_other ? z : a;
 		const GqlValueType *actual;
 
-		VERIFY(key->expr && key->expr->variable && !strcmp(key->expr->variable, i ? other : first));
-		VERIFY(key->column == (i ? 3 - column : column));
-		VERIFY(key->descending == (i % 2 != 0) && key->nulls_first == key->descending);
+		VERIFY(key->expr && key->expr->variable && !strcmp(key->expr->variable, is_other ? other : first));
+		VERIFY(key->column == (is_other ? 3 - column : column));
+		VERIFY(key->descending == (reversed ? i % 2 == 0 : i % 2 != 0) && key->nulls_first == key->descending);
 		actual = gql_closed_field_type(site->key.record, key->expr->variable);
 		VERIFY(actual && !gql_type_precedence(actual, expected));
 		actual = gql_projection_site_type(key->expr, site->key.record, true);

@@ -12879,7 +12879,7 @@ END $terminal_tail$;
 
 -- §§14.4, 14.10 and 16.17. Keep the fixed outer p separate from the
 -- local columns a and z, even when an inner endpoint refines p.
-CREATE FUNCTION pg_temp.correlated_order(text,text,boolean,boolean,boolean,boolean,integer) RETURNS boolean
+CREATE FUNCTION pg_temp.correlated_order(text,text,boolean,boolean,boolean,boolean,integer,boolean) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_correlated_order' LANGUAGE C STRICT;
 DO $correlated_order$
 DECLARE
@@ -12916,12 +12916,21 @@ BEGIN
                          WHEN shared THEN src.connected ELSE src.rows_wanted END;
             FOR f IN SELECT * FROM (VALUES
                 ('*','star','z',3), ('z,a','explicit','z',3), ('z AS a,a AS z','swapped','z',3),
-                ('p AS z,a','outer','z',3), ('p AS v,a','renamed','v',3),
+                ('p AS z,a','outer','z',3), ('p AS a,a AS z','fixed_first','z',3),
+                ('p AS v,a','renamed','v',3),
                 ('p AS v,a AS e','both','v',3), ('p AS z,a','outer','z',522), ('*','star','z',522)
             ) AS projections(items,layout,name,nkeys)
+                CROSS JOIN unnest(ARRAY[false,true]) AS direction(reversed)
             LOOP
-                keys := CASE WHEN f.layout='both' THEN 'e,' ELSE 'a,' END||f.name||' DESC'||CASE WHEN f.nkeys=3 THEN ','||f.name||' ASC'
-                        ELSE repeat(',z,z DESC',260) END;
+                -- Reverse the leading alias and the directions independently of
+                -- the projection. Every trailing occurrence has a declared input.
+                IF f.reversed THEN
+                    keys := f.name||' DESC,'||CASE WHEN f.layout='both' THEN 'e,e DESC' ELSE 'a,a DESC' END||
+                            CASE WHEN f.nkeys=3 THEN '' ELSE repeat(',a,a DESC',259)||',a' END;
+                ELSE
+                    keys := CASE WHEN f.layout='both' THEN 'e,' ELSE 'a,' END||f.name||' DESC'||
+                            CASE WHEN f.nkeys=3 THEN ','||f.name||' ASC' ELSE repeat(',z,z DESC',260) END;
+                END IF;
                 q := src.prefix||' RETURN EXISTS { '||CASE WHEN opt THEN 'OPTIONAL ' ELSE '' END||
                      'MATCH ('||CASE WHEN shared THEN 'p' ELSE '' END||')-[a:TailEdge]->(z:'||
                      CASE WHEN present THEN 'InnerRow' ELSE 'Absent' END||') RETURN '||
@@ -12929,7 +12938,7 @@ BEGIN
                 ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
                    AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
                 ASSERT pg_temp.correlated_order(q,f.layout,src.nullable,
-                    src.nullable AND (opt OR NOT shared),opt,dedup,f.nkeys),q;
+                    src.nullable AND (opt OR NOT shared),opt,dedup,f.nkeys,f.reversed),q;
                 -- The correct hit count alone would miss a swapped pair of parent rows.
                 SELECT count(*),count(*) FILTER (WHERE hit),
                        count(*) FILTER (WHERE hit IS NOT DISTINCT FROM
