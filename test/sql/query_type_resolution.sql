@@ -4097,8 +4097,8 @@ DECLARE
     r record;
 BEGIN
     FOR item IN SELECT * FROM (VALUES
-        ('+(CASE WHEN TRUE THEN 7/2 WHEN FALSE THEN (1/3)*(1/4) ELSE TRUE END)',3.5,2000,0),
-        ('-(CASE WHEN TRUE THEN 7/2 WHEN FALSE THEN (1/3)*(1/4) ELSE TRUE END)',-3.5,2000,0),
+        ('+(CASE WHEN TRUE THEN 7/2 WHEN FALSE THEN (1/3)*(1/4) ELSE TRUE END)',3.5,2000,1),
+        ('-(CASE WHEN TRUE THEN 7/2 WHEN FALSE THEN (1/3)*(1/4) ELSE TRUE END)',-3.5,2000,1),
         ('+(CASE WHEN n.b THEN $d WHEN FALSE THEN $e ELSE n.s END)',7.25,5,0),
         ('-(CASE WHEN n.b THEN $d WHEN FALSE THEN $e ELSE n.i+1 END)',-7.25,5,0),
         ('+(CASE WHEN n.b THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE n.m END)',9007199254740992,NULL,0),
@@ -4135,6 +4135,15 @@ BEGIN
                 CASE WHEN starts_with(q,'MATCH ') THEN ARRAY['GA04'] ELSE ARRAY[]::text[] END||
                 array_fill('GV65'::text,ARRAY[item.unions]) ||
                 array_fill('GV67'::text,ARRAY[item.unions]),right(q,200);
+            -- Both quotient arms are numeric. Only the written inner
+            -- CASE also has a Boolean alternative, including in replay.
+            IF item.digits=2000 THEN
+                ASSERT ARRAY(SELECT character_position FROM gql.flag(q)
+                             WHERE feature_id IN ('GV65','GV67')) =
+                       array_fill(position('CASE WHEN TRUE THEN 7/2' in q),ARRAY[2]),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'type_resolution') ORDER BY 1) =
+                       ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY 1),q;
+            END IF;
             ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=
                 CASE WHEN starts_with(q,'MATCH ') THEN ARRAY[1] ELSE ARRAY[]::integer[] END,q;
             SELECT (gql.unpack_numeric_scalar(v)).* INTO STRICT r

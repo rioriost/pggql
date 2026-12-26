@@ -8789,7 +8789,7 @@ case_arithmetic_family(const GqlScalarExpr *expr)
 		case GQL_SCALAR_SUBTRACT:
 			if (!expr->right)
 				return case_arithmetic_family(expr->left);
-			/* FALLTHROUGH */
+			pg_fallthrough;
 		case GQL_SCALAR_MULTIPLY:
 		case GQL_SCALAR_DIVIDE:
 			left = case_arithmetic_family(expr->left);
@@ -8822,6 +8822,14 @@ case_result_family(const GqlScalarExpr *expr)
 			/* Reuse a proven static result. A dynamic child already
 			 * has its own flag position. */
 			return expr->flag_result_family;
+		case GQL_SCALAR_CAST:
+			/* §20.8 SR 5–6. Even a NULL operand has the target
+			 * declaration. Do not infer from an implicit coercion. */
+			if (!expr->explicit_cast)
+				return 0;
+			family = gql_carrier_family(expr->type);
+			return gql_is_numeric_family(family) || family == GQL_TYPED_BOOL ||
+				family == GQL_TYPED_STRING ? family : 0;
 		case GQL_SCALAR_NULLIF:
 			/* §20.7 SR 1 b. The second argument only supplies a
 			 * comparison operand. NULL adds no material alternative. */

@@ -823,6 +823,24 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags') ORDER BY 1)=
            ARRAY['GV65@8','GV67@8'];
     ASSERT (SELECT NOT v::boolean FROM gql.request(q) t(v jsonb)),q;
+    -- GA05 controls. A cast contributes the declared target family
+    -- even when its value is NULL (§20.8 SR 5-6).
+    FOR item IN SELECT * FROM (VALUES
+        ('COALESCE(CAST(NULL AS INT),TRUE)', 'true'::jsonb),
+        ('COALESCE(CAST(1 AS INTEGER)+2,TRUE)', '3'::jsonb),
+        ('CASE WHEN TRUE THEN 1 ELSE CAST(NULL AS STRING) END', '1'::jsonb),
+        ('CASE 1 WHEN 1 THEN CAST(NULL AS BOOL) ELSE 1 END', NULL::jsonb)
+    ) AS casts(operand,result) LOOP
+        q := header||item.operand||' AS v';
+        expected := ARRAY['GA05@'||position('CAST(' in q),'GV65@'||pos,'GV67@'||pos];
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY 1)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags') ORDER BY 1)=expected,q;
+        ASSERT (SELECT v IS NOT DISTINCT FROM item.result FROM gql.request(q) t(v jsonb)),q;
+    END LOOP;
+    q := 'RETURN COALESCE(CAST(NULL AS INT),1e0) AS v';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA05@17'],q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags'))=ARRAY['GA05@17'],q;
+    ASSERT (SELECT v=1 FROM gql.request(q) t(v double precision)),q;
     FOR item IN SELECT * FROM (VALUES
         ('RETURN COALESCE(TRIM(BOTH "a" FROM "abc"),TRUE) AS v',ARRAY['GF06@22','GV65@8','GV67@8']),
         ('RETURN COALESCE(BTRIM("abc","a"),TRUE) AS v',ARRAY['GF05@17','GV65@8','GV67@8']),
