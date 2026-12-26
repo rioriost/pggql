@@ -1,3 +1,87 @@
+<a id="p1-property-results"></a>
+## P1 開放属性の型結合と数値の変換（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `fede6f6` から継続。ローカル main は `470e17a`。
+最終候補は `3c23e9b897f3dc44203687c2876608cfb2db7bc9`（tree `16bdddd248c0020e0653348c1d10eae429ddc26a`）。
+**P1 は未達**。文書更新を含むブランチ先端から [完了計画](docs/p1_plan_ja.md)の C23・C30 を続ける。
+以下の例数は各版ごと。
+
+### 終端 ORDER BY と公開名
+
+- `048ec7e` からの[公開別名の修正](HANDOFF.md#p1-terminal-aliases)と末尾の重複指定を
+  [再検査](.local-work/p0/p1-property-results/3c23e9b/check-tail.log)。通常・DISTINCT、行あり・空入力の
+  終端 64 例と末尾 12 例が通過し、故意に方向を反転した 6 例を検出した。
+  `MATCH (z)-[a]->() RETURN * ORDER BY z DESC,z ASC,a` は公開列が a,z で、
+  キーの列番号は 2,2,1、方向は降順・昇順・昇順、型は NODE・NODE・EDGE。
+  同じ列の再指定では最初の方向が優先される。非 DISTINCT 相関での外側の固定名と
+  §4.8.1 の関係などは未確定。§14.10 SR4 と §16.17 SR5 は部分のまま。
+- [配布モジュールの追加検査](.local-work/p0/p1-property-results/3c23e9b/verify-aux.log)は 78 件。
+  [名前付き MATCH](.local-work/p0/p1-property-results/3c23e9b/bridge48.log)では
+  `RETURN n` と `RETURN n AS n` の同一性・値・GA04@1 を確認。別名のない TRUE は 42000。
+  以前の試験に残っていたフラグ 0 件の期待値を訂正した。§16.3 の判定は維持。
+
+### §20.7・§20.11 と §22.18～22.19
+
+- `e4bd7f1` の[解析](src/query/parse.c)は、2 引数の `gql.flag` で初期グラフの
+  開放属性と分かる結果式について、正規化前の宣言を区別する。
+  [回帰](test/sql/query_iso_flags.sql)の `open_choice_flags` は 192 例。
+  `n.x` 単独では追加なし、`NULLIF(n.x,1)` と `COALESCE(n.x,n.y)` は GV65、
+  `COALESCE(n.x,1)` と `COALESCE(n.x,"z")` は GV65・GV67。
+  後者は正規化で IV011 に戻る。比較の GA04 が同じ位置でも各診断を保持する。
+  引数の省略、NULL グラフ、明示 USE では初期グラフから推測しない。
+  [前候補との照合](.local-work/p0/p1-property-results/3c23e9b/check46.log)で属性 270 例中、
+  追加なし 45、GV65 のみ 90、両方 135。任意機能や 42000 の対照は必須の合格に加えない。
+- [計画](src/query/plan.c)は計算した動的な枝を含む場合にも静的な数値群の変換を維持する。
+  `CASE WHEN TRUE THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE COALESCE(n.x,n.x) END`
+  は FLOAT64 の 9007199254740992。[回帰](test/sql/query_minimum.sql)の
+  `open_numeric_partition` は 105 例で宣言と送信値を照合する。
+- [途中の候補](.local-work/p0/p1-open-choice/e4bd7f1/paired/target-pg18.log)で共有 EXISTS、
+  [次の候補](.local-work/p0/p1-iv011-unions/bf9a781/paired/target-pg18.log)で複数の列の
+  旧診断が失敗した。各出現の位置と値を確認して回帰を修正し、最終候補で全構成を再実行した。
+
+### 残件
+
+1. C23・C30 の[入れ子の測定](.local-work/p0/p1-property-results/3c23e9b/decl48.log)。
+   [入力](.local-work/p0/p1-property-results/decl48.sql)の 39 と 50 で
+   `CASE WHEN TRUE THEN n.x ELSE COALESCE(n.x,1) END` の 1 を "z" に替えると
+   宣言は `IV011 | DECIMAL(131072,0)` から IV011 に変わる。値の送信形式はいずれも 1537（16 進）、
+   診断は GV65@51・GV65@80・GV67@80。外側の GV67@51 がどちらにもない。
+   §22.18 SR7～9 で外側の動的型の数を確定し、枝の順序を入れ替えて確認する。
+   198 例中 21 例は観測用 SQL 型を [JSONB に替えて再測定](.local-work/p0/p1-property-results/carrier48.sql)。
+   42000 の 60 例は成功から除外。別件の[構造値の差](.local-work/p0/p1-property-results/3c23e9b/dynlayout.log)は
+   GV45・GV50 の対照のまま。
+2. C9・C10・C25 の[符号の測定](.local-work/p0/p1-property-results/3c23e9b/signed48.log)。
+   120 組で単項プラスと二重のマイナスはそれぞれ直接参照に対し、尺度差 26、タグだけの差 7、
+   同一 87。単位 MIN・MAX は全て一致。[IW021](docs/phase_2_features_en.md) の動的な
+   正確数の候補順を [実装](src/query/property.c)と[境界値](.local-work/p0/p1-property-results/3c23e9b/limits48.log)
+   で確認した。390 例と 432 例で期待した 22003 を含め差なし。静的な対照と候補全体の順位は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-property-results/3c23e9b/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`e540264` との差](.local-work/p0/p1-property-results/3c23e9b/bookworm/delta.json)は
+§20.7 SR1・SR5、§22.18 SR2 の根拠または試験参照のみ。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-property-results/3c23e9b/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-property-results/3c23e9b/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-property-results/3c23e9b/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `00861feb7e72e7abeef8426fa2ae5ed17b09e2e15617e50585240f1d523c06c0`
+- 実行入力 `5fd5050acd0ac1c94e428898813925a6ab548ce4b7581e2717c88e4e79a46714`
+- 台帳入力 `304db81c201ada83dfbe6be0f743f6647ac075b8060bb6e875af6bc120e27466`
+- [証拠一覧](.local-work/p0/p1-property-results/evidence.sha256) `48ed79230d54aeda937a478fa57c29ab22b86be524baf45aba6337da54fa81d4`
+
+
 <a id="p1-reference-null-arms"></a>
 ## P1 演算式の機能フラグと入れ子の NULL を含む参照型（2026-12-26 JST）
 

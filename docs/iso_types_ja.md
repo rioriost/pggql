@@ -200,6 +200,18 @@ NULL 許容の結果式があれば宣言型も NULL 許容となる。裸の `N
 全結果が裸の NULL の直書き CASE で検査する。
 [回帰](../test/sql/query_minimum.sql)
 
+開放属性を含む CASE でも、§22.18 SR6～9 によって静的な数値の結果式を先に結合する。
+たとえば `CASE WHEN TRUE THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE COALESCE(n.x,n.x) END`
+の数値部分には FLOAT64 が選ばれ、選択した整数は 9007199254740992 に丸められる。
+未選択の ELSE を `n.x` や `NULLIF(n.x,NULL)` とした場合も同じになる。
+[数値の回帰](../test/sql/query_minimum.sql)で送信形式と宣言の両方を調べる。
+
+開放属性の正確数に単項符号を付け、実行時に型の補正が必要になる場合、
+[IW021 の実装](phase_2_features_en.md)は値を正確に表せる INTEGER、BIGINT、一般の正確数の順で選ぶ。
+整数に収まる `7.000` は尺度 0 になり、`1.2500` は尺度 4 を保つ。
+直接参照にはこの選択を適用しない。静的な正確数や既に型の決まった演算結果とも区別する。
+[境界値の照合](../HANDOFF.md#p1-property-results)はこの実装の範囲に限る。
+
 同じ種類のノード参照同士、辺参照同士でも、結果式の宣言を使う。
 たとえば `COALESCE(m,$p)` で、`$p` が非 NULL の参照でも、OPTIONAL MATCH が
 新たに導入した `m` は NULL 許容なので結果も NULL 許容になる。通常の MATCH で
