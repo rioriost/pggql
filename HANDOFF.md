@@ -1,3 +1,86 @@
+<a id="p1-mixed-arithmetic"></a>
+## P1 正確数と近似数の混合算術（2026-12-26 JST）
+
+`da61624` から `codex/p1-plan-470e17a` で継続。ローカル main は `470e17a` のまま。
+検証対象は `b0abf2f9fa986c9b69c14318e6ea4a9d8abed963`（tree `bd7c69500f6f63457798419aa9e81d4c213c6b3e`）。
+**P1 は未達**。直接評価での不一致は解消した。長い算術式の再実行で同じ 3 規則の反例がある。
+再開時は文書を含むブランチ先端から [完了計画](docs/p1_plan_ja.md) の §20.21 GR1・GR4～6 を進める。
+
+### 確認した範囲
+
+- [規格との対応](docs/iso_24_2_ja.md)。ID063 と IL023 に従って混合演算ごとに binary64 に丸める。
+  [プランナ](src/query/plan.c)は広い正確数を直接、または選択式・単位集約から渡す。
+  同じ積の NULL が抑止する演算と、括弧内で既に発生するゼロ除算、加減算の左側の評価範囲を区別する。
+- [混合算術](src/query/wide_exact.c)は近似数の値を正確に展開し、加減乗算では相殺・繰り上がり後、
+  除算では小数部 1,075 桁までの整数商と残りの非ゼロ桁の有無を使って、
+  [既存の範囲検査と丸め](src/query/property.c)に渡す。厳密な端点、近接した中点、負のゼロを確認した。
+  [更新用 SQL](sql/pg_gql--1.0.1--1.0.2-alpha1.sql) に `_wide_float_arithmetic` を追加。
+  以前の alpha1 で関数が存在しない場合や同名関数が拡張に属さない場合は従来の経路を保つ。
+  新規導入または今回の 1.0.1 からの更新で新しい経路を使用する。
+- [回帰](test/sql/query_minimum.sql)の `wide_mixed_arithmetic` は単位行・2 行・空入力で各 42 例。
+  両形式の gql.flag、件数、float8send の全ビット、SQLSTATE・メッセージ・状態説明を検査。
+  [更新試験](test/t/003_upgrade.pl)は関数なし、拡張外の同名関数、復元後の挙動を確認した。
+
+### 配布用モジュールの追加検査（各版）
+
+- [前候補と同じ 2,592 例](.local-work/p0/p1-mixed/b0abf2f/arithmetic.log)は全件一致。
+  [以前の精度エラー 840 例](.local-work/p0/p1-mixed/b0abf2f/mixed-corrections.csv)は数値 488、NULL 168、
+  ゼロ除算 56、指数下限 118、上限 10 に修正された。後二者はエラー番号だけでは区別できない。
+- [演算境界 6,552 例](.local-work/p0/p1-mixed/b0abf2f/mixed-extra.log)は有理数から各演算後に
+  最近接偶数丸めした値・診断と一致。負のゼロ 62 例を含む。
+  [評価順・単位集約 264 例](.local-work/p0/p1-mixed/b0abf2f/guard.log)、
+  [比較 4,752 例と入れ子 387 例](.local-work/p0/p1-mixed/b0abf2f/peer-check.log)も一致。
+- [終端 ORDER BY](.local-work/p0/p1-mixed/b0abf2f/terminal.log)も行順 48 例、誤った観測の対照 3 例、
+  計算式 4 例を再確認した。[公開別名と星印の展開](HANDOFF.md#p1-terminal-aliases)の §14.10 SR4 と §16.17 SR5 は部分のまま。
+
+### 次の修正は長い算術式の再実行
+
+- [最小の対照](.local-work/p0/p1-mixed/switch.sql)で、P は `(1/3)` を 17 個掛けた全体を括弧で囲む。
+  `P` に `*1` を 220 回続けて `/0e0` とすると `22012`、221 回で `22003`。
+  末尾が `/0e0*NULL` の場合は 219 回まで NULL、220 回から `22003`。
+  [例外発生時の SQL](.local-work/p0/p1-mixed/b0abf2f/switch.csv)で後者は
+  `_eval_scalar_properties` の入力を作る段階で `_wide_exact_to_numeric` を通っていた。
+- [単位行・2 行・空入力](.local-work/p0/p1-mixed/replay.sql)で 3 種類の初項と 45 通りの長さ、16 式を照合。
+  [各版 6,480 例中 1,358 例](.local-work/p0/p1-mixed/b0abf2f/replay.log)が早期の精度エラー。
+  期待は数値 588、NULL 368、ゼロ除算 270、指数下限 132。空入力の不一致なし。
+- [係数を変えた対照](.local-work/p0/p1-mixed/coeff.sql)の `*2`、`+2-1` 等でも
+  [各版 1,152 例中 212 例](.local-work/p0/p1-mixed/b0abf2f/coeff.log)が早期の精度エラー。
+  [次の回帰案](.local-work/p0/p1-mixed/replay-regression.sql)は両版で `P` に `*1` を 220 回続けて
+  `/0*$u`（型付き FLOAT64 NULL）を評価する箇所で[失敗を確認](.local-work/p0/p1-mixed/b0abf2f/negative.log)。
+  まだ追跡対象の回帰には含めていない。
+- [構文解析](src/query/parse.c)の `compact_captured_arithmetic` は演算と入力番号を記録する。
+  `ordinary_scalar_arithmetic` はこの形式を除く。`emit_arithmetic_replay` の入力に広い正確数を渡し、
+  正確数だけで終わる部分式は外側の混合演算まで内部値を保つ必要がある。
+  途中で FLOAT に変わる場合は各段で丸める。加減算の左側、同じ積、括弧内の独立した一次式を区別する。
+  `expr->argument` は `append_arithmetic_steps` でヘッダーと入力情報を加えたプログラムを指す。
+  長い式を展開せず、反復計算時の中間値の所有権、演算子、入力番号、旧カタログも確認する。
+
+### 同一候補の検証と再審査
+
+[照合記録](.local-work/p0/p1-mixed/b0abf2f/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git 702 ファイルの内容・実行権限、補正済み ISO 索引、Unicode 入力が一致。静的検査 48 件が通過。
+各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版で台帳 3,651 行を再計算。
+[前候補との差分](.local-work/p0/p1-mixed/b0abf2f/bookworm/delta.json)は §20.21 GR1・GR4・GR6 の根拠と試験参照。
+機械判定は不変。追加検査の反例があるため、この 3 件は引き続き合格から除外する。
+
+| PostgreSQL 18.7・19.0 各版 | 台帳の合格 | 再審査後の合格上限 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 | 1,197 / 1,325 | 128 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 | 1,193 / 1,325 | 128 | 4 | 6 / 12 |
+
+[部分 125 件](.local-work/p0/p1-mixed/b0abf2f/open.csv)と
+[保留 3 件](.local-work/p0/p1-mixed/b0abf2f/review-holds.csv)の[集計](.local-work/p0/p1-mixed/b0abf2f/review.log)。
+モデルは合格 299・部分 57、意味論は上限 1,187・部分 126。`conformance_percent=null`。
+[入出力 807 方向](.local-work/p0/p1-mixed/b0abf2f/routes.log)は標本 95、明示指定 27、要審査 685。
+Debian パッケージと実行用モジュールの一致と起動を確認。Frama-C 用ハーネスの C 構文を確認したが、
+Frama-C の証明、Lean、amd64、Dockerfile ビルドは今回未検証。タグ作成・公開なし。証拠はこの Mac の Git 管理外。
+
+- ソースアーカイブ `66efa2181cb240a9daeffef7cd99862e1ee4454cb0df04d4be5770571f73619e`
+- 実行入力 `f3877691db2e47f775e80e18973dd0ce0a9fa488a72455f595cb9255638bf698`
+- 台帳入力 `f62f858c4b42737ccb1dac213267f2de5d9f6e05025e2a84e2025784788b3adf`
+- [証拠一覧](.local-work/p0/p1-mixed/evidence.sha256) `a81a053c74151d7996f668049a6f1b8b80af36c5165750685ac54971f6a37d0f`
+
 <a id="p1-wide-choice"></a>
 ## P1 選択結果の変換と正確数・近似数の比較（2026-12-26 JST）
 
