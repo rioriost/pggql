@@ -1623,6 +1623,8 @@ class InventoryTests(unittest.TestCase):
             for block in ("bound_numeric_choice", "wide_choice_conversion", "bound_reference_choice"):
                 self.assertIn("query_minimum/" + block, rules[key].tests.split(), key)
         self.assertIn("query_minimum/wide_choice_conversion", rules["20.21:GR5"].tests.split())
+        for key in ("20.21:GR1", "20.21:GR4", "20.21:GR5", "20.21:GR6"):
+            self.assertIn("query_minimum/mixed_replay", rules[key].tests.split(), key)
         for key in ("20.7:SR2", "20.21:SR2", "20.21:SR3", "21.2:SR67"):
             self.assertIn("query_minimum/shared_when_signs", rules[key].tests.split(), key)
         for key in ("20.7:SR2", "20.21:SR2", "21.2:SR67"):

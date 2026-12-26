@@ -36,6 +36,16 @@ RETURNS pg_catalog.float8
 AS 'MODULE_PATHNAME', 'pg_gql_wide_float_arithmetic'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
+CREATE FUNCTION gql._wide_exact_replay(pg_catalog.bytea, pg_catalog.bytea[], pg_catalog.bytea[])
+RETURNS pg_catalog.bytea
+AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_replay'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION gql._wide_float_replay(pg_catalog.bytea, pg_catalog.bytea[], pg_catalog.bytea[])
+RETURNS pg_catalog.float8
+AS 'MODULE_PATHNAME', 'pg_gql_wide_float_replay'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
 CREATE FUNCTION gql._wide_exact_compare(pg_catalog.bytea, pg_catalog.bytea)
 RETURNS pg_catalog.int4
 AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_compare'

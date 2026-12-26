@@ -30565,6 +30565,9 @@ wide_exact_arithmetic_node(const GqlScalarExpr *expr, const GqlScalarSource *sou
 	return wide;
 }
 
+static bool wide_replay_required(const GqlScalarExpr *expr, const GqlScalarSource *source, Oid type);
+static void emit_wide_replay(StringInfo sql, const GqlScalarExpr *expr,
+							 const GqlScalarSource *source, bool conditional, bool floating);
 static bool wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source);
 static bool wide_unit_sum_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *source);
 static bool wide_unit_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source);
@@ -30588,6 +30591,13 @@ wide_exact_unsupported_descendant(const GqlScalarExpr *expr, const GqlScalarSour
 	if (!expr)
 		return false;
 	check_stack_depth();
+	if (expr->arithmetic_steps && wide_replay_required(expr, source, NUMERICOID))
+	{
+		if (outside_arithmetic)
+			return true;
+		*has_wide = true;
+		return false;
+	}
 	/* A qualified choice is one primary with its own selection and guards. */
 	if (!outside_arithmetic && (is_choice(expr) || expr->kind == GQL_SCALAR_NULLIF) &&
 		wide_exact_choice(expr, source))
@@ -30633,6 +30643,8 @@ wide_exact_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *source)
 	bool		needs_addition = false;
 	bool		needs_division = false;
 
+	if (expr && expr->arithmetic_steps)
+		return wide_replay_required(expr, source, NUMERICOID);
 	if (!wide_exact_arithmetic_node(expr, source))
 		return false;
 	/* Multiplication still needs the general product scale and helper checks. */
@@ -30659,6 +30671,12 @@ emit_wide_exact_body(StringInfo sql, const GqlScalarExpr *expr,
 	bool		wrapped = expr->right != NULL || negate;
 
 	check_stack_depth();
+	if (expr->arithmetic_steps)
+	{
+		scoped.arithmetic_inputs = inputs;
+		emit_wide_replay(sql, expr, &scoped, conditional, false);
+		return;
+	}
 	check_arithmetic_operand(expr->left);
 	check_arithmetic_operand(expr->right);
 	scoped.arithmetic_inputs = inputs;
@@ -30673,7 +30691,9 @@ emit_wide_exact_body(StringInfo sql, const GqlScalarExpr *expr,
 
 		if (i)
 			appendStringInfoString(sql, ", ");
-		if (!recursive_left && wide_exact_arithmetic_node(operand, source) &&
+		if (!recursive_left &&
+			(wide_exact_arithmetic_node(operand, source) ||
+			 (captured_product(operand) && wide_exact_arithmetic(operand, source))) &&
 			!operand->nested_value_expression &&
 			(operand->kind != GQL_SCALAR_DIVIDE || wide_exact_arithmetic(operand, source)))
 			emit_wide_exact_body(sql, operand, source, conditional, inputs);
@@ -30731,6 +30751,11 @@ emit_wide_exact_arithmetic(StringInfo sql, const GqlScalarExpr *expr,
 {
 	GqlScalarPrimaries inputs = {0};
 
+	if (expr->arithmetic_steps)
+	{
+		emit_wide_replay(sql, expr, source, conditional, false);
+		return;
+	}
 	/* Preserve each parenthesized arithmetic scope's primary/null guard. */
 	initStringInfo(&inputs.sql);
 	appendStringInfoString(sql, "(SELECT CASE WHEN numeric_guard.ready");
@@ -31228,6 +31253,210 @@ emit_lazy_additive_replay(StringInfo sql, const GqlScalarExpr *expr,
 		emit_request_diagnostics_end(sql, true);
 }
 
+/* A captured product may exceed the SQL scale before a division resets
+ * it, or before the first FLOAT fixes the type of the remaining steps.
+ * The roster is not an expression tree: inspect steps in execution order. */
+static pg_noinline bool
+wide_replay_required(const GqlScalarExpr *expr, const GqlScalarSource *source, Oid type)
+{
+	const GqlScalarExpr *slots[GQL_MAX_CAPTURED_PRIMARIES + 1];
+	int			scales[GQL_MAX_CAPTURED_PRIMARIES + 1];
+	bool		product = captured_product(expr);
+	int			count = product ? 0 : 1;
+	bool		wide = false;
+	Oid			args[] = {BYTEAOID, BYTEAARRAYOID, BYTEAARRAYOID};
+
+	check_stack_depth();
+	if (!expr->request_semantics || expr->captured_lazy_rhs || expr->arithmetic_program_sql ||
+		expr->arithmetic_leaf_inputs || expr->argument <= 0 ||
+		(type != NUMERICOID && type != FLOAT8OID) || scalar_operator_type(expr) != type ||
+		scalar_operand_is_open(expr, source))
+		return false;
+	slots[0] = expr->left;
+	if (expr->captured_rhs_count)
+		count += captured_arithmetic_primaries(expr, slots + count, NULL);
+	for (int i = 0; i < count; i++)
+	{
+		const GqlScalarExpr *input = !product && i == 0 ? slots[i] : captured_primary_input(slots[i]);
+		GqlExactScale scale;
+
+		if (arithmetic_raw_json(input) || scalar_operand_is_open(input, source))
+			return false;
+		if (scalar_is_float(input, source))
+		{
+			scales[i] = -1;
+			continue;
+		}
+		if (!closed_exact_comparison_operand(input, source))
+			return false;
+		wide |= wide_exact_value(input, source) || wide_unit_exact_input(input, source, true);
+		scale = scalar_request_exact_scale(input, false);
+		if (scale.sql)
+		{
+			pfree(scale.sql);
+			return false;
+		}
+		scales[i] = scale.value == GQL_UNKNOWN_EXACT_SCALE ? 0 : scale.value;
+	}
+	if (product && !wide && scales[0] >= 0)
+	{
+		const unsigned char *steps = (const unsigned char *) VARDATA(expr->arithmetic_steps);
+		int			size = VARSIZE(expr->arithmetic_steps) - VARHDRSZ;
+		int64		scale = scales[0];
+
+		for (int i = 0; i < size; i += GQL_CAPTURED_ARITHMETIC_BYTES)
+		{
+			int			slot = steps[i + 1] + 1;
+
+			if (slot >= count)
+				elog(ERROR, "invalid GQL captured product factor %d", slot);
+			if (scales[slot] < 0)
+				break;
+			scale = steps[i] == GQL_SCALAR_DIVIDE ? GQL_EXACT_QUOTIENT_SCALE : scale + scales[slot];
+			if (scale > GQL_MAX_EXACT_SCALE)
+			{
+				wide = true;
+				break;
+			}
+		}
+	}
+	else if (!product && !wide && count > expr->captured_rhs_count + 1)
+	{
+		StringInfoData ops;
+
+		/* Each right-hand term starts a fresh product. Its scale can
+		 * overflow even if all of the individual factors fit numeric. */
+		initStringInfo(&ops);
+		captured_arithmetic_primaries(expr, slots + 1, &ops);
+		for (int i = 1; i < count && !wide;)
+		{
+			int			end = i + (unsigned char) ops.data[i - 1];
+			int64		scale = scales[i];
+
+			for (i++; i < end; i++)
+			{
+				if (scale < 0 || scales[i] < 0)
+					scale = -1;
+				else if (ops.data[i - 1] == GQL_SCALAR_DIVIDE)
+					scale = GQL_EXACT_QUOTIENT_SCALE;
+				else
+					scale += scales[i];
+				wide |= scale > GQL_MAX_EXACT_SCALE;
+			}
+		}
+		pfree(ops.data);
+	}
+	return wide && wide_exact_helpers_available() &&
+		owned_wide_exact_helper(type == FLOAT8OID ? "_wide_float_replay" : "_wide_exact_replay",
+								 lengthof(args), args, type == FLOAT8OID ? FLOAT8OID : BYTEAOID,
+								 get_extension_oid("pg_gql", false));
+}
+
+static void
+emit_replay_slot(StringInfo sql, const GqlScalarExpr *input, const GqlScalarSource *source,
+				 bool conditional, bool wide)
+{
+	check_arithmetic_operand(input);
+	if (wide)
+	{
+		if (wide_unit_exact_input(input, source, true))
+			emit_wide_unit_exact_value(sql, input, source);
+		else
+			emit_wide_exact_comparison_operand(sql, input, source, conditional);
+	}
+	else
+	{
+		appendStringInfoString(sql, "gql.property_scalar_send(");
+		emit_numeric_frame_operand(sql, input, source, conditional);
+		appendStringInfoChar(sql, ')');
+	}
+}
+
+/* Keep one slot per primary with a parallel private bytea array.
+ * Only a product shares its enclosing term guard. The left additive
+ * seed runs after the right primaries, inside their NULL guard. */
+static void
+emit_wide_replay(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source,
+				 bool conditional, bool floating)
+{
+	const GqlScalarExpr *slots[GQL_MAX_CAPTURED_PRIMARIES + 1];
+	bool		wide[GQL_MAX_CAPTURED_PRIMARIES + 1];
+	bool		product = captured_product(expr);
+	int			offset = product ? 0 : 1;
+	int			count = offset;
+	GqlScalarPrimaries local = {0};
+	GqlScalarPrimaries *guard = product && source ? source->arithmetic_inputs : NULL;
+	GqlScalarSource independent = source ? *source : (GqlScalarSource) {0};
+	bool		guard_seed = false;
+	bool		row_guard = source && source->exact_row_guard && !guard;
+	int			start;
+
+	check_stack_depth();
+	independent.arithmetic_inputs = NULL;
+	if (row_guard)
+		appendStringInfo(sql, "CASE WHEN %s THEN ", source->exact_row_guard);
+	slots[0] = expr->left;
+	if (expr->captured_rhs_count)
+		count += captured_arithmetic_primaries(expr, slots + offset, NULL);
+	if (!guard && count > offset)
+	{
+		guard = &local;
+		initStringInfo(&guard->sql);
+		if (!product)
+		{
+			guard_seed = count - offset > expr->captured_rhs_count;
+			for (int i = offset; i < count && !guard_seed; i++)
+				guard_seed = captured_primary_has_sign(slots[i]);
+		}
+		appendStringInfoString(sql, guard_seed ? "(SELECT " : "(SELECT CASE WHEN numeric_guard.ready THEN ");
+	}
+	start = guard ? guard->count + 1 : 0;
+	for (int i = 0; i < count; i++)
+	{
+		const GqlScalarExpr *input = i < offset ? slots[i] : captured_primary_input(slots[i]);
+
+		wide[i] = !scalar_is_float(input, source) &&
+			(wide_exact_value(input, &independent) || wide_unit_exact_input(input, &independent, true));
+		if (i < offset)
+			continue;
+		if (guard->count++ != 0)
+			appendStringInfoString(&guard->sql, ", ");
+		emit_replay_slot(&guard->sql, input, &independent, conditional, wide[i]);
+		appendStringInfo(&guard->sql, " AS p%d", guard->count);
+	}
+	appendStringInfo(sql, "gql._wide_%s_replay($%d", floating ? "float" : "exact", expr->argument);
+	for (int column = 0; column < 2; column++)
+	{
+		appendStringInfoString(sql, ", ARRAY[");
+		for (int i = 0; i < count; i++)
+		{
+			if (i)
+				appendStringInfoString(sql, ", ");
+			if (wide[i] != (column == 0))
+				appendStringInfoString(sql, "NULL");
+			else if (i >= offset)
+				appendStringInfo(sql, "numeric_primaries.p%d", start + i - offset);
+			else
+			{
+				if (guard_seed)
+					appendStringInfoString(sql, "CASE WHEN numeric_guard.ready THEN ");
+				emit_replay_slot(sql, slots[i], &independent, count > offset || conditional, wide[i]);
+				if (guard_seed)
+					appendStringInfoString(sql, " END");
+			}
+		}
+		appendStringInfoString(sql, "]::pg_catalog.bytea[]");
+	}
+	appendStringInfoChar(sql, ')');
+	if (guard == &local)
+	{
+		emit_arithmetic_guard_end(sql, &local, !guard_seed);
+		pfree(local.sql.data);
+	}
+	if (row_guard)
+		appendStringInfoString(sql, " END");
+}
+
 static void
 emit_arithmetic_replay(StringInfo sql, const GqlScalarExpr *expr,
 					   const GqlScalarSource *source, bool conditional, Oid type)
@@ -31345,6 +31574,15 @@ emit_scalar_arithmetic(StringInfo sql, const GqlScalarExpr *expr,
 	}
 	if (expr->arithmetic_steps != NULL)
 	{
+		if (wide_replay_required(expr, source, type))
+		{
+			if (type == NUMERICOID)
+				appendStringInfoString(sql, "gql._wide_exact_to_numeric(");
+			emit_wide_replay(sql, expr, source, conditional, type == FLOAT8OID);
+			if (type == NUMERICOID)
+				appendStringInfoChar(sql, ')');
+			return;
+		}
 		emit_arithmetic_replay(sql, expr, source, conditional, type);
 		return;
 	}

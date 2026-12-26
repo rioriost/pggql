@@ -291,6 +291,42 @@ is($node->safe_psql('postgres', q{
         EXECUTE 'ALTER EXTENSION pg_gql ADD FUNCTION '||signature;
         ASSERT (SELECT v=1::float8/129140163 FROM gql.request(q) t(v float8));
     END $$;
+    DO $$
+    DECLARE
+        helper text;
+        signature text;
+        definition text;
+        p constant text := '((1/3)'||repeat('*(1/3)',16)||')'||repeat('*1',260);
+        q text;
+    BEGIN
+        FOREACH helper IN ARRAY ARRAY['exact','float'] LOOP
+            signature := 'gql._wide_'||helper||'_replay(bytea,bytea[],bytea[])';
+            definition := pg_get_functiondef(signature::regprocedure);
+            q := 'RETURN '||p||CASE helper WHEN 'exact' THEN '+1e0' ELSE '*1e0' END||' AS v';
+            ASSERT (SELECT v>0 FROM gql.request(q) t(v float8)),q;
+            EXECUTE 'ALTER EXTENSION pg_gql DROP FUNCTION '||signature;
+            EXECUTE 'DROP FUNCTION '||signature;
+            FOR i IN 1..2 LOOP
+                IF i=2 THEN
+                    EXECUTE 'CREATE FUNCTION '||signature||' RETURNS '||
+                        CASE helper WHEN 'exact' THEN 'bytea' ELSE 'float8' END||
+                        ' LANGUAGE sql AS '||quote_literal('SELECT NULL::'||
+                            CASE helper WHEN 'exact' THEN 'bytea' ELSE 'float8' END);
+                END IF;
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v float8);
+                    RAISE EXCEPTION 'used an unavailable replay helper %',signature;
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    ASSERT SQLERRM='GQL exact arithmetic exceeds the supported result precision';
+                END;
+            END LOOP;
+            EXECUTE 'DROP FUNCTION '||signature;
+            EXECUTE definition;
+            EXECUTE 'ALTER EXTENSION pg_gql ADD FUNCTION '||signature;
+            ASSERT (SELECT v>0 FROM gql.request(q) t(v float8)),q;
+        END LOOP;
+    END $$;
+
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     DO $$ BEGIN

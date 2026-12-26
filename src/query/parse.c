@@ -11162,9 +11162,12 @@ folded_exact_literal(GqlParser *parser, GqlScalarContext context, Numeric number
 	return literal;
 }
 
+static GqlScalarExpr *compact_captured_arithmetic(GqlParser *parser, GqlScalarExpr *left, int depth,
+												 GqlScalarContext context, bool product, const char **scanned);
+
 static GqlScalarExpr *
 compact_leading_integer_term(GqlParser *parser, GqlScalarExpr *left, GqlScalarContext context,
-							 bool unit_only)
+							 bool unit_only, int depth)
 {
 	GqlParser	end = *parser;
 	const char *start = parser->cursor;
@@ -11201,6 +11204,16 @@ compact_leading_integer_term(GqlParser *parser, GqlScalarExpr *left, GqlScalarCo
 		return left;
 	}
 
+	/* A folded prefix can leave another long product suffix beyond
+	 * the term budget. Capture the complete term when possible so all
+	 * factors still share a NULL guard. Otherwise keep the prefix fold. */
+	if (end.token == '*' || end.token == '/')
+	{
+		GqlScalarExpr *captured = compact_captured_arithmetic(parser, left, depth, context, true, NULL);
+
+		if (captured != left)
+			return captured;
+	}
 	*parser = end;
 	/* Keep one division for its scale and for the enclosing product's NULL guard. */
 	expr = make_scalar_expr(parser, divide ? GQL_SCALAR_DIVIDE : GQL_SCALAR_MULTIPLY, context);
@@ -12428,7 +12441,7 @@ parse_scalar_expr(GqlParser *parser, int depth, int min_precedence, GqlScalarCon
 			GqlScalarExpr *prior = left;
 
 			if (literal || dynamic)
-				left = compact_leading_integer_term(parser, left, context, dynamic);
+				left = compact_leading_integer_term(parser, left, context, dynamic, depth);
 			if (left == prior)
 				left = compact_captured_arithmetic(parser, left, depth, context, true, NULL);
 			dynamic = dynamic && left == prior;

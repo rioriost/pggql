@@ -170,6 +170,7 @@ typedef struct GqlBooleanValue
 	bool		temporary;
 	bool		cached_string;
 	bool		borrowed;
+	bool		wide_exact;		/* Private decimal coefficient, never a property frame. */
 	bool		open_numeric;	/* Dynamic operand in request arithmetic. */
 	bool		json_numeric;	/* Cured JSONB input, not an open result type. */
 } GqlBooleanValue;
@@ -213,6 +214,7 @@ typedef struct GqlBooleanInputs
 	bytea	  **maps;
 	Jsonb	  **json_maps;
 	bool	   *json_map_slots;
+	bool		wide_replay;	/* Separate exact and property slots in a closed arithmetic chain. */
 	int			nconstants[2];
 	Datum	   *constants[2];
 	bool	   *constant_nulls[2];

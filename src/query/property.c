@@ -106,6 +106,8 @@ PG_FUNCTION_INFO_V1(pg_gql_test_uca_versions);
 PG_FUNCTION_INFO_V1(pg_gql_property_scalar_boolean);
 PG_FUNCTION_INFO_V1(pg_gql_eval_boolean_properties);
 PG_FUNCTION_INFO_V1(pg_gql_eval_scalar_properties);
+PG_FUNCTION_INFO_V1(pg_gql_wide_exact_replay);
+PG_FUNCTION_INFO_V1(pg_gql_wide_float_replay);
 PG_FUNCTION_INFO_V1(pg_gql_eval_unit_scalar_properties);
 PG_FUNCTION_INFO_V1(pg_gql_eval_unit_identity);
 PG_FUNCTION_INFO_V1(pg_gql_eval_unit_jsonb);
@@ -1958,7 +1960,7 @@ read_boolean_frame(GqlBooleanInputs *inputs, GqlBooleanValue value, GqlPropertyS
 {
 	if (value.value == (Datum) 0)
 		return false;
-	if (value.kind == GQL_BOOL_INPUT_IDENTITY || value.kind == GQL_BOOL_INPUT_RAW_JSON ||
+	if (value.wide_exact || value.kind == GQL_BOOL_INPUT_IDENTITY || value.kind == GQL_BOOL_INPUT_RAW_JSON ||
 		value.kind == GQL_BOOL_INPUT_ELEMENT_REFERENCE)
 		invalid_boolean_program();
 	if (value.cached_string)
@@ -2365,6 +2367,76 @@ eval_indexed_case(StringInfo code, GqlBooleanInputs *inputs, bool *selected) // 
 	return value;
 }
 
+/* The private exact format is confined to closed arithmetic replay.
+ * Keep the ordinary property slots for bounded signs and binary64. */
+extern Datum pg_gql_wide_exact_from_numeric(PG_FUNCTION_ARGS);
+extern Datum pg_gql_wide_exact_add(PG_FUNCTION_ARGS);
+extern Datum pg_gql_wide_exact_multiply(PG_FUNCTION_ARGS);
+extern Datum pg_gql_wide_exact_divide(PG_FUNCTION_ARGS);
+extern Datum pg_gql_wide_float_arithmetic(PG_FUNCTION_ARGS);
+
+static GqlBooleanValue
+wide_replay_operand(GqlBooleanInputs *inputs, GqlBooleanValue operand, float8 *floating)
+{
+	GqlPropertyScalar scalar;
+	Numeric		numeric;
+	Datum		wide;
+
+	if (operand.wide_exact)
+		return operand;
+	if (!read_boolean_frame(inputs, operand, &scalar) || !property_is_numeric(&scalar))
+		invalid_boolean_program();
+	if (scalar.kind == GQL_PROPERTY_FLOAT)
+	{
+		*floating = scalar.value.floating;
+		return operand;
+	}
+	numeric = property_as_numeric(&scalar);
+	wide = DirectFunctionCall1(pg_gql_wide_exact_from_numeric, NumericGetDatum(numeric));
+	pfree(numeric);
+	free_boolean_value(operand);
+	return (GqlBooleanValue) {.wide_exact = true, .temporary = true, .value = wide};
+}
+
+static GqlBooleanValue
+wide_replay_step(GqlBooleanInputs *inputs, GqlBooleanValue left, GqlBooleanValue right,
+				 GqlScalarKind op)
+{
+	GqlBooleanValue result = {.kind = GQL_BOOL_INPUT_PROPERTY, .temporary = true};
+	float8		x = 0;
+	float8		y = 0;
+
+	left = wide_replay_operand(inputs, left, &x);
+	right = wide_replay_operand(inputs, right, &y);
+	if (left.wide_exact && right.wide_exact)
+	{
+		result.wide_exact = true;
+		if (op == GQL_SCALAR_MULTIPLY)
+			result.value = DirectFunctionCall2(pg_gql_wide_exact_multiply, left.value, right.value);
+		else if (op == GQL_SCALAR_DIVIDE)
+			result.value = DirectFunctionCall2(pg_gql_wide_exact_divide, left.value, right.value);
+		else
+			result.value = DirectFunctionCall3(pg_gql_wide_exact_add, left.value, right.value,
+											   BoolGetDatum(op == GQL_SCALAR_SUBTRACT));
+	}
+	else
+	{
+		GqlPropertyScalar number = {.kind = GQL_PROPERTY_FLOAT};
+
+		if (!left.wide_exact && !right.wide_exact)
+			number.value.floating = float_arithmetic(x, y, op, true);
+		else
+			number.value.floating = DatumGetFloat8(DirectFunctionCall4(pg_gql_wide_float_arithmetic,
+													 left.wide_exact ? left.value : right.value,
+													 Float8GetDatum(left.wide_exact ? y : x),
+													 Int32GetDatum(op), BoolGetDatum(right.wide_exact)));
+		result.value = PointerGetDatum(gql_pack_property_scalar(&number));
+	}
+	free_boolean_value(right);
+	free_boolean_value(left);
+	return result;
+}
+
 static __attribute__((unused)) GqlBooleanValue
 eval_boolean_arithmetic(GqlBooleanInputs *inputs, GqlBooleanValue left, GqlBooleanValue right, // lgtm[cpp/unused-static-function]
 						GqlScalarKind op)
@@ -2375,6 +2447,8 @@ eval_boolean_arithmetic(GqlBooleanInputs *inputs, GqlBooleanValue left, GqlBoole
 
 	if (left.value != (Datum) 0 && right.value != (Datum) 0)
 	{
+		if (inputs->wide_replay)
+			return wide_replay_step(inputs, left, right, op);
 		if (left.kind == GQL_BOOL_INPUT_RAW_JSON)
 			left = eval_json_operator_input(left, NUMERICOID);
 		if (right.kind == GQL_BOOL_INPUT_RAW_JSON)
@@ -2581,6 +2655,24 @@ eval_boolean_sign(GqlBooleanInputs *inputs, GqlBooleanValue operand, int sign) /
 
 	if (sign < 0)
 		return operand;
+	if (operand.wide_exact)
+	{
+		/* A wide decimal has no narrow integer or unsigned sign bound. */
+		if (sign & ~(GQL_BOOL_SIGN_EXACT | GQL_BOOL_SIGN_NEGATE))
+			invalid_boolean_program();
+		if (sign & GQL_BOOL_SIGN_NEGATE)
+		{
+			Numeric		factor = int64_to_numeric(-1);
+			Datum		minus = DirectFunctionCall1(pg_gql_wide_exact_from_numeric, NumericGetDatum(factor));
+			Datum		negated = DirectFunctionCall2(pg_gql_wide_exact_multiply, operand.value, minus);
+
+			pfree(factor);
+			pfree(DatumGetPointer(minus));
+			free_boolean_value(operand);
+			return (GqlBooleanValue) {.wide_exact = true, .temporary = true, .value = negated};
+		}
+		return operand;
+	}
 	if (operand.kind == GQL_BOOL_INPUT_RAW_JSON)
 		operand = eval_json_operator_input(operand, NUMERICOID);
 	if (!read_boolean_frame(inputs, operand, &selected))
@@ -3562,6 +3654,26 @@ read_boolean_operand(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unus
 	if (code->cursor == code->len)
 		invalid_boolean_program();
 	kind = pq_getmsgbyte(code);
+	if (inputs->wide_replay)
+	{
+		uint32		slot;
+		GqlBooleanValue operand;
+
+		/* Only direct frame slots are admitted by the replay planner.
+		 * Column zero here is the parallel array of private coefficients. */
+		if (kind != GQL_BOOL_INPUT_FRAME)
+			invalid_boolean_program();
+		slot = (uint32) pq_getmsgint(code, 4) - 1;
+		operand = read_boolean_constant(inputs, kind, slot);
+		if (!inputs->constant_nulls[0][slot])
+		{
+			if (operand.value != (Datum) 0)
+				invalid_boolean_program();
+			operand.value = inputs->constants[0][slot];
+			operand.wide_exact = true;
+		}
+		return operand;
+	}
 	switch (kind)
 	{
 		case GQL_BOOL_INPUT_PROPERTY:
@@ -4585,6 +4697,72 @@ Datum
 pg_gql_eval_boolean_properties(PG_FUNCTION_ARGS)
 {
 	return eval_property_program(fcinfo, GQL_PROGRAM_BOOLEAN);
+}
+
+/* Use the same instruction reader, term guards and borrowed roster
+ * entries as ordinary replay. Never expose a private coefficient as
+ * a property_scalar, even temporarily. */
+static Datum
+eval_wide_replay(FunctionCallInfo fcinfo, bool floating)
+{
+	bytea	   *bytes = PG_GETARG_BYTEA_PP(0);
+	StringInfoData code = {.data = VARDATA_ANY(bytes), .len = VARSIZE_ANY_EXHDR(bytes)};
+	GqlBooleanInputs inputs = {.wide_replay = true};
+	GqlBooleanValue value;
+	GqlBooleanOperand kind = pq_getmsgbyte(&code);
+	bool		product = kind == GQL_BOOL_INPUT_PRODUCT;
+
+	if (product)
+	{
+		if (pq_getmsgint(&code, 4) != GQL_BOOL_TERM_CAPTURED)
+			invalid_boolean_program();
+	}
+	else if (kind != GQL_BOOL_INPUT_CAPTURED_ADDITIONS && kind != GQL_BOOL_INPUT_INTEGER_ADDITIONS)
+		invalid_boolean_program();
+	for (int i = 0; i < 2; i++)
+	{
+		ArrayType  *slots = PG_GETARG_ARRAYTYPE_P(i + 1);
+
+		if (ARR_NDIM(slots) != 1 || ARR_DIMS(slots)[0] > GQL_MAX_CAPTURED_PRIMARIES + 1)
+			invalid_boolean_program();
+		deconstruct_array(slots, BYTEAOID, -1, false, TYPALIGN_INT,
+						  &inputs.constants[i], &inputs.constant_nulls[i], &inputs.nconstants[i]);
+	}
+	if (inputs.nconstants[0] != inputs.nconstants[1])
+		invalid_boolean_program();
+	if (kind == GQL_BOOL_INPUT_INTEGER_ADDITIONS)
+		value = eval_integer_additions(&code, &inputs);
+	else
+		value = eval_captured_arithmetic(&code, &inputs, product, false, NULL, 0);
+	pq_getmsgend(&code);
+	if (!value.value)
+		PG_RETURN_NULL();
+	if (floating)
+	{
+		GqlPropertyScalar scalar;
+		float8		result;
+
+		if (!read_boolean_frame(&inputs, value, &scalar) || scalar.kind != GQL_PROPERTY_FLOAT)
+			invalid_boolean_program();
+		result = scalar.value.floating;
+		free_boolean_value(value);
+		PG_RETURN_FLOAT8(result);
+	}
+	if (!value.wide_exact || !value.temporary)
+		invalid_boolean_program();
+	PG_RETURN_DATUM(value.value);
+}
+
+Datum
+pg_gql_wide_exact_replay(PG_FUNCTION_ARGS)
+{
+	return eval_wide_replay(fcinfo, false);
+}
+
+Datum
+pg_gql_wide_float_replay(PG_FUNCTION_ARGS)
+{
+	return eval_wide_replay(fcinfo, true);
 }
 
 Datum

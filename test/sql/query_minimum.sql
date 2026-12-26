@@ -4416,6 +4416,73 @@ BEGIN
     END LOOP;
 END $wide_mixed_arithmetic$;
 
+-- §20.21. A compact instruction stream must keep the same primary
+-- guards and exact intermediates as the syntax tree on the short side.
+DO $mixed_replay$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('x',gql.pack_exact_scalar(9007199254740993+1e-9000::numeric))::gql.parameter,
+        ROW('y',gql.pack_exact_scalar(1+1e-8000::numeric))::gql.parameter,
+        ROW('m',gql.pack_property_scalar('5e-324'::float8))::gql.parameter,
+        ROW('u',gql.pack_null_parameter('float8'))::gql.parameter];
+    p constant text := '((1/3)'||repeat('*(1/3)',16)||')';
+    prefix text;
+    wanted int;
+    n int;
+    item record;
+    q text;
+    detail text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOREACH n IN ARRAY ARRAY[219,220,221,520] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('%1$s%2$s+1e0','3ff0000002142185'),
+                ('%1$s%2$s/0e0','division'),
+                ('%1$s%2$s*$u',NULL), ('%1$s%2$s*1e0','3e40a10c2bec5da9'),
+                ('%1$s%3$s+1e0','3ff0000002142185'),
+                ('(%1$s%3$s)/0e0','division'),
+                ('%1$s+1e0%3$s','3ff0000002142185'),
+                ('%1$s*$u%2$s',NULL), ('%1$s/0e0%3$s','division'),
+                ('%1$s%2$s/0*$u',NULL), ('(%1$s%2$s/0)*$u','division'),
+                ('%1$s%2$s/1e0','3e40a10c2bec5da9'),
+                ('%1$s%2$s/0e0*$u',NULL), ('%1$s%2$s*0e0','0000000000000000'),
+                ('%1$s%2$s*$m','underflow'), ('(%1$s%3$s)*1e0','3e40a10c2bec5da9'),
+                ('%1$s%4$s/1e0',encode(float8send(power(2::float8,n)/129140163),'hex')),
+                ('%1$s%4$s*0e0','0000000000000000'),
+                ('(%1$s%5$s)/0e0','division'),
+                ('%1$s%4$s*$u',NULL),
+                ('$x%6$s*$y*3e0%6$s/7*11','4362db6db6db6db8'),
+                ('1+$x*$y/0e0%3$s','division'),
+                ('1+$x*$y*0e0%3$s','3ff0000000000000'),
+                ('%1$s+9007199254740992e0%7$s-9007199254740992e0','0000000000000000'),
+                ('(%1$s%7$s)+9007199254740992e0-9007199254740992e0',
+                    encode(float8send((n+n%2)::float8),'hex')),
+                ('$u+%1$s%2$s/0e0','division'), ('%1$s%2$s/0e0+$u',NULL),
+                ('-%1$s%2$s*1e0','be40a10c2bec5da9')
+            ) AS t(pattern,result) LOOP
+                q := prefix||'RETURN '||format(item.pattern,p,repeat('*1',n),repeat('+0',n),
+                    repeat('*2',n),repeat('+2-1',n/2)||repeat('+2',n%2),
+                    repeat('*1',n/2),repeat('+1',n))||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                BEGIN
+                    ASSERT (SELECT count(*)=wanted AND count(*) FILTER
+                            (WHERE encode(float8send(v),'hex') IS NOT DISTINCT FROM item.result)=wanted
+                            FROM gql.request(q,args) t(v float8)),q;
+                EXCEPTION WHEN division_by_zero THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                    ASSERT wanted>0 AND item.result='division' AND SQLERRM='division by zero'
+                        AND detail='Status: error: data exception - division by zero',q;
+                WHEN numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                    ASSERT wanted>0 AND item.result='underflow' AND SQLERRM='value out of range: underflow'
+                        AND detail='Status: error: data exception - numeric value out of range',q;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $mixed_replay$;
+
 -- §20.7 GR 2. Equal local IDs do not make references to two graphs
 -- interchangeable. Check the declared family even when no row survives.
 DO $bound_reference_choice$

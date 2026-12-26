@@ -215,7 +215,7 @@ pg_gql_wide_exact_multiply(PG_FUNCTION_ARGS)
 	uint32	   *a;
 	uint32	   *b;
 	uint32	   *product;
-	StringInfoData digits;
+	char	   *digits;
 	bytea	   *result;
 
 	if (scale > GQL_MAX_DECLARED_EXACT_SCALE)
@@ -248,12 +248,24 @@ pg_gql_wide_exact_multiply(PG_FUNCTION_ARGS)
 	}
 	while (count > 1 && product[count - 1] == 0)
 		count--;
-	initStringInfo(&digits);
-	appendStringInfo(&digits, "%u", product[count - 1]);
-	while (--count > 0)
-		appendStringInfo(&digits, "%04u", product[count - 1]);
-	result = write_wide_exact(digits.data, digits.len, scale, left.negative != right.negative);
-	pfree(digits.data);
+	/* A captured chain can revisit thousands of limbs per step.
+	 * Emit the fixed-width limbs directly, including leading zeros;
+	 * write_wide_exact normalizes the coefficient without losing scale. */
+	digits = palloc(4 * count);
+	for (Size i = 0; i < count; i++)
+	{
+		uint32		chunk = product[i];
+
+		if ((i & 4095) == 0)
+			CHECK_FOR_INTERRUPTS();
+		for (int j = 1; j <= 4; j++)
+		{
+			digits[4 * (count - i) - j] = '0' + chunk % 10;
+			chunk /= 10;
+		}
+	}
+	result = write_wide_exact(digits, 4 * count, scale, left.negative != right.negative);
+	pfree(digits);
 	pfree(product);
 	pfree(b);
 	pfree(a);
