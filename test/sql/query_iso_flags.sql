@@ -758,6 +758,90 @@ BEGIN
         END LOOP;
     END LOOP;
 END $nested_choice_flags$;
+
+-- §20.7 SR 5, §20.21 SR 1-3, §20.24 and §22.18 SR 2. A numeric
+-- expression and a Boolean require a union even if the numeric
+-- expression is not selected or is represented by a compact program.
+DO $operator_choice_flags$
+DECLARE
+    item record;
+    q text;
+    expr text;
+    n int;
+    expected text[];
+    header constant text := '/* 和 */ RETURN ';
+    pos constant int := length(header)+1;
+BEGIN
+    expected := ARRAY['GV65@'||pos,'GV67@'||pos];
+    FOR item IN SELECT * FROM (VALUES
+        ('1+2+3','6'::jsonb), ('1+(2*3)','7'::jsonb), ('(8-2)/3','2'::jsonb),
+        ('-(-1)','1'::jsonb), ('+(2-1)','1'::jsonb), ('-(1+2)','-3'::jsonb),
+        ('1e0+2*3','7'::jsonb), ('1+CHAR_LENGTH("é")','2'::jsonb),
+        ('COALESCE(NULL,1)*3','3'::jsonb), ('2+NULLIF(3,4)','5'::jsonb),
+        ('(CASE WHEN TRUE THEN 2 ELSE 1/0 END)+1','3'::jsonb),
+        ('1+ -NULL','true'::jsonb), ('NULL+NULL+1','true'::jsonb),
+        ('CHAR_LENGTH(NULL)+1','true'::jsonb), ('CHAR_LENGTH(TRIM(" ab "))','2'::jsonb),
+        ('TRIM(" hi ")','"hi"'::jsonb), ('UPPER(TRIM(" ab "))','"AB"'::jsonb),
+        ('LEFT("ab",1+0)','"a"'::jsonb), ('RIGHT("hé",COALESCE(1,2))','"é"'::jsonb),
+        ('1'||repeat('*(1+0)',300)||repeat('+1',300),'301'::jsonb),
+        ('1'||repeat('*NULL',300),'true'::jsonb),
+        ('NULL'||repeat('+NULL',300)||'+1','true'::jsonb),
+        ('"a"'||repeat('||UPPER("b")',300),to_jsonb('a'||repeat('B',300)))
+    ) AS examples(operand,result) LOOP
+        q := header||'COALESCE('||item.operand||',TRUE) AS v';
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY 1)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags') ORDER BY 1)=expected,q;
+        ASSERT (SELECT v IS NOT DISTINCT FROM item.result FROM gql.request(q) t(v jsonb)),q;
+    END LOOP;
+
+    -- Cross the remaining term budget in all three syntactic forms.
+    -- The same-family control must still expose a numeric column.
+    FOREACH n IN ARRAY ARRAY[3,255,256,257,512] LOOP
+        expr := '1'||repeat('+1',n-1);
+        FOREACH q IN ARRAY ARRAY[
+            header||'CASE WHEN TRUE THEN '||expr||' ELSE FALSE END AS v',
+            header||'CASE 1 WHEN 1 THEN FALSE ELSE '||expr||' END AS v',
+            header||'COALESCE('||expr||',FALSE) AS v'
+        ] LOOP
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY 1)=expected,q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags') ORDER BY 1)=expected,q;
+            ASSERT (SELECT v=CASE WHEN position('CASE 1' in q)>0 THEN 'false'::jsonb ELSE to_jsonb(n) END
+                    FROM gql.request(q) t(v jsonb)),q;
+        END LOOP;
+        q := header||'COALESCE('||expr||',0.00) AS v';
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=
+               ARRAY['GL04@'||position('0.00' in q)],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags'))=
+               ARRAY['GL04@'||position('0.00' in q)],q;
+        ASSERT (SELECT v::text=n::text||'.00' FROM gql.request(q) t(v numeric)),q;
+    END LOOP;
+
+    -- Independent diagnostics and unresolved operands. No evaluation
+    -- of an arithmetic operand is needed to determine its family.
+    q := 'RETURN CASE WHEN TRUE THEN FALSE ELSE 1+1/0 END AS v';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY 1)=ARRAY['GV65@8','GV67@8'];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags') ORDER BY 1)=
+           ARRAY['GV65@8','GV67@8'];
+    ASSERT (SELECT NOT v::boolean FROM gql.request(q) t(v jsonb)),q;
+    FOR item IN SELECT * FROM (VALUES
+        ('RETURN COALESCE(TRIM(BOTH "a" FROM "abc"),TRUE) AS v',ARRAY['GF06@22','GV65@8','GV67@8']),
+        ('RETURN COALESCE(BTRIM("abc","a"),TRUE) AS v',ARRAY['GF05@17','GV65@8','GV67@8']),
+        ($q$RETURN COALESCE(DATETIME '2024-01-01T11:00:00+03:30' + DURATION 'PT1H',DATETIME '2024-01-01T11:00:00+03:30') AS v$q$,
+         ARRAY['GV40@17','GV40@72','GV41@56'])
+    ) AS controls(stmt,flags) LOOP
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(item.stmt) ORDER BY 1)=item.flags,item.stmt;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(item.stmt,'choice_flags') ORDER BY 1)
+               =item.flags,item.stmt;
+    END LOOP;
+    FOREACH expr IN ARRAY ARRAY[
+        'NULL+NULL','-NULL','1+$p+1','1'||repeat('+1',150)||'+$p'||repeat('+1',150),
+        '1'||repeat('*1',300)||'*$p','LEFT("ab",$p)','TRIM($p)'
+    ] LOOP
+        q := header||'COALESCE('||expr||',FALSE) AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id IN ('GV65','GV67')),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'choice_flags') WHERE feature_id IN ('GV65','GV67')),q;
+    END LOOP;
+END $operator_choice_flags$;
 ROLLBACK;
 
 -- §5.3.7. Pin each public vendor ID independently of the implementation

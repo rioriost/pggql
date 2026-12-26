@@ -3187,12 +3187,31 @@ pg_gql_test_coalesce_types(PG_FUNCTION_ARGS pg_attribute_unused())
 			for (int k = 0; k < lengthof(types); k++)
 			{
 				GqlValueType *suffix;
-				GqlValueType *pair = gql_combine_types(list_make2(types[j], types[k]), GQL_COMBINE_CLOSED);
+				List	   *tail = list_make2(types[j], types[k]);
+				List	   *arms = list_make3(types[i], types[j], types[k]);
+				GqlValueType *pair = gql_combine_types(tail, GQL_COMBINE_CLOSED);
 				GqlValueType *nested = gql_combine_types(list_make2(types[i], pair), GQL_COMBINE_CLOSED);
+				GqlValueType *static_pair = gql_combine_types(tail, GQL_COMBINE_STATIC);
+				GqlValueType *static_nested = static_pair ?
+					gql_combine_types(list_make2(types[i], static_pair), GQL_COMBINE_STATIC) : NULL;
+				GqlValueType *static_case = gql_combine_types(arms, GQL_COMBINE_STATIC);
+				uint32		members = (types[i]->family | types[j]->family | types[k]->family) & ~GQL_TYPED_NULL;
 				int			prefix;
-				GqlValueType *flat = gql_coalesce_type(list_make3(types[i], types[j], types[k]),
-														 &prefix, &suffix);
+				GqlValueType *flat = gql_coalesce_type(arms, &prefix, &suffix);
 
+				/* §22.18 SR 2. On these scalar inputs, static combination
+				 * succeeds exactly for a single family after numeric promotion.
+				 * Check CASE and right-nested COALESCE independently. */
+				VERIFY((static_case != NULL) ==
+					   (members == GQL_TYPED_BOOL || members == GQL_TYPED_STRING ||
+						!(members & ~(GQL_TYPED_DEC | GQL_TYPED_FLOAT))));
+				VERIFY((static_case != NULL) == (flat->family != GQL_TYPED_ANY));
+				VERIFY((static_nested != NULL) == (static_case != NULL));
+				if (static_case)
+				{
+					VERIFY(!gql_type_precedence(static_case, gql_combine_types(arms, GQL_COMBINE_CLOSED)));
+					VERIFY(!gql_type_precedence(static_nested, flat));
+				}
 				VERIFY(flat->nullable == (types[i]->nullable || types[j]->nullable || types[k]->nullable));
 				VERIFY(!gql_type_precedence(flat, nested));
 				VERIFY(prefix >= 0 && prefix <= 3);

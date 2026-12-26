@@ -8766,15 +8766,50 @@ case_literal_family(const GqlScalarExpr *expr)
 	return family ? family : untyped_null_literal(expr) ? GQL_TYPED_NULL : 0;
 }
 
+static uint32 case_result_family(const GqlScalarExpr *expr);
+
+/* §20.21 SR 1–3. A sign or a dyadic operator alone does not prove
+ * a numeric result (see also §20.26 and §20.28). Keep NULL-only
+ * subtrees neutral until the whole arithmetic expression is known.
+ * For a captured run the right subtree lists every distinct operand.
+ * Neither its multiplicities nor the order of replay affect this test. */
+static uint32
+case_arithmetic_family(const GqlScalarExpr *expr)
+{
+	uint32		left;
+	uint32		right;
+
+	if (!expr || expr->inlined_let || expr->declared_type || expr->assignment_test ||
+		expr->arithmetic_leaf_inputs)
+		return 0;
+	check_stack_depth();
+	switch (expr->kind)
+	{
+		case GQL_SCALAR_ADD:
+		case GQL_SCALAR_SUBTRACT:
+			if (!expr->right)
+				return case_arithmetic_family(expr->left);
+			/* FALLTHROUGH */
+		case GQL_SCALAR_MULTIPLY:
+		case GQL_SCALAR_DIVIDE:
+			left = case_arithmetic_family(expr->left);
+			right = case_arithmetic_family(expr->right);
+			if (!left || !right)
+				return 0;
+			return left == GQL_TYPED_NULL ? right : left;
+		default:
+			left = case_result_family(expr);
+			return gql_is_numeric_family(left) || left == GQL_TYPED_NULL ? left : 0;
+	}
+}
+
 /* §20.7 SR 5 and §22.18 SR 2, 9. Infer a fixed result from a
- * primitive literal or an operator with proven operands. Character
- * operators can supply a fixed STRING to an enclosing operator. */
+ * primitive literal or an operator with proven operands. */
 static uint32
 case_result_family(const GqlScalarExpr *expr)
 {
 	uint32		family = case_literal_family(expr);
 	uint32		left;
-	uint32		right;
 
 	if (family || !expr || expr->inlined_let || expr->declared_type || expr->assignment_test)
 		return family;
@@ -8809,13 +8844,7 @@ case_result_family(const GqlScalarExpr *expr)
 		case GQL_SCALAR_SUBTRACT:
 		case GQL_SCALAR_MULTIPLY:
 		case GQL_SCALAR_DIVIDE:
-			if (expr->arithmetic_steps || expr->arithmetic_leaf_inputs)
-				return 0;
-			left = case_literal_family(expr->left);
-			right = case_literal_family(expr->right);
-			if ((!gql_is_numeric_family(left) && left != GQL_TYPED_NULL) ||
-				(!gql_is_numeric_family(right) && right != GQL_TYPED_NULL) ||
-				(left == GQL_TYPED_NULL && right == GQL_TYPED_NULL))
+			if (!gql_is_numeric_family(case_arithmetic_family(expr)))
 				return 0;
 			break;
 		case GQL_SCALAR_NORMALIZE:
@@ -8826,18 +8855,23 @@ case_result_family(const GqlScalarExpr *expr)
 				return 0;
 			break;
 		case GQL_SCALAR_CHAR_LENGTH:
-			if (case_result_family(expr->left) != GQL_TYPED_STRING)
+			left = case_result_family(expr->left);
+			if (left != GQL_TYPED_STRING && left != GQL_TYPED_NULL)
 				return 0;
 			break;
 		case GQL_SCALAR_LEFT:
 		case GQL_SCALAR_RIGHT:
-			if (expr->byte_string_trim || !expr->right || expr->right->kind != GQL_SCALAR_LITERAL ||
-				!expr->right->value.decimal_integer_literal || case_literal_family(expr->right) != GQL_TYPED_DEC ||
+			if (expr->byte_string_trim || !gql_is_numeric_family(case_result_family(expr->right)) ||
 				case_result_family(expr->left) != GQL_TYPED_STRING)
 				return 0;
 			return GQL_TYPED_STRING;
+		case GQL_SCALAR_TRIM:
+			if (expr->byte_string_trim || case_result_family(expr->left) != GQL_TYPED_STRING ||
+				(expr->right && case_result_family(expr->right) != GQL_TYPED_STRING))
+				return 0;
+			return GQL_TYPED_STRING;
 		case GQL_SCALAR_CONCAT:
-			if (expr->concat_steps || expr->concat_rhs_count || expr->byte_string_trim ||
+			if (expr->byte_string_trim ||
 				case_result_family(expr->left) != GQL_TYPED_STRING ||
 				case_result_family(expr->right) != GQL_TYPED_STRING)
 				return 0;
