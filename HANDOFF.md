@@ -1,3 +1,79 @@
+<a id="p1-generated-sort"></a>
+## P1　終端 ORDER BY の整列用生成名と公開別名（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `c28dda3` から継続。ローカル main は `470e17a`。
+最終検証候補は `838adf381ad4c5e2771f4dfa75e088b0b7652f5f`（tree `5400493f56a4c4edda40cc62cffac55d9ca4dc3c`）。
+**P1 は未達**。今回の新規合格は 0 件。[完了計画](docs/p1_plan_ja.md)も更新した。
+
+### C19・C28　§14.10 SR4(c) と §21.3 SR22～23
+
+- `227a987` で[プランナ](src/query/plan.c)を修正した。
+  `RETURN DISTINCT COUNT(*) AS c ORDER BY COUNT(n), COUNT(n) DESC, COUNT(*)` は、
+  [修正前](.local-work/p0/p1-generated-sort/before68/diag68.log)に物理列の共有で整列時の宣言が 2 列に減っていた。
+  VII に従って元の集約キーの出現順に 3 列を生成し、公開列と合わせて 4 列にした。
+  延期した式は式全体の宣言型、再利用した物理列はその列の宣言型を使う。物理的な共有と警告回数を保つ。
+  通常の RETURN が集約列を物理的に追加した場合も、未公開のグループ名を VIII に従って補う。
+  整列後は XI～XII に従って補助列を除く。
+- [型検査](test/types.c)と[回帰](test/sql/query_minimum.sql)の `generated_sort` は、
+  公開名 `sort1` の通常・引用・エスケープ表記と内部の U+0001 接頭辞を区別する。
+  通常・DISTINCT、グループの有無と 63・64・65・129 キーを含む 32 通りの宣言を検査した。
+  [旧プランナと新テスト](.local-work/p0/p1-generated-sort/negative68/generated68.log)では列数の検査に失敗した。
+- 論理列の格納キーは 1 から、物理的な入力用の番号は 0 から始まる。
+  論理列の採番では公開列名と、元の固定レコードに局所表を加えた名前集合を除外する。
+  同じ見出しでの k 回の生成で調べる候補数は k と両集合の要素数の合計以下。
+  [C の採番検査](.local-work/p0/p1-generated-sort-final/838adf3/slot-ranges.log)では、
+  2 組の除外集合と開始番号を変えた 3,072 件が独立計算と一致した。
+- [追加試験](.local-work/p0/p1-generated-sort-final/838adf3/sort-names.log)は各版 2,592 例。
+  成功 1,728 例と想定した拒否 864 例を照合した。固定名との衝突は実行時だけ 42000。
+  禁止された接頭辞では実行時 42000、両形式の `gql.flag` は 42601。診断の差は判定保留。
+  局所的な格納キーを規格上の生成名とは区別する。全プログラムの識別子、分離識別子、
+  セッション・動的パラメーター、他の生成名を含む除外集合と生成箇所の網羅性は未確定。
+  非 DISTINCT の固定外部名の解釈も残り、3 規則とも部分判定。次は複数の生成箇所の有効範囲を調べる。
+- `227a987` では前回の別名位置の変更に[抽出監査](.local-work/p0/p1-generated-sort/227a987/audits.log)が追従できなかった。
+  `838adf3` で監査用 3 ファイルを修正し、[72 件の監査](.local-work/p0/p1-generated-sort-final/838adf3/audits.log)と
+  [抽出した C の実行](.local-work/p0/p1-generated-sort-final/838adf3/walks.log)を確認した。
+  実行と台帳の指紋は両候補で同じ。以下は最終候補を新たに展開して実行した結果のみ。
+
+### 検証後の整理
+
+[終了処理](.local-work/p0/p1-generated-sort-final/finish.sh)で指紋を照合してから、
+Git と一致した展開先 702 ファイルとアーカイブ・パッケージ 9 点（合計 398.8 MiB）を削除した。
+[削除記録](.local-work/p0/p1-generated-sort-final/838adf3/cleanup.json)と照合用スクリプト、
+ログ、台帳は保存した。事前試行で作成したアーカイブとモジュールも削除済み。
+[監査修正前の候補](.local-work/p0/p1-generated-sort/227a987/cleanup.json)も同じ条件で整理した。
+終了処理の再実行は保存資料だけを照合する。新しい候補では比較元と入力を更新し、
+[診断位置](.local-work/p0/p1-generated-sort-final/cursor67.sh)もパッケージ作成後に別途実行する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-generated-sort-final/838adf3/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+前回の[検証用コンテナの設定](.local-work/p0/p1-open-null-arithmetic/ee781df/tmpfs.diff)を継続し、
+`/tmp` に tmpfs を使い、メモリ上限を 12g にした。製品の設定に変更はない。
+[両版の静的ライブラリ 3 点とライセンス](.local-work/p0/p1-generated-sort-final/838adf3/icu68.log)は
+それぞれ今回のログと `574157a` の記録の SHA-256 に一致した。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`574157a` との差](.local-work/p0/p1-generated-sort-final/838adf3/bookworm/delta.json)は
+§14.10 SR4・§21.3 SR22～23 の試験参照と判定根拠のみ。
+[配布物での追加試験 各 90 本](.local-work/p0/p1-generated-sort-final/838adf3/verify-aux.log)のログと配布物の指紋も照合。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-generated-sort-final/838adf3/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-generated-sort-final/838adf3/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-generated-sort-final/838adf3/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `67195b0fea6963c392c1e82272b8335226054830dc64fe83bbf03ced0c0da7e3`
+- 実行入力 `65b16b408c7e5bd387463ef291173b57405b4c27ff65142c20d5d3e18d86ce9f`
+- 台帳入力 `2401b39cf854c13fbb26ea65afeb81ea56fd1030183432a612176f2543accabc`
+- [証拠一覧](.local-work/p0/p1-generated-sort-final/evidence.sha256) `3a262536bd5c56ac96bc0dcf05d985725c897ded633208531c2da8782e5f5b57`
+
 <a id="p1-return-identifier"></a>
 ## P1　RETURN の明示別名の綴り・正規名と重複診断（2026-12-26 JST）
 
