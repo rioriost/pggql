@@ -6289,6 +6289,24 @@ DECLARE
     x numeric;
 BEGIN
     FOREACH template IN ARRAY ARRAY['RETURN %s AS v','RETURN CASE WHEN TRUE THEN %s ELSE 2 END AS v'] LOOP
+        -- A term has scale 16384. Only a trailing zero in the final
+        -- coefficient lets the exact sum fit at the SQL scale limit.
+        FOREACH n IN ARRAY ARRAY[1,9,10,11,599,600,601] LOOP
+            FOREACH q IN ARRAY ARRAY['+','-'] LOOP
+                BEGIN
+                    SELECT v INTO STRICT x FROM gql.request(
+                        format(template,'1'||repeat(q||'$tiny*$tenth',n)),args) AS t(v numeric);
+                    ASSERT n%10=0 AND scale(x)=16383 AND
+                        x=1+CASE q WHEN '+' THEN 1 ELSE -1 END*(n/10)*1e-16383::numeric,
+                        format('%s %s %s',template,q,n);
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT n%10<>0 AND SQLERRM='GQL exact arithmetic exceeds the supported result precision'
+                        AND detail='Status: error: data exception - numeric value out of range',
+                        format('%s %s %s',template,q,n);
+                END;
+            END LOOP;
+        END LOOP;
         FOREACH n IN ARRAY ARRAY[1,600] LOOP
             FOR item IN SELECT * FROM (VALUES
                 ('+$s',1+n,3),('-$s',1-n,3),('*$s',1,3*n),('/$s',1,1000),
@@ -6308,7 +6326,7 @@ BEGIN
             ASSERT (SELECT v IS NULL FROM gql.request(format(template,'1'||repeat('*$o*$n',n)),args)
                 AS t(v float8));
             FOR item IN SELECT * FROM (VALUES
-                ('+$tiny*$tenth','22003',false),('+$tiny/$i','22003',false),
+                ('+$tiny/$i','22003',false),
                 ('+$i/$z','22012',false),('+$n+$i/$z','22012',false),('/$z','22012',false),
                 ('+ -$m','22003',false),('+$n+ -$m','22003',false),('*$d/$z','22012',true),
                 ('*$o*$o','22003',true),('/$o/$o','22003',true)
