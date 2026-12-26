@@ -3653,6 +3653,64 @@ BEGIN
 END $concat_order$;
 ROLLBACK;
 
+-- §20.24 SR 1 and GR 1 c. The length can be known to produce
+-- a number even though CHAR_LENGTH itself has a nullable declaration.
+BEGIN;
+CREATE FUNCTION pg_temp.slice_key(text,text,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_key_declaration' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.slice_key(text,text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_key_declaration' LANGUAGE C STRICT;
+DO $slice_lengths$
+DECLARE
+    label text;
+    op text;
+    suffix text;
+    sample record;
+    q text;
+    expr text;
+    n int;
+    result text;
+    rows_wanted int;
+BEGIN
+    PERFORM gql.request('INSERT (:SliceRow),(:SliceRow)');
+    FOREACH label IN ARRAY ARRAY['SliceRow','SliceEmpty'] LOOP
+        rows_wanted := CASE WHEN label='SliceRow' THEN 2 ELSE 0 END;
+        FOREACH op IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
+            result := CASE WHEN op='LEFT' THEN 'a' ELSE 'b' END;
+            -- Four terms precede the suffix. With two terms reserved
+            -- by the scanner, 253 pairs fit and 254 use replay.
+            FOREACH n IN ARRAY ARRAY[253,254] LOOP
+                FOREACH suffix IN ARRAY ARRAY['+0','-0','*1'] LOOP
+                    expr := format('%s(''ab'',CHAR_LENGTH(''x'')%s)',op,repeat(suffix,n));
+                    q := format('MATCH (:%s) ORDER BY %s RETURN %s AS v',label,expr,expr);
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    ASSERT pg_temp.slice_key('ctx25',q,'STRING NOT NULL',n=254),q;
+                    ASSERT (SELECT count(*)=rows_wanted AND count(*) FILTER (WHERE v=result)=rows_wanted
+                            FROM gql.request(q) t(v text)),q;
+                END LOOP;
+            END LOOP;
+            FOR sample IN SELECT * FROM (VALUES
+                ('CHAR_LENGTH(NULLIF(''x'',''x''))'||repeat('+0',254),true,NULL),
+                ('1'||repeat('+0',254)||'+NULLIF(1,1)',true,NULL),
+                ('1'||repeat('+0',254)||'+NULLIF(0,1)',true,result),
+                ('1'||repeat('+0',254)||'+CASE WHEN TRUE THEN 0 ELSE 0 END',false,result),
+                ('1'||repeat('+0',254)||'+CASE WHEN TRUE THEN 0 ELSE NULL END',true,result),
+                ('1'||repeat('+0',254)||'+COALESCE(NULL,0)',false,result),
+                ('1'||repeat('*1',254)||'*NULLIF(1,1)',true,NULL),
+                ('CHAR_LENGTH(''x'')'||repeat('+0*1',130),false,result)
+            ) f(len,nullable,wanted) LOOP
+                expr := format('%s(''ab'',%s)',op,sample.len);
+                q := format('MATCH (:%s) ORDER BY %s RETURN %s AS v',label,expr,expr);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.slice_key('ctx25',q,CASE WHEN sample.nullable THEN 'STRING' ELSE 'STRING NOT NULL' END),q;
+                ASSERT (SELECT count(*)=rows_wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM sample.wanted)=rows_wanted
+                        FROM gql.request(q) t(v text)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $slice_lengths$;
+ROLLBACK;
+
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_boolean_sites' LANGUAGE C;
 DO $boolean_sites$

@@ -9635,6 +9635,22 @@ pg_gql_test_key_declaration(PG_FUNCTION_ARGS)
 	VERIFY(list_length(q->input_page.order_by) == 1);
 	key = linitial(q->input_page.order_by);
 	VERIFY(key->sites && gql_unit_child_input(&key->sites->key));
+	/* The slice boundary controls must actually cross into replay
+	 * independently in the key and the projected expression. */
+	if (PG_NARGS() == 4)
+	{
+		bool		replayed = PG_GETARG_BOOL(3);
+
+		VERIFY(list_length(q->projections) == 1);
+		for (int i = 0; i < 2; i++)
+		{
+			const GqlExpr *expr = i ? linitial(q->projections) : key->expr;
+			const GqlScalarExpr *slice = expr->compound;
+
+			VERIFY(slice && (slice->kind == GQL_SCALAR_LEFT || slice->kind == GQL_SCALAR_RIGHT));
+			VERIFY(slice->right && (slice->right->arithmetic_steps != NULL) == replayed);
+		}
+	}
 	if (!strcmp(name, "IV011"))
 		expected = gql_scalar_property_type();
 	else if (!strcmp(name, "ANY"))

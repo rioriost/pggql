@@ -1584,6 +1584,8 @@ class InventoryTests(unittest.TestCase):
         for key in ("14.10:SR4", "16.17:SR5"):
             self.assertIn("query_minimum/terminal_aliases", rules[key].tests.split(), key)
             self.assertIn("query_minimum/concat_order", rules[key].tests.split(), key)
+        for key in ("4.17.4.3:D1", "4.17.4.3:L1.1", "4.17.4.3:L1.2", "16.17:SR5", "20.24:SR1"):
+            self.assertIn("query_minimum/slice_lengths", rules[key].tests.split(), key)
         for key in ("16.17:SR5", "20.23:SR1", "20.23:SR2", "20.23:GR1", "20.24:SR2"):
             self.assertIn("query_minimum/string_sites", rules[key].tests.split(), key)
         self.assertIn("query_minimum/computed_property_sites", rules["20.11:SR3"].tests.split())

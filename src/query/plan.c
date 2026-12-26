@@ -5939,7 +5939,13 @@ substring_length_nullable(const GqlScalarExpr *length)
 		 * on successful evaluation, including pggql's unit AVG. */
 		return substring_length_nullable(length->reference->operand->compound);
 	}
-	if (ordinary_scalar_arithmetic(length))
+	/* Replay retains the seed and either a material integer suffix
+	 * or a tree of the distinct operands. Repetition and order do
+	 * not affect whether any input can be NULL. A shared EXISTS
+	 * program may instead supply different operations at runtime. */
+	if (ordinary_scalar_arithmetic(length) ||
+		(scalar_is_arithmetic(length) && length->arithmetic_steps && length->right &&
+		 !length->arithmetic_op_sql && !length->arithmetic_program_sql))
 		return substring_length_nullable(length->left) ||
 			(length->right && substring_length_nullable(length->right));
 	if (length->kind == GQL_SCALAR_COALESCE && length->request_semantics)
