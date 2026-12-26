@@ -1,3 +1,88 @@
+<a id="p1-fixed-record-order"></a>
+## P1　相関した終端 ORDER BY の各指定への入力（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `a29cd6c` から継続。ローカル main は `470e17a`。
+検証候補は `08ba7ca6862a8ec6a1d6d6a7f49a60d7eeecc067`（tree `f33d43165f9192063ccdb0d8d79c7c5a06dbac1c`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)は文書を含む作業ブランチの先端にある。
+[`048ec7e` 時点からの判定差](.local-work/p0/p1-fixed-record-order/08ba7ca/compare.log)は既に
+`870acb1` で確認した §14.11 GR4 のみ。今回の新規合格は 0 件。例数は各版ごとで標本は合算しない。
+
+### C19　§14.10 SR4(c)・§16.17 SR5
+
+- §14.11 SR6・8 による星印の展開は入力表の列に限る。相関した子の `MATCH (p)-[a]->(z)` で
+  p が外側の固定名なら `RETURN *` は a,z の順で辺とノード。`RETURN p AS a,a AS z` では
+  同じ列名順で固定ノードと子の辺になる。親の p が非 NULL で子が OPTIONAL MATCH の場合、
+  前者は 2 列とも NULL 許容、後者は z だけ NULL 許容。DISTINCT と空入力でも宣言は保持する。
+- §16.17 SR5(b–e) と GR1(j) により方向の省略はその指定だけ ASC。同じ公開列の再指定は
+  先の比較で同順位だった行を分けられない。`z DESC,a,a DESC` の列番号は上の 2 射影とも 2,1,1。
+  [プランナ](src/query/plan.c)は物理整列のために最後の a を省く際に入力への参照も落としていた。
+  [旧実装での再現](.local-work/p0/p1-fixed-record-order/before63/focus.log)は PG18 の製品ソースに
+  強化した検査を組み合わせたもの。旧版の配布物単体による再現には数えない。
+- 短縮前のリストを `GqlQuery.terminal_keys` に保持し、列番号を解決した各指定から同じ補正済み
+  レコードと実体単位表を参照できるようにした。集約の補助列確定後の再設定にも使う。
+  整列する SQL と行順は変えていない。[型検査](test/types.c)は通常・相関・共有 EXISTS で
+  省略した指定も含めて照合する。[回帰](test/sql/query_minimum.sql)の `correlated_order` は
+  3 キー 896 例と 522 キー 256 例で、全 136,320 指定の入力、型、方向、列番号と各親の EXISTS を検査。
+- [両版での追加確認](.local-work/p0/p1-fixed-record-order/08ba7ca/terminal.log)では
+  方向・NULL 許容性・列順を誤らせた各 8 例を検出。
+  [511・512・513・1,664・1,701 キー](.local-work/p0/p1-fixed-record-order/boundary63.sql)各 48 例も一致。
+  [通常の射影 576 例](.local-work/p0/p1-fixed-record-order/08ba7ca/layout.log)も再確認した。
+  [相関した式 1,408 例](.local-work/p0/p1-fixed-record-order/choices63.sql)は行数と EXISTS が一致。
+  元の宣言との比較では 1,264 例が一致し、ELSE 省略と NULLIF の 144 例は非 NULL の元の型との違いを検出。
+  異なる 144 例の型全体はこの検査からは確定しない。
+- [別名の診断](.local-work/p0/p1-fixed-record-order/08ba7ca/alias.log)は開放プロパティと
+  MIN・MAX・COUNT など 3,072 例で各キーと引数の GA04 の位置を照合。
+  [評価結果の対照](.local-work/p0/p1-fixed-record-order/08ba7ca/peer.log)では
+  短いキー列と長いキー列を各 2,016 例、ゼロ除算を 1,248 例確認した。
+  OFFSET と GROUP BY は任意機能の追加対照。過去の候補の結果は合格に加えない。
+
+### 保留と次の検査
+
+- §14.10 SR4(c) は通常の非集約 RETURN に入力レコード由来の補助列も加えると読める。
+  一方、§4.8.1 と §14.11 SR13 では固定名を同じ表とレコードに重ねられない。Cor.1 による
+  当該箇所の変更はない。§4.15.4 の補正後に p が一つあり、公開列の宣言と両立する範囲を検査した。
+  [外側の p を直接指定する対照](.local-work/p0/p1-fixed-record-order/08ba7ca/fixed.log)は
+  GA07・GQ16 を伴う。実装が返す 0A000・42000 から規格の解釈を確定せず、SR4 は部分を維持する。
+- [中間の整列](.local-work/p0/p1-fixed-record-order/prefix63.sql)は各 128 例で親の有無と NULL 拡張、
+  前後の MATCH で変わる型、キーの宣言と子の入力を確認。うち 64 例は複数の MATCH をまとめる計画。
+  この経路は入力を必要時に再構成し、子を持たない各キーには入力全体を残さない。
+  次はこの経路で §16.17 SR5(c–e) の入力を観測する。全接頭部のレコードを常駐させない。
+  [数値 CASE を直接渡す場合の GV67](HANDOFF.md#p1-numeric-case-inputs)なども未解決。
+- [文字列の長さの対照](.local-work/p0/p1-fixed-record-order/slices63.sql)も実施した。
+  LEFT・RIGHT の入力キーと公開列はフラグなしの 180 例で一致。任意機能を伴う 60 例のうち
+  36 例では長さが非 NULL になる式でも NULL 許容の宣言を観測した。空入力を含む。
+  SIGN・ROUND の 24 例は 0A000 で除外し、§20.24 SR1 の合否は変更しない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-fixed-record-order/08ba7ca/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+前回の[検証用コンテナの設定](.local-work/p0/p1-open-null-arithmetic/ee781df/tmpfs.diff)を継続し、
+`/tmp` に tmpfs を使い、メモリ上限を 12g にした。製品の設定に変更はない。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`bd4dae8` との差](.local-work/p0/p1-fixed-record-order/08ba7ca/bookworm/delta.json)は
+§14.10 SR4・§16.17 SR5 の判定根拠のみ。
+[追加試験 68 本](.local-work/p0/p1-fixed-record-order/08ba7ca/verify-aux.log)のログと配布物の指紋も照合。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-fixed-record-order/08ba7ca/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-fixed-record-order/08ba7ca/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-fixed-record-order/08ba7ca/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。初回はマクロなしでサーバーヘッダーが見つからず、
+ハーネス用の `-D__FRAMAC__` で再実行した。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `9cdfb208b7774266c549249a2ebc8dfd24f611545de9c29f1f3542ff04ac2a25`
+- 実行入力 `fb93c7d2ae7f6968e6c097bddbafc0a709369c1bd2e079676e1791b0fe9aa73a`
+- 台帳入力 `7d153bf00a1c9a4d10a24a521f62e1e7f925d155e4163b8238e6b51c89c7220a`
+- [証拠一覧](.local-work/p0/p1-fixed-record-order/evidence.sha256) `44527b1459179b4308a64cd585b394e995ec84b82b6bdd10ed7b2327162ed610`
+
+
 <a id="p1-numeric-case-inputs"></a>
 ## P1　数値 CASE の比較と開放値の算術（2026-12-26 JST）
 
