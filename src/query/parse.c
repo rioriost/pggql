@@ -13861,6 +13861,10 @@ flag_arithmetic_inputs(const GqlScalarExpr *expr, GqlSortScope scope,
 		/* A static subexpression can have a known result even
 		 * when one primary is an untyped NULL. */
 	}
+	/* An untyped NULL supplies neither a property nor an approximate
+	 * operand. The caller still requires an independent open input. */
+	if (gql_untyped_arithmetic_input(expr))
+		return true;
 	if (!gql_is_numeric_family(case_result_family(expr)))
 		return false;
 	type = gql_flag_numeric_type(expr);

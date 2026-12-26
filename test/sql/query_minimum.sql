@@ -9928,6 +9928,10 @@ BEGIN
             ('n.x+0','IV011'),('0+n.x','IV011'),('(n.x)+0','IV011'),('0+(n).x','IV011'),
             ('n.x-n.x','IV011'),('n.x*1','IV011'),('n.x+1e0','IV011'),('1e0-n.x','IV011'),
             ('-(n.x+0)','IV011'),('n.x+1+0','IV011'),('(n.x+1e0)+0','IV011'),
+            ('n.x+NULL','IV011'),('(NULL) - n.x','IV011'),('n.x * +NULL','IV011'),
+            ('NULLIF(NULL,1e0)+n.x','IV011'),('n.x+COALESCE(NULL,NULL)','IV011'),
+            ('n.x/NULL',d1000),('NULLIF(-NULL,1e0)/n.x',d1000),('n.x/(NULL+NULL)',d1000),
+            ('n.x / CASE WHEN TRUE THEN -NULL END',d1000),('n.x'||repeat('/NULL',255),d1000),
             ('n.x/1',d1000),('1/n.x',d1000),('1/n.x+1',d1000),('n.x/1*1',d1000)
         ) AS t(arg,domain) LOOP
             body := 'COALESCE(n.x,'||sample.arg||')';
@@ -9976,6 +9980,80 @@ BEGIN
         END LOOP;
     END LOOP;
 END $property_arithmetic_choices$;
+
+-- §§20.7 SR 1, 5 and 22.18 SR 2, 7–9. A NULL-only operand does
+-- not erase the arithmetic alternatives or add its comparator's type.
+DO $open_null_arithmetic$
+DECLARE
+    src text;
+    sample record;
+    form text;
+    q text;
+    pos int;
+    n int;
+    expected text[];
+    observed text[];
+    general constant text := 'DECIMAL(147455,16383) | FLOAT64';
+    quotient constant text := 'DECIMAL(132072,1000) | FLOAT64';
+BEGIN
+    FOREACH src IN ARRAY ARRAY[
+        '/* 数 */ MATCH (h:H) OPTIONAL MATCH (h)-[:R]->(n:N) RETURN ',
+        'MATCH (h:H) OPTIONAL MATCH (h)-[:S]->(n:N) RETURN ',
+        'MATCH (h:Absent) OPTIONAL MATCH (h)-[:R]->(n:N) RETURN '
+    ] LOOP
+        pos := length(src)+1;
+        FOR sample IN SELECT * FROM (VALUES
+            ('n.x+NULL',general),('(NULL) - n.x',general),('n.x * -NULL',general),
+            ('NULLIF(NULL,1e0)/n.x',quotient),('n.x/COALESCE(NULL,NULL)',quotient),
+            ('n.x+(NULL*NULL)',general),('n.x/(NULL/NULL)',quotient),
+            ('n.x + CASE WHEN TRUE THEN -NULL END',general),
+            ('CASE 1 WHEN 1 THEN +(NULL) END / n.x',quotient),
+            ('n.x*NULLIF(-NULL,1e0)',general),('n.x/CAST(NULL AS INT32)',quotient)
+        ) AS t(arg,domain) LOOP
+            ASSERT pg_temp.null_site('USE nested_props '||src||sample.arg||' AS v',sample.domain,true),sample.arg;
+            FOREACH form IN ARRAY ARRAY['CASE WHEN TRUE THEN %s ELSE NULL END','COALESCE(%s,NULL)',
+                                        'COALESCE(n.x+1,%s)','COALESCE(n.x/1,%s)'] LOOP
+                q := src||format(form,sample.arg)||' AS v';
+                expected := ARRAY['GV65@'||pos];
+                IF (form='COALESCE(n.x+1,%s)' AND sample.domain<>general) OR
+                   (form='COALESCE(n.x/1,%s)' AND sample.domain<>quotient) THEN
+                    expected := expected||ARRAY['GV67@'||pos];
+                END IF;
+                observed := ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'nested_props')
+                                  WHERE feature_id IN ('GV65','GV67') ORDER BY character_position,feature_id);
+                ASSERT observed=expected,format('%s expected %s got %s',q,expected,observed);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id IN ('GV65','GV67')),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'arith_closed') WHERE feature_id IN ('GV65','GV67')),q;
+                ASSERT pg_temp.null_site('USE nested_props '||q,CASE WHEN cardinality(expected)=1 THEN sample.domain
+                    ELSE 'DECIMAL(132072,1000) | DECIMAL(147455,16383) | FLOAT64' END,true),q;
+                IF form NOT LIKE 'COALESCE(n.x%' THEN
+                    ASSERT (SELECT count(*)=CASE WHEN src LIKE 'MATCH (h:Absent)%' THEN 0 ELSE 1 END
+                            AND count(v)=0 FROM gql.request('USE nested_props '||q) t(v gql.property_scalar)),q;
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    -- The exact alternative follows the last division in source order
+    -- and each subsequent factor, even when the operator list is replayed.
+    src := 'MATCH (n:N) RETURN ';
+    FOREACH n IN ARRAY ARRAY[254,255,256,520] LOOP
+        FOR sample IN SELECT * FROM (VALUES
+            ('n.x'||repeat('/NULL',n),quotient),
+            ('n.x'||repeat('/2',n),quotient),
+            ('n.x'||repeat('*NULL',n)||'/2',quotient),
+            ('n.x'||repeat('/NULL',n)||'*1',quotient),
+            ('(n.x'||repeat('/NULL',n)||')*1.0','DECIMAL(132073,1001) | FLOAT64'),
+            ('n.x'||repeat('/NULL',n)||'*n.x',general)
+        ) AS t(arg,domain) LOOP
+            q := src||sample.arg||' AS v';
+            ASSERT pg_temp.null_site('USE nested_props '||q,sample.domain,true),q;
+            q := src||'CASE WHEN TRUE THEN n.x/1 ELSE '||sample.arg||' END AS v';
+            observed := ARRAY(SELECT feature_id FROM gql.flag(q,'nested_props')
+                              WHERE feature_id IN ('GV65','GV67') ORDER BY feature_id);
+            ASSERT observed=CASE WHEN sample.domain=quotient THEN ARRAY['GV65'] ELSE ARRAY['GV65','GV67'] END,q;
+        END LOOP;
+    END LOOP;
+END $open_null_arithmetic$;
 
 -- In the character fixtures only these written subexpressions combine
 -- n.word. NULLIF has no static result arm. NULLIF(2,2) is unrelated.

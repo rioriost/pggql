@@ -6894,14 +6894,23 @@ typedef struct
 	bool		has_open;
 } ComparisonNumericInputs;
 
+/* §20.7 SR 1 and §20.21 SR 1–3. Only written result arms contribute
+ * to an arithmetic input. A selector, a NULLIF comparator or a sign
+ * on a NULL cannot establish an exact or approximate declaration.
+ * Leave the walk over arithmetic operators to the caller. */
+bool
+gql_untyped_arithmetic_input(const GqlScalarExpr *expr)
+{
+	return (scalar_has_comparison_null_literal(expr) && !expr->value.comparison_null_type &&
+			comparison_inference_source(expr)) ||
+		(conditional_operand(expr) && only_untyped_null_inputs(expr));
+}
+
 static bool
 comparison_numeric_input(const GqlScalarExpr *expr, ComparisonNumericInputs *inputs)
 {
 	check_stack_depth();
-	if (scalar_is_open_value(expr) ||
-		(scalar_has_comparison_null_literal(expr) && !expr->value.comparison_null_type &&
-		 comparison_inference_source(expr)) ||
-		((is_choice(expr) || expr->kind == GQL_SCALAR_NULLIF) && only_untyped_null_inputs(expr)))
+	if (scalar_is_open_value(expr) || gql_untyped_arithmetic_input(expr))
 	{
 		if (scalar_is_open_value(expr))
 		{
@@ -33502,8 +33511,14 @@ add_declared_exact_scales(int left, int right)
 	return sum > GQL_MAX_DECLARED_EXACT_SCALE ? GQL_UNKNOWN_EXACT_SCALE : (int) sum;
 }
 
-static GqlExactScale
-captured_product_scale(const GqlScalarExpr *expr, bool execution)
+static int known_projection_exact_scale(const GqlScalarExpr *expr);
+
+/* A projected open product has an exact alternative even without a
+ * NUMERIC carrier. Read its factor declarations using the same rules
+ * as an uncompressed open product. In both cases the last division
+ * fixes the scale before the remaining multiplications (§20.21 SR 1 b). */
+static pg_noinline GqlExactScale
+captured_product_scale(const GqlScalarExpr *expr, bool execution, bool projection)
 {
 	const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES];
 	const unsigned char *steps = (const unsigned char *) VARDATA(expr->arithmetic_steps);
@@ -33512,7 +33527,7 @@ captured_product_scale(const GqlScalarExpr *expr, bool execution)
 	int			count;
 	int			scale = 0;
 
-	if (scalar_operator_type(expr) != NUMERICOID)
+	if (!projection && scalar_operator_type(expr) != NUMERICOID)
 		return (GqlExactScale) {.value = GQL_UNKNOWN_EXACT_SCALE};
 	count = captured_arithmetic_primaries(expr, primaries, NULL);
 	/* Slot zero is the initial factor. Steps index the remaining factors. */
@@ -33520,7 +33535,14 @@ captured_product_scale(const GqlScalarExpr *expr, bool execution)
 		elog(ERROR, "invalid GQL captured product");
 	for (int i = 0; i < count; i++)
 	{
-		GqlExactScale primary = scalar_request_exact_scale(primaries[i], execution);
+		GqlExactScale primary;
+
+		if (projection)
+		{
+			scales[i] = known_projection_exact_scale(primaries[i]);
+			continue;
+		}
+		primary = scalar_request_exact_scale(primaries[i], execution);
 
 		if (primary.sql != NULL)
 			elog(ERROR, "GQL occurrence-dependent exact scale requires SQL evaluation");
@@ -33555,7 +33577,7 @@ arithmetic_declared_scale(const GqlScalarExpr *expr, bool execution)
 	GqlExactScale result;
 
 	if (captured_product(expr))
-		return captured_product_scale(expr, execution);
+		return captured_product_scale(expr, execution, false);
 	if (divide && op == NULL)
 		return quotient;
 	left = scalar_request_exact_scale(expr->left, execution);
@@ -51001,6 +51023,9 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 		if (supported_numeric_type(type) && type != FLOAT8OID)
 			return gql_scalar_declared_scale(expr).value;
 	}
+	if (captured_product(expr) && !expr->arithmetic_program_sql &&
+		!expr->arithmetic_op_sql && !expr->arithmetic_leaf_inputs)
+		return captured_product_scale(expr, false, true).value;
 	if (!ordinary_scalar_arithmetic(expr))
 		return GQL_UNKNOWN_EXACT_SCALE;
 	if (expr->kind == GQL_SCALAR_DIVIDE)
