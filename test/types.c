@@ -13216,6 +13216,10 @@ test_scalar_property_domain(const char *name)
 	if (!strcmp(name, "IV011 | DECIMAL(131072,0)"))
 		return gql_union_type(list_make2(gql_scalar_property_type(),
 										 gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 0, true)));
+	if (!strcmp(name, "IV011 | DECIMAL(131072,0) | DECIMAL(131073,1)"))
+		return gql_union_type(list_make3(gql_scalar_property_type(),
+										 gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 0, true),
+										 gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, 1, true)));
 	return NULL;
 }
 

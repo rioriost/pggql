@@ -84,6 +84,7 @@ typedef struct GqlFeatureFlag
 	const char *id;
 	int			position;
 	bool		requires_open_graph;
+	bool		requires_typed_properties;
 } GqlFeatureFlag;
 
 typedef struct GqlMatchHeadingFlag
@@ -179,6 +180,7 @@ flag_feature_at(GqlParser *parser, const char *id, int position)
 	flag->id = id;
 	flag->position = position;
 	flag->requires_open_graph = false;
+	flag->requires_typed_properties = false;
 	*parser->flags = lappend(*parser->flags, flag);
 	return flag;
 }
@@ -9017,8 +9019,6 @@ parse_case(GqlParser *parser, int depth, GqlScalarContext context)
 	expect_keyword(parser, "END");
 	if (known_arms)
 		flag_case_result_union(parser, start, result_family);
-	else if (parser->flags)
-		flag_property_choice(parser, first, context, start);
 	if (expand_case)
 	{
 		for (GqlScalarExpr *arm = first->right; arm; arm = arm->continues_conditional ? arm->otherwise : NULL)
@@ -9026,6 +9026,8 @@ parse_case(GqlParser *parser, int depth, GqlScalarContext context)
 		first = first->right;
 	}
 	first->object_family = family;
+	if (parser->flags && !known_arms)
+		flag_property_choice(parser, first, context, start);
 	if (known_arms && result_family != GQL_TYPED_ANY)
 		first->flag_result_family = result_family;
 	return first;
@@ -13823,6 +13825,31 @@ flag_ambient_property_operand(const GqlScalarExpr *expr, GqlSortScope scope)
 		flag_ambient_element_arms(expr->left, scope, &element) && element != 0;
 }
 
+/* A sort family cannot establish an exact scale, or even distinguish
+ * a mixed numeric expression from an exact one. Keep only declarations
+ * we can reconstruct without planning or evaluating the input. */
+static GqlValueType *
+flag_choice_literal_type(const GqlScalarExpr *arm)
+{
+	uint32		family = case_literal_family(arm);
+
+	if (!family)
+		return NULL;
+	if (family == GQL_TYPED_DEC)
+	{
+		JsonbValue	value;
+		int			scale;
+
+		if (arm->kind != GQL_SCALAR_LITERAL)
+			arm = arm->left;
+		if (!JsonbExtractScalar(&arm->value.literal->root, &value) || value.type != jbvNumeric)
+			return NULL;
+		scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(value.val.numeric)));
+		return gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, false);
+	}
+	return gql_value_type(family, family == GQL_TYPED_NULL || arm->value.boolean_null);
+}
+
 /* §20.7 SR 1,5 and §22.18 SR 2,7–9. IV011 alone already rules out
  * static combination. A static result alongside it requires a closed
  * union even if normalization reduces that union back to IV011.
@@ -13837,6 +13864,11 @@ flag_property_choice(GqlParser *parser, GqlScalarExpr *expr,
 	HTAB	   *shapes = NULL;
 	GqlSortScope scope = {parser, query, projected, &cache, &shapes, NULL, true};
 	const GqlScalarExpr *part = expr;
+	GqlValueType *iv011 = NULL;
+	GqlValueType *first_dynamic = NULL;
+	List	   *types = NIL;
+	bool		distinct_dynamic = false;
+	bool		complete = true;
 	bool		dynamic = false;
 	bool		property = false;
 	bool		has_static = false;
@@ -13852,20 +13884,48 @@ flag_property_choice(GqlParser *parser, GqlScalarExpr *expr,
 	{
 		const GqlScalarExpr *arm = last ? part : conditional_result_child(part, false);
 		uint32		family = case_result_family(arm);
+		GqlValueType *type = NULL;
 
 		if (family)
+		{
 			has_static |= family != GQL_TYPED_NULL;
+			if (complete)
+				type = flag_choice_literal_type(arm);
+		}
 		else if ((arm->flag_property_result && scalar_direct_property_source(arm)) ||
 				 flag_ambient_property_operand(arm, scope))
+		{
 			property = dynamic = true;
+			if (arm->flag_property_result)
+				type = arm->flag_property_type;
+			else
+			{
+				if (!iv011)
+					iv011 = gql_scalar_property_type();
+				type = iv011;
+			}
+			/* Compare normalized children before the parent's union
+			 * flattens their components. Repeated types count once. */
+			if (type && !first_dynamic)
+				first_dynamic = type;
+			else if (type && type != first_dynamic && gql_type_precedence(type, first_dynamic))
+				distinct_dynamic = true;
+		}
 		else
 		{
 			known = false;
 			/* A known IV011 still needs GV65. For GV67, combine
 			 * only a COALESCE suffix independent of this argument. */
 			if (expr->kind == GQL_SCALAR_COALESCE)
+			{
 				dynamic = has_static = false;
+				first_dynamic = NULL;
+				distinct_dynamic = false;
+			}
 		}
+		complete &= type != NULL;
+		if (complete)
+			types = lappend(types, type);
 		if (last)
 			break;
 		/* An explicit ELSE or the final argument can itself be a
@@ -13880,10 +13940,29 @@ flag_property_choice(GqlParser *parser, GqlScalarExpr *expr,
 	if (!property)
 		return;
 	expr->flag_property_result = known;
+	if (complete)
+	{
+		/* §20.7 SR 1 d. Only the statically combinable suffix of a
+		 * multi-argument COALESCE is merged before its dynamic arms. */
+		if (expr->kind == GQL_SCALAR_COALESCE && expr->continues_conditional)
+		{
+			int			prefix;
+			GqlValueType *target;
+
+			expr->flag_property_type = gql_coalesce_type(types, &prefix, &target);
+		}
+		else
+			expr->flag_property_type = gql_combine_types(types, GQL_COMBINE_CLOSED);
+	}
 	position = source_position(parser, start);
 	flag_feature_at(parser, "GV65", position)->requires_open_graph = true;
-	if (dynamic && has_static)
-		flag_feature_at(parser, "GV67", position)->requires_open_graph = true;
+	if ((dynamic && has_static) || distinct_dynamic)
+	{
+		GqlFeatureFlag *flag = flag_feature_at(parser, "GV67", position);
+
+		flag->requires_open_graph = true;
+		flag->requires_typed_properties = !has_static;
+	}
 }
 
 static uint32
@@ -18907,7 +18986,7 @@ gql_parse_catalog_request(const char *source, const GqlRootInput *root)
  * switches clear it for their own body while parsing. Session and
  * procedure transitions can change the context for the whole request. */
 static bool
-resolve_open_graph_flags(List **flags, Datum graph_name)
+resolve_open_graph_flags(List **flags, Datum graph_name, bool *typed_properties)
 {
 	ListCell   *cell;
 	Bitmapset  *ga04 = NULL;
@@ -18968,6 +19047,7 @@ resolve_open_graph_flags(List **flags, Datum graph_name)
 		elog(ERROR, "could not connect to SPI for GQL flag metadata");
 	graph = gql_validate_query_graph(gql_query_graph_name(graph_name), false, InvalidOid);
 	open_properties = gql_graph_has_open_property_type(&graph);
+	*typed_properties = graph.typed_properties;
 	if (SPI_finish() != SPI_OK_FINISH)
 		elog(ERROR, "could not finish SPI for GQL flag metadata");
 	return open_properties;
@@ -18982,6 +19062,7 @@ pg_gql_flag(PG_FUNCTION_ARGS)
 	ListCell   *cell;
 	bool		context = PG_NARGS() == 2 && !PG_ARGISNULL(1);
 	bool		open_properties = false;
+	bool		typed_properties = false;
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
 	if (PG_ARGISNULL(0))
@@ -19002,7 +19083,7 @@ pg_gql_flag(PG_FUNCTION_ARGS)
 	{
 		parse_query(parser.source, &flags, NULL, NULL, NULL, context);
 		if (context)
-			open_properties = resolve_open_graph_flags(&flags, PG_GETARG_DATUM(1));
+			open_properties = resolve_open_graph_flags(&flags, PG_GETARG_DATUM(1), &typed_properties);
 	}
 
 	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
@@ -19013,7 +19094,8 @@ pg_gql_flag(PG_FUNCTION_ARGS)
 		Datum		values[2];
 		bool		nulls[] = {false, false};
 
-		if (flag->requires_open_graph && !open_properties)
+		if ((flag->requires_open_graph && !open_properties) ||
+			(flag->requires_typed_properties && !typed_properties))
 			continue;
 		/* Keep aliases for parser comparisons and duplicate elimination.
 		 * Only the final presentation depends on the session setting. */

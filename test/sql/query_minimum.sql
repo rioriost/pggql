@@ -9350,6 +9350,110 @@ BEGIN
     END LOOP;
 END $open_numeric_partition$;
 
+-- §§20.7 SR 1 d, 5 and 22.18 SR 7–9. The outer choice sees
+-- each child's normalized declaration, before flattening its own union.
+DO $nested_property_choices$
+DECLARE
+    src text;
+    sample record;
+    form text;
+    q text;
+    pos int;
+    child int;
+    expected text[];
+    observed text[];
+    got bytea[];
+    one constant bytea := gql.property_scalar_send(gql.pack_exact_scalar(1));
+    seven constant bytea := gql.property_scalar_send(gql.pack_exact_scalar(7));
+BEGIN
+    PERFORM gql.request('CREATE GRAPH nested_props ANY');
+    PERFORM gql.request('USE nested_props INSERT (:H)-[:R]->(:N {x:7})');
+    PERFORM gql.execute_ddl('CREATE GRAPH nested_legacy ANY');
+    FOREACH src IN ARRAY ARRAY[
+        '/* 蟻 */ MATCH (h:H) OPTIONAL MATCH (h)-[:R]->(n:N) RETURN ',
+        'MATCH (h:H) OPTIONAL MATCH (h)-[:S]->(n:N) RETURN ',
+        'MATCH (h:Absent) OPTIONAL MATCH (h)-[:R]->(n:N) RETURN '
+    ] LOOP
+        pos := length(src)+1;
+        FOR sample IN SELECT * FROM (VALUES
+            ('COALESCE(n.x,1)',true,one),
+            ('COALESCE(n.x,"z")',false,gql.property_scalar_send(gql.pack_property_scalar(convert_to('z','UTF8')))),
+            ('COALESCE(n.x,1,1e0)',false,gql.property_scalar_send(gql.pack_property_scalar(1::float8))),
+            ('COALESCE(1,n.x,1e0)',true,one),
+            ('CASE WHEN TRUE THEN n.x WHEN FALSE THEN 1 ELSE 1e0 END',false,NULL),
+            ('CASE 1 WHEN 1 THEN (n).x ELSE -2 END',true,NULL)
+        ) AS t(body,extra,fallback) LOOP
+            FOREACH form IN ARRAY ARRAY[
+                'CASE WHEN TRUE THEN n.x ELSE @ END','CASE WHEN FALSE THEN @ ELSE n.x END',
+                'CASE 1 WHEN 1 THEN n.x ELSE @ END','CASE 1 WHEN 0 THEN @ ELSE n.x END',
+                'COALESCE(n.x,@)','COALESCE(@,n.x)'
+            ] LOOP
+                child := pos+strpos(form,'@')-1;
+                q := src||replace(form,'@',sample.body)||' AS v';
+                expected := ARRAY['GV65@'||pos];
+                IF sample.extra THEN expected := expected||ARRAY['GV67@'||pos]; END IF;
+                expected := expected||ARRAY['GV65@'||child,'GV67@'||child];
+                observed := ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'nested_props')
+                                  ORDER BY character_position,feature_id);
+                ASSERT observed=expected,format('%s expected %s got %s',q,expected,observed);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'nested_legacy')
+                                   WHERE feature_id='GV67' AND character_position=pos),q;
+                q := 'USE nested_props '||q;
+                ASSERT pg_temp.null_site(q,CASE WHEN sample.extra THEN 'IV011 | DECIMAL(131072,0)'
+                                                ELSE 'IV011' END,true),q;
+                SELECT ARRAY(SELECT gql.property_scalar_send(v) FROM gql.request(q) t(v gql.property_scalar)) INTO got;
+                IF src LIKE 'MATCH (h:Absent)%' THEN
+                    ASSERT cardinality(got)=0,q;
+                ELSIF form LIKE 'CASE%' AND src LIKE '%[:S]%' THEN
+                    ASSERT got=ARRAY[NULL::bytea],q;
+                ELSIF src LIKE '%[:R]%' AND NOT (sample.body LIKE 'COALESCE(1,%' AND form='COALESCE(@,n.x)') THEN
+                    ASSERT got=ARRAY[seven],q;
+                ELSE
+                    ASSERT got=ARRAY[sample.fallback],q;
+                END IF;
+            END LOOP;
+        END LOOP;
+        -- Two children can have the same number of members and
+        -- different scales, or different values and the same declaration.
+        FOR sample IN SELECT * FROM (VALUES
+            ('COALESCE(n.x,2)',false),
+            ('COALESCE(n.x,1.0)',true),
+            ('COALESCE(n.x,"z")',true),
+            ('CASE NULL WHEN IS NULL THEN n.x ELSE 3 END',false),
+            ('CASE NULL WHEN IS NULL THEN n.x ELSE 3.0 END',true)
+        ) AS t(body,extra) LOOP
+            q := src||'CASE WHEN TRUE THEN COALESCE(n.x,1) ELSE '||sample.body||' END AS v';
+            child := strpos(q,'COALESCE');
+            expected := ARRAY['GV65@'||pos];
+            IF sample.extra THEN expected := expected||ARRAY['GV67@'||pos]; END IF;
+            expected := expected||ARRAY['GV65@'||child,'GV67@'||child];
+            child := strpos(q,' ELSE ')+6;
+            expected := expected||ARRAY['GV65@'||child,'GV67@'||child];
+            IF strpos(sample.body,'.0')>0 THEN
+                expected := expected||ARRAY['GL04@'||(strpos(q,'.0')-1)];
+            END IF;
+            observed := ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'nested_props')
+                              ORDER BY character_position,feature_id);
+            ASSERT observed=expected,format('%s expected %s got %s',q,expected,observed);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'nested_legacy')
+                               WHERE feature_id='GV67' AND character_position=pos),q;
+            q := 'USE nested_props '||q;
+            ASSERT pg_temp.null_site(q,CASE WHEN strpos(sample.body,'.0')>0
+                THEN 'IV011 | DECIMAL(131072,0) | DECIMAL(131073,1)' ELSE 'IV011 | DECIMAL(131072,0)' END,true),q;
+            SELECT ARRAY(SELECT gql.property_scalar_send(v) FROM gql.request(q) t(v gql.property_scalar)) INTO got;
+            ASSERT got=CASE WHEN src LIKE 'MATCH (h:Absent)%' THEN ARRAY[]::bytea[]
+                            ELSE ARRAY[CASE WHEN src LIKE '%[:S]%' THEN one ELSE seven END] END,q;
+        END LOOP;
+        -- Do not combine across an unresolved COALESCE argument.
+        FOREACH form IN ARRAY ARRAY['COALESCE(n.x,$p,COALESCE(n.x,1))','COALESCE($p,n.x,COALESCE(n.x,1))'] LOOP
+            q := src||form||' AS v';
+            ASSERT EXISTS (SELECT FROM gql.flag(q,'nested_props')
+                           WHERE feature_id='GV67' AND character_position=pos)=(form LIKE 'COALESCE($p,%'),q;
+        END LOOP;
+    END LOOP;
+END $nested_property_choices$;
+
 -- In the character fixtures only these written subexpressions combine
 -- n.word. NULLIF has no static result arm. NULLIF(2,2) is unrelated.
 CREATE FUNCTION pg_temp.word_choice_flags(q text) RETURNS jsonb LANGUAGE sql AS $$
