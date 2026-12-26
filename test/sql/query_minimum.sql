@@ -9605,7 +9605,17 @@ BEGIN
                 ('1+0.0',1),('1.0*1',1),('NULLIF(1,1/0)',0),
                 ('UPPER("z")',NULL),('"z"||""',NULL),('1=1',NULL)
             ) AS t(arg,scale) WHERE paired OR
-                (scale IS DISTINCT FROM 1 AND arg NOT IN ('NULLIF(1,1/0)','UPPER("z")','"z"||""','1=1')) LOOP
+                (scale IS DISTINCT FROM 1 AND arg NOT IN ('NULLIF(1,1/0)','UPPER("z")','"z"||""','1=1'))
+            UNION ALL
+            -- A resolved NULL-only choice is neutral. It must not
+            -- hide a typed sibling or supply its own material type.
+            SELECT replace(wrapper,'%',arm),scale
+            FROM (VALUES ('NULL'),('(NULL)'),('NULLIF(NULL,1e0)'),('NULLIF(NULL,TRUE)'),
+                         ('COALESCE(NULL,NULL)'),('CASE WHEN TRUE THEN (NULL) END'),
+                         ('CASE 0 WHEN 1 THEN (NULL) ELSE NULL END'),('NULLIF(1,1)')) a(arm)
+            CROSS JOIN (VALUES ('COALESCE(%,1)',0),('CASE WHEN TRUE THEN % ELSE 1 END',0),
+                               ('COALESCE(%,1e0)',NULL),('COALESCE(%,1)+1',0)) b(wrapper,scale)
+            WHERE paired OR form='CASE WHEN TRUE THEN n.x ELSE @ END' LOOP
                 q := src||replace(form,'@','COALESCE(n.x,'||sample.arg||')')||' AS v';
                 expected := ARRAY['GV65@'||pos];
                 IF sample.scale IS DISTINCT FROM (CASE WHEN paired THEN 0 END) THEN

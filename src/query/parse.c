@@ -8821,8 +8821,9 @@ case_result_family(const GqlScalarExpr *expr)
 		case GQL_SCALAR_CASE:
 		case GQL_SCALAR_SIMPLE_CASE:
 		case GQL_SCALAR_COALESCE:
-			/* Reuse a proven static result. A dynamic child already
-			 * has its own flag position. */
+			/* Zero means unresolved. When every result is an untyped
+			 * NULL, retain the neutral marker for the enclosing choice.
+			 * A dynamic child already has its own flag position. */
 			return expr->flag_result_family;
 		case GQL_SCALAR_CAST:
 			/* §20.8 SR 5–6. Even a NULL operand has the target
@@ -9029,7 +9030,7 @@ parse_case(GqlParser *parser, int depth, GqlScalarContext context)
 	if (parser->flags && !known_arms)
 		flag_property_choice(parser, first, context, start);
 	if (known_arms && result_family != GQL_TYPED_ANY)
-		first->flag_result_family = result_family;
+		first->flag_result_family = result_family ? result_family : GQL_TYPED_NULL;
 	return first;
 }
 
@@ -9093,7 +9094,7 @@ parse_case_abbreviation(GqlParser *parser, int depth, GqlScalarContext context)
 	if (parser->flags && !known_arms && result_family != GQL_TYPED_ANY)
 		flag_property_choice(parser, expr, context, start);
 	if (known_arms && result_family != GQL_TYPED_ANY)
-		expr->flag_result_family = result_family;
+		expr->flag_result_family = result_family ? result_family : GQL_TYPED_NULL;
 	/* §24.3. NULLIF's equality is introduced by §20.7 SR 1b
 	 * after conformance checking. Only SR 2g expressly reapplies
 	 * the predicate conformance rules to a simple CASE. */
