@@ -9713,6 +9713,17 @@ BEGIN
                         AND count(*) FILTER (WHERE z=1 AND a=1)=count(*)
                         FROM gql.request(q) t(z numeric,a numeric)),q;
 
+                -- With GQ14 the same aliases pass through projected_order.
+                IF fixture.directions='Zza' THEN
+                    q := q||'+1';
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GQ14']
+                        AND ARRAY(SELECT feature_id FROM gql.flag(q,'sort_null_sites'))=ARRAY['GQ14'],q;
+                    ASSERT pg_temp.check_terminal_aliases(q,'decimal','Zz+'),q;
+                    ASSERT (SELECT count(*)=CASE WHEN empty_input THEN 0 WHEN quant='' THEN 2 ELSE 1 END
+                            AND count(*) FILTER (WHERE z=1 AND a=1)=count(*)
+                            FROM gql.request(q) t(z numeric,a numeric)),q;
+                END IF;
+
                 -- Named MATCH controls. Check ordinality, including ties,
                 -- NULL placement and elimination of just the duplicate.
                 q := format('MATCH (n:%s) RETURN %s

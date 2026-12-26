@@ -9021,6 +9021,12 @@ pg_gql_test_terminal_aliases(PG_FUNCTION_ARGS)
 	VERIFY(plan && query->sites);
 	check_linear_sites(query);
 	keys = plan->projected_order ? plan->projected_order : query->result_page.order_by;
+	/* Uppercase means DESC. Only a repeated non-leading column
+	 * in the last fixture can be compacted away. */
+	VERIFY(strlen(order) == 3);
+	VERIFY(list_length(keys) == 3 || (!strcmp(order, "aZz") && list_length(keys) == 2));
+	if (order[2] == '+')
+		VERIFY(plan->projected_order && !strcmp(layout, "decimal"));
 	fields = query->sites->composite.output.preferred;
 	VERIFY(list_length(fields) == 2);
 	VERIFY(!strcmp(((GqlTypeField *) linitial(fields))->name, star || swapped ? "a" : "z"));
@@ -9043,10 +9049,6 @@ pg_gql_test_terminal_aliases(PG_FUNCTION_ARGS)
 		z = checked_result_field(query, "z", swapped ? GQL_TYPED_EDGE : GQL_TYPED_NODE, false, -1);
 		a = checked_result_field(query, "a", swapped ? GQL_TYPED_NODE : GQL_TYPED_EDGE, false, -1);
 	}
-	/* Uppercase means DESC. Only a repeated non-leading column
-	 * in the last fixture can be compacted away. */
-	VERIFY(strlen(order) == 3);
-	VERIFY(list_length(keys) == 3 || (!strcmp(order, "aZz") && list_length(keys) == 2));
 	for (int i = 0; i < list_length(keys); i++)
 	{
 		const GqlOrderKey *key = list_nth(keys, i);
@@ -9055,11 +9057,20 @@ pg_gql_test_terminal_aliases(PG_FUNCTION_ARGS)
 		const GqlValueType *field = is_z ? z : a;
 		const GqlValueType *type;
 
+		VERIFY(key->expr);
+		if (order[i] == '+')
+		{
+			/* The computed a+1 is not a third public column. */
+			VERIFY(!key->column && !key->descending && !key->nulls_first);
+			type = gql_projection_site_type(key->expr, site->key.record, true);
+			VERIFY(type && type->family == GQL_TYPED_DEC && type->nullable && type->scale == 1000);
+			continue;
+		}
 		VERIFY(key->column == 1 || key->column == 2);
 		VERIFY(!strcmp(((GqlTypeField *) list_nth(fields, key->column - 1))->name, name));
 		VERIFY(key->descending == (order[i] == 'Z' || order[i] == 'A'));
 		VERIFY(key->nulls_first == key->descending);
-		VERIFY(key->expr && key->expr->variable && !strcmp(key->expr->variable, name));
+		VERIFY(key->expr->variable && !strcmp(key->expr->variable, name));
 		type = gql_closed_field_type(site->key.record, name);
 		VERIFY(type && !gql_type_precedence(type, field));
 		type = gql_projection_site_type(key->expr, site->key.record, true);

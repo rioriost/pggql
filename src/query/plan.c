@@ -49866,10 +49866,11 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 	const GqlExpr *ref = expr;
 	GqlValueType *binding_type;
 
-	/* §§14.10 SR 4 and 16.17 SR 5. A terminal alias can be resolved
-	 * by column number alone, with no SQL carrier on the key. Its
-	 * declaration is in the amended record after RETURN expansion. */
-	if (row && expr->kind == GQL_EXPR_VARIABLE && expr->variable && !OidIsValid(expr->type))
+	/* §§14.10 SR 4 and 16.17 SR 5. A terminal alias takes its
+	 * declaration from the amended record after RETURN expansion.
+	 * The physical key may have only a column number, or a carrier
+	 * copied by bind_projected_order_type for a mixed key list. */
+	if (row && expr->kind == GQL_EXPR_VARIABLE && expr->variable)
 	{
 		binding_type = gql_closed_field_type(row, expr->variable);
 		if (binding_type)
