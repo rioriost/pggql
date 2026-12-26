@@ -1630,6 +1630,8 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(rules[key].verdict, "partial", key)
         for key in ("20.7:SR1", "20.7:SR5", "22.18:SR2"):
             self.assertIn("query_type_resolution/case_types", rules[key].tests.split(), key)
+        for key in ("20.7:SR1", "20.7:SR5", "22.18:SR2", "22.19:SR4"):
+            self.assertIn("query_iso_flags/nested_choice_flags", rules[key].tests.split(), key)
         self.assertIn("query_minimum/wide_choice_conversion", rules["20.21:GR5"].tests.split())
         for key in ("20.21:GR1", "20.21:GR4", "20.21:GR5", "20.21:GR6"):
             self.assertIn("query_minimum/mixed_replay", rules[key].tests.split(), key)

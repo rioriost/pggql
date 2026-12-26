@@ -8781,6 +8781,30 @@ case_result_family(const GqlScalarExpr *expr)
 	check_stack_depth();
 	switch (expr->kind)
 	{
+		case GQL_SCALAR_CASE:
+		case GQL_SCALAR_SIMPLE_CASE:
+		case GQL_SCALAR_COALESCE:
+			/* Reuse a proven static result. A dynamic child already
+			 * has its own flag position. */
+			return expr->flag_result_family;
+		case GQL_SCALAR_NULLIF:
+			/* §20.7 SR 1 b. The second argument only supplies a
+			 * comparison operand. NULL adds no material alternative. */
+			return case_result_family(expr->left);
+		case GQL_SCALAR_NUMERIC_FUNC:
+			if (!gql_is_numeric_family(case_result_family(expr->left)) ||
+				(expr->right && !gql_is_numeric_family(case_result_family(expr->right))))
+				return 0;
+			break;
+		case GQL_SCALAR_COMPARE:
+		case GQL_SCALAR_IS_TEST:
+		case GQL_SCALAR_NORMALIZED:
+		case GQL_SCALAR_TYPED_TEST:
+		case GQL_SCALAR_NOT:
+		case GQL_SCALAR_AND:
+		case GQL_SCALAR_OR:
+		case GQL_SCALAR_XOR:
+			return GQL_TYPED_BOOL;
 		case GQL_SCALAR_ADD:
 		case GQL_SCALAR_SUBTRACT:
 		case GQL_SCALAR_MULTIPLY:
@@ -8792,10 +8816,6 @@ case_result_family(const GqlScalarExpr *expr)
 			if ((!gql_is_numeric_family(left) && left != GQL_TYPED_NULL) ||
 				(!gql_is_numeric_family(right) && right != GQL_TYPED_NULL) ||
 				(left == GQL_TYPED_NULL && right == GQL_TYPED_NULL))
-				return 0;
-			break;
-		case GQL_SCALAR_NOT:
-			if (case_literal_family(expr->left) != GQL_TYPED_BOOL)
 				return 0;
 			break;
 		case GQL_SCALAR_NORMALIZE:
@@ -8959,6 +8979,8 @@ parse_case(GqlParser *parser, int depth, GqlScalarContext context)
 		first = first->right;
 	}
 	first->object_family = family;
+	if (known_arms && result_family != GQL_TYPED_ANY)
+		first->flag_result_family = result_family;
 	return first;
 }
 
@@ -8969,7 +8991,8 @@ parse_case_abbreviation(GqlParser *parser, int depth, GqlScalarContext context)
 	GqlScalarKind kind = keyword(parser, "COALESCE") ? GQL_SCALAR_COALESCE : GQL_SCALAR_NULLIF;
 	GqlScalarExpr *expr = make_scalar_expr(parser, kind, context);
 	GqlScalarExpr *tail = expr;
-	bool		known_arms = parser->flags != NULL && kind == GQL_SCALAR_COALESCE;
+	bool		check_result = parser->flags != NULL && kind == GQL_SCALAR_COALESCE;
+	bool		known_arms;
 	bool		seen = false;
 	uint32		result_family = 0;
 	bool		wide = kind == GQL_SCALAR_COALESCE && wide_scalar_arm_syntax(parser, context);
@@ -8981,7 +9004,7 @@ parse_case_abbreviation(GqlParser *parser, int depth, GqlScalarContext context)
 	expect_token(parser, '(');
 	tail->left = parse_scalar_expr(parser, depth + 1, 1, context);
 	merge_object_family(parser, &expr->object_family, &seen, tail->left);
-	known_arms = known_arms && collect_case_result_family(tail->left, &result_family);
+	known_arms = check_result && collect_case_result_family(tail->left, &result_family);
 	max_terms = *budget;
 	expect_token(parser, ',');
 	for (;;)
@@ -8993,7 +9016,13 @@ parse_case_abbreviation(GqlParser *parser, int depth, GqlScalarContext context)
 		arg = parse_scalar_expr(parser, depth + 1, 1, context);
 		max_terms = Max(max_terms, *budget);
 		merge_object_family(parser, &expr->object_family, &seen, arg);
-		known_arms = known_arms && collect_case_result_family(arg, &result_family);
+		/* §20.7 SR 1 d. An unresolved argument prevents inference
+		 * across it, but a later suffix combines independently. */
+		if (check_result && !collect_case_result_family(arg, &result_family))
+		{
+			known_arms = false;
+			result_family = 0;
+		}
 		if (kind == GQL_SCALAR_NULLIF || parser->token != ',')
 		{
 			tail->right = arg;
@@ -9010,8 +9039,10 @@ parse_case_abbreviation(GqlParser *parser, int depth, GqlScalarContext context)
 	if (wide)
 		*budget = max_terms;
 	expect_token(parser, ')');
-	if (known_arms)
+	if (check_result)
 		flag_case_result_union(parser, start, result_family);
+	if (known_arms && result_family != GQL_TYPED_ANY)
+		expr->flag_result_family = result_family;
 	/* §24.3. NULLIF's equality is introduced by §20.7 SR 1b
 	 * after conformance checking. Only SR 2g expressly reapplies
 	 * the predicate conformance rules to a simple CASE. */

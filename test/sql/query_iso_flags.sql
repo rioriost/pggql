@@ -671,6 +671,93 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags'))=ARRAY['GA04@1'],q;
 END $computed_choice_type_flags$;
+
+-- §20.7 SR 1 b-d, SR 5 and §22.18 SR 2. Only the first NULLIF
+-- argument supplies a result. COALESCE combines each suffix before
+-- its preceding argument, even behind a non-null or unresolved one.
+DO $nested_choice_flags$
+DECLARE
+    sample record;
+    q text;
+    expected text[];
+    pos int;
+    src text;
+    suffix text;
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        ('COALESCE(NULLIF(1,1),1,TRUE)', '1'::jsonb),
+        ('COALESCE(1,NULLIF(1,2),TRUE)', '1'::jsonb),
+        ('COALESCE(CASE WHEN FALSE THEN 1 END,TRUE)', 'true'::jsonb),
+        ('COALESCE(CASE 1 WHEN 1 THEN 1 ELSE 2 END,TRUE)', '1'::jsonb),
+        ('COALESCE(COALESCE(NULL,1),TRUE)', '1'::jsonb),
+        ('COALESCE((1 IS NULL),1)', 'false'::jsonb),
+        ('COALESCE((1=2),1)', 'false'::jsonb),
+        ('COALESCE((TRUE AND FALSE),1)', 'false'::jsonb),
+        ('COALESCE((FALSE OR TRUE),1)', 'true'::jsonb),
+        ('COALESCE((NOT (1=2)),1)', 'true'::jsonb),
+        ('COALESCE(("a" IS NORMALIZED),1)', 'true'::jsonb),
+        ('CASE WHEN TRUE THEN NULLIF(1,2) ELSE TRUE END', '1'::jsonb),
+        ('CASE 1 WHEN 1 THEN FALSE ELSE COALESCE(NULL,1) END', 'false'::jsonb)
+    ) AS probes(expr,result) LOOP
+        q := '/* 前 */ RETURN '||sample.expr||' AS v';
+        pos := length('/* 前 */ RETURN ')+1;
+        expected := ARRAY['GV65@'||pos,'GV67@'||pos];
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY 1)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags') ORDER BY 1)=expected,q;
+        ASSERT (SELECT v FROM gql.request(q) t(v jsonb)) IS NOT DISTINCT FROM sample.result,q;
+    END LOOP;
+    -- Report each written choice once. An already dynamic child
+    -- supplies no evidence of a second static mismatch in the parent.
+    FOR sample IN SELECT * FROM (VALUES
+        ('RETURN COALESCE(NULLIF(1,1),COALESCE(1,TRUE)) AS v',ARRAY[29]),
+        ('RETURN COALESCE(1,TRUE,COALESCE(1,TRUE)) AS v',ARRAY[24]),
+        ('RETURN COALESCE(COALESCE(1,TRUE),1,TRUE) AS v',ARRAY[8,17]),
+        ('RETURN CASE WHEN TRUE THEN 0 ELSE COALESCE(1,TRUE) END AS v',ARRAY[35]),
+        ('RETURN COALESCE($p,1,NULL,TRUE) AS v',ARRAY[8]),
+        ('RETURN COALESCE(1,TRUE,$p) AS v',ARRAY[]::int[]),
+        ('RETURN COALESCE(1,$p,TRUE) AS v',ARRAY[]::int[]),
+        ('RETURN COALESCE(NULLIF(1,1e0),2,3e0) AS v',ARRAY[]::int[]),
+        ('RETURN CASE 1 WHEN 1 THEN TRUE ELSE COALESCE(UNKNOWN,FALSE) END AS v',ARRAY[]::int[])
+    ) AS probes(stmt,positions) LOOP
+        q := sample.stmt;
+        expected := ARRAY(SELECT flag||'@'||p FROM unnest(sample.positions) p
+                          CROSS JOIN unnest(ARRAY['GV65','GV67']) flag ORDER BY p,flag);
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags')
+                     ORDER BY character_position,feature_id)=expected,q;
+    END LOOP;
+    -- Preserve independent diagnostics for the operands.
+    FOR sample IN SELECT * FROM (VALUES
+        ('RETURN COALESCE(1,ABS(1),TRUE) AS v',ARRAY['GV65@8','GV67@8','GF01@19'],'1'::jsonb),
+        ('RETURN COALESCE((FALSE XOR TRUE),1) AS v',ARRAY['GV65@8','GV67@8','GE07@24'],'true'::jsonb),
+        ('RETURN COALESCE((1 IS TYPED INT),1) AS v',ARRAY['GV65@8','GV67@8','GA06@20'],'true'::jsonb)
+    ) AS probes(stmt,flags,result) LOOP
+        q := sample.stmt;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id)=sample.flags,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags')
+                     ORDER BY character_position,feature_id)=sample.flags,q;
+        ASSERT (SELECT v=sample.result FROM gql.request(q) t(v jsonb)),q;
+    END LOOP;
+    PERFORM gql.request('USE choice_flags INSERT (:Choice {x:7}),(:Choice)');
+    FOREACH src IN ARRAY ARRAY['MATCH (n:Choice) RETURN ','MATCH (n:Absent) RETURN '] LOOP
+        pos := length(src)+1;
+        FOREACH suffix IN ARRAY ARRAY['1,TRUE','NULL,1,NULL,TRUE','1+1,UPPER("s")','1,1e0','1,n.x'] LOOP
+            q := src||'COALESCE(n.x,'||suffix||') AS v';
+            expected := ARRAY['GA04@1'];
+            IF suffix NOT IN ('1,1e0','1,n.x') THEN
+                expected := expected||ARRAY['GV65@'||pos,'GV67@'||pos];
+            END IF;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id)=expected,q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags')
+                         ORDER BY character_position,feature_id)=expected,q;
+            ASSERT (SELECT count(*)=CASE WHEN src LIKE '%:Absent%' THEN 0 ELSE 2 END
+                    FROM gql.request('USE choice_flags '||q) t(v gql.property_scalar)),q;
+        END LOOP;
+    END LOOP;
+END $nested_choice_flags$;
 ROLLBACK;
 
 -- §5.3.7. Pin each public vendor ID independently of the implementation
