@@ -3930,7 +3930,10 @@ BEGIN
         wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
         FOREACH expr IN ARRAY ARRAY['NULL+1e0','1e0 - (NULL)','(-NULL)*1e0','1e0/(+(NULL))',
                                     '(NULL+1)*1e0','NULL+(1*1e0)','NULL*NULLIF(1e0,1e0)',
-                                    'NULLIF(1,1)*1e0'] LOOP
+                                    'NULLIF(1,1)*1e0','1e0+NULLIF(NULL,1)',
+                                    'COALESCE(NULL,NULL)-1e0','1e0*(CASE WHEN TRUE THEN (NULL) END)',
+                                    '(CASE 1 WHEN 1 THEN (NULL) END)/1e0',
+                                    '1e0+COALESCE(NULLIF(NULL,1),NULL)'] LOOP
             FOREACH template IN ARRAY ARRAY['NULL=(%s)','(%s)=(NULL)',
                 'CASE NULL WHEN = (%s) THEN TRUE ELSE FALSE END',
                 'NULLIF(NULL,(%s)) IS NULL','NULLIF((%s),NULL) IS NULL'] LOOP
@@ -3947,6 +3950,11 @@ BEGIN
         ASSERT pg_temp.numeric_comparison('ctx25',q,'FLOAT64',2),q;
         ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE NOT v)=wanted FROM gql.request(q) t(v boolean)),q;
     END LOOP;
+    -- The implicit equality in NULLIF cannot supply an approximate
+    -- result. Only an independently typed arithmetic input can.
+    q := 'RETURN NULL=(NULLIF(NULL,1e0)+1) AS v';
+    ASSERT pg_temp.numeric_comparison('ctx25',q,'',0),q;
+    ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
     FOREACH n IN ARRAY ARRAY[254,255,256] LOOP
         FOREACH suffix IN ARRAY ARRAY[repeat('+NULL',n),repeat('*NULL',n)] LOOP
             FOREACH expr IN ARRAY ARRAY['1e0'||suffix,'NULL'||left(suffix,-4)||'1e0'] LOOP
@@ -3960,6 +3968,67 @@ BEGIN
         END LOOP;
     END LOOP;
 END $approximate_context$;
+
+-- §§5.3.2.4 and 19.4. A child must be well typed even if its
+-- projected value is discarded, no row survives or evaluation skips it.
+DO $exists_numeric_inputs$
+DECLARE
+    item text;
+    clause text;
+    outer_form text;
+    q text;
+    detail text;
+    long_query text;
+BEGIN
+    FOREACH item IN ARRAY ARRAY['NULL=(NULL+NULL)','(NULL*(NULL))=(NULL)',
+        '(-NULL) IS NULL','NOT (NULL=(NULL/NULL))','TRUE OR NULL=(NULL+NULL)',
+        'CASE WHEN NULL=(NULL-NULL) THEN TRUE ELSE FALSE END',
+        'COALESCE(NULL+NULL,1)=1','NULLIF(NULL+NULL,1) IS NULL'] LOOP
+        FOREACH clause IN ARRAY ARRAY['RETURN %s AS h',
+            'MATCH (:SliceEmpty) RETURN %s AS h',
+            'MATCH (:SliceRow) WHERE %s RETURN TRUE AS h',
+            'MATCH (:SliceRow) MATCH (:SliceEmpty) WHERE %s RETURN TRUE AS h',
+            'RETURN EXISTS { RETURN %s AS h } AS inner_hit'] LOOP
+            FOREACH outer_form IN ARRAY ARRAY['RETURN EXISTS { %s } AS v',
+                'MATCH (:SliceEmpty) RETURN EXISTS { %s } AS v',
+                'RETURN CASE WHEN TRUE THEN TRUE ELSE EXISTS { %s } END AS v',
+                'RETURN 1/0=0 OR EXISTS { %s } AS v'] LOOP
+                q := format(outer_form,format(clause,item));
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v boolean);
+                    RAISE EXCEPTION 'accepted invalid child %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM='GQL arithmetic requires numeric operands' AND
+                        detail='Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    -- A later child cannot borrow an earlier numeric input.
+    long_query := 'MATCH (:SliceEmpty) RETURN COALESCE(' ||
+        repeat('NULLIF(EXISTS { RETURN NULL=(NULL+1) AS h },TRUE),',520) ||
+        'EXISTS { RETURN NULL=(NULL+%s) AS h }) AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.request(format(long_query,'2')) t(v boolean));
+    BEGIN
+        PERFORM FROM gql.request(format(long_query,'NULL')) t(v boolean);
+        RAISE EXCEPTION 'accepted untyped arithmetic in the final child';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM='GQL arithmetic requires numeric operands';
+    END;
+    FOREACH item IN ARRAY ARRAY['NULL=(NULL+1)','(NULLIF(1,1)*NULL)=(NULL)',
+                                'COALESCE(NULL+1,1)=1','NULLIF(NULL+1,1) IS NULL'] LOOP
+        q := format('RETURN EXISTS { RETURN %s AS h } AS v',item);
+        ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    q := 'RETURN EXISTS { RETURN 1/0 AS h } AS v';
+    ASSERT NOT EXISTS (SELECT FROM gql.request('MATCH (:SliceEmpty) '||q) t(v boolean));
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'lost a reached division by zero';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+END $exists_numeric_inputs$;
 
 -- §§19.5 and 20.7 SR 1. Test the recursive expansion as written,
 -- including independent null tests hidden in a skipped ELSE arm.

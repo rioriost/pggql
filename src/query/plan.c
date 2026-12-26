@@ -6834,7 +6834,8 @@ comparison_numeric_input(const GqlScalarExpr *expr, ComparisonNumericInputs *inp
 	check_stack_depth();
 	if (scalar_is_open_value(expr) ||
 		(scalar_has_comparison_null_literal(expr) && !expr->value.comparison_null_type &&
-		 comparison_inference_source(expr)))
+		 comparison_inference_source(expr)) ||
+		((is_choice(expr) || expr->kind == GQL_SCALAR_NULLIF) && only_untyped_null_inputs(expr)))
 	{
 		inputs->needs_approximate = true;
 		return true;
@@ -14906,6 +14907,10 @@ check_comparison_null_signs(GqlComparison comparison, GqlScalarExpr *left, GqlSc
 
 	if (comparison < GQL_COMPARE_EQ || comparison > GQL_COMPARE_GE)
 		return;
+	/* A comparison may type the result of a choice but not its
+	 * independent WHEN or implicit COALESCE null tests. */
+	check_nested_choice_null_signs(left);
+	check_nested_choice_null_signs(right);
 	untyped_right = right != NULL ? untyped_null_factor(right) :
 		comparison_null_literal(literal) && !literal->comparison_null_type;
 	if (!untyped_right || !untyped_null_factor(left))
@@ -14938,9 +14943,15 @@ check_where_null_sign(const GqlPredicate *predicate)
 	if (test->inline_condition || test->left->kind != GQL_EXPR_COMPOUND)
 		return;
 	scalar = test->left->compound;
-	if (test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL ||
-		(test->comparison == GQL_COMPARE_BOOLEAN && scalar->kind == GQL_SCALAR_IS_TEST))
-		check_contextless_arithmetic(scalar);
+	if (test->comparison == GQL_COMPARE_IS_NULL || test->comparison == GQL_COMPARE_IS_NOT_NULL)
+		check_scalar_operand_null_signs(scalar);
+	else if (test->comparison == GQL_COMPARE_BOOLEAN)
+	{
+		if (scalar->kind == GQL_SCALAR_IS_TEST)
+			check_contextless_arithmetic(scalar);
+		else
+			check_nested_choice_null_signs(scalar);
+	}
 }
 
 /* Collect ordinary Boolean tests before checking any operand. The
@@ -46087,6 +46098,37 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 	}
 }
 
+/* §§5.3.2.4 and 19.4. Nonemptiness can be decided without reading
+ * a result column. The written predicates and result expressions
+ * still have to be well typed, including on empty input. Check only
+ * self-contained expressions, before shared slots replace literals. */
+static void
+check_exists_null_inputs(const GqlQuery *match)
+{
+	ListCell   *cell;
+
+	if (match->is_select || match->select_input || match->next_input ||
+		match->composite_steps || !can_stage_fixed_predicates(match))
+		return;
+	if (match->where)
+		check_boolean_where_null_signs(match->where);
+	for (int i = 0; i < match->nmatch_clauses; i++)
+		if (match->match_clauses[i].where)
+			check_boolean_where_null_signs(match->match_clauses[i].where);
+	if (match->select_where)
+		check_boolean_where_null_signs(match->select_where);
+	if (match->grouping != GQL_GROUP_NONE)
+		return;
+	foreach(cell, match->projections)
+	{
+		const GqlExpr *item = lfirst(cell);
+
+		if (item->kind == GQL_EXPR_COMPOUND && !item->order_key && !item->unit_scalar &&
+			item->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
+			check_scalar_operand_null_signs(item->compound);
+	}
+}
+
 static void
 resolve_exists_match_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 							  GqlExpr *expr, Oid graphid, bool program_probe)
@@ -46100,6 +46142,17 @@ resolve_exists_match_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPl
 	bool		buffer_read = wide_fixed_query_pages(expr->exists_match) || wide_fixed_chain(expr->exists_match);
 	bool		outlined;
 	ListCell   *cell;
+
+	if (plan->request_semantics)
+	{
+		if (!run)
+			check_exists_null_inputs(expr->exists_match);
+		else
+			/* The probes are representatives. Each occurrence has
+			 * its own input literals and may be unreachable at runtime. */
+			foreach(cell, run->occurrences)
+				check_exists_null_inputs(((const GqlExpr *) lfirst(cell))->exists_match);
+	}
 
 	if (run != NULL && !buffer_read)
 		foreach(cell, run->probes)
