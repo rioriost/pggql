@@ -2613,6 +2613,8 @@ BEGIN
     SELECT array_agg(v ORDER BY v) INTO expected
     FROM unnest(variants||fixed||ARRAY['-:-:-']) AS t(v);
     -- Direct named MATCH and positive OFFSET are optional controls.
+    -- Each IV011 pair requires GV65 at the original choice position.
+    -- Positive OFFSET (GQ12) prevents initial-graph resolution.
     FOREACH term IN ARRAY ARRAY['COALESCE(n.x,n.u)','CASE WHEN n.x IS NULL THEN n.u ELSE n.x END'] LOOP
         cols := ARRAY[term,translate(term,'xu','yv'),translate(term,'xu','zw')];
         FOREACH perm SLICE 1 IN ARRAY ARRAY[[1,2,3],[2,1,3],[3,2,1],[1,3,2],[2,3,1],[3,1,2]] LOOP
@@ -2620,7 +2622,9 @@ BEGIN
             FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
                 q := 'MATCH (n:Triples) RETURN '||quantifier||items;
                 ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
-                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'distinct_rows'))=ARRAY['GA04@1'],q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'distinct_rows')
+                             ORDER BY character_position)=ARRAY['GA04@1','GV65@'||strpos(q,cols[perm[1]]),
+                                 'GV65@'||strpos(q,cols[perm[2]]),'GV65@'||strpos(q,cols[perm[3]])],q;
                 SELECT array_agg(raw ORDER BY raw) INTO observed FROM (
                     SELECT array_to_string(ARRAY[r[array_position(perm,1)],r[array_position(perm,2)],
                                                   r[array_position(perm,3)]],':','-') AS raw FROM (
@@ -2641,8 +2645,11 @@ BEGIN
                     nested := 'RETURN EXISTS { '||q||CASE WHEN cut=0 THEN '' ELSE ' OFFSET '||cut END||' } AS hit';
                     ASSERT ARRAY(SELECT feature_id FROM gql.flag(nested))=
                            CASE WHEN cut=0 THEN ARRAY[]::text[] ELSE ARRAY['GQ12'] END,nested;
-                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(nested,'distinct_rows'))=
-                           CASE WHEN cut=0 THEN ARRAY[]::text[] ELSE ARRAY['GQ12'] END,nested;
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(nested,'distinct_rows')
+                                 ORDER BY character_position)=CASE WHEN cut=0 THEN
+                           ARRAY['GV65@'||strpos(nested,cols[perm[1]]),'GV65@'||strpos(nested,cols[perm[2]]),
+                                 'GV65@'||strpos(nested,cols[perm[3]])]
+                           ELSE ARRAY['GQ12@'||strpos(nested,'OFFSET')] END,nested;
                     ASSERT (SELECT hit=(cut<n) FROM gql.request(nested) t(hit boolean)),nested;
                 END LOOP;
             END LOOP;
@@ -2650,10 +2657,14 @@ BEGIN
             -- later column. NULL is between the material domains.
             q := 'MATCH (n:BadTriple) RETURN DISTINCT '||items;
             ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
-            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'distinct_rows'))=ARRAY['GA04@1'],q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'distinct_rows')
+                         ORDER BY character_position)=ARRAY['GA04@1','GV65@'||strpos(q,cols[perm[1]]),
+                             'GV65@'||strpos(q,cols[perm[2]]),'GV65@'||strpos(q,cols[perm[3]])],q;
             nested := 'RETURN EXISTS { '||q||' } AS hit';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(nested))
-               AND NOT EXISTS (SELECT FROM gql.flag(nested,'distinct_rows')),nested;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(nested)),nested;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(nested,'distinct_rows')
+                         ORDER BY character_position)=ARRAY['GV65@'||strpos(nested,cols[perm[1]]),
+                             'GV65@'||strpos(nested,cols[perm[2]]),'GV65@'||strpos(nested,cols[perm[3]])],nested;
             BEGIN
                 PERFORM FROM gql.request(q) t(a gql.property_scalar,b gql.property_scalar,c gql.property_scalar);
                 RAISE EXCEPTION 'missing 22G04 in %',q;
@@ -2718,8 +2729,9 @@ BEGIN
     ) AS cols(items,layout) LOOP
         q := replace(src,'n:Good','n:Bad')||'DISTINCT '||form.items;
         child := 'RETURN EXISTS { '||q||' } AS hit';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(child)) AND
-               NOT EXISTS (SELECT FROM gql.flag(child,'distinct_rows')),child;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(child)),child;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(child,'distinct_rows'))
+               =ARRAY['GV65@'||strpos(child,'COALESCE')],child;
         BEGIN
             EXECUTE 'SELECT * FROM gql.request($1) t('||form.layout||')' USING q;
             RAISE EXCEPTION 'missed field comparison in %',q;

@@ -739,7 +739,9 @@ and complete Cor.1 review; Cor.1 does not change SR8–9.
 
 The fixture creates two N nodes with values 7 and 11 and an unrelated node.
 It compares projected identities to the stored N identities and checks the
-public property values, as well as both graph-free and graph-aware flags.
+public property values. Both flagger forms must report only GA04 at position
+1 for the named MATCH. The alias itself adds no diagnostic. These programs
+serve as extension controls for the syntax bridge.
 The checker requires independently collected, internally consistent PG18
 and PG19 server versions, all three cases and their exact observations.
 This tests the RETURN syntax boundary only, not the unresolved interpretation

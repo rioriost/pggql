@@ -55,7 +55,11 @@ BEGIN
             ASSERT values=ARRAY[7,11] AND identity_ok,q;
             SELECT count(*) INTO features FROM gql.flag(q);
             SELECT count(*) INTO graph_features FROM gql.flag(q,'return_alias_probe');
-            ASSERT features=0 AND graph_features=0,q;
+            -- The initial named MATCH requires GA04 in both forms.
+            -- RETURN's implicit alias must not add any diagnostic.
+            ASSERT features=1 AND graph_features=1,q;
+            ASSERT (SELECT feature_id='GA04' AND character_position=1 FROM gql.flag(q)),q;
+            ASSERT (SELECT feature_id='GA04' AND character_position=1 FROM gql.flag(q,'return_alias_probe')),q;
         EXCEPTION WHEN SQLSTATE '42000' THEN public_state := SQLSTATE;
         END;
         ASSERT (q='MATCH (n:N) RETURN TRUE') =

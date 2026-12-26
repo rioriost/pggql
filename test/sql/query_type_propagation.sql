@@ -64,6 +64,10 @@ BEGIN
             CASE WHEN FALSE THEN e.absent ELSE n.p%1$s END AS f, NULLIF(n.p%1$s,e.p12) AS g',i);
         ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))
             =ARRAY['GA04@1'],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'profile_g')
+                     ORDER BY character_position)=ARRAY['GA04@1']||
+            ARRAY(SELECT 'GV65@'||regexp_instr(q,'COALESCE|CASE|NULLIF',1,j)
+                  FROM generate_series(1,6) AS positions(j) ORDER BY j),q;
         SELECT * INTO STRICT r FROM gql.request(q)
             AS t(a gql.property_scalar,b gql.property_scalar,c gql.property_scalar,
                  d gql.property_scalar,f gql.property_scalar,g gql.property_scalar);
@@ -85,8 +89,13 @@ BEGIN
         ] LOOP
             FOREACH pattern IN ARRAY ARRAY['(n:A)-[e:R]->()', '(n:Absent)-[e:R]->()'] LOOP
                 q := 'MATCH '||pattern||' RETURN '||format(shape,arm.property,arm.fallback)||' AS v';
-                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'profile_g'))
-                    =ARRAY['GA04@1'],q;
+                -- The same four-member descriptor is reached through
+                -- direct access, singleton and closed combinations.
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'profile_g')
+                             ORDER BY character_position,feature_id)
+                    =ARRAY['GA04@1']||CASE WHEN shape='%1$s' THEN ARRAY[]::text[]
+                       WHEN shape LIKE 'NULLIF%' THEN ARRAY['GV65@'||strpos(q,'NULLIF')]
+                       ELSE ARRAY['GV65@'||(strpos(q,'RETURN ')+7),'GV67@'||(strpos(q,'RETURN ')+7)] END,q;
                 ASSERT pg_temp.property_result_heading('profile_g',q),q;
                 ASSERT pg_temp.property_result_heading('profile_g',q||' NEXT RETURN v AS v'),q;
             END LOOP;

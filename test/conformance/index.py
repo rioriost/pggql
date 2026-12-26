@@ -1064,8 +1064,8 @@ def check_return_alias_evidence(paths):
             expected[source] = dict(zip(fields, (
                 source, "VAR[n] AS n" if accepted else "",
                 "00000" if accepted else "42000", "{7,11}" if accepted else "",
-                "00000" if accepted else "42000", "0" if accepted else "",
-                "0" if accepted else "", "t" if accepted else "", server)))
+                "00000" if accepted else "42000", "1" if accepted else "",
+                "1" if accepted else "", "t" if accepted else "", server)))
         keyed = {row["source"]: row for row in rows}
         if len(rows) != len(keyed) or keyed != expected:
             raise ValueError("return alias AST/public evidence disagrees")

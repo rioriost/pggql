@@ -858,8 +858,8 @@ class InventoryTests(unittest.TestCase):
         fields = ("source", "syntax", "syntax_state", "public_values", "public_state",
                   "feature_count", "graph_feature_count", "identity_ok", "server_version_num")
         rows = [
-            ["MATCH (n:N) RETURN n", "VAR[n] AS n", "00000", "{7,11}", "00000", "0", "0", "t"],
-            ["MATCH (n:N) RETURN n AS n", "VAR[n] AS n", "00000", "{7,11}", "00000", "0", "0", "t"],
+            ["MATCH (n:N) RETURN n", "VAR[n] AS n", "00000", "{7,11}", "00000", "1", "1", "t"],
+            ["MATCH (n:N) RETURN n AS n", "VAR[n] AS n", "00000", "{7,11}", "00000", "1", "1", "t"],
             ["MATCH (n:N) RETURN TRUE", "", "42000", "", "42000", "", "", ""],
         ]
         with tempfile.TemporaryDirectory() as directory:
@@ -874,6 +874,11 @@ class InventoryTests(unittest.TestCase):
             write(other, rows, "190000")
             write(path, rows, "180007")
             check([other, path])
+            stale = deepcopy(rows)
+            stale[0][5:7] = ["0", "0"]
+            write(path, stale, "180007")
+            with self.assertRaises(ValueError):
+                check([other, path])
             for row in range(len(rows)):
                 for column in range(len(rows[row])):
                     altered = deepcopy(rows)
