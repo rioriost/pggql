@@ -11691,6 +11691,7 @@ DECLARE
     correct int;
     witness text;
 BEGIN
+    PERFORM gql.request('SESSION SET GRAPH sort_null_sites');
     PERFORM gql.request('INSERT (:OuterRow&HasTail)-[:TailEdge]->(:InnerRow),(:OuterRow)');
     SELECT (p).id::text INTO STRICT witness
     FROM gql.request('MATCH (p:HasTail) RETURN p') t(p gql.typed_node_value);
