@@ -11853,6 +11853,64 @@ BEGIN
 END $generated_sort$;
 ROLLBACK;
 
+-- §21.3 SR 23 and §14.10 SR 4. Remove sort columns before crossing
+-- a scope boundary, preserving the references owned by public fields.
+BEGIN;
+CREATE FUNCTION pg_temp.check_sort_scope() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_sort_scope' LANGUAGE C;
+DO $sort_scope$
+DECLARE
+    label text;
+    body text;
+    q text;
+    expected integer;
+    hits integer;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH sort_scope ANY');
+    PERFORM gql.request('SESSION SET GRAPH sort_scope');
+    PERFORM gql.request('INSERT (:M)-[:R]->(:M),(:M)');
+    ASSERT pg_temp.check_sort_scope();
+    FOREACH label IN ARRAY ARRAY['M','Absent'] LOOP
+        expected := CASE WHEN label='M' THEN 3 ELSE 0 END;
+        hits := CASE WHEN label='M' THEN 1 ELSE 0 END;
+        -- A hidden extremum must not capture its own reference.
+        body := 'MATCH (n:'||label||') RETURN COUNT(*) AS sort1 ORDER BY COUNT(n)+1, MIN(n)';
+        FOREACH q IN ARRAY ARRAY[body||' NEXT RETURN sort1', 'CALL () { '||body||' } RETURN sort1'] LOOP
+            ASSERT (SELECT count(*)=expected AND count(*) FILTER (WHERE v=1)=expected
+                    FROM gql.request(q) t(v bigint)),q;
+        END LOOP;
+        -- Two public extrema enclose a scalar. Both references must
+        -- survive the sort, but neither is a field of RETURN *.
+        body := 'MATCH (n:'||label||')-[:R]->(m) RETURN MIN(n) AS sort1, COUNT(*) AS c, MAX(m) AS call_reference1 '
+                'ORDER BY COUNT(n)+1, COUNT(n)';
+        FOREACH q IN ARRAY ARRAY[body||' NEXT ', 'CALL () { '||body||' } '] LOOP
+            ASSERT (SELECT count(*)=hits AND count(*) FILTER (WHERE c=1 AND a AND NOT b)=hits
+                    FROM gql.request(q||'RETURN EXISTS { FILTER EXISTS { MATCH (sort1)-[:R]->() } '
+                                     'RETURN TRUE AS y } AS a, EXISTS { MATCH (call_reference1)-[:R]->() } AS b, c')
+                         t(a boolean,b boolean,c bigint)),q;
+        END LOOP;
+    END LOOP;
+    ASSERT (SELECT count(*)=3 AND bool_and(ok) FROM gql.request(
+        'MATCH (sort1:M) RETURN EXISTS { MATCH (m:M)
+         RETURN EXISTS { MATCH (r:M) RETURN COUNT(*) AS x ORDER BY COUNT(r)+1 } AS hit
+         GROUP BY hit ORDER BY COUNT(m)+1 } AS ok') t(ok boolean));
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (n:M) RETURN COUNT(*) AS c ORDER BY COUNT(n)+1 NEXT RETURN sort1',
+        'CALL () { MATCH (n:M) RETURN COUNT(*) AS c ORDER BY COUNT(n)+1 } YIELD sort1 RETURN sort1',
+        'MATCH (n:M) RETURN COUNT(*) AS c ORDER BY COUNT(n)+1 NEXT
+         RETURN EXISTS { RETURN EXISTS { RETURN sort1 } AS hit } AS ok']
+    LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'unbound sort name escaped its scope in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+    PERFORM gql.request('SESSION CLOSE');
+    PERFORM gql.request('DROP GRAPH sort_scope');
+END $sort_scope$;
+ROLLBACK;
+
 -- §21.3 SR 23. Reject the internal prefix on public names even when
 -- escaped. Its printable suffix has no special meaning to the planner.
 BEGIN;

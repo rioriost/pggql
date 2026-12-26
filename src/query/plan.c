@@ -15087,12 +15087,14 @@ expand_return_order_items(GqlQuery *query, GqlQueryPlan *plan)
 }
 
 static void
-append_call_match_references(GqlQuery *query, const GqlBindings *bindings)
+append_call_match_references(GqlQuery *query, const GqlBindings *bindings, const List *visible)
 {
 	List	   *references = NIL;
 	ListCell   *cell;
 
-	foreach(cell, query->projections)
+	/* Only published fields can carry an element into NEXT or CALL.
+	 * A MIN/MAX added solely for ORDER BY ends at the sort. */
+	foreach(cell, visible)
 	{
 		GqlExpr    *field = lfirst(cell);
 		bool		extremum = gql_is_vertical_aggregate(field) &&
@@ -15503,7 +15505,8 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 	/* Both terminal and nested requests use the extended RETURN. */
 	expand_return_order_items(query, plan);
 	if (query->capture_match_references && !query->distinct && can_stage_fixed_predicates(query))
-		append_call_match_references(query, bindings);
+		append_call_match_references(query, bindings,
+									 plan->visible_group_results ? plan->visible_group_results : query->projections);
 	plan->result_inputs = query->projections;
 	resolve_projection_aggregates(query, bindings);
 	/* §14.12 SR 21, 27 and §14.11 GR 3b. Without a grouping list the
@@ -26974,6 +26977,7 @@ emit_projected_select_order(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan)
 	GqlQuery   *scope = palloc0(sizeof(GqlQuery));
 	GqlBindings bindings = {.query = scope};
 	int			columns = Max(1, list_length(query->projections));
+	int			visible = plan->visible_group_results ? list_length(plan->visible_group_results) : columns;
 	bool		late_distinct = query->distinct && projected_aggregate_keys(query, plan);
 	int			inputs = columns + list_length(plan->order_inputs);
 	bool		wide = !query->is_select &&
@@ -27055,13 +27059,23 @@ emit_projected_select_order(StringInfo sql, GqlQuery *query, GqlQueryPlan *plan)
 	if (query->sites && !query->is_select)
 		publish_projected_aggregate_types(query);
 	appendStringInfoString(&outer, " SELECT ");
-	if (plan->visible_group_results != NIL)
-	{
-		query->projections = plan->visible_group_results;
-		columns = list_length(query->projections);
-	}
-	for (int c = 1; c <= columns; c++)
+	for (int c = 1; c <= visible; c++)
 		appendStringInfo(&outer, "%sd.c%d", c == 1 ? "" : ", ", c);
+	if (plan->visible_group_results)
+	{
+		/* §14.10 SR 4 XI–XII. The sort extension lies between the
+		 * public result and the SQL-only references. Keep the latter
+		 * until call_match_columns maps them to their public owners. */
+		List	   *physical = query->projections;
+		int			end = public_match_column_count(columns, query->captured_match_references);
+
+		query->projections = list_copy(plan->visible_group_results);
+		for_each_from(cell, physical, end)
+		{
+			appendStringInfo(&outer, ", d.c%d", foreach_current_index(cell) + 1);
+			query->projections = lappend(query->projections, lfirst(cell));
+		}
+	}
 	appendStringInfoString(&outer, " FROM sorted AS d");
 	if (!wide)
 		emit_order_domain_check_from(&outer, plan->projected_order, plan, "sorted", 0,

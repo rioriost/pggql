@@ -14369,3 +14369,78 @@ pg_gql_test_generated_sort(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* §21.3 SR 23. A local sort slot ends before its consumer sees the
+ * heading. The private element references have a longer SQL lifetime. */
+static void
+check_sort_producer(const GqlQuery *producer)
+{
+	const GqlWorkingTypes *input;
+	const GqlWorkingTypes *output;
+	const GqlExpr *first;
+	const GqlExpr *last;
+
+	VERIFY(producer && producer->sites && list_length(producer->projections) == 3);
+	input = &producer->sites->terminal.input;
+	output = &producer->sites->composite.output;
+	VERIFY(list_length(input->preferred) == 5 && list_length(output->preferred) == 3);
+	VERIFY(list_length(output->table->element->fields) == 3);
+	first = linitial(producer->projections);
+	last = llast(producer->projections);
+	VERIFY(!strcmp(first->alias, "sort1") && !strcmp(last->alias, "call_reference1"));
+	VERIFY(first->publishes_match_reference && last->publishes_match_reference);
+	for (int i = 0; i < 3; i++)
+	{
+		const GqlTypeField *field = list_nth(output->preferred, i);
+		const GqlExpr *item = list_nth(producer->projections, i);
+
+		VERIFY(!strcmp(field->name, item->alias) && !item->private_reference_result);
+		VERIFY(field->type->family == (i == 1 ? GQL_TYPED_DEC : GQL_TYPED_NODE));
+		VERIFY(gql_closed_field_type(input->table->element, field->name) == field->type);
+	}
+	for (int i = 1; i <= 2; i++)
+	{
+		char	   *slot = psprintf(GQL_PRIVATE_PREFIX "sort%d", i);
+
+		VERIFY(gql_closed_field_type(input->table->element, slot));
+		VERIFY(!gql_closed_field_type(output->table->element, slot));
+	}
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_sort_scope);
+
+Datum
+pg_gql_test_sort_scope(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	const char *source = "MATCH (n:M)-[:R]->(m) RETURN MIN(n) AS sort1, COUNT(*) AS c, MAX(m) AS call_reference1 "
+		"ORDER BY COUNT(n)+1, COUNT(n)";
+	GqlQuery   *q;
+	GqlQuery   *child;
+	GqlQuery   *nested;
+	const GqlValueType *outer;
+	const GqlValueType *inner;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	q = working_query(psprintf("USE sort_scope %s NEXT RETURN *", source));
+	check_sort_producer(q->select_input);
+	q = working_query(psprintf("USE sort_scope CALL () { %s } RETURN *", source));
+	VERIFY(q->select_input && q->select_input->inline_call);
+	check_sort_producer(q->select_input->inline_call->result);
+	q = working_query("USE sort_scope MATCH (sort1:M) RETURN EXISTS { MATCH (m:M) "
+					  "RETURN EXISTS { MATCH (r:M) RETURN COUNT(*) AS x ORDER BY COUNT(r)+1 } AS hit "
+					  "GROUP BY hit ORDER BY COUNT(m)+1 } AS ok");
+	child = first_exists_child(q);
+	nested = first_exists_child(child);
+	VERIFY(child->sites && nested->sites);
+	outer = child->sites->terminal.input.table;
+	inner = nested->sites->terminal.input.table;
+	VERIFY(outer && inner && outer != inner);
+	VERIFY(gql_closed_field_type(outer->element, GQL_PRIVATE_PREFIX "sort1"));
+	VERIFY(gql_closed_field_type(inner->element, GQL_PRIVATE_PREFIX "sort1"));
+	VERIFY(gql_closed_field_type(nested->sites->projection.input.record, "sort1"));
+	VERIFY(!gql_closed_field_type(nested->sites->projection.input.record, GQL_PRIVATE_PREFIX "sort1"));
+	VERIFY(!gql_closed_field_type(child->sites->composite.output.table->element, GQL_PRIVATE_PREFIX "sort1"));
+	VERIFY(!gql_closed_field_type(nested->sites->composite.output.table->element, GQL_PRIVATE_PREFIX "sort1"));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
