@@ -9675,6 +9675,80 @@ BEGIN
 END $sort_key_pair$;
 DROP FUNCTION pg_temp.check_sort_key_pair(text,boolean);
 
+-- §§14.10 SR 4, 14.11 SR 6 and 16.17 SR 5. The first occurrence
+-- decides direction. Later keys still break ties in that column.
+SAVEPOINT terminal_aliases;
+CREATE FUNCTION pg_temp.check_terminal_aliases(text,text,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_terminal_aliases' LANGUAGE C STRICT;
+DO $terminal_aliases$
+DECLARE
+    fixture record;
+    quant text;
+    empty_input boolean;
+    projection record;
+    q text;
+    expected text;
+    actual text;
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH sort_null_sites');
+    PERFORM gql.request('INSERT (:KeyRow {mark:FALSE}),(:KeyRow {mark:FALSE}),
+        (:KeyRow {mark:FALSE,tag:TRUE}),(:KeyRow {mark:TRUE,tag:TRUE})');
+    PERFORM gql.request('INSERT (:KeyRow)');
+    FOR fixture IN SELECT * FROM (VALUES
+        ('z DESC,z ASC,a','Zza','?B,1A,0A,0B,0B'),
+        ('z,a DESC,z DESC','zAZ','0B,0B,0A,1A,?B'),
+        ('a,z DESC,z ASC','aZz','1A,0A,?B,0B,0B')
+    ) AS f(keys,directions,rows_text)
+    LOOP
+        FOREACH quant IN ARRAY ARRAY['','DISTINCT '] LOOP
+            FOREACH empty_input IN ARRAY ARRAY[false,true] LOOP
+                -- Anonymous input needs no optional feature.
+                q := format('MATCH (:%s) RETURN %s1 AS z,
+                    CASE WHEN TRUE THEN 1/1 ELSE NULL END AS a ORDER BY %s',
+                    CASE WHEN empty_input THEN 'Absent' ELSE 'SortRow' END,quant,fixture.keys);
+                ASSERT pg_temp.check_heading_flags(q,ARRAY[]::integer[])
+                    AND pg_temp.check_heading_flags(q,ARRAY[]::integer[],'sort_null_sites'),q;
+                ASSERT pg_temp.check_terminal_aliases(q,'decimal',fixture.directions),q;
+                ASSERT (SELECT count(*)=CASE WHEN empty_input THEN 0 WHEN quant='' THEN 2 ELSE 1 END
+                        AND count(*) FILTER (WHERE z=1 AND a=1)=count(*)
+                        FROM gql.request(q) t(z numeric,a numeric)),q;
+
+                -- Named MATCH controls. Check ordinality, including ties,
+                -- NULL placement and elimination of just the duplicate.
+                q := format('MATCH (n:%s) RETURN %s
+                    CASE WHEN n.mark IS NULL THEN NULL WHEN n.mark IS TRUE THEN TRUE ELSE FALSE END AS z,
+                    CASE WHEN n.tag IS TRUE THEN ''A'' ELSE ''B'' END AS a ORDER BY %s',
+                    CASE WHEN empty_input THEN 'Absent' ELSE 'KeyRow' END,quant,fixture.keys);
+                ASSERT pg_temp.check_terminal_aliases(q,'scalars',fixture.directions),q;
+                expected := CASE WHEN empty_input THEN NULL WHEN quant='' THEN fixture.rows_text
+                    ELSE replace(fixture.rows_text,'0B,0B','0B') END;
+                SELECT string_agg(coalesce(z::int::text,'?')||coalesce(a,'?'),',' ORDER BY seq) INTO actual
+                FROM ROWS FROM (gql.request(q) AS (z boolean,a text)) WITH ORDINALITY t(z,a,seq);
+                ASSERT actual IS NOT DISTINCT FROM expected,q;
+
+                -- Star sorts names. Swapped aliases instead keep the
+                -- explicit sequence and shadow both input bindings.
+                FOR projection IN VALUES ('z,a','references'),('*','star'),('z AS a,a AS z','swapped') LOOP
+                    q := format('MATCH (z:%s)-[a:SortEdge]->() RETURN %s%s ORDER BY %s',
+                        CASE WHEN empty_input THEN 'Absent' ELSE 'SortStart' END,
+                        quant,projection.column1,fixture.keys);
+                    ASSERT pg_temp.check_terminal_aliases(q,projection.column2,fixture.directions),q;
+                    IF projection.column2='star' THEN
+                        ASSERT (SELECT count(*)=CASE WHEN empty_input THEN 0 ELSE 1 END
+                            FROM gql.request(q) t(a gql.typed_edge_value,z gql.typed_node_value)),q;
+                    ELSE
+                        ASSERT (SELECT count(*)=CASE WHEN empty_input THEN 0 ELSE 1 END
+                            FROM gql.request(q) t(v gql.typed_node_value,w gql.typed_edge_value)),q;
+                    END IF;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $terminal_aliases$;
+ROLLBACK TO terminal_aliases;
+RELEASE terminal_aliases;
+
 -- §§16.17 SR 5 e), 20.21 SR 3 and 21.2 SR 67. Each input sort key
 -- must admit its signed primary before sorting any rows.
 DO $input_sort_signed_null$

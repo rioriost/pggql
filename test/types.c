@@ -8992,6 +8992,83 @@ pg_gql_test_sort_key_pair(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §§14.10 SR 4 and 16.17 SR 5. Compare each key expression with
+ * the public declaration independently of the SQL sort result. */
+PG_FUNCTION_INFO_V1(pg_gql_test_terminal_aliases);
+
+Datum
+pg_gql_test_terminal_aliases(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *layout = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	char	   *order = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	bool		scalars = !strcmp(layout, "scalars");
+	bool		swapped = !strcmp(layout, "swapped");
+	bool		star = !strcmp(layout, "star");
+	GqlGraphRef working;
+	GqlQuery   *query;
+	GqlQueryPlan *plan;
+	const List *keys;
+	const List *fields;
+	const GqlPageSites *site;
+	const GqlValueType *z;
+	const GqlValueType *a;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("sort_null_sites", false, GetSessionUserId());
+	query = parse_test_request(source);
+	plan = gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL);
+	VERIFY(plan && query->sites);
+	check_linear_sites(query);
+	keys = plan->projected_order ? plan->projected_order : query->result_page.order_by;
+	fields = query->sites->composite.output.preferred;
+	VERIFY(list_length(fields) == 2);
+	VERIFY(!strcmp(((GqlTypeField *) linitial(fields))->name, star || swapped ? "a" : "z"));
+	VERIFY(!strcmp(((GqlTypeField *) lsecond(fields))->name, star || swapped ? "z" : "a"));
+	/* Ordinary RETURN retains n for sorting but never publishes it. */
+	site = check_bound_page(&query->result_page, keys, scalars && !query->distinct ? 3 : 2, 0, false);
+	if (scalars)
+	{
+		z = checked_result_field(query, "z", GQL_TYPED_BOOL, true, -1);
+		a = checked_result_field(query, "a", GQL_TYPED_STRING, false, -1);
+	}
+	else if (!strcmp(layout, "decimal"))
+	{
+		z = checked_result_field(query, "z", GQL_TYPED_DEC, false, 0);
+		a = checked_result_field(query, "a", GQL_TYPED_DEC, true, 1000);
+	}
+	else
+	{
+		VERIFY(star || swapped || !strcmp(layout, "references"));
+		z = checked_result_field(query, "z", swapped ? GQL_TYPED_EDGE : GQL_TYPED_NODE, false, -1);
+		a = checked_result_field(query, "a", swapped ? GQL_TYPED_NODE : GQL_TYPED_EDGE, false, -1);
+	}
+	/* Uppercase means DESC. Only a repeated non-leading column
+	 * in the last fixture can be compacted away. */
+	VERIFY(strlen(order) == 3);
+	VERIFY(list_length(keys) == 3 || (!strcmp(order, "aZz") && list_length(keys) == 2));
+	for (int i = 0; i < list_length(keys); i++)
+	{
+		const GqlOrderKey *key = list_nth(keys, i);
+		bool		is_z = order[i] == 'z' || order[i] == 'Z';
+		const char *name = is_z ? "z" : "a";
+		const GqlValueType *field = is_z ? z : a;
+		const GqlValueType *type;
+
+		VERIFY(key->column == 1 || key->column == 2);
+		VERIFY(!strcmp(((GqlTypeField *) list_nth(fields, key->column - 1))->name, name));
+		VERIFY(key->descending == (order[i] == 'Z' || order[i] == 'A'));
+		VERIFY(key->nulls_first == key->descending);
+		VERIFY(key->expr && key->expr->variable && !strcmp(key->expr->variable, name));
+		type = gql_closed_field_type(site->key.record, name);
+		VERIFY(type && !gql_type_precedence(type, field));
+		type = gql_projection_site_type(key->expr, site->key.record, true);
+		VERIFY(type && !gql_type_precedence(type, field));
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_page_bindings);
 
 Datum
