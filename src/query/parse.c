@@ -11392,6 +11392,7 @@ typedef struct GqlCapturedPrimaryKey
 	int			extra_terms;
 	bool		grouped;
 	bool		requires_lazy;
+	bool		distinct_occurrence;
 } GqlCapturedPrimaryKey;
 
 typedef struct GqlCapturedTerm
@@ -11451,8 +11452,54 @@ scan_captured_leaf(GqlParser *parser, GqlCapturedPrimaryKey *key, bool *decimal)
 	return true;
 }
 
+/* Recognize the span only. The ordinary parser validates the target
+ * and emits its feature diagnostics separately for every written CAST. */
 static bool
-scan_captured_choice(GqlParser *parser, GqlCapturedPrimaryKey *key, int *terms)
+scan_captured_null_cast(GqlParser *parser, GqlCapturedPrimaryKey *key, int *terms)
+{
+	key->name.start = parser->start;
+	next_capture_token(parser);
+	if (parser->token != '(')
+		return false;
+	next_capture_token(parser);
+	if (!keyword(parser, "NULL"))
+		return false;
+	next_capture_token(parser);
+	if (!keyword(parser, "AS"))
+		return false;
+	next_capture_token(parser);
+	if (!name_token(parser))
+		return false;
+	next_capture_token(parser);
+	if (parser->token == '(')
+	{
+		next_capture_token(parser);
+		if (!foldable_decimal_digits(parser->token, parser->text))
+			return false;
+		next_capture_token(parser);
+		if (parser->token == ',')
+		{
+			next_capture_token(parser);
+			if (!foldable_decimal_digits(parser->token, parser->text))
+				return false;
+			next_capture_token(parser);
+		}
+		if (parser->token != ')')
+			return false;
+		next_capture_token(parser);
+	}
+	if (parser->token != ')')
+		return false;
+	key->name.bytes = parser->cursor - key->name.start;
+	key->distinct_occurrence = true;
+	key->extra_terms = 1;
+	*terms += 2;
+	next_capture_token(parser);
+	return parser->token != '.';
+}
+
+static bool
+scan_captured_choice(GqlParser *parser, GqlCapturedPrimaryKey *key, bool product, int *terms)
 {
 	int			arguments = 0;
 	bool		nullif = keyword(parser, "NULLIF");
@@ -11468,16 +11515,25 @@ scan_captured_choice(GqlParser *parser, GqlCapturedPrimaryKey *key, int *terms)
 		bool		decimal;
 
 		next_capture_token(parser);
-		if (nullif && keyword(parser, "NULL"))
+		if ((nullif || product) && keyword(parser, "NULL"))
 			next_capture_token(parser);
 		else if (!scan_captured_leaf(parser, &leaf, &decimal))
 			return false;
+		else if (product && decimal && parser->token == '/')
+		{
+			next_capture_token(parser);
+			if (!foldable_decimal_digits(parser->token, parser->text))
+				return false;
+			next_capture_token(parser);
+			key->extra_terms += 2;
+			*terms += 2;
+		}
 		arguments++;
 	} while (parser->token == ',' && (!nullif || arguments < 2));
 	if (arguments < 2 || parser->token != ')')
 		return false;
 	key->name.bytes = parser->cursor - key->name.start;
-	key->extra_terms = 2 * (arguments - 1);
+	key->extra_terms += 2 * (arguments - 1);
 	key->requires_lazy = true;
 	*terms += 2 * arguments - 1;
 	next_capture_token(parser);
@@ -11644,8 +11700,10 @@ scan_captured_primary(GqlParser *parser, GqlCapturedPrimaryKey *key,
 		(*terms)++;
 		next_capture_token(parser);
 	}
+	if (product && keyword(parser, "CAST"))
+		return scan_captured_null_cast(parser, key, terms);
 	if (computed && (keyword(parser, "COALESCE") || keyword(parser, "NULLIF")))
-		return scan_captured_choice(parser, key, terms);
+		return scan_captured_choice(parser, key, product, terms);
 	key->grouped = parser->token == '(';
 	if (key->grouped)
 	{
@@ -11704,9 +11762,6 @@ scan_captured_primary(GqlParser *parser, GqlCapturedPrimaryKey *key,
 			return false;
 		next_capture_token(parser);
 		key->requires_lazy |= key->extra_terms != 0 && !decimal;
-		/* Keep grouped literal division on its existing terminal-factor path. */
-		if (quotient && (parser->token == '*' || parser->token == '/'))
-			return false;
 	}
 	(*terms)++;
 	return parser->token != '.';
@@ -11722,7 +11777,8 @@ same_captured_term(const GqlCapturedTerm *a, const GqlCapturedTerm *b)
 		const GqlCapturedPrimaryKey *x = &a->primaries[i];
 		const GqlCapturedPrimaryKey *y = &b->primaries[i];
 
-		if (x->operator != y->operator || x->sign != y->sign ||
+		if (x->distinct_occurrence || y->distinct_occurrence ||
+			x->operator != y->operator || x->sign != y->sign ||
 			x->grouped_sign != y->grouped_sign || x->grouped != y->grouped ||
 			!same_capture_span(x->name, y->name) || !same_capture_span(x->property, y->property))
 			return false;

@@ -4687,6 +4687,84 @@ BEGIN
     END LOOP;
 END $numeric_sites$;
 
+-- §20.21 SR 1-3. Inspect the actual primary under each sign, the
+-- product and its public column even when the MATCH produces no row.
+CREATE FUNCTION pg_temp.product_factor(text,gql.parameter[],boolean,integer,text,text,integer) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_product_factor' LANGUAGE C STRICT;
+DO $product_factors$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('u',NULL::gql.property_scalar)::gql.parameter,
+        ROW('s',gql.pack_null_parameter('numeric',3))::gql.parameter,
+        ROW('i',gql.pack_null_parameter('int4'))::gql.parameter,
+        ROW('a',gql.pack_null_parameter('float8'))::gql.parameter];
+    prefix text;
+    wanted int;
+    item record;
+    n int;
+    first boolean;
+    e text;
+    q text;
+    pos int;
+    flags text[];
+    detail text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ORDER BY %s ','MATCH (:SliceEmpty) ORDER BY %s '] LOOP
+        wanted := CASE WHEN prefix='' THEN 1 WHEN prefix LIKE '%SliceRow%' THEN 2 ELSE 0 END;
+        FOREACH n IN ARRAY ARRAY[0,520] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('-NULL',1,'',''), ('+(NULL)',1,'',''), ('+(-NULL)',2,'',''),
+                ('NULL',0,'',''), ('(NULL)',0,'',''), ('-$u',1,'',''),
+                ('-$s',1,'DECIMAL(131075,3)','DECIMAL(132075,1003)'),
+                ('+$i',1,'INT32','DECIMAL(132072,1000)'), ('-$a',1,'FLOAT64','FLOAT64'),
+                ('NULLIF(1/1,1/1)',0,'DECIMAL(132072,1000)','DECIMAL(133072,2000)'),
+                ('CAST(NULL AS DECIMAL(6,3))',0,'DECIMAL(6,3)','DECIMAL(132075,1003)')
+            ) t(x,signs,primary_type,result_type) LOOP
+                FOREACH first IN ARRAY ARRAY[true,false] LOOP
+                    e := CASE WHEN first THEN item.x||'*(1/1)'||repeat('*1',n)
+                              ELSE '(1/1)'||repeat('*1',n)||'*'||item.x END;
+                    q := format(prefix,e)||'RETURN '||e||' AS v';
+                    flags := CASE WHEN item.x NOT LIKE 'CAST%' THEN ARRAY[]::text[]
+                              WHEN prefix='' THEN ARRAY['GA05','GV17','GV09']
+                              ELSE ARRAY['GA05','GV17','GV09','GA05','GV17','GV09'] END;
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags
+                       AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+                    ASSERT pg_temp.product_factor(q,args,first,item.signs,item.primary_type,item.result_type,n),q;
+                    IF item.result_type='FLOAT64' THEN
+                        ASSERT (SELECT count(*)=wanted AND count(v)=0 FROM gql.request(q,args)t(v float8)),q;
+                    ELSE
+                        ASSERT (SELECT count(*)=wanted AND count(v)=0 FROM gql.request(q,args)t(v numeric)),q;
+                    END IF;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    -- A grouped division is an independent primary. An ungrouped
+    -- division belongs to the term guarded by the NULL factor.
+    FOREACH n IN ARRAY ARRAY[0,520] LOOP
+        q := 'RETURN 1/0*(1/1)'||repeat('*1',n)||'*COALESCE(NULL,$s) AS v';
+        ASSERT (SELECT v IS NULL FROM gql.request(q,args)t(v numeric)),q;
+        q := 'RETURN 1*(1/0)'||repeat('*1',n)||'*$s AS v';
+        BEGIN
+            PERFORM FROM gql.request(q,args)t(v numeric);
+            RAISE EXCEPTION 'missed division in grouped primary';
+        EXCEPTION WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - division by zero',q;
+        END;
+        q := 'RETURN 1*(1/1)'||repeat('*1',n)||'*';
+        pos := length(q)+1;
+        e := 'CAST(NULL AS DECIMAL(6,3))';
+        q := q||e||'*'||e||' AS v';
+        SELECT array_agg(f||'@'||(p+off) ORDER BY p,ord) INTO flags
+          FROM unnest(ARRAY[pos,pos+length(e)+1]) p
+          CROSS JOIN (VALUES ('GA05',0,1),('GV17',13,2),('GV09',13,3)) z(f,off,ord);
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=flags
+           AND ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'ctx25'))=flags,q;
+    END LOOP;
+END $product_factors$;
+DROP FUNCTION pg_temp.product_factor(text,gql.parameter[],boolean,integer,text,text,integer);
+
 -- §20.21 SR 1 a and §21.2 SR 67. A declared approximate input
 -- determines the arithmetic result. Observe the separate NULL at
 -- the enclosing comparison, including both abbreviated comparisons.

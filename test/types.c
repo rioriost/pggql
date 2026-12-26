@@ -10957,6 +10957,90 @@ comparison_site_query(const char *graph, const char *source, ArrayType *argument
 	return query;
 }
 
+/* §20.21 SR 1–3. Neither the SQL carrier nor the product's declaration
+ * proves the type of a factor. Observe every sign and its actual primary
+ * independently in the input key and the projected expression. */
+PG_FUNCTION_INFO_V1(pg_gql_test_product_factor);
+
+Datum
+pg_gql_test_product_factor(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		first = PG_GETARG_BOOL(2);
+	int			signs = PG_GETARG_INT32(3);
+	char	   *expected = text_to_cstring(PG_GETARG_TEXT_PP(4));
+	char	   *product = text_to_cstring(PG_GETARG_TEXT_PP(5));
+	int			repeat = PG_GETARG_INT32(6);
+	GqlQuery   *q;
+	const GqlValueType *heading;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	q = comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(1));
+	VERIFY(list_length(q->projections) == 1 && list_length(q->input_page.order_by) <= 1);
+	heading = gql_closed_field_type(checked_return_row(q), "v");
+	VERIFY(heading && heading->nullable);
+	for (int i = 0; i <= list_length(q->input_page.order_by); i++)
+	{
+		const GqlOrderKey *key = i ? linitial(q->input_page.order_by) : NULL;
+		const GqlExpr *expr = key ? key->expr : linitial(q->projections);
+		const GqlValueType *row;
+		const GqlValueType *parent = NULL;
+		GqlScalarExpr *term;
+		GqlScalarExpr *factor;
+
+		VERIFY(!key || (key->sites && gql_unit_child_input(&key->sites->key)));
+		row = key ? key->sites->key.record : q->sites->return_row.record;
+		VERIFY(expr && expr->kind == GQL_EXPR_COMPOUND && expr->compound);
+		VERIFY(!gql_type_precedence(heading, gql_projection_site_type(expr, row, true)));
+		term = expr->compound;
+		VERIFY(term->kind == GQL_SCALAR_MULTIPLY && term->left && term->right);
+		if (*product)
+			numeric_site_type(term, product, true);
+		if (repeat)
+		{
+			/* In these fixtures the two distinct RHS entries are the
+			 * repeated unit and one other factor, in source order. */
+			const unsigned char *steps;
+
+			VERIFY(term->arithmetic_steps && term->captured_rhs_count == 2);
+			VERIFY(VARSIZE_ANY_EXHDR(term->arithmetic_steps) == (repeat + 1) * GQL_CAPTURED_ARITHMETIC_BYTES);
+			steps = (const unsigned char *) VARDATA_ANY(term->arithmetic_steps);
+			for (int j = 0; j <= repeat; j++, steps += GQL_CAPTURED_ARITHMETIC_BYTES)
+				VERIFY(steps[0] == GQL_SCALAR_MULTIPLY && steps[1] == (first ? j > 0 : j == repeat));
+			VERIFY(term->right->kind == GQL_SCALAR_ADD && term->right->left && term->right->right);
+			factor = first ? term->left : term->right->right;
+		}
+		else
+		{
+			VERIFY(!term->arithmetic_steps);
+			factor = first ? term->left : term->right;
+		}
+		for (int j = 0; j <= signs; j++)
+		{
+			GqlExpr		view = {.kind = GQL_EXPR_COMPOUND, .compound = factor};
+			const GqlValueType *actual;
+
+			VERIFY(factor);
+			actual = gql_projection_site_type(&view, row, true);
+			VERIFY(actual && actual->nullable && (!parent || !gql_type_precedence(parent, actual)));
+			if (*expected)
+				numeric_site_type(factor, expected, true);
+			if (j == signs)
+				break;
+			VERIFY((factor->kind == GQL_SCALAR_ADD || factor->kind == GQL_SCALAR_SUBTRACT) &&
+				   !factor->right && !factor->arithmetic_steps);
+			parent = actual;
+			factor = factor->left;
+		}
+		/* An empty expectation asks only for agreement with the
+		 * unresolved primary, never a numeric scale inferred from 0. */
+		if (!*expected)
+			VERIFY(untyped_null_literal(factor) && !factor->value.comparison_null_type);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §20.7 GR 2. Check the planner's declared result before a SQL caller
  * supplies a destination type, including when MATCH yields no row. */
 PG_FUNCTION_INFO_V1(pg_gql_test_bound_choice);

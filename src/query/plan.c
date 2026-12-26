@@ -6086,6 +6086,13 @@ expression_descriptor(const GqlScalarExpr *expr)
 		{
 			GqlValueType *input = expression_descriptor(primary);
 
+			/* SR 2 also applies while an untyped literal is unresolved.
+			 * The NUMERIC carrier used to implement a sign supplies no
+			 * declaration of its own. Keep the primary's marker until a
+			 * surrounding context supplies an actual numeric type. */
+			if (monadic_sign(expr) && untyped_null_literal(primary) &&
+				input->family == GQL_TYPED_NULL)
+				return input;
 			if (gql_is_numeric_family(input->family))
 				return input;
 		}
