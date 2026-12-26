@@ -12185,6 +12185,7 @@ compact_captured_concat(GqlParser *parser, GqlScalarExpr *left, int depth,
 	List	   *repeated_flags = NIL;
 	int			count = 0;
 	int			width = 0;
+	bool		case_suffix = false;
 	int			roster_width = 0;
 	int			first_scalar_terms = parser->nscalar_terms;
 	int			remaining = scalar_result_context(context) ?
@@ -12208,6 +12209,11 @@ compact_captured_concat(GqlParser *parser, GqlScalarExpr *left, int depth,
 			next.token == '.' || next.token == ':' || keyword(&next, "IS") ||
 			next.token == '+' || next.token == '-' || next.token == '*' || next.token == '/')
 		{
+			/* A CASE, including one inside a primary, stops this scan.
+			 * Its arms have independent budgets. Compact a repeated
+			 * prefix before it even if the prefix alone fits. Leave
+			 * the whole next operand to the ordinary parser. */
+			case_suffix = keyword(&next, "CASE");
 			list_free_deep(primary_flags);
 			if (next.text != NULL)
 				pfree(next.text);
@@ -12238,7 +12244,7 @@ compact_captured_concat(GqlParser *parser, GqlScalarExpr *left, int depth,
 		end = next;
 	} while (end.token == TOKEN_CONCAT);
 	*scanned = end.start;
-	if (width <= remaining || width == roster_width)
+	if ((!case_suffix && width <= remaining) || width == roster_width)
 	{
 		if (end.text != parser->text && end.text != NULL)
 			pfree(end.text);

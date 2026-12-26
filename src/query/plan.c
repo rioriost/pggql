@@ -12715,6 +12715,73 @@ same_scalar_steps(const bytea *a, const bytea *b)
 					  memcmp(VARDATA(a), VARDATA(b), VARSIZE(a) - VARHDRSZ) == 0);
 }
 
+/* Repeated source spans can use a different roster when only whitespace
+ * changes. Compare operands in reverse source order without expanding
+ * the captured sequence or crossing a parenthesized NULL guard. */
+typedef struct
+{
+	const GqlScalarExpr *expr;
+	const GqlScalarExpr **roster;
+	const unsigned char *steps;
+	int			remaining;
+} GqlConcatCursor;
+
+static const GqlScalarExpr *
+previous_concat_operand(GqlConcatCursor *cursor)
+{
+	const GqlScalarExpr *expr = cursor->expr;
+
+	if (!expr)
+		return NULL;
+	if (cursor->remaining == 0)
+	{
+		Assert(expr->kind == GQL_SCALAR_CONCAT);
+		if (!expr->concat_steps)
+		{
+			cursor->expr = expr->left;
+			return expr->right;
+		}
+		if (!cursor->roster)
+			cursor->roster = palloc(sizeof(*cursor->roster) * GQL_MAX_CAPTURED_PRIMARIES);
+		captured_concat_roster(expr, cursor->roster);
+		cursor->steps = (const unsigned char *) VARDATA(expr->concat_steps);
+		cursor->remaining = VARSIZE(expr->concat_steps) - VARHDRSZ;
+	}
+	if (--cursor->remaining == 0)
+		cursor->expr = expr->left;
+	return cursor->roster[cursor->steps[cursor->remaining]];
+}
+
+static bool
+equivalent_concat_inputs(const GqlScalarExpr *left, const GqlScalarExpr *right)
+{
+	GqlConcatCursor a = {.expr = left};
+	GqlConcatCursor b = {.expr = right};
+	bool		same = false;
+
+	for (;;)
+	{
+		bool		more_a;
+		bool		more_b;
+
+		CHECK_FOR_INTERRUPTS();
+		if (!equivalent_scalar_expr(previous_concat_operand(&a), previous_concat_operand(&b)))
+			break;
+		more_a = a.remaining || unparenthesized_concat(a.expr);
+		more_b = b.remaining || unparenthesized_concat(b.expr);
+		if (!more_a || !more_b)
+		{
+			same = more_a == more_b && equivalent_scalar_expr(a.expr, b.expr);
+			break;
+		}
+	}
+	if (a.roster)
+		pfree(a.roster);
+	if (b.roster)
+		pfree(b.roster);
+	return same;
+}
+
 static bool
 equivalent_scalar_expr(const GqlScalarExpr *left, const GqlScalarExpr *right)
 {
@@ -12733,15 +12800,16 @@ equivalent_scalar_expr(const GqlScalarExpr *left, const GqlScalarExpr *right)
 		left->arithmetic_op_sql != right->arithmetic_op_sql ||
 		left->arithmetic_program_sql != right->arithmetic_program_sql ||
 		left->captured_rhs_count != right->captured_rhs_count ||
-		left->concat_rhs_count != right->concat_rhs_count ||
 		left->captured_lazy_rhs != right->captured_lazy_rhs ||
 		left->coalesce_removed_null != right->coalesce_removed_null ||
 		left->coalesce_removed_unresolved_null != right->coalesce_removed_unresolved_null ||
 		left->continues_conditional != right->continues_conditional)
 		return false;
-	if (!same_scalar_steps(left->arithmetic_steps, right->arithmetic_steps) ||
-		!same_scalar_steps(left->concat_steps, right->concat_steps))
+	if (!same_scalar_steps(left->arithmetic_steps, right->arithmetic_steps))
 		return false;
+	if (left->concat_rhs_count != right->concat_rhs_count ||
+		!same_scalar_steps(left->concat_steps, right->concat_steps))
+		return left->kind == GQL_SCALAR_CONCAT && equivalent_concat_inputs(left, right);
 	if (left->kind == GQL_SCALAR_PROPERTY && !same_name(left->property_name, right->property_name))
 		return false;
 	if (left->request_semantics)

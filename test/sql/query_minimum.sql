@@ -3444,7 +3444,7 @@ ROLLBACK;
 -- property lookup. Neither the chosen row nor its JSONB fixes the type.
 BEGIN;
 CREATE FUNCTION pg_temp.computed_property_sites(text,text,text) RETURNS boolean
-AS '$libdir/pg_gql','pg_gql_test_computed_property_sites' LANGUAGE C STRICT;
+AS '$libdir/pg_gql','pg_gql_test_key_declaration' LANGUAGE C STRICT;
 DO $computed_property_sites$
 DECLARE
     graph_name text;
@@ -3530,6 +3530,127 @@ BEGIN
         END IF;
     END LOOP;
 END $common_value_sites$;
+ROLLBACK;
+
+-- §§4.8.1 and 20.23. Inspect the input and each intermediate
+-- declaration as well as the runtime result of the same expressions.
+BEGIN;
+CREATE FUNCTION pg_temp.check_string_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_string_sites' LANGUAGE C;
+CREATE FUNCTION pg_temp.string_declaration(text,text,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_key_declaration' LANGUAGE C STRICT;
+DO $string_sites$
+DECLARE
+    label text;
+    root text;
+    sample record;
+    q text;
+    bad text;
+    rows_wanted int;
+    width int;
+    prefix text;
+BEGIN
+    PERFORM gql.request('INSERT (:StrRow),(:StrRow)');
+    ASSERT pg_temp.check_string_sites();
+    FOREACH label IN ARRAY ARRAY['StrRow','StrAbsent'] LOOP
+        root := format('MATCH (:%s) ',label);
+        rows_wanted := CASE WHEN label='StrRow' THEN 2 ELSE 0 END;
+        FOR sample IN SELECT * FROM (VALUES
+            ($x$UPPER('a')$x$,'A',false),
+            ($x$LOWER(COALESCE('B',NULL))$x$,'b',true),
+            ($x$UPPER('a')||LOWER('B')$x$,'Ab',false),
+            ($x$COALESCE('A',NULL)||LOWER('B')$x$,'Ab',true),
+            ($x$UPPER('a')||COALESCE('b',NULL)$x$,'Ab',true),
+            ($x$NULLIF('A','A')||LOWER('B')$x$,NULL,true),
+            ($x$UPPER('a')||NULLIF('b','b')$x$,NULL,true),
+            ($x$UPPER('a')||COALESCE('',NULL)||LOWER('B')$x$,'Ab',true),
+            ($x$UPPER('a')||LOWER('B')||COALESCE('',NULL)$x$,'Ab',true),
+            ($x$CASE WHEN EXISTS { MATCH (:StrRow) RETURN TRUE AS v } THEN 'A' ELSE 'a' END ||
+                CASE WHEN EXISTS { MATCH (:StrAbsent) RETURN TRUE AS v } THEN 'B' ELSE 'b' END$x$,'Ab',false),
+            ($x$'A'||NULL||'b'$x$,NULL,true),
+            ($x$(NULL)||'b'$x$,NULL,true)
+        ) f(expr,wanted,nullable) LOOP
+            q := format('%sORDER BY %s RETURN %s AS v',root,sample.expr,sample.expr);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.string_declaration('ctx25',q,CASE WHEN sample.nullable THEN 'STRING' ELSE 'STRING NOT NULL' END),q;
+            ASSERT (SELECT count(*)=rows_wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM sample.wanted)=rows_wanted
+                    FROM gql.request(q) t(v text)),q;
+        END LOOP;
+        FOREACH bad IN ARRAY ARRAY['TRUE||''x''','''x''||5','''x''||TRUE||''y''','NULL||TRUE','1||NULL'] LOOP
+            BEGIN
+                PERFORM FROM gql.request(root||'ORDER BY '||bad||' RETURN TRUE AS v') t(v boolean);
+                RAISE EXCEPTION 'accepted invalid sort expression %',bad;
+            EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+            END;
+        END LOOP;
+
+        -- A repeated prefix can still fit on its own while leaving
+        -- too little space for a final CASE. Check both sides of 512.
+        FOREACH width IN ARRAY ARRAY[3,252,253,254,255,256] LOOP
+            prefix := $x$'x'$x$||repeat($x$||'鳥'$x$,width);
+            FOR sample IN SELECT * FROM (VALUES
+                ($x$CASE WHEN TRUE THEN '' ELSE NULL END$x$,'','STRING'),
+                ($x$CASE 1 WHEN 1 THEN '' ELSE 'y' END$x$,'','STRING NOT NULL'),
+                ($x$CASE WHEN FALSE THEN 'y' ELSE NULL END$x$,NULL,'STRING'),
+                ($x$(CASE WHEN TRUE THEN '' ELSE NULL END)$x$,'','STRING'),
+                ($x$CASE WHEN TRUE THEN NULLIF('','x') ELSE NULL END$x$,'','STRING'),
+                ($x$CASE WHEN TRUE THEN '' ELSE '' END||'y'$x$,'y','STRING NOT NULL'),
+                ($x$UPPER(CASE WHEN TRUE THEN 'a' ELSE NULL END)$x$,'A','STRING')
+            ) f(suffix,wanted,declared) LOOP
+                q := format('%sORDER BY %s||%s RETURN %s||%s AS v',root,prefix,sample.suffix,prefix,sample.suffix);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.string_declaration('ctx25',q,sample.declared),q;
+                ASSERT (SELECT count(*)=rows_wanted AND count(*) FILTER (
+                            WHERE v IS NOT DISTINCT FROM ('x'||repeat('鳥',width)||sample.wanted))=rows_wanted
+                        FROM gql.request(q) t(v text)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $string_sites$;
+
+-- GQ14 controls. Repeated spans before CASE can be stored once.
+-- DISTINCT still requires the same operands and NULL guard boundaries.
+DO $concat_order$
+DECLARE
+    sample record;
+    label text;
+    swapped boolean;
+    q text;
+    suffix text := $x$||CASE WHEN TRUE THEN 'Y' ELSE NULL END$x$;
+BEGIN
+    FOREACH label IN ARRAY ARRAY['StrRow','StrAbsent'] LOOP
+        FOREACH swapped IN ARRAY ARRAY[false,true] LOOP
+            FOR sample IN SELECT * FROM (VALUES
+                ($x$'X'||'a'||'b'||'a'$x$,$x$'X'||'a' ||'b'||'a'$x$,'XabaY'),
+                ($x$'X'||'a'||'b'||'a'||'a'$x$,$x$'X'||'a' ||'b'||'a'||'a'$x$,'XabaaY'),
+                ($x$'X'||COALESCE('a',NULL)||'b'||COALESCE('a',NULL)$x$,
+                 $x$'X'||COALESCE('a', NULL)||'b'||COALESCE('a',NULL)$x$,'XabaY'),
+                ($x$'X'||'a'||'b'||'a'$x$,$x$'X'||'a'||'a'||'b'$x$,NULL),
+                ($x$'X'||'a'||'b'||'a'$x$,$x$'X'||'a' ||'b'||'x'$x$,NULL),
+                ($x$'X'||'a'||'b'||'a'$x$,$x$('X'||'a')||'b'||'a'$x$,NULL),
+                ($x$'X'||'a'||'b'||'a'$x$,$x$'X'||'b'||'a'$x$,NULL)
+            ) f(a,b,wanted) LOOP
+                q := format('MATCH (:%s) RETURN DISTINCT %s AS v ORDER BY %s',label,
+                            (CASE WHEN swapped THEN sample.b ELSE sample.a END)||suffix,
+                            (CASE WHEN swapped THEN sample.a ELSE sample.b END)||suffix);
+                IF sample.wanted IS NOT NULL THEN
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GQ14']
+                        AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=ARRAY['GQ14'],q;
+                    ASSERT (SELECT count(*)=CASE WHEN label='StrRow' THEN 1 ELSE 0 END
+                                   AND count(*) FILTER (WHERE v=sample.wanted)=count(*)
+                            FROM gql.request(q) t(v text)),q;
+                ELSE
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(v text);
+                        RAISE EXCEPTION 'accepted a different DISTINCT key %',q;
+                    EXCEPTION WHEN SQLSTATE '0A000' THEN
+                        ASSERT SQLERRM='GQL ORDER BY keys must be projected with RETURN DISTINCT',q;
+                    END;
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $concat_order$;
 ROLLBACK;
 
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean

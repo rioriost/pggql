@@ -9616,10 +9616,10 @@ pg_gql_test_anonymous_sort_keys(PG_FUNCTION_ARGS)
 
 /* Compare each declaration to an independently parsed field. Merely
  * comparing the key and the public column misses a shared ANY fallback. */
-PG_FUNCTION_INFO_V1(pg_gql_test_computed_property_sites);
+PG_FUNCTION_INFO_V1(pg_gql_test_key_declaration);
 
 Datum
-pg_gql_test_computed_property_sites(PG_FUNCTION_ARGS)
+pg_gql_test_key_declaration(PG_FUNCTION_ARGS)
 {
 	char	   *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
@@ -10644,6 +10644,172 @@ pg_gql_test_common_value_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 			VERIFY(!gql_type_precedence(out, projected) && !gql_type_precedence(out, sort));
 		}
 	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §20.23. Re-query each operand of a short, uncompressed expression.
+ * The plan retains the scalar tree but fuses the unary grammar wrappers. */
+static GqlValueType *
+checked_string_operand(GqlScalarExpr *scalar, bool nullable)
+{
+	GqlExpr		expr = {.kind = GQL_EXPR_COMPOUND, .compound = scalar};
+	GqlValueType *type = gql_projection_site_type(&expr, NULL, false);
+	GqlSimpleDescriptor bounds;
+
+	VERIFY(type && type->family == GQL_TYPED_STRING && type->nullable == nullable);
+	VERIFY(gql_simple_descriptor(type, &bounds) && bounds.minimum == 0 && bounds.maximum == 131072);
+	return type;
+}
+
+static void
+check_character_primary(GqlStatementTypes *primary, GqlScalarExpr *scalar,
+						const GqlWorkingTypes *row, bool nullable, const char **previous)
+{
+	GqlStatementTypes child = {0};
+
+	VERIFY(scalar && scalar->kind != GQL_SCALAR_CONCAT);
+	gql_default_input(primary, &child);
+	VERIFY(gql_same_working_sites(&child.input, &primary->input));
+	if (scalar->kind == GQL_SCALAR_CASE)
+	{
+		const GqlExpr *test = scalar->left->reference;
+		const GqlQuery *probe;
+		const GqlWorkingTypes *observed;
+
+		VERIFY(test && test->kind == GQL_EXPR_EXISTS && test->exists_match);
+		probe = test->exists_match;
+		VERIFY(probe->sites && probe->procedure_start);
+		VERIFY(!*previous || probe->procedure_start > *previous);
+		*previous = probe->procedure_start;
+		observed = &probe->sites->linear.input;
+		VERIFY(gql_unit_child_input(observed));
+		VERIFY(!gql_type_precedence(observed->record, row->record));
+		checked_result_field(probe, "v", GQL_TYPED_BOOL, false, -1);
+	}
+	if (scalar->kind == GQL_SCALAR_UPPER || scalar->kind == GQL_SCALAR_LOWER)
+	{
+		GqlStatementTypes fold = {0};
+		GqlStatementTypes argument = {0};
+
+		/* §20.24 SR 2 sets the fold result to its argument type. */
+		gql_default_input(&child, &fold);
+		gql_default_input(&fold, &argument);
+		VERIFY(gql_same_working_sites(&argument.input, &child.input));
+		VERIFY(scalar->left);
+		argument.result = checked_string_operand(scalar->left, nullable);
+		fold.result = checked_string_operand(scalar, nullable);
+		VERIFY(!gql_type_precedence(fold.result, argument.result));
+		gql_default_output(&child, &fold, true);
+		VERIFY(child.result == fold.result && !child.output.record && !child.output.table);
+	}
+	else
+	{
+		VERIFY(scalar->kind == GQL_SCALAR_CASE || scalar->kind == GQL_SCALAR_COALESCE ||
+			   scalar->kind == GQL_SCALAR_NULLIF);
+		child.result = checked_string_operand(scalar, nullable);
+	}
+	/* §20.23 SR 2 constrains the primary without replacing its type. */
+	gql_default_output(primary, &child, true);
+	VERIFY(!primary->output.table && !primary->output.record && primary->result == child.result);
+}
+
+/* In a left fold the left child is another character expression,
+ * the right child is a primary. Only the outer unary wrapper inherits
+ * the result of a concatenation. SR 1 sets the concatenation itself. */
+static void
+check_character_chain(GqlStatementTypes *character, GqlScalarExpr *scalar,
+					  const GqlWorkingTypes *row, const bool *nullable, int n, const char **previous)
+{
+	GqlStatementTypes branch = {0};
+
+	VERIFY(scalar && !scalar->concat_steps && n > 0);
+	gql_default_input(character, &branch);
+	VERIFY(gql_same_working_sites(&character->input, &branch.input));
+	if (n == 1)
+		check_character_primary(&branch, scalar, row, nullable[0], previous);
+	else
+	{
+		GqlStatementTypes left = {0};
+		GqlStatementTypes right = {0};
+
+		VERIFY(scalar->kind == GQL_SCALAR_CONCAT);
+		gql_default_input(&branch, &left);
+		gql_default_input(&branch, &right);
+		VERIFY(gql_same_working_sites(&left.input, &branch.input));
+		VERIFY(gql_same_working_sites(&right.input, &branch.input));
+		check_character_chain(&left, scalar->left, row, nullable, n - 1, previous);
+		check_character_primary(&right, scalar->right, row, nullable[n - 1], previous);
+		branch.result = checked_string_operand(scalar, left.result->nullable || right.result->nullable);
+	}
+	gql_default_output(character, &branch, true);
+	VERIFY(!character->output.table && !character->output.record && character->result == branch.result);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_string_sites);
+
+Datum
+pg_gql_test_string_sites(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	static const struct
+	{
+		const char *expr;
+		int			count;
+		bool		nullable[3];
+	} cases[] = {
+		{"UPPER('a')", 1, {false}},
+		{"LOWER(COALESCE('B',NULL))", 1, {true}},
+		{"UPPER('a')||LOWER('B')", 2, {false, false}},
+		{"COALESCE('A',NULL)||LOWER('B')", 2, {true, false}},
+		{"UPPER('a')||COALESCE('b',NULL)", 2, {false, true}},
+		{"NULLIF('A','A')||LOWER('B')", 2, {true, false}},
+		{"UPPER('a')||NULLIF('b','b')", 2, {false, true}},
+		{"UPPER('a')||COALESCE('',NULL)||LOWER('B')", 3, {false, true, false}},
+		{"UPPER('a')||LOWER('B')||COALESCE('',NULL)", 3, {false, false, true}},
+		{"CASE WHEN EXISTS { MATCH (:StrRow) RETURN TRUE AS v } THEN 'A' ELSE 'a' END || "
+		 "CASE WHEN EXISTS { MATCH (:StrAbsent) RETURN TRUE AS v } THEN 'B' ELSE 'b' END", 2, {false, false}}
+	};
+	static const char *const roots[] = {"MATCH (:StrRow)", "MATCH (:StrAbsent)", "MATCH (n:StrRow)"};
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	for (int i = 0; i < lengthof(roots); i++)
+		for (int j = 0; j < lengthof(cases); j++)
+		{
+			char	   *source = psprintf("%s ORDER BY %s RETURN %s AS v", roots[i], cases[j].expr, cases[j].expr);
+			GqlQuery   *q = fixed_result_query("ctx25", source);
+			const GqlPageClause *page = &q->input_page;
+			const GqlPageSites *site;
+			const GqlExpr *key;
+			const GqlExpr *item;
+			GqlReturnItemSites projection;
+			const GqlValueType *field;
+			const char *previous = NULL;
+
+			VERIFY(list_length(page->order_by) == 1 && list_length(q->projections) == 1);
+			site = check_bound_page(page, page->order_by, i == 2, 0, false);
+			key = ((const GqlOrderKey *) linitial(page->order_by))->expr;
+			item = linitial(q->projections);
+			projection = gql_ungrouped_item(q->sites, item);
+			field = gql_closed_field_type(checked_return_row(q), "v");
+			VERIFY(projection.declared->ordered && !projection.declared->record->fields);
+			VERIFY(projection.declared->table == site->input.table && gql_unit_child_input(&site->key));
+			for (int k = 0; k < 2; k++)
+			{
+				const GqlExpr *expr = k ? item : key;
+				const GqlWorkingTypes *row = k ? projection.row : &site->key;
+				GqlStatementTypes string = {.input = k ? *projection.declared : site->key};
+				GqlStatementTypes character = {0};
+				const GqlValueType *actual = gql_projection_site_type(expr, row->record, true);
+
+				gql_default_input(&string, &character);
+				VERIFY(gql_same_working_sites(&string.input, &character.input));
+				check_character_chain(&character, expr->compound, row, cases[j].nullable, cases[j].count, &previous);
+				gql_default_output(&string, &character, true);
+				VERIFY(!string.output.record && !string.output.table && string.result == character.result);
+				VERIFY(field && actual && !gql_type_precedence(actual, string.result));
+				VERIFY(!gql_type_precedence(field, string.result));
+			}
+		}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
