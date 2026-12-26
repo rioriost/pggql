@@ -6323,7 +6323,7 @@ BEGIN
     END LOOP;
 END $extremum_sort_keys$;
 
-CREATE FUNCTION pg_temp.anonymous_sort_keys(text) RETURNS boolean
+CREATE FUNCTION pg_temp.anonymous_sort_keys(text,boolean,boolean) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_anonymous_sort_keys' LANGUAGE C STRICT;
 -- A minimum-profile direction control independent of named MATCH
 -- comparisons. The following MATCH need not retain the input order.
@@ -6334,16 +6334,25 @@ DECLARE
     second_key constant text := 'EXISTS { MATCH (:Watcher) RETURN TRUE AS v }';
     label text;
     between_sort text;
+    width int;
+    suffix text;
 BEGIN
     FOREACH label IN ARRAY ARRAY['SortOwner','SortEmpty'] LOOP
         -- A fresh MATCH resets the ordering even with the same empty heading.
         FOREACH between_sort IN ARRAY ARRAY['',' MATCH (:SortPad)'] LOOP
-            q := 'MATCH (:'||label||') ORDER BY '||first_key||' DESCENDING,'||second_key||between_sort||
-                 ' ORDER BY '||second_key||' DESC,'||first_key||' ASCENDING MATCH (:Watcher) RETURN TRUE AS v';
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
-            ASSERT pg_temp.anonymous_sort_keys(q),q;
-            ASSERT (SELECT count(*)=CASE WHEN label='SortOwner' THEN 3 ELSE 0 END AND count(*) FILTER (WHERE v)=count(*)
-                    FROM gql.request(q) t(v boolean)),q;
+            -- Each anonymous two-edge MATCH adds five positions.
+            -- Keep both sorts before the tail, at widths 128 and 129.
+            FOREACH width IN ARRAY ARRAY[0,128,129] LOOP
+                suffix := CASE WHEN width=0 THEN ' MATCH (:Watcher)' ELSE
+                    repeat(' MATCH (:SortPad)-[:SortF]->(:SortMid)-[:SortB]->(:SortPad)',25)||
+                    repeat(' MATCH (:Watcher)',width-126-(between_sort<>'')::int) END;
+                q := 'MATCH (:'||label||') ORDER BY '||first_key||' DESCENDING,'||second_key||between_sort||
+                     ' ORDER BY '||second_key||' DESC,'||first_key||' ASCENDING'||suffix||' RETURN TRUE AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.anonymous_sort_keys(q,width=129,between_sort<>''),q;
+                ASSERT (SELECT count(*)=CASE WHEN label='SortOwner' THEN 3 ELSE 0 END AND count(*) FILTER (WHERE v)=count(*)
+                        FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
         END LOOP;
     END LOOP;
 END $anonymous_sort_keys$;

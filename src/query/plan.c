@@ -15996,6 +15996,28 @@ resolve_deferred_sort_key(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *
 		bind_sort_reference_row(expr, key->sites->key.record);
 }
 
+/* §14.9 SR 4–6 and §16.17 SR 5. Derive the same operand inputs
+ * for a retained page and for a page reconstructed in scratch space. */
+static GqlPageSites
+page_operand_sites(const GqlStatementTypes *site, const GqlPageClause *page, GqlWorkingTypes *key)
+{
+	GqlPageInputs clauses = gql_page_inputs(site, page);
+	GqlPageSites sites = {.input = site->input};
+
+	if (clauses.order_by)
+	{
+		if (!key->record)
+			*key = amended_row_types(clauses.order_by);
+		sites.key = *key;
+		sites.order_result = clauses.order_by->table;
+	}
+	if (clauses.offset)
+		sites.offset_result = clauses.offset->table;
+	if (clauses.limit)
+		sites.limit_result = clauses.limit->table;
+	return sites;
+}
+
 /* Bind the source clauses before resolving their expressions. The
  * ORDER BY key sees the amended row, while OFFSET and LIMIT preserve
  * the incoming heading, even after a previous page changed its order.
@@ -16009,7 +16031,6 @@ bind_page_sites(GqlWorkingTypes input, const GqlPageClause *first, const GqlPage
 	for (const GqlPageClause *page = first; page != end; page = page->next)
 	{
 		GqlStatementTypes site;
-		GqlPageInputs clauses;
 		GqlPageSites *sites;
 		ListCell   *cell;
 
@@ -16019,15 +16040,10 @@ bind_page_sites(GqlWorkingTypes input, const GqlPageClause *first, const GqlPage
 		site = gql_page_site(&input, page, 0);
 		if (!gql_omitted_type(site.result))
 			elog(ERROR, "invalid GQL page statement site");
-		clauses = gql_page_inputs(&site, page);
-		sites = palloc0_object(GqlPageSites);
-		sites->input = site.input;
-		if (clauses.order_by)
+		sites = palloc_object(GqlPageSites);
+		*sites = page_operand_sites(&site, page, &key);
+		if (sites->order_result)
 		{
-			if (!key.record)
-				key = amended_row_types(clauses.order_by);
-			sites->key = key;
-			sites->order_result = clauses.order_by->table;
 			foreach(cell, page->order_by)
 				((GqlOrderKey *) lfirst(cell))->sites = sites;
 			if (bindings)
@@ -16036,16 +16052,10 @@ bind_page_sites(GqlWorkingTypes input, const GqlPageClause *first, const GqlPage
 				bindings->child_record_end = pattern_end;
 			}
 		}
-		if (clauses.offset)
-		{
-			sites->offset_result = clauses.offset->table;
+		if (sites->offset_result)
 			page->offset->sites = sites;
-		}
-		if (clauses.limit)
-		{
-			sites->limit_result = clauses.limit->table;
+		if (sites->limit_result)
 			page->limit->sites = sites;
-		}
 		input = site.output;
 	}
 }
@@ -16068,6 +16078,35 @@ read_page_input(const GqlQuery *query)
 	if (query->mutation != GQL_MUTATION_NONE || (query->select_input && !query->select_input->sites))
 		return (GqlWorkingTypes) {0};
 	return query->select_input ? select_source_types(query->select_input) : query->program_input;
+}
+
+/* A packed prefix is not kept on every key. Start at the unordered
+ * MATCH output, not gql_linear_prefix, which includes all its pages.
+ * Only preceding statements contribute to this page's input order.
+ * All reconstructed descriptors belong to the caller's context. */
+GqlPageSites
+gql_match_page_sites(const GqlQuery *query, const GqlMatchClause *clause, const GqlPageClause *target)
+{
+	GqlWorkingTypes input = read_page_input(query);
+	GqlWorkingTypes key = {0};
+
+	if (!input.record)
+		return (GqlPageSites) {0};
+	input = match_working_types(query, &input, clause->end);
+	for (const GqlPageClause *page = &clause->page_after; page; page = page->next)
+	{
+		GqlStatementTypes site;
+
+		if (!page->statements)
+			continue;
+		site = gql_page_site(&input, page, 0);
+		if (!gql_omitted_type(site.result))
+			elog(ERROR, "invalid GQL MATCH page result type");
+		if (page == target)
+			return page_operand_sites(&site, page, &key);
+		input = site.output;
+	}
+	elog(ERROR, "invalid GQL MATCH page boundary");
 }
 
 /* A MATCH page stops at the end of its own clause. Its keys cannot
@@ -18127,18 +18166,20 @@ bind_packed_sort_reference_types(const GqlQuery *query, const GqlMatchClause *cl
 				continue;
 			if (!row)
 			{
-				GqlWorkingTypes input = read_page_input(query);
-				GqlWorkingTypes visible;
+				GqlPageSites sites;
 				MemoryContext prior;
 
-				if (!input.record)
-					return;
 				scratch = AllocSetContextCreate(CurrentMemoryContext, "GQL sort prefix",
 											ALLOCSET_SMALL_SIZES);
 				prior = MemoryContextSwitchTo(scratch);
-				visible = gql_linear_prefix(query, &input, clause->end);
-				row = gql_amend_record_type(visible.record, visible.table->element);
+				sites = gql_match_page_sites(query, clause, page);
 				MemoryContextSwitchTo(prior);
+				row = sites.key.record;
+				if (!row)
+				{
+					MemoryContextDelete(scratch);
+					return;
+				}
 			}
 			bind_sort_reference_row(expr, row);
 		}

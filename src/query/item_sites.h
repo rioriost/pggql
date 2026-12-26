@@ -51,6 +51,9 @@ typedef struct GqlPageSites
 	const GqlValueType *limit_result;
 } GqlPageSites;
 
+extern GqlPageSites gql_match_page_sites(const GqlQuery *query, const GqlMatchClause *clause,
+										  const GqlPageClause *target);
+
 /* §14.11 SR 10 b), GR 3 b), §20.9 GR 5 b). An ungrouped item
  * has separate declaration, evaluation and operand contexts. Share
  * immutable descriptors without storing a copy per projected column.

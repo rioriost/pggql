@@ -9385,6 +9385,43 @@ pg_gql_test_reference_sort_keys(PG_FUNCTION_ARGS pg_attribute_unused())
 	PG_RETURN_BOOL(true);
 }
 
+/* §16.17 SR 5. Compare the reconstructed input with a retained
+ * site when available and check every key against its own page. */
+static GqlPageSites
+checked_match_order(const GqlQuery *query, const GqlMatchClause *clause,
+					const GqlPageClause *page, int columns, int fixed, bool ordered)
+{
+	GqlPageSites sites = gql_match_page_sites(query, clause, page);
+	ListCell   *cell;
+
+	VERIFY(sites.input.record && sites.input.table && sites.input.ordered == ordered);
+	VERIFY(list_length(sites.input.record->fields) == fixed);
+	VERIFY(list_length(sites.input.table->element->fields) == columns);
+	VERIFY(sites.order_result == sites.input.table);
+	VERIFY(sites.offset_result == (page->offset ? sites.input.table : NULL));
+	VERIFY(sites.limit_result == (page->limit ? sites.input.table : NULL));
+	VERIFY(gql_unit_child_input(&sites.key));
+	VERIFY(list_length(sites.key.record->fields) == columns + fixed);
+	if (!query->batched_fixed_match)
+	{
+		const GqlPageSites *saved = check_bound_page(page, page->order_by, columns, fixed, ordered);
+
+		VERIFY(!gql_type_precedence(sites.input.record, saved->input.record));
+		VERIFY(!gql_type_precedence(sites.input.table, saved->input.table));
+		VERIFY(!gql_type_precedence(sites.key.record, saved->key.record));
+	}
+	foreach(cell, page->order_by)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+		const GqlValueType *type = gql_projection_site_type(key->expr, sites.key.record, true);
+		const GqlValueType *stored = gql_projection_site_type(key->expr, NULL, false);
+
+		VERIFY((key->sites == NULL) == query->batched_fixed_match);
+		VERIFY(type && stored && !gql_type_precedence(type, stored));
+	}
+	return sites;
+}
+
 /* The packed input sort stores only the reference declaration. Use
  * the independently reconstructed clause prefix as the expected site. */
 PG_FUNCTION_INFO_V1(pg_gql_test_packed_reference_sort_keys);
@@ -9406,12 +9443,18 @@ pg_gql_test_packed_reference_sort_keys(PG_FUNCTION_ARGS)
 	for (int i = 0; i < query->nmatch_clauses; i++)
 	{
 		const GqlMatchClause *clause = &query->match_clauses[i];
-		const GqlValueType *row = NULL;
+		bool		ordered = false;
 
 		for (const GqlPageClause *page = &clause->page_after; page; page = page->next)
 		{
+			GqlPageSites sites;
 			ListCell   *cell;
 
+			if (!page->order_by)
+				continue;
+			sites = checked_match_order(query, clause, page, 16, 0, ordered);
+			ordered = true;
+			VERIFY(!gql_closed_field_type(sites.key.record, "m14"));
 			foreach(cell, page->order_by)
 			{
 				const GqlOrderKey *key = lfirst(cell);
@@ -9419,13 +9462,6 @@ pg_gql_test_packed_reference_sort_keys(PG_FUNCTION_ARGS)
 				const GqlValueType *bound;
 				uint32		family;
 
-				if (!row)
-				{
-					GqlWorkingTypes prefix = gql_linear_prefix(query, &query->sites->linear.input, clause->end);
-
-					row = gql_amend_record_type(prefix.record, prefix.table->element);
-					VERIFY(!gql_closed_field_type(row, "m14"));
-				}
 				VERIFY(clause->end < query->npatterns);
 				VERIFY((key->sites == NULL) == packed);
 				VERIFY(key->expr->kind == GQL_EXPR_GRAPH_ID && key->expr->type == gql_type_oid("graphid"));
@@ -9437,7 +9473,7 @@ pg_gql_test_packed_reference_sort_keys(PG_FUNCTION_ARGS)
 				}
 				VERIFY(!strcmp(key->expr->variable, "n") || !strcmp(key->expr->variable, "e"));
 				family = !strcmp(key->expr->variable, "n") ? GQL_TYPED_NODE : GQL_TYPED_EDGE;
-				bound = gql_closed_field_type(row, key->expr->variable);
+				bound = gql_closed_field_type(sites.key.record, key->expr->variable);
 				VERIFY(bound && bound->family == family && bound->nullable == nullable);
 				VERIFY(type == key->expr->sort_reference_type && !gql_type_precedence(type, bound));
 			}
@@ -9481,21 +9517,21 @@ pg_gql_test_conditional_sort_keys(PG_FUNCTION_ARGS)
 
 		for (const GqlPageClause *page = &clause->page_after; page; page = page->next)
 		{
+			GqlPageSites sites;
 			ListCell   *cell;
 
 			if (!page->order_by)
 				continue;
 			VERIFY(clause->end < query->npatterns && pages < 2);
 			VERIFY(list_length(page->order_by) == (pages == 0 ? 3 : 11));
-			if (!packed)
-				check_bound_page(page, page->order_by, 16, 0, pages != 0);
+			sites = checked_match_order(query, clause, page, 16, 0, pages != 0);
 			pages++;
 			foreach(cell, page->order_by)
 			{
 				const GqlOrderKey *key = lfirst(cell);
 				const GqlValueType *type = gql_projection_site_type(key->expr, NULL, false);
 
-				VERIFY((key->sites == NULL) == packed);
+				VERIFY((key->sites == NULL) == query->batched_fixed_match);
 				VERIFY(key->descending == (keys == 0 || keys == 4));
 				VERIFY(type->family == families[keys] && type->nullable == nulls[keys]);
 				if (keys >= 9)
@@ -9526,8 +9562,7 @@ pg_gql_test_conditional_sort_keys(PG_FUNCTION_ARGS)
 
 						VERIFY(field && field->family == GQL_TYPED_NODE && !field->nullable);
 					}
-					if (!packed)
-						VERIFY(!gql_type_precedence(row, key->sites->key.record));
+					VERIFY(!gql_type_precedence(row, sites.key.record));
 				}
 				keys++;
 			}
@@ -9541,7 +9576,7 @@ pg_gql_test_conditional_sort_keys(PG_FUNCTION_ARGS)
 /* A new MATCH starts an unordered table. Even the same EXISTS text
  * must see the amended record at its own clause boundary. */
 static void
-check_prefix_sort(const GqlPageClause *page, bool packed, bool second, bool correlated,
+check_prefix_sort(const GqlQuery *query, const GqlPageClause *page, bool second, bool correlated,
 				  bool first_optional, bool second_optional)
 {
 	const GqlWorkingTypes *child;
@@ -9566,13 +9601,15 @@ check_prefix_sort(const GqlPageClause *page, bool packed, bool second, bool corr
 	}
 	if (!second)
 		VERIFY(!gql_closed_field_type(row, "b") && !gql_closed_field_type(row, "f"));
-	if (!packed)
 	{
 		int			fixed = correlated ? 1 : 0;
-		const GqlPageSites *site = check_bound_page(page, page->order_by, columns - fixed, fixed, false);
+		GqlPageSites sites = page == &query->input_page ?
+			*check_bound_page(page, page->order_by, columns - fixed, fixed, false) :
+			checked_match_order(query, &query->match_clauses[second ? 2 : 1], page,
+								columns - fixed, fixed, false);
 
-		VERIFY((gql_closed_field_type(site->input.record, "p") != NULL) == correlated);
-		VERIFY(!gql_type_precedence(row, site->key.record));
+		VERIFY((gql_closed_field_type(sites.input.record, "p") != NULL) == correlated);
+		VERIFY(!gql_type_precedence(row, sites.key.record));
 	}
 	foreach(cell, page->order_by)
 	{
@@ -9580,7 +9617,7 @@ check_prefix_sort(const GqlPageClause *page, bool packed, bool second, bool corr
 		int			i = foreach_current_index(cell);
 		const GqlValueType *type;
 
-		VERIFY((key->sites == NULL) == packed);
+		VERIFY((key->sites == NULL) == query->batched_fixed_match);
 		VERIFY(key->descending == (i == 1 || i == 8));
 		/* Packed intermediate sorts retain the key declarations
 		 * independently of the scratch record used to resolve them. */
@@ -9616,10 +9653,10 @@ pg_gql_test_prefix_sort_keys(PG_FUNCTION_ARGS)
 	if (correlated)
 		query = checked_exists_child(query);
 	VERIFY(query->batched_fixed_match == packed && query->nmatch_clauses >= 3);
-	check_prefix_sort(&query->match_clauses[1].page_after, packed, false, correlated,
+	check_prefix_sort(query, &query->match_clauses[1].page_after, false, correlated,
 					  first_optional, second_optional);
-	check_prefix_sort(query->input_page.order_by ? &query->input_page : &query->match_clauses[2].page_after,
-					  packed, true, correlated, first_optional, second_optional);
+	check_prefix_sort(query, query->input_page.order_by ? &query->input_page : &query->match_clauses[2].page_after,
+					  true, correlated, first_optional, second_optional);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
@@ -9635,8 +9672,9 @@ pg_gql_test_anonymous_sort_keys(PG_FUNCTION_ARGS)
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	query = fixed_result_query("ctx25", text_to_cstring(PG_GETARG_TEXT_PP(0)));
-	VERIFY(query->nmatch_clauses == 2 || query->nmatch_clauses == 3);
-	separate = query->nmatch_clauses == 3;
+	VERIFY(query->nmatch_clauses >= 2 && query->batched_fixed_match == PG_GETARG_BOOL(1));
+	separate = PG_GETARG_BOOL(2);
+	VERIFY(!separate || query->nmatch_clauses >= 3);
 	page = &query->match_clauses[0].page_after;
 	for (int i = 0; i < 2; i++, page = page->next)
 	{
@@ -9648,7 +9686,7 @@ pg_gql_test_anonymous_sort_keys(PG_FUNCTION_ARGS)
 			page = &query->match_clauses[1].page_after;
 		}
 		VERIFY(page && list_length(page->order_by) == 2);
-		check_bound_page(page, page->order_by, 0, 0, i != 0 && !separate);
+		checked_match_order(query, &query->match_clauses[separate ? i : 0], page, 0, 0, i != 0 && !separate);
 		foreach(cell, page->order_by)
 		{
 			const GqlOrderKey *key = lfirst(cell);
