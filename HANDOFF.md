@@ -1,3 +1,65 @@
+<a id="p1-common-values"></a>
+## P1 整列キーと RETURN の宣言型（2026-12-26 JST）
+
+`3e28336` から `codex/p1-plan-470e17a` で継続。検証対象は `c978e5791b9515039968d513d21ce0694bb12ceb`
+（tree `e7d6b027c7cb30511f892fb00303805a588fc601`）。ローカル main は `470e17a`。
+**P1 は未達**。次は文書更新を含む作業ブランチ先端から [完了計画](docs/p1_plan_ja.md)の
+§20.23 に進む。P2 Lean と P3 Frama-C、タグ作成・公開は進めていない。
+
+### §14.10 SR4、§16.17 SR5 と §4.8.1
+
+- [終端キーの修正](HANDOFF.md#p1-terminal-aliases)を含む候補で `terminal_aliases` の 64 例を再実行した。
+  `ORDER BY z DESC,z ASC,a` では最初の z が優先され、同値なら a の昇順が効く。
+  `MATCH (z)-[a]->() RETURN *` で公開列は a,z、キーの列番号は 2,2,1、型は NODE、NODE、EDGE。
+  同じ見出しの `RETURN z AS a,a AS z` では EDGE、EDGE、NODE。
+  [両版の配布物](.local-work/p0/p1-c5-values/c978e57/extras.log)でも通常・DISTINCT・空入力を含む
+  48 例の実際の行順を照合。方向・列番号を誤らせた検査 3 例は失敗し、計算式との混在 4 例は通過。
+  GA04・GQ14 は追加対照。外側の固定名の扱い、短縮前の全出現については未確定で両規則は部分。
+- [回帰](test/sql/query_minimum.sql) `common_value_sites` は匿名・名前付き、必須・OPTIONAL、
+  一致・不一致の 6 問でキーと公開列を 32 組比較。値が同じ 1 でも尺度 0 と 1000、同じ x でも
+  NULL 不可と可を別々に検査した。ノードと辺は OPTIONAL の一致時も NULL 許容。
+  [型検査](test/types.c)ではキーに補正したレコードと実体単位表、RETURN 項目に元のレコードと
+  順序付き表を使った。計画から得た式の型に対し、中間の既定処理はテスト側で再現した。
+  [入出力の経路](.local-work/p0/p1-c5-values/c978e57/routes.log)は 10 組 20 方向を追加。
+  807 方向のうち標本 61、明示指定 27、要審査 719。§4.8.1 の 5 規則は部分判定を維持した。
+
+### §20.11 の追加対照
+
+- 閉鎖グラフで `(CASE WHEN TRUE THEN n ELSE n END).word` の宣言型が、
+  キーと公開列の両方で STRING(12) から ANY に失われていた。
+  [修正前](.local-work/p0/p1-c5-values/before/regression.diffs)は独立に指定した宣言型との比較で失敗。
+  [プランナ](src/query/plan.c)は同じ種類の全候補で一致する宣言型を保持し、SQL 側の JSONB は維持する。
+  `computed_property_sites` は各グラフで 7 式 × 3 入力を検査。一部だけにある属性は ANY のまま。
+  開放グラフは IV011。閉鎖グラフ GG02 の結果を最低適合の合格数に加えていない。
+- **未修正の GG02**。所有者が NULL で NOT NULL 属性を読む場合、§20.11 GR3(a)(ii) と Cor.1 の
+  22G03 に対し NULL が返る。[宣言型](.local-work/p0/p1-c5-values/c978e57/decl-18.txt)は NOT NULL。
+  [両版の追加対照](.local-work/p0/p1-c5-values/c978e57/other.log)で各 45 例中 18 例。
+  [修正前の PG18.7](.local-work/p0/p1-c5-values/prev_mat.txt)と結果は同じ。直接参照と計算式の双方にあり、
+  GG01 の IV011 は NULL 許容なのでこの条件に該当しない。
+- [次の文字列対照](.local-work/p0/p1-c5-values/strings.sql)は配布物 2 版で各 20 例。
+  匿名 MATCH の 16 例は両方の gql.flag で指摘なし。型付き NULL の 4 例は GA05。
+  4 構成での回帰登録と個別の規則判定はまだ行っていない。
+
+### 同一候補の検証
+
+[検証記録](.local-work/p0/p1-c5-values/c978e57/integrity.log)と
+[実行・台帳の入力指紋](.local-work/p0/p1-c5-values/c978e57/fingerprints)を照合。
+Git の 702 ファイルが一致したアーカイブを各構成で使用。Linux arm64、UTF-8、GC04・GG01。
+補正索引一致、静的検査 48 件通過。各構成で対象 SQL 9、単独 TAP 10、全 SQL 48、分離 23、
+全 TAP 6 ファイル 248 件、構成別 Unicode 試験が通過。skip・TODO なし。
+各版のログから台帳 3,651 行を再計算。`8e5a7d2` との差は 7 規則の試験参照と、うち 6 規則の根拠。
+適用範囲と判定に変更なし。両版の Debian パッケージと実行用ファイルも照合した。amd64 と Dockerfile のビルドは未検証。
+
+| PG18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分判定](.local-work/p0/p1-c5-values/c978e57/open.csv)は個別 123 件と包括要件 2 件。
+§24.2 のモデルは前提 57 件、意味論は前提 123 件が部分。`conformance_percent=null`。
+この Mac の Git 管理外の [証拠一覧](.local-work/p0/p1-c5-values/evidence.sha256) の SHA-256 は
+`ce03fd49cf2da721457eb95aa6cded58d91423cb046a6810a0297931fdf5c02e`。
+
 <a id="p1-sort-prefixes"></a>
 ## P1 MATCH を挟む ORDER BY（2026-12-26 JST）
 
