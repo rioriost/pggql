@@ -1,3 +1,73 @@
+<a id="p1-shared-signs"></a>
+## P1 単純 CASE で共有する NULL と符号の宣言型（2026-12-26 JST）
+
+`5a96960` から `codex/p1-plan-470e17a` で継続。ローカル main は `470e17a` のまま。
+検証対象は `fd259b65b0b5753d07d435df88618f4bd0fb9f0c`（tree `f6577fe495d57911666ad99e9009b223db3768f3`）。
+**P1 は未達**。再開時は文書を含む作業ブランチ先端から [完了計画](docs/p1_plan_ja.md) の §20.7 GR2 を進める。
+
+### §20.7 SR2（Cor.1）、§20.21 SR2・SR3 と §21.2 SR67
+
+- `CASE NULL WHEN = (-NULL) THEN TRUE WHEN 1e0 THEN TRUE ELSE FALSE END` は修正前後とも FALSE。
+  [修正前](.local-work/p0/p1-c23-shared/old/validate.log)は新しい型検査に失敗した。
+  [修正後](.local-work/p0/p1-c23-shared/new/validate.log)はセレクター、符号、子の NULL がいずれも
+  NULL 許容の FLOAT64。相手の宣言を文脈型として使うのは pggql の方針。
+- [プランナ](src/query/plan.c)は、比較ごとの展開に従い、カンマ区切りも含めて各 WHEN を調べる。
+  型なしの算術式が途中にあっても、他の宣言が一つの数値型に揃えば、裸のセレクターと
+  単項符号の各段にその型を記録する。BOOL、STRING しか供給できない場合や既定の ID085 しかない
+  場合は数値要件が成立せず `42000`。異なる宣言に数値の候補がある場合は共有の型を決めない。
+  二項演算 `NULL+NULL` の各入力に、比較相手の型を逆算して与えることも避けた。
+- [回帰](test/sql/query_minimum.sql)の `shared_when_signs` は単位行・2 行・空入力の各 63 例。
+  [観測関数](test/types.c)が同じ計画上のセレクターと比較相手を照合する。順序入替え、到達しない枝、
+  符号の各段、型付きパラメーター、型が未確定のままの対照、診断の詳細を検査。明示 CAST は GA05・GV07。
+
+### 配布用モジュールによる追加検査
+
+- [PG18.7 と 19.0 の各版で前候補と比較](.local-work/p0/p1-c23-shared/fd259b6/when.log)。
+  504 例中、符号付き 96 例と二項式を含む 48 例でセレクターに型を記録し、非数値 72 例を拒否。
+  残り 288 例は差なし。別の 2,160 例は受理 1,482、拒否 678。新しい拒否は無フラグ 288 と GA05 付き 96。
+  直接比較等 4,860 例、WHERE など 2,592 例、宣言型 384 例、
+  [算術・EXISTS 等 5,712 例](.local-work/p0/p1-c23-shared/fd259b6/extra.log)は差なし。
+- [終端 ORDER BY](.local-work/p0/p1-c23-shared/fd259b6/terminal.log)も各版で再確認。
+  行順 48 例、誤った列番号・方向が検出される対照 3 例、計算式 4 例。
+  [公開別名と星印の展開](HANDOFF.md#p1-terminal-aliases)の §14.10 SR4 と §16.17 SR5 は部分のまま。
+
+### 次の確認点は §20.7 GR2 の選択結果の変換
+
+- [両版の探索結果](.local-work/p0/p1-c23-shared/fd259b6/choice.log)は両形式の gql.flag で無フラグ。
+  [1,944 例](.local-work/p0/p1-c23-shared/choice-casts.sql)で単純 CASE・検索 CASE・COALESCE・NULLIF の
+  宣言型と NULL 許容性、行数、近似値または正確数の整数部と位取りを照合した。
+  [2,112 例](.local-work/p0/p1-c23-shared/limits.sql)では 2 の 53 乗近辺の binary64 表現、
+  最初の TRUE の結果が NULL の場合、選ばれない枝、空入力を確認した。正常 1,632、範囲外 416、ゼロ除算 64。
+  [234 例](.local-work/p0/p1-c23-shared/stretch.sql)では型付き NULL と正確数を使い、
+  COALESCE の先頭に裸の NULL を 520 個追加しても、値・位取り・診断が短い式と一致した。
+- 探索結果は合格に加えない。次は型付き引数の空入力で結果の宣言を直接確認し、GG01 のプロパティ、
+  ノード・辺参照を含めて最低適合の各経路と既存回帰の対応を調べる。明示 CAST 等の任意機能は分ける。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-c23-shared/fd259b6/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git 702 ファイルの内容とモード、補正済み ISO 索引が一致。静的検査 48 件が通過した。
+各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版で規則台帳 3,651 行を再計算した。
+[差分](.local-work/p0/p1-c23-shared/fd259b6/bookworm/delta.json)は §20.7 SR2、
+§20.21 SR2・SR3、§21.2 SR67 の試験参照と根拠。適用範囲・判定は不変。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分判定](.local-work/p0/p1-c23-shared/fd259b6/open.csv)は個別 123 件と包括要件 2 件。
+§24.2 の前提はモデルで合格 299・部分 57、意味論で合格 1,190・部分 123。`conformance_percent=null`。
+[入出力 807 方向](.local-work/p0/p1-c23-shared/fd259b6/routes.log)は標本 95、明示指定 27、要審査 685。
+両版の Debian パッケージと実行用モジュールの一致と起動を確認。amd64、Dockerfile ビルド、Lean、Frama-C は今回未検証。
+タグ作成・公開なし。証拠はこの Mac の Git 管理外。
+
+- アーカイブ `7cae24450eeb71d71d4114f0a79dd9e5e12ea42f0a503e8e2a9b0fe41b665e5a`
+- [実行入力](.local-work/p0/p1-c23-shared/fd259b6/fingerprints) `9a1cf286aae5772f00c0e20343347bcbb3cc7798da605fb4834e5bf61695277c`
+- 審査入力 `4d91a9e05823b7e5224cedf0240eb5187cf6d7808808f2063a69ab387bb386c6`
+- [証拠一覧](.local-work/p0/p1-c23-shared/evidence.sha256) `23c184b68c5856e846a7fc8d915626b692c4adf813624f5c8e45c52bcfee2145`
+
 <a id="p1-signed-comparisons"></a>
 ## P1 符号付き NULL の直接比較と型を供給しない結果枝（2026-12-26 JST）
 

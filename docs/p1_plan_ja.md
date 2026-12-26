@@ -35,6 +35,8 @@ COALESCE の検査を `64590ed` で、集約列と並ぶ結果式と EXISTS の�
 符号や積の内側に置いたときの位取りを修正した。
 [符号付き NULL の比較](../HANDOFF.md#p1-signed-comparisons)の `9cc03c4` で、直接比較の子の型と、
 比較の両側に型なしの結果枝しかない場合の診断を修正した。
+[共有セレクター](../HANDOFF.md#p1-shared-signs)の `fd259b6` で、単純 CASE の各 WHEN から
+数値型を得る処理と、非数値の比較相手しかないときの算術診断を修正した。
 
 ## 再開時に確認したこと
 
@@ -174,18 +176,21 @@ ID085 に照らし、入力自体の型と PostgreSQL の格納型を区別し�
 
 §20.7 SR1・SR2 と §5.3.2.4 D4 の[診断差](../HANDOFF.md#p1-arithmetic-exists)は
 `selector_choices` で、続く §14.11 の集約列との併用は `grouped_null_inputs` で検査した。
-複数の WHEN が型を供給する場合と、型を決定できない選択式の全経路は残る。
+続く `shared_when_signs` では、単位行・2 行・空入力で、順序を変えた WHEN とカンマ区切りを検査した。
+型を供給する複数の WHEN で宣言が異なる場合や、型を決定できない選択式の全経路は残る。
 
 §20.21 SR2 は [符号の回帰](../test/sql/query_minimum.sql)で、数値一次式、単項符号の各段、
 整列キー、公開列の型を照合した。無フラグの集約・型付きパラメーター・共有・反復と、
 開放プロパティの GA04 の対照を分けている。GR5 の格納限界と異なる位取りの統合は残る。
 
-**次は単純 CASE の共有セレクターで、数値の WHEN と符号付き NULL が混在する場合を調べる。**
-[両版の追加観測](../HANDOFF.md#p1-signed-comparisons)では、`CASE NULL WHEN = (-NULL) THEN TRUE
-WHEN 1e0 THEN TRUE ELSE FALSE END` のセレクターへの型の記録を確認できなかった。
-§20.7 SR2 と Cor.1 による各比較への展開、§21.2 SR67 の文脈、§20.21 SR2・SR3 を照合し、
-順序入替え・カンマ区切り・型付き NULL・非数値の比較相手を対照に、セレクター、実際の符号、
-子の型を同時に確認する。二項算術の `NULL+NULL` や異なる宣言型の統合は分けて扱う。
+**次は §20.7 GR2 の結果変換を最低適合の経路ごとに確認する。**
+[配布物での追加観測](../HANDOFF.md#p1-shared-signs)に従い、検索 CASE・単純 CASE・COALESCE・NULLIF で、
+最初に TRUE となった結果が NULL の場合、明示・暗黙の ELSE、選ばれない枝のエラーを区別する。
+`binary64_endpoints`、`numeric_conditional`、`coalesce_result_types` と `reference_choice_nullability`
+が検査する範囲を照合する。型付きパラメーター、GG01 のプロパティ、ノード・辺参照で、
+空入力時の宣言型と実行時の値・位取り・診断を別々に確認し、欠けた箇所を回帰に加える。
+GA05 の明示 CAST や任意の複合型・時間型は適用範囲を分けて記録する。
+
 [和と符号の計測](../HANDOFF.md#p1-signed-factors)の `1e0 + -NULL` は入力型が一意か未確定。
 比較用の注釈を算術の結果から逆算する根拠にはできない。
 
