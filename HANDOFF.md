@@ -1,3 +1,76 @@
+<a id="p1-packed-order-input"></a>
+## P1　連続する ORDER BY と次の MATCH の入力（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `bc92559` から継続。ローカル main は `470e17a`。
+検証候補は `18d6d5c7cf81dac9d013a0951239bc920ddfbf82`（tree `53872958516338e41748b4b8d10973d35916366a`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)は文書を含む作業ブランチの先端にある。
+[`048ec7e` からの判定差](.local-work/p0/p1-packed-order-input/18d6d5c/compare.log)は
+`870acb1` で確認した §14.11 GR4 のみ。今回の新規合格は 0 件。件数は各版ごとに示す。
+
+### C19・C5　§14.9 SR4～6・§16.17 SR5(c–e)
+
+- §14.3 SR3～5、§16.3 GR3・4・7 と §16.16 SR3 を照合。MATCH の直後は未整列表で、
+  同じ表を続けて整列するときは先の ORDER BY の出力が次の入力になる。途中に MATCH があれば
+  同じ列構成でも未整列に戻る。キーはその時点の列で補正したレコードと実体単位表を受け取る。
+  OPTIONAL MATCH による NULL 拡張後に n だけを必須のパターンで再指定しても e は NULL 許容のまま。
+  同順位の行順（US006）は仮定しない。
+- 多段の MATCH をまとめた場合、[プランナ](src/query/plan.c)が参照型の復元に用いていた
+  `gql_linear_prefix` はその MATCH に続く全ページを含み、最初の ORDER BY の手前でも
+  整列済みになっていた。従来そこから使っていたのは列情報のみで、返す行順の不具合は確認していない。
+  `gql_match_page_sites` は MATCH 直後から対象の手前までを進め、通常経路と共通の処理で
+  キーの入力を求める。同じ MATCH 内の参照型には一時レコードを共有し、解決後に解放する。
+- [型検査](test/types.c)は保持した入力と、必要時に復元する入力をそれぞれ規格からの期待と照合。
+  [回帰](test/sql/query_minimum.sql)で匿名の CASE と EXISTS を入れ替え、短い入力と
+  128・129 位置、連続と別 MATCH、3 行と 0 行を組み合わせた。PG18 の
+  [負の対照](.local-work/p0/p1-packed-order-input/mutated64/mutation.diff)で復元開始位置だけを
+  戻すと [ordered の検査が失敗](.local-work/p0/p1-packed-order-input/mutated64/reg64.log)した。
+  これは変異試験で、旧版の配布物単体が回帰に失敗したという意味ではない。
+- [実行結果](.local-work/p0/p1-packed-order-input/18d6d5c/prefix.log)で、後で定義する名前の
+  先行参照（42000）と実行時に到達したゼロ除算（22012）を区別した。幅 127～130 の
+  匿名パターン 640 例では成功 352、42000 が 192、22012 が 96。相関・NULL 拡張を含む
+  別の 1,440 例では成功 1,128、22012 が 312。任意機能の例は最低適合の合格数に含めない。
+- [別途の照合](.local-work/p0/p1-packed-order-input/18d6d5c/packed.log)で、直接参照・CASE・
+  COALESCE・NULLIF・MIN・MAX 等を組み合わせた 1,152 例の各 14 キーについて、
+  方向、宣言型、入力、行数とフラグを確認した。方向の省略・長短表記・コメント付き区切りの
+  [96 例](.local-work/p0/p1-packed-order-input/directions64.sql)も通過。旧版との長さ式の照合では
+  [検査式の位置](.local-work/p0/p1-packed-order-input/alias63.py)を各ソースで確認して行番号の差を除いた。
+- [終端の再検証](.local-work/p0/p1-packed-order-input/18d6d5c/terminal.log)は通常・DISTINCT、
+  空入力を含む `correlated_order` 1,152 例。公開別名の逆方向の再指定や `RETURN *` の展開後も、
+  短縮前の 136,320 指定について列番号、方向、宣言型と入力を確認した。方向、NULL 許容性、
+  フィールドを変えた負の対照は各 8 件を検出した。
+- §16.17 SR5 は式の書換え経路が残り部分判定。§14.10 SR4(c) の非 DISTINCT 相関時の固定名も保留。
+  次は §4.8.1 による方向指定とカンマの入力継承を審査する。方向を正しく解釈できることと、
+  列で補正する前の入力を継承することを区別する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-packed-order-input/18d6d5c/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+前回の[検証用コンテナの設定](.local-work/p0/p1-open-null-arithmetic/ee781df/tmpfs.diff)を継続し、
+`/tmp` に tmpfs を使い、メモリ上限を 12g にした。製品の設定に変更はない。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`08ba7ca` との差](.local-work/p0/p1-packed-order-input/18d6d5c/bookworm/delta.json)は
+§16.17 SR5 の判定根拠のみ。
+[追加試験 78 本](.local-work/p0/p1-packed-order-input/18d6d5c/verify-aux.log)のログと配布物の指紋も照合。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-packed-order-input/18d6d5c/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-packed-order-input/18d6d5c/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-packed-order-input/18d6d5c/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `2364a4684900011a429b925da0f6801defc41acdc888cc73e5ed4deb8a633aff`
+- 実行入力 `3e3c245ab02ba8429657c2d3773add1a0583ac048c22cd22b4fe314e59e25249`
+- 台帳入力 `38f80d8068273af5ab2c3ad639ee152af8f34e50676f9f843c57c43e014ba75d`
+- [証拠一覧](.local-work/p0/p1-packed-order-input/evidence.sha256) `ace1f560a56be95b3f00f2175760313e57046f16862b81a85ee404a7f96cc523`
+
+
 <a id="p1-fixed-record-order"></a>
 ## P1　相関した終端 ORDER BY の各指定への入力（2026-12-26 JST）
 
