@@ -2,11 +2,15 @@
 
 #include "postgres.h"
 
+#include <math.h>
+
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
 #include "nodes/bitmapset.h"
+#include "nodes/miscnodes.h"
 #include "utils/builtins.h"
+#include "utils/float.h"
 #include "utils/fmgrprotos.h"
 #include "utils/memutils.h"
 #include "utils/numeric.h"
@@ -18,6 +22,7 @@ PG_FUNCTION_INFO_V1(pg_gql_wide_exact_multiply);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_add);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_divide);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_to_numeric);
+PG_FUNCTION_INFO_V1(pg_gql_wide_exact_to_float8);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_compare);
 
 /* Private transient value: versioned header, sign, big-endian scale, decimal coefficient. */
@@ -555,6 +560,35 @@ pg_gql_wide_exact_to_numeric(PG_FUNCTION_ARGS)
 	pfree(text.data);
 	PG_FREE_IF_COPY(arg, 0);
 	PG_RETURN_DATUM(result);
+}
+
+/* §20.7 GR 2. Convert the full coefficient once, without first
+ * fitting the fractional part into a PostgreSQL numeric. As for
+ * implicit_binary64, accept finite rounded endpoints but reject a
+ * nonzero value rounded to zero. Keep the operand out of diagnostics. */
+Datum
+pg_gql_wide_exact_to_float8(PG_FUNCTION_ARGS)
+{
+	bytea	   *arg = PG_GETARG_BYTEA_PP(0);
+	WideExact	value = read_wide_exact(arg);
+	ErrorSaveContext error = {.type = T_ErrorSaveContext};
+	StringInfoData number;
+	float8		result;
+
+	initStringInfo(&number);
+	if (value.negative)
+		appendStringInfoChar(&number, '-');
+	appendBinaryStringInfo(&number, value.digits, value.length);
+	appendStringInfo(&number, "e-%u", value.scale);
+	result = float8in_internal(number.data, NULL, "double precision", number.data, (Node *) &error);
+	pfree(number.data);
+	if (error.error_occurred || !isfinite(result) || (result == 0 && value.digits[0] != '0'))
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("double precision out of range"),
+				 gql_status_detail(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)));
+	PG_FREE_IF_COPY(arg, 0);
+	PG_RETURN_FLOAT8(result);
 }
 
 Datum

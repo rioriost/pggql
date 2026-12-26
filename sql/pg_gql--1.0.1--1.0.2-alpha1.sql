@@ -26,6 +26,11 @@ RETURNS pg_catalog.numeric
 AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_to_numeric'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
+CREATE FUNCTION gql._wide_exact_to_float8(pg_catalog.bytea)
+RETURNS pg_catalog.float8
+AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_to_float8'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
 CREATE FUNCTION gql._wide_exact_compare(pg_catalog.bytea, pg_catalog.bytea)
 RETURNS pg_catalog.int4
 AS 'MODULE_PATHNAME', 'pg_gql_wide_exact_compare'

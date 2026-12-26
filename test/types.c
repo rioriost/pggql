@@ -10957,6 +10957,42 @@ comparison_site_query(const char *graph, const char *source, ArrayType *argument
 	return query;
 }
 
+/* §20.7 GR 2. Check the planner's declared result before a SQL caller
+ * supplies a destination type, including when MATCH yields no row. */
+PG_FUNCTION_INFO_V1(pg_gql_test_bound_choice);
+
+Datum
+pg_gql_test_bound_choice(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *expected = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	GqlQuery   *query;
+	const GqlValueType *field;
+	const GqlValueType *type;
+	GqlNumericDescriptor descriptor;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(1));
+	VERIFY(list_length(query->projections) == 1);
+	field = gql_closed_field_type(checked_return_row(query), "v");
+	type = gql_projection_site_type(linitial(query->projections), query->sites->return_row.record, true);
+	VERIFY(field && type && !gql_type_precedence(field, type));
+	if (!strcmp(expected, "NODE") || !strcmp(expected, "EDGE"))
+	{
+		VERIFY(field->family == (!strcmp(expected, "NODE") ? GQL_TYPED_NODE : GQL_TYPED_EDGE));
+		VERIFY(field->nullable == PG_GETARG_BOOL(3));
+	}
+	else
+	{
+		VERIFY(gql_numeric_descriptor(field, &descriptor));
+		if (strcmp(descriptor.preferred, expected) || descriptor.nullable != PG_GETARG_BOOL(3))
+			elog(ERROR, "unexpected choice descriptor %s (nullable %d) in %s",
+				 descriptor.preferred, descriptor.nullable, source);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* An empty expectation means that the comparison peers disagree.
  * No concrete type should have been attached to a bare NULL. */
 static void

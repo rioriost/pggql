@@ -30770,7 +30770,14 @@ wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source)
 			closed_exact_comparison_operand(expr->right, source) &&
 			wide_exact_comparison_available() &&
 			(wide_exact_value(expr->left, source) || wide_exact_value(expr->right, source));
-	if (expr->kind != GQL_SCALAR_CASE && expr->kind != GQL_SCALAR_COALESCE)
+	/* §20.7 SR 2 and GR 2. The selector is bound separately. Only
+	 * the result arms participate in the exact result conversion. */
+	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
+	{
+		if (expr->reference || !expr->right || expr->right->kind != GQL_SCALAR_CASE)
+			return false;
+	}
+	else if (expr->kind != GQL_SCALAR_CASE && expr->kind != GQL_SCALAR_COALESCE)
 		return false;
 	if (!gql_numeric_descriptor(expression_descriptor(expr), &result) ||
 		result.radix != 10 || result.scale <= GQL_MAX_EXACT_SCALE ||
@@ -30785,8 +30792,9 @@ wide_exact_choice(const GqlScalarExpr *expr, const GqlScalarSource *source)
 		if (!arm || untyped_null_literal(arm))
 			continue;
 		if (!gql_numeric_descriptor(expression_descriptor(arm), &input) ||
-			strcmp(input.preferred, result.preferred) != 0 ||
-			!wide_exact_value(arm, source))
+			input.radix != 10 || input.scale < 0 || input.scale > result.scale ||
+			(input.scale > GQL_MAX_EXACT_SCALE ? !wide_exact_value(arm, source) :
+			 !closed_exact_comparison_operand(arm, source)))
 		{
 			supported = false;
 			break;
@@ -30945,8 +30953,7 @@ wide_unit_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source)
 			return wide_exact_arithmetic(value, &input);
 		/* Do not admit SUM(choice) through the outer arithmetic callers. */
 		return compare && (compare->left == expr || compare->right == expr) &&
-			(value->kind == GQL_SCALAR_CASE || value->kind == GQL_SCALAR_COALESCE) &&
-			wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
+			is_choice(value) && wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
 	}
 	if (is_choice(value) || value->kind == GQL_SCALAR_NULLIF)
 		return wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
@@ -31035,12 +31042,23 @@ static void
 emit_wide_exact_choice_result(StringInfo sql, const GqlScalarExpr *expr,
 							  const GqlScalarSource *source, bool conditional, Oid type)
 {
+	GqlNumericDescriptor input;
+
 	Assert(type == BYTEAOID);
 	(void) type;
-	if (!expr)
+	if (!expr || untyped_null_literal(expr))
 		appendStringInfoString(sql, "NULL::pg_catalog.bytea");
-	else
+	else if (gql_numeric_descriptor(expression_descriptor(expr), &input) && input.scale > GQL_MAX_EXACT_SCALE)
 		emit_wide_exact_comparison_operand(sql, expr, source, conditional);
+	else
+	{
+		/* §22.19 SR 4 d). A narrower arm needs only zero padding.
+		 * Keep the common declared scale in the plan and retain all
+		 * representable fractional places at the SQL boundary. */
+		appendStringInfoString(sql, "gql._wide_exact_from_numeric(pg_catalog.round(");
+		emit_scalar_cast(sql, expr, source, conditional, NUMERICOID);
+		appendStringInfo(sql, ", %d))", GQL_MAX_EXACT_SCALE);
+	}
 }
 
 static void emit_open_conditional_result(StringInfo sql, const GqlScalarExpr *expr,
@@ -32460,6 +32478,21 @@ emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
 		emit_scalar_conditional(sql, expr, source, conditional, type);
 		return;
 	}
+	/* The implicit result conversion of a mixed numeric choice may
+	 * require more fractional places than a numeric can carry. */
+	if (type == FLOAT8OID && wide_exact_value(expr, source) && wide_exact_helpers_available())
+	{
+		Oid			arg = BYTEAOID;
+
+		if (owned_wide_exact_helper("_wide_exact_to_float8", 1, &arg, FLOAT8OID,
+									get_extension_oid("pg_gql", false)))
+		{
+			appendStringInfoString(sql, "gql._wide_exact_to_float8(");
+			emit_wide_exact_comparison_operand(sql, expr, source, conditional);
+			appendStringInfoChar(sql, ')');
+			return;
+		}
+	}
 	/* A declared FLOAT behind a JSONB field still needs extraction.
 	 * The fast path below emits an already-native float8 verbatim. */
 	if (type == FLOAT8OID && scalar_is_float(expr, source) &&
@@ -33405,7 +33438,8 @@ constructor_outputs(const GqlScalarExpr *expr, bool columns)
 
 static __attribute__((unused)) void
 emit_scalar_simple_case(StringInfo sql, const GqlScalarExpr *expr,
-						const GqlScalarSource *source, bool conditional, Oid type) // lgtm[cpp/unused-static-function]
+						const GqlScalarSource *source, bool conditional, Oid type,
+						bool private_exact) // lgtm[cpp/unused-static-function]
 {
 	GqlScalarSource selected = source != NULL ? *source : (GqlScalarSource) {0};
 
@@ -33444,7 +33478,10 @@ emit_scalar_simple_case(StringInfo sql, const GqlScalarExpr *expr,
 	selected.case_operand_family = comparison_operand_family(expr->left, source);
 	selected.case_operand_duration = duration_family(expr->left);
 	appendStringInfoString(sql, "(SELECT ");
-	emit_scalar_cast(sql, expr->right, &selected, conditional, type);
+	if (private_exact)
+		emit_scalar_conditional_body(sql, expr->right, &selected, conditional, type, true);
+	else
+		emit_scalar_cast(sql, expr->right, &selected, conditional, type);
 	if (expr->request_semantics && selected.case_operand_type == JSONBOID)
 	{
 		GqlScalarSource compared = source != NULL ? *source : (GqlScalarSource) {0};
@@ -37330,7 +37367,7 @@ emit_scalar_conditional_body(StringInfo sql, const GqlScalarExpr *expr,
 			appendStringInfoString(sql, " END)");
 			break;
 		case GQL_SCALAR_SIMPLE_CASE:
-			emit_scalar_simple_case(sql, expr, source, conditional, type);
+			emit_scalar_simple_case(sql, expr, source, conditional, type, private_exact);
 			return;
 		case GQL_SCALAR_COALESCE:
 		{

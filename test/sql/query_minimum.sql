@@ -4145,6 +4145,214 @@ END $shared_when_signs$;
 DROP FUNCTION pg_temp.shared_when(text,text,integer,integer);
 DROP FUNCTION pg_temp.shared_when(text,text,integer,integer,gql.parameter[]);
 
+-- §20.7 GR 2 and §22.19 SR 4 d). Inspect both the SQL-independent
+-- result descriptor and the selected value, including an empty MATCH.
+CREATE FUNCTION pg_temp.bound_choice(text,gql.parameter[],text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_bound_choice' LANGUAGE C STRICT;
+DO $bound_numeric_choice$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('i',gql.pack_property_scalar(7::integer))::gql.parameter,
+        ROW('x',gql.pack_exact_scalar(9007199254740993.2000))::gql.parameter,
+        ROW('u',gql.pack_null_parameter('numeric',4))::gql.parameter,
+        ROW('w',gql.pack_null_parameter('float8'))::gql.parameter,
+        ROW('z',gql.pack_property_scalar('-0'::float8))::gql.parameter];
+    prefix text;
+    wanted int;
+    item record;
+    q text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOR item IN SELECT * FROM (VALUES
+            ('CASE WHEN TRUE THEN $i ELSE $x END',4,false,7),
+            ('CASE 1 WHEN 2 THEN $x ELSE $i END',4,false,7),
+            ('CASE WHEN TRUE THEN $u WHEN TRUE THEN 1/0 ELSE $x END',1000,true,NULL),
+            ('CASE 1 WHEN 1 THEN $u WHEN 1 THEN $x END',4,true,NULL),
+            ('CASE WHEN UNKNOWN THEN $x END',4,true,NULL),
+            ('CASE 1 WHEN 2 THEN $x END',4,true,NULL),
+            ('COALESCE($u,$i)',4,true,7),
+            ('COALESCE($x,$u,1/0)',1000,true,9007199254740993.2),
+            ('COALESCE(NULLIF($i,$i),$x)',4,true,9007199254740993.2),
+            ('NULLIF($x,1/2)',4,true,9007199254740993.2),
+            ('NULLIF($x,$w)',4,true,9007199254740993.2)
+        ) AS t(expr,places,nullable,result) LOOP
+            q := prefix||'RETURN '||item.expr||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.bound_choice(q,args,format('DECIMAL(%s,%s)',131072+item.places,item.places),item.nullable),q;
+            ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM item.result
+                    AND (v IS NULL OR scale(v)=item.places))=wanted FROM gql.request(q,args) t(v numeric)),q;
+        END LOOP;
+        FOR item IN SELECT * FROM (VALUES
+            ('CASE WHEN TRUE THEN $x ELSE $z END',false,'4340000000000001'),
+            ('CASE 1 WHEN 2 THEN $w ELSE $x END',true,'4340000000000001'),
+            ('CASE 1 WHEN 1 THEN $w WHEN 1 THEN $x ELSE $z END',true,NULL),
+            ('COALESCE($z,$x)',false,'8000000000000000'),
+            ('COALESCE($u,$x,$w)',true,'4340000000000001'),
+            ('NULLIF($z,$x)',true,'8000000000000000')
+        ) AS t(expr,nullable,bits) LOOP
+            q := prefix||'RETURN '||item.expr||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT pg_temp.bound_choice(q,args,'FLOAT64',item.nullable),q;
+            ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE encode(float8send(v),'hex')
+                    IS NOT DISTINCT FROM item.bits)=wanted FROM gql.request(q,args) t(v float8)),q;
+        END LOOP;
+    END LOOP;
+END $bound_numeric_choice$;
+
+-- Exact results can feed another operation without fitting in an SQL
+-- numeric. Keep the chosen arm exact up to the actual destination.
+DO $wide_choice_conversion$
+DECLARE
+    args constant gql.parameter[] := ARRAY[ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    prefix text;
+    wanted int;
+    item record;
+    p text;
+    q text;
+    detail text;
+    choice text;
+    places int;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOREACH places IN ARRAY ARRAY[16000,17000,17383] LOOP
+            p := CASE WHEN places=17383 THEN '($x*(1/2))'
+                      ELSE '((1/3)'||repeat('*(1/3)',places/1000-1)||')' END;
+            FOR item IN SELECT * FROM (VALUES
+                ('(CASE 1 WHEN 1 THEN %1$s ELSE %1$s END)=%1$s',true),
+                ('(CASE 1 WHEN 1 THEN %1$s END)>0',true),
+                ('(CASE 1 WHEN 1 THEN %1$s WHEN 1 THEN 1/0 ELSE 0 END)>0',true),
+                ('(CASE 1 WHEN 2 THEN 1/0 ELSE %1$s END)>0',true),
+                ('(CASE WHEN FALSE THEN 1/0 ELSE %1$s END)>0',true),
+                ('(CASE WHEN TRUE THEN %1$s ELSE 0 END)>0',true),
+                ('(CASE 1 WHEN 1 THEN NULL WHEN 1 THEN %1$s END)>0',NULL),
+                ('COALESCE(%1$s,0)>0',true),
+                ('(CASE 1 WHEN 1 THEN %1$s ELSE 0 END)/%1$s=1',true),
+                ('(CASE 1 WHEN 1 THEN %1$s ELSE 0 END)-%1$s=0',true),
+                ('(CASE 1 WHEN 1 THEN %1$s ELSE 0 END) IS NULL',false),
+                ('COUNT(CASE 1 WHEN 1 THEN %1$s ELSE 0 END)=1',true),
+                ('MIN(CASE 1 WHEN 1 THEN %1$s ELSE 0 END)>0',true),
+                ('MAX(CASE 1 WHEN 1 THEN %1$s ELSE %1$s END)>0',true),
+                ('SUM(CASE 1 WHEN 1 THEN %1$s ELSE 0 END)>0',true),
+                -- A digit beyond the SQL scale limit can decide a binary64 tie.
+                ('(CASE WHEN TRUE THEN (9007199254740993+%1$s) ELSE 0e0 END)=9007199254740994e0',true),
+                ('(CASE 1 WHEN 1 THEN (9007199254740993-%1$s) ELSE 0e0 END)=9007199254740992e0',true),
+                ('COALESCE(0,%1$s)>0',false),
+                ('COALESCE(NULLIF(%1$s,%1$s),%1$s,0)>0',true),
+                ('(CASE 1 WHEN 2 THEN %1$s ELSE 1e0 END)=1e0',true)
+            ) AS t(expr,result) LOOP
+                q := prefix||'RETURN '||format(item.expr,p)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM item.result)=wanted
+                        FROM gql.request(q,args) t(v boolean)),q;
+            END LOOP;
+            FOREACH choice IN ARRAY ARRAY['CASE 1 WHEN 2 THEN %s ELSE 7 END',
+                                           'CASE WHEN TRUE THEN 7 ELSE %s END','COALESCE(7,%s)',
+                                           'COALESCE(NULLIF(7,%1$s),%1$s)'] LOOP
+                q := prefix||'RETURN '||format(choice,p)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.bound_choice(q,args,format('DECIMAL(%s,%s)',131072+places,places),true),q;
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER
+                        (WHERE v=7 AND scale(v)=least(places,16383))=wanted FROM gql.request(q,args) t(v numeric)),q;
+            END LOOP;
+            FOREACH choice IN ARRAY ARRAY['CASE 1 WHEN 1 THEN %s ELSE 1e0 END',
+                                          'CASE WHEN FALSE THEN 1e0 ELSE %s END','COALESCE(%s,1e0)'] LOOP
+                q := prefix||'RETURN '||format(choice,p)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.bound_choice(q,args,'FLOAT64',true),q;
+                BEGIN
+                    ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v=1::float8/
+                        CASE places WHEN 16000 THEN 43046721 ELSE 129140163 END)=wanted
+                            FROM gql.request(q,args) t(v float8)),q;
+                    ASSERT wanted=0 OR places<>17383,q;
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                    ASSERT places=17383 AND wanted>0 AND SQLERRM='double precision out of range'
+                        AND detail='Status: error: data exception - numeric value out of range',q;
+                END;
+            END LOOP;
+            q := prefix||'RETURN CASE 1 WHEN 1 THEN '||p||' ELSE 0 END AS v';
+            ASSERT pg_temp.bound_choice(q,args,format('DECIMAL(%s,%s)',131072+places,places),true),q;
+            BEGIN
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v>0 AND scale(v)=16000)=wanted
+                        FROM gql.request(q,args) t(v numeric)),q;
+                ASSERT wanted=0 OR places=16000,q;
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT places>16000 AND wanted>0 AND SQLERRM='GQL exact arithmetic exceeds the supported result precision'
+                    AND detail='Status: error: data exception - numeric value out of range',q;
+            END;
+        END LOOP;
+    END LOOP;
+END $wide_choice_conversion$;
+
+-- §20.7 GR 2. Equal local IDs do not make references to two graphs
+-- interchangeable. Check the declared family even when no row survives.
+DO $bound_reference_choice$
+DECLARE
+    kind text;
+    carrier regtype;
+    a gql.property_scalar;
+    b gql.property_scalar;
+    args gql.parameter[];
+    prefix text;
+    wanted int;
+    item record;
+    q text;
+    expected bytea;
+    matched boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH ref_choice_a ANY CREATE GRAPH ref_choice_b ANY');
+    PERFORM gql.request('USE ref_choice_a INSERT (:Src)-[:Link]->(:Dst)');
+    PERFORM gql.request('USE ref_choice_b INSERT (:Src)-[:Link]->(:Dst)');
+    ASSERT (SELECT l.id OPERATOR(gql.=) r.id FROM ref_choice_a.nodes l,ref_choice_b.nodes r
+            WHERE 'Src'=ANY(l.labels) AND 'Src'=ANY(r.labels));
+    ASSERT (SELECT l.id OPERATOR(gql.=) r.id FROM ref_choice_a.edges l,ref_choice_b.edges r);
+    FOREACH kind IN ARRAY ARRAY['node','edge'] LOOP
+        carrier := format('gql.%s_reference',kind)::regtype;
+        IF kind='node' THEN
+            SELECT gql.pack_node_reference('ref_choice_a',id) INTO STRICT a FROM ref_choice_a.nodes WHERE 'Src'=ANY(labels);
+            SELECT gql.pack_node_reference('ref_choice_b',id) INTO STRICT b FROM ref_choice_b.nodes WHERE 'Src'=ANY(labels);
+        ELSE
+            SELECT gql.pack_edge_reference('ref_choice_a',id) INTO STRICT a FROM ref_choice_a.edges;
+            SELECT gql.pack_edge_reference('ref_choice_b',id) INTO STRICT b FROM ref_choice_b.edges;
+        END IF;
+        ASSERT gql.property_scalar_send(a)<>gql.property_scalar_send(b);
+        args := ARRAY[ROW('a',a)::gql.parameter,ROW('b',b)::gql.parameter,
+                      ROW('c',gql.pack_null_parameter(carrier))::gql.parameter];
+        FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+            wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+            FOR item IN SELECT * FROM (VALUES
+                ('CASE WHEN TRUE THEN $a WHEN 1/0=1 THEN $b ELSE $b END',false,a),
+                ('CASE WHEN TRUE THEN $c WHEN TRUE THEN $a ELSE $b END',true,NULL),
+                ('CASE WHEN UNKNOWN THEN $a ELSE $b END',false,b),
+                ('CASE WHEN FALSE THEN $a END',true,NULL),
+                ('CASE $a WHEN $b THEN $a ELSE $b END',false,b),
+                ('CASE $a WHEN $a THEN NULL WHEN $a THEN $b ELSE $a END',true,NULL),
+                ('CASE $c WHEN $a THEN $b END',true,NULL),
+                ('CASE 1 WHEN 1 THEN $b WHEN = (1/0) THEN $a END',true,b),
+                ('COALESCE($c,$b,$a)',true,b),
+                ('COALESCE($a,$b)',false,a),
+                ('NULLIF($a,$b)',true,a),
+                ('COALESCE(NULLIF($a,$a),$b)',true,b)
+            ) AS t(expr,nullable,result) LOOP
+                q := prefix||'RETURN '||item.expr||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.bound_choice(q,args,upper(kind),item.nullable),q;
+                expected := gql.property_scalar_send(item.result);
+                EXECUTE format('SELECT count(*)=$3 AND count(*) FILTER
+                    (WHERE gql.property_scalar_send(v) IS NOT DISTINCT FROM $4)=$3
+                    FROM gql.request($1,$2) t(v %s)',carrier)
+                    INTO STRICT matched USING q,args,wanted,expected;
+                ASSERT matched,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('DROP GRAPH ref_choice_a DROP GRAPH ref_choice_b');
+END $bound_reference_choice$;
+DROP FUNCTION pg_temp.bound_choice(text,gql.parameter[],text,boolean);
+
 -- §20.21 SR 1–3. Result precision and scale cannot choose an operand
 -- type for a pair of NULLs. Inspect the whole expression at each site.
 CREATE FUNCTION pg_temp.dyadic_replay(text,boolean) RETURNS boolean

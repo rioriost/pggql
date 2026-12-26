@@ -57,6 +57,8 @@ my $wide_requests = q{
         expected numeric;
         details text;
     BEGIN
+        ASSERT (SELECT v=1::float8/129140163 FROM gql.request(
+            'RETURN CASE 1 WHEN 1 THEN '||product||' ELSE 0e0 END AS v') AS t(v float8));
         ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MIN('||product||')>0 AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MAX('||product||')='||product||' AS v') AS t(v boolean));
         ASSERT (SELECT v FROM gql.request('MATCH (:UpgradeUnit) RETURN MIN(DISTINCT '||product||')>0 AS v') AS t(v boolean));
@@ -235,6 +237,34 @@ is($node->safe_psql('postgres', q{
         PERFORM pg_temp.check_extrema_choices(ARRAY['00000','00000','00000','00000']);
     END $$;
     SELECT pg_temp.old_extrema_status();
+    DO $$
+    DECLARE
+        signature constant text := 'gql._wide_exact_to_float8(bytea)';
+        definition text := pg_get_functiondef(signature::regprocedure);
+        p constant text := '((1/3)'||repeat('*(1/3)',16)||')';
+        q constant text := 'RETURN CASE 1 WHEN 1 THEN '||p||' ELSE 0e0 END AS v';
+    BEGIN
+        ASSERT (SELECT v=1::float8/129140163 FROM gql.request(q) t(v float8));
+        EXECUTE 'ALTER EXTENSION pg_gql DROP FUNCTION '||signature;
+        EXECUTE 'DROP FUNCTION '||signature;
+        FOR i IN 1..2 LOOP
+            IF i=2 THEN
+                EXECUTE 'CREATE FUNCTION '||signature||' RETURNS float8 LANGUAGE sql AS ''SELECT 1::float8''';
+            END IF;
+            BEGIN
+                PERFORM FROM gql.request(q) t(v float8);
+                RAISE EXCEPTION 'used an unavailable wide result conversion';
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                ASSERT SQLERRM='GQL exact arithmetic exceeds the supported result precision';
+            END;
+            ASSERT (SELECT v FROM gql.request('RETURN (CASE 1 WHEN 1 THEN '||p||
+                    ' ELSE 0 END)>0 AS v') t(v boolean));
+        END LOOP;
+        EXECUTE 'DROP FUNCTION '||signature;
+        EXECUTE definition;
+        EXECUTE 'ALTER EXTENSION pg_gql ADD FUNCTION '||signature;
+        ASSERT (SELECT v=1::float8/129140163 FROM gql.request(q) t(v float8));
+    END $$;
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     DROP FUNCTION gql._wide_exact_compare(bytea,bytea);
     DO $$ BEGIN
