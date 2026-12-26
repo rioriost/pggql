@@ -1,3 +1,83 @@
+<a id="p1-nested-arithmetic"></a>
+## P1 算術を含む CASE の宣言型と GV67（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `b957552` から継続。ローカル main は `470e17a`。
+検証候補は `10e26454c393659c563fe5f96a95760ad29a1a91`（tree `67a6c5ef7e7598d14464bc2107e1741e7fe37492`）。
+**P1 は未達**。再開時は文書更新を含む作業ブランチの先端から [完了計画](docs/p1_plan_ja.md)を参照。
+例数は各版ごとで、重複する調査を合算しない。
+
+### C23・C25・C30　§20.7 SR5、§20.21 SR1–2、§22.18 SR2
+
+- [診断](src/query/parse.c)と[プランナ](src/query/plan.c)で算術結果の宣言を照合。
+  `1+NULL` の結果を pggql は尺度 0、`1/NULL` は ID067 の尺度 1000 として受理する。
+  診断ではこの結果を使う。比較の文脈型や算術の入力自体を決定する条件は変えていない。
+  §21.2 SR67 の一般則は部分判定。符号、選択式、圧縮した演算列も検査する。
+- 開放プロパティの算術を入れ子にすると、開いた ANY によって他の枝の正確数型まで失われた。
+  単独射影と同じ数値候補を使い、§22.18 SR7–9 に沿って正規化した子の型を比較する。
+  `COALESCE(n.x,n.x+0)` は IV011 に戻り、`COALESCE(n.x,n.x/1)` は尺度 1000 を追加する。
+  いずれも `COALESCE(n.x,1)` とは異なるので、外側の CASE で GV65 と GV67 が必要。
+  IV011 と GV67 の例は動的な型の対照。任意機能の実績を必須規則の合格に加算しない。
+- [回帰](test/sql/query_minimum.sql) `property_arithmetic_choices` は単純・検索 CASE で
+  28 式を実体行、NULL 補完、空入力の各条件で検査。初期グラフなし、閉鎖グラフ、
+  旧 JSONB 形式と照合。別に算術だけが動的な 6 例で BOOL・STRING の混入を検出する。
+  [型観測](test/types.c)で一つの共用型の中にある二つの尺度を個別に検査する。
+- 途中の PG18 試作で [商の診断](.local-work/p0/p1-nested-arithmetic/trial58d/focus.log)と
+  [符号付き選択式](.local-work/p0/p1-nested-arithmetic/trial58e/focus.log)が失敗した。
+  動的な商と NULL または同じ型の商の組合せは GV65 のみ。異なる動的型なら GV67 も必要。
+  `signed_open_choices` では符号の前後、入力 ORDER BY と公開列で、尺度 1000 と 2000、
+  または 1000 と 16383 が FLOAT64 とともに残ることを確認。値と宣言を別々に検査した。
+- [配布物での比較](.local-work/p0/p1-nested-arithmetic/10e2645/extra-check.log)では
+  旧候補の両版で再現した 4 本が新候補で通過。前回の 768 例中、外側の GV67 の差 264 例を解消し、
+  内側と外側の宣言・診断位置を全件照合。尺度 0 と 1000 の共存は 48 例。
+  [順序を変えた 378 例](.local-work/p0/p1-nested-arithmetic/10e2645/next.log)でも混合 36 例を確認。
+  長式と入れ子は受理 468 例で一致。54000 の 12 例は型の成功例に含めない。
+  [終端 ORDER BY](.local-work/p0/p1-nested-arithmetic/10e2645/check-tail.log)の通常・DISTINCT・
+  空入力 64 例、末尾 12 例と方向違い 6 例も再確認。§14.10 SR4、§16.17 SR5 は部分のまま。
+
+### 次は C25・C27　正確数の算術と比較の文脈
+
+- [単位表、匿名 MATCH、空入力](.local-work/p0/p1-nested-arithmetic/10e2645/minimal.log)を使い
+  336 例を旧・新両版で照合。初回の min58 は単位表にも入力キーを要求したため除外し、
+  [plain58](.local-work/p0/p1-nested-arithmetic/plain58.sql)は単位表の公開型を独立に検査。
+  `1+NULL` 等の正確数 144 例は公開型があっても、`NULL = (1+NULL)` の左辺に型記録なし。
+  FLOAT64 の 168 例と型付きの正確数 24 例は記録あり。
+- [比較の両順、単純 CASE、NULLIF の両順](.local-work/p0/p1-nested-arithmetic/cmp58.sql)では
+  各形式で同じ内訳。全 1,680 例中、両 API で機能フラグなしが 1,440 例。
+  記録のない 720 例は旧候補でも同じ。§20.21 SR1–3、§21.2 SR67、§22.13 と
+  `approximate_context` の `NULL=(NULLIF(NULL,1e0)+1)` を照合する。
+  演算結果が外側の比較に型を与える条件と、内側の未型付け NULL に尺度を決められる条件を分ける。
+- 別に [プロパティを直接使う 720 例](.local-work/p0/p1-nested-arithmetic/num58.sql)は 672 例を受理。
+  初回の dyn58 の FLOAT 基底名を訂正して照合。裸・括弧付き NULL、NULLIF、COALESCE だけを
+  `n.x` と演算すると内側 240 例、外側 150 例で GV67 と型の関係が要調査。両者は重複する。
+  `CASE WHEN TRUE THEN NULL END` を含む 48 例は 42601。GF01 や CAST の追加対照も残る。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-nested-arithmetic/10e2645/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`a7c336e` との差](.local-work/p0/p1-nested-arithmetic/10e2645/bookworm/delta.json)は
+§20.7 SR5、§20.21 SR1・SR2、§22.18 SR2 の根拠と試験参照のみ。
+[追加試験 40 本](.local-work/p0/p1-nested-arithmetic/10e2645/verify-aux.log)のログと配布物の指紋も照合。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-nested-arithmetic/10e2645/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-nested-arithmetic/10e2645/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-nested-arithmetic/10e2645/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `f46961a8ee5854f03c58d82f602d31df05711471ff95335a25b4b461ff361e00`
+- 実行入力 `73753a454809054d191a12173cd415cb83410f0567613328f82fe8e051c23648`
+- 台帳入力 `b35bc4d9786500e73c947fadc7eeeda3df67f9533519ffaaa661c7b16a0c5eb9`
+- [証拠一覧](.local-work/p0/p1-nested-arithmetic/evidence.sha256) `8cba8ba8ece15c9d8bb46628db23649ed41cea16691b686dd857228bc3b7b54a`
+
+
 <a id="p1-extremum-default"></a>
 ## P1 未型付け NULL を引数とする MIN・MAX の比較（2026-12-26 JST）
 
