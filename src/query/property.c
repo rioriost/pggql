@@ -3660,11 +3660,18 @@ read_boolean_operand(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unus
 	{
 		uint32		slot;
 		GqlBooleanValue operand;
+		int			sign = -1;
 
-		/* Only direct frame slots are admitted by the replay planner.
-		 * Column zero here is the parallel array of private coefficients. */
+		/* A deferred parenthesized sign wraps one direct frame slot.
+		 * Keep the sign inside its primary's span, not the term guard. */
+		if (kind == GQL_BOOL_INPUT_SIGN)
+		{
+			sign = read_boolean_sign(code);
+			kind = pq_getmsgbyte(code);
+		}
 		if (kind != GQL_BOOL_INPUT_FRAME)
 			invalid_boolean_program();
+		/* Column zero is the parallel array of private coefficients. */
 		slot = (uint32) pq_getmsgint(code, 4) - 1;
 		operand = read_boolean_constant(inputs, kind, slot);
 		if (!inputs->constant_nulls[0][slot])
@@ -3674,7 +3681,7 @@ read_boolean_operand(StringInfo code, GqlBooleanInputs *inputs) // lgtm[cpp/unus
 			operand.value = inputs->constants[0][slot];
 			operand.wide_exact = true;
 		}
-		return operand;
+		return sign < 0 ? operand : eval_boolean_sign(inputs, operand, sign);
 	}
 	switch (kind)
 	{

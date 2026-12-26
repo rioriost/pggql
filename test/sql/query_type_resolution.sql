@@ -2473,6 +2473,44 @@ BEGIN
     END LOOP;
 END $grouped_sign_prefix$;
 
+-- A grouped sign also belongs to the deferred primary when the product
+-- has more than 16383 fractional digits. Check both forms of replay.
+DO $wide_grouped_sign$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('x',gql.pack_exact_scalar(1+1e-9000::numeric))::gql.parameter,
+        ROW('y',gql.pack_exact_scalar(1+1e-8000::numeric))::gql.parameter,
+        ROW('u',gql.pack_null_parameter('numeric'))::gql.parameter];
+    seed text;
+    padding text;
+    q text;
+    detail text;
+    item record;
+BEGIN
+    FOREACH seed IN ARRAY ARRAY['1','CHAR_LENGTH("a")'] LOOP
+        FOREACH padding IN ARRAY ARRAY['',repeat(' + 0',520)] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                (' + (-$x)*$y',1),(' + (+$x)*$y',3),(' + -$x*$y',1)
+            ) AS cases(body,want) LOOP
+                q := 'RETURN '||seed||item.body;
+                ASSERT (SELECT float8send(v)=float8send(item.want::float8)
+                        FROM gql.request(q||' + 1e0'||padding||' AS v',args) t(v float8)),q;
+                ASSERT (SELECT v IS NULL FROM gql.request(q||' + $u'||padding||' AS v',args) t(v numeric)),q;
+                BEGIN
+                    PERFORM FROM gql.request(q||padding||' AS v',args) t(v numeric);
+                    RAISE EXCEPTION 'expected precision error for %',q;
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT detail='Status: error: data exception - numeric value out of range',q;
+                END;
+            END LOOP;
+            q := 'RETURN '||seed||' + (-$x)*$y + $x*$y'||padding||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),left(q,100);
+            ASSERT (SELECT v=1 FROM gql.request(q,args) t(v numeric)),left(q,100);
+        END LOOP;
+    END LOOP;
+END $wide_grouped_sign$;
+
 -- §4.17.3 and §22.10 GR 4 b i. A dynamic source can rule out
 -- a whole destination even after an earlier field has overflowed.
 -- Check both the scalar frame and the tree with a temporal sibling.
