@@ -3581,7 +3581,17 @@ BEGIN
                 'WHEN EXISTS { RETURN '||other||' } THEN TRUE ';
         q := src.prefix||'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
         control := src.prefix||'RETURN CASE '||arms||'ELSE TRUE END AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),control;
+        -- Each written IV011 choice has its own location before the
+        -- fixed EXISTS projections are shared. Identical property domains
+        -- need GV65 alone. Reference choices need neither union feature.
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'ctx25')
+                     ORDER BY character_position,feature_id) =
+               ARRAY(SELECT 'GV65@'||(length(src.prefix||'RETURN CASE ')+copy*length(arms)+p)
+                     FROM generate_series(0,89) copies(copy)
+                     CROSS JOIN (SELECT regexp_instr(arms,'COALESCE[(]host[.]|CASE (WHEN )?(host|e)[.]',1,i) p
+                                 FROM generate_series(1,4) sites(i)) positions
+                     WHERE p>0 ORDER BY copy,p),control;
         ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,false),control;
         ASSERT (SELECT count(*)=src.nrows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
                 FROM gql.request(q) t(v boolean)),control;
@@ -9340,6 +9350,15 @@ BEGIN
     END LOOP;
 END $open_numeric_partition$;
 
+-- In the character fixtures only these written subexpressions combine
+-- n.word. NULLIF has no static result arm. NULLIF(2,2) is unrelated.
+CREATE FUNCTION pg_temp.word_choice_flags(q text) RETURNS jsonb LANGUAGE sql AS $$
+    SELECT coalesce(jsonb_agg(jsonb_build_array(feature,p)),'[]')
+    FROM (SELECT regexp_instr(q,'CASE (TRUE )?WHEN TRUE THEN n[.]word|COALESCE[(]n[.]word|NULLIF[(]n[.]word',1,i) p
+          FROM generate_series(1,4) s(i)) positions
+    CROSS JOIN (VALUES ('GV65'),('GV67')) ids(feature)
+    WHERE p>0 AND (feature='GV65' OR substr(q,p,6)<>'NULLIF')
+$$;
 DO $comparison_null_sites$
 DECLARE
     fixture record;
@@ -9712,7 +9731,8 @@ BEGIN
                     FROM gql.request(q) t(v gql.property_scalar)),q;
             q := format('%s RETURN (NULL) = %s AS l,%s = NULL AS r',pattern,fixture.peer,fixture.peer);
             ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END),q;
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END,'comparison_null_open'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END,
+                'comparison_null_open',pg_temp.word_choice_flags(q)),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',
                 format('%s RETURN (NULL) = %s AS v',pattern,fixture.peer),'STRING',1),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',
@@ -9723,7 +9743,8 @@ BEGIN
             q := format('%s RETURN CASE NULL WHEN = %s THEN TRUE
                          WHEN = (NULL) THEN TRUE ELSE FALSE END AS v',pattern,fixture.peer);
             ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END),q;
-            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END,'comparison_null_open'),q;
+            ASSERT pg_temp.check_heading_flags(q, CASE WHEN pattern LIKE 'MATCH %' THEN ARRAY[1] ELSE ARRAY[10] END,
+                'comparison_null_open',pg_temp.word_choice_flags(q)),q;
             ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',2),q;
             ASSERT (SELECT count(*) = CASE WHEN pattern='MATCH (n:AbsentProbe)' THEN 0 ELSE 1 END
                            AND count(*) FILTER (WHERE v IS FALSE) = count(*)
@@ -9746,17 +9767,19 @@ BEGIN
     END;
     q := $q$MATCH (n:Probe) RETURN COALESCE(n.word,'other')||'!' < (NULL) AS v$q$;
     ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
-    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open'),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open',pg_temp.word_choice_flags(q)),q;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
     ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
     q := $q$MATCH (n:Probe) RETURN COALESCE(n.word,'other')||'!' = CAST(NULL AS STRING(12)) AS v$q$;
     ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST')),jsonb_build_array('GV31',strpos(q,'STRING')))),q;
-    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open',jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST')),jsonb_build_array('GV31',strpos(q,'STRING')))),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open',
+        pg_temp.word_choice_flags(q)||jsonb_build_array(jsonb_build_array('GA05',strpos(q,'CAST')),jsonb_build_array('GV31',strpos(q,'STRING')))),q;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'CAST STRING(12)',1),q;
     ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
     q := $q$MATCH (n:Probe) RETURN COALESCE(n.word,'other')||'!' = UNKNOWN AS v$q$;
     ASSERT pg_temp.check_heading_flags(q, ARRAY[1],NULL,jsonb_build_array(jsonb_build_array('GA04',strpos(q,' = ')+1))),q;
-    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open',jsonb_build_array(jsonb_build_array('GA04',strpos(q,' = ')+1))),q;
+    ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'comparison_null_open',
+        pg_temp.word_choice_flags(q)||jsonb_build_array(jsonb_build_array('GA04',strpos(q,' = ')+1))),q;
     q := $q$RETURN (NULL) = LEFT('bird',-1) AS v$q$;
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'STRING',1),q;
     BEGIN
@@ -10060,6 +10083,7 @@ BEGIN
     ASSERT pg_temp.check_comparison_null_sites('comparison_null_open',q,'',0),q;
     ASSERT NOT EXISTS (SELECT FROM gql.request('USE comparison_null_open '||q) t(v boolean)),q;
 END $comparison_null_sites$;
+DROP FUNCTION pg_temp.word_choice_flags(text);
 
 CREATE FUNCTION pg_temp.check_parameter_comparison_null_site(text,text,text,integer,gql.parameter[]) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
@@ -12796,7 +12820,11 @@ BEGIN
             'CASE 1 WHEN 1 THEN n.p ELSE FALSE END','COALESCE(n.p,FALSE)','NULLIF(n.p,NULL)'] LOOP
             q := format('MATCH (n:%s) RETURN %s AS v',item.label,expression);
             ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
-            ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'base_carries'),q;
+            ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'base_carries',
+                CASE WHEN expression='n.p' THEN '[]'::jsonb
+                     WHEN expression LIKE 'NULLIF%' THEN jsonb_build_array(jsonb_build_array('GV65',strpos(q,expression)))
+                     ELSE jsonb_build_array(jsonb_build_array('GV65',strpos(q,expression)),
+                                            jsonb_build_array('GV67',strpos(q,expression))) END),q;
             SELECT v INTO STRICT frame FROM gql.request(q) t(v gql.property_scalar);
             IF item.label IN ('ExactValue','ApproxValue') THEN
                 SELECT * INTO STRICT numeric_value FROM gql.unpack_numeric_scalar(frame);
@@ -12808,7 +12836,11 @@ BEGIN
                 END IF;
                 q := format('MATCH (n:%s) RETURN (%s)+1 > 9007199254740992 AS v',item.label,expression);
                 ASSERT pg_temp.check_heading_flags(q, ARRAY[1]),q;
-                ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'base_carries'),q;
+                ASSERT pg_temp.check_heading_flags(q, ARRAY[1],'base_carries',
+                    CASE WHEN expression='n.p' THEN '[]'::jsonb
+                         WHEN expression LIKE 'NULLIF%' THEN jsonb_build_array(jsonb_build_array('GV65',strpos(q,expression)))
+                         ELSE jsonb_build_array(jsonb_build_array('GV65',strpos(q,expression)),
+                                                jsonb_build_array('GV67',strpos(q,expression))) END),q;
                 ASSERT (SELECT v=(item.label='ExactValue') FROM gql.request(q) t(v boolean)),q;
             ELSIF item.label='TruthValue' THEN
                 ASSERT (gql.unpack_property_scalar(frame)).truth IS TRUE,q;
