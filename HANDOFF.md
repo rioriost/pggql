@@ -1,3 +1,99 @@
+<a id="p1-reference-null-arms"></a>
+## P1 演算式の機能フラグと入れ子の NULL を含む参照型（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `60d06da` から継続。ローカル main は `470e17a`。
+最終候補は `e540264ce8601ef3bb0c2d1406ad881fa574db5f`（tree `ae30e7d5495711e22e42b03576b0d7e0fc59c0a9`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)の C23・C30 を継続する。例数は各版ごと。
+
+### §20.7・§20.21 と §22.18～22.19
+
+- `6640b54` の[解析](src/query/parse.c)は、リテラルに加えて部分式と圧縮時に保持した
+  異なる各入力の型を調べる。符号、和、積、商を通じて数値と確定する場合に限り数値群を使う。
+  日時・期間を演算記号だけから数値と推定しない。文字列の TRIM、計算した長さの LEFT・RIGHT、
+  連結、CHAR_LENGTH も検査した。未選択のゼロ除算を実行せずに診断する。
+- この候補は[既存の型回帰](.local-work/p0/p1-static-operators/6640b54/paired/target-pg18.log)で失敗。
+  商の積と BOOL を含む CASE について、単項符号の下でも閉じた共用型を使うのに、
+  旧試験は診断がないことを要求した。`337dd48` で[回帰](test/sql/query_type_resolution.sql)を
+  修正し、内側の CASE の位置を直接・MATCH・長い式で確認した。PG19 の分岐の警告も解消。
+  §20.8 SR5～6 により明示 CAST の数値・BOOL・STRING の対象型を使い、GA05 も残した。
+  [中間候補の検証](.local-work/p0/p1-operator-types/337dd48/integrity.log)は独立に保存。
+  失敗した `6640b54` は合格に数えない。
+- [最終候補の照合](.local-work/p0/p1-reference-null-arms/e540264/operators.log)は
+  `1909b44` に対して、式の組合せ 2,010 例中 504 例、2～512 項の 280 例中 199 例、
+  230～275 項の境界 552 例中 237 例で GV65・GV67 の報告を追加。両形式の位置が一致し、
+  値とエラーは不変。最初の組のエラー 72 例を必須の成功に数えない。
+  [別の 844 例](.local-work/p0/p1-reference-null-arms/e540264/numoracle.log)では
+  受理 285 例とゼロ除算 1 例で診断の欠落を解消。844 例のうち数値型の対照 342 例では宣言も照合。
+- [型結合の内部試験](test/types.c)で 729 組の静的結合の成否を各入力の型から判定し、
+  成立時に CASE と右結合 COALESCE の宣言を検査した。
+  [公開列と式の比較](.local-work/p0/p1-reference-null-arms/e540264/combine43.log)では
+  正確数 3,210 例、近似数 4,434 例で宣言、NULL 許容性、行数、位取りまたは浮動小数点の
+  送信形式、両フラグが一致。手書きの内側の CASE に裸の NULL しかない 21 例は §20.7 SR3 の拒否対照。
+
+### §20.7 SR1・SR5 と §21.2 SR67
+
+- `337dd48` の[追加観測](.local-work/p0/p1-operator-types/337dd48/observations.log)では
+  `COALESCE(COALESCE(NULL,NULL),$a)` のような式が、非 NULL の参照 `$a` を返しても、
+  等価な検索 CASE と違って非 NULL 宣言になった。内外の比較を同じ型で検査した 108 例は
+  比較の判定に使えず、最終候補で型を別に指定するよう試験を修正した。
+- `e540264` の[プランナー](src/query/plan.c)は、参照の型が決まらない子の結果式がすべて
+  未型付けの NULL となるとき、他の結果式から参照型を受けて NULL 許容性を保持する。
+  NULLIF では比較側と暗黙の ELSE を区別する。符号や算術を含む式を参照にしない。
+  [回帰](test/sql/query_minimum.sql)は通常・空入力で参照の送信形式まで確認する。
+  さらに MATCH とパラメータを混ぜた 234 例で OPTIONAL と単位 MIN・MAX も検査した。
+  入れ子に外側の文脈を伝える範囲は pggql の既存方針に合わせた。
+  規格が要求する伝播の範囲と ID085 の境界は未確定。
+- [修正前後の比較](.local-work/p0/p1-reference-null-arms/e540264/ref45.log)で、
+  参照を返す 648 例中 144 例、比較の相手に型付き NULL を含む追加 36 例中 12 例の
+  宣言不一致が解消。内側の整数、BOOL、参照の比較と外側の参照の比較を分けて確認した。
+  不適合な入力 432 例は引き続き 42000。開放属性の対照 270 例に変化なし。
+
+### 継続する判定
+
+- §14.10 SR4 と §16.17 SR5 は[終端 64 例・末尾 12 例](.local-work/p0/p1-reference-null-arms/e540264/check-tail.log)
+  および[行順の対照](.local-work/p0/p1-reference-null-arms/e540264/terminal.log)を再実行。
+  通常・DISTINCT と行あり・空入力の両方で、[公開別名の修正](HANDOFF.md#p1-terminal-aliases)を確認。
+  `ORDER BY z DESC,z ASC,a` の場合、`RETURN *` の公開順は a,z となり、
+  キーは 2,2,1（ノード・ノード・辺）、方向は降順・昇順・昇順。z の比較は先の降順が有効で、
+  z が等しい場合は a の昇順が効く。
+  `ORDER BY a,z DESC,z ASC` で `RETURN *` は 1,2,2（辺・ノード・ノード）、
+  明示の `RETURN z,a` は 2,1,1。別名交換では 1,2,2（ノード・辺・辺）。
+  方向を誤らせた 6 例をすべて検出した。非 DISTINCT の相関と §4.8.1 は部分判定。
+- 次は [GG01 と GG02 の観測 240 例](.local-work/p0/p1-reference-null-arms/e540264/scope45.log)の
+  `MATCH (h:H) OPTIONAL MATCH (h)-[:R]->(n:N) RETURN … AS v` から再開する。
+  GG01 の `n.x`、`COALESCE(n.x,n.x)`、`COALESCE(n.x,"z")` は IV011、
+  `COALESCE(n.x,1)` は IV011 と整数の和。いずれも両形式でフラグなし。
+  `COALESCE(n.x,1,TRUE)` は後尾だけでも GV65・GV67 が確定し、位置は 51。
+  明示 USE では GQ01 が加わる。直接参照と結果型の結合を区別し、§4.14.4 の補正、
+  §22.18 SR2 と SR7～9 の正規化前の入力、§24.6 の静的に確定できる範囲を確認する。
+  GG02 は追加対照。エラー 48 例は成功の証拠から外す。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-reference-null-arms/e540264/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`337dd48` との差](.local-work/p0/p1-reference-null-arms/e540264/bookworm/delta.json)は
+§20.7 SR1・SR5・GR2、§21.2 SR67、§22.18 SR2、§22.19 SR4 の根拠または試験参照のみ。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-reference-null-arms/e540264/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-reference-null-arms/e540264/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-reference-null-arms/e540264/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `64cb8f796b4647d895a5ecdc838414a90acb565f886cdef3d118ab8503679bd6`
+- 実行入力 `2f1dfb0be8b8ae97c49efececc8151a05a271ce52ec297e153e762b928a93b44`
+- 台帳入力 `038fa48797603fa689a7c8be20d28ff88388d9959c81b216b07916cf192011b8`
+- [証拠一覧](.local-work/p0/p1-reference-null-arms/evidence.sha256) `b22e616a9681b72de7a27d224919a4d3d5a07f8bf034edca53d5fa1ebae6ac9e`
+
+
 <a id="p1-choice-flag"></a>
 ## P1 CASE・COALESCE の宣言型と共用型の診断（2026-12-26 JST）
 
