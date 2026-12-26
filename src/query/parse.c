@@ -13865,7 +13865,11 @@ flag_arithmetic_inputs(const GqlScalarExpr *expr, GqlSortScope scope,
 	 * operand. The caller still requires an independent open input. */
 	if (gql_untyped_arithmetic_input(expr))
 		return true;
-	if (!gql_is_numeric_family(case_result_family(expr)))
+	/* A sign on an untyped result can leave the parser's family
+	 * unresolved. A CASE can still prove its numeric declaration
+	 * from another result arm, including the combined scale. */
+	if (expr->kind != GQL_SCALAR_CASE && expr->kind != GQL_SCALAR_SIMPLE_CASE &&
+		!gql_is_numeric_family(case_result_family(expr)))
 		return false;
 	type = gql_flag_numeric_type(expr);
 	if (!type)

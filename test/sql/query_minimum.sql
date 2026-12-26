@@ -5508,6 +5508,61 @@ BEGIN
     END LOOP;
 END $exact_arithmetic_context$;
 DROP FUNCTION pg_temp.numeric_comparison(text,text,text,integer,gql.parameter[],text);
+
+-- §§20.7 SR 5, 21.2 SR 67 and 22.19 SR 4. A sibling can establish
+-- a numeric family, but every result arm contributes to the scale.
+DO $numeric_choice_context$
+DECLARE
+    prefix text;
+    item record;
+    expr text;
+    form text;
+    q text;
+    wanted int;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOR item IN SELECT * FROM (VALUES
+            ('CASE WHEN TRUE THEN +NULL ELSE 1 END','DECIMAL(131072,0)'),
+            ('CASE 0 WHEN 1 THEN 1 ELSE -NULL END','DECIMAL(131072,0)'),
+            ('CASE WHEN TRUE THEN NULL+NULL ELSE 1/1 END','DECIMAL(132072,1000)'),
+            ('CASE 1 WHEN 1 THEN NULL*NULL ELSE 1e0 END','FLOAT64'),
+            ('CASE WHEN TRUE THEN NULLIF(-NULL,1e0) ELSE 1 END','DECIMAL(131072,0)'),
+            ('CASE WHEN TRUE THEN NULL/NULL ELSE 1 END','DECIMAL(132072,1000)'),
+            ('CASE 0 WHEN 1 THEN 1 ELSE NULLIF(NULL/NULL,1e0) END','DECIMAL(132072,1000)'),
+            ('CASE WHEN FALSE THEN 1 ELSE (NULL/NULL)*(NULL/NULL) END','DECIMAL(133072,2000)'),
+            ('CASE WHEN TRUE THEN COALESCE(NULL,-NULL) ELSE 1e0 END','FLOAT64'),
+            ('CASE 1 WHEN 1 THEN CASE WHEN TRUE THEN -NULL END ELSE 1 END','DECIMAL(131072,0)'),
+            ('CASE WHEN TRUE THEN NULL/NULL ELSE 1e0 END','FLOAT64'),
+            ('CASE WHEN TRUE THEN (NULL) ELSE 1 END','DECIMAL(131072,0)')
+        ) AS t(body,decl) LOOP
+            FOREACH expr IN ARRAY ARRAY[item.body,'1+('||item.body||')','('||item.body||')*1'] LOOP
+                q := prefix||format('RETURN (%s) AS v',expr);
+                ASSERT pg_temp.arithmetic_heading('USE ctx25 '||q,item.decl,true),q;
+                FOREACH form IN ARRAY ARRAY['NULL=(%s)','(%s)=(NULL)',
+                    'CASE NULL WHEN = (%s) THEN TRUE ELSE FALSE END',
+                    'NULLIF(NULL,(%s)) IS NULL','NULLIF((%s),NULL) IS NULL'] LOOP
+                    q := prefix||format('RETURN '||form||' AS v',expr);
+                    ASSERT pg_temp.numeric_comparison('ctx25',q,item.decl,1),q;
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM
+                        CASE WHEN form LIKE 'CASE%' THEN false WHEN form LIKE 'NULLIF%' THEN true END)=wanted
+                        FROM gql.request(q) t(v boolean)),q;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+        FOREACH expr IN ARRAY ARRAY['CASE WHEN TRUE THEN -NULL ELSE (NULL) END',
+            'CASE 1 WHEN 1 THEN NULL/NULL ELSE -NULL END','CASE WHEN FALSE THEN NULL ELSE NULL*NULL END'] LOOP
+            q := prefix||format('RETURN NULL=(%s) AS v',expr);
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted arithmetic without a numeric declaration in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM='GQL arithmetic requires numeric operands',q;
+            END;
+        END LOOP;
+    END LOOP;
+END $numeric_choice_context$;
 DROP FUNCTION pg_temp.arithmetic_heading(text,text,boolean);
 
 -- §§5.3.2.4 and 19.4. A child must be well typed even if its
@@ -9932,6 +9987,10 @@ BEGIN
             ('NULLIF(NULL,1e0)+n.x','IV011'),('n.x+COALESCE(NULL,NULL)','IV011'),
             ('n.x/NULL',d1000),('NULLIF(-NULL,1e0)/n.x',d1000),('n.x/(NULL+NULL)',d1000),
             ('n.x / CASE WHEN TRUE THEN -NULL END',d1000),('n.x'||repeat('/NULL',255),d1000),
+            ('n.x / CASE WHEN TRUE THEN -NULL ELSE 1 END',d1000),
+            ('n.x / CASE WHEN TRUE THEN -NULL ELSE 1e0 END','IV011'),
+            ('CASE 0 WHEN 1 THEN 1 ELSE NULL/NULL END / n.x',d1000),
+            ('CASE 0 WHEN 1 THEN 1e0 ELSE NULL/NULL END / n.x','IV011'),
             ('n.x/1',d1000),('1/n.x',d1000),('1/n.x+1',d1000),('n.x/1*1',d1000)
         ) AS t(arg,domain) LOOP
             body := 'COALESCE(n.x,'||sample.arg||')';

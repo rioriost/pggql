@@ -3719,7 +3719,14 @@ set_group_source(GqlExpr *expr, const GqlBindings *bindings, int binding)
 static void check_fixed_property_source(const GqlQuery *query, const GqlBindings *bindings,
 										const GqlScalarExpr *scalar, bool unit);
 
-static bool collect_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic);
+static bool walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic,
+									 bool fixed);
+
+static bool
+collect_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic)
+{
+	return walk_untyped_null_inputs(expr, arithmetic, false);
+}
 
 static bool
 only_untyped_null_inputs(const GqlScalarExpr *expr)
@@ -7157,21 +7164,35 @@ comparison_declared_scalar(const GqlScalarExpr *expr, ScalarDeclarationUse use)
 		List	   *arms = choice_results(expr);
 		ListCell   *cell;
 		bool		has_declared_arm = false;
+		bool		needs_numeric = false;
+		bool		all_numeric = true;
 		bool		declared;
 
 		foreach(cell, arms)
 		{
 			const GqlScalarExpr *arm = lfirst(cell);
+			const GqlScalarExpr *arithmetic = NULL;
 
-			if (!arm || (scalar_has_comparison_null_literal(arm) && !arm->value.comparison_null_type) ||
-				untyped_nested_choice(arm))
+			if (!arm || (scalar_has_comparison_null_literal(arm) && !arm->value.comparison_null_type))
 				continue;
+			/* A NULL-only arithmetic arm cannot supply the type by
+			 * itself. Keep it in the result descriptor: even NULL/NULL
+			 * contributes the quotient scale to an exact result. */
+			if ((scalar_is_arithmetic(arm) || conditional_operand(arm)) &&
+				walk_untyped_null_inputs(arm, &arithmetic, true))
+			{
+				needs_numeric |= arithmetic != NULL;
+				continue;
+			}
 			if (!comparison_declared_scalar(arm, use))
 				break;
 			has_declared_arm = true;
+			if (!numeric_only && !supported_numeric_type(scalar_natural_type(arm)))
+				all_numeric = false;
 		}
 		/* A typeless choice cannot establish a numeric primary. */
-		declared = cell == NULL && (!numeric_only || has_declared_arm);
+		declared = cell == NULL && (!numeric_only || has_declared_arm) &&
+			(!needs_numeric || (has_declared_arm && all_numeric));
 		list_free(arms);
 		return declared ? expr : NULL;
 	}
@@ -15132,7 +15153,7 @@ append_call_match_references(GqlQuery *query, const GqlBindings *bindings)
  * The optional arithmetic witness is meaningful only on success.
  * A later typed branch invalidates any provisional witness. */
 static bool
-collect_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic)
+walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic, bool fixed)
 {
 	check_stack_depth();
 	/* §20.7 SR 1 b). Only the implicit ELSE occurrence of the first
@@ -15141,6 +15162,8 @@ collect_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **ari
 	while (expr && comparison_inference_source(expr) &&
 		   (monadic_sign(expr) || expr->kind == GQL_SCALAR_NULLIF))
 	{
+		if (fixed && (expr->arithmetic_op_sql || expr->arithmetic_program_sql || expr->arithmetic_leaf_inputs))
+			return false;
 		if (arithmetic && monadic_sign(expr))
 			*arithmetic = expr;
 		expr = expr->left;
@@ -15151,9 +15174,12 @@ collect_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **ari
 		return false;
 	if (scalar_is_arithmetic(expr) && expr->right && !expr->arithmetic_program_sql)
 	{
+		if (fixed && (expr->arithmetic_op_sql || expr->arithmetic_leaf_inputs))
+			return false;
 		if (arithmetic)
 			*arithmetic = expr;
-		return only_untyped_null_inputs(expr->left) && only_untyped_null_inputs(expr->right);
+		return walk_untyped_null_inputs(expr->left, NULL, fixed) &&
+			walk_untyped_null_inputs(expr->right, NULL, fixed);
 	}
 	if (is_choice(expr))
 	{
@@ -15162,7 +15188,7 @@ collect_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **ari
 		bool		untyped = true;
 
 		foreach(cell, arms)
-			if (!collect_untyped_null_inputs(lfirst(cell), arithmetic))
+			if (!walk_untyped_null_inputs(lfirst(cell), arithmetic, fixed))
 			{
 				untyped = false;
 				break;
