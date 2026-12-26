@@ -1,3 +1,96 @@
+<a id="p1-nested-iv011"></a>
+## P1 入れ子の結果型と括弧付きの符号（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `f0ac979` から継続。ローカル main は `470e17a`。
+検証候補は `89d3387d516adef46e830cb13e03212bcc9fd3b6`（tree `b5586bfae40bdf7928f9e85a42a7dea2b0fa4f2d`）。
+**P1 は未達**。再開時は文書更新を含むブランチ先端から [完了計画](docs/p1_plan_ja.md)の C23・C30 を続ける。
+以下の例数は PostgreSQL の各版ごと。
+
+### §14.10 SR4 と §16.17 SR5
+
+- `048ec7e` からの[公開別名の修正](HANDOFF.md#p1-terminal-aliases)を最終候補で
+  [再検査](.local-work/p0/p1-wide-grouped-sign/89d3387/check-tail.log)した。
+  通常・DISTINCT、行あり・空入力の 64 例と末尾 12 例が通り、故意の方向違い 6 例を検出。
+  `MATCH (z)-[a]->() RETURN * ORDER BY z DESC,z ASC,a` は公開列 a,z に対して
+  2,2,1、降順・昇順・昇順、NODE・NODE・EDGE。逆方向の再指定で最初の方向は変わらない。
+  非 DISTINCT 相関の外側の固定名と §4.8.1 との関係などは未確定で、両規則とも部分を維持。
+- [追加検査 19 本](.local-work/p0/p1-wide-grouped-sign/89d3387/verify-aux.log)の SQL とログを
+  配布モジュールの指紋に対応付けた。拒否された式や観測できなかった宣言は合格に含めない。
+
+### C23・C30　内側の正規化と外側の GV67
+
+- `aa46baa` の[解析](src/query/parse.c)は §4.14.3、§18.9 SR89、§20.7 SR1(d)・SR5、
+  §22.18 SR7～9 に照らし、既知のリテラルと型付き保存方式の開放属性で子の結果宣言を組み立てる。
+  その宣言を比較してから外側の結合型を正規化する。旧 JSONB 形式は対象外。
+  §4.12.1 の一般の同値性や、グラフ切替えを含む場合は保留。
+- D を IV011、D0 を D と DECIMAL(131072,0) の結合とする。
+  `CASE WHEN TRUE THEN n.x ELSE COALESCE(n.x,1) END` の子は D と D0 で外側も GV65・GV67。
+  1 を `"z"` に替えると両方 D で外側は GV65 のみ。内側はいずれも両機能。
+  `COALESCE(n.x,1,1e0)` は D、`COALESCE(1,n.x,1e0)` は D0。
+  [回帰](test/sql/query_minimum.sql)の `nested_property_choices` 129 例と
+  [型観測](test/types.c)で両順・尺度・NULL 補完・空入力を区別した。
+  [旧版との比較](.local-work/p0/p1-wide-grouped-sign/89d3387/oracle49.log)で
+  `3c23e9b` の 108 例中 54 例で欠けた診断を確認。別の 198 例では外側の 12 例だけ診断が変化した。
+- `aa46baa` は[個別に検証済み](.local-work/p0/p1-nested-iv011/aa46baa/integrity.log)。
+  [証拠 397 件](.local-work/p0/p1-nested-iv011/evidence.sha256)の一覧は
+  `ad692fd6e10d3dc7f3f58060babe0280b8daee4f76384e23b5c74750d3f2d600`。
+
+### C9・C10・C25　§20.21 の評価範囲
+
+- §5.3.2.1、§20.21 GR1 と UA004・US008 を区別した[評価例](docs/iso_types_ja.md)。
+  `n.x` が NULL、`n.y` が INTEGER の最小値の場合、`1 + (-n.y) + n.x` は左の和を評価せず NULL。
+  従来は括弧内の負号を SQL の入力に移し、不要な 22003 や 22G03 を起こしていた。
+  `e4ff07c` は左側の評価が必要になるまで括弧付きの符号を保留する。
+  [旧版との差](.local-work/p0/p1-wide-grouped-sign/89d3387/lazycheck50.log)は 120 例中 9 例と
+  SQL 式で始まる 72 例中 27 例。[回帰](test/sql/query_type_resolution.sql)に
+  `grouped_sign_prefix` 298 例を追加した。
+- `e4ff07c` は尺度 9000 と 8000 の積を含む式で 120 例中 18 例が 22P03。
+  途中で検証を打ち切り、合格に算入しない。`89d3387` で[高精度の再評価](src/query/property.c)が
+  括弧の開始前に符号を読み、その一次式の評価時に適用するよう修正。`wide_grouped_sign` 40 例を追加。
+  [配布版 120 例](.local-work/p0/p1-wide-grouped-sign/89d3387/widecheck51.log)は
+  FLOAT64 40、NULL 40、正確な相殺 8、期待した 22003 が 32。22P03 は解消した。
+- [整数の境界](.local-work/p0/p1-wide-grouped-sign/89d3387/limits48.log)390＋432 例、
+  [演算と括弧の範囲](.local-work/p0/p1-wide-grouped-sign/89d3387/crosscheck49.log)1,000＋128 例を照合。
+  [通常・DISTINCT・EXISTS・共有 EXISTS](.local-work/p0/p1-wide-grouped-sign/89d3387/predcheck51.log)
+  の短い式と 520 段の式は計 640 例で一致。§20.21 GR5 は部分のまま。
+
+### 次の再現例
+
+[SQL](.local-work/p0/p1-wide-grouped-sign/follow51.sql)と
+[観測結果](.local-work/p0/p1-wide-grouped-sign/89d3387/follow51.log)は両版一致。
+`MATCH (h:H) OPTIONAL MATCH (h)-[:R]->(n:N) RETURN CASE WHEN TRUE THEN n.x ELSE COALESCE(n.x,1+0) END AS v`
+の末尾の計算式を替える。180 例のうち `1`・`(1)`・`+1` の 36 例は D0 で外側にも GV67。
+`-(-1)`・`1+0`・`1*1`・`COALESCE(1,1)`・`NULLIF(1,2)`・`CASE WHEN TRUE THEN 1 ELSE 2 END`
+の 72 例は同じ D0 でも外側の GV67 がない。D の対照 60 例と 42000 の 12 例を分離した。
+次は `flag_choice_literal_type` の対象を宣言が確定する算術式から検討する。
+整列用の型分類だけから尺度や FLOAT64 を決めず、枝を実行せずに調べる。C27 の ID085 は別途継続。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-wide-grouped-sign/89d3387/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`aa46baa` との差](.local-work/p0/p1-wide-grouped-sign/89d3387/bookworm/delta.json)は
+§20.21 GR1・GR3・GR5 の根拠または試験参照のみ。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-wide-grouped-sign/89d3387/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-wide-grouped-sign/89d3387/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-wide-grouped-sign/89d3387/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `5148e41968053ad1f654f30f6a0cc62f69e83df1a2036d8e400caae51a5dcb69`
+- 実行入力 `9cf364964616043f7e51783b54ecca4ab0602aa481ea850cda69190fc3e57449`
+- 台帳入力 `bd41041504233826bd1426d0163ba3460c60fedfd08b707d8907afde79b7ba3d`
+- [証拠一覧](.local-work/p0/p1-wide-grouped-sign/evidence.sha256) `85203dcd382e118dd1f0e971e0fcbf1de47edd823a9688ea561688ea61e1111e`
+
+
 <a id="p1-property-results"></a>
 ## P1 開放属性の型結合と数値の変換（2026-12-26 JST）
 
