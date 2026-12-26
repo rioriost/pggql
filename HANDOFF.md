@@ -1,3 +1,85 @@
+<a id="p1-wide-choice"></a>
+## P1 選択結果の変換と正確数・近似数の比較（2026-12-26 JST）
+
+`2c0dbef` から `codex/p1-plan-470e17a` で継続。ローカル main は `470e17a` のまま。
+検証対象は `bfc74b828b7776c262d707125beec764d5ece4af`（tree `4255dab655e732f76efdb78ae2489d734329ae1a`）。
+**P1 は未達**。次は文書を含む作業ブランチ先端から [完了計画](docs/p1_plan_ja.md) の
+§20.21 GR1・GR4～6 を優先する。追加検査で既存の合格 3 件を保留した。
+
+### §20.7 GR2、§22.19 SR4 d)、§19.3 GR3 a)
+
+- [修正前の検査](.local-work/p0/p1-gr2/old/verify.log)に続き、[プランナ](src/query/plan.c)を修正。
+  `P` を `(1/3)` の 17 項の積とすると位取りは 17,000。異なる位取りを含む選択式でも、
+  単純 CASE・検索 CASE・COALESCE・NULLIF の結果を比較や単位集約に渡す間は内部の正確数として扱う。
+  同じ値でも SQL の numeric 列に出力するときは位取りの限界 16,383 がある。
+  FLOAT64 が結果型なら[選ばれた値を直接変換](src/query/wide_exact.c)し、近似数と比較する場合は
+  有限の binary64 値を正確数に戻して比較する。詳細は[規格との対応](docs/iso_24_2_ja.md)を参照。
+- [1.0.1 からの更新](sql/pg_gql--1.0.1--1.0.2-alpha1.sql)に `_wide_exact_to_float8(bytea)` を追加。
+  [更新試験](test/t/003_upgrade.pl)で拡張が所有しない同名関数と、関数がない場合の旧経路を確認。
+  既存の alpha1 カタログで新しい経路を試すには、今回の定義を含む新規導入か 1.0.1 からの更新が必要。
+- 中間候補 `63ed234` は [全回帰中のセッション試験](.local-work/p0/p1-gr2/63ed234/paired/pg18.log)で
+  74 件の後に失敗し、合格に含めていない。[再現](.local-work/p0/p1-wide-peers/session-18.log)では
+  `MIN(COALESCE(P,P*1.0))>0` が TRUE になり、旧試験が期待した精度エラーが生じなかった。
+  [修正した TAP](test/t/004_session.pl)では MIN・MAX と COALESCE・NULLIF について比較の成功と、
+  同じ値を numeric に出力した際の `22003` と詳細の両方を要求する。
+- [回帰](test/sql/query_minimum.sql)に `bound_numeric_choice` 51 例と `bound_reference_choice` 72 例を追加。
+  [観測関数](test/types.c)で空入力でも式と列の宣言型・NULL 許容性を照合する。
+  グラフ内の ID が同じ別グラフのノード・辺も区別する。`wide_choice_conversion` 252 例と
+  `wide_comparison_peers` 168 例で、未選択の枝、丸め、NULL、比較方向、範囲外診断を確認。
+
+### 配布用モジュールによる追加検査（各版）
+
+- [型付き引数 6,144 例、広い位取り 162 例、利用側 135 例](.local-work/p0/p1-wide-peers/bfc74b8/gr2.log)。
+  以前の精度エラー 36 例が成功。近似数の範囲外 4 例は引き続き `22003`。
+  [比較 4,752 例](.local-work/p0/p1-wide-peers/bfc74b8/peer-check.log)は全件一致。
+  `63ed234` で精度エラーだった 1,920 例を含む。別の 387 例中 12 例で混合算術の問題を発見した。
+- [参照と属性 4,992 例](.local-work/p0/p1-wide-peers/bfc74b8/refs.log)は無フラグ 1,968、GA04 が 3,024。
+  [選択式](.local-work/p0/p1-wide-peers/bfc74b8/choice.log)の宣言 1,944 例、binary64 境界 2,112 例、長い式 234 例、
+  [算術・EXISTS など 5,712 例](.local-work/p0/p1-wide-peers/bfc74b8/extra.log)も再確認。
+  [終端 ORDER BY](.local-work/p0/p1-wide-peers/bfc74b8/terminal.log)は行順 48 例、誤った観測を検出する対照 3 例、計算式 4 例。
+  [通常・DISTINCT と星印展開](HANDOFF.md#p1-terminal-aliases)の §14.10 SR4 と §16.17 SR5 は部分のまま。
+
+### 次の修正と再審査
+
+- [混合算術の SQL](.local-work/p0/p1-wide-peers/arithmetic.sql)は単位行・匿名 MATCH 2 行・空入力、
+  位取り 16,000・17,000・17,383、選択式等 9 通り、FLOAT64 の 0・1・負のゼロ・型付き NULL、
+  左右の交換と四則を組み合わせた。両形式の gql.flag で無フラグ。
+  [有理数との照合](.local-work/p0/p1-wide-peers/bfc74b8/arithmetic.log)では各版 2,592 例中
+  840 例が正確数の精度エラー。[不一致 712 例](.local-work/p0/p1-wide-peers/bfc74b8/mixed-discrepancies.csv)は
+  数値 488、NULL 168、ゼロ除算 56。残り 128 例は指数の範囲外と同じ `22003` でも発生源が異なる。
+- `P > 0e0` は成功するが、`P + 1e0`、`P * $u`（型付き FLOAT64 NULL）、`P / 0e0` がいずれも早期に失敗する。
+  次は `emit_scalar_arithmetic_body` から [混合算術](src/query/property.c)への引き渡しを見直す。
+  正確数の SQL 化と演算前の binary64 丸めを避け、相殺、指数の上下限、ゼロの符号、NULL、
+  括弧内の実際のエラーも確認する。GR5 と §20.7 GR2 は部分を維持する。
+
+### 同一候補の検証と判定
+
+[照合記録](.local-work/p0/p1-wide-peers/bfc74b8/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git 702 ファイルの内容・実行権限、補正済み ISO 索引、Unicode 入力が一致。静的検査 48 件が通過。
+各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版で台帳 3,651 行を再計算。
+[前候補との差分](.local-work/p0/p1-wide-peers/bfc74b8/bookworm/delta.json)は §19.3 GR2・GR3、
+§20.7 SR1・SR2・SR5・GR2、§20.21 GR5、§22.19 SR4 の根拠と試験参照。適用範囲・機械判定に変更なし。
+
+| PostgreSQL 18.7・19.0 各版 | 台帳の合格 | 再審査後の合格上限 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 | 1,197 / 1,325 | 128 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 | 1,193 / 1,325 | 128 | 4 | 6 / 12 |
+
+[台帳の部分 125 件](.local-work/p0/p1-wide-peers/bfc74b8/open.csv)に
+[再審査 3 件](.local-work/p0/p1-wide-peers/bfc74b8/review-holds.csv)を加えた。
+§20.21 GR1・GR4 は反例、GR6 は指数範囲の診断が未検証。[集計](.local-work/p0/p1-wide-peers/bfc74b8/review.log)は
+§24.2 のモデルで合格 299・部分 57、意味論で上限 1,187・部分 126。`conformance_percent=null`。
+[入出力 807 方向](.local-work/p0/p1-wide-peers/bfc74b8/routes.log)は標本 95、明示指定 27、要審査 685。
+Debian パッケージと実行用モジュールの一致・起動を確認。amd64、Dockerfile ビルド、Lean、Frama-C は今回未検証。
+タグ作成・公開なし。証拠はこの Mac の Git 管理外。
+
+- ソースアーカイブ `8b504e3d1e9f63cb62d72973c6a9f3d68328dc513742c2df8524f0948a7feba1`
+- 実行入力 `a096a9a83a0d4e5820755113321244afd33e65d93925d3b029e5c43d6416a3d8`
+- 台帳入力 `ac8e3617a49ebc4d930be5029df2054e9289bbdee9fd00d9e6a059af5a9a5e3d`
+- [中間候補の証拠一覧](.local-work/p0/p1-gr2/evidence.sha256) `3a0d43cb575e06530af66c30d880e1e492aaaa6ca49f0d691d30b784bdc2f15c`
+- [証拠一覧](.local-work/p0/p1-wide-peers/evidence.sha256) `430e2b24c412adf9cf2719d711ef226016b8a40151d55cb3752a4cc5ae09cf61`
+
 <a id="p1-shared-signs"></a>
 ## P1 単純 CASE で共有する NULL と符号の宣言型（2026-12-26 JST）
 
