@@ -1,3 +1,99 @@
+<a id="p1-terminal-tail"></a>
+## P1 終端キーの重複と積の因子（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` で `b1e58cb` から継続。ローカル main は `470e17a`。
+最終候補は `c22098ab5a5b2c071d2f3ce9b5019d1d8a46ea20`（tree `8861ad558ef3722380ebb67520026eb03044258a`）。
+**P1 は未達**。必須 1,325 件のうち 125 件は部分。再開は文書を含むブランチ先端から
+[完了計画の C19](docs/p1_plan_ja.md)へ。以下の検証件数は各版のもの。
+
+### §14.10 SR4・§16.17 SR5
+
+- `048ec7e` 以降の[公開別名の修正](HANDOFF.md#p1-terminal-aliases)を含めて再確認した。
+  `a,z DESC,z ASC` は 2 番目のキー z が同値のときだけ最後の z に達するため、末尾の方向は行順に現れない。
+  `38c39ae` の[検査結果](.local-work/p0/p1-factor/last-18.log)では
+  末尾に DESC または DESCENDING があるのに ASC を期待した 6 例すべてを受理した。
+  [調査用ビルド](.local-work/p0/p1-factor/38c39ae/written-investigation.log)で、
+  短縮された 20 例は元のキーの列番号と方向が正しく、物理キーへの短縮後に入力情報への参照が
+  付かないことを確認。行順や製品の列番号に不具合は確認されなかった。
+- `c22098a` の[検査関数](test/types.c)は計画前に元のキーへの参照を保存する。
+  残る物理キーの入力と単位表を検査し、末尾の式の宣言型も同じ補正済みレコード上で照合する。
+  [回帰](test/sql/query_minimum.sql)で `RETURN *` の公開順は a,z、末尾を含む列番号は 1,2,2。
+  明示の `RETURN z,a` は 2,1,1。別名を交換した `RETURN z AS a,a AS z` は 1,2,2 で
+  星印のときとノード・辺の型が逆になる。物理キーを増やしていない。
+- [最終配布物](.local-work/p0/p1-terminal-tail/c22098a/tail.log)で通常・DISTINCT、行あり・空入力の
+  既存 64 例、新規 12 例を確認し、方向の誤り 6 例をすべて検出。
+  [行順 48 例と負例 3 例、計算式 4 例](.local-work/p0/p1-terminal-tail/c22098a/terminal.log)も照合。
+  GA04 と GQ14 の対照を区別する。相関・集約など全経路の検査は残り、両規則は部分。
+
+<a id="p1-product-factors"></a>
+### §20.21 SR1～3・§21.2 SR67
+
+- [規格との対応](docs/iso_24_2_ja.md)。符号を付けた裸の NULL で、一次式は未解決なのに
+  符号の外側だけが NULL 許容 DECIMAL(131072,0) になった。
+  [修正前の検査](.local-work/p0/p1-factor/regression-before/reg.log)で型の不一致を検出。
+  `38c39ae` の[プランナ](src/query/plan.c)は一次式の未解決の印を符号の外側まで保つ。
+  数値型の要求だけでは一意な型が定まらない。算術の反対側から型を決める条件と
+  IA014・ID085 を適用する条件は未確定。SR1～3・GR5 と SR67 を部分とする。
+- [構文解析](src/query/parse.c)では、括弧内のリテラルの商の後に積が続く場合や、
+  NULLIF・COALESCE の引数と NULL の CAST を含む一部の長い積を記録できるようにした。
+  同じ CAST が複数あっても出現ごとに診断位置を保持する。
+- [最終配布物の照合](.local-work/p0/p1-terminal-tail/c22098a/products.log)。
+  `product_factors` は単位行・2 行・空入力で 132 例と対照 6 例。
+  別途 1,404 例で `dba909b` の項数超過 228 例を解消し、1,176 例は従来と一致。
+  括弧・ゼロ除算・遅延評価と CAST の診断位置も 216 例で照合した。
+  [整列と公開列](.local-work/p0/p1-terminal-tail/c22098a/null-sort.log)、
+  [比較型](.local-work/p0/p1-terminal-tail/c22098a/declarations.log)、
+  [格納限界](.local-work/p0/p1-terminal-tail/c22098a/limits.log)も再測定した。
+  結果の位取りから未解決の因子の型は推定しない。
+- [長さ別 6,480 例と係数別 1,152 例](.local-work/p0/p1-terminal-tail/c22098a/contrast.log)、
+  [遅延評価](.local-work/p0/p1-terminal-tail/c22098a/deferred.log)、
+  [直接評価](.local-work/p0/p1-terminal-tail/c22098a/arithmetic.log)、
+  [境界](.local-work/p0/p1-terminal-tail/c22098a/mixed-extra.log)も同じ候補で確認した。
+
+### 同一入力の検証
+
+[照合記録](.local-work/p0/p1-terminal-tail/c22098a/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git 702 ファイルの内容と実行権限、規格索引、Unicode データ、PG19 入力、配布物のモジュールを照合。
+静的検査 48 件。各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別 Unicode 試験が通過。skip・TODO なし。各版の規則台帳を 3,651 行ずつ再計算し、
+[`dba909b` との差](.local-work/p0/p1-terminal-tail/c22098a/bookworm/delta.json)は 6 規則の根拠と試験のみ。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分 125 件](.local-work/p0/p1-terminal-tail/c22098a/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,190・部分 123。適合率は未確定。
+[807 方向](.local-work/p0/p1-terminal-tail/c22098a/routes.log)は標本 95、明示指定 27、要審査 685。
+Lean と Frama-C の証明は未検証。Frama-C 用ハーネスは C 構文検査のみ。
+amd64 と Dockerfile ビルドは未検証。タグ・公開なし。検証ログはこの Mac の Git 管理外。
+
+### 次の調査
+
+[固定名と別名 120 例](.local-work/p0/p1-terminal-tail/c22098a/fixed.log)と
+[外側の端点を使う 120 例](.local-work/p0/p1-terminal-tail/c22098a/correl.log)を両版で観測。
+外側の p を内側の MATCH でも使う場合、星印、列の交換、`p AS z`、522 個のキーを含む 72 例は
+件数と EXISTS が一致。固定名と同名の別名は 24 例で 42000。GQ16・GA07 を伴う対照は別集計とした。
+[独立した端点 120 例](.local-work/p0/p1-terminal-tail/c22098a/separate.log)も両版で対照にした。
+[PG18 の調査用ビルド](.local-work/p0/p1-terminal-tail/c22098a/child-investigation.log)では、
+両条件 72 例ずつで入力表と出力表に 2 列、固定レコードに 1 列、キーに実体単位表を観測。
+外側が OPTIONAL の 24 例は入口で p が NULL 許容。子の必須 MATCH の端点に p を再指定すると
+RETURN と整列で NULL 不可になる。独立した端点では 24 例とも NULL 許容のままで、
+そのうち `p AS z` の 8 例は z も NULL 許容。§14.4 SR5(c)(d) の固定レコードの補正と整合する。
+[調査用コード](.local-work/p0/p1-terminal-tail/detail.c)は配布物に含まれず、合格に算入しない。
+子の MATCH も OPTIONAL にした場合は、[同じ端点](.local-work/p0/p1-terminal-tail/c22098a/optional-correl.log)と
+[独立した端点](.local-work/p0/p1-terminal-tail/c22098a/optional-separate.log)で各 120 例を両版で観測。
+[PG18 の予備調査](.local-work/p0/p1-terminal-tail/c22098a/optional-child.log)ではどちらも固定名 p の
+NULL 許容性を保ち、子で新たに束縛する a と z は NULL 許容。p を z として公開する場合は p の型を保つ。
+次はこの対を回帰に移す。NULL 拡張と空入力を分け、短縮される前の
+指定も照合する。非 DISTINCT の補助列について §4.8.1 と §14.10 SR4(c) の解釈は部分のまま。
+
+- ソースアーカイブ `92c6bad440e83a7a39be05bdeb216a182576119c1b4ea3e187afa48f3bba5bca`
+- 実行入力 `e9460bde6aaf2d6682d607a15412e07d35eeb239e33b13358fe964443014fb2f`
+- 台帳入力 `fe9c6b62677bd140d927bbf76923dade15bee6c0ae34f7162b003ca63343d3b9`
+- [証拠一覧](.local-work/p0/p1-terminal-tail/evidence.sha256) `613a98b58b49c2625501521a792cf581a0ba1e6e4aba6316b81e7e57d331b80f`
+
 <a id="p1-wide-replay"></a>
 ## P1 長い算術式と遅延評価（2026-12-26 JST）
 
