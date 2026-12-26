@@ -8903,6 +8903,9 @@ collect_case_result_family(const GqlScalarExpr *expr, uint32 *family)
 	return true;
 }
 
+static void flag_property_choice(GqlParser *parser, GqlScalarExpr *expr,
+								 GqlScalarContext context, const char *start);
+
 static void
 flag_case_result_union(GqlParser *parser, const char *start, uint32 family)
 {
@@ -9014,6 +9017,8 @@ parse_case(GqlParser *parser, int depth, GqlScalarContext context)
 	expect_keyword(parser, "END");
 	if (known_arms)
 		flag_case_result_union(parser, start, result_family);
+	else if (parser->flags)
+		flag_property_choice(parser, first, context, start);
 	if (expand_case)
 	{
 		for (GqlScalarExpr *arm = first->right; arm; arm = arm->continues_conditional ? arm->otherwise : NULL)
@@ -9083,6 +9088,8 @@ parse_case_abbreviation(GqlParser *parser, int depth, GqlScalarContext context)
 	expect_token(parser, ')');
 	if (check_result)
 		flag_case_result_union(parser, start, result_family);
+	if (parser->flags && !known_arms && result_family != GQL_TYPED_ANY)
+		flag_property_choice(parser, expr, context, start);
 	if (known_arms && result_family != GQL_TYPED_ANY)
 		expr->flag_result_family = result_family;
 	/* §24.3. NULLIF's equality is introduced by §20.7 SR 1b
@@ -13814,6 +13821,69 @@ flag_ambient_property_operand(const GqlScalarExpr *expr, GqlSortScope scope)
 		return flag_ambient_property_reference(expr->reference, scope);
 	return expr->kind == GQL_SCALAR_PROPERTY &&
 		flag_ambient_element_arms(expr->left, scope, &element) && element != 0;
+}
+
+/* §20.7 SR 1,5 and §22.18 SR 2,7–9. IV011 alone already rules out
+ * static combination. A static result alongside it requires a closed
+ * union even if normalization reduces that union back to IV011.
+ * Check the written results, never a selector or NULLIF's comparator. */
+static void
+flag_property_choice(GqlParser *parser, GqlScalarExpr *expr,
+					 GqlScalarContext context, const char *start)
+{
+	const GqlQuery *query = parser->flag_scope.query;
+	bool		projected = context == GQL_SCALAR_RETURN_ORDER && !parser->inside_aggregate;
+	HTAB	   *cache = NULL;
+	HTAB	   *shapes = NULL;
+	GqlSortScope scope = {parser, query, projected, &cache, &shapes, NULL, true};
+	const GqlScalarExpr *part = expr;
+	bool		dynamic = false;
+	bool		property = false;
+	bool		has_static = false;
+	bool		known = true;
+	bool		last = false;
+	int			position;
+
+	if (!flag_has_initial_graph(parser, query, !projected))
+		return;
+	if (part->kind == GQL_SCALAR_SIMPLE_CASE)
+		part = part->right;
+	while (part)
+	{
+		const GqlScalarExpr *arm = last ? part : conditional_result_child(part, false);
+		uint32		family = case_result_family(arm);
+
+		if (family)
+			has_static |= family != GQL_TYPED_NULL;
+		else if ((arm->flag_property_result && scalar_direct_property_source(arm)) ||
+				 flag_ambient_property_operand(arm, scope))
+			property = dynamic = true;
+		else
+		{
+			known = false;
+			/* A known IV011 still needs GV65. For GV67, combine
+			 * only a COALESCE suffix independent of this argument. */
+			if (expr->kind == GQL_SCALAR_COALESCE)
+				dynamic = has_static = false;
+		}
+		if (last)
+			break;
+		/* An explicit ELSE or the final argument can itself be a
+		 * choice. Only follow branches of the current specification. */
+		last = !part->continues_conditional;
+		part = conditional_result_child(part, true);
+	}
+	if (cache)
+		hash_destroy(cache);
+	if (shapes)
+		hash_destroy(shapes);
+	if (!property)
+		return;
+	expr->flag_property_result = known;
+	position = source_position(parser, start);
+	flag_feature_at(parser, "GV65", position)->requires_open_graph = true;
+	if (dynamic && has_static)
+		flag_feature_at(parser, "GV67", position)->requires_open_graph = true;
 }
 
 static uint32
@@ -18879,7 +18949,11 @@ resolve_open_graph_flags(List **flags, Datum graph_name)
 
 		if (!flag->requires_open_graph)
 			continue;
-		if (bms_is_member(flag->position, ga04))
+		/* Choice flags are emitted once per written site. A simple
+		 * WHEN comparison can have GA04 at the very same position. */
+		if (strcmp(flag->id, "GA04") != 0)
+			required = true;
+		else if (bms_is_member(flag->position, ga04))
 			*flags = foreach_delete_current(*flags, cell);
 		else
 		{

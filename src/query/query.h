@@ -1273,6 +1273,7 @@ typedef struct GqlScalarExpr
 	GqlNumericFunc numeric_func;
 	bool		single_char_trim;
 	bool		byte_string_trim;
+	bool		flag_property_result;	/* Dynamic choice if the initial graph is open. */
 	GqlValueType *declared_type;	/* Common result of recursive type combination. */
 	uint32		flag_result_family; /* Proven static CASE family during syntax flagging. */
 	uint32		comparison_reference_family; /* Declared reference family before ID lowering. */

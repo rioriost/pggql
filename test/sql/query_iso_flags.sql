@@ -501,7 +501,7 @@ END $flags$;
 
 -- §20.7 SR 5, §22.18 SR 2 and 9. Check the declared result even when a
 -- branch can never be reached. CASE operand types and NULLIF's second
--- argument are not result types. Open properties add no result-type flag;
+-- argument are not result types. A graph-free call cannot establish IV011;
 -- named root MATCH below separately requires the heading extension.
 DO $case_type_flags$
 DECLARE
@@ -751,6 +751,8 @@ BEGIN
             END IF;
             ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
                          ORDER BY character_position,feature_id)=expected,q;
+            -- Even a statically compatible suffix combines with IV011.
+            expected := ARRAY['GA04@1','GV65@'||pos,'GV67@'||pos];
             ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags')
                          ORDER BY character_position,feature_id)=expected,q;
             ASSERT (SELECT count(*)=CASE WHEN src LIKE '%:Absent%' THEN 0 ELSE 2 END
@@ -860,6 +862,65 @@ BEGIN
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'choice_flags') WHERE feature_id IN ('GV65','GV67')),q;
     END LOOP;
 END $operator_choice_flags$;
+
+-- §§20.7, 20.11 SR 3(b), 22.18 SR 2,7–9. IV011 alone and IV011
+-- combined with STRING can normalize to the same final declaration.
+DO $open_choice_flags$
+DECLARE
+    stmt text;
+    src text;
+    q text;
+    x text;
+    pos int;
+    sample record;
+    expected text[];
+    observed text[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH choice_closed {(a:N {x STRING(12)}),(a)-[:R {x STRING(12)}]->(a)}');
+    FOREACH src IN ARRAY ARRAY[
+        '/* 蟻 */ MATCH (h:N) OPTIONAL MATCH (h)-[e:R]->(n:N) RETURN ',
+        'MATCH (h:Absent) OPTIONAL MATCH (h)-[e:R]->(n:N) RETURN '
+    ] LOOP
+        pos := length(src)+1;
+        FOREACH x IN ARRAY ARRAY['n.x','(n.x)','(n).x','e.x','(e.x)','(e).x'] LOOP
+            FOR sample IN SELECT * FROM (VALUES
+                ('@',0),('CASE WHEN @ IS NULL THEN 1 ELSE 0 END',0),
+                ('NULLIF("a",@)',0),('NULLIF(@,"a")',1),
+                ('COALESCE(@,@)',1),('COALESCE(NULL,@)',1),
+                ('COALESCE(@,$p)',1),('COALESCE($p,@,1)',2),
+                ('CASE WHEN FALSE THEN @ END',1),
+                ('CASE 1 WHEN 1 THEN @ ELSE (NULL) END',1),
+                ('COALESCE(@,"z")',2),('COALESCE(1,@)',2),
+                ('CASE WHEN TRUE THEN 1 WHEN FALSE THEN @ ELSE NULL END',2),
+                ('CASE 1 WHEN 1 THEN @ ELSE TRUE END',2),
+                ('COALESCE(1,TRUE,@)',2),('COALESCE(@,CAST(NULL AS STRING))',2)
+            ) AS f(body,n) LOOP
+                stmt := replace(sample.body,'@',x);
+                q := src||stmt||' AS v';
+                expected := CASE sample.n WHEN 0 THEN ARRAY[]::text[] WHEN 1 THEN ARRAY['GV65@'||pos]
+                    ELSE ARRAY['GV65@'||pos,'GV67@'||pos] END;
+                observed := ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags')
+                                  WHERE feature_id IN ('GV65','GV67') ORDER BY feature_id);
+                ASSERT observed=expected,format('%s expected %s got %s',q,expected,observed);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'choice_closed') WHERE feature_id IN ('GV65','GV67')),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id IN ('GV65','GV67')),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,NULL::text) WHERE feature_id IN ('GV65','GV67')),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag('USE choice_closed '||q,'choice_flags')
+                                   WHERE feature_id IN ('GV65','GV67')),q;
+            END LOOP;
+        END LOOP;
+        -- The simple comparison and its WHEN operand share one position.
+        q := src||'CASE NULL WHEN COALESCE(n.x,"z") THEN TRUE ELSE FALSE END AS v';
+        pos := strpos(q,'COALESCE');
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags') ORDER BY 1)
+               =ARRAY['GA04@'||pos,'GV65@'||pos,'GV67@'||pos],q;
+        q := src||'COALESCE(NULLIF(n.x,NULL),1) AS v';
+        pos := strpos(q,'COALESCE');
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'choice_flags')
+                     ORDER BY character_position,feature_id)
+               =ARRAY['GV65@'||pos,'GV67@'||pos,'GV65@'||strpos(q,'NULLIF')],q;
+    END LOOP;
+END $open_choice_flags$;
 ROLLBACK;
 
 -- §5.3.7. Pin each public vendor ID independently of the implementation
@@ -1478,14 +1539,16 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
     ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
     q := 'MATCH (n:FlagBool) RETURN NULLIF(n.word,TRUE) IS NULL AS v';
-    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,open_graph))=ARRAY['GA04@1'],q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,open_graph) ORDER BY 1)
+           =ARRAY['GA04@1','GV65@'||strpos(q,'NULLIF')],q;
     ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
     FOR q,expected IN VALUES
         ('MATCH (:FlagProbe {word:TRUE}) RETURN TRUE AS v',ARRAY[]::integer[]),
         (source||'RETURN NULLIF(n.word,TRUE) IS NULL AS v',ARRAY[1])
     LOOP
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04')=expected,q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id<>'GA04'),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,open_graph) WHERE feature_id<>'GA04')
+               =CASE WHEN strpos(q,'NULLIF')>0 THEN ARRAY['GV65@'||strpos(q,'NULLIF')] ELSE ARRAY[]::text[] END,q;
         BEGIN
             PERFORM FROM gql.request(q) t(v boolean);
             RAISE EXCEPTION 'implicit comparison accepted incompatible values: %',q;
@@ -1493,7 +1556,8 @@ BEGIN
         END;
         q := replace(q,':FlagProbe',':AbsentFlagProbe');
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q,open_graph) WHERE feature_id='GA04')=expected,q;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph) WHERE feature_id<>'GA04'),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,open_graph) WHERE feature_id<>'GA04')
+               =CASE WHEN strpos(q,'NULLIF')>0 THEN ARRAY['GV65@'||strpos(q,'NULLIF')] ELSE ARRAY[]::text[] END,q;
         ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
     END LOOP;
 END $flag_graph_comparison_types$;
@@ -1561,7 +1625,8 @@ BEGIN
 
     -- §24.3. NULL in implicit comparisons adds no GA04 flag.
     q := source||'RETURN NULLIF(n.word,(NULL)) IS NOT NULL AS v';
-    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,open_graph))=ARRAY['GA04@1'],q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,open_graph) ORDER BY 1)
+           =ARRAY['GA04@1','GV65@'||strpos(q,'NULLIF')],q;
     ASSERT (SELECT v IS TRUE FROM gql.request(q) t(v boolean)),q;
     q := 'MATCH (:FlagProbe {word:NULL}) RETURN TRUE AS v';
     ASSERT NOT EXISTS (SELECT FROM gql.flag(q,open_graph)),q;
@@ -1785,7 +1850,11 @@ BEGIN
         ('USE flag_property_closed196 MATCH (a:First196) RETURN (a).word AS key_word ORDER BY key_word',ARRAY[]::integer[])
     ) AS cases(statement,heading) LOOP
         q := fixture.statement;
-        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,'flag_property196')) =
+        -- The initializer combines IV011 before the typed LET converts
+        -- it. Its result does not change the domain of the ordering key.
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q,'flag_property196') WHERE feature_id='GV65')
+            = CASE WHEN strpos(q,'= CASE')>0 THEN ARRAY[strpos(q,'CASE')] ELSE ARRAY[]::integer[] END,q;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,'flag_property196') WHERE feature_id<>'GV65') =
             ARRAY(SELECT feature_id FROM gql.flag(q)),q;
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q,'flag_property196') WHERE feature_id='GA04')=fixture.heading,q;
     END LOOP;

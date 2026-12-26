@@ -6532,7 +6532,14 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 	/* A framed STRING and an open graph property can both supply
 	 * embedded U+0000. Keep other computed choices on their path. */
 	if (projected_frame && !framed_member)
+	{
+		/* §22.18 SR 6–8. A computed dynamic arm (for example
+		 * COALESCE of properties) keeps its existing transport, but
+		 * cannot suppress conversion of the static CASE partition. */
+		if (open && !recursive && list_length(statics) >= 2)
+			root->union_targets = gql_combine_types(statics, GQL_COMBINE_CLOSED);
 		return;
+	}
 	if (open && !extended && use != GQL_UNION_PROJECTION)
 	{
 		use = GQL_UNION_FRAME;

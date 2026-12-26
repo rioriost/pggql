@@ -9299,6 +9299,47 @@ AS '$libdir/pg_gql','pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
 CREATE FUNCTION pg_temp.null_site(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
 BEGIN;
+-- §§20.7 SR 5 and 22.18 SR 6–9. A computed dynamic alternative
+-- must not suppress the conversion of the static numeric partition.
+DO $open_numeric_partition$
+DECLARE
+    prefix text;
+    arm text;
+    sample record;
+    q text;
+    got bytea[];
+    approx constant bytea := gql.property_scalar_send(gql.pack_property_scalar(9007199254740992::float8));
+    scaled constant bytea := gql.property_scalar_send(gql.pack_exact_scalar(round(1::numeric,1000)));
+BEGIN
+    PERFORM gql.request('CREATE GRAPH numeric_partition ANY');
+    PERFORM gql.request('USE numeric_partition INSERT (:H)-[:R]->(:N {x:7})');
+    FOREACH prefix IN ARRAY ARRAY[
+        'MATCH (h:H) OPTIONAL MATCH (h)-[:R]->(n:N) ',
+        'MATCH (h:H) OPTIONAL MATCH (h)-[:S]->(n:N) ',
+        'MATCH (h:Absent) OPTIONAL MATCH (h)-[:R]->(n:N) '
+    ] LOOP
+        FOREACH arm IN ARRAY ARRAY['n.x','COALESCE(n.x,n.x)','COALESCE(n.x,NULL)',
+            'NULLIF(n.x,NULL)','CASE WHEN TRUE THEN n.x END','COALESCE(NULL,CASE WHEN TRUE THEN n.x END)','n.x+0']
+        LOOP
+            FOR sample IN SELECT * FROM (VALUES
+                ('CASE WHEN TRUE THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE @ END',approx),
+                ('CASE 1 WHEN 1 THEN 9007199254740993 WHEN 0 THEN 1e0 ELSE @ END',approx),
+                ('CASE WHEN FALSE THEN @ WHEN FALSE THEN 1e0 ELSE 9007199254740993 END',approx),
+                ('CASE WHEN TRUE THEN 1 WHEN FALSE THEN 1/2 ELSE @ END',scaled),
+                ('CASE WHEN TRUE THEN 9007199254740993 '||repeat('WHEN FALSE THEN 1e0 ',260)||'ELSE @ END',approx)
+            ) AS forms(body,wanted) LOOP
+                q := 'USE numeric_partition '||prefix||'RETURN '||replace(sample.body,'@',arm)||' AS v';
+                IF arm<>'n.x+0' AND sample.wanted=approx THEN
+                    ASSERT pg_temp.null_site(q,'IV011',true),q;
+                END IF;
+                SELECT ARRAY(SELECT gql.property_scalar_send(v) FROM gql.request(q) t(v gql.property_scalar)) INTO got;
+                ASSERT got=CASE WHEN prefix LIKE 'MATCH (h:Absent)%' THEN ARRAY[]::bytea[]
+                                ELSE ARRAY[sample.wanted] END,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $open_numeric_partition$;
+
 DO $comparison_null_sites$
 DECLARE
     fixture record;
