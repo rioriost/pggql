@@ -1,3 +1,90 @@
+<a id="p1-null-choice-context"></a>
+## P1 全結果が未型付け NULL の比較と COUNT（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `f01c63b` から継続。ローカル main は `470e17a`。
+検証候補は `03419a99e500f9395c51d99473ee95cebcf0ddb4`（tree `508f05501427930c820bae98ec7d2d4ec72d02d1`）。
+**P1 は未達**。再開時は文書更新を含む作業ブランチの先端から [完了計画](docs/p1_plan_ja.md)を参照。
+以下の例数は各版ごと。調査の対照には回帰と同じ式もあり、例数の合計を規則数に換算しない。
+
+### C27・C23　§21.2 SR67 と Cor.1 適用後の §20.7
+
+- §21.2 SR67(a) で一意な文脈型を NULL 許容にする。型を決められず (b) で受理する場合は
+  IA014、§4.12.6 と本プロファイルの ID085 に従い、NULL 許容 BOOL を使う。
+  `NULL = NULLIF(NULL,1e0)` の FLOAT64 は内側の比較の宣言。
+  §20.7 SR1(b) の暗黙の ELSE には 1e0 が現れないので、外側の左辺には BOOL を記録した。
+  [プランナ](src/query/plan.c)は直接比較または NULLIF の比較で相手が全結果未型付けと
+  確認できたときだけ既定化する。一般の未解決式、符号や算術の入力には広げない。
+- `CASE COALESCE(NULL,NULL) WHEN = NULL THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END`
+  の最初の WHEN の NULL は、全 WHEN の照合後に DECIMAL(131072,0) を得る。
+  順序を交換しても同じ。異なる宣言の競合、文字列制約しかない場合、全出現への伝播は保留。
+  [回帰](test/sql/query_minimum.sql)では NULLIF、単純 CASE、WHERE、入力 ORDER BY を対照とした。
+  型の記録なしを期待していた 3 例も修正した。
+- [両版の配布物による再現と修正確認](.local-work/p0/p1-null-choice-context/03419a9/extra-check.log)。
+  前回の 105 例が BOOL となり、別の枝が型を決める 525 例は不変。
+  924 例中 147 例、別の 420 例中 336 例で比較用の型の記録だけが変わった。
+  42000・42601 の対照は受理した式に数えない。6 比較演算子の両順、RETURN・WHERE、
+  実体行・空入力の [336 例](.local-work/p0/p1-null-choice-context/ops55.sql)も通過。
+
+### C24　§20.9 SR6 の引数と結果の宣言
+
+- `COUNT(COALESCE(NULLIF(NULL,1),NULL))` の結果値は変更前も 0 だったが、引数の
+  BOOL 宣言が失われていた。比較の型を除外して結果だけを調べ、引数の既定型と
+  COUNT の NULL 不可 INT64 を分けた。[観測](test/types.c)は論理型、既定化の有無、
+  SQL キャリアをそれぞれ検査する。
+- [入れ子 600 例](.local-work/p0/p1-null-choice-context/count55.sql)のうち旧配布物では 336 例が
+  引数検査に失敗。PG18 の旧プランナに分離した観測を加え、同じ 336 例と
+  [直接の NULLIF 60 例](.local-work/p0/p1-null-choice-context/flat55.sql)で BOOL 宣言の欠落を確認。
+  最終候補の両版で 660 例が通過。単位表、2 行、空入力、NULL 補完で各行の値と
+  [01G11 の回数](.local-work/p0/p1-null-choice-context/03419a9/check-warnings.log)も照合した。
+- 中間候補 [5a145de は不合格](.local-work/p0/p1-null-choice-context/preceding.log)。
+  `(NULL) = NULLIF((NULL),$p)` に対する旧テストが外側の型の記録なしを要求していた。
+  `03419a9` はこのテストだけを直し、NODE・EDGE の内側と BOOL の外側を別々に検査。
+  型情報のないパラメーターを含む式は未解決のまま。すべての構成を再実行した。
+
+### 次は C24・C27 の極値と比較
+
+- [配布物での追加調査](.local-work/p0/p1-null-choice-context/extpeer56.sql)で
+  `RETURN NULL = MIN(NULL) AS v` と逆順、MAX、単純 CASE、入力 ORDER BY など
+  896 例を実行した。全結果が未型付け NULL の 448 例には比較側の型の記録がなく、
+  UNKNOWN・CAST・型のある結果枝などの 448 例には宣言が残る。各版 784 件の
+  NULL 除去警告は到達行数と一致。直接の集約・整列 672 例とは区別する。
+- [別ビルドの観測](.local-work/p0/p1-null-choice-context/03419a9/observer.log)は合格に算入しない。
+  両版の直接比較 128 例で、引数の論理型が内部の `GQL_TYPED_NULL`、集約の型照会が ANY、
+  相手に記録なし。単位入力として型を照会しても同じ。型付き対照 128 例では 3 者の型族が一致。
+  通常の値式で NULLIF に縦集約を直接含めた 256 例は 42000。比較の成功例に含めない。
+  §20.9 SR8(c) と §21.2 SR67 を照合し、結果への既定化に先立って引数がいつ宣言を得るかを調べる。
+  同一の候補で型・値・警告を再検証する。C23・C30 の `1+NULL` と `n.x+0` も残る。
+- [終端 ORDER BY](.local-work/p0/p1-null-choice-context/03419a9/check-tail.log)は
+  通常・DISTINCT と空入力を含む 64 例と末尾 12 例が通過し、方向違い 6 例を検出した。
+  §14.10 SR4 と §16.17 SR5 は部分のまま。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-null-choice-context/03419a9/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`bd365c6` との差](.local-work/p0/p1-null-choice-context/03419a9/bookworm/delta.json)は
+§20.7 SR1・SR2、§20.9 SR6、§21.2 SR67 の根拠と試験参照のみ。
+[追加試験 19 本](.local-work/p0/p1-null-choice-context/03419a9/verify-aux.log)のログと配布物の指紋も照合。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-null-choice-context/03419a9/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-null-choice-context/03419a9/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-null-choice-context/03419a9/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `217b992e59b8590f28822bf1578f6d605db66dc45298b81741eca25528b4d7b8`
+- 実行入力 `7d3718d9d05f9c3af9d54631679b602ca067945ac5ccb085bd7f42ca4f44267c`
+- 台帳入力 `98ecdba15207ca2b848d4fc9b40a7e2ef232bc8c7b28f746067c374ff352066c`
+- [証拠 219 件の一覧](.local-work/p0/p1-null-choice-context/evidence.sha256) `4ce449ca636a098a2858017c810199532519b08b4a4a209ed3f0132b33342f46`
+
+
 <a id="p1-computed-iv011"></a>
 ## P1 計算式と未型付けの NULL を含む条件式（2026-12-26 JST）
 
