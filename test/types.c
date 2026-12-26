@@ -4978,8 +4978,11 @@ check_open_quotient_descriptor(void)
 	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) HAVING count(*)=1"
 							 " AND bool_and(feature_id='GA04' AND character_position=1)",
 							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 1);
-	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1,'ctx25') HAVING count(*)=1"
-							 " AND bool_and(feature_id='GA04' AND character_position=1)",
+	/* §22.18 SR 2, 7–9. A dynamic quotient combined with NULL or
+	 * an identical quotient needs GV65 at each choice, but no GV67. */
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1,'ctx25') HAVING"
+							 " string_agg(feature_id || '@' || character_position, ',' ORDER BY character_position)"
+							 " = 'GA04@1,GV65@129,GV65@176,GV65@204'",
 							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 1);
 	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
 	VERIFY(SPI_processed == 1);
@@ -5025,8 +5028,11 @@ check_open_quotient_choices(void)
 	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1) HAVING count(*)=1"
 							 " AND bool_and(feature_id='GA04' AND character_position=1)",
 							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 1);
-	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1,'ctx25') HAVING count(*)=1"
-							 " AND bool_and(feature_id='GA04' AND character_position=1)",
+	/* §22.18 SR 2, 7–9. A dynamic quotient combined with NULL or
+	 * an identical quotient needs GV65 at each choice, but no GV67. */
+	VERIFY(SPI_execute_with_args("SELECT FROM gql.flag($1,'ctx25') HAVING"
+							 " string_agg(feature_id || '@' || character_position, ',' ORDER BY character_position)"
+							 " = 'GA04@1,GV65@31,GV65@84,GV65@137'",
 							 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT && SPI_processed == 1);
 	VERIFY(SPI_execute_with_args(sql, 1, &argtype, &argument, NULL, false, 0) == SPI_OK_SELECT);
 	VERIFY(SPI_processed == 1);
@@ -11043,14 +11049,39 @@ pg_gql_test_signed_factor(PG_FUNCTION_ARGS)
 	if (open)
 	{
 		GqlValueType *approx = gql_type_component(field, GQL_TYPED_FLOAT);
+		const char *separator = strchr(expected, '|');
 
-		VERIFY(field->family == GQL_TYPED_ANY && !field->open && list_length(field->members) == 2);
+		VERIFY(field->family == GQL_TYPED_ANY && !field->open);
+		VERIFY(list_length(field->members) == (separator ? 3 : 2));
 		VERIFY(approx && gql_numeric_descriptor(approx, &numeric));
 		VERIFY(numeric.radix == 2 && numeric.precision == 52);
-		field = gql_type_component(field, GQL_TYPED_DEC);
+		if (separator)
+		{
+			ListCell   *cell;
+			bool		first = false;
+			bool		second = false;
+
+			foreach(cell, field->members)
+			{
+				const GqlValueType *member = lfirst(cell);
+
+				if (member == approx)
+					continue;
+				VERIFY(gql_numeric_descriptor(member, &numeric));
+				first |= strlen(numeric.preferred) == (Size) (separator - expected) &&
+					!strncmp(numeric.preferred, expected, separator - expected);
+				second |= !strcmp(numeric.preferred, separator + 1);
+			}
+			VERIFY(first && second);
+		}
+		else
+			field = gql_type_component(field, GQL_TYPED_DEC);
 	}
-	VERIFY(field && gql_numeric_descriptor(field, &numeric));
-	VERIFY(!strcmp(numeric.preferred, expected));
+	if (!open || !strchr(expected, '|'))
+	{
+		VERIFY(field && gql_numeric_descriptor(field, &numeric));
+		VERIFY(!strcmp(numeric.preferred, expected));
+	}
 	for (int i = 0; i < 2; i++)
 	{
 		const GqlExpr *expr = i ? linitial(q->projections) : key->expr;
@@ -13220,8 +13251,13 @@ test_scalar_property_domain(const char *name)
 		int			first;
 		int			second;
 	} domains[] = {
+		{"DECIMAL(147455,16383) | FLOAT64", 16383, -1},
+		{"DECIMAL(132072,1000) | FLOAT64", 1000, -1},
+		{"DECIMAL(131072,0) | DECIMAL(147455,16383) | FLOAT64", 0, 16383},
+		{"DECIMAL(131072,0) | DECIMAL(132072,1000) | FLOAT64", 0, 1000},
 		{"IV011 | DECIMAL(131072,0)", 0, -1},
 		{"IV011 | DECIMAL(131072,0) | DECIMAL(131073,1)", 0, 1},
+		{"IV011 | DECIMAL(131072,0) | DECIMAL(132072,1000)", 0, 1000},
 		{"IV011 | DECIMAL(132072,1000)", 1000, -1},
 		{"IV011 | DECIMAL(132072,1000) | DECIMAL(132073,1001)", 1000, 1001},
 		{"IV011 | DECIMAL(147454,16382)", 16382, -1},
@@ -13236,7 +13272,8 @@ test_scalar_property_domain(const char *name)
 
 		if (strcmp(name, domains[i].name))
 			continue;
-		members = list_make2(gql_scalar_property_type(),
+		members = list_make2(!strncmp(name, "IV011", 5) ? gql_scalar_property_type() :
+							 gql_value_type(GQL_TYPED_FLOAT, true),
 							 gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, domains[i].first, true));
 		if (domains[i].second >= 0)
 			members = lappend(members, gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, domains[i].second, true));

@@ -2967,6 +2967,7 @@ DECLARE
     q text;
     decl text;
     wanted int;
+    expected text[];
 BEGIN
     FOREACH src IN ARRAY ARRAY['MATCH (n:N) ','MATCH (n:Missing) '] LOOP
         wanted := CASE src WHEN 'MATCH (n:N) ' THEN 2 ELSE 0 END;
@@ -2986,17 +2987,29 @@ BEGIN
             ('(n.v/2)*(1/2)',2000,2000,0.25),
             ('COALESCE((n.v/2)*(1/2),NULL)',2000,2000,0.25),
             ('COALESCE(n.v/2,NULL)*(1/2)',2000,2000,0.25),
-            -- Unequal or unknown scales retain the existing fallback.
-            ('COALESCE(n.v/2,(n.v/4)*(1/2))',16383,1000,0.5),
+            -- Distinct dynamic children retain both exact alternatives.
+            ('COALESCE(n.v/2,(n.v/4)*(1/2))',2000,1000,0.5),
             ('COALESCE(n.v/2,n.v+1)',16383,1000,0.5),
             ('n.v+1',16383,0,2)
         ) cases(e,s,actual,lo) LOOP
             decl := format('DECIMAL(%s,%s)',131072+item.s,item.s);
+            IF item.s<>item.actual AND item.actual=1000 THEN
+                decl := 'DECIMAL(132072,1000)|'||decl;
+            END IF;
             FOR shape IN VALUES ('(%s)',0,1),('+(%s)',1,1),('-(%s)',1,-1),('-(+(%s))',2,-1) LOOP
                 signed := format(shape.column1,item.e);
                 q := src||format('ORDER BY %1$s RETURN %1$s AS v, %2$s AS u',signed,item.e);
-                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA04']
-                    AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=ARRAY['GA04'],q;
+                -- Each choice combines one dynamic numeric type or two
+                -- distinct ones. NULLIF's comparator is not a result.
+                expected := ARRAY['GA04@1']||ARRAY(
+                    SELECT id||'@'||p FROM (
+                        SELECT regexp_instr(q,'CASE |COALESCE[(]|NULLIF[(]',1,i) AS p
+                          FROM generate_series(1,regexp_count(q,'CASE |COALESCE[(]|NULLIF[(]')) i
+                    ) choices CROSS JOIN (VALUES ('GV65'),('GV67')) flags(id)
+                    WHERE id='GV65' OR strpos(decl,'|')>0 ORDER BY p,id);
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'ctx25')
+                             ORDER BY character_position,feature_id)=expected,q;
                 ASSERT pg_temp.signed_factor(q,decl,true,true,shape.column2),q;
                 ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE
                           a.exact=b.exact*shape.column3 AND a.approximate IS NULL AND b.approximate IS NULL
@@ -9798,6 +9811,91 @@ BEGIN
         END LOOP;
     END LOOP;
 END $computed_property_choices$;
+
+-- §§20.7 SR 5, 20.21 SR 1 and 22.18 SR 7–9. Observe each child
+-- before combining it. A NULL result does not erase its exact scale.
+DO $property_arithmetic_choices$
+DECLARE
+    src text;
+    sample record;
+    paired boolean;
+    body text;
+    q text;
+    pos int;
+    child int;
+    expected text[];
+    observed text[];
+    got bytea[];
+    one constant bytea := gql.property_scalar_send(gql.pack_exact_scalar(1));
+    seven constant bytea := gql.property_scalar_send(gql.pack_exact_scalar(7));
+    d0 constant text := 'IV011 | DECIMAL(131072,0)';
+    d1000 constant text := 'IV011 | DECIMAL(132072,1000)';
+BEGIN
+    PERFORM gql.request('CREATE GRAPH arith_closed { (:N {x INT32}) }');
+    FOREACH src IN ARRAY ARRAY[
+        '/* 数 */ MATCH (h:H) OPTIONAL MATCH (h)-[:R]->(n:N) RETURN ',
+        'MATCH (h:H) OPTIONAL MATCH (h)-[:S]->(n:N) RETURN ',
+        'MATCH (h:Absent) OPTIONAL MATCH (h)-[:R]->(n:N) RETURN '
+    ] LOOP
+        pos := length(src)+1;
+        FOR sample IN SELECT * FROM (VALUES
+            ('1+NULL',d0),('(NULL)+1',d0),('-(1+NULL)',d0),('NULL-1',d0),
+            ('1*COALESCE(NULL,NULL)',d0),('NULLIF(NULL,1e0)+1',d0),
+            ('1+CAST(NULL AS INT32)',d0),('CASE WHEN TRUE THEN 1+NULL END',d0),
+            ('1'||repeat('+NULLIF(NULL,1)',128),d0),
+            ('1'||repeat('*COALESCE(NULL,NULL)',128),d0),
+            ('1/NULL',d1000),('NULL/1',d1000),('1e0+NULL','IV011'),
+            ('n.x+0','IV011'),('0+n.x','IV011'),('(n.x)+0','IV011'),('0+(n).x','IV011'),
+            ('n.x-n.x','IV011'),('n.x*1','IV011'),('n.x+1e0','IV011'),('1e0-n.x','IV011'),
+            ('-(n.x+0)','IV011'),('n.x+1+0','IV011'),('(n.x+1e0)+0','IV011'),
+            ('n.x/1',d1000),('1/n.x',d1000),('1/n.x+1',d1000),('n.x/1*1',d1000)
+        ) AS t(arg,domain) LOOP
+            body := 'COALESCE(n.x,'||sample.arg||')';
+            ASSERT pg_temp.null_site('USE nested_props '||src||body||' AS v',sample.domain,true),sample.arg;
+            FOREACH paired IN ARRAY ARRAY[false,true] LOOP
+                q := src||CASE WHEN paired THEN 'CASE 1 WHEN 1 THEN COALESCE(n.x,1)'
+                               ELSE 'CASE WHEN TRUE THEN n.x' END||' ELSE '||body||' END AS v';
+                child := strpos(q,' ELSE ')+6;
+                expected := ARRAY['GV65@'||pos];
+                IF sample.domain<>(CASE WHEN paired THEN d0 ELSE 'IV011' END) THEN
+                    expected := expected||ARRAY['GV67@'||pos];
+                END IF;
+                IF paired THEN
+                    expected := expected||ARRAY['GV65@'||strpos(q,'COALESCE'),'GV67@'||strpos(q,'COALESCE')];
+                END IF;
+                expected := expected||ARRAY['GV65@'||child,'GV67@'||child];
+                observed := ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'nested_props')
+                                  WHERE feature_id IN ('GV65','GV67') ORDER BY character_position,feature_id);
+                ASSERT observed=expected,format('%s expected %s got %s',q,expected,observed);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id IN ('GV65','GV67')),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'arith_closed') WHERE feature_id IN ('GV65','GV67')),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'nested_legacy')
+                                   WHERE feature_id='GV67' AND character_position=pos),q;
+                q := 'USE nested_props '||q;
+                ASSERT pg_temp.null_site(q,CASE WHEN NOT paired THEN sample.domain
+                    WHEN sample.domain=d1000 THEN 'IV011 | DECIMAL(131072,0) | DECIMAL(132072,1000)'
+                    ELSE d0 END,true),q;
+                SELECT ARRAY(SELECT gql.property_scalar_send(v) FROM gql.request(q) t(v gql.property_scalar)) INTO got;
+                ASSERT got=CASE WHEN src LIKE 'MATCH (h:Absent)%' THEN ARRAY[]::bytea[]
+                                WHEN src LIKE '%[:R]%' THEN ARRAY[seven]
+                                WHEN paired THEN ARRAY[one] ELSE ARRAY[NULL::bytea] END,q;
+            END LOOP;
+        END LOOP;
+        -- A numeric arm can be the only source of a dynamic type.
+        -- Do not introduce Boolean or string alternatives from n.x.
+        FOR sample IN SELECT * FROM (VALUES
+            ('n.x+0','DECIMAL(147455,16383) | FLOAT64','DECIMAL(131072,0) | DECIMAL(147455,16383) | FLOAT64'),
+            ('n.x/1','DECIMAL(132072,1000) | FLOAT64','DECIMAL(131072,0) | DECIMAL(132072,1000) | FLOAT64')
+        ) AS t(arg,domain,combined) LOOP
+            ASSERT pg_temp.null_site('USE nested_props '||src||sample.arg||' AS v',sample.domain,true),sample.arg;
+            q := src||'CASE WHEN TRUE THEN 1 ELSE '||sample.arg||' END AS v';
+            observed := ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'nested_props')
+                              ORDER BY character_position,feature_id);
+            ASSERT observed=ARRAY['GV65@'||pos,'GV67@'||pos],q;
+            ASSERT pg_temp.null_site('USE nested_props '||q,sample.combined,true),q;
+        END LOOP;
+    END LOOP;
+END $property_arithmetic_choices$;
 
 -- In the character fixtures only these written subexpressions combine
 -- n.word. NULLIF has no static result arm. NULLIF(2,2) is unrelated.

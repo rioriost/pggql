@@ -13832,6 +13832,58 @@ flag_ambient_property_operand(const GqlScalarExpr *expr, GqlSortScope scope)
 		flag_ambient_element_arms(expr->left, scope, &element) && element != 0;
 }
 
+/* §20.21 SR 1–3. Check the operands before attributing a
+ * dynamic numeric result to an open property. A fixed replay keeps
+ * every distinct term in the tree, including a property on the
+ * right of a single addition. Do not infer a type from a slot. */
+static bool
+flag_arithmetic_inputs(const GqlScalarExpr *expr, GqlSortScope scope,
+					   bool *property, bool *approximate)
+{
+	GqlValueType *type;
+
+	check_stack_depth();
+	if (!scalar_direct_property_source(expr) || expr->arithmetic_op_sql ||
+		expr->arithmetic_program_sql || expr->arithmetic_leaf_inputs)
+		return false;
+	if (flag_ambient_property_operand(expr, scope) ||
+		(expr->flag_property_result && expr->flag_property_type))
+	{
+		*property = true;
+		return true;
+	}
+	if (expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT ||
+		expr->kind == GQL_SCALAR_MULTIPLY || expr->kind == GQL_SCALAR_DIVIDE)
+	{
+		if (flag_arithmetic_inputs(expr->left, scope, property, approximate) &&
+			(!expr->right || flag_arithmetic_inputs(expr->right, scope, property, approximate)))
+			return true;
+		/* A static subexpression can have a known result even
+		 * when one primary is an untyped NULL. */
+	}
+	if (!gql_is_numeric_family(case_result_family(expr)))
+		return false;
+	type = gql_flag_numeric_type(expr);
+	if (!type)
+		return false;
+	*approximate |= type->family == GQL_TYPED_FLOAT;
+	return true;
+}
+
+static GqlValueType *
+flag_property_arithmetic(const GqlScalarExpr *expr, GqlSortScope scope)
+{
+	bool		property = false;
+	bool		approximate = false;
+
+	if (expr->kind != GQL_SCALAR_ADD && expr->kind != GQL_SCALAR_SUBTRACT &&
+		expr->kind != GQL_SCALAR_MULTIPLY && expr->kind != GQL_SCALAR_DIVIDE)
+		return NULL;
+	if (!flag_arithmetic_inputs(expr, scope, &property, &approximate) || !property)
+		return NULL;
+	return approximate ? gql_value_type(GQL_TYPED_FLOAT, true) : gql_open_arithmetic_type(expr);
+}
+
 /* A numeric sort family proves neither the scale nor whether a
  * mixed expression has an approximate result. Use the declaration
  * of the written expression, even in a branch that is never taken. */
@@ -13881,21 +13933,21 @@ flag_property_choice(GqlParser *parser, GqlScalarExpr *expr,
 	{
 		const GqlScalarExpr *arm = last ? part : conditional_result_child(part, false);
 		uint32		family = case_result_family(arm);
-		GqlValueType *type = NULL;
+		GqlValueType *type = family ? NULL : flag_property_arithmetic(arm, scope);
 
-		if (family)
+		if (family || (type && type->family == GQL_TYPED_FLOAT))
 		{
 			has_static |= family != GQL_TYPED_NULL;
-			if (complete)
+			if (complete && family)
 				type = flag_choice_static_type(arm, family);
 		}
-		else if ((arm->flag_property_result && scalar_direct_property_source(arm)) ||
+		else if (type || (arm->flag_property_result && scalar_direct_property_source(arm)) ||
 				 flag_ambient_property_operand(arm, scope))
 		{
 			property = dynamic = true;
 			if (arm->flag_property_result)
 				type = arm->flag_property_type;
-			else
+			else if (!type)
 			{
 				if (!iv011)
 					iv011 = gql_scalar_property_type();

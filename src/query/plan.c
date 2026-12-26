@@ -6219,8 +6219,15 @@ expression_descriptor(const GqlScalarExpr *expr)
 		if (gql_is_numeric_family(type->family) || type->family == GQL_TYPED_STRING)
 			return type;
 	}
+	/* §22.18 SR 7–9. An arithmetic arm has the same numeric
+	 * alternatives as a standalone projection. Open ANY here would
+	 * erase even the exact scales established by sibling arms. */
 	if (scalar_is_open_value(expr))
+	{
+		if (expr->request_semantics && scalar_is_arithmetic(expr))
+			return gql_open_arithmetic_type(expr);
 		return gql_value_type(GQL_TYPED_ANY, true);
+	}
 	carrier = scalar_natural_type(expr);
 	if (!OidIsValid(carrier))
 		return gql_value_type(GQL_TYPED_NULL, true);
@@ -6862,7 +6869,15 @@ comparison_property_type(GqlBindings *bindings, const GqlExpr *expr)
 
 static int captured_arithmetic_primaries(const GqlScalarExpr *expr, const GqlScalarExpr **primaries,
 										StringInfo term_ops);
-static const GqlScalarExpr *comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only);
+
+typedef enum
+{
+	SCALAR_COMPARISON,
+	NUMERIC_COMPARISON,
+	NUMERIC_CHOICE_FLAG
+} ScalarDeclarationUse;
+
+static const GqlScalarExpr *comparison_declared_scalar(const GqlScalarExpr *expr, ScalarDeclarationUse use);
 
 static bool comparison_inference_source(const GqlScalarExpr *expr);
 
@@ -6872,8 +6887,10 @@ static bool comparison_inference_source(const GqlScalarExpr *expr);
  * operands and captured primaries with the same proof. */
 typedef struct
 {
+	ScalarDeclarationUse use;
 	bool		has_approximate;
-	bool		needs_approximate;
+	bool		needs_context;
+	bool		has_exact;
 } ComparisonNumericInputs;
 
 static bool
@@ -6885,26 +6902,50 @@ comparison_numeric_input(const GqlScalarExpr *expr, ComparisonNumericInputs *inp
 		 comparison_inference_source(expr)) ||
 		((is_choice(expr) || expr->kind == GQL_SCALAR_NULLIF) && only_untyped_null_inputs(expr)))
 	{
-		inputs->needs_approximate = true;
+		if (inputs->use == NUMERIC_CHOICE_FLAG && scalar_is_open_value(expr))
+			return false;
+		inputs->needs_context = true;
 		return true;
 	}
 	if (ordinary_scalar_arithmetic(expr) && comparison_inference_source(expr))
 		return comparison_numeric_input(expr->left, inputs) &&
 			(!expr->right || comparison_numeric_input(expr->right, inputs));
-	if (!comparison_declared_scalar(expr, true))
+	if (!comparison_declared_scalar(expr, inputs->use))
 		return false;
-	if (!inputs->has_approximate && scalar_natural_type(expr) == FLOAT8OID)
-		inputs->has_approximate = true;
+	if (!inputs->has_approximate)
+	{
+		if (scalar_natural_type(expr) == FLOAT8OID)
+			inputs->has_approximate = true;
+		else
+			inputs->has_exact = true;
+	}
 	return true;
+}
+
+/* §20.21 SR 1. A comparison requires an independent witness for
+ * an approximate result when a primary is unresolved. For a choice
+ * flag we can also inspect the accepted exact result with NULL-only
+ * operands. This does not establish a context for those operands. */
+static bool
+numeric_inputs_sufficient(const GqlScalarExpr *expr, const ComparisonNumericInputs *inputs)
+{
+	if (!inputs->needs_context)
+		return true;
+	if (expr->arithmetic_program_sql)
+		return false;
+	if (inputs->has_approximate)
+		return scalar_operator_type(expr) == FLOAT8OID;
+	return inputs->use == NUMERIC_CHOICE_FLAG && inputs->has_exact &&
+		scalar_operator_type(expr) == NUMERICOID;
 }
 
 /* Keep the roster out of the recursive walk for ordinary expressions. */
 static pg_noinline bool
-comparison_replayed_arithmetic_declared(const GqlScalarExpr *expr)
+comparison_replayed_arithmetic_declared(const GqlScalarExpr *expr, ScalarDeclarationUse use)
 {
 	const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES + 1];
 	Oid			carrier = scalar_operator_type(expr);
-	ComparisonNumericInputs inputs = {0};
+	ComparisonNumericInputs inputs = {.use = use};
 	int			offset;
 	int			count;
 
@@ -6916,7 +6957,7 @@ comparison_replayed_arithmetic_declared(const GqlScalarExpr *expr)
 	 * the suffix. Its scale records whether any term was a quotient. */
 	if (expr->captured_rhs_count == 0)
 		return expr->kind == GQL_SCALAR_ADD && expr->right->kind == GQL_SCALAR_LITERAL &&
-			comparison_declared_scalar(expr->left, true) && comparison_declared_scalar(expr->right, true);
+			comparison_declared_scalar(expr->left, use) && comparison_declared_scalar(expr->right, use);
 	/* A captured addition keeps its seed outside the roster. A
 	 * captured product includes its seed as the first primary. */
 	offset = captured_product(expr) ? 0 : 1;
@@ -6928,8 +6969,7 @@ comparison_replayed_arithmetic_declared(const GqlScalarExpr *expr)
 			return false;
 	/* Every roster entry is used in a fixed replay. A shared program
 	 * may substitute a different operation or operand. */
-	return !inputs.needs_approximate ||
-		(inputs.has_approximate && carrier == FLOAT8OID && !expr->arithmetic_program_sql);
+	return numeric_inputs_sufficient(expr, &inputs);
 }
 
 static GqlValueType *
@@ -6951,7 +6991,7 @@ comparison_general_string_input(const GqlScalarExpr *expr)
 	if (expr->kind == GQL_SCALAR_REFERENCE &&
 		expr->reference->kind == GQL_EXPR_PROPERTY && expr->reference->map_property)
 		return true;
-	declared = comparison_declared_scalar(expr, false);
+	declared = comparison_declared_scalar(expr, SCALAR_COMPARISON);
 	if (!declared)
 		return false;
 	if (character_result(declared))
@@ -6998,8 +7038,10 @@ comparison_inference_source(const GqlScalarExpr *expr)
  * depends on both operands' declarations (§20.21 SR 1), even when one
  * has a NULL value. Do not use the runtime carrier of an open input. */
 static const GqlScalarExpr *
-comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
+comparison_declared_scalar(const GqlScalarExpr *expr, ScalarDeclarationUse use)
 {
+	ScalarDeclarationUse numeric_use = use == SCALAR_COMPARISON ? NUMERIC_COMPARISON : use;
+	bool		numeric_only = use != SCALAR_COMPARISON;
 	Oid			family;
 
 	check_stack_depth();
@@ -7014,6 +7056,7 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		if (!monadic_sign(expr))
 			break;
 		numeric_only = true;
+		use = numeric_use;
 		expr = expr->left;
 	}
 	/* A predicate or logical operator has a Boolean declaration
@@ -7059,7 +7102,7 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 			return NULL;
 		operand = aggregate->operand;
 		if (!operand || operand->kind != GQL_EXPR_COMPOUND ||
-			!comparison_declared_scalar(operand->compound, numeric_only || !extremum))
+			!comparison_declared_scalar(operand->compound, extremum ? use : numeric_use))
 			return NULL;
 		if (aggregate->aggregate == GQL_AGG_AVG && aggregate->type == NUMERICOID)
 		{
@@ -7081,20 +7124,16 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		if (scalar_is_open_value(expr))
 			return NULL;
 		if (expr->arithmetic_steps)
-			return comparison_replayed_arithmetic_declared(expr) ? expr : NULL;
+			return comparison_replayed_arithmetic_declared(expr, numeric_use) ? expr : NULL;
 		if (ordinary_scalar_arithmetic(expr))
 		{
-			ComparisonNumericInputs inputs = {0};
+			ComparisonNumericInputs inputs = {.use = numeric_use};
 
-			if (!comparison_numeric_input(expr, &inputs))
-				return NULL;
-			if (inputs.needs_approximate &&
-				(!inputs.has_approximate || scalar_operator_type(expr) != FLOAT8OID))
-				return NULL;
-			return expr;
+			return comparison_numeric_input(expr, &inputs) &&
+				numeric_inputs_sufficient(expr, &inputs) ? expr : NULL;
 		}
-		return comparison_declared_scalar(expr->left, true) &&
-			comparison_declared_scalar(expr->right, true) ? expr : NULL;
+		return comparison_declared_scalar(expr->left, numeric_use) &&
+			comparison_declared_scalar(expr->right, numeric_use) ? expr : NULL;
 	}
 	/* Only the declared result arms supply a comparison type (§20.7).
 	 * Require their declarations before combining them. An unresolved
@@ -7113,7 +7152,7 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 			if (!arm || (scalar_has_comparison_null_literal(arm) && !arm->value.comparison_null_type) ||
 				untyped_nested_choice(arm))
 				continue;
-			if (!comparison_declared_scalar(arm, numeric_only))
+			if (!comparison_declared_scalar(arm, use))
 				break;
 			has_declared_arm = true;
 		}
@@ -7123,7 +7162,7 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 		return declared ? expr : NULL;
 	}
 	if (expr->kind == GQL_SCALAR_NULLIF && !scalar_is_open_value(expr))
-		return comparison_declared_scalar(expr->left, numeric_only) ? expr : NULL;
+		return comparison_declared_scalar(expr->left, use) ? expr : NULL;
 	if (expr->kind == GQL_SCALAR_LITERAL)
 	{
 		const GqlValue *value = &expr->value;
@@ -7145,14 +7184,14 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 }
 
 /* §20.7 SR 5. The flag parser has established a numeric result
- * family, but has no bound working row. Require the same independent
- * declaration as for a comparison peer, including captured arithmetic.
+ * family, but has no bound working row. Inspect fixed arithmetic
+ * results independently of comparison context, including replay.
  * Signs preserve the primary. A NULLIF result uses the request's
  * general exact precision even though gql.flag parses without a root. */
 GqlValueType *
 gql_flag_numeric_type(const GqlScalarExpr *expr)
 {
-	const GqlScalarExpr *declared = comparison_declared_scalar(expr, true);
+	const GqlScalarExpr *declared = comparison_declared_scalar(expr, NUMERIC_CHOICE_FLAG);
 	GqlValueType *type;
 
 	if (!declared)
@@ -7185,7 +7224,7 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 		return expr->property_graph->typed_properties ? gql_scalar_property_type() :
 			common_property_type(bindings, expr->property_graph,
 									   expr->property_name, expr->property_node);
-	declared = comparison_declared_scalar(expr, false);
+	declared = comparison_declared_scalar(expr, SCALAR_COMPARISON);
 	if (declared)
 	{
 		type = comparison_scalar_descriptor(declared);
@@ -50917,7 +50956,7 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 	int			right;
 
 	check_stack_depth();
-	if (!expr || !expr->request_semantics)
+	if (!expr)
 		return GQL_UNKNOWN_EXACT_SCALE;
 	/* §20.7 SR 1 b, SR 5. The comparison operand of NULLIF
 	 * contributes no result. Inspect only the value-producing arms,
@@ -50968,6 +51007,34 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 	if (expr->kind == GQL_SCALAR_MULTIPLY)
 		return add_declared_exact_scales(left, right);
 	return Max(left, right);
+}
+
+/* §20.21 SR 1. Use the same numeric alternatives for an open
+ * arithmetic projection, a nested choice and its flag. The flag
+ * parser has no request root, but it knows the written operators. */
+GqlValueType *
+gql_open_arithmetic_type(const GqlScalarExpr *expr)
+{
+	int			scale;
+
+	/* SR 2. A sign on a choice preserves every declared exact
+	 * alternative, even when there is no single common scale. */
+	while (expr && monadic_sign(expr))
+		expr = expr->left;
+	if (expr && conditional_operand(expr))
+	{
+		GqlValueType *choice = expr->request_semantics ?
+			expression_descriptor(expr) : expr->flag_property_type;
+
+		if (choice && numeric_alternatives(choice))
+			return choice;
+	}
+	scale = known_projection_exact_scale(expr);
+	if (scale == GQL_UNKNOWN_EXACT_SCALE)
+		scale = GQL_MAX_EXACT_SCALE;
+	return gql_union_type(list_make2(
+		gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, true),
+		gql_value_type(GQL_TYPED_FLOAT, true)));
 }
 
 GqlValueType *
@@ -51181,15 +51248,7 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 		 * NULL. A raw property's Boolean and string alternatives would
 		 * make even two arithmetic columns fail declared comparability. */
 		if (resolved_numeric_projection(expr) || (scalar && scalar_is_arithmetic(scalar)))
-		{
-			int			scale = known_projection_exact_scale(scalar);
-
-			if (scale == GQL_UNKNOWN_EXACT_SCALE)
-				scale = GQL_MAX_EXACT_SCALE;
-			return gql_union_type(list_make2(
-				gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, true),
-				gql_value_type(GQL_TYPED_FLOAT, true)));
-		}
+			return gql_open_arithmetic_type(scalar && scalar->request_semantics ? scalar : NULL);
 		return gql_scalar_property_type();
 	}
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound)
