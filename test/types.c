@@ -10134,12 +10134,24 @@ check_shared_unit_order(const GqlQuery *child, const GqlQuery *control, const Li
 	{
 		const GqlExpr *expr = lfirst(cell);
 		const GqlExpr *independent = lfirst(other);
+		const GqlExpr *value = expr;
+		const GqlExpr *wanted = independent;
 		GqlReturnItemSites item = gql_ungrouped_item(sites, expr);
 		const GqlValueType *field = gql_closed_field_type(row, expr->alias);
 		const GqlValueType *type = gql_projection_site_type(expr, item.operand->record, true);
 
 		VERIFY(field && type && !gql_type_precedence(field, type));
 		VERIFY(expr->kind == independent->kind);
+		if (expr->kind == GQL_EXPR_AGGREGATE)
+		{
+			VERIFY(expr->aggregate == independent->aggregate);
+			value = expr->operand;
+			wanted = independent->operand;
+			VERIFY((value == NULL) == (wanted == NULL));
+			if (expr->aggregate == GQL_AGG_COUNT)
+				VERIFY(field->family == GQL_TYPED_DEC && !field->nullable && !field->scale &&
+					   field->bounds.kind == GQL_BOUND_SIGNED && field->bounds.upper == 64);
+		}
 		if (expr->kind == GQL_EXPR_AGGREGATE && expr->operand)
 		{
 			GqlReturnItemSites ref = gql_ungrouped_item(control->sites, independent);
@@ -10151,7 +10163,28 @@ check_shared_unit_order(const GqlQuery *child, const GqlQuery *control, const Li
 			type = gql_projection_site_type(expr->operand, item.operand->record, false);
 			VERIFY(type && expected && !gql_type_precedence(type, expected));
 		}
+		if (value && value->variable)
+		{
+			const GqlValueType *declared = gql_closed_field_type(item.operand->record, value->variable);
+
+			VERIFY(value->from_ambient && wanted->from_ambient && declared);
+			VERIFY(wanted->variable && !strcmp(value->variable, wanted->variable));
+			VERIFY(value->kind == wanted->kind && value->counted_binding == wanted->counted_binding);
+			if (value->kind == GQL_EXPR_PROPERTY)
+			{
+				VERIFY(value->property && wanted->property && !strcmp(value->property, wanted->property));
+				declared = gql_scalar_property_type();
+			}
+			else
+				VERIFY(value->kind == GQL_EXPR_ELEMENT || value->kind == GQL_EXPR_ELEMENT_REFERENCE ||
+					   value->counted_binding);
+			VERIFY(!gql_type_precedence(type, declared));
+			if (expr->kind == GQL_EXPR_AGGREGATE && expr->aggregate != GQL_AGG_COUNT)
+				VERIFY(!gql_type_precedence(field, declared));
+		}
 	}
+	if (!written)
+		return;
 	VERIFY(list_length(written) == 3 && page->order_by);
 	order = check_bound_page(page, page->order_by, 2, list_length(child->program_input.record->fields), false);
 	foreach(cell, written)
@@ -10246,7 +10279,7 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 				VERIFY(!record && !child->program_input.record);
 			continue;
 		}
-		if (list_nth(written, index))
+		if (list_nth(written, index) || (list_length(child->projections) == 2 && sites->aggregate_row.table))
 			check_shared_unit_order(child, control->exists_match, list_nth(written, index));
 		present++;
 		second_sites += index % 2;
@@ -13830,6 +13863,44 @@ pg_gql_test_correlated_order(PG_FUNCTION_ARGS)
 		actual = gql_projection_site_type(key->expr, site->key.record, true);
 		VERIFY(actual && !gql_type_precedence(actual, expected));
 	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §20.9. COUNT of a binding uses its ID for execution but the
+ * argument is still a node or edge in the amended operand record. */
+PG_FUNCTION_INFO_V1(pg_gql_test_counted_reference);
+
+Datum
+pg_gql_test_counted_reference(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		nested = PG_GETARG_BOOL(1);
+	bool		node = PG_GETARG_BOOL(2);
+	bool		nullable = PG_GETARG_BOOL(3);
+	bool		explicit_id = PG_GETARG_BOOL(4);
+	GqlQuery   *query;
+	const GqlExpr *item;
+	GqlReturnItemSites sites;
+	const GqlValueType *host;
+	const GqlValueType *operand;
+	const GqlValueType *result;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query("ctx25", source);
+	if (nested)
+		query = checked_exists_child(query);
+	checked_return_row(query);
+	item = linitial(query->projections);
+	VERIFY(item->kind == GQL_EXPR_AGGREGATE && item->aggregate == GQL_AGG_COUNT && item->operand);
+	sites = gql_ungrouped_item(query->sites, item);
+	host = gql_closed_field_type(sites.operand->record, "host");
+	VERIFY(host && host->family == (node ? GQL_TYPED_NODE : GQL_TYPED_EDGE) && host->nullable == nullable);
+	result = checked_result_field(query, "z", GQL_TYPED_DEC, false, 0);
+	VERIFY(result->bounds.kind == GQL_BOUND_SIGNED && result->bounds.upper == 64);
+	operand = gql_projection_site_type(item->operand, sites.operand->record, false);
+	VERIFY(operand && (explicit_id ? operand->family == GQL_TYPED_ANY :
+					   !gql_type_precedence(host, operand)));
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

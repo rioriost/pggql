@@ -1813,6 +1813,8 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(rules[key].verdict, "pass", key)
             self.assertIn("query_minimum/read_effects", rules[key].tests.split())
         self.assertIn("query_minimum/catalog_action", rules["4.7.7:D2"].tests.split())
+        for key in ("14.11:SR11", "14.11:GR3", "20.9:SR8", "16.17:SR5"):
+            self.assertIn("query_minimum/shared_fixed_aggregates", rules[key].tests.split(), key)
         for key in ("14.11:SR11", "14.11:GR3", "14.11:GR4", "16.17:SR5"):
             self.assertIn("query_minimum/shared_unit_pairs", rules[key].tests.split(), key)
         for key in ("14.11:GR3", "14.11:GR4"):

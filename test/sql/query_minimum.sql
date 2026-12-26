@@ -3456,6 +3456,87 @@ BEGIN
     END LOOP;
 END $shared_exists_bound_conditional_headings$;
 ROLLBACK;
+
+-- §§14.11, 16.17 and 20.9. The ID used to count a singleton
+-- does not change the declared type of the written operand.
+BEGIN;
+CREATE FUNCTION pg_temp.countref(text,boolean,boolean,boolean,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_counted_reference' LANGUAGE C STRICT;
+DO $shared_fixed_aggregates$
+DECLARE
+    node boolean;
+    opt boolean;
+    explicit_id boolean;
+    nested boolean;
+    src record;
+    form record;
+    quantifier text;
+    keys text;
+    items text;
+    arms text;
+    control text;
+    q text;
+    flags text[];
+BEGIN
+    FOR node,opt,explicit_id,nested IN
+        SELECT * FROM unnest(ARRAY[true,false]) n CROSS JOIN unnest(ARRAY[false,true]) o
+        CROSS JOIN unnest(ARRAY[false,true]) i CROSS JOIN unnest(ARRAY[false,true]) a
+    LOOP
+        q := CASE WHEN opt THEN 'OPTIONAL ' ELSE '' END||'MATCH '||
+             CASE WHEN node THEN '(host:FixedMissing)' ELSE '()-[host:FixedMissing]->()' END||
+             CASE WHEN nested THEN ' RETURN EXISTS { ' ELSE ' ' END||
+             'RETURN COUNT('||CASE WHEN explicit_id THEN 'GRAPH_ID(host)' ELSE 'host' END||') AS z'||
+             CASE WHEN nested THEN ' } AS hit' ELSE '' END;
+        ASSERT pg_temp.countref(q,nested,node,opt,explicit_id),q;
+    END LOOP;
+    PERFORM gql.request('INSERT (:FixedH {word:1})-[:FixedR {word:2}]->(:FixedD {word:3}),
+                                (:FixedH {word:4})-[:FixedR {word:5}]->(:FixedD {word:6})');
+    FOR src IN SELECT * FROM (VALUES
+        ('MATCH (host:FixedH)-[e:FixedR]->(dst:FixedD) ',2,1),
+        ('OPTIONAL MATCH (host:FixedH)-[e:FixedR]->(dst:FixedD) ',2,1),
+        ('OPTIONAL MATCH (host:FixedH)-[e:FixedMissing]->(dst:FixedD) ',1,0),
+        ('MATCH (host:FixedH)-[e:FixedMissing]->(dst:FixedD) ',0,0)
+    ) AS sources(prefix,nrows,bound) LOOP
+        q := src.prefix||'RETURN COUNT(host) AS z,COUNT(e) AS a,COUNT(*) AS c';
+        ASSERT (SELECT count(*)=src.nrows AND count(*) FILTER
+                       (WHERE z=src.bound AND a=src.bound AND c=1)=src.nrows
+                FROM gql.request(q) t(z bigint,a bigint,c bigint)),q;
+        FOR form IN SELECT * FROM (VALUES
+            ('COUNT(host)','COUNT(e)',false),
+            ('MIN(host)','MAX(e)',false),
+            ('MIN((e))','MAX((host))',false),
+            ('e','MIN(host)',false),
+            ('COUNT(host.word)','MIN(e.word)',true),
+            ('MIN((host).word)','MAX((e.word))',true),
+            ('COUNT(host)','e.word',false),
+            ('COUNT(host)','COUNT(host.word)',false),
+            ('MIN(COALESCE(host,dst))','MAX(COALESCE(e,e))',false),
+            ('MIN(CASE WHEN host IS NULL THEN dst ELSE host END)','COUNT(e)',false),
+            ('MIN(CASE host WHEN IS NULL THEN 1 ELSE 2 END)','COUNT(e)',false),
+            ('MIN(NULLIF(host,dst))','MAX(e)',false),
+            ('MAX(CASE WHEN host=dst THEN 1 ELSE 0 END)','COUNT(e)',false)
+        ) AS expressions(z,a,open_extremum) LOOP
+        FOREACH quantifier IN ARRAY ARRAY['','DISTINCT '] LOOP
+        FOREACH keys IN ARRAY ARRAY['',' ORDER BY z DESC,z ASC,a',' ORDER BY a,z DESC,z ASC'] LOOP
+            items := quantifier||form.z||' AS z,'||form.a||' AS a'||keys;
+            arms := 'WHEN EXISTS { RETURN '||items||' } THEN FALSE '||
+                    'WHEN EXISTS { RETURN '||replace(quantifier||form.z||' AS y,'||form.a||
+                    ' AS b','.word','.missing')||translate(keys,'za','yb')||' } THEN TRUE ';
+            q := src.prefix||'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+            control := src.prefix||'RETURN CASE '||arms||'ELSE TRUE END AS v';
+            flags := CASE WHEN form.open_extremum OR (form.a='e.word' AND keys<>'')
+                          THEN ARRAY['GA04'] ELSE ARRAY[]::text[] END;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+               AND ARRAY(SELECT DISTINCT feature_id FROM gql.flag(q,'ctx25'))=flags,control;
+            ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,false),control;
+            ASSERT (SELECT count(*)=src.nrows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
+                    FROM gql.request(q) t(v boolean)),control;
+        END LOOP;
+        END LOOP;
+        END LOOP;
+    END LOOP;
+END $shared_fixed_aggregates$;
+ROLLBACK;
 DROP FUNCTION pg_temp.check_shared_exists_return_sites(text,text,integer,boolean,boolean,gql.parameter[],integer);
 
 -- §§4.8.1 and 20.11 SR 3 b). Each shared raw property projection

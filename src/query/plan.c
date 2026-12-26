@@ -10310,7 +10310,10 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 				const GqlQuery *owner = find_ambient_select_input(query, operand->variable);
 
 				if (owner == NULL || find_entity(bindings, operand->variable) >= 0)
+				{
+					operand->counted_binding = true;
 					operand->kind = GQL_EXPR_GRAPH_ID;
+				}
 			}
 			resolve_expression(query, bindings, operand, graphid, -1, GQL_USE_OPEN_SCALAR);
 		}
@@ -46611,18 +46614,94 @@ bind_exists_unit_occurrence_input(const GqlExistsRun *run, GqlQuery *child,
 	child->program_input = representative->program_input;
 }
 
+/* A fixed element must be visible at this MATCH prefix and present
+ * with the same kind in the child's actual incoming record. */
+static bool
+bind_exists_unit_reference(const GqlExpr *value, const GqlValueType *record, GqlBindings *scope)
+{
+	const GqlBindings *outer = scope->ambient;
+	const GqlValueType *field;
+	const GqlBinding *binding;
+	int			index;
+
+	if (!outer || !value || !value->variable ||
+		(value->kind != GQL_EXPR_VARIABLE &&
+		 !(value->kind == GQL_EXPR_PROPERTY && value->property && !value->property_exists &&
+		   !value->pattern_property && !value->elementwise && !value->cast_map_property &&
+		   !value->source_column && !value->operand)))
+		return false;
+	index = find_visible_entity(outer, value->variable, scope->ambient_pattern_end);
+	if (!binding_uses_property_map(outer, index))
+		return false;
+	binding = &outer->entities[index];
+	field = gql_closed_field_type(record, value->variable);
+	if (!field || !field->open || field->family != (binding->node ? GQL_TYPED_NODE : GQL_TYPED_EDGE) ||
+		!open_match_reference_declared(binding))
+		return false;
+
+	/* Use the same inherited slots as plan_nested_fixed. Only the
+	 * referenced slots need initialization for this standalone RETURN.
+	 * Reuse storage across occurrences but never share their read flags. */
+	if (!scope->entities)
+		scope->entities = palloc0_array(GqlBinding, outer->count);
+	scope->count = scope->first_local = scope->capacity = outer->count;
+	scope->entities[index] = (GqlBinding) {
+		.node = binding->node, .graph = binding->graph, .inherited_open_reference = true};
+	return true;
+}
+
+/* Check every leaf before resolving a choice or comparison on
+ * the unit row. A simple CASE supplies its own selector. */
+static bool
+bind_exists_unit_scalar(const GqlScalarExpr *expr, const GqlValueType *record,
+						GqlBindings *scope, bool *found)
+{
+	check_stack_depth();
+	for (; expr; expr = gql_scalar_tail(expr))
+	{
+		if (!exists_heading_input(expr))
+			return false;
+		switch (expr->kind)
+		{
+			case GQL_SCALAR_REFERENCE:
+				*found = true;
+				return bind_exists_unit_reference(expr->reference, record, scope);
+			case GQL_SCALAR_CASE_OPERAND:
+				return true;
+			case GQL_SCALAR_IS_TEST:
+				if (expr->comparison != GQL_COMPARE_IS_NULL && expr->comparison != GQL_COMPARE_IS_NOT_NULL)
+					return false;
+				break;
+			case GQL_SCALAR_NULLIF:
+			case GQL_SCALAR_COMPARE:
+			case GQL_SCALAR_OR:
+			case GQL_SCALAR_AND:
+			case GQL_SCALAR_NOT:
+			case GQL_SCALAR_XOR:
+				break;
+			default:
+				if (!is_choice(expr))
+					return exists_heading_projection(expr);
+				break;
+		}
+		if (!bind_exists_unit_scalar(expr->left, record, scope, found) ||
+			(expr->otherwise && !bind_exists_unit_scalar(expr->right, record, scope, found)))
+			return false;
+	}
+	return true;
+}
+
 /* §§14.11 GR 3 b), 16.17 SR 5. A shared EXISTS plan only
  * decides nonemptiness. Resolve the written unit items and their
  * public sort aliases in each occurrence, without running them. */
 static bool
-exists_closed_unit_items(const GqlExistsRun *run, const GqlQuery *child,
-						 const GqlQuery *representative)
+prepare_exists_unit_items(const GqlExistsRun *run, const GqlQuery *child,
+						 const GqlQuery *representative, GqlBindings *scope)
 {
 	const GqlWorkingTypes *input = &representative->program_input;
 	ListCell   *cell;
 
-	if ((child->grouping != GQL_GROUP_IMPLICIT &&
-		 (child->grouping != GQL_GROUP_NONE || !child->result_page.order_by)) ||
+	if ((child->grouping != GQL_GROUP_IMPLICIT && child->grouping != GQL_GROUP_NONE) ||
 		child->return_star_position || child->implicit_exists_result || !child->projections ||
 		!exists_occurrence_body(child) || !exists_standalone_body(child) ||
 		child->result_page.limit || child->result_page.offset ||
@@ -46633,8 +46712,7 @@ exists_closed_unit_items(const GqlExistsRun *run, const GqlQuery *child,
 		return false;
 
 	/* Check the whole scope before changing any item. An aggregate
-	 * with no operand is COUNT(*). No local or ambient names are
-	 * needed to resolve a closed scalar on the unit table. */
+	 * with no operand is COUNT(*). */
 	foreach(cell, child->projections)
 	{
 		const GqlExpr *item = lfirst(cell);
@@ -46652,8 +46730,17 @@ exists_closed_unit_items(const GqlExistsRun *run, const GqlQuery *child,
 			if (!value && item->aggregate == GQL_AGG_COUNT)
 				continue;
 		}
-		if (!value || value->kind != GQL_EXPR_COMPOUND ||
-			!exists_heading_projection(value->compound))
+		if (!value)
+			return false;
+		if (value->kind == GQL_EXPR_COMPOUND)
+		{
+			bool		found = false;
+
+			if (!exists_heading_projection(value->compound) &&
+				(!bind_exists_unit_scalar(value->compound, input->record, scope, &found) || !found))
+				return false;
+		}
+		else if (!bind_exists_unit_reference(value, input->record, scope))
 			return false;
 	}
 	foreach(cell, child->result_page.order_by)
@@ -46669,24 +46756,26 @@ exists_closed_unit_items(const GqlExistsRun *run, const GqlQuery *child,
 }
 
 static void
-bind_exists_unit_items(GqlQuery *child, const GqlQuery *representative)
+bind_exists_unit_items(GqlQuery *child, const GqlQuery *representative, GqlBindings *bindings)
 {
-	GqlBindings bindings = {.query = child};
 	GqlQueryPlan plan = {.request_semantics = true};
 	Oid			graphid = gql_type_oid("graphid");
 	ListCell   *cell;
 
+	child->ambient_query = representative->ambient_query;
+	child->ambient_pattern_end = representative->ambient_pattern_end;
 	child->program_input = representative->program_input;
 	child->working_graph = representative->working_graph;
-	resolve_result_layout(child, &bindings, &plan, graphid, NULL);
+	resolve_result_layout(child, bindings, &plan, graphid, NULL);
 	foreach(cell, child->projections)
-		resolve_result_expr(child, &bindings, &plan, lfirst(cell), graphid, GQL_USE_PROJECTION);
+		resolve_result_expr(child, bindings, &plan, lfirst(cell), graphid, GQL_USE_PROJECTION);
 	resolve_working_types(child, &plan, NULL, NIL, false);
 }
 
 static void
-bind_exists_occurrence_sites(const GqlExistsRun *run)
+bind_exists_occurrence_sites(const GqlExistsRun *run, const GqlBindings *outer)
 {
+	GqlBinding *inherited = NULL;
 	const GqlQueryPlan unit = {.request_semantics = true};
 	ListCell   *occurrence;
 	ListCell   *order;
@@ -46708,10 +46797,21 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 		if (child->sites || !representative->sites ||
 			!gql_unit_child_input(&representative->program_input))
 			continue;
-		if (exists_closed_unit_items(run, child, representative))
+		if (child->grouping == GQL_GROUP_IMPLICIT || child->result_page.order_by)
 		{
-			bind_exists_unit_items(child, representative);
-			continue;
+			GqlBindings scope = {.query = child, .ambient_pattern_end = run->ambient_pattern_end,
+				.entities = inherited};
+			bool		ready;
+
+			if (outer && outer->query == run->ambient_query)
+				scope.ambient = outer;
+			ready = prepare_exists_unit_items(run, child, representative, &scope);
+			inherited = scope.entities;
+			if (ready)
+			{
+				bind_exists_unit_items(child, representative, &scope);
+				continue;
+			}
 		}
 		bind_exists_unit_occurrence_input(run, child, representative);
 		/* Build the child's result from its own projection and the
@@ -46745,6 +46845,8 @@ bind_exists_occurrence_sites(const GqlExistsRun *run)
 		}
 		resolve_working_types(child, &unit, lexical_projection, lexical_heading, lexical_star);
 	}
+	if (inherited)
+		pfree(inherited);
 }
 
 /* §§5.3.2.4 and 19.4. Nonemptiness can be decided without reading
@@ -46904,7 +47006,7 @@ resolve_exists_match_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPl
 			emit_exists_probe_dispatch(&sql, query, bindings, plan, graphid, run, row_guard,
 									   &inputs, occurrence, selector, 0, probes);
 		if (plan->request_semantics)
-			bind_exists_occurrence_sites(run);
+			bind_exists_occurrence_sites(run, bindings);
 		if (selector != NULL)
 			pfree(selector);
 		if (run->selects_arm)
@@ -50712,8 +50814,11 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 	/* §§14.10 SR 4 and 16.17 SR 5. A terminal alias takes its
 	 * declaration from the amended record after RETURN expansion.
 	 * The physical key may have only a column number, or a carrier
-	 * copied by bind_projected_order_type for a mixed key list. */
-	if (row && expr->kind == GQL_EXPR_VARIABLE && expr->variable)
+	 * copied by bind_projected_order_type for a mixed key list.
+	 * §20.9. COUNT of a singleton keeps its written argument
+	 * declaration. An explicit GRAPH_ID expression is a different value. */
+	if (row && expr->variable && (expr->kind == GQL_EXPR_VARIABLE ||
+								  (expr->kind == GQL_EXPR_GRAPH_ID && expr->counted_binding)))
 	{
 		binding_type = gql_closed_field_type(row, expr->variable);
 		if (binding_type)
