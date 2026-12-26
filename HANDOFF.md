@@ -1,3 +1,94 @@
+<a id="p1-arithmetic-exists"></a>
+## P1 数値演算の結果型、EXISTS と単純 CASE の静的検査（2026-12-26 JST）
+
+`a5e10e4` から `codex/p1-plan-470e17a` で継続。最終検証対象は
+`4848e030260f72ae2228dd76448b4c4c7c11ffe6`（tree `3cadda4846665ef5593b0d5449d85467f684556b`）。
+ローカル main は `470e17a`。**P1 は未達**。文書を含む作業ブランチ先端から
+[完了計画](docs/p1_plan_ja.md)の単純 CASE のセレクターを調べる。
+
+### §14.10 SR4、§16.17 SR5 と数値式の宣言型
+
+[終端の公開別名](HANDOFF.md#p1-null-inputs)の回帰 `terminal_aliases` を最終候補でも実行した。
+`ORDER BY z DESC,z ASC,a` の方向は降順・昇順・昇順。通常・DISTINCT と空入力で、`RETURN z,a` は
+列 1,1,2、`RETURN *` は展開後の a,z に対して 2,2,1。いずれも NODE,NODE,EDGE。
+`RETURN z AS a,a AS z` は 2,2,1 で EDGE,EDGE,NODE。先の z の指定が優先される。
+[配布物の対照](.local-work/p0/p1-c23-when/4848e03/terminal.log)も各版で行順 48 例と計算式併用 4 例が一致し、
+方向・列番号の誤り 3 例を検出した。GA04・GQ14 は追加対照。書換え前の全キーと外側の固定名の
+扱いが残るため、両規則は部分のまま。
+
+- `4acfad1`。§20.21 SR1(a)・ID063 と §21.2 SR67(a) を照合した。片側の近似数から演算結果が
+  FLOAT64 と決まる場合、`NULL=(NULL+1e0)` の比較側の NULL に NULL 許容 FLOAT64 を与える。
+  [回帰](test/sql/query_minimum.sql)の `approximate_context` で直接比較、単純 CASE、NULLIF、
+  反復 254～256 回の初項と末尾を検査した。`numeric_sites` でキーと RETURN の宣言を別々に観測。
+  [各版の配布物](.local-work/p0/p1-c25-numeric/4acfad1/extra.log)で 1,740 例に比較型を新たに確認し、
+  位取りの正しい 24 例と 1 だけ異なる 24 例を区別した。
+  [§4.8.1 の入力 10・出力 3 方向](.local-work/p0/p1-c25-numeric/4acfad1/routes.log)を標本に加えた。
+  全 807 方向のうち標本 95、明示指定 27、要審査 685。
+- 算術式内の NULL の入力型は別問題。
+  [修正前の計測用 PG18.7](.local-work/p0/p1-c25-numeric/obs/peer.txt)で `NULL*(1/1)` の NULL に
+  具体的な宣言がなく、積の位取りは 1000。`NULLIF(1/1,1/1)*(1/1)` は 2000、
+  `CAST(NULL AS DECIMAL(6,3))*(1/1)` は 1003。ID063～067 の結果規則から入力型を逆算せず、
+  片側だけに数値の宣言がある場合、型タグのないホスト入力、実行時に差し替える演算は保留した。
+
+### 条件の出現ごとの検査
+
+- `bc7e4b8`。§5.3.2.4 D4、§19.4、§20.7 SR1、§20.21 SR3。固定パターンの
+  `EXISTS { RETURN NULL=(NULL+NULL) AS h }` の子を共有前に検査する。WHERE、未選択の枝、空入力、
+  520 個の先行式の後でも `42000`。型が正しい `1/0` は評価時だけ `22012`。
+  [各版の子問合せ 936 例](.local-work/p0/p1-c17-exists/bc7e4b8/extra.log)で 648 例を新たに拒否、
+  成功 280 例とゼロ除算 8 例は不変。別の対照で 16 例を新たに拒否し、選択式を含む 432 例で
+  FLOAT64 の比較型を確認した。`NULLIF(NULL,1e0)+1` の比較相手は結果型の根拠に含めない。
+  集約・折り畳み・大規模な子の全経路は未確認。
+- `4848e03`。§20.7 SR2(c,e,g)（Cor.1）、§19.3、§21.2 SR67、§20.21 SR3。
+  `CASE NULL WHEN = (NULL+NULL) THEN TRUE ELSE FALSE END` は検索 CASE と同じく `42000`。
+  他の WHEN も見て型の供給元がない場合だけ拒否する。入れ子の真理値、独立した EXISTS との併用、
+  連続 MATCH の各 WHERE を含む。`when_arithmetic` は拒否 320 例と受理対照 7 例。
+  複数の WHEN が異なる型を与える場合の宣言は保留した。
+  [配布物の各版 5,712 例](.local-work/p0/p1-c23-when/4848e03/extra.log)のうち、1,440 例の調査で
+  新たに 128 例を拒否（セレクター 48、入れ子 48、連続 MATCH 28、EXISTS 併用 4）。
+  成功 852、`42000` が 480、`22012` が 108。別の比較対照でも 12 例と 8 例を新たに拒否した。
+
+### 次の再現例
+
+[追加の 540 例](.local-work/p0/p1-c23-when/4848e03/compare.log)は
+[PG18.7](.local-work/p0/p1-c23-when/4848e03/compare18.txt) と
+[PG19.0](.local-work/p0/p1-c23-when/4848e03/compare19.txt) で一致した。
+`CASE COALESCE((NULL+NULL),1) WHEN = (NULL) THEN TRUE ELSE FALSE END` は単位行で FALSE。
+検索 CASE の条件を `COALESCE((NULL+NULL),1)=(NULL)` にすると `42000`。
+先頭引数が `-NULL`、代替が 1e0、展開した検索 CASE がセレクター、WHEN IS NULL、空入力、2 行でも差がある。
+直接の述語・検索 CASE は 72 例を拒否、対応する単純 CASE 側は 72 例を受理した。いずれもフラグなし。
+末尾引数や型付き NULL 等の対照 396 例は受理。判定を上げない。
+[プランナ](src/query/plan.c)の `resolve_scalar_comparison_nulls` と `check_nested_choice_null_signs` で
+セレクターと各 WHEN 内の独立した条件をどこまで検査しているか調べる。
+
+### 検証の記録
+
+[4acfad1](.local-work/p0/p1-c25-numeric/4acfad1/integrity.log)、
+[bc7e4b8](.local-work/p0/p1-c17-exists/bc7e4b8/integrity.log)、
+[4848e03](.local-work/p0/p1-c23-when/4848e03/integrity.log) は各候補ごとに同一アーカイブで検証。
+Git の 702 ファイルとモード、補正済み ISO 索引、実行用・審査用指紋を照合。静的検査 48 件。
+Linux arm64、UTF-8、GC04・GG01。各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、
+全 TAP 6 ファイル 248 件、構成別の Unicode 試験が通過。skip・TODO なし。3,651 行の台帳を
+各版のログから再計算した。`c2fc9ef` から順に 10、7、[3 規則](.local-work/p0/p1-c23-when/4848e03/bookworm/delta.json)
+の根拠・試験参照のみ変化し、適用範囲・判定は不変。
+
+| PG18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分 125 件](.local-work/p0/p1-c23-when/4848e03/open.csv)は個別 123 件と包括要件 2 件。
+§24.2 の前提はモデルで合格 299・部分 57、意味論で合格 1,190・部分 123。`conformance_percent=null`。
+[最終候補の入力指紋](.local-work/p0/p1-c23-when/4848e03/fingerprints)は実行用
+`2d109cb02b0721ddc3996ca003bf98f7cbf6d536e8be760bae34cb61243061d2`、
+審査用 `d69643e0a71e4b300908eaa422a168ee7d28177f62560c56a02a28104d0eaf3e`。
+両版で Debian パッケージと実行用ファイルを照合し、起動を確認。amd64、Dockerfile のビルド、
+P2 Lean、P3 Frama-C は未検証。タグ作成・公開なし。この Mac の Git 管理外の証拠一覧と SHA-256 を以下に示す。
+
+- [4acfad1](.local-work/p0/p1-c25-numeric/evidence.sha256) `d6c526cc603d405486ae86c371fdcfe1739c7ea63dbc210c44475cd2bba342d4`
+- [bc7e4b8](.local-work/p0/p1-c17-exists/evidence.sha256) `d471979509b74dca9dcda02244d66c4502c5880d7703a7ed3aee4e13ea437f07`
+- [4848e03](.local-work/p0/p1-c23-when/evidence.sha256) `f6058f0259f0bd475867a183caf1e8ab6b0a2fcf5ddf4878cd36cd91550dff42`
+
 <a id="p1-null-inputs"></a>
 ## P1 終端 ORDER BY の再検証と数値入力の型（2026-12-26 JST）
 
