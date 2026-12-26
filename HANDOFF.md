@@ -1,3 +1,74 @@
+<a id="p1-return-identifier"></a>
+## P1　RETURN の明示別名の綴り・正規名と重複診断（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `9ad92ca` から継続。ローカル main は `470e17a`。
+検証候補は `574157aa51098614f7384f070b76383df27cdd89`（tree `749b93b4c203c9a965cc52ea167c421ffdc59208`）。
+**P1 は未達**。今回の新規合格は 0 件。[完了計画](docs/p1_plan_ja.md)に次の調査を記載した。
+
+### C5・C19　§4.8.1 D3・D4、§14.11 SR9、§21.3 SR19～21・24
+
+- [規格の照合](docs/iso_24_2_ja.md)では、IW023 の正規名は復号した綴り。引用符の有無、種類、
+  二重化やエスケープの書き方が違っても、復号後に等しければ重複する。予約語の検査を除き、
+  大小文字は区別する。合成文字と分解列、末尾の空白の有無も区別する。
+- [パーサー](src/query/parse.c)は名前を読んだ後のトークンを重複時の診断位置にしていた。
+  `RETURN 1 AS "tag", 2 AS tag` では[修正前の28文字目](.local-work/p0/p1-return-identifier/old67/client.log)から
+  2つ目の名前の先頭（25文字目）に修正した。暗黙別名では変数の先頭を使う。
+  SQLSTATE 42000、復号名、判定条件は変えていない。位置は製品の診断品質として検査する。
+- [型検査](test/types.c)は 11 種の射影、量指定子の省略・ALL・DISTINCT、MATCH・OPTIONAL MATCH の
+  66 例で原文の範囲、公開名、宣言型と NULL 許容性を照合した。明示別名では通常の識別子（706→709）、
+  区切り識別子（706→711）、§21.2 の二重引用符とバッククォートの引用列（711→634/635）で
+  非グループ項目の宣言時の固定レコードと局所表を確認した。星印や暗黙別名の綴りは推定しない。
+  [回帰](test/sql/query_minimum.sql)では空入力でも 15 組の同名を両形式の `gql.flag` と
+  `gql.request` が拒否することを確認した。[libpq の回帰](test/client.c)では 5 例を同じ 3 API で検査した。
+- [両版で各 1,260 例](.local-work/p0/p1-return-identifier/574157a/identifiers.log)の追加照合で、
+  同名 648 例は同じ診断、異名 612 例は機能報告なしで成功した。
+  [診断位置の追加試験](.local-work/p0/p1-return-identifier/574157a/cursors.log)は
+  共通処理を通る RETURN と SELECT、長い UTF-8 入力、任意機能 GL11 も含め、各版 1,200 例。
+  任意機能の結果は最低適合の合格件数に含めない。
+- 識別子の出力継承とグループ項目の入力は未確定。§4.8.1 D3・D4 は部分判定を維持する。
+  次は C28 の §21.3 SR22～23 と §14.10 SR4 の公開別名・整列用の生成名を照合する。
+
+### 検証後の整理
+
+[終了処理](.local-work/p0/p1-return-identifier/finish.sh)で指紋を照合してから、
+Git と一致した展開先 702 ファイルとアーカイブ・パッケージ 9 点（合計 398.5 MiB）を削除した。
+[削除記録](.local-work/p0/p1-return-identifier/574157a/cleanup.json)と照合用スクリプト、
+ログ、台帳は保存した。事前試行で作成したアーカイブとモジュールも削除済み。
+終了処理の再実行は保存資料だけを照合する。今後も候補ごとに新しい検証先で再ビルドし、照合後に整理する。
+次の候補では対象のコミットと比較元を更新し、パッケージ作成後に
+[診断位置の試験](.local-work/p0/p1-return-identifier/cursor67.sh)も追加 SQL とは別に実行する。
+[照合スクリプト](.local-work/p0/p1-return-identifier/checkcursor67.py)で各版のモジュールと突き合わせる。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-return-identifier/574157a/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+前回の[検証用コンテナの設定](.local-work/p0/p1-open-null-arithmetic/ee781df/tmpfs.diff)を継続し、
+`/tmp` に tmpfs を使い、メモリ上限を 12g にした。製品の設定に変更はない。
+[両版の静的ライブラリ 3 点とライセンス](.local-work/p0/p1-return-identifier/574157a/icu67.log)は
+それぞれ今回のログと `19af314` の記録の SHA-256 に一致した。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`19af314` との差](.local-work/p0/p1-return-identifier/574157a/bookworm/delta.json)は
+§4.8.1 D3・D4 の判定根拠のみ。
+[配布物での追加試験 各 88 本](.local-work/p0/p1-return-identifier/574157a/verify-aux.log)のログと配布物の指紋も照合。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-return-identifier/574157a/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-return-identifier/574157a/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-return-identifier/574157a/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `ef01b040aca12626216a90cc2e809d4c5e2a54c4caa97dae85be07cbf733ec67`
+- 実行入力 `f7f66eef154e8457eca6368c5a34d35c020ec8b38fe0e64b089b917e1caf9721`
+- 台帳入力 `32bd1ad64a81a24822f07659c09286d23af9b0988a6914d7dba983cadf55294b`
+- [証拠一覧](.local-work/p0/p1-return-identifier/evidence.sha256) `d08d136a72b33d6ee1c030131c8b31c5e96bc5af8db3ce21b76cbdcb9a16a68c`
+
 <a id="p1-return-alias-input"></a>
 ## P1　RETURN の別名と識別子への入力継承（2026-12-26 JST）
 
