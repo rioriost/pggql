@@ -46,6 +46,9 @@ COALESCE の検査を `64590ed` で、集約列と並ぶ結果式と EXISTS の�
 因子の型を一致させた。長い積で項数制限に掛かった 228 例も両版で解消した。
 §20.21 SR1～3・GR5、§21.2 SR67 は部分を維持する。
 [重複する終端キー](../HANDOFF.md#p1-terminal-tail)の `c22098a` で、物理的に省く末尾の指定も検査した。
+[相関した子](../HANDOFF.md#p1-correlated-order)の `72fbed5` で、固定名と補助列、各指定の型を検査した。
+[集約と公開別名](../HANDOFF.md#p1-aggregate-alias-order)の `4281318` で、
+暗黙のグループ化の後に開放プロパティの別名から GA04 が消える不具合を修正した。
 配布用と同期の各版で合格 1,200、部分 125。
 共有 ICU 72 の追加対照では合格 1,196、部分 125、未検証 4。いずれも最低適合の表明は保留する。
 
@@ -147,7 +150,7 @@ D2 の実入力、C17 の CASE/CHAR_LENGTH、AVG の期待値は個別に再評�
 
 | SR5 | 確認した条件 | 残る確認 |
 | --- | --- | --- |
-| (a)(b) キーと方向 | [構文検査](../test/sql/query_binding_tables.sql)の `sort_derivation` と [中間の整列](../test/sql/query_minimum.sql)の `anonymous_sort_keys`。省略、ASC、ASCENDING、DESC、DESCENDING とキーの交換を検査。2 回目の ORDER BY で指定が独立することを確認。 | `terminal_aliases` と `terminal_tail` は先頭および非先頭と同名の指定を検査した。相関した子や集約への書換えで重複する各出現を調べる。 |
+| (a)(b) キーと方向 | [構文検査](../test/sql/query_binding_tables.sql)の `sort_derivation` と [中間の整列](../test/sql/query_minimum.sql)の `anonymous_sort_keys`。省略、ASC、ASCENDING、DESC、DESCENDING とキーの交換を検査。2 回目の ORDER BY で指定が独立することを確認。 | `terminal_aliases` と `terminal_tail` は先頭および非先頭と同名の指定を検査した。`correlated_order` では 522 個の指定まで観測した。集約後の複合式と変換を伴う経路の網羅性を審査する。 |
 | (c)(d) 入力 | [型検査](../test/types.c)の `conditional_sort_keys` で両ページの子から p、n、e、m1～m13 の全 16 フィールドと実体単位表を観測。後続の m14 は未定義。空入力と NULL 拡張を区別した。 | `prefix_sort_keys` で異なる MATCH の後の 3 列と 5 列を区別。まとめる計画で一時的に構成するレコードは、子がない各キーの入力を直接観測できていない。 |
 | (e) 各式の型 | [プランナ](../src/query/plan.c)で ID に変換する CASE・COALESCE・NULLIF と MIN・MAX の参照型、NULL 許容性を検査。閉鎖グラフの GG02 は JSONB と宣言型の区別を調べる追加対照。 | 終端の明示列、別名の交換、星印の展開、GQ14 の計算式と同居する別名を確認。整列前の書換えで、未確認の式の種類と適用条件を列挙する。 |
 
@@ -213,14 +216,20 @@ ID085 に照らし、入力自体の型と PostgreSQL の格納型を区別し�
 確定した数値型と未解決の印を区別する。後者から ID085 の適用も具体的な位取りも推定しない。
 CAST の任意機能は対照に限る。宣言精度を超える演算と SQL 出力時の格納限界も区別する。
 
-**次は §14.4 SR5(c)(d)・§14.10 SR4(c)・§14.11 SR6・§16.17 SR5 と §4.8.1 を相関した RETURN で照合する。**
-[PG18 の予備調査](../HANDOFF.md#p1-terminal-tail)で見た、端点を再利用した場合だけ
-固定名の NULL 許容性が変わる組を回帰に移す。子の必須 MATCH と OPTIONAL MATCH も対にする。
-`MATCH (p) RETURN EXISTS { MATCH (p)-[a]->(z) RETURN * ORDER BY a,z DESC,z ASC } AS hit`
-で、固定レコードの p、補助列を含む作業表、補正後のレコード、公開する a と z、実体単位表を
-計画段階で分けて観測する。明示の `p AS z,a`、固定名と衝突する別名、通常・DISTINCT、空入力と
-NULL 拡張を対照にする。任意機能が付く未公開名の指定は分ける。
-相関した EXISTS の成否から子の宣言型や行順は推定しない。
+[相関時の終端キー](../HANDOFF.md#p1-correlated-order)は、固定レコードの p と子の a・z、
+公開列と補助列、短縮前の全指定、残る物理キーの単位表を分けて確認した。親の NULL 許容性を
+子の必須 MATCH が変えるのは端点として再使用するとき。固定名を非 DISTINCT の表にも含める
+解釈の問題は残る。[集約時の対照](../HANDOFF.md#p1-aggregate-alias-order)では、
+数値の MIN・MAX と反復した別名に対する宣言型、DISTINCT 前の NULL 除去警告を確認した。
+明示の GROUP BY は GQ15。式の内側の集約で 42000 となる対照は §20.1 SR7 の審査と分ける。
+
+**次は C19 の §14.11 GR3・GR4 と §16.17 SR5 を、単位集約の結果を投影する時点で照合する。**
+同一の値を返す 2 行について、NULL を除去する集約を 1 回だけ書いて別名を 2 度参照した場合と、
+集約を 2 か所に書いて別々に公開した場合を分ける。配布物では警告 01G11 が DISTINCT 前の NULL 入力数と集約の記述数に
+対応することを確認した。列ごとの宣言型と NULL 許容性、各式の入力、DISTINCT 前の
+射影数を独立に測定する。式を共有する経路としない経路について、
+空入力・NULL 拡張・相関した EXISTS で元の入力表への復帰も確認する。
+診断がない匿名 MATCH を先に扱い、開放プロパティの GA04 と任意機能の対照を区別する。
 
 [和と符号の計測](../HANDOFF.md#p1-signed-factors)の `1e0 + -NULL` は入力型が一意か未確定。
 比較用の注釈を算術の結果から逆算する根拠にはできない。

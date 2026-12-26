@@ -1,3 +1,81 @@
+<a id="p1-correlated-order"></a>
+## P1 相関した RETURN と集約後の公開別名（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` で `daa2d15` から継続。ローカル main は `470e17a`。
+最終候補は `42813187ea1d72bdc3c3d8230707b72ec15d4783`（tree `e9c1680624ccd004fdfc4b1cd74c0b939b0fd2dc`）。
+**P1 は未達**。文書更新を含む作業ブランチ先端から[完了計画の C19](docs/p1_plan_ja.md)を続ける。
+以下は PostgreSQL 18.7 と 19.0 の各版での件数。
+
+### §14.10 SR4・§14.11 SR11・§16.17 SR5
+
+- [規格との対応](docs/iso_24_2_ja.md)。外側の p は固定レコードにあり、子の星印は局所列 a と z を
+  名前順に展開する。[先頭を逆方向に再指定する対照](HANDOFF.md#p1-terminal-aliases)も
+  [同じ配布物](.local-work/p0/p1-order-aggregate/4281318/check-tail.log)で確認した。
+  `ORDER BY z DESC,z ASC,a` は星印で 2,2,1（NODE・NODE・EDGE）。
+  最初の z の方向が有効で、同値なら a で比較する。
+  `ORDER BY a,z DESC,z ASC` の列番号は星印で 1,2,2、`z,a` で 2,1,1。
+  `z AS a,a AS z` は星印と同じ列番号でノードと辺の型が逆になる。`p AS z,a` では z の型を
+  p と照合した。外側の p が NULL 許容のとき、必須 MATCH でその端点を再使用する場合だけ
+  p は NULL を許さなくなる。子の OPTIONAL MATCH は新規の a と z を NULL 許容にする。
+- `034dd30` の[検査関数](test/types.c)と[回帰](test/sql/query_minimum.sql)を追加。
+  先行試験後に作業グラフが外れたため `72fbed5` で明示設定した。
+  [修正後の検証](.local-work/p0/p1-fixed-proof/72fbed5/integrity.log)からさらに製品を変更し、
+  [最終候補でも再測定](.local-work/p0/p1-order-aggregate/4281318/child.log)。
+  通常・DISTINCT、空入力・NULL 拡張、端点再使用の有無を含む 512 例と固定名衝突 8 例。
+  うち 128 例は書かれた 522 個の指定を物理キー 2 個と分けて検査した。
+  誤った期待値 38 例を検出。型が同じ 2 例は型だけでは由来を判別できない。
+- [連続する MATCH の 512 例](.local-work/p0/p1-order-aggregate/4281318/stages.log)、
+  [親ごとの値](.local-work/p0/p1-order-aggregate/4281318/values.log)、
+  [名前の衝突](.local-work/p0/p1-order-aggregate/4281318/check-negative-values.log)も確認。
+  [NEXT を使う対照](.local-work/p0/p1-order-aggregate/4281318/check-next-values.log)は GQ13・GQ20。
+  EXISTS の真偽から子の行順は推定しない。非 DISTINCT の補助列に固定名も含める読みと
+  §4.8.1 の名前の分離が両立するかは未確定。3 規則は部分。
+
+<a id="p1-aggregate-alias-order"></a>
+### §16.17 SR1・§20.9 SR8・§22.14
+
+- [修正前](.local-work/p0/p1-order-aggregate/before-aliascheck-18.log)は開放グラフの
+  `RETURN p.word AS v,COUNT(*) AS cnt ORDER BY v DESC,v ASC` で、暗黙のグループ化により
+  両方の v から GA04 が消えた。`MIN(p.word) AS v` も引数だけに出てキーで欠落した。
+  `4281318` の[構文解析](src/query/parse.c)は、暗黙のグループ化の後も公開別名の各指定から
+  初期グラフを参照する。[回帰](test/sql/query_iso_flags.sql)は入力が空でも位置と順序を照合し、
+  閉鎖グラフ、グラフ指定なし、NULL 指定、STRING への CAST、返却型と値を対照にした。
+- [配布物での比較](.local-work/p0/p1-order-aggregate/4281318/min.log)で実行できた 72 例中
+  54 例は GA04 の位置列のみ変化し、値と行順は一致。通常の値式の中の集約で実行時に
+  42000 となる 24 例は合格に数えない。相関した子の診断 1,728 例では MIN・MAX の
+  672 例で 1,568 か所の GA04 が追加され、1,056 例に差はなかった。明示 GROUP BY は GQ15。
+- 任意機能の診断がない[数値の公開別名 162 例](.local-work/p0/p1-order-aggregate/4281318/aggsort.log)で
+  列番号、方向、宣言型と NULL 許容性を照合した。[集約を一度書く 144 例](.local-work/p0/p1-order-aggregate/4281318/warnsort.log)と
+  [二度書く 144 例](.local-work/p0/p1-order-aggregate/4281318/double.log)で、01G11 は DISTINCT 前の
+  NULL 入力数と集約を記述した回数に対応し、別名を複数回指定しても増えなかった。
+  次は §14.11 GR3・GR4 と §16.17 SR5 について、同じ型の 2 列を持つ場合に各式の入力と型を
+  独立に観測する。相関した子の終了後の復帰、例外、射影の共有を区別する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-order-aggregate/4281318/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`72fbed5` との差](.local-work/p0/p1-order-aggregate/4281318/bookworm/delta.json)は
+§16.17 SR1・§20.9 SR8 の試験参照と根拠のみ。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分 125 件](.local-work/p0/p1-order-aggregate/4281318/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,190・部分 123。[807 方向](.local-work/p0/p1-order-aggregate/4281318/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-order-aggregate/4281318/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `91b1dfe837d537ce272277697c7070624352d19843b08f374da7ae5fa8d4b98b`
+- 実行入力 `45307372df19aaf01a7cd010e58647c6f1c4b376f57ba52ed8f2747cceb5f2c0`
+- 台帳入力 `350eb336ad5fd6b0300a5c650c2999d5a6f0010dd14d818675a57c30f8a22888`
+- [証拠一覧](.local-work/p0/p1-order-aggregate/evidence.sha256) `96e966385ee02d27992b41a54ccd22622a54020d505ca7bb9e4fb4a67e9f2afe`
+
 <a id="p1-terminal-tail"></a>
 ## P1 終端キーの重複と積の因子（2026-12-26 JST）
 
