@@ -1,3 +1,85 @@
+<a id="p1-fixed-aggregate-order"></a>
+## P1 固定変数を読む単位集約と終端 ORDER BY の例外順（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `fc59f4e` から継続。ローカル main は `470e17a`。
+最終候補は `9fd5872f22572d573ca53d65c7a811922dbd5fa6`（tree `96923263218614d35ba02c2bd1bcc3e74b2801af`）。
+**P1 は未達**。次は文書込みの作業ブランチ先端から[完了計画の C19 と C29](docs/p1_plan_ja.md)へ。
+以下は PostgreSQL 18.7・19.0 の各版の件数。
+
+### §14.11 SR11・GR3、§16.17 SR5、§20.9 SR8
+
+- `4486c54` で [プランナ](src/query/plan.c)を修正。外側の固定名は、その位置から見える MATCH
+  の単一参照で、入力レコードの開放 NODE または EDGE と種類が一致するときに解決する。
+  共有する EXISTS の各出現に対し、外側を変更せずに単位集約の引数、結果、公開別名のキーを決める。
+  明示 GROUP BY、別グラフ、OFFSET・LIMIT、未知の参照にこの処理は適用しない。
+- 単独でも `COUNT(host)` で識別子に変換した引数の宣言型が失われた。
+  [修正前の PG18 試験](.local-work/p0/p1-ambient-aggregate/base2/ref.log)は製品コードを変更せず
+  検査関数だけ追加したもの。直接と子、必須と OPTIONAL、ノードと辺の 8 例で不一致だった。
+  [回帰](test/types.c)は明示した `GRAPH_ID(host)` 8 例を区別し、引数の型・NULL 許容性と
+  COUNT の非 NULL 64 ビット整数を検査する。[規格との対応](docs/iso_24_2_ja.md)。
+- [最終候補の比較](.local-work/p0/p1-return-before-order/9fd5872/ambient.log)では
+  `shared_fixed_aggregates` 312 例と、別の組合せを含む 552 例で、各 180 個の宣言が独立計画と一致。
+  `8eaeb7a` では 552 例中、1 個だけのものが 408 例、2 個だけのものが 120 例だった。
+  432 例の別試験では、全宣言を確認できたものが 156 例から 372 例になった。
+  型タグのない SQL NULL を使う 48 例は 91 個で止まり、12 例は 42000。合格に含めない。
+- [中間候補単独の照合](.local-work/p0/p1-ambient-aggregate/4486c54/integrity.log)も完了。
+  [中間候補の証拠一覧](.local-work/p0/p1-ambient-aggregate/evidence.sha256)の SHA-256 は
+  `503505120a12ea9e6372070358e2eb2cc597e8cfe52dc9adeb7a0bac04c2dc52`。
+  `8eaeb7a` から変更した台帳の根拠と試験参照は上の 4 件。すべて部分を維持した。
+
+### §14.10 GR1 と §14.11 GR3–4
+
+- 単独の RETURN と EXISTS の子のどちらでも、後続キーの比較可能性を調べる処理が、後の行の
+  ゼロ除算より先に 22G04 を送出した。`9fd5872` では保存した全行を終端の検査前に読み切る。
+  結果式の再評価はない。追加走査の負荷は未計測。入力側の整列は変更していない。
+- [回帰](test/sql/query_minimum.sql)の `terminal_projection_completion` は 84 例と次の要求の復帰を検査。
+  [配布物での比較](.local-work/p0/p1-return-before-order/9fd5872/drain.log)は公開別名 2,016 件中 80 件、
+  計算式等の別系列 2,016 件中 144 件、条件分岐の 768 件中 16 件で 22G04 が 22012 になった。
+  ほかの観測結果と機能フラグは変更なし。648 件では後続行の 01G11 が 64 件回復し、合計 720 件。
+  開放プロパティの GA04、計算式の GQ14 は任意機能の対照。§5.3.2.4 UA004 の留保あり。
+- [公開別名の試験](.local-work/p0/p1-return-before-order/9fd5872/check-tail.log)で通常・DISTINCT・
+  空入力、逆方向の再指定、`RETURN *` 展開と明示の入替えを含む 64 例、末尾 12 例を再確認。
+  方向を故意に反転した 6 例を検出。§14.10 SR4 と §16.17 SR5 は部分。
+
+### 次に確認する境界
+
+- [型付き引数の比較](.local-work/p0/p1-return-before-order/9fd5872/drain.log)は
+  数値、BOOL、文字列、異なる型の NULL を含む 840 例で全 180 個に宣言があった。
+  型タグのない SQL NULL を混ぜた 120 例は 91 個。§20.4 SR3・§22.1 SR5(d) のパラメーター値型と
+  §21.2 SR67 の裸の NULL を混同しない。
+- §14.11 GR4・§22.12 GR2 の[観測](.local-work/p0/p1-return-before-order/9fd5872/dynlayout.log)は
+  [SQL](.local-work/p0/p1-return-before-order/dynlayout.sql) 504 件。スカラー 72 件では差なし。
+  `CASE WHEN n.x IS NULL THEN {v:n.y} ELSE {v:n.x} END` または同形のリストと `n.k` を
+  RETURN DISTINCT に並べると、直接の要求は 22G04、EXISTS は TRUE。各列順で再現した
+  4 種類（反復込み 8 件）。GV45・GV50 に依存し、UA004 の適用も未確定。P1 では任意機能の
+  差を分離し、先にスカラーの全列比較と同値行の保持を調べる。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-return-before-order/9fd5872/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`4486c54` との差](.local-work/p0/p1-return-before-order/9fd5872/bookworm/delta.json)は
+§14.11 GR3 の試験参照と根拠のみ。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分 125 件](.local-work/p0/p1-return-before-order/9fd5872/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,190・部分 123。[807 方向](.local-work/p0/p1-return-before-order/9fd5872/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-return-before-order/9fd5872/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `dbd0f4218a4c1cbd9f23a1c3aba145843569a0409c608e3bf4e1b3fd882406d9`
+- 実行入力 `6202d3a6d82109f62b1363f0ebfffcc5bd0b34a696ba9ccaf1537a497a26d95d`
+- 台帳入力 `1997194de61ddab7601bb15757c2eb76f9721799517efb9e874a913b628bf6fd`
+- [証拠一覧](.local-work/p0/p1-return-before-order/evidence.sha256) `28848ee01c4475707bf3782038be46da7a306c0207438658444e429c671c3b9a`
+
+
 <a id="p1-shared-unit-pairs"></a>
 ## P1 共有した EXISTS の単位集約と終端キー（2026-12-26 JST）
 
