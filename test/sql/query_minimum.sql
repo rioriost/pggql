@@ -3782,6 +3782,103 @@ BEGIN
         END;
     END LOOP;
 END $slice_context$;
+
+-- §20.21 SR 1–3. Result precision and scale cannot choose an operand
+-- type for a pair of NULLs. Inspect the whole expression at each site.
+CREATE FUNCTION pg_temp.dyadic_replay(text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_dyadic_replay' LANGUAGE C STRICT;
+DO $dyadic_nulls$
+DECLARE
+    prefix text;
+    flags text[];
+    expr text;
+    arg text;
+    q text;
+    fixture record;
+    detail text;
+    wanted int;
+    n int;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOREACH arg IN ARRAY ARRAY[
+            'NULL+NULL','(NULL) - NULL','NULL * (NULL)','NULL / NULL','+NULL + -(NULL)',
+            '-(NULL+NULL)','NULL + NULL / NULL','NULL+NULLIF(NULL,1)','COALESCE(NULL,NULL)+NULL',
+            'NULLIF(NULL,NULL)*NULL'
+        ] LOOP
+            FOR fixture IN SELECT * FROM (VALUES
+                ('RETURN %s AS v','numeric'),
+                ('ORDER BY %s RETURN TRUE AS v','boolean'),
+                ('RETURN COUNT(%s) AS v','bigint'),
+                ('RETURN SUM(%s) AS v','numeric'),
+                ('RETURN LEFT(''ab'',%s) AS v','text'),
+                ('RETURN (%s) IS NULL AS v','boolean')
+            ) f(pattern,carrier) LOOP
+                q := prefix||format(fixture.pattern,arg);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                    AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                BEGIN
+                    EXECUTE format('SELECT count(*) FROM gql.request($1) t(v %s)',fixture.carrier) INTO n USING q;
+                    RAISE EXCEPTION 'accepted arithmetic without a numeric input in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM = CASE WHEN fixture.carrier='text' THEN 'GQL LEFT and RIGHT require a numeric length'
+                                          ELSE 'GQL arithmetic requires numeric operands' END
+                        AND detail='Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+        END LOOP;
+        FOREACH arg IN ARRAY ARRAY['NULL+1','1 + -NULL','NULL+(NULL+1)','NULL+NULLIF(1,1)',
+                                   'NULL+CHAR_LENGTH(NULL)','NULL+CAST(NULL AS INT32)'] LOOP
+            q := prefix||'ORDER BY '||arg||' RETURN '||arg||' AS v';
+            flags := CASE WHEN arg NOT LIKE '%CAST%' THEN ARRAY[]::text[]
+                          ELSE ARRAY['GA05','GV07','GA05','GV07'] END;
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags
+                AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+            ASSERT (SELECT count(*)=wanted AND count(v)=0 FROM gql.request(q) t(v numeric)),q;
+        END LOOP;
+    END LOOP;
+    -- A nonfinal COALESCE argument is also a null test. The
+    -- comparison inside NULLIF supplies no type to its ELSE occurrence.
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN COALESCE(NULL+NULL,1) AS v',
+        'RETURN NULLIF(NULL+NULL,1) AS v',
+        'RETURN CASE WHEN TRUE THEN NULL+NULL ELSE NULL END AS v'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q) t(v numeric);
+            RAISE EXCEPTION 'accepted untyped choice arithmetic: %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM='GQL arithmetic requires numeric operands',q;
+        END;
+    END LOOP;
+    ASSERT (SELECT a=1 AND b IS NULL AND c IS NULL FROM gql.request(
+        'RETURN COALESCE(NULL+1,1) AS a, NULLIF(NULL+1,1) AS b,
+                CASE WHEN TRUE THEN NULL+1 ELSE NULL END AS c') t(a numeric,b numeric,c numeric));
+    BEGIN
+        PERFORM FROM gql.request('RETURN (NULL+NULL)=NULL AS v') t(v boolean);
+        RAISE EXCEPTION 'accepted comparison without a numeric operand';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM='GQL arithmetic requires numeric operands';
+    END;
+    -- The numeric input can be the seed or a single term at the end.
+    FOREACH n IN ARRAY ARRAY[254,255,256] LOOP
+        FOREACH arg IN ARRAY ARRAY[repeat('+NULL',n),repeat('*NULL',n)] LOOP
+            q := 'MATCH (:SliceEmpty) ORDER BY NULL'||arg||' RETURN TRUE AS v';
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted repeated NULLs: %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM='GQL arithmetic requires numeric operands',q;
+            END;
+            FOREACH expr IN ARRAY ARRAY['1'||arg, 'NULL'||left(arg,-4)||'1'] LOOP
+                q := format('MATCH (:SliceRow) ORDER BY %s RETURN %s AS v',expr,expr);
+                ASSERT pg_temp.dyadic_replay(q,n>=255),q;
+                ASSERT (SELECT count(*)=2 AND count(v)=0 FROM gql.request(q) t(v numeric)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $dyadic_nulls$;
 ROLLBACK;
 
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
@@ -7497,6 +7594,24 @@ BEGIN
     }$gql$);
     PERFORM gql.request($gql$USE comparison_null_open INSERT (:Probe {word:'ant',flag:TRUE,amount:3})$gql$);
     PERFORM gql.request($gql$USE comparison_null_closed INSERT (:Probe {word:'ant',flag:TRUE,amount:3})$gql$);
+    -- Neither an omitted ELSE nor the comparison in NULLIF
+    -- supplies a result type under the sign. Compare a numeric peer.
+    FOR fixture IN SELECT * FROM (VALUES
+        ('-(CASE WHEN TRUE THEN (NULL) END)'), ('-(NULLIF((NULL),17))')
+    ) cases(expr) LOOP
+        FOREACH pattern IN ARRAY ARRAY['Probe','AbsentProbe'] LOOP
+            q := format('USE comparison_null_open MATCH (n:%s) RETURN (NULL) = %s AS v',pattern,fixture.expr);
+            BEGIN
+                PERFORM FROM gql.request(q) t(v boolean);
+                RAISE EXCEPTION 'accepted a sign without a numeric declaration: %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM='GQL arithmetic requires numeric operands',q;
+            END;
+            q := format('USE comparison_null_open MATCH (n:%s) RETURN 1 = %s AS v',pattern,fixture.expr);
+            ASSERT (SELECT count(*)=CASE WHEN pattern='Probe' THEN 1 ELSE 0 END AND count(v)=0
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
     FOR fixture IN SELECT * FROM (VALUES
         ('comparison_null_open','n.word = NULL','IV011',1),
         ('comparison_null_open','(NULL) < n.word','IV011',1),
@@ -7538,9 +7653,7 @@ BEGIN
         ('comparison_null_open','(NULL) = 3 * COALESCE(NULL,17)','DECIMAL(131072,0)',1),
         ('comparison_null_open','(NULL) = -NULLIF(17,18)','DECIMAL(131072,0)',1),
         ('comparison_null_open','(NULL) = -NULLIF(17,17)','DECIMAL(131072,0)',1),
-        ('comparison_null_open','(NULL) = -(CASE WHEN TRUE THEN (NULL) END)','',0),
         ('comparison_null_open','(NULL) = (CASE WHEN TRUE THEN (NULL) END) + 1','',0),
-        ('comparison_null_open','(NULL) = -(NULLIF((NULL),17))','',0),
         ('comparison_null_open',$q$COALESCE((NULL),'ant','bat') = NULL$q$,'STRING',1),
         ('comparison_null_open',$q$(NULL) = NULLIF('ant','bat')$q$,'STRING',1),
         ('comparison_null_open',$q$(NULL) = CASE WHEN TRUE THEN CAST(NULL AS STRING(12))

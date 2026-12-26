@@ -9614,6 +9614,43 @@ pg_gql_test_anonymous_sort_keys(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* A numeric NULL result has the same value on both sides of the
+ * replay boundary. Check the plan shape and declaration separately. */
+PG_FUNCTION_INFO_V1(pg_gql_test_dyadic_replay);
+
+Datum
+pg_gql_test_dyadic_replay(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		replayed = PG_GETARG_BOOL(1);
+	GqlQuery   *q;
+	const GqlOrderKey *key;
+	const GqlValueType *field;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	q = fixed_result_query("ctx25", source);
+	VERIFY(list_length(q->input_page.order_by) == 1 && list_length(q->projections) == 1);
+	key = linitial(q->input_page.order_by);
+	VERIFY(key->sites && gql_unit_child_input(&key->sites->key));
+	field = gql_closed_field_type(checked_return_row(q), "v");
+	for (int i = 0; i < 2; i++)
+	{
+		const GqlExpr *expr = i ? linitial(q->projections) : key->expr;
+		const GqlValueType *row = i ? q->sites->return_row.record : key->sites->key.record;
+		const GqlValueType *type = gql_projection_site_type(expr, row, true);
+		GqlNumericDescriptor numeric;
+
+		VERIFY(expr->compound && (expr->compound->kind == GQL_SCALAR_ADD ||
+								  expr->compound->kind == GQL_SCALAR_MULTIPLY));
+		VERIFY((expr->compound->arithmetic_steps != NULL) == replayed);
+		VERIFY(type && gql_numeric_descriptor(type, &numeric));
+		VERIFY(numeric.nullable && !strcmp(numeric.preferred, "DECIMAL(131072,0)"));
+		VERIFY(field && !gql_type_precedence(type, field));
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* Compare each declaration to an independently parsed field. Merely
  * comparing the key and the public column misses a shared ANY fallback. */
 PG_FUNCTION_INFO_V1(pg_gql_test_key_declaration);

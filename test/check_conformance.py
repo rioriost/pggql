@@ -1593,6 +1593,9 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/concat_order", rules[key].tests.split(), key)
         for key in ("4.17.4.3:D1", "4.17.4.3:L1.1", "4.17.4.3:L1.2", "16.17:SR5", "20.24:SR1"):
             self.assertIn("query_minimum/slice_lengths", rules[key].tests.split(), key)
+        for key in ("16.17:SR5", "20.7:SR5", "20.9:SR6", "20.21:SR1", "20.21:SR2",
+                    "20.21:SR3", "20.24:SR1", "21.2:SR67"):
+            self.assertIn("query_minimum/dyadic_nulls", rules[key].tests.split(), key)
         for key in ("16.17:SR5", "20.21:SR2", "20.21:SR3", "20.24:SR1", "21.2:SR67",
                     "20.24:BNF559", "20.24:BNF560", "20.24:BNF571"):
             self.assertIn("query_minimum/slice_context", rules[key].tests.split(), key)
