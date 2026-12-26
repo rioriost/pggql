@@ -1598,6 +1598,8 @@ class InventoryTests(unittest.TestCase):
             self.assertTrue({"query_iso_flags/match_heading_flags",
                              "query_iso_flags/optional_match_heading_flags",
                              "query_semantics/anonymous_patterns"} <= set(rules[key].tests.split()), key)
+        for key in ("14.10:SR4", "14.11:SR11", "16.17:SR5"):
+            self.assertIn("query_minimum/correlated_order", rules[key].tests.split(), key)
         for key in ("14.10:SR4", "16.17:SR5"):
             self.assertIn("query_minimum/terminal_tail", rules[key].tests.split(), key)
             self.assertIn("query_minimum/terminal_aliases", rules[key].tests.split(), key)

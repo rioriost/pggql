@@ -11670,6 +11670,82 @@ BEGIN
         END LOOP;
     END LOOP;
 END $terminal_tail$;
+
+-- §§14.4, 14.10 and 16.17. Keep the fixed outer p separate from the
+-- local columns a and z, even when an inner endpoint refines p.
+CREATE FUNCTION pg_temp.correlated_order(text,text,boolean,boolean,boolean,boolean,integer) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_correlated_order' LANGUAGE C STRICT;
+DO $correlated_order$
+DECLARE
+    src record;
+    f record;
+    shared boolean;
+    opt boolean;
+    present boolean;
+    dedup boolean;
+    keys text;
+    q text;
+    hits int;
+    seen int;
+    yes int;
+    correct int;
+    witness text;
+BEGIN
+    PERFORM gql.request('INSERT (:OuterRow&HasTail)-[:TailEdge]->(:InnerRow),(:OuterRow)');
+    SELECT (p).id::text INTO STRICT witness
+    FROM gql.request('MATCH (p:HasTail) RETURN p') t(p gql.typed_node_value);
+    FOR src IN SELECT * FROM (VALUES
+        ('MATCH (p:OuterRow)',false,2,1),
+        ('MATCH (p:Absent)',false,0,0),
+        ('OPTIONAL MATCH (p:OuterRow)',true,2,1),
+        ('OPTIONAL MATCH (p:Absent)',true,1,0)
+    ) AS cases(prefix,nullable,rows_wanted,connected)
+    LOOP
+        FOR shared,opt,present,dedup IN
+            SELECT * FROM unnest(ARRAY[true,false]) s CROSS JOIN unnest(ARRAY[true,false]) o
+                     CROSS JOIN unnest(ARRAY[true,false]) r CROSS JOIN unnest(ARRAY[true,false]) d
+        LOOP
+            hits := CASE WHEN opt THEN src.rows_wanted WHEN NOT present THEN 0
+                         WHEN shared THEN src.connected ELSE src.rows_wanted END;
+            FOR f IN SELECT * FROM (VALUES
+                ('*','star','z',3), ('z,a','explicit','z',3), ('z AS a,a AS z','swapped','z',3),
+                ('p AS z,a','outer','z',3), ('p AS v,a','renamed','v',3),
+                ('p AS v,a AS e','both','v',3), ('p AS z,a','outer','z',522), ('*','star','z',522)
+            ) AS projections(items,layout,name,nkeys)
+            LOOP
+                keys := CASE WHEN f.layout='both' THEN 'e,' ELSE 'a,' END||f.name||' DESC'||CASE WHEN f.nkeys=3 THEN ','||f.name||' ASC'
+                        ELSE repeat(',z,z DESC',260) END;
+                q := src.prefix||' RETURN EXISTS { '||CASE WHEN opt THEN 'OPTIONAL ' ELSE '' END||
+                     'MATCH ('||CASE WHEN shared THEN 'p' ELSE '' END||')-[a:TailEdge]->(z:'||
+                     CASE WHEN present THEN 'InnerRow' ELSE 'Absent' END||') RETURN '||
+                     CASE WHEN dedup THEN 'DISTINCT ' ELSE '' END||f.items||' ORDER BY '||keys||' } AS hit,p';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                   AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+                ASSERT pg_temp.correlated_order(q,f.layout,src.nullable,
+                    src.nullable AND (opt OR NOT shared),opt,dedup,f.nkeys),q;
+                -- The correct hit count alone would miss a swapped pair of parent rows.
+                SELECT count(*),count(*) FILTER (WHERE hit),
+                       count(*) FILTER (WHERE hit IS NOT DISTINCT FROM
+                           (opt OR (present AND (NOT shared OR coalesce((p).id::text=witness,false)))))
+                INTO seen,yes,correct FROM gql.request(q) t(hit boolean,p gql.typed_node_value);
+                ASSERT seen=src.rows_wanted AND correct=seen AND yes=hits,q;
+            END LOOP;
+        END LOOP;
+        -- The conflict is static, including a parent with zero rows.
+        FOREACH dedup IN ARRAY ARRAY[false,true] LOOP
+            q := src.prefix||' RETURN EXISTS { MATCH (p)-[a:TailEdge]->(z:InnerRow) RETURN '||
+                 CASE WHEN dedup THEN 'DISTINCT ' ELSE '' END||'a AS p,z ORDER BY z } AS hit';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+               AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            BEGIN
+                PERFORM FROM gql.request(q) t(hit boolean);
+                RAISE EXCEPTION 'missed fixed alias conflict in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM='GQL RETURN name "p" conflicts with a fixed outer binding',SQLERRM;
+            END;
+        END LOOP;
+    END LOOP;
+END $correlated_order$;
 ROLLBACK TO terminal_aliases;
 RELEASE terminal_aliases;
 

@@ -13653,3 +13653,112 @@ pg_gql_test_site_type_relationships(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(gql_store_candidate(required, permitted) && gql_store_candidate(permitted, required));
 	PG_RETURN_BOOL(true);
 }
+
+/* §§14.4, 14.10, 14.11 and 16.17. The outer field p is fixed.
+ * An inner endpoint can refine its type without adding it to RETURN *.
+ * Observe the ORDER BY input separately from the public heading. */
+PG_FUNCTION_INFO_V1(pg_gql_test_correlated_order);
+
+Datum
+pg_gql_test_correlated_order(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *layout = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		entry_nullable = PG_GETARG_BOOL(2);
+	bool		fixed_nullable = PG_GETARG_BOOL(3);
+	bool		local_nullable = PG_GETARG_BOOL(4);
+	bool		distinct = PG_GETARG_BOOL(5);
+	int			count = PG_GETARG_INT32(6);
+	bool		swapped = !strcmp(layout, "swapped");
+	bool		both = !strcmp(layout, "both");
+	bool		renamed = both || !strcmp(layout, "renamed");
+	bool		outer = renamed || !strcmp(layout, "outer");
+	bool		a_first = swapped || !strcmp(layout, "star");
+	bool		hidden = renamed && !distinct;
+	const char *first = both ? "e" : "a";
+	const char *other = renamed ? "v" : "z";
+	GqlGraphRef working;
+	GqlQuery   *parent;
+	GqlQuery   *child;
+	const List *written;
+	const List *fields;
+	const GqlWorkingTypes *input;
+	const GqlValueType *entry;
+	const GqlValueType *fixed;
+	const GqlValueType *edge;
+	const GqlValueType *node;
+	const GqlValueType *a;
+	const GqlValueType *z;
+	const GqlPageSites *site;
+	ListCell   *cell;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("sort_null_sites", false, GetSessionUserId());
+	parent = parse_test_request(source);
+	child = first_exists_child(parent);
+	written = list_copy(child->result_page.order_by);
+	VERIFY(count >= 3 && list_length(written) == count);
+	VERIFY(gql_plan_query(parent, &working, NULL, false, false, false, false, false, false, NULL));
+	check_linear_sites(parent);
+	VERIFY(child == checked_exists_child(parent) && child->distinct == distinct);
+	input = &child->sites->projection.input;
+	entry = gql_closed_field_type(child->sites->composite.input.record, "p");
+	fixed = gql_closed_field_type(input->record, "p");
+	VERIFY(entry && entry->family == GQL_TYPED_NODE && entry->nullable == entry_nullable);
+	VERIFY(fixed && fixed->family == GQL_TYPED_NODE && fixed->nullable == fixed_nullable);
+	VERIFY(list_length(input->record->fields) == 1 && list_length(input->table->element->fields) == 2);
+	edge = gql_closed_field_type(input->table->element, "a");
+	node = gql_closed_field_type(input->table->element, "z");
+	VERIFY(edge && edge->family == GQL_TYPED_EDGE && edge->nullable == local_nullable);
+	VERIFY(node && node->family == GQL_TYPED_NODE && node->nullable == local_nullable);
+
+	fields = child->sites->composite.output.preferred;
+	VERIFY(list_length(fields) == 2 && list_length(child->sites->composite.result->element->fields) == 2);
+	VERIFY(!strcmp(((GqlTypeField *) linitial(fields))->name, a_first ? first : other));
+	VERIFY(!strcmp(((GqlTypeField *) lsecond(fields))->name, a_first ? other : first));
+	a = checked_result_field(child, first, swapped ? GQL_TYPED_NODE : GQL_TYPED_EDGE, local_nullable, -1);
+	z = checked_result_field(child, other, swapped ? GQL_TYPED_EDGE : GQL_TYPED_NODE,
+							 outer ? fixed_nullable : local_nullable, -1);
+	VERIFY(!gql_type_precedence(a, swapped ? node : edge));
+	VERIFY(!gql_type_precedence(z, outer ? fixed : swapped ? edge : node));
+
+	/* Only the ordinary extended RETURN retains discarded locals.
+	 * Fixed p stays in the record and never enters the public row. */
+	site = check_bound_page(&child->result_page, child->result_page.order_by,
+							hidden ? (both ? 4 : 3) : 2, 1, false);
+	VERIFY(site->input.table == child->sites->terminal.input.table);
+	VERIFY(gql_closed_field_type(site->key.record, "p") == fixed);
+	VERIFY(!gql_closed_field_type(site->input.table->element, "p"));
+	if (renamed)
+	{
+		const GqlValueType *extra = gql_closed_field_type(site->key.record, "z");
+
+		VERIFY(hidden ? extra && !gql_type_precedence(extra, node) : !extra);
+		if (both)
+		{
+			extra = gql_closed_field_type(site->key.record, "a");
+			VERIFY(hidden ? extra && !gql_type_precedence(extra, edge) : !extra);
+		}
+	}
+	VERIFY(list_length(child->result_page.order_by) == 2);
+	VERIFY(linitial(child->result_page.order_by) == linitial(written));
+	VERIFY(lsecond(child->result_page.order_by) == lsecond(written));
+	foreach(cell, written)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+		int			i = foreach_current_index(cell);
+		int			column = a_first ? 1 : 2;
+		const GqlValueType *expected = i ? z : a;
+		const GqlValueType *actual;
+
+		VERIFY(key->expr && key->expr->variable && !strcmp(key->expr->variable, i ? other : first));
+		VERIFY(key->column == (i ? 3 - column : column));
+		VERIFY(key->descending == (i % 2 != 0) && key->nulls_first == key->descending);
+		actual = gql_closed_field_type(site->key.record, key->expr->variable);
+		VERIFY(actual && !gql_type_precedence(actual, expected));
+		actual = gql_projection_site_type(key->expr, site->key.record, true);
+		VERIFY(actual && !gql_type_precedence(actual, expected));
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
