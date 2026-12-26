@@ -15,7 +15,10 @@ outer,inner,direction,absent,block,review
 101,107,input,-,query_minimum/statement_sites,The linear body sees both sites before the first simple clause
 107,108,input,-,query_minimum/statement_sites,The simple sequence starts before MATCH adds a column to its heading
 128,129,input,-,query_minimum/boolean_sites,The body inherits RETURN input before any item is evaluated
+129,483,input,-,query_minimum/return_inheritance,ALL and DISTINCT receive the fixed outer node and both local columns before projection
+129,786,input,-,query_minimum/return_inheritance,The star sees the unamended input and expands only the edge and node from its table
 129,130,input,-,query_minimum/boolean_sites,The list sees the original MATCH heading for both Boolean expressions
+130,788,input,-,query_minimum/return_inheritance,The separator between explicit items shares both declarations before row evaluation
 131,451,input,-,query_minimum/boolean_sites,The aggregating expression sees the declared item input before row amendment
 451,443,input,-,query_minimum/boolean_sites,An ungrouped value expression retains the declared row and table
 443,515,input,-,query_minimum/boolean_sites,The Boolean child inherits the local node column outside a pattern
@@ -84,7 +87,9 @@ outer,inner,direction,absent,block,review
 152,156,input,-,query_minimum/simple_match_sites,The graph pattern receives the outer field before declaring its own node
 112,152,output,or ot,query_minimum/simple_match_sites,The combined table includes both nodes even on no rows while MATCH itself has the empty result type
 280,281,input,-,query_minimum/sort_inheritance,ORDER BY gives the list the incoming table and fixed outer field before amendment
-281,282,input,-,query_minimum/sort_inheritance,Both sort specifications see the same fixed record and the local MATCH column
+281,282,input,-,query_minimum/sort_inheritance,All specifications see the same fixed record and the local MATCH column
+281,788,input,-,query_minimum/sort_inheritance,Each list separator has the unamended input of the adjacent specifications
+282,284,input,-,query_minimum/sort_inheritance,The direction inherits its specification input separately from the amended key
 283,451,input,-,query_minimum/sort_inheritance,Each correlated key passes its amended record and unit table to the operand
 520,418,input,-,query_minimum/predicate_inheritance,The Boolean primary gives its fixed and local types to the predicate
 418,424,input,-,query_minimum/predicate_inheritance,The null predicate receives the same local heading and fixed outer field

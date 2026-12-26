@@ -11762,9 +11762,43 @@ pg_gql_test_predicate_inheritance(PG_FUNCTION_ARGS pg_attribute_unused())
 	PG_RETURN_BOOL(true);
 }
 
-/* §§16.16–17. The sort list and each specification receive the
- * old table. Only the key starts with the amended record and a unit
- * table. Compare both correlated children with that boundary. */
+/* §§4.8.1 and 16.17. Directions are stored on the specifications,
+ * separators as adjacency in the original list. Neither is a key.
+ * Check both sides of each boundary, even for a repeated column
+ * omitted from the physical sort. */
+static void
+check_sort_list_inputs(const GqlWorkingTypes *incoming, const List *written)
+{
+	GqlStatementTypes clause = {.input = *incoming};
+	GqlStatementTypes list = {0};
+	const GqlOrderKey *previous = NULL;
+	ListCell   *cell;
+
+	gql_default_input(&clause, &list);
+	foreach(cell, written)
+	{
+		const GqlOrderKey *order = lfirst(cell);
+		GqlStatementTypes spec = {0};
+		GqlStatementTypes direction = {0};
+
+		gql_default_input(&list, &spec);
+		gql_default_input(&spec, &direction);
+		VERIFY(order->expr && order->expr->position > (previous ? previous->expr->position : 0));
+		VERIFY(order->sites && gql_same_working_sites(&direction.input, &order->sites->input));
+		VERIFY(direction.input.record != order->sites->key.record);
+		VERIFY(direction.input.table != order->sites->key.table);
+		if (previous)
+		{
+			GqlStatementTypes comma = {0};
+
+			gql_default_input(&list, &comma);
+			VERIFY(gql_same_working_sites(&comma.input, &previous->sites->input));
+			VERIFY(gql_same_working_sites(&comma.input, &order->sites->input));
+		}
+		previous = order;
+	}
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_sort_inheritance);
 
 Datum
@@ -11774,8 +11808,6 @@ pg_gql_test_sort_inheritance(PG_FUNCTION_ARGS)
 	GqlQuery   *child;
 	const GqlPageClause *page;
 	const GqlPageSites *sites;
-	GqlStatementTypes clause = {0};
-	GqlStatementTypes list = {0};
 	GqlRootInput root = gql_root_input();
 	HASHCTL		ctl = {.keysize = GQL_IDENTIFIER_BUFSIZE, .entrysize = sizeof(GqlBoundParameter),
 		.hcxt = CurrentMemoryContext};
@@ -11787,29 +11819,25 @@ pg_gql_test_sort_inheritance(PG_FUNCTION_ARGS)
 	(void) fcinfo;
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	parent = working_query("USE ctx25 MATCH (n:N) RETURN EXISTS { MATCH (m:N) "
-						   "ORDER BY EXISTS { RETURN COUNT(m) AS v }, "
-						   "EXISTS { RETURN COUNT(n) AS v } DESC RETURN UNKNOWN AS z } AS hit");
+						   "ORDER BY EXISTS { RETURN COUNT(m) AS v } DESCENDING /*, ASC*/, "
+						   "EXISTS { RETURN COUNT(n) AS v, COUNT(m) AS w }, "
+						   "EXISTS { RETURN COUNT(n) AS v } ASCENDING RETURN UNKNOWN AS z } AS hit");
 	child = checked_exists_child(parent);
 	page = &child->input_page;
-	VERIFY(list_length(page->order_by) == 2);
+	VERIFY(list_length(page->order_by) == 3);
 	sites = check_bound_page(page, page->order_by, 1, 1, false);
-	clause.input = child->sites->match.output;
-	gql_default_input(&clause, &list);
-	VERIFY(gql_same_working_sites(&list.input, &sites->input));
+	check_sort_list_inputs(&child->sites->match.output, page->order_by);
+	VERIFY(gql_closed_field_type(sites->input.record, "n"));
+	VERIFY(!gql_closed_field_type(sites->input.record, "m"));
+	VERIFY(gql_closed_field_type(sites->input.table->element, "m"));
 	foreach(cell, page->order_by)
 	{
 		const GqlOrderKey *order = lfirst(cell);
-		GqlStatementTypes spec = {0};
 		GqlStatementTypes key = {.input = order->sites->key};
 		GqlStatementTypes operand = {0};
 		const GqlWorkingTypes *input = checked_sort_key(order);
 
-		gql_default_input(&list, &spec);
-		VERIFY(gql_same_working_sites(&spec.input, &order->sites->input));
-		VERIFY(gql_closed_field_type(spec.input.record, "n"));
-		VERIFY(!gql_closed_field_type(spec.input.record, "m"));
-		VERIFY(gql_closed_field_type(spec.input.table->element, "m"));
-		VERIFY(order->descending == (cell != list_head(page->order_by)));
+		VERIFY(order->descending == (cell == list_head(page->order_by)));
 		gql_default_input(&key, &operand);
 		VERIFY(gql_unit_child_input(&operand.input));
 		VERIFY(operand.input.record == input->record);
@@ -13939,6 +13967,88 @@ pg_gql_test_site_type_relationships(PG_FUNCTION_ARGS pg_attribute_unused())
 	PG_RETURN_BOOL(true);
 }
 
+/* §14.11 SR 3–10. A written star receives the same input as the
+ * quantifier, before expansion. Only an explicit pair has a written
+ * separator. Its neighbours share a declaration, not a row operand. */
+static void
+check_return_list_inputs(const GqlQuery *child, bool star)
+{
+	const GqlQuerySites *sites = child->sites;
+	GqlStatementTypes body = {0};
+	GqlStatementTypes quantifier = {0};
+
+	gql_default_input(&sites->projection, &body);
+	gql_default_input(&body, &quantifier);
+	VERIFY(gql_same_working_sites(&quantifier.input, &sites->match.output));
+	VERIFY(list_length(child->projections) == 2);
+	if (star)
+	{
+		GqlStatementTypes asterisk = {0};
+		ListCell   *cell;
+
+		gql_default_input(&body, &asterisk);
+		VERIFY(gql_same_working_sites(&asterisk.input, &sites->match.output));
+		foreach(cell, child->projections)
+		{
+			const GqlExpr *item = lfirst(cell);
+
+			VERIFY(item->variable && !strcmp(item->variable, item->alias));
+			VERIFY(gql_closed_field_type(asterisk.input.table->element, item->variable));
+			VERIFY(!gql_closed_field_type(asterisk.input.record, item->variable));
+		}
+	}
+	else
+	{
+		GqlStatementTypes items = {0};
+		GqlStatementTypes comma = {0};
+		ListCell   *cell;
+
+		gql_default_input(&body, &items);
+		gql_default_input(&items, &comma);
+		VERIFY(((const GqlExpr *) linitial(child->projections))->position <
+			   ((const GqlExpr *) lsecond(child->projections))->position);
+		foreach(cell, child->projections)
+		{
+			GqlReturnItemSites item = gql_ungrouped_item(sites, lfirst(cell));
+
+			VERIFY(item.declared && gql_same_working_sites(&comma.input, item.declared));
+			VERIFY(item.row && gql_unit_child_input(item.row));
+			VERIFY(!gql_same_working_sites(&comma.input, item.row));
+		}
+	}
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_return_inheritance);
+
+Datum
+pg_gql_test_return_inheritance(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	static const char *const quantifiers[] = {"", "ALL ", "DISTINCT "};
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	for (int i = 0; i < lengthof(quantifiers); i++)
+	{
+		for (int star = 0; star <= 1; star++)
+		{
+			const char *source = psprintf("USE sort_null_sites MATCH (p:OuterRow) RETURN EXISTS { "
+										  "MATCH (p)-[a:TailEdge]->(z:InnerRow) RETURN %s%s } AS hit",
+										  quantifiers[i], star ? "*" : "z /* , */ , a");
+			GqlQuery   *parent = working_query(source);
+			GqlQuery   *child = checked_exists_child(parent);
+			const List *fields = child->sites->composite.output.preferred;
+
+			VERIFY(child->distinct == (i == 2));
+			VERIFY(gql_closed_field_type(child->sites->projection.input.record, "p"));
+			check_return_list_inputs(child, star);
+			VERIFY(list_length(fields) == 2);
+			VERIFY(!strcmp(((GqlTypeField *) linitial(fields))->name, star ? "a" : "z"));
+			VERIFY(!strcmp(((GqlTypeField *) lsecond(fields))->name, star ? "z" : "a"));
+		}
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §§14.4, 14.10, 14.11 and 16.17. The outer field p is fixed.
  * An inner endpoint can refine its type without adding it to RETURN *.
  * Observe the ORDER BY input separately from the public heading. */
@@ -13983,11 +14093,14 @@ pg_gql_test_correlated_order(PG_FUNCTION_ARGS)
 	working = gql_validate_query_graph("sort_null_sites", false, GetSessionUserId());
 	parent = parse_test_request(source);
 	child = first_exists_child(parent);
+	VERIFY((child->return_star_position != 0) == !strcmp(layout, "star"));
+	VERIFY(list_length(child->projections) == (child->return_star_position ? 0 : 2));
 	written = list_copy(child->result_page.order_by);
 	VERIFY(count >= 3 && list_length(written) == count);
 	VERIFY(gql_plan_query(parent, &working, NULL, false, false, false, false, false, false, NULL));
 	check_linear_sites(parent);
 	VERIFY(child == checked_exists_child(parent) && child->distinct == distinct);
+	check_return_list_inputs(child, !strcmp(layout, "star"));
 	input = &child->sites->projection.input;
 	entry = gql_closed_field_type(child->sites->composite.input.record, "p");
 	fixed = gql_closed_field_type(input->record, "p");
@@ -14015,6 +14128,7 @@ pg_gql_test_correlated_order(PG_FUNCTION_ARGS)
 	site = check_bound_page(&child->result_page, written,
 							hidden ? (both ? 4 : 3) : 2, 1, false);
 	VERIFY(site->input.table == child->sites->terminal.input.table);
+	check_sort_list_inputs(&child->sites->terminal.input, written);
 	VERIFY(gql_closed_field_type(site->key.record, "p") == fixed);
 	VERIFY(!gql_closed_field_type(site->input.table->element, "p"));
 	if (renamed)

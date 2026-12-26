@@ -6077,6 +6077,13 @@ BEGIN
     ASSERT (SELECT count(*)=2 AND bool_and(hit IS TRUE) FROM gql.request(q) t(hit boolean));
     ASSERT (SELECT count(*)=2 AND bool_and(hit IS TRUE)
             FROM gql.request(replace(q, 'AS v },', 'AS v } ASC,')) t(hit boolean));
+    -- Neither the comma in the comment nor the inner RETURN separates keys.
+    q := 'MATCH (n:N) RETURN EXISTS { MATCH (m:N)
+          ORDER BY EXISTS { RETURN COUNT(m) AS v } DESCENDING /*, ASC*/,
+          EXISTS { RETURN COUNT(n) AS v, COUNT(m) AS w },
+          EXISTS { RETURN COUNT(n) AS v } ASCENDING RETURN UNKNOWN AS z } AS hit';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+    ASSERT (SELECT count(*)=2 AND bool_and(hit IS TRUE) FROM gql.request(q) t(hit boolean)),q;
     -- The first key ties. The second correlated key must decide the page.
     q := 'MATCH (n:N) ORDER BY EXISTS { RETURN COUNT(n) AS v },
           EXISTS { MATCH (m:N) WHERE m=n AND m.v=1 RETURN m } DESC
@@ -12943,7 +12950,11 @@ BEGIN
                 q := src.prefix||' RETURN EXISTS { '||CASE WHEN opt THEN 'OPTIONAL ' ELSE '' END||
                      'MATCH ('||CASE WHEN shared THEN 'p' ELSE '' END||')-[a:TailEdge]->(z:'||
                      CASE WHEN present THEN 'InnerRow' ELSE 'Absent' END||') RETURN '||
-                     CASE WHEN dedup THEN 'DISTINCT ' ELSE '' END||f.items||' ORDER BY '||keys||' } AS hit,p';
+                     CASE WHEN dedup THEN 'DISTINCT ' WHEN shared THEN 'ALL ' ELSE '' END||
+                     replace(f.items,',',' /* , */ , ')||' ORDER BY '||
+                     CASE WHEN f.nkeys=3 AND shared THEN
+                         replace(replace(replace(keys,' DESC',' dEsCeNdInG'),' ASC',' aScEnDiNg'),',',' /*,ASC*/, ')
+                     ELSE keys END||' } AS hit,p';
                 ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
                    AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
                 ASSERT pg_temp.correlated_order(q,f.layout,src.nullable,
@@ -12971,6 +12982,25 @@ BEGIN
         END LOOP;
     END LOOP;
 END $correlated_order$;
+
+CREATE FUNCTION pg_temp.check_return_inheritance() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_return_inheritance' LANGUAGE C;
+DO $return_inheritance$
+DECLARE
+    quantifier text;
+    items text;
+    q text;
+BEGIN
+    ASSERT pg_temp.check_return_inheritance();
+    FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+        FOREACH items IN ARRAY ARRAY['*','z /* , */ , a'] LOOP
+            q := 'MATCH (p:OuterRow) RETURN EXISTS { MATCH (p)-[a:TailEdge]->(z:InnerRow) RETURN '||
+                 quantifier||items||' } AS hit';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
+            ASSERT (SELECT count(*)=2 AND count(*) FILTER(WHERE hit)=1 FROM gql.request(q) t(hit boolean)),q;
+        END LOOP;
+    END LOOP;
+END $return_inheritance$;
 ROLLBACK TO terminal_aliases;
 RELEASE terminal_aliases;
 
