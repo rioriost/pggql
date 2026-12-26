@@ -1,3 +1,94 @@
+<a id="p1-null-inputs"></a>
+## P1 終端 ORDER BY の再検証と数値入力の型（2026-12-26 JST）
+
+`b2d36a9` から `codex/p1-plan-470e17a` で継続。最終検証対象は
+`c2fc9ef00e3fabe7d5dfd3aaadb366e435525d69`（tree `9e5955190aad01fd4776feecbeb31289c9278cb4`）。
+ローカル main は `470e17a`。**P1 は未達**。再開時は文書更新を含む作業ブランチ先端から
+[完了計画](docs/p1_plan_ja.md)の §20.21 の片側だけに数値の宣言がある場合を調べる。
+
+### §14.10 SR4 と §16.17 SR5
+
+`048ec7e` 以降の [公開別名の修正](HANDOFF.md#p1-terminal-aliases)を含む最終候補で、
+[回帰](test/sql/query_minimum.sql) `terminal_aliases` の 64 例を再実行。通常・DISTINCT、行あり・空入力で
+[キーの型](test/types.c)と行順を検査した。`f0ef264` と `32c1ca6` の修正により、計算式と併用するときも
+展開後の公開列から宣言型を取得できる。値が同じ 1 でも正確数の位取り 0 と 1000、NULL 不可と可を区別した。
+
+| `MATCH (z)-[a]->()` と `ORDER BY z DESC,z ASC,a` の間 | 公開順 | 列番号 | 宣言型 |
+| --- | --- | --- | --- |
+| `RETURN z,a` | z,a | 1,1,2 | NODE,NODE,EDGE |
+| `RETURN *` | a,z | 2,2,1 | NODE,NODE,EDGE |
+| `RETURN z AS a,a AS z` | a,z | 2,2,1 | EDGE,EDGE,NODE |
+
+方向は DESC,ASC,ASC。先頭の指定が優先され、z が同値なら a の昇順で決まる。
+[最終配布物の追加対照](.local-work/p0/p1-c23-recursive/c2fc9ef/terminal.log)は両版各 48 例の行順が一致。
+方向・列番号を誤らせた各版 3 例の不一致を検出し、計算式を含む各 4 例も確認した。
+GA04・GQ14 は追加対照。外側の固定名と §4.8.1 の関係、物理的に省略されたキーを含む
+書換え前の全出現は未確定。両規則とも部分判定を維持した。
+
+### 長さ・算術式・入れ子の条件
+
+- `6053144`。[変更前の計測用ビルド](.local-work/p0/p1-c26-length/obs/inner.log)で、
+  LEFT の長さの裸・括弧付き NULL は内部の NULL 型、`+NULL` は外側だけが DECIMAL(131072,0) だった。
+  [修正前の回帰](.local-work/p0/p1-c26-length/before/regression.diffs)では裸の NULL を受理した。
+  §20.24 の長さは数値式。§20.21 SR2～3、§21.2 SR67 と ID085 に従い、数値という制約や符号だけで
+  宣言型を決められないときは既定の NULL 許容 BOOLEAN が数値条件を満たさず `42000` になる。
+  `gql.request` が対象。数値型の NULL で実行時の挙動を調べる試験は `NULLIF(1,1)` に変更した。
+  GA05・GV07・GV35 は追加対照。`slice_context` で整列と射影を検査し、
+  [既定処理](test/conformance/site-defaults.csv)に入力 4・出力 2 方向を追加。
+  [両版の追加実測](.local-work/p0/p1-c26-length/6053144/extra.log)は各 540 例中 248 例で新たに静的拒否。
+- `291e37f`。§20.21 SR1～3 の二項演算で、どの入力にも型を決める文脈がない場合も同様に扱う。
+  [修正前](.local-work/p0/p1-c25-dyadic/before/regression.diffs)は `RETURN NULL+NULL` を受理した。
+  `dyadic_nulls` で四則演算、比較、集約、空入力を検査。加算・乗算の 254～256 回の境界で
+  数値を先頭・末尾に置き、キーと射影の両方で計算のまとめ方と宣言型を確認した。
+  [追加実測](.local-work/p0/p1-c25-dyadic/291e37f/extra.log)では各版 666 例中 324 例を新たに拒否。
+  一方、`COALESCE(1,NULL+NULL,2)` と再帰的な CASE 展開の受理に 9 組の差が生じた。
+- `c2fc9ef`。§19.5・§20.7 SR1(b)～(d)・SR5・§21.2 SR67 に従い、実行されない枝でも
+  末尾以外の COALESCE 引数から生じる NULL 判定を結果の型と独立に検査する。
+  `COALESCE(NULLIF(-NULL,1),2)` の最初の判定で、後続の 2 や比較の 1 から
+  NULLIF の暗黙の ELSE に型を伝えない。末尾の `COALESCE(1,NULLIF(-NULL,1))` も対照にした。
+  [修正前](.local-work/p0/p1-c23-recursive/before/before.log)と `recursive_choice_inputs` を照合した。
+  [両版の追加実測](.local-work/p0/p1-c23-recursive/c2fc9ef/extra.log)で各 378 組の行数・診断の差は 0。
+  上記 9 組も一致。全値と全宣言型の一致まで示す検査ではない。
+
+### 同一候補の検証
+
+[6053144](.local-work/p0/p1-c26-length/6053144/integrity.log)、
+[291e37f](.local-work/p0/p1-c25-dyadic/291e37f/integrity.log)、
+[c2fc9ef](.local-work/p0/p1-c23-recursive/c2fc9ef/integrity.log) を個別に検証した。
+各候補で Git の 702 ファイルとアーカイブを照合。Linux arm64、UTF-8、GC04・GG01。
+補正索引が一致し、静的検査 48 件が通過。各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、
+分離 23、全 TAP 6 ファイル 248 件、構成別 Unicode 試験が通過。skip・TODO なし。
+各版のログで台帳 3,651 行を再計算。`44b395c` から順に 13、8、[7 規則](.local-work/p0/p1-c23-recursive/c2fc9ef/bookworm/delta.json)
+の根拠または試験参照が変わった。適用範囲と判定に変更なし。
+
+| PG18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分判定 125 件](.local-work/p0/p1-c23-recursive/c2fc9ef/open.csv)は個別 123 件と包括要件 2 件。
+§24.2 の前提はモデルで合格 299・部分 57、意味論で合格 1,190・部分 123。`conformance_percent=null`。
+[最終候補の入力指紋](.local-work/p0/p1-c23-recursive/c2fc9ef/fingerprints)は実行用
+`286882c62ccd9d581b5a10e75ea592441d37de8cea90fb3d6570f34bedc504b3`、
+台帳用 `224de5b19160d20aa54aa1086f616cce52ded6ed878c00a81e9f4186c3b9ef09`。
+両版で Debian パッケージと実行用ファイルを照合した。amd64、Dockerfile のビルド、P2 Lean、
+P3 Frama-C は未検証。タグ作成・公開なし。以下はこの Mac の Git 管理外の証拠一覧と SHA-256。
+
+- [6053144](.local-work/p0/p1-c26-length/evidence.sha256) `1dd6111087a68481ff6be0c55f9b77e2e9ae8b69a3362484767539d12e1cda88`
+- [291e37f](.local-work/p0/p1-c25-dyadic/evidence.sha256) `314aa734da8d36b820d040a0b8c29d16077ad5ed0402730dbc75d5892ffe1ffe`
+- [c2fc9ef](.local-work/p0/p1-c23-recursive/evidence.sha256) `6f351aac6c85a9b6a93d0b3db2b3e9e2e0560fb9d7d259b176a1939776a9693e`
+
+### 次の確認点
+
+最終配布物の [PG18.7](.local-work/p0/p1-c23-recursive/c2fc9ef/decl-18.txt) と
+[PG19.0](.local-work/p0/p1-c23-recursive/c2fc9ef/decl-19.txt) で各 12 式を 2 行と空入力で検査。
+キーと RETURN の宣言が一致し、位取りを 1 だけ増やした各 24 例の期待値をすべて検査で退けた。
+`NULL*(1/1)` は NULL 許容 DECIMAL(132072,1000)、`NULLIF(1/1,1/1)*(1/1)` は
+DECIMAL(133072,2000)、`CAST(NULL AS DECIMAL(6,3))*(1/1)` は DECIMAL(132075,1003)。
+この実測は結果の宣言に限る。§20.21 SR1～3 と §21.2 SR67、ID063～067・ID085 を照合し、
+NULL 自身に具体型を与える条件を確定する。共有される算術式と、長さが NULL になり得る場合の
+§20.24 SR1 と GR1(c) の関係も部分に残す。
+
 <a id="p1-string-replay"></a>
 ## P1 文字列連結と部分文字列の宣言型（2026-12-26 JST）
 
