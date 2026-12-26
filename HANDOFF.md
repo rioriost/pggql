@@ -1,3 +1,95 @@
+<a id="p1-string-replay"></a>
+## P1 文字列連結と部分文字列の宣言型（2026-12-26 JST）
+
+`260feca` から `codex/p1-plan-470e17a` で継続。最終検証対象は
+`44b395c3898ea768f545faf9171c736726e554e0`（tree `24983b021c8557db81c5d307da0f9e3708480238`）。
+ローカル main は `470e17a`。**P1 は未達**。次は文書更新を含む作業ブランチの先端から、
+[完了計画](docs/p1_plan_ja.md)の §20.24 の長さ引数と §21.2 SR67 の照合を進める。
+
+### 終端の公開別名の再確認
+
+[公開別名の修正](HANDOFF.md#p1-terminal-aliases)を含む `44b395c` で、通常・DISTINCT、行あり・空入力を含む
+`terminal_aliases` 64 例を再実行した。`MATCH (z)-[a]->() RETURN * ORDER BY z DESC,z ASC,a` は
+公開順 a,z、列番号 2,2,1、方向 DESC,ASC,ASC、宣言型 NODE,NODE,EDGE。
+同名を逆方向で繰り返しても先頭が優先され、同値なら a の昇順で決まる。
+[両版の配布物](.local-work/p0/p1-c26-replay/44b395c/terminal.log)でも各 48 例の行順が一致。
+方向または列番号を誤らせた 3 例は型検査に失敗し、計算式を含む 4 例は通過した。
+GA04・GQ14 は追加対照。§14.10 SR4 と §16.17 SR5 は部分のまま。
+
+### §20.23・§16.17 SR5・§14.10 SR4
+
+- `ee058b3` の [パーサー](src/query/parse.c) は、右辺を走査中に CASE に達したとき、
+  そこまでに繰り返した項だけをまとめる。CASE の条件・結果とその後の連結は通常どおり解析する。
+  従来は前半だけなら 512 項に収まり、後続の CASE に必要な余裕がなくなる場合があった。
+  [修正前の回帰](.local-work/p0/p1-c5-strings/before/regression.diffs)では `54000`。
+  [配布物の対照](.local-work/p0/p1-c5-strings/ee058b3/extras.log)は両版各 504 例。
+  零行と 2 行、整列だけ、射影だけ、両方を比較した。252～255 回の連結で起きた 96 件の拒否を解消した。
+- 同じ式でも空白の違いで繰り返し部分をまとめる単位が変わる。
+  [プランナ](src/query/plan.c) は格納形式が異なるとき、元の各項を末尾から照合する。
+  親の NULL 判定から外れる括弧を越えない。[回帰](test/sql/query_minimum.sql) `concat_order` は
+  RETURN DISTINCT と ORDER BY の式を入れ替え、空白の差を受理し、項数・順序・値・括弧の差を拒否。
+  GQ14 の追加対照。外側の固定名の扱いと最適化前の全出現の検査は未確定で、両規則は部分を維持した。
+- `string_sites` の [型検査](test/types.c) は左結合の中間型、各辺の NULL 許容性、長さ 0～131072、
+  両側の CASE から呼ぶ EXISTS の別々の出現と入力を確認。式の子は計画上の木から型を再照会し、
+  まとめられた文法上の中間処理はテストで再現した。子の実体単位表を外側の表の証拠にはしていない。
+  [既定処理](test/conformance/site-defaults.csv)に入力 9・出力 6 方向を追加。連結と大文字・小文字変換の
+  結果型は明示指定。807 方向の内訳は標本 76、明示指定 27、要審査 704。§4.8.1 D3・D4・D6・D8・D9 は部分。
+
+### §20.24 SR1・§4.17.4.3 と IW022
+
+- `44b395c` の [長さの判定](src/query/plan.c)では、固定の算術式をまとめて評価する場合も
+  先頭と右辺の入力をたどり、成功時に数値が得られるかを確認する。計算順・実行時の例外・
+  CHAR_LENGTH 自体の NULL 許容 INT32 は変更していない。共有 EXISTS から演算を差し替える場合は対象外。
+- `slice_lengths` は `LEFT('ab',CHAR_LENGTH('x')…)` と RIGHT を使い、`+0`・`-0`・`*1` が
+  253 回なら通常の式、254 回ならまとめた式になることをキー・射影の両方で直接検査。
+  [修正前](.local-work/p0/p1-c26-replay/before/regression.diffs)は同値でも宣言型の照合に失敗した。
+  [最終配布物の追加実測](.local-work/p0/p1-c26-replay/44b395c/extras.log)では両版各 240 例中 96 例、
+  右辺の追加対照 144 例中 24 例で NULL 許容性が修正され、値は一致。実際に到達したゼロ除算 6 例は
+  `22012` のまま。長さが NULL になり得る場合に、元の文字列の宣言型を引き継ぐ SR1 と GR1(c) を
+  どう両立するかは未確定。
+  長さの NULL による結果と、NULL 不可の型への代入を区別し、部分判定を維持した。
+
+### 同一候補の検証
+
+[連結の候補 ee058b3](.local-work/p0/p1-c5-strings/ee058b3/integrity.log)と
+[最終候補 44b395c](.local-work/p0/p1-c26-replay/44b395c/integrity.log)を個別に検証した。
+各候補で Git の 702 ファイルをアーカイブと照合。Linux arm64、UTF-8、GC04・GG01。
+補正索引が一致し、静的検査 48 件が通過。各構成で対象 SQL 9、単独 TAP 10、全 SQL 48、
+分離 23、全 TAP 6 ファイル 248 件、構成別 Unicode 試験が通過。skip・TODO なし。
+各版で台帳 3,651 行を再計算。`c978e57` から `ee058b3` で 15 規則、
+`ee058b3` から `44b395c` で [5 規則](.local-work/p0/p1-c26-replay/44b395c/bookworm/delta.json)の
+試験参照または根拠を更新。適用範囲と判定に変更なし。
+
+| PG18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+最終候補の [部分判定 125 件](.local-work/p0/p1-c26-replay/44b395c/open.csv)は個別 123 件と包括要件 2 件。
+§24.2 の前提はモデルで合格 299・部分 57、意味論で合格 1,190・部分 123。`conformance_percent=null`。
+[最終候補の入力指紋](.local-work/p0/p1-c26-replay/44b395c/fingerprints)は実行用
+`da974cd0615f83945fca6374d207ab6f19f81539f9c7deec03322e12e9fbe2dc`、
+台帳用 `cfeb035364fa03d36d0233daa5b0cff08f71b96c23693355e7c0ccb5039398b3`。
+両版の Debian パッケージと実行用ファイルを照合し、最終候補で連結の追加対照各 1,050 件も再実行した。
+amd64、Dockerfile のビルド、P2 Lean、P3 Frama-C は未検証。タグ作成・公開なし。
+
+この Mac の Git 管理外の証拠一覧を再照合した。各一覧の SHA-256 は以下のとおり。
+
+- [ee058b3](.local-work/p0/p1-c5-strings/evidence.sha256) `a72f04afd4e1d9a41a3ff0088f04f86ebe192611c61f82e473468583dd18af18`
+- [44b395c](.local-work/p0/p1-c26-replay/evidence.sha256) `1fdd05de94956a6c8e50327c89b6b479e4c33eafb15b94020324b57a0ec492b4`
+
+### 次の確認点
+
+[両版で同じ結果の 48 例](.local-work/p0/p1-c26-replay/44b395c/contrast-18.txt)では、匿名 MATCH の
+`ORDER BY +NULL` と `COUNT(+NULL)` は `42000`。同じ式を LEFT・RIGHT の長さにすると受理された。
+`-(NULL)` も同様。INT32 に CAST した NULL は受理、BOOL は拒否された。
+[整列と RETURN の 180 例](.local-work/p0/p1-c26-replay/44b395c/lengthnull-18.txt)は戻り値と一部の結果型を
+確認したもの。NULL 自身に付いた宣言型は未確認。§20.21 SR2～3、§20.24、§21.2 SR67 と ID085 を照合し、
+数値型という制約、宣言型が決まる相手、文脈がない場合を区別する。型付き NULL は追加機能の対照。
+ID085 の既定型 BOOLEAN が適用されるなら静的エラーが予想される。
+裸・括弧付きの受理を期待する既存試験と、数値型が明らかな `NULLIF(1,1)` を対照にする。
+[この調査](.local-work/p0/p1-c26-replay/44b395c/extra-next.log)はまだ 4 構成での判定に含めていない。
+
 <a id="p1-common-values"></a>
 ## P1 整列キーと RETURN の宣言型（2026-12-26 JST）
 
