@@ -46817,22 +46817,6 @@ bind_exists_occurrence_sites(const GqlExistsRun *run, const GqlBindings *outer)
 		if (child->sites || !representative->sites ||
 			!gql_unit_child_input(&representative->program_input))
 			continue;
-		if (child->grouping == GQL_GROUP_IMPLICIT || child->result_page.order_by)
-		{
-			GqlBindings scope = {.query = child, .ambient_pattern_end = run->ambient_pattern_end,
-				.entities = inherited};
-			bool		ready;
-
-			if (outer && outer->query == run->ambient_query)
-				scope.ambient = outer;
-			ready = prepare_exists_unit_items(run, child, representative, &scope);
-			inherited = scope.entities;
-			if (ready)
-			{
-				bind_exists_unit_items(child, representative, &scope);
-				continue;
-			}
-		}
 		bind_exists_unit_occurrence_input(run, child, representative);
 		/* Build the child's result from its own projection and the
 		 * immutable declaration of the common incoming scope. */
@@ -46849,6 +46833,25 @@ bind_exists_occurrence_sites(const GqlExistsRun *run, const GqlBindings *outer)
 			scalar_heading = true;
 		else if ((lexical_heading = exists_unit_projection_heading(run, child, representative)) == NIL)
 		{
+			/* A simple heading cannot describe every DISTINCT or
+			 * conditional projection. Resolve the remaining unit
+			 * items in their own scope, even without a sort key. */
+			if (!child->npatterns)
+			{
+				GqlBindings scope = {.query = child, .ambient_pattern_end = run->ambient_pattern_end,
+					.entities = inherited};
+				bool		ready;
+
+				if (outer && outer->query == run->ambient_query)
+					scope.ambient = outer;
+				ready = prepare_exists_unit_items(run, child, representative, &scope);
+				inherited = scope.entities;
+				if (ready)
+				{
+					bind_exists_unit_items(child, representative, &scope);
+					continue;
+				}
+			}
 			lexical_star = exists_occurrence_star(run, child, representative);
 			if (!lexical_star && !exists_occurrence_shorthand(child, representative) &&
 				!exists_filtered_implicit_occurrence(run, probe, child, representative))

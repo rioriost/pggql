@@ -10279,7 +10279,9 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 				VERIFY(!record && !child->program_input.record);
 			continue;
 		}
-		if (list_nth(written, index) || (list_length(child->projections) == 2 && sites->aggregate_row.table))
+		VERIFY(child->distinct == control->exists_match->distinct);
+		if (list_nth(written, index) ||
+			(list_length(child->projections) == 2 && (child->distinct || sites->aggregate_row.table)))
 			check_shared_unit_order(child, control->exists_match, list_nth(written, index));
 		present++;
 		second_sites += index % 2;

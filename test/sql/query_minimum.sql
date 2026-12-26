@@ -3285,13 +3285,13 @@ BEGIN
             ('host AS z,host.word AS a,host.code AS k,17 AS i',
              'host AS y,host.code AS b,host.word AS j,42 AS m',true),
             ('host AS z,host.word IS NULL AS a','host AS y,host.missing IS NULL AS b',false)
-        ) AS projections(first_items,second_items,headings) LOOP
+        ) AS projections(first_items,second_items,lexical) LOOP
             arms := format('WHEN EXISTS { RETURN %s } THEN FALSE WHEN EXISTS { RETURN %s } THEN TRUE ',
                            form.first_items,form.second_items);
             q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
             control := p.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
-            ASSERT pg_temp.check_shared_exists_return_sites(q,control,CASE WHEN form.headings THEN 180 ELSE 1 END,true),control;
+            ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,form.lexical),control;
             ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
                     FROM gql.request(q) t(v boolean)),control;
         END LOOP;
@@ -3536,6 +3536,59 @@ BEGIN
         END LOOP;
     END LOOP;
 END $shared_fixed_aggregates$;
+ROLLBACK;
+
+-- §14.11 SR11. A shared unit RETURN needs its own heading even
+-- when duplicate removal is a no-op and no terminal key reads it.
+BEGIN;
+DO $shared_distinct_headings$
+DECLARE
+    src record;
+    quantifier text;
+    form text;
+    items text;
+    other text;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    PERFORM gql.request('INSERT (:UnitH {x:1,y:1e0})-[:UnitR {x:"a"}]->(:UnitD),
+                                (:UnitH {x:2})-[:UnitR {x:TRUE}]->(:UnitD)');
+    FOR src IN SELECT * FROM (VALUES
+        ('MATCH (host:UnitH)-[e:UnitR]->(dst:UnitD) ',2),
+        ('OPTIONAL MATCH (host:UnitH)-[e:UnitR]->(dst:UnitD) ',2),
+        ('OPTIONAL MATCH (host:UnitH)-[e:Missing]->(dst:UnitD) ',1),
+        ('MATCH (host:UnitH)-[e:Missing]->(dst:UnitD) ',0)
+    ) AS routes(prefix,nrows) LOOP
+    FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+    FOREACH form IN ARRAY ARRAY[
+        'host AS z','host.x AS z','(host.x) AS z','e AS z,host AS a',
+        'host AS z,host.x AS a','host.x AS z,e.y AS a',
+        'host AS z,host.x IS NULL AS a','host.x IS NOT NULL AS z,e AS a',
+        'COALESCE(host.x,host.y) AS z,e.y AS a',
+        'CASE WHEN host.x IS NULL THEN host.y ELSE host.x END AS z,host AS a',
+        'CASE host.x WHEN IS NULL THEN host.y ELSE host.x END AS z,1 AS a',
+        'COALESCE(e,e) AS z,COALESCE(host,dst) AS a','NULLIF(host,dst) AS z,e AS a',
+        'COALESCE(host.x,host.y) AS z,CASE WHEN e.x IS NULL THEN e.y ELSE e.x END AS a,host AS c',
+        'host AS z,host.x AS a,e AS c,e.x AS d','1 AS z,2 AS a','(host) AS z,1 AS a',
+        'CASE WHEN host=dst THEN 1 ELSE 0 END AS z,e AS a'
+    ] LOOP
+        items := quantifier||form;
+        other := replace(replace(items,'.y','.missing'),'.x','.y');
+        other := replace(replace(other,' AS z',' AS w'),' AS a',' AS b');
+        other := replace(replace(other,' AS c',' AS f'),' AS d',' AS g');
+        arms := 'WHEN EXISTS { RETURN '||items||' } THEN FALSE '||
+                'WHEN EXISTS { RETURN '||other||' } THEN TRUE ';
+        q := src.prefix||'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+        control := src.prefix||'RETURN CASE '||arms||'ELSE TRUE END AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
+        ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,false),control;
+        ASSERT (SELECT count(*)=src.nrows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
+                FROM gql.request(q) t(v boolean)),control;
+    END LOOP;
+    END LOOP;
+    END LOOP;
+END $shared_distinct_headings$;
 ROLLBACK;
 DROP FUNCTION pg_temp.check_shared_exists_return_sites(text,text,integer,boolean,boolean,gql.parameter[],integer);
 

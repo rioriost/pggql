@@ -2546,6 +2546,198 @@ BEGIN
     PERFORM gql.request('DROP GRAPH distinct_whole_rows');
 END $distinct_whole_rows$;
 
+BEGIN;
+-- An anonymous MATCH has the same empty heading as the unit input.
+-- Each occurrence produces the same three values, including a typed
+-- NULL in the middle. An empty input contributes no representative.
+DO $distinct_anonymous_rows$
+DECLARE
+    q text;
+    src record;
+    quantifier text;
+    n int;
+BEGIN
+    FOR src IN SELECT * FROM (VALUES
+        ('MATCH (:D) ',6),('MATCH (:Absent) ',0),('OPTIONAL MATCH (:Absent) ',1)
+    ) AS inputs(prefix,nrows) LOOP
+        FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+            n := CASE WHEN quantifier='DISTINCT ' THEN least(src.nrows,1) ELSE src.nrows END;
+            q := src.prefix||'RETURN '||quantifier||'CASE WHEN TRUE THEN NULL ELSE FALSE END AS b';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'distinct_rows')),q;
+            ASSERT (SELECT count(*)=n AND count(b)=0 FROM gql.request(q) t(b boolean)),q;
+            q := src.prefix||'RETURN '||quantifier||
+                 'COALESCE(NULL,1) AS z,CASE WHEN TRUE THEN NULL ELSE FALSE END AS b,'||
+                 'CASE WHEN FALSE THEN "a" ELSE "b" END AS a';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'distinct_rows')),q;
+            ASSERT (SELECT count(*)=n AND count(*) FILTER
+                          (WHERE z=1 AND b IS NULL AND a='b')=n
+                    FROM gql.request(q) t(z numeric,b boolean,a text)),q;
+            q := 'RETURN EXISTS { '||q||' } AS hit';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'distinct_rows')),q;
+            ASSERT (SELECT hit=(n>0) FROM gql.request(q) t(hit boolean)),q;
+        END LOOP;
+    END LOOP;
+END $distinct_anonymous_rows$;
+
+-- §§14.11 GR 4 and 22.12 GR 2. Compare all three fields before
+-- discarding a row. A retained row must have occurred as a whole.
+DO $distinct_dynamic_rows$
+DECLARE
+    -- Use PostgreSQL's wire and UTF-8 functions independently of the
+    -- extension's comparison operators. 0x13 is FLOAT64, 0x15 is exact.
+    f constant text := '13'||encode(float8send(1::float8),'hex');
+    d constant text := '15'||encode(convert_to('1.00','UTF8'),'hex');
+    i constant text := '15'||encode(convert_to('1','UTF8'),'hex');
+    j constant text := '15'||encode(convert_to('2','UTF8'),'hex');
+    variants constant text[] := ARRAY[f||':'||d||':'||i,i||':'||f||':'||d,d||':'||i||':'||f];
+    fixed constant text[] := ARRAY['-:'||i||':'||f,f||':-:'||i,i||':'||i||':-',i||':'||i||':'||j,'-:-:-'];
+    expected text[];
+    observed text[];
+    term text;
+    cols text[];
+    perm int[];
+    items text;
+    quantifier text;
+    q text;
+    nested text;
+    cut int;
+    n int;
+    detail text;
+BEGIN
+    PERFORM gql.request('INSERT (:Triples {x:1e0,y:1.00,z:1}),(:Triples {y:1,z:1e0}),(:Triples)');
+    PERFORM gql.request('INSERT (:Triples {u:1,v:1e0,w:1.00}),(:Triples {u:1e0,w:1}),(:Triples {x:1,v:1,z:2})');
+    PERFORM gql.request('INSERT (:Triples {u:1.00,y:1,w:1e0}),
+                                (:Triples {x:1,y:1}),(:Triples)');
+    PERFORM gql.request('INSERT (:BadTriple {x:1,y:1,z:4}),(:BadTriple {x:2,z:3}),
+                                (:BadTriple {u:3,v:TRUE,w:2}),(:BadTriple {x:4,v:"s",w:1})');
+    SELECT array_agg(v ORDER BY v) INTO expected
+    FROM unnest(variants||fixed||ARRAY['-:-:-']) AS t(v);
+    -- Direct named MATCH and positive OFFSET are optional controls.
+    FOREACH term IN ARRAY ARRAY['COALESCE(n.x,n.u)','CASE WHEN n.x IS NULL THEN n.u ELSE n.x END'] LOOP
+        cols := ARRAY[term,translate(term,'xu','yv'),translate(term,'xu','zw')];
+        FOREACH perm SLICE 1 IN ARRAY ARRAY[[1,2,3],[2,1,3],[3,2,1],[1,3,2],[2,3,1],[3,1,2]] LOOP
+            items := cols[perm[1]]||' AS a,'||cols[perm[2]]||' AS b,'||cols[perm[3]]||' AS c';
+            FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                q := 'MATCH (n:Triples) RETURN '||quantifier||items;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'distinct_rows'))=ARRAY['GA04@1'],q;
+                SELECT array_agg(raw ORDER BY raw) INTO observed FROM (
+                    SELECT array_to_string(ARRAY[r[array_position(perm,1)],r[array_position(perm,2)],
+                                                  r[array_position(perm,3)]],':','-') AS raw FROM (
+                        SELECT ARRAY[encode(gql.property_scalar_send(a),'hex'),
+                                     encode(gql.property_scalar_send(b),'hex'),
+                                     encode(gql.property_scalar_send(c),'hex')] AS r
+                        FROM gql.request(q) t(a gql.property_scalar,b gql.property_scalar,c gql.property_scalar)
+                    ) sent
+                ) normalized;
+                IF quantifier='DISTINCT ' THEN
+                    n := 6;
+                    ASSERT cardinality(observed)=n AND fixed <@ observed AND observed && variants,q;
+                ELSE
+                    n := 9;
+                    ASSERT observed=expected,q;
+                END IF;
+                FOREACH cut IN ARRAY ARRAY[0,n-1,n] LOOP
+                    nested := 'RETURN EXISTS { '||q||CASE WHEN cut=0 THEN '' ELSE ' OFFSET '||cut END||' } AS hit';
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(nested))=
+                           CASE WHEN cut=0 THEN ARRAY[]::text[] ELSE ARRAY['GQ12'] END,nested;
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(nested,'distinct_rows'))=
+                           CASE WHEN cut=0 THEN ARRAY[]::text[] ELSE ARRAY['GQ12'] END,nested;
+                    ASSERT (SELECT hit=(cut<n) FROM gql.request(nested) t(hit boolean)),nested;
+                END LOOP;
+            END LOOP;
+            -- A unique leading column does not excuse an incompatible
+            -- later column. NULL is between the material domains.
+            q := 'MATCH (n:BadTriple) RETURN DISTINCT '||items;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'distinct_rows'))=ARRAY['GA04@1'],q;
+            nested := 'RETURN EXISTS { '||q||' } AS hit';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(nested))
+               AND NOT EXISTS (SELECT FROM gql.flag(nested,'distinct_rows')),nested;
+            BEGIN
+                PERFORM FROM gql.request(q) t(a gql.property_scalar,b gql.property_scalar,c gql.property_scalar);
+                RAISE EXCEPTION 'missing 22G04 in %',q;
+            EXCEPTION WHEN SQLSTATE '22G04' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: data exception - values not comparable',q;
+            END;
+            BEGIN
+                PERFORM FROM gql.request(nested) t(hit boolean);
+                RAISE EXCEPTION 'missing 22G04 in %',nested;
+            EXCEPTION WHEN SQLSTATE '22G04' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: data exception - values not comparable',nested;
+            END;
+        END LOOP;
+    END LOOP;
+END $distinct_dynamic_rows$;
+
+-- §14.11 GR4. Each path occurs twice, via the anonymous node.
+-- Two targets have equivalent properties but distinct identities.
+DO $distinct_reference_rows$
+DECLARE
+    src text;
+    quantifier text;
+    q text;
+    child text;
+    form record;
+    rows_expected int;
+    err text;
+BEGIN
+    PERFORM gql.request('INSERT (:RepeatRow),(:RepeatRow)');
+    PERFORM gql.request('INSERT (h:Owner)-[:Link]->(:Good {x:1}), (h)-[:Link]->(:Good {x:2}),
+                                (h)-[:Link]->(:Good {y:1e0}), (h)-[:Link]->(:Good)');
+    PERFORM gql.request('INSERT (h:Owner)-[:Link]->(:Bad {x:1}), (h)-[:Link]->(:Bad),
+                                (h)-[:Link]->(:Bad {y:TRUE})');
+    src := 'MATCH (h:Owner)-[e:Link]->(n:Good),(:RepeatRow) RETURN ';
+    FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+        rows_expected := CASE WHEN quantifier='DISTINCT ' THEN 4 ELSE 8 END;
+        q := src||quantifier||'*';
+        ASSERT (SELECT count(*)=rows_expected AND count(DISTINCT (e).id)=4
+                       AND count(DISTINCT (h).id)=1 AND count(DISTINCT (n).id)=4
+                FROM gql.request(q) t(e gql.typed_edge_value,h gql.typed_node_value,n gql.typed_node_value)),q;
+        q := src||quantifier||'h AS owner,COALESCE(n.x,n.y) AS v';
+        ASSERT (SELECT count(*)=CASE WHEN quantifier='DISTINCT ' THEN 3 ELSE 8 END
+                       AND count(DISTINCT (owner).id)=1 AND count(*) FILTER (WHERE v IS NULL)=rows_expected/4
+                FROM gql.request(q) t(owner gql.typed_node_value,v gql.property_scalar)),q;
+        q := src||quantifier||'COALESCE(n.x,n.y) AS v,COALESCE(n,h) AS target';
+        ASSERT (SELECT count(*)=rows_expected AND count(DISTINCT (target).id)=4
+                       AND count(*) FILTER (WHERE v IS NULL)=rows_expected/4
+                FROM gql.request(q) t(v gql.property_scalar,target gql.typed_node_value)),q;
+        q := src||quantifier||'CASE WHEN n.x IS NULL THEN NULL ELSE e END AS ref,COALESCE(n.x,n.y) AS v';
+        ASSERT (SELECT count(*)=rows_expected AND count(DISTINCT (ref).id)=2
+                       AND count(*) FILTER (WHERE (ref).id IS NULL)=rows_expected/2
+                FROM gql.request(q) t(ref gql.typed_edge_value,v gql.property_scalar)),q;
+    END LOOP;
+    -- A unique image key never makes the other column comparable.
+    FOR form IN SELECT * FROM (VALUES
+        ('n AS ref,COALESCE(n.x,n.y) AS v','ref gql.typed_node_value,v gql.property_scalar'),
+        ('COALESCE(n.x,n.y) AS v,n AS ref','v gql.property_scalar,ref gql.typed_node_value'),
+        ('e AS ref,COALESCE(n.x,n.y) AS v','ref gql.typed_edge_value,v gql.property_scalar'),
+        ('COALESCE(n.x,n.y) AS v,e AS ref','v gql.property_scalar,ref gql.typed_edge_value')
+    ) AS cols(items,layout) LOOP
+        q := replace(src,'n:Good','n:Bad')||'DISTINCT '||form.items;
+        child := 'RETURN EXISTS { '||q||' } AS hit';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(child)) AND
+               NOT EXISTS (SELECT FROM gql.flag(child,'distinct_rows')),child;
+        BEGIN
+            EXECUTE 'SELECT * FROM gql.request($1) t('||form.layout||')' USING q;
+            RAISE EXCEPTION 'missed field comparison in %',q;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN
+            GET STACKED DIAGNOSTICS err=PG_EXCEPTION_DETAIL;
+            ASSERT err='Status: error: data exception - values not comparable',q;
+        END;
+        BEGIN
+            PERFORM FROM gql.request(child) t(hit boolean);
+            RAISE EXCEPTION 'missed field comparison in %',child;
+        EXCEPTION WHEN SQLSTATE '22G04' THEN
+            GET STACKED DIAGNOSTICS err=PG_EXCEPTION_DETAIL;
+            ASSERT err='Status: error: data exception - values not comparable',child;
+        END;
+    END LOOP;
+END $distinct_reference_rows$;
+ROLLBACK;
+
 -- §22.12 GR2 f. The SQL btree order covers all tags but a GQL
 -- DISTINCT cannot silently rank incompatible dynamic values.
 DO $distinct_domains$

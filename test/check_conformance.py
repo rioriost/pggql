@@ -1784,7 +1784,11 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_binding_tables/next_headings", rules[key].tests.split())
         self.assertEqual(rules["4.13.3:D6"].verdict, "pass")
         self.assertIn("query_binding_tables/working_types", rules["4.13.3:D6"].tests.split())
+        self.assertIn("query_minimum/shared_distinct_headings", rules["14.11:SR11"].tests.split())
+        self.assertEqual(rules["14.11:GR4"].verdict, "pass")
         for key in ("14.11:GR4", "22.12:GR2"):
+            for probe in ("distinct_anonymous_rows", "distinct_dynamic_rows", "distinct_reference_rows"):
+                self.assertIn("query_binding_tables/" + probe, rules[key].tests.split(), key)
             self.assertIn("query_binding_tables/offset_keys", rules[key].tests.split())
         for key in ("14.11:GR3", "4.8.1:D12"):
             self.assertIn("query_path_pages/quantified_results", rules[key].tests.split())
