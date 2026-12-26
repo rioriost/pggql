@@ -7282,6 +7282,41 @@ static void check_contextless_arithmetic(const GqlScalarExpr *expr);
 static void check_comparison_null_signs(GqlComparison comparison, GqlScalarExpr *left,
 										GqlScalarExpr *right, const GqlValue *literal);
 
+/* A COUNT or extremum can reach binding with a comparison already
+ * annotated inside NULLIF. Only the result occurrences matter here. */
+static bool
+untyped_aggregate_input(const GqlScalarExpr *arg)
+{
+	return (scalar_has_comparison_null_literal(arg) && !arg->value.comparison_null_type) ||
+		untyped_nested_choice(arg);
+}
+
+/* §20.9 SR 6 and 8 c). A vertical extremum inherits its argument's
+ * declaration. Defer ID085 until the surrounding comparison has been
+ * examined. A JSONB carrier alone is not evidence of an untyped NULL. */
+static GqlScalarExpr *
+untyped_extremum_argument(const GqlScalarExpr *expr)
+{
+	const GqlExpr *aggregate;
+	const GqlExpr *input;
+	GqlScalarExpr *arg;
+
+	if (expr->kind != GQL_SCALAR_REFERENCE || expr->comparison_reference_family ||
+		!comparison_inference_source(expr))
+		return NULL;
+	aggregate = expr->reference;
+	if (!aggregate || !gql_is_vertical_aggregate(aggregate) || aggregate->type != JSONBOID ||
+		(aggregate->aggregate != GQL_AGG_MIN && aggregate->aggregate != GQL_AGG_MAX))
+		return NULL;
+	input = aggregate->operand;
+	if (!input || input->kind != GQL_EXPR_COMPOUND || input->type != JSONBOID)
+		return NULL;
+	arg = input->compound;
+	if (!arg->request_semantics || arg->comparison_reference_family)
+		return NULL;
+	return untyped_aggregate_input(arg) ? arg : NULL;
+}
+
 /* §20.7 SR 2 expands each WHEN operand into a predicate against the
  * selector. Collect a single proven context before annotating any NULL. */
 typedef struct
@@ -7291,6 +7326,7 @@ typedef struct
 	bool		requires_string;
 	bool		conflicting;
 	bool		may_be_numeric;
+	bool		has_untyped_extremum;
 } WhenNullContext;
 
 static bool
@@ -7332,6 +7368,11 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test, When
 			context->arithmetic = witness;
 		return true;
 	}
+	if (untyped_extremum_argument(test->right))
+	{
+		context->has_untyped_extremum = true;
+		return true;
+	}
 	peer = comparison_context_type(bindings, test->right);
 	if (!peer || (peer->family != GQL_TYPED_NODE && peer->family != GQL_TYPED_EDGE &&
 				  !known_scalar_result(peer)))
@@ -7366,13 +7407,13 @@ signed_comparison_null(GqlScalarExpr *expr)
 }
 
 static void
-resolve_when_null(GqlScalarExpr *test, GqlValueType *type)
+resolve_when_null(GqlScalarExpr *test, GqlValueType *type, bool default_extrema)
 {
 	check_stack_depth();
 	if (test->kind == GQL_SCALAR_OR)
 	{
-		resolve_when_null(test->left, type);
-		resolve_when_null(test->right, type);
+		resolve_when_null(test->left, type, default_extrema);
+		resolve_when_null(test->right, type, default_extrema);
 	}
 	else if (test->kind == GQL_SCALAR_COMPARE && test->left->kind == GQL_SCALAR_CASE_OPERAND)
 	{
@@ -7382,6 +7423,13 @@ resolve_when_null(GqlScalarExpr *test, GqlValueType *type)
 			literal = signed_comparison_null(test->right);
 		if (literal)
 			literal->comparison_null_type = type;
+		else if (default_extrema)
+		{
+			GqlScalarExpr *arg = untyped_extremum_argument(test->right);
+
+			if (arg)
+				arg->default_null_type = true;
+		}
 	}
 }
 
@@ -7413,18 +7461,24 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
 	{
 		WhenNullContext context = {0};
+		GqlScalarExpr *selector_arg = untyped_extremum_argument(expr->left);
 
 		check_nested_choice_null_signs(expr->left);
 		/* Attach the declaration to the original selector. The WHEN
 		 * placeholder remains a runtime slot. */
 		literal = scalar_comparison_null(expr->left);
-		if (collect_untyped_null_inputs(expr->left, &context.arithmetic))
+		context.has_untyped_extremum = selector_arg != NULL;
+		if (selector_arg || collect_untyped_null_inputs(expr->left, &context.arithmetic))
 		{
 			for (const GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
 				 arm = arm->continues_conditional ? arm->otherwise : NULL)
 				if (!collect_when_null_context(bindings, arm->left, &context))
 					return;
 			type = context.type;
+			/* A later WHEN can still constrain the selector. Do not
+			 * propagate a type back through MIN or MAX in that case. */
+			if (context.has_untyped_extremum && (type || context.arithmetic || context.requires_string))
+				return;
 			/* §20.7 SR 2 (Cor.1), §20.21 SR 2–3. Neither ID085 nor
 			 * exclusively nonnumeric peers can type the arithmetic.
 			 * A concrete numeric declaration types the selector and
@@ -7441,7 +7495,7 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 			/* A NULL-only choice has no single selector literal to
 			 * annotate. Its direct WHEN NULLs still share the context.
 			 * Do not infer operands of an arithmetic selector. */
-			if (!literal && !untyped_nested_choice(expr->left))
+			if (!literal && !selector_arg && !untyped_nested_choice(expr->left))
 				return;
 			/* A string family constraint alone cannot establish a
 			 * declaration, and the ID085 BOOL would violate it. */
@@ -7452,6 +7506,8 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 				type = gql_null_static_type();
 			if (literal)
 				literal->comparison_null_type = type;
+			if (selector_arg)
+				selector_arg->default_null_type = true;
 		}
 		else
 			type = comparison_context_type(bindings, expr->left);
@@ -7460,7 +7516,7 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 			type = gql_type_variant(type, true);
 			for (GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
 				 arm = arm->continues_conditional ? arm->otherwise : NULL)
-				resolve_when_null(arm->left, type);
+				resolve_when_null(arm->left, type, context.has_untyped_extremum);
 		}
 		return;
 	}
@@ -7483,6 +7539,26 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 		check_comparison_null_signs(expr->kind == GQL_SCALAR_NULLIF ? GQL_COMPARE_EQ : expr->comparison,
 									expr->left, expr->right, NULL);
 	literal = left ? left : right;
+	/* In a simple CASE the selector and all WHENs must be examined
+	 * together. A standalone comparison can decide from its two sides. */
+	if (expr->kind == GQL_SCALAR_COMPARE && expr->left->kind != GQL_SCALAR_CASE_OPERAND)
+	{
+		GqlScalarExpr *left_arg = untyped_extremum_argument(expr->left);
+		GqlScalarExpr *right_arg = untyped_extremum_argument(expr->right);
+
+		if ((left_arg || right_arg) &&
+			(left_arg || left || untyped_nested_choice(expr->left)) &&
+			(right_arg || right || untyped_nested_choice(expr->right)))
+		{
+			if (left_arg)
+				left_arg->default_null_type = true;
+			if (right_arg)
+				right_arg->default_null_type = true;
+			if (literal)
+				literal->comparison_null_type = gql_null_static_type();
+			return;
+		}
+	}
 	if (literal)
 	{
 		const GqlScalarExpr *peer = left ? expr->right : expr->left;
@@ -10347,11 +10423,7 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 		{
 			GqlScalarExpr *argument = operand->compound;
 
-			/* Inspect the result arms after binding. Even a nested
-			 * NULLIF may already have a typed comparison occurrence
-			 * of V1, independent of its untyped ELSE (§20.7 SR 1 b). */
-			if ((scalar_has_comparison_null_literal(argument) &&
-				 !argument->value.comparison_null_type) || untyped_nested_choice(argument))
+			if (untyped_aggregate_input(argument))
 				argument->default_null_type = true;
 		}
 		if (!expr->horizontal && !operand->horizontal &&

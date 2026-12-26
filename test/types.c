@@ -13271,6 +13271,29 @@ pg_gql_test_null_site(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(match);
 }
 
+/* §20.9 SR 6 and 8 c). The operand and the extremum must both
+ * have the default declaration, even when carried as JSONB. */
+static void
+check_default_extremum(const GqlScalarExpr *scalar)
+{
+	const GqlExpr *aggregate;
+	const GqlExpr *input;
+	const GqlValueType *arg;
+	const GqlValueType *result;
+
+	VERIFY(scalar && scalar->kind == GQL_SCALAR_REFERENCE);
+	aggregate = scalar->reference;
+	VERIFY(gql_is_vertical_aggregate(aggregate) && aggregate->type == JSONBOID);
+	VERIFY(aggregate->aggregate == GQL_AGG_MIN || aggregate->aggregate == GQL_AGG_MAX);
+	input = aggregate->operand;
+	VERIFY(input && input->kind == GQL_EXPR_COMPOUND && input->type == JSONBOID);
+	arg = gql_projection_site_type(input, NULL, false);
+	result = gql_projection_site_type(aggregate, NULL, aggregate->unit_extremum);
+	VERIFY(arg && arg->family == GQL_TYPED_BOOL && arg->nullable);
+	VERIFY(result && result->family == GQL_TYPED_BOOL && result->nullable);
+	VERIFY(input->compound->default_null_type);
+}
+
 /* §21.2 SR 67. Distinguish NULL's declared type from its SQL carrier. */
 static bool
 check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *literal,
@@ -13279,6 +13302,16 @@ check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *liter
 	const GqlValueType *type;
 	GqlValueType *domain;
 
+	if (!strcmp(expected, "DEFAULT EXTREMUM"))
+	{
+		/* Count both extremum sites and directly compared literals. */
+		if (scalar && scalar->kind == GQL_SCALAR_REFERENCE)
+		{
+			check_default_extremum(scalar);
+			return true;
+		}
+		expected = "BOOLEAN";
+	}
 	if (scalar && scalar->kind == GQL_SCALAR_CAST && scalar->explicit_cast &&
 		untyped_null_literal(scalar->left))
 	{
@@ -13548,8 +13581,12 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 			VERIFY(gql_type_precedence(operand, type) == 0);
 	}
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_COMPARE)
+	{
 		VERIFY(check_comparison_null_operand(expr->compound->left, NULL, operand_type) ==
 			   (*operand_type != '\0'));
+		if (!strcmp(operand_type, "DEFAULT EXTREMUM"))
+			check_default_extremum(expr->compound->right);
+	}
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_NULLIF &&
 		untyped_null_literal(expr->compound->left))
 	{

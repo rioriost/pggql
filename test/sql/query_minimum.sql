@@ -5199,6 +5199,64 @@ BEGIN
     END LOOP;
 END $null_choice_comparisons$;
 
+-- §§20.9 SR 6, 8 c) and 21.2 SR 67. Observe the argument and
+-- the aggregate separately from the NULL on the other side. A
+-- later WHEN or a signed comparison may prevent the default.
+DO $extremum_null_comparisons$
+DECLARE
+    input record;
+    item record;
+    agg text;
+    arg text;
+    peer text;
+    q text;
+BEGIN
+    FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
+            ('MATCH (:SliceEmpty) ',0),('OPTIONAL MATCH (:SliceEmpty) ',1)) AS f(prefix,rows) LOOP
+        FOREACH agg IN ARRAY ARRAY['MIN','MAX'] LOOP
+            FOREACH arg IN ARRAY ARRAY['NULL','(NULL)','NULLIF(NULL,1e0)','COALESCE(NULL,NULL)',
+                'CASE WHEN TRUE THEN (NULL) END','CASE 1 WHEN 1 THEN (NULL) END',
+                'NULLIF(COALESCE(NULL,NULL),NULL)','COALESCE(NULLIF(NULL,1),NULLIF(NULL,1e0))'] LOOP
+                peer := agg||'('||arg||')';
+                FOR item IN SELECT * FROM (VALUES
+                    ('NULL = @',2),('@ <> (NULL)',2),('COALESCE(NULL,NULL) < @',1),
+                    ('@ = MAX(NULL)',2),
+                    ('CASE @ WHEN = MAX(NULL) THEN TRUE ELSE FALSE END',2),
+                    ('CASE @ WHEN = NULL THEN TRUE ELSE FALSE END',2),
+                    ('CASE NULL WHEN = @ THEN TRUE ELSE FALSE END',2),
+                    ('CASE NULL WHEN = @ THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END',3),
+                    ('CASE NULL WHEN = NULL, = @ THEN TRUE ELSE FALSE END',3)
+                ) AS t(body,sites) LOOP
+                    q := input.prefix||'RETURN '||replace(item.body,'@',peer)||' AS v';
+                    ASSERT pg_temp.numeric_comparison('ctx25',q,'DEFAULT EXTREMUM',item.sites),q;
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    ASSERT (SELECT count(*)=input.rows AND count(*) FILTER (WHERE
+                        CASE WHEN item.body LIKE 'CASE%' THEN v IS FALSE ELSE v IS NULL END)=input.rows
+                        FROM gql.request(q) t(v boolean)),q;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+        -- No backward inference through an extremum from a material
+        -- peer, a sign, or a string constraint.
+        FOR item IN SELECT * FROM (VALUES
+            ('MIN(NULL)=1',NULL),('1=MAX(NULL)',NULL),('MIN(NULL) IS NORMALIZED',NULL),
+            ('-NULL=MAX(NULL)',NULL),
+            ('CASE NULL WHEN = MIN(NULL) THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END',false),
+            ('CASE NULL WHEN 1 THEN TRUE WHEN = MAX(NULL) THEN TRUE ELSE FALSE END',false),
+            ('CASE MAX(NULL) WHEN = (NULL) THEN TRUE WHEN 1e0 THEN TRUE ELSE FALSE END',false),
+            ('CASE NULL WHEN = MIN(NULL) THEN TRUE WHEN = -NULL THEN TRUE ELSE FALSE END',false)
+        ) AS t(body,answer) LOOP
+            q := input.prefix||'RETURN '||item.body||' AS v';
+            IF item.body LIKE 'CASE%' THEN
+                ASSERT pg_temp.numeric_comparison('ctx25',q,'',0),q;
+            END IF;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT (SELECT count(*)=input.rows AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM item.answer)=input.rows
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+END $extremum_null_comparisons$;
+
 -- §§20.7, 20.21 and 21.2 SR 67. A NULL-only result arm does
 -- not erase the declaration supplied by the other arm. Test that
 -- declaration separately from the value and the SQL result carrier.
@@ -9933,7 +9991,7 @@ BEGIN
         ('MATCH (n:AbsentProbe) ','MIN(17)','DECIMAL(131072,0)',0),
         ('OPTIONAL MATCH (n:AbsentProbe) ','COUNT(n.amount)','INT64',1),
         ('OPTIONAL MATCH (n:AbsentProbe) ',$q$MIN('ant')$q$,'STRING',1),
-        ('','MIN(NULL)','',1)
+        ('','MIN(NULL)','BOOLEAN',1)
     ) cases(prefix,peer,declared,cardinality) LOOP
         q := fixture.prefix || 'RETURN (NULL) = ' || fixture.peer || ' AS v';
         ASSERT pg_temp.check_heading_flags(q, CASE WHEN fixture.prefix LIKE 'MATCH %' THEN ARRAY[1] WHEN fixture.prefix LIKE 'OPTIONAL MATCH %' THEN ARRAY[10] ELSE ARRAY[]::integer[] END),q;
@@ -12308,7 +12366,9 @@ BEGIN
             ('COALESCE(NULL,NULL)','BOOLEAN'),('NULLIF(NULL,1e0)','BOOLEAN'),
             ('CASE WHEN TRUE THEN (NULL) END','BOOLEAN'),
             ('COUNT(1)','INT64'),('+COUNT(NULL)','INT64'),
-            ('SUM(17)','DECIMAL(131072,0)'),($q$MIN('ant')$q$,'STRING'),('MIN(NULL)',''),
+            ('SUM(17)','DECIMAL(131072,0)'),($q$MIN('ant')$q$,'STRING'),('MIN(NULL)','DEFAULT EXTREMUM'),
+            ('MAX((NULL))','DEFAULT EXTREMUM'),('MIN(NULLIF(NULL,1e0))','DEFAULT EXTREMUM'),
+            ('MAX(COALESCE(NULL,NULL))','DEFAULT EXTREMUM'),
             ('(EXISTS { (a:SortRow) })','BOOLEAN'),('((NULL) IS NULL)','BOOLEAN'),
             ($q$'ant'||'bird'$q$,'STRING'),($q$UPPER('ant')$q$,'STRING'),
             ('CHAR_LENGTH(NULL)','INT32'),($q$CHARACTER_LENGTH('ant')$q$,'INT32'),
