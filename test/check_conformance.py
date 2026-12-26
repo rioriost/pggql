@@ -1613,6 +1613,10 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/exists_numeric_inputs", rules[key].tests.split())
         for key in ("16.17:SR5", "20.7:SR1", "20.21:SR1", "21.2:SR67"):
             self.assertIn("query_minimum/approximate_context", rules[key].tests.split())
+        for key in ("20.7:SR1", "20.7:SR5", "20.21:SR1", "20.21:SR2"):
+            self.assertIn("query_minimum/signed_open_choices", rules[key].tests.split(), key)
+        for block in ("signed_numeric_results", "signed_factors", "signed_parameter_sites"):
+            self.assertIn("query_minimum/" + block, rules["20.21:SR2"].tests.split())
         for key in ("16.17:SR5", "20.21:SR1", "20.21:SR2"):
             self.assertIn("query_minimum/numeric_sites", rules[key].tests.split())
         for key in ("16.17:SR5", "20.7:SR1", "20.7:SR5", "20.9:SR6", "20.21:SR3",

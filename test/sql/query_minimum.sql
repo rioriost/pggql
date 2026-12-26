@@ -2825,7 +2825,192 @@ BEGIN
         END LOOP;
     END LOOP;
 END $shared_bound_parameter_sites$;
+
+-- §20.21 SR 2. Compare every signed occurrence in the shared run
+-- against independent unsigned projections, including typed NULLs.
+DO $signed_parameter_sites$
+DECLARE
+    trial record;
+    args gql.parameter[];
+    prefix text;
+    q text;
+    first_body constant text := 'RETURN $p285 AS a,$q285 AS z';
+    second_body constant text := 'RETURN $q285 AS z,$p285 AS a';
+    first_test constant text := 'WHEN EXISTS { RETURN +$p285 AS a,-$q285 AS z } ';
+    second_test constant text := 'WHEN EXISTS { RETURN +$q285 AS z,-$p285 AS a } ';
+BEGIN
+    FOR trial IN SELECT * FROM (VALUES
+        (gql.pack_property_scalar(7::integer),gql.pack_exact_scalar(7.0000)),
+        (gql.pack_null_parameter('numeric',4),gql.pack_null_parameter('int4')),
+        (gql.pack_property_scalar(2.5::float8),gql.pack_null_parameter('float8'))
+    ) AS cases(p,q) LOOP
+        args := ARRAY[ROW('p285',trial.p)::gql.parameter,ROW('q285',trial.q)::gql.parameter];
+        FOREACH prefix IN ARRAY ARRAY['','MATCH (:N) ','MATCH (:Missing) '] LOOP
+            q := prefix||'RETURN CASE '||
+                repeat(first_test||'AND FALSE THEN FALSE '||second_test||'AND FALSE THEN FALSE ',89)||
+                first_test||'AND FALSE THEN FALSE '||second_test||'THEN FALSE ELSE TRUE END AS hit';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25'));
+            ASSERT pg_temp.check_shared_bound_parameter_sites(q,first_body,second_body,args,true);
+            ASSERT (SELECT count(*)=CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:N) ' THEN 2 ELSE 0 END
+                    AND count(*) FILTER (WHERE hit IS FALSE)=count(*) FROM gql.request(q,args) t(hit boolean));
+        END LOOP;
+    END LOOP;
+END $signed_parameter_sites$;
 DROP FUNCTION pg_temp.check_shared_bound_parameter_sites(text,text,text,gql.parameter[],boolean);
+
+-- Compare the public declaration before PostgreSQL coercion. A sign
+-- on COUNT or another set function belongs outside the call.
+CREATE FUNCTION pg_temp.factor_heading(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_aggregate_site' LANGUAGE C STRICT;
+DO $signed_numeric_results$
+DECLARE
+    src text;
+    item record;
+    sign_text text;
+    q text;
+BEGIN
+    FOREACH src IN ARRAY ARRAY['','MATCH (:N) ','MATCH (:Missing) '] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('1','DECIMAL(131072,0)',false),
+            ('1e0','FLOAT64',false),
+            ('CHAR_LENGTH(''x'')','INT32',true),
+            ('CHARACTER_LENGTH(NULL)','INT32',true),
+            ('CASE WHEN TRUE THEN 1/2 ELSE 1 END','DECIMAL(132072,1000)',true),
+            ('CASE 1 WHEN 1 THEN 1/2 ELSE 1 END','DECIMAL(132072,1000)',true),
+            ('COALESCE(NULL,1/2)','DECIMAL(132072,1000)',true),
+            ('NULLIF(1/2,1/2)','DECIMAL(132072,1000)',true),
+            ('((1/2)*(1/2))','DECIMAL(133072,2000)',true),
+            ('COUNT(*)','INT64',false),
+            ('COUNT(1)','INT64',false),
+            ('MIN(1)','DECIMAL(131072,0)',false),
+            ('MAX(1)','DECIMAL(131072,0)',false),
+            ('AVG(1)','DECIMAL(131091,19)',true),
+            ('SUM(1)','DECIMAL(131072,0)',true),
+            ('SUM(CHAR_LENGTH(''x''))','INT64',true),
+            ('AVG(CHAR_LENGTH(''x''))','DECIMAL(131091,19)',true),
+            ('MIN(CHAR_LENGTH(''x''))','INT32',true),
+            ('MAX(CHAR_LENGTH(''x''))','INT32',true),
+            ('COALESCE(1/2,1/3)','DECIMAL(132072,1000)',true),
+            ('CASE WHEN TRUE THEN 1/2 ELSE NULL END','DECIMAL(132072,1000)',true),
+            ('CASE WHEN TRUE THEN 1/2 ELSE 1e0 END','FLOAT64',true),
+            ('COALESCE(1/2,1e0)','FLOAT64',true),
+            ('AVG(1/2)','DECIMAL(132091,1019)',true),
+            ('SUM(1/2)','DECIMAL(132072,1000)',true),
+            ('MAX(1/2)','DECIMAL(132072,1000)',true),
+            ('MIN(1/2)','DECIMAL(132072,1000)',true),
+            ('AVG(1e0)','FLOAT64',true),
+            ('SUM(1e0)','FLOAT64',true)
+        ) cases(e,decl,nullable) LOOP
+            FOREACH sign_text IN ARRAY ARRAY['','+','-'] LOOP
+                q := src||'RETURN '||sign_text||item.e||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.factor_heading('USE ctx25 '||q,item.decl,item.nullable),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $signed_numeric_results$;
+DROP FUNCTION pg_temp.factor_heading(text,text,boolean);
+
+CREATE FUNCTION pg_temp.signed_factor(text,text,boolean,boolean,integer) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_signed_factor' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.signed_factor(text,text,boolean,boolean,integer,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_signed_factor' LANGUAGE C STRICT;
+
+-- The unsigned column has a separate plan node. Check the type of
+-- each retained sign and its child in the key and the first column.
+DO $signed_factors$
+DECLARE
+    item record;
+    shape record;
+    src text;
+    signed text;
+    q text;
+    n int;
+BEGIN
+    FOREACH src IN ARRAY ARRAY['MATCH (:N) ','MATCH (:Missing) '] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('CHAR_LENGTH(''x'')','INT32',true),
+            ('CHARACTER_LENGTH(NULL)','INT32',true),
+            ('CASE WHEN TRUE THEN 1/2 ELSE 1 END','DECIMAL(132072,1000)',true),
+            ('CASE 1 WHEN 1 THEN 1/2 ELSE 1 END','DECIMAL(132072,1000)',true),
+            ('COALESCE(NULL,1/2)','DECIMAL(132072,1000)',true),
+            ('NULLIF(1/2,1/2)','DECIMAL(132072,1000)',true),
+            ('(1/2)*(1/2)','DECIMAL(133072,2000)',true),
+            ('CASE WHEN TRUE THEN 1/2 ELSE 1e0 END','FLOAT64',true),
+            ('COALESCE(1/2,1e0)','FLOAT64',true),
+            ('CASE WHEN FALSE THEN 1 ELSE 2 END','DECIMAL(131072,0)',false)
+        ) cases(e,decl,nullable) LOOP
+            FOR shape IN VALUES ('+(%s)',1),('-(%s)',1),('-(+(%s))',2) LOOP
+                signed := format(shape.column1,item.e);
+                q := src||format('ORDER BY %1$s RETURN %1$s AS v, %2$s AS u',signed,item.e);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.signed_factor(q,item.decl,item.nullable,false,shape.column2),q;
+            END LOOP;
+        END LOOP;
+        FOREACH n IN ARRAY ARRAY[254,255,256] LOOP
+            signed := '1e0'||repeat('+NULL',n);
+            q := src||format('ORDER BY -(%1$s) RETURN -(%1$s) AS v, %1$s AS u',signed);
+            ASSERT pg_temp.signed_factor(q,'FLOAT64',true,false,1,n>=255),q;
+        END LOOP;
+    END LOOP;
+END $signed_factors$;
+
+-- The named MATCH adds GA04. Its open numeric result must retain
+-- both members, even on empty input. A rounded SQL value can hide
+-- a widened declaration, so check scale and actual values separately.
+DO $signed_open_choices$
+DECLARE
+    item record;
+    shape record;
+    src text;
+    signed text;
+    q text;
+    decl text;
+    wanted int;
+BEGIN
+    FOREACH src IN ARRAY ARRAY['MATCH (n:N) ','MATCH (n:Missing) '] LOOP
+        wanted := CASE src WHEN 'MATCH (n:N) ' THEN 2 ELSE 0 END;
+        FOR item IN SELECT * FROM (VALUES
+            ('n.v/2',1000,1000,0.5),
+            ('CASE WHEN TRUE THEN n.v/2 ELSE NULL END',1000,1000,0.5),
+            ('CASE 1 WHEN 1 THEN n.v/2 ELSE NULL END',1000,1000,0.5),
+            ('CASE WHEN FALSE THEN n.v/2 ELSE n.v/4 END',1000,1000,0.25),
+            ('COALESCE(n.v/2,NULL)',1000,1000,0.5),
+            ('COALESCE(n.v/2,n.v/4)',1000,1000,0.5),
+            ('NULLIF(n.v/2,NULL)',1000,1000,0.5),
+            ('NULLIF(n.v/2,n.v/4)',1000,1000,0.5),
+            ('NULLIF(n.v/2,(n.v/4)*(1/2))',1000,1000,0.5),
+            ('CASE WHEN TRUE THEN NULLIF(n.v/2,n.v/4) ELSE NULL END',1000,1000,0.5),
+            ('COALESCE(+(CASE WHEN TRUE THEN n.v/2 ELSE NULL END),NULL)',1000,1000,0.5),
+            ('COALESCE('||repeat('NULL,',520)||'n.v/2)',1000,1000,0.5),
+            ('(n.v/2)*(1/2)',2000,2000,0.25),
+            ('COALESCE((n.v/2)*(1/2),NULL)',2000,2000,0.25),
+            ('COALESCE(n.v/2,NULL)*(1/2)',2000,2000,0.25),
+            -- Unequal or unknown scales retain the existing fallback.
+            ('COALESCE(n.v/2,(n.v/4)*(1/2))',16383,1000,0.5),
+            ('COALESCE(n.v/2,n.v+1)',16383,1000,0.5),
+            ('n.v+1',16383,0,2)
+        ) cases(e,s,actual,lo) LOOP
+            decl := format('DECIMAL(%s,%s)',131072+item.s,item.s);
+            FOR shape IN VALUES ('(%s)',0,1),('+(%s)',1,1),('-(%s)',1,-1),('-(+(%s))',2,-1) LOOP
+                signed := format(shape.column1,item.e);
+                q := src||format('ORDER BY %1$s RETURN %1$s AS v, %2$s AS u',signed,item.e);
+                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA04']
+                    AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=ARRAY['GA04'],q;
+                ASSERT pg_temp.signed_factor(q,decl,true,true,shape.column2),q;
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE
+                          a.exact=b.exact*shape.column3 AND a.approximate IS NULL AND b.approximate IS NULL
+                          AND scale(a.exact)=item.actual AND scale(b.exact)=item.actual)=wanted
+                          AND (wanted=0 OR (min(b.exact)=item.lo AND
+                               max(b.exact)=CASE WHEN item.actual=0 THEN 3 ELSE item.lo*2 END))
+                        FROM gql.request(q) r(v gql.property_scalar,u gql.property_scalar),
+                        LATERAL gql.unpack_numeric_scalar(r.v) a,LATERAL gql.unpack_numeric_scalar(r.u) b),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $signed_open_choices$;
+DROP FUNCTION pg_temp.signed_factor(text,text,boolean,boolean,integer);
+DROP FUNCTION pg_temp.signed_factor(text,text,boolean,boolean,integer,boolean);
 
 -- §§4.8.1, 14.4 and 14.11. Each shared MATCH keeps its own local
 -- variable and RETURN alias even if the child table has no rows.

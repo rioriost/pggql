@@ -5347,6 +5347,9 @@ check_parameter_sites(void)
 		{"RETURN $p AS x NEXT RETURN MAX(x) AS v", false, false},
 		{"USE ctx25 MATCH (n:N) RETURN MIN($p) AS v", false, false},
 		{"USE ctx25 MATCH (n:Missing) RETURN MIN($p) AS v GROUP BY ()", true, false},
+		{"RETURN +$p AS v", false, true},
+		{"RETURN -($p) AS v", false, true},
+		{"RETURN -(+($p)) AS v", false, true},
 		{"RETURN +MIN($p) AS v", false, true},
 		{"USE ctx25 MATCH (n:N) RETURN -MAX($p) AS v", false, true},
 		{"USE ctx25 OPTIONAL MATCH (n:Missing) RETURN +MIN($p) AS v", false, true},
@@ -5723,9 +5726,10 @@ check_replayed_arithmetic_context(void)
 		appendStringInfoString(&peer, cases[i].seed);
 		for (int step = 0; step < cases[i].repetitions; step++)
 			appendStringInfoString(&peer, cases[i].term);
-		if (expected)
+		for (int sign = 0; expected && sign < 3; sign++)
 		{
-			const char *source = psprintf("%sRETURN %s AS v", cases[i].prefix, peer.data);
+			const char *factor = sign ? psprintf("%c(%s)", sign == 1 ? '+' : '-', peer.data) : peer.data;
+			const char *source = psprintf("%sRETURN %s AS v", cases[i].prefix, factor);
 			GqlQuery   *query = gql_parse_query(source, NULL, parameters, &root);
 			const GqlValueType *heading;
 
@@ -10865,6 +10869,74 @@ check_numeric_factor(GqlStatementTypes *term, GqlScalarExpr *scalar, const char 
 	gql_default_output(&primary, &child, true);
 	VERIFY(primary.result == child.result && !primary.output.record && !primary.output.table);
 	VERIFY(!gql_type_precedence(factor.result, primary.result));
+}
+
+/* §20.21 SR 2. Inspect the actual primary under every sign, without
+ * inheriting a cached type or a SQL carrier from its parent. Compare
+ * the key and RETURN independently to the unsigned second column. */
+PG_FUNCTION_INFO_V1(pg_gql_test_signed_factor);
+
+Datum
+pg_gql_test_signed_factor(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *expected = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	bool		nullable = PG_GETARG_BOOL(2);
+	bool		open = PG_GETARG_BOOL(3);
+	int			signs = PG_GETARG_INT32(4);
+	GqlQuery   *q;
+	const GqlOrderKey *key;
+	GqlValueType *field;
+	GqlValueType *primary;
+	GqlNumericDescriptor numeric;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	q = fixed_result_query("ctx25", source);
+	VERIFY(list_length(q->input_page.order_by) == 1 && list_length(q->projections) == 2);
+	key = linitial(q->input_page.order_by);
+	VERIFY(key->sites && gql_unit_child_input(&key->sites->key));
+	field = gql_closed_field_type(checked_return_row(q), "v");
+	primary = gql_closed_field_type(checked_return_row(q), "u");
+	VERIFY(field && primary && !gql_type_precedence(field, primary));
+	VERIFY(field->nullable == nullable);
+	if (open)
+	{
+		GqlValueType *approx = gql_type_component(field, GQL_TYPED_FLOAT);
+
+		VERIFY(field->family == GQL_TYPED_ANY && !field->open && list_length(field->members) == 2);
+		VERIFY(approx && gql_numeric_descriptor(approx, &numeric));
+		VERIFY(numeric.radix == 2 && numeric.precision == 52);
+		field = gql_type_component(field, GQL_TYPED_DEC);
+	}
+	VERIFY(field && gql_numeric_descriptor(field, &numeric));
+	VERIFY(!strcmp(numeric.preferred, expected));
+	for (int i = 0; i < 2; i++)
+	{
+		const GqlExpr *expr = i ? linitial(q->projections) : key->expr;
+		const GqlValueType *row = i ? q->sites->return_row.record : key->sites->key.record;
+		const GqlValueType *parent = gql_projection_site_type(expr, row, true);
+		GqlScalarExpr *scalar = expr->compound;
+
+		VERIFY(parent && !gql_type_precedence(parent, primary));
+		for (int j = 0; j < signs; j++)
+		{
+			GqlExpr		child = {.kind = GQL_EXPR_COMPOUND};
+			const GqlValueType *actual;
+
+			VERIFY(scalar && scalar->left && !scalar->right && !scalar->arithmetic_steps);
+			VERIFY(scalar->kind == GQL_SCALAR_ADD || scalar->kind == GQL_SCALAR_SUBTRACT);
+			scalar = scalar->left;
+			child.compound = scalar;
+			child.map_property = scalar->open_value;
+			actual = gql_projection_site_type(&child, row, true);
+			VERIFY(actual && !gql_type_precedence(parent, actual));
+			parent = actual;
+		}
+		if (PG_NARGS() == 6)
+			VERIFY(scalar && (scalar->arithmetic_steps != NULL) == PG_GETARG_BOOL(5));
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
 }
 
 PG_FUNCTION_INFO_V1(pg_gql_test_numeric_sites);

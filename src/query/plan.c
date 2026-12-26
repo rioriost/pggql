@@ -50060,7 +50060,7 @@ material_element_result(const GqlScalarExpr *expr, const GqlValueType *row, uint
  * scale in the exact branch. Use the enclosing operators' rules
  * only when their input scales are known. */
 static int
-known_exact_arithmetic_scale(const GqlScalarExpr *expr)
+known_projection_exact_scale(const GqlScalarExpr *expr)
 {
 	int			left;
 	int			right;
@@ -50068,32 +50068,13 @@ known_exact_arithmetic_scale(const GqlScalarExpr *expr)
 	check_stack_depth();
 	if (!expr || !expr->request_semantics)
 		return GQL_UNKNOWN_EXACT_SCALE;
-	if (expr->kind == GQL_SCALAR_LITERAL && !expr->value.parameter)
-	{
-		Oid			type = scalar_natural_type(expr);
-
-		if (supported_numeric_type(type) && type != FLOAT8OID)
-			return gql_scalar_declared_scale(expr).value;
-	}
-	if (!ordinary_scalar_arithmetic(expr))
-		return GQL_UNKNOWN_EXACT_SCALE;
-	if (expr->kind == GQL_SCALAR_DIVIDE)
-		return GQL_EXACT_QUOTIENT_SCALE;
-	left = known_exact_arithmetic_scale(expr->left);
-	if (monadic_sign(expr))
-		return left;
-	right = known_exact_arithmetic_scale(expr->right);
-	if (expr->kind == GQL_SCALAR_MULTIPLY)
-		return add_declared_exact_scales(left, right);
-	return Max(left, right);
-}
-
-/* §20.7 SR 5 and §22.18 SR 7–9. NULL alternatives add no scale.
- * Preserve the scale when every value-producing arm agrees. */
-static int
-known_projection_exact_scale(const GqlScalarExpr *expr)
-{
-	if (expr && expr->request_semantics && is_choice(expr))
+	/* §20.7 SR 1 b, SR 5. The comparison operand of NULLIF
+	 * contributes no result. Inspect only the value-producing arms,
+	 * using the same rules under signs and nested choices as at the
+	 * root. Leave unknown or unequal scales unresolved. */
+	if (expr->kind == GQL_SCALAR_NULLIF)
+		return known_projection_exact_scale(expr->left);
+	if (is_choice(expr))
 	{
 		List	   *results = choice_results(expr);
 		ListCell   *cell;
@@ -50106,7 +50087,7 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 
 			if (!arm || untyped_null_literal(arm))
 				continue;
-			arm_scale = known_exact_arithmetic_scale(arm);
+			arm_scale = known_projection_exact_scale(arm);
 			if (arm_scale == GQL_UNKNOWN_EXACT_SCALE ||
 				(scale != GQL_UNKNOWN_EXACT_SCALE && scale != arm_scale))
 			{
@@ -50118,7 +50099,24 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 		list_free(results);
 		return scale;
 	}
-	return known_exact_arithmetic_scale(expr);
+	if (expr->kind == GQL_SCALAR_LITERAL && !expr->value.parameter)
+	{
+		Oid			type = scalar_natural_type(expr);
+
+		if (supported_numeric_type(type) && type != FLOAT8OID)
+			return gql_scalar_declared_scale(expr).value;
+	}
+	if (!ordinary_scalar_arithmetic(expr))
+		return GQL_UNKNOWN_EXACT_SCALE;
+	if (expr->kind == GQL_SCALAR_DIVIDE)
+		return GQL_EXACT_QUOTIENT_SCALE;
+	left = known_projection_exact_scale(expr->left);
+	if (monadic_sign(expr))
+		return left;
+	right = known_projection_exact_scale(expr->right);
+	if (expr->kind == GQL_SCALAR_MULTIPLY)
+		return add_declared_exact_scales(left, right);
+	return Max(left, right);
 }
 
 GqlValueType *
