@@ -3794,7 +3794,6 @@ resolve_string_family(GqlScalarExpr *scalar)
 
 static void resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr);
 static bool scalar_has_comparison_null_literal(const GqlScalarExpr *expr);
-static bool default_contextless_result_nulls(GqlScalarExpr *expr, bool apply);
 
 static void
 collect_compound_members(const GqlQuery *query, const GqlBindings *bindings, GqlScalarExpr *scalar,
@@ -7439,8 +7438,10 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 			}
 			if (context.conflicting)
 				return;
-			/* An untyped choice has separate result occurrences. */
-			if (!literal)
+			/* A NULL-only choice has no single selector literal to
+			 * annotate. Its direct WHEN NULLs still share the context.
+			 * Do not infer operands of an arithmetic selector. */
+			if (!literal && !untyped_nested_choice(expr->left))
 				return;
 			/* A string family constraint alone cannot establish a
 			 * declaration, and the ID085 BOOL would violate it. */
@@ -7449,7 +7450,8 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 			/* No comparison supplies a declaration. Use ID085. */
 			if (!type)
 				type = gql_null_static_type();
-			literal->comparison_null_type = type;
+			if (literal)
+				literal->comparison_null_type = type;
 		}
 		else
 			type = comparison_context_type(bindings, expr->left);
@@ -7483,7 +7485,13 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	literal = left ? left : right;
 	if (literal)
 	{
-		type = comparison_context_type(bindings, left ? expr->right : expr->left);
+		const GqlScalarExpr *peer = left ? expr->right : expr->left;
+
+		/* §21.2 SR 67 b. Only at this comparison are both sides
+		 * known to lack a declaration. Within a choice a sibling may
+		 * still supply one. NULLIF's comparison is not its ELSE. */
+		type = untyped_nested_choice(peer) ? gql_null_static_type() :
+			comparison_context_type(bindings, peer);
 		if (type)
 			literal->comparison_null_type = gql_type_variant(type, true);
 		return;
@@ -10339,14 +10347,11 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 		{
 			GqlScalarExpr *argument = operand->compound;
 
+			/* Inspect the result arms after binding. Even a nested
+			 * NULLIF may already have a typed comparison occurrence
+			 * of V1, independent of its untyped ELSE (§20.7 SR 1 b). */
 			if ((scalar_has_comparison_null_literal(argument) &&
-				 !argument->value.comparison_null_type) ||
-				(is_choice(argument) && default_contextless_result_nulls(argument, false)))
-				argument->default_null_type = true;
-			/* §20.7 SR 1 b. The ELSE occurrence of V1 has no type
-			 * context from the same literal's comparison occurrence. */
-			else if (argument->kind == GQL_SCALAR_NULLIF && !argument->inlined_let &&
-					 !argument->declared_type && scalar_has_comparison_null_literal(argument->left))
+				 !argument->value.comparison_null_type) || untyped_nested_choice(argument))
 				argument->default_null_type = true;
 		}
 		if (!expr->horizontal && !operand->horizontal &&

@@ -5149,6 +5149,56 @@ BEGIN
     END LOOP;
 END $untyped_comparisons$;
 
+-- §§20.7 SR 1–2 and 21.2 SR 67. A NULLIF's comparison peer
+-- supplies no declaration for the implicit ELSE. Check the outer
+-- occurrence independently of any comparisons within the choice.
+DO $null_choice_comparisons$
+DECLARE
+    prefix text;
+    arm text;
+    fixture record;
+    wanted int;
+    q text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOREACH arm IN ARRAY ARRAY['NULLIF(NULL,1e0)','COALESCE(NULL,NULL)',
+            'CASE WHEN TRUE THEN (NULL) END','CASE 1 WHEN 1 THEN (NULL) END',
+            'NULLIF(COALESCE(NULL,NULL),NULL)','COALESCE(NULLIF(NULL,1),NULLIF(NULL,1e0))'] LOOP
+            FOR fixture IN SELECT * FROM (VALUES
+                ('NULL = (@)','BOOLEAN',1),
+                ('(@) <> (NULL)','BOOLEAN',1),
+                ('NULLIF(NULL,@)','BOOLEAN',1),
+                ('NULLIF(@,(NULL))','BOOLEAN',1),
+                ('CASE @ WHEN = NULL THEN TRUE ELSE FALSE END','BOOLEAN',1),
+                ('CASE @ WHEN = NULL, = (NULL) THEN TRUE ELSE FALSE END','BOOLEAN',2),
+                ('CASE @ WHEN = UNKNOWN THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END','BOOLEAN',2),
+                ('CASE @ WHEN = NULL THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END','DECIMAL(131072,0)',1),
+                ('CASE @ WHEN 1 THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END','DECIMAL(131072,0)',1),
+                ('CASE @ WHEN = NULL, = @ THEN TRUE WHEN 1e0 THEN TRUE ELSE FALSE END','FLOAT64',1),
+                ('CASE @ WHEN = 1/1 THEN TRUE WHEN = NULL THEN TRUE ELSE FALSE END','DECIMAL(132072,1000)',1),
+                ('CASE @ WHEN = NULL THEN TRUE WHEN ''s'' THEN TRUE ELSE FALSE END','STRING',1),
+                -- No common declaration is proven for this selector.
+                ('CASE @ WHEN 1 THEN TRUE WHEN = NULL THEN TRUE WHEN 1e0 THEN TRUE ELSE FALSE END','',0)
+            ) AS t(body,declared,sites) LOOP
+                q := prefix||'RETURN '||replace(fixture.body,'@',arm)||' AS v';
+                ASSERT pg_temp.numeric_comparison('ctx25',q,fixture.declared,fixture.sites),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE
+                        CASE WHEN fixture.body LIKE 'CASE%' THEN v IS FALSE ELSE v IS NULL END)=wanted
+                        FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
+            q := prefix||'RETURN CASE '||arm||' WHEN = NULL THEN TRUE
+                WHEN = CAST(NULL AS INT32) THEN TRUE ELSE FALSE END AS v';
+            ASSERT pg_temp.numeric_comparison('ctx25',q,'INT32',2),q;
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA05','GV07']
+               AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=ARRAY['GA05','GV07'],q;
+            ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS FALSE)=wanted
+                    FROM gql.request(q) t(v boolean)),q;
+        END LOOP;
+    END LOOP;
+END $null_choice_comparisons$;
+
 -- §§20.7, 20.21 and 21.2 SR 67. A NULL-only result arm does
 -- not erase the declaration supplied by the other arm. Test that
 -- declaration separately from the value and the SQL result carrier.
@@ -9747,6 +9797,9 @@ BEGIN
         ('comparison_null_open','n.word = CAST(NULL AS STRING(12))','CAST STRING(12)',1),
         ('comparison_null_open','TRUE = (NULL)','BOOLEAN',1),
         ('comparison_null_open','NULL <> FALSE','BOOLEAN',1),
+        ('comparison_null_open','NULL = COALESCE(NULL,NULL)','BOOLEAN',1),
+        ('comparison_null_open','NULLIF(NULL,1e0) <> (NULL)','BOOLEAN',1),
+        ('comparison_null_open','(NULL) <= CASE WHEN TRUE THEN (NULL) END','BOOLEAN',1),
         ('comparison_null_open','(NULL) = UNKNOWN','BOOLEAN',2),
         ('comparison_null_open',$q$'ant' = NULL$q$,'STRING',1),
         ('comparison_null_open',$q$(NULL) < 'ant'$q$,'STRING',1),
@@ -9780,9 +9833,9 @@ BEGIN
         ('comparison_null_open',$q$(NULL) = NULLIF('ant','bat')$q$,'STRING',1),
         ('comparison_null_open',$q$(NULL) = CASE WHEN TRUE THEN CAST(NULL AS STRING(12))
                                                ELSE CAST('ant' AS STRING(12)) END$q$,'STRING(12)',1),
-        ('comparison_null_open','(NULL) = CASE WHEN FALSE THEN (NULL) END','',0),
-        ('comparison_null_open','(NULL) = COALESCE((NULL),NULL)','',0),
-        ('comparison_null_open',$q$(NULL) = NULLIF((NULL),'ant')$q$,'',0),
+        ('comparison_null_open','(NULL) = CASE WHEN FALSE THEN (NULL) END','BOOLEAN',1),
+        ('comparison_null_open','(NULL) = COALESCE((NULL),NULL)','BOOLEAN',1),
+        ('comparison_null_open',$q$(NULL) = NULLIF((NULL),'ant')$q$,'BOOLEAN',1),
         ('comparison_null_open','(NULL) = CASE WHEN TRUE THEN n.amount ELSE 17 END','IV011 | DECIMAL(131072,0)',1),
         ('comparison_null_open',$q$COALESCE(n.word,'fallback') = (NULL)$q$,'IV011',1),
         ('comparison_null_open',$q$(NULL) < CASE WHEN FALSE THEN 'fallback' ELSE (n.word) END$q$,'IV011',1),
@@ -10981,6 +11034,14 @@ BEGIN
             ('COALESCE(CASE WHEN FALSE THEN (NULL) END,(NULL))','choice'),
             ($q$ALL NULLIF(NULL,'ant')$q$,'nullif'),
             ($q$DISTINCT NULLIF((NULL),'ant')$q$,'nullif'),
+            ('ALL COALESCE(NULLIF(NULL,1),NULL)','choice'),
+            ('CASE WHEN TRUE THEN NULLIF((NULL),1e0) END','choice'),
+            ('DISTINCT CASE 0 WHEN 0 THEN NULLIF(NULL,COALESCE(NULL,NULL)) END','choice'),
+            ('COALESCE(NULL,NULLIF(NULLIF(NULL,1),NULL))','choice'),
+            ('NULLIF(COALESCE(NULL,NULL),1)','nested_nullif'),
+            ('ALL NULLIF(CASE 1 WHEN 1 THEN (NULL) END,1)','nested_nullif'),
+            ('DISTINCT NULLIF(NULLIF(NULL,1e0),1)','nested_nullif'),
+            ('CASE WHEN TRUE THEN NULLIF(NULL,1e0) ELSE 1 END','numeric_choice'),
             ('DISTINCT CASE WHEN TRUE THEN NULL ELSE 17 END','numeric_choice')
         ) cases(expression, site) LOOP
             q := input.prefix||'RETURN COUNT('||fixture.expression||') AS v';
@@ -12244,6 +12305,8 @@ BEGIN
                     FROM gql.request(q) AS t(v boolean)),q;
         END LOOP;
         FOR key IN SELECT * FROM (VALUES
+            ('COALESCE(NULL,NULL)','BOOLEAN'),('NULLIF(NULL,1e0)','BOOLEAN'),
+            ('CASE WHEN TRUE THEN (NULL) END','BOOLEAN'),
             ('COUNT(1)','INT64'),('+COUNT(NULL)','INT64'),
             ('SUM(17)','DECIMAL(131072,0)'),($q$MIN('ant')$q$,'STRING'),('MIN(NULL)',''),
             ('(EXISTS { (a:SortRow) })','BOOLEAN'),('((NULL) IS NULL)','BOOLEAN'),

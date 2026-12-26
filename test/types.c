@@ -13723,9 +13723,15 @@ pg_gql_test_count_operand_site(PG_FUNCTION_ARGS)
 				VERIFY(type->family == GQL_TYPED_STRING && scalar->kind == GQL_SCALAR_CAST);
 				VERIFY(!scalar->default_null_type && !scalar->left->default_null_type);
 			}
-			else if (strcmp(expected, "choice") == 0)
+			else if (strcmp(expected, "choice") == 0 || strcmp(expected, "nested_nullif") == 0)
 			{
-				VERIFY(is_choice(scalar) && scalar->default_null_type && type->family == GQL_TYPED_BOOL);
+				VERIFY(type->family == GQL_TYPED_BOOL);
+				VERIFY(scalar->default_null_type);
+				if (strcmp(expected, "choice") == 0)
+					VERIFY(is_choice(scalar));
+				else
+					VERIFY(scalar->kind == GQL_SCALAR_NULLIF &&
+						   (is_choice(scalar->left) || scalar->left->kind == GQL_SCALAR_NULLIF));
 				VERIFY(operand->type == JSONBOID);
 			}
 			else if (strcmp(expected, "numeric_choice") == 0)
