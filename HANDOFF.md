@@ -1,3 +1,117 @@
+<a id="p1-computed-iv011"></a>
+## P1 計算式と未型付けの NULL を含む条件式（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `b907448` から継続。ローカル main は `470e17a`。
+最終検証候補は `bd365c6becc203bc732fe642850e916c42f94ee8`（tree `3df662f28df990b3ad108f936c2604773624b1bf`）。
+**P1 は未達**。再開時は文書更新を含むブランチ先端から [完了計画](docs/p1_plan_ja.md)を参照。
+以下の例数は PostgreSQL の各版ごと。追加の比較試験には回帰と同じ式も含む。
+
+### C23・C25・C30　計算式を含む結果の宣言
+
+- `84476d1` は [フラグの判定](src/query/parse.c)に [プランナ](src/query/plan.c)の
+  比較相手の型を確定する処理を使う。§20.7 SR1・SR5 と §20.21 SR1・SR2、
+  §22.18 SR2・SR7～9、§22.19 SR4 を照合した。整列用の数値分類だけから尺度や
+  FLOAT64 を決めない。BOOL と STRING は IV011 に既に含まれる。
+- [前回の 180 例](.local-work/p0/p1-null-choice-flags/bd365c6/follow52.log)で
+  `1` と同じ宣言になる二重負号・和・積・COALESCE・NULLIF・CASE の
+  計 72 例に外側の GV67 を追加した。宣言・値のバイト列・既存の診断位置は変わらない。
+  42000 の 12 例は合格に含めない。[尺度の観測](test/types.c)で積の尺度が
+  16,382・16,383・16,384 のうち中央だけが IV011 内の正確数と同じになること、
+  除算を含む反復式で尺度 1000 と 1001 が区別できることを検査した。
+- [中間候補の照合](.local-work/p0/p1-computed-iv011/84476d1/integrity.log)。
+  [証拠 214 件](.local-work/p0/p1-computed-iv011/evidence.sha256)の一覧
+  `dda620014501928d0119036a7617744b46d71cfd04234f8edfdcd3ab7e3f4e10`。
+
+### C23・C27　比較に使う NULL の型
+
+- `cd61429` は [結果だけをたどる判定](src/query/plan.c)を参照型と共有。
+  §20.7 SR1(b) で `NULLIF(NULL,1e0)` の暗黙比較に使う 1e0 は、暗黙の ELSE には現れない。
+  `NULL = (COALESCE(NULLIF(NULL,1e0),1)+1)` では、COALESCE のもう一方の引数から
+  和の型が決まり、等号の左の NULL に NULL 許容の DECIMAL(131072,0) を記録する。
+  他の結果式に型の根拠がある場合に限る。算術の入力がすべて未型付けの場合は別に扱う。
+- [変更前後の比較](.local-work/p0/p1-choice-null-peers/cd61429/extra-check.log)。
+  直接比較の両順、単純 CASE と NULLIF の計 756 例中、内側に NULLIF を含む 108 例と
+  結果がすべて NULL の CASE・COALESCE を算術に使う 216 例に型が記録された。
+  選択値・行数・機能フラグは不変。外側の NULLIF を単独で調べ、内側の比較との重複計数を避けた。
+  同じ 756 例の機能フラグは空。別の 7 種の宣言 336 例では 160 例、
+  [反復式 360 例](.local-work/p0/p1-choice-null-peers/cd61429/follow53.log)では 216 例に
+  比較側の型を確認。`NULL = (NULL)` は ID085 の BOOL、`NULL = (NULL+NULL)` は 42000。
+  §21.2 SR67 が内側の全出現に求める伝播の範囲は未確定。
+- [中間候補の照合](.local-work/p0/p1-choice-null-peers/cd61429/integrity.log)。
+  [証拠 210 件](.local-work/p0/p1-choice-null-peers/evidence.sha256)の一覧
+  `80e502360294253a4a2f1aa65608a6ad9180ed39a22108e1fb9323b539cfc6e0`。
+
+### C23・C30　全結果が NULL の条件式を含むフラグ
+
+- [`cd61429` での再現](.local-work/p0/p1-choice-null-peers/cd61429/follow53.log)。
+  既知の結果がすべて未型付け NULL のとき、CASE と COALESCE が未解決の式と同じ 0 を記録していた。
+  `bd365c6` はその場合だけ `GQL_TYPED_NULL` を記録し、周囲にある具体的な結果型を保持する。
+  `$p` のような未解決の引数と、型付きの CAST や UNKNOWN を区別する。
+- [回帰](test/sql/query_minimum.sql)の `computed_property_choices` を 192 例拡張した。
+  [両版の配布物](.local-work/p0/p1-null-choice-flags/bd365c6/extra-check.log)でそのうち 72 例の
+  内側の GV67 と、同じ例のうち 36 例で外側の GV67 を復元。値・宣言型・既存のフラグは変わらない。
+  [機能フラグ回帰](test/sql/query_iso_flags.sql)には、グラフを指定しない
+  `RETURN COALESCE(COALESCE(COALESCE(NULL,NULL),1),TRUE) AS v` などを加えた。
+  この例は外側に GV65 と GV67 が必要。
+- [終端 ORDER BY](.local-work/p0/p1-null-choice-flags/bd365c6/check-tail.log) は
+  通常・DISTINCT、行あり・空入力の 64 例と末尾 12 例が通過。方向違いの 6 例も検出した。
+  `048ec7e` 以降の [公開別名の修正](HANDOFF.md#p1-terminal-aliases)を維持。
+  `MATCH (z)-[a]->() RETURN * ORDER BY z DESC,z ASC,a` の公開列は a,z。
+  各キーの列番号は 2,2,1、方向は降順・昇順・昇順、宣言型は NODE・NODE・EDGE。
+  逆方向で再指定しても先頭の方向は変わらない。匿名入力では値が同じ 1 の列も
+  尺度 0・NULL 不可と尺度 1000・NULL 許容を区別した。
+  非 DISTINCT 相関の外側の固定名を含む §14.10 SR4 と §16.17 SR5 は部分のまま。
+
+
+### 追加の対照と次の調査
+
+- [追加試験 17 本](.local-work/p0/p1-null-choice-flags/bd365c6/verify-aux.log)の SQL・ログと
+  配布モジュールを照合した。以下は調査用で合格規則数には加えない。
+- [選択と結果型](.local-work/p0/p1-null-choice-flags/bd365c6/follow54.log)。
+  CASE・COALESCE・NULLIF に選ばれない除算がある 462 例では、比較相手の宣言に
+  DECIMAL(132072,1000) または FLOAT64 が反映される。選択結果と行数は期待どおりで 22012 は出ない。
+  除算に到達する対照は 14 例が 22012、空入力 7 例は 0 行。
+- **次は C27 の §21.2 SR67・ID085**。
+  [全結果が未型付け NULL の条件式](.local-work/p0/p1-null-choice-flags/neutral54b.sql)では
+  単独の公開列が NULL 許容の BOOL となる 105 例で、同じ式を右辺に置いた
+  `NULL = (式)` の左辺に `comparison_null_type` がない。
+  型が分かる別の枝を足すと正確数 420 例・近似数 105 例に型が付く。
+  単独の型照会には基底名 `BOOLEAN DATA` を使用。最初に `BOOLEAN` を渡した観測は採用しない。
+  左右の交換、括弧、UNKNOWN、型付き NULL と対照し、既定型の適用と内部記録の省略を区別する。
+  比較用の記録がないことだけでは規格違反と判定しない。
+- [算術と属性の対照](.local-work/p0/p1-null-choice-flags/bd365c6/extra-check.log)の
+  280 例中、型の記録がない 82 例は ABS が 20、開放属性が 14、NULL だけの式を含むものが 48。
+  [外側の診断](.local-work/p0/p1-computed-iv011/84476d1/extra-check.log)の 210 例中、
+  宣言から予想した GV67 との差が残る 39 例は GF01 関連 33、`1+NULL` と `n.x+0` が各 3。
+  任意機能と最低適合を切り分ける。長い積を含む 78 例中 70 例で宣言と診断が対応し、
+  従来から項数上限で 54000 となる 8 例は未判定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-null-choice-flags/bd365c6/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`cd61429` との差](.local-work/p0/p1-null-choice-flags/bd365c6/bookworm/delta.json)は
+§20.7 SR1・SR5 と §22.18 SR2・§22.19 SR4 の根拠のみ。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-null-choice-flags/bd365c6/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-null-choice-flags/bd365c6/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-null-choice-flags/bd365c6/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `fdd8f988dfc8e5ea0d0ee38397415e32c1bf98089d0951785bb8961f4aadc885`
+- 実行入力 `2fe0a30654edee0f4b11b7173c48299a887f28bc24da17864d0000e1c2333555`
+- 台帳入力 `c195e3915279e8ba055a28fbbbb8c3ff32d780ff9c7a87cd17f07b615d35860b`
+- [証拠 218 件の一覧](.local-work/p0/p1-null-choice-flags/evidence.sha256) `4bd2826b090cdfa3f4176718c33935cb0bd192c15095f9b1801f86bce882e9f6`
+
+
 <a id="p1-nested-iv011"></a>
 ## P1 入れ子の結果型と括弧付きの符号（2026-12-26 JST）
 
