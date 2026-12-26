@@ -1,3 +1,74 @@
+<a id="p1-scope69"></a>
+## P1　NEXT・EXISTS・CALL をまたぐ生成名の有効範囲（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `86c092e` から継続。ローカル main は `470e17a`。
+同一候補 `eebd29189f81f50f889a225e1c4d222dcbd7473a`（tree `9c0f823b9904775d3c38099821a221bc92562d56`）で検証した。
+**P1 は未達**。新規合格は 0 件。[完了計画](docs/p1_plan_ja.md)に次の調査対象を記載した。
+
+### C28・C19　§21.3 SR23 と §14.10 SR4
+
+- [§21.3 SR23](.local-work/p0/iso.txt) の a～b は識別子の形式、生成時点での既存の名前付き対象・
+  構成要素と追加構文条件、c は現セッションと要求のパラメーターに関する条件である。
+  d～e の除外集合は同一プログラム全体の識別子・分離識別子と他の生成名に及ぶ。
+  NEXT、入れ子の EXISTS、インライン CALL の境界で除外集合をリセットできない。
+  一方、整列用の内部キーは表ごとに再利用できる。キーの綴りは規格上の識別子を表さない。
+- [修正前](.local-work/p0/p1-scope69/base69/diag69.log)は
+  `MATCH (n:M) RETURN MIN(n) AS sort1 ORDER BY COUNT(n)+1 NEXT RETURN sort1 IS NULL AS hit`
+  で公開名が消え、42000 になった。CALL でも再現した。
+  [プランナ](src/query/plan.c)で、整列専用の MIN・MAX を要素参照の生成対象から外した。
+  §14.10 SR4(c) XI～XII で整列列だけを除き、公開列に対応する SQL の参照列は
+  `call_match_columns` が対応付けを終えるまで保持する。
+- [宣言の検査](test/types.c)と[回帰](test/sql/query_minimum.sql)の `sort_scope` で、
+  始点と終点の間に数値列を置いたときの公開列の順序・型・参照先、空入力、未公開名の拒否、
+  入れ子の EXISTS で同じ整列用の番号を持つ二つの表と固定レコードを検査した。
+  [旧プランナに新試験を適用](.local-work/p0/p1-scope69/neg69/heading69.log)すると公開列数で失敗した。
+- [両版の追加試験](.local-work/p0/p1-scope69/eebd291/scope-names.log)は各 2,016 件。
+  成功 1,440 件、固定名の衝突 144 件、未公開名の拒否 432 件。両形式の `gql.flag` の出力順も照合した。
+  [要素参照の検査](.local-work/p0/p1-scope69/reference69.sql)は 1・2・63・64・65・129 キーで各版 144 件。
+  [パラメーターの検査](.local-work/p0/p1-scope69/param69.sql)は各版で同綴りの識別子との共存 108 件と、
+  [Cor.1](.local-work/p0/cor.txt) §15.1 SR9 による CALL の出力と外側の固定名との衝突 36 件。
+  NEXT と CALL は追加機能の対照。実行時の拒否を `gql.flag` にも要求するかは保留した。
+- [形式モデル](formal/PggqlFormal.lean)の `GenerationInput.context` と `before` は、
+  全位置・役割と除外集合が供給されることを前提とする。実装からこの情報を漏れなく抽出できるかは未確認。
+  §21.3 SR23 と §14.10 SR4 を部分判定のままとした。次は §19.4 の省略形に由来する生成名を調べる。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-scope69/eebd291/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-scope69/eebd291/icu69.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-scope69/eebd291/verify-aux.log)を
+各版 94 本照合した。[診断位置](.local-work/p0/p1-scope69/eebd291/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `838adf3` との差](.local-work/p0/p1-scope69/eebd291/bookworm/delta.json)は
+§14.10 SR4 と §21.3 SR23 の判定根拠と試験参照だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-scope69/eebd291/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-scope69/eebd291/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-scope69/eebd291/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-scope69/eebd291/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-scope69/eebd291/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-scope69/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 399.0 MiB を削除した。
+[削除記録](.local-work/p0/p1-scope69/eebd291/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[配布物の検査](.local-work/p0/p1-scope69/supplement69.sh)と
+[補助監査](.local-work/p0/p1-scope69/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `7513c858f2920e44a00e941d5566200f2aae9b527fb30859cbb7a2391e2f7d26`
+- 実行入力 `7ca7d79c0fd83af9eb3e49216230574012a177e29601a3da1d7b40ef5b350f2b`
+- 台帳入力 `4cf4181881692490742c8fde6b7c7d5fd77ebf5888b5b23db18bff90c668f321`
+- [証拠一覧](.local-work/p0/p1-scope69/evidence.sha256) `310785deb2d38cb4f82aed33456a0b11a2af5cffe92de144502b8fc75a5d4118`
+
 <a id="p1-generated-sort"></a>
 ## P1　終端 ORDER BY の整列用生成名と公開別名（2026-12-27 JST）
 
