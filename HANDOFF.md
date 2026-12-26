@@ -1,3 +1,72 @@
+<a id="p1-shared-unit-pairs"></a>
+## P1 共有した EXISTS の単位集約と終端キー（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `9bb72d9` から継続。ローカル main は `470e17a`。
+候補は `8eaeb7a9caeeb6092a1de0c846aa2a5d44f91bb4`（tree `bf88b1e17345692124b1aafb62dbd5a5de28bc49`）。
+**P1 は未達**。次は文書込みの作業ブランチ先端から[完了計画の C19](docs/p1_plan_ja.md)に従い、
+外側の固定変数を読む単位集約を調べる。以下の件数は PostgreSQL 18.7・19.0 の各版。
+
+### §14.11 SR11・GR3・GR4 と §16.17 SR5
+
+- 修正前の `4281318`（[PG18](.local-work/p0/p1-unit-pairs/before-projection-18.log)、
+  [PG19](.local-work/p0/p1-unit-pairs/before-projection-19.log)）で、CASE の WHEN に
+  `EXISTS { RETURN MIN(1) AS z,MAX(1) AS a ORDER BY a,z DESC,z ASC }` と
+  別名だけ変えた子を計 180 個並べた。実行結果は正しいが、宣言を持つのは代表 1 個だった。
+  集約 120 例と集約なしで終端キーがある 8 例で再現した。12 例は GL04 の対照。
+- [プランナ](src/query/plan.c)で、他の変数に依存しない単位 RETURN の各項と公開別名の
+  キーを個別に解決した。共有するのは入力の宣言と実行計画。各子の列名、型、キーは
+  その子の式から決める。明示 GROUP BY、別のグラフを指定する子、変数に依存する項、
+  計算式のキー、OFFSET・LIMIT は今回増やした処理の対象外。
+- [回帰](test/sql/query_minimum.sql)の `shared_unit_pairs` は 144 例で、それぞれの 180 個を
+  独立計画した 2 個と照合した。[型検査](test/types.c)では、項の宣言入力、評価時の行、
+  集約引数の単位表、物理的に省いた末尾を含む各キーの列番号・方向・型を区別した。
+  固定レコードと表の見出しが両方空のときに使う型は [return_record](src/query/child_records.h)
+  に従い表の要素型と照合する。[規格との対応](docs/iso_24_2_ja.md)。
+- [配布物での比較](.local-work/p0/p1-unit-pairs/8eaeb7a/pairs.log)では 132 例すべてが
+  180 個の宣言を持つ。別の 128 例では到達したゼロ除算 24 例、空入力 32 例、非空の結果 72 例で
+  値、警告数と例外が独立計画と一致した。相関した子の 810 例も修正前後で一致。
+  通常の値式内の集約で 42000 となる対照 270 例を合格に数えない。
+- [libpq 試験](test/client.c)の `request_unit_pairs` では、集約内と RETURN の DISTINCT を
+  区別した。同じ別名を再使用しても NULL 除去の警告が増えず、集約を 2 か所に書けば 2 倍になる。
+  例外後は同じ接続で次の要求の診断を確認。複数診断の公開は UA002 の実装選択である。
+
+### 未確定の範囲
+
+- [2 列の比較](.local-work/p0/p1-unit-pairs/8eaeb7a/domains2.log)は名前付き MATCH の 900 例と
+  EXISTS の 1,800 例。1・1.00・1e0 と 2、欠損による NULL を合わせた 9 行は DISTINCT で 6 組。
+  同値の 3 組から残った 2 列は、元のどれか 1 行に属した。GA04・GQ12 の対照を含むため、
+  すべての動的な型に対する最低適合の証拠にはしない。
+- [固定変数とパラメーター](.local-work/p0/p1-unit-pairs/8eaeb7a/varpair.log)の 432 例は、
+  156 例で全宣言を確認。固定変数を使う 216 例は代表の宣言だけがあり、うち 162 例では
+  2 引数のフラガーが任意機能を報告しない。`COUNT(host)`、`MIN(host)`、隣の `host AS a` と
+  `COUNT(*)` を比較する。型注釈なしの NULL を混ぜた 48 例は 91 個だけで、SUM・AVG の
+  12 例は 42000 となった。未確定。4 規則はいずれも部分判定を維持する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-unit-pairs/8eaeb7a/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`4281318` との差](.local-work/p0/p1-unit-pairs/8eaeb7a/bookworm/delta.json)は
+§14.11 SR11・GR3・GR4 と §16.17 SR5 の試験参照と根拠のみ。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分 125 件](.local-work/p0/p1-unit-pairs/8eaeb7a/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,190・部分 123。[807 方向](.local-work/p0/p1-unit-pairs/8eaeb7a/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-unit-pairs/8eaeb7a/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `b6b0b94b4c62a7a7ae54675bf019956634dfbf2046fefb7382e3584eeff210bd`
+- 実行入力 `47a075e1e1c611c1aa4eb5580adfb9a5c25aba231ed1a757595c709057b52efb`
+- 台帳入力 `f650c18083f5b5e31c3ea61ca96ff854d8f976ffb63a559e7f51edc00dc5a945`
+- [証拠一覧](.local-work/p0/p1-unit-pairs/evidence.sha256) `15828f9a2c52f2620828dab06709fc3de82a05fc47b238e37c1f45ea17dfbe23`
+
 <a id="p1-correlated-order"></a>
 ## P1 相関した RETURN と集約後の公開別名（2026-12-26 JST）
 
