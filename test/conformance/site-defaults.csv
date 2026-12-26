@@ -21,6 +21,26 @@ outer,inner,direction,absent,block,review
 443,515,input,-,query_minimum/boolean_sites,The Boolean child inherits the local node column outside a pattern
 443,515,output,or ot,query_minimum/boolean_sites,The expression keeps both absent working outputs and a material nullable Boolean
 451,443,output,or ot,query_minimum/boolean_sites,The aggregating expression publishes the same nullable Boolean in both columns
+443,444,input,-,query_minimum/common_value_sites,The common value expression inherits the key or RETURN input with its table
+443,444,output,or ot,query_minimum/common_value_sites,The common value declaration propagates without an outgoing record or table
+444,523,input,-,query_minimum/common_value_sites,The numeric expression inherits the key or RETURN input with its table
+444,523,output,or ot,query_minimum/common_value_sites,The numeric declaration propagates without an outgoing record or table
+444,552,input,-,query_minimum/common_value_sites,The character string expression inherits the key or RETURN input with its table
+444,552,output,or ot,query_minimum/common_value_sites,The character string declaration propagates without an outgoing record or table
+444,445,input,-,query_minimum/common_value_sites,The reference expression inherits the key or RETURN input with its table
+444,445,output,or ot,query_minimum/common_value_sites,The reference declaration propagates without an outgoing record or table
+445,448,input,-,query_minimum/common_value_sites,The node expression inherits the key or RETURN input with its table
+445,448,output,or ot,query_minimum/common_value_sites,The node declaration propagates without an outgoing record or table
+445,449,input,-,query_minimum/common_value_sites,The edge expression inherits the key or RETURN input with its table
+445,449,output,or ot,query_minimum/common_value_sites,The edge declaration propagates without an outgoing record or table
+448,452,input,-,query_minimum/common_value_sites,The node primary expression inherits the key or RETURN input with its table
+448,452,output,or ot,query_minimum/common_value_sites,The node primary declaration propagates without an outgoing record or table
+449,452,input,-,query_minimum/common_value_sites,The edge primary expression inherits the key or RETURN input with its table
+449,452,output,or ot,query_minimum/common_value_sites,The edge primary declaration propagates without an outgoing record or table
+452,454,input,-,query_minimum/common_value_sites,The unparenthesized primary expression inherits the amended key record with its table
+452,454,output,or ot,query_minimum/common_value_sites,The unparenthesized primary declaration propagates without an outgoing record or table
+454,490,input,-,query_minimum/common_value_sites,The binding variable expression inherits the amended key record with its table
+454,490,output,or ot,query_minimum/common_value_sites,The binding variable declaration propagates without an outgoing record or table
 29,34,output,or ot,query_minimum/statement_sites,Only the omitted result type of the catalog body reaches the catalog specification
 28,29,output,or ot,query_minimum/statement_sites,The procedure retains the empty type without exposing statement working sites
 33,34,output,or ot,query_minimum/statement_sites,An empty ordered query still passes its table type to the query specification

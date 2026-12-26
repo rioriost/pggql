@@ -1352,7 +1352,14 @@ class InventoryTests(unittest.TestCase):
         iso.evidence(rules)
         declarations = iso.site_overrides(rules)
         defaults = list(iso.site_defaults(rules, declarations))
-        self.assertEqual(len(defaults), 41)
+        self.assertEqual(len(defaults), 61)
+        pairs = {(443, 444), (444, 523), (444, 552), (444, 445), (445, 448),
+                 (445, 449), (448, 452), (449, 452), (452, 454), (454, 490)}
+        self.assertEqual({(target, direction, link.partition("=")[0])
+                          for target, direction, link, _ in defaults
+                          if link.endswith("=query_minimum/common_value_sites")},
+                         {(str(target), direction, f"{a}/{b}") for a, b in pairs
+                          for target, direction in ((b, "input"), (a, "output"))})
         self.assertFalse(any(hit for _, _, _, hit in defaults))
         row = dict(outer="100", inner="101", direction="output", absent="-",
                    block="query_minimum/inherited_sites", review="primary")
@@ -1377,7 +1384,10 @@ class InventoryTests(unittest.TestCase):
                           "14.2:BNF97", "14.2:BNF100", "14.3:BNF109", "14.3:BNF110",
                           "14.4:BNF111", "14.9:BNF126", "14.11:BNF129", "14.11:BNF130",
                           "19.1:BNF417", "19.2:BNF418", "19.5:BNF424", "20.20:BNF520",
-                          "20.1:BNF451", "20.1:BNF443", "20.20:BNF515"})
+                          "20.1:BNF451", "20.1:BNF443", "20.20:BNF515",
+                          "20.1:BNF444", "20.1:BNF445", "20.1:BNF448", "20.1:BNF449",
+                          "20.2:BNF452", "20.2:BNF454", "20.12:BNF490",
+                          "20.21:BNF523", "20.23:BNF552"})
         self.assertEqual(set(sites["9.1:BNF28"]["inherited_outputs"].split()),
                          {"28/29=query_minimum/statement_sites", "28/33=query_minimum/statement_sites"})
         for slot in ("inherited_inputs", "inherited_outputs"):
@@ -1565,7 +1575,9 @@ class InventoryTests(unittest.TestCase):
                              "query_semantics/anonymous_patterns"} <= set(rules[key].tests.split()), key)
         for key in ("14.10:SR4", "16.17:SR5"):
             self.assertIn("query_minimum/terminal_aliases", rules[key].tests.split(), key)
-        self.assertTrue({"query_minimum/sort_key_pair", "query_binding_tables/sort_derivation",
+        self.assertIn("query_minimum/computed_property_sites", rules["20.11:SR3"].tests.split())
+        self.assertTrue({"query_minimum/common_value_sites", "query_minimum/computed_property_sites",
+                         "query_minimum/sort_key_pair", "query_binding_tables/sort_derivation",
                          "query_minimum/anonymous_sort_keys", "query_minimum/conditional_sort_keys",
                          "query_minimum/prefix_sort_keys",
                          "query_minimum/property_sort_keys"} <= set(rules["16.17:SR5"].tests.split()))

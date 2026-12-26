@@ -9614,6 +9614,41 @@ pg_gql_test_anonymous_sort_keys(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* Compare each declaration to an independently parsed field. Merely
+ * comparing the key and the public column misses a shared ANY fallback. */
+PG_FUNCTION_INFO_V1(pg_gql_test_computed_property_sites);
+
+Datum
+pg_gql_test_computed_property_sites(PG_FUNCTION_ARGS)
+{
+	char	   *graph = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	char	   *name = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	GqlQuery   *q;
+	const GqlOrderKey *key;
+	const GqlValueType *expected;
+	const GqlValueType *sort;
+	const GqlValueType *result;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	q = fixed_result_query(graph, source);
+	VERIFY(list_length(q->input_page.order_by) == 1);
+	key = linitial(q->input_page.order_by);
+	VERIFY(key->sites && gql_unit_child_input(&key->sites->key));
+	if (!strcmp(name, "IV011"))
+		expected = gql_scalar_property_type();
+	else if (!strcmp(name, "ANY"))
+		expected = gql_value_type(GQL_TYPED_ANY, true);
+	else
+		expected = parsed_scalar_field(name, true);
+	sort = gql_projection_site_type(key->expr, key->sites->key.record, true);
+	result = gql_closed_field_type(q->sites->composite.result->element, "v");
+	VERIFY(sort && !gql_type_precedence(sort, expected));
+	VERIFY(result && !gql_type_precedence(result, expected));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §20.11 SR 3 a). Closed property types survive the JSONB carrier
  * both on an input page and when ordering by a projected alias. */
 PG_FUNCTION_INFO_V1(pg_gql_test_property_sort_keys);
@@ -10490,6 +10525,125 @@ pg_gql_test_fixed_operand_value_type(PG_FUNCTION_ARGS)
 	reduced = checked_result_field(query, "aggregate_value", GQL_TYPED_BOOL, true, -1);
 	VERIFY(!gql_type_precedence(node, bound));
 	VERIFY(!gql_type_precedence(direct, reduced));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §§4.8.1 and 20.1. Replay the unary defaults fused by the planner.
+ * The leaf descriptor comes from the actual key or RETURN expression.
+ * Only a key starts with the amended record containing n and e. */
+static void
+check_value_defaults(const GqlWorkingTypes *input, GqlValueType *type,
+					 uint32 family, bool nullable, int scale, const char *binding)
+{
+	GqlStatementTypes value = {.input = *input};
+	GqlStatementTypes common = {0};
+	GqlStatementTypes branch = {0};
+
+	VERIFY(type && type->family == family && type->nullable == nullable);
+	gql_default_input(&value, &common);
+	gql_default_input(&common, &branch);
+	VERIFY(gql_same_working_sites(&branch.input, input));
+	if (family == GQL_TYPED_DEC)
+	{
+		GqlNumericDescriptor d;
+
+		VERIFY(gql_numeric_descriptor(type, &d));
+		VERIFY(d.radix == 10 && d.scale == scale && d.precision == 131072 + scale);
+		branch.result = type;
+	}
+	else if (family == GQL_TYPED_STRING)
+	{
+		GqlSimpleDescriptor d;
+
+		VERIFY(gql_simple_descriptor(type, &d) && d.minimum == 0 && d.maximum == 131072);
+		branch.result = type;
+	}
+	else
+	{
+		GqlStatementTypes element = {0};
+		GqlStatementTypes primary = {0};
+
+		VERIFY(family == GQL_TYPED_NODE || family == GQL_TYPED_EDGE);
+		gql_default_input(&branch, &element);
+		gql_default_input(&element, &primary);
+		VERIFY(gql_same_working_sites(&primary.input, input));
+		if (binding)
+		{
+			GqlStatementTypes bare = {0};
+			GqlStatementTypes ref = {0};
+
+			/* §20.12 SR 7–9. The binding supplies an explicit result. */
+			gql_default_input(&primary, &bare);
+			gql_default_input(&bare, &ref);
+			VERIFY(gql_same_working_sites(&ref.input, input));
+			ref.result = gql_closed_field_type(ref.input.record, binding);
+			VERIFY(ref.result && !gql_type_precedence(type, ref.result));
+			gql_default_output(&bare, &ref, true);
+			gql_default_output(&primary, &bare, true);
+		}
+		else
+			primary.result = type;
+		gql_default_output(&element, &primary, true);
+		gql_default_output(&branch, &element, true);
+	}
+	gql_default_output(&common, &branch, true);
+	gql_default_output(&value, &common, true);
+	VERIFY(!value.output.record && !value.output.table);
+	VERIFY(value.result && !gql_omitted_type(value.result) && !gql_type_precedence(type, value.result));
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_common_value_sites);
+
+Datum
+pg_gql_test_common_value_sites(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	static const char *const names[] = {"i", "d", "s", "t", "n", "e"};
+	static const uint32 families[] = {GQL_TYPED_DEC, GQL_TYPED_DEC, GQL_TYPED_STRING,
+		GQL_TYPED_STRING, GQL_TYPED_NODE, GQL_TYPED_EDGE};
+	static const char *const roots[] = {
+		"MATCH (:SiteNode)", "MATCH (:SiteAbsent)",
+		"MATCH (n:SiteNode)-[e:SiteEdge]->()", "MATCH (n:SiteAbsent)-[e:SiteEdge]->()",
+		"OPTIONAL MATCH (n:SiteNode)-[e:SiteEdge]->()", "OPTIONAL MATCH (n:SiteAbsent)-[e:SiteEdge]->()"
+	};
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	for (int i = 0; i < lengthof(roots); i++)
+	{
+		bool		named = i >= 2;
+		const char *refs = named ? ",n,e" : "";
+		char	   *source = psprintf("%s ORDER BY 1,CASE WHEN TRUE THEN 1 ELSE 1/1 END,'x',COALESCE('x',NULL)%s "
+									  "RETURN 1 AS i,CASE WHEN TRUE THEN 1 ELSE 1/1 END AS d,'x' AS s,COALESCE('x',NULL) AS t%s",
+									  roots[i], refs, refs);
+		GqlQuery   *q = fixed_result_query("ctx25", source);
+		const GqlPageClause *page = &q->input_page;
+		const GqlPageSites *site;
+		ListCell   *key;
+
+		checked_return_row(q);
+		VERIFY(list_length(page->order_by) == (named ? 6 : 4));
+		VERIFY(list_length(q->projections) == list_length(page->order_by));
+		site = check_bound_page(page, page->order_by, named ? 2 : 0, 0, false);
+		foreach(key, page->order_by)
+		{
+			const GqlOrderKey *order = lfirst(key);
+			const GqlExpr *expr = list_nth(q->projections, foreach_current_index(key));
+			GqlReturnItemSites item = gql_ungrouped_item(q->sites, expr);
+			int			j = foreach_current_index(key);
+			bool		nullable = j >= 4 ? i >= 4 : (j == 1 || j == 3);
+			int			scale = j == 0 ? 0 : j == 1 ? 1000 : -1;
+			const GqlValueType *out = checked_result_field(q, names[j], families[j], nullable, scale);
+			GqlValueType *sort = gql_projection_site_type(order->expr, site->key.record, true);
+			GqlValueType *projected = gql_projection_site_type(expr, item.row->record, true);
+
+			VERIFY(item.declared->ordered && !item.declared->record->fields);
+			VERIFY(item.declared->table == site->input.table);
+			VERIFY(!gql_type_precedence(item.row->record, site->key.record));
+			check_value_defaults(&site->key, sort, families[j], nullable, scale, j >= 4 ? names[j] : NULL);
+			check_value_defaults(item.declared, projected, families[j], nullable, scale, NULL);
+			VERIFY(!gql_type_precedence(out, projected) && !gql_type_precedence(out, sort));
+		}
+	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

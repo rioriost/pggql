@@ -4936,7 +4936,7 @@ lower_fixed_conditional_element_ids(const GqlQuery *query, const GqlBindings *bi
 }
 
 static bool
-resolve_scalar_property(const GqlQuery *query, const GqlBindings *bindings,
+resolve_scalar_property(const GqlQuery *query, GqlBindings *bindings,
 						GqlScalarExpr *scalar, GqlExpressionUse use, bool unit)
 {
 	const GqlBinding *domain = NULL;
@@ -4975,6 +4975,12 @@ resolve_scalar_property(const GqlQuery *query, const GqlBindings *bindings,
 				 internalerrquery(query->source),
 				 internalerrposition(scalar->position)));
 	scalar->type = scalar->open_value ? gql_type_oid("property_scalar") : JSONBOID;
+	/* §20.11 SR 3 a). A computed owner uses the same property
+	 * declaration as a direct binding when all candidates agree.
+	 * Keep the JSONB carrier independent of the declared type. */
+	if (!scalar->open_value && !scalar->declared_type)
+		scalar->declared_type = common_property_type(bindings, domain->graph,
+													 scalar->property_name, domain->node);
 	lower_fixed_reference_list(refs);
 	list_free(refs);
 	return false;
@@ -5983,6 +5989,8 @@ expression_descriptor(const GqlScalarExpr *expr)
 		return gql_value_type(GQL_TYPED_NULL, true);
 	if (expr->kind == GQL_SCALAR_LITERAL && expr->value.comparison_null_type)
 		return expr->value.comparison_null_type;
+	if (expr->kind == GQL_SCALAR_PROPERTY && expr->declared_type)
+		return expr->declared_type;
 	if (conditional_operand(expr))
 	{
 		GqlValueType *reference = reference_expression_type(expr, NULL, false);

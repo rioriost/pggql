@@ -3440,6 +3440,98 @@ BEGIN
 END $shared_exists_star_sites$;
 ROLLBACK;
 
+-- §20.11 SR 3. CASE and COALESCE select the owner before the
+-- property lookup. Neither the chosen row nor its JSONB fixes the type.
+BEGIN;
+CREATE FUNCTION pg_temp.computed_property_sites(text,text,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_computed_property_sites' LANGUAGE C STRICT;
+DO $computed_property_sites$
+DECLARE
+    graph_name text;
+    sample record;
+    field record;
+    q text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH site_open ANY');
+    PERFORM gql.request('CREATE GRAPH site_closed {
+        (a:Source {word STRING(12), k INT32, local_only STRING(8)}),
+        (b:Leaf {word STRING(12), k INT32}),
+        (a)-[:Link {tag STRING(7), mark BOOL}]->(b),
+        (a)-[:EmptyLink {tag STRING(7), mark BOOL}]->(b)
+    }');
+    FOREACH graph_name IN ARRAY ARRAY['site_closed','site_open'] LOOP
+        PERFORM gql.request('USE '||graph_name||
+            ' INSERT (:Source {word:''node'',k:7,local_only:''one''})-[:Link {tag:''edge'',mark:TRUE}]->(:Leaf)');
+        FOR sample IN SELECT * FROM (VALUES
+            ('MATCH (n:Source)-[e:Link]->()',1,true),
+            ('MATCH (n:Source)-[e:EmptyLink]->()',0,false),
+            ('OPTIONAL MATCH (n:Source)-[e:EmptyLink]->()',1,false)
+        ) s(root,rows,hit) LOOP
+            FOR field IN SELECT * FROM (VALUES
+                ('n.word','STRING(12)','"node"'),
+                ('(CASE WHEN TRUE THEN n ELSE n END).word','STRING(12)','"node"'),
+                ('(COALESCE(n,n)).k','INT32','7'),
+                ('(COALESCE(e,e)).tag','STRING(7)','"edge"'),
+                ('(CASE WHEN TRUE THEN e ELSE e END).mark','BOOL','true'),
+                ('(COALESCE(n,n)).local_only','ANY','"one"'),
+                ('COALESCE((COALESCE(n,n)).word,(COALESCE(n,n)).word)','STRING(12)','"node"')
+            ) f(expr,declared,wanted) LOOP
+                q := format('%s ORDER BY %s RETURN %s AS v',sample.root,field.expr,field.expr);
+                IF graph_name='site_closed' THEN
+                    ASSERT pg_temp.computed_property_sites(graph_name,q,field.declared),q;
+                    ASSERT (SELECT count(*)=sample.rows AND count(*) FILTER (
+                                WHERE v IS NOT DISTINCT FROM CASE WHEN sample.hit THEN field.wanted::jsonb END)=sample.rows
+                            FROM gql.request('USE site_closed '||q) t(v jsonb)),q;
+                ELSE
+                    ASSERT pg_temp.computed_property_sites(graph_name,q,'IV011'),q;
+                    ASSERT (SELECT count(*)=sample.rows AND count(v)=CASE WHEN sample.hit THEN 1 ELSE 0 END
+                            FROM gql.request('USE site_open '||q) t(v gql.property_scalar)),q;
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $computed_property_sites$;
+ROLLBACK;
+
+-- §§4.8.1 and 20.1. Equal values with different declarations, both
+-- under the amended sort record and in the ordered RETURN input.
+BEGIN;
+CREATE FUNCTION pg_temp.check_common_value_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_common_value_sites' LANGUAGE C;
+DO $common_value_sites$
+DECLARE
+    sample record;
+    q text;
+    refs text;
+BEGIN
+    PERFORM gql.request('INSERT (:SiteNode)-[:SiteEdge]->()');
+    ASSERT pg_temp.check_common_value_sites();
+    FOR sample IN SELECT * FROM (VALUES
+        ('MATCH (:SiteNode)',false,1,true),
+        ('MATCH (:SiteAbsent)',false,0,false),
+        ('MATCH (n:SiteNode)-[e:SiteEdge]->()',true,1,true),
+        ('MATCH (n:SiteAbsent)-[e:SiteEdge]->()',true,0,false),
+        ('OPTIONAL MATCH (n:SiteNode)-[e:SiteEdge]->()',true,1,true),
+        ('OPTIONAL MATCH (n:SiteAbsent)-[e:SiteEdge]->()',true,1,false)
+    ) f(root,named,rows,hit) LOOP
+        refs := CASE WHEN sample.named THEN ',n,e' ELSE '' END;
+        q := sample.root||' ORDER BY 1,CASE WHEN TRUE THEN 1 ELSE 1/1 END,''x'',COALESCE(''x'',NULL)'||refs||
+            ' RETURN 1 AS i,CASE WHEN TRUE THEN 1 ELSE 1/1 END AS d,''x'' AS s,COALESCE(''x'',NULL) AS t'||refs;
+        IF sample.named THEN
+            ASSERT (SELECT count(*)=sample.rows AND count(*) FILTER (
+                        WHERE i=1 AND d=1 AND s='x' AND t='x'
+                        AND ((n).id IS NOT NULL)=sample.hit AND ((e).id IS NOT NULL)=sample.hit)=sample.rows
+                    FROM gql.request(q) r(i numeric,d numeric,s text,t text,n gql.typed_node_value,e gql.typed_edge_value)),q;
+        ELSE
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT (SELECT count(*)=sample.rows AND count(*) FILTER (
+                        WHERE i=1 AND d=1 AND s='x' AND t='x')=sample.rows
+                    FROM gql.request(q) r(i numeric,d numeric,s text,t text)),q;
+        END IF;
+    END LOOP;
+END $common_value_sites$;
+ROLLBACK;
+
 CREATE FUNCTION pg_temp.check_boolean_sites() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_boolean_sites' LANGUAGE C;
 DO $boolean_sites$
