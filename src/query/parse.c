@@ -15238,6 +15238,9 @@ parse_result_items(GqlParser *parser, GqlQuery *query, bool select)
 			if (keyword(parser, "AS"))
 			{
 				next_token(parser);
+				/* identifier() advances past the name. Keep its opening
+				 * delimiter or first letter for duplicate diagnostics. */
+				start.start = parser->start;
 				record_name_span(parser, &expr->alias_span);
 				expr->alias = identifier(parser);
 			}
@@ -15274,7 +15277,7 @@ parse_result_items(GqlParser *parser, GqlQuery *query, bool select)
 					const GqlExpr *previous = lfirst(cell);
 
 					if (previous->alias != NULL && strcmp(previous->alias, expr->alias) == 0)
-						parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
+						parse_error(&start, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
 									psprintf("duplicate GQL %s alias \"%s\"", clause, expr->alias));
 				}
 			}

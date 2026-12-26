@@ -14054,6 +14054,26 @@ check_return_alias(const GqlQuery *child, int index, const char *variable,
 	gql_default_input(&alias, &identifier);
 	VERIFY(gql_same_working_sites(&alias.input, &child->sites->match.output));
 	VERIFY(gql_same_working_sites(&identifier.input, &alias.input));
+	/* §21.3. Trace only a written spelling. A delimited identifier
+	 * contains a further quoted sequence (§21.2). */
+	if (expr->alias_span.start)
+	{
+		const char *raw = expr->alias_span.start;
+		GqlStatementTypes spelling = {0};
+
+		gql_default_input(&identifier, &spelling);
+		VERIFY(gql_same_working_sites(&spelling.input, item.declared));
+		if (*raw == '"' || *raw == '`')
+		{
+			GqlStatementTypes quoted = {0};
+
+			VERIFY(raw[expr->alias_span.bytes - 1] == *raw);
+			gql_default_input(&spelling, &quoted);
+			VERIFY(gql_same_working_sites(&quoted.input, item.declared));
+		}
+		else
+			VERIFY(!strcmp(token, name));
+	}
 	VERIFY(!gql_same_working_sites(&identifier.input, item.row));
 	source = gql_closed_field_type(fixed ? identifier.input.record : identifier.input.table->element, variable);
 	VERIFY(source && !gql_closed_field_type(fixed ? identifier.input.table->element : identifier.input.record, variable));
@@ -14080,7 +14100,12 @@ pg_gql_test_return_inheritance(PG_FUNCTION_ARGS pg_attribute_unused())
 		{"z AS z, a AS a", {"z", "a"}, {"z", "a"}, {"z", "a"}},
 		{"z AS a, a AS z", {"z", "a"}, {"a", "z"}, {"a", "z"}},
 		{"p AS z, z AS a", {"p", "z"}, {"z", "a"}, {"z", "a"}},
-		{"z AS \"v,1\", a AS `e``2`", {"z", "a"}, {"v,1", "e`2"}, {"\"v,1\"", "`e``2`"}}
+		{"z AS \"v,1\", a AS `e``2`", {"z", "a"}, {"v,1", "e`2"}, {"\"v,1\"", "`e``2`"}},
+		{"z AS Tag, a AS \"ta\\u0067\"", {"z", "a"}, {"Tag", "tag"}, {"Tag", "\"ta\\u0067\""}},
+		{"z AS `\\U000054ag`, a AS tag", {"z", "a"}, {"Tag", "tag"}, {"`\\U000054ag`", "tag"}},
+		{"z AS \"v\"\"1\", a AS `v\\u002C1`", {"z", "a"}, {"v\"1", "v,1"}, {"\"v\"\"1\"", "`v\\u002C1`"}},
+		{"z AS \"TYPE\", a AS `TYPE `", {"z", "a"}, {"TYPE", "TYPE "}, {"\"TYPE\"", "`TYPE `"}},
+		{"z AS café, a AS \"cafe\\u0301\"", {"z", "a"}, {"café", "cafe\xCC\x81"}, {"café", "\"cafe\\u0301\""}}
 	};
 	GqlGraphRef working;
 

@@ -21,6 +21,10 @@ outer,inner,direction,absent,block,review
 130,788,input,-,query_minimum/return_inheritance,The separator between explicit items shares both declarations before row evaluation
 131,132,input,-,query_minimum/return_inheritance,Written and implied aliases inherit the fixed record and local table of the ungrouped item before row amendment
 132,706,input,-,query_minimum/return_inheritance,The identifier retains the alias input even when an earlier public name hides its source in the result
+706,709,input,-,query_minimum/return_inheritance,The regular alias spelling retains the item input and preserves the case of the source token
+706,711,input,-,query_minimum/return_inheritance,A delimited alias retains the item input while its public name is the decoded spelling
+711,634,input,-,query_minimum/return_inheritance,Double quoted alias tokens retain the identifier input through doubled quotes and Unicode escapes
+711,635,input,-,query_minimum/return_inheritance,Backquoted alias tokens retain the identifier input through doubled backquotes and Unicode escapes
 131,451,input,-,query_minimum/boolean_sites,The aggregating expression sees the declared item input before row amendment
 451,443,input,-,query_minimum/boolean_sites,An ungrouped value expression retains the declared row and table
 443,515,input,-,query_minimum/boolean_sites,The Boolean child inherits the local node column outside a pattern

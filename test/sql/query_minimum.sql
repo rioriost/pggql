@@ -12989,16 +12989,40 @@ DO $return_inheritance$
 DECLARE
     quantifier text;
     items text;
+    first_name text;
+    second_name text;
     q text;
 BEGIN
     ASSERT pg_temp.check_return_inheritance();
     FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
         FOREACH items IN ARRAY ARRAY['*','z /* , */ , a','z AS z, a AS a','z AS a, a AS z',
-                                            'p AS z, z AS a','z AS "v,1", a AS `e``2`'] LOOP
+                                            'p AS z, z AS a','z AS "v,1", a AS `e``2`',
+                                            'z AS Tag, a AS "ta\u0067"','z AS `\U000054ag`, a AS tag',
+                                            'z AS "v""1", a AS `v\u002C1`','z AS "TYPE", a AS `TYPE `',
+                                            'z AS café, a AS "cafe\u0301"'] LOOP
             q := 'MATCH (p:OuterRow) RETURN EXISTS { MATCH (p)-[a:TailEdge]->(z:InnerRow) RETURN '||
                  quantifier||items||' } AS hit';
             ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'sort_null_sites')),q;
             ASSERT (SELECT count(*)=2 AND count(*) FILTER(WHERE hit)=1 FROM gql.request(q) t(hit boolean)),q;
+        END LOOP;
+    END LOOP;
+    -- §§14.11 SR9, 21.3 SR19–21,24. All spellings of the same
+    -- decoded name collide, even in an empty correlated input.
+    FOREACH first_name IN ARRAY ARRAY['都市','"都市"','`都市`','"都\u5E02"','`\u90FD市`'] LOOP
+        FOREACH second_name IN ARRAY ARRAY['都市','"都市"','`都市`'] LOOP
+            q := 'MATCH (p:Absent) RETURN EXISTS { MATCH (p)-[a:TailEdge]->(z:InnerRow) RETURN z AS '||
+                 first_name||', a AS '||second_name||' } AS hit';
+            FOR api IN 1..3 LOOP
+                BEGIN
+                    IF api=1 THEN PERFORM FROM gql.flag(q);
+                    ELSIF api=2 THEN PERFORM FROM gql.flag(q,'sort_null_sites');
+                    ELSE PERFORM FROM gql.request(q) t(hit boolean);
+                    END IF;
+                    RAISE EXCEPTION 'accepted duplicate RETURN aliases: %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    ASSERT SQLERRM='duplicate GQL RETURN alias "都市"',q;
+                END;
+            END LOOP;
         END LOOP;
     END LOOP;
 END $return_inheritance$;

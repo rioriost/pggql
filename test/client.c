@@ -1550,6 +1550,43 @@ deadlock_rollback(const char *dsn, PGconn *conn)
 	PQfinish(peer);
 }
 
+/* The internal cursor is a character offset in the GQL source. Point to
+ * the repeated name as written, including its opening delimiter. */
+static void
+duplicate_return_positions(PGconn *conn)
+{
+	static const struct
+	{
+		const char *query;
+		const char *position;
+	} cases[] = {
+		{"RETURN 1 AS \"tag\", 2 AS tag", "25"},
+		{"RETURN 1 AS tag, 2 AS \"ta\\u0067\", 3 AS x", "23"},
+		{"RETURN EXISTS { RETURN 1 AS tag, 2 AS `tag` } AS hit", "39"},
+		{"RETURN 1 AS \"都市\", 2 AS `都市`", "24"},
+		{"MATCH (tag) RETURN 1 AS tag, tag ORDER BY tag", "30"}
+	};
+	static const char *const calls[] = {
+		"SELECT FROM gql.flag($1)",
+		"SELECT FROM gql.flag($1,'original')",
+		"SELECT FROM gql.request($1) AS t(a int,b int)"
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+		for (size_t j = 0; j < sizeof(calls) / sizeof(calls[0]); j++)
+		{
+			PGresult   *res = PQexecParams(conn, calls[j], 1, NULL, &cases[i].query, NULL, NULL, 0);
+			const char *code = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+			const char *source = PQresultErrorField(res, PG_DIAG_INTERNAL_QUERY);
+			const char *position = PQresultErrorField(res, PG_DIAG_INTERNAL_POSITION);
+
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && code && !strcmp(code, "42000") &&
+				  source && !strcmp(source, cases[i].query) &&
+				  position && !strcmp(position, cases[i].position), cases[i].query);
+			PQclear(res);
+		}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1574,6 +1611,7 @@ main(int argc, char **argv)
 	pggql_client_session_finish(&session, conn, res, true);
 	expect(conn, res, true, NULL, NULL);
 	expect_session_status(&session, NULL, NULL);
+	duplicate_return_positions(conn);
 	PQclear(execute(conn, "CREATE TEMP TABLE saved AS SELECT 'original._graph'::regclass::oid AS id;"
 					"CREATE TEMP TABLE parent(id integer PRIMARY KEY);"
 					"CREATE TEMP TABLE child(id integer REFERENCES parent DEFERRABLE INITIALLY DEFERRED)"));
