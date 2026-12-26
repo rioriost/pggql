@@ -1,3 +1,87 @@
+<a id="p1-extremum-default"></a>
+## P1 未型付け NULL を引数とする MIN・MAX の比較（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `e4c3830` から継続。ローカル main は `470e17a`。
+検証候補は `a7c336ed7466c3199f05fee722d4da599d99f4c7`（tree `f5714d1fa72cd178c1e2772825644f77760126e7`）。
+**P1 は未達**。再開時は文書更新を含む作業ブランチ先端から [完了計画](docs/p1_plan_ja.md)を参照。
+以下の例数は各版ごと。回帰と調査には重なりがある。
+
+### C24・C27　極値の入力と比較相手の宣言
+
+- §20.9 SR5(a)・SR6・SR8(b)(c)、§22.14、§21.2 SR67 を照合。
+  `NULL = MIN(NULL)` では比較の両側に具体的な宣言がない。IA014、§4.12.6 と本プロファイルの
+  ID085 により引数は NULL 許容 BOOL、極値はその宣言を引き継ぎ、比較相手にも BOOL が必要になる。
+  [プランナ](src/query/plan.c)では裸・括弧付き NULL と全結果が未型付けの選択式を区別して調べ、
+  NULLIF の比較相手を結果の型に含めない。JSONB だけを根拠に既定化しない。
+- Cor.1 適用後の §20.7 SR2 に従い、単純 CASE は比較する全 WHEN を調べてから宣言を記録する。
+  具体型・符号・文字列制約と極値が共存する場合の逆向きの伝播は保留。
+  [回帰](test/sql/query_minimum.sql) `extremum_null_comparisons` の 576 例は
+  [観測関数](test/types.c)で引数、既定化、極値、直接比較する NULL の宣言を検査。
+  別に 32 例で過剰な推論を監視。RETURN・入力 ORDER BY の既存検査も更新した。
+- [旧配布物と新配布物の比較](.local-work/p0/p1-extremum-default/a7c336e/extra-check.log)。
+  3 回帰とも両版の旧配布物で失敗し、新配布物で通過。前回の 896 例で記録のなかった 448 例は
+  BOOL になり、UNKNOWN・CAST などの 448 例は不変。値、機能診断、
+  [01G11 の 784 件](.local-work/p0/p1-extremum-default/a7c336e/check-warnings.log)を確認。
+  `MIN(DISTINCT …)` と `MAX(DISTINCT …)` でも同じ 896 例が一致した。
+- [混在 2,496 例](.local-work/p0/p1-extremum-default/a7c336e/mixed.log)では 192 例で型の記録だけが変化。
+  2,088 例を受理、408 例は 42000。このうち比較型の不一致 320 例で両 API が GA04 を報告した。
+  異なる型が同一式に現れる 16 例は単一の期待型で検査できず、型の合格には含めない。
+
+### C19　終端 ORDER BY の再検証
+
+- [公開別名の修正](HANDOFF.md#p1-terminal-aliases)を維持。
+  §14.10 SR4(c) では展開後の公開名を参照し、§16.17 SR5 と GR1 では方向の省略をキーごとに扱う。
+  `MATCH (z)-[a]->() RETURN * ORDER BY z DESC,z ASC,a` の公開順は a,z。キーは列番号 2,2,1、
+  NODE・NODE・EDGE、方向は降順・昇順・昇順。逆方向の再指定は先の順序を変えない。
+  明示の `RETURN z,a` は列番号 1,1,2。別名を交換した `RETURN z AS a,a AS z` は
+  2,2,1 で EDGE・EDGE・NODE となる。列番号は実装上の検査。
+  [通常・DISTINCT と空入力 64 例、末尾 12 例](.local-work/p0/p1-extremum-default/a7c336e/check-tail.log)を確認。
+  方向を誤らせた 6 例を検出した。[追加 48 例](.local-work/p0/p1-extremum-default/rows57.sql)でも
+  複数辺と重複を含む行の順序と ID、列型、件数を確認。名前付き MATCH は GA04 の対照。
+  非 DISTINCT 相関の外側の固定名、別形式の省略キーなどが残り、§14.10 SR4、§16.17 SR5 は部分。
+
+### 次は C23・C30　入れ子の算術と GV67
+
+- [両版の調査](.local-work/p0/p1-extremum-default/a7c336e/next.log)で、開放グラフの
+  `CASE WHEN TRUE THEN n.x ELSE COALESCE(n.x,1+NULL) END` は ELSE が
+  IV011 と DECIMAL(131072,0) の共用型だが外側に GV67 が出ない。
+  [算術 768 例](.local-work/p0/p1-extremum-default/outer57.sql)で、子の宣言が異なるかどうかと
+  外側の GV67 が一致しないのは NULL 算術 120 例とプロパティ算術 144 例。
+  これは要調査の件数。尺度 0 と 1000 が共存し得る 30 例は観測関数の拡張も必要。
+- [順序を変えた 378 例](.local-work/p0/p1-extremum-default/perm57.sql)では
+  `COALESCE(n.x,1)` と `COALESCE(n.x,n.x+0)` の組合せは外側が IV011、
+  0 を 1e0 に変えると IV011 と DECIMAL(131072,0) の共用型。両方とも外側の GV67 なし。
+  §20.7 SR5、§20.21、§21.2 SR67 と §22.18 に従い、宣言を先に確定し、
+  `flag_property_choice` と `gql_flag_numeric_type` で参照できる型を照合する。
+  GF01 の対照は別扱い。これらの調査で規則を昇格しない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-extremum-default/a7c336e/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`03419a9` との差](.local-work/p0/p1-extremum-default/a7c336e/bookworm/delta.json)は
+§16.17 SR5、§20.7 SR2、§20.9 SR6・SR8、§21.2 SR67 の根拠と試験参照のみ。
+[追加試験 28 本](.local-work/p0/p1-extremum-default/a7c336e/verify-aux.log)のログと配布物の指紋も照合。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-extremum-default/a7c336e/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-extremum-default/a7c336e/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-extremum-default/a7c336e/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `7bb8c300647cb83f1753182ca6a943bf0ba7c9609614e84f598603adbe990b14`
+- 実行入力 `0396e8ce28586adec4e82f752e7576b448126d20ecc26707b6a2d46c1727bb6c`
+- 台帳入力 `1d554cf7952526fbc393729777f6658d8d200778963df5c470e217f3570eccf4`
+- [証拠一覧](.local-work/p0/p1-extremum-default/evidence.sha256) `165c2de9c735f1606bb9dd5b28691669eaf5dd6d71323e5d245a954646a1068a`
+
+
 <a id="p1-null-choice-context"></a>
 ## P1 全結果が未型付け NULL の比較と COUNT（2026-12-26 JST）
 
