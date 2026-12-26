@@ -4679,6 +4679,8 @@ END $mixed_replay$;
 
 -- §20.7 GR 2. Equal local IDs do not make references to two graphs
 -- interchangeable. Check the declared family even when no row survives.
+CREATE FUNCTION pg_temp.reference_null_sites(text,text,text,integer,gql.parameter[],text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
 DO $bound_reference_choice$
 DECLARE
     kind text;
@@ -4724,6 +4726,20 @@ BEGIN
                 ('CASE 1 WHEN 1 THEN $b WHEN = (1/0) THEN $a END',true,b),
                 ('COALESCE($c,$b,$a)',true,b),
                 ('COALESCE($a,$b)',false,a),
+                -- §20.7 SR 1,5 and §21.2 SR 67. Follow result arms
+                -- through nested choices. NULLIF compares its first
+                -- argument separately from its implicit ELSE.
+                ('COALESCE(NULL,$a)',true,a),
+                ('COALESCE(COALESCE(NULL,NULL),$a)',true,a),
+                ('COALESCE($a,COALESCE((NULL),NULL,NULL))',true,a),
+                ('CASE WHEN NOT COALESCE(NULL,NULL) IS NULL THEN COALESCE(NULL,NULL) ELSE $a END',true,a),
+                ('COALESCE($a,CASE WHEN TRUE THEN (NULL) END)',true,a),
+                ('COALESCE(CASE 1 WHEN 1 THEN (NULL) END,$a)',true,a),
+                ('COALESCE(NULLIF(NULL,1),$a)',true,a),
+                ('COALESCE($a,NULLIF(NULL,$a))',true,a),
+                ('COALESCE(NULLIF(NULL,TRUE),$a)',true,a),
+                ('COALESCE(NULLIF(COALESCE(NULL,NULL),$a),$a)',true,a),
+                ('CASE WHEN NOT $a IS NULL THEN $a ELSE NULLIF(NULL,$a) END',true,a),
                 ('NULLIF($a,$b)',true,a),
                 ('COALESCE(NULLIF($a,$a),$b)',true,b)
             ) AS t(expr,nullable,result) LOOP
@@ -4737,10 +4753,33 @@ BEGIN
                     INTO STRICT matched USING q,args,wanted,expected;
                 ASSERT matched,q;
             END LOOP;
+            -- The outer NULL takes the reference family. The inner NULL
+            -- in NULLIF's comparison has its own independent peer.
+            FOR item IN SELECT * FROM (VALUES
+                ('1','DECIMAL(131072,0)'),('TRUE','BOOLEAN'),('$a',upper(kind))
+            ) AS controls(peer,inner_type) LOOP
+                q := prefix||'RETURN COALESCE(NULLIF(NULL,'||item.peer||'),$a)=NULL AS v';
+                ASSERT pg_temp.reference_null_sites('ctx25',q,upper(kind),2,args,item.inner_type),q;
+                ASSERT (SELECT count(*)=wanted AND count(v)=0 FROM gql.request(q,args) t(v boolean)),q;
+            END LOOP;
+            -- A sign or a numeric expression is not an untyped result
+            -- NULL. A typed Boolean NULL also keeps its own family.
+            FOREACH q IN ARRAY ARRAY['-NULL','NULL+NULL','COALESCE(-NULL,NULL)',
+                                     'NULLIF(-NULL,1)','UNKNOWN','CAST(NULL AS BOOL)'] LOOP
+                q := prefix||'RETURN COALESCE($a,'||q||') AS v';
+                BEGIN
+                    EXECUTE format('SELECT v FROM gql.request($1,$2) t(v %s)',carrier) USING q,args;
+                    RAISE EXCEPTION 'unexpected reference result for %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    ASSERT SQLERRM LIKE 'GQL COALESCE result expressions have incompatible types%'
+                        OR SQLERRM='GQL arithmetic requires numeric operands',q;
+                END;
+            END LOOP;
         END LOOP;
     END LOOP;
     PERFORM gql.request('DROP GRAPH ref_choice_a DROP GRAPH ref_choice_b');
 END $bound_reference_choice$;
+DROP FUNCTION pg_temp.reference_null_sites(text,text,text,integer,gql.parameter[],text);
 
 -- §20.7 SR 1, 5 and §22.19 SR 4 n, 5. The type of the parameter
 -- does not depend on the row. The other arm may be null-extended.
@@ -4789,6 +4828,9 @@ BEGIN
                 ('CASE @ WHEN @ THEN $p ELSE $p END',false,fallback,fallback),
                 ('COALESCE($p,@,$q)',true,fallback,fallback),
                 ('COALESCE($q,@,$p)',true,actual,fallback),
+                ('COALESCE(@,COALESCE(NULL,NULL),$p)',true,actual,fallback),
+                ('COALESCE(NULLIF(NULL,@),@,$p)',true,actual,fallback),
+                ('COALESCE(CASE WHEN TRUE THEN (NULL) END,@,$p)',true,actual,fallback),
                 ('CASE WHEN TRUE THEN @ ELSE $q END',true,actual,NULL),
                 ('COALESCE(NULLIF(@,@),$p)',true,fallback,fallback)
             ) AS choices(expr,nullable,matched,padded) LOOP

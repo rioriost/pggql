@@ -5722,7 +5722,20 @@ reference_result_carrier(const GqlScalarExpr *expr, const GqlValueType *row,
 				continue;
 			}
 			type = reference_result_carrier(arm, row, comparison, nullable);
-			if (!OidIsValid(type) || (OidIsValid(carrier) && carrier != type))
+			if (!OidIsValid(type))
+			{
+				const GqlScalarExpr *arithmetic = NULL;
+
+				/* A nested choice can have only untyped NULL results.
+				 * Its comparison operands do not supply a result type.
+				 * Signs and arithmetic still require numeric inputs. */
+				if (!conditional_operand(arm) ||
+					!collect_untyped_null_inputs(arm, &arithmetic) || arithmetic)
+					break;
+				*nullable = true;
+				continue;
+			}
+			if (OidIsValid(carrier) && carrier != type)
 				break;
 			carrier = type;
 		}

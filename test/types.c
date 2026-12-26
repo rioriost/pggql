@@ -13378,6 +13378,7 @@ Datum
 pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 {
 	char	   *expected = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	const char *nested = PG_NARGS() == 6 ? text_to_cstring(PG_GETARG_TEXT_PP(5)) : expected;
 	GqlQuery   *query;
 	const GqlPredicate *predicate;
 	const GqlScalarExpr *left = NULL;
@@ -13389,7 +13390,7 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	query = comparison_site_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
 								  text_to_cstring(PG_GETARG_TEXT_PP(1)),
-								  PG_NARGS() == 5 ? PG_GETARG_ARRAYTYPE_P(4) : NULL);
+								  PG_NARGS() >= 5 ? PG_GETARG_ARRAYTYPE_P(4) : NULL);
 	/* Explicit EXISTS projections expose the same comparison sites in their
 	 * nested predicates and RETURN expressions as the outer query does. */
 	while (query->projections != NIL)
@@ -13450,7 +13451,7 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 		checked = check_comparison_null_operand(left, NULL, expected);
 		checked += check_comparison_null_operand(right, literal, expected);
 		if (strcmp(expected, "NODE") == 0 || strcmp(expected, "EDGE") == 0)
-			checked += check_nested_nullifs(left, expected) + check_nested_nullifs(right, expected);
+			checked += check_nested_nullifs(left, nested) + check_nested_nullifs(right, nested);
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(checked == PG_GETARG_INT32(3));

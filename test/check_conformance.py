@@ -1625,6 +1625,8 @@ class InventoryTests(unittest.TestCase):
         for key in ("20.7:GR2", "20.7:SR5", "22.19:SR4"):
             for block in ("bound_numeric_choice", "wide_choice_conversion", "bound_reference_choice"):
                 self.assertIn("query_minimum/" + block, rules[key].tests.split(), key)
+        for key in ("20.7:SR1", "21.2:SR67", "22.18:SR2"):
+            self.assertIn("query_minimum/bound_reference_choice", rules[key].tests.split(), key)
         for key in ("20.7:SR1", "20.7:SR5", "20.7:GR2", "22.18:SR2", "22.19:SR4"):
             self.assertIn("query_minimum/mixed_reference_choice", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
