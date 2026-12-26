@@ -1,3 +1,56 @@
+<a id="p1-sort-declarations"></a>
+## P1 整列キーの宣言型（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の最新の製品候補は `1521dbf94983b7aaa4a28080c37ca2bc65559c5f`
+（tree `fa33e966e2244d8eb503a1b70390eec1d3fadf08`）。ローカル main は `470e17a` のまま。
+**P1 は未達**。再開時は文書更新を含む作業ブランチ先端から、[完了計画](docs/p1_plan_ja.md)の
+§14.10 SR4 と §16.17 SR5 の終端キーを確認する。公開別名の再指定と RETURN * の展開で
+列番号、方向、宣言型が個々のキーと対応するかを調べる。NEXT は §9.2 の GQ20 で対象外。
+
+### C19 と C24 の修正
+
+- `7962e61` で、整列用の ID に変換した CASE・COALESCE・NULLIF のノード・辺の宣言型を保持した。
+  [修正前の型検査](.local-work/p0/p1-c19-sr5/before/case-check.log)では直接参照と同じ値でも条件式が ANY になった。
+  通常の計画と複数の MATCH をまとめた計画で、2 回の整列、後続変数の参照拒否、空入力、重複、NULL 拡張を比較。
+  閉鎖グラフで全候補が同じプロパティ型を持つ場合の[型消失](.local-work/p0/p1-c19-sr5/before/prop-check.log)も修正。
+  SQL の JSONB は変更していない。GG02 は追加対照で、開放プロパティの直接整列はグラフ指定時の GA04 と区別した。
+- 同候補の追加調査で、MIN(n) と MAX(e) の宣言が ANY となり、ノードを返す MIN(CASE …) が
+  EDGE になった。[調査用 PG18.7 の詳細](.local-work/p0/p1-c19-sr5/measured/deferred.log)は専用観測器を加えた別ビルド。
+  `1521dbf` で、単位表を受ける整列時の MIN・MAX の引数と結果で同じ宣言型を保持するよう修正した。
+  [回帰](test/sql/query_minimum.sql)の `conditional_sort_keys` と `extremum_sort_keys`、[型観測](test/types.c)を参照。
+  §16.17 SR5 と §20.9 SR8(c) は、個別の修正だけでは必須の全経路を確認できず部分を維持。
+- [両版の配布用モジュールでの追加照合](.local-work/p0/p1-c19-extrema/1521dbf/extras.log)では
+  同じ 60 例のうち型不一致 30 例が解消、対照 18 例と拒否 12 例は不変。修正前の XX000 は
+  試験用の型検査が検出した差で、公開要求の失敗ではない。方向・型を変えた 44 例の差を検出し、
+  入れ子 72 例、匿名のスカラー 90 例も照合。別スクリプトで匿名の例に未定義変数を混入させた初回と、
+  MAX(1/1) を非 NULL と仮定した初回は除外した。§4.17.4.3 と IW022 に従い、1/1 は両極値と同じ
+  NULL 許容の正確数型であることを直接比較した。これらの追加実測は 4 構成の回帰件数に含めない。
+
+### 検証範囲と保存先
+
+両候補を別々に全 702 ファイルのアーカイブから検証。Linux arm64、UTF-8、GC04・GG01。
+補正索引と静的検査 48 件、各構成で対象 SQL 9、単独 TAP 10、全 SQL 48、分離 23、
+TAP 6 ファイル 248 件、構成別 Unicode 試験が通過。入力と台帳の指紋を照合し、
+各版の台帳 3,651 行を再計算。差分は順に 1 ID と 2 ID の試験参照と根拠。判定変更なし。
+
+| PG18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[残件](.local-work/p0/p1-c19-extrema/1521dbf/open.csv)は個別 123 件と包括要件 2 件。
+`conformance_percent=null`。Debian パッケージと実行用ファイルのモジュール一致と動作を両版で確認。
+Dockerfile 全体と amd64 は未検証。main への統合、push、タグ作成、公開はしていない。
+[次の終端キー 16 例](.local-work/p0/p1-c19-extrema/terminal.sql)で公開別名を逆方向に再指定し、
+通常・DISTINCT・空入力の行順が両版で一致した。GA04 の対照であり、型の内部観測はこれから。
+
+この Mac の Git 管理外の記録は次のとおり。
+
+- [7962e61 の照合](.local-work/p0/p1-c19-sr5/7962e61/integrity.log)と[証拠一覧](.local-work/p0/p1-c19-sr5/evidence.sha256)。
+  一覧の SHA-256 は `c2979204cd96fe514a72d47d12daa33f0e7706ed73f477b3331565948c456d42`。
+- [1521dbf の照合](.local-work/p0/p1-c19-extrema/1521dbf/integrity.log)と[証拠一覧](.local-work/p0/p1-c19-extrema/evidence.sha256)。
+  一覧の SHA-256 は `5cc76a40ad2c03ac333303ed4211036f8fd9247f5f92dea72db61fa88982c0e3`。
+
 <a id="p1-correlated-probes"></a>
 ## P1 相関する EXISTS の計画再利用（2026-12-26 JST）
 
