@@ -3880,6 +3880,87 @@ BEGIN
     END LOOP;
 END $dyadic_nulls$;
 
+-- Distinguish a signed INT32 length, the quotient and the product.
+-- All three NULL products return the same value with different scales.
+CREATE FUNCTION pg_temp.check_numeric_sites() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_numeric_sites' LANGUAGE C;
+DO $numeric_sites$
+DECLARE
+    label text;
+    fixture record;
+    q text;
+    wanted int;
+BEGIN
+    ASSERT pg_temp.check_numeric_sites();
+    FOREACH label IN ARRAY ARRAY['SliceRow','SliceEmpty'] LOOP
+        wanted := CASE WHEN label='SliceRow' THEN 2 ELSE 0 END;
+        FOR fixture IN SELECT * FROM (VALUES
+            ($e$3 + -CHAR_LENGTH('x') * (1/1)$e$,1000,2),
+            ($e$3 - +CHAR_LENGTH('x') / (1/1)$e$,1000,2),
+            ('NULLIF(1,1)*(1/1)',1000,NULL),
+            ('-NULLIF(1/1,1/1)*(1/1)',2000,NULL),
+            ('CAST(NULL AS DECIMAL(6,3))*(1/1)',1003,NULL)
+        ) cases(e,s,v) LOOP
+            q := format('MATCH (:%s) ORDER BY %s RETURN %s AS v',label,fixture.e,fixture.e);
+            ASSERT pg_temp.slice_key('ctx25',q,format('DECIMAL(%s,%s)',131072+fixture.s,fixture.s)),q;
+            ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM fixture.v)=wanted
+                    FROM gql.request(q) t(v numeric)),q;
+        END LOOP;
+    END LOOP;
+END $numeric_sites$;
+
+-- §20.21 SR 1 a and §21.2 SR 67. A declared approximate input
+-- determines the arithmetic result. Observe the separate NULL at
+-- the enclosing comparison, including both abbreviated comparisons.
+CREATE FUNCTION pg_temp.numeric_comparison(text,text,text,integer) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.dyadic_replay(text,boolean,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_dyadic_replay' LANGUAGE C STRICT;
+DO $approximate_context$
+DECLARE
+    prefix text;
+    expr text;
+    template text;
+    q text;
+    wanted int;
+    n int;
+    suffix text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+        wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        FOREACH expr IN ARRAY ARRAY['NULL+1e0','1e0 - (NULL)','(-NULL)*1e0','1e0/(+(NULL))',
+                                    '(NULL+1)*1e0','NULL+(1*1e0)','NULL*NULLIF(1e0,1e0)',
+                                    'NULLIF(1,1)*1e0'] LOOP
+            FOREACH template IN ARRAY ARRAY['NULL=(%s)','(%s)=(NULL)',
+                'CASE NULL WHEN = (%s) THEN TRUE ELSE FALSE END',
+                'NULLIF(NULL,(%s)) IS NULL','NULLIF((%s),NULL) IS NULL'] LOOP
+                q := prefix||format('RETURN '||template||' AS v',expr);
+                ASSERT pg_temp.numeric_comparison('ctx25',q,'FLOAT64',1),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM
+                    CASE WHEN template LIKE 'CASE%' THEN false WHEN template LIKE 'NULLIF%' THEN true END)=wanted
+                    FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+        q := prefix||'RETURN CASE NULL WHEN = (NULL+1e0) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v';
+        ASSERT pg_temp.numeric_comparison('ctx25',q,'FLOAT64',2),q;
+        ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE NOT v)=wanted FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    FOREACH n IN ARRAY ARRAY[254,255,256] LOOP
+        FOREACH suffix IN ARRAY ARRAY[repeat('+NULL',n),repeat('*NULL',n)] LOOP
+            FOREACH expr IN ARRAY ARRAY['1e0'||suffix,'NULL'||left(suffix,-4)||'1e0'] LOOP
+                q := format('MATCH (:SliceRow) ORDER BY %s RETURN %s AS v',expr,expr);
+                ASSERT pg_temp.dyadic_replay(q,n>=255,'FLOAT64'),q;
+                ASSERT (SELECT count(*)=2 AND count(v)=0 FROM gql.request(q) t(v double precision)),q;
+                q := format('RETURN (NULL)=(%s) AS v',expr);
+                ASSERT pg_temp.numeric_comparison('ctx25',q,'FLOAT64',1),q;
+                ASSERT (SELECT v IS NULL FROM gql.request(q) t(v boolean)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $approximate_context$;
+
 -- §§19.5 and 20.7 SR 1. Test the recursive expansion as written,
 -- including independent null tests hidden in a skipped ELSE arm.
 DO $recursive_choice_inputs$

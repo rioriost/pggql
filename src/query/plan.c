@@ -6816,21 +6816,37 @@ static int captured_arithmetic_primaries(const GqlScalarExpr *expr, const GqlSca
 										StringInfo term_ops);
 static const GqlScalarExpr *comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only);
 
-static bool
-comparison_open_binary64(const GqlScalarExpr *expr)
-{
-	const GqlScalarExpr *declared;
-	bool		left_open = scalar_is_open_value(expr->left);
-	bool		right_open = scalar_is_open_value(expr->right);
+static bool comparison_inference_source(const GqlScalarExpr *expr);
 
-	if (left_open == right_open)
+/* §20.21 SR 1 a and ID063. A declared approximate operand fixes
+ * the result of the arithmetic even if a written NULL has no known
+ * scale. Do not infer the input type from that result. Walk ordinary
+ * operands and captured primaries with the same proof. */
+typedef struct
+{
+	bool		has_approximate;
+	bool		needs_approximate;
+} ComparisonNumericInputs;
+
+static bool
+comparison_numeric_input(const GqlScalarExpr *expr, ComparisonNumericInputs *inputs)
+{
+	check_stack_depth();
+	if (scalar_is_open_value(expr) ||
+		(scalar_has_comparison_null_literal(expr) && !expr->value.comparison_null_type &&
+		 comparison_inference_source(expr)))
+	{
+		inputs->needs_approximate = true;
+		return true;
+	}
+	if (ordinary_scalar_arithmetic(expr) && comparison_inference_source(expr))
+		return comparison_numeric_input(expr->left, inputs) &&
+			(!expr->right || comparison_numeric_input(expr->right, inputs));
+	if (!comparison_declared_scalar(expr, true))
 		return false;
-	/* §20.21 SR 1 a and ID063. Every numeric alternative of the
-	 * cured open operand gives binary64 beside a declared FLOAT64. */
-	declared = left_open ? expr->right : expr->left;
-	return scalar_natural_type(declared) == FLOAT8OID &&
-		scalar_operator_type(expr) == FLOAT8OID &&
-		comparison_declared_scalar(declared, true);
+	if (!inputs->has_approximate && scalar_natural_type(expr) == FLOAT8OID)
+		inputs->has_approximate = true;
+	return true;
 }
 
 /* Keep the roster out of the recursive walk for ordinary expressions. */
@@ -6839,9 +6855,7 @@ comparison_replayed_arithmetic_declared(const GqlScalarExpr *expr)
 {
 	const GqlScalarExpr *primaries[GQL_MAX_CAPTURED_PRIMARIES + 1];
 	Oid			carrier = scalar_operator_type(expr);
-	bool		fixed_binary64 = carrier == FLOAT8OID && !expr->arithmetic_program_sql;
-	bool		has_approximate = false;
-	bool		requires_cure = false;
+	ComparisonNumericInputs inputs = {0};
 	int			offset;
 	int			count;
 
@@ -6861,21 +6875,12 @@ comparison_replayed_arithmetic_declared(const GqlScalarExpr *expr)
 	if (offset)
 		primaries[0] = expr->left;
 	for (int i = 0; i < count; i++)
-	{
-		const GqlScalarExpr *primary = primaries[i];
-
-		if (!comparison_declared_scalar(primary, true))
-		{
-			if (!fixed_binary64 || !scalar_is_open_value(primary))
-				return false;
-			requires_cure = true;
-		}
-		else if (fixed_binary64 && !has_approximate)
-			has_approximate = scalar_natural_type(primary) == FLOAT8OID;
-	}
-	/* Every roster entry is used in a fixed replay. A proven FLOAT64
-	 * primary fixes the result even with multiple cured numeric inputs. */
-	return !requires_cure || has_approximate;
+		if (!comparison_numeric_input(primaries[i], &inputs))
+			return false;
+	/* Every roster entry is used in a fixed replay. A shared program
+	 * may substitute a different operation or operand. */
+	return !inputs.needs_approximate ||
+		(inputs.has_approximate && carrier == FLOAT8OID && !expr->arithmetic_program_sql);
 }
 
 static GqlValueType *
@@ -7028,8 +7033,17 @@ comparison_declared_scalar(const GqlScalarExpr *expr, bool numeric_only)
 			return NULL;
 		if (expr->arithmetic_steps)
 			return comparison_replayed_arithmetic_declared(expr) ? expr : NULL;
-		if (comparison_open_binary64(expr))
+		if (ordinary_scalar_arithmetic(expr))
+		{
+			ComparisonNumericInputs inputs = {0};
+
+			if (!comparison_numeric_input(expr, &inputs))
+				return NULL;
+			if (inputs.needs_approximate &&
+				(!inputs.has_approximate || scalar_operator_type(expr) != FLOAT8OID))
+				return NULL;
 			return expr;
+		}
 		return comparison_declared_scalar(expr->left, true) &&
 			comparison_declared_scalar(expr->right, true) ? expr : NULL;
 	}

@@ -9623,6 +9623,7 @@ pg_gql_test_dyadic_replay(PG_FUNCTION_ARGS)
 {
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	bool		replayed = PG_GETARG_BOOL(1);
+	const char *expected = PG_NARGS() == 3 ? text_to_cstring(PG_GETARG_TEXT_PP(2)) : "DECIMAL(131072,0)";
 	GqlQuery   *q;
 	const GqlOrderKey *key;
 	const GqlValueType *field;
@@ -9644,7 +9645,7 @@ pg_gql_test_dyadic_replay(PG_FUNCTION_ARGS)
 								  expr->compound->kind == GQL_SCALAR_MULTIPLY));
 		VERIFY((expr->compound->arithmetic_steps != NULL) == replayed);
 		VERIFY(type && gql_numeric_descriptor(type, &numeric));
-		VERIFY(numeric.nullable && !strcmp(numeric.preferred, "DECIMAL(131072,0)"));
+		VERIFY(numeric.nullable && !strcmp(numeric.preferred, expected));
 		VERIFY(field && !gql_type_precedence(type, field));
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
@@ -10805,6 +10806,126 @@ pg_gql_test_slice_context(PG_FUNCTION_ARGS pg_attribute_unused())
 
 				check_slice_sites(source, cases[j].expected, roots[i][0] == 'n');
 			}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §§4.8.1, 20.21 and 20.22. The scalar planner retains operators
+ * but fuses grammar wrappers. Reconstruct the defaults between them
+ * and check each retained operand against an independent declaration. */
+static void
+numeric_child(GqlStatementTypes *parent, GqlStatementTypes *child)
+{
+	gql_default_input(parent, child);
+	VERIFY(gql_same_working_sites(&parent->input, &child->input));
+}
+
+static GqlValueType *
+numeric_site_type(GqlScalarExpr *scalar, const char *expected, bool nullable)
+{
+	GqlExpr		child = {.kind = GQL_EXPR_COMPOUND, .compound = scalar};
+	GqlValueType *type = gql_projection_site_type(&child, NULL, false);
+	GqlNumericDescriptor d;
+
+	VERIFY(type && gql_numeric_descriptor(type, &d));
+	VERIFY(d.nullable == nullable && !strcmp(d.preferred, expected));
+	return type;
+}
+
+static void
+check_numeric_factor(GqlStatementTypes *term, GqlScalarExpr *scalar, const char *expected,
+					 bool nullable, bool length)
+{
+	GqlStatementTypes factor = {0};
+	GqlStatementTypes primary = {0};
+	GqlStatementTypes child = {0};
+
+	numeric_child(term, &factor);
+	numeric_child(&factor, &primary);
+	numeric_child(&primary, &child);
+	factor.result = numeric_site_type(scalar, expected, nullable);
+	if (length)
+	{
+		GqlStatementTypes size = {0};
+		GqlStatementTypes character = {0};
+		GqlStatementTypes string = {0};
+
+		VERIFY(!scalar->right && scalar->left && scalar->left->kind == GQL_SCALAR_CHAR_LENGTH);
+		numeric_child(&child, &size);
+		numeric_child(&size, &character);
+		numeric_child(&character, &string);
+		string.result = checked_string_operand(scalar->left->left, false);
+		/* ID068 determines the length, independently of the string. */
+		size.result = numeric_site_type(scalar->left, "INT32", true);
+		gql_default_output(&child, &size, true);
+		VERIFY(child.result == size.result && !child.output.record && !child.output.table);
+	}
+	else
+		child.result = numeric_site_type(scalar, expected, nullable);
+	gql_default_output(&primary, &child, true);
+	VERIFY(primary.result == child.result && !primary.output.record && !primary.output.table);
+	VERIFY(!gql_type_precedence(factor.result, primary.result));
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_numeric_sites);
+
+Datum
+pg_gql_test_numeric_sites(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	static const char *const roots[] = {":SliceRow", ":SliceEmpty", "n:SliceRow", "n:SliceEmpty"};
+	static const char *const forms[] = {"3 + -CHAR_LENGTH('x') * (1/1)", "3 - +CHAR_LENGTH('x') / (1/1)"};
+	const char *decimal = "DECIMAL(132072,1000)";
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	for (int i = 0; i < lengthof(roots); i++)
+		for (int j = 0; j < lengthof(forms); j++)
+		{
+			char	   *source = psprintf("MATCH (%s) ORDER BY %s RETURN %s AS v", roots[i], forms[j], forms[j]);
+			GqlQuery   *q = fixed_result_query("ctx25", source);
+			const GqlPageSites *page;
+			const GqlExpr *item;
+			GqlReturnItemSites projection;
+			const GqlValueType *field;
+
+			VERIFY(list_length(q->input_page.order_by) == 1 && list_length(q->projections) == 1);
+			page = check_bound_page(&q->input_page, q->input_page.order_by, i >= 2, 0, false);
+			item = linitial(q->projections);
+			projection = gql_ungrouped_item(q->sites, item);
+			field = gql_closed_field_type(checked_return_row(q), "v");
+			VERIFY(projection.declared->ordered && projection.declared->table == page->input.table);
+			VERIFY(gql_unit_child_input(&page->key));
+			for (int k = 0; k < 2; k++)
+			{
+				const GqlExpr *expr = k ? item : ((GqlOrderKey *) linitial(q->input_page.order_by))->expr;
+				const GqlWorkingTypes *row = k ? projection.row : &page->key;
+				const GqlValueType *actual = gql_projection_site_type(expr, row->record, true);
+				GqlScalarExpr *sum = expr->compound;
+				GqlScalarExpr *product;
+				GqlStatementTypes number = {.input = k ? *projection.declared : page->key};
+				GqlStatementTypes left_number = {0};
+				GqlStatementTypes seed = {0};
+				GqlStatementTypes term = {0};
+				GqlStatementTypes left_term = {0};
+
+				VERIFY(sum && sum->kind == (j ? GQL_SCALAR_SUBTRACT : GQL_SCALAR_ADD));
+				VERIFY(sum->left && sum->left->kind == GQL_SCALAR_LITERAL);
+				product = sum->right;
+				VERIFY(product && product->kind == (j ? GQL_SCALAR_DIVIDE : GQL_SCALAR_MULTIPLY));
+				VERIFY(product->left && product->left->kind == (j ? GQL_SCALAR_ADD : GQL_SCALAR_SUBTRACT));
+				VERIFY(product->right && product->right->kind == GQL_SCALAR_DIVIDE);
+				numeric_child(&number, &left_number);
+				numeric_child(&left_number, &seed);
+				numeric_child(&number, &term);
+				numeric_child(&term, &left_term);
+				check_numeric_factor(&seed, sum->left, "DECIMAL(131072,0)", false, false);
+				check_numeric_factor(&left_term, product->left, "INT32", true, true);
+				check_numeric_factor(&term, product->right, decimal, true, false);
+				term.result = numeric_site_type(product, decimal, true);
+				number.result = numeric_site_type(sum, decimal, true);
+				VERIFY(field && actual && !gql_type_precedence(actual, number.result));
+				VERIFY(!gql_type_precedence(field, number.result));
+			}
+		}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

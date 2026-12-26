@@ -56,6 +56,19 @@ outer,inner,direction,absent,block,review
 559,561,input,-,query_minimum/string_sites,The fold inherits the sort unit or the ordered RETURN input
 559,561,output,or ot,query_minimum/string_sites,The fold supplies the STRING declaration and neither working output
 561,553,input,-,query_minimum/string_sites,The fold argument inherits the sort unit or the ordered RETURN input
+523,523,input,-,query_minimum/numeric_sites,The left sum receives the numeric expression input before addition or subtraction
+523,524,input,-,query_minimum/numeric_sites,The initial term and the right term receive the same incoming record and table
+524,524,input,-,query_minimum/numeric_sites,The left term retains its input before multiplication or division
+524,525,input,-,query_minimum/numeric_sites,The signed length and the parenthesized quotient receive their term input
+525,526,input,-,query_minimum/numeric_sites,The factor passes its input through either sign to its numeric primary
+526,452,input,-,query_minimum/numeric_sites,An exact literal and a parenthesized quotient receive the numeric primary input
+526,452,output,or ot,query_minimum/numeric_sites,The exact primary inherits the declaration without a record or table
+526,527,input,-,query_minimum/numeric_sites,The numeric function receives the primary input
+526,527,output,or ot,query_minimum/numeric_sites,The primary inherits nullable INT32 and neither working output
+527,528,input,-,query_minimum/numeric_sites,The size function receives the numeric function input
+527,528,output,or ot,query_minimum/numeric_sites,The numeric function inherits the explicit length result with no record or table
+528,531,input,-,query_minimum/numeric_sites,The character length expression receives the size function input
+531,553,input,-,query_minimum/numeric_sites,The string expression receives the length input before the explicit size result
 559,560,input,-,query_minimum/slice_context,The substring receives the sort unit or ordered RETURN input
 559,560,output,or ot,query_minimum/slice_context,The character function inherits the substring declaration and neither working output
 560,553,input,-,query_minimum/slice_context,The character source receives the substring input
