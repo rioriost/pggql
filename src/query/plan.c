@@ -7207,19 +7207,24 @@ resolve_test_property_null(GqlBindings *bindings, GqlTest *test, const GqlValue 
 	}
 }
 
+static void check_contextless_arithmetic(const GqlScalarExpr *expr);
+static void check_comparison_null_signs(GqlComparison comparison, GqlScalarExpr *left,
+										GqlScalarExpr *right, const GqlValue *literal);
+
 /* §20.7 SR 2 expands each WHEN operand into a predicate against the
  * selector. Collect a single proven context before annotating any NULL. */
 static bool
 collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
-						  GqlValueType **type, bool *requires_string)
+						  GqlValueType **type, bool *requires_string,
+						  const GqlScalarExpr **untyped_arithmetic)
 {
 	const GqlScalarExpr *normalized;
 	GqlValueType *peer;
 
 	check_stack_depth();
 	if (test->kind == GQL_SCALAR_OR)
-		return collect_when_null_context(bindings, test->left, type, requires_string) &&
-			collect_when_null_context(bindings, test->right, type, requires_string);
+		return collect_when_null_context(bindings, test->left, type, requires_string, untyped_arithmetic) &&
+			collect_when_null_context(bindings, test->right, type, requires_string, untyped_arithmetic);
 	/* §19.7 requires a character string of any length. A comparison
 	 * can supply its declaration, including any length constraint. */
 	normalized = boolean_program_normalized(test);
@@ -7242,6 +7247,13 @@ collect_when_null_context(GqlBindings *bindings, const GqlScalarExpr *test,
 		return false;
 	if (scalar_comparison_null(test->right))
 		return true;
+	/* In a simple CASE the comparison's left operand is a slot.
+	 * A later WHEN may still supply the selector's declaration. */
+	if (scalar_is_arithmetic(test->right) && only_untyped_null_inputs(test->right))
+	{
+		*untyped_arithmetic = test->right;
+		return true;
+	}
 	peer = comparison_context_type(bindings, test->right);
 	if (!peer || (peer->family != GQL_TYPED_NODE && peer->family != GQL_TYPED_EDGE &&
 				  !known_scalar_result(peer)))
@@ -7289,12 +7301,23 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 		if (literal)
 		{
 			bool		requires_string = false;
+			const GqlScalarExpr *untyped_arithmetic = NULL;
 
 			type = NULL;
 			for (const GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
 				 arm = arm->continues_conditional ? arm->otherwise : NULL)
-				if (!collect_when_null_context(bindings, arm->left, &type, &requires_string))
+				if (!collect_when_null_context(bindings, arm->left, &type, &requires_string,
+											   &untyped_arithmetic))
 					return;
+			if (untyped_arithmetic)
+			{
+				/* §20.7 SR 2 g (Cor.1). With no other type provider
+				 * the expanded comparison is NULL against untyped
+				 * arithmetic. Leave mixed contexts unresolved. */
+				if (!type && !requires_string)
+					check_contextless_arithmetic(untyped_arithmetic);
+				return;
+			}
 			/* A string family constraint alone cannot establish a
 			 * declaration, and the ID085 BOOL would violate it. */
 			if (requires_string && (!type || type->family != GQL_TYPED_STRING))
@@ -7325,6 +7348,12 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 		left->comparison_null_type = right->comparison_null_type = gql_null_static_type();
 		return;
 	}
+	/* This comparison has its own context even inside a Boolean
+	 * result arm or next to an unrelated EXISTS. */
+	if ((scalar_is_arithmetic(expr->left) && (right || scalar_is_arithmetic(expr->right))) ||
+		(left && scalar_is_arithmetic(expr->right)))
+		check_comparison_null_signs(expr->kind == GQL_SCALAR_NULLIF ? GQL_COMPARE_EQ : expr->comparison,
+									expr->left, expr->right, NULL);
 	literal = left ? left : right;
 	if (!literal)
 		return;
@@ -17695,6 +17724,8 @@ resolve_chained_match_where(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("GQL chained MATCH WHERE supports only singleton predicates")));
 		}
+		if (flat_fixed_read(query, plan))
+			check_boolean_where_null_signs(clause->where);
 		query->clause_predicate = true;
 		resolve_predicate(query, bindings, plan, clause->where, graphid, parameters, -1, NULL);
 		query->clause_predicate = false;

@@ -4030,6 +4030,61 @@ BEGIN
     END;
 END $exists_numeric_inputs$;
 
+-- §20.7 SR 2 (Cor.1). Compare the same operands before and after
+-- expanding the selector. An independent WHEN can supply a type.
+DO $when_arithmetic$
+DECLARE
+    arg text;
+    e text;
+    pattern text;
+    q text;
+    detail text;
+BEGIN
+    FOREACH arg IN ARRAY ARRAY['NULL+NULL','-NULL','NULL*(NULL)','NULL/NULL'] LOOP
+        FOREACH e IN ARRAY ARRAY['NULL=(%s)','(%s)=(NULL)','(-NULL)=(%s)',
+            'CASE NULL WHEN = (%s) THEN TRUE ELSE FALSE END',
+            'CASE WHEN NULL=(%s) THEN TRUE ELSE FALSE END',
+            'CASE NULL WHEN IS NULL THEN TRUE WHEN = (%s) THEN TRUE ELSE FALSE END',
+            'CASE NULL WHEN = (NULL), = (%s) THEN TRUE ELSE FALSE END',
+            'CASE NULL WHEN = (%s) THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END',
+            '(CASE WHEN TRUE THEN NULL=(%s) ELSE FALSE END) IS NULL',
+            '(CASE WHEN TRUE THEN (+NULL)=(%s) ELSE FALSE END) IS NULL'] LOOP
+            FOREACH pattern IN ARRAY ARRAY[
+                'RETURN %s AS v',
+                'MATCH (:SliceEmpty) RETURN DISTINCT %s AS v',
+                'MATCH (:SliceRow) WHERE %s MATCH (:SliceEmpty) RETURN TRUE AS v',
+                'MATCH (:SliceEmpty) MATCH (:SliceRow) WHERE TRUE OR %s RETURN TRUE AS v',
+                'MATCH (:SliceEmpty) ORDER BY %s RETURN TRUE AS v',
+                'RETURN COUNT(%s) IS NULL AS v',
+                'RETURN EXISTS { MATCH (:SliceEmpty) WHERE %s RETURN TRUE AS hit } AS v',
+                'RETURN %s OR EXISTS { RETURN TRUE AS hit } AS v'] LOOP
+                q := format(pattern,format(e,arg));
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v boolean);
+                    RAISE EXCEPTION 'accepted comparison without a numeric input %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM='GQL arithmetic requires numeric operands' AND
+                        detail='Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    -- These are acceptance controls only. The selector's declaration
+    -- in a mixed comparison list is a separate inference question.
+    FOREACH e IN ARRAY ARRAY[
+        'CASE NULL WHEN = (NULL) THEN TRUE ELSE FALSE END',
+        'CASE NULL WHEN = (NULL+1e0) THEN TRUE ELSE FALSE END',
+        'CASE NULL WHEN = (-CAST(NULL AS INT32)) THEN TRUE ELSE FALSE END',
+        'CASE NULL WHEN = (NULL+NULL) THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END',
+        'CASE NULL WHEN 1 THEN TRUE WHEN = (NULL+NULL) THEN TRUE ELSE FALSE END',
+        'CASE NULL WHEN = (-NULL), 1 THEN TRUE ELSE FALSE END',
+        'CASE 1 WHEN = (NULL+NULL) THEN TRUE ELSE FALSE END'] LOOP
+        q := 'RETURN '||e||' AS v';
+        ASSERT (SELECT v IS FALSE FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+END $when_arithmetic$;
+
 -- §§19.5 and 20.7 SR 1. Test the recursive expansion as written,
 -- including independent null tests hidden in a skipped ELSE arm.
 DO $recursive_choice_inputs$

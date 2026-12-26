@@ -1603,6 +1603,8 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/concat_order", rules[key].tests.split(), key)
         for key in ("4.17.4.3:D1", "4.17.4.3:L1.1", "4.17.4.3:L1.2", "16.17:SR5", "20.24:SR1"):
             self.assertIn("query_minimum/slice_lengths", rules[key].tests.split(), key)
+        for key in ("20.7:SR2", "20.21:SR3", "21.2:SR67"):
+            self.assertIn("query_minimum/when_arithmetic", rules[key].tests.split())
         for key in ("4.7.3:L1.4", "5.3.2.4:D4", "20.7:SR1", "20.21:SR3", "21.2:SR67", "23.1:42000"):
             self.assertIn("query_minimum/exists_numeric_inputs", rules[key].tests.split())
         for key in ("16.17:SR5", "20.7:SR1", "20.21:SR1", "21.2:SR67"):
