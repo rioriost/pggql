@@ -1,3 +1,81 @@
+<a id="p1-signed-comparisons"></a>
+## P1 符号付き NULL の直接比較と型を供給しない結果枝（2026-12-26 JST）
+
+`52e43da` から `codex/p1-plan-470e17a` で継続。ローカル main は `470e17a` のまま。
+検証対象は `9cc03c4a754b71dcc76f665d09189ff566127b77`（tree `fcea5b723ce0009c1818c0f33e03f87d64a4a7fb`）。
+**P1 は未達**。再開時は文書を含む作業ブランチ先端から [完了計画](docs/p1_plan_ja.md) の共有セレクターを進める。
+
+### §20.21 SR2・SR3、§21.2 SR67 と §20.7 SR1・SR2・SR5
+
+- [プランナ](src/query/plan.c)で、直接比較の相手の宣言が具体的な数値型なら、単項符号の下の裸の
+  NULL にもその NULL 許容型を記録する。`(-NULL)=1e0` は符号も子も FLOAT64。
+  `-CAST(NULL AS INT32)` や型付きパラメーターは元の型を保つ。相手の型を使うのは pggql の
+  SR67 の適用方針。比較可能性だけから同一の精度・位取りは導けない。
+  符号を介した伝播は二項算術や NULLIF の第1引数には適用しない。
+- `(-NULL)=NULLIF(NULL,1)` は右辺の 1 が比較にしか現れない。`NULLIF(COALESCE(NULL,-NULL),1) IS NULL`
+  も、展開後の ELSE は比較とは別に検査する。CASE と COALESCE の全結果をたどり、一つでも型を
+  与える枝がある場合は無型と断定しない。単純 CASE では後続の WHEN やカンマ区切りも確認する。
+  型が決まらず既定の BOOL が数値要件に違反する箇所を `42000` とした。
+- [回帰](test/sql/query_minimum.sql) の `signed_comparisons` は単位行・2 行・空入力で
+  [各符号と実際の子](test/types.c)を独立した期待値と比較。`untyped_comparisons` は診断と状態詳細、
+  到達しない枝、520 個の NULL、型を与える枝、セレクターの BOOL と FLOAT64 を検査。
+  [比較の注釈を加える前](.local-work/p0/p1-c25-inputs/untyped/regression.diffs)に新しい型検査が失敗した。
+  小数リテラル GL04、CAST の GA05 等は追加対照。
+
+### 配布用モジュールによる追加検査
+
+- [前候補との比較と宣言型](.local-work/p0/p1-c25-inputs/9cc03c4/matrix.log)。
+  PG18.7・19.0 の各版で [4,860 例](.local-work/p0/p1-c25-inputs/truth.sql)を比較。
+  事前調査の単純 CASE でセレクターに直接書けなかった商 54 例は、商を返す NULLIF に置き換えて両候補を再実行した。
+  3,240 例は行数・非 NULL 件数・TRUE 件数が一致。1,620 例は所定の `42000`。
+  新規拒否は 1,308 例（無フラグ 1,302、GA05・GV07 付き 6）。各入力 436 例ずつ。
+  [別の 384 例](.local-work/p0/p1-c25-inputs/shapes.sql)で宣言型を検査し、別の型を期待する全 384 例の失敗も確認。
+  無フラグは 276 例。残りは GL04、GA05 等、PGGQL_SIMPLE_CASE_EXPRESSION。
+- [12 箇所の対照](.local-work/p0/p1-c25-inputs/9cc03c4/scopes.log)。WHERE、ORDER BY、DISTINCT、
+  COUNT、EXISTS の子等で各版 2,592 例。無フラグの受理 1,344、拒否 960、型付き対照の受理 288。
+  [算術・宣言型・EXISTS](.local-work/p0/p1-c25-inputs/9cc03c4/extra.log)は各版 5,712 例で差なし。
+  [終端 ORDER BY](.local-work/p0/p1-c25-inputs/9cc03c4/terminal.log)は行順 48 例、計算式 4 例、
+  意図的に誤った列番号・方向 3 例を確認。§14.10 SR4 と §16.17 SR5 は部分。
+- 同じ入力アーカイブに[計測関数](.local-work/p0/p1-c25-inputs/tree.c)を追加した別ビルドも
+  [PG18.7](.local-work/p0/p1-c25-inputs/9cc03c4/tree18.txt) と [PG19.0](.local-work/p0/p1-c25-inputs/9cc03c4/tree19.txt)
+  で比較した。RETURN・WHERE・ORDER BY の 90 例で親子の型は一致。合格根拠からは除外した。
+
+### 次の確認点は単純 CASE の共有セレクター
+
+[配布物での観測](.local-work/p0/p1-c25-inputs/9cc03c4/more-sites.log)。
+[504 例](.local-work/p0/p1-c25-inputs/shared.sql)の値と行数は両版で同じ。
+`CASE NULL WHEN = (-NULL) THEN TRUE WHEN 1e0 THEN TRUE ELSE FALSE END` では、
+裸の NULL や結果枝がすべて無型の COALESCE・NULLIF を WHEN に置いた場合と異なり、
+セレクターの型注釈がない。符号だけの 2 形式と二項の `NULL+NULL` で、数値の相手 144 例と
+非数値の相手 72 例にこの差があった。従来の観測関数は符号の下を数えないため、セレクターと
+各符号の子を同時に検査すること。順序、カンマ区切り、型付き対照を分け、§20.7 SR2（Cor.1）、
+§21.2 SR67、§20.21 SR2・SR3 と照合する。[算術式の入力型](HANDOFF.md#p1-signed-factors)は別の残件。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-c25-inputs/9cc03c4/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git 702 ファイルの内容とモード、補正済み ISO 索引が一致。静的検査 48 件が通過した。
+各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版で規則台帳 3,651 行を再計算した。
+[差分](.local-work/p0/p1-c25-inputs/9cc03c4/bookworm/delta.json)は §20.7 SR1・SR2・SR5、
+§20.21 SR2・SR3、§21.2 SR67 の試験参照と根拠。適用範囲・判定は不変。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分判定](.local-work/p0/p1-c25-inputs/9cc03c4/open.csv)は個別 123 件と包括要件 2 件。
+§24.2 の前提はモデルで合格 299・部分 57、意味論で合格 1,190・部分 123。`conformance_percent=null`。
+[入出力 807 方向](.local-work/p0/p1-c25-inputs/9cc03c4/routes.log)は標本 95、明示指定 27、要審査 685。
+両版の Debian パッケージと実行用モジュールの一致と起動を確認。amd64、Dockerfile ビルド、Lean、Frama-C は今回未検証。
+タグ作成・公開なし。証拠はこの Mac の Git 管理外。
+
+- アーカイブ `8d78f0f8bed1d40b6e55b3503f0574c9aa5745443a68ba091d1b507af70a6b5e`
+- [実行入力](.local-work/p0/p1-c25-inputs/9cc03c4/fingerprints) `82798e00e048e69aee67ad3b90a6eb591b080f690e95755ef889dbf0ae424a1e`
+- 審査入力 `431a2770a28eb129e37cea687a20166b50ee4fec06ea984fd5414f8a1c83462f`
+- [証拠一覧](.local-work/p0/p1-c25-inputs/evidence.sha256) `737033d4cbbda912b16608e0a7f122512b5e85aa5cc26ca867e88508b8899a90`
+
 <a id="p1-signed-factors"></a>
 ## P1 符号付き数値式の宣言型と結果枝の位取り（2026-12-26 JST）
 
