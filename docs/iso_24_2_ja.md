@@ -441,8 +441,18 @@ CASE・COALESCE・NULLIF、反復をまとめた演算でも確認した。`NULL
 `CASE NULL WHEN = (NULL+NULL) THEN TRUE ELSE FALSE END` は、検索 CASE の条件
 `NULL=(NULL+NULL)` と同様、数値の宣言型を決める入力がなく `42000` になる。
 同じセレクターを共有する別の WHEN が型を与え得る場合は判定を保留した。
-先頭の引数に型なし算術式を含む COALESCE をセレクターにした場合にも、検索 CASE との診断差が残る。
 [検証範囲と未確認の経路](../HANDOFF.md#p1-arithmetic-exists)
+
+§20.7 SR1(c,d)・SR2 の展開に従って、セレクターと各 WHEN 内の COALESCE も、末尾以外の引数を
+独立した NULL 述語の入力として検査する。`CASE COALESCE(NULL+NULL,1) WHEN IS NULL THEN 1 END`
+では、後続の 1 がその述語の中の算術式に型を与えることはなく、検索 CASE と同じく `42000` になる。
+先行する WHEN が真のとき、同一の引数をまとめたとき、空入力でも同じ診断を確認した。
+末尾の引数が ELSE にしか現れない場合と区別する。
+
+§14.11 SR10～11 と §5.3.2.4 D4 により、`RETURN (NULL+NULL) AS v, COUNT(*) AS c` の v には
+c の宣言型が伝わらない。EXISTS の子に置いたときも `42000` になる。§20.7 SR5 の結果枝の組合せでは
+内側と外側の両方を確認し、どの枝からも型を決められない場合に限って型なし算術式を拒否する。
+明示した GROUP BY は GQ15 の追加対照。[回帰と診断の比較](../HANDOFF.md#p1-choice-grouping)
 
 §20.21 SR1 では、両オペランドの数値宣言が確定する二項演算の結果も比較側の NULL に文脈型を
 与える。正確数の加減算、乗算、除算の位取りと近似数の宣言をそれぞれ検査した。NULLIF の結果型は

@@ -1,3 +1,99 @@
+<a id="p1-choice-grouping"></a>
+## P1 単純 CASE の内部条件、集約列と並ぶ RETURN と EXISTS（2026-12-26 JST）
+
+`8e87718` から `codex/p1-plan-470e17a` で継続。ローカル main は `470e17a` のまま。
+最終検証対象は `1f23b264c66a00eeb6771f3d3dd24975b1f6f472`（tree `aa74d7ba63ba2fc7a77e25dca9fe85bb0216615e`）。
+**P1 は未達**。次は文書を含む作業ブランチ先端で [完了計画](docs/p1_plan_ja.md) の §20.21 SR2 を進める。
+
+### §20.7 SR1・SR2 と §19.5
+
+`64590ed`。COALESCE の末尾以外の各引数は、展開すると独立した IS NULL の入力にもなる。
+`CASE COALESCE((NULL+NULL),1) WHEN = (NULL) THEN TRUE ELSE FALSE END` は
+検索 CASE と同じく静的な `42000`。末尾の 1 も外の比較も、暗黙の述語に数値型を供給しない。
+[プランナ](src/query/plan.c)で、セレクターの型推論を打ち切る前に内部の述語を検査する。
+各 WHEN、カンマの後、NULLIF、算術式の内部、引数を圧縮した後も検査した。
+末尾引数と他の WHEN が型を与え得る場合は分けて扱った。[回帰](test/sql/query_minimum.sql)の
+`selector_choices` は拒否 672 例、520 個の先行 NULL を含む拒否 2 例と受理対照 21 例。
+
+[両版の比較](.local-work/p0/p1-c23-selector/64590ed/compare.log)で、前回の 540 例のうち
+72 例が新たに `42000` となり、受理 396 例の値も照合した。別の 3,456 例では 842 例を新たに拒否し、
+成功 2,304 例とゼロ除算 144 例を維持。長い 384 例では 132 例を新たに拒否した。
+LEFT・RIGHT の長さと内部の算術式の両方が不正な場合、[64 例](.local-work/p0/p1-c23-selector/64590ed/diag18.txt)のうち
+24 例は算術の診断が先になった。長さに直接 `COALESCE(+NULL,NULL)` を指定した場合は従来の長さの
+診断を維持した。全 64 例で SQLSTATE と DETAIL は不変。複数違反のメッセージ順は合格要件にしていない。
+[既存の 5,712 例](.local-work/p0/p1-c23-selector/64590ed/extra.log)でも 8 例のセレクターを新たに拒否した。
+
+### §14.11 SR10～11、§5.3.2.4 D4、§19.4、§20.7 SR5
+
+`1f23b26`。固定 RETURN の `(NULL+NULL) AS v, COUNT(*) AS c` で、集約列 c の宣言型は v に
+伝わらない。EXISTS でも各子の非集約列を共有前に検査する。集約関数の引数、各 MATCH の WHERE、
+明示グループのキーにも静的検査を適用した。選択式の結果に入れ子がある場合は、外側の別の枝も
+調べて型の供給元がないことを確かめてから診断する。長い選択式は圧縮前に確認する。
+`grouped_null_inputs` は通常と未選択の EXISTS、空入力、DISTINCT、COUNT、型付き NULL、
+外側の枝から数値型を得られる場合を含む。
+
+[各版の配布物の比較](.local-work/p0/p1-c17-group/1f23b26/group.log)は次の通り。両版で全行が一致。
+変更は成功から `42000` への 336 例のみ。成功のままの値・行数および到達時だけの `22012` を照合した。
+
+| 調査 | 例数 | 新規拒否のうちフラグなし | GQ15 のみ | GQ15 と実装拡張 |
+| --- | ---: | ---: | ---: | ---: |
+| EXISTS の子、集約と射影 | 1,440 | 24 | 48 | 0 |
+| RETURN と DISTINCT・整列 | 675 | 54 | 36 | 0 |
+| 明示集約・非公開キー・列順 | 840 | 24 | 72 | 24 |
+| 別の EXISTS・入れ子・長い式 | 240 | 54 | 0 | 0 |
+
+GQ15 と PGGQL_GROUP_BY_EXPRESSION は追加対照。フラグなしの全例を個別規則の合格に換算しない。
+[前候補の選択式・診断](.local-work/p0/p1-c17-group/1f23b26/compare.log)、
+[算術・宣言型・EXISTS](.local-work/p0/p1-c17-group/1f23b26/extra.log) の結果は不変。
+[終端 ORDER BY の追加対照](.local-work/p0/p1-c17-group/1f23b26/terminal.log)も各版で行順 48 例と計算式
+4 例を確認し、意図的に変えた方向・列番号 3 例を検出。§14.10 SR4・§16.17 SR5 は引き続き部分。
+
+### 次の確認点は §20.21 SR2
+
+[検査記録](.local-work/p0/p1-c17-group/1f23b26/sr2.log)。配布用両版の
+[29 式 × 3 形式 × 3 入力](.local-work/p0/p1-c17-group/positive.sql)は無フラグ。
+無符号、単項 + と − の公開列で精度・位取り・NULL 許容性を個別に照合した。単位行、2 行、空入力で一致。
+括弧が集約の構文を変えるため `+COUNT(*)` と `+(COUNT(*))` は区別する。
+
+一方、`MATCH (n:N) RETURN +(CASE WHEN TRUE THEN n.v/2 ELSE NULL END) AS v` で、
+符号なしの開放数値型の正確数成分の位取り 1000 が、符号を付けると 16383 に変わる。
+COALESCE に積を入れた例では 2000 が 16383 になる。値の位取りと宣言は区別する。
+[PG18.7](.local-work/p0/p1-c17-group/1f23b26/obs18.txt) と
+[PG19.0](.local-work/p0/p1-c17-group/1f23b26/obs19.txt) で各 80 例中 36 例に差があった。
+全例 GA04。通常の型検査用関数で複合型を表せなかったため、同じアーカイブの test/types.c に
+[観測関数](.local-work/p0/p1-c17-group/observe.c)を追加した別ビルドで確認した。合格根拠には含めない。
+`known_projection_exact_scale` と `known_exact_arithmetic_scale` の符号の扱いを照合する。
+直接の商・積、単純 CASE、検索 CASE、COALESCE、未知の位取り、NULLIF、共有・反復を分け、
+実際の一次式と符号を付けた親を検査する。未確定の文脈型と表現範囲は独立に扱う。
+
+### 検証の記録
+
+[64590ed](.local-work/p0/p1-c23-selector/64590ed/integrity.log) と
+[1f23b26](.local-work/p0/p1-c17-group/1f23b26/integrity.log) を個別に、各候補の同じアーカイブで検証。
+Git の 702 ファイルとモード、補正済み ISO 索引、実行用・審査用指紋を照合。静的検査 48 件。
+Linux arm64、UTF-8、GC04・GG01。各構成で対象 SQL 10、単独 TAP 10、全 SQL 48、分離 23、
+全 TAP 6 ファイル 248 件、構成別の Unicode 試験が通過。skip・TODO なし。
+各版のログから規則台帳 3,651 行を再計算。
+[最初の 5 規則](.local-work/p0/p1-c23-selector/64590ed/bookworm/delta.json) と
+[次の 5 規則](.local-work/p0/p1-c17-group/1f23b26/bookworm/delta.json)は試験参照と根拠のみ変更。
+適用範囲と判定は不変。
+
+| PG18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（拡張に ICU を静的リンク）・Unicode 同期 | 1,200 / 1,325 | 125 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,196 / 1,325 | 125 | 4 | 6 / 12 |
+
+[部分 125 件](.local-work/p0/p1-c17-group/1f23b26/open.csv)は個別 123 件と包括要件 2 件。
+§24.2 の前提はモデルで合格 299・部分 57、意味論で合格 1,190・部分 123。`conformance_percent=null`。
+[最終候補の入力指紋](.local-work/p0/p1-c17-group/1f23b26/fingerprints)は実行用
+`d57a9721a18da57296c0f8e9527bfc4372e5375428098229ef0b6cae4f9cbf52`、
+審査用 `b9ca14a617fbbb51cd98d9c6dee22d8d9c71598e4141117165c9e87410db5a6e`。
+両版で Debian パッケージと実行用ファイルを照合し起動を確認。amd64、Dockerfile のビルド、
+P2 Lean、P3 Frama-C は未検証。タグ作成・公開なし。証拠一覧はこの Mac の Git 管理外にある。
+
+- [64590ed](.local-work/p0/p1-c23-selector/evidence.sha256) `84f7ca0f22be870f65dd2c267c8a6e96d8fe3a22401cd469b8a2be722cc3c5a7`
+- [1f23b26](.local-work/p0/p1-c17-group/evidence.sha256) `3d84b87c141fa38bc517ce71ab60b7d87a252dbb016d4a804b6eef9e3cee4bac`
+
 <a id="p1-arithmetic-exists"></a>
 ## P1 数値演算の結果型、EXISTS と単純 CASE の静的検査（2026-12-26 JST）
 
