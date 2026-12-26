@@ -1,3 +1,96 @@
+<a id="p1-numeric-case-inputs"></a>
+## P1　数値 CASE の比較と開放値の算術（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `f96929d` から継続。ローカル main は `470e17a`。
+最終候補は `bd4dae8925f86d19ad24b56a8193872561abfdac`（tree `97d62f6aee454f6b9fa3fcdf14a724d373492369`）。
+**P1 は未達**。文書を含む作業ブランチの先端から [完了計画](docs/p1_plan_ja.md)を参照。
+[`048ec7e` 時点の候補から変わった必須規則の判定](.local-work/p0/p1-numeric-case-inputs/bd4dae8/compare.log)は
+既に `870acb1` で確認した §14.11 GR4 のみ。今回の新規合格は 0 件。例数は各版ごとで、重なる標本は合算しない。
+
+### C19　終端 ORDER BY の再検証
+
+- [§14.10 SR4 と §16.17 SR5](HANDOFF.md#p1-terminal-key-orders)に従い、同じ列を逆方向に指定しても
+  先の方向は変えない。省略時はそのキーだけ ASC。`MATCH (z)-[a]->()` の後に
+  `ORDER BY z DESC,z ASC,a` を指定すると、
+  `RETURN *` は a,z に展開し、列番号 2,2,1、NODE・NODE・EDGE。
+  `RETURN z,a` は 1,1,2、`RETURN z AS a,a AS z` は 2,2,1、EDGE・EDGE・NODE。
+- [通常・DISTINCT・空入力 104 例と末尾 12 例、方向違い 6 例](.local-work/p0/p1-numeric-case-inputs/bd4dae8/check-tail.log)、
+  [名前付き MATCH の 576 例](.local-work/p0/p1-numeric-case-inputs/bd4dae8/layout.log)で
+  列番号・方向・宣言型・行順を再検査。匿名 MATCH の 192 例でも、方向違いと列違いを各 576 例検出した。
+  物理整列で省かれたキー固有の処理位置と、非 DISTINCT 相関の外側の固定名に関する §4.8.1 との整合は未確定。
+- [相関の追加調査](.local-work/p0/p1-numeric-case-inputs/bd4dae8/fixed.log)では、[各版 180 例](.local-work/p0/p1-numeric-case-inputs/fixed62.sql)の結果が一致。
+  フラグなしの 78 例は受理 48、固定名と公開名の衝突 24、星印展開後に未定義の v を参照した 6。
+  後二者は 42000。GA07・GQ16 の対照 102 例は受理 6、42000 が 72、0A000 が 24。
+  例えば子の `MATCH (p)-[a]->(z)` の p が外側の固定名で `ORDER BY p DESC,p ASC,a` の場合、
+  通常の `RETURN *` は 0A000 で、`RETURN p AS v,a` は受理。DISTINCT ではどちらも 42000。
+  §14.10 SR4(c) の補助列の構成と §4.8.1 の実行時の名前の排他性を分けて調べる。
+  この調査は参照名・診断・親の行数・EXISTS が真の件数を観測し、キーの型までは検査していない。
+
+### C25・C27　§20.7 SR5、§21.2 SR67(a)、§22.13 SR2、§22.19 SR4
+
+- `bd4dae8` の [プランナ](src/query/plan.c)では、別の結果枝から数値型を確定できるとき、
+  NULL だけを入力に取る演算も含めた CASE 全体の宣言から外側の比較 NULL の型を決める。
+  `NULL=(CASE WHEN TRUE THEN NULL/NULL ELSE 1 END)` の比較側は尺度 1000、
+  商二つの積なら 2000 の NULL 許容正確数。別の枝が 1e0 なら FLOAT64。
+  NULLIF の比較側や単純 CASE のセレクターは結果枝に含めない。
+- [回帰](test/sql/query_minimum.sql)の `numeric_choice_context` と
+  `property_arithmetic_choices` の新しい検査はいずれも中間候補 `ee781df` で失敗し、最終候補で通過。
+  [修正前](.local-work/p0/p1-open-null-arithmetic/ee781df/case.log)と
+  [修正後](.local-work/p0/p1-numeric-case-inputs/bd4dae8/case.log)を照合し、
+  二組の各 1,080 例で比較側の宣言欠落が 540 例と 756 例から各 0 例になった。
+  公開型、行数、機能フラグは不変。後者のうち 108 例は数値の入力が確定せず 42000 で、受理例に含めない。
+  比較の文脈から内部の算術入力の型を逆算する条件、実行時に演算を置き換える場合は未判定。
+
+### C23・C30　開放値と NULL の算術
+
+- `ee781df` で [解析](src/query/parse.c)とプランナが NULL だけの入力を区別する処理を共有。
+  独立した開放値がある `COALESCE(n.x/NULL,NULL)` は GV65、
+  `COALESCE(n.x,n.x/NULL)` は動的な宣言が異なるため GV67 も報告する。
+  `bd4dae8` は数値 CASE を演算の入力にする場合も修正。これらの任意機能を必須規則の合格に加えない。
+- `open_null_arithmetic` は固定の長い積についても、最後の除算で正確数の尺度が 1000 に戻り、
+  その後 1.0 を掛けると 1001、尺度不明のプロパティなら 16383 になることを確認。
+  [両版での再検証](.local-work/p0/p1-numeric-case-inputs/bd4dae8/open.log)では
+  商の 70 例中 36 例の宣言を修正。境界の 210 例中 22 例は上限 54000 で除外。
+  先に観測した GV67 の差は内側 432 例・外側 270 例とも解消。
+- [追加調査](.local-work/p0/p1-numeric-case-inputs/bd4dae8/explore.log)で COALESCE と検索 CASE の
+  270 組と入れ子の対照 540 例は公開型・比較側・行数が一致。
+  別に [開放値の 126 例](.local-work/p0/p1-numeric-case-inputs/nested62.sql)では、
+  `COALESCE(n.x,CASE WHEN TRUE THEN -NULL ELSE 1 END)` のように数値 CASE を直接渡すと
+  二引数の gql.flag が GV67 を返さない。独立した型を持つ対照 108 例で、内側 66 例と外側 39 例に
+  宣言に基づく予想との差が残る。両候補で同じ。二組は重複する。単独の型なし入力 18 例の解釈は保留。
+  [明示 CAST と ABS の 9 例](.local-work/p0/p1-numeric-case-inputs/bd4dae8/extra-check.log)も未判定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-numeric-case-inputs/bd4dae8/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+ホストの空き容量が少なかったため、両候補とも[検証用コンテナの設定](.local-work/p0/p1-open-null-arithmetic/ee781df/tmpfs.diff)を変更した。
+`/tmp` に tmpfs を使い、メモリ上限を 4g から 12g に引き上げた。製品の設定に変更はない。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`ee781df` との差](.local-work/p0/p1-numeric-case-inputs/bd4dae8/bookworm/delta.json)は
+§20.7 SR5・§21.2 SR67・§22.13 SR2・§22.19 SR4 の根拠と試験参照のみ。
+[中間候補の照合](.local-work/p0/p1-open-null-arithmetic/ee781df/integrity.log)でも
+[3 規則の根拠と試験参照](.local-work/p0/p1-open-null-arithmetic/ee781df/bookworm/delta.json)だけが変わった。
+[追加試験 59 本](.local-work/p0/p1-numeric-case-inputs/bd4dae8/verify-aux.log)のログと配布物の指紋も照合。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-numeric-case-inputs/bd4dae8/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-numeric-case-inputs/bd4dae8/routes.log)は
+標本 95、明示指定 27、要審査 685。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-numeric-case-inputs/bd4dae8/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `41958708efd5c8cb7d1c0c427a362031650d0b96780ad3e3e814bce488854663`
+- 実行入力 `7164405a3beb1df00913df8ba1158ce912f64c3acb7029a8dbae6fd8f77fb20a`
+- 台帳入力 `782203d3c54007cd4f941101d5a8a015a860d629cc6fa271d2b1e6fa64f02a72`
+- [証拠一覧](.local-work/p0/p1-numeric-case-inputs/evidence.sha256) `5e047af0bf0881cb349a096f48f33c98057dc630a31e6b850f09f36da3e8a19c`
+
+
 <a id="p1-terminal-key-orders"></a>
 ## P1 終端の両別名と正確数の比較（2026-12-26 JST）
 
