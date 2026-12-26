@@ -1,3 +1,69 @@
+<a id="p1-return-alias-input"></a>
+## P1　RETURN の別名と識別子への入力継承（2026-12-26 JST）
+
+`codex/p1-plan-470e17a` の `8b47d55` から継続。ローカル main は `470e17a`。
+検証候補は `19af3149b428b1f80adba008790336cea55a1a67`（tree `2589dfc9f38c0fe8eb3c57bd609b031c84470605`）。
+**P1 は未達**。今回の新規合格は 0 件。次の調査は[完了計画](docs/p1_plan_ja.md)を参照。
+
+### C5・C19　§14.11 SR6・8～10 と §4.8.1 D3・D4
+
+- 単独の束縛変数には同名の別名が付き、星印は入力表の列だけを名前順に展開する。
+  正規名は識別子から、列の宣言型は式から決まる。非グループ項目の別名とその識別子は、
+  各項目の宣言時のレコードと表を順に継承する。先行する結果列の名前は入力を変更しない。
+- [回帰](test/sql/query_minimum.sql)と[型検査](test/types.c)の `return_inheritance` は
+  量指定子の省略・ALL・DISTINCT と 6 種の射影、MATCH・OPTIONAL MATCH を組み合わせた 36 例。
+  星印の展開前後、明示した識別子の範囲、暗黙別名、固定レコードと局所表、評価時の単位表を照合する。
+  `z AS a, a AS z` はノードと辺、`p AS z, z AS a` は固定ノードと NULL を許す局所ノードの
+  取り違えを検出する。対象の入力継承に不一致は見つからず、回帰と台帳、説明を更新した。
+- [各版の追加試験](.local-work/p0/p1-return-alias-input/19af314/aliases.log)は、空入力や限定識別子など各 720 例。
+  成功 432（機能報告なし 84、あり 348）。重複名 144 は両形式の
+  `gql.flag` と `gql.request` が 42000。固定名 p との衝突 144 は要求の実行でのみ 42000。
+  この差の適否は保留した。別の[公開列の試験](.local-work/p0/p1-return-alias-input/public66.sql)は各 96 例。
+  参照型の列順と行数、括弧付き変数の別名必須、引用符を外すと重複する名前を検査した。
+- [入力の標本](test/conformance/site-defaults.csv)を 131→132 と 132→706 に追加。
+  132→706 の出力は、識別子そのものの出力を公開列から推定できないため要審査。
+  Cor.1 の SR10(a) によるグループ項目・集約項目の入力はこの標本の範囲外。
+  §4.8.1 D3・D4、§14.10 SR4、§16.17 SR5 は部分のまま。次は §21.3 の識別子の綴りと正規名を調べる。
+
+### 検証後の整理
+
+[終了処理](.local-work/p0/p1-return-alias-input/finish.sh)で指紋を照合してから、
+Git と一致した展開先 702 ファイルとアーカイブ・パッケージ 9 点（合計 398.4 MiB）を削除した。
+[削除記録](.local-work/p0/p1-return-alias-input/19af314/cleanup.json)と照合用スクリプト、
+ログ、台帳は保存した。事前試行で作成したアーカイブとモジュールも削除済み。
+終了処理の再実行は保存資料だけを照合する。今後も候補ごとに新しい検証先で再ビルドし、照合後に整理する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-return-alias-input/19af314/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、配布モジュールを照合。
+前回の[検証用コンテナの設定](.local-work/p0/p1-open-null-arithmetic/ee781df/tmpfs.diff)を継続し、
+`/tmp` に tmpfs を使い、メモリ上限を 12g にした。製品の設定に変更はない。
+PG19 の ICU ビルドで依存ファイルの時刻に 9.5 ms のずれが出た。
+[両版の静的ライブラリ 3 点とライセンス](.local-work/p0/p1-return-alias-input/19af314/icu66.log)は
+それぞれ今回のログと `7f66872` の記録の SHA-256 に一致した。
+静的検査 48 件。各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件、
+構成別 Unicode 試験が通過。skip・TODO なし。各版のログから規則台帳 3,651 行を再計算。
+[`7f66872` との差](.local-work/p0/p1-return-alias-input/19af314/bookworm/delta.json)は
+§4.8.1 D3・D4 の判定根拠のみ。
+[配布物での追加試験 各 87 本](.local-work/p0/p1-return-alias-input/19af314/verify-aux.log)のログと配布物の指紋も照合。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-return-alias-input/19af314/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-return-alias-input/19af314/routes.log)は
+標本 102、明示指定 27、要審査 678。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-return-alias-input/19af314/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+- ソースアーカイブ `592bc7f1825b57786b77fe3913510020ddb6ed26af37870558946327754cc1b6`
+- 実行入力 `f49562ab8f3e55f4b197e3c1e4e90c364d3fd8fe24628f9c15fb4fd72c10b13c`
+- 台帳入力 `a5731137edd7072c1bc37d6544efa6f7957df911910342061f43e9a1fc4468a7`
+- [証拠一覧](.local-work/p0/p1-return-alias-input/evidence.sha256) `10d9efabc33395fef7a685008255c7b891cb2fb0167e02cc271d32531a3980a6`
+
 <a id="p1-sort-inheritance-rebuild"></a>
 ## P1　ORDER BY・RETURN の入力継承と中断後の再検証（2026-12-26 JST）
 
