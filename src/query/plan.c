@@ -7624,6 +7624,13 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	}
 	if (expr->kind == GQL_SCALAR_IS_TEST)
 	{
+		/* §§19.5, 20.9 SR 8 c) and 21.2 SR 67. A null test
+		 * supplies no type for the argument of an extremum. A truth
+		 * test requires the same Boolean type as the NULL default. */
+		GqlScalarExpr *arg = untyped_extremum_argument(expr->left);
+
+		if (arg)
+			arg->default_null_type = true;
 		check_contextless_arithmetic(expr);
 		return;
 	}
@@ -7726,6 +7733,15 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 			if (literal)
 				literal->comparison_null_type = gql_null_static_type();
 			return;
+		}
+		/* §§20.9 SR 8 c) and 21.2 SR 67. A Boolean peer and the
+		 * contextless default give the same nullable Boolean. Other
+		 * families can differ in precision, scale or length. */
+		if (left_arg || right_arg)
+		{
+			type = comparison_context_type(bindings, left_arg ? expr->right : expr->left);
+			if (type && type->family == GQL_TYPED_BOOL)
+				(left_arg ? left_arg : right_arg)->default_null_type = true;
 		}
 	}
 	if (literal)

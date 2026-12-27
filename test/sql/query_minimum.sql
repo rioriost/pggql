@@ -6807,6 +6807,143 @@ BEGIN
     END LOOP;
 END $extremum_null_comparisons$;
 
+-- §§19.5, 20.9 SR 6 and 8 c), 20.20 SR 3 and 21.2 SR 67.
+-- IS NULL gives no context. A truth test needs a Boolean. Both
+-- must resolve the untyped operand before exposing the predicate.
+DO $extremum_null_tests$
+DECLARE
+    input record;
+    fn text;
+    arg text;
+    item record;
+    q text;
+    n int := 0;
+BEGIN
+    FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
+            ('MATCH (:SliceEmpty) ',0),('OPTIONAL MATCH (:SliceEmpty) ',1)) AS f(prefix,rows) LOOP
+        FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+            FOREACH arg IN ARRAY ARRAY['NULL','(NULL)','COALESCE(NULL,NULL)','NULLIF(NULL,1)'] LOOP
+                FOR item IN SELECT * FROM (VALUES
+                    ('# IS NULL',true),('# IS NOT NULL',false),
+                    ('# IS TRUE',false),('# IS NOT TRUE',true),
+                    ('# IS FALSE',false),('# IS NOT FALSE',true),
+                    ('# IS UNKNOWN',true),('# IS NOT UNKNOWN',false),
+                    ('CASE WHEN # IS NULL THEN TRUE ELSE FALSE END',true),
+                    ('CASE WHEN # IS NOT NULL THEN TRUE ELSE FALSE END',false),
+                    ('CASE # WHEN IS NULL THEN TRUE ELSE FALSE END',true)
+                ) t(body,answer) LOOP
+                    q := input.prefix||'RETURN '||replace(item.body,'#',fn||'('||arg||')')||' AS v';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    ASSERT pg_temp.numeric_comparison('ctx25',q,'DEFAULT EXTREMUM',1),q;
+                    ASSERT (SELECT count(*)=input.rows AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM item.answer)=input.rows
+                            FROM gql.request(q) t(v boolean)),q;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=352,n;
+END $extremum_null_tests$;
+
+-- §20.9 SR 8 c). An explicit Boolean peer and the default
+-- declaration agree, including for a typed UNKNOWN on either side.
+DO $extremum_boolean_peers$
+DECLARE
+    input record;
+    fn text;
+    arg text;
+    peer text;
+    op text;
+    rev boolean;
+    agg text;
+    q text;
+    n int := 0;
+BEGIN
+    FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
+            ('MATCH (:SliceEmpty) ',0),('OPTIONAL MATCH (:SliceEmpty) ',1)) AS f(prefix,rows) LOOP
+        FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+            FOREACH arg IN ARRAY ARRAY['NULL','(NULL)','COALESCE(NULL,NULL)','NULLIF(NULL,1)'] LOOP
+                agg := fn||'('||arg||')';
+                FOREACH peer IN ARRAY ARRAY['TRUE','FALSE','UNKNOWN','NOT FALSE'] LOOP
+                    FOREACH op IN ARRAY ARRAY['=','<>','<','>='] LOOP
+                        FOREACH rev IN ARRAY ARRAY[false,true] LOOP
+                            q := input.prefix||'RETURN '||CASE WHEN rev THEN '('||peer||')'||op||agg
+                                 ELSE agg||op||'('||peer||')' END||' AS v';
+                            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                            ASSERT pg_temp.numeric_comparison('ctx25',q,'DEFAULT EXTREMUM',
+                                CASE WHEN peer='UNKNOWN' THEN 2 ELSE 1 END),q;
+                            ASSERT (SELECT count(*)=input.rows AND count(v)=0
+                                    FROM gql.request(q) t(v boolean)),q;
+                            n := n+1;
+                        END LOOP;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=1024,n;
+END $extremum_boolean_peers$;
+
+CREATE FUNCTION pg_temp.extremum_sort_key(text,text,text,boolean,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_input_sort_key' LANGUAGE C STRICT;
+DO $nested_extremum_tests$
+DECLARE
+    input record;
+    key_test record;
+    result_test record;
+    fn text;
+    arg text;
+    reduction text;
+    child text;
+    q text;
+    nested boolean;
+    n int := 0;
+BEGIN
+    FOR input IN SELECT * FROM (VALUES
+            ('MATCH (:SliceRow)',2),
+            ('MATCH (:SliceEmpty)',0),
+            ('OPTIONAL MATCH (:SliceEmpty)',1)
+    ) t(prefix,nrows) LOOP
+        FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+            FOREACH arg IN ARRAY ARRAY['NULL','(NULL)','COALESCE(NULL,NULL)','NULLIF(NULL,1)'] LOOP
+                reduction := fn||'('||arg||')';
+                FOR key_test IN SELECT * FROM (VALUES
+                        ('#',true),('# IS NULL',false),('# IS UNKNOWN',false)
+                ) t(body,nullable) LOOP
+                    FOR result_test IN SELECT * FROM (VALUES
+                            ('# IS NULL',true),('# IS NOT UNKNOWN',false),
+                            ('CASE WHEN # IS NOT NULL THEN TRUE ELSE FALSE END',false),
+                            ('CASE WHEN # IS UNKNOWN THEN TRUE ELSE FALSE END',true)
+                    ) t(body,answer) LOOP
+                        child := input.prefix||' ORDER BY '||replace(key_test.body,'#',reduction)
+                                 ||' RETURN '||replace(result_test.body,'#',reduction)||' AS v';
+                        FOREACH nested IN ARRAY ARRAY[false,true] LOOP
+                            q := CASE WHEN nested THEN 'RETURN EXISTS { '||child||' } AS hit'
+                                      ELSE child END;
+                            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                               AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                            ASSERT pg_temp.extremum_sort_key('ctx25',q,'BOOLEAN DATA',
+                                                             key_test.nullable,'DEFAULT EXTREMUM'),q;
+                            ASSERT pg_temp.numeric_comparison('ctx25',q,'DEFAULT EXTREMUM',1),q;
+                            IF nested THEN
+                                ASSERT (SELECT count(*)=1 AND bool_and(hit IS NOT DISTINCT FROM (input.nrows>0))
+                                        FROM gql.request(q) t(hit boolean)),q;
+                            ELSE
+                                ASSERT (SELECT count(*)=input.nrows AND count(*) FILTER
+                                        (WHERE v IS NOT DISTINCT FROM result_test.answer)=input.nrows
+                                        FROM gql.request(q) t(v boolean)),q;
+                            END IF;
+                            n := n+1;
+                        END LOOP;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=576,n;
+END $nested_extremum_tests$;
+DROP FUNCTION pg_temp.extremum_sort_key(text,text,text,boolean,text);
+
 -- §§20.7, 20.21 and 21.2 SR 67. A NULL-only result arm does
 -- not erase the declaration supplied by the other arm. Test that
 -- declaration separately from the value and the SQL result carrier.

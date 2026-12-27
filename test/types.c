@@ -14406,13 +14406,28 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 	}
 	else
 		comparison = ((const GqlExpr *) linitial(query->projections))->compound;
-	if (comparison && comparison->kind == GQL_SCALAR_IS_TEST)
+	if (comparison && !strcmp(expected, "DEFAULT EXTREMUM") &&
+		(comparison->kind == GQL_SCALAR_CASE || comparison->kind == GQL_SCALAR_IS_TEST))
+	{
+		/* Inspect the operand and the reduction before the predicate
+		 * replaces their nullable declaration with a Boolean result. */
+		const GqlScalarExpr *test = comparison->kind == GQL_SCALAR_CASE ? comparison->left : comparison;
+
+		VERIFY(test && test->kind == GQL_SCALAR_IS_TEST);
+		check_default_extremum(test->left);
+		checked_result_field(query, "v", GQL_TYPED_BOOL, false, -1);
+		checked = 1;
+	}
+	else if (comparison && comparison->kind == GQL_SCALAR_IS_TEST)
 		checked = check_nested_nullifs(comparison->left, expected);
 	else if (comparison && comparison->kind == GQL_SCALAR_SIMPLE_CASE)
 	{
 		const GqlScalarExpr *arm = comparison->right;
 
 		checked = check_comparison_null_operand(comparison->left, NULL, expected);
+		if (!strcmp(expected, "DEFAULT EXTREMUM") && arm && arm->left &&
+			arm->left->kind == GQL_SCALAR_IS_TEST)
+			checked_result_field(query, "v", GQL_TYPED_BOOL, false, -1);
 		for (;;)
 		{
 			VERIFY(arm && arm->kind == GQL_SCALAR_CASE);
@@ -14513,6 +14528,9 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 		else
 			VERIFY(gql_type_precedence(operand, type) == 0);
 	}
+	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_IS_TEST &&
+		!strcmp(operand_type, "DEFAULT EXTREMUM"))
+		check_default_extremum(expr->compound->left);
 	if (expr->kind == GQL_EXPR_COMPOUND && expr->compound->kind == GQL_SCALAR_COMPARE)
 	{
 		VERIFY(check_comparison_null_operand(expr->compound->left, NULL, operand_type) ==

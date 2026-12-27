@@ -694,11 +694,20 @@ RETURN と WHERE の比較、単純 CASE の `WHEN`、単位表からの RETURN 
 異なる型の競合や、入れ子の各出現にどこまで型を伝えるかは部分判定を維持する。
 
 §20.9 SR6・SR8(c) では MIN・MAX の結果が引数の宣言型を引き継ぐ。
+§19.5 の `MIN(NULL) IS NULL` は引数に型を指定しない。§21.2 SR67(b) により、
+受理した無型の NULL には ID085 の NULL 許容 BOOL を使う。一方、`MAX(NULL) IS UNKNOWN`
+の真理値判定では §20.20 SR3 が BOOL を要求する。どちらも引数と極値は NULL 許容 BOOL で、
+外側の判定は NULL を許容しない。[回帰](../test/sql/query_minimum.sql)の `extremum_null_tests`
+では、検索 CASE と単純 CASE の判定、括弧、COALESCE と NULLIF の結果も照合した。
 `NULL = MIN(NULL)` では §22.14 の順序可能性だけから具体的な型は決まらない。
 両辺に型の根拠がなく、引数と集約結果、比較する NULL はすべて NULL 許容 BOOL となる。
 単純 CASE のセレクターや比較 WHEN に極値がある場合は全比較を調べてから決める。
 入力 ORDER BY でも、キーの BOOL と、極値の引数・結果の宣言型を別々に確認した。
-具体的な比較相手から集約の引数まで型を伝える範囲、符号や文字列制約の扱いは部分判定とした。
+§5.3.2.4 に従い、外側の比較と引数の型制約を同時に考慮する。
+単独の比較で相手の宣言が BOOL と確定する場合も、NULL 許容化した型と ID085 の既定型が一致する。
+`extremum_boolean_peers` は TRUE・FALSE・UNKNOWN と NOT の両向きの比較を、
+`nested_extremum_tests` は途中の整列と EXISTS 内外の NULL 述語・真理値判定を照合する。
+比較相手の精度・尺度や長さを集約の引数まで伝える範囲、符号や文字列制約は部分判定とした。
 
 §20.7 SR2 と Cor.1 に従い、別々の `WHEN` とカンマ区切りの各比較をすべて調べる。
 比較相手から得た BOOL、STRING または数値の宣言が NULL 許容化したときに一致すれば、
