@@ -6405,6 +6405,7 @@ typedef enum GqlUnionUse
 	GQL_UNION_PREDICATE,
 	GQL_UNION_CLOSED_FRAME,
 	GQL_UNION_PROJECTED_FRAME,
+	GQL_UNION_INTERMEDIATE_FRAME,
 	GQL_UNION_FRAME
 } GqlUnionUse;
 
@@ -6422,7 +6423,8 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 	bool		recursive;
 	bool		predicate = use == GQL_UNION_PREDICATE;
 	bool		closed_frame = use == GQL_UNION_CLOSED_FRAME;
-	bool		projected_frame = use == GQL_UNION_PROJECTED_FRAME;
+	bool		intermediate = use == GQL_UNION_INTERMEDIATE_FRAME;
+	bool		projected_frame = intermediate || use == GQL_UNION_PROJECTED_FRAME;
 	bool		scalar_frame = closed_frame || projected_frame;
 	bool		framed_member = false;
 	bool		null_result = false;
@@ -6470,10 +6472,11 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 			return;
 		/* Resolve an inner choice before the outer result consumes it.
 		 * Each static partition is local to that CASE or COALESCE. */
-		if (projected_frame && is_choice(arm))
+		if (projected_frame && is_choice(arm) &&
+			(intermediate || (input->kind != GQL_SCALAR_COALESCE && arm->kind != GQL_SCALAR_COALESCE)))
 		{
 			if (scalar_is_open_value(arm))
-				resolve_union_operand(arm, GQL_UNION_PROJECTED_FRAME);
+				resolve_union_operand(arm, intermediate ? GQL_UNION_INTERMEDIATE_FRAME : GQL_UNION_PROJECTED_FRAME);
 			else if (scalar_is_framed_string(arm))
 				resolve_union_operand(arm, GQL_UNION_CLOSED_FRAME);
 			nested = arm->kind == GQL_SCALAR_SIMPLE_CASE ? arm->right : arm;
@@ -6482,10 +6485,11 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 		{
 			if (closed_frame)
 				return;
-			/* An open numeric expression carries the selected exact or
-			 * approximate value even when a sibling is not numeric. */
+			/* Keep computed numbers tagged when another statement
+			 * consumes this column. The terminal SQL adapter still
+			 * checks its own result contract. */
 			if (projected_frame && ((nested && nested->union_result) ||
-									scalar_is_arithmetic(arm) || arm->kind == GQL_SCALAR_NUMERIC_FUNC ||
+									(intermediate && (scalar_is_arithmetic(arm) || arm->kind == GQL_SCALAR_NUMERIC_FUNC)) ||
 									arm->kind == GQL_SCALAR_PROPERTY ||
 									(arm->kind == GQL_SCALAR_REFERENCE && arm->reference->kind == GQL_EXPR_PROPERTY)))
 				framed_member = true;
@@ -10981,6 +10985,8 @@ resolve_result_expr(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 	if (use == GQL_USE_PROJECTION && !query->exists_depth &&
 		expr->kind == GQL_EXPR_COMPOUND && !expr->scalar_program && !expr->wide_result_sql)
 	{
+		GqlUnionUse frame_use = expr->frame_projection ? GQL_UNION_INTERMEDIATE_FRAME : GQL_UNION_PROJECTED_FRAME;
+
 		if (needs_choice_frame(query, expr))
 			resolve_strict_choice(expr->compound, NUMERICOID, expr);
 		if (expr->type == JSONBOID)
@@ -10991,18 +10997,19 @@ resolve_result_expr(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 			/* Retain each dynamic member's tag and combine the static
 			 * partitions within the carrier already chosen for this CASE. */
 			if (expr->compound->open_value && expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
-				resolve_union_operand(expr->compound, GQL_UNION_PROJECTED_FRAME);
+				resolve_union_operand(expr->compound, frame_use);
 			else if (scalar_is_framed_string(expr->compound))
 				resolve_union_operand(expr->compound, GQL_UNION_CLOSED_FRAME);
 			expr->map_property = scalar_projection_is_open(expr->compound);
 		}
-		else if (expr->compound->kind == GQL_SCALAR_COALESCE && expr->compound->open_value)
+		else if (expr->compound->kind == GQL_SCALAR_COALESCE && expr->compound->open_value &&
+				 (expr->frame_projection || expr->compound->continues_conditional))
 		{
 			/* Preserve recursive suffix conversion while allowing an
 			 * already framed projection to retain its dynamic members. */
 			if (expr->type == gql_type_oid("property_scalar") &&
 				expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
-				resolve_union_operand(expr->compound, GQL_UNION_PROJECTED_FRAME);
+				resolve_union_operand(expr->compound, frame_use);
 			if (expr->compound->continues_conditional)
 				resolve_union_operand(expr->compound, GQL_UNION_FRAME);
 		}
