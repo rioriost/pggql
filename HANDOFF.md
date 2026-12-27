@@ -1,3 +1,86 @@
+<a id="p1-int78"></a>
+## P1　整数に変換したプロパティの宣言尺度と集約（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `1cb74d3` から継続。ローカル main は `470e17a`。
+検証候補は `7514c5985630df4eb08d480ece673ddeeb81cd2f`（tree `ecc6895fe5834f2fcffe9009cdf1c1e511734393`）。**P1 は未達**。新規合格は 0 件。
+[完了計画](docs/p1_plan_ja.md)を更新した。タグ作成・公開は行っていない。
+
+### C13・C25　§4.16.5.1 D8～9 と §20.21 SR2
+
+[規格原文](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合した。
+§18.9 SR35 と[実装の選択](docs/phase_2_features_ja.md)に従い、INT の正規名は INT32。
+§20.8 SR6 の CAST 結果はここでは NULL 許容の正確数で、INT と INT64 はともに基数 2、尺度 0、
+精度は符号を除く 31 と 63。§20.21 SR2 の単項符号、§20.22 SR4 の ABS、
+§20.9 SR8(c) の MIN・MAX、§9.2 SR12 の NEXT でもこの宣言を保つ。
+
+[パーサー](src/query/parse.c)が CAST を属性参照にまとめたとき、[射影の型決定](src/query/plan.c)
+で整数の対象型を拾えず、尺度が未確定の正確数になっていた。属性や入力列を調べる前に対象型を反映した。
+[列定義の回帰](test/types.c)は直接式、空入力、NEXT の入力列と結果列を検査し、INT16 も対照にした。
+旧プランナと新しい試験を組み合わせると[失敗](.local-work/p0/p1-int78/neg78/sites73.log)し、
+[修正後](.local-work/p0/p1-int78/staged78/sites73.log)は通過した。
+PG18.7 の観測用ビルドで [修正前](.local-work/p0/p1-int78/obs78/cast78.log)と
+[修正後](.local-work/p0/p1-int78/staged78/cast78.log) の 1,008 件を比較した。
+未確定の 54 件が INT32 の 36 件、INT64 の 18 件に確定し、直接式と NEXT の単一数値型の差は 18 件から 0 件になった。
+[開放・閉鎖の別試験](.local-work/p0/p1-int78/staged78/paths78.log)では 840 件中 128 件の宣言を修正し、
+対象の 280 件を確認した。これらの事前観測は配布物の合格件数に加えていない。
+
+### §20.9 SR8　集約前の変換
+
+[変換前の SQL](.local-work/p0/p1-int78/trace78/print78.log)では、未変換の属性を受け取る
+MIN・MAX が文字列の整数変換を経ずに 42804 を返していた。
+[修正後の SQL](.local-work/p0/p1-int78/staged78/print78.log)は、要求のフィルター通過後に
+直接式と同じ変換を行う。[回帰](test/sql/query_type_resolution.sql)で文字列、変換不能な文字列 22018、
+真偽値 22G03、範囲外 22003 を照合した。[配布モジュールでの追加検査](.local-work/p0/p1-int78/7514c59/integer-casts.log)では
+各版で値 256 件と範囲外 136 件を確認した。2^53+1、整数の上下限、負号と ABS、欠落属性、空入力を含む。
+さらに文字列などの直接式と NEXT の 120 組で[旧版の差](.local-work/p0/p1-peer78/peer78/text78.diff) 12 件が解消した。
+
+GA05 などの任意機能を含む対照から、必須の数値式全体の適合は確定できない。
+遅延した型の解決、SQL の表現範囲を超える尺度、集約の全経路は未確定。
+§4.16.5.1 D8・D9、§20.21 SR2、§20.9 SR8 の部分判定を維持した。
+次の §20.9 SR8(d)・ID095・ID096 の[予備測定](.local-work/p0/p1-sum79/check.log)は両版の配布物で実施した。
+SUM・AVG の単位表、静的な正確数、空入力など 288 組で値と実体の尺度を調べた。
+開放属性の 320 組は GROUP BY () の有無を分けて値・診断を比較した。
+直接式と NEXT に差はなかったが、1.5 を整数に変換する場合の 22023 は規格上の妥当性を確定していない。
+規則台帳には加算せず、次は集約結果の宣言精度・尺度も比較する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-int78/7514c59/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-int78/7514c59/icu78.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-int78/7514c59/verify-aux.log)を
+各版 123 本照合した。[診断位置](.local-work/p0/p1-int78/7514c59/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `d4d9fb7` との差](.local-work/p0/p1-int78/7514c59/bookworm/delta.json)は
+§4.16.5.1 D8・D9、§20.21 SR2 と §20.9 SR8 の判定根拠と試験参照だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-int78/7514c59/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-int78/7514c59/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-int78/7514c59/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-int78/7514c59/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-int78/7514c59/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-int78/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 399.8 MiB を削除した。
+[削除記録](.local-work/p0/p1-int78/7514c59/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-int78/7514c59/storage.log)も通過した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-int78/storage71.sh)、[配布物の検査](.local-work/p0/p1-int78/supplement69.sh)と
+[補助監査](.local-work/p0/p1-int78/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `0726101c41dc8273bdb34dd6e411e79e32dee477e03259374ffaf418d214743f`
+- 実行入力 `54c8375f1efee670c2c445b06f84e2456a70b999e89b5af586adab6cf43642c5`
+- 台帳入力 `00f4e8a5a599acfd7f94f3f67859b13ce19ff523147d8ec87a869e9578094991`
+- [証拠一覧](.local-work/p0/p1-int78/evidence.sha256) `c66465f2ec5b7acbd6da036431177eb4da5d5d345bd5a34cc6c2fa9c8c4362bf`
+
 <a id="p1-sign77"></a>
 ## P1　CASE の丸めと NEXT 後の符号、型述語の NULL（2026-12-27 JST）
 
