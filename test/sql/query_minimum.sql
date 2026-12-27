@@ -4847,6 +4847,84 @@ BEGIN
     END LOOP;
 END $wide_choice_conversion$;
 
+-- §§20.7, 20.9 and 19.3. NULLIF and its searched CASE expansion
+-- must preserve a wide exact argument through SUM and its comparison.
+DO $nullif_sum$
+DECLARE
+    tiny constant gql.parameter[] := ARRAY[ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    saved_level constant text := current_setting('client_min_messages');
+    args gql.parameter[];
+    prefix text;
+    wanted int;
+    w text;
+    form text;
+    item record;
+    q text;
+    detail text;
+    comparisons int := 0;
+    destinations int := 0;
+    divisions int := 0;
+BEGIN
+    -- Equal operands yield a NULL eliminated by SUM.
+    PERFORM set_config('client_min_messages','error',true);
+    FOREACH w IN ARRAY ARRAY['($x*(1/2))','((1/3)'||repeat('*(1/3)',16)||')'] LOOP
+        args := CASE WHEN w LIKE '%$x%' THEN tiny ELSE ARRAY[]::gql.parameter[] END;
+        FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+            wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+            FOREACH form IN ARRAY ARRAY['','ALL '] LOOP
+                FOR item IN SELECT * FROM (VALUES
+                    ('SUM(%2$sNULLIF(%1$s,0))>0',true),
+                    ('SUM(%2$sCASE WHEN %1$s=0 THEN NULL ELSE %1$s END)>0',true),
+                    ('0<SUM(%2$sNULLIF(%1$s,0))',true),
+                    ('0<SUM(%2$sCASE WHEN %1$s=0 THEN NULL ELSE %1$s END)',true),
+                    ('SUM(%2$sNULLIF(%1$s,NULL))>0',true),
+                    ('SUM(%2$sCASE WHEN %1$s=NULL THEN NULL ELSE %1$s END)>0',true),
+                    ('SUM(%2$sNULLIF(%1$s,%1$s))>0',NULL),
+                    ('SUM(%2$sCASE WHEN %1$s=%1$s THEN NULL ELSE %1$s END)>0',NULL),
+                    ('SUM(%2$sNULLIF(%1$s,0))=%1$s',true),
+                    ('SUM(%2$sNULLIF(%1$s,0))=NULL',NULL),
+                    ('SUM(%2$sNULLIF(%1$s,0))<0',false)
+                ) t(expr,result) LOOP
+                    q := prefix||'RETURN '||format(item.expr,w,form)||' AS v';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM item.result)=wanted
+                            FROM gql.request(q,args) t(v boolean)),q;
+                    comparisons := comparisons+1;
+                END LOOP;
+
+                -- Publishing this exact value to SQL numeric still overflows.
+                q := prefix||'RETURN SUM('||form||'NULLIF('||w||',0)) AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                BEGIN
+                    ASSERT (SELECT count(*)=0 FROM gql.request(q,args) t(v numeric)),q;
+                    ASSERT wanted=0,q;
+                EXCEPTION WHEN numeric_value_out_of_range THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                    ASSERT wanted>0 AND SQLERRM='GQL exact arithmetic exceeds the supported result precision'
+                        AND detail='Status: error: data exception - numeric value out of range',q;
+                END;
+                destinations := destinations+1;
+
+                -- The second operand is evaluated when a row reaches NULLIF.
+                q := prefix||'RETURN SUM('||form||'NULLIF('||w||',1/0))>0 AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                BEGIN
+                    ASSERT (SELECT count(*)=0 FROM gql.request(q,args) t(v boolean)),q;
+                    ASSERT wanted=0,q;
+                EXCEPTION WHEN division_by_zero THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                    ASSERT wanted>0 AND detail='Status: error: data exception - division by zero',q;
+                END;
+                divisions := divisions+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM set_config('client_min_messages',saved_level,true);
+    ASSERT comparisons=132,comparisons;
+    ASSERT destinations=12,destinations;
+    ASSERT divisions=12,divisions;
+END $nullif_sum$;
+
 -- §19.3 GR 3 a). Compare the numerical values before rounding either
 -- one. At 1 the two exact neighbours below would both round to 1e0.
 DO $wide_comparison_peers$

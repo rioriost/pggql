@@ -31543,10 +31543,11 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 
 		if (unit_extremum_plain_arithmetic(value))
 			return wide_exact_arithmetic(value, &input);
-		/* A comparison or direct mixed operator can consume a wide
-		 * choice without publishing SUM as a SQL numeric. */
+		/* §20.7 SR 1 b). A direct comparison or mixed operator can
+		 * consume SUM without materializing a SQL numeric. Keep the
+		 * same wide input for NULLIF and its searched CASE expansion. */
 		return (mixed || (compare && (compare->left == expr || compare->right == expr))) &&
-			(is_choice(value) || (mixed && value->kind == GQL_SCALAR_NULLIF)) &&
+			(is_choice(value) || value->kind == GQL_SCALAR_NULLIF) &&
 			wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
 	}
 	if (is_choice(value) || value->kind == GQL_SCALAR_NULLIF)

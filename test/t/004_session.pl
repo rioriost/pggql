@@ -767,25 +767,28 @@ is($node->safe_psql('postgres', q{
         expected integer;
         calls integer;
         per_binding integer;
+        expect_null boolean;
         all_true boolean;
     BEGIN
         FOREACH label IN ARRAY ARRAY['One','Many','Empty'] LOOP
             expected := CASE label WHEN 'One' THEN 1 WHEN 'Many' THEN 2 ELSE 0 END;
-            FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+            FOREACH fn IN ARRAY ARRAY['MIN','MAX','SUM'] LOOP
                 FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
-                    FOR operand,per_binding IN SELECT * FROM (VALUES
-                        (p,16),
-                        ('COALESCE('||p||','||p||')',16),
-                        ('CASE WHEN TRUE THEN '||p||' ELSE '||p||' END',16),
-                        ('NULLIF('||p||',('||p||'-'||p||'))',48)
-                    ) AS forms(source,evaluations) LOOP
+                    FOR operand,per_binding,expect_null IN SELECT * FROM (VALUES
+                        (p,16,false),
+                        ('NULLIF('||p||',0)',16,false),
+                        ('NULLIF('||p||','||p||')',32,true),
+                        ('COALESCE('||p||','||p||')',16,false),
+                        ('CASE WHEN TRUE THEN '||p||' ELSE '||p||' END',16,false),
+                        ('NULLIF('||p||',('||p||'-'||p||'))',48,false)
+                    ) AS forms(source,evaluations,null_result) LOOP
                         DELETE FROM pg_temp.exact_calls;
                         q := 'MATCH (:'||label||') RETURN '||fn||'('||quant||operand||')>0 AS v';
                         SELECT count(*),count(v),coalesce(bool_and(v IS TRUE),true) INTO actual,nonnull,all_true
                             FROM gql.request(q) AS t(v boolean);
                         SELECT count(*) INTO calls FROM pg_temp.exact_calls;
-                        ASSERT actual=expected AND nonnull=expected AND all_true AND
-                            calls=per_binding*expected,q;
+                        ASSERT actual=expected AND calls=per_binding*expected AND
+                            (CASE WHEN expect_null THEN nonnull=0 ELSE nonnull=expected AND all_true END),q;
                     END LOOP;
                 END LOOP;
             END LOOP;
@@ -793,7 +796,7 @@ is($node->safe_psql('postgres', q{
     END $$;
     ROLLBACK;
     SELECT 'evaluations checked';
-}), 'evaluations checked', 'each unit extrema operand is evaluated once per binding');
+}), 'evaluations checked', 'each unit MIN, MAX and SUM evaluates each selected product once per binding');
 
 $node->stop;
 done_testing();
