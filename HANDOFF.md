@@ -1,3 +1,92 @@
+<a id="p1-extended139"></a>
+## P1　正確数の積と 64 ビットの尺度（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` で `04db854` から継続。ローカル main は `470e17a`。
+検証候補は `dca264d62248a65ad07884460470492b8cf988b5`（tree `c88652590936835b96f1ca9c498f4c83a82f8ad1`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[残件](.local-work/p0/p1-extended139/dca264d/open.csv)を更新した。
+
+### C25・C24　§20.21 SR1(b)・GR5 と §20.9 GR3
+
+[前候補の再現](.local-work/p0/p1-intermediate137/README.md)では、尺度 16,383 の値を 131,072 個掛けると
+宣言精度が 2,147,483,648 になり、積の係数が 0 でも 1 でも比較前に 54000 が発生した。
+[内部値](src/query/wide_exact.c)の尺度上限を[宣言精度の上限](docs/iso_types_ja.md)に合わせた。
+尺度 2,147,352,575 以下は従来の形式を維持し、これを超える尺度には 8 バイトを使う。
+加減算の桁合わせと除算の桁数を確かめてからメモリを確保する。宣言精度と係数の格納上限は別に扱う。
+
+- [回帰](test/sql/query_type_resolution.sql)の `wide_exact_scale64` で新旧形式、四則演算、
+  真の尺度上限、範囲エラーと不正な入力の拒否を検査。 `wide_replay_scale64` で単位 AVG の実値を確認した。
+  [3 規則の根拠](.local-work/p0/p1-extended139/dca264d/bookworm/delta.json)を更新し、部分判定を維持した。
+- [配布物の検査](.local-work/p0/p1-extended139/dca264d/extended138.log)では各版で SQL 9 件と
+  libpq 6 件が期待どおりになり、後続要求も成功した。直接式と単位 AVG の正の積は 0 より大きく、ゼロは等しい。
+  追加の 14 件では 262,161 因子の積も確認した。SQL numeric への出力は正確に収まるゼロを保持し、
+  非ゼロ桁を失うときは詳細付きの 22003 を返す。
+- [整数の係数から期待値を計算](.local-work/p0/p1-extended139/extended/oracle.py)した 900 件と
+  [近似数との演算](.local-work/p0/p1-extended139/extended/mixed.sql) 60 件も各版で一致した。
+  [従来の libpq](.local-work/p0/p1-extended139/dca264d/nested127.log)、
+  [NULL 除去](.local-work/p0/p1-extended139/dca264d/elimination133.log)、
+  [単位 AVG](.local-work/p0/p1-extended139/dca264d/average135.log)も再検査した。
+  [再生成を確認した入力](.local-work/p0/p1-extended139/extended/regenerate.json)と
+  [試作の中間生成物](.local-work/p0/p1-boundary138/removed.json)は削除済み。
+
+### 次の判定　C24 の §20.9 GR3
+
+[追加調査](.local-work/p0/p1-gr3-140/README.md)で初回 MATCH の GA04 を避け、
+型付きのノード・辺と真理値を要求パラメーターで渡した。
+[両版の記録](.local-work/p0/p1-gr3-140/check.log)は 108 件と公開値 234 件。
+[回帰案 540 件](.local-work/p0/p1-gr3-140/unit.sql)は両 flag が無診断で、NULL 除去の警告は各版 84 回。
+[サイト別の判定案](.local-work/p0/p1-gr3-140/basis.md)に基づき追跡試験を含む次候補で判定する。
+Cor.1 でリストの切り捨てが 2202F となる箇所と 22G0B の扱いも確認する。試行を合格数には含めない。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-extended139/dca264d/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-extended139/dca264d/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-extended139/dca264d/icu139.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-extended139/dca264d/verify-aux.log)各版 246 本、
+[追加の数値試験](.local-work/p0/p1-extended139/dca264d/scales.log)と[丸めの対照](.local-work/p0/p1-extended139/dca264d/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-extended139/dca264d/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,208 / 1,326 | 118 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,204 / 1,326 | 118 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-extended139/dca264d/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,207、部分 118、未検証 0。追加対照は合格 1,203、部分 118、未検証 4。
+追加の 1 件は §23.1 D9。今回、判定の変更はない。
+
+[部分 118 件](.local-work/p0/p1-extended139/dca264d/open.csv)。モデルは合格 306・部分 50、
+意味論は合格 1,198・部分 116。[807 方向](.local-work/p0/p1-extended139/dca264d/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-extended139/dca264d/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-extended139/dca264d/audits.log)、
+[抽出した C コード](.local-work/p0/p1-extended139/dca264d/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-extended139/dca264d/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-extended139/dca264d/type139.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-extended139/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 402.3 MiB を削除した。
+[削除記録](.local-work/p0/p1-extended139/dca264d/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-extended139/storage71.sh)、[配布物](.local-work/p0/p1-extended139/supplement69.sh)、
+[型比較](.local-work/p0/p1-extended139/type119.sh)、[libpq](.local-work/p0/p1-extended139/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-extended139/client133.sh)、[単位 AVG](.local-work/p0/p1-extended139/client135.sh)、[広い尺度](.local-work/p0/p1-extended139/client139.sh)、[補助監査](.local-work/p0/p1-extended139/audit69.sh)を実行する。
+
+- ソースアーカイブ `a44d18f86c90f903060e7c67ffd7239c20cd78c80e0e35e91356080950e9c718`
+- 実行入力 `46e64fab3df40154f3ad88f575000fce4016c9c26d89606c0c371f457d91c83c`
+- 台帳入力 `54074c20dadacb1b45242f76c9bdda495384d89a96474aa60eba2074e4af2f85`
+- [証拠一覧](.local-work/p0/p1-extended139/evidence.sha256) `dc92a616f4e2f08155a011499dd6586c3d40a955cecdef071663b3dc26dbc0d5`
+
 <a id="p1-average136"></a>
 ## P1　単位 AVG の比較と中間値（2026-12-28 JST）
 
