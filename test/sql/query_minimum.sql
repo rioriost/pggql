@@ -7083,6 +7083,81 @@ BEGIN
     END LOOP;
     ASSERT n=528 AND ordinary=84;
 END $product_factor_scales$;
+
+-- §§4.16.5.1, 20.4 SR 3 and 20.21 SR 1. Additive replay can
+-- keep a folded suffix or one copy of each distinct term. A quotient
+-- resets the scale within its term. The sum still takes the maximum.
+DO $parameter_sum_scales$
+DECLARE
+    places int;
+    missing boolean;
+    seed numeric;
+    args gql.parameter[];
+    label text;
+    item record;
+    width int;
+    staged boolean;
+    q text;
+    flags text[];
+    v gql.property_scalar;
+    expected numeric;
+    nrows int;
+    n int := 0;
+    ordinary int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:SumExact {x:2})-[:SumArc]->(:SumLeaf)');
+    PERFORM gql.request('INSERT (:SumFloat {x:2e0})-[:SumArc]->(:SumLeaf)');
+    FOR places,missing IN VALUES (4,false),(4,true),(1001,false) LOOP
+        seed := CASE WHEN missing THEN NULL WHEN places=4 THEN 1.2500 ELSE round(1::numeric,places) END;
+        args := ARRAY[ROW('p',coalesce(gql.pack_exact_scalar(seed),
+                         gql.pack_null_parameter('numeric',places)))::gql.parameter,
+                      ROW('other',gql.pack_exact_scalar(0.12500))::gql.parameter];
+        FOR item IN SELECT * FROM (VALUES
+            ('n.x/2','+$p',520,greatest(1000,places),seed),
+            ('n.x/2','-$p+$other',128,greatest(1000,places),0.125-seed),
+            ('n.x/2','+$p*$other',128,greatest(1000,places+5),seed*0.125),
+            ('n.x/2','+1',520,1000,1),
+            ('n.x/2','+1/1',520,1000,1),
+            ('n.x/2','+$p/2',128,1000,seed/2),
+            ('1','+n.x/2',128,1000,1),
+            ('1','+$p*n.x/2',128,1000,seed),
+            ('1','+n.x/2*$p',128,1000+places,seed),
+            ('1','+n.x/2*$p-n.x/2*$other',8,1000+greatest(places,5),seed-0.125),
+            ('1','-n.x/2*$other+n.x/2*$p',8,1000+greatest(places,5),seed-0.125),
+            ('1','+n.x*$p',128,NULL,2*seed),
+            ('n.x','+$p',520,NULL,seed)
+        ) t(first_term,suffix,repeats,declared,delta) LOOP
+            FOREACH width IN ARRAY ARRAY[1,item.repeats] LOOP
+                expected := CASE WHEN item.first_term='n.x' THEN 2 ELSE 1 END + width*item.delta;
+                FOREACH label IN ARRAY ARRAY['SumExact','SumFloat','SumEmpty'] LOOP
+                    FOREACH staged IN ARRAY ARRAY[false,true] LOOP
+                        q := 'MATCH (n:'||label||') OPTIONAL MATCH (n)-[e:SumArc]->(leaf) RETURN '||
+                            item.first_term||repeat(item.suffix,width)||
+                            CASE WHEN staged THEN ' AS a NEXT RETURN a' ELSE '' END||' AS v';
+                        flags := ARRAY(SELECT feature_id FROM gql.flag(q));
+                        ASSERT flags=ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25')),q;
+                        ASSERT flags=CASE WHEN staged THEN ARRAY['GQ20'] ELSE ARRAY[]::text[] END,q;
+                        IF cardinality(flags)=0 THEN ordinary := ordinary+1; END IF;
+                        SELECT count(*),(array_agg(t.v))[1] INTO nrows,v
+                            FROM gql.request(q,args) t(v gql.property_scalar);
+                        ASSERT nrows=CASE WHEN label='SumEmpty' THEN 0 ELSE 1 END,q;
+                        ASSERT pg_temp.extremum_domain(q,coalesce(item.declared,16383),v,args,item.declared IS NULL),q;
+                        IF label='SumEmpty' OR expected IS NULL THEN
+                            ASSERT v IS NULL,q;
+                        ELSIF label='SumFloat' THEN
+                            ASSERT (gql.unpack_numeric_scalar(v)).approximate=expected::float8,q;
+                        ELSE
+                            ASSERT (gql.unpack_numeric_scalar(v)).exact=expected,q;
+                            ASSERT scale((gql.unpack_numeric_scalar(v)).exact)=coalesce(item.declared,places),q;
+                        END IF;
+                        n := n+1;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=468 AND ordinary=234;
+END $parameter_sum_scales$;
 ROLLBACK TO numeric_extrema;
 RELEASE numeric_extrema;
 

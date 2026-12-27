@@ -51780,7 +51780,14 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 	if (captured_product(expr) && !expr->arithmetic_program_sql &&
 		!expr->arithmetic_op_sql && !expr->arithmetic_leaf_inputs)
 		return captured_product_scale(expr, false, true).value;
-	if (!ordinary_scalar_arithmetic(expr))
+	/* §20.21 SR 1. A fixed additive replay keeps the initial
+	 * expression on the left and either a folded literal or a sum
+	 * of the distinct right terms on the right. Both + and - take
+	 * the maximum scale, so order and repetitions do not matter.
+	 * Shared programs can substitute other terms at execution. */
+	if (!ordinary_scalar_arithmetic(expr) &&
+		!(expr->kind == GQL_SCALAR_ADD && expr->arithmetic_steps &&
+		  !expr->arithmetic_program_sql && !expr->arithmetic_op_sql && !expr->arithmetic_leaf_inputs))
 		return GQL_UNKNOWN_EXACT_SCALE;
 	if (expr->kind == GQL_SCALAR_DIVIDE)
 		return GQL_EXACT_QUOTIENT_SCALE;

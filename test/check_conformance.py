@@ -1701,6 +1701,9 @@ class InventoryTests(unittest.TestCase):
         for key in ("4.16.5.1:D9", "20.9:SR7", "20.9:SR8", "20.21:SR1", "20.21:SR2", "20.22:SR1"):
             self.assertIn("query_minimum/product_factor_scales", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "pass" if key in ("20.9:SR7", "20.22:SR1") else "partial", key)
+        for key in ("4.16.5.1:D9", "20.4:SR3", "20.21:SR1"):
+            self.assertIn("query_minimum/parameter_sum_scales", rules[key].tests.split(), key)
+            self.assertEqual(rules[key].verdict, "partial", key)
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.9:SR6", "20.9:SR8", "20.21:SR2"):
             for case in ("numeric_names", "projected_extrema", "numeric_extrema", "keyed_extrema"):
                 self.assertIn(f"query_minimum/{case}", rules[key].tests.split(), key)
