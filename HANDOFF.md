@@ -1,3 +1,91 @@
+<a id="p1-optional83"></a>
+## P1　整列・件数制限と OPTIONAL MATCH の GA04（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `30d316f` から継続。ローカル main は `470e17a`。
+検証候補は `1a8e3cb47721ba5da3a970445fc218333aaf90bc`（tree `574764980a2beb7259b8c126050e443262840b18`）。**P1 は未達**。新規合格は 0 件。
+[完了計画](docs/p1_plan_ja.md)を更新した。タグ作成・公開は行っていない。
+
+### C20　ページ指定と見出しの診断
+
+[規格](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を確認した。
+§14.4 SR4(f)(i) の内側の MATCH で比較するのは、§16.3 SR18～20 と §22.13 SR2(d)・CR1
+による入側と候補の型である。先頭と句間の整列・件数制限では §14.3、§14.9、
+§16.16 SR3、§16.18・§16.19 SR2 に従い列の型を引き継ぐ。RETURN 前の指定は
+直前の MATCH に遡らない。§14.10 SR4 の終端指定は RETURN の出力を受け取る。
+Cor.1 の同節の集約制限は、公開別名の再参照だけの例には作用しない。
+
+[構文解析](src/query/parse.c)で、先頭の ORDER BY・OFFSET・LIMIT からもルートの
+見出しを追跡し、匿名 MATCH 列に続く単一の OPTIONAL MATCH の診断をページ指定の
+有無によらず行うようにした。さらに GQ12・GQ13 を理由に初期グラフの型判定を
+省いていた処理を修正した。これらの節ではグラフは切り替わらない。
+[型の検査](test/types.c)では入側が空見出しであることを復元し、候補の非 NULL
+フィールドと、OPTIONAL の NULL 許容の出力を区別した。新しい[静的診断の回帰](test/sql/query_iso_flags.sql)
+は [PG18.7 の旧版](.local-work/p0/p1-optional83/base83/query_iso_flags.log)で失敗し、
+[修正後](.local-work/p0/p1-optional83/final83/query_iso_flags.log)に通過した。
+[開放グラフの旧版](.local-work/p0/p1-optional83/base83/neggraph83.log)も別に失敗を確認した。
+[COUNT](test/sql/query_type_resolution.sql)と[完了通知](test/sql/query_semantics.sql)に匿名対照を加え、
+[入れ子の EXISTS](test/sql/query_binding_tables.sql)で OFFSET があっても各選択式の GV65 を確認した。
+
+[両版の配布物の照合](.local-work/p0/p1-optional83/1a8e3cb/optional.log)は各版 3,950 文。
+PG18.7 で修正前と比較した 360 文のうち 160 文で終端の見出しの GA04 が復元された。
+4 か所の指定を比べた別の 420 文では、名前付きの 336 文で GA04 を報告し、
+匿名の 84 文は報告なし。両群で結果・警告数は変わっていない。グラフ未指定・開放・閉鎖の
+3 通りで診断を調べた 450 文では 340 文で差が出た。機能 ID と位置を個別に照合した。
+単位入力からの最初の名前付き MATCH の最低適合上の扱いと、§16.3 GR6(f) の実行時の
+全フィールド比較は未確定。GA04 の報告から例外の発生を推定しない。
+
+### 次の調査　WHERE と EXISTS がある場合
+
+[追加調査](.local-work/p0/p1-predicate84/README.md)と[照合記録](.local-work/p0/p1-predicate84/verify.log)
+に両版各 1,192 文を保存した。`MATCH (:S) OPTIONAL MATCH (m:N) WHERE TRUE RETURN TRUE AS z`
+では、条件を要素の内側に書いた場合と同じ 4 行になるが、21 文字目の GA04 が消えた。
+さらに到達しない CASE 枝の EXISTS でも外側の MATCH の診断が消える。
+§16.4 GR9(a)(ii)・(b)、§16.7 SR12 と §16.3 SR20 を照合し、全体の条件と
+局所条件を分ける。次いで §19.4 の入れ子を調べ、親と子の名前を混同せず診断する。
+別に[グラフの指定](.local-work/p0/p1-predicate84/scope84.sql)を各版 225 文で検査した。
+初期グラフのメタデータが必要なとき、存在しない第 2 引数は、LIMIT 0 を含む
+ページ指定の有無によらず `3F000` になる。見出しまたは CAST だけの診断と明示した USE では、
+この対照で第 2 引数の参照はなかった。これらの測定を追加合格には使っていない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-optional83/1a8e3cb/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-optional83/1a8e3cb/icu83.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-optional83/1a8e3cb/verify-aux.log)を
+各版 157 本照合した。[診断位置](.local-work/p0/p1-optional83/1a8e3cb/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `ab678f4` との差](.local-work/p0/p1-optional83/1a8e3cb/bookworm/delta.json)は
+§14.10 SR4、§16.3 SR20・GR6、§16.17 SR1、§19.3 SR2、§22.13 SR2 の判定根拠と
+試験参照に限る。§19.3 SR2 の参照は従前と同じ。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-optional83/1a8e3cb/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-optional83/1a8e3cb/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-optional83/1a8e3cb/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-optional83/1a8e3cb/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-optional83/1a8e3cb/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-optional83/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 400.1 MiB を削除した。
+[削除記録](.local-work/p0/p1-optional83/1a8e3cb/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-optional83/1a8e3cb/storage.log)も通過した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-optional83/storage71.sh)、[配布物の検査](.local-work/p0/p1-optional83/supplement69.sh)と
+[補助監査](.local-work/p0/p1-optional83/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `a74e51c0e1c08667ca92520fdd9a06caf122c8e6fde22b484ae724fc79779453`
+- 実行入力 `7338a39b83b961d6d1aaf1b9bded02dcfb9a3127e54c529719ead52f12096335`
+- 台帳入力 `78d351e169b7d66cc65831c35c4c069cd3615fc3fdfec8523071a439540949ca`
+- [証拠一覧](.local-work/p0/p1-optional83/evidence.sha256) `964169e850060bbbc0f8dde463c0e8f034e83b92ca8b3cfdf5007f5b10989090`
+
 <a id="p1-where82"></a>
 ## P1　固定長 MATCH の要素条件と診断順（2026-12-27 JST）
 
