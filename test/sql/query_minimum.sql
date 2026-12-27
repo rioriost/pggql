@@ -7158,6 +7158,92 @@ BEGIN
     END LOOP;
     ASSERT n=468 AND ordinary=234;
 END $parameter_sum_scales$;
+
+-- IV011 and §20.21 SR 1 b). Compare the declared exact component
+-- with the independently selected scale of a material property.
+DO $open_scale_limits$
+DECLARE
+    last_digit constant numeric := 4e-16383::numeric;
+    label text;
+    high int;
+    args gql.parameter[];
+    item record;
+    op record;
+    x numeric;
+    term text;
+    q text;
+    stage int;
+    flags text[];
+    deferred boolean;
+    places int;
+    answer numeric;
+    rows_seen int;
+    v gql.property_scalar;
+    total int := 0;
+    pending int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:LimitInt {x:2})-[:LimitArc]->(:LimitLeaf),
+                                (:LimitExact)-[:LimitArc]->(:LimitLeaf),
+                                (:LimitFloat {x:2e0})-[:LimitArc]->(:LimitLeaf)');
+    UPDATE ctx25.nodes SET properties=gql.pack_property_map(ARRAY['x'],
+        ARRAY[gql.pack_exact_scalar(2+last_digit)]) WHERE 'LimitExact'=ANY(labels);
+    ASSERT FOUND;
+    -- The negative entry supplies a typed NULL with the same scale.
+    FOREACH high IN ARRAY ARRAY[16382,16383,-16383] LOOP
+        args := ARRAY[ROW('h',CASE WHEN high<0 THEN gql.pack_null_parameter('numeric',abs(high))
+                                  ELSE gql.pack_exact_scalar(round(1::numeric,high)) END)::gql.parameter,
+                      ROW('p',gql.pack_exact_scalar(2.0000))::gql.parameter,
+                      ROW('one',gql.pack_exact_scalar(1::numeric))::gql.parameter];
+        FOREACH label IN ARRAY ARRAY['LimitInt','LimitExact','LimitFloat','LimitEmpty'] LOOP
+            x := CASE WHEN label='LimitExact' THEN 2+last_digit ELSE 2 END;
+            FOR item IN SELECT * FROM (VALUES
+                ('n.x',16383,x), ('n.x+1',16383,x+1),
+                ('n.x*$p',16387,2*x), ('n.x/2',1000,1),
+                ('n.x'||repeat('*$one',256),16383,x),
+                ('n.x*$p'||repeat('*$one',520),16387,2*x)
+            ) t(expr,upper_scale,val) LOOP
+                FOR op IN SELECT * FROM (VALUES
+                    ('#+$h',0,0,item.val+1), ('$h-#',0,0,1-item.val),
+                    ('(#+$h)*(1/2)',0,1000,(item.val+1)*0.5),
+                    ('(#+$h)/2',0,NULL,round((item.val+1)*0.5,1000)),
+                    ('#+($p*$h)',4,0,item.val+2)
+                ) t(pattern,extra,shift_by,wanted) LOOP
+                    deferred := op.shift_by IS NOT NULL AND item.upper_scale>abs(high)+op.extra;
+                    places := CASE WHEN deferred THEN 16383 WHEN op.shift_by IS NULL THEN 1000
+                                   ELSE abs(high)+op.extra+op.shift_by END;
+                    FOR stage IN 0..2 LOOP
+                        term := CASE WHEN stage=1 THEN 'a' ELSE '('||item.expr||')' END;
+                        q := 'MATCH (n:'||label||') OPTIONAL MATCH (n)-[e:LimitArc]->(leaf) RETURN '||
+                             CASE WHEN stage=1 THEN item.expr||' AS a NEXT RETURN ' ELSE '' END||
+                             replace(op.pattern,'#',term)||
+                             CASE WHEN stage=2 THEN ' AS b NEXT RETURN b' ELSE '' END||' AS v';
+                        flags := ARRAY(SELECT feature_id FROM gql.flag(q));
+                        ASSERT flags=ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25')),q;
+                        ASSERT flags=CASE WHEN stage=0 THEN ARRAY[]::text[] ELSE ARRAY['GQ20'] END,q;
+                        SELECT count(*),(array_agg(t.v))[1] INTO rows_seen,v
+                            FROM gql.request(q,args) t(v gql.property_scalar);
+                        ASSERT rows_seen=(label<>'LimitEmpty')::int,q;
+                        ASSERT pg_temp.extremum_domain(q,places,v,args,deferred),q;
+                        IF label='LimitEmpty' OR high<0 THEN
+                            ASSERT v IS NULL,q;
+                        ELSIF label='LimitFloat' THEN
+                            ASSERT (gql.unpack_numeric_scalar(v)).approximate=op.wanted::float8,q;
+                        ELSE
+                            answer := (gql.unpack_numeric_scalar(v)).exact;
+                            ASSERT answer=op.wanted,q;
+                            ASSERT scale(answer)=CASE WHEN op.shift_by IS NULL THEN 1000
+                                WHEN op.shift_by=1000 OR op.extra=4 OR
+                                    (label='LimitExact' AND item.expr<>'n.x/2') THEN 16383 ELSE high END,q;
+                        END IF;
+                        total := total+1;
+                        IF deferred THEN pending := pending+1; END IF;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT total=1080 AND pending=348;
+END $open_scale_limits$;
 ROLLBACK TO numeric_extrema;
 RELEASE numeric_extrema;
 
