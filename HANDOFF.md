@@ -1,3 +1,87 @@
+<a id="p1-row206"></a>
+## P1　要求の行数上限と主診断（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `aa84d6e` から継続した。ローカル main は `470e17a`。
+検証候補 `2cd20426f7620e846df40970eb6da153fbb4a4f4`（tree `fd51757d735a67085b8d853ffae0ea0c5b20f28a`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-row206/2cd2042/open.csv)を参照。
+
+### §4.9.2 D5 と §23.1 D9
+
+有効な `p_max_rows` を超える結果を返そうとしたとき、[行数検査](src/query/execute_domain.h)が
+`54000` に説明を付けず、クライアントが要求の主診断を取得できなかった。
+[実行部](src/query/execute.c)で各結果の発行元を区別し、要求自身の行数超過に
+実装定義のクラス 54、副クラス 000 の説明と例外の印を付ける。
+[SQL 回帰](test/sql/query_minimum.sql)の `request_row_limit` では上限ちょうど、
+GQL の DISTINCT と LIMIT、外側 SQL の LIMIT、引数 0、直接 SQL の両入口を照合した。
+[クライアント](test/client.c)と [TAP 005](test/t/005_client.pl)は、警告なしと
+NULL 除外の警告 2 件の後の失敗で、返却行と完了通知がなく、PQclear 後も主状態と説明が残り、
+次の要求が成功することを検査した。行セキュリティポリシー内の直接 SQL の上限超過には要求の印を付けない。
+[説明](docs/client_status_ja.md)と[実装定義の記録](docs/phase_2_features_ja.md)を更新した。
+
+[修正前](.local-work/p0/p1-status203/README.md)と[試作](.local-work/p0/p1-rows204/README.md)に対して
+[配布用の両版](.local-work/p0/p1-row206/2cd2042/rows206.log)で各 96 件中 8 件の主診断を修正し、
+うち 3 件には警告が先行した。他の 88 件とポリシー 8 件は不変。
+[COUNT](.local-work/p0/p1-row206/2cd2042/count206.log)は [本体から抽出](formal/check_count_publication.py)した
+要求と直接 SQL の 40 組で結果と中断位置が一致し、Lean の 80 件を通過。
+[INT・INT64 の境界値 392 件と直接・NEXT の 120 組](.local-work/p0/p1-row206/2cd2042/integer-casts.log)も両版で再検証した。
+[台帳差分](.local-work/p0/p1-row206/2cd2042/bookworm/delta.json)は 8 件の根拠と試験のみ。
+D5 は部分のまま。IA002 の追加状態と発生元の確認が残る。
+
+### 次は参照作成時の SQL 診断を分離する
+
+[配布用の両版での観察](.local-work/p0/p1-issuance207/README.md)では、
+ポリシー内で SQL の `gql.pack_node_reference`・`gql.pack_edge_reference` を呼ぶと、
+グラフや行が存在しないときの `42000` が外側の要求の主診断に混入した。
+各版 8 件、うち 4 件に先行警告がある。[別ビルドの試作](.local-work/p0/p1-issuance208/README.md)で
+[参照発行と読取りを区別](.local-work/p0/p1-issuance208/execute.c.diff)したところ、
+8 件の混入が解消した。単独 SQL 6 件、ポリシーでの成功 4 件、非可視の `42000` と
+削除後の `22G11` を含む実際の読取り 8 件は不変。**試作は未統合で合格に算入しない。**
+次は C7 として SQL とクライアントの回帰を追加し、同一候補の 4 構成で検証する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-row206/2cd2042/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-row206/2cd2042/icu206.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-row206/2cd2042/verify-aux.log)各版 246 本、
+[追加の数値試験](.local-work/p0/p1-row206/2cd2042/scales.log)と[丸めの対照](.local-work/p0/p1-row206/2cd2042/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-row206/2cd2042/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,210 / 1,326 | 116 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,206 / 1,326 | 116 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-row206/2cd2042/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,209、部分 116、未検証 0。追加対照は合格 1,205、部分 116、未検証 4。
+追加の 1 件は §23.1 D9。今回、判定の変更はない。
+
+[部分 116 件](.local-work/p0/p1-row206/2cd2042/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,200・部分 114。[807 方向](.local-work/p0/p1-row206/2cd2042/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-row206/2cd2042/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-row206/2cd2042/audits.log)、
+[抽出した C コード](.local-work/p0/p1-row206/2cd2042/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-row206/2cd2042/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-row206/2cd2042/type206.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-row206/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 403.5 MiB を削除した。
+[削除記録](.local-work/p0/p1-row206/2cd2042/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+事前検査と試作の中間生成物 56.2 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-row206/storage71.sh)、[配布物](.local-work/p0/p1-row206/supplement69.sh)、
+[型比較](.local-work/p0/p1-row206/type119.sh)、[libpq](.local-work/p0/p1-row206/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-row206/client133.sh)、[単位 AVG](.local-work/p0/p1-row206/client135.sh)、[広い尺度](.local-work/p0/p1-row206/client139.sh)、[集約の中間値](.local-work/p0/p1-row206/client140.sh)、[極値と BOOL](.local-work/p0/p1-row206/client144.sh)、[論理式と診断](.local-work/p0/p1-row206/client147.sh)、[積と比較位置](.local-work/p0/p1-row206/client151.sh)、[単位極値](.local-work/p0/p1-row206/client154.sh)、[投影と変換](.local-work/p0/p1-row206/client157.sh)、[グループ集約](.local-work/p0/p1-row206/client159.sh)、[極値と比較相手](.local-work/p0/p1-row206/client164.sh)、[長さと単位極値](.local-work/p0/p1-row206/client169.sh)、[独立した算術式](.local-work/p0/p1-row206/client174.sh)、[極値を含む比較](.local-work/p0/p1-row206/client181.sh)、[積と集約](.local-work/p0/p1-row206/client186.sh)、[固定の加減算](.local-work/p0/p1-row206/client192.sh)、[格納尺度の上限](.local-work/p0/p1-row206/client197.sh)、[参照プロパティ](.local-work/p0/p1-row206/client201.sh)、[行数の検査](.local-work/p0/p1-row206/client206.sh)、[COUNT の抽出と照合](.local-work/p0/p1-row206/count206.sh)、[補助監査](.local-work/p0/p1-row206/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `a582cea71248a5bda79b7574226a652201bb461a39123a107509cabe5498e0ca`
+- ソースアーカイブ `dd3348b905aecfc74a42f9ee511ae8bfd96048bb4e2bae8cb9d52df0352e58f1`
+- 実行入力 `4f43ad808d5f44fd6a15c3e5c3e15fcba1fe5a09545bd3195ca27d3cabed826a`
+- 台帳入力 `a656b8bf2f7cd7fbf858bbf402ac83cf42742732d025101d2cc7ce7d0329246c`
+- [証拠一覧](.local-work/p0/p1-row206/evidence.sha256) `05ccaf44ea5830155620e2edb73516d25b8ae3cf9a9ef5ad5b90f9fca96d679f`
+
 <a id="p1-reference201"></a>
 ## P1　参照プロパティと数値の選択式の宣言尺度（2026-12-28 JST）
 
