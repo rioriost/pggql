@@ -6579,6 +6579,9 @@ parse_exists_match(GqlParser *parser, bool terminal_order)
 			flag_feature(parser, "PGGQL_AGGREGATE_EXISTS_SHORTHAND", start.start);
 		if (match_statement)
 			flag_feature(parser, "GQ22", operand_start);
+		/* Both forms own a logical TRUE column, even when execution
+		 * needs no physical projection for this occurrence. */
+		match->implicit_exists_result = true;
 		if (exists_shorthand_needs_result(match))
 			gql_supply_exists_result(match, expr->position);
 	}

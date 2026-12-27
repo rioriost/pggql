@@ -10455,8 +10455,8 @@ pg_gql_test_shared_filtered_exists_sites(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
-/* §19.4 SR 2. The witness shortcut and each lexical occurrence
- * declare the same private Boolean result as an independently planned child. */
+/* §§19.4 SR 2–3 and 21.3 SR 23. Compare each lexical occurrence
+ * with an independent child, including written RETURN TRUE aliases. */
 PG_FUNCTION_INFO_V1(pg_gql_test_shared_exists_shorthand_sites);
 
 Datum
@@ -10464,13 +10464,15 @@ pg_gql_test_shared_exists_shorthand_sites(PG_FUNCTION_ARGS)
 {
 	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
-	bool		shorthand = PG_GETARG_BOOL(2);
+	bool		graph_pattern = PG_GETARG_BOOL(2);
 	bool		stable = PG_GETARG_BOOL(3);
 	GqlGraphRef working;
 	GqlQuery   *query;
 	GqlExpr    *result;
 	List	   *occurrences;
 	List	   *controls;
+	List	   *results = NIL;
+	const char *previous = NULL;
 	ListCell   *cell;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
@@ -10493,12 +10495,11 @@ pg_gql_test_shared_exists_shorthand_sites(PG_FUNCTION_ARGS)
 		const GqlQuerySites *expected = control->exists_match->sites;
 		const GqlTypeField *field;
 
-		VERIFY(child->exists_graph_pattern == shorthand && expected && !control->exists_run);
-		if (shorthand && index != 0)
-			VERIFY(!child->implicit_exists_result && !child->projections);
-		if (!shorthand && !sites)
-			continue;
+		VERIFY(child->exists_graph_pattern == graph_pattern && expected && !control->exists_run);
 		VERIFY(sites && gql_unit_child_input(&sites->match.input));
+		VERIFY(child->implicit_exists_result == control->exists_match->implicit_exists_result);
+		VERIFY(child->procedure_start && (!previous || child->procedure_start > previous));
+		previous = child->procedure_start;
 		VERIFY(sites->match_count == 1 && gql_omitted_type(sites->match.result));
 		VERIFY(gql_linear_sites_match(sites) && gql_returns_working_table(&sites->composite));
 		VERIFY(!gql_type_precedence(sites->match.output.record, expected->match.output.record));
@@ -10511,8 +10512,20 @@ pg_gql_test_shared_exists_shorthand_sites(PG_FUNCTION_ARGS)
 		VERIFY(list_length(sites->composite.result->element->fields) == 1);
 		field = linitial(sites->composite.result->element->fields);
 		VERIFY(field->type->family == GQL_TYPED_BOOL && !field->type->nullable);
-		if (shorthand)
+		VERIFY(!list_member_ptr(results, sites->composite.result));
+		results = lappend(results, (void *) sites->composite.result);
+		if (child->implicit_exists_result)
+		{
 			VERIFY(!gql_visible_binding_name(field->name));
+			VERIFY(!gql_closed_field_type(sites->composite.input.record, field->name));
+			VERIFY(!gql_closed_field_type(query->sites->composite.output.table->element, field->name));
+		}
+		else
+		{
+			const GqlExpr *item = linitial(child->projections);
+
+			VERIFY(item->alias && gql_visible_binding_name(field->name) && !strcmp(field->name, item->alias));
+		}
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);

@@ -3759,6 +3759,69 @@ BEGIN
             FROM gql.request(q) t(g1 boolean,"exists" boolean)),q;
 END $shared_exists_shorthand_sites$;
 
+-- §§19.4 SR 2–3 and 21.3 SR 23. Compare each shared occurrence
+-- with its own unshared declaration, even on an empty outer input.
+DO $witness_scope$
+DECLARE
+    form record;
+    p record;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    PERFORM gql.request('INSERT (:Witness70 {k:1})-[:Link70 {k:1}]->(:Witness70 {k:2})');
+    FOR form IN SELECT * FROM (VALUES
+        ('EXISTS { (:Witness70 {k:0}) }','EXISTS ((:Witness70 {k:2}))',true,false),
+        ('EXISTS ((x:Witness70 {k:0}))','EXISTS { (y:Witness70 {k:2}) }',true,false),
+        ('EXISTS { ()-[:Link70 {k:0}]->() }','EXISTS (()-[:Link70 {k:1}]->())',true,false),
+        ('EXISTS { MATCH (x:Witness70) }','EXISTS (MATCH (y:Witness70))',false,true),
+        ('EXISTS (MATCH (x:Witness70 {k:0}))','EXISTS { MATCH (y:Witness70 {k:2}) }',false,false),
+        ('EXISTS { MATCH (x:Witness70 {k:0}) RETURN TRUE AS a }',
+         'EXISTS { MATCH (y:Witness70 {k:2}) RETURN TRUE AS b }',false,false),
+        ('EXISTS { MATCH (:Witness70 {k:0}) RETURN TRUE AS `exists` }',
+         'EXISTS { MATCH (:Witness70 {k:2}) RETURN TRUE AS "exists" }',false,false)
+    ) AS f(first_test,second_test,graph_pattern,first_hit) LOOP
+        arms := format('WHEN %s THEN FALSE WHEN %s THEN TRUE ',form.first_test,form.second_test);
+        FOR p IN SELECT * FROM (VALUES ('MATCH (exists_probe_1:Witness70) ',2),
+                ('MATCH (exists_probe_1:Missing) ',0),('OPTIONAL MATCH (exists_probe_1:Missing) ',1))
+                AS input(prefix,rows) LOOP
+            control := p.prefix || 'RETURN CASE ' || arms || 'ELSE FALSE END AS `exists`';
+            q := p.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE FALSE END AS `exists`';
+            ASSERT pg_temp.check_shared_exists_shorthand_sites(q,control,form.graph_pattern,false),control;
+            ASSERT (SELECT count(*)=p.rows AND count(*) FILTER (WHERE v=(NOT form.first_hit))=count(*)
+                    FROM gql.request(q) t(v boolean)),control;
+        END LOOP;
+    END LOOP;
+    -- A later explicit alias cannot capture a fixed name, even if
+    -- the first probe could answer the entire CASE on its own.
+    q := 'MATCH (`exists`:Missing) RETURN CASE ' ||
+         repeat('WHEN EXISTS { MATCH (:Witness70) RETURN TRUE AS a } THEN FALSE '
+                'WHEN EXISTS { MATCH (:Witness70) RETURN TRUE AS "exists" } THEN TRUE ',90) ||
+         'ELSE FALSE END AS v';
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'shared EXISTS accepted a conflicting alias';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM='GQL RETURN name "exists" conflicts with a fixed outer binding',SQLERRM;
+    END;
+    -- A written TRUE requires an alias. The child alias never
+    -- supplies an unprefixed binding in the parent.
+    q := 'RETURN EXISTS { MATCH (:Witness70) RETURN TRUE } AS hit';
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'missing alias accepted';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM='a GQL RETURN expression requires an AS alias',SQLERRM;
+    END;
+    q := 'RETURN EXISTS { MATCH (:Witness70) RETURN TRUE AS truth } AND truth AS hit';
+    BEGIN
+        PERFORM FROM gql.request(q) t(v boolean);
+        RAISE EXCEPTION 'child alias escaped its scope';
+    EXCEPTION WHEN SQLSTATE '42000' THEN
+        ASSERT SQLERRM='undefined GQL variable "truth"',SQLERRM;
+    END;
+END $witness_scope$;
+
 -- §§14.1 SR 2, 14.4 SR 5 and 19.4 SR 2. Each required shorthand
 -- refines the inherited NODE and declares its own Boolean result.
 DO $shared_exists_inherited_shorthand_sites$

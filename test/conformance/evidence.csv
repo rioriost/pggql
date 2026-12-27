@@ -35,7 +35,7 @@ rules,scope,tests,reason
 21.3:SR15,excluded,,Both line comment introducers require GB02 or GB03
 21.3:SR17 21.3:SR18,required,query_minimum/values query_minimum/identifier_forms query_minimum/keywords query_minimum/canonical_names,Case-normal form and reserved words
 21.3:SR22,required,query_minimum/generated_sort query_graph_ddl/private_type_targets query_minimum/private_names query_minimum/private_slots,All generated names need independent checks
-21.3:SR23,required,query_minimum/generated_sort query_minimum/sort_scope query_graph_ddl/private_type_targets query_minimum/private_names query_minimum/private_slots query_minimum/child_sites,All generated names need independent checks
+21.3:SR23,required,query_minimum/witness_scope query_minimum/shared_exists_shorthand_sites query_minimum/generated_sort query_minimum/sort_scope query_graph_ddl/private_type_targets query_minimum/private_names query_minimum/private_slots query_minimum/child_sites,All generated names need independent checks
 22.18:SR1,required,query_type_resolution/numeric_descriptors query_type_propagation/numeric_conditional query_type_resolution/precedence_sets query_type_propagation/property_profile,Check actual conditional result types including the declared IV011 property domain
 22.19:SR1 22.20:SR1,required,query_type_resolution/numeric_descriptors query_type_propagation/numeric_conditional query_type_resolution/precedence_sets,Check type paths including implicit transformations individually
 12.4:BNF59 12.4:BNF60 12.5:BNF64,required,query_graph_ddl/catalog_open,GC04 plus GG01 spellings and replacement
