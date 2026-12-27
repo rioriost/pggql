@@ -1187,6 +1187,8 @@ BEGIN
         END LOOP;
     END LOOP;
     ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
+    -- Rolling back the SQL transaction does not close the GQL session.
+    PERFORM gql.request('SESSION CLOSE');
 END $reference_origin$;
 ROLLBACK;
 
