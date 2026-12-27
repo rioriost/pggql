@@ -4925,6 +4925,108 @@ BEGIN
     ASSERT divisions=12,divisions;
 END $nullif_sum$;
 
+-- §§20.9 and 20.21. Keep each exact value through arithmetic on a
+-- single-row aggregate. Even adding one must preserve a positive tail.
+DO $unit_math$
+DECLARE
+    tiny constant gql.parameter[] := ARRAY[ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    ties constant gql.parameter[] := tiny||ARRAY[ROW('q',gql.pack_exact_scalar(1e-1000::numeric))::gql.parameter];
+    args gql.parameter[];
+    w text;
+    prefix text;
+    wanted int;
+    item record;
+    q text;
+    saved_level text := current_setting('client_min_messages');
+    detail text;
+    n int := 0;
+BEGIN
+    PERFORM set_config('client_min_messages','error',true);
+    FOREACH w IN ARRAY ARRAY['($x*(1/2))','((1/3)'||repeat('*(1/3)',16)||')'] LOOP
+        args := CASE WHEN w LIKE '%$x%' THEN tiny ELSE ARRAY[]::gql.parameter[] END;
+        FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+            wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+            FOR item IN SELECT * FROM (VALUES
+                ('%1$s>0',true),
+                ('SUM(%1$s)>0',true),
+                ('%1$s+1>1',true),
+                ('+SUM(%1$s)>0',true),
+                ('-SUM(%1$s)<0',true),
+                ('+SUM(NULLIF(%1$s,0))>0',true),
+                ('-SUM(NULLIF(%1$s,0))<0',true),
+                ('SUM(NULLIF(%1$s,0))+0>0',true),
+                ('0+SUM(NULLIF(%1$s,0))>0',true),
+                ('SUM(NULLIF(%1$s,0))-0>0',true),
+                ('0-SUM(NULLIF(%1$s,0))<0',true),
+                ('SUM(NULLIF(%1$s,0))*1>0',true),
+                ('1*SUM(NULLIF(%1$s,0))>0',true),
+                ('SUM(NULLIF(%1$s,0))+1>1',true),
+                ('SUM(NULLIF(%1$s,0))*0=0',true),
+                ('SUM(NULLIF(%1$s,0))+NULL>0',NULL),
+                ('NULL*SUM(NULLIF(%1$s,0))>0',NULL),
+                ('0<SUM(CASE WHEN %1$s=0 THEN NULL ELSE %1$s END)+0',true),
+                ('SUM(CASE WHEN %1$s=0 THEN NULL ELSE %1$s END)+1>1',true),
+                ('-SUM(COALESCE(%1$s,NULL))<0',true),
+                ('SUM(COALESCE(%1$s,NULL))*1>0',true),
+                ('+MIN(NULLIF(%1$s,0))>0',true),
+                ('MIN(NULLIF(%1$s,0))+1>1',true),
+                ('-MAX(NULLIF(%1$s,0))<0',true),
+                ('1*MAX(NULLIF(%1$s,0))>0',true),
+                ('1/SUM(NULLIF(%1$s,0))>1',true),
+                ('SUM(NULLIF(%1$s,0))/NULL>0',NULL),
+                ('NULL/MAX(NULLIF(%1$s,0))>0',NULL),
+                ('SUM(NULLIF(%1$s,0))-MAX(NULLIF(%1$s,0))=0',true),
+                ('MAX(NULLIF(%1$s,0))/MIN(NULLIF(%1$s,0))=1',true),
+                ('SUM(NULLIF(%1$s,0))*MAX(NULLIF(%1$s,%1$s))>0',NULL),
+                ('MIN(NULLIF(%1$s,0))+0=MAX(NULLIF(%1$s,0))+0',true)
+            ) t(expr,result) LOOP
+                q := prefix||'RETURN '||format(item.expr,w)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM item.result)=wanted
+                        FROM gql.request(q,args) t(v boolean)),q;
+                n := n+1;
+            END LOOP;
+
+            -- ID067 and IA011. Dividing a nonzero value by two can
+            -- round away every significant digit at scale 1000.
+            q := prefix||'RETURN SUM(NULLIF('||w||',0))/2>0 AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE v)=wanted
+                        FROM gql.request(q,args) t(v boolean)),q;
+                ASSERT wanted=0 OR w NOT LIKE '%$x%',q;
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT wanted>0 AND w LIKE '%$x%' AND detail='Status: error: data exception - numeric value out of range',q;
+            END;
+            q := prefix||'RETURN MIN(NULLIF('||w||',0))/0>0 AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                ASSERT (SELECT count(*)=0 FROM gql.request(q,args) t(v boolean)),q;
+                ASSERT wanted=0,q;
+            EXCEPTION WHEN division_by_zero THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT wanted>0 AND detail='Status: error: data exception - division by zero',q;
+            END;
+            n := n+2;
+        END LOOP;
+    END LOOP;
+    -- At scale 1000 a tail smaller than SQL numeric can hold still
+    -- separates the results on either side of the 1.5-unit tie.
+    FOR item IN SELECT * FROM (VALUES
+        ('(($q*3)-($x*(1/2)))','$q'),
+        ('(($q*3)+($x*0*(1/2)))','$q*2'),
+        ('(($q*3)+($x*(1/2)))','$q*2')
+    ) t(wide,rounded) LOOP
+        q := format('RETURN SUM(NULLIF(%s,0))/2=%s AS v',item.wide,item.rounded);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        ASSERT (SELECT count(*)=1 AND bool_and(v IS TRUE) FROM gql.request(q,ties) t(v boolean)),q;
+        n := n+1;
+    END LOOP;
+    PERFORM set_config('client_min_messages',saved_level,true);
+    ASSERT n=207,n;
+END $unit_math$;
+
 -- §19.3 GR 3 a). Compare the numerical values before rounding either
 -- one. At 1 the two exact neighbours below would both round to 1e0.
 DO $wide_comparison_peers$
