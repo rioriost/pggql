@@ -3719,13 +3719,20 @@ set_group_source(GqlExpr *expr, const GqlBindings *bindings, int binding)
 static void check_fixed_property_source(const GqlQuery *query, const GqlBindings *bindings,
 										const GqlScalarExpr *scalar, bool unit);
 
+typedef enum
+{
+	NULL_INPUTS_ORDINARY,
+	NULL_INPUTS_FIXED,
+	NULL_INPUTS_SLICE
+} NullInputUse;
+
 static bool walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic,
-									 bool fixed);
+									 NullInputUse use);
 
 static bool
 collect_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic)
 {
-	return walk_untyped_null_inputs(expr, arithmetic, false);
+	return walk_untyped_null_inputs(expr, arithmetic, NULL_INPUTS_ORDINARY);
 }
 
 static bool
@@ -3778,7 +3785,7 @@ resolve_string_family(GqlScalarExpr *scalar)
 	 * contextless NULL even in an unreached arm or an empty input. */
 	if (scalar->kind == GQL_SCALAR_LEFT || scalar->kind == GQL_SCALAR_RIGHT)
 	{
-		if (only_untyped_null_inputs(scalar->right))
+		if (walk_untyped_null_inputs(scalar->right, NULL, NULL_INPUTS_SLICE))
 			check_string_slice_length(scalar->right, GQL_DEFAULT_NULL_OID);
 		/* The length context does not reach a choice's predicates. */
 		check_nested_choice_null_signs(scalar->right);
@@ -6009,10 +6016,11 @@ substring_length_nullable(const GqlScalarExpr *length)
 	if (!length)
 		return true;
 	/* §20.22 declares CHAR_LENGTH nullable even when GR 1 yields a
-	 * material count. Ordinary arithmetic on material operands also
-	 * yields a material value on successful evaluation (§20.21). */
+	 * material count. Inspect the possible values of its argument,
+	 * including a COALESCE with a material fallback. Do not change
+	 * the declarations of the argument or CHAR_LENGTH itself. */
 	if (length->kind == GQL_SCALAR_CHAR_LENGTH)
-		return expression_descriptor(length->left)->nullable;
+		return substring_length_nullable(length->left);
 	/* Test the length's possible values without changing the
 	 * declaration of the numeric function or its operands. */
 	if (strict_length_function(length))
@@ -7286,7 +7294,7 @@ comparison_declared_scalar(const GqlScalarExpr *expr, ScalarDeclarationUse use)
 			 * itself. Keep it in the result descriptor: even NULL/NULL
 			 * contributes the quotient scale to an exact result. */
 			if ((scalar_is_arithmetic(arm) || conditional_operand(arm)) &&
-				walk_untyped_null_inputs(arm, &arithmetic, true))
+				walk_untyped_null_inputs(arm, &arithmetic, NULL_INPUTS_FIXED))
 			{
 				needs_numeric |= arithmetic != NULL;
 				continue;
@@ -15401,7 +15409,7 @@ append_call_match_references(GqlQuery *query, const GqlBindings *bindings, const
  * The optional arithmetic witness is meaningful only on success.
  * A later typed branch invalidates any provisional witness. */
 static bool
-walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic, bool fixed)
+walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic, NullInputUse use)
 {
 	check_stack_depth();
 	/* §20.7 SR 1 b). Only the implicit ELSE occurrence of the first
@@ -15410,7 +15418,8 @@ walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithm
 	while (expr && comparison_inference_source(expr) &&
 		   (monadic_sign(expr) || expr->kind == GQL_SCALAR_NULLIF))
 	{
-		if (fixed && (expr->arithmetic_op_sql || expr->arithmetic_program_sql || expr->arithmetic_leaf_inputs))
+		if (use == NULL_INPUTS_FIXED &&
+			(expr->arithmetic_op_sql || expr->arithmetic_program_sql || expr->arithmetic_leaf_inputs))
 			return false;
 		if (arithmetic && monadic_sign(expr))
 			*arithmetic = expr;
@@ -15422,12 +15431,12 @@ walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithm
 		return false;
 	if (scalar_is_arithmetic(expr) && expr->right && !expr->arithmetic_program_sql)
 	{
-		if (fixed && (expr->arithmetic_op_sql || expr->arithmetic_leaf_inputs))
+		if (use == NULL_INPUTS_FIXED && (expr->arithmetic_op_sql || expr->arithmetic_leaf_inputs))
 			return false;
 		if (arithmetic)
 			*arithmetic = expr;
-		return walk_untyped_null_inputs(expr->left, NULL, fixed) &&
-			walk_untyped_null_inputs(expr->right, NULL, fixed);
+		return walk_untyped_null_inputs(expr->left, NULL, use) &&
+			walk_untyped_null_inputs(expr->right, NULL, use);
 	}
 	if (is_choice(expr))
 	{
@@ -15436,7 +15445,7 @@ walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithm
 		bool		untyped = true;
 
 		foreach(cell, arms)
-			if (!walk_untyped_null_inputs(lfirst(cell), arithmetic, fixed))
+			if (!walk_untyped_null_inputs(lfirst(cell), arithmetic, use))
 			{
 				untyped = false;
 				break;
@@ -15444,6 +15453,12 @@ walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithm
 		list_free(arms);
 		return untyped;
 	}
+	/* A string length demands a numeric family but supplies no
+	 * concrete declaration. Only at this site look through a
+	 * unit MIN/MAX, whose declaration is the operand's (§20.9 SR 8 c). */
+	if (use == NULL_INPUTS_SLICE && untyped_extremum_argument(expr) &&
+		expr->reference->unit_extremum)
+		return true;
 	return scalar_has_comparison_null_literal(expr);
 }
 

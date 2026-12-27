@@ -3608,6 +3608,8 @@ BEGIN
         FOR sample IN SELECT * FROM (VALUES
             ('CHAR_LENGTH(''x'')','1'),
             ('CHAR_LENGTH(NULLIF(''x'',''x''))','NULLIF(1,1)'),
+            ('CHAR_LENGTH(COALESCE(NULL,''x''))','1'),
+            ('CHAR_LENGTH(CASE WHEN FALSE THEN COALESCE(NULL,''x'') END)','NULLIF(1,1)'),
             ('ABS(-1)','1'),
             ('ABS(CHAR_LENGTH(''x''))','1'),
             ('ABS(CHAR_LENGTH(NULLIF(''x'',''x'')))','NULLIF(1,1)'),
@@ -4688,6 +4690,185 @@ BEGIN
         END;
     END LOOP;
 END $slice_context$;
+
+-- §§20.9 SR 6, 8 c), 20.21 SR 3 and 21.2 SR 67. A length
+-- needs a number but cannot supply a concrete type to a unit MIN/MAX.
+-- Check the sort and projection independently, even on an empty input.
+DO $slice_extrema$
+DECLARE
+    src record;
+    op text;
+    item record;
+    expr text;
+    q text;
+    stage int;
+    detail text;
+    expected text;
+    rejected int := 0;
+    accepted int := 0;
+BEGIN
+    FOR src IN SELECT * FROM (VALUES
+        ('',1),('MATCH (:SliceRow) ',2),('MATCH (:SliceEmpty) ',0),('OPTIONAL MATCH (:SliceEmpty) ',1)
+    ) AS inputs(prefix,nrows) LOOP
+        FOREACH op IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('MIN(NULL)',false),('MAX((NULL))',false),('MIN(ALL NULL)',false),
+                ('MAX(DISTINCT NULL)',false),('MIN(NULLIF(NULL,1))',false),
+                ('MAX(COALESCE(NULL,NULL))',false),('-MIN(NULL)',false),('+MAX((NULL))',false),
+                ('MIN(NULL)+NULL',false),('NULL+MAX(NULL)',false),
+                ('NULLIF(NULL,1)-MAX(NULL)',false),('-MIN(NULL)*MAX(NULL)',false),
+                ('MAX(NULL)/NULL',false),('MAX(NULL)'||repeat('*NULL',260),false),
+                ('MIN(NULL)+1',true),('1+MIN(NULL)',true),('MIN(NULL)+NULLIF(1,1)',true),
+                ('MIN(NULL)+MAX(1)',true),('NULL+COUNT(NULL)',true),('MIN(NULLIF(1,1))',true),
+                ('MAX((NULL))'||repeat('+0',260),true),('MIN(1)',true),('COUNT(NULL)',true)
+            ) AS t(term,valid) LOOP
+                expr := format('%s(''ab'',%s)',op,item.term);
+                FOR stage IN 0..CASE WHEN src.prefix='' THEN 0 ELSE 2 END LOOP
+                    q := src.prefix||CASE stage WHEN 0 THEN 'RETURN '||expr
+                        WHEN 1 THEN 'ORDER BY '||expr||' RETURN ''ok'''
+                        ELSE 'ORDER BY '||expr||' RETURN '||expr END||' AS v';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                       AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    IF item.valid THEN
+                        expected := CASE WHEN stage=1 THEN 'ok' WHEN item.term='COUNT(NULL)' THEN ''
+                            WHEN item.term='MIN(1)' THEN CASE op WHEN 'LEFT' THEN 'a' ELSE 'b' END END;
+                        ASSERT (SELECT count(*)=src.nrows AND
+                                count(*) FILTER (WHERE v IS NOT DISTINCT FROM expected)=src.nrows
+                                FROM gql.request(q) t(v text)),q;
+                        accepted := accepted+1;
+                    ELSE
+                        BEGIN
+                            PERFORM FROM gql.request(q) t(v text);
+                            RAISE EXCEPTION 'accepted an untyped length in %',q;
+                        EXCEPTION WHEN SQLSTATE '42000' THEN
+                            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                            ASSERT SQLERRM='GQL LEFT and RIGHT require a numeric length'
+                                AND detail='Status: error: syntax error or access rule violation',q;
+                        END;
+                        rejected := rejected+1;
+                    END IF;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT rejected=280 AND accepted=180;
+END $slice_extrema$;
+
+-- IW022 and §§20.7, 20.22, 20.24. A material fallback establishes a
+-- material count on successful evaluation without changing the nullable
+-- declarations of COALESCE or CHAR_LENGTH when projected on their own.
+DO $slice_character_choices$
+DECLARE
+    src record;
+    op text;
+    item record;
+    expr text;
+    q text;
+    expected text;
+    n int := 0;
+BEGIN
+    FOR src IN SELECT * FROM (VALUES
+        ('MATCH (:SliceRow) ',2),('MATCH (:SliceEmpty) ',0),('OPTIONAL MATCH (:SliceEmpty) ',1)
+    ) AS inputs(prefix,nrows) LOOP
+        FOREACH op IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('''ab''','COALESCE(NULL,''x'')',false,true),
+                ('''ab''','COALESCE(NULLIF(''x'',''x''),''x'')',false,true),
+                ('''ab''','CASE WHEN TRUE THEN COALESCE(NULL,''x'') ELSE ''y'' END',false,true),
+                ('''ab''','CASE WHEN TRUE THEN COALESCE(NULL,''x'') END',true,true),
+                ('''ab''','CASE WHEN FALSE THEN COALESCE(NULL,''x'') END',true,false),
+                ('''ab''','COALESCE(NULLIF(''x'',''x''),NULL)',true,false),
+                ('NULLIF(''ab'',''ab'')','COALESCE(NULL,''x'')',true,false),
+                ('COALESCE(NULL,''ab'')','''x''',true,true)
+            ) AS t(source,term,nullable,present) LOOP
+                expr := format('%s(%s,CHAR_LENGTH(%s))',op,item.source,item.term);
+                q := src.prefix||'ORDER BY '||expr||' RETURN '||expr||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                   AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.slice_key('ctx25',q,
+                    CASE WHEN item.nullable THEN 'STRING' ELSE 'STRING NOT NULL' END),q;
+                expected := CASE WHEN item.present THEN CASE op WHEN 'LEFT' THEN 'a' ELSE 'b' END END;
+                ASSERT (SELECT count(*)=src.nrows AND
+                        count(*) FILTER (WHERE v IS NOT DISTINCT FROM expected)=src.nrows
+                        FROM gql.request(q) t(v text)),q;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=48;
+END $slice_character_choices$;
+
+-- §§20.9 SR 8 c), 20.21 SR 2 and 20.24 GR 1 c)–d). A typed
+-- parameter keeps its own type under an extremum. Reject a nonnumeric
+-- length before reading rows, but check for a negative length only
+-- when both arguments have a value.
+DO $slice_extremum_parameters$
+DECLARE
+    saved_level constant text := current_setting('client_min_messages');
+    src record;
+    op text;
+    item record;
+    args gql.parameter[];
+    null_source boolean;
+    arg text;
+    q text;
+    expected text;
+    invalid boolean;
+    negative boolean;
+    detail text;
+    successes int := 0;
+    type_errors int := 0;
+    length_errors int := 0;
+BEGIN
+    PERFORM set_config('client_min_messages','error',true);
+    FOR src IN SELECT * FROM (VALUES
+        ('',1),('MATCH (:SliceRow) ',2),('MATCH (:SliceEmpty) ',0),('OPTIONAL MATCH (:SliceEmpty) ',1)
+    ) AS inputs(prefix,nrows) LOOP
+        FOREACH op IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('one',gql.pack_property_scalar(1::integer)),
+                ('minus',gql.pack_property_scalar((-1)::integer)),
+                ('integer',gql.pack_null_parameter('int4')),
+                ('decimal',gql.pack_null_parameter('numeric',4)),
+                ('boolean',gql.pack_null_parameter('boolean')),
+                ('string',gql.pack_null_parameter('text'))
+            ) AS parameters(tag,val) LOOP
+                args := ARRAY[ROW('len',item.val)::gql.parameter];
+                invalid := item.tag IN ('boolean','string');
+                FOREACH null_source IN ARRAY ARRAY[false,true] LOOP
+                    expected := CASE WHEN NOT null_source AND item.tag='one'
+                                     THEN CASE op WHEN 'LEFT' THEN 'a' ELSE 'b' END END;
+                    negative := item.tag='minus' AND NOT null_source AND src.nrows>0;
+                    FOREACH arg IN ARRAY ARRAY['$len','MIN($len)','MAX($len)','+MIN($len)'] LOOP
+                        q := src.prefix||format('RETURN %s(%s,%s) AS v',op,
+                            CASE WHEN null_source THEN 'NULLIF(''ab'',''ab'')' ELSE '''ab''' END,arg);
+                        BEGIN
+                            ASSERT (SELECT count(*)=src.nrows AND
+                                           count(*) FILTER (WHERE v IS NOT DISTINCT FROM expected)=src.nrows
+                                    FROM gql.request(q,args) t(v text)),item.tag||' '||q;
+                            ASSERT NOT invalid AND NOT negative,item.tag||' '||q;
+                            successes := successes+1;
+                        EXCEPTION WHEN SQLSTATE '42000' THEN
+                            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                            ASSERT invalid AND SQLERRM = CASE WHEN arg='+MIN($len)'
+                                        THEN 'GQL arithmetic requires numeric operands'
+                                        ELSE 'GQL LEFT and RIGHT require a numeric length' END
+                                AND detail='Status: error: syntax error or access rule violation',item.tag||' '||q;
+                            type_errors := type_errors+1;
+                        WHEN SQLSTATE '22011' THEN
+                            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                            ASSERT negative AND SQLERRM='GQL substring length cannot be negative'
+                                AND detail='Status: error: data exception - substring error',item.tag||' '||q;
+                            length_errors := length_errors+1;
+                        END;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT successes=232 AND type_errors=128 AND length_errors=24;
+    PERFORM set_config('client_min_messages',saved_level,true);
+END $slice_extremum_parameters$;
 
 -- A direct numeric comparison can supply a declaration through signs.
 -- It does not change a CAST or a parameter's own declared type.
