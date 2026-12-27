@@ -1160,10 +1160,24 @@ request_child_exceptions(PGconn *conn, PggqlClientSession *session, Notices *see
 		check(len > 0 && (size_t) len < sizeof(query), "child query too long");
 		seen->event_count = 0;
 		seen->events[0] = '\0';
-		res = PQexecParams(conn, "SELECT * FROM gql.flag($1) UNION ALL "
-						   "SELECT * FROM gql.flag($1, 'warning_child')", 1, NULL, params, NULL, NULL, 0);
-		check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 0 &&
-			  seen->event_count == 0, query);
+		/* The named child alone introduces a different MATCH heading.
+		 * Both flag entry points must report its position without
+		 * executing COUNT or the failing projection. */
+		res = PQexecParams(conn,
+						   "SELECT 1, feature_id, character_position = strpos($1,'MATCH') FROM gql.flag($1) "
+						   "UNION ALL SELECT 2, feature_id, character_position = strpos($1,'MATCH') "
+						   "FROM gql.flag($1, 'warning_child') ORDER BY 1", 1, NULL, params, NULL, NULL, 0);
+		check(PQresultStatus(res) == PGRES_TUPLES_OK && seen->event_count == 0, query);
+		if (strstr(cases[i].child, "MATCH (n:Probe)"))
+		{
+			check(PQntuples(res) == 2 && strcmp(PQgetvalue(res, 0, 0), "1") == 0 &&
+				  strcmp(PQgetvalue(res, 1, 0), "2") == 0, query);
+			for (int j = 0; j < 2; j++)
+				check(strcmp(PQgetvalue(res, j, 1), "GA04") == 0 &&
+					  strcmp(PQgetvalue(res, j, 2), "t") == 0, query);
+		}
+		else
+			check(PQntuples(res) == 0, query);
 		PQclear(res);
 		pggql_client_session_begin(session);
 		expect_session_status(session, NULL, NULL);
