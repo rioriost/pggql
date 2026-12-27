@@ -31558,7 +31558,8 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 	if (!ref || !gql_is_vertical_aggregate(ref) ||
 		!((ref->unit_extremum &&
 		   (ref->aggregate == GQL_AGG_MIN || ref->aggregate == GQL_AGG_MAX)) ||
-		  (ref->unit_numeric_reduction && ref->aggregate == GQL_AGG_SUM)) ||
+		  (ref->unit_numeric_reduction &&
+		   (ref->aggregate == GQL_AGG_SUM || ref->aggregate == GQL_AGG_AVG))) ||
 		!ref->staged_scalar_input ||
 		(ref->staged_input_sql && (!plan->nested_fixed || !source->unit_extremum_compare)) ||
 		ref->unit_sort_aggregate || ref->order_key ||
@@ -31567,6 +31568,19 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 		!operand->row_scalar || !operand->compound || operand->type != NUMERICOID ||
 		operand->scalar_program || operand->wide_result_sql || operand->constructor_row_sensitive)
 		return false;
+	/* On a unit table the only nonnull input is its own average.
+	 * Above the SQL carrier limit the declared AVG scale equals the
+	 * input scale. Keep the value private until the comparison. */
+	if (ref->aggregate == GQL_AGG_AVG)
+	{
+		int64		scale;
+
+		if (ref->type != NUMERICOID || !source->unit_extremum_compare)
+			return false;
+		scale = exact_descriptor_scale(exact_operand_scale(operand, false));
+		if (scale <= GQL_MAX_EXACT_SCALE || scale > GQL_MAX_WIDE_EXACT_SCALE)
+			return false;
+	}
 	/* DISTINCT cannot remove a duplicate from this admitted unit-table operand. */
 	input = (GqlScalarSource) {.row_inputs = "i.c1", .has_framed_inputs = operand->has_framed_inputs};
 	value = operand->compound;
@@ -31577,14 +31591,14 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 		 (unit_product_choice_factor(value->right, &input) &&
 		  unit_extremum_plain_arithmetic(value->left) && wide_exact_arithmetic(value->left, &input))))
 		return wide_exact_arithmetic(value, &input);
-	if (ref->aggregate == GQL_AGG_SUM)
+	if (ref->aggregate == GQL_AGG_SUM || ref->aggregate == GQL_AGG_AVG)
 	{
 		const GqlScalarExpr *compare = source->unit_extremum_compare;
 
 		if (unit_extremum_plain_arithmetic(value))
 			return wide_exact_arithmetic(value, &input);
 		/* §20.7 SR 1 b). A direct comparison or an operator that
-		 * consumes a private exact input need not materialize SUM as
+		 * consumes a private exact input need not materialize the input as
 		 * SQL numeric. Keep NULLIF and its searched CASE equivalent. */
 		return (private_input || (compare && (compare->left == expr || compare->right == expr))) &&
 			(is_choice(value) || value->kind == GQL_SCALAR_NULLIF) &&

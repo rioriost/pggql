@@ -9699,6 +9699,79 @@ BEGIN
     ASSERT (SELECT v IS NULL FROM gql.request('RETURN AVG($nil_arg*$tenth_arg) AS v',args) AS t(v numeric));
 END $bound_average_scale$;
 \set VERBOSITY default
+
+-- §§20.9 SR 8 d) and 21.2 SR 67. A unit average of one nonnull
+-- input keeps its known scale through comparison, including both
+-- neighbours of a value halfway to the smallest SQL numeric.
+DO $average_peer$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('t',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter,
+        ROW('d',gql.pack_exact_scalar(0.1::numeric))::gql.parameter];
+    w constant text := '($t*(1/2))';
+    fn text;
+    item record;
+    form text;
+    q text;
+    actual numeric;
+    detail text;
+    saved_level text := current_setting('client_min_messages');
+    n int := 0;
+BEGIN
+    PERFORM set_config('client_min_messages','error',true);
+    FOREACH fn IN ARRAY ARRAY['AVG(%s)','AVG(ALL %s)','AVG(DISTINCT %s)'] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('$t*$d',16384),
+            (w,17383),
+            (w||'*(CASE WHEN TRUE THEN 1 ELSE 2 END)',17383),
+            (w||'*(CASE WHEN TRUE THEN 1 ELSE 1/0 END)',18383),
+            ('CASE WHEN TRUE THEN '||w||' ELSE $t END',17383),
+            ('((1/3)'||repeat('*(1/3)',16)||')',17000)
+        ) t(operand,s) LOOP
+            FOREACH form IN ARRAY ARRAY['%s','%s=NULL','(NULL)=%s'] LOOP
+                q := 'RETURN '||format(form,format(fn,item.operand))||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+                ASSERT pg_temp.bound_average_site(q,args,item.s,item.s),q;
+                IF form='%s' THEN
+                    BEGIN
+                        PERFORM FROM gql.request(q,args) t(v numeric);
+                        RAISE EXCEPTION 'material average lost a nonzero digit in %',q;
+                    EXCEPTION WHEN numeric_value_out_of_range THEN
+                        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                        ASSERT detail='Status: error: data exception - numeric value out of range',detail;
+                    END;
+                ELSE
+                    ASSERT (SELECT count(*)=1 AND bool_and(v IS NULL) FROM gql.request(q,args) t(v boolean)),q;
+                END IF;
+                n := n+1;
+            END LOOP;
+            FOREACH form IN ARRAY ARRAY['%s>0','0<%s','%s<>0','%s<>$t','%s+1-1>0'] LOOP
+                q := 'RETURN '||format(form,format(fn,item.operand))||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+                ASSERT (SELECT count(*)=1 AND bool_and(v IS TRUE) FROM gql.request(q,args) t(v boolean)),q;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+        FOR item IN SELECT * FROM (VALUES
+            ('%1$s<$t',true),('%1$s=$t',false),('%1$s=0',false),
+            ('%1$s*2=$t',true),('-%1$s<0',true),('%1$s+NULL>0',NULL),
+            ('%1$s=SUM(%2$s)',true),('EXISTS { RETURN %1$s>0 AS z }',true)
+        ) t(expr,result) LOOP
+            q := 'RETURN '||format(item.expr,format(fn,w),w)||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+            ASSERT (SELECT count(*)=1 AND bool_and(v IS NOT DISTINCT FROM item.result)
+                    FROM gql.request(q,args) t(v boolean)),q;
+            n := n+1;
+        END LOOP;
+        q := 'RETURN '||format(fn,w||'*2')||' AS v';
+        ASSERT pg_temp.bound_average_site(q,args,17383,17383),q;
+        SELECT v INTO STRICT actual FROM gql.request(q,args) t(v numeric);
+        ASSERT actual=1e-16383::numeric AND scale(actual)=16383,q;
+        n := n+1;
+    END LOOP;
+    ASSERT n=171,n;
+    PERFORM set_config('client_min_messages',saved_level,true);
+END $average_peer$;
 DROP FUNCTION pg_temp.bound_average_site(text,gql.parameter[],integer,integer);
 
 -- §§20.9 SR 8 c) and 20.21 SR 2. An outer sign preserves the unit

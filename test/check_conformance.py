@@ -1669,6 +1669,8 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/signed_open_choices", rules[key].tests.split(), key)
         for key in ("19.3:GR2", "19.3:GR3", "20.7:SR1", "20.7:SR2", "20.7:GR2", "20.21:GR5"):
             self.assertIn("query_minimum/wide_comparison_peers", rules[key].tests.split(), key)
+        for key in ("20.9:SR8", "20.9:GR3", "21.2:SR67"):
+            self.assertIn("query_type_resolution/average_peer", rules[key].tests.split(), key)
         for key in ("20.7:GR2", "20.9:GR3", "20.9:GR5", "20.21:GR5"):
             self.assertIn("query_minimum/product_choices", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, "pass" if key == "20.9:GR5" else "partial", key)
