@@ -1,3 +1,91 @@
+<a id="p1-unit141"></a>
+## P1　単位表での集約の中間値（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` で `8ebe701` から継続。ローカル main は `470e17a`。
+検証候補は `405f379beee6b719bbd2c5908097ebc960e7b65d`（tree `329bcce993f9521dfd291730de2cae7bb9d83e23`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[残件](.local-work/p0/p1-unit141/405f379/open.csv)を更新した。
+
+### C24　§20.9 GR3 を合格に変更
+
+[中間値の範囲](docs/iso_24_2_ja.md)を §5.3.2.4 の UV007 と実装に照らして確認した。
+最低適合の読取り要求では各単位表に残る非 NULL 値は最大 1 個。
+COUNT の件数、極値が保持する値、SUM の和、AVG の分割と再構成を検査した。
+引数の評価を中止する 22001・22003、最終出力での範囲検査、任意の複数行集約は区別した。
+[台帳差分](.local-work/p0/p1-unit141/405f379/bookworm/delta.json)のうち、他の 2 件は
+Cor.1 適用後のリスト切り捨て 2202F と元の 22G0B の除外理由だけを変更した。
+
+- [追跡回帰](test/sql/query_minimum.sql)の `unit_ranges` は 540 件。短い CASE と長い CASE、
+  既定・ALL・DISTINCT、数値、文字列、真理値、ノードと辺を照合。
+  COUNT は NULL 除去後の 0 と非 NULL の 1 を直接検査する。
+- [配布物の検査](.local-work/p0/p1-unit141/405f379/range140.log)でも 540 件を再実行し、
+  各版で NULL 除去の警告 84 回、型付き参照と BOOL の対照 108 件、公開値 234 件を確認。
+  [数値の尺度](.local-work/p0/p1-unit141/405f379/extended138.log)、
+  [単位 AVG](.local-work/p0/p1-unit141/405f379/average135.log)、
+  [NULL 除去](.local-work/p0/p1-unit141/405f379/elimination133.log)と
+  [libpq の回帰](.local-work/p0/p1-unit141/405f379/nested127.log)も再確認した。重複は加算しない。
+
+### 次の判定　C24 の §20.9 SR6・SR8、§21.2 SR67
+
+[PG18 の試作](.local-work/p0/p1-sites142/README.md)で、`MIN(NULL) IS NULL` などの引数が
+内部の NULL 型、極値が ANY のまま残ることを確認した。単純 CASE の WHEN IS NULL では両方が
+NULL 許容 BOOL。§19.5 の型を指定しない場合と §20.20 SR3 の真理値判定を分けて扱う。
+[規格](.local-work/p0/p1-sites142/iso.md)と[実装](.local-work/p0/p1-sites142/code.md)を参照。
+[1,920 件の照合](.local-work/p0/p1-sites142/check.log)では 192 件で内部宣言が変わった。
+[試験案 352 件](.local-work/p0/p1-sites142/fixture.sql)は修正前の引数検査で失敗、試作で成功。
+[プランナ](.local-work/p0/p1-sites142/plan.diff)と[試験関数](.local-work/p0/p1-sites142/types.diff)の差分は
+次候補の作業用。試作の結果は判定に加えず、[中間生成物](.local-work/p0/p1-sites142/removed.json)は削除した。
+比較相手、正規化、単項の符号、後続 WHEN からの型推論は未確定。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-unit141/405f379/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-unit141/405f379/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-unit141/405f379/icu141.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-unit141/405f379/verify-aux.log)各版 246 本、
+[追加の数値試験](.local-work/p0/p1-unit141/405f379/scales.log)と[丸めの対照](.local-work/p0/p1-unit141/405f379/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-unit141/405f379/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,209 / 1,326 | 117 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,205 / 1,326 | 117 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-unit141/405f379/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,208、部分 117、未検証 0。追加対照は合格 1,204、部分 117、未検証 4。
+追加の 1 件は §23.1 D9。§20.9 GR3 が部分から合格に移った。
+
+[部分 117 件](.local-work/p0/p1-unit141/405f379/open.csv)。モデルは合格 306・部分 50、
+意味論は合格 1,199・部分 115。[807 方向](.local-work/p0/p1-unit141/405f379/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-unit141/405f379/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-unit141/405f379/audits.log)、
+[抽出した C コード](.local-work/p0/p1-unit141/405f379/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-unit141/405f379/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-unit141/405f379/type141.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-unit141/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 402.4 MiB を削除した。
+[削除記録](.local-work/p0/p1-unit141/405f379/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-unit141/storage71.sh)、[配布物](.local-work/p0/p1-unit141/supplement69.sh)、
+[型比較](.local-work/p0/p1-unit141/type119.sh)、[libpq](.local-work/p0/p1-unit141/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-unit141/client133.sh)、[単位 AVG](.local-work/p0/p1-unit141/client135.sh)、[広い尺度](.local-work/p0/p1-unit141/client139.sh)、[集約の中間値](.local-work/p0/p1-unit141/client140.sh)、[補助監査](.local-work/p0/p1-unit141/audit69.sh)を実行する。
+
+- ソースアーカイブ `66acff04f63ccfedc2c463f50eb3fe6ecc78b1624d1adebc3e1bf71bb8181b05`
+- 実行入力 `c359e3b662e6c5081ae46bb76631cb031745190b1ff955a381e1851907545160`
+- 台帳入力 `534aa1fb38edb0f8e32bf385eaade9ab24fe0b24108fb010d17065fc346802b7`
+- [証拠一覧](.local-work/p0/p1-unit141/evidence.sha256) `d4a6de91a8e7f4dfadcbe3ecd2d3b76b162b78e91a382c611796d11018ec1c97`
+
 <a id="p1-extended139"></a>
 ## P1　正確数の積と 64 ビットの尺度（2026-12-28 JST）
 
