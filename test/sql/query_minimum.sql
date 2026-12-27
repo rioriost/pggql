@@ -5029,10 +5029,11 @@ END $unit_math$;
 
 -- §§19.4 and 20.9. Evaluate the child projection on each reached
 -- binding. Its value does not decide whether the result is empty.
+SAVEPOINT nested_reductions;
 DO $nested_reductions$
 DECLARE
     tiny constant gql.parameter[] := ARRAY[ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
-    parent constant text := 'MATCH (n:Witness70) OPTIONAL MATCH (n)-[e:Link70]->(b) RETURN ';
+    parent constant text := 'MATCH (n:WideParent) OPTIONAL MATCH (n)-[e:WideLink]->(b) RETURN ';
     args gql.parameter[];
     saved_level text := current_setting('client_min_messages');
     w text;
@@ -5045,6 +5046,7 @@ DECLARE
     n int := 0;
 BEGIN
     PERFORM set_config('client_min_messages','error',true);
+    PERFORM gql.request('INSERT (:WideParent)-[:WideLink]->(:WideParent)');
     FOREACH w IN ARRAY ARRAY['($x*(1/2))','((1/3)'||repeat('*(1/3)',16)||')'] LOOP
         args := CASE WHEN w LIKE '%$x%' THEN tiny ELSE ARRAY[]::gql.parameter[] END;
         FOREACH fn IN ARRAY ARRAY['MIN','MAX','SUM'] LOOP
@@ -5097,6 +5099,7 @@ BEGIN
     PERFORM set_config('client_min_messages',saved_level,true);
     ASSERT n=132,n;
 END $nested_reductions$;
+ROLLBACK TO nested_reductions;
 
 -- §19.3 GR 3 a). Compare the numerical values before rounding either
 -- one. At 1 the two exact neighbours below would both round to 1e0.
