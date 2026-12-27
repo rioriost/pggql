@@ -310,6 +310,7 @@ gql_union_type(List *types)
 	bool		any = false;
 	bool		regular = false;
 	bool		deferred_exact_scale = false;
+	int64		deferred_limit = 0;
 	uint32		open = 0;
 	uint32		unbounded = 0;
 	GqlValueType *result;
@@ -323,7 +324,17 @@ gql_union_type(List *types)
 		{
 			/* Equal numeric members may have different origins. Preserve
 			 * an unresolved scale before flattening and deduplication. */
-			deferred_exact_scale |= t->deferred_exact_scale;
+			if (t->deferred_exact_scale)
+			{
+				/* Flattening cannot recover a product's bound from its
+				 * membership descriptor. Keep the largest deferred bound
+				 * only if every deferred arm supplies one. */
+				if (!t->deferred_scale_limit || (deferred_exact_scale && !deferred_limit))
+					deferred_limit = 0;
+				else
+					deferred_limit = Max(deferred_limit, t->deferred_scale_limit);
+				deferred_exact_scale = true;
+			}
 			any |= t->open;
 			flat = list_concat(flat, t->members);
 		}
@@ -366,6 +377,7 @@ gql_union_type(List *types)
 	result->open = false;
 	result->members = material;
 	result->deferred_exact_scale = deferred_exact_scale;
+	result->deferred_scale_limit = deferred_limit;
 	return result;
 }
 

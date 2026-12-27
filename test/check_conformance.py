@@ -1707,6 +1707,13 @@ class InventoryTests(unittest.TestCase):
         for key in ("4.16.5.1:D9", "20.21:SR1"):
             self.assertIn("query_minimum/open_scale_limits", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
+        for case, keys in (
+            ("reference_scale_limits", ("4.16.5.1:D9", "20.4:SR3", "20.9:SR8", "20.21:SR1", "20.21:SR2")),
+            ("choice_scale_limits", ("4.16.5.1:D9", "20.4:SR3", "20.7:SR5", "20.21:SR1")),
+        ):
+            for key in keys:
+                self.assertIn(f"query_minimum/{case}", rules[key].tests.split(), key)
+                self.assertEqual(rules[key].verdict, "partial", key)
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.9:SR6", "20.9:SR8", "20.21:SR2"):
             for case in ("numeric_names", "projected_extrema", "numeric_extrema", "keyed_extrema"):
                 self.assertIn(f"query_minimum/{case}", rules[key].tests.split(), key)

@@ -51655,10 +51655,16 @@ numeric_choice_scales(const GqlValueType *type)
 	 * later statement, before considering any dynamic alternatives. */
 	if (type && type->family == GQL_TYPED_DEC && type->scale >= 0)
 		return single_scale(type->scale);
-	if (type && type->deferred_exact_scale && type->deferred_scale_limit > 0)
-		return (ExactScaleRange) {0, type->deferred_scale_limit};
-	if (!type || type->deferred_exact_scale || !numeric_alternatives(type))
+	if (!type || !numeric_alternatives(type))
 		return single_scale(GQL_UNKNOWN_EXACT_SCALE);
+	if (type->deferred_exact_scale)
+	{
+		if (!type->deferred_scale_limit)
+			return single_scale(GQL_UNKNOWN_EXACT_SCALE);
+		/* A CASE can also contain fixed members with larger scales. */
+		minimum = 0;
+		maximum = type->deferred_scale_limit;
+	}
 	foreach(cell, type->members)
 	{
 		const GqlValueType *member = lfirst(cell);
@@ -51731,6 +51737,19 @@ projection_numeric_declaration(const GqlScalarExpr *expr)
 	return expr->flag_property_type ? expr->flag_property_type : gql_flag_numeric_type(expr);
 }
 
+/* §20.11 SR 3 b). A property read through a node or edge reference
+ * uses the same stored scalar as a MATCH binding. The reference can
+ * carry its graph at execution instead of naming a graph here. */
+static bool
+stored_scalar_property(const GqlScalarExpr *expr)
+{
+	if (!expr || expr->kind != GQL_SCALAR_PROPERTY || !expr->open_value)
+		return false;
+	if (expr->property_graph)
+		return expr->property_graph->typed_properties;
+	return expr->left && OidIsValid(element_reference_type(scalar_natural_type(expr->left)));
+}
+
 /* IV011 limits the stored value only. A projected product can have
  * the same exact member and a much larger declared scale. Follow a
  * direct column through NEXT only while its producer is unambiguous. */
@@ -51742,10 +51761,16 @@ stored_numeric_operand(const GqlScalarExpr *expr)
 	if (!expr->request_semantics)
 		return false;
 	if (expr->kind == GQL_SCALAR_PROPERTY)
-		return expr->open_value && expr->property_graph && expr->property_graph->typed_properties;
+		return stored_scalar_property(expr);
 	if (expr->kind != GQL_SCALAR_REFERENCE || !expr->reference->map_property)
 		return false;
 	origin = projection_origin(expr->reference);
+	/* §20.9 SR 8 c). Unit MIN/MAX retain their operand declaration.
+	 * A NEXT alias can occur on either side of the aggregate. */
+	while (origin->unit_extremum && origin->map_property && origin->operand)
+		origin = projection_origin(origin->operand);
+	if (origin->kind == GQL_EXPR_COMPOUND)
+		return stored_scalar_property(origin->compound);
 	return origin->kind == GQL_EXPR_PROPERTY && origin->map_property &&
 		!origin->cast_map_property && !integer_property_cast(origin) &&
 		!origin->property_exists && !origin->pattern_property && !origin->elementwise &&

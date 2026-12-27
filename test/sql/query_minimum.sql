@@ -7244,6 +7244,133 @@ BEGIN
     END LOOP;
     ASSERT total=1080 AND pending=348;
 END $open_scale_limits$;
+
+-- §§20.4, 20.9 SR 8 c), 20.11 SR 3 b) and 20.21 SR 1-2.
+-- A supplied reference reads the same stored scalar as a MATCH.
+DO $reference_scale_limits$
+DECLARE
+    node_arg gql.node_reference;
+    edge_arg gql.edge_reference;
+    args gql.parameter[];
+    high int;
+    owner text;
+    attr text;
+    item record;
+    st int;
+    lhs text;
+    rhs text;
+    q text;
+    flags text[];
+    v gql.property_scalar;
+    rows_seen int;
+    present int;
+    want numeric;
+    pending boolean;
+    places int;
+    total int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:RefScale {x:-2,f:-2e0})-[:RefScaleArc {x:5,f:5e0}]->(:RefEnd)');
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT node_arg
+        FROM ctx25.nodes WHERE 'RefScale'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT edge_arg
+        FROM ctx25.edges WHERE label='RefScaleArc';
+    FOREACH high IN ARRAY ARRAY[16382,16383] LOOP
+        args := ARRAY[ROW('n',node_arg)::gql.parameter, ROW('e',edge_arg)::gql.parameter,
+                      ROW('h',gql.pack_exact_scalar(round(1::numeric,high)))::gql.parameter,
+                      ROW('p',gql.pack_exact_scalar(2.0000))::gql.parameter];
+        FOREACH owner IN ARRAY ARRAY['$n','$e'] LOOP
+            FOREACH attr IN ARRAY ARRAY['.x','.f','.missing'] LOOP
+                FOR item IN SELECT * FROM (VALUES
+                    ('#',1,0,0), ('-#',-1,0,0), ('MIN(-#)',-1,0,0), ('+MAX(+#)',1,0,0),
+                    ('-MIN(#)',-1,0,0), ('MAX(#)',1,0,0),
+                    ('MIN(#*$p)',2,4,0), ('MAX(#*$p)',2,4,4)
+                ) t(pattern,factor,extra,shift_by) LOOP
+                    rhs := CASE WHEN item.shift_by=0 THEN '$h' ELSE '($p*$h)' END;
+                    want := item.factor*(CASE owner WHEN '$n' THEN -2 ELSE 5 END)
+                          + CASE item.shift_by WHEN 0 THEN 1 ELSE 2 END;
+                    pending := high+item.shift_by<16383+item.extra;
+                    places := CASE WHEN pending THEN 16383 ELSE high+item.shift_by END;
+                    FOR st IN 0..4 LOOP
+                        CONTINUE WHEN st=2 AND item.pattern='#';
+                        lhs := replace(item.pattern,'#',CASE st WHEN 1 THEN 'a' ELSE owner||attr END);
+                        q := CASE WHEN st=4 THEN 'MATCH (:NoRefScale) ' ELSE '' END||'RETURN '||
+                             CASE st WHEN 1 THEN owner||attr||' AS a NEXT RETURN '||lhs
+                                     WHEN 2 THEN lhs||' AS b NEXT RETURN b' ELSE lhs END||
+                             '+'||rhs||CASE WHEN st=3 THEN ' AS c NEXT RETURN c' ELSE '' END||' AS v';
+                        flags := ARRAY(SELECT feature_id FROM gql.flag(q));
+                        ASSERT flags=ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25')),q;
+                        ASSERT flags=CASE WHEN st BETWEEN 1 AND 3 THEN ARRAY['GQ20'] ELSE ARRAY[]::text[] END,q;
+                        SELECT count(*),count(t.v),(array_agg(t.v))[1] INTO rows_seen,present,v
+                            FROM gql.request(q,args) t(v gql.property_scalar);
+                        ASSERT rows_seen=(st<>4)::int AND present=(st<>4 AND attr<>'.missing')::int,q;
+                        ASSERT pg_temp.extremum_domain(q,places,v,args,pending),q;
+                        IF present=0 THEN
+                            ASSERT v IS NULL,q;
+                        ELSIF attr='.f' THEN
+                            ASSERT (gql.unpack_numeric_scalar(v)).approximate=want::float8,q;
+                        ELSE
+                            ASSERT (gql.unpack_numeric_scalar(v)).exact=want,q;
+                            ASSERT scale((gql.unpack_numeric_scalar(v)).exact)=least(16383,high+item.shift_by),q;
+                        END IF;
+                        total := total+1;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT total=468;
+END $reference_scale_limits$;
+
+-- §20.7 SR 5 and §20.21 SR 1. A larger bound on either arm
+-- matters even when the selected value and its scale are unchanged.
+DO $choice_scale_limits$
+DECLARE
+    p gql.parameter[];
+    step record;
+    high int;
+    st int;
+    wide boolean;
+    q text;
+    flags text[];
+    v gql.property_scalar;
+    pending boolean;
+    total int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:RangeChoice {x:5})-[:RangeArc]->(:RangeLeaf)');
+    FOREACH high IN ARRAY ARRAY[16382,16383] LOOP
+        p := ARRAY[ROW('one',gql.pack_exact_scalar(1::numeric))::gql.parameter,
+                   ROW('p',gql.pack_exact_scalar(2.0000))::gql.parameter,
+                   ROW('h',gql.pack_exact_scalar(round(1::numeric,high)))::gql.parameter];
+        FOR step IN SELECT * FROM (VALUES
+            ('COALESCE(#,#)',16383),
+            ('CASE WHEN TRUE THEN # ELSE # END',16383),
+            ('COALESCE(#,n.x*$p)',16387),
+            ('CASE WHEN FALSE THEN n.x*$p ELSE # END',16387),
+            ('CASE WHEN TRUE THEN # ELSE $p*$h END',high+4),
+            ('CASE WHEN FALSE THEN $p*$h ELSE # END',high+4)
+        ) t(pattern,upper_scale) LOOP
+            FOREACH wide IN ARRAY ARRAY[false,true] LOOP
+                FOR st IN 0..2 LOOP
+                    q := 'MATCH (n:RangeChoice) OPTIONAL MATCH (n)-[e:RangeArc]->(leaf) RETURN '||
+                         replace(step.pattern,'#','n.x*$one')||
+                         CASE WHEN st=1 THEN ' AS a NEXT RETURN a' ELSE '' END||
+                         CASE WHEN wide THEN '+($p*$h)' ELSE '+$h' END||
+                         CASE WHEN st=2 THEN ' AS b NEXT RETURN b' ELSE '' END||' AS v';
+                    flags := ARRAY(SELECT feature_id FROM gql.flag(q));
+                    ASSERT flags=ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25')),q;
+                    ASSERT flags=CASE WHEN st=0 THEN ARRAY[]::text[] ELSE ARRAY['GQ20'] END,q;
+                    SELECT t.v INTO STRICT v FROM gql.request(q,p) t(v gql.property_scalar);
+                    pending := step.upper_scale>high+CASE WHEN wide THEN 4 ELSE 0 END;
+                    ASSERT pg_temp.extremum_domain(q,CASE WHEN pending THEN 16383
+                        WHEN wide THEN high+4 ELSE high END,v,p,pending),q;
+                    ASSERT (gql.unpack_numeric_scalar(v)).exact=CASE WHEN wide THEN 7 ELSE 6 END,q;
+                    total := total+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT total=72;
+END $choice_scale_limits$;
 ROLLBACK TO numeric_extrema;
 RELEASE numeric_extrema;
 
