@@ -1949,6 +1949,34 @@ execute_initial_page_batch(GqlQueryPlan *page)
 	pfree(page);
 }
 
+/* Each initial page batch owns a temporary dispatch plan. Keep a
+ * completed batch's warning, but never publish a failed batch's
+ * outcome or leave a pointer to its frame on the request stack. */
+static void
+execute_request_page_batch(GqlQueryPlan *page)
+{
+	GqlRequestState *state = &current_request->state;
+	GqlExecutionFrame *parent = state->top;
+	GqlExecutionFrame child;
+
+	gql_push_frame(state, &child);
+	gql_set_current_plan(state, page);
+	PG_TRY();
+	{
+		execute_initial_page_batch(page);
+		gql_finish_page(&child.outcome);
+		if (!gql_pop_frame(state, &child, true))
+			elog(ERROR, "unexpected GQL page context");
+	}
+	PG_CATCH();
+	{
+		/* The child may have been modified since setjmp. */
+		gql_restore_evaluation(state, parent);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+}
+
 static void
 execute_initial_page(GqlQueryPlan *page, bool session_request)
 {
@@ -1957,19 +1985,7 @@ execute_initial_page(GqlQueryPlan *page, bool session_request)
 		GqlQueryPlan *next = page->next_initial_page;
 
 		if (session_request)
-		{
-			GqlRequestState *state = &current_request->state;
-			GqlExecutionFrame child;
-
-			/* The batch owns its plan until it has consumed the last
-			 * page. On ERROR the whole request unwinds at the root. */
-			gql_push_frame(state, &child);
-			gql_set_current_plan(state, page);
-			execute_initial_page_batch(page);
-			gql_finish_page(&child.outcome);
-			if (!gql_pop_frame(state, &child, true))
-				elog(ERROR, "unexpected GQL page context");
-		}
+			execute_request_page_batch(page);
 		else
 			execute_initial_page_batch(page);
 		page = next;

@@ -12399,6 +12399,44 @@ pg_gql_test_nested_optional_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	PG_RETURN_BOOL(true);
 }
 
+/* §4.8.2 D9–10. An empty heading can describe a bag of duplicate
+ * rows. Track the parent table separately from each explicit unit
+ * input, even when none of the records has a field. */
+static void
+check_ordered_aggregate_input(const char *patterns, const char *arg, int columns)
+{
+	GqlQuery   *q = working_query(psprintf("USE ctx25 MATCH %s ORDER BY COUNT(%s) "
+										  "RETURN COUNT(*) AS k,COUNT(%s) AS c",
+										  patterns, arg, arg));
+	const GqlPageClause *page = &q->input_page;
+	const GqlPageSites *sort;
+	GqlReturnItemSites star;
+	GqlReturnItemSites count;
+
+	VERIFY(list_length(page->order_by) == 1 && list_length(q->projections) == 2);
+	sort = check_bound_page(page, page->order_by, columns, 0, false);
+	checked_return_row(q);
+	star = gql_ungrouped_item(q->sites, linitial(q->projections));
+	count = gql_ungrouped_item(q->sites, lsecond(q->projections));
+
+	/* §16.17 returns the parent table type. Only its key is amended. */
+	VERIFY(sort->key.table != sort->input.table);
+	VERIFY(count.declared->table == sort->order_result && count.declared->ordered);
+	VERIFY(!gql_unit_child_input(count.declared));
+	VERIFY(!gql_type_precedence(sort->key.record, count.row->record));
+	VERIFY(sort->key.table != count.row->table);
+
+	/* §14.11 evaluates both items on a unit input. §20.9 amends
+	 * that input again only for the explicit argument. */
+	VERIFY(star.declared == count.declared && star.row == count.row);
+	VERIFY(star.operand == star.row && count.operand == &q->sites->aggregate_row);
+	VERIFY(count.operand->table != sort->key.table);
+	VERIFY(count.operand->table != sort->input.table);
+	VERIFY(!gql_type_precedence(count.operand->record, sort->key.record));
+	VERIFY((gql_closed_field_type(count.operand->record, "n") != NULL) == (columns >= 1));
+	VERIFY((gql_closed_field_type(count.operand->record, "m") != NULL) == (columns == 2));
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_aggregate_contexts);
 
 Datum
@@ -12408,6 +12446,9 @@ pg_gql_test_aggregate_contexts(PG_FUNCTION_ARGS)
 
 	(void) fcinfo;
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	check_ordered_aggregate_input("(:N),(:N)", "1", 0);
+	check_ordered_aggregate_input("(n:N),(:N)", "n", 1);
+	check_ordered_aggregate_input("(n:N),(m:N)", "m", 2);
 	for (size_t i = 0; i < lengthof(functions); i++)
 	{
 		const char *arg = "NULLIF(CAST(n.v AS INT),CAST(m.v AS INT))";

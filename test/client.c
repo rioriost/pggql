@@ -832,6 +832,83 @@ request_count_cases(PGconn *conn, PggqlClientSession *session, Notices *seen)
 	seen->trace_events = false;
 }
 
+/* §§4.8.2 and 16.17 GR 1. Put the last key on either side of a
+ * 32-stage initial page batch. Nested pages use separate plans past 64.
+ * On four rows the first sort visits all four before the last sort
+ * fails. An EXISTS instead fails during the first caller's own pages. */
+static void
+request_page_frames(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	static const int stages[] = {32, 33, 64, 65};
+	static const struct
+	{
+		const char *input;
+		bool		child;
+		const char *last_key;
+		int			rows;			/* -1 for division by zero */
+		const char *events;
+	} cases[] = {
+		{"", false, "COUNT(NULL)", 1, "WWC"},
+		{"", false, "1/0", -1, "W"},
+		{"", true, "COUNT(NULL)", 1, "WWC"},
+		{"", true, "1/0", -1, "W"},
+		{"MATCH (:L) ", false, "COUNT(NULL)", 4, "WWWWWWWWC"},
+		{"MATCH (:L) ", false, "1/0", -1, "WWWW"},
+		{"MATCH (:L) ", true, "COUNT(NULL)", 4, "WWWWWWWWC"},
+		{"MATCH (:L) ", true, "1/0", -1, "W"},
+		{"MATCH (:Missing) ", true, "1/0", 0, "C"}
+	};
+
+	PQclear(execute(conn, "SELECT gql.request('SESSION SET GRAPH client_unit_averages')"));
+	seen->trace_events = true;
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+		for (size_t j = 0; j < sizeof(stages) / sizeof(stages[0]); j++)
+		{
+			char		sql[384];
+			PGresult   *res;
+
+			snprintf(sql, sizeof(sql),
+					 "SELECT v FROM gql.request('%s%sORDER BY COUNT(NULL) '||"
+					 "repeat('ORDER BY 1+1 ',%d)||'ORDER BY %s RETURN TRUE AS v%s') t(v boolean)",
+					 cases[i].input, cases[i].child ? "RETURN EXISTS { " : "", stages[j] - 2,
+					 cases[i].last_key, cases[i].child ? " } AS v" : "");
+			seen->event_count = 0;
+			seen->events[0] = '\0';
+			res = session_request(conn, session, sql);
+			check(!strcmp(seen->events, cases[i].events) && PQtransactionStatus(conn) == PQTRANS_IDLE, sql);
+			if (cases[i].rows < 0)
+			{
+				const char *state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+				const char *detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
+
+				check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && !strcmp(state, "22012") &&
+					  detail && !strcmp(detail, "Status: error: data exception - division by zero"), sql);
+				PQclear(res);
+				expect_session_status(session, "22012", "error: data exception - division by zero");
+				seen->event_count = 0;
+				seen->events[0] = '\0';
+				res = session_request(conn, session,
+									  "SELECT v FROM gql.request('RETURN COUNT(*) AS v') t(v bigint)");
+				check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+					  !strcmp(PQgetvalue(res, 0, 0), "1") && !strcmp(seen->events, "C"), sql);
+				expect_session_status(session, "00000", "note: successful completion");
+			}
+			else
+			{
+				check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == cases[i].rows, sql);
+				for (int row = 0; row < PQntuples(res); row++)
+					check(!strcmp(PQgetvalue(res, row, 0), "t"), sql);
+				if (cases[i].rows)
+					expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+				else
+					expect_session_status(session, "02000", "note: no data");
+			}
+			PQclear(res);
+		}
+	seen->trace_events = false;
+	PQclear(execute(conn, "SELECT gql.request('SESSION RESET GRAPH')"));
+}
+
 /* §§14.11 GR3b and 20.9 GR5b. Constant AVG operands still belong to
  * each binding occurrence, before RETURN DISTINCT removes duplicates. */
 static void
@@ -906,6 +983,7 @@ request_unit_averages(PGconn *conn, PggqlClientSession *session, Notices *seen)
 	expect_session_status(session, "01G11", "warn: null value eliminated in set function");
 	request_unit_pairs(conn, session, seen);
 	request_count_cases(conn, session, seen);
+	request_page_frames(conn, session, seen);
 	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH client_unit_averages')"));
 }
 

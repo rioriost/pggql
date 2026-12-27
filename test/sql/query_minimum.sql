@@ -6628,6 +6628,47 @@ BEGIN
     END LOOP;
 END $aggregate_contexts$;
 
+-- §§4.8.2, 14.4, 14.9 and 16.16–17. ORDER BY receives the whole
+-- input even when each occurrence has an empty heading. The next
+-- MATCH consumes every occurrence, including OPTIONAL's fallback.
+BEGIN;
+DO $inherited_page_rows$
+DECLARE
+    source record;
+    step record;
+    depth integer;
+    q text;
+    expected integer;
+BEGIN
+    PERFORM gql.request('INSERT (:PageTriple),(:PageTriple),(:PageTriple)');
+    FOR source IN SELECT * FROM (VALUES
+        ('MATCH (:Missing) ',0),('MATCH (:N) ',2),('MATCH (:N) MATCH (:N) ',4)
+    ) AS incoming(prefix,n) LOOP
+        FOR step IN SELECT * FROM (VALUES
+            ('MATCH (:Missing) ',0),('OPTIONAL MATCH (:Missing) ',1),
+            ('MATCH (:PageTriple) ',3),('OPTIONAL MATCH (:PageTriple) ',3)
+        ) AS following(body,n) LOOP
+            expected := source.n * step.n;
+            FOREACH depth IN ARRAY ARRAY[0,14,15,31] LOOP
+                q := source.prefix||'ORDER BY COUNT(NULL) '||repeat('ORDER BY 1+1 ',depth)||
+                     'ORDER BY COUNT(NULL) '||step.body||'ORDER BY COUNT(NULL) '||
+                     'RETURN COUNT(*) AS k,COUNT(*)+1 AS w,COUNT(NULL) AS c';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                   AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=expected AND count(*) FILTER
+                        (WHERE k=1 AND w=2 AND c=0)=expected
+                        FROM gql.request(q) t(k bigint,w numeric,c bigint)),q;
+                q := 'MATCH (:N) RETURN EXISTS { '||q||' } AS hit';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                   AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=2 AND count(*) FILTER
+                        (WHERE hit=(expected>0))=2 FROM gql.request(q) t(hit boolean)),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $inherited_page_rows$;
+ROLLBACK;
+
 -- §§4.8.2, 14.11 and 20.9. An operator around COUNT must preserve the
 -- current row's unit table. DISTINCT only removes duplicates afterwards.
 BEGIN;

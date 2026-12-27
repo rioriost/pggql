@@ -1694,6 +1694,10 @@ class InventoryTests(unittest.TestCase):
                              "query_minimum/projected_count_signs"} <= set(rules[key].tests.split()), key)
         self.assertTrue({"query_minimum/empty_sort_children", "query_minimum/repeated_sort_children"}
                         <= set(rules["4.8.2:D9"].tests.split()))
+        for key in ("4.8.2:D9", "4.8.2:D10"):
+            self.assertTrue({"query_minimum/aggregate_contexts", "query_minimum/inherited_page_rows",
+                             "tap/005_client"} <= set(rules[key].tests.split()), key)
+            self.assertEqual(rules[key].verdict, "partial")
         for key in ("4.8.2:D9", "4.8.2:D10", "14.11:GR3"):
             self.assertIn("query_minimum/wrapped_unit_aggregate", rules[key].tests.split(), key)
         for key in ("20.9:SR6", "20.21:SR3", "21.2:SR67"):
