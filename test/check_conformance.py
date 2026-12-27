@@ -1609,6 +1609,12 @@ class InventoryTests(unittest.TestCase):
     def test_profile_evidence(self):
         rules = iso.index()
         iso.evidence(rules)
+        for key in ("16.3:SR20", "16.3:SR25", "16.3:GR6", "19.4:GR1", "22.6:GR4", "22.13:SR2"):
+            self.assertIn("query_iso_flags/where_exists_headings", rules[key].tests.split(), key)
+        for key in ("16.3:SR25", "22.6:GR4"):
+            self.assertEqual(rules[key].verdict, "partial", key)
+        for key in ("22.6:GR5", "22.6:GR6", "22.6:GR7"):
+            self.assertEqual(rules[key].verdict, "pass", key)
         for key in ("16.3:SR20", "16.3:GR6", "19.4:SR2", "19.4:GR1", "22.13:SR2"):
             self.assertIn("query_iso_flags/exists_match_headings", rules[key].tests.split(), key)
         for key in ("16.3:SR20", "16.3:GR6", "22.13:SR2", "14.10:SR4", "16.17:SR1"):
@@ -1734,7 +1740,6 @@ class InventoryTests(unittest.TestCase):
                              ("4.14.4.3:L1.2", "query_type_resolution/strict_candidates"),
                              ("14.1:SR2", "query_binding_tables/output_sites"),
                              ("14.2:SR8", "query_minimum/child_sites"),
-                             ("16.3:SR25", "query_minimum/pattern_sites"),
                              ("22.6:GR7", "query_minimum/pattern_sites"),
                              ("14.2:SR9", "query_binding_tables/working_types"),
                              ("14.4:SR6", "query_binding_tables/working_types"),
@@ -1944,7 +1949,7 @@ class InventoryTests(unittest.TestCase):
         for key, verdict in (("19.4:SR2", "pass"), ("21.3:SR23", "partial")):
             self.assertIn("query_minimum/witness_scope", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, verdict)
-        for key, verdict in (("16.3:SR21", "pass"), ("16.3:SR25", "pass"),
+        for key, verdict in (("16.3:SR21", "pass"), ("16.3:SR25", "partial"),
                              ("21.3:SR22", "partial"), ("21.3:SR23", "partial")):
             self.assertIn("query_minimum/owner_scope", rules[key].tests.split())
             self.assertIn("query_minimum/pattern_sites", rules[key].tests.split())

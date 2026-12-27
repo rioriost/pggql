@@ -12633,6 +12633,27 @@ check_exists_heading_names(const GqlValueType *row, char *names)
 	VERIFY(!remaining);
 }
 
+/* The WHERE fixtures have exactly one direct EXISTS. Locate its plan
+ * on either side of AND, but keep the whole condition for SR 25. */
+static const GqlPredicate *
+where_exists_term(const GqlPredicate *predicate)
+{
+	VERIFY(predicate);
+	check_stack_depth();
+	if (predicate->kind == GQL_PREDICATE_AND)
+	{
+		const GqlPredicate *left = where_exists_term(predicate->data.operands.left);
+		const GqlPredicate *right = where_exists_term(predicate->data.operands.right);
+
+		VERIFY(!left || !right);
+		return left ? left : right;
+	}
+	VERIFY(predicate->kind == GQL_PREDICATE_TEST);
+	if (predicate->data.test.comparison == GQL_COMPARE_IS_NOT_NULL)
+		return NULL;
+	return predicate;
+}
+
 /* §§19.4, 16.3 and 22.13. Observe the two complete GPBT operands
  * before removing overlapping names. This does not decide which
  * correlated forms require a feature diagnostic. */
@@ -12692,7 +12713,7 @@ pg_gql_test_exists_match_heading(PG_FUNCTION_ARGS)
 				end = parent->match_clauses[i].end;
 				break;
 			}
-		child = predicate_exists_child(predicate);
+		child = predicate_exists_child(where_exists_term(predicate));
 		caller = gql_pattern_sites(parent, &parent->sites->linear.input, end, predicate).expression.record;
 	}
 	VERIFY(child->sites && child->sites->match_count == 1 && !child->quantified);

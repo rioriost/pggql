@@ -6654,13 +6654,17 @@ BEGIN
     q := 'MATCH (:N) WHERE EXISTS { MATCH (m:N) RETURN m }
           RETURN EXISTS { MATCH (m:N) RETURN UNKNOWN AS v } AS hit,
                  EXISTS { MATCH (m:N) WHERE FALSE RETURN UNKNOWN AS v } AS miss';
-    positions := ARRAY[strpos(q,'MATCH (m:N) RETURN UNKNOWN'),strpos(q,'MATCH (m:N) WHERE FALSE')];
+    positions := ARRAY[strpos(q,'MATCH (m:N) RETURN m'),strpos(q,'MATCH (m:N) RETURN UNKNOWN'),
+                       strpos(q,'MATCH (m:N) WHERE FALSE')];
     ASSERT pg_temp.check_heading_flags(q,positions)
        AND pg_temp.check_heading_flags(q,positions,'ctx25'),q;
     ASSERT (SELECT count(*)=2 AND bool_and(hit IS TRUE AND miss IS FALSE)
             FROM gql.request(q) t(hit boolean,miss boolean));
-    -- The same result with anonymous patterns in RETURN needs no flag.
+    -- With anonymous patterns in RETURN only the WHERE child needs GA04.
     q := replace(replace(q,'(m:N) RETURN UNKNOWN','(:N) RETURN UNKNOWN'),'(m:N) WHERE FALSE','(:N) WHERE FALSE');
+    ASSERT pg_temp.check_heading_flags(q,positions[1:1])
+       AND pg_temp.check_heading_flags(q,positions[1:1],'ctx25'),q;
+    q := replace(q,'(m:N) RETURN m','(:N) RETURN TRUE AS ok');
     ASSERT pg_temp.check_heading_flags(q, ARRAY[]::integer[])
        AND pg_temp.check_heading_flags(q, ARRAY[]::integer[], 'ctx25'),q;
     ASSERT (SELECT count(*)=2 AND bool_and(hit IS TRUE AND miss IS FALSE)
@@ -7594,7 +7598,8 @@ DECLARE
         CASE WHEN swapped THEN left_operand ELSE right_operand END);
 BEGIN
     ASSERT pg_temp.check_heading_flags(q,
-        ARRAY[1,strpos(q,'MATCH (m:MiddleOrder482)'),strpos(q,'MATCH (z:EndOrder482)')]),q;
+        ARRAY[1,strpos(q,'MATCH (m:MiddleOrder482)'),strpos(q,'MATCH (p:LeftOrder482)'),
+              strpos(q,'MATCH (p:RightOrder482)'),strpos(q,'MATCH (z:EndOrder482)')]),q;
     RETURN (SELECT count(*)=4 AND count(*) FILTER (WHERE is_left)=2
                    AND bool_and(is_left IS NOT DISTINCT FROM is_high)
                    AND bool_and(is_left IS NOT DISTINCT FROM marked)

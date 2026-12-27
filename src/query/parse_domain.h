@@ -74,6 +74,7 @@ typedef struct GqlFlagBindingScope
 	const struct GqlFlagBindingScope *outer;
 	const GqlQuery *query;
 	int			first_path;		/* First whole-path declaration, plus one. */
+	const GqlPredicate *condition; /* Completed graph WHERE, excluding inline predicates. */
 	int			working_end;
 	int			end;
 } GqlFlagBindingScope;

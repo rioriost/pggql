@@ -1671,6 +1671,7 @@ BEGIN
             ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'
                          ORDER BY character_position) =
                 CASE WHEN starts_with(q,'MATCH (n) MATCH ') THEN ARRAY[1,11,pos]
+                     WHEN starts_with(q,'MATCH (n) WHERE EXISTS') THEN ARRAY[1,strpos(q,'MATCH (z)'),pos]
                      WHEN starts_with(q,'MATCH (n) ') THEN ARRAY[1,pos]
                      ELSE ARRAY[pos] END,q;
         END IF;
@@ -1707,6 +1708,9 @@ BEGIN
         ELSIF q = 'MATCH (n:M) RETURN n AS v ORDER BY CASE WHEN TRUE THEN v ELSE n END' THEN
             ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
                          ORDER BY character_position,feature_id)=ARRAY['GA04@1','GQ14@36','GA07@63'],q;
+        ELSIF starts_with(q,'MATCH (n) WHERE EXISTS') THEN
+            ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'
+                         ORDER BY character_position)=ARRAY[1,strpos(q,'MATCH (z)')],q;
         ELSIF starts_with(q,'MATCH (n) ') THEN
             ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[1],q;
         ELSE

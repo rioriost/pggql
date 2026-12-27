@@ -97,6 +97,7 @@ typedef struct GqlExistsHeadingFlag
 {
 	const char *start;
 	int			parent_end;
+	const GqlFlagBindingScope *condition_scope;
 	List	   *candidate;
 } GqlExistsHeadingFlag;
 
@@ -140,6 +141,7 @@ typedef struct GqlBindingSearch
 	List	  **procedure_inputs;	/* Shared NEXT inputs seen by a MATCH predicate. */
 	bool		descend;
 	bool		select_scope;
+	bool		simple_condition;	/* Only proven references in the enclosing search condition. */
 	bool		unpublished;	/* A nested MATCH can declare this name afresh. */
 } GqlBindingSearch;
 
@@ -5685,6 +5687,8 @@ parse_graph_pattern(GqlParser *parser, GqlQuery *query, int *written_edges, cons
 			parser->flag_scope.predicate_groups = collect_query_groups(query);
 		}
 		query->where = parse_predicate(parser, 0, true);
+		if (parser->flags)
+			parser->flag_scope.clause->condition = query->where;
 		parser->quoted_match_scope = scope.outer;
 		list_free(parser->flag_scope.predicate_groups);
 		parser->flag_scope.predicate_groups = NIL;
@@ -5849,17 +5853,72 @@ fixed_match_headings(const GqlQuery *query)
 	return !conflict;
 }
 
+/* Use the same width limit when another EXISTS in the condition
+ * makes us inspect a sibling that was not itself recorded. */
 static bool
-different_headings(List *incoming, List *candidate)
+fixed_child_headings(const GqlQuery *match)
+{
+	return match->nmatch_clauses == 0 &&
+		match->npatterns + 2 * match->written_edges <= GQL_FIXED_PACKED_WIDTH_THRESHOLD &&
+		fixed_match_headings(match);
+}
+
+static bool
+heading_has_extra(const List *names, const List *other)
 {
 	ListCell   *name;
 
-	if (list_length(incoming) != list_length(candidate))
-		return true;
-	foreach(name, candidate)
-		if (!binding_name_in_list(lfirst(name), incoming))
+	foreach(name, names)
+		if (!binding_name_in_list(lfirst(name), other))
 			return true;
 	return false;
+}
+
+static bool
+different_headings(const List *incoming, const List *candidate)
+{
+	return list_length(incoming) != list_length(candidate) || heading_has_extra(candidate, incoming);
+}
+
+typedef struct GqlConditionFields
+{
+	const List *declared;
+	List	  **required;
+} GqlConditionFields;
+
+static bool
+remember_condition_field(const char *name, const void *context)
+{
+	const GqlConditionFields *fields = context;
+
+	if (binding_name_in_list(name, fields->declared) && !binding_name_in_list(name, *fields->required))
+		*fields->required = lappend(*fields->required, unconstify(char *, name));
+	return false;
+}
+
+/* §16.3 SR25. The incoming names not redeclared here survive. Add
+ * exposed references from the entire graph WHERE, including those
+ * written after a child. A repeated declaration alone is not proof
+ * of such a reference. Compute this lower bound once per clause. */
+static List *
+condition_fields(const GqlFlagBindingScope *scope, const List *visible)
+{
+	List	   *declared = NIL;
+	List	   *required = NIL;
+	ListCell   *cell;
+	GqlConditionFields fields = {.required = &required};
+	GqlBindingSearch search = {.test = remember_condition_field, .context = &fields,
+		.simple_condition = true, .descend = true};
+
+	for (int i = scope->working_end; i < scope->end; i++)
+		declared = collect_yield_pattern_names(&scope->query->patterns[i], declared, true);
+	foreach(cell, visible)
+		if (!binding_name_in_list(lfirst(cell), declared))
+			required = lappend(required, lfirst(cell));
+	fields.declared = declared;
+	(void) predicate_references_binding(scope->condition, &search);
+	list_free(declared);
+	return required;
 }
 
 /* §19.4 GR1 starts a unit table with the caller's record. RETURN
@@ -5869,11 +5928,11 @@ static void
 flag_exists_headings(GqlParser *parser, const GqlQuery *parent)
 {
 	List	   *visible = NIL;
+	List	   *required = NIL;
+	const GqlFlagBindingScope *scope = NULL;
 	ListCell   *cell;
 	int			end = 0;
 
-	if (parent->grouping != GQL_GROUP_NONE)
-		return;
 	foreach(cell, parser->flag_exists_headings)
 	{
 		const GqlExistsHeadingFlag *child = lfirst(cell);
@@ -5881,9 +5940,25 @@ flag_exists_headings(GqlParser *parser, const GqlQuery *parent)
 		Assert(end <= child->parent_end && child->parent_end <= parent->npatterns);
 		while (end < child->parent_end)
 			visible = collect_yield_pattern_names(&parent->patterns[end++], visible, true);
-		if (different_headings(visible, child->candidate))
+		if (child->condition_scope)
+		{
+			if (scope != child->condition_scope)
+			{
+				scope = child->condition_scope;
+				Assert(scope->end == end && scope->condition);
+				list_free(required);
+				required = condition_fields(scope, visible);
+			}
+			/* Even if implicit correlation adds more names, no
+			 * projection can invent a name outside the prefix. */
+			if (heading_has_extra(child->candidate, visible) ||
+				heading_has_extra(required, child->candidate))
+				flag_feature(parser, "GA04", child->start);
+		}
+		else if (parent->grouping == GQL_GROUP_NONE && different_headings(visible, child->candidate))
 			flag_feature(parser, "GA04", child->start);
 	}
+	list_free(required);
 	list_free(visible);
 }
 
@@ -6647,20 +6722,20 @@ next_statements:
 	expr->exists_match = match;
 done:
 	/* §24.3 checks the written GPBT before §19.4 SR2 introduces
-	 * an implicit MATCH. Predicate input needs its own SR25 projection.
-	 * Keep the child's declarations separate from the root sequence. */
+	 * an implicit MATCH. A graph WHERE sees the complete clause
+	 * range; an inline predicate still has an unfinished scope. */
 	if (parser->flags && start.match_flag_query && outer_scope.query == start.match_flag_query &&
-		!outer_scope.clause && !terminal_order && !start.inside_aggregate &&
+		(!outer_scope.clause || outer_scope.clause->end > outer_scope.clause->working_end) &&
+		!terminal_order && !start.inside_aggregate &&
 		outer_let == NIL && !outer_for && parser->flag_scope.query == match &&
-		parser->flag_scope.first_match_start && match->nmatch_clauses == 0 &&
-		!match->exists_graph_pattern &&
-		match->npatterns + 2 * match->written_edges <= GQL_FIXED_PACKED_WIDTH_THRESHOLD &&
-		fixed_match_headings(match))
+		parser->flag_scope.first_match_start && !match->exists_graph_pattern &&
+		fixed_child_headings(match))
 	{
 		GqlExistsHeadingFlag *child = palloc0(sizeof(GqlExistsHeadingFlag));
 
 		child->start = parser->flag_scope.first_match_start;
 		child->parent_end = outer_scope.query->npatterns;
+		child->condition_scope = outer_scope.clause;
 		for (int i = 0; i < match->npatterns; i++)
 			child->candidate = collect_yield_pattern_names(&match->patterns[i], child->candidate, true);
 		parser->flag_exists_headings = lappend(parser->flag_exists_headings, child);
@@ -13108,7 +13183,33 @@ expr_references_binding(const GqlExpr *expr, const GqlBindingSearch *search)
 		return false;
 	check_stack_depth();
 	if (expr->kind == GQL_EXPR_EXISTS)
+	{
+		/* §§20.12 SR10, 16.3 SR25. A child RETURN can use an outer
+		 * field without an intervening search condition. Its local
+		 * declarations shadow references, but are not references
+		 * themselves. Do not cross a second WHERE or a deeper child. */
+		if (search->simple_condition && search->descend)
+		{
+			const GqlQuery *match = expr->exists_match;
+			GqlBindingSearch local = {.outer = search, .simple_condition = true};
+			ListCell   *cell;
+			bool		found = false;
+
+			if (!fixed_child_headings(match))
+				return false;
+			for (int i = 0; i < match->npatterns; i++)
+				local.locals = collect_yield_pattern_names(&match->patterns[i], local.locals, true);
+			foreach(cell, match->projections)
+				if (expr_references_binding(lfirst(cell), &local))
+				{
+					found = true;
+					break;
+				}
+			list_free(local.locals);
+			return found;
+		}
 		return search->descend && exists_references_binding(expr->exists_match, search);
+	}
 	return binding_matches(expr->variable, search) ||
 		scalar_references_binding(expr->compound, search) ||
 		expr_references_binding(expr->operand, search);
@@ -13127,10 +13228,15 @@ scalar_references_binding(const GqlScalarExpr *scalar, const GqlBindingSearch *s
 {
 	check_stack_depth();
 	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
+	{
+		if (search->simple_condition && (scalar->kind == GQL_SCALAR_CASE ||
+										scalar->kind == GQL_SCALAR_SIMPLE_CASE))
+			return false;
 		if (expr_references_binding(scalar->reference, search) ||
 			scalar_references_binding(scalar->left, search) ||
 			(scalar->otherwise != NULL && scalar_references_binding(scalar->right, search)))
 			return true;
+	}
 	return false;
 }
 

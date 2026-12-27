@@ -297,7 +297,11 @@ BEGIN
             FOREACH operand IN ARRAY ARRAY['(m:C20Many) WHERE %s','(m:C20Many WHERE %s)'] LOOP
                 q := 'MATCH '||prefix||' OPTIONAL MATCH '||format(operand,c.condition)||' RETURN m.v AS v';
                 expected := ARRAY['GA04@'||strpos(q,'MATCH (m:')];
-                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=expected,q;
+                IF starts_with(operand,'(m:C20Many)') AND starts_with(c.condition,'EXISTS') THEN
+                    expected := array_append(expected,'GA04@'||strpos(q,'MATCH (x:C20One)'));
+                END IF;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position)=expected,q;
                 IF strpos(q,'=')>0 THEN
                     expected := array_append(expected,'GA04@'||strpos(q,'='));
                 END IF;
@@ -335,11 +339,16 @@ BEGIN
             q := format('MATCH (m:C20Many) WHERE EXISTS { MATCH (%1$s:C20Many) RETURN TRUE AS hit }
                          MATCH (%2$s:C20Many) RETURN %2$s.v AS v',child_name,next_name);
             expected := ARRAY['GA04@1'];
+            IF child_name='x' THEN
+                expected := array_append(expected,'GA04@'||strpos(q,'MATCH (x:C20Many) RETURN TRUE'));
+            END IF;
             IF next_name='x' THEN
                 expected := array_append(expected,'GA04@'||strpos(q,'MATCH (x:C20Many) RETURN x.v'));
             END IF;
-            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=expected,q;
-            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading'))=expected,q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position)=expected,q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                         ORDER BY character_position)=expected,q;
             rows_expected := CASE WHEN next_name='m' THEN ARRAY[11,13] ELSE ARRAY[11,11,13,13] END;
             ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
                          FROM gql.request(q) t(v gql.property_scalar) ORDER BY 1)=rows_expected,q;
@@ -425,6 +434,11 @@ BEGIN
 
     -- SR25 projects the referenced candidate fields, not the whole pattern.
     q := 'MATCH (a:C20One),(b:C20Many) WHERE EXISTS { MATCH (x:C20One) RETURN TRUE AS ok } RETURN TRUE AS v';
+    expected := ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (x:')];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                 ORDER BY character_position)=expected,q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                 ORDER BY character_position)=expected,q;
     ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'WHERE','','x',false),q;
     ASSERT ARRAY(SELECT v FROM gql.request(q) t(v boolean))=ARRAY[true,true],q;
     -- §19.4 SR3 adds only RETURN. A written MATCH remains subject to CR1.
@@ -432,8 +446,118 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY feature_id)
            =ARRAY['GA04@17','GQ22@17'],q;
     ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
-    PERFORM gql.request('SESSION RESET GRAPH');
 END $exists_match_headings$;
+
+-- §§16.3 SR25, 19.4 GR1 and 22.6 GR7. The whole search condition
+-- determines the child record, including references after EXISTS.
+DO $where_exists_headings$
+DECLARE
+    c record;
+    label text;
+    spelling text;
+    probe text;
+    q text;
+    expected text[];
+    vals integer[];
+BEGIN
+    FOR c IN SELECT * FROM (VALUES
+        ('%s',                                    '(:C20One)',             '',   '',   true, true),
+        ('%s',                                    '(x:C20One)',            '',   'x',  false,true),
+        ('%s',                                    '(x:C20Missing)',        '',   'x',  false,false),
+        ('m IS NOT NULL AND %s',                  '(:C20One)',             'm',  '',   false,true),
+        ('%s AND m IS NOT NULL',                  '(:C20One)',             'm',  '',   false,true),
+        ('%s AND b IS NOT NULL',                  '(x:C20One)',            'b',  'x',  false,true),
+        ('m IS NOT NULL AND %s',                  '(m:C20Many)',           'm',  'm',  true, true),
+        ('%s AND m IS NOT NULL',                  '(m:C20One)',            'm',  'm',  true, false),
+        ('m IS NOT NULL AND %s AND b IS NOT NULL','(m:C20Many)',           'm,b','m',  false,true),
+        ('m IS NOT NULL AND %s AND b IS NOT NULL','(b:C20One),(m:C20Many)','m,b','b,m',true, true)
+    ) cases(condition,pattern,outer_names,inner_names,comparable,hit) LOOP
+        FOREACH label IN ARRAY ARRAY['C20Many','C20Missing'] LOOP
+            FOREACH spelling IN ARRAY ARRAY['EXISTS { MATCH %s RETURN TRUE AS present }',
+                                             'EXISTS { %s }','EXISTS (%s)'] LOOP
+                probe := format(spelling,c.pattern);
+                q := format('MATCH (m:%s),(b:C20One) WHERE %s RETURN m.v AS v',
+                            label,format(c.condition,probe));
+                expected := ARRAY['GA04@1'];
+                IF NOT c.comparable AND strpos(probe,'MATCH')>0 THEN
+                    expected := array_append(expected,'GA04@'||(strpos(q,probe)+strpos(probe,'MATCH')-1));
+                END IF;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position)=expected,q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                             ORDER BY character_position)=expected,q;
+                ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'WHERE',c.outer_names,
+                                                    c.inner_names,c.comparable),q;
+                vals := CASE WHEN label='C20Many' AND c.hit THEN ARRAY[11,13] ELSE ARRAY[]::integer[] END;
+                ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
+                             FROM gql.request(q) t(v gql.property_scalar) ORDER BY 1)=vals,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+
+    -- Only the child's RETURN mentions m. The anonymous candidate still
+    -- has no projected fields, irrespective of the child's output alias.
+    FOR c IN SELECT * FROM (VALUES
+        ('TRUE AS hit','',true), ('m AS captured','m',false)
+    ) cases(item,outer_names,comparable) LOOP
+        q := format('MATCH (m:C20Many),(b:C20One) WHERE EXISTS { MATCH (:C20One) RETURN %s } RETURN m.v AS v',
+                    c.item);
+        expected := CASE WHEN c.comparable THEN ARRAY['GA04@1']
+                         ELSE ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (:C20One)')] END;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                     ORDER BY character_position)=expected,q;
+        ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'WHERE',c.outer_names,'',c.comparable),q;
+        ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
+                     FROM gql.request(q) t(v gql.property_scalar) ORDER BY 1)=ARRAY[11,13],q;
+    END LOOP;
+
+    -- A previous clause contributes m even without a reference in WHERE.
+    -- Redeclaring m removes it before projection into the child.
+    FOR c IN SELECT * FROM (VALUES
+        ('(:C20One)', '(:C20One)', 'm', '', false, 2),
+        ('(:C20One)', '(m:C20Many)', 'm', 'm', true, 2),
+        ('(m:C20Many)', '(:C20One)', '', '', true, 1)
+    ) cases(second,child,outer_names,inner_names,comparable,roots) LOOP
+        q := format('MATCH (m:C20Many) MATCH %s WHERE EXISTS { MATCH %s RETURN TRUE AS ok } RETURN m.v AS v',
+                    c.second,c.child);
+        expected := ARRAY['GA04@1'];
+        IF c.roots=2 THEN
+            expected := array_append(expected,'GA04@'||strpos(q,'MATCH (:C20One)'));
+        END IF;
+        IF NOT c.comparable THEN
+            expected := array_append(expected,'GA04@'||(strpos(q,'EXISTS')+length('EXISTS { ')));
+        END IF;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                     ORDER BY character_position)=expected,q;
+        ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'WHERE',c.outer_names,
+                                            c.inner_names,c.comparable),q;
+        ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
+                     FROM gql.request(q) t(v gql.property_scalar) ORDER BY 1)=ARRAY[11,13],q;
+    END LOOP;
+
+    -- Current correlation on a repeated declaration alone is an observation.
+    -- Whether it constitutes a reference to the parent's m remains open.
+    q := 'MATCH (m:C20Many),(b:C20One) WHERE EXISTS { MATCH (m:C20One) RETURN TRUE AS ok } RETURN TRUE AS v';
+    ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'WHERE','m','m',true),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
+    -- The written query uses graph-pattern shorthands throughout.
+    -- Record the current identity correlation separately from GA04.
+    FOR c IN SELECT * FROM (VALUES
+        ('EXISTS { (m:C20One) }',0), ('EXISTS { (x:C20One) }',2),
+        ('EXISTS { (:C20One) }',2), ('m IS NOT NULL AND EXISTS { (m:C20One) }',0)
+    ) cases(condition,hits) LOOP
+        q := 'MATCH (:C20Many) RETURN EXISTS { (m:C20Many) WHERE '||c.condition||' } AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'flag_optional_heading')),q;
+        ASSERT (SELECT count(*)=2 AND count(*) FILTER (WHERE v)=c.hits
+                FROM gql.request(q) t(v boolean)),q;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $where_exists_headings$;
 
 ROLLBACK;
 
