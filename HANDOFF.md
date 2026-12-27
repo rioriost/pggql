@@ -1,3 +1,82 @@
+<a id="p1-nullsum123"></a>
+## P1　単位 SUM に渡す NULLIF と検索 CASE（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` で `8963375` から継続。ローカル main は `470e17a`。
+検証候補は `3746350a1718cf4bf03f12097c5a9263bd2987b1`（tree `2ac6f76b7dc7e69e5631d5e9b6e5235ad39d9a23`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[残件](.local-work/p0/p1-nullsum123/3746350/open.csv)を更新した。
+
+### C23・C24　§20.7 SR1・GR2 と §20.9 GR3・GR5
+
+`$x` が 10 の −16,383 乗、`W` が `$x*(1/2)` のとき、`SUM(NULLIF(W,0))>0` は
+22003 で失敗し、同値な検索 CASE は TRUE を返した。[観測](.local-work/p0/p1-choices122/README.md)、
+[規格](.local-work/p0/p1-choices122/spec.md)と[レビュー](.local-work/p0/p1-choices122/review.md)を参照。
+
+- [プランナ](src/query/plan.c)で比較に直接渡す単位 SUM が、NULLIF の結果を SQL numeric に
+  変換せずに使えるようにした。最終的な SQL 出力で非ゼロの桁が失われる場合は 22003 を維持する。
+- [回帰](test/sql/query_minimum.sql)に比較 132 件、数値出力と到達時のゼロ除算を各 12 件追加した。
+  [配布物](.local-work/p0/p1-nullsum123/3746350/nullsum122.log)は各版で 315 件中 4 件が改善。
+  別の 1,008 組で検索 CASE と一致し、72 件が TRUE、24 件が本来の 22012 に戻った。
+  警告 408 件の状態コードと詳細、[乗算の実行回数](test/t/004_session.pl) 162 件も確認した。
+- [4 規則の根拠](.local-work/p0/p1-nullsum123/3746350/bookworm/delta.json)を更新。
+  集約の全経路と一般の式の同値性は未確定で、部分判定を維持した。
+
+### 次の調査　単位集約と比較の間の算術
+
+[両版の観測](.local-work/p0/p1-sum124/consumer.sql)で、比較前に単項符号、加減乗算、除算を挟むと
+22003 が残る。[原因](.local-work/p0/p1-sum124/code.md)と[除算の対照](.local-work/p0/p1-sum124/div.sql)を参照。
+尺度 1000 の商で有効数字が失われる場合を区別する。
+[開放プロパティを使う SUM・AVG](.local-work/p0/p1-sum124/scope.md)では数値だけの共用型を
+単一の数値型として扱う根拠がなく、§20.9 SR8(d) は部分判定を維持する。試作は合格に含めない。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-nullsum123/3746350/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-nullsum123/3746350/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-nullsum123/3746350/icu123.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-nullsum123/3746350/verify-aux.log)各版 230 本、
+[追加の数値試験](.local-work/p0/p1-nullsum123/3746350/scales.log)と[丸めの対照](.local-work/p0/p1-nullsum123/3746350/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-nullsum123/3746350/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,207 / 1,326 | 119 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,203 / 1,326 | 119 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-nullsum123/3746350/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,206、部分 119、未検証 0。追加対照は合格 1,202、部分 119、未検証 4。
+追加の 1 件は §23.1 D9。合格数と部分判定の件数は前回と同じ。
+
+[部分 119 件](.local-work/p0/p1-nullsum123/3746350/open.csv)。モデルは合格 306・部分 50、
+意味論は合格 1,197・部分 117。[807 方向](.local-work/p0/p1-nullsum123/3746350/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-nullsum123/3746350/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-nullsum123/3746350/audits.log)、
+[抽出した C コード](.local-work/p0/p1-nullsum123/3746350/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-nullsum123/3746350/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-nullsum123/3746350/type123.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-nullsum123/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 402.1 MiB を削除した。
+[削除記録](.local-work/p0/p1-nullsum123/3746350/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-nullsum123/storage71.sh)、[配布物](.local-work/p0/p1-nullsum123/supplement69.sh)、
+[補助監査](.local-work/p0/p1-nullsum123/audit69.sh)を実行する。
+
+- ソースアーカイブ `5e540dd1efded05923612e630c251e8ae4b9617db6b8a83b433ab675ec5c76d7`
+- 実行入力 `1bb0e3d96b87d1b1677068fb6fa15e23bd2325f76a8cfd285dc4992f0e5809cb`
+- 台帳入力 `dcbb9ca264d85741ae6c096dca9ea25b49020228a0b6cc74304ba59455799684`
+- [証拠一覧](.local-work/p0/p1-nullsum123/evidence.sha256) `97909c824b6996f59a07e25a0c22d6b438c7477b7566b547f3646e97d3b2bd7b`
+
 <a id="p1-dynamic121"></a>
 ## P1　開放プロパティと確定した宣言尺度（2026-12-28 JST）
 
