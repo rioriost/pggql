@@ -14387,6 +14387,24 @@ flag_sort_family(const GqlExpr *expr, GqlSortScope scope)
 	return expr->kind == GQL_EXPR_COMPOUND ? flag_sort_scalar(expr->compound, scope) : 0;
 }
 
+static bool flag_null_results(const GqlScalarExpr *expr);
+
+/* §14.11 SR 11 and §21.2 SR 67 b). A RETURN column already has
+ * its declaration when used by a terminal key or a later statement.
+ * Only proven untyped results take ID085. Keep unresolved properties
+ * and parameters unknown, and leave direct comparisons contextual. */
+static bool
+flag_default_null_column(GqlSortScope scope, const GqlExpr *item)
+{
+	/* LET assignment uses this traversal for a separate store check. */
+	if (scope.store_input || scope.query->is_select)
+		return false;
+	if (gql_is_vertical_aggregate(item) &&
+		(item->aggregate == GQL_AGG_MIN || item->aggregate == GQL_AGG_MAX))
+		item = item->operand;
+	return item && item->kind == GQL_EXPR_COMPOUND && flag_null_results(item->compound);
+}
+
 /* The initializer sees only the producer's inputs. Memoize by
  * producer and expression so a chain of repeated CASE arms does not
  * visit its predecessors exponentially. The cache lives for one page. */
@@ -14410,8 +14428,11 @@ flag_sort_column(GqlSortScope scope, const GqlExpr *item)
 	{
 		scope.projected = false;
 		entry->family = 0;
-		entry->family = item->kind == GQL_EXPR_PROPERTY ?
-			flag_field_family(scope, item) : flag_sort_family(item, scope);
+		if (flag_default_null_column(scope, item))
+			entry->family = gql_carrier_family(GQL_DEFAULT_NULL_OID);
+		else
+			entry->family = item->kind == GQL_EXPR_PROPERTY ?
+				flag_field_family(scope, item) : flag_sort_family(item, scope);
 	}
 	return entry->family;
 }
@@ -14923,6 +14944,11 @@ flag_shape_reference(GqlSortScope scope, const GqlExpr *ref)
 		if (item->kind == GQL_EXPR_PROPERTY)
 		{
 			entry->shape = flag_shape_field(scope, flag_shape_reference(scope, item), field);
+			break;
+		}
+		if (!field && flag_default_null_column(scope, item))
+		{
+			entry->shape.family = gql_carrier_family(GQL_DEFAULT_NULL_OID);
 			break;
 		}
 		foreach(cell, item->compound->constructor_items)

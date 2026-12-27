@@ -2402,6 +2402,55 @@ BEGIN
     END LOOP;
     ASSERT n=896,n;
 END $null_choice_comparisons$;
+
+-- §21.2 SR67. A direct NULL can take a numeric comparison context.
+-- After RETURN, compare the published ID085 declaration instead.
+DO $published_null_comparisons$
+DECLARE
+    arg text;
+    fixture record;
+    marked text;
+    q text;
+    expected integer[];
+BEGIN
+    FOREACH arg IN ARRAY ARRAY['NULL','(NULL)','COALESCE(NULL,NULL)','NULLIF(NULL,NULL)',
+        'NULLIF(NULL,1)','CASE WHEN TRUE THEN (NULL) ELSE (NULL) END','MIN(NULL)','MAX((NULL))'] LOOP
+        FOR fixture IN SELECT * FROM (VALUES
+            ('RETURN 1 = # AS v'),
+            ('RETURN 1 AS x, # AS y ORDER BY x, y'),
+            ('RETURN 1 AS x, # AS y ORDER BY x = NULL'),
+            ('RETURN 1 AS x, # AS y ORDER BY x ~= y'),
+            ('RETURN DISTINCT 1 AS x, # AS y ORDER BY y ~< x'),
+            ('RETURN 1 AS x, # AS y NEXT RETURN (x) ~<> (y) AS v'),
+            ('RETURN 1 AS x, # AS y NEXT RETURN CASE x WHEN ~y THEN TRUE ELSE FALSE END AS v'),
+            ('RETURN # AS y NEXT RETURN y AS z NEXT RETURN z ~>= 1 AS v'),
+            ('RETURN # AS y NEXT RETURN y = TRUE AS v')
+        ) f(body) LOOP
+            marked := replace(fixture.body,'#',arg);
+            q := replace(marked,'~','');
+            expected := CASE WHEN strpos(marked,'~') > 0 THEN ARRAY[strpos(marked,'~')]
+                             ELSE ARRAY[]::integer[] END;
+            ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=expected,q;
+            ASSERT ARRAY(SELECT character_position FROM gql.flag(q,'flag_compare_open')
+                         WHERE feature_id='GA04')=expected,q;
+        END LOOP;
+        q := 'RETURN '||arg||' AS y NEXT RETURN y = TRUE AS v';
+        ASSERT (SELECT count(*)=1 AND count(v)=0 FROM gql.request(q) t(v boolean)),q;
+        q := 'RETURN '||arg||' AS y NEXT RETURN y = 1 AS v';
+        BEGIN
+            PERFORM v FROM gql.request(q) t(v boolean);
+            RAISE EXCEPTION 'accepted incompatible published types in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM='GQL comparison operands have incompatible types',q;
+        END;
+    END LOOP;
+    FOREACH arg IN ARRAY ARRAY['CAST(NULL AS INT)','NULLIF(1,NULL)','COALESCE(NULL,1)'] LOOP
+        q := 'RETURN '||arg||' AS y NEXT RETURN y = 1 AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
+    END LOOP;
+    q := 'RETURN CAST(NULL AS BOOL) AS y NEXT RETURN y = 1 AS v';
+    ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[strpos(q,'=')],q;
+END $published_null_comparisons$;
 ROLLBACK;
 
 -- §§20.9 SR8b and 22.14 CR1. MIN and MAX compare the declared
