@@ -1609,6 +1609,8 @@ class InventoryTests(unittest.TestCase):
     def test_profile_evidence(self):
         rules = iso.index()
         iso.evidence(rules)
+        for key in ("14.10:SR4", "16.3:SR20", "16.3:SR25", "16.17:SR5", "19.4:GR1", "22.6:GR4", "22.13:SR2"):
+            self.assertIn("query_iso_flags/where_exists_order_headings", rules[key].tests.split(), key)
         for key in ("16.3:SR20", "16.3:SR25", "16.3:GR6", "19.4:GR1", "22.6:GR4", "22.13:SR2"):
             self.assertIn("query_iso_flags/where_exists_headings", rules[key].tests.split(), key)
         for key in ("16.3:SR25", "22.6:GR4"):

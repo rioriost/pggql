@@ -138,6 +138,7 @@ typedef struct GqlBindingSearch
 	const void *context;
 	const struct GqlBindingSearch *outer;
 	List	   *locals;
+	const List *sort_projections;	/* Aliases visible inside a terminal RETURN key. */
 	List	  **procedure_inputs;	/* Shared NEXT inputs seen by a MATCH predicate. */
 	bool		descend;
 	bool		select_scope;
@@ -13164,6 +13165,8 @@ scalar_value_expression(GqlParser *parser, int depth, GqlScalarContext context)
 }
 
 static bool exists_references_binding(const GqlQuery *match, const GqlBindingSearch *outer);
+static bool page_references_binding(const GqlPageClause *page, const GqlQuery *result,
+								   const GqlBindingSearch *search);
 
 static bool
 binding_matches(const char *name, const GqlBindingSearch *search)
@@ -13184,10 +13187,10 @@ expr_references_binding(const GqlExpr *expr, const GqlBindingSearch *search)
 	check_stack_depth();
 	if (expr->kind == GQL_EXPR_EXISTS)
 	{
-		/* §§20.12 SR10, 16.3 SR25. A child RETURN can use an outer
-		 * field without an intervening search condition. Its local
-		 * declarations shadow references, but are not references
-		 * themselves. Do not cross a second WHERE or a deeper child. */
+		/* §§20.12 SR10, 16.3 SR25. RETURN and ORDER BY can use an
+		 * outer field without an intervening search condition. Only
+		 * the initial keys precede the child's declarations. Do not
+		 * cross a second WHERE or a deeper child. */
 		if (search->simple_condition && search->descend)
 		{
 			const GqlQuery *match = expr->exists_match;
@@ -13197,8 +13200,13 @@ expr_references_binding(const GqlExpr *expr, const GqlBindingSearch *search)
 
 			if (!fixed_child_headings(match))
 				return false;
+			if (page_references_binding(&match->initial_page, NULL, &local))
+				return true;
 			for (int i = 0; i < match->npatterns; i++)
 				local.locals = collect_yield_pattern_names(&match->patterns[i], local.locals, true);
+			found = page_references_binding(&match->input_page, NULL, &local) ||
+				(match->grouping == GQL_GROUP_NONE && !match->distinct &&
+				 page_references_binding(&match->result_page, match, &local));
 			foreach(cell, match->projections)
 				if (expr_references_binding(lfirst(cell), &local))
 				{
@@ -13209,6 +13217,24 @@ expr_references_binding(const GqlExpr *expr, const GqlBindingSearch *search)
 			return found;
 		}
 		return search->descend && exists_references_binding(expr->exists_match, search);
+	}
+	/* A projected scalar does not establish a property owner. For a
+	 * property keep the planner's existing owner resolution unless the
+	 * projection names a variable. Do not infer a required parent from
+	 * an ambiguous owner in a feature diagnostic. */
+	if (search->sort_projections && expr->variable)
+	{
+		ListCell   *cell;
+
+		foreach(cell, search->sort_projections)
+		{
+			const GqlExpr *item = lfirst(cell);
+
+			if (same_binding_name(item->alias, expr->variable) &&
+				(search->simple_condition || expr->kind == GQL_EXPR_VARIABLE ||
+				 (expr->kind == GQL_EXPR_PROPERTY && item->kind == GQL_EXPR_VARIABLE)))
+				return false;
+		}
 	}
 	return binding_matches(expr->variable, search) ||
 		scalar_references_binding(expr->compound, search) ||
@@ -13302,6 +13328,30 @@ static bool
 page_references_binding(const GqlPageClause *page, const GqlQuery *result,
 						const GqlBindingSearch *search)
 {
+	GqlBindingSearch keys;
+	GqlPageClause replay;
+
+	/* §14.10 SR4. When projecting a pattern condition, resolve each
+	 * reference inside an ordinary or DISTINCT result key against
+	 * the public aliases, not just a key that is itself a variable.
+	 * Do not let these aliases hide inputs of the RETURN expressions. */
+	if (result && !result->is_select && result->grouping == GQL_GROUP_NONE &&
+		(search->simple_condition || search->procedure_inputs))
+	{
+		/* Planning moves hidden inputs out of the result page. Keep
+		 * them visible when rebuilding the parent's condition site. */
+		if (result->terminal_inputs)
+		{
+			replay = *page;
+			replay.order_by = result->terminal_inputs;
+			page = &replay;
+		}
+		keys = *search;
+		keys.sort_projections = result->projections;
+		search = &keys;
+		result = NULL;
+	}
+
 	for (; page != NULL; page = page->next)
 	{
 		ListCell   *cell;

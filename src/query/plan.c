@@ -14296,6 +14296,7 @@ resolve_result_order(GqlQuery *query, const GqlBindings *bindings, GqlQueryPlan 
 	/* §16.17 SR 5 applies to every written key. Compaction builds a
 	 * separate list, so keep the original references for site binding
 	 * while column resolution updates each occurrence in place. */
+	query->terminal_inputs = NIL;
 	query->terminal_keys = query->result_page.order_by;
 	resolve_result_order_columns(query, bindings, plan, require_return_aggregate);
 	if (!query->is_select && query->distinct && plan->projected_order &&
@@ -14467,7 +14468,11 @@ resolve_result_order(GqlQuery *query, const GqlBindings *bindings, GqlQueryPlan 
 	if (query->distinct || list_length(query->result_page.order_by) > GQL_FIXED_SORT_BATCH_THRESHOLD)
 		count_shared_sort_aggregates(query, plan);
 	if (plan->projected_order != NIL)
+	{
+		if (!query->is_select && query->grouping == GQL_GROUP_NONE)
+			query->terminal_inputs = plan->order_inputs;
 		query->result_page.order_by = NIL;
+	}
 }
 
 /* §4.8.1 and §14.11 SR12–13. A later YIELD cannot hide a collision

@@ -556,8 +556,170 @@ BEGIN
         ASSERT (SELECT count(*)=2 AND count(*) FILTER (WHERE v)=c.hits
                 FROM gql.request(q) t(v boolean)),q;
     END LOOP;
-    PERFORM gql.request('SESSION RESET GRAPH');
 END $where_exists_headings$;
+
+-- §§16.3 SR25, 16.17 SR5 and 14.10 SR4. A child's sort key can be the
+-- only reference to a parent field. A public result alias cannot be
+-- counted as an additional reference to a same-named parent field.
+DO $where_exists_order_headings$
+DECLARE
+    c record;
+    label text;
+    site text;
+    child text;
+    prefix text;
+    q text;
+    alias_name text;
+    outer_names text;
+    expected text[];
+    pos integer;
+    item text;
+    vals integer[];
+BEGIN
+    FOR c IN SELECT * FROM (VALUES
+        ('(:C20One)',     ''),
+        ('(:C20Missing)', ''),
+        ('(m:C20Many)',   'm'),
+        ('(b:C20One)',    'b'),
+        ('(x:C20One)',    'x')
+    ) p(pattern,inner_name) CROSS JOIN (VALUES
+        ('TRUE',                       ''),
+        ('m IS NOT NULL',              'm'),
+        ('b IS NOT NULL',              'b'),
+        ('m IS NOT NULL,b IS NOT NULL','m,b')
+    ) k(keys,refs) LOOP
+        FOREACH label IN ARRAY ARRAY['C20Many','C20Missing'] LOOP
+            prefix := format('MATCH (m:%s),(b:C20One) WHERE EXISTS { ',label);
+            FOREACH site IN ARRAY ARRAY['initial','input','terminal','project','alias'] LOOP
+                CONTINUE WHEN site IN ('project','alias') AND c.refs='m,b';
+                alias_name := coalesce(nullif(c.refs,''),'ok');
+                child := CASE site
+                    WHEN 'initial' THEN format('ORDER BY %s MATCH %s RETURN TRUE AS ok',c.keys,c.pattern)
+                    WHEN 'input' THEN format('MATCH %s ORDER BY %s RETURN TRUE AS ok',c.pattern,c.keys)
+                    WHEN 'terminal' THEN format('MATCH %s RETURN TRUE AS ok ORDER BY %s',c.pattern,c.keys)
+                    WHEN 'project' THEN format('MATCH %s RETURN %s AS ok',c.pattern,c.keys)
+                    WHEN 'alias' THEN format('MATCH %s RETURN TRUE AS %s ORDER BY %s',c.pattern,alias_name,alias_name)
+                END;
+                q := prefix||child||' } RETURN m.v AS v';
+                -- Record the planner's current identity correlation on a
+                -- repeated m or b independently of explicit key references.
+                outer_names := concat_ws(',',
+                    CASE WHEN c.inner_name='m' OR (site<>'alias' AND strpos(c.refs,'m')>0) THEN 'm' END,
+                    CASE WHEN c.inner_name='b' OR (site<>'alias' AND strpos(c.refs,'b')>0) THEN 'b' END);
+                expected := ARRAY['GA04@1'];
+                IF outer_names<>c.inner_name THEN
+                    expected := array_append(expected,'GA04@'||(length(prefix)+strpos(child,'MATCH ')));
+                END IF;
+                IF site='terminal' THEN
+                    pos := strpos(q,'ORDER BY ')+length('ORDER BY ');
+                    FOREACH item IN ARRAY string_to_array(c.keys,',') LOOP
+                        IF item='TRUE' THEN
+                            expected := array_append(expected,'GQ14@'||pos);
+                        ELSE
+                            expected := expected||ARRAY['GA07@'||pos,'GQ14@'||pos,'GQ16@'||pos];
+                        END IF;
+                        pos := pos+length(item)+1;
+                    END LOOP;
+                END IF;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id)=expected,q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                             ORDER BY character_position,feature_id)=expected,q;
+                IF site='alias' AND alias_name=c.inner_name THEN
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(v gql.property_scalar);
+                        RAISE EXCEPTION 'accepted conflicting fixed name in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        ASSERT SQLERRM=format('GQL RETURN name "%s" conflicts with a fixed outer binding',alias_name),q;
+                    END;
+                    CONTINUE;
+                END IF;
+                ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'WHERE',outer_names,
+                                                    c.inner_name,outer_names=c.inner_name),q;
+                vals := CASE WHEN label='C20Many' AND c.pattern<>'(:C20Missing)'
+                             THEN ARRAY[11,13] ELSE ARRAY[]::integer[] END;
+                ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
+                             FROM gql.request(q) t(v gql.property_scalar) ORDER BY 1)=vals,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+
+    -- Resolve m inside the terminal expression, even next to an
+    -- unprojected b. Replaying the caller must still find that b
+    -- after the planner moves the extra key into private storage.
+    prefix := 'MATCH (m:C20Many),(b:C20One) WHERE EXISTS { ';
+    FOR c IN SELECT * FROM (VALUES
+        ('TRUE AS m',          'm IS NOT NULL',               ''),
+        ('DISTINCT TRUE AS m', 'm IS NOT NULL',               ''),
+        ('TRUE AS m',          'NOT m',                       ''),
+        ('TRUE AS m',          'm IS NOT NULL,b IS NOT NULL', 'b'),
+        ('TRUE AS m',          'b IS NOT NULL,m IS NOT NULL', 'b')
+    ) t(items,keys,required) LOOP
+        q := prefix||'MATCH (:C20One) RETURN '||c.items||' ORDER BY '||c.keys||' } RETURN m.v AS v';
+        expected := ARRAY['GA04@1'];
+        IF c.required='b' THEN
+            expected := array_append(expected,'GA04@'||(length(prefix)+1));
+        END IF;
+        pos := strpos(q,'ORDER BY ')+length('ORDER BY ');
+        FOREACH item IN ARRAY string_to_array(c.keys,',') LOOP
+            IF item='b IS NOT NULL' THEN
+                expected := expected||ARRAY['GA07@'||pos,'GQ14@'||pos,'GQ16@'||pos];
+            ELSE
+                expected := array_append(expected,'GQ14@'||pos);
+            END IF;
+            pos := pos+length(item)+1;
+        END LOOP;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                     ORDER BY character_position,feature_id)=expected,q;
+        ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'WHERE',c.required,'',c.required=''),q;
+        ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
+                     FROM gql.request(q) t(v gql.property_scalar) ORDER BY 1)=ARRAY[11,13],q;
+    END LOOP;
+
+    -- The property owner is the renamed node. A scalar alias is not
+    -- an element owner and retains the existing conflict diagnostic.
+    FOREACH item IN ARRAY ARRAY['x','DISTINCT x','TRUE'] LOOP
+        q := prefix||'MATCH (x:C20One) RETURN '||item||' AS m ORDER BY m.v IS NOT NULL } RETURN m.v AS v';
+        expected := ARRAY['GA04@1','GA04@'||(length(prefix)+1),'GQ14@'||strpos(q,'m.v IS')];
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                     ORDER BY character_position,feature_id)=expected,q;
+        IF item='TRUE' THEN
+            BEGIN
+                PERFORM FROM gql.request(q) t(v gql.property_scalar);
+                RAISE EXCEPTION 'accepted conflicting property owner in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT SQLERRM='GQL RETURN name "m" conflicts with a fixed outer binding',q;
+            END;
+        ELSE
+            ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'WHERE','','x',false),q;
+            ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
+                         FROM gql.request(q) t(v gql.property_scalar) ORDER BY 1)=ARRAY[11,13],q;
+        END IF;
+    END LOOP;
+
+    -- Only the initial key establishes a reference independent of
+    -- the repeated declaration. Inspect the anonymous sibling too.
+    FOREACH site IN ARRAY ARRAY['initial','input'] LOOP
+        child := CASE site WHEN 'initial' THEN 'ORDER BY m IS NOT NULL MATCH (m:C20Many)'
+                           ELSE 'MATCH (m:C20Many) ORDER BY m IS NOT NULL' END;
+        q := prefix||child||' RETURN TRUE AS ok } AND EXISTS { MATCH (:C20One) RETURN TRUE AS ok } RETURN m.v AS v';
+        expected := ARRAY['GA04@1'];
+        IF site='initial' THEN
+            expected := array_append(expected,'GA04@'||strpos(q,'MATCH (:C20One)'));
+        END IF;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                     ORDER BY character_position,feature_id)=expected,q;
+        ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
+                     FROM gql.request(q) t(v gql.property_scalar) ORDER BY 1)=ARRAY[11,13],q;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $where_exists_order_headings$;
 
 ROLLBACK;
 

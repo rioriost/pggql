@@ -12718,10 +12718,24 @@ pg_gql_test_exists_match_heading(PG_FUNCTION_ARGS)
 	}
 	VERIFY(child->sites && child->sites->match_count == 1 && !child->quantified);
 	check_linear_sites(child);
-	input = &child->sites->match.input;
+	input = &child->sites->linear.input;
 	VERIFY(gql_same_working_sites(input, &child->program_input));
-	VERIFY(gql_same_working_sites(input, &child->sites->linear.input));
 	VERIFY(gql_unit_child_input(input) && input->table != parent->sites->projection.input.table);
+	/* An initial ORDER BY preserves the caller's fixed fields, but
+	 * MATCH consumes the ordered output of that statement. */
+	if (gql_has_page(&child->initial_page))
+	{
+		GqlStatementTypes first;
+
+		VERIFY(child->initial_page.order_by && !child->initial_page.next &&
+			   child->initial_page.statements == 1);
+		first = gql_page_site(input, &child->initial_page, 0);
+		check_simple_boundary(input, &first, &child->sites->match.input);
+		VERIFY(first.output.ordered && first.output.record == input->record);
+	}
+	else
+		VERIFY(gql_same_working_sites(input, &child->sites->match.input));
+	input = &child->sites->match.input;
 	VERIFY(gql_material_row(caller) && !gql_type_precedence(input->record, caller));
 	check_exists_heading_names(input->record, text_to_cstring(PG_GETARG_TEXT_PP(3)));
 	pattern = gql_pattern_sites(child, input, child->npatterns, child->where);

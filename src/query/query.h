@@ -1801,6 +1801,7 @@ typedef struct GqlQuery
 	GqlPageClause initial_page;
 	GqlPageClause input_page;
 	GqlPageClause result_page;
+	List	   *terminal_inputs;	/* Private RETURN sort operands after projection planning. */
 	List	   *terminal_keys;	/* §16.17 occurrences before physical sort compaction. */
 	bool		clause_predicate; /* MATCH WHERE is evaluated after path selection. */
 	bool		scoped_paths;	/* SQL handles the path stream within this query. */
