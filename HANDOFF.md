@@ -1,3 +1,92 @@
+<a id="p1-reduce79"></a>
+## P1　SUM・AVG とフィールドの宣言型（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `d303cf5` から継続。ローカル main は `470e17a`。
+検証候補は `599d9fc7db031bfe1d219df7a693bd360591ff38`（tree `5be9f7ca1d4fd4c9dc43f7167ab106d886c0aeb7`）。**P1 は未達**。新規合格は 0 件。
+[完了計画](docs/p1_plan_ja.md)を更新した。タグ作成・公開は行っていない。
+
+### C13・C24・C25　§4.16.5.1 D8～9、§20.9 SR8(d)、§20.21 SR2
+
+[原文](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合。
+正確数の SUM は引数と同じ尺度、AVG は引数以上の精度・尺度を使う。
+[ID095～097 の実装選択](docs/phase_2_features_ja.md)により、INT32 の SUM は INT64、
+INT64 の SUM は DECIMAL(131072,0)。通常の正確数 AVG は入力尺度に 19 を加えて 16383 で止める。
+それを超える既知の派生尺度は宣言上維持する。FLOAT32 の SUM と AVG は FLOAT64。
+§20.9 GR7 には非空 AVG の具体的な計算式がなく、これらをすべて規格が指定する丸め方とは解釈しない。
+
+[プランナ](src/query/plan.c)で以下を修正した。
+
+- LET のフィールドを単項符号や ABS の前に解決する。
+  `LET r = {z:1.20} RETURN AVG(-r.z) AS v` は宣言尺度 16383 と実体尺度 21 が混在していた。
+  修正後はいずれも 21。SUM の未確定尺度は 2 になった。FLOAT32 も正確数に誤分類されなくなった。
+- INTEGER の SUM はレコード経由でも、閉鎖グラフの属性でも INT64 にする。
+  直接の属性参照、NEXT、終端整列を含む [30 件](.local-work/p0/p1-reduce79/check79/closed79.log)を照合した。
+- UNION ALL 後の SUM は符号・ABS の下でも共通の宣言尺度を使う。1.20 と 1.345 を持つ
+  レコードの単位集約では、前者の負号付き結果も -1.200 になる。DISTINCT の等値対照もある。
+
+[回帰](test/sql/query_type_resolution.sql)の `reduction_fields` は受取 SQL 型に変換する前に
+[宣言と NULL 許容性](test/types.c)を確認してから、値と実体の尺度を照合する。
+単位表の CHAR_LENGTH・除算・CASE と、任意機能の LET・NEXT・空グループなどを分けた。
+[旧プランナ](.local-work/p0/p1-reduce79/desc79/reduction79.log)で失敗し、[修正後](.local-work/p0/p1-reduce79/check79/reduction79.log)は通過。
+PG18.7 の観測用ビルドの [修正前](.local-work/p0/p1-reduce79/desc79/ref79.log)と
+[修正後](.local-work/p0/p1-reduce79/check79/ref79.log)の 1,152 件では宣言 98 件が変わり、
+未確定の正確数尺度は 36 件から 0 件になった。別の 2,376 件の結果は不変。
+[候補の配布物](.local-work/p0/p1-reduce79/599d9fc/reductions.log)で各版 608 組と 2,864 組を再検査した。
+後者には型付きパラメーター 2,240 文を含み、値 1,184、NULL 1,024、22003 が 32。
+非有界 DECIMAL への明示変換は別の任意機能で、未確定尺度が残る。
+必須の数値式全体、遅延した宣言と集約の全経路は未確定。4 規則を部分判定のままとした。
+
+### 次の調査　§20.9 GR5 と §5.3.2.4
+
+両版の[予備試験](.local-work/p0/p1-null80/audit.log)で各 6,200 文の結果を照合した。
+全項を評価した場合より警告 01G11 が少ない 648 文は、すべて明示的なグループ化がない右項 NULL の加算だった。
+`RETURN COUNT(NULL)+SUM(NULLIF(1,1)) AS v` は 1 件、逆順は 2 件、GROUP BY () ではいずれも 2 件。
+乗算と COUNT 同士も対照にした。
+[ゼロ除算の対照](.local-work/p0/p1-null80/err.log)は両版で各 3,200 文。左項の COUNT(NULL) を COUNT(1/0) に変えると、
+単位表では右項 NULL の加算でゼロ除算を省略し、逆順と乗算は 22012 を返した。
+明示的な空グループ、空入力と括弧内集約の構文違反も分けた。§20.21 GR1 の NULL 伝播と §5.3.2.4 US008、§4.9.3 UA002 の
+実装依存の評価順と診断公開を分ける。次は [算術の評価](src/query/property.c)と集約の評価が切り替わる範囲を調べ、
+[libpq の回帰](test/client.c)で 01G11、22012 と主完了状態を照合する。
+この予備試験は合格に算入していない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-reduce79/599d9fc/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-reduce79/599d9fc/icu79.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-reduce79/599d9fc/verify-aux.log)を
+各版 133 本照合した。[診断位置](.local-work/p0/p1-reduce79/599d9fc/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `7514c59` との差](.local-work/p0/p1-reduce79/599d9fc/bookworm/delta.json)は
+§4.16.5.1 D8・D9、§20.21 SR2 と §20.9 SR8 の判定根拠と試験参照だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-reduce79/599d9fc/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-reduce79/599d9fc/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-reduce79/599d9fc/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-reduce79/599d9fc/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-reduce79/599d9fc/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-reduce79/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 399.9 MiB を削除した。
+[削除記録](.local-work/p0/p1-reduce79/599d9fc/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-reduce79/599d9fc/storage.log)も通過した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-reduce79/storage71.sh)、[配布物の検査](.local-work/p0/p1-reduce79/supplement69.sh)と
+[補助監査](.local-work/p0/p1-reduce79/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `2b2f9d2425ae7fad4716adbc272653c6892a232bf903cc7d7ecaef8f6fdbc6fa`
+- 実行入力 `58a772d568a1482aad13411a6bdd53ea7560850883419915db4df24e79cadb6c`
+- 台帳入力 `48d8ee9fb4c6006b46741c50019b932d95826d1f2e241d2590d7da5406b07ac7`
+- [証拠一覧](.local-work/p0/p1-reduce79/evidence.sha256) `129dc32ee538b30a34506376674aa8d3230516a925d9639bce1b73f2bd4f55c5`
+
 <a id="p1-int78"></a>
 ## P1　整数に変換したプロパティの宣言尺度と集約（2026-12-27 JST）
 
