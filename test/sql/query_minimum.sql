@@ -6628,6 +6628,40 @@ BEGIN
     END LOOP;
 END $aggregate_contexts$;
 
+-- §16.7 SR12 and §16.4 GR7–9. Form the fixed candidate before
+-- testing element conditions. pggql short-circuits a false conjunct
+-- in written order and requires TRUE before testing the graph WHERE.
+BEGIN;
+DO $element_conditions$
+DECLARE
+    trial record;
+    q text;
+    fail constant text := 'EXISTS { RETURN COUNT(1/0) AS w }';
+BEGIN
+    PERFORM gql.request('INSERT (:GuardSrc {b:TRUE})-[:GuardEdge {b:TRUE}]->(:GuardDst)');
+    FOR trial IN SELECT * FROM (VALUES
+        ('FALSE',fail,'TRUE','',0),
+        (fail,'FALSE','TRUE','',-1),
+        ('TRUE','FALSE',fail,'',0),
+        ('UNKNOWN','TRUE',fail,'',0),
+        ('TRUE','TRUE',fail,'',-1),
+        (fail,fail,fail,',(:GuardMissing)',0),
+        ('TRUE','TRUE','TRUE','',1)
+    ) AS cases(src,edge,whole,extra,expected) LOOP
+        q := format('MATCH (:GuardSrc {b:%s})-[:GuardEdge {b:%s}]->(:GuardDst)%s WHERE %s RETURN TRUE AS v',
+                    trial.src,trial.edge,trial.extra,trial.whole);
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+        BEGIN
+            ASSERT (SELECT count(*) FROM gql.request(q) t(v boolean))=trial.expected,q;
+        EXCEPTION WHEN division_by_zero THEN
+            ASSERT trial.expected=-1,q;
+        END;
+    END LOOP;
+    q := format('MATCH (n:GuardSrc WHERE %s),(n:GuardDst) RETURN TRUE AS v',fail);
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
+END $element_conditions$;
+ROLLBACK;
+
 -- §§4.8.2, 14.4, 14.9 and 16.16–17. ORDER BY receives the whole
 -- input even when each occurrence has an empty heading. The next
 -- MATCH consumes every occurrence, including OPTIONAL's fallback.

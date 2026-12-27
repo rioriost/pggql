@@ -18639,6 +18639,7 @@ resolve_match_predicates(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 						 Oid graphid, Jsonb *parameters, bool single_quantified)
 {
 	bool		separate = query->npatterns > 1 && fixed_has_path_ranking(query);
+	bool		staged = can_stage_fixed_predicates(query);
 
 	bindings->resolving_path_input = query->scoped_paths && query->next_input &&
 		query->select_input != NULL;
@@ -18698,9 +18699,17 @@ resolve_match_predicates(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 		}
 		for (int j = 0; j <= pattern->nedges; j++)
 		{
+			GqlNodePattern *node = &pattern->nodes[j];
+
+			/* §16.7 SR 12, §16.4 GR 9(a). The fixed candidate gate
+			 * consumes scalar_filters in insertion order. Register the
+			 * node before the edge that follows it in the pattern. */
+			if (staged)
+				resolve_inline_predicate(query, bindings, plan, &node->predicate,
+										 node->binding, graphid, parameters, NULL);
 			/* The left boundary is bound before the next hop or iteration starts. */
 			if (query->quantified)
-				prefix = bms_add_member(prefix, pattern->nodes[j].binding);
+				prefix = bms_add_member(prefix, node->binding);
 			if (!single_quantified && j < pattern->nedges)
 			{
 				GqlRepeatedPath *repeat = pattern->repeats[j];
@@ -18723,10 +18732,11 @@ resolve_match_predicates(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 						separate_cross_pattern_filter(query, bindings, i, &edge->predicate);
 				}
 			}
-			resolve_inline_predicate(query, bindings, plan, &pattern->nodes[j].predicate,
-									 pattern->nodes[j].binding, graphid, parameters, NULL);
+			if (!staged)
+				resolve_inline_predicate(query, bindings, plan, &node->predicate,
+										 node->binding, graphid, parameters, NULL);
 			if (separate)
-				separate_cross_pattern_filter(query, bindings, i, &pattern->nodes[j].predicate);
+				separate_cross_pattern_filter(query, bindings, i, &node->predicate);
 		}
 		bms_free(prefix);
 		if (query->quantified && query->npatterns > 1)
