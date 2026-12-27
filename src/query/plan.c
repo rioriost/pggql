@@ -24404,8 +24404,20 @@ emit_result_input_ref(StringInfo sql, const GqlQueryPlan *plan, int column, cons
 	if (raw && source->kind == GQL_EXPR_PROPERTY && !source->elementwise &&
 		!source->map_property && !source->frame_layout)
 	{
-		appendStringInfo(sql, "gql._cast_property(i.c%d", column);
-		emit_property_cast_suffix(sql, source->type, plan->request_semantics);
+		/* A staged operand (including MIN and MAX) still needs the
+		 * explicit integer CAST's string parser and type diagnostics.
+		 * Convert here, after filtering, as for a direct property. */
+		if (plan->request_semantics && signed_property_cast(source))
+		{
+			emit_property_integer_cast_start(sql);
+			appendStringInfo(sql, "gql._pack_json_scalar(i.c%d)", column);
+			emit_property_integer_cast_end(sql, source->type);
+		}
+		else
+		{
+			appendStringInfo(sql, "gql._cast_property(i.c%d", column);
+			emit_property_cast_suffix(sql, source->type, plan->request_semantics);
+		}
 	}
 	else
 		appendStringInfo(sql, "i.c%d", column);
@@ -51343,6 +51355,11 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 	}
 	if (ref && ref->kind == GQL_EXPR_EXISTS)
 		return gql_value_type(GQL_TYPED_BOOL, false);
+	/* §20.8 SR 6. The parser can fold an integer CAST
+	 * into the property reference. Keep the target's signed width and
+	 * scale before consulting the property or its source column. */
+	if (integer_property_cast(ref))
+		return gql_numeric_type(ref->type, (GqlTypeBounds) {0}, 0, true);
 	if (ref && ref->kind == GQL_EXPR_PROPERTY && ref->property_type)
 		return ref->property_type;
 	if (ref && ref->kind == GQL_EXPR_PROPERTY && ref->source_column > 0)

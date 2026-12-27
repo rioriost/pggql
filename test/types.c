@@ -5095,6 +5095,43 @@ check_dyadic_choice_sites(void)
 			}
 }
 
+/* §§4.16.5.1, 20.8 SR 6 and 20.21 SR 2. The SQL carrier alone
+ * cannot distinguish an unresolved exact scale from a signed integer.
+ * Check the projected type before and after a statement boundary. */
+static void
+check_integer_property_sites(void)
+{
+	static const char *const inputs[] = {"MATCH (n:N) RETURN ", "MATCH (n:Missing) RETURN "};
+	static const char *const operations[] = {"", "+", "-", "ABS", "MIN", "MAX"};
+	static const struct
+	{
+		const char *target;
+		const char *preferred;
+		int			precision;
+	} casts[] = {{"INT", "INT32", 31}, {"INT64", "INT64", 63}, {"INT16", "INT16", 15}};
+
+	for (int i = 0; i < lengthof(inputs); i++)
+		for (int j = 0; j < lengthof(casts); j++)
+			for (int k = 0; k < lengthof(operations); k++)
+			{
+				const char *op = operations[k];
+				char	   *cast = psprintf("CAST(n.v AS %s)", casts[j].target);
+				char	   *direct = psprintf("%s%s(%s) AS v", inputs[i], op, cast);
+				char	   *next = psprintf("%s%s AS x NEXT RETURN %s(x) AS v", inputs[i], cast, op);
+				GqlQuery   *q = fixed_result_query("ctx25", next);
+				const GqlValueType *input = checked_result_field(q->select_input, "x", GQL_TYPED_DEC, true, 0);
+				const GqlValueType *a = checked_result_field(fixed_result_query("ctx25", direct),
+															  "v", GQL_TYPED_DEC, true, 0);
+				const GqlValueType *b = checked_result_field(q, "v", GQL_TYPED_DEC, true, 0);
+				GqlNumericDescriptor d;
+
+				VERIFY(!gql_type_precedence(a, input) && !gql_type_precedence(a, b));
+				VERIFY(gql_numeric_descriptor(a, &d) && d.nullable);
+				VERIFY(!strcmp(d.base, "EXACT NUMERIC DATA") && !strcmp(d.preferred, casts[j].preferred));
+				VERIFY(d.radix == 2 && d.precision == casts[j].precision && d.scale == 0);
+			}
+}
+
 /* §20.7 GR 2. Check the target of the implicit cast independently
  * of the selected value and of the public SQL result carrier. */
 static void
@@ -6809,6 +6846,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_open_quotient_descriptor();
 	check_choice_arithmetic_sites();
 	check_dyadic_choice_sites();
+	check_integer_property_sites();
 	check_case_rounding_sites();
 	check_combined_arithmetic_sites();
 	check_open_quotient_choices();

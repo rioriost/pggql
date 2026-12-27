@@ -4887,6 +4887,55 @@ BEGIN
     END LOOP;
 END $combined_scales$;
 
+-- §20.8 SR 6 and §20.21 SR 2. CAST precedes the sign, ABS and
+-- extrema. A staged property must use the same conversion as NEXT.
+SAVEPOINT integer_property_casts;
+DO $integer_property_casts$
+DECLARE
+    prefix constant text := 'MATCH (n:CastInput) RETURN ';
+    kind text;
+    carrier text;
+    op text;
+    arg text;
+    q text;
+    item record;
+    got bigint;
+    detail text;
+BEGIN
+    PERFORM gql.request('INSERT (:CastInput {i:-7,s:''-23'',wide:9007199254740993,b:TRUE,bad:''x''})');
+    FOREACH kind IN ARRAY ARRAY['INT','INT64'] LOOP
+        carrier := CASE kind WHEN 'INT' THEN 'integer' ELSE 'bigint' END;
+        FOR item IN SELECT * FROM (VALUES
+            ('i',-7,NULL), ('s',-23,NULL),
+            ('wide',9007199254740993,CASE WHEN kind='INT' THEN '22003' END),
+            ('b',NULL,'22G03'), ('bad',NULL,'22018')
+        ) AS cases(key,want,err) LOOP
+            arg := format('CAST(n.%s AS %s)',item.key,kind);
+            FOREACH op IN ARRAY ARRAY['%s','+(%s)','-(%s)','ABS(%s)','MIN(%s)','MAX(%s)'] LOOP
+                FOREACH q IN ARRAY ARRAY[
+                    prefix||format(op,arg)||' AS v',
+                    prefix||arg||' AS x NEXT RETURN '||format(op,'x')||' AS v'
+                ] LOOP
+                    BEGIN
+                        EXECUTE format('SELECT v FROM gql.request($1) t(v %s)',carrier)
+                            INTO STRICT got USING q;
+                        ASSERT item.err IS NULL AND got=CASE op WHEN '-(%s)' THEN -item.want
+                            WHEN 'ABS(%s)' THEN abs(item.want) ELSE item.want END,q;
+                    EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '22018' OR SQLSTATE '22003' THEN
+                        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                        ASSERT SQLSTATE=item.err AND detail='Status: error: data exception - '||
+                            CASE item.err WHEN '22G03' THEN 'invalid value type'
+                                WHEN '22018' THEN 'invalid character value for cast'
+                                ELSE 'numeric value out of range' END,q;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $integer_property_casts$;
+ROLLBACK TO SAVEPOINT integer_property_casts;
+RELEASE SAVEPOINT integer_property_casts;
+
 -- §20.7 GR 2 casts the selected value to the final CASE type.
 -- A FLOAT64 target rounds before the subtraction. A union that
 -- contains the exact arm preserves it until an explicit FLOAT cast.
