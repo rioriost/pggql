@@ -703,6 +703,135 @@ request_unit_pairs(PGconn *conn, PggqlClientSession *session, Notices *seen)
 		}
 }
 
+/* §§20.9 GR 5 b) and 20.21 GR 1. Trace the notices separately
+ * from the current session status. A NULL right term can skip an
+ * additive prefix. The primaries of a product are still reached.
+ * US008 and UA002 leave the evaluation and reporting order to us. */
+static void
+request_reduction_order(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	static const struct
+	{
+		const char *expression;
+		const char *events;
+	} cases[] = {
+		{"COUNT(NULL)+SUM(NULLIF(1,1))", "WC"},
+		{"SUM(ALL NULLIF(1,1))+COUNT(NULL)", "WWC"},
+		{"COUNT(1/0)-AVG(DISTINCT NULLIF(1,1))", "WC"},
+		{"AVG(NULLIF(1,1))+COUNT(1/0)", ""},
+		{"COUNT(1/0)*MIN(NULLIF(1,1))", ""},
+		{"MIN(NULLIF(1,1))*COUNT(1/0)", "W"},
+		{"MAX(NULLIF(1,1))*COUNT(NULL)", "WWC"},
+		{"COUNT(NULL)*MAX(NULLIF(1,1))", "WWC"}
+	};
+
+	seen->trace_events = true;
+	for (int length = 0; length <= 520; length += 520)
+	{
+		for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+		{
+			const char *events = cases[i].events;
+			bool		completed = strchr(events, 'C') != NULL;
+			int			completions = seen->completions;
+			int			eliminations = seen->eliminations;
+			PGresult   *res;
+			char		sql[384];
+
+			seen->event_count = 0;
+			seen->events[0] = '\0';
+			snprintf(sql, sizeof(sql),
+					 "SELECT v FROM gql.request('RETURN %s'||repeat('+1',%d)||' AS v') t(v numeric)",
+					 cases[i].expression, length);
+			res = session_request(conn, session, sql);
+			check(strcmp(seen->events, events) == 0 &&
+				  seen->eliminations == eliminations + (int) strspn(events, "W") &&
+				  seen->completions == completions + completed, sql);
+			if (completed)
+			{
+				check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+					  PQgetisnull(res, 0, 0) && strcmp(seen->code, "01G11") == 0 &&
+					  strcmp(seen->detail, "Result: binding table\nStatus: warn: null value eliminated in set function") == 0,
+					  sql);
+			}
+			else
+			{
+				const char *state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+				const char *detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
+
+				check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, "22012") == 0 &&
+					  detail && strcmp(detail, "Status: error: data exception - division by zero") == 0,
+					  sql);
+			}
+			PQclear(res);
+			check(PQtransactionStatus(conn) == PQTRANS_IDLE, sql);
+			if (completed)
+				expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+			else
+				expect_session_status(session, "22012", "error: data exception - division by zero");
+		}
+	}
+	seen->trace_events = false;
+}
+
+/* A compiled COUNT must still report every reached NULL. Exercise
+ * a homogeneous numeric CASE and an optional closed numeric/Boolean
+ * union, on either side of the result expression budget. */
+static void
+request_count_cases(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	static const struct
+	{
+		const char *prefix;
+		const char *suffix;
+		const char *events;
+		int			rows;
+		const char *value;
+	} sites[] = {
+		{"RETURN ", " AS v", "WC", 1, "0"},
+		{"MATCH (:L) RETURN DISTINCT ", " AS v ORDER BY v", "WWWWC", 1, "0"},
+		{"MATCH (:L) RETURN ", " AS v GROUP BY ()", "WWWWC", 1, "0"},
+		{"MATCH (:Missing) RETURN ", " AS v", "C", 0, NULL},
+		{"MATCH (:Missing) RETURN ", " AS v GROUP BY ()", "C", 1, "0"},
+		{"ORDER BY ", " MATCH (:L) RETURN COUNT(*) AS v", "WC", 4, "1"}
+	};
+	static const char *const quantifiers[] = {"", "ALL ", "DISTINCT "};
+
+	seen->trace_events = true;
+	for (size_t i = 0; i < sizeof(sites) / sizeof(sites[0]); i++)
+	{
+		bool		warned = sites[i].events[0] == 'W';
+		const char *code = !sites[i].rows ? "02000" : warned ? "01G11" : "00000";
+		const char *description = !sites[i].rows ? "note: no data" :
+			warned ? "warn: null value eliminated in set function" : "note: successful completion";
+
+		for (size_t j = 0; j < sizeof(quantifiers) / sizeof(quantifiers[0]); j++)
+		{
+			for (int variant = 0; variant < 4; variant++)
+			{
+				char		sql[512];
+				PGresult   *res;
+
+				snprintf(sql, sizeof(sql),
+						 "SELECT v FROM gql.request('USE client_unit_averages %sCOUNT(%sCASE '||"
+						 "repeat('WHEN FALSE THEN 1 WHEN FALSE THEN %s ',85)||"
+						 "'%sELSE NULL END)%s') t(v bigint)",
+						 sites[i].prefix, quantifiers[j], variant & 1 ? "TRUE" : "1e0",
+						 variant & 2 ? "WHEN FALSE THEN 1 " : "", sites[i].suffix);
+				seen->event_count = 0;
+				seen->events[0] = '\0';
+				res = session_request(conn, session, sql);
+				check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == sites[i].rows &&
+					  !strcmp(seen->events, sites[i].events) && !strcmp(seen->code, code), sql);
+				for (int row = 0; row < PQntuples(res); row++)
+					check(!strcmp(PQgetvalue(res, row, 0), sites[i].value), sql);
+				PQclear(res);
+				expect_session_status(session, code, description);
+			}
+		}
+	}
+	seen->trace_events = false;
+}
+
 /* §§14.11 GR3b and 20.9 GR5b. Constant AVG operands still belong to
  * each binding occurrence, before RETURN DISTINCT removes duplicates. */
 static void
@@ -776,6 +905,7 @@ request_unit_averages(PGconn *conn, PggqlClientSession *session, Notices *seen)
 	PQclear(res);
 	expect_session_status(session, "01G11", "warn: null value eliminated in set function");
 	request_unit_pairs(conn, session, seen);
+	request_count_cases(conn, session, seen);
 	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH client_unit_averages')"));
 }
 
@@ -1037,6 +1167,7 @@ warning_then_error(PGconn *conn)
 	request_source_limit(conn, &session, &seen);
 	request_child_exceptions(conn, &session, &seen);
 	request_outer_error(conn, &session, &seen);
+	request_reduction_order(conn, &session, &seen);
 	request_unit_averages(conn, &session, &seen);
 	PQfinish(conn);
 }

@@ -8718,6 +8718,45 @@ BEGIN
     END;
 END $wide_exact_choice_count$;
 
+-- §§20.7 SR 5 and 20.9 GR 5. Crossing the scalar program limit
+-- cannot change the set of CASE result types consumed by COUNT.
+DO $count_case_program$
+DECLARE
+    arms text;
+    arm text;
+    q text;
+    choice text;
+    quantifier text;
+    features text[];
+    n integer;
+BEGIN
+    FOREACH n IN ARRAY ARRAY[2,170,171,512] LOOP
+        FOREACH arm IN ARRAY ARRAY['1e0','TRUE','"x"'] LOOP
+            arms := repeat('WHEN FALSE THEN 1 WHEN FALSE THEN '||arm||' ',n/2)||
+                CASE WHEN n%2=1 THEN 'WHEN FALSE THEN 1 ' ELSE '' END;
+            choice := 'CASE '||arms||'ELSE NULL END';
+            FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                q := 'RETURN COUNT('||quantifier||choice||') AS v';
+                features := CASE WHEN arm='1e0' THEN ARRAY[]::text[]
+                    ELSE ARRAY['GV65@'||strpos(q,'CASE'),'GV67@'||strpos(q,'CASE')] END;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY feature_id)=features,q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'type_resolution')
+                             ORDER BY feature_id)=features,q;
+                ASSERT (SELECT v=0 FROM gql.request(q) t(v bigint)),q;
+                q := 'MATCH (:WideCountEmpty) '||q;
+                ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v bigint)),q;
+            END LOOP;
+            q := 'RETURN COUNT(CASE WHEN TRUE THEN CASE '||arms||
+                'ELSE '||arm||' END ELSE NULL END) AS v';
+            ASSERT (SELECT v=1 FROM gql.request(q) t(v bigint)),q;
+            q := 'RETURN COUNT(CASE 1 '||replace(arms,'WHEN FALSE','WHEN 0')||
+                'ELSE '||arm||' END) AS v';
+            ASSERT (SELECT v=1 FROM gql.request(q) t(v bigint)),q;
+        END LOOP;
+    END LOOP;
+END $count_case_program$;
+
 DO $wide_exact_unit_count_composition$
 DECLARE
     p constant text := '((1/3)'||repeat('*(1/3)',16)||')';

@@ -10120,7 +10120,7 @@ integer_sum_input(const GqlExpr *operand)
 static void
 resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 							 GqlExpr *expr, Oid graphid, GqlExpressionUse use,
-							 bool typed_aggregate_operand)
+							 const GqlExpr *aggregate)
 {
 	/*
 	 * Resolve a projection, sort key, or aggregate operand expression.
@@ -10193,6 +10193,8 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 		bool		procedures;
 		bool		hybrid_procedures;
 		bool		program_choice = false;
+		bool		count_input = aggregate && aggregate->aggregate == GQL_AGG_COUNT &&
+			!query->is_select && can_stage_fixed_predicates(query);
 		bool		fixed_request = can_outline_exists(query, plan);
 		bool		identity_result = expr->type == graphid;
 
@@ -10219,6 +10221,20 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 		 * compiling the program, before ordinary projection binding. */
 		if (projection && needs_choice_frame(query, expr))
 			resolve_strict_choice(expr->compound, NUMERICOID, expr);
+		if (count_input && !procedures && !expr->deferred_sort_key &&
+			!expr->compound->declared_type && is_choice(expr->compound) &&
+			(expr->type == JSONBOID || expr->type == gql_type_oid("property_scalar")))
+		{
+			/* COUNT consumes a scalar without selecting one common
+			 * family. Resolve nested arms before the program checks
+			 * their carriers, just as for a scalar predicate. */
+			resolve_predicate_choice(expr->compound);
+			if (scalar_is_open_value(expr->compound))
+			{
+				expr->type = scalar_operator_type(expr->compound);
+				expr->map_property = true;
+			}
+		}
 		if (projection && !query->exists_depth && !expr->deferred_sort_key &&
 			!procedures && !expr->compound->declared_type &&
 			(expr->compound->kind == GQL_SCALAR_CASE || expr->compound->kind == GQL_SCALAR_SIMPLE_CASE) &&
@@ -10231,7 +10247,7 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 			program_choice = expr->compound->declared_type != NULL;
 		}
 		/* Lower the aggregate operand before caching its SQL carrier. */
-		if (typed_aggregate_operand)
+		if (aggregate && aggregate->aggregate != GQL_AGG_COUNT)
 			type_aggregate_operand(expr);
 		if (identity_result)
 		{
@@ -10574,7 +10590,7 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 											true);
 			resolve_result_expr_internal(query, bindings, plan, operand, graphid,
 										 (open_operand || fixed_count) ? GQL_USE_OPEN_SCALAR : GQL_USE_OPERAND,
-										 expr->aggregate != GQL_AGG_COUNT);
+										 expr);
 			if (extremum || fixed_count || expr->aggregate == GQL_AGG_COLLECT_LIST)
 				resolve_aggregate_choice(expr, use);
 			/* Keep graph-free unit operands inside their enclosing scalar branch. */
@@ -11042,7 +11058,7 @@ resolve_result_expr(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 		 (expr == query->select_having || expr->unit_scalar || expr->has_horizontal_aggregate ||
 		  expr->kind == GQL_EXPR_AGGREGATE)))
 		bindings->before_group = true;
-	resolve_result_expr_internal(query, bindings, plan, expr, graphid, use, false);
+	resolve_result_expr_internal(query, bindings, plan, expr, graphid, use, NULL);
 	bindings->before_group = saved;
 	if (use == GQL_USE_PROJECTION && expr->frame_projection && expr->kind == GQL_EXPR_PROPERTY &&
 		expr->type == JSONBOID && expr->select_input_owner && expr->variable && !expr->cast_map_property)

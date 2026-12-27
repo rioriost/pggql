@@ -1966,6 +1966,10 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_type_resolution/reduction_fields", rules[key].tests.split())
             self.assertIn("query_minimum/result_sites", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, "partial")
+        for key in ("20.7:SR5", "20.9:SR6", "20.9:GR5"):
+            self.assertIn("query_type_resolution/count_case_program", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, "partial")
+        self.assertIn("tap/005_client", rules["20.9:GR5"].tests.split())
         self.assertEqual(rules["19.4:SR3"].scope, "excluded")
         for key in ("14.10:SR4", "21.3:SR23"):
             self.assertIn("query_minimum/sort_scope", rules[key].tests.split())
