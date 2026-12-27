@@ -1,3 +1,101 @@
+<a id="p1-union113"></a>
+## P1　暗黙の和型と同名欄への代入（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` で `ceb783e` から継続。ローカル main は `470e17a`。
+検証候補は `773b0615fdd7162f00399cfbacfa93b9563a6d88`（tree `32e7781a0c52e474d189e0bee39fe37368860ab1`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[残件](.local-work/p0/p1-union113/773b061/open.csv)を更新した。
+
+### C9・C11　§4.14.3 D8 と §4.15.4 D24
+
+[適用範囲](docs/iso_types_ja.md)と[規格の照合](.local-work/p0/p1-regular112/spec.md)、
+[変更した 2 行](.local-work/p0/p1-union113/773b061/bookworm/delta.json)を参照。
+**§4.14.3 D8 を合格** とした。GC04・GG01 では、暗黙 IV011 の各格納タグは
+少なくとも一成分に属する。演算で宣言が数値の和となる場合には、代入に到達するのは
+数値または NULL に限られる。既存列の引渡しと OPTIONAL の補完も調べた。
+§4.12.8 の型同士の互換性、動的な式の候補から結果型を決定する手順とは区別する。
+
+- [回帰](test/sql/query_minimum.sql)と[観測器](test/types.c)で、公開欄、各成分の族、NULL 許容性と
+  正確数の精度・尺度を検査。同一フレームに対する和の型述語と各成分の判定の論理和を比較した。
+  ノードと辺の属性を入れ替え、EXISTS 104 件と射影 336 件で両 flag を確認。
+  無診断の射影 240 件中、実値の照合は 160 件、空入力は 80 件。GA04・GL04 の対照を分離した。
+- §4.15.4 D24 は部分のまま。5 欄の宣言と実値を 3 状態で組み合わせ、
+  243 組に公開順 2 通りと単位・複数行・空入力を掛けた 1,458 件で同名欄を確認した。
+  さらに 48 件でノードと辺の属性を同じ行に並べ、同値で異なる数値のタグ、
+  U+0000 以後の文字、重複と片側だけの NULL 補完を確認した。圧縮した全経路の受入れは未確定。
+- [型付き LET の修正](src/query/plan.c)は任意機能。[前回の失敗](.local-work/p0/p1-iv111/README.md)の
+  22023 は型述語の境界なし INT を変換候補に渡したのが原因。対象が全スカラーを含むときだけ
+  変換前のフレームを保持する。制約付き型の候補順と不正候補の拒否は維持した。
+  [パラメーターの対照](test/sql/query_type_resolution.sql)では 84 件が元の表現を保持し、
+  12 件は NOT NULL で拒否した。属性の直接・NEXT など 6 件も確認。
+  [入れ子の構造値と宣言伝播](.local-work/p0/p1-regular112/review.md)は引き続き検討する。
+
+[配布モジュールでの再測定](.local-work/p0/p1-union113/773b061/new112.log)。
+[予備試験](.local-work/p0/p1-regular112/README.md)と後述の試作用バイナリ・ソースコピーは削除済み。
+
+### 次の調査　C13・C25 の数値宣言と符号
+
+[両版での再現記録](.local-work/p0/p1-numeric114/README.md)、
+[照合結果](.local-work/p0/p1-numeric114/verify.log)、[規格の検討](.local-work/p0/p1-numeric114/spec.md)を参照。
+§4.16.5.1 D8～9、§20.21 SR2 は部分のまま。以下は予備試験であり、修正は未反映。
+
+- INT・INT64 の宣言は各版 260 件で一致。一方、開放属性の商に対する MIN・MAX に符号を付けると、
+  値が正しくても正確数成分の尺度が 1000 から 16383 に広がる。
+  [176 件の再現試験](.local-work/p0/p1-numeric114/extrema114.sql)で無診断の直接式 32 件と
+  NEXT の対照 32 件に宣言差が出た。括弧で集約を別の値式に入れた場合の §20.1 SR7 の制限と区別する。
+  [PG18 試作](.local-work/p0/p1-numeric114/through/plan.c.diff)では差が解消した。
+  次は元の欄を優先して単位の極値をたどる処理と ABS を精査し、宣言差を厳密な回帰にする。
+- [空入力での積](.local-work/p0/p1-numeric114/precision.sql)は精度 2147483647 まで宣言を取得できた。
+  2147483648 では要求が成功しても型の観測器だけが XX000 になる。精度と尺度の格納範囲、
+  実行時の値の範囲、実装上限を超えた場合の診断を区別する。試作の 54000 は未確定。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-union113/773b061/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-union113/773b061/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-union113/773b061/icu113.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-union113/773b061/verify-aux.log)各版 210 本、
+[追加の数値試験](.local-work/p0/p1-union113/773b061/scales.log)と[丸めの対照](.local-work/p0/p1-union113/773b061/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-union113/773b061/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,207 / 1,326 | 119 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,203 / 1,326 | 119 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-union113/773b061/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,206、部分 119、未検証 0。追加対照は合格 1,202、部分 119、未検証 4。
+追加の 1 件は §23.1 D9。§4.14.3 D8 はモデルと意味論の両方の前提。
+
+[部分 119 件](.local-work/p0/p1-union113/773b061/open.csv)。モデルは合格 306・部分 50、
+意味論は合格 1,197・部分 117。[807 方向](.local-work/p0/p1-union113/773b061/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-union113/773b061/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-union113/773b061/audits.log)、
+[抽出した C コード](.local-work/p0/p1-union113/773b061/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-union113/773b061/storage.log)も通過した。
+[終了処理](.local-work/p0/p1-union113/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 402.1 MiB を削除した。
+[削除記録](.local-work/p0/p1-union113/773b061/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-union113/storage71.sh)、[配布物](.local-work/p0/p1-union113/supplement69.sh)、
+[補助監査](.local-work/p0/p1-union113/audit69.sh)を実行する。
+
+- ソースアーカイブ `6b292d37305df9004378d5301ee10768be6773cfc9a537bab2dc14df1122d3d2`
+- 実行入力 `a56c52e6b6092c6a187d4fe9c52ca70648ad4db0b46ca9d997a0e06f965f76fe`
+- 台帳入力 `34b8145957fad2e7926a9e927c6a920b1a7c1b7baf9a45d102413eeed10b7ff9`
+- [証拠一覧](.local-work/p0/p1-union113/evidence.sha256) `52886eb5333a43cde66c7924df043afcc0084b745377c7d58289b6a96723e115`
+
 <a id="p1-regular110"></a>
 ## P1　通常代入と NULL の受入れ（2026-12-27 JST）
 
