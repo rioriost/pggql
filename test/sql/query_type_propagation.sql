@@ -649,13 +649,18 @@ END $exact_assignment_scales$;
 
 -- A shared EXISTS predicate must respect the operands of each
 -- occurrence. The final assignment can be selected or skipped.
--- The outer RETURN has no named root MATCH: nested MATCH stays inside
--- the local query scope and must not introduce the heading extension.
+-- The root has no fields. Each written child MATCH introduces n and
+-- reports GA04 at its own position, even when the plan is reused.
 DO $shared_numeric_assignment$
 DECLARE
     args gql.parameter[];
-    prefix constant text := 'RETURN CASE '||repeat(
-        'WHEN NOT EXISTS { MATCH (n:S) WHERE COALESCE(n.m,$one,0e0)=1 RETURN n } THEN 0 ',520);
+    arm constant text :=
+        'WHEN NOT EXISTS { MATCH (n:S) WHERE COALESCE(n.m,$one,0e0)=1 RETURN n } THEN 0 ';
+    prefix constant text := 'RETURN CASE '||repeat(arm,520);
+    positions constant text[] := ARRAY(
+        SELECT 'GA04@'||(strpos(prefix,'MATCH')+i*length(arm))
+        FROM generate_series(0,519) AS t(i) ORDER BY i)
+        || ARRAY['GA04@'||(length(prefix)+length('WHEN EXISTS { ')+1)];
     v numeric;
     probe record;
     q text;
@@ -682,7 +687,8 @@ BEGIN
                 ('COALESCE(n.i,$x,0e0)=0',0,false)
             ) t(src,want,reached) LOOP
                 q := prefix||'WHEN EXISTS { MATCH (n:S) WHERE '||probe.src||' RETURN n } THEN 1 ELSE 0 END AS v';
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),probe.src;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position)=positions,probe.src;
                 BEGIN
                     SELECT x INTO STRICT got FROM gql.request(q,args) r(x numeric);
                     ASSERT (target IS NOT NULL OR NOT probe.reached) AND got=probe.want,probe.src;
