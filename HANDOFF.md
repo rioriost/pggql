@@ -1,3 +1,97 @@
+<a id="p1-exists85c"></a>
+## P1　EXISTS の明示 MATCH と親の入力（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `6efdd9c` から継続。ローカル main は `470e17a`。
+検証候補は `4175b02491ab1771a8022fb19bb88c5201930440`（tree `bde1596e05a2387bc58707ef948379b7f83613b2`）。**P1 は未達**。新規合格は 0 件。
+[完了計画](docs/p1_plan_ja.md)を更新した。タグ作成・公開は行っていない。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-exists85c/4175b02/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### C20　子の MATCH と単位表
+
+[規格](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合した。
+§19.4 GR1 の子に渡る単位表と、親から渡る作業レコードは別々に判定する。
+§14.11 SR10・GR3(b) の非グループ RETURN では行による補正後のレコード、
+§16.17 SR5 の途中の ORDER BY ではその時点の入力だけを用いる。
+[実装](src/query/parse.c)は直接の子の固定 MATCH について、§16.3 SR18～20・
+§22.13 SR2(d) の比較で見出しの名前集合が異なるとき、その MATCH で GA04 を報告する。
+§19.4 SR3 で RETURN を補うときは GQ22 も出る。§19.4 SR2 の省略形で展開後に
+初めて現れる MATCH は §5.3.1 D6・§24.3 によりこの診断の対象外とした。
+グループ化、子の複数句、幅上限を超える子、深い入れ子、最初の名前付き MATCH の最低適合上の扱い、
+§16.3 GR6(f) の実行時の比較と 22G04 は未確定。
+
+[型検査](test/types.c)と[回帰](test/sql/query_iso_flags.sql)では、親と子の実入力、
+比較対象の両見出し、比較可能性、両形式の診断、実行結果を照合した。
+PG18.7 で[旧版](.local-work/p0/p1-exists85c/base85/query_iso_flags.log)は子の診断がなく失敗し、
+[修正後](.local-work/p0/p1-exists85c/probe85/run_query_iso_flags.log)は通過した。
+最初の候補 `0dff735` は[対象回帰](.local-work/p0/p1-exists85/0dff735/failure.txt)で
+共有数値式の古い期待が残り失敗した。[試験](test/sql/query_type_propagation.sql)を修正し、
+反復した 520 個の枝と末尾の枝について個別の位置を検査した。
+次の候補 `fbf9574` は対象 SQL 通過後に [libpq 試験](.local-work/p0/p1-exists85b/fbf9574/failure.txt)で失敗した。
+[クライアント試験](test/client.c)は名前付きの子に対して両形式が各 1 件の GA04 を同じ位置で返すこと、
+その検査で COUNT の警告が出ないこと、実行時の警告・例外・状態を分けて確認する。
+以下は再ビルド後の `4175b02` の結果。
+
+[各版 930 文](.local-work/p0/p1-exists85c/4175b02/children.log)で明示形と省略形 2 種の 310 組を照合した。
+前回との差は RETURN、未評価の CASE、途中の ORDER BY で各 48 文、計 144 文の子の GA04。
+行数・真偽値・例外・警告はすべて一致した。
+補助検査の期待値は、[LIMIT の後に 2 個目の MATCH がある場合](.local-work/p0/p1-exists85c/4175b02/directions.log)を単一の子から除外し、
+[親の WHERE と途中の ORDER BY・RETURN の対照](.local-work/p0/p1-exists85c/4175b02/predicates.log)で子の診断位置も検査した。
+
+### 次の調査　WHERE の入力の投影
+
+[両版の観測](.local-work/p0/p1-projection86/4175b02/README.md)と[記録](.local-work/p0/p1-projection86/4175b02/verify.log)を保存した。
+親が m と b を宣言する 352 文で両形式が親の GA04 のみを報告した。
+単独の EXISTS 88 文で子の入力と候補を実測し、36 文で同じ名前集合、52 文で異なる名前集合を確認した。
+§16.3 SR25、§20.12、§22.6 GR4・6・7 と §19.4 GR1 を照合し、親にない名前を子が宣言する例、
+親を明記した AND、匿名の子を対照にする。子での同名の再宣言だけでも入力に同名変数を含める
+現状の挙動、CASE や子の中だけにある参照は個別に判断する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-exists85c/4175b02/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-exists85c/4175b02/icu85.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-exists85c/4175b02/verify-aux.log)を
+各版 162 本照合した。[診断位置](.local-work/p0/p1-exists85c/4175b02/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `08d4699` との差](.local-work/p0/p1-exists85c/4175b02/bookworm/delta.json)は
+§16.3 SR20・GR6、§19.4 SR2・GR1、§22.13 SR2 の根拠と試験参照に限る。
+別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-exists85c/4175b02/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-exists85c/4175b02/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-exists85c/4175b02/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-exists85c/4175b02/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-exists85c/4175b02/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-exists85c/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 400.4 MiB を削除した。
+[削除記録](.local-work/p0/p1-exists85c/4175b02/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-exists85c/4175b02/storage.log)も通過した。
+[失敗候補の削除記録](.local-work/p0/p1-exists85/0dff735/cleanup.json)と [libpq 修正前の削除記録](.local-work/p0/p1-exists85b/fbf9574/cleanup.json)も保存した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-exists85c/storage71.sh)、[配布物の検査](.local-work/p0/p1-exists85c/supplement69.sh)と
+[補助監査](.local-work/p0/p1-exists85c/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `a07e65916da96b2b274f31ebd55b753175c23f56c8bdcc867b74f3387f8f78e9`
+- 実行入力 `58079d8f5bf48300ca66a53c69a446d6da55e436683878dbf22ea94dde1d0692`
+- 台帳入力 `eac1a10254655eb375fcfc520a316a3407c7d6bc0e7f082abb21740b49c77f54`
+- [証拠一覧](.local-work/p0/p1-exists85c/evidence.sha256) `e3215a94625bd1ced32b14c512e0ae85705a36318ed4bd82c3009b997cff8a55`
+
 <a id="p1-where84"></a>
 ## P1　WHERE と EXISTS があるときの外側の MATCH（2026-12-27 JST）
 
