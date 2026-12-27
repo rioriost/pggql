@@ -1,3 +1,102 @@
+<a id="p1-sign77"></a>
+## P1　CASE の丸めと NEXT 後の符号、型述語の NULL（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `b396ef0` から継続。ローカル main は `470e17a`。
+検証候補は `d4d9fb72ae84268338589135f0fed5b9cd4aea59`（tree `4f42c28972601235dc06869339adaa49418ea663`）。**P1 は未達**。新規合格は 0 件。
+[完了計画](docs/p1_plan_ja.md)を更新した。タグ作成・公開は行っていない。
+
+### C23・C30　§20.7 GR2、§22.19 SR4(d) と §20.8 GR4(a)
+
+[規格原文](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合。
+§20.7 SR5 で全結果枝から求めた宣言型へ、最初に真になった枝または ELSE の評価後に変換する。
+A を 2^53、B を A+1 としたとき、[回帰](test/sql/query_type_resolution.sql)で次を確認した。
+
+| 式 | 結果 | 理由 |
+| --- | ---: | --- |
+| `(CASE WHEN TRUE THEN B ELSE 1e0 END) - A` | 0 | 静的な結合型が FLOAT64。減算前に最近接偶数へ丸める |
+| `CASE WHEN TRUE THEN B-A ELSE 1e0 END` | 1 | 枝の減算後に FLOAT64 へ変換 |
+| `B - 9007199254740992e0` | 1 | §20.21 の混合演算は差を丸める |
+| `(CASE WHEN TRUE THEN B WHEN FALSE THEN 1e0 ELSE n.s END) - A` | 1 | 結合後の IV011 が正確数を含む |
+| 同じ CASE で B を `CAST(B AS FLOAT)` に変更 | 0 | 選択した値は既に丸め済み |
+
+- §22.18 SR6 の静的結合後に動的な枝を合わせる。最終的な共用型に、全正確数枝の尺度と
+  整数部を収容できる DECIMAL 成分がある範囲では、§20.8 SR9・GR4(a) に従って正確数を保持する。
+  [計画段階](test/types.c)でも、通常・空入力、直接・NEXT の最終宣言と NULL 許容性を照合した。
+  静的な CASE の ±(A+1) と ±(A+3) が、それぞれ ±A と ±(A+4) に丸まることをビット列で確認。
+- [修正前の比較](.local-work/p0/p1-peer76/peer76/focus76.log)では DECIMAL(30,0) への
+  明示 CAST を直接または NEXT 後に行い、126 組中 56 組で差を再現した。
+  `5816da1` で開放属性を含む CASE と直接 FLOAT への CAST の 0A000 を修正したが、
+  [閉じた入れ子の JSONB 投影](.local-work/p0/p1-round76/final76/project76.log)に差が残った。
+  `d4d9fb7` は他の型の変換を残して不要な FLOAT 変換を除いた。
+  [配布モジュールの比較](.local-work/p0/p1-sign77/d4d9fb7/rounding.log)で両版とも 126 組の
+  直接・NEXT と独立に計算した期待値が一致した。初回候補の合否は算入しない。
+- GA05・GV65 は任意機能の対照。§20.8 GR4 全体の合格を主張しない。
+  [直接 CAST の追加観測](.local-work/p0/p1-round76/trial76/castop76.log)で動的 CASE 全体への INT64 変換には 0A000 が残る。
+  正確数枝の包含を確認できない共用型、異なる尺度の暗黙の候補集合と UV003 の型は未確定。
+  §20.7 GR2・§22.19 SR4 は部分判定を維持した。
+
+### C25・C27　§20.21 SR2、§19.6 と §21.2 SR67
+
+- [修正前の宣言](.local-work/p0/p1-round76/trial76/next77.log)では NEXT 後に
+  `COALESCE(n.v/2,(n.v/4)*(1/2))` の列に符号を付けると尺度 1000 と 2000 が 16383 に変わった。
+  [入力列と各符号の検査](test/types.c)と[符号付きの回帰](test/sql/query_minimum.sql)で
+  元の両尺度と FLOAT64 を保持することを確認した。
+- `(+COALESCE(NULL,NULL)) IS TYPED FLOAT` の検査型は算術の入力型を指定しない。
+  型が決まらないときは ID085 の BOOL を使うため、単位表・通常・空入力で 42000 とした。
+  [両版の追加比較](.local-work/p0/p1-sign77/d4d9fb7/mixed-null.log)で各 3,672 組の差は 6 組から 5 組に減った。
+  残る 5 組は数値の反対項がある。直接式に対して、NEXT の先行文は §14.11 と §9.2 に従い
+  既に決定した列型を渡す。外側の文脈が伝わる一般条件は未確定であり、両規則は部分判定を維持する。
+
+### C13　次の調査のための予備観測
+
+[PG18.7 での観測](.local-work/p0/p1-deferred78/dimensions.log)は `d4d9fb7` に観測専用の関数を追加したもの。
+4 構成の合格数には算入していない。単位表と匿名 MATCH の通常・空入力で、
+[明示 CAST を含まない試験](.local-work/p0/p1-deferred78/unit78.sql)の 1,872 件中、
+数値型が得られた 1,620 件では未確定尺度なし。42000 が 180 件、54000 が 72 件で、型の比較対象外。
+[明示 CAST の対照](.local-work/p0/p1-deferred78/cast78.sql)では 1,008 件中 54 件で尺度が -1 のまま。
+`CAST(n.v AS INT)`、`CAST((n.v) AS INT)`、`CAST(n.v AS INT64)` が該当し、直接の符号や ABS と
+NEXT 後では 18 組で宣言が異なった。INT8・INT16・FLOAT・DECIMAL はこの差を示さなかった。
+まず §4.16.5.1 D9 の必須範囲を確定し、GA05 の対照と分けて宣言が遅延する経路を調べる。
+[観測入力と結果の一覧](.local-work/p0/p1-deferred78/manifest.sha256)を保存し、観測用のバイナリは削除した。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-sign77/d4d9fb7/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-sign77/d4d9fb7/icu77.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-sign77/d4d9fb7/verify-aux.log)を
+各版 120 本照合した。[診断位置](.local-work/p0/p1-sign77/d4d9fb7/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `3381c80` との差](.local-work/p0/p1-sign77/d4d9fb7/bookworm/delta.json)は
+§20.7 GR2・§22.19 SR4 の判定根拠と試験参照、§20.21 SR2・§21.2 SR67 の判定根拠だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-sign77/d4d9fb7/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-sign77/d4d9fb7/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-sign77/d4d9fb7/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-sign77/d4d9fb7/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-sign77/d4d9fb7/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-sign77/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 399.7 MiB を削除した。
+[削除記録](.local-work/p0/p1-sign77/d4d9fb7/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-sign77/d4d9fb7/storage.log)も通過した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-sign77/storage71.sh)、[配布物の検査](.local-work/p0/p1-sign77/supplement69.sh)と
+[補助監査](.local-work/p0/p1-sign77/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `ff73d993dcdb90040a84676c2e2f9814f022fdd046123f4e924278ace766a58f`
+- 実行入力 `570aaa9c5723bcbc5edad61119c60e98582ccf306c06494b7deeeb6ecc4e127a`
+- 台帳入力 `581e9b16f313defaec4e43015d3b8db69c899fe82f109fcf5020c7eecd267818`
+- [証拠一覧](.local-work/p0/p1-sign77/evidence.sha256) `57ee4370299c26508b27e4ec8317207bbce826984c9e2a1d67ac4287bfcaa74d`
+
 <a id="p1-scale75"></a>
 ## P1　各組の算術結果と CASE の結合型（2026-12-27 JST）
 
