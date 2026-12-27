@@ -31503,6 +31503,41 @@ unit_extremum_pair_primary(const GqlScalarExpr *expr, const GqlScalarSource *sou
 	return supported;
 }
 
+/* A closed choice that already fits in a regular numeric slot can
+ * accompany a wide factor. Its own selection and NULL guard still
+ * belong to the primary, even when computing a character length. */
+static bool
+unit_product_choice_factor(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	GqlNumericDescriptor result;
+	const GqlScalarExpr *part;
+
+	if (!expr || !expr->request_semantics)
+		return false;
+	part = expr->kind == GQL_SCALAR_CHAR_LENGTH ? expr->left : expr;
+	if (!part || (!is_choice(part) && part->kind != GQL_SCALAR_NULLIF) ||
+		part->union_result || part->assignment_candidates)
+		return false;
+	if (!closed_exact_comparison_operand(expr, source) ||
+		!gql_numeric_descriptor(expression_descriptor(expr), &result) ||
+		result.scale < 0 || result.scale > GQL_MAX_EXACT_SCALE)
+		return false;
+	if (part != expr &&
+		(scalar_operand_is_open(part, source) ||
+		 expression_descriptor(part)->family != GQL_TYPED_STRING))
+		return false;
+	if (part->kind == GQL_SCALAR_SIMPLE_CASE)
+	{
+		if (part->reference || !unit_extremum_plain_arithmetic(part->left) ||
+			!part->right || part->right->kind != GQL_SCALAR_CASE)
+			return false;
+		part = part->right;
+	}
+	return unit_extremum_plain_arithmetic(part->left) &&
+		unit_extremum_plain_arithmetic(part->right) &&
+		unit_extremum_plain_arithmetic(part->otherwise);
+}
+
 static bool
 wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, bool private_input)
 {
@@ -31535,6 +31570,13 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 	/* DISTINCT cannot remove a duplicate from this admitted unit-table operand. */
 	input = (GqlScalarSource) {.row_inputs = "i.c1", .has_framed_inputs = operand->has_framed_inputs};
 	value = operand->compound;
+	if (source->unit_extremum_compare && !plan->nullable_match &&
+		value->kind == GQL_SCALAR_MULTIPLY && !value->arithmetic_steps && value->right &&
+		((unit_product_choice_factor(value->left, &input) &&
+		  unit_extremum_plain_arithmetic(value->right) && wide_exact_arithmetic(value->right, &input)) ||
+		 (unit_product_choice_factor(value->right, &input) &&
+		  unit_extremum_plain_arithmetic(value->left) && wide_exact_arithmetic(value->left, &input))))
+		return wide_exact_arithmetic(value, &input);
 	if (ref->aggregate == GQL_AGG_SUM)
 	{
 		const GqlScalarExpr *compare = source->unit_extremum_compare;
@@ -31611,6 +31653,26 @@ emit_wide_unit_exact_value(StringInfo sql, const GqlScalarExpr *expr, const GqlS
 	appendStringInfoString(sql, " OFFSET 0)");
 }
 
+/* A left-associative additive prefix has its own evaluation guard.
+ * Only follow it while binding a unit operand in an already checked
+ * wide expression. Keep scale and helper checks at the outer level. */
+static bool
+unit_additive_prefix(const GqlScalarExpr *root, const GqlScalarExpr *expr,
+					 const GqlScalarSource *source)
+{
+	while (root && root != expr)
+	{
+		if ((root->kind != GQL_SCALAR_ADD && root->kind != GQL_SCALAR_SUBTRACT) ||
+			root->arithmetic_steps || !root->right ||
+			!wide_exact_arithmetic_node(root, source) ||
+			!unit_extremum_plain_arithmetic(root->right) ||
+			!closed_exact_comparison_operand(root->right, source))
+			return false;
+		root = root->left;
+	}
+	return root == expr;
+}
+
 /*
  * A comparison can consume exact arithmetic on a unit aggregate without
  * publishing the aggregate as SQL numeric. Division also accepts a plain
@@ -31631,11 +31693,17 @@ wide_unit_reduction_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource 
 		(expr->kind != GQL_SCALAR_SUBTRACT && expr->kind != GQL_SCALAR_ADD &&
 		 expr->kind != GQL_SCALAR_MULTIPLY && expr->kind != GQL_SCALAR_DIVIDE))
 		return false;
-	if (compare && (compare->left == expr || compare->right == expr))
+	if (compare)
 	{
-		const GqlScalarExpr *peer = compare->left == expr ? compare->right : compare->left;
+		const GqlScalarExpr *peer = NULL;
+		bool		binding = target && target->kind == GQL_SCALAR_REFERENCE &&
+			target->reference && gql_is_vertical_aggregate(target->reference);
 
-		compared = closed_exact_comparison_operand(peer, source) &&
+		if (compare->left == expr || (binding && unit_additive_prefix(compare->left, expr, source)))
+			peer = compare->right;
+		else if (compare->right == expr || (binding && unit_additive_prefix(compare->right, expr, source)))
+			peer = compare->left;
+		compared = peer && closed_exact_comparison_operand(peer, source) &&
 			wide_exact_comparison_available();
 	}
 	if (!compared && expr->kind != GQL_SCALAR_DIVIDE)

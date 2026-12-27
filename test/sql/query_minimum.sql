@@ -5101,6 +5101,76 @@ BEGIN
 END $nested_reductions$;
 ROLLBACK TO nested_reductions;
 
+-- §§20.7, 20.9 and 20.21. Half the smallest positive SQL numeric
+-- survives inside a comparison. The aggregate still sees one value per row.
+DO $product_choices$
+DECLARE
+    tiny constant gql.parameter[] := ARRAY[ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    w constant text := '($x*(1/2))';
+    thirds constant text := '((1/3)'||repeat('*(1/3)',16)||')';
+    args gql.parameter[];
+    p boolean;
+    fn text;
+    item record;
+    q text;
+    detail text;
+    saved_level text := current_setting('client_min_messages');
+    n int := 0;
+BEGIN
+    PERFORM set_config('client_min_messages','error',true);
+    FOREACH p IN ARRAY ARRAY[true,false] LOOP
+        args := tiny||ARRAY[ROW('p',gql.pack_property_scalar(p))::gql.parameter];
+        FOREACH fn IN ARRAY ARRAY['SUM','MIN','MAX'] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('%1$s(%2$s*(CASE WHEN $p THEN 1 ELSE 2 END))=$x',NOT p),
+                ('%1$s((CASE $p WHEN TRUE THEN 2 ELSE 1 END)*%2$s)=$x',p),
+                ('%1$s(%2$s*CHAR_LENGTH(CASE WHEN $p THEN ''a'' ELSE ''aa'' END))=$x',NOT p),
+                ('%1$s(CHAR_LENGTH(CASE WHEN $p THEN '''' ELSE ''a'' END)*%2$s)=0',p),
+                ('%1$s(%2$s*COALESCE(1,1/0))>0',true),
+                ('%1$s(NULLIF(1,2)*%2$s)>0',true),
+                ('%1$s(%2$s*NULLIF(1,1))>0',NULL),
+                ('%1$s(%3$s*(CASE WHEN $p THEN 1 ELSE 2 END))>0',true),
+                ('0<%1$s(%2$s)+0+0',true),
+                ('%1$s(%2$s)+1-1+2>2',true),
+                ('%1$s(%2$s)+1-1+NULL>0',NULL),
+                ('%1$s(%2$s*(CASE WHEN $p THEN 1 ELSE 2 END))+1-1=$x',NOT p),
+                ('%1$s(ALL %2$s*(CASE WHEN $p THEN NULL ELSE 2 END))+0+0>0',CASE WHEN NOT p THEN true END),
+                ('%1$s(DISTINCT %2$s*CHAR_LENGTH(CASE WHEN $p THEN ''a'' ELSE NULL END))+1-1>0',CASE WHEN p THEN true END),
+                ('EXISTS { MATCH (:SliceRow) RETURN %1$s(%2$s*(CASE WHEN $p THEN NULL ELSE 1 END))+1-1>0 AS z }',true),
+                ('EXISTS { MATCH (:SliceEmpty) RETURN %1$s(%2$s*(CASE WHEN $p THEN 1 ELSE 1/0 END))>0 AS z }',false)
+            ) t(expr,result) LOOP
+                q := 'RETURN '||format(item.expr,fn,w,thirds)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=1 AND bool_and(v IS NOT DISTINCT FROM item.result)
+                        FROM gql.request(q,args) t(v boolean)),q;
+                n := n+1;
+            END LOOP;
+            q := format('RETURN %s(%s*(CASE WHEN $p THEN 1 ELSE 2 END)) AS v',fn,w);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                ASSERT (SELECT count(*)=1 AND bool_and(v IS NOT DISTINCT FROM 1e-16383::numeric)
+                        FROM gql.request(q,args) t(v numeric)),q;
+                ASSERT NOT p,q;
+            EXCEPTION WHEN numeric_value_out_of_range THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT p AND detail='Status: error: data exception - numeric value out of range',q;
+            END;
+            q := format('RETURN %s(%s*(CASE WHEN $p THEN 1 ELSE 1/0 END))+1-1>0 AS v',fn,w);
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                ASSERT (SELECT count(*)=1 AND bool_and(v IS TRUE) FROM gql.request(q,args) t(v boolean)),q;
+                ASSERT p,q;
+            EXCEPTION WHEN division_by_zero THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT NOT p AND detail='Status: error: data exception - division by zero',q;
+            END;
+            n := n+2;
+        END LOOP;
+    END LOOP;
+    PERFORM set_config('client_min_messages',saved_level,true);
+    ASSERT n=108,n;
+END $product_choices$;
+
 -- §19.3 GR 3 a). Compare the numerical values before rounding either
 -- one. At 1 the two exact neighbours below would both round to 1e0.
 DO $wide_comparison_peers$
