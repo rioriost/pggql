@@ -1,3 +1,75 @@
+<a id="p1-witness70"></a>
+## P1　EXISTS の省略形と明示的な TRUE の列名（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `6cda88f` から継続。ローカル main は `470e17a`。
+検証候補は `ce786b307bb929ca1c3978e9d9fac08fcd1d9ef0`（tree `37af77ad17f161a51e8d040de0b27db657bcf062`）。
+**P1 は未達**。新規合格は 0 件。[完了計画](docs/p1_plan_ja.md)を更新した。
+
+### C28　§19.4 SR2～3 と §21.3 SR23
+
+- [規格原文](.local-work/p0/iso.txt)で、波括弧・丸括弧のどちらも、直接のグラフパターンは
+  SR2 の RIA、直接の MATCH ブロックは SR3 の RIA2 を出現ごとに一つ生成する。
+  `EXISTS { MATCH … RETURN TRUE AS a }` は明示した子の結果列 a を使う。
+  兄弟で同じ別名を使えても、固定外部名と衝突する別名や、別名なしの `RETURN TRUE` は拒否される。
+  子の結果名は親に導入されず、親の EXISTS 式は子の表の非空性を返す。
+- [旧版の計測](.local-work/p0/p1-witness70/baseline70/obs70.log)では、CASE 内の 180 個の
+  EXISTS が計画を共有すると、成功 72 例中 43 例で子の宣言が 1 件、21 例で 2 件しかなかった。
+  [旧版に新回帰を適用](.local-work/p0/p1-witness70/neg70c/missing70.log)すると子の入力宣言の検査で失敗した。
+  [パーサー](src/query/parse.c)は物理的に TRUE を計算しない場合も省略形を記録する。
+  [プランナ](src/query/plan.c)は単一パターンの共有時に、元の出現ごとの変数とプロパティ条件を確認し、
+  暗黙の列と明示別名を区別して結果表を組み立てる。
+- [宣言の回帰](test/types.c)は、宣言のない出現を飛ばさず、位置、結果表の独立性、固定名と局所名、
+  非 NULL の BOOL 列と別名を独立計画と照合する。[SQL 回帰](test/sql/query_minimum.sql)の
+  `witness_scope` は空入力や OPTIONAL MATCH、後続の明示別名の衝突も含む。
+  [配布物での再検査](.local-work/p0/p1-witness70/decl70.sql)で各版 72 × 180 出現と衝突 8 例を確認した。
+- [有効範囲の試験](.local-work/p0/p1-witness70/ce786b3/witness.log)は各版 3,120 件。
+  成功 2,080 件、固定名の衝突 520 件、親からの未公開名参照 260 件、別名の欠落 260 件。
+  セッション・動的パラメーター、兄弟、入れ子、NEXT、CALL を含み、両形式の `gql.flag` の出力順も比較した。
+  [反復時の対照](.local-work/p0/p1-witness70/ce786b3/repeat.log)は各版 540 件。
+- §19.4 SR2 は既合格、SR3 は GQ22 が必要で最低適合の対象外。§21.3 SR23 は部分判定を維持する。
+  表ごとに内部キーを再利用できることを確認した。規格上の生成名は識別子の構文条件を満たし、
+  生成時点で既存の対象や構成要素を指してはならない。セッション・要求のパラメーター、
+  全プログラムの識別子・分離識別子と他の生成名も除外する必要がある。
+  [形式モデル](formal/PggqlFormal.lean)に渡す生成箇所と除外集合の完全性は未確認。
+  次は §16.3 SR21(c) の匿名要素の一時変数を照合する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-witness70/ce786b3/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-witness70/ce786b3/icu70.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-witness70/ce786b3/verify-aux.log)を
+各版 98 本照合した。[診断位置](.local-work/p0/p1-witness70/ce786b3/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `eebd291` との差](.local-work/p0/p1-witness70/ce786b3/bookworm/delta.json)は
+§19.4 SR2 と §21.3 SR23 の判定根拠と試験参照だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-witness70/ce786b3/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-witness70/ce786b3/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean・Frama-C の証明は未検証。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-witness70/ce786b3/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-witness70/ce786b3/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-witness70/ce786b3/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-witness70/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 399.0 MiB を削除した。
+[削除記録](.local-work/p0/p1-witness70/ce786b3/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[配布物の検査](.local-work/p0/p1-witness70/supplement69.sh)と
+[補助監査](.local-work/p0/p1-witness70/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `8d5ecfa4c6d0ae377deb06eb71d5a7b0e6012a92b167b93766eb567a6c5421dc`
+- 実行入力 `e284922eca8fc09d3def29d0ee92b740cf002539f4fc4676009a6dc25d72f18d`
+- 台帳入力 `02e0582d1fe6b93bc4d4766418465b4f34f46fe9eba19de28dc3f8a0f0101e0f`
+- [証拠一覧](.local-work/p0/p1-witness70/evidence.sha256) `7865b01e73a75f465320e914789db4db43a6f8d13bf19a280d345a30f8a036f9`
+
 <a id="p1-scope69"></a>
 ## P1　NEXT・EXISTS・CALL をまたぐ生成名の有効範囲（2026-12-27 JST）
 
