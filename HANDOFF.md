@@ -1,3 +1,89 @@
+<a id="p1-upper197"></a>
+## P1　格納プロパティの上限と算術の宣言尺度（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `11a53aa` から継続した。ローカル main は `470e17a`。
+検証候補 `3fcb6ce300d3063af15d72f348f7eeb2f970982d`（tree `f7fb1b358f10938fea2a83ec62a150ee5b4d8340`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-upper197/3fcb6ce/open.csv)を参照。
+
+### §4.16.5.1 D8～9、§20.21 SR1～2、§4.14.4.3
+
+`1cb74d3` からの[整数 CAST の修正](HANDOFF.md#p1-int78)（`7514c59`、`5a62893`）を含む。
+開放プロパティから INT（INT32）と INT64 への変換は、直接式、NEXT、符号、ABS、
+MIN・MAX でも尺度 0。両版で[境界値 392 件と直接式・NEXT の 120 組](.local-work/p0/p1-upper197/3fcb6ce/integer-casts.log)、
+[回帰](test/sql/query_minimum.sql)の `projected_integer_casts` 672 件を再検証した。D8 は合格。
+
+IV011 の格納尺度は最大 16383。正確数の加減算は両項の尺度の最大値を取るので、
+尺度 16383 の `$h` に対して `n.x+$h` の正確数成分は 16383 に確定する。
+[プランナ](src/query/plan.c)は尺度の範囲を調べ、圧縮した積と NEXT でも判明した上限を保持する。
+尺度 4 の `$p` なら `n.x*$p+$h` は上限 16387 で未確定、
+`n.x*$p+($p*$h)` は 16387、`(n.x+$h)*(1/2)` は 17383 に確定する。
+格納値をこの宣言尺度まで拡張する処理は加えていない。
+
+[最初の試作](.local-work/p0/p1-limits195/README.md)は短い式で通ったが、
+積の反復を含む回帰で両版とも失敗した。[修正後の計測](.local-work/p0/p1-bounds196/README.md)で
+256 回、520 回の積の圧縮にも対応したことを確認した。
+[配布モジュール](.local-work/p0/p1-upper197/3fcb6ce/limits197.log)では各版 `open_scale_limits` 1080 件、
+うち両 flag 無診断 360 件、未確定の印を検査するもの 348 件。
+[前候補との比較](.local-work/p0/p1-limit194/README.md)は各 480 件中 132 件で宣言が確定し、
+156 件は未確定を保った。原値 72 件と値の尺度は一致した。
+[台帳差分](.local-work/p0/p1-upper197/3fcb6ce/bookworm/delta.json)は D9 と §20.21 SR1 の
+試験と根拠だけ。動的な型候補が残るため D9 と SR1～2 は部分判定を維持した。
+
+### 次の判定　パラメーターからのプロパティ参照
+
+[追加の計測](.local-work/p0/p1-wrapped198/README.md)は今回の配布用両版で実施した。
+`RETURN $n.x+$h AS v` は両 flag 無診断で値は正しいが、尺度 16383 の `$h` でも宣言は未確定。
+ノード・辺の参照を含む 1152 件のうち、同様の無診断例は 32 件。
+直接 CAST を含む 288 件は GA05 があり 0A000 で拒否された。
+プロパティを NEXT で先に投影した 96 件では整数 CAST 後の加算に成功した。
+MATCH での格納値の取得と比較し、参照変数からの読み取り、単位極値、空入力、欠損値を調べる。
+また、`COALESCE(n.x*$one,n.x*$one)+$h` など尺度 0 の要求パラメーターを含む
+無診断の直接式 15 件は、リテラルなら GV65 となる場合がある。診断と型候補を別に照合する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-upper197/3fcb6ce/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-upper197/3fcb6ce/icu197.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-upper197/3fcb6ce/verify-aux.log)各版 246 本、
+[追加の数値試験](.local-work/p0/p1-upper197/3fcb6ce/scales.log)と[丸めの対照](.local-work/p0/p1-upper197/3fcb6ce/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-upper197/3fcb6ce/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,210 / 1,326 | 116 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,206 / 1,326 | 116 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-upper197/3fcb6ce/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,209、部分 116、未検証 0。追加対照は合格 1,205、部分 116、未検証 4。
+追加の 1 件は §23.1 D9。今回、判定の変更はない。
+
+[部分 116 件](.local-work/p0/p1-upper197/3fcb6ce/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,200・部分 114。[807 方向](.local-work/p0/p1-upper197/3fcb6ce/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-upper197/3fcb6ce/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-upper197/3fcb6ce/audits.log)、
+[抽出した C コード](.local-work/p0/p1-upper197/3fcb6ce/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-upper197/3fcb6ce/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-upper197/3fcb6ce/type197.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-upper197/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 403.4 MiB を削除した。
+[削除記録](.local-work/p0/p1-upper197/3fcb6ce/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+試作の中間生成物 95.4 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-upper197/storage71.sh)、[配布物](.local-work/p0/p1-upper197/supplement69.sh)、
+[型比較](.local-work/p0/p1-upper197/type119.sh)、[libpq](.local-work/p0/p1-upper197/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-upper197/client133.sh)、[単位 AVG](.local-work/p0/p1-upper197/client135.sh)、[広い尺度](.local-work/p0/p1-upper197/client139.sh)、[集約の中間値](.local-work/p0/p1-upper197/client140.sh)、[極値と BOOL](.local-work/p0/p1-upper197/client144.sh)、[論理式と診断](.local-work/p0/p1-upper197/client147.sh)、[積と比較位置](.local-work/p0/p1-upper197/client151.sh)、[単位極値](.local-work/p0/p1-upper197/client154.sh)、[投影と変換](.local-work/p0/p1-upper197/client157.sh)、[グループ集約](.local-work/p0/p1-upper197/client159.sh)、[極値と比較相手](.local-work/p0/p1-upper197/client164.sh)、[長さと単位極値](.local-work/p0/p1-upper197/client169.sh)、[独立した算術式](.local-work/p0/p1-upper197/client174.sh)、[極値を含む比較](.local-work/p0/p1-upper197/client181.sh)、[積と集約](.local-work/p0/p1-upper197/client186.sh)、[固定の加減算](.local-work/p0/p1-upper197/client192.sh)、[格納尺度の上限](.local-work/p0/p1-upper197/client197.sh)、[補助監査](.local-work/p0/p1-upper197/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `e50606cd6b22edc11b35b389e50fd5b25629609071161a1d083c158a3c201c20`
+- ソースアーカイブ `27df9207605e004a68afd2fc98d8d049db13808ae10f581ed0cf3603ea368cb1`
+- 実行入力 `c8a2642013b18db18aadbf517e1fbd21d17e9c916b9b968a67f78a5413c56e52`
+- 台帳入力 `bfe0edec2e1ceee7a74ea30e701efe5e4cf327d1e8ce55971cb1a99c0218ce1c`
+- [証拠一覧](.local-work/p0/p1-upper197/evidence.sha256) `82b8ed525da4e7f71b0393de856a3422649008787df899edae94cb7499f27f22`
+
 <a id="p1-add192"></a>
 ## P1　開放プロパティと要求パラメーターを含む加減算（2026-12-28 JST）
 
