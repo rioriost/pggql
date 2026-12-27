@@ -51665,25 +51665,37 @@ projection_numeric_declaration(const GqlScalarExpr *expr)
 		return gql_projection_site_type(expr->reference, NULL, false);
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
 		return source_column_descriptor(expr->reference);
-	if (expr->request_semantics && expr->kind == GQL_SCALAR_REFERENCE &&
-		expr->reference->operand &&
-		(expr->reference->unit_extremum ||
-		 (gql_is_vertical_aggregate(expr->reference) && expr->reference->map_property &&
-		  (expr->reference->aggregate == GQL_AGG_MIN || expr->reference->aggregate == GQL_AGG_MAX))))
+	if (expr->request_semantics && expr->kind == GQL_SCALAR_REFERENCE)
 	{
-		const GqlExpr *operand = expr->reference->operand;
-		GqlValueType *type;
+		const GqlExpr *ref = expr->reference;
+		const GqlExpr *operand = ref->operand;
 
-		/* §20.9 SR 8 c). Under a sign or ABS, keep the argument's
-		 * numeric alternatives. A grouped extremum can return NULL
-		 * even if its operand is never NULL. */
-		check_stack_depth();
-		type = gql_projection_site_type(operand, source_column_row(operand), false);
-		if (expr->reference->unit_extremum || (type->nullable && numeric_alternatives(type)))
-			return type;
-		return NULL;
+		/* §20.9 SR 8 c). A unit extremum keeps the input domain.
+		 * A grouped extremum over an open expression can preserve
+		 * its nullable numeric alternatives even on empty input. */
+		if (operand && (ref->unit_extremum ||
+						(gql_is_vertical_aggregate(ref) && ref->map_property &&
+						 (ref->aggregate == GQL_AGG_MIN || ref->aggregate == GQL_AGG_MAX))))
+		{
+			GqlValueType *type;
+
+			check_stack_depth();
+			type = gql_projection_site_type(operand, source_column_row(operand), false);
+			if (ref->unit_extremum || (type->nullable && numeric_alternatives(type)))
+				return type;
+		}
+		/* §20.9 SR 7 b) and 8 c)–d). Use the aggregate's own
+		 * declaration, including the scale of AVG. A grouped extremum
+		 * may refer to a column in the input row supplied by NEXT. */
+		if (gql_is_vertical_aggregate(ref) && supported_numeric_type(ref->type))
+		{
+			check_stack_depth();
+			return gql_projection_site_type(ref, operand ? source_column_row(operand) : NULL, false);
+		}
 	}
-	if (!conditional_operand(expr) && expr->kind != GQL_SCALAR_CAST)
+	/* §20.22 SR 1. A length has scale zero even for a NULL input. */
+	if (!conditional_operand(expr) && expr->kind != GQL_SCALAR_CAST &&
+		expr->kind != GQL_SCALAR_CHAR_LENGTH && expr->kind != GQL_SCALAR_BYTE_LENGTH)
 		return NULL;
 	if (expr->request_semantics)
 		return expression_descriptor(expr);

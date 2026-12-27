@@ -7004,6 +7004,85 @@ BEGIN
     END LOOP;
     ASSERT n=16;
 END $keyed_extrema$;
+
+-- §§20.9 SR 7 b) and 8 c)–d), 20.21 SR 1–2 and 20.22 SR 1.
+-- Measure the exact alternative even for a FLOAT64 value or no row.
+-- A scale of 16383 can be either the known sum or a deferred scale.
+DO $product_factor_scales$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('d',gql.pack_exact_scalar(round(2::numeric,3)))::gql.parameter,
+        ROW('p',gql.pack_exact_scalar(round(2::numeric,15383)))::gql.parameter];
+    label text;
+    prefix text;
+    item record;
+    suffix text;
+    lhs text;
+    rhs text;
+    rev boolean;
+    stage int;
+    q text;
+    flags text[];
+    v gql.property_scalar;
+    nrows int;
+    ordinary int := 0;
+    n int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:ProductRow {x:3,i:2,s:''xyz''})-[:ProductArc]->(:ProductLeaf)');
+    PERFORM gql.request('INSERT (:ProductFloat {x:3e0,i:2,s:''xyz''})-[:ProductArc]->(:ProductLeaf)');
+    FOREACH label IN ARRAY ARRAY['ProductRow','ProductFloat','ProductEmpty'] LOOP
+        prefix := 'MATCH (n:'||label||') OPTIONAL MATCH (n)-[e:ProductArc]->(leaf) RETURN ';
+        FOR item IN SELECT * FROM (VALUES
+            ('#','2',1000,3,true),('MIN(#)','2',1000,3,true),
+            ('#','COUNT(*)',1000,1.5,true),('#','-COUNT(n.x)',1000,-1.5,true),
+            ('#','COUNT(n.missing)',1000,0,true),('#','ABS(COUNT(*))',1000,1.5,false),
+            ('#','CHAR_LENGTH(n.s)',1000,4.5,true),('#','-CHAR_LENGTH(''x'')',1000,-1.5,true),
+            ('#','CHAR_LENGTH(n.missing)',1000,NULL,true),('#','BYTE_LENGTH(X''4142'')',1000,3,false),
+            ('-MIN(#)','CAST(n.i AS INT)',1000,-3,false),
+            ('ABS(MAX(#))','CAST(n.i AS INT64)',1000,3,false),
+            ('MAX(#)','1.2500',1004,1.875,false),('MIN(#)','$p',16383,3,true),
+            ('SUM(#)','$d',1003,3,true),('AVG(#)','$d',1022,3,true),
+            ('SUM(#)','1/2',2000,0.75,true),('AVG(#)','1/2',2019,0.75,true),
+            ('#','n.i',NULL,3,true)
+        ) t(op,term,places,answer,mandatory) LOOP
+            lhs := replace(item.op,'#',item.term);
+            FOREACH suffix IN ARRAY ARRAY['',' GROUP BY ()'] LOOP
+                -- Unaggregated input properties cannot occur alongside GROUP BY ().
+                CONTINUE WHEN suffix<>'' AND (item.places IS NULL OR item.term LIKE 'CHAR_LENGTH(n.%');
+                rhs := CASE WHEN suffix='' THEN '(n.x/2)' ELSE 'MAX(n.x/2)' END;
+                FOREACH rev IN ARRAY ARRAY[false,true] LOOP
+                    FOR stage IN 0..2 LOOP
+                        CONTINUE WHEN stage=2 AND item.op='#';
+                        q := prefix||CASE stage
+                            WHEN 0 THEN (CASE WHEN rev THEN rhs||'*'||lhs ELSE lhs||'*'||rhs END)||' AS v'||suffix
+                            WHEN 1 THEN lhs||' AS a,'||rhs||' AS b'||suffix||' NEXT RETURN '||
+                                CASE WHEN rev THEN 'b*a' ELSE 'a*b' END||' AS v'
+                            ELSE item.term||' AS a,n.x/2 AS b NEXT RETURN '||
+                                CASE WHEN rev THEN 'MAX(b)*'||replace(item.op,'#','a')
+                                     ELSE replace(item.op,'#','a')||'*MAX(b)' END||' AS v'||suffix END;
+                        flags := ARRAY(SELECT feature_id FROM gql.flag(q));
+                        ASSERT flags=ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25')),q;
+                        ASSERT (cardinality(flags)=0)=(stage=0 AND suffix='' AND item.mandatory),q;
+                        IF cardinality(flags)=0 THEN ordinary := ordinary+1; END IF;
+                        SELECT count(*),(array_agg(t.v))[1] INTO nrows,v
+                            FROM gql.request(q,args) t(v gql.property_scalar);
+                        ASSERT nrows=CASE WHEN label='ProductEmpty' AND suffix='' THEN 0 ELSE 1 END,q;
+                        ASSERT pg_temp.extremum_domain(q,coalesce(item.places,16383),v,args,item.places IS NULL),q;
+                        IF label='ProductEmpty' OR item.answer IS NULL THEN
+                            ASSERT v IS NULL,q;
+                        ELSIF label='ProductFloat' THEN
+                            ASSERT (gql.unpack_numeric_scalar(v)).approximate=item.answer::float8,q;
+                        ELSE
+                            ASSERT (gql.unpack_numeric_scalar(v)).exact=item.answer,q;
+                        END IF;
+                        n := n+1;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=528 AND ordinary=84;
+END $product_factor_scales$;
 ROLLBACK TO numeric_extrema;
 RELEASE numeric_extrema;
 
