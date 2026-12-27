@@ -134,6 +134,7 @@ typedef struct GqlParser
 	bool		inside_aggregate;
 	bool		folded_predicate_terms;
 	bool		request_syntax;
+	bool		request_limits;	/* Only the request parser owns query resource limits. */
 	bool		numeric_cast;	/* Parse a character value using the literal grammar. */
 	bool		wide_result_arms;
 	bool		last_match_has_yield;

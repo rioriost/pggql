@@ -2049,6 +2049,16 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(rules["4.8.4:D1"].edition, "Cor.1")
         self.assertEqual(rules["4.2.1:D1"].scope, "reference")
         self.assertIn("tap/005_client", rules["23.1:08007"].tests)
+        # The source length exception uses class 54 with no subclass.
+        for item in (3, 4, 5, 6, 7, 9, 13):
+            rule = rules[f"23.1:D{item}"]
+            self.assertEqual(rule.scope, "required", rule.key)
+            self.assertIn("query_minimum/request_source_limit", rule.tests.split())
+            self.assertIn("query_minimum/request_term_limit", rule.tests.split())
+            self.assertIn("tap/005_client", rule.tests.split())
+        self.assertEqual(rules["23.1:D10"].scope, "excluded")
+        self.assertIn(("24.2:semantics", "23.1:D9"),
+                      {(claim, child.key) for claim, child in iso.prerequisites(rules)})
         header = (iso.ROOT / "src/query/vendor_features.h").read_text()
         parser = (iso.ROOT / "src/query/parse.c").read_text()
         mapping = re.findall(r'\{"(PGGQL_[A-Z0-9_]+)", "(V[0-9]{3})"\}', header)

@@ -8124,7 +8124,7 @@ wide_result_error(const GqlQuery *query, const GqlExpr *expr)
 	ereport(ERROR,
 			(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 			 errmsg("too many GQL scalar expression terms"),
-			 gql_status_detail(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			 OidIsValid(query->working_graph.auth_role) ? gql_request_limit_detail() : 0,
 			 internalerrquery(query->source),
 			 internalerrposition(expr->position)));
 }
@@ -18037,7 +18037,7 @@ resolve_predicate_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan 
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					 errmsg("too many GQL scalar expression terms"),
-					 gql_status_detail(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 plan->request_semantics ? gql_request_limit_detail() : 0,
 					 internalerrquery(query->source),
 					 internalerrposition(test->left->position)));
 		resolve_test(query, bindings, plan, test, graphid, parameters, local_binding, term,

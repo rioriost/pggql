@@ -2355,6 +2355,7 @@ extern bool gql_record_request_warning(int sqlstate);
 extern int gql_status_count(void);
 extern const char *gql_status_description(int status);
 extern int gql_status_detail(int status);
+extern int gql_request_limit_detail(void);
 extern Numeric gql_request_exact_quotient(Numeric left, Numeric right);
 extern const char *gql_resolve_graph_storage(const char *name);
 extern Oid gql_graph_catalog_id(const char *name);

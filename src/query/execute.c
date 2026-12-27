@@ -142,6 +142,16 @@ request_status_detail(int status, const char *description)
 	return errdetail_internal("Status: %s", description);
 }
 
+/* §23.1. Class 54 is implementation-defined. Only an explicit request
+ * limit can select this description, never an arbitrary host 54000. */
+int
+gql_request_limit_detail(void)
+{
+	if (!current_request || !current_request->state.executing)
+		return 0;
+	return request_status_detail(ERRCODE_PROGRAM_LIMIT_EXCEEDED, "error: program limit exceeded");
+}
+
 int
 gql_status_detail(int status)
 {
@@ -6645,8 +6655,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, GqlRequestCont
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("GQL query exceeds %d bytes", GQL_QUERY_MAX_BYTES),
-				 session_request ? request_status_detail(ERRCODE_PROGRAM_LIMIT_EXCEEDED,
-														 "error: program limit exceeded") : 0));
+				 session_request ? gql_request_limit_detail() : 0));
 	if (toast_raw_datum_size(PG_GETARG_DATUM(parameters_arg)) - VARHDRSZ > GQL_QUERY_MAX_PARAMETER_BYTES)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),

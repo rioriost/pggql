@@ -254,7 +254,8 @@ parse_error(GqlParser *parser, int code, const char *message)
 	ereport(ERROR,
 			(errcode(code),
 			 errmsg("%s", message),
-			 parser->request_syntax ? gql_status_detail(code) : 0,
+			 parser->request_limits && code == ERRCODE_PROGRAM_LIMIT_EXCEEDED ?
+			 gql_request_limit_detail() : (parser->request_syntax ? gql_status_detail(code) : 0),
 			 internalerrquery(parser->source),
 			 internalerrposition(source_position(parser, parser->start))));
 }
@@ -17483,7 +17484,7 @@ parse_query(const char *source, List **flags, Jsonb *json_parameters, HTAB *boun
 	const char *table_marker = NULL;
 	GqlParser	parser = {.table_marker = &table_marker,
 		.json_parameters = json_parameters, .bound_parameters = bound_parameters,
-		.flags = flags, .request_syntax = request_syntax};
+		.flags = flags, .request_syntax = request_syntax, .request_limits = root != NULL && flags == NULL};
 	GqlQuery   *query = new_query();
 	int			wrappers;
 	int			written_edges = 0;

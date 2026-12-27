@@ -1049,6 +1049,77 @@ request_unit_averages(PGconn *conn, PggqlClientSession *session, Notices *seen)
 	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH client_unit_averages')"));
 }
 
+/* §4.9.2. Test publication and lifetime separately from the rules that
+ * choose the exception. The last two cases require session or SQL setup. */
+static void
+request_exception_boundaries(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	static const struct
+	{
+		const char *setup;
+		const char *query;
+		const char *cleanup;
+		const char *state;
+		const char *description;
+	} cases[] = {
+		{NULL, "SELECT v FROM gql.request('RETURN '||repeat('CHAR_LENGTH(''x'')+',171)||"
+			"'CHAR_LENGTH(''x'') AS v') AS t(v numeric)", NULL,
+			"54000", "error: program limit exceeded"},
+		{NULL, "SELECT v FROM gql.request('RETURN LEFT(''abc'',-1) AS v') AS t(v text)", NULL,
+			"22011", "error: data exception - substring error"},
+		{NULL, "SELECT v FROM gql.request('RETURN RIGHT(''abc'',-1) AS v') AS t(v text)", NULL,
+			"22011", "error: data exception - substring error"},
+		{NULL, "SELECT v FROM gql.request('RETURN CHAR_LENGTH($s || ''x'') = 131072 AS v',"
+			"ARRAY[ROW('s',gql.pack_property_scalar(convert_to(repeat('x',131072),'UTF8')))::gql.parameter]) AS t(v boolean)",
+			NULL, "22001", "error: data exception - string data, right truncation"},
+		{"SELECT gql.request('CREATE GRAPH client_deleted ANY');"
+			"SELECT gql.request('SESSION SET GRAPH client_deleted');"
+			"SELECT gql.request('DROP GRAPH client_deleted')",
+			"SELECT v FROM gql.request('MATCH (:N) RETURN TRUE AS v') AS t(v boolean)",
+			"SELECT gql.request('SESSION RESET GRAPH')",
+			"22G11", "error: data exception - reference value, referent deleted"},
+		{"BEGIN READ ONLY", "SELECT gql.request('CREATE GRAPH client_read_only ANY')", "ROLLBACK",
+			"25G03", "error: invalid transaction state - read-only GQL-transaction"}
+	};
+
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+	{
+		PGresult   *res;
+		const char *state;
+		const char *detail;
+		const char *context;
+		char		marker[64];
+		int			completions;
+
+		if (cases[i].setup)
+			PQclear(execute(conn, cases[i].setup));
+		completions = seen->completions;
+		res = session_request(conn, session, cases[i].query);
+		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+		detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
+		context = PQresultErrorField(res, PG_DIAG_CONTEXT);
+		snprintf(marker, sizeof(marker), "GQL request exception %s", cases[i].state);
+		check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
+			  state && strcmp(state, cases[i].state) == 0 &&
+			  detail && strncmp(detail, "Status: ", 8) == 0 && strcmp(detail + 8, cases[i].description) == 0 &&
+			  context && strcspn(context, "\n") == strlen(marker) && strncmp(context, marker, strlen(marker)) == 0 &&
+			  seen->completions == completions, cases[i].query);
+		printf("boundary %s | %s\n", state, detail);
+		PQclear(res);
+		expect_session_status(session, cases[i].state, cases[i].description);
+		if (cases[i].cleanup)
+			PQclear(execute(conn, cases[i].cleanup));
+		check(PQtransactionStatus(conn) == PQTRANS_IDLE, "expected idle after exception recovery");
+		completions = seen->completions;
+		res = session_request(conn, session, "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
+		check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+			  strcmp(PQgetvalue(res, 0, 0), "t") == 0 && seen->completions == completions + 1,
+			  "failed to recover the next request");
+		PQclear(res);
+		expect_session_status(session, "00000", "note: successful completion");
+	}
+}
+
 static void
 request_source_limit(PGconn *conn, PggqlClientSession *session, Notices *seen)
 {
@@ -1123,6 +1194,12 @@ request_source_limit(PGconn *conn, PggqlClientSession *session, Notices *seen)
 static void
 request_child_exceptions(PGconn *conn, PggqlClientSession *session, Notices *seen)
 {
+	static const char request_sql[] =
+		"SELECT v FROM gql.request($1, ARRAY["
+		"ROW('i',gql.pack_property_scalar('-2147483648'::integer))::gql.parameter,"
+		"ROW('n',gql.pack_exact_scalar(repeat('9',131072)::numeric))::gql.parameter,"
+		"ROW('f',gql.pack_property_scalar(1e308::float8))::gql.parameter,"
+		"ROW('m',gql.pack_exact_scalar(2::numeric))::gql.parameter]) AS t(v boolean)";
 	static const char context_prefix[] = "GQL request exception ";
 	static const char detail_prefix[] = "Status: ";
 	static const struct
@@ -1137,11 +1214,25 @@ request_child_exceptions(PGconn *conn, PggqlClientSession *session, Notices *see
 		{"RETURN $n+1 AS c", "22003", "error: data exception - numeric value out of range"},
 		{"RETURN $f*$m AS c", "22003", "error: data exception - numeric value out of range"},
 		{"RETURN $m*$f AS c", "22003", "error: data exception - numeric value out of range"},
+		{"RETURN CASE WHEN TRUE THEN TRUE ELSE $missing END AS c", "42000", "error: syntax error or access rule violation"},
+		{"RETURN (NULL+NULL) AS c", "42000", "error: syntax error or access rule violation"},
+		{"RETURN 1/$n AS c", "22003", "error: data exception - numeric value out of range"},
+		{"RETURN -$i AS c", "22003", "error: data exception - numeric value out of range"},
+		{"RETURN 1e-300/1e300 AS c", "22003", "error: data exception - numeric value out of range"},
+		{"RETURN 1/$n+1/0 AS c", "22003", "error: data exception - numeric value out of range"},
+		{"RETURN 1/0+1/$n AS c", "22012", "error: data exception - division by zero"},
+		{"RETURN EXISTS { (n:Probe) WHERE (UPPER(n.i)) IS NOT NULL } AS c", "22G03", "error: data exception - invalid value type"},
+		{"RETURN EXISTS { (n:Probe) WHERE CHAR_LENGTH(n.i)>0 } AS c", "22G03", "error: data exception - invalid value type"},
+		{"RETURN EXISTS { (n:Probe) WHERE (n.b+1) IS NOT NULL } AS c", "22G03", "error: data exception - invalid value type"},
+		{"RETURN EXISTS { (n:Probe) WHERE (n.s AND TRUE) IS NOT NULL } AS c", "22G03", "error: data exception - invalid value type"},
+		{"RETURN EXISTS { (n:Probe) WHERE n.i IS NORMALIZED } AS c", "22G03", "error: data exception - invalid value type"},
+		{"RETURN EXISTS { (:Probe {i:TRUE}) } AS c", "22G04", "error: data exception - values not comparable"},
+		{"RETURN EXISTS { (:Probe {s:1}) } AS c", "22G04", "error: data exception - values not comparable"},
 		{"RETURN 1/0 AS c", "22012", "error: data exception - division by zero"}
 	};
 
 	PQclear(execute(conn, "SELECT gql.request('CREATE GRAPH warning_child ANY');"
-					"SELECT gql.request('USE warning_child INSERT (:Probe {i:1})');"
+					"SELECT gql.request('USE warning_child INSERT (:Probe {i:1,b:TRUE,s:''x''})');"
 					"SELECT gql.request('SESSION SET GRAPH warning_child')"));
 	seen->trace_events = true;
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
@@ -1181,12 +1272,7 @@ request_child_exceptions(PGconn *conn, PggqlClientSession *session, Notices *see
 		PQclear(res);
 		pggql_client_session_begin(session);
 		expect_session_status(session, NULL, NULL);
-		res = PQexecParams(conn,
-						   "SELECT v FROM gql.request($1, ARRAY["
-						   "ROW('n',gql.pack_exact_scalar(repeat('9',131072)::numeric))::gql.parameter,"
-						   "ROW('f',gql.pack_property_scalar(1e308::float8))::gql.parameter,"
-						   "ROW('m',gql.pack_exact_scalar(2::numeric))::gql.parameter]) AS t(v boolean)",
-						   1, NULL, params, NULL, NULL, 0);
+		res = PQexecParams(conn, request_sql, 1, NULL, params, NULL, NULL, 0);
 		pggql_client_session_finish(session, conn, res, false);
 		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
 		detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
@@ -1202,6 +1288,23 @@ request_child_exceptions(PGconn *conn, PggqlClientSession *session, Notices *see
 		printf("child %s | %s | %s | %s\n", cases[i].child, seen->events, state, detail);
 		PQclear(res);
 		expect_session_status(session, cases[i].state, cases[i].description);
+		/* The same value error in an unselected branch does not
+		 * replace the next completion. Static errors precede evaluation. */
+		if (strcmp(cases[i].state, "42000") != 0)
+		{
+			len = snprintf(query, sizeof(query),
+						   "RETURN CASE WHEN FALSE THEN EXISTS { %s } ELSE FALSE END AS v", cases[i].child);
+			check(len > 0 && (size_t) len < sizeof(query), "skipped child query too long");
+			seen->event_count = 0;
+			seen->events[0] = '\0';
+			pggql_client_session_begin(session);
+			res = PQexecParams(conn, request_sql, 1, NULL, params, NULL, NULL, 0);
+			pggql_client_session_finish(session, conn, res, false);
+			check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+				  strcmp(PQgetvalue(res, 0, 0), "f") == 0 && strcmp(seen->events, "C") == 0, query);
+			PQclear(res);
+			expect_session_status(session, "00000", "note: successful completion");
+		}
 	}
 	seen->trace_events = false;
 	PQclear(execute(conn, "SELECT gql.request('SESSION RESET GRAPH');"
@@ -1319,6 +1422,7 @@ warning_then_error(PGconn *conn)
 	request_warning_priority(conn, &session, &seen);
 	request_case_warning_occurrences(conn, &session, &seen);
 	request_source_limit(conn, &session, &seen);
+	request_exception_boundaries(conn, &session, &seen);
 	request_child_exceptions(conn, &session, &seen);
 	request_outer_error(conn, &session, &seen);
 	request_reduction_order(conn, &session, &seen);

@@ -8631,7 +8631,7 @@ BEGIN
     ASSERT pg_temp.status_description('00000') = 'note: successful completion';
     ASSERT pg_temp.status_description('22012') = 'error: data exception - division by zero';
     ASSERT pg_temp.status_description('25G03') = 'error: invalid transaction state - read-only GQL-transaction';
-    FOREACH code IN ARRAY ARRAY['22000', '23505', '42P01', 'ZZZZZ'] LOOP
+    FOREACH code IN ARRAY ARRAY['22000', '23505', '42P01', '54000', 'ZZZZZ'] LOOP
         ASSERT pg_temp.status_description(code) IS NULL, code;
     END LOOP;
     ASSERT encode(sha256(convert_to(descriptions, 'UTF8')), 'hex') =
@@ -8644,6 +8644,7 @@ DO $request_source_limit$
 DECLARE
     source text := 'RETURN TRUE AS v';
     detail text;
+    marker text;
 BEGIN
     source := source || repeat(' ',2097152-octet_length(source));
     ASSERT (SELECT v FROM gql.request(source) t(v boolean));
@@ -8651,7 +8652,10 @@ BEGIN
         PERFORM FROM gql.request(source || ' ') t(v boolean);
         RAISE EXCEPTION 'accepted a request over the source byte limit';
     EXCEPTION WHEN program_limit_exceeded THEN
-        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, marker = PG_EXCEPTION_CONTEXT;
+        -- §23.1. Class 54 is implementation-defined. 000 means no subclass.
+        ASSERT SQLSTATE COLLATE "C" ~ '^[5-9I-Z][0-9A-Z]000$';
+        ASSERT split_part(marker,E'\n',1)='GQL request exception '||SQLSTATE,marker;
         ASSERT SQLSTATE='54000' AND detail='Status: error: program limit exceeded',detail;
     END;
     BEGIN
@@ -8665,11 +8669,48 @@ BEGIN
         PERFORM FROM gql.query(NULL,source || ' ') t(v boolean);
         RAISE EXCEPTION 'accepted a direct query over the source byte limit';
     EXCEPTION WHEN program_limit_exceeded THEN
-        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, marker = PG_EXCEPTION_CONTEXT;
+        ASSERT split_part(marker,E'\n',1)<>'GQL request exception '||SQLSTATE,marker;
         ASSERT SQLSTATE='54000' AND detail='',detail;
     END;
     ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean));
 END $request_source_limit$;
+
+-- §4.9.2 and §23.1. The parser charges two terms per CHAR_LENGTH
+-- and one per addition. The first expression uses exactly 512 terms.
+DO $request_term_limit$
+DECLARE
+    source text := 'RETURN '||repeat('CHAR_LENGTH(''x'')+',170)||'CHAR_LENGTH(''x'')';
+    detail text;
+    marker text;
+    call_sql text;
+BEGIN
+    ASSERT (SELECT v=171 FROM gql.request(source||' AS v') t(v numeric));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(source||' AS v'));
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(source||' AS v','minimum'));
+    source := source||'+CHAR_LENGTH(''x'') AS v';
+    FOREACH call_sql IN ARRAY ARRAY[
+        'SELECT * FROM gql.request($1) t(v numeric)',
+        'SELECT * FROM gql.query(NULL,$1) t(v numeric)',
+        'SELECT * FROM gql.flag($1)',
+        'SELECT * FROM gql.flag($1,''minimum'')'
+    ] LOOP
+        BEGIN
+            EXECUTE call_sql USING source;
+            RAISE EXCEPTION 'missed the scalar term limit in %',call_sql;
+        EXCEPTION WHEN program_limit_exceeded THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, marker = PG_EXCEPTION_CONTEXT;
+            ASSERT SQLERRM='too many GQL scalar expression terms',SQLERRM;
+            IF call_sql LIKE '%gql.request(%' THEN
+                ASSERT detail='Status: error: program limit exceeded',call_sql;
+                ASSERT split_part(marker,E'\n',1)='GQL request exception 54000',call_sql;
+            ELSE
+                ASSERT detail='' AND split_part(marker,E'\n',1)<>'GQL request exception 54000',call_sql;
+            END IF;
+        END;
+    END LOOP;
+    ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean));
+END $request_term_limit$;
 
 -- §4.7.3 step 4. Language errors use one status even when the SQL
 -- entry points historically distinguish several parser conditions.
