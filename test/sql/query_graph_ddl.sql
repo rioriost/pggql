@@ -8269,7 +8269,10 @@ BEGIN
         'WHEN EXISTS { (:Absent {active: TRUE}) } THEN NULL ELSE CASE WHEN COALESCE(' ||
         repeat('NULLIF(EXISTS { MATCH (:Reading) RETURN COUNT(*) AS witness },TRUE),', 30000) ||
         'TRUE) THEN n END END) IS NOT NULL RETURN TRUE AS hit';
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(rpad(statement, 2097152, ' '))) = ARRAY['GA04@1']
+    -- §16.3 SR25. THEN n puts n in the working record of the whole
+    -- condition. Each anonymous MATCH in the tail lacks that field.
+    -- The Boolean-only control below has no reference to n.
+    ASSERT pg_temp.check_child_match_flags(rpad(statement,2097152,' '),30000,0,'NULLIF(EXISTS { MATCH ')
         AND (SELECT ARRAY(SELECT hit FROM gql.request(rpad(statement, 2097152, ' ')) AS q(hit boolean))) = ARRAY[true],
         'typed indexed dispatch compiles a Boolean tail without changing the selected identity';
     ASSERT NOT EXISTS (SELECT FROM gql.request(replace(replace(statement, '(:Absent {active: TRUE})',
