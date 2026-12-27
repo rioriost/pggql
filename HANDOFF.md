@@ -1,3 +1,92 @@
+<a id="p1-factor116"></a>
+## P1　符号付きの極値と開放プロパティの商（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` で `718807c` から継続。ローカル main は `470e17a`。
+検証候補は `159fab24debf8ee96651cfc4d47f32f7f3a75f08`（tree `e137aac24c45222d3c0da7bcbd387766a46de426`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[残件](.local-work/p0/p1-factor116/159fab2/open.csv)を更新した。
+
+### C13・C24・C25　§4.16.5.1 D8～9、§20.9 SR8、§20.21 SR2
+
+[今回の変更](.local-work/p0/p1-factor116/159fab2/bookworm/delta.json)は 4 規則の試験と根拠。
+一般の集約・動的な型候補と、後述の精度限界が未解決のため、4 規則とも部分判定を維持した。
+[規格の照合](.local-work/p0/p1-numeric114/spec.md)、[前回の再現](.local-work/p0/p1-numeric114/README.md)と
+[宣言の決定方法](docs/iso_types_ja.md)を参照。
+
+`-MIN(n.x/2)`、`+MAX(n.x/2)` では演算結果の値は正しいが、正確数成分の尺度が
+1000 から 16383 に広がっていた。[プランナ](src/query/plan.c)で単位の MIN・MAX の引数を
+公開されている行の宣言から調べるようにした。NEXT で先行する文の列を読む場合も同じ。
+単項符号と ABS を外して一次式を調べる処理を、和の宣言、演算の各オペランド、長い積で共用する。
+
+- [回帰](test/sql/query_minimum.sql)は 4 種類の入力、ノードと辺、直接式と NEXT、18 式で
+  288 件。無診断の直接式は 96 件、残り 192 件は GQ20 または GF01 の対照。
+  正確数と近似数の同値を用意し、成分の宣言と NULL 許容性、実値のタグと全バイトを照合した。
+  0 行では宣言と行数を確認。引数に括弧を付けた `-MIN((n.x/2))` を受理し、
+  `-(MIN(n.x/2))` は §20.1 SR7 により 2 件とも 42000 になる。
+- [各版の再測定](.local-work/p0/p1-factor116/159fab2/extreme115.log)で前回 176 件中 64 件に生じた
+  宣言の差が解消した。別の 390 件では商の 60 件を修正し、INT・INT64 の各 130 件も一致した。
+  720 件の比較では ABS の 40 件だけで符号の有無両方の宣言が変化し、実値と診断は同じだった。
+  [予備試験](.local-work/p0/p1-extrema115/README.md)のバイナリは削除した。
+
+### 次の調査　C13・C25 の宣言精度
+
+[追加観測](.local-work/p0/p1-precision117/README.md)と[両版の照合](.local-work/p0/p1-precision117/verify.log)。
+空入力と型付き NULL で、精度 2147483647 までの積は宣言が確定した。
+精度 2147483648 では要求が成功しても型の観測器が XX000 になる。単項符号、極値、
+CASE の選択・非選択枝、SUM でも再現。末尾の除算が宣言する尺度は 1000 となる。
+17 段の NEXT でも同じ欠落がある。これは GQ20 の対照。
+[規格上の条件](.local-work/p0/p1-precision117/spec.md)と[実装の範囲](.local-work/p0/p1-precision117/code.md)を
+確認し、値を格納する際の限界と論理的な精度・尺度を区別する。未確定の印と尺度の衝突、
+精度から順位を求めるときの積、比較と型結合、平均の尺度に注意する。
+上限超過を一律に 54000 や 22003 にする変更は行っていない。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-factor116/159fab2/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-factor116/159fab2/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-factor116/159fab2/icu116.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-factor116/159fab2/verify-aux.log)各版 215 本、
+[追加の数値試験](.local-work/p0/p1-factor116/159fab2/scales.log)と[丸めの対照](.local-work/p0/p1-factor116/159fab2/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-factor116/159fab2/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,207 / 1,326 | 119 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,203 / 1,326 | 119 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-factor116/159fab2/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,206、部分 119、未検証 0。追加対照は合格 1,202、部分 119、未検証 4。
+追加の 1 件は §23.1 D9。合格数と部分判定の件数は前回と同じ。
+
+[部分 119 件](.local-work/p0/p1-factor116/159fab2/open.csv)。モデルは合格 306・部分 50、
+意味論は合格 1,197・部分 117。[807 方向](.local-work/p0/p1-factor116/159fab2/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-factor116/159fab2/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-factor116/159fab2/audits.log)、
+[抽出した C コード](.local-work/p0/p1-factor116/159fab2/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-factor116/159fab2/storage.log)も通過した。
+[終了処理](.local-work/p0/p1-factor116/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 402.0 MiB を削除した。
+[削除記録](.local-work/p0/p1-factor116/159fab2/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-factor116/storage71.sh)、[配布物](.local-work/p0/p1-factor116/supplement69.sh)、
+[補助監査](.local-work/p0/p1-factor116/audit69.sh)を実行する。
+
+- ソースアーカイブ `fe35a24f2c70cf8c97b488e5ef9bcb2f2218d80e338ec2a76cf59080758e35f8`
+- 実行入力 `97d33c0015bc31f8bcf24ee0f8b31f9ac591ea41d94e8e772aaabc1e51923719`
+- 台帳入力 `509109bd2ad50e0a02210d454e80c75158a6bea9a02d689b24dd99aac4ac8a15`
+- [証拠一覧](.local-work/p0/p1-factor116/evidence.sha256) `3fed8b73593364f4f052bc6309ccc6346f7b9e1f4aa6a6146d65666dd0e7628c`
+
 <a id="p1-union113"></a>
 ## P1　暗黙の和型と同名欄への代入（2026-12-27 JST）
 
