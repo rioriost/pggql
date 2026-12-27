@@ -1,3 +1,99 @@
+<a id="p1-natural90"></a>
+## P1　自然結合の前提と子の CASE（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` で `fd9b1d8` から継続。ローカル main は `470e17a`。
+検証候補は `1425bd9ef465f10f92a666e01e136a26b7206e75`（tree `b789a7394400aafd08eb91ec02b5c45251835491`）。**P1 は未達**。必須 1,325 件のうち新たに 3 件を確認した。
+[完了計画](docs/p1_plan_ja.md)と[規則の根拠](docs/iso_24_2_ja.md)を参照。
+
+### C3・C11　自然結合と同名のフィールド
+
+[規格](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)に照らし、§4.15.4 D13 の
+閉じたレコードの比較可能性と各同名フィールドへの §22.18 の適用を確認した。
+[型検査](test/types.c)で二つの名前の有無、要素の種類、NULL 許容性を左右 625 組で検査する。
+§4.3.6 D20・D24 は §16.3 GR6(g) の順序指定のない内側の表に適用する。
+[回帰](test/sql/query_minimum.sql)の `join_fixed_fields` は両 API で機能診断のない 72 文。
+`join_bags` は 56 文を独立に求めた多重集合と比較する。並行辺、ループ、NULL、匿名の重複を区別した。
+`join_widths` は内外の幅 128・129 と共有名 64・65 の境界を検査する。32 組で比較位置を調べ、
+末尾の辺またはノードだけが異なる例、絞り込みのない 3 文でも値を確認した。
+異なる見出しでの §16.3 GR6(f) の 22G04、D21 の追加方向は部分判定を維持した。
+
+### C20　子の THEN と ELSE にだけ現れる親変数
+
+[パーサー](src/query/parse.c)で、子の投影・整列が使う親変数を、到達しない結果枝も含めて集める。
+[プランナ](src/query/plan.c)では、子の終端整列で別名と同時に使う非公開の要素の型を保持する。
+[回帰](test/sql/query_iso_flags.sql)の `where_exists_case_headings` は両 API の診断位置、入力型と結果を 132 文で検査する。
+[追加の照合](.local-work/p0/p1-natural90b/1425bd9/case-joins.log)で各版 1,024 文のうち 384 文に子の GA04 が増え、
+実行可能な 960 文の結果は不変。セレクターや WHEN 条件に限った 120 文の判断を保留し、構文エラー 64 文も対照に限った。
+
+初回候補 `d2ff754` は [query_graph_ddl の失敗](.local-work/p0/p1-params91/ddl91-18.log)で除外した。
+親の THEN にある n はグラフ条件全体の入力に含まれ、ELSE 内の匿名 MATCH の見出しにはない。
+[試験](test/sql/query_graph_ddl.sql)は親 1 件と子 30,000 件の GA04 の位置をすべて比較し、
+n を参照しない対照は親だけに保った。[削除記録](.local-work/p0/p1-natural90/d2ff754/removed.json)。
+
+### 次の調査　C22 のパラメーター宣言型
+
+§20.4 SR3・§22.1 SR5(d) と IW006 を照合。[両版で各 1,352 件](.local-work/p0/p1-params91/verify.log)。
+同名の保存済みスカラーを型タグなしの SQL NULL で上書きしたところ、型付き NULL と比較して
+通常の要求で 46 件、コピーの観測で 84 件に差があった。保存元が STRING でも新規のコピー先が BOOL になる。
+[試作](.local-work/p0/p1-params91/candidate91.patch)では保存元の型を要求辞書に一度設定する。
+[PG18.7 で差が解消](.local-work/p0/p1-params91/refined.log)した。尺度検査 60 件と
+[単体の回帰](.local-work/p0/p1-params91/refined91/test91.log)も通った。
+この試作は `1425bd9` に含めず、合格に算入していない。適用後は必ず同一候補を 4 構成で再検証する。
+型タグも保存済みの宣言もない入力、任意機能の構造型、部分型の一般則は別途確認する。
+
+C26 の [追加観測](.local-work/p0/p1-slice93/verify.log)では、左右の切出しの長さに
+`ABS(CHAR_LENGTH('x'))` を使うと、単項プラスの対照と異なり、宣言が NULL 許容に広がった。
+共有する単位 EXISTS では、独立に計画した対照と同じ見出しが全出現にあるかを検査した。
+各版 96 文中 72 文で検査用関数の件数確認が失敗した。通常の実行結果は全件一致。
+§20.24 SR1 の判定は保留し、長さが実際に NULL の場合を区別して調べる。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-natural90b/1425bd9/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-natural90b/1425bd9/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-natural90b/1425bd9/icu90.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-natural90b/1425bd9/verify-aux.log)各版 174 本、
+[追加の数値試験](.local-work/p0/p1-natural90b/1425bd9/scales.log)と[丸めの対照](.local-work/p0/p1-natural90b/1425bd9/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-natural90b/1425bd9/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[検証済みの 8e3736e との差](.local-work/p0/p1-natural90b/1425bd9/bookworm/delta.json)は
+上の 3 件の合否・根拠・試験と §14.10 SR4、§16.3 SR20・SR25、§16.17 SR5、§19.4 GR1、
+§22.6 GR4、§22.13 SR2 の根拠・試験。モデルと意味論の前提一覧はともに 3 件を更新した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,202 / 1,325 | 123 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,198 / 1,325 | 123 | 4 | 6 / 12 |
+
+[部分 123 件](.local-work/p0/p1-natural90b/1425bd9/open.csv)。モデルは合格 302・部分 54、
+意味論は合格 1,192・部分 121。[807 方向](.local-work/p0/p1-natural90b/1425bd9/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-natural90b/1425bd9/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-natural90b/1425bd9/audits.log)、
+[抽出した C コード](.local-work/p0/p1-natural90b/1425bd9/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-natural90b/1425bd9/storage.log)も通過した。
+[終了処理](.local-work/p0/p1-natural90b/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 401.0 MiB を削除した。
+[削除記録](.local-work/p0/p1-natural90b/1425bd9/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-natural90b/storage71.sh)、[配布物](.local-work/p0/p1-natural90b/supplement69.sh)、
+[補助監査](.local-work/p0/p1-natural90b/audit69.sh)を実行する。
+
+- ソースアーカイブ `95edc44b9f0ed697e60c2f91ed4d5bc6186042ba3661a82a06cac9fc89f44804`
+- 実行入力 `de25b3f7c8d6d9cc61e4eadfa400ed47a686267464164596e2a5c7a73e805195`
+- 台帳入力 `8a71725476f14e95eb6c0a0462d678e6f268295ff62c6c8947537c0d90da7098`
+- [証拠一覧](.local-work/p0/p1-natural90b/evidence.sha256) `c0f611d0909879fe631c17ce4c444ca6d9cf1d5805f2030732bd5cca6ffbe644`
+
 <a id="p1-sort87"></a>
 ## P1　子の整列に使う親変数と公開別名（2026-12-27 JST）
 
