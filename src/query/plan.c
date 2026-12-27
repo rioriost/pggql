@@ -19664,6 +19664,10 @@ resolved_arithmetic_result(const GqlScalarExpr *expr)
 		}
 		else if (expr->kind == GQL_SCALAR_REFERENCE && scalar_is_open_value(expr))
 			return resolved_numeric_projection(expr->reference);
+		else if (expr->kind == GQL_SCALAR_NUMERIC_FUNC && expr->numeric_func == GQL_NUM_FUNC_ABS)
+			/* §20.22 SR 4 and GR 5. A successful ABS has already
+			 * checked its input range. Keep its scale in outer operations. */
+			return true;
 		else if (expr->kind == GQL_SCALAR_NULLIF)
 			/* The second operand is only a comparand (§20.7 SR 1). */
 			expr = expr->left;
@@ -32255,7 +32259,11 @@ emit_scalar_numeric_func(StringInfo sql, const GqlScalarExpr *expr,
 		appendStringInfoString(sql, "gql._property_scalar_numeric_fn(");
 		emit_numeric_frame_operand(sql, expr->left, source, conditional);
 		appendStringInfo(sql, ", %d", (int) expr->numeric_func);
-		emit_request_diagnostics_end(sql, expr->request_semantics);
+		/* As for a monadic sign, only cure an unresolved input.
+		 * Reclassifying a dyadic exact result can narrow it to INT. */
+		emit_request_diagnostics_end(sql, expr->request_semantics &&
+									 (expr->numeric_func != GQL_NUM_FUNC_ABS ||
+									  !resolved_arithmetic_result(expr->left)));
 		if (unwrap)
 			emit_request_diagnostics_end(sql, expr->request_semantics);
 		return;

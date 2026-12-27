@@ -347,6 +347,23 @@ BEGIN
 END $numeric_descriptors$;
 DROP FUNCTION pg_temp.check_types(boolean);
 
+-- §4.12.6 and §22.20. Check every general exact storage scale
+-- in both nullability variants before testing the runtime carriers.
+CREATE FUNCTION pg_temp.check_exact_order(numeric,integer) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_exact_order' LANGUAGE C STRICT;
+DO $exact_order$
+BEGIN
+    -- Zero-based index of the first containing type in the full list.
+    ASSERT pg_temp.check_exact_order(-2147483648.000,0);
+    ASSERT pg_temp.check_exact_order(2147483648.000,2);
+    ASSERT pg_temp.check_exact_order(-9223372036854775808.000,2);
+    ASSERT pg_temp.check_exact_order(9223372036854775808.000,4);
+    ASSERT pg_temp.check_exact_order(7.2500,8);
+    ASSERT pg_temp.check_exact_order(1.0001,12);
+    ASSERT pg_temp.check_exact_order(1e-16383,32770);
+END $exact_order$;
+DROP FUNCTION pg_temp.check_exact_order(numeric,integer);
+
 -- §22.20. Verify ranked members and the mandatory pair directions
 -- even for types that cannot be spelled without optional syntax.
 CREATE FUNCTION pg_temp.check_precedence(boolean) RETURNS boolean
@@ -2436,6 +2453,84 @@ BEGIN
         END LOOP;
     END LOOP;
 END $arithmetic_candidates$;
+
+-- §§4.14.4, 20.21. A dynamic primary and the same value reached
+-- through a dyadic operation need different range checks. Both flag
+-- entry points see the minimum form without a projected open column.
+DO $candidate_ranges$
+DECLARE
+    sample record;
+    q text;
+    got boolean;
+    detail text;
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        ('-n.x','22003'),('-n.y','22003'),('-(+n.x)','22003'),
+        ('-(n.x+0)',NULL),('-(n.y-0)',NULL),('-(-n.p)',NULL),
+        ('-(n.x*n.i)',NULL),('-(n.y/n.i)',NULL),
+        ('-(n.s*n.i)','22G03'),('-(n.i*n.b)','22G03'),
+        ('-(n.m*n.b)',NULL),('-(n.s*n.m)',NULL)
+    ) t(expr,err) LOOP
+        q := 'RETURN EXISTS { (n:Numbers) WHERE ('||sample.expr||') IS NOT NULL } AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+        BEGIN
+            SELECT v INTO STRICT got FROM gql.request(q) t(v boolean);
+            ASSERT sample.err IS NULL AND got=(position('n.m' in sample.expr)=0),q;
+        EXCEPTION WHEN SQLSTATE '22003' OR SQLSTATE '22G03' THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT SQLSTATE=sample.err AND detail='Status: error: data exception - '||
+                CASE sample.err WHEN '22003' THEN 'numeric value out of range'
+                     ELSE 'invalid value type' END,q;
+        END;
+    END LOOP;
+END $candidate_ranges$;
+
+-- §20.22 SR 4 and GR 5. GF01 controls. The result of ABS and
+-- its enclosing operations must not reselect an integer candidate.
+DO $abs_ranges$
+DECLARE
+    sample record;
+    staged boolean;
+    fn text;
+    q text;
+    arg text;
+    got numeric;
+    detail text;
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        ('n.x+0',2147483648,0,NULL),('n.y-0',9223372036854775808,0,NULL),
+        ('n.x+0.0000',2147483648,4,NULL),('n.y/1',9223372036854775808,1000,NULL),
+        ('-n.p',2147483648,0,NULL),('-n.w',9223372036854775808,3,NULL),
+        ('n.i*1.0000',7,4,NULL),('n.u+0.0000',7,4,NULL),
+        ('CASE WHEN n.b THEN n.x-0 ELSE n.i*1 END',2147483648,0,NULL),
+        ('COALESCE(n.y-0,n.i*1)',9223372036854775808,0,NULL),
+        ('NULLIF(n.x-0,0)',2147483648,0,NULL),
+        ('n.x',NULL,NULL,'22003'),('+n.y',NULL,NULL,'22003'),
+        ('n.s',NULL,NULL,'22G03'),('n.m',NULL,NULL,NULL)
+    ) t(expr,want,digits,err) LOOP
+        FOREACH staged IN ARRAY ARRAY[false,true] LOOP
+            arg := CASE WHEN staged THEN 'arg' ELSE sample.expr END;
+            FOREACH fn IN ARRAY ARRAY['ABS(%s)','ABS(ABS(%s))','+ABS(%s)','ABS(%s)*1'] LOOP
+                q := 'MATCH (n:Numbers) RETURN '||
+                    CASE WHEN staged THEN sample.expr||' AS arg NEXT RETURN ' ELSE '' END||
+                    format(fn,arg)||' AS v';
+                ASSERT EXISTS (SELECT FROM gql.flag(q,'type_resolution') WHERE feature_id='GF01'),q;
+                BEGIN
+                    SELECT (gql.unpack_numeric_scalar(v)).exact INTO STRICT got
+                        FROM gql.request(q) t(v gql.property_scalar);
+                    ASSERT sample.err IS NULL AND got IS NOT DISTINCT FROM sample.want
+                        AND scale(got) IS NOT DISTINCT FROM sample.digits,q;
+                EXCEPTION WHEN SQLSTATE '22003' OR SQLSTATE '22G03' THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                    ASSERT SQLSTATE=sample.err AND detail='Status: error: data exception - '||
+                        CASE sample.err WHEN '22003' THEN 'numeric value out of range'
+                             ELSE 'invalid value type' END,q;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $abs_ranges$;
 
 -- §5.3.2.1 and §20.21 GR 1, 3, 5. A NULL right term skips
 -- the entire additive prefix, including a parenthesized sign.

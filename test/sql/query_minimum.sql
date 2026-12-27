@@ -14282,6 +14282,156 @@ BEGIN
 END $packed_child_amendment$;
 ROLLBACK;
 
+-- §5.3.4 D2. Check the arguments supplied at each invocation, including
+-- requests that must fail before, or only during, child evaluation.
+BEGIN;
+CREATE FUNCTION pg_temp.check_invocation(q text, graph_name text, args gql.parameter[],
+                                         want boolean, expected_state text) RETURNS boolean
+LANGUAGE plpgsql AS $check$
+DECLARE
+    hit boolean;
+    detail text;
+    marker text;
+BEGIN
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,graph_name)),q;
+    BEGIN
+        SELECT v INTO STRICT hit FROM gql.request(q,args) t(v boolean);
+        RETURN expected_state='00000' AND hit IS NOT DISTINCT FROM want;
+    EXCEPTION WHEN SQLSTATE '42000' OR division_by_zero THEN
+        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL,marker=PG_EXCEPTION_CONTEXT;
+        ASSERT SQLSTATE=expected_state AND split_part(marker,E'\n',1)='GQL request exception '||SQLSTATE,q;
+        IF SQLSTATE='42000' THEN
+            RETURN SQLERRM='missing GQL parameter "missing103"'
+                AND detail='Status: error: syntax error or access rule violation';
+        ELSE
+            RETURN SQLERRM='division by zero' AND detail='Status: error: data exception - division by zero';
+        END IF;
+    END;
+END $check$;
+
+-- §4.7.3 and §22.1. The initial graph and named arguments belong to
+-- this request. A missing argument fails even with no candidate path.
+DO $invocation_sites$
+DECLARE
+    g text;
+    depth integer;
+    sample record;
+    swapped constant gql.parameter[] := ARRAY[
+        ROW('first103',gql.pack_property_scalar(false))::gql.parameter,
+        ROW('second103',gql.pack_property_scalar(true))::gql.parameter];
+    args gql.parameter[];
+    first_test text;
+    second_test text;
+    premise text;
+    q text;
+    code text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH pos103 ANY CREATE GRAPH neg103 ANY CREATE GRAPH empty103 ANY');
+    PERFORM gql.request('SESSION SET GRAPH pos103');
+    PERFORM gql.request('INSERT (:A {p:TRUE})-[:L {p:TRUE}]->(:B {p:FALSE}),(:D),(:D)');
+    PERFORM gql.request('SESSION SET GRAPH neg103');
+    PERFORM gql.request('INSERT (:A {p:FALSE})-[:L {p:TRUE}]->(:B {p:TRUE}),(:D),(:D)');
+    PERFORM gql.request('SESSION SET VALUE $first103 = TRUE SESSION SET VALUE $second103 = FALSE');
+    FOREACH g IN ARRAY ARRAY['pos103','neg103','empty103'] LOOP
+        PERFORM gql.request('SESSION SET GRAPH '||g);
+        FOREACH depth IN ARRAY ARRAY[0,520] LOOP
+            FOR sample IN SELECT * FROM (VALUES
+                ('saved','both',true,false),
+                ('opposite','both',false,true),
+                ('reverse','both',false,true),
+                ('null','first',false,true),
+                ('null','both',false,false),
+                ('missing','first',false,false),
+                ('saved','flip',false,true)
+            ) AS cases(binding,form,pos_ok,neg_ok) LOOP
+                args := CASE sample.binding
+                    WHEN 'opposite' THEN swapped
+                    WHEN 'reverse' THEN ARRAY[swapped[2],swapped[1]]
+                    WHEN 'null' THEN ARRAY[ROW('first103',gql.pack_null_parameter('boolean'))::gql.parameter]
+                    ELSE ARRAY[]::gql.parameter[] END;
+                first_test := '(CASE WHEN $first103 IS TRUE THEN a.p IS TRUE ELSE b.p IS TRUE END)';
+                second_test := replace(first_test,'first103','second103');
+                IF sample.binding='missing' THEN
+                    first_test := replace(first_test,'first103','missing103');
+                END IF;
+                premise := CASE sample.form WHEN 'first' THEN first_test
+                    WHEN 'both' THEN first_test||' AND NOT '||second_test
+                    ELSE second_test||' AND NOT '||first_test END;
+                q := 'RETURN COALESCE('||repeat('NULLIF(EXISTS { RETURN COUNT(*) AS ok }, TRUE),',depth)||
+                    'EXISTS { (a:A)-[e:L]->(b:B) WHERE a IS NOT NULL AND b IS NOT NULL AND e IS NOT NULL AND
+                     EXISTS { MATCH (a)-[e:L]->(b),(:D) RETURN COUNT(1/CASE WHEN e.p IS TRUE AND '||
+                     premise||' THEN 1 ELSE 0 END) AS proof } }, FALSE) AS v';
+                code := CASE WHEN sample.binding='missing' THEN '42000'
+                    WHEN g='empty103' OR (g='pos103' AND sample.pos_ok) OR (g='neg103' AND sample.neg_ok)
+                    THEN '00000' ELSE '22012' END;
+                ASSERT pg_temp.check_invocation(q,g,args,g<>'empty103',code),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET PARAMETER $first103');
+    PERFORM gql.request('SESSION RESET PARAMETER $second103');
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $invocation_sites$;
+
+-- §§16.3, 16.4 and 22.6. NULL in the expectation table means that no
+-- directed path reaches the predicate. FALSE means a reached false test.
+DO $invocation_patterns$
+DECLARE
+    g text;
+    sample record;
+    value_arg boolean;
+    args gql.parameter[];
+    mode text;
+    predicate text;
+    q text;
+    observed_path boolean;
+    ok boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH one103 ANY CREATE GRAPH two103 ANY');
+    PERFORM gql.request('SESSION SET GRAPH one103');
+    PERFORM gql.request('INSERT (:A {p:TRUE})-[:L {p:TRUE}]->(:B {p:FALSE}),
+        (:B {p:FALSE})-[:M {p:FALSE}]->(:A {p:TRUE}),(:D),(:D)');
+    PERFORM gql.request('SESSION SET GRAPH two103');
+    PERFORM gql.request('INSERT (:B {p:TRUE})-[:L {p:FALSE}]->(:A {p:FALSE}),
+        (:A {p:FALSE})-[:M {p:TRUE}]->(:B {p:TRUE}),(:D),(:D)');
+    FOREACH g IN ARRAY ARRAY['one103','two103'] LOOP
+        PERFORM gql.request('SESSION SET GRAPH '||g);
+        FOR sample IN SELECT * FROM (VALUES
+            ('(a:A)-[e:L]->(b:B)','a.p IS TRUE',true,NULL),
+            ('(b:B)<-[e:L]-(a:A)','a.p IS TRUE',true,NULL),
+            ('(a:A)-[e:L]->(b:B)','b.p IS TRUE',false,NULL),
+            ('(a:A)<-[e:L]-(b:B)','e.p IS TRUE',NULL,false),
+            ('(a:A)<-[e:L]-(b:B)','a.p IS FALSE AND b.p IS TRUE',NULL,true),
+            ('(a:A)-[e:M]->(b:B)','e.p IS TRUE',NULL,true),
+            ('(a:A)<-[e:M]-(b:B)','e.p IS TRUE',false,NULL),
+            ('(a:A)-[e:Z]->(b:B)','e.p IS TRUE',NULL,NULL)
+        ) AS cases(path,condition,one_value,two_value) LOOP
+            observed_path := CASE WHEN g='one103' THEN sample.one_value ELSE sample.two_value END;
+            FOREACH value_arg IN ARRAY ARRAY[true,false,NULL::boolean] LOOP
+                args := ARRAY[ROW('arg',CASE WHEN value_arg IS NULL THEN gql.pack_null_parameter('boolean')
+                                            ELSE gql.pack_property_scalar(value_arg) END)::gql.parameter];
+                ok := coalesce(value_arg=observed_path,false);
+                predicate := 'CASE $arg WHEN TRUE THEN '||sample.condition||
+                    ' WHEN FALSE THEN NOT ('||sample.condition||') ELSE FALSE END';
+                FOREACH mode IN ARRAY ARRAY['guard','child','aggregate'] LOOP
+                    q := 'RETURN EXISTS { '||sample.path||
+                        ' WHERE a IS NOT NULL AND b IS NOT NULL AND e IS NOT NULL AND '||
+                        CASE mode WHEN 'guard' THEN '('||predicate||')'
+                            WHEN 'child' THEN 'EXISTS { MATCH (:D) WHERE ('||predicate||') RETURN TRUE AS c }'
+                            ELSE 'EXISTS { MATCH (:D) RETURN COUNT(1/CASE WHEN '||predicate||
+                                 ' THEN 1 ELSE 0 END) AS c }' END||' } AS v';
+                    ASSERT pg_temp.check_invocation(q,g,args,ok,
+                        CASE WHEN mode='aggregate' AND observed_path IS NOT NULL AND NOT ok
+                             THEN '22012' ELSE '00000' END),q;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $invocation_patterns$;
+ROLLBACK;
+
 -- §5.3.4 D2. A packed path product seeks by its preceding node slot.
 -- The following match consumes that product and preserves all earlier slots.
 BEGIN;

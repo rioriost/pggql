@@ -2500,6 +2500,68 @@ check_minimum_material_order(GqlValueType *const *types)
 	}
 }
 
+/* §4.12.6 and §22.20 SR 5(h),(u). The two signed carriers and
+ * every general exact scale supported by storage. For a fixed material
+ * value the general containing types form a suffix in scale order.
+ * This tests ordering and restriction, not the scale of a generated CASE. */
+PG_FUNCTION_INFO_V1(pg_gql_test_exact_order);
+
+Datum
+pg_gql_test_exact_order(PG_FUNCTION_ARGS)
+{
+	Datum		value = PG_GETARG_DATUM(0);
+	int			first = PG_GETARG_INT32(1);
+	List	   *input = NIL;
+	List	   *ordered;
+	List	   *subset = NIL;
+	List	   *restricted;
+
+	/* Interleave independent aliases and reverse the scale order. */
+	for (int scale = GQL_MAX_EXACT_SCALE; scale >= 0; scale--)
+	{
+		for (int n = 1; n >= 0; n--)
+		{
+			GqlTypeBounds b = {GQL_BOUND_DECIMAL, scale, 131072 + scale};
+
+			input = lappend(input, gql_numeric_type(NUMERICOID, b, scale, n));
+			input = lappend(input, gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, n));
+		}
+	}
+	for (int n = 1; n >= 0; n--)
+	{
+		input = lappend(input, gql_numeric_type(INT8OID, (GqlTypeBounds) {0}, 0, n));
+		input = lappend(input, gql_numeric_type(INT4OID, (GqlTypeBounds) {0}, 0, n));
+	}
+	ordered = gql_order_types(input);
+	VERIFY(list_length(ordered) == 4 + 2 * 16384);
+	VERIFY(first >= 0 && first < list_length(ordered) && first % 2 == 0);
+	for (int pos = list_length(ordered) - 1; pos >= 0; pos--)
+	{
+		GqlValueType *t = list_nth(ordered, pos);
+		GqlNumericDescriptor d;
+		int			scale = pos < 4 ? 0 : pos / 2 - 2;
+		int			precision = pos < 2 ? 31 : pos < 4 ? 63 : 131072 + scale;
+		GqlTypeBounds b = t->bounds;
+		bool		contains;
+
+		VERIFY(gql_numeric_descriptor(t, &d));
+		VERIFY(d.nullable == (pos % 2) && d.radix == (pos < 4 ? 2 : 10));
+		VERIFY(d.precision == precision && d.scale == scale);
+		/* Materialize the implicit precision for the membership test. */
+		if (b.kind == GQL_BOUND_NONE)
+			b = (GqlTypeBounds) {GQL_BOUND_DECIMAL, d.scale, d.precision};
+		contains = gql_type_bounds_match(value, NUMERICOID, b);
+		VERIFY(contains == (pos >= first));
+		if (contains)
+			subset = lappend(subset, t);
+	}
+	restricted = gql_order_types(subset);
+	VERIFY(list_length(restricted) == list_length(ordered) - first);
+	for (int pos = first; pos < list_length(ordered); pos++)
+		VERIFY(list_nth(restricted, pos - first) == list_nth(ordered, pos));
+	PG_RETURN_BOOL(true);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_precedence);
 
 Datum
