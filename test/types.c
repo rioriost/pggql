@@ -5045,6 +5045,56 @@ check_choice_arithmetic_sites(void)
 			}
 }
 
+/* §4.14.4.3 L1.3–4, §20.21 SR 1. Only exact/exact pairs
+ * contribute an exact scale. Check both operand orders independently
+ * of the selected values, including on an empty input. */
+static void
+check_dyadic_choice_sites(void)
+{
+	static const char *const choices[] = {
+		"CASE WHEN n.b THEN n.i/2 ELSE 1e0 END",
+		"COALESCE(n.j/2,1e0)",
+		"CASE n.b WHEN TRUE THEN n.i/2 ELSE n.j/4*1.25 END",
+		"COALESCE(n.j/2*1.234,n.i/2)",
+		"(n.i/2)*(n.j/2)",
+		"n.i+1"
+	};
+	static const struct
+	{
+		int			x;
+		int			y;
+		char		op;
+		int			scale;
+	} pairs[] = {
+		{0, 1, '*', 2000}, {0, 1, '+', 1000}, {0, 1, '-', 1000},
+		{2, 4, '+', 2000}, {2, 4, '-', 2000}, {3, 4, '+', 2000}, {3, 4, '-', 2000},
+		{2, 3, '/', 1000}, {0, 5, '*', GQL_MAX_EXACT_SCALE}
+	};
+	static const char *const scopes[] = {"MATCH (n:N) RETURN ", "MATCH (n:Missing) RETURN "};
+
+	for (int i = 0; i < lengthof(scopes); i++)
+		for (int j = 0; j < lengthof(pairs); j++)
+			for (int swap = 0; swap < 2; swap++)
+			{
+				const char *x = choices[swap ? pairs[j].y : pairs[j].x];
+				const char *y = choices[swap ? pairs[j].x : pairs[j].y];
+				const char *direct = psprintf("%s(%s)%c(%s) AS v", scopes[i], x, pairs[j].op, y);
+				const char *next = psprintf("%s%s AS a,%s AS b NEXT RETURN a%cb AS v",
+											 scopes[i], x, y, pairs[j].op);
+				const GqlValueType *a = checked_result_field(fixed_result_query("ctx25", direct),
+															  "v", GQL_TYPED_ANY, true, -1);
+				const GqlValueType *b = checked_result_field(fixed_result_query("ctx25", next),
+															  "v", GQL_TYPED_ANY, true, -1);
+				const GqlValueType *exact;
+
+				VERIFY(!gql_type_precedence(a, b));
+				VERIFY(!a->open && list_length(a->members) == 2);
+				exact = linitial(a->members);
+				VERIFY(exact->family == GQL_TYPED_DEC && exact->scale == pairs[j].scale);
+				VERIFY(((GqlValueType *) lsecond(a->members))->family == GQL_TYPED_FLOAT);
+			}
+}
+
 /* §22.18 SR 7–9. Identical dynamic result types contribute once,
  * irrespective of which numeric arm supplies the result. */
 static void
@@ -6635,6 +6685,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_open_float_context();
 	check_open_quotient_descriptor();
 	check_choice_arithmetic_sites();
+	check_dyadic_choice_sites();
 	check_open_quotient_choices();
 	check_implicit_property_order();
 	q = working_query("RETURN SESSION_USER AS u,TRUE AS b,(UNKNOWN) AS z,NULL AS d,"

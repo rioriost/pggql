@@ -51068,6 +51068,56 @@ material_element_result(const GqlScalarExpr *expr, const GqlValueType *row, uint
 
 #include "direct_projection_binding_type.h"
 
+/* §4.14.4.3 and §20.21 SR 1. A FLOAT member cannot contribute
+ * to an exact result. For a closed numeric choice use the same
+ * declaration before and after NEXT. Both max and addition are
+ * monotone, so their extrema suffice to detect a common scale
+ * without materializing the entire Cartesian product. */
+static int
+numeric_choice_scales(const GqlValueType *type, int *minimum)
+{
+	ListCell   *cell;
+	int			maximum = -1;
+
+	*minimum = GQL_UNKNOWN_EXACT_SCALE;
+	if (!type || !numeric_alternatives(type))
+		return GQL_UNKNOWN_EXACT_SCALE;
+	foreach(cell, type->members)
+	{
+		const GqlValueType *member = lfirst(cell);
+
+		if (member->family == GQL_TYPED_FLOAT)
+			continue;
+		/* The maximum scale can also mean an unknown property
+		 * scale. Never add this placeholder to another scale. */
+		if (member->family != GQL_TYPED_DEC || member->scale < 0 ||
+			member->scale == GQL_MAX_EXACT_SCALE)
+			return GQL_UNKNOWN_EXACT_SCALE;
+		*minimum = Min(*minimum, member->scale);
+		maximum = Max(maximum, member->scale);
+	}
+	return maximum < 0 ? GQL_UNKNOWN_EXACT_SCALE : maximum;
+}
+
+static int
+projection_operand_scales(const GqlScalarExpr *expr, int *minimum)
+{
+	while (expr && monadic_sign(expr))
+		expr = expr->left;
+	if (conditional_operand(expr))
+	{
+		const GqlValueType *type = expr->request_semantics ?
+			expression_descriptor(expr) : expr->flag_property_type;
+
+		if (type && type->family == GQL_TYPED_ANY)
+			return numeric_choice_scales(type, minimum);
+	}
+	if (expr && expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
+		return numeric_choice_scales(source_column_descriptor(expr->reference), minimum);
+	*minimum = known_projection_exact_scale(expr);
+	return *minimum;
+}
+
 /* §20.21 SR 1 and 2. An exact literal or ID067 quotient fixes its
  * scale in the exact branch. Use the enclosing operators' rules
  * only when their input scales are known. */
@@ -51076,6 +51126,8 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 {
 	int			left;
 	int			right;
+	int			left_min;
+	int			right_min;
 
 	check_stack_depth();
 	if (!expr)
@@ -51111,24 +51163,11 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 		list_free(results);
 		return scale;
 	}
-	/* §20.21 SR 1–3. NEXT publishes a declaration, not the unknown
-	 * scale of a new open property. Use only an unambiguous exact
-	 * alternative of a numeric union, independently of its FLOAT tag. */
+	/* A captured factor needs one unambiguous exact scale. */
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
 	{
-		GqlValueType *source = source_column_descriptor(expr->reference);
-
-		if (source && numeric_alternatives(source) && list_length(source->members) == 2 &&
-			gql_type_component(source, GQL_TYPED_FLOAT))
-		{
-			const GqlValueType *exact = gql_type_component(source, GQL_TYPED_DEC);
-
-			/* gql_open_arithmetic_type also uses the maximum scale
-			 * when no scale is known. Do not add that fallback to a
-			 * product as though it were an inferred operand scale. */
-			if (exact && exact->scale >= 0 && exact->scale != GQL_MAX_EXACT_SCALE)
-				return exact->scale;
-		}
+		left = numeric_choice_scales(source_column_descriptor(expr->reference), &left_min);
+		return left == left_min ? left : GQL_UNKNOWN_EXACT_SCALE;
 	}
 	if (expr->kind == GQL_SCALAR_LITERAL && !expr->value.parameter)
 	{
@@ -51144,13 +51183,16 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 		return GQL_UNKNOWN_EXACT_SCALE;
 	if (expr->kind == GQL_SCALAR_DIVIDE)
 		return GQL_EXACT_QUOTIENT_SCALE;
-	left = known_projection_exact_scale(expr->left);
 	if (monadic_sign(expr))
-		return left;
-	right = known_projection_exact_scale(expr->right);
+		return known_projection_exact_scale(expr->left);
+	left = projection_operand_scales(expr->left, &left_min);
+	right = projection_operand_scales(expr->right, &right_min);
+	if (left == GQL_UNKNOWN_EXACT_SCALE || right == GQL_UNKNOWN_EXACT_SCALE)
+		return GQL_UNKNOWN_EXACT_SCALE;
 	if (expr->kind == GQL_SCALAR_MULTIPLY)
-		return add_declared_exact_scales(left, right);
-	return Max(left, right);
+		return left_min == left && right_min == right ?
+			add_declared_exact_scales(left, right) : GQL_UNKNOWN_EXACT_SCALE;
+	return Max(left_min, right_min) == Max(left, right) ? Max(left, right) : GQL_UNKNOWN_EXACT_SCALE;
 }
 
 /* §20.21 SR 1. Use the same numeric alternatives for an open

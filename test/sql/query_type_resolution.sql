@@ -4782,6 +4782,59 @@ BEGIN
     END LOOP;
 END $arithmetic_choices$;
 
+-- §4.14.4.3 L1.3–4, L1.6 and §20.21. Exercise both orders of
+-- each pair. NULL bypasses the outer product's type check. An invalid
+-- arm that is never selected must not be evaluated to find its type.
+DO $dyadic_choices$
+DECLARE
+    pair record;
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+    via boolean;
+    q text;
+    r record;
+    detail text;
+BEGIN
+    FOR pair IN WITH choices(expr,kind,val) AS (VALUES
+        ('CASE WHEN n.b THEN n.d ELSE n.s+1 END','exact',7.250),
+        ('COALESCE(n.i,n.s*1)','exact',7),
+        ('CASE n.i WHEN 7 THEN n.f ELSE n.i END','float',1),
+        ('COALESCE(n.m,n.s)','bad',NULL),
+        ('CASE WHEN n.b THEN n.m ELSE n.f END','missing',NULL)
+    )
+    SELECT a.expr AS x,b.expr AS y,a.val*b.val AS want,
+           'missing' IN (a.kind,b.kind) AS absent,
+           'bad' IN (a.kind,b.kind) AS invalid,
+           'float' IN (a.kind,b.kind) AS floating
+    FROM choices a CROSS JOIN choices b LOOP
+        FOREACH via IN ARRAY ARRAY[false,true] LOOP
+            q := prefix||CASE WHEN via THEN pair.x||' AS x,'||pair.y||' AS y NEXT RETURN x*y'
+                    ELSE '('||pair.x||')*('||pair.y||')' END||' AS v';
+            BEGIN
+                SELECT v IS NULL AS absent,a.exact,a.approximate INTO STRICT r
+                    FROM gql.request(q) t(v gql.property_scalar), LATERAL gql.unpack_numeric_scalar(v) a;
+                ASSERT r.absent=pair.absent AND (pair.absent OR NOT pair.invalid),q;
+                IF NOT pair.absent THEN
+                    ASSERT CASE WHEN pair.floating THEN r.exact IS NULL AND r.approximate=pair.want::float8
+                        ELSE r.approximate IS NULL AND r.exact=pair.want AND scale(r.exact)=scale(pair.want) END,q;
+                END IF;
+            EXCEPTION WHEN SQLSTATE '22G03' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT pair.invalid AND NOT pair.absent AND detail='Status: error: data exception - invalid value type',q;
+            END;
+        END LOOP;
+    END LOOP;
+    -- The outer CASE has two identical dynamic declarations. Only
+    -- its inner choice needs GV67, even with two exact input scales.
+    FOREACH q IN ARRAY ARRAY[
+        prefix||'CASE WHEN n.b THEN (CASE WHEN n.b THEN n.i/2 ELSE 1e0 END)*(n.i/2) ELSE (n.i/2)*(n.i/2) END AS v',
+        prefix||'CASE WHEN n.b THEN (COALESCE(n.i/2,n.i/2*1.25))+((n.i/2)*(n.i/2)) ELSE (n.i/2)*(n.i/2) END AS v'
+    ] LOOP
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'type_resolution')
+                     WHERE feature_id IN ('GV65','GV67') ORDER BY character_position,feature_id)
+            = ARRAY['GV65@26','GV65@46','GV67@46'],q;
+    END LOOP;
+END $dyadic_choices$;
+
 -- GQ20. A scalar with a closed set of alternatives must keep its
 -- selected numeric tag across NEXT. Both the direct and NEXT
 -- forms use a closed result type. An exact 1 would round differently here.
