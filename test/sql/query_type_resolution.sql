@@ -2954,6 +2954,71 @@ BEGIN
     ASSERT n=60,n;
 END $fixed_null_target$;
 
+-- Optional PROPERTY VALUE targets include all four tagged families.
+-- A first-fit conversion can make equal numbers lose their original tag.
+DO $property_value_assignment$
+DECLARE
+    item record;
+    target text;
+    form text;
+    q text;
+    args gql.parameter[];
+    actual bytea;
+    original bytea;
+    n integer := 0;
+    rejected integer := 0;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('flag',gql.pack_property_scalar(TRUE)),
+        ('string',gql.pack_property_scalar(decode('610062','hex'))),
+        ('empty',gql.pack_property_scalar(decode('','hex'))),
+        ('int',gql.pack_property_scalar(-7)),
+        ('odd',gql.pack_exact_scalar(9007199254740993.00)),
+        ('big',gql.pack_exact_scalar(1e400)),
+        ('tiny',gql.pack_exact_scalar(1e-16383)),
+        ('float',gql.pack_property_scalar(1.25::float8)),
+        ('minus',gql.pack_property_scalar('-0'::float8)),
+        ('bnull',gql.pack_null_parameter('boolean')),
+        ('nnull',gql.pack_null_parameter('numeric',4)),
+        ('snull',gql.pack_null_parameter('text'))
+    ) x(name,v) LOOP
+        args := ARRAY[ROW('p',item.v)::gql.parameter];
+        original := CASE WHEN item.name NOT IN ('bnull','nnull','snull')
+                         THEN gql.property_scalar_send(item.v) END;
+        FOREACH target IN ARRAY ARRAY['PROPERTY VALUE','ANY PROPERTY VALUE',
+                                      'PROPERTY VALUE NOT NULL','ANY PROPERTY VALUE NOT NULL'] LOOP
+            FOREACH form IN ARRAY ARRAY['LET x TYPED %s = $p RETURN x AS v',
+                                        'RETURN LET x TYPED %s = $p IN x END AS v'] LOOP
+                q := format(form,target);
+                BEGIN
+                    IF item.name IN ('flag','bnull') THEN
+                        SELECT gql.property_scalar_send(gql.pack_property_scalar(v)) INTO STRICT actual
+                            FROM gql.request(q,args) t(v boolean);
+                    ELSE
+                        SELECT gql.property_scalar_send(v) INTO STRICT actual
+                            FROM gql.request(q,args) t(v gql.property_scalar);
+                    END IF;
+                    ASSERT actual IS NOT DISTINCT FROM original AND
+                        (original IS NOT NULL OR target NOT LIKE '% NOT NULL'),q;
+                    n := n+1;
+                EXCEPTION WHEN null_value_not_allowed THEN
+                    ASSERT original IS NULL AND target LIKE '% NOT NULL',q;
+                    rejected := rejected+1;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=84 AND rejected=12;
+    -- An unchecked integer tag is still invalid in the assignment ABI,
+    -- even after a matching component.
+    BEGIN
+        PERFORM gql._assign_scalar(gql.pack_property_scalar(true),ARRAY[1,0,0,0,2,0,0,0]);
+        RAISE EXCEPTION 'accepted an unrestricted INT conversion';
+    EXCEPTION WHEN SQLSTATE '22023' THEN
+        ASSERT SQLERRM='invalid GQL assignment component';
+    END;
+END $property_value_assignment$;
+
 -- §22.10 GR 4 b. Use the original property frames for NEXT
 -- constructor assignments. Every consumer must see the same store,
 -- including a field projected after a sibling has overflowed.

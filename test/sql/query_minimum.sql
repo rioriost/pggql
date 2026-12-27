@@ -5560,6 +5560,257 @@ END $implicit_property_rows$;
 ROLLBACK TO implicit_property_rows;
 RELEASE implicit_property_rows;
 
+-- §4.15.4 D24. Each field is material, nullable with a value, or
+-- nullable with NULL. The mask follows names even after permutation.
+SAVEPOINT row_masks;
+CREATE FUNCTION pg_temp.parameter_row(text,gql.parameter[],integer,integer,boolean,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_parameter_row' LANGUAGE C STRICT;
+DO $row_masks$
+DECLARE
+    args gql.parameter[];
+    q text;
+    key text;
+    cols text;
+    prefix text;
+    expected int;
+    rev boolean;
+    slot int;
+    types text;
+    matched boolean;
+    n integer := 0;
+BEGIN
+    FOR declared IN 0..31 LOOP
+        args := ARRAY[
+            ROW('i',gql.pack_exact_scalar(9007199254740993.00))::gql.parameter,
+            ROW('f',gql.pack_property_scalar('-0'::float8))::gql.parameter,
+            ROW('b',gql.pack_property_scalar(false))::gql.parameter,
+            ROW('s',gql.pack_property_scalar(decode('610062','hex')))::gql.parameter,
+            ROW('u',gql.pack_property_scalar(-17))::gql.parameter];
+        FOR absent IN 0..31 LOOP
+            CONTINUE WHEN (absent & declared)<>absent;
+            FOREACH rev IN ARRAY ARRAY[false,true] LOOP
+                cols := '';
+                types := CASE WHEN rev THEN 'u integer,s gql.property_scalar,b boolean,a float8,z numeric'
+                              ELSE 'z numeric,a float8,b boolean,s gql.property_scalar,u integer' END;
+                FOR k IN 0..4 LOOP
+                    slot := CASE WHEN rev THEN 4-k ELSE k END;
+                    key := substr('ifbsu',slot+1,1);
+                    cols := cols||CASE WHEN k=0 THEN '' ELSE ',' END||
+                        format('CASE WHEN %s THEN $%s%s END AS %s',
+                            CASE WHEN (absent & (1<<slot))=0 THEN 'TRUE' ELSE 'FALSE' END,key,
+                            CASE WHEN (declared & (1<<slot))=0 THEN ' ELSE $'||key ELSE '' END,
+                            substr('zabsu',slot+1,1));
+                END LOOP;
+                FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+                    expected := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+                    q := prefix||'RETURN '||cols||' ORDER BY z DESC, a';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    ASSERT pg_temp.parameter_row(q,args,2,declared,rev,true),q;
+                    EXECUTE $stmt$SELECT count(*)=$3 AND count(*) FILTER (WHERE
+                        z::text IS NOT DISTINCT FROM CASE WHEN $4 & 1 = 0 THEN '9007199254740993.00' END AND
+                        float8send(a) IS NOT DISTINCT FROM CASE WHEN $4 & 2 = 0 THEN float8send('-0'::float8) END AND
+                        b IS NOT DISTINCT FROM CASE WHEN $4 & 4 = 0 THEN false END AND
+                        (gql.unpack_property_scalar(s)).utf8 IS NOT DISTINCT FROM
+                            CASE WHEN $4 & 8 = 0 THEN decode('610062','hex') END AND
+                        u IS NOT DISTINCT FROM CASE WHEN $4 & 16 = 0 THEN -17 END)=$3
+                        FROM gql.request($1,$2) t($stmt$||types||')'
+                        INTO STRICT matched USING q,args,expected,absent;
+                    ASSERT matched,q;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=1458,n;
+END $row_masks$;
+ROLLBACK TO row_masks;
+RELEASE row_masks;
+
+SAVEPOINT union_components;
+CREATE FUNCTION pg_temp.frame_member(text,integer,gql.property_scalar) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_union_component' LANGUAGE C;
+-- §4.14.3 D8. Exchange the node and edge maps without changing the
+-- graph. Equal numbers can come from different components of IV011.
+CREATE FUNCTION pg_temp.union_component_site(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
+DO $union_components$
+DECLARE
+    names constant text[] := ARRAY['x','y','odd','s','z','h','b','m','i','t'];
+    a constant gql.property_scalar := gql.pack_exact_scalar(9007199254740992.00);
+    b constant gql.property_scalar := gql.pack_property_scalar(9007199254740992::float8);
+    lhs gql.property_map;
+    rhs gql.property_map;
+    node boolean;
+    exact_x boolean;
+    owner_name text;
+    item record;
+    q text;
+    hit boolean;
+    scales constant integer[] := ARRAY[-1,16383,1000,1001];
+    descs constant text[] := ARRAY['IV011','DECIMAL(147455,16383) | FLOAT64',
+        'DECIMAL(132072,1000) | FLOAT64','DECIMAL(132073,1001) | FLOAT64'];
+    ordinary constant text := 'MATCH (n:IvStart)-[e:IvEdge]->() RETURN ';
+    paired constant text := 'MATCH (n:IvStart) OPTIONAL MATCH (n)-[e:IvEdge]->(m) RETURN ';
+    prefix text;
+    expected text[];
+    wanted gql.property_scalar;
+    total integer;
+    match_count integer;
+    predicates integer := 0;
+    projections integer := 0;
+    pair_route record;
+    pair_reverse boolean;
+    pair_distinct boolean;
+    pair_values bytea[];
+    pair_checks integer := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:IvStart)-[:IvEdge]->(:IvEnd)');
+    lhs := gql.pack_property_map(names, ARRAY[
+        a,b,gql.pack_exact_scalar(9007199254740993.00),gql.pack_property_scalar(decode('610062','hex')),NULL,
+        gql.pack_exact_scalar(1e400::numeric),gql.pack_property_scalar(false),
+        gql.pack_property_scalar(-2147483647),gql.pack_property_scalar('9223372036854775807'::bigint),
+        gql.pack_exact_scalar(1e-16383::numeric)]);
+    rhs := gql.pack_property_map(names, ARRAY[
+        b,a,gql.pack_exact_scalar(9007199254740993.00),gql.pack_property_scalar(decode('610063','hex')),NULL,
+        gql.pack_exact_scalar(-1e400::numeric),gql.pack_property_scalar(true),
+        gql.pack_property_scalar(2147483647),gql.pack_property_scalar('-9223372036854775808'::bigint),
+        gql.pack_exact_scalar(-1e-16383::numeric)]);
+    FOR idx IN 0..1 LOOP
+        UPDATE ctx25.nodes SET properties=CASE WHEN idx=0 THEN lhs ELSE rhs END WHERE 'IvStart'=ANY(labels);
+        UPDATE ctx25.edges SET properties=CASE WHEN idx=0 THEN rhs ELSE lhs END WHERE label='IvEdge';
+        -- Optional LET controls. Check the recovered tag for a dynamic
+        -- source, including the frame read from a NEXT column.
+        FOREACH q IN ARRAY ARRAY[
+            'MATCH (n:IvStart) LET x TYPED PROPERTY VALUE = n.x RETURN x AS v',
+            'MATCH (n:IvStart) RETURN LET x TYPED ANY PROPERTY VALUE = n.x IN x END AS v',
+            'MATCH (n:IvStart) RETURN n.x AS y NEXT LET x TYPED PROPERTY VALUE = y RETURN x AS v'
+        ] LOOP
+            SELECT v INTO STRICT wanted FROM gql.request(q) t(v gql.property_scalar);
+            ASSERT gql.property_scalar_send(wanted) = gql.property_scalar_send(CASE WHEN idx=0 THEN a ELSE b END),q;
+        END LOOP;
+
+        -- Compare both owners on the same row. The exact and approximate
+        -- values compare equal, and the strings only differ after NUL.
+        FOR pair_route IN SELECT * FROM (VALUES
+            (paired,1,false),
+            (replace(paired,':IvEdge',':NoEdge'),1,true),
+            (replace(paired,':IvStart',':NoStart'),0,false),
+            (replace(paired,' RETURN ',' MATCH (:SliceRow) RETURN '),2,false),
+            (replace(replace(paired,':IvEdge',':NoEdge'),' RETURN ',' MATCH (:SliceRow) RETURN '),2,true),
+            (replace(paired,' RETURN ',' MATCH (:SliceEmpty) RETURN '),0,false)
+        ) r(source,nrows,null_edge) LOOP
+            FOREACH pair_reverse IN ARRAY ARRAY[false,true] LOOP
+                pair_values := ARRAY[
+                    gql.property_scalar_send(CASE WHEN idx=0 THEN a ELSE b END),
+                    CASE WHEN NOT pair_route.null_edge THEN gql.property_scalar_send(CASE WHEN idx=0 THEN b ELSE a END) END,
+                    gql.property_scalar_send(gql.pack_property_scalar(decode(CASE WHEN idx=0 THEN '610062' ELSE '610063' END,'hex'))),
+                    CASE WHEN NOT pair_route.null_edge THEN gql.property_scalar_send(gql.pack_property_scalar(
+                        decode(CASE WHEN idx=0 THEN '610063' ELSE '610062' END,'hex'))) END];
+                IF pair_reverse THEN
+                    pair_values := ARRAY[pair_values[4],pair_values[3],pair_values[2],pair_values[1]];
+                END IF;
+                FOREACH pair_distinct IN ARRAY ARRAY[false,true] LOOP
+                    q := pair_route.source||CASE WHEN pair_distinct THEN 'DISTINCT ' ELSE 'ALL ' END||
+                         CASE WHEN pair_reverse THEN 'e.s AS es,n.s AS ns,e.x AS ex,n.x AS nx'
+                              ELSE 'n.x AS nx,e.x AS ex,n.s AS ns,e.s AS es' END;
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    SELECT count(*),count(*) FILTER (WHERE ARRAY[
+                        gql.property_scalar_send(v1),gql.property_scalar_send(v2),
+                        gql.property_scalar_send(v3),gql.property_scalar_send(v4)] IS NOT DISTINCT FROM pair_values)
+                    INTO STRICT total,match_count FROM gql.request(q)
+                        t(v1 gql.property_scalar,v2 gql.property_scalar,v3 gql.property_scalar,v4 gql.property_scalar);
+                    ASSERT total=CASE WHEN pair_distinct THEN least(1,pair_route.nrows) ELSE pair_route.nrows END
+                           AND match_count=total,q;
+                    pair_checks := pair_checks+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+        ASSERT pair_checks=24*(idx+1),pair_checks;
+
+        FOREACH node IN ARRAY ARRAY[true,false] LOOP
+            exact_x := (idx=0)=node;
+            owner_name := CASE WHEN node THEN 'n' ELSE 'e' END;
+
+            -- The shorthand pattern has no feature diagnostics. Adding
+            -- 0e0 first rounds the odd integer before the subtraction.
+            FOR item IN SELECT * FROM (VALUES
+                ('(@.x+1)-9007199254740992=1',exact_x),('(@.x+1)-9007199254740992=0',NOT exact_x),
+                ('(@.y+1)-9007199254740992=1',NOT exact_x),('(@.y+1)-9007199254740992=0',exact_x),
+                ('@.odd-@.x=1',true),('@.odd-@.y=1',true),
+                ('@.x-@.odd=-1',true),('@.y-@.odd=-1',true),
+                ('(@.odd+0e0)-@.x=0',true),('(@.odd+0e0)-@.y=0',true),
+                ('RIGHT(@.s,1)=''b''',exact_x),('RIGHT(@.s,1)=''c''',NOT exact_x),
+                ('(@.s||'''')=''a\u0000b''',exact_x),('(@.s||'''')=''a\u0000c''',NOT exact_x),
+                ('@.b IS FALSE',exact_x),('@.b IS TRUE',NOT exact_x),
+                ('@.z IS NULL',true),('@.missing IS NULL',true),
+                ('(@.missing+@.x) IS NULL',true),('(@.z+@.y) IS NULL',true),
+                ('@.m+2147483647=0',exact_x),('@.i-9223372036854775806=1',exact_x),
+                ('@.h+0>1',exact_x),('@.h-0<0',NOT exact_x),
+                ('@.t+0>0',exact_x),('@.t-0<0',NOT exact_x)
+            ) p(term,want) LOOP
+                q := format('RETURN EXISTS { (n:IvStart)-[e:IvEdge]->() WHERE %s } AS ok',
+                            replace(item.term,'@',owner_name));
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                SELECT ok INTO STRICT hit FROM gql.request(q) t(ok boolean);
+                ASSERT hit=item.want,q;
+                predicates := predicates+1;
+            END LOOP;
+
+            -- Direct named MATCH adds GA04 and 1.0 adds GL04. Inspect
+            -- the declaration even when there are no rows to compare.
+            FOR item IN SELECT * FROM (VALUES
+                ('@.x',1,a,b),('@.y',1,b,a),
+                ('@.odd',1,gql.pack_exact_scalar(9007199254740993.00),gql.pack_exact_scalar(9007199254740993.00)),
+                ('@.s',1,gql.pack_property_scalar(decode('610062','hex')),gql.pack_property_scalar(decode('610063','hex'))),
+                ('@.z',1,NULL,NULL),('@.missing',1,NULL,NULL),
+                ('@.b',1,gql.pack_property_scalar(false),gql.pack_property_scalar(true)),
+                ('@.h',1,gql.pack_exact_scalar(1e400::numeric),gql.pack_exact_scalar(-1e400::numeric)),
+                ('@.t',1,gql.pack_exact_scalar(1e-16383::numeric),gql.pack_exact_scalar(-1e-16383::numeric)),
+                ('@.m',1,gql.pack_property_scalar(-2147483647),gql.pack_property_scalar(2147483647)),
+                ('@.i',1,gql.pack_property_scalar('9223372036854775807'::bigint),gql.pack_property_scalar('-9223372036854775808'::bigint)),
+                ('@.x+1',2,gql.pack_exact_scalar(9007199254740993),b),
+                ('@.x-1',2,gql.pack_exact_scalar(9007199254740991),gql.pack_property_scalar(9007199254740991::float8)),
+                ('@.x+@.y',2,gql.pack_property_scalar(18014398509481984::float8),gql.pack_property_scalar(18014398509481984::float8)),
+                ('@.x-9007199254740992',2,gql.pack_exact_scalar(0),gql.pack_property_scalar(0::float8)),
+                ('@.x*@.x',2,gql.pack_exact_scalar(81129638414606681695789005144064),gql.pack_property_scalar(81129638414606681695789005144064::float8)),
+                ('@.x/1',3,gql.pack_exact_scalar(round(9007199254740992::numeric,1000)),b),
+                ('(@.x/1)*1.0',4,gql.pack_exact_scalar(round(9007199254740992::numeric,1001)),b),
+                ('-(@.x/1)',3,gql.pack_exact_scalar(round(-9007199254740992::numeric,1000)),
+                    gql.pack_property_scalar(-9007199254740992::float8)),
+                ('@.x+@.missing',2,NULL,NULL),('@.z/@.x',3,NULL,NULL)
+            ) x(term,dom,l,r) LOOP
+                wanted := CASE WHEN exact_x THEN item.l ELSE item.r END;
+                FOR mode IN 0..3 LOOP
+                    prefix := CASE mode WHEN 0 THEN ordinary WHEN 1 THEN paired
+                                   WHEN 2 THEN replace(paired,':IvEdge',':NoEdge')
+                                   ELSE replace(paired,':IvStart',':NoStart') END;
+                    q := prefix||replace(item.term,'@',owner_name)||' AS v';
+                    expected := CASE WHEN mode=0 THEN ARRAY['GA04'] ELSE ARRAY[]::text[] END;
+                    IF item.dom=4 THEN expected := array_prepend('GL04',expected); END IF;
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=expected AND
+                           ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=expected,q;
+                    ASSERT pg_temp.union_component_site('USE ctx25 '||q,descs[item.dom],true),q;
+                    ASSERT pg_temp.frame_member('USE ctx25 '||q,scales[item.dom],gql.pack_property_scalar(false))
+                        = (item.dom=1),q;
+                    ASSERT pg_temp.frame_member('USE ctx25 '||q,scales[item.dom],gql.pack_property_scalar(decode('61','hex')))
+                        = (item.dom=1),q;
+                    SELECT count(*),count(*) FILTER (WHERE
+                        pg_temp.frame_member('USE ctx25 '||q,scales[item.dom],v) AND
+                        gql.property_scalar_send(v) IS NOT DISTINCT FROM
+                        CASE WHEN mode=2 AND NOT node THEN NULL ELSE gql.property_scalar_send(wanted) END)
+                        INTO STRICT total,match_count FROM gql.request(q) t(v gql.property_scalar);
+                    ASSERT total=(mode<3)::int AND match_count=total,q;
+                    projections := projections+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT predicates=104,predicates;
+    ASSERT projections=336,projections;
+END $union_components$;
+ROLLBACK TO union_components;
+RELEASE union_components;
+
 -- §§19.6, 20.21 SR 1–3 and 21.2 SR 67. Neither a membership target
 -- nor result precision and scale choose an arithmetic operand type.
 -- ID085 supplies nullable BOOL only when no declaration is available.

@@ -1990,6 +1990,14 @@ class InventoryTests(unittest.TestCase):
             if key != "4.14.4.2:L1.5":
                 self.assertIn("query_type_resolution/dynamic_repeated", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, verdict)
+        for key in ("4.14.3:D8", "4.15.4:D24"):
+            self.assertIn("query_minimum/union_components", rules[key].tests.split())
+        self.assertIn("query_minimum/implicit_property_rows", rules["4.14.3:D8"].tests.split())
+        self.assertIn("query_type_resolution/property_value_assignment", rules["4.14.3:D8"].tests.split())
+        self.assertEqual(rules["4.14.3:D8"].verdict, "pass")
+        for site in ("parameter_rows", "conditional_rows", "row_masks"):
+            self.assertIn("query_minimum/" + site, rules["4.15.4:D24"].tests.split())
+        self.assertEqual(rules["4.15.4:D24"].verdict, "partial")
         for key in ("4.17.3:D3", "4.17.3:D6", "4.17.3:D7"):
             for site in ("parameter_rows", "conditional_rows", "implicit_property_rows", "bound_reference_choice"):
                 self.assertIn("query_minimum/" + site, rules[key].tests.split())

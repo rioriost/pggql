@@ -23304,6 +23304,26 @@ assign_constructor_choices(GqlScalarExpr *expr, List *candidates)
 	}
 }
 
+/* [ANY] PROPERTY VALUE includes the whole tagged scalar domain.
+ * Its unrestricted INT bit describes a stored tag, not an integer
+ * conversion target. Explicit integer types always have bounds. */
+static bool
+covers_property_scalars(const List *members)
+{
+	uint32		mask = 0;
+	ListCell   *cell;
+
+	foreach(cell, members)
+	{
+		const GqlValueType *member = lfirst(cell);
+
+		if (!member->bounds.kind && (member->family != GQL_TYPED_DEC ||
+									 member->scale < 0 || member->scale == GQL_MAX_EXACT_SCALE))
+			mask |= member->family;
+	}
+	return (mask & GQL_ASSIGNABLE_SCALARS) == GQL_ASSIGNABLE_SCALARS;
+}
+
 /*
  * Prepare the expression substituted for a LET binding. The caller has
  * already checked assignment compatibility, even for unused bindings.
@@ -23384,8 +23404,9 @@ let_conversion(GqlScalarExpr *expr, GqlValueType *source, GqlValueType *target)
 		bool		dynamic = source->family == GQL_TYPED_ANY || source->family == GQL_TYPED_NULL;
 		bool		mixed = false;
 		List	   *scalars = NIL;
+		List	   *members = target->members;
 
-		foreach(cell, target->members)
+		foreach(cell, members)
 		{
 			GqlValueType *member = lfirst(cell);
 
@@ -23402,8 +23423,23 @@ let_conversion(GqlScalarExpr *expr, GqlValueType *source, GqlValueType *target)
 		if (!candidates)
 			return expr;
 		target = linitial(candidates);
+		/* Use the original domain for the coverage check, even when
+		 * the source was known to be numeric before filtering. */
 		if (scalars && (dynamic || mixed || (target->family == GQL_TYPED_STRING && target->bounds.kind)))
+		{
 			frames = scalars;
+			if (!dynamic && mixed && covers_property_scalars(members))
+			{
+				frames = NIL;
+				foreach(cell, members)
+				{
+					GqlValueType *member = lfirst(cell);
+
+					if (member->family & GQL_ASSIGNABLE_SCALARS)
+						frames = lappend(frames, member);
+				}
+			}
+		}
 	}
 	else if (source->family == GQL_TYPED_ANY &&
 			 (target->family == GQL_TYPED_BOOL ||
@@ -32697,8 +32733,12 @@ emit_scalar_assignment(StringInfo sql, const GqlScalarExpr *input,
 					   const GqlScalarSource *source, bool conditional, List *candidates)
 {
 	ListCell   *cell;
+	bool		preserve = covers_property_scalars(candidates);
 
-	appendStringInfoString(sql, "gql._assign_scalar(");
+	/* §4.17.3 D3. The original tag and scale already belong to the
+	 * destination. A first-fit numeric conversion could change both. */
+	if (!preserve)
+		appendStringInfoString(sql, "gql._assign_scalar(");
 	/* A scalar read from a NEXT column (including a record field)
 	 * can arrive as JSONB with no matched property or CASE node.
 	 * Recover its tag before filtering the destination alternatives. */
@@ -32711,6 +32751,8 @@ emit_scalar_assignment(StringInfo sql, const GqlScalarExpr *input,
 	}
 	else
 		emit_open_conditional_result(sql, input, source, conditional, gql_type_oid("property_scalar"));
+	if (preserve)
+		return;
 	appendStringInfoString(sql, ", ARRAY[");
 	foreach(cell, candidates)
 		emit_assignment_component(sql, lfirst(cell), foreach_current_index(cell) ? "," : "");

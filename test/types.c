@@ -15437,3 +15437,87 @@ pg_gql_test_parameter_row(PG_FUNCTION_ARGS)
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* §4.14.3 D8. Check the frame returned by the request against each
+ * component separately and against the compiled union. In this fixture
+ * the material components are disjoint, while NULL belongs to all. */
+static bool
+frame_in_component(GqlValueType *type, Datum value, bool missing)
+{
+	GqlTypeTest *test = gql_compile_type_test(type);
+	Oid			types[] = {gql_type_oid("property_scalar"), INT4OID, INT4ARRAYOID};
+	Datum		args[] = {value, Int32GetDatum(test->mask), PointerGetDatum(scalar_type_test_limits(test))};
+	bool		isnull;
+	Datum		result;
+
+	if (missing)
+		return !test->not_null;
+	VERIFY(SPI_execute_with_args("SELECT gql._scalar_is_typed($1,$2,$3)",
+								 lengthof(types), types, args, NULL, true, 1) == SPI_OK_SELECT);
+	VERIFY(SPI_processed == 1);
+	result = SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull);
+	VERIFY(!isnull);
+	return DatumGetBool(result);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_union_component);
+
+Datum
+pg_gql_test_union_component(PG_FUNCTION_ARGS)
+{
+	static const uint32 families[] = {
+		GQL_TYPED_BOOL, GQL_TYPED_DEC, GQL_TYPED_FLOAT, GQL_TYPED_STRING
+	};
+	char	   *source;
+	int			scale;
+	bool		property;
+	GqlQuery   *query;
+	GqlValueType *field;
+	ListCell   *cell;
+	int			count = 0;
+	bool		missing = PG_ARGISNULL(2);
+	Datum		value = missing ? (Datum) 0 : PG_GETARG_DATUM(2);
+
+	VERIFY(!PG_ARGISNULL(0) && !PG_ARGISNULL(1));
+	source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	scale = PG_GETARG_INT32(1);
+	property = scale == -1;
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = working_query(source);
+	field = gql_closed_field_type(checked_return_row(query), "v");
+	VERIFY(field && field->family == GQL_TYPED_ANY && !field->open && field->nullable);
+	VERIFY(list_length(field->members) == (property ? 4 : 2));
+	foreach(cell, field->members)
+	{
+		GqlValueType *leaf = lfirst(cell);
+		int			index = foreach_current_index(cell) + (property ? 0 : 1);
+
+		VERIFY(leaf->family == families[index] && leaf->nullable && !leaf->open && !leaf->bounds.kind);
+		if (leaf->family == GQL_TYPED_DEC)
+		{
+			GqlNumericDescriptor number;
+
+			VERIFY(gql_numeric_descriptor(leaf, &number));
+			VERIFY(number.scale == (property ? 16383 : scale) && number.precision == 131072 + number.scale);
+		}
+		if (frame_in_component(leaf, value, missing))
+		{
+			if (!missing)
+			{
+				GqlPropertyScalar frame;
+
+				gql_decode_property_scalar(DatumGetByteaPP(value), &frame);
+				VERIFY((leaf->family == GQL_TYPED_BOOL && frame.kind == GQL_PROPERTY_BOOL) ||
+					   (leaf->family == GQL_TYPED_STRING && frame.kind == GQL_PROPERTY_STRING) ||
+					   (leaf->family == GQL_TYPED_FLOAT && frame.kind == GQL_PROPERTY_FLOAT) ||
+					   (leaf->family == GQL_TYPED_DEC &&
+						(frame.kind == GQL_PROPERTY_INT || frame.kind == GQL_PROPERTY_EXACT)));
+			}
+			count++;
+		}
+	}
+	VERIFY(missing ? count == list_length(field->members) : count <= 1);
+	VERIFY(frame_in_component(field, value, missing) == (count > 0));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(count > 0);
+}
