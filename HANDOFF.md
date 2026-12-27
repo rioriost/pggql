@@ -1,3 +1,93 @@
+<a id="p1-child129"></a>
+## P1　EXISTS の子での単位集約と比較（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` で `904f2cc` から継続。ローカル main は `470e17a`。
+検証候補は `a8efb1d2e45030248efc6f412c1b5939e92d0d2e`（tree `1683efb085e8fc6136361abaac6d573f9dda26c1`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[残件](.local-work/p0/p1-child129/a8efb1d/open.csv)を更新した。
+
+### C6・C24・C25　§4.8.2 D9・D10、§19.4 GR1、§20.9 GR3・GR5 と §20.21 GR5
+
+[規格](.local-work/p0/p1-child127/spec.md)と[レビュー](.local-work/p0/p1-child127/review.md)を照合した。
+EXISTS は子の射影が FALSE や NULL でも行があれば TRUE。投影時に到達した例外と警告も調べた。
+
+- [プランナ](src/query/plan.c)は子の比較に使う単位 SUM・MIN・MAX で、
+  選択した枝の入力を外側の行ごとに一度束縛する。数値を比較前に SQL numeric へ格納して
+  下位桁を失う経路を避けた。AVG や数値の直接出力には拡張していない。
+- [回帰](test/sql/query_minimum.sql)に 132 件を追加し、空入力、相関、繰り返し、未選択枝を対照にした。
+  [クライアント](test/client.c)でも警告に続くゼロ除算 22012 と微小な商の 22003、次の要求の復帰を確認した。
+  `33a6099` では先に取り消された辺を参照し[全構成で失敗](.local-work/p0/p1-nested128/failed.md)。
+  専用の辺を同じ SAVEPOINT 内で用意し、修正後の全構成を最初から検証した。
+  [照合スクリプト](.local-work/p0/p1-child129/check.py)の診断一覧にも追加分を反映し、
+  従来の 27 件と新規の 2 件すべてを単独 TAP と全 TAP の両方で照合した。
+- [配布物の試験](.local-work/p0/p1-child129/a8efb1d/nested127.log)では各版の libpq 7,148 件中、
+  子の比較 1,152 件のうち 220 件が 22003 から TRUE に変わった。残る 22003 は 138 件で、
+  微小な商の対照と未解決の AVG を含む。集約の対照 1,440 件の変更 18 件はこの調査と重複する。
+  明示 CAST の対照で 22023 となる 416 件の扱いは保留した。
+- [追加調査](.local-work/p0/p1-child127/README.md)と[評価回数](.local-work/p0/p1-child127/count.md)を参照。
+  66 件で乗算と警告の回数を照合。GA04 の対照 1,152 件では 240 件が表を返し、12 件は 22012 に到達した。
+  [5 規則の根拠](.local-work/p0/p1-child129/a8efb1d/bookworm/delta.json)を更新し、部分判定を維持した。
+
+### 次の調査　CASE などを因子に含む単位集約
+
+[両版の配布物](.local-work/p0/p1-primary130/README.md)で、正確数の積 W に
+`CASE WHEN $p THEN 1 ELSE 2 END` や文字列 CASE の CHAR_LENGTH を掛けたとき、
+比較を単位集約に通すと子の外でも 22003 になる場合を確認した。
+[§20.7・§20.21・§20.22](.local-work/p0/p1-primary130/spec.md)と[実装](.local-work/p0/p1-primary130/review.md)を参照。
+[PG18 の試作](.local-work/p0/p1-primary130/first.patch)では 1,080 件中 171 件、別の 720 件中 54 件が
+真偽値に戻り、[数値出力の 22003 と警告](.local-work/p0/p1-primary130/check130.log)を維持した。
+試作は合格に含めない。選択式と NULLIF 以外を型推論より先に除外する。
+選択枝の評価回数、近似数への変換と宣言尺度の境界を確認する。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-child129/a8efb1d/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-child129/a8efb1d/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-child129/a8efb1d/icu129.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-child129/a8efb1d/verify-aux.log)各版 241 本、
+[追加の数値試験](.local-work/p0/p1-child129/a8efb1d/scales.log)と[丸めの対照](.local-work/p0/p1-child129/a8efb1d/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-child129/a8efb1d/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,207 / 1,326 | 119 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,203 / 1,326 | 119 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-child129/a8efb1d/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,206、部分 119、未検証 0。追加対照は合格 1,202、部分 119、未検証 4。
+追加の 1 件は §23.1 D9。合格数と部分判定の件数は前回と同じ。
+
+[部分 119 件](.local-work/p0/p1-child129/a8efb1d/open.csv)。モデルは合格 306・部分 50、
+意味論は合格 1,197・部分 117。[807 方向](.local-work/p0/p1-child129/a8efb1d/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-child129/a8efb1d/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-child129/a8efb1d/audits.log)、
+[抽出した C コード](.local-work/p0/p1-child129/a8efb1d/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-child129/a8efb1d/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-child129/a8efb1d/type129.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-child129/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 402.2 MiB を削除した。
+[削除記録](.local-work/p0/p1-child129/a8efb1d/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-child129/storage71.sh)、[配布物](.local-work/p0/p1-child129/supplement69.sh)、
+[型比較](.local-work/p0/p1-child129/type119.sh)、[libpq](.local-work/p0/p1-child129/client127.sh)、
+[補助監査](.local-work/p0/p1-child129/audit69.sh)を実行する。
+
+- ソースアーカイブ `0d11b445e8a778096187dd69da4e123daff4a3582ca86b9aa9caafc3f0be017c`
+- 実行入力 `d418d1c8009a265379e91cfbc097e26dd2d957888e6d594ba65cc2dea3332f67`
+- 台帳入力 `1c90dbb32959f00a629255160b30e794897ba7f7c58cb88ebdc8a04ec92bb576`
+- [証拠一覧](.local-work/p0/p1-child129/evidence.sha256) `19a52bd7f63f1f986d32d1354df6914a42ce0f1b9614fd5a8c31b0bdac71b61e`
+
 <a id="p1-unit125"></a>
 ## P1　単位集約と比較の間の算術（2026-12-28 JST）
 
