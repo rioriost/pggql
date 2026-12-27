@@ -4942,6 +4942,17 @@ BEGIN
             ASSERT (SELECT v FROM gql.request(q) t(v bool)),q;
         END LOOP;
     END LOOP;
+
+    -- The JSONB projection of a closed union must preserve the same
+    -- value as the NEXT frame, even with a third static partition.
+    FOREACH body IN ARRAY ARRAY['',' WHEN FALSE THEN FALSE'] LOOP
+        src := 'RETURN CASE WHEN TRUE THEN 9007199254740993 WHEN FALSE THEN 1e0'||
+            body||' ELSE COALESCE(2,TRUE) END';
+        q := src||' AS v';
+        ASSERT (SELECT v='9007199254740993'::jsonb FROM gql.request(q) t(v jsonb)),q;
+        q := src||' AS x NEXT RETURN x-9007199254740992=1 AS v';
+        ASSERT (SELECT v FROM gql.request(q) t(v bool)),q;
+    END LOOP;
 END $case_rounding$;
 
 -- GQ20. A scalar with a closed set of alternatives must keep its

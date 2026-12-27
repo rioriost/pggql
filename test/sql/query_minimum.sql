@@ -3010,14 +3010,18 @@ BEGIN
                 ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
                 ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'ctx25')
                              ORDER BY character_position,feature_id)=expected,q;
-                ASSERT pg_temp.signed_factor(q,decl,true,true,shape.column2),q;
-                ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE
-                          a.exact=b.exact*shape.column3 AND a.approximate IS NULL AND b.approximate IS NULL
-                          AND scale(a.exact)=item.actual AND scale(b.exact)=item.actual)=wanted
-                          AND (wanted=0 OR (min(b.exact)=item.lo AND
-                               max(b.exact)=CASE WHEN item.actual=0 THEN 3 ELSE item.lo*2 END))
-                        FROM gql.request(q) r(v gql.property_scalar,u gql.property_scalar),
-                        LATERAL gql.unpack_numeric_scalar(r.v) a,LATERAL gql.unpack_numeric_scalar(r.u) b),q;
+                FOREACH q IN ARRAY ARRAY[
+                    q,src||format('RETURN %s AS x NEXT RETURN %s AS v, x AS u',item.e,format(shape.column1,'x'))
+                ] LOOP
+                    ASSERT pg_temp.signed_factor(q,decl,true,true,shape.column2),q;
+                    ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE
+                              a.exact=b.exact*shape.column3 AND a.approximate IS NULL AND b.approximate IS NULL
+                              AND scale(a.exact)=item.actual AND scale(b.exact)=item.actual)=wanted
+                              AND (wanted=0 OR (min(b.exact)=item.lo AND
+                                   max(b.exact)=CASE WHEN item.actual=0 THEN 3 ELSE item.lo*2 END))
+                            FROM gql.request(q) r(v gql.property_scalar,u gql.property_scalar),
+                            LATERAL gql.unpack_numeric_scalar(r.v) a,LATERAL gql.unpack_numeric_scalar(r.u) b),q;
+                END LOOP;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -5020,8 +5024,9 @@ ROLLBACK TO mixed_reference_choice;
 RELEASE mixed_reference_choice;
 DROP FUNCTION pg_temp.bound_choice(text,gql.parameter[],text,boolean);
 
--- §20.21 SR 1–3. Result precision and scale cannot choose an operand
--- type for a pair of NULLs. Inspect the whole expression at each site.
+-- §§19.6, 20.21 SR 1–3 and 21.2 SR 67. Neither a membership target
+-- nor result precision and scale choose an arithmetic operand type.
+-- ID085 supplies nullable BOOL only when no declaration is available.
 CREATE FUNCTION pg_temp.dyadic_replay(text,boolean) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_dyadic_replay' LANGUAGE C STRICT;
 DO $dyadic_nulls$
@@ -5038,6 +5043,29 @@ DECLARE
 BEGIN
     FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
         wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+        -- Test the operands before evaluating IS [NOT] TYPED, even on empty input.
+        FOREACH arg IN ARRAY ARRAY['+NULL','-(NULL)','+COALESCE(NULL,NULL)',
+                                   'NULL+NULL','COALESCE(NULL,NULL)+NULL'] LOOP
+            FOREACH expr IN ARRAY ARRAY['IS TYPED FLOAT','IS NOT TYPED INT'] LOOP
+                q := prefix||'RETURN ('||arg||') '||expr||' AS v';
+                BEGIN
+                    PERFORM FROM gql.request(q) t(v boolean);
+                    RAISE EXCEPTION 'accepted untyped arithmetic in a type predicate: %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM='GQL arithmetic requires numeric operands'
+                        AND detail='Status: error: syntax error or access rule violation',q;
+                END;
+            END LOOP;
+        END LOOP;
+        -- A bare NULL needs no arithmetic declaration. A typed input or a
+        -- declared numeric sibling makes arithmetic possible before the test.
+        FOREACH arg IN ARRAY ARRAY['NULL','COALESCE(NULL,NULL)','+CAST(NULL AS FLOAT)',
+                                   'CAST(NULL AS FLOAT)+NULL','COALESCE(NULL,NULL)+1'] LOOP
+            q := prefix||'RETURN ('||arg||') IS TYPED FLOAT AS a, ('||arg||') IS NOT TYPED INT AS b';
+            ASSERT (SELECT count(*)=wanted AND count(*) FILTER (WHERE a AND NOT b)=wanted
+                    FROM gql.request(q) t(a boolean,b boolean)),q;
+        END LOOP;
         FOREACH arg IN ARRAY ARRAY[
             'NULL+NULL','(NULL) - NULL','NULL * (NULL)','NULL / NULL','+NULL + -(NULL)',
             '-(NULL+NULL)','NULL + NULL / NULL','NULL+NULLIF(NULL,1)','COALESCE(NULL,NULL)+NULL',

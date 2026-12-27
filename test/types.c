@@ -11304,7 +11304,8 @@ check_numeric_factor(GqlStatementTypes *term, GqlScalarExpr *scalar, const char 
 
 /* §20.21 SR 2. Inspect the actual primary under every sign, without
  * inheriting a cached type or a SQL carrier from its parent. Compare
- * the key and RETURN independently to the unsigned second column. */
+ * the key and RETURN independently to the unsigned second column.
+ * For NEXT also check the source declaration before applying signs. */
 PG_FUNCTION_INFO_V1(pg_gql_test_signed_factor);
 
 Datum
@@ -11316,20 +11317,32 @@ pg_gql_test_signed_factor(PG_FUNCTION_ARGS)
 	bool		open = PG_GETARG_BOOL(3);
 	int			signs = PG_GETARG_INT32(4);
 	GqlQuery   *q;
-	const GqlOrderKey *key;
+	const GqlOrderKey *key = NULL;
 	GqlValueType *field;
 	GqlValueType *primary;
 	GqlNumericDescriptor numeric;
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	q = fixed_result_query("ctx25", source);
-	VERIFY(list_length(q->input_page.order_by) == 1 && list_length(q->projections) == 2);
-	key = linitial(q->input_page.order_by);
-	VERIFY(key->sites && gql_unit_child_input(&key->sites->key));
+	VERIFY(list_length(q->projections) == 2);
 	field = gql_closed_field_type(checked_return_row(q), "v");
 	primary = gql_closed_field_type(checked_return_row(q), "u");
 	VERIFY(field && primary && !gql_type_precedence(field, primary));
 	VERIFY(field->nullable == nullable);
+	if (q->next_input)
+	{
+		const GqlValueType *input;
+
+		VERIFY(q->select_input && q->select_input->sites && !q->input_page.order_by);
+		input = checked_result_field(q->select_input, "x", GQL_TYPED_ANY, nullable, -1);
+		VERIFY(!gql_type_precedence(input, primary));
+	}
+	else
+	{
+		VERIFY(list_length(q->input_page.order_by) == 1);
+		key = linitial(q->input_page.order_by);
+		VERIFY(key->sites && gql_unit_child_input(&key->sites->key));
+	}
 	if (open)
 	{
 		GqlValueType *approx = gql_type_component(field, GQL_TYPED_FLOAT);
@@ -11366,7 +11379,7 @@ pg_gql_test_signed_factor(PG_FUNCTION_ARGS)
 		VERIFY(field && gql_numeric_descriptor(field, &numeric));
 		VERIFY(!strcmp(numeric.preferred, expected));
 	}
-	for (int i = 0; i < 2; i++)
+	for (int i = key ? 0 : 1; i < 2; i++)
 	{
 		const GqlExpr *expr = i ? linitial(q->projections) : key->expr;
 		const GqlValueType *row = i ? q->sites->return_row.record : key->sites->key.record;

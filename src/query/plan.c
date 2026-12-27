@@ -6444,7 +6444,21 @@ case_conversion_target(const GqlScalarExpr *input, GqlValueType *target, List *s
 
 			if (member->family == GQL_TYPED_DEC && member->bounds.kind == GQL_BOUND_NONE &&
 				member->scale >= scale)
-				return NULL;
+			{
+				List	   *others = NIL;
+				ListCell   *part;
+
+				/* Suppress only numeric conversion. Other partitions,
+				 * for example zoned time, still have their own targets. */
+				foreach(part, target->members)
+				{
+					GqlValueType *t = lfirst(part);
+
+					if (t->family != GQL_TYPED_FLOAT)
+						others = lappend(others, t);
+				}
+				return others ? gql_union_type(others) : NULL;
+			}
 		}
 	}
 	return target;
@@ -6634,12 +6648,14 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 	else
 		type = gql_type_variant(type, null_result || any_nullable || type->nullable);
 	root->union_result = true;
-	/* A nested union can introduce a second numeric component. It
-	 * participates in the result type but never in sibling conversions. */
+	/* The static partition provides candidate conversions. A nested
+	 * union can also contribute an exact member to the final type. */
 	root->coalesce_prefix = prefix;
 	root->union_targets = prefix ? target : list_length(types) == list_length(statics) ? type :
 		gql_combine_types(statics, GQL_COMBINE_CLOSED);
-	if (open && !recursive && use == GQL_UNION_FRAME)
+	/* Closed results can also have a dynamic sibling. The JSONB
+	 * projection must make the same decision as a frame via NEXT. */
+	if ((open && use == GQL_UNION_FRAME) || list_length(types) != list_length(statics))
 		root->union_targets = case_conversion_target(input, root->union_targets, statics);
 	if (use == GQL_UNION_FRAME && !extended)
 	{
@@ -15257,14 +15273,15 @@ walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithm
 	return scalar_has_comparison_null_literal(expr);
 }
 
-/* §§20.21 SR 1–3 and 21.2 SR 67. A sign, an arithmetic result
- * scale and an IS NULL test supply no concrete operand type. Check
- * only a complete expression with no surrounding type provider. */
+/* §§19.5–6, 20.21 SR 1–3 and 21.2 SR 67. Neither a null test
+ * nor a type membership test declares the operand. A sign and a
+ * result scale likewise supply no concrete type before ID085. */
 static void
 check_contextless_arithmetic(const GqlScalarExpr *expr)
 {
-	if (expr->kind == GQL_SCALAR_IS_TEST &&
-		(expr->comparison == GQL_COMPARE_IS_NULL || expr->comparison == GQL_COMPARE_IS_NOT_NULL))
+	if (expr->kind == GQL_SCALAR_NOT && expr->left->kind == GQL_SCALAR_TYPED_TEST)
+		expr = expr->left;
+	if (predicate_accepts_union(expr))
 	{
 		if (is_choice(expr->left) || expr->left->kind == GQL_SCALAR_NULLIF)
 		{
@@ -15343,7 +15360,8 @@ check_where_null_sign(const GqlPredicate *predicate)
 		check_scalar_operand_null_signs(scalar);
 	else if (test->comparison == GQL_COMPARE_BOOLEAN)
 	{
-		if (scalar->kind == GQL_SCALAR_IS_TEST)
+		if (predicate_accepts_union(scalar) ||
+			(scalar->kind == GQL_SCALAR_NOT && scalar->left->kind == GQL_SCALAR_TYPED_TEST))
 			check_contextless_arithmetic(scalar);
 		else
 			check_nested_choice_null_signs(scalar);
@@ -15386,13 +15404,13 @@ check_boolean_where_null_signs(const GqlPredicate *predicate)
 	}
 }
 
-/* Boolean operators do not supply a type inside a null test or
- * comparison. Check every leaf before evaluation can short-circuit. */
+/* Boolean operators do not supply a type inside a predicate.
+ * Check every leaf before evaluation can short-circuit. */
 static void
 check_boolean_scalar_null_signs(GqlScalarExpr *test)
 {
 	check_stack_depth();
-	if (test->kind == GQL_SCALAR_IS_TEST)
+	if (predicate_accepts_union(test))
 		check_contextless_arithmetic(test);
 	else if (test->kind == GQL_SCALAR_COMPARE)
 		check_comparison_null_signs(test->comparison, test->left, test->right, NULL);
@@ -51264,11 +51282,19 @@ gql_open_arithmetic_type(const GqlScalarExpr *expr)
 {
 	int			scale;
 
-	/* SR 2. A sign on a choice preserves every declared exact
-	 * alternative, even when there is no single common scale. */
+	/* SR 2. A sign preserves all numeric alternatives of a choice,
+	 * including one already projected through NEXT. Reducing the
+	 * declaration to a single scale would lose distinct exact types. */
 	while (expr && monadic_sign(expr))
 		expr = expr->left;
-	if (expr && conditional_operand(expr))
+	if (expr && expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
+	{
+		GqlValueType *column = source_column_descriptor(expr->reference);
+
+		if (column && numeric_alternatives(column))
+			return column;
+	}
+	else if (expr && conditional_operand(expr))
 	{
 		GqlValueType *choice = expr->request_semantics ?
 			expression_descriptor(expr) : expr->flag_property_type;
