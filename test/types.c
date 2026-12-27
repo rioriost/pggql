@@ -12596,6 +12596,121 @@ checked_predicate_sites(const GqlQuery *query, const GqlPredicate *predicate)
 	return sites;
 }
 
+/* These fixtures spell simple names separated by commas. A heading is
+ * a set: accept a different order, but no missing or repeated names. */
+static void
+check_exists_heading_names(const GqlValueType *row, char *names)
+{
+	List	   *remaining;
+
+	VERIFY(gql_material_row(row));
+	remaining = list_copy(row->fields);
+	while (*names)
+	{
+		char	   *comma = strchr(names, ',');
+		GqlTypeField *found = NULL;
+		ListCell   *cell;
+
+		if (comma)
+			*comma = '\0';
+		foreach(cell, remaining)
+		{
+			GqlTypeField *field = lfirst(cell);
+
+			if (!strcmp(field->name, names))
+			{
+				found = field;
+				break;
+			}
+		}
+		VERIFY(found && (found->type->family == GQL_TYPED_NODE || found->type->family == GQL_TYPED_EDGE));
+		remaining = list_delete_ptr(remaining, found);
+		if (!comma)
+			break;
+		names = comma + 1;
+		VERIFY(*names);
+	}
+	VERIFY(!remaining);
+}
+
+/* §§19.4, 16.3 and 22.13. Observe the two complete GPBT operands
+ * before removing overlapping names. This does not decide which
+ * correlated forms require a feature diagnostic. */
+PG_FUNCTION_INFO_V1(pg_gql_test_exists_match_heading);
+
+Datum
+pg_gql_test_exists_match_heading(PG_FUNCTION_ARGS)
+{
+	const char *site = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	GqlQuery   *parent;
+	GqlGraphRef working;
+	bool		empty = false;
+	const GqlQuery *child;
+	const GqlValueType *caller;
+	const GqlWorkingTypes *input;
+	GqlPatternSites pattern;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph(text_to_cstring(PG_GETARG_TEXT_PP(0)), false, GetSessionUserId());
+	parent = parse_test_request(text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	if (gql_has_page(&parent->initial_page))
+		VERIFY(gql_plan_initial_page(parent, &working, NULL, &empty));
+	VERIFY(gql_plan_query(parent, &working, NULL, empty, false, false, false, false, false, NULL));
+	check_linear_sites(parent);
+	if (!strcmp(site, "RETURN"))
+	{
+		VERIFY(parent->projections);
+		child = first_exists_child(parent);
+		checked_return_row(parent);
+		caller = parent->sites->return_row.record;
+	}
+	else if (!strcmp(site, "ORDER BY"))
+	{
+		const List *keys = parent->input_page.order_by;
+		const GqlOrderKey *key;
+
+		if (!keys)
+			keys = parent->initial_page.order_by;
+		for (int i = 0; !keys && i < parent->nmatch_clauses; i++)
+			keys = parent->match_clauses[i].page_after.order_by;
+		VERIFY(keys);
+		key = linitial(keys);
+		VERIFY(key->expr && key->sites && gql_unit_child_input(&key->sites->key));
+		child = projected_exists_child(key->expr);
+		caller = key->sites->key.record;
+	}
+	else
+	{
+		const GqlPredicate *predicate = parent->where;
+		int			end = parent->npatterns;
+
+		VERIFY(!strcmp(site, "WHERE"));
+		for (int i = 0; i < parent->nmatch_clauses; i++)
+			if (parent->match_clauses[i].where)
+			{
+				predicate = parent->match_clauses[i].where;
+				end = parent->match_clauses[i].end;
+				break;
+			}
+		child = predicate_exists_child(predicate);
+		caller = gql_pattern_sites(parent, &parent->sites->linear.input, end, predicate).expression.record;
+	}
+	VERIFY(child->sites && child->sites->match_count == 1 && !child->quantified);
+	check_linear_sites(child);
+	input = &child->sites->match.input;
+	VERIFY(gql_same_working_sites(input, &child->program_input));
+	VERIFY(gql_same_working_sites(input, &child->sites->linear.input));
+	VERIFY(gql_unit_child_input(input) && input->table != parent->sites->projection.input.table);
+	VERIFY(gql_material_row(caller) && !gql_type_precedence(input->record, caller));
+	check_exists_heading_names(input->record, text_to_cstring(PG_GETARG_TEXT_PP(3)));
+	pattern = gql_pattern_sites(child, input, child->npatterns, child->where);
+	VERIFY(gql_material_row(pattern.combined) && !gql_type_precedence(pattern.combined, input->record));
+	check_exists_heading_names(pattern.inner, text_to_cstring(PG_GETARG_TEXT_PP(4)));
+	VERIFY(pattern.comparable == PG_GETARG_BOOL(5));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §4.15.4 D16. Link the public nullable-caller fixture to the resolved
  * descriptors at the inner predicate. The physical value carriers are
  * tested separately by the ordinary public result of that query. */

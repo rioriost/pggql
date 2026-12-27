@@ -760,18 +760,18 @@ BEGIN
     FOREACH spelling IN ARRAY ARRAY['m','m AS m','*'] LOOP
         q := 'MATCH (n:P) RETURN EXISTS { MATCH (m:Q) RETURN ' || spelling ||
              ' ORDER BY m } AS hit';
-        names := ARRAY['GA04@1'];
-        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q))=names
-           AND ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q,'patt'))=names,q;
+        names := ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (m:Q)')];
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q) ORDER BY character_position)=names
+           AND ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q,'patt') ORDER BY character_position)=names,q;
         ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean)),q;
 
         q := replace(q,'ORDER BY m','ORDER BY n');
         key_position := strpos(q,'ORDER BY ') + length('ORDER BY ');
-        names := ARRAY['GA04@1','GA07@' || key_position,'GQ16@' || key_position];
+        names := names||ARRAY['GA07@' || key_position,'GQ16@' || key_position];
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q)
-                     ORDER BY feature_id)=names,q;
+                     ORDER BY character_position,feature_id)=names,q;
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q,'patt')
-                     ORDER BY feature_id)=names,q;
+                     ORDER BY character_position,feature_id)=names,q;
     END LOOP;
 END $implicit_names$;
 
@@ -1015,7 +1015,8 @@ DECLARE
 BEGIN
     q := 'MATCH (n:Q) RETURN EXISTS { MATCH (m:P) ORDER BY m
            RETURN COUNT(n.s) AS k, MIN(m) AS lo, COUNT(*) AS c } AS hit';
-    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                 ORDER BY character_position)=ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (m:P)')],q;
     ASSERT (SELECT hit FROM gql.request(q) t(hit boolean));
     ASSERT (SELECT NOT hit FROM gql.request(replace(q,'(m:P)','(m:Missing)')) t(hit boolean));
     BEGIN

@@ -84,6 +84,7 @@ typedef struct GqlFlagQueryScope
 	const GqlFlagBindingScope *outer;
 	GqlFlagBindingScope *clause;
 	int			first_path;
+	const char *first_match_start;
 	List	   *group_aggregates;
 	List	   *predicate_groups;
 	bool		ordinary_value;
@@ -145,6 +146,7 @@ typedef struct GqlParser
 	const GqlQuery *graph_flag_query;	/* Ambient root or EXISTS for conditional GA04. */
 	const GqlQuery *match_flag_query;
 	List	   *flag_match_headings;
+	List	   *flag_exists_headings;
 	List	   *ordinary_aggregates;
 	List	   *flag_path_conditions;
 	GqlFlagQueryScope flag_scope;

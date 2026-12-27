@@ -37,7 +37,8 @@ BEGIN
         ('MATCH (n) MATCH () RETURN TRUE AS v', ARRAY[1,11]),
         ('MATCH () MATCH (n) RETURN TRUE AS v', ARRAY[10]),
         ('MATCH (n) RETURN 1=TRUE AS v', ARRAY[1,19]),
-        ('MATCH (n) RETURN EXISTS { MATCH (m) RETURN TRUE AS v } AS v', ARRAY[1]),
+        ('MATCH (n) RETURN EXISTS { MATCH (m) RETURN TRUE AS v } AS v', ARRAY[1,27]),
+        ('RETURN EXISTS { MATCH (n) RETURN TRUE AS v } AS v',ARRAY[17]),
         ('OPTIONAL MATCH (n) RETURN TRUE AS v', ARRAY[10]),
         ('OPTIONAL MATCH () RETURN TRUE AS v', ARRAY[]::integer[]),
         ('/* 時 */ OPTIONAL MATCH (n) RETURN TRUE AS v', ARRAY[18])
@@ -64,7 +65,7 @@ BEGIN
         'FOR x IN [1] MATCH (n) RETURN TRUE AS v',
         'MATCH (n) YIELD n RETURN TRUE AS v',
         'USE missing_flag_match_graph MATCH (n) RETURN TRUE AS v',
-        'RETURN EXISTS { MATCH (n) RETURN TRUE AS v } AS v',
+        'RETURN EXISTS { (n) } AS v',
         'MATCH (n) RETURN VALUE { RETURN TRUE AS v } AS v',
         'MATCH (n) RETURN TABLE { RETURN TRUE AS v } AS v',
         'MATCH (n)-[n]->() RETURN TRUE AS v',
@@ -135,8 +136,8 @@ BEGIN
     FOR c IN SELECT * FROM (VALUES
         ('OPTIONAL { MATCH (n:C20Missing) } RETURN n AS v', ARRAY['GQ21@1']),
         ('OPTIONAL ( MATCH (n:C20Missing) ) RETURN n AS v', ARRAY['GQ21@1']),
-        ('RETURN EXISTS { OPTIONAL MATCH (n:C20Missing) RETURN n AS v } AS v', ARRAY[]::text[]),
-        ('OPTIONAL MATCH (n:C20One) RETURN EXISTS { MATCH (m:C20Missing) RETURN m } AS v', ARRAY['GA04@10'])
+        ('RETURN EXISTS { OPTIONAL MATCH (n:C20Missing) RETURN n AS v } AS v', ARRAY['GA04@26']),
+        ('OPTIONAL MATCH (n:C20One) RETURN EXISTS { MATCH (m:C20Missing) RETURN m } AS v', ARRAY['GA04@10','GA04@43'])
     ) t(source, expected) LOOP
         ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(c.source))=c.expected,c.source;
         ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(c.source,'flag_optional_heading'))=c.expected,c.source;
@@ -148,7 +149,7 @@ BEGIN
         ('MATCH (:C20One) OPTIONAL MATCH (n:C20One) RETURN n IS NULL AS v',
          ARRAY['GA04@26'], ARRAY[false]),
         ('MATCH (:C20One) OPTIONAL MATCH (n:C20One) RETURN EXISTS { MATCH (m:C20One) RETURN m } AS v',
-         ARRAY['GA04@26'], ARRAY[true]),
+         ARRAY['GA04@26','GA04@59'], ARRAY[true]),
         ('MATCH (:C20One) OPTIONAL MATCH (n:C20Many) RETURN n IS NULL AS v',
          ARRAY['GA04@26'], ARRAY[false,false]),
         ('MATCH (:C20One) OPTIONAL MATCH (n:C20Missing) RETURN n IS NULL AS v',
@@ -320,6 +321,7 @@ BEGIN
     ) t(source,fields,vals) LOOP
         q := c.source||' RETURN CASE WHEN FALSE THEN EXISTS { MATCH (x:C20One) RETURN 1/0 AS w } ELSE TRUE END AS v';
         expected := CASE WHEN c.fields=0 THEN ARRAY[]::text[] ELSE ARRAY['GA04@'||strpos(q,'MATCH (m:')] END;
+        expected := array_append(expected,'GA04@'||strpos(q,'MATCH (x:C20One)'));
         ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=expected,q;
         ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading'))=expected,q;
         ASSERT pg_temp.check_optional_match_heading('flag_optional_heading',q,c.fields),q;
@@ -353,8 +355,85 @@ BEGIN
                  ORDER BY character_position)=expected,q;
     ASSERT pg_temp.check_optional_match_heading('flag_optional_heading',q,1),q;
     ASSERT ARRAY(SELECT v FROM gql.request(q) t(v boolean))=ARRAY[false,false],q;
-    PERFORM gql.request('SESSION RESET GRAPH');
 END $optional_predicate_headings$;
+
+-- §§19.4, 24.3. Only a written MATCH contributes a GPBT diagnostic.
+-- The child record and unit table are the same in all three forms.
+CREATE FUNCTION pg_temp.exists_match_heading(text,text,text,text,text,boolean)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_exists_match_heading' LANGUAGE C STRICT;
+DO $exists_match_headings$
+DECLARE
+    c record;
+    site text;
+    spelling text;
+    probe text;
+    q text;
+    expected text[];
+    result boolean[];
+BEGIN
+    PERFORM gql.request('INSERT (:C85Start)-[:C85Link]->(:C85End)');
+    FOR c IN SELECT * FROM (VALUES
+        ('MATCH ()-[e:C85Link]->() ','e','()-[e:C85Link]->()','e',true,1,true),
+        ('MATCH ()-[e:C85Link]->() ','e','()-[f:C85Link]->()','f',false,1,true),
+        ('','','(:C20One)','',true,1,true),
+        ('','','(q:C20Many)','q',false,1,true),
+        ('MATCH (:C20One) ','','(q:C20Missing)','q',false,1,false),
+        ('MATCH (m:C20Many) ','m','(m:C20Many)','m',true,2,true),
+        ('MATCH (m:C20Many) ','m','(q:C20Many)','q',false,2,true),
+        ('MATCH (m:C20Many) ','m','(:C20One)','',false,2,true),
+        ('MATCH (m:C20Missing) ','m','(q:C20Many)','q',false,0,true),
+        ('OPTIONAL MATCH (m:C20Missing) ','m','(m:C20Many)','m',true,1,false),
+        ('OPTIONAL MATCH (m:C20Missing) ','m','(q:C20Many)','q',false,1,true),
+        ('MATCH (m:C20Many),(b:C20One) ','m,b','(b:C20One),(m:C20Many)','b,m',true,2,true),
+        ('MATCH (m:C20Many),(b:C20One) ','m,b','(m:C20Many)','m',false,2,true),
+        ('MATCH (m:C20Many) ','m','(m:C20Many),(b:C20One)','m,b',false,2,true)
+    ) t(prefix,outer_names,pattern,inner_names,comparable,cardinality,hit) LOOP
+        FOREACH site IN ARRAY ARRAY['RETURN','ORDER BY'] LOOP
+            FOREACH spelling IN ARRAY ARRAY['EXISTS { MATCH %s RETURN TRUE AS present }',
+                                             'EXISTS { %s }','EXISTS (%s)'] LOOP
+                probe := format(spelling,c.pattern);
+                q := c.prefix||CASE site WHEN 'RETURN' THEN 'RETURN '||probe||' AS v'
+                         ELSE 'ORDER BY '||probe||' RETURN TRUE AS v' END;
+                expected := CASE WHEN c.outer_names='' THEN ARRAY[]::text[]
+                                 ELSE ARRAY['GA04@'||strpos(c.prefix,'MATCH')] END;
+                IF NOT c.comparable AND strpos(probe,'MATCH')>0 THEN
+                    expected := array_append(expected,'GA04@'||(strpos(q,probe)+strpos(probe,'MATCH')-1));
+                END IF;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position)=expected,q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                             ORDER BY character_position)=expected,q;
+                ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,site,c.outer_names,
+                                                    c.inner_names,c.comparable),q;
+                result := ARRAY(SELECT v FROM gql.request(q) t(v boolean));
+                ASSERT cardinality(result)=c.cardinality AND
+                       (c.cardinality=0 OR result=array_fill(site='ORDER BY' OR c.hit,ARRAY[c.cardinality])),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+
+    -- A later declaration cannot enter an earlier input sort key.
+    q := 'MATCH (a:C20One) ORDER BY EXISTS { MATCH (a:C20One),(b:C20Many) RETURN TRUE AS ok }
+          MATCH (b:C20Many) RETURN EXISTS { MATCH (b:C20Many),(a:C20One) RETURN TRUE AS ok } AS v';
+    expected := ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (a:C20One),(b:'),
+                     'GA04@'||strpos(q,'MATCH (b:C20Many) RETURN EXISTS')];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                 ORDER BY character_position)=expected,q;
+    ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'ORDER BY','a','a,b',false),q;
+    ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'RETURN','a,b','b,a',true),q;
+    ASSERT ARRAY(SELECT v FROM gql.request(q) t(v boolean))=ARRAY[true,true],q;
+
+    -- SR25 projects the referenced candidate fields, not the whole pattern.
+    q := 'MATCH (a:C20One),(b:C20Many) WHERE EXISTS { MATCH (x:C20One) RETURN TRUE AS ok } RETURN TRUE AS v';
+    ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'WHERE','','x',false),q;
+    ASSERT ARRAY(SELECT v FROM gql.request(q) t(v boolean))=ARRAY[true,true],q;
+    -- §19.4 SR3 adds only RETURN. A written MATCH remains subject to CR1.
+    q := 'RETURN EXISTS { MATCH (q:C20One) } AS v';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY feature_id)
+           =ARRAY['GA04@17','GQ22@17'],q;
+    ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $exists_match_headings$;
 
 ROLLBACK;
 
@@ -1411,8 +1490,8 @@ BEGIN
         ORDER BY k.word,e.word RETURN k } AS hit';
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(query,'flag_order_open')
         WITH ORDINALITY AS f(feature_id,character_position,ord)
-        ORDER BY ord) = ARRAY['GA04@'||strpos(query,'k.word'),'GA04@'||strpos(query,'e.word'),'GA04@1'],query;
-    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(query))=ARRAY['GA04@1'],query;
+        ORDER BY ord) = ARRAY['GA04@'||strpos(query,'k.word'),'GA04@'||strpos(query,'e.word'),'GA04@1','GA04@'||strpos(query,'MATCH (k:FlagProbe)')],query;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(query))=ARRAY['GA04@1','GA04@'||strpos(query,'MATCH (k:FlagProbe)')],query;
 
     query := parent_match || 'RETURN EXISTS { MATCH (k:FlagProbe)
         RETURN k.word AS local_key ORDER BY local_key } AS hit,
@@ -1420,7 +1499,7 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(query,'flag_order_legacy')
         WITH ORDINALITY AS f(feature_id,character_position,ord)
         ORDER BY ord) = ARRAY['GA04@'||(strpos(query,'ORDER BY local_key')+length('ORDER BY ')),
-        'GA04@'||(strpos(query,'ORDER BY outer_key')+length('ORDER BY ')),'GA04@1'],query;
+        'GA04@'||(strpos(query,'ORDER BY outer_key')+length('ORDER BY ')),'GA04@1','GA04@'||strpos(query,'MATCH (k:FlagProbe)')],query;
 
     query := 'RETURN EXISTS { USE flag_order_closed MATCH (k:FlagProbe)
         RETURN k.word AS local_key ORDER BY local_key } AS hit';

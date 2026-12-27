@@ -563,9 +563,9 @@ BEGIN
     ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04' AND character_position = 1)
             FROM gql.flag('MATCH (n) ORDER BY EXISTS { (m {idx: n.idx + 1}) } RETURN n')),
         'bare pattern EXISTS in an input sort adds no diagnostic to the outer heading';
-    ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04' AND character_position = 1)
-            FROM gql.flag(
-        'MATCH (n) ORDER BY EXISTS { MATCH (m {idx: n.idx + 1}) RETURN m } RETURN n')),
+    ASSERT (SELECT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q)
+                         ORDER BY character_position) = ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (m')]
+            FROM (VALUES ('MATCH (n) ORDER BY EXISTS { MATCH (m {idx: n.idx + 1}) RETURN m } RETURN n')) AS input(q)),
         'a braced query with RETURN in an input key is not the optional direct MATCH-block shorthand';
     ASSERT (SELECT ARRAY(SELECT feature_id FROM gql.flag(q)
                          ORDER BY character_position, feature_id) = ARRAY['GA04', 'GA03']
@@ -579,12 +579,13 @@ BEGIN
                    AND bool_or(feature_id = 'GA04' AND character_position = 1)
             FROM gql.flag('MATCH (n) RETURN n, n.age, (n), 1 AS one ORDER BY (n)')),
         'alias and ordering flags distinguish bare bindings from parenthesized references';
-    ASSERT (SELECT array_agg(feature_id) = ARRAY['GQ22']
-                   AND min(character_position) = min(strpos(q, 'OPTIONAL'))
+    ASSERT (SELECT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q)
+                         ORDER BY character_position) =
+                   ARRAY['GQ22@'||strpos(q,'OPTIONAL'),'GA04@'||strpos(q,'MATCH (a) }'),
+                         'GA04@'||strpos(q,'MATCH (a) RETURN')]
             FROM (VALUES ('RETURN EXISTS { OPTIONAL MATCH (a) } AS direct,
                                  EXISTS { MATCH (a) RETURN a } AS explicit,
-                                 EXISTS { (a) } AS pattern')) AS input(q),
-                 LATERAL gql.flag(q)),
+                                 EXISTS { (a) } AS pattern')) AS input(q)),
         'only the direct MATCH block form requires GQ22';
     ASSERT (SELECT array_agg(feature_id ORDER BY character_position) = ARRAY['GQ01', 'GQ01']
             FROM gql.flag('RETURN EXISTS { { SELECT n FROM { SELECT 1 AS n } } } AS hit')),
@@ -2789,9 +2790,12 @@ BEGIN
         wide constant text := 'CASE ' || repeat('WHEN FALSE THEN FALSE ', 520) || 'ELSE ';
         wide_key constant text := wide || 'TRUE END';
         normalized_arms constant text := repeat(' WHEN IS NOT NFD NORMALIZED THEN FALSE', 520);
-        shared constant text :=
-            'RETURN CASE ' || repeat('WHEN EXISTS { MATCH (n WHERE n.idx = 1)
-                WHERE (n.idx/1*n.idx) IS NULL RETURN n } THEN FALSE ', 520);
+        shared_arm constant text := 'WHEN EXISTS { MATCH (n WHERE n.idx = 1)
+                WHERE (n.idx/1*n.idx) IS NULL RETURN n } THEN FALSE ';
+        shared constant text := 'RETURN CASE ' || repeat(shared_arm, 520);
+        shared_flags constant text[] := ARRAY(
+            SELECT 'GA04@'||(length('RETURN CASE ') + strpos(shared_arm,'MATCH') + i*length(shared_arm))
+            FROM generate_series(0,520) t(i) ORDER BY i);
         prefix text;
         suffix text;
         expr text;
@@ -2917,7 +2921,8 @@ BEGIN
         prefix := 'EXISTS { MATCH (n WHERE n.idx = 1) RETURN 1 / CASE WHEN n.idx';
         suffix := ' = -1 THEN 1 ELSE 0 END AS x }';
         source := prefix || repeat('* -n.idx', 521) || suffix;
-        ASSERT NOT EXISTS (SELECT FROM gql.flag('RETURN ' || source || ' AS v'));
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag('RETURN ' || source || ' AS v'))
+            = ARRAY['GA04@'||strpos('RETURN '||prefix,'MATCH')];
         ASSERT (SELECT v FROM gql.request('RETURN ' || source || ' AS v') AS t(v boolean)),
             'a nested projection replays the signed factors in order';
         BEGIN
@@ -3364,12 +3369,14 @@ BEGIN
         END LOOP;
         source := shared || 'WHEN EXISTS { MATCH (n WHERE n.idx = 1)
             WHERE (n.k/0*n.absent) IS NULL RETURN n } THEN TRUE ELSE FALSE END AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(source));
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(source)
+                     ORDER BY character_position) = shared_flags;
         ASSERT (SELECT v FROM gql.request(source) AS t(v boolean)),
             'shared EXISTS arithmetic checks for NULL before converting a property';
         source := shared || 'WHEN EXISTS { MATCH (n WHERE n.idx = 1)
             WHERE (-n.iw_floor/0) IS NULL RETURN n } THEN TRUE ELSE FALSE END AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(source));
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(source)
+                     ORDER BY character_position) = shared_flags;
         BEGIN
             PERFORM FROM gql.request(source) AS t(v boolean);
             RAISE EXCEPTION 'shared EXISTS did not select the same exact candidate before negation';

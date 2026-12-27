@@ -93,6 +93,13 @@ typedef struct GqlMatchHeadingFlag
 	int			end;
 } GqlMatchHeadingFlag;
 
+typedef struct GqlExistsHeadingFlag
+{
+	const char *start;
+	int			parent_end;
+	List	   *candidate;
+} GqlExistsHeadingFlag;
+
 typedef struct GqlPathConditionFlag
 {
 	const GqlFlagBindingScope *scope;
@@ -5789,6 +5796,97 @@ collect_yield_heading_names(const GqlQuery *input, List *names)
 	return names;
 }
 
+static bool
+fixed_match_headings(const GqlQuery *query)
+{
+	List	   *nodes = NIL;
+	List	   *edges = NIL;
+	ListCell   *cell;
+	bool		conflict = false;
+
+	if (query->select_input != NULL || query->composite_steps != NIL ||
+		query->is_select || query->mutation != GQL_MUTATION_NONE ||
+		query->quantified ||
+		gql_has_path_selection(query) || query->match_mode != GQL_MATCH_UNSPECIFIED ||
+		query->let_names != NIL ||
+		query->has_for_statement || query->inline_call != NULL ||
+		query->use_graph || query->use_home_graph || query->use_current_position ||
+		query->session_edits != NIL ||
+		query->table_expressions != NIL)
+		return false;
+	for (int i = 0; i < query->npatterns; i++)
+	{
+		const GqlPattern *pattern = &query->patterns[i];
+
+		if (pattern->name || pattern->yield_names != NIL || pattern->graph ||
+			pattern->subpaths != NIL || pattern->alternatives != NIL ||
+			pattern->path_mode != GQL_PATH_UNSPECIFIED)
+			return false;
+		for (int j = 0; j <= pattern->nedges; j++)
+			if (pattern->nodes[j].aliases != NIL)
+				return false;
+	}
+	for (int i = 0; i < query->npatterns; i++)
+	{
+		const GqlPattern *pattern = &query->patterns[i];
+
+		for (int j = 0; j <= pattern->nedges; j++)
+		{
+			if (pattern->nodes[j].name)
+				nodes = lappend(nodes, pattern->nodes[j].name);
+			if (j < pattern->nedges && pattern->edges[j].name)
+				edges = lappend(edges, pattern->edges[j].name);
+		}
+	}
+	foreach(cell, nodes)
+		if (binding_name_in_list(lfirst(cell), edges))
+		{
+			conflict = true;
+			break;
+		}
+	list_free(nodes);
+	list_free(edges);
+	return !conflict;
+}
+
+static bool
+different_headings(List *incoming, List *candidate)
+{
+	ListCell   *name;
+
+	if (list_length(incoming) != list_length(candidate))
+		return true;
+	foreach(name, candidate)
+		if (!binding_name_in_list(lfirst(name), incoming))
+			return true;
+	return false;
+}
+
+/* §19.4 GR1 starts a unit table with the caller's record. RETURN
+ * and input sort keys see the row at their own clause boundary.
+ * Walk the prefix once, even for thousands of sibling predicates. */
+static void
+flag_exists_headings(GqlParser *parser, const GqlQuery *parent)
+{
+	List	   *visible = NIL;
+	ListCell   *cell;
+	int			end = 0;
+
+	if (parent->grouping != GQL_GROUP_NONE)
+		return;
+	foreach(cell, parser->flag_exists_headings)
+	{
+		const GqlExistsHeadingFlag *child = lfirst(cell);
+
+		Assert(end <= child->parent_end && child->parent_end <= parent->npatterns);
+		while (end < child->parent_end)
+			visible = collect_yield_pattern_names(&parent->patterns[end++], visible, true);
+		if (different_headings(visible, child->candidate))
+			flag_feature(parser, "GA04", child->start);
+	}
+	list_free(visible);
+}
+
 /* §§16.3 SR20 and 22.13 CR1 compare whole record headings, not
  * just shared identities. Defer until later syntax cannot change
  * the root scope; labels and graph contents supply no evidence here.
@@ -5796,23 +5894,12 @@ collect_yield_heading_names(const GqlQuery *input, List *names)
 static void
 flag_match_headings(GqlParser *parser, const GqlQuery *query)
 {
-	List	   *nodes = NIL;
-	List	   *edges = NIL;
 	List	   *incoming = NIL;
 	ListCell   *cell;
 	int			first = 0;
-	bool		conflict = false;
 
 	if (parser->flags == NULL || query != parser->match_flag_query ||
-		query->select_input != NULL || query->composite_steps != NIL ||
-		query->is_select || query->mutation != GQL_MUTATION_NONE ||
-		query->quantified ||
-		gql_has_path_selection(query) || query->match_mode != GQL_MATCH_UNSPECIFIED ||
-		query->let_names != NIL || parser->let_bindings != NIL ||
-		query->has_for_statement || query->inline_call != NULL ||
-		query->use_graph || query->use_home_graph || query->use_current_position ||
-		query->session_edits != NIL ||
-		query->table_expressions != NIL)
+		parser->let_bindings != NIL)
 		return;
 	if (query->optional_chain)
 	{
@@ -5835,39 +5922,7 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 				return;
 		}
 	}
-	for (int i = 0; i < query->npatterns; i++)
-	{
-		const GqlPattern *pattern = &query->patterns[i];
-
-		if (pattern->name || pattern->yield_names != NIL || pattern->graph ||
-			pattern->subpaths != NIL || pattern->alternatives != NIL ||
-			pattern->path_mode != GQL_PATH_UNSPECIFIED)
-			return;
-		for (int j = 0; j <= pattern->nedges; j++)
-			if (pattern->nodes[j].aliases != NIL)
-				return;
-	}
-	for (int i = 0; i < query->npatterns; i++)
-	{
-		const GqlPattern *pattern = &query->patterns[i];
-
-		for (int j = 0; j <= pattern->nedges; j++)
-		{
-			if (pattern->nodes[j].name)
-				nodes = lappend(nodes, pattern->nodes[j].name);
-			if (j < pattern->nedges && pattern->edges[j].name)
-				edges = lappend(edges, pattern->edges[j].name);
-		}
-	}
-	foreach(cell, nodes)
-		if (binding_name_in_list(lfirst(cell), edges))
-		{
-			conflict = true;
-			break;
-		}
-	list_free(nodes);
-	list_free(edges);
-	if (conflict)
+	if (!fixed_match_headings(query))
 		return;
 	if (query->optional_chain)
 	{
@@ -5901,22 +5956,18 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 		}
 		if (first == query->npatterns && last != NULL)
 			flag_unique_feature(parser, "GA04", last->start);
+		if (first == query->npatterns)
+			flag_exists_headings(parser, query);
 		return;
 	}
 	foreach(cell, parser->flag_match_headings)
 	{
 		const GqlMatchHeadingFlag *clause = lfirst(cell);
 		List	   *candidate = NIL;
-		ListCell   *name;
-		bool		different;
 
 		for (int i = first; i < clause->end; i++)
 			candidate = collect_yield_pattern_names(&query->patterns[i], candidate, true);
-		different = list_length(incoming) != list_length(candidate);
-		foreach(name, candidate)
-			if (!binding_name_in_list(lfirst(name), incoming))
-				different = true;
-		if (different)
+		if (different_headings(incoming, candidate))
 			flag_unique_feature(parser, "GA04", clause->start);
 		for (int i = first; i < clause->end; i++)
 			incoming = collect_yield_pattern_names(&query->patterns[i], incoming, true);
@@ -5924,6 +5975,7 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 		first = clause->end;
 	}
 	list_free(incoming);
+	flag_exists_headings(parser, query);
 }
 
 static void rename_yield_predicate(GqlPredicate *predicate, const char *old_name, const char *new_name);
@@ -6214,6 +6266,8 @@ parse_match(GqlParser *parser, GqlQuery *query, int *written_edges)
 	const char *start = parser->start;
 	int			first_index = query->npatterns;
 
+	if (parser->flags && first_index == 0)
+		parser->flag_scope.first_match_start = start;
 	parser->last_match_has_yield = false;
 	expect_keyword(parser, "MATCH");
 	parse_graph_pattern(parser, query, written_edges, start);
@@ -6592,6 +6646,25 @@ next_statements:
 	match = parse_exists_next(parser, match, outer_let, ambient_scope);
 	expr->exists_match = match;
 done:
+	/* §24.3 checks the written GPBT before §19.4 SR2 introduces
+	 * an implicit MATCH. Predicate input needs its own SR25 projection.
+	 * Keep the child's declarations separate from the root sequence. */
+	if (parser->flags && start.match_flag_query && outer_scope.query == start.match_flag_query &&
+		!outer_scope.clause && !terminal_order && !start.inside_aggregate &&
+		outer_let == NIL && !outer_for && parser->flag_scope.query == match &&
+		parser->flag_scope.first_match_start && match->nmatch_clauses == 0 &&
+		!match->exists_graph_pattern &&
+		match->npatterns + 2 * match->written_edges <= GQL_FIXED_PACKED_WIDTH_THRESHOLD &&
+		fixed_match_headings(match))
+	{
+		GqlExistsHeadingFlag *child = palloc0(sizeof(GqlExistsHeadingFlag));
+
+		child->start = parser->flag_scope.first_match_start;
+		child->parent_end = outer_scope.query->npatterns;
+		for (int i = 0; i < match->npatterns; i++)
+			child->candidate = collect_yield_pattern_names(&match->patterns[i], child->candidate, true);
+		parser->flag_exists_headings = lappend(parser->flag_exists_headings, child);
+	}
 	if (match->quantified || gql_has_path_selection(match))
 		check_legacy_filter_limit(parser, first_filter);
 	flag_group_aggregates(parser);
@@ -8066,7 +8139,10 @@ start_sequence:
 			parser->match_flag_query = NULL;
 		parse_match(parser, query, &written_edges);
 		if (close_opt != '\0')
+		{
+			parser->flag_scope.first_match_start = NULL;
 			expect_token(parser, close_opt);
+		}
 		if (pages && query->input_page.next != NULL && starts_call_statement(parser))
 			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED,
 						"successive GQL paging stages after MATCH require fixed, non-selective reads");
@@ -17267,7 +17343,7 @@ parse_query(const char *source, List **flags, Jsonb *json_parameters, HTAB *boun
 		query->program_input = root->types;
 	next_token(&parser);
 	if (flags != NULL && (keyword(&parser, "MATCH") || keyword(&parser, "OPTIONAL") ||
-						  starts_page_clause(&parser)))
+						  keyword(&parser, "RETURN") || starts_page_clause(&parser)))
 		parser.match_flag_query = query;
 	while (starts_session_command(&parser))
 	{

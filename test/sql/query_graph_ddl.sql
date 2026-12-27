@@ -3967,6 +3967,38 @@ BEGIN
     PERFORM gql.execute_ddl('DROP GRAPH float_props');
     PERFORM gql.execute_ddl('DROP GRAPH float_source');
 END $$;
+
+-- Each generated arm below has one direct child with a heading
+-- different from its parent's. Count only the template's own MATCH,
+-- even when its WHERE contains another EXISTS. Accumulate character
+-- lengths in one pass instead of searching from the start for each arm.
+CREATE FUNCTION pg_temp.check_child_match_flags(q text, children integer, quoted integer DEFAULT 0,
+                                               marker text DEFAULT 'WHEN EXISTS { MATCH ')
+RETURNS boolean LANGUAGE sql AS $$
+    WITH arms AS (
+        SELECT sum(length(piece)+length(marker)) OVER (ORDER BY i)-length('MATCH ')+1 AS pos,
+               i, count(*) OVER () AS parts
+        FROM string_to_table(q,marker) WITH ORDINALITY t(piece,i)
+    ), names AS (
+        -- The quoted-variable templates use simple double quotes.
+        -- A quoted AS alias declaration is not a variable reference.
+        SELECT sum(length(piece)+1) OVER (ORDER BY i) AS pos,
+               i, count(*) OVER () AS parts, right(piece,4)=' AS ' AS alias
+        FROM string_to_table(q,'"') WITH ORDINALITY t(piece,i)
+        WHERE quoted>0
+    ), expected(id,pos) AS (
+        SELECT 'GA04',1
+        UNION ALL SELECT 'GA04',pos FROM arms WHERE i<parts
+        UNION ALL SELECT 'PGGQL_DELIMITED_VARIABLE',pos FROM names WHERE i<parts AND i%2=1 AND NOT alias
+    )
+    SELECT starts_with(q,'MATCH ') AND count(*) FILTER (WHERE id='GA04')=children+1
+        AND count(*) FILTER (WHERE id='PGGQL_DELIMITED_VARIABLE')=quoted
+        AND array_agg(id||'@'||pos ORDER BY pos,id)=
+            ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                  ORDER BY character_position,feature_id)
+    FROM expected
+$$;
+
 BEGIN;
 SET LOCAL pg_gql.typed_open_graphs TO off;
 DO $$
@@ -4433,7 +4465,7 @@ BEGIN
                    string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN '/ 1' ELSE '+ 0' END, ' ' ORDER BY bit)
             FROM generate_series(0, 9) bit
         ) ops(lhs, rhs);
-        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+        ASSERT pg_temp.check_child_match_flags(statement,513)
             AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)), shape.body;
         FOREACH divisor IN ARRAY shape.divisors LOOP
             BEGIN
@@ -4451,7 +4483,7 @@ BEGIN
                    format(probe, format(average, 'b', 'Absent', 'b.tiny * 1', avg_suffix, 'y'), 4), 260) ||
             format(probe, format(average, 'q', 'Reading', 'q.tiny * (2 - 1)', avg_suffix, 'v'), 8) ||
             'ELSE 0 END AS total';
-        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+        ASSERT pg_temp.check_child_match_flags(statement,521)
             AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
             'the first AVG plan must not impose its quotient scale on a later product';
     END LOOP;
@@ -5470,7 +5502,8 @@ BEGIN
         SELECT string_agg(format('EXISTS { RETURN w1_1.metric + %s AS p }', i), ' AND ' ORDER BY i)
         INTO probes FROM generate_series(1, 520) i;
         statement := prefix || probes || ' AS witness' || suffix;
-        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(statement)
+                     ORDER BY character_position) = ARRAY['GA04@1','GA04@'||strpos(statement,'MATCH (w2_1:')]
             AND (SELECT ARRAY(SELECT hit FROM gql.request(statement) AS q(hit boolean))) = ARRAY[true],
             'outlined probes can inherit a binding across multiple wide scopes';
         BEGIN
@@ -6222,11 +6255,16 @@ BEGIN
             RETURN DISTINCT * ORDER BY "local item", `local item` DESC
         } AS hit
     $gql$;
-    ASSERT (SELECT count(*) = 6
-                AND count(*) FILTER (WHERE feature_id = 'PGGQL_DELIMITED_VARIABLE') = 5
-                AND count(*) FILTER (WHERE feature_id = 'GA04'
-                                     AND character_position = strpos(statement, 'MATCH')) = 1
-            FROM gql.flag(statement)), 'quoted and backtick nested star sort references are variables';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(statement)
+                 ORDER BY character_position) = ARRAY[
+        'GA04@'||strpos(statement,'MATCH'),
+        'PGGQL_DELIMITED_VARIABLE@'||strpos(statement,'"outer item"'),
+        'GA04@'||strpos(statement,'MATCH ("outer item"),'),
+        'PGGQL_DELIMITED_VARIABLE@'||strpos(statement,'"outer item"),'),
+        'PGGQL_DELIMITED_VARIABLE@'||strpos(statement,'"local\u0020item"'),
+        'PGGQL_DELIMITED_VARIABLE@'||strpos(statement,'"local item"'),
+        'PGGQL_DELIMITED_VARIABLE@'||strpos(statement,'`local item`')],
+        'quoted and backtick nested star sort references are variables';
     ASSERT (SELECT hit FROM gql.request(statement) AS q(hit boolean)),
         'a decoded local name sorts a correlated DISTINCT star result';
     statement := $gql$
@@ -6287,11 +6325,15 @@ BEGIN
                  MATCH ("outer item"), (m) RETURN DISTINCT * ORDER BY "outer item"
              }), ("outer item") RETURN TRUE AS hit$gql$
     ] LOOP
-        ASSERT (SELECT count(*) FILTER (WHERE feature_id = 'PGGQL_DELIMITED_VARIABLE') = 2
-                    AND count(*) FILTER (WHERE feature_id = 'GQ14' AND
-                        character_position = strpos(statement, 'ORDER BY "outer item"') + length('ORDER BY ')) = 1
-                    AND count(*) FILTER (WHERE feature_id = 'GA04' AND character_position = 1) = 1
-                    AND count(*) = 4 FROM gql.flag(statement)),
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(statement)
+                     ORDER BY character_position,feature_id) =
+            ARRAY['GA04@1','PGGQL_DELIMITED_VARIABLE@'||strpos(statement,'"outer item"')] ||
+            CASE WHEN starts_with(statement,'MATCH ("') THEN
+                ARRAY['GA04@'||strpos(statement,'MATCH ("outer item"),'),
+                      'PGGQL_DELIMITED_VARIABLE@'||strpos(statement,'"outer item"),'),
+                      'GQ14@'||(strpos(statement,'ORDER BY "outer item"')+length('ORDER BY '))]
+            ELSE ARRAY['GQ14@'||(strpos(statement,'ORDER BY "outer item"')+length('ORDER BY ')),
+                       'PGGQL_DELIMITED_VARIABLE@'||strpos(statement,'"outer item") RETURN TRUE')] END,
             'an inherited name, including a later declaration in the same pattern, is not a star output';
         BEGIN
             PERFORM FROM gql.request(statement) AS q(hit boolean);
@@ -6305,12 +6347,19 @@ BEGIN
     } AS hit';
     ASSERT (SELECT hit FROM gql.request(statement) AS q(hit boolean)),
         'a hidden scalar key can read an inherited binding excluded by star';
-    ASSERT ARRAY(SELECT feature_id FROM gql.flag(statement) ORDER BY feature_id)
-        = ARRAY['GA04', 'GA07', 'GQ14', 'GQ16'], 'an inherited sort reference is discarded even when re-declared';
-    ASSERT ARRAY(SELECT feature_id FROM gql.flag(replace(statement, 'n.metric', '(n.metric)')) ORDER BY feature_id)
-        = ARRAY['GA04', 'GA07', 'GQ14'], 'a nested expression does not require the simple pre-projection feature';
-    ASSERT ARRAY(SELECT feature_id FROM gql.flag(replace(statement, 'n.metric', 'm.metric')) ORDER BY feature_id)
-        = ARRAY['GA04', 'GQ14'],
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(statement)
+                 ORDER BY character_position,feature_id) = ARRAY[
+        'GA04@1','GA04@'||strpos(statement,'MATCH (n),'),'GA07@'||strpos(statement,'n.metric'),
+        'GQ14@'||strpos(statement,'n.metric'),'GQ16@'||strpos(statement,'n.metric')],
+        'an inherited sort reference is discarded even when re-declared';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(replace(statement,'n.metric','(n.metric)'))
+                 ORDER BY character_position,feature_id) = ARRAY[
+        'GA04@1','GA04@'||strpos(statement,'MATCH (n),'),'GQ14@'||strpos(statement,'n.metric'),
+        'GA07@'||(strpos(statement,'n.metric')+1)],
+        'a nested expression does not require the simple pre-projection feature';
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(replace(statement,'n.metric','m.metric'))
+                 ORDER BY character_position,feature_id) = ARRAY[
+        'GA04@1','GA04@'||strpos(statement,'MATCH (n),'),'GQ14@'||strpos(statement,'n.metric')],
         'a local binding remains visible as a projected star column';
     BEGIN
         PERFORM FROM gql.request('MATCH (n:Absent)-[e]->()
@@ -6678,7 +6727,7 @@ BEGIN
         EXCEPTION WHEN division_by_zero THEN NULL;
         END;
         statement := prefix || format(varied, 41) || format(varied, 42) || 'ELSE FALSE END AS hit';
-        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+        ASSERT pg_temp.check_child_match_flags(statement,2)
             AND (SELECT hit FROM gql.request(statement) AS q(hit boolean))
             AND (SELECT NOT hit FROM gql.request(replace(statement, 'Val: 42', 'Val: 43')) AS q(hit boolean)),
             'a wide nested projection does not prevent the ancestor from using each occurrence''s map value';
@@ -6839,7 +6888,7 @@ BEGIN
         bad constant text := 'EXISTS { RETURN 1/0 AS bad }) END';
     BEGIN
         statement := prefix || guard || args || 'TRUE) END,FALSE) AS hit';
-        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+        ASSERT pg_temp.check_child_match_flags(statement,520,0,'NULLIF(EXISTS { MATCH ')
             AND (SELECT ARRAY(SELECT hit FROM gql.request(statement) AS q(hit boolean))) = ARRAY[true],
             'a mixed NULLIF retains the original first operand when unequal';
         ASSERT (SELECT ARRAY(SELECT hit FROM gql.request(replace(statement, 'END,FALSE)', 'END,TRUE)'))
@@ -7041,10 +7090,7 @@ BEGIN
             CASE WHEN i % 2 = 0 THEN 'q' || i ELSE '"local ' || i || '"' END), '' ORDER BY i) ||
         'ELSE 8 END AS total'
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT (SELECT count(*) = 781
-                AND count(*) FILTER (WHERE feature_id = 'PGGQL_DELIMITED_VARIABLE') = 780
-                AND count(*) FILTER (WHERE feature_id = 'GA04'
-                                     AND character_position = strpos(statement, 'MATCH')) = 1 FROM gql.flag(statement))
+    ASSERT pg_temp.check_child_match_flags(statement,520,780)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'local names with matching declarations and uses share a plan with projected sort keys';
     BEGIN
@@ -7072,7 +7118,7 @@ BEGIN
             format('WHEN EXISTS { %s } AND n.Val = 42 THEN 8 ELSE 0 END AS total',
                 format(map_body, $gql$"V\u0061l"$gql$, 42, 'zero', 'cost'))
         INTO statement FROM generate_series(1, 520) i;
-        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+        ASSERT pg_temp.check_child_match_flags(statement,CASE WHEN starts_with(map_body,'MATCH ') THEN 521 ELSE 0 END)
             AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
             'a fixed plan uses each reached key and value by node or edge position';
         ASSERT (SELECT total = 0 FROM gql.request(replace(statement, 'cost: 0', 'explicit_null: 0'))
@@ -7084,10 +7130,7 @@ BEGIN
         'WHEN EXISTS { MATCH (lastNode:Reading) WHERE lastNode.Val = 42 RETURN lastNode } ' ||
         'AND n.Val = 42 THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT (SELECT count(*) = 1561
-                AND count(*) FILTER (WHERE feature_id = 'PGGQL_DELIMITED_VARIABLE') = 1560
-                AND count(*) FILTER (WHERE feature_id = 'GA04'
-                                     AND character_position = strpos(statement, 'MATCH')) = 1 FROM gql.flag(statement))
+    ASSERT pg_temp.check_child_match_flags(statement,521,1560)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'a bare projection name is not observable in an unsorted EXISTS';
     SELECT 'MATCH (n:Reading) RETURN CASE ' ||
@@ -7097,10 +7140,7 @@ BEGIN
         'WHEN EXISTS { MATCH ("last node":Reading) WHERE "last node".Val = 42 ' ||
         'RETURN "last node", 1 AS rank ORDER BY "last node", rank } AND n.Val = 42 THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT (SELECT count(*) = 2605
-                AND count(*) FILTER (WHERE feature_id = 'PGGQL_DELIMITED_VARIABLE') = 2604
-                AND count(*) FILTER (WHERE feature_id = 'GA04'
-                                     AND character_position = strpos(statement, 'MATCH')) = 1 FROM gql.flag(statement))
+    ASSERT pg_temp.check_child_match_flags(statement,521,2604)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'implicit and explicit sort names continue to target their projected values';
     BEGIN
@@ -7115,7 +7155,7 @@ BEGIN
         $gql$WHEN EXISTS { MATCH (q:Reading) WHERE q."V\u0061l" = 42 RETURN q }
              AND n.Val = 42 THEN 8 ELSE 0 END AS total$gql$
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,521)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'each shared lookup uses its own decoded property key';
     SELECT 'MATCH (n:Reading) WHERE n.Val = 42 RETURN CASE ' ||
@@ -7142,7 +7182,7 @@ BEGIN
         $gql$RETURN 1/COALESCE(q.explicit_null, q."V\u0061l", 0) AS val } $gql$ ||
         'AND n.Val = 42 THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,521)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'equal representative keys can vary independently inside a computed projection';
     ASSERT (SELECT total = 8 FROM gql.request(replace(statement, 'ELSE 0 END AS total',
@@ -7166,7 +7206,7 @@ BEGIN
         $gql$WHERE q.Val = COALESCE(q.explicit_null, q."V\u0061l") + 0 RETURN q } $gql$ ||
         'AND n.Val = 42 THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,521)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'a computed WHERE uses independent keys on both sides of the comparison';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, $gql$q."V\u0061l"$gql$, 'q.zero'))
@@ -7178,10 +7218,7 @@ BEGIN
         'WHEN EXISTS { MATCH ("parent"), ("last node":Reading), (m:Reading) WHERE "last node".Val = 42 ' ||
         'RETURN DISTINCT * ORDER BY "last node" } AND "parent".Val = 42 THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT (SELECT count(*) = 1047
-                AND count(*) FILTER (WHERE feature_id = 'PGGQL_DELIMITED_VARIABLE') = 1046
-                AND count(*) FILTER (WHERE feature_id = 'GA04'
-                                     AND character_position = strpos(statement, 'MATCH')) = 1 FROM gql.flag(statement))
+    ASSERT pg_temp.check_child_match_flags(statement,521,1046)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'star ordering follows the local binding even when its output position changes';
     SELECT 'MATCH (n:Reading) RETURN CASE ' ||
@@ -7203,7 +7240,7 @@ BEGIN
         'WHEN EXISTS { MATCH (q:Reading) WHERE EXISTS { MATCH (q)-[:LINK]->(r) ' ||
         'WHERE q.Val = 42 RETURN r.Val AS val } RETURN q.Val AS val } AND n.Val = 42 THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,521)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'a nested procedure can share local names and a correlated reference';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, 'WHERE q.Val = 42', 'WHERE r.Val = 42'))
@@ -7215,7 +7252,7 @@ BEGIN
         'WHEN EXISTS { MATCH (q:Reading) WHERE EXISTS { MATCH (r:Reading) ' ||
         $gql$WHERE n."V\u0061l" + q.zero = 42 RETURN r } RETURN q } THEN 8 ELSE 0 END AS total$gql$
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,521)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'outer and enclosing probe bindings each use the reached property key';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, $gql$n."V\u0061l"$gql$, 'n.zero'))
@@ -7232,7 +7269,7 @@ BEGIN
              FROM generate_series(0, 5) bit)), '' ORDER BY i) ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE q.Val + 1 - 1 + 1 - 1 + 1 - 1 = 42 RETURN q } THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,521)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'fixed EXISTS shares matching additive structure with independent operators';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, '- 1 = 42', '+ 1 = 42'))
@@ -7243,7 +7280,7 @@ BEGIN
              FROM generate_series(0, 5) bit)), '' ORDER BY i) ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE q.Val * 2 / 2 * 2 / 2 * 2 / 2 = 42 RETURN q } THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,521)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'fixed EXISTS shares matching multiplicative structure with independent operators';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, '/ 2 = 42', '* 2 = 42'))
@@ -7254,7 +7291,7 @@ BEGIN
              FROM generate_series(0, 5) bit)), '' ORDER BY i) ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE COALESCE(NULL, 42 * 2 / 2 * 2 / 2 * 2 / 2) = 42 RETURN q } THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,521)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'fixed EXISTS shares matching operators across scale-bearing alternatives';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, '/ 2) = 42', '* 2) = 42'))
@@ -7266,7 +7303,7 @@ BEGIN
         'WHEN EXISTS { MATCH (q:Reading) WHERE q.Val + 2 * 3 + 0 + 0 + 0 + 0 = 48 RETURN q } THEN 8 ' ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE q.Val = 42 RETURN q } THEN 9 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 520) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,522)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'more than sixteen body shapes are reused in occurrence order without flattening precedence';
     ASSERT (SELECT total = 9 FROM gql.request(replace(statement, '+ 2 * 3', '* 2 + 3'))
@@ -7277,7 +7314,7 @@ BEGIN
              FROM generate_series(0, 9) bit)), '' ORDER BY i) ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE q.Val + 2 * 4 - 2 = 48 RETURN q } THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 513) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,514)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'an arithmetic filter program preserves precedence without a SQL plan for each shape';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, '+ 2 * 4 - 2', '* 2 + 4 - 2'))
@@ -7285,7 +7322,7 @@ BEGIN
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, 'q.Val', 'q.missing'))
         AS q(total numeric)), 'a missing property stays NULL through the filter program';
     statement := replace(statement, '* 1', '/ 1');
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,514)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'mixed addition and division share a plan across more than 512 distinct trees';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, 'q.Val + 2 * 4 - 2',
@@ -7308,7 +7345,7 @@ BEGIN
         ASSERT detail = 'Status: error: data exception - division by zero', detail;
     END;
     statement := replace(statement, ' = 48 RETURN q', ' + q.zero = 48 RETURN q');
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,514)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'a shared arithmetic prefix can precede an additional property term';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, 'q.Val + 2 * 4 - 2 + q.zero',
@@ -7324,7 +7361,7 @@ BEGIN
     END;
     statement := replace(replace(statement, 'q.Val ', 'q.Val * q.Val '),
         '= 48 RETURN q', '= 1770 RETURN q');
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,514)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'the first multiplicative term can use multiple properties of the same binding';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, 'q.Val * q.Val + 2 * 4 - 2 + q.zero',
@@ -7352,10 +7389,7 @@ BEGIN
     statement := statement ||
         'WHEN EXISTS { MATCH (:Reading)-[:LINK]->(q) WHERE n.Val / 2 * q.Val + 6 = 6 RETURN q } THEN 8 ' ||
         'WHEN EXISTS { MATCH (:Reading)-[:LINK]->(q) WHERE n.Val / 0 * q.missing = 6 RETURN q } THEN 9 ELSE 0 END AS total';
-    ASSERT (SELECT count(*) = 1540
-                AND count(*) FILTER (WHERE feature_id = 'PGGQL_DELIMITED_VARIABLE') = 1539
-                AND count(*) FILTER (WHERE feature_id = 'GA04'
-                                     AND character_position = strpos(statement, 'MATCH')) = 1 FROM gql.flag(statement))
+    ASSERT pg_temp.check_child_match_flags(statement,515,1539)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'renamed local and inherited references keep their input positions';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, 'n.Val / 2 * q.Val', 'n.Val / 2 * q.metric'))
@@ -7375,7 +7409,7 @@ BEGIN
         'WHEN EXISTS { MATCH (q:Reading) WHERE 3 / 2 * q.Val + 6 = 69 RETURN q } THEN 8 ' ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE 1 / 0 * q.missing = 69 RETURN q } THEN 9 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 513) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,515)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'arithmetic starting with exact integers can share a plan across distinct trees';
     statement := replace(statement, '3 / 2 * q.Val', '1 / 2 * q.Val');
@@ -7399,7 +7433,7 @@ BEGIN
              FROM generate_series(0, 9) bit)), '' ORDER BY i) ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE 1 / 1 + q.Val * 2 = 85 RETURN q } THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 513) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,514)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'a later additive term with a property can share across distinct trees';
     ASSERT (SELECT total = 8 FROM gql.request(replace(statement, '1 / 1 + q.Val * 2', 'q.Val * 2 + 1 / 1'))
@@ -7442,7 +7476,7 @@ BEGIN
              FROM generate_series(0, 9) bit)), '' ORDER BY i) ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE n.Val + (q.Val * (4 / 2)) = 126 RETURN q } THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 513) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,514)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'distinct parenthesized trees share while preserving operand grouping';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, 'q.Val * (4 / 2)', 'q.Val * (4 - 2 / 2)'))
@@ -7466,7 +7500,7 @@ BEGIN
         'WHEN EXISTS { MATCH (q:Reading) WHERE -1 / -1 + n.Val + (q.Val * - /* sign */ 2 * (-1)) = 127 RETURN q } THEN 8 ' ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE -1 / -0 + n.Val + (q.missing * -1) = 127 RETURN q } THEN 9 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 513) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,515)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'different parenthesized trees can share negative integer literals including separators';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, '-1 / -1 +', '-1 / 1 +'))
@@ -7478,7 +7512,7 @@ BEGIN
         'WHEN EXISTS { MATCH (q:Reading) WHERE 1 + n.Val + (q.Val * - /* sign */ (q.Val) + +1) = -1720 RETURN q } THEN 8 ' ||
         'WHEN EXISTS { MATCH (q:Reading) WHERE 1 / 0 + n.Val + (q.missing * -q.active) = -1720 RETURN q } THEN 9 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 513) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,515)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'distinct trees with unary signs share while reading their own property inputs';
     statement := replace(statement, '- /* sign */', '+ /* sign */');
@@ -7501,7 +7535,7 @@ BEGIN
         U&'WHEN EXISTS { MATCH (q:Reading) WHERE (q.Val * - /* wide */ 9_223_372_036_854_775_80\096F) = -387381625547900583978 RETURN q } ' ||
         'THEN 8 ELSE 0 END AS total'
     INTO statement FROM generate_series(1, 514) i;
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,515)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'wide exact integers share across distinct trees with different digit spellings';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, U&'775_80\096F', U&'775_80\096E'))
@@ -7516,7 +7550,7 @@ BEGIN
                string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN '/ 1' ELSE '+ 0' END, ' ' ORDER BY bit)
         FROM generate_series(0, 9) bit
     ) ops(lhs, rhs);
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,513)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'different arithmetic trees on both sides of a comparison can share a plan';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, 'q.Val * (8 / 2)', 'q.Val * (8 / 1)'))
@@ -7544,7 +7578,7 @@ BEGIN
                        string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN '/ 1' ELSE '+ 0' END, ' ' ORDER BY bit)
                 FROM generate_series(0, 9) bit
             ) ops(lhs, rhs);
-            ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+            ASSERT pg_temp.check_child_match_flags(statement,513)
                 AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
                 'arithmetic comparisons in searched CASE share plans across distinct trees';
             IF shape.projected THEN
@@ -7619,7 +7653,7 @@ BEGIN
                 SELECT string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN '+ 0' ELSE '/ 1' END, ' ' ORDER BY bit) AS text
                 FROM generate_series(0, 9) bit
             ) ops;
-            ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+            ASSERT pg_temp.check_child_match_flags(statement,513)
                 AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
                 'conditional operands and per-row RETURN projections share arithmetic trees';
             IF shape.raises THEN
@@ -8301,7 +8335,7 @@ BEGIN
                string_agg(CASE WHEN (i & (1 << bit)) = 0 THEN '/ 1' ELSE '+ 0' END, ' ' ORDER BY bit)
         FROM generate_series(0, 9) bit
     ) ops(lhs, rhs);
-    ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(statement)) = ARRAY['GA04@1']
+    ASSERT pg_temp.check_child_match_flags(statement,513)
         AND (SELECT total = 8 FROM gql.request(statement) AS q(total numeric)),
         'different arithmetic trees in node and edge maps can share a plan';
     ASSERT (SELECT total = 0 FROM gql.request(replace(statement, 'q.Val / (2 - 1)', 'q.Val / (3 - 1)'))
@@ -8660,6 +8694,7 @@ BEGIN
     PERFORM gql.execute_ddl('DROP GRAPH typed_open DROP GRAPH legacy_closed DROP GRAPH legacy_sql');
     REVOKE USAGE ON SCHEMA gql FROM gql_typed_reader;
 END $$;
+DROP FUNCTION pg_temp.check_child_match_flags(text,integer,integer,text);
 DO $$
 DECLARE
     g constant text := 'orientation_graph';

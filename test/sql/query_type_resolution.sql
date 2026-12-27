@@ -1502,8 +1502,10 @@ BEGIN
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[1],q;
         ASSERT (SELECT v FROM gql.request(q) t(v boolean)), q;
         q := 'MATCH (n:X) RETURN EXISTS { MATCH (:X) WHERE '||expression||' RETURN TRUE AS r } AS v';
-        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = ARRAY['GA04']||choice.flags,q;
-        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[1],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id) =
+            ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (:X)')] ||
+            ARRAY(SELECT f||'@'||strpos(q,'CASE') FROM unnest(choice.flags) f),q;
         ASSERT (SELECT v FROM gql.request(q) t(v boolean)), q;
     END LOOP;
     FOREACH q IN ARRAY ARRAY[
@@ -1512,7 +1514,10 @@ BEGIN
         'MATCH (n:X) RETURN CASE WHEN COALESCE(n.m,n.s) THEN TRUE ELSE FALSE END AS v',
         'MATCH (n:X) RETURN EXISTS { MATCH (:X) WHERE COALESCE(n.m,n.s) RETURN TRUE AS r } AS v'
     ] LOOP
-        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position,feature_id) =
+            CASE WHEN starts_with(q,'MATCH (n:X) RETURN EXISTS')
+                 THEN ARRAY['GA04@1','GA04@'||strpos(q,'MATCH (:X)')] ELSE ARRAY['GA04@1'] END,q;
         BEGIN
             PERFORM FROM gql.request(q) t(v boolean);
             RAISE EXCEPTION 'accepted a dynamic string as a Boolean operand in %',q;
@@ -2335,6 +2340,18 @@ END $structured_comparison_warnings$;
 \set VERBOSITY default
 SET LOCAL client_min_messages = error;
 ROLLBACK;
+
+-- Each MATCH in the shared arithmetic probes below introduces
+-- a named heading from unit input. Check positions even when a shared
+-- plan is used for hundreds of occurrences of the same child.
+CREATE FUNCTION pg_temp.numeric_match_flags(q text, n integer) RETURNS text[]
+LANGUAGE sql IMMUTABLE STRICT AS $flags$
+    SELECT ARRAY(
+        SELECT 'GA04@'||(1+sum(length(part)) OVER (ORDER BY i)+(i-1)*length('MATCH '))
+        FROM string_to_table(q,'MATCH ') WITH ORDINALITY AS t(part,i)
+        WHERE i<=n ORDER BY i
+    )
+$flags$;
 
 -- §20.21 SR 1–3, GR 1, 3, 5–6 and §4.14.4. Only open inputs
 -- require candidate selection. An integral arithmetic result still has
@@ -3829,7 +3846,7 @@ BEGIN
                     CASE WHEN prefix='' THEN '' ELSE ' ELSE 0 END' END||') IS NULL RETURN n } AS hit'
             ] LOOP
                 ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=
-                    CASE WHEN starts_with(q,'MATCH ') THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,left(q,80);
+                    ARRAY['GA04@'||strpos(q,'MATCH (n:Numbers)')],left(q,80);
                 BEGIN
                     BEGIN
                         PERFORM FROM gql.request(q,args) AS t(hit boolean);
@@ -3983,6 +4000,18 @@ BEGIN
     END LOOP;
 END $leaf_candidates$;
 
+-- The mixed choices in these fixtures are the final n CASE or COALESCE
+-- sites of the expression. A replay wrapper can add a preceding CASE.
+CREATE FUNCTION pg_temp.choice_input_flags(q text, n integer) RETURNS text[]
+LANGUAGE sql IMMUTABLE STRICT AS $flags$
+    SELECT CASE WHEN strpos(q,'MATCH (n:Numbers)')>0
+                THEN ARRAY['GA04@'||strpos(q,'MATCH (n:Numbers)')] ELSE ARRAY[]::text[] END ||
+        ARRAY(SELECT id||'@'||regexp_instr(q,'CASE |COALESCE[(]',1,i)
+              FROM generate_series(regexp_count(q,'CASE |COALESCE[(]')-n+1,
+                                   regexp_count(q,'CASE |COALESCE[(]')) i
+              CROSS JOIN (VALUES ('GV65'),('GV67')) flags(id) ORDER BY i,id)
+$flags$;
+
 -- §4.14.4.2–3. Apply the strict family test to the selected result,
 -- including separate character and numeric operands of LEFT/RIGHT.
 -- A disjoint conditional still fails before any branch is evaluated.
@@ -4032,12 +4061,9 @@ BEGIN
             prefix||replay||item.expr||' END AS v',
             'RETURN EXISTS { MATCH (n:Numbers) WHERE '||item.expr||' RETURN n } AS v'
         ] LOOP
-            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) =
-                CASE WHEN starts_with(q,'MATCH ') THEN ARRAY['GA04'] ELSE ARRAY[]::text[] END||
-                array_fill('GV65'::text,ARRAY[item.unions]) ||
-                array_fill('GV67'::text,ARRAY[item.unions]),right(q,140);
-            ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=
-                CASE WHEN starts_with(q,'MATCH ') THEN ARRAY[1] ELSE ARRAY[]::integer[] END,q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id)=
+                pg_temp.choice_input_flags(q,item.unions),right(q,140);
             BEGIN
                 ASSERT (SELECT v FROM gql.request(q) t(v boolean)),right(q,140);
                 ASSERT item.err IS NULL,right(q,140);
@@ -4098,12 +4124,9 @@ BEGIN
             prefix||replay||item.expr||' END AS v',
             'RETURN EXISTS { MATCH (n:Numbers) WHERE '||item.expr||' RETURN n } AS v'
         ] LOOP
-            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) =
-                CASE WHEN starts_with(q,'MATCH ') THEN ARRAY['GA04'] ELSE ARRAY[]::text[] END||
-                array_fill('GV65'::text,ARRAY[item.unions]) ||
-                array_fill('GV67'::text,ARRAY[item.unions]),right(q,120);
-            ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=
-                CASE WHEN starts_with(q,'MATCH ') THEN ARRAY[1] ELSE ARRAY[]::integer[] END,q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id)=
+                pg_temp.choice_input_flags(q,item.unions),right(q,120);
             BEGIN
                 ASSERT (SELECT v FROM gql.request(q) t(v boolean)),right(q,120);
                 ASSERT item.err IS NULL,right(q,120);
@@ -4301,12 +4324,9 @@ BEGIN
             'RETURN '||pred||' AS v',
             'RETURN CASE '||repeat('WHEN FALSE THEN FALSE ',520)||'ELSE '||pred||' END AS v'
         ] LOOP
-            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) =
-                CASE WHEN starts_with(q,'MATCH ') THEN ARRAY['GA04'] ELSE ARRAY[]::text[] END||
-                array_fill('GV65'::text,ARRAY[item.unions]) ||
-                array_fill('GV67'::text,ARRAY[item.unions]),right(q,180);
-            ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=
-                CASE WHEN starts_with(q,'MATCH ') THEN ARRAY[1] ELSE ARRAY[]::integer[] END,q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position,feature_id)=
+                pg_temp.choice_input_flags(q,item.unions),right(q,180);
             BEGIN
                 ASSERT (SELECT v FROM gql.request(q) t(v bool)),right(q,180);
                 ASSERT item.err IS NULL,right(q,180);
@@ -6377,7 +6397,8 @@ BEGIN
     FOREACH count_terms IN ARRAY ARRAY[16,17] LOOP
         q := prefix||'WHEN EXISTS { MATCH (n:Numbers) WHERE '||
             item||repeat('*'||item,count_terms-1)||'=1 RETURN n } THEN 1 ELSE 0 END AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),count_terms;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position)=
+            pg_temp.numeric_match_flags(q,521),count_terms;
         SELECT v INTO STRICT got FROM gql.request(q) z(v numeric);
         ASSERT got=1,count_terms;
     END LOOP;
@@ -6411,8 +6432,8 @@ BEGIN
             'RETURN '||pred||' AS v',
             'RETURN CASE '||repeat(valid,520)||'WHEN '||pred||' THEN TRUE ELSE FALSE END AS v'
         ] LOOP
-            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=
-                CASE WHEN starts_with(q,'MATCH ') THEN ARRAY['GA04@1'] ELSE ARRAY[]::text[] END,right(q,130);
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position)=
+                pg_temp.numeric_match_flags(q,CASE WHEN starts_with(q,'RETURN CASE ') THEN 521 ELSE 1 END),right(q,130);
             BEGIN
                 SELECT v INTO STRICT got FROM gql.request(q) t(v boolean);
                 ASSERT item.state IS NULL AND got,right(q,130);
@@ -6470,7 +6491,8 @@ BEGIN
         '-n.x=0','-(+n.y)=0','-n.lo<0','+n.f=1'] LOOP
         q := 'RETURN CASE '||repeat(valid,520)||'WHEN EXISTS { MATCH (n:Numbers) WHERE '||
             expr||' RETURN n } THEN 1 ELSE 0 END AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),expr;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position)=
+            pg_temp.numeric_match_flags(q,521),expr;
         BEGIN
             SELECT v INTO STRICT got FROM gql.request(q) t(v numeric);
             ASSERT right(expr,2)<>'=0' AND got=1,expr;
@@ -6764,12 +6786,14 @@ BEGIN
         'WHEN NOT EXISTS { MATCH (a:X) WHERE (a.%s %s %s)*8=%s RETURN a } THEN %s ',
         prop,op,b,(8*CASE op WHEN '+' THEN a+2 WHEN '-' THEN a-2 WHEN '*' THEN a*2 ELSE a/2 END)::int,
         k+1),'' ORDER BY k)||'ELSE 0 END AS answer' INTO q FROM ops;
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position)=
+        pg_temp.numeric_match_flags(q,528),left(q,100);
     SELECT answer INTO STRICT reply FROM gql.request(q,args) t(answer numeric);
     ASSERT reply=0,format('wrong operation at occurrence %s',reply);
     -- Only the last occurrence fails. No earlier result may replace it.
     q := replace(q,'(a.f / $two)*8=4 RETURN a } THEN 528 ','(a.f / $zero)*8=0 RETURN a } THEN 528 ');
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position)=
+        pg_temp.numeric_match_flags(q,528),right(q,100);
     BEGIN
         PERFORM FROM gql.request(q,args) t(answer numeric);
         RAISE EXCEPTION 'missed a shared zero divisor';
@@ -6814,7 +6838,8 @@ BEGIN
         tail := 'WHEN NOT EXISTS { MATCH (a:X) WHERE ('||op||')=0 RETURN a } THEN 3 ELSE 0 END AS v';
         FOREACH prefix IN ARRAY ARRAY['RETURN CASE ','RETURN CASE '||repeat(valid,520)] LOOP
             q := prefix||tail;
-            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),op;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position)=
+                pg_temp.numeric_match_flags(q,CASE WHEN prefix='RETURN CASE ' THEN 1 ELSE 521 END),op;
             BEGIN
                 PERFORM FROM gql.request(q,args) t(v numeric);
                 RAISE EXCEPTION 'missing exponent error in % at length %',op,length(q);
@@ -9541,7 +9566,9 @@ BEGIN
            'CASE 1 WHEN COUNT(*) THEN TRUE END','COUNT(*) IS NOT NULL',
            'EXISTS { MATCH (x:L) RETURN COUNT(*) AS c }'] LOOP
         q := 'RETURN '||term||' AS v';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=
+            CASE WHEN starts_with(term,'EXISTS ') THEN ARRAY['GA04@'||strpos(q,'MATCH (x:L)')]
+                 ELSE ARRAY[]::text[] END,q;
         ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
     END LOOP;
     FOREACH q IN ARRAY ARRAY[
