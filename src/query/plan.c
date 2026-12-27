@@ -6157,6 +6157,14 @@ expression_descriptor(const GqlScalarExpr *expr)
 			GqlValueType *column = primary->reference->kind == GQL_EXPR_PROPERTY ?
 				expression_descriptor(primary) : source_column_descriptor(primary->reference);
 
+			if (!column && primary->reference->unit_extremum &&
+				primary->reference->operand->kind == GQL_EXPR_COMPOUND)
+			{
+				const GqlScalarExpr *arg = primary->reference->operand->compound;
+
+				if (arg->kind == GQL_SCALAR_LITERAL && arg->value.comparison_null_type)
+					column = arg->value.comparison_null_type;
+			}
 			if (column && gql_is_numeric_family(column->family))
 				return column;
 		}
@@ -7544,7 +7552,13 @@ resolve_extremum_peer(GqlScalarExpr *arg, const GqlExpr *aggregate,
 			return;
 	}
 	else if (peer->kind != GQL_SCALAR_CAST || !peer->explicit_cast)
-		return;
+	{
+		/* A known numeric result supplies its own declaration. Do not
+		 * infer the operands of a dyadic expression from its result. */
+		if (!gql_is_numeric_family(type->family) ||
+			!comparison_declared_scalar(peer, NUMERIC_COMPARISON))
+			return;
+	}
 	if (type->family == GQL_TYPED_STRING)
 		literal->comparison_null_type = gql_type_variant(type, true);
 	else if ((type->family == GQL_TYPED_DEC || type->family == GQL_TYPED_FLOAT) &&
@@ -7554,6 +7568,28 @@ resolve_extremum_peer(GqlScalarExpr *arg, const GqlExpr *aggregate,
 
 		literal->comparison_null_type = gql_numeric_type(carrier, type->bounds, type->scale, true);
 	}
+}
+
+/* §20.21 SR 2. A sign shares its primary's type. Do not infer
+ * a primary type backwards through a dyadic operation. */
+static void
+resolve_signed_extremum_peer(GqlBindings *bindings, const GqlScalarExpr *sign,
+							 const GqlScalarExpr *peer)
+{
+	const GqlScalarExpr *ref = sign;
+	GqlScalarExpr *arg;
+	GqlValueType *type;
+
+	while (monadic_sign(ref) && comparison_inference_source(ref))
+		ref = ref->left;
+	if (ref == sign)
+		return;
+	arg = untyped_extremum_argument(ref);
+	if (!arg || !ref->reference->unit_extremum)
+		return;
+	type = comparison_context_type(bindings, peer);
+	if (type && gql_is_numeric_family(type->family))
+		resolve_extremum_peer(arg, ref->reference, peer, type);
 }
 
 /* §20.7 SR 2 expands each WHEN operand into a predicate against the
@@ -7795,8 +7831,7 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 	 * result arm or next to an unrelated EXISTS. */
 	if (is_choice(expr->left) || is_choice(expr->right) ||
 		expr->left->kind == GQL_SCALAR_NULLIF || expr->right->kind == GQL_SCALAR_NULLIF ||
-		(scalar_is_arithmetic(expr->left) && (right || scalar_is_arithmetic(expr->right))) ||
-		(left && scalar_is_arithmetic(expr->right)))
+		scalar_is_arithmetic(expr->left) || scalar_is_arithmetic(expr->right))
 		check_comparison_null_signs(expr->kind == GQL_SCALAR_NULLIF ? GQL_COMPARE_EQ : expr->comparison,
 									expr->left, expr->right, NULL);
 	literal = left ? left : right;
@@ -7807,6 +7842,11 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 		GqlScalarExpr *left_arg = untyped_extremum_argument(expr->left);
 		GqlScalarExpr *right_arg = untyped_extremum_argument(expr->right);
 
+		if (!left_arg && !right_arg)
+		{
+			resolve_signed_extremum_peer(bindings, expr->left, expr->right);
+			resolve_signed_extremum_peer(bindings, expr->right, expr->left);
+		}
 		if ((left_arg || right_arg) &&
 			(left_arg || left || untyped_nested_choice(expr->left)) &&
 			(right_arg || right || untyped_nested_choice(expr->right)))
@@ -15551,13 +15591,13 @@ check_comparison_null_signs(GqlComparison comparison, GqlScalarExpr *left, GqlSc
 	 * declaration anywhere in the two results defeats this proof. */
 	if (right)
 	{
-		if (!collect_untyped_null_inputs(right, &arithmetic))
+		if (!walk_untyped_null_inputs(right, &arithmetic, NULL_INPUTS_UNIT))
 			return;
 	}
 	else if (!comparison_null_literal(literal) || literal->comparison_null_type)
 		return;
-	if (collect_untyped_null_inputs(left, &arithmetic) && arithmetic)
-		check_contextless_arithmetic(arithmetic);
+	if (walk_untyped_null_inputs(left, &arithmetic, NULL_INPUTS_UNIT) && arithmetic)
+		check_arithmetic_family(arithmetic, GQL_DEFAULT_NULL_OID);
 }
 
 static void

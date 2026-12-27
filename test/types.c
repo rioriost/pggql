@@ -15774,13 +15774,17 @@ pg_gql_test_extremum_comparison(PG_FUNCTION_ARGS)
 	row = query->sites->return_row.record;
 	for (int side = 0; side < 2; side++)
 	{
-		const GqlScalarExpr *operand = side ? test->right : test->left;
+		GqlScalarExpr *operand = side ? test->right : test->left;
+		GqlScalarExpr *factor = operand;
 		const GqlExpr *aggregate;
 		const GqlExpr *input;
 		const GqlValueType *context;
 		const GqlValueType *arg;
 		const GqlValueType *result;
 
+		while (operand->left && !operand->right && !operand->arithmetic_steps &&
+			   (operand->kind == GQL_SCALAR_ADD || operand->kind == GQL_SCALAR_SUBTRACT))
+			operand = operand->left;
 		if (operand->kind != GQL_SCALAR_REFERENCE)
 			continue;
 		aggregate = operand->reference;
@@ -15800,6 +15804,12 @@ pg_gql_test_extremum_comparison(PG_FUNCTION_ARGS)
 		result = gql_projection_site_type(aggregate, row, true);
 		VERIFY(arg && arg->nullable && !gql_type_precedence(arg, context));
 		VERIFY(result && result->nullable && !gql_type_precedence(result, context));
+		for (; factor != operand; factor = factor->left)
+		{
+			const GqlValueType *signed_type = numeric_site_type(factor, expected, true);
+
+			VERIFY(!gql_type_precedence(signed_type, context));
+		}
 		checked++;
 	}
 	VERIFY(checked == 1);

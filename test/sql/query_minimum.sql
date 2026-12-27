@@ -7400,11 +7400,10 @@ BEGIN
             END LOOP;
         END LOOP;
         -- The first two comparisons have typed peers. Check their
-        -- argument sites separately below. A sign on an untyped NULL,
-        -- normalization or shared WHENs require separate analysis.
+        -- argument sites separately below. Normalization and shared
+        -- WHENs require separate analysis.
         FOR item IN SELECT * FROM (VALUES
             ('MIN(NULL)=1',NULL),('1=MAX(NULL)',NULL),('MIN(NULL) IS NORMALIZED',NULL),
-            ('-NULL=MAX(NULL)',NULL),
             ('CASE NULL WHEN = MIN(NULL) THEN TRUE WHEN 1 THEN TRUE ELSE FALSE END',false),
             ('CASE NULL WHEN 1 THEN TRUE WHEN = MAX(NULL) THEN TRUE ELSE FALSE END',false),
             ('CASE MAX(NULL) WHEN = (NULL) THEN TRUE WHEN 1e0 THEN TRUE ELSE FALSE END',false),
@@ -7440,14 +7439,22 @@ DECLARE
 BEGIN
     FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
             ('MATCH (:SliceEmpty) ',0),('OPTIONAL MATCH (:SliceEmpty) ',1)) AS f(prefix,rows) LOOP
-        FOREACH extreme IN ARRAY ARRAY['MIN(NULL)','MAX((NULL))','MIN((NULL))','MAX(NULL)'] LOOP
+        FOREACH extreme IN ARRAY ARRAY['MIN(NULL)','MAX((NULL))','MIN((NULL))','MAX(NULL)',
+                                       '-MIN(NULL)','+MAX((NULL))','+MIN((NULL))','-MAX(NULL)'] LOOP
             FOR peer IN SELECT * FROM (VALUES
+                ('MAX(1)','DECIMAL(131072,0)'),('MIN(1e0)','FLOAT64'),
+                ('1/2','DECIMAL(132072,1000)'),('1+2','DECIMAL(131072,0)'),('1e0*2','FLOAT64'),
+                ('CHAR_LENGTH(''x'')','INT32'),('COUNT(NULL)','INT64'),('SUM(1)','DECIMAL(131072,0)'),
+                ('-MAX(1)','DECIMAL(131072,0)'),('MIN(1/2)','DECIMAL(132072,1000)'),
+                ('NULLIF(1,1)','DECIMAL(131072,0)'),('COALESCE(1,2)','DECIMAL(131072,0)'),
+                ('CASE WHEN TRUE THEN 1 ELSE 2 END','DECIMAL(131072,0)'),
                 ('1','DECIMAL(131072,0)'),('1e0','FLOAT64'),('''abc''','STRING'),
                 ('-1','DECIMAL(131072,0)'),('+1e0','FLOAT64'),('1.50','DECIMAL(131074,2)'),
                 ('CAST(NULL AS INT)','INT32'),('CAST(NULL AS INT64)','INT64'),
                 ('CAST(NULL AS STRING)','STRING'),('CAST(NULL AS STRING(12))','STRING(12)'),
                 ('CAST(NULL AS DECIMAL(9,4))','DECIMAL(9,4)'),('CAST(1 AS FLOAT64)','FLOAT64')
             ) AS t(term,declared) LOOP
+                CONTINUE WHEN left(extreme,1) IN ('+','-') AND peer.declared LIKE 'STRING%';
                 FOREACH op IN ARRAY ARRAY['=','<>','<','>','<=','>='] LOOP
                     FOREACH lhs IN ARRAY ARRAY[false,true] LOOP
                         q := input.prefix||'RETURN '||CASE WHEN lhs THEN extreme||op||peer.term
@@ -7476,8 +7483,66 @@ BEGIN
             END LOOP;
         END LOOP;
     END LOOP;
-    ASSERT n=2304 AND ordinary=960;
+    ASSERT n=9024 AND ordinary=6720;
 END $extremum_typed_peers$;
+
+-- §§19.3, 20.9 SR 8 c), 20.21 SR 2–3 and 21.2 SR 67.
+-- Look for a concrete numeric type across both operands before
+-- rejecting the arithmetic. Bare extrema alone still compare as BOOL.
+DO $extremum_arithmetic_comparisons$
+DECLARE
+    input record;
+    item record;
+    peer record;
+    op text;
+    reverse_order boolean;
+    q text;
+    detail text;
+    rejected int := 0;
+    accepted int := 0;
+BEGIN
+    FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
+            ('MATCH (:SliceEmpty) ',0),('OPTIONAL MATCH (:SliceEmpty) ',1)) AS f(prefix,rows) LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('-MIN(NULL)',true,false),('+MAX((NULL))',true,false),
+            ('NULL+MIN(NULL)',true,false),('MAX(NULL)*MIN(NULL)',true,false),
+            ('MIN(NULL)+NULL',true,false),('MIN(NULLIF(NULL,1))/NULL',true,false),
+            ('-MIN(COALESCE(NULL,NULL))',true,false),('-NULL',true,false),
+            ('MIN(NULL)',false,false),('-MIN(NULLIF(1,1))',true,true),('MIN(NULL)+1',true,true)
+        ) AS terms(expr,arithmetic,typed) LOOP
+            FOR peer IN SELECT * FROM (VALUES
+                ('NULL',false,false),('MAX(NULL)',false,false),('-NULL',true,false),
+                ('1',false,true),('NULLIF(NULL,1)',false,false),('MAX(1)',false,true)
+            ) AS terms(expr,arithmetic,typed) LOOP
+                FOREACH op IN ARRAY ARRAY['=','<>','<','>','<=','>='] LOOP
+                    FOREACH reverse_order IN ARRAY ARRAY[false,true] LOOP
+                        q := input.prefix||'RETURN '||CASE WHEN reverse_order
+                            THEN peer.expr||' '||op||' '||item.expr
+                            ELSE item.expr||' '||op||' '||peer.expr END||' AS v';
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                            AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                        IF (item.arithmetic OR peer.arithmetic) AND NOT (item.typed OR peer.typed) THEN
+                            BEGIN
+                                PERFORM FROM gql.request(q) t(v boolean);
+                                RAISE EXCEPTION 'accepted comparison without numeric context in %',q;
+                            EXCEPTION WHEN SQLSTATE '42000' THEN
+                                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                                ASSERT SQLERRM='GQL arithmetic requires numeric operands'
+                                    AND detail='Status: error: syntax error or access rule violation',q;
+                            END;
+                            rejected := rejected+1;
+                        ELSE
+                            ASSERT (SELECT count(*)=input.rows AND count(v)=0
+                                    FROM gql.request(q) t(v boolean)),q;
+                            accepted := accepted+1;
+                        END IF;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT accepted=1584 AND rejected=1584;
+END $extremum_arithmetic_comparisons$;
 
 -- A typed argument already supplies its own domain. Even a second
 -- typed NULL cannot make the incompatible families comparable.
