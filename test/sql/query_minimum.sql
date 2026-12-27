@@ -5068,6 +5068,7 @@ DECLARE
     args gql.parameter[];
     prefix text;
     wanted int;
+    mode record;
     item record;
     q text;
     expected bytea;
@@ -5093,6 +5094,29 @@ BEGIN
                       ROW('c',gql.pack_null_parameter(carrier))::gql.parameter];
         FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
             wanted := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+            -- §§5.3.4, 22.11 and 22.12. Inspect the whole representative.
+            -- The two references have the same local ID but different owners.
+            FOR item IN SELECT * FROM (VALUES
+                ('$a','$a',a,a,true),('$a','$b',a,b,false),('$b','$a',b,a,false),
+                ('$a','$c',a,NULL,NULL),('$c','$b',NULL,b,NULL),('$c','$c',NULL,NULL,NULL)
+            ) AS t(x,y,lhs,rhs,eq) LOOP
+                FOR mode IN VALUES ('ALL ',wanted),('DISTINCT ',least(wanted,1)) LOOP
+                    q := prefix||'RETURN '||mode.column1||format(
+                        '%1$s AS x,%2$s AS y,CASE WHEN TRUE THEN %1$s ELSE %2$s END AS z,
+                         %1$s=%2$s AS eq,NULLIF(%1$s,%2$s) AS d',item.x,item.y);
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    EXECUTE format('SELECT count(*)=$3 AND count(*) FILTER (WHERE
+                        gql.property_scalar_send(x) IS NOT DISTINCT FROM $4 AND
+                        gql.property_scalar_send(y) IS NOT DISTINCT FROM $5 AND
+                        gql.property_scalar_send(z) IS NOT DISTINCT FROM $4 AND
+                        eq IS NOT DISTINCT FROM $6 AND
+                        gql.property_scalar_send(d) IS NOT DISTINCT FROM CASE WHEN $6 THEN NULL ELSE $4 END)=$3
+                        FROM gql.request($1,$2) t(x %1$s,y %1$s,z %1$s,eq boolean,d %1$s)',carrier)
+                        INTO STRICT matched USING q,args,mode.column2,
+                            gql.property_scalar_send(item.lhs),gql.property_scalar_send(item.rhs),item.eq;
+                    ASSERT matched,q;
+                END LOOP;
+            END LOOP;
             FOR item IN SELECT * FROM (VALUES
                 ('CASE WHEN TRUE THEN $a WHEN 1/0=1 THEN $b ELSE $b END',false,a),
                 ('CASE WHEN TRUE THEN $c WHEN TRUE THEN $a ELSE $b END',true,NULL),
@@ -5158,6 +5182,96 @@ BEGIN
     PERFORM gql.request('DROP GRAPH ref_choice_a DROP GRAPH ref_choice_b');
 END $bound_reference_choice$;
 DROP FUNCTION pg_temp.reference_null_sites(text,text,text,integer,gql.parameter[],text);
+
+-- §§5.3.4 D2, 20.7 GR 2 and 22.11–12. Compaction of repeated WHEN
+-- arms must compare the actual UTF-8 values of packed parameters.
+-- Check each surviving field independently of GQL equality.
+DO $packed_string_pairs$
+DECLARE
+    pair record;
+    args gql.parameter[];
+    depth integer;
+    prefix text;
+    mode record;
+    ordering text;
+    q text;
+    lhs bytea;
+    rhs bytea;
+    n integer;
+    matched boolean;
+BEGIN
+    FOR pair IN SELECT * FROM (VALUES
+        ('65cc81','c3a9','1.000','1',true),
+        ('610062','610063','9007199254740993.000','9007199254740992',false),
+        ('65cc810061','c3a90061','0.000','-0',true),
+        ('610062','61','-0.0100','-0.01',false),
+        (repeat('61',124)||'00',repeat('61',124)||'01','7.00','7',true),
+        (repeat('61',125)||'00',repeat('61',125)||'01','8.00','8',true),
+        ('','',NULL,'2',NULL),(NULL,'00','42.00',NULL,NULL),
+        ('00',NULL,'1','2',false),(NULL,NULL,NULL,NULL,NULL)
+    ) t(l,r,ex,ap,eq) LOOP
+        lhs := decode(pair.l,'hex');
+        rhs := decode(pair.r,'hex');
+        FOREACH depth IN ARRAY ARRAY[0,520] LOOP
+            args := ARRAY[
+                ROW('a',coalesce(gql.pack_property_scalar(lhs),gql.pack_null_parameter('text')))::gql.parameter,
+                ROW('b',coalesce(gql.pack_property_scalar(rhs),gql.pack_null_parameter('text')))::gql.parameter,
+                ROW('x',coalesce(gql.pack_exact_scalar(pair.ex::numeric),gql.pack_null_parameter('numeric',4)))::gql.parameter,
+                ROW('y',coalesce(gql.pack_property_scalar(pair.ap::float8),gql.pack_null_parameter('float8')))::gql.parameter];
+            IF depth>0 THEN
+                args := ARRAY[args[4],args[2],args[3],args[1]];
+            END IF;
+            FOREACH prefix IN ARRAY ARRAY['MATCH (:SliceRow) ','MATCH (:SliceEmpty) ','OPTIONAL MATCH (:SliceEmpty) '] LOOP
+                n := CASE prefix WHEN 'MATCH (:SliceRow) ' THEN 2 WHEN 'MATCH (:SliceEmpty) ' THEN 0 ELSE 1 END;
+                FOR mode IN VALUES ('ALL ',n),('DISTINCT ',least(n,1)) LOOP
+                    FOREACH ordering IN ARRAY ARRAY['',' ORDER BY ax,byx DESC,x',' ORDER BY x DESC,y,byx,ax DESC'] LOOP
+                        q := prefix||'RETURN '||mode.column1||'CASE '||repeat('WHEN FALSE THEN $b ',depth)||
+                             'WHEN TRUE THEN $a ELSE $b END AS ax,$b AS byx,$x AS x,$y AS y,
+                              $x=$y AS eq,$a=$b AS sem,NULLIF($x,$y) AS d,NULLIF($a,$b) AS e'||ordering;
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                        SELECT count(*)=mode.column2 AND count(*) FILTER (WHERE
+                            (gql.unpack_property_scalar(ax)).utf8 IS NOT DISTINCT FROM lhs AND
+                            (gql.unpack_property_scalar(byx)).utf8 IS NOT DISTINCT FROM rhs AND
+                            x::text IS NOT DISTINCT FROM pair.ex AND
+                            float8send(y) IS NOT DISTINCT FROM float8send(pair.ap::float8) AND
+                            eq IS NOT DISTINCT FROM pair.eq AND sem IS NOT DISTINCT FROM (lhs=rhs) AND
+                            d::text IS NOT DISTINCT FROM CASE WHEN pair.eq THEN NULL ELSE pair.ex END AND
+                            (gql.unpack_property_scalar(e)).utf8 IS NOT DISTINCT FROM nullif(lhs,rhs))=mode.column2
+                        INTO STRICT matched FROM gql.request(q,args)
+                            t(ax gql.property_scalar,byx gql.property_scalar,x numeric,y float8,
+                              eq boolean,sem boolean,d numeric,e gql.property_scalar);
+                        ASSERT matched,format('unexpected field in %s with %s and %s',left(q,72),pair.l,pair.r);
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $packed_string_pairs$;
+
+-- The last comparand changes the result if two strings that differ
+-- after U+0000 were mistakenly compacted as one. Mix a literal, two
+-- independently bound copies of the same value and a different value.
+DO $packed_comparands$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('a',gql.pack_property_scalar(decode('610062','hex')))::gql.parameter,
+        ROW('b',gql.pack_property_scalar(decode('610063','hex')))::gql.parameter,
+        ROW('c',gql.pack_property_scalar(decode('610063','hex')))::gql.parameter];
+    last_value text;
+    q text;
+    depth integer;
+    ok boolean;
+BEGIN
+    FOREACH depth IN ARRAY ARRAY[1,260] LOOP
+        FOREACH last_value IN ARRAY ARRAY['$a',$v$'a\u0000b'$v$,'$b','$c',$v$'a\u0000c'$v$] LOOP
+            q := 'RETURN CASE $a '||repeat('WHEN $b THEN TRUE WHEN $c THEN TRUE ',depth)||
+                 'WHEN '||last_value||' THEN TRUE ELSE FALSE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            SELECT v INTO STRICT ok FROM gql.request(q,args) t(v boolean);
+            ASSERT ok=(last_value IN ('$a',$v$'a\u0000b'$v$)),q;
+        END LOOP;
+    END LOOP;
+END $packed_comparands$;
 
 -- §20.7 SR 1, 5 and §22.19 SR 4 n, 5. The type of the parameter
 -- does not depend on the row. The other arm may be null-extended.

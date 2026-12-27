@@ -1990,6 +1990,12 @@ class InventoryTests(unittest.TestCase):
             if key != "4.14.4.2:L1.5":
                 self.assertIn("query_type_resolution/dynamic_repeated", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, verdict)
+        for key in ("5.3.4:D2", "20.7:GR2", "22.11:GR1", "22.11:GR2", "22.12:GR1", "22.12:GR2"):
+            for site in ("packed_string_pairs", "bound_reference_choice"):
+                self.assertIn("query_minimum/" + site, rules[key].tests.split())
+            if not key.startswith("22.12:"):
+                self.assertIn("query_minimum/packed_comparands", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, "pass" if key.endswith(":GR1") else "partial")
         for site in ("invocation_sites", "invocation_patterns"):
             self.assertIn("query_minimum/" + site, rules["5.3.4:D2"].tests.split())
         for key in ("5.3.4:D2", "4.12.6:D1", "4.12.6:D2", "22.20:SR5", "22.20:SR6",

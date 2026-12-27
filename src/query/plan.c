@@ -13357,8 +13357,11 @@ equivalent_scalar_expr(const GqlScalarExpr *left, const GqlScalarExpr *right)
 			const bytea *a = left->value.string_scalar;
 			const bytea *b = right->value.string_scalar;
 
-			return a != NULL && b != NULL && VARSIZE(a) == VARSIZE(b) &&
-				memcmp(VARDATA(a), VARDATA(b), VARSIZE(a) - VARHDRSZ) == 0;
+			/* Request parameters can have short varlena headers.
+			 * Compare the complete tagged payload in either representation. */
+			return a != NULL && b != NULL &&
+				VARSIZE_ANY_EXHDR(a) == VARSIZE_ANY_EXHDR(b) &&
+				memcmp(VARDATA_ANY(a), VARDATA_ANY(b), VARSIZE_ANY_EXHDR(a)) == 0;
 		}
 		if (left->value.literal == NULL || right->value.literal == NULL)
 			return left->value.literal == right->value.literal &&
