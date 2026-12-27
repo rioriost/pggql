@@ -3428,6 +3428,107 @@ BEGIN
     END LOOP;
 END $shared_exists_conditional_headings$;
 
+-- §§14.11 SR 11 and 20.24. An unfused pair with literal or nullable
+-- lengths supplies independent STRING declarations. EXISTS observes
+-- the unit row even when its slice is NULL. Keep GF01 cases separate
+-- from the CHAR_LENGTH and NULLIF controls in the feature checks.
+DO $shared_exists_slice_headings$
+DECLARE
+    op text;
+    sample record;
+    route record;
+    arms text;
+    q text;
+    control text;
+    pair constant text := 'WHEN EXISTS { RETURN %1$s(''ab'',%2$s) AS a } THEN FALSE ' ||
+                          'WHEN EXISTS { RETURN %1$s(''ab'',%2$s) AS z } THEN TRUE ';
+BEGIN
+    FOREACH op IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
+        FOR sample IN SELECT * FROM (VALUES
+            ('CHAR_LENGTH(''x'')','1'),
+            ('CHAR_LENGTH(NULLIF(''x'',''x''))','NULLIF(1,1)'),
+            ('ABS(-1)','1'),
+            ('ABS(CHAR_LENGTH(''x''))','1'),
+            ('ABS(CHAR_LENGTH(NULLIF(''x'',''x'')))','NULLIF(1,1)'),
+            ('CEIL(1)','1'),
+            ('CEIL(NULLIF(1,1))','NULLIF(1,1)'),
+            ('FLOOR(1)','1'),
+            ('FLOOR(NULLIF(1,1))','NULLIF(1,1)'),
+            ('MOD(1,2)','1'),
+            ('MOD(NULLIF(1,1),2)','NULLIF(1,1)'),
+            ('MOD(1,NULLIF(2,2))','NULLIF(1,1)'),
+            ('MOD(1,NULLIF(2,0))','NULLIF(1,0)')
+        ) f(len,reference_len) LOOP
+            arms := format(pair,op,sample.len);
+            FOR route IN SELECT * FROM (VALUES
+                ('',1),('MATCH (host:N) ',2),
+                ('OPTIONAL MATCH (host:Missing) ',1),('MATCH (host:Missing) ',0)
+            ) r(prefix,nrows) LOOP
+                q := route.prefix||'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+                control := route.prefix||'RETURN CASE '||format(pair,op,sample.reference_len)||'ELSE TRUE END AS v';
+                ASSERT pg_temp.check_shared_headings(q,route.prefix,
+                    pg_temp.arm_features(q,arms,90,'GF01','(ABS|CEIL|FLOOR|MOD)[(]')),sample.len;
+                ASSERT pg_temp.check_shared_headings(control,route.prefix),control;
+                ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,false),sample.len;
+                ASSERT (SELECT count(*)=route.nrows AND count(*) FILTER (WHERE v IS FALSE)=route.nrows
+                        FROM gql.request(q) t(v boolean)),sample.len;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $shared_exists_slice_headings$;
+
+-- A closed numeric length need not have scale zero. The ordinary
+-- two-arm plan and every shared occurrence should agree on STRING
+-- even when the value or the evaluation path changes.
+DO $shared_slice_choices$
+DECLARE
+    op text;
+    len text;
+    prefix text;
+    arms text;
+    q text;
+    ctl text;
+    args gql.parameter[];
+    choose boolean;
+    failure text;
+BEGIN
+    FOREACH op IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
+        FOREACH len IN ARRAY ARRAY[
+            'CHAR_LENGTH(NULL)','CHAR_LENGTH((NULL))','CHAR_LENGTH($s)',
+            'CHAR_LENGTH(CASE WHEN $b THEN ''x'' ELSE NULL END)',
+            '0.5','1.5e0','1/3','NULLIF(1.00,1.00)',
+            'CASE WHEN $b THEN CHAR_LENGTH(''x'') ELSE NULL END',
+            'CASE WHEN $b THEN 1 ELSE 1/0 END','CASE WHEN $b THEN 1 ELSE -1 END'
+        ] LOOP
+            arms := format('WHEN EXISTS { RETURN %1$s AS a } THEN FALSE '||
+                           'WHEN EXISTS { RETURN %1$s AS z } THEN TRUE ',op||'(''ab'','||len||')');
+            FOREACH prefix IN ARRAY ARRAY['','MATCH (host:Missing) '] LOOP
+                q := prefix||'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+                ctl := prefix||'RETURN CASE '||arms||'ELSE TRUE END AS v';
+                ASSERT pg_temp.check_shared_headings(q,prefix,
+                    pg_temp.arm_features(q,arms,90,'GL04','0[.]5|1[.]00')),ctl;
+                ASSERT pg_temp.check_shared_headings(ctl,prefix,
+                    pg_temp.arm_features(ctl,arms,1,'GL04','0[.]5|1[.]00')),ctl;
+                FOREACH choose IN ARRAY ARRAY[true,false] LOOP
+                    args := ARRAY[ROW('b',gql.pack_property_scalar(choose))::gql.parameter,
+                        ROW('s',CASE WHEN choose THEN gql.pack_property_scalar(convert_to('x','UTF8'))
+                                     ELSE gql.pack_null_parameter('text') END)::gql.parameter];
+                    ASSERT pg_temp.check_shared_exists_return_sites(q,ctl,180,true,false,args),ctl;
+                    failure := CASE WHEN prefix='' AND NOT choose THEN
+                        CASE WHEN len LIKE '%1/0 END' THEN '22012' WHEN len LIKE '%-1 END' THEN '22011' END END;
+                    BEGIN
+                        ASSERT ARRAY(SELECT v FROM gql.request(q,args) t(v boolean))=
+                            CASE WHEN prefix='' THEN ARRAY[false] ELSE ARRAY[]::boolean[] END,ctl;
+                        ASSERT failure IS NULL,ctl;
+                    EXCEPTION WHEN SQLSTATE '22011' OR SQLSTATE '22012' THEN
+                        ASSERT SQLSTATE=failure,ctl;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $shared_slice_choices$;
+
 -- §14.11 SR 11. Each closed scalar item is typed at its own
 -- occurrence when an adjacent item is supplied by the working record.
 BEGIN;
@@ -4296,6 +4397,63 @@ BEGIN
         END LOOP;
     END LOOP;
 END $slice_lengths$;
+
+-- §§20.22 and 20.24. Compare the key and result declarations before
+-- reading the values. A nullable length can yield the same text as a
+-- material one. The enhanced numeric functions are GF01 controls.
+DO $slice_numeric_lengths$
+DECLARE
+    op text;
+    direction text;
+    src record;
+    sample record;
+    expr text;
+    q text;
+    wanted text;
+    flags jsonb;
+BEGIN
+    FOREACH op IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
+        FOR sample IN SELECT * FROM (VALUES
+            ('1',false,false),
+            ('NULLIF(1,0)',true,false),
+            ('NULLIF(1,1)',true,true),
+            ('CHAR_LENGTH(''x'')',false,false),
+            ('CHAR_LENGTH(NULLIF(''x'',''y''))',true,false),
+            ('CHAR_LENGTH(NULLIF(''x'',''x''))',true,true),
+            ('ABS(-1)',false,false),
+            ('ABS(-CHAR_LENGTH(''x''))',false,false),
+            ('ABS(ABS(CHAR_LENGTH(''x'')))',false,false),
+            ('ABS(CHAR_LENGTH(NULLIF(''x'',''x'')))',true,true),
+            ('CEIL(1)',false,false),
+            ('CEIL(CHAR_LENGTH(''x''))',false,false),
+            ('CEIL(NULLIF(1,1))',true,true),
+            ('FLOOR(1)',false,false),
+            ('FLOOR(CHAR_LENGTH(''x''))',false,false),
+            ('FLOOR(NULLIF(1,1))',true,true),
+            ('MOD(1,2)',false,false),
+            ('MOD(CHAR_LENGTH(''x''),CHAR_LENGTH(''xx''))',false,false),
+            ('MOD(NULLIF(1,1),2)',true,true),
+            ('MOD(1,NULLIF(2,2))',true,true),
+            ('MOD(1,NULLIF(2,0))',true,false)
+        ) f(len,nullable,is_null) LOOP
+            expr := format('%s(''ab'',%s)',op,sample.len);
+            wanted := CASE WHEN sample.is_null THEN NULL WHEN op='LEFT' THEN 'a' ELSE 'b' END;
+            FOR src IN SELECT * FROM (VALUES ('SliceRow',2),('SliceEmpty',0)) r(label,nrows) LOOP
+                FOREACH direction IN ARRAY ARRAY['ASC','DESC'] LOOP
+                    q := format('MATCH (:%s) ORDER BY %s %s RETURN %s AS v',src.label,expr,direction,expr);
+                    flags := pg_temp.arm_features(q,q,1,'GF01','(ABS|CEIL|FLOOR|MOD)[(]');
+                    ASSERT pg_temp.check_heading_flags(q,ARRAY[]::integer[],NULL,flags),q;
+                    ASSERT pg_temp.check_heading_flags(q,ARRAY[]::integer[],'ctx25',flags),q;
+                    ASSERT pg_temp.slice_key('ctx25',q,
+                        CASE WHEN sample.nullable THEN 'STRING' ELSE 'STRING NOT NULL' END),q;
+                    ASSERT (SELECT count(*)=src.nrows AND
+                                   count(*) FILTER (WHERE v IS NOT DISTINCT FROM wanted)=src.nrows
+                            FROM gql.request(q) t(v text)),q;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $slice_numeric_lengths$;
 
 -- §§20.21, 20.24 and 21.2 SR 67. A length requires a number but
 -- does not choose a concrete numeric type for a NULL literal.

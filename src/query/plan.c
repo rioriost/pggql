@@ -5992,6 +5992,16 @@ ordinary_scalar_arithmetic(const GqlScalarExpr *expr)
 		expr->captured_rhs_count == 0;
 }
 
+/* §20.22. On successful evaluation these numeric functions
+ * return NULL exactly when an operand is NULL. */
+static bool
+strict_length_function(const GqlScalarExpr *expr)
+{
+	return expr->kind == GQL_SCALAR_NUMERIC_FUNC &&
+		(expr->numeric_func == GQL_NUM_FUNC_ABS || expr->numeric_func == GQL_NUM_FUNC_CEIL ||
+		 expr->numeric_func == GQL_NUM_FUNC_FLOOR || expr->numeric_func == GQL_NUM_FUNC_MOD);
+}
+
 static bool
 substring_length_nullable(const GqlScalarExpr *length)
 {
@@ -6003,6 +6013,11 @@ substring_length_nullable(const GqlScalarExpr *length)
 	 * yields a material value on successful evaluation (§20.21). */
 	if (length->kind == GQL_SCALAR_CHAR_LENGTH)
 		return expression_descriptor(length->left)->nullable;
+	/* Test the length's possible values without changing the
+	 * declaration of the numeric function or its operands. */
+	if (strict_length_function(length))
+		return substring_length_nullable(length->left) ||
+			(length->right && substring_length_nullable(length->right));
 	if (length->kind == GQL_SCALAR_REFERENCE &&
 		(length->reference->unit_extremum || length->reference->unit_numeric_reduction) &&
 		supported_numeric_type(length->reference->type) &&
@@ -46542,6 +46557,13 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families, bool bound_p
 	if (scalar->kind == GQL_SCALAR_IS_TEST &&
 		(scalar->comparison == GQL_COMPARE_IS_NULL || scalar->comparison == GQL_COMPARE_IS_NOT_NULL))
 		return (families & GQL_TYPED_BOOL) && exists_heading_comparand(scalar->left, bound_parameters);
+	/* A shared unit RETURN still needs a heading per occurrence.
+	 * Check each closed length operand without evaluating it. */
+	if (scalar->kind == GQL_SCALAR_CHAR_LENGTH)
+		return (families & numeric) && exists_heading_scalar(scalar->left, GQL_TYPED_STRING | GQL_TYPED_NULL, bound_parameters);
+	if (strict_length_function(scalar))
+		return (families & numeric) && exists_heading_scalar(scalar->left, numeric, bound_parameters) &&
+			(scalar->numeric_func != GQL_NUM_FUNC_MOD || exists_heading_scalar(scalar->right, numeric, bound_parameters));
 	if (scalar_is_arithmetic(scalar))
 		return (families & numeric) && exists_heading_scalar(scalar->left, numeric, bound_parameters) &&
 			(monadic_sign(scalar) || exists_heading_scalar(scalar->right, numeric, bound_parameters));
@@ -46554,8 +46576,9 @@ exists_heading_scalar(const GqlScalarExpr *scalar, uint32 families, bool bound_p
 		if (!(families & GQL_TYPED_STRING) || !exists_heading_scalar(scalar->left, GQL_TYPED_STRING, bound_parameters))
 			return false;
 		if (scalar->kind == GQL_SCALAR_LEFT || scalar->kind == GQL_SCALAR_RIGHT)
-			return exists_heading_scalar(scalar->right, numeric, bound_parameters) &&
-				scalar_exact_scale(scalar->right) == 0;
+			/* §20.24 takes a numeric length. A fractional or
+			 * approximate length does not change the string family. */
+			return exists_heading_scalar(scalar->right, numeric, bound_parameters);
 		return !scalar->right || exists_heading_scalar(scalar->right, GQL_TYPED_STRING, bound_parameters);
 	}
 	if (scalar->kind != GQL_SCALAR_LITERAL)
