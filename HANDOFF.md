@@ -1,3 +1,86 @@
+<a id="p1-dynamic121"></a>
+## P1　開放プロパティと確定した宣言尺度（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` で `269c1f6` から継続。ローカル main は `470e17a`。
+検証候補は `0c05312208d86d6c68815c0638bd3a383215b86c`（tree `c510c0b38b88bff2b80d8c4f20ac3b67fd7ab359`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[残件](.local-work/p0/p1-dynamic121/0c05312/open.csv)を更新した。
+
+### C13・C25　§4.16.5.1 D8～9 と §20.21 SR1～2
+
+開放グラフで `$p` を尺度 15,383 の正確数とすると、`(n.x/2)*$p` の正確数成分の尺度は 16,383。
+これに `(1/2)` を掛けると 17,383 になる。CASE・COALESCE・NEXT を挟むと 16,383 に
+戻っていた。[修正前の観測](.local-work/p0/p1-derived120/README.md)、
+[規格の照合](.local-work/p0/p1-derived120/spec.md)と[実装レビュー](.local-work/p0/p1-derived120/review.md)を参照。
+
+- [プランナ](src/query/plan.c)で尺度が未確定の数値和型に印を付けた。
+  [型の結合](src/query/types.c)では成分をまとめる前にこの印を引き継ぐ。
+  同じ型名を持つ `n.x+0` の成分を含む場合は、枝の順序にかかわらず尺度を確定しない。
+- [回帰](test/sql/query_minimum.sql)の 48 件で両形式の flag、宣言型、値と件数を照合。
+  両形式が無診断の 14 件と任意機能の対照 34 件を分けた。
+  [配布モジュールの試験](.local-work/p0/p1-dynamic121/0c05312/dynamic120.log)では
+  パラメーター利用時の宣言 22 件、小数リテラル使用時の宣言 8 件が修正された。
+  派生型 176 件は各版とも宣言と件数を再確認した。
+- [4 規則の根拠](.local-work/p0/p1-dynamic121/0c05312/bookworm/delta.json)を更新。
+  動的補正で生成される CASE の候補の網羅性、遅延した型の全経路は未確定で、部分判定を維持した。
+
+### 次の調査　SUM に渡す NULLIF と検索 CASE
+
+[両版での観測](.local-work/p0/p1-choices122/nullif.sql)では、`$x` が 10 の −16,383 乗、
+`W` が `$x*(1/2)` のとき、`SUM(NULLIF(W,0))>0` が 22003 となり、
+同値な検索 CASE は TRUE を返した。両形式の flag は無診断。
+[規格](.local-work/p0/p1-choices122/spec.md)、[レビュー](.local-work/p0/p1-choices122/review.md)と
+[比較試験](.local-work/p0/p1-choices122/contrast.sql)を参照。
+直接の比較と最終的な SQL への数値出力、AVG の境界は区別する。試作は合格に含めない。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-dynamic121/0c05312/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-dynamic121/0c05312/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-dynamic121/0c05312/icu121.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-dynamic121/0c05312/verify-aux.log)各版 225 本、
+[追加の数値試験](.local-work/p0/p1-dynamic121/0c05312/scales.log)と[丸めの対照](.local-work/p0/p1-dynamic121/0c05312/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-dynamic121/0c05312/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,207 / 1,326 | 119 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,203 / 1,326 | 119 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-dynamic121/0c05312/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,206、部分 119、未検証 0。追加対照は合格 1,202、部分 119、未検証 4。
+追加の 1 件は §23.1 D9。合格数と部分判定の件数は前回と同じ。
+
+[部分 119 件](.local-work/p0/p1-dynamic121/0c05312/open.csv)。モデルは合格 306・部分 50、
+意味論は合格 1,197・部分 117。[807 方向](.local-work/p0/p1-dynamic121/0c05312/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-dynamic121/0c05312/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-dynamic121/0c05312/audits.log)、
+[抽出した C コード](.local-work/p0/p1-dynamic121/0c05312/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-dynamic121/0c05312/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-dynamic121/0c05312/type121.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-dynamic121/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 402.2 MiB を削除した。
+[削除記録](.local-work/p0/p1-dynamic121/0c05312/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-dynamic121/storage71.sh)、[配布物](.local-work/p0/p1-dynamic121/supplement69.sh)、
+[補助監査](.local-work/p0/p1-dynamic121/audit69.sh)を実行する。
+
+- ソースアーカイブ `2145c7d8c8e9fdff5bc910fa0f2064829f77b0ed28cf46cf97ea8f78f5cfddb7`
+- 実行入力 `146a6ba6bfe84c9855f41a8bdea8f8e706e99948ce89a8013931bacc54f261af`
+- 台帳入力 `df3d8c7059c36df66df6d4a2073a9b568c8b4240d7dcfda20e6491fd6f61fc23`
+- [証拠一覧](.local-work/p0/p1-dynamic121/evidence.sha256) `3458f4ecc31bb5ded8354a8dc8198af43ba66d5071c299e56cbe9c87a65a822b`
+
 <a id="p1-precision119"></a>
 ## P1　積の宣言精度と尺度の境界（2026-12-28 JST）
 
