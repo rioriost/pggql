@@ -1,3 +1,84 @@
+<a id="p1-precision119"></a>
+## P1　積の宣言精度と尺度の境界（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` で `611b5d0` から継続。ローカル main は `470e17a`。
+検証候補は `3c4b6eb2fb78dc9f6e954f8f48c20d964db7ca6c`（tree `3e7e53885a17ed5b3d1047386f8965c41c582b9f`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[残件](.local-work/p0/p1-precision119/3c4b6eb/open.csv)を更新した。
+
+### C13・C25　§4.16.5.1 D8～9、§20.21 SR1 と §22.20 SR2
+
+尺度 16,383 の型付き NULL を 131,072 個掛けると、空入力でも宣言型は
+`DECIMAL(2147483648,2147352576)`。以前は要求が成功しても観測器が XX000 になった。
+[規格の照合](.local-work/p0/p1-width118/scope.md)と[修正前](.local-work/p0/p1-precision117/README.md)を参照。
+
+- [プランナ](src/query/plan.c)で未確定の印を加算せず、宣言精度・尺度を 64 ビットで保持する。
+  [宣言の上限](docs/iso_types_ja.md)を超えると要求は 54000 を返す。実値と広い中間値の限界は維持した。
+- [型順位](src/query/descriptor_rank.h)で精度を 3322 倍するとあふれる場合がある。
+  32 ビットを超える一般十進型を同順位とし、次の比較項目の尺度で順序を復元した。
+  [Lean の descriptorRank_order](formal/PggqlFormal.lean) と [C の境界比較](test/types.c)で照合。
+  [更新した 4 規則](.local-work/p0/p1-precision119/3c4b6eb/bookworm/delta.json)では §22.20 SR2 の合格を維持。
+  以前の C 実装に対する WP は根拠から外した。遅延した宣言と一般の動的算術が残る 3 規則は部分判定。
+- [SQL 回帰](test/sql/query_minimum.sql)と[追加照合](.local-work/p0/p1-precision119/3c4b6eb/wide118.log)。
+  各版 36 件の式の検査と 186 件の観測に、GQ20 で上限を超える対照 8 件を含む。
+  [Lean と各版の C の比較](.local-work/p0/p1-precision119/3c4b6eb/type119.log)は 11,398 行が一致。
+  [予備試験](.local-work/p0/p1-width118/README.md)の生成物も削除した。
+
+### 次の調査　開放プロパティで既知の尺度が 16,383 の場合
+
+[両版での観測](.local-work/p0/p1-derived120/edge.sql)で、直接の積は 16,384 でも
+CASE・COALESCE・NEXT を挟むと 16,383 に戻る例があった。GL04 を使わない
+[パラメーターの対照](.local-work/p0/p1-derived120/known.sql)で、既知の商に由来する尺度と
+IV011 の値域を表す同じ数の扱いを分ける。[規格](.local-work/p0/p1-derived120/spec.md)と
+[コード調査](.local-work/p0/p1-derived120/review.md)を参照。試作を合格数に含めない。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-precision119/3c4b6eb/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-precision119/3c4b6eb/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-precision119/3c4b6eb/icu119.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-precision119/3c4b6eb/verify-aux.log)各版 221 本、
+[追加の数値試験](.local-work/p0/p1-precision119/3c4b6eb/scales.log)と[丸めの対照](.local-work/p0/p1-precision119/3c4b6eb/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-precision119/3c4b6eb/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,207 / 1,326 | 119 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,203 / 1,326 | 119 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-precision119/3c4b6eb/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,206、部分 119、未検証 0。追加対照は合格 1,202、部分 119、未検証 4。
+追加の 1 件は §23.1 D9。合格数と部分判定の件数は前回と同じ。
+
+[部分 119 件](.local-work/p0/p1-precision119/3c4b6eb/open.csv)。モデルは合格 306・部分 50、
+意味論は合格 1,197・部分 117。[807 方向](.local-work/p0/p1-precision119/3c4b6eb/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-precision119/3c4b6eb/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-precision119/3c4b6eb/audits.log)、
+[抽出した C コード](.local-work/p0/p1-precision119/3c4b6eb/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-precision119/3c4b6eb/storage.log)も通過した。
+[終了処理](.local-work/p0/p1-precision119/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 402.1 MiB を削除した。
+[削除記録](.local-work/p0/p1-precision119/3c4b6eb/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-precision119/storage71.sh)、[配布物](.local-work/p0/p1-precision119/supplement69.sh)、
+[補助監査](.local-work/p0/p1-precision119/audit69.sh)を実行する。
+
+- ソースアーカイブ `83510442eb12a39bd2c6be4e3c9cbc200f214843c9b96be77921b236b578e77d`
+- 実行入力 `11dea954ec03e04f910b978947268a8ea855a3da0e9cf8e1ab6ffda6f14ba8ee`
+- 台帳入力 `c8b4d832484ae11933ca08c695f860002bac5c7089250e81814a960f7e7e9b95`
+- [証拠一覧](.local-work/p0/p1-precision119/evidence.sha256) `cdefaec1e5a12a294512f58f1e5309cd7effb099e0d2d3e16dfc3d86fcb13e20`
+
 <a id="p1-factor116"></a>
 ## P1　符号付きの極値と開放プロパティの商（2026-12-28 JST）
 
