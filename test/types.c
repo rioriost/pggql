@@ -5095,6 +5095,42 @@ check_dyadic_choice_sites(void)
 			}
 }
 
+/* §20.7 GR 2. Check the target of the implicit cast independently
+ * of the selected value and of the public SQL result carrier. */
+static void
+check_case_rounding_sites(void)
+{
+	static const char *const scopes[] = {"MATCH (n:N) RETURN ", "MATCH (n:Missing) RETURN "};
+	static const char *const tails[] = {"", " WHEN FALSE THEN n.s", " WHEN FALSE THEN n.i/2"};
+
+	for (int i = 0; i < lengthof(scopes); i++)
+		for (int j = 0; j < lengthof(tails); j++)
+		{
+			char	   *src = psprintf("%sCASE WHEN n.b THEN 9007199254740993%s ELSE 1e0 END",
+									   scopes[i], tails[j]);
+			char	   *direct = psprintf("%s AS v", src);
+			char	   *next = psprintf("%s AS x NEXT RETURN x AS v", src);
+			const GqlValueType *a = checked_result_field(fixed_result_query("ctx25", direct), "v",
+														  j ? GQL_TYPED_ANY : GQL_TYPED_FLOAT, j != 0, j ? -1 : 10);
+			const GqlValueType *b = checked_result_field(fixed_result_query("ctx25", next), "v",
+														  a->family, a->nullable, a->scale);
+
+			VERIFY(!gql_type_precedence(a, b));
+			if (j)
+			{
+				const GqlValueType *exact;
+				const GqlValueType *approx;
+
+				VERIFY(!a->open && list_length(a->members) == (j == 1 ? 4 : 2));
+				exact = list_nth(a->members, j == 1 ? 1 : 0);
+				approx = list_nth(a->members, j == 1 ? 2 : 1);
+				VERIFY(exact->family == GQL_TYPED_DEC && exact->bounds.kind == GQL_BOUND_NONE);
+				VERIFY(exact->scale == (j == 1 ? GQL_MAX_EXACT_SCALE : 1000));
+				VERIFY(approx->family == GQL_TYPED_FLOAT && approx->scale == 10);
+			}
+		}
+}
+
 /* §§20.21 SR 1, 22.18 SR 6–9 and 22.19 SR 4 d). Inspect the
  * arithmetic arms before combining them. Static numeric results form
  * one partition. Already dynamic results supply their own members. */
@@ -6773,6 +6809,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_open_quotient_descriptor();
 	check_choice_arithmetic_sites();
 	check_dyadic_choice_sites();
+	check_case_rounding_sites();
 	check_combined_arithmetic_sites();
 	check_open_quotient_choices();
 	check_implicit_property_order();

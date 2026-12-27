@@ -9827,8 +9827,9 @@ AS '$libdir/pg_gql','pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
 CREATE FUNCTION pg_temp.null_site(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
 BEGIN;
--- §§20.7 SR 5 and 22.18 SR 6–9. A computed dynamic alternative
--- must not suppress the conversion of the static numeric partition.
+-- §20.7 GR 2 and §20.8 GR 4 a. These final unions contain a
+-- decimal component covering the selected integer, even when the
+-- contributed FLOAT64 comes from an unselected static sibling.
 DO $open_numeric_partition$
 DECLARE
     prefix text;
@@ -9836,7 +9837,7 @@ DECLARE
     sample record;
     q text;
     got bytea[];
-    approx constant bytea := gql.property_scalar_send(gql.pack_property_scalar(9007199254740992::float8));
+    wide constant bytea := gql.property_scalar_send(gql.pack_exact_scalar(9007199254740993));
     scaled constant bytea := gql.property_scalar_send(gql.pack_exact_scalar(round(1::numeric,1000)));
 BEGIN
     PERFORM gql.request('CREATE GRAPH numeric_partition ANY');
@@ -9850,14 +9851,14 @@ BEGIN
             'NULLIF(n.x,NULL)','CASE WHEN TRUE THEN n.x END','COALESCE(NULL,CASE WHEN TRUE THEN n.x END)','n.x+0']
         LOOP
             FOR sample IN SELECT * FROM (VALUES
-                ('CASE WHEN TRUE THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE @ END',approx),
-                ('CASE 1 WHEN 1 THEN 9007199254740993 WHEN 0 THEN 1e0 ELSE @ END',approx),
-                ('CASE WHEN FALSE THEN @ WHEN FALSE THEN 1e0 ELSE 9007199254740993 END',approx),
+                ('CASE WHEN TRUE THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE @ END',wide),
+                ('CASE 1 WHEN 1 THEN 9007199254740993 WHEN 0 THEN 1e0 ELSE @ END',wide),
+                ('CASE WHEN FALSE THEN @ WHEN FALSE THEN 1e0 ELSE 9007199254740993 END',wide),
                 ('CASE WHEN TRUE THEN 1 WHEN FALSE THEN 1/2 ELSE @ END',scaled),
-                ('CASE WHEN TRUE THEN 9007199254740993 '||repeat('WHEN FALSE THEN 1e0 ',260)||'ELSE @ END',approx)
+                ('CASE WHEN TRUE THEN 9007199254740993 '||repeat('WHEN FALSE THEN 1e0 ',260)||'ELSE @ END',wide)
             ) AS forms(body,wanted) LOOP
                 q := 'USE numeric_partition '||prefix||'RETURN '||replace(sample.body,'@',arm)||' AS v';
-                IF arm<>'n.x+0' AND sample.wanted=approx THEN
+                IF arm<>'n.x+0' AND sample.wanted=wide THEN
                     ASSERT pg_temp.null_site(q,'IV011',true),q;
                 END IF;
                 SELECT ARRAY(SELECT gql.property_scalar_send(v) FROM gql.request(q) t(v gql.property_scalar)) INTO got;

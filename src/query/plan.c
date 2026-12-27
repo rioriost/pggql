@@ -6409,6 +6409,47 @@ typedef enum GqlUnionUse
 	GQL_UNION_FRAME
 } GqlUnionUse;
 
+/* §20.7 GR 2 casts to the final declaration, not the intermediate
+ * static partition of §22.18 SR 6. A full-range decimal member with
+ * sufficient scale contains every exact arm here (§20.8 SR 9, GR 4 a).
+ * COALESCE can have an independently static suffix. */
+static GqlValueType *
+case_conversion_target(const GqlScalarExpr *input, GqlValueType *target, List *statics)
+{
+	GqlValueType *result;
+	ListCell   *cell;
+	int			scale = -1;
+
+	if (input->kind == GQL_SCALAR_COALESCE || !gql_type_component(target, GQL_TYPED_FLOAT))
+		return target;
+	foreach(cell, statics)
+	{
+		const GqlValueType *arm = lfirst(cell);
+
+		if (arm->family == GQL_TYPED_DEC || arm->family == GQL_TYPED_INT)
+		{
+			if (arm->scale < 0)
+				return target;
+			scale = Max(scale, arm->scale);
+		}
+	}
+	if (scale < 0)
+		return target;
+	result = expression_descriptor(input);
+	if (result->family == GQL_TYPED_ANY)
+	{
+		foreach(cell, result->members)
+		{
+			const GqlValueType *member = lfirst(cell);
+
+			if (member->family == GQL_TYPED_DEC && member->bounds.kind == GQL_BOUND_NONE &&
+				member->scale >= scale)
+				return NULL;
+		}
+	}
+	return target;
+}
+
 static void
 resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 {
@@ -6558,11 +6599,11 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 	 * embedded U+0000. Keep other computed choices on their path. */
 	if (projected_frame && !framed_member)
 	{
-		/* §22.18 SR 6–8. A computed dynamic arm (for example
-		 * COALESCE of properties) keeps its existing transport, but
-		 * cannot suppress conversion of the static CASE partition. */
 		if (open && !recursive && list_length(statics) >= 2)
-			root->union_targets = gql_combine_types(statics, GQL_COMBINE_CLOSED);
+		{
+			type = gql_combine_types(statics, GQL_COMBINE_CLOSED);
+			root->union_targets = case_conversion_target(input, type, statics);
+		}
 		return;
 	}
 	if (open && !extended && use != GQL_UNION_PROJECTION)
@@ -6581,10 +6622,8 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 		gql_combine_types(types, GQL_COMBINE_CLOSED);
 	if (type == NULL)
 		elog(ERROR, "missing result type for a closed GQL union");
-	/* §22.18 SR 6–8. A dynamic arm does not absorb the static
-	 * partition. A merged numeric target still converts its own arms. */
 	if (open && !recursive && use == GQL_UNION_FRAME && gql_is_numeric_family(type->family))
-		root->union_targets = type;
+		root->union_targets = case_conversion_target(input, type, statics);
 	if (type->family != GQL_TYPED_ANY || (type->open && !(open && prefix)))
 		return;
 	/* §20.7 SR 1 c/d and §22.18 SR 9 d. For a closed scalar union
@@ -6600,6 +6639,8 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 	root->coalesce_prefix = prefix;
 	root->union_targets = prefix ? target : list_length(types) == list_length(statics) ? type :
 		gql_combine_types(statics, GQL_COMBINE_CLOSED);
+	if (open && !recursive && use == GQL_UNION_FRAME)
+		root->union_targets = case_conversion_target(input, root->union_targets, statics);
 	if (use == GQL_UNION_FRAME && !extended)
 	{
 		root->open_value = input->open_value = true;
@@ -6660,7 +6701,9 @@ resolve_predicate_inputs(GqlScalarExpr *expr)
 	/* §20.8 GR 4 b. A cast also selects its operand before
 	 * conversion, including on a unit table without MATCH. */
 	else if (predicate_accepts_union(expr) || expr->kind == GQL_SCALAR_SIMPLE_CASE ||
-			 (expr->kind == GQL_SCALAR_CAST && (expr->type == BOOLOID || expr->type == TEXTOID)))
+			 (expr->kind == GQL_SCALAR_CAST &&
+			  (expr->type == BOOLOID || expr->type == TEXTOID ||
+			   (expr->request_semantics && numeric_case_cast(expr)))))
 		resolve_predicate_choice(expr->left);
 }
 

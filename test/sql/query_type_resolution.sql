@@ -831,8 +831,8 @@ BEGIN
         ('CASE WHEN TRUE THEN 1 ELSE ''a'' END IS TYPED INT'),
         ('CASE WHEN TRUE THEN 1 ELSE FALSE END IS TYPED INT'),
         ('COALESCE(1,TRUE,2e0) IS TYPED INT'),
-        ('CASE WHEN TRUE THEN 1 WHEN FALSE THEN 2e0 ELSE COALESCE(2,TRUE) END IS TYPED FLOAT'),
-        ('CASE WHEN TRUE THEN 1 WHEN FALSE THEN 2e0 ELSE COALESCE(2,TRUE) END IS NOT TYPED INT'),
+        ('CASE WHEN TRUE THEN 1 WHEN FALSE THEN 2e0 ELSE COALESCE(2,TRUE) END IS NOT TYPED FLOAT'),
+        ('CASE WHEN TRUE THEN 1 WHEN FALSE THEN 2e0 ELSE COALESCE(2,TRUE) END IS TYPED INT'),
         ('CASE WHEN FALSE THEN 1 WHEN FALSE THEN 2e0 ELSE COALESCE(2,TRUE) END IS TYPED INT'),
         ('[1,2e0,COALESCE(FALSE,2)] IS TYPED LIST<FLOAT|BOOL>'),
         ('COALESCE(NULL,DATE ''2000-03-04'',2) IS TYPED DATE'),
@@ -1649,13 +1649,13 @@ BEGIN
               WHEN FALSE THEN 0e0 ELSE 'c\u0000d' END AS v$gql$;
     ASSERT (SELECT (gql.unpack_numeric_scalar(v)).exact::text='7.000'
             FROM gql.request(q) t(v gql.property_scalar));
-    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).approximate=2::float8
+    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).exact::text='2'
             FROM gql.request(replace(q, 'WHEN TRUE THEN n.a', 'WHEN FALSE THEN n.a')) t(v gql.property_scalar));
 
     q := 'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN n.a WHEN TRUE THEN 1+1
           WHEN FALSE THEN 0e0 ELSE n.s END AS v';
     ASSERT (SELECT (gql.unpack_numeric_scalar(v)).exact::text='7.000' FROM gql.request(q) t(v gql.property_scalar));
-    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).approximate=2::float8
+    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).exact::text='2'
             FROM gql.request(replace(q, 'WHEN TRUE THEN n.a', 'WHEN FALSE THEN n.a')) t(v gql.property_scalar));
     q := 'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN n.f WHEN FALSE THEN FALSE ELSE 1+1 END AS v';
     ASSERT (SELECT float8send((gql.unpack_numeric_scalar(v)).approximate)=decode('8000000000000000','hex')
@@ -1740,7 +1740,7 @@ BEGIN
     ASSERT (SELECT (gql.unpack_numeric_scalar(v)).exact=2 FROM gql.request(q) t(v gql.property_scalar));
     q := 'MATCH (n:Tags) RETURN CASE WHEN TRUE THEN
               CASE WHEN TRUE THEN 1+1 WHEN FALSE THEN 0e0 ELSE n.s END ELSE FALSE END AS v';
-    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).approximate=2::float8
+    ASSERT (SELECT (gql.unpack_numeric_scalar(v)).exact::text='2'
             FROM gql.request(q) t(v gql.property_scalar));
     q := $gql$MATCH (n:Tags) RETURN CASE WHEN TRUE THEN
               CASE WHEN TRUE THEN -0e0 ELSE 'c\u0000d' END ELSE n.s END AS v$gql$;
@@ -4196,8 +4196,8 @@ BEGIN
 END $numeric_leaf_alias$;
 
 -- §20.7 SR 5 and §22.18 SR 6–8. A nested dynamic choice keeps
--- its own numeric partition. Static siblings in the enclosing choice
--- still combine with one another before §20.21 selects a factor.
+-- its own numeric partition. Apply §20.7 GR 2 to the final type
+-- before §20.21 selects a factor.
 DO $nested_numeric_partition$
 DECLARE
     args constant gql.parameter[] := ARRAY[
@@ -4218,7 +4218,7 @@ BEGIN
         ('-(CASE WHEN TRUE THEN 7/2 WHEN FALSE THEN (1/3)*(1/4) ELSE TRUE END)',-3.5,2000,1),
         ('+(CASE WHEN n.b THEN $d WHEN FALSE THEN $e ELSE n.s END)',7.25,5,0),
         ('-(CASE WHEN n.b THEN $d WHEN FALSE THEN $e ELSE n.i+1 END)',-7.25,5,0),
-        ('+(CASE WHEN n.b THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE n.m END)',9007199254740992,NULL,0),
+        ('+(CASE WHEN n.b THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE n.m END)',9007199254740993,0,0),
         ('+(CASE WHEN n.b THEN n.d WHEN FALSE THEN $d ELSE $e END)',7.25,3,0),
         ('+(CASE WHEN n.b THEN n.f WHEN FALSE THEN $d ELSE $e END)',1,NULL,0),
         ('+('||exact_arm||')',7.25,5,0),
@@ -4234,7 +4234,7 @@ BEGIN
         ('+(CASE WHEN FALSE THEN '||float_arm||' WHEN TRUE THEN $d ELSE $e END)',7.25,5,1),
         ('+(CASE WHEN TRUE THEN '||float_arm||' ELSE $d END)',9007199254740992,NULL,1),
         ('-(CASE WHEN FALSE THEN '||exact_arm||' WHEN TRUE THEN 9007199254740993 ELSE 1e0 END)',
-            -9007199254740992,NULL,0),
+            -9007199254740993,0,0),
         ('+COALESCE(UNKNOWN,'||float_arm||',FALSE)',9007199254740992,NULL,1),
         ('+NULLIF('||float_arm||',8)',9007199254740992,NULL,1),
         ('+(CASE WHEN TRUE THEN CASE WHEN TRUE THEN 9007199254740993 ELSE TRUE END ELSE 1e0 END)',
@@ -4284,7 +4284,7 @@ DECLARE
     detail text;
 BEGIN
     FOR item IN SELECT * FROM (VALUES
-        ('+(CASE WHEN n.b THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE n.m END)-9007199254740992=0',NULL,0),
+        ('+(CASE WHEN n.b THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE n.m END)-9007199254740992=1',NULL,0),
         ('+COALESCE(UNKNOWN,CASE n.i WHEN 7 THEN 9007199254740993 WHEN 0 THEN 1e0 ELSE FALSE END)-9007199254740992=0',NULL,1),
         ('+(CASE WHEN n.b THEN CASE WHEN n.b THEN n.i ELSE TRUE END ELSE 0 END)=7',NULL,0),
         ('(-NULLIF(CASE WHEN n.b THEN 7 ELSE FALSE END,7)) IS NULL',NULL,1),
@@ -4886,6 +4886,63 @@ BEGIN
         END LOOP;
     END LOOP;
 END $combined_scales$;
+
+-- §20.7 GR 2 casts the selected value to the final CASE type.
+-- A FLOAT64 target rounds before the subtraction. A union that
+-- contains the exact arm preserves it until an explicit FLOAT cast.
+DO $case_rounding$
+DECLARE
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+    item record;
+    body text;
+    src text;
+    q text;
+    r record;
+    d numeric;
+BEGIN
+    -- The two midpoints round in opposite directions. Compare the
+    -- IEEE bytes, since a decimal display can hide the low bit.
+    FOR item IN SELECT * FROM (VALUES
+        ('9007199254740993','4340000000000000'),
+        ('9007199254740995','4340000000000002'),
+        ('-9007199254740993','c340000000000000'),
+        ('-9007199254740995','c340000000000002')
+    ) AS cases(literal,bits) LOOP
+        body := 'CASE WHEN TRUE THEN '||item.literal||' ELSE 1e0 END';
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN '||body||' AS v',
+            'RETURN '||body||' AS x NEXT RETURN x AS v',
+            'RETURN CAST('||item.literal||' AS FLOAT) AS v'
+        ] LOOP
+            ASSERT (SELECT float8send(v)=decode(item.bits,'hex') FROM gql.request(q) t(v float8)),q;
+        END LOOP;
+    END LOOP;
+    SELECT * INTO STRICT r FROM gql.request('RETURN
+        (CASE WHEN TRUE THEN 9007199254740993 ELSE 1e0 END)-9007199254740992 AS a,
+        CASE WHEN TRUE THEN 9007199254740993-9007199254740992 ELSE 1e0 END AS b,
+        9007199254740993-9007199254740992e0 AS c') t(a float8,b float8,c float8);
+    ASSERT r.a=0 AND r.b=1 AND r.c=1;
+
+    FOR item IN SELECT * FROM (VALUES
+        ('CASE WHEN n.b THEN 9007199254740993 ELSE 1e0 END',0),
+        ('CASE WHEN n.b THEN 9007199254740993 WHEN FALSE THEN 1e0 ELSE n.s END',1),
+        ('CASE n.i WHEN 0 THEN 1e0 WHEN 7 THEN 9007199254740993 ELSE n.i/2 END',1),
+        ('CASE WHEN FALSE THEN n.s WHEN FALSE THEN 1e0 ELSE 9007199254740993 END',1),
+        ('CASE WHEN n.b THEN CAST(9007199254740993 AS FLOAT) WHEN FALSE THEN 1e0 ELSE n.s END',0),
+        ('CASE WHEN n.b THEN CASE WHEN TRUE THEN 9007199254740993 ELSE 1e0 END ELSE n.s END',0)
+    ) AS cases(expr,delta) LOOP
+        FOREACH src IN ARRAY ARRAY[prefix,prefix||item.expr||' AS x NEXT RETURN '] LOOP
+            body := CASE WHEN src=prefix THEN item.expr ELSE 'x' END;
+            q := src||'CAST('||body||' AS DECIMAL(30,0)) AS v';
+            SELECT v INTO STRICT d FROM gql.request(q) t(v numeric);
+            ASSERT d=9007199254740992+item.delta,q;
+            q := src||'CAST('||body||' AS FLOAT)-9007199254740992 AS v';
+            ASSERT (SELECT v=0 FROM gql.request(q) t(v float8)),q;
+            q := src||'('||body||')-9007199254740992='||item.delta||' AS v';
+            ASSERT (SELECT v FROM gql.request(q) t(v bool)),q;
+        END LOOP;
+    END LOOP;
+END $case_rounding$;
 
 -- GQ20. A scalar with a closed set of alternatives must keep its
 -- selected numeric tag across NEXT. Both the direct and NEXT

@@ -339,6 +339,21 @@ typedef enum GqlExpressionUse
 	GQL_USE_OPEN_SCALAR			/* A consumer that handles dynamic scalar kinds. */
 } GqlExpressionUse;
 
+/* §20.8 GR 4 b. Keep the selected number tagged until the outer
+ * explicit CAST receives the CASE result. */
+// codeql[cpp/commented-out-code]
+/*@ requires \valid_read(expr) && \valid_read(expr->left); // @{
+    assigns \nothing; // @{
+    ensures \result <==> (expr->explicit_cast && (expr->type == NUMERICOID || expr->type == FLOAT8OID) &&
+            (expr->left->kind == GQL_SCALAR_CASE || expr->left->kind == GQL_SCALAR_SIMPLE_CASE)); // @{
+*/
+static bool
+numeric_case_cast(const GqlScalarExpr *expr)
+{
+	return expr->explicit_cast && (expr->type == NUMERICOID || expr->type == FLOAT8OID) &&
+		(expr->left->kind == GQL_SCALAR_CASE || expr->left->kind == GQL_SCALAR_SIMPLE_CASE);
+}
+
 // codeql[cpp/commented-out-code]
 /*@ predicate open_pair(integer k) =
       k == GQL_SCALAR_ADD || k == GQL_SCALAR_SUBTRACT || k == GQL_SCALAR_MULTIPLY ||
@@ -355,6 +370,8 @@ typedef enum GqlExpressionUse
     predicate open_cast{L}(GqlScalarExpr *p) =
       p->request_semantics && p->kind == GQL_SCALAR_CAST &&
       ((p->bounds.kind != GQL_BOUND_NONE && (exact_oid(p->type) || p->type == FLOAT8OID)) ||
+       (p->explicit_cast && (p->type == NUMERICOID || p->type == FLOAT8OID) &&
+        (p->left->kind == GQL_SCALAR_CASE || p->left->kind == GQL_SCALAR_SIMPLE_CASE)) ||
        p->type == BOOLOID || p->type == TEXTOID ||
        (p->left->assignment_test != \null && temporal_target(p->type))); // @{
 */
@@ -374,12 +391,13 @@ typedef enum GqlExpressionUse
 static GqlExpressionUse
 scalar_child_use(const GqlScalarExpr *parent, bool left)
 {
-	/* Keep tagged operands until a bounded numeric CAST, an explicit
+	/* Keep tagged CASE operands until a numeric CAST, an explicit
 	 * string or Boolean CAST, or a temporal assignment checks its
 	 * source type. Folding into the reference loses that information. */
 	if (parent->assignment_candidates ||
 		(left && parent->request_semantics && parent->kind == GQL_SCALAR_CAST &&
 		 ((parent->bounds.kind != GQL_BOUND_NONE && supported_numeric_type(parent->type)) ||
+		  numeric_case_cast(parent) ||
 		  parent->type == BOOLOID || parent->type == TEXTOID ||
 		  (parent->left->assignment_test && (gql_carrier_family(parent->type) & GQL_TYPED_TEMPORAL)))))
 		return GQL_USE_OPEN_SCALAR;

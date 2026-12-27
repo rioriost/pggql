@@ -1956,6 +1956,11 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(rules[key].verdict, "partial")
         for n in range(6, 10):
             self.assertEqual(rules[f"22.18:SR{n}"].scope, "excluded")
+        for key in ("20.7:GR2", "22.19:SR4"):
+            self.assertIn("query_type_resolution/case_rounding", rules[key].tests.split())
+            self.assertIn("query_minimum/result_sites", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, "partial")
+        self.assertEqual(rules["20.8:GR4"].scope, "excluded")
         self.assertEqual(rules["19.4:SR3"].scope, "excluded")
         for key in ("14.10:SR4", "21.3:SR23"):
             self.assertIn("query_minimum/sort_scope", rules[key].tests.split())
