@@ -1,3 +1,100 @@
+<a id="p1-enclosing222"></a>
+## P1　例外回復後の取引と外部からの二相終了（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `b4097db` から継続した。ローカル main は `470e17a`。
+検証候補 `94f28232e238b125a602df8a2b0569d2cc981341`（tree `fa7d6f63d384ae06745a077cc089ae3907cca1cf`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-enclosing222/94f2823/open.csv)を参照。
+
+### §4.6.1 D1、§4.6.2 P1・D5、§4.6.4 D1
+
+[前回の予備検査](.local-work/p0/p1-rollback220/README.md)の USE は GQ01 に属するため、
+[新しい TAP 007](test/t/007_enclosing.pl) は `DROP GRAPH` に替えた。
+`gql.flag` で DROP の GC04 と除算の無印を確認し、各構成で 48 履歴、内訳 456 件を検査。
+[事前検査](.local-work/p0/p1-enclosing221/README.md)に続いて、
+[配布物のログ](.local-work/p0/p1-enclosing222/94f2823/enclosing222.log)と全回帰で全項目が一致した。
+
+- `22012` は 4 水準、他の接続が置換したグラフの削除による `40001` は REPEATABLE READ と
+  SERIALIZABLE で検査した。各 8 履歴で、失敗直前に内側の SQL 行とグラフが存在したことを確認した。
+- SAVEPOINT から回復しない場合と PL/pgSQL から再送出した場合、続く SQL は `25P02`。
+  COMMIT も PREPARE TRANSACTION も ROLLBACK を返し、外側の変更も準備済み取引も残らない。
+- ROLLBACK TO または例外ハンドラーから復帰すると、内側の変更だけが消えた。
+  当初の XID で準備でき、他の接続にはまだ見えない。別接続の COMMIT PREPARED なら
+  先行変更と回復後の変更がそろって残り、ROLLBACK PREPARED ならどちらも残らない。
+- [libpq の回帰](test/client.c)で SQL の `40001` に GQL の `40000` が対応すること、
+  続く `25P02` に以前の主診断が残らず、保存点まで戻した後の正常な要求に `00000` が返ることを検査。
+  [連携の説明](docs/client_status_ja.md)と[実装定義](docs/phase_2_features_ja.md)を更新した。
+  呼出し側が `40001` を受けたときは取引全体の再試行が必要となる。
+
+§4.9.3 の失敗した要求の効果取消しと、§8.3 GR2～3 の取引全体の取消し・終了は範囲が異なる。
+現行の IW004 では外側の同じ SQL 取引の先行変更を確定できる。
+手続き列全体の原子性と、失敗時に現在の GQL 取引全体を取り消そうとしたことは未立証。
+[台帳差分](.local-work/p0/p1-enclosing222/94f2823/bookworm/delta.json)で §4.6.1 D1 と §4.6.2 D5 を
+合格から部分に戻した。§4.6.2 P1 と §4.6.4 D1 も部分を維持。ホストの回復動作は変更していない。
+§4.6.1 D2・D3・D7 の一取引への所属とカタログ操作の範囲は、実際の取消しの範囲と区別した。
+
+### 次の調査
+
+C1 の §4.2.1 D2、UA001 は[同名グラフのロック](.local-work/p0/p1-agent223/README.md)と
+[ホームグラフとパラメータ](.local-work/p0/p1-homes224/README.md)を各版で試作した。
+同じデータベースでは通常の取引と準備済み取引の確定・取消しを待ち、
+別データベースでは同じ名前で作成し確定できた。既存の接続と新規接続が使用する初期値、
+接続ごとの引数と省略時の拒否を比較した。各版 74 件と 25 件は4構成の台帳に含めていない。
+次はこの試作をレビューする。共有環境の取引意味論には上記の未確定事項が残る。
+C2 の §4.4.2 L1.1 も並行して調べた。[比較 144 件](.local-work/p0/p1-comparable225/README.md)のうち
+レコード式 120 件は GV45 を使う。[比較に使う別名 189 件](.local-work/p0/p1-alias226/README.md)では
+数値と独立に投影した NULL・(NULL)・COALESCE(NULL,NULL)・NULLIF(NULL,NULL) を比較すると、
+両版・両形式の gql.flag で各 48 件、型不一致の `42000` に対して GA04 がなかった。
+型付き BOOL と異なり、直接比較では §21.2 SR67 で型が決まる。投影の後は ID085 の BOOL を確認すること。
+[パーサー](src/query/parse.c)の flag_shape_source、flag_shape_reference、flag_null_results で
+公開列をたどった場合と、まだ比較相手から宣言を得る式そのものの場合を区別して調査する。
+ORDER BY（GQ14）と NEXT（GQ20）は任意機能を伴うため、最低適合の反例には数えていない。
+未確定の C1 とは独立に、無印の RETURN DISTINCT と暗黙のレコード比較を優先する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-enclosing222/94f2823/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 703 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-enclosing222/94f2823/icu222.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-enclosing222/94f2823/verify-aux.log)各版 246 本、
+[クラスターごとの入力照合](.local-work/p0/p1-enclosing222/94f2823/groups222.log)、[追加の数値試験](.local-work/p0/p1-enclosing222/94f2823/scales.log)と[丸めの対照](.local-work/p0/p1-enclosing222/94f2823/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-enclosing222/94f2823/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 7 ファイル 298 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,209 / 1,326 | 117 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,205 / 1,326 | 117 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-enclosing222/94f2823/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,208、部分 117、未検証 0。追加対照は合格 1,204、部分 117、未検証 4。
+追加の 1 件は §23.1 D9。今回の判定変更は §4.6.1 D1 と §4.6.2 D5。
+
+[部分 117 件](.local-work/p0/p1-enclosing222/94f2823/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,199・部分 115。[807 方向](.local-work/p0/p1-enclosing222/94f2823/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-enclosing222/94f2823/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-enclosing222/94f2823/audits.log)、
+[抽出した C コード](.local-work/p0/p1-enclosing222/94f2823/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-enclosing222/94f2823/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-enclosing222/94f2823/type222.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-enclosing222/finish.sh)で照合後に展開コピー 703 ファイルと
+アーカイブ・パッケージ 9 点の計 403.6 MiB を削除した。
+[削除記録](.local-work/p0/p1-enclosing222/94f2823/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+追加 SQL は [コンテナを共用](.local-work/p0/p1-enclosing222/batches214.py)した。SQL ごとにクラスターを初期化し、配布モジュールと入力を照合した。
+事前検査と試作の中間生成物 43.9 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-enclosing222/storage71.sh)、[配布物](.local-work/p0/p1-enclosing222/supplement69.sh)、
+[型比較](.local-work/p0/p1-enclosing222/type119.sh)、[libpq](.local-work/p0/p1-enclosing222/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-enclosing222/client133.sh)、[単位 AVG](.local-work/p0/p1-enclosing222/client135.sh)、[広い尺度](.local-work/p0/p1-enclosing222/client139.sh)、[集約の中間値](.local-work/p0/p1-enclosing222/client140.sh)、[極値と BOOL](.local-work/p0/p1-enclosing222/client144.sh)、[論理式と診断](.local-work/p0/p1-enclosing222/client147.sh)、[積と比較位置](.local-work/p0/p1-enclosing222/client151.sh)、[単位極値](.local-work/p0/p1-enclosing222/client154.sh)、[投影と変換](.local-work/p0/p1-enclosing222/client157.sh)、[グループ集約](.local-work/p0/p1-enclosing222/client159.sh)、[極値と比較相手](.local-work/p0/p1-enclosing222/client164.sh)、[長さと単位極値](.local-work/p0/p1-enclosing222/client169.sh)、[独立した算術式](.local-work/p0/p1-enclosing222/client174.sh)、[極値を含む比較](.local-work/p0/p1-enclosing222/client181.sh)、[積と集約](.local-work/p0/p1-enclosing222/client186.sh)、[固定の加減算](.local-work/p0/p1-enclosing222/client192.sh)、[格納尺度の上限](.local-work/p0/p1-enclosing222/client197.sh)、[参照プロパティ](.local-work/p0/p1-enclosing222/client201.sh)、[行数の検査](.local-work/p0/p1-enclosing222/client206.sh)、[COUNT の抽出と照合](.local-work/p0/p1-enclosing222/count206.sh)、[参照の診断](.local-work/p0/p1-enclosing222/client214.sh)、[分離水準](.local-work/p0/p1-enclosing222/client218.sh)、[取引回復](.local-work/p0/p1-enclosing222/client222.sh)、[補助監査](.local-work/p0/p1-enclosing222/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `94851d78cbdb2c08a0facfbe066dfd23c6e1d226dde266d49f3cc2aff6715c29`
+- ソースアーカイブ `2efb5f68139453a39e6cffc3b635b16796d9b967e32f9c7a1394dcfe640242d0`
+- 実行入力 `ceb33d75805e8db849ef01431d6782224bb2fd51e0df68584729ea4480780d86`
+- 台帳入力 `00ffb3c4f7d6a8beef51fde3ae820b62ac072799c3895cd8e7915d1b2a635abe`
+- [証拠一覧](.local-work/p0/p1-enclosing222/evidence.sha256) `2867e206877625ae7d8f8647c0a487ce295d3d65095f1cb4e5829d9086cd79fc`
+
 <a id="p1-isolation218"></a>
 ## P1　分離水準ごとの読取りと同名グラフの変更（2026-12-28 JST）
 
