@@ -1,3 +1,98 @@
+<a id="p1-boolean147"></a>
+## P1　論理式・CASE の極値と GA04 の診断位置（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` で `40f5f07` から継続。ローカル main は `470e17a`。
+検証候補は `8060688b55fffcaa1aa4bf783a29290e72c1adb9`（tree `aad7bc7a340c29ba693baf17162c4722adba0b78`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[残件](.local-work/p0/p1-boolean147/8060688/open.csv)を更新した。
+
+### §20.9 SR6・SR8、§21.2 SR67、§19.3 SR2、§22.13 SR2
+
+[規格](.local-work/p0/p1-choice148/iso.md)と[実装](.local-work/p0/p1-choice148/code.md)を照合した。
+[プランナ](src/query/plan.c)で、NOT・AND・OR・XOR と検索 CASE 条件の MIN・MAX は、
+引数の裸の NULL と極値の両方を NULL 許容 BOOL とする。単純 CASE では BOOL の比較相手を調べ、
+未確定のセレクターを共有するときは全 WHEN で競合がない場合に限った。
+[静的なフラガー](src/query/parse.c)では開放プロパティや異種の結果型と比較する場合、
+文脈型でも既定型でも比較できない組があるため、比較位置に GA04 を追加した。
+[5 規則の差分](.local-work/p0/p1-boolean147/8060688/bookworm/delta.json)は試験と根拠に限る。
+
+- [型検査](test/types.c)と[論理式](test/sql/query_minimum.sql)の 576 件は、未評価の枝も検査した。
+  [比較の診断](test/sql/query_iso_flags.sql)の 312 件は先頭 MATCH や同位置の GV65・GV67 と区別した。
+- [配布用の各版](.local-work/p0/p1-boolean147/8060688/boolean147.log)で同じ回帰を再実行した。
+  追加の比較 2,304 件で開放 96 件と異種 CASE 72 件の GA04 を確認し、他 2,061 件と構文エラー 75 件は不変。
+  別の 1,536 件は値、両 flag と警告 1,008 回が一致した。
+- [従来の追加検査](.local-work/p0/p1-boolean147/8060688/extra-check.log)の混在比較 2,496 件では、
+  旧期待値のままでは一致しなかった。単純 CASE で TRUE と比較する 2 方向、無型の引数 6 種、
+  2 集約、4 入力の 96 件だけ、未解決から BOOL の比較 1 箇所に変わることを両版で確認した。
+  [照合スクリプト](.local-work/p0/p1-boolean147/check62.py)はこの直積を指定し、
+  96 件の他の全項目と残り 2,400 件の完全一致も検査する。
+
+### 次の判定　整数 CAST、動的な正確数と無型の結果式
+
+以下の実測は 8060688 の配布用両版。試作はそれぞれ独立な PG18 のみで、合格に含めない。
+1. [整数 CAST と商の積](.local-work/p0/p1-exact149/README.md)を優先する。
+   `CAST(n.v AS INT)*(n.i/2)` の値は 3 で一致しても、直接式の正確数成分は尺度 16383、
+   NEXT は 1000。INT・INT32・INT64 の計 24 件で再現した。
+   [規格](.local-work/p0/p1-exact149/iso.md)と[実装](.local-work/p0/p1-exact149/code.md)を照合し、
+   [修正案](.local-work/p0/p1-exact149/plan.diff)と[空入力を含む 384 件](.local-work/p0/p1-exact149/reg.sql)を保存した。
+   D8 の型名と NULL 許容性、D9 の寸法、§20.21 SR2 の判定は分けて扱う。
+2. [全結果が無型の選択式](.local-work/p0/p1-choice148/README.md)は、COALESCE・NULLIF・
+   括弧付き NULL を含む CASE とその極値を調べた。3,696 件のうち外側の比較 576 件で GA04 が欠落。
+   [896 件の回帰案](.local-work/p0/p1-choice148/reg.sql)には比較可能な BOOL と暗黙比較も含めた。
+3. [動的な選択式からの整数変換](.local-work/p0/p1-cast150/README.md)は別の問題。
+   1,152 件中 720 件が 0A000。文字列・真偽値・範囲外などの [1,200 件](.local-work/p0/p1-cast150/diagnostics.sql)
+   で CAST 前後の NEXT を調べた。試作のうち header.diff と projected.diff を再検討する。
+   宣言型、暗黙変換への影響、診断と契約の確認が残る。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-boolean147/8060688/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-boolean147/8060688/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-boolean147/8060688/icu147.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-boolean147/8060688/verify-aux.log)各版 246 本、
+[追加の数値試験](.local-work/p0/p1-boolean147/8060688/scales.log)と[丸めの対照](.local-work/p0/p1-boolean147/8060688/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-boolean147/8060688/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,209 / 1,326 | 117 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,205 / 1,326 | 117 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-boolean147/8060688/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,208、部分 117、未検証 0。追加対照は合格 1,204、部分 117、未検証 4。
+追加の 1 件は §23.1 D9。今回、判定の変更はない。
+
+[部分 117 件](.local-work/p0/p1-boolean147/8060688/open.csv)。モデルは合格 306・部分 50、
+意味論は合格 1,199・部分 115。[807 方向](.local-work/p0/p1-boolean147/8060688/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-boolean147/8060688/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-boolean147/8060688/audits.log)、
+[抽出した C コード](.local-work/p0/p1-boolean147/8060688/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-boolean147/8060688/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-boolean147/8060688/type147.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-boolean147/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 402.5 MiB を削除した。
+[削除記録](.local-work/p0/p1-boolean147/8060688/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-boolean147/storage71.sh)、[配布物](.local-work/p0/p1-boolean147/supplement69.sh)、
+[型比較](.local-work/p0/p1-boolean147/type119.sh)、[libpq](.local-work/p0/p1-boolean147/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-boolean147/client133.sh)、[単位 AVG](.local-work/p0/p1-boolean147/client135.sh)、[広い尺度](.local-work/p0/p1-boolean147/client139.sh)、[集約の中間値](.local-work/p0/p1-boolean147/client140.sh)、[極値と BOOL](.local-work/p0/p1-boolean147/client144.sh)、[論理式と診断](.local-work/p0/p1-boolean147/client147.sh)、[補助監査](.local-work/p0/p1-boolean147/audit69.sh)を実行する。
+
+- ソースアーカイブ `f6af38cc10cdd5c90778ccb738d813b43a81cf1e6e474aef7f4e013d601a8555`
+- 実行入力 `eeba188cb5e515a4252beca274ecda9cb883faf4121933cffa7f784768c3b3c3`
+- 台帳入力 `06b295185b7424ded4c84f86165c344efc541294e37c3abadbc61a1e4e02ca28`
+- [証拠一覧](.local-work/p0/p1-boolean147/evidence.sha256) `d24e1bf7849614e6b254af51822de1ade579df6b4dd2df104c200aeaf2fbd5fb`
+
 <a id="p1-null143"></a>
 ## P1　MIN・MAX の引数と真理値判定（2026-12-28 JST）
 
