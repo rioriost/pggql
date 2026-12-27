@@ -1,3 +1,100 @@
+<a id="p1-context81"></a>
+## P1　初期ページの例外復帰と親表の継承（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `3961419` から継続。ローカル main は `470e17a`。
+検証候補は `dbc541e1ede0ef63213a1b81a31c27e550c46263`（tree `25d0aa6ded6a6bf55d0ae6a696bdc4bc3f4e6fc4`）。**P1 は未達**。新規合格は 0 件。
+[完了計画](docs/p1_plan_ja.md)を更新した。タグ作成・公開は行っていない。
+
+### C6　§4.8.2 D9・D10 と初期ページ
+
+[規格](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合した。
+結果を参照する際は、その出現と現在の文脈ごとに一度評価し、親のレコード・表・実行結果を引き継ぐ。
+行で補正した新しい子を明示する箇所では、別途指定がない限り単位表を使う。Note 51 により、
+観測上等価なら親と子を別々に実装する必要はない。
+
+[実行部](src/query/execute.c)で、先頭の ORDER BY のバッチ内で例外が起きると、要求全体を
+破棄するまで子のフレームを指したままになっていた。バッチの開始前に親を保存し、失敗時に子を
+読み直さずに親を復元してから例外を再送する。完了済みのバッチの警告は保持し、
+失敗した子の状態を親には反映しない。すでに送った警告は取り消さない。
+
+PG18.7 の[修正前](.local-work/p0/p1-context81/before81/error81.log)と
+[修正後](.local-work/p0/p1-context81/after81/error81.log)の[観測用ビルド](.local-work/p0/p1-context81/observe81.py)
+で各 130 文を比較した。成功したバッチ 212 件に差はない。例外 78 件で要求終了前の復帰を確認し、
+先行する警告ありの 27 件と、なしの 51 件を分けた。外部から観測できる誤結果は確認していない。
+[同期クライアント](test/client.c)の `request_page_frames` は 32・33・64・65 段で
+36 要求と例外後の 16 要求を検査する。4 行の整列で警告 4 件後に失敗する例と、
+先頭行の EXISTS 内で警告 1 件後に失敗する例を区別した。
+
+### 親表と単位表
+
+[必須の一般規則 179 項の分類](.local-work/p0/p1-sites81/sites.csv)と
+[今回の候補の台帳](.local-work/p0/p1-context81/dbc541e/recheck81.log)でキーと原文・訂正位置を照合した。
+[調査記録](.local-work/p0/p1-sites81/README.md)の非単位表の入口は §14.4 GR1 の GPBT、
+§14.9 GR2(a) の OBC、§16.16 GR1 の SSL。§16.17 GR1(e)(f) の P/Q のキーを
+評価する子は、補正されたレコードと単位表を持つ。[暗黙の比較](.local-work/p0/p1-compare82/README.md)では
+§19.3 GR1～2 に既評価の値を渡す。比較述語を新たな BNF の出現として扱うかは留保した。
+
+[型検査](test/types.c)の `check_ordered_aggregate_input` は親の表とキー・RETURN 行・
+COUNT 引数の各単位表を区別し、名前付き列が 0・1・2 本の場合を比べる。
+[回帰](test/sql/query_minimum.sql)の `inherited_page_rows` は匿名の重複行を使い、
+後続 MATCH と OPTIONAL MATCH、空入力、直接式と EXISTS で値と行数を確認する。
+[両版の配布物](.local-work/p0/p1-context81/dbc541e/inheritance.log)では前回の 1,194 文を
+再実行し、さらに各版で[初期ページ 130 文と実行計画 12 組](.local-work/p0/p1-context81/dbc541e/observer-packages.log)を照合した。
+Seq Scan と GqlGraphScan を実際の計画で識別し、行数、走査回数、警告数を検査した。
+
+### 次の調査　§16.4 GR9 と §16.7 SR12
+
+[各版の追加試験](.local-work/p0/p1-keys82/verify.log)では整列 2,472 文と要素の条件 1,008 文を確認した。
+キーが 832 個と 833 個でも、同じ式の二つの出現と公開別名の反復で警告数を区別した。
+入力 0・127・128・129・257 行を検査し、129 行の直接式で整列 64 段から 65 段に増やすと
+一時表の走査は 0 回から 5 回になった。全走査が 129 行を保持した。
+明示の括弧付きパターン 108 文、GA04 の 240 文、通常の値式内の縦集約で拒否した 360 文は対照である。
+名前付き MATCH は指摘なしでも最初の GA04 の解釈が未確定である。
+
+§22.2 GR12 の一時フィールドを、要素を読み出した時点の評価回数とは解釈しない。
+§16.7 SR12 の置換後に §16.4 GR9(a)(ii) と §22.6 GR7 を適用する。
+次は要素の WHERE とグラフパターン全体の WHERE が同時にある場合を、
+空の直積、繰り返した同名変数、先行条件が偽または不明のときの警告と例外で照合する。
+US008 と §5.3.2.4 の規則の適用順を分け、全経路が確定するまで D9・D10 は部分判定とする。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-context81/dbc541e/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-context81/dbc541e/icu81.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-context81/dbc541e/verify-aux.log)を
+各版 147 本照合した。[診断位置](.local-work/p0/p1-context81/dbc541e/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `daa33a0` との差](.local-work/p0/p1-context81/dbc541e/bookworm/delta.json)は
+§4.8.2 D9・D10 の判定根拠と試験参照だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-context81/dbc541e/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-context81/dbc541e/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-context81/dbc541e/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-context81/dbc541e/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-context81/dbc541e/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-context81/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 400.0 MiB を削除した。
+[削除記録](.local-work/p0/p1-context81/dbc541e/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-context81/dbc541e/storage.log)も通過した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-context81/storage71.sh)、[配布物の検査](.local-work/p0/p1-context81/supplement69.sh)と
+[補助監査](.local-work/p0/p1-context81/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `54a1c43cd5eef531ecb0bc8b250228e54933d122393a8fae4ebafa7c79e0f248`
+- 実行入力 `c87197089732ae473d84c93d098eae7affd10948be8f26776bfab961d8a81806`
+- 台帳入力 `487b66d5e8802bf5726b68e9d1e32633ff31b565b5272b3983b8966abc32ef75`
+- [証拠一覧](.local-work/p0/p1-context81/evidence.sha256) `75fb5de8fc403e5763a26d303063cebc25e6175a9278fb416e9cb7b51bcae174`
+
 <a id="p1-diag80"></a>
 ## P1　COUNT の CASE 引数と集約の警告（2026-12-27 JST）
 
