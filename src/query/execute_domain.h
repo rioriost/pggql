@@ -34,28 +34,31 @@ insert_stage_natts(const GqlInsertStage *stage)
 		stage->check_path_budget + stage->match_key + (stage->rank_matches ? 4 : 0);
 }
 
-/* Raising a server exception is outside the local page contract. */
-// codeql[cpp/commented-out-code]
-/*@ assigns \nothing; // @{
-    ensures rows <= max_rows; // @{
-*/
-static inline void
-check_row_bound(int rows, int max_rows)
-{
-	if (rows > max_rows)
-		ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("GQL query exceeded max_rows (%d)", max_rows),
-				 errhint("Narrow the MATCH/WHERE clauses or explicitly raise the row bound.")));
-}
-
 typedef struct GqlResultPage
 {
 	GqlResultWindow window;
 	Tuplestorestate *store;
 	int			max_rows;
 	int			rows;
+	bool		request_semantics;
 } GqlResultPage;
+
+/* Raising a server exception is outside the local page contract. */
+// codeql[cpp/commented-out-code]
+/*@ requires \valid_read(page); // @{
+    assigns \nothing; // @{
+    ensures rows <= page->max_rows; // @{
+*/
+static inline void
+check_row_bound(int rows, const GqlResultPage *page)
+{
+	if (rows > page->max_rows)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("GQL query exceeded max_rows (%d)", page->max_rows),
+				 page->request_semantics ? gql_request_limit_detail() : 0,
+				 errhint("Narrow the MATCH/WHERE clauses or explicitly raise the row bound.")));
+}
 
 // codeql[cpp/commented-out-code]
 /*@ requires \valid_read(page) && page->rows >= 0 && page->window.limit >= -1; // @{
@@ -97,7 +100,7 @@ accept_result_row(GqlResultPage *page)
 		return false;
 	}
 	//@ assert page->rows < page->max_rows;
-	check_row_bound(++page->rows, page->max_rows);
+	check_row_bound(++page->rows, page);
 	return true;
 }
 

@@ -20,9 +20,12 @@ $node->safe_psql('postgres', q{
     CREATE ROLE host_policy_reader NOSUPERUSER NOBYPASSRLS;
     SELECT gql.request('CREATE GRAPH client_host_policy ANY');
     SELECT gql.request('USE client_host_policy INSERT (:Probe)');
-    GRANT USAGE ON SCHEMA gql, client_host_policy TO host_policy_reader;
+    SELECT gql.request('CREATE GRAPH client_rows ANY');
+    SELECT gql.request('USE client_rows INSERT (:Two),(:Two)');
+    GRANT USAGE ON SCHEMA gql, client_host_policy, client_rows TO host_policy_reader;
     GRANT SELECT ON client_host_policy._graph, client_host_policy.nodes,
-        client_host_policy.edges TO host_policy_reader;
+        client_host_policy.edges, client_rows._graph, client_rows.nodes,
+        client_rows.edges TO host_policy_reader;
     CREATE SEQUENCE client_host_policy.visits;
     GRANT USAGE, SELECT ON SEQUENCE client_host_policy.visits TO host_policy_reader;
     CREATE FUNCTION client_host_policy.visible_probe() RETURNS boolean
@@ -34,6 +37,12 @@ $node->safe_psql('postgres', q{
         ELSIF current_setting('pggql_test.host_policy_error', true) = 'detail' THEN
             RAISE SQLSTATE '22012' USING MESSAGE = 'host SELECT policy after COUNT warning',
                 DETAIL = 'Status: error: data exception - division by zero';
+        ELSIF current_setting('pggql_test.host_policy_error', true) = 'rows' THEN
+            PERFORM v FROM gql.query('client_rows', 'MATCH (n:Two) RETURN GRAPH_ID(n) AS v',
+                                     p_max_rows => 1) t(v gql.graphid);
+        ELSIF current_setting('pggql_test.host_policy_error', true) = 'typed_rows' THEN
+            PERFORM v FROM gql.query_typed('client_rows', 'MATCH (n:Two) RETURN GRAPH_ID(n) AS v',
+                                           ARRAY[]::gql.parameter[], p_max_rows => 1) t(v gql.graphid);
         END IF;
         RETURN true;
     END $$;

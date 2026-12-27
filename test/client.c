@@ -253,6 +253,64 @@ client_session_status(const char *conninfo)
 	PQfinish(first);
 }
 
+/* §4.9.2 D5. A valid bound can fail during output, after earlier
+ * warnings. Only the request's own row limit supplies a primary status. */
+static void
+request_row_limit(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	static const char marker[] = "GQL request exception 54000";
+	static const char *const queries[] = {
+		"MATCH (:Two) RETURN TRUE AS v",
+		"MATCH (:Two) RETURN COUNT(NULL) AS v"
+	};
+
+	PQclear(execute(conn, "SELECT gql.request('SESSION SET GRAPH client_rows')"));
+	for (int i = 0; i < 2; i++)
+	{
+		const char *params[] = {queries[i]};
+		const char *state;
+		const char *message;
+		const char *detail;
+		const char *context;
+		PGresult   *res;
+
+		res = PQexecParams(conn, "SELECT * FROM gql.flag($1) UNION ALL "
+						   "SELECT * FROM gql.flag($1,'client_rows')", 1, NULL, params, NULL, NULL, 0);
+		check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 0, queries[i]);
+		PQclear(res);
+		seen->event_count = 0;
+		seen->events[0] = '\0';
+		pggql_client_session_begin(session);
+		expect_session_status(session, NULL, NULL);
+		res = PQexecParams(conn, i == 0 ?
+						   "SELECT v FROM gql.request($1,p_max_rows=>1) t(v boolean)" :
+						   "SELECT v FROM gql.request($1,p_max_rows=>1) t(v bigint)",
+						   1, NULL, params, NULL, NULL, 0);
+		pggql_client_session_finish(session, conn, res, false);
+		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+		message = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
+		detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
+		context = PQresultErrorField(res, PG_DIAG_CONTEXT);
+		check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
+			  state && strcmp(state, "54000") == 0 && message && strcmp(message, "GQL query exceeded max_rows (1)") == 0 &&
+			  detail && strcmp(detail, "Status: error: program limit exceeded") == 0 &&
+			  context && strcspn(context, "\n") == sizeof(marker) - 1 && !strncmp(context, marker, sizeof(marker) - 1) &&
+			  !strcmp(seen->events, i == 0 ? "" : "WW") && PQtransactionStatus(conn) == PQTRANS_IDLE, queries[i]);
+		PQclear(res);
+		expect_session_status(session, "54000", "error: program limit exceeded");
+
+		seen->event_count = 0;
+		seen->events[0] = '\0';
+		res = session_request(conn, session,
+							  "SELECT v FROM gql.request('MATCH (:Two) RETURN TRUE AS v',p_max_rows=>2) t(v boolean)");
+		check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 2 &&
+			  !strcmp(PQgetvalue(res, 0, 0), "t") && !strcmp(PQgetvalue(res, 1, 0), "t") &&
+			  !strcmp(seen->events, "C"), "failed to recover at the exact row bound");
+		PQclear(res);
+		expect_session_status(session, "00000", "note: successful completion");
+	}
+}
+
 /* A required CASE reaches the SQL SELECT policy only after the COUNT
  * child warns. An unclassified host error has no GQL terminal status. */
 static void
@@ -289,7 +347,7 @@ request_warning_host_policy(const char *conninfo)
 		  "flag inspection executed the SELECT policy");
 	PQclear(res);
 
-	for (int phase = 0; phase < 4; phase++)
+	for (int phase = 0; phase < 6; phase++)
 	{
 		const char *severity;
 		const char *state;
@@ -299,6 +357,8 @@ request_warning_host_policy(const char *conninfo)
 
 		PQclear(execute(conn, phase == 1 ? "SET pggql_test.host_policy_error = 'on'" :
 						phase == 2 ? "SET pggql_test.host_policy_error = 'detail'" :
+						phase == 3 ? "SET pggql_test.host_policy_error = 'rows'" :
+						phase == 4 ? "SET pggql_test.host_policy_error = 'typed_rows'" :
 						"SET pggql_test.host_policy_error = 'off'"));
 		seen.event_count = 0;
 		seen.events[0] = '\0';
@@ -312,7 +372,7 @@ request_warning_host_policy(const char *conninfo)
 		message = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
 		detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
 		check(seen.eliminations == phase + 1 && seen.warnings == 0 && seen.truncations == 0 &&
-			  seen.completions == (phase == 3 ? 2 : 1) &&
+			  seen.completions == (phase == 5 ? 2 : 1) &&
 			  PQstatus(conn) == CONNECTION_OK && PQtransactionStatus(conn) == PQTRANS_IDLE,
 			  "wrong warning/completion count or autocommit outcome for SELECT policy");
 		if (phase == 1 || phase == 2)
@@ -327,6 +387,18 @@ request_warning_host_policy(const char *conninfo)
 			expect(conn, res, false, NULL, NULL);
 			check(!pggql_client_session_status(&session).code,
 				  "host policy DETAIL misclassified as GQL division by zero");
+			expect_session_status(&session, NULL, NULL);
+		}
+		else if (phase == 3 || phase == 4)
+		{
+			const char *context = PQresultErrorField(res, PG_DIAG_CONTEXT);
+
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
+				  severity && !strcmp(severity, "ERROR") && state && !strcmp(state, "54000") &&
+				  message && !strcmp(message, "GQL query exceeded max_rows (1)") && !detail &&
+				  context && strstr(context, "client_rows.nodes") && !strstr(context, "GQL request exception") &&
+				  !strcmp(seen.events, "W"), "nested SQL row limit attributed to the request");
+			expect(conn, res, false, NULL, NULL);
 			expect_session_status(&session, NULL, NULL);
 		}
 		else
@@ -354,7 +426,7 @@ request_warning_host_policy(const char *conninfo)
 	seen.events[0] = '\0';
 	res = session_request(conn, &session, "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
 	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
-		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 && seen.eliminations == 4 &&
+		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 && seen.eliminations == 6 &&
 		  seen.warnings == 0 && seen.truncations == 0 &&
 		  seen.completions == 3 && strcmp(seen.events, "C") == 0 &&
 		  strcmp(seen.code, "00000") == 0 &&
@@ -362,6 +434,7 @@ request_warning_host_policy(const char *conninfo)
 		  PQtransactionStatus(conn) == PQTRANS_IDLE, "request after host policy retained an earlier status");
 	PQclear(res);
 	expect_session_status(&session, "00000", "note: successful completion");
+	request_row_limit(conn, &session, &seen);
 	PQfinish(conn);
 }
 

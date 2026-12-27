@@ -17,13 +17,15 @@ PROBE = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "count_domain.h"
 
 typedef __int128 int128;
 typedef int64_t int64;
 typedef struct { bool request_semantics; } GqlQueryPlan;
-typedef struct { struct { int max_rows; } page; } GqlQueryOutput;
+typedef struct { int max_rows; bool request_semantics; } GqlResultPage;
+typedef struct { GqlResultPage page; } GqlQueryOutput;
 
 #define PG_INT64_MAX INT64_MAX
 #define ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE "22003"
@@ -37,6 +39,7 @@ static jmp_buf exception;
 static const char *failure;
 static size_t reached;
 static int64 total;
+static int limit_details;
 
 static _Noreturn void raise_sqlstate(const char *code, ...)
 {
@@ -49,14 +52,21 @@ static int gql_status_detail(const char *code)
     return strcmp(code, "22003") == 0;
 }
 
+static int gql_request_limit_detail(void)
+{
+    limit_details++;
+    return 0;
+}
+
 /* RANGE_ERROR */
 /* ROW_BOUND */
 
-static void reduce_and_publish(const uint64_t *terms, size_t length, bool chain, int max_rows)
+static void reduce_and_publish(const uint64_t *terms, size_t length, bool chain, int max_rows,
+                               bool request)
 {
-    GqlQueryPlan state = {.request_semantics = true};
+    GqlQueryPlan state = {.request_semantics = request};
     GqlQueryPlan *plan = &state;
-    GqlQueryOutput result = {.page = {.max_rows = max_rows}};
+    GqlQueryOutput result = {.page = {.max_rows = max_rows, .request_semantics = request}};
     GqlQueryOutput *output = &result;
     int128 sum = 0;
 
@@ -82,16 +92,39 @@ static void reduce_and_publish(const uint64_t *terms, size_t length, bool chain,
     /* OUTPUT_VALUE */
 }
 
+static void evaluate(const uint64_t *terms, size_t length, bool chain, int max_rows, bool request)
+{
+    failure = "ok";
+    reached = length;
+    total = 0;
+    limit_details = 0;
+    if (setjmp(exception) == 0)
+        reduce_and_publish(terms, length, chain, max_rows, request);
+    if (limit_details != (request && strcmp(failure, "54000") == 0))
+    {
+        fprintf(stderr, "unexpected row limit detail count %d for request=%d, status=%s\n",
+                limit_details, request, failure);
+        exit(EXIT_FAILURE);
+    }
+}
+
 static void observe(const uint64_t *terms, size_t length, bool chain, int max_rows)
 {
+    /* Both interfaces must agree on the outcome checked against Lean. */
+    evaluate(terms, length, chain, max_rows, false);
+    const char *direct = failure;
+    size_t direct_index = reached;
+    int64 direct_total = total;
+    evaluate(terms, length, chain, max_rows, true);
+    if (strcmp(failure, direct) != 0 || reached != direct_index || total != direct_total)
+    {
+        fprintf(stderr, "direct SQL and request COUNT outcomes differ\n");
+        exit(EXIT_FAILURE);
+    }
     printf("%d", max_rows);
     for (size_t id = 0; id < length; id++)
         printf(" %" PRIu64, terms[id]);
     printf(" : ");
-    failure = "ok";
-    reached = length;
-    if (setjmp(exception) == 0)
-        reduce_and_publish(terms, length, chain, max_rows);
     printf("%s %" PRId64 " %zu\n", failure, total, reached);
 }
 
@@ -128,14 +161,14 @@ def compiled_probe():
         "RANGE_ERROR": extract(execute,
             r"static void\nfixed_count_range_error\(const GqlQueryPlan \*plan\)\n\{.*?\n\}"),
         "ROW_BOUND": extract(domain,
-            r"static inline void\ncheck_row_bound\(int rows, int max_rows\)\n\{.*?\n\}"),
+            r"static inline void\ncheck_row_bound\(int rows, const GqlResultPage \*page\)\n\{.*?\n\}"),
         "STAR_ADD": extract(execute,
             r"sum \+= prod;\s*if \(sum >=? PG_INT64_MAX\)\s*fixed_count_range_error\(plan\);"),
         "CHAIN_ADD": extract(execute,
             r"sum \+= gql_count_product\(cur_w\[id\], last_deg\[id\]\);"
             r"\s*if \(sum >=? PG_INT64_MAX\)\s*fixed_count_range_error\(plan\);"),
         "OUTPUT_VALUE": extract(execute,
-            r"total = \(int64\) sum;\s*check_row_bound\(1, output->page.max_rows\);"),
+            r"total = \(int64\) sum;\s*check_row_bound\(1, &output->page\);"),
     }
     contents = PROBE
     for marker, fragment in fragments.items():

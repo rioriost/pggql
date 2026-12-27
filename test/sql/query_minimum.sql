@@ -11202,6 +11202,63 @@ BEGIN
     ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean));
 END $request_term_limit$;
 
+-- §4.9.2 D5 and §23.1 D9. The bound applies to published GQL rows.
+BEGIN;
+DO $request_row_limit$
+DECLARE
+    q text;
+    detail text;
+    marker text;
+    hint text;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH row_bound ANY');
+    PERFORM gql.request('SESSION SET GRAPH row_bound');
+    PERFORM gql.request('INSERT (:Two)-[:Arc]->(:Dest),(:Two)-[:Arc]->(:Dest)');
+    FOREACH q IN ARRAY ARRAY[
+        'MATCH (:Two) RETURN TRUE AS v',
+        'MATCH (:Two)-[:Arc]->(:Dest) RETURN TRUE AS v'
+    ] LOOP
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'row_bound')),q;
+        ASSERT (SELECT count(*)=2 AND bool_and(v) FROM gql.request(q,p_max_rows=>2) t(v boolean)),q;
+        ASSERT (SELECT count(*)=1 AND bool_and(v) FROM gql.request(q||' LIMIT 1',p_max_rows=>1) t(v boolean)),q;
+        ASSERT (SELECT count(*)=1 AND bool_and(v) FROM gql.request(
+            replace(q,'RETURN TRUE','RETURN DISTINCT TRUE'),p_max_rows=>1) t(v boolean)),q;
+        BEGIN
+            PERFORM v FROM gql.request(q,p_max_rows=>1) t(v boolean) LIMIT 1;
+            RAISE EXCEPTION 'outer SQL limit masked the request limit in %',q;
+        EXCEPTION WHEN program_limit_exceeded THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, marker = PG_EXCEPTION_CONTEXT,
+                hint = PG_EXCEPTION_HINT;
+            ASSERT SQLSTATE='54000' AND SQLERRM='GQL query exceeded max_rows (1)',q;
+            ASSERT split_part(marker,E'\n',1)='GQL request exception '||SQLSTATE,q;
+            ASSERT detail='Status: error: program limit exceeded',q;
+            ASSERT hint='Narrow the MATCH/WHERE clauses or explicitly raise the row bound.',q;
+        END;
+    END LOOP;
+    BEGIN
+        PERFORM v FROM gql.request(q,p_max_rows=>0) t(v boolean);
+        RAISE EXCEPTION 'accepted invalid SQL bound';
+    EXCEPTION WHEN invalid_parameter_value THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, marker = PG_EXCEPTION_CONTEXT;
+        ASSERT detail='' AND split_part(marker,E'\n',1)<>'GQL request exception '||SQLSTATE;
+    END;
+    FOREACH q IN ARRAY ARRAY[
+        'SELECT * FROM gql.query(''row_bound'',$1,p_max_rows=>1) t(v gql.graphid)',
+        'SELECT * FROM gql.query_typed(''row_bound'',$1,ARRAY[]::gql.parameter[],p_max_rows=>1) t(v gql.graphid)'
+    ] LOOP
+        BEGIN
+            EXECUTE q USING 'MATCH (n:Two) RETURN GRAPH_ID(n) AS v'::text;
+            RAISE EXCEPTION 'missed the SQL row bound in %',q;
+        EXCEPTION WHEN program_limit_exceeded THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL, marker = PG_EXCEPTION_CONTEXT;
+            ASSERT SQLERRM='GQL query exceeded max_rows (1)',q;
+            ASSERT detail='' AND split_part(marker,E'\n',1)<>'GQL request exception '||SQLSTATE,q;
+        END;
+    END LOOP;
+END $request_row_limit$;
+ROLLBACK;
+
 -- §4.7.3 step 4. Language errors use one status even when the SQL
 -- entry points historically distinguish several parser conditions.
 DO $invalid_programs$

@@ -1974,6 +1974,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(rules["4.9.1:D1"].verdict, "pass")
         self.assertIn("tap/005_client", rules["4.9.1:D1"].tests.split())
         self.assertEqual(rules["4.9.2:D5"].verdict, "partial")
+        self.assertIn("query_minimum/request_row_limit", rules["4.9.2:D5"].tests.split())
         for key in ("4.12.6:D4", "4.12.6:D6"):
             self.assertEqual(rules[key].verdict, "pass", key)
             self.assertIn("query_minimum/null_sites", rules[key].tests.split())
@@ -2164,12 +2165,13 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(rules["4.8.4:D1"].edition, "Cor.1")
         self.assertEqual(rules["4.2.1:D1"].scope, "reference")
         self.assertIn("tap/005_client", rules["23.1:08007"].tests)
-        # The source length exception uses class 54 with no subclass.
+        # Request limit exceptions use class 54 with no subclass.
         for item in (3, 4, 5, 6, 7, 9, 13):
             rule = rules[f"23.1:D{item}"]
             self.assertEqual(rule.scope, "required", rule.key)
             self.assertIn("query_minimum/request_source_limit", rule.tests.split())
             self.assertIn("query_minimum/request_term_limit", rule.tests.split())
+            self.assertIn("query_minimum/request_row_limit", rule.tests.split())
             self.assertIn("tap/005_client", rule.tests.split())
         self.assertEqual(rules["23.1:D10"].scope, "excluded")
         self.assertIn(("24.2:semantics", "23.1:D9"),

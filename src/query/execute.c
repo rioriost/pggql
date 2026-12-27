@@ -2053,7 +2053,7 @@ result_receiver_receive(TupleTableSlot *slot, DestReceiver *self)
 	if (!receiver->apply_window)
 	{
 		receiver->rows++;
-		check_row_bound(receiver->rows, receiver->page->max_rows);
+		check_row_bound(receiver->rows, receiver->page);
 	}
 	if (!receiver->apply_window || accept_result_row(receiver->page))
 	{
@@ -3414,7 +3414,7 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 				int64		g = start_idx + i;
 				Datum		values[3];
 
-				check_row_bound(i + 1, output->page.max_rows);
+				check_row_bound(i + 1, &output->page);
 				values[0] = Int64GetDatum(groups[g].cols[0]);
 				values[1] = Int64GetDatum(groups[g].cols[1]);
 				values[2] = Int64GetDatum(groups[g].cols[2]);
@@ -4161,7 +4161,7 @@ execute_fixed_count(GqlQueryPlan *plan, GqlQueryOutput *output)
 	}
 
 	total = (int64) sum;
-	check_row_bound(1, output->page.max_rows);
+	check_row_bound(1, &output->page);
 	value = Int64GetDatum(total);
 	tuple = heap_form_tuple(output->desc, &value, &isnull);
 	tuplestore_puttuple(output->page.store, tuple);
@@ -4304,7 +4304,7 @@ fetch_result_rows(Portal portal, GqlResultPage *page, bool apply_window, GqlQuer
 		if (!apply_window)
 		{
 			rows += (int) fetched;
-			check_row_bound(rows, page->max_rows);
+			check_row_bound(rows, page);
 		}
 		for (uint64 i = 0; i < fetched; i++)
 			if (!apply_window || accept_result_row(page))
@@ -5291,7 +5291,7 @@ execute_pattern_insert(GqlQueryPlan *plan, GqlQueryOutput *output, bool distinct
 	{
 		int			rows = (int) gql_page_size(nbindings, page->window.offset, page->window.limit);
 
-		check_row_bound(rows, page->max_rows);
+		check_row_bound(rows, page);
 	}
 	if (insert->lock_sql != NULL)
 	{
@@ -6958,6 +6958,9 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, GqlRequestCont
 		output.page.store = tuplestore_begin_heap(false, false, work_mem);
 	output.page.window = plan->window;
 	output.page.max_rows = max_rows;
+	/* A policy may run a direct SQL query during an outer request.
+	 * Only the request's own row bound supplies a GQL status. */
+	output.page.request_semantics = session_request;
 	{
 		bool		has_order = query->result_page.order_by != NIL;
 		bool		read_sort = !writable && gql_streams_paths(query) &&
