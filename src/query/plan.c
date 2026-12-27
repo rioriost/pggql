@@ -51338,11 +51338,32 @@ numeric_choice_scales(const GqlValueType *type, int *minimum)
 	return maximum < 0 ? GQL_UNKNOWN_EXACT_SCALE : maximum;
 }
 
-static const GqlValueType *
+/* §§20.21 SR 2 and 20.22 SR 4. The same primary supplies the
+ * complete domain and any exact scale used by a surrounding operation. */
+static const GqlScalarExpr *
+projection_numeric_primary(const GqlScalarExpr *expr)
+{
+	while (expr && sign_or_abs(expr))
+		expr = expr->left;
+	return expr;
+}
+
+static GqlValueType *
 projection_numeric_declaration(const GqlScalarExpr *expr)
 {
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
 		return source_column_descriptor(expr->reference);
+	if (expr->request_semantics && expr->kind == GQL_SCALAR_REFERENCE &&
+		expr->reference->unit_extremum && expr->reference->operand)
+	{
+		const GqlExpr *operand = expr->reference->operand;
+
+		/* §20.9 SR 8 c). A singleton MIN or MAX keeps the argument's
+		 * numeric alternatives. A NEXT column's carrier alone cannot
+		 * distinguish the quotient scale from the full exact range. */
+		check_stack_depth();
+		return gql_projection_site_type(operand, source_column_row(operand), false);
+	}
 	if (!conditional_operand(expr) && expr->kind != GQL_SCALAR_CAST)
 		return NULL;
 	if (expr->request_semantics)
@@ -51356,8 +51377,7 @@ projection_operand_scales(const GqlScalarExpr *expr, int *minimum)
 {
 	const GqlValueType *type;
 
-	while (expr && monadic_sign(expr))
-		expr = expr->left;
+	expr = projection_numeric_primary(expr);
 	type = expr ? projection_numeric_declaration(expr) : NULL;
 	if (type)
 		return numeric_choice_scales(type, minimum);
@@ -51378,6 +51398,7 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 	int			right_min;
 
 	check_stack_depth();
+	expr = projection_numeric_primary(expr);
 	if (!expr)
 		return GQL_UNKNOWN_EXACT_SCALE;
 	/* A captured factor needs one unambiguous exact scale. */
@@ -51432,8 +51453,6 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 		return GQL_UNKNOWN_EXACT_SCALE;
 	if (expr->kind == GQL_SCALAR_DIVIDE)
 		return GQL_EXACT_QUOTIENT_SCALE;
-	if (monadic_sign(expr))
-		return known_projection_exact_scale(expr->left);
 	left = projection_operand_scales(expr->left, &left_min);
 	right = projection_operand_scales(expr->right, &right_min);
 	if (left == GQL_UNKNOWN_EXACT_SCALE || right == GQL_UNKNOWN_EXACT_SCALE)
@@ -51452,14 +51471,13 @@ gql_open_arithmetic_type(const GqlScalarExpr *expr)
 {
 	int			scale;
 
-	/* SR 2. A sign preserves all numeric alternatives of a choice,
+	/* A sign or ABS preserves all numeric alternatives of a choice,
 	 * including one already projected through NEXT. Reducing the
 	 * declaration to a single scale would lose distinct exact types. */
-	while (expr && monadic_sign(expr))
-		expr = expr->left;
-	if (expr && expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
+	expr = projection_numeric_primary(expr);
+	if (expr && expr->kind == GQL_SCALAR_REFERENCE)
 	{
-		GqlValueType *column = source_column_descriptor(expr->reference);
+		GqlValueType *column = projection_numeric_declaration(expr);
 
 		if (column && numeric_alternatives(column))
 			return column;

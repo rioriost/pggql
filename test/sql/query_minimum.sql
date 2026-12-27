@@ -5811,6 +5811,89 @@ END $union_components$;
 ROLLBACK TO union_components;
 RELEASE union_components;
 
+-- §§20.21 SR 2 and 20.9 SR 8. Compare the declaration before reading
+-- the value. Equal quotients on the node and edge use different numeric
+-- components. NEXT and ABS exercise GQ20 and GF01 separately.
+SAVEPOINT signed_extrema;
+-- The missing edge supplies a NULL operand to MIN and MAX.
+SET LOCAL client_min_messages = error;
+CREATE FUNCTION pg_temp.signed_extrema_site(text,integer,gql.property_scalar) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_union_component' LANGUAGE C;
+DO $signed_extrema$
+DECLARE
+    base constant text := 'MATCH (n:Owner114) OPTIONAL MATCH (n)-[e:Arc114]->(b) ';
+    path record;
+    source text;
+    owner text;
+    operation record;
+    q text;
+    expected text[];
+    frame gql.property_scalar;
+    n int := 0;
+    total int;
+    matched int;
+    staged boolean;
+BEGIN
+    PERFORM gql.request('INSERT (:Owner114)-[:Arc114]->(:Leaf114),(:Dup114),(:Dup114)');
+    UPDATE ctx25.nodes SET properties=gql.pack_property_map(ARRAY['x'],ARRAY[gql.pack_exact_scalar(1.2500)])
+        WHERE 'Owner114'=ANY(labels);
+    UPDATE ctx25.edges SET properties=gql.pack_property_map(ARRAY['x'],ARRAY[gql.pack_property_scalar(1.25::float8)])
+        WHERE label='Arc114';
+    FOR path IN SELECT * FROM (VALUES
+        (base,1,false),(base||'MATCH (:Dup114) ',2,false),
+        (replace(base,':Arc114',':Gone114'),1,true),
+        (replace(base,':Owner114',':Empty114'),0,false)
+    ) t(prefix,nrows,missing) LOOP
+        FOREACH owner IN ARRAY ARRAY['n','e'] LOOP
+            source := owner||'.x/2';
+            FOREACH staged IN ARRAY ARRAY[false,true] LOOP
+                FOR operation IN SELECT * FROM (VALUES
+                    ('%s',false),('+(%s)',false),('-(%s)',true),
+                    ('MIN(%s)',false),('MAX(%s)',false),
+                    ('+MIN(%s)',false),('-MIN(%s)',true),('+MAX(%s)',false),('-MAX(%s)',true),
+                    ('MIN(-(%s))',true),('MAX(+(%s))',false),('-MIN((%s))',true),
+                    ('ABS(-(%s))',false),('-ABS(%s)',true),('ABS(MIN(%s))',false),('MAX(ABS(%s))',false),
+                    ('ABS(%s)*1',false),('ABS(%s)'||repeat('*1',256),false)
+                ) op(template,negated) LOOP
+                    expected := CASE WHEN staged THEN ARRAY['GQ20'] ELSE ARRAY[]::text[] END;
+                    IF operation.template LIKE '%ABS%' THEN expected := array_append(expected,'GF01'); END IF;
+                    q := path.prefix||CASE WHEN staged THEN 'RETURN '||source||' AS x NEXT ' ELSE '' END||
+                        'RETURN '||format(operation.template,CASE WHEN staged THEN 'x' ELSE source END)||' AS v';
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=expected AND
+                           ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=expected,q;
+                    ASSERT pg_temp.signed_extrema_site('USE ctx25 '||q,1000,NULL),q;
+                    frame := CASE WHEN owner='n' THEN
+                        gql.pack_exact_scalar(round(CASE WHEN operation.negated THEN -0.625 ELSE 0.625 END,1000))
+                        WHEN NOT path.missing THEN
+                        gql.pack_property_scalar((CASE WHEN operation.negated THEN -0.625 ELSE 0.625 END)::float8)
+                        ELSE NULL END;
+                    SELECT count(*),count(*) FILTER (WHERE
+                        pg_temp.signed_extrema_site('USE ctx25 '||q,1000,v) AND
+                        gql.property_scalar_send(v) IS NOT DISTINCT FROM gql.property_scalar_send(frame))
+                        INTO STRICT total,matched FROM gql.request(q) t(v gql.property_scalar);
+                    ASSERT total=path.nrows AND matched=total,q||' '||total||' '||matched;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=288,n;
+
+    -- §20.1 SR 7. Parentheses around the aggregate introduce an
+    -- ordinary value expression. Parentheses around its argument do not.
+    FOREACH owner IN ARRAY ARRAY['n','e'] LOOP
+        q := base||'RETURN -(MIN('||owner||'.x/2)) AS v';
+        BEGIN
+            PERFORM * FROM gql.request(q) t(v gql.property_scalar);
+            RAISE EXCEPTION 'accepted a vertical aggregate inside an ordinary expression';
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            ASSERT SQLERRM='a GQL aggregate in an ordinary value expression requires a group binding',q;
+        END;
+    END LOOP;
+END $signed_extrema$;
+ROLLBACK TO signed_extrema;
+RELEASE signed_extrema;
+
 -- §§19.6, 20.21 SR 1–3 and 21.2 SR 67. Neither a membership target
 -- nor result precision and scale choose an arithmetic operand type.
 -- ID085 supplies nullable BOOL only when no declaration is available.
