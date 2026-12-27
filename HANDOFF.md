@@ -1,3 +1,97 @@
+<a id="p1-average136"></a>
+## P1　単位 AVG の比較と中間値（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` で `5c1d217` から継続。ローカル main は `470e17a`。
+検証候補は `fd5c25c6f592be8707b7f6e76c7894132c0ff317`（tree `2a81d3c0fade8beadaf8ba0ac42dce6db754b86b`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[残件](.local-work/p0/p1-average136/fd5c25c/open.csv)を更新した。
+
+### C24・C25　§20.9 SR8(d)・GR3、§21.2 SR67
+
+[規格](.local-work/p0/p1-avg135/iso.md)と[実装](.local-work/p0/p1-avg135/plan.md)を照合した。
+単位表に残る非 NULL が 1 個なら平均はその値と等しい。既知の宣言尺度が 16,383 を超える正確数で、
+[プランナ](src/query/plan.c)が比較まで内部の正確数を保持できる場合に、単位 AVG もこの経路を使う。
+通常の尺度拡張、未確定の尺度、整列用の集約や複数行の平均には変更なし。
+§5.3.2.4 の UV007 により中間サイトの選択には実装依存の余地がある。
+
+- [回帰](test/sql/query_type_resolution.sql)の `average_peer` に 171 件。10 の −16,383 乗を半分にした
+  値を 0 と元の値の両方から区別した。裸と括弧付きの NULL の文脈型、引数と結果の精度と尺度、
+  numeric 出力時の 22003、2 倍してからの出力も確認した。[3 規則の根拠](.local-work/p0/p1-average136/fd5c25c/bookworm/delta.json)を更新し、部分判定を維持した。
+- [配布モジュールの照合](.local-work/p0/p1-average136/fd5c25c/average135.log)は各版 2,700 件中
+  165 件が 22003 から期待した真偽値か NULL に変化。別の 648 件中 150 件が値を返し、
+  12 件は 22012 に到達した。9 件は近似数の範囲検査で 22003 となった。
+  宣言 126 件、変換の対照 240 件と追加の 240 件で、乗算時と変換時の例外を区別した。
+- [libpq の既存検査](.local-work/p0/p1-average136/fd5c25c/nested127.log)は各版 7,148 件、
+  [集約の通知検査](.local-work/p0/p1-average136/fd5c25c/elimination133.log)は 5,616 件と関数統計 40 件。
+  [入力から期待値を計算](.local-work/p0/p1-average136/wire136.py)して 4 系列の差分 12・66・24・18 件と、
+  変更前の警告の保持、他の行の一致を確認した。[NULLIF と検索 CASE](.local-work/p0/p1-average136/fd5c25c/nullsum122.log)は
+  各版 315 件中 10 件と 2,016 件中 96 件が変わり、後者のうち 16 件が 22012 に到達した。
+  重複する試験は合格件数に加えない。
+
+### 次の判定　C25 の §20.21 SR1・GR5 と私有値の尺度上限
+
+[規格](.local-work/p0/p1-intermediate137/scope.md)と[コード](.local-work/p0/p1-intermediate137/code.md)を点検し、
+[同じ配布物](.local-work/p0/p1-intermediate137/README.md)で単位集約の中間値を調べた。
+[各版の記録](.local-work/p0/p1-intermediate137/check.log)は範囲 432 件、尺度と引継ぎ 1,800 件、
+末尾ゼロ・真理値・要素などの対照 570 件を 2 系列。両 flag が無診断のものは順に 432・216・30・78 件。
+22023 は出なかった。任意機能、名前付き MATCH の GA04、縦集約を直接結果枝に書いた 42000 は区別する。
+
+[圧縮乗算の境界](.local-work/p0/p1-intermediate137/limit.sql)では、尺度 16,383 の正確数を 131,072 個掛けると、
+宣言精度は 2,147,483,648。両版で直接式と 5 集約すべての比較が 54000 になった。
+[libpq](.local-work/p0/p1-intermediate137/generate.py)で直接式と AVG の発生元を
+`pg_gql_wide_exact_multiply` と確認した。ゼロでも同じ例外で、要求の状態説明がない。
+最後の因子を尺度 16,382 にすると非ゼロの積はどちらも正と判定できる。
+宣言型、内部格納、実装上限、要求の診断を分けて検証する。§20.9 GR3 は未確定。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-average136/fd5c25c/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-average136/fd5c25c/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-average136/fd5c25c/icu136.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-average136/fd5c25c/verify-aux.log)各版 246 本、
+[追加の数値試験](.local-work/p0/p1-average136/fd5c25c/scales.log)と[丸めの対照](.local-work/p0/p1-average136/fd5c25c/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-average136/fd5c25c/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,208 / 1,326 | 118 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,204 / 1,326 | 118 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-average136/fd5c25c/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,207、部分 118、未検証 0。追加対照は合格 1,203、部分 118、未検証 4。
+追加の 1 件は §23.1 D9。今回、判定の変更はない。
+
+[部分 118 件](.local-work/p0/p1-average136/fd5c25c/open.csv)。モデルは合格 306・部分 50、
+意味論は合格 1,198・部分 116。[807 方向](.local-work/p0/p1-average136/fd5c25c/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-average136/fd5c25c/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-average136/fd5c25c/audits.log)、
+[抽出した C コード](.local-work/p0/p1-average136/fd5c25c/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-average136/fd5c25c/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-average136/fd5c25c/type136.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-average136/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 402.3 MiB を削除した。
+[削除記録](.local-work/p0/p1-average136/fd5c25c/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-average136/storage71.sh)、[配布物](.local-work/p0/p1-average136/supplement69.sh)、
+[型比較](.local-work/p0/p1-average136/type119.sh)、[libpq](.local-work/p0/p1-average136/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-average136/client133.sh)、[単位 AVG](.local-work/p0/p1-average136/client135.sh)、[補助監査](.local-work/p0/p1-average136/audit69.sh)を実行する。
+
+- ソースアーカイブ `0fbb1fde524cec9d0cf4d0d53197e8350d5a873d78d0ebb93f64fc19e2f08fa0`
+- 実行入力 `32ff63c22d25a8fe7e1af9498b56aeb33558dbb75f2aab0c701ccb899ec6bfba`
+- 台帳入力 `c115fe94baf26a16ec5c8ff0982fec4e75154fe8d9cea90200c40079ad5aedc6`
+- [証拠一覧](.local-work/p0/p1-average136/evidence.sha256) `e28b1fc43b5f96a18ddde09346722237fb01b56eef0a05645c78cd5c588a7246`
+
 <a id="p1-elimination134"></a>
 ## P1　単位表の集約で NULL を除くときの警告（2026-12-28 JST）
 
