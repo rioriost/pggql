@@ -4734,6 +4734,54 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.flag('RETURN NULLIF({a:1},{a:2}) AS v') WHERE feature_id='GA04');
 END $abbreviation_predicates$;
 
+-- §§4.14.4.2–3 and 22.20. A computed open number is still a
+-- candidate beside a Boolean or string. Inspect the chosen tag before
+-- SQL coercion, and require the same outcome after materialization.
+DO $arithmetic_choices$
+DECLARE
+    item record;
+    via boolean;
+    q text;
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+    op text;
+    r record;
+    detail text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('CASE WHEN n.b THEN n.i ELSE n.f END',8,0,NULL,false),
+        ('CASE n.i WHEN 7 THEN n.f ELSE n.i END',NULL,NULL,2,false),
+        ('COALESCE(n.m,n.d)',8.250,3,NULL,false),
+        ('CASE WHEN n.b THEN +n.i ELSE TRUE END',8,0,NULL,false),
+        ('CASE n.i WHEN 7 THEN n.f+n.f ELSE ''x'' END',NULL,NULL,3,false),
+        ('COALESCE(n.i+n.i,TRUE)',15,0,NULL,false),
+        ('COALESCE(n.d*1,''x'')',8.250,3,NULL,false),
+        ('CASE WHEN n.b THEN COALESCE(n.m+1,n.i*2) ELSE TRUE END',15,0,NULL,false),
+        ('COALESCE(CASE WHEN n.b THEN ABS(n.i) ELSE FALSE END,n.f)',8,0,NULL,false),
+        ('CASE WHEN n.b THEN n.i+0 ELSE n.s*1 END',8,0,NULL,false),
+        ('CASE WHEN n.b THEN n.m+1 ELSE TRUE END',NULL,NULL,NULL,false),
+        ('COALESCE(n.m+1,n.m*2)',NULL,NULL,NULL,false),
+        ('CASE WHEN NOT n.b THEN n.i*2 ELSE FALSE END',NULL,NULL,NULL,true),
+        ('COALESCE(n.m+1,''x'')',NULL,NULL,NULL,true),
+        ('CASE n.i WHEN 7 THEN n.s ELSE n.f END',NULL,NULL,NULL,true)
+    ) AS examples(expr,want,digits,approx,bad) LOOP
+        FOREACH via IN ARRAY ARRAY[false,true] LOOP
+            op := CASE WHEN via THEN item.expr||' AS x NEXT RETURN x' ELSE '('||item.expr||')' END;
+            q := prefix||op||'+1 AS v';
+            BEGIN
+                SELECT v IS NULL AS absent, a.exact, a.approximate INTO STRICT r
+                FROM gql.request(q) t(v gql.property_scalar), LATERAL gql.unpack_numeric_scalar(v) a;
+                ASSERT NOT item.bad AND r.absent=(item.want IS NULL AND item.approx IS NULL)
+                    AND r.exact IS NOT DISTINCT FROM item.want
+                    AND scale(r.exact) IS NOT DISTINCT FROM item.digits
+                    AND r.approximate IS NOT DISTINCT FROM item.approx::float8,q;
+            EXCEPTION WHEN SQLSTATE '22G03' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT item.bad AND detail='Status: error: data exception - invalid value type',q;
+            END;
+        END LOOP;
+    END LOOP;
+END $arithmetic_choices$;
+
 -- GQ20. A scalar with a closed set of alternatives must keep its
 -- selected numeric tag across NEXT. Both the direct and NEXT
 -- forms use a closed result type. An exact 1 would round differently here.

@@ -6468,10 +6468,9 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 											 !(arm->kind == GQL_SCALAR_REFERENCE &&
 											   static_scalar_source(arm->reference, source_column_descriptor(arm->reference))))))
 			return;
-		/* Resolve a framed CASE at a result position before using its
-		 * dynamic union as one member of the enclosing CASE. */
-		if (projected_frame && input->kind != GQL_SCALAR_COALESCE &&
-			(arm->kind == GQL_SCALAR_CASE || arm->kind == GQL_SCALAR_SIMPLE_CASE))
+		/* Resolve an inner choice before the outer result consumes it.
+		 * Each static partition is local to that CASE or COALESCE. */
+		if (projected_frame && is_choice(arm))
 		{
 			if (scalar_is_open_value(arm))
 				resolve_union_operand(arm, GQL_UNION_PROJECTED_FRAME);
@@ -6483,7 +6482,10 @@ resolve_union_operand(GqlScalarExpr *input, GqlUnionUse use)
 		{
 			if (closed_frame)
 				return;
+			/* An open numeric expression carries the selected exact or
+			 * approximate value even when a sibling is not numeric. */
 			if (projected_frame && ((nested && nested->union_result) ||
+									scalar_is_arithmetic(arm) || arm->kind == GQL_SCALAR_NUMERIC_FUNC ||
 									arm->kind == GQL_SCALAR_PROPERTY ||
 									(arm->kind == GQL_SCALAR_REFERENCE && arm->reference->kind == GQL_EXPR_PROPERTY)))
 				framed_member = true;
@@ -10994,15 +10996,15 @@ resolve_result_expr(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 				resolve_union_operand(expr->compound, GQL_UNION_CLOSED_FRAME);
 			expr->map_property = scalar_projection_is_open(expr->compound);
 		}
-		else if (expr->compound->kind == GQL_SCALAR_COALESCE &&
-				 expr->compound->continues_conditional && expr->compound->open_value)
+		else if (expr->compound->kind == GQL_SCALAR_COALESCE && expr->compound->open_value)
 		{
 			/* Preserve recursive suffix conversion while allowing an
 			 * already framed projection to retain its dynamic members. */
 			if (expr->type == gql_type_oid("property_scalar") &&
 				expr->scalar_terms <= GQL_QUERY_MAX_RESULT_TERMS)
 				resolve_union_operand(expr->compound, GQL_UNION_PROJECTED_FRAME);
-			resolve_union_operand(expr->compound, GQL_UNION_FRAME);
+			if (expr->compound->continues_conditional)
+				resolve_union_operand(expr->compound, GQL_UNION_FRAME);
 		}
 		if (expr->frame_projection && expr->type == JSONBOID &&
 			expr->compound->kind == GQL_SCALAR_FIELD && dynamic_number_field(expr->compound))
@@ -51101,6 +51103,25 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 		}
 		list_free(results);
 		return scale;
+	}
+	/* §20.21 SR 1–3. NEXT publishes a declaration, not the unknown
+	 * scale of a new open property. Use only an unambiguous exact
+	 * alternative of a numeric union, independently of its FLOAT tag. */
+	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
+	{
+		GqlValueType *source = source_column_descriptor(expr->reference);
+
+		if (source && numeric_alternatives(source) && list_length(source->members) == 2 &&
+			gql_type_component(source, GQL_TYPED_FLOAT))
+		{
+			const GqlValueType *exact = gql_type_component(source, GQL_TYPED_DEC);
+
+			/* gql_open_arithmetic_type also uses the maximum scale
+			 * when no scale is known. Do not add that fallback to a
+			 * product as though it were an inferred operand scale. */
+			if (exact && exact->scale >= 0 && exact->scale != GQL_MAX_EXACT_SCALE)
+				return exact->scale;
+		}
 	}
 	if (expr->kind == GQL_SCALAR_LITERAL && !expr->value.parameter)
 	{

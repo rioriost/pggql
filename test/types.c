@@ -4990,6 +4990,61 @@ check_open_quotient_descriptor(void)
 	VERIFY(!isnull && DatumGetBool(result));
 }
 
+/* §4.14.4.2–3, §20.21. The exact alternative of a quotient
+ * does not acquire an open property's scale across a table boundary.
+ * Compare the actual planned headings, including on an empty input. */
+static void
+check_choice_arithmetic_sites(void)
+{
+	static const struct
+	{
+		const char *value;
+		int			scale;
+	} choices[] = {
+		{"CASE WHEN n.b THEN n.i/2 ELSE n.j/4 END", GQL_EXACT_QUOTIENT_SCALE},
+		{"CASE n.b WHEN TRUE THEN n.i/2 ELSE n.j/4 END", GQL_EXACT_QUOTIENT_SCALE},
+		{"COALESCE(n.i/2,n.j/4)", GQL_EXACT_QUOTIENT_SCALE},
+		{"CASE WHEN n.b THEN n.i+1 ELSE n.j+2 END", GQL_MAX_EXACT_SCALE},
+		{"COALESCE(n.i*2,n.j*4)", GQL_MAX_EXACT_SCALE}
+	};
+	static const struct
+	{
+		const char *pattern;
+		int			extra;
+	} ops[] = {{"+(%s)", 0}, {"(%s)-1", 0}, {"(%s)*1.25", 2}, {"(%s)+1e0", -1}};
+	static const char *const scopes[] = {"MATCH (n:N) RETURN ", "MATCH (n:Missing) RETURN "};
+
+	for (int i = 0; i < lengthof(scopes); i++)
+		for (int j = 0; j < lengthof(choices); j++)
+			for (int k = 0; k < lengthof(ops); k++)
+			{
+				const char *direct = psprintf("%s%s AS v", scopes[i], fixture_value(ops[k].pattern, choices[j].value));
+				const char *next = psprintf("%s%s AS x NEXT RETURN %s AS v", scopes[i], choices[j].value,
+											fixture_value(ops[k].pattern, "x"));
+				bool		floating = ops[k].extra < 0;
+				uint32		family = floating ? GQL_TYPED_FLOAT : GQL_TYPED_ANY;
+				const GqlValueType *left = checked_result_field(fixed_result_query("ctx25", direct),
+															   "v", family, true, floating ? 10 : -1);
+				const GqlValueType *right = checked_result_field(fixed_result_query("ctx25", next),
+																"v", family, true, floating ? 10 : -1);
+
+				VERIFY(!gql_type_precedence(left, right));
+				if (!floating)
+				{
+					const GqlValueType *exact;
+					const GqlValueType *approx;
+
+					VERIFY(!left->open && list_length(left->members) == 2);
+					exact = linitial(left->members);
+					approx = lsecond(left->members);
+					VERIFY(exact->family == GQL_TYPED_DEC);
+					VERIFY(exact->scale == (choices[j].scale == GQL_MAX_EXACT_SCALE ?
+											GQL_MAX_EXACT_SCALE : choices[j].scale + ops[k].extra));
+					VERIFY(approx->family == GQL_TYPED_FLOAT);
+				}
+			}
+}
+
 /* §22.18 SR 7–9. Identical dynamic result types contribute once,
  * irrespective of which numeric arm supplies the result. */
 static void
@@ -6579,6 +6634,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_shared_literal_null_sites();
 	check_open_float_context();
 	check_open_quotient_descriptor();
+	check_choice_arithmetic_sites();
 	check_open_quotient_choices();
 	check_implicit_property_order();
 	q = working_query("RETURN SESSION_USER AS u,TRUE AS b,(UNKNOWN) AS z,NULL AS d,"
