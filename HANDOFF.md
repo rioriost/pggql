@@ -1,3 +1,92 @@
+<a id="p1-isolation218"></a>
+## P1　分離水準ごとの読取りと同名グラフの変更（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `b172071` から継続した。ローカル main は `470e17a`。
+検証候補 `3fe29787e0b1a13fe1a052cb2ce4e1fe16e0eb5b`（tree `7800757a76ee8633a5dc4c49f3695f618e66c6f5`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-isolation218/3fe2978/open.csv)を参照。
+
+### §4.6.3 D1 と IE002
+
+分離水準の選択、相互作用、適用単位を[日本語](docs/phase_2_features_ja.md)と
+[英語](docs/phase_2_features_en.md)で明記した。ホストの既定値を継承するか、
+`BEGIN ISOLATION LEVEL` または最初の問い合わせやデータ変更より前の
+`SET TRANSACTION ISOLATION LEVEL` で選択する。実行部の変更は不要だった。
+[予備検査](.local-work/p0/p1-ie002217/README.md)に続き、[TAP 006](test/t/006_isolation.pl) に
+2 群の固定件数の試験を追加。次の結果を4構成と[配布物の詳細ログ](.local-work/p0/p1-isolation218/3fe2978/isolation218.log)で確認した。
+
+- 4 水準 × 確定・取消の 8 履歴で各版 96 件。別接続が挿入した後に匿名 MATCH と子 EXISTS を実行した。
+  書込み側には挿入が見え、読取り側は同一文の待機前後とも未確定の行を読まない。
+  READ UNCOMMITTED と READ COMMITTED は次の文から、REPEATABLE READ と SERIALIZABLE は
+  次の取引から確定した行を読む。GD01 の挿入は競合を作る手段としてのみ使った。
+- 新設・削除・置換・連続 DDL の 32 履歴で各版 288 件。同名作成のロック待ちを確認し、
+  先行処理の確定・取消後の診断、OID、世代、作業用スキーマの不在を検査した。
+  成功 18、重複・不存在の `42000` が 8、古いスナップショットの `40001` が 6。
+  保存済み参照の失効 `22G11`、実際のメタデータ欠落、述語競合は既存の試験で区別した。
+  [台帳差分](.local-work/p0/p1-isolation218/3fe2978/bookworm/delta.json)は §4.6.3 D1 のみ部分から合格。
+
+[1cb74d3 からの修正](HANDOFF.md#p1-int78)では、開放プロパティへの CAST の対象型を射影時に先に適用し、
+INT（INT32）と INT64 の尺度 0 を直接式・NEXT・符号・ABS・MIN・MAX で保つようにした。
+[INT・INT64 の境界値 392 件と直接・NEXT の 120 組](.local-work/p0/p1-isolation218/3fe2978/integer-casts.log)、
+[参照作成の診断](.local-work/p0/p1-isolation218/3fe2978/origin214.log)も両版で再検証した。
+
+### 次は C1 の §4.6.4 D1、§4.6.2 P1
+
+[二相コミットの試作](.local-work/p0/p1-external219/README.md)で `22012` を
+SAVEPOINT または PL/pgSQL で回復した場合と未回復・再送出を比べた。
+別接続の COMMIT PREPARED では外側と回復後の SQL 行とグラフだけが残る。
+ROLLBACK PREPARED と未回復の終了ではどちらも残らない。
+[追加対照](.local-work/p0/p1-rollback220/README.md)は各版 32 履歴 208 件。
+REPEATABLE READ と SERIALIZABLE の両方でグラフ置換に起因する `40001` と
+ゼロ除算の `22012` を比較した。どちらも回復後に当初の XID で準備できた。
+ホストのサブトランザクションの取消しを GQL 取引の暗黙の終了と扱う根拠は未確定。
+§4.6.1 D1～3、§4.6.2 D5、§4.7.3 L1.7、§8.3 と照合し、終了の単位と再試行の扱いを再点検する。
+試作は4構成の回帰に未統合で、合格には算入しない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-isolation218/3fe2978/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-isolation218/3fe2978/icu218.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-isolation218/3fe2978/verify-aux.log)各版 246 本、
+[クラスターごとの入力照合](.local-work/p0/p1-isolation218/3fe2978/groups218.log)、[追加の数値試験](.local-work/p0/p1-isolation218/3fe2978/scales.log)と[丸めの対照](.local-work/p0/p1-isolation218/3fe2978/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-isolation218/3fe2978/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 250 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,211 / 1,326 | 115 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,207 / 1,326 | 115 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-isolation218/3fe2978/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,210、部分 115、未検証 0。追加対照は合格 1,206、部分 115、未検証 4。
+追加の 1 件は §23.1 D9。今回の判定変更は §4.6.3 D1 のみ。
+
+[部分 115 件](.local-work/p0/p1-isolation218/3fe2978/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,201・部分 113。[807 方向](.local-work/p0/p1-isolation218/3fe2978/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-isolation218/3fe2978/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-isolation218/3fe2978/audits.log)、
+[抽出した C コード](.local-work/p0/p1-isolation218/3fe2978/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-isolation218/3fe2978/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-isolation218/3fe2978/type218.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-isolation218/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 403.6 MiB を削除した。
+[削除記録](.local-work/p0/p1-isolation218/3fe2978/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+追加 SQL は [コンテナを共用](.local-work/p0/p1-isolation218/batches214.py)した。SQL ごとにクラスターを初期化し、配布モジュールと入力を照合した。
+事前検査と試作の中間生成物 43.8 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-isolation218/storage71.sh)、[配布物](.local-work/p0/p1-isolation218/supplement69.sh)、
+[型比較](.local-work/p0/p1-isolation218/type119.sh)、[libpq](.local-work/p0/p1-isolation218/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-isolation218/client133.sh)、[単位 AVG](.local-work/p0/p1-isolation218/client135.sh)、[広い尺度](.local-work/p0/p1-isolation218/client139.sh)、[集約の中間値](.local-work/p0/p1-isolation218/client140.sh)、[極値と BOOL](.local-work/p0/p1-isolation218/client144.sh)、[論理式と診断](.local-work/p0/p1-isolation218/client147.sh)、[積と比較位置](.local-work/p0/p1-isolation218/client151.sh)、[単位極値](.local-work/p0/p1-isolation218/client154.sh)、[投影と変換](.local-work/p0/p1-isolation218/client157.sh)、[グループ集約](.local-work/p0/p1-isolation218/client159.sh)、[極値と比較相手](.local-work/p0/p1-isolation218/client164.sh)、[長さと単位極値](.local-work/p0/p1-isolation218/client169.sh)、[独立した算術式](.local-work/p0/p1-isolation218/client174.sh)、[極値を含む比較](.local-work/p0/p1-isolation218/client181.sh)、[積と集約](.local-work/p0/p1-isolation218/client186.sh)、[固定の加減算](.local-work/p0/p1-isolation218/client192.sh)、[格納尺度の上限](.local-work/p0/p1-isolation218/client197.sh)、[参照プロパティ](.local-work/p0/p1-isolation218/client201.sh)、[行数の検査](.local-work/p0/p1-isolation218/client206.sh)、[COUNT の抽出と照合](.local-work/p0/p1-isolation218/count206.sh)、[参照の診断](.local-work/p0/p1-isolation218/client214.sh)、[分離水準](.local-work/p0/p1-isolation218/client218.sh)、[補助監査](.local-work/p0/p1-isolation218/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `07922211657a3b55d2dc580d24a6845d42b502f3bddc03014a42833c34d17556`
+- ソースアーカイブ `88f0894ccad51121ab7fcbcac5bb3ed96040ce689c061676437eb0d8fff36ac9`
+- 実行入力 `61cde8746a93e36075c667a1df9f9f92fae268557e75c2ec73e3be06ddbd2f3d`
+- 台帳入力 `504ae2e7594512f5fee6a4a8b4463841d18aa9d50f9bd06a37c95bd4323f4893`
+- [証拠一覧](.local-work/p0/p1-isolation218/evidence.sha256) `4bd624361d98285f2d755192dcef9315b3bd2f3c75a5431bd74679273552becc`
+
 <a id="p1-status214"></a>
 ## P1　参照作成時の SQL エラーと要求自身の主診断（2026-12-28 JST）
 
