@@ -2351,6 +2351,57 @@ BEGIN
     END LOOP;
     ASSERT n=312,n;
 END $extremum_comparison_flags$;
+
+-- §§20.7, 20.9 SR 8 c), 22.13 and 22.14. Only the result positions
+-- of a choice constrain the declaration compared outside it.
+DO $null_choice_comparisons$
+DECLARE
+    peer text;
+    fn text;
+    arg text;
+    item record;
+    q text;
+    marked text;
+    pos integer;
+    site integer;
+    n integer := 0;
+    other integer[];
+    expected integer[];
+BEGIN
+    FOREACH peer IN ARRAY ARRAY['n.word','CASE WHEN TRUE THEN TRUE ELSE 1 END',
+        'CASE WHEN FALSE THEN TRUE ELSE 1 END','CASE WHEN TRUE THEN TRUE ELSE UNKNOWN END'] LOOP
+        FOREACH fn IN ARRAY ARRAY['#','MIN(#)','MAX(ALL #)','MIN(DISTINCT #)'] LOOP
+            FOREACH arg IN ARRAY ARRAY['COALESCE(NULL,NULL)','COALESCE(NULL,(NULL),NULL)',
+                'NULLIF(NULL,1)','NULLIF(NULL,TRUE)','COALESCE(NULLIF(NULL,1),NULL)',
+                'NULLIF(COALESCE(NULL,NULL),1)','CASE WHEN TRUE THEN (NULL) ELSE NULL END',
+                'CASE 1 WHEN 1 THEN NULL ELSE (NULL) END'] LOOP
+                FOR item IN SELECT * FROM (VALUES
+                    ('# ~= @'),('@ ~<> #'),('# ~< @'),('@ ~>= #'),
+                    ('CASE # WHEN ~@ THEN TRUE ELSE FALSE END'),
+                    ('CASE @ WHEN ~= # THEN TRUE ELSE FALSE END'),
+                    ('~NULLIF(#,@) IS NULL')
+                ) t(body) LOOP
+                    marked := CASE WHEN peer='n.word' THEN 'MATCH (n:FlagProbe) ' ELSE '' END ||
+                        'RETURN '||replace(replace(item.body,'#',replace(fn,'#',arg)),'@',peer)||' AS v';
+                    pos := strpos(marked,'~');
+                    q := replace(marked,'~','');
+                    site := CASE WHEN item.body LIKE '~NULLIF%' OR peer LIKE '%UNKNOWN%' THEN NULL ELSE pos END;
+                    other := CASE WHEN peer='n.word' THEN ARRAY[1] ELSE ARRAY[]::integer[] END;
+                    expected := CASE WHEN site IS NULL THEN other ELSE other||site END;
+                    IF peer<>'n.word' THEN other := expected; END IF;
+                    ASSERT ARRAY(SELECT character_position::integer FROM gql.flag(q)
+                                 WHERE feature_id='GA04' ORDER BY 1)=other,q;
+                    ASSERT ARRAY(SELECT character_position::integer FROM gql.flag(q,'flag_compare_open')
+                                 WHERE feature_id='GA04' ORDER BY 1)=expected,q;
+                    ASSERT ARRAY(SELECT character_position::integer FROM gql.flag(q,'flag_compare_closed')
+                                 WHERE feature_id='GA04' ORDER BY 1)=other,q;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=896,n;
+END $null_choice_comparisons$;
 ROLLBACK;
 
 -- §§20.9 SR8b and 22.14 CR1. MIN and MAX compare the declared

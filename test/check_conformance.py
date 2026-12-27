@@ -1678,6 +1678,9 @@ class InventoryTests(unittest.TestCase):
         for key in ("19.3:SR2", "20.9:SR8", "21.2:SR67", "22.13:SR2"):
             self.assertIn("query_iso_flags/extremum_comparison_flags", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
+        for key in ("19.3:SR2", "20.7:SR1", "21.2:SR67", "22.13:SR2"):
+            self.assertIn("query_iso_flags/null_choice_comparisons", rules[key].tests.split(), key)
+            self.assertEqual(rules[key].verdict, "partial", key)
         self.assertIn("query_minimum/unit_ranges", rules["20.9:GR3"].tests.split())
         for key in ("23.1:2202F", "23.1:22G0B"):
             self.assertEqual(rules[key].scope, "excluded", key)
@@ -2073,6 +2076,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(rules["20.8:GR4"].scope, "excluded")
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.21:SR1", "20.21:SR2"):
             self.assertIn("query_minimum/dynamic_scale", rules[key].tests.split())
+            self.assertIn("query_minimum/integer_product", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, "partial")
         for key in ("20.21:SR1", "20.21:GR5", "20.9:GR3"):
             self.assertIn("query_type_resolution/wide_replay_scale64", rules[key].tests.split(), key)

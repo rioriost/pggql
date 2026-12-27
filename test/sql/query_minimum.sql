@@ -6391,6 +6391,68 @@ BEGIN
     ASSERT ordinary=14,ordinary;
     ASSERT controls=34,controls;
 END $dynamic_scale$;
+
+-- §§20.8 SR 6 and 20.21 SR 1–2. Integer property CAST fixes one
+-- factor's scale at zero. A quotient has a known scale in the exact
+-- component, whereas addition to an open property remains deferred.
+DO $integer_product$
+DECLARE
+    args constant gql.parameter[] := ARRAY[]::gql.parameter[];
+    target text;
+    factor text;
+    rest text;
+    prefix text;
+    empty_input boolean;
+    rev boolean;
+    mode int;
+    a text;
+    b text;
+    q text;
+    stmt text;
+    places int;
+    wanted numeric;
+    n int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:IntegerProduct {v:2,i:3})');
+    FOREACH empty_input IN ARRAY ARRAY[false,true] LOOP
+        prefix := 'MATCH (n:'||CASE WHEN empty_input THEN 'NoIntegerProduct' ELSE 'IntegerProduct' END||') ';
+        FOREACH target IN ARRAY ARRAY['INT','INT64','INT16','INT32'] LOOP
+            FOREACH factor IN ARRAY ARRAY['#','+(#)','-(#)','ABS(#)'] LOOP
+                FOREACH rest IN ARRAY ARRAY['(n.i/2)','(n.i+1)'] LOOP
+                    places := CASE WHEN rest='(n.i/2)' THEN 1000 ELSE 16383 END;
+                    wanted := CASE WHEN rest='(n.i/2)' THEN 3 ELSE 8 END *
+                              CASE WHEN factor='-(#)' THEN -1 ELSE 1 END;
+                    FOR mode IN 0..2 LOOP
+                        a := replace(factor,'#','CAST(n.v AS '||target||')');
+                        b := rest;
+                        IF mode=1 THEN
+                            q := prefix||'RETURN '||a||' AS a,'||b||' AS b NEXT ';
+                            a := 'a';
+                            b := 'b';
+                        ELSIF mode=2 THEN
+                            q := prefix||'RETURN n.v AS x,n.i AS y NEXT ';
+                            a := replace(a,'n.v','x');
+                            b := replace(b,'n.i','y');
+                        ELSE
+                            q := prefix;
+                        END IF;
+                        FOREACH rev IN ARRAY ARRAY[false,true] LOOP
+                            stmt := q||'RETURN '||CASE WHEN rev THEN b||'*'||a ELSE a||'*'||b END||' AS v';
+                            ASSERT pg_temp.dynamic_component(stmt,places,NULL,args),stmt;
+                            ASSERT (SELECT count(*)=(NOT empty_input)::int AND count(*) FILTER (WHERE
+                                        pg_temp.dynamic_component(stmt,places,v,args) AND
+                                        (gql.unpack_numeric_scalar(v)).exact=wanted AND
+                                        (gql.unpack_numeric_scalar(v)).approximate IS NULL)=count(*)
+                                    FROM gql.request(stmt,args) t(v gql.property_scalar)),stmt;
+                            n := n+1;
+                        END LOOP;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=384,n;
+END $integer_product$;
 ROLLBACK TO dynamic_scale;
 RELEASE dynamic_scale;
 

@@ -15041,6 +15041,29 @@ flag_field_family(GqlSortScope scope, const GqlExpr *ref)
 	return shape.family;
 }
 
+/* §20.7 SR 1–2. Inspect result positions only. A CASE condition
+ * and the right side of NULLIF contribute no result type. A missing
+ * type in a comparison shape alone does not establish an untyped NULL. */
+static bool
+flag_null_results(const GqlScalarExpr *expr)
+{
+	check_stack_depth();
+	while (expr)
+	{
+		const GqlScalarExpr *first = conditional_result_child(expr, false);
+		const GqlScalarExpr *next = conditional_result_child(expr, true);
+
+		if (expr->object_family || !scalar_direct_property_source(expr))
+			return false;
+		if (!first)
+			return case_literal_family(expr) == GQL_TYPED_NULL;
+		if (next && !flag_null_results(first))
+			return false;
+		expr = next ? next : first;
+	}
+	return false;
+}
+
 static bool
 flag_contextual_null(const GqlScalarExpr *literal)
 {
@@ -15056,8 +15079,7 @@ flag_contextual_null(const GqlScalarExpr *literal)
 			set->operand && set->operand->kind == GQL_EXPR_COMPOUND)
 			literal = set->operand->compound;
 	}
-	return case_literal_family(literal) == GQL_TYPED_NULL &&
-		scalar_direct_property_source(literal);
+	return flag_null_results(literal);
 }
 
 static bool

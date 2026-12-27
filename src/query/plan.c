@@ -51494,6 +51494,11 @@ projection_numeric_primary(const GqlScalarExpr *expr)
 static GqlValueType *
 projection_numeric_declaration(const GqlScalarExpr *expr)
 {
+	/* §§20.8 SR 6 and 20.21 SR 1–2. A folded integer property
+	 * CAST has scale zero even inside a dynamic arithmetic operand.
+	 * Use the same target declaration as a projected NEXT column. */
+	if (expr->kind == GQL_SCALAR_REFERENCE && integer_property_cast(expr->reference))
+		return gql_projection_site_type(expr->reference, NULL, false);
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
 		return source_column_descriptor(expr->reference);
 	if (expr->request_semantics && expr->kind == GQL_SCALAR_REFERENCE &&
