@@ -2909,6 +2909,51 @@ BEGIN
     PERFORM gql.request('DROP GRAPH assignment_null_sites');
 END $assignment_null_sites$;
 
+-- §4.17.3. Optional typed initializers fix the destination before
+-- the selection. A material destination must reject the missing arm.
+DO $fixed_null_target$
+DECLARE
+    t record;
+    scoped boolean;
+    required boolean;
+    test text;
+    arg text;
+    q text;
+    actual boolean;
+    target text;
+    detail text;
+    n int := 0;
+BEGIN
+    FOR t IN SELECT * FROM (VALUES
+        ('BOOL','FALSE'),('INT','-17'),('DECIMAL(8,3)','1.200'),
+        ('FLOAT64','1.25e0'),('STRING','''abc''')
+    ) a(domain_name,lit) LOOP
+        FOREACH required IN ARRAY ARRAY[false,true] LOOP
+            target := t.domain_name||CASE WHEN required THEN ' NOT NULL' ELSE '' END;
+            FOREACH scoped IN ARRAY ARRAY[false,true] LOOP
+                FOREACH test IN ARRAY ARRAY['TRUE','FALSE','UNKNOWN'] LOOP
+                    arg := format('CASE WHEN %s THEN %s END',test,t.lit);
+                    q := CASE WHEN scoped THEN
+                        format('RETURN LET x TYPED %s = %s IN x IS NULL END AS v',target,arg)
+                    ELSE
+                        format('LET x TYPED %s = %s RETURN x IS NULL AS v',target,arg)
+                    END;
+                    BEGIN
+                        SELECT v INTO STRICT actual FROM gql.request(q) AS outrow(v boolean);
+                        ASSERT actual=(test<>'TRUE') AND NOT (actual AND required),q;
+                    EXCEPTION WHEN null_value_not_allowed THEN
+                        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                        ASSERT required AND test<>'TRUE' AND
+                            detail='Status: error: data exception - null value not allowed',q;
+                    END;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=60,n;
+END $fixed_null_target$;
+
 -- §22.10 GR 4 b. Use the original property frames for NEXT
 -- constructor assignments. Every consumer must see the same store,
 -- including a field projected after a sibling has overflowed.

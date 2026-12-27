@@ -15365,3 +15365,75 @@ pg_gql_test_set_operands(PG_FUNCTION_ARGS)
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* §§4.17.3 and 14.11. The bits refer to source parameters, independent
+ * of both public column order and the record's canonical field order. */
+PG_FUNCTION_INFO_V1(pg_gql_test_parameter_row);
+
+Datum
+pg_gql_test_parameter_row(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	int			scale = PG_GETARG_INT32(2);
+	int			mask = PG_GETARG_INT32(3);
+	bool		reversed = PG_GETARG_BOOL(4);
+	bool		combined = PG_GETARG_BOOL(5);
+	const char *names[] = {"z", "a", "b", "s", "u"};
+	GqlQuery   *query;
+	GqlTypeTest *record;
+	GqlTypedLimit *limit;
+	ListCell   *lc;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(1));
+	VERIFY(list_length(query->projections) == lengthof(names));
+	VERIFY(list_length(checked_return_row(query)->fields) == lengthof(names));
+	record = gql_compile_type_test(query->sites->composite.result->element);
+	VERIFY(record->not_null && list_length(record->limits) == 1);
+	limit = linitial(record->limits);
+	VERIFY(limit->type == RECORDOID && list_length(limit->fields) == lengthof(names));
+	foreach(lc, query->projections)
+	{
+		const GqlExpr *expr = lfirst(lc);
+		int			pos = foreach_current_index(lc);
+		int			arg = reversed ? lengthof(names) - 1 - pos : pos;
+		bool		nullable = (mask & (1 << arg)) != 0;
+		const GqlValueType *type;
+		GqlValueType *field;
+		const GqlValueType *published;
+		ListCell   *fc;
+		int			found = 0;
+
+		VERIFY(expr->alias && !strcmp(expr->alias, names[arg]));
+		type = gql_projection_site_type(expr, query->sites->return_row.record, true);
+		field = gql_closed_field_type(query->sites->projection.output.table->element, expr->alias);
+		published = gql_closed_field_type(query->sites->composite.result->element, expr->alias);
+		VERIFY(field && type && !gql_type_precedence(field, type));
+		VERIFY(published && !gql_type_precedence(field, published));
+		VERIFY(field->nullable == nullable && gql_compile_type_test(field)->not_null == !nullable);
+		foreach(fc, limit->fields)
+		{
+			const GqlTypeTest *child = lfirst(fc);
+
+			if (!strcmp(child->name, expr->alias))
+			{
+				VERIFY(child->not_null == !nullable);
+				found++;
+			}
+		}
+		VERIFY(found == 1);
+		if (arg == 2 || arg == 3)
+			VERIFY(field->family == (arg == 2 ? GQL_TYPED_BOOL : GQL_TYPED_STRING));
+		else
+		{
+			GqlNumericDescriptor descriptor;
+			const char *expected = arg == 0 ? psprintf("DECIMAL(%d,%d)", 131072 + scale, scale) :
+				arg == 1 ? "FLOAT64" : combined ? "DECIMAL(131072,0)" : "INT32";
+
+			VERIFY(gql_numeric_descriptor(field, &descriptor));
+			VERIFY(!strcmp(descriptor.preferred, expected));
+		}
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}

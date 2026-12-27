@@ -5350,6 +5350,216 @@ ROLLBACK TO mixed_reference_choice;
 RELEASE mixed_reference_choice;
 DROP FUNCTION pg_temp.bound_choice(text,gql.parameter[],text,boolean);
 
+-- §§4.17.3 and 14.11. Check the five declarations before supplying the
+-- SQL result types, including on empty input. Compare exact scale, the
+-- sign of floating zero and every UTF-8 byte, including embedded NUL.
+CREATE FUNCTION pg_temp.parameter_row(text,gql.parameter[],integer,integer,boolean,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_parameter_row' LANGUAGE C STRICT;
+DO $parameter_rows$
+DECLARE
+    args gql.parameter[];
+    sample record;
+    ex numeric;
+    ap float8;
+    flag boolean;
+    bytes bytea;
+    i32 integer;
+    src record;
+    mode record;
+    ord text;
+    rev boolean;
+    q text;
+    cols text;
+    types text;
+    matched boolean;
+    n integer := 0;
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        ('1.00','1',false,'610062'),
+        ('9007199254740993.000','-0',true,'610063'),
+        ('0','1.5',false,'')
+    ) vals(ex,ap,b,str) LOOP
+        FOR mask IN 0..31 LOOP
+            ex := CASE WHEN mask & 1 = 0 THEN sample.ex::numeric END;
+            ap := CASE WHEN mask & 2 = 0 THEN sample.ap::float8 END;
+            flag := CASE WHEN mask & 4 = 0 THEN sample.b END;
+            bytes := CASE WHEN mask & 8 = 0 THEN decode(sample.str,'hex') END;
+            i32 := CASE WHEN mask & 16 = 0 THEN -2147483647 END;
+            args := ARRAY[
+                ROW('b',coalesce(gql.pack_property_scalar(flag),gql.pack_null_parameter('boolean')))::gql.parameter,
+                ROW('u',coalesce(gql.pack_property_scalar(i32),gql.pack_null_parameter('int')))::gql.parameter,
+                ROW('i',coalesce(gql.pack_exact_scalar(ex),
+                    gql.pack_null_parameter('numeric',scale(sample.ex::numeric))))::gql.parameter,
+                ROW('s',coalesce(gql.pack_property_scalar(bytes),gql.pack_null_parameter('text')))::gql.parameter,
+                ROW('f',coalesce(gql.pack_property_scalar(ap),gql.pack_null_parameter('float8')))::gql.parameter];
+            FOR src IN SELECT * FROM (VALUES
+                ('',1),('MATCH (:SliceRow) ',2),('MATCH (:SliceEmpty) ',0)
+            ) AS r(prefix,nrows) LOOP
+                FOR mode IN SELECT * FROM (VALUES
+                    ('ALL ',src.nrows),('DISTINCT ',least(src.nrows,1))
+                ) AS m(quantifier,wanted) LOOP
+                    FOREACH ord IN ARRAY ARRAY['',' ORDER BY z DESC, a'] LOOP
+                        FOREACH rev IN ARRAY ARRAY[false,true] LOOP
+                            cols := CASE WHEN rev THEN '$u AS u,$s AS s,$b AS b,$f AS a,$i AS z'
+                                         ELSE '$i AS z,$f AS a,$b AS b,$s AS s,$u AS u' END;
+                            types := CASE WHEN rev THEN 'u integer,s gql.property_scalar,b boolean,a float8,z numeric'
+                                          ELSE 'z numeric,a float8,b boolean,s gql.property_scalar,u integer' END;
+                            q := src.prefix||'RETURN '||mode.quantifier||cols||ord;
+                            ASSERT NOT EXISTS (SELECT FROM gql.flag(q))
+                                AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                            ASSERT pg_temp.parameter_row(q,args,scale(sample.ex::numeric),mask,rev,false),q;
+                            EXECUTE 'SELECT count(*)=$3 AND count(*) FILTER (WHERE z::text IS NOT DISTINCT FROM $4
+                                AND float8send(a) IS NOT DISTINCT FROM float8send($5) AND b IS NOT DISTINCT FROM $6
+                                AND (gql.unpack_property_scalar(s)).utf8 IS NOT DISTINCT FROM $7
+                                AND u IS NOT DISTINCT FROM $8)=$3 FROM gql.request($1,$2) t('||types||')'
+                                INTO STRICT matched USING q,args,mode.wanted,ex::text,ap,flag,bytes,i32;
+                            ASSERT matched,format('%s mask=%s sample=%s',q,mask,sample);
+                            n := n+1;
+                        END LOOP;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=2304,n;
+END $parameter_rows$;
+
+-- §4.17.3. Keep the source types and destination declarations fixed.
+-- A missing ELSE allows NULL regardless of the selected branch.
+DO $conditional_rows$
+DECLARE
+    args gql.parameter[];
+    q text;
+    key text;
+    cols text;
+    prefix text;
+    expected int;
+    fallback boolean;
+    nulls int;
+    matched boolean;
+    n integer := 0;
+BEGIN
+    FOR mask IN 0..31 LOOP
+        args := ARRAY[
+            ROW('i',gql.pack_exact_scalar(9007199254740993.00))::gql.parameter,
+            ROW('f',gql.pack_property_scalar('-0'::float8))::gql.parameter,
+            ROW('b',gql.pack_property_scalar(false))::gql.parameter,
+            ROW('s',gql.pack_property_scalar(decode('610062','hex')))::gql.parameter,
+            ROW('u',gql.pack_property_scalar(-17))::gql.parameter];
+        FOREACH fallback IN ARRAY ARRAY[false,true] LOOP
+            nulls := CASE WHEN fallback THEN 0 ELSE mask END;
+            cols := '';
+            FOR k IN 0..4 LOOP
+                key := substr('ifbsu',k+1,1);
+                cols := cols||CASE WHEN k=0 THEN '' ELSE ',' END||
+                    format('CASE WHEN %s THEN $%s%s END AS %s',
+                        CASE WHEN (mask & (1<<k))=0 THEN 'TRUE' ELSE 'FALSE' END,key,
+                        CASE WHEN fallback THEN ' ELSE $'||key ELSE '' END,substr('zabsu',k+1,1));
+            END LOOP;
+            FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceRow) ','MATCH (:SliceEmpty) '] LOOP
+                expected := CASE prefix WHEN '' THEN 1 WHEN 'MATCH (:SliceRow) ' THEN 2 ELSE 0 END;
+                q := prefix||'RETURN '||cols||' ORDER BY z DESC, a';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.parameter_row(q,args,2,CASE WHEN fallback THEN 0 ELSE 31 END,false,true),q;
+                SELECT count(*)=expected AND count(*) FILTER (WHERE
+                    z::text IS NOT DISTINCT FROM CASE WHEN nulls & 1 = 0 THEN '9007199254740993.00' END AND
+                    float8send(a) IS NOT DISTINCT FROM CASE WHEN nulls & 2 = 0 THEN float8send('-0'::float8) END AND
+                    b IS NOT DISTINCT FROM CASE WHEN nulls & 4 = 0 THEN false END AND
+                    (gql.unpack_property_scalar(s)).utf8 IS NOT DISTINCT FROM
+                        CASE WHEN nulls & 8 = 0 THEN decode('610062','hex') END AND
+                    u::text IS NOT DISTINCT FROM CASE WHEN nulls & 16 = 0 THEN '-17' END)=expected
+                INTO STRICT matched FROM gql.request(q,args) t(z numeric,a float8,b boolean,s gql.property_scalar,u integer);
+                ASSERT matched,q;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=192,n;
+END $conditional_rows$;
+DROP FUNCTION pg_temp.parameter_row(text,gql.parameter[],integer,integer,boolean,boolean);
+
+-- §4.17.3. A complemented anonymous row is distinct from no row.
+-- Observe the descriptor separately from every value on each row.
+CREATE FUNCTION pg_temp.optional_site(text,text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_null_site' LANGUAGE C STRICT;
+DO $optional_null_rows$
+DECLARE
+    item record;
+    src record;
+    ordering text;
+    matched boolean;
+    q text;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('COUNT(*)','EXACT NUMERIC DATA',false,'bigint','1'),
+        ('COUNT(NULLIF(1,1))','EXACT NUMERIC DATA',false,'bigint','0'),
+        ('MAX(CASE WHEN UNKNOWN THEN 1 END)','EXACT NUMERIC DATA',true,'numeric',NULL),
+        ('MIN(CASE WHEN UNKNOWN THEN 1 ELSE 2 END)','EXACT NUMERIC DATA',false,'numeric','2'),
+        ('MIN(CASE WHEN UNKNOWN THEN TRUE END) IS UNKNOWN','BOOLEAN DATA',false,'boolean','true'),
+        ('NOT (MAX(NULLIF(1,1))=1)','BOOLEAN DATA',true,'boolean',NULL),
+        ('LEFT(''ab'',MIN(CASE WHEN UNKNOWN THEN 1 END))','STRING DATA',true,'text',NULL),
+        ('RIGHT(''ab'',COUNT(NULLIF(1,1)))','STRING DATA',false,'text',''),
+        ('LEFT(''ab'',CHAR_LENGTH(NULLIF(''x'',''x'')))||''y''','STRING DATA',true,'text',NULL),
+        ('CASE WHEN COUNT(*)=1 THEN TRUE END','BOOLEAN DATA',true,'boolean','true')
+    ) a(expr,base,nullable,carrier,want) LOOP
+        FOR src IN SELECT * FROM (VALUES
+            ('',1),('MATCH (:SliceRow) ',2),('MATCH (:SliceEmpty) ',0),
+            ('OPTIONAL MATCH (:SliceEmpty) ',1),('OPTIONAL MATCH (:SliceRow) ',2)
+        ) p(prefix,nrows) LOOP
+            FOREACH ordering IN ARRAY ARRAY['',' ORDER BY v DESC'] LOOP
+                q := src.prefix||'RETURN '||item.expr||' AS v'||ordering;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.optional_site('USE ctx25 '||q,item.base,item.nullable),q;
+                EXECUTE 'SELECT count(*)=$2 AND count(*) FILTER (WHERE v::text IS NOT DISTINCT FROM $3)=$2
+                    FROM gql.request($1) t(v '||item.carrier||')'
+                    INTO STRICT matched USING q,src.nrows,item.want;
+                ASSERT matched,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $optional_null_rows$;
+DROP FUNCTION pg_temp.optional_site(text,text,boolean);
+
+SAVEPOINT implicit_property_rows;
+-- §§4.14.3 and 4.17.3. Inspect the two owners inside the EXISTS
+-- predicate, without projecting an open column or using a typed store.
+DO $implicit_property_rows$
+DECLARE
+    props gql.property_map := gql.pack_property_map(
+        ARRAY['b','j','i','d','f','s','z'], ARRAY[
+            gql.pack_property_scalar(false),gql.pack_property_scalar(7),
+            gql.pack_property_scalar('-9223372036854775808'::bigint),
+            gql.pack_exact_scalar(9007199254740993.00),gql.pack_property_scalar('-0'::float8),
+            gql.pack_property_scalar(decode('610062','hex')),NULL]);
+    owner_name text;
+    item record;
+    q text;
+    actual boolean;
+BEGIN
+    PERFORM gql.request('INSERT (:AssignmentStart)-[:AssignmentEdge]->(:AssignmentEnd)');
+    UPDATE ctx25.nodes SET properties=props WHERE 'AssignmentStart'=ANY(labels);
+    UPDATE ctx25.edges SET properties=props WHERE label='AssignmentEdge';
+    FOREACH owner_name IN ARRAY ARRAY['n','e'] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('%.b IS FALSE',true),('%.b IS UNKNOWN',false),
+            ('%.j+1=8',true),('%.i+1=-9223372036854775807',true),
+            ('%.d-9007199254740992=1',true),('%.f+1=1',true),
+            ('%.s IS NULL',false),('%.s IS NOT NULL',true),
+            ('CHAR_LENGTH(%.s)=3',true),('CHAR_LENGTH(%.s)=1',false),
+            ('%.z IS NULL',true),('%.missing IS NULL',true),
+            ('(%.z+1) IS NOT NULL',false),('(%.missing+1) IS NOT NULL',false)
+        ) a(term,want) LOOP
+            q := format('RETURN EXISTS { (n:AssignmentStart)-[e:AssignmentEdge]->() WHERE %s } AS v',
+                        replace(item.term,'%',owner_name));
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            SELECT v INTO STRICT actual FROM gql.request(q) t(v boolean);
+            ASSERT actual=item.want,q;
+        END LOOP;
+    END LOOP;
+END $implicit_property_rows$;
+ROLLBACK TO implicit_property_rows;
+RELEASE implicit_property_rows;
+
 -- §§19.6, 20.21 SR 1–3 and 21.2 SR 67. Neither a membership target
 -- nor result precision and scale choose an arithmetic operand type.
 -- ID085 supplies nullable BOOL only when no declaration is available.
