@@ -1,3 +1,94 @@
+<a id="p1-status214"></a>
+## P1　参照作成時の SQL エラーと要求自身の主診断（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `23bba2e` から継続した。ローカル main は `470e17a`。
+検証候補 `e46d176e17251670bb34f19dfa345e7d54a78da8`（tree `17945c75c91194ab5549df445ff6c0da45310e2a`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-status214/e46d176/open.csv)を参照。
+
+### §4.9.2 D5、IA002、§4.4.4 D6、§23.1
+
+[前回の試作](.local-work/p0/p1-issuance208/README.md)はグラフや要素の欠落を扱った。
+[今回の修正前の再現](.local-work/p0/p1-before209/README.md)では、行セキュリティのポリシーが
+SQL の `gql.pack_node_reference`・`gql.pack_edge_reference` を呼ぶと、スキーマの USAGE や
+表の SELECT が不足したときも外側の要求の主診断に `42000` が混入した。
+[要求の状態](src/query/request_dispatch.h)で SQL による参照発行中かを識別し、
+[実行部](src/query/execute.c)で発行中は SQLSTATE と説明を保ったまま要求例外の印を付けない。
+ポリシーでエラーを捕捉しても同じ要求の報告を再開できるようにした。
+[クライアントの説明](docs/client_status_ja.md)を更新した。
+
+[クライアント](test/client.c)と [TAP 005](test/t/005_client.pl)で先行警告後の失敗と回復を検査。
+[SQL の回帰](test/sql/query_graph_ddl.sql) `reference_origin` でポリシーが SQL の失敗を捕捉した直後、
+GQL の参照読取りで非可視の `42000` が正しく発行され、行が見えるようになると成功し、
+削除後は `22G11` になることをノードと辺で確認した。
+初回の `8316840` は試験が SQL の ROLLBACK 後も GQL セッションにグラフを残し、
+[後続試験で失敗](.local-work/p0/p1-session213/README.md)。[失敗ログ](.local-work/p0/p1-origin211/README.md)を圧縮保存し、
+この候補の結果は合格に算入しない。ロールバック前に SESSION CLOSE を実行して全構成を再ビルドした。
+
+[配布用の両版](.local-work/p0/p1-status214/e46d176/origin214.log)で各 16 件の誤分類を修正。
+各 8 件は権限不足、各 8 件は先行警告ありで両群には重複がある。単独 SQL 10 件と正常な発行 4 件は不変。
+[行数検査](.local-work/p0/p1-status214/e46d176/rows206.log)と
+[INT・INT64 の境界値 392 件と直接・NEXT の 120 組](.local-work/p0/p1-status214/e46d176/integer-casts.log)も両版で再検証した。
+[台帳差分](.local-work/p0/p1-status214/e46d176/bookworm/delta.json)は 4 件の試験と根拠だけ。
+§4.9.2 D5 と `42000` は未分類の報告経路と優先順位が残るため部分判定を維持した。
+特に SQL と内部処理が共有する関数の発生元を確認する必要がある。
+
+### 次は C1 の §4.6.3 D1 と IE002
+
+[分離水準の追加調査](.local-work/p0/p1-isolation215/README.md)は本候補の配布用両版で実行した。
+匿名 MATCH と子 EXISTS の 4 水準 × COMMIT・ROLLBACK の 8 履歴で、
+同一文の前後、次の文と次の取引の可視性を各版 96 件検査した。
+GC04・GG01 の範囲の同名作成待ち 32 件では各版 18 件成功、8 件が `42000`、
+6 件が `40001`。GC05 を使う対照も分離した。
+**今回の追加調査は 4 構成の回帰に未統合で、台帳の合格には含めない。**
+[TAP 006 への組み込み試作](.local-work/p0/p1-isolation216/README.md)で結果と識別子・世代を個別に検査した。
+単独の 2 群は 96 件と 256 件で、両版とも通過した。次はこの差分をレビューして統合し、
+実装定義の選択方法、適用粒度、カタログとデータの可視性、既存の待機試験との対応を確認する。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-status214/e46d176/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-status214/e46d176/icu214.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-status214/e46d176/verify-aux.log)各版 246 本、
+[個別起動と一括起動の照合](.local-work/p0/p1-status214/e46d176/groups214.log)、[追加の数値試験](.local-work/p0/p1-status214/e46d176/scales.log)と[丸めの対照](.local-work/p0/p1-status214/e46d176/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-status214/e46d176/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,210 / 1,326 | 116 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,206 / 1,326 | 116 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-status214/e46d176/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,209、部分 116、未検証 0。追加対照は合格 1,205、部分 116、未検証 4。
+追加の 1 件は §23.1 D9。今回、判定の変更はない。
+
+[部分 116 件](.local-work/p0/p1-status214/e46d176/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,200・部分 114。[807 方向](.local-work/p0/p1-status214/e46d176/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-status214/e46d176/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-status214/e46d176/audits.log)、
+[抽出した C コード](.local-work/p0/p1-status214/e46d176/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-status214/e46d176/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-status214/e46d176/type214.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-status214/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 403.5 MiB を削除した。
+[削除記録](.local-work/p0/p1-status214/e46d176/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+追加 SQL の一部は [コンテナを共用](.local-work/p0/p1-status214/batches214.py)した。SQL ごとにクラスターを初期化し、配布モジュールと入力を照合した。
+事前検査と試作の中間生成物 56.6 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-status214/storage71.sh)、[配布物](.local-work/p0/p1-status214/supplement69.sh)、
+[型比較](.local-work/p0/p1-status214/type119.sh)、[libpq](.local-work/p0/p1-status214/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-status214/client133.sh)、[単位 AVG](.local-work/p0/p1-status214/client135.sh)、[広い尺度](.local-work/p0/p1-status214/client139.sh)、[集約の中間値](.local-work/p0/p1-status214/client140.sh)、[極値と BOOL](.local-work/p0/p1-status214/client144.sh)、[論理式と診断](.local-work/p0/p1-status214/client147.sh)、[積と比較位置](.local-work/p0/p1-status214/client151.sh)、[単位極値](.local-work/p0/p1-status214/client154.sh)、[投影と変換](.local-work/p0/p1-status214/client157.sh)、[グループ集約](.local-work/p0/p1-status214/client159.sh)、[極値と比較相手](.local-work/p0/p1-status214/client164.sh)、[長さと単位極値](.local-work/p0/p1-status214/client169.sh)、[独立した算術式](.local-work/p0/p1-status214/client174.sh)、[極値を含む比較](.local-work/p0/p1-status214/client181.sh)、[積と集約](.local-work/p0/p1-status214/client186.sh)、[固定の加減算](.local-work/p0/p1-status214/client192.sh)、[格納尺度の上限](.local-work/p0/p1-status214/client197.sh)、[参照プロパティ](.local-work/p0/p1-status214/client201.sh)、[行数の検査](.local-work/p0/p1-status214/client206.sh)、[COUNT の抽出と照合](.local-work/p0/p1-status214/count206.sh)、[参照の診断](.local-work/p0/p1-status214/client214.sh)、[補助監査](.local-work/p0/p1-status214/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `9ce343752eac5a12bd5556ba86dc49c4c29bb21e6170576e948b45191961f539`
+- ソースアーカイブ `e2c592a25a86138182c21a53148d7c708ed4bfd60b78ecf30e71d1a82c150626`
+- 実行入力 `321210764191219870f6fecbba2d6749a4b9d6ee863c7666d0f9ebec9fe449f4`
+- 台帳入力 `f47fe92b8d6d42fc08e4247f017169fb0673954c9ef5f1f5e068f5510b302987`
+- [証拠一覧](.local-work/p0/p1-status214/evidence.sha256) `73c32b01f6f383d00efdbea43c928988fe973de73a864c62256cc190f52bac84`
+
 <a id="p1-row206"></a>
 ## P1　要求の行数上限と主診断（2026-12-28 JST）
 
