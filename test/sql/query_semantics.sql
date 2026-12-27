@@ -952,9 +952,15 @@ DO $page_completion$
 DECLARE
     q text;
 BEGIN
+    q := repeat('ORDER BY 1 ',129)||'MATCH () '||repeat('ORDER BY TRUE ',129)||
+        'RETURN TRUE AS v ORDER BY v';
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT (SELECT count(*)=3 AND bool_and(v) FROM gql.request(q) t(v boolean)),q;
+    -- The initial pages preserve the unit heading before the named MATCH.
     q := repeat('ORDER BY 1 ',129)||'MATCH (x) '||repeat('ORDER BY x.k ',129)||
         'RETURN x.k=1 AS v ORDER BY v';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))
+           =ARRAY['GA04@'||strpos(q,'MATCH')],q;
     ASSERT (SELECT count(*)=3 AND count(*) FILTER (WHERE v)=1 FROM gql.request(q) t(v boolean));
     ASSERT NOT EXISTS (SELECT FROM gql.request(
         'MATCH (x:Missing) ORDER BY x.k RETURN TRUE AS v ORDER BY v') t(v boolean));

@@ -5817,11 +5817,11 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 	if (query->optional_chain)
 	{
 		/* Static flag parsing never sets batched_fixed_match. Use the
-		 * same width boundary before allocating whole-chain name lists. */
+		 * same width boundary before allocating whole-chain name lists.
+		 * Pages preserve the heading (§§14.9, 16.16, 16.18–19).
+		 * A terminal page consumes RETURN output (§14.10 SR 4). */
 		if (query->npatterns + 2 * query->written_edges > GQL_FIXED_PACKED_WIDTH_THRESHOLD ||
-			query->nmatch_clauses < 2 || query->has_match_pages || query->select_where ||
-			gql_has_page(&query->initial_page) || gql_has_page(&query->input_page) ||
-			gql_has_page(&query->result_page) ||
+			query->nmatch_clauses < 2 || query->select_where ||
 			list_length(parser->flag_match_headings) != query->nmatch_clauses)
 			return;
 		for (int i = 0; i < query->nmatch_clauses; i++)
@@ -5829,8 +5829,7 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 			const GqlMatchClause *match = &query->match_clauses[i];
 
 			if (match->optional != (i == query->nmatch_clauses - 1) ||
-				match->mode != GQL_MATCH_UNSPECIFIED || match->where ||
-				gql_has_page(&match->page_after))
+				match->mode != GQL_MATCH_UNSPECIFIED || match->where)
 				return;
 		}
 	}
@@ -17263,7 +17262,8 @@ parse_query(const char *source, List **flags, Jsonb *json_parameters, HTAB *boun
 	if (root)
 		query->program_input = root->types;
 	next_token(&parser);
-	if (flags != NULL && (keyword(&parser, "MATCH") || keyword(&parser, "OPTIONAL")))
+	if (flags != NULL && (keyword(&parser, "MATCH") || keyword(&parser, "OPTIONAL") ||
+						  starts_page_clause(&parser)))
 		parser.match_flag_query = query;
 	while (starts_session_command(&parser))
 	{
@@ -19055,7 +19055,8 @@ gql_parse_catalog_request(const char *source, const GqlRootInput *root)
 
 /* The explicit context describes the initial ambient graph. USE
  * switches clear it for their own body while parsing. Session and
- * procedure transitions can change the context for the whole request. */
+ * procedure transitions can change the context for the whole request.
+ * OFFSET and LIMIT neither switch graphs nor change operand types. */
 static bool
 resolve_open_graph_flags(List **flags, Datum graph_name, bool *typed_properties)
 {
@@ -19072,9 +19073,7 @@ resolve_open_graph_flags(List **flags, Datum graph_name, bool *typed_properties)
 		if (strcmp(flag->id, "GP16") == 0 ||
 			strcmp(flag->id, "GP18") == 0 || strcmp(flag->id, "GP05") == 0 ||
 			strcmp(flag->id, "GQ08") == 0 || strcmp(flag->id, "GQ09") == 0 ||
-			strcmp(flag->id, "GQ12") == 0 ||
-			strcmp(flag->id, "GQ13") == 0 || strcmp(flag->id, "GQ20") == 0 ||
-			strcmp(flag->id, "GQ21") == 0 ||
+			strcmp(flag->id, "GQ20") == 0 || strcmp(flag->id, "GQ21") == 0 ||
 			strncmp(flag->id, "GS", 2) == 0 ||
 			strcmp(flag->id, "GT01") == 0 || strcmp(flag->id, "GT02") == 0)
 			return false;

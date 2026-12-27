@@ -9522,6 +9522,7 @@ BEGIN
         ('MATCH (n:L) RETURN COUNT(DISTINCT n.x) AS v GROUP BY ()',1,1),
         ('MATCH (n:Missing) RETURN COUNT(*) AS v GROUP BY ()',1,0),
         ('OPTIONAL MATCH (n:Missing) RETURN COUNT(n) AS v',1,0),
+        ('ORDER BY COUNT(*) MATCH (:L) ORDER BY COUNT(*) RETURN COUNT(*) AS v',3,1),
         ('ORDER BY COUNT(*) MATCH (n:L) ORDER BY COUNT(*) RETURN COUNT(*) AS v',3,1),
         ('MATCH (n:L) RETURN COUNT(*) AS v GROUP BY () ORDER BY COUNT(*)',1,3)
     ) t(body,rows,want) LOOP
@@ -9530,8 +9531,7 @@ BEGIN
             ASSERT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GQ15'),q;
         ELSE
             ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=
-                CASE WHEN starts_with(q,'MATCH ') THEN ARRAY['GA04@1']
-                     WHEN starts_with(q,'OPTIONAL MATCH ') THEN ARRAY['GA04@10']
+                CASE WHEN strpos(q,'MATCH (n:')>0 THEN ARRAY['GA04@'||strpos(q,'MATCH (n:')]
                      ELSE ARRAY[]::text[] END,q;
         END IF;
         ASSERT pg_temp.aggregate_site('USE set_sites '||q,'INT64',false),q;

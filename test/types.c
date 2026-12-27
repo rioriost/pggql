@@ -4286,7 +4286,22 @@ pg_gql_test_optional_match_heading(PG_FUNCTION_ARGS)
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
 								text_to_cstring(PG_GETARG_TEXT_PP(1)));
-	VERIFY(query->optional_match && !query->select_input && !query->nmatch_clauses);
+	VERIFY(!query->select_input);
+	if (query->optional_chain)
+	{
+		GqlWorkingTypes prior;
+
+		/* Anonymous required clauses supply the empty heading to the
+		 * final OPTIONAL. Inspect its GPBT, before RETURN and paging. */
+		VERIFY(query->nmatch_clauses >= 2);
+		for (int i = 0; i < query->nmatch_clauses; i++)
+			VERIFY(query->match_clauses[i].optional == (i == query->nmatch_clauses - 1));
+		prior = gql_linear_prefix(query, &query->sites->linear.input,
+								  query->match_clauses[query->nmatch_clauses - 2].end);
+		VERIFY(!prior.record->fields && !prior.table->element->fields);
+	}
+	else
+		VERIFY(query->optional_match && !query->nmatch_clauses);
 	VERIFY(!query->sites->match.input.record->fields);
 	VERIFY(!query->sites->match.input.table->element->fields);
 	sites = gql_pattern_sites(query, &query->sites->linear.input, query->npatterns, query->where);

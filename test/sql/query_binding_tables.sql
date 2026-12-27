@@ -2614,7 +2614,7 @@ BEGIN
     FROM unnest(variants||fixed||ARRAY['-:-:-']) AS t(v);
     -- Direct named MATCH and positive OFFSET are optional controls.
     -- Each IV011 pair requires GV65 at the original choice position.
-    -- Positive OFFSET (GQ12) prevents initial-graph resolution.
+    -- OFFSET (GQ12) preserves all three property domains inside EXISTS.
     FOREACH term IN ARRAY ARRAY['COALESCE(n.x,n.u)','CASE WHEN n.x IS NULL THEN n.u ELSE n.x END'] LOOP
         cols := ARRAY[term,translate(term,'xu','yv'),translate(term,'xu','zw')];
         FOREACH perm SLICE 1 IN ARRAY ARRAY[[1,2,3],[2,1,3],[3,2,1],[1,3,2],[2,3,1],[3,1,2]] LOOP
@@ -2646,10 +2646,10 @@ BEGIN
                     ASSERT ARRAY(SELECT feature_id FROM gql.flag(nested))=
                            CASE WHEN cut=0 THEN ARRAY[]::text[] ELSE ARRAY['GQ12'] END,nested;
                     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(nested,'distinct_rows')
-                                 ORDER BY character_position)=CASE WHEN cut=0 THEN
+                                 ORDER BY character_position)=
                            ARRAY['GV65@'||strpos(nested,cols[perm[1]]),'GV65@'||strpos(nested,cols[perm[2]]),
-                                 'GV65@'||strpos(nested,cols[perm[3]])]
-                           ELSE ARRAY['GQ12@'||strpos(nested,'OFFSET')] END,nested;
+                                 'GV65@'||strpos(nested,cols[perm[3]])] ||
+                           CASE WHEN cut=0 THEN ARRAY[]::text[] ELSE ARRAY['GQ12@'||strpos(nested,'OFFSET')] END,nested;
                     ASSERT (SELECT hit=(cut<n) FROM gql.request(nested) t(hit boolean)),nested;
                 END LOOP;
             END LOOP;

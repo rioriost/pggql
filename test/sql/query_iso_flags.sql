@@ -199,7 +199,6 @@ BEGIN
         'MATCH (n:C20One) OPTIONAL MATCH (m:C20One) RETURN TRUE AS v',
         'OPTIONAL MATCH (:C20One) MATCH (n:C20One) RETURN TRUE AS v',
         'MATCH (:C20One) OPTIONAL MATCH (:C20One) OPTIONAL MATCH (n:C20One) RETURN TRUE AS v',
-        'MATCH (:C20One) LIMIT 1 OPTIONAL MATCH (n:C20One) RETURN TRUE AS v',
         'MATCH (:C20One) OPTIONAL MATCH (n:C20One) RETURN EXISTS { MATCH (m:C20One) RETURN m } AS v'
     ] LOOP
         ASSERT NOT EXISTS (SELECT FROM gql.flag(q) WHERE feature_id='GA04'),q;
@@ -211,8 +210,67 @@ BEGIN
     q := 'MATCH (:C20One) OPTIONAL { MATCH (n:C20One) } RETURN TRUE AS v';
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GQ21@17'],q;
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading'))=ARRAY['GQ21@17'],q;
-    PERFORM gql.request('SESSION RESET GRAPH');
 END $optional_match_heading_flags$;
+
+-- §§14.4 SR4(f)(i), 14.9, 14.10 SR4 and 16.3 SR20. A page changes
+-- order or cardinality, not the two headings of the optional operand.
+DO $optional_page_headings$
+DECLARE
+    c record;
+    page text;
+    q text;
+    expected text[];
+    n integer;
+BEGIN
+    FOR c IN SELECT * FROM (VALUES
+        ('(:C20One)', '(n:C20Many)', 1, 2),
+        ('(:C20Many)', '(n:C20Missing)', 1, 2),
+        ('(:C20Missing)', '(n:C20One)', 1, 0),
+        ('(:C20One)', '(:C20One)-[e:Arc]->(:C20Many)', 1, 1),
+        ('(:C20One)', '(:C20Many)', 0, 2)
+    ) AS cases(prefix,operand,fields,rows) LOOP
+        FOREACH page IN ARRAY ARRAY[' ORDER BY z DESC,z','',' LIMIT 0',' ORDER BY z OFFSET 1 LIMIT 1'] LOOP
+            q := format('MATCH %s OPTIONAL MATCH %s RETURN TRUE AS z%s',c.prefix,c.operand,page);
+            expected := CASE WHEN c.fields=0 THEN ARRAY[]::text[]
+                             ELSE ARRAY['GA04@'||strpos(q,'MATCH '||c.operand)] END;
+            IF strpos(page,'OFFSET')>0 THEN
+                expected := array_append(expected,'GQ12@'||strpos(q,'OFFSET'));
+            END IF;
+            IF strpos(page,'LIMIT')>0 THEN
+                expected := array_append(expected,'GQ13@'||strpos(q,'LIMIT'));
+            END IF;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                         ORDER BY character_position)=expected,q;
+            ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                         ORDER BY character_position)=expected,q;
+            ASSERT pg_temp.check_optional_match_heading('flag_optional_heading',q,c.fields),q;
+            n := CASE WHEN page=' LIMIT 0' THEN 0 WHEN strpos(page,'OFFSET')>0 THEN least(1,greatest(c.rows-1,0))
+                      ELSE c.rows END;
+            ASSERT ARRAY(SELECT z FROM gql.request(q) t(z boolean))=array_fill(true,ARRAY[n]),q;
+        END LOOP;
+    END LOOP;
+
+    -- Before the first MATCH, between clauses and before RETURN.
+    FOREACH q IN ARRAY ARRAY[
+        'ORDER BY TRUE MATCH (:C20One) OPTIONAL MATCH (n:C20Many) RETURN TRUE AS z',
+        'MATCH (:C20One) ORDER BY TRUE OPTIONAL MATCH (n:C20Many) RETURN TRUE AS z',
+        'MATCH (:C20One) OPTIONAL MATCH (n:C20Many) ORDER BY n RETURN TRUE AS z',
+        'MATCH (:C20One) LIMIT 1 OPTIONAL MATCH (n:C20Many) RETURN TRUE AS z'
+    ] LOOP
+        expected := ARRAY['GA04@'||strpos(q,'MATCH (n:')];
+        IF strpos(q,'LIMIT')>0 THEN
+            expected := array_prepend('GQ13@'||strpos(q,'LIMIT'),expected);
+        END IF;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                     ORDER BY character_position)=expected,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                     ORDER BY character_position)=expected,q;
+        ASSERT pg_temp.check_optional_match_heading('flag_optional_heading',q,1),q;
+        ASSERT (SELECT count(*)=2 AND bool_and(z) FROM gql.request(q) t(z boolean)),q;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $optional_page_headings$;
+
 ROLLBACK;
 
 -- Static witnesses for the 228 optional IDs in the 2024 feature catalog.
@@ -1228,6 +1286,33 @@ BEGIN
         ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_legacy') WHERE feature_id = 'GA04')
             = ARRAY[key_position]||fixture.heading,query;
     END LOOP;
+
+    -- §§14.9 and 22.13–14. OFFSET/LIMIT do not change the ambient
+    -- graph. Keep the comparison or ordering flag separate from MATCH.
+    FOR fixture IN SELECT * FROM (VALUES
+        ('m.word AS z ORDER BY z DESC', 'z DESC'),
+        ('m.word=''a'' AS z', '='),
+        ('CASE m.word WHEN ''a'' THEN TRUE ELSE FALSE END AS z', '''a'''),
+        ('MIN((m.word)) AS z', '(m.word)'),
+        ('MAX((m.word)) AS z', '(m.word)')
+    ) AS cases(projection,operand) LOOP
+        query := 'MATCH (:FlagProbe) OPTIONAL MATCH (m:FlagProbe) RETURN ' ||
+                 fixture.projection || ' OFFSET 0 LIMIT 0';
+        key_position := strpos(query,fixture.operand);
+        heading := ARRAY[strpos(query,'MATCH (m:')];
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query) WHERE feature_id='GA04')=heading,query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_closed')
+                     WHERE feature_id='GA04')=heading,query;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(query,'flag_order_open')
+                     ORDER BY character_position)=ARRAY['GA04@'||heading[1],'GA04@'||key_position,
+                     'GQ12@'||strpos(query,'OFFSET'),'GQ13@'||strpos(query,'LIMIT')],query;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(query,'flag_order_legacy')
+                     WHERE feature_id='GA04' ORDER BY character_position)=heading||key_position,query;
+    END LOOP;
+
+    query := 'MATCH (m:FlagProbe) RETURN COALESCE(m.word,1) AS z LIMIT 1';
+    ASSERT ARRAY(SELECT feature_id FROM gql.flag(query,'flag_order_open') ORDER BY feature_id)
+           =ARRAY['GA04','GQ13','GV65','GV67'],query;
 
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(direct,'flag_order_closed'))=ARRAY['GA04@1'];
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(direct,NULL::text))=ARRAY['GA04@1'];
