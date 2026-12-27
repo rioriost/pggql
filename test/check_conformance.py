@@ -1973,6 +1973,13 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("tap/005_client", rules["4.2.3.2:D2"].tests.split())
         self.assertEqual(rules["4.9.1:D1"].verdict, "pass")
         self.assertIn("tap/005_client", rules["4.9.1:D1"].tests.split())
+        isolation = rules["4.6.3:D1"]
+        self.assertEqual(isolation.verdict, "pass")
+        for witness in ("tap/002_storage", "tap/004_session", "tap/005_client", "tap/006_isolation",
+                        "query_graph_ddl/catalog_sequences", "query_graph_ddl/graph_instance",
+                        "storage_conditional_ddl/b_request", "storage_conditional_ddl/b_drop_wait",
+                        "storage_conditional_ddl/b_replace_wait"):
+            self.assertIn(witness, isolation.tests.split())
         self.assertEqual(rules["4.9.2:D5"].verdict, "partial")
         self.assertIn("query_minimum/request_row_limit", rules["4.9.2:D5"].tests.split())
         for key in ("4.4.4:D6", "4.9.2:D5", "23.1:42000", "23.1:22G11"):
@@ -2251,17 +2258,12 @@ class InventoryTests(unittest.TestCase):
             log += f"# All {len(names)} tests passed.\n"
         taps = list((iso.ROOT / "test/t").glob("*.pl"))
         log += "".join(f"test/t/{t.name} .. ok\n" for t in taps)
-        log += f"Files={len(taps)}, Tests=248,  3 wallclock secs\nResult: PASS\n"
+        log += f"Files={len(taps)}, Tests=250,  3 wallclock secs\nResult: PASS\n"
         self.assertIn("tap/004_session", iso.check_log(log, 18))
         self.assertIn("tap/006_isolation", iso.check_log(log, 18))
-        for invalid in (log.replace("18.7", "19.0"), log + log, log.replace("248,", "247,"),
-                        log.replace("248,", "239,"), log.replace("248,", "238,"),
-                        log.replace("248,", "231,"), log.replace("248,", "230,"),
-                        log.replace("248,", "226,"), log.replace("248,", "225,"),
-                        log.replace("248,", "223,"), log.replace("248,", "222,"), log.replace("248,", "219,"),
-                        log.replace("248,", "209,"), log.replace("248,", "191,"), log.replace("248,", "196,"),
-                        log.replace("248,", "197,"), log.replace("248,", "206,"), log.replace("248,", "205,"),
-                        log.replace("248,", "185,"), log.replace("248,", "162,"),
+        for invalid in (log.replace("18.7", "19.0"), log + log,
+                        *(log.replace("Tests=250,", f"Tests={n},") for n in (249, 248, 247, 239, 238, 231, 230,
+                            226, 225, 223, 222, 219, 209, 191, 196, 197, 206, 205, 185, 162, 251)),
                         log + "not ok 1\n",
                         log.replace("ok 2 - ", "ok 1 - ", 1), log + "ok 1 - bootstrap 20 ms\n",
                         log.replace("bootstrap", "swap_suite").replace("reference_integrity", "bootstrap")
