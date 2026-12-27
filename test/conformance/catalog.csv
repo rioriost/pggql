@@ -27,7 +27,7 @@ rules,scope,tests,reason
 8.1:BNF20 8.1:SR1 8.1:SR2 8.1:GR1 8.1:GR2 8.1:GR3 8.1:GR4,excluded,,GT01 gates START. Procedure initiation under 9.1 GR1 does not synthesize START
 8.2:BNF21 8.2:BNF22 8.2:BNF23 8.2:BNF24 8.2:SR1 8.2:SR2 8.2:SR3,excluded,,GT01 gates START including its default modes. Explicit modes also require GT02
 8.3:BNF25 8.3:GR1,excluded,,GT01 gates explicit ROLLBACK and the associated external agent error
-8.3:GR2 8.3:GR3,required,query_semantics/host_rollback tap/004_session,Section 4.6.4 host rollback restores both graph registrations before the next request
+8.3:GR2 8.3:GR3,required,query_semantics/host_rollback tap/004_session tap/005_client tap/007_enclosing,Section 4.6.4 host rollback restores both graph registrations before the next request
 8.4:BNF26,excluded,,GT01 gates explicit COMMIT syntax
 8.4:GR1 8.4:GR2,required,query_semantics/host_commit tap/004_session tap/005_client query_minimum/host_recovery,Section 4.6.4 host commit and deferred violation restore identities and permit the next request on the same connection
 9.1:BNF27 9.1:SR1,excluded,,The general nested procedure form belongs to GP01 inline calls

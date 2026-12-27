@@ -1964,9 +1964,16 @@ class InventoryTests(unittest.TestCase):
                 self.assertIn(f"query_binding_tables/{probe}", rules[key].tests.split())
         self.assertEqual(rules["14.11:SR4"].verdict, "pass")
         self.assertIn("query_binding_tables/distinct_owners", rules["14.11:SR4"].tests.split())
+        for key in ("4.6.1:D1", "4.6.2:D5", "4.6.2:P1", "4.6.4:D1"):
+            self.assertEqual(rules[key].verdict, "partial", key)
+            self.assertIn("tap/007_enclosing", rules[key].tests.split(), key)
+        for key in ("4.6.1:D2", "4.6.1:D3", "4.6.1:D7", "8.3:GR2", "8.3:GR3"):
+            self.assertEqual(rules[key].verdict, "pass", key)
+            self.assertIn("tap/007_enclosing", rules[key].tests.split(), key)
         for key in ("4.6.2:D5", "4.7.3:L1.7", "4.7.3:L1.9", "8.4:GR1",
                     "4.8.2:L1.3", "4.8.2:L1.4"):
-            self.assertEqual(rules[key].verdict, "pass", key)
+            if key != "4.6.2:D5":
+                self.assertEqual(rules[key].verdict, "pass", key)
             self.assertIn("tap/005_client", rules[key].tests.split())
             self.assertIn("query_minimum/host_recovery", rules[key].tests.split())
         self.assertEqual(rules["4.2.3.2:D2"].verdict, "pass")
@@ -2258,11 +2265,12 @@ class InventoryTests(unittest.TestCase):
             log += f"# All {len(names)} tests passed.\n"
         taps = list((iso.ROOT / "test/t").glob("*.pl"))
         log += "".join(f"test/t/{t.name} .. ok\n" for t in taps)
-        log += f"Files={len(taps)}, Tests=250,  3 wallclock secs\nResult: PASS\n"
+        log += f"Files={len(taps)}, Tests=298,  3 wallclock secs\nResult: PASS\n"
         self.assertIn("tap/004_session", iso.check_log(log, 18))
         self.assertIn("tap/006_isolation", iso.check_log(log, 18))
+        self.assertIn("tap/007_enclosing", iso.check_log(log, 18))
         for invalid in (log.replace("18.7", "19.0"), log + log,
-                        *(log.replace("Tests=250,", f"Tests={n},") for n in (249, 248, 247, 239, 238, 231, 230,
+                        *(log.replace("Tests=298,", f"Tests={n},") for n in (297, 299, 250, 249, 248, 247, 239, 238, 231, 230,
                             226, 225, 223, 222, 219, 209, 191, 196, 197, 206, 205, 185, 162, 251)),
                         log + "not ok 1\n",
                         log.replace("ok 2 - ", "ok 1 - ", 1), log + "ok 1 - bootstrap 20 ms\n",

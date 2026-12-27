@@ -1661,6 +1661,52 @@ stale_graph(const char *dsn, PGconn *conn)
 			expect(conn, execute(conn, request[0]), false, NULL, NULL);
 		}
 
+	/* A failed DROP maps to 40000. The host's rejection of the next
+	 * statement is not another GQL rollback. Check the session slot
+	 * before and after explicit recovery on the same connection. */
+	{
+		PGconn	   *reader = PQconnectdb(dsn);
+		PggqlClientSession session = {0};
+		Notices		seen = {.session = &session};
+		const char *read_true = "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)";
+
+		check(PQstatus(reader) == CONNECTION_OK, PQerrorMessage(reader));
+		PQclear(execute(reader, "SET client_min_messages = notice"));
+		PQsetNoticeReceiver(reader, receive_notice, &seen);
+		for (size_t i = 0; i < sizeof(begin) / sizeof(begin[0]); i++)
+		{
+			PQclear(execute(reader, begin[i]));
+			PQclear(execute(reader, "SELECT pg_current_snapshot(); SAVEPOINT prior"));
+			PQclear(execute(peer, replace));
+			res = session_request(reader, &session, request[1]);
+			state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && state &&
+				  strcmp(state, "40001") == 0 && PQtransactionStatus(reader) == PQTRANS_INERROR,
+				  "stale DROP did not abort the savepoint");
+			PQclear(res);
+			expect_session_status(&session, "40000", "error: transaction rollback");
+
+			res = session_request(reader, &session, read_true);
+			state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && state &&
+				  strcmp(state, "25P02") == 0 && PQtransactionStatus(reader) == PQTRANS_INERROR,
+				  "request entered an aborted savepoint");
+			PQclear(res);
+			expect_session_status(&session, NULL, NULL);
+
+			PQclear(execute(reader, "ROLLBACK TO prior"));
+			res = session_request(reader, &session, read_true);
+			check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
+				  strcmp(PQgetvalue(res, 0, 0), "t") == 0 &&
+				  PQtransactionStatus(reader) == PQTRANS_INTRANS, "savepoint recovery failed");
+			PQclear(res);
+			expect_session_status(&session, "00000", "note: successful completion");
+			PQclear(execute(reader, "ROLLBACK"));
+			check(PQtransactionStatus(reader) == PQTRANS_IDLE, "outer rollback failed");
+		}
+		PQfinish(reader);
+	}
+
 	/* An aborted replacement leaves the old graph usable. */
 	PQclear(execute(conn, begin[0]));
 	PQclear(execute(conn, "SELECT pg_current_snapshot()"));
