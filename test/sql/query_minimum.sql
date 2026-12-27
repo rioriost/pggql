@@ -6944,6 +6944,52 @@ BEGIN
 END $nested_extremum_tests$;
 DROP FUNCTION pg_temp.extremum_sort_key(text,text,text,boolean,text);
 
+-- §§20.7, 20.9 SR 8 c), 20.20 SR 3 and 21.2 SR 67. The truth
+-- operand is nullable even when a searched CASE never selects it.
+DO $logical_extrema$
+DECLARE
+    src record;
+    fn text;
+    arg text;
+    item record;
+    q text;
+    n int := 0;
+BEGIN
+    FOR src IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
+            ('MATCH (:SliceEmpty) ',0),('OPTIONAL MATCH (:SliceEmpty) ',1)) AS f(prefix,rows) LOOP
+        FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+            FOREACH arg IN ARRAY ARRAY['NULL','(NULL)','COALESCE(NULL,NULL)','NULLIF(NULL,1)'] LOOP
+                FOR item IN SELECT * FROM (VALUES
+                    ('NOT #',NULL::boolean),('# AND TRUE',NULL),('TRUE AND #',NULL),
+                    ('# OR FALSE',NULL),('FALSE OR #',NULL),
+                    ('CASE WHEN # THEN TRUE ELSE FALSE END',false),
+                    ('CASE WHEN # THEN TRUE WHEN FALSE THEN FALSE ELSE FALSE END',false),
+                    ('CASE WHEN FALSE THEN TRUE WHEN # THEN FALSE WHEN TRUE THEN TRUE ELSE FALSE END',true),
+                    ('CASE WHEN FALSE THEN TRUE WHEN # THEN TRUE ELSE FALSE END',false),
+                    ('CASE WHEN TRUE THEN TRUE WHEN # THEN FALSE ELSE FALSE END',true),
+                    ('CASE WHEN FALSE AND # THEN TRUE ELSE FALSE END',false),
+                    ('CASE WHEN TRUE OR # THEN FALSE ELSE TRUE END',false),
+                    ('CASE # WHEN TRUE THEN TRUE ELSE FALSE END',false),
+                    ('CASE TRUE WHEN # THEN TRUE ELSE FALSE END',false),
+                    ('CASE # WHEN IS NULL THEN TRUE WHEN TRUE THEN FALSE ELSE TRUE END',true),
+                    ('CASE # WHEN TRUE THEN TRUE WHEN FALSE THEN FALSE ELSE FALSE END',false),
+                    ('CASE # WHEN # THEN TRUE WHEN TRUE THEN TRUE ELSE FALSE END',false),
+                    ('CASE WHEN # THEN FALSE WHEN NOT # THEN FALSE ELSE TRUE END',true)
+                ) t(body,answer) LOOP
+                    q := src.prefix||'RETURN '||replace(item.body,'#',fn||'('||arg||')')||' AS v';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    ASSERT pg_temp.numeric_comparison('ctx25',q,'BOOLEAN EXTREMA',
+                        length(item.body)-length(replace(item.body,'#',''))),q;
+                    ASSERT (SELECT count(*)=src.rows AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM item.answer)=src.rows
+                            FROM gql.request(q) t(v boolean)),q;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=576,n;
+END $logical_extrema$;
+
 -- §§20.7, 20.21 and 21.2 SR 67. A NULL-only result arm does
 -- not erase the declaration supplied by the other arm. Test that
 -- declaration separately from the value and the SQL result carrier.

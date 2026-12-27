@@ -15044,6 +15044,18 @@ flag_field_family(GqlSortScope scope, const GqlExpr *ref)
 static bool
 flag_contextual_null(const GqlScalarExpr *literal)
 {
+	/* §20.9 SR 8 c). A vertical extremum keeps its operand's
+	 * declaration. For a heterogeneous peer, neither a contextual
+	 * NULL nor the Boolean default eliminates all incomparable pairs. */
+	if (literal && literal->kind == GQL_SCALAR_REFERENCE && scalar_direct_property_source(literal))
+	{
+		const GqlExpr *set = literal->reference;
+
+		if (set && gql_is_vertical_aggregate(set) &&
+			(set->aggregate == GQL_AGG_MIN || set->aggregate == GQL_AGG_MAX) &&
+			set->operand && set->operand->kind == GQL_EXPR_COMPOUND)
+			literal = set->operand->compound;
+	}
 	return case_literal_family(literal) == GQL_TYPED_NULL &&
 		scalar_direct_property_source(literal);
 }

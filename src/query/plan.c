@@ -7602,6 +7602,18 @@ resolve_when_null(GqlScalarExpr *test, GqlValueType *type, bool default_extrema)
 	}
 }
 
+/* §§20.7, 20.9 SR 8 c) and 20.20 SR 3. A truth operand can only
+ * be Boolean. For an untyped MIN/MAX argument this agrees with ID085.
+ * Leave the SQL carrier and the nullability of the test itself alone. */
+static void
+resolve_boolean_extremum(const GqlScalarExpr *operand)
+{
+	GqlScalarExpr *arg = untyped_extremum_argument(operand);
+
+	if (arg)
+		arg->default_null_type = true;
+}
+
 static void
 resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 {
@@ -7622,16 +7634,17 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 		check_nested_choice_null_signs(expr->right);
 		return;
 	}
-	if (expr->kind == GQL_SCALAR_IS_TEST)
+	if (expr->kind == GQL_SCALAR_IS_TEST || expr->kind == GQL_SCALAR_NOT ||
+		expr->kind == GQL_SCALAR_CASE || expr->kind == GQL_SCALAR_AND ||
+		expr->kind == GQL_SCALAR_OR || expr->kind == GQL_SCALAR_XOR)
 	{
-		/* §§19.5, 20.9 SR 8 c) and 21.2 SR 67. A null test
-		 * supplies no type for the argument of an extremum. A truth
-		 * test requires the same Boolean type as the NULL default. */
-		GqlScalarExpr *arg = untyped_extremum_argument(expr->left);
-
-		if (arg)
-			arg->default_null_type = true;
-		check_contextless_arithmetic(expr);
+		/* §19.5 supplies no type, so IS NULL also uses ID085. */
+		resolve_boolean_extremum(expr->left);
+		if (expr->kind == GQL_SCALAR_IS_TEST)
+			check_contextless_arithmetic(expr);
+		else if (expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR ||
+				 expr->kind == GQL_SCALAR_XOR)
+			resolve_boolean_extremum(expr->right);
 		return;
 	}
 	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
@@ -7651,9 +7664,11 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 				if (!collect_when_null_context(bindings, arm->left, &context))
 					return;
 			type = context.type;
-			/* A later WHEN can still constrain the selector. Do not
-			 * propagate a type back through MIN or MAX in that case. */
-			if (context.has_untyped_extremum && (type || context.arithmetic || context.requires_string))
+			/* A later WHEN can still constrain the selector. A shared
+			 * Boolean declaration agrees with the nullable default if
+			 * there are no competing types or arithmetic constraints. */
+			if (context.has_untyped_extremum &&
+				((type && type->family != GQL_TYPED_BOOL) || context.arithmetic || context.requires_string))
 				return;
 			/* §20.7 SR 2 (Cor.1), §20.21 SR 2–3. Neither ID085 nor
 			 * exclusively nonnumeric peers can type the arithmetic.
@@ -7692,7 +7707,7 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 			type = gql_type_variant(type, true);
 			for (GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
 				 arm = arm->continues_conditional ? arm->otherwise : NULL)
-				resolve_when_null(arm->left, type, context.has_untyped_extremum);
+				resolve_when_null(arm->left, type, type->family == GQL_TYPED_BOOL);
 		}
 		return;
 	}
@@ -7943,8 +7958,12 @@ resolve_row_scalar_inputs(GqlQuery *query, GqlBindings *bindings, GqlExpr *expr,
 			resolve_row_scalar_inputs(query, bindings, expr, arm->left, graphid, predicate_plan,
 									  GQL_USE_OPEN_SCALAR, probes);
 			if (arm->kind == GQL_SCALAR_CASE)
+			{
+				if (arm->request_semantics)
+					resolve_boolean_extremum(arm->left);
 				resolve_row_scalar_inputs(query, bindings, expr, arm->right, graphid, predicate_plan,
 										  GQL_USE_OPEN_SCALAR, probes);
+			}
 			arms = lappend(arms, arm);
 		}
 		if (arm != NULL)

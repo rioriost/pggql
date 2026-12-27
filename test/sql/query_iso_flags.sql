@@ -2273,6 +2273,84 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(v boolean)),q;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $flag_graph_comparison_nulls$;
+
+-- §§20.9 SR 8 c), 22.13 and 22.14 CR 1. Distinguish the initial
+-- pattern's GA04 from the comparison against an open property.
+DO $extremum_comparison_flags$
+DECLARE
+    source record;
+    item record;
+    fn text;
+    arg text;
+    agg text;
+    peer text;
+    q text;
+    flags text[];
+    result boolean[];
+    n int := 0;
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH flag_compare_open');
+    FOR source IN SELECT * FROM (VALUES
+            ('MATCH (n:FlagProbe) ','n.word',1),
+            ('MATCH (n:AbsentFlagProbe) ','n.word',0),
+            ('MATCH (n:FlagProbe) ','(n).word',1),
+            ('MATCH ()-[e:FlagArc]->() ','e.word',1)
+    ) s(prefix,property,rows) LOOP
+        FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+            FOREACH arg IN ARRAY ARRAY['NULL','(NULL)','ALL NULL','DISTINCT (NULL)','UNKNOWN'] LOOP
+                agg := fn||'('||arg||')';
+                peer := source.property;
+                FOR item IN SELECT * FROM (VALUES
+                        ('# = @','= ',NULL::boolean),('@ <> #','<> ',NULL),
+                        ('# < @','< ',NULL),('@ >= #','>= ',NULL),
+                        ('CASE # WHEN @ THEN TRUE ELSE FALSE END',peer||' THEN',false),
+                        ('CASE @ WHEN = # THEN TRUE ELSE FALSE END','= ',false)
+                ) t(body,marker,answer) LOOP
+                    q := source.prefix||'RETURN '||replace(replace(item.body,'#',agg),'@',peer)||' AS v';
+                    flags := ARRAY['GA04@1','GA04@'||strpos(q,item.marker)];
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position
+                                 FROM gql.flag(q,'flag_compare_open') ORDER BY character_position)=flags,q;
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,NULL::text))=ARRAY['GA04@1'],q;
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_compare_closed'))=ARRAY['GA04@1'],q;
+                    result := ARRAY(SELECT v FROM gql.request(q) t(v boolean));
+                    ASSERT result IS NOT DISTINCT FROM CASE WHEN source.rows=0 THEN ARRAY[]::boolean[]
+                                                           ELSE ARRAY[item.answer] END,q;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=240,n;
+    PERFORM gql.request('SESSION RESET GRAPH');
+
+    -- A mixed CASE has the same incompatible pair with no graph in
+    -- scope. Keep both feature flags on the CASE, even at a shared offset.
+    FOREACH peer IN ARRAY ARRAY['CASE WHEN TRUE THEN TRUE ELSE 1 END',
+                               'CASE WHEN FALSE THEN TRUE ELSE 1 END'] LOOP
+        FOREACH fn IN ARRAY ARRAY['MIN(#)','MAX(#)','MIN(DISTINCT #)'] LOOP
+            FOREACH arg IN ARRAY ARRAY['NULL','(NULL)'] LOOP
+                agg := replace(fn,'#',arg);
+                FOR item IN SELECT * FROM (VALUES
+                        ('# = @','= '),('@ = #','= '),('# < @','< '),('@ > #','> '),
+                        ('CASE # WHEN @ THEN TRUE ELSE FALSE END',peer),
+                        ('CASE @ WHEN = # THEN TRUE ELSE FALSE END','= ')
+                ) t(body,marker) LOOP
+                    q := 'RETURN '||replace(replace(item.body,'#',agg),'@',peer)||' AS v';
+                    flags := ARRAY(SELECT id||'@'||strpos(q,token) FROM (VALUES
+                        ('GA04',item.marker),('GV65',peer),('GV67',peer)
+                    ) f(id,token) ORDER BY strpos(q,token),id);
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                                 ORDER BY character_position,feature_id)=flags,q;
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_compare_open')
+                                 ORDER BY character_position,feature_id)=flags,q;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=312,n;
+END $extremum_comparison_flags$;
 ROLLBACK;
 
 -- §§20.9 SR8b and 22.14 CR1. MIN and MAX compare the declared

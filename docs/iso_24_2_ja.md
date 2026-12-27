@@ -709,6 +709,18 @@ RETURN と WHERE の比較、単純 CASE の `WHEN`、単位表からの RETURN 
 `nested_extremum_tests` は途中の整列と EXISTS 内外の NULL 述語・真理値判定を照合する。
 比較相手の精度・尺度や長さを集約の引数まで伝える範囲、符号や文字列制約は部分判定とした。
 
+§20.20 SR3 の論理演算と検索 CASE の条件では、縦集約 MIN・MAX の裸の NULL に
+§20.9 SR6・SR8(c) と §21.2 SR67 に従い NULL 許容 BOOL を与える。ID085 の既定型とも一致する。
+単純 CASE（Cor.1 §20.7 SR2）では、既知の BOOL セレクターと各 WHEN を照合する。
+未確定のセレクターを共有する場合は全 WHEN の型制約を調べ、競合する指定があれば保留する。
+[logical_extrema](../test/sql/query_minimum.sql) は未評価の枝でも宣言型を検査する。XOR は任意機能 GE07 の対照とした。
+
+開放プロパティまたは BOOL と整数が混在する CASE と、裸の NULL または (NULL) の極値を比較すると、
+文脈型と既定型のいずれでも §22.13・§22.14 CR1 が求める全組の比較可能性を満たさない。
+[extremum_comparison_flags](../test/sql/query_iso_flags.sql) は明示比較と単純 CASE の比較位置で
+GA04 を確認し、先頭 MATCH の診断と区別する。§24.3 により NULLIF の展開で生じる比較は区別した。
+集約自体の文脈型や異種の制約が競合する場合は部分判定を維持する。
+
 §20.7 SR2 と Cor.1 に従い、別々の `WHEN` とカンマ区切りの各比較をすべて調べる。
 比較相手から得た BOOL、STRING または数値の宣言が NULL 許容化したときに一致すれば、
 §21.2 SR67 a に沿って共有の裸の NULL セレクターと裸の NULL 比較相手にその型を与える。

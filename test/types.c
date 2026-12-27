@@ -14217,6 +14217,23 @@ check_default_extremum(const GqlScalarExpr *scalar)
 	VERIFY(input->compound->default_null_type);
 }
 
+/* §20.20 SR 3. The fixtures have only literal peers and untyped
+ * extrema. Visit every occurrence, including unreachable WHENs. */
+static int
+check_boolean_extrema(const GqlScalarExpr *expr)
+{
+	if (!expr)
+		return 0;
+	check_stack_depth();
+	if (expr->kind == GQL_SCALAR_REFERENCE)
+	{
+		check_default_extremum(expr);
+		return 1;
+	}
+	return check_boolean_extrema(expr->left) + check_boolean_extrema(expr->right) +
+		check_boolean_extrema(expr->otherwise);
+}
+
 /* §21.2 SR 67. Distinguish NULL's declared type from its SQL carrier. */
 static bool
 check_comparison_null_operand(const GqlScalarExpr *scalar, const GqlValue *literal,
@@ -14406,7 +14423,15 @@ pg_gql_test_comparison_null_sites(PG_FUNCTION_ARGS)
 	}
 	else
 		comparison = ((const GqlExpr *) linitial(query->projections))->compound;
-	if (comparison && !strcmp(expected, "DEFAULT EXTREMUM") &&
+	if (comparison && !strcmp(expected, "BOOLEAN EXTREMA"))
+	{
+		bool		choice = comparison->kind == GQL_SCALAR_CASE ||
+			comparison->kind == GQL_SCALAR_SIMPLE_CASE;
+
+		checked = check_boolean_extrema(comparison);
+		checked_result_field(query, "v", GQL_TYPED_BOOL, !choice, -1);
+	}
+	else if (comparison && !strcmp(expected, "DEFAULT EXTREMUM") &&
 		(comparison->kind == GQL_SCALAR_CASE || comparison->kind == GQL_SCALAR_IS_TEST))
 	{
 		/* Inspect the operand and the reduction before the predicate

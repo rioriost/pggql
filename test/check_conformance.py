@@ -1672,8 +1672,11 @@ class InventoryTests(unittest.TestCase):
         for key in ("20.9:SR8", "20.9:GR3", "21.2:SR67"):
             self.assertIn("query_type_resolution/average_peer", rules[key].tests.split(), key)
         for key in ("20.9:SR6", "20.9:SR8", "21.2:SR67"):
-            for case in ("extremum_null_tests", "extremum_boolean_peers", "nested_extremum_tests"):
+            for case in ("extremum_null_tests", "extremum_boolean_peers", "nested_extremum_tests", "logical_extrema"):
                 self.assertIn(f"query_minimum/{case}", rules[key].tests.split(), key)
+            self.assertEqual(rules[key].verdict, "partial", key)
+        for key in ("19.3:SR2", "20.9:SR8", "21.2:SR67", "22.13:SR2"):
+            self.assertIn("query_iso_flags/extremum_comparison_flags", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
         self.assertIn("query_minimum/unit_ranges", rules["20.9:GR3"].tests.split())
         for key in ("23.1:2202F", "23.1:22G0B"):
