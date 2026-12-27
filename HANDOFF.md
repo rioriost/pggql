@@ -1,3 +1,77 @@
+<a id="p1-owner71"></a>
+## P1　匿名要素のプロパティ条件と一時変数（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `603a556` から継続。ローカル main は `470e17a`。
+検証候補は `e66ee13f509be935802618d535a61b721c53ca28`（tree `600b596cda3ef7d64115bb340c39d8766e6efccc`）。
+**P1 は未達**。新規合格は 0 件。[完了計画](docs/p1_plan_ja.md)を更新した。
+
+### C28　§21.3 SR22～23 と §16.3 SR21(c)・25
+
+- [規格原文](.local-work/p0/iso.txt)の §16.3 SR21(c)～(j) に従い、名前付き要素は宣言済みの変数を使う。
+  匿名のノード・辺ではプロパティ指定一つにつき一つの TEMP を生成し、各キーの比較を AND で結ぶ。
+  §4.11.4 と §16.7 SR19 による有効範囲は宣言を含む最内の経路項。§16.3 注213 により
+  TEMP はパターンの出力に入らない。SR25 では条件式が参照する所有者を入力レコードに含める。
+- [旧版の宣言検査](.local-work/p0/p1-owner71/neg71/types71.log)では、外側の NULL 許容ノードは残るが、
+  匿名要素の型が条件内の EXISTS から抜けた。[パーサー](src/query/parse.c)はプロパティ条件全体に
+  所有者の種類と元の位置を残す。[プランナ](src/query/plan.c)は匿名の場合だけ私有キーを割り当て、
+  外側に残る名前を除外して非 NULL の型を条件式の入力だけに補う。
+  [宣言の回帰](test/types.c)では隣接する3要素で各2個の EXISTS、入れ子のノードと辺、
+  既存の名前付き対照と `RETURN *` の公開列を確認した。
+- [旧版の計測](.local-work/p0/p1-owner71/base71/obs71.log)では2辺の固定パターンの共有時に、
+  180 個の EXISTS のうち1～2個にしか宣言がなかった。[旧版の回帰失敗](.local-work/p0/p1-owner71/base71/heading71.log)を再現。
+  共有する真偽の判定で全辺の方向と各位置の名前の有無を照合するようにした。
+  [SQL 回帰](test/sql/query_minimum.sql)の `owner_scope` で5要素の誤ったキーを一つずつ除外し、
+  匿名と名前付き、暗黙の結果と明示的な TRUE の別名を独立計画と照合した。
+- [追加検査](.local-work/p0/p1-owner71/e66ee13/owners.log)では両版で各 2,448 件を比較した。
+  8 通りの名前、通常・二重引用符・バッククォート、ノードと辺、匿名・別名・同名の所有者、
+  17 条件を組み合わせた。各版で1行 960 件、2行 96 件、空 600 件、診断 792 件が一致した。固定外部名との衝突、未定義参照、ノードと辺の同名使用、空入力や NEXT を含む。
+  `gql.flag` の GA04 は観察に留めた。
+- 最初の候補 `1c140d5` は[補助監査](.local-work/p0/p1-owner71/1c140d5/audits.log)で生成箇所の登録漏れを検出し、
+  検証を中止した。最終候補は [C の生成箇所の抽出](formal/check_sites.py)と
+  [Lean の内部キー](formal/PggqlFormal.lean)に owner を追加し、[実測した100個のキー](.local-work/p0/p1-owner71/e66ee13/storage.log)を
+  比較した。Lean 本体とテストも検査した。P2 全体の合格には算入しない。
+- §16.3 SR21・25 は既合格を維持。内部キーは利用者が書ける名前と分離した格納用の表現。
+  §21.3 SR22 の正規識別子形式、SR23 の既存の対象・構成要素、個別の構文条件、セッション・動的パラメーター、
+  全プログラムの識別子・分離識別子と他の生成名の除外を全生成箇所で検証するまで、両規則は部分判定とする。
+  次は §4.14.4.2 L1.5 と §4.14.4.3 L1.2 の動的な型判定で導入される変数を調べる。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-owner71/e66ee13/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-owner71/e66ee13/icu71.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-owner71/e66ee13/verify-aux.log)を
+各版 100 本照合した。[診断位置](.local-work/p0/p1-owner71/e66ee13/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `ce786b3` との差](.local-work/p0/p1-owner71/e66ee13/bookworm/delta.json)は
+§16.3 SR21・25 と §21.3 SR22～23 の判定根拠と試験参照だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-owner71/e66ee13/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-owner71/e66ee13/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-owner71/e66ee13/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-owner71/e66ee13/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-owner71/e66ee13/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-owner71/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 399.2 MiB を削除した。
+[削除記録](.local-work/p0/p1-owner71/e66ee13/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-owner71/storage71.sh)、[配布物の検査](.local-work/p0/p1-owner71/supplement69.sh)と
+[補助監査](.local-work/p0/p1-owner71/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `cc0c90d4987014d7d80f93071bb953135bddad6098946a4fc27f864603ccb60a`
+- 実行入力 `d811afa6a59d777bfea2146fdd06f02721858943b76e615730fc81d7537f3fb2`
+- 台帳入力 `7654a659c2fc5040d784c8d28d76236b04b2b9d9917e1c79c53625dfcf6cf206`
+- [証拠一覧](.local-work/p0/p1-owner71/evidence.sha256) `c4ffe4e991d54f5707b3023363065be7421695ea74a65d3ec0762567723c3867`
+
 <a id="p1-witness70"></a>
 ## P1　EXISTS の省略形と明示的な TRUE の列名（2026-12-27 JST）
 
