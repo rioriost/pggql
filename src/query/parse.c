@@ -3308,14 +3308,14 @@ value(GqlParser *parser)
 
 		if (parser->bound_parameters != NULL)
 		{
-			const GqlBoundParameter *entry = hash_search(parser->bound_parameters, parser->text,
+			GqlBoundParameter *entry = hash_search(parser->bound_parameters, parser->text,
 														 HASH_FIND, NULL);
 
 			missing = entry == NULL;
 			if (!missing)
 			{
 				if (parser->request_syntax && parser->flags == NULL &&
-					!gql_session_accepts_binding(parser->text, &entry->value))
+					!gql_resolve_session_binding(parser->text, &entry->value))
 					parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
 								psprintf("incompatible type for GQL request parameter \"%s\"", parser->text));
 				result = entry->value;
@@ -16842,7 +16842,7 @@ static const GqlBoundParameter *
 session_source_argument(GqlParser *parser, const GqlQuery *query, const char *name)
 {
 	ListCell   *cell;
-	const GqlBoundParameter *arg;
+	GqlBoundParameter *arg;
 
 	foreach(cell, query->session_edits)
 	{
@@ -16857,7 +16857,7 @@ session_source_argument(GqlParser *parser, const GqlQuery *query, const char *na
 	if (!arg && !gql_session_has_parameter(name))
 		parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
 					psprintf("missing GQL parameter \"%s\"", name));
-	if (arg && !gql_session_accepts_binding(name, &arg->value))
+	if (arg && !gql_resolve_session_binding(name, &arg->value))
 		parse_error(parser, ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION,
 					psprintf("incompatible type for GQL request parameter \"%s\"", name));
 	return arg;

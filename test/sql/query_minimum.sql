@@ -11315,6 +11315,128 @@ BEGIN
         PERFORM gql.request(format('SESSION RESET PARAMETER $%s',sample.parameter_name));
     END LOOP;
 END $saved_parameter_null_sites$;
+
+-- §§20.4 SR 3, 22.1 SR 5. A plain SQL NULL overriding a saved scalar
+-- uses its declared type, including the scale of a saved decimal NULL.
+-- The comparison literals expose that type even when every value is NULL.
+DO $saved_parameter_overrides$
+DECLARE
+    sample record;
+    saved_null boolean;
+    wire record;
+    form record;
+    args gql.parameter[];
+    empty_args constant gql.parameter[] := ARRAY[]::gql.parameter[];
+    q text;
+    detail text;
+    guard text;
+    extra integer;
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        ('BOOLEAN',gql.pack_property_scalar(TRUE),gql.pack_null_parameter('boolean'),'TRUE'),
+        ('INT32',gql.pack_property_scalar(17::integer),gql.pack_null_parameter('integer'),'17'),
+        ('STRING',gql.pack_property_scalar(convert_to('ant','UTF8')),gql.pack_null_parameter('text'),'''ant'''),
+        ('DECIMAL(131076,4)',gql.pack_exact_scalar(1.2500),gql.pack_null_parameter('numeric',4),'1.2500')
+    ) cases(declared,seed,typed_null,literal) LOOP
+        FOREACH saved_null IN ARRAY ARRAY[false,true] LOOP
+            PERFORM gql.request('SESSION SET VALUE $source91 = $seed91',
+                ARRAY[ROW('seed91',sample.seed)::gql.parameter]);
+            IF saved_null THEN
+                PERFORM gql.request('SESSION SET VALUE $source91 = NULL');
+            END IF;
+            guard := CASE WHEN sample.declared='BOOLEAN' THEN '''guard''' ELSE 'TRUE' END;
+            PERFORM gql.request('SESSION SET VALUE $other91 = '||guard);
+            FOR wire IN SELECT * FROM (VALUES (NULL::gql.property_scalar),(sample.typed_null)) w(frame) LOOP
+                args := ARRAY[ROW('source91',wire.frame)::gql.parameter];
+                ASSERT (SELECT v FROM gql.request('RETURN $source91 IS NULL AS v',args) t(v boolean));
+                PERFORM gql.request('SESSION SET VALUE $copied91 = $source91',args);
+                ASSERT (SELECT v FROM gql.request('RETURN $copied91 IS NULL AS v') t(v boolean));
+                FOR form IN SELECT * FROM (VALUES
+                    ('RETURN NULL = $%s AS v',1,NULL::boolean),
+                    ('RETURN $%s = (NULL) AS v',1,NULL::boolean),
+                    ('RETURN CASE NULL WHEN = $%s THEN TRUE WHEN = (NULL) THEN TRUE ELSE FALSE END AS v',2,false)
+                ) forms(template,checks,expected) LOOP
+                    q := format(form.template,'source91');
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'comparison_null_open')),q;
+                    ASSERT pg_temp.check_parameter_comparison_null_site('comparison_null_open',q,
+                        sample.declared,form.checks,args),q;
+                    ASSERT (SELECT v IS NOT DISTINCT FROM form.expected FROM gql.request(q,args) t(v boolean)),q;
+                    -- The site checker counts a saved Boolean NULL as UNKNOWN
+                    -- in addition to each contextual comparison literal.
+                    extra := CASE WHEN sample.declared='BOOLEAN' THEN 1 ELSE 0 END;
+                    q := format(form.template,'copied91');
+                    ASSERT pg_temp.check_parameter_comparison_null_site('comparison_null_open',q,
+                        sample.declared,form.checks+extra,empty_args),q;
+                    ASSERT (SELECT v IS NOT DISTINCT FROM form.expected FROM gql.request(q) t(v boolean)),q;
+                END LOOP;
+                BEGIN
+                    PERFORM gql.request('SESSION SET VALUE $other91 = $source91',args);
+                    RAISE EXCEPTION 'accepted incompatible override of %',sample.declared;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT SQLERRM='incompatible assignment to GQL session parameter "other91"',SQLERRM;
+                    ASSERT detail='Status: error: syntax error or access rule violation',detail;
+                END;
+                ASSERT (SELECT v FROM gql.request('RETURN $other91 = '||guard||' AS v') t(v boolean));
+                q := 'RETURN $source91 IS NULL AS n,$source91 = '||sample.literal||' AS same_value';
+                ASSERT (SELECT n=saved_null AND same_value IS NOT DISTINCT FROM CASE WHEN NOT saved_null THEN TRUE END
+                        FROM gql.request(q) t(n boolean,same_value boolean)),q;
+                ASSERT pg_temp.check_parameter_comparison_null_site('comparison_null_open',
+                    'RETURN NULL = $source91 AS v',sample.declared,1+CASE WHEN saved_null THEN extra ELSE 0 END,
+                    empty_args),sample.declared;
+                PERFORM gql.request('SESSION RESET PARAMETER $copied91');
+            END LOOP;
+            PERFORM gql.request('SESSION RESET PARAMETER $other91');
+            PERFORM gql.request('SESSION RESET PARAMETER $source91');
+        END LOOP;
+    END LOOP;
+END $saved_parameter_overrides$;
+
+-- §22.1 SR 5 d). One entry must serve all references. Do not pick
+-- a new type for a dead arm, for an empty input or for a child.
+DO $saved_parameter_mixed$
+DECLARE
+    saved text;
+    q text;
+    args constant gql.parameter[] := ARRAY[ROW('saved_p',NULL)::gql.parameter];
+    decimals constant gql.parameter[] := ARRAY[ROW('saved_d',NULL)::gql.parameter];
+    detail text;
+BEGIN
+    FOREACH saved IN ARRAY ARRAY['TRUE','''ant'''] LOOP
+        PERFORM gql.request('SESSION SET VALUE $saved_p = '||saved);
+        FOREACH q IN ARRAY ARRAY[
+            'RETURN $saved_p IS TRUE AS b,CHAR_LENGTH($saved_p) IS NULL AS n',
+            'RETURN CHAR_LENGTH($saved_p) IS NULL AS b,$saved_p IS TRUE AS n',
+            'RETURN CASE WHEN TRUE THEN TRUE ELSE CHAR_LENGTH($saved_p) IS NULL END AS b,$saved_p IS TRUE AS n',
+            'MATCH (:MissingOverride) RETURN $saved_p IS TRUE AS b,CHAR_LENGTH($saved_p) IS NULL AS n',
+            'RETURN $saved_p IS TRUE AS b,EXISTS { MATCH (:MissingOverride) RETURN CHAR_LENGTH($saved_p) AS len } AS n'
+        ] LOOP
+            BEGIN
+                PERFORM FROM gql.request(q,args) t(b boolean,n boolean);
+                RAISE EXCEPTION 'incompatible uses of a saved scalar were accepted in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: syntax error or access rule violation',detail;
+            END;
+        END LOOP;
+        -- A preceding SET in the same request takes precedence.
+        PERFORM gql.request('SESSION SET VALUE $saved_p = '||saved||
+            ' SESSION SET VALUE $saved_copy = $saved_p',args);
+        ASSERT (SELECT v FROM gql.request('RETURN $saved_copy = '||saved||' AS v') t(v boolean));
+        PERFORM gql.request('SESSION RESET PARAMETER $saved_p SESSION RESET PARAMETER $saved_copy');
+    END LOOP;
+
+    FOREACH saved IN ARRAY ARRAY['42.00','42.00 SESSION SET VALUE $saved_d = NULL'] LOOP
+        PERFORM gql.request('SESSION SET VALUE $saved_d = '||saved||' SESSION SET VALUE $dst_d = 1.0');
+        ASSERT (SELECT v=7 AND scale(v)=2 FROM gql.request(
+            'RETURN COALESCE($saved_d,7) AS v',decimals) t(v numeric));
+        PERFORM gql.request('SESSION SET VALUE $dst_d = $saved_d SESSION SET VALUE $new_d = $saved_d',decimals);
+        ASSERT (SELECT v=7 AND scale(v)=1 AND w=7 AND scale(w)=2 FROM gql.request(
+            'RETURN COALESCE($dst_d,7) AS v,COALESCE($new_d,7) AS w') t(v numeric,w numeric));
+        PERFORM gql.request('SESSION RESET PARAMETER $saved_d SESSION RESET PARAMETER $dst_d SESSION RESET PARAMETER $new_d');
+    END LOOP;
+END $saved_parameter_mixed$;
 -- The GG02 control keeps the same JSONB carrier for two different
 -- declared types. Empty input must not erase either declaration.
 CREATE FUNCTION pg_temp.property_sort_keys(text) RETURNS boolean

@@ -1353,7 +1353,9 @@ NULL に宣言型を付けるには `gql.pack_null_parameter(declared_type, exac
 スケールは省略すると0で、`numeric` に限り16,383まで
 指定できる。たとえば `ROW('amount', gql.pack_null_parameter('numeric', 4))::gql.parameter`
 はスケール4の正確数型の NULL を束縛する。宣言型はそのパラメーターの全参照に適用される。
-従来のホスト互換動作では、値欄の通常の SQL NULL は型を与えず、使用箇所ごとに文脈型が決まる場合がある。
+値欄に通常の SQL NULL を渡すと、`gql.request` は同名の保存済みスカラーがあれば
+その宣言型を全参照に使う。正確数の尺度を引き継ぎ、保存値は変更しない。
+同名の保存型がない場合は従来どおり使用箇所ごとに文脈型が決まる場合がある。
 名前ごとに一つの宣言型を与えるには、要求パラメーター専用の型付き NULL フレームを使う。
 
 `native-typed-v3` グラフの要素を渡すには、`gql.pack_node_reference(graph_name, id)` または

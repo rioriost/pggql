@@ -5774,29 +5774,41 @@ gql_session_has_parameter(const char *name)
 		getKeyJsonValueFromContainer(&request_session.values->root, name, strlen(name), &value) != NULL;
 }
 
-/* §22.1 SR 5 d) ii). Check a referenced parameter before evaluating
- * any expression, including dead CASE arms. A typed NULL must satisfy
- * the declared family and scale. The unframed SQL NULL is accepted
- * under the legacy host convention. */
+#define GQL_INPUT_TYPE(name) gql_type_oid(#name)
+#include "parameter_binding.h"
+#undef GQL_INPUT_TYPE
+
+/* §§20.4 SR3 and 22.1 SR5 d) ii). Resolve the request entry on
+ * first reference, before evaluating any expression. Under IW006 an
+ * unframed SQL NULL overriding a saved scalar takes its declaration,
+ * including the exact scale. Store only that type in the request,
+ * never the saved value. With no declaration keep the host convention. */
 bool
-gql_session_accepts_binding(const char *name, const GqlValue *value)
+gql_resolve_session_binding(const char *name, GqlValue *value)
 {
 	JsonbValue	saved;
 	JsonbValue	marker;
 	JsonbValue	number;
 	bool		is_marker = false;
+	bool		plain;
+	int			saved_scale;
 	int			scale;
 
 	if (!request_session.values ||
 		!getKeyJsonValueFromContainer(&request_session.values->root, name, strlen(name), &saved))
 		return true;
+	plain = !OidIsValid(value->bound_type) && !value->literal &&
+		!value->string_scalar && !value->approximate && !value->bound_reference;
 	if (saved.type == jbvBinary)
 	{
 		if (!JsonContainerIsObject(saved.val.binary.data))
 			return false;
 		if (getKeyJsonValueFromContainer(saved.val.binary.data, "int4", 4, &marker))
-			return value->bound_type == INT4OID ||
-				(!OidIsValid(value->bound_type) && !value->literal && !value->string_scalar && !value->approximate);
+		{
+			if (plain)
+				bind_typed_null_parameter(value, GQL_PROPERTY_INT, 0, InvalidOid);
+			return value->bound_type == INT4OID;
+		}
 		if (!getKeyJsonValueFromContainer(saved.val.binary.data, "null", 4, &marker))
 			return false;		/* Neither graph nor table is a scalar. */
 		saved = marker;
@@ -5804,16 +5816,26 @@ gql_session_accepts_binding(const char *name, const GqlValue *value)
 	}
 	if (value->bound_reference || value->approximate || value->bound_type == FLOAT8OID)
 		return false;
-	if (!OidIsValid(value->bound_type) && !value->literal && !value->string_scalar)
-		return true;
 	if (saved.type == jbvBool || saved.type == jbvNull)
+	{
+		if (plain)
+			bind_typed_null_parameter(value, GQL_PROPERTY_BOOL, 0, InvalidOid);
 		return value->bound_type == BOOLOID;
+	}
 	if (saved.type == jbvString)
+	{
+		if (plain)
+			bind_typed_null_parameter(value, GQL_PROPERTY_STRING, 0, gql_type_oid("property_scalar"));
 		return value->string_scalar || (value->bound_isnull &&
 										value->bound_type == gql_type_oid("property_scalar"));
+	}
 	if (saved.type != jbvNumeric)
 		return false;
 
+	saved_scale = is_marker ? numeric_int4_opt_error(saved.val.numeric, NULL) :
+		DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(saved.val.numeric)));
+	if (plain)
+		bind_typed_null_parameter(value, GQL_PROPERTY_EXACT, saved_scale, InvalidOid);
 	if (value->bound_type == INT4OID)
 		scale = 0;
 	else if (value->bound_type == NUMERICOID && value->bound_isnull)
@@ -5823,9 +5845,7 @@ gql_session_accepts_binding(const char *name, const GqlValue *value)
 		scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(number.val.numeric)));
 	else
 		return false;
-	return gql_fits_session_decimal(is_marker ? numeric_int4_opt_error(saved.val.numeric, NULL) :
-									DatumGetInt32(DirectFunctionCall1(numeric_scale,
-																	NumericGetDatum(saved.val.numeric))), scale);
+	return gql_fits_session_decimal(saved_scale, scale);
 }
 
 bool
@@ -6274,10 +6294,6 @@ init_request_session(Oid entrypoint, GqlGraphRef *working)
 	working->auth_role = principal;
 	working->session_graph = request_session.graph;
 }
-
-#define GQL_INPUT_TYPE(name) gql_type_oid(#name)
-#include "parameter_binding.h"
-#undef GQL_INPUT_TYPE
 
 HTAB *
 gql_read_bound_parameters(ArrayType *array, bool session_request)

@@ -1671,8 +1671,10 @@ or `gql.edge_reference`. The optional exact
 scale defaults to 0; only `numeric` allows a nonzero scale, up to 16,383.
 For example, `ROW('amount', gql.pack_null_parameter('numeric', 4))::gql.parameter`
 binds a NULL exact number with scale 4. The declaration applies to every
-reference to that parameter. With the legacy host convention, a plain SQL
-NULL field supplies no type and each use can take a contextual type.
+reference to that parameter. When a plain SQL NULL overrides
+a saved scalar of the same name, `gql.request` uses the saved type for
+all references, including the scale of an exact number. The saved value
+is unchanged. Without a saved declaration each use can still take a contextual type.
 Use a typed NULL frame to supply one declared type per parameter.
 These frames are available for request parameters.
 

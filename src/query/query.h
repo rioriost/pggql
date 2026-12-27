@@ -2334,7 +2334,7 @@ extern GqlGraphDdl *gql_stored_declaration(const char *name);
 
 extern const char *gql_session_user_name(bool request);
 extern bool gql_session_has_parameter(const char *name);
-extern bool gql_session_accepts_binding(const char *name, const GqlValue *value);
+extern bool gql_resolve_session_binding(const char *name, GqlValue *value);
 extern bool gql_session_value(const char *name, GqlValue *value);
 extern GqlGraphIdentity gql_session_graph_parameter(const char *name);
 typedef bool (*GqlBindingTest) (const char *name, const void *context);

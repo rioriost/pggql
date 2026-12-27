@@ -1609,6 +1609,10 @@ class InventoryTests(unittest.TestCase):
     def test_profile_evidence(self):
         rules = iso.index()
         iso.evidence(rules)
+        for key in ("20.4:SR3", "22.1:SR5"):
+            self.assertEqual(rules[key].verdict, "partial", key)
+            self.assertIn("query_minimum/saved_parameter_overrides", rules[key].tests.split(), key)
+            self.assertIn("query_minimum/saved_parameter_mixed", rules[key].tests.split(), key)
         for key in ("4.3.6:D20", "4.3.6:D24", "4.15.4:D13"):
             self.assertEqual(rules[key].verdict, "pass", key)
             joins = {"query_minimum/join_fixed_fields", "query_minimum/join_bags", "query_minimum/join_widths",
