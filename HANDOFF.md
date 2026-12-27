@@ -1,3 +1,93 @@
+<a id="p1-factor186"></a>
+## P1　動的な積に含まれる文字数と集約の宣言尺度（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `9b09a06` から継続した。ローカル main は `470e17a`。
+検証候補 `d084ed61676364c13c875619aa3224bdcae61c3b`（tree `75fc993df1a7a677692b1312d76b93d4de6bfe77`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-factor186/d084ed6/open.csv)を参照。
+
+### §4.16.5.1 D8～9 と §20.21 SR2　開放プロパティの整数 CAST
+
+`1cb74d3` 以降の[型解決の修正](HANDOFF.md#p1-int78)（`7514c59`）と投影後の変換（`5a62893`）を含む。
+属性参照にまとめた CAST でも、変換先の INT（INT32）と INT64 は尺度 0 のまま。
+直接式、NEXT、符号、ABS、MIN、MAX の宣言型と実行値を区別して検査した。
+[配布用両版](.local-work/p0/p1-factor186/d084ed6/integer-casts.log)で各 392 件と
+直接式・NEXT の 120 組を再検証した。D8 は合格。
+[以前に観測した比較先の型](.local-work/p0/p1-open182/README.md)については未解決。
+
+### §20.9 SR7(b)・SR8(c)～(d)、§20.21 SR1～2、§20.22 SR1
+
+[プランナ](src/query/plan.c)は積の因子に COUNT、文字数、グループ極値、
+SUM、AVG がある場合にそれぞれの宣言を参照する。NEXT の後に集約する場合も入力行の型を使う。
+`COUNT(*)*(n.x/2)` なら正確数成分の尺度は 0 + 1000。尺度 3 の正確数の SUM を使うと
+1003、AVG なら 1022 になる。尺度 15383 の MIN で確定する 16383 と、
+生の開放プロパティを掛けたときの上限 16383 は未確定の印で区別した。
+
+[回帰](test/sql/query_minimum.sql)の `product_factor_scales` は
+左右交換、符号、空入力と近似数の実値を含め 528 件。両 flag 無診断 84 件。
+[配布モジュール](.local-work/p0/p1-factor186/d084ed6/factors186.log)の両版で再検証した。
+[追加計測](.local-work/p0/p1-reductions185/README.md)の 396 件中、
+COUNT と文字数と極値だけを直した試作から SUM・AVG の尺度 96 件が変化した。
+値・行数・機能フラグは同じ。無型極値の比較先と整数 CAST は前回の残件も含めて追試した。
+[台帳差分](.local-work/p0/p1-factor186/d084ed6/bookworm/delta.json)は 6 規則の試験と根拠。
+§20.9 SR7 と §20.22 SR1 は合格、§20.9 SR8、§20.21 SR1～2、§4.16.5.1 D9 は部分判定を維持。
+
+### 次の判定　§4.16.5.1 D9 の数値記述子
+
+[配布用両版](.local-work/p0/p1-names188/README.md)で見出しを各 1,248 件計測した。
+両 flag 無診断の直接式 192 件は NEXT の両配置でも同じ宣言だった。
+試験関数が数値記述子を取得できなかった 180 件はすべて精度と尺度を省略した DECIMAL への CAST。
+§18.9 SR39(c) の尺度は 0。GA05 と GV17 の任意機能であり、最低適合の反例には数えない。
+[計測用ビルド](.local-work/p0/p1-dimensions187/README.md)で対象 SQL 11 本の計画を
+6 箇所で調べ、両版で各 243 回、尺度 -1 を観察した。受理前の式や重複も含む。
+[配布用両版での追試](.local-work/p0/p1-record189/README.md)各 240 件では、
+レコードの `x.v+0` と `x.v*1` の 28 件で実行値は 1 でも検査関数が宣言を取得できない。
+先に `x.v` を NEXT に渡した 14 件では尺度 0 または 2 が得られた。
+GQ09・GV45 を含むので、最低適合の調査はパラメーターを含む式のうち必須範囲の特定から続ける。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-factor186/d084ed6/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-factor186/d084ed6/icu186.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-factor186/d084ed6/verify-aux.log)各版 246 本、
+[追加の数値試験](.local-work/p0/p1-factor186/d084ed6/scales.log)と[丸めの対照](.local-work/p0/p1-factor186/d084ed6/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-factor186/d084ed6/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,210 / 1,326 | 116 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,206 / 1,326 | 116 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-factor186/d084ed6/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,209、部分 116、未検証 0。追加対照は合格 1,205、部分 116、未検証 4。
+追加の 1 件は §23.1 D9。今回、判定の変更はない。
+
+[部分 116 件](.local-work/p0/p1-factor186/d084ed6/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,200・部分 114。[807 方向](.local-work/p0/p1-factor186/d084ed6/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-factor186/d084ed6/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-factor186/d084ed6/audits.log)、
+[抽出した C コード](.local-work/p0/p1-factor186/d084ed6/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-factor186/d084ed6/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-factor186/d084ed6/type186.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-factor186/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 403.3 MiB を削除した。
+[削除記録](.local-work/p0/p1-factor186/d084ed6/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+試作の中間生成物 160.0 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-factor186/storage71.sh)、[配布物](.local-work/p0/p1-factor186/supplement69.sh)、
+[型比較](.local-work/p0/p1-factor186/type119.sh)、[libpq](.local-work/p0/p1-factor186/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-factor186/client133.sh)、[単位 AVG](.local-work/p0/p1-factor186/client135.sh)、[広い尺度](.local-work/p0/p1-factor186/client139.sh)、[集約の中間値](.local-work/p0/p1-factor186/client140.sh)、[極値と BOOL](.local-work/p0/p1-factor186/client144.sh)、[論理式と診断](.local-work/p0/p1-factor186/client147.sh)、[積と比較位置](.local-work/p0/p1-factor186/client151.sh)、[単位極値](.local-work/p0/p1-factor186/client154.sh)、[投影と変換](.local-work/p0/p1-factor186/client157.sh)、[グループ集約](.local-work/p0/p1-factor186/client159.sh)、[極値と比較相手](.local-work/p0/p1-factor186/client164.sh)、[長さと単位極値](.local-work/p0/p1-factor186/client169.sh)、[独立した算術式](.local-work/p0/p1-factor186/client174.sh)、[極値を含む比較](.local-work/p0/p1-factor186/client181.sh)、[積と集約](.local-work/p0/p1-factor186/client186.sh)、[補助監査](.local-work/p0/p1-factor186/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `84fd13653385207f9f592cf055b4c678424da66b2ec99c17a7d9c1d93f4e65ea`
+- ソースアーカイブ `900b58a942c0b0a3428f9210f24572bfa746b0df63784ea652803e6101d96e9e`
+- 実行入力 `c7cee9f58248a472225efeaffefe39c064a5105deb08f03748aea1dc5447db39`
+- 台帳入力 `9ce3711bced5be933fde5fa722881a37374cc059ed187232673dca0597250223`
+- [証拠一覧](.local-work/p0/p1-factor186/evidence.sha256) `e94c0b0b556a12a2ed9fbc53ddb0f476689c9e695454382f3a5d0f5b911eb027`
+
 <a id="p1-peer181"></a>
 ## P1　符号付き極値を比較するときの数値型（2026-12-28 JST）
 
