@@ -175,9 +175,9 @@ gql_visible_binding_name(const char *name)
 /* SQL execution uses one marker for scales it cannot apply. Keep the
  * actual scale, when known, in the GQL declaration. */
 #define GQL_EXACT_SCALE_OUT_OF_RANGE (GQL_MAX_EXACT_SCALE + 1)
-#define GQL_MAX_WIDE_EXACT_SCALE (INT32_MAX - GQL_MAX_EXACT_INTEGER_DIGITS)
-/* Logical arithmetic can exceed both numeric and the wide value format. */
+/* Private exact values support the full scale of the declaration. */
 #define GQL_MAX_DECLARED_EXACT_SCALE (INT64_MAX - GQL_MAX_EXACT_INTEGER_DIGITS)
+#define GQL_MAX_WIDE_EXACT_SCALE GQL_MAX_DECLARED_EXACT_SCALE
 #define GQL_UNKNOWN_EXACT_SCALE INT64_MAX
 
 typedef struct GqlExactScale

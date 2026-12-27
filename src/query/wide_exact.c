@@ -27,12 +27,16 @@ PG_FUNCTION_INFO_V1(pg_gql_wide_exact_to_float8);
 PG_FUNCTION_INFO_V1(pg_gql_wide_exact_compare);
 PG_FUNCTION_INFO_V1(pg_gql_wide_float_arithmetic);
 
-/* Private transient value: versioned header, sign, big-endian scale, decimal coefficient. */
+/* Private transient values keep the v1 encoding up to its original limit.
+ * Only larger scales use v2. The coefficient has no implied padding. */
+#define WIDE_V1_MAX_SCALE (INT32_MAX - GQL_MAX_EXACT_INTEGER_DIGITS)
+#define WIDE_HEADER_SIZE(scale) ((scale) <= WIDE_V1_MAX_SCALE ? 8 : 12)
+
 typedef struct WideExact
 {
 	const char *digits;
 	Size		length;
-	uint32		scale;
+	int64		scale;
 	bool		negative;
 } WideExact;
 
@@ -59,16 +63,24 @@ read_wide_exact(bytea *value)
 	const unsigned char *data = (const unsigned char *) VARDATA_ANY(value);
 	Size		size = VARSIZE_ANY_EXHDR(value);
 	WideExact	result;
+	Size		header;
+	uint64		scale = 0;
 
-	if (size < 9 || data[0] != 'G' || data[1] != 'W' || data[2] != 1 || data[3] > 1)
+	if (size < 9 || data[0] != 'G' || data[1] != 'W' ||
+		(data[2] != 1 && data[2] != 2) || data[3] > 1)
 		invalid_wide_exact();
-	result.scale = ((uint32) data[4] << 24) | ((uint32) data[5] << 16) |
-		((uint32) data[6] << 8) | data[7];
+	header = data[2] == 1 ? 8 : 12;
+	if (size <= header)
+		invalid_wide_exact();
+	for (Size i = 4; i < header; i++)
+		scale = (scale << 8) | data[i];
+	if (scale > GQL_MAX_WIDE_EXACT_SCALE || WIDE_HEADER_SIZE(scale) != header)
+		invalid_wide_exact();
+	result.scale = (int64) scale;
 	result.negative = data[3] != 0;
-	result.digits = (const char *) data + 8;
-	result.length = size - 8;
-	if (result.scale > GQL_MAX_WIDE_EXACT_SCALE ||
-		result.length > (uint64) GQL_MAX_EXACT_INTEGER_DIGITS + result.scale ||
+	result.digits = (const char *) data + header;
+	result.length = size - header;
+	if (result.length > (uint64) GQL_MAX_EXACT_INTEGER_DIGITS + result.scale ||
 		(result.digits[0] == '0' && (result.length != 1 || result.negative)))
 		invalid_wide_exact();
 	for (Size i = 0; i < result.length; i++)
@@ -82,10 +94,11 @@ read_wide_exact(bytea *value)
 }
 
 static bytea *
-write_wide_exact(const char *digits, Size length, uint32 scale, bool negative)
+write_wide_exact(const char *digits, Size length, int64 scale, bool negative)
 {
 	bytea	   *result;
 	unsigned char *data;
+	Size		header = WIDE_HEADER_SIZE(scale);
 
 	while (length > 1 && *digits == '0')
 	{
@@ -98,21 +111,22 @@ write_wide_exact(const char *digits, Size length, uint32 scale, bool negative)
 		negative = false;
 	if (length > (uint64) GQL_MAX_EXACT_INTEGER_DIGITS + scale)
 		wide_exact_range();
-	if (!AllocSizeIsValid(length + VARHDRSZ + 8))
+	if (length > MaxAllocSize - VARHDRSZ - header)
 		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						errmsg("GQL exact value exceeds the allocation limit")));
-	result = palloc(length + VARHDRSZ + 8);
-	SET_VARSIZE(result, length + VARHDRSZ + 8);
+	result = palloc(length + VARHDRSZ + header);
+	SET_VARSIZE(result, length + VARHDRSZ + header);
 	data = (unsigned char *) VARDATA(result);
 	data[0] = 'G';
 	data[1] = 'W';
-	data[2] = 1;
+	data[2] = header == 8 ? 1 : 2;
 	data[3] = negative;
-	data[4] = scale >> 24;
-	data[5] = scale >> 16;
-	data[6] = scale >> 8;
-	data[7] = scale;
-	memcpy(data + 8, digits, length);
+	for (Size i = header; i-- > 4;)
+	{
+		data[i] = (unsigned char) scale;
+		scale >>= 8;
+	}
+	memcpy(data + header, digits, length);
 	return result;
 }
 
@@ -220,9 +234,10 @@ pg_gql_wide_exact_multiply(PG_FUNCTION_ARGS)
 
 	if (scale > GQL_MAX_WIDE_EXACT_SCALE)
 		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						errmsg("GQL exact result scale exceeds the descriptor limit")));
+						errmsg("GQL exact result scale exceeds the descriptor limit"),
+						gql_request_limit_detail()));
 	if (count > MaxAllocSize / sizeof(uint32) ||
-		left.length > MaxAllocSize - right.length - VARHDRSZ - 8)
+		left.length + right.length > MaxAllocSize - VARHDRSZ - WIDE_HEADER_SIZE(scale))
 		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						errmsg("GQL exact multiplication exceeds the allocation limit")));
 	a = wide_exact_chunks(left, nleft);
@@ -281,10 +296,11 @@ pg_gql_wide_exact_add(PG_FUNCTION_ARGS)
 	bytea	   *right_arg = PG_GETARG_BYTEA_PP(1);
 	WideExact	left = read_wide_exact(left_arg);
 	WideExact	right = read_wide_exact(right_arg);
-	uint32		scale = Max(left.scale, right.scale);
+	int64		scale = Max(left.scale, right.scale);
 	bool		add;
-	Size		left_padding;
-	Size		right_padding;
+	uint64		left_padding;
+	uint64		right_padding;
+	uint64		aligned;
 	Size		length;
 	char	   *digits;
 	int			carry = 0;
@@ -312,13 +328,22 @@ pg_gql_wide_exact_add(PG_FUNCTION_ARGS)
 			right = swap;
 		}
 	}
+	/* Zero contributes no digits. When its scale alone is wide,
+	 * pad the other coefficient only up to the SQL display scale.
+	 * The expression's declared scale is independent of this value. */
+	if (right.digits[0] != '0' && left.scale > right.scale && left.digits[0] == '0')
+		left.scale = Min(left.scale, GQL_MAX_EXACT_SCALE);
+	else if (left.digits[0] != '0' && right.scale > left.scale && right.digits[0] == '0')
+		right.scale = Min(right.scale, GQL_MAX_EXACT_SCALE);
+	scale = Max(left.scale, right.scale);
 	left_padding = scale - left.scale;
 	right_padding = scale - right.scale;
-	length = Max(left.length == 1 && left.digits[0] == '0' ? 0 : left.length + left_padding,
+	aligned = Max(left.length == 1 && left.digits[0] == '0' ? 0 : left.length + left_padding,
 				 right.length == 1 && right.digits[0] == '0' ? 0 : right.length + right_padding);
-	if (length > MaxAllocSize - VARHDRSZ - 9)
+	if (aligned > MaxAllocSize - VARHDRSZ - WIDE_HEADER_SIZE(scale) - 1)
 		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						errmsg("GQL exact addition exceeds the allocation limit")));
+	length = (Size) aligned;
 	digits = palloc(length + 1);
 	/* Align with virtual trailing zeros; each output position is visited once. */
 	for (Size i = 0; i < length; i++)
@@ -359,9 +384,9 @@ pg_gql_wide_exact_add(PG_FUNCTION_ARGS)
 static bytea *
 wide_exact_quotient(WideExact left, WideExact right, bool mixed)
 {
-	int64		shift = (int64) right.scale - left.scale +
-		(mixed ? FLOAT_MIDPOINT_SCALE : GQL_EXACT_QUOTIENT_SCALE + 1);
-	int64		length = (int64) left.length + shift;
+	int64		guard = mixed ? FLOAT_MIDPOINT_SCALE : GQL_EXACT_QUOTIENT_SCALE + 1;
+	int64		exponent;
+	int64		length;
 	bool		sticky = false;
 	Size		na;
 	Size		nb = (right.length + 3) / 4;
@@ -381,20 +406,17 @@ wide_exact_quotient(WideExact left, WideExact right, bool mixed)
 				 gql_status_detail(ERRCODE_DIVISION_BY_ZERO)));
 	if (left.length == 1 && left.digits[0] == '0')
 		return write_wide_exact("0", 1, GQL_EXACT_QUOTIENT_SCALE, false);
-	if (mixed)
-	{
-		if (length < (int64) right.length)
-			gql_request_float_range_error(false);
-		if (length - right.length > FLOAT_MIDPOINT_SCALE + DBL_MAX_10_EXP + 1)
-			gql_request_float_range_error(true);
-	}
-	/* Compute one guard digit. A negative shift truncates the coefficient:
-	 * floor(floor(A / 10^k) / B) = floor(A / (B * 10^k)). Neither
-	 * extreme scales nor discarded fractional zeros need an aligned string. */
-	if (length < (int64) right.length)
+	/* A coefficient has at least one digit and at most 131072 integer
+	 * digits. The exponent difference therefore fits in int64 even at
+	 * maximum scale. Add guard digits only after bounding the difference. */
+	exponent = ((int64) left.length - left.scale) - ((int64) right.length - right.scale);
+	if (mixed && (exponent < -guard || exponent > DBL_MAX_10_EXP + 1))
+		gql_request_float_range_error(exponent > 0);
+	if (exponent < -guard || exponent > GQL_MAX_EXACT_INTEGER_DIGITS)
 		wide_exact_range();
-	if (length - right.length > GQL_MAX_EXACT_INTEGER_DIGITS + GQL_EXACT_QUOTIENT_SCALE + 1)
-		wide_exact_range();
+	/* A negative shift truncates the coefficient before division:
+	 * floor(floor(A / 10^k) / B) = floor(A / (B * 10^k)). */
+	length = (int64) right.length + exponent + guard;
 	na = (length + 3) / 4;
 	nq = na - nb + 1;
 	if (na >= MaxAllocSize / sizeof(uint32) || nb > MaxAllocSize / sizeof(uint32) ||
@@ -578,7 +600,7 @@ pg_gql_wide_exact_to_numeric(PG_FUNCTION_ARGS)
 	WideExact	value = read_wide_exact(arg);
 	Size		length = value.length;
 	uint32		scale = Min(value.scale, GQL_MAX_EXACT_SCALE);
-	uint32		discard = value.scale - scale;
+	uint64		discard = value.scale - scale;
 	StringInfoData text;
 	Datum		result;
 
@@ -634,7 +656,7 @@ pg_gql_wide_exact_to_float8(PG_FUNCTION_ARGS)
 	if (value.negative)
 		appendStringInfoChar(&number, '-');
 	appendBinaryStringInfo(&number, value.digits, value.length);
-	appendStringInfo(&number, "e-%u", value.scale);
+	appendStringInfo(&number, "e-" INT64_FORMAT, value.scale);
 	result = float8in_internal(number.data, NULL, "double precision", number.data, (Node *) &error);
 	pfree(number.data);
 	if (error.error_occurred || !isfinite(result) || (result == 0 && value.digits[0] != '0'))

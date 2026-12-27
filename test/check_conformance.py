@@ -2062,6 +2062,10 @@ class InventoryTests(unittest.TestCase):
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.21:SR1", "20.21:SR2"):
             self.assertIn("query_minimum/dynamic_scale", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, "partial")
+        for key in ("20.21:SR1", "20.21:GR5", "20.9:GR3"):
+            self.assertIn("query_type_resolution/wide_replay_scale64", rules[key].tests.split(), key)
+            if key != "20.9:GR3":
+                self.assertIn("query_type_resolution/wide_exact_scale64", rules[key].tests.split(), key)
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.21:SR1", "22.20:SR2"):
             self.assertIn("query_minimum/declared_precision", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, "pass" if key == "22.20:SR2" else "partial")

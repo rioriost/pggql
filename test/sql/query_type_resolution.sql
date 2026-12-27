@@ -9579,6 +9579,132 @@ BEGIN
     END;
 END $wide_exact_divide_carrier$;
 
+-- §20.21. Keep the coefficient small while crossing the precision and
+-- scale boundaries. A comparison or an exact ratio needs no SQL numeric.
+DO $wide_exact_scale64$
+DECLARE
+    v1 constant bytea := decode('47570100','hex');
+    v2 constant bytea := decode('47570200','hex');
+    digit constant bytea := convert_to('1','UTF8');
+    last constant bytea := v1||int4send(2147352575)||digit;
+    first64 constant bytea := v2||int8send(2147352576)||digit;
+    limit_scale constant bigint := 9223372036854644735;
+    tiny constant bytea := v2||int8send(limit_scale)||digit;
+    zero_v constant bytea := gql._wide_exact_from_numeric(0);
+    one_v constant bytea := gql._wide_exact_from_numeric(1);
+    tenth constant bytea := gql._wide_exact_from_numeric(0.1);
+    a bytea;
+    b bytea;
+    bad bytea;
+    details text;
+BEGIN
+    ASSERT gql._wide_exact_multiply(last,one_v)=last;
+    ASSERT gql._wide_exact_multiply(last,tenth)=first64;
+    ASSERT gql._wide_exact_compare(last,first64)>0;
+    ASSERT gql._wide_exact_compare(gql._wide_exact_multiply(first64,
+        gql._wide_exact_from_numeric(1.0)),first64)=0;
+    a := gql._wide_exact_multiply(first64,first64);
+    ASSERT a=v2||int8send(4294705152)||digit;
+    b := gql._wide_exact_multiply(a,a);
+    ASSERT b=v2||int8send(8589410304)||digit;
+    ASSERT gql._wide_exact_compare(b,a)<0 AND gql._wide_exact_compare(b,tiny)>0;
+    a := v2||int8send(limit_scale-1)||digit;
+    ASSERT gql._wide_exact_multiply(a,tenth)=tiny;
+    ASSERT gql._wide_exact_add(a,tiny,true)=v2||int8send(limit_scale)||convert_to('9','UTF8');
+    b := gql._wide_exact_add(tiny,a,true);
+    ASSERT b=set_byte(gql._wide_exact_add(a,tiny,true),3,1);
+    ASSERT gql._wide_exact_compare(b,zero_v)<0 AND gql._wide_exact_compare(tiny,zero_v)>0;
+    ASSERT gql._wide_exact_add(tiny,zero_v,false)=tiny;
+    ASSERT gql._wide_exact_to_numeric(gql._wide_exact_divide(tiny,a))=0.1;
+    ASSERT gql._wide_exact_to_numeric(gql._wide_exact_divide(b,tiny))=-9;
+    ASSERT gql._wide_exact_to_numeric(gql._wide_exact_divide(tiny,tiny))=1;
+    FOREACH a IN ARRAY ARRAY[gql._wide_exact_multiply(tiny,zero_v),
+                             gql._wide_exact_add(tiny,tiny,true)] LOOP
+        ASSERT gql._wide_exact_compare(a,zero_v)=0;
+        ASSERT gql._wide_exact_to_numeric(a)=0 AND scale(gql._wide_exact_to_numeric(a))=16383;
+        ASSERT gql._wide_exact_to_float8(a)=0;
+        b := gql._wide_exact_add(a,one_v,true);
+        ASSERT gql._wide_exact_to_numeric(b)=-1 AND scale(gql._wide_exact_to_numeric(b))=16383;
+        ASSERT gql._wide_exact_compare(gql._wide_exact_add(one_v,a,false),one_v)=0;
+        ASSERT gql._wide_exact_to_numeric(gql._wide_exact_divide(a,tiny))=0;
+    END LOOP;
+    FOR i IN 1..5 LOOP
+        BEGIN
+            CASE i
+                WHEN 1 THEN PERFORM gql._wide_exact_to_numeric(tiny);
+                WHEN 2 THEN PERFORM gql._wide_exact_to_float8(tiny);
+                WHEN 3 THEN PERFORM gql._wide_exact_divide(tiny,one_v);
+                WHEN 4 THEN PERFORM gql._wide_exact_divide(one_v,tiny);
+                -- Scaling the numerator before the range check would overflow int64.
+                WHEN 5 THEN PERFORM gql._wide_exact_divide(
+                    gql._wide_exact_from_numeric(repeat('9',131072)::numeric),tiny);
+            END CASE;
+            RAISE EXCEPTION 'missed wide range exception %',i;
+        EXCEPTION WHEN numeric_value_out_of_range THEN
+            GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+            ASSERT details='Status: error: data exception - numeric value out of range',details;
+        END;
+    END LOOP;
+    BEGIN
+        PERFORM gql._wide_exact_divide(tiny,zero_v);
+        RAISE EXCEPTION 'missed division by zero';
+    EXCEPTION WHEN division_by_zero THEN
+        GET STACKED DIAGNOSTICS details=PG_EXCEPTION_DETAIL;
+        ASSERT details='Status: error: data exception - division by zero',details;
+    END;
+    FOREACH b IN ARRAY ARRAY[tenth,tiny] LOOP
+        BEGIN
+            PERFORM gql._wide_exact_multiply(tiny,b);
+            RAISE EXCEPTION 'missed exact product scale limit';
+        EXCEPTION WHEN program_limit_exceeded THEN NULL;
+        END;
+    END LOOP;
+    BEGIN
+        PERFORM gql._wide_exact_add(one_v,tiny,false);
+        RAISE EXCEPTION 'missed aligned coefficient allocation limit';
+    EXCEPTION WHEN program_limit_exceeded THEN NULL;
+    END;
+    FOREACH bad IN ARRAY ARRAY[
+        v1||int4send(2147352576)||digit,
+        v2||int8send(2147352575)||digit,
+        v2||int8send(limit_scale+1)||digit,
+        v2||int8send('-1'::bigint)||digit,
+        v2||int4send(1)||digit,
+        v2||int8send(limit_scale),
+        set_byte(tiny,2,3),set_byte(tiny,3,2),set_byte(tiny,12,255),
+        set_byte(set_byte(tiny,3,1),12,48),
+        set_byte(tiny,12,48)||digit
+    ] LOOP
+        BEGIN
+            PERFORM gql._wide_exact_compare(bad,NULL);
+            RAISE EXCEPTION 'accepted invalid wide carrier %',encode(bad,'hex');
+        EXCEPTION WHEN invalid_parameter_value THEN NULL;
+        END;
+    END LOOP;
+END $wide_exact_scale64$;
+
+-- §§20.21 SR 1 b) and 20.9 GR 3. The declared precision is 2^31.
+-- Exercise compressed multiplication with material factors, not just
+-- the type of an empty input. Neither comparison needs numeric output.
+DO $wide_replay_scale64$
+DECLARE
+    product constant text := repeat('$p*',131071)||'$p';
+    q text;
+    args gql.parameter[];
+    value boolean;
+    filled boolean;
+BEGIN
+    FOREACH filled IN ARRAY ARRAY[false,true] LOOP
+        args := ARRAY[ROW('p',gql.pack_exact_scalar(
+            CASE WHEN filled THEN 1e-16383::numeric ELSE 0*1e-16383::numeric END))::gql.parameter];
+        q := 'RETURN AVG('||product||')>0 AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+               NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution'));
+        SELECT v INTO STRICT value FROM gql.request(q,args) t(v boolean);
+        ASSERT value IS NOT DISTINCT FROM filled;
+    END LOOP;
+END $wide_replay_scale64$;
+
 -- §20.9 SR 8 d) iii). Exact AVG keeps at least the operand's declared
 -- precision and scale, even when all input values are NULL.
 CREATE FUNCTION pg_temp.check_average_null_site(text,text,text,integer) RETURNS boolean
