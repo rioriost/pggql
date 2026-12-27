@@ -21,7 +21,7 @@ typedef struct GqlValueType
 	bool nullable, open, group, directed;
 	int64 max_items;
 	GqlTypeBounds bounds;
-	int scale;
+	int64 scale;
 	List *fields, *members, *labels;
 	const char *type_name;
 	struct GqlValueType *element, *source, *target;

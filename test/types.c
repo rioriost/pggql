@@ -4033,7 +4033,7 @@ pg_gql_test_literal_table_row(PG_FUNCTION_ARGS pg_attribute_unused())
 /* Check the logical RETURN column before a caller's SQL tuple
  * descriptor can coerce it. Distinguish NULL, UNKNOWN and omission. */
 static const GqlValueType *
-checked_result_field(const GqlQuery *query, const char *name, uint32 family, bool nullable, int scale)
+checked_result_field(const GqlQuery *query, const char *name, uint32 family, bool nullable, int64 scale)
 {
 	const GqlValueType *row = query->sites->composite.result->element;
 	const GqlValueType *type = gql_closed_field_type(row, name);
@@ -15520,4 +15520,36 @@ pg_gql_test_union_component(PG_FUNCTION_ARGS)
 	VERIFY(frame_in_component(field, value, missing) == (count > 0));
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(count > 0);
+}
+
+/* §22.20 SR 2. Test the complete comparator, including the scale key
+ * shared by all general decimals above the bounded precision range. */
+PG_FUNCTION_INFO_V1(pg_gql_test_declared_order);
+
+Datum
+pg_gql_test_declared_order(PG_FUNCTION_ARGS)
+{
+	const int64 precisions[] = {
+		INT32_MAX, (int64) INT32_MAX + 1, (int64) INT32_MAX + 2,
+		INT64_MAX / 3322, INT64_MAX / 3322 + 1, INT64_MAX - 1, INT64_MAX
+	};
+	GqlValueType *types[lengthof(precisions) + 1];
+	GqlNumericDescriptor descriptor;
+
+	for (int i = 0; i < lengthof(precisions); i++)
+	{
+		int64		scale = precisions[i] - GQL_MAX_EXACT_INTEGER_DIGITS;
+
+		types[i] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, true);
+		VERIFY(gql_numeric_descriptor(types[i], &descriptor));
+		VERIFY(descriptor.precision == precisions[i] && descriptor.scale == scale);
+		VERIFY(!strcmp(descriptor.preferred, psprintf("DECIMAL(" INT64_FORMAT "," INT64_FORMAT ")",
+													 precisions[i], scale)));
+	}
+	types[lengthof(precisions)] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, -1, true);
+	VERIFY(!gql_numeric_descriptor(types[lengthof(precisions)], &descriptor));
+	for (int i = 0; i < lengthof(types); i++)
+		for (int j = 0; j < lengthof(types); j++)
+			VERIFY(gql_type_precedence(types[i], types[j]) == (i > j) - (i < j));
+	PG_RETURN_BOOL(true);
 }

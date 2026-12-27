@@ -5600,6 +5600,24 @@ theorem numberLt_iff (a b : NumericSpec) (ha : a.supported) (hb : b.supported) :
   unfold numberLt numericBefore
   split <;> apply Bool.eq_iff_iff.mpr <;> simp only [decide_eq_true_eq] <;> omega
 
+/-- The C comparator reserves its penultimate rank for declarations beyond
+the bounded precision range. At that rank P = 131072 + S, so the scale
+key recovers strict precision order without forming 3322 * P in C. -/
+def descriptorRank (a : NumericSpec) : Nat :=
+  if a.precision ≤ 2147483647 then precisionUnits a else 9223372036854775806
+
+theorem descriptorRank_order (a b : NumericSpec) (ha : a.supported) (hb : b.supported)
+    (wa : a.precision > 2147483647 → (a.precision : Int) = 131072 + a.scale)
+    (wb : b.precision > 2147483647 → (b.precision : Int) = 131072 + b.scale) :
+    (if descriptorRank a = descriptorRank b then decide (a.scale < b.scale)
+     else decide (descriptorRank a < descriptorRank b)) = numericBefore a b := by
+  rw [← numberLt_iff a b ha hb]
+  cases x : a.decimal <;> cases y : b.decimal <;>
+    simp [NumericSpec.supported, x, y] at ha hb
+  all_goals
+    simp only [descriptorRank, numberLt, precisionUnits, x, y, Bool.false_eq_true, ↓reduceIte]
+    (repeat' split) <;> apply Bool.eq_iff_iff.mpr <;> simp only [decide_eq_true_eq] <;> omega
+
 theorem number_material (p pos ex ey a b) (ha : NumericSpec.supported a) (hb : NumericSpec.supported b) :
     (if ex = ey then numberLt a b else ex) =
       materialBefore p pos (.number ex a) (.number ey b) := by

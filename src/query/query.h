@@ -175,12 +175,14 @@ gql_visible_binding_name(const char *name)
 /* SQL execution uses one marker for scales it cannot apply. Keep the
  * actual scale, when known, in the GQL declaration. */
 #define GQL_EXACT_SCALE_OUT_OF_RANGE (GQL_MAX_EXACT_SCALE + 1)
-#define GQL_MAX_DECLARED_EXACT_SCALE (INT32_MAX - GQL_MAX_EXACT_INTEGER_DIGITS)
-#define GQL_UNKNOWN_EXACT_SCALE INT32_MAX
+#define GQL_MAX_WIDE_EXACT_SCALE (INT32_MAX - GQL_MAX_EXACT_INTEGER_DIGITS)
+/* Logical arithmetic can exceed both numeric and the wide value format. */
+#define GQL_MAX_DECLARED_EXACT_SCALE (INT64_MAX - GQL_MAX_EXACT_INTEGER_DIGITS)
+#define GQL_UNKNOWN_EXACT_SCALE INT64_MAX
 
 typedef struct GqlExactScale
 {
-	int			value;
+	int64		value;
 	char	   *sql;		/* If set, a per-occurrence scale instead of value. */
 } GqlExactScale;
 
@@ -578,7 +580,7 @@ typedef struct GqlValueType
 	bool		group;
 	bool		directed;
 	GqlTypeBounds bounds;
-	int			scale;			/* -1 when unknown. */
+	int64		scale;			/* -1 when unknown. */
 	int64		max_items;		/* -1 for an unbounded list, 0 for the empty list. */
 	struct GqlValueType *element;
 	List	   *fields;			/* GqlTypeField, ordered by field name. */
@@ -635,8 +637,8 @@ typedef struct GqlNumericDescriptor
 	const char *base;
 	const char *preferred;
 	int			radix;
-	int			precision;
-	int			scale;
+	int64		precision;
+	int64		scale;
 	bool		nullable;
 } GqlNumericDescriptor;
 
@@ -655,7 +657,7 @@ typedef enum GqlCombinationMode
 
 extern GqlValueType *gql_value_type(uint32 family, bool nullable);
 extern GqlValueType *gql_type_variant(GqlValueType *type, bool nullable);
-extern GqlValueType *gql_numeric_type(Oid carrier, GqlTypeBounds bounds, int scale, bool nullable);
+extern GqlValueType *gql_numeric_type(Oid carrier, GqlTypeBounds bounds, int64 scale, bool nullable);
 extern bool gql_simple_descriptor(const GqlValueType *type, GqlSimpleDescriptor *result);
 extern bool gql_numeric_descriptor(const GqlValueType *type, GqlNumericDescriptor *result);
 extern GqlValueType *gql_list_type(GqlValueType *element, int64 maximum, bool group, bool nullable);

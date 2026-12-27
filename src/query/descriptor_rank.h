@@ -61,7 +61,7 @@ character_order(const GqlSimpleDescriptor *x, const GqlSimpleDescriptor *y)
             type->bounds.kind != GQL_BOUND_DECIMAL && type->bounds.kind != GQL_BOUND_UNSIGNED_DECIMAL ==> // @{
             \result == -1; // @{
 */
-static int
+static int64
 numeric_precision(const GqlValueType *type)
 {
 	GqlTypeBounds b = type->bounds;
@@ -101,7 +101,9 @@ numeric_precision(const GqlValueType *type)
     ensures type->bounds.kind != GQL_BOUND_SIGNED && type->bounds.kind != GQL_BOUND_UNSIGNED && // @{
             type->family == GQL_TYPED_FLOAT ==> \result == (type->bounds.kind == GQL_BOUND_FLOAT32 ? 23000 : 52000); // @{
     ensures type->family != GQL_TYPED_FLOAT && type->bounds.kind == GQL_BOUND_NONE ==> // @{
-            \result == (0 <= type->scale <= GQL_MAX_DECLARED_EXACT_SCALE ? 3322 * (131072 + type->scale) : 9223372036854775807); // @{
+            \result == (0 <= type->scale <= GQL_MAX_DECLARED_EXACT_SCALE ? // @{
+              (131072 + type->scale <= 2147483647 ? 3322 * (131072 + type->scale) : 9223372036854775806) : // @{
+              9223372036854775807); // @{
     ensures type->family != GQL_TYPED_FLOAT && // @{
             (type->bounds.kind == GQL_BOUND_DECIMAL || type->bounds.kind == GQL_BOUND_UNSIGNED_DECIMAL) ==> // @{
             \result == (type->bounds.upper < 0 ? 9223372036854775807 : 3322 * type->bounds.upper); // @{
@@ -110,7 +112,7 @@ static int64
 precision_units(const GqlValueType *type)
 {
 	GqlTypeBounds b = type->bounds;
-	int			precision;
+	int64		precision;
 
 	if (b.kind == GQL_BOUND_SIGNED || b.kind == GQL_BOUND_UNSIGNED)
 	{
@@ -121,8 +123,14 @@ precision_units(const GqlValueType *type)
 	if (precision < 0)
 		return INT64_MAX;
 	if (type->family == GQL_TYPED_FLOAT)
-		return binary_precision_units(precision, false);
-	return decimal_precision_units(precision);
+		return binary_precision_units((int32_t) precision, false);
+	/* Only general decimals can exceed every bounded precision. They
+	 * precede the unknown marker and share a rank here. The very next
+	 * key in numeric_precedence_step is their full scale, which orders
+	 * them exactly since P = 131072 + S. Never multiply a wide P. */
+	if (precision > INT32_MAX)
+		return INT64_MAX - 1;
+	return decimal_precision_units((int32_t) precision);
 }
 
 #endif

@@ -274,7 +274,7 @@ pggql_descriptor_probe(PG_FUNCTION_ARGS)
 	t = gql_numeric_type(carrier, bounds, -1, !nullable);
 	if (!gql_numeric_descriptor(gql_type_variant(t, nullable), &desc))
 		elog(ERROR, "missing numeric descriptor");
-	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%d|%s|%s|%d|%d|%d", desc.nullable, desc.base,
+	PG_RETURN_TEXT_P(cstring_to_text(psprintf("%d|%s|%s|%d|" INT64_FORMAT "|" INT64_FORMAT, desc.nullable, desc.base,
 											 desc.preferred, desc.radix, desc.precision, desc.scale)));
 }
 
@@ -428,7 +428,7 @@ pggql_numeric_order_probe(PG_FUNCTION_ARGS)
 
 			if (compare_int(forward, 0) != expected || compare_int(backward, 0) != -expected ||
 				compare_int(precedes, 0) != expected)
-				elog(ERROR, "incoherent numeric comparison %d/%d -> %d/%d/%d expected %d: (%u,%d,%d,%d,%d,%d) (%u,%d,%d,%d,%d,%d)",
+				elog(ERROR, "incoherent numeric comparison %d/%d -> %d/%d/%d expected %d: (%u,%d,%d,%d," INT64_FORMAT ",%d) (%u,%d,%d,%d," INT64_FORMAT ",%d)",
 					 a, b, forward, backward, precedes, expected,
 					 types[a]->family, types[a]->bounds.kind, types[a]->bounds.lower, types[a]->bounds.upper, types[a]->scale, types[a]->nullable,
 					 types[b]->family, types[b]->bounds.kind, types[b]->bounds.lower, types[b]->bounds.upper, types[b]->scale, types[b]->nullable);

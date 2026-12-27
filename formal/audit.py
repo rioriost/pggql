@@ -826,7 +826,7 @@ def declarations(out):
         for clause in clauses.split():
             links.setdefault(clause, []).append(name)
     examples = len(re.findall(r"^example\b", tests, re.M))
-    if set(GROUPS) != seen or (len(rows), len(theorems), examples) != (4408, 2508, 1576):
+    if set(GROUPS) != seen or (len(rows), len(theorems), examples) != (4410, 2509, 1576):
         raise ValueError("Lean inventory changed, review the declaration boundaries")
     write_table(out / "declarations.csv", ["line", "kind", "name", "clauses", "scope"], rows)
     commands = "\n".join("#print axioms " + name for name in theorems)

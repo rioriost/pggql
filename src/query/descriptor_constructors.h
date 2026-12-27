@@ -131,7 +131,7 @@ gql_null_static_type(void)
             \result->bounds.upper == bounds.upper; // @{
 */
 GqlValueType *
-gql_numeric_type(Oid carrier, GqlTypeBounds bounds, int scale, bool nullable)
+gql_numeric_type(Oid carrier, GqlTypeBounds bounds, int64 scale, bool nullable)
 {
 	GqlValueType *type = gql_value_type(carrier == FLOAT8OID ? GQL_TYPED_FLOAT : GQL_TYPED_DEC, nullable);
 

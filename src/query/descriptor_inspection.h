@@ -259,7 +259,7 @@ gql_numeric_descriptor(const GqlValueType *type, GqlNumericDescriptor *result)
 	GqlTypeBounds b;
 	bool		approximate;
 	bool		binary;
-	int			precision;
+	int64		precision;
 	const char *name;
 
 	if (!type || !gql_is_numeric_family(type->family))
@@ -282,7 +282,7 @@ gql_numeric_descriptor(const GqlValueType *type, GqlNumericDescriptor *result)
 			name = psprintf("%s%d", b.kind == GQL_BOUND_UNSIGNED ? "UINT" : "INT", b.upper);
 	}
 	else
-		name = psprintf("%s(%d,%d)", b.kind == GQL_BOUND_UNSIGNED_DECIMAL ?
+		name = psprintf("%s(" INT64_FORMAT "," INT64_FORMAT ")", b.kind == GQL_BOUND_UNSIGNED_DECIMAL ?
 						"UNSIGNED DECIMAL" : "DECIMAL", precision, type->scale);
 	*result = (GqlNumericDescriptor) {
 		.base = gql_type_base(type->family)->name,

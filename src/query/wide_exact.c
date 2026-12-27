@@ -67,7 +67,7 @@ read_wide_exact(bytea *value)
 	result.negative = data[3] != 0;
 	result.digits = (const char *) data + 8;
 	result.length = size - 8;
-	if (result.scale > GQL_MAX_DECLARED_EXACT_SCALE ||
+	if (result.scale > GQL_MAX_WIDE_EXACT_SCALE ||
 		result.length > (uint64) GQL_MAX_EXACT_INTEGER_DIGITS + result.scale ||
 		(result.digits[0] == '0' && (result.length != 1 || result.negative)))
 		invalid_wide_exact();
@@ -218,7 +218,7 @@ pg_gql_wide_exact_multiply(PG_FUNCTION_ARGS)
 	char	   *digits;
 	bytea	   *result;
 
-	if (scale > GQL_MAX_DECLARED_EXACT_SCALE)
+	if (scale > GQL_MAX_WIDE_EXACT_SCALE)
 		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						errmsg("GQL exact result scale exceeds the descriptor limit")));
 	if (count > MaxAllocSize / sizeof(uint32) ||

@@ -14,10 +14,10 @@
 /*@ requires 0 <= scale <= GQL_MAX_DECLARED_EXACT_SCALE; // @{
     assigns \nothing; // @{
     ensures \result == 131072 + scale; // @{
-    ensures scale <= \result <= 2147483647; // @{
+    ensures scale <= \result <= 9223372036854775807; // @{
 */
-static int32_t
-general_decimal_precision(int32_t scale)
+static int64_t
+general_decimal_precision(int64_t scale)
 {
 	return GQL_MAX_EXACT_INTEGER_DIGITS + scale;
 }

@@ -5894,6 +5894,112 @@ END $signed_extrema$;
 ROLLBACK TO signed_extrema;
 RELEASE signed_extrema;
 
+-- §20.21 SR 1(b), SR 2 and GR 1. A product adds the operand scales.
+-- ID066 uses 131072 integer digits here. Neither an empty input nor
+-- a typed NULL value can reveal a missing result declaration.
+SAVEPOINT declared_precision;
+CREATE FUNCTION pg_temp.precision_site(text,gql.parameter[],text,boolean) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_bound_choice' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.declared_order() RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_declared_order' LANGUAGE C;
+DO $declared_precision$
+DECLARE
+    base constant gql.parameter[] := ARRAY[
+        ROW('p',gql.pack_null_parameter('numeric',16383))::gql.parameter];
+    args gql.parameter[];
+    item record;
+    product text;
+    places bigint;
+    q text;
+    expected text[];
+    wanted text;
+    prefix text;
+    ordinary int := 0;
+    controls int := 0;
+    detail text;
+BEGIN
+    ASSERT pg_temp.declared_order();
+    FOR item IN SELECT * FROM (VALUES
+        -- Precision at INT32_MAX and one higher, including the same
+        -- declaration on both a unit row and an empty binding table.
+        (131071,16382,'%s',true),
+        (131071,16383,'%s',true),
+        (131071,16383,'%s',false),
+        (131071,16383,'-(%s)',false),
+        (131071,16383,'MIN(%s)',true),
+        (131071,16383,'MAX(%s)',true),
+        (131071,16383,'CASE WHEN TRUE THEN %s ELSE $p END',false),
+        (131071,16383,'CASE WHEN TRUE THEN $p ELSE %s END',false),
+        -- The scale itself crosses the old unknown-scale sentinel,
+        -- then exceeds even the unsigned 32-bit range.
+        (131080,6,'%s',true),
+        (131080,7,'%s',true),
+        (131080,8,'%s',true),
+        (262160,16383,'%s',false),
+        -- Optional GF01 control.
+        (131071,16383,'ABS(%s)',true)
+    ) t(factors,tail,template,empty_input) LOOP
+        args := array_append(base,ROW('q',gql.pack_null_parameter('numeric',item.tail))::gql.parameter);
+        product := repeat('$p*',item.factors)||'$q';
+        places := 16383::bigint*item.factors+item.tail;
+        wanted := format('DECIMAL(%s,%s)',131072+places,places);
+        prefix := CASE WHEN item.empty_input THEN 'MATCH (:SliceEmpty) ' ELSE '' END;
+        q := prefix||'RETURN '||format(item.template,product)||' AS v';
+        expected := CASE WHEN item.template LIKE 'ABS%' THEN ARRAY['GF01'] ELSE ARRAY[]::text[] END;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=expected AND
+               ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=expected,item;
+        ASSERT pg_temp.precision_site(q,args,wanted,true),item;
+        ASSERT (SELECT count(*)=(NOT item.empty_input)::int AND count(v)=0
+                FROM gql.request(q,args) t(v numeric)),item;
+        IF cardinality(expected)=0 THEN ordinary := ordinary+1;
+        ELSE controls := controls+1;
+        END IF;
+    END LOOP;
+
+    -- Optional GQ20 control. Seventeen squarings produce the same
+    -- declaration as 131072 factors, with a diagnostic at each NEXT.
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceEmpty) '] LOOP
+        q := prefix||'RETURN $p AS x'||repeat(' NEXT RETURN x*x AS x',16)||' NEXT RETURN x*x AS v';
+        expected := array_fill('GQ20'::text,ARRAY[17]);
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=expected AND
+               ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=expected,q;
+        ASSERT pg_temp.precision_site(q,base,'DECIMAL(2147483648,2147352576)',true),q;
+        ASSERT (SELECT count(*)=(prefix='')::int AND count(v)=0 FROM gql.request(q,base) t(v numeric)),q;
+        controls := controls+1;
+    END LOOP;
+    ASSERT ordinary=12,ordinary;
+    ASSERT controls=3,controls;
+
+    -- A short NEXT chain reaches the 64-bit declaration boundary.
+    -- Start at 8191 and apply S := 32*S + d ten times.
+    FOR tail IN 31..32 LOOP
+        args := ARRAY[ROW('p',gql.pack_null_parameter('numeric',8191))::gql.parameter,
+                      ROW('a',gql.pack_null_parameter('numeric',31))::gql.parameter,
+                      ROW('b',gql.pack_null_parameter('numeric',27))::gql.parameter,
+                      ROW('q',gql.pack_null_parameter('numeric',tail))::gql.parameter];
+        q := 'RETURN $p AS x';
+        FOR i IN 1..10 LOOP
+            q := q||' NEXT RETURN '||repeat('x*',32)||
+                 CASE i WHEN 7 THEN '$b AS x' WHEN 10 THEN '$q AS v' ELSE '$a AS x' END;
+        END LOOP;
+        IF tail=31 THEN
+            ASSERT pg_temp.precision_site(q,args,'DECIMAL(9223372036854775807,9223372036854644735)',true);
+            ASSERT (SELECT count(*)=1 AND count(v)=0 FROM gql.request(q,args) t(v numeric));
+        ELSE
+            BEGIN
+                PERFORM * FROM gql.request(q,args) t(v numeric);
+                ASSERT false,'missing declared precision limit';
+            EXCEPTION WHEN SQLSTATE '54000' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT SQLERRM='GQL declared decimal precision exceeds the implementation limit' AND
+                       detail='Status: error: program limit exceeded',detail;
+            END;
+        END IF;
+    END LOOP;
+END $declared_precision$;
+ROLLBACK TO declared_precision;
+RELEASE declared_precision;
+
 -- §§19.6, 20.21 SR 1–3 and 21.2 SR 67. Neither a membership target
 -- nor result precision and scale choose an arithmetic operand type.
 -- ID085 supplies nullable BOOL only when no declaration is available.

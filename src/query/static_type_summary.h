@@ -29,7 +29,7 @@ static_reference_compatible(const GqlValueType *first, const GqlValueType *type)
 typedef struct GqlStaticTypeSummary
 {
 	uint32		family;
-	int			scale;
+	int64		scale;
 	bool		nullable;
 	bool		same_reference;
 } GqlStaticTypeSummary;

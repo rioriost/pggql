@@ -5,6 +5,8 @@
 #include <stdbool.h>
 #include <setjmp.h>
 #include <stdint.h>
+#include <inttypes.h>
+typedef int64_t int64;
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,7 +32,7 @@ typedef struct GqlValueType
 	bool		open;
 	bool		nullable;
 	int			max_items;
-	int			scale;
+	int64		scale;
 	struct GqlValueType *element;
 	List	   *fields;
 	GqlTypeBounds bounds;
@@ -312,7 +314,7 @@ emit_literal_type(const GqlValueType *type)
 		case GQL_TYPED_FLOAT: family = 'F'; break;
 		default: abort();
 	}
-	printf("%c%d,%d|", family, type->nullable, type->scale);
+	printf("%c%d,%" PRId64 "|", family, type->nullable, type->scale);
 }
 
 static void
@@ -388,7 +390,7 @@ literal_observations(void)
 		type = table_literal_field(&value, false);
 		if (type->family != GQL_TYPED_DEC || type->nullable || type->open)
 			abort();
-		printf("%d|", type->scale);
+		printf("%" PRId64 "|", type->scale);
 	}
 }
 
