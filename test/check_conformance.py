@@ -1671,21 +1671,26 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/wide_comparison_peers", rules[key].tests.split(), key)
         for key in ("20.9:SR8", "20.9:GR3", "21.2:SR67"):
             self.assertIn("query_type_resolution/average_peer", rules[key].tests.split(), key)
+        self.assertIn("query_minimum/unit_ranges", rules["20.9:GR3"].tests.split())
+        for key in ("23.1:2202F", "23.1:22G0B"):
+            self.assertEqual(rules[key].scope, "excluded", key)
+            self.assertIn("Cor.1", rules[key].reason, key)
+        unit_pass = {"20.9:GR3", "20.9:GR5"}
         for key in ("20.7:GR2", "20.9:GR3", "20.9:GR5", "20.21:GR5"):
             self.assertIn("query_minimum/product_choices", rules[key].tests.split())
-            self.assertEqual(rules[key].verdict, "pass" if key == "20.9:GR5" else "partial", key)
+            self.assertEqual(rules[key].verdict, "pass" if key in unit_pass else "partial", key)
         for key in ("4.8.2:D9", "4.8.2:D10", "20.9:GR3", "20.9:GR5", "20.21:GR5"):
             self.assertIn("query_minimum/nested_reductions", rules[key].tests.split())
-            self.assertEqual(rules[key].verdict, "pass" if key == "20.9:GR5" else "partial", key)
+            self.assertEqual(rules[key].verdict, "pass" if key in unit_pass else "partial", key)
         for key in ("20.9:GR3", "20.21:GR5"):
             self.assertIn("tap/005_client", rules[key].tests.split())
         for key in ("20.21:SR2", "20.21:GR5", "20.9:GR3", "20.9:GR5"):
             self.assertIn("query_minimum/unit_math", rules[key].tests.split())
-            self.assertEqual(rules[key].verdict, "pass" if key == "20.9:GR5" else "partial", key)
+            self.assertEqual(rules[key].verdict, "pass" if key in unit_pass else "partial", key)
         for key in ("20.7:SR1", "20.7:GR2", "20.9:GR3", "20.9:GR5"):
             self.assertIn("query_minimum/nullif_sum", rules[key].tests.split())
             self.assertIn("tap/004_session", rules[key].tests.split())
-            self.assertEqual(rules[key].verdict, "pass" if key == "20.9:GR5" else "partial", key)
+            self.assertEqual(rules[key].verdict, "pass" if key in unit_pass else "partial", key)
         for key in ("20.7:GR2", "20.7:SR5", "22.19:SR4"):
             for block in ("bound_numeric_choice", "wide_choice_conversion", "bound_reference_choice"):
                 self.assertIn("query_minimum/" + block, rules[key].tests.split(), key)

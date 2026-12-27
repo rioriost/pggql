@@ -13064,6 +13064,100 @@ BEGIN
     END LOOP;
     PERFORM gql.request('SESSION SET GRAPH minimum');
 END $reference_null_sites$;
+
+-- §20.9 GR 3. A unit reduction keeps at most one nonnull value.
+-- Check short expressions and compiled conditions with the same inputs.
+-- Use typed parameters so no MATCH or optional grouping is required.
+DO $unit_ranges$
+DECLARE
+    high constant numeric := (repeat('9',131072)||'.'||repeat('9',16383))::numeric;
+    small constant numeric := 1e-16383::numeric;
+    label_text constant bytea := convert_to(repeat('猫',131072),'UTF8');
+    item record;
+    args gql.parameter[];
+    fn text;
+    qual text;
+    agg text;
+    test text;
+    q text;
+    arms integer;
+    result boolean;
+    detail text;
+    expected text;
+    checked integer := 0;
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH reference_null_open');
+    FOR item IN SELECT * FROM (VALUES
+        ('upper',gql.pack_exact_scalar(high),'$x'),
+        ('lower',gql.pack_exact_scalar(-high),'$x'),
+        ('tiny',gql.pack_exact_scalar(small),'$x'),
+        ('large',gql.pack_property_scalar('1.7976931348623157e308'::float8),'$x'),
+        ('subnormal',gql.pack_property_scalar('5e-324'::float8),'$x'),
+        ('integer',gql.pack_property_scalar('-2147483648'::integer),'$x'),
+        ('long',gql.pack_property_scalar('-9223372036854775808'::bigint),'$x'),
+        ('text',gql.pack_property_scalar(label_text),'$x'),
+        ('nul',gql.pack_property_scalar(decode(repeat('00f09f9982',65536),'hex')),'$x'),
+        ('blank',gql.pack_property_scalar(label_text),'$x || '' '''),
+        ('overs',gql.pack_property_scalar(label_text),'$x || ''X'''),
+        ('overf',gql.pack_property_scalar(1e308::float8),'$x*1e308'),
+        ('overn',gql.pack_exact_scalar(high),'$x+1'),
+        ('absent',gql.pack_exact_scalar(small),'NULLIF($x,$x)*(1/2)'),
+        ('negative',gql.pack_exact_scalar(small),'-$x*(2/2)'),
+        ('other',gql.pack_exact_scalar(small),'NULLIF(($x*(1/2)),$x)'),
+        ('node',gql.pack_node_reference('reference_null_open',
+            (SELECT id FROM reference_null_open.nodes WHERE 'Head'=ANY(labels)))::gql.property_scalar,'$x'),
+        ('edge',gql.pack_edge_reference('reference_null_open',
+            (SELECT id FROM reference_null_open.edges WHERE label='Link'))::gql.property_scalar,'$x'),
+        ('node-null',gql.pack_null_parameter('gql.node_reference'),'$x'),
+        ('edge-null',gql.pack_null_parameter('gql.edge_reference'),'$x'),
+        ('bool',gql.pack_property_scalar(TRUE),'$x'),
+        ('bool-null',gql.pack_null_parameter('boolean'),'$x')
+    ) t(tag,data,operand) LOOP
+        args := ARRAY[ROW('x',item.data)::gql.parameter];
+        FOREACH fn IN ARRAY ARRAY['COUNT','MIN','MAX','SUM','AVG'] LOOP
+            CONTINUE WHEN fn IN ('SUM','AVG') AND item.tag IN ('text','nul','blank','overs',
+                'node','edge','node-null','edge-null','bool','bool-null');
+            FOREACH qual IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                agg := fn||'('||qual||item.operand||')';
+                test := CASE
+                    WHEN fn='COUNT' AND item.tag IN ('absent','node-null','edge-null','bool-null')
+                        THEN agg||'=0'
+                    WHEN fn='COUNT' THEN agg||'=1'
+                    WHEN item.tag IN ('absent','node-null','edge-null','bool-null') THEN agg||' IS NULL'
+                    WHEN item.tag='negative' THEN agg||'=-$x'
+                    WHEN item.tag='other' THEN agg||'>0'
+                    WHEN item.tag IN ('text','nul','blank','overs') THEN 'CHAR_LENGTH('||agg||')=131072'
+                    ELSE agg||'=$x' END;
+                FOREACH arms IN ARRAY ARRAY[0,260] LOOP
+                    q := 'RETURN CASE '||repeat('WHEN FALSE THEN FALSE WHEN FALSE THEN TRUE ',arms)||
+                         'WHEN '||test||' THEN TRUE ELSE FALSE END AS v';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                           NOT EXISTS (SELECT FROM gql.flag(q,'reference_null_open')),test;
+                    -- Concatenation fails in the argument even for COUNT.
+                    -- A tiny nonzero product reaches the SQL numeric boundary
+                    -- or the compiled multiplication before this CASE finishes.
+                    expected := CASE WHEN item.tag='overs' THEN '22001'
+                        WHEN item.tag IN ('overf','overn') OR
+                            (item.tag='other' AND (arms>0 OR fn<>'COUNT')) THEN '22003' END;
+                    BEGIN
+                        SELECT v INTO STRICT result FROM gql.request(q,args) t(v boolean);
+                        ASSERT expected IS NULL,test;
+                        ASSERT result IS TRUE,test;
+                    EXCEPTION WHEN string_data_right_truncation OR numeric_value_out_of_range THEN
+                        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                        ASSERT expected IS NOT NULL AND SQLSTATE=expected,test;
+                        ASSERT detail=CASE WHEN expected='22001'
+                            THEN 'Status: error: data exception - string data, right truncation'
+                            ELSE 'Status: error: data exception - numeric value out of range' END,test;
+                    END;
+                    checked := checked+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT checked=540,checked;
+    PERFORM gql.request('SESSION SET GRAPH minimum');
+END $unit_ranges$;
 ROLLBACK;
 
 -- §21.2 SR 67 and §4.17.4.3. A SQL NULL alone cannot distinguish an

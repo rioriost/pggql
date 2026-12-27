@@ -52,8 +52,10 @@ rules,scope,tests,reason
 23.1:22027,excluded,,An invalid trim character requires explicit FROM under GF06
 23.1:2201E 23.1:2201F,excluded,,Logarithm and power are optional numeric functions under 20.22
 23.1:22004 23.1:25G01 23.1:25G02 23.1:25G04 23.1:2D000,excluded,,Explicit paging or path counts and predicate arguments or transaction control and GD01 or GQ01 are required
-23.1:2202F 23.1:22G0V 23.1:22G0W 23.1:22G0X 23.1:22G0Y,excluded,,Store assignment conditions belong to 22.10
-23.1:22G0B 23.1:22G0C 23.1:22G13,excluded,,List values or group variables require GV50 or path repetition
+23.1:2202F,excluded,,Cor.1 uses 2202F for list truncation including 20.9 GR3(a). Lists require GV50 or GF10 outside this profile
+23.1:22G0V 23.1:22G0W 23.1:22G0X 23.1:22G0Y,excluded,,Store assignment conditions belong to 22.10
+23.1:22G0B,excluded,,The original list truncation references are replaced by 2202F in Cor.1. No minimum list operation uses 22G0B
+23.1:22G0C 23.1:22G13,excluded,,List values or group variables require GV50 or path repetition
 23.1:42004,excluded,,IW014 does not classify visually confusable identifiers
 23.1:42001,excluded,,SR67 in 21.2 permits the IA014 no-exception choice. Defaulting an uncontextualized NULL to nullable Boolean remains a separate obligation
 23.1:01000 23.1:03000,excluded,,No additional generic warning or information class condition is selected under IE008 or IE009. Null elimination has its own subclass
