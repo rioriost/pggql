@@ -1,3 +1,89 @@
+<a id="p1-sort87"></a>
+## P1　子の整列に使う親変数と公開別名（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `dc7955e` から継続。ローカル main は `470e17a`。
+検証候補は `8e3736e7013b851acf0d22fba5454d09465e4ac5`（tree `eae350c3ef809a17bc885030559fbd270de75dc2`）。**P1 は未達**。必須規則の判定変更はない。
+[完了計画](docs/p1_plan_ja.md)に次の調査と合格に必要な確認を記録した。
+
+### C20　子の MATCH の入力と整列用の参照
+
+[規格](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)の §16.3 SR25、
+§20.12 SR10、§22.6 GR4、§16.17 SR5、§14.10 SR4 を照合。
+[パーサー](src/query/parse.c)で、グラフ条件の子が整列のためにだけ使う親変数を集める。
+先頭は宣言前、途中は宣言後の名前を見る。終端のキーでは複合式の中の公開別名も区別する。
+[プランナ](src/query/plan.c)では整列用の非公開入力を保持し、子を計画した後も親の条件に
+同じ参照集合を再現する。集約の引数、グループ化、別の検索条件を挟む参照、同名の再宣言だけによる
+相関と §16.3 GR6(f) は未確定。計算結果のスカラー別名をプロパティの所有者とはみなさない。
+
+[回帰](test/sql/query_iso_flags.sql)の `where_exists_order_headings` は 190 文。
+[型の検査](test/types.c)で、先頭の整列前の単位表と整列後の MATCH の入力を区別した。
+PG18.7 では[旧版の診断](.local-work/p0/p1-sort87/base87/query_iso_flags.log)で
+`ORDER BY m IS NOT NULL MATCH (:C20One)` の子の GA04 がなく失敗し、
+[修正後](.local-work/p0/p1-sort87/final87/query_iso_flags.log)は通過した。
+[配布モジュールでの照合](.local-work/p0/p1-sort87/8e3736e/child-order.log)は各版 396 文。
+先頭・途中・終端で各 20 文、別名と親変数などの対照でさらに 36 文に GA04 が増えた。
+スカラー別名 32 文とノード別名 16 文で誤った固定名競合の 42000 が解消した。
+332 文の見出しを検査し、残る 54 文の 42000 と 10 文の 0A000 は既存動作の対照に限る。
+
+### 次に審査する規則
+
+- [§4.3.6 D20・D24 の自然結合](.local-work/p0/p1-joins89/README.md)は[各版 176 文](.local-work/p0/p1-joins89/verify.log)。
+  両 API とも機能診断のない 72 文、通常と配列化した照合 56 文、共有名 64・65 と幅 128・129 の
+  境界 48 文が通過した。子の物理経路を確認し、回帰に組み込む。D21 と GR6(f) は別途判断する。
+- [子の CASE](.local-work/p0/p1-case88/README.md)は[各版 1,024 文](.local-work/p0/p1-case88/verify.log)。
+  THEN・ELSE の位置で確定する 384 文は [PG18.7 の試作](.local-work/p0/p1-case88/trial.patch)で
+  [診断を修正](.local-work/p0/p1-case88/changes.log)できた。単純 CASE のセレクター、比較値と
+  検索 CASE の条件だけによる 120 文の差、構文エラー 64 文は保留した。
+  試作はこの候補に含めず、どちらの事前観測も合格に算入していない。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-sort87/8e3736e/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-sort87/8e3736e/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-sort87/8e3736e/icu87.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-sort87/8e3736e/verify-aux.log)各版 168 本、
+[追加の数値試験](.local-work/p0/p1-sort87/8e3736e/scales.log)と[丸めの対照](.local-work/p0/p1-sort87/8e3736e/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-sort87/8e3736e/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 abdd9d9 との差](.local-work/p0/p1-sort87/8e3736e/bookworm/delta.json)は
+§14.10 SR4、§16.3 SR20・SR25、§16.17 SR5、§19.4 GR1、§22.6 GR4、§22.13 SR2 の根拠と
+試験参照のみ。前提一覧と各規則の合否は同一。部分一覧に欠けていた SR25 と GR4 の根拠・試験・結果は
+今回の台帳から再出力して全 126 行を確認した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,199 / 1,325 | 126 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,195 / 1,325 | 126 | 4 | 6 / 12 |
+
+[部分 126 件](.local-work/p0/p1-sort87/8e3736e/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,189・部分 124。[807 方向](.local-work/p0/p1-sort87/8e3736e/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-sort87/8e3736e/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-sort87/8e3736e/audits.log)、
+[抽出した C コード](.local-work/p0/p1-sort87/8e3736e/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-sort87/8e3736e/storage.log)も通過した。
+[終了処理](.local-work/p0/p1-sort87/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 400.6 MiB を削除した。
+[削除記録](.local-work/p0/p1-sort87/8e3736e/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-sort87/storage71.sh)、[配布物](.local-work/p0/p1-sort87/supplement69.sh)、
+[補助監査](.local-work/p0/p1-sort87/audit69.sh)を実行する。
+
+- ソースアーカイブ `7df012835b8c6549aae24a044cfed3b91057e905102986b9e974e276d894d656`
+- 実行入力 `dc0117f2ef85caafcb80a802ac97c1afcb369f6647a1248038f7dc38138f3ecd`
+- 台帳入力 `332c04038696d9d2698fc280020adefbf32bf438b8ac81c3e2d20f9dca3aeaed`
+- [証拠一覧](.local-work/p0/p1-sort87/evidence.sha256) `9b46ec75cfe672d87c1ff88abb9e5615f2bad8bd3cc1d65b6b64ca48174f013a`
+
 <a id="p1-where86"></a>
 ## P1　グラフ条件の EXISTS に渡す変数（2026-12-27 JST）
 
