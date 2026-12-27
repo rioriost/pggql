@@ -1,3 +1,91 @@
+<a id="p1-where86"></a>
+## P1　グラフ条件の EXISTS に渡す変数（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `e4ce046` から継続。ローカル main は `470e17a`。
+検証候補は `abdd9d9721e180a1fff4b883c82e22cbdb31b941`（tree `29297a07f21d23ba9a0ef1528e413b0a378502bd`）。**P1 は未達**。新規合格は 0 件で、2 件を部分判定に戻した。
+[完了計画](docs/p1_plan_ja.md)に反映した。タグ作成・公開は行っていない。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-where86/abdd9d9/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### C20　§16.3 SR25 と §22.6 GR4 の再審査
+
+[規格](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合した。
+[診断処理](src/query/parse.c)では、先行 MATCH の非重複名とグラフ条件で明示参照する名前を集める。
+子の RETURN で親変数を使った場合と、子で再宣言した場合を区別する。条件全体を解析した後に
+判定するため、EXISTS の後の AND で参照する変数も含む。親から渡せない名前が子にあるか、
+必ず渡る名前が子にないときは、§16.3 SR20・§22.13 SR2(d) により子の明示 MATCH に GA04 を報告する。
+§19.4 SR2 の省略形に展開後の MATCH の位置は加えない。実行時の結合処理に変更なし。
+
+[回帰](test/sql/query_iso_flags.sql)と[型検査](test/types.c)で、
+単位表、作業レコード、両見出し、比較可能性、両形式の診断、値、空入力を確認した。
+PG18.7 では[旧版](.local-work/p0/p1-where86/base86/query_iso_flags.log)の親が a と b で子が x の例で
+子の診断がなく失敗し、[修正後](.local-work/p0/p1-where86/final86/query_iso_flags.log)に通過した。
+[両版の配布物](.local-work/p0/p1-where86/abdd9d9/projection.log)では各版で 352 文すべての
+入力型と診断位置を検査し、単独 88 文中 52 文と AND を含む 264 文中 200 文で子の診断が増えた。
+[明示形と省略形の対照](.local-work/p0/p1-where86/abdd9d9/children.log)では各版 930 文中 80 文で
+子の GA04 が増えた。両群とも行数、真偽値、例外、警告に差はなかった。
+
+[同名宣言の観測](.local-work/p0/p1-where86/same86.sql)は各版 60 文。親子とも省略形で
+両形式の機能診断が空でも、交わらない N と S に対して子を (m:S) と書けば親の 2 行が落ち、
+(q:S) と書けば 2 行が残る。宣言だけでも親変数を取り込む現状を §20.12 SR10 の参照として
+扱えるかは未確定。[台帳](test/conformance/pattern-decisions.csv)では参照集合の選択に関わる
+§16.3 SR25・§22.6 GR4 の合格根拠を撤回した。GR5～7 は集合決定後の処理を分けて扱う。
+局所条件、CASE の検索条件、子自身の WHERE、深い入れ子と §16.3 GR6(f) は引き続き調査する。
+
+### 次の調査　子でのみ整列に使う親変数
+
+[次の観測](.local-work/p0/p1-child-order87/README.md)と[両版の記録](.local-work/p0/p1-child-order87/verify.log)を保存した。
+各版 180 文のうち、子の途中と終端の ORDER BY に各 20 文、親変数が入っても子の GA04 がない。
+先頭の整列は単位表から順序属性が変わるため、[検査関数の修正案](.local-work/p0/p1-child-order87/sites.patch)
+を PG18.7 の観察用ビルドで確認した。先頭の 40 文中 20 文も同様の差がある。
+§16.17 SR5・§14.10 SR4 と §16.3 SR25 を照合し、初期、途中、終端の各キーにおける
+宣言の見え方と公開別名の解決を切り分ける。観察用の結果は合格に算入しない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-where86/abdd9d9/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-where86/abdd9d9/icu86.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-where86/abdd9d9/verify-aux.log)各版 164 本、
+[診断位置](.local-work/p0/p1-where86/abdd9d9/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 4175b02 との差](.local-work/p0/p1-where86/abdd9d9/bookworm/delta.json)は
+§16.3 SR20・SR25・GR6、§19.4 GR1、§22.6 GR4、§22.13 SR2 の根拠と試験参照、
+上記 2 件の判定と結果に限る。前提一覧では意味論の 2 件だけが変わった。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,199 / 1,325 | 126 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,195 / 1,325 | 126 | 4 | 6 / 12 |
+
+[部分 126 件](.local-work/p0/p1-where86/abdd9d9/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,189・部分 124。[807 方向](.local-work/p0/p1-where86/abdd9d9/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-where86/abdd9d9/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-where86/abdd9d9/audits.log)、
+[抽出した C コード](.local-work/p0/p1-where86/abdd9d9/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-where86/abdd9d9/storage.log)も通過した。
+[終了処理](.local-work/p0/p1-where86/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 400.6 MiB を削除した。
+[削除記録](.local-work/p0/p1-where86/abdd9d9/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回は判定の差分検査を新しい基準に合わせる。終了処理の前に
+[内部キー](.local-work/p0/p1-where86/storage71.sh)、[配布物](.local-work/p0/p1-where86/supplement69.sh)、
+[補助監査](.local-work/p0/p1-where86/audit69.sh)を実行する。
+
+- ソースアーカイブ `f782c02b66263fd90ccd5b34e11ea4de54a81c9f84bdba581ea05228e507c5de`
+- 実行入力 `383628e15f1fa93e5bcdee860206522d05b5dc931f8fb7d7c93f7922779978fe`
+- 台帳入力 `5bd819bfa4d0b46d657e751e53b007251f8628a1240fb47d58957050fd8b55aa`
+- [証拠一覧](.local-work/p0/p1-where86/evidence.sha256) `40a0e1993f1536e835e117ef8e62ff0813abafe8033dec154ca6da38c07b1de1`
+
 <a id="p1-exists85c"></a>
 ## P1　EXISTS の明示 MATCH と親の入力（2026-12-27 JST）
 
