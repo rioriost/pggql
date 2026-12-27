@@ -51326,7 +51326,7 @@ numeric_choice_scales(const GqlValueType *type, int64 *minimum)
 		*minimum = type->scale;
 		return type->scale;
 	}
-	if (!type || !numeric_alternatives(type))
+	if (!type || type->deferred_exact_scale || !numeric_alternatives(type))
 		return GQL_UNKNOWN_EXACT_SCALE;
 	foreach(cell, type->members)
 	{
@@ -51334,10 +51334,7 @@ numeric_choice_scales(const GqlValueType *type, int64 *minimum)
 
 		if (member->family == GQL_TYPED_FLOAT)
 			continue;
-		/* The maximum scale can also mean an unknown property
-		 * scale. Never add this placeholder to another scale. */
-		if (member->family != GQL_TYPED_DEC || member->scale < 0 ||
-			member->scale == GQL_MAX_EXACT_SCALE)
+		if (member->family != GQL_TYPED_DEC || member->scale < 0)
 			return GQL_UNKNOWN_EXACT_SCALE;
 		*minimum = Min(*minimum, member->scale);
 		maximum = Max(maximum, member->scale);
@@ -51476,7 +51473,9 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 GqlValueType *
 gql_open_arithmetic_type(const GqlScalarExpr *expr)
 {
+	GqlValueType *result;
 	int64		scale;
+	bool		deferred;
 
 	/* A sign or ABS preserves all numeric alternatives of a choice,
 	 * including one already projected through NEXT. Reducing the
@@ -51498,11 +51497,15 @@ gql_open_arithmetic_type(const GqlScalarExpr *expr)
 			return choice;
 	}
 	scale = known_projection_exact_scale(expr);
-	if (scale == GQL_UNKNOWN_EXACT_SCALE)
-		scale = GQL_MAX_EXACT_SCALE;
-	return gql_union_type(list_make2(
-		gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, true),
+	/* The full IV011 domain describes membership. A product can
+	 * independently have exactly that scale. Only the former must
+	 * stop further scale inference through CASE or NEXT. */
+	deferred = scale == GQL_UNKNOWN_EXACT_SCALE;
+	result = gql_union_type(list_make2(
+		gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, deferred ? GQL_MAX_EXACT_SCALE : scale, true),
 		gql_value_type(GQL_TYPED_FLOAT, true)));
+	result->deferred_exact_scale = deferred;
+	return result;
 }
 
 GqlValueType *

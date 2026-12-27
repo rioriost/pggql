@@ -6000,6 +6000,76 @@ END $declared_precision$;
 ROLLBACK TO declared_precision;
 RELEASE declared_precision;
 
+-- §20.21 SR 1(b) and SR 2. The scale of (n.x/2)*$p is 1000+15383.
+-- The exact component of n.x+0 admits the same scale but its actual
+-- scale is unknown. Only the known scale can be added to the next 1000.
+SAVEPOINT dynamic_scale;
+CREATE FUNCTION pg_temp.dynamic_component(text,integer,gql.property_scalar,gql.parameter[]) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_union_component' LANGUAGE C;
+DO $dynamic_scale$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('p',gql.pack_exact_scalar(round(1::numeric,15383)))::gql.parameter];
+    fixed constant text := '((n.x/2)*$p)';
+    unresolved constant text := '(n.x+0)';
+    empty_input boolean;
+    staged boolean;
+    item record;
+    prefix text;
+    expr text;
+    q text;
+    flags text[];
+    graph_flags text[];
+    ordinary int := 0;
+    controls int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:ScaleOwner120)-[:ScaleArc120]->(:ScaleLeaf120)');
+    UPDATE ctx25.nodes SET properties=gql.pack_property_map(ARRAY['x'],ARRAY[gql.pack_exact_scalar(1.2500)])
+        WHERE 'ScaleOwner120'=ANY(labels);
+    FOREACH empty_input IN ARRAY ARRAY[false,true] LOOP
+        prefix := 'MATCH (n:'||CASE WHEN empty_input THEN 'ScaleEmpty120' ELSE 'ScaleOwner120' END||
+                  ') OPTIONAL MATCH (n)-[e:ScaleArc120]->(b) ';
+        FOREACH staged IN ARRAY ARRAY[false,true] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('%1$s',17383,0.3125,false),
+                ('%2$s',16383,0.625,false),
+                ('-(%1$s)',17383,-0.3125,false),
+                ('ABS(%1$s)',17383,0.3125,false),
+                ('CASE WHEN TRUE THEN %1$s ELSE NULL END',17383,0.3125,false),
+                ('COALESCE(%1$s,NULL)',17383,0.3125,false),
+                ('CASE WHEN TRUE THEN %1$s ELSE %1$s END',17383,0.3125,false),
+                ('COALESCE(%1$s,%1$s)',17383,0.3125,false),
+                ('CASE WHEN TRUE THEN %1$s ELSE %2$s END',16383,0.3125,true),
+                ('CASE WHEN FALSE THEN %2$s ELSE %1$s END',16383,0.3125,true),
+                ('COALESCE(%1$s,%2$s)',16383,0.3125,true),
+                ('COALESCE(%2$s,%1$s)',16383,0.625,true)
+            ) t(template,places,wanted,mixed) LOOP
+                expr := format(item.template,fixed,unresolved);
+                q := prefix||CASE WHEN staged THEN 'RETURN '||expr||' AS x NEXT ' ELSE '' END||
+                     'RETURN ('||CASE WHEN staged THEN 'x' ELSE expr END||')*(1/2) AS v';
+                flags := CASE WHEN item.template LIKE 'ABS%' THEN ARRAY['GF01'] ELSE ARRAY[]::text[] END;
+                IF staged THEN flags := array_append(flags,'GQ20'); END IF;
+                graph_flags := CASE WHEN item.mixed AND NOT staged THEN ARRAY['GV65'] ELSE flags END;
+                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags AND
+                       ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=graph_flags,q;
+                ASSERT pg_temp.dynamic_component(q,item.places,NULL,args),q;
+                ASSERT (SELECT count(*)=(NOT empty_input)::int AND count(*) FILTER (WHERE
+                            pg_temp.dynamic_component(q,item.places,v,args) AND
+                            (gql.unpack_numeric_scalar(v)).exact=item.wanted AND
+                            (gql.unpack_numeric_scalar(v)).approximate IS NULL)=count(*)
+                        FROM gql.request(q,args) t(v gql.property_scalar)),q;
+                IF cardinality(graph_flags)=0 THEN ordinary := ordinary+1;
+                ELSE controls := controls+1;
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT ordinary=14,ordinary;
+    ASSERT controls=34,controls;
+END $dynamic_scale$;
+ROLLBACK TO dynamic_scale;
+RELEASE dynamic_scale;
+
 -- §§19.6, 20.21 SR 1–3 and 21.2 SR 67. Neither a membership target
 -- nor result precision and scale choose an arithmetic operand type.
 -- ID085 supplies nullable BOOL only when no declaration is available.

@@ -15483,7 +15483,8 @@ pg_gql_test_union_component(PG_FUNCTION_ARGS)
 	scale = PG_GETARG_INT32(1);
 	property = scale == -1;
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
-	query = working_query(source);
+	query = PG_NARGS() == 4 ? comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(3)) :
+		working_query(source);
 	field = gql_closed_field_type(checked_return_row(query), "v");
 	VERIFY(field && field->family == GQL_TYPED_ANY && !field->open && field->nullable);
 	VERIFY(list_length(field->members) == (property ? 4 : 2));

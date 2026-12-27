@@ -580,6 +580,7 @@ typedef struct GqlValueType
 	bool		group;
 	bool		directed;
 	GqlTypeBounds bounds;
+	bool		deferred_exact_scale;	/* Arithmetic union has an unresolved exact scale. */
 	int64		scale;			/* -1 when unknown. */
 	int64		max_items;		/* -1 for an unbounded list, 0 for the empty list. */
 	struct GqlValueType *element;

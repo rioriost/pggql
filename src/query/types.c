@@ -309,6 +309,7 @@ gql_union_type(List *types)
 	bool		nullable = false;
 	bool		any = false;
 	bool		regular = false;
+	bool		deferred_exact_scale = false;
 	uint32		open = 0;
 	uint32		unbounded = 0;
 	GqlValueType *result;
@@ -320,6 +321,9 @@ gql_union_type(List *types)
 		nullable |= t->nullable;
 		if (t->family == GQL_TYPED_ANY)
 		{
+			/* Equal numeric members may have different origins. Preserve
+			 * an unresolved scale before flattening and deduplication. */
+			deferred_exact_scale |= t->deferred_exact_scale;
 			any |= t->open;
 			flat = list_concat(flat, t->members);
 		}
@@ -361,6 +365,7 @@ gql_union_type(List *types)
 	result = gql_value_type(GQL_TYPED_ANY, nullable);
 	result->open = false;
 	result->members = material;
+	result->deferred_exact_scale = deferred_exact_scale;
 	return result;
 }
 
