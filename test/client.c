@@ -970,6 +970,79 @@ request_page_frames(PGconn *conn, PggqlClientSession *session, Notices *seen)
 	PQclear(execute(conn, "SELECT gql.request('SESSION RESET GRAPH')"));
 }
 
+/* §20.9 GR 5 b). A compiled CASE and its short form evaluate the
+ * aggregate separately for each binding before RETURN DISTINCT. */
+static void
+request_unit_elimination(PGconn *conn, PggqlClientSession *session, Notices *seen)
+{
+	static const char *const functions[] = {"SUM", "MIN", "MAX", "AVG", "COUNT"};
+	static const struct
+	{
+		const char *input;
+		const char *prefix;
+		const char *operand;
+		const char *events;
+		int			rows;
+		bool		eliminated;
+	} cases[] = {
+		{"MATCH (:L)", "", "DISTINCT NULLIF(1,1)", "WWWWC", 1, true},
+		{"MATCH (:L)", "", "ALL NULLIF(1e0,1e0)", "WWWWC", 1, true},
+		{"MATCH (:L)", "", "NULLIF(1,2)", "C", 1, false},
+		{"MATCH (:L)", "WHEN TRUE THEN FALSE ", "NULLIF(1,1)", "C", 1, false},
+		{"MATCH (:Absent)", "", "NULLIF(1,1)", "C", 0, false},
+		{"OPTIONAL MATCH (:Absent)", "", "NULLIF(1,1)", "WC", 1, true},
+		{"MATCH (:L) ORDER BY COUNT(NULL)", "", "NULLIF(1,1)", "WWWWWWWWC", 1, true},
+		{"MATCH (:L) ORDER BY COUNT(NULL)", "", "DISTINCT NULLIF(1,2)", "WWWWC", 1, false}
+	};
+
+	PQclear(execute(conn, "SELECT gql.request('SESSION SET GRAPH client_unit_averages')"));
+	seen->trace_events = true;
+	for (size_t f = 0; f < sizeof(functions) / sizeof(functions[0]); f++)
+		for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+			for (int arms = 0; arms <= 260; arms += 260)
+			{
+				PGresult   *res;
+				char		expr[384];
+				char		sql[640];
+				int			warnings = (int) strspn(cases[i].events, "W");
+				int			start = seen->eliminations;
+				int			done = seen->completions;
+				bool		empty = cases[i].rows == 0;
+				bool		isnull = cases[i].eliminated && strcmp(functions[f], "COUNT") != 0;
+				int			len;
+
+				len = snprintf(expr, sizeof(expr),
+							   "'%s RETURN DISTINCT CASE %s'"
+							   "||repeat('WHEN FALSE THEN FALSE WHEN FALSE THEN TRUE ',%d)"
+							   "||'WHEN %s(%s) IS NULL THEN TRUE ELSE FALSE END AS v ORDER BY v'",
+							   cases[i].input, cases[i].prefix, arms, functions[f], cases[i].operand);
+				check(len > 0 && (size_t) len < sizeof(expr), "unit elimination query too long");
+				seen->event_count = 0;
+				seen->events[0] = '\0';
+				snprintf(sql, sizeof(sql),
+						 "WITH q(s) AS (SELECT %s) SELECT feature_id FROM q,gql.flag(s) "
+						 "UNION ALL SELECT feature_id FROM q,gql.flag(s,'client_unit_averages')", expr);
+				res = execute(conn, sql);
+				check(PQntuples(res) == 0 && seen->event_count == 0, sql);
+				PQclear(res);
+				snprintf(sql, sizeof(sql), "SELECT v FROM gql.request(%s) t(v boolean)", expr);
+				res = session_request(conn, session, sql);
+				check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == cases[i].rows &&
+					  (empty || !strcmp(PQgetvalue(res, 0, 0), isnull ? "t" : "f")) &&
+					  !strcmp(seen->events, cases[i].events) && seen->eliminations == start + warnings &&
+					  seen->completions == done + 1, sql);
+				PQclear(res);
+				if (empty)
+					expect_session_status(session, "02000", "note: no data");
+				else if (warnings)
+					expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+				else
+					expect_session_status(session, "00000", "note: successful completion");
+			}
+	seen->trace_events = false;
+	PQclear(execute(conn, "SELECT gql.request('SESSION RESET GRAPH')"));
+}
+
 /* §§14.11 GR3b and 20.9 GR5b. Constant AVG operands still belong to
  * each binding occurrence, before RETURN DISTINCT removes duplicates. */
 static void
@@ -1042,6 +1115,7 @@ request_unit_averages(PGconn *conn, PggqlClientSession *session, Notices *seen)
 		  "child RETURN shared unit AVG evaluations");
 	PQclear(res);
 	expect_session_status(session, "01G11", "warn: null value eliminated in set function");
+	request_unit_elimination(conn, session, seen);
 	request_unit_pairs(conn, session, seen);
 	request_count_cases(conn, session, seen);
 	request_page_frames(conn, session, seen);
