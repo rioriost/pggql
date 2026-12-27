@@ -2950,7 +2950,118 @@ BEGIN
         END LOOP;
     END LOOP;
 END $signed_numeric_results$;
+
+-- §§20.9 SR 8 c), 20.21 SR 2 and 20.22 SR 4. Each singleton
+-- extremum keeps the argument declaration even if NEXT precedes
+-- the aggregate and the result is consumed by a sign or ABS.
+DO $projected_extrema$
+DECLARE
+    prefix text;
+    item record;
+    fn text;
+    op text;
+    stage int;
+    sub text;
+    q text;
+    wanted int;
+    value numeric;
+    n int := 0;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:N) ','MATCH (:Missing) ',
+                                  'OPTIONAL MATCH (:Missing) '] LOOP
+        wanted := CASE prefix WHEN 'MATCH (:N) ' THEN 2 WHEN 'MATCH (:Missing) ' THEN 0 ELSE 1 END;
+        FOR item IN SELECT * FROM (VALUES
+            ('1','DECIMAL(131072,0)',false,1),
+            ('1.2500','DECIMAL(131076,4)',false,1.25),
+            ('1/2','DECIMAL(132072,1000)',true,0.5),
+            ('COALESCE(1.2500,NULL)','DECIMAL(131076,4)',true,1.25),
+            ('NULLIF(1,1)','DECIMAL(131072,0)',true,NULL),
+            ('CASE WHEN TRUE THEN 1 ELSE 1.2500 END','DECIMAL(131076,4)',false,1)
+        ) t(arg,decl,nullable,answer) LOOP
+            FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+                FOREACH op IN ARRAY ARRAY['#','+#','-#','ABS(#)','-ABS(#)'] LOOP
+                    value := CASE WHEN left(op,1)='-' THEN -item.answer ELSE item.answer END;
+                    FOR stage IN 0..3 LOOP
+                        sub := replace(op,'#',fn||'('||CASE WHEN stage=1 THEN 'a' ELSE item.arg END||')');
+                        q := prefix||'RETURN '||CASE stage WHEN 0 THEN sub
+                             WHEN 1 THEN item.arg||' AS a NEXT RETURN '||sub
+                             WHEN 2 THEN sub||' AS a NEXT RETURN a'
+                             ELSE fn||'('||item.arg||') AS x NEXT RETURN '||replace(op,'#','x') END||' AS v';
+                        ASSERT pg_temp.factor_heading('USE ctx25 '||q,item.decl,item.nullable),q;
+                        ASSERT (SELECT count(*)=wanted AND
+                                   count(*) FILTER (WHERE v IS NOT DISTINCT FROM value)=wanted
+                                FROM gql.request(q) t(v numeric)),q;
+                        n := n+1;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=960,n;
+END $projected_extrema$;
 DROP FUNCTION pg_temp.factor_heading(text,text,boolean);
+
+-- §4.16.5.1 D8–9. The declared name and nullability come from
+-- the projected expression. Check them before choosing an SQL carrier.
+CREATE FUNCTION pg_temp.numeric_site(text,text,boolean,integer,gql.parameter[]) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_numeric_site' LANGUAGE C STRICT;
+DO $numeric_names$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('p',gql.pack_exact_scalar(7.1250))::gql.parameter,
+        ROW('i',gql.pack_property_scalar(7::integer))::gql.parameter,
+        ROW('z',gql.pack_null_parameter('integer'))::gql.parameter];
+    prefix text;
+    item record;
+    op text;
+    q text;
+    kind text;
+    nullable boolean;
+    places int;
+    n int := 0;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:N) ','MATCH (:Missing) ','OPTIONAL MATCH (:Missing) '] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('1','DECIMAL',false,0),('1/2','DECIMAL',true,1000),
+            ('(1/2)*(1/2)','DECIMAL',true,2000),('1e0','FLOAT64',false,10),
+            ('2e0+3','FLOAT64',true,10),('CHAR_LENGTH(''x'')','INT32',true,0),
+            ('$p','DECIMAL',false,4),('CASE WHEN TRUE THEN $p ELSE NULL END','DECIMAL',true,4),
+            ('CASE WHEN TRUE THEN 1 ELSE 1e0 END','FLOAT64',false,10),
+            ('COALESCE(NULL,1)','DECIMAL',true,0),('NULLIF(1,1)','DECIMAL',true,0),
+            ('NULLIF(1/2,1)','DECIMAL',true,1000),
+            ('$i','INT32',false,0),('$z','INT32',true,0)
+        ) t(arg,name,optional,scale) LOOP
+            FOREACH op IN ARRAY ARRAY['#','+(#)','-(#)','-MIN(#)','MIN(#)','MAX(#)','COUNT(#)',
+                                      'SUM(#)','AVG(#)','-AVG(#)','COALESCE(#,NULL)','(#)*(1/2)'] LOOP
+                kind := item.name;
+                places := item.scale;
+                nullable := item.optional;
+                IF op='COUNT(#)' THEN
+                    kind := 'INT64';
+                    places := 0;
+                    nullable := false;
+                ELSIF op IN ('AVG(#)','-AVG(#)','(#)*(1/2)') THEN
+                    nullable := true;
+                    IF kind<>'FLOAT64' THEN
+                        kind := 'DECIMAL';
+                        places := places + CASE WHEN op='(#)*(1/2)' THEN 1000 ELSE 19 END;
+                    END IF;
+                ELSIF op IN ('SUM(#)','COALESCE(#,NULL)') THEN
+                    nullable := true;
+                    IF kind='INT32' THEN
+                        kind := CASE WHEN op='SUM(#)' THEN 'INT64' ELSE 'DECIMAL' END;
+                    END IF;
+                END IF;
+                q := prefix||'RETURN '||replace(op,'#',item.arg)||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.numeric_site(q,kind,nullable,places,args),q;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=672,n;
+END $numeric_names$;
+DROP FUNCTION pg_temp.numeric_site(text,text,boolean,integer,gql.parameter[]);
 
 CREATE FUNCTION pg_temp.signed_factor(text,text,boolean,boolean,integer) RETURNS boolean
 AS '$libdir/pg_gql','pg_gql_test_signed_factor' LANGUAGE C STRICT;

@@ -14607,6 +14607,62 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §4.16.5.1 D8–9. Check the name independently of dimensions.
+ * A different spelling or decimal precision must not change the
+ * compatibility test. A change in nullability must change it. */
+static void
+check_numeric_site(const GqlValueType *field, const char *name, bool nullable, int scale)
+{
+	static const char *const names[] = {"INT32", "INT64", "DECIMAL", "FLOAT64"};
+	static const char *const examples[] = {"INTEGER", "BIGINT", "DECIMAL(9,2)", "FLOAT64"};
+	GqlNumericDescriptor d;
+	bool		decimal = !strcmp(name, "DECIMAL");
+	bool		approximate = !strcmp(name, "FLOAT64");
+	int64		precision = decimal ? (int64) GQL_MAX_EXACT_INTEGER_DIGITS + scale :
+		approximate ? 52 : !strcmp(name, "INT32") ? 31 : 63;
+	const char *preferred = decimal ? psprintf("DECIMAL(" INT64_FORMAT ",%d)", precision, scale) : name;
+	int			matches = 0;
+
+	VERIFY(field && field->nullable == nullable);
+	VERIFY(!strcmp(gql_type_base(field->family)->name,
+				   approximate ? "FLOAT NUMERIC DATA" : "EXACT NUMERIC DATA"));
+	for (int i = 0; i < lengthof(names); i++)
+	{
+		const GqlValueType *other = parsed_scalar_field(examples[i], nullable);
+		const GqlValueType *opposite = parsed_scalar_field(examples[i], !nullable);
+		bool		match = !strcmp(names[i], name);
+
+		VERIFY(gql_types_compatible(field, other) == match && gql_types_compatible(other, field) == match);
+		VERIFY(!gql_types_compatible(field, opposite) && !gql_types_compatible(opposite, field));
+		matches += match;
+	}
+	VERIFY(matches == 1);
+	VERIFY(gql_numeric_descriptor(field, &d));
+	VERIFY(!strcmp(d.base, gql_type_base(field->family)->name) && !strcmp(d.preferred, preferred));
+	VERIFY(d.nullable == nullable && d.radix == (decimal ? 10 : 2));
+	VERIFY(d.precision == precision && d.scale == scale);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_numeric_site);
+
+Datum
+pg_gql_test_numeric_site(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *name = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	int			scale = PG_GETARG_INT32(3);
+	GqlQuery   *query;
+	GqlValueType *field;
+
+	VERIFY(scale >= 0);
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(4));
+	field = gql_closed_field_type(checked_return_row(query), "v");
+	check_numeric_site(field, name, PG_GETARG_BOOL(2), scale);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 /* §20.9. Inspect the projected GQL type before any SQL result coercion. */
 PG_FUNCTION_INFO_V1(pg_gql_test_aggregate_site);
 
@@ -15538,12 +15594,9 @@ pg_gql_test_union_component(PG_FUNCTION_ARGS)
 
 		VERIFY(leaf->family == families[index] && leaf->nullable && !leaf->open && !leaf->bounds.kind);
 		if (leaf->family == GQL_TYPED_DEC)
-		{
-			GqlNumericDescriptor number;
-
-			VERIFY(gql_numeric_descriptor(leaf, &number));
-			VERIFY(number.scale == (property ? 16383 : scale) && number.precision == 131072 + number.scale);
-		}
+			check_numeric_site(leaf, "DECIMAL", true, property ? 16383 : scale);
+		else if (leaf->family == GQL_TYPED_FLOAT)
+			check_numeric_site(leaf, "FLOAT64", true, 10);
 		if (frame_in_component(leaf, value, missing))
 		{
 			if (!missing)

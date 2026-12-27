@@ -6244,6 +6244,18 @@ expression_descriptor(const GqlScalarExpr *expr)
 		 * declaration when it becomes the primary of a numeric factor. */
 		return gql_projection_site_type(expr->reference, NULL, false);
 	}
+	/* §§20.9 SR 8 c) and 20.21 SR 2. A singleton extremum over
+	 * a projected numeric argument retains the input declaration
+	 * even under a sign or ABS. Its carrier cannot give nullability. */
+	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->unit_extremum &&
+		expr->reference->operand->kind == GQL_EXPR_SOURCE_COLUMN &&
+		supported_numeric_type(expr->reference->type))
+	{
+		GqlValueType *column = source_column_descriptor(expr->reference->operand);
+
+		if (column && gql_is_numeric_family(column->family))
+			return column;
+	}
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->unit_extremum &&
 		(supported_numeric_type(expr->reference->type) ||
 		 expr->reference->type == TEXTOID || scalar_is_framed_string(expr)) &&
