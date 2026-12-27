@@ -1,3 +1,88 @@
+<a id="p1-where82"></a>
+## P1　固定長 MATCH の要素条件と診断順（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `201aa15` から継続。ローカル main は `470e17a`。
+検証候補は `ab678f4a2ea724841e4b0f6f7f03f91b531a9b3e`（tree `4059cf1938d38bfd8c8fbec6c4582488903493e2`）。**P1 は未達**。新規合格は 0 件。
+[完了計画](docs/p1_plan_ja.md)を更新した。タグ作成・公開は行っていない。
+
+### C6　§16.7 SR12 と §16.4 GR9
+
+[規格](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合した。
+§16.3 SR21 のプロパティ指定を含め、要素の条件は §16.7 SR12 で局所条件に展開する。
+§16.4 GR6～8 による直積、同じ変数の同一性とマッチモードの適用後に、GR9(a)(ii) では
+局所参照を伴う条件、GR9(b) では候補全体の条件を §22.6 に従って評価する。
+§22.2 GR12 の一時フィールドは条件の先行評価を意味しない。
+
+[プランナ](src/query/plan.c)の `resolve_match_predicates` で、固定長の候補を形成した後に
+評価する条件を左のノード、直後の辺の順に登録するよう修正した。修正前は逆順で、
+先に送られる警告が例外で消えたり、先行する偽の条件で回避できる除算例外が生じたりした。
+[SQL](test/sql/query_minimum.sql)の `element_conditions` と[クライアント](test/client.c)の
+`request_element_conditions` は修正前に失敗し、修正後に成功した。例外後の次の要求も確認した。
+[詳細](docs/iso_24_2_ja.md)のとおり、§5.3.2.4 D9 と US008・UA004 を区別し、
+省略可能な条件をどこまで評価するかは実装の選択として扱う。§4.8.2 D9・D10 は部分判定を維持した。
+
+PG18.7 の[修正前](.local-work/p0/p1-where82/base82/pair82.log)と
+[修正後](.local-work/p0/p1-where82/after82/pair82.log)で、二つの条件の配置を変えた
+1,764 文を比較した。ノードから辺の順に記述する WHERE とプロパティ指定で各 90 件、
+計 180 件の差があり、結果または例外の変化は 80 件、警告数の変化は 140 件で重複を含む。
+[照合](.local-work/p0/p1-where82/ab678f4/conditions.log)では候補の配布モジュール両版で
+この 1,764 文、局所条件と全体条件の 1,127 文、ノードと辺の反復 144 文を確認した。
+2 個の要素に対して同じ変数の 2 回目と全体に警告を出す条件を置くと、同一 MATCH 内では
+同一性を満たす 2 組で警告 4 件、別の MATCH では自然結合前の 4 組で 8 件になる。
+2 形式の gql.flag は修正前後で変わらなかった。
+
+### 次の調査　OPTIONAL MATCH と終端の ORDER BY
+
+[両版の追加調査](.local-work/p0/p1-order83/README.md)で、キーの値比較、同じ式の反復、
+公開別名の再参照、NULL の極値、条件式の展開と見出しの診断を各版 3,080 文で調べた。
+[実測](.local-work/p0/p1-order83/verify.log)では、`MATCH (:S) OPTIONAL MATCH (m:Absent) RETURN TRUE AS z`
+に `ORDER BY z` を加えると、どちらの gql.flag でも 21 文字目の GA04 が消える。
+[静的判定](src/query/parse.c)の `flag_match_headings` は optional_chain のときだけ
+終端の result_page の存在を理由に判定を省く。これは `36107ab` の調査で対象外とした範囲である。
+[既存の回帰](test/sql/query_iso_flags.sql)の `optional_match_heading_flags` は句間の LIMIT を
+対象外としている。Cor.1 の §14.10 SR4 の訂正は集約を用いる整列キーについてであり、
+この例は集約を使わない。§14.4 SR4(f)(i)、§16.3 SR20・GR6(f)、
+§22.13 と §14.10 SR4 を照合し、単位入力の比較の解釈を保留したまま、
+終端の整列が先行する見出しに作用するかを調べる。中間のページと件数制限は別に扱う。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-where82/ab678f4/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-where82/ab678f4/icu82.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-where82/ab678f4/verify-aux.log)を
+各版 151 本照合した。[診断位置](.local-work/p0/p1-where82/ab678f4/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `dbc541e` との差](.local-work/p0/p1-where82/ab678f4/bookworm/delta.json)は
+§4.8.2 D9・D10 と §5.3.2.4 D9 の判定根拠と試験参照だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-where82/ab678f4/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-where82/ab678f4/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-where82/ab678f4/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-where82/ab678f4/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-where82/ab678f4/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-where82/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 400.1 MiB を削除した。
+[削除記録](.local-work/p0/p1-where82/ab678f4/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-where82/ab678f4/storage.log)も通過した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-where82/storage71.sh)、[配布物の検査](.local-work/p0/p1-where82/supplement69.sh)と
+[補助監査](.local-work/p0/p1-where82/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `ed0a54836826eb3e6bb413df7fda52693d1d186a599b45514453994384b1afdf`
+- 実行入力 `ca3d730c1fa978977a0840e1c06b122e8455a36647a74d83f7f3cfb69475a65f`
+- 台帳入力 `979d08097556f0d9ec3a5183f8709463a17dd5a4d90177b08b94cfa2861cd176`
+- [証拠一覧](.local-work/p0/p1-where82/evidence.sha256) `5b0376b62604251630c8b04e1e8f563cf1dfc49595e97ac07936350561f4b6da`
+
 <a id="p1-context81"></a>
 ## P1　初期ページの例外復帰と親表の継承（2026-12-27 JST）
 
