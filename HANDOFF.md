@@ -1,3 +1,92 @@
+<a id="p1-scale75"></a>
+## P1　各組の算術結果と CASE の結合型（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `ff34d26` から継続。ローカル main は `470e17a`。
+検証候補は `3381c809722741c818e61045c8219261e4b9dc0e`（tree `4697aaa17f1082f0d98d0651f9b2c95d8a07471f`）。**P1 は未達**。新規合格は 0 件。
+[完了計画](docs/p1_plan_ja.md)を更新した。
+
+### C25・C30　§20.21 SR1、§22.18 SR6～9 と §22.19 SR4(d)
+
+- [規格原文](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合した。
+  §4.14.4.3 の組ごとに算術の宣言型を求め、§20.7 SR5・GR2 で検索 CASE の全結果式を結合し、
+  選ばれた結果をその型に変換する。正確数の尺度を左 1000・1002、右 1000・1003 とし、
+  左側を先に固定して右側を順番に変えると、明示した 4 組の宣言は次の通り。
+
+| 演算 | 各組の尺度 | 全枝が静的な正確数の CASE | 既に動的な枝の CASE の正確数部分 |
+| --- | --- | ---: | --- |
+| 加算・減算 | 1000、1003、1002、1003 | 1003 | 1000、1002、1003 |
+| 乗算 | 2000、2003、2002、2005 | 2005 | 2000、2002、2003、2005 |
+
+- 静的な数値は同じ部分に入る。正確数だけなら最大尺度に統合され、静的な近似数が一つでも
+  加われば、その枝が未選択でも全体は FLOAT64 になる。元から動的な結果式は §22.18 SR7～9 で
+  静的な結合結果に加わる。表の右端では重複を除いた各尺度に加えて FLOAT64 が残った。
+  GV65 を使う §22.18 SR6～9 は最低適合の対象外で、判定は変更していない。
+- [旧版の宣言型の回帰](.local-work/p0/p1-scale75/neg75/sites73.log)では、
+  `(CASE WHEN n.b THEN 1.2 ELSE 1.234 END)*(n.i/2)` の正確数部分が 16383 と宣言された。
+  静的な CASE の尺度は 3、商は ID067 で 1000 なので、積は 1003、加減算は 1000 となる。
+  [プランナ](src/query/plan.c)は CASE・COALESCE・型付き CAST と NEXT の列から結合済みの
+  静的な宣言を受け取る。フラグの判定でも同じ宣言を使い、
+  [余分な GV67](.local-work/p0/p1-scale75/obs75/combo75.log)を解消した。
+  動的な候補で尺度の上限が不明を兼ねる場合は、従来どおり乗算にその値を足さない。
+- [宣言型の回帰](test/types.c)の `check_combined_arithmetic_sites` は通常入力と空入力で各組、
+  静的な結果だけの CASE、動的な結果を持つ CASE の列を検査する。さらに静的な入力 5 例について
+  3 演算、2 入力の計 30 組で直接式と NEXT を照合する。
+  [値とフラグの回帰](test/sql/query_type_resolution.sql)の `combined_scales` は値と尺度 9 例、
+  GV65・GV67 の位置と組合せ 12 例を検査する。
+  [予備調査](.local-work/p0/p1-scale75/grid75-summary.log)では直接式と両側・左側・右側だけを
+  NEXT に渡した計 4 経路の宣言差が 288 組中 36 組から 0 組になった。
+  予備調査の SQL 出力先の型が合わない行は値の根拠には含めていない。
+- [配布モジュールでの照合](.local-work/p0/p1-scale75/3381c80/scales.log)では各版で
+  各組と明示 CASE 144 件、静的・動的な枝の混在など 160 件、入力経路と尺度の対照 1,152 件を検査した。
+  正確数は値と尺度、近似数はビット列で照合した。別にフラグの対照 54 件と上記 SQL 回帰も実行した。
+- [両側が動的な例](.local-work/p0/p1-scale75/trial75b/variants75.log)の予備調査では尺度が異なると
+  直接式・NEXT とも宣言は 16383 と FLOAT64 のままだった。明示した 4 組だけでは、§4.14.4.3 の
+  文脈から生成する全候補や UV003 のエラー式の宣言型を決定できない。
+  §20.21 SR1・§22.19 SR4 は部分判定を維持した。次は §20.7 GR2 と §20.8 GR4(a) を照合し、
+  [2^53+1 付近の観測](.local-work/p0/p1-scale75/3381c80/value74.log)で静的な枝の変換と演算結果の丸めを分ける。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-scale75/3381c80/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-scale75/3381c80/icu75.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-scale75/3381c80/verify-aux.log)を
+各版 115 本照合した。[診断位置](.local-work/p0/p1-scale75/3381c80/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `86d6f9a` との差](.local-work/p0/p1-scale75/3381c80/bookworm/delta.json)は
+§20.21 SR1 と §22.19 SR4 の判定根拠と試験参照だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-scale75/3381c80/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-scale75/3381c80/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-scale75/3381c80/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-scale75/3381c80/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-scale75/3381c80/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-scale75/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 399.6 MiB を削除した。
+[削除記録](.local-work/p0/p1-scale75/3381c80/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-scale75/3381c80/storage.log)も通過した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-scale75/storage71.sh)、[配布物の検査](.local-work/p0/p1-scale75/supplement69.sh)と
+[補助監査](.local-work/p0/p1-scale75/audit69.sh)を終了処理の前に実行する。
+[配布モジュールの単独試験](.local-work/p0/p1-scale75/fresh-probe.sh)で両版の
+`value74`、`pack-variants75`、`pack-mixed75`、`pack-grid75` も実行し、
+[丸めの照合](.local-work/p0/p1-scale75/value74.py)の出力を候補の `value74.log` に保存する。
+[尺度の照合](.local-work/p0/p1-scale75/verify75.py)は終了処理から呼び出す。
+
+- ソースアーカイブ `45abe4ab4d4abfb16ce4783aac8972c9055497f64a9ae4e3f4b507eed2bc9574`
+- 実行入力 `88fad7a7299ce5f239a1610e225f997533debafdca1d839ebfc175a8dc3f3178`
+- 台帳入力 `b970773fb2aac00baa3e1b268be8a24123f01841d81d91dc127ebe263533a90d`
+- [証拠一覧](.local-work/p0/p1-scale75/evidence.sha256) `dc4fd66a95f1c2c8fa27db9b708fc8c6916b6341d5f6fc0b70e7928dfd3cc496`
+
 <a id="p1-product74"></a>
 ## P1　両側が動的な算術の型候補と評価（2026-12-27 JST）
 
