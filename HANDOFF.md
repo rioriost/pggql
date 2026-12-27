@@ -1,3 +1,81 @@
+<a id="p1-where84"></a>
+## P1　WHERE と EXISTS があるときの外側の MATCH（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `ec08274` から継続。ローカル main は `470e17a`。
+検証候補は `08d46994e576d5c81bcb30a4d143590fadf70607`（tree `db8b67a1af06ba2061206ee76a223fbb8441ecf3`）。**P1 は未達**。新規合格は 0 件。
+[完了計画](docs/p1_plan_ja.md)を更新した。タグ作成・公開は行っていない。
+
+### C20　親の見出しの比較
+
+[規格](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合した。
+§16.7 SR12 と §16.4 GR9(a)(ii)・(b) では、局所条件とグラフ条件はいずれも候補を絞る。
+§14.4 SR4(f)(i) の OPTIONAL の展開後、§16.3 SR18～20 と §22.13 SR2(d)・CR1 の
+比較に使う宣言型は変わらない。[実装](src/query/parse.c)は、全体 WHERE があっても
+匿名の先行句に続く単一の OPTIONAL MATCH の見出しを検査する。§19.4 の子を解析した後、
+親の記録先も復元する。子の変数を親の見出しには含めない。実行処理には変更なし。
+
+[新しい回帰](test/sql/query_iso_flags.sql)の optional_predicate_headings では、
+33 文で診断、宣言型、空入力と NULL 補完、同名・別名、未評価の枝と子の NEXT を検査した。
+PG18.7 で[旧版](.local-work/p0/p1-where84/base84/query_iso_flags.log)は外側の GA04 がなく失敗、
+[修正後](.local-work/p0/p1-where84/after84/query_iso_flags.log)は通過した。
+[既存の最低適合試験](test/sql/query_minimum.sql)では、親が名前付きの例で
+期待する診断位置を明記し、匿名で診断のない対照を残した。
+
+[両版の配布モジュールの照合](.local-work/p0/p1-where84/08d4699/predicates.log)は各版 1,417 文。
+PG18.7 の事前比較では要素条件・グラフ条件 432 文中 132 文、先行変数と条件位置 400 文中 82 文、
+子を含む式の対照 360 文中 216 文で診断が変わった。初期グラフの 225 文は診断に変化なし。
+全群で観測した結果・警告・例外が一致した。最初の名前付き MATCH の最低適合上の扱い、
+§16.3 GR6(f) の実行時の比較と子自身の診断は未確定。
+
+### 次の調査　EXISTS の子の作業レコード
+
+[次の対照](.local-work/p0/p1-child85/README.md)と[観測記録](.local-work/p0/p1-child85/verify.log)
+に各版 930 文を保存した。明示形と波括弧・丸括弧の 310 組は観測が一致した。
+`RETURN EXISTS { MATCH (q:N) RETURN TRUE AS present } AS z` では子の診断がない。
+§19.4 SR2～3・GR1、§14.11 GR3(b)、§16.17 SR5 と §16.3 SR18～20 を照合し、
+子の表が単位のときの作業レコードを、親なし、匿名、同名、別名で検査する。
+WHERE 内では §16.3 SR25 と §20.12 により、外側の変数を明記した例と
+同名の再宣言だけの例を分ける。結果の一致だけで合格にしない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-where84/08d4699/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-where84/08d4699/icu84.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-where84/08d4699/verify-aux.log)を
+各版 161 本照合した。[診断位置](.local-work/p0/p1-where84/08d4699/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `1a8e3cb` との差](.local-work/p0/p1-where84/08d4699/bookworm/delta.json)は
+§16.3 SR20・GR6 と §22.13 SR2 の根拠と試験参照に限る。
+別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-where84/08d4699/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-where84/08d4699/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-where84/08d4699/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-where84/08d4699/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-where84/08d4699/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-where84/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 400.2 MiB を削除した。
+[削除記録](.local-work/p0/p1-where84/08d4699/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-where84/08d4699/storage.log)も通過した。
+事前比較のビルドと一時ログも約 90.5 MiB 削除した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-where84/storage71.sh)、[配布物の検査](.local-work/p0/p1-where84/supplement69.sh)と
+[補助監査](.local-work/p0/p1-where84/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `ac0b769684ecfcb3b3b099905d0b05ac49434c3e906b70b17a875c9d3348c00d`
+- 実行入力 `86933c4e902288df260b0a687059dee511d77c15562c4be11d6b4e31809f32eb`
+- 台帳入力 `3d2a1b8ed9329b4064be14c7a93d1c19aed9833bdfbb1cc6142c77239545bf94`
+- [証拠一覧](.local-work/p0/p1-where84/evidence.sha256) `559a93d43971c2abc9c733fe695dd177fbca1bb5f059fe0d110bee84f85e1213`
+
 <a id="p1-optional83"></a>
 ## P1　整列・件数制限と OPTIONAL MATCH の GA04（2026-12-27 JST）
 
