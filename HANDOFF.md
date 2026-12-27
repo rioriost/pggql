@@ -1,3 +1,87 @@
+<a id="p1-product74"></a>
+## P1　両側が動的な算術の型候補と評価（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `b31cec8` から継続。ローカル main は `470e17a`。
+検証候補は `86d6f9a45f6bc32cd01163c934eb1420ee0d6982`（tree `b1be6cc83e5242b3c483bd3cbfa78bfdf171266f`）。
+**P1 は未達**。新規合格は 0 件。[完了計画](docs/p1_plan_ja.md)を更新した。
+
+### C10・C25　§4.14.4.3 L1.3～4・L1.6 と §20.21
+
+- [規格原文](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合した。
+  §22.20 SR5(h) の正確数・近似数の順を左右に適用すると、直積は正確数同士、正確数と近似数、
+  近似数と正確数、近似数同士の辞書順になる。組ごとに変換後の式が構文規則を満たすかを確かめ、
+  有効な組のうち左右の型述語がともに真になる最初の枝を採用する。
+  変換不要を表す NULL 印と実行時の NULL 値は異なる。候補が空、または該当する枝がない場合は、
+  エラー式の評価時に Cor.1 適用後の 22G03 となる。未評価の枝には伝播させない。
+- §20.21 SR1 では片側でも近似数なら結果は近似数。正確数同士なら加減算は尺度の最大値、
+  積は和、商は ID067 で 1000。[旧版で失敗する宣言型の検査](.local-work/p0/p1-product74/neg74/sites73.log)では
+  `CASE WHEN n.b THEN n.i/2 ELSE 1e0 END` と `COALESCE(n.j/2,1e0)` の積で、
+  正確数の尺度は直接式が 16383、NEXT が 2000 だった。加減算では一方が 1000 と 1002、
+  他方が 2000 の場合、どの組でも 2000 だが両経路とも 16383 だった。
+  [旧版の宣言](.local-work/p0/p1-product74/obs74/bounds74.log)と[試作後の宣言](.local-work/p0/p1-product74/trial74b/bounds74.log)
+  を比較した [784 組の予備調査](.local-work/p0/p1-product74/preliminary.log)では経路差が 72 組から 0 組になった。
+  予備調査は値の合格根拠に含めない。
+- [プランナ](src/query/plan.c)で閉じた数値の候補から正確数の尺度の上下限を求める。
+  最大値と和の単調性を利用し、全組で結果の尺度が一意と判断できる場合だけ復元する。
+  不明時にも使う 16383 を実際の尺度として足さない。実行時の候補選択や評価順は変更していない。
+  [宣言型の回帰](test/types.c)の `check_dyadic_choice_sites` は 9 例の左右を交換し、
+  通常入力と空入力で計 36 組の直接式と NEXT を検査する。
+  [値の回帰](test/sql/query_type_resolution.sql)の `dyadic_choices` は 5×5 通りの積を両経路で、
+  さらに外側の CASE に余分な GV67 が出る [旧版の問題](.local-work/p0/p1-product74/base74/dyadic74.log)を
+  2 例で検査する。
+- 各版の [配布モジュールでの検査](.local-work/p0/p1-product74/86d6f9a/dyadic.log)では
+  14×14 通り、4 形式、4 演算の 3,136 組を比較した。同じ積の欠損値は外側の型検査を省略する。
+  一方、別の一次式で到達した型違反やゼロ除算は、外側の積が NULL でも例外になる。
+  直接式と NEXT の差は 48 組。加減算の左側に例外があるとき、直接式では右側の NULL が
+  左側の計算を省いたのが 32 組、左右の異なる例外が競合したのが 16 組。NEXT は入力列を先に計算した。
+  §20.21 GR1 の一次式の範囲と §5.3.2.4 の例外の扱いを踏まえ、この評価順を一律には要求しない。
+  別途、未選択の CASE・COALESCE 4,800 件と型のフラグ 24 件を各版で照合した。
+- [両版の数値対照](.local-work/p0/p1-product74/86d6f9a/value74.log)は各 1,296 件。
+  正確数 256、近似数 320、NULL 272、22G03 が 448。直接式と NEXT は一致した。
+  2^53+1 と近似数を使う 32 件は、演算結果を一度だけ丸めた値と一致し、入力を先に丸めた値とは異なった。
+  丸めの時点は観測に留める。GQ20 の NEXT は任意機能。
+- すべての候補の列挙と枝の除外、型の重なる場合の優先順位、空リストの変換は未確認。
+  §4.14.4.3 L1.3～4・L1.6 と §20.21 SR1 は部分判定を維持した。次は正確数の各組の結果尺度が
+  異なる場合に、§22.18 SR6～9 と §22.19 SR4(d) による生成 CASE の結果宣言を調べる。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-product74/86d6f9a/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-product74/86d6f9a/icu74.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-product74/86d6f9a/verify-aux.log)を
+各版 113 本照合した。[診断位置](.local-work/p0/p1-product74/86d6f9a/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `e3bb525` との差](.local-work/p0/p1-product74/86d6f9a/bookworm/delta.json)は
+§4.14.4.3 L1.3～4・L1.6 と §20.21 SR1 の判定根拠と試験参照だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-product74/86d6f9a/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-product74/86d6f9a/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-product74/86d6f9a/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-product74/86d6f9a/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-product74/86d6f9a/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-product74/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 399.5 MiB を削除した。
+[削除記録](.local-work/p0/p1-product74/86d6f9a/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-product74/86d6f9a/storage.log)も通過した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-product74/storage71.sh)、[配布物の検査](.local-work/p0/p1-product74/supplement69.sh)と
+[補助監査](.local-work/p0/p1-product74/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `075598e3fe133e97ea207b0ec28cce1079b36f75e38932883230cf23b0978d57`
+- 実行入力 `b160ae1fcc75ae0691c52ded03f045059042080cfab3074e8a12e42af0f12d29`
+- 台帳入力 `edc331d2a7998a0ec7d0a76bd7a1b9ed34705f659bc7ee9f4f3f4bae664443b2`
+- [証拠一覧](.local-work/p0/p1-product74/evidence.sha256) `96cc49d54b03729f2d569a608e6d017ade25b2d49ee3635ec8bdfd88eae8fbf5`
+
 <a id="p1-candidates73"></a>
 ## P1　開放プロパティを返す選択式と算術の型候補（2026-12-27 JST）
 
