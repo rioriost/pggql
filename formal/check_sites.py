@@ -571,7 +571,7 @@ def private_sources(query):
     if ddl.count("fresh graph type target") != 1 or ddl.count("Leave this private name unmaterialized") != 1:
         raise ValueError("review erased graph type generation site")
     implicit_inputs = (query / "implicit_call_inputs.h").read_text()
-    if (parser.count("GQL_PRIVATE_PREFIX") != 3 or plan.count("GQL_PRIVATE_PREFIX") != 9
+    if (parser.count("GQL_PRIVATE_PREFIX") != 3 or plan.count("GQL_PRIVATE_PREFIX") != 10
             or plan.count("gql_visible_binding_name(") != 10
             or implicit_inputs.count("gql_visible_binding_name(") != 1):
         raise ValueError("review private name sites")
@@ -592,6 +592,11 @@ def private_sources(query):
                    r'gql_closed_field_type\(available, name\)\);'),
             (plan, r'if \(query->is_select && query->ambient_query\)\s*'
                    r'name = psprintf\(GQL_PRIVATE_PREFIX "select%d"'),
+            (parser, r'if \(!name\)\s*\{[^{};]*predicate->owner_family = family;\s*'
+                     r'predicate->owner_position = expression_position\(parser\);'),
+            (plan, r'while \(gql_closed_field_type\(sites.sanitized, key\)\);\s*'
+                   r'projected = lappend\(projected, gql_type_field\(pstrdup\(key\), '
+                   r'gql_value_type\(predicate->owner_family, false\)\)\);'),
             (plan, r'fields = list_make1\(gql_type_field\(GQL_PRIVATE_PREFIX "exists"')):
         one(source, pattern)
     # The type trace and both aggregate projection branches generate
@@ -613,6 +618,7 @@ def private_sources(query):
             ("SHADOW", plan, r'psprintf\((GQL_PRIVATE_PREFIX "[a-z_]+%d"), foreach_current_index\(cell\)\)'),
             ("CALL", plan, r'psprintf\((GQL_PRIVATE_PREFIX "call_capture%d"), list_length\(capture->projections\) \+ 1\)'),
             ("EXTEND", plan, r'while \(select_output_alias\(query, name\)\)\s+name = psprintf\(("%s_+"), name\)'),
+            ("OWNER", plan, r'snprintf\(key, sizeof\(key\), (GQL_PRIVATE_PREFIX "owner%d"), id\+\+\)'),
             ("ORDER", plan, r'name = ' + order_pattern),
             ("EXISTS", plan, r'gql_type_field\((GQL_PRIVATE_PREFIX "[a-z_]+"), gql_value_type\(GQL_TYPED_BOOL, false\)')):
         definitions.append(f"#define {tag}_NAME {one(source, pattern)}")
@@ -626,6 +632,7 @@ def private_sources(query):
         "operand:CALL_CAPTURE",
         "operand:CALL_REFERENCE:2",
         "orderKey:TYPE_ORDER",
+        "anonymous:OWNER",
         "witness:EXISTS",
         "graphType:ERASED_OPEN_GRAPH_TYPE",
     ]
@@ -635,7 +642,7 @@ def private_sources(query):
 
 def private_guard(ascii_codes, names, lengths):
     if (not re.fullmatch("[01]{514}", ascii_codes)
-            or not re.fullmatch(r"(?:\x01[a-z_0-9]+,){93}", names)
+            or not re.fullmatch(r"(?:\x01[a-z_0-9]+,){100}", names)
             or not re.fullmatch(r"(?:[1-9][0-9]{0,2},)+", lengths)):
         raise ValueError("invalid private name observation")
     widths = [int(n) for n in lengths[:-1].split(",")]
@@ -654,7 +661,7 @@ def keys (i : Nat) : List String :=
   let internal : List InternalKey :=
     (["exists","sort1","x_y"].flatMap fun k => [.yielded i k,.bound i k]) ++
     [.sort i 0,.sort (i-1) 0,.sort (i-1) 1,.sort (i-1) 2,.select (i-1),
-      .capture i,.reference i]
+      .capture i,.reference i,.owner i]
   internal.map InternalKey.render
 #guard ([InternalKey.witness,.table].map InternalKey.render ++
     [1,2,9,10,127,512,8192].flatMap keys) ==
@@ -663,7 +670,7 @@ def keys (i : Nat) : List String :=
 #guard ([InternalKey.table.role,InternalKey.yielded 1 "x"|>.role,
     InternalKey.bound 1 "x"|>.role,InternalKey.sort 1 0|>.role,
     InternalKey.select 1|>.role,InternalKey.capture 1|>.role,
-    InternalKey.reference 1|>.role,InternalKey.witness.role]).all
+    InternalKey.reference 1|>.role,InternalKey.owner 1|>.role,InternalKey.witness.role]).all
       (fun role => [InternalRole.leaf, .operand, .orderKey, .anonymous, .witness].contains role)
 end CheckedStorage
 """.replace("ASCII_CODES", ascii_codes).replace("LABELS", json.dumps(labels)).replace(
@@ -2932,7 +2939,7 @@ def checkAnnotation (g : SiteForm) (ir it outR outT res : Bool) : Bool :=
     print("Lean compared seven temporal tags, 512 operator dispatches and 256 duration paths.")
     print("Checked graph ID boundaries, two SQL ELEMENTS bodies and 512 packed projections.")
     print("Checked 40200 numeric offsets, 16 scalar gates and 11 RESET spellings.")
-    print("Lean compared ASCII admission and visibility, 93 private keys and reserved word lengths.")
+    print("Lean compared ASCII admission and visibility, 100 private keys and reserved word lengths.")
     print("Lean compared 3072 ORDER cursor results and 192 anonymous path-array capacities against C.")
     print("Lean compared UTF-8 flag positions and 1030 flag reports against C.")
     print("Lean compared 30 type aliases, 85 field and 340 property specifications against C.")

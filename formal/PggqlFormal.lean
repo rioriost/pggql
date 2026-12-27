@@ -31032,6 +31032,7 @@ inductive InternalKey where
   | select (index : Nat)
   | capture (index : Nat)
   | reference (index : Nat)
+  | owner (position : Nat)
   | witness
 
 def InternalKey.suffix : InternalKey → String
@@ -31042,13 +31043,14 @@ def InternalKey.suffix : InternalKey → String
   | .select n => "select" ++ toString n
   | .capture n => "call_capture" ++ toString n
   | .reference n => "call_reference" ++ toString n
+  | .owner n => "owner" ++ toString n
   | .witness => "exists"
 
 def InternalKey.render (k : InternalKey) := String.ofList (privateMarker :: k.suffix.toList)
 
 def InternalKey.role : InternalKey → InternalRole
   | .table => .leaf
-  | .yielded _ _ | .bound _ _ => .anonymous
+  | .yielded _ _ | .bound _ _ | .owner _ => .anonymous
   | .sort _ _ => .orderKey
   | .select _ | .capture _ | .reference _ => .operand
   | .witness => .witness

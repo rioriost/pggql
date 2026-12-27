@@ -937,7 +937,7 @@ class AuditTests(unittest.TestCase):
                 source_probe(query)
 
     def test_private_trace(self):
-        items = ("0" * 514, "\x01x," * 93, "1,2,")
+        items = ("0" * 514, "\x01x," * 100, "1,2,")
         self.assertIn("visibleBindingName", private_guard(*items))
         for i, column in enumerate(items):
             for bad in ("", column[1:], '"' + column[1:]):
@@ -970,6 +970,7 @@ class AuditTests(unittest.TestCase):
         self.assertIn("#define CALL_REFERENCE_NAME", inventory)
         self.assertIn('#define FOR_TABLE_NAME GQL_PRIVATE_PREFIX "for_table"', inventory)
         self.assertIn("graphType:ERASED_OPEN_GRAPH_TYPE", inventory)
+        self.assertIn("anonymous:OWNER", inventory)
         self.assertIn("operand:CALL_REFERENCE:2", inventory)
         read = Path.read_text
         for needle in ("++parser->nyield_hidden", "++id)", "gql_visible_binding_name(",
@@ -980,6 +981,8 @@ class AuditTests(unittest.TestCase):
                        "binding_name_in_list(binding->name, parser->pattern_let_names)",
                        "producer->projections = list_make1(field)",
                        "gql_closed_field_type(available, name)",
+                       "predicate->owner_position = expression_position(parser)",
+                       "gql_closed_field_type(sites.sanitized, key)", '"owner%d"',
                        "if (gql_visible_binding_name(field->name))",
                        "query->is_select && query->ambient_query",
                        'fields = list_make1(gql_type_field(GQL_PRIVATE_PREFIX "exists"'):

@@ -623,6 +623,8 @@ private_names(void)
 		observe_private(name);
 		snprintf(name, sizeof(name), CALL_REFERENCE_NAME, serial);
 		observe_private(name);
+		snprintf(name, sizeof(name), OWNER_NAME, serial);
+		observe_private(name);
 	}
 	putchar('\n');
 	for (unsigned i = 0; i < sizeof(reserved_words) / sizeof(reserved_words[0]); i++)
