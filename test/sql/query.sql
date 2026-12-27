@@ -15,9 +15,9 @@ DECLARE
         ' */ MATCH (n) RETURN EXISTS { RETURN GRAPH_ID(n) AS id LIMIT 1 } AS present SKIP 0';
 BEGIN
     ASSERT (SELECT array_agg(feature_id ORDER BY character_position) =
-                   ARRAY['PGGQL_GRAPH_ID', 'GQ13', 'GQ12']
+                   ARRAY['GA04', 'PGGQL_GRAPH_ID', 'GQ13', 'GQ12']
                    AND array_agg(character_position ORDER BY character_position) =
-                   ARRAY[strpos(statement_text, 'GRAPH_ID'), strpos(statement_text, 'LIMIT'),
+                   ARRAY[strpos(statement_text, 'MATCH'), strpos(statement_text, 'GRAPH_ID'), strpos(statement_text, 'LIMIT'),
                          strpos(statement_text, 'SKIP')]
             FROM gql.flag(statement_text)),
         'flags include nested occurrences and report one-based character rather than byte positions';
@@ -361,7 +361,8 @@ BEGIN
             FROM (VALUES ('MATCH (a)-[WHERE $keep]->(WHERE a.score > 1) RETURN a'))
                  AS input(q), LATERAL gql.flag(q)),
         'anonymous inline predicates are extensions whether or not they need G041';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(
+    ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04' AND character_position = 1)
+            FROM gql.flag(
         'MATCH (a WHERE EXISTS { (b WHERE b.n = 1) }) RETURN a')),
         'a name declared and tested in a nested graph pattern is not a non-local use in the outer WHERE';
     ASSERT (SELECT array_agg(character_position) = ARRAY[min(strpos(q, 'WHERE EXISTS'))]
@@ -559,9 +560,11 @@ BEGIN
     ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04' AND character_position = 1)
             FROM gql.flag('MATCH (n) ORDER BY n.age + 1 RETURN n')),
         'a complex input sort key needs only the heading flag, not the terminal sort feature GQ14';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag('MATCH (n) ORDER BY EXISTS { (m {idx: n.idx + 1}) } RETURN n')),
-        'bare pattern EXISTS in an input sort needs no optional feature';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(
+    ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04' AND character_position = 1)
+            FROM gql.flag('MATCH (n) ORDER BY EXISTS { (m {idx: n.idx + 1}) } RETURN n')),
+        'bare pattern EXISTS in an input sort adds no diagnostic to the outer heading';
+    ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04' AND character_position = 1)
+            FROM gql.flag(
         'MATCH (n) ORDER BY EXISTS { MATCH (m {idx: n.idx + 1}) RETURN m } RETURN n')),
         'a braced query with RETURN in an input key is not the optional direct MATCH-block shorthand';
     ASSERT (SELECT ARRAY(SELECT feature_id FROM gql.flag(q)
@@ -3396,7 +3399,8 @@ BEGIN
         || 'LIMIT 1 MATCH (n WHERE n.idx = 4) RETURN n } AS hit') AS t(hit boolean)),
         'an EXISTS body applies the next MATCH to the retained binding';
     source := repeat('ORDER BY n.idx + 1 ', 65);
-    ASSERT NOT EXISTS (SELECT FROM gql.flag('MATCH (n) RETURN EXISTS { ' || source
+    ASSERT (SELECT count(*) = 1 AND bool_and(feature_id = 'GA04' AND character_position = 1)
+            FROM gql.flag('MATCH (n) RETURN EXISTS { ' || source
         || 'RETURN TRUE AS yes } AS hit'));
     ASSERT (SELECT count(*) = 4 FROM gql.request('MATCH (n) RETURN EXISTS { ' || source
         || 'RETURN TRUE AS yes } AS hit') AS t(hit boolean) WHERE hit),
@@ -5851,7 +5855,9 @@ BEGIN
         RETURN EXISTS { RETURN DISTINCT "row item" ORDER BY `row item` } AS hit
     $gql$) AS t(hit boolean)),
         'a nested quoted projection supplies an implicit alias for an inherited NULL binding';
-    ASSERT (SELECT count(*) = 4 AND bool_and(feature_id = 'PGGQL_DELIMITED_VARIABLE') FROM gql.flag($gql$
+    ASSERT (SELECT count(*) = 5
+                   AND count(*) FILTER (WHERE feature_id = 'PGGQL_DELIMITED_VARIABLE') = 4
+                   AND count(*) FILTER (WHERE feature_id = 'GA04' AND character_position = 10) = 1 FROM gql.flag($gql$
         MATCH ("row\u0020item")
         WHERE EXISTS { RETURN EXISTS { RETURN "row item" ORDER BY "row item" } AS hit }
         RETURN "row item"
@@ -5859,11 +5865,11 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id FROM gql.flag($gql$
         MATCH (n) WHERE EXISTS { RETURN "later row" }
         MATCH ("later row") RETURN n
-    $gql$) ORDER BY feature_id) = ARRAY['PGGQL_DELIMITED_VARIABLE', 'PGGQL_UNNAMED_RETURN_ITEM'],
+    $gql$) ORDER BY feature_id) = ARRAY['GA04', 'GA04', 'PGGQL_DELIMITED_VARIABLE', 'PGGQL_UNNAMED_RETURN_ITEM'],
         'a name declared in a later MATCH is not visible in an earlier nested RETURN';
     ASSERT ARRAY(SELECT feature_id FROM gql.flag($gql$
         MATCH ("Row item") RETURN EXISTS { RETURN "row item" } AS hit
-    $gql$) ORDER BY feature_id) = ARRAY['PGGQL_DELIMITED_VARIABLE', 'PGGQL_UNNAMED_RETURN_ITEM'],
+    $gql$) ORDER BY feature_id) = ARRAY['GA04', 'PGGQL_DELIMITED_VARIABLE', 'PGGQL_UNNAMED_RETURN_ITEM'],
         'an inherited name must match the exact decoded spelling';
     BEGIN
         PERFORM FROM gql.query(g, $gql$

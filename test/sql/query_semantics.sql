@@ -760,12 +760,14 @@ BEGIN
     FOREACH spelling IN ARRAY ARRAY['m','m AS m','*'] LOOP
         q := 'MATCH (n:P) RETURN EXISTS { MATCH (m:Q) RETURN ' || spelling ||
              ' ORDER BY m } AS hit';
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'patt')),q;
+        names := ARRAY['GA04@1'];
+        ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q))=names
+           AND ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q,'patt'))=names,q;
         ASSERT (SELECT count(*)=2 AND bool_and(hit) FROM gql.request(q) t(hit boolean)),q;
 
         q := replace(q,'ORDER BY m','ORDER BY n');
         key_position := strpos(q,'ORDER BY ') + length('ORDER BY ');
-        names := ARRAY['GA07@' || key_position,'GQ16@' || key_position];
+        names := ARRAY['GA04@1','GA07@' || key_position,'GQ16@' || key_position];
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q)
                      ORDER BY feature_id)=names,q;
         ASSERT ARRAY(SELECT feature_id || '@' || character_position FROM gql.flag(q,'patt')
@@ -1013,7 +1015,7 @@ DECLARE
 BEGIN
     q := 'MATCH (n:Q) RETURN EXISTS { MATCH (m:P) ORDER BY m
            RETURN COUNT(n.s) AS k, MIN(m) AS lo, COUNT(*) AS c } AS hit';
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
     ASSERT (SELECT hit FROM gql.request(q) t(hit boolean));
     ASSERT (SELECT NOT hit FROM gql.request(replace(q,'(m:P)','(m:Missing)')) t(hit boolean));
     BEGIN

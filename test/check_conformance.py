@@ -1614,7 +1614,8 @@ class InventoryTests(unittest.TestCase):
         for key in ("16.17:SR1", "19.3:SR2", "22.13:SR2"):
             self.assertIn("query_iso_flags/flag_graph_order_types", rules[key].tests.split(), key)
         for key in ("16.3:SR20", "16.3:GR6", "22.13:SR2"):
-            self.assertTrue({"query_iso_flags/match_heading_flags",
+            self.assertTrue({"query_iso_flags/optional_predicate_headings",
+                             "query_iso_flags/match_heading_flags",
                              "query_iso_flags/optional_match_heading_flags",
                              "query_semantics/anonymous_patterns"} <= set(rules[key].tests.split()), key)
         for key in ("14.10:SR4", "14.11:SR11", "16.17:SR5"):

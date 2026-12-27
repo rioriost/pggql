@@ -343,8 +343,8 @@ BEGIN
         populated := format(template,CASE WHEN use_star THEN '*'
             ELSE 'tail_edge,seed_edge,leaf_node,base_node' END);
         empty_child := replace(populated,':BaseProbe)',':AbsentBaseProbe)');
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(populated));
-        ASSERT NOT EXISTS (SELECT FROM gql.flag(empty_child));
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(populated))=ARRAY['GA04@1'],populated;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(empty_child))=ARRAY['GA04@1'],empty_child;
         ASSERT pg_temp.check_child_return_heading('child_heading',populated,use_star);
         ASSERT pg_temp.check_child_return_heading('child_heading',empty_child,use_star);
         ASSERT (SELECT count(*)=3 AND count(*) FILTER (WHERE hit)=2 AND
@@ -356,8 +356,8 @@ BEGIN
     END LOOP;
     populated := 'MATCH (n:RootProbe) RETURN EXISTS { RETURN n AS x } AS hit,COUNT(*) AS c';
     empty_result := replace(populated,':RootProbe)',':AbsentRootProbe)');
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(populated));
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(empty_result));
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(populated))=ARRAY['GA04@1'],populated;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(empty_result))=ARRAY['GA04@1'],empty_result;
     ASSERT pg_temp.check_count_sibling_heading('child_heading',populated);
     ASSERT pg_temp.check_count_sibling_heading('child_heading',empty_result);
     ASSERT (SELECT count(*)=3 AND bool_and(hit IS TRUE AND c=1)

@@ -1441,7 +1441,7 @@ DECLARE
     q text := 'MATCH (n:X) RETURN (CASE WHEN EXISTS { RETURN COUNT(NULL) AS w }
         THEN n.i ELSE n.s END)+1=8 AS v';
 BEGIN
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
     ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
     ASSERT (SELECT v FROM gql.request('MATCH (n:X) RETURN CASE WHEN FALSE THEN
         (CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } THEN n.i ELSE n.s END)+1=8
@@ -1502,7 +1502,8 @@ BEGIN
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[1],q;
         ASSERT (SELECT v FROM gql.request(q) t(v boolean)), q;
         q := 'MATCH (n:X) RETURN EXISTS { MATCH (:X) WHERE '||expression||' RETURN TRUE AS r } AS v';
-        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = choice.flags,q;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id) = ARRAY['GA04']||choice.flags,q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04')=ARRAY[1],q;
         ASSERT (SELECT v FROM gql.request(q) t(v boolean)), q;
     END LOOP;
     FOREACH q IN ARRAY ARRAY[
@@ -1511,8 +1512,7 @@ BEGIN
         'MATCH (n:X) RETURN CASE WHEN COALESCE(n.m,n.s) THEN TRUE ELSE FALSE END AS v',
         'MATCH (n:X) RETURN EXISTS { MATCH (:X) WHERE COALESCE(n.m,n.s) RETURN TRUE AS r } AS v'
     ] LOOP
-        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=
-            CASE WHEN starts_with(q,'MATCH (n:X) RETURN EXISTS') THEN ARRAY[]::text[] ELSE ARRAY['GA04@1'] END,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
         BEGIN
             PERFORM FROM gql.request(q) t(v boolean);
             RAISE EXCEPTION 'accepted a dynamic string as a Boolean operand in %',q;
@@ -6026,9 +6026,8 @@ BEGIN
         'CASE WHEN TRUE THEN 1 ELSE EXISTS { RETURN 1 AS x } END'
     ] LOOP
         q := prefix || arm || ' DESC RETURN TRUE AS ok';
-        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') =
-               ARRAY[length(prefix)+1]||CASE WHEN starts_with(arm,'CASE WHEN TRUE THEN 1 ELSE EXISTS')
-                   THEN ARRAY[]::integer[] ELSE ARRAY[1] END,q;
+        ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04'
+                     ORDER BY character_position) = ARRAY[1,length(prefix)+1],q;
         q := 'RETURN ' || arm || ' AS z, TRUE AS t ORDER BY t, z';
         ASSERT ARRAY(SELECT character_position FROM gql.flag(q) WHERE feature_id='GA04') =
                ARRAY[length(q)],q;
@@ -6612,8 +6611,7 @@ BEGIN
         'COALESCE(NULL,FALSE)','''text''','n','EXISTS { RETURN 1 AS x }'
     ] LOOP
         q := 'MATCH (n:X) RETURN CASE WHEN n.i=7 THEN 1 ELSE ('||primary_expr||')*1 END AS v';
-        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=
-            CASE WHEN primary_expr='EXISTS { RETURN 1 AS x }' THEN ARRAY[]::text[] ELSE ARRAY['GA04@1'] END,q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
         BEGIN
             PERFORM FROM gql.request(q) t(v numeric);
             RAISE EXCEPTION 'accepted a non-numeric primary in %',q;
@@ -9881,7 +9879,8 @@ END $set_warn_shared$;
 CREATE FUNCTION pg_temp.check_case_unit_result(q text) RETURNS boolean
 LANGUAGE plpgsql AS $check$
 BEGIN
-    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=
+        ARRAY['GA04@'||strpos(q,'MATCH (n:Probe)')],q;
     ASSERT (SELECT count(*)=3
         AND count(*) FILTER (WHERE selected_branch AND supplied_value AND v IS TRUE)=1
         AND count(*) FILTER (WHERE selected_branch AND NOT supplied_value AND v IS TRUE)=1

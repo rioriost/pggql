@@ -5811,7 +5811,7 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 		query->let_names != NIL || parser->let_bindings != NIL ||
 		query->has_for_statement || query->inline_call != NULL ||
 		query->use_graph || query->use_home_graph || query->use_current_position ||
-		query->session_edits != NIL || parser->nexists != 0 ||
+		query->session_edits != NIL ||
 		query->table_expressions != NIL)
 		return;
 	if (query->optional_chain)
@@ -5819,7 +5819,9 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 		/* Static flag parsing never sets batched_fixed_match. Use the
 		 * same width boundary before allocating whole-chain name lists.
 		 * Pages preserve the heading (§§14.9, 16.16, 16.18–19).
-		 * A terminal page consumes RETURN output (§14.10 SR 4). */
+		 * A terminal page consumes RETURN output (§14.10 SR 4).
+		 * Graph and element predicates filter candidates without changing
+		 * the declared heading (§16.4 GR 9). */
 		if (query->npatterns + 2 * query->written_edges > GQL_FIXED_PACKED_WIDTH_THRESHOLD ||
 			query->nmatch_clauses < 2 || query->select_where ||
 			list_length(parser->flag_match_headings) != query->nmatch_clauses)
@@ -5829,7 +5831,7 @@ flag_match_headings(GqlParser *parser, const GqlQuery *query)
 			const GqlMatchClause *match = &query->match_clauses[i];
 
 			if (match->optional != (i == query->nmatch_clauses - 1) ||
-				match->mode != GQL_MATCH_UNSPECIFIED || match->where)
+				match->mode != GQL_MATCH_UNSPECIFIED)
 				return;
 		}
 	}
@@ -6599,6 +6601,8 @@ done:
 	parser->match_property_map = outer_property_map;
 	parser->flag_scope = outer_scope;
 	parser->graph_flag_query = outer_graph_flag_query;
+	/* Nested patterns contribute no headings to the enclosing MATCH. */
+	parser->match_flag_query = start.match_flag_query;
 	parser->yield_input_scope = yield_scope.outer;
 	match->procedure_start = operand_start;
 	match->procedure_bytes = parser->start - operand_start;
