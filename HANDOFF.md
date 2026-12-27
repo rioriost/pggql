@@ -1,3 +1,82 @@
+<a id="p1-dynamic72"></a>
+## P1　動的な型判定で生成される変数（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `b17e0d2` から継続。ローカル main は `470e17a`。
+検証候補は `7afe82e75f17c3cdbd5da82b32c64e9ed7b8184f`（tree `774e08da536e9b037ae545149b2a8b278999d97a`）。
+**P1 は未達**。新規合格は 0 件。[完了計画](docs/p1_plan_ja.md)を更新した。
+
+### C28・C10　§21.3 SR22～23、§4.14.4.2 L1.5・§4.14.4.3 L1.2
+
+- [規格原文](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合した。
+  動的な型判定を導入する場合、オペランドのない式の変換では変数を一つ、演算では各入力位置に
+  別々の変数を生成する。同じ式の反復や片側が静的な CAST でも位置を区別する。
+  型の候補の数には依存しない。両側の CAST で型要件を満たせば、外側の演算でこの変換は不要。
+  §20.5 に従い、各定義式は元の入力を使い、追加の束縛は生成した LET の本体に限る。
+- §21.3 SR22 は正規識別子の形式を要求する。SR23 では生成時点の既存の対象・構成要素、
+  構文上の条件、セッション・動的パラメーター、全プログラムの識別子・分離識別子と他の生成名を考慮する。
+  §4.14.4.3 L1.2 はさらにカタログの対象名の除外と変数間の非等価を明記する。
+  [生成 SQL の実測](.local-work/p0/p1-dynamic72/obs72/read72.log)では、`n.i*n.i` の同じプロパティを
+  2個の入力位置で読み、演算には局所的な `numeric_primaries.p1` と `p2` を使う。
+  [形式モデル](formal/PggqlFormal.lean)の leaf・operand と全生成箇所、全除外集合の対応は未確認。
+  §4.14.4.2 L1.5・§4.14.4.3 L1.2 は既合格、§21.3 SR22～23 は部分判定を維持した。
+- [旧版の計測](.local-work/p0/p1-review-dynamic72/rev72/scope.log)では `n.k+n.k` などを返す
+  EXISTS が計画を共有すると180か所中1か所しか宣言が残らず、
+  [新回帰を適用](.local-work/p0/p1-dynamic72/base72/heading72.log)すると宣言数の検査で失敗した。
+  [プランナ](src/query/plan.c)の `bind_exists_unit_scalar` で演算と型付き CAST の各入力をたどり、
+  各 RETURN が参照する外部の束縛を確認して個別の宣言を復元した。
+  [dynamic_scope](test/sql/query_minimum.sql) は空入力・OPTIONAL・ノード・辺と7組の式を使い、
+  各180か所の結果列、宣言型と外部レコードを独立計画と比較する。
+  [dynamic_repeated](test/sql/query_type_resolution.sql) では同じ式の反復、片側と両側を型付けした積で、
+  位置ごとの評価を COUNT(NULL) の警告計6回で確認した。[個別の計測](.local-work/p0/p1-dynamic72/7afe82e/positions.log)では
+  各式で到達時に2回、不達時に0回だった。
+- [配布モジュールの対照](.local-work/p0/p1-dynamic72/7afe82e/dynamic-scopes.log)は各版3,600件。
+  真 2,580 件、偽 180 件、未定義名 180 件、固定名との衝突 360 件、到達した型違反 22G03 が180件、
+  静的な型違反 42000 が120件。別途 [NEXT の144件](.local-work/p0/p1-dynamic72/next72.sql)も両版で確認した。
+  利用者の名前による誤捕捉は観察されなかった。単純 CASE で `gql.flag` の1引数と2引数の GA04 差が
+  開放・混在で各60件あった。両版で同じ差が出たが、今回の規則の合格根拠には含めない。
+- [明示 CAST の追加対照](.local-work/p0/p1-dynamic72/7afe82e/cast-controls.log)では両版とも15例中6例で
+  開放型の CASE・COALESCE 全体を INT に変換すると 0A000。プロパティ単体や枝の CAST は成功。
+  §20.8 の明示 CAST は GA05 の任意機能で、最低適合の合格には算入しない。
+  次は §4.14.4.2 L1.1～4 と §4.14.4.3 L1.1、§22.20 の型候補の選択を調べる。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-dynamic72/7afe82e/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-dynamic72/7afe82e/icu72.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-dynamic72/7afe82e/verify-aux.log)を
+各版 104 本照合した。[診断位置](.local-work/p0/p1-dynamic72/7afe82e/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `e66ee13` との差](.local-work/p0/p1-dynamic72/7afe82e/bookworm/delta.json)は
+§4.14.4.2 L1.5、§4.14.4.3 L1.2 と §21.3 SR22～23 の判定根拠と試験参照だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-dynamic72/7afe82e/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-dynamic72/7afe82e/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-dynamic72/7afe82e/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-dynamic72/7afe82e/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-dynamic72/7afe82e/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-dynamic72/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 399.2 MiB を削除した。
+[削除記録](.local-work/p0/p1-dynamic72/7afe82e/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-dynamic72/7afe82e/storage.log)も通過した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-dynamic72/storage71.sh)、[配布物の検査](.local-work/p0/p1-dynamic72/supplement69.sh)と
+[補助監査](.local-work/p0/p1-dynamic72/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `f2b77462b7187e6e3884fdb28414ff52d94326177ae0c5dd7570f1b58e03b738`
+- 実行入力 `fd0ad62079478908e127b8b49390dc0975031617b142b8d82d86887dbe608662`
+- 台帳入力 `ce4e464d4ccacf4b4e2001aa90981ba660b0b325030b1cc2299833a17f08c0b8`
+- [証拠一覧](.local-work/p0/p1-dynamic72/evidence.sha256) `c4496f8510565f09ca83e02007064aa6b9d4d4f57bd91a807a1a005f3f290a56`
+
 <a id="p1-owner71"></a>
 ## P1　匿名要素のプロパティ条件と一時変数（2026-12-27 JST）
 
