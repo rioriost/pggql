@@ -4375,6 +4375,17 @@ fixed_element_binding(const GqlBindings *bindings, const GqlExpr *ref)
 	return &bindings->entities[index];
 }
 
+/* §14.10 SR4. A RETURN key evaluated after projection can use a
+ * hidden element alongside a public alias. Carry the element image
+ * to that scope, including when the RETURN is inside EXISTS. */
+static bool
+private_sort_element(const GqlQuery *query, const GqlBindings *bindings,
+					 const GqlQueryPlan *plan, const GqlExpr *expr)
+{
+	return !query->is_select && expr->order_key && plan->order_inputs != NIL &&
+		fixed_element_binding(bindings, expr) != NULL;
+}
+
 #include "native_reference_pair.h"
 
 static bool
@@ -45139,7 +45150,8 @@ plan_nested_fixed(GqlQuery *match, GqlBindings *bindings, GqlQueryPlan *parent,
 		{
 			GqlExpr	   *expr = lfirst(cell);
 			int			column = foreach_current_index(cell);
-			bool		projection = column < projected_columns;
+			bool		projection = column < projected_columns ||
+				private_sort_element(match, inner, plan, expr);
 
 			if (!expr->staged_scalar_input && !expr->deferred_sort_key)
 				resolve_result_expr(match, inner, plan, expr, graphid,
@@ -52644,10 +52656,7 @@ plan_query(GqlQuery *query, const GqlGraphRef *working, Jsonb *parameters,
 
 		if (!expr->staged_scalar_input && !expr->deferred_sort_key)
 		{
-			/* A hidden element used by a projected RETURN comparison
-			 * must retain its graph and kind until both sides are bound. */
-			bool		image = !query->is_select && expr->order_key && plan->order_inputs != NIL &&
-				expr->kind == GQL_EXPR_VARIABLE && fixed_element_binding(&bindings, expr) != NULL;
+			bool		image = private_sort_element(query, &bindings, plan, expr);
 
 			resolve_result_expr(query, &bindings, plan, expr, graphid,
 								image ? GQL_USE_PROJECTION : GQL_USE_OPERAND);

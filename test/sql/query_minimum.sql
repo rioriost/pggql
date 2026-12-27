@@ -14009,6 +14009,307 @@ BEGIN
 END $packed_predecessor_edges$;
 ROLLBACK;
 
+-- §4.3.6 D20, D24. In the outer shorthand all three names have
+-- explicit references. Both child forms receive the complete record.
+BEGIN;
+DO $join_fixed_fields$
+DECLARE
+    seed text;
+    c record;
+    child text;
+    predicate text;
+    q text;
+    z boolean;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH fixed_join ANY');
+    PERFORM gql.request('SESSION SET GRAPH fixed_join');
+    PERFORM gql.request('INSERT (u:A)-[:L]->(v:B),(u)-[:R]->(v),(v)-[:L]->(u),(u)-[:L]->(u)');
+    FOREACH seed IN ARRAY ARRAY['(a:A)-[e:L]->(b:B)','(a:Missing)-[e:L]->(b:B)'] LOOP
+        FOR c IN SELECT * FROM (VALUES
+            ('(a)-[e:L]->(b)',true), ('(b)<-[e:L]-(a)',true),
+            ('(b)-[e:L]->(a)',false), ('(a)-[e:R]->(b)',false),
+            ('(a)-[e:Missing]->(b)',false), ('(b)<-[e]-(a)',true),
+            ('(a)<-[e]-(b)',false), ('(a:A)-[e]-(b:B)',true), ('(b:A)-[e]-(a:B)',false)
+        ) t(pattern,hit) LOOP
+            FOREACH child IN ARRAY ARRAY['MATCH '||c.pattern||' RETURN TRUE AS w',c.pattern] LOOP
+                FOREACH predicate IN ARRAY ARRAY[
+                    'a IS NOT NULL AND b IS NOT NULL AND e IS NOT NULL AND EXISTS { '||child||' }',
+                    'EXISTS { '||child||' } AND e IS NOT NULL AND a IS NOT NULL AND b IS NOT NULL'
+                ] LOOP
+                    q := 'RETURN EXISTS { '||seed||' WHERE '||predicate||' } AS z';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'fixed_join')),q;
+                    SELECT * INTO STRICT z FROM gql.request(q) t(z boolean);
+                    ASSERT z IS NOT DISTINCT FROM (c.hit AND strpos(seed,'Missing')=0),q;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $join_fixed_fields$;
+ROLLBACK;
+
+-- §4.3.6 D20/D24: equal complete headings at the join under test.
+-- The named seed and the nullable preparation are fixture setup, not
+-- evidence about the conformance of joins between different headings.
+BEGIN;
+DO $join_setup$
+BEGIN
+    PERFORM gql.request('CREATE GRAPH join_bags ANY');
+    PERFORM gql.request('SESSION SET GRAPH join_bags');
+    PERFORM gql.request('INSERT
+        (a:JoinSite)-[:JoinArc {keep:TRUE}]->(b:JoinSite),
+        (a)-[:JoinArc {keep:FALSE}]->(b),
+        (b)-[:JoinArc {keep:TRUE}]->(a),
+        (c:JoinSite)-[:JoinArc {keep:TRUE}]->(c)');
+    PERFORM gql.request('INSERT (d:JoinSite)-[:JoinArc {keep:FALSE}]->(d),
+        (:JoinDup),(:JoinDup),(p:JoinOne)-[:JoinPad]->(p)');
+END $join_setup$;
+
+-- Independent relation over stored IDs. The two parallel arcs have the
+-- same endpoints but different identities. Only one is selected.
+CREATE TEMP VIEW join_arc AS
+SELECT source AS u,id AS e,target AS v,
+       gql._property_frame_to_jsonb(gql.get_property_scalar(properties,'keep'))='true'::jsonb AS chosen,
+       gql.property_map_send(properties) AS payload
+FROM join_bags.edges WHERE label='JoinArc' AND directed;
+CREATE TEMP VIEW join_incoming AS
+SELECT false AS nullable_seed,a.u,a.e,a.v,a.payload FROM join_arc a
+UNION ALL
+SELECT true,n.id,a.e,a.v,a.payload FROM join_bags.nodes n
+LEFT JOIN join_arc a ON a.u=n.id AND a.chosen
+WHERE n.labels @> ARRAY['JoinSite'];
+
+DO $join_bags$
+DECLARE
+    packed boolean;
+    nullable boolean;
+    fallback boolean;
+    pad text;
+    seed text;
+    q text;
+    c record;
+    target_rows integer;
+    checked integer := 0;
+BEGIN
+    ASSERT (SELECT count(*)=5 AND count(*) FILTER (WHERE chosen)=3
+                    AND count(*) FILTER (WHERE u=v)=2 FROM join_arc);
+    ASSERT (SELECT count(*)=4 AND count(*) FILTER (WHERE e IS NULL AND v IS NULL)=1
+            FROM join_incoming WHERE nullable_seed);
+    ASSERT (SELECT count(*)=2 FROM join_bags.nodes WHERE labels @> ARRAY['JoinDup']);
+    FOREACH packed IN ARRAY ARRAY[false,true] LOOP
+        -- The anonymous self-loop has exactly one walk at either length.
+        -- Three or more patterns plus 2*63 slots exceed the 128-slot threshold.
+        pad := '(:JoinOne)'||repeat('-[:JoinPad]->()',CASE WHEN packed THEN 63 ELSE 0 END);
+
+        -- Empty headings preserve independent anonymous witnesses, including
+        -- all four copies of the empty record when both sides have two rows.
+        FOR c IN SELECT * FROM (VALUES
+            ('JoinDup','JoinDup',4),('JoinDup','JoinNone',0),
+            ('JoinNone','JoinDup',0),('JoinNone','JoinNone',0)
+        ) t(lhs,rhs,n) LOOP
+            q := format('MATCH %s,(:%s) MATCH (:%s) RETURN TRUE AS hit',pad,c.lhs,c.rhs);
+            ASSERT pg_temp.fixed_match_packing('join_bags',q)=packed,q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'join_bags')),q;
+            ASSERT (SELECT count(*)=c.n AND count(*) FILTER (WHERE hit)=c.n
+                    FROM gql.request(q) t(hit boolean)),q;
+            checked := checked+1;
+        END LOOP;
+
+        -- Shared u,v only. Independent anonymous arcs may have different IDs.
+        -- Parallel edges contribute 2*2 aligned matches and 2*1 reversed.
+        FOR c IN SELECT * FROM (VALUES
+            ('(v)<-[:JoinArc]-(u)',false,28),('(v)-[:JoinArc]->(u)',true,24)
+        ) t(pattern,opposed,n) LOOP
+            q := format('MATCH %s,(:JoinDup),(u:JoinSite)-[:JoinArc]->(v:JoinSite)
+                         MATCH %s,(:JoinDup) RETURN u,v',pad,c.pattern);
+            ASSERT pg_temp.fixed_match_packing('join_bags',q)=packed,q;
+            ASSERT (
+                WITH expected AS (
+                    SELECT a.u,a.v FROM join_arc a JOIN join_arc b
+                        ON a.u=CASE WHEN c.opposed THEN b.v ELSE b.u END
+                       AND a.v=CASE WHEN c.opposed THEN b.u ELSE b.v END
+                    CROSS JOIN generate_series(1,4)
+                ), actual AS MATERIALIZED (
+                    SELECT (u).id,(v).id FROM gql.request(q) t(u gql.typed_node_value,v gql.typed_node_value)
+                )
+                SELECT (SELECT count(*) FROM expected)=c.n AND NOT EXISTS (
+                    (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+                    UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                )
+            ),q;
+            checked := checked+1;
+        END LOOP;
+
+        FOREACH nullable IN ARRAY ARRAY[false,true] LOOP
+            -- The last site has a real loop, but no selected loop. A
+            -- null-extended edge must never bind to that real candidate.
+            seed := 'MATCH '||pad||',(:JoinDup),(u:JoinSite)'||
+                CASE WHEN nullable THEN
+                    ' OPTIONAL MATCH (u)-[e:JoinArc]->(v:JoinSite) WHERE e.keep IS TRUE'
+                ELSE '-[e:JoinArc]->(v:JoinSite)' END;
+
+            -- Shared u,e,v in a different declaration order. Two incoming
+            -- witnesses times two right witnesses per full identity match.
+            FOR c IN SELECT * FROM (VALUES
+                (false,false,'JoinDup', 20,20,12,14),
+                (false,true, 'JoinDup', 12,16,12,14),
+                (true, false,'JoinDup',  8,14, 4,10),
+                (true, true, 'JoinDup',  4,12, 4,10),
+                (false,false,'JoinNone', 0,10, 0, 8)
+            ) t(opposed,selected,witness,ordinary_n,optional_n,nullable_n,nullable_optional_n) LOOP
+                FOREACH fallback IN ARRAY ARRAY[false,true] LOOP
+                    q := seed||CASE WHEN fallback THEN ' OPTIONAL MATCH ' ELSE ' MATCH ' END||
+                        CASE WHEN c.opposed THEN '(v)-[e:JoinArc]->(u)' ELSE '(v)<-[e:JoinArc]-(u)' END||
+                        ',(:'||c.witness||')'||CASE WHEN c.selected THEN ' WHERE e.keep IS TRUE' ELSE '' END||
+                        ' RETURN u,e,v';
+                    ASSERT pg_temp.fixed_match_packing('join_bags',q)=packed,q;
+                    target_rows := CASE WHEN nullable AND fallback THEN c.nullable_optional_n
+                                        WHEN nullable THEN c.nullable_n
+                                        WHEN fallback THEN c.optional_n ELSE c.ordinary_n END;
+                    ASSERT (
+                        WITH candidates AS (
+                            SELECT CASE WHEN c.opposed THEN b.v ELSE b.u END AS u,b.e,
+                                   CASE WHEN c.opposed THEN b.u ELSE b.v END AS v
+                            FROM join_arc b CROSS JOIN join_bags.nodes w
+                            WHERE w.labels @> ARRAY[c.witness] AND (NOT c.selected OR b.chosen)
+                        ), expected AS (
+                            SELECT a.u,a.e,a.v,a.payload,true FROM join_incoming a
+                            CROSS JOIN generate_series(1,2)
+                            LEFT JOIN candidates b ON a.u=b.u AND a.e=b.e AND a.v=b.v
+                            WHERE a.nullable_seed=nullable AND (fallback OR b.e IS NOT NULL)
+                        ), actual AS MATERIALIZED (
+                            SELECT (u).id,(e).id,(v).id,gql.property_map_send((e).properties),
+                                   (u).graph='join_bags' AND
+                                   CASE WHEN e IS NOT DISTINCT FROM NULL THEN v IS NOT DISTINCT FROM NULL
+                                   ELSE (e).graph='join_bags' AND (v).graph='join_bags' AND (e).directed
+                                       AND (e).label='JoinArc' AND (e).source=(u).id AND (e).target=(v).id END
+                            FROM gql.request(q) t(u gql.typed_node_value,e gql.typed_edge_value,v gql.typed_node_value)
+                        )
+                        SELECT (SELECT count(*) FROM expected)=target_rows AND NOT EXISTS (
+                            (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+                            UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                        )
+                    ),q;
+                    checked := checked+1;
+                END LOOP;
+            END LOOP;
+
+            -- The child starts from a fixed record and its own unit table.
+            -- Count duplicate outer witnesses, but EXISTS is Boolean even
+            -- when both inner witnesses match the fixed record.
+            q := seed||' RETURN u,e,v,
+                EXISTS { MATCH (v)<-[e:JoinArc]-(u),(:JoinDup) RETURN TRUE AS hit } AS aligned,
+                EXISTS { MATCH (v)<-[e:JoinArc]-(u),(:JoinDup) WHERE e.keep IS TRUE RETURN TRUE AS hit } AS chosen,
+                EXISTS { MATCH (v)-[e:JoinArc]->(u),(:JoinDup) RETURN TRUE AS hit } AS opposing,
+                EXISTS { MATCH (v)<-[e:JoinArc]-(u),(:JoinNone) RETURN TRUE AS hit } AS absent';
+            ASSERT pg_temp.fixed_match_packing('join_bags',q)=packed,q;
+            ASSERT (
+                WITH expected AS (
+                    SELECT a.u,a.e,a.v,
+                           EXISTS (SELECT FROM join_arc b WHERE b.u=a.u AND b.e=a.e AND b.v=a.v),
+                           EXISTS (SELECT FROM join_arc b WHERE b.u=a.u AND b.e=a.e AND b.v=a.v AND b.chosen),
+                           EXISTS (SELECT FROM join_arc b WHERE b.v=a.u AND b.e=a.e AND b.u=a.v),false
+                    FROM join_incoming a CROSS JOIN generate_series(1,2) WHERE a.nullable_seed=nullable
+                ), actual AS MATERIALIZED (
+                    SELECT (u).id,(e).id,(v).id,aligned,chosen,opposing,absent
+                    FROM gql.request(q) t(u gql.typed_node_value,e gql.typed_edge_value,v gql.typed_node_value,
+                                          aligned boolean,chosen boolean,opposing boolean,absent boolean)
+                )
+                SELECT (SELECT count(*) FROM expected)=CASE WHEN nullable THEN 8 ELSE 10 END AND NOT EXISTS (
+                    (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+                    UNION ALL (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                )
+            ),q;
+            checked := checked+1;
+        END LOOP;
+    END LOOP;
+    ASSERT checked=56;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $join_bags$;
+ROLLBACK;
+
+-- Cross the packing boundary on the two sides independently. The
+-- last shared field is an edge or node. For the negative controls all
+-- earlier names match and the candidate exists, but that field differs.
+BEGIN;
+CREATE FUNCTION pg_temp.shared_join_widths(text,text,integer,integer,integer) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_shared_join_widths' LANGUAGE C STRICT;
+DO $join_widths$
+DECLARE
+    path text := '(host)-[e1:Enter]->(n1:Cycle)';
+    route record;
+    seed text;
+    tail text;
+    pattern text;
+    q text;
+    outer_width integer;
+    inner_width integer;
+    names integer;
+BEGIN
+    PERFORM gql.request('CREATE GRAPH join_widths ANY');
+    PERFORM gql.request('SESSION SET GRAPH join_widths');
+    PERFORM gql.request('INSERT (u:Owner)-[:Enter {ok:TRUE}]->(a:Cycle)-[:Loop]->(a),
+        (u)-[:Enter {ok:FALSE}]->(a),
+        (a)-[:JoinFinish]->(z:EndPoint)<-[:JoinTwin]-(a)-[:JoinOther]->(:EndPoint),(:Owner)');
+    PERFORM gql.request('INSERT (:One),(:Pad),(:Pad)');
+    FOR i IN 2..31 LOOP
+        path := path||format('-[e%s:Loop]->(n%s)',i,i);
+    END LOOP;
+    FOREACH names IN ARRAY ARRAY[64,65] LOOP
+        FOREACH outer_width IN ARRAY ARRAY[128,129] LOOP
+            FOREACH inner_width IN ARRAY ARRAY[128,129] LOOP
+                FOR route IN SELECT * FROM (VALUES
+                    ('JoinFinish',1,true), ('JoinFinish',2,false), ('JoinTwin',0,false), ('JoinOther',0,false)
+                ) r(label,skipped,hit) LOOP
+                    -- For JoinOther the final edge is anonymous. To reach 65
+                    -- shared names bind one additional node in the gap.
+                    tail := path||repeat('-[:Loop]->()',30)||
+                        CASE WHEN route.label='JoinOther' AND names=65 THEN '-[:Loop]->(n62)'
+                             ELSE '-[:Loop]->()' END||
+                        CASE WHEN route.label='JoinOther' THEN '-[:JoinFinish]->(n63:EndPoint)'
+                             WHEN names=65 THEN '-[e63:JoinFinish]->(n63:EndPoint)'
+                             ELSE '-[e63:JoinFinish]->(:EndPoint)' END;
+                    seed := 'MATCH (host:Owner)'||CASE WHEN outer_width=129 THEN ',(:One)' ELSE '' END||
+                        ' OPTIONAL MATCH '||tail;
+                    pattern := replace(tail,':JoinFinish',':'||route.label)||',(:Pad)'||
+                        CASE WHEN inner_width=129 THEN ',(:One)' ELSE '' END;
+                    q := seed||' RETURN host AS u,e1 AS e,EXISTS { MATCH '||pattern||
+                        ' WHERE e1.ok IS TRUE OFFSET '||route.skipped||' RETURN TRUE AS w } AS hit';
+                    ASSERT pg_temp.shared_join_widths('join_widths',q,outer_width,inner_width,names),q;
+                    ASSERT (
+                        WITH expected AS (
+                            SELECT a.id AS u,e.id AS e,route.hit AND coalesce(
+                                gql._property_frame_to_jsonb(gql.get_property_scalar(e.properties,'ok'))='true'::jsonb,
+                                false) AS hit
+                            FROM join_widths.nodes a LEFT JOIN join_widths.edges e
+                                ON e.source=a.id AND e.label='Enter'
+                            WHERE a.labels @> ARRAY['Owner']
+                        ), actual AS MATERIALIZED (
+                            SELECT (u).id,(e).id,hit
+                            FROM gql.request(q) t(u gql.typed_node_value,e gql.typed_edge_value,hit boolean)
+                        )
+                        SELECT (SELECT count(*) FROM expected)=3 AND NOT EXISTS (
+                            (SELECT * FROM expected EXCEPT ALL SELECT * FROM actual)
+                            UNION ALL (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected)
+                        )
+                    ),q;
+                    -- Without a filter or OFFSET the child may seek by identity.
+                    IF names=65 AND outer_width=129 AND inner_width=129 AND route.skipped<>2 THEN
+                        q := replace(q,' WHERE e1.ok IS TRUE OFFSET '||route.skipped,'');
+                        ASSERT ARRAY(SELECT hit FROM gql.request(q)
+                                     t(u gql.typed_node_value,e gql.typed_edge_value,hit boolean) ORDER BY hit)=
+                            CASE WHEN route.hit THEN ARRAY[false,true,true] ELSE ARRAY[false,false,false] END,q;
+                    END IF;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $join_widths$;
+ROLLBACK;
+
 -- §5.3.4 D2. The child's earlier MATCH contributes one slot.
 -- The enclosing prefix still contains the anonymous gap between names.
 BEGIN;

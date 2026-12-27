@@ -13255,11 +13255,15 @@ scalar_references_binding(const GqlScalarExpr *scalar, const GqlBindingSearch *s
 	check_stack_depth();
 	for (; scalar != NULL; scalar = gql_scalar_tail(scalar))
 	{
-		if (search->simple_condition && (scalar->kind == GQL_SCALAR_CASE ||
-										scalar->kind == GQL_SCALAR_SIMPLE_CASE))
-			return false;
+		/* §§16.3 SR25, 20.7. A CASE result is in the enclosing
+		 * condition even when unreachable. Skip only the selector or
+		 * WHEN condition. gql_scalar_tail visits the next branch, or
+		 * the final THEN when there is no ELSE. */
+		bool		results_only = search->simple_condition &&
+			(scalar->kind == GQL_SCALAR_CASE || scalar->kind == GQL_SCALAR_SIMPLE_CASE);
+
 		if (expr_references_binding(scalar->reference, search) ||
-			scalar_references_binding(scalar->left, search) ||
+			(!results_only && scalar_references_binding(scalar->left, search)) ||
 			(scalar->otherwise != NULL && scalar_references_binding(scalar->right, search)))
 			return true;
 	}

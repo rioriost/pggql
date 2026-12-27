@@ -6977,6 +6977,57 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 }
 
 
+/* §4.15.4. Each of two names can be absent, a node or an edge.
+ * Vary field nullability independently on each side, and supply
+ * the right record's fields in the opposite order. */
+static void
+check_element_field_pairs(void)
+{
+	static const char *const names[] = {"e", "n"};
+	GqlValueType *options[] = {NULL, gql_value_type(GQL_TYPED_NODE, false),
+		gql_value_type(GQL_TYPED_NODE, true), gql_value_type(GQL_TYPED_EDGE, false),
+		gql_value_type(GQL_TYPED_EDGE, true)};
+	int			n = lengthof(options);
+
+	for (int a = 0; a < n * n; a++)
+		for (int b = 0; b < n * n; b++)
+		{
+			List	   *left = NIL;
+			List	   *right = NIL;
+			bool		compatible = true;
+			GqlValueType *merged;
+
+			for (int i = 0; i < lengthof(names); i++)
+			{
+				GqlValueType *x = options[i ? a / n : a % n];
+				GqlValueType *y = options[i ? b / n : b % n];
+
+				if (x)
+					left = lappend(left, gql_type_field(names[i], x));
+				if (y)
+					right = lcons(gql_type_field(names[i], y), right);
+				if ((x == NULL) != (y == NULL) || (x && y && x->family != y->family))
+					compatible = false;
+			}
+			merged = gql_combined_fields(gql_record_type(left, false), gql_record_type(right, false));
+			VERIFY((merged != NULL) == compatible);
+			if (!compatible)
+				continue;
+			VERIFY(gql_material_row(merged) && list_length(merged->fields) == list_length(left));
+			for (int i = 0; i < lengthof(names); i++)
+			{
+				const GqlValueType *x = options[i ? a / n : a % n];
+				const GqlValueType *y = options[i ? b / n : b % n];
+				const GqlValueType *field = gql_closed_field_type(merged, names[i]);
+
+				if (x)
+					VERIFY(field && field->family == x->family && field->nullable == (x->nullable || y->nullable));
+				else
+					VERIFY(!field);
+			}
+		}
+}
+
 /* §4.15.4. Exercise all name-set pairs independently of the physical
  * projection order, outer nullability and nullable component fields. */
 static void
@@ -8275,6 +8326,7 @@ pg_gql_test_working_types(PG_FUNCTION_ARGS pg_attribute_unused())
 		VERIFY(!gql_type_precedence(n, gql_combine_types(list_make1(n), GQL_COMBINE_STATIC)));
 	}
 	check_combined_fields();
+	check_element_field_pairs();
 	check_record_amendment();
 	check_table_columns();
 	/* §4.8.1. A real table needs a closed non-nullable row.
@@ -12742,6 +12794,130 @@ pg_gql_test_exists_match_heading(PG_FUNCTION_ARGS)
 	VERIFY(gql_material_row(pattern.combined) && !gql_type_precedence(pattern.combined, input->record));
 	check_exists_heading_names(pattern.inner, text_to_cstring(PG_GETARG_TEXT_PP(4)));
 	VERIFY(pattern.comparable == PG_GETARG_BOOL(5));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §4.3.6 D20, D24. The first MATCH supplies host. The next path
+ * supplies all other shared names, with anonymous gaps. The child's
+ * WHERE prevents a keyed seek from replacing the late identity test. */
+PG_FUNCTION_INFO_V1(pg_gql_test_shared_join_widths);
+
+Datum
+pg_gql_test_shared_join_widths(PG_FUNCTION_ARGS)
+{
+	int			width = PG_GETARG_INT32(2);
+	int			inner_width = PG_GETARG_INT32(3);
+	int			shared = PG_GETARG_INT32(4);
+	bool		vector = width == 129 && inner_width == 129 && shared == 65;
+	GqlGraphRef working;
+	GqlQuery   *parent;
+	GqlQueryPlan *plan;
+	const GqlExpr *probe;
+	const GqlQuery *child;
+	const GqlPattern *outer;
+	const GqlPattern *local;
+	GqlPatternSites sites;
+	const GqlValueType *combined;
+	const char *sql;
+	const int32 *slots[2] = {NULL, NULL};
+	int			lanes = 0;
+	int			seen = 0;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph(text_to_cstring(PG_GETARG_TEXT_PP(0)), false, GetSessionUserId());
+	parent = parse_test_request(text_to_cstring(PG_GETARG_TEXT_PP(1)));
+	plan = gql_plan_query(parent, &working, NULL, false, false, false, false, false, false, NULL);
+	VERIFY(plan && parent->nmatch_clauses == 2 && parent->projections);
+	probe = llast(parent->projections);
+	child = projected_exists_child(probe);
+	if (probe->kind == GQL_EXPR_COMPOUND)
+		probe = probe->compound->reference;
+	sql = probe->exists_sql;
+	VERIFY(sql && child->where && child->sites && child->sites->match_count == 1);
+	VERIFY((width == 128 || width == 129) && (inner_width == 128 || inner_width == 129));
+	VERIFY(shared == 64 || shared == 65);
+	VERIFY(parent->npatterns + 2 * parent->written_edges == width);
+	VERIFY(child->npatterns + 2 * child->written_edges == inner_width);
+	VERIFY(parent->batched_fixed_match == (width == 129));
+	VERIFY(child->batched_fixed_match == (inner_width == 129));
+	VERIFY(gql_unit_child_input(&child->sites->match.input));
+	sites = gql_pattern_sites(child, &child->sites->match.input, child->npatterns, child->where);
+	VERIFY(sites.comparable && !sites.sanitized->fields);
+	VERIFY(list_length(sites.combined->fields) == shared && list_length(sites.inner->fields) == shared);
+	combined = gql_combined_fields(sites.combined, sites.inner);
+	VERIFY(combined && !gql_type_precedence(sites.combined, combined));
+
+	/* Read the actual array parameters of the two anti-joins in SQL
+	 * order (NODE, EDGE). Neither labels nor OFFSET are slot maps. */
+	VERIFY((strstr(sql, "WITH ORDINALITY AS j(input_slot, local_slot)") != NULL) == vector);
+	if (vector)
+	{
+		const char *next = sql;
+
+		for (int i = 0; i < plan->nargs; i++)
+		{
+			ArrayType  *map;
+			const char *hit;
+
+			if (plan->types[i] != INT4ARRAYOID)
+				continue;
+			hit = strstr(next, psprintf("pg_catalog.unnest($%d) WITH ORDINALITY AS j(input_slot, local_slot)", i + 1));
+			if (!hit)
+				continue;
+			VERIFY(lanes < 2 && plan->nulls[i] == ' ');
+			map = DatumGetArrayTypeP(plan->values[i]);
+			VERIFY(ARR_NDIM(map) == 1 && ARR_LBOUND(map)[0] == 1 && ARR_DIMS(map)[0] == inner_width);
+			VERIFY(ARR_ELEMTYPE(map) == INT4OID && !ARR_HASNULL(map));
+			slots[lanes++] = (const int32 *) ARR_DATA_PTR(map);
+			next = hit + 1;
+		}
+		VERIFY(lanes == 2);
+	}
+	outer = &parent->patterns[parent->match_clauses[0].end];
+	local = &child->patterns[0];
+	VERIFY(outer->nedges == 63 && local->nedges == 63);
+	for (int i = 0; i < inner_width; i++)
+	{
+		bool		node = i % 2 == 0;
+		int			j = i / 2;
+		const char *name = i > 2 * local->nedges ? NULL :
+			node ? local->nodes[j].name : local->edges[j].name;
+		int			slot = 0;
+
+		if (name)
+		{
+			const GqlValueType *before = gql_closed_field_type(sites.combined, name);
+			const GqlValueType *after = gql_closed_field_type(sites.inner, name);
+
+			VERIFY(before && after && before->family == after->family && !after->nullable);
+			VERIFY(after->family == (node ? GQL_TYPED_NODE : GQL_TYPED_EDGE));
+			VERIFY(before->nullable == (i != 0 && parent->match_clauses[1].optional));
+			slot = 1 + (i == 0 ? parent->patterns[0].nodes[0].binding :
+						node ? outer->nodes[j].binding : outer->edges[j].binding);
+			seen++;
+			if (vector)
+				/* Each lane concatenates the child's rows and the parent capture. */
+				slot += inner_width;
+			else
+			{
+				const char *lane = node ? "nodes" : "edges";
+				const char *left = child->batched_fixed_match ?
+					psprintf("(witnesses.%s[%d]).id", lane, i + 1) :
+					psprintf("witnesses.g%d_id", local->nodes[0].binding + i);
+				const char *right = parent->batched_fixed_match ?
+					psprintf("(gql_capture_0.%s[%d]).id", lane, slot) : psprintf("g%d.id", slot - 1);
+
+				VERIFY(strstr(sql, psprintf("%s OPERATOR(gql.=) %s", left, right)));
+			}
+		}
+		if (vector)
+		{
+			VERIFY(slots[0][i] == (node ? slot : 0));
+			VERIFY(slots[1][i] == (node ? 0 : slot));
+		}
+	}
+	VERIFY(seen == shared);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }

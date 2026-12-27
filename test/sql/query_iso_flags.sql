@@ -718,8 +718,95 @@ BEGIN
         ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
                      FROM gql.request(q) t(v gql.property_scalar) ORDER BY 1)=ARRAY[11,13],q;
     END LOOP;
-    PERFORM gql.request('SESSION RESET GRAPH');
 END $where_exists_order_headings$;
+
+-- §§16.3 SR25, 20.7, 20.12 SR10. A result arm can supply the only
+-- free reference to a parent field, even when the arm is not reached.
+-- Keep condition-only and selector-only uses outside this assertion.
+DO $where_exists_case_headings$
+DECLARE
+    c record;
+    label text;
+    site text;
+    prefix text;
+    child text;
+    q text;
+    expected text[];
+    vals integer[];
+    pos integer;
+    padding constant text := repeat('WHEN FALSE THEN FALSE ',260);
+BEGIN
+    FOR c IN SELECT * FROM (VALUES
+        ('(:C20One)',    '','CASE WHEN TRUE THEN TRUE ELSE FALSE END',                       'ok',''),
+        ('(:C20One)',    '','CASE WHEN TRUE THEN m IS NOT NULL ELSE FALSE END',              'ok','m'),
+        ('(:C20One)',    '','CASE WHEN TRUE THEN TRUE ELSE m IS NOT NULL END',               'ok','m'),
+        ('(:C20One)',    '','CASE WHEN FALSE THEN m IS NOT NULL END',                        'ok','m'),
+        ('(:C20Missing)','', 'CASE TRUE WHEN FALSE THEN TRUE ELSE m IS NOT NULL END',        'ok','m'),
+        ('(:C20One)',    '','CASE TRUE WHEN TRUE THEN m IS NOT NULL ELSE FALSE END',         'ok','m'),
+        ('(:C20One)',    '','CASE TRUE WHEN FALSE THEN FALSE WHEN TRUE THEN m IS NOT NULL END','ok','m'),
+        ('(:C20One)',    '','CASE WHEN FALSE THEN m IS NOT NULL ELSE b IS NOT NULL END',     'ok','m,b'),
+        ('(:C20One)',    '','CASE TRUE WHEN TRUE THEN b IS NOT NULL WHEN FALSE THEN m IS NOT NULL END','ok','m,b'),
+        ('(:C20One)',    '','CASE WHEN TRUE THEN CASE TRUE WHEN FALSE THEN TRUE ELSE m IS NOT NULL END END','ok','m'),
+        ('(:C20One)',    '','COALESCE(NULL,CASE WHEN TRUE THEN m IS NOT NULL END)',          'ok','m'),
+        ('(:C20One)',    '','CASE '||padding||'ELSE m IS NOT NULL END',                      'ok','m'),
+        ('(:C20One)',    '','CASE TRUE '||padding||'WHEN TRUE THEN m IS NOT NULL END',       'ok','m'),
+        -- An explicit sibling reference supplies the repeated name. The
+        -- other arm alone proves that the child's heading is different.
+        ('(m:C20Many)','m','CASE WHEN TRUE THEN m IS NOT NULL ELSE b IS NOT NULL END',       'ok','m,b'),
+        ('(b:C20One)', 'b','CASE TRUE WHEN TRUE THEN b IS NOT NULL WHEN FALSE THEN m IS NOT NULL END','ok','m,b'),
+        ('(x:C20One)', 'x','CASE WHEN TRUE THEN x IS NOT NULL ELSE FALSE END',               'ok',''),
+        -- A terminal result alias hides m in either result arm, leaving b free.
+        ('(:C20One)',    '','CASE WHEN TRUE THEN m IS NOT NULL ELSE FALSE END',              'm',''),
+        ('(:C20One)',    '','CASE WHEN TRUE THEN m IS NOT NULL ELSE b IS NOT NULL END',      'm','b'),
+        ('(:C20One)',    '','CASE TRUE WHEN TRUE THEN b IS NOT NULL ELSE m IS NOT NULL END', 'm','b')
+    ) cases(pattern,inner_name,expr,output_name,outer_names) LOOP
+        FOREACH label IN ARRAY ARRAY['C20Many','C20Missing'] LOOP
+            prefix := format('MATCH (m:%s),(b:C20One) WHERE ',label)||
+                CASE WHEN c.inner_name IN ('m','b') THEN c.inner_name||' IS NOT NULL AND ' ELSE '' END||
+                'EXISTS { ';
+            FOREACH site IN ARRAY ARRAY['project','initial','input','terminal'] LOOP
+                CONTINUE WHEN c.output_name='m' AND site<>'terminal';
+                CONTINUE WHEN c.inner_name='x' AND site='initial';
+                child := CASE site
+                    WHEN 'project' THEN format('MATCH %s RETURN %s AS ok',c.pattern,c.expr)
+                    WHEN 'initial' THEN format('ORDER BY %s MATCH %s RETURN TRUE AS ok',c.expr,c.pattern)
+                    WHEN 'input' THEN format('MATCH %s ORDER BY %s RETURN TRUE AS ok',c.pattern,c.expr)
+                    WHEN 'terminal' THEN format('MATCH %s RETURN TRUE AS %s ORDER BY %s',c.pattern,c.output_name,c.expr)
+                END;
+                q := prefix||child||' } RETURN m.v AS v';
+                expected := ARRAY['GA04@1'];
+                IF c.outer_names<>c.inner_name THEN
+                    expected := array_append(expected,'GA04@'||(length(prefix)+strpos(child,'MATCH ')));
+                END IF;
+                IF site='terminal' THEN
+                    pos := length(prefix)+strpos(child,c.expr);
+                    expected := array_append(expected,'GQ14@'||pos);
+                    -- These variable occurrences are nested in result arms.
+                    -- Only the child projection's public alias is retained.
+                    LOOP
+                        pos := regexp_instr(q,'[mbx] IS NOT NULL',pos);
+                        EXIT WHEN pos=0;
+                        IF substr(q,pos,1)<>c.output_name THEN
+                            expected := array_append(expected,'GA07@'||pos);
+                        END IF;
+                        pos := pos+1;
+                    END LOOP;
+                END IF;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q)
+                             ORDER BY character_position,feature_id)=expected,q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'flag_optional_heading')
+                             ORDER BY character_position,feature_id)=expected,q;
+                ASSERT pg_temp.exists_match_heading('flag_optional_heading',q,'WHERE',c.outer_names,
+                                                    c.inner_name,c.outer_names=c.inner_name),q;
+                vals := CASE WHEN label='C20Many' AND c.pattern<>'(:C20Missing)'
+                             THEN ARRAY[11,13] ELSE ARRAY[]::integer[] END;
+                ASSERT ARRAY(SELECT (gql.unpack_numeric_scalar(v)).exact::integer
+                             FROM gql.request(q) t(v gql.property_scalar) ORDER BY 1)=vals,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $where_exists_case_headings$;
 
 ROLLBACK;
 
