@@ -1975,6 +1975,8 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("tap/005_client", rules["4.9.1:D1"].tests.split())
         self.assertEqual(rules["4.9.2:D5"].verdict, "partial")
         self.assertIn("query_minimum/request_row_limit", rules["4.9.2:D5"].tests.split())
+        for key in ("4.4.4:D6", "4.9.2:D5", "23.1:42000", "23.1:22G11"):
+            self.assertIn("query_graph_ddl/reference_origin", rules[key].tests.split(), key)
         for key in ("4.12.6:D4", "4.12.6:D6"):
             self.assertEqual(rules[key].verdict, "pass", key)
             self.assertIn("query_minimum/null_sites", rules[key].tests.split())

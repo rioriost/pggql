@@ -316,6 +316,22 @@ request_row_limit(PGconn *conn, PggqlClientSession *session, Notices *seen)
 static void
 request_warning_host_policy(const char *conninfo)
 {
+	static const struct
+	{
+		const char *mode;
+		const char *reference_call;
+	} cases[] = {
+		{"off", NULL}, {"on", NULL}, {"detail", NULL},
+		{"rows", NULL}, {"typed_rows", NULL},
+		{"node_graph", "gql.pack_node_reference('missing_host_graph'"},
+		{"node_id", "gql.pack_node_reference('client_rows'"},
+		{"edge_graph", "gql.pack_edge_reference('missing_host_graph'"},
+		{"edge_id", "gql.pack_edge_reference('client_rows'"},
+		{"no_usage", "gql.pack_node_reference('client_no_usage'"},
+		{"no_select", "gql.pack_edge_reference('client_no_select'"},
+		{"off", NULL}
+	};
+	const int	ncases = sizeof(cases) / sizeof(cases[0]);
 	const char *query =
 		"RETURN CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } "
 		"THEN EXISTS { MATCH (:Probe) RETURN TRUE AS hit } ELSE FALSE END AS v";
@@ -347,19 +363,19 @@ request_warning_host_policy(const char *conninfo)
 		  "flag inspection executed the SELECT policy");
 	PQclear(res);
 
-	for (int phase = 0; phase < 6; phase++)
+	for (int phase = 0; phase < ncases; phase++)
 	{
+		const char *mode = cases[phase].mode;
 		const char *severity;
 		const char *state;
 		const char *message;
 		const char *detail;
 		long long	reached;
 
-		PQclear(execute(conn, phase == 1 ? "SET pggql_test.host_policy_error = 'on'" :
-						phase == 2 ? "SET pggql_test.host_policy_error = 'detail'" :
-						phase == 3 ? "SET pggql_test.host_policy_error = 'rows'" :
-						phase == 4 ? "SET pggql_test.host_policy_error = 'typed_rows'" :
-						"SET pggql_test.host_policy_error = 'off'"));
+		res = PQexecParams(conn, "SELECT set_config('pggql_test.host_policy_error',$1,false)",
+						   1, NULL, &mode, NULL, NULL, 0);
+		check(PQresultStatus(res) == PGRES_TUPLES_OK, PQerrorMessage(conn));
+		PQclear(res);
 		seen.event_count = 0;
 		seen.events[0] = '\0';
 		pggql_client_session_begin(&session);
@@ -372,16 +388,16 @@ request_warning_host_policy(const char *conninfo)
 		message = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
 		detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
 		check(seen.eliminations == phase + 1 && seen.warnings == 0 && seen.truncations == 0 &&
-			  seen.completions == (phase == 5 ? 2 : 1) &&
+			  seen.completions == (phase == ncases - 1 ? 2 : 1) &&
 			  PQstatus(conn) == CONNECTION_OK && PQtransactionStatus(conn) == PQTRANS_IDLE,
 			  "wrong warning/completion count or autocommit outcome for SELECT policy");
-		if (phase == 1 || phase == 2)
+		if (!strcmp(mode, "on") || !strcmp(mode, "detail"))
 		{
 			check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
 				  severity && strcmp(severity, "ERROR") == 0 &&
 				  state && strcmp(state, "22012") == 0 && message &&
 				  strcmp(message, "host SELECT policy after COUNT warning") == 0 &&
-				  (phase == 1 ? !detail : detail &&
+				  (!strcmp(mode, "on") ? !detail : detail &&
 				   strcmp(detail, "Status: error: data exception - division by zero") == 0) &&
 				  strcmp(seen.events, "W") == 0, "host policy error was lost, classified or completed");
 			expect(conn, res, false, NULL, NULL);
@@ -389,7 +405,7 @@ request_warning_host_policy(const char *conninfo)
 				  "host policy DETAIL misclassified as GQL division by zero");
 			expect_session_status(&session, NULL, NULL);
 		}
-		else if (phase == 3 || phase == 4)
+		else if (!strcmp(mode, "rows") || !strcmp(mode, "typed_rows"))
 		{
 			const char *context = PQresultErrorField(res, PG_DIAG_CONTEXT);
 
@@ -398,6 +414,27 @@ request_warning_host_policy(const char *conninfo)
 				  message && !strcmp(message, "GQL query exceeded max_rows (1)") && !detail &&
 				  context && strstr(context, "client_rows.nodes") && !strstr(context, "GQL request exception") &&
 				  !strcmp(seen.events, "W"), "nested SQL row limit attributed to the request");
+			expect(conn, res, false, NULL, NULL);
+			expect_session_status(&session, NULL, NULL);
+		}
+		else if (cases[phase].reference_call)
+		{
+			const char *context = PQresultErrorField(res, PG_DIAG_CONTEXT);
+			const char *hint = PQresultErrorField(res, PG_DIAG_MESSAGE_HINT);
+			const char *privilege = !strcmp(mode, "no_usage") ? "USAGE privilege" :
+				!strcmp(mode, "no_select") ? "SELECT privilege" : NULL;
+
+			/* SQL reference creation has the same DETAIL as a failed GQL
+			 * property read, but must never mark the surrounding request. */
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
+				  severity && !strcmp(severity, "ERROR") && state && !strcmp(state, "42000") &&
+				  message && !strcmp(message, privilege ? "permission denied to read a GQL graph" :
+									"no GQL element is visible for this reference") &&
+				  (privilege ? hint && strstr(hint, privilege) : !hint) &&
+				  detail && !strcmp(detail, "Status: error: syntax error or access rule violation") &&
+				  context && strstr(context, cases[phase].reference_call) &&
+				  !strstr(context, PGGQL_REQUEST_EXCEPTION_PREFIX) && !strcmp(seen.events, "W"),
+				  cases[phase].reference_call);
 			expect(conn, res, false, NULL, NULL);
 			expect_session_status(&session, NULL, NULL);
 		}
@@ -426,7 +463,7 @@ request_warning_host_policy(const char *conninfo)
 	seen.events[0] = '\0';
 	res = session_request(conn, &session, "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
 	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
-		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 && seen.eliminations == 6 &&
+		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 && seen.eliminations == ncases &&
 		  seen.warnings == 0 && seen.truncations == 0 &&
 		  seen.completions == 3 && strcmp(seen.events, "C") == 0 &&
 		  strcmp(seen.code, "00000") == 0 &&

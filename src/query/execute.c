@@ -136,7 +136,7 @@ gql_session_user_name(bool request)
 static int
 request_status_detail(int status, const char *description)
 {
-	if (current_request && current_request->state.executing &&
+	if (current_request && current_request->state.executing && !current_request->packing_reference &&
 		strncmp(description, "error: ", sizeof("error: ") - 1) == 0)
 		errcontext_msg("%s%s", PGGQL_REQUEST_EXCEPTION_PREFIX, unpack_sql_state(status));
 	return errdetail_internal("Status: %s", description);
@@ -5642,16 +5642,42 @@ pack_element_reference(FunctionCallInfo fcinfo, bool node)
 	PG_RETURN_BYTEA_P(gql_pack_element_reference(&ref));
 }
 
+/* A SELECT policy can call a SQL packer while the request is active.
+ * Keep SQLSTATE and DETAIL, but do not attribute failures in graph
+ * resolution, privilege checks or reference creation to the request.
+ * A policy may catch the error and let the request continue. */
+static Datum
+pack_sql_element_reference(FunctionCallInfo fcinfo, bool node)
+{
+	GqlRequestContext *request = current_request;
+	Datum		result;
+
+	if (request == NULL || request->packing_reference)
+		return pack_element_reference(fcinfo, node);
+
+	PG_TRY();
+	{
+		request->packing_reference = true;
+		result = pack_element_reference(fcinfo, node);
+	}
+	PG_FINALLY();
+	{
+		request->packing_reference = false;
+	}
+	PG_END_TRY();
+	return result;
+}
+
 Datum
 pg_gql_pack_node_reference(PG_FUNCTION_ARGS)
 {
-	return pack_element_reference(fcinfo, true);
+	return pack_sql_element_reference(fcinfo, true);
 }
 
 Datum
 pg_gql_pack_edge_reference(PG_FUNCTION_ARGS)
 {
-	return pack_element_reference(fcinfo, false);
+	return pack_sql_element_reference(fcinfo, false);
 }
 
 Datum

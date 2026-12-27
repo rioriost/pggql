@@ -11,6 +11,7 @@ typedef struct GqlRequestContext
 	GqlRootInput root;
 	GqlExecutionFrame program;
 	int			completion_status;
+	bool		packing_reference;
 	Oid			dispatch_user;
 	HTAB	   *parameters;
 	NameData	principal;

@@ -1127,6 +1127,69 @@ BEGIN
 END $$;
 ROLLBACK;
 
+-- §4.9.2 D5 and §4.4.4. A policy can catch a SQL reference error.
+-- The subsequent GQL property read still owns its own exception.
+BEGIN;
+SET LOCAL SESSION AUTHORIZATION gql_ddl_owner;
+DO $$ BEGIN PERFORM gql.request('CREATE GRAPH read_source ANY'); END $$;
+CREATE FUNCTION read_source.origin_check() RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+    detail text;
+    ctx text;
+BEGIN
+    PERFORM gql.pack_node_reference('absent_origin_graph','999');
+    RAISE EXCEPTION 'unexpected SQL reference';
+EXCEPTION WHEN SQLSTATE '42000' THEN
+    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL, ctx=PG_EXCEPTION_CONTEXT;
+    ASSERT SQLERRM='no GQL element is visible for this reference';
+    ASSERT detail='Status: error: syntax error or access rule violation';
+    ASSERT position('GQL request exception' IN ctx)=0,ctx;
+    RETURN false;
+END $$;
+DO $reference_origin$
+DECLARE
+    args gql.parameter[];
+    q text;
+    stage integer;
+    detail text;
+    ctx text;
+BEGIN
+    PERFORM gql.request('SESSION SET GRAPH read_source');
+    PERFORM gql.request('INSERT (:Src {x:1})-[:Has {x:2}]->(:Dst)');
+    SELECT ARRAY[ROW('n',gql.pack_node_reference('read_source',n.id))::gql.parameter,
+                 ROW('e',gql.pack_edge_reference('read_source',e.id))::gql.parameter]
+        INTO STRICT args FROM read_source.nodes n, read_source.edges e WHERE 'Src'=ANY(n.labels);
+    FOR stage IN 1..4 LOOP
+        CASE stage
+        WHEN 2 THEN
+            ALTER TABLE read_source.nodes ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE read_source.nodes FORCE ROW LEVEL SECURITY;
+            CREATE POLICY hide_source ON read_source.nodes USING (read_source.origin_check());
+        WHEN 3 THEN
+            ALTER TABLE read_source.nodes DISABLE ROW LEVEL SECURITY;
+        WHEN 4 THEN
+            DELETE FROM read_source.edges;
+            DELETE FROM read_source.nodes;
+        ELSE NULL;
+        END CASE;
+        FOREACH q IN ARRAY ARRAY['RETURN $n.x AS v','RETURN $e.x AS v'] LOOP
+            BEGIN
+                ASSERT (SELECT gql._property_scalar_numeric(v,true)=CASE WHEN q LIKE '%$n.x%' THEN 1 ELSE 2 END
+                        FROM gql.request(q,args) AS t(v gql.property_scalar));
+                ASSERT stage IN (1,3),q;
+            EXCEPTION WHEN SQLSTATE '42000' OR SQLSTATE '22G11' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL,ctx=PG_EXCEPTION_CONTEXT;
+                ASSERT stage IN (2,4) AND SQLSTATE=CASE WHEN stage=2 THEN '42000' ELSE '22G11' END,q;
+                ASSERT detail=CASE WHEN stage=2 THEN 'Status: error: syntax error or access rule violation'
+                              ELSE 'Status: error: data exception - reference value, referent deleted' END,detail;
+                ASSERT split_part(ctx,E'\n',1)='GQL request exception '||SQLSTATE,ctx;
+            END;
+        END LOOP;
+    END LOOP;
+    ASSERT (SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean));
+END $reference_origin$;
+ROLLBACK;
+
 ALTER ROLE gql_ddl_owner SET pg_gql.home_graph TO 'ddl_request_home';
 SET SESSION AUTHORIZATION gql_ddl_owner;
 BEGIN;

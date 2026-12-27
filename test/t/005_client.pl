@@ -22,6 +22,12 @@ $node->safe_psql('postgres', q{
     SELECT gql.request('USE client_host_policy INSERT (:Probe)');
     SELECT gql.request('CREATE GRAPH client_rows ANY');
     SELECT gql.request('USE client_rows INSERT (:Two),(:Two)');
+    SELECT gql.request('CREATE GRAPH client_no_usage ANY');
+    SELECT gql.request('CREATE GRAPH client_no_select ANY');
+    GRANT SELECT ON client_no_usage._graph, client_no_usage.nodes,
+        client_no_usage.edges TO host_policy_reader;
+    GRANT USAGE ON SCHEMA client_no_select TO host_policy_reader;
+    GRANT SELECT ON client_no_select._graph, client_no_select.nodes TO host_policy_reader;
     GRANT USAGE ON SCHEMA gql, client_host_policy, client_rows TO host_policy_reader;
     GRANT SELECT ON client_host_policy._graph, client_host_policy.nodes,
         client_host_policy.edges, client_rows._graph, client_rows.nodes,
@@ -30,19 +36,33 @@ $node->safe_psql('postgres', q{
     GRANT USAGE, SELECT ON SEQUENCE client_host_policy.visits TO host_policy_reader;
     CREATE FUNCTION client_host_policy.visible_probe() RETURNS boolean
         LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
+    DECLARE
+        policy_error text := current_setting('pggql_test.host_policy_error', true);
     BEGIN
         PERFORM nextval('client_host_policy.visits');
-        IF current_setting('pggql_test.host_policy_error', true) = 'on' THEN
+        IF policy_error = 'on' THEN
             RAISE SQLSTATE '22012' USING MESSAGE = 'host SELECT policy after COUNT warning';
-        ELSIF current_setting('pggql_test.host_policy_error', true) = 'detail' THEN
+        ELSIF policy_error = 'detail' THEN
             RAISE SQLSTATE '22012' USING MESSAGE = 'host SELECT policy after COUNT warning',
                 DETAIL = 'Status: error: data exception - division by zero';
-        ELSIF current_setting('pggql_test.host_policy_error', true) = 'rows' THEN
+        ELSIF policy_error = 'rows' THEN
             PERFORM v FROM gql.query('client_rows', 'MATCH (n:Two) RETURN GRAPH_ID(n) AS v',
                                      p_max_rows => 1) t(v gql.graphid);
-        ELSIF current_setting('pggql_test.host_policy_error', true) = 'typed_rows' THEN
+        ELSIF policy_error = 'typed_rows' THEN
             PERFORM v FROM gql.query_typed('client_rows', 'MATCH (n:Two) RETURN GRAPH_ID(n) AS v',
                                            ARRAY[]::gql.parameter[], p_max_rows => 1) t(v gql.graphid);
+        ELSIF policy_error = 'node_graph' THEN
+            PERFORM gql.pack_node_reference('missing_host_graph', '999');
+        ELSIF policy_error = 'node_id' THEN
+            PERFORM gql.pack_node_reference('client_rows', '999');
+        ELSIF policy_error = 'edge_graph' THEN
+            PERFORM gql.pack_edge_reference('missing_host_graph', '999');
+        ELSIF policy_error = 'edge_id' THEN
+            PERFORM gql.pack_edge_reference('client_rows', '999');
+        ELSIF policy_error = 'no_usage' THEN
+            PERFORM gql.pack_node_reference('client_no_usage', '999');
+        ELSIF policy_error = 'no_select' THEN
+            PERFORM gql.pack_edge_reference('client_no_select', '999');
         END IF;
         RETURN true;
     END $$;
