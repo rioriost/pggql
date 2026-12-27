@@ -3723,7 +3723,7 @@ typedef enum
 {
 	NULL_INPUTS_ORDINARY,
 	NULL_INPUTS_FIXED,
-	NULL_INPUTS_SLICE
+	NULL_INPUTS_UNIT
 } NullInputUse;
 
 static bool walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithmetic,
@@ -3785,7 +3785,7 @@ resolve_string_family(GqlScalarExpr *scalar)
 	 * contextless NULL even in an unreached arm or an empty input. */
 	if (scalar->kind == GQL_SCALAR_LEFT || scalar->kind == GQL_SCALAR_RIGHT)
 	{
-		if (walk_untyped_null_inputs(scalar->right, NULL, NULL_INPUTS_SLICE))
+		if (walk_untyped_null_inputs(scalar->right, NULL, NULL_INPUTS_UNIT))
 			check_string_slice_length(scalar->right, GQL_DEFAULT_NULL_OID);
 		/* The length context does not reach a choice's predicates. */
 		check_nested_choice_null_signs(scalar->right);
@@ -6021,6 +6021,19 @@ substring_length_nullable(const GqlScalarExpr *length)
 	 * the declarations of the argument or CHAR_LENGTH itself. */
 	if (length->kind == GQL_SCALAR_CHAR_LENGTH)
 		return substring_length_nullable(length->left);
+	/* Inside CHAR_LENGTH, follow every strict character input.
+	 * A NULL trim character or inner length matters just as much
+	 * as a NULL source. Keep long concatenations iterative. */
+	if (length->request_semantics && character_result(length))
+	{
+		do
+		{
+			if (length->right && substring_length_nullable(length->right))
+				return true;
+			length = length->left;
+		} while (character_result(length));
+		return substring_length_nullable(length);
+	}
 	/* Test the length's possible values without changing the
 	 * declaration of the numeric function or its operands. */
 	if (strict_length_function(length))
@@ -6028,11 +6041,13 @@ substring_length_nullable(const GqlScalarExpr *length)
 			(length->right && substring_length_nullable(length->right));
 	if (length->kind == GQL_SCALAR_REFERENCE &&
 		(length->reference->unit_extremum || length->reference->unit_numeric_reduction) &&
-		supported_numeric_type(length->reference->type) &&
+		(supported_numeric_type(length->reference->type) ||
+		 (length->reference->unit_extremum &&
+		  (length->reference->type == TEXTOID || scalar_is_framed_string(length)))) &&
 		length->reference->operand->kind == GQL_EXPR_COMPOUND)
 	{
 		/* §20.9 GR 5 and 7. Eliminating the sole operand leaves
-		 * an empty reduction. A retained operand gives a number
+		 * an empty reduction. A retained operand gives a value
 		 * on successful evaluation, including pggql's unit AVG. */
 		return substring_length_nullable(length->reference->operand->compound);
 	}
@@ -10069,6 +10084,26 @@ compact_exists_runs(GqlScalarExpr *expr, GqlExistsDispatch mode,
 	return compact_exists_scalar_runs(expr, mode, &ambient);
 }
 
+/* Only a complete result or sort key lacks an enclosing peer.
+ * Stage the references first so a unit extremum is identifiable. */
+static void
+check_unit_arithmetic_result(const GqlScalarExpr *expr)
+{
+	if (expr && expr->request_semantics && scalar_is_arithmetic(expr))
+	{
+		GqlScalarExpr root = *expr;
+
+		/* A projection's default applies to the complete result,
+		 * not to the operands from which its type is derived. */
+		root.default_null_type = false;
+		/* Ordinary NULL-only expressions have a separate check before
+		 * staging. Require evidence from a newly bound extremum here. */
+		if (walk_untyped_null_inputs(&root, NULL, NULL_INPUTS_UNIT) &&
+			!only_untyped_null_inputs(&root))
+			check_arithmetic_family(expr, GQL_DEFAULT_NULL_OID);
+	}
+}
+
 static void
 resolve_staged_scalar_inputs(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 							 GqlScalarExpr *scalar, Oid graphid, GqlExpressionUse use, int position,
@@ -10437,8 +10472,11 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 										 result_use, expr->position, false, false);
 		}
 		else
+		{
 			resolve_staged_scalar_inputs(query, bindings, plan, expr->compound, graphid,
 										 result_use, expr->position, false, false);
+			check_unit_arithmetic_result(expr->compound);
+		}
 		if (!image)
 		{
 			expr->type = scalar_operator_type(expr->compound);
@@ -15453,10 +15491,10 @@ walk_untyped_null_inputs(const GqlScalarExpr *expr, const GqlScalarExpr **arithm
 		list_free(arms);
 		return untyped;
 	}
-	/* A string length demands a numeric family but supplies no
-	 * concrete declaration. Only at this site look through a
-	 * unit MIN/MAX, whose declaration is the operand's (§20.9 SR 8 c). */
-	if (use == NULL_INPUTS_SLICE && untyped_extremum_argument(expr) &&
+	/* §20.9 SR 8 c). A unit extremum has its operand's
+	 * declaration. Neither a slice length nor an independent
+	 * arithmetic result provides a concrete type. */
+	if (use == NULL_INPUTS_UNIT && untyped_extremum_argument(expr) &&
 		expr->reference->unit_extremum)
 		return true;
 	return scalar_has_comparison_null_literal(expr);
@@ -16250,6 +16288,7 @@ resolve_deferred_sort_key(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *
 									 expr->position, true, false);
 		if (expr->kind == GQL_EXPR_COMPOUND)
 		{
+			check_unit_arithmetic_result(scalar);
 			expr->type = scalar_operator_type(scalar);
 			expr->map_property = scalar_projection_is_open(scalar);
 		}

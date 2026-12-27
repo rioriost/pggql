@@ -1618,7 +1618,11 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(rules[key].verdict, "partial", key)
             self.assertIn("query_minimum/slice_extrema", rules[key].tests.split(), key)
             self.assertIn("query_minimum/slice_extremum_parameters", rules[key].tests.split(), key)
-        for key in ("4.17.4.3:L1.1", "4.17.4.3:L1.2", "20.24:SR1"):
+        for key in ("20.9:SR6", "20.9:SR8", "20.21:SR1", "20.21:SR2", "20.21:SR3", "21.2:SR67"):
+            self.assertEqual(rules[key].verdict, "partial", key)
+            self.assertIn("query_minimum/unit_extremum_arithmetic", rules[key].tests.split(), key)
+        for key in ("4.17.4.3:L1.1", "4.17.4.3:L1.2", "20.9:SR8", "20.24:SR1"):
+            self.assertIn("query_minimum/slice_input_types", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
             self.assertIn("query_minimum/slice_character_choices", rules[key].tests.split(), key)
         for key in ("20.4:SR3", "22.1:SR5"):

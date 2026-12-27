@@ -4772,6 +4772,25 @@ BEGIN
     ) AS inputs(prefix,nrows) LOOP
         FOREACH op IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
             FOR item IN SELECT * FROM (VALUES
+                ('''ab''','UPPER(COALESCE(NULL,''x''))'||repeat('||''''',260)||'||NULLIF(''x'',''x'')',true,false),
+                ('''ab''','UPPER(COALESCE(NULL,''x''))',false,true),
+                ('''ab''','LOWER(COALESCE(NULLIF(''x'',''x''),''x''))',false,true),
+                ('''ab''','TRIM(COALESCE(NULL,''x''))',false,true),
+                ('''ab''','NORMALIZE(COALESCE(NULL,''x''))',false,true),
+                ('''ab''','LEFT(COALESCE(NULL,''x''),1)',false,true),
+                ('''ab''','RIGHT(UPPER(COALESCE(NULL,''x'')),COALESCE(NULL,1))',false,true),
+                ('''ab''','RIGHT(COALESCE(NULL,''x''),NULLIF(1,1))',true,false),
+                ('''ab''','COALESCE(NULL,''x'')'||repeat('||''''',260),false,true),
+                ('''ab''','''''||COALESCE(NULL,''x'')',false,true),
+                ('''ab''','COALESCE(NULL,''x'')||NULLIF(''x'',''x'')',true,false),
+                ('''ab''','UPPER(CASE WHEN FALSE THEN COALESCE(NULL,''x'') END)',true,false),
+                ('NULLIF(''ab'',''ab'')','TRIM(COALESCE(NULL,''x''))',true,false),
+                ('''ab''','MIN(COALESCE(NULL,''x''))',false,true),
+                ('''ab''','MAX(COALESCE(NULLIF(''x'',''x''),''x''))',false,true),
+                ('''ab''','MIN(UPPER(COALESCE(NULL,''x'')))',false,true),
+                ('''ab''','LOWER(MAX(COALESCE(NULL,''x'')))',false,true),
+                ('''ab''','MAX(NULLIF(''x'',''x''))',true,false),
+                ('''ab''','MIN(CASE WHEN FALSE THEN ''x'' END)',true,false),
                 ('''ab''','COALESCE(NULL,''x'')',false,true),
                 ('''ab''','COALESCE(NULLIF(''x'',''x''),''x'')',false,true),
                 ('''ab''','CASE WHEN TRUE THEN COALESCE(NULL,''x'') ELSE ''y'' END',false,true),
@@ -4795,8 +4814,32 @@ BEGIN
             END LOOP;
         END LOOP;
     END LOOP;
-    ASSERT n=48;
+    ASSERT n=162;
 END $slice_character_choices$;
+
+-- The material-value test for a length must not narrow the input
+-- string or the nullable integer declared by CHAR_LENGTH (ID068).
+DO $slice_input_types$
+DECLARE
+    prefix text;
+    expr text;
+    q text;
+BEGIN
+    FOREACH prefix IN ARRAY ARRAY['MATCH (:SliceRow) ','MATCH (:SliceEmpty) ','OPTIONAL MATCH (:SliceEmpty) '] LOOP
+        FOREACH expr IN ARRAY ARRAY[
+            'COALESCE(NULL,''x'')','UPPER(COALESCE(NULL,''x''))',
+            'MIN(COALESCE(NULL,''x''))','MAX(UPPER(COALESCE(NULL,''x'')))',
+            'UPPER(COALESCE(NULL,''x''))'||repeat('||''''',260),
+            'UPPER(COALESCE(NULL,''x''))'||repeat('||''''',260)||'||NULLIF(''x'',''x'')',
+            'MIN(NULLIF(''x'',''x''))'
+        ] LOOP
+            q := prefix||format('ORDER BY %1$s RETURN %1$s AS v',expr);
+            ASSERT pg_temp.slice_key('ctx25',q,'STRING'),q;
+            q := prefix||format('ORDER BY CHAR_LENGTH(%1$s) RETURN CHAR_LENGTH(%1$s) AS v',expr);
+            ASSERT pg_temp.slice_key('ctx25',q,'INT32'),q;
+        END LOOP;
+    END LOOP;
+END $slice_input_types$;
 
 -- §§20.9 SR 8 c), 20.21 SR 2 and 20.24 GR 1 c)–d). A typed
 -- parameter keeps its own type under an extremum. Reject a nonnumeric
@@ -4869,6 +4912,71 @@ BEGIN
     ASSERT successes=232 AND type_errors=128 AND length_errors=24;
     PERFORM set_config('client_min_messages',saved_level,true);
 END $slice_extremum_parameters$;
+
+-- §§20.9 SR 8 c), 20.21 and 21.2 SR 67. A unit extremum alone
+-- supplies no numeric type for arithmetic on untyped NULLs. Check
+-- each complete sort key and result, including an empty MATCH.
+DO $unit_extremum_arithmetic$
+DECLARE
+    saved_level constant text := current_setting('client_min_messages');
+    src record;
+    item record;
+    stage int;
+    q text;
+    flags jsonb;
+    got text[];
+    wanted text;
+    detail text;
+    rejected int := 0;
+    accepted int := 0;
+BEGIN
+    PERFORM set_config('client_min_messages','error',true);
+    FOR src IN SELECT * FROM (VALUES
+        ('',1),('MATCH (:SliceRow) ',2),('MATCH (:SliceEmpty) ',0),('OPTIONAL MATCH (:SliceEmpty) ',1)
+    ) AS inputs(prefix,nrows) LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('-MIN(NULL)',NULL,NULL),('+MAX((NULL))',NULL,NULL),
+            ('MIN(NULL)+NULL',NULL,NULL),('NULL+MAX(NULL)',NULL,NULL),
+            ('MIN(NULL)*MAX(NULL)',NULL,NULL),('NULLIF(NULL,1)-MAX(NULL)',NULL,NULL),
+            ('MAX(NULL)/NULL',NULL,NULL),('MAX(NULL)'||repeat('*NULL',260),NULL,NULL),
+            ('-MIN(COALESCE(NULL,NULL))',NULL,NULL),('-MIN(NULLIF(NULL,1))',NULL,NULL),
+            ('MIN(NULL)+1','numeric',NULL),('1+MIN(NULL)','numeric',NULL),
+            ('MIN(NULL)+MAX(1)','numeric',NULL),('+MIN(NULLIF(1,1))','numeric',NULL),
+            ('MAX(NULL)'||repeat('*NULL',260)||'+1','numeric',NULL),
+            ('-MIN(1)','numeric','-1'),('-MAX(CAST(NULL AS INT))','integer',NULL),
+            ('-COUNT(NULL)','bigint','0'),('MIN(NULL)','boolean',NULL),('MAX((NULL))','boolean',NULL)
+        ) AS examples(term,carrier,answer) LOOP
+            FOR stage IN 0..CASE WHEN src.prefix='' THEN 0 ELSE 2 END LOOP
+                q := src.prefix||CASE stage WHEN 0 THEN 'RETURN '||item.term
+                    WHEN 1 THEN 'ORDER BY '||item.term||' RETURN 1'
+                    ELSE 'ORDER BY '||item.term||' RETURN '||item.term END||' AS v';
+                flags := pg_temp.arm_features(q,q,1,'GA05','CAST[(]');
+                ASSERT pg_temp.check_heading_flags(q,ARRAY[]::integer[],NULL,flags)
+                   AND pg_temp.check_heading_flags(q,ARRAY[]::integer[],'ctx25',flags),q;
+                IF item.carrier IS NULL THEN
+                    BEGIN
+                        PERFORM FROM gql.request(q) t(v numeric);
+                        RAISE EXCEPTION 'accepted arithmetic without a numeric operand in %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                        ASSERT SQLERRM='GQL arithmetic requires numeric operands'
+                            AND detail='Status: error: syntax error or access rule violation',q;
+                    END;
+                    rejected := rejected+1;
+                ELSE
+                    EXECUTE format('SELECT ARRAY(SELECT v::text FROM gql.request($1) t(v %s))',
+                                   CASE WHEN stage=1 THEN 'numeric' ELSE item.carrier END)
+                        INTO STRICT got USING q;
+                    wanted := CASE WHEN stage=1 THEN '1' ELSE item.answer END;
+                    ASSERT got IS NOT DISTINCT FROM array_fill(wanted,ARRAY[src.nrows]),q;
+                    accepted := accepted+1;
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT rejected=100 AND accepted=100;
+    PERFORM set_config('client_min_messages',saved_level,true);
+END $unit_extremum_arithmetic$;
 
 -- A direct numeric comparison can supply a declaration through signs.
 -- It does not change a CAST or a parameter's own declared type.

@@ -635,6 +635,18 @@ IW022 の判定では CHAR_LENGTH の引数もたどり、`COALESCE(NULL,'x')` �
 成功時に必ず値を持つと判断する。ELSE のない CASE や NULL 許容の文字列元は区別する。
 COALESCE と CHAR_LENGTH 自体の宣言型は変更しない。
 
+CHAR_LENGTH の引数が UPPER、LOWER、NORMALIZE、TRIM、LEFT、RIGHT、文字列連結、
+文字列の単位 MIN・MAX を含む場合も、成功時に値があるかを調べる。
+内側の長さや長い連結の末尾が NULL なら、外側も NULL になり得る。
+入力の文字列と CHAR_LENGTH を整列キーと結果に直接置いた場合は、
+それぞれ NULL 許容 STRING と NULL 許容 INT32 のままであることを対照の式で確認した。
+
+§20.21 SR1～3 では、独立した算術式を整列キーまたは RETURN に置いたとき、
+単位 MIN・MAX の入力が確定してから数値型の根拠を調べる。射影全体に設定する既定型は
+オペランドの具体型を与えない。`-MIN(NULL)`、`MAX(NULL)/NULL` は空入力でも `42000` とする。
+`NULLIF(NULL,1)` の比較と結果の NULL は §20.7 SR1 b により別の出現として扱う。
+`MIN(NULL)+1` の実行結果だけでは内側の NULL の精度・尺度まで確認できない。
+
 非 NULL の文字列・整数パラメーターでは、文字列と両結果の型は非 NULL だった。
 長さを型付きの整数 NULL にすると、文字列の型は非 NULL のまま、両結果は NULL 許容になり、
 GR1 c に従って NULL を返した。§4.17.3 D6 と §4.17.4.3 を含む宣言型の扱いは部分判定とした。
