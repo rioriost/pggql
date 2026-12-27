@@ -1,3 +1,111 @@
+<a id="p1-strings107"></a>
+## P1　呼出しの引数、正確数の値域、CASE の文字列（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` で `72adf19` から継続。ローカル main は `470e17a`。
+最終検証候補は `f2fb675d2190f787ca19183beedb2bbafd43b06c`（tree `63a9aa7bf6f2c0af79090bf4d10caecd0a416e28`）。**P1 は未達**。
+[完了計画](docs/p1_plan_ja.md)と[部分 122 件](.local-work/p0/p1-strings107/f2fb675/open.csv)を参照。
+
+### C17　§5.3.4 D2 と §22.11～12
+
+[署名](.local-work/p0/p1-strings107/signatures.csv)19 本のうち、GC04・GG01 の
+[13 本・33 入力](.local-work/p0/p1-strings107/f2fb675/invocations.log)を照合。
+[初期グラフ、保存済み引数と一時指定、相関した子](.local-work/p0/p1-strings107/f2fb675/sites103.log)各版 120 件と
+[方向・空グラフ](.local-work/p0/p1-strings107/f2fb675/patterns103.log)各版 432 件で両形式の flag、
+結果と例外を確認した。[回帰](test/sql/query_minimum.sql)に 42 件と 144 件を組み込んだ。
+§22.11 では公開行を作る `form_projected_tuple`、§22.12 では `emit_distinct_domains` を追った。
+
+中間候補 `006b826` は[4 構成と追加対照 2 構成](.local-work/p0/p1-order105/006b826/integrity.log)を通過したが、
+[配布物の追加試験](.local-work/p0/p1-pairs106/README.md)で PG18 が長い CASE の計画中に停止した。
+旧版の停止は失敗。旧版 PG19 の同じ長い式は未実行。
+[引数](src/query/execute.c)の文字列は短いヘッダーを持つことがある。
+[プランナ](src/query/plan.c)が繰り返す枝をまとめる際、通常のヘッダーを前提に長さと内容を読んでいた。
+`f2fb675` で両形式ともヘッダーを除き、タグから末尾までを比較するよう修正した。
+[修正後の配布物](.local-work/p0/p1-strings107/f2fb675/pairs106.log)は各版で参照 288 件、スカラー 252 件を通過。
+別グラフの同じ局所 ID、NULL の位置、UTF-8 の埋込みゼロ、125・126 バイト、負ゼロ、
+2^53+1 付近、単純 CASE と 520 枝を含め、回帰で値、全欄、行数を確認した。
+同じ行が繰り返される匿名一致から、異なる行の全欄を比較したことまでは示せない。
+[6 行の差分](.local-work/p0/p1-strings107/f2fb675/bookworm/delta.json)は試験と根拠のみ。
+§22.11～12 の GR2 と §5.3.4 D2、§20.7 GR2 は部分のまま。
+
+### §4.12.6、§4.14.4.2～3、§22.20 と §20.22
+
+[型の順序の検査](test/types.c)で一般十進の尺度 0～16383 と符号付き整数 2 型、
+それぞれの NULL 許容性を含めた 32,772 型を照合した。別名を重複排除し、7 値について
+値を含む型に絞った後も順序を保つことを検査した。値 7.2500 を含む最小の尺度は 2。
+[値を含む型の集合](docs/iso_types_ja.md)、構文上の候補、生成 CASE の宣言型は別々に検査する。
+任意の精度指定や小さい整数を含む全候補と生成 CASE の対応は未確定。
+[符号の回帰](test/sql/query_type_resolution.sql)は両 flag に報告のない EXISTS の 12 件と
+任意機能 GF01 の ABS の 120 件を分けた。演算結果に整数候補を再適用して
+`ABS(n.x+0)` が誤って 22003 になり、`ABS(n.u+0.0000)` の尺度が失われる問題を `006b826` で修正。
+動的な入力に直接 ABS を適用する際の値域検査は残した。
+[事前測定](.local-work/p0/p1-candidates104/README.md)と[配布物](.local-work/p0/p1-strings107/f2fb675/candidates104.log)を照合。
+各版 900 件で誤った範囲超過 240 件と尺度の相違 36 件を解消した。任意機能は必須の合格に算入しない。
+
+中間候補の[10 行の差分](.local-work/p0/p1-order105/006b826/bookworm/delta.json)も試験と根拠のみ。
+[入力指紋](.local-work/p0/p1-order105/006b826/fingerprints)と[証拠一覧](.local-work/p0/p1-order105/evidence.sha256)を保存し、
+[展開物と配布物](.local-work/p0/p1-order105/006b826/cleanup.json) 401.6 MiB と試験用のバイナリを削除した。
+過去ログの負例との比較では、型検査の行番号 3981→4043、10707→10769 について
+移動前後の検査式を照合した上で行番号を揃えた。状態と診断本文の照合は維持した。
+照合用の SQL コピーと、親の tree ID が残っていた補助スクリプトは Git の該当候補と照合して更新し、
+終了処理を初めからやり直した。
+
+### 次の調査　C12 の §4.17.3 D3～7
+
+[規格](.local-work/p0/p1-assignment108/spec.md)と[実装](.local-work/p0/p1-assignment108/code.md)から、
+既に所属する値の保持、NULL の受入れ、通常代入と格納代入の適用条件を分ける。
+[予備試験](.local-work/p0/p1-assignment108/README.md)では両版の配布物で異種 5 列の 360 件と、
+NULL の全 32 通りを含む 2,304 件を[照合](.local-work/p0/p1-assignment108/verify.log)した。
+PG18 の試験用ビルドでは SQL の受取型を与える前の宣言も調べた。次はこの検査を回帰に取り込み、
+NULL を許さない宣言が固定された後の受入れも調べる。予備試験は合格数に含めない。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-strings107/f2fb675/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-strings107/f2fb675/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-strings107/f2fb675/icu107.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-strings107/f2fb675/verify-aux.log)各版 207 本、
+[追加の数値試験](.local-work/p0/p1-strings107/f2fb675/scales.log)と[丸めの対照](.local-work/p0/p1-strings107/f2fb675/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-strings107/f2fb675/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,204 / 1,326 | 122 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,200 / 1,326 | 122 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-strings107/f2fb675/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,203、部分 122、未検証 0。追加対照は合格 1,199、部分 122、未検証 4。
+追加の 1 件は §23.1 D9。前回から合格と部分の件数は変わらない。
+
+[部分 122 件](.local-work/p0/p1-strings107/f2fb675/open.csv)。モデルは合格 303・部分 53、
+意味論は合格 1,194・部分 120。[807 方向](.local-work/p0/p1-strings107/f2fb675/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-strings107/f2fb675/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-strings107/f2fb675/audits.log)、
+[抽出した C コード](.local-work/p0/p1-strings107/f2fb675/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-strings107/f2fb675/storage.log)も通過した。
+[終了処理](.local-work/p0/p1-strings107/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 401.5 MiB を削除した。
+[削除記録](.local-work/p0/p1-strings107/f2fb675/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-strings107/storage71.sh)、[配布物](.local-work/p0/p1-strings107/supplement69.sh)、
+[補助監査](.local-work/p0/p1-strings107/audit69.sh)を実行する。
+
+- ソースアーカイブ `dfc1b1edc0148daa2d7d016380880d50486a052335a39d27f46f86e676b64cfc`
+- 実行入力 `fb85d939a5412d30dc5ba094ab183ed0ab17323d36566eca5c54f3af4d41dd1b`
+- 台帳入力 `de268ed2d54447de96791a35e8ffccd734825f16501ccf0460e9440a96ad8b85`
+- [証拠一覧](.local-work/p0/p1-strings107/evidence.sha256) `1d1a144b49130367bb67c83cd3516d818f0b311f7169cea143e13cc6b217e27a`
+
 <a id="p1-status102"></a>
 ## P1　要求の上限超過と実装定義クラス（2026-12-27 JST）
 
