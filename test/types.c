@@ -15199,3 +15199,107 @@ pg_gql_test_sort_scope(PG_FUNCTION_ARGS pg_attribute_unused())
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* §§5.3.2.6 and 16.3 SR 11–14. Inspect the child before and after
+ * projection. A correct EXISTS value alone cannot show that MATCH
+ * retained both names or that RETURN * left the fixed name alone. */
+PG_FUNCTION_INFO_V1(pg_gql_test_nested_yield);
+
+Datum
+pg_gql_test_nested_yield(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const GqlQuery *root;
+	const GqlQuery *outer;
+	const GqlQuery *child;
+	const GqlValueType *incoming;
+	const GqlValueType *row;
+	const GqlValueType *result;
+	const GqlValueType *a;
+	const GqlValueType *m;
+	GqlPatternSites pattern;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	root = fixed_result_query("child_records", source);
+	outer = first_exists_child(root);
+	child = predicate_exists_child(where_exists_term(outer->where));
+	check_linear_sites(child);
+	incoming = child->sites->linear.input.record;
+	VERIFY(list_length(incoming->fields) == 1 && gql_closed_field_type(incoming, "a"));
+	pattern = gql_pattern_sites(child, &child->sites->linear.input, child->npatterns, NULL);
+	VERIFY(list_length(pattern.inner->fields) == 2);
+	a = gql_closed_field_type(pattern.inner, "a");
+	m = gql_closed_field_type(pattern.inner, "m");
+	VERIFY(a && a->family == GQL_TYPED_NODE && !a->nullable);
+	VERIFY(m && m->family == GQL_TYPED_NODE && !m->nullable);
+	row = child->sites->return_row.record;
+	VERIFY(row && !gql_type_precedence(row, pattern.inner));
+	VERIFY(gql_returns_working_table(&child->sites->composite));
+	result = child->sites->composite.result->element;
+	VERIFY(list_length(result->fields) == 1 && gql_closed_field_type(result, "m"));
+	VERIFY(!gql_type_precedence(gql_closed_field_type(result, "m"), m));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §20.9 SR 6. Compare the operands in both sites with a separately
+ * planned projection and an independent expected type. Type precedence
+ * ignores the nullability of individual alternatives of a union. */
+static void
+check_set_operand_type(const GqlValueType *actual, const GqlValueType *expected)
+{
+	ListCell   *a;
+	ListCell   *b;
+
+	VERIFY(actual && expected && !gql_type_precedence(actual, expected));
+	VERIFY(list_length(actual->members) == list_length(expected->members));
+	forboth(a, actual->members, b, expected->members)
+		VERIFY(!gql_type_precedence(lfirst(a), lfirst(b)));
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_set_operands);
+
+Datum
+pg_gql_test_set_operands(PG_FUNCTION_ARGS)
+{
+	const char *prefix = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *arg = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	const char *call = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	const char *expected = text_to_cstring(PG_GETARG_TEXT_PP(3));
+	const GqlQuery *control;
+	const GqlQuery *q;
+	const GqlOrderKey *key;
+	const GqlExpr *item;
+	const GqlValueType *direct;
+	const GqlValueType *domain;
+	GqlReturnItemSites sites;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	control = fixed_result_query("ctx25", psprintf("%s RETURN %s AS v", prefix, arg));
+	direct = gql_closed_field_type(control->sites->composite.result->element, "v");
+	domain = test_scalar_property_domain(expected);
+	if (domain)
+		check_set_operand_type(direct, domain);
+	else
+	{
+		GqlNumericDescriptor descriptor;
+
+		VERIFY(direct && gql_numeric_descriptor(direct, &descriptor));
+		VERIFY(!strcmp(descriptor.preferred, expected) && descriptor.nullable);
+	}
+	q = fixed_result_query("ctx25", psprintf("%s ORDER BY %s RETURN %s AS v", prefix, call, call));
+	VERIFY(list_length(q->input_page.order_by) == 1 && list_length(q->projections) == 1);
+	key = linitial(q->input_page.order_by);
+	item = linitial(q->projections);
+	VERIFY(key->sites && gql_unit_child_input(&key->sites->key));
+	VERIFY(key->expr && gql_is_vertical_aggregate(key->expr) && key->expr->operand);
+	VERIFY(gql_is_vertical_aggregate(item) && item->operand);
+	VERIFY(key->expr->aggregate == item->aggregate && key->expr->distinct == item->distinct);
+	sites = gql_ungrouped_item(q->sites, item);
+	VERIFY(sites.operand == &q->sites->aggregate_row && gql_unit_child_input(sites.operand));
+	VERIFY(!gql_type_precedence(sites.operand->record, key->sites->key.record));
+	check_set_operand_type(gql_projection_site_type(key->expr->operand, key->sites->key.record, false), direct);
+	check_set_operand_type(gql_projection_site_type(item->operand, sites.operand->record, false), direct);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}

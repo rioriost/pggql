@@ -1932,7 +1932,18 @@ class InventoryTests(unittest.TestCase):
         for key in ("5.3.2.6:D1", "5.3.2.6:D2"):
             self.assertIn("query_semantics/implicit_syntax", rules[key].tests.split())
             self.assertIn("query_semantics/implicit_names", rules[key].tests.split())
-        self.assertEqual(rules["5.3.2.6:D1"].verdict, "partial")
+        for key in ("4.15.4:D16", "4.15.4:D24"):
+            self.assertIn("query_minimum/correlated_probe_sites", rules[key].tests.split(), key)
+            self.assertIn("query_minimum/join_bags", rules[key].tests.split(), key)
+        for key in ("4.15.4:D16", "5.3.2.6:D1"):
+            self.assertIn("query_minimum/nested_record_inputs", rules[key].tests.split(), key)
+        self.assertIn("query_binding_tables/distinct_whole_rows", rules["4.15.4:D23"].tests.split())
+        self.assertIn("query_binding_column_order/fixed_row_membership", rules["4.15.4:D24"].tests.split())
+        self.assertIn("query_minimum/set_operand_types", rules["20.9:SR6"].tests.split())
+        self.assertEqual(rules["5.3.2.6:D1"].verdict, "pass")
+        for probe in ("query_semantics/anonymous_patterns", "query_minimum/pattern_sites",
+                      "query_binding_tables/aggregate_derivation", "query_minimum/set_operand_types"):
+            self.assertIn(probe, rules["5.3.2.6:D1"].tests.split())
         self.assertEqual(rules["5.3.2.6:D2"].verdict, "pass")
         self.assertIn("query_semantics/implicit_endpoints", rules["5.3.2.6:D2"].tests.split())
         self.assertEqual(rules["20.7:SR2"].verdict, "pass")

@@ -369,15 +369,24 @@ SELECT 'child RETURN heading checked';
 
 CREATE FUNCTION pg_temp.check_fixed_row_membership(text,text,bigint) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_fixed_row_membership' LANGUAGE C STRICT;
+CREATE FUNCTION pg_temp.fixed_match_packing(text,text) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_fixed_match_packing' LANGUAGE C STRICT;
 
--- §4.13.3 D2. One closed heading admits the dynamic property types
+-- §§4.13.3 D2 and 4.15.4 D24. One closed heading admits the dynamic property types
 -- and the nullable conditional reference of every fixed MATCH result.
+-- The GA04 diagnostics make these optional-feature controls.
 DO $fixed_row_membership$
 DECLARE
     populated constant text := $gql$MATCH (a:N)-[e:E]->(b:N)
         RETURN e.payload AS data_value,b AS dst_node,e AS link_edge,
             CASE WHEN a=b THEN a END AS loop_node,a AS src_node$gql$;
     empty_result text := replace(populated,'[e:E]','[e:Absent]');
+    width int;
+    copies int;
+    path text;
+    pad text;
+    empty_input boolean;
+    q text;
 BEGIN
     PERFORM gql.request('CREATE GRAPH fixed_row_member ANY');
     PERFORM gql.request('SESSION SET GRAPH fixed_row_member');
@@ -387,6 +396,8 @@ BEGIN
                  ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(empty_result)
                  ORDER BY character_position,feature_id)=ARRAY['GA04@1'];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(populated,'fixed_row_member'))=ARRAY['GA04@1'];
+    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(empty_result,'fixed_row_member'))=ARRAY['GA04@1'];
     ASSERT pg_temp.check_fixed_row_membership('fixed_row_member',populated,4);
     ASSERT pg_temp.check_fixed_row_membership('fixed_row_member',empty_result,0);
     ASSERT (SELECT count(*)=4 AND count(DISTINCT (link_edge).id)=4 AND count(loop_node)=1
@@ -397,6 +408,46 @@ BEGIN
         AND count(*) FILTER (WHERE data_value IS NULL)=2
         FROM gql.request(populated) r(data_value gql.property_scalar,dst_node gql.typed_node_value,
             link_edge gql.typed_edge_value,loop_node gql.typed_node_value,src_node gql.typed_node_value));
+
+    -- Four slots precede the padding. The single loop contributes
+    -- exactly one walk, independent of direction and witness count.
+    PERFORM gql.request('INSERT (o:One)-[:Pad]->(o),(:Dup),(:Dup)');
+    FOR width,copies,path,empty_input IN
+        SELECT * FROM (VALUES (128),(129)) w(i) CROSS JOIN (VALUES (1),(2)) d(i)
+        CROSS JOIN (VALUES ('(a:N)-[e:E]->(b:N)'),('(b:N)<-[e:E]-(a:N)')) p(pattern)
+        CROSS JOIN (VALUES (false),(true)) x(missing)
+    LOOP
+        pad := CASE copies WHEN 1 THEN ',(:One)' ELSE ',(:Dup)' END ||
+               CASE width WHEN 128 THEN ',(:One),(:One)'||repeat('-[:Pad]->()',61)
+                          ELSE ',(:One)'||repeat('-[:Pad]->()',62) END;
+        q := replace(populated,'(a:N)-[e:E]->(b:N)',path||pad);
+        IF empty_input THEN q := replace(q,'[e:E]','[e:Absent]'); END IF;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=ARRAY['GA04@1'],q;
+        ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'fixed_row_member'))=ARRAY['GA04@1'],q;
+        ASSERT pg_temp.fixed_match_packing('fixed_row_member',q)=(width=129),q;
+        ASSERT pg_temp.check_fixed_row_membership('fixed_row_member',q,
+            CASE WHEN empty_input THEN 0 ELSE 4*copies END),q;
+        ASSERT NOT EXISTS (
+            WITH expected AS (
+                SELECT gql.property_scalar_send(gql.get_property_scalar(properties,'payload')),
+                       target,id,gql.property_map_send(properties),
+                       CASE WHEN source OPERATOR(gql.=) target THEN source END,source,true
+                FROM fixed_row_member.edges CROSS JOIN generate_series(1,copies)
+                WHERE label='E' AND directed AND NOT empty_input
+            ), actual AS (
+                SELECT gql.property_scalar_send(data_value),(dst_node).id,(link_edge).id,
+                       gql.property_map_send((link_edge).properties),(loop_node).id,(src_node).id,
+                       ((src_node).graph='fixed_row_member' AND (dst_node).graph='fixed_row_member'
+                        AND (link_edge).graph='fixed_row_member' AND (link_edge).label='E' AND (link_edge).directed
+                        AND (src_node).labels=ARRAY['N'] AND (dst_node).labels=ARRAY['N']
+                        AND (loop_node IS NOT DISTINCT FROM NULL OR
+                             ((loop_node).graph='fixed_row_member' AND (loop_node).labels=ARRAY['N']))) IS TRUE
+                FROM gql.request(q) r(data_value gql.property_scalar,dst_node gql.typed_node_value,
+                    link_edge gql.typed_edge_value,loop_node gql.typed_node_value,src_node gql.typed_node_value)
+            )
+            (TABLE actual EXCEPT ALL TABLE expected) UNION ALL (TABLE expected EXCEPT ALL TABLE actual)
+        ),q;
+    END LOOP;
     PERFORM gql.request('DROP GRAPH fixed_row_member SESSION CLOSE');
 END $fixed_row_membership$;
 SELECT 'fixed RETURN row membership checked';

@@ -6880,6 +6880,50 @@ BEGIN
     END LOOP;
 END $aggregate_contexts$;
 
+-- §20.9 SR 6. The type of the argument is independent of the type
+-- returned by the set function. Named root MATCH and explicit CAST
+-- are controls. Check both components of the arithmetic union and
+-- all five alternatives of the mixed property and decimal union.
+CREATE FUNCTION pg_temp.check_set_operands(text,text,text,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_set_operands' LANGUAGE C STRICT;
+DO $set_operand_types$
+DECLARE
+    fixture record;
+    prefix text;
+    fn text;
+    quantifier text;
+    reduction text;
+    q text;
+BEGIN
+    FOR fixture IN SELECT * FROM (VALUES
+        ('1/3','DECIMAL(132072,1000)',false),
+        ('NULLIF(1,1)','DECIMAL(131072,0)',false),
+        ('CAST(n.v AS INT)','INT32',false),
+        ('-CAST((n.v) AS INT64)','INT64',false),
+        ('ABS(CAST(n.v AS INT64))','INT64',false),
+        ('+n.v','DECIMAL(147455,16383) | FLOAT64',true),
+        ('n.v+1','DECIMAL(147455,16383) | FLOAT64',true),
+        ('CASE WHEN TRUE THEN n.v ELSE 1 END','IV011 | DECIMAL(131072,0)',true),
+        ('COALESCE(n.v,1)','IV011 | DECIMAL(131072,0)',true)
+    ) t(arg,expected,dynamic) LOOP
+        FOREACH prefix IN ARRAY ARRAY['MATCH (n:N)','MATCH (n:Missing)','MATCH (:N)','MATCH (:Missing)'] LOOP
+            CONTINUE WHEN strpos(fixture.arg,'n.v')>0 AND strpos(prefix,'(n:')=0;
+            FOREACH fn IN ARRAY ARRAY['COUNT','MIN','MAX','SUM','AVG'] LOOP
+                CONTINUE WHEN fixture.dynamic AND fn IN ('SUM','AVG');
+                FOREACH quantifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                    reduction := fn||'('||quantifier||fixture.arg||')';
+                    IF strpos(prefix,'(:')>0 THEN
+                        q := prefix||' ORDER BY '||reduction||' RETURN '||reduction||' AS v';
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    END IF;
+                    ASSERT pg_temp.check_set_operands(prefix,fixture.arg,reduction,fixture.expected),
+                        prefix||' '||reduction;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $set_operand_types$;
+
 -- §16.7 SR12 and §16.4 GR7–9. Form the fixed candidate before
 -- testing element conditions. pggql short-circuits a false conjunct
 -- in written order and requires TRUE before testing the graph WHERE.
@@ -7025,13 +7069,17 @@ END $wrapped_count_signs$;
 
 -- §§4.8.2, 14.11 and 19.4. Each written child takes the current
 -- amended record and a unit table, even when its plan is shared.
+CREATE FUNCTION pg_temp.fixed_match_packing(text,text) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_fixed_match_packing' LANGUAGE C STRICT;
 BEGIN;
 CREATE FUNCTION pg_temp.scalar_probe_sites(text,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_scalar_probe_sites' LANGUAGE C STRICT;
 DO $correlated_probe_sites$
 DECLARE
-    root constant text := 'MATCH (n:Caller) OPTIONAL MATCH (n)-[e:Chosen]->(o:Leaf) MATCH (:Replica) ';
+    width int;
     depth int;
+    route record;
+    root text;
     pad text;
     missing boolean;
     nested boolean;
@@ -7041,8 +7089,8 @@ DECLARE
     detail text;
 BEGIN
     PERFORM gql.request('CREATE GRAPH cx {
-        (caller:Caller {word STRING,enabled BOOL}),(leaf:Leaf {word STRING}),(:Replica),
-        (:Candidate {word STRING}),(:Witness {word STRING}),
+        (caller:Caller {word STRING,enabled BOOL}),(leaf:Leaf {word STRING}),(:Replica),(:EmptyReplica),
+        (:Candidate {word STRING}),(:Witness {word STRING}),(:EmptyWitness {word STRING}),
         (caller)-[:Chosen {enabled BOOL}]->(leaf)
     }');
     PERFORM gql.request('SESSION SET GRAPH cx');
@@ -7052,43 +7100,67 @@ BEGIN
        (:Caller {word:''yes'',enabled:FALSE})');
     PERFORM gql.request('INSERT (:Candidate {word:''yes''}),(:Candidate {word:''no''}),(:Witness {word:''yes''})');
     PERFORM gql.request('INSERT (:Replica),(:Replica)');
-    FOREACH depth IN ARRAY ARRAY[0,520] LOOP
-        pad := repeat('NULLIF(EXISTS { RETURN COUNT(*) AS ok }, TRUE),',depth);
-        q := root || 'RETURN COALESCE('||pad||
-            'EXISTS { MATCH (:Witness) WHERE 1/(CASE WHEN e IS NULL THEN 0 ELSE 1 END)>0 RETURN TRUE AS t },FALSE) AS hit';
-        BEGIN
-            PERFORM FROM gql.request(q) t(hit boolean);
-            RAISE EXCEPTION 'missed error in a reached child';
-        EXCEPTION WHEN division_by_zero THEN
-            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
-            ASSERT detail='Status: error: data exception - division by zero';
-        END;
-        FOREACH nested IN ARRAY ARRAY[false,true] LOOP
-            FOREACH missing IN ARRAY ARRAY[false,true] LOOP
-                body := 'MATCH (w:Witness) WHERE ' ||
-                    CASE WHEN nested THEN 'w.word=c.word AND c.word=n.word' ELSE 'w.word=n.word' END ||
-                    ' AND n.enabled IS TRUE AND ' ||
-                    CASE WHEN missing THEN 'o IS NULL AND e IS NULL' ELSE 'o.word=''kept'' AND e.enabled IS TRUE' END ||
-                    ' RETURN TRUE AS t';
-                IF nested THEN
-                    body := 'MATCH (c:Candidate) WHERE EXISTS { '||body||' } RETURN TRUE AS t';
+    -- §§4.15.4 D16, D24. Each anonymous Witness adds one physical
+    -- slot but changes neither the three caller fields nor their bag.
+    FOREACH width IN ARRAY ARRAY[5,129] LOOP
+        FOREACH depth IN ARRAY ARRAY[0,520] LOOP
+            pad := repeat('NULLIF(EXISTS { RETURN COUNT(*) AS ok }, TRUE),',depth);
+            FOR route IN SELECT * FROM (VALUES
+                ('Replica','Witness'),('EmptyReplica','Witness'),('Replica','EmptyWitness')
+            ) r(replica,witness) LOOP
+                root := 'MATCH (n:Caller) OPTIONAL MATCH (n)-[e:Chosen]->(o:Leaf) MATCH (:'||
+                        route.replica||')'||repeat(',(:Witness)',width-5)||' ';
+                IF route.witness='Witness' THEN
+                    q := root||'RETURN COALESCE('||pad||
+                        'EXISTS { MATCH (:Witness) WHERE 1/(CASE WHEN e IS NULL THEN 0 ELSE 1 END)>0 RETURN TRUE AS t },FALSE) AS hit';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'cx')),q;
+                    ASSERT pg_temp.fixed_match_packing('cx',q)=(width=129),q;
+                    IF route.replica='EmptyReplica' THEN
+                        ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(hit boolean)),q;
+                    ELSE
+                        BEGIN
+                            PERFORM FROM gql.request(q) t(hit boolean);
+                            RAISE EXCEPTION 'missed error in a reached child';
+                        EXCEPTION WHEN division_by_zero THEN
+                            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                            ASSERT detail='Status: error: data exception - division by zero',q;
+                        END;
+                    END IF;
                 END IF;
-                probe := 'EXISTS { '||body||' }';
-                q := root||'RETURN COALESCE('||pad||'NULLIF('||probe||',FALSE),'||probe||') AS hit,
-                    n.word=''yes'' AS y,n.enabled IS TRUE AS en,o IS NULL AS absent,
-                    EXISTS { MATCH (:Witness) WHERE e IS NULL RETURN TRUE AS t } AS again';
-                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'cx')),q;
-                ASSERT pg_temp.scalar_probe_sites(q,depth>0),q;
-                ASSERT NOT EXISTS (
-                    WITH expected AS (
-                        SELECT y AND en AND (absent=missing) AS hit,y,en,absent,absent AS again
-                        FROM (VALUES (true,true,false),(true,true,true),(false,true,true),(true,false,true))
-                            AS cases(y,en,absent) CROSS JOIN generate_series(1,2)
-                    ), actual AS (
-                        SELECT * FROM gql.request(q) t(hit boolean,y boolean,en boolean,absent boolean,again boolean)
-                    )
-                    (TABLE actual EXCEPT ALL TABLE expected) UNION ALL (TABLE expected EXCEPT ALL TABLE actual)
-                ),q;
+                FOREACH nested IN ARRAY ARRAY[false,true] LOOP
+                    FOREACH missing IN ARRAY ARRAY[false,true] LOOP
+                        body := 'MATCH (w:'||route.witness||') WHERE '||
+                            CASE WHEN nested THEN 'w.word=c.word AND c.word=n.word' ELSE 'w.word=n.word' END||
+                            ' AND n.enabled IS TRUE AND '||
+                            CASE WHEN missing THEN 'o IS NULL AND e IS NULL' ELSE 'o.word=''kept'' AND e.enabled IS TRUE' END||
+                            ' RETURN TRUE AS t';
+                        IF nested THEN
+                            body := 'MATCH (c:Candidate) WHERE EXISTS { '||body||' } RETURN TRUE AS t';
+                        END IF;
+                        probe := 'EXISTS { '||body||' }';
+                        q := root||'RETURN COALESCE('||pad||'NULLIF('||probe||',FALSE),'||probe||') AS hit,
+                            n.word=''yes'' AS y,n.enabled IS TRUE AS en,o IS NULL AS absent,
+                            EXISTS { MATCH (:Witness) WHERE e IS NULL RETURN TRUE AS t } AS again,
+                            o.word=''kept'' AS kept,e.enabled=TRUE AS edge_ok';
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'cx')),q;
+                        ASSERT pg_temp.fixed_match_packing('cx',q)=(width=129),q;
+                        ASSERT pg_temp.scalar_probe_sites(q,depth>0),q;
+                        ASSERT NOT EXISTS (
+                            WITH expected AS (
+                                SELECT route.witness='Witness' AND y AND en AND (absent=missing) AS hit,
+                                       y,en,absent,absent AS again,CASE WHEN NOT absent THEN TRUE END AS kept,
+                                       CASE WHEN NOT absent THEN TRUE END AS edge_ok
+                                FROM (VALUES (true,true,false),(true,true,true),(false,true,true),(true,false,true))
+                                    AS cases(y,en,absent) CROSS JOIN generate_series(1,2)
+                                WHERE route.replica='Replica'
+                            ), actual AS (
+                                SELECT * FROM gql.request(q) t(hit boolean,y boolean,en boolean,absent boolean,
+                                                               again boolean,kept boolean,edge_ok boolean)
+                            )
+                            (TABLE actual EXCEPT ALL TABLE expected) UNION ALL (TABLE expected EXCEPT ALL TABLE actual)
+                        ),q;
+                    END LOOP;
+                END LOOP;
             END LOOP;
         END LOOP;
     END LOOP;
@@ -7318,8 +7390,6 @@ END $child_occurrences$;
 -- §§20.7 SR 1 and 4.9.2. The effective CASE and abbreviated forms
 -- agree on row results and primary status. Secondary warning counts
 -- show the two written uses of the selected CASE operand.
-CREATE FUNCTION pg_temp.fixed_match_packing(text,text) RETURNS boolean
-AS '$libdir/pg_gql', 'pg_gql_test_fixed_match_packing' LANGUAGE C STRICT;
 SET client_min_messages = notice;
 \echo abbreviation and CASE completion on unit fixed packed and empty inputs
 DO $case_abbreviation_occurrences$
@@ -14327,6 +14397,76 @@ BEGIN
     END LOOP;
     PERFORM gql.request('SESSION RESET GRAPH');
 END $join_fixed_fields$;
+
+-- §§4.15.4 D16, 5.3.2.6 D1. Keep the incoming names distinct from
+-- those added by a child. An explicit YIELD is a GQ19 control only.
+CREATE FUNCTION pg_temp.check_nested_yield(text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_nested_yield' LANGUAGE C STRICT;
+DO $nested_record_inputs$
+DECLARE
+    seed text;
+    edge record;
+    policy text;
+    condition text;
+    field text;
+    names text;
+    q text;
+    hit boolean;
+    flags text[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH child_records ANY');
+    PERFORM gql.request('SESSION SET GRAPH child_records');
+    PERFORM gql.request('INSERT (a:A {p:TRUE})-[:L {p:TRUE}]->(b:B {p:FALSE}),(:D),(:D)');
+    FOREACH seed IN ARRAY ARRAY['A','Missing'] LOOP
+        FOR edge IN VALUES ('(a)-[e:L]->(b)',true),('(b)<-[e:L]-(a)',true),('(a)<-[e:L]-(b)',false) LOOP
+            -- The two duplicate witnesses must not obscure a wrong
+            -- endpoint or a missing edge in the aggregate operand.
+            FOREACH field IN ARRAY ARRAY['','a','b','e'] LOOP
+                condition := 'a.p IS TRUE AND b.p IS FALSE AND e.p IS TRUE';
+                IF field<>'' THEN
+                    condition := replace(condition,field||'.p IS ',field||'.p IS NOT ');
+                END IF;
+                q := 'RETURN EXISTS { (a:'||seed||')-[e:L]->(b:B) WHERE a IS NOT NULL AND b IS NOT NULL
+                    AND e IS NOT NULL AND EXISTS { MATCH '||edge.column1||',(:D)
+                    RETURN COUNT(1/CASE WHEN '||condition||' THEN 1 ELSE 0 END) AS proof } } AS hit';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'child_records')),q;
+                BEGIN
+                    SELECT * INTO STRICT hit FROM gql.request(q) t(hit boolean);
+                    ASSERT hit IS NOT DISTINCT FROM (seed='A' AND edge.column2 AND field=''),q;
+                    ASSERT seed='Missing' OR NOT edge.column2 OR field='',q;
+                EXCEPTION WHEN division_by_zero THEN
+                    ASSERT seed='A' AND edge.column2 AND field<>'',q;
+                END;
+            END LOOP;
+        END LOOP;
+        FOREACH policy IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+            FOREACH names IN ARRAY ARRAY['','YIELD a,m'] LOOP
+                FOREACH field IN ARRAY ARRAY['m','m AS m','*'] LOOP
+                    q := 'RETURN EXISTS { (a:'||seed||') WHERE a IS NOT NULL AND EXISTS {
+                        MATCH (a:A),(m:B) '||names||' RETURN '||policy||field||' } } AS hit';
+                    flags := CASE WHEN names='' THEN ARRAY[]::text[] ELSE ARRAY['GQ19@'||strpos(q,'YIELD')] END;
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q))=flags,q;
+                    ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'child_records'))=flags,q;
+                    SELECT * INTO STRICT hit FROM gql.request(q) t(hit boolean);
+                    ASSERT pg_temp.check_nested_yield(q),q;
+                    ASSERT hit IS NOT DISTINCT FROM (seed='A'),q;
+                END LOOP;
+            END LOOP;
+            FOREACH field IN ARRAY ARRAY['a','a AS a'] LOOP
+                q := 'RETURN EXISTS { (a:'||seed||') WHERE a IS NOT NULL AND EXISTS {
+                    MATCH (a:A) RETURN '||policy||field||' } } AS hit';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'child_records')),q;
+                BEGIN
+                    PERFORM FROM gql.request(q) t(hit boolean);
+                    RAISE EXCEPTION 'missed a fixed name conflict in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    ASSERT SQLERRM='GQL RETURN name "a" conflicts with a fixed outer binding',q;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET GRAPH');
+END $nested_record_inputs$;
 ROLLBACK;
 
 -- §4.3.6 D20/D24: equal complete headings at the join under test.
