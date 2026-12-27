@@ -1447,6 +1447,19 @@ BEGIN
         (CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } THEN n.i ELSE n.s END)+1=8
         ELSE TRUE END AS v') t(v boolean));
 END $strict_occurrences$;
+-- §4.14.4.3 L1.2. Identical text still occupies two positions.
+-- Each reached COUNT(NULL) emits one warning, regardless of the cast.
+\echo repeated operands in open, mixed and explicitly typed products
+DO $dynamic_repeated$
+DECLARE
+    arg text := '(CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } THEN n.i ELSE n.s END)';
+    typed text := '(CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } THEN CAST(n.i AS INT) ELSE 0 END)';
+    product text;
+BEGIN
+    FOREACH product IN ARRAY ARRAY[arg||'*'||arg,arg||'*'||typed,typed||'*'||typed] LOOP
+        ASSERT (SELECT v FROM gql.request('MATCH (n:X) RETURN '||product||'=49 AS v') t(v boolean)),product;
+    END LOOP;
+END $dynamic_repeated$;
 \echo two dynamic operands in each of two layouts
 DO $strict_wide_occurrences$
 DECLARE

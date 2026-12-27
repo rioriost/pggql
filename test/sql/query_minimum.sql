@@ -3613,6 +3613,45 @@ BEGIN
     END LOOP;
 END $shared_distinct_headings$;
 ROLLBACK;
+
+-- §§4.14.4.2–3, 21.3 SR 22–23. An EXISTS run shares its decision,
+-- but the dynamic operands belong to each written RETURN. Compare
+-- both headings with unshared controls, including the unreached arm.
+BEGIN;
+DO $dynamic_scope$
+DECLARE
+    src record;
+    form record;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    PERFORM gql.request('INSERT (:Dyn72 {i:7,b:TRUE,s:''ant''})-[:Link72 {i:3,b:FALSE,s:''bee''}]->(:End72)');
+    FOR src IN SELECT * FROM (VALUES
+        ('MATCH (n:Dyn72) ',1),('MATCH ()-[n:Link72]->() ',1),
+        ('OPTIONAL MATCH (n:Missing) ',1),('MATCH (n:Missing) ',0)
+    ) AS input(prefix,nrows) LOOP
+        FOR form IN SELECT * FROM (VALUES
+            ('n.i+n.i AS p1','n.i+CAST(n.i AS INT) AS ready'),
+            ('n.i*CAST(n.i AS INT) AS ready','CAST(n.i AS INT)*CAST(n.i AS INT) AS p1'),
+            ('n.b IS TRUE AS numeric_guard','CAST(n.b AS BOOL) IS NOT FALSE AS numeric_primaries'),
+            ('n.s IS NORMALIZED AS ready','CAST(n.s AS STRING) IS NORMALIZED AS p1'),
+            ('(n.i+n.i)*(n.i+n.i) AS p1','CASE WHEN n.b THEN ABS(n.i) ELSE n.i-2 END AS ready'),
+            ('n.s||n.s AS ready','CHAR_LENGTH(n.s) AS p1'),
+            ('DISTINCT n.i*n.i AS p1, n.b IS TRUE AS ready ORDER BY p1 DESC,p1,ready',
+             'DISTINCT n.i+CAST(n.i AS INT) AS ready, n.s IS NORMALIZED AS p1 ORDER BY p1,ready DESC,ready')
+        ) AS items(first_items,second_items) LOOP
+            arms := format('WHEN EXISTS { RETURN %s } THEN FALSE WHEN EXISTS { RETURN %s } THEN TRUE ',
+                           form.first_items,form.second_items);
+            control := src.prefix || 'RETURN CASE ' || arms || 'ELSE TRUE END AS v';
+            q := src.prefix || 'RETURN CASE ' || repeat(arms,90) || 'ELSE TRUE END AS v';
+            ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,false),control;
+            ASSERT (SELECT count(*)=src.nrows AND count(*) FILTER (WHERE v IS FALSE)=count(*)
+                    FROM gql.request(q) t(v boolean)),control;
+        END LOOP;
+    END LOOP;
+END $dynamic_scope$;
+ROLLBACK;
 DROP FUNCTION pg_temp.check_shared_exists_return_sites(text,text,integer,boolean,boolean,gql.parameter[],integer);
 
 -- §§4.8.1 and 20.11 SR 3 b). Each shared raw property projection

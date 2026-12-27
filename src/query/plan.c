@@ -46952,8 +46952,10 @@ bind_exists_unit_reference(const GqlExpr *value, const GqlValueType *record, Gql
 	return true;
 }
 
-/* Check every leaf before resolving a choice or comparison on
- * the unit row. A simple CASE supplies its own selector. */
+/* Check every leaf before resolving a unit projection. A simple
+ * CASE supplies its own selector. For §4.14.4.2–3 walk the written
+ * operands, including repeated references and explicit casts. Only
+ * their outer bindings are shared, never the local type tests. */
 static bool
 bind_exists_unit_scalar(const GqlScalarExpr *expr, const GqlValueType *record,
 						GqlBindings *scope, bool *found)
@@ -46961,6 +46963,9 @@ bind_exists_unit_scalar(const GqlScalarExpr *expr, const GqlValueType *record,
 	check_stack_depth();
 	for (; expr; expr = gql_scalar_tail(expr))
 	{
+		Oid			left_type;
+		Oid			right_type;
+
 		if (!exists_heading_input(expr))
 			return false;
 		switch (expr->kind)
@@ -46971,18 +46976,23 @@ bind_exists_unit_scalar(const GqlScalarExpr *expr, const GqlValueType *record,
 			case GQL_SCALAR_CASE_OPERAND:
 				return true;
 			case GQL_SCALAR_IS_TEST:
-				if (expr->comparison != GQL_COMPARE_IS_NULL && expr->comparison != GQL_COMPARE_IS_NOT_NULL)
+				if (expr->comparison != GQL_COMPARE_IS_NULL && expr->comparison != GQL_COMPARE_IS_NOT_NULL &&
+					!gql_is_truth_test(expr->comparison))
+					return false;
+				break;
+			case GQL_SCALAR_CAST:
+				if (!supported_numeric_type(expr->type) && expr->type != BOOLOID && expr->type != TEXTOID)
 					return false;
 				break;
 			case GQL_SCALAR_NULLIF:
 			case GQL_SCALAR_COMPARE:
-			case GQL_SCALAR_OR:
-			case GQL_SCALAR_AND:
-			case GQL_SCALAR_NOT:
-			case GQL_SCALAR_XOR:
 				break;
 			default:
-				if (!is_choice(expr))
+				/* Use the same operand requirements as dynamic resolution.
+				 * Leave byte strings and non-scalar inputs to their own paths. */
+				if (!is_choice(expr) &&
+					(!scalar_operand_families(expr, &left_type, &right_type) ||
+					 left_type == BYTEAOID || right_type == BYTEAOID || expr->byte_string_trim))
 					return exists_heading_projection(expr);
 				break;
 		}

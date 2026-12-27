@@ -2,6 +2,13 @@
 \set ECHO none
 one reached dynamic operand
 WARNING:  01G11
+repeated operands in open, mixed and explicitly typed products
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
+WARNING:  01G11
 two dynamic operands in each of two layouts
 WARNING:  01G11
 WARNING:  01G11
