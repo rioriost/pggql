@@ -1,3 +1,87 @@
+<a id="p1-root174"></a>
+## P1　独立した算術式と文字数の入力（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `96c5cc8` から継続した。ローカル main は `470e17a`。
+検証候補 `6a565b049925daaea6e78492202b7a854c2a4db7`（tree `115420a0b34a8b9215d0b9c80907706f5e26ff12`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-root174/6a565b0/open.csv)を参照。
+
+### §20.21 SR1～3、§20.9 SR6・SR8(c)、§21.2 SR67、§20.24 SR1、§4.17.4.3 L1.1・L1.2
+
+[プランナ](src/query/plan.c)で単位 MIN・MAX の参照を解決した後に、独立した算術式の入力を検査する。
+射影の既定型はオペランドの宣言を決めない。無型の極値だけでは数値型を決められず、
+ID085 の BOOL で算術を行えない。`-MIN(NULL)` と `MAX(NULL)/NULL` は整列キーや空入力でも 42000。
+数値の相手がある加算、型付き NULL と COUNT を区別した。
+
+CHAR_LENGTH の引数に文字列関数や文字列の単位極値を挟んだ場合も、
+成功時の文字数に値があるかを調べ、外側の LEFT・RIGHT の宣言に反映する。
+内側の長さや連結の最後の項が NULL になる場合と区別する。長さが実際に NULL の場合に
+§20.24 SR1 の宣言と GR1(c) の実行値をどう整合させるかは未確定。
+
+[回帰](test/sql/query_minimum.sql)と[配布用両版](.local-work/p0/p1-root174/6a565b0/roots174.log)で
+算術 200 件（型違反 100、成功 100）、文字列 162 件、入力の STRING と文字数の INT32 の宣言 42 件を検査。
+計 404 件に従来の 48 件を含む。[対照](.local-work/p0/p1-roots173/README.md)は重複・任意機能を含み、
+[台帳の差分](.local-work/p0/p1-root174/6a565b0/bookworm/delta.json)は 9 規則の試験と根拠のみ。
+[整数 CAST](.local-work/p0/p1-root174/6a565b0/integer-casts.log)の各版 392 件と直接式・NEXT の 120 組も再検証した。
+§4.16.5.1 D8 は合格、D9 と §20.21 SR2 は部分判定のまま。
+
+### 次の判定　比較両辺の無型算術と符号付き極値
+
+[6a565b0 の配布用両版との比較](.local-work/p0/p1-comparison175/README.md)では、
+`-MIN(NULL)=NULL` と `-NULL=MAX(NULL)` が無診断で成功した。§19.3、§20.9 SR8(c)、
+§20.21 SR2～3 と §21.2 SR67 に照らし、比較両辺に具体型がなく算術を含む場合は
+42000 とする案を検証した。6 演算子の左右両方向で 3,168 件中 1,440 件が新たに拒否された。
+`NULL=MIN(NULL)` と数値の比較相手は区別する。極値を囲む数値用の括弧は §20.1 SR7 を別に確認する。
+
+[宣言の計測](.local-work/p0/p1-operand176/README.md)と[単項符号の試作](.local-work/p0/p1-signed177/README.md)で
+840 件中 28 件の引数、極値、符号付きの式に比較相手の数値型が付いた。二項算術の 84 件は
+外側が数値でも引数は NULL 型、極値は ANY のまま。結果型からの逆算は保留する。
+[組合せの差分と回帰案](.local-work/p0/p1-peers178/README.md)で旧成功対照を拒否側に移し、
+両版で query_minimum の全出力を確認した。これらの試作は Git 未反映で、4 構成の合格に含めない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-root174/6a565b0/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-root174/6a565b0/icu174.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-root174/6a565b0/verify-aux.log)各版 246 本、
+[追加の数値試験](.local-work/p0/p1-root174/6a565b0/scales.log)と[丸めの対照](.local-work/p0/p1-root174/6a565b0/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-root174/6a565b0/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,210 / 1,326 | 116 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,206 / 1,326 | 116 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-root174/6a565b0/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,209、部分 116、未検証 0。追加対照は合格 1,205、部分 116、未検証 4。
+追加の 1 件は §23.1 D9。今回、判定の変更はない。
+
+[部分 116 件](.local-work/p0/p1-root174/6a565b0/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,200・部分 114。[807 方向](.local-work/p0/p1-root174/6a565b0/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-root174/6a565b0/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-root174/6a565b0/audits.log)、
+[抽出した C コード](.local-work/p0/p1-root174/6a565b0/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-root174/6a565b0/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-root174/6a565b0/type174.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-root174/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 403.2 MiB を削除した。
+[削除記録](.local-work/p0/p1-root174/6a565b0/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+試作の中間生成物 235.0 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-root174/storage71.sh)、[配布物](.local-work/p0/p1-root174/supplement69.sh)、
+[型比較](.local-work/p0/p1-root174/type119.sh)、[libpq](.local-work/p0/p1-root174/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-root174/client133.sh)、[単位 AVG](.local-work/p0/p1-root174/client135.sh)、[広い尺度](.local-work/p0/p1-root174/client139.sh)、[集約の中間値](.local-work/p0/p1-root174/client140.sh)、[極値と BOOL](.local-work/p0/p1-root174/client144.sh)、[論理式と診断](.local-work/p0/p1-root174/client147.sh)、[積と比較位置](.local-work/p0/p1-root174/client151.sh)、[単位極値](.local-work/p0/p1-root174/client154.sh)、[投影と変換](.local-work/p0/p1-root174/client157.sh)、[グループ集約](.local-work/p0/p1-root174/client159.sh)、[極値と比較相手](.local-work/p0/p1-root174/client164.sh)、[長さと単位極値](.local-work/p0/p1-root174/client169.sh)、[独立した算術式](.local-work/p0/p1-root174/client174.sh)、[補助監査](.local-work/p0/p1-root174/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `983ce8e904f48d74da03932f8318d23f130535fd4b07e03ec58d844540ae37e4`
+- ソースアーカイブ `591b9c1d96bbac522234bacb2b35b070023df21409764a2384d3adb14fb8e1e4`
+- 実行入力 `e3fc2c101292b8718e5d8dcc183ff1a8017ec3bf4df0683ffddb2f59a66c6220`
+- 台帳入力 `158ca86affceb94b10cb59a04f7676c3e6c20e9e919794ff04846e9b6d8baee8`
+- [証拠一覧](.local-work/p0/p1-root174/evidence.sha256) `4868656035b4951ed4aa2f5a865ba350df137a2c241a90159576595566f9571f`
+
 <a id="p1-length169"></a>
 ## P1　LEFT・RIGHT の長さと単位極値（2026-12-28 JST）
 
