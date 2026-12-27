@@ -1685,6 +1685,8 @@ class InventoryTests(unittest.TestCase):
             for case in ("numeric_names", "projected_extrema"):
                 self.assertIn(f"query_minimum/{case}", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
+        for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.9:SR8", "20.21:SR2"):
+            self.assertIn("query_minimum/projected_integer_casts", rules[key].tests.split(), key)
         self.assertIn("query_minimum/unit_ranges", rules["20.9:GR3"].tests.split())
         for key in ("23.1:2202F", "23.1:22G0B"):
             self.assertEqual(rules[key].scope, "excluded", key)

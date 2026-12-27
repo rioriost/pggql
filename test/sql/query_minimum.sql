@@ -3061,6 +3061,56 @@ BEGIN
     END LOOP;
     ASSERT n=672,n;
 END $numeric_names$;
+
+BEGIN;
+-- §§4.16.5.1 D8–9 and 20.21 SR 2. The input frame can cross NEXT
+-- either before or after CAST. Inspect the target before evaluating it.
+DO $projected_integer_casts$
+DECLARE
+    arg record;
+    base text;
+    op text;
+    stage int;
+    expr text;
+    q text;
+    want bigint;
+    got bigint[];
+    ns int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:ProjectedInt {i:-7,s:''-23'',z:0,b:TRUE,bad:''x'',wide:9007199254740993})');
+    FOREACH base IN ARRAY ARRAY['INT','INT64'] LOOP
+      FOR arg IN SELECT * FROM (VALUES ('i',-7,NULL),('s',-23,NULL),('z',0,NULL),('absent',NULL,NULL),
+            ('b',NULL,'22G03'),('bad',NULL,'22018'),
+            ('wide',9007199254740993,CASE WHEN base='INT' THEN '22003' END)
+        ) AS t(key,v,err) LOOP
+        FOREACH op IN ARRAY ARRAY['#','+(#)','-(#)','ABS(#)','MIN(#)','MAX(#)','-MIN(#)','+MAX(#)','ABS(MIN(#))','ABS(MAX(#))','MIN(-#)','MAX(ABS(#))'] LOOP
+            expr := 'CAST(n.'||arg.key||' AS '||base||')';
+            want := CASE WHEN op LIKE '%ABS%' THEN abs(arg.v) WHEN op LIKE '%-%' THEN -arg.v ELSE arg.v END;
+            FOR stage IN 0..3 LOOP
+              q := 'MATCH (n:ProjectedInt) RETURN '||CASE stage
+                WHEN 0 THEN replace(op,'#',expr)
+                WHEN 1 THEN expr||' AS a NEXT RETURN '||replace(op,'#','a')
+                WHEN 2 THEN 'n.'||arg.key||' AS a NEXT RETURN '||replace(op,'#','CAST(a AS '||base||')')
+                WHEN 3 THEN replace(op,'#',expr)||' AS a NEXT RETURN a'
+              END||' AS v';
+              ASSERT pg_temp.numeric_site(q,CASE base WHEN 'INT' THEN 'INT32' ELSE 'INT64' END,true,0,
+                                          ARRAY[]::gql.parameter[]),q;
+              BEGIN
+                EXECUTE format('SELECT array_agg(v::bigint) FROM gql.request($1) t(v %s)',
+                               CASE base WHEN 'INT' THEN 'integer' ELSE 'bigint' END)
+                    INTO got USING q;
+                ASSERT arg.err IS NULL AND got IS NOT DISTINCT FROM ARRAY[want],q;
+              EXCEPTION WHEN SQLSTATE '22G03' OR SQLSTATE '22018' OR SQLSTATE '22003' THEN
+                ASSERT SQLSTATE IS NOT DISTINCT FROM arg.err,q;
+              END;
+              ns := ns+1;
+            END LOOP;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    ASSERT ns=672;
+END $projected_integer_casts$;
+ROLLBACK;
 DROP FUNCTION pg_temp.numeric_site(text,text,boolean,integer,gql.parameter[]);
 
 CREATE FUNCTION pg_temp.signed_factor(text,text,boolean,boolean,integer) RETURNS boolean

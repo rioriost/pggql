@@ -33046,6 +33046,18 @@ request_integer_literal_cast(const GqlScalarExpr *expr, const GqlScalarSource *s
 		(expr->bounds.kind == GQL_BOUND_NONE && (expr->type == INT4OID || expr->type == INT8OID));
 	bool		use_open_source = unsigned_target || (signed_target && expr->type == NUMERICOID);
 
+	/* Preserve the frame of a projected open property until the
+	 * explicit integer conversion, just as for a direct read. */
+	if (signed_target && expr->bounds.kind == GQL_BOUND_NONE &&
+		expr->request_semantics && expr->explicit_cast && expr->left &&
+		expr->left->kind == GQL_SCALAR_REFERENCE && expr->left->reference &&
+		expr->left->reference->kind == GQL_EXPR_SOURCE_COLUMN)
+	{
+		const GqlExpr *origin = projection_origin(expr->left->reference);
+
+		use_open_source = origin->kind == GQL_EXPR_PROPERTY && origin->map_property;
+	}
+
 	return expr->request_semantics && expr->explicit_cast && (signed_target || unsigned_target) &&
 		(scalar_natural_type(expr->left) == TEXTOID || scalar_operand_is_framed_string(expr->left, source) ||
 		 (use_open_source && scalar_operand_is_open(expr->left, source)));
@@ -33242,6 +33254,13 @@ emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
 	{
 		GqlTypeBounds bounds = expr->bounds;
 
+		if (bounds.kind == GQL_BOUND_NONE && scalar_operand_is_open(expr->left, source))
+		{
+			emit_property_integer_cast_start(sql);
+			emit_framed_string_operand(sql, expr->left, source, conditional, gql_type_oid("property_scalar"));
+			emit_property_integer_cast_end(sql, type);
+			return;
+		}
 		if (bounds.kind == GQL_BOUND_NONE)
 			bounds = (GqlTypeBounds) {GQL_BOUND_SIGNED, 0, type == INT4OID ? 32 : 64};
 		appendStringInfoString(sql, bounds.kind == GQL_BOUND_UNSIGNED ?
