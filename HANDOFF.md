@@ -1,3 +1,90 @@
+<a id="p1-candidates73"></a>
+## P1　開放プロパティを返す選択式と算術の型候補（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` の `f17c039` から継続。ローカル main は `470e17a`。
+検証候補は `e3bb52559df2337ade866a98bd4205156f63e5da`（tree `76778a9656011de0cfebc050205961cdd56f2df8`）。
+**P1 は未達**。新規合格は 0 件。[完了計画](docs/p1_plan_ja.md)を更新した。
+
+### C10　§4.14.4.2 L1.1～4・§4.14.4.3 L1.1 と §22.20
+
+- [規格原文](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)を照合した。
+  オペランドのない式では、文脈の要件を満たす静的な型を §22.20 の順に並べる。
+  元の宣言型の部分型で §20.8 の CAST が構文上有効なものを順序を保って残し、残った個数を使う。
+  演算の場合は型要件を満たさない動的型・開放型の入力位置ごとに文脈から候補を求める。
+  既に要件を満たす位置のリストには、変換しないことを表す NULL が一つ入る。
+  §22.20 SR5(h) では実体を持つ数値型のうち正確数が近似数に先行する。同じ主基本型では
+  有効二進精度が小さい順、同精度なら尺度が小さい順となる。これは候補の検査順であり、
+  §20.21 の演算で近似数を含むときは近似数の結果になる。Cor.1 に従い型違反への到達時は 22G03。
+- [旧版での再現](.local-work/p0/p1-candidates73/base73/test73.log)では、開放プロパティを計算する枝と
+  真偽値などを含む選択式を NEXT に渡すと、数値の枝を選んでも 42000 で計画に失敗した。
+  [プランナ](src/query/plan.c)で中間列を作るとき、入れ子の CASE・COALESCE を内側から解決し、算術・数値関数が
+  返す動的な数値を選択肢に残した。2 引数の COALESCE にも適用し、後続部分の再帰処理とは分けた。
+  [値の回帰](test/sql/query_type_resolution.sql)の `arithmetic_choices` は 15 例を直接・NEXT の両方で
+  実行し、正確数の値と尺度、近似数、NULL、未評価の枝と選択した非数値の診断を検査する。
+- 最初の候補 `c30684b` は [既存の DDL 試験](.local-work/p0/p1-candidates73/c30684b/paired/target-pg18.log)で失敗し、
+  合格に算入していない。終端の SQL 出力にも同じ処理を適用したため、混在する型の CASE に対して
+  42000 より先に出力先の SQL 型の不一致を報告した。中間列と終端を区別し、既存の期待値は変えなかった。
+  終端に混在型の選択式そのものを返す場合の扱いは §22.18 と併せて別途検討する。
+  [旧候補の整理記録](.local-work/p0/p1-candidates73/c30684b/cleanup-failed.json)。
+- [旧版で失敗する宣言型の検査](.local-work/p0/p1-candidates73/neg73/sites73.log)では除算由来の
+  正確数の尺度が [直接式では 1000、NEXT では 16383](.local-work/p0/p1-candidates73/desc73/probe73.log) だった。
+  閉じた数値の選択肢が DECIMAL と FLOAT の二つで、尺度が一意に分かる場合だけ列の宣言から復元した。
+  不明時にも使う 16383 は乗算の尺度に加算しない。[宣言型の回帰](test/types.c)の
+  `check_choice_arithmetic_sites` は空入力を含む 40 組で型、NULL 許容性、候補の順序と尺度を検査する。
+  [補助計測](.local-work/p0/p1-candidates73/trial73c/repeat73.log)では商と 1.25 の積の尺度が 1002、
+  商同士の積は 2000。候補確定前の計測では宣言だけを参照し、出力先の SQL 型が異なる行は値の根拠にしていない。
+- [配布モジュールの追加対照](.local-work/p0/p1-candidates73b/e3bb525/paired-choices.log)では各版で
+  ノード・辺 × 18 組 × 4 形式 × 9 操作の 1,296 組（2,592 件）を調べた。
+  直接式と NEXT は一致した。うち 16 件は正確数 2^53+1 と近似数の加算で丸めを観察しただけである。
+  別途 2,430 組と 6,300 組でも経路差がなかった。この比較だけでは両経路の正しさを証明できない。
+- [裸の NULL を含めた別の対照](.local-work/p0/p1-candidates73b/e3bb525/mixed-null.log)は各版 3,672 組。
+  経路差のある 6 組はすべて開放プロパティを含まない `COALESCE(NULL,NULL)` だった。
+  例として直接の加算で NULL になる式が NEXT 経由では算術の入力型違反 42000 になる。
+  §21.2 SR67 の文脈が中間の RETURN を越えるかを切り分けるまで合格根拠にしない。
+- NEXT は GQ20 の任意機能。全候補の列挙、変換可能性と優先順位の網羅性は未確定で、
+  §4.14.4.2 L1.1～4・§4.14.4.3 L1.1・§22.20 SR5 は部分判定、SR2 は既合格のままとした。
+  次は §4.14.4.3 L1.3～4・L1.6 と §20.21 の両側が動的な演算を調べる。
+  静的な枝の変換時点は §22.19 SR4(d) と §20.8 GR4(a) の照合が残る。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-candidates73b/e3bb525/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19 入力、実行入力と台帳入力を照合した。
+[各版の配布用静的 ICU](.local-work/p0/p1-candidates73b/e3bb525/icu73.log)はライブラリ 3 点とライセンスを照合した。
+両版の deb と実行環境で起動を確認し、[配布モジュールと追加試験のログ](.local-work/p0/p1-candidates73b/e3bb525/verify-aux.log)を
+各版 109 本照合した。既存の[照合処理](.local-work/p0/p1-candidates73b/alias63.py)は、
+回帰追加で移動した検査式の行番号を各候補のソースから一意に特定して診断と照合した。[診断位置](.local-work/p0/p1-candidates73b/e3bb525/cursors.log)も両版で検査した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+[前回の候補 `7afe82e` との差](.local-work/p0/p1-candidates73b/e3bb525/bookworm/delta.json)は
+§4.14.4.2 L1.1～4、§4.14.4.3 L1.1 と §22.20 SR5 の判定根拠と試験参照だけである。別の候補の結果は合算していない。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,201 / 1,325 | 124 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,197 / 1,325 | 124 | 4 | 6 / 12 |
+
+[部分 124 件](.local-work/p0/p1-candidates73b/e3bb525/open.csv)。モデルは合格 299・部分 57、
+意味論は合格 1,191・部分 122。[807 方向](.local-work/p0/p1-candidates73b/e3bb525/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-candidates73b/e3bb525/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-candidates73b/e3bb525/audits.log)と
+[抽出した C コードの実行](.local-work/p0/p1-candidates73b/e3bb525/walks.log)も通過した。
+[終了処理](.local-work/p0/p1-candidates73b/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 399.4 MiB を削除した。
+[削除記録](.local-work/p0/p1-candidates73b/e3bb525/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+[Lean 本体・テストと内部キー100個の照合](.local-work/p0/p1-candidates73b/e3bb525/storage.log)も通過した。
+候補確定前の比較ビルドも整理した。終了処理を再実行すると保存資料のみを照合する。
+次の候補では入力と基準を更新し、[内部キーの検査](.local-work/p0/p1-candidates73b/storage71.sh)、[配布物の検査](.local-work/p0/p1-candidates73b/supplement69.sh)と
+[補助監査](.local-work/p0/p1-candidates73b/audit69.sh)を終了処理の前に実行する。
+
+- ソースアーカイブ `b8261cb9df14d5981dc0f2e8205ac186fcbb2edc6e9f3afb5f2613b4b7c69c2e`
+- 実行入力 `b39ee892f04b4678fdad76a7b9e1d9b66474ecd04f58f57673e02bef6aa0049e`
+- 台帳入力 `1c2288628b8612a6c1b4e67450e530d4ae9c68019ad4a6307a155975d1c53f43`
+- [証拠一覧](.local-work/p0/p1-candidates73b/evidence.sha256) `e7a5591eb28ab9ad2fd325c036c4af81db9954f8f401a4b559ede83a0d0bd9c3`
+
 <a id="p1-dynamic72"></a>
 ## P1　動的な型判定で生成される変数（2026-12-27 JST）
 
