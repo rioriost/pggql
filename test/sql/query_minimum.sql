@@ -7110,8 +7110,9 @@ BEGIN
                 END LOOP;
             END LOOP;
         END LOOP;
-        -- No backward inference through an extremum from a material
-        -- peer, a sign, or a string constraint.
+        -- The first two comparisons have typed peers. Check their
+        -- argument sites separately below. A sign on an untyped NULL,
+        -- normalization or shared WHENs require separate analysis.
         FOR item IN SELECT * FROM (VALUES
             ('MIN(NULL)=1',NULL),('1=MAX(NULL)',NULL),('MIN(NULL) IS NORMALIZED',NULL),
             ('-NULL=MAX(NULL)',NULL),
@@ -7130,6 +7131,109 @@ BEGIN
         END LOOP;
     END LOOP;
 END $extremum_null_comparisons$;
+
+-- §§19.3, 20.9 SR 6 and 8 c), 21.2 SR 67 a). Check both
+-- declarations even on empty input. Neither a Boolean result column
+-- nor an unknown truth value distinguishes these cases from ID085.
+CREATE FUNCTION pg_temp.extremum_comparison(text,text) RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_extremum_comparison' LANGUAGE C STRICT;
+DO $extremum_typed_peers$
+DECLARE
+    input record;
+    peer record;
+    extreme text;
+    op text;
+    lhs boolean;
+    q text;
+    flags text[];
+    n int := 0;
+    ordinary int := 0;
+BEGIN
+    FOR input IN SELECT * FROM (VALUES ('',1),('MATCH (:SliceRow) ',2),
+            ('MATCH (:SliceEmpty) ',0),('OPTIONAL MATCH (:SliceEmpty) ',1)) AS f(prefix,rows) LOOP
+        FOREACH extreme IN ARRAY ARRAY['MIN(NULL)','MAX((NULL))','MIN((NULL))','MAX(NULL)'] LOOP
+            FOR peer IN SELECT * FROM (VALUES
+                ('1','DECIMAL(131072,0)'),('1e0','FLOAT64'),('''abc''','STRING'),
+                ('-1','DECIMAL(131072,0)'),('+1e0','FLOAT64'),('1.50','DECIMAL(131074,2)'),
+                ('CAST(NULL AS INT)','INT32'),('CAST(NULL AS INT64)','INT64'),
+                ('CAST(NULL AS STRING)','STRING'),('CAST(NULL AS STRING(12))','STRING(12)'),
+                ('CAST(NULL AS DECIMAL(9,4))','DECIMAL(9,4)'),('CAST(1 AS FLOAT64)','FLOAT64')
+            ) AS t(term,declared) LOOP
+                FOREACH op IN ARRAY ARRAY['=','<>','<','>','<=','>='] LOOP
+                    FOREACH lhs IN ARRAY ARRAY[false,true] LOOP
+                        q := input.prefix||'RETURN '||CASE WHEN lhs THEN extreme||op||peer.term
+                            ELSE peer.term||op||extreme END||' AS v';
+                        flags := ARRAY(SELECT feature_id FROM gql.flag(q));
+                        ASSERT flags=ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25')),q;
+                        IF peer.term LIKE 'CAST%' THEN
+                            ASSERT flags=CASE peer.declared
+                                WHEN 'INT64' THEN ARRAY['GA05','GV12']
+                                WHEN 'STRING(12)' THEN ARRAY['GA05','GV31']
+                                WHEN 'DECIMAL(9,4)' THEN ARRAY['GA05','GV17','GV09']
+                                WHEN 'FLOAT64' THEN ARRAY['GA05','GV24']
+                                ELSE ARRAY['GA05'] END,q;
+                        ELSIF peer.term='1.50' THEN
+                            ASSERT flags=ARRAY['GL04'],q;
+                        ELSE
+                            ASSERT cardinality(flags)=0,q;
+                            ordinary := ordinary+1;
+                        END IF;
+                        ASSERT pg_temp.extremum_comparison(q,peer.declared),q;
+                        ASSERT (SELECT count(*)=input.rows AND count(v)=0
+                                FROM gql.request(q) t(v boolean)),q;
+                        n := n+1;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=2304 AND ordinary=960;
+END $extremum_typed_peers$;
+
+-- A typed argument already supplies its own domain. Even a second
+-- typed NULL cannot make the incompatible families comparable.
+DO $extremum_fixed_arguments$
+DECLARE
+    agg text;
+    pair record;
+    op text;
+    lhs boolean;
+    extreme text;
+    q text;
+    flags text[];
+    n int := 0;
+BEGIN
+    FOREACH agg IN ARRAY ARRAY['MIN','MAX'] LOOP
+        FOR pair IN SELECT * FROM (VALUES
+            ('INT','1e0',true),('STRING(12)','''abc''',true),
+            ('INT','CAST(NULL AS STRING)',false),('STRING','CAST(NULL AS INT)',false)
+        ) AS t(target,term,compatible) LOOP
+            extreme := agg||'(CAST(NULL AS '||pair.target||'))';
+            FOREACH op IN ARRAY ARRAY['=','<>','<','>','<=','>='] LOOP
+                FOREACH lhs IN ARRAY ARRAY[false,true] LOOP
+                    q := 'RETURN '||CASE WHEN lhs THEN extreme||op||pair.term
+                        ELSE pair.term||op||extreme END||' AS v';
+                    flags := ARRAY(SELECT feature_id FROM gql.flag(q));
+                    ASSERT flags=ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25')),q;
+                    ASSERT flags=CASE WHEN NOT pair.compatible THEN ARRAY['GA05','GA05','GA04']
+                        WHEN pair.target='INT' THEN ARRAY['GA05'] ELSE ARRAY['GA05','GV31'] END,q;
+                    IF pair.compatible THEN
+                        ASSERT (SELECT count(*)=1 AND count(v)=0 FROM gql.request(q) t(v boolean)),q;
+                    ELSE
+                        BEGIN
+                            PERFORM FROM gql.request(q) t(v boolean);
+                            RAISE EXCEPTION 'accepted incompatible comparison %',q;
+                        EXCEPTION WHEN SQLSTATE '42000' THEN
+                            ASSERT SQLERRM='GQL comparison operands have incompatible types',q;
+                        END;
+                    END IF;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=96;
+END $extremum_fixed_arguments$;
 
 -- §§19.5, 20.9 SR 6 and 8 c), 20.20 SR 3 and 21.2 SR 67.
 -- IS NULL gives no context. A truth test needs a Boolean. Both

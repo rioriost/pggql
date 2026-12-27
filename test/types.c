@@ -15747,3 +15747,63 @@ pg_gql_test_declared_order(PG_FUNCTION_ARGS)
 			VERIFY(gql_type_precedence(types[i], types[j]) == (i > j) - (i < j));
 	PG_RETURN_BOOL(true);
 }
+
+/* §§20.9 SR 6 and 8 c), 21.2 SR 67. The comparison supplies a type
+ * to one bare NULL under MIN or MAX. Its JSONB carrier and the outer
+ * Boolean result alone cannot distinguish that type from ID085. */
+PG_FUNCTION_INFO_V1(pg_gql_test_extremum_comparison);
+
+Datum
+pg_gql_test_extremum_comparison(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *expected = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	const GqlQuery *query;
+	const GqlExpr *item;
+	const GqlScalarExpr *test;
+	const GqlValueType *row;
+	int			checked = 0;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = fixed_result_query("ctx25", source);
+	VERIFY(list_length(query->projections) == 1);
+	item = linitial(query->projections);
+	VERIFY(item->kind == GQL_EXPR_COMPOUND && item->compound);
+	test = item->compound;
+	VERIFY(test->kind == GQL_SCALAR_COMPARE && test->left && test->right);
+	row = query->sites->return_row.record;
+	for (int side = 0; side < 2; side++)
+	{
+		const GqlScalarExpr *operand = side ? test->right : test->left;
+		const GqlExpr *aggregate;
+		const GqlExpr *input;
+		const GqlValueType *context;
+		const GqlValueType *arg;
+		const GqlValueType *result;
+
+		if (operand->kind != GQL_SCALAR_REFERENCE)
+			continue;
+		aggregate = operand->reference;
+		if (!aggregate || !gql_is_vertical_aggregate(aggregate) ||
+			(aggregate->aggregate != GQL_AGG_MIN && aggregate->aggregate != GQL_AGG_MAX))
+			continue;
+		input = aggregate->operand;
+		if (!input || input->kind != GQL_EXPR_COMPOUND || !input->compound ||
+			!untyped_null_literal(input->compound))
+			continue;
+		VERIFY(aggregate->unit_extremum && aggregate->type == JSONBOID && input->type == JSONBOID);
+		VERIFY(!input->compound->default_null_type);
+		VERIFY(check_comparison_null_operand(input->compound, NULL, expected));
+		context = input->compound->value.comparison_null_type;
+		VERIFY(context && (gql_is_numeric_family(context->family) || context->family == GQL_TYPED_STRING));
+		arg = gql_projection_site_type(input, row, false);
+		result = gql_projection_site_type(aggregate, row, true);
+		VERIFY(arg && arg->nullable && !gql_type_precedence(arg, context));
+		VERIFY(result && result->nullable && !gql_type_precedence(result, context));
+		checked++;
+	}
+	VERIFY(checked == 1);
+	checked_result_field(query, "v", GQL_TYPED_BOOL, true, -1);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}

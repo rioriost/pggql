@@ -7498,6 +7498,41 @@ untyped_extremum_argument(const GqlScalarExpr *expr)
 	return untyped_aggregate_input(arg) ? arg : NULL;
 }
 
+/* §§20.9 SR 6, 8 c) and 21.2 SR 67 a). A unit MIN/MAX and its
+ * direct NULL argument share a declaration. As for NULL compared
+ * directly, use the nullable type of an independently typed peer.
+ * Never annotate a NULL inside a choice or a NULLIF comparison. */
+static void
+resolve_extremum_peer(GqlScalarExpr *arg, const GqlExpr *aggregate,
+					  const GqlScalarExpr *peer, GqlValueType *type)
+{
+	GqlValue   *literal = scalar_comparison_null(arg);
+
+	if (!literal || literal->comparison_null_type || !aggregate->unit_extremum || !type)
+		return;
+	/* comparison_context_type has checked the declaration. A monadic
+	 * sign preserves its primary's numeric type (§20.21 SR 2). */
+	while (monadic_sign(peer))
+		peer = peer->left;
+	if (peer->kind == GQL_SCALAR_LITERAL)
+	{
+		if (peer->value.bound_parameter || peer->value.session_parameter ||
+			peer->comparison_reference_family)
+			return;
+	}
+	else if (peer->kind != GQL_SCALAR_CAST || !peer->explicit_cast)
+		return;
+	if (type->family == GQL_TYPED_STRING)
+		literal->comparison_null_type = gql_type_variant(type, true);
+	else if ((type->family == GQL_TYPED_DEC || type->family == GQL_TYPED_FLOAT) &&
+			 type->scale >= 0 && !type->deferred_exact_scale)
+	{
+		Oid			carrier = type->family == GQL_TYPED_FLOAT ? FLOAT8OID : NUMERICOID;
+
+		literal->comparison_null_type = gql_numeric_type(carrier, type->bounds, type->scale, true);
+	}
+}
+
 /* §20.7 SR 2 expands each WHEN operand into a predicate against the
  * selector. Collect a single proven context before annotating any NULL. */
 typedef struct
@@ -7761,14 +7796,18 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 				literal->comparison_null_type = gql_null_static_type();
 			return;
 		}
-		/* §§20.9 SR 8 c) and 21.2 SR 67. A Boolean peer and the
-		 * contextless default give the same nullable Boolean. Other
-		 * families can differ in precision, scale or length. */
+		/* A Boolean peer and the contextless default give the same
+		 * nullable Boolean. Other peers may carry scale or length. */
 		if (left_arg || right_arg)
 		{
-			type = comparison_context_type(bindings, left_arg ? expr->right : expr->left);
+			GqlScalarExpr *arg = left_arg ? left_arg : right_arg;
+			const GqlScalarExpr *peer = left_arg ? expr->right : expr->left;
+
+			type = comparison_context_type(bindings, peer);
 			if (type && type->family == GQL_TYPED_BOOL)
-				(left_arg ? left_arg : right_arg)->default_null_type = true;
+				arg->default_null_type = true;
+			else
+				resolve_extremum_peer(arg, (left_arg ? expr->left : expr->right)->reference, peer, type);
 		}
 	}
 	if (literal)
