@@ -46552,15 +46552,12 @@ exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *recor
 								GqlOccurrenceHeading heading)
 {
 	const GqlPattern *pattern;
-	const GqlEdgePattern *edge;
-	const char *left;
-	const char *right;
 
 	if (child->npatterns != 1 || !exists_unqualified_occurrence(child) ||
 		child->match_mode != GQL_MATCH_UNSPECIFIED || !can_stage_fixed_predicates(child))
 		return NULL;
 	pattern = child->patterns;
-	if (pattern->nedges > 1 || pattern->name || pattern->alternatives ||
+	if ((pattern->nedges > 1 && heading != GQL_OCCURRENCE_WITNESS) || pattern->name || pattern->alternatives ||
 		pattern->yield_names || pattern->subpaths || pattern->local_modes ||
 		pattern->repeat_scopes || pattern->path_mode != GQL_PATH_UNSPECIFIED || pattern->scalar_filters)
 		return NULL;
@@ -46575,19 +46572,21 @@ exists_occurrence_match_pattern(const GqlQuery *child, const GqlValueType *recor
 			 node->name && gql_closed_field_type(record, node->name)))
 			return NULL;
 	}
-	if (pattern->nedges == 0)
-		return pattern;
-	edge = &pattern->edges[0];
-	left = pattern->nodes[0].name;
-	right = pattern->nodes[1].name;
-	if ((pattern->repeats && pattern->repeats[0]) ||
-		edge->quantified || edge->min_hops != 1 || edge->max_hops != 1 ||
-		edge->direction == GQL_EDGE_EITHER || edge->deferred_predicate ||
-		(edge->predicate && (heading != GQL_OCCURRENCE_WITNESS ||
-							 !exists_map_shape(edge->predicate, NULL, false))) ||
-		(edge->name && gql_closed_field_type(record, edge->name)) ||
-		same_name(left, right) || same_name(left, edge->name) || same_name(right, edge->name))
-		return NULL;
+	for (int i = 0; i < pattern->nedges; i++)
+	{
+		const GqlEdgePattern *edge = &pattern->edges[i];
+		const char *left = pattern->nodes[i].name;
+		const char *right = pattern->nodes[i + 1].name;
+
+		if ((pattern->repeats && pattern->repeats[i]) ||
+			edge->quantified || edge->min_hops != 1 || edge->max_hops != 1 ||
+			edge->direction == GQL_EDGE_EITHER || edge->deferred_predicate ||
+			(edge->predicate && (heading != GQL_OCCURRENCE_WITNESS ||
+								 !exists_map_shape(edge->predicate, NULL, false))) ||
+			(edge->name && gql_closed_field_type(record, edge->name)) ||
+			same_name(left, right) || same_name(left, edge->name) || same_name(right, edge->name))
+			return NULL;
+	}
 	return pattern;
 }
 
@@ -46597,10 +46596,13 @@ exists_same_match_shape(const GqlPattern *pattern, const GqlPattern *model)
 	if (pattern->nedges != model->nedges ||
 		(pattern->nodes[0].name == NULL) != (model->nodes[0].name == NULL))
 		return false;
-	return pattern->nedges == 0 ||
-		(pattern->edges[0].direction == model->edges[0].direction &&
-		 (pattern->edges[0].name == NULL) == (model->edges[0].name == NULL) &&
-		 (pattern->nodes[1].name == NULL) == (model->nodes[1].name == NULL));
+	for (int i = 0; i < pattern->nedges; i++)
+		if (pattern->edges[i].direction != model->edges[i].direction ||
+			pattern->edges[i].directed_only != model->edges[i].directed_only ||
+			(pattern->edges[i].name == NULL) != (model->edges[i].name == NULL) ||
+			(pattern->nodes[i + 1].name == NULL) != (model->nodes[i + 1].name == NULL))
+			return false;
+	return true;
 }
 
 /* §14.11. Verify the representative actually projected this fixed
@@ -51749,20 +51751,36 @@ gql_pattern_sites(const GqlQuery *query, const GqlWorkingTypes *input,
 	 * decide which caller fields are visible to a candidate. */
 	sites.sanitized = gql_filter_record_type(sites.combined, sites.inner, false);
 	sites.expression = bind_child_record(sites.expression, sites.sanitized);
-	if (!declared || !predicate)
+	if (!predicate)
 		return sites;
-	names = hash_create("GQL predicate bindings", list_length(declared), &ctl,
-						HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
-	(void) gql_predicate_uses_pattern_binding(predicate, remember_pattern_name, names);
-	foreach(cell, declared)
+	if (declared)
 	{
-		GqlTypeField *field = lfirst(cell);
-		GqlBindingName key = {field->name, 0};
+		names = hash_create("GQL predicate bindings", list_length(declared), &ctl,
+							HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
+		(void) gql_predicate_uses_pattern_binding(predicate, remember_pattern_name, names);
+		foreach(cell, declared)
+		{
+			GqlTypeField *field = lfirst(cell);
+			GqlBindingName key = {field->name, 0};
 
-		if (hash_search(names, &key, HASH_FIND, NULL))
-			projected = lappend(projected, field);
+			if (hash_search(names, &key, HASH_FIND, NULL))
+				projected = lappend(projected, field);
+		}
+		hash_destroy(names);
 	}
-	hash_destroy(names);
+	if (predicate->owner_family)
+	{
+		/* §16.3 SR 21(c), 25. TEMP belongs to this condition alone.
+		 * Its private key cannot collide with source identifiers. Keep
+		 * inherited owners distinct even across separately parsed inputs. */
+		int			id = predicate->owner_position;
+		char		key[NAMEDATALEN];
+
+		do
+			snprintf(key, sizeof(key), GQL_PRIVATE_PREFIX "owner%d", id++);
+		while (gql_closed_field_type(sites.sanitized, key));
+		projected = lappend(projected, gql_type_field(pstrdup(key), gql_value_type(predicate->owner_family, false)));
+	}
 	if (projected)
 		sites.expression = bind_child_record(sites.expression,
 											 gql_amend_record_type(sites.sanitized, gql_record_type(projected, false)));

@@ -3822,6 +3822,43 @@ BEGIN
     END;
 END $witness_scope$;
 
+-- §§16.3 SR 21(c), 25 and 21.3 SR 22–23. The same keys on five
+-- elements address different owners. Only written names can escape.
+DO $owner_scope$
+DECLARE
+    pat text;
+    bad text;
+    arms text;
+    q text;
+    control text;
+    form record;
+BEGIN
+    PERFORM gql.request('INSERT (:Owner71 {k:1,j:11})-[:Part71 {k:2,j:12}]->(:Owner71 {k:3,j:13})' ||
+                        '-[:Part71 {k:4,j:14}]->(:Owner71 {k:5,j:15})');
+    FOREACH pat IN ARRAY ARRAY[
+        '(:Owner71 {k:1,j:11})-[:Part71 {k:2,j:12}]->(:Owner71 {k:3,j:13})' ||
+        '-[:Part71 {k:4,j:14}]->(:Owner71 {k:5,j:15})',
+        '(a:Owner71 {k:1,j:11})-[e:Part71 {k:2,j:12}]->(b:Owner71 {k:3,j:13})' ||
+        '-[f:Part71 {k:4,j:14}]->(c:Owner71 {k:5,j:15})'
+    ] LOOP
+        FOREACH bad IN ARRAY ARRAY['j:11','j:12','j:13','j:14','j:15'] LOOP
+            q := 'MATCH ' || replace(pat,bad,'j:0') || ' RETURN TRUE AS ok';
+            ASSERT NOT EXISTS (SELECT FROM gql.request(q) t(ok boolean)),q;
+        END LOOP;
+        FOR form IN SELECT * FROM (VALUES
+            ('EXISTS { %s }','EXISTS (%s)',true),
+            ('EXISTS { MATCH %s RETURN TRUE AS owner2 }','EXISTS { MATCH %s RETURN TRUE AS owner3 }',false)
+        ) AS f(first_test,second_test,implicit_result) LOOP
+            arms := 'WHEN ' || format(form.first_test,replace(pat,'j:14','j:12')) || ' THEN FALSE WHEN ' ||
+                    format(form.second_test,replace(replace(pat,'(c:', '(z:'),'[f:', '[w:')) || ' THEN TRUE ';
+            control := 'MATCH (owner1:Owner71) RETURN CASE ' || arms || 'ELSE FALSE END AS ok';
+            q := replace(control,arms,repeat(arms,90));
+            ASSERT pg_temp.check_shared_exists_shorthand_sites(q,control,form.implicit_result,false),control;
+            ASSERT (SELECT count(*)=3 AND bool_and(ok) FROM gql.request(q) t(ok boolean)),control;
+        END LOOP;
+    END LOOP;
+END $owner_scope$;
+
 -- §§14.1 SR 2, 14.4 SR 5 and 19.4 SR 2. Each required shorthand
 -- refines the inherited NODE and declares its own Boolean result.
 DO $shared_exists_inherited_shorthand_sites$

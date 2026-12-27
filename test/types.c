@@ -12575,6 +12575,81 @@ check_element_sites(void)
 	}
 }
 
+/* §16.3 SR 21(c), 25. Inspect both lowered comparisons of each
+ * property map. The child sees its owner, never a sibling's TEMP. */
+static void
+check_anonymous_property_sites(void)
+{
+	GqlQuery   *q = working_query("USE ctx25 OPTIONAL MATCH (owner1:N) "
+								  "MATCH (:N {b: EXISTS { RETURN TRUE AS owner2 }, j: EXISTS { RETURN TRUE AS t }})"
+								  "-[:E {b: EXISTS { RETURN TRUE AS owner2 }, j: EXISTS { RETURN TRUE AS t }}]->"
+								  "(:N {b: EXISTS { RETURN TRUE AS owner2 }, j: EXISTS { RETURN TRUE AS t }}) RETURN *");
+	GqlPattern *p = &q->patterns[q->npatterns - 1];
+	const GqlValueType *result = q->sites->composite.result->element;
+	const char *keys[3];
+	int			edges = 0;
+
+	VERIFY(list_length(result->fields) == 1 && gql_closed_field_type(result, "owner1")->nullable);
+	VERIFY(list_length(p->scalar_filters) == 3);
+	for (int i = 0; i < 3; i++)
+	{
+		const GqlPredicate *map = list_nth(p->scalar_filters, i);
+		GqlPatternSites sites = gql_pattern_sites(q, &q->sites->linear.input, q->npatterns, map);
+		const GqlValueType *row = sites.expression.record;
+		const GqlTypeField *owner;
+
+		VERIFY(map->kind == GQL_PREDICATE_AND && !sites.inner->fields);
+		VERIFY(list_length(sites.sanitized->fields) == 1 && gql_closed_field_type(row, "owner1")->nullable);
+		VERIFY(list_length(row->fields) == 2);
+		owner = linitial(row->fields);
+		VERIFY(!gql_visible_binding_name(owner->name) && !owner->type->nullable);
+		VERIFY(owner->type->family == GQL_TYPED_NODE || owner->type->family == GQL_TYPED_EDGE);
+		edges += owner->type->family == GQL_TYPED_EDGE;
+		keys[i] = owner->name;
+		for (int j = 0; j < i; j++)
+			VERIFY(strcmp(keys[j], keys[i]));
+		for (int j = 0; j < 2; j++)
+		{
+			const GqlQuery *child = predicate_exists_child(j ? map->data.operands.right : map->data.operands.left);
+			const GqlWorkingTypes *input = &child->sites->linear.input;
+
+			VERIFY(gql_unit_child_input(input) && !gql_type_precedence(input->record, row));
+		}
+	}
+	VERIFY(edges == 1);
+}
+
+static void
+check_nested_property_sites(void)
+{
+	GqlQuery   *q = working_query("USE ctx25 MATCH (:N {b: EXISTS { "
+								  "MATCH ()-[:E {b: EXISTS { RETURN TRUE AS t }}]->() RETURN TRUE AS ok }}) "
+								  "RETURN TRUE AS v");
+	const GqlPredicate *map = linitial(q->patterns[0].scalar_filters);
+	const GqlQuery *child = predicate_exists_child(map);
+	GqlPatternSites outer = checked_predicate_sites(q, map);
+	GqlPatternSites inner = checked_predicate_sites(child, linitial(child->patterns[0].scalar_filters));
+	const GqlTypeField *owner;
+	const GqlValueType *row = inner.expression.record;
+	int			edges = 0;
+	ListCell   *cell;
+
+	VERIFY(!outer.inner->fields && !inner.inner->fields && !outer.sanitized->fields);
+	VERIFY(list_length(outer.expression.record->fields) == 1);
+	owner = linitial(outer.expression.record->fields);
+	VERIFY(owner->type->family == GQL_TYPED_NODE && !owner->type->nullable);
+	VERIFY(!gql_type_precedence(outer.expression.record, inner.sanitized));
+	VERIFY(list_length(row->fields) == 2 && gql_closed_field_type(row, owner->name)->family == GQL_TYPED_NODE);
+	foreach(cell, row->fields)
+	{
+		const GqlTypeField *field = lfirst(cell);
+
+		VERIFY(!gql_visible_binding_name(field->name) && !field->type->nullable);
+		edges += field->type->family == GQL_TYPED_EDGE;
+	}
+	VERIFY(edges == 1);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_pattern_sites);
 
 Datum
@@ -12588,6 +12663,8 @@ pg_gql_test_pattern_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	check_element_sites();
+	check_anonymous_property_sites();
+	check_nested_property_sites();
 	check_pattern_boundaries();
 	check_pattern_overrides();
 	/* Equal complete headings can include no names or two names in a

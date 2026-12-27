@@ -13355,8 +13355,16 @@ parse_element_condition(GqlParser *parser, char *name, uint32 family)
 		next_token(parser);
 	}
 	parser->quoted_match_scope = scope.outer;
+	predicate = finish_predicate_chain(GQL_PREDICATE_AND, predicate, rest);
+	if (!name)
+	{
+		/* One owner for the whole conjunction, even after its comparisons
+		 * are lowered to scalars. The closing brace identifies this map. */
+		predicate->owner_family = family;
+		predicate->owner_position = expression_position(parser);
+	}
 	expect_token(parser, '}');
-	return finish_predicate_chain(GQL_PREDICATE_AND, predicate, rest);
+	return predicate;
 }
 
 static GqlExpr *result_expression(GqlParser *parser, GqlScalarContext context, bool nested);

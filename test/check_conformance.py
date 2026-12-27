@@ -1930,6 +1930,11 @@ class InventoryTests(unittest.TestCase):
         for key, verdict in (("19.4:SR2", "pass"), ("21.3:SR23", "partial")):
             self.assertIn("query_minimum/witness_scope", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, verdict)
+        for key, verdict in (("16.3:SR21", "pass"), ("16.3:SR25", "pass"),
+                             ("21.3:SR22", "partial"), ("21.3:SR23", "partial")):
+            self.assertIn("query_minimum/owner_scope", rules[key].tests.split())
+            self.assertIn("query_minimum/pattern_sites", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, verdict)
         self.assertEqual(rules["19.4:SR3"].scope, "excluded")
         for key in ("14.10:SR4", "21.3:SR23"):
             self.assertIn("query_minimum/sort_scope", rules[key].tests.split())

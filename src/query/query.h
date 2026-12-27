@@ -1070,6 +1070,8 @@ typedef struct GqlPredicate
 {
 	GqlPredicateKind kind;
 	GqlPredicateScope scope;
+	uint32		owner_family;	/* §16.3 SR 21(c). Anonymous property map root only. */
+	int			owner_position;
 	int			scalar_terms;	/* Scalar terms before discounting flat arms. */
 	int			boolean_properties; /* SQL expansion cost of a compilable property predicate. */
 	int			last_boolean_binding;
