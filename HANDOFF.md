@@ -1,3 +1,86 @@
+<a id="p1-overrides92"></a>
+## P1　保存済みパラメーターに対する型タグなし NULL（2026-12-27 JST）
+
+`codex/p1-plan-470e17a` で `8ae5f7b` から継続。ローカル main は `470e17a`。
+検証候補は `b29d01c762b51f0b2132615dc2680da0eb757b93`（tree `21b51311d994e620bae38f81898d0dd43f0ff298`）。**P1 は未達**。[完了計画](docs/p1_plan_ja.md)を更新した。
+
+### C22　§20.4 SR3 と §22.1 SR5(d)
+
+[規格](.local-work/p0/iso.txt)と[正誤票](.local-work/p0/cor.txt)に従い、同じ要求辞書の一つの名前には
+同一の宣言型を適用する。型タグのない SQL NULL は GQL の裸の NULL リテラルとは区別する。
+[IW006](docs/phase_2_features_ja.md) の入力規約として、同名の保存済みスカラーがあればその型を採用した。
+[初回の参照](src/query/parse.c)で[要求辞書](src/query/execute.c)に型を補い、保存値は読み替えない。
+コピー先が既存のパラメーターでも、参照元の型を確定してから代入する。
+先行する SET、明示フレーム、直接 SQL の API、保存型がない場合の従来動作は維持した。
+
+[回帰](test/sql/query_minimum.sql)の `saved_parameter_overrides` と `saved_parameter_mixed` で
+BOOL、INT32、STRING、正確数の保存値と保存された NULL、直接比較、単純 CASE、コピー、
+異種の代入拒否、空入力と未評価の枝を検査する。
+[各版の追加試験](.local-work/p0/p1-overrides92/b29d01c/saved-overrides.log)では 872 件中 46 件と
+コピーの観測 480 件中 84 件が変わり、対応する型付き NULL と一致した。
+尺度 0・2・4・18・200 の計 60 件を直接式とコピー先で照合した。
+保存型のない SQL NULL、一般の部分型判定などが残るため両規則は部分判定。
+[試験参照と根拠の差分](.local-work/p0/p1-overrides92/b29d01c/bookworm/delta.json)のみで合否は不変。
+
+### 次の調査　C26 と C11
+
+§20.24 SR1 と §4.17.4.3 の LEFT・RIGHT を[両版で再観測](.local-work/p0/p1-slice93/verifyb29.log)。
+長さに ABS を挟む場合の宣言と、文字数・小数・近似数を使う共有 EXISTS の見出しを調べた。
+[PG18.7 の試作](.local-work/p0/p1-slice93/candidate93.patch)では、[宣言と各出現の検査](.local-work/p0/p1-slice93/trial.log)
+で 56 件の宣言と 424 件の見出しを修正した。明示 CAST の 8 件は未解決。
+GF01 と GL04 は任意機能の対照。実際に長さが NULL のときは GR1(c) を優先して NULL を返す。
+`1425bd9` でのこの調査の生ログ 4 本は再実行時に上書きした。旧集計と正式検証記録は残っている。
+新しい比較の基準には `b29d01c` の配布モジュールで取り直した[生ログ](.local-work/p0/p1-slice93/b29/shared93-18.log)を使う。
+試作はこの候補の合格根拠に含めない。
+
+§4.15.4 D16・D23・D24 の[追加観測](.local-work/p0/p1-records94/verify.log)は各版 162 文。
+同名要素の値を判別する COUNT と、自然結合前に候補の値を参照する WHERE を比較した。
+OFFSET は GQ12 の対照。全経路での実値の所属と比較可能性、異なる見出しの GR6(f) は保留した。
+
+### C13・C25　開放プロパティの INT・INT64 への CAST
+
+`1cb74d3` からの[修正](HANDOFF.md#p1-int78)を含めて検証した。§4.16.5.1 D8～9 と §20.21 SR2 の
+対象では INT を INT32 として扱い、INT32・INT64 の宣言尺度はいずれも 0。直接式、NEXT、符号、ABS、MIN・MAX を
+[型の回帰](test/types.c)と[変換の回帰](test/sql/query_type_resolution.sql)で確認した。
+[配布モジュールの再検証](.local-work/p0/p1-overrides92/b29d01c/integer-casts.log)では各版で
+値 256 件・範囲外 136 件と、直接式・NEXT の 120 組を照合した。遅延した型と集約の全経路は未確定。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-overrides92/b29d01c/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 702 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-overrides92/b29d01c/icu92.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-overrides92/b29d01c/verify-aux.log)各版 178 本、
+[追加の数値試験](.local-work/p0/p1-overrides92/b29d01c/scales.log)と[丸めの対照](.local-work/p0/p1-overrides92/b29d01c/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-overrides92/b29d01c/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 6 ファイル 248 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,202 / 1,325 | 123 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,198 / 1,325 | 123 | 4 | 6 / 12 |
+
+[部分 123 件](.local-work/p0/p1-overrides92/b29d01c/open.csv)。モデルは合格 302・部分 54、
+意味論は合格 1,192・部分 121。[807 方向](.local-work/p0/p1-overrides92/b29d01c/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-overrides92/b29d01c/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-overrides92/b29d01c/audits.log)、
+[抽出した C コード](.local-work/p0/p1-overrides92/b29d01c/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-overrides92/b29d01c/storage.log)も通過した。
+[終了処理](.local-work/p0/p1-overrides92/finish.sh)で照合後に展開コピー 702 ファイルと
+アーカイブ・パッケージ 9 点の計 401.0 MiB を削除した。
+[削除記録](.local-work/p0/p1-overrides92/b29d01c/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+次回も判定と根拠の差分を確認する。終了処理の前に
+[内部キー](.local-work/p0/p1-overrides92/storage71.sh)、[配布物](.local-work/p0/p1-overrides92/supplement69.sh)、
+[補助監査](.local-work/p0/p1-overrides92/audit69.sh)を実行する。
+
+- ソースアーカイブ `8c0141e54bfd3d341dc29a6afcae9bc18b2807590d56bafda399aab9cdcafe11`
+- 実行入力 `0f5e2996e8ac2127853841d2f4154a7b74a292a69a2043a374ef6673d76633e4`
+- 台帳入力 `7892b5b177ca6e079271217c934237abef1d78b2915a555260ab611d4a2a004f`
+- [証拠一覧](.local-work/p0/p1-overrides92/evidence.sha256) `06d6ca7e7a8e9a61b490913778ab0684f7c35c67f543010ed7073f2bdf8f9838`
+
 <a id="p1-natural90"></a>
 ## P1　自然結合の前提と子の CASE（2026-12-27 JST）
 
