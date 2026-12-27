@@ -14607,6 +14607,80 @@ pg_gql_test_input_sort_key(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §4.16.5.1 D8. No precision or scale is required to recover a
+ * numeric keyword. Include the sentinel and both ends of the declared
+ * range as well as the two sides of the PostgreSQL storage limit. */
+PG_FUNCTION_INFO_V1(pg_gql_test_numeric_keywords);
+
+Datum
+pg_gql_test_numeric_keywords(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	static const int64 scales[] = {
+		-1, 0, 1, 1000, 16383, 16384, 17000, INT64CONST(2147483648), GQL_MAX_DECLARED_EXACT_SCALE
+	};
+	static const char *const spellings[] = {"INT", "BIGINT", "DEC(9,4)", "DOUBLE PRECISION"};
+	static const char *const names[] = {"INT32", "INT64", "DECIMAL", "FLOAT64"};
+	GqlValueType *samples[2 * (lengthof(scales) + 3)];
+	GqlNumericDescriptor descriptor;
+	int			count = 0;
+
+	VERIFY(!gql_numeric_name(NULL));
+	VERIFY(!gql_numeric_name(gql_value_type(GQL_TYPED_BOOL, false)));
+	VERIFY(!gql_numeric_name(gql_value_type(GQL_TYPED_ANY, true)));
+	VERIFY(!gql_numeric_name(gql_value_type(GQL_TYPED_INT, true)));
+	for (int n = 0; n <= 1; n++)
+	{
+		GqlValueType *types[lengthof(names)];
+		GqlValueType *opposites[lengthof(names)];
+
+		for (int j = 0; j < lengthof(names); j++)
+		{
+			types[j] = parsed_scalar_field(spellings[j], n);
+			opposites[j] = parsed_scalar_field(spellings[j], !n);
+			VERIFY(!strcmp(gql_numeric_name(types[j]), names[j]));
+			VERIFY(!strcmp(gql_type_base(types[j]->family)->name,
+						   j == 3 ? "FLOAT NUMERIC DATA" : "EXACT NUMERIC DATA"));
+			VERIFY(types[j]->nullable == n);
+			if (j != 2)
+				samples[count++] = types[j];
+		}
+		for (int i = 0; i < lengthof(scales); i++)
+		{
+			int64		scale = scales[i];
+			GqlValueType *t = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scale, n);
+
+			samples[count++] = t;
+			VERIFY(!strcmp(gql_numeric_name(t), "DECIMAL"));
+			VERIFY(!strcmp(gql_type_base(t->family)->name, "EXACT NUMERIC DATA") && t->nullable == n);
+			VERIFY(gql_numeric_descriptor(t, &descriptor) == (scale >= 0));
+			if (scale >= 0)
+			{
+				VERIFY(descriptor.scale == scale && descriptor.precision == 131072 + scale);
+				VERIFY(descriptor.nullable == n && !strcmp(descriptor.base, "EXACT NUMERIC DATA"));
+				VERIFY(!strcmp(descriptor.preferred,
+							   psprintf("DECIMAL(" INT64_FORMAT "," INT64_FORMAT ")", 131072 + scale, scale)));
+			}
+			for (int j = 0; j < lengthof(names); j++)
+			{
+				VERIFY(gql_types_compatible(t, types[j]) == (j == 2));
+				VERIFY(gql_types_compatible(types[j], t) == (j == 2));
+				VERIFY(!gql_types_compatible(t, opposites[j]) && !gql_types_compatible(opposites[j], t));
+			}
+		}
+	}
+	VERIFY(count == lengthof(samples));
+	for (int i = 0; i < count; i++)
+		for (int j = 0; j < count; j++)
+		{
+			const GqlValueType *x = samples[i];
+			const GqlValueType *y = samples[j];
+			bool		same = x->nullable == y->nullable && !strcmp(gql_numeric_name(x), gql_numeric_name(y));
+
+			VERIFY(gql_types_compatible(x, y) == same);
+		}
+	PG_RETURN_BOOL(true);
+}
+
 /* §4.16.5.1 D8–9. Check the name independently of dimensions.
  * A different spelling or decimal precision must not change the
  * compatibility test. A change in nullability must change it. */
@@ -14624,6 +14698,7 @@ check_numeric_site(const GqlValueType *field, const char *name, bool nullable, i
 	int			matches = 0;
 
 	VERIFY(field && field->nullable == nullable);
+	VERIFY(!strcmp(gql_numeric_name(field), name));
 	VERIFY(!strcmp(gql_type_base(field->family)->name,
 				   approximate ? "FLOAT NUMERIC DATA" : "EXACT NUMERIC DATA"));
 	for (int i = 0; i < lengthof(names); i++)
@@ -15572,20 +15647,42 @@ pg_gql_test_union_component(PG_FUNCTION_ARGS)
 	bool		property;
 	GqlQuery   *query;
 	GqlValueType *field;
+	const GqlValueType *projected;
 	ListCell   *cell;
 	int			count = 0;
-	bool		missing = PG_ARGISNULL(2);
-	Datum		value = missing ? (Datum) 0 : PG_GETARG_DATUM(2);
+	bool		missing;
+	Datum		value;
 
+	VERIFY(PG_NARGS() >= 3 && PG_NARGS() <= 5);
 	VERIFY(!PG_ARGISNULL(0) && !PG_ARGISNULL(1));
+	VERIFY(PG_NARGS() < 4 || !PG_ARGISNULL(3));
+	missing = PG_ARGISNULL(2);
+	value = missing ? (Datum) 0 : PG_GETARG_DATUM(2);
 	source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	scale = PG_GETARG_INT32(1);
 	property = scale == -1;
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
-	query = PG_NARGS() == 4 ? comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(3)) :
+	query = PG_NARGS() >= 4 ? comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(3)) :
 		working_query(source);
-	field = gql_closed_field_type(checked_return_row(query), "v");
+	/* §14.11. Only ungrouped RETURN amends a row for each item.
+	 * Check the published column against RETURN even for an empty
+	 * grouping set or a grouping key with no input rows. */
+	if (query->grouping == GQL_GROUP_NONE)
+		checked_return_row(query);
+	else
+		VERIFY(!query->sites->return_row.record && !query->sites->return_row.table);
+	field = gql_closed_field_type(query->sites->composite.result->element, "v");
+	projected = gql_closed_field_type(query->sites->projection.output.table->element, "v");
 	VERIFY(field && field->family == GQL_TYPED_ANY && !field->open && field->nullable);
+	VERIFY(projected && !gql_type_precedence(field, projected));
+	VERIFY(field->deferred_exact_scale == projected->deferred_exact_scale);
+	/* A known product can have the same scale as the full exact
+	 * domain. The fifth argument distinguishes their declarations. */
+	if (PG_NARGS() == 5)
+	{
+		VERIFY(!property && !PG_ARGISNULL(4));
+		VERIFY(field->deferred_exact_scale == PG_GETARG_BOOL(4));
+	}
 	VERIFY(list_length(field->members) == (property ? 4 : 2));
 	foreach(cell, field->members)
 	{

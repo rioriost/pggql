@@ -660,6 +660,7 @@ extern GqlValueType *gql_value_type(uint32 family, bool nullable);
 extern GqlValueType *gql_type_variant(GqlValueType *type, bool nullable);
 extern GqlValueType *gql_numeric_type(Oid carrier, GqlTypeBounds bounds, int64 scale, bool nullable);
 extern bool gql_simple_descriptor(const GqlValueType *type, GqlSimpleDescriptor *result);
+extern const char *gql_numeric_name(const GqlValueType *type);
 extern bool gql_numeric_descriptor(const GqlValueType *type, GqlNumericDescriptor *result);
 extern GqlValueType *gql_list_type(GqlValueType *element, int64 maximum, bool group, bool nullable);
 extern GqlTypeField *gql_type_field(const char *name, GqlValueType *type);

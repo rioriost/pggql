@@ -6617,6 +6617,107 @@ END $integer_product$;
 ROLLBACK TO dynamic_scale;
 RELEASE dynamic_scale;
 
+-- §§4.16.5.1 and 20.9 SR 6 and 8(c). A product of this scale
+-- and a deferred property can have the same decimal bound. Inspect
+-- both the bound and the deferred bit before executing each request.
+SAVEPOINT numeric_extrema;
+CREATE FUNCTION pg_temp.numeric_keywords() RETURNS boolean
+AS '$libdir/pg_gql','pg_gql_test_numeric_keywords' LANGUAGE C;
+CREATE FUNCTION pg_temp.extremum_domain(text,integer,gql.property_scalar,gql.parameter[],boolean)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_union_component' LANGUAGE C;
+DO $numeric_extrema$
+DECLARE
+    args constant gql.parameter[] := ARRAY[
+        ROW('p',gql.pack_property_scalar(2::integer))::gql.parameter,
+        ROW('d',gql.pack_exact_scalar(round(2::numeric,15383)))::gql.parameter];
+    prefix text;
+    owner text;
+    item record;
+    expr text;
+    operation text;
+    suffix text;
+    q text;
+    stage int;
+    label text;
+    wanted numeric;
+    values_seen numeric[];
+    flags text[];
+    ordinary int := 0;
+    total int := 0;
+BEGIN
+    ASSERT pg_temp.numeric_keywords();
+    PERFORM gql.request('INSERT (:DomainRow {x:3})-[:DomainArc {x:3}]->(:DomainLeaf)');
+    FOREACH owner IN ARRAY ARRAY['n','e'] LOOP
+        FOREACH label IN ARRAY ARRAY['DomainRow','DomainEmpty'] LOOP
+            prefix := 'MATCH (n:'||label||') OPTIONAL MATCH (n)-[e:DomainArc]->(b) ';
+            FOR item IN SELECT * FROM (VALUES
+                ('$p*(#.x/2)',1000,false,3),('$d*(#.x/2)',16383,false,3),
+                ('#.x+1',16383,true,4)
+            ) t(term,places,deferred,answer) LOOP
+                expr := '('||replace(item.term,'#',owner)||')';
+                FOREACH operation IN ARRAY ARRAY['MIN(#)','MAX(#)','-MIN(#)','+MAX(#)','MIN(-#)','ABS(MAX(#))'] LOOP
+                    wanted := CASE WHEN operation LIKE '%-%' THEN -item.answer ELSE item.answer END;
+                    FOREACH suffix IN ARRAY ARRAY['',' GROUP BY ()',' GROUP BY () NEXT RETURN v AS v'] LOOP
+                        FOR stage IN 0..1 LOOP
+                            q := prefix||'RETURN '||CASE stage WHEN 0 THEN replace(operation,'#',expr)
+                                ELSE expr||' AS a NEXT RETURN '||replace(operation,'#','a') END||' AS v'||suffix;
+                            flags := ARRAY(SELECT feature_id FROM gql.flag(q));
+                            ASSERT flags=ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25')),q;
+                            ASSERT (cardinality(flags)=0)=(stage=0 AND suffix='' AND operation NOT LIKE '%ABS%'),q;
+                            IF cardinality(flags)=0 THEN ordinary := ordinary+1; END IF;
+                            ASSERT pg_temp.extremum_domain(q,item.places,NULL,args,item.deferred),q;
+                            SELECT array_agg((gql.unpack_numeric_scalar(t.v)).exact) INTO values_seen
+                                FROM gql.request(q,args) t(v gql.property_scalar);
+                            ASSERT values_seen IS NOT DISTINCT FROM CASE WHEN label='DomainRow' THEN ARRAY[wanted]
+                                WHEN suffix<>'' THEN ARRAY[NULL::numeric] END,q;
+                            total := total+1;
+                        END LOOP;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT total=432 AND ordinary=60;
+END $numeric_extrema$;
+
+-- A key can split the input or produce no groups. One group here
+-- has two distinct values and another has no non-null value.
+DO $keyed_extrema$
+DECLARE
+    item record;
+    label text;
+    op text;
+    q text;
+    values_seen numeric[];
+    wanted numeric[];
+    n int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (a:DomainKey)-[:DomainVal {x:2}]->(:Leaf), (a)-[:DomainVal {x:4}]->(:Leaf),
+        (:DomainKey)-[:DomainVal {x:6}]->(:Leaf), (:DomainKey)-[:DomainVal]->(:Leaf)');
+    FOREACH label IN ARRAY ARRAY['DomainKey','NoKey'] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('e.x/2',1000,false,1,2,3),('e.x+1',16383,true,3,5,7)
+        ) t(term,places,deferred,lo,hi,other) LOOP
+            FOREACH op IN ARRAY ARRAY['MIN(#)','MAX(#)','-MIN(#)','ABS(MAX(#))'] LOOP
+                q := 'MATCH (n:'||label||') OPTIONAL MATCH (n)-[e:DomainVal]->(b) RETURN '||
+                     replace(op,'#',item.term)||' AS v GROUP BY n';
+                ASSERT pg_temp.extremum_domain(q,item.places,NULL,ARRAY[]::gql.parameter[],item.deferred),q;
+                SELECT array_agg(x ORDER BY x) INTO values_seen FROM
+                    (SELECT (gql.unpack_numeric_scalar(t.v)).exact x FROM gql.request(q) t(v gql.property_scalar)) z;
+                wanted := CASE WHEN label='NoKey' THEN NULL
+                    WHEN op='-MIN(#)' THEN ARRAY[-item.other,-item.lo,NULL]
+                    WHEN op='MIN(#)' THEN ARRAY[item.lo,item.other,NULL]
+                    ELSE ARRAY[item.hi,item.other,NULL] END;
+                ASSERT values_seen IS NOT DISTINCT FROM wanted,q;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=16;
+END $keyed_extrema$;
+ROLLBACK TO numeric_extrema;
+RELEASE numeric_extrema;
+
 -- §§19.6, 20.21 SR 1–3 and 21.2 SR 67. Neither a membership target
 -- nor result precision and scale choose an arithmetic operand type.
 -- ID085 supplies nullable BOOL only when no declaration is available.

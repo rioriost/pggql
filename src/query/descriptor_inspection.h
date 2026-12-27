@@ -226,8 +226,35 @@ family_order(uint32 family)
 	pg_unreachable();
 }
 
-/* Render the declared name only on inspection. Comparisons use the
- * same dimensions without allocating strings on every sort step. */
+/* §§4.12.4 and 4.16.5.1. The declared name consists of keywords.
+ * Precision and scale are separate attributes. In particular, the
+ * name of a general decimal is known even before its scale is fixed. */
+// codeql[cpp/commented-out-code]
+/*@ requires type == \null || \valid_read(type); // @{
+    assigns \nothing; // @{
+*/
+const char *
+gql_numeric_name(const GqlValueType *type)
+{
+	GqlTypeBounds b;
+
+	if (!type || !gql_is_numeric_family(type->family))
+		return NULL;
+	b = type->bounds;
+	if (type->family == GQL_TYPED_FLOAT)
+		return b.kind == GQL_BOUND_FLOAT32 ? "FLOAT32" : "FLOAT64";
+	if (b.kind == GQL_BOUND_SIGNED)
+		return psprintf("INT%d", b.upper);
+	if (b.kind == GQL_BOUND_UNSIGNED)
+		return b.upper == 63 ? "UINT" : psprintf("UINT%d", b.upper);
+	/* The integer test mask alone is not a normalized integer type. */
+	if (type->family == GQL_TYPED_INT)
+		return NULL;
+	return b.kind == GQL_BOUND_UNSIGNED_DECIMAL ? "UNSIGNED DECIMAL" : "DECIMAL";
+}
+
+/* Render the parameterized normal form for concrete descriptors.
+ * Comparisons need not allocate strings on every sort step. */
 // codeql[cpp/commented-out-code]
 /*@ requires type != \null && type->bounds.kind == GQL_BOUND_SIGNED ==> type->bounds.upper >= 1; // @{
     requires type == \null || \valid_read(type); // @{
@@ -270,20 +297,14 @@ gql_numeric_descriptor(const GqlValueType *type, GqlNumericDescriptor *result)
 	precision = numeric_precision(type);
 	if (precision < 1 || type->scale < 0 || type->scale > precision)
 		return false;
-	if (approximate)
-		name = b.kind == GQL_BOUND_FLOAT32 ? "FLOAT32" : "FLOAT64";
-	else if (binary)
-	{
-		/* The legacy bigint range of UINT(10)..UINT(18) has 63
-		 * unsigned bits. Its representative must itself parse to it. */
-		if (b.kind == GQL_BOUND_UNSIGNED && b.upper == 63)
-			name = "UINT(18)";
-		else
-			name = psprintf("%s%d", b.kind == GQL_BOUND_UNSIGNED ? "UINT" : "INT", b.upper);
-	}
-	else
-		name = psprintf("%s(" INT64_FORMAT "," INT64_FORMAT ")", b.kind == GQL_BOUND_UNSIGNED_DECIMAL ?
-						"UNSIGNED DECIMAL" : "DECIMAL", precision, type->scale);
+	name = gql_numeric_name(type);
+	if (!name)
+		return false;
+	if (!approximate && !binary)
+		name = psprintf("%s(" INT64_FORMAT "," INT64_FORMAT ")", name, precision, type->scale);
+	else if (!approximate && b.kind == GQL_BOUND_UNSIGNED && b.upper == 63)
+		/* UINT(10)..UINT(18) use a legacy 63-bit unsigned domain. */
+		name = "UINT(18)";
 	*result = (GqlNumericDescriptor) {
 		.base = gql_type_base(type->family)->name,
 		.preferred = name,

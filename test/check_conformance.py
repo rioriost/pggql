@@ -1682,9 +1682,9 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_iso_flags/null_choice_comparisons", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.9:SR6", "20.9:SR8", "20.21:SR2"):
-            for case in ("numeric_names", "projected_extrema"):
+            for case in ("numeric_names", "projected_extrema", "numeric_extrema", "keyed_extrema"):
                 self.assertIn(f"query_minimum/{case}", rules[key].tests.split(), key)
-            self.assertEqual(rules[key].verdict, "partial", key)
+            self.assertEqual(rules[key].verdict, "pass" if key == "4.16.5.1:D8" else "partial", key)
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.9:SR8", "20.21:SR2"):
             self.assertIn("query_minimum/projected_integer_casts", rules[key].tests.split(), key)
         self.assertIn("query_minimum/unit_ranges", rules["20.9:GR3"].tests.split())
@@ -2083,20 +2083,20 @@ class InventoryTests(unittest.TestCase):
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.21:SR1", "20.21:SR2"):
             self.assertIn("query_minimum/dynamic_scale", rules[key].tests.split())
             self.assertIn("query_minimum/integer_product", rules[key].tests.split())
-            self.assertEqual(rules[key].verdict, "partial")
+            self.assertEqual(rules[key].verdict, "pass" if key == "4.16.5.1:D8" else "partial")
         for key in ("20.21:SR1", "20.21:GR5", "20.9:GR3"):
             self.assertIn("query_type_resolution/wide_replay_scale64", rules[key].tests.split(), key)
             if key != "20.9:GR3":
                 self.assertIn("query_type_resolution/wide_exact_scale64", rules[key].tests.split(), key)
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.21:SR1", "22.20:SR2"):
             self.assertIn("query_minimum/declared_precision", rules[key].tests.split())
-            self.assertEqual(rules[key].verdict, "pass" if key == "22.20:SR2" else "partial")
+            self.assertEqual(rules[key].verdict, "pass" if key in ("4.16.5.1:D8", "22.20:SR2") else "partial")
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.21:SR2", "20.9:SR8"):
             self.assertIn("query_minimum/signed_extrema", rules[key].tests.split())
             self.assertIn("query_type_resolution/integer_property_casts", rules[key].tests.split())
             self.assertIn("query_type_resolution/reduction_fields", rules[key].tests.split())
             self.assertIn("query_minimum/result_sites", rules[key].tests.split())
-            self.assertEqual(rules[key].verdict, "partial")
+            self.assertEqual(rules[key].verdict, "pass" if key == "4.16.5.1:D8" else "partial")
         for key in ("20.7:SR5", "20.9:SR6", "20.9:GR5"):
             self.assertIn("query_type_resolution/count_case_program", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, "pass" if key == "20.9:GR5" else "partial", key)

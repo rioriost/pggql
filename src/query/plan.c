@@ -51533,15 +51533,22 @@ projection_numeric_declaration(const GqlScalarExpr *expr)
 	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
 		return source_column_descriptor(expr->reference);
 	if (expr->request_semantics && expr->kind == GQL_SCALAR_REFERENCE &&
-		expr->reference->unit_extremum && expr->reference->operand)
+		expr->reference->operand &&
+		(expr->reference->unit_extremum ||
+		 (gql_is_vertical_aggregate(expr->reference) && expr->reference->map_property &&
+		  (expr->reference->aggregate == GQL_AGG_MIN || expr->reference->aggregate == GQL_AGG_MAX))))
 	{
 		const GqlExpr *operand = expr->reference->operand;
+		GqlValueType *type;
 
-		/* §20.9 SR 8 c). A singleton MIN or MAX keeps the argument's
-		 * numeric alternatives. A NEXT column's carrier alone cannot
-		 * distinguish the quotient scale from the full exact range. */
+		/* §20.9 SR 8 c). Under a sign or ABS, keep the argument's
+		 * numeric alternatives. A grouped extremum can return NULL
+		 * even if its operand is never NULL. */
 		check_stack_depth();
-		return gql_projection_site_type(operand, source_column_row(operand), false);
+		type = gql_projection_site_type(operand, source_column_row(operand), false);
+		if (expr->reference->unit_extremum || (type->nullable && numeric_alternatives(type)))
+			return type;
+		return NULL;
 	}
 	if (!conditional_operand(expr) && expr->kind != GQL_SCALAR_CAST)
 		return NULL;
@@ -51872,6 +51879,10 @@ gql_projection_site_type(const GqlExpr *expr, const GqlValueType *row, bool unit
 
 		if (gql_is_numeric_family(operand->family) || operand->family == GQL_TYPED_STRING)
 			return gql_type_variant(operand, true);
+		/* Open arithmetic already declares a nullable numeric union.
+		 * Preserve its exact scales and deferred flag on empty groups too. */
+		if (!expr->horizontal && expr->map_property && operand->nullable && numeric_alternatives(operand))
+			return operand;
 	}
 	if (expr->kind == GQL_EXPR_AGGREGATE && supported_numeric_type(expr->type))
 	{
