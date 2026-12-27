@@ -5840,6 +5840,14 @@ lower_constructor_choice(const GqlBindings *bindings, GqlScalarExpr *test)
 	return true;
 }
 
+/* §§20.21 SR 2 and 20.22 SR 4. */
+static bool
+sign_or_abs(const GqlScalarExpr *expr)
+{
+	return monadic_sign(expr) ||
+		(expr->kind == GQL_SCALAR_NUMERIC_FUNC && expr->numeric_func == GQL_NUM_FUNC_ABS);
+}
+
 /* §20.21 SR 2. Parentheses and monadic signs retain the primary's
  * dimensions. A dyadic operation introduces its own result domain. */
 static GqlTypeBounds
@@ -5853,8 +5861,7 @@ factor_bounds(const GqlScalarExpr *expr)
 		const GqlExpr *ref;
 		const GqlValueType *source;
 
-		if (monadic_sign(expr) ||
-			(expr->kind == GQL_SCALAR_NUMERIC_FUNC && expr->numeric_func == GQL_NUM_FUNC_ABS))
+		if (sign_or_abs(expr))
 		{
 			expr = expr->left;
 			continue;
@@ -6086,9 +6093,7 @@ expression_descriptor(const GqlScalarExpr *expr)
 			return gql_value_type(GQL_TYPED_STRING, optional || type->nullable);
 		return optional ? gql_type_variant(type, true) : type;
 	}
-	if (expr->request_semantics && (monadic_sign(expr) ||
-									(expr->kind == GQL_SCALAR_NUMERIC_FUNC &&
-									 expr->numeric_func == GQL_NUM_FUNC_ABS)))
+	if (expr->request_semantics && sign_or_abs(expr))
 	{
 		const GqlScalarExpr *primary = expr;
 
@@ -6096,8 +6101,7 @@ expression_descriptor(const GqlScalarExpr *expr)
 		 * the primary's full numeric descriptor, including IW022. */
 		do
 			primary = primary->left;
-		while (monadic_sign(primary) ||
-			   (primary->kind == GQL_SCALAR_NUMERIC_FUNC && primary->numeric_func == GQL_NUM_FUNC_ABS));
+		while (sign_or_abs(primary));
 		if (primary->kind == GQL_SCALAR_REFERENCE)
 		{
 			/* A projected field also inherits the record's nullability. */
@@ -10087,6 +10091,32 @@ allows_jsonb_extremum(const GqlQuery *query, const GqlExpr *expr)
 	return compound && !OidIsValid(scalar_natural_type(operand->compound));
 }
 
+/* §20.9 SR 8 d) ii), ID095. A projected INTEGER may travel through
+ * a record as JSONB and then enter the reduction as NUMERIC. */
+static bool
+integer_sum_input(const GqlExpr *operand)
+{
+	GqlTypeBounds bounds;
+
+	if (operand->type != NUMERICOID)
+		return operand->type == INT4OID;
+	if (operand->kind == GQL_EXPR_COMPOUND)
+		bounds = factor_bounds(operand->compound);
+	else if (operand->kind == GQL_EXPR_PROPERTY && operand->property_bounds.kind != GQL_BOUND_NONE)
+		bounds = operand->property_bounds;
+	else if (operand->cast_source_column)
+	{
+		const GqlValueType *input = numeric_source_column(operand, source_column_descriptor(operand));
+
+		if (!input)
+			return false;
+		bounds = input->bounds;
+	}
+	else
+		return false;
+	return bounds.kind == GQL_BOUND_SIGNED && bounds.upper == 32;
+}
+
 static void
 resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan,
 							 GqlExpr *expr, Oid graphid, GqlExpressionUse use,
@@ -10422,6 +10452,12 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 			.kind = GQL_SCALAR_REFERENCE, .reference = operand, .position = operand->position
 		};
 
+		/* §20.9 SR 8 d). Resolve LET fields before a sign or ABS
+		 * chooses its carrier. A later binding cannot repair the
+		 * aggregate's published family or declared scale. */
+		if (!expr->horizontal && (expr->aggregate == GQL_AGG_SUM || expr->aggregate == GQL_AGG_AVG) &&
+			operand->kind == GQL_EXPR_COMPOUND && operand->compound->request_semantics)
+			prepare_numeric_fields(operand->compound);
 		check_fixed_element_scalar_operand(query, bindings,
 			operand->kind == GQL_EXPR_COMPOUND ? operand->compound : &ref, NUMERICOID, false);
 	}
@@ -10680,7 +10716,9 @@ resolve_result_expr_internal(GqlQuery *query, GqlBindings *bindings, GqlQueryPla
 		expr->type = aggregate_result_type(expr, FLOAT8OID);
 	else if (extremum || operand->type == FLOAT8OID)
 		expr->type = aggregate_result_type(expr, operand->type);
-	else if (expr->aggregate == GQL_AGG_SUM && operand->type == INT4OID)
+	else if (expr->aggregate == GQL_AGG_SUM &&
+			 (plan->request_semantics && !expr->horizontal ?
+			  integer_sum_input(operand) : operand->type == INT4OID))
 		expr->type = aggregate_result_type(expr, INT8OID);
 	else
 		expr->type = aggregate_result_type(expr, NUMERICOID);
@@ -19272,7 +19310,7 @@ compile_boolean_unit_set(GqlBooleanProgram *program, const GqlExpr *set)
 		kind = GQL_UNIT_SET_AVG_EXACT;
 	else
 		kind = GQL_UNIT_SET_VALUE;
-	if (set->aggregate == GQL_AGG_SUM && input->type == INT4OID)
+	if (set->aggregate == GQL_AGG_SUM && set->type == INT8OID)
 	{
 		/* SUM widens INTEGER to BIGINT, which uses an exact frame. */
 		pq_sendbyte(&program->code, GQL_BOOL_INPUT_EXACT_RESULT);
@@ -23819,7 +23857,7 @@ emit_aggregate_open(StringInfo sql, const GqlExpr *expr, bool request)
 	if (expr->aggregate == GQL_AGG_SUM && request)
 	{
 		appendStringInfo(sql, "gql._request_sum_%s(%s",
-						 expr->operand->type == INT4OID ? "int4" : "numeric",
+						 expr->type == INT8OID || expr->operand->type == INT4OID ? "int4" : "numeric",
 						 expr->distinct ? "DISTINCT " : "");
 		return;
 	}
@@ -24782,21 +24820,22 @@ emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
 					bool wide_unit_count)
 {
 	const GqlExpr *source = gql_projection_input(expr);
-	const GqlValueType *field = NULL;
+	int			sum_scale = -1;
+	bool		pad;
 
 	/* COUNT(*) is emitted directly by emit_result_expr and has no operand. */
 	if (source == NULL)
 		elog(ERROR, "missing operand for GQL aggregate result");
 	/* §20.9 SR 8 d) ii). A record from UNION ALL keeps the JSONB
 	 * scale of its branch. Restore the combined field scale even for
-	 * one contributing row or DISTINCT over equal values. */
+	 * one contributing row or DISTINCT over equal values. Signs and
+	 * ABS preserve the same declaration as the underlying field. */
 	if (plan->request_semantics && expr->aggregate == GQL_AGG_SUM &&
-		source->cast_source_column && source->type == NUMERICOID)
-	{
-		field = numeric_source_column(source, source_column_descriptor(source));
-		if (field && (field->family != GQL_TYPED_DEC || !can_pad_exact_scale(field->scale)))
-			field = NULL;
-	}
+		source->type == NUMERICOID &&
+		(source->cast_source_column ||
+		 (source->kind == GQL_EXPR_COMPOUND && sign_or_abs(source->compound))))
+		sum_scale = exact_descriptor_scale(exact_operand_scale(source, false));
+	pad = can_pad_exact_scale(sum_scale);
 	/* A local reference keeps the aggregate in the unit-table subquery. */
 	if (unit)
 		appendStringInfoString(sql, "(CASE WHEN set_unit.marker THEN ");
@@ -24804,7 +24843,7 @@ emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
 	{
 		/* Direct property slots have no side effects. A non-null value
 		 * is already the common operand of every repetition. */
-		if (source->kind == GQL_EXPR_PROPERTY && !field && !source->row_scalar)
+		if (source->kind == GQL_EXPR_PROPERTY && !pad && !source->row_scalar)
 		{
 			appendStringInfoString(sql, "COALESCE(");
 			emit_result_input_ref(sql, plan, column, source, raw);
@@ -24814,7 +24853,7 @@ emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
 	}
 	else if (warn_null)
 		appendStringInfoString(sql, "gql._set_function_operand(");
-	if (field)
+	if (pad)
 		appendStringInfoString(sql, "pg_catalog.round(");
 	if (gql_is_vertical_aggregate(expr) && expr->aggregate == GQL_AGG_COUNT &&
 		source->kind == GQL_EXPR_SOURCE_COLUMN &&
@@ -24846,8 +24885,8 @@ emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
 		emit_staged_result_scalar(sql, plan, source, column, raw);
 	else
 		emit_result_input_ref(sql, plan, column, source, raw);
-	if (field)
-		appendStringInfo(sql, ", %d)", field->scale);
+	if (pad)
+		appendStringInfo(sql, ", %d)", sum_scale);
 	if (warn_null && expr->sort_repeats)
 	{
 		/* The local ordinal keeps the aggregate in the inner SELECT.
@@ -24856,7 +24895,7 @@ emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
 						 "pg_catalog.generate_series(0,%d) AS ordinal) AS copies "
 						 "WHERE pg_catalog.num_nulls(i) OPERATOR(pg_catalog.>=) 0)",
 						 expr->sort_repeats);
-		if (source->kind == GQL_EXPR_PROPERTY && !field && !source->row_scalar)
+		if (source->kind == GQL_EXPR_PROPERTY && !pad && !source->row_scalar)
 			appendStringInfoChar(sql, ')');
 	}
 	else if (warn_null)

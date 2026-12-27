@@ -1628,6 +1628,12 @@ PostgreSQL の行ポリシーが診断や副作用を生じ得る短縮形では
   エラーの違いは未解決である。
 - NEXT と NEXT SELECT に渡す異種の CASE の FLOAT 型を保持した。
   520個の WHEN を使う式も確認した。UNION を介する異種の入力には未対応部分がある。
+- §20.9 SR8(d) の [SUM と AVG の回帰](../test/sql/query_type_resolution.sql)では、
+  単位表の CHAR_LENGTH、除算、CASE を検査する。ID095 により INT32 の SUM は INT64 で、
+  レコード経由の入力や閉鎖グラフの属性でも変わらない。LET のフィールドに符号や ABS を
+  適用する前に宣言型を解決し、DECIMAL の SUM は入力尺度を保ち、AVG は ID096 の尺度を使う。
+  FLOAT32 の両集約は ID097 により FLOAT64。UNION ALL 後は各行の実体の尺度が短くても
+  共通の宣言尺度で SUM を返す。任意機能を使う対照と必須の式を分け、部分判定を維持した。
 - §4.16.5.1 D8～9、§20.21 SR2、§20.9 SR8 は部分判定。§20.8 SR6 に従い、
   プロパティ参照にまとめた CAST にも対象型を記録する。INT と INT64 の
   [列の宣言](../test/types.c)は NULL 許容の EXACT NUMERIC DATA で、正規名は INT32 と INT64、

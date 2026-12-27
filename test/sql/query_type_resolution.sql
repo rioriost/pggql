@@ -9577,6 +9577,88 @@ BEGIN
     END LOOP;
 END $set_boundaries$;
 
+-- §20.9 SR 8 d). The declared numeric type, including the field
+-- under a sign or ABS, determines the reduction before any row runs.
+DO $reduction_fields$
+DECLARE
+    item record;
+    op text;
+    fn text;
+    q text;
+    target text;
+    expected text;
+    got numeric;
+    want numeric;
+    digits integer;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('RETURN ', 'CHAR_LENGTH(''ab'')', 'INT32', 0, 2),
+        ('RETURN ', 'CHAR_LENGTH(NULL)', 'INT32', 0, NULL),
+        ('RETURN ', '1/2', 'DECIMAL', 1000, 0.5),
+        ('RETURN ', 'CASE WHEN TRUE THEN 7 ELSE 1.234 END', 'DECIMAL', 3, 7),
+        ('LET r = {z:1.20} RETURN ', 'r.z', 'DECIMAL', 2, 1.2),
+        ('LET r TYPED RECORD {z DECIMAL(8,3)} = {z:7} RETURN ', 'r.z', 'DECIMAL', 3, 7),
+        ('LET r TYPED RECORD {z FLOAT32} = {z:7} RETURN ', 'r.z', 'FLOAT', 0, 7),
+        ('LET a TYPED INT = 7 RETURN ', 'a', 'INT32', 0, 7),
+        ('RETURN {z:CHAR_LENGTH(''ab'')} AS r NEXT RETURN ', 'r.z', 'INT32', 0, 2),
+        ('RETURN {z:CAST(7 AS INT64)} AS r NEXT RETURN ', 'r.z', 'INT64', 0, 7),
+        ('RETURN {z:CAST(NULL AS DECIMAL(8,3))} AS r NEXT RETURN ', 'r.z', 'DECIMAL', 3, NULL),
+        ('USE set_sites MATCH (n:Missing) RETURN {z:CHAR_LENGTH(''x'')} AS r NEXT RETURN ',
+            'r.z', 'INT32', 0, NULL)
+    ) t(prefix,arg,kind,s,value) LOOP
+        FOREACH op IN ARRAY ARRAY['%s','+(%s)','-(%s)','ABS(%s)'] LOOP
+            FOREACH fn IN ARRAY ARRAY['SUM','AVG'] LOOP
+                q := item.prefix||fn||'('||format(op,item.arg)||') AS v';
+                IF item.prefix LIKE 'USE %' THEN
+                    q := q||' GROUP BY ()';
+                END IF;
+                digits := item.s + CASE WHEN fn='AVG' THEN 19 ELSE 0 END;
+                IF item.kind='FLOAT' THEN
+                    expected := 'FLOAT64';
+                    target := 'float8';
+                ELSIF fn='SUM' AND item.kind='INT32' THEN
+                    expected := 'INT64';
+                    target := 'bigint';
+                ELSE
+                    expected := format('DECIMAL(%s,%s)',131072+digits,digits);
+                    target := 'numeric';
+                END IF;
+                ASSERT pg_temp.aggregate_site(q,expected,true),q;
+                EXECUTE format('SELECT v::numeric FROM gql.request($1) t(v %s)',target)
+                    INTO STRICT got USING q;
+                want := CASE WHEN op='-(%s)' THEN -item.value ELSE item.value END;
+                ASSERT got IS NOT DISTINCT FROM want AND
+                    (got IS NULL OR target<>'numeric' OR scale(got)=digits),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    -- Each single-row sum uses the combined scale of both records.
+    FOREACH op IN ARRAY ARRAY['%s','+(%s)','-(%s)','ABS(%s)'] LOOP
+        q := 'RETURN {z:1.20} AS r UNION ALL RETURN {z:1.345} AS r NEXT RETURN SUM('||
+            format(op,'r.z')||') AS v';
+        ASSERT pg_temp.aggregate_site(q,'DECIMAL(131075,3)',true),q;
+        ASSERT (SELECT count(*)=2 AND bool_and(scale(v)=3) AND
+                sum(v)=CASE WHEN op='-(%s)' THEN -2.545 ELSE 2.545 END
+                FROM gql.request(q) t(v numeric)),q;
+    END LOOP;
+    q := 'RETURN {z:1.2} AS r UNION ALL RETURN {z:1.200} AS r NEXT
+          RETURN SUM(DISTINCT -r.z) AS v GROUP BY ()';
+    ASSERT pg_temp.aggregate_site(q,'DECIMAL(131075,3)',true),q;
+    ASSERT (SELECT v=-1.2 AND scale(v)=3 FROM gql.request(q) t(v numeric)),q;
+
+    PERFORM gql.execute_ddl('CREATE GRAPH sum_fields { NODE TYPE N LABEL N { v INT32 } }');
+    PERFORM FROM gql.execute('sum_fields','INSERT (:N {v:2147483647}),(:N {v:1})') t(k bigint);
+    FOREACH q IN ARRAY ARRAY[
+        'USE sum_fields MATCH (n:N) RETURN SUM(n.v) AS v GROUP BY ()',
+        'USE sum_fields MATCH (n:N) RETURN n.v AS a NEXT RETURN SUM(a) AS v GROUP BY ()',
+        'USE sum_fields MATCH (n:N) RETURN SUM(DISTINCT ABS(n.v)) AS v GROUP BY ()'
+    ] LOOP
+        ASSERT pg_temp.aggregate_site(q,'INT64',true),q;
+        ASSERT (SELECT v=2147483648 FROM gql.request(q) t(v bigint)),q;
+    END LOOP;
+    PERFORM gql.execute_ddl('DROP GRAPH sum_fields');
+END $reduction_fields$;
+
 DROP FUNCTION pg_temp.aggregate_site(text,text,boolean);
 
 -- §20.9 GR 3. A failing operand must be evaluated even for COUNT and

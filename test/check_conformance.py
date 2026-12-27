@@ -1963,6 +1963,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(rules["20.8:GR4"].scope, "excluded")
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.21:SR2", "20.9:SR8"):
             self.assertIn("query_type_resolution/integer_property_casts", rules[key].tests.split())
+            self.assertIn("query_type_resolution/reduction_fields", rules[key].tests.split())
             self.assertIn("query_minimum/result_sites", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, "partial")
         self.assertEqual(rules["19.4:SR3"].scope, "excluded")
