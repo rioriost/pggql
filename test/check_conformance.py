@@ -1669,6 +1669,11 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_minimum/signed_open_choices", rules[key].tests.split(), key)
         for key in ("19.3:GR2", "19.3:GR3", "20.7:SR1", "20.7:SR2", "20.7:GR2", "20.21:GR5"):
             self.assertIn("query_minimum/wide_comparison_peers", rules[key].tests.split(), key)
+        for key in ("4.8.2:D9", "4.8.2:D10", "20.9:GR3", "20.9:GR5", "20.21:GR5"):
+            self.assertIn("query_minimum/nested_reductions", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, "partial")
+        for key in ("20.9:GR3", "20.21:GR5"):
+            self.assertIn("tap/005_client", rules[key].tests.split())
         for key in ("20.21:SR2", "20.21:GR5", "20.9:GR3", "20.9:GR5"):
             self.assertIn("query_minimum/unit_math", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, "partial")

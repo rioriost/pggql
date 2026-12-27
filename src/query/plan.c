@@ -31525,7 +31525,8 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 		   (ref->aggregate == GQL_AGG_MIN || ref->aggregate == GQL_AGG_MAX)) ||
 		  (ref->unit_numeric_reduction && ref->aggregate == GQL_AGG_SUM)) ||
 		!ref->staged_scalar_input ||
-		ref->staged_input_sql || ref->unit_sort_aggregate || ref->order_key ||
+		(ref->staged_input_sql && (!plan->nested_fixed || !source->unit_extremum_compare)) ||
+		ref->unit_sort_aggregate || ref->order_key ||
 		ref->sort_repeats || ref->checked_distinct ||
 		!(operand = ref->operand) || operand->kind != GQL_EXPR_COMPOUND ||
 		!operand->row_scalar || !operand->compound || operand->type != NUMERICOID ||
@@ -31574,26 +31575,40 @@ wide_unit_exact_value(const GqlScalarExpr *expr, const GqlScalarSource *source)
 	return wide_unit_exact_input(expr, source, false);
 }
 
+/* Bind a deferred input once inside the selected branch. The subquery
+ * sees the outer result row i even for a constant operand. Its caller
+ * then reads the local i.c1, not a column of that outer row. */
+static void
+emit_deferred_scalar_from(StringInfo sql, const GqlExpr *ref)
+{
+	Assert(ref->staged_input_sql != NULL);
+	appendStringInfo(sql, " FROM (SELECT %s AS c1 WHERE pg_catalog.num_nulls(i.*)"
+					 " OPERATOR(pg_catalog.>=) 0 OFFSET 0) AS i", ref->staged_input_sql);
+}
+
 static void
 emit_wide_unit_exact_value(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
 	const GqlExpr *ref = expr->reference;
 	const GqlExpr *operand = ref->operand;
-	GqlScalarSource input = {.row_inputs = psprintf("i.c%d", expr->argument),
+	int			column = ref->staged_input_sql ? 1 : expr->argument;
+	GqlScalarSource input = {.row_inputs = psprintf("i.c%d", column),
 		.has_framed_inputs = operand->has_framed_inputs};
 	bool		warn = set_function_can_eliminate_null(source->staged_result_plan, ref);
 
 	/* Correlate each selected arithmetic subquery, not just its warning wrapper. */
-	input.exact_row_guard = psprintf("pg_catalog.num_nulls(i.c%d) OPERATOR(pg_catalog.>=) 0",
-									expr->argument);
-	appendStringInfo(sql, "(SELECT CASE WHEN pg_catalog.num_nulls(i.c%d) OPERATOR(pg_catalog.>=) 0 THEN ",
-					 expr->argument);
+	input.exact_row_guard = psprintf("pg_catalog.num_nulls(%s) OPERATOR(pg_catalog.>=) 0",
+									input.row_inputs);
+	appendStringInfo(sql, "(SELECT CASE WHEN %s THEN ", input.exact_row_guard);
 	if (warn)
 		appendStringInfoString(sql, "gql._set_function_operand(");
 	emit_wide_exact_comparison_operand(sql, operand->compound, &input, true);
 	if (warn)
 		appendStringInfoString(sql, ", true)");
-	appendStringInfoString(sql, " END OFFSET 0)");
+	appendStringInfoString(sql, " END");
+	if (ref->staged_input_sql)
+		emit_deferred_scalar_from(sql, ref);
+	appendStringInfoString(sql, " OFFSET 0)");
 }
 
 /*
@@ -32647,8 +32662,8 @@ emit_staged_scalar_reference(StringInfo sql, const GqlScalarExpr *expr, const Gq
 		emit_result_expr(sql, plan, 1, ref, true);
 		if (wide != NULL)
 			input->wide_result_sql = wide;
-		appendStringInfo(sql, " FROM (SELECT %s AS c1 WHERE pg_catalog.num_nulls(i.*)"
-						 " OPERATOR(pg_catalog.>=) 0 OFFSET 0) AS i)", ref->staged_input_sql);
+		emit_deferred_scalar_from(sql, ref);
+		appendStringInfoChar(sql, ')');
 	}
 }
 

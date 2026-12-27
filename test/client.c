@@ -1198,6 +1198,7 @@ request_child_exceptions(PGconn *conn, PggqlClientSession *session, Notices *see
 		"SELECT v FROM gql.request($1, ARRAY["
 		"ROW('i',gql.pack_property_scalar('-2147483648'::integer))::gql.parameter,"
 		"ROW('n',gql.pack_exact_scalar(repeat('9',131072)::numeric))::gql.parameter,"
+		"ROW('t',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter,"
 		"ROW('f',gql.pack_property_scalar(1e308::float8))::gql.parameter,"
 		"ROW('m',gql.pack_exact_scalar(2::numeric))::gql.parameter]) AS t(v boolean)";
 	static const char context_prefix[] = "GQL request exception ";
@@ -1217,6 +1218,9 @@ request_child_exceptions(PGconn *conn, PggqlClientSession *session, Notices *see
 		{"RETURN CASE WHEN TRUE THEN TRUE ELSE $missing END AS c", "42000", "error: syntax error or access rule violation"},
 		{"RETURN (NULL+NULL) AS c", "42000", "error: syntax error or access rule violation"},
 		{"RETURN 1/$n AS c", "22003", "error: data exception - numeric value out of range"},
+		/* The child must reach the divisor after consuming the wide product. */
+		{"RETURN SUM(($t*(1/2)))/0>0 AS c", "22012", "error: data exception - division by zero"},
+		{"RETURN MIN(($t*(1/2)))/2>0 AS c", "22003", "error: data exception - numeric value out of range"},
 		{"RETURN -$i AS c", "22003", "error: data exception - numeric value out of range"},
 		{"RETURN 1e-300/1e300 AS c", "22003", "error: data exception - numeric value out of range"},
 		{"RETURN 1/$n+1/0 AS c", "22003", "error: data exception - numeric value out of range"},

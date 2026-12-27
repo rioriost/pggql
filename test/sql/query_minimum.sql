@@ -5027,6 +5027,77 @@ BEGIN
     ASSERT n=207,n;
 END $unit_math$;
 
+-- §§19.4 and 20.9. Evaluate the child projection on each reached
+-- binding. Its value does not decide whether the result is empty.
+DO $nested_reductions$
+DECLARE
+    tiny constant gql.parameter[] := ARRAY[ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    parent constant text := 'MATCH (n:Witness70) OPTIONAL MATCH (n)-[e:Link70]->(b) RETURN ';
+    args gql.parameter[];
+    saved_level text := current_setting('client_min_messages');
+    w text;
+    fn text;
+    a text;
+    item record;
+    child text;
+    q text;
+    detail text;
+    n int := 0;
+BEGIN
+    PERFORM set_config('client_min_messages','error',true);
+    FOREACH w IN ARRAY ARRAY['($x*(1/2))','((1/3)'||repeat('*(1/3)',16)||')'] LOOP
+        args := CASE WHEN w LIKE '%$x%' THEN tiny ELSE ARRAY[]::gql.parameter[] END;
+        FOREACH fn IN ARRAY ARRAY['MIN','MAX','SUM'] LOOP
+            a := fn||'('||w||')';
+            FOR item IN SELECT * FROM (VALUES
+                ('%1$s>0',true),
+                ('%1$s<0',false),
+                ('0e0<%1$s',true),
+                ('-%1$s<0',true),
+                ('%1$s+1>1',true),
+                ('%1$s*0=0',true),
+                ('1/%1$s>0',true),
+                ('%2$s(NULLIF(%3$s,0))>0',true),
+                ('%2$s(NULLIF(%3$s,%3$s))>0',NULL)
+            ) t(expr,result) LOOP
+                child := 'RETURN '||format(item.expr,a,fn,w)||' AS z';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(child)) AND NOT EXISTS (SELECT FROM gql.flag(child,'ctx25')),child;
+                ASSERT (SELECT count(*)=1 AND bool_and(v IS NOT DISTINCT FROM item.result)
+                        FROM gql.request(child,args) t(v boolean)),child;
+                q := 'RETURN EXISTS { '||child||' } AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT (SELECT count(*)=1 AND bool_and(v IS TRUE) FROM gql.request(q,args) t(v boolean)),q;
+                n := n+2;
+            END LOOP;
+            child := 'EXISTS { MATCH (:SliceRow) RETURN '||a||'>0 AS z }';
+            q := 'MATCH (:SliceRow) RETURN '||child||' AS x, '||child||' AS y';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT (SELECT count(*)=2 AND bool_and(x IS TRUE AND y IS TRUE)
+                    FROM gql.request(q,args) t(x boolean,y boolean)),q;
+            -- The outer guard skips the child on the null-extended row.
+            child := 'EXISTS { RETURN '||fn||'(CASE WHEN e IS NULL THEN 1/0 ELSE '||w||' END)>0 AS z }';
+            q := parent||'CASE WHEN e IS NOT NULL THEN '||child||' ELSE FALSE END AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT (SELECT array_agg(v ORDER BY v)=ARRAY[false,true] FROM gql.request(q,args) t(v boolean)),q;
+            q := parent||child||' AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                PERFORM * FROM gql.request(q,args) t(v boolean);
+                ASSERT false,q;
+            EXCEPTION WHEN division_by_zero THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: data exception - division by zero',q;
+            END;
+            q := 'RETURN EXISTS { MATCH (:SliceEmpty) RETURN '||a||'/0>0 AS z } AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            ASSERT (SELECT count(*)=1 AND bool_and(v IS FALSE) FROM gql.request(q,args) t(v boolean)),q;
+            n := n+4;
+        END LOOP;
+    END LOOP;
+    PERFORM set_config('client_min_messages',saved_level,true);
+    ASSERT n=132,n;
+END $nested_reductions$;
+
 -- §19.3 GR 3 a). Compare the numerical values before rounding either
 -- one. At 1 the two exact neighbours below would both round to 1e0.
 DO $wide_comparison_peers$
