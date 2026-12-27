@@ -1950,6 +1950,12 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_type_resolution/dyadic_choices", rules[key].tests.split())
             self.assertIn("query_minimum/result_sites", rules[key].tests.split())
             self.assertEqual(rules[key].verdict, "partial")
+        for key in ("20.21:SR1", "22.19:SR4"):
+            self.assertIn("query_type_resolution/combined_scales", rules[key].tests.split())
+            self.assertIn("query_minimum/result_sites", rules[key].tests.split())
+            self.assertEqual(rules[key].verdict, "partial")
+        for n in range(6, 10):
+            self.assertEqual(rules[f"22.18:SR{n}"].scope, "excluded")
         self.assertEqual(rules["19.4:SR3"].scope, "excluded")
         for key in ("14.10:SR4", "21.3:SR23"):
             self.assertIn("query_minimum/sort_scope", rules[key].tests.split())

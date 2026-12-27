@@ -5095,6 +5095,93 @@ check_dyadic_choice_sites(void)
 			}
 }
 
+/* §§20.21 SR 1, 22.18 SR 6–9 and 22.19 SR 4 d). Inspect the
+ * arithmetic arms before combining them. Static numeric results form
+ * one partition. Already dynamic results supply their own members. */
+static void
+check_combined_arithmetic_sites(void)
+{
+	static const char *const scopes[] = {"MATCH (n:N) RETURN ", "MATCH (n:Missing) RETURN "};
+	static const char *const choices[] = {
+		"CASE WHEN n.b THEN 1.2 ELSE 1.234 END",
+		"CASE n.i WHEN 7 THEN 1.2 ELSE 1.234 END",
+		"COALESCE(1.2,1.234)", "CAST(1.2 AS DECIMAL(6,3))", "1.234"
+	};
+	static const struct
+	{
+		char		op;
+		int			scales[4];
+	} ops[] = {{'+', {1000, 1003, 1002, 1003}},
+			   {'-', {1000, 1003, 1002, 1003}},
+			   {'*', {2000, 2003, 2002, 2005}}};
+
+	for (int i = 0; i < lengthof(scopes); i++)
+		for (int j = 0; j < lengthof(ops); j++)
+		{
+			const char *prefix = scopes[i];
+			char		op = ops[j].op;
+			StringInfoData arms;
+			StringInfoData dynamic;
+
+			initStringInfo(&arms);
+			initStringInfo(&dynamic);
+			for (int k = 0; k < 4; k++)
+			{
+				char	   *pair = psprintf("(CAST(n.i AS INT)/2%s)%c(CAST(n.j AS INT)/2%s)",
+											 k < 2 ? "" : "*1.25", op, k % 2 ? "*1.125" : "");
+				char	   *q = psprintf("%s%s AS v", prefix, pair);
+
+				checked_result_field(fixed_result_query("ctx25", q), "v", GQL_TYPED_DEC, true, ops[j].scales[k]);
+				appendStringInfo(&arms, " WHEN n.i=%d THEN %s", k, pair);
+				appendStringInfo(&dynamic, " WHEN n.i=%d THEN (n.i/2%s)%c(n.j/2%s)",
+								 k, k < 2 ? "" : "*1.25", op, k % 2 ? "*1.125" : "");
+			}
+			for (int approx = 0; approx < 2; approx++)
+			{
+				char	   *q = psprintf("%sCASE%s ELSE %s END AS v", prefix, arms.data, approx ? "1e0" : "NULL");
+
+				checked_result_field(fixed_result_query("ctx25", q), "v", approx ? GQL_TYPED_FLOAT : GQL_TYPED_DEC,
+									 true, approx ? 10 : ops[j].scales[3]);
+			}
+			{
+				char	   *q = psprintf("%sCASE%s ELSE NULL END AS v", prefix, dynamic.data);
+				const GqlValueType *type = checked_result_field(fixed_result_query("ctx25", q),
+																 "v", GQL_TYPED_ANY, true, -1);
+				/* Addition and subtraction have two pairs at scale
+				 * 1003. The union contains that declaration once. */
+				int			count = op == '*' ? 4 : 3;
+				static const int order[] = {0, 2, 1, 3};
+
+				VERIFY(!type->open && list_length(type->members) == count + 1);
+				for (int k = 0; k < count; k++)
+				{
+					const GqlValueType *member = list_nth(type->members, k);
+
+					VERIFY(member->family == GQL_TYPED_DEC && member->scale == ops[j].scales[order[k]]);
+				}
+				VERIFY(((GqlValueType *) llast(type->members))->family == GQL_TYPED_FLOAT);
+			}
+			pfree(dynamic.data);
+			pfree(arms.data);
+			/* The inner static scale is 3, even if the first value
+			 * was selected. The other operand remains dynamic. */
+			for (int k = 0; k < lengthof(choices); k++)
+			{
+				char	   *q = psprintf("%s(%s)%c(n.i/2) AS v", prefix, choices[k], op);
+				char	   *next = psprintf("%s%s AS x,n.i/2 AS y NEXT RETURN x%cy AS v", prefix, choices[k], op);
+				const GqlValueType *a = checked_result_field(fixed_result_query("ctx25", q), "v", GQL_TYPED_ANY, true, -1);
+				const GqlValueType *b = checked_result_field(fixed_result_query("ctx25", next), "v", GQL_TYPED_ANY, true, -1);
+				const GqlValueType *exact;
+
+				VERIFY(!gql_type_precedence(a, b));
+				VERIFY(!a->open && list_length(a->members) == 2);
+				exact = linitial(a->members);
+				VERIFY(exact->family == GQL_TYPED_DEC && exact->scale == (op == '*' ? 1003 : 1000));
+				VERIFY(((GqlValueType *) lsecond(a->members))->family == GQL_TYPED_FLOAT);
+			}
+		}
+}
+
 /* §22.18 SR 7–9. Identical dynamic result types contribute once,
  * irrespective of which numeric arm supplies the result. */
 static void
@@ -6686,6 +6773,7 @@ pg_gql_test_result_sites(PG_FUNCTION_ARGS pg_attribute_unused())
 	check_open_quotient_descriptor();
 	check_choice_arithmetic_sites();
 	check_dyadic_choice_sites();
+	check_combined_arithmetic_sites();
 	check_open_quotient_choices();
 	check_implicit_property_order();
 	q = working_query("RETURN SESSION_USER AS u,TRUE AS b,(UNKNOWN) AS z,NULL AS d,"

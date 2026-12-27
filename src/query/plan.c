@@ -51080,6 +51080,14 @@ numeric_choice_scales(const GqlValueType *type, int *minimum)
 	int			maximum = -1;
 
 	*minimum = GQL_UNKNOWN_EXACT_SCALE;
+	/* §§20.7 and 22.19 SR 4 d). A static numeric CASE has already
+	 * combined its branches. Use that declaration, including in a
+	 * later statement, before considering any dynamic alternatives. */
+	if (type && type->family == GQL_TYPED_DEC && type->scale >= 0)
+	{
+		*minimum = type->scale;
+		return type->scale;
+	}
 	if (!type || !numeric_alternatives(type))
 		return GQL_UNKNOWN_EXACT_SCALE;
 	foreach(cell, type->members)
@@ -51099,21 +51107,29 @@ numeric_choice_scales(const GqlValueType *type, int *minimum)
 	return maximum < 0 ? GQL_UNKNOWN_EXACT_SCALE : maximum;
 }
 
+static const GqlValueType *
+projection_numeric_declaration(const GqlScalarExpr *expr)
+{
+	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
+		return source_column_descriptor(expr->reference);
+	if (!conditional_operand(expr) && expr->kind != GQL_SCALAR_CAST)
+		return NULL;
+	if (expr->request_semantics)
+		return expression_descriptor(expr);
+	/* The flag parser has no working row for a static expression. */
+	return expr->flag_property_type ? expr->flag_property_type : gql_flag_numeric_type(expr);
+}
+
 static int
 projection_operand_scales(const GqlScalarExpr *expr, int *minimum)
 {
+	const GqlValueType *type;
+
 	while (expr && monadic_sign(expr))
 		expr = expr->left;
-	if (conditional_operand(expr))
-	{
-		const GqlValueType *type = expr->request_semantics ?
-			expression_descriptor(expr) : expr->flag_property_type;
-
-		if (type && type->family == GQL_TYPED_ANY)
-			return numeric_choice_scales(type, minimum);
-	}
-	if (expr && expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
-		return numeric_choice_scales(source_column_descriptor(expr->reference), minimum);
+	type = expr ? projection_numeric_declaration(expr) : NULL;
+	if (type)
+		return numeric_choice_scales(type, minimum);
 	*minimum = known_projection_exact_scale(expr);
 	return *minimum;
 }
@@ -51124,6 +51140,7 @@ projection_operand_scales(const GqlScalarExpr *expr, int *minimum)
 static int
 known_projection_exact_scale(const GqlScalarExpr *expr)
 {
+	const GqlValueType *declared;
 	int			left;
 	int			right;
 	int			left_min;
@@ -51132,6 +51149,13 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 	check_stack_depth();
 	if (!expr)
 		return GQL_UNKNOWN_EXACT_SCALE;
+	/* A captured factor needs one unambiguous exact scale. */
+	declared = projection_numeric_declaration(expr);
+	if (declared)
+	{
+		left = numeric_choice_scales(declared, &left_min);
+		return left == left_min ? left : GQL_UNKNOWN_EXACT_SCALE;
+	}
 	/* §20.7 SR 1 b, SR 5. The comparison operand of NULLIF
 	 * contributes no result. Inspect only the value-producing arms,
 	 * using the same rules under signs and nested choices as at the
@@ -51162,12 +51186,6 @@ known_projection_exact_scale(const GqlScalarExpr *expr)
 		}
 		list_free(results);
 		return scale;
-	}
-	/* A captured factor needs one unambiguous exact scale. */
-	if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->kind == GQL_EXPR_SOURCE_COLUMN)
-	{
-		left = numeric_choice_scales(source_column_descriptor(expr->reference), &left_min);
-		return left == left_min ? left : GQL_UNKNOWN_EXACT_SCALE;
 	}
 	if (expr->kind == GQL_SCALAR_LITERAL && !expr->value.parameter)
 	{

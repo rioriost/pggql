@@ -4835,6 +4835,58 @@ BEGIN
     END LOOP;
 END $dyadic_choices$;
 
+-- §20.21 SR 1 fixes each pair before §22.18 and §22.19 combine
+-- the CASE results. A static FLOAT contributes even when its arm
+-- is not selected. An existing dynamic result retains its numeric tag.
+DO $combined_scales$
+DECLARE
+    prefix constant text := 'MATCH (n:Numbers) RETURN ';
+    item record;
+    op text;
+    pair text;
+    arms text;
+    typed text;
+    q text;
+    v numeric;
+    r record;
+    flags text[];
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('+',7.0,1000,1003), ('-',0.0,1000,1003), ('*',12.25,2000,2005)
+    ) AS cases(symbol,want,chosen,combined) LOOP
+        op := item.symbol;
+        pair := '(n.i/2)'||op||'(n.i/2)';
+        arms := 'CASE WHEN n.b THEN '||pair||
+            ' WHEN FALSE THEN (n.i/2)'||op||'(n.i/2*1.125)'||
+            ' WHEN FALSE THEN (n.i/2*1.25)'||op||'(n.i/2)'||
+            ' WHEN FALSE THEN (n.i/2*1.25)'||op||'(n.i/2*1.125)';
+        typed := replace(arms,'n.i','CAST(n.i AS INT)');
+        q := prefix||typed||' ELSE NULL END AS v';
+        SELECT t.v INTO STRICT v FROM gql.request(q) t(v numeric);
+        ASSERT v=item.want AND scale(v)=item.combined,q;
+        q := prefix||typed||' ELSE 1e0 END AS v';
+        ASSERT (SELECT t.v=item.want::float8 FROM gql.request(q) t(v float8)),q;
+        q := prefix||arms||' ELSE NULL END AS v';
+        SELECT u.* INTO STRICT r FROM gql.request(q) t(v gql.property_scalar),
+            LATERAL gql.unpack_numeric_scalar(t.v) u;
+        ASSERT r.exact=item.want AND scale(r.exact)=item.chosen AND r.approximate IS NULL,q;
+    END LOOP;
+    -- Equal declarations at the outer CASE require only GV65. A
+    -- different exact scale in the alternative also requires GV67.
+    FOREACH pair IN ARRAY ARRAY['CASE WHEN n.b THEN 1.2 ELSE 1.234 END','COALESCE(1.2,1.234)'] LOOP
+        FOREACH op IN ARRAY ARRAY['+','-','*'] LOOP
+            FOREACH typed IN ARRAY ARRAY['1.234','1.2'] LOOP
+                q := prefix||'CASE WHEN n.b THEN ('||pair||')'||op||'(n.i/2) ELSE '||
+                    typed||op||'(n.i/2) END AS v';
+                flags := ARRAY(SELECT feature_id FROM gql.flag(q,'type_resolution')
+                    WHERE character_position=26 ORDER BY feature_id);
+                ASSERT flags=CASE WHEN op='*' AND typed='1.2' THEN ARRAY['GV65','GV67']
+                    ELSE ARRAY['GV65'] END,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $combined_scales$;
+
 -- GQ20. A scalar with a closed set of alternatives must keep its
 -- selected numeric tag across NEXT. Both the direct and NEXT
 -- forms use a closed result type. An exact 1 would round differently here.
