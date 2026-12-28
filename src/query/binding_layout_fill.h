@@ -7,7 +7,7 @@
  * resolved expression. The caller allocates the occupied slots. */
 // codeql[cpp/commented-out-code]
 /*@ requires \valid_read(input); // @{
-    requires 0 <= count == type_count(input->projections) <= GQL_QUERY_MAX_INPUT_COLUMNS; // @{
+    requires 0 <= count == type_count(input->projections) <= MaxTupleAttributeNumber; // @{
     requires \valid(&layout->producer) && \valid(&layout->count); // @{
     requires count == 0 || \valid(&layout->columns[0]+(0..count-1)); // @{
     requires \separated(input,&layout->producer,&layout->count,&layout->columns[0]+(0..count-1)); // @{

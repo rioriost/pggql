@@ -13869,13 +13869,15 @@ equivalent_result_expr(const GqlExpr *left, const GqlExpr *right)
 static int
 append_result_input(const GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr)
 {
-	/* Fixed request sort keys and staged scalar inputs stay in SQL, not the executor's tuple buffers. */
+	/* Fixed request grouping, sort keys and staged scalar inputs stay in
+	 * SQL, outside the executor's bounded path buffers. */
 	if (list_length(plan->result_inputs) >= GQL_QUERY_MAX_INPUT_COLUMNS &&
-		!((expr->order_key || expr->staged_scalar_input) &&
+		!((expr->order_key || expr->staged_scalar_input || expr->group_key) &&
 		  request_reference_diagnostics(query) && can_stage_fixed_predicates(query)))
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("too many GQL result inputs"),
+				 plan->request_semantics ? gql_request_limit_detail() : 0,
 				 internalerrquery(query->source),
 				 internalerrposition(expr->position)));
 	if (plan->result_inputs == query->projections)
@@ -15060,17 +15062,15 @@ expand_return_star(GqlQuery *query, const GqlBindings *bindings, const int *inhe
 		if (same_name(previous, name))
 			continue;
 		previous = name;
-		if (list_length(query->projections) == GQL_QUERY_MAX_COLUMNS)
-		{
-			int			sqlstate = request_reference_diagnostics(query) ?
-				ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION : ERRCODE_PROGRAM_LIMIT_EXCEEDED;
-
+		if (list_length(query->projections) >=
+			(request_reference_diagnostics(query) && can_stage_fixed_predicates(query) ?
+			 MaxTupleAttributeNumber : GQL_QUERY_MAX_COLUMNS))
 			ereport(ERROR,
-					(annotation_errcode(query, sqlstate),
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					 errmsg("too many GQL result columns"),
+					 request_reference_diagnostics(query) ? gql_request_limit_detail() : 0,
 					 internalerrquery(query->source),
 					 internalerrposition(query->return_star_position)));
-		}
 		if (query->star_values != NIL)
 		{
 			ListCell   *item;
@@ -16132,6 +16132,15 @@ resolve_result_layout(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *plan
 	if (query->capture_match_references && !query->distinct && can_stage_fixed_predicates(query))
 		append_call_match_references(query, bindings,
 									 plan->visible_group_results ? plan->visible_group_results : query->projections);
+	/* The SQL target list also carries non-public references and keys.
+	 * These count toward the physical tuple width, not the GQL heading. */
+	if (list_length(query->projections) > MaxTupleAttributeNumber)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("too many GQL result inputs"),
+				 plan->request_semantics ? gql_request_limit_detail() : 0,
+				 internalerrquery(query->source),
+				 internalerrposition(((GqlExpr *) list_nth(query->projections, MaxTupleAttributeNumber))->position)));
 	plan->result_inputs = query->projections;
 	resolve_projection_aggregates(query, bindings);
 	/* §14.12 SR 21, 27 and §14.11 GR 3b. Without a grouping list the
@@ -16777,7 +16786,7 @@ resolve_read_input_order(GqlQuery *query, GqlBindings *bindings, GqlQueryPlan *p
 			columns += list_length(page->order_by);
 		/* Successive sorts need only their own keys and the incoming working row. */
 		query->batched_input_order = query->input_page.next != NULL ||
-			columns > GQL_FIXED_SORT_BATCH_THRESHOLD ||
+			(gql_has_page(&query->input_page) && columns > GQL_FIXED_SORT_BATCH_THRESHOLD) ||
 			(query->grouping != GQL_GROUP_NONE && query->input_page.order_by != NIL);
 
 		/* §16.17 SR 5. A deferred aggregate can read an unprojected
@@ -27622,7 +27631,8 @@ emit_projected_batches(StringInfo sql, const GqlQuery *query, GqlQuery *scope,
 
 	if (width <= 0)
 		ereport(ERROR, (errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						errmsg("too many GQL projected sort inputs")));
+						errmsg("too many GQL projected sort inputs"),
+						plan->request_semantics ? gql_request_limit_detail() : 0));
 	while (start < list_length(keys))
 	{
 		int			count = Min(width, list_length(keys) - start);

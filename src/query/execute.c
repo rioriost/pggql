@@ -847,7 +847,9 @@ typedef struct GqlQueryOutput
 	TupleTableSlot *input;
 	Tuplestorestate *result_input;
 	GqlResultPage page;
-	Oid			casts[GQL_QUERY_MAX_INPUT_COLUMNS];
+	Oid		   *casts;
+	Datum	   *values;
+	bool	   *nulls;
 	Bitmapset  *frame_casts;
 	Bitmapset  *float_casts;
 	MemoryContext cast_context;
@@ -2007,7 +2009,7 @@ check_projected_desc(TupleDesc desc, const GqlQueryOutput *projection)
 {
 	if (projection == NULL)
 		return;
-	if (desc->natts != projection->desc->natts || desc->natts > GQL_QUERY_MAX_COLUMNS)
+	if (desc->natts != projection->desc->natts)
 		elog(ERROR, "unexpected GQL result projection width");
 	for (int i = 0; i < desc->natts; i++)
 	{
@@ -2059,14 +2061,16 @@ result_receiver_receive(TupleTableSlot *slot, DestReceiver *self)
 	{
 		if (receiver->projection != NULL)
 		{
-			Datum		values[GQL_QUERY_MAX_COLUMNS];
-			bool		nulls[GQL_QUERY_MAX_COLUMNS];
+			GqlQueryOutput *projection = receiver->projection;
+			int			columns = projection->desc->natts;
 			HeapTuple	tuple;
 
+			if (slot->tts_tupleDescriptor->natts != columns)
+				elog(ERROR, "unexpected GQL result slot width");
 			slot_getallattrs(slot);
-			memcpy(values, slot->tts_values, slot->tts_tupleDescriptor->natts * sizeof(Datum));
-			memcpy(nulls, slot->tts_isnull, slot->tts_tupleDescriptor->natts * sizeof(bool));
-			tuple = form_projected_tuple(receiver->projection, values, nulls);
+			memcpy(projection->values, slot->tts_values, columns * sizeof(Datum));
+			memcpy(projection->nulls, slot->tts_isnull, columns * sizeof(bool));
+			tuple = form_projected_tuple(projection, projection->values, projection->nulls);
 			tuplestore_puttuple(receiver->page->store, tuple);
 			heap_freetuple(tuple);
 		}
@@ -4301,6 +4305,8 @@ fetch_result_rows(Portal portal, GqlResultPage *page, bool apply_window, GqlQuer
 		CHECK_FOR_INTERRUPTS();
 		SPI_cursor_fetch(portal, true, apply_window ? 128 : Min(128, page->max_rows - rows + 1));
 		fetched = SPI_processed;
+		if (fetched && projection != NULL && SPI_tuptable->tupdesc->natts != projection->desc->natts)
+			elog(ERROR, "unexpected GQL result batch width");
 		if (!apply_window)
 		{
 			rows += (int) fetched;
@@ -4313,11 +4319,8 @@ fetch_result_rows(Portal portal, GqlResultPage *page, bool apply_window, GqlQuer
 
 				if (projection != NULL)
 				{
-					Datum		values[GQL_QUERY_MAX_COLUMNS];
-					bool		nulls[GQL_QUERY_MAX_COLUMNS];
-
-					heap_deform_tuple(tuple, SPI_tuptable->tupdesc, values, nulls);
-					tuple = form_projected_tuple(projection, values, nulls);
+					heap_deform_tuple(tuple, SPI_tuptable->tupdesc, projection->values, projection->nulls);
+					tuple = form_projected_tuple(projection, projection->values, projection->nulls);
 				}
 				tuplestore_puttuple(page->store, tuple);
 				if (projection != NULL)
@@ -6888,6 +6891,14 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, GqlRequestCont
 			 (session_request && !query->is_select)) &&
 			attr->atttypid == gql_compatible_request_projection_type(expr))
 		{
+			if (output.casts == NULL)
+			{
+				/* Reuse one row outside the resettable cast context. Streaming
+				 * paths can also index casts by their input column number. */
+				output.casts = palloc0_array(Oid, Max(result_desc->natts, GQL_QUERY_MAX_INPUT_COLUMNS));
+				output.values = palloc_array(Datum, result_desc->natts);
+				output.nulls = palloc_array(bool, result_desc->natts);
+			}
 			type = output.casts[column] = attr->atttypid;
 			if (expr->type == FLOAT8OID)
 				output.float_casts = bms_add_member(output.float_casts, column);
@@ -6924,8 +6935,15 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, GqlRequestCont
 	}
 	input_columns = list_length(plan->result_inputs);
 	output.desc = result_desc;
-	Assert((plan->result_sql == NULL && (writable || !gql_streams_paths(query))) ||
-		   input_columns <= GQL_QUERY_MAX_INPUT_COLUMNS);
+	/* Only fixed reads can return a wide SQL tuple. Keep the streaming
+	 * and mutation buffers bounded independently of star expansion. */
+	if (((writable || gql_streams_paths(query)) && result_desc->natts > GQL_QUERY_MAX_COLUMNS) ||
+		((plan->result_sql != NULL || (!writable && gql_streams_paths(query))) &&
+		 input_columns > GQL_QUERY_MAX_INPUT_COLUMNS))
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("too many GQL result inputs"),
+				 session_request ? gql_request_limit_detail() : 0));
 	if (plan->result_sql != NULL)
 	{
 		/* The path stage buffers operands, not RETURN values. A scalar
@@ -6973,6 +6991,8 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, GqlRequestCont
 			}
 			if (check_property && !raw)
 			{
+				if (output.casts == NULL)
+					output.casts = palloc0_array(Oid, GQL_QUERY_MAX_INPUT_COLUMNS);
 				output.casts[column] = input->type;
 				if (output.cast_context == NULL)
 					output.cast_context = AllocSetContextCreate(query_context, "GQL path projection",

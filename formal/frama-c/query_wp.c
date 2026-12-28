@@ -37,7 +37,8 @@ extern struct GqlIterationFilter wp_filter;
 #define Min(a,b) ((a) < (b) ? (a) : (b))
 /* Model the planner's bounded binding slots. Only the header and the
  * occupied part of this trailing array are read by the lookup. */
-#define FLEXIBLE_ARRAY_MEMBER GQL_QUERY_MAX_INPUT_COLUMNS
+#define MaxTupleAttributeNumber 1664
+#define FLEXIBLE_ARRAY_MEMBER MaxTupleAttributeNumber
 #define NIL ((List *) 0)
 #define OidIsValid(oid) ((oid) != 0)
 /* Only equality matters in the carrier algebra. PostgreSQL supplies
@@ -103,7 +104,6 @@ typedef struct MemoryContextData *MemoryContext;
 #include "../../src/query/parse_domain.h"
 #include "../../src/query/record_width.h"
 #define InvalidOid ((Oid) 0)
-#define MaxTupleAttributeNumber 1664
 #include "../../src/query/plan_domain.h"
 typedef struct Tuplestorestate Tuplestorestate;
 #define C_COLLATION_OID 950

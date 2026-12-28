@@ -839,8 +839,8 @@ Fixed non-selective `RETURN` queries use GQL scalar comparisons for terminal,
 pre-`RETURN`, and inter-`MATCH` ordering, with `22G04` for incomparable keys
 even before an empty page (§16.17, §19.3). Requests check later dynamic
 scalar keys even when earlier keys already distinguish the rows.
-Input and terminal `ORDER BY` in these requests do not share the 64-field
-`RETURN` limit or the result-expression term budget. The term limit applies
+Input and terminal `ORDER BY` in these requests do not share the
+`RETURN` column limit or the result-expression term budget. The term limit applies
 separately to each sort key, and fixed `gql.request` reads also compact and
 evaluate wide conditional expressions (>512 scalar terms) in explicit
 `GROUP BY` keys, grouped aggregate operands, and terminal `ORDER BY` keys
@@ -926,7 +926,7 @@ both the request and Flagger APIs. `DISTINCT`, correlated quoted `RETURN *`,
 and `22G04` and `42000` diagnostics were checked separately.
 Fixed ambient `RETURN` lists in requests and the Flagger also apply the
 scalar term limit separately to each item, not to the result record as a
-whole (§14.11). This includes nested `EXISTS`; the 64-field limit still applies.
+whole (§14.11). This includes nested `EXISTS`. See IL015 for SQL width limits.
 In fixed-length `RETURN` and fixed, non-selective predicates (clause and inline `WHERE`, including inside `EXISTS`), a flat prefix of additions and subtractions of plain
 decimal integer literals (up to 19 digits each, optionally signed) is folded
 before the scalar term limit when necessary, while preserving the ordinary term limit on non-fixed and write predicates and evaluating folded or replayed integer additions inside wide bytecode conditionals, predicates, and input `ORDER BY` keys. The source budget bounds every
@@ -1106,8 +1106,8 @@ used as primaries, and direct SQL retain their usual limits.
 Unit-table `COUNT(*)` inside a request projection does not reserve a staged
 operand column. If a fixed, ungrouped request would otherwise exceed 256
 staged columns, private `RETURN` operands evaluate locally on each qualified
-row instead of occupying separate columns. The 64-field result, per-item
-expression limits and direct SQL staging limits are unchanged.
+row instead of occupying separate columns. Per-item expression limits and
+direct SQL staging limits are unchanged.
 In that scope, `RETURN DISTINCT` also reports `22G04` for incomparable
 JSONB-backed or typed open-property scalars in any projected column, even
 without `ORDER BY` (§14.11, §22.12). General constructed values are not covered.
@@ -1639,7 +1639,7 @@ supported contexts described above, not to the full language.
 | `IL001`, `IL002` | In `native-typed-v3` open graphs, label counts range from 0 to 16 for nodes and are exactly 1 for edges. The maximum is 65,536 properties per element, including explicit NULL members, with a separate 16 MiB map storage limit. PostgreSQL 18.7 public requests read values at these bounds in a request-created graph. SQL storage rejected 17 node labels, an empty edge label, 65,537 properties on either kind of element, and a map one byte over 16 MiB. Legacy JSONB was a read control, not a check of native storage limits. |
 | `IL009` | Supported variable-length character string concatenation has a minimum result length of zero, including with framed strings. |
 | `IL010`, `IL013`, `IV023` | An unsigned integer token may contain up to 131,072 digits, excluding separators and its radix prefix. Supported scalar strings have a 131,072-character limit, measured in characters, not bytes. In fixed `gql.request` reads, evaluated scalar property values are checked in projections, comparisons, map and inline predicates, input sorts, and explicit `EXISTS` query projections; an oversized legacy JSONB string reports `22001` even if only its trailing U+0020 exceeds the limit. No value is checked on an empty match or in a skipped arm. Where an operation permits truncation of excess whitespace, only U+0020 can be discarded. |
-| `IL015` (record types) | A GQL record has at most 524,288 fields. A name shared by two records counts once after amendment. The 2 MiB source limit and expression limits can be reached earlier. The SQL interface accepts at most 64 `RETURN` columns including fields expanded from `RETURN *`. A wider `RETURN` in `gql.request` fails annotation with `42000` and status detail, even in an unevaluated arm. The direct SQL query API retains `54000`. |
+| `IL015` (record types) | A GQL record has at most 524,288 fields. A name shared by two records counts once after amendment. The 2 MiB source limit and expression limits can be reached earlier. Fixed, non-selective read requests and the Flagger allow up to 1,664 explicit `RETURN` items. Star expansion in the request follows the same bound. Private columns also consume SQL target slots. Exceeding the checked tuple limit raises `54000` with status detail in a request. A PostgreSQL column definition list accepts up to 1,600 columns. Direct SQL queries retain their 64-column limit. |
 | `IL020`, `IW015`, `IW016` | The [request catalog](phase_2_graph_ddl_en.md) exposes one unnamed root schema, also the home and current schema. Bare `name`, `/name`, `./name`, `CURRENT_SCHEMA/name`, and `HOME_SCHEMA/name` address the same logical graph. Directory depth is zero: pggql does not create or populate GQL directories or provision graphs in the root automatically. PostgreSQL storage schemas are not GQL directories. |
 | `ID022`, `IA015`, `IW014`, `IW023` | Supported UTF-8 comparisons use `UCS_BASIC` without padding. A canonical name is its exact decoded spelling. No pair of names is classified as visually confusable. |
 | `IE003` | The UTF-8 bare-name profile follows UAX31-R1-2, with UAX31-R1-1 as its base. Use the server Unicode version’s `XID_Start` plus U+005F for Start, `XID_Continue` for Continue, and an empty Medial set. Remove the §21.3 forbidden categories from both sets (in particular `Cf` removes U+200C and U+200D). Require 1–127 characters and exclude spellings whose case-normal form is a reserved word. A bare general parameter name may also start with a Continue character. |

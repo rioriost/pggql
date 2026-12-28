@@ -1478,23 +1478,41 @@ BEGIN
             INTO rows USING 'RETURN ' || projections;
         ASSERT rows = 1, 'a 64-field RETURN preserves its first and last fields';
 
+        statement := 'RETURN ' || projections || ', 65 AS c65';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(statement));
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(statement,'ddl_request_home'));
+        EXECUTE format('SELECT count(*) FROM gql.request($1) AS t(%s,c65 numeric) WHERE c1=1 AND c65=65',definitions)
+            INTO rows USING statement;
+        ASSERT rows = 1;
+        BEGIN
+            PERFORM FROM gql.request(statement) AS t(hit boolean);
+            RAISE EXCEPTION 'accepted the wrong SQL receiver width';
+        EXCEPTION WHEN datatype_mismatch THEN
+            ASSERT SQLERRM = 'GQL result column count does not match RETURN', SQLERRM;
+        END;
+        BEGIN
+            EXECUTE format('SELECT * FROM gql.request($1) AS t(bad numeric,%s)',definitions)
+                USING 'RETURN 1 / 0 AS bad, ' || projections;
+            RAISE EXCEPTION 'failed to evaluate the 65-field projection';
+        EXCEPTION WHEN division_by_zero THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail = 'Status: error: data exception - division by zero', detail;
+        END;
         FOR statement IN VALUES
             ('RETURN 1 / 0 AS bad, ' || projections),
-            ('MATCH ' || patterns || ', (n65) RETURN *'),
-            ('RETURN CASE WHEN FALSE THEN EXISTS { RETURN ' || projections || ', 65 AS c65 }
-                          ELSE TRUE END AS hit'),
-            ('RETURN CASE WHEN FALSE THEN EXISTS { MATCH ' || patterns || ', (n65) RETURN * }
-                          ELSE TRUE END AS hit')
+            ('MATCH ' || patterns || ', (n65) RETURN *')
         LOOP
-            BEGIN
-                PERFORM FROM gql.request(statement) AS t(hit boolean);
-                RAISE EXCEPTION 'a request accepted a 65-field result record: %', statement;
-            EXCEPTION WHEN SQLSTATE '42000' THEN
-                GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
-                ASSERT SQLERRM = 'too many GQL result columns'
-                    AND detail = 'Status: error: syntax error or access rule violation', SQLERRM;
-            END;
+            ASSERT (SELECT hit FROM gql.request('RETURN CASE WHEN FALSE THEN EXISTS { ' || statement ||
+                ' } ELSE TRUE END AS hit') AS t(hit boolean)), statement;
         END LOOP;
+        BEGIN
+            PERFORM FROM gql.request('RETURN 1 / 0 AS bad, ' || projections || ', TRUE AS "c1"') AS t(hit boolean);
+            RAISE EXCEPTION 'missed a duplicate alias after column 64';
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT SQLERRM = 'duplicate GQL RETURN alias "c1"'
+                AND detail = 'Status: error: syntax error or access rule violation', SQLERRM;
+        END;
         BEGIN
             PERFORM FROM gql.query(NULL, 'RETURN ' || projections || ', 65 AS c65') AS t(hit boolean);
             RAISE EXCEPTION 'a direct query accepted a 65-field result record';
@@ -1516,12 +1534,9 @@ BEGIN
         ASSERT (SELECT v = 256 AND other = 1 FROM gql.request(
             'RETURN ' || repeat('1 + ', 255) || '+1 AS v, 1 AS other')
             AS t(v numeric, other numeric)), 'one item at the term limit leaves room for the next';
-        BEGIN
-            PERFORM FROM gql.request(statement || ', 65 AS c65') AS t(hit boolean);
-            RAISE EXCEPTION 'a wide request no longer checks the result record width';
-        EXCEPTION WHEN SQLSTATE '42000' THEN
-            ASSERT SQLERRM = 'too many GQL result columns', SQLERRM;
-        END;
+        EXECUTE format('SELECT count(*) FROM gql.request($1) AS t(%s,c65 numeric) WHERE c64=70 AND c65=65',definitions)
+            INTO rows USING statement || ', 65 AS c65';
+        ASSERT rows = 1, 'per-item term budgets also apply beyond the direct API width';
         BEGIN
             PERFORM FROM gql.query(NULL, statement) AS t(hit boolean);
             RAISE EXCEPTION 'a direct query no longer enforces the shared result term limit';

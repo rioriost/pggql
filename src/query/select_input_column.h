@@ -21,7 +21,7 @@
     predicate select_input_projection_readable{L}(GqlExpr *expr) =
       \valid_read(expr) && (expr->alias != \null ==> valid_read_string(expr->alias)); // @{
     predicate indexed_select_input_column_readable{L}(GqlBindingLayout *layout,char *name) =
-      0 <= layout->count <= GQL_QUERY_MAX_INPUT_COLUMNS &&
+      0 <= layout->count <= MaxTupleAttributeNumber &&
       (layout->count == 0 || \valid_read(&layout->columns[0]+(0..layout->count-1))) &&
       (\let i = binding_column_position(&layout->columns[0],layout->count,name);
          i >= 0 ==> !layout->columns[i].field->private_reference_result &&

@@ -7856,7 +7856,7 @@ stage_call_match(GqlParser *parser, GqlQuery *body)
 	}
 }
 
-static void project_let_fields(GqlParser *parser, GqlQuery *query);
+static void project_let_fields(GqlParser *parser, GqlQuery *query, bool fixed_return);
 
 /* §15.2. Import a LET value, not a copy of its initializer: names
  * used to compute it can be absent from the explicit scope clause. */
@@ -7869,7 +7869,7 @@ stage_call_let(GqlParser *parser, GqlQuery *query)
 
 	if (!query->let_names)
 		return;
-	project_let_fields(parser, query);
+	project_let_fields(parser, query, false);
 	if (!query->star_values)
 		return;
 	/* A NEXT heading, unlike a staged MATCH, has already completed
@@ -16028,8 +16028,17 @@ project_binding(const GqlLetBinding *b)
 	return proj;
 }
 
+/* Fixed read requests project through PostgreSQL tuples. The smaller
+ * direct API and streaming buffers are unrelated to IL015. */
 static void
-project_let_fields(GqlParser *parser, GqlQuery *query)
+check_projection_width(GqlParser *parser, int count, bool fixed_return)
+{
+	if (count >= (fixed_return ? MaxTupleAttributeNumber : GQL_QUERY_MAX_COLUMNS))
+		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL result columns");
+}
+
+static void
+project_let_fields(GqlParser *parser, GqlQuery *query, bool fixed_return)
 {
 	ListCell   *cell;
 
@@ -16039,9 +16048,7 @@ project_let_fields(GqlParser *parser, GqlQuery *query)
 
 		if (b->owner != query)
 			continue;
-		if (list_length(query->star_values) == GQL_QUERY_MAX_COLUMNS)
-			parse_error(parser, parser->request_syntax ? ERRCODE_SYNTAX_ERROR :
-						ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL result columns");
+		check_projection_width(parser, list_length(query->star_values), fixed_return);
 		query->star_values = lappend(query->star_values, project_binding(b));
 	}
 }
@@ -16057,7 +16064,7 @@ parse_result_items(GqlParser *parser, GqlQuery *query, bool select)
 	 */
 	GqlScalarContext context = query->mutation != GQL_MUTATION_NONE ? GQL_SCALAR_RESULT :
 		select ? GQL_SCALAR_PROJECTION : GQL_SCALAR_RETURN;
-	bool		per_item_terms = context == GQL_SCALAR_RETURN && !query->quantified &&
+	bool		fixed_return = context == GQL_SCALAR_RETURN && !query->quantified &&
 		!gql_has_path_selection(query) && (parser->request_syntax || parser->flags != NULL);
 	const char *clause = select ? "SELECT" : "RETURN";
 	const char *star_error = select ? "GQL SELECT * must be the entire select list" :
@@ -16079,7 +16086,7 @@ parse_result_items(GqlParser *parser, GqlQuery *query, bool select)
 		if (parser->token == ',' || keyword(parser, "AS"))
 			parse_error(parser, ERRCODE_SYNTAX_ERROR, star_error);
 		if (!select)
-			project_let_fields(parser, query);
+			project_let_fields(parser, query, fixed_return);
 	}
 	else
 	{
@@ -16090,11 +16097,9 @@ parse_result_items(GqlParser *parser, GqlQuery *query, bool select)
 			GqlParser	start = *parser;
 			GqlExpr    *expr;
 
-			if (list_length(query->projections) == GQL_QUERY_MAX_COLUMNS)
-				parse_error(parser, parser->request_syntax && !select ? ERRCODE_SYNTAX_ERROR :
-							ERRCODE_PROGRAM_LIMIT_EXCEEDED, "too many GQL result columns");
-			parser->wide_result_arms = per_item_terms;
-			if (per_item_terms)
+			check_projection_width(parser, list_length(query->projections), fixed_return);
+			parser->wide_result_arms = fixed_return;
+			if (fixed_return)
 			{
 				parser->nresult_terms = 0;
 				parser->nscalar_terms = 0;
@@ -16103,7 +16108,7 @@ parse_result_items(GqlParser *parser, GqlQuery *query, bool select)
 			/* §14.11 CR 1 applies during static flagging as well. */
 			if (!select && keyword(&start, "NO") && keyword(parser, "BINDINGS"))
 				parse_error(&start, ERRCODE_SYNTAX_ERROR, "GQL RETURN NO BINDINGS is not allowed");
-			if (per_item_terms)
+			if (fixed_return)
 			{
 				GqlExpr    *input = expr->kind == GQL_EXPR_AGGREGATE ? expr->operand : expr;
 

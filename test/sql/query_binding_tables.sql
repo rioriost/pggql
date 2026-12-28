@@ -996,6 +996,9 @@ DECLARE
     q text;
     result record;
     fields text;
+    cols text;
+    detail text;
+    rows bigint;
 BEGIN
     ASSERT (SELECT a = 3 AND z = 1 FROM gql.request('RETURN 3 AS z,1 AS a') AS t(a numeric,z numeric));
     ASSERT (SELECT a = 1 AND z = 3 FROM gql.request('LET z=3,a=1 RETURN *') AS t(a numeric,z numeric));
@@ -1017,9 +1020,49 @@ BEGIN
             (SELECT string_agg('c'||i||' numeric',',' ORDER BY i) FROM generate_series(1,64) AS i))
         INTO STRICT result;
     ASSERT result.c1 = 1 AND result.c2 = 10 AND result.c64 = 9;
+    SELECT string_agg('c'||i||' numeric',',' ORDER BY i) INTO cols FROM generate_series(1,64) AS i;
+    EXECUTE format('SELECT * FROM gql.request($1) t(a boolean,%s)',cols)
+        INTO STRICT result USING 'LET '||fields||',extra=TRUE RETURN *';
+    ASSERT result.a AND result.c1=1 AND result.c2=10 AND result.c64=9;
+    EXECUTE format('SELECT count(*) FROM gql.request($1) t(n gql.typed_node_value,%s)
+                    WHERE n IS NOT NULL AND c1=1 AND c2=10 AND c64=9',cols)
+        INTO rows USING 'MATCH (n:N) LET '||fields||' RETURN *';
+    ASSERT rows=3;
+
+    -- The GQL heading and its private SQL targets are separate budgets.
+    SELECT string_agg('TRUE AS c'||i,',' ORDER BY i),string_agg('c'||i||' boolean',',' ORDER BY i)
+        INTO fields,cols FROM generate_series(1,1600) AS i;
+    FOREACH q IN ARRAY ARRAY['RETURN DISTINCT '||fields||' ORDER BY c1600 DESC',
+                              'MATCH (n:Absent) RETURN '||fields,
+                              'MATCH (n:Absent) RETURN '||fields||' GROUP BY n']
+    LOOP
+        EXECUTE format('SELECT count(*) FROM gql.request($1) t(%s) WHERE c1 AND c1600',cols) INTO rows USING q;
+        ASSERT rows=(CASE WHEN q LIKE 'RETURN%' THEN 1 ELSE 0 END);
+    END LOOP;
+    fields := fields||','||(SELECT string_agg('TRUE AS c'||i,',' ORDER BY i) FROM generate_series(1601,1664) i);
+    q := 'RETURN '||fields;
+    ASSERT NOT EXISTS (SELECT FROM gql.flag(q));
+    ASSERT (SELECT hit FROM gql.request('RETURN EXISTS { '||q||' } AS hit') t(hit boolean));
+    ASSERT (SELECT hit FROM gql.request(q||' NEXT RETURN * NEXT RETURN c1664') t(hit boolean));
+    BEGIN
+        PERFORM FROM gql.request('RETURN EXISTS { '||q||',TRUE AS c1665 } AS hit') t(hit boolean);
+        RAISE EXCEPTION 'physical target limit was not enforced';
+    EXCEPTION WHEN program_limit_exceeded THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT SQLERRM='too many GQL result columns' AND detail='Status: error: program limit exceeded',SQLERRM;
+    END;
+    SELECT string_agg('n AS c'||i,',' ORDER BY i) INTO fields FROM generate_series(1,832) AS i;
+    q := 'MATCH (n:Absent) RETURN '||fields;
+    ASSERT NOT EXISTS (SELECT FROM gql.request(q||' NEXT RETURN TRUE AS hit') t(hit boolean));
+    BEGIN
+        PERFORM FROM gql.request(q||',n AS c833 NEXT RETURN TRUE AS hit') t(hit boolean);
+        RAISE EXCEPTION 'private references exceeded the physical target limit';
+    EXCEPTION WHEN program_limit_exceeded THEN
+        GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+        ASSERT SQLERRM='too many GQL result inputs' AND detail='Status: error: program limit exceeded',SQLERRM;
+    END;
     FOR q IN VALUES ('LET v=TRUE RETURN * GROUP BY v'),('RETURN *'),('MATCH () RETURN *'),
-        ('RETURN (TRUE)'),('RETURN 1 AS a,2 AS "a"'),
-        ('LET '||fields||',extra=1 RETURN *'),('MATCH (n:N) LET '||fields||' RETURN *')
+        ('RETURN (TRUE)'),('RETURN 1 AS a,2 AS "a"')
     LOOP
         BEGIN
             PERFORM FROM gql.request(q) AS t(v boolean);
@@ -1028,6 +1071,31 @@ BEGIN
         END;
     END LOOP;
 END $column_order$;
+
+-- Only the final column needs SQL conversion. Reuse the output row
+-- across NULLs both in the receiver and in the buffered page cursor.
+DO $wide_projection$
+DECLARE
+    cols text;
+    defs text;
+    prefix text;
+    q text;
+    vals numeric[];
+BEGIN
+    PERFORM gql.request('CREATE GRAPH wide_return {NODE TYPE N LABEL N {a FLOAT64}}');
+    PERFORM gql.request('SESSION SET GRAPH wide_return');
+    PERFORM gql.request('INSERT (:N {a:1.5e0}),(:N {a:NULL}),(:N {a:3.5e0})');
+    SELECT string_agg('TRUE AS c'||i,',' ORDER BY i),string_agg('c'||i||' boolean',',' ORDER BY i)
+        INTO cols,defs FROM generate_series(1,256) i;
+    FOREACH prefix IN ARRAY ARRAY['',repeat(' ORDER BY n.a ASC NULLS LAST LIMIT 3',65)] LOOP
+        q := 'MATCH (n:N)'||prefix||' RETURN '||cols||',n.a+n.a AS lastval';
+        EXECUTE format('SELECT array_agg(lastval ORDER BY lastval) FROM gql.request($1) t(%s,lastval numeric) WHERE c1 AND c256',defs)
+            INTO vals USING q;
+        ASSERT vals IS NOT DISTINCT FROM ARRAY[3,7,NULL]::numeric[];
+    END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH bag');
+    PERFORM gql.request('DROP GRAPH wide_return');
+END $wide_projection$;
 
 -- §14.7 SR11-12 (Cor.1). A statement publishes all definitions at once.
 -- SQL callers of query and query_typed retain sequential alias expansion.
