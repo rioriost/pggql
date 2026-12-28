@@ -1,3 +1,28 @@
+<a id="p1-null468"></a>
+## P1　共有する EXISTS の NULL 許容列と列順（2026-12-28 JST）
+
+`b38d70e` からの候補 `984b4c3` は**採用保留**。
+[変更した 8 ファイル](.local-work/p0/p1-null469/evidence.sha256)で、
+§14.11 SR11 と §19.4 GR1 に関する回帰を追加した。
+[規格の照合](.local-work/p0/p1-null463/review.md)では、型を指定する相手がない裸の NULL と
+括弧付き NULL は §21.2 SR67(b) と ID085 により NULL 許容の BOOL になる。
+UNKNOWN は真理値として型が決まり、保存済みの BOOL に再設定する NULL には既存の型がある。
+省略形が補う TRUE は引き続き非 NULL。列値が NULL でも行があれば EXISTS は真である。
+
+[最初の試作](.local-work/p0/p1-null467/README.md)では DISTINCT で型情報が欠落した。
+[2 列の試作](.local-work/p0/p1-null470/README.md)でレコードの正規順と記述順を取り違えた検査を
+[修正](.local-work/p0/p1-null471/README.md)した。試作は合格に算入しない。
+[回帰](test/sql/query_minimum.sql)の shared_nullable_witness は 6 組の射影、2 種の入力、通常・ALL・DISTINCT。
+[型検査](test/types.c)は各組で 180 箇所と独立した 2 枝のレコード型・列順・別名・NULL 許容性を比較する。
+
+4 構成で対象 SQL 11 件と単独 TAP 10 件が通過した。
+一方、[追加の照合](.local-work/p0/p1-null472/README.md)では、両版とも
+VALUE と型付き LET の計 12 組で従来存在した子の型情報を失う。公開結果とフラグは同一。
+[前候補](.local-work/p0/p1-null473/README.md)と[修正の試作](.local-work/p0/p1-null474/README.md)では
+通常の BOOL 8 組と合わせて各版 20 組で一致した。
+次の候補では実値の BOOL と値を持たない NULL の条件を分ける。GQ18、GE03・GV90 は任意機能。
+修正後に 4 構成の全検証をやり直す。P1 の合格数は更新しない。
+
 <a id="p1-null460"></a>
 ## P1　共有する EXISTS の明示的な BOOL 結果列（2026-12-28 JST）
 
