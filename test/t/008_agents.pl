@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT
-# §4.2.1 D2, UA001. Compare three connections using the same role.
-# Two share a catalog, the third uses a different database in this cluster.
+# §4.2.1 D2, UA001. Compare connections using the same role with
+# shared and independent catalogs in the same cluster.
 use strict;
 use warnings;
 
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
-use Test::More tests => 99;
+use Test::More tests => 100;
 
 my $node = PostgreSQL::Test::Cluster->new('agents');
 $node->init;
@@ -152,6 +152,92 @@ sub catalog_scope
     $_->quit for @agents;
 }
 
+sub recovered_creator
+{
+    my ($waiter, $observer, $pid, $form, $action) = @_;
+    my $label = "$form $action";
+    my $name = lc "retry_${form}_$action";
+    my $owner = $node->background_psql('postgres');
+    my $create = "SELECT gql.request('CREATE GRAPH $name ANY');";
+    my $identity = "'$name._graph'::regclass::oid, col_description('$name._graph'::regclass, 2)";
+    my $issued = $owner->query_safe(qq{
+        SET client_min_messages = warning;
+        BEGIN;
+        INSERT INTO retry_log VALUES ('$name', 'owner');
+        $create
+        SELECT pg_backend_pid(), pg_current_xact_id(), $identity;
+    });
+    like($issued, qr/^\d+\|\d+\|\d+\|pggql graph instance: [0-9a-f]{32}$/, "$label owner identity");
+    my ($holder, $xid, $oid, $generation) = split /\|/, $issued;
+    $waiter->query_until(qr/start_retry/, qq{
+        BEGIN;
+        \\echo start_retry
+        $create
+    });
+    my $wait = qq{
+        SELECT pg_blocking_pids($pid) = ARRAY[$holder] AND wait_event = 'advisory'
+        FROM pg_stat_activity WHERE pid = $pid;
+    };
+    ok($node->poll_query_until('postgres', $wait), "$label creator waits");
+
+    # Recover only the failed read. The graph and its name lock predate it.
+    my $recover = $form eq 'savepoint' ? q{
+        SAVEPOINT s;
+        \set ON_ERROR_STOP off
+        SELECT v FROM gql.request('RETURN 1/0 AS v') t(v numeric);
+        \echo :SQLSTATE :LAST_ERROR_MESSAGE
+        \set ON_ERROR_STOP on
+        ROLLBACK TO s;
+        RELEASE s;
+    } : q{
+        DO $$ BEGIN
+            PERFORM v FROM gql.request('RETURN 1/0 AS v') t(v numeric);
+            RAISE EXCEPTION 'expected division by zero';
+        EXCEPTION WHEN division_by_zero THEN
+            PERFORM set_config('retry.diagnostic', SQLSTATE || ' ' || SQLERRM, true);
+        END $$;
+        SELECT current_setting('retry.diagnostic');
+    };
+    my ($trace) = $owner->query($recover . qq{
+        SELECT pg_current_xact_id() = '$xid'::xid8, $identity;
+    });
+    is($trace, "22012 division by zero\nt|$oid|$generation", "$label original transaction survives");
+    is($observer->query_safe($wait), 't', "$label still blocked");
+    my $hidden = qq{
+        SELECT to_regnamespace('$name') IS NULL, NOT EXISTS (SELECT FROM retry_log WHERE graph = '$name');
+    };
+    is($observer->query_safe($hidden), 't|t', "$label owner invisible");
+    my $finish = $action eq 'PREPARE' ? "PREPARE TRANSACTION '$name'" : 'COMMIT';
+    my ($end) = $owner->query(qq{
+        \\set ON_ERROR_STOP off
+        $finish;
+        \\echo :SQLSTATE :LAST_ERROR_MESSAGE
+        \\set ON_ERROR_STOP on
+        SELECT pg_backend_pid() = $holder, pg_current_xact_id_if_assigned() IS NULL;
+    });
+    is($end, "40000 cannot commit after a failed GQL procedure\nt|t", "$label termination rejected");
+    my $pending = $observer->query_safe(qq{
+        SELECT count(*) FROM pg_prepared_xacts WHERE gid = '$name' OR transaction::text = '$xid';
+    });
+    is($pending, '0', "$label no branch");
+    $observer->query_safe("ROLLBACK PREPARED '$name';") if $pending;
+
+    # Keep the winner uncommitted until a third connection checks both effects.
+    my $won = $waiter->query_safe(qq{
+        INSERT INTO retry_log VALUES ('$name', 'waiter');
+        SELECT $identity;
+    });
+    like($won, qr/^\d+\|pggql graph instance: [0-9a-f]{32}$/, "$label waiter created graph");
+    my ($new_oid, $new_generation) = split /\|/, $won;
+    isnt($new_oid, $oid, "$label new OID");
+    isnt($new_generation, $generation, "$label new generation");
+    is($observer->query_safe($hidden), 't|t', "$label waiter invisible");
+    $waiter->query_safe('COMMIT;');
+    is($observer->query_safe("SELECT $identity, writer FROM retry_log WHERE graph = '$name';"),
+       "$won|waiter", "$label only winner published");
+    $owner->quit;
+}
+
 sub parameter
 {
     my ($agent, $value) = @_;
@@ -261,5 +347,21 @@ sub home_scope
 }
 
 catalog_scope();
+subtest 'Failed catalog owner releases a competing creator' => sub {
+    plan tests => 48;
+    $node->safe_psql('postgres', 'CREATE TABLE retry_log (graph text PRIMARY KEY, writer text)');
+    my ($waiter, $observer) = map { $node->background_psql('postgres') } 1..2;
+    my $pid = $waiter->query_safe(q{
+        SET client_min_messages = warning;
+        SET statement_timeout = '60s';
+        SELECT pg_backend_pid();
+    });
+    for my $form ('savepoint', 'handler')
+    {
+        recovered_creator($waiter, $observer, $pid, $form, $_) for ('COMMIT', 'PREPARE');
+    }
+    $waiter->quit;
+    $observer->quit;
+};
 home_scope();
 $node->stop;

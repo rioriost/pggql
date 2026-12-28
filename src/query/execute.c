@@ -714,19 +714,69 @@ static bool ending_transaction;
 
 /* SPI ends a transaction inside DO or CALL without a TransactionStmt.
  * ForgetPortalSnapshots clears the utility's snapshot before deferred
- * triggers run. A trigger's own cursor may hide that portal. Borrow it
- * only while the outer utility call is on the stack. */
+ * triggers run. Track the outer portal even when a cursor in the
+ * trigger temporarily replaces ActivePortal. */
 static Portal procedure_portal;
 static bool saw_procedure_snapshot;
 static ExecutorStart_hook_type previous_executor_start;
+
+/* A procedure can load the extension with its first request. In
+ * that case there is no enclosing utility hook to release our reference.
+ * PortalDrop deletes the portal context before freeing the portal. */
+static void
+release_procedure_portal(void *arg)
+{
+	if (procedure_portal == (Portal) arg)
+	{
+		procedure_portal = NULL;
+		saw_procedure_snapshot = false;
+	}
+}
+
+/* During result delivery CALL still has an active portal, but its
+ * single output row has already been placed in the tuplestore. */
+static bool
+in_procedure_utility(Portal portal)
+{
+	if (!portal || portal->status != PORTAL_ACTIVE)
+		return false;
+	if (portal->strategy == PORTAL_MULTI_QUERY)
+		return portal->commandTag == CMDTAG_DO || portal->commandTag == CMDTAG_CALL;
+	return portal->strategy == PORTAL_UTIL_SELECT &&
+		portal->commandTag == CMDTAG_CALL && portal->holdStore &&
+		tuplestore_tuple_count(portal->holdStore) == 0;
+}
+
+static void
+observe_procedure_portal(void)
+{
+	Portal		portal = ActivePortal;
+
+	/* A named portal can outlive the command that used it. */
+	if (procedure_portal && !in_procedure_utility(procedure_portal))
+		release_procedure_portal(procedure_portal);
+
+	/* We missed entry to ProcessUtility if this command loaded us. */
+	if (!procedure_portal && in_procedure_utility(portal))
+	{
+		MemoryContextCallback *cleanup;
+
+		cleanup = MemoryContextAlloc(portal->portalContext, sizeof(*cleanup));
+		cleanup->func = release_procedure_portal;
+		cleanup->arg = portal;
+		MemoryContextRegisterResetCallback(portal->portalContext, cleanup);
+		procedure_portal = portal;
+	}
+	if (procedure_portal && procedure_portal->portalSnapshot)
+		saw_procedure_snapshot = true;
+}
 
 static void
 gql_executor_start(QueryDesc *query_desc, int eflags)
 {
 	/* After an internal commit, the first SQL command can re-establish
 	 * the outer snapshot. Until then a NULL snapshot is inconclusive. */
-	if (procedure_portal && procedure_portal->portalSnapshot)
-		saw_procedure_snapshot = true;
+	observe_procedure_portal();
 	if (previous_executor_start)
 		previous_executor_start(query_desc, eflags);
 	else
@@ -782,10 +832,15 @@ gql_process_utility(PlannedStmt *pstmt, const char *query, bool read_only_tree,
 
 		ending = kind == TRANS_STMT_COMMIT || kind == TRANS_STMT_PREPARE;
 	}
-	if (context == PROCESS_UTILITY_TOPLEVEL && ActivePortal && !procedure_portal &&
-		(IsA(stmt, DoStmt) || IsA(stmt, CallStmt)))
+	/* Observe the initial snapshot before a procedure opens any cursor.
+	 * Here we can release the reference immediately on utility exit. */
+	if (context == PROCESS_UTILITY_TOPLEVEL && ActivePortal &&
+		(IsA(stmt, DoStmt) || IsA(stmt, CallStmt)) &&
+		!in_procedure_utility(procedure_portal))
 	{
-		procedure_portal = ActivePortal;
+		Portal		owner = ActivePortal;
+
+		procedure_portal = owner;
 		saw_procedure_snapshot = procedure_portal->portalSnapshot != NULL;
 		PG_TRY();
 		{
@@ -793,8 +848,7 @@ gql_process_utility(PlannedStmt *pstmt, const char *query, bool read_only_tree,
 		}
 		PG_FINALLY();
 		{
-			procedure_portal = NULL;
-			saw_procedure_snapshot = false;
+			release_procedure_portal(owner);
 		}
 		PG_END_TRY();
 		return;
@@ -7337,6 +7391,7 @@ pg_gql_request(PG_FUNCTION_ARGS)
 	GqlRequestContext request = {0};
 	Datum		result;
 
+	observe_procedure_portal();
 	if (ending_transaction ||
 		(procedure_portal && saw_procedure_snapshot && !procedure_portal->portalSnapshot))
 		ereport(ERROR,

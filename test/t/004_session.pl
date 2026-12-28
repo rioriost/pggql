@@ -1049,6 +1049,68 @@ is_deeply([$end_rc, @end_events],
     'explicit transaction termination blocks deferred requests and resets on the next transaction')
     or diag($end_err);
 
+# A fresh backend has not installed the utility hook when DO or CALL
+# starts. The first request must still protect this transaction, even
+# when CALL has an output row or a cursor hides the enclosing portal.
+subtest 'first GQL request inside DO or CALL' => sub {
+    my $setup = q{
+        SET search_path = d6_probe, pg_catalog;
+        SET plpgsql.check_asserts = on;
+    };
+    $node->safe_psql('postgres', $setup . q{
+        CREATE PROCEDURE first_call(origin text) LANGUAGE plpgsql AS $$
+        DECLARE
+    } . $spi_steps . q{$$;
+        CREATE PROCEDURE first_output(origin text, OUT reply text) LANGUAGE plpgsql AS $$
+        BEGIN
+            DECLARE
+    } . $spi_steps . q{;
+            reply := 'delivered';
+        END $$;
+    });
+    my $first_do = q{
+        DO $$
+        DECLARE origin constant text := 'cold_do';
+    } . $spi_steps . q{$$;};
+    my $first_cursor = q{
+        DO $$
+        DECLARE ok boolean;
+        BEGIN
+            FOR ok IN SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean) LOOP
+                ASSERT ok;
+            END LOOP;
+            ASSERT FOUND;
+            INSERT INTO event_queue(label) VALUES ('cold_cursor_commit'),('cold_cursor_commit_loop');
+            COMMIT;
+        END $$;
+    };
+    my $fresh = q{
+        SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+    };
+    # Each safe_psql starts a separate connection. Issue the final
+    # request on that same connection after the outer portal is gone.
+    is($node->safe_psql('postgres', $setup . $first_do . $fresh), 't', 'after DO');
+    is($node->safe_psql('postgres', $setup . q{CALL first_call('cold_call');} . $fresh),
+        't', 'after CALL');
+    is($node->safe_psql('postgres', $setup . q{CALL first_output('cold_out',NULL);} . $fresh),
+        "delivered\nt", 'after delivery of the CALL output row');
+    is($node->safe_psql('postgres', $setup . $first_cursor . $fresh), 't', 'after FOR SELECT and INSERT');
+
+    my @expected = qw(cold_cursor_commit|25000|t|f cold_cursor_commit_loop|25000|t|f);
+    for my $prefix (qw(cold_do cold_call cold_out))
+    {
+        push @expected, map { $prefix . '_' . $_ }
+            qw(chain|25000|t|f chain_loop|25000|t|f commit|25000|t|f commit_loop|25000|t|f
+               immediate|00000|t|t immediate_loop|00000|t|t now|00000|t|t);
+    }
+    my $seen = $node->safe_psql('postgres', q{
+        SELECT label,state,same_xid,coalesce(result,false) FROM d6_probe.events
+        WHERE starts_with(label,'cold_');
+    });
+    is_deeply([sort split /\n/, $seen], [sort @expected],
+        'only deferred requests at COMMIT and COMMIT AND CHAIN are rejected in the original XID');
+};
+
 # §4.6.2 D5. Distinguish procedure execution from determination,
 # host-side failure, and successful requests with warnings.
 my ($vote_rc, $vote_out, $vote_err) = $node->psql('postgres', q{
