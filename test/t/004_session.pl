@@ -507,7 +507,7 @@ is(scalar @count_details, 18, 'each NULL warning retains its request detail')
 is($node->safe_psql('postgres', $owner . q{
     SELECT gql.request('CREATE GRAPH wide_extrema_status ANY');
     SELECT gql.request('SESSION SET GRAPH wide_extrema_status');
-    SELECT gql.request('INSERT (:One),(:Many),(:Many)');
+    SELECT gql.request('INSERT (:One {x:1}),(:Many {x:1}),(:Many {x:3})');
     SET plpgsql.check_asserts = on;
     DO $$
     DECLARE
@@ -689,6 +689,8 @@ my ($extrema_rc, $extrema_out, $extrema_err) = $node->psql('postgres', $owner . 
         expected integer;
         actual integer;
         all_null boolean;
+        all_true boolean;
+        args gql.parameter[] := ARRAY[ROW('s',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
     BEGIN
         FOREACH label IN ARRAY ARRAY['One','Many','Empty'] LOOP
             expected := CASE label WHEN 'One' THEN 1 WHEN 'Many' THEN 2 ELSE 0 END;
@@ -722,6 +724,24 @@ my ($extrema_rc, $extrema_out, $extrema_err) = $node->psql('postgres', $owner . 
                     END LOOP;
                 END LOOP;
             END LOOP;
+            -- NULLIF evaluates two identical products before the
+            -- aggregate removes the NULL. COUNT returns zero.
+            FOREACH fn IN ARRAY ARRAY['MIN','MAX','COUNT','SUM','AVG'] LOOP
+                operand := '($s*(m.x/2))';
+                IF fn IN ('SUM','AVG') THEN
+                    operand := operand||'+1e0';
+                END IF;
+                FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                    q := 'MATCH (m:'||label||') RETURN CASE '||fn||'('||quant||
+                         'NULLIF('||operand||','||operand||')) WHEN '||
+                         CASE WHEN fn='COUNT' THEN '= 0' ELSE 'IS NULL' END||
+                         ' THEN TRUE ELSE FALSE END AS v';
+                    RAISE INFO 'unit extrema NULL expected=%',expected;
+                    SELECT count(*),coalesce(bool_and(v IS TRUE),true) INTO actual,all_true
+                        FROM gql.request(q,args) AS t(v boolean);
+                    ASSERT actual=expected AND all_true,q;
+                END LOOP;
+            END LOOP;
         END LOOP;
     END $$;
 });
@@ -735,10 +755,10 @@ while ($extrema_err =~ /INFO:\s+00000: unit extrema NULL expected=(\d+)\n(.*?)(?
     my @details = ($messages =~ /DETAIL:\s+Status: warn: null value eliminated in set function/g);
     push @extrema_case_counts, [$expected, scalar @warnings, scalar @details];
 }
-my @expected_extrema_counts = map { [$_,$_,$_] } ((1) x 204, (2) x 204, (0) x 204);
+my @expected_extrema_counts = map { [$_,$_,$_] } ((1) x 219, (2) x 219, (0) x 219);
 is_deeply([$extrema_rc, scalar @extrema_warnings, scalar @extrema_details, \@extrema_case_counts],
-    [0,612,612,\@expected_extrema_counts],
-    'each unit extrema NULL emits one warning and detail per binding') or diag($extrema_err);
+    [0,657,657,\@expected_extrema_counts],
+    'each unit aggregate NULL emits one warning and detail per binding') or diag($extrema_err);
 
 is($node->safe_psql('postgres', q{
     SELECT gql.request('SESSION SET GRAPH wide_extrema_status');
@@ -809,6 +829,10 @@ is($node->safe_psql('postgres', q{
     DO $probe$
     DECLARE
         args gql.parameter[];
+        n gql.node_reference;
+        term text;
+        fn text;
+        quant text;
         prefix text;
         t record;
         q text;
@@ -817,7 +841,10 @@ is($node->safe_psql('postgres', q{
         bindings int;
     BEGIN
         PERFORM gql.request('INSERT (:Two {x:1}),(:Two {x:3})');
-        args := ARRAY[ROW('s',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+        SELECT gql.pack_node_reference('wide_extrema_status',id) INTO STRICT n
+            FROM wide_extrema_status.nodes WHERE 'One'=ANY(labels);
+        args := ARRAY[ROW('s',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter,
+                      ROW('n',n)::gql.parameter];
         FOREACH prefix IN ARRAY ARRAY['MATCH (m:Two) ','MATCH (m:Empty) '] LOOP
             bindings := CASE prefix WHEN 'MATCH (m:Two) ' THEN 2 ELSE 0 END;
             FOR t IN SELECT * FROM (VALUES
@@ -843,6 +870,31 @@ is($node->safe_psql('postgres', q{
                 SELECT count(*) INTO count_steps FROM pg_temp.number_calls;
                 ASSERT got=CASE WHEN bindings=0 THEN ARRAY[]::boolean[] ELSE ARRAY[true,true] END
                     AND count_steps=t.calls*bindings,q;
+            END LOOP;
+            -- The reference may be independent of the binding.
+            -- Each reached input still contributes once to its unit table.
+            FOREACH term IN ARRAY ARRAY['($s*(m.x/2))','($s*($n.x/2))'] LOOP
+                FOREACH fn IN ARRAY ARRAY['MIN','MAX','COUNT','SUM','AVG'] LOOP
+                    FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                        FOR t IN SELECT * FROM (VALUES
+                            ('#(@)>0',1,false),
+                            ('CASE #(@) WHEN IS NULL THEN FALSE WHEN = 0 THEN FALSE WHEN > 0 THEN TRUE ELSE FALSE END',1,false),
+                            ('#(COALESCE(@,@))>0',1,false),
+                            (CASE WHEN fn='COUNT' THEN '#(NULLIF(@,@))=0' ELSE '#(NULLIF(@,@)) IS NULL' END,2,false),
+                            ('#(CASE WHEN FALSE THEN @ ELSE 1 END)>0',0,false),
+                            ('#(@+1e0)>0',2,true),
+                            ('CASE #(@+1e0) WHEN IS NULL THEN FALSE WHEN > 0 THEN TRUE ELSE FALSE END',2,true)
+                        ) forms(test,calls,approximate) LOOP
+                            CONTINUE WHEN fn IN ('SUM','AVG') AND NOT t.approximate;
+                            DELETE FROM pg_temp.number_calls;
+                            q := prefix||'RETURN '||replace(replace(t.test,'#(',fn||'('||quant),'@',term)||' AS v';
+                            got := ARRAY(SELECT v FROM gql.request(q,args) AS r(v boolean));
+                            SELECT count(*) INTO count_steps FROM pg_temp.number_calls;
+                            ASSERT got=CASE WHEN bindings=0 THEN ARRAY[]::boolean[] ELSE ARRAY[true,true] END
+                                AND count_steps=t.calls*bindings,q;
+                        END LOOP;
+                    END LOOP;
+                END LOOP;
             END LOOP;
         END LOOP;
     END $probe$;

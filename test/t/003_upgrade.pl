@@ -680,9 +680,13 @@ $node->safe_psql('postgres', q{
         q text;
     BEGIN
         ASSERT to_regprocedure('gql._wide_number_compare(bytea,bytea)') IS NULL;
+        ASSERT to_regprocedure('gql._set_function_operand(anyelement,boolean,bigint)') IS NULL;
         FOREACH q IN ARRAY ARRAY[
             'MATCH (n:WideLegacy) RETURN COALESCE(2.0*(n.x/2),0)=1 AS v',
-            'MATCH (n:WideLegacy) RETURN CASE NULLIF(2.0*(n.x/2),0) WHEN > 0 THEN TRUE ELSE FALSE END AS v'
+            'MATCH (n:WideLegacy) RETURN CASE NULLIF(2.0*(n.x/2),0) WHEN > 0 THEN TRUE ELSE FALSE END AS v',
+            'MATCH (n:WideLegacy) RETURN CASE MAX(2.0*(n.x/2)) WHEN > 0 THEN TRUE ELSE FALSE END AS v',
+            'MATCH (n:WideLegacy) RETURN COUNT(DISTINCT 2.0*(n.x/2))=1 AS v',
+            'MATCH (n:WideLegacy) RETURN AVG(2.0*(n.x/2)+1e0)>0 AS v'
         ] LOOP
             ASSERT (SELECT v FROM gql.request(q) t(v boolean)),q;
         END LOOP;
@@ -705,9 +709,13 @@ $node->safe_psql('postgres', q{
         q text;
     BEGIN
         ASSERT to_regprocedure('gql._wide_number_compare(bytea,bytea)') IS NOT NULL;
+        ASSERT to_regprocedure('gql._set_function_operand(anyelement,boolean,bigint)') IS NOT NULL;
         FOREACH q IN ARRAY ARRAY[
             'MATCH (n:WideLegacy) RETURN COALESCE($s*(n.x/2),0)>0 AS v',
-            'MATCH (n:WideLegacy) RETURN CASE NULLIF($s*(n.x/2),0) WHEN > 0 THEN TRUE ELSE FALSE END AS v'
+            'MATCH (n:WideLegacy) RETURN CASE NULLIF($s*(n.x/2),0) WHEN > 0 THEN TRUE ELSE FALSE END AS v',
+            'MATCH (n:WideLegacy) RETURN CASE MAX($s*(n.x/2)) WHEN > 0 THEN TRUE ELSE FALSE END AS v',
+            'MATCH (n:WideLegacy) RETURN COUNT(DISTINCT $s*(n.x/2))=1 AS v',
+            'MATCH (n:WideLegacy) RETURN AVG($s*(n.x/2)+1e0)>0 AS v'
         ] LOOP
             ASSERT (SELECT v FROM gql.request(q,args) t(v boolean)),q;
         END LOOP;

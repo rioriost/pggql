@@ -9756,11 +9756,13 @@ BEGIN
     BEGIN
         actual := ARRAY(SELECT v FROM gql.request(q,args) t(v boolean));
         RETURN err IS NULL AND actual=wanted;
-    EXCEPTION WHEN SQLSTATE '22G03' OR numeric_value_out_of_range THEN
+    EXCEPTION WHEN SQLSTATE '22G03' OR numeric_value_out_of_range OR division_by_zero THEN
         GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
         RETURN SQLSTATE=err AND CASE err
             WHEN '22G03' THEN SQLERRM='GQL numeric expression requires a numeric operand'
                 AND detail='Status: error: data exception - invalid value type'
+            WHEN '22012' THEN SQLERRM='division by zero'
+                AND detail='Status: error: data exception - division by zero'
             WHEN '22003' THEN SQLERRM='value out of range: underflow'
                 AND detail='Status: error: data exception - numeric value out of range'
             ELSE false END;
@@ -10042,6 +10044,140 @@ BEGIN
         END LOOP;
     END LOOP;
 END $wide_choice_boundaries$;
+
+-- §§20.9 GR 3, 5(b) and 20.21 GR 5. On a unit table the aggregate
+-- sees the selected operand before NULL elimination. A zero contributes
+-- to COUNT even though the corresponding minimum and maximum are not positive.
+DO $wide_open_aggregates$
+DECLARE
+    saved_level constant text := current_setting('client_min_messages');
+    n gql.node_reference;
+    args gql.parameter[];
+    amount numeric;
+    prefix text;
+    factor text;
+    term text;
+    fn text;
+    quant text;
+    item record;
+    q text;
+    err text;
+    positive boolean;
+    wanted boolean[];
+    total int := 0;
+BEGIN
+    PERFORM set_config('client_min_messages','error',true);
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'OpenFactor'=ANY(labels);
+    FOREACH amount IN ARRAY ARRAY[1.125::numeric,round(1.125::numeric,16383),1e-16383::numeric,NULL] LOOP
+        args := ARRAY[ROW('n',n)::gql.parameter,
+                      ROW('s',CASE WHEN amount IS NULL THEN gql.pack_null_parameter('numeric',16383)
+                                   ELSE gql.pack_exact_scalar(amount) END)::gql.parameter];
+        FOREACH prefix IN ARRAY ARRAY['','MATCH (:NoOpenFactor) '] LOOP
+            FOREACH factor IN ARRAY ARRAY['$n.x','$n.f','$n.m','$n.b'] LOOP
+                term := '($s*('||factor||'/2))';
+                FOR item IN SELECT * FROM (VALUES
+                    ('@',true,NULL,false),
+                    ('COALESCE(@,0)',true,false,false),
+                    ('NULLIF(@,0)',true,NULL,false),
+                    ('NULLIF(@,@)',NULL,NULL,false),
+                    ('CASE WHEN TRUE THEN @ ELSE 0 END',true,NULL,false),
+                    ('CASE WHEN FALSE THEN @ ELSE 1 END',true,true,true)
+                ) t(expr,nonnull,missing,skip_term) LOOP
+                    positive := CASE WHEN amount IS NULL OR factor='$n.m' THEN item.missing ELSE item.nonnull END;
+                    err := NULL;
+                    IF prefix='' AND NOT item.skip_term THEN
+                        -- The parenthesized quotient is evaluated even for a NULL multiplier.
+                        IF factor='$n.b' THEN
+                            err := '22G03';
+                        ELSIF factor='$n.f' AND amount=1e-16383::numeric THEN
+                            err := '22003';
+                        END IF;
+                    END IF;
+                    FOREACH fn IN ARRAY ARRAY['MIN','MAX','COUNT'] LOOP
+                        wanted := CASE WHEN prefix<>'' THEN ARRAY[]::boolean[]
+                                       WHEN fn='COUNT' THEN ARRAY[positive IS NOT NULL]
+                                       ELSE ARRAY[positive] END;
+                        FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                            q := prefix||'RETURN '||fn||'('||quant||replace(item.expr,'@',term)||')>0 AS v';
+                            ASSERT pg_temp.check_wide_open(q,args,wanted,err),q;
+                            total := total+1;
+                        END LOOP;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM set_config('client_min_messages',saved_level,true);
+    ASSERT total=1728,total;
+END $wide_open_aggregates$;
+
+-- Keep significant digits in each unit aggregate until its consumer.
+-- Converting a result to FLOAT is different from comparing it with FLOAT.
+DO $wide_unit_consumers$
+DECLARE
+    saved_level constant text := current_setting('client_min_messages');
+    n gql.node_reference;
+    args gql.parameter[];
+    prefix text;
+    term constant text := '($s*($n.x/2))';
+    fn text;
+    quant text;
+    item record;
+    q text;
+    total int := 0;
+BEGIN
+    PERFORM set_config('client_min_messages','error',true);
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'OpenFactor'=ANY(labels);
+    args := ARRAY[ROW('n',n)::gql.parameter,ROW('s',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    FOREACH prefix IN ARRAY ARRAY['','MATCH (:NoOpenFactor) '] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('MIN(@)+MAX(@)>0',true,NULL),
+            ('MIN(@)-MAX(@)=0',true,NULL),
+            ('MAX(@)*2=$s',true,NULL),
+            ('MIN(@)>0e0',true,NULL),
+            ('MIN(@)=@',true,NULL),
+            ('@=MAX(@)',true,NULL),
+            ('MIN(@) IS NULL',false,NULL),
+            ('MAX(@) IS NOT NULL',true,NULL),
+            ('MIN(@) IS NULL OR MAX(@)>0',true,NULL),
+            ('COUNT(@)>0 AND MAX(@)>0',true,NULL),
+            ('CASE MAX(@) WHEN > 0 THEN TRUE WHEN > 1/0 THEN FALSE ELSE FALSE END',true,NULL),
+            ('CASE MIN(DISTINCT NULLIF(@,@)) WHEN IS NULL THEN TRUE ELSE FALSE END',true,NULL),
+            ('CASE MAX(@) WHEN > 0 THEN 1 ELSE 2 END IS NOT NULL',true,NULL),
+            ('MIN(@+0e0)=MAX(@)',NULL,'22003'),
+            ('MIN(@)+0e0>0',NULL,'22003'),
+            ('MIN(@)>0 AND 1/0=1',NULL,'22012')
+        ) t(expr,answer,err) LOOP
+            q := prefix||'RETURN '||replace(item.expr,'@',term)||' AS v';
+            ASSERT pg_temp.check_wide_open(q,args,
+                CASE WHEN prefix='' THEN ARRAY[item.answer] ELSE ARRAY[]::boolean[] END,
+                CASE WHEN prefix='' THEN item.err END),q;
+            total := total+1;
+        END LOOP;
+        -- A FLOAT operation fixes the input type even for SUM and AVG.
+        FOREACH fn IN ARRAY ARRAY['MIN','MAX','COUNT','SUM','AVG'] LOOP
+            FOREACH quant IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                FOR item IN SELECT * FROM (VALUES
+                    ('#(@+1e0)>0',true,NULL),
+                    ('#(@+0e0)>0',NULL,'22003'),
+                    ('#(@/0e0)>0',NULL,'22012'),
+                    ('#(CASE WHEN FALSE THEN @+0e0 ELSE 1e0 END)>0',true,NULL),
+                    ('#(NULLIF(@+1e0,@+1e0)) IS NULL',fn<>'COUNT',NULL),
+                    ('CASE #(@+1e0) WHEN IS NULL THEN FALSE WHEN = 0, > 0 THEN TRUE ELSE FALSE END',true,NULL),
+                    ('CASE #(@+0e0) WHEN > 0 THEN TRUE ELSE FALSE END',NULL,'22003')
+                ) t(expr,answer,err) LOOP
+                    q := prefix||'RETURN '||replace(replace(item.expr,'#(',fn||'('||quant),'@',term)||' AS v';
+                    ASSERT pg_temp.check_wide_open(q,args,
+                        CASE WHEN prefix='' THEN ARRAY[item.answer] ELSE ARRAY[]::boolean[] END,
+                        CASE WHEN prefix='' THEN item.err END),q;
+                    total := total+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM set_config('client_min_messages',saved_level,true);
+    ASSERT total=242,total;
+END $wide_unit_consumers$;
 
 -- Keep the exact branch through repeated operators and signs. Only
 -- arithmetic involving FLOAT rounds to binary64. A comparison does not.

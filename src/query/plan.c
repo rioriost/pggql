@@ -193,6 +193,7 @@ static void emit_numbered_row_scalar(StringInfo sql, const GqlExpr *expr, const 
 									 const char *table_row);
 static bool emit_exists_exact_value(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan,
 									const GqlExpr *expr, int column);
+static bool wide_dynamic_row_input(const GqlExpr *operand);
 static bool can_emit_wide_row_scalar(const GqlExpr *expr, const char *table_row);
 static void emit_unit_wide_count(StringInfo sql, const GqlExpr *expr, const char *input,
 								 const char *table_row);
@@ -24651,6 +24652,18 @@ emit_aggregate_open(StringInfo sql, const GqlExpr *expr, bool request)
 	appendStringInfo(sql, "pg_catalog.%s(%s", name, expr->distinct ? "DISTINCT " : "");
 }
 
+static bool
+owned_gql_helper(const char *name, int nargs, Oid *args, Oid result, Oid extension)
+{
+	List	   *qualified = list_make2(makeString("gql"), makeString(pstrdup(name)));
+	Oid			function = LookupFuncName(qualified, nargs, args, true);
+
+	list_free_deep(qualified);
+	return OidIsValid(function) &&
+		getExtensionOfObject(ProcedureRelationId, function) == extension &&
+		get_func_rettype(function) == result;
+}
+
 /* Keep the diagnostic ID constant across all rows, including DISTINCT
  * keys. An explicit int8 constant is also available to the final function. */
 static void
@@ -24659,13 +24672,28 @@ emit_diagnostic_id(StringInfo sql)
 	appendStringInfo(sql, ", '" INT64_FORMAT "'::pg_catalog.int8", gql_diagnostic_id());
 }
 
+/* A session can load the current library before ALTER EXTENSION
+ * installs the diagnostic-ID overload. Use the extension's two-argument
+ * wrapper in that catalog only. Recheck after a catalog change. */
+static void
+emit_operand_diagnostic_id(StringInfo sql)
+{
+	Oid			args[] = {ANYELEMENTOID, BOOLOID, INT8OID};
+	Oid			extension = get_extension_oid("pg_gql", false);
+
+	if (!owned_gql_helper("_set_function_operand", 3, args, ANYELEMENTOID, extension) &&
+		owned_gql_helper("_set_function_operand", 2, args, ANYELEMENTOID, extension))
+		return;
+	emit_diagnostic_id(sql);
+}
+
 static void
 emit_operand_end(StringInfo sql, bool request)
 {
 	if (request)
 	{
 		appendStringInfoString(sql, ", true");
-		emit_diagnostic_id(sql);
+		emit_operand_diagnostic_id(sql);
 	}
 	appendStringInfoChar(sql, ')');
 }
@@ -25673,7 +25701,7 @@ emit_result_operand(StringInfo sql, const GqlQueryPlan *plan, int column,
 		 * Include the working row even for a constant NULL operand. */
 		appendStringInfoString(sql, ", copies.ordinal IS NOT NULL");
 		if (plan->request_semantics)
-			emit_diagnostic_id(sql);
+			emit_operand_diagnostic_id(sql);
 		appendStringInfo(sql, ")) FROM (SELECT "
 						 "pg_catalog.generate_series(0,%d) AS ordinal) AS copies "
 						 "WHERE pg_catalog.num_nulls(i) OPERATOR(pg_catalog.>=) 0)",
@@ -25832,7 +25860,8 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 			!expr->unit_sort_aggregate && !expr->order_key && !expr->sort_repeats &&
 			expr->aggregate == GQL_AGG_COUNT && plan->insert == NULL &&
 			plan->mutation_limit_arg == 0 &&
-			can_emit_wide_row_scalar(source, plan->table_binding_rows ? "i.gql_row" : NULL);
+			(can_emit_wide_row_scalar(source, plan->table_binding_rows ? "i.gql_row" : NULL) ||
+			 (!plan->table_binding_rows && wide_dynamic_row_input(source)));
 		bool		keyed_distinct = expr->checked_distinct &&
 			keyed_result_input(plan, expr, column, 0);
 		bool		unit_distinct_sublink = unit && expr->checked_distinct &&
@@ -31703,18 +31732,6 @@ emit_arithmetic_guard_end(StringInfo sql, const GqlScalarPrimaries *inputs, bool
 }
 
 static bool
-owned_wide_exact_helper(const char *name, int nargs, Oid *args, Oid result, Oid extension)
-{
-	List	   *qualified = list_make2(makeString("gql"), makeString(pstrdup(name)));
-	Oid			function = LookupFuncName(qualified, nargs, args, true);
-
-	list_free_deep(qualified);
-	return OidIsValid(function) &&
-		getExtensionOfObject(ProcedureRelationId, function) == extension &&
-		get_func_rettype(function) == result;
-}
-
-static bool
 wide_exact_helpers_available(void)
 {
 	static const char *const names[] = {
@@ -31729,7 +31746,7 @@ wide_exact_helpers_available(void)
 		return false;
 	for (int i = 0; i < lengthof(names); i++)
 	{
-		if (!owned_wide_exact_helper(names[i], i == 1 ? 2 : 1, i == 0 ? numeric : bytes,
+		if (!owned_gql_helper(names[i], i == 1 ? 2 : 1, i == 0 ? numeric : bytes,
 									 i == 2 ? NUMERICOID : BYTEAOID, extension))
 			return false;
 	}
@@ -31742,7 +31759,7 @@ wide_exact_comparison_available(void)
 	Oid			bytes[] = {BYTEAOID, BYTEAOID};
 
 	return wide_exact_helpers_available() &&
-		owned_wide_exact_helper("_wide_exact_compare", 2, bytes, INT4OID,
+		owned_gql_helper("_wide_exact_compare", 2, bytes, INT4OID,
 								get_extension_oid("pg_gql", false));
 }
 
@@ -31751,7 +31768,7 @@ wide_exact_addition_available(void)
 {
 	Oid			args[] = {BYTEAOID, BYTEAOID, BOOLOID};
 
-	return owned_wide_exact_helper("_wide_exact_add", 3, args, BYTEAOID,
+	return owned_gql_helper("_wide_exact_add", 3, args, BYTEAOID,
 								   get_extension_oid("pg_gql", true));
 }
 
@@ -31760,7 +31777,7 @@ wide_exact_division_available(void)
 {
 	Oid			args[] = {BYTEAOID, BYTEAOID};
 
-	return owned_wide_exact_helper("_wide_exact_divide", 2, args, BYTEAOID,
+	return owned_gql_helper("_wide_exact_divide", 2, args, BYTEAOID,
 								   get_extension_oid("pg_gql", true));
 }
 
@@ -32016,7 +32033,7 @@ wide_comparison_peer(const GqlScalarExpr *expr, const GqlScalarSource *source)
 		 (source->case_operand_type == BYTEAOID ||
 		  (source->case_operand_type == JSONBOID && source->case_operand_family == NUMERICOID))) ||
 		(!scalar_operand_is_open(expr, source) && scalar_is_float(expr, source) &&
-		 owned_wide_exact_helper("_float_to_exact_numeric", 1, &arg, NUMERICOID,
+		 owned_gql_helper("_float_to_exact_numeric", 1, &arg, NUMERICOID,
 								 get_extension_oid("pg_gql", false)));
 }
 
@@ -32225,22 +32242,20 @@ row_independent_exact_expression(const GqlScalarExpr *expr)
 	return true;
 }
 
-static bool
-wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, bool private_input)
+/* A vertical reduction on a unit table has at most one nonnull
+ * input. Only inline the original row expression while it still
+ * belongs to the current binding and has no other sort or group site. */
+static const GqlExpr *
+wide_unit_reduction(const GqlScalarExpr *expr, const GqlScalarSource *source)
 {
 	const GqlQueryPlan *plan;
 	const GqlExpr *ref;
-	const GqlExpr *operand;
-	const GqlScalarExpr *value;
-	GqlScalarSource input;
-	GqlNumericDescriptor left;
-	GqlNumericDescriptor right;
 
 	if (!expr || expr->kind != GQL_SCALAR_REFERENCE || !source ||
 		!(plan = source->staged_result_plan) || !plan->request_semantics ||
 		!plan->unit_return_aggregates || plan->grouped_result ||
 		plan->insert || plan->mutation_limit_arg || plan->table_binding_rows)
-		return false;
+		return NULL;
 	ref = expr->reference;
 	if (!ref || !gql_is_vertical_aggregate(ref) ||
 		!((ref->unit_extremum &&
@@ -32250,11 +32265,32 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 		!ref->staged_scalar_input ||
 		(ref->staged_input_sql && (!plan->nested_fixed || !source->unit_predicate)) ||
 		ref->unit_sort_aggregate || ref->order_key ||
-		ref->sort_repeats || ref->checked_distinct ||
-		!(operand = ref->operand) || operand->kind != GQL_EXPR_COMPOUND ||
-		!operand->row_scalar || !operand->compound || operand->type != NUMERICOID ||
-		operand->scalar_program || operand->wide_result_sql || operand->constructor_row_sensitive)
+		ref->sort_repeats || ref->checked_distinct || !ref->operand)
+		return NULL;
+	return ref;
+}
+
+static bool
+wide_row_expression(const GqlExpr *operand)
+{
+	return operand && operand->kind == GQL_EXPR_COMPOUND && operand->row_scalar &&
+		operand->compound && !operand->scalar_program && !operand->wide_result_sql &&
+		!operand->constructor_row_sensitive;
+}
+
+static bool
+wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, bool private_input)
+{
+	const GqlExpr *ref = wide_unit_reduction(expr, source);
+	const GqlExpr *operand;
+	const GqlScalarExpr *value;
+	GqlScalarSource input;
+	GqlNumericDescriptor left;
+	GqlNumericDescriptor right;
+
+	if (!ref || !wide_row_expression(ref->operand) || ref->operand->type != NUMERICOID)
 		return false;
+	operand = ref->operand;
 	/* On a unit table the only nonnull input is its own average.
 	 * Above the SQL carrier limit the declared AVG scale equals the
 	 * input scale. Keep the value private until the predicate. */
@@ -32278,7 +32314,7 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 	 * primary to SQL numeric here could discard significant digits
 	 * before the predicate, even for an aggregate over just one row. */
 	if (source->unit_predicate && ordinary_scalar_arithmetic(value) &&
-		(!plan->nullable_match || row_independent_exact_expression(value)))
+		(!source->staged_result_plan->nullable_match || row_independent_exact_expression(value)))
 		return wide_exact_arithmetic(value, &input);
 	if (ref->aggregate == GQL_AGG_SUM || ref->aggregate == GQL_AGG_AVG)
 	{
@@ -32296,7 +32332,7 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 	if (is_choice(value) || value->kind == GQL_SCALAR_NULLIF)
 		return wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
 	return (unit_extremum_plain_arithmetic(value) ||
-			(!plan->nullable_match && value->right &&
+			(!source->staged_result_plan->nullable_match && value->right &&
 			 (value->kind == GQL_SCALAR_ADD || value->kind == GQL_SCALAR_SUBTRACT ||
 			  value->kind == GQL_SCALAR_MULTIPLY) &&
 			 unit_extremum_pair_primary(value->left, &input) &&
@@ -32304,7 +32340,7 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 			 gql_numeric_descriptor(expression_descriptor(value->left), &left) &&
 			 gql_numeric_descriptor(expression_descriptor(value->right), &right) &&
 			 strcmp(left.preferred, right.preferred) == 0) ||
-			(!plan->nullable_match &&
+			(!source->staged_result_plan->nullable_match &&
 			 (value->kind == GQL_SCALAR_ADD || value->kind == GQL_SCALAR_SUBTRACT ||
 			  value->kind == GQL_SCALAR_MULTIPLY) &&
 			 ((unit_extremum_plain_arithmetic(value->right) &&
@@ -32331,8 +32367,11 @@ emit_deferred_scalar_from(StringInfo sql, const GqlExpr *ref)
 					 " OPERATOR(pg_catalog.>=) 0 OFFSET 0) AS i", ref->staged_input_sql);
 }
 
+static void emit_wide_number(StringInfo sql, const GqlScalarExpr *expr,
+							 const GqlScalarSource *source, bool conditional);
+
 static void
-emit_wide_unit_exact_value(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source)
+emit_wide_unit_value(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source, bool dynamic)
 {
 	const GqlExpr *ref = expr->reference;
 	const GqlExpr *operand = ref->operand;
@@ -32347,13 +32386,22 @@ emit_wide_unit_exact_value(StringInfo sql, const GqlScalarExpr *expr, const GqlS
 	appendStringInfo(sql, "(SELECT CASE WHEN %s THEN ", input.exact_row_guard);
 	if (warn)
 		appendStringInfoString(sql, "gql._set_function_operand(");
-	emit_wide_exact_comparison_operand(sql, operand->compound, &input, true);
+	if (dynamic)
+		emit_wide_number(sql, operand->compound, &input, true);
+	else
+		emit_wide_exact_comparison_operand(sql, operand->compound, &input, true);
 	if (warn)
 		emit_operand_end(sql, true);
 	appendStringInfoString(sql, " END");
 	if (ref->staged_input_sql)
 		emit_deferred_scalar_from(sql, ref);
 	appendStringInfoString(sql, " OFFSET 0)");
+}
+
+static void
+emit_wide_unit_exact_value(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	emit_wide_unit_value(sql, expr, source, false);
 }
 
 /* A left-associative additive prefix has its own evaluation guard.
@@ -32453,7 +32501,7 @@ emit_wide_mixed_arithmetic(StringInfo sql, const GqlScalarExpr *expr,
 	unit = wide_unit_exact_input(exact, source, true);
 	if ((!unit && !wide_exact_value(exact, source)) ||
 		!wide_exact_helpers_available() ||
-		!owned_wide_exact_helper("_wide_float_arithmetic", lengthof(args), args, FLOAT8OID,
+		!owned_gql_helper("_wide_float_arithmetic", lengthof(args), args, FLOAT8OID,
 								 get_extension_oid("pg_gql", false)))
 		return false;
 	independent.arithmetic_inputs = NULL;
@@ -32609,7 +32657,7 @@ wide_replay_required(const GqlScalarExpr *expr, const GqlScalarSource *source, O
 			if (scalar_operand_is_open(lfirst(cell), source))
 				return false;
 		return wide_exact_helpers_available() &&
-			owned_wide_exact_helper(type == FLOAT8OID ? "_deferred_float" : "_deferred_exact",
+			owned_gql_helper(type == FLOAT8OID ? "_deferred_float" : "_deferred_exact",
 									 lengthof(deferred), deferred, type == FLOAT8OID ? FLOAT8OID : BYTEAOID,
 									 get_extension_oid("pg_gql", false));
 	}
@@ -32694,7 +32742,7 @@ wide_replay_required(const GqlScalarExpr *expr, const GqlScalarSource *source, O
 		pfree(ops.data);
 	}
 	return wide && wide_exact_helpers_available() &&
-		owned_wide_exact_helper(type == FLOAT8OID ? "_wide_float_replay" : "_wide_exact_replay",
+		owned_gql_helper(type == FLOAT8OID ? "_wide_float_replay" : "_wide_exact_replay",
 								 lengthof(args), args, type == FLOAT8OID ? FLOAT8OID : BYTEAOID,
 								 get_extension_oid("pg_gql", false));
 }
@@ -34254,7 +34302,7 @@ emit_scalar_cast(StringInfo sql, const GqlScalarExpr *expr,
 	{
 		Oid			arg = BYTEAOID;
 
-		if (owned_wide_exact_helper("_wide_exact_to_float8", 1, &arg, FLOAT8OID,
+		if (owned_gql_helper("_wide_exact_to_float8", 1, &arg, FLOAT8OID,
 									get_extension_oid("pg_gql", false)))
 		{
 			appendStringInfoString(sql, "gql._wide_exact_to_float8(");
@@ -34355,6 +34403,7 @@ emit_zoned_time_comparison_operand(StringInfo sql, const GqlScalarExpr *expr,
 	pfree(native.data);
 }
 
+static bool wide_dynamic_reduction(const GqlScalarExpr *expr, const GqlScalarSource *source);
 static bool wide_dynamic_number(const GqlScalarExpr *expr, const GqlScalarSource *source);
 
 /* §20.7 SR 1-2. Only result arms determine the carrier. The
@@ -34408,6 +34457,8 @@ wide_dynamic_number(const GqlScalarExpr *expr, const GqlScalarSource *source)
 		return source->case_operand_number;
 	if (!expr || !expr->request_semantics)
 		return false;
+	if (expr->kind == GQL_SCALAR_REFERENCE)
+		return wide_dynamic_reduction(expr, source);
 	if (conditional_operand(expr))
 		return wide_dynamic_choice(expr, source);
 	if (!ordinary_scalar_arithmetic(expr))
@@ -34433,13 +34484,37 @@ wide_number_available(void)
 	Oid			frame = gql_type_oid("property_scalar");
 
 	return wide_exact_helpers_available() &&
-		owned_wide_exact_helper("_wide_number_step", lengthof(args), args, BYTEAOID, extension) &&
-		owned_wide_exact_helper("_wide_number_compare", 2, args, INT4OID, extension) &&
-		owned_wide_exact_helper("property_scalar_send", 1, &frame, BYTEAOID, extension);
+		owned_gql_helper("_wide_number_step", lengthof(args), args, BYTEAOID, extension) &&
+		owned_gql_helper("_wide_number_compare", 2, args, INT4OID, extension) &&
+		owned_gql_helper("property_scalar_send", 1, &frame, BYTEAOID, extension);
 }
 
-static void emit_wide_number(StringInfo sql, const GqlScalarExpr *expr,
-							 const GqlScalarSource *source, bool conditional);
+/* A FLOAT result may still need a wide exact intermediate before
+ * the operation that converts it to FLOAT (§20.21 GR 5-6). */
+static bool
+wide_dynamic_row_input(const GqlExpr *operand)
+{
+	GqlScalarSource input = {.row_inputs = "i.c1"};
+
+	if (!wide_row_expression(operand) ||
+		(operand->type != FLOAT8OID && operand->type != gql_type_oid("property_scalar")))
+		return false;
+	input.has_framed_inputs = operand->has_framed_inputs;
+	return wide_dynamic_number(operand->compound, &input) && wide_number_available();
+}
+
+static bool
+wide_dynamic_reduction(const GqlScalarExpr *expr, const GqlScalarSource *source)
+{
+	const GqlExpr *ref;
+
+	if (!source || !source->unit_predicate || !(ref = wide_unit_reduction(expr, source)))
+		return false;
+	/* §20.9 SR 8. A unit SUM or AVG of a FLOAT retains that value.
+	 * Do not infer a numeric declaration from an open property. */
+	return (ref->unit_extremum || (ref->type == FLOAT8OID && ref->operand->type == FLOAT8OID)) &&
+		wide_dynamic_row_input(ref->operand);
+}
 
 static void
 emit_wide_number_body(StringInfo sql, const GqlScalarExpr *expr,
@@ -34514,6 +34589,8 @@ emit_wide_number(StringInfo sql, const GqlScalarExpr *expr,
 	check_stack_depth();
 	if (expr->kind == GQL_SCALAR_CASE_OPERAND && source && source->case_operand_type == BYTEAOID)
 		appendStringInfoString(sql, "simple_case.operand");
+	else if (wide_dynamic_reduction(expr, source))
+		emit_wide_unit_value(sql, expr, source, true);
 	else if (wide_dynamic_number(expr, source))
 	{
 		GqlScalarPrimaries inputs = {0};
@@ -35500,6 +35577,7 @@ emit_scalar_simple_case(StringInfo sql, const GqlScalarExpr *expr,
 {
 	GqlScalarSource selected = source != NULL ? *source : (GqlScalarSource) {0};
 	GqlChoiceStorage selector;
+	GqlScalarSource selector_source;
 
 	if (expr->reference != NULL)
 	{
@@ -35527,6 +35605,17 @@ emit_scalar_simple_case(StringInfo sql, const GqlScalarExpr *expr,
 			emit_open_conditional_result(sql, expr->left, source, conditional, gql_type_oid("property_scalar"));
 		appendStringInfoString(sql, " AS operand OFFSET 0) AS simple_case)");
 		return;
+	}
+	/* §20.7 SR 2. The WHEN tests consume the selector even when
+	 * the surrounding expression is not a predicate. Keep this
+	 * context local to its binding, independent of the result arms. */
+	if (source && source->staged_result_plan && expr->left->kind == GQL_SCALAR_REFERENCE &&
+		expr->left->reference && (expr->left->reference->unit_extremum ||
+								  expr->left->reference->unit_numeric_reduction))
+	{
+		selector_source = *source;
+		selector_source.unit_predicate = expr;
+		source = &selector_source;
 	}
 	selected.case_operand_open = scalar_operand_is_open(expr->left, source);
 	selected.case_operand_untyped = !OidIsValid(scalar_natural_type(expr->left));
@@ -42082,7 +42171,13 @@ emit_unit_wide_count(StringInfo sql, const GqlExpr *expr, const char *input,
 	/* A unit table has one value, so DISTINCT needs only its NULLness.
 	 * Evaluate the wide value before mapping it to a JSONB presence marker. */
 	appendStringInfoString(sql, "(CASE WHEN ");
-	emit_wide_exact_comparison_operand(sql, expr->compound, &source, true);
+	if (wide_dynamic_row_input(expr))
+	{
+		source.exact_row_guard = psprintf("pg_catalog.num_nulls(%s) OPERATOR(pg_catalog.>=) 0", input);
+		emit_wide_number(sql, expr->compound, &source, true);
+	}
+	else
+		emit_wide_exact_comparison_operand(sql, expr->compound, &source, true);
 	appendStringInfoString(sql, " IS NULL THEN NULL::pg_catalog.jsonb ELSE 'true'::pg_catalog.jsonb END)");
 }
 
