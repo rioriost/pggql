@@ -27,6 +27,9 @@
 #include "utils/tuplestore.h"
 
 #include "query.h"
+#define GQL_INPUT_TYPE(name) gql_type_oid(#name)
+#include "parameter_binding.h"
+#undef GQL_INPUT_TYPE
 #include "type_labels.h"
 #include "graph_ddl_sequence.h"
 #include "record_width.h"
@@ -3616,6 +3619,8 @@ parse_truth_suffix(GqlParser *parser, GqlPredicate *primary)
 	return primary;
 }
 
+static void collect_predicate_parameters(GqlParser *parser, GqlTest *test,
+										 GqlScalarExpr *left, GqlScalarExpr *right);
 static GqlPredicate *balance_predicates(GqlPredicateKind kind, const List *terms, int first, int end);
 
 static GqlPredicate *
@@ -3636,6 +3641,7 @@ parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
 	GqlPredicate *predicate;
 	GqlTest    *test;
 	GqlScalarExpr *left_scalar;
+	GqlScalarExpr *right_scalar = NULL;
 
 	if (!wide && depth > GQL_QUERY_MAX_FILTER_NESTING)
 		parse_error(parser, ERRCODE_PROGRAM_LIMIT_EXCEEDED, "GQL WHERE nesting exceeds 32 levels");
@@ -3715,7 +3721,6 @@ parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
 	{
 		const char *op = parser->start;
 		const char *right_start;
-		GqlScalarExpr *right_scalar;
 
 		test->comparison = comparison(parser);
 		right_start = parser->start;
@@ -3772,6 +3777,8 @@ parse_predicate_atom(GqlParser *parser, int depth, bool clause_where)
 			test->right_expr = NULL;
 		}
 	}
+	if (parser->null_parameters)
+		collect_predicate_parameters(parser, test, left_scalar, right_scalar);
 	if (wide)
 	{
 		predicate->scalar_terms = parser->nscalar_terms;
@@ -8925,6 +8932,232 @@ case_literal_family(const GqlScalarExpr *expr)
 	if (signed_number && !gql_is_numeric_family(family))
 		return 0;
 	return family ? family : untyped_null_literal(expr) ? GQL_TYPED_NULL : 0;
+}
+
+/* IW006, §§20.4 and 22.1. The SQL caller may supply an unframed NULL.
+ * Collect its direct occurrences by dictionary identity. Decide the PVT
+ * before planning any output, independently of projection order, the SQL
+ * recipient and whether a particular row or branch will be reached.
+ * Parser snapshots share this table, but independent parses of the same
+ * dictionary must not inherit one another's inferred declarations. */
+typedef struct GqlParameterUses
+{
+	uint32	   *identity;
+	List	   *values;
+	uint32		families;
+	int			scale;
+	bool		projected;
+} GqlParameterUses;
+
+static bool
+direct_parameter_operand(const GqlScalarExpr *expr)
+{
+	return expr && !expr->default_null_type && !expr->inlined_let && !expr->value_subquery &&
+		!expr->declared_type && !expr->object_family && !expr->assignment_test &&
+		!expr->assignment_bounds && !expr->value.comparison_literal_has_context;
+}
+
+static GqlParameterUses *
+parameter_uses(GqlParser *parser, const GqlScalarExpr *expr)
+{
+	GqlParameterUses *uses;
+	bool		found;
+
+	if (!direct_parameter_operand(expr) || !untyped_null_literal(expr) ||
+		!expr->value.request_null_families || !expr->value.bound_parameter)
+		return NULL;
+	if (!*parser->null_parameters)
+	{
+		HASHCTL		ctl = {.keysize = sizeof(uint32 *), .entrysize = sizeof(GqlParameterUses),
+			.hcxt = CurrentMemoryContext};
+
+		*parser->null_parameters = hash_create("GQL parameter declarations", 8, &ctl,
+											   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	uses = hash_search(*parser->null_parameters, &expr->value.request_null_families, HASH_ENTER, &found);
+	if (!found)
+		*uses = (GqlParameterUses) {.identity = expr->value.request_null_families};
+	return uses;
+}
+
+static void
+parameter_literal_peer(GqlParser *parser, const GqlScalarExpr *operand,
+					   const GqlScalarExpr *peer, bool arithmetic)
+{
+	GqlParameterUses *uses;
+	uint32		family;
+
+	if (!direct_parameter_operand(peer))
+		return;
+	family = case_literal_family(peer);
+	if (gql_is_numeric_family(family))
+		while (direct_parameter_operand(operand) && !operand->right &&
+			   (operand->kind == GQL_SCALAR_ADD || operand->kind == GQL_SCALAR_SUBTRACT))
+			operand = operand->left;
+	uses = parameter_uses(parser, operand);
+	if (!uses)
+		return;
+	if (family == GQL_TYPED_DEC)
+	{
+		JsonbValue	number;
+		int			scale;
+
+		/* An outer sign preserves the magnitude's declared scale. */
+		if (peer->kind != GQL_SCALAR_LITERAL)
+			peer = peer->left;
+		if (!direct_parameter_operand(peer) || !peer->value.literal ||
+			!JsonbExtractScalar(&peer->value.literal->root, &number) || number.type != jbvNumeric)
+			return;
+		scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(number.val.numeric)));
+		uses->scale = Max(uses->scale, scale);
+	}
+	else if (family != GQL_TYPED_FLOAT &&
+			 (arithmetic || (family != GQL_TYPED_BOOL && family != GQL_TYPED_STRING)))
+		return;
+	uses->families |= family;
+}
+
+static void
+parameter_requirement(GqlParser *parser, const GqlScalarExpr *operand, uint32 family)
+{
+	GqlParameterUses *uses = parameter_uses(parser, operand);
+
+	if (uses)
+		uses->families |= family;
+}
+
+static void
+collect_parameter_when(GqlParser *parser, const GqlScalarExpr *selector, const GqlScalarExpr *test)
+{
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+	{
+		collect_parameter_when(parser, selector, test->left);
+		collect_parameter_when(parser, selector, test->right);
+	}
+	else if (test->kind == GQL_SCALAR_COMPARE && test->left->kind == GQL_SCALAR_CASE_OPERAND)
+	{
+		parameter_literal_peer(parser, selector, test->right, false);
+		parameter_literal_peer(parser, test->right, selector, false);
+	}
+	else if (test->kind == GQL_SCALAR_IS_TEST && gql_is_truth_test(test->comparison))
+		parameter_requirement(parser, selector, GQL_TYPED_BOOL);
+	else if (test->kind == GQL_SCALAR_NORMALIZED ||
+			 (test->kind == GQL_SCALAR_NOT && test->left->kind == GQL_SCALAR_NORMALIZED))
+		parameter_requirement(parser, selector, GQL_TYPED_STRING);
+}
+
+static void
+collect_parameter_uses(GqlParser *parser, GqlScalarExpr *expr, bool projected)
+{
+	check_stack_depth();
+	for (; expr; expr = gql_scalar_tail(expr))
+	{
+		if (expr->kind == GQL_SCALAR_LITERAL)
+		{
+			GqlParameterUses *uses = parameter_uses(parser, expr);
+
+			if (uses)
+			{
+				uses->values = lappend(uses->values, &expr->value);
+				uses->projected |= projected;
+			}
+			return;
+		}
+		if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
+		{
+			for (const GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
+				 arm = arm->continues_conditional ? arm->otherwise : NULL)
+				collect_parameter_when(parser, expr->left, arm->left);
+		}
+		/* Captured arithmetic uses synthetic addition nodes to store
+		 * distinct operands. They are not source operators. */
+		if (expr->kind == GQL_SCALAR_COMPARE || expr->kind == GQL_SCALAR_NULLIF ||
+			(expr->arithmetic_start && !expr->arithmetic_steps && expr->right))
+		{
+			bool		arithmetic = expr->arithmetic_start != NULL;
+
+			parameter_literal_peer(parser, expr->left, expr->right, arithmetic);
+			parameter_literal_peer(parser, expr->right, expr->left, arithmetic);
+		}
+		else if (expr->kind == GQL_SCALAR_CHAR_LENGTH || expr->kind == GQL_SCALAR_NORMALIZED ||
+				 expr->kind == GQL_SCALAR_NORMALIZE || expr->kind == GQL_SCALAR_UPPER ||
+				 expr->kind == GQL_SCALAR_LOWER)
+			parameter_requirement(parser, expr->left, GQL_TYPED_STRING);
+		else if (expr->kind == GQL_SCALAR_NOT || expr->kind == GQL_SCALAR_CASE ||
+				 (expr->kind == GQL_SCALAR_IS_TEST && gql_is_truth_test(expr->comparison)))
+			parameter_requirement(parser, expr->left, GQL_TYPED_BOOL);
+		else if (expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR ||
+				 expr->kind == GQL_SCALAR_XOR)
+		{
+			parameter_requirement(parser, expr->left, GQL_TYPED_BOOL);
+			parameter_requirement(parser, expr->right, GQL_TYPED_BOOL);
+		}
+		if (expr->left)
+			collect_parameter_uses(parser, expr->left, false);
+		if (expr->otherwise && expr->right)
+			collect_parameter_uses(parser, expr->right, false);
+		projected = false;
+	}
+}
+
+static void
+collect_predicate_parameters(GqlParser *parser, GqlTest *test,
+							 GqlScalarExpr *left, GqlScalarExpr *right)
+{
+	if (test->comparison == GQL_COMPARE_BOOLEAN)
+		parameter_requirement(parser, left, GQL_TYPED_BOOL);
+	else if (right)
+	{
+		parameter_literal_peer(parser, left, right, false);
+		parameter_literal_peer(parser, right, left, false);
+	}
+	collect_parameter_uses(parser, left, false);
+	if (test->right_expr)
+		collect_parameter_uses(parser, right, false);
+	else if (test->right.request_null_families)
+	{
+		/* parse_where_value stores a simple right operand by value. */
+		GqlParameterUses *uses = parameter_uses(parser, right);
+
+		if (uses)
+			uses->values = lappend(uses->values, &test->right);
+	}
+}
+
+static void
+resolve_parameter_declarations(HTAB *parameters)
+{
+	HASH_SEQ_STATUS scan;
+	GqlParameterUses *uses;
+
+	hash_seq_init(&scan, parameters);
+	while ((uses = hash_seq_search(&scan)) != NULL)
+	{
+		uint8		kind;
+		Oid			carrier = InvalidOid;
+		ListCell   *cell;
+
+		if (!uses->projected || !uses->families)
+			continue;
+		if (uses->families == GQL_TYPED_BOOL)
+			kind = GQL_PROPERTY_BOOL;
+		else if (uses->families == GQL_TYPED_STRING)
+		{
+			kind = GQL_PROPERTY_STRING;
+			carrier = gql_type_oid("property_scalar");
+		}
+		else if (!(uses->families & ~(GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
+			kind = uses->families & GQL_TYPED_FLOAT ? GQL_PROPERTY_FLOAT : GQL_PROPERTY_EXACT;
+		else
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+					 errmsg("incompatible type requirements for a GQL request parameter"),
+					 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION)));
+		foreach(cell, uses->values)
+			bind_typed_null_parameter(lfirst(cell), kind, kind == GQL_PROPERTY_EXACT ? uses->scale : 0, carrier);
+	}
+	hash_destroy(parameters);
 }
 
 static uint32 case_result_family(const GqlScalarExpr *expr);
@@ -15282,6 +15515,8 @@ parse_page_clause(GqlParser *parser, GqlPageClause *page, bool input, const GqlQ
 			}
 			else if (keyword(parser, "ASC") || keyword(parser, "ASCENDING"))
 				next_token(parser);
+			if (parser->null_parameters && key->expr->kind == GQL_EXPR_COMPOUND)
+				collect_parameter_uses(parser, key->expr->compound, false);
 			if (keyword(parser, "NULLS"))
 			{
 				flag_feature(parser, "GA03", parser->start);
@@ -15592,6 +15827,8 @@ parse_result_items(GqlParser *parser, GqlQuery *query, bool select)
 									psprintf("duplicate GQL %s alias \"%s\"", clause, expr->alias));
 				}
 			}
+			if (parser->null_parameters && expr->kind == GQL_EXPR_COMPOUND)
+				collect_parameter_uses(parser, expr->compound, true);
 			query->projections = lappend(query->projections, expr);
 			if (parser->token != ',')
 				break;
@@ -17542,7 +17779,10 @@ parse_query(const char *source, List **flags, Jsonb *json_parameters, HTAB *boun
 	 */
 	bool		request_syntax = root != NULL;
 	const char *table_marker = NULL;
+	HTAB	   *null_parameters = NULL;
 	GqlParser	parser = {.table_marker = &table_marker,
+		.null_parameters = request_syntax && !flags && bound_parameters &&
+		hash_get_num_entries(bound_parameters) ? &null_parameters : NULL,
 		.json_parameters = json_parameters, .bound_parameters = bound_parameters,
 		.flags = flags, .request_syntax = request_syntax, .request_limits = root != NULL && flags == NULL};
 	GqlQuery   *query = new_query();
@@ -17953,6 +18193,8 @@ end_program:
 	flag_match_headings(&parser, query);
 	if (parser.source_positions != NULL)
 		pfree(parser.source_positions);
+	if (null_parameters)
+		resolve_parameter_declarations(null_parameters);
 	query->table_marker = table_marker;
 	return query;
 }

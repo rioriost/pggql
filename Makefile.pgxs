@@ -135,7 +135,8 @@ src/query/types.o src/query/types.bc src/query/parse.o src/query/parse.bc src/qu
 src/query/execute.o src/query/execute.bc test/types.o test/types.bc: src/query/count_domain.h
 src/query/property.o src/query/property.bc: src/query/count_domain.h src/query/average_state.h src/query/average_divrem.h src/query/average_transition.h src/query/average_scale.h src/query/average_align.h src/query/average_recompose.h src/query/average_result_scale.h src/query/average_ordinary_division.h src/query/average_final.h
 src/query/plan.o src/query/plan.bc: src/query/scalar_source.h src/query/table_operand.h src/query/equality_operand.h src/query/table_row_type_test.h src/query/zoned_comparison_carrier.h
-src/query/execute.o src/query/execute.bc: src/query/parameter_binding.h src/query/query_graph_storage.h
+src/query/execute.o src/query/execute.bc src/query/parse.o src/query/parse.bc: src/query/parameter_binding.h
+src/query/execute.o src/query/execute.bc: src/query/query_graph_storage.h
 src/query/execute.o src/query/execute.bc: src/query/fast_native_edge.h src/query/fast_native_node.h
 src/query/execute.o src/query/execute.bc: src/query/fixed_count_labels.h src/query/fixed_count_groups.h
 src/query/execute.o src/query/execute.bc: src/storage.h src/query/request_dispatch.h src/query/table_projection_metadata.h

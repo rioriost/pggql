@@ -14718,6 +14718,39 @@ check_numeric_site(const GqlValueType *field, const char *name, bool nullable, i
 	VERIFY(d.precision == precision && d.scale == scale);
 }
 
+/* §14.11 SR 11–12 and §20.4 SR 3. Inspect the public field before SQL
+ * receives a NULL, including on inputs where no row reaches RETURN. */
+PG_FUNCTION_INFO_V1(pg_gql_test_parameter_projection);
+
+Datum
+pg_gql_test_parameter_projection(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *name = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	GqlRootInput root = gql_root_input();
+	GqlGraphRef working;
+	HTAB	   *parameters;
+	GqlQuery   *query;
+	const GqlValueType *field;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
+	parameters = gql_read_bound_parameters(PG_GETARG_ARRAYTYPE_P(1), true);
+	query = gql_parse_query(source, NULL, parameters, &root);
+	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	VERIFY(query->sites && gql_returns_working_table(&query->sites->composite));
+	field = gql_closed_field_type(query->sites->composite.result->element, "v");
+	VERIFY(field && field->nullable);
+	if (!strcmp(name, "BOOL"))
+		VERIFY(field->family == GQL_TYPED_BOOL);
+	else if (!strcmp(name, "STRING"))
+		VERIFY(field->family == GQL_TYPED_STRING && field->bounds.kind == GQL_BOUND_NONE);
+	else
+		check_numeric_site(field, name, true, PG_GETARG_INT32(3));
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
 PG_FUNCTION_INFO_V1(pg_gql_test_numeric_site);
 
 Datum

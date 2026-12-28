@@ -144,6 +144,7 @@ typedef struct GqlParser
 	MemoryContext numeric_scratch;
 	Jsonb	   *json_parameters;
 	HTAB	   *bound_parameters;
+	HTAB	  **null_parameters;	/* Shared by all nested scopes of one request. */
 	List	  **flags;
 	const GqlQuery *graph_flag_query;	/* Ambient root or EXISTS for conditional GA04. */
 	const GqlQuery *match_flag_query;

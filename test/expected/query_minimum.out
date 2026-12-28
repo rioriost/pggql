@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: MIT
 \set ECHO none
 NULL parameter families checked on 551 valid and 926 conflicting uses
+NULL parameter projections checked on 198 declarations and 18 incompatible alias uses
 two reached scalar probes on a null-extended parent
 WARNING:  01G11
 WARNING:  01G11

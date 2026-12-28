@@ -2499,6 +2499,132 @@ BEGIN
 END $parameter_null_families$;
 \echo NULL parameter families checked on 551 valid and 926 conflicting uses
 
+-- §§14.11 SR 11–12, 20.4 SR 3 and 22.1 SR 5. A direct projection of
+-- a request parameter shares the type of its other occurrences. Check
+-- both dictionaries against the same declaration before SQL delivery.
+CREATE FUNCTION pg_temp.check_parameter_projection(text,gql.parameter[],text,integer)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_parameter_projection' LANGUAGE C STRICT;
+
+DO $parameter_null_projections$
+DECLARE
+    sample record;
+    frame gql.property_scalar;
+    args gql.parameter[];
+    q text;
+    flags jsonb;
+    matched boolean;
+    accepted integer := 0;
+    rejected integer := 0;
+BEGIN
+    FOR sample IN
+        SELECT * FROM (VALUES
+            ('$p=1','DECIMAL',0,'numeric',gql.pack_null_parameter('numeric',0),NULL),
+            ('$p=1.234','DECIMAL',3,'numeric',gql.pack_null_parameter('numeric',3),NULL),
+            ('$p=1e0','FLOAT64',10,'float8',gql.pack_null_parameter('float8'),NULL),
+            ('$p=''a''','STRING',0,'gql.property_scalar',gql.pack_null_parameter('text'),NULL),
+            ('$p=TRUE','BOOL',0,'boolean',gql.pack_null_parameter('bool'),NULL),
+            ('$p IS TRUE','BOOL',0,'boolean',gql.pack_null_parameter('bool'),false),
+            ('($p+1) IS NULL','DECIMAL',0,'numeric',gql.pack_null_parameter('numeric',0),true),
+            ('CHAR_LENGTH($p) IS NULL','STRING',0,'gql.property_scalar',gql.pack_null_parameter('text'),true),
+            ('$p IS NULL','BOOL',0,'boolean',gql.pack_null_parameter('bool'),true)
+        ) peers(expr,declared,scale,carrier,typed,expected)
+        CROSS JOIN (VALUES ('',1),('MATCH (:Missing) ',0),('MATCH (:N) ',2)) inputs(prefix,n)
+        CROSS JOIN (VALUES
+            ('RETURN $p AS v,%s AS b','v %s,b boolean',false),
+            ('RETURN %s AS b,$p AS v','b boolean,v %s',false),
+            ('RETURN $p AS v NEXT RETURN v,%s AS b','v %s,b boolean',false),
+            ('RETURN $p AS v NEXT RETURN v,%s AS b','v %s,b boolean',true)
+        ) forms(fmt,layout,via_alias)
+    LOOP
+        q := sample.prefix||format(sample.fmt,CASE WHEN sample.via_alias
+            THEN replace(sample.expr,'$p','v') ELSE sample.expr END);
+        flags := pg_temp.arm_features(q,q,1,'GQ20','NEXT')
+              || pg_temp.arm_features(q,q,1,'GL04','1[.]234');
+        IF strpos(q,'CHAR_LENGTH')>0 THEN
+            flags := flags||jsonb_build_array(jsonb_build_array('PGGQL_NULL_TEST_EXPRESSION',strpos(q,'IS NULL')));
+        END IF;
+        ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+        FOREACH frame IN ARRAY ARRAY[NULL::gql.property_scalar,sample.typed] LOOP
+            args := ARRAY[ROW('p',frame)::gql.parameter];
+            -- An alias after NEXT is not another occurrence of $p.
+            -- With no other occurrence the host still defaults to BOOL.
+            IF frame IS NULL AND sample.via_alias AND sample.declared<>'BOOL' THEN
+                BEGIN
+                    PERFORM FROM gql.request(q,args) t(v boolean,b boolean);
+                    RAISE EXCEPTION 'alias changed the input declaration in %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    rejected := rejected+1;
+                END;
+                CONTINUE;
+            END IF;
+            ASSERT pg_temp.check_parameter_projection(q,args,sample.declared,sample.scale),q;
+            EXECUTE format('SELECT count(*)=$3 AND count(*) FILTER (WHERE v IS NULL AND
+                b IS NOT DISTINCT FROM $4)=$3 FROM gql.request($1,$2) t(%s)',format(sample.layout,sample.carrier))
+                INTO STRICT matched USING q,args,sample.n,sample.expected;
+            ASSERT matched,q;
+            accepted := accepted+1;
+        END LOOP;
+    END LOOP;
+    ASSERT accepted=198 AND rejected=18;
+END $parameter_null_projections$;
+\echo NULL parameter projections checked on 198 declarations and 18 incompatible alias uses
+
+-- Same dictionary entry across comparisons, simple CASE, child scopes
+-- and sort keys. Literal scale selection is an IW006 host decision.
+DO $parameter_projection_peers$
+DECLARE
+    sample record;
+    args gql.parameter[] := ARRAY[ROW('p',NULL)::gql.parameter,ROW('P',NULL)::gql.parameter];
+    q text;
+    flags jsonb;
+    matched boolean;
+BEGIN
+    FOR sample IN SELECT * FROM (VALUES
+        ('$p=-1.230',3,NULL),('(1.230)=($p)',3,NULL),('(+$p)=1.23',2,NULL),
+        ('($p*1.20) IS NULL',2,true),('(1.20/$p) IS NULL',2,true),
+        ('$p=1 AND $p=1.2340',4,NULL),('$p=1.2340 AND $p=1',4,NULL),
+        ('$p=1.20 AND $p=1e0',10,NULL),('$p=1e0 AND $p=1.20',10,NULL),
+        ('CASE $p WHEN 1 THEN TRUE ELSE FALSE END',0,false),
+        ('CASE 1 WHEN $p THEN TRUE ELSE FALSE END',0,false),
+        ('CASE $p WHEN 1,2.200 THEN TRUE ELSE FALSE END',3,false),
+        ('CASE WHEN TRUE THEN TRUE ELSE $p=1.20 END',2,true),
+        ('EXISTS { MATCH (:Missing) RETURN $p=1.20 AS b }',2,false),
+        ('NULLIF($p,1.20) IS NULL',2,true),
+        ('RETURN $p AS v,TRUE AS b ORDER BY $p=1.20',2,true),
+        ('MATCH (:N) WHERE $p=1.20 RETURN $p AS v,TRUE AS b',2,true),
+        ('MATCH (:N) WHERE 1.20=$p RETURN $p AS v,TRUE AS b',2,true),
+        ('RETURN $p=1.20 AS b NEXT RETURN $p AS v,b',2,NULL),
+        ('RETURN $p AS v,$P=1.20 AS b',-1,NULL),
+        ('RETURN $p AS v,$"p"=1.20 AS b',2,NULL)
+    ) peers(body,scale,expected) LOOP
+        q := CASE WHEN sample.body LIKE 'MATCH %' OR sample.body LIKE 'RETURN %' THEN sample.body
+                  ELSE 'RETURN $p AS v,'||sample.body||' AS b' END;
+        flags := pg_temp.arm_features(q,q,1,'GL04','[0-9]+[.][0-9]+')
+              || pg_temp.arm_features(q,q,1,'GQ20','NEXT');
+        IF strpos(q,'ORDER BY')>0 THEN
+            flags := flags||jsonb_build_array(jsonb_build_array('GQ14',strpos(q,'$p=1.20')));
+        END IF;
+        ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+        ASSERT pg_temp.check_parameter_projection(q,args,
+            CASE sample.scale WHEN -1 THEN 'BOOL' WHEN 10 THEN 'FLOAT64' ELSE 'DECIMAL' END,
+            greatest(sample.scale,0)),q;
+        EXECUTE format('SELECT count(*)=$3 AND count(*) FILTER (WHERE v IS NULL AND
+            b IS NOT DISTINCT FROM $4)=$3 FROM gql.request($1,$2) t(v %s,b boolean)',
+            CASE sample.scale WHEN -1 THEN 'boolean' WHEN 10 THEN 'float8' ELSE 'numeric' END)
+            INTO STRICT matched USING q,args,CASE WHEN q LIKE 'MATCH %' THEN 0 ELSE 1 END,sample.expected;
+        ASSERT matched,q;
+    END LOOP;
+    FOREACH q IN ARRAY ARRAY['RETURN $p AS v,$p=1 AND $p=TRUE AS b',
+                             'RETURN $p AS v,$p=TRUE AS b NEXT RETURN v,($p=1) AS b'] LOOP
+        ASSERT pg_temp.check_shared_headings(q,'',pg_temp.arm_features(q,q,1,'GQ20','NEXT')),q;
+        BEGIN
+            PERFORM FROM gql.request(q,args) t(v boolean,b boolean);
+            RAISE EXCEPTION 'inconsistent parameter declaration in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+        END;
+    END LOOP;
+END $parameter_projection_peers$;
+
 -- §21.2 SR 67. The wire type applies to a comparison with a NULL
 -- literal, including comparison WHENs and the equality inside NULLIF.
 DO $parameter_comparison_nulls$
