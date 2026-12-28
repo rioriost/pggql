@@ -2789,6 +2789,100 @@ BEGIN
     END;
 END $extremum_parameter_peers$;
 DROP FUNCTION pg_temp.check_extremum_parameter(text,gql.parameter[],integer,boolean,boolean);
+
+-- IW006, §§20.4 SR 3, 20.21 SR 3 and 22.1 SR 5. A known numeric
+-- parameter can supply a declaration even when its value is NULL.
+CREATE FUNCTION pg_temp.check_numeric_peer(text,gql.parameter[],text,integer,boolean)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_numeric_peer' LANGUAGE C STRICT;
+DO $numeric_parameter_peers$
+DECLARE
+    peer record;
+    t record;
+    args gql.parameter[];
+    q text;
+    ok boolean;
+    n int := 0;
+    saved_null boolean;
+    rejected int := 0;
+BEGIN
+    FOR peer IN SELECT * FROM (VALUES
+        ('INT32',0,'integer',gql.pack_property_scalar(7::integer)),
+        ('INT32',0,'integer',gql.pack_null_parameter('int4')),
+        ('DECIMAL',4,'numeric',gql.pack_exact_scalar(1.2500)),
+        ('DECIMAL',4,'numeric',gql.pack_null_parameter('numeric',4)),
+        ('FLOAT64',10,'float8',gql.pack_property_scalar(1::float8)),
+        ('FLOAT64',10,'float8',gql.pack_null_parameter('float8'))
+    ) peers(kind,s,carrier,val) LOOP
+        args:=ARRAY[ROW('p',NULL)::gql.parameter,ROW('f',peer.val)::gql.parameter];
+        FOR t IN SELECT * FROM
+            (VALUES ('',1),('MATCH (:N) ',2),('MATCH (:Missing) ',0)) inputs(prefix,rows_expected)
+            CROSS JOIN (VALUES ('$p+$f',true),('$f+$p',false),
+                               ('MIN($"p")+$f',true),('MAX($f)+$p',false)) forms(expr,lhs)
+        LOOP
+            q:=t.prefix||'RETURN $p AS v,'||t.expr||' AS m';
+            ASSERT pg_temp.check_shared_headings(q,''),q;
+            ASSERT pg_temp.check_numeric_peer(q,args,peer.kind,peer.s,t.lhs),q;
+            EXECUTE format('SELECT count(*)=$3 AND count(v)=0 AND count(m)=0
+                            FROM gql.request($1,$2) r(v %s,m %s)',peer.carrier,
+                           CASE WHEN peer.kind='FLOAT64' THEN 'float8' ELSE 'numeric' END)
+                INTO STRICT ok USING q,args,t.rows_expected;
+            ASSERT ok,q;
+            n:=n+1;
+        END LOOP;
+        -- Check each occurrence with and without the direct projection.
+        -- A literal supplies its own context before the peer fallback.
+        args:=args||ROW('d',gql.pack_null_parameter('numeric',2))::gql.parameter;
+        FOR t IN SELECT * FROM (VALUES
+            ('$p+$f AS m,$p+$d AS e',CASE WHEN peer.kind='FLOAT64' THEN 'FLOAT64' ELSE 'DECIMAL' END,
+                greatest(peer.s,2)),
+            ('$p+$d AS e,$p+$f AS m',CASE WHEN peer.kind='FLOAT64' THEN 'FLOAT64' ELSE 'DECIMAL' END,
+                greatest(peer.s,2)),
+            ('$p=1 AS b,$p+$f AS m','DECIMAL',0),
+            ('$p+$f AS m,$p=1 AS b','DECIMAL',0),
+            ('$p+1 AS e,$p+$f AS m','DECIMAL',0),
+            ('$p+$f AS m,$p=1e0 AS b','FLOAT64',10)
+        ) forms(body,kind,s) CROSS JOIN (VALUES (''),('$p AS v,')) projections(extra) LOOP
+            q:='RETURN '||t.extra||t.body;
+            ASSERT pg_temp.check_shared_headings(q,''),q;
+            ASSERT pg_temp.check_numeric_peer(q,args,t.kind,t.s,true),q;
+            n:=n+1;
+        END LOOP;
+    END LOOP;
+    ASSERT n=144;
+    FOR t IN SELECT * FROM (VALUES ('INT32',0,gql.pack_property_scalar(7::integer)),
+                                   ('DECIMAL',4,gql.pack_exact_scalar(1.2500))) seeds(kind,s,val) LOOP
+        PERFORM gql.request('SESSION SET VALUE $savedPeer = $seed',ARRAY[ROW('seed',t.val)::gql.parameter]);
+        FOREACH saved_null IN ARRAY ARRAY[false,true] LOOP
+            IF saved_null THEN PERFORM gql.request('SESSION SET VALUE $savedPeer = NULL'); END IF;
+            q:='RETURN $p AS v,MIN($p)+$savedPeer AS m';
+            args:=ARRAY[ROW('p',NULL)::gql.parameter];
+            ASSERT pg_temp.check_shared_headings(q,''),q;
+            ASSERT pg_temp.check_numeric_peer(q,args,t.kind,t.s,true),q;
+            args:=args||ROW('savedPeer',NULL)::gql.parameter;
+            ASSERT pg_temp.check_numeric_peer(q,args,t.kind,t.s,true),q;
+            n:=n+2;
+        END LOOP;
+        PERFORM gql.request('SESSION RESET PARAMETER $savedPeer');
+    END LOOP;
+    ASSERT n=152;
+    args:=ARRAY[ROW('p',NULL)::gql.parameter,ROW('f',gql.pack_null_parameter('float8'))::gql.parameter];
+    FOR t IN SELECT * FROM (VALUES (''),('MATCH (:N) '),('MATCH (:Missing) ')) inputs(prefix)
+        CROSS JOIN (VALUES ('$p IS TRUE'),('CHAR_LENGTH($p)')) requirements(expr)
+        CROSS JOIN (VALUES ('MIN($p)+$f'),('$p+$f')) terms(body)
+    LOOP
+        q:=t.prefix||'RETURN '||t.expr||' AS b,'||t.body||' AS m';
+        ASSERT pg_temp.check_shared_headings(q,''),q;
+        BEGIN
+            EXECUTE format('SELECT count(*) FROM gql.request($1,$2) r(b %s,m float8)',
+                           CASE WHEN t.expr='$p IS TRUE' THEN 'boolean' ELSE 'integer' END) USING q,args;
+            RAISE EXCEPTION 'accepted incompatible requirements for %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            rejected:=rejected+1;
+        END;
+    END LOOP;
+    ASSERT rejected=12;
+END $numeric_parameter_peers$;
+DROP FUNCTION pg_temp.check_numeric_peer(text,gql.parameter[],text,integer,boolean);
 DROP FUNCTION pg_temp.check_parameter_projection(text,gql.parameter[],text,integer);
 
 -- §21.2 SR 67. The wire type applies to a comparison with a NULL

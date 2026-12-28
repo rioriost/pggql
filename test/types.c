@@ -16154,3 +16154,60 @@ pg_gql_test_extremum_parameter(PG_FUNCTION_ARGS)
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* IW006 and §§20.4 SR 3, 22.1 SR 5. Check every occurrence of the
+ * unframed parameter, including when the query never projects it by
+ * itself. The sum can have a different type from either operand. */
+PG_FUNCTION_INFO_V1(pg_gql_test_numeric_peer);
+
+Datum
+pg_gql_test_numeric_peer(PG_FUNCTION_ARGS)
+{
+	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *name = text_to_cstring(PG_GETARG_TEXT_PP(2));
+	int			scale = PG_GETARG_INT32(3);
+	bool		first = PG_GETARG_BOOL(4);
+	Oid			carrier = !strcmp(name, "INT32") ? INT4OID : !strcmp(name, "FLOAT64") ? FLOAT8OID : NUMERICOID;
+	const GqlQuery *query;
+	const GqlValueType *heading;
+	ListCell   *cell;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(1));
+	heading = checked_return_row(query);
+	VERIFY(gql_closed_field_type(heading, "m"));
+	foreach(cell, query->projections)
+	{
+		const GqlExpr *item = lfirst(cell);
+		GqlReturnItemSites sites = gql_ungrouped_item(query->sites, item);
+		GqlScalarExpr *term = item->compound;
+		GqlExpr		view = {.kind = GQL_EXPR_COMPOUND};
+
+		VERIFY(item->kind == GQL_EXPR_COMPOUND && term && sites.operand);
+		if (!strcmp(item->alias, "v"))
+			check_numeric_site(gql_closed_field_type(heading, "v"), name, true, scale);
+		else
+		{
+			VERIFY(term->kind == GQL_SCALAR_ADD || term->kind == GQL_SCALAR_COMPARE);
+			VERIFY(term->left && term->right);
+			term = first ? term->left : term->right;
+			if (term->kind == GQL_SCALAR_REFERENCE)
+			{
+				const GqlExpr *agg = term->reference;
+
+				VERIFY(agg && gql_is_vertical_aggregate(agg) && agg->operand);
+				VERIFY(agg->aggregate == GQL_AGG_MIN || agg->aggregate == GQL_AGG_MAX);
+				VERIFY(agg->operand->kind == GQL_EXPR_COMPOUND);
+				check_numeric_site(gql_projection_site_type(agg, sites.row->record, true), name, true, scale);
+				term = agg->operand->compound;
+			}
+		}
+		VERIFY(term && term->kind == GQL_SCALAR_LITERAL && term->value.bound_parameter);
+		VERIFY(term->value.bound_isnull && term->value.bound_type == carrier);
+		VERIFY(term->value.bound_exact_scale == (carrier == NUMERICOID ? scale : 0));
+		view.compound = term;
+		check_numeric_site(gql_projection_site_type(&view, sites.operand->record, false), name, true, scale);
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}

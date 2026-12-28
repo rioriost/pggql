@@ -8946,6 +8946,8 @@ typedef struct GqlParameterUses
 	List	   *values;
 	uint32		families;
 	int			scale;
+	uint32		peer_families;
+	int			peer_scale;
 	bool		projected;
 	bool		arithmetic_peer;
 } GqlParameterUses;
@@ -9014,6 +9016,35 @@ parameter_numeric_primary(const GqlScalarExpr *expr, bool through_functions)
 	return NULL;
 }
 
+/* IW006. Use only an already declared numeric argument. Collect
+ * its type separately so that it cannot widen a declaration supplied
+ * by a literal elsewhere or depend on the order of dictionary entries.
+ * Saved exact values carry their scale in the number, NULLs in the
+ * descriptor. Neither requires evaluating the arithmetic expression. */
+static void
+parameter_bound_peer(GqlParameterUses *uses, const GqlValue *value)
+{
+	JsonbValue	number;
+
+	if (value->approximate || value->bound_type == FLOAT8OID)
+		uses->peer_families |= GQL_TYPED_FLOAT;
+	else if (value->bound_type == INT4OID)
+		uses->peer_families |= GQL_TYPED_INT;
+	else if (value->bound_type == NUMERICOID && value->bound_isnull)
+	{
+		uses->peer_families |= GQL_TYPED_DEC;
+		uses->peer_scale = Max(uses->peer_scale, value->bound_exact_scale);
+	}
+	else if (value->literal && JsonbExtractScalar(&value->literal->root, &number) &&
+			 number.type == jbvNumeric)
+	{
+		int			scale = DatumGetInt32(DirectFunctionCall1(numeric_scale, NumericGetDatum(number.val.numeric)));
+
+		uses->peer_families |= GQL_TYPED_DEC;
+		uses->peer_scale = Max(uses->peer_scale, scale);
+	}
+}
+
 static void
 parameter_literal_peer(GqlParser *parser, const GqlScalarExpr *operand,
 					   const GqlScalarExpr *peer, bool arithmetic)
@@ -9030,6 +9061,11 @@ parameter_literal_peer(GqlParser *parser, const GqlScalarExpr *operand,
 	literal = parameter_numeric_primary(peer, true);
 	if (!literal)
 		return;
+	if (arithmetic && (literal->value.bound_parameter || literal->value.session_parameter))
+	{
+		parameter_bound_peer(uses, &literal->value);
+		return;
+	}
 	family = case_literal_family(literal);
 	if (!gql_is_numeric_family(family) && (primary != operand || literal != peer))
 		return;
@@ -9199,10 +9235,14 @@ resolve_parameter_declarations(HTAB *parameters)
 		Oid			carrier = InvalidOid;
 		ListCell   *cell;
 
-		/* The number of identical branches must not affect a declaration. */
-		if (!uses->families ||
-			(!uses->projected &&
-			 (!uses->arithmetic_peer || (uses->families & ~(GQL_TYPED_DEC | GQL_TYPED_FLOAT)))))
+		/* A numeric operand is required even when only an aggregate or
+		 * a comparison is projected. Never mask a conflicting use. */
+		if (uses->peer_families && !(uses->families & (GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
+		{
+			uses->families |= uses->peer_families;
+			uses->scale = uses->peer_scale;
+		}
+		if (!uses->families || (!uses->projected && !uses->arithmetic_peer && !uses->peer_families))
 			continue;
 		if (uses->families == GQL_TYPED_BOOL)
 			kind = GQL_PROPERTY_BOOL;
@@ -9211,7 +9251,9 @@ resolve_parameter_declarations(HTAB *parameters)
 			kind = GQL_PROPERTY_STRING;
 			carrier = gql_type_oid("property_scalar");
 		}
-		else if (!(uses->families & ~(GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
+		else if (uses->families == GQL_TYPED_INT)
+			kind = GQL_PROPERTY_INT;
+		else if (!(uses->families & ~(GQL_TYPED_INT | GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
 			kind = uses->families & GQL_TYPED_FLOAT ? GQL_PROPERTY_FLOAT : GQL_PROPERTY_EXACT;
 		else
 			ereport(ERROR,
