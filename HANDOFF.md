@@ -1,3 +1,90 @@
+<a id="p1-null238"></a>
+## P1　同一要求で型指定のない SQL NULL を複数回使う場合（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `4bcd49e` から継続した。ローカル main は `470e17a`。
+検証候補 `ba9e8813cc031b2e8f93b59740956c2c7a0ff431`（tree `b571a9468d8c61dd41cf7f43f04f3a08b145a6f2`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-null238/ba9e881/open.csv)を参照。
+[整数 CAST](HANDOFF.md#p1-int78)と[参照の重複排除](HANDOFF.md#p1-ref233)も再検査した。
+
+### §3.2.13、§20.4 SR3、§22.1 SR5、IW006
+
+同じ辞書エントリを使う各出現には一つのパラメーター値型が必要。
+[IW006](docs/phase_2_features_ja.md) は型タグ・保存済みの宣言ともにない SQL NULL の直接使用で
+必要な型族が両立しなければ 42000 とする。§21.2 SR67 と ID085 の NULL リテラルとは区別する。
+
+[要求辞書](src/query/execute.c)で未指定の NULL ごとに型族の集合を共有し、
+[プランナー](src/query/plan.c)で各使用箇所が許す型族の共通部分を取る。
+§20.21、§20.26、§20.28 に従い、符号や積では期間型、二項の加減では日時型の可能性も残す。
+IS NULL は制約を加えない。型付き NULL と保存済みの宣言の既存検査を維持した。
+
+[回帰](test/sql/query_minimum.sql)は正常 551 件と競合 926 件。空入力、未評価枝、子の EXISTS、
+大小文字の異なる名前、引用した同名、単純 CASE、WHERE、NEXT と符号を含む。
+[配布物での追試](.local-work/p0/p1-null238/ba9e881/null238.log)は各版 1,949 件と回帰の再実行。
+[従来の 1,225 件](.local-work/p0/p1-null237/README.md)のうち型族の競合 120 件だけが 42000 に変わった。
+このうち 80 件は両形式のフラグがない。拡張対照 500 件と保存宣言の対照 224 件を確認。
+[以前の要求辞書試験](.local-work/p0/p1-null238/ba9e881/saved-overrides.log)では前回から各版 872 件中 8 件だけが変化した。
+[台帳の差分](.local-work/p0/p1-null238/ba9e881/bookworm/delta.json)は 2 規則の根拠と試験。どちらも部分を維持した。
+
+### 次の調査
+
+`RETURN $p AS v,$p=1 AS b` は、未指定の SQL NULL で v が BOOL NULL 許容のままになる。
+[SQL 受取型](.local-work/p0/p1-pvt239/README.md)を各版 1,440 件、
+[内部の宣言型](.local-work/p0/p1-decl240/README.md)を観察用関数を加えた別ビルドで各版 600 件調べた。
+後者では 24 件が無印で、文字列・数値の文脈と BOOL の出力宣言が一致しない。台帳には未算入。
+§14.11 SR11～12 と §20.4 SR3、§22.1 SR5 を照合し、同じ名前を直接使う場合に
+公開前に一つの宣言を決定する。型タグ付きと同じ宣言・値になるか、空入力、投影の前後、NEXT で確認する。
+別名だけを後から使う場合と、別の出現がある場合を区別する。数値の精度・尺度は IW006 の選択を明記し、
+SQL の受取型や最初の出現だけから決定しない。
+[計画前に宣言を決める試作](.local-work/p0/p1-pvt241/README.md)は各版で内部宣言 54 件、
+受取型の検査 72 件が変化し、既存の型付き対照は不変。十進数は相手の尺度、近似数は FLOAT64
+とした実験。SQL の複数実行を避ける。直接出力に限定した試作なので正式適用や合格への算入はしない。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-null238/ba9e881/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 704 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-null238/ba9e881/icu238.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-null238/ba9e881/verify-aux.log)各版 246 本、
+[クラスターごとの入力照合](.local-work/p0/p1-null238/ba9e881/groups238.log)、[追加の数値試験](.local-work/p0/p1-null238/ba9e881/scales.log)と[丸めの対照](.local-work/p0/p1-null238/ba9e881/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-null238/ba9e881/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 8 ファイル 397 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,209 / 1,326 | 117 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,205 / 1,326 | 117 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-null238/ba9e881/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,208、部分 117、未検証 0。追加対照は合格 1,204、部分 117、未検証 4。
+追加の 1 件は §23.1 D9。今回の判定変更はない。
+
+[部分 117 件](.local-work/p0/p1-null238/ba9e881/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,199・部分 115。[807 方向](.local-work/p0/p1-null238/ba9e881/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-null238/ba9e881/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-null238/ba9e881/audits.log)、
+[抽出した C コード](.local-work/p0/p1-null238/ba9e881/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-null238/ba9e881/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-null238/ba9e881/type238.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-null238/finish.sh)で照合後に展開コピー 704 ファイルと
+アーカイブ・パッケージ 9 点の計 403.8 MiB を削除した。
+[削除記録](.local-work/p0/p1-null238/ba9e881/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+追加 SQL は [コンテナを共用](.local-work/p0/p1-null238/batches214.py)した。SQL ごとにクラスターを初期化し、配布モジュールと入力を照合した。
+事前検査と試作の中間生成物 87.8 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。libpq の出力先は候補ディレクトリ内の `wire127.log`。
+今回は出力ファイル名を修正後、各版 7,148 件を照合して終了処理を再実行した。終了処理の前に
+[内部キー](.local-work/p0/p1-null238/storage71.sh)、[配布物](.local-work/p0/p1-null238/supplement69.sh)、
+[型比較](.local-work/p0/p1-null238/type119.sh)、[libpq](.local-work/p0/p1-null238/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-null238/client133.sh)、[単位 AVG](.local-work/p0/p1-null238/client135.sh)、[広い尺度](.local-work/p0/p1-null238/client139.sh)、[集約の中間値](.local-work/p0/p1-null238/client140.sh)、[極値と BOOL](.local-work/p0/p1-null238/client144.sh)、[論理式と診断](.local-work/p0/p1-null238/client147.sh)、[積と比較位置](.local-work/p0/p1-null238/client151.sh)、[単位極値](.local-work/p0/p1-null238/client154.sh)、[投影と変換](.local-work/p0/p1-null238/client157.sh)、[グループ集約](.local-work/p0/p1-null238/client159.sh)、[極値と比較相手](.local-work/p0/p1-null238/client164.sh)、[長さと単位極値](.local-work/p0/p1-null238/client169.sh)、[独立した算術式](.local-work/p0/p1-null238/client174.sh)、[極値を含む比較](.local-work/p0/p1-null238/client181.sh)、[積と集約](.local-work/p0/p1-null238/client186.sh)、[固定の加減算](.local-work/p0/p1-null238/client192.sh)、[格納尺度の上限](.local-work/p0/p1-null238/client197.sh)、[参照プロパティ](.local-work/p0/p1-null238/client201.sh)、[行数の検査](.local-work/p0/p1-null238/client206.sh)、[COUNT の抽出と照合](.local-work/p0/p1-null238/count206.sh)、[参照の診断](.local-work/p0/p1-null238/client214.sh)、[分離水準](.local-work/p0/p1-null238/client218.sh)、[取引回復](.local-work/p0/p1-null238/client222.sh)、[接続の分離](.local-work/p0/p1-null238/client228.sh)、[参照と重複排除](.local-work/p0/p1-null238/client233.sh)、[要求引数の型族](.local-work/p0/p1-null238/client238.sh)、[補助監査](.local-work/p0/p1-null238/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `a09ce4d566afef3101308e79d952fb84851f1a2e376db98baf463412e7d262d4`
+- ソースアーカイブ `5d3084518bd71e45d7622c3820483601739debe2cc200929e20ed89a1f67b23d`
+- 実行入力 `bf7c64c6924267786d353662817c65ec776ed56fd8f87609db0562b54dccfbcb`
+- 台帳入力 `932d49415acbbe57be71aaeb32938514cbfb0dce1f669bf46698e97d2b18d38e`
+- [証拠一覧](.local-work/p0/p1-null238/evidence.sha256) `e6ca32e5f1931925841c229d3376687704d1919a14ac8893f1533a38f15dce70`
+
 <a id="p1-ref233"></a>
 ## P1　参照の同一性と重複排除（2026-12-28 JST）
 
