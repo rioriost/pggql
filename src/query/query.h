@@ -2186,6 +2186,7 @@ typedef struct GqlQueryPlan
 	bool		index_edge_labels;	/* Matched edge columns use deterministic collations. */
 	bool		nullable_match;
 	bool		nested_fixed;
+	bool		exists_cardinality;	/* Only the final child row count is consumed. */
 	bool		public_comparison_frame;	/* Restore structured result images after comparison. */
 	bool		framed_exists_distinct;	/* Check domains after projecting a framed DISTINCT key. */
 	bool		temporal_exists_distinct;	/* Compare temporal values after projection. */

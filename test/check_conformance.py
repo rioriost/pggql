@@ -1668,6 +1668,16 @@ class InventoryTests(unittest.TestCase):
         for key in ("4.16.5.1:D9", "20.21:SR2"):
             self.assertIn("query_minimum/reference_signed_scale_limits", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
+        for probe, keys in (
+            ("computed_choice_sites", ("4.16.5.1:D9", "4.16.5.2:D19", "20.7:GR2", "20.9:SR8")),
+            ("fractional_sites", ("4.16.5.1:D9", "4.16.5.2:D19", "20.7:GR2", "20.9:SR8", "20.9:GR3", "20.21:GR5")),
+            ("integer_choice_sites", ("4.16.5.1:D9", "4.16.5.2:D19", "20.7:GR2", "20.9:SR8", "20.21:SR2")),
+            ("wide_choice_aggregates", ("4.16.5.2:D19", "20.7:GR2", "20.9:GR3", "20.21:GR5")),
+            ("wide_exists_projection", ("4.16.5.2:D19", "19.4:GR1", "20.9:GR3", "20.21:GR5")),
+            ("wide_reference_bound", ("4.16.5.1:D9", "20.21:SR2")),
+        ):
+            for key in keys:
+                self.assertIn("query_minimum/" + probe, rules[key].tests.split(), key)
         for key in ("4.16.5.1:D8", "4.16.5.1:D9", "20.9:SR6", "20.9:SR8", "20.11:SR3", "20.21:SR2"):
             self.assertIn("query_minimum/reference_integer_casts", rules[key].tests.split(), key)
         for key in ("4.16.5.1:D9", "19.3:SR2", "19.3:GR2", "20.9:SR6", "20.9:SR8", "20.11:SR3",

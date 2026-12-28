@@ -4221,6 +4221,158 @@ BEGIN
     ASSERT n=672,n;
 END $numeric_names$;
 
+-- §§4.16.5.2 D19, 20.9 SR8(d), 22.19 SR4(d). An unselected
+-- expression contributes its declared scale, even if evaluating it
+-- would fail. Check the GQL descriptor before the SQL delivery limit.
+DO $computed_choice_sites$
+DECLARE
+    places int;
+    args gql.parameter[];
+    item record;
+    op text;
+    q text;
+    declared int;
+    got numeric;
+    x constant numeric := -9007199254740993;
+BEGIN
+    FOREACH places IN ARRAY ARRAY[0,2,999,1001,14383,14384,15383,15384,16364,16365,16383] LOOP
+        args := ARRAY[ROW('x',gql.pack_exact_scalar(x))::gql.parameter,
+                      ROW('p',gql.pack_exact_scalar(round(1::numeric,places)))::gql.parameter,
+                      ROW('u',gql.pack_null_parameter('numeric',places))::gql.parameter];
+        FOR item IN SELECT * FROM (VALUES
+            ('CASE WHEN TRUE THEN $x ELSE $p END',places,false),
+            ('CASE WHEN FALSE THEN $u ELSE $x END',places,true),
+            ('CASE 1 WHEN 0 THEN $p+1 ELSE $x END',places,true),
+            ('CASE WHEN TRUE THEN $x+0 ELSE 1-$p END',places,true),
+            ('COALESCE($x,1/0)',1000,true),
+            ('COALESCE(NULLIF($x,0),CASE 1 WHEN 1 THEN $p ELSE 1/0 END)',greatest(places,1000),true),
+            ('CASE WHEN TRUE THEN $x ELSE $p*(1/2) END',places+1000,true),
+            ('COALESCE($x,($p+1)*(1/2)*(1/2))',places+2000,true)
+        ) t(expr,s,nullable) LOOP
+            FOREACH op IN ARRAY ARRAY['%s','-(%s)','MIN(%s)','MAX(%s)','SUM(%s)','AVG(%s)'] LOOP
+                q := 'RETURN '||format(op,item.expr)||' AS v';
+                -- ID096 never reduces a known argument scale above 16383.
+                declared := CASE WHEN op='AVG(%s)' THEN greatest(item.s,least(16383,item.s+19))
+                                 ELSE item.s END;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                ASSERT pg_temp.numeric_site(q,'DECIMAL',item.nullable OR op IN ('SUM(%s)','AVG(%s)'),
+                                            declared,args),q;
+                SELECT v INTO STRICT got FROM gql.request(q,args) t(v numeric);
+                ASSERT got=CASE WHEN op='-(%s)' THEN -x ELSE x END AND scale(got)=least(declared,16383),q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $computed_choice_sites$;
+
+-- A selected product needs one fractional digit beyond the input
+-- scale for 1/2 and 1000 for 1/3. Compare and subtract it within
+-- GQL before requesting a numeric, even for an unrepresentable result.
+DO $fractional_sites$
+DECLARE
+    s int;
+    places int;
+    k int;
+    args gql.parameter[];
+    product text;
+    expected text;
+    needed int;
+    arm record;
+    term text;
+    op text;
+    q text;
+    declared int;
+    target int;
+    valid boolean;
+    got numeric;
+    detail text;
+    delivered int := 0;
+    rejected int := 0;
+BEGIN
+    FOREACH s IN ARRAY ARRAY[-1,1] LOOP
+      FOREACH places IN ARRAY ARRAY[15382,15383,15384,16382,16383] LOOP
+        args := ARRAY[ROW('x',gql.pack_exact_scalar((s::text||'e-'||places)::numeric))::gql.parameter,
+                      ROW('p',gql.pack_null_parameter('numeric',16383))::gql.parameter];
+        FOREACH k IN ARRAY ARRAY[2,3] LOOP
+            product := '($x*(1/'||k||'))';
+            expected := CASE WHEN s=-1 THEN '-' ELSE '' END||'0.'||repeat('0',places)||
+                        CASE WHEN k=2 THEN '5' ELSE repeat('3',1000) END;
+            needed := length(split_part(expected,'.',2));
+            FOR arm IN SELECT * FROM (VALUES
+                ('#',places+1000),('CASE 1 WHEN 1 THEN # ELSE 1 END',places+1000),
+                ('COALESCE(#,0)',places+1000),('CASE WHEN TRUE THEN # ELSE $p*(1/2) END',17383),
+                ('COALESCE($p*(1/2),#)',17383),('CASE WHEN FALSE THEN $p*(1/2)*(1/2) ELSE # END',18383)
+            ) t(expr,base_scale) LOOP
+                term := replace(arm.expr,'#',product);
+                q := 'RETURN ('||term||')='||product||' AS eq,('||term||')-'||product||'=0 AS diff';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                SELECT eq AND diff INTO STRICT valid FROM gql.request(q,args) t(eq boolean,diff boolean);
+                ASSERT valid,q;
+                FOREACH op IN ARRAY ARRAY['%s','MIN(%s)','MAX(%s)','SUM(%s)','AVG(%s)'] LOOP
+                    q := 'RETURN '||format(op,term)||' AS v';
+                    declared := arm.base_scale;
+                    IF op='AVG(%s)' THEN declared := greatest(declared,least(16383,declared+19)); END IF;
+                    target := least(declared,16383);
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    ASSERT pg_temp.numeric_site(q,'DECIMAL',true,declared,args),q;
+                    BEGIN
+                        SELECT v INTO STRICT got FROM gql.request(q,args) t(v numeric);
+                        ASSERT needed<=target AND scale(got)=target
+                               AND got::text=expected||repeat('0',target-needed),q;
+                        delivered := delivered+1;
+                    EXCEPTION WHEN numeric_value_out_of_range THEN
+                        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                        ASSERT needed>target AND SQLERRM='GQL exact arithmetic exceeds the supported result precision'
+                               AND detail='Status: error: data exception - numeric value out of range',q;
+                        rejected := rejected+1;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    ASSERT delivered=360 AND rejected=240,(delivered,rejected);
+END $fractional_sites$;
+
+-- A wide choice under arithmetic in a unit reduction must reach the
+-- comparison before any conversion to the public SQL numeric carrier.
+DO $wide_choice_aggregates$
+DECLARE
+    args constant gql.parameter[] :=
+        ARRAY[ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    product constant text := '($x*(1/2))';
+    agg text;
+    choice text;
+    item record;
+    q text;
+    hit boolean;
+BEGIN
+    FOREACH agg IN ARRAY ARRAY['MIN','MAX','SUM','AVG'] LOOP
+        FOREACH choice IN ARRAY ARRAY[
+            'CASE WHEN TRUE THEN # ELSE 1/0 END','CASE 1 WHEN 1 THEN # ELSE 0 END',
+            'COALESCE(#,1/0)','NULLIF(#,0)'
+        ] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('@+1','>1',true), ('1+@','=1',false),
+                ('@-1','>-1',true), ('1-@','<1',true),
+                ('@+COALESCE(#*(1/2),0)','>#',true),
+                ('@-COALESCE(#*(1/2),0)','=0',false),
+                ('(@+1)-1','=#',true), ('@*2','=$x',true),
+                ('@/#','=1',true), ('@+NULLIF(1,1)','>0',NULL)
+            ) t(expr,comparison,wanted) LOOP
+                q := replace('RETURN '||agg||'('||replace(item.expr,'@','('||choice||')')||')'||
+                             item.comparison||' AS v','#',product);
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                SELECT v INTO STRICT hit FROM gql.request(q,args) t(v boolean);
+                ASSERT hit IS NOT DISTINCT FROM item.wanted,q;
+                q := 'OPTIONAL MATCH (:NoRefInt) '||q;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                SELECT v INTO STRICT hit FROM gql.request(q,args) t(v boolean);
+                ASSERT hit IS NOT DISTINCT FROM item.wanted,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $wide_choice_aggregates$;
+
 BEGIN;
 -- §§4.16.5.1 D8–9 and 20.21 SR 2. The input frame can cross NEXT
 -- either before or after CAST. Inspect the target before evaluating it.
@@ -4364,6 +4516,128 @@ BEGIN
         ASSERT (SELECT array_agg(v) FROM gql.request(q,args) t(v bigint))=ARRAY[NULL::bigint],q;
     END LOOP;
 END $reference_integer_casts$;
+
+-- §§4.16.5.1 D9 and 4.16.5.2 D19. Compare typed integer inputs with
+-- conversions from IV011. The latter and ABS/NEXT are optional controls.
+-- The extrema enclose the choice to avoid a vertical subexpression.
+DO $integer_choice_sites$
+DECLARE
+    node gql.node_reference;
+    args gql.parameter[];
+    places int;
+    src record;
+    stage int;
+    prefix text;
+    seed text;
+    op text;
+    arm record;
+    q text;
+    flags text[];
+    got numeric;
+    want bigint;
+    unflagged int := 0;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT node FROM ctx25.nodes WHERE 'RefInt'=ANY(labels);
+    FOREACH places IN ARRAY ARRAY[0,2,15383,15384,16383] LOOP
+      args := ARRAY[ROW('n',node)::gql.parameter,
+                    ROW('i',gql.pack_property_scalar(-2::integer))::gql.parameter,
+                    ROW('j',gql.pack_property_scalar(9007199254740993::bigint))::gql.parameter,
+                    ROW('p',gql.pack_exact_scalar(round(1::numeric,places)))::gql.parameter,
+                    ROW('u',gql.pack_null_parameter('numeric',places))::gql.parameter];
+      FOR src IN SELECT * FROM (VALUES
+          ('$i','%s',-2,ARRAY[]::text[]),('$j','%s',9007199254740993,ARRAY[]::text[]),
+          ('$n.x','CAST(%s AS INT)',-2,ARRAY['GA05']),
+          ('$n.wide','CAST(%s AS INT64)',9007199254740993,ARRAY['GA05','GV12'])
+      ) t(ref,conversion,val,features) LOOP
+        FOR stage IN 0..(CASE WHEN cardinality(src.features)=0 THEN 1 ELSE 2 END) LOOP
+            seed := format(src.conversion,src.ref);
+            prefix := '';
+            IF stage=1 THEN
+                prefix := 'RETURN '||seed||' AS seed NEXT ';
+                seed := 'seed';
+            ELSIF stage=2 THEN
+                prefix := 'RETURN '||src.ref||' AS seed NEXT ';
+                seed := format(src.conversion,'seed');
+            END IF;
+            FOREACH op IN ARRAY ARRAY['%s','+(%s)','-(%s)','ABS(%s)','MIN(%s)','MAX(%s)'] LOOP
+                flags := src.features;
+                IF op='ABS(%s)' THEN
+                    flags := CASE WHEN stage=1 THEN flags||ARRAY['GQ20','GF01'] ELSE ARRAY['GF01']||flags END;
+                ELSIF stage=1 THEN
+                    flags := flags||ARRAY['GQ20'];
+                END IF;
+                IF stage=2 THEN flags := ARRAY['GQ20']||flags; END IF;
+                want := CASE op WHEN '-(%s)' THEN -src.val WHEN 'ABS(%s)' THEN abs(src.val) ELSE src.val END;
+                FOR arm IN SELECT * FROM (VALUES
+                    ('CASE WHEN TRUE THEN # ELSE $u END',places),
+                    ('CASE 0 WHEN 1 THEN $p*(1/2) ELSE # END',places+1000),
+                    ('COALESCE(#,($p+1)*(1/2)*(1/2))',places+2000)
+                ) t(expr,declared) LOOP
+                    q := prefix||'RETURN '||CASE WHEN op IN ('MIN(%s)','MAX(%s)')
+                        THEN format(op,replace(arm.expr,'#',seed))
+                        ELSE replace(arm.expr,'#',format(op,seed)) END||' AS v';
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags AND
+                           ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+                    ASSERT pg_temp.numeric_site(q,'DECIMAL',true,arm.declared,args),q;
+                    SELECT v INTO STRICT got FROM gql.request(q,args) t(v numeric);
+                    ASSERT got=want AND scale(got)=least(16383,arm.declared),q;
+                    IF cardinality(flags)=0 THEN unflagged := unflagged+1; END IF;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    ASSERT unflagged=150,unflagged;
+END $integer_choice_sites$;
+
+-- EXISTS must evaluate its RETURN, including errors in reached arms,
+-- without publishing exact intermediate results as SQL numeric.
+DO $wide_exists_projection$
+DECLARE
+    args gql.parameter[] :=
+        ARRAY[ROW('x',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    term text;
+    body text;
+    item record;
+    q text;
+    hit boolean;
+BEGIN
+    FOREACH term IN ARRAY ARRAY[
+        '#','CASE WHEN TRUE THEN # ELSE 1/0 END','CASE 1 WHEN 1 THEN # ELSE 0 END',
+        'NULLIF(#,0)','COALESCE(#,1/0)','MIN(#)','MAX(#)','SUM(#)','AVG(#)'
+    ] LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('RETURN @ AS v',true),('RETURN DISTINCT @ AS v ORDER BY v',true),
+            ('MATCH (:RefInt) RETURN @ AS v ORDER BY v DESC',true),
+            ('MATCH (:NoRefInt) RETURN @ AS v',false),
+            ('OPTIONAL MATCH (:NoRefInt) RETURN @ AS v',true)
+        ) t(template,wanted) LOOP
+            body := replace('RETURN EXISTS { '||item.template||' } AS hit','@',term);
+            q := replace(body,'#','($x*(1/2))');
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            SELECT t.hit INTO STRICT hit FROM gql.request(q,args) t(hit boolean);
+            ASSERT hit=item.wanted,q;
+            q := replace(body,'#','($x*(1/2)+1/0)');
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+            BEGIN
+                SELECT t.hit INTO STRICT hit FROM gql.request(q,args) t(hit boolean);
+                ASSERT NOT item.wanted AND NOT hit,q;
+            EXCEPTION WHEN division_by_zero THEN
+                ASSERT item.wanted,q;
+            END;
+        END LOOP;
+    END LOOP;
+    -- A computed sort expression (GQ14) must still read the actual
+    -- projected value. Here the wide product fits numeric exactly.
+    args := ARRAY[ROW('x',gql.pack_exact_scalar(round(1::numeric,16383)))::gql.parameter];
+    FOREACH term IN ARRAY ARRAY['$x*(1/2)','MIN($x*(1/2))','SUM($x*(1/2))'] LOOP
+        q := 'RETURN EXISTS { RETURN '||term||' AS v ORDER BY 1/v } AS hit';
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GQ14'] AND
+               ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=ARRAY['GQ14'],q;
+        SELECT t.hit INTO STRICT hit FROM gql.request(q,args) t(hit boolean);
+        ASSERT hit,q;
+    END LOOP;
+END $wide_exists_projection$;
 ROLLBACK;
 DROP FUNCTION pg_temp.numeric_site(text,text,boolean,integer,gql.parameter[]);
 
@@ -9291,6 +9565,58 @@ BEGIN
     END LOOP;
     ASSERT total=432 AND signs=648;
 END $reference_signed_scale_limits$;
+
+-- A stored operand can have any scale through 16383. Its quotient
+-- has scale 1000 regardless of the stored value. A product adds the
+-- other operand's scale in either case, including under a sign.
+DO $wide_reference_bound$
+DECLARE
+    args gql.parameter[];
+    node_arg gql.node_reference;
+    edge_arg gql.edge_reference;
+    owner text;
+    item record;
+    term text;
+    q text;
+    slots int;
+    rows_seen int;
+    v gql.property_scalar;
+    u gql.property_scalar;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT node_arg
+        FROM ctx25.nodes WHERE 'RefScale'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT edge_arg
+        FROM ctx25.edges WHERE label='RefScaleArc';
+    FOREACH slots IN ARRAY ARRAY[16382,16383] LOOP
+        args := ARRAY[ROW('n',node_arg)::gql.parameter,ROW('e',edge_arg)::gql.parameter,
+                      ROW('p',gql.pack_exact_scalar(round(1::numeric,slots)))::gql.parameter];
+        FOREACH owner IN ARRAY ARRAY['$n.x','$e.x','$n.absent','$e.absent'] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('(#/2)*$p',1000+slots,0),('$p*(#/2)',1000+slots,0),
+                ('#*$p',16383,16383+slots),('$p*#',16383,16383+slots)
+            ) t(expr,places,upper_scale) LOOP
+                term := replace(item.expr,'#',owner);
+                q := 'RETURN +('||term||') AS v,'||term||' AS u';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                SELECT t.v,t.u INTO STRICT v,u FROM gql.request(q,args) t(v gql.property_scalar,u gql.property_scalar);
+                ASSERT pg_temp.signed_union_limit(q,item.places,v,args,item.upper_scale>0,item.upper_scale,1),q;
+                ASSERT gql.property_scalar_send(v) IS NOT DISTINCT FROM gql.property_scalar_send(u),q;
+                IF owner LIKE '%.absent' THEN
+                    ASSERT v IS NULL,q;
+                ELSE
+                    ASSERT (gql.unpack_numeric_scalar(v)).exact=
+                        (CASE owner WHEN '$n.x' THEN -2 ELSE 5 END)::numeric /
+                        CASE WHEN item.upper_scale=0 THEN 2 ELSE 1 END,q;
+                END IF;
+                q := 'MATCH (:NoRefScale) '||q;
+                ASSERT pg_temp.signed_union_limit(q,item.places,NULL::gql.property_scalar,args,
+                                                  item.upper_scale>0,item.upper_scale,1),q;
+                SELECT count(*) INTO rows_seen FROM gql.request(q,args) t(v gql.property_scalar,u gql.property_scalar);
+                ASSERT rows_seen=0,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $wide_reference_bound$;
 DROP FUNCTION pg_temp.signed_union_limit(text,integer,gql.property_scalar,gql.parameter[],boolean,integer,integer);
 
 -- §§20.1, 20.2, 20.9 and 20.21. An ungrouped MIN or MAX reads its

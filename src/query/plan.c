@@ -191,7 +191,9 @@ static void emit_select_input_scalar(StringInfo sql, GqlQuery *query, GqlQueryPl
 static void emit_row_scalar(StringInfo sql, const GqlExpr *expr, const char *input);
 static void emit_numbered_row_scalar(StringInfo sql, const GqlExpr *expr, const char *input,
 									 const char *table_row);
-static bool can_emit_unit_wide_count(const GqlExpr *expr, const char *table_row);
+static bool emit_exists_exact_value(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan,
+									const GqlExpr *expr, int column);
+static bool can_emit_wide_row_scalar(const GqlExpr *expr, const char *table_row);
 static void emit_unit_wide_count(StringInfo sql, const GqlExpr *expr, const char *input,
 								 const char *table_row);
 static void emit_bound_boolean_predicate(StringInfo sql, GqlQuery *query,
@@ -25724,7 +25726,7 @@ emit_result_expr(StringInfo sql, const GqlQueryPlan *plan, int column, const Gql
 			!expr->unit_sort_aggregate && !expr->order_key && !expr->sort_repeats &&
 			expr->aggregate == GQL_AGG_COUNT && plan->insert == NULL &&
 			plan->mutation_limit_arg == 0 &&
-			can_emit_unit_wide_count(source, plan->table_binding_rows ? "i.gql_row" : NULL);
+			can_emit_wide_row_scalar(source, plan->table_binding_rows ? "i.gql_row" : NULL);
 		bool		keyed_distinct = expr->checked_distinct &&
 			keyed_result_input(plan, expr, column, 0);
 		bool		unit_distinct_sublink = unit && expr->checked_distinct &&
@@ -27223,7 +27225,7 @@ emit_result_select(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *pl
 		else if (having && expr->staged_scalar_input &&
 				 (plan->unit_return_aggregates || !gql_is_vertical_aggregate(expr)))
 			appendStringInfoString(sql, "true");
-		else
+		else if (!plan->exists_cardinality || !emit_exists_exact_value(sql, query, plan, expr, column))
 			emit_result_expr(sql, plan, column, expr, raw);
 	}
 	if (having)
@@ -32087,39 +32089,25 @@ unit_extremum_pair_primary(const GqlScalarExpr *expr, const GqlScalarSource *sou
 	return supported;
 }
 
-/* A closed choice that already fits in a regular numeric slot can
- * accompany a wide factor. Its own selection and NULL guard still
- * belong to the primary, even when computing a character length. */
+/* An expression built only from literals and request parameters
+ * is invariant across input rows, including OPTIONAL null extensions.
+ * Disallow references to the current row even in an unselected arm. */
 static bool
-unit_product_choice_factor(const GqlScalarExpr *expr, const GqlScalarSource *source)
+row_independent_exact_expression(const GqlScalarExpr *expr)
 {
-	GqlNumericDescriptor result;
-	const GqlScalarExpr *part;
-
-	if (!expr || !expr->request_semantics)
-		return false;
-	part = expr->kind == GQL_SCALAR_CHAR_LENGTH ? expr->left : expr;
-	if (!part || (!is_choice(part) && part->kind != GQL_SCALAR_NULLIF) ||
-		part->union_result || part->assignment_candidates)
-		return false;
-	if (!closed_exact_comparison_operand(expr, source) ||
-		!gql_numeric_descriptor(expression_descriptor(expr), &result) ||
-		result.scale < 0 || result.scale > GQL_MAX_EXACT_SCALE)
-		return false;
-	if (part != expr &&
-		(scalar_operand_is_open(part, source) ||
-		 expression_descriptor(part)->family != GQL_TYPED_STRING))
-		return false;
-	if (part->kind == GQL_SCALAR_SIMPLE_CASE)
+	check_stack_depth();
+	for (; expr; expr = gql_scalar_tail(expr))
 	{
-		if (part->reference || !unit_extremum_plain_arithmetic(part->left) ||
-			!part->right || part->right->kind != GQL_SCALAR_CASE)
+		if (expr->reference || expr->table_binding ||
+			!(expr->kind == GQL_SCALAR_LITERAL || expr->kind == GQL_SCALAR_CASE_OPERAND ||
+			  expr->kind == GQL_SCALAR_COMPARE || expr->kind == GQL_SCALAR_IS_TEST ||
+			  expr->kind == GQL_SCALAR_NULLIF || is_choice(expr) || ordinary_scalar_arithmetic(expr)))
 			return false;
-		part = part->right;
+		if ((expr->left && !row_independent_exact_expression(expr->left)) ||
+			(expr->otherwise && expr->right && !row_independent_exact_expression(expr->right)))
+			return false;
 	}
-	return unit_extremum_plain_arithmetic(part->left) &&
-		unit_extremum_plain_arithmetic(part->right) &&
-		unit_extremum_plain_arithmetic(part->otherwise);
+	return true;
 }
 
 static bool
@@ -32168,12 +32156,14 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 	/* DISTINCT cannot remove a duplicate from this admitted unit-table operand. */
 	input = (GqlScalarSource) {.row_inputs = "i.c1", .has_framed_inputs = operand->has_framed_inputs};
 	value = operand->compound;
-	if (source->unit_extremum_compare && !plan->nullable_match &&
-		value->kind == GQL_SCALAR_MULTIPLY && !value->arithmetic_steps && value->right &&
-		((unit_product_choice_factor(value->left, &input) &&
-		  unit_extremum_plain_arithmetic(value->right) && wide_exact_arithmetic(value->right, &input)) ||
-		 (unit_product_choice_factor(value->right, &input) &&
-		  unit_extremum_plain_arithmetic(value->left) && wide_exact_arithmetic(value->left, &input))))
+	/* §§20.7 GR 2, 20.9 and 20.21 GR 5. A unit comparison can
+	 * consume the same exact arithmetic as a scalar comparison. Check
+	 * the whole expression, including the selected values of choices.
+	 * Its operands need not have the same scale. Converting either
+	 * primary to SQL numeric here could discard significant digits
+	 * before the comparison, even for an aggregate over just one row. */
+	if (source->unit_extremum_compare && ordinary_scalar_arithmetic(value) &&
+		(!plan->nullable_match || row_independent_exact_expression(value)))
 		return wide_exact_arithmetic(value, &input);
 	if (ref->aggregate == GQL_AGG_SUM || ref->aggregate == GQL_AGG_AVG)
 	{
@@ -41630,7 +41620,7 @@ plan_hybrid_scalar(GqlQuery *query, GqlQueryPlan *plan, GqlExpr *expr,
 }
 
 static bool
-can_emit_unit_wide_count(const GqlExpr *expr, const char *table_row)
+can_emit_wide_row_scalar(const GqlExpr *expr, const char *table_row)
 {
 	GqlScalarSource source = {.row_inputs = "i.c1", .table_row = table_row,
 		.has_framed_inputs = expr->has_framed_inputs};
@@ -41642,6 +41632,49 @@ can_emit_unit_wide_count(const GqlExpr *expr, const char *table_row)
 	if (expr->type == NUMERICOID)
 		return wide_exact_arithmetic(expr->compound, &source);
 	return expr->type == JSONBOID && unit_wide_exact_choice(expr->compound, &source);
+}
+
+/* §19.4 GR 1. Evaluate the child projection, but do not convert a
+ * private exact value to a SQL numeric just to count the completed rows.
+ * A singleton MIN, MAX, SUM or AVG has the same mathematical value as
+ * its input. Preserve the set-function warning for an eliminated NULL. */
+static bool
+emit_exists_exact_value(StringInfo sql, const GqlQuery *query, const GqlQueryPlan *plan,
+						const GqlExpr *expr, int column)
+{
+	const GqlExpr *operand = gql_projection_input(expr);
+	bool		aggregate = gql_is_vertical_aggregate(expr);
+	bool		warn;
+	GqlScalarSource input = {0};
+
+	if (!operand || plan->table_binding_rows || plan->grouped_result || expr->sort_repeats ||
+		staged_result_scalar(expr) || staged_result_scalar(operand) ||
+		!can_emit_wide_row_scalar(operand, NULL))
+		return false;
+	if (aggregate && (!plan->unit_return_aggregates ||
+		(expr->aggregate != GQL_AGG_MIN && expr->aggregate != GQL_AGG_MAX &&
+		 expr->aggregate != GQL_AGG_SUM && expr->aggregate != GQL_AGG_AVG)))
+		return false;
+	if ((query->distinct || query->result_page.order_by || plan->projected_order) &&
+		!row_independent_exact_expression(operand->compound))
+		return false;
+	input.row_inputs = psprintf("i.c%d", column);
+	input.has_framed_inputs = operand->has_framed_inputs;
+	input.exact_row_guard = psprintf("pg_catalog.num_nulls(%s) OPERATOR(pg_catalog.>=) 0",
+									 input.row_inputs);
+	warn = aggregate && set_function_can_eliminate_null(plan, expr);
+	/* The child exposes only its cardinality. Keep the SQL carrier
+	 * and NULL status for the surrounding result and sorting stages. */
+	appendStringInfoString(sql, "CASE WHEN ");
+	if (warn)
+		appendStringInfoString(sql, "gql._set_function_operand(");
+	emit_wide_exact_comparison_operand(sql, operand->compound, &input, true);
+	if (warn)
+		emit_operand_end(sql, true);
+	appendStringInfoString(sql, expr->type == JSONBOID ?
+						   " IS NULL THEN NULL ELSE '0'::pg_catalog.jsonb END" :
+						   " IS NULL THEN NULL ELSE 0::pg_catalog.numeric END");
+	return true;
 }
 
 static void
@@ -44939,6 +44972,23 @@ plan_nested_initial_limit(const GqlQuery *query, GqlBindings *bindings, GqlQuery
 
 #include "completed_exists_count.h"
 
+/* A projected expression such as ORDER BY 1/v still reads the
+ * actual value. Only direct column keys can use a constant marker. */
+static bool
+only_column_keys(const List *keys)
+{
+	ListCell   *cell;
+
+	foreach(cell, keys)
+	{
+		const GqlOrderKey *key = lfirst(cell);
+
+		if (!key->column)
+			return false;
+	}
+	return true;
+}
+
 static const char *
 finish_nested_fixed_result(GqlQuery *query, GqlQueryPlan *plan, const GqlBindings *bindings,
 						   StringInfo sql, const char *initial_limit, bool exists, bool each_probe)
@@ -44969,6 +45019,9 @@ finish_nested_fixed_result(GqlQuery *query, GqlQueryPlan *plan, const GqlBinding
 	if (exists && !window_has_page_error(&plan->window))
 		threshold = bind_value(plan, INT8OID,
 							   Int64GetDatum(gql_exists_threshold(plan->window.offset, plan->window.limit)), false);
+	plan->exists_cardinality = exists && plan->request_semantics && !query->is_select &&
+		query->grouping == GQL_GROUP_NONE && only_column_keys(plan->projected_order) &&
+		only_column_keys(query->result_page.order_by);
 	query->result_page.offset = query->result_page.limit = NULL;
 	finish_fixed_read_plan(query, plan, bindings, sql);
 	query->result_page = terminal;
