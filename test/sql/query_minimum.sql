@@ -2624,6 +2624,7 @@ BEGIN
         END;
     END LOOP;
 END $parameter_projection_peers$;
+DROP FUNCTION pg_temp.check_parameter_projection(text,gql.parameter[],text,integer);
 
 -- §21.2 SR 67. The wire type applies to a comparison with a NULL
 -- literal, including comparison WHENs and the equality inside NULLIF.
