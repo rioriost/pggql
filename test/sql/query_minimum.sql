@@ -2395,6 +2395,110 @@ BEGIN
     END;
 END $parameter_null_type_boundary$;
 
+-- §§20.4 SR 3 and 22.1 SR 5. One request dictionary entry has one
+-- parameter value type, even in a dead branch or on an empty input.
+-- Under IW006 the host's untagged NULL has no saved declaration here.
+-- IS NULL imposes no family. Distinct names $p and $P are independent.
+DO $parameter_null_families$
+DECLARE
+    pair record;
+    binding record;
+    args gql.parameter[];
+    shared_q text;
+    q text;
+    flags jsonb;
+    conflict boolean;
+    matched boolean;
+    detail text;
+    accepted integer := 0;
+    rejected integer := 0;
+    unflagged_conflicts integer := 0;
+BEGIN
+    FOR pair IN
+        WITH operands(expr,family,expected) AS (VALUES
+            ('$p IS TRUE','bool',false),('$p=TRUE','bool',NULL),
+            ('CHAR_LENGTH($p) IS NULL','string',true),('$p=''a''','string',NULL),
+            ('($p+1) IS NULL','number',true),('$p=1','number',NULL),
+            ('$p IS NULL',NULL,true)
+        )
+        SELECT l.expr AS lhs,r.expr AS rhs,l.family AS lf,r.family AS rf,
+               l.expected AS xval,coalesce(f.fixed_y,r.expected) AS yval,f.fmt,f.n
+        FROM operands l CROSS JOIN operands r CROSS JOIN (VALUES
+            ('RETURN %s AS x,%s AS y',1,NULL),
+            ('MATCH (:N) RETURN %s AS x,%s AS y',2,NULL),
+            ('MATCH (:Missing) RETURN %s AS x,%s AS y',0,NULL),
+            ('RETURN %s AS x,CASE WHEN TRUE THEN TRUE ELSE %s END AS y',1,true),
+            ('RETURN %s AS x,EXISTS { MATCH (:Missing) RETURN %s AS hit } AS y',1,false)
+        ) f(fmt,n,fixed_y)
+    LOOP
+        shared_q := format(pair.fmt,pair.lhs,pair.rhs);
+        flags := pg_temp.arm_features(shared_q,shared_q,1,'PGGQL_NULL_TEST_EXPRESSION',
+                                      '(?<=CHAR_LENGTH[(][$]p[)] )IS');
+        ASSERT pg_temp.check_shared_headings(shared_q,'',flags),shared_q;
+        FOR binding IN SELECT * FROM (VALUES
+            ('plain',NULL,NULL::gql.property_scalar),
+            ('bool','bool',gql.pack_null_parameter('bool')),
+            ('text','string',gql.pack_null_parameter('text')),
+            ('int','number',gql.pack_null_parameter('int4')),
+            ('decimal','number',gql.pack_null_parameter('numeric',3)),
+            ('split',NULL,NULL)
+        ) b(kind,family,frame) LOOP
+            args := ARRAY[ROW('p',binding.frame)::gql.parameter];
+            q := shared_q;
+            IF binding.kind='split' THEN
+                q := format(pair.fmt,pair.lhs,replace(pair.rhs,'$p','$P'));
+                ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+                args := args || ROW('P',NULL)::gql.parameter;
+                conflict := false;
+            ELSIF binding.kind='plain' THEN
+                conflict := coalesce(pair.lf<>pair.rf,false);
+                IF conflict AND flags='[]'::jsonb THEN
+                    unflagged_conflicts := unflagged_conflicts+1;
+                END IF;
+            ELSE
+                conflict := coalesce(binding.family<>pair.lf OR binding.family<>pair.rf,false);
+            END IF;
+            BEGIN
+                SELECT count(*)=pair.n AND count(*) FILTER (WHERE
+                    x IS NOT DISTINCT FROM pair.xval AND y IS NOT DISTINCT FROM pair.yval)=pair.n
+                INTO STRICT matched FROM gql.request(q,args) t(x boolean,y boolean);
+                ASSERT NOT conflict AND matched,binding.kind||' '||q;
+                accepted := accepted+1;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                ASSERT conflict,binding.kind||' '||q||' '||SQLERRM;
+                rejected := rejected+1;
+            END;
+        END LOOP;
+    END LOOP;
+    ASSERT accepted=550 AND rejected=920 AND unflagged_conflicts=80;
+
+    -- The simple CASE selector has a placeholder at each WHEN. A WHERE
+    -- truth test can use a separate Boolean operand path.
+    args := ARRAY[ROW('p',NULL)::gql.parameter];
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN CASE $p WHEN 1 THEN TRUE ELSE FALSE END AS x,$p IS TRUE AS y',
+        'RETURN CASE 1 WHEN $p THEN TRUE ELSE FALSE END AS x,$p IS TRUE AS y',
+        'RETURN (-$p) IS NULL AS x,$p IS TRUE AS y',
+        'RETURN 1=$"p" AS x,$p IS TRUE AS y',
+        'MATCH (:N) WHERE $p IS TRUE RETURN TRUE AS x,$p=1 AS y',
+        'RETURN $p IS TRUE AS x NEXT RETURN x,$p=1 AS y'
+    ] LOOP
+        flags := CASE WHEN strpos(q,'NEXT')>0
+            THEN jsonb_build_array(jsonb_build_array('GQ20',strpos(q,'NEXT'))) ELSE '[]'::jsonb END;
+        ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+        BEGIN
+            PERFORM FROM gql.request(q,args) t(x boolean,y boolean);
+            RAISE EXCEPTION 'inconsistent uses accepted in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: syntax error or access rule violation',detail;
+        END;
+    END LOOP;
+    ASSERT (SELECT x AND y IS NULL FROM gql.request(
+        'RETURN CASE $p WHEN IS NULL THEN TRUE ELSE FALSE END AS x,$p=1 AS y',args) t(x boolean,y boolean));
+END $parameter_null_families$;
+\echo NULL parameter families checked on 551 valid and 926 conflicting uses
+
 -- §21.2 SR 67. The wire type applies to a comparison with a NULL
 -- literal, including comparison WHENs and the equality inside NULLIF.
 DO $parameter_comparison_nulls$

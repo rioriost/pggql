@@ -797,6 +797,7 @@ typedef struct GqlValue
 	bytea	   *byte_string;	/* Raw byte string literal for X'...'. */
 	const char *occurrence_sql;	/* Value supplied by a shared EXISTS run or TABLE query. */
 	GqlValueType *comparison_null_type;	/* Declared type of a literal NULL at this comparison site. */
+	uint32	   *request_null_families;	/* Shared by copies of one unframed request NULL. */
 	const char *literal_start;	/* Source span eligible for EXISTS plan sharing. */
 	int			literal_bytes;
 	Oid			bound_type;		/* Native typed parameter, including a declared NULL. */

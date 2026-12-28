@@ -6415,7 +6415,11 @@ gql_read_bound_parameters(ArrayType *array, bool session_request)
 		pfree(key);
 		entry->value = (GqlValue) {0};
 		if (nulls[1])
+		{
+			if (session_request)
+				entry->value.request_null_families = palloc0(sizeof(uint32));
 			continue;
+		}
 		frame = DatumGetByteaPP(fields[1]);
 		if (gql_element_reference_view(frame, &reference))
 		{

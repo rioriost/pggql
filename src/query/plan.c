@@ -3342,11 +3342,14 @@ scalar_builtin_family(const GqlScalarExpr *expr)
 	return scalar_type_family(scalar_natural_type(expr));
 }
 
+static void constrain_request_null(const GqlScalarExpr *operand, uint32 allowed);
+
 static void
 check_boolean_operand(const GqlScalarExpr *operand)
 {
 	Oid			family = scalar_builtin_family(operand);
 
+	constrain_request_null(operand, GQL_TYPED_BOOL);
 	if (OidIsValid(family) && family != BOOLOID)
 		ereport(ERROR,
 				(errcode(scalar_type_sqlstate(operand)),
@@ -7720,6 +7723,114 @@ resolve_boolean_extremum(const GqlScalarExpr *operand)
 		arg->default_null_type = true;
 }
 
+/* IW006, §20.4 SR 3 and §22.1 SR 5. An unframed SQL NULL has no
+ * declaration of its own. All direct uses of one dictionary entry must
+ * admit the same family, even in different branches or child queries.
+ * A saved declaration, when present, already supplies bound_type. */
+static bool
+plain_request_null(const GqlScalarExpr *operand)
+{
+	return operand && operand->kind == GQL_SCALAR_LITERAL && operand->value.request_null_families &&
+		operand->value.bound_parameter && untyped_null_literal(operand) &&
+		comparison_inference_source(operand) && !operand->value.comparison_literal_has_context;
+}
+
+static void
+constrain_request_null(const GqlScalarExpr *operand, uint32 allowed)
+{
+	uint32	   *families;
+
+	if (!allowed || !plain_request_null(operand))
+		return;
+	families = operand->value.request_null_families;
+	if (*families && !(*families & allowed))
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION),
+				 errmsg("incompatible type requirements for a GQL request parameter"),
+				 gql_status_detail(ERRCODE_SYNTAX_ERROR_OR_ACCESS_RULE_VIOLATION)));
+	*families = *families ? *families & allowed : allowed;
+}
+
+static uint32
+request_operand_families(Oid family)
+{
+	switch (family)
+	{
+		case BOOLOID:
+			return GQL_TYPED_BOOL;
+		case TEXTOID:
+			return GQL_TYPED_STRING;
+		case NUMERICOID:
+			return GQL_TYPED_INT | GQL_TYPED_DEC | GQL_TYPED_FLOAT;
+		case BYTEAOID:
+			return GQL_TYPED_BYTES;
+		default:
+			return 0;
+	}
+}
+
+static void
+check_request_null_pair(const GqlScalarExpr *a, const GqlScalarExpr *b)
+{
+	bool		left = plain_request_null(a);
+	const GqlScalarExpr *declared;
+
+	if (left == plain_request_null(b))
+		return;
+	declared = comparison_declared_scalar(left ? b : a, SCALAR_COMPARISON);
+	if (declared)
+		constrain_request_null(left ? a : b, request_operand_families(scalar_builtin_family(declared)));
+}
+
+/* A simple CASE uses a placeholder at the comparison site. Examine
+ * the actual selector once per WHEN operand, including comma lists. */
+static void
+check_request_null_when(const GqlScalarExpr *selector, const GqlScalarExpr *test)
+{
+	check_stack_depth();
+	if (test->kind == GQL_SCALAR_OR)
+	{
+		check_request_null_when(selector, test->left);
+		check_request_null_when(selector, test->right);
+	}
+	else if (test->kind == GQL_SCALAR_COMPARE && test->left->kind == GQL_SCALAR_CASE_OPERAND)
+		check_request_null_pair(selector, test->right);
+	else if (boolean_program_normalized(test))
+		constrain_request_null(selector, GQL_TYPED_STRING);
+}
+
+static void
+check_request_null_operands(const GqlScalarExpr *expr)
+{
+	Oid			ltype;
+	Oid			rtype;
+
+	if (expr->kind == GQL_SCALAR_SIMPLE_CASE)
+	{
+		for (const GqlScalarExpr *arm = expr->right; arm && arm->kind == GQL_SCALAR_CASE;
+			 arm = arm->continues_conditional ? arm->otherwise : NULL)
+			check_request_null_when(expr->left, arm->left);
+	}
+	else if (expr->kind == GQL_SCALAR_COMPARE || expr->kind == GQL_SCALAR_NULLIF)
+		check_request_null_pair(expr->left, expr->right);
+	else if (scalar_is_arithmetic(expr))
+	{
+		/* §§20.21, 20.26 and 20.28. Signs and products admit durations.
+		 * A binary sum or difference may also have a datetime operand. */
+		uint32		allowed = request_operand_families(NUMERICOID) | GQL_TYPED_DURATION;
+
+		if (expr->right && (expr->kind == GQL_SCALAR_ADD || expr->kind == GQL_SCALAR_SUBTRACT))
+			allowed |= GQL_TYPED_TEMPORAL;
+		constrain_request_null(expr->left, allowed);
+		constrain_request_null(expr->right, allowed);
+	}
+	else if (expr->kind != GQL_SCALAR_CONCAT && scalar_operand_families(expr, &ltype, &rtype))
+	{
+		constrain_request_null(expr->left, request_operand_families(ltype));
+		constrain_request_null(expr->right, request_operand_families(rtype));
+	}
+}
+
 static void
 resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 {
@@ -7730,6 +7841,7 @@ resolve_scalar_comparison_nulls(GqlBindings *bindings, GqlScalarExpr *expr)
 
 	if (!expr->request_semantics)
 		return;
+	check_request_null_operands(expr);
 	/* §20.7 SR 1–2. A result context does not reach the independent
 	 * predicates of an operand, including the implicit IS NULL tests
 	 * of COALESCE. Check them as each operand is bound, before any
