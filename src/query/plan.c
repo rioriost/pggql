@@ -6056,11 +6056,14 @@ substring_length_nullable(const GqlScalarExpr *length)
 	}
 	/* Replay retains the seed and either a material integer suffix
 	 * or a tree of the distinct operands. Repetition and order do
-	 * not affect whether any input can be NULL. A shared EXISTS
-	 * program may instead supply different operations at runtime. */
-	if (ordinary_scalar_arithmetic(length) ||
-		(scalar_is_arithmetic(length) && length->arithmetic_steps && length->right &&
-		 !length->arithmetic_op_sql && !length->arithmetic_program_sql))
+	 * not affect whether any input can be NULL. For a shared EXISTS
+	 * the SQL slots select operations at execution, but this site's
+	 * declaration still describes its own written operands. On
+	 * success all four arithmetic operations are strict. */
+	if (scalar_is_arithmetic(length) &&
+		((!length->arithmetic_steps && !length->captured_rhs_count) ||
+		 (length->arithmetic_steps && length->right &&
+		  !length->arithmetic_op_sql && !length->arithmetic_program_sql)))
 		return substring_length_nullable(length->left) ||
 			(length->right && substring_length_nullable(length->right));
 	if (length->kind == GQL_SCALAR_COALESCE && length->request_semantics)
@@ -47660,13 +47663,16 @@ bind_exists_unit_reference(const GqlExpr *value, const GqlValueType *record, Gql
 	return true;
 }
 
+static bool bind_exists_unit_aggregate(const GqlExpr *item, const GqlValueType *record,
+									   GqlBindings *scope);
+
 /* Check every leaf before resolving a unit projection. A simple
  * CASE supplies its own selector. For §4.14.4.2–3 walk the written
  * operands, including repeated references and explicit casts. Only
  * their outer bindings are shared, never the local type tests. */
 static bool
 bind_exists_unit_scalar(const GqlScalarExpr *expr, const GqlValueType *record,
-						GqlBindings *scope, bool *found)
+						GqlBindings *scope, bool unit_scalar, bool *found)
 {
 	check_stack_depth();
 	for (; expr; expr = gql_scalar_tail(expr))
@@ -47680,6 +47686,8 @@ bind_exists_unit_scalar(const GqlScalarExpr *expr, const GqlValueType *record,
 		{
 			case GQL_SCALAR_REFERENCE:
 				*found = true;
+				if (unit_scalar && expr->reference && gql_is_vertical_aggregate(expr->reference))
+					return bind_exists_unit_aggregate(expr->reference, record, scope);
 				return bind_exists_unit_reference(expr->reference, record, scope);
 			case GQL_SCALAR_CASE_OPERAND:
 				return true;
@@ -47704,11 +47712,42 @@ bind_exists_unit_scalar(const GqlScalarExpr *expr, const GqlValueType *record,
 					return exists_heading_projection(expr);
 				break;
 		}
-		if (!bind_exists_unit_scalar(expr->left, record, scope, found) ||
-			(expr->otherwise && !bind_exists_unit_scalar(expr->right, record, scope, found)))
+		if (!bind_exists_unit_scalar(expr->left, record, scope, unit_scalar, found) ||
+			(expr->otherwise && !bind_exists_unit_scalar(expr->right, record, scope, unit_scalar, found)))
 			return false;
 	}
 	return true;
+}
+
+static bool
+bind_exists_unit_value(const GqlExpr *value, const GqlValueType *record, GqlBindings *scope,
+					   bool unit_scalar)
+{
+	bool		found = false;
+
+	if (value->kind != GQL_EXPR_COMPOUND)
+		return bind_exists_unit_reference(value, record, scope);
+	return exists_heading_projection(value->compound) ||
+		(bind_exists_unit_scalar(value->compound, record, scope, unit_scalar, &found) && found);
+}
+
+/* §20.9. A set function in a scalar projection has the same unit
+ * input as a standalone aggregate. Check each operand in that scope.
+ * Do not descend into another aggregate or treat a group as a single
+ * inherited binding. Resolution and evaluation stay separate. */
+static bool
+bind_exists_unit_aggregate(const GqlExpr *item, const GqlValueType *record, GqlBindings *scope)
+{
+	const GqlExpr *operand = item->operand;
+
+	if (!operand)
+		return item->aggregate == GQL_AGG_COUNT;
+	if (item->aggregate != GQL_AGG_COUNT && item->aggregate != GQL_AGG_MIN &&
+		item->aggregate != GQL_AGG_MAX && item->aggregate != GQL_AGG_SUM &&
+		item->aggregate != GQL_AGG_AVG)
+		return false;
+	return !operand->unit_scalar && !operand->has_horizontal_aggregate &&
+		bind_exists_unit_value(operand, record, scope, false);
 }
 
 /* §§14.11 GR 3 b), 16.17 SR 5. A shared EXISTS plan only
@@ -47731,36 +47770,20 @@ prepare_exists_unit_items(const GqlExistsRun *run, const GqlQuery *child,
 		gql_composite_output_record(representative) != input->record)
 		return false;
 
-	/* Check the whole scope before changing any item. An aggregate
-	 * with no operand is COUNT(*). */
+	/* Check the whole scope before changing any item. */
 	foreach(cell, child->projections)
 	{
 		const GqlExpr *item = lfirst(cell);
-		const GqlExpr *value = item;
 
 		if (!item->alias || gql_closed_field_type(input->record, item->alias))
 			return false;
-		if (item->kind == GQL_EXPR_AGGREGATE)
+		if (gql_is_vertical_aggregate(item))
 		{
-			if (item->aggregate != GQL_AGG_COUNT && item->aggregate != GQL_AGG_MIN &&
-				item->aggregate != GQL_AGG_MAX && item->aggregate != GQL_AGG_SUM &&
-				item->aggregate != GQL_AGG_AVG)
-				return false;
-			value = item->operand;
-			if (!value && item->aggregate == GQL_AGG_COUNT)
-				continue;
-		}
-		if (!value)
-			return false;
-		if (value->kind == GQL_EXPR_COMPOUND)
-		{
-			bool		found = false;
-
-			if (!exists_heading_projection(value->compound) &&
-				(!bind_exists_unit_scalar(value->compound, input->record, scope, &found) || !found))
+			if (!bind_exists_unit_aggregate(item, input->record, scope))
 				return false;
 		}
-		else if (!bind_exists_unit_reference(value, input->record, scope))
+		else if (!bind_exists_unit_value(item, input->record, scope,
+										 item->unit_scalar && !item->has_horizontal_aggregate))
 			return false;
 	}
 	foreach(cell, child->result_page.order_by)

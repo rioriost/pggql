@@ -1609,6 +1609,12 @@ class InventoryTests(unittest.TestCase):
     def test_profile_evidence(self):
         rules = iso.index()
         iso.evidence(rules)
+        for key in ("4.8.2:D4", "4.8.2:D5", "14.11:SR11", "14.11:GR3",
+                    "19.4:GR1", "20.9:SR6", "20.9:SR8", "20.24:SR1"):
+            self.assertIn("query_minimum/shared_exists_unit_slices", rules[key].tests.split(), key)
+            self.assertIn("query_minimum/shared_exists_unit_scope", rules[key].tests.split(), key)
+            verdict = "pass" if key in ("4.8.2:D5", "19.4:GR1") else "partial"
+            self.assertEqual(rules[key].verdict, verdict, key)
         for key in ("14.11:SR11", "20.24:SR1"):
             self.assertIn("query_minimum/shared_exists_slice_headings", rules[key].tests.split(), key)
             self.assertIn("query_minimum/shared_slice_choices", rules[key].tests.split(), key)

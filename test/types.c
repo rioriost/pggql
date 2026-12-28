@@ -10686,6 +10686,7 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 	bool		mixed = PG_GETARG_BOOL(4);
 	ArrayType  *arguments = PG_GETARG_ARRAYTYPE_P(5);
 	int			expected_second_sites = PG_GETARG_INT32(6);
+	bool		unit_inputs = PG_NARGS() > 7 && PG_GETARG_BOOL(7);
 	GqlGraphRef working;
 	GqlQuery   *query;
 	GqlQuery   *reference;
@@ -10713,6 +10714,13 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 	VERIFY(gql_plan_query(reference, &working, NULL, false, false, false, false, false, false, NULL));
 	check_linear_sites(reference);
 	VERIFY(gql_returns_working_table(&reference->sites->composite));
+	if (unit_inputs)
+	{
+		check_linear_sites(query);
+		checked_return_row(query);
+		checked_return_row(reference);
+		VERIFY(!gql_type_precedence(query->sites->return_row.record, reference->sites->return_row.record));
+	}
 	controls = case_exists_occurrences(linitial(reference->projections));
 	VERIFY(list_length(occurrences) == 180 && list_length(controls) == 2);
 	VERIFY(((const GqlExpr *) linitial(occurrences))->exists_run);
@@ -10732,6 +10740,44 @@ pg_gql_test_shared_exists_return_sites(PG_FUNCTION_ARGS)
 
 		VERIFY(expected && wanted_record && !control->exists_run);
 		VERIFY(list_length(child->projections) == list_length(control->exists_match->projections));
+		if (unit_inputs)
+		{
+			/* §§4.8.2, 19.4. Each standalone RETURN receives the
+			 * caller's visible row and a fresh unit table. Check the
+			 * independent children once, including literal controls. */
+			VERIFY(sites && probe->exists_run_member == (index != 0));
+			for (int i = 0; i < (index < 2 ? 2 : 1); i++)
+			{
+				const GqlQuery *parent = i ? reference : query;
+				const GqlQuery *nested = i ? control->exists_match : child;
+				const GqlQuerySites *local = nested->sites;
+				const GqlWorkingTypes *input = &nested->program_input;
+				const GqlValueType *output;
+				ListCell   *item;
+
+				VERIFY(gql_unit_child_input(input));
+				VERIFY(input->table != parent->sites->projection.input.table);
+				VERIFY(!gql_type_precedence(input->record, parent->sites->return_row.record));
+				VERIFY(gql_same_working_sites(input, &local->composite.input));
+				VERIFY(gql_same_working_sites(input, &local->projection.input));
+				VERIFY(!local->match_count && gql_linear_sites_match(local));
+				VERIFY(gql_returns_working_table(&local->composite));
+				VERIFY(local->composite.output.record == input->record);
+				VERIFY(gql_same_working_sites(&local->projection.output, &local->composite.output));
+				output = checked_return_row(nested);
+				VERIFY(list_length(nested->projections) == list_length(local->composite.output.preferred));
+				forboth(item, nested->projections, column, local->composite.output.preferred)
+				{
+					const GqlExpr *expr = lfirst(item);
+					const GqlTypeField *field = lfirst(column);
+
+					VERIFY(expr->alias && !strcmp(expr->alias, field->name));
+					VERIFY(gql_closed_field_type(output, expr->alias) == field->type);
+				}
+			}
+			VERIFY(!gql_type_precedence(child->program_input.record, control->exists_match->program_input.record));
+			VERIFY(!gql_type_precedence(child->program_input.table, control->exists_match->program_input.table));
+		}
 		if (index && mixed)
 			VERIFY(((const GqlExpr *) linitial(child->projections))->kind == GQL_EXPR_VARIABLE ||
 				   ((const GqlExpr *) lsecond(child->projections))->kind == GQL_EXPR_VARIABLE);

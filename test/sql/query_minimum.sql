@@ -4578,7 +4578,7 @@ ROLLBACK;
 -- §14.11 SR 11. A shared unit keeps its own aliases and declared
 -- types for fixed references, properties and literals.
 CREATE FUNCTION pg_temp.check_shared_exists_return_sites(text,text,integer,boolean,boolean DEFAULT true,
-    gql.parameter[] DEFAULT ARRAY[]::gql.parameter[],integer DEFAULT -1) RETURNS boolean
+    gql.parameter[] DEFAULT ARRAY[]::gql.parameter[],integer DEFAULT -1,boolean DEFAULT false) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_return_sites' LANGUAGE C STRICT;
 -- §§14.11 GR3-4 and 16.17 SR5. The second lexical RETURN is
 -- unselected, but its columns and keys still need declarations.
@@ -4791,6 +4791,119 @@ BEGIN
         END LOOP;
     END LOOP;
 END $shared_exists_slice_headings$;
+
+-- §§4.8.2, 19.4 and 20.24. A closed aggregate inside each EXISTS
+-- uses a fresh unit table, independently of the caller's cardinality.
+-- Compare both the unfused aggregate and its direct unit-row value.
+DO $shared_exists_unit_slices$
+DECLARE
+    sample record;
+    route record;
+    arms text;
+    q text;
+    original text;
+    control text;
+    statement text;
+    pair constant text := 'WHEN EXISTS { RETURN %1$s(''ab'',%2$s) AS a } THEN FALSE ' ||
+                          'WHEN EXISTS { RETURN %1$s(''ab'',%3$s) AS z } THEN TRUE ';
+BEGIN
+    FOR sample IN
+        WITH lengths(len,ref) AS (VALUES
+            ('COUNT(*)','1'),('COUNT(1)','1'),('COUNT(NULL)','0'),
+            ('COUNT(NULLIF(1,1))','0'),('MAX(1)+0','1'),('1*MIN(1)','1'),
+            ('COUNT(*)+MAX(1)','2')
+            UNION ALL
+            SELECT agg||'('||arg||')',value_len
+            FROM (VALUES ('MIN'),('MAX'),('SUM'),('AVG')) f(agg)
+            CROSS JOIN (VALUES
+                ('1','1'),('NULLIF(1,1)','NULLIF(1,1)'),
+                ('CHAR_LENGTH(''x'')','1'),('CHAR_LENGTH(NULLIF(''x'',''x''))','NULLIF(1,1)')
+            ) a(arg,value_len)
+        )
+        SELECT * FROM (
+            SELECT len, len AS later, ref, ref AS later_ref, false AS raises FROM lengths
+            UNION ALL VALUES
+                ('MIN(1/1)','MIN(1/0)','1/1','1/0',false),
+                ('MIN(1/0)','MIN(1/1)','1/0','1/1',true)
+        ) cases CROSS JOIN (VALUES ('LEFT'),('RIGHT')) op(fn)
+    LOOP
+        arms := format(pair,sample.fn,sample.len,sample.later);
+        FOR route IN SELECT * FROM (VALUES
+            ('',1),('MATCH (:N) ',2),('OPTIONAL MATCH (:Missing) ',1),('MATCH (:Missing) ',0)
+        ) r(prefix,nrows) LOOP
+            q := route.prefix||'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+            original := route.prefix||'RETURN CASE '||arms||'ELSE TRUE END AS v';
+            control := route.prefix||'RETURN CASE '||format(pair,sample.fn,sample.ref,sample.later_ref)||
+                       'ELSE TRUE END AS v';
+            ASSERT pg_temp.check_shared_exists_return_sites(q,original,180,true,false,
+                ARRAY[]::gql.parameter[],-1,true),original;
+            ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,false,
+                ARRAY[]::gql.parameter[],-1,true),control;
+            FOREACH statement IN ARRAY ARRAY[q,original,control] LOOP
+                ASSERT pg_temp.check_shared_headings(statement,''),original;
+                BEGIN
+                    ASSERT (SELECT count(*)=route.nrows AND count(*) FILTER (WHERE v IS FALSE)=route.nrows
+                            FROM gql.request(statement) r(v boolean)),original;
+                    ASSERT NOT sample.raises OR route.nrows=0,original;
+                EXCEPTION WHEN division_by_zero THEN
+                    ASSERT sample.raises AND route.nrows>0,original;
+                END;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $shared_exists_unit_slices$;
+
+-- Additional controls for fixed inherited bindings. Named MATCH
+-- can require GA04. A group in a quantified pattern is not a singleton.
+BEGIN;
+DO $shared_exists_unit_scope$
+DECLARE
+    route record;
+    op text;
+    len text;
+    arms text;
+    q text;
+    control text;
+    site integer[];
+    pair constant text := 'WHEN EXISTS { RETURN %1$s(''ab'',%2$s) AS a } THEN FALSE ' ||
+                          'WHEN EXISTS { RETURN %1$s(''ab'',%2$s) AS z } THEN TRUE ';
+BEGIN
+    PERFORM gql.request('INSERT (:UnitStart)-[:UnitLink {v:1}]->(:UnitEnd)');
+    FOREACH op IN ARRAY ARRAY['LEFT','RIGHT'] LOOP
+        FOREACH len IN ARRAY ARRAY['COUNT(host)','COUNT(host.v)','MIN(host.v)','MAX(host.v)',
+                                   'COUNT(host.v IS NULL)','COUNT(*)+COUNT(host)'] LOOP
+            arms := format(pair,op,len);
+            FOR route IN SELECT * FROM (VALUES
+                ('MATCH (host:N) ',2),('MATCH (host:Missing) ',0),
+                ('OPTIONAL MATCH (host:Missing) ',1),('MATCH ()-[host:UnitLink]->() ',1)
+            ) r(prefix,nrows) LOOP
+                q := route.prefix||'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+                control := route.prefix||'RETURN CASE '||arms||'ELSE TRUE END AS v';
+                ASSERT pg_temp.check_shared_exists_return_sites(q,control,180,true,false,
+                    ARRAY[]::gql.parameter[],-1,true),control;
+                site := ARRAY[strpos(route.prefix,'MATCH')];
+                ASSERT pg_temp.check_heading_flags(q,site),control;
+                ASSERT pg_temp.check_heading_flags(control,site),control;
+                -- Only the graph-aware flagger knows the open property's domain.
+                IF len IN ('MIN(host.v)','MAX(host.v)') THEN
+                    ASSERT pg_temp.check_heading_flags(q,site,'ctx25',
+                        pg_temp.arm_features(q,arms,90,'GA04','host[.]v')),control;
+                    ASSERT pg_temp.check_heading_flags(control,site,'ctx25',
+                        pg_temp.arm_features(control,arms,1,'GA04','host[.]v')),control;
+                ELSE
+                    ASSERT pg_temp.check_heading_flags(q,site,'ctx25'),control;
+                    ASSERT pg_temp.check_heading_flags(control,site,'ctx25'),control;
+                END IF;
+                ASSERT (SELECT count(*)=route.nrows AND count(*) FILTER (WHERE v IS FALSE)=route.nrows
+                        FROM gql.request(q) r(v boolean)),control;
+            END LOOP;
+        END LOOP;
+        q := 'MATCH ()-[host:UnitLink]->{1,2}() RETURN CASE '||
+             format(pair,op,'COUNT(host)')||'ELSE TRUE END AS v';
+        ASSERT ARRAY(SELECT v FROM gql.request(q) r(v boolean))=ARRAY[false],q;
+    END LOOP;
+END $shared_exists_unit_scope$;
+ROLLBACK;
 
 -- A closed numeric length need not have scale zero. The ordinary
 -- two-arm plan and every shared occurrence should agree on STRING
@@ -5127,7 +5240,7 @@ BEGIN
     END LOOP;
 END $dynamic_scope$;
 ROLLBACK;
-DROP FUNCTION pg_temp.check_shared_exists_return_sites(text,text,integer,boolean,boolean,gql.parameter[],integer);
+DROP FUNCTION pg_temp.check_shared_exists_return_sites(text,text,integer,boolean,boolean,gql.parameter[],integer,boolean);
 
 -- §§4.8.1 and 20.11 SR 3 b). Each shared raw property projection
 -- declares IV011 under its own alias, including on a padded row.
