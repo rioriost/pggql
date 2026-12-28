@@ -1,3 +1,114 @@
+<a id="p1-chain316"></a>
+## P1　異なる名前の要求引数を比較する場合の宣言型（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `c83069b` から継続した。ローカル main は `470e17a`。
+検証候補 `094d791a699a2ad2675d8ccf698c9746444a3dfc`（tree `ad015235945b1ea04473311dbcb4ff727a7f7a1d`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-chain316/094d791/open.csv)を参照。
+[整数 CAST](HANDOFF.md#p1-int78)と[プロパティ指定の引数](HANDOFF.md#p1-map311)も再検査した。
+
+[整数の対照](.local-work/p0/p1-chain316/094d791/integer-casts.log)は各版で値 256 件、
+範囲外の診断 136 件、直接式と NEXT の比較 120 組が一致した。§4.16.5.1 D8 は合格を維持した。
+`7514c59` で修正した INT（INT32）・INT64 の尺度 0 を符号・ABS・MIN・MAX と NEXT で再確認した。
+§4.16.5.1 D9 と §20.21 SR2 は部分のままである。
+
+### §19.3 SR2、§22.13～14、§20.4 SR3、§22.1 SR5 と IW006
+
+[修正前](.local-work/p0/p1-pvt312/check.log)の `RETURN $p AS v,$p=$f AS m` は、p に型指定も保存型もない SQL NULL、
+f に既知のスカラーを渡すと、出力列では p が BOOL、比較内では型未確定になった。
+規格が要求するのは同じ辞書項目の宣言の一致と比較可能性であり、
+異なる名前の数値型や尺度まで統一する規定はない。具体的な補完方法を [IW006](docs/phase_2_features_ja.md) に記載した。
+
+[パーサー](src/query/parse.c)で、明示型・保存型、各名前のリテラルや算術などの要求を優先する。
+その後、明示比較・単純 CASE の既知の相手から型を補う。INT32、DECIMAL、FLOAT64、BOOL、STRING が対象。
+未確定の名前同士が比較でつながる場合は、隣接する確定済みの名前を境界にして候補を集める。
+循環があっても同じ名前は一度だけ調べる。両端が DECIMAL と FLOAT64 の場合、
+中間の名前を FLOAT64 としても両端の宣言は変えない。数値では FLOAT64、最大尺度の DECIMAL、INT32 の順に選ぶ。
+保存 STRING の NULL は直接参照と上書きで PostgreSQL の格納型が異なる。どちらも STRING と判定した。
+
+[最初の試作](.local-work/p0/p1-pvt313/check.log)で未確定だった連鎖 192 件は
+[両版で解消](.local-work/p0/p1-chain314/check.log)した。NULLIF の暗黙比較は最後の補助情報に限る。
+[中間版](.local-work/p0/p1-chain315/check.log)で BOOL と STRING だけが競合し、計画時に `42000` になった 2 件は
+既定の BOOL を明示的に与えて修正した。
+また、`NULLIF($p,99)` の尺度 0 の宣言が決まり、共有した EXISTS の 2 形式で
+従来の 91 箇所から全 180 箇所に列宣言の検査を広げた。単独の計画と宣言を比較している。
+
+[回帰](test/sql/query_minimum.sql)の `comparison_parameter_peers` は直接 240 件、連鎖・循環 120 件、
+明示 BOOL との衝突 32 件。`comparison_parameter_sites` と[内部検査](test/types.c)は保存型 96 件のほか、
+複数の型、暗黙比較と 16 個の中間変数を含む 8 形式で各出現の格納型・尺度・NULL を確認する。
+[旧パーサーでは両版で失敗](.local-work/p0/p1-chain317/check.log)し、修正後は追加の 16,145 件を照合した。
+[配布物](.local-work/p0/p1-chain316/094d791/chain316.log)も各版で新回帰、受取型 4,500 通り、混在 20 件、共有 EXISTS 45 件を確認した。
+[過去の比較条件](.local-work/p0/p1-chain316/094d791/observed304.log)では未指定の型を BOOL とした旧記録と
+48 件の差があり、すべて明示 FLOAT64 の対照と一致した。両版で比較式・引数・行数・両フラグを照合した。
+[追加検査](.local-work/p0/p1-chain316/094d791/observed245.log)の 10 件では同じ `42000` の診断が
+引数への要求の競合から、計画時の比較型の不一致に変わった。
+[台帳差分](.local-work/p0/p1-chain316/094d791/bookworm/delta.json)は §20.4 SR3 と §22.1 SR5 の根拠と試験参照。
+派生式、参照型、連鎖一般は部分を維持した。
+
+### 次の調査　NULLIF の数値と非数値の暗黙比較
+
+[配布物](.local-work/p0/p1-null318/check.log)では `NULLIF(TRUE,1)` などの異種比較を計画時に `42000` とする。
+片側が NULL のとき、空入力や未選択枝でも発生する。§5.3.1・§24.3 に従い、展開前の適合規則と
+展開で生じる等号の実行時規則を区別する。§20.7 SR1(b) に単純 CASE の Cor.1 SR2(g) と同じ再適用の指定はない。
+GA04 非対応では §4.16.8・§19.3 GR2 により、片側が NULL なら Unknown で第 1 引数を返す。
+本質的に比較できない非 NULL 値同士を実際に比較すると `22G04`。未選択枝は §5.3.2.4 UA004 と実装の選択を分ける。
+明示比較・単純 CASE は §22.13 CR1 の検査を維持する。
+
+[計画処理だけを変更した試作](.local-work/p0/p1-null319/plan.diff)では、
+[両版](.local-work/p0/p1-null319/check.log)で 1,500 件中 288 件、結果列 1,800 件中 576 件の `42000` が
+成功または `22G04` に変わった。重複する対照を含む。第 2 引数が型付き NULL の 200 件は、
+負のゼロ、NUL を含む STRING、尺度 4 の大きな DECIMAL を含め、直接返す場合とバイナリが一致。
+[16 種類の外側の文脈](.local-work/p0/p1-null319/order.sql)で、先行するゼロ除算や空入力も照合した。
+[短い式と 520 回反復](.local-work/p0/p1-null319/hybrid.sql)の結果は一致したが、すべての計画経路は確認していない。
+`emit_hybrid_comparison` の合成した等号、`check_request_null_pair`、広い正確数、構造型、参照型を分けて調べ、
+`static_order` の `NULLIF(TRUE,1)` を到達条件別に検査する。試作は候補にも合格数にも含めていない。
+
+### 同一候補の検証
+
+初回の照合時に追加実行の TAP 007 のログが未完成だった。両版の 007 と 008 の完了後に照合を再実行した。
+[照合記録](.local-work/p0/p1-chain316/094d791/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 704 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-chain316/094d791/icu316.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-chain316/094d791/verify-aux.log)各版 246 本、
+[クラスターごとの入力照合](.local-work/p0/p1-chain316/094d791/groups316.log)、[追加の数値試験](.local-work/p0/p1-chain316/094d791/scales.log)と[丸めの対照](.local-work/p0/p1-chain316/094d791/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-chain316/094d791/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 8 ファイル 397 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,209 / 1,326 | 117 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,205 / 1,326 | 117 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-chain316/094d791/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,208、部分 117、未検証 0。追加対照は合格 1,204、部分 117、未検証 4。
+追加の 1 件は §23.1 D9。今回の判定変更はない。
+
+[部分 117 件](.local-work/p0/p1-chain316/094d791/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,199・部分 115。[807 方向](.local-work/p0/p1-chain316/094d791/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-chain316/094d791/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-chain316/094d791/audits.log)、
+[抽出した C コード](.local-work/p0/p1-chain316/094d791/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-chain316/094d791/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-chain316/094d791/type316.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-chain316/finish.sh)で照合後に展開コピー 704 ファイルと
+アーカイブ・パッケージ 9 点の計 405.2 MiB を削除した。
+[削除記録](.local-work/p0/p1-chain316/094d791/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+追加 SQL は [コンテナを共用](.local-work/p0/p1-chain316/batches214.py)した。SQL ごとにクラスターを初期化し、配布モジュールと入力を照合した。
+事前検査と試作の中間生成物 266.5 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+次回も判定と根拠の差分を確認する。libpq の出力先は候補ディレクトリ内の `wire127.log`。
+各版 7,148 件を照合した。終了処理の前に
+[内部キー](.local-work/p0/p1-chain316/storage71.sh)、[配布物](.local-work/p0/p1-chain316/supplement69.sh)、
+[型比較](.local-work/p0/p1-chain316/type119.sh)、[libpq](.local-work/p0/p1-chain316/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-chain316/client133.sh)、[単位 AVG](.local-work/p0/p1-chain316/client135.sh)、[広い尺度](.local-work/p0/p1-chain316/client139.sh)、[集約の中間値](.local-work/p0/p1-chain316/client140.sh)、[極値と BOOL](.local-work/p0/p1-chain316/client144.sh)、[論理式と診断](.local-work/p0/p1-chain316/client147.sh)、[積と比較位置](.local-work/p0/p1-chain316/client151.sh)、[単位極値](.local-work/p0/p1-chain316/client154.sh)、[投影と変換](.local-work/p0/p1-chain316/client157.sh)、[グループ集約](.local-work/p0/p1-chain316/client159.sh)、[極値と比較相手](.local-work/p0/p1-chain316/client164.sh)、[長さと単位極値](.local-work/p0/p1-chain316/client169.sh)、[独立した算術式](.local-work/p0/p1-chain316/client174.sh)、[極値を含む比較](.local-work/p0/p1-chain316/client181.sh)、[積と集約](.local-work/p0/p1-chain316/client186.sh)、[固定の加減算](.local-work/p0/p1-chain316/client192.sh)、[格納尺度の上限](.local-work/p0/p1-chain316/client197.sh)、[参照プロパティ](.local-work/p0/p1-chain316/client201.sh)、[行数の検査](.local-work/p0/p1-chain316/client206.sh)、[COUNT の抽出と照合](.local-work/p0/p1-chain316/count206.sh)、[参照の診断](.local-work/p0/p1-chain316/client214.sh)、[分離水準](.local-work/p0/p1-chain316/client218.sh)、[取引回復](.local-work/p0/p1-chain316/client222.sh)、[接続の分離](.local-work/p0/p1-chain316/client228.sh)、[参照と重複排除](.local-work/p0/p1-chain316/client233.sh)、[要求引数の型族](.local-work/p0/p1-chain316/client238.sh)、[要求引数の宣言](.local-work/p0/p1-chain316/client245.sh)、[数値の極値と要求引数](.local-work/p0/p1-chain316/client250.sh)、[閉じた部分式と尺度](.local-work/p0/p1-chain316/client256.sh)、[加減算の積と計画共有](.local-work/p0/p1-chain316/client262.sh)、[符号と選択式](.local-work/p0/p1-chain316/client270.sh)、[NULLIF の暗黙比較](.local-work/p0/p1-chain316/client275.sh)、[集約引数の宣言](.local-work/p0/p1-chain316/client289.sh)、[極値の外側の算術](.local-work/p0/p1-chain316/client297.sh)、[別名の数値引数](.local-work/p0/p1-chain316/client304.sh)、[プロパティ指定の引数](.local-work/p0/p1-chain316/client311.sh)、[異名引数の比較](.local-work/p0/p1-chain316/client316.sh)、[補助監査](.local-work/p0/p1-chain316/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `4d579d8cebcb9d6694a3d7a653e61e9c25d0cacb5c9a7789fac8d6e2b08e448c`
+- ソースアーカイブ `0f63f8e8302d93472449a3a65ea9f74b231db3dc4fa95764c39531ad65511dad`
+- 実行入力 `dad80495f1779e63425895439d54caa12741b054efa836f1c30a3e00f43a918b`
+- 台帳入力 `58cdbe1f7d0fda3d22ee3578a1938060d816611d71175c73fd7cbe06813aa418`
+- [証拠一覧](.local-work/p0/p1-chain316/evidence.sha256) `cd5253e84aeddf0bed1d65f11c5f9e1d22f2bc06602cc28b60a9509b2e3a6e37`
+
 <a id="p1-map311"></a>
 ## P1　MATCH のプロパティ指定に含まれる動的パラメーター（2026-12-28 JST）
 
