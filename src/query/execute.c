@@ -39,6 +39,7 @@
 #include "port/pg_bswap.h"
 #include "rewrite/rowsecurity.h"
 #include "tcop/dest.h"
+#include "tcop/pquery.h"
 #include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/array.h"
@@ -711,6 +712,27 @@ gql_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 static ProcessUtility_hook_type previous_utility_hook;
 static bool ending_transaction;
 
+/* SPI ends a transaction inside DO or CALL without a TransactionStmt.
+ * ForgetPortalSnapshots clears the utility's snapshot before deferred
+ * triggers run. A trigger's own cursor may hide that portal. Borrow it
+ * only while the outer utility call is on the stack. */
+static Portal procedure_portal;
+static bool saw_procedure_snapshot;
+static ExecutorStart_hook_type previous_executor_start;
+
+static void
+gql_executor_start(QueryDesc *query_desc, int eflags)
+{
+	/* After an internal commit, the first SQL command can re-establish
+	 * the outer snapshot. Until then a NULL snapshot is inconclusive. */
+	if (procedure_portal && procedure_portal->portalSnapshot)
+		saw_procedure_snapshot = true;
+	if (previous_executor_start)
+		previous_executor_start(query_desc, eflags);
+	else
+		standard_ExecutorStart(query_desc, eflags);
+}
+
 /* §§4.6.2, 4.7.3. Only the outer request owns this execution interval.
  * Program determination, SESSION commands and SQL result checks do not
  * execute a procedure. Savepoint recovery must not reset a failed vote. */
@@ -739,6 +761,7 @@ gql_transaction_end(XactEvent event, void *arg)
 	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
 	{
 		ending_transaction = false;
+		saw_procedure_snapshot = false;
 		failed_procedure = false;
 	}
 }
@@ -749,6 +772,7 @@ gql_process_utility(PlannedStmt *pstmt, const char *query, bool read_only_tree,
 					QueryEnvironment *env, DestReceiver *dest, QueryCompletion *completion)
 {
 	Node	   *stmt = pstmt->utilityStmt;
+	ProcessUtility_hook_type invoke = previous_utility_hook ? previous_utility_hook : standard_ProcessUtility;
 	bool		ending = false;
 
 	if (context == PROCESS_UTILITY_TOPLEVEL && IsA(stmt, TransactionStmt) &&
@@ -758,10 +782,24 @@ gql_process_utility(PlannedStmt *pstmt, const char *query, bool read_only_tree,
 
 		ending = kind == TRANS_STMT_COMMIT || kind == TRANS_STMT_PREPARE;
 	}
-	if (previous_utility_hook)
-		previous_utility_hook(pstmt, query, read_only_tree, context, params, env, dest, completion);
-	else
-		standard_ProcessUtility(pstmt, query, read_only_tree, context, params, env, dest, completion);
+	if (context == PROCESS_UTILITY_TOPLEVEL && ActivePortal && !procedure_portal &&
+		(IsA(stmt, DoStmt) || IsA(stmt, CallStmt)))
+	{
+		procedure_portal = ActivePortal;
+		saw_procedure_snapshot = procedure_portal->portalSnapshot != NULL;
+		PG_TRY();
+		{
+			invoke(pstmt, query, read_only_tree, context, params, env, dest, completion);
+		}
+		PG_FINALLY();
+		{
+			procedure_portal = NULL;
+			saw_procedure_snapshot = false;
+		}
+		PG_END_TRY();
+		return;
+	}
+	invoke(pstmt, query, read_only_tree, context, params, env, dest, completion);
 	if (ending)
 		ending_transaction = true;
 }
@@ -836,6 +874,8 @@ gql_init_query(void)
 	RegisterXactCallback(gql_transaction_end, NULL);
 	previous_utility_hook = ProcessUtility_hook;
 	ProcessUtility_hook = gql_process_utility;
+	previous_executor_start = ExecutorStart_hook;
+	ExecutorStart_hook = gql_executor_start;
 }
 
 PG_FUNCTION_INFO_V1(pg_gql_check_path_states);
@@ -7297,7 +7337,8 @@ pg_gql_request(PG_FUNCTION_ARGS)
 	GqlRequestContext request = {0};
 	Datum		result;
 
-	if (ending_transaction)
+	if (ending_transaction ||
+		(procedure_portal && saw_procedure_snapshot && !procedure_portal->portalSnapshot))
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_TRANSACTION_STATE),
 				 errmsg("cannot start a GQL request during transaction termination")));

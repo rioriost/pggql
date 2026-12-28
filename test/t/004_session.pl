@@ -909,9 +909,37 @@ is($node->safe_psql('postgres', q{
     SELECT 'evaluations checked';
 }), 'evaluations checked', 'each unit MIN, MAX and SUM evaluates each selected product once per binding');
 
-# §4.6.2 D6. Only the constraint triggers fired by an explicit end
-# command must reject a new request. Exercise both caught and uncaught
-# failures and verify the following transaction on the same connection.
+# §4.6.2 D6. Run the same trigger immediately and during termination.
+# DO and CALL end transactions through SPI, outside the top-level
+# transaction command path. Run a procedure in each transaction first.
+my $spi_steps = q{
+    prior xid8 := pg_current_xact_id();
+    ok boolean;
+BEGIN
+    SELECT v INTO STRICT ok FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+    ASSERT ok;
+    INSERT INTO event_queue(label) VALUES (origin||'_commit'),(origin||'_commit_loop');
+    COMMIT;
+    ASSERT pg_current_xact_id() <> prior;
+    prior := pg_current_xact_id();
+    -- A cursor need not restore the outer snapshot after COMMIT.
+    -- Firing its event now must still be possible.
+    FOR ok IN INSERT INTO event_queue(label) VALUES (origin||'_now')
+              RETURNING TRUE LOOP
+        ASSERT ok;
+    END LOOP;
+    SET CONSTRAINTS ALL IMMEDIATE;
+    SELECT v INTO STRICT ok FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+    ASSERT ok;
+    INSERT INTO event_queue(label) VALUES (origin||'_immediate'),(origin||'_immediate_loop');
+    SET CONSTRAINTS ALL DEFERRED;
+    INSERT INTO event_queue(label) VALUES (origin||'_chain'),(origin||'_chain_loop');
+    COMMIT AND CHAIN;
+    ASSERT pg_current_xact_id() <> prior;
+    SELECT v INTO STRICT ok FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+    ASSERT ok;
+END
+};
 my ($end_rc, $end_out, $end_err) = $node->psql('postgres', q{
 CREATE SCHEMA d6_probe;
 SET search_path = d6_probe, pg_catalog;
@@ -924,7 +952,14 @@ DECLARE
     state text := '00000';
 BEGIN
     BEGIN
-        SELECT v INTO STRICT got FROM gql.request(NEW.program) AS t(v boolean);
+        IF right(NEW.label,5) = '_loop' THEN
+            -- FOR SELECT opens a separate portal inside the trigger.
+            FOR got IN SELECT v FROM gql.request(NEW.program) AS t(v boolean) LOOP
+                EXIT;
+            END LOOP;
+        ELSE
+            SELECT v INTO STRICT got FROM gql.request(NEW.program) AS t(v boolean);
+        END IF;
     EXCEPTION WHEN SQLSTATE '25000' THEN
         IF SQLERRM <> 'cannot start a GQL request during transaction termination' OR NEW.label='uncaught' THEN
             RAISE;
@@ -983,13 +1018,34 @@ SELECT 1/0;
 \set ON_ERROR_STOP on
 COMMIT;
 SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+DO $$
+DECLARE origin constant text := 'do';
+} . $spi_steps . q{$$;
+\set ON_ERROR_STOP off
+DO $$
+BEGIN
+    PERFORM v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+    INSERT INTO event_queue(label) VALUES ('uncaught');
+    COMMIT;
+END $$;
+\echo :SQLSTATE
+\set ON_ERROR_STOP on
+SELECT count(*) FROM event_queue WHERE label = 'uncaught';
+CREATE PROCEDURE do_steps() LANGUAGE plpgsql AS $$
+DECLARE origin constant text := 'call';
+} . $spi_steps . q{$$;
+CALL do_steps();
 SELECT label,state,same_xid,coalesce(result,false) FROM events ORDER BY label COLLATE "C";
 });
 my @end_events = grep { length } split /\n/, $end_out;
 is_deeply([$end_rc, @end_events],
-    [0, qw(0 t t t t t 25000 t|t 22012 t),
-     qw(chain|25000|t|f commit_1|25000|t|f commit_2|25000|t|f immediate|00000|t|t
-        now|00000|t|t prepare|25000|t|f release|25000|t|f)],
+    [0, qw(0 t t t t t 25000 t|t 22012 t 25000 0),
+     qw(call_chain|25000|t|f call_chain_loop|25000|t|f call_commit|25000|t|f call_commit_loop|25000|t|f
+        call_immediate|00000|t|t call_immediate_loop|00000|t|t call_now|00000|t|t
+        chain|25000|t|f commit_1|25000|t|f commit_2|25000|t|f
+        do_chain|25000|t|f do_chain_loop|25000|t|f do_commit|25000|t|f do_commit_loop|25000|t|f
+        do_immediate|00000|t|t do_immediate_loop|00000|t|t do_now|00000|t|t
+        immediate|00000|t|t now|00000|t|t prepare|25000|t|f release|25000|t|f)],
     'explicit transaction termination blocks deferred requests and resets on the next transaction')
     or diag($end_err);
 
