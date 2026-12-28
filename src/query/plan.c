@@ -47620,8 +47620,8 @@ exists_occurrence_ambient_scope(const GqlExistsRun *run, const GqlQuery *child,
 /* §19.4 SR 2–3. Sharing a probe does not share its result name.
  * Rebuild each simple MATCH from its own bindings. Property maps
  * affect the witness, not the heading. Only shorthand supplies TRUE.
- * A written RETURN can project either Boolean value, including one
- * read from the session. Its alias must be disjoint from the fixed input. */
+ * Explicit BOOL literals and NULLs retain their own aliases and
+ * nullability. DISTINCT removes duplicate rows after projection. */
 static bool
 exists_witness_occurrence(const GqlExistsRun *run, const GqlQuery *child,
 						  const GqlQuery *representative)
@@ -47629,13 +47629,12 @@ exists_witness_occurrence(const GqlExistsRun *run, const GqlQuery *child,
 	const GqlValueType *record = representative->program_input.record;
 	const GqlPattern *pattern;
 	const GqlPattern *model;
-	const GqlExpr *item;
-	JsonbValue	truth;
+	ListCell   *cell;
 
 	if (!exists_occurrence_scope(child) || !exists_occurrence_ambient_scope(run, child, representative) ||
 		child->implicit_exists_result != representative->implicit_exists_result ||
 		child->optional_match != representative->optional_match || child->optional_chain ||
-		child->distinct || child->return_star_position || child->composite_steps ||
+		child->return_star_position || child->composite_steps ||
 		child->inline_call || child->call_input || child->call_unit_page ||
 		child->has_for_statement || child->for_table || child->for_ordinalities ||
 		child->let_names || child->star_values || child->next_input || child->nested_next_result ||
@@ -47661,16 +47660,28 @@ exists_witness_occurrence(const GqlExistsRun *run, const GqlQuery *child,
 	}
 	if (!child->projections)
 		return child->implicit_exists_result;
-	if (list_length(child->projections) != 1)
-		return false;
-	item = linitial(child->projections);
-	if (item->kind != GQL_EXPR_COMPOUND || !item->compound ||
-		item->compound->kind != GQL_SCALAR_LITERAL || !item->compound->value.literal ||
-		!JsonbExtractScalar(&item->compound->value.literal->root, &truth) ||
-		truth.type != jbvBool)
-		return false;
-	return child->implicit_exists_result ? truth.val.boolean && !item->alias :
-		item->alias && !gql_closed_field_type(record, item->alias);
+	if (child->implicit_exists_result)
+	{
+		const GqlExpr *item = linitial(child->projections);
+		JsonbValue	truth;
+
+		return list_length(child->projections) == 1 && !item->alias &&
+			item->kind == GQL_EXPR_COMPOUND && item->compound &&
+			item->compound->kind == GQL_SCALAR_LITERAL && item->compound->value.literal &&
+			JsonbExtractScalar(&item->compound->value.literal->root, &truth) &&
+			truth.type == jbvBool && truth.val.boolean;
+	}
+	foreach(cell, child->projections)
+	{
+		const GqlExpr *item = lfirst(cell);
+
+		if (!item->alias || gql_closed_field_type(record, item->alias) ||
+			item->kind != GQL_EXPR_COMPOUND || !item->compound ||
+			item->compound->kind != GQL_SCALAR_LITERAL ||
+			!exists_heading_scalar(item->compound, GQL_TYPED_BOOL | GQL_TYPED_NULL, false))
+			return false;
+	}
+	return true;
 }
 
 /* §14.11 SR 11. Verify fixed bindings at their representative ordinal

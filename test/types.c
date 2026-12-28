@@ -10985,6 +10985,8 @@ pg_gql_test_shared_exists_shorthand_sites(PG_FUNCTION_ARGS)
 	char	   *independent = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	bool		graph_pattern = PG_GETARG_BOOL(2);
 	bool		stable = PG_GETARG_BOOL(3);
+	bool		first_nullable = PG_NARGS() > 4 && PG_GETARG_BOOL(4);
+	bool		second_nullable = PG_NARGS() > 5 && PG_GETARG_BOOL(5);
 	GqlGraphRef working;
 	GqlQuery   *query;
 	GqlQuery   *reference;
@@ -11022,6 +11024,8 @@ pg_gql_test_shared_exists_shorthand_sites(PG_FUNCTION_ARGS)
 		const GqlQuerySites *sites = child->sites;
 		const GqlQuerySites *expected = control->exists_match->sites;
 		const GqlTypeField *field;
+		const List *columns;
+		bool		nullable = index % 2 ? second_nullable : first_nullable;
 
 		VERIFY(child->exists_graph_pattern == graph_pattern && expected && !control->exists_run);
 		VERIFY(sites && gql_unit_child_input(&sites->match.input));
@@ -11037,9 +11041,13 @@ pg_gql_test_shared_exists_shorthand_sites(PG_FUNCTION_ARGS)
 		VERIFY(sites->composite.output.record == sites->composite.input.record);
 		VERIFY(!gql_type_precedence(sites->composite.output.record, expected->composite.output.record));
 		VERIFY(!gql_type_precedence(sites->composite.result, expected->composite.result));
-		VERIFY(list_length(sites->composite.result->element->fields) == 1);
-		field = linitial(sites->composite.result->element->fields);
-		VERIFY(field->type->family == GQL_TYPED_BOOL && !field->type->nullable);
+		/* The record is canonical. Check written order in the preferred list. */
+		columns = sites->projection.output.preferred;
+		VERIFY(list_length(columns) == list_length(sites->composite.result->element->fields));
+		VERIFY(list_length(columns) == (child->implicit_exists_result ? 1 : list_length(child->projections)));
+		VERIFY(columns && list_length(columns) == list_length(expected->projection.output.preferred));
+		field = linitial(columns);
+		VERIFY(field->type->family == GQL_TYPED_BOOL && field->type->nullable == nullable);
 		VERIFY(!list_member_ptr(results, sites->composite.result));
 		results = lappend(results, (void *) sites->composite.result);
 		if (child->implicit_exists_result)
@@ -11050,9 +11058,21 @@ pg_gql_test_shared_exists_shorthand_sites(PG_FUNCTION_ARGS)
 		}
 		else
 		{
-			const GqlExpr *item = linitial(child->projections);
+			ListCell   *column;
+			ListCell   *projection;
+			ListCell   *independent_column;
 
-			VERIFY(item->alias && gql_visible_binding_name(field->name) && !strcmp(field->name, item->alias));
+			forthree(column, columns, projection, child->projections,
+					 independent_column, expected->projection.output.preferred)
+			{
+				const GqlExpr *item = lfirst(projection);
+				const GqlTypeField *ref = lfirst(independent_column);
+
+				field = lfirst(column);
+				VERIFY(!strcmp(field->name, ref->name) && !gql_type_precedence(field->type, ref->type));
+				VERIFY(field->type->family == GQL_TYPED_BOOL);
+				VERIFY(item->alias && gql_visible_binding_name(field->name) && !strcmp(field->name, item->alias));
+			}
 		}
 	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);

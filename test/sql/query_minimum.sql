@@ -5600,6 +5600,48 @@ BEGIN
     PERFORM gql.request('SESSION RESET PARAMETER $witness');
 END $shared_boolean_witness$;
 
+CREATE FUNCTION pg_temp.check_shared_exists_shorthand_sites(text,text,boolean,boolean,boolean,boolean) RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_shared_exists_shorthand_sites' LANGUAGE C STRICT;
+
+-- §21.2 SR67 and ID085 give untyped NULL a nullable BOOL heading here.
+-- The saved NULL has an existing BOOL target. Row existence is independent
+-- of the projected values and of their nullability.
+DO $shared_nullable_witness$
+DECLARE
+    f record;
+    pattern text;
+    modifier text;
+    arms text;
+    q text;
+    control text;
+BEGIN
+    PERFORM gql.request('SESSION SET VALUE $witness = TRUE');
+    PERFORM gql.request('SESSION SET VALUE $witness = NULL');
+    FOR f IN SELECT * FROM (VALUES
+        ('NULL AS a','(NULL) AS b',true,true),
+        ('UNKNOWN AS a','UNKNOWN AS a',true,true),
+        ('TRUE AS a','NULL AS a',false,true),
+        ('UNKNOWN AS a','FALSE AS a',true,false),
+        ('TRUE AS x,NULL AS a','NULL AS x,TRUE AS b',false,true),
+        ('$witness AS a','$witness AS b',true,true)
+    ) AS form(x,y,nx,ny) LOOP
+        FOREACH pattern IN ARRAY ARRAY[':N',':Missing'] LOOP
+            FOREACH modifier IN ARRAY ARRAY['','ALL ','DISTINCT '] LOOP
+                arms := format('WHEN EXISTS { MATCH (%1$s) RETURN %2$s%3$s } THEN FALSE ' ||
+                               'WHEN EXISTS { MATCH (%1$s) RETURN %2$s%4$s } THEN TRUE ',
+                               pattern,modifier,f.x,f.y);
+                q := 'RETURN CASE '||repeat(arms,90)||'ELSE TRUE END AS v';
+                control := 'RETURN CASE '||arms||'ELSE TRUE END AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),control;
+                ASSERT (SELECT v=(pattern=':Missing') FROM gql.request(q) t(v boolean)),control;
+                ASSERT (SELECT v=(pattern=':Missing') FROM gql.request(control) t(v boolean)),control;
+                ASSERT pg_temp.check_shared_exists_shorthand_sites(q,control,false,false,f.nx,f.ny),control;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION RESET PARAMETER $witness');
+END $shared_nullable_witness$;
+
 -- §§19.4 SR 2–3 and 21.3 SR 23. Compare each shared occurrence
 -- with its own unshared declaration, even on an empty outer input.
 DO $witness_scope$
