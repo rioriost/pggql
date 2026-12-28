@@ -14722,12 +14722,43 @@ check_numeric_site(const GqlValueType *field, const char *name, bool nullable, i
 	VERIFY(d.precision == precision && d.scale == scale);
 }
 
+/* §16.3 SR 21(h). Keep the parameter occurrence before planning can
+ * move an inline equality into the fixed path's scalar filters. */
+static GqlScalarExpr *
+property_parameter_operand(const GqlQuery *query)
+{
+	const GqlPattern *pattern;
+	const GqlPredicate *predicate;
+	const GqlTest *test;
+	GqlScalarExpr *term;
+
+	VERIFY(query->npatterns == 1);
+	pattern = &query->patterns[0];
+	predicate = pattern->nedges ? pattern->edges[0].predicate : pattern->nodes[0].predicate;
+	if (!predicate)
+		predicate = query->nmatch_clauses ? query->match_clauses[0].where : query->where;
+	VERIFY(predicate && predicate->kind == GQL_PREDICATE_TEST);
+	test = &predicate->data.test;
+	VERIFY(test->comparison == GQL_COMPARE_EQ);
+	VERIFY(test->right_expr && test->right_expr->kind == GQL_EXPR_COMPOUND);
+	term = test->right_expr->compound;
+	VERIFY(term);
+	if (term->kind == GQL_SCALAR_CASE)
+	{
+		VERIFY(term->right && term->otherwise);
+		term = term->right->kind == GQL_SCALAR_CHAR_LENGTH ? term->right : term->otherwise;
+	}
+	VERIFY(term->kind == GQL_SCALAR_CHAR_LENGTH || term->kind == GQL_SCALAR_ADD);
+	term = term->left;
+	VERIFY(term && term->kind == GQL_SCALAR_LITERAL && term->value.bound_parameter);
+	VERIFY(term->value.bound_isnull);
+	return term;
+}
+
 /* §14.11 SR 11–12 and §20.4 SR 3. Inspect the public field before SQL
  * receives a NULL, including on inputs where no row reaches RETURN. */
-PG_FUNCTION_INFO_V1(pg_gql_test_parameter_projection);
-
-Datum
-pg_gql_test_parameter_projection(PG_FUNCTION_ARGS)
+static Datum
+check_parameter_projection(FunctionCallInfo fcinfo, bool property)
 {
 	const char *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	const char *name = text_to_cstring(PG_GETARG_TEXT_PP(2));
@@ -14736,11 +14767,14 @@ pg_gql_test_parameter_projection(PG_FUNCTION_ARGS)
 	HTAB	   *parameters;
 	GqlQuery   *query;
 	const GqlValueType *field;
+	GqlExpr		view = {.kind = GQL_EXPR_COMPOUND};
 
 	VERIFY(SPI_connect() == SPI_OK_CONNECT);
 	working = gql_validate_query_graph("ctx25", false, GetSessionUserId());
 	parameters = gql_read_bound_parameters(PG_GETARG_ARRAYTYPE_P(1), true);
 	query = gql_parse_query(source, NULL, parameters, &root);
+	if (property)
+		view.compound = property_parameter_operand(query);
 	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
 	VERIFY(query->sites && gql_returns_working_table(&query->sites->composite));
 	field = gql_closed_field_type(query->sites->composite.result->element, "v");
@@ -14751,8 +14785,30 @@ pg_gql_test_parameter_projection(PG_FUNCTION_ARGS)
 		VERIFY(field->family == GQL_TYPED_STRING && field->bounds.kind == GQL_BOUND_NONE);
 	else
 		check_numeric_site(field, name, true, PG_GETARG_INT32(3));
+	if (property)
+	{
+		const GqlValueType *operand = gql_projection_site_type(&view, NULL, false);
+
+		VERIFY(operand && operand->nullable && !gql_type_precedence(operand, field));
+	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_parameter_projection);
+
+Datum
+pg_gql_test_parameter_projection(PG_FUNCTION_ARGS)
+{
+	return check_parameter_projection(fcinfo, false);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_property_parameter);
+
+Datum
+pg_gql_test_property_parameter(PG_FUNCTION_ARGS)
+{
+	return check_parameter_projection(fcinfo, true);
 }
 
 PG_FUNCTION_INFO_V1(pg_gql_test_numeric_site);

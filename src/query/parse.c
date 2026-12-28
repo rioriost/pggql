@@ -13933,6 +13933,10 @@ parse_element_condition(GqlParser *parser, char *name, uint32 family)
 		}
 		right_start = parser->start;
 		test->right_expr = scalar_value_expression(parser, 0, GQL_SCALAR_INLINE_OPERAND);
+		/* §16.3 SR 21. The implicit equality retains every parameter
+		 * occurrence inside the property value specification. */
+		if (parser->null_parameters && test->right_expr->kind == GQL_EXPR_COMPOUND)
+			collect_parameter_uses(parser, test->right_expr->compound, false);
 		if (wide)
 		{
 			if (test->right_expr->kind == GQL_EXPR_COMPOUND &&

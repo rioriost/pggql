@@ -2883,6 +2883,88 @@ BEGIN
     ASSERT rejected=12;
 END $numeric_parameter_peers$;
 DROP FUNCTION pg_temp.check_numeric_peer(text,gql.parameter[],text,integer,boolean);
+
+-- §16.3 SR 21(h). A property value and the right side of an explicit
+-- equality supply the same context, even in the unselected CASE arm.
+BEGIN;
+CREATE FUNCTION pg_temp.check_property_parameter(text,gql.parameter[],text,integer)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_property_parameter' LANGUAGE C STRICT;
+DO $property_parameter_uses$
+DECLARE
+    t record;
+    frame gql.property_scalar;
+    args gql.parameter[];
+    prefix text;
+    q text;
+    positions integer[];
+    contextual integer[];
+    flags jsonb;
+    expected integer;
+    ok boolean;
+    detail text;
+    checked integer := 0;
+    rejected integer := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:PeerStart)-[:PeerEdge {v:1}]->(:PeerEnd)');
+    FOR t IN SELECT * FROM (VALUES
+        ('MATCH (:%s {v:%s})',false),('MATCH (n:%s {v:%s})',true),
+        ('MATCH (n:%s) WHERE n.v=(%s)',true),
+        ('MATCH ()-[:%s {v:%s}]->()',false),('MATCH ()-[n:%s {v:%s}]->()',true),
+        ('MATCH ()-[n:%s]->() WHERE n.v=(%s)',true)
+    ) patterns(pat,named)
+    CROSS JOIN (VALUES
+        ('CHAR_LENGTH($p)','STRING',0,'gql.property_scalar',gql.pack_null_parameter('text'),0),
+        ('CASE WHEN FALSE THEN CHAR_LENGTH($p) ELSE 1 END',
+            'STRING',0,'gql.property_scalar',gql.pack_null_parameter('text'),1),
+        ('$p+1','DECIMAL',0,'numeric',gql.pack_null_parameter('numeric',0),0),
+        ('CASE WHEN TRUE THEN 1 ELSE $p+1.2500 END',
+            'DECIMAL',4,'numeric',gql.pack_null_parameter('numeric',4),1),
+        ('$p+$f','FLOAT64',10,'float8',gql.pack_null_parameter('float8'),0)
+    ) forms(body,kind,s,carrier,typed,n)
+    CROSS JOIN (VALUES (true),(false)) inputs(empty)
+    LOOP
+        prefix:=format(t.pat,CASE WHEN t.empty THEN 'Missing' WHEN strpos(t.pat,'[')>0
+                                   THEN 'PeerEdge' ELSE 'N' END,t.body);
+        expected:=CASE WHEN t.empty THEN 0 ELSE t.n END;
+        positions:=CASE WHEN t.named THEN ARRAY[1] ELSE ARRAY[]::integer[] END;
+        contextual:=CASE WHEN strpos(prefix,'WHERE')>0 THEN positions||strpos(prefix,'=')
+                         ELSE positions END;
+        flags:=pg_temp.arm_features(prefix,prefix,1,'GL04','1[.]2500');
+        FOREACH frame IN ARRAY ARRAY[NULL::gql.property_scalar,t.typed] LOOP
+            args:=ARRAY[ROW('p',frame)::gql.parameter,ROW('q',NULL)::gql.parameter,
+                        ROW('f',gql.pack_null_parameter('float8'))::gql.parameter];
+            q:=prefix||' RETURN $p AS v';
+            ASSERT pg_temp.check_heading_flags(q,positions,NULL,flags),q;
+            ASSERT pg_temp.check_heading_flags(q,contextual,'ctx25',flags),q;
+            ASSERT pg_temp.check_property_parameter(q,args,t.kind,t.s),q;
+            EXECUTE format('SELECT count(*)=$3 AND count(v)=0 FROM gql.request($1,$2) r(v %s)',t.carrier)
+                INTO STRICT ok USING q,args,expected;
+            ASSERT ok,q;
+            -- A different dictionary entry keeps its default declaration.
+            q:=prefix||' RETURN $q AS v';
+            ASSERT pg_temp.check_heading_flags(q,positions,NULL,flags),q;
+            ASSERT pg_temp.check_heading_flags(q,contextual,'ctx25',flags),q;
+            ASSERT pg_temp.check_parameter_projection(q,args,'BOOL',0),q;
+            ASSERT (SELECT count(*)=expected AND count(v)=0 FROM gql.request(q,args) r(v boolean)),q;
+            checked:=checked+2;
+            IF t.kind='STRING' THEN
+                q:=prefix||' RETURN $p+1e0 AS m';
+                ASSERT pg_temp.check_heading_flags(q,positions,NULL,flags),q;
+                ASSERT pg_temp.check_heading_flags(q,contextual,'ctx25',flags),q;
+                BEGIN
+                    PERFORM FROM gql.request(q,args) r(m float8);
+                    RAISE EXCEPTION 'accepted incompatible requirements for %',q;
+                EXCEPTION WHEN SQLSTATE '42000' THEN
+                    GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+                    ASSERT detail='Status: error: syntax error or access rule violation',detail;
+                    rejected:=rejected+1;
+                END;
+            END IF;
+        END LOOP;
+    END LOOP;
+    ASSERT checked=240 AND rejected=48;
+END $property_parameter_uses$;
+ROLLBACK;
 DROP FUNCTION pg_temp.check_parameter_projection(text,gql.parameter[],text,integer);
 
 -- §21.2 SR 67. The wire type applies to a comparison with a NULL
