@@ -10935,8 +10935,11 @@ parse_scalar_atom(GqlParser *parser, int depth, GqlScalarContext context, bool p
 			parse_error(parser, ERRCODE_FEATURE_NOT_SUPPORTED, GQL_CAST_TYPES);
 		expect_token(parser, ')');
 		/* An explicit string cast needs the operand's original numeric
-		 * descriptor or frame, including inside another expression. */
-		if (group_syntax && !(parser->request_syntax && expr->type == TEXTOID) &&
+		 * descriptor or frame, including inside another expression.
+		 * Mutation results still require a direct property projection. */
+		if (group_syntax && (!parser->request_syntax || expr->type != TEXTOID ||
+							 (context == GQL_SCALAR_RESULT && parser->flag_scope.query &&
+							  parser->flag_scope.query->mutation != GQL_MUTATION_NONE)) &&
 			expr->bounds.kind == GQL_BOUND_NONE && expr->left->kind == GQL_SCALAR_REFERENCE &&
 			expr->left->reference->kind == GQL_EXPR_PROPERTY && !OidIsValid(expr->left->reference->type))
 		{

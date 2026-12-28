@@ -7485,6 +7485,19 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 		return gql_value_type(expr->comparison_reference_family, true);
 	if (expr->kind == GQL_SCALAR_LITERAL && expr->value.bound_parameter && expr->value.bound_reference)
 		return expression_descriptor(expr);
+	/* §21.2 SR 67 b and §20.21 SR 2. A projected numeric column
+	 * has a declaration even when its value is null. Preserve it
+	 * through signs without using the carrier scale of the value. */
+	declared = expr;
+	while (monadic_sign(declared) && comparison_inference_source(declared))
+		declared = declared->left;
+	if (declared->kind == GQL_SCALAR_REFERENCE && declared->reference->kind == GQL_EXPR_SOURCE_COLUMN &&
+		declared->reference->select_input_owner && declared->reference->select_input_owner->next_input)
+	{
+		type = source_column_descriptor(declared->reference);
+		if (numeric_source_column(declared->reference, type))
+			return type;
+	}
 	type = reference_expression_type(expr, NULL, true);
 	if (type)
 		return type;
@@ -33573,10 +33586,17 @@ emit_character_cast(StringInfo sql, const GqlScalarExpr *expr, const GqlScalarSo
 		Oid			input = scalar_natural_type(expr->left);
 
 		if (input == INT4OID || input == INT8OID || input == NUMERICOID)
-			scale = scalar_exact_scale(expr->left);
+		{
+			GqlExactScale declared = gql_scalar_declared_scale(expr->left);
+
+			/* A wider declaration may have a representable value. The
+			 * decimal point alone then makes scale MAXL too long. */
+			if (declared.sql)
+				pfree(declared.sql);
+			else if (declared.value >= 0 && declared.value != GQL_UNKNOWN_EXACT_SCALE)
+				scale = (int) Min(declared.value, GQL_MAX_STRING_CHARS);
+		}
 	}
-	if (scale > GQL_MAX_EXACT_SCALE)
-		scale = -1;
 	if (!frame && scale < 0 && expr->bounds.kind != GQL_BOUND_LENGTH)
 		return false;
 	if (!json)

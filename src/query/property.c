@@ -4458,12 +4458,26 @@ exact_character_value(Numeric number, int scale)
 
 	if (scale < 0)
 		scale = gql_exact_source_type(number).lower;
-	scaled = DatumGetNumeric(DirectFunctionCall2(numeric_round, NumericGetDatum(number), Int32GetDatum(scale)));
+	scaled = DatumGetNumeric(DirectFunctionCall2(numeric_round, NumericGetDatum(number),
+												Int32GetDatum(Min(scale, GQL_MAX_EXACT_SCALE))));
 	literal = DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(scaled)));
 	start = literal + (*literal == '-');
 	if (start[0] == '0' && start[1] == '.')
 		memmove(start, start + 1, strlen(start));
-	result = cstring_to_text(literal);
+	if (scale > GQL_MAX_EXACT_SCALE)
+	{
+		/* Only trailing zeros can be absent from a representable
+		 * exact value. Restore them before the length check. */
+		int			extra = scale - GQL_MAX_EXACT_SCALE;
+		int			len = strlen(literal);
+
+		result = palloc(VARHDRSZ + len + extra);
+		SET_VARSIZE(result, VARHDRSZ + len + extra);
+		memcpy(VARDATA(result), literal, len);
+		memset(VARDATA(result) + len, '0', extra);
+	}
+	else
+		result = cstring_to_text(literal);
 	pfree(literal);
 	pfree(scaled);
 	return result;
@@ -4494,7 +4508,7 @@ eval_character_cast(StringInfo code, const GqlBooleanInputs *inputs)
 	if (!framed && code->cursor < code->len)
 	{
 		scale = pq_getmsgint(code, 4);
-		if (scale < 0 || scale > GQL_MAX_EXACT_SCALE)
+		if (scale < 0 || scale > GQL_MAX_STRING_CHARS)
 			invalid_boolean_program();
 	}
 	pq_getmsgend(code);

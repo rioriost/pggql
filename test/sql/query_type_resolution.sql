@@ -8215,6 +8215,59 @@ BEGIN
         END IF;
     END LOOP;
 END $material_product_scale$;
+
+-- §21.2 SR 67 b, §20.21 SR 2. Compare the declared scale of the
+-- actual contextual NULL, independently of the scale of its SQL peer.
+DO $published_exact_scale$
+DECLARE
+    args gql.parameter[];
+    e text;
+    q text;
+    t text;
+    v text;
+    s integer;
+    ds integer;
+    nil boolean;
+BEGIN
+    PERFORM set_config('client_min_messages','error',true);
+    FOREACH nil IN ARRAY ARRAY[false,true] LOOP
+        FOREACH s IN ARRAY ARRAY[2,16382,16383] LOOP
+            args := ARRAY[ROW('a',CASE WHEN nil THEN gql.pack_null_parameter('numeric',s)
+                    ELSE gql.pack_exact_scalar(('1.'||repeat('0',s))::numeric) END)::gql.parameter,
+                ROW('b',gql.pack_exact_scalar(1.0))::gql.parameter];
+            FOREACH e IN ARRAY ARRAY['$a','$a*$b','AVG($a)','AVG($a*$b)','MIN($a*$b)','MAX($a*$b)'] LOOP
+                ds := s + CASE WHEN e LIKE '%*%' THEN 1 ELSE 0 END;
+                IF e LIKE 'AVG%' THEN ds := greatest(ds,least(16383,ds+19)); END IF;
+                t := format('DECIMAL(%s,%s)',131072+ds,ds);
+                FOREACH q IN ARRAY ARRAY[
+                    'RETURN NULL = '||e||' AS v',
+                    'RETURN '||e||' AS a NEXT RETURN NULL = a AS v',
+                    'RETURN '||e||' AS a NEXT RETURN +a = (NULL) AS v',
+                    'RETURN '||e||' AS a NEXT RETURN a AS b NEXT RETURN (NULL) = -b AS v'
+                ] LOOP
+                    ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q)) =
+                        array_fill('GQ20'::text,ARRAY[regexp_count(q,' NEXT ')]),q;
+                    ASSERT ARRAY(SELECT feature_id::text FROM gql.flag(q,'type_resolution')) =
+                        array_fill('GQ20'::text,ARRAY[regexp_count(q,' NEXT ')]),q;
+                    ASSERT pg_temp.check_product_null_site('type_resolution',q,t,1,args),q;
+                    ASSERT (SELECT x IS NULL FROM gql.request(q,args) t(x boolean)),q;
+                END LOOP;
+                -- GQ20 and GA05 controls. The physical scale can be
+                -- smaller than ds even for AVG. Restore every zero.
+                q := 'RETURN '||e||' AS a NEXT RETURN CAST(a AS STRING) AS v';
+                SELECT x INTO STRICT v FROM gql.request(q,args) t(x text);
+                ASSERT v IS NOT DISTINCT FROM CASE WHEN NOT nil THEN '1.'||repeat('0',ds) END,q;
+                IF ds > 16383 AND NOT nil THEN
+                    BEGIN
+                        PERFORM FROM gql.request(replace(q,'STRING','STRING(16385)'),args) t(x text);
+                        RAISE EXCEPTION 'wide exact declaration was shortened in %',q;
+                    EXCEPTION WHEN SQLSTATE '22001' THEN NULL;
+                    END;
+                END IF;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $published_exact_scale$;
 DROP FUNCTION pg_temp.check_product_null_site(text,text,text,integer,gql.parameter[]);
 
 DO $wide_exact_product$
