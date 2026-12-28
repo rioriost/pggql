@@ -46,6 +46,7 @@
 #include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
+#include "utils/fmgrprotos.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
@@ -711,6 +712,43 @@ gql_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
  * transaction ends, including while a trigger handles a nested error. */
 static ProcessUtility_hook_type previous_utility_hook;
 static bool ending_transaction;
+static bool ran_procedure;
+static Portal simple_portal;
+
+/* A single simple-query command drops its invisible, unnamed portal
+ * just before implicit commit. At this point any subtransaction in a
+ * trigger has ended. Explicit blocks and multi-statement messages still
+ * have a transaction block, and Bind portals have a different lifetime. */
+static void
+release_simple_portal(void *arg)
+{
+	Portal		portal = (Portal) arg;
+
+	simple_portal = NULL;
+	if (ran_procedure && IsTransactionState() && !IsTransactionBlock() &&
+		(portal->status == PORTAL_DONE ||
+		 (portal->status == PORTAL_READY && portal->atEnd)))
+		ending_transaction = true;
+}
+
+static void
+observe_simple_portal(void)
+{
+	Portal		portal;
+	MemoryContextCallback *cleanup;
+
+	if (simple_portal)
+		return;
+	portal = GetPortalByName("");
+	if (!portal || portal->visible || portal->portalPinned ||
+		portal->status != PORTAL_ACTIVE)
+		return;
+	cleanup = MemoryContextAlloc(portal->portalContext, sizeof(*cleanup));
+	cleanup->func = release_simple_portal;
+	cleanup->arg = portal;
+	MemoryContextRegisterResetCallback(portal->portalContext, cleanup);
+	simple_portal = portal;
+}
 
 /* SPI ends a transaction inside DO or CALL without a TransactionStmt.
  * ForgetPortalSnapshots clears the utility's snapshot before deferred
@@ -718,6 +756,8 @@ static bool ending_transaction;
  * trigger temporarily replaces ActivePortal. */
 static Portal procedure_portal;
 static bool saw_procedure_snapshot;
+static bool continued_procedure;
+static int	foreground_writes;
 static ExecutorStart_hook_type previous_executor_start;
 
 /* A procedure can load the extension with its first request. In
@@ -730,6 +770,7 @@ release_procedure_portal(void *arg)
 	{
 		procedure_portal = NULL;
 		saw_procedure_snapshot = false;
+		continued_procedure = false;
 	}
 }
 
@@ -829,6 +870,22 @@ observe_procedure_portal(bool request_entry)
 		saw_procedure_snapshot = true;
 }
 
+/* A cursor opened after an internal commit can run without restoring
+ * the enclosing snapshot. A trigger during the write is still legal,
+ * including while it runs a nested request through a second cursor. */
+static bool
+inside_trigger(void)
+{
+	return DatumGetInt32(DirectFunctionCall1(pg_trigger_depth, Int32GetDatum(0))) > 0;
+}
+
+static void
+release_foreground_write(void *arg)
+{
+	(void) arg;
+	foreground_writes--;
+}
+
 static void
 gql_executor_start(QueryDesc *query_desc, int eflags)
 {
@@ -839,6 +896,18 @@ gql_executor_start(QueryDesc *query_desc, int eflags)
 		previous_executor_start(query_desc, eflags);
 	else
 		standard_ExecutorStart(query_desc, eflags);
+	if (continued_procedure && !saw_procedure_snapshot &&
+		(query_desc->operation != CMD_SELECT || query_desc->plannedstmt->hasModifyingCTE) &&
+		!inside_trigger())
+	{
+		MemoryContext context = query_desc->estate->es_query_cxt;
+		MemoryContextCallback *cleanup = MemoryContextAlloc(context, sizeof(*cleanup));
+
+		cleanup->func = release_foreground_write;
+		cleanup->arg = NULL;
+		MemoryContextRegisterResetCallback(context, cleanup);
+		foreground_writes++;
+	}
 }
 
 /* §§4.6.2, 4.7.3. Only the outer request owns this execution interval.
@@ -851,7 +920,11 @@ void
 gql_begin_procedure_execution(void)
 {
 	if (current_request && !current_request->host_sql)
+	{
+		observe_simple_portal();
+		ran_procedure = true;
 		in_procedure = true;
+	}
 }
 
 static void
@@ -869,6 +942,8 @@ gql_transaction_end(XactEvent event, void *arg)
 	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
 	{
 		ending_transaction = false;
+		ran_procedure = false;
+		continued_procedure = in_procedure_utility(procedure_portal);
 		saw_procedure_snapshot = false;
 		failed_procedure = false;
 	}
@@ -882,6 +957,23 @@ gql_process_utility(PlannedStmt *pstmt, const char *query, bool read_only_tree,
 	Node	   *stmt = pstmt->utilityStmt;
 	ProcessUtility_hook_type invoke = previous_utility_hook ? previous_utility_hook : standard_ProcessUtility;
 	bool		ending = false;
+
+	if (continued_procedure && !saw_procedure_snapshot &&
+		(IsA(stmt, ConstraintsSetStmt) || IsA(stmt, CopyStmt) || IsA(stmt, TruncateStmt)) &&
+		!inside_trigger())
+	{
+		foreground_writes++;
+		PG_TRY();
+		{
+			invoke(pstmt, query, read_only_tree, context, params, env, dest, completion);
+		}
+		PG_FINALLY();
+		{
+			foreground_writes--;
+		}
+		PG_END_TRY();
+		return;
+	}
 
 	if (context == PROCESS_UTILITY_TOPLEVEL && IsA(stmt, TransactionStmt) &&
 		IsTransactionBlock() && !IsAbortedTransactionBlockState())
@@ -7448,7 +7540,9 @@ pg_gql_request(PG_FUNCTION_ARGS)
 
 	observe_procedure_portal(true);
 	if (ending_transaction ||
-		(procedure_portal && saw_procedure_snapshot && !procedure_portal->portalSnapshot))
+		(procedure_portal && !procedure_portal->portalSnapshot &&
+		 (saw_procedure_snapshot ||
+		  (continued_procedure && ran_procedure && !foreground_writes && inside_trigger()))))
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_TRANSACTION_STATE),
 				 errmsg("cannot start a GQL request during transaction termination")));

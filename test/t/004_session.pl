@@ -1155,6 +1155,138 @@ subtest 'first request inside an INSERT RETURNING cursor' => sub {
     }
 };
 
+# The first request can load pg_gql inside the value expression. The
+# inner write is complete before even the BEFORE trigger on the outer row.
+my $phase_setup = q{
+    SET search_path = d6_probe, pg_catalog;
+    SET plpgsql.check_asserts = on;
+};
+$node->safe_psql('postgres', $phase_setup . q{
+    CREATE TABLE markers(k text PRIMARY KEY);
+    CREATE FUNCTION value_of(k text) RETURNS text LANGUAGE plpgsql AS $$
+    DECLARE ok boolean;
+    BEGIN
+        SELECT v INTO STRICT ok FROM gql.request('RETURN TRUE AS v') t(v boolean);
+        ASSERT ok;
+        INSERT INTO markers VALUES (k);
+        RETURN k;
+    END $$;
+    CREATE TABLE writes(k text, label text DEFAULT value_of(current_setting('test.label')),
+                        xid xid8 DEFAULT pg_current_xact_id());
+    CREATE TABLE history(label text, stage text, state text, ok boolean, same_xid boolean);
+    CREATE FUNCTION observe_write() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        got boolean;
+        state text := '00000';
+    BEGIN
+        BEGIN
+            IF right(NEW.label,5) = '_loop' THEN
+                FOR got IN SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean) LOOP
+                    EXIT;
+                END LOOP;
+            ELSE
+                SELECT v INTO STRICT got FROM gql.request('RETURN TRUE AS v') t(v boolean);
+            END IF;
+        EXCEPTION WHEN SQLSTATE '25000' THEN
+            IF SQLERRM <> 'cannot start a GQL request during transaction termination' THEN
+                RAISE;
+            END IF;
+            state := SQLSTATE;
+        END;
+        INSERT INTO history VALUES (NEW.label,TG_NAME,state,coalesce(got,false),
+                                    pg_current_xact_id()=NEW.xid);
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER bef BEFORE INSERT ON writes FOR EACH ROW EXECUTE FUNCTION observe_write();
+    CREATE TRIGGER aft AFTER INSERT ON writes FOR EACH ROW EXECUTE FUNCTION observe_write();
+    CREATE CONSTRAINT TRIGGER final AFTER INSERT ON writes DEFERRABLE INITIALLY DEFERRED
+        FOR EACH ROW EXECUTE FUNCTION observe_write();
+});
+my $next_request = q{SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean);};
+my $check_write = sub {
+    my ($label, $deferred) = @_;
+    my $events = $node->safe_psql('postgres', qq{
+        SELECT stage,state,ok,same_xid FROM d6_probe.history
+        WHERE label='$label' ORDER BY stage COLLATE "C";
+    });
+    my $last = $deferred ? '25000|f|t' : '00000|t|t';
+    is($events, "aft|00000|t|t\nbef|00000|t|t\nfinal|$last", "$label trigger phases");
+};
+
+subtest 'simple query implicit commit after nested writes' => sub {
+    for my $kind (qw(insert returning copy flush))
+    {
+        for my $suffix ('', '_loop')
+        {
+            my $label = $kind . $suffix;
+            my $cmd = $kind eq 'copy' ? "COPY writes(k) FROM STDIN;\nx\n\\.\n"
+                : $kind eq 'returning' ? "INSERT INTO writes(k) VALUES ('x') RETURNING k;"
+                : $kind eq 'flush' ? q{BEGIN; INSERT INTO writes(k) VALUES ('x');
+                                       SET CONSTRAINTS ALL IMMEDIATE; COMMIT;}
+                : "INSERT INTO writes(k) VALUES ('x');";
+            my $seen = $node->safe_psql('postgres', $phase_setup .
+                "SET test.label = '$label';\n" . $cmd . "\n" . $next_request);
+            is($seen, $kind eq 'returning' ? "x\nt" : 't', "$label next request");
+            $check_write->($label, $kind ne 'flush');
+        }
+    }
+};
+
+subtest 'cursor writes after internal commit without an outer snapshot' => sub {
+    my $body = q{
+        DECLARE item record;
+        BEGIN
+            FOR item IN INSERT INTO event_queue(label)
+                SELECT origin||'_start' FROM gql.request('RETURN TRUE AS v') t(v boolean)
+                WHERE v RETURNING label
+            LOOP NULL; END LOOP;
+            ASSERT FOUND;
+            COMMIT;
+            FOR item IN INSERT INTO event_queue(label)
+                SELECT k FROM gql.request('RETURN TRUE AS v') t(v boolean)
+                CROSS JOIN (VALUES (origin||'_again'),(origin||'_again_loop')) labels(k)
+                WHERE v RETURNING label
+            LOOP NULL; END LOOP;
+            ASSERT FOUND;
+            COMMIT AND CHAIN;
+            FOR item IN INSERT INTO writes(label)
+                SELECT k FROM gql.request('RETURN TRUE AS v') t(v boolean)
+                CROSS JOIN (VALUES (origin),(origin||'_loop')) labels(k)
+                WHERE v RETURNING label
+            LOOP NULL; END LOOP;
+            ASSERT FOUND;
+            FOR item IN INSERT INTO writes(label) VALUES (origin||'_second_loop') RETURNING label
+            LOOP NULL; END LOOP;
+            ASSERT FOUND;
+            COMMIT AND CHAIN;
+            FOR item IN INSERT INTO writes(label)
+                SELECT origin||'_now_loop' FROM gql.request('RETURN TRUE AS v') t(v boolean)
+                WHERE v RETURNING label
+            LOOP NULL; END LOOP;
+            ASSERT FOUND;
+            SET CONSTRAINTS ALL IMMEDIATE;
+        END
+    };
+    $node->safe_psql('postgres', $phase_setup .
+        q{CREATE PROCEDURE cursor_writes(origin text) LANGUAGE plpgsql AS $$} . $body . q{$$;});
+    for my $kind (qw(do call))
+    {
+        my $cmd = $kind eq 'call' ? q{CALL cursor_writes('call');}
+            : q{DO $$ DECLARE origin constant text := 'do'; BEGIN } . $body . q{; END $$;};
+        is($node->safe_psql('postgres', $phase_setup . $cmd . $next_request), 't', "$kind next request");
+        my $seen = $node->safe_psql('postgres', qq{
+            SELECT label,state,same_xid,coalesce(result,false) FROM d6_probe.events
+            WHERE label IN ('${kind}_start','${kind}_again','${kind}_again_loop')
+            ORDER BY label COLLATE "C";
+        });
+        is_deeply([split /\n/, $seen],
+            [map { "${kind}_$_|25000|t|f" } qw(again again_loop start)],
+            "$kind initial and chained commit");
+        $check_write->($kind . $_, 1) for ('', '_loop', '_second_loop');
+        $check_write->($kind . '_now_loop', 0);
+    }
+};
+
 # §4.6.2 D5. Distinguish procedure execution from determination,
 # host-side failure, and successful requests with warnings.
 my ($vote_rc, $vote_out, $vote_err) = $node->psql('postgres', q{
