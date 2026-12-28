@@ -7446,13 +7446,105 @@ bound_reference_property(const GqlScalarExpr *expr)
 
 static GqlValueType *comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr);
 
+/* §21.2 SR 67. A closed union is a single declaration, but the
+ * membership bound of an unresolved product does not fix its scale. */
+static bool
+fixed_numeric_alternatives(const GqlValueType *type)
+{
+	return known_scalar_result(type) && numeric_alternatives(type) && !type->deferred_exact_scale;
+}
+
+static GqlValueType *
+next_numeric_peer(const GqlExpr *ref, bool arithmetic_input)
+{
+	GqlValueType *type;
+
+	if (!ref || ref->kind != GQL_EXPR_SOURCE_COLUMN || !ref->select_input_owner ||
+		!ref->select_input_owner->next_input)
+		return NULL;
+	type = source_column_descriptor(ref);
+	/* A subsequent division can fix its own scale even if the
+	 * producing expression had only a scale bound. */
+	if (numeric_source_column(ref, type))
+		return type;
+	if (!known_scalar_result(type) || !numeric_alternatives(type))
+		return NULL;
+	return arithmetic_input || !type->deferred_exact_scale ? type : NULL;
+}
+
+/* Validate the leaves before asking the projection code for the
+ * scale range. Even a quotient with a fixed result scale cannot turn
+ * an unbound parameter into an independently declared input. */
+static bool
+reference_numeric_tree(const GqlScalarExpr *expr, bool *bound)
+{
+	check_stack_depth();
+	while (expr && expr->request_semantics && comparison_inference_source(expr))
+	{
+		if (bound_reference_property(expr) ||
+			(expr->kind == GQL_SCALAR_REFERENCE && next_numeric_peer(expr->reference, true)))
+		{
+			*bound = true;
+			return true;
+		}
+		if (expr->kind == GQL_SCALAR_REFERENCE && expr->reference->unit_extremum)
+		{
+			const GqlExpr *arg = expr->reference->operand;
+
+			if (next_numeric_peer(arg, true))
+			{
+				*bound = true;
+				return true;
+			}
+			if (!arg || arg->kind != GQL_EXPR_COMPOUND)
+				return false;
+			expr = arg->compound;
+			continue;
+		}
+		/* §20.7 SR 1 b). The second argument of NULLIF is only a
+		 * comparison peer. Its type contributes no result digits. */
+		if (sign_or_abs(expr) || expr->kind == GQL_SCALAR_NULLIF)
+		{
+			expr = expr->left;
+			continue;
+		}
+		if (!scalar_is_open_value(expr))
+			return comparison_declared_scalar(expr, NUMERIC_COMPARISON) != NULL;
+		if (is_choice(expr))
+		{
+			List	   *arms = choice_results(expr);
+			ListCell   *cell;
+			bool		declared = false;
+
+			foreach(cell, arms)
+			{
+				const GqlScalarExpr *arm = lfirst(cell);
+
+				if (!arm || untyped_null_literal(arm))
+					continue;
+				if (!reference_numeric_tree(arm, bound))
+					break;
+				declared = true;
+			}
+			declared = declared && !cell;
+			list_free(arms);
+			return declared;
+		}
+		if (!ordinary_scalar_arithmetic(expr) || !expr->right ||
+			!reference_numeric_tree(expr->right, bound))
+			return false;
+		expr = expr->left;
+	}
+	return false;
+}
+
 /* §§20.9 SR 8 c), 20.21 SR 2 and 20.22 SR 4. A unit extremum,
  * sign or ABS preserves its input declaration. In a comparison,
  * use a bound reference even without a named graph. */
 static GqlValueType *
 reference_comparison_peer(GqlBindings *bindings, const GqlScalarExpr *expr)
 {
-	const GqlScalarExpr *other;
+	bool		bound = false;
 	GqlValueType *type;
 	bool		numeric = false;
 
@@ -7470,19 +7562,27 @@ reference_comparison_peer(GqlBindings *bindings, const GqlScalarExpr *expr)
 		{
 			const GqlExpr *arg = expr->reference->operand;
 
-			expr = arg && arg->kind == GQL_EXPR_COMPOUND ? arg->compound : NULL;
+			if (!arg || arg->kind != GQL_EXPR_COMPOUND)
+				return next_numeric_peer(arg, false);
+			expr = arg->compound;
 		}
 		else
 			break;
+	}
+	if (expr->kind == GQL_SCALAR_REFERENCE)
+	{
+		type = next_numeric_peer(expr->reference, false);
+		if (type)
+			return type;
 	}
 	if (bound_reference_property(expr))
 		return numeric ? NULL : gql_scalar_property_type();
 	/* A sign can enclose an open choice whose arms all supply a
 	 * declaration. Inspect only the primary reached below the sign. */
-	if (numeric && is_choice(expr) && scalar_is_open_value(expr))
+	if (numeric && conditional_operand(expr) && scalar_is_open_value(expr))
 	{
 		type = comparison_context_type(bindings, expr);
-		return known_scalar_result(type) && numeric_alternatives(type) && !type->deferred_exact_scale ? type : NULL;
+		return fixed_numeric_alternatives(type) ? type : NULL;
 	}
 	if (numeric && !scalar_is_open_value(expr))
 	{
@@ -7493,18 +7593,12 @@ reference_comparison_peer(GqlBindings *bindings, const GqlScalarExpr *expr)
 	}
 	if (!ordinary_scalar_arithmetic(expr) || !expr->right || !scalar_is_open_value(expr))
 		return NULL;
-	if (bound_reference_property(expr->left))
-		other = expr->right;
-	else if (bound_reference_property(expr->right))
-		other = expr->left;
-	else
-		return NULL;
-	if (!bound_reference_property(other) && !comparison_declared_scalar(other, NUMERIC_COMPARISON))
+	if (!reference_numeric_tree(expr, &bound) || !bound)
 		return NULL;
 	/* §21.2 SR 67. A membership bound on a product is not a
 	 * fixed scale, even when the current property value is known. */
 	type = gql_open_arithmetic_type(expr);
-	return known_scalar_result(type) && numeric_alternatives(type) && !type->deferred_exact_scale ? type : NULL;
+	return fixed_numeric_alternatives(type) ? type : NULL;
 }
 
 static GqlValueType *
@@ -7522,13 +7616,12 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 	 * has a declaration even when its value is null. Preserve it
 	 * through signs without using the carrier scale of the value. */
 	declared = expr;
-	while (monadic_sign(declared) && comparison_inference_source(declared))
+	while (sign_or_abs(declared) && comparison_inference_source(declared))
 		declared = declared->left;
-	if (declared->kind == GQL_SCALAR_REFERENCE && declared->reference->kind == GQL_EXPR_SOURCE_COLUMN &&
-		declared->reference->select_input_owner && declared->reference->select_input_owner->next_input)
+	if (declared->kind == GQL_SCALAR_REFERENCE)
 	{
-		type = source_column_descriptor(declared->reference);
-		if (numeric_source_column(declared->reference, type))
+		type = next_numeric_peer(declared->reference, false);
+		if (type)
 			return type;
 	}
 	type = reference_expression_type(expr, NULL, true);
@@ -7577,6 +7670,8 @@ comparison_context_type(GqlBindings *bindings, const GqlScalarExpr *expr)
 
 		/* §20.9 SR 8 c). A unit MIN/MAX keeps the proven declaration
 		 * of its operand even when the carrier is JSONB or property_scalar. */
+		if (operand->kind == GQL_EXPR_SOURCE_COLUMN)
+			return next_numeric_peer(operand, false);
 		type = operand->kind == GQL_EXPR_COMPOUND ?
 			comparison_context_type(bindings, operand->compound) :
 			comparison_property_type(bindings, operand);

@@ -10124,6 +10124,146 @@ BEGIN
     ASSERT total=672,total;
 END $reference_peer_context$;
 
+-- §§20.7, 20.9 SR 8 c), 20.21 SR 1–2 and 21.2 SR 67. The quotient
+-- fixes the exact scale at 1000. Multiplying it by either scale-one
+-- parameter gives 1001, even for a typed NULL. A product with the
+-- property itself still has only a scale bound.
+DO $nested_reference_peers$
+DECLARE
+    n gql.node_reference;
+    e gql.edge_reference;
+    args gql.parameter[];
+    attr text;
+    item record;
+    term text;
+    wrapper text;
+    stage text;
+    peer text;
+    flags text[];
+    prefix text;
+    predicate text;
+    q text;
+    total int := 0;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'RefScale'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e FROM ctx25.edges WHERE label='RefScaleArc';
+    args := ARRAY[ROW('n',n)::gql.parameter,ROW('e',e)::gql.parameter,
+                  ROW('p',gql.pack_exact_scalar(2.0))::gql.parameter,
+                  ROW('z',gql.pack_null_parameter('numeric',1))::gql.parameter];
+    FOREACH attr IN ARRAY ARRAY['$n.x','$n.f','$n.absent','$e.x','$e.f','$e.absent'] LOOP
+      FOR item IN SELECT * FROM (VALUES
+          ('#/2','DECIMAL(132072,1000) | FLOAT64'),
+          ('($p*(#/2))','DECIMAL(132073,1001) | FLOAT64'),
+          ('((#/2)*$p)','DECIMAL(132073,1001) | FLOAT64'),
+          ('($z*(#/2))','DECIMAL(132073,1001) | FLOAT64'),
+          ('((#/2)+1)','DECIMAL(132072,1000) | FLOAT64'),
+          ('((#/2)-1)','DECIMAL(132072,1000) | FLOAT64'),
+          ('((#/2)*2)','DECIMAL(132072,1000) | FLOAT64'),
+          ('((#/2)/2)','DECIMAL(132072,1000) | FLOAT64'),
+          ('NULLIF(#/2,0)','DECIMAL(132072,1000) | FLOAT64'),
+          ('COALESCE(#/2,#/2)','DECIMAL(132072,1000) | FLOAT64'),
+          ('(CASE WHEN TRUE THEN #/2 ELSE #/2 END)','DECIMAL(132072,1000) | FLOAT64'),
+          ('($p*#)','UNRESOLVED PRODUCT'),('($z*#)','UNRESOLVED PRODUCT'),
+          ('NULLIF(#*$p,0)','UNRESOLVED PRODUCT'),
+          ('CAST(# AS INT)','INT32'),('CAST(# AS INT64)','INT64')
+      ) t(pattern,domain) LOOP
+        term := replace(item.pattern,'#',attr);
+        FOREACH wrapper IN ARRAY ARRAY['@','-(@)','+(@)','ABS(@)','-MIN(@)','+MAX(@)','a','-a'] LOOP
+          flags := CASE item.domain WHEN 'INT32' THEN ARRAY['GA05']
+              WHEN 'INT64' THEN ARRAY['GA05','GV12'] ELSE ARRAY[]::text[] END;
+          stage := '';
+          IF wrapper IN ('a','-a') THEN
+            stage := 'RETURN '||term||' AS a NEXT ';
+            flags := flags||ARRAY['GQ20'];
+          ELSIF wrapper='ABS(@)' THEN
+            flags := ARRAY['GF01']||flags;
+          END IF;
+          peer := replace(wrapper,'@',term);
+          FOREACH prefix IN ARRAY ARRAY['','MATCH (:NoRefScale) '] LOOP
+            FOREACH predicate IN ARRAY ARRAY['NULL = %s','%s <> (NULL)'] LOOP
+              q := prefix||stage||'RETURN '||format(predicate,peer)||' AS v';
+              ASSERT pg_temp.reference_peer('ctx25',q,item.domain,1,args),q;
+              ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags AND
+                     ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+              ASSERT ARRAY(SELECT v FROM gql.request(q,args) t(v boolean))=
+                     CASE WHEN prefix='' THEN ARRAY[NULL::boolean] ELSE ARRAY[]::boolean[] END,q;
+              total := total+1;
+            END LOOP;
+          END LOOP;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    ASSERT total=3072,total;
+END $nested_reference_peers$;
+
+-- A bound may become a fixed scale at a later operation. In contrast,
+-- adding a scale-16383 term cannot fix a product bounded by 16384.
+DO $reference_scale_transitions$
+DECLARE
+    n gql.node_reference;
+    e gql.edge_reference;
+    args gql.parameter[];
+    attr text;
+    item record;
+    prefix text;
+    predicate text;
+    q text;
+    flags text[];
+    total int := 0;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n FROM ctx25.nodes WHERE 'RefScale'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e FROM ctx25.edges WHERE label='RefScaleArc';
+    args := ARRAY[ROW('n',n)::gql.parameter,ROW('e',e)::gql.parameter,
+                  ROW('p',gql.pack_exact_scalar(2.0))::gql.parameter,
+                  ROW('k',gql.pack_exact_scalar(2.0000))::gql.parameter,
+                  ROW('h',gql.pack_exact_scalar(round(1::numeric,16383)))::gql.parameter,
+                  ROW('z',gql.pack_null_parameter('numeric',16383))::gql.parameter];
+    FOREACH attr IN ARRAY ARRAY['$n.x','$n.f','$n.absent','$e.x','$e.f','$e.absent'] LOOP
+      FOR item IN SELECT * FROM (VALUES
+          ('','$k*(-(#/2))','DECIMAL(132076,1004) | FLOAT64'),
+          ('','(+(#/2))*$k','DECIMAL(132076,1004) | FLOAT64'),
+          ('','ABS(#/2)*$k','DECIMAL(132076,1004) | FLOAT64'),
+          ('','$k*NULLIF(#/2,0)','DECIMAL(132076,1004) | FLOAT64'),
+          ('','$k*COALESCE(#/2,#/2)','DECIMAL(132076,1004) | FLOAT64'),
+          ('','$k*(CASE WHEN TRUE THEN #/2 ELSE #/2 END)','DECIMAL(132076,1004) | FLOAT64'),
+          ('','$p*MIN(#/2)','DECIMAL(132073,1001) | FLOAT64'),
+          ('','(#/2)*($n.x/2)','DECIMAL(133072,2000) | FLOAT64'),
+          ('','(-(#/2))*(#/2)','DECIMAL(133072,2000) | FLOAT64'),
+          ('','$h*(#/2)','DECIMAL(148455,17383) | FLOAT64'),
+          ('','(#/2)*$z','DECIMAL(148455,17383) | FLOAT64'),
+          ('','(#*2)+$h','DECIMAL(147455,16383) | FLOAT64'),
+          ('','(#*$p)+$h','UNRESOLVED PRODUCT'),
+          ('','-$h*#','UNRESOLVED PRODUCT'),
+          ('','(#*$p)/2','DECIMAL(132072,1000) | FLOAT64'),
+          ('#/2','ABS(a)','DECIMAL(132072,1000) | FLOAT64'),
+          ('#/2','MIN(a)','DECIMAL(132072,1000) | FLOAT64'),
+          ('#/2','-MAX(a)','DECIMAL(132072,1000) | FLOAT64'),
+          ('#/2','a*$p','DECIMAL(132073,1001) | FLOAT64'),
+          ('$p*#','MIN(a)','UNRESOLVED PRODUCT'),
+          ('$p*#','a/2','DECIMAL(132072,1000) | FLOAT64'),
+          ('$p*#','a/2*$p','DECIMAL(132073,1001) | FLOAT64')
+      ) t(input,pattern,domain) LOOP
+        flags := ARRAY[]::text[];
+        IF item.input<>'' THEN flags := array_append(flags,'GQ20'); END IF;
+        IF item.pattern LIKE 'ABS%' THEN flags := array_append(flags,'GF01'); END IF;
+        FOREACH prefix IN ARRAY ARRAY['','MATCH (:NoRefScale) '] LOOP
+          FOREACH predicate IN ARRAY ARRAY['NULL = %s','%s <> (NULL)'] LOOP
+            q := prefix||CASE WHEN item.input='' THEN '' ELSE 'RETURN '||item.input||' AS a NEXT ' END||
+                 'RETURN '||format(predicate,item.pattern)||' AS v';
+            q := replace(q,'#',attr);
+            ASSERT pg_temp.reference_peer('ctx25',q,item.domain,1,args),q;
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags AND
+                   ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+            ASSERT ARRAY(SELECT v FROM gql.request(q,args) t(v boolean))=
+                   CASE WHEN prefix='' THEN ARRAY[NULL::boolean] ELSE ARRAY[]::boolean[] END,q;
+            total := total+1;
+          END LOOP;
+        END LOOP;
+      END LOOP;
+    END LOOP;
+    ASSERT total=528,total;
+END $reference_scale_transitions$;
+
 -- §20.7 SR 1–2 (Cor.1), §21.2 SR 67. NULLIF compares its first
 -- occurrence of V1. The implicit ELSE is a separate result occurrence.
 DO $reference_implicit_peers$

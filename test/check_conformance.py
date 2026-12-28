@@ -1683,6 +1683,10 @@ class InventoryTests(unittest.TestCase):
                                 "19.5:GR3", "20.21:GR1", "20.21:GR5", "20.21:GR6")),
             ("wide_open_depth", ("4.14.4.3:L1.6", "19.3:GR3", "19.5:GR1", "19.5:GR2",
                                 "19.5:GR3", "20.21:GR1", "20.21:GR4", "20.21:GR5", "20.21:GR6")),
+            ("nested_reference_peers", ("4.16.5.1:D9", "19.3:SR2", "20.7:SR1", "20.7:SR5",
+                                       "20.9:SR8", "20.21:SR1", "20.21:SR2", "21.2:SR67", "22.13:SR2")),
+            ("reference_scale_transitions", ("4.16.5.1:D9", "19.3:SR2", "20.7:SR1", "20.7:SR5",
+                                            "20.9:SR8", "20.21:SR1", "20.21:SR2", "21.2:SR67", "22.13:SR2")),
             ("wide_exists_projection", ("4.16.5.2:D19", "19.4:GR1", "20.9:GR3", "20.21:GR5")),
             ("wide_reference_bound", ("4.16.5.1:D9", "20.21:SR2")),
         ):
