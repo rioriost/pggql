@@ -316,7 +316,9 @@ def check_log(text, major):
         raise ValueError("unexpected results outside a suite")
     tap = re.findall(r"^test/t/([a-z0-9_]+)\.pl +\.+ ok\s*$", text, re.M)
     totals = re.findall(r"^Files=(\d+), Tests=([1-9]\d*),", text, re.M)
-    if (totals != [(str(len(tap)), "405")] or
+    # Count top-level assertions only. Pin the total independently of the
+    # candidate log, including the plans in 007_enclosing and 008_agents.
+    if (totals != [(str(len(tap)), "423")] or
             sorted(tap) != sorted(p.stem for p in (ROOT / "test/t").glob("*.pl"))):
         raise ValueError("missing or skipped TAP suites")
     return cases | {"tap/" + name for name in tap}
