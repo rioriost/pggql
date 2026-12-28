@@ -39,6 +39,7 @@
 #include "port/pg_bswap.h"
 #include "rewrite/rowsecurity.h"
 #include "tcop/dest.h"
+#include "tcop/utility.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -703,6 +704,44 @@ gql_set_rel_pathlist(PlannerInfo *root, RelOptInfo *rel,
 	}
 }
 
+/* §4.6.2 D6. Deferred constraint triggers run before the pre-commit
+ * callback. Explicit transaction end commands return from ProcessUtility
+ * before those triggers fire. Remember the command until the top-level
+ * transaction ends, including while a trigger handles a nested error. */
+static ProcessUtility_hook_type previous_utility_hook;
+static bool ending_transaction;
+
+static void
+gql_transaction_end(XactEvent event, void *arg)
+{
+	(void) arg;
+	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT || event == XACT_EVENT_PREPARE)
+		ending_transaction = false;
+}
+
+static void
+gql_process_utility(PlannedStmt *pstmt, const char *query, bool read_only_tree,
+					ProcessUtilityContext context, ParamListInfo params,
+					QueryEnvironment *env, DestReceiver *dest, QueryCompletion *completion)
+{
+	Node	   *stmt = pstmt->utilityStmt;
+	bool		ending = false;
+
+	if (context == PROCESS_UTILITY_TOPLEVEL && IsA(stmt, TransactionStmt) &&
+		IsTransactionBlock() && !IsAbortedTransactionBlockState())
+	{
+		TransactionStmtKind kind = ((TransactionStmt *) stmt)->kind;
+
+		ending = kind == TRANS_STMT_COMMIT || kind == TRANS_STMT_PREPARE;
+	}
+	if (previous_utility_hook)
+		previous_utility_hook(pstmt, query, read_only_tree, context, params, env, dest, completion);
+	else
+		standard_ProcessUtility(pstmt, query, read_only_tree, context, params, env, dest, completion);
+	if (ending)
+		ending_transaction = true;
+}
+
 void
 gql_init_query(void)
 {
@@ -769,6 +808,10 @@ gql_init_query(void)
 							   NULL, &home_graph_setting, "", PGC_SUSET,
 							   GUC_NOT_IN_SAMPLE | GUC_DISALLOW_IN_FILE,
 							   NULL, NULL, NULL);
+
+	RegisterXactCallback(gql_transaction_end, NULL);
+	previous_utility_hook = ProcessUtility_hook;
+	ProcessUtility_hook = gql_process_utility;
 }
 
 PG_FUNCTION_INFO_V1(pg_gql_check_path_states);
@@ -7226,6 +7269,10 @@ pg_gql_request(PG_FUNCTION_ARGS)
 	GqlRequestContext request = {0};
 	Datum		result;
 
+	if (ending_transaction)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TRANSACTION_STATE),
+				 errmsg("cannot start a GQL request during transaction termination")));
 	if (current_request != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),

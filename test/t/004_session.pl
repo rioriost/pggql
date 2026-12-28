@@ -9,6 +9,7 @@ use Test::More;
 
 my $node = PostgreSQL::Test::Cluster->new('session');
 $node->init;
+$node->append_conf('postgresql.conf', "max_prepared_transactions = 2\n");
 $node->start;
 $node->safe_psql('postgres', q{
     CREATE EXTENSION pg_gql;
@@ -901,6 +902,90 @@ is($node->safe_psql('postgres', q{
     ROLLBACK;
     SELECT 'evaluations checked';
 }), 'evaluations checked', 'each unit MIN, MAX and SUM evaluates each selected product once per binding');
+
+# §4.6.2 D6. Only the constraint triggers fired by an explicit end
+# command must reject a new request. Exercise both caught and uncaught
+# failures and verify the following transaction on the same connection.
+my ($end_rc, $end_out, $end_err) = $node->psql('postgres', q{
+CREATE SCHEMA d6_probe;
+SET search_path = d6_probe, pg_catalog;
+SET plpgsql.check_asserts = on;
+CREATE TABLE event_queue(label text, program text DEFAULT 'RETURN TRUE AS v', xid xid8 DEFAULT pg_current_xact_id());
+CREATE TABLE events(label text PRIMARY KEY, state text, same_xid boolean, result boolean);
+CREATE FUNCTION dispatch() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+    got boolean;
+    state text := '00000';
+BEGIN
+    BEGIN
+        SELECT v INTO STRICT got FROM gql.request(NEW.program) AS t(v boolean);
+    EXCEPTION WHEN SQLSTATE '25000' THEN
+        IF SQLERRM <> 'cannot start a GQL request during transaction termination' OR NEW.label='uncaught' THEN
+            RAISE;
+        END IF;
+        state := SQLSTATE;
+    END;
+    INSERT INTO events VALUES (NEW.label,state,pg_current_xact_id()=NEW.xid,got);
+    RETURN NEW;
+END $$;
+CREATE CONSTRAINT TRIGGER at_end AFTER INSERT ON event_queue DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION dispatch();
+
+BEGIN;
+SELECT gql.request('CREATE GRAPH before_end ANY');
+INSERT INTO event_queue(label) VALUES ('commit_1'),('commit_2');
+SELECT count(*) FROM events;
+COMMIT;
+SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+BEGIN;
+INSERT INTO event_queue(label) VALUES ('now');
+SET CONSTRAINTS ALL IMMEDIATE;
+INSERT INTO event_queue(label) VALUES ('immediate');
+SET CONSTRAINTS ALL DEFERRED;
+INSERT INTO event_queue(label) VALUES ('prepare');
+PREPARE TRANSACTION 'test_d6';
+SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+COMMIT PREPARED 'test_d6';
+BEGIN;
+SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+INSERT INTO event_queue(label) VALUES ('chain');
+COMMIT AND CHAIN;
+SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+INSERT INTO event_queue(label) VALUES ('abort');
+ROLLBACK;
+BEGIN;
+SAVEPOINT a;
+INSERT INTO event_queue(label) VALUES ('undone');
+ROLLBACK TO a;
+SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+INSERT INTO event_queue(label) VALUES ('release');
+RELEASE SAVEPOINT a;
+COMMIT;
+BEGIN;
+SELECT gql.request('CREATE GRAPH undone_by_end ANY');
+INSERT INTO event_queue(label) VALUES ('uncaught');
+\set ON_ERROR_STOP off
+COMMIT;
+\echo :SQLSTATE
+\set ON_ERROR_STOP on
+SELECT v, to_regnamespace('undone_by_end') IS NULL
+    FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+BEGIN;
+\set ON_ERROR_STOP off
+SELECT 1/0;
+\echo :SQLSTATE
+\set ON_ERROR_STOP on
+COMMIT;
+SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+SELECT label,state,same_xid,coalesce(result,false) FROM events ORDER BY label COLLATE "C";
+});
+my @end_events = grep { length } split /\n/, $end_out;
+is_deeply([$end_rc, @end_events],
+    [0, qw(0 t t t t t 25000 t|t 22012 t),
+     qw(chain|25000|t|f commit_1|25000|t|f commit_2|25000|t|f immediate|00000|t|t
+        now|00000|t|t prepare|25000|t|f release|25000|t|f)],
+    'explicit transaction termination blocks deferred requests and resets on the next transaction')
+    or diag($end_err);
 
 $node->stop;
 done_testing();
