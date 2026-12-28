@@ -2189,10 +2189,10 @@ class InventoryTests(unittest.TestCase):
             self.assertIn("query_iso_flags/published_null_comparisons", rules[key].tests.split(), key)
         self.assertEqual(rules["4.6.2:D6"].verdict, "partial")
         self.assertIn("tap/004_session", rules["4.6.2:D6"].tests.split())
-        for key in ("4.6.1:D1", "4.6.2:D5", "4.6.2:P1", "4.6.4:D1"):
+        for key in ("4.6.1:D1", "4.6.2:D5", "4.6.2:P1", "4.6.4:D1", "4.7.3:L1.4"):
             self.assertEqual(rules[key].verdict, "partial", key)
             self.assertIn("tap/007_enclosing", rules[key].tests.split(), key)
-        for key in ("4.6.1:D2", "4.6.1:D3", "4.6.1:D7", "8.3:GR2", "8.3:GR3"):
+        for key in ("4.6.1:D2", "4.6.1:D3", "4.6.1:D7", "8.3:GR2", "8.3:GR3", "12.4:GR2"):
             self.assertEqual(rules[key].verdict, "pass", key)
             self.assertIn("tap/007_enclosing", rules[key].tests.split(), key)
         for key in ("4.6.2:D5", "4.7.3:L1.7", "4.7.3:L1.9", "8.4:GR1",

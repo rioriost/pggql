@@ -500,6 +500,15 @@ check_graph_creation_helper_acl(void)
 }
 
 static void
+check_graph_drop_helper_acl(void)
+{
+	Oid			args[] = {TEXTOID, BOOLOID, BOOLOID};
+
+	check_catalog_helper_acl("_check_graph", 2, args);
+	check_catalog_helper_acl("_graph_storage_version", 3, args);
+}
+
+static void
 report_existing_graph(const char *name, int sqlstate, bool request)
 {
 	ereport(ERROR,
@@ -2014,7 +2023,7 @@ annotate_catalog_request_names(List *statements, bool check_graph_state)
 	HTAB	   *names = hash_create("GQL request catalog names", list_length(statements),
 									 &ctl, HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
 	ListCell   *cell;
-	bool		creates_graph = false;
+	bool		creates_open_graph = false;
 	bool		drops_graph = false;
 
 	foreach(cell, statements)
@@ -2089,22 +2098,18 @@ annotate_catalog_request_names(List *statements, bool check_graph_state)
 					drops_graph = true;
 				}
 			}
-			creates_graph = true;
+			creates_open_graph |= ddl->kind == GQL_CREATE_OPEN_GRAPH;
 			state->graph_exists = true;
 		}
 		state->graph_schema = InvalidOid;
 	}
-	if (check_graph_state && !XactReadOnly)
+	/* §4.7.3 step 4(d) precedes even the read-only error in §12.1 GR 1. */
+	if (check_graph_state)
 	{
-		if (creates_graph)
+		if (creates_open_graph)
 			check_graph_creation_helper_acl();
 		if (drops_graph)
-		{
-			Oid			args[] = {TEXTOID, BOOLOID, BOOLOID};
-
-			check_catalog_helper_acl("_check_graph", 2, args);
-			check_catalog_helper_acl("_graph_storage_version", 3, args);
-		}
+			check_graph_drop_helper_acl();
 	}
 	return check_graph_state && !XactReadOnly ? names : NULL;
 }
@@ -2668,7 +2673,14 @@ execute_graph_ddl(const GqlGraphDdl *ddl, bool request)
 			definition = load_graph_declaration(ddl->like_graph, &source, false);
 
 		if (request)
+		{
+			/* A missing EXECUTE privilege is a determination error, including
+			 * for the implicit DROP in §12.4 GR 2. Keep failures inside the
+			 * actual DROP (e.g. an event trigger) on the execution path. */
+			if (OidIsValid(graph_to_drop))
+				check_graph_drop_helper_acl();
 			gql_begin_procedure_execution();
+		}
 		if (OidIsValid(graph_to_drop) &&
 			drop_graph_storage(graph, graph_to_drop, argtype, name, request) &&
 			ddl->kind != GQL_DROP_GRAPH)

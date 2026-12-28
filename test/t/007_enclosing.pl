@@ -7,7 +7,7 @@ use warnings;
 
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
-use Test::More tests => 48;
+use Test::More tests => 66;
 
 my $node = PostgreSQL::Test::Cluster->new('enclosing');
 $node->init;
@@ -192,4 +192,108 @@ for my $level ('READ UNCOMMITTED', 'READ COMMITTED', 'REPEATABLE READ', 'SERIALI
         }
     }
 }
+
+# §§4.7.3 and 4.6.2. The host catches 42501 in both cases. A missing
+# privilege on a storage helper prevents the procedure from starting,
+# while an event trigger can reject a DROP already in progress.
+my $original = $node->safe_psql('postgres', q{
+    CREATE ROLE drop_owner;
+    GRANT USAGE ON SCHEMA gql TO drop_owner;
+    GRANT CREATE ON DATABASE postgres TO drop_owner;
+    SET ROLE drop_owner;
+    SELECT gql.request('CREATE GRAPH drop_target ANY');
+    RESET ROLE;
+    SELECT 'drop_target._graph'::regclass::oid;
+    CREATE FUNCTION deny_drop() RETURNS event_trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        RAISE insufficient_privilege USING MESSAGE = 'drop in progress';
+    END $$;
+    CREATE EVENT TRIGGER deny_drop ON ddl_command_start
+        WHEN TAG IN ('DROP TABLE') EXECUTE FUNCTION deny_drop();
+    CREATE FUNCTION try_drop(src text) RETURNS text LANGUAGE plpgsql AS $$
+    BEGIN
+        PERFORM gql.request(src);
+        RAISE EXCEPTION 'unexpected success for %', src;
+    EXCEPTION
+        WHEN insufficient_privilege THEN RETURN SQLSTATE || ' ' || SQLERRM;
+        WHEN SQLSTATE '25G03' THEN RETURN SQLSTATE;
+    END $$;
+});
+for my $helper ('_check_graph(text,boolean)', '_graph_storage_version(text,boolean,boolean)', '')
+{
+    my ($func) = split /\(/, $helper;
+    my $revoke = $helper ? "REVOKE EXECUTE ON FUNCTION gql.$helper FROM PUBLIC;" : '';
+    my $restore = $helper ? "GRANT EXECUTE ON FUNCTION gql.$helper TO PUBLIC;" : '';
+    my $message = $helper ? "permission denied for function $func" : 'drop in progress';
+    my $state = $helper ? '00000' : '40000';
+    my $visible = $helper ? 't|t|t' : 'f|f|t';
+    if ($helper)
+    {
+        is($node->safe_psql('postgres', qq{
+            BEGIN;
+            $revoke
+            SET LOCAL ROLE drop_owner;
+            SELECT gql.request('DROP GRAPH IF EXISTS drop_absent');
+            SELECT gql.request('CREATE OR REPLACE GRAPH drop_absent ANY');
+            SELECT to_regclass('drop_absent._graph') IS NOT NULL;
+            ROLLBACK;
+        }), 't', "missing optional target needs no $func");
+    }
+    for my $src ('DROP GRAPH drop_target', 'DROP GRAPH IF EXISTS drop_target',
+                 'CREATE OR REPLACE GRAPH drop_target ANY',
+                 'DROP GRAPH drop_target CREATE GRAPH drop_target ANY')
+    {
+        subtest "$message / $src" => sub {
+            plan tests => 2;
+            my $marker = 'prior_' . ++$id;
+            my ($rc, $out, $err) = $node->psql('postgres', qq{
+                \\set ON_ERROR_STOP on
+                BEGIN;
+                INSERT INTO host_log VALUES ('$marker');
+                SELECT gql.request('CREATE GRAPH $marker ANY');
+                $revoke
+                SET LOCAL ROLE drop_owner;
+                SELECT try_drop('$src');
+                RESET ROLE;
+                $restore
+                \\set ON_ERROR_STOP off
+                COMMIT;
+                \\echo :SQLSTATE
+            });
+            is_deeply([$rc, $out], [0, "42501 $message\n$state"], 'caught diagnostic and commit')
+                or diag $err;
+            is($node->safe_psql('postgres', qq{
+                SELECT EXISTS (SELECT FROM host_log WHERE id = '$marker'),
+                       to_regclass('$marker._graph') IS NOT NULL,
+                       'drop_target._graph'::regclass::oid = $original;
+            }), $visible, 'prior SQL and GQL writes and original target identity');
+        };
+    }
+}
+for my $helper ('_check_graph(text,boolean)', '_graph_storage_version(text,boolean,boolean)',
+                'create_graph(text)')
+{
+    my ($func) = split /\(/, $helper;
+    my $statement = $func eq 'create_graph' ? 'CREATE GRAPH drop_absent ANY' : 'DROP GRAPH drop_target';
+    my $denied = "42501 permission denied for function $func";
+    is($node->safe_psql('postgres', qq{
+        REVOKE EXECUTE ON FUNCTION gql.$helper FROM PUBLIC;
+        BEGIN READ ONLY;
+        SET LOCAL ROLE drop_owner;
+        SELECT try_drop('$statement');
+        SELECT try_drop('CREATE OR REPLACE GRAPH drop_target ANY');
+        ROLLBACK;
+        GRANT EXECUTE ON FUNCTION gql.$helper TO PUBLIC;
+        BEGIN READ ONLY;
+        SET LOCAL ROLE drop_owner;
+        SELECT try_drop('$statement');
+        ROLLBACK;
+    }), "$denied\n$denied\n25G03", "check $func before read-only execution");
+}
+is($node->safe_psql('postgres', q{
+    DROP EVENT TRIGGER deny_drop;
+    SET ROLE drop_owner;
+    SELECT gql.request('DROP GRAPH drop_target');
+    SELECT to_regnamespace('drop_target') IS NULL;
+}), 't', 'owner can drop the same target after restoring privileges and removing the trigger');
 $node->stop;
