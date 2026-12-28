@@ -758,6 +758,17 @@ gql_coalesce_type(List *types, int *prefix, GqlValueType **target)
 		return *target;
 	}
 	parts = list_copy_head(types, *prefix);
+	/* Each static argument before the suffix is a singleton partition
+	 * of its own CASE. Match the nested combination for bounded exact
+	 * operands without repeatedly rebuilding the entire union. */
+	for (int i = 0; i < *prefix; i++)
+	{
+		const GqlValueType *t = list_nth(parts, i);
+
+		if (t->family == GQL_TYPED_DEC && t->bounds.kind != GQL_BOUND_NONE)
+			lfirst(list_nth_cell(parts, i)) =
+				gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, t->scale, t->nullable);
+	}
 	if (*prefix < count)
 	{
 		*target = gql_combine_types(list_copy_tail(types, *prefix), GQL_COMBINE_CLOSED);

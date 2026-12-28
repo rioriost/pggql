@@ -2437,13 +2437,152 @@ check_combination_input(void)
 	VERIFY(!duplicate->nullable);
 }
 
-/* §22.20 SR 5. Compare every pair of nonempty subsets of a profile
- * vocabulary, in both nullability variants. Positions 1..4 are the
- * ordered numeric alternatives. All other material classes in each
- * set have a single representative. Compute directions from positions
- * independently of the comparator. SR 5 s iv requires union-first when
- * only BEFORE holds. The reverse under AFTER alone is our IW021 choice.
- * For two unions SR 5 t constrains both orientations. */
+/* §18.9 SR 89 j and §22.20 SR 6. Check the actual leaves rather
+ * than comparing with another instance of the same constructor.
+ * Union precedence compares material variants of the children. */
+static void
+check_property_leaves(const GqlValueType *type, bool nullable)
+{
+	static const uint32 families[] = {
+		GQL_TYPED_BOOL, GQL_TYPED_DEC, GQL_TYPED_FLOAT, GQL_TYPED_STRING
+	};
+
+	VERIFY(type && type->family == GQL_TYPED_ANY && !type->open && type->nullable == nullable);
+	VERIFY(list_length(type->members) == lengthof(families));
+	for (int i = 0; i < lengthof(families); i++)
+	{
+		const GqlValueType *leaf = list_nth(type->members, i);
+
+		VERIFY(leaf->family == families[i] && leaf->nullable == nullable);
+		VERIFY(!leaf->open && !leaf->members);
+		if (i == 1 || i == 2)
+		{
+			GqlNumericDescriptor d;
+
+			VERIFY(gql_numeric_descriptor(leaf, &d));
+			VERIFY(d.radix == (i == 1 ? 10 : 2) && d.precision == (i == 1 ? 147455 : 52));
+			VERIFY(d.scale == (i == 1 ? 16383 : 10));
+		}
+		else
+		{
+			GqlSimpleDescriptor d;
+
+			VERIFY(gql_simple_descriptor(leaf, &d));
+			VERIFY(d.minimum == (i == 0 ? -1 : 0) && d.maximum == (i == 0 ? -1 : 131072));
+		}
+	}
+}
+
+/* §22.20 SR 6. Identify each expected entry by the addresses of two
+ * independent constructors, without asking the comparator for equality.
+ * Include both nullabilities. Test both the static sort and the ranking
+ * path for the IV011 union. The mixed sequence exercises IW021 as well. */
+static void
+check_returned_order(GqlValueType **types, GqlValueType **aliases, int count,
+					 unsigned mask)
+{
+	List	   *input = NIL;
+	List	   *snapshot;
+	List	   *ordered;
+	List	   *again;
+	int			pos = 0;
+
+	for (int i = count - 1; i >= 0; i--)
+		if (mask & (1u << i))
+		{
+			VERIFY(types[i] != aliases[i]);
+			input = lappend(input, types[i]);
+			input = lappend(input, aliases[i]);
+		}
+	snapshot = list_copy(input);
+	ordered = gql_order_types(input);
+	again = gql_order_types(ordered);
+	VERIFY(list_length(snapshot) == list_length(input));
+	for (int i = 0; i < list_length(input); i++)
+		VERIFY(list_nth(input, i) == list_nth(snapshot, i));
+	for (int i = 0; i < count; i++)
+		if (mask & (1u << i))
+		{
+			GqlValueType *item;
+
+			VERIFY(pos < list_length(ordered) && pos < list_length(again));
+			item = list_nth(ordered, pos);
+			VERIFY(item == types[i] || item == aliases[i]);
+			VERIFY(item->nullable == (i % 2));
+			VERIFY(list_nth(again, pos) == item);
+			pos++;
+		}
+	VERIFY(pos == list_length(ordered) && pos == list_length(again));
+	list_free(snapshot);
+	list_free(input);
+	list_free(ordered);
+	list_free(again);
+}
+
+static void
+check_property_subsets(void)
+{
+	enum {count = 12};
+	GqlValueType *types[count];
+	GqlValueType *aliases[count];
+
+	for (int n = 0; n <= 1; n++)
+	{
+		types[n] = gql_value_type(GQL_TYPED_BOOL, n);
+		types[2 + n] = gql_numeric_type(INT4OID, (GqlTypeBounds) {0}, 0, n);
+		types[4 + n] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, GQL_MAX_EXACT_SCALE, n);
+		types[6 + n] = gql_type_variant(gql_scalar_property_type(), n);
+		types[8 + n] = gql_value_type(GQL_TYPED_FLOAT, n);
+		types[10 + n] = gql_value_type(GQL_TYPED_STRING, n);
+		aliases[n] = parsed_scalar_field("BOOLEAN", n);
+		aliases[2 + n] = parsed_scalar_field("INT", n);
+		aliases[4 + n] = parsed_scalar_field("DECIMAL(147455,16383)", n);
+		aliases[8 + n] = parsed_scalar_field("FLOAT", n);
+		aliases[10 + n] = parsed_scalar_field("STRING(0,131072)", n);
+		aliases[6 + n] = gql_union_type(list_make4(aliases[10 + n], aliases[8 + n],
+												  aliases[4 + n], aliases[n]));
+	}
+	for (unsigned mask = 0; mask < (1u << count); mask++)
+		check_returned_order(types, aliases, count, mask);
+}
+
+/* Generated general decimals can have wider scales than stored values.
+ * Straddle the end of the 32-bit precision range and the last finite
+ * precision. No value with such a scale is materialized here. */
+static void
+check_generated_numeric_order(void)
+{
+	static const int64 scales[] = {
+		0, 2, 16383, 16384, PG_INT32_MAX - 131072, PG_INT32_MAX - 131071,
+		PG_INT32_MAX - 131070, PG_INT64_MAX - 131073, PG_INT64_MAX - 131072
+	};
+	enum {count = 2 * (lengthof(scales) + 3)};
+	GqlValueType *types[count];
+	GqlValueType *aliases[count];
+
+	for (int n = 0; n <= 1; n++)
+	{
+		types[n] = gql_numeric_type(INT4OID, (GqlTypeBounds) {0}, 0, n);
+		types[2 + n] = gql_numeric_type(INT8OID, (GqlTypeBounds) {0}, 0, n);
+		types[count - 2 + n] = gql_value_type(GQL_TYPED_FLOAT, n);
+		aliases[n] = parsed_scalar_field("INT", n);
+		aliases[2 + n] = parsed_scalar_field("INT64", n);
+		aliases[count - 2 + n] = parsed_scalar_field("FLOAT", n);
+		for (size_t i = 0; i < lengthof(scales); i++)
+		{
+			int			pos = 4 + 2 * i + n;
+			GqlNumericDescriptor d;
+
+			types[pos] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scales[i], n);
+			aliases[pos] = gql_numeric_type(NUMERICOID, (GqlTypeBounds) {0}, scales[i], n);
+			VERIFY(gql_numeric_descriptor(types[pos], &d));
+			VERIFY(d.precision == scales[i] + 131072 && d.scale == scales[i]);
+		}
+	}
+	for (int i = 0; i < count; i++)
+		check_returned_order(types, aliases, count, ~0u << i);
+}
+
 /* §24.2 item 3 with one material default descriptor for each base.
  * Test only this subset, including the canonical-only production path. */
 static void
@@ -2562,6 +2701,13 @@ pg_gql_test_exact_order(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(true);
 }
 
+/* §22.20 SR 5. Compare every pair of nonempty subsets of a profile
+ * vocabulary, in both nullability variants. Positions 1..4 are the
+ * ordered numeric alternatives. All other material classes in each
+ * set have a single representative. Compute directions from positions
+ * independently of the comparator. SR 5 s iv requires union-first when
+ * only BEFORE holds. The reverse under AFTER alone is our IW021 choice.
+ * For two unions SR 5 t constrains both orientations. */
 PG_FUNCTION_INFO_V1(pg_gql_test_precedence);
 
 Datum
@@ -2604,6 +2750,8 @@ pg_gql_test_precedence(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(false);
 	}
 	check_minimum_material_order(atoms);
+	check_property_subsets();
+	check_generated_numeric_order();
 	VERIFY(linitial(gql_order_types(list_make1(any))) == any);
 	VERIFY(gql_order_types(NIL) == NIL);
 	for (int mask = sets - 1; mask; mask--)
@@ -3201,6 +3349,8 @@ pg_gql_test_type_bases(PG_FUNCTION_ARGS pg_attribute_unused())
 					continue;
 				last = 6 - i - j - k;
 				u = gql_union_type(list_make4(components[i], components[j], components[k], components[last]));
+				check_property_leaves(u, true);
+				check_property_leaves(gql_type_variant(u, false), false);
 				VERIFY(!gql_type_precedence(property, u));
 			}
 	VERIFY(!gql_type_precedence(property, gql_scalar_property_type()));
@@ -3241,6 +3391,8 @@ pg_gql_test_coalesce_types(PG_FUNCTION_ARGS pg_attribute_unused())
 		gql_value_type(GQL_TYPED_STRING, true),
 		gql_value_type(GQL_TYPED_BOOL, true),
 		gql_value_type(GQL_TYPED_STRING, false),
+		gql_numeric_type(INT4OID, (GqlTypeBounds) {0}, 0, false),
+		gql_numeric_type(INT8OID, (GqlTypeBounds) {0}, 0, true),
 		gql_scalar_property_type()
 	};
 
@@ -4654,9 +4806,7 @@ pg_gql_test_property_result_heading(PG_FUNCTION_ARGS)
 	query = fixed_result_query(text_to_cstring(PG_GETARG_TEXT_PP(0)),
 							   text_to_cstring(PG_GETARG_TEXT_PP(1)));
 	field = gql_closed_field_type(query->sites->composite.result->element, "v");
-	VERIFY(field && field->family == GQL_TYPED_ANY && field->nullable);
-	VERIFY(!field->open && list_length(field->members) == 4);
-	VERIFY(gql_type_precedence(field, gql_scalar_property_type()) == 0);
+	check_property_leaves(field, true);
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
@@ -5082,7 +5232,10 @@ check_choice_arithmetic_sites(void)
 		{"CASE n.b WHEN TRUE THEN n.i/2 ELSE n.j/4 END", GQL_EXACT_QUOTIENT_SCALE},
 		{"COALESCE(n.i/2,n.j/4)", GQL_EXACT_QUOTIENT_SCALE},
 		{"CASE WHEN n.b THEN n.i+1 ELSE n.j+2 END", GQL_MAX_EXACT_SCALE},
-		{"COALESCE(n.i*2,n.j*4)", GQL_MAX_EXACT_SCALE}
+		{"COALESCE(n.i*2,n.j*4)", GQL_MAX_EXACT_SCALE},
+		{"CASE WHEN n.b THEN n.i+0 ELSE CHAR_LENGTH('a') END", GQL_MAX_EXACT_SCALE},
+		{"CASE WHEN n.b THEN CAST(n.i AS INT) ELSE n.j+0 END", GQL_MAX_EXACT_SCALE},
+		{"COALESCE(n.i+0,CAST(NULL AS INT64))", GQL_MAX_EXACT_SCALE}
 	};
 	static const struct
 	{
@@ -6232,13 +6385,7 @@ check_implicit_property_order(void)
 	const GqlValueType *scalar = checked_result_field(q, "p", GQL_TYPED_ANY, true, -1);
 	const GqlValueType *numeric = checked_result_field(q, "x", GQL_TYPED_ANY, true, -1);
 
-	VERIFY(!scalar->open && list_length(scalar->members) == lengthof(families));
-	for (int i = 0; i < lengthof(families); i++)
-	{
-		const GqlValueType *leaf = list_nth(scalar->members, i);
-
-		VERIFY(leaf->family == families[i] && leaf->nullable);
-	}
+	check_property_leaves(scalar, true);
 	VERIFY(!numeric->open && list_length(numeric->members) == 2);
 	for (int i = 0; i < list_length(numeric->members); i++)
 	{

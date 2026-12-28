@@ -19979,19 +19979,39 @@ compile_boolean_conditional_arm(GqlBooleanProgram *program, const GqlScalarExpr 
 	}
 }
 
+/* §§20.7 GR 2, 22.18 SR 6 and 22.19 SR 4 d. Even a singleton
+ * static integer partition combines at general exact precision. An
+ * earlier COALESCE arm can have its own such partition, independent
+ * of the suffix. Do not reinterpret an open property as a static arm. */
+static Oid
+choice_integer_type(const GqlScalarExpr *arm)
+{
+	Oid			type;
+
+	if (!arm || !arm->request_semantics || scalar_is_open_value(arm))
+		return InvalidOid;
+	type = scalar_natural_type(arm);
+	return type == INT4OID || type == INT8OID ? type : InvalidOid;
+}
+
 /* Convert only the reached static member of the numeric partition.
  * An earlier COALESCE argument may precede the static suffix. */
 static void
-compile_choice_conversion(StringInfo code, const GqlScalarExpr *arm, const GqlValueType *target)
+compile_choice_conversion(StringInfo code, const GqlScalarExpr *arm, const GqlValueType *target, bool open)
 {
-	if (!target || !supported_numeric_type(scalar_natural_type(arm)))
+	if (!open || !arm || !supported_numeric_type(scalar_natural_type(arm)))
 		return;
-	if (target->family == GQL_TYPED_FLOAT)
+	if (target && target->family == GQL_TYPED_FLOAT)
 		pq_sendbyte(code, GQL_BOOL_INPUT_FLOAT_RESULT);
-	else if (target->family == GQL_TYPED_DEC && can_pad_exact_scale(target->scale))
+	else if (target && target->family == GQL_TYPED_DEC && can_pad_exact_scale(target->scale))
 	{
 		pq_sendbyte(code, GQL_BOOL_INPUT_EXACT_RESULT);
 		pq_sendint32(code, (int) target->scale);
+	}
+	else if (choice_integer_type(arm) == INT4OID)
+	{
+		pq_sendbyte(code, GQL_BOOL_INPUT_EXACT_RESULT);
+		pq_sendint32(code, 0);
 	}
 }
 
@@ -20023,16 +20043,15 @@ compile_boolean_conditional(GqlBooleanProgram *program, const GqlScalarExpr *exp
 
 			pq_sendint32(code, 0);
 			compile_boolean_scalar_predicate(program, expr->left, selector);
-			compile_choice_conversion(code, expr->right, target);
+			compile_choice_conversion(code, expr->right, target, open);
 			compile_boolean_conditional_arm(program, expr->right, framed_string, open);
 			finish_boolean_span(code, arm);
 		}
 		else
 		{
+			compile_choice_conversion(code, expr->left, dynamic ? NULL : target, open);
 			if (dynamic)
 				dynamic--;
-			else
-				compile_choice_conversion(code, expr->left, target);
 			compile_boolean_conditional_arm(program, expr->left, framed_string, open);
 		}
 		more = expr != last && expr->continues_conditional;
@@ -20044,8 +20063,7 @@ compile_boolean_conditional(GqlBooleanProgram *program, const GqlScalarExpr *exp
 			pq_sendint32(code, 0);	/* The final arm is unconditional. */
 		if (expr != NULL)
 		{
-			if (!dynamic)
-				compile_choice_conversion(code, expr, target);
+			compile_choice_conversion(code, expr, dynamic ? NULL : target, open);
 			compile_boolean_conditional_arm(program, expr, framed_string, open);
 		}
 		else
@@ -20155,13 +20173,17 @@ resolved_arithmetic_result(const GqlScalarExpr *expr)
 		else if (expr->kind == GQL_SCALAR_CASE || expr->kind == GQL_SCALAR_COALESCE)
 		{
 			bool		searched = expr->kind == GQL_SCALAR_CASE;
+			const GqlScalarExpr *arm = searched ? expr->right : expr->left;
 
 			/* §20.7 SR 5. Examine result types without evaluating arms.
 			 * A single open alternative can require a fresh selection.
 			 * Walk the tail iteratively even for very long WHEN lists. */
-			if (!resolved_arithmetic_result(searched ? expr->right : expr->left))
+			if (!OidIsValid(choice_integer_type(arm)) && !resolved_arithmetic_result(arm))
 				return false;
-			expr = searched ? expr->otherwise : expr->right;
+			arm = searched ? expr->otherwise : expr->right;
+			if (!expr->continues_conditional && OidIsValid(choice_integer_type(arm)))
+				return true;
+			expr = arm;
 		}
 		else if (expr->kind == GQL_SCALAR_FIELD)
 		{
@@ -38708,6 +38730,22 @@ emit_union_float_result(StringInfo sql, const GqlScalarExpr *expr,
 		emit_open_conditional_result(sql, expr, source, conditional, type);
 }
 
+/* INT64 already uses an exact frame. At scale zero INT32 still
+ * needs widening, without rounding or changing a dynamic arm. */
+static void
+emit_choice_frame(StringInfo sql, const GqlScalarExpr *expr,
+				  const GqlScalarSource *source, bool conditional, Oid type)
+{
+	if (choice_integer_type(expr) == INT4OID)
+	{
+		appendStringInfoString(sql, "gql._pack_exact_scalar(");
+		emit_scalar_cast(sql, expr, source, conditional, NUMERICOID);
+		appendStringInfoChar(sql, ')');
+	}
+	else
+		emit_open_conditional_result(sql, expr, source, conditional, type);
+}
+
 /* §22.19. A heterogeneous conditional still has a common exact
  * scale for its static numeric arms. Do not pad nested dynamic arms. */
 static void
@@ -38945,6 +38983,9 @@ emit_scalar_conditional_body(StringInfo sql, const GqlScalarExpr *expr,
 			emit_result = emit_union_exact_result;
 		}
 	}
+	if (emit_result == emit_open_conditional_result && expr->request_semantics &&
+		(expr->kind == GQL_SCALAR_CASE || expr->kind == GQL_SCALAR_COALESCE))
+		emit_result = emit_choice_frame;
 	if (jsonb && expr->union_result && expr->declared_type)
 	{
 		selected = source ? *source : (GqlScalarSource) {0};
@@ -39025,7 +39066,7 @@ emit_scalar_conditional_body(StringInfo sql, const GqlScalarExpr *expr,
 					if (type == JSONBOID)
 						emit_scalar_cast(sql, value, source, true, type);
 					else
-						emit_open_conditional_result(sql, value, source, true, type);
+						emit_choice_frame(sql, value, source, true, type);
 				}
 				else
 				{

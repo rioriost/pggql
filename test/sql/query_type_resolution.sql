@@ -4163,6 +4163,78 @@ BEGIN
     END LOOP;
 END $choice_candidates$;
 
+-- §§4.14.4.2–3, 20.7 GR 2, 22.18 SR 6 and 22.19 SR 4 d.
+-- A single static integer beside a dynamic arithmetic result is
+-- combined at general exact precision, even at scale zero.
+DO $integer_choice_domains$
+DECLARE
+    args gql.parameter[];
+    item record;
+    op text;
+    lhs text;
+    q text;
+    value numeric;
+    via boolean;
+    style integer;
+    state text;
+    detail text;
+    expected numeric;
+BEGIN
+    SELECT ARRAY[ROW('r',gql.pack_node_reference('type_resolution',id))::gql.parameter]
+    INTO STRICT args FROM type_resolution.nodes WHERE 'Numbers'=ANY(labels);
+    FOR item IN SELECT * FROM (VALUES
+        ('CASE WHEN n.b THEN n.x+0 ELSE CHAR_LENGTH("a") END',-2147483648,0,false,true),
+        ('CASE WHEN n.b THEN n.d*4 ELSE CHAR_LENGTH("a") END',29,3,false,true),
+        ('CASE WHEN n.b THEN n.x+0 ELSE 1 END',-2147483648,0,false,true),
+        ('CASE n.b WHEN TRUE THEN n.x+0 ELSE CAST(1 AS INT) END',-2147483648,0,false,false),
+        ('CASE WHEN n.b THEN CAST(n.x AS INT) ELSE n.x+0 END',-2147483648,0,false,false),
+        ('CASE WHEN n.b THEN CAST(n.x AS INT64) ELSE n.x+0 END',-2147483648,0,false,false),
+        ('CASE WHEN n.b THEN n.x+0 ELSE CAST(n.d AS INT) END',-2147483648,0,false,false),
+        ('CASE WHEN n.b THEN n.y+0 ELSE CAST(NULL AS INT64) END',-9223372036854775808,0,false,false),
+        ('COALESCE(n.x+0,CAST(NULL AS INT64))',-2147483648,0,false,false),
+        ('COALESCE(CAST(n.x AS INT),n.x+0)',-2147483648,0,false,false),
+        ('COALESCE(n.m+0,n.x+0,CHAR_LENGTH("a"))',-2147483648,0,false,true),
+        ('COALESCE(n.m+0,CAST(n.x AS INT),n.x+0)',-2147483648,0,false,false),
+        ('COALESCE(n.m+0,n.m+0,CAST(n.x AS INT))',-2147483648,0,false,false),
+        ('COALESCE(n.m,n.x+0,CHAR_LENGTH("a"))',-2147483648,0,true,true),
+        ('CASE WHEN n.b THEN n.x+0 ELSE n.x END',-2147483648,0,true,true),
+        ('CASE WHEN n.b THEN +n.x ELSE CAST(1 AS INT) END',-2147483648,0,true,false)
+    ) t(term,x,places,narrow,unflagged) LOOP
+        FOREACH op IN ARRAY ARRAY['-(%)','ABS(%)','(%)*1'] LOOP
+            expected := CASE WHEN op='-(%)' THEN -item.x::numeric WHEN op='ABS(%)' THEN abs(item.x::numeric) ELSE item.x END;
+            state := CASE WHEN item.narrow AND op<>'(%)*1' THEN '22003' END;
+            FOR style IN 0..4 LOOP
+                lhs := CASE style
+                    WHEN 1 THEN replace(item.term,'n.','$r.')
+                    WHEN 2 THEN 'MIN('||item.term||')'
+                    WHEN 3 THEN 'MAX('||item.term||')'
+                    WHEN 4 THEN 'CASE '||repeat('WHEN FALSE THEN 0 ',520)||'WHEN TRUE THEN '||item.term||' ELSE 1 END'
+                    ELSE item.term END;
+                FOREACH via IN ARRAY ARRAY[false,true] LOOP
+                    CONTINUE WHEN style IN (2,3) AND NOT via;
+                    q := CASE WHEN style=1 THEN '' ELSE 'MATCH (n:Numbers) ' END||'RETURN '||
+                         CASE WHEN via THEN lhs||' AS a NEXT RETURN '||replace(op,'%','a')
+                              ELSE replace(op,'%',lhs) END||' AS v';
+                    IF style=1 AND NOT via AND item.unflagged AND op<>'ABS(%)' THEN
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q,'type_resolution')),q;
+                    END IF;
+                    BEGIN
+                        SELECT (gql.unpack_numeric_scalar(v)).exact INTO STRICT value
+                        FROM gql.request(q,args) t(v gql.property_scalar);
+                        ASSERT state IS NULL AND value=expected AND scale(value)=item.places,
+                            item.term||' '||style||' '||op||' '||via||' got '||coalesce(value::text,'NULL');
+                    EXCEPTION WHEN numeric_value_out_of_range THEN
+                        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                        ASSERT state='22003' AND detail='Status: error: data exception - numeric value out of range',
+                            item.term||' '||style||' '||op||' '||via;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $integer_choice_domains$;
+
 -- §4.14.4.2. Raw GG01 leaves in the minimum RETURN DISTINCT, plus
 -- controls for GQ20, GQ15 and GQ03. Reaching a selected negative
 -- minimum distinguishes early selection from general exact arithmetic.
