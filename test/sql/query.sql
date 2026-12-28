@@ -1282,13 +1282,21 @@ DECLARE
     state text;
     detail text;
 BEGIN
+    -- §20.7 SR 1(b). The implicit comparison with UNKNOWN
+    -- returns Unknown. The explicit comparison below still needs GA04.
+    source := 'RETURN NULLIF(UNKNOWN, 1) IS NULL AS hit';
+    ASSERT (SELECT hit FROM gql.request(source) AS t(hit boolean)), source;
+    BEGIN
+        PERFORM FROM gql.query(NULL, source) AS t(hit boolean);
+        RAISE EXCEPTION 'a direct query accepted incompatible NULLIF operands';
+    EXCEPTION WHEN datatype_mismatch THEN NULL;
+    END;
     FOR source IN VALUES ('RETURN NOT 1 AS hit'),
                          ('RETURN CHAR_LENGTH(1) > 0 AS hit'),
                          ($gql$RETURN LEFT('text', FALSE) = 't' AS hit$gql$),
                          ('RETURN CASE WHEN FALSE THEN 1 + FALSE ELSE 0 END = 0 AS hit'),
                          ('RETURN EXISTS { RETURN 1 + FALSE AS invalid } AS hit'),
                          ('RETURN UNKNOWN = 1 AS hit'),
-                         ('RETURN NULLIF(UNKNOWN, 1) IS NULL AS hit'),
                          ($gql$RETURN (CASE 1 WHEN 's' THEN FALSE END) IS NOT NULL AS hit$gql$),
                          ('RETURN SUM(TRUE) = 0 AS hit'),
                          ($gql$RETURN CASE WHEN FALSE THEN AVG('str') ELSE 0 END = 0 AS hit$gql$),
