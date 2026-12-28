@@ -11968,6 +11968,165 @@ BEGIN
 END $aggregate_inheritance$;
 DROP FUNCTION pg_temp.check_aggregate_inheritance();
 
+-- §§4.8.1 and 20.7. Each retained CASE has an ordered RETURN input
+-- and an amended sort key. Check the public result against the searched
+-- form, including a skipped arm that changes the declaration.
+BEGIN;
+CREATE FUNCTION pg_temp.check_case_inheritance() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_case_inheritance' LANGUAGE C;
+DO $case_inheritance$
+DECLARE
+    src record;
+    item record;
+    term text;
+    q text;
+    n int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:CaseRow)');
+    ASSERT pg_temp.check_case_inheritance();
+    FOR src IN SELECT * FROM (VALUES
+        ('MATCH (:CaseRow)',1,ARRAY[]::text[]),
+        ('MATCH (:CaseAbsent)',0,ARRAY[]::text[]),
+        ('MATCH (n:CaseRow)',1,ARRAY['GA04']),
+        ('MATCH (n:CaseAbsent)',0,ARRAY['GA04'])
+    ) AS t(root,rows,flags) LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('CASE TRUE WHEN FALSE,TRUE THEN 1 WHEN TRUE THEN 2 ELSE 1/2 END',
+             'CASE WHEN TRUE=FALSE OR TRUE=TRUE THEN 1 WHEN TRUE=TRUE THEN 2 ELSE 1/2 END',1,1000),
+            ('CASE WHEN FALSE THEN 1 WHEN TRUE THEN 2 ELSE 1/2 END',
+             'CASE WHEN 1=2 THEN 1 WHEN 1=1 THEN 2 ELSE 1/2 END',2,1000),
+            ('CASE FALSE WHEN TRUE THEN 2 WHEN FALSE THEN 1 ELSE 1/2 END',
+             'CASE WHEN FALSE=TRUE THEN 2 WHEN FALSE=FALSE THEN 1 ELSE 1/2 END',1,1000),
+            ('COALESCE(NULLIF(1,1),2,1/2)',
+             'CASE WHEN NOT NULLIF(1,1) IS NULL THEN NULLIF(1,1) ELSE CASE WHEN NOT 2 IS NULL THEN 2 ELSE 1/2 END END',2,1000),
+            ('COALESCE(1,2,1/0)','CASE WHEN TRUE THEN 1 ELSE 1/0 END',1,1000),
+            ('NULLIF(1,2)','CASE WHEN 1=2 THEN NULL ELSE 1 END',1,0),
+            ('NULLIF(1,1)','CASE WHEN 1=1 THEN NULL ELSE 1 END',NULL,0),
+            ('COALESCE(1,2)','CASE WHEN NOT 1 IS NULL THEN 1 ELSE 2 END',1,0),
+            ('COALESCE(1,2,1/2)',
+             'CASE WHEN NOT 1 IS NULL THEN 1 ELSE CASE WHEN NOT 2 IS NULL THEN 2 ELSE 1/2 END END',1,1000)
+        ) AS f(original,expanded,want,places) LOOP
+            FOREACH term IN ARRAY ARRAY[item.original,item.expanded] LOOP
+                q := src.root||' ORDER BY '||term||' RETURN '||term||' AS v';
+                ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=src.flags
+                   AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=src.flags,q;
+                ASSERT (SELECT count(*)=src.rows
+                           AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM item.want
+                               AND (v IS NULL OR scale(v)=item.places))=src.rows
+                        FROM gql.request(q) t(v numeric)),q;
+                n := n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=72,n;
+
+    -- The key and result must read the same row with different expressions.
+    PERFORM gql.request('INSERT (:CaseOrder {v:1}),(:CaseOrder {v:2})');
+    FOREACH term IN ARRAY ARRAY['CASE WHEN n.v=1 THEN 2 ELSE 1 END',
+                                'CASE n.v WHEN 1 THEN 2 ELSE 1 END'] LOOP
+        q := 'MATCH (n:CaseOrder) ORDER BY '||term||
+             ' RETURN CASE WHEN n.v=2 THEN 20 ELSE 10 END AS v';
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=ARRAY['GA04'],q;
+        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=ARRAY['GA04','GA04','GA04'],q;
+        ASSERT ARRAY(SELECT v FROM gql.request(q) t(v numeric))=ARRAY[20,10]::numeric[],q;
+    END LOOP;
+END $case_inheritance$;
+ROLLBACK;
+
+-- §§4.8.1 and 21.2. Inspect the leaf and each unary parent even on
+-- empty inputs. The decimal point and named MATCH are controls.
+CREATE FUNCTION pg_temp.check_literal_inheritance() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_literal_inheritance' LANGUAGE C;
+DO $literal_inheritance$
+DECLARE
+    src record;
+    item record;
+    q text;
+    flags text[];
+    seen int;
+    matched int;
+    n int := 0;
+    unflagged int := 0;
+BEGIN
+    ASSERT pg_temp.check_literal_inheritance();
+    FOR src IN SELECT * FROM (VALUES
+        ('MATCH (:N)',false,2),('MATCH (:Missing)',false,0),
+        ('MATCH (n:N)',true,2),('MATCH (n:Missing)',true,0)
+    ) AS t(root,named,rows) LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('9007199254740993','numeric','v=9007199254740993 AND scale(v)=0'),
+            ('1.2500','numeric','v=1.25 AND scale(v)=4'),
+            ('125E-2','float8','v=1.25'),
+            ('TRUE','boolean','v IS TRUE'),('FALSE','boolean','v IS FALSE'),
+            ('UNKNOWN','boolean','v IS NULL'),
+            ($s$''$s$,'text',$s$v=''$s$),($s$'a''b'$s$,'text',$s$v='a''b'$s$)
+        ) AS t(token,carrier,expected) LOOP
+            q := format('%s ORDER BY %s RETURN %s AS v',src.root,item.token,item.token);
+            flags := CASE WHEN src.named THEN ARRAY['GA04'] ELSE ARRAY[]::text[] END;
+            IF item.token='1.2500' THEN
+                flags := flags||ARRAY['GL04','GL04'];
+            END IF;
+            ASSERT ARRAY(SELECT feature_id FROM gql.flag(q) ORDER BY feature_id)=flags
+               AND ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25') ORDER BY feature_id)=flags,q;
+            EXECUTE format('SELECT count(*),count(*) FILTER (WHERE %s) FROM gql.request($1) t(v %s)',
+                           item.expected,item.carrier) INTO seen,matched USING q;
+            ASSERT seen=src.rows AND matched=seen,q;
+            n := n+1;
+            IF cardinality(flags)=0 THEN unflagged := unflagged+1; END IF;
+        END LOOP;
+    END LOOP;
+    ASSERT n=32 AND unflagged=14,(n,unflagged);
+END $literal_inheritance$;
+DROP FUNCTION pg_temp.check_literal_inheritance();
+
+-- §§4.8.1, 20.1 SR 4-5 and 20.11 SR 3 b). A nullable source and
+-- an absent property both produce NULL. Only the owner changes nullability.
+BEGIN;
+CREATE FUNCTION pg_temp.check_property_inheritance() RETURNS boolean
+AS '$libdir/pg_gql', 'pg_gql_test_property_inheritance' LANGUAGE C;
+DO $property_inheritance$
+DECLARE
+    src record;
+    probe record;
+    ordered boolean;
+    q text;
+    want text;
+    expected text[];
+    checked int := 0;
+BEGIN
+    PERFORM gql.request('INSERT (:SiteAnchor),(:SiteOwner {word:''node''})-[:SiteLink {word:''edge''}]->(:SiteLeaf)');
+    ASSERT pg_temp.check_property_inheritance();
+    FOR src IN SELECT * FROM (VALUES
+        ('MATCH (n:SiteOwner)-[e:SiteLink]->() OPTIONAL MATCH (z:SiteNobody)',1,true),
+        ('MATCH (n:SiteOwner)-[e:SiteNoLink]->() OPTIONAL MATCH (z:SiteNobody)',0,false),
+        ('MATCH (z:SiteAnchor) OPTIONAL MATCH (n:SiteOwner)-[e:SiteLink]->()',1,true),
+        ('MATCH (z:SiteAnchor) OPTIONAL MATCH (n:SiteOwner)-[e:SiteNoLink]->()',1,false)
+    ) AS s(root,rows,hit) LOOP
+        FOR probe IN SELECT * FROM (VALUES
+            ('n.word','node'),('(n).word','node'),('n.absent_key',NULL),
+            ('e.word','edge'),('(e).word','edge'),('e.absent_key',NULL)
+        ) AS p(term,val) LOOP
+            want := CASE WHEN src.hit THEN probe.val END;
+            FOREACH ordered IN ARRAY ARRAY[false,true] LOOP
+                q := src.root||CASE WHEN ordered THEN ' ORDER BY '||probe.term ELSE '' END||
+                     ' RETURN '||probe.term||' AS v';
+                -- Ordering the open IV011 domain is a GA04 control.
+                expected := CASE WHEN ordered THEN ARRAY['GA04@'||(strpos(q,'ORDER BY ')+length('ORDER BY '))]
+                                 ELSE ARRAY[]::text[] END;
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)),q;
+                ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q,'ctx25'))=expected,q;
+                ASSERT (SELECT count(*)=src.rows AND count(*) FILTER (WHERE
+                            CASE WHEN want IS NULL THEN v IS NULL
+                                 ELSE v IS NOT NULL AND (gql.unpack_property_scalar(v)).utf8=convert_to(want,'UTF8')
+                            END)=src.rows FROM gql.request(q) t(v gql.property_scalar)),q;
+                checked := checked+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT checked=48;
+END $property_inheritance$;
+ROLLBACK;
+
 -- §§20.7 SR 5 and 20.9 SR 6. COUNT's material INT64 result does not
 -- expose whether its argument was declared as a node, an edge or ANY.
 BEGIN;

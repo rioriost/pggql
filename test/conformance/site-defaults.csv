@@ -111,3 +111,41 @@ outer,inner,direction,absent,block,review
 417,515,output,or ot,query_minimum/predicate_inheritance,The search condition inherits the declared nullable Boolean even when the input row is discarded
 32,33,input,-,query_minimum/nested_optional_sites,Ambient braces preserve the fixed caller record and unit table at the nested specification boundary
 111,113,input,-,query_minimum/nested_optional_sites,The optional branch retains the fixed caller and receives the preceding ordered local heading
+455,463,input,-,query_minimum/case_inheritance,The conditional receives the amended key or the ordered RETURN input
+455,463,output,or ot,query_minimum/case_inheritance,The special primary retains the conditional declaration and no working outputs
+463,465,input,-,query_minimum/case_inheritance,The specification receives the same input for a searched CASE
+463,465,output,or ot,query_minimum/case_inheritance,The CASE expression inherits the combined specification result with both working outputs absent
+465,467,input,-,query_minimum/case_inheritance,The searched form receives the specification input before condition evaluation
+467,469,input,-,query_minimum/case_inheritance,Both searched WHEN clauses inherit the searched CASE input
+467,470,input,-,query_minimum/case_inheritance,The explicit ELSE receives the searched CASE input even when skipped
+469,417,input,-,query_minimum/case_inheritance,Each search condition receives the clause input before the Boolean result is evaluated
+469,474,input,-,query_minimum/case_inheritance,Each searched THEN result receives the original input of its own clause
+470,474,input,-,query_minimum/case_inheritance,The ELSE result receives the clause input for a skipped quotient
+470,474,output,or ot,query_minimum/case_inheritance,The ELSE clause inherits the nullable scale 1000 result without working outputs
+474,475,input,-,query_minimum/case_inheritance,Each non-null-literal result passes its input to the written expression
+474,475,output,or ot,query_minimum/case_inheritance,The result retains its own expression type before CASE combination
+475,443,input,-,query_minimum/case_inheritance,Each result expression passes its input to the retained value expression
+475,443,output,or ot,query_minimum/case_inheritance,The result expression inherits the scale and nullability of each value without working outputs
+455,457,input,-,query_minimum/literal_inheritance,The unsigned value specification receives the amended key input or ordered RETURN input
+455,457,output,or ot,query_minimum/literal_inheritance,The special primary inherits the value specification result and neither outgoing working site
+457,629,input,-,query_minimum/literal_inheritance,The unsigned literal receives the working record and table of the value specification
+457,629,output,or ot,query_minimum/literal_inheritance,The unsigned value specification keeps the literal declaration without outgoing working sites
+629,664,input,-,query_minimum/literal_inheritance,The unsigned numeric literal inherits both incoming sites before the exact or approximate choice
+629,664,output,or ot,query_minimum/literal_inheritance,The unsigned literal retains the numeric precision and scale with neither outgoing working site
+629,630,input,-,query_minimum/literal_inheritance,The general literal inherits the record and table before the Boolean or character choice
+629,630,output,or ot,query_minimum/literal_inheritance,The unsigned literal retains the general literal result including nullability without outgoing working sites
+664,665,input,-,query_minimum/literal_inheritance,The exact literal receives both incoming sites before its precision and scale are assigned
+664,665,output,or ot,query_minimum/literal_inheritance,The unsigned numeric literal inherits the exact declaration with both outgoing working sites omitted
+664,677,input,-,query_minimum/literal_inheritance,The approximate literal receives both incoming sites before the unsuffixed scientific spelling is typed
+664,677,output,or ot,query_minimum/literal_inheritance,The unsigned numeric literal retains the approximate declaration without outgoing working sites
+630,631,input,-,query_minimum/literal_inheritance,The Boolean literal inherits the general literal input even for UNKNOWN
+630,631,output,or ot,query_minimum/literal_inheritance,The general literal retains a present Boolean result for UNKNOWN and omits both outgoing working sites
+630,632,input,-,query_minimum/literal_inheritance,The character string literal receives the same record and table for empty and escaped strings
+630,632,output,or ot,query_minimum/literal_inheritance,The general literal retains the material string declaration without outgoing working sites
+455,488,input,-,query_minimum/property_inheritance,The property reference receives both inputs of the special primary for RETURN and an input sort key
+455,488,output,or ot,query_minimum/property_inheritance,The special primary inherits the nullable IV011 result and neither outgoing working site
+488,489,input,-,query_minimum/property_inheritance,The property source receives the working record and table of the property reference before evaluating the owner
+489,448,input,-,query_minimum/property_inheritance,The node reference expression receives both property source inputs including an optionally extended heading
+489,448,output,or ot,query_minimum/property_inheritance,The property source inherits the node declaration and its nullability with no outgoing working sites
+489,449,input,-,query_minimum/property_inheritance,The edge reference expression receives both property source inputs including an optionally extended heading
+489,449,output,or ot,query_minimum/property_inheritance,The property source inherits the edge declaration and its nullability with no outgoing working sites

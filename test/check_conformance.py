@@ -1263,7 +1263,7 @@ class InventoryTests(unittest.TestCase):
         iso.evidence(rules)
         declarations = iso.site_overrides(rules)
         probes = list(iso.site_probes(rules, declarations))
-        self.assertEqual(len(probes), 118)
+        self.assertEqual(len(probes), 124)
         self.assertFalse(any(hit for _, _, hit in probes))
         self.assertEqual(len({probe.partition("=")[0] for _, probe, _ in probes}), 91)
         row = dict(source="14.1:SR2", part="-", path="96", block="output_sites")
@@ -1292,6 +1292,13 @@ class InventoryTests(unittest.TestCase):
                           "20.24:BNF560", "20.24:BNF561", "20.24:BNF563", "20.24:BNF569",
                           "21.2:BNF631", "21.2:BNF632", "21.2:BNF665", "21.2:BNF677",
                           "21.2:BNF701"})
+        for ref, number, block in (("20.7:SR5/-", 465, "case"), ("20.11:SR3/b", 488, "property"),
+                                   ("21.2:SR18/-", 665, "literal"), ("21.2:SR19/-", 677, "literal"),
+                                   ("21.2:SR21/-", 631, "literal"), ("21.2:SR53/-", 632, "literal")):
+            key = f"{ref.partition(':')[0]}:BNF{number}"
+            self.assertEqual(set(sites[key]["probes"].split()),
+                             {f"{ref}@{number}=query_minimum/{test}"
+                              for test in ("result_sites", block + "_inheritance")})
         self.assertEqual(set(sites["20.9:BNF479"]["probes"].split()),
                          {f"20.9:{part}@479=query_minimum/{block}"
                           for part in ("SR7/b", "SR8/c", "SR8/d")
@@ -1348,6 +1355,11 @@ class InventoryTests(unittest.TestCase):
             ("1", "3", "input", 1, "sampled", "", "probe"),
             ("1", "3", "output", 1, "unverified", "", "probe"),
             ("2", "3", "input", 2, "override", "test", "")])
+        self.assertEqual(iso.site_position_counts(iso.site_routes(grammar, required, [declaration], hits)),
+                         {"input": {"sampled": 1, "repeated": 2}, "output": {"unverified": 1}})
+        repeated = [("3", "input", "2/3=probe", True)]
+        self.assertEqual(iso.site_position_counts(iso.site_routes(grammar, required, [], repeated)),
+                         {"input": {"review": 1, "repeated": 2}, "output": {"review": 1}})
         self.assertEqual(len(list(iso.site_routes(grammar, {"2": "other", "3": "other"}, [], []))), 1)
         for path in ["1/2", "2/3"]:
             with self.assertRaises(ValueError):
@@ -1360,7 +1372,7 @@ class InventoryTests(unittest.TestCase):
         iso.evidence(rules)
         declarations = iso.site_overrides(rules)
         defaults = list(iso.site_defaults(rules, declarations))
-        self.assertEqual(len(defaults), 112)
+        self.assertEqual(len(defaults), 150)
         for block, edges in (("sort_inheritance", {"280/281", "281/282", "281/788", "282/284", "283/451"}),
                              ("return_inheritance", {"129/483", "129/786", "130/788", "131/132", "132/706",
                                                      "706/709", "706/711", "711/634", "711/635"})):
@@ -1383,6 +1395,21 @@ class InventoryTests(unittest.TestCase):
                          {("455", "input", "454/455"), ("454", "output", "454/455"),
                           ("479", "input", "455/479"), ("455", "output", "455/479"),
                           ("480", "input", "479/480"), ("443", "input", "480/443")})
+        # Only count effective searched syntax (§5.3.2.6). Do not give
+        # the abbreviation or simple CASE its own inherited declaration.
+        for block, unary, incoming in (
+                ("case", {(455, 463), (463, 465), (470, 474), (474, 475), (475, 443)},
+                 {(465, 467), (467, 469), (467, 470), (469, 417), (469, 474)}),
+                ("literal", {(455, 457), (457, 629), (629, 630), (629, 664),
+                             (630, 631), (630, 632), (664, 665), (664, 677)}, set()),
+                ("property", {(455, 488), (489, 448), (489, 449)}, {(488, 489)})):
+            with self.subTest(block=block):
+                actual = {(target, direction, link.partition("=")[0])
+                          for target, direction, link, _ in defaults
+                          if link.endswith(f"=query_minimum/{block}_inheritance")}
+                self.assertEqual(actual,
+                                 {(str(b), "input", f"{a}/{b}") for a, b in unary | incoming} |
+                                 {(str(a), "output", f"{a}/{b}") for a, b in unary})
         unary = {(552, 553), (553, 554), (553, 555), (555, 452), (555, 559), (559, 561)}
         inputs = unary | {(554, 553), (554, 555), (561, 553)}
         self.assertEqual({(target, direction, link.partition("=")[0])
@@ -1434,6 +1461,10 @@ class InventoryTests(unittest.TestCase):
                           "20.1:BNF451", "20.1:BNF443", "20.20:BNF515",
                           "20.1:BNF444", "20.1:BNF445", "20.1:BNF448", "20.1:BNF449",
                           "20.2:BNF452", "20.2:BNF454", "20.2:BNF455",
+                          "20.3:BNF457", "20.7:BNF463", "20.7:BNF465", "20.7:BNF467",
+                          "20.7:BNF469", "20.7:BNF470", "20.7:BNF474", "20.7:BNF475",
+                          "20.11:BNF488", "20.11:BNF489", "21.2:BNF629", "21.2:BNF630",
+                          "21.2:BNF631", "21.2:BNF632", "21.2:BNF664", "21.2:BNF665", "21.2:BNF677",
                           "20.9:BNF479", "20.9:BNF480", "20.12:BNF490",
                           "20.21:BNF523", "20.21:BNF524", "20.21:BNF525", "20.21:BNF526",
                           "20.22:BNF527", "20.22:BNF528", "20.22:BNF531",
@@ -1466,6 +1497,10 @@ class InventoryTests(unittest.TestCase):
             checks = {r["key"]: r for r in iso.site_review(rules)}
             self.assertEqual(checks["20.1:BNF443"]["inheritance_runtime"], "unverified")
             self.assertEqual(checks["20.2:BNF455"]["inheritance_runtime"], "unverified")
+            for key in ("20.7:BNF463", "20.7:BNF475", "21.2:BNF664", "20.11:BNF489"):
+                self.assertEqual(checks[key]["inheritance_runtime"], "unverified")
+            for key in ("20.7:BNF465", "20.11:BNF488", "21.2:BNF665"):
+                self.assertEqual(checks[key]["inheritance_runtime"], "sampled")
             self.assertEqual(checks["20.9:BNF479"]["inheritance_runtime"], "sampled")
             self.assertEqual(checks["14.2:BNF100"]["inheritance_runtime"],
                              "unverified" if n == 9 else "sampled")

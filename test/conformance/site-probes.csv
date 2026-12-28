@@ -117,3 +117,9 @@ source,part,path,block
 21.2:SR21,-,631,query_minimum/result_sites
 21.2:SR53,-,632,query_minimum/result_sites
 21.2:SR67,-,701,query_minimum/result_sites
+20.7:SR5,-,465,query_minimum/case_inheritance
+20.11:SR3,b,488,query_minimum/property_inheritance
+21.2:SR18,-,665,query_minimum/literal_inheritance
+21.2:SR19,-,677,query_minimum/literal_inheritance
+21.2:SR21,-,631,query_minimum/literal_inheritance
+21.2:SR53,-,632,query_minimum/literal_inheritance

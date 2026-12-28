@@ -618,6 +618,19 @@ def site_routes(grammar, required, declarations, defaults):
             yield outer, inner, direction, count, status, " ".join(sorted(sources)), block
 
 
+def site_position_counts(routes):
+    """Count written XML references separately from grouped directions.
+
+    A block for a pair cannot identify which of several grammar positions
+    it exercised. Keep all such positions separate from single references,
+    even for overrides. Neither count measures runtime repetitions.
+    """
+    counts = {"input": Counter(), "output": Counter()}
+    for _, _, direction, references, status, _, _ in routes:
+        counts[direction][status if references == 1 else "repeated"] += references
+    return counts
+
+
 def report_site_routes(catalog, xml, output):
     import runpy
     import xml.etree.ElementTree as ET
@@ -637,7 +650,8 @@ def report_site_routes(catalog, xml, output):
         writer.writerows(rows)
     return {"site_routes_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
             "site_xml_sha256": hashlib.sha256(source).hexdigest(),
-            "site_route_counts": Counter(row[4] for row in rows)}
+            "site_route_counts": Counter(row[4] for row in rows),
+            "site_position_counts": site_position_counts(rows)}
 
 
 def site_defaults(catalog, declarations, rows=None):

@@ -16959,3 +16959,529 @@ pg_gql_test_reference_aggregate_sites(PG_FUNCTION_ARGS)
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
+
+/* §4.8.1. A key already has the amended record. An ungrouped
+ * projection receives the original table before row evaluation. */
+static void
+check_expression_input(const GqlWorkingTypes *input, const GqlWorkingTypes *row,
+					   bool key, bool ordered)
+{
+	VERIFY(gql_unit_child_input(row));
+	if (key)
+		VERIFY(input == row && !input->ordered);
+	else
+	{
+		VERIFY(input != row && input->table != row->table && !input->record->fields);
+		VERIFY(input->ordered == ordered && !gql_type_precedence(input->table->element, row->record));
+	}
+}
+
+/* §20.7. Count only direct children of the written searched CASE.
+ * For the other spellings compare the result with the effective
+ * searched expression (§5.3.2.6), without assigning extra routes. */
+static const struct
+{
+	int         outer;
+	int         inner;
+	int         occurrences;
+	bool        output;
+} case_routes[] = {
+	{455, 463, 1, true}, {463, 465, 1, true}, {465, 467, 1, false},
+	{467, 469, 2, false}, {467, 470, 1, false}, {469, 417, 2, false},
+	{469, 474, 2, false}, {470, 474, 1, true}, {474, 475, 3, true},
+	{475, 443, 3, true}
+};
+
+typedef struct CaseTrace
+{
+	const GqlValueType *control;
+	const GqlValueType *row;
+	const GqlWorkingTypes *declared;
+	int         inputs[lengthof(case_routes)];
+	int         outputs[lengthof(case_routes)];
+} CaseTrace;
+
+typedef struct CaseSite
+{
+	int         id;
+	int         edge;
+	GqlStatementTypes sites;
+} CaseSite;
+
+static CaseSite
+case_child(CaseTrace *trace, CaseSite *parent, int id)
+{
+	CaseSite    child = {.id = id};
+	int         i;
+
+	for (i = 0; i < lengthof(case_routes); i++)
+		if (case_routes[i].outer == parent->id && case_routes[i].inner == id)
+			break;
+	VERIFY(i < lengthof(case_routes));
+	child.edge = i;
+	numeric_child(&parent->sites, &child.sites);
+	VERIFY(gql_same_working_sites(&child.sites.input, trace->declared));
+	trace->inputs[i]++;
+	return child;
+}
+
+static void
+case_output(CaseTrace *trace, CaseSite *parent, const CaseSite *child)
+{
+	int         i = child->edge;
+
+	VERIFY(case_routes[i].output && case_routes[i].outer == parent->id);
+	VERIFY(case_routes[i].inner == child->id);
+	VERIFY(child->sites.result && !gql_omitted_type(child->sites.result));
+	VERIFY(!child->sites.output.record && !child->sites.output.table);
+	VERIFY(!parent->sites.result && !parent->sites.output.record && !parent->sites.output.table);
+	gql_default_output(&parent->sites, &child->sites, true);
+	VERIFY(parent->sites.result == child->sites.result);
+	VERIFY(!parent->sites.output.record && !parent->sites.output.table);
+	trace->outputs[i]++;
+}
+
+/* The leaf comes from the retained tree, not from its containing
+ * choice. The control is the same term projected outside any CASE. */
+static void
+case_leaf(CaseTrace *trace, CaseSite *leaf, GqlScalarExpr *scalar, const char *name)
+{
+	const GqlValueType *control = gql_closed_field_type(trace->control, name);
+	GqlExpr     view = {.kind = GQL_EXPR_COMPOUND, .compound = scalar};
+	const GqlValueType *actual;
+
+	VERIFY(scalar && control);
+	if (control->family == GQL_TYPED_BOOL)
+		VERIFY(!strcmp(case_syntax_literal(scalar), !strcmp(name, "yesval") ? "TRUE" : "FALSE"));
+	else
+	{
+		StringInfoData shape;
+
+		initStringInfo(&shape);
+		append_arithmetic_syntax(&shape, scalar);
+		VERIFY(!strcmp(shape.data, !strcmp(name, "halfval") ? "/[1,2]" :
+					   !strcmp(name, "firstval") ? "1" : "2"));
+	}
+	actual = gql_projection_site_type(&view, trace->row, false);
+	check_set_operand_type(actual, control);
+	VERIFY(actual->family == control->family && actual->nullable == control->nullable);
+	VERIFY(actual->scale == control->scale && !actual->deferred_exact_scale);
+	leaf->sites.result = actual;
+}
+
+static void
+case_value_arm(CaseTrace *trace, CaseSite *parent, GqlScalarExpr *scalar, const char *name)
+{
+	CaseSite    result = case_child(trace, parent, 474);
+	CaseSite    expression = case_child(trace, &result, 475);
+	CaseSite    value = case_child(trace, &expression, 443);
+
+	case_leaf(trace, &value, scalar, name);
+	case_output(trace, &expression, &value);
+	case_output(trace, &result, &expression);
+	if (parent->id == 470)
+		case_output(trace, parent, &result);
+}
+
+static void
+case_specification_sites(CaseTrace *trace, CaseSite *spec, GqlScalarExpr *arm)
+{
+	CaseSite    body = case_child(trace, spec, 467);
+	CaseSite    fallback;
+
+	for (int i = 0; i < 2; i++)
+	{
+		CaseSite    clause = case_child(trace, &body, 469);
+		CaseSite    search = case_child(trace, &clause, 417);
+
+		VERIFY(arm && arm->kind == GQL_SCALAR_CASE && arm->left && arm->otherwise);
+		VERIFY(arm->continues_conditional == (i == 0));
+		case_leaf(trace, &search, arm->left, i ? "yesval" : "noval");
+		case_value_arm(trace, &clause, arm->right, i ? "secondval" : "firstval");
+		arm = arm->otherwise;
+	}
+	fallback = case_child(trace, &body, 470);
+	case_value_arm(trace, &fallback, arm, "halfval");
+	VERIFY(fallback.sites.result && fallback.sites.result->nullable);
+}
+
+static void
+check_case_inheritance(CaseTrace *trace, const GqlWorkingTypes *input, const GqlWorkingTypes *row,
+					   const GqlExpr *expr, int form, bool key, const GqlValueType *expected)
+{
+	static const GqlScalarKind kinds[] = {
+		GQL_SCALAR_SIMPLE_CASE, GQL_SCALAR_CASE, GQL_SCALAR_NULLIF,
+		GQL_SCALAR_NULLIF, GQL_SCALAR_COALESCE, GQL_SCALAR_COALESCE
+	};
+	const GqlValueType *actual;
+
+	VERIFY(expr && expr->kind == GQL_EXPR_COMPOUND && expr->compound && expr->compound->kind == kinds[form]);
+	check_expression_input(input, row, key, true);
+	actual = gql_projection_site_type(expr, row->record, true);
+	check_set_operand_type(actual, expected);
+	VERIFY(actual->nullable == expected->nullable);
+	VERIFY(actual->scale == expected->scale && !actual->deferred_exact_scale);
+	if (form == 1)
+	{
+		CaseSite    primary = {.id = 455, .sites = {.input = *input}};
+		CaseSite    choice;
+		CaseSite    spec;
+
+		trace->declared = input;
+		trace->row = row->record;
+		choice = case_child(trace, &primary, 463);
+		spec = case_child(trace, &choice, 465);
+		case_specification_sites(trace, &spec, expr->compound);
+		/* SR 5 supplies the result independently of the selected arm. */
+		spec.sites.result = actual;
+		case_output(trace, &choice, &spec);
+		case_output(trace, &primary, &choice);
+		VERIFY(primary.sites.result == actual);
+	}
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_case_inheritance);
+
+Datum
+pg_gql_test_case_inheritance(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	static const char *const roots[] = {
+		"MATCH (:CaseRow)", "MATCH (:CaseAbsent)", "MATCH (n:CaseRow)", "MATCH (n:CaseAbsent)"
+	};
+	static const char *const forms[][2] = {
+		{"CASE TRUE WHEN FALSE,TRUE THEN 1 WHEN TRUE THEN 2 ELSE 1/2 END",
+		 "CASE WHEN TRUE=FALSE OR TRUE=TRUE THEN 1 WHEN TRUE=TRUE THEN 2 ELSE 1/2 END"},
+		{"CASE WHEN FALSE THEN 1 WHEN TRUE THEN 2 ELSE 1/2 END",
+		 "CASE WHEN 1=2 THEN 1 WHEN 1=1 THEN 2 ELSE 1/2 END"},
+		{"NULLIF(1,2)", "CASE WHEN 1=2 THEN NULL ELSE 1 END"},
+		{"NULLIF(1,1)", "CASE WHEN 1=1 THEN NULL ELSE 1 END"},
+		{"COALESCE(1,2)", "CASE WHEN NOT 1 IS NULL THEN 1 ELSE 2 END"},
+		{"COALESCE(1,2,1/2)", "CASE WHEN NOT 1 IS NULL THEN 1 ELSE CASE WHEN NOT 2 IS NULL THEN 2 ELSE 1/2 END END"}
+	};
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	for (int i = 0; i < lengthof(roots); i++)
+	{
+		const GqlQuery *q = fixed_result_query("ctx25", psprintf(
+			"%s RETURN TRUE AS yesval,FALSE AS noval,1 AS firstval,2 AS secondval,1/2 AS halfval", roots[i]));
+		const GqlValueType *control = checked_return_row(q);
+		const GqlValueType *expect[lengthof(forms)];
+		CaseTrace   traces[2] = {{.control = control}, {.control = control}};
+
+		checked_result_field(q, "yesval", GQL_TYPED_BOOL, false, -1);
+		checked_result_field(q, "noval", GQL_TYPED_BOOL, false, -1);
+		check_numeric_site(gql_closed_field_type(control, "firstval"), "DECIMAL", false, 0);
+		check_numeric_site(gql_closed_field_type(control, "secondval"), "DECIMAL", false, 0);
+		check_numeric_site(gql_closed_field_type(control, "halfval"), "DECIMAL", true, 1000);
+		for (int j = 0; j < lengthof(forms); j++)
+		{
+			const GqlQuery *other = fixed_result_query("ctx25", psprintf("%s RETURN %s AS v", roots[i], forms[j][1]));
+			const GqlValueType *expected = gql_closed_field_type(checked_return_row(other), "v");
+
+			check_numeric_site(expected, "DECIMAL", j != 4, j < 2 || j == 5 ? 1000 : 0);
+			expect[j] = expected;
+		}
+		for (int j = 0; j < lengthof(forms); j++)
+		{
+			int         k = lengthof(forms) - 1 - j;
+			const GqlValueType *expected = expect[j];
+			const GqlValueType *field;
+			const GqlPageSites *page;
+			const GqlOrderKey *order;
+			const GqlExpr *item;
+			GqlReturnItemSites sites;
+
+			q = fixed_result_query("ctx25", psprintf("%s ORDER BY %s RETURN %s AS v", roots[i], forms[k][0], forms[j][0]));
+			VERIFY(list_length(q->projections) == 1 && list_length(q->input_page.order_by) == 1);
+			page = check_bound_page(&q->input_page, q->input_page.order_by, i >= 2, 0, false);
+			order = linitial(q->input_page.order_by);
+			item = linitial(q->projections);
+			sites = gql_ungrouped_item(q->sites, item);
+			field = gql_closed_field_type(checked_return_row(q), "v");
+			check_set_operand_type(field, expected);
+			VERIFY(field->nullable == expected->nullable && field->scale == expected->scale);
+			VERIFY(sites.declared->ordered && sites.declared->table == page->order_result);
+			VERIFY(!sites.declared->record->fields && !page->key.ordered);
+			VERIFY(!gql_type_precedence(page->key.record, sites.row->record));
+			if (i >= 2)
+			{
+				const GqlValueType *n = gql_closed_field_type(sites.declared->table->element, "n");
+
+				VERIFY(n && n->family == GQL_TYPED_NODE && !n->nullable);
+				VERIFY(n == gql_closed_field_type(page->key.record, "n"));
+				VERIFY(n == gql_closed_field_type(sites.row->record, "n"));
+			}
+			check_case_inheritance(&traces[0], &page->key, &page->key, order->expr, k, true, expect[k]);
+			check_case_inheritance(&traces[1], sites.declared, sites.row, item, j, false, expected);
+		}
+		for (int k = 0; k < lengthof(traces); k++)
+			for (int j = 0; j < lengthof(case_routes); j++)
+			{
+				int         n = case_routes[j].occurrences;
+
+				VERIFY(traces[k].inputs[j] == n);
+				VERIFY(traces[k].outputs[j] == (case_routes[j].output ? n : 0));
+			}
+	}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §§4.8.1, 20.2, 20.3 and 21.2. The planner fuses four unary
+ * wrappers into the literal. Check the retained leaf at the actual
+ * evaluation row before propagating its declaration to the special
+ * primary. A RETURN item starts with the unamended ordered input. */
+static void
+check_literal_inheritance(const GqlExpr *expr, const GqlWorkingTypes *input,
+						  const GqlWorkingTypes *row, const GqlValueType *field,
+						  const char *token, bool key)
+{
+	GqlStatementTypes special = {.input = *input};
+	GqlStatementTypes specification = {0};
+	GqlStatementTypes literal = {0};
+	GqlStatementTypes branch = {0};
+	GqlStatementTypes leaf = {0};
+	const GqlScalarExpr *scalar;
+	JsonbValue  value;
+
+	check_expression_input(input, row, key, true);
+	VERIFY(expr && expr->kind == GQL_EXPR_COMPOUND);
+	scalar = expr->compound;
+	VERIFY(scalar && scalar->kind == GQL_SCALAR_LITERAL);
+	VERIFY(!scalar->value.parameter && !scalar->value.bound_parameter && !scalar->value.session_user);
+	/* 455 -> 457 -> 629 -> (664 or 630) -> (665, 677, 631 or 632). */
+	numeric_child(&special, &specification);
+	numeric_child(&specification, &literal);
+	numeric_child(&literal, &branch);
+	numeric_child(&branch, &leaf);
+	VERIFY(gql_same_working_sites(&leaf.input, input));
+	leaf.result = gql_projection_site_type(expr, row->record, true);
+	VERIFY(leaf.result && !gql_omitted_type(leaf.result));
+	VERIFY(leaf.result->family == field->family && leaf.result->nullable == field->nullable);
+	VERIFY(leaf.result->scale == field->scale && !gql_type_precedence(leaf.result, field));
+	if (field->family == GQL_TYPED_DEC)
+	{
+		VERIFY(!scalar->value.approximate && scalar->value.literal);
+		VERIFY(JsonbExtractScalar(&scalar->value.literal->root, &value) && value.type == jbvNumeric);
+		VERIFY(!strcmp(DatumGetCString(DirectFunctionCall1(numeric_out, NumericGetDatum(value.val.numeric))), token));
+		check_numeric_site(leaf.result, "DECIMAL", false, field->scale);
+	}
+	else if (field->family == GQL_TYPED_FLOAT)
+	{
+		VERIFY(scalar->value.approximate && scalar->value.float_value == 1.25);
+		check_numeric_site(leaf.result, "FLOAT64", false, 10);
+	}
+	else if (field->family == GQL_TYPED_BOOL)
+		VERIFY(!strcmp(case_syntax_literal(scalar), token));
+	else
+	{
+		GqlSimpleDescriptor d;
+		const char *decoded = !strcmp(token, "''") ? "" : "a'b";
+
+		VERIFY(field->family == GQL_TYPED_STRING && scalar->value.literal);
+		VERIFY(JsonbExtractScalar(&scalar->value.literal->root, &value) && value.type == jbvString);
+		VERIFY(value.val.string.len == strlen(decoded));
+		VERIFY(!memcmp(value.val.string.val, decoded, value.val.string.len));
+		VERIFY(gql_simple_descriptor(leaf.result, &d) && d.minimum == 0 && d.maximum == 131072);
+	}
+	gql_default_output(&branch, &leaf, true);
+	VERIFY(branch.result == leaf.result && !branch.output.record && !branch.output.table);
+	gql_default_output(&literal, &branch, true);
+	VERIFY(literal.result == leaf.result && !literal.output.record && !literal.output.table);
+	gql_default_output(&specification, &literal, true);
+	VERIFY(specification.result == leaf.result && !specification.output.record && !specification.output.table);
+	gql_default_output(&special, &specification, true);
+	VERIFY(special.result == leaf.result && !special.output.record && !special.output.table);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_literal_inheritance);
+
+Datum
+pg_gql_test_literal_inheritance(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	static const char *const roots[] = {
+		"MATCH (:N)", "MATCH (:Missing)", "MATCH (n:N)", "MATCH (n:Missing)"
+	};
+	static const struct
+	{
+		const char *token;
+		uint32      family;
+		bool        nullable;
+		int         scale;
+	} terms[] = {
+		{"9007199254740993", GQL_TYPED_DEC, false, 0}, {"1.2500", GQL_TYPED_DEC, false, 4},
+		{"125E-2", GQL_TYPED_FLOAT, false, 10}, {"TRUE", GQL_TYPED_BOOL, false, -1},
+		{"FALSE", GQL_TYPED_BOOL, false, -1}, {"UNKNOWN", GQL_TYPED_BOOL, true, -1},
+		{"''", GQL_TYPED_STRING, false, -1}, {"'a''b'", GQL_TYPED_STRING, false, -1}
+	};
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	for (int i = 0; i < lengthof(roots); i++)
+		for (int j = 0; j < lengthof(terms); j++)
+		{
+			int         k = (j + 1) % lengthof(terms);
+			const char *token = terms[j].token;
+			char       *source = psprintf("%s ORDER BY %s RETURN %s AS v", roots[i], terms[k].token, token);
+			const GqlQuery *q = fixed_result_query("ctx25", source);
+			const GqlPageSites *page;
+			const GqlOrderKey *key;
+			const GqlExpr *expr;
+			const GqlValueType *field;
+			GqlReturnItemSites item;
+
+			VERIFY(list_length(q->input_page.order_by) == 1 && list_length(q->projections) == 1);
+			page = check_bound_page(&q->input_page, q->input_page.order_by, i >= 2, 0, false);
+			key = linitial(q->input_page.order_by);
+			expr = linitial(q->projections);
+			item = gql_ungrouped_item(q->sites, expr);
+			checked_return_row(q);
+			field = checked_result_field(q, "v", terms[j].family, terms[j].nullable, terms[j].scale);
+			VERIFY(!page->key.ordered && item.declared->ordered && !item.declared->record->fields);
+			VERIFY(item.declared->table == page->order_result && item.row->table != item.declared->table);
+			VERIFY(!gql_type_precedence(page->key.record, item.row->record));
+			{
+				const GqlQuery *control = fixed_result_query("ctx25", psprintf("%s RETURN %s AS v", roots[i], terms[k].token));
+				const GqlValueType *sort = checked_result_field(control, "v", terms[k].family,
+															   terms[k].nullable, terms[k].scale);
+
+				check_literal_inheritance(key->expr, &page->key, &page->key, sort, terms[k].token, true);
+			}
+			check_literal_inheritance(expr, item.declared, item.row, field, token, false);
+		}
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §§4.8.1 and 20.11. A direct property access fuses its owner into
+ * GQL_EXPR_PROPERTY. Replay the grammar wrappers around that actual
+ * binding, checking against a separately projected reference. */
+static void
+check_property_defaults(const GqlExpr *expr, const GqlWorkingTypes *input,
+						const GqlWorkingTypes *row, const char *name, const char *key,
+						const GqlValueType *owner, const GqlValueType *result,
+						bool is_key, bool ordered)
+{
+	GqlStatementTypes special = {.input = *input};
+	GqlStatementTypes property = {0};
+	GqlStatementTypes source = {0};
+	GqlStatementTypes element = {0};
+	const GqlValueType *binding;
+
+	VERIFY(expr && expr->kind == GQL_EXPR_PROPERTY);
+	VERIFY(expr->variable && !strcmp(expr->variable, name));
+	VERIFY(expr->property && !strcmp(expr->property, key));
+	check_expression_input(input, row, is_key, ordered);
+	/* 455 -> 488 -> 489 -> 448 or 449. A key reads the amended
+	 * record. A RETURN item inherits the table before row evaluation. */
+	gql_default_input(&special, &property);
+	VERIFY(gql_same_working_sites(&property.input, input));
+	gql_default_input(&property, &source);
+	VERIFY(gql_same_working_sites(&source.input, input));
+	gql_default_input(&source, &element);
+	VERIFY(gql_same_working_sites(&element.input, input));
+	binding = gql_closed_field_type(element.input.record, expr->variable);
+	if (is_key)
+		VERIFY(binding && !element.input.table->element->fields);
+	else
+	{
+		VERIFY(!binding && element.input.table != row->table);
+		binding = gql_closed_field_type(element.input.table->element, expr->variable);
+	}
+	VERIFY(binding && binding == gql_closed_field_type(row->record, expr->variable));
+	VERIFY(binding->family == owner->family && binding->nullable == owner->nullable);
+	VERIFY(binding->open && !gql_type_precedence(binding, owner));
+
+	/* §§20.1 SR 4-5 and 20.11 SR 1. The source inherits the
+	 * reference declaration, including OPTIONAL null extension. */
+	element.result = binding;
+	gql_default_output(&source, &element, true);
+	VERIFY(source.result == binding && !source.output.record && !source.output.table);
+	/* 488 has multiple children and SR 3 b) supplies its own result.
+	 * The IV011 union remains nullable even for a material source. */
+	gql_default_output(&property, &source, false);
+	VERIFY(!property.result && !property.output.record && !property.output.table);
+	property.result = gql_projection_site_type(expr, row->record, true);
+	VERIFY(property.result && property.result->family == GQL_TYPED_ANY);
+	VERIFY(property.result->nullable && !property.result->open && list_length(property.result->members) == 4);
+	VERIFY(!gql_type_precedence(property.result, gql_scalar_property_type()));
+	check_set_operand_type(property.result, result);
+	VERIFY(result->nullable && !result->open && list_length(result->members) == 4);
+	for (int i = 0; i < 4; i++)
+	{
+		static const uint32 families[] = {
+			GQL_TYPED_BOOL, GQL_TYPED_DEC, GQL_TYPED_FLOAT, GQL_TYPED_STRING
+		};
+		const GqlValueType *part = list_nth(property.result->members, i);
+		const GqlValueType *published = list_nth(result->members, i);
+
+		VERIFY(part->family == families[i] && published->family == families[i]);
+		VERIFY(part->nullable && published->nullable);
+		if (part->family == GQL_TYPED_DEC)
+		{
+			VERIFY(!part->deferred_exact_scale && part->scale == GQL_MAX_EXACT_SCALE);
+			VERIFY(!published->deferred_exact_scale && published->scale == GQL_MAX_EXACT_SCALE);
+		}
+	}
+	gql_default_output(&special, &property, true);
+	VERIFY(special.result == property.result && !special.output.record && !special.output.table);
+}
+
+PG_FUNCTION_INFO_V1(pg_gql_test_property_inheritance);
+
+Datum
+pg_gql_test_property_inheritance(PG_FUNCTION_ARGS pg_attribute_unused())
+{
+	static const char *const roots[] = {
+		"MATCH (n:SiteOwner)-[e:SiteLink]->() OPTIONAL MATCH (z:SiteNobody)",
+		"MATCH (n:SiteOwner)-[e:SiteNoLink]->() OPTIONAL MATCH (z:SiteNobody)",
+		"MATCH (z:SiteAnchor) OPTIONAL MATCH (n:SiteOwner)-[e:SiteLink]->()",
+		"MATCH (z:SiteAnchor) OPTIONAL MATCH (n:SiteOwner)-[e:SiteNoLink]->()"
+	};
+	int         projections = 0;
+	int         keys = 0;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	for (int i = 0; i < lengthof(roots); i++)
+		for (int j = 0; j < 2; j++)
+		{
+			const char *name = j ? "e" : "n";
+			uint32      family = j ? GQL_TYPED_EDGE : GQL_TYPED_NODE;
+			const GqlQuery *control = fixed_result_query("ctx25", psprintf("%s RETURN %s AS owner_ref", roots[i], name));
+			const GqlValueType *owner = gql_closed_field_type(checked_return_row(control), "owner_ref");
+
+			VERIFY(owner && owner->family == family && owner->open && owner->nullable == (i >= 2));
+			for (int k = 0; k < 3; k++)
+				for (int ordered = 0; ordered < 2; ordered++)
+				{
+					const char *field = k == 2 ? "absent_key" : "word";
+					char       *term = psprintf(k == 1 ? "(%s).%s" : "%s.%s", name, field);
+					const char *sort = ordered ? psprintf(" ORDER BY %s", term) : "";
+					const GqlQuery *q = fixed_result_query("ctx25", psprintf("%s%s RETURN %s AS v", roots[i], sort, term));
+					const GqlValueType *result = gql_closed_field_type(checked_return_row(q), "v");
+					const GqlExpr *expr;
+					GqlReturnItemSites item;
+
+					VERIFY(result && list_length(q->projections) == 1);
+					VERIFY(list_length(q->input_page.order_by) == ordered);
+					expr = linitial(q->projections);
+					item = gql_ungrouped_item(q->sites, expr);
+					VERIFY(item.row == item.operand && item.declared->ordered == (ordered != 0));
+					check_property_defaults(expr, item.declared, item.row, name, field, owner, result, false, ordered);
+					projections++;
+					if (ordered)
+					{
+						const GqlPageClause *page = &q->input_page;
+						const GqlPageSites *sites = check_bound_page(page, page->order_by, 3, 0, false);
+						const GqlOrderKey *order = linitial(page->order_by);
+
+						VERIFY(item.declared->table == sites->order_result);
+						VERIFY(!gql_type_precedence(item.row->record, sites->key.record));
+						check_property_defaults(order->expr, &sites->key, &sites->key, name, field, owner, result, true, true);
+						keys++;
+					}
+				}
+		}
+	VERIFY(projections == 48 && keys == 24);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
