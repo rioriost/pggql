@@ -4373,6 +4373,130 @@ BEGIN
     END LOOP;
 END $wide_choice_aggregates$;
 
+-- §§19.5 GR 2–3 and 20.21 GR 5. A null predicate consumes the
+-- aggregate's GQL value, even when its last significant digit falls
+-- beyond the precision of the SQL numeric carrier.
+DO $wide_unit_null_tests$
+DECLARE
+    args gql.parameter[];
+    places int;
+    arg text;
+    sign_text text;
+    op text;
+    term text;
+    probe record;
+    src record;
+    item record;
+    negated boolean;
+    q text;
+    hit boolean;
+    got boolean[];
+    detail text;
+BEGIN
+    FOREACH places IN ARRAY ARRAY[16382,16383] LOOP
+        args := ARRAY[ROW('i',gql.pack_property_scalar(1::integer))::gql.parameter,
+                      ROW('j',gql.pack_property_scalar(1::bigint))::gql.parameter,
+                      ROW('s',gql.pack_exact_scalar(('1e-'||places)::numeric))::gql.parameter];
+        FOREACH arg IN ARRAY ARRAY['$i','$j'] LOOP
+            FOREACH sign_text IN ARRAY ARRAY['','+','-'] LOOP
+                FOREACH op IN ARRAY ARRAY['%s','MIN(%s)','MAX(%s)','SUM(%s)','AVG(%s)'] LOOP
+                    term := format(op,'($s*(('||sign_text||arg||')/2))');
+                    ASSERT pg_temp.numeric_site('RETURN '||term||' AS v','DECIMAL',true,places+1000,args),term;
+                    FOR probe IN SELECT * FROM (VALUES
+                        ('>0',sign_text<>'-'),('<0',sign_text='-'),(' IS NULL',false),(' IS NOT NULL',true)
+                    ) t(suffix,wanted) LOOP
+                        q := 'RETURN '||term||probe.suffix||' AS v';
+                        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                        SELECT v INTO STRICT hit FROM gql.request(q,args) t(v boolean);
+                        ASSERT hit=probe.wanted,q;
+                    END LOOP;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+
+    -- An empty match has no unit to evaluate. OPTIONAL supplies one.
+    -- Distinguish a NULL result from no row and from a reached error.
+    args := ARRAY[ROW('s',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    FOR src IN SELECT * FROM (VALUES
+        ('',1),('MATCH (:N) ',2),('OPTIONAL MATCH (:Missing) ',1),('MATCH (:Missing) ',0)
+    ) t(prefix,n) LOOP
+        FOREACH op IN ARRAY ARRAY['MIN','MAX','SUM','AVG'] LOOP
+            FOR item IN SELECT * FROM (VALUES
+                ('#',false),('1/0',false),('CASE WHEN TRUE THEN # ELSE 1/0 END',false),
+                ('(CASE WHEN TRUE THEN # ELSE 0 END)+1',false),
+                ('(CASE WHEN TRUE THEN # ELSE 0 END)+NULLIF(1,1)',true),
+                ('NULLIF(#,#)',true),('(#*(1/2))+1',false),('COALESCE(#,1/0)+1',false)
+            ) t(expr,missing) LOOP
+                term := op||'('||replace(item.expr,'#','($s*(1/2))')||')';
+                FOREACH negated IN ARRAY ARRAY[false,true] LOOP
+                    q := src.prefix||'RETURN '||term||CASE WHEN negated THEN ' IS NOT NULL' ELSE ' IS NULL' END||' AS v';
+                    ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                    BEGIN
+                        got := ARRAY(SELECT v FROM gql.request(q,args) t(v boolean));
+                        ASSERT src.n=0 OR item.expr<>'1/0',q;
+                        ASSERT got=array_fill(item.missing<>negated,ARRAY[src.n]),q;
+                    EXCEPTION WHEN division_by_zero THEN
+                        GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                        ASSERT src.n>0 AND item.expr='1/0' AND detail='Status: error: data exception - division by zero',q;
+                    END;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $wide_unit_null_tests$;
+
+-- §20.20 GR 1-3. Boolean grouping can place the consuming predicate
+-- below a logical operator, a truth test or another comparison.
+DO $wide_unit_boolean$
+DECLARE
+    args constant gql.parameter[] :=
+        ARRAY[ROW('s',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter];
+    product constant text := '($s*(1/2))';
+    missing boolean;
+    input text;
+    agg text;
+    eliminated boolean;
+    positive boolean;
+    probe record;
+    q text;
+    hit boolean;
+BEGIN
+    FOREACH missing IN ARRAY ARRAY[false,true] LOOP
+        input := CASE WHEN missing THEN 'NULLIF('||product||','||product||')' ELSE product END;
+        FOREACH agg IN ARRAY ARRAY['MIN','MAX','SUM','AVG','COUNT'] LOOP
+            eliminated := missing AND agg<>'COUNT';
+            positive := CASE WHEN NOT missing THEN true WHEN agg='COUNT' THEN false END;
+            FOR probe IN SELECT * FROM (VALUES
+                ('NOT # IS NULL',NOT eliminated), ('NOT (# IS NULL)',NOT eliminated),
+                ('# IS NULL AND TRUE',eliminated), ('# IS NOT NULL OR FALSE',NOT eliminated),
+                ('(# IS NULL) IS FALSE',NOT eliminated), ('(# IS NULL) IS NOT UNKNOWN',true),
+                ('# IS NULL OR # IS NOT NULL',true), ('(# IS NULL)=TRUE',eliminated),
+                ('(# IS NULL)=(# IS NULL)',true), ('# IS NULL OR #>0',eliminated OR positive),
+                ('(#>0) AND TRUE',positive), ('NOT #>0',NOT positive),
+                ('(#>0)=TRUE',positive), ('(#>0) IS UNKNOWN',eliminated),
+                ('((# IS NULL) IS FALSE) IS TRUE',NOT eliminated),
+                ('NOT (# IS NOT NULL AND (NOT # IS NULL))',eliminated),
+                ('DISTINCT # IS NULL',eliminated), ('ALL # IS NULL',eliminated)
+            ) t(expr,wanted) LOOP
+                q := 'RETURN '||replace(probe.expr,'#',agg||'('||input||')')||' AS v';
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                SELECT v INTO STRICT hit FROM gql.request(q,args) t(v boolean);
+                ASSERT hit IS NOT DISTINCT FROM probe.wanted,q;
+            END LOOP;
+            FOREACH q IN ARRAY ARRAY[
+                'RETURN DISTINCT '||agg||'('||input||') IS NULL AS v ORDER BY v',
+                'RETURN '||agg||'(DISTINCT '||input||') IS NULL AS v',
+                'RETURN '||agg||'(ALL '||input||') IS NULL AS v'
+            ] LOOP
+                ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND NOT EXISTS (SELECT FROM gql.flag(q,'ctx25')),q;
+                SELECT v INTO STRICT hit FROM gql.request(q,args) t(v boolean);
+                ASSERT hit=eliminated,q;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+END $wide_unit_boolean$;
+
 BEGIN;
 -- §§4.16.5.1 D8–9 and 20.21 SR 2. The input frame can cross NEXT
 -- either before or after CAST. Inspect the target before evaluating it.

@@ -32133,7 +32133,7 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 		  (ref->unit_numeric_reduction &&
 		   (ref->aggregate == GQL_AGG_SUM || ref->aggregate == GQL_AGG_AVG))) ||
 		!ref->staged_scalar_input ||
-		(ref->staged_input_sql && (!plan->nested_fixed || !source->unit_extremum_compare)) ||
+		(ref->staged_input_sql && (!plan->nested_fixed || !source->unit_predicate)) ||
 		ref->unit_sort_aggregate || ref->order_key ||
 		ref->sort_repeats || ref->checked_distinct ||
 		!(operand = ref->operand) || operand->kind != GQL_EXPR_COMPOUND ||
@@ -32142,12 +32142,12 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 		return false;
 	/* On a unit table the only nonnull input is its own average.
 	 * Above the SQL carrier limit the declared AVG scale equals the
-	 * input scale. Keep the value private until the comparison. */
+	 * input scale. Keep the value private until the predicate. */
 	if (ref->aggregate == GQL_AGG_AVG)
 	{
 		int64		scale;
 
-		if (ref->type != NUMERICOID || !source->unit_extremum_compare)
+		if (ref->type != NUMERICOID || !source->unit_predicate)
 			return false;
 		scale = exact_descriptor_scale(exact_operand_scale(operand, false));
 		if (scale <= GQL_MAX_EXACT_SCALE || scale > GQL_MAX_WIDE_EXACT_SCALE)
@@ -32156,25 +32156,25 @@ wide_unit_exact_input(const GqlScalarExpr *expr, const GqlScalarSource *source, 
 	/* DISTINCT cannot remove a duplicate from this admitted unit-table operand. */
 	input = (GqlScalarSource) {.row_inputs = "i.c1", .has_framed_inputs = operand->has_framed_inputs};
 	value = operand->compound;
-	/* §§20.7 GR 2, 20.9 and 20.21 GR 5. A unit comparison can
+	/* §§20.7 GR 2, 20.9 and 20.21 GR 5. A unit predicate can
 	 * consume the same exact arithmetic as a scalar comparison. Check
 	 * the whole expression, including the selected values of choices.
 	 * Its operands need not have the same scale. Converting either
 	 * primary to SQL numeric here could discard significant digits
-	 * before the comparison, even for an aggregate over just one row. */
-	if (source->unit_extremum_compare && ordinary_scalar_arithmetic(value) &&
+	 * before the predicate, even for an aggregate over just one row. */
+	if (source->unit_predicate && ordinary_scalar_arithmetic(value) &&
 		(!plan->nullable_match || row_independent_exact_expression(value)))
 		return wide_exact_arithmetic(value, &input);
 	if (ref->aggregate == GQL_AGG_SUM || ref->aggregate == GQL_AGG_AVG)
 	{
-		const GqlScalarExpr *compare = source->unit_extremum_compare;
+		const GqlScalarExpr *predicate = source->unit_predicate;
 
 		if (unit_extremum_plain_arithmetic(value))
 			return wide_exact_arithmetic(value, &input);
-		/* §20.7 SR 1 b). A direct comparison or an operator that
+		/* §20.7 SR 1 b). A direct predicate or an operator that
 		 * consumes a private exact input need not materialize the input as
 		 * SQL numeric. Keep NULLIF and its searched CASE equivalent. */
-		return (private_input || (compare && (compare->left == expr || compare->right == expr))) &&
+		return (private_input || (predicate && (predicate->left == expr || predicate->right == expr))) &&
 			(is_choice(value) || value->kind == GQL_SCALAR_NULLIF) &&
 			wide_exact_helpers_available() && unit_wide_exact_choice(value, &input);
 	}
@@ -32272,7 +32272,7 @@ static bool
 wide_unit_reduction_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource *source,
 							   const GqlScalarExpr *target)
 {
-	const GqlScalarExpr *compare = source ? source->unit_extremum_compare : NULL;
+	const GqlScalarExpr *compare = source ? source->unit_predicate : NULL;
 	const GqlScalarExpr *operands[2];
 	bool		compared = false;
 	bool		found = false;
@@ -32281,7 +32281,7 @@ wide_unit_reduction_arithmetic(const GqlScalarExpr *expr, const GqlScalarSource 
 		(expr->kind != GQL_SCALAR_SUBTRACT && expr->kind != GQL_SCALAR_ADD &&
 		 expr->kind != GQL_SCALAR_MULTIPLY && expr->kind != GQL_SCALAR_DIVIDE))
 		return false;
-	if (compare)
+	if (compare && compare->kind == GQL_SCALAR_COMPARE)
 	{
 		const GqlScalarExpr *peer = NULL;
 		bool		binding = target && target->kind == GQL_SCALAR_REFERENCE &&
@@ -34265,18 +34265,18 @@ emit_scalar_comparison(StringInfo sql, const GqlScalarExpr *expr,
 	if (expr->request_semantics &&
 		(wide_exact_value(left, source) || wide_exact_value(right, source) ||
 		 (left->kind == GQL_SCALAR_CASE_OPERAND && source && source->case_operand_type == BYTEAOID) ||
-		 (source && source->unit_extremum_compare == expr &&
+		 (source && source->unit_predicate == expr &&
 		  (wide_unit_exact_value(left, source) || wide_unit_exact_value(right, source)))) &&
 		wide_comparison_peer(left, source) &&
 		wide_comparison_peer(right, source) && wide_exact_comparison_available())
 	{
 		appendStringInfoString(sql, "gql._wide_exact_compare(");
-		if (source && source->unit_extremum_compare == expr && wide_unit_exact_value(left, source))
+		if (source && source->unit_predicate == expr && wide_unit_exact_value(left, source))
 			emit_wide_unit_exact_value(sql, left, source);
 		else
 			emit_wide_exact_comparison_operand(sql, left, source, conditional);
 		appendStringInfoString(sql, ", ");
-		if (source && source->unit_extremum_compare == expr && wide_unit_exact_value(right, source))
+		if (source && source->unit_predicate == expr && wide_unit_exact_value(right, source))
 			emit_wide_unit_exact_value(sql, right, source);
 		else
 			emit_wide_exact_comparison_operand(sql, right, source, conditional);
@@ -39185,6 +39185,21 @@ emit_scalar_conditional_body(StringInfo sql, const GqlScalarExpr *expr,
 		appendStringInfo(sql, ", " INT64_FORMAT ")%s", scale.value, jsonb ? ")" : "");
 }
 
+/* Boolean grouping does not introduce another value expression. Keep
+ * track of the current predicate, without passing a comparison into
+ * a CASE arm or treating a truth test as a test of its numeric input. */
+static const GqlScalarExpr *
+unit_predicate(const GqlScalarExpr *expr)
+{
+	if (expr && (expr->kind == GQL_SCALAR_COMPARE ||
+				 expr->kind == GQL_SCALAR_AND || expr->kind == GQL_SCALAR_OR ||
+				 expr->kind == GQL_SCALAR_XOR || expr->kind == GQL_SCALAR_NOT ||
+				 (expr->kind == GQL_SCALAR_IS_TEST &&
+				  (gql_is_truth_test(expr->comparison) || expr->left->kind == GQL_SCALAR_REFERENCE))))
+		return expr;
+	return NULL;
+}
+
 static void
 emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 				  const GqlScalarSource *source, bool conditional)
@@ -39198,6 +39213,8 @@ emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 	 * trigonometric functions, temporal constructors, list constructors,
 	 * and conditional expressions.
 	 */
+	GqlScalarSource nested;
+
 	check_stack_depth();
 	if (expr->assignment_test)
 	{
@@ -39232,6 +39249,14 @@ emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 	if (source != NULL && source->compile_predicate_probes &&
 		emit_native_predicate_program(sql, expr, source))
 		return;
+	if (source && source->unit_predicate &&
+		(source->unit_predicate->left == expr || source->unit_predicate->right == expr) &&
+		unit_predicate(expr))
+	{
+		nested = *source;
+		nested.unit_predicate = expr;
+		source = &nested;
+	}
 	switch (expr->kind)
 	{
 		case GQL_SCALAR_FIELD:
@@ -39393,6 +39418,12 @@ emit_scalar_value(StringInfo sql, const GqlScalarExpr *expr,
 			appendStringInfoString(sql, "pg_catalog.to_jsonb((");
 			if (gql_is_truth_test(expr->comparison))
 				emit_scalar_boolean(sql, expr->left, source, conditional);
+			/* §19.5 GR 2–3. Evaluate the unit aggregate once, including
+			 * any NULL elimination warning, without requiring its exact
+			 * value to fit in the public SQL numeric representation. */
+			else if (source && source->unit_predicate == expr &&
+					 wide_unit_exact_value(expr->left, source) && wide_exact_helpers_available())
+				emit_wide_unit_exact_value(sql, expr->left, source);
 			else if (wide_exact_value(expr->left, source) && wide_exact_helpers_available())
 				emit_wide_exact_comparison_operand(sql, expr->left, source, conditional);
 			else
@@ -41755,8 +41786,7 @@ emit_staged_result_scalar(StringInfo sql, const GqlQueryPlan *plan, const GqlExp
 {
 	GqlScalarSource source = {.staged_result_plan = plan, .result_raw = raw,
 		.grouped_unit_scalar = expr->unit_scalar && plan->grouped_result,
-		.unit_extremum_compare = expr->unit_scalar && expr->compound &&
-			expr->compound->kind == GQL_SCALAR_COMPARE ? expr->compound : NULL,
+		.unit_predicate = expr->unit_scalar ? unit_predicate(expr->compound) : NULL,
 		.element_result_type = expr->element_graph != NULL ? expr->type : InvalidOid};
 
 	if (expr->scalar_program != NULL)

@@ -1673,6 +1673,10 @@ class InventoryTests(unittest.TestCase):
             ("fractional_sites", ("4.16.5.1:D9", "4.16.5.2:D19", "20.7:GR2", "20.9:SR8", "20.9:GR3", "20.21:GR5")),
             ("integer_choice_sites", ("4.16.5.1:D9", "4.16.5.2:D19", "20.7:GR2", "20.9:SR8", "20.21:SR2")),
             ("wide_choice_aggregates", ("4.16.5.2:D19", "20.7:GR2", "20.9:GR3", "20.21:GR5")),
+            ("wide_unit_null_tests", ("4.16.5.2:D19", "19.5:GR1", "19.5:GR2", "19.5:GR3",
+                                      "20.9:SR8", "20.9:GR3", "20.9:GR5", "20.9:GR7", "20.21:GR5")),
+            ("wide_unit_boolean", ("19.5:GR1", "19.5:GR2", "19.5:GR3", "20.9:GR3",
+                                   "20.9:GR5", "20.9:GR7", "20.20:GR1", "20.20:GR2", "20.20:GR3", "20.21:GR5")),
             ("wide_exists_projection", ("4.16.5.2:D19", "19.4:GR1", "20.9:GR3", "20.21:GR5")),
             ("wide_reference_bound", ("4.16.5.1:D9", "20.21:SR2")),
         ):
