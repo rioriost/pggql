@@ -3546,6 +3546,10 @@ SELECT gql.request('USE /lean_model INSERT (:N {i:8})');"
     let fresh := token == some ⟨1,some 2⟩
     modelCheck s!"name {i}" s!"USE {path}lean_model MATCH (n:N) RETURN n.i = 8 AS v" "v::text" (toString fresh)
   IO.println "SELECT gql.request('DROP GRAPH lean_model SESSION CLOSE');"
+  -- §4.6.2 D5. Observing an execution error inside a DO block leaves
+  -- the enclosing transaction unable to commit. Roll back each group
+  -- of negative probes after checking its diagnostics.
+  IO.println "BEGIN;"
   for nullable in [false,true] do
     let suffix := if nullable then "" else " NOT NULL"
     for (i,(source,value)) in [("TRUE",PlainValue.boolean true),("FALSE",.boolean false),
@@ -3558,6 +3562,7 @@ SELECT gql.request('USE /lean_model INSERT (:N {i:8})');"
         let v := (value.map fun x => PlainValue.chars x.toList).getD .null
         modelLet s!"string {nullable} {band.upper} {i}" ty ((value.map sqlText).getD "NULL")
           ⟨.chars band,nullable⟩ v
+  IO.println "ROLLBACK;"
 
 
 /-- Only the inserted material tags are used here. Their payloads
@@ -5853,28 +5858,36 @@ private def emitSyntaxChecks : IO Unit := do
   emitQuotedChecks
   emitTableChecks
   emitSortChecks
+  IO.println "BEGIN;"
   emitFrameChecks
   emitExactChecks
+  IO.println "ROLLBACK;"
   emitIdentityChecks
   emitWorkingChecks
   emitLinearChecks
   emitJoinChecks
   emitModelChecks
+  IO.println "BEGIN;"
   emitUnionChecks
   emitOctetChecks
   emitMantissaChecks
   emitOctetConversionChecks
   emitChoiceChecks
+  IO.println "ROLLBACK;"
   emitTerminalChecks
   emitSiteChecks
   emitAgentChecks
   emitPrivateChecks
   emitBagChecks
   emitTransferChecks
+  IO.println "BEGIN;"
   emitClosedChecks
+  IO.println "ROLLBACK;"
   emitCallChecks
   emitCorrelationChecks
+  IO.println "BEGIN;"
   emitCandidateChecks
+  IO.println "ROLLBACK;"
   let check := fun (name statement : String) (ok : Bool) =>
     conversionCheck ("syntax " ++ name)
       s!"(SELECT v::text FROM gql.request({sqlText ("USE lean_typed " ++ statement)}) AS t(v boolean))"
@@ -8114,9 +8127,11 @@ SET client_min_messages = notice;"
       s!"(SELECT v::text FROM gql.request({sqlText program}{args}) AS t(v numeric))"
       success (toString k)
   let divide := "{ RETURN $k / 0 AS v }"
+  IO.println "BEGIN;"
   scopeCheck "error"
     s!"(SELECT v::text FROM gql.request({sqlText divide}{supplied}) AS t(v numeric))"
     (.failed .zeroDivision)
+  IO.println "ROLLBACK;"
   scopeCheck "restored"
     "(SELECT v::text FROM gql.request('RETURN $k AS v') AS t(v numeric))" success "7"
   scopeCheck "insert" (scopeDdl "USE lean_scope INSERT (:P {i:7}),(:P {i:9})") (.ok .omitted) "0"
@@ -8297,7 +8312,9 @@ SELECT gql.request('USE lean_endpoints INSERT (:S)-[:R]->(:T)');"
   let removed := removeProperties (fun i => some (prior i)) [1]
   emitBagComparison "USE lean_typed MATCH (a:S)-[e:R]->{2}(b:T) REMOVE a.i RETURN a.i IS NULL AS v"
     "v boolean" "v::text" [toString (removed 1).isNone] (request := true)
+  IO.println "BEGIN;"
   emitArithmeticChecks
+  IO.println "ROLLBACK;"
   IO.println "SELECT gql.request('DROP GRAPH lean_typed');"
 
 private def emitSubtypeProbe : IO Unit := do
