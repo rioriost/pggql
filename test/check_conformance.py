@@ -1646,6 +1646,12 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(rules[key].verdict, "partial", key)
             self.assertIn("query_minimum/parameter_null_projections", rules[key].tests.split(), key)
             self.assertIn("query_minimum/parameter_projection_peers", rules[key].tests.split(), key)
+        for key in ("20.4:SR3", "20.21:SR3", "20.24:SR1", "22.1:SR5"):
+            self.assertIn("query_minimum/parameter_slice_lengths", rules[key].tests.split(), key)
+            if key != "20.21:SR3":
+                self.assertIn("query_minimum/parameter_character_operands", rules[key].tests.split(), key)
+                self.assertIn("query_minimum/parameter_character_controls", rules[key].tests.split(), key)
+            self.assertEqual(rules[key].verdict, "partial", key)
         for key in ("20.4:SR3", "22.1:SR5"):
             self.assertEqual(rules[key].verdict, "partial", key)
             self.assertIn("query_minimum/saved_parameter_overrides", rules[key].tests.split(), key)

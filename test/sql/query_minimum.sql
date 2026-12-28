@@ -3147,6 +3147,266 @@ BEGIN
     ASSERT pg_temp.comparison_sites(q,args,'v8','numeric',4)=2,q;
     ASSERT pg_temp.check_parameter_projection(q||',$p AS v',args,'DECIMAL',4),q;
 END $comparison_parameter_sites$;
+
+-- §§20.4 SR 3, 20.24 SR 1–4 and 22.1 SR 5. Infer STRING for the
+-- character operand, including a trim character. Lengths are literals.
+DO $parameter_character_operands$
+DECLARE
+    t record;
+    frame gql.property_scalar;
+    args gql.parameter[];
+    q text;
+    flags jsonb;
+    detail text;
+    accepted integer := 0;
+    wrong_layout integer := 0;
+    incompatible integer := 0;
+BEGIN
+    FOR t IN SELECT * FROM (VALUES
+        ('LEFT($p,1)',NULL),('RIGHT($p,1)',NULL),('TRIM($p)',NULL),
+        ('LEFT(RIGHT($p,2),1)',NULL),('UPPER(LEFT($p,1))',NULL),
+        ('UPPER($p)',NULL),('LEFT(UPPER($p),1)',NULL),
+        ('TRIM($p FROM ''x'')','GF06'),('TRIM(''x'' FROM $p)','GF06'),
+        ('BTRIM($p,''x'')','GF05')
+    ) operands(expr,feature)
+    CROSS JOIN (VALUES
+        ('RETURN $p AS v,%s AS b',1,false),
+        ('RETURN %s AS b,$p AS v',1,false),
+        ('MATCH (:Missing) RETURN $p AS v,%s AS b',0,false),
+        ('MATCH (:N) RETURN $p AS v,%s AS b',2,false),
+        ('RETURN $p AS v,%s AS b NEXT RETURN v,b',1,false),
+        ('RETURN $p AS v,EXISTS { RETURN %s AS m } AS b',1,true),
+        ('RETURN $p AS v,TRUE AS b ORDER BY %s',1,true)
+    ) forms(pattern,n,boolean_result)
+    LOOP
+        q:=format(t.pattern,t.expr);
+        flags:=pg_temp.arm_features(q,q,1,'GQ20','NEXT');
+        IF t.feature IS NOT NULL THEN
+            flags:=flags||jsonb_build_array(jsonb_build_array(t.feature,strpos(q,t.expr)));
+        END IF;
+        IF strpos(q,'ORDER BY')>0 THEN
+            flags:=flags||jsonb_build_array(jsonb_build_array('GQ14',strpos(q,t.expr)));
+        END IF;
+        ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+        FOREACH frame IN ARRAY ARRAY[NULL::gql.property_scalar,gql.pack_null_parameter('text')] LOOP
+            args:=ARRAY[ROW('p',frame)::gql.parameter];
+            ASSERT pg_temp.check_parameter_projection(q,args,'STRING',0),q;
+            IF t.boolean_result THEN
+                ASSERT (SELECT v IS NULL AND b IS TRUE FROM gql.request(q,args)
+                        r(v gql.property_scalar,b boolean)),q;
+            ELSE
+                ASSERT (SELECT count(*)=t.n AND count(v)+count(b)=0 FROM gql.request(q,args)
+                        r(v gql.property_scalar,b gql.property_scalar)),q;
+                -- The old BOOL/text pair returned identical NULLs. Check
+                -- its rejection even on a table with no delivered rows.
+                BEGIN
+                    IF starts_with(t.pattern,'RETURN %s') THEN
+                        PERFORM FROM gql.request(q,args) r(b text,v boolean);
+                    ELSE
+                        PERFORM FROM gql.request(q,args) r(v boolean,b text);
+                    END IF;
+                    RAISE EXCEPTION 'accepted BOOL and text for %',q;
+                EXCEPTION WHEN datatype_mismatch THEN
+                    GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                    ASSERT detail='',q;
+                    wrong_layout:=wrong_layout+1;
+                END;
+            END IF;
+            accepted:=accepted+1;
+        END LOOP;
+        IF t.boolean_result THEN CONTINUE; END IF;
+        FOREACH frame IN ARRAY ARRAY[gql.pack_null_parameter('bool'),gql.pack_null_parameter('int4')] LOOP
+            args:=ARRAY[ROW('p',frame)::gql.parameter];
+            BEGIN
+                PERFORM FROM gql.request(q,args) r(v gql.property_scalar,b gql.property_scalar);
+                RAISE EXCEPTION 'accepted a non-string declaration in %',q;
+            EXCEPTION WHEN SQLSTATE '42000' THEN
+                GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+                ASSERT detail='Status: error: syntax error or access rule violation',q;
+                incompatible:=incompatible+1;
+            END;
+        END LOOP;
+    END LOOP;
+    ASSERT accepted=140 AND wrong_layout=100 AND incompatible=100;
+END $parameter_character_operands$;
+
+-- Reuse the occurrence check on both appearances of $p, then check
+-- the declaration of the function result itself under the name v.
+DO $parameter_character_controls$
+DECLARE
+    expr text;
+    q text;
+    flags jsonb;
+    frame gql.property_scalar;
+    args gql.parameter[];
+    detail text;
+    checked integer := 0;
+BEGIN
+    FOREACH expr IN ARRAY ARRAY[
+        'LEFT($p,1)','RIGHT($p,1)','TRIM($p)','LEFT(RIGHT($p,2),1)',
+        'TRIM(CAST(''x'' AS STRING) FROM $p)','TRIM($p FROM CAST(''x'' AS STRING))',
+        'TRIM($s FROM $p)','TRIM($p FROM $s)','TRIM($x FROM $p)','TRIM($p FROM $x)'
+    ] LOOP
+        q:='RETURN $p AS src,'||expr||' AS v';
+        flags:=pg_temp.arm_features(q,q,1,'GA05','CAST');
+        IF strpos(expr,' FROM ')>0 THEN
+            flags:=flags||jsonb_build_array(jsonb_build_array('GF06',strpos(q,'TRIM')));
+        END IF;
+        ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+        FOREACH frame IN ARRAY ARRAY[NULL::gql.property_scalar,gql.pack_null_parameter('text')] LOOP
+            args:=ARRAY[ROW('p',frame)::gql.parameter,
+                        ROW('s',gql.pack_null_parameter('text'))::gql.parameter,
+                        ROW('x',gql.pack_property_scalar(convert_to('x','UTF8')))::gql.parameter];
+            IF frame IS NULL THEN
+                ASSERT pg_temp.comparison_sites(q,args,'p','gql.property_scalar',0)=2,q;
+            END IF;
+            ASSERT pg_temp.check_parameter_projection(q,args,'STRING',0),q;
+            ASSERT (SELECT src IS NULL AND v IS NULL FROM gql.request(q,args)
+                    r(src gql.property_scalar,v gql.property_scalar)),q;
+            checked:=checked+1;
+        END LOOP;
+    END LOOP;
+    ASSERT checked=20;
+
+    -- The operand is sufficient even without a separate projection
+    -- of $p, including when a different CASE arm supplies the value.
+    FOREACH expr IN ARRAY ARRAY['LEFT($p,1)','RIGHT($p,1)','TRIM($p)'] LOOP
+        FOREACH q IN ARRAY ARRAY['RETURN '||expr||' AS v',
+                                'RETURN CASE WHEN FALSE THEN '||expr||' ELSE ''z'' END AS v'] LOOP
+            ASSERT pg_temp.check_shared_headings(q,''),q;
+            FOREACH frame IN ARRAY ARRAY[NULL::gql.property_scalar,gql.pack_null_parameter('text')] LOOP
+                args:=ARRAY[ROW('p',frame)::gql.parameter];
+                IF frame IS NULL THEN
+                    ASSERT pg_temp.comparison_sites(q,args,'p','gql.property_scalar',0)=1,q;
+                END IF;
+                ASSERT pg_temp.check_parameter_projection(q,args,'STRING',0),q;
+                ASSERT (SELECT CASE WHEN strpos(q,'CASE')>0 THEN
+                            (gql.unpack_property_scalar(v)).utf8=convert_to('z','UTF8')
+                        ELSE v IS NULL END FROM gql.request(q,args) r(v gql.property_scalar)),q;
+                checked:=checked+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT checked=32;
+
+    -- CAST supplies the function's input type. Its source parameter
+    -- retains its own declaration, including the host default.
+    q:='RETURN $p AS v,LEFT(CAST($p AS STRING),1) AS b';
+    ASSERT pg_temp.check_shared_headings(q,'',pg_temp.arm_features(q,q,1,'GA05','CAST')),q;
+    FOREACH frame IN ARRAY ARRAY[NULL::gql.property_scalar,gql.pack_null_parameter('bool')] LOOP
+        args:=ARRAY[ROW('p',frame)::gql.parameter];
+        ASSERT pg_temp.check_parameter_projection(q,args,'BOOL',0),q;
+        ASSERT (SELECT v IS NULL AND b IS NULL FROM gql.request(q,args) r(v boolean,b text)),q;
+    END LOOP;
+
+    -- §20.25. Byte strings are a separate, optional domain.
+    q:='RETURN LEFT(CAST(NULL AS BYTES),1) AS l,RIGHT(CAST(NULL AS BYTES),1) AS r,
+               TRIM(CAST(NULL AS BYTES)) AS b';
+    flags:=pg_temp.arm_features(q,q,1,'GA05','CAST')
+         ||pg_temp.arm_features(q,q,1,'GV35','BYTES')
+         ||pg_temp.arm_features(q,q,1,'GF07','TRIM');
+    ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+    ASSERT (SELECT l IS NULL AND r IS NULL AND b IS NULL FROM gql.request(q)
+            t(l bytea,r bytea,b bytea)),q;
+    args:=ARRAY[ROW('p',gql.pack_null_parameter('text'))::gql.parameter];
+    FOREACH expr IN ARRAY ARRAY['TRIM(CAST(NULL AS BYTES) FROM $p)','TRIM($p FROM CAST(NULL AS BYTES))'] LOOP
+        q:='RETURN $p AS v,'||expr||' AS b';
+        flags:=pg_temp.arm_features(q,q,1,'GA05','CAST')
+             ||pg_temp.arm_features(q,q,1,'GV35','BYTES')
+             ||pg_temp.arm_features(q,q,1,'GF07','TRIM');
+        ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+        BEGIN
+            PERFORM FROM gql.request(q,args) r(v gql.property_scalar,b bytea);
+            RAISE EXCEPTION 'accepted mixed byte and character operands in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: syntax error or access rule violation',q;
+        END;
+    END LOOP;
+END $parameter_character_controls$;
+
+-- §20.24 <string length> and §20.21 SR 3. The numeric requirement
+-- is separate from IW006's choice of INT32 for an otherwise unknown
+-- parameter. A bare NULL literal is still subject to ID085.
+DO $parameter_slice_lengths$
+DECLARE
+    q text;
+    expr text;
+    frame gql.property_scalar;
+    args gql.parameter[];
+    t record;
+    ok boolean;
+    detail text;
+    n integer:=0;
+BEGIN
+    FOREACH expr IN ARRAY ARRAY['LEFT(''xy'',$p)','RIGHT(''xy'',($p))'] LOOP
+        FOR t IN SELECT * FROM (VALUES
+            ('RETURN $p AS v,%s AS b','v integer,b text',1),
+            ('RETURN %s AS b,$p AS v','b text,v integer',1),
+            ('MATCH (:Missing) RETURN $p AS v,%s AS b','v integer,b text',0),
+            ('MATCH (:N) RETURN $p AS v,%s AS b','v integer,b text',2),
+            ('RETURN $p AS v,%s AS b NEXT RETURN v,b','v integer,b text',1)
+        ) forms(pattern,layout,rows) LOOP
+            q:=format(t.pattern,expr);
+            ASSERT pg_temp.check_shared_headings(q,'',pg_temp.arm_features(q,q,1,'GQ20','NEXT')),q;
+            FOREACH frame IN ARRAY ARRAY[NULL::gql.property_scalar,gql.pack_null_parameter('int4')] LOOP
+                args:=ARRAY[ROW('p',frame)::gql.parameter];
+                ASSERT pg_temp.check_parameter_projection(q,args,'INT32',0),q;
+                EXECUTE format('SELECT count(*)=$3 AND count(v)=0 AND count(b)=0
+                    FROM gql.request($1,$2) r(%s)',t.layout) INTO ok USING q,args,t.rows;
+                ASSERT ok,q;
+                n:=n+1;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=20;
+
+    args:=ARRAY[ROW('p',NULL)::gql.parameter,ROW('q',NULL)::gql.parameter,
+                ROW('d',gql.pack_null_parameter('numeric',3))::gql.parameter];
+    FOR t IN SELECT * FROM (VALUES
+        ('LEFT(''ab'',$p)','INT32','int4',0,1),
+        ('RIGHT(X''12'',$p)','INT32','int4',0,1),
+        ('LEFT(''ab'',$p) AS b,$p=$d','DECIMAL','numeric',3,2),
+        ('$p=2.75 AS b,RIGHT(''ab'',$p)','DECIMAL','numeric',2,2),
+        ('LEFT(''ab'',$p) AS b,$p+1e0','FLOAT64','float8',10,2),
+        ('LEFT(''ab'',$p) AS b,NULLIF($p,''s'')','INT32','int4',0,2),
+        ('$q=$p AS b,RIGHT(''ab'',$p)','INT32','int4',0,2),
+        ('$p=$q AS b,$q=$d AS c,LEFT(''ab'',$p)','DECIMAL','numeric',3,2)
+    ) cases(body,kind,carrier,s,copies) LOOP
+        q:='RETURN '||t.body||' AS a';
+        ASSERT pg_temp.comparison_sites(q,args,'p',t.carrier::regtype,
+            CASE WHEN t.kind='DECIMAL' THEN t.s ELSE 0 END)=t.copies,q;
+        ASSERT pg_temp.check_parameter_projection(q||',$p AS v',args,t.kind,t.s),q;
+        n:=n+1;
+    END LOOP;
+    ASSERT n=28;
+    q:='RETURN LEFT($q,$p) AS s,RIGHT($q,$p) AS t';
+    ASSERT pg_temp.comparison_sites(q,args,'p','int4',0)=2;
+    ASSERT pg_temp.comparison_sites(q,args,'q','gql.property_scalar',0)=2;
+    ASSERT (SELECT r.s IS NULL AND r.t IS NULL FROM gql.request(q,args)
+            r(s gql.property_scalar,t gql.property_scalar));
+    q:='RETURN TRIM($p FROM $q) AS v';
+    ASSERT pg_temp.comparison_sites(q,args,'p','gql.property_scalar',0)=1;
+    ASSERT pg_temp.comparison_sites(q,args,'q','gql.property_scalar',0)=1;
+    ASSERT pg_temp.check_parameter_projection(q,args,'STRING',0);
+    FOREACH q IN ARRAY ARRAY[
+        'RETURN LEFT($p,$p) AS v',
+        'MATCH (:Missing) RETURN RIGHT($p,$p) AS v',
+        'RETURN CASE WHEN FALSE THEN LEFT($p,$p) ELSE ''x'' END AS v',
+        'RETURN LEFT(''xy'',NULL) AS v',
+        'RETURN RIGHT(''xy'',(NULL)) AS v'
+    ] LOOP
+        BEGIN
+            PERFORM FROM gql.request(q,args) r(v text);
+            RAISE EXCEPTION 'accepted inconsistent length in %',q;
+        EXCEPTION WHEN SQLSTATE '42000' THEN
+            GET STACKED DIAGNOSTICS detail=PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: syntax error or access rule violation',q;
+        END;
+    END LOOP;
+    ASSERT (SELECT v IS NULL FROM gql.request('RETURN LEFT(''xy'',CAST(NULL AS INT)) AS v') r(v text));
+END $parameter_slice_lengths$;
+
 DROP FUNCTION pg_temp.comparison_sites(text,gql.parameter[],text,regtype,integer);
 DROP FUNCTION pg_temp.check_parameter_projection(text,gql.parameter[],text,integer);
 

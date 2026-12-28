@@ -8976,6 +8976,8 @@ typedef struct GqlParameterUses
 	bool		visited;
 	bool		projected;
 	bool		arithmetic_peer;
+	bool		string_operand;
+	bool		slice_length;
 } GqlParameterUses;
 
 static bool
@@ -9068,6 +9070,15 @@ parameter_bound_peer(GqlParameterHint *hint, const GqlValue *value)
 	}
 }
 
+/* A saved STRING NULL has the text carrier. An explicit request
+ * frame or an override uses property_scalar instead. */
+static bool
+parameter_string_value(const GqlValue *v, uint32 family)
+{
+	return family == GQL_TYPED_STRING || v->bound_type == TEXTOID ||
+		(v->bound_isnull && v->bound_type == gql_type_oid("property_scalar"));
+}
+
 /* Collect local requirements first. A comparison to a declared
  * parameter can supply a missing type, but must not widen a type
  * already determined by a literal or a numeric operation. */
@@ -9112,13 +9123,10 @@ parameter_peer(GqlParser *parser, const GqlScalarExpr *operand,
 				uses->neighbors = lappend(uses->neighbors, other);
 			return;
 		}
-		/* A saved STRING NULL has the text carrier. An explicit
-		 * request frame or override uses property_scalar instead. */
 		family = scalar_literal_family(literal);
 		if (v->bound_type == BOOLOID || family == GQL_TYPED_BOOL)
 			hint->families |= GQL_TYPED_BOOL;
-		else if (v->bound_type == TEXTOID || family == GQL_TYPED_STRING ||
-				 (v->bound_isnull && v->bound_type == gql_type_oid("property_scalar")))
+		else if (parameter_string_value(v, family))
 			hint->families |= GQL_TYPED_STRING;
 		else
 			parameter_bound_peer(hint, v);
@@ -9187,6 +9195,34 @@ parameter_requirement(GqlParser *parser, const GqlScalarExpr *operand, uint32 fa
 		uses->families |= family;
 }
 
+/* A TRIM peer can be a byte string even without a byte literal here
+ * (for example a NEXT column). Two unframed parameters use the
+ * character overload. Leave unresolved expressions to the planner. */
+static bool
+parameter_trim_string_peer(const GqlScalarExpr *peer)
+{
+	const GqlValue *value = &peer->value;
+
+	if (peer->kind == GQL_SCALAR_CAST)
+		return peer->explicit_cast && gql_carrier_family(peer->type) == GQL_TYPED_STRING;
+	if (peer->kind != GQL_SCALAR_LITERAL || !direct_parameter_operand(peer))
+		return false;
+	return parameter_string_value(value, scalar_literal_family(peer)) ||
+		(value->request_null_families && untyped_null_literal(peer));
+}
+
+static void
+parameter_string_operand(GqlParser *parser, const GqlScalarExpr *operand)
+{
+	GqlParameterUses *uses = parameter_uses(parser, operand);
+
+	if (uses)
+	{
+		uses->families |= GQL_TYPED_STRING;
+		uses->string_operand = true;
+	}
+}
+
 static void
 collect_parameter_when(GqlParser *parser, const GqlScalarExpr *selector, const GqlScalarExpr *test)
 {
@@ -9246,6 +9282,25 @@ collect_parameter_uses(GqlParser *parser, GqlScalarExpr *expr, bool projected)
 				 expr->kind == GQL_SCALAR_NORMALIZE || expr->kind == GQL_SCALAR_UPPER ||
 				 expr->kind == GQL_SCALAR_LOWER)
 			parameter_requirement(parser, expr->left, GQL_TYPED_STRING);
+		/* §§20.24–25 share the numeric length, even for byte slices.
+		 * Do not infer a particular numeric type from it just yet. */
+		else if (expr->kind == GQL_SCALAR_LEFT || expr->kind == GQL_SCALAR_RIGHT)
+		{
+			GqlParameterUses *length = parameter_uses(parser, expr->right);
+
+			if (length)
+				length->slice_length = true;
+			if (!expr->byte_string_trim)
+				parameter_string_operand(parser, expr->left);
+		}
+		else if (expr->kind == GQL_SCALAR_TRIM && !expr->byte_string_trim)
+		{
+			/* The source is on the left, including in TRIM(x FROM y). */
+			if (!expr->right || parameter_trim_string_peer(expr->right))
+				parameter_string_operand(parser, expr->left);
+			if (expr->right && parameter_trim_string_peer(expr->left))
+				parameter_string_operand(parser, expr->right);
+		}
 		else if (expr->kind == GQL_SCALAR_NOT || expr->kind == GQL_SCALAR_CASE ||
 				 (expr->kind == GQL_SCALAR_IS_TEST && gql_is_truth_test(expr->comparison)))
 			parameter_requirement(parser, expr->left, GQL_TYPED_BOOL);
@@ -9297,6 +9352,7 @@ parameter_comparison_group(GqlParameterUses *first)
 	List	   *group = list_make1(first);
 	GqlParameterHint adjacent = {0};
 	GqlParameterHint fallback = {0};
+	bool		length = false;
 	ListCell   *cell;
 
 	first->visited = true;
@@ -9305,6 +9361,7 @@ parameter_comparison_group(GqlParameterUses *first)
 		GqlParameterUses *uses = lfirst(cell);
 		ListCell   *link;
 
+		length |= uses->slice_length;
 		fallback.families |= uses->implicit.families;
 		fallback.scale = Max(fallback.scale, uses->implicit.scale);
 		foreach(link, uses->neighbors)
@@ -9327,7 +9384,12 @@ parameter_comparison_group(GqlParameterUses *first)
 	 * Conflicting NULLIF hints do not impose a static type error. */
 	if (!adjacent.families)
 	{
-		if (fallback.families == GQL_TYPED_BOOL || fallback.families == GQL_TYPED_STRING ||
+		/* IW006 chooses INT32 for an unframed slice length only when
+		 * no concrete numeric type is available. A weak nonnumeric
+		 * NULLIF hint cannot override the length requirement. */
+		if (length && (!fallback.families || (fallback.families & (GQL_TYPED_BOOL | GQL_TYPED_STRING))))
+			adjacent.families = GQL_TYPED_INT;
+		else if (fallback.families == GQL_TYPED_BOOL || fallback.families == GQL_TYPED_STRING ||
 			!(fallback.families & ~(GQL_TYPED_INT | GQL_TYPED_DEC | GQL_TYPED_FLOAT)))
 			adjacent = fallback;
 		else
@@ -9372,16 +9434,17 @@ resolve_parameter_declarations(HTAB *parameters)
 		Oid			carrier = InvalidOid;
 		ListCell   *cell;
 
-		if (!uses->projected && !uses->arithmetic_peer && !uses->arithmetic.families &&
+		if (!uses->projected && !uses->string_operand && !uses->slice_length &&
+			!uses->arithmetic_peer && !uses->arithmetic.families &&
 			!uses->comparison.families && !uses->neighbors && !uses->implicit.families)
 			continue;
 		if (!uses->families && !uses->visited)
 			parameter_comparison_group(uses);
 		if (!uses->families)
 			continue;
-		if (uses->families == GQL_TYPED_BOOL)
+		if (uses->families == GQL_TYPED_BOOL && !uses->slice_length)
 			kind = GQL_PROPERTY_BOOL;
-		else if (uses->families == GQL_TYPED_STRING)
+		else if (uses->families == GQL_TYPED_STRING && !uses->slice_length)
 		{
 			kind = GQL_PROPERTY_STRING;
 			carrier = gql_type_oid("property_scalar");
