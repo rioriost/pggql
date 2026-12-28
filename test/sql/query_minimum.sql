@@ -12254,6 +12254,171 @@ BEGIN
 END $essential_comparison$;
 ROLLBACK;
 
+-- §§4.4.4 and 22.12 GR 2. Compare two references within each row.
+-- Anonymous matches repeat the same row, even for parallel edges
+-- or equal local IDs in separate graphs. DISTINCT must keep its value.
+BEGIN;
+DO $reference_distinct_parameters$
+DECLARE
+    graph_name text;
+    probe record;
+    item record;
+    args gql.parameter[];
+    q text;
+    wanted integer;
+    matched boolean;
+    cases integer := 0;
+BEGIN
+    FOREACH graph_name IN ARRAY ARRAY['ref_distinct_a','ref_distinct_b'] LOOP
+        PERFORM gql.request('CREATE GRAPH '||graph_name||' ANY');
+        EXECUTE format('INSERT INTO %I._ids(id,kind) VALUES (''1'',''n''),(''2'',''n''),(''3'',''e''),(''4'',''e'')',graph_name);
+        EXECUTE format('INSERT INTO %I.nodes(id,labels) VALUES (''1'',ARRAY[''Pair'']),(''2'',ARRAY[''Pair''])',graph_name);
+        EXECUTE format('INSERT INTO %I.edges(id,source,target,label)
+            VALUES (''3'',''1'',''2'',''Link''),(''4'',''1'',''2'',''Link'')',graph_name);
+    END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH ref_distinct_a');
+    FOR probe IN SELECT * FROM (VALUES
+        ('gql.node_reference'::regtype,gql.pack_node_reference('ref_distinct_a','1')::gql.property_scalar,
+         gql.pack_node_reference('ref_distinct_a','2')::gql.property_scalar,
+         gql.pack_node_reference('ref_distinct_b','1')::gql.property_scalar),
+        ('gql.edge_reference'::regtype,gql.pack_edge_reference('ref_distinct_a','3')::gql.property_scalar,
+         gql.pack_edge_reference('ref_distinct_a','4')::gql.property_scalar,
+         gql.pack_edge_reference('ref_distinct_b','3')::gql.property_scalar)
+    ) AS refs(carrier,a,b,peer) LOOP
+        FOR item IN SELECT * FROM (VALUES
+            (probe.a,probe.a,true),(probe.a,probe.b,false),(probe.a,probe.peer,false),
+            (NULL,probe.a,NULL),(probe.a,NULL,NULL),(NULL,NULL,NULL)
+        ) AS pairs(lhs,rhs,eq)
+        CROSS JOIN (VALUES ('',1),('MATCH (:Absent) ',0),('MATCH (:Pair) ',2),
+                          ('MATCH (:Pair),(:Pair) ',4)) AS inputs(prefix,n)
+        CROSS JOIN (VALUES ('',false),('DISTINCT ',true)) AS modes(modifier,dedup)
+        CROSS JOIN LATERAL (VALUES ('$x=$y',eq),('CASE $x WHEN $y THEN TRUE ELSE FALSE END',eq IS TRUE))
+            AS comparisons(expr,expected)
+        CROSS JOIN (VALUES (true),(false)) AS outputs(with_ref)
+        LOOP
+            args := ARRAY[ROW('x',coalesce(item.lhs,gql.pack_null_parameter(probe.carrier)))::gql.parameter,
+                          ROW('y',coalesce(item.rhs,gql.pack_null_parameter(probe.carrier)))::gql.parameter];
+            q := item.prefix||'RETURN '||item.modifier||item.expr||' AS v'||
+                CASE WHEN item.with_ref THEN ',$y AS r' ELSE '' END;
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'ref_distinct_a')),q;
+            wanted := CASE WHEN item.dedup THEN least(1,item.n) ELSE item.n END;
+            IF item.with_ref THEN
+                EXECUTE format('SELECT count(*)=$3 AND count(*) FILTER (WHERE
+                    v IS NOT DISTINCT FROM $4 AND gql.property_scalar_send(r) IS NOT DISTINCT FROM $5)=$3
+                    FROM gql.request($1,$2) t(v boolean,r %s)',probe.carrier)
+                    INTO STRICT matched USING q,args,wanted,item.expected,gql.property_scalar_send(item.rhs);
+            ELSE
+                SELECT count(*)=wanted AND count(*) FILTER (WHERE v IS NOT DISTINCT FROM item.expected)=wanted
+                    INTO STRICT matched FROM gql.request(q,args) t(v boolean);
+            END IF;
+            ASSERT matched,q;
+            cases := cases+1;
+        END LOOP;
+    END LOOP;
+    ASSERT cases=384;
+END $reference_distinct_parameters$;
+
+-- §4.4.4. Copying the old identity is valid. Looking up the deleted
+-- referent must fail, even with a replacement at the same local ID.
+DO $reference_distinct_incarnations$
+DECLARE
+    old_node gql.property_scalar := gql.pack_node_reference('ref_distinct_a','1');
+    old_edge gql.property_scalar := gql.pack_edge_reference('ref_distinct_a','3');
+    probe record;
+    item record;
+    args gql.parameter[];
+    q text;
+    choice text;
+    result boolean;
+    detail text;
+BEGIN
+    DELETE FROM ref_distinct_a.edges;
+    DELETE FROM ref_distinct_a.nodes;
+    INSERT INTO ref_distinct_a.nodes(id,labels) VALUES ('1',ARRAY['Pair']),('2',ARRAY['Pair']);
+    INSERT INTO ref_distinct_a.edges(id,source,target,label)
+        VALUES ('3','1','2','Link'),('4','1','2','Link');
+    FOR probe IN SELECT * FROM (VALUES
+        ('gql.node_reference'::regtype,'(n:Pair)','n',old_node,
+         gql.pack_node_reference('ref_distinct_a','1')::gql.property_scalar,
+         gql.pack_node_reference('ref_distinct_b','1')::gql.property_scalar),
+        ('gql.edge_reference'::regtype,'()-[e:Link]->()','e',old_edge,
+         gql.pack_edge_reference('ref_distinct_a','3')::gql.property_scalar,
+         gql.pack_edge_reference('ref_distinct_b','3')::gql.property_scalar)
+    ) AS refs(carrier,pattern,var,prior,live,peer) LOOP
+        args := ARRAY[ROW('x',probe.prior)::gql.parameter,ROW('y',probe.live)::gql.parameter];
+        q := 'MATCH (:Pair) RETURN DISTINCT $x=$x AS same_ref,$x<>$y AS changed,$x AS r';
+        ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+            NOT EXISTS (SELECT FROM gql.flag(q,'ref_distinct_a')),q;
+        EXECUTE format('SELECT count(*)=1 AND count(*) FILTER (WHERE same_ref AND changed AND
+            gql.property_scalar_send(r)=$3)=1 FROM gql.request($1,$2) t(same_ref boolean,changed boolean,r %s)',
+            probe.carrier) INTO STRICT result USING q,args,gql.property_scalar_send(probe.prior);
+        ASSERT result,q;
+        q := 'MATCH (:Pair) RETURN DISTINCT CASE WHEN TRUE THEN TRUE ELSE $x.k IS NULL END AS v';
+        ASSERT (SELECT count(*)=1 AND bool_and(v) FROM gql.request(q,args) t(v boolean)),q;
+        q := 'MATCH (:Absent) RETURN DISTINCT $x.k IS NULL AS v';
+        ASSERT NOT EXISTS (SELECT FROM gql.request(q,args) t(v boolean)),q;
+        q := 'MATCH (:Pair) RETURN DISTINCT $x.k IS NULL AS v';
+        BEGIN
+            PERFORM v FROM gql.request(q,args) t(v boolean);
+            RAISE EXCEPTION 'read replacement via stale reference';
+        EXCEPTION WHEN SQLSTATE '22G11' THEN
+            GET STACKED DIAGNOSTICS detail = PG_EXCEPTION_DETAIL;
+            ASSERT detail='Status: error: data exception - reference value, referent deleted',detail;
+        END;
+
+        -- A named MATCH is a GA04 control. Change only one reference
+        -- column across rows. Local IDs alone cannot identify its values.
+        FOR item IN SELECT * FROM (VALUES (probe.prior,2),(probe.live,1),(probe.peer,2)) AS refs(rhs,wanted)
+            CROSS JOIN (VALUES (probe.var),('$x')) AS sources(lhs)
+            CROSS JOIN (VALUES ('#'),('MIN(#)'),('MAX(#)')) AS projections(body)
+        LOOP
+            args := ARRAY[ROW('x',probe.live)::gql.parameter,ROW('y',item.rhs)::gql.parameter];
+            choice := format('CASE WHEN %s=$x THEN %s ELSE $y END',probe.var,item.lhs);
+            q := 'MATCH '||probe.pattern||',(:Pair) RETURN DISTINCT '||replace(item.body,'#',choice)||' AS v';
+            ASSERT pg_temp.check_heading_flags(q,ARRAY[1]) AND
+                pg_temp.check_heading_flags(q,ARRAY[1],'ref_distinct_a'),q;
+            EXECUTE format('SELECT count(*)=$3 AND count(*) FILTER (WHERE gql.property_scalar_send(v)=$4)=1
+                AND count(*) FILTER (WHERE gql.property_scalar_send(v)=$5)=1 FROM gql.request($1,$2) t(v %s)',
+                probe.carrier) INTO STRICT result USING q,args,
+                item.wanted,
+                gql.property_scalar_send(probe.live),gql.property_scalar_send(item.rhs);
+            ASSERT result,q;
+        END LOOP;
+    END LOOP;
+END $reference_distinct_incarnations$;
+
+-- §20.9 GR 5. The implicit singleton group is evaluated once per row.
+SET LOCAL client_min_messages = warning;
+\set VERBOSITY sqlstate
+\echo COUNT of reference parameters eliminates NULL only on reached rows
+DO $reference_distinct_counts$
+DECLARE
+    probe record;
+    item record;
+    q text;
+    args gql.parameter[];
+BEGIN
+    FOR probe IN SELECT * FROM (VALUES
+        ('gql.node_reference'::regtype,gql.pack_node_reference('ref_distinct_a','1')::gql.property_scalar),
+        ('gql.edge_reference'::regtype,gql.pack_edge_reference('ref_distinct_a','3')::gql.property_scalar)
+    ) AS refs(carrier,live) LOOP
+        FOR item IN SELECT * FROM (VALUES ('',1),('MATCH (:Absent) ',0),('MATCH (:Pair) ',2)) AS inputs(prefix,n)
+            CROSS JOIN (VALUES ('ALL'),('DISTINCT')) AS modes(modifier)
+            CROSS JOIN (VALUES (probe.live,1),(gql.pack_null_parameter(probe.carrier),0)) AS vals(value,expected)
+        LOOP
+            args := ARRAY[ROW('x',item.value)::gql.parameter];
+            q := item.prefix||'RETURN COUNT('||item.modifier||' $x) AS v';
+            ASSERT NOT EXISTS (SELECT FROM gql.flag(q)) AND
+                NOT EXISTS (SELECT FROM gql.flag(q,'ref_distinct_a')),q;
+            ASSERT (SELECT count(*)=item.n AND count(*) FILTER (WHERE v=item.expected)=item.n
+                    FROM gql.request(q,args) t(v bigint)),q;
+        END LOOP;
+    END LOOP;
+    PERFORM gql.request('SESSION SET GRAPH minimum');
+END $reference_distinct_counts$;
+\set VERBOSITY default
+ROLLBACK;
 
 
 -- A single wide child takes the buffered read route, unlike repeated

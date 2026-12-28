@@ -1921,6 +1921,14 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(rules["4.13.3:D6"].verdict, "pass")
         self.assertIn("query_binding_tables/working_types", rules["4.13.3:D6"].tests.split())
         self.assertIn("query_minimum/shared_distinct_headings", rules["14.11:SR11"].tests.split())
+        for key in ("4.4.2:L1.1", "4.4.4:D1", "4.4.4:D2", "4.4.4:D3", "14.11:GR4", "19.3:GR2", "22.12:GR2"):
+            self.assertIn("query_minimum/reference_distinct_parameters", rules[key].tests.split(), key)
+            self.assertIn("query_minimum/reference_distinct_incarnations", rules[key].tests.split(), key)
+        for key in ("4.4.4:D4", "4.4.4:D6", "4.4.4:D7", "23.1:22G11"):
+            self.assertIn("query_minimum/reference_distinct_incarnations", rules[key].tests.split(), key)
+        for key in ("20.9:GR5", "23.1:01G11"):
+            self.assertIn("query_minimum/reference_distinct_counts", rules[key].tests.split(), key)
+        self.assertEqual(rules["4.4.2:L1.1"].verdict, "partial")
         self.assertEqual(rules["22.12:GR2"].verdict, "partial")
         for key in ("14.11:GR4", "22.12:GR2"):
             for probe in ("distinct_anonymous_rows", "distinct_dynamic_rows", "distinct_reference_rows"):
