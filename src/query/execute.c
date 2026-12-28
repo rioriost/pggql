@@ -136,7 +136,7 @@ gql_session_user_name(bool request)
 static int
 request_status_detail(int status, const char *description)
 {
-	if (current_request && current_request->state.executing && !current_request->packing_reference &&
+	if (current_request && current_request->state.executing && !current_request->host_sql &&
 		strncmp(description, "error: ", sizeof("error: ") - 1) == 0)
 		errcontext_msg("%s%s", PGGQL_REQUEST_EXCEPTION_PREFIX, unpack_sql_state(status));
 	return errdetail_internal("Status: %s", description);
@@ -5652,17 +5652,17 @@ pack_sql_element_reference(FunctionCallInfo fcinfo, bool node)
 	GqlRequestContext *request = current_request;
 	Datum		result;
 
-	if (request == NULL || request->packing_reference)
+	if (request == NULL || request->host_sql)
 		return pack_element_reference(fcinfo, node);
 
 	PG_TRY();
 	{
-		request->packing_reference = true;
+		request->host_sql = true;
 		result = pack_element_reference(fcinfo, node);
 	}
 	PG_FINALLY();
 	{
-		request->packing_reference = false;
+		request->host_sql = false;
 	}
 	PG_END_TRY();
 	return result;
@@ -7115,16 +7115,42 @@ finish_request:
 	PG_RETURN_NULL();
 }
 
+/* Direct SQL can re-enter through a policy or a trigger. Shared
+ * expression evaluators still report SQL errors, but their diagnostics
+ * belong to that call. Keep current_request installed so another request
+ * cannot start, and restore attribution even if the caller catches ERROR. */
+static Datum
+execute_sql_query(FunctionCallInfo fcinfo, bool writable, bool typed)
+{
+	GqlRequestContext *request = current_request;
+	Datum		result;
+
+	if (request == NULL || request->host_sql)
+		return execute_query(fcinfo, writable, typed, NULL);
+
+	PG_TRY();
+	{
+		request->host_sql = true;
+		result = execute_query(fcinfo, writable, typed, NULL);
+	}
+	PG_FINALLY();
+	{
+		request->host_sql = false;
+	}
+	PG_END_TRY();
+	return result;
+}
+
 Datum
 pg_gql_query(PG_FUNCTION_ARGS)
 {
-	return execute_query(fcinfo, false, false, NULL);
+	return execute_sql_query(fcinfo, false, false);
 }
 
 Datum
 pg_gql_query_typed(PG_FUNCTION_ARGS)
 {
-	return execute_query(fcinfo, false, true, NULL);
+	return execute_sql_query(fcinfo, false, true);
 }
 
 Datum
@@ -7169,7 +7195,7 @@ pg_gql_session_time_zone_displacement(PG_FUNCTION_ARGS)
 Datum
 pg_gql_execute(PG_FUNCTION_ARGS)
 {
-	return execute_query(fcinfo, true, false, NULL);
+	return execute_sql_query(fcinfo, true, false);
 }
 
 static bool

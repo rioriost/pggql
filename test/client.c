@@ -80,7 +80,18 @@ receive_notice(void *arg, const PGresult *notice)
 	const char *detail = PQresultErrorField(notice, PG_DIAG_MESSAGE_DETAIL);
 
 	if (seen->session)
+	{
+		bool		pending = seen->session->pending;
+
 		pggql_client_session_notice(seen->session, notice);
+		if (pending)
+		{
+			PggqlClientStatus status = pggql_client_session_status(seen->session);
+
+			check(seen->session->pending && !status.code && !status.description,
+				  "pending status exposed during notice delivery");
+		}
+	}
 	if (severity && strcmp(severity, "WARNING") == 0)
 	{
 		if (code && strcmp(code, "01004") == 0)
@@ -110,6 +121,7 @@ receive_notice(void *arg, const PGresult *notice)
 	{
 		size_t		length = detail ? strlen(detail) : sizeof(seen->detail);
 
+		check(severity && strcmp(severity, "NOTICE") == 0, "wrong completion severity");
 		check(code && strlen(code) == 5, "missing completion code");
 		check(length < sizeof(seen->detail), "missing completion detail");
 		memcpy(seen->code, code, sizeof(seen->code));
@@ -323,6 +335,7 @@ request_warning_host_policy(const char *conninfo)
 	} cases[] = {
 		{"off", NULL}, {"on", NULL}, {"detail", NULL},
 		{"rows", NULL}, {"typed_rows", NULL},
+		{"bounds", NULL}, {"typed_bounds", NULL},
 		{"node_graph", "gql.pack_node_reference('missing_host_graph'"},
 		{"node_id", "gql.pack_node_reference('client_rows'"},
 		{"edge_graph", "gql.pack_edge_reference('missing_host_graph'"},
@@ -417,6 +430,20 @@ request_warning_host_policy(const char *conninfo)
 			expect(conn, res, false, NULL, NULL);
 			expect_session_status(&session, NULL, NULL);
 		}
+		else if (!strcmp(mode, "bounds") || !strcmp(mode, "typed_bounds"))
+		{
+			const char *context = PQresultErrorField(res, PG_DIAG_CONTEXT);
+
+			check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
+				  severity && !strcmp(severity, "ERROR") && state && !strcmp(state, "22001") &&
+				  message && !strcmp(message, "value does not fit the declared GQL type") &&
+				  detail && !strcmp(detail, "Status: error: data exception - string data, right truncation") &&
+				  context && strstr(context, !strcmp(mode, "bounds") ? "gql.query(" : "gql.query_typed(") &&
+				  !strstr(context, PGGQL_REQUEST_EXCEPTION_PREFIX) && !strcmp(seen.events, "W"),
+				  "nested SQL assignment failure attributed to the request");
+			expect(conn, res, false, NULL, NULL);
+			expect_session_status(&session, NULL, NULL);
+		}
 		else if (cases[phase].reference_call)
 		{
 			const char *context = PQresultErrorField(res, PG_DIAG_CONTEXT);
@@ -459,8 +486,22 @@ request_warning_host_policy(const char *conninfo)
 		PQclear(res);
 	}
 
+	/* After the policy catches 22001, a real request error with the
+	 * same code must regain the request context and description. */
+	PQclear(execute(conn, "SET pggql_test.host_policy_error = 'caught_bounds'"));
 	seen.event_count = 0;
 	seen.events[0] = '\0';
+	res = session_request(conn, &session,
+						  "SELECT v FROM gql.request('RETURN CASE WHEN EXISTS { MATCH (:Probe) "
+						  "RETURN TRUE AS hit } THEN CAST(TRUE AS STRING(1)) ELSE ''x'' END AS v') t(v text)");
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && !seen.event_count &&
+		  pggql_client_request_exception(res, "22001"), "request exception lost after caught SQL error");
+	PQclear(res);
+	expect_session_status(&session, "22001", "error: data exception - string data, right truncation");
+	res = execute(conn, "SELECT last_value FROM client_host_policy.visits");
+	check(PQntuples(res) == 1 && strtoll(PQgetvalue(res, 0, 0), NULL, 10) > visits,
+		  "policy did not catch the assignment failure");
+	PQclear(res);
 	res = session_request(conn, &session, "SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean)");
 	check(PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) == 1 &&
 		  strcmp(PQgetvalue(res, 0, 0), "t") == 0 && seen.eliminations == ncases &&
@@ -1233,6 +1274,143 @@ request_unit_averages(PGconn *conn, PggqlClientSession *session, Notices *seen)
 	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH client_unit_averages')"));
 }
 
+static void
+check_request_exception(const PGresult *res, const char *code, const char *description, const char *query)
+{
+	const char *severity = PQresultErrorField(res, PG_DIAG_SEVERITY_NONLOCALIZED);
+	const char *state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+	const char *detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
+	const char *context = PQresultErrorField(res, PG_DIAG_CONTEXT);
+	char		marker[64];
+
+	snprintf(marker, sizeof(marker), "GQL request exception %s", code);
+	check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
+		  severity && strcmp(severity, "ERROR") == 0 && state && strcmp(state, code) == 0 &&
+		  detail && strncmp(detail, "Status: ", 8) == 0 && strcmp(detail + 8, description) == 0 &&
+		  context && strcspn(context, "\n") == strlen(marker) && strncmp(context, marker, strlen(marker)) == 0,
+		  query);
+}
+
+/* §4.9.2 D5. Keep each selected condition across both PQclear and host
+ * savepoint recovery. The next request must start without that condition. */
+typedef struct
+{
+	const char *sql;
+	const char *code;
+	const char *description;
+	const char *events;			/* W elimination, T truncation, C completion */
+	const char *value;			/* NULL for no rows, including failures */
+} CurrentCondition;
+
+static void
+check_current_condition(PGconn *conn, Notices *seen, const CurrentCondition *sample)
+{
+	PggqlClientSession *session = seen->session;
+	bool		failure = strchr(sample->events, 'C') == NULL;
+	PGresult   *res;
+
+	PQclear(execute(conn, "SAVEPOINT diagnostic_sample"));
+	seen->event_count = 0;
+	seen->events[0] = '\0';
+	res = session_request(conn, session, sample->sql);
+	check(strcmp(seen->events, sample->events) == 0, sample->sql);
+	check(PQntuples(res) == (sample->value ? 1 : 0), sample->sql);
+	if (failure)
+	{
+		check_request_exception(res, sample->code, sample->description, sample->sql);
+		check(PQtransactionStatus(conn) == PQTRANS_INERROR, sample->sql);
+	}
+	else
+	{
+		const char *kind = strcmp(sample->code, "00001") == 0 ? "omitted" :
+			strcmp(sample->code, "02000") == 0 ? "empty binding table" : "binding table";
+		char		detail[160];
+
+		snprintf(detail, sizeof(detail), "Result: %s\nStatus: %s", kind, sample->description);
+		check(PQresultStatus(res) == PGRES_TUPLES_OK && strcmp(seen->code, sample->code) == 0 &&
+			  strcmp(seen->detail, detail) == 0, sample->sql);
+		if (sample->value)
+			check(PQnfields(res) == 1 && !PQgetisnull(res, 0, 0) &&
+				  strcmp(PQgetvalue(res, 0, 0), sample->value) == 0, sample->sql);
+	}
+	PQclear(res);
+	expect_session_status(session, sample->code, sample->description);
+	if (failure)
+		PQclear(execute(conn, "ROLLBACK TO diagnostic_sample"));
+	PQclear(execute(conn, "RELEASE diagnostic_sample"));
+	check(PQtransactionStatus(conn) == PQTRANS_INTRANS, sample->sql);
+	expect_session_status(session, sample->code, sample->description);
+}
+
+/* Exercise all thirteen required server conditions on one connection.
+ * Truncation is an additional control for ordering distinct warnings. */
+static void
+request_condition_history(PGconn *conn, Notices *seen)
+{
+	static const CurrentCondition clean = {
+		"SELECT v FROM gql.request('RETURN TRUE AS v') t(v boolean)",
+		"00000", "note: successful completion", "C", "t"};
+	static const CurrentCondition readonly = {
+		"SELECT gql.request('CREATE GRAPH history_readonly ANY')",
+		"25G03", "error: invalid transaction state - read-only GQL-transaction", "", NULL};
+	static const CurrentCondition create = {
+		"SELECT gql.request('CREATE GRAPH client_history ANY')",
+		"00001", "note: successful completion - omitted result", "C", NULL};
+	static const CurrentCondition deleted = {
+		"SELECT v FROM gql.request('MATCH (:Probe) RETURN TRUE AS v') t(v boolean)",
+		"22G11", "error: data exception - reference value, referent deleted", "", NULL};
+	static const CurrentCondition cases[] = {
+		{"SELECT v FROM gql.request('ORDER BY COUNT(NULL) RETURN TRUE AS v LIMIT 0') t(v boolean)",
+			"02000", "note: no data", "WC", NULL},
+		{"SELECT n FROM gql.request('RETURN COUNT(NULL) AS n NEXT "
+			"RETURN n, CAST(''test'' AS STRING(2)) AS s') t(n bigint, s text)",
+			"01G11", "warn: null value eliminated in set function", "WTC", "0"},
+		{"SELECT n FROM gql.request('RETURN CAST(''test'' AS STRING(2)) AS s NEXT "
+			"RETURN COUNT(NULL) AS n') t(n bigint)",
+			"01004", "warn: string data, right truncation", "TWC", "0"},
+		{"SELECT v FROM gql.request('RETURN CHAR_LENGTH($s || ''x'') = 131072 AS v',"
+			"ARRAY[ROW('s',gql.pack_property_scalar(convert_to(repeat('x',131072),'UTF8')))::gql.parameter]) t(v boolean)",
+			"22001", "error: data exception - string data, right truncation", "", NULL},
+		{"SELECT v FROM gql.request('RETURN LEFT(''abc'',-1) AS v') t(v text)",
+			"22011", "error: data exception - substring error", "", NULL},
+		/* Annotation precedes evaluation. A reached error supersedes the
+		 * first warning, but the caller must still receive the warning. */
+#define AFTER_WARNING(child) "SELECT v FROM gql.request('RETURN CASE WHEN EXISTS { RETURN COUNT(NULL) AS w } " \
+			"THEN EXISTS { " child " } ELSE FALSE END AS v') t(v boolean)"
+		{AFTER_WARNING("RETURN (NULL+NULL) AS c"),
+			"42000", "error: syntax error or access rule violation", "", NULL},
+		{AFTER_WARNING("RETURN 1e-300/1e300 AS c"),
+			"22003", "error: data exception - numeric value out of range", "W", NULL},
+		{AFTER_WARNING("RETURN 1/0 AS c"),
+			"22012", "error: data exception - division by zero", "W", NULL},
+		{AFTER_WARNING("RETURN EXISTS { (n:Probe) WHERE CHAR_LENGTH(n.i)>0 } AS c"),
+			"22G03", "error: data exception - invalid value type", "W", NULL},
+		{AFTER_WARNING("MATCH (:Probe {i:TRUE}) RETURN TRUE AS c"),
+			"22G04", "error: data exception - values not comparable", "W", NULL}
+#undef AFTER_WARNING
+	};
+
+	seen->trace_events = true;
+	PQclear(execute(conn, "BEGIN READ ONLY"));
+	check_current_condition(conn, seen, &readonly);
+	check_current_condition(conn, seen, &clean);
+	PQclear(execute(conn, "ROLLBACK; BEGIN"));
+	check_current_condition(conn, seen, &create);
+	PQclear(execute(conn, "SELECT gql.request('USE client_history INSERT (:Probe {i:1})');"
+					"SELECT gql.request('SESSION SET GRAPH client_history')"));
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+	{
+		check_current_condition(conn, seen, &cases[i]);
+		check_current_condition(conn, seen, &clean);
+	}
+	PQclear(execute(conn, "SELECT gql.request('DROP GRAPH client_history')"));
+	check_current_condition(conn, seen, &deleted);
+	PQclear(execute(conn, "SELECT gql.request('SESSION RESET GRAPH')"));
+	check_current_condition(conn, seen, &clean);
+	PQclear(execute(conn, "ROLLBACK"));
+	seen->trace_events = false;
+}
+
 /* §4.9.2. Test publication and lifetime separately from the rules that
  * choose the exception. The last two cases require session or SQL setup. */
 static void
@@ -1269,26 +1447,15 @@ request_exception_boundaries(PGconn *conn, PggqlClientSession *session, Notices 
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
 	{
 		PGresult   *res;
-		const char *state;
-		const char *detail;
-		const char *context;
-		char		marker[64];
 		int			completions;
 
 		if (cases[i].setup)
 			PQclear(execute(conn, cases[i].setup));
 		completions = seen->completions;
 		res = session_request(conn, session, cases[i].query);
-		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
-		detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
-		context = PQresultErrorField(res, PG_DIAG_CONTEXT);
-		snprintf(marker, sizeof(marker), "GQL request exception %s", cases[i].state);
-		check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
-			  state && strcmp(state, cases[i].state) == 0 &&
-			  detail && strncmp(detail, "Status: ", 8) == 0 && strcmp(detail + 8, cases[i].description) == 0 &&
-			  context && strcspn(context, "\n") == strlen(marker) && strncmp(context, marker, strlen(marker)) == 0 &&
-			  seen->completions == completions, cases[i].query);
-		printf("boundary %s | %s\n", state, detail);
+		check_request_exception(res, cases[i].state, cases[i].description, cases[i].query);
+		check(seen->completions == completions, cases[i].query);
+		printf("boundary %s | %s\n", cases[i].state, PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL));
 		PQclear(res);
 		expect_session_status(session, cases[i].state, cases[i].description);
 		if (cases[i].cleanup)
@@ -1385,8 +1552,6 @@ request_child_exceptions(PGconn *conn, PggqlClientSession *session, Notices *see
 		"ROW('t',gql.pack_exact_scalar(1e-16383::numeric))::gql.parameter,"
 		"ROW('f',gql.pack_property_scalar(1e308::float8))::gql.parameter,"
 		"ROW('m',gql.pack_exact_scalar(2::numeric))::gql.parameter]) AS t(v boolean)";
-	static const char context_prefix[] = "GQL request exception ";
-	static const char detail_prefix[] = "Status: ";
 	static const struct
 	{
 		const char *child;
@@ -1428,9 +1593,6 @@ request_child_exceptions(PGconn *conn, PggqlClientSession *session, Notices *see
 		char		query[256];
 		const char *params[] = {query};
 		PGresult   *res;
-		const char *state;
-		const char *detail;
-		const char *context;
 		int			len;
 
 		len = snprintf(query, sizeof(query),
@@ -1462,18 +1624,11 @@ request_child_exceptions(PGconn *conn, PggqlClientSession *session, Notices *see
 		expect_session_status(session, NULL, NULL);
 		res = PQexecParams(conn, request_sql, 1, NULL, params, NULL, NULL, 0);
 		pggql_client_session_finish(session, conn, res, false);
-		state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
-		detail = PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL);
-		context = PQresultErrorField(res, PG_DIAG_CONTEXT);
-		check(PQresultStatus(res) == PGRES_FATAL_ERROR && PQntuples(res) == 0 &&
-			  state && strcmp(state, cases[i].state) == 0 &&
-			  detail && strncmp(detail, detail_prefix, sizeof(detail_prefix) - 1) == 0 &&
-			  strcmp(detail + sizeof(detail_prefix) - 1, cases[i].description) == 0 &&
-			  context && strncmp(context, context_prefix, sizeof(context_prefix) - 1) == 0 &&
-			  strncmp(context + sizeof(context_prefix) - 1, state, 5) == 0 &&
-			  strcmp(seen->events, strcmp(state, "42000") == 0 ? "" : "W") == 0 &&
+		check_request_exception(res, cases[i].state, cases[i].description, query);
+		check(strcmp(seen->events, strcmp(cases[i].state, "42000") == 0 ? "" : "W") == 0 &&
 			  PQtransactionStatus(conn) == PQTRANS_IDLE, query);
-		printf("child %s | %s | %s | %s\n", cases[i].child, seen->events, state, detail);
+		printf("child %s | %s | %s | %s\n", cases[i].child, seen->events, cases[i].state,
+			   PQresultErrorField(res, PG_DIAG_MESSAGE_DETAIL));
 		PQclear(res);
 		expect_session_status(session, cases[i].state, cases[i].description);
 		/* The same value error in an unselected branch does not
@@ -1615,6 +1770,7 @@ warning_then_error(PGconn *conn)
 	request_outer_error(conn, &session, &seen);
 	request_reduction_order(conn, &session, &seen);
 	request_unit_averages(conn, &session, &seen);
+	request_condition_history(conn, &seen);
 	PQfinish(conn);
 }
 
@@ -1919,6 +2075,7 @@ snapshot_graph_pin(const char *dsn, PGconn *control)
 static void
 transaction_integrity_rollback(PGconn *conn)
 {
+	PggqlClientSession session = {0};
 	static const struct
 	{
 		const char *state;
@@ -1956,6 +2113,8 @@ transaction_integrity_rollback(PGconn *conn)
 				 "FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_rollback('%s','%s')",
 				 cases[i].state, cases[i].recovered);
 		PQclear(execute(conn, sql));
+		pggql_client_session_begin(&session);
+		expect_session_status(&session, NULL, NULL);
 		check(PQsendQuery(conn, "SELECT gql.request('INSERT (:Probe)')") == 1, PQerrorMessage(conn));
 		res = PQgetResult(conn);
 		check(res != NULL, "expected a terminal request result");
@@ -1963,8 +2122,10 @@ transaction_integrity_rollback(PGconn *conn)
 		message = PQresultErrorField(res, PG_DIAG_MESSAGE_PRIMARY);
 		check(PQresultStatus(res) == PGRES_FATAL_ERROR && state && strcmp(state, cases[i].state) == 0 &&
 			  message && strcmp(message, "terminal error") == 0, PQerrorMessage(conn));
-		expect(conn, res, false, cases[i].code, cases[i].description);
 		check(PQgetResult(conn) == NULL, "expected one terminal request result");
+		pggql_client_session_finish(&session, conn, res, false);
+		expect(conn, res, false, cases[i].code, cases[i].description);
+		expect_session_status(&session, cases[i].code, cases[i].description);
 		check(PQtransactionStatus(conn) == PQTRANS_INERROR, "expected the host transaction to abort");
 		PQclear(execute(conn, "ROLLBACK"));
 		snprintf(sql, sizeof(sql), "SELECT to_regnamespace('rollback_probe') IS NULL AND v AND "
@@ -2019,6 +2180,11 @@ commit_priority(PGconn *conn)
 static void
 interrupted(const char *dsn, PGconn *control, bool commit)
 {
+	PggqlClientSession session = {0};
+	const char *code = commit ? "08007" : "40003";
+	const char *description = commit ?
+		"error: connection exception - transaction resolution unknown" :
+		"error: transaction rollback - statement completion unknown";
 	PGconn	   *conn = PQconnectdb(dsn);
 	char		sql[256];
 	PGresult   *res;
@@ -2034,6 +2200,8 @@ interrupted(const char *dsn, PGconn *control, bool commit)
 		PQclear(execute(conn, "SELECT gql.request('CREATE GRAPH commit_lost ANY');"
 						"INSERT INTO gated VALUES (1)"));
 	}
+	pggql_client_session_begin(&session);
+	expect_session_status(&session, NULL, NULL);
 	check(PQsendQueryParams(conn, commit ? "COMMIT" :
 			"SELECT gql.request('CREATE GRAPH request_lost ANY')",
 			0, NULL, NULL, NULL, NULL, 0) == 1, PQerrorMessage(conn));
@@ -2068,10 +2236,9 @@ interrupted(const char *dsn, PGconn *control, bool commit)
 		res = more;
 	}
 	check(PQstatus(conn) == CONNECTION_BAD, "connection still open");
-	if (commit)
-		expect(conn, res, true, "08007", "error: connection exception - transaction resolution unknown");
-	else
-		expect(conn, res, false, "40003", "error: transaction rollback - statement completion unknown");
+	pggql_client_session_finish(&session, conn, res, commit);
+	expect(conn, res, commit, code, description);
+	expect_session_status(&session, code, description);
 	PQfinish(conn);
 	PQclear(execute(control, "SELECT pg_advisory_unlock(80193)"));
 	/* This particular interruption was before publication. The disconnected

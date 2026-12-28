@@ -51,6 +51,16 @@ $node->safe_psql('postgres', q{
         ELSIF policy_error = 'typed_rows' THEN
             PERFORM v FROM gql.query_typed('client_rows', 'MATCH (n:Two) RETURN GRAPH_ID(n) AS v',
                                            ARRAY[]::gql.parameter[], p_max_rows => 1) t(v gql.graphid);
+        ELSIF policy_error = 'bounds' THEN
+            PERFORM v FROM gql.query('client_rows', 'RETURN CAST(''abc'' AS STRING(1)) AS v') t(v text);
+        ELSIF policy_error IN ('typed_bounds', 'caught_bounds') THEN
+            BEGIN
+                PERFORM v FROM gql.query_typed('client_rows', 'RETURN CAST(''abc'' AS STRING(1)) AS v',
+                                               ARRAY[]::gql.parameter[]) t(v text);
+                RAISE EXCEPTION 'expected a direct SQL assignment failure';
+            EXCEPTION WHEN string_data_right_truncation THEN
+                IF policy_error <> 'caught_bounds' THEN RAISE; END IF;
+            END;
         ELSIF policy_error = 'node_graph' THEN
             PERFORM gql.pack_node_reference('missing_host_graph', '999');
         ELSIF policy_error = 'node_id' THEN

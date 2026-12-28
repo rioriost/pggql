@@ -11,7 +11,7 @@ typedef struct GqlRequestContext
 	GqlRootInput root;
 	GqlExecutionFrame program;
 	int			completion_status;
-	bool		packing_reference;
+	bool		host_sql;		/* Nested SQL entry, outside request diagnostics. */
 	Oid			dispatch_user;
 	HTAB	   *parameters;
 	NameData	principal;
@@ -57,23 +57,23 @@ gql_claim_catalog_request(void)
  * its first warning into its own outcome until the frame is popped. */
 // codeql[cpp/commented-out-code]
 /*@ requires current_request == \null || \valid(current_request); // @{
-    requires current_request != \null && current_request->state.executing &&
+    requires current_request != \null && current_request->state.executing && !current_request->host_sql &&
              current_request->state.top != \null ==>
              \valid(current_request->state.top) &&
              \separated(&current_request->state, current_request->state.top); // @{
-    ensures \result <==> current_request != \null && current_request->state.executing; // @{
+    ensures \result <==> current_request != \null && current_request->state.executing && !current_request->host_sql; // @{
     behavior inactive:
-        assumes current_request == \null || !current_request->state.executing;
+        assumes current_request == \null || !current_request->state.executing || current_request->host_sql;
         assigns \nothing;
     behavior request:
-        assumes current_request != \null && current_request->state.executing &&
+        assumes current_request != \null && current_request->state.executing && !current_request->host_sql &&
                 current_request->state.top == \null;
         assigns current_request->state.outcome.warning;
         ensures current_request->state.outcome.warning ==
                 (\old(current_request->state.outcome.warning) == 0 ?
                  sqlstate : \old(current_request->state.outcome.warning));
     behavior frame:
-        assumes current_request != \null && current_request->state.executing &&
+        assumes current_request != \null && current_request->state.executing && !current_request->host_sql &&
                 current_request->state.top != \null;
         assigns current_request->state.top->outcome.warning;
         ensures current_request->state.outcome == \old(current_request->state.outcome);
@@ -86,7 +86,7 @@ gql_claim_catalog_request(void)
 bool
 gql_record_request_warning(int sqlstate)
 {
-	if (!current_request || !current_request->state.executing)
+	if (!current_request || !current_request->state.executing || current_request->host_sql)
 		return false;
 	gql_keep_first_warning(gql_current_outcome(&current_request->state), sqlstate);
 	return true;
