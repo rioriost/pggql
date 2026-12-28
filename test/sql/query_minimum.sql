@@ -8891,6 +8891,112 @@ BEGIN
 END $reference_signed_scale_limits$;
 DROP FUNCTION pg_temp.signed_union_limit(text,integer,gql.property_scalar,gql.parameter[],boolean,integer,integer);
 
+-- §§20.1, 20.2, 20.9 and 20.21. An ungrouped MIN or MAX reads its
+-- argument from the unit aggregate row. The enclosing sign preserves
+-- the declaration, including a bound retained from an unselected arm.
+CREATE FUNCTION pg_temp.signed_extremum_limit(text,integer,gql.property_scalar,gql.parameter[],
+    boolean,integer,integer,text)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_union_component' LANGUAGE C;
+DO $reference_signed_extrema$
+DECLARE
+    n gql.node_reference;
+    e gql.edge_reference;
+    args gql.parameter[];
+    attr record;
+    item record;
+    fn text;
+    sign text;
+    prefix text;
+    term text;
+    q text;
+    flags text[];
+    invalid constant text[] := ARRAY['PGGQL_VERTICAL_AGGREGATE_SUBEXPRESSION'];
+    v gql.property_scalar;
+    u gql.property_scalar;
+    rows_seen int;
+    total int := 0;
+    rejected int := 0;
+BEGIN
+    SELECT gql.pack_node_reference('ctx25',id) INTO STRICT n
+        FROM ctx25.nodes WHERE 'RefScale'=ANY(labels);
+    SELECT gql.pack_edge_reference('ctx25',id) INTO STRICT e
+        FROM ctx25.edges WHERE label='RefScaleArc';
+    args := ARRAY[ROW('n',n)::gql.parameter, ROW('e',e)::gql.parameter,
+                  ROW('h',gql.pack_exact_scalar(round(1::numeric,16383)))::gql.parameter,
+                  ROW('l',gql.pack_exact_scalar(round(1::numeric,16382)))::gql.parameter,
+                  ROW('p',gql.pack_exact_scalar(2.0000))::gql.parameter,
+                  ROW('z',gql.pack_null_parameter('numeric',4))::gql.parameter];
+    FOR attr IN SELECT * FROM (VALUES
+        ('$n.x',-2,false),('$n.f',-2,true),('$n.absent',NULL,false),
+        ('$e.x',5,false),('$e.f',5,true),('$e.absent',NULL,false)
+    ) a(ref,x,approx) LOOP
+        FOR item IN SELECT * FROM (VALUES
+            ('#*$p',16383,16387,attr.x*2,4),
+            ('(#*$p)',16383,16387,attr.x*2,4),
+            ('#*$z',16383,16387,NULL,NULL),
+            ('(#*$z)',16383,16387,NULL,NULL),
+            ('#+$l',16383,16383,attr.x+1,16382),
+            ('#+$h',16383,0,attr.x+1,16383),
+            ('# / 2',1000,0,attr.x/2::numeric,1000),
+            ('CASE WHEN TRUE THEN #+$h ELSE #*$p END',16383,16387,attr.x+1,16383),
+            ('CASE WHEN FALSE THEN #+$h ELSE #*$p END',16383,16387,attr.x*2,4),
+            ('CASE WHEN TRUE THEN #*$z ELSE #+$h END',16383,16387,NULL,NULL),
+            ('COALESCE(#*$z,#+$h)',16383,16387,attr.x+1,16383),
+            ('COALESCE(#*$p,#+$h)',16383,16387,attr.x*2,4),
+            ('ABS(#*$p)',16383,16387,abs(attr.x*2),4),
+            ('ABS(#*$z)',16383,16387,NULL,NULL),
+            ('ABS(# / 2)',1000,0,abs(attr.x/2::numeric),1000)
+        ) s(pattern,places,upper_scale,wanted,material_scale) LOOP
+            flags := CASE WHEN item.pattern LIKE 'ABS%' THEN ARRAY['GF01','GF01'] ELSE ARRAY[]::text[] END;
+            FOREACH fn IN ARRAY ARRAY['MIN','MAX'] LOOP
+                term := fn||'('||replace(item.pattern,'#',attr.ref)||')';
+                FOREACH prefix IN ARRAY ARRAY['','MATCH (:Missing) '] LOOP
+                    FOREACH sign IN ARRAY ARRAY['+','-'] LOOP
+                        q := prefix||'RETURN '||sign||term||' AS v, '||term||' AS u';
+                        ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=flags AND
+                               ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=flags,q;
+                        SELECT count(*),(array_agg(t.v))[1],(array_agg(t.u))[1] INTO rows_seen,v,u
+                            FROM gql.request(q,args) t(v gql.property_scalar,u gql.property_scalar);
+                        ASSERT rows_seen=(prefix='')::int,q;
+                        ASSERT pg_temp.signed_extremum_limit(q,item.places,v,args,item.upper_scale>0,
+                            item.upper_scale,1,fn),q;
+                        IF rows_seen=0 OR item.wanted IS NULL THEN
+                            ASSERT v IS NULL AND u IS NULL,q;
+                        ELSIF attr.approx THEN
+                            ASSERT (gql.unpack_numeric_scalar(u)).approximate=item.wanted::float8,q;
+                            ASSERT (gql.unpack_numeric_scalar(v)).approximate=
+                                (CASE WHEN sign='-' THEN -item.wanted ELSE item.wanted END)::float8,q;
+                        ELSE
+                            ASSERT (gql.unpack_numeric_scalar(u)).exact=item.wanted,q;
+                            ASSERT (gql.unpack_numeric_scalar(v)).exact=
+                                CASE WHEN sign='-' THEN -item.wanted ELSE item.wanted END,q;
+                            ASSERT scale((gql.unpack_numeric_scalar(u)).exact)=item.material_scale AND
+                                   scale((gql.unpack_numeric_scalar(v)).exact)=item.material_scale,q;
+                        END IF;
+                        total := total+1;
+                    END LOOP;
+                    -- Enclosing the aggregate introduces an ordinary value
+                    -- expression with no group variable, even on empty input.
+                    CONTINUE WHEN item.pattern NOT IN ('#*$p','#*$z');
+                    q := prefix||'RETURN -('||term||') AS v';
+                    ASSERT ARRAY(SELECT feature_id FROM gql.flag(q))=invalid AND
+                           ARRAY(SELECT feature_id FROM gql.flag(q,'ctx25'))=invalid,q;
+                    BEGIN
+                        PERFORM * FROM gql.request(q,args) t(v gql.property_scalar);
+                        RAISE EXCEPTION 'accepted %',q;
+                    EXCEPTION WHEN SQLSTATE '42000' THEN
+                        ASSERT SQLERRM='a GQL aggregate in an ordinary value expression requires a group binding',q;
+                    END;
+                    rejected := rejected+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT total=720 AND rejected=48;
+END $reference_signed_extrema$;
+DROP FUNCTION pg_temp.signed_extremum_limit(text,integer,gql.property_scalar,gql.parameter[],
+    boolean,integer,integer,text);
+
 -- §20.7 SR 5 and §20.21 SR 1. A larger bound on either arm
 -- matters even when the selected value and its scale are unchanged.
 DO $choice_scale_limits$

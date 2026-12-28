@@ -1612,6 +1612,16 @@ class InventoryTests(unittest.TestCase):
         for key in ("4.16.5.1:D9", "20.21:SR2"):
             self.assertIn("query_minimum/reference_signed_scale_limits", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)
+        extrema = "query_minimum/reference_signed_extrema"
+        for key in ("4.16.5.1:D9", "20.9:SR6", "20.9:SR8", "20.21:SR2"):
+            self.assertIn(extrema, rules[key].tests.split(), key)
+            self.assertEqual(rules[key].verdict, "partial", key)
+        for key in ("20.2:BNF452", "20.2:BNF453", "20.2:BNF454", "20.2:BNF455", "20.9:GR5", "20.9:GR7"):
+            self.assertIn(extrema, rules[key].tests.split(), key)
+            self.assertEqual(rules[key].verdict, "pass", key)
+        self.assertEqual(rules["20.1:SR7"].scope, "excluded")
+        # The regression checks NULL elimination with client warnings suppressed.
+        self.assertNotIn(extrema, rules["23.1:01G11"].tests.split())
         for key in ("14.11:SR11", "20.9:SR8", "20.21:SR2", "20.21:SR3", "20.24:SR1", "21.2:SR67"):
             self.assertIn("query_minimum/shared_exists_null_lengths", rules[key].tests.split(), key)
             self.assertEqual(rules[key].verdict, "partial", key)

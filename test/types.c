@@ -15850,7 +15850,8 @@ frame_in_component(GqlValueType *type, Datum value, bool missing)
 /* §§4.16.5.1 D9 and 20.21 SR 2. Type precedence does not distinguish
  * a known scale from an equal bound on a deferred declaration. */
 static void
-check_signed_scale(const GqlQuery *query, const GqlValueType *field, int64 limit, int signs)
+check_signed_scale(const GqlQuery *query, const GqlValueType *field, int64 limit, int signs,
+				   const char *extremum)
 {
 	const GqlValueType *table = query->sites->projection.output.table->element;
 	const GqlValueType *row = query->sites->return_row.record;
@@ -15879,13 +15880,47 @@ check_signed_scale(const GqlQuery *query, const GqlValueType *field, int64 limit
 		GqlExpr		child = {.kind = GQL_EXPR_COMPOUND, .compound = scalar};
 		const GqlValueType *actual;
 		bool		sign;
+		bool		unit_extremum;
 
 		VERIFY(scalar);
 		sign = scalar->left && !scalar->right && !scalar->arithmetic_steps &&
 			(scalar->kind == GQL_SCALAR_ADD || scalar->kind == GQL_SCALAR_SUBTRACT);
 		VERIFY(sign == (i < signs));
-		child.map_property = scalar->open_value;
-		actual = gql_projection_site_type(&child, row, true);
+		unit_extremum = scalar->kind == GQL_SCALAR_REFERENCE &&
+			scalar->reference && scalar->reference->unit_extremum;
+		if (!sign && extremum)
+			VERIFY(unit_extremum);
+		if (unit_extremum)
+		{
+			const GqlExpr *ref = scalar->reference;
+			GqlReturnItemSites sites = gql_ungrouped_item(query->sites, first);
+			const GqlValueType *arg;
+
+			/* A reference to a unit extremum is a projection in its
+			 * own right. Its argument uses the aggregate input row. */
+			VERIFY(gql_is_vertical_aggregate(ref) && ref->operand);
+			VERIFY(ref->aggregate == GQL_AGG_MIN || ref->aggregate == GQL_AGG_MAX);
+			if (extremum)
+			{
+				const GqlExpr *control = lsecond(query->projections);
+
+				VERIFY(strcmp(extremum, ref->aggregate == GQL_AGG_MIN ? "MIN" : "MAX") == 0);
+				VERIFY(control && gql_is_vertical_aggregate(control) && control->operand);
+				VERIFY(control->aggregate == ref->aggregate);
+			}
+			VERIFY(sites.row && sites.row->record == row && sites.operand == &query->sites->aggregate_row);
+			VERIFY(sites.operand->record);
+			arg = gql_projection_site_type(ref->operand, sites.operand->record, false);
+			VERIFY(arg && !gql_type_precedence(field, arg));
+			VERIFY(arg->deferred_exact_scale == field->deferred_exact_scale);
+			VERIFY(arg->deferred_scale_limit == limit);
+			actual = gql_projection_site_type(ref, row, true);
+		}
+		else
+		{
+			child.map_property = scalar->open_value;
+			actual = gql_projection_site_type(&child, row, true);
+		}
 		VERIFY(actual && !gql_type_precedence(field, actual));
 		VERIFY(actual->deferred_exact_scale == field->deferred_exact_scale);
 		VERIFY(actual->deferred_scale_limit == limit);
@@ -15913,7 +15948,7 @@ pg_gql_test_union_component(PG_FUNCTION_ARGS)
 	bool		missing;
 	Datum		value;
 
-	VERIFY((PG_NARGS() >= 3 && PG_NARGS() <= 5) || PG_NARGS() == 7);
+	VERIFY((PG_NARGS() >= 3 && PG_NARGS() <= 5) || PG_NARGS() == 7 || PG_NARGS() == 8);
 	VERIFY(!PG_ARGISNULL(0) && !PG_ARGISNULL(1));
 	VERIFY(PG_NARGS() < 4 || !PG_ARGISNULL(3));
 	missing = PG_ARGISNULL(2);
@@ -15943,10 +15978,12 @@ pg_gql_test_union_component(PG_FUNCTION_ARGS)
 		VERIFY(!property && !PG_ARGISNULL(4));
 		VERIFY(field->deferred_exact_scale == PG_GETARG_BOOL(4));
 	}
-	if (PG_NARGS() == 7)
+	if (PG_NARGS() >= 7)
 	{
 		VERIFY(!PG_ARGISNULL(5) && !PG_ARGISNULL(6));
-		check_signed_scale(query, field, PG_GETARG_INT32(5), PG_GETARG_INT32(6));
+		VERIFY(PG_NARGS() == 7 || !PG_ARGISNULL(7));
+		check_signed_scale(query, field, PG_GETARG_INT32(5), PG_GETARG_INT32(6),
+						   PG_NARGS() == 8 ? text_to_cstring(PG_GETARG_TEXT_PP(7)) : NULL);
 	}
 	VERIFY(list_length(field->members) == (property ? 4 : 2));
 	foreach(cell, field->members)
