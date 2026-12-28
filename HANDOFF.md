@@ -1,3 +1,100 @@
+<a id="p1-uses289"></a>
+## P1　集約引数と反復した数値式の動的パラメーター（2026-12-28 JST）
+
+`codex/p1-plan-470e17a` の `2372dfc` から継続した。ローカル main は `470e17a`。
+検証候補 `48efc220ed29c759c2dcb8b494cf69a274674b34`（tree `04f6aea3b0d7ea1a333e5ee1a02ed3ae76d00db4`）。
+**P1 は未達**。[完了計画](docs/p1_plan_ja.md)と[部分判定の一覧](.local-work/p0/p1-uses289/48efc22/open.csv)を参照。
+[整数 CAST](HANDOFF.md#p1-int78)と[NULLIF の暗黙比較](HANDOFF.md#p1-inner275)も再検査した。
+
+[整数の対照](.local-work/p0/p1-uses289/48efc22/integer-casts.log)は各版で値 256 件、
+範囲外の診断 136 件、直接式と NEXT の比較 120 組が一致した。§4.16.5.1 D8 は合格を維持した。
+`7514c59` で修正した INT（INT32）・INT64 の尺度 0 を符号・ABS・MIN・MAX と NEXT で再確認した。
+§4.16.5.1 D9 と §20.21 SR2 は部分のままである。
+
+### §20.4 SR3、§22.1 SR5、§20.9 SR6・8
+
+同じ辞書の同名引数は縦集約の中でも同じ宣言型を使う。
+[修正前](.local-work/p0/p1-aggregate281/README.md)は `RETURN $p AS v,$p+1e0 AS b,MIN($p) AS m` に
+型指定も保存型もない SQL NULL を渡すと、v は FLOAT64、m は BOOL になった。
+[パーサー](src/query/parse.c)は集約を読み終えた段階で引数を収集し、
+直接投影がないときも二項算術に数値リテラルの相手があり、集めた手掛かりが数値だけなら
+[IW006](docs/phase_2_features_ja.md) の規約で宣言を共有する。具体的な型選択はホストの規約である。
+
+[初回候補](.local-work/p0/p1-uses285/README.md) `fcb47fa` の出現数による判定は不合格。
+`NULLIF($p,99)` を含む EXISTS の反復と独立した対照で宣言が異なった。
+比較だけでも推定する[試作](.local-work/p0/p1-uses286/check.log)では共有する計画の件数が変わった。
+[算術に限定した試作](.local-work/p0/p1-uses287/check.log)で既存の検査を維持し、候補を更新して再ビルドした。
+
+[回帰](test/sql/query_minimum.sql)の `parameter_aggregate_arguments` は各版 61 件。
+[検査関数](test/types.c)で COUNT を含む集約引数の一次式、式全体、公開列を別々に検査した。
+[旧パーサー](.local-work/p0/p1-uses283/check.log)では両版で一次式の検査が失敗した。
+[観測用ビルド](.local-work/p0/p1-uses288/check.log)では各版で集約引数 22 件の漏れが解消し、
+宣言の比較 780 件中 90 件が変化した。集約の対照 216 件、既存の 4,757 件は変わらなかった。
+[配布物](.local-work/p0/p1-uses289/48efc22/uses289.log)でも、集約の受取型 216 通りで同名の 30 組、
+算術の受取型 720 通りで直接投影の有無による 24 組の差が解消した。
+[台帳差分](.local-work/p0/p1-uses289/48efc22/bookworm/delta.json)は上記 4 件の根拠と試験参照だけで、部分を維持した。
+
+### 次の調査　§20.9 SR6・8、§20.21 SR2～3 と IW006
+
+[入力の整列キーと NEXT の比較](.local-work/p0/p1-hidden290/README.md)各版 720 文に続き、
+[集約の外側の算術](.local-work/p0/p1-hidden291/hidden.sql)を各版 432 文、受取型 1,296 通りで検査した。
+[無印の 45 組](.local-work/p0/p1-hidden291/check.log)で、`RETURN $p AS v,MIN($p)+1e0 AS m` などの
+v を boolean で受け取れるが、BOOL を明示した NULL では算術が `42000` になる。
+`MIN($p+1e0)` では v は float8 となる。[内部の観測](.local-work/p0/p1-hidden292/check.log)で、
+45 件のうち 36 件は集約と一次式が未確定、9 件は符号により集約が尺度 0 で一次式は未確定だった。
+[試作](.local-work/p0/p1-hidden293/parse.diff)は二項算術の引数側でも符号、ABS、MIN・MAX をたどる。
+[両版の試験](.local-work/p0/p1-hidden293/check.log)で無印 45 件と GF01 の 9 件の受取型が変わり、
+別名の 36 件は公開型を変えずに内部の型が決まった。試作は候補にも合格数にも含めていない。
+次は COUNT、明示 CAST、変数、異なる引数名を境界として、比較と算術での型伝播を区別する。
+隠し集約の元の評価行や先行 SESSION SET の例外を含む全経路は未確定である。
+
+### 同一候補の検証
+
+[照合記録](.local-work/p0/p1-uses289/48efc22/integrity.log)。Linux arm64、UTF-8、GC04・GG01。
+Git の 704 ファイル、規格索引、Unicode データ、PG19、実行と台帳の入力指紋を照合した。
+[各版の静的 ICU](.local-work/p0/p1-uses289/48efc22/icu289.log)とライセンス、
+deb と実行環境での起動、[配布モジュールと追加試験](.local-work/p0/p1-uses289/48efc22/verify-aux.log)各版 246 本、
+[クラスターごとの入力照合](.local-work/p0/p1-uses289/48efc22/groups289.log)、[追加の数値試験](.local-work/p0/p1-uses289/48efc22/scales.log)と[丸めの対照](.local-work/p0/p1-uses289/48efc22/value74.log)計 4 本ずつ、[診断位置](.local-work/p0/p1-uses289/48efc22/cursors.log)を確認した。
+静的検査 48 件、各構成で対象 SQL 11、単独 TAP 10、全 SQL 48、分離 23、全 TAP 8 ファイル 397 件と
+構成別の Unicode 試験が通過。skip・TODO なし。各版のログから台帳 3,651 行を再計算した。
+
+| PostgreSQL 18.7・19.0 各版 | 合格 / 必須 | 部分 | 未検証 | §24.2 |
+| --- | ---: | ---: | ---: | ---: |
+| Bookworm 配布用（静的 ICU）・Unicode 同期 | 1,209 / 1,326 | 117 | 0 | 10 / 12 |
+| 追加対照の Bookworm 既定 PGXS（共有 ICU 72） | 1,205 / 1,326 | 117 | 4 | 6 / 12 |
+
+[従来の必須 1,325 件](.local-work/p0/p1-uses289/48efc22/compare.log)は各構成で全 ID を照合した。
+配布用と同期で合格 1,208、部分 117、未検証 0。追加対照は合格 1,204、部分 117、未検証 4。
+追加の 1 件は §23.1 D9。今回の判定変更はない。
+
+[部分 117 件](.local-work/p0/p1-uses289/48efc22/open.csv)。モデルは合格 307・部分 49、
+意味論は合格 1,199・部分 115。[807 方向](.local-work/p0/p1-uses289/48efc22/routes.log)は
+標本 106、明示指定 27、要審査 674。適合率は未確定。amd64 と Dockerfile ビルドは未検証。
+Lean の全検証工程と Frama-C の証明は今回実行していない。Frama-C の[ハーネスの構文検査](.local-work/p0/p1-uses289/48efc22/cc.log)には
+既存の `assignment_try_component` 未定義警告が 1 件ある。タグ・公開なし。ログはこの Mac の Git 管理外。
+
+[監査 72 件](.local-work/p0/p1-uses289/48efc22/audits.log)、
+[抽出した C コード](.local-work/p0/p1-uses289/48efc22/walks.log)、
+[Lean 本体・テストと内部キー 100 個](.local-work/p0/p1-uses289/48efc22/storage.log)も通過した。
+[Lean と各版の型比較](.local-work/p0/p1-uses289/48efc22/type289.log)は 11,398 行が一致。
+[終了処理](.local-work/p0/p1-uses289/finish.sh)で照合後に展開コピー 704 ファイルと
+アーカイブ・パッケージ 9 点の計 404.6 MiB を削除した。
+[削除記録](.local-work/p0/p1-uses289/48efc22/cleanup.json)、台帳、ログと検証スクリプトは保存した。
+追加 SQL は [コンテナを共用](.local-work/p0/p1-uses289/batches214.py)した。SQL ごとにクラスターを初期化し、配布モジュールと入力を照合した。
+事前検査と試作の中間生成物 713.7 MiB と再生成を確認した試験入力 9.7 MiB も削除した。
+不合格候補の停止済みコンテナを削除し、両版の起動確認を再実行した。
+次回も判定と根拠の差分を確認する。libpq の出力先は候補ディレクトリ内の `wire127.log`。
+各版 7,148 件を照合した。終了処理の前に
+[内部キー](.local-work/p0/p1-uses289/storage71.sh)、[配布物](.local-work/p0/p1-uses289/supplement69.sh)、
+[型比較](.local-work/p0/p1-uses289/type119.sh)、[libpq](.local-work/p0/p1-uses289/client127.sh)、
+[集約の通知検査](.local-work/p0/p1-uses289/client133.sh)、[単位 AVG](.local-work/p0/p1-uses289/client135.sh)、[広い尺度](.local-work/p0/p1-uses289/client139.sh)、[集約の中間値](.local-work/p0/p1-uses289/client140.sh)、[極値と BOOL](.local-work/p0/p1-uses289/client144.sh)、[論理式と診断](.local-work/p0/p1-uses289/client147.sh)、[積と比較位置](.local-work/p0/p1-uses289/client151.sh)、[単位極値](.local-work/p0/p1-uses289/client154.sh)、[投影と変換](.local-work/p0/p1-uses289/client157.sh)、[グループ集約](.local-work/p0/p1-uses289/client159.sh)、[極値と比較相手](.local-work/p0/p1-uses289/client164.sh)、[長さと単位極値](.local-work/p0/p1-uses289/client169.sh)、[独立した算術式](.local-work/p0/p1-uses289/client174.sh)、[極値を含む比較](.local-work/p0/p1-uses289/client181.sh)、[積と集約](.local-work/p0/p1-uses289/client186.sh)、[固定の加減算](.local-work/p0/p1-uses289/client192.sh)、[格納尺度の上限](.local-work/p0/p1-uses289/client197.sh)、[参照プロパティ](.local-work/p0/p1-uses289/client201.sh)、[行数の検査](.local-work/p0/p1-uses289/client206.sh)、[COUNT の抽出と照合](.local-work/p0/p1-uses289/count206.sh)、[参照の診断](.local-work/p0/p1-uses289/client214.sh)、[分離水準](.local-work/p0/p1-uses289/client218.sh)、[取引回復](.local-work/p0/p1-uses289/client222.sh)、[接続の分離](.local-work/p0/p1-uses289/client228.sh)、[参照と重複排除](.local-work/p0/p1-uses289/client233.sh)、[要求引数の型族](.local-work/p0/p1-uses289/client238.sh)、[要求引数の宣言](.local-work/p0/p1-uses289/client245.sh)、[数値の極値と要求引数](.local-work/p0/p1-uses289/client250.sh)、[閉じた部分式と尺度](.local-work/p0/p1-uses289/client256.sh)、[加減算の積と計画共有](.local-work/p0/p1-uses289/client262.sh)、[符号と選択式](.local-work/p0/p1-uses289/client270.sh)、[NULLIF の暗黙比較](.local-work/p0/p1-uses289/client275.sh)、[集約引数の宣言](.local-work/p0/p1-uses289/client289.sh)、[補助監査](.local-work/p0/p1-uses289/audit69.sh)を実行する。
+
+- 配布用と同期の規則台帳 `20ad54f4459a1411f9801a38affcdc0f80cd10d808c4cb199dfadf307fef5051`
+- ソースアーカイブ `833844b4c28bdb00417a9d62973613ae7d0dd000370942d8d1c944e0fb97a79c`
+- 実行入力 `420a1c70a80c9b84e6dd8a55d576eb093d06ade893c92b218c555d779905bd6d`
+- 台帳入力 `d62e85b08ae5d9c9a01f299aead8ad160516cc3e4ce65c67e36b7dcbb9eef07d`
+- [証拠一覧](.local-work/p0/p1-uses289/evidence.sha256) `a520d90ec97e7225011be1e2664408598347a12064768406a0ac48ad647bde54`
+
 <a id="p1-inner275"></a>
 ## P1　NULLIF の第1引数で符号を付けた NULL の比較（2026-12-28 JST）
 
