@@ -45,6 +45,7 @@ END $return_split$;
 -- cursor cannot drain its input. A later empty result still requires
 -- every earlier RETURN to finish, including the last input row.
 \echo three discarded rows before NEXT
+BEGIN;
 DO $return_child_page$
 DECLARE
     q text;
@@ -57,6 +58,7 @@ BEGIN
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
 END $return_child_page$;
+ROLLBACK;
 \echo three correlated evaluations before NEXT
 DO $return_child_order$
 BEGIN
@@ -235,6 +237,7 @@ END $inline_next$;
 
 -- §§9.2, 10.3, 15.2. A child imports the computed VALUE, not the
 -- initializer or any other field needed by the defining procedure.
+BEGIN;
 DO $inline_value$
 DECLARE
     q text;
@@ -321,6 +324,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22004' THEN NULL;
     END;
 END $inline_value$;
+ROLLBACK;
 
 -- §§14.8, 20.17 and 22.18. Compute the list element type once, across
 -- all branches, and keep the position variable out of that calculation.
@@ -1871,6 +1875,7 @@ AS '$libdir/pg_gql', 'pg_gql_test_request_context' LANGUAGE C;
 
 -- §4.8.1–2. The same prepared call must not reuse a result or a
 -- diagnostic from an earlier evaluation, including after an exception.
+BEGIN;
 DO $result_sites$
 DECLARE
     stmt text;
@@ -1906,6 +1911,7 @@ BEGIN
     ASSERT (SELECT count(*)=3 FROM gql.request('MATCH (w:N) RETURN w AS v')
         t(v gql.typed_node_value));
 END $result_sites$;
+ROLLBACK;
 
 -- §4.17.1 D4. An SQL cursor retains the published rows while another
 -- request evaluates fresh working sites with its own arguments.
@@ -2209,6 +2215,7 @@ END $parameter_sources$;
 CREATE FUNCTION pg_temp.check_site_types() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_site_types' LANGUAGE C;
 
+BEGIN;
 DO $site_types$
 DECLARE
     ty text;
@@ -2231,6 +2238,7 @@ BEGIN
     ASSERT (SELECT x FROM gql.request('RETURN [1,TRUE] IS TYPED LIST[2] AS x') t(x boolean));
     ASSERT (SELECT x FROM gql.request('RETURN [1,2] IS TYPED LIST[1]|LIST[2] AS x') t(x boolean));
 END $site_types$;
+ROLLBACK;
 
 -- §22.16, ID022. Keep UCS_BASIC inside the request even when the host
 -- asks for case-insensitive output and regards distinct spellings as equal.
@@ -2264,6 +2272,7 @@ END $default_order$;
 
 -- §20.21 SR 2, GR 3 and 5. Monadic minus checks the declared factor
 -- domain, including when the host carrier is wider than the GQL type.
+BEGIN;
 DO $factor_bounds$
 DECLARE
     expr text;
@@ -2342,6 +2351,7 @@ BEGIN
             NEXT RETURN -x AS a,-y AS b,-(z+0) AS c,CASE WHEN FALSE THEN -z ELSE 7 END AS d,-u AS e')
             t(a int,b int,c numeric,d numeric,e int));
 END $factor_inputs$;
+ROLLBACK;
 
 -- Mandatory profile. No explicit cast, closed schema, group or NEXT.
 BEGIN;
@@ -2542,6 +2552,7 @@ BEGIN
     PERFORM gql.request('INSERT (:M {k:1,x:TRUE}),(:M {k:2,x:1}),(:M {k:3,x:''abc''})');
 END $distinct_fields_setup$;
 
+BEGIN;
 DO $distinct_fields$
 DECLARE
     q text;
@@ -2580,6 +2591,7 @@ BEGIN
     ASSERT ARRAY(SELECT feature_id||'@'||character_position FROM gql.flag(q) ORDER BY character_position,feature_id)=ARRAY['GA04@1'],q;
     ASSERT (SELECT count(*)=3 AND bool_and(c=1) FROM gql.request(q) t(c bigint));
 END $distinct_fields$;
+ROLLBACK;
 
 -- §§14.11 GR3–4, 22.11 GR2d and 22.12 GR2. Numerically equal rows
 -- have complementary exact/FLOAT tags. Keep one complete input row,
@@ -2855,6 +2867,7 @@ ROLLBACK;
 
 -- §22.12 GR2 f. The SQL btree order covers all tags but a GQL
 -- DISTINCT cannot silently rank incompatible dynamic values.
+BEGIN;
 DO $distinct_domains$
 DECLARE
     q text;
@@ -2985,6 +2998,7 @@ BEGIN
     END LOOP;
     ASSERT seen=48;
 END $distinct_frames$;
+ROLLBACK;
 
 
 -- §§14.11 GR 3–4, 22.15. Compare the complete row after both
@@ -3009,6 +3023,7 @@ SET client_min_messages = error;
 
 -- GQ20 and explicit grouping. YIELD consumes the deduplicated records
 -- but does not itself remove duplicates after narrowing a record.
+BEGIN;
 DO $distinct_aliases$
 DECLARE
     q text;
@@ -3033,6 +3048,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22G04' THEN NULL;
     END;
 END $distinct_aliases$;
+ROLLBACK;
 
 -- An identity key includes the owner when a column spans graphs.
 -- COUNT has an integer result even when its operand is an element image.
@@ -5770,6 +5786,7 @@ BEGIN
             first_ref AS rows_value') r(same boolean,apart boolean,chosen boolean,rows_value jsonb));
 END $table_identity$;
 
+BEGIN;
 DO $table_evaluation$
 DECLARE
     skipped gql.parameter[] := ARRAY[
@@ -5802,6 +5819,7 @@ BEGIN
         NULL;
     END;
 END $table_evaluation$;
+ROLLBACK;
 
 SELECT gql.request('DROP GRAPH table_query_probe SESSION CLOSE');
 

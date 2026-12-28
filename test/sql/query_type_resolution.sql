@@ -476,6 +476,7 @@ END $common_record_query$;
 -- the SQL carrier erases the distinction between fixed and varying types.
 CREATE FUNCTION pg_temp.check_simple_types() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_simple_types' LANGUAGE C STRICT;
+BEGIN;
 DO $simple_descriptors$
 DECLARE
     q text;
@@ -546,10 +547,12 @@ BEGIN
         END;
     END LOOP;
 END $simple_descriptors$;
+ROLLBACK;
 DROP FUNCTION pg_temp.check_simple_types();
 
 -- §4.16.3.1 and §22.10. An assigned value can be padded or have
 -- trailing U+0020 removed. A stored value must already be in range.
+BEGIN;
 DO $string_sites$
 DECLARE
     args gql.parameter[];
@@ -685,6 +688,7 @@ BEGIN
     ASSERT caught=52;
     ASSERT (SELECT ok FROM gql.request('RETURN TRUE AS ok') AS t(ok boolean));
 END $truncation_status$;
+ROLLBACK;
 
 
 -- §4.16.3.1 IA003. U+0301 precedes U+0323 out of canonical order.
@@ -717,6 +721,7 @@ END $unnormalized_strings$;
 
 -- §4.16.3.1. Test the assigned field before a SQL JSONB projection.
 -- A NUL belongs to the string, participates in length, and blocks composition.
+BEGIN;
 DO $framed_fields$
 DECLARE
     args gql.parameter[] := ARRAY[
@@ -774,6 +779,7 @@ BEGIN
         END;
     END LOOP;
 END $framed_fields$;
+ROLLBACK;
 
 -- §4.16.3.2. The order below must survive both materializers, even in
 -- a database with a locale that puts lowercase a before uppercase Z.
@@ -833,6 +839,7 @@ END $string_collation$;
 -- §4.16.2 and §4.16.3.1–2. Strict order by Unicode scalar sequence.
 -- Include a proper prefix, embedded U+0000, non-NFC input and adjacent
 -- UTF-8 width transitions. Do not let the database collation order it.
+BEGIN;
 DO $simple_comparison$
 DECLARE
     samples constant bytea[] := ARRAY[
@@ -979,6 +986,7 @@ BEGIN
         END;
     END LOOP;
 END $$;
+ROLLBACK;
 
 -- §20.7 and Cor.1. COALESCE combines the selected suffix first.
 -- Test the physical value as well as the type before numeric JSON conversion.
@@ -1359,6 +1367,7 @@ END $aggregate_fields$;
 
 -- §4.14.4.2–3. Alias the operand in another statement before the
 -- generated test. The failing operator must be reached to raise 22G03.
+BEGIN;
 DO $choice_operands$
 DECLARE
     prefix constant text := 'MATCH (n:X) RETURN n.i AS a,n.s AS b,n.m AS m NEXT RETURN ';
@@ -1590,6 +1599,7 @@ BEGIN
         END;
     END LOOP;
 END $strict_candidates$;
+ROLLBACK;
 
 -- §§4.14.4.2–3. A selected scalar keeps its tag and is evaluated
 -- once in each operand position, including in a wide condition.
@@ -1642,6 +1652,7 @@ SET client_min_messages = error;
 
 -- Compare the selected type without using the optional value type
 -- predicate. A FLOAT crosses 2^53+1 differently from an exact number.
+BEGIN;
 DO $strict_contexts$
 DECLARE
     choice record;
@@ -1743,6 +1754,7 @@ BEGIN
         t(a bool,b jsonb,c jsonb);
     ASSERT r.a AND r.b='[9007199254740992,2,"ab"]' AND scale((r.c->>0)::numeric)=2;
 END $intermediate_fields$;
+ROLLBACK;
 
 -- A sibling containing U+0000 must not force JSONB serialization.
 BEGIN;
@@ -7299,6 +7311,7 @@ END $arithmetic_fields$;
 -- §20.21 SR 3. The SQL carrier can mask a known non-numeric type.
 -- Its use must be rejected even before an empty MATCH, NULL or CASE
 -- can skip the operation. A dynamic property is different.
+BEGIN;
 DO $primary_types$
 DECLARE
     primary_expr text;
@@ -7693,6 +7706,7 @@ BEGIN
         END;
     END LOOP;
 END $numeric_operators$;
+ROLLBACK;
 
 -- Operand conversion must not round away the low bit before cancellation
 -- or overflow/underflow an intermediate that is not a declared result.
@@ -7726,6 +7740,7 @@ SELECT gql.request('INSERT (:Measure {i:1,d:1.20,k:127}),(:Measure {i:2,d:1.25,k
 
 -- Optional GA05. A numeric CAST with explicit limits stays in the
 -- expression tree instead of folding into the property reference.
+BEGIN;
 DO $bound_casts$
 DECLARE
     q text;
@@ -7761,6 +7776,7 @@ BEGIN
         END;
     END LOOP;
 END $bound_casts$;
+ROLLBACK;
 
 -- §20.8 GR 4 h) ii). A character value takes the unsigned literal
 -- syntax, including an optional exponent sign and radix prefixes.
@@ -7867,6 +7883,7 @@ ROLLBACK;
 
 -- §20.9 GR 3 and 7. Generate expected endpoint strings independently of
 -- numeric division (whose PostgreSQL display scale is much narrower).
+BEGIN;
 DO $exact_reductions$
 DECLARE
     hi constant numeric := (repeat('9',131072)||'.'||repeat('9',16383))::numeric;
@@ -7951,6 +7968,7 @@ BEGIN
         END;
     END LOOP;
 END $binary_reductions$;
+ROLLBACK;
 
 -- IV002 uses local element identity order within a single graph.
 DO $reference_reductions$
@@ -8019,6 +8037,7 @@ END $reference_reductions$;
 -- Direct COUNT transitions at the int8 boundary and the compressed
 -- legacy graph path, which can reach 2^63 without emitting that many rows.
 SET statement_timeout = '15s';
+BEGIN;
 DO $count_limit$
 DECLARE
     n bigint;
@@ -8065,6 +8084,7 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH type_resolution');
     PERFORM gql.drop_graph('count_bound');
 END $count_limit$;
+ROLLBACK;
 RESET statement_timeout;
 
 -- A prefix with 4096^7 witnesses has no suffix. Do not report a range
@@ -8072,6 +8092,7 @@ RESET statement_timeout;
 -- As for the star test, use the SQL graph layout to exercise the
 -- optimized plan without materializing its enormous intermediate bag.
 SET statement_timeout = '15s';
+BEGIN;
 DO $chain_count_limit$
 DECLARE
     stem text := 'MATCH ()'||repeat('-[:X]->()',7);
@@ -8101,6 +8122,7 @@ BEGIN
     PERFORM gql.request('SESSION SET GRAPH type_resolution');
     PERFORM gql.drop_graph('deadends');
 END $chain_count_limit$;
+ROLLBACK;
 RESET statement_timeout;
 
 -- A fixed star must publish the last in-range count and then reject one more.
@@ -8476,6 +8498,7 @@ AS '$libdir/pg_gql', 'pg_gql_test_comparison_null_sites' LANGUAGE C STRICT;
 
 -- The GQL declaration keeps the sum of scales. The SQL carrier can
 -- deliver the exact value when the discarded positions contain only zeros.
+BEGIN;
 DO $material_product_scale$
 DECLARE
     q constant text := 'RETURN $a * $b AS v';
@@ -8567,8 +8590,10 @@ BEGIN
         END LOOP;
     END LOOP;
 END $published_exact_scale$;
+ROLLBACK;
 DROP FUNCTION pg_temp.check_product_null_site(text,text,text,integer,gql.parameter[]);
 
+BEGIN;
 DO $wide_exact_product$
 DECLARE
     factor constant text := '(1/3)';
@@ -8972,9 +8997,11 @@ BEGIN
         END;
     END LOOP;
 END $wide_exact_sign$;
+ROLLBACK;
 
 CREATE FUNCTION pg_temp.wide_choice_type(text,text,boolean) RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_null_site' LANGUAGE C STRICT;
+BEGIN;
 DO $wide_exact_choices$
 DECLARE
     product text;
@@ -9215,8 +9242,10 @@ BEGIN
         ASSERT details='Status: error: data exception - division by zero',details;
     END;
 END $wide_exact_choice_division$;
+ROLLBACK;
 DROP FUNCTION pg_temp.wide_choice_type(text,text,boolean);
 
+BEGIN;
 DO $wide_exact_division$
 DECLARE
     three constant numeric := repeat('3',1000)::numeric;
@@ -9308,6 +9337,7 @@ BEGIN
         END;
     END LOOP;
 END $wide_exact_division$;
+ROLLBACK;
 
 -- A RETURN aggregate is evaluated on one row for each matched binding.
 -- Commit the shared fixture before testing failing requests.
@@ -9316,6 +9346,7 @@ BEGIN
     PERFORM gql.request('INSERT (:WideCountOne),(:WideCountMany),(:WideCountMany)');
 END $wide_exact_unit_count_setup$;
 
+BEGIN;
 DO $wide_exact_unit_count$
 DECLARE
     p text;
@@ -9491,6 +9522,7 @@ BEGIN
         ASSERT details='Status: error: data exception - numeric value out of range',details;
     END;
 END $wide_exact_choice_count$;
+ROLLBACK;
 
 -- §§20.7 SR 5 and 20.9 GR 5. Crossing the scalar program limit
 -- cannot change the set of CASE result types consumed by COUNT.
@@ -9561,6 +9593,7 @@ BEGIN
 END $wide_exact_unit_count_composition$;
 
 -- A closed choice can be a private exact primary of a unit extremum operand.
+BEGIN;
 DO $wide_exact_unit_extremum_choice_add$
 DECLARE
     p text;
@@ -9937,6 +9970,7 @@ BEGIN
         END LOOP;
     END LOOP;
 END $wide_exact_unit_extremum_choice_subtract$;
+ROLLBACK;
 
 DO $wide_exact_carrier$
 DECLARE
@@ -10313,6 +10347,7 @@ CREATE FUNCTION pg_temp.bound_average_site(text,gql.parameter[],integer,integer)
 AS '$libdir/pg_gql', 'pg_gql_test_bound_average_site' LANGUAGE C STRICT;
 \set VERBOSITY sqlstate
 \echo one null product eliminated by AVG
+BEGIN;
 DO $bound_average_scale$
 DECLARE
     input_scale int;
@@ -10370,11 +10405,13 @@ BEGIN
     PERFORM set_config('client_min_messages','warning',true);
     ASSERT (SELECT v IS NULL FROM gql.request('RETURN AVG($nil_arg*$tenth_arg) AS v',args) AS t(v numeric));
 END $bound_average_scale$;
+ROLLBACK;
 \set VERBOSITY default
 
 -- §§20.9 SR 8 d) and 21.2 SR 67. A unit average of one nonnull
 -- input keeps its known scale through comparison, including both
 -- neighbours of a value halfway to the smallest SQL numeric.
+BEGIN;
 DO $average_peer$
 DECLARE
     args constant gql.parameter[] := ARRAY[
@@ -10444,6 +10481,7 @@ BEGIN
     ASSERT n=171,n;
     PERFORM set_config('client_min_messages',saved_level,true);
 END $average_peer$;
+ROLLBACK;
 DROP FUNCTION pg_temp.bound_average_site(text,gql.parameter[],integer,integer);
 
 -- §§20.9 SR 8 c) and 20.21 SR 2. An outer sign preserves the unit
@@ -10677,6 +10715,7 @@ DROP FUNCTION pg_temp.aggregate_site(text,text,boolean);
 
 -- §20.9 GR 3. A failing operand must be evaluated even for COUNT and
 -- even when evaluating a sort key on a single incoming row.
+BEGIN;
 DO $set_overflow$
 DECLARE
     fn text;
@@ -10722,6 +10761,7 @@ BEGIN
         END LOOP;
     END LOOP;
 END $set_overflow$;
+ROLLBACK;
 
 -- §20.9 GR 7. A mandatory RETURN sees the current binding on a
 -- unit table. DISTINCT cannot change its only material input.

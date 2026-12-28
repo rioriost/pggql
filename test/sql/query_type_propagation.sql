@@ -143,6 +143,7 @@ DROP FUNCTION pg_temp.numeric_admissibility();
 
 -- §4.16.5.2, §20.7. The static suffix is itself a COALESCE even
 -- when an earlier property is dynamic. Compare both execution paths.
+BEGIN;
 DO $numeric_sites$
 DECLARE
     q text;
@@ -267,6 +268,7 @@ BEGIN
     END LOOP;
     PERFORM gql.request('SESSION CLOSE');
 END $captured_numeric_sites$;
+ROLLBACK;
 
 -- The quotient has scale 1000. Approach a half unit from either
 -- side with the smallest supported decimal increment. At the maximum
@@ -301,6 +303,7 @@ END $nearest_exact$;
 -- §4.16.5.2, IA007. The last decimal in an exact quotient at scale
 -- 1000 can absorb less than half a unit beyond either finite endpoint.
 -- A carry at the tie would require a 131073rd integral digit.
+BEGIN;
 DO $exact_endpoints$
 DECLARE
     limit_at_scale numeric := (repeat('9',131072)||'.'||repeat('9',1000))::numeric;
@@ -423,6 +426,7 @@ BEGIN
         END LOOP;
     END LOOP;
 END $binary64_aggregates$;
+ROLLBACK;
 
 -- The staged planner resolves the static suffix after binding grouped
 -- properties. No earlier property may be coerced to the suffix type.
@@ -585,6 +589,7 @@ END $numeric_comparability$;
 
 -- D15–18 and D27. No arithmetic operators are needed to assign a
 -- static exact parameter to a FLOAT alternative and then reduce it.
+BEGIN;
 DO $aggregate_assignment$
 DECLARE
     args gql.parameter[];
@@ -636,6 +641,7 @@ BEGIN
     END LOOP;
     PERFORM gql.request('SESSION CLOSE');
 END $aggregate_assignment$;
+ROLLBACK;
 
 -- A skipped exact branch can set a scale exceeding PostgreSQL's
 -- ordinary numeric typmod limit. Retain every digit of the selected
@@ -687,6 +693,7 @@ END $exact_assignment_scales$;
 -- occurrence. The final assignment can be selected or skipped.
 -- The root has no fields. Each written child MATCH introduces n and
 -- reports GA04 at its own position, even when the plan is reused.
+BEGIN;
 DO $shared_numeric_assignment$
 DECLARE
     args gql.parameter[];
@@ -999,6 +1006,7 @@ BEGIN
         END;
     END LOOP;
 END $numeric_assignment$;
+ROLLBACK;
 
 -- §22.10 GR 4 b vii, IA021. Check the binary64 source before narrowing
 -- it to binary32, including the SQL and closed graph storage paths.
@@ -1038,6 +1046,7 @@ END $float32_bounds$;
 
 -- §20.9 GR 5 a, §22.7. Use the same two-member group in both stores.
 -- Test membership before JSON projection erases the integral FLOAT tag.
+BEGIN;
 DO $$
 DECLARE
     g text;
@@ -1114,6 +1123,7 @@ BEGIN
     ASSERT NOT EXISTS (SELECT FROM gql.request(prefix || 'COUNT(e.x) AS v') AS t(v bigint));
     UPDATE prop_map.edges SET directed=true;
 END $$;
+ROLLBACK;
 
 -- §22.10 GR 4 b i. Test the actual conversion, not only the source tag.
 DO $$
@@ -1168,6 +1178,7 @@ END $$;
 
 -- An error in the source must propagate unchanged. When all eligible
 -- destinations fail, report the first one in type precedence order.
+BEGIN;
 DO $$
 DECLARE
     item record;
@@ -1192,6 +1203,7 @@ BEGIN
         END;
     END LOOP;
 END $$;
+ROLLBACK;
 
 -- §13.3. One statement swaps two properties, writes a different type
 -- to an edge and changes labels. RETURN must see the final images.

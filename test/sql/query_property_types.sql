@@ -370,6 +370,7 @@ BEGIN
     ASSERT (SELECT NOT properties ? 'touched' FROM "typed ""graph".nodes WHERE id = '4');
 END;
 $$;
+BEGIN;
 DO $$
 DECLARE
     g constant text := 'iso_float_sum';
@@ -493,6 +494,7 @@ BEGIN
     PERFORM gql.drop_graph(g);
 END;
 $$;
+ROLLBACK;
 DO $$
 DECLARE g constant text := 'iso_exact_average';
         fine constant numeric := '1e-1001';

@@ -3421,6 +3421,7 @@ DO $$ BEGIN PERFORM gql.drop_graph('stars'); END $$;
 DROP ROLE gql_star_reader;
 
 -- Check each bad value separately so the first exception cannot mask the rest.
+BEGIN;
 DO $$
 DECLARE
     expr text;
@@ -3483,6 +3484,7 @@ BEGIN
     EXCEPTION WHEN feature_not_supported THEN NULL;
     END;
 END $$;
+ROLLBACK;
 
 DO $$
 DECLARE

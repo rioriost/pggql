@@ -176,6 +176,7 @@ ROLLBACK;
 
 -- §20.9. Force one group containing both rows. Ordering of the list is
 -- immaterial. Testing LIST<A|B> is different from testing LIST<A>|LIST<B>.
+BEGIN;
 DO $$
 DECLARE
     item record;
@@ -226,6 +227,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
     END;
 END $$;
+ROLLBACK;
 
 -- §22.10. Static rejection also applies before matching zero rows.
 BEGIN;
@@ -610,6 +612,7 @@ BEGIN
 END $selection$;
 
 -- Preserve the source displacement and apply the session displacement for projected assignment.
+BEGIN;
 DO $projected_zone$
 DECLARE q text;
         item record;
@@ -765,6 +768,7 @@ BEGIN
         NULL;
     END;
 END $projected_date_assignment$;
+ROLLBACK;
 
 -- §22.20 SR 5(m,u-w). Every pair alone is orderable. All permutations
 -- (including duplicate members) must give the same diagnostic for the triple.

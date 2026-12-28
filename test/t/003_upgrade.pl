@@ -47,6 +47,7 @@ my $wide_requests = q{
     SELECT gql.request('CREATE GRAPH upgrade_wide ANY');
     SELECT gql.request('SESSION SET GRAPH upgrade_wide');
     SELECT gql.request('INSERT (:UpgradeUnit)');
+    BEGIN;
     DO $$
     DECLARE
         factor constant text := '(1/3)';
@@ -130,6 +131,7 @@ my $wide_requests = q{
             ASSERT details='Status: error: data exception - numeric value out of range',details;
         END;
     END $$;
+    ROLLBACK;
     SELECT gql.request('DROP GRAPH upgrade_wide');
     SELECT 'wide exact requests checked';
 };
@@ -577,6 +579,7 @@ is($node->safe_psql('postgres', q{
         LANGUAGE sql AS 'SELECT NULL::bytea';
     DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','0','1']); END $$;
     ROLLBACK;
+    BEGIN;
     ALTER EXTENSION pg_gql DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
     DROP FUNCTION gql._wide_exact_add(bytea,bytea,boolean);
     DO $$ BEGIN PERFORM pg_temp.check_choice_counts(ARRAY['1','1','0','22003']); END $$;
@@ -629,6 +632,7 @@ is($node->safe_psql('postgres', q{
     DROP FUNCTION gql._wide_exact_from_numeric(numeric);
     DROP FUNCTION gql._wide_exact_multiply(bytea,bytea);
     DROP FUNCTION gql._wide_exact_to_numeric(bytea);
+    ROLLBACK;
     SELECT gql.request('DROP GRAPH upgrade_exact');
 }), "00000|00000|22003|00000|00000|22003|00000\n22003|00000|22003|00000\n00000|22003|00000|22003|22003|00000\n22003|42|22003|22003|22003|22003|22003\n22003|22003|22003|22003|22003|22003",
     'development catalog without owned exact helpers keeps the original execution path');

@@ -1513,6 +1513,7 @@ BEGIN
     PERFORM gql.request('INSERT (:N {v:1}),(:N {v:2})');
 END $child_sites_setup$;
 
+BEGIN;
 DO $child_sites$
 DECLARE
     q text;
@@ -1616,6 +1617,7 @@ BEGIN
         'MATCH (n:N) RETURN EXISTS { MATCH (n) RETURN TRUE AS n } AS v',
         ARRAY[]::gql.parameter[]) t(v boolean));
 END $child_sites$;
+ROLLBACK;
 
 -- §§4.8.2 L2.1–L2.2. Each grandchild sees the fixed caller and
 -- the current child row. Reusing local names in a sibling preserves
@@ -1788,6 +1790,7 @@ ROLLBACK;
 
 -- §§4.8.2 and 16.13. A NULL-filled caller still invokes its child.
 -- Sorting preserves the caller and the preceding MATCH candidates.
+BEGIN;
 DO $child_null_input$
 DECLARE
     item record;
@@ -1847,12 +1850,14 @@ BEGIN
         END;
     END LOOP;
 END $child_page_qualification$;
+ROLLBACK;
 
 -- §§4.8.2 and 14.6. Each leading FILTER reads its caller's row
 -- before the local MATCH runs. The leading stage has no columns.
 CREATE FUNCTION pg_temp.check_child_filter_row() RETURNS boolean
 AS '$libdir/pg_gql', 'pg_gql_test_child_filter_row' LANGUAGE C;
 
+BEGIN;
 DO $child_filter_row$
 DECLARE
     item record;
@@ -1897,6 +1902,7 @@ BEGIN
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
 END $child_filter_row$;
+ROLLBACK;
 
 -- §§9.1–9.2. NEXT passes the result table while retaining the
 -- original correlated record on both sides of the boundary.
@@ -1940,6 +1946,7 @@ BEGIN
     END;
 END $child_next_rows$;
 
+BEGIN;
 DO $child_next_diagnostics$
 DECLARE
     q text;
@@ -1964,6 +1971,7 @@ BEGIN
     EXCEPTION WHEN SQLSTATE '22G02' THEN NULL;
     END;
 END $child_next_diagnostics$;
+ROLLBACK;
 
 -- Optional grouped controls. In the 1.0.0 SELECT mode, an alias
 -- inside a grouped EXISTS may still shadow the grouping name.
@@ -2231,6 +2239,7 @@ END $captured_comparison_context$;
 
 -- Keep open and approximate operands outside the exact declaration proof.
 -- Ordered replay must still raise the first reached arithmetic error.
+BEGIN;
 DO $literal_suffix_context$
 DECLARE
     maximum constant gql.property_scalar := gql.pack_exact_scalar(repeat('9',131072)::numeric);
@@ -2352,6 +2361,7 @@ BEGIN
         END;
     END LOOP;
 END $replayed_float_context$;
+ROLLBACK;
 
 -- §20.21 SR 2. The signs retain the material declaration of COUNT
 -- while a null operand or padded element supplies the value zero.
@@ -3480,6 +3490,7 @@ END $parameter_annotation_branch$;
 
 -- §§5.3.1, 20.7 SR1(b), and 24.3. The implicit NULLIF comparison
 -- is evaluated only when its branch is reached.
+BEGIN;
 DO $nullif_implicit_comparison$
 DECLARE
     q text;
@@ -3718,6 +3729,7 @@ BEGIN
     q := 'RETURN ' || repeat('ABS(',28) || 'CAST(-127 AS INT8)' || repeat(')',28) || '=127 AS ok';
     ASSERT (SELECT ok FROM gql.request(q) t(ok boolean)),q;
 END $factor_domains$;
+ROLLBACK;
 
 -- §§16.3, 22.6 and 22.13. Keep both complete operands separate
 -- from the child record used to evaluate the local candidate.
@@ -3870,6 +3882,7 @@ END $pattern_boundaries$;
 
 -- A present row with a null binding still evaluates local conditions
 -- before joining. An empty table contributes no comparisons at all.
+BEGIN;
 DO $pattern_candidate_order$
 DECLARE
     stmt text;
@@ -3902,6 +3915,7 @@ BEGIN
         END;
     END LOOP;
 END $pattern_candidate_order$;
+ROLLBACK;
 
 -- §§4.8.1–2. Check the boundaries before, between and after the
 -- simple statements of a child with one inherited field.
@@ -4272,6 +4286,7 @@ END $computed_choice_sites$;
 -- A selected product needs one fractional digit beyond the input
 -- scale for 1/2 and 1000 for 1/3. Compare and subtract it within
 -- GQL before requesting a numeric, even for an unrepresentable result.
+BEGIN;
 DO $fractional_sites$
 DECLARE
     s int;
@@ -4337,6 +4352,7 @@ BEGIN
     END LOOP;
     ASSERT delivered=360 AND rejected=240,(delivered,rejected);
 END $fractional_sites$;
+ROLLBACK;
 
 -- A wide choice under arithmetic in a unit reduction must reach the
 -- comparison before any conversion to the public SQL numeric carrier.
@@ -4381,6 +4397,7 @@ END $wide_choice_aggregates$;
 -- §§19.5 GR 2–3 and 20.21 GR 5. A null predicate consumes the
 -- aggregate's GQL value, even when its last significant digit falls
 -- beyond the precision of the SQL numeric carrier.
+BEGIN;
 DO $wide_unit_null_tests$
 DECLARE
     args gql.parameter[];
@@ -4450,6 +4467,7 @@ BEGIN
         END LOOP;
     END LOOP;
 END $wide_unit_null_tests$;
+ROLLBACK;
 
 -- §20.20 GR 1-3. Boolean grouping can place the consuming predicate
 -- below a logical operator, a truth test or another comparison.
@@ -5300,6 +5318,7 @@ END $shared_exists_slice_headings$;
 -- §§4.8.2, 19.4 and 20.24. A closed aggregate inside each EXISTS
 -- uses a fresh unit table, independently of the caller's cardinality.
 -- Compare both the unfused aggregate and its direct unit-row value.
+BEGIN;
 DO $shared_exists_unit_slices$
 DECLARE
     sample record;
@@ -5357,6 +5376,7 @@ BEGIN
         END LOOP;
     END LOOP;
 END $shared_exists_unit_slices$;
+ROLLBACK;
 
 -- §§20.9, 20.21, 20.24 and 21.2 SR 67. Two STRING results can
 -- conceal different declarations on the way to the slice length.
@@ -5483,6 +5503,7 @@ ROLLBACK;
 -- A closed numeric length need not have scale zero. The ordinary
 -- two-arm plan and every shared occurrence should agree on STRING
 -- even when the value or the evaluation path changes.
+BEGIN;
 DO $shared_slice_choices$
 DECLARE
     op text;
@@ -5531,6 +5552,7 @@ BEGIN
         END LOOP;
     END LOOP;
 END $shared_slice_choices$;
+ROLLBACK;
 
 -- §14.11 SR 11. Each closed scalar item is typed at its own
 -- occurrence when an adjacent item is supplied by the working record.
@@ -14038,6 +14060,7 @@ ROLLBACK;
 
 -- §4.7.6. A caught error in an inner execution must leave no current
 -- dispatch in the next request. Exercise inline and outlined children.
+BEGIN;
 DO $current_frame$
 DECLARE
     depth int;
@@ -14084,6 +14107,7 @@ BEGIN
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
 END $existential_pages$;
+ROLLBACK;
 
 -- §4.8.2. Each reached occurrence eliminates NULL exactly once on its
 -- own unit table. One warning on each row makes accidental sharing and
@@ -15242,6 +15266,7 @@ SELECT gql.request('SESSION SET GRAPH minimum');
 
 -- §5.3.2.4. Containing and contained restrictions apply together.
 -- A prohibited construct must fail even if its parent runs zero times.
+BEGIN;
 DO $static_order$
 DECLARE
     enclosing text;
@@ -15335,6 +15360,7 @@ BEGIN
         END;
     END LOOP;
 END $static_order$;
+ROLLBACK;
 
 CREATE FUNCTION pg_temp.status_count() RETURNS integer
 AS '$libdir/pg_gql', 'pg_gql_test_status_count' LANGUAGE C;
@@ -15755,23 +15781,19 @@ BEGIN
 END $cast_diagnostics$;
 ROLLBACK;
 
-DO $values$
+-- Later tests share these rows. Commit the fixture separately from
+-- the deliberately failing requests below.
+DO $values_setup$
 DECLARE
-    keys text[] := ARRAY['s','b','i','f','d','wide','nothing_here'];
-    frames gql.property_scalar[] := ARRAY[
-        gql.pack_property_scalar(decode('65cc8100e69db1','hex')), gql.pack_property_scalar(true),
-        gql.pack_property_scalar('-2147483648'::integer), gql.pack_property_scalar('-0'::float8),
-        gql.pack_property_scalar(9007199254740993.1250::numeric),
-        gql.pack_property_scalar('9223372036854775807'::bigint), NULL];
-    props gql.property_map := gql.pack_property_map(keys, frames);
+    props gql.property_map := gql.pack_property_map(
+        ARRAY['s','b','i','f','d','wide','nothing_here'],
+        ARRAY[gql.pack_property_scalar(decode('65cc8100e69db1','hex')),
+              gql.pack_property_scalar(true), gql.pack_property_scalar('-2147483648'::integer),
+              gql.pack_property_scalar('-0'::float8), gql.pack_property_scalar(9007199254740993.1250::numeric),
+              gql.pack_property_scalar('9223372036854775807'::bigint), NULL]);
     a gql.graphid;
     b gql.graphid;
     e gql.graphid;
-    stmt text;
-    hit boolean;
-    item record;
-    pos integer;
-    detail text;
 BEGIN
     INSERT INTO minimum._ids(kind) VALUES ('n') RETURNING id INTO a;
     INSERT INTO minimum.nodes(id, labels, properties) VALUES (a, ARRAY['L','M'], props);
@@ -15781,7 +15803,23 @@ BEGIN
     INSERT INTO minimum.edges(id, source, target, label, properties) VALUES (e, a, b, 'E', props);
     INSERT INTO minimum._ids(kind) VALUES ('e') RETURNING id INTO e;
     INSERT INTO minimum.edges(id, source, target, label, directed) VALUES (e, a, b, 'U', false);
+END $values_setup$;
 
+BEGIN;
+DO $values$
+DECLARE
+    keys text[] := ARRAY['s','b','i','f','d','wide','nothing_here'];
+    frames gql.property_scalar[] := ARRAY[
+        gql.pack_property_scalar(decode('65cc8100e69db1','hex')), gql.pack_property_scalar(true),
+        gql.pack_property_scalar('-2147483648'::integer), gql.pack_property_scalar('-0'::float8),
+        gql.pack_property_scalar(9007199254740993.1250::numeric),
+        gql.pack_property_scalar('9223372036854775807'::bigint), NULL];
+    stmt text;
+    hit boolean;
+    item record;
+    pos integer;
+    detail text;
+BEGIN
     -- §24.2(3). Compare frames, since SQL equality collapses signed zeros
     -- and numerically equal values of different GQL types.
     FOR pos IN 1..cardinality(keys) LOOP
@@ -16062,6 +16100,7 @@ BEGIN
     ASSERT (SELECT ok FROM gql.request('MATCH (p:L) RETURN p.b AND $p = 7 AS ok',
             ARRAY[ROW('p', gql.pack_property_scalar(7))::gql.parameter]) AS t(ok boolean));
 END $values$;
+ROLLBACK;
 
 -- §§5.3.2.6 D1–D2 and 20.24 SR 3. Preserve the written TRIM syntax
 -- for feature detection while applying the same defaults to graph values.
@@ -16127,6 +16166,7 @@ ROLLBACK;
 -- §19.4. The shorthand, its explicit expansion and a query projecting
 -- false or null have the same test of non-emptiness. A private result name
 -- keeps the output disjoint from the fixed outer bindings.
+BEGIN;
 DO $existential_scope$
 DECLARE
     q text;
@@ -16209,6 +16249,7 @@ BEGIN
         END;
     END LOOP;
 END $existential_scope$;
+ROLLBACK;
 
 -- §19.5 and §20.2. Test the syntax boundary in both parsers.
 -- Every input row here binds exactly one node/edge pair.
@@ -16264,6 +16305,7 @@ END $null_primaries$;
 
 -- §19.4. Cross the EXISTS batch threshold with a live outer binding.
 -- The nullable endpoint must not turn into an unconstrained pattern.
+BEGIN;
 DO $existential_batches$
 DECLARE
     prefix constant text := 'MATCH (n:M) OPTIONAL MATCH (n)-[e:E]->(m) RETURN CASE ';
@@ -16412,6 +16454,7 @@ BEGIN
         ASSERT (SELECT hit FROM gql.request(q) AS t(hit boolean)),term;
     END LOOP;
 END $comparison_status$;
+ROLLBACK;
 
 -- §19.3 GR 2. Observe typed NULL separately from a false comparison.
 BEGIN;
@@ -16668,6 +16711,7 @@ ROLLBACK;
 
 -- A single wide child takes the buffered read route, unlike repeated
 -- sibling probes. Preserve the outer identity across the page boundary.
+BEGIN;
 DO $existential_chain$
 DECLARE
     q text;
@@ -16689,6 +16733,7 @@ BEGIN
     EXCEPTION WHEN division_by_zero THEN NULL;
     END;
 END $existential_chain$;
+ROLLBACK;
 
 -- §§22.15 and 4.16.7. DISTINCT in a set function covers just its input.
 -- A separate RETURN DISTINCT groups the projected rows, including nulls.
@@ -16728,6 +16773,7 @@ BEGIN
 END $grouping_operands$;
 
 -- §20.21 GR 4 and GR 6 remain mandatory when GA01 is disabled.
+BEGIN;
 DO $finite_results$
 DECLARE
     item record;
@@ -16751,6 +16797,7 @@ BEGIN
     ASSERT EXISTS (SELECT FROM gql.flag('RETURN INFINITY AS v') WHERE feature_id='GA01');
     ASSERT EXISTS (SELECT FROM gql.flag('RETURN NAN AS v') WHERE feature_id='GA01');
 END $finite_results$;
+ROLLBACK;
 
 -- §4.9.3 and §23.1. Observe notices in addition to row counts. A
 -- populated result with an aggregate warning retains its warning status.
@@ -19324,6 +19371,7 @@ BEGIN
 END $null_factors$;
 \set VERBOSITY default
 SET client_min_messages = error;
+BEGIN;
 DO $null_factor_errors$
 DECLARE
     pre text;
@@ -19343,6 +19391,7 @@ BEGIN
         END LOOP;
     END LOOP;
 END $null_factor_errors$;
+ROLLBACK;
 
 DROP FUNCTION pg_temp.null_site(text,text,boolean);
 

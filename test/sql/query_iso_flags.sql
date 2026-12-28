@@ -1098,6 +1098,7 @@ END $flags$;
 -- branch can never be reached. CASE operand types and NULLIF's second
 -- argument are not result types. A graph-free call cannot establish IV011;
 -- named root MATCH below separately requires the heading extension.
+BEGIN;
 DO $case_type_flags$
 DECLARE
     item record;
@@ -1207,6 +1208,7 @@ BEGIN
     ASSERT (SELECT v = 1e0 FROM gql.request('RETURN COALESCE(NULL, 1, 2e0) AS v')
             AS t(v double precision));
 END $case_type_flags$;
+ROLLBACK;
 
 -- §§20.7 SR 5, 22.18 SR 2 and 22.19 SR 4. A fixed character
 -- or length function can distinguish the result arms of a choice.

@@ -407,6 +407,7 @@ is($node->safe_psql('scope_clone', $identity), $base_ids,
     'template copy preserves the graph OID and both row incarnations');
 my $foreign = q{
     SET plpgsql.check_asserts = on;
+    BEGIN;
     DO $refs$
     DECLARE
         params gql.parameter[];
@@ -436,6 +437,7 @@ my $foreign = q{
             END;
         END LOOP;
     END $refs$;
+    ROLLBACK;
 };
 is($node->safe_psql('scope_clone', $compare . $foreign), 'f|f',
     'references from another database can be copied but cannot bind or resolve locally');
@@ -512,6 +514,7 @@ is($node->safe_psql('postgres', $owner . q{
     SELECT gql.request('SESSION SET GRAPH wide_extrema_status');
     SELECT gql.request('INSERT (:One {x:1}),(:Many {x:1}),(:Many {x:3})');
     SET plpgsql.check_asserts = on;
+    BEGIN;
     DO $$
     DECLARE
         p text;
@@ -671,6 +674,7 @@ is($node->safe_psql('postgres', $owner . q{
             ASSERT actual=expected AND all_expected,q;
         END LOOP;
     END $$;
+    ROLLBACK;
     SELECT 'unit extrema checked';
 }), 'unit extrema checked', 'unit MIN and MAX compare closed exact values without early numeric output');
 
@@ -1109,6 +1113,113 @@ is_deeply([$vote_rc, @votes], [0, 't|t|t', 't|1', '40000', 't|1', (40000) x 3,
      't|t', '22012', '40000', 1, 't|{1,4}'],
     'failed procedures veto publication while determination and host errors allow prepare')
     or diag($vote_err);
+
+# §§4.6.2 D5 and 4.6.4 D1. The enclosing transaction can have SQL
+# effects even when no modifying GQL request survives the handler.
+subtest 'implicit and SPI termination after a caught procedure failure' => sub {
+    my ($rc, $out, $err) = $node->psql('postgres', q{
+SET search_path = d5_probe, pg_catalog;
+CREATE TABLE host_only (id int PRIMARY KEY);
+\set ON_ERROR_STOP off
+DO $$ BEGIN
+    PERFORM caught_failure();
+END $$;
+\echo read_only :SQLSTATE
+DO $$ BEGIN
+    INSERT INTO host_only VALUES (1);
+    PERFORM caught_failure();
+    INSERT INTO host_only VALUES (2);
+END $$;
+\echo implicit :SQLSTATE
+DO $$ BEGIN
+    INSERT INTO host_only VALUES (3);
+    COMMIT;
+    INSERT INTO host_only VALUES (4);
+    PERFORM caught_failure();
+    INSERT INTO host_only VALUES (5);
+    COMMIT;
+END $$;
+\echo spi :SQLSTATE
+DO $$ BEGIN
+    INSERT INTO host_only VALUES (6);
+    BEGIN
+        PERFORM gql.request('CREATE GRAPH d5_discarded ANY');
+        RAISE EXCEPTION SQLSTATE 'PZ001';
+    EXCEPTION WHEN SQLSTATE 'PZ001' THEN NULL;
+    END;
+    PERFORM caught_failure();
+END $$;
+\echo discarded :SQLSTATE
+\set ON_ERROR_STOP on
+SELECT v FROM gql.request('RETURN TRUE AS v') AS t(v boolean);
+DO $$ BEGIN
+    BEGIN
+        PERFORM 1/0;
+        RAISE EXCEPTION 'host division accepted';
+    EXCEPTION WHEN division_by_zero THEN NULL;
+    END;
+    INSERT INTO host_only VALUES (7);
+    COMMIT;
+    BEGIN
+        PERFORM FROM gql.request('RETURN no_such_var AS v') AS t(v numeric);
+        RAISE EXCEPTION 'missing binding accepted';
+    EXCEPTION WHEN SQLSTATE '42000' THEN NULL;
+    END;
+    INSERT INTO host_only VALUES (8);
+END $$;
+});
+    is($rc, 0, 'next request and controls succeed on the same connection') or diag($err);
+    is_deeply([split /\n/, $out],
+        ['read_only 40000', 'implicit 40000', 'spi 40000', 'discarded 40000', 't'],
+        'both termination paths reject recovered execution errors without surviving graph writes')
+        or diag($err);
+    is($node->safe_psql('postgres', q{
+        SELECT array_agg(id ORDER BY id), to_regnamespace('d5_discarded') IS NULL
+        FROM d5_probe.host_only;
+    }), '{3,7,8}|t', 'another backend sees only the earlier commit and the two controls');
+
+    # §20.3 GR2. Each reached parameter error must independently veto
+    # publication. A skipped branch or an SQL carrier error must not.
+    my ($page_rc, $page_out, $page_err) = $node->psql('postgres', q{
+CREATE FUNCTION pg_temp.page_probe(i int, q text, p gql.property_scalar, expected text)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    actual text := '00000';
+BEGIN
+    INSERT INTO d5_probe.host_only VALUES (i);
+    BEGIN
+        PERFORM FROM gql.request(q, ARRAY[ROW('p', p)::gql.parameter]) AS t(v boolean);
+    EXCEPTION WHEN OTHERS THEN
+        actual := SQLSTATE;
+    END;
+    IF actual <> expected THEN
+        RAISE EXCEPTION 'page probe % got %, expected %', i, actual, expected;
+    END IF;
+END $$;
+\set ON_ERROR_STOP off
+SELECT pg_temp.page_probe(9, 'RETURN TRUE AS v LIMIT $p', gql.pack_property_scalar(-1), '22G02');
+\echo negative :SQLSTATE
+SELECT pg_temp.page_probe(10, 'RETURN TRUE AS v OFFSET $p', NULL, '22004');
+\echo null_count :SQLSTATE
+SELECT pg_temp.page_probe(11, 'RETURN TRUE AS x NEXT RETURN x AS v LIMIT $p',
+                          gql.pack_property_scalar(1.5::numeric), '22G03');
+\echo fraction :SQLSTATE
+SELECT pg_temp.page_probe(12, 'RETURN EXISTS { RETURN TRUE AS x NEXT RETURN x AS y LIMIT $p NEXT RETURN y AS r } AS v',
+                          gql.pack_property_scalar(-1), '22G02');
+\echo nested :SQLSTATE
+\set ON_ERROR_STOP on
+SELECT pg_temp.page_probe(13, 'RETURN CASE WHEN TRUE THEN TRUE ELSE EXISTS {
+    RETURN TRUE AS x NEXT RETURN x AS y LIMIT $p NEXT RETURN y AS r } END AS v',
+    gql.pack_property_scalar(-1), '00000');
+SELECT pg_temp.page_probe(14, 'RETURN 1 AS v', NULL, '42804');
+});
+    my @outcomes = grep { length } split /\n/, $page_out;
+    is_deeply([$page_rc, @outcomes], [0, 'negative 40000', 'null_count 40000',
+        'fraction 40000', 'nested 40000'], 'reached page failures veto the implicit commit')
+        or diag($page_err);
+    is($node->safe_psql('postgres', 'SELECT array_agg(id ORDER BY id) FROM d5_probe.host_only WHERE id >= 9'),
+        '{13,14}', 'only skipped page and SQL type mismatch controls publish');
+};
 
 $node->stop;
 done_testing();

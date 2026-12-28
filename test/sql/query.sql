@@ -979,6 +979,7 @@ BEGIN
     EXCEPTION WHEN program_limit_exceeded THEN NULL;
     END;
 END $integer_limit$;
+BEGIN;
 DO $$
 DECLARE
     source text;
@@ -1276,6 +1277,7 @@ BEGIN
     END;
 END;
 $$;
+ROLLBACK;
 DO $$
 DECLARE
     source text;
@@ -1386,6 +1388,7 @@ BEGIN
     END;
 END;
 $$;
+BEGIN;
 DO $$
 DECLARE
     prefix constant text := 'RETURN 7' || repeat('+999999999-999999998', 260);
@@ -1780,6 +1783,7 @@ BEGIN
     END LOOP;
 END;
 $$;
+ROLLBACK;
 DO $$
 DECLARE
     source text;
@@ -1808,6 +1812,7 @@ BEGIN
     END LOOP;
 END;
 $$;
+BEGIN;
 DO $$
 DECLARE
     amount constant numeric := 9007199254740993.00000000000000000100;
@@ -1916,6 +1921,7 @@ BEGIN
     END;
 END;
 $$;
+ROLLBACK;
 DO $$
 DECLARE
     midpoint constant numeric := gql._float_to_exact_numeric('5e-324'::double precision) * 0.5;
@@ -1942,6 +1948,7 @@ BEGIN
     END;
 END;
 $$;
+BEGIN;
 DO $$
 DECLARE
     source text;
@@ -2207,6 +2214,7 @@ BEGIN
         AS q(hit boolean)), 'direct SQL retains value-based result reuse';
 END;
 $$;
+ROLLBACK;
 DO $$
 DECLARE
     half constant text := '0.' || repeat('0', 999) || '5';
@@ -2272,6 +2280,7 @@ BEGIN
     END;
 END;
 $$;
+BEGIN;
 DO $$
 BEGIN
     ASSERT (SELECT searched IS NULL AND simple_value IS NULL AND coalesced IS NULL AND compared IS NULL
@@ -2352,6 +2361,7 @@ BEGIN
         'the legacy JSONB carrier in requests preserves scale without changing the direct SQL API';
 END;
 $$;
+ROLLBACK;
 DO $$
 DECLARE g text := 'query "graph';
         invalid text;
@@ -2567,6 +2577,7 @@ BEGIN
     PERFORM gql.drop_graph(g);
 END;
 $$;
+BEGIN;
 DO $$
 DECLARE g constant text := 'scalar_sort_probe';
         source text;
@@ -3929,6 +3940,7 @@ BEGIN
     DROP ROLE gql_scalar_sort_reader;
 END;
 $$;
+ROLLBACK;
 DO $$
 DECLARE g constant text := 'query "graph';
         fine_value constant numeric := ('0.' || repeat('0', 16382) || '1')::numeric;
@@ -6207,6 +6219,7 @@ BEGIN
     END LOOP;
 END;
 $$;
+BEGIN;
 DO $$
 DECLARE
     g constant text := 'query "graph';
@@ -6326,6 +6339,7 @@ BEGIN
     END;
 END;
 $$;
+ROLLBACK;
 SET statement_timeout = '10s';
 DO $$
 DECLARE
@@ -6437,6 +6451,7 @@ BEGIN
     END;
 END;
 $$;
+BEGIN;
 DO $$
 DECLARE
     g constant text := 'query "graph';
@@ -6657,6 +6672,7 @@ BEGIN
     END;
 END;
 $$;
+ROLLBACK;
 DO $$
 DECLARE
     g text := 'query "graph';
@@ -7677,6 +7693,7 @@ BEGIN
     END;
 END;
 $$;
+BEGIN;
 DO $$
 DECLARE
     text_query text;
@@ -7893,6 +7910,7 @@ BEGIN
         'MATCH (n) RETURN GRAPH_ID(n)') AS t(id gql.graphid)) = 4;
 END;
 $$;
+ROLLBACK;
 DO $$
 BEGIN
     PERFORM gql.create_node('query "graph',

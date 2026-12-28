@@ -716,48 +716,23 @@ static bool ending_transaction;
  * execute a procedure. Savepoint recovery must not reset a failed vote. */
 static bool in_procedure;
 static bool failed_procedure;
-static SubTransactionId first_write = InvalidSubTransactionId;
 
 void
-gql_begin_catalog_execution(void)
+gql_begin_procedure_execution(void)
 {
-	in_procedure = true;
-}
-
-static void
-remember_write(void)
-{
-	if (first_write == InvalidSubTransactionId)
-		first_write = GetCurrentSubTransactionId();
-}
-
-/* The first surviving modifying request is enough. If its savepoint
- * aborts, all later writes so far have been rolled back with it. */
-static void
-gql_subtransaction_end(SubXactEvent event, SubTransactionId id,
-					   SubTransactionId parent, void *arg)
-{
-	(void) arg;
-	if (id == first_write)
-	{
-		if (event == SUBXACT_EVENT_COMMIT_SUB)
-			first_write = parent;
-		else if (event == SUBXACT_EVENT_ABORT_SUB)
-			first_write = InvalidSubTransactionId;
-	}
+	if (current_request && !current_request->host_sql)
+		in_procedure = true;
 }
 
 static void
 gql_transaction_end(XactEvent event, void *arg)
 {
 	(void) arg;
-	/* At this point the host has unwound its subtransactions. At the
-	 * original error IsTransactionBlock() would include exception blocks.
-	 * Also protect implicit transactions with surviving GQL writes. */
+	/* The host transaction may still have effects even when a handler
+	 * undid all GQL writes. Every termination path must honor the same
+	 * failed vote, including implicit and SPI commits (§4.6.4). */
 	if (failed_procedure &&
-		(event == XACT_EVENT_PRE_PREPARE ||
-		 (event == XACT_EVENT_PRE_COMMIT &&
-		  (IsTransactionBlock() || first_write != InvalidSubTransactionId))))
+		(event == XACT_EVENT_PRE_PREPARE || event == XACT_EVENT_PRE_COMMIT))
 		ereport(ERROR,
 				(errcode(ERRCODE_TRANSACTION_ROLLBACK),
 				 errmsg("cannot commit after a failed GQL procedure")));
@@ -765,7 +740,6 @@ gql_transaction_end(XactEvent event, void *arg)
 	{
 		ending_transaction = false;
 		failed_procedure = false;
-		first_write = InvalidSubTransactionId;
 	}
 }
 
@@ -860,7 +834,6 @@ gql_init_query(void)
 							   NULL, NULL, NULL);
 
 	RegisterXactCallback(gql_transaction_end, NULL);
-	RegisterSubXactCallback(gql_subtransaction_end, NULL);
 	previous_utility_hook = ProcessUtility_hook;
 	ProcessUtility_hook = gql_process_utility;
 }
@@ -6703,8 +6676,6 @@ execute_catalog_request(FunctionCallInfo fcinfo, const char *source, Datum sourc
 	if (!gql_pop_frame(state, child, true))
 		elog(ERROR, "unexpected GQL catalog context");
 	pfree(child);
-	if (in_procedure)
-		remember_write();
 	finish_omitted_request(result, request.session_close != NULL);
 	PG_RETURN_NULL();
 }
@@ -7069,7 +7040,7 @@ execute_query(FunctionCallInfo fcinfo, bool writable, bool typed, GqlRequestCont
 	}
 	if (session_request)
 	{
-		in_procedure = true;
+		gql_begin_procedure_execution();
 		if (writable && XactReadOnly)
 			ereport(ERROR,
 					(errcode(GQL_STATUS_READ_ONLY_TRANSACTION),
@@ -7264,8 +7235,6 @@ finish_read:
 		pfree(buffered_projection);
 	}
 finish_request:
-	if (session_request && writable)
-		remember_write();
 	if (omitted_result != NULL)
 	{
 		tuplestore_end(output.page.store);

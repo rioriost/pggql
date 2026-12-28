@@ -13738,7 +13738,14 @@ void
 gql_check_page_counts(const GqlQueryPlan *plan)
 {
 	for (; plan != NULL; plan = plan->next_initial_page)
+	{
+		/* §20.3 GR2. A reached count error is an execution failure even
+		 * when the planner can report it before opening the first row.
+		 * Leave deferred child counts to their actual evaluation site. */
+		if (plan->request_semantics && plan->page_count_error != GQL_PAGE_COUNT_OK)
+			gql_begin_procedure_execution();
 		report_page_count_error(plan->page_count_error, plan->page_count_clause, plan->request_semantics);
+	}
 }
 
 PG_FUNCTION_INFO_V1(pg_gql_invalid_page_count);

@@ -468,6 +468,7 @@ BEGIN
     END;
 END;
 $$;
+BEGIN;
 DO $$
 DECLARE
     source text;
@@ -546,6 +547,7 @@ BEGIN
         AS t(hit boolean)), 'runtime curing preserves a valid numeric operand';
 END;
 $$;
+ROLLBACK;
 RESET SESSION AUTHORIZATION;
 SELECT format('ALTER ROLE gql_tenant_a IN DATABASE %I SET pg_gql.home_graph TO %L',
               current_database(), 'tenant_graph') \gexec

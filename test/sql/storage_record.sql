@@ -289,6 +289,7 @@ $$;
 SET plpgsql.check_asserts = on;
 SELECT gql.request('CREATE GRAPH record_bounds ANY');
 SELECT gql.request('SESSION SET GRAPH record_bounds');
+BEGIN;
 DO $bounds$
 DECLARE
     names text[] := ARRAY['empty_s','chars_s','bool_f','int_max','tiny_f','large_f',
@@ -421,6 +422,7 @@ BEGIN
           AND p.minus_f / 1e0 = p.minus_f AND p.large_f + p.minus_f = 0 AS ok
     $q$) AS t(ok boolean));
 END $bounds$;
+ROLLBACK;
 -- §24.2(3), §4.16.5.1–2. Exact properties have decimal digits and scale.
 -- The SQL carrier does not imply support for GV17 declarations. GD01
 -- writes here exercise the same storage as the minimum-profile reads.
