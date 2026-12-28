@@ -7797,6 +7797,79 @@ END $choice_scale_limits$;
 ROLLBACK TO numeric_extrema;
 RELEASE numeric_extrema;
 
+-- §§20.7 SR 1, 5, 20.21 SR 2–3 and 21.2 SR 67. Check every
+-- intervening sign and ABS, not just the endpoints. The comparison
+-- inside NULLIF and the result arm can have different declarations.
+CREATE FUNCTION pg_temp.choice_factor(text,gql.parameter[],boolean,text,text,text,text,integer)
+RETURNS boolean AS '$libdir/pg_gql','pg_gql_test_choice_factor' LANGUAGE C STRICT;
+DO $choice_factor_sites$
+DECLARE
+    args gql.parameter[] := ARRAY[ROW('i',gql.pack_null_parameter('int4'))::gql.parameter,
+                                  ROW('d',gql.pack_null_parameter('numeric',4))::gql.parameter,
+                                  ROW('f',gql.pack_null_parameter('float8'))::gql.parameter];
+    item record;
+    wrapper record;
+    prefix text;
+    first boolean;
+    term text;
+    expr text;
+    q text;
+    flags jsonb;
+    heading text;
+    n int := 0;
+    ordinary int := 0;
+BEGIN
+    FOR item IN SELECT * FROM (VALUES
+        ('NULL','',''),
+        ('NULLIF(NULL,1)','','DECIMAL(131072,0)'),
+        ('NULLIF(NULL,$d)','','DECIMAL(131076,4)'),
+        ('NULLIF(NULL,$f)','','FLOAT64'),
+        ('COALESCE(NULL,NULL)','',''),
+        ('COALESCE(NULLIF(NULL,1),NULL)','','DECIMAL(131072,0)'),
+        ('NULLIF($d,NULL)','DECIMAL(131076,4)','DECIMAL(131076,4)'),
+        -- §22.19 SR 4 d). Static numeric combination uses IL011.
+        ('$i','INT32',''),
+        ('COALESCE(NULL,$i)','DECIMAL(131072,0)',''),
+        ('NULLIF($i,NULL)','DECIMAL(131072,0)','INT32'),
+        ('NULLIF($f,NULL)','FLOAT64','FLOAT64'),
+        ('CASE WHEN TRUE THEN NULL ELSE 1 END','DECIMAL(131072,0)','')
+    ) t(arg,primary_type,comparison) LOOP
+        FOR wrapper IN SELECT * FROM (VALUES
+            ('-#','-'),('+(-#)','+-'),('ABS(#)','A'),('-ABS(#)','-A'),
+            ('ABS(-#)','A-'),('-ABS(-#)','-A-')
+        ) w(pattern,ops) LOOP
+            term := replace(wrapper.pattern,'#',item.arg);
+            FOREACH first IN ARRAY ARRAY[false,true] LOOP
+                expr := CASE WHEN first THEN term||' * 1' ELSE '1 + '||term END;
+                heading := CASE WHEN item.primary_type IN ('DECIMAL(131076,4)','FLOAT64')
+                    THEN item.primary_type ELSE 'DECIMAL(131072,0)' END;
+                FOREACH prefix IN ARRAY ARRAY['','MATCH (:SliceEmpty) '] LOOP
+                    q := prefix||'ORDER BY '||expr||' RETURN '||expr||' AS v';
+                    flags := '[]';
+                    IF strpos(term,'ABS')>0 THEN
+                        flags := jsonb_build_array(jsonb_build_array('GF01',strpos(q,'ABS')),
+                            jsonb_build_array('GF01',strpos(q,' RETURN ')+7+strpos(expr,'ABS')));
+                    ELSE
+                        ordinary := ordinary+1;
+                    END IF;
+                    ASSERT pg_temp.check_shared_headings(q,'',flags),q;
+                    ASSERT pg_temp.choice_factor(q,args,first,wrapper.ops,item.primary_type,
+                        heading,item.comparison,CASE WHEN prefix='' THEN 1 ELSE 2 END),q;
+                    IF heading='FLOAT64' THEN
+                        ASSERT (SELECT count(*)=CASE WHEN prefix='' THEN 1 ELSE 0 END AND count(v)=0
+                                FROM gql.request(q,args) t(v double precision)),q;
+                    ELSE
+                        ASSERT (SELECT count(*)=CASE WHEN prefix='' THEN 1 ELSE 0 END AND count(v)=0
+                                FROM gql.request(q,args) t(v numeric)),q;
+                    END IF;
+                    n := n+1;
+                END LOOP;
+            END LOOP;
+        END LOOP;
+    END LOOP;
+    ASSERT n=288 AND ordinary=96;
+END $choice_factor_sites$;
+
 -- §§19.6, 20.21 SR 1–3 and 21.2 SR 67. Neither a membership target
 -- nor result precision and scale choose an arithmetic operand type.
 -- ID085 supplies nullable BOOL only when no declaration is available.

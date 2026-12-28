@@ -11582,13 +11582,16 @@ comparison_site_query(const char *graph, const char *source, ArrayType *argument
 	GqlRootInput root = gql_root_input();
 	HTAB	   *parameters;
 	GqlQuery   *query;
+	bool		empty = false;
 
 	if (!arguments)
 		return fixed_result_query(graph, source);
 	working = gql_validate_query_graph(graph, false, GetSessionUserId());
 	parameters = gql_read_bound_parameters(arguments, true);
 	query = gql_parse_query(source, NULL, parameters, &root);
-	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
+	if (gql_has_page(&query->initial_page))
+		VERIFY(gql_plan_initial_page(query, &working, NULL, &empty));
+	VERIFY(gql_plan_query(query, &working, NULL, empty, false, false, false, false, false, NULL));
 	check_linear_sites(query);
 	return query;
 }
@@ -15898,6 +15901,72 @@ pg_gql_test_exists_term_program(PG_FUNCTION_ARGS)
 	VERIFY(gql_plan_query(query, &working, NULL, false, false, false, false, false, false, NULL));
 	VERIFY(first->exists_run && ((const GqlExpr *) lsecond(occurrences))->exists_run_member);
 	VERIFY(has_exists_arithmetic_program(operand) == varying);
+	VERIFY(SPI_finish() == SPI_OK_FINISH);
+	PG_RETURN_BOOL(true);
+}
+
+/* §§20.7, 20.21 and 20.22. Check each factor independently of the
+ * result and the comparison inside NULLIF. An empty expected name
+ * denotes an unresolved marker, not a concrete numeric declaration. */
+PG_FUNCTION_INFO_V1(pg_gql_test_choice_factor);
+
+Datum
+pg_gql_test_choice_factor(PG_FUNCTION_ARGS)
+{
+	char	   *source = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	bool		first = PG_GETARG_BOOL(2);
+	char	   *wrappers = text_to_cstring(PG_GETARG_TEXT_PP(3));
+	char	   *expected = text_to_cstring(PG_GETARG_TEXT_PP(4));
+	char	   *heading = text_to_cstring(PG_GETARG_TEXT_PP(5));
+	char	   *comparison = text_to_cstring(PG_GETARG_TEXT_PP(6));
+	int			page = PG_GETARG_INT32(7);
+	GqlQuery   *query;
+	const GqlOrderKey *key;
+	const GqlValueType *field;
+	GqlNumericDescriptor number;
+
+	VERIFY(SPI_connect() == SPI_OK_CONNECT);
+	query = comparison_site_query("ctx25", source, PG_GETARG_ARRAYTYPE_P(1));
+	VERIFY(page == 1 || page == 2);
+	VERIFY(list_length(query->initial_page.order_by) == (page == 1 ? 1 : 0));
+	VERIFY(list_length(query->input_page.order_by) == (page == 2 ? 1 : 0));
+	key = linitial(page == 1 ? query->initial_page.order_by : query->input_page.order_by);
+	VERIFY(key->expr && key->sites && gql_unit_child_input(&key->sites->key));
+	field = gql_closed_field_type(checked_return_row(query), "v");
+	VERIFY(field && gql_numeric_descriptor(field, &number));
+	VERIFY(number.nullable && strcmp(number.preferred, heading) == 0);
+	for (int i = 0; i < 2; i++)
+	{
+		const GqlExpr *expr = i ? key->expr : linitial(query->projections);
+		const GqlValueType *row = i ? key->sites->key.record : query->sites->return_row.record;
+		const GqlValueType *type = gql_projection_site_type(expr, row, true);
+		GqlScalarExpr *factor;
+
+		VERIFY(type && !gql_type_precedence(type, field));
+		VERIFY(expr->kind == GQL_EXPR_COMPOUND && expr->compound && expr->compound->right);
+		factor = first ? expr->compound->left : expr->compound->right;
+		for (const char *op = wrappers;; op++)
+		{
+			GqlExpr		view = {.kind = GQL_EXPR_COMPOUND, .compound = factor};
+
+			VERIFY(factor);
+			type = gql_projection_site_type(&view, row, true);
+			VERIFY(type && type->nullable);
+			if (*expected)
+				VERIFY(gql_numeric_descriptor(type, &number) && !strcmp(number.preferred, expected));
+			else
+				VERIFY(type->family == GQL_TYPED_NULL);
+			if (!*op)
+				break;
+			VERIFY(factor->left && !factor->right);
+			if (*op == 'A')
+				VERIFY(factor->kind == GQL_SCALAR_NUMERIC_FUNC && factor->numeric_func == GQL_NUM_FUNC_ABS);
+			else
+				VERIFY(factor->kind == (*op == '-' ? GQL_SCALAR_SUBTRACT : GQL_SCALAR_ADD));
+			factor = factor->left;
+		}
+		VERIFY(check_nested_nullifs(factor, comparison) == (*comparison ? 1 : 0));
+	}
 	VERIFY(SPI_finish() == SPI_OK_FINISH);
 	PG_RETURN_BOOL(true);
 }
